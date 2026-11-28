@@ -14,7 +14,6 @@ on:
   pull_request:
 jobs:
   changes:
-    if: github.event_name == 'pull_request'
     runs-on: ubuntu-26.04
     outputs:
       go: ${{ steps.filter.outputs.go }}
@@ -24,6 +23,10 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          if [ "${{ github.event_name }}" != "pull_request" ]; then
+            echo "go=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           files=$(gh api --paginate "repos/${{ github.repository }}/pulls/${{ github.event.pull_request.number }}/files" --jq '.[] | .filename, (.previous_filename // empty)')
           count=$(printf '%s\n' "$files" | grep -c . || true)
           if [ "$count" -ge 3000 ] || printf '%s\n' "$files" | grep -Eq '(\.go$|^go\.(mod|sum)$|^vendor/|^\.github/workflows/development\.yml$)'; then
