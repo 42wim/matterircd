@@ -130,7 +130,7 @@ github.com/matterbridge/matterclient
 # github.com/matterbridge/msteamsclient v0.0.0-20261128205828-a9cb0f9bb43b
 ## explicit; go 1.26.2
 github.com/matterbridge/msteamsclient
-# github.com/matterbridge/rocketchatclient v0.0.0-20261128205550-3298721b8149
+# github.com/matterbridge/rocketchatclient v0.0.0-20261128222155-39fe5d5d60bb
 ## explicit; go 1.26.2
 github.com/matterbridge/rocketchatclient
 # github.com/matterbridge/slackclient v0.0.0-20261128205128-ba74678fb696

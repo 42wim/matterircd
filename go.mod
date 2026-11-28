@@ -15,7 +15,7 @@ require (
 	github.com/matterbridge/matrixclient v0.0.0-20261128214124-16208bc6a65c
 	github.com/matterbridge/matterclient v0.0.0-20261128204423-06b5a0c81429
 	github.com/matterbridge/msteamsclient v0.0.0-20261128205828-a9cb0f9bb43b
-	github.com/matterbridge/rocketchatclient v0.0.0-20261128205550-3298721b8149
+	github.com/matterbridge/rocketchatclient v0.0.0-20261128222155-39fe5d5d60bb
 	github.com/matterbridge/slackclient v0.0.0-20261128205128-ba74678fb696
 	github.com/mattermost/mattermost/server/public v0.3.0
 	github.com/mattn/go-mastodon v0.0.6
