@@ -101,11 +101,12 @@ type Client struct {
 	loginCancel context.CancelFunc
 	wg          sync.WaitGroup
 
-	connected      atomic.Bool
-	aborted        atomic.Bool
-	wsConnected    atomic.Bool
-	lastWsActivity atomic.Int64
-	apiReqSeq      atomic.Int64
+	connected         atomic.Bool
+	aborted           atomic.Bool
+	wsConnected       atomic.Bool
+	initialSyncLogged atomic.Bool
+	lastWsActivity    atomic.Int64
+	apiReqSeq         atomic.Int64
 
 	// Lock ordering: reauthMu -> authMu. Never hold authMu or Client.RWMutex across I/O.
 	reauthMu   sync.Mutex
@@ -319,6 +320,9 @@ func (c *Client) Login(ctx context.Context) error {
 		return err
 	}
 
+	c.initialSyncLogged.Store(false)
+	c.logAccountIdentity()
+
 	err = c.UpdateChannels(loginCtx)
 	if err != nil {
 		c.logger.Warnf("Initial channel sync failed: %v", err)
@@ -339,6 +343,22 @@ func (c *Client) Login(ctx context.Context) error {
 	}
 
 	return nil
+}
+
+func (c *Client) logAccountIdentity() {
+	me := c.Me()
+	if me == nil {
+		return
+	}
+
+	switch {
+	case me.OrganizationName != "":
+		c.logger.Infof("found our organization %s (id: %s)", me.OrganizationName, me.OrganizationID)
+	case me.Email != "":
+		c.logger.Infof("found our account %s (id: %s)", me.Email, me.ID)
+	default:
+		c.logger.Infof("found our account (id: %s)", me.ID)
+	}
 }
 
 // Logout terminates background goroutines and marks the client disconnected.

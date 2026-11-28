@@ -509,7 +509,54 @@ func (c *Client) refreshAllConversations(ctx context.Context) ([]slack.Channel, 
 	c.channelsFetchedAt = time.Now().Unix()
 	c.Unlock()
 
+	c.logChannelsSummary(channels, err == nil)
+
 	return channels, nil
+}
+
+func (c *Client) teamLogSuffix() string {
+	c.RLock()
+	info := c.info
+	c.RUnlock()
+
+	if info != nil && info.Team != nil && info.Team.Name != "" {
+		return " in team " + info.Team.Name
+	}
+
+	return ""
+}
+
+func (c *Client) logChannelsSummary(channels []slack.Channel, includePublic bool) {
+	var joinedChannels, directMessages, publicCount int
+
+	for _, ch := range channels {
+		if ch.ID == "" {
+			continue
+		}
+
+		if isActiveConversation(ch) {
+			if ch.IsIM || ch.IsMpIM {
+				directMessages++
+			} else {
+				joinedChannels++
+			}
+		} else if includePublic && !ch.IsIM && !ch.IsMpIM && !ch.IsPrivate && !ch.IsGroup {
+			publicCount++
+		}
+	}
+
+	logf := c.logger.Debugf
+	if c.initialChannelsLogged.CompareAndSwap(false, true) {
+		logf = c.logger.Infof
+	}
+
+	suffix := c.teamLogSuffix()
+	logf("found %d channels for user (%d channels, %d DMs/GMs)%s",
+		joinedChannels+directMessages, joinedChannels, directMessages, suffix)
+
+	if includePublic {
+		logf("found %d public channels%s", publicCount, suffix)
+	}
 }
 
 func (c *Client) refreshJoinedConversations(ctx context.Context) ([]slack.Channel, error) {
@@ -536,7 +583,10 @@ func (c *Client) refreshJoinedConversations(ctx context.Context) ([]slack.Channe
 
 	c.enrichConversationLatest(ctx, channels)
 
-	return c.applyJoinedConversations(channels, err == nil, imErr == nil), nil
+	snapshot := c.applyJoinedConversations(channels, err == nil, imErr == nil)
+	c.logChannelsSummary(channels, false)
+
+	return snapshot, nil
 }
 
 func (c *Client) applyJoinedConversations(channels []slack.Channel, reconcileNonIM, reconcileIM bool) []slack.Channel {
@@ -665,6 +715,7 @@ func (c *Client) EnsurePublicChannels(ctx context.Context) error {
 	}
 
 	c.mergePublicChannels(channels)
+	c.logger.Infof("found %d public channels%s", len(channels), c.teamLogSuffix())
 
 	return nil
 }

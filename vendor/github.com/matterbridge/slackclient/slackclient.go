@@ -77,6 +77,8 @@ type Client struct {
 	initUsersDone        chan struct{}
 	initUsersCancel      context.CancelFunc
 
+	initialChannelsLogged atomic.Bool
+
 	logger        *logrus.Entry
 	rootLogger    *logrus.Logger
 	apiLogger     *logrus.Entry
@@ -190,6 +192,7 @@ func (c *Client) resetSessionCachesLocked() {
 	c.joinedChannels = make(map[string]bool)
 	c.channelsFetchedAt = 0
 	c.publicChannelsSynced = false
+	c.initialChannelsLogged.Store(false)
 	c.userChannels = make(map[string]userChannelsEntry)
 }
 
@@ -204,6 +207,10 @@ func (c *Client) waitForInfo() error {
 		c.logger.Debug("still waiting for sinfo")
 
 		c.info = c.rtm.GetInfo()
+	}
+
+	if c.info != nil && c.info.Team != nil {
+		c.logger.Infof("found our team %s (id: %s)", c.info.Team.Name, c.info.Team.ID)
 	}
 
 	return nil
@@ -235,6 +242,7 @@ func (c *Client) Logout() error {
 	c.httpClient = nil
 	c.channelsFetchedAt = 0
 	c.publicChannelsSynced = false
+	c.initialChannelsLogged.Store(false)
 	c.recentSent = nil
 	c.sending = nil
 	c.broadcastSentLocked()

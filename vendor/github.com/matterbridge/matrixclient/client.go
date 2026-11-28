@@ -188,7 +188,7 @@ func New(ctx context.Context, cred Credentials, h Handler, opts ...Option) (*Cli
 	mc.Syncer = &readySyncer{
 		DefaultSyncer: syncer,
 		logger:        c.logger,
-		ready:         h.Ready,
+		ready:         c.onInitialSyncReady(h),
 		synced:        c.onSynced,
 		reconnected:   c.notifyReconnect,
 		named:         c.noteRoomNames,
@@ -209,6 +209,7 @@ func New(ctx context.Context, cred Credentials, h Handler, opts ...Option) (*Cli
 	}
 
 	c.applyDeviceName(ctx)
+	c.logger.Infof("found our homeserver %s (user: %s)", c.mc.HomeserverURL, c.mc.UserID)
 
 	c.connected.Store(true)
 
@@ -216,6 +217,51 @@ func New(ctx context.Context, cred Credentials, h Handler, opts ...Option) (*Cli
 	go c.maintainPresence()
 
 	return c, nil
+}
+
+func (c *Client) onInitialSyncReady(h Handler) func() {
+	return func() {
+		c.logInitialSyncSummary()
+
+		if h != nil {
+			h.Ready()
+		}
+	}
+}
+
+func (c *Client) logInitialSyncSummary() {
+	c.RLock()
+
+	var joinedChannels, directMessages int
+
+	for roomID, ch := range c.channels {
+		if _, invited := c.invitations[roomID]; invited {
+			continue
+		}
+
+		if _, left := c.leftRooms[roomID]; left {
+			continue
+		}
+
+		ch.Lock()
+		_, inferred := c.inferredDirectLocked(ch)
+		isDirect := ch.IsDirect || inferred
+		ch.Unlock()
+
+		if isDirect {
+			directMessages++
+		} else {
+			joinedChannels++
+		}
+	}
+
+	userCount := len(c.users)
+
+	c.RUnlock()
+
+	c.logger.Infof("found %d channels for user (%d channels, %d DMs/GMs)",
+		joinedChannels+directMessages, joinedChannels, directMessages)
+	c.logger.Infof("found %d users", userCount)
 }
 
 func newLoggers() (*logrus.Logger, *logrus.Logger) {
