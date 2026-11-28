@@ -1420,7 +1420,7 @@ func (m *MSTeams) userToUserInfo(u *msteamsclient.User) *bridge.UserInfo {
 	isExternal := u.IsExternal || (!isMe && ((acctType == msteamsclient.AccountPersonal && strings.HasPrefix(u.MRI, "8:orgid:")) || (acctType != msteamsclient.AccountPersonal && strings.HasPrefix(u.MRI, "8:live:"))))
 
 	dirURL := ""
-	if !isExternal {
+	if !isExternal && !u.IsBot {
 		dirURL = utils.ExpandDirectoryURL(
 			m.cfg.MSTeams().Bridge.DirectoryURL,
 			nick,
@@ -1429,6 +1429,11 @@ func (m *MSTeams) userToUserInfo(u *msteamsclient.User) *bridge.UserInfo {
 			u.GivenName,
 			u.Surname,
 		)
+	}
+
+	roles := ""
+	if u.IsBot {
+		roles = "bot"
 	}
 
 	position := u.JobTitle
@@ -1445,6 +1450,7 @@ func (m *MSTeams) userToUserInfo(u *msteamsclient.User) *bridge.UserInfo {
 		User:        u.MRI,
 		Real:        realName,
 		Host:        host,
+		Roles:       roles,
 		DisplayName: realName,
 		Ghost:       !isMe,
 		Me:          isMe,
