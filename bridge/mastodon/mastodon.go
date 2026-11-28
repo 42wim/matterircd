@@ -401,12 +401,17 @@ func (m *Mastodon) createUser(muser *mastodon.Account) *bridge.UserInfo {
 		host = strings.TrimSpace(sp[1])
 	}
 
+	roles := ""
+	if muser.Bot {
+		roles = "bot"
+	}
+
 	info := &bridge.UserInfo{
 		Nick:        strings.ReplaceAll(muser.Acct, "@", "|"),
 		User:        username,
 		Real:        host,
 		Host:        host,
-		Roles:       "",
+		Roles:       roles,
 		DisplayName: muser.DisplayName,
 		Ghost:       true,
 		Me:          false,

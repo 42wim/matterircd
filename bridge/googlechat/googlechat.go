@@ -1526,20 +1526,30 @@ func (g *GoogleChat) userToUserInfo(u *googlechatclient.User) *bridge.UserInfo {
 	}
 
 	isMe := g.isOwnUserID(u.ID)
-	dirURL := utils.ExpandDirectoryURL(
-		g.cfg.GoogleChat().Bridge.DirectoryURL,
-		nick,
-		u.Email,
-		u.Email,
-		u.FirstName,
-		u.LastName,
-	)
+
+	dirURL := ""
+	if !u.IsBot {
+		dirURL = utils.ExpandDirectoryURL(
+			g.cfg.GoogleChat().Bridge.DirectoryURL,
+			nick,
+			u.Email,
+			u.Email,
+			u.FirstName,
+			u.LastName,
+		)
+	}
+
+	roles := ""
+	if u.IsBot {
+		roles = "bot"
+	}
 
 	return &bridge.UserInfo{
 		Nick:        nick,
 		User:        u.ID,
 		Real:        realName,
 		Host:        host,
+		Roles:       roles,
 		DisplayName: realName,
 		Ghost:       !isMe,
 		Me:          isMe,
