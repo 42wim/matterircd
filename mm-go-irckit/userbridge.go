@@ -48,6 +48,9 @@ const (
 	// Shed disposable events at tiered queue-fill thresholds to protect real messages.
 	shedTypingPercent = 50
 	shedStatusPercent = 75
+
+	statusOnline = "online"
+	statusAway   = "away"
 )
 
 type UserBridge struct {
@@ -1305,32 +1308,12 @@ func (u *User) handleUserUpdateEvent(event *bridge.UserUpdateEvent) {
 
 func (u *User) handleStatusChangeEvent(event *bridge.StatusChangeEvent) {
 	if event.UserID == u.br.GetMe().User {
-		switch event.Status {
-		case "online": //nolint:goconst
-			if u.away.Load() {
-				logger.Debug("setting myself online")
-				u.away.Store(false)
-				u.Srv.EncodeMessage(u, irc.RPL_UNAWAY, []string{u.Nick}, "You are no longer marked as being away") //nolint:errcheck
-
-				if !u.br.HasCustomStatus(event.UserID) {
-					u.ResetAwayNotified()
-				}
-			}
-		// Ignore `offline` status changes to prevent bouncing between being marked away and not.
-		case "offline":
-			logger.Tracef("doing nothing as status %s", event.Status)
-		default:
-			if !u.away.Load() {
-				logger.Debug("setting myself away")
-				u.away.Store(true)
-				u.Srv.EncodeMessage(u, irc.RPL_NOWAWAY, []string{u.Nick}, "You have been marked as being away") //nolint:errcheck
-			}
-		}
+		u.handleSelfStatusChangeEvent(event)
 
 		return
 	}
 
-	if event.Status != "online" {
+	if event.Status != statusOnline {
 		return
 	}
 
@@ -1342,6 +1325,38 @@ func (u *User) handleStatusChangeEvent(event *bridge.StatusChangeEvent) {
 	// If the user has no custom status, their effective status is strictly online.
 	if !u.br.HasCustomStatus(event.UserID) {
 		other.ResetAwayNotified()
+	}
+}
+
+func (u *User) handleSelfStatusChangeEvent(event *bridge.StatusChangeEvent) {
+	if !u.cfg.Current().SyncAwayStatus {
+		if event.Status == statusOnline && !u.br.HasCustomStatus(event.UserID) {
+			u.ResetAwayNotified()
+		}
+
+		return
+	}
+
+	switch event.Status {
+	case statusOnline:
+		if u.away.Load() {
+			logger.Debug("setting myself online")
+			u.away.Store(false)
+			u.Srv.EncodeMessage(u, irc.RPL_UNAWAY, []string{u.Nick}, "You are no longer marked as being away") //nolint:errcheck
+
+			if !u.br.HasCustomStatus(event.UserID) {
+				u.ResetAwayNotified()
+			}
+		}
+	// Ignore `offline` status changes to prevent bouncing between being marked away and not.
+	case "offline":
+		logger.Tracef("doing nothing as status %s", event.Status)
+	default:
+		if !u.away.Load() {
+			logger.Debug("setting myself away")
+			u.away.Store(true)
+			u.Srv.EncodeMessage(u, irc.RPL_NOWAWAY, []string{u.Nick}, "You have been marked as being away") //nolint:errcheck
+		}
 	}
 }
 
@@ -3015,11 +3030,13 @@ func (u *User) loginTo(protocol string) error {
 		return err
 	}
 
-	status, _ := br.StatusUser(u.ctx, br.GetMe().User)
-	if status == "away" {
-		u.away.Store(true)
+	if u.cfg.Current().SyncAwayStatus {
+		status, _ := br.StatusUser(u.ctx, br.GetMe().User)
+		if status == statusAway {
+			u.away.Store(true)
 
-		_ = u.Srv.EncodeMessage(u, irc.RPL_NOWAWAY, []string{u.Nick}, "You have been marked as being away")
+			_ = u.Srv.EncodeMessage(u, irc.RPL_NOWAWAY, []string{u.Nick}, "You have been marked as being away")
+		}
 	}
 
 	info := br.GetMe()
