@@ -261,6 +261,15 @@ func CmdJoin(s Server, u *User, msg *irc.Message) error {
 
 // CmdList is a handler for the /LIST command.
 func CmdList(s Server, u *User, msg *irc.Message) error {
+	ellipsis := quoteASCIIEllipsis
+	if u.br.FormatterConfig().Unicode {
+		ellipsis = "…"
+	}
+
+	u.sendServerNotice("fetching channel list" + ellipsis)
+
+	start := time.Now()
+
 	r := []*irc.Message{}
 	r = append(r, &irc.Message{
 		Prefix:   s.Prefix(),
@@ -298,7 +307,14 @@ func CmdList(s Server, u *User, msg *irc.Message) error {
 		Trailing: "End of /LIST",
 	})
 
-	return u.Encode(r...)
+	err = u.Encode(r...)
+	if err != nil {
+		return err
+	}
+
+	u.sendServerNotice(fmt.Sprintf("listed %d channels (took %s)", len(channelNames), time.Since(start).Round(time.Millisecond)))
+
+	return nil
 }
 
 // CmdLusers is a handler for the /LUSERS command.

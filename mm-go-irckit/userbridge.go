@@ -1602,6 +1602,15 @@ func (u *User) joinUsersChannel(br bridge.Bridger) {
 	ch := u.Srv.Channel("&users")
 	if (len(users) > 0 || ch.Len() > 0) && !ch.HasUser(u) {
 		_ = ch.Join(u)
+
+		count := br.GetUserCount()
+		if count == 0 {
+			count = len(users)
+		}
+
+		if count > 0 {
+			u.sendServerNotice(fmt.Sprintf("loaded %d users", count))
+		}
 	}
 }
 
@@ -1702,17 +1711,27 @@ func (u *User) addUsersToChannels() {
 	}
 
 	// Fetch, filter, and sort the channels alphabetically
-	var joinChannels []*bridge.ChannelInfo
+	var (
+		joinChannels []*bridge.ChannelInfo
+		stats        syncStats
+	)
 
 	for _, brchannel := range u.br.GetChannels() {
 		lastPost := time.UnixMilli(brchannel.LastPostAt)
 
 		// In Mattermost, both 1-on-1 DMs and Group DMs have no TeamID
 		isAnyDM := brchannel.DM || (u.br.Protocol() == serviceMattermost && brchannel.TeamID == "")
+		if isAnyDM {
+			stats.totalDMs++
+		} else {
+			stats.totalChannels++
+		}
 
 		if isAnyDM && !u.br.BridgeConfig().JoinDM { //nolint:nestif
 			// Skip channels with no activity or older than 1 year (~365 days)
 			if brchannel.LastPostAt == 0 || time.Since(lastPost) > 365*24*time.Hour {
+				stats.skippedDormant.Add(1)
+
 				continue
 			}
 
@@ -1754,6 +1773,8 @@ func (u *User) addUsersToChannels() {
 					logger.Debugf("Skipping dormant %s (LastPost: %v)", formatChannelDesc(), lastPost)
 				}
 
+				stats.skippedDormant.Add(1)
+
 				continue
 			}
 
@@ -1767,6 +1788,7 @@ func (u *User) addUsersToChannels() {
 		// If the channel is explicitly excluded in matterircd.toml, drop it now.
 		if !isAnyDM && !u.mayJoin(brchannel.ID) {
 			logger.Debugf("Skipping channel %s due to JoinExclude/JoinOnly configuration (LastPost: %v)", brchannel.Name, lastPost)
+			stats.skippedExclude.Add(1)
 
 			continue
 		}
@@ -1795,7 +1817,7 @@ func (u *User) addUsersToChannels() {
 		workerLogger := logger.WithField("prefix", fmt.Sprintf("%saddUserToChannelWorker%d", currentPrefix, i))
 
 		wg.Go(func() {
-			u.addUserToChannelWorkerWithMode(channels, throttle, workerLogger, isReconnect)
+			u.addUserToChannelWorkerWithMode(channels, throttle, workerLogger, isReconnect, &stats)
 		})
 	}
 
@@ -1824,6 +1846,18 @@ func (u *User) addUsersToChannels() {
 		}
 		u.eventLoopMutex.Unlock()
 
+		// Only announce completion if it was a heavy sync and wasn't aborted
+		if isHeavySync && u.ctx != nil && u.ctx.Err() == nil {
+			duration := time.Since(syncStartTime).Round(time.Second)
+			summary := formatSyncSummary(&stats, duration)
+			logger.Info(summary)
+
+			// We could have logged out in the meantime.
+			if br := u.currentBridge(); br != nil {
+				u.sendServerNotice(summary + ".")
+			}
+		}
+
 		// Initial channel sync and history replay are complete; join &messages, then
 		// populate and join &users (unless an AsyncUserLoader bridge is still
 		// prefetching users in the background).
@@ -1835,17 +1869,6 @@ func (u *User) addUsersToChannels() {
 
 			u.initialSyncDone.Store(true)
 			u.syncUsersChannel()
-		}
-
-		// Only announce completion if it was a heavy sync and wasn't aborted
-		if isHeavySync && u.ctx != nil && u.ctx.Err() == nil {
-			duration := time.Since(syncStartTime).Round(time.Second)
-			logger.Infof("channel synchronization completed and history replayed (took %s)", duration)
-
-			// We could have logged out in the meantime.
-			if br := u.currentBridge(); br != nil {
-				u.sendServerNotice(fmt.Sprintf("channel synchronization completed and history replayed (took %s).", duration))
-			}
 		}
 	}()
 
@@ -2108,12 +2131,84 @@ func (u *User) getChannelSince(ctx context.Context, brchannel *bridge.ChannelInf
 	return bestSince, source, inDB
 }
 
+type syncStats struct {
+	totalChannels  int
+	totalDMs       int
+	replayed       atomic.Int64
+	skippedLazy    atomic.Int64
+	skippedExclude atomic.Int64
+	skippedDormant atomic.Int64
+	skippedReplay  atomic.Int64
+}
+
+func (s *syncStats) addReplayed() {
+	if s != nil {
+		s.replayed.Add(1)
+	}
+}
+
+func (s *syncStats) addSkippedLazy() {
+	if s != nil {
+		s.skippedLazy.Add(1)
+	}
+}
+
+func (s *syncStats) addSkippedExclude() {
+	if s != nil {
+		s.skippedExclude.Add(1)
+	}
+}
+
+func (s *syncStats) addSkippedDormant() {
+	if s != nil {
+		s.skippedDormant.Add(1)
+	}
+}
+
+func (s *syncStats) addSkippedReplay() {
+	if s != nil {
+		s.skippedReplay.Add(1)
+	}
+}
+
+func formatSyncSummary(stats *syncStats, duration time.Duration) string {
+	total := stats.totalChannels + stats.totalDMs
+	replayed := stats.replayed.Load()
+
+	var skipped []string
+
+	if n := stats.skippedLazy.Load(); n > 0 {
+		skipped = append(skipped, fmt.Sprintf("%d lazy-join", n))
+	}
+
+	if n := stats.skippedExclude.Load(); n > 0 {
+		skipped = append(skipped, fmt.Sprintf("%d excluded", n))
+	}
+
+	if n := stats.skippedDormant.Load(); n > 0 {
+		skipped = append(skipped, fmt.Sprintf("%d dormant DMs/GMs", n))
+	}
+
+	if n := stats.skippedReplay.Load(); n > 0 {
+		skipped = append(skipped, fmt.Sprintf("%d replay-excluded", n))
+	}
+
+	msg := fmt.Sprintf("channel synchronization completed: %d total (%d channels, %d DMs/GMs), %d replayed",
+		total, stats.totalChannels, stats.totalDMs, replayed)
+
+	if len(skipped) > 0 {
+		msg += ", skipped: " + strings.Join(skipped, ", ")
+	}
+
+	return fmt.Sprintf("%s (took %s)", msg, duration)
+}
+
 func (u *User) addUserToChannelWorker(channels <-chan *bridge.ChannelInfo, throttle *time.Ticker, logger *logrus.Entry) {
-	u.addUserToChannelWorkerWithMode(channels, throttle, logger, false)
+	u.addUserToChannelWorkerWithMode(channels, throttle, logger, false, nil)
 }
 
 //nolint:funlen,cyclop,gocognit,gocyclo
-func (u *User) addUserToChannelWorkerWithMode(channels <-chan *bridge.ChannelInfo, throttle *time.Ticker, logger *logrus.Entry, isReconnect bool) {
+func (u *User) addUserToChannelWorkerWithMode(channels <-chan *bridge.ChannelInfo, throttle *time.Ticker, logger *logrus.Entry, isReconnect bool, stats *syncStats) {
 	strategy := normalizeReplayStrategy(u.sharedCfg().ReplayStrategy)
 
 	replayDuration := u.sharedCfg().MaxReplayDuration
@@ -2201,6 +2296,7 @@ func (u *User) addUserToChannelWorkerWithMode(channels <-chan *bridge.ChannelInf
 			// If JoinDM is disabled and this GM is not whitelisted or explicitly in join-lists, skip joining it on boot
 			// unless the IRC user has already joined it (e.g. via live traffic or prior to a reconnect).
 			if !u.br.BridgeConfig().JoinDM && isGM && !isWhitelisted && !isJoinListMatched && !u.Srv.Channel(brchannel.ID).HasUser(u) {
+				stats.addSkippedDormant()
 				u.clearPendingReplay(brchannel.ID)
 
 				continue
@@ -2213,6 +2309,7 @@ func (u *User) addUserToChannelWorkerWithMode(channels <-chan *bridge.ChannelInf
 			if lazyJoin && !brchannel.DM && !isWhitelisted { //nolint:nestif
 				// Strategy "saved": require prior presence in local BoltDB
 				if strategy == replayStrategySaved && !inDB {
+					stats.addSkippedLazy()
 					u.clearPendingReplay(brchannel.ID)
 
 					continue
@@ -2220,6 +2317,7 @@ func (u *User) addUserToChannelWorkerWithMode(channels <-chan *bridge.ChannelInf
 
 				// Strategies "server" & "hybrid": consult server channel state and skip deleted channels
 				if (strategy == replayStrategyServer || strategy == replayStrategyHybrid) && brchannel.DeleteAt > 0 {
+					stats.addSkippedLazy()
 					u.clearPendingReplay(brchannel.ID)
 
 					continue
@@ -2241,6 +2339,7 @@ func (u *User) addUserToChannelWorkerWithMode(channels <-chan *bridge.ChannelInf
 				// Evaluate dormancy using the ACTUAL Mattermost server activity
 				if brchannel.LastPostAt < cutoff {
 					logger.Debugf("Smart Lazy-join: Skipping dormant public channel %s (LastPost: %v)", channelName, time.UnixMilli(brchannel.LastPostAt).Format("2006-01-02 15:04:05"))
+					stats.addSkippedLazy()
 					u.clearPendingReplay(brchannel.ID)
 
 					continue
@@ -2305,18 +2404,23 @@ func (u *User) addUserToChannelWorkerWithMode(channels <-chan *bridge.ChannelInf
 
 			// If mayJoin rejected joining the channel, abort replay so messages aren't spoofed into an empty buffer
 			if !isDM && !u.Srv.Channel(brchannel.ID).HasUser(u) {
+				stats.addSkippedExclude()
 				u.clearPendingReplay(brchannel.ID)
 
 				continue
 			}
 
-			if u.isReplayExcluded(brchannel, channelName) {
+			switch {
+			case u.isReplayExcluded(brchannel, channelName):
 				logger.Debugf("Skipping history replay for excluded channel %s (%s)", channelName, brchannel.ID)
-			} else if !u.replaySyncHistory(brchannel, since, sinceStr, isReconnect) {
+				stats.addSkippedReplay()
+			case !u.replaySyncHistory(brchannel, since, sinceStr, isReconnect):
 				logger.Warnf("Replay of %s failed, keeping its saved position for the next startup", channelName)
 				u.clearPendingReplay(brchannel.ID)
 
 				continue
+			default:
+				stats.addReplayed()
 			}
 
 			u.clearPendingReplay(brchannel.ID)

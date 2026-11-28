@@ -84,7 +84,7 @@ func (c *Client) Room(roomID id.RoomID) (RoomInfo, bool) {
 		c.healRoomName(c.ctx, roomID, ch)
 	}
 
-	if direct && members <= 1 {
+	if direct && c.skipUnjoinedDirectLocked(roomID, members) {
 		return RoomInfo{}, false
 	}
 
