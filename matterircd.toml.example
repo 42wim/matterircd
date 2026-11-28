@@ -51,8 +51,7 @@ gops = false
 # right away.
 # A message that is being kept when you /part its channel, /quit or get
 # disconnected is sent right away as well, so it doesn't get lost.
-# Default 0 (minimum 100; any value below 100 is raised to 100).
-# Depending on how fast you type, 2500 is a good value for pasting.
+# Depending on how fast you type, 2500 is a good value for pasting (default 0 - minimum 100; any value below 100 is raised to 100)
 #PasteBufferTimeout = 2500
 
 # Hard-split words and URLs that exceed IRC's maximum line length limit (512 bytes).
@@ -119,9 +118,9 @@ gops = false
 #xai_token = "xai-..."       # alias: grok_token
 
 # For Gemini via Google Cloud Vertex AI (instead of Google AI Studio API key):
-#service_account_file = "/etc/matterircd/sa.json"  # default ""
-#project = "myproject-req-10375"                   # default "" (falls back to project_id in service_account_file)
-#location = "us"                                   # default "" ("", "global", or "us" uses aiplatform.googleapis.com)
+#service_account_file = "/etc/matterircd/sa.json"  # (default "")
+#project = "myproject-req-10375"                   # (default "", falls back to project_id in service_account_file)
+#location = "us"                                   # (default "", "", "global", or "us" uses aiplatform.googleapis.com)
 
 # Fallback base URL for the configured provider or local engines (alias: base_url; default "")
 #url = "http://localhost:11434/v1"
@@ -276,29 +275,28 @@ gops = false
 # Same as PrefixContext but with the message context at the end. (default false)
 #SuffixContext = false
 # If either PrefixContext or SuffixContext is enabled, specify which thread ID to use.
-# Default "" uses matterircd-generated 3-hex-digit IDs (000-fff).
 # Set to "mattermost" to use Mattermost's native message/parent thread IDs (@@<id>) instead,
-# or "mattermost+post" to also show the message post ID in addition to the parent thread ID.
+# or "mattermost+post" to also show the message post ID in addition to the parent thread ID (default "", uses matterircd-generated 3-hex-digit IDs 000-fff)
 #ThreadContext = "mattermost"
 # Deterministically colorize thread context tags using the IRC 99-color palette.
-# Valid options: "off" (default), "dark", "light", "auto", or "on" (alias for "auto").
+# Valid options: "off", "dark", "light", "auto", or "on" (alias for "auto") (default "off")
 #ThreadContextColor = "off"
-# Override the reply prefix glyph shown inside thread context tags (default "", uses "->" or "↪" when Unicode = true).
+# Override the reply prefix glyph shown inside thread context tags (default "", uses "->" or "↪" when Unicode = true)
 #ReplyPrefix = ""
 # Show Context for multi-line messages and only show it at the end. (default false)
 #ShowContextMulti = false
 # Quote in reply settings (@@<id> >@ msg, @@<thread> >@@<id> msg, and >@@<id> msg,
 # with optional length limits like >5l@@<id>, >6w@@<id>, >10c@@<id>). See prefixcontext.md.
-# Whether `@@<id> >@ msg` posts inside the original message's thread (default true).
+# Whether `@@<id> >@ msg` posts inside the original message's thread (default true)
 #QuoteThreaded = true
-# Author attribution in Markdown quotes (Mattermost/Slack): "displayname" (default), "nick", or "off" (disabled).
+# Author attribution in Markdown quotes (Mattermost/Slack): "displayname", "nick", or "off" (disabled) (default "displayname")
 #QuoteAuthor = "displayname"
 
 # This will show (mention yournick) after a message if it contains one of the words configured
 # in your mattermost "words that trigger mentions" notifications. (default false)
 #ShowMentions = false
 # Auto-highlight replies in threads you have participated in (posted, replied, or reacted to).
-# Valid options: "off" (default), "on" / "nick" (uses @yournick), or a custom tag (e.g. "@replied").
+# Valid options: "off", "on" / "nick" (uses @yournick), or a custom tag (e.g. "@replied") (default "off")
 #HighlightRepliedThreads = "off"
 # Number of replied threads tracked per session for HighlightRepliedThreads (default 100)
 #RepliedThreadsCacheSize = 100
@@ -424,7 +422,7 @@ gops = false
 #HideReplies = false
 #ShortenRepliesTo = 0
 
-# Threading, context & quoting (same as [mattermost]; ThreadContext default "", set to "slack" or "slack+post" for native IDs)
+# Threading, context & quoting (same as [mattermost]; set ThreadContext to "slack" or "slack+post" for native IDs, default "")
 #PrefixContext = false
 #SuffixContext = false
 #ShowContextMulti = false
@@ -504,7 +502,7 @@ gops = false
 #PrefixContext = false
 #SuffixContext = false
 #ShowContextMulti = false
-# ThreadContext default ""; set to "matrix" (or "matrix+post") to use Matrix event IDs
+# Set ThreadContext to "matrix" (or "matrix+post") to use Matrix event IDs (default "")
 #ThreadContext = "matrix"
 #ThreadContextColor = "off"
 #ReplyPrefix = ""
@@ -593,7 +591,7 @@ gops = false
 #Unicode = false
 #EnableIRCHexColors = false
 
-# Threading, replay & channel sync (ThreadContext default ""; set to "msteams" or "msteams+post" for native 16-char @@id refs)
+# Threading, replay & channel sync (set ThreadContext to "msteams" or "msteams+post" for native 16-char @@id refs, default "")
 #PrefixContext = false
 #SuffixContext = false
 #ShowContextMulti = false
@@ -677,14 +675,14 @@ gops = false
 #Unicode = false
 #EnableIRCHexColors = false
 
-# Threading, replay & channel sync (ThreadContext default ""; set to "googlechat" or "googlechat+post" for native 11-char @@id refs)
+# Threading, replay & channel sync (set ThreadContext to "googlechat" or "googlechat+post" for native 11-char @@id refs, default "")
 #PrefixContext = false
 #SuffixContext = false
 #ShowContextMulti = false
 #ThreadContext = "googlechat"
 #ThreadContextColor = "off"
 #ReplyPrefix = ""
-# QuoteThreaded defaults to false for googlechat (true for other bridges)
+# QuoteThreaded for googlechat (default false; true for other bridges)
 #QuoteThreaded = false
 #QuoteAuthor = "displayname"
 #ShowOnlyJoined = false
@@ -746,7 +744,7 @@ gops = false
 #MessageAttachmentShortFieldMaxLineLength = 100
 #MessageAttachmentOmitFieldTitles = false
 
-# Threading, replay & channel sync (ThreadContext default ""; set to "rocketchat" or "rocketchat+post" for native 17-char @@id refs)
+# Threading, replay & channel sync (set ThreadContext to "rocketchat" or "rocketchat+post" for native 17-char @@id refs, default "")
 #PrefixContext = false
 #SuffixContext = false
 #ShowContextMulti = false
