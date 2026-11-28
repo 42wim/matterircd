@@ -1414,6 +1414,11 @@ func (m *Matrix) GetChannelCount() int {
 	return len(m.mc.Rooms())
 }
 
+// UsersPartial implements bridge.PartialUserLoader (Matrix only caches users from joined rooms).
+func (m *Matrix) UsersPartial() (bool, int) {
+	return true, 0
+}
+
 func (m *Matrix) GetUser(ctx context.Context, userID string) *bridge.UserInfo {
 	uid, ok := m.resolveUserID(userID)
 	if !ok {

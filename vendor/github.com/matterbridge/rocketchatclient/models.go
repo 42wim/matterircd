@@ -163,6 +163,7 @@ type Room struct {
 	Announcement string    `json:"announcement"`
 	Description  string    `json:"description"`
 	ReadOnly     bool      `json:"ro"`
+	Archived     bool      `json:"archived"`
 	Default      bool      `json:"default"`
 	UIDs         []string  `json:"uids"`
 	Usernames    []string  `json:"usernames"`
@@ -212,6 +213,7 @@ type Subscription struct {
 	FName      string    `json:"fname"`
 	Type       string    `json:"t"`
 	Open       bool      `json:"open"`
+	Archived   bool      `json:"archived"`
 	Alert      bool      `json:"alert"`
 	Unread     int       `json:"unread"`
 	Roles      []string  `json:"roles"`

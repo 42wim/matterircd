@@ -1609,9 +1609,23 @@ func (u *User) joinUsersChannel(br bridge.Bridger) {
 		}
 
 		if count > 0 {
-			u.sendServerNotice(fmt.Sprintf("loaded %d users", count))
+			u.sendServerNotice(formatUsersLoadedNotice(br, count))
 		}
 	}
+}
+
+func formatUsersLoadedNotice(br bridge.Bridger, count int) string {
+	if loader, ok := br.(bridge.PartialUserLoader); ok {
+		if partial, serverTotal := loader.UsersPartial(); partial {
+			if serverTotal > count {
+				return fmt.Sprintf("loaded %d of %d users (partial; additional users loaded on demand)", count, serverTotal)
+			}
+
+			return fmt.Sprintf("loaded %d users (partial; additional users loaded on demand)", count)
+		}
+	}
+
+	return fmt.Sprintf("loaded %d users", count)
 }
 
 func (u *User) backfillJoinedChannelUsers(br bridge.Bridger) {

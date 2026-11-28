@@ -894,6 +894,11 @@ func (g *GoogleChat) GetChannelCount() int {
 	return g.gc.GetChannelCount()
 }
 
+// UsersPartial implements bridge.PartialUserLoader (Google Chat only caches users from joined conversations).
+func (g *GoogleChat) UsersPartial() (bool, int) {
+	return true, 0
+}
+
 func (g *GoogleChat) GetChannelName(_ context.Context, channelID string) string {
 	if channelID == "" || strings.HasPrefix(channelID, "&") || strings.HasPrefix(channelID, "#") {
 		return channelID
