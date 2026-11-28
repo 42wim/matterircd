@@ -608,7 +608,7 @@ func (u *User) createService(nick string, what string) {
 
 func (u *User) createLoginServices() {
 	for _, svc := range loginServices {
-		u.createService(svc, "loginservice")
+		u.createService(svc, "systemservice")
 	}
 }
 

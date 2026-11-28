@@ -1537,7 +1537,10 @@ func (u *User) createUserFromInfo(info *bridge.UserInfo) *User {
 	// Use nil to avoid anchoring the TCP connection
 	ghost := NewUser(nil)
 	ghost.UserInfo = info
-	ghost.Nick = u.sanitizeNick(ghost.Nick)
+
+	if info.Host != serviceName {
+		ghost.Nick = u.sanitizeNick(ghost.Nick)
+	}
 
 	u.Srv.Add(ghost)
 

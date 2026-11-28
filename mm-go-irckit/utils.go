@@ -88,11 +88,22 @@ func sanitizeNick(nick string, allowColon bool) string {
 	return nick
 }
 
+func isReservedServiceNick(nick string) bool {
+	lower := strings.ToLower(nick)
+
+	return lower == "matterircd" || isServiceBot(lower)
+}
+
 func (u *User) sanitizeNick(nick string) string {
 	br := u.currentBridge()
 
 	// The bridge decides once per session, so nicks stay stable across config reloads.
 	c, ok := br.(interface{ NickAllowsColon() bool })
 
-	return sanitizeNick(nick, ok && c.NickAllowsColon())
+	sanitized := sanitizeNick(nick, ok && c.NickAllowsColon())
+	if isReservedServiceNick(sanitized) {
+		return sanitized + "_"
+	}
+
+	return sanitized
 }

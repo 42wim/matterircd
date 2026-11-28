@@ -2243,6 +2243,8 @@ func CmdWhois(s Server, u *User, msg *irc.Message) error {
 	who := msg.Params[0]
 	if _, ok := s.HasUser(msg.Params[0]); ok { //nolint:nestif
 		other, _ := s.HasUser(who)
+		br := u.currentBridge()
+		isLocalService := other.Conn == nil && other.Host == serviceName
 
 		var r []*irc.Message
 
@@ -2281,13 +2283,15 @@ func CmdWhois(s Server, u *User, msg *irc.Message) error {
 			}
 		}
 
-		remoteChannels, err := u.br.GetUserChannels(u.ctx, other.User)
-		if err == nil {
-			for _, name := range remoteChannels {
-				cleanName := strings.TrimPrefix(name, "#")
-				if _, ok := seen[cleanName]; !ok {
-					seen[cleanName] = struct{}{}
-					otherChannels = append(otherChannels, "#"+cleanName)
+		if br != nil && !isLocalService {
+			remoteChannels, err := br.GetUserChannels(u.ctx, other.User)
+			if err == nil {
+				for _, name := range remoteChannels {
+					cleanName := strings.TrimPrefix(name, "#")
+					if _, ok := seen[cleanName]; !ok {
+						seen[cleanName] = struct{}{}
+						otherChannels = append(otherChannels, "#"+cleanName)
+					}
 				}
 			}
 		}
@@ -2329,7 +2333,10 @@ func CmdWhois(s Server, u *User, msg *irc.Message) error {
 			})
 		}
 
-		otherUser := u.br.GetUser(u.ctx, other.User)
+		var otherUser *bridge.UserInfo
+		if br != nil && !isLocalService {
+			otherUser = br.GetUser(u.ctx, other.User)
+		}
 
 		if otherUser != nil && !strings.Contains(otherUser.Roles, "bot") {
 			if otherUser.Email != "" {
@@ -2369,53 +2376,64 @@ func CmdWhois(s Server, u *User, msg *irc.Message) error {
 			})
 		}
 
-		if detailer, ok := u.br.(bridge.UserDetailer); ok {
-			photo, secure := detailer.UserDetails(u.ctx, other.User)
+		if br != nil && !isLocalService {
+			if detailer, ok := br.(bridge.UserDetailer); ok {
+				photo, secure := detailer.UserDetails(u.ctx, other.User)
 
-			if photo != "" {
-				r = append(r, &irc.Message{
-					Prefix:   s.Prefix(),
-					Params:   []string{u.Nick, other.Nick},
-					Command:  RPL_WHOISSPECIAL,
-					Trailing: "photo: " + photo,
-				})
+				if photo != "" {
+					r = append(r, &irc.Message{
+						Prefix:   s.Prefix(),
+						Params:   []string{u.Nick, other.Nick},
+						Command:  RPL_WHOISSPECIAL,
+						Trailing: "photo: " + photo,
+					})
+				}
+
+				if secure {
+					r = append(r, &irc.Message{
+						Prefix:   s.Prefix(),
+						Params:   []string{u.Nick, other.Nick},
+						Command:  RPL_WHOISSPECIAL,
+						Trailing: "secure: verified",
+					})
+				}
 			}
 
-			if secure {
-				r = append(r, &irc.Message{
-					Prefix:   s.Prefix(),
-					Params:   []string{u.Nick, other.Nick},
-					Command:  RPL_WHOISSPECIAL,
-					Trailing: "secure: verified",
-				})
+			status, _ := br.StatusUser(u.ctx, other.User)
+
+			if status != "" {
+				if !br.IsOnline(status) {
+					r = append(r, &irc.Message{
+						Prefix:   s.Prefix(),
+						Params:   []string{u.Nick, other.Nick},
+						Command:  irc.RPL_AWAY,
+						Trailing: utils.EmojiReplaceAliases(status, br.FormatterConfig().CustomEmoji),
+					})
+				} else if status != statusOnline {
+					r = append(r, &irc.Message{
+						Prefix:   s.Prefix(),
+						Params:   []string{u.Nick, other.Nick},
+						Command:  RPL_WHOISSPECIAL,
+						Trailing: utils.EmojiReplaceAliases(status, br.FormatterConfig().CustomEmoji),
+					})
+				}
 			}
 		}
 
-		status, _ := u.br.StatusUser(u.ctx, other.User)
-
-		if status != "" {
-			if !u.br.IsOnline(status) {
-				r = append(r, &irc.Message{
-					Prefix:   s.Prefix(),
-					Params:   []string{u.Nick, other.Nick},
-					Command:  irc.RPL_AWAY,
-					Trailing: utils.EmojiReplaceAliases(status, u.br.FormatterConfig().CustomEmoji),
-				})
-			} else if status != statusOnline {
-				r = append(r, &irc.Message{
-					Prefix:   s.Prefix(),
-					Params:   []string{u.Nick, other.Nick},
-					Command:  RPL_WHOISSPECIAL,
-					Trailing: utils.EmojiReplaceAliases(status, u.br.FormatterConfig().CustomEmoji),
-				})
-			}
-		}
-
-		if isServiceUser(other) || strings.Contains(other.Roles, "bot") || (otherUser != nil && strings.Contains(otherUser.Roles, "bot")) {
+		if isLocalService {
+			r = append(r, &irc.Message{
+				Prefix:   s.Prefix(),
+				Params:   []string{u.Nick, other.Nick},
+				Command:  irc.RPL_WHOISOPERATOR,
+				Trailing: "is a Network Service",
+			})
+		} else if strings.Contains(other.Roles, "bot") || (otherUser != nil && strings.Contains(otherUser.Roles, "bot")) {
 			protocol := "Mattermost"
 
-			if p := u.br.Protocol(); p != "" {
-				protocol = strings.ToUpper(p[:1]) + p[1:]
+			if br != nil {
+				if p := br.Protocol(); p != "" {
+					protocol = strings.ToUpper(p[:1]) + p[1:]
+				}
 			}
 
 			r = append(r, &irc.Message{
