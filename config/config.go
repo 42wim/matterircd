@@ -673,27 +673,38 @@ func (c *Config) Mastodon() *MastodonConfig {
 }
 
 func setDefaults(v *viper.Viper) {
+	v.SetDefault("HandshakeTimeout", 10)
+	v.SetDefault("ClientTimeout", 10)
 	v.SetDefault("HardLineSplit", true)
 	v.SetDefault("MaxLineLength", 460)
 	v.SetDefault("ServerTime", false)
 	v.SetDefault("AwayCooldown", "20m")
 	v.SetDefault("SyncAwayStatus", true)
 
-	v.SetDefault("mattermost.JoinReplayDuration", "15m")
-	v.SetDefault("slack.JoinReplayDuration", "15m")
-	v.SetDefault("matrix.JoinReplayDuration", "15m")
-	v.SetDefault("msteams.JoinReplayDuration", "15m")
-	v.SetDefault("googlechat.JoinReplayDuration", "15m")
+	v.SetDefault("mattermost.LastViewedSaveFile", "matterircd-lastsaved.db")
 	v.SetDefault("matrix.ReplaceColonChar", "[]")
-	v.SetDefault("rocketchat.JoinReplayDuration", "15m")
+	v.SetDefault("msteams.AccountType", "auto")
+	v.SetDefault("googlechat.AccountType", "auto")
 
-	for _, section := range []string{"mattermost", "slack", "mastodon", "matrix", "msteams", "googlechat", "rocketchat"} {
+	sharedSections := []string{"mattermost", "slack", "matrix", "msteams", "googlechat", "rocketchat"}
+	for _, section := range sharedSections {
+		v.SetDefault(section+".ReplayStrategy", "hybrid")
+		v.SetDefault(section+".JoinReplayDuration", "15m")
+		v.SetDefault(section+".MaxReplayDuration", "744h")
+		v.SetDefault(section+".LazyJoinDuration", "504h")
+		v.SetDefault(section+".HeavySyncThreshold", "15m")
+		v.SetDefault(section+".MessageAttachmentShortFieldMaxLineLength", 100)
+	}
+
+	allSections := append([]string{"mastodon"}, sharedSections...)
+	for _, section := range allSections {
 		v.SetDefault(section+".ThreadContextColor", "off")
 		v.SetDefault(section+".HighlightRepliedThreads", "off")
 		v.SetDefault(section+".RepliedThreadsCacheSize", 100)
 		v.SetDefault(section+".QuoteThreaded", section != "googlechat")
 		v.SetDefault(section+".QuoteAuthor", "displayname")
 		v.SetDefault(section+".MarkdownLinkText", "\x1f")
+		v.SetDefault(section+".PreserveNewLines", "all")
 	}
 }
 
