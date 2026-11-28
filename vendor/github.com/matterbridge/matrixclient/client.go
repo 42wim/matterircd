@@ -246,7 +246,12 @@ func (c *Client) logInitialSyncSummary() {
 		ch.Lock()
 		_, inferred := c.inferredDirectLocked(ch)
 		isDirect := ch.IsDirect || inferred
+		members := len(ch.Members)
 		ch.Unlock()
+
+		if isDirect && c.skipUnjoinedDirectLocked(roomID, members) {
+			continue
+		}
 
 		if isDirect {
 			directMessages++
@@ -875,8 +880,10 @@ func (c *Client) Rooms() []RoomInfo {
 			c.healRoomName(c.ctx, roomID, ch)
 		}
 
-		// DM associations carry no members, so a direct room may not have any cached yet.
-		if direct && members <= 1 {
+		// m.direct can list rooms we never joined or left earlier; exclude unjoined DMs
+		// while keeping joined DMs where the peer left (members == 1) so final messages
+		// can still be replayed.
+		if direct && c.skipUnjoinedDirectLocked(roomID, members) {
 			continue
 		}
 
@@ -890,6 +897,22 @@ func (c *Client) Rooms() []RoomInfo {
 	}
 
 	return rooms
+}
+
+// skipUnjoinedDirectLocked reports whether a direct room lacks enough membership
+// state to be listed. c must be read-locked.
+func (c *Client) skipUnjoinedDirectLocked(roomID id.RoomID, members int) bool {
+	if members == 0 {
+		return true
+	}
+
+	if members == 1 {
+		_, joined := c.joinedRooms[roomID]
+
+		return !joined
+	}
+
+	return false
 }
 
 // roomName converts an alias to a channel name, dropping the default provider.

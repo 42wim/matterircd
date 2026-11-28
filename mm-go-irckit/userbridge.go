@@ -1846,6 +1846,18 @@ func (u *User) addUsersToChannels() {
 		}
 		u.eventLoopMutex.Unlock()
 
+		// Only announce completion if it was a heavy sync and wasn't aborted
+		if isHeavySync && u.ctx != nil && u.ctx.Err() == nil {
+			duration := time.Since(syncStartTime).Round(time.Second)
+			summary := formatSyncSummary(&stats, duration)
+			logger.Info(summary)
+
+			// We could have logged out in the meantime.
+			if br := u.currentBridge(); br != nil {
+				u.sendServerNotice(summary + ".")
+			}
+		}
+
 		// Initial channel sync and history replay are complete; join &messages, then
 		// populate and join &users (unless an AsyncUserLoader bridge is still
 		// prefetching users in the background).
@@ -1857,18 +1869,6 @@ func (u *User) addUsersToChannels() {
 
 			u.initialSyncDone.Store(true)
 			u.syncUsersChannel()
-		}
-
-		// Only announce completion if it was a heavy sync and wasn't aborted
-		if isHeavySync && u.ctx != nil && u.ctx.Err() == nil {
-			duration := time.Since(syncStartTime).Round(time.Second)
-			summary := formatSyncSummary(&stats, duration)
-			logger.Info(summary)
-
-			// We could have logged out in the meantime.
-			if br := u.currentBridge(); br != nil {
-				u.sendServerNotice(summary + ".")
-			}
 		}
 	}()
 
