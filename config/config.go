@@ -108,7 +108,8 @@ type GlobalConfig struct {
 	DisableSendTyping bool
 	ServerTime        bool
 
-	AwayCooldown time.Duration
+	AwayCooldown   time.Duration
+	SyncAwayStatus bool
 }
 
 type BridgeConfig struct {
@@ -512,7 +513,8 @@ func (c *Config) buildRuntimeCfg() *RuntimeConfig {
 			DisableSendTyping: c.v.GetBool("DisableSendTyping"),
 			ServerTime:        c.v.GetBool("ServerTime"),
 
-			AwayCooldown: c.v.GetDuration("AwayCooldown"),
+			AwayCooldown:   c.v.GetDuration("AwayCooldown"),
+			SyncAwayStatus: c.v.GetBool("SyncAwayStatus"),
 		},
 
 		AI: aiCfg,
@@ -670,19 +672,12 @@ func (c *Config) Mastodon() *MastodonConfig {
 	return &c.Current().Mastodon
 }
 
-func Load(cfgfile string, flags *pflag.FlagSet) (*Config, error) {
-	v := viper.New()
-	v.SetConfigFile(cfgfile)
-
-	v.SetEnvPrefix("matterircd")
-	v.SetEnvKeyReplacer(strings.NewReplacer(".", "_", "-", "_"))
-	// use environment variables
-	v.AutomaticEnv()
-
+func setDefaults(v *viper.Viper) {
 	v.SetDefault("HardLineSplit", true)
 	v.SetDefault("MaxLineLength", 460)
 	v.SetDefault("ServerTime", false)
 	v.SetDefault("AwayCooldown", "20m")
+	v.SetDefault("SyncAwayStatus", true)
 
 	v.SetDefault("mattermost.JoinReplayDuration", "15m")
 	v.SetDefault("slack.JoinReplayDuration", "15m")
@@ -700,6 +695,18 @@ func Load(cfgfile string, flags *pflag.FlagSet) (*Config, error) {
 		v.SetDefault(section+".QuoteAuthor", "displayname")
 		v.SetDefault(section+".MarkdownLinkText", "\x1f")
 	}
+}
+
+func Load(cfgfile string, flags *pflag.FlagSet) (*Config, error) {
+	v := viper.New()
+	v.SetConfigFile(cfgfile)
+
+	v.SetEnvPrefix("matterircd")
+	v.SetEnvKeyReplacer(strings.NewReplacer(".", "_", "-", "_"))
+	// use environment variables
+	v.AutomaticEnv()
+
+	setDefaults(v)
 
 	c := &Config{
 		v: v,

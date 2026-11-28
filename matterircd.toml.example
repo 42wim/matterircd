@@ -72,6 +72,10 @@ PasteBufferTimeout = 2500
 # Cooldown period before resending RPL_AWAY for a user whose away status has not changed
 AwayCooldown = "20m"
 
+# Sync remote away/online status changes from the chat backend to IRC (RPL_NOWAWAY / RPL_UNAWAY).
+# Set to false to keep IRC away state strictly controlled by IRC /away commands. (default: true)
+#SyncAwayStatus = true
+
 
 ###################################
 ##### EXPERIMENTAL AI EXAMPLE #####

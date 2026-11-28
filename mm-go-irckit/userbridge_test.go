@@ -1,6 +1,7 @@
 package irckit
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"io"
@@ -16,6 +17,7 @@ import (
 	"github.com/42wim/matterircd/bridge"
 	"github.com/42wim/matterircd/config"
 	"github.com/sirupsen/logrus"
+	"github.com/sorcix/irc"
 	"github.com/spf13/pflag"
 	"github.com/stretchr/testify/assert"
 )
@@ -49,6 +51,7 @@ type replayTestBridge struct {
 
 	mu          sync.Mutex
 	viewedCalls []string
+	statusCalls []string
 }
 
 func (b *replayTestBridge) Protocol() string {
@@ -130,6 +133,18 @@ func (b *replayTestBridge) UpdateLastViewed(_ context.Context, channelID string)
 }
 
 func (b *replayTestBridge) Logout(_ context.Context) error {
+	return nil
+}
+
+func (b *replayTestBridge) HasCustomStatus(_ string) bool {
+	return false
+}
+
+func (b *replayTestBridge) SetStatus(_ context.Context, status string) error {
+	b.mu.Lock()
+	b.statusCalls = append(b.statusCalls, status)
+	b.mu.Unlock()
+
 	return nil
 }
 
@@ -739,4 +754,107 @@ func TestShouldShedEvent(t *testing.T) {
 	assert.True(t, u.shouldShedEvent(ch, otherStatusEv))
 	assert.False(t, u.shouldShedEvent(ch, selfStatusEv))
 	assert.False(t, u.shouldShedEvent(ch, msgEv))
+}
+
+type recordNetConn struct {
+	nopNetConn
+
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (c *recordNetConn) Write(p []byte) (int, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	return c.buf.Write(p)
+}
+
+func (c *recordNetConn) take() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	s := c.buf.String()
+	c.buf.Reset()
+
+	return s
+}
+
+func newRecordingTestUserBridge(t *testing.T, tomlContent string, br *replayTestBridge) (*User, *recordNetConn) {
+	t.Helper()
+
+	u, _ := newTestUserBridge(t, tomlContent, br)
+
+	rc := &recordNetConn{}
+	u.Conn = &conn{
+		Conn:    rc,
+		Encoder: irc.NewEncoder(rc),
+		Decoder: irc.NewDecoder(rc),
+	}
+
+	return u, rc
+}
+
+func TestSyncAwayStatusEnabled(t *testing.T) {
+	br := &replayTestBridge{protocol: serviceMattermost}
+	u, rc := newRecordingTestUserBridge(t, "", br)
+
+	assert.True(t, u.cfg.Current().SyncAwayStatus)
+
+	u.handleStatusChangeEvent(&bridge.StatusChangeEvent{UserID: testBridgeUser, Status: statusAway})
+	assert.True(t, u.away.Load())
+	assert.Contains(t, rc.take(), " 306 ")
+
+	u.handleStatusChangeEvent(&bridge.StatusChangeEvent{UserID: testBridgeUser, Status: statusOnline})
+	assert.False(t, u.away.Load())
+	assert.Contains(t, rc.take(), " 305 ")
+
+	// CmdAway updates u.away so the echoed status_change does not duplicate 306.
+	err := CmdAway(u.Srv, u, &irc.Message{Command: irc.AWAY, Trailing: "not here"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	assert.True(t, u.away.Load())
+	assert.Contains(t, rc.take(), " 306 ")
+
+	u.handleStatusChangeEvent(&bridge.StatusChangeEvent{UserID: testBridgeUser, Status: statusAway})
+	assert.Empty(t, rc.take())
+}
+
+func TestSyncAwayStatusDisabled(t *testing.T) {
+	br := &replayTestBridge{protocol: serviceMattermost}
+	u, rc := newRecordingTestUserBridge(t, "SyncAwayStatus = false\n", br)
+
+	assert.False(t, u.cfg.Current().SyncAwayStatus)
+
+	// Remote away does not mark IRC user away.
+	u.handleStatusChangeEvent(&bridge.StatusChangeEvent{UserID: testBridgeUser, Status: statusAway})
+	assert.False(t, u.away.Load())
+	assert.Empty(t, rc.take())
+
+	// Explicit IRC /away marks away and updates backend status.
+	err := CmdAway(u.Srv, u, &irc.Message{Command: irc.AWAY, Trailing: "not here"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	assert.True(t, u.away.Load())
+	assert.Contains(t, rc.take(), " 306 ")
+
+	// Remote online does not un-away the IRC user or send 305.
+	u.handleStatusChangeEvent(&bridge.StatusChangeEvent{UserID: testBridgeUser, Status: statusOnline})
+	assert.True(t, u.away.Load())
+	assert.Empty(t, rc.take())
+
+	// Explicit IRC /away (unset) marks online and sends 305.
+	err = CmdAway(u.Srv, u, &irc.Message{Command: irc.AWAY})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	assert.False(t, u.away.Load())
+	assert.Contains(t, rc.take(), " 305 ")
+
+	assert.Equal(t, []string{statusAway, statusOnline}, br.statusCalls)
 }

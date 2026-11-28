@@ -49,14 +49,14 @@ func CmdAway(s Server, u *User, msg *irc.Message) error {
 	if msg.Trailing == "" {
 		u.away.Store(false)
 
-		_ = u.br.SetStatus(u.ctx, "online")
+		_ = u.br.SetStatus(u.ctx, statusOnline)
 
 		return s.EncodeMessage(u, irc.RPL_UNAWAY, []string{u.Nick}, "You are no longer marked as being away")
 	}
 
 	u.away.Store(true)
 
-	_ = u.br.SetStatus(u.ctx, "away")
+	_ = u.br.SetStatus(u.ctx, statusAway)
 
 	return s.EncodeMessage(u, irc.RPL_NOWAWAY, []string{u.Nick}, "You have been marked as being away")
 }
@@ -2385,7 +2385,7 @@ func CmdWhois(s Server, u *User, msg *irc.Message) error {
 					Command:  irc.RPL_AWAY,
 					Trailing: utils.EmojiReplaceAliases(status, u.br.FormatterConfig().CustomEmoji),
 				})
-			} else if status != "online" { //nolint:goconst
+			} else if status != statusOnline {
 				r = append(r, &irc.Message{
 					Prefix:   s.Prefix(),
 					Params:   []string{u.Nick, other.Nick},
