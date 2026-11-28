@@ -12,7 +12,7 @@ require (
 	github.com/kenshaw/emoji v0.6.2
 	github.com/matterbridge/googlechatclient v0.0.0-20261128210236-fc86688ea069
 	github.com/matterbridge/logrus-prefixed-formatter v0.5.3-0.20200523233437-d971309a77ba
-	github.com/matterbridge/matrixclient v0.0.0-20261128210246-7d12713e9423
+	github.com/matterbridge/matrixclient v0.0.0-20261128214124-16208bc6a65c
 	github.com/matterbridge/matterclient v0.0.0-20261128204423-06b5a0c81429
 	github.com/matterbridge/msteamsclient v0.0.0-20261128205828-a9cb0f9bb43b
 	github.com/matterbridge/rocketchatclient v0.0.0-20261128205550-3298721b8149
