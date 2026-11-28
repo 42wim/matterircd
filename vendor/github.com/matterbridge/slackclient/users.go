@@ -68,7 +68,7 @@ func (c *Client) InitUsersContext(ctx context.Context) {
 
 	if ctx.Err() == nil {
 		c.usersLoaded.Store(true)
-		c.logger.Debugf("users.list loaded %d user(s)", loaded)
+		c.logger.Infof("found %d users%s", loaded, c.teamLogSuffix())
 	}
 }
 

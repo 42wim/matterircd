@@ -70,8 +70,42 @@ func (c *Client) UpdateChannels(ctx context.Context) error {
 
 	// Best-effort member roster fetch for Spaces that did not include full member lists in paginated_world.
 	c.syncSpaceMembersIfNeeded(ctx, seenConvs)
+	c.logChannelsSummary()
 
 	return nil
+}
+
+func (c *Client) logChannelsSummary() {
+	c.Users.mu.RLock()
+
+	var joinedChannels, directMessages int
+
+	for id := range c.Users.joinedChannels {
+		conv, ok := c.Users.conversations[id]
+		if !ok {
+			continue
+		}
+
+		switch conv.Type {
+		case ConversationDM, ConversationGroupDM, ConversationSelfNote:
+			directMessages++
+		default:
+			joinedChannels++
+		}
+	}
+
+	userCount := len(c.Users.users)
+
+	c.Users.mu.RUnlock()
+
+	if c.initialSyncLogged.CompareAndSwap(false, true) {
+		c.logger.Infof("found %d channels for user (%d channels, %d DMs/GMs)",
+			joinedChannels+directMessages, joinedChannels, directMessages)
+		c.logger.Infof("found %d users", userCount)
+	} else {
+		c.logger.Debugf("found %d channels for user (%d channels, %d DMs/GMs)",
+			joinedChannels+directMessages, joinedChannels, directMessages)
+	}
 }
 
 func (c *Client) collectMissingUserIDs(memberIDs []string, seen map[string]struct{}, missing *[]string) {

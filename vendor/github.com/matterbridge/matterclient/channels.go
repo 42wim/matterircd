@@ -1288,6 +1288,7 @@ func (m *Client) updatePublicChannels(ctx context.Context, teamID string) error 
 
 	idx := 0
 	retryCount := 0
+	total := 0
 
 	for {
 		if m.IsAborted(ctx) {
@@ -1336,15 +1337,31 @@ func (m *Client) updatePublicChannels(ctx context.Context, teamID string) error 
 			return jsonErr
 		}
 
+		total += len(page)
 		isLast := count < batchSize
 		m.cachePublicChannelsPage(teamID, page, isLast)
 
 		if isLast {
+			m.logPublicChannelsFound(ctx, teamID, total)
+
 			return nil
 		}
 
 		idx++
 	}
+}
+
+func (m *Client) logPublicChannelsFound(ctx context.Context, teamID string, count int) {
+	if !m.LazyPublicChannels {
+		return
+	}
+
+	teamName := m.GetTeamName(ctx, teamID)
+	if teamName == "" {
+		teamName = teamID
+	}
+
+	m.logger.Infof("found %d public channels in team %s", count, teamName)
 }
 
 func (m *Client) cachePublicChannelsPage(teamID string, page []ChannelSummary, isLast bool) {

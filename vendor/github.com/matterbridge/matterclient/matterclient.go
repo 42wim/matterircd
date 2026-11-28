@@ -378,7 +378,7 @@ func (m *Client) Login(ctx context.Context) error {
 		}
 	}
 
-	err = m.initUserChannels(ctx)
+	err = m.initUserChannels(ctx, firstConnection)
 	if err != nil {
 		return err
 	}
@@ -765,7 +765,11 @@ func (m *Client) registerTeam(team *model.Team) bool {
 
 	existingTeam, exists := m.OtherTeams[team.Id]
 	if team.Name == m.Credentials.Team {
-		m.logger.Debugf("found our team %s (id: %s)", team.Name, team.Id)
+		if !exists {
+			m.logger.Infof("found our team %s (id: %s)", team.Name, team.Id)
+		} else {
+			m.logger.Debugf("found our team %s (id: %s)", team.Name, team.Id)
+		}
 	}
 
 	needUsers := !exists || existingTeam.LastUserSync.IsZero() ||
@@ -875,7 +879,7 @@ func (m *Client) fetchTeamUsers(ctx context.Context, team *model.Team) error {
 		}
 	}
 
-	m.logger.Debugf("found %d users in team %s", len(teamUsers), team.Name)
+	m.logger.Infof("found %d users in team %s", len(teamUsers), team.Name)
 
 	m.Users.mu.Lock()
 	if m.Users.teams == nil {
@@ -965,7 +969,7 @@ func (m *Client) prefetchTeamsUsers(ctx context.Context, teams []*model.Team) {
 	}
 }
 
-func (m *Client) initUserChannels(ctx context.Context) error {
+func (m *Client) initUserChannels(ctx context.Context, firstConnection bool) error {
 	err := m.UpdateChannels(ctx)
 	if err != nil {
 		return err
@@ -979,6 +983,11 @@ func (m *Client) initUserChannels(ctx context.Context) error {
 	}
 
 	m.RUnlock()
+
+	logf := m.logger.Debugf
+	if firstConnection {
+		logf = m.logger.Infof
+	}
 
 	m.Users.mu.RLock()
 	defer m.Users.mu.RUnlock()
@@ -1003,11 +1012,11 @@ func (m *Client) initUserChannels(ctx context.Context) error {
 			}
 		}
 
-		m.logger.Debugf("found %d channels for user (%d channels, %d DMs/GMs) in team %s",
+		logf("found %d channels for user (%d channels, %d DMs/GMs) in team %s",
 			joinedChannels+directMessages, joinedChannels, directMessages, t.Team.Name)
 
 		if !m.LazyPublicChannels {
-			m.logger.Debugf("found %d public channels in team %s", publicCount, t.Team.Name)
+			logf("found %d public channels in team %s", publicCount, t.Team.Name)
 		}
 	}
 
