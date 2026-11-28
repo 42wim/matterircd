@@ -785,14 +785,21 @@ func TestSlackDirectoryURL(t *testing.T) {
 	otherTeamUser := &slack.User{ID: "U3", Name: "partner", TeamID: "T2"}
 	otherProfileTeamUser := &slack.User{ID: "U4", Name: "partner2", Profile: slack.UserProfile{Team: "T2"}}
 	noTeamUser := &slack.User{ID: "U5", Name: "minimal"}
+	botUser := &slack.User{ID: "U6", Name: "mybot", TeamID: "T1", IsBot: true}
+	slackbotUser := &slack.User{ID: "USLACKBOT", Name: "slackbot", TeamID: "T1"}
 
 	// Without DefaultWorkspace: local users and users without TeamID get the URL;
-	// Slack Connect strangers and users from other teams do not.
+	// Slack Connect strangers, bots, and users from other teams do not.
 	assert.Equal(t, "https://directory.mydomain.local/people/hloeung", slackDirectoryURL(localUser, "hloeung", "T1", "myorg", rc))
 	assert.Equal(t, "https://directory.mydomain.local/people/minimal", slackDirectoryURL(noTeamUser, "minimal", "T1", "myorg", rc))
 	assert.Empty(t, slackDirectoryURL(strangerUser, "external", "T1", "myorg", rc))
 	assert.Empty(t, slackDirectoryURL(otherTeamUser, "partner", "T1", "myorg", rc))
 	assert.Empty(t, slackDirectoryURL(otherProfileTeamUser, "partner2", "T1", "myorg", rc))
+	assert.Empty(t, slackDirectoryURL(botUser, "mybot", "T1", "myorg", rc))
+	assert.Empty(t, slackDirectoryURL(slackbotUser, "slackbot", "T1", "myorg", rc))
+
+	assert.Equal(t, "bot", buildSlackUserInfo(slackbotUser, "slackbot", "T1", "", false).Roles)
+	assert.Equal(t, "bot", buildSlackUserInfo(botUser, "mybot", "T1", "", false).Roles)
 
 	// With DefaultWorkspace set by domain (or domain.slack.com) or team ID.
 	rc.Slack.DefaultWorkspace = "myorg"

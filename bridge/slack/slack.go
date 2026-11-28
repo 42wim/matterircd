@@ -29,6 +29,7 @@ const (
 	slackLastSentCacheSize   = 128
 	slackLastSentSummaryLen  = 90
 
+	slackbotUserID        = "USLACKBOT"
 	subTypeMessageChanged = "message_changed"
 	subTypeMessageDeleted = "message_deleted"
 	subTypePinAdded       = "pin_added"
@@ -982,7 +983,7 @@ func (s *Slack) msgAuthorGhost(ctx context.Context, m *slack.Msg) *bridge.UserIn
 	}
 
 	switch {
-	case m.User == "USLACKBOT" || (m.SubType == "bot_message" && m.BotID == "B01" && m.Username == ""):
+	case m.User == slackbotUserID || (m.SubType == "bot_message" && m.BotID == "B01" && m.Username == ""):
 		return &bridge.UserInfo{Nick: systemUser}
 	case m.User != "":
 		return s.GetUser(ctx, m.User)
@@ -2351,7 +2352,7 @@ func (s *Slack) resolveSlackPostGhost(rmsg *slack.MessageEvent) (*bridge.UserInf
 		userID = rmsg.SubMessage.User
 	}
 
-	isSlackbot := userID == "USLACKBOT" || (rmsg.SubType == "bot_message" && rmsg.BotID == "B01" && rmsg.Username == "")
+	isSlackbot := userID == slackbotUserID || (rmsg.SubType == "bot_message" && rmsg.BotID == "B01" && rmsg.Username == "")
 
 	if !isDM && isSlackbot {
 		return &bridge.UserInfo{Nick: systemUser}, true
@@ -2776,9 +2777,13 @@ func slackMentionKeys(slackuser *slack.User, nick string) []string {
 	return keys
 }
 
+func isSlackBotUser(slackuser *slack.User) bool {
+	return slackuser != nil && (slackuser.ID == slackbotUserID || slackuser.IsBot || slackuser.IsAppUser || slackuser.IsWorkflowBot)
+}
+
 func buildSlackUserInfo(slackuser *slack.User, nick, teamID, directoryURL string, me bool) *bridge.UserInfo {
 	roles := ""
-	if slackuser.IsBot || slackuser.IsAppUser || slackuser.IsWorkflowBot {
+	if isSlackBotUser(slackuser) {
 		roles = "bot"
 	}
 
@@ -2826,7 +2831,7 @@ func slackDirectoryURL(slackuser *slack.User, nick, teamID, teamDomain string, r
 		return ""
 	}
 
-	if slackuser.IsStranger {
+	if slackuser.IsStranger || isSlackBotUser(slackuser) {
 		return ""
 	}
 
