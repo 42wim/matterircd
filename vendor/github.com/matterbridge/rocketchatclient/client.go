@@ -37,6 +37,8 @@ type Client struct {
 
 	connected      atomic.Bool
 	ready          atomic.Bool
+	usersPartial   atomic.Bool
+	usersTotal     atomic.Int64
 	lastSync       atomic.Int64
 	lastDisconnect atomic.Int64
 

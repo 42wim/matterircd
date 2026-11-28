@@ -18,10 +18,17 @@ import (
 )
 
 const (
-	maxAPIRetries       = 5
-	defaultRateWait     = 3 * time.Second
-	maxRateLimitWait    = 60 * time.Second
-	userListPageLimit   = 100
+	maxAPIRetries     = 5
+	defaultRateWait   = 3 * time.Second
+	maxRateLimitWait  = 60 * time.Second
+	userListPageLimit = 100
+	// maxUserPrefetch caps full users.list background prefetching to avoid multi-hour
+	// crawls and oversized &users lists on massive public servers (mainly open.rocket.chat,
+	// which has 600k+ users and ~4.5s per 100-user page).
+	maxUserPrefetch     = 10000
+	userPrefetchWorkers = 4
+	userListActiveQuery = `{"active":true}`
+	userListFields      = `{"username":1,"name":1,"emails":1,"status":1,"statusConnection":1,"statusText":1,"type":1,"active":1,"roles":1,"utcOffset":1,"lastLogin":1}`
 	maxRoomMemberPages  = 5
 	roomMemberTimeout   = 15 * time.Second
 	defaultHistoryCount = 20
@@ -31,6 +38,7 @@ const (
 	meteorIDLen         = 17
 	base62Alphabet      = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
 	roomActionLeave     = "leave"
+	roomActionClose     = "close"
 	isoMillisLayout     = "2006-01-02T15:04:05.000Z"
 )
 
@@ -263,9 +271,18 @@ func (c *Client) GetRooms(ctx context.Context, updatedSince *time.Time) (*RoomsR
 
 // ListUsers fetches a page of workspace users using the server's default projection.
 func (c *Client) ListUsers(ctx context.Context, offset, count int) (*UsersListResponse, error) {
+	return c.listUsers(ctx, offset, count, false)
+}
+
+func (c *Client) listUsers(ctx context.Context, offset, count int, filtered bool) (*UsersListResponse, error) {
 	query := url.Values{}
 	query.Set("offset", strconv.Itoa(offset))
 	query.Set("count", strconv.Itoa(count))
+
+	if filtered {
+		query.Set("query", userListActiveQuery)
+		query.Set("fields", userListFields)
+	}
 
 	var resp UsersListResponse
 
@@ -793,7 +810,7 @@ func (c *Client) LeaveRoom(ctx context.Context, roomID string) error {
 
 	suffix := roomActionLeave
 	if roomType == RoomTypeDirect {
-		suffix = "close"
+		suffix = roomActionClose
 	}
 
 	endpoint, err := roomEndpoint(roomType, suffix)
@@ -809,13 +826,33 @@ func (c *Client) LeaveRoom(ctx context.Context, roomID string) error {
 
 	err = c.doJSON(ctx, http.MethodPost, endpoint, nil, req, nil, true)
 	if err != nil {
-		return err
+		if roomType == RoomTypeDirect || !isRoomArchivedError(err) {
+			return err
+		}
+
+		// Rocket.Chat rejects *.leave on archived rooms with error-room-archived;
+		// fall back to *.close to hide the subscription instead.
+		closeEndpoint, closeErr := roomEndpoint(roomType, roomActionClose)
+		if closeErr != nil {
+			return closeErr
+		}
+
+		err = c.doJSON(ctx, http.MethodPost, closeEndpoint, nil, req, nil, true)
+		if err != nil {
+			return err
+		}
 	}
 
 	_ = c.UnsubscribeRoom(ctx, roomID)
 	c.cache.removeSubscription(roomID)
 
 	return nil
+}
+
+func isRoomArchivedError(err error) bool {
+	var apiErr *APIError
+
+	return errors.As(err, &apiErr) && apiErr.Code == "error-room-archived"
 }
 
 // InviteUser invites userID to roomID.

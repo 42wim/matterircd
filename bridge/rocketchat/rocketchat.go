@@ -221,6 +221,15 @@ func (r *RocketChat) UsersReady() bool {
 	return r.usersReady.Load()
 }
 
+// UsersPartial implements bridge.PartialUserLoader.
+func (r *RocketChat) UsersPartial() (bool, int) {
+	if r.rc == nil {
+		return false, 0
+	}
+
+	return r.rc.UsersPartial()
+}
+
 // OnUsersLoaded implements rocketchatclient.UsersLoadedHandler.
 func (r *RocketChat) OnUsersLoaded() {
 	r.usersReady.Store(true)
@@ -1691,7 +1700,12 @@ func (r *RocketChat) GetChannels() []*bridge.ChannelInfo {
 	out := make([]*bridge.ChannelInfo, 0, len(rooms))
 
 	for _, room := range rooms {
-		if _, subbed := r.rc.Subscription(room.ID); !subbed {
+		sub, subbed := r.rc.Subscription(room.ID)
+		if !subbed {
+			continue
+		}
+
+		if room.Archived || sub.Archived || (!sub.Open && room.Type != rocketchatclient.RoomTypeDirect) {
 			continue
 		}
 

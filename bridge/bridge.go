@@ -296,6 +296,13 @@ type UserUpdateEvent struct {
 
 type UsersLoadedEvent struct{}
 
+// PartialUserLoader is optionally implemented by bridges whose cached user list
+// may be a subset of the server's full user directory (for example, when a
+// server is too large to prefetch in full or only room members are loaded).
+type PartialUserLoader interface {
+	UsersPartial() (partial bool, serverTotal int)
+}
+
 type StatusChangeEvent struct {
 	UserID string
 	Status string

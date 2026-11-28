@@ -891,6 +891,11 @@ func (m *MSTeams) GetChannelCount() int {
 	return len(m.mc.GetChannels())
 }
 
+// UsersPartial implements bridge.PartialUserLoader (Teams only caches users from joined conversations).
+func (m *MSTeams) UsersPartial() (bool, int) {
+	return true, 0
+}
+
 func (m *MSTeams) GetChannelName(_ context.Context, channelID string) string {
 	if channelID == "" || strings.HasPrefix(channelID, "&") || strings.HasPrefix(channelID, "#") {
 		return channelID

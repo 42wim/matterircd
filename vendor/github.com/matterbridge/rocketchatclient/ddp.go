@@ -1003,41 +1003,189 @@ func (c *Client) startUserPrefetch(ctx context.Context) {
 	})
 }
 
+// UsersPartial reports whether the cached user list is only a subset of the
+// server's user directory (for example when prefetching was capped or stopped
+// early), along with the server's reported total user count if known.
+func (c *Client) UsersPartial() (bool, int) {
+	return c.usersPartial.Load(), int(c.usersTotal.Load())
+}
+
 func (c *Client) prefetchUsers(ctx context.Context) {
 	defer c.wg.Done()
 	defer c.notifyUsersLoaded(ctx)
 
-	loaded := 0
+	if ctx.Err() != nil {
+		return
+	}
 
-	for {
+	firstResp, filtered, err := c.fetchFirstUsersPage(ctx)
+	if err != nil {
+		c.usersPartial.Store(true)
+
+		if ctx.Err() == nil {
+			c.logger.Warnf("users.list stopped after 0 user(s) (%s); continuing with lazy user lookups", err)
+		}
+
+		return
+	}
+
+	if firstResp.Total > 0 {
+		c.usersTotal.Store(int64(firstResp.Total))
+	}
+
+	c.cache.upsertUsers(firstResp.Users)
+
+	loaded := len(firstResp.Users)
+
+	if firstResp.Total > maxUserPrefetch {
+		c.usersPartial.Store(true)
+		c.logger.Infof("skipping full users.list prefetch (server has %d users > %d limit); using room members and lazy lookups",
+			firstResp.Total, maxUserPrefetch)
+
+		return
+	}
+
+	if loaded == 0 ||
+		(firstResp.Total > 0 && loaded >= firstResp.Total) ||
+		(firstResp.Total == 0 && loaded < userListPageLimit) {
+		c.logger.Infof("found %d users", loaded)
+
+		return
+	}
+
+	if firstResp.Total > 0 {
+		loaded, err = c.prefetchUsersConcurrent(ctx, loaded, firstResp.Total, filtered)
+	} else {
+		loaded, err = c.prefetchUsersSequential(ctx, loaded, filtered)
+	}
+
+	if err != nil {
+		c.usersPartial.Store(true)
+
+		if ctx.Err() == nil {
+			c.logger.Warnf("users.list stopped after %d user(s) (%s); continuing with lazy user lookups", loaded, err)
+		}
+
+		return
+	}
+
+	c.logger.Infof("found %d users", loaded)
+}
+
+func (c *Client) fetchFirstUsersPage(ctx context.Context) (*UsersListResponse, bool, error) {
+	pageCtx, cancel := context.WithTimeout(ctx, userPageTimeout)
+	resp, err := c.listUsers(pageCtx, 0, userListPageLimit, true)
+
+	cancel()
+
+	if err == nil {
+		return resp, true, nil
+	}
+
+	var apiErr *APIError
+	if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusBadRequest {
+		return nil, false, err
+	}
+
+	// Some Rocket.Chat deployments disallow query/fields parameters on users.list;
+	// fall back to an unfiltered request.
+	fallbackCtx, fallbackCancel := context.WithTimeout(ctx, userPageTimeout)
+	resp, err = c.listUsers(fallbackCtx, 0, userListPageLimit, false)
+
+	fallbackCancel()
+
+	return resp, false, err
+}
+
+func (c *Client) prefetchUsersConcurrent(ctx context.Context, pageSize, total int, filtered bool) (int, error) {
+	offsets := make([]int, 0, (total-pageSize+pageSize-1)/pageSize)
+	for offset := pageSize; offset < total; offset += pageSize {
+		offsets = append(offsets, offset)
+	}
+
+	fetchCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	jobs := make(chan int, len(offsets))
+	for _, off := range offsets {
+		jobs <- off
+	}
+
+	close(jobs)
+
+	var (
+		wg       sync.WaitGroup
+		mu       sync.Mutex
+		loaded   = pageSize
+		firstErr error
+	)
+
+	workers := min(userPrefetchWorkers, len(offsets))
+	for range workers {
+		wg.Go(func() {
+			for offset := range jobs {
+				if fetchCtx.Err() != nil {
+					return
+				}
+
+				pageCtx, pageCancel := context.WithTimeout(fetchCtx, userPageTimeout)
+				resp, err := c.listUsers(pageCtx, offset, pageSize, filtered)
+
+				pageCancel()
+
+				if err != nil {
+					mu.Lock()
+					if firstErr == nil {
+						firstErr = err
+
+						cancel()
+					}
+					mu.Unlock()
+
+					return
+				}
+
+				c.cache.upsertUsers(resp.Users)
+
+				mu.Lock()
+				loaded += len(resp.Users)
+				mu.Unlock()
+			}
+		})
+	}
+
+	wg.Wait()
+
+	return loaded, firstErr
+}
+
+func (c *Client) prefetchUsersSequential(ctx context.Context, loaded int, filtered bool) (int, error) {
+	for loaded < maxUserPrefetch {
 		if ctx.Err() != nil {
-			return
+			return loaded, ctx.Err()
 		}
 
 		pageCtx, cancel := context.WithTimeout(ctx, userPageTimeout)
-		usersResp, err := c.ListUsers(pageCtx, loaded, userListPageLimit)
+		usersResp, err := c.listUsers(pageCtx, loaded, userListPageLimit, filtered)
 
 		cancel()
 
 		if err != nil {
-			if ctx.Err() == nil {
-				c.logger.Warnf("users.list stopped after %d user(s) (%s); continuing with lazy user lookups", loaded, err)
-			}
-
-			return
+			return loaded, err
 		}
 
 		c.cache.upsertUsers(usersResp.Users)
 		loaded += len(usersResp.Users)
 
-		if len(usersResp.Users) == 0 ||
-			(usersResp.Total > 0 && loaded >= usersResp.Total) ||
-			(usersResp.Total == 0 && len(usersResp.Users) < userListPageLimit) {
-			c.logger.Infof("found %d users", loaded)
-
-			return
+		if len(usersResp.Users) == 0 || len(usersResp.Users) < userListPageLimit {
+			return loaded, nil
 		}
 	}
+
+	c.usersPartial.Store(true)
+	c.logger.Infof("skipping remaining users.list prefetch after %d users (limit reached); using room members and lazy lookups", loaded)
+
+	return loaded, nil
 }
 
 func (c *Client) notifyUsersLoaded(ctx context.Context) {
