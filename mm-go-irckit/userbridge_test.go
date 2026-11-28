@@ -52,6 +52,7 @@ type replayTestBridge struct {
 	mu          sync.Mutex
 	viewedCalls []string
 	statusCalls []string
+	whoisCalls  []string
 }
 
 func (b *replayTestBridge) Protocol() string {
@@ -76,6 +77,30 @@ func (b *replayTestBridge) GetMe() *bridge.UserInfo {
 
 func (b *replayTestBridge) GetUsers() []*bridge.UserInfo {
 	return nil
+}
+
+func (b *replayTestBridge) GetUser(_ context.Context, userID string) *bridge.UserInfo {
+	b.mu.Lock()
+	b.whoisCalls = append(b.whoisCalls, "GetUser:"+userID)
+	b.mu.Unlock()
+
+	return nil
+}
+
+func (b *replayTestBridge) GetUserChannels(_ context.Context, userID string) ([]string, error) {
+	b.mu.Lock()
+	b.whoisCalls = append(b.whoisCalls, "GetUserChannels:"+userID)
+	b.mu.Unlock()
+
+	return nil, nil
+}
+
+func (b *replayTestBridge) StatusUser(_ context.Context, userID string) (string, error) {
+	b.mu.Lock()
+	b.whoisCalls = append(b.whoisCalls, "StatusUser:"+userID)
+	b.mu.Unlock()
+
+	return "", nil
 }
 
 func (b *replayTestBridge) GetChannels() []*bridge.ChannelInfo {
@@ -857,4 +882,47 @@ func TestSyncAwayStatusDisabled(t *testing.T) {
 	assert.Contains(t, rc.take(), " 305 ")
 
 	assert.Equal(t, []string{statusAway, statusOnline}, br.statusCalls)
+}
+
+func TestServiceNickCollisionAndWhois(t *testing.T) {
+	br := &replayTestBridge{protocol: serviceSlack}
+	u, rc := newRecordingTestUserBridge(t, "", br)
+
+	// Local service user keeps its exact reserved nick.
+	svc, ok := u.Srv.HasUser("matterircd")
+	assert.True(t, ok)
+	assert.Equal(t, serviceName, svc.Host)
+
+	// Remote bridge user with a colliding nick is suffixed so both are addressable.
+	created := u.CreateUsersFromInfo([]*bridge.UserInfo{
+		{Nick: "matterircd", User: "U_MATTERIRCD", Roles: "bot"},
+		{Nick: "slack", User: "U_SLACK", Roles: "bot"},
+	})
+	assert.Len(t, created, 2)
+	assert.Equal(t, "matterircd_", created[0].Nick)
+	assert.Equal(t, "slack_", created[1].Nick)
+	u.Srv.BatchAdd(created)
+
+	// WHOIS on the local network service emits RPL_WHOISOPERATOR (313), not 335.
+	err := CmdWhois(u.Srv, u, &irc.Message{Command: irc.WHOIS, Params: []string{"matterircd"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	whoisSvc := rc.take()
+	assert.Contains(t, whoisSvc, " 313 ")
+	assert.Contains(t, whoisSvc, "is a Network Service")
+	assert.NotContains(t, whoisSvc, " 335 ")
+	assert.Empty(t, br.whoisCalls)
+
+	// WHOIS on the disambiguated remote bot emits RPL_WHOISBOT (335).
+	err = CmdWhois(u.Srv, u, &irc.Message{Command: irc.WHOIS, Params: []string{"matterircd_"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	whoisBot := rc.take()
+	assert.Contains(t, whoisBot, " 335 ")
+	assert.NotContains(t, whoisBot, " 313 ")
+	assert.NotEmpty(t, br.whoisCalls)
 }
