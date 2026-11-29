@@ -892,15 +892,32 @@ func TestServiceNickCollisionAndWhois(t *testing.T) {
 	svc, ok := u.Srv.HasUser("matterircd")
 	assert.True(t, ok)
 	assert.Equal(t, serviceName, svc.Host)
+	assert.Equal(t, "System Service", svc.Real)
+
+	aliasSvc, ok := u.Srv.HasUser(serviceAlias)
+	assert.True(t, ok)
+	assert.Equal(t, "System Service", aliasSvc.Real)
+
+	protoSvc, ok := u.Srv.HasUser(serviceSlack)
+	assert.True(t, ok)
+	assert.Equal(t, "Slack Service", protoSvc.Real)
+
+	sysSvc, ok := u.Srv.HasUser(systemUser)
+	assert.True(t, ok)
+	assert.Equal(t, "System Service", sysSvc.Real)
 
 	// Remote bridge user with a colliding nick is suffixed so both are addressable.
+	const botRole = "bot"
+
 	created := u.CreateUsersFromInfo([]*bridge.UserInfo{
-		{Nick: "matterircd", User: "U_MATTERIRCD", Roles: "bot"},
-		{Nick: "slack", User: "U_SLACK", Roles: "bot"},
+		{Nick: "matterircd", User: "U_MATTERIRCD", Roles: botRole},
+		{Nick: "slack", User: "U_SLACK", Roles: botRole},
+		{Nick: "system", User: "U_SYSTEM", Roles: botRole},
 	})
-	assert.Len(t, created, 2)
+	assert.Len(t, created, 3)
 	assert.Equal(t, "matterircd_", created[0].Nick)
 	assert.Equal(t, "slack_", created[1].Nick)
+	assert.Equal(t, "system_", created[2].Nick)
 	u.Srv.BatchAdd(created)
 
 	// WHOIS on the local network service emits RPL_WHOISOPERATOR (313), not 335.
