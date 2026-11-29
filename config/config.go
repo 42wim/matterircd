@@ -113,6 +113,7 @@ type GlobalConfig struct {
 }
 
 type BridgeConfig struct {
+	Disable  bool
 	Restrict []string
 
 	JoinOnly    []string
@@ -162,7 +163,7 @@ type FormatterConfig struct {
 	PreserveNewLines string
 }
 
-// SharedConfig holds the options that apply to the Mattermost, Matrix, and Slack bridges.
+// SharedConfig holds the options that apply to the chat bridges.
 type SharedConfig struct {
 	CollapseScrollback bool
 
@@ -200,6 +201,10 @@ type SharedConfig struct {
 
 	LastViewedSaveFile string
 	PreferNickname     bool
+
+	ClientLogLevel       string
+	SkipTLSVerify        bool
+	ForceSyncOnReconnect bool
 }
 
 type MattermostConfig struct {
@@ -208,23 +213,17 @@ type MattermostConfig struct {
 	Bridge    BridgeConfig
 	Formatter FormatterConfig
 
-	MatterclientLogLevel string
-
 	DefaultServer string
 	DefaultTeam   string
 
 	Insecure            bool
 	IgnoreServerVersion bool
 
-	SkipTLSVerify bool
-
 	PrefixMainTeam bool
 
 	// Deprecated: anti-idle is now handled across all bridges via SharedConfig.AntiIdle / AntiIdleInterval.
 	ForceAntiIdle   bool
 	AntiIdleChannel string
-
-	ForceSyncOnReconnect bool
 }
 
 type SlackConfig struct {
@@ -232,10 +231,6 @@ type SlackConfig struct {
 
 	Bridge    BridgeConfig
 	Formatter FormatterConfig
-
-	Disable bool
-
-	SlackclientLogLevel string
 
 	DenyUsers        []string
 	UseDisplayName   bool
@@ -249,7 +244,8 @@ type MatrixConfig struct {
 	Bridge    BridgeConfig
 	Formatter FormatterConfig
 
-	MatrixclientLogLevel string
+	DefaultServer string
+	Insecure      bool
 
 	// DefaultProvider is left out of channel names, e.g. "ubuntu.com".
 	DefaultProvider string
@@ -270,19 +266,13 @@ type MSTeamsConfig struct {
 	Bridge    BridgeConfig
 	Formatter FormatterConfig
 
-	Disable bool
-
-	MsTeamsclientLogLevel string
-
 	AccountType   string // "auto", "work", or "personal"
 	TenantID      string
 	ClientID      string
 	TokenSaveFile string
 
-	SkipTLSVerify        bool
-	PrefixMainTeam       bool
-	ForceSyncOnReconnect bool
-	PollFallback         bool
+	PrefixMainTeam bool
+	PollFallback   bool
 }
 
 type GoogleChatConfig struct {
@@ -291,17 +281,11 @@ type GoogleChatConfig struct {
 	Bridge    BridgeConfig
 	Formatter FormatterConfig
 
-	Disable bool
-
-	GooglechatclientLogLevel string
-
 	AccountType   string // "auto", "work", or "personal"
 	AuthUser      int
 	TokenSaveFile string
 
-	SkipTLSVerify        bool
-	ForceSyncOnReconnect bool
-	PollFallback         bool
+	PollFallback bool
 }
 
 type RocketChatConfig struct {
@@ -310,10 +294,7 @@ type RocketChatConfig struct {
 	Bridge    BridgeConfig
 	Formatter FormatterConfig
 
-	RocketchatclientLogLevel string
-
-	Server        string
-	SkipTLSVerify bool
+	DefaultServer string
 	Insecure      bool
 	ShowTopic     bool
 }
@@ -322,7 +303,8 @@ type MastodonConfig struct {
 	Bridge    BridgeConfig
 	Formatter FormatterConfig
 
-	Server string
+	DefaultServer string
+	SkipTLSVerify bool
 
 	ClientID     string
 	ClientSecret string
@@ -331,6 +313,7 @@ type MastodonConfig struct {
 
 func (c *Config) buildBridgeConfig(section string) BridgeConfig {
 	return BridgeConfig{
+		Disable:  c.v.GetBool(section + ".Disable"),
 		Restrict: append([]string(nil), c.v.GetStringSlice(section+".Restrict")...),
 
 		JoinOnly:    append([]string(nil), c.v.GetStringSlice(section+".JoinOnly")...),
@@ -356,6 +339,30 @@ func (c *Config) buildBridgeConfig(section string) BridgeConfig {
 	}
 }
 
+const (
+	sectionMattermost = "mattermost"
+	sectionGoogleChat = "googlechat"
+)
+
+func legacyClientLogLevelKey(section string) string {
+	switch section {
+	case sectionMattermost:
+		return "mattermost.MatterclientLogLevel"
+	case "slack":
+		return "slack.SlackclientLogLevel"
+	case "matrix":
+		return "matrix.MatrixclientLogLevel"
+	case "msteams":
+		return "msteams.MsTeamsclientLogLevel"
+	case sectionGoogleChat:
+		return "googlechat.GooglechatclientLogLevel"
+	case "rocketchat":
+		return "rocketchat.RocketchatclientLogLevel"
+	default:
+		return ""
+	}
+}
+
 func (c *Config) buildSharedConfig(section string) SharedConfig {
 	disableAutoView := c.v.GetBool(section + ".DisableAutoView")
 
@@ -366,6 +373,13 @@ func (c *Config) buildSharedConfig(section string) SharedConfig {
 		antiIdle = c.v.GetBool(section + ".AntiIdle")
 	case section == "mattermost":
 		antiIdle = !disableAutoView || c.v.GetBool(section+".ForceAntiIdle")
+	}
+
+	clientLogLevel := c.v.GetString(section + ".ClientLogLevel")
+	if clientLogLevel == "" {
+		if legacyKey := legacyClientLogLevelKey(section); legacyKey != "" {
+			clientLogLevel = c.v.GetString(legacyKey)
+		}
 	}
 
 	return SharedConfig{
@@ -405,6 +419,10 @@ func (c *Config) buildSharedConfig(section string) SharedConfig {
 
 		LastViewedSaveFile: c.v.GetString(section + ".LastViewedSaveFile"),
 		PreferNickname:     c.v.GetBool(section + ".PreferNickname"),
+
+		ClientLogLevel:       clientLogLevel,
+		SkipTLSVerify:        c.v.GetBool(section + ".SkipTLSVerify"),
+		ForceSyncOnReconnect: c.v.GetBool(section + ".ForceSyncOnReconnect"),
 	}
 }
 
@@ -501,6 +519,16 @@ func (c *Config) buildRuntimeCfg() *RuntimeConfig {
 	gcFormatter := c.buildFormatterConfig("googlechat")
 	rcFormatter := c.buildFormatterConfig("rocketchat")
 
+	rcDefaultServer := c.v.GetString("rocketchat.DefaultServer")
+	if rcDefaultServer == "" {
+		rcDefaultServer = c.v.GetString("rocketchat.Server")
+	}
+
+	mdDefaultServer := c.v.GetString("mastodon.DefaultServer")
+	if mdDefaultServer == "" {
+		mdDefaultServer = c.v.GetString("mastodon.server")
+	}
+
 	return &RuntimeConfig{
 		GlobalConfig: GlobalConfig{
 			Bind: c.v.GetString("bind"),
@@ -539,32 +567,22 @@ func (c *Config) buildRuntimeCfg() *RuntimeConfig {
 			Formatter:    mmFormatter,
 			SharedConfig: c.buildSharedConfig("mattermost"),
 
-			MatterclientLogLevel: c.v.GetString("mattermost.MatterclientLogLevel"),
-
 			DefaultServer: c.v.GetString("mattermost.DefaultServer"),
 			DefaultTeam:   c.v.GetString("mattermost.DefaultTeam"),
 
 			Insecure:            c.v.GetBool("mattermost.Insecure"),
 			IgnoreServerVersion: c.v.GetBool("mattermost.IgnoreServerVersion"),
 
-			SkipTLSVerify: c.v.GetBool("mattermost.SkipTLSVerify"),
-
 			PrefixMainTeam: c.v.GetBool("mattermost.PrefixMainTeam"),
 
 			ForceAntiIdle:   c.v.GetBool("mattermost.ForceAntiIdle"),
 			AntiIdleChannel: c.v.GetString("mattermost.AntiIdleChannel"),
-
-			ForceSyncOnReconnect: c.v.GetBool("mattermost.ForceSyncOnReconnect"),
 		},
 
 		Slack: SlackConfig{
 			Bridge:       slBridge,
 			Formatter:    slFormatter,
 			SharedConfig: c.buildSharedConfig("slack"),
-
-			Disable: c.v.GetBool("slack.Disable"),
-
-			SlackclientLogLevel: c.v.GetString("slack.SlackclientLogLevel"),
 
 			DenyUsers:        append([]string(nil), c.v.GetStringSlice("slack.DenyUsers")...),
 			UseDisplayName:   c.v.GetBool("slack.UseDisplayName"),
@@ -577,7 +595,8 @@ func (c *Config) buildRuntimeCfg() *RuntimeConfig {
 			Formatter:    mxFormatter,
 			SharedConfig: c.buildSharedConfig("matrix"),
 
-			MatrixclientLogLevel: c.v.GetString("matrix.MatrixclientLogLevel"),
+			DefaultServer: c.v.GetString("matrix.DefaultServer"),
+			Insecure:      c.v.GetBool("matrix.Insecure"),
 
 			DefaultProvider:  c.v.GetString("matrix.DefaultProvider"),
 			ReplaceColonChar: c.v.GetString("matrix.ReplaceColonChar"),
@@ -591,19 +610,13 @@ func (c *Config) buildRuntimeCfg() *RuntimeConfig {
 			Formatter:    mtFormatter,
 			SharedConfig: c.buildSharedConfig("msteams"),
 
-			Disable: c.v.GetBool("msteams.Disable"),
-
-			MsTeamsclientLogLevel: c.v.GetString("msteams.MsTeamsclientLogLevel"),
-
 			AccountType:   c.v.GetString("msteams.AccountType"),
 			TenantID:      c.v.GetString("msteams.TenantID"),
 			ClientID:      c.v.GetString("msteams.ClientID"),
 			TokenSaveFile: c.v.GetString("msteams.TokenSaveFile"),
 
-			SkipTLSVerify:        c.v.GetBool("msteams.SkipTLSVerify"),
-			PrefixMainTeam:       c.v.GetBool("msteams.PrefixMainTeam"),
-			ForceSyncOnReconnect: c.v.GetBool("msteams.ForceSyncOnReconnect"),
-			PollFallback:         c.v.GetBool("msteams.PollFallback"),
+			PrefixMainTeam: c.v.GetBool("msteams.PrefixMainTeam"),
+			PollFallback:   c.v.GetBool("msteams.PollFallback"),
 		},
 
 		GoogleChat: GoogleChatConfig{
@@ -611,17 +624,11 @@ func (c *Config) buildRuntimeCfg() *RuntimeConfig {
 			Formatter:    gcFormatter,
 			SharedConfig: c.buildSharedConfig("googlechat"),
 
-			Disable: c.v.GetBool("googlechat.Disable"),
-
-			GooglechatclientLogLevel: c.v.GetString("googlechat.GooglechatclientLogLevel"),
-
 			AccountType:   c.v.GetString("googlechat.AccountType"),
 			AuthUser:      c.v.GetInt("googlechat.AuthUser"),
 			TokenSaveFile: c.v.GetString("googlechat.TokenSaveFile"),
 
-			SkipTLSVerify:        c.v.GetBool("googlechat.SkipTLSVerify"),
-			ForceSyncOnReconnect: c.v.GetBool("googlechat.ForceSyncOnReconnect"),
-			PollFallback:         c.v.GetBool("googlechat.PollFallback"),
+			PollFallback: c.v.GetBool("googlechat.PollFallback"),
 		},
 
 		RocketChat: RocketChatConfig{
@@ -629,10 +636,7 @@ func (c *Config) buildRuntimeCfg() *RuntimeConfig {
 			Formatter:    rcFormatter,
 			SharedConfig: c.buildSharedConfig("rocketchat"),
 
-			RocketchatclientLogLevel: c.v.GetString("rocketchat.RocketchatclientLogLevel"),
-
-			Server:        c.v.GetString("rocketchat.Server"),
-			SkipTLSVerify: c.v.GetBool("rocketchat.SkipTLSVerify"),
+			DefaultServer: rcDefaultServer,
 			Insecure:      c.v.GetBool("rocketchat.Insecure"),
 			ShowTopic:     c.v.GetBool("rocketchat.ShowTopic"),
 		},
@@ -641,7 +645,8 @@ func (c *Config) buildRuntimeCfg() *RuntimeConfig {
 			Bridge:    mdBridge,
 			Formatter: mdFormatter,
 
-			Server: c.v.GetString("mastodon.server"),
+			DefaultServer: mdDefaultServer,
+			SkipTLSVerify: c.v.GetBool("mastodon.SkipTLSVerify"),
 
 			ClientID:     c.v.GetString("mastodon.clientid"),
 			ClientSecret: c.v.GetString("mastodon.clientsecret"),
@@ -707,6 +712,7 @@ func setDefaults(v *viper.Viper) {
 		v.SetDefault(section+".MaxReplayDuration", "744h")
 		v.SetDefault(section+".LazyJoinDuration", "504h")
 		v.SetDefault(section+".HeavySyncThreshold", "15m")
+		v.SetDefault(section+".DefaultDMOfflineThreshold", "24h")
 		v.SetDefault(section+".MessageAttachmentShortFieldMaxLineLength", 100)
 	}
 

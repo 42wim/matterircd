@@ -337,3 +337,8 @@ type Message struct {
 	ID        string    `json:"id"`
 	Extra     map[string][]any
 }
+
+// SharedConfigurer is implemented by bridges that expose config.SharedConfig.
+type SharedConfigurer interface {
+	SharedConfig() *config.SharedConfig
+}

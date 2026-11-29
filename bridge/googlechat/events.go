@@ -2,6 +2,7 @@ package googlechat
 
 import (
 	"context"
+	"regexp"
 	"strings"
 
 	"github.com/42wim/matterircd/bridge"
@@ -9,6 +10,8 @@ import (
 	"github.com/42wim/matterircd/utils"
 	"github.com/matterbridge/googlechatclient"
 )
+
+var googleChatBroadcastMentionRegexp = regexp.MustCompile(`(?i)(?:^|\s)@(?:all|channel|here|everyone)\b`)
 
 const (
 	systemUser = "system"
@@ -165,9 +168,11 @@ func (g *GoogleChat) handlePostDeleted(msg *googlechatclient.Message) {
 	}
 }
 
+//nolint:funlen
 func (g *GoogleChat) handleReaction(msg *googlechatclient.Message, added bool) {
 	rc := g.cfg.Current()
-	if rc.GoogleChat.HideReactions || msg.Reaction == nil {
+
+	if msg.Reaction == nil {
 		return
 	}
 
@@ -197,6 +202,10 @@ func (g *GoogleChat) handleReaction(msg *googlechatclient.Message, added bool) {
 	replySuffix := ""
 
 	if !rc.GoogleChat.HideReplies && parentText != "" {
+		if rc.GoogleChat.DisableDefaultMentions {
+			parentText = utils.SanitizeDefaultMentions(parentText, rc.GoogleChat.Formatter.Unicode)
+		}
+
 		if parentUser != nil && parentUser.Nick != "" {
 			replySuffix = " (re @" + parentUser.Nick + ": " + parentText + ")"
 		} else {
@@ -491,6 +500,11 @@ func (g *GoogleChat) buildMessageBridgeEvent(
 		}
 	}
 
+	msgType := ""
+	if !g.cfg.GoogleChat().DisableDefaultMentions && hasGoogleChatBroadcastMention(post.Mentions, text) {
+		msgType = "notice"
+	}
+
 	return &bridge.Event{
 		Type: "channel_message",
 		Data: &bridge.ChannelMessageEvent{
@@ -498,6 +512,7 @@ func (g *GoogleChat) buildMessageBridgeEvent(
 			ChannelID:   post.ConversationID,
 			Sender:      sender,
 			ChannelType: g.bridgeChannelType(post.ConversationID),
+			MessageType: msgType,
 			Files:       files,
 			MessageID:   encodedID,
 			Event:       eventKind,
@@ -505,6 +520,16 @@ func (g *GoogleChat) buildMessageBridgeEvent(
 			CreateAt:    post.CreateAt,
 		},
 	}
+}
+
+func hasGoogleChatBroadcastMention(mentions []googlechatclient.Mention, text string) bool {
+	for _, m := range mentions {
+		if m.All {
+			return true
+		}
+	}
+
+	return googleChatBroadcastMentionRegexp.MatchString(text)
 }
 
 func (g *GoogleChat) resolveIncomingParentID(
@@ -579,7 +604,7 @@ func (g *GoogleChat) formatIncomingText(
 	} else if quoted, ok := g.prependQuotedMessage(ctx, text, post.QuotedMessage); ok {
 		text = quoted
 	} else if !rc.GoogleChat.HideReplies {
-		text = g.appendReplyContext(text, parentID)
+		text = g.appendReplyContext(text, parentID, rc.GoogleChat.DisableDefaultMentions, useUnicode)
 	}
 
 	switch eventKind {
@@ -846,10 +871,15 @@ func (g *GoogleChat) prependQuotedMessage(
 	return b.String(), true
 }
 
-func (g *GoogleChat) appendReplyContext(text, parentID string) string {
+func (g *GoogleChat) appendReplyContext(text, parentID string, disableDefaultMentions, useUnicode bool) string {
 	if parentID != "" {
 		if parent, ok := g.msgParentCache.Get(parentID); ok && parent.ParentUser != nil && parent.ReplyMsg != "" {
-			return text + " (re @" + parent.ParentUser.Nick + ": " + parent.ReplyMsg + ")"
+			replyMsg := parent.ReplyMsg
+			if disableDefaultMentions {
+				replyMsg = utils.SanitizeDefaultMentions(replyMsg, useUnicode)
+			}
+
+			return text + " (re @" + parent.ParentUser.Nick + ": " + replyMsg + ")"
 		}
 	}
 

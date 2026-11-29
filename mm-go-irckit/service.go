@@ -57,8 +57,26 @@ func loginMatrix(u *User, toUser *User, args []string) {
 	u.respondService(toUser, "WARNING: "+wMsg, serviceMatrix)
 	logger.Warn(wMsg)
 
-	if len(args) != 2 && len(args) != 3 {
+	defaultServer := u.cfg.Matrix().DefaultServer
+
+	var cred bridge.Credentials
+
+	switch {
+	case len(args) == 1 && defaultServer != "":
+		cred = bridge.Credentials{Server: defaultServer, Token: args[0]}
+	case len(args) == 2 && defaultServer != "" && !strings.HasPrefix(args[0], "http://") && !strings.HasPrefix(args[0], "https://") && !strings.HasPrefix(args[1], "syt_") && !strings.HasPrefix(args[1], "mat_"):
+		cred = bridge.Credentials{Server: defaultServer, Login: args[0], Pass: args[1]}
+	case len(args) == 2:
+		cred = bridge.Credentials{Server: args[0], Token: args[1]}
+	case len(args) == 3:
+		cred = bridge.Credentials{Server: args[0], Login: args[1], Pass: args[2]}
+	default:
 		u.respondService(toUser, "need LOGIN <server> <login> <pass> or LOGIN <server> <token>", serviceMatrix)
+		return
+	}
+
+	if !u.isValidServer(cred.Server, serviceMatrix) {
+		u.respondService(toUser, "not allowed to connect to "+cred.Server, serviceMatrix)
 		return
 	}
 
@@ -73,15 +91,7 @@ func loginMatrix(u *User, toUser *User, args []string) {
 		return
 	}
 
-	if len(args) == 2 {
-		u.Credentials = bridge.Credentials{Server: args[0], Token: args[1]}
-	} else {
-		u.Credentials = bridge.Credentials{
-			Server: args[0],
-			Login:  args[1],
-			Pass:   args[2],
-		}
-	}
+	u.Credentials = cred
 
 	err := u.loginTo(serviceMatrix)
 	if err != nil {
@@ -147,12 +157,12 @@ const (
 
 func loginMSTeams(u *User, toUser *User, args []string) {
 	cred, ok := parseMSTeamsCreds(args)
-	loginExperimentalService(u, toUser, serviceMsTeams, "Microsoft Teams", msTeamsLoginUsage, u.cfg.MSTeams().Disable, cred, ok)
+	loginExperimentalService(u, toUser, serviceMsTeams, "Microsoft Teams", msTeamsLoginUsage, u.cfg.MSTeams().Bridge.Disable, cred, ok)
 }
 
 func loginGoogleChat(u *User, toUser *User, args []string) {
 	cred, ok := parseGoogleChatCreds(args)
-	loginExperimentalService(u, toUser, serviceGoogleChat, "Google Chat", googleChatLoginUsage, u.cfg.GoogleChat().Disable, cred, ok)
+	loginExperimentalService(u, toUser, serviceGoogleChat, "Google Chat", googleChatLoginUsage, u.cfg.GoogleChat().Bridge.Disable, cred, ok)
 }
 
 func loginExperimentalService(u *User, toUser *User, service, displayName, usage string, disabled bool, cred bridge.Credentials, ok bool) {
@@ -301,7 +311,7 @@ func loginRocketChat(u *User, toUser *User, args []string) {
 		return
 	}
 
-	cred, ok := parseRocketChatCreds(u.cfg.RocketChat().Server, args)
+	cred, ok := parseRocketChatCreds(u.cfg.RocketChat().DefaultServer, args)
 	if !ok {
 		u.respondService(toUser, "need LOGIN <server> <user> <pass> [2fa=<code>] or LOGIN <server> token=<userId>:<authToken>", serviceRocketChat)
 		return

@@ -259,7 +259,8 @@ func New(ctx context.Context, cfg *config.Config, cred bridge.Credentials, event
 	m.userInfoCache, _ = lru.New[id.UserID, cachedUser](2048)
 	m.nickCache, _ = lru.New[string, id.UserID](nickCacheSize)
 
-	if cred.Token != "" && cred.Server == "" {
+	server := cmp.Or(cred.Server, cfg.Matrix().DefaultServer)
+	if cred.Token != "" && server == "" {
 		cancel()
 
 		return nil, nil, errors.New("matrix: login with an access token needs a server, use LOGIN <server> <token>")
@@ -276,10 +277,14 @@ func New(ctx context.Context, cfg *config.Config, cred bridge.Credentials, event
 		opts = append(opts, matrixclient.WithDefaultProvider(provider))
 	}
 
+	if m.cfg.Matrix().SkipTLSVerify {
+		opts = append(opts, matrixclient.WithSkipTLSVerify(true))
+	}
+
 	opts = append(opts, matrixclient.WithRoomNameResolved(m.onRoomNameResolved))
 
 	mc, err := matrixclient.New(ctx, matrixclient.Credentials{
-		Server: cred.Server,
+		Server: normalizeMatrixServer(server, m.cfg.Matrix().Insecure),
 		Login:  cred.Login,
 		Pass:   cred.Pass,
 		Token:  cred.Token,
@@ -316,9 +321,9 @@ func New(ctx context.Context, cfg *config.Config, cred bridge.Credentials, event
 
 		mc.SetLogLevel("info")
 
-		if rc.Matrix.MatrixclientLogLevel != "" {
-			logger.Infof("enabling matrixclient logging: level: %s", rc.Matrix.MatrixclientLogLevel)
-			mc.SetLogLevel(strings.ToLower(rc.Matrix.MatrixclientLogLevel))
+		if rc.Matrix.ClientLogLevel != "" {
+			logger.Infof("enabling matrixclient logging: level: %s", rc.Matrix.ClientLogLevel)
+			mc.SetLogLevel(strings.ToLower(rc.Matrix.ClientLogLevel))
 		}
 
 		mc.SetLogAPICalls("error")
@@ -375,6 +380,14 @@ func (m *Matrix) Ready() {
 	}
 }
 
+func normalizeMatrixServer(server string, insecure bool) string {
+	if insecure && server != "" && !strings.Contains(server, "://") {
+		return "http://" + server
+	}
+
+	return server
+}
+
 // OnReconnect implements matrixclient.ReconnectHandler.
 func (m *Matrix) OnReconnect(downtime time.Duration) {
 	m.OnReconnectInfo(matrixclient.ReconnectInfo{Downtime: downtime})
@@ -391,7 +404,7 @@ func (m *Matrix) OnReconnectInfo(info matrixclient.ReconnectInfo) {
 		thresh = 15 * time.Minute
 	}
 
-	if info.Downtime < thresh && len(info.LimitedRooms) == 0 {
+	if !m.cfg.Matrix().ForceSyncOnReconnect && info.Downtime < thresh && len(info.LimitedRooms) == 0 {
 		return
 	}
 
@@ -2270,6 +2283,10 @@ func (m *Matrix) Config() any {
 
 func (m *Matrix) BridgeConfig() *config.BridgeConfig {
 	return &m.cfg.Current().Matrix.Bridge
+}
+
+func (m *Matrix) SharedConfig() *config.SharedConfig {
+	return &m.cfg.Current().Matrix.SharedConfig
 }
 
 func (m *Matrix) FormatterConfig() *config.FormatterConfig {

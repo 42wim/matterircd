@@ -2,8 +2,10 @@ package mastodon
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
+	"net/http"
 	"net/url"
 	"strings"
 	"sync"
@@ -293,11 +295,19 @@ func (m *Mastodon) loginToMastodon() (*mastodon.Client, error) {
 	rc := m.cfg.Current()
 
 	mc := mastodon.NewClient(&mastodon.Config{
-		Server:       rc.Mastodon.Server,
+		Server:       rc.Mastodon.DefaultServer,
 		ClientID:     rc.Mastodon.ClientID,
 		ClientSecret: rc.Mastodon.ClientSecret,
 		AccessToken:  rc.Mastodon.AccessToken,
 	})
+
+	if rc.Mastodon.SkipTLSVerify {
+		if baseTransport, ok := http.DefaultTransport.(*http.Transport); ok {
+			transport := baseTransport.Clone()
+			transport.TLSClientConfig = &tls.Config{InsecureSkipVerify: true} //nolint:gosec
+			mc.Transport = transport
+		}
+	}
 
 	// events, err := mc.StreamingPublic(context.Background(), false)
 	events, err := mc.StreamingUser(context.Background())

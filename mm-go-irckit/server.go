@@ -856,15 +856,15 @@ outerloop:
 
 				if service == "" {
 					switch {
-					case len(u.Pass) == 1 && !u.cfg.Slack().Disable && isSlackToken(u.Pass[0]):
+					case len(u.Pass) == 1 && !u.cfg.Slack().Bridge.Disable && isSlackToken(u.Pass[0]):
 						service = serviceSlack
-					case !u.cfg.MSTeams().Disable && len(u.Pass) >= 1 && strings.EqualFold(u.Pass[0], serviceMsTeams):
+					case !u.cfg.MSTeams().Bridge.Disable && len(u.Pass) >= 1 && strings.EqualFold(u.Pass[0], serviceMsTeams):
 						service = serviceMsTeams
 						passArgs = u.Pass[1:]
-					case !u.cfg.MSTeams().Disable && len(u.Pass) == 1 && strings.HasPrefix(u.Pass[0], "skypetoken="):
+					case !u.cfg.MSTeams().Bridge.Disable && len(u.Pass) == 1 && strings.HasPrefix(u.Pass[0], "skypetoken="):
 						service = serviceMsTeams
 						passArgs = []string{loginArgToken, u.Pass[0]}
-					case !u.cfg.GoogleChat().Disable && len(u.Pass) >= 1 && strings.EqualFold(u.Pass[0], serviceGoogleChat):
+					case !u.cfg.GoogleChat().Bridge.Disable && len(u.Pass) >= 1 && strings.EqualFold(u.Pass[0], serviceGoogleChat):
 						service = serviceGoogleChat
 						passArgs = u.Pass[1:]
 					default:
