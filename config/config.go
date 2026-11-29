@@ -373,7 +373,7 @@ func (c *Config) buildSharedConfig(section string) SharedConfig {
 		DisableDefaultMentions: c.v.GetBool(section + ".DisableDefaultMentions"),
 
 		DisableAutoView:  c.v.GetBool(section + ".DisableAutoView"),
-		AntiIdle:         c.v.GetBool(section + ".AntiIdle"),
+		AntiIdle:         c.v.GetBool(section+".AntiIdle") || c.v.GetBool(section+".ForceAntiIdle"),
 		AntiIdleInterval: c.v.GetInt(section + ".AntiIdleInterval"),
 		ReplayStrategy:   c.v.GetString(section + ".ReplayStrategy"),
 		EnableLazyJoin:   c.v.GetBool(section + ".EnableLazyJoin"),

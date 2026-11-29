@@ -32,6 +32,9 @@ func TestAntiIdleConfig(t *testing.T) {
 
 	uCustom, _ := newTestUserBridge(t, "[matrix]\nAntiIdleInterval = 90\n", &replayTestBridge{protocol: serviceMatrix})
 	assert.Equal(t, 90*time.Second, uCustom.antiIdleInterval())
+
+	uForce, _ := newTestUserBridge(t, "[mattermost]\nAntiIdle = false\nForceAntiIdle = true\n", &replayTestBridge{protocol: "mattermost"})
+	assert.Equal(t, 180*time.Second, uForce.antiIdleInterval())
 }
 
 func TestAntiIdleStepSkipsWhenAwayOrOffline(t *testing.T) {
