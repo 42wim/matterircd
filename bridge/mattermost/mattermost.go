@@ -83,6 +83,10 @@ func (m *Mattermost) BridgeConfig() *config.BridgeConfig {
 	return &m.cfg.Current().Mattermost.Bridge
 }
 
+func (m *Mattermost) SharedConfig() *config.SharedConfig {
+	return &m.cfg.Current().Mattermost.SharedConfig
+}
+
 func (m *Mattermost) FormatterConfig() *config.FormatterConfig {
 	return &m.cfg.Current().Mattermost.Formatter
 }
@@ -200,9 +204,9 @@ func New(ctx context.Context, cfg *config.Config, cred bridge.Credentials, event
 		// Configure matterclient base logger
 		mc.SetLogLevel("info")
 
-		if rc.Mattermost.MatterclientLogLevel != "" {
-			logger.Infof("enabling matterclient logging: level: %s", rc.Mattermost.MatterclientLogLevel)
-			mc.SetLogLevel(strings.ToLower(rc.Mattermost.MatterclientLogLevel))
+		if rc.Mattermost.ClientLogLevel != "" {
+			logger.Infof("enabling matterclient logging: level: %s", rc.Mattermost.ClientLogLevel)
+			mc.SetLogLevel(strings.ToLower(rc.Mattermost.ClientLogLevel))
 		}
 
 		// Configure matterclient API logger

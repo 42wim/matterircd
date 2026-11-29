@@ -93,7 +93,7 @@ type roomSnapshot struct {
 func New(ctx context.Context, cfg *config.Config, cred bridge.Credentials, eventChan chan *bridge.Event, onConnect func()) (bridge.Bridger, *rocketchatclient.Client, error) {
 	rcCfg := cfg.RocketChat()
 
-	server := cmp.Or(cred.Server, rcCfg.Server)
+	server := cmp.Or(cred.Server, rcCfg.DefaultServer)
 	if server == "" {
 		return nil, nil, errors.New("rocketchat: server is required")
 	}
@@ -165,9 +165,9 @@ func makeLogLevelSetter(rc *rocketchatclient.Client) func(*config.RuntimeConfig)
 
 		rc.SetLogLevel("info")
 
-		if runtimeCfg.RocketChat.RocketchatclientLogLevel != "" {
-			logger.Infof("enabling rocketchatclient logging: level: %s", runtimeCfg.RocketChat.RocketchatclientLogLevel)
-			rc.SetLogLevel(strings.ToLower(runtimeCfg.RocketChat.RocketchatclientLogLevel))
+		if runtimeCfg.RocketChat.ClientLogLevel != "" {
+			logger.Infof("enabling rocketchatclient logging: level: %s", runtimeCfg.RocketChat.ClientLogLevel)
+			rc.SetLogLevel(strings.ToLower(runtimeCfg.RocketChat.ClientLogLevel))
 		}
 
 		rc.SetLogAPICalls("error")
@@ -245,11 +245,33 @@ func (r *RocketChat) OnReconnect(downtime time.Duration) {
 		return
 	}
 
-	r.seedRoomMeta()
+	rcCfg := r.cfg.RocketChat()
 
-	logger.Infof("rocketchat sync recovered after %s, triggering channel synchronization", downtime.Round(time.Second))
+	thresh := rcCfg.HeavySyncThreshold
+	if thresh <= 0 {
+		thresh = 15 * time.Minute
+	}
 
-	go r.onConnect()
+	needRefresh := rcCfg.ForceSyncOnReconnect || downtime >= thresh
+
+	go func() {
+		if needRefresh {
+			err := r.rc.RefreshRoomsAndSubs(r.ctx)
+			if err != nil {
+				logger.Debugf("rocketchat reconnect room refresh failed: %v", err)
+			}
+
+			if r.ctx.Err() != nil {
+				return
+			}
+		}
+
+		r.seedRoomMeta()
+
+		logger.Infof("rocketchat sync recovered after %s, triggering channel synchronization", downtime.Round(time.Second))
+
+		r.onConnect()
+	}()
 }
 
 // OnMessage implements rocketchatclient.Handler.
@@ -357,9 +379,6 @@ func (r *RocketChat) OnReaction(ev *rocketchatclient.ReactionEvent) {
 	}
 
 	rcCfg := r.cfg.RocketChat()
-	if rcCfg.HideReactions {
-		return
-	}
 
 	sender := r.reactionSender(ev)
 	if sender == nil || (sender.Me && !rcCfg.ShowOwnReactions) {
@@ -2046,6 +2065,10 @@ func (r *RocketChat) Config() any {
 
 func (r *RocketChat) BridgeConfig() *config.BridgeConfig {
 	return &r.cfg.RocketChat().Bridge
+}
+
+func (r *RocketChat) SharedConfig() *config.SharedConfig {
+	return &r.cfg.RocketChat().SharedConfig
 }
 
 func (r *RocketChat) FormatterConfig() *config.FormatterConfig {

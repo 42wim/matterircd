@@ -284,9 +284,9 @@ func applyBridgeLogLevel(ourlog *logrus.Logger, rc *config.RuntimeConfig) {
 func applyClientLogLevels(gc *googlechatclient.Client, rc *config.RuntimeConfig) {
 	gc.SetLogLevel("info")
 
-	if rc.GoogleChat.GooglechatclientLogLevel != "" {
-		logger.Infof("enabling googlechatclient logging: level: %s", rc.GoogleChat.GooglechatclientLogLevel)
-		gc.SetLogLevel(strings.ToLower(rc.GoogleChat.GooglechatclientLogLevel))
+	if rc.GoogleChat.ClientLogLevel != "" {
+		logger.Infof("enabling googlechatclient logging: level: %s", rc.GoogleChat.ClientLogLevel)
+		gc.SetLogLevel(strings.ToLower(rc.GoogleChat.ClientLogLevel))
 	}
 
 	gc.SetLogAPICalls("error")
@@ -393,6 +393,10 @@ func (g *GoogleChat) Config() any {
 
 func (g *GoogleChat) BridgeConfig() *config.BridgeConfig {
 	return &g.cfg.Current().GoogleChat.Bridge
+}
+
+func (g *GoogleChat) SharedConfig() *config.SharedConfig {
+	return &g.cfg.Current().GoogleChat.SharedConfig
 }
 
 func (g *GoogleChat) FormatterConfig() *config.FormatterConfig {

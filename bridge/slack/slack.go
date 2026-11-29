@@ -152,9 +152,9 @@ func configureBridgeLogging(ourlog *logrus.Logger, sc *slackclient.Client, rc *c
 
 	sc.SetLogLevel("info")
 
-	if rc.Slack.SlackclientLogLevel != "" {
-		logger.Infof("enabling slackclient logging: level: %s", rc.Slack.SlackclientLogLevel)
-		sc.SetLogLevel(strings.ToLower(rc.Slack.SlackclientLogLevel))
+	if rc.Slack.ClientLogLevel != "" {
+		logger.Infof("enabling slackclient logging: level: %s", rc.Slack.ClientLogLevel)
+		sc.SetLogLevel(strings.ToLower(rc.Slack.ClientLogLevel))
 	}
 
 	sc.SetLogAPICalls("error")
@@ -1465,15 +1465,7 @@ func (s *Slack) handleSlackConnected() {
 	}
 
 	if discAt := s.disconnectedAt.Swap(0); discAt > 0 && s.sc != nil {
-		thresh := 15 * time.Minute
-
-		if s.cfg != nil {
-			if rc := s.cfg.Current(); rc != nil && rc.Slack.HeavySyncThreshold > 0 {
-				thresh = rc.Slack.HeavySyncThreshold
-			}
-		}
-
-		if time.Since(time.Unix(discAt, 0)) >= thresh {
+		if s.shouldInvalidateCachesOnReconnect(discAt) {
 			s.sc.InvalidateCaches()
 		}
 	}
@@ -1481,6 +1473,29 @@ func (s *Slack) handleSlackConnected() {
 	if s.onConnect != nil {
 		go s.onConnect()
 	}
+}
+
+func (s *Slack) shouldInvalidateCachesOnReconnect(discAt int64) bool {
+	thresh := 15 * time.Minute
+
+	if s.cfg == nil {
+		return time.Since(time.Unix(discAt, 0)) >= thresh
+	}
+
+	rc := s.cfg.Current()
+	if rc == nil {
+		return time.Since(time.Unix(discAt, 0)) >= thresh
+	}
+
+	if rc.Slack.ForceSyncOnReconnect {
+		return true
+	}
+
+	if rc.Slack.HeavySyncThreshold > 0 {
+		thresh = rc.Slack.HeavySyncThreshold
+	}
+
+	return time.Since(time.Unix(discAt, 0)) >= thresh
 }
 
 func (s *Slack) handleSlackDisconnected(ev *slack.DisconnectedEvent) {
@@ -3062,6 +3077,10 @@ func (s *Slack) Config() any {
 
 func (s *Slack) BridgeConfig() *config.BridgeConfig {
 	return &s.cfg.Current().Slack.Bridge
+}
+
+func (s *Slack) SharedConfig() *config.SharedConfig {
+	return &s.cfg.Current().Slack.SharedConfig
 }
 
 func (s *Slack) FormatterConfig() *config.FormatterConfig {

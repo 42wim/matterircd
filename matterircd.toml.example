@@ -158,6 +158,8 @@ gops = false
 ##### MATTERMOST EXAMPLE #########
 ##################################
 [mattermost]
+# Disable Mattermost support (default false)
+#Disable = false
 # specify default mattermost server/instance (default "")
 #DefaultServer = "chat.mycompany.com"
 
@@ -359,8 +361,8 @@ gops = false
 # Omit field titles in Message Attachments. (default false)
 #MessageAttachmentOmitFieldTitles = false
 
-# Override matterclient log level (e.g. "trace", "debug", "info", "warn", "error"; default "", inherits global log level)
-#MatterclientLogLevel = ""
+# Override client log level (e.g. "trace", "debug", "info", "warn", "error"; default "", inherits global log level; legacy alias: MatterclientLogLevel)
+#ClientLogLevel = ""
 
 
 #############################
@@ -460,8 +462,9 @@ gops = false
 #DisableDefaultMentions = false
 #MessageAttachmentShortFieldMaxLineLength = 100
 #MessageAttachmentOmitFieldTitles = false
-# Override slackclient log level (default "", inherits global log level)
-#SlackclientLogLevel = ""
+#ForceSyncOnReconnect = false
+# Override client log level (default "", inherits global log level; legacy alias: SlackclientLogLevel)
+#ClientLogLevel = ""
 
 
 #############################
@@ -469,6 +472,14 @@ gops = false
 #############################
 # EXPERIMENTAL. Connect to matterircd and /msg matrix login <server> <login> <pass> or /msg matrix login <server> <token>
 [matrix]
+# Disable Matrix support (default false)
+#Disable = false
+# Optional default Matrix homeserver URL/domain (allows omitting <server> on LOGIN; default "")
+#DefaultServer = "matrix.org"
+# Use plain HTTP when DefaultServer or LOGIN <server> has no scheme (default false)
+#Insecure = false
+# Skip TLS verification (not recommended; default false)
+#SkipTLSVerify = false
 # Homeserver left out of channel names, so #room/ubuntu.com becomes #room (default "")
 # The value is fixed for the session: after changing it, disconnect and reconnect (an INFO
 # message is logged when a changed value is detected) for it to take effect.
@@ -532,8 +543,9 @@ gops = false
 #DefaultDMOfflineThreshold = "24h"
 # Optional per-protocol DB path; falls back to [mattermost] LastViewedSaveFile when unset.
 #LastViewedSaveFile = "matterircd-matrix-lastsaved.db"
-# Override matrixclient log level (default "", inherits global log level)
-#MatrixclientLogLevel = ""
+#ForceSyncOnReconnect = false
+# Override client log level (default "", inherits global log level; legacy alias: MatrixclientLogLevel)
+#ClientLogLevel = ""
 
 
 #############################
@@ -622,8 +634,8 @@ gops = false
 #LazyJoinDuration = "504h"
 #LazyJoinExclude = []
 #DefaultDMOfflineThreshold = "24h"
-# Override msteamsclient log level (default "", inherits global log level)
-#MsTeamsclientLogLevel = ""
+# Override client log level (default "", inherits global log level; legacy alias: MsTeamsclientLogLevel)
+#ClientLogLevel = ""
 # Optional per-protocol DB path; falls back to [mattermost] LastViewedSaveFile when unset.
 #LastViewedSaveFile = "matterircd-msteams-lastsaved.db"
 
@@ -709,8 +721,8 @@ gops = false
 #LazyJoinDuration = "504h"
 #LazyJoinExclude = []
 #DefaultDMOfflineThreshold = "24h"
-# Override googlechatclient log level (default "", inherits global log level)
-#GooglechatclientLogLevel = ""
+# Override client log level (default "", inherits global log level; legacy alias: GooglechatclientLogLevel)
+#ClientLogLevel = ""
 # Optional per-protocol DB path; falls back to [mattermost] LastViewedSaveFile when unset.
 #LastViewedSaveFile = "matterircd-googlechat-lastsaved.db"
 
@@ -721,8 +733,10 @@ gops = false
 # Connect to matterircd and /msg rocketchat login <server> <user> <pass> [2fa=<code>]
 # or /msg rocketchat login <server> token=<userId>:<authToken>
 [rocketchat]
-# Default Rocket.Chat server URL (optional, allows omitting <server> on LOGIN; default "")
-#Server = "https://open.rocket.chat"
+# Disable Rocket.Chat support (default false)
+#Disable = false
+# Default Rocket.Chat server URL (optional, allows omitting <server> on LOGIN; default ""; legacy alias: Server)
+#DefaultServer = "https://open.rocket.chat"
 # Restrict logins to specific Rocket.Chat server(s) (default [])
 #Restrict = ["https://open.rocket.chat"]
 #SkipTLSVerify = false
@@ -780,8 +794,9 @@ gops = false
 #LazyJoinDuration = "504h"
 #LazyJoinExclude = []
 #DefaultDMOfflineThreshold = "24h"
-# Override rocketchatclient log level (default "", inherits global log level)
-#RocketchatclientLogLevel = ""
+#ForceSyncOnReconnect = false
+# Override client log level (default "", inherits global log level; legacy alias: RocketchatclientLogLevel)
+#ClientLogLevel = ""
 # Optional per-protocol DB path; falls back to [mattermost] LastViewedSaveFile when unset.
 #LastViewedSaveFile = "matterircd-rocketchat-lastsaved.db"
 
@@ -799,7 +814,9 @@ gops = false
 # Fill those in below with your server (all default "")
 # Connect to matterircd and /msg mastodon login
 #
-#server = "https://mastodon.social"
+#Disable = false
+#DefaultServer = "https://mastodon.social" # legacy alias: server
+#SkipTLSVerify = false
 #clientID = "clientidstring"
 #clientSecret = "clientsecretstring"
 #accessToken = "accesstokenstring"

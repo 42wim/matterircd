@@ -2,6 +2,7 @@ package msteams
 
 import (
 	"context"
+	"regexp"
 	"strings"
 
 	"github.com/42wim/matterircd/bridge"
@@ -9,6 +10,8 @@ import (
 	"github.com/42wim/matterircd/utils"
 	"github.com/matterbridge/msteamsclient"
 )
+
+var msTeamsBroadcastMentionRegexp = regexp.MustCompile(`(?i)(?:^|\s)@(?:all|channel|here|everyone)\b`)
 
 const (
 	channelTypeDirect = "D"
@@ -157,9 +160,11 @@ func (m *MSTeams) handlePostDeleted(msg *msteamsclient.Message) {
 	}
 }
 
+//nolint:funlen
 func (m *MSTeams) handleReaction(msg *msteamsclient.Message, added bool) {
 	rc := m.cfg.Current()
-	if rc.MSTeams.HideReactions || msg.Reaction == nil {
+
+	if msg.Reaction == nil {
 		return
 	}
 
@@ -188,6 +193,10 @@ func (m *MSTeams) handleReaction(msg *msteamsclient.Message, added bool) {
 	replySuffix := ""
 
 	if !rc.MSTeams.HideReplies && parentText != "" {
+		if rc.MSTeams.DisableDefaultMentions {
+			parentText = utils.SanitizeDefaultMentions(parentText, rc.MSTeams.Formatter.Unicode)
+		}
+
 		if parentUser != nil && parentUser.Nick != "" {
 			replySuffix = " (re @" + parentUser.Nick + ": " + parentText + ")"
 		} else {
@@ -403,6 +412,11 @@ func (m *MSTeams) buildMessageBridgeEvent(post *msteamsclient.ChatMessage, sende
 		}
 	}
 
+	msgType := ""
+	if !m.cfg.MSTeams().DisableDefaultMentions && hasMSTeamsBroadcastMention(post.Mentions, text) {
+		msgType = "notice"
+	}
+
 	return &bridge.Event{
 		Type: "channel_message",
 		Data: &bridge.ChannelMessageEvent{
@@ -410,6 +424,7 @@ func (m *MSTeams) buildMessageBridgeEvent(post *msteamsclient.ChatMessage, sende
 			ChannelID:   post.ConversationID,
 			Sender:      sender,
 			ChannelType: m.bridgeChannelType(post.ConversationID),
+			MessageType: msgType,
 			Files:       files,
 			MessageID:   encodedID,
 			Event:       eventKind,
@@ -419,13 +434,28 @@ func (m *MSTeams) buildMessageBridgeEvent(post *msteamsclient.ChatMessage, sende
 	}
 }
 
+func hasMSTeamsBroadcastMention(mentions []msteamsclient.Mention, text string) bool {
+	for _, m := range mentions {
+		if strings.EqualFold(m.Type, "everyone") {
+			return true
+		}
+	}
+
+	return msTeamsBroadcastMentionRegexp.MatchString(text)
+}
+
 func (m *MSTeams) formatIncomingText(post *msteamsclient.ChatMessage, eventKind, parentID string, rc *config.RuntimeConfig) string {
 	text := m.rewriteIncomingMentions(post.ContentText, post.Mentions)
 	useUnicode := rc.MSTeams.Formatter.Unicode
 
 	if parentID != "" && !rc.MSTeams.HideReplies {
 		if parent, ok := m.msgParentCache.Get(parentID); ok && parent.ParentUser != nil && parent.ReplyMsg != "" {
-			text = text + " (re @" + parent.ParentUser.Nick + ": " + parent.ReplyMsg + ")"
+			replyMsg := parent.ReplyMsg
+			if rc.MSTeams.DisableDefaultMentions {
+				replyMsg = utils.SanitizeDefaultMentions(replyMsg, useUnicode)
+			}
+
+			text = text + " (re @" + parent.ParentUser.Nick + ": " + replyMsg + ")"
 		}
 	}
 

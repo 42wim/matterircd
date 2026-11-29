@@ -1770,7 +1770,7 @@ func (u *User) addUsersToChannels() {
 
 			threshold := lastSyncThreshold
 			if threshold.IsZero() {
-				dmThresh := cmp.Or(u.sharedCfg().DefaultDMOfflineThreshold, u.cfg.Mattermost().DefaultDMOfflineThreshold, 24*time.Hour)
+				dmThresh := cmp.Or(u.sharedCfg().DefaultDMOfflineThreshold, 24*time.Hour)
 
 				threshold = time.Now().Add(-dmThresh)
 			}
@@ -2946,12 +2946,26 @@ func (u *User) mayJoin(channelID string) bool {
 
 // hasSharedCfg reports whether the bridge takes the options of config.SharedConfig.
 func (u *User) hasSharedCfg() bool {
-	return u.br != nil && (u.br.Protocol() == serviceMattermost || u.br.Protocol() == serviceMatrix || u.br.Protocol() == serviceSlack || u.br.Protocol() == serviceMsTeams || u.br.Protocol() == serviceGoogleChat || u.br.Protocol() == serviceRocketChat)
+	if u.br == nil {
+		return false
+	}
+
+	if sc, ok := u.br.(bridge.SharedConfigurer); ok {
+		return sc.SharedConfig() != nil
+	}
+
+	return u.br.Protocol() == serviceMattermost || u.br.Protocol() == serviceMatrix || u.br.Protocol() == serviceSlack || u.br.Protocol() == serviceMsTeams || u.br.Protocol() == serviceGoogleChat || u.br.Protocol() == serviceRocketChat
 }
 
-// sharedCfg returns the shared options of the bridge's protocol, Mattermost's for the others.
+// sharedCfg returns the shared options of the bridge's protocol.
 func (u *User) sharedCfg() *config.SharedConfig {
 	if u.br != nil {
+		if sc, ok := u.br.(bridge.SharedConfigurer); ok {
+			if cfg := sc.SharedConfig(); cfg != nil {
+				return cfg
+			}
+		}
+
 		switch u.br.Protocol() {
 		case serviceMatrix:
 			return &u.cfg.Matrix().SharedConfig
@@ -3041,21 +3055,24 @@ func (u *User) serviceForPass(pass []string) string {
 		return ""
 	}
 
-	switch {
-	case slices.Contains(u.cfg.Mattermost().Bridge.Restrict, pass[0]):
-		return serviceMattermost
-	case slices.Contains(u.cfg.Matrix().Bridge.Restrict, pass[0]):
-		return serviceMatrix
-	case !u.cfg.Slack().Disable && slices.Contains(u.cfg.Slack().Bridge.Restrict, pass[0]):
-		return serviceSlack
-	case slices.Contains(u.cfg.Mastodon().Bridge.Restrict, pass[0]):
-		return serviceMastodon
-	case !u.cfg.MSTeams().Disable && slices.Contains(u.cfg.MSTeams().Bridge.Restrict, pass[0]):
-		return serviceMsTeams
-	case !u.cfg.GoogleChat().Disable && slices.Contains(u.cfg.GoogleChat().Bridge.Restrict, pass[0]):
-		return serviceGoogleChat
-	case slices.Contains(u.cfg.RocketChat().Bridge.Restrict, pass[0]):
-		return serviceRocketChat
+	rc := u.cfg.Current()
+	candidates := [...]struct {
+		service string
+		cfg     *config.BridgeConfig
+	}{
+		{serviceMattermost, &rc.Mattermost.Bridge},
+		{serviceMatrix, &rc.Matrix.Bridge},
+		{serviceSlack, &rc.Slack.Bridge},
+		{serviceMastodon, &rc.Mastodon.Bridge},
+		{serviceMsTeams, &rc.MSTeams.Bridge},
+		{serviceGoogleChat, &rc.GoogleChat.Bridge},
+		{serviceRocketChat, &rc.RocketChat.Bridge},
+	}
+
+	for _, c := range candidates {
+		if !c.cfg.Disable && slices.Contains(c.cfg.Restrict, pass[0]) {
+			return c.service
+		}
 	}
 
 	return ""
@@ -3104,8 +3121,39 @@ func (u *User) openBridge(protocol string, eventChan chan *bridge.Event, onWsErr
 	}
 }
 
+func (u *User) isServiceDisabled(protocol string) bool {
+	if u.cfg == nil {
+		return false
+	}
+
+	rc := u.cfg.Current()
+
+	switch protocol {
+	case serviceMattermost:
+		return rc.Mattermost.Bridge.Disable
+	case serviceMatrix:
+		return rc.Matrix.Bridge.Disable
+	case serviceSlack:
+		return rc.Slack.Bridge.Disable
+	case serviceMastodon:
+		return rc.Mastodon.Bridge.Disable
+	case serviceMsTeams:
+		return rc.MSTeams.Bridge.Disable
+	case serviceGoogleChat:
+		return rc.GoogleChat.Bridge.Disable
+	case serviceRocketChat:
+		return rc.RocketChat.Bridge.Disable
+	default:
+		return false
+	}
+}
+
 //nolint:funlen
 func (u *User) loginTo(protocol string) error {
+	if u.isServiceDisabled(protocol) {
+		return fmt.Errorf("%s support is disabled", protocol)
+	}
+
 	u.loginReady.Store(false)
 	u.initialSyncDone.Store(false)
 	u.channelsBackfilled.Store(false)
