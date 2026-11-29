@@ -15,11 +15,13 @@
 - general: Add quote-in-reply support (`>@` / `>@@`) with `L`/`W`/`C` length limits and native `QuoteSender` across Google Chat, Matrix, Microsoft Teams, and Rocket.Chat (#1116, #1117, #1126, #1127)
 - general: Add `PERMALINK` service command and Mattermost/Matrix `PostURL` support (#1142)
 - general: Add `HighlightRepliedThreads` option to auto-highlight replies in participated threads (#1153)
+- general: Add `IncludeConfig` support, `~/` path expansion, and CamelCase `[ai]` config keys (#1181)
 - general: Enable Matrix E2EE across all release targets in goreleaser and drop the `matterircd-e2ee` split (#979, #1109)
 - general: Make AI features optional via the `noai` build tag (#1121)
 
 ## Enhancement
 
+- general: Unify cross-bridge config options and fix parity gaps across bridges (#1180)
 - general: Expand Markdown-to-IRC formatting (headings, lists, rules, images, tables, escapes, inline code), convert ASCII grid tables in code blocks to Unicode boxes, and add `MarkdownLinkText` and `MarkdownLinkURL` options (#1129, #1137, #1138, #1140, #1145)
 - general: Respect `MarkdownBlockQuoteChar` and `DisableMarkdownBlockQuote` in reply summaries (#1130)
 - general: Add server-side `ThreadContextColor` support (#1149)
@@ -31,6 +33,7 @@
 - general: Standardize startup, user, and channel summary logs at INFO level (#1168)
 - general: Set missing defaults in `setDefaults` and align `matterircd.toml.example` (#1172)
 - general: Parallelize `go get` in Makefile to speed up builds (#1132)
+- irc: Replace Mattermost-only anti-idle with cross-bridge `SetStatus` loop (#1178)
 - irc: Add `!$` shorthand for last received message/thread (#1164)
 - irc: Defer joining `&users` until initial sync and async user prefetch complete, and defer joining `&messages` until after channel sync and replay (#1157, #1166)
 - irc: Shed disposable typing and status events under queue pressure (#1165)
@@ -48,6 +51,7 @@
 
 ## Bugfix
 
+- general: Fix bridge race conditions, DM routing, regressions, and edge cases (#1179)
 - general: Fix connect/reconnect history replay and remaining replay gaps across Rocket.Chat, Slack, Matrix, and Google Chat (#1147, #1148)
 - general: Fix typos in example config and `ERR_ERRONEUSNICKNAME` text (#1151)
 - irc: Disambiguate service nick collisions and fix `WHOIS` for services (#1175)
