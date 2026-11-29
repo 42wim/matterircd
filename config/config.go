@@ -424,7 +424,7 @@ func (c *Config) buildSharedConfig(section string) SharedConfig {
 		MessageAttachmentShortFieldMaxLineLength: c.v.GetInt(section + ".MessageAttachmentShortFieldMaxLineLength"),
 		MessageAttachmentOmitFieldTitles:         c.v.GetBool(section + ".MessageAttachmentOmitFieldTitles"),
 
-		LastViewedSaveFile: c.v.GetString(section + ".LastViewedSaveFile"),
+		LastViewedSaveFile: expandHomePath(c.v.GetString(section + ".LastViewedSaveFile")),
 		PreferNickname:     c.v.GetBool(section + ".PreferNickname"),
 
 		ClientLogLevel:       clientLogLevel,
@@ -507,7 +507,7 @@ func (c *Config) buildRuntimeCfg() *RuntimeConfig {
 		XAIToken:           xaiToken,
 		URL:                unquoteString(aiURL),
 		URLs:               c.v.GetStringMapString("ai.URLs"),
-		ServiceAccountFile: unquoteString(serviceAccountFile),
+		ServiceAccountFile: expandHomePath(unquoteString(serviceAccountFile)),
 		Project:            c.v.GetString("ai.Project"),
 		Location:           c.v.GetString("ai.Location"),
 		Model:              c.v.GetString("ai.Model"),
@@ -554,9 +554,9 @@ func (c *Config) buildRuntimeCfg() *RuntimeConfig {
 			ProfilingBind: c.v.GetString("profilingbind"),
 
 			TLSBind: c.v.GetString("tlsbind"),
-			TLSDir:  c.v.GetString("tlsdir"),
-			TLSKey:  c.v.GetString("tlskey"),
-			TLSCert: c.v.GetString("tlscert"),
+			TLSDir:  expandHomePath(c.v.GetString("tlsdir")),
+			TLSKey:  expandHomePath(c.v.GetString("tlskey")),
+			TLSCert: expandHomePath(c.v.GetString("tlscert")),
 
 			HandshakeTimeout: c.v.GetInt("HandshakeTimeout"),
 			ClientTimeout:    c.v.GetInt("ClientTimeout"),
@@ -615,7 +615,7 @@ func (c *Config) buildRuntimeCfg() *RuntimeConfig {
 			DefaultProvider:  c.v.GetString("matrix.DefaultProvider"),
 			ReplaceColonChar: c.v.GetString("matrix.ReplaceColonChar"),
 
-			EncryptionDir:       c.v.GetString("matrix.EncryptionDir"),
+			EncryptionDir:       expandHomePath(c.v.GetString("matrix.EncryptionDir")),
 			EncryptionPickleKey: c.v.GetString("matrix.EncryptionPickleKey"),
 		},
 
@@ -627,7 +627,7 @@ func (c *Config) buildRuntimeCfg() *RuntimeConfig {
 			AccountType:   c.v.GetString("msteams.AccountType"),
 			TenantID:      c.v.GetString("msteams.TenantID"),
 			ClientID:      c.v.GetString("msteams.ClientID"),
-			TokenSaveFile: c.v.GetString("msteams.TokenSaveFile"),
+			TokenSaveFile: expandHomePath(c.v.GetString("msteams.TokenSaveFile")),
 
 			PrefixMainTeam: c.v.GetBool("msteams.PrefixMainTeam"),
 			PollFallback:   c.v.GetBool("msteams.PollFallback"),
@@ -640,7 +640,7 @@ func (c *Config) buildRuntimeCfg() *RuntimeConfig {
 
 			AccountType:   c.v.GetString("googlechat.AccountType"),
 			AuthUser:      c.v.GetInt("googlechat.AuthUser"),
-			TokenSaveFile: c.v.GetString("googlechat.TokenSaveFile"),
+			TokenSaveFile: expandHomePath(c.v.GetString("googlechat.TokenSaveFile")),
 
 			PollFallback: c.v.GetBool("googlechat.PollFallback"),
 		},
@@ -910,7 +910,30 @@ func getIncludePaths(raw any) []string {
 	return nil
 }
 
+func expandHomePath(p string) string {
+	if p == "" || p[0] != '~' {
+		return p
+	}
+
+	if len(p) > 1 && p[1] != '/' && p[1] != filepath.Separator {
+		return p
+	}
+
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return p
+	}
+
+	if len(p) == 1 {
+		return home
+	}
+
+	return filepath.Join(home, p[2:])
+}
+
 func (c *Config) mergeIncludeFile(section, incPath string) error {
+	incPath = expandHomePath(incPath)
+
 	if !filepath.IsAbs(incPath) && c.cfgFile != "" {
 		incPath = filepath.Join(filepath.Dir(c.cfgFile), incPath)
 	}

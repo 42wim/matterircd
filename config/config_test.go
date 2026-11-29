@@ -92,3 +92,32 @@ func TestIncludeConfigTopLevelAndMissingFile(t *testing.T) {
 	_, err = Load(badCfg, pflag.NewFlagSet("test", pflag.ContinueOnError))
 	assert.Error(t, err)
 }
+
+func TestExpandHomePath(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+
+	incDir := filepath.Join(home, ".local", "matterircd")
+
+	err := os.MkdirAll(incDir, 0o700)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	writeTestFile(t, filepath.Join(incDir, "ai.toml"), "Token = \"tilde-secret\"\nServiceAccountFile = \"~/.local/matterircd/sa.json\"\n")
+
+	mainCfg := filepath.Join(t.TempDir(), "matterircd.toml")
+	writeTestFile(t, mainCfg, "[ai]\nIncludeConfig = \"~/.local/matterircd/ai.toml\"\n\n[matrix]\nEncryptionDir = \"~/.local/share/matterircd/matrix\"\n")
+
+	cfg, err := Load(mainCfg, pflag.NewFlagSet("test", pflag.ContinueOnError))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	rc := cfg.Current()
+	assert.Equal(t, "tilde-secret", rc.AI.Token)
+	assert.Equal(t, filepath.Join(home, ".local", "matterircd", "sa.json"), rc.AI.ServiceAccountFile)
+	assert.Equal(t, filepath.Join(home, ".local", "share", "matterircd", "matrix"), rc.Matrix.EncryptionDir)
+	assert.Equal(t, "~otheruser/file.toml", expandHomePath("~otheruser/file.toml"))
+}
