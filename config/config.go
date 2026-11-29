@@ -3,6 +3,7 @@ package config
 import (
 	"fmt"
 	"os"
+	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
@@ -52,6 +53,7 @@ type Config struct {
 	current atomic.Pointer[RuntimeConfig]
 
 	v        *viper.Viper
+	cfgFile  string
 	reloadMu sync.Mutex
 
 	reloadHooks    []reloadHook
@@ -341,22 +343,27 @@ func (c *Config) buildBridgeConfig(section string) BridgeConfig {
 
 const (
 	sectionMattermost = "mattermost"
+	sectionSlack      = "slack"
+	sectionMatrix     = "matrix"
+	sectionMSTeams    = "msteams"
 	sectionGoogleChat = "googlechat"
+	sectionRocketChat = "rocketchat"
+	sectionMastodon   = "mastodon"
 )
 
 func legacyClientLogLevelKey(section string) string {
 	switch section {
 	case sectionMattermost:
 		return "mattermost.MatterclientLogLevel"
-	case "slack":
+	case sectionSlack:
 		return "slack.SlackclientLogLevel"
-	case "matrix":
+	case sectionMatrix:
 		return "matrix.MatrixclientLogLevel"
-	case "msteams":
+	case sectionMSTeams:
 		return "msteams.MsTeamsclientLogLevel"
 	case sectionGoogleChat:
 		return "googlechat.GooglechatclientLogLevel"
-	case "rocketchat":
+	case sectionRocketChat:
 		return "rocketchat.RocketchatclientLogLevel"
 	default:
 		return ""
@@ -417,7 +424,7 @@ func (c *Config) buildSharedConfig(section string) SharedConfig {
 		MessageAttachmentShortFieldMaxLineLength: c.v.GetInt(section + ".MessageAttachmentShortFieldMaxLineLength"),
 		MessageAttachmentOmitFieldTitles:         c.v.GetBool(section + ".MessageAttachmentOmitFieldTitles"),
 
-		LastViewedSaveFile: c.v.GetString(section + ".LastViewedSaveFile"),
+		LastViewedSaveFile: expandHomePath(c.v.GetString(section + ".LastViewedSaveFile")),
 		PreferNickname:     c.v.GetBool(section + ".PreferNickname"),
 
 		ClientLogLevel:       clientLogLevel,
@@ -451,56 +458,63 @@ func (c *Config) buildFormatterConfig(section string) FormatterConfig {
 	}
 }
 
+func (c *Config) getFirstString(keys ...string) string {
+	for _, k := range keys {
+		if v := c.v.GetString(k); v != "" {
+			return v
+		}
+	}
+
+	return ""
+}
+
+func (c *Config) getFirstInt(keys ...string) int {
+	for _, k := range keys {
+		if v := c.v.GetInt(k); v != 0 {
+			return v
+		}
+	}
+
+	return 0
+}
+
 //nolint:funlen
 func (c *Config) buildRuntimeCfg() *RuntimeConfig {
-	aiURL := c.v.GetString("ai.url")
-	if aiURL == "" {
-		aiURL = c.v.GetString("ai.base_url")
-	}
-
-	claudeToken := c.v.GetString("ai.claude_token")
-	if claudeToken == "" {
-		claudeToken = c.v.GetString("ai.anthropic_token")
-	}
-
-	geminiToken := c.v.GetString("ai.gemini_token")
-	if geminiToken == "" {
-		geminiToken = c.v.GetString("ai.google_token")
-	}
-
-	museToken := c.v.GetString("ai.muse_token")
-	if museToken == "" {
-		museToken = c.v.GetString("ai.meta_token")
-	}
-
-	xaiToken := c.v.GetString("ai.xai_token")
-	if xaiToken == "" {
-		xaiToken = c.v.GetString("ai.grok_token")
-	}
+	aiURL := c.getFirstString("ai.URL", "ai.BaseURL", "ai.base_url")
+	claudeToken := c.getFirstString("ai.ClaudeToken", "ai.claude_token", "ai.AnthropicToken", "ai.anthropic_token")
+	copilotToken := c.getFirstString("ai.CopilotToken", "ai.copilot_token")
+	deepseekToken := c.getFirstString("ai.DeepSeekToken", "ai.deepseek_token")
+	geminiToken := c.getFirstString("ai.GeminiToken", "ai.gemini_token", "ai.GoogleToken", "ai.google_token")
+	hetznerToken := c.getFirstString("ai.HetznerToken", "ai.hetzner_token")
+	museToken := c.getFirstString("ai.MuseToken", "ai.muse_token", "ai.MetaToken", "ai.meta_token")
+	openaiToken := c.getFirstString("ai.OpenAIToken", "ai.openai_token")
+	openrouterToken := c.getFirstString("ai.OpenRouterToken", "ai.openrouter_token")
+	xaiToken := c.getFirstString("ai.XAIToken", "ai.xai_token", "ai.GrokToken", "ai.grok_token")
+	serviceAccountFile := c.getFirstString("ai.ServiceAccountFile", "ai.service_account_file")
 
 	aiCfg := AIConfig{
-		Enabled:            c.v.GetBool("ai.enabled"),
-		Provider:           c.v.GetString("ai.provider"),
-		Token:              c.v.GetString("ai.token"),
+		Enabled:            c.v.GetBool("ai.Enabled"),
+		Provider:           c.v.GetString("ai.Provider"),
+		Token:              c.v.GetString("ai.Token"),
 		ClaudeToken:        claudeToken,
-		CopilotToken:       c.v.GetString("ai.copilot_token"),
-		DeepSeekToken:      c.v.GetString("ai.deepseek_token"),
+		CopilotToken:       copilotToken,
+		DeepSeekToken:      deepseekToken,
 		GeminiToken:        geminiToken,
-		HetznerToken:       c.v.GetString("ai.hetzner_token"),
+		HetznerToken:       hetznerToken,
 		MuseToken:          museToken,
-		OpenAIToken:        c.v.GetString("ai.openai_token"),
-		OpenRouterToken:    c.v.GetString("ai.openrouter_token"),
+		OpenAIToken:        openaiToken,
+		OpenRouterToken:    openrouterToken,
 		XAIToken:           xaiToken,
 		URL:                unquoteString(aiURL),
-		URLs:               c.v.GetStringMapString("ai.urls"),
-		ServiceAccountFile: unquoteString(c.v.GetString("ai.service_account_file")),
-		Project:            c.v.GetString("ai.project"),
-		Location:           c.v.GetString("ai.location"),
-		Model:              c.v.GetString("ai.model"),
-		Models:             c.v.GetStringMapString("ai.models"),
-		Prompt:             c.v.GetString("ai.prompt"),
-		DefaultPostLimit:   c.v.GetInt("ai.default_post_limit"),
-		MaxPostLimit:       c.v.GetInt("ai.max_post_limit"),
+		URLs:               c.v.GetStringMapString("ai.URLs"),
+		ServiceAccountFile: expandHomePath(unquoteString(serviceAccountFile)),
+		Project:            c.v.GetString("ai.Project"),
+		Location:           c.v.GetString("ai.Location"),
+		Model:              c.v.GetString("ai.Model"),
+		Models:             c.v.GetStringMapString("ai.Models"),
+		Prompt:             c.v.GetString("ai.Prompt"),
+		DefaultPostLimit:   c.getFirstInt("ai.DefaultPostLimit", "ai.default_post_limit"),
+		MaxPostLimit:       c.getFirstInt("ai.MaxPostLimit", "ai.max_post_limit"),
 	}
 
 	mmBridge := c.buildBridgeConfig("mattermost")
@@ -540,9 +554,9 @@ func (c *Config) buildRuntimeCfg() *RuntimeConfig {
 			ProfilingBind: c.v.GetString("profilingbind"),
 
 			TLSBind: c.v.GetString("tlsbind"),
-			TLSDir:  c.v.GetString("tlsdir"),
-			TLSKey:  c.v.GetString("tlskey"),
-			TLSCert: c.v.GetString("tlscert"),
+			TLSDir:  expandHomePath(c.v.GetString("tlsdir")),
+			TLSKey:  expandHomePath(c.v.GetString("tlskey")),
+			TLSCert: expandHomePath(c.v.GetString("tlscert")),
 
 			HandshakeTimeout: c.v.GetInt("HandshakeTimeout"),
 			ClientTimeout:    c.v.GetInt("ClientTimeout"),
@@ -601,7 +615,7 @@ func (c *Config) buildRuntimeCfg() *RuntimeConfig {
 			DefaultProvider:  c.v.GetString("matrix.DefaultProvider"),
 			ReplaceColonChar: c.v.GetString("matrix.ReplaceColonChar"),
 
-			EncryptionDir:       c.v.GetString("matrix.EncryptionDir"),
+			EncryptionDir:       expandHomePath(c.v.GetString("matrix.EncryptionDir")),
 			EncryptionPickleKey: c.v.GetString("matrix.EncryptionPickleKey"),
 		},
 
@@ -613,7 +627,7 @@ func (c *Config) buildRuntimeCfg() *RuntimeConfig {
 			AccountType:   c.v.GetString("msteams.AccountType"),
 			TenantID:      c.v.GetString("msteams.TenantID"),
 			ClientID:      c.v.GetString("msteams.ClientID"),
-			TokenSaveFile: c.v.GetString("msteams.TokenSaveFile"),
+			TokenSaveFile: expandHomePath(c.v.GetString("msteams.TokenSaveFile")),
 
 			PrefixMainTeam: c.v.GetBool("msteams.PrefixMainTeam"),
 			PollFallback:   c.v.GetBool("msteams.PollFallback"),
@@ -626,7 +640,7 @@ func (c *Config) buildRuntimeCfg() *RuntimeConfig {
 
 			AccountType:   c.v.GetString("googlechat.AccountType"),
 			AuthUser:      c.v.GetInt("googlechat.AuthUser"),
-			TokenSaveFile: c.v.GetString("googlechat.TokenSaveFile"),
+			TokenSaveFile: expandHomePath(c.v.GetString("googlechat.TokenSaveFile")),
 
 			PollFallback: c.v.GetBool("googlechat.PollFallback"),
 		},
@@ -740,7 +754,8 @@ func Load(cfgfile string, flags *pflag.FlagSet) (*Config, error) {
 	setDefaults(v)
 
 	c := &Config{
-		v: v,
+		v:       v,
+		cfgFile: cfgfile,
 	}
 
 	err := c.v.BindPFlags(flags)
@@ -831,6 +846,12 @@ func (c *Config) Reload() error {
 		return err
 	}
 
+	err = c.applyIncludeConfigs()
+	if err != nil {
+		c.reloadMu.Unlock()
+		return err
+	}
+
 	err = c.publishRuntimeConfig()
 	c.reloadMu.Unlock()
 
@@ -853,6 +874,125 @@ func (c *Config) Reload() error {
 	rc := c.Current()
 	for _, hook := range hooks {
 		hook.fn(rc)
+	}
+
+	return nil
+}
+
+func getIncludePaths(raw any) []string {
+	switch v := raw.(type) {
+	case string:
+		if s := strings.TrimSpace(v); s != "" {
+			return []string{s}
+		}
+	case []string:
+		out := make([]string, 0, len(v))
+		for _, item := range v {
+			if s := strings.TrimSpace(item); s != "" {
+				out = append(out, s)
+			}
+		}
+
+		return out
+	case []any:
+		out := make([]string, 0, len(v))
+		for _, item := range v {
+			if str, ok := item.(string); ok {
+				if s := strings.TrimSpace(str); s != "" {
+					out = append(out, s)
+				}
+			}
+		}
+
+		return out
+	}
+
+	return nil
+}
+
+func expandHomePath(p string) string {
+	if p == "" || p[0] != '~' {
+		return p
+	}
+
+	if len(p) > 1 && p[1] != '/' && p[1] != filepath.Separator {
+		return p
+	}
+
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return p
+	}
+
+	if len(p) == 1 {
+		return home
+	}
+
+	return filepath.Join(home, p[2:])
+}
+
+func (c *Config) mergeIncludeFile(section, incPath string) error {
+	incPath = expandHomePath(incPath)
+
+	if !filepath.IsAbs(incPath) && c.cfgFile != "" {
+		incPath = filepath.Join(filepath.Dir(c.cfgFile), incPath)
+	}
+
+	sub := viper.New()
+	sub.SetConfigType("toml")
+	sub.SetConfigFile(incPath)
+
+	err := sub.ReadInConfig()
+	if err != nil {
+		return fmt.Errorf("failed to read IncludeConfig %q: %w", incPath, err)
+	}
+
+	settings := sub.AllSettings()
+	if section != "" {
+		settings = map[string]any{section: settings}
+	}
+
+	err = c.v.MergeConfigMap(settings)
+	if err != nil {
+		return fmt.Errorf("failed to merge IncludeConfig %q: %w", incPath, err)
+	}
+
+	return nil
+}
+
+func (c *Config) applyIncludeConfigs() error {
+	sections := [...]string{
+		"",
+		"ai",
+		sectionMattermost,
+		sectionSlack,
+		sectionMatrix,
+		sectionMSTeams,
+		sectionGoogleChat,
+		sectionRocketChat,
+		sectionMastodon,
+	}
+
+	for _, section := range sections {
+		key := "IncludeConfig"
+		aliasKey := "include_config"
+
+		if section != "" {
+			key = section + ".IncludeConfig"
+			aliasKey = section + ".include_config"
+		}
+
+		raw := c.v.Get(key)
+		if raw == nil {
+			raw = c.v.Get(aliasKey)
+		}
+
+		for _, incPath := range getIncludePaths(raw) {
+			err := c.mergeIncludeFile(section, incPath)
+			if err != nil {
+				return err
+			}
+		}
 	}
 
 	return nil
