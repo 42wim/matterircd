@@ -357,6 +357,17 @@ func (c *Config) buildBridgeConfig(section string) BridgeConfig {
 }
 
 func (c *Config) buildSharedConfig(section string) SharedConfig {
+	disableAutoView := c.v.GetBool(section + ".DisableAutoView")
+
+	var antiIdle bool
+
+	switch {
+	case c.v.IsSet(section + ".AntiIdle"):
+		antiIdle = c.v.GetBool(section + ".AntiIdle")
+	case section == "mattermost":
+		antiIdle = !disableAutoView || c.v.GetBool(section+".ForceAntiIdle")
+	}
+
 	return SharedConfig{
 		CollapseScrollback: c.v.GetBool(section + ".CollapseScrollback"),
 
@@ -372,8 +383,8 @@ func (c *Config) buildSharedConfig(section string) SharedConfig {
 
 		DisableDefaultMentions: c.v.GetBool(section + ".DisableDefaultMentions"),
 
-		DisableAutoView:  c.v.GetBool(section + ".DisableAutoView"),
-		AntiIdle:         c.v.GetBool(section+".AntiIdle") || c.v.GetBool(section+".ForceAntiIdle"),
+		DisableAutoView:  disableAutoView,
+		AntiIdle:         antiIdle,
 		AntiIdleInterval: c.v.GetInt(section + ".AntiIdleInterval"),
 		ReplayStrategy:   c.v.GetString(section + ".ReplayStrategy"),
 		EnableLazyJoin:   c.v.GetBool(section + ".EnableLazyJoin"),
@@ -691,7 +702,6 @@ func setDefaults(v *viper.Viper) {
 
 	sharedSections := []string{"mattermost", "slack", "matrix", "msteams", "googlechat", "rocketchat"}
 	for _, section := range sharedSections {
-		v.SetDefault(section+".AntiIdle", true)
 		v.SetDefault(section+".AntiIdleInterval", 180)
 		v.SetDefault(section+".ReplayStrategy", "hybrid")
 		v.SetDefault(section+".JoinReplayDuration", "15m")

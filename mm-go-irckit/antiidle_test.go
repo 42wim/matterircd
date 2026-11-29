@@ -10,35 +10,63 @@ import (
 	"github.com/stretchr/testify/assert"
 )
 
-func TestBaseStatus(t *testing.T) {
+func TestBaseStatusAndClassify(t *testing.T) {
 	assert.Equal(t, "online", baseStatus("online"))
 	assert.Equal(t, "online", baseStatus("online (Local time: 12:00)"))
 	assert.Equal(t, "away", baseStatus("away: In a meeting"))
 	assert.Equal(t, "offline", baseStatus("offline (last seen 2h ago)"))
 	assert.Equal(t, "dnd", baseStatus("DND"))
 	assert.Empty(t, baseStatus("   "))
+
+	assert.Equal(t, selfStatusOnline, classifySelfStatus("online"))
+	assert.Equal(t, selfStatusOnline, classifySelfStatus("active"))
+	assert.Equal(t, selfStatusOnline, classifySelfStatus("available"))
+	assert.Equal(t, selfStatusUnknown, classifySelfStatus(""))
+	assert.Equal(t, selfStatusUnknown, classifySelfStatus("unknown"))
+	assert.Equal(t, selfStatusNonOnline, classifySelfStatus("away"))
+	assert.Equal(t, selfStatusNonOnline, classifySelfStatus("offline"))
+	assert.Equal(t, selfStatusNonOnline, classifySelfStatus("dnd"))
 }
 
 func TestAntiIdleConfig(t *testing.T) {
-	br := &replayTestBridge{protocol: serviceMatrix}
-	u, _ := newTestUserBridge(t, "", br)
-	assert.Equal(t, 180*time.Second, u.antiIdleInterval())
+	// Non-Mattermost bridges default to opt-in (disabled).
+	uMatrixDefault, _ := newTestUserBridge(t, "", &replayTestBridge{protocol: serviceMatrix})
+	assert.Equal(t, time.Duration(0), uMatrixDefault.antiIdleInterval())
 
-	uDisabled, _ := newTestUserBridge(t, "[matrix]\nAntiIdle = false\n", &replayTestBridge{protocol: serviceMatrix})
-	assert.Equal(t, time.Duration(0), uDisabled.antiIdleInterval())
+	uMatrixEnabled, _ := newTestUserBridge(t, "[matrix]\nAntiIdle = true\n", &replayTestBridge{protocol: serviceMatrix})
+	assert.Equal(t, 180*time.Second, uMatrixEnabled.antiIdleInterval())
 
-	uZero, _ := newTestUserBridge(t, "[matrix]\nAntiIdleInterval = 0\n", &replayTestBridge{protocol: serviceMatrix})
+	uZero, _ := newTestUserBridge(t, "[matrix]\nAntiIdle = true\nAntiIdleInterval = 0\n", &replayTestBridge{protocol: serviceMatrix})
 	assert.Equal(t, time.Duration(0), uZero.antiIdleInterval())
 
-	uCustom, _ := newTestUserBridge(t, "[matrix]\nAntiIdleInterval = 90\n", &replayTestBridge{protocol: serviceMatrix})
+	// Lower bound clamping.
+	uFloor, _ := newTestUserBridge(t, "[matrix]\nAntiIdle = true\nAntiIdleInterval = 1\n", &replayTestBridge{protocol: serviceMatrix})
+	assert.Equal(t, minAntiIdleInterval, uFloor.antiIdleInterval())
+
+	uCustom, _ := newTestUserBridge(t, "[matrix]\nAntiIdle = true\nAntiIdleInterval = 90\n", &replayTestBridge{protocol: serviceMatrix})
 	assert.Equal(t, 90*time.Second, uCustom.antiIdleInterval())
 
-	uForce, _ := newTestUserBridge(t, "[mattermost]\nAntiIdle = false\nForceAntiIdle = true\n", &replayTestBridge{protocol: "mattermost"})
-	assert.Equal(t, 180*time.Second, uForce.antiIdleInterval())
+	// Mattermost backward compatibility: enabled when DisableAutoView is false, disabled when true.
+	uMMDefault, _ := newTestUserBridge(t, "", &replayTestBridge{protocol: serviceMattermost})
+	assert.Equal(t, 180*time.Second, uMMDefault.antiIdleInterval())
+
+	uMMNoAutoView, _ := newTestUserBridge(t, "[mattermost]\nDisableAutoView = true\n", &replayTestBridge{protocol: serviceMattermost})
+	assert.Equal(t, time.Duration(0), uMMNoAutoView.antiIdleInterval())
+
+	uMMForce, _ := newTestUserBridge(t, "[mattermost]\nDisableAutoView = true\nForceAntiIdle = true\n", &replayTestBridge{protocol: serviceMattermost})
+	assert.Equal(t, 180*time.Second, uMMForce.antiIdleInterval())
+
+	// Explicit ForceAntiIdle = false with DisableAutoView = false keeps anti-idle enabled.
+	uMMForceFalse, _ := newTestUserBridge(t, "[mattermost]\nDisableAutoView = false\nForceAntiIdle = false\n", &replayTestBridge{protocol: serviceMattermost})
+	assert.Equal(t, 180*time.Second, uMMForceFalse.antiIdleInterval())
+
+	// Explicit AntiIdle = false takes precedence over deprecated ForceAntiIdle = true.
+	uMMExplicitOff, _ := newTestUserBridge(t, "[mattermost]\nAntiIdle = false\nForceAntiIdle = true\n", &replayTestBridge{protocol: serviceMattermost})
+	assert.Equal(t, time.Duration(0), uMMExplicitOff.antiIdleInterval())
 }
 
 func TestAntiIdleStepSkipsWhenAwayOrOffline(t *testing.T) {
-	br := &replayTestBridge{protocol: "mattermost"}
+	br := &replayTestBridge{protocol: serviceMattermost}
 	u, _ := newTestUserBridge(t, "", br)
 	interval := 3 * time.Minute
 
@@ -65,8 +93,8 @@ func TestAntiIdleStepSkipsWhenAwayOrOffline(t *testing.T) {
 	_ = u.antiIdleStep(t.Context(), br, interval)
 	assert.Equal(t, []string{statusOnline, statusAway, statusOnline, statusOnline}, br.statusCalls)
 
-	// Bridge reports offline (note: u.away stays false, but selfStatus is offline) -> skips anti-idle.
-	u.handleStatusChangeEvent(&bridge.StatusChangeEvent{UserID: testBridgeUser, Status: statusOffline})
+	// Bridge reports offline (with suffix) -> u.away stays false, but selfStatus skips anti-idle.
+	u.handleStatusChangeEvent(&bridge.StatusChangeEvent{UserID: testBridgeUser, Status: "offline (last seen 1m ago)"})
 	assert.False(t, u.away.Load())
 
 	_ = u.antiIdleStep(t.Context(), br, interval)
@@ -78,8 +106,10 @@ func TestAntiIdleStepSkipsWhenAwayOrOffline(t *testing.T) {
 	_ = u.antiIdleStep(t.Context(), br, interval)
 	assert.Len(t, br.statusCalls, 4)
 
-	// Bridge reports online again -> anti-idle resumes.
-	u.handleStatusChangeEvent(&bridge.StatusChangeEvent{UserID: testBridgeUser, Status: statusOnline})
+	// Bridge reports online (with suffix) -> un-aways and resumes anti-idle.
+	u.handleStatusChangeEvent(&bridge.StatusChangeEvent{UserID: testBridgeUser, Status: "online (Local time: 12:00)"})
+	assert.False(t, u.away.Load())
+
 	_ = u.antiIdleStep(t.Context(), br, interval)
 	assert.Len(t, br.statusCalls, 5)
 	assert.Equal(t, statusOnline, br.statusCalls[4])

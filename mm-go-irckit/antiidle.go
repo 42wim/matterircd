@@ -10,6 +10,19 @@ import (
 	"github.com/sorcix/irc"
 )
 
+const (
+	minAntiIdleInterval = 30 * time.Second
+	antiIdleCallTimeout = 10 * time.Second
+)
+
+type selfStatusKind int32
+
+const (
+	selfStatusUnknown selfStatusKind = iota
+	selfStatusOnline
+	selfStatusNonOnline
+)
+
 // baseStatus extracts the lowercase status token before any custom message or
 // metadata suffix (e.g. "away: Lunch" or "online (Local time: ...)").
 func baseStatus(raw string) string {
@@ -21,35 +34,50 @@ func baseStatus(raw string) string {
 	return strings.ToLower(s)
 }
 
-func (u *User) setSelfStatus(status string) {
-	base := baseStatus(status)
-	if base == "" {
-		u.selfStatus.Store(nil)
-
-		return
+func classifySelfStatus(raw string) selfStatusKind {
+	switch baseStatus(raw) {
+	case statusOnline, "active", "available":
+		return selfStatusOnline
+	case "", "unknown":
+		return selfStatusUnknown
+	default:
+		return selfStatusNonOnline
 	}
-
-	u.selfStatus.Store(&base)
 }
 
-func (u *User) getSelfStatus() string {
-	if p := u.selfStatus.Load(); p != nil {
-		return *p
-	}
+func (u *User) setSelfStatus(status string) {
+	u.selfStatus.Store(int32(classifySelfStatus(status)))
+}
 
-	return ""
+func (u *User) getSelfStatus() selfStatusKind {
+	return selfStatusKind(u.selfStatus.Load())
 }
 
 func (u *User) touchActivity() {
 	u.lastActivity.Store(time.Now().UnixNano())
 }
 
-func isActiveCommand(cmd string) bool {
-	switch cmd {
-	case irc.PRIVMSG, "TAGMSG", irc.JOIN, irc.PART, irc.TOPIC, irc.INVITE, irc.KICK, irc.NICK: //nolint:goconst
-		return true
-	default:
-		return false
+func (u *User) syncInitialSelfStatus(br bridge.Bridger) {
+	u.setSelfStatus("")
+	u.lastActivity.Store(0)
+
+	if !u.cfg.Current().SyncAwayStatus && u.antiIdleInterval() <= 0 {
+		return
+	}
+
+	status, _ := br.StatusUser(u.ctx, br.GetMe().User)
+	base := baseStatus(status)
+
+	// Do not lock out anti-idle on initial "offline" at login time; the server
+	// often reports offline before the new connection's presence propagates.
+	if base != "" && base != statusOffline {
+		u.setSelfStatus(base)
+	}
+
+	if u.cfg.Current().SyncAwayStatus && base == statusAway {
+		u.away.Store(true)
+
+		_ = u.Srv.EncodeMessage(u, irc.RPL_NOWAWAY, []string{u.Nick}, "You have been marked as being away")
 	}
 }
 
@@ -63,7 +91,7 @@ func (u *User) antiIdleInterval() time.Duration {
 		return 0
 	}
 
-	return time.Duration(sc.AntiIdleInterval) * time.Second
+	return max(time.Duration(sc.AntiIdleInterval)*time.Second, minAntiIdleInterval)
 }
 
 func (u *User) shouldSkipAntiIdle() bool {
@@ -71,16 +99,14 @@ func (u *User) shouldSkipAntiIdle() bool {
 		return true
 	}
 
-	status := u.getSelfStatus()
-	if status != "" && status != statusOnline {
-		return true
-	}
-
-	return false
+	return u.getSelfStatus() == selfStatusNonOnline
 }
 
 func (u *User) antiIdleStep(ctx context.Context, br bridge.Bridger, interval time.Duration) time.Duration {
-	if u.shouldSkipAntiIdle() {
+	u.statusMu.Lock()
+	defer u.statusMu.Unlock()
+
+	if ctx.Err() != nil || u.shouldSkipAntiIdle() {
 		return interval
 	}
 
@@ -91,7 +117,10 @@ func (u *User) antiIdleStep(ctx context.Context, br bridge.Bridger, interval tim
 		}
 	}
 
-	err := br.SetStatus(ctx, statusOnline)
+	callCtx, cancel := context.WithTimeout(ctx, antiIdleCallTimeout)
+	defer cancel()
+
+	err := br.SetStatus(callCtx, statusOnline)
 	if err != nil && ctx.Err() == nil {
 		logger.Debugf("anti-idle SetStatus failed: %v", err)
 	}
@@ -138,23 +167,28 @@ func (u *User) runAntiIdle(ctx context.Context, br bridge.Bridger) {
 		}
 	}()
 
-	timerCh := armTimer(&timer, u.antiIdleInterval())
+	currentInterval := u.antiIdleInterval()
+	timerCh := armTimer(&timer, currentInterval)
 
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-reloadCh:
-			timerCh = armTimer(&timer, u.antiIdleInterval())
+			newInterval := u.antiIdleInterval()
+			if newInterval != currentInterval {
+				currentInterval = newInterval
+				timerCh = armTimer(&timer, currentInterval)
+			}
 		case <-timerCh:
-			interval := u.antiIdleInterval()
-			if interval <= 0 {
+			currentInterval = u.antiIdleInterval()
+			if currentInterval <= 0 {
 				timerCh = armTimer(&timer, 0)
 
 				continue
 			}
 
-			next := u.antiIdleStep(ctx, br, interval)
+			next := u.antiIdleStep(ctx, br, currentInterval)
 			timerCh = armTimer(&timer, next)
 		}
 	}

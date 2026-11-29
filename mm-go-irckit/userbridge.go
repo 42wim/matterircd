@@ -61,7 +61,8 @@ type UserBridge struct {
 	inprogress   atomic.Bool
 	eventChan    chan *bridge.Event
 	away         atomic.Bool
-	selfStatus   atomic.Pointer[string]
+	selfStatus   atomic.Int32
+	statusMu     sync.Mutex
 	lastActivity atomic.Int64
 	quitting     atomic.Bool
 	disconnected atomic.Bool
@@ -1333,18 +1334,19 @@ func (u *User) handleStatusChangeEvent(event *bridge.StatusChangeEvent) {
 }
 
 func (u *User) handleSelfStatusChangeEvent(event *bridge.StatusChangeEvent) {
-	u.setSelfStatus(event.Status)
+	status := baseStatus(event.Status)
+	u.setSelfStatus(status)
 
 	if !u.cfg.Current().SyncAwayStatus {
-		if event.Status == statusOnline && !u.br.HasCustomStatus(event.UserID) {
+		if classifySelfStatus(status) == selfStatusOnline && !u.br.HasCustomStatus(event.UserID) {
 			u.ResetAwayNotified()
 		}
 
 		return
 	}
 
-	switch event.Status {
-	case statusOnline:
+	switch status {
+	case statusOnline, "active", "available":
 		if u.away.Load() {
 			logger.Debug("setting myself online")
 			u.away.Store(false)
@@ -3166,19 +3168,7 @@ func (u *User) loginTo(protocol string) error {
 		return err
 	}
 
-	u.setSelfStatus("")
-	u.lastActivity.Store(0)
-
-	status, _ := br.StatusUser(u.ctx, br.GetMe().User)
-	if status != "" {
-		u.setSelfStatus(status)
-	}
-
-	if u.cfg.Current().SyncAwayStatus && baseStatus(status) == statusAway {
-		u.away.Store(true)
-
-		_ = u.Srv.EncodeMessage(u, irc.RPL_NOWAWAY, []string{u.Nick}, "You have been marked as being away")
-	}
+	u.syncInitialSelfStatus(br)
 
 	info := br.GetMe()
 	u.Me = true
