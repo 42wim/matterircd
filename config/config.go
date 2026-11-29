@@ -695,7 +695,6 @@ func setDefaults(v *viper.Viper) {
 	v.SetDefault("AwayCooldown", "20m")
 	v.SetDefault("SyncAwayStatus", true)
 
-	v.SetDefault("mattermost.LastViewedSaveFile", "matterircd-lastsaved.db")
 	v.SetDefault("matrix.ReplaceColonChar", "[]")
 	v.SetDefault("msteams.AccountType", "auto")
 	v.SetDefault("googlechat.AccountType", "auto")

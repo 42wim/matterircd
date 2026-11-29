@@ -1367,19 +1367,78 @@ func (c *Client) handleBatchReactionsBody(ev *protoEvent, body *protoEventBody) 
 		ts = time.Now().UnixMilli()
 	}
 
+	next := buildBatchReactionMap(body.BatchSummaries, ts)
+	prev, _ := c.reactionCache.Get(body.BatchMsgID)
+
 	emittedExplicit := c.emitExplicitBatchReactionDeltas(convID, body, ts)
 	if emittedExplicit {
+		c.reactionCache.Add(body.BatchMsgID, mergeExplicitBatchReactionCache(prev, next, body.BatchSummaries, ts))
+
 		return
 	}
 
-	next := buildBatchReactionMap(body.BatchSummaries, ts)
-	prev, _ := c.reactionCache.Get(body.BatchMsgID)
 	c.reactionCache.Add(body.BatchMsgID, cloneReactionsMap(next))
 
 	added, removed := mergeReactionsDiff(prev, next)
 
 	c.emitReactionMapEvents(convID, body.BatchTopicID, body.BatchMsgID, added, true, ts)
 	c.emitReactionMapEvents(convID, body.BatchTopicID, body.BatchMsgID, removed, false, ts)
+}
+
+func mergeExplicitBatchReactionCache(
+	prev, next map[string][]ReactionUser,
+	summaries []protoReactionSummary,
+	ts int64,
+) map[string][]ReactionUser {
+	updated := cloneReactionsMap(prev)
+	if updated == nil {
+		updated = make(map[string][]ReactionUser, len(summaries))
+	}
+
+	for _, s := range summaries {
+		if s.Emoji == "" {
+			continue
+		}
+
+		if len(s.Reactors) > 0 {
+			updated[s.Emoji] = next[s.Emoji]
+			continue
+		}
+
+		existing := updated[s.Emoji]
+		for _, uid := range s.UsersAdded {
+			found := false
+			for _, u := range existing {
+				if u.UserID == uid {
+					found = true
+					break
+				}
+			}
+
+			if !found {
+				existing = append(existing, ReactionUser{UserID: uid, Time: ts})
+			}
+		}
+
+		for _, uid := range s.UsersRemoved {
+			filtered := existing[:0]
+			for _, u := range existing {
+				if u.UserID != uid {
+					filtered = append(filtered, u)
+				}
+			}
+
+			existing = filtered
+		}
+
+		if len(existing) == 0 {
+			delete(updated, s.Emoji)
+		} else {
+			updated[s.Emoji] = existing
+		}
+	}
+
+	return updated
 }
 
 func (c *Client) emitExplicitBatchReactionDeltas(convID string, body *protoEventBody, ts int64) bool {

@@ -237,7 +237,7 @@ func tryInlineLink(s string, i int) (string, int, bool) {
 		return "", i, false
 	}
 
-	closeParen := strings.IndexByte(s[afterBracket+1:], ')')
+	closeParen := findMatchingLinkParen(s[afterBracket+1:])
 	if closeParen <= 0 {
 		return "", i, false
 	}
@@ -252,6 +252,26 @@ func tryInlineLink(s string, i int) (string, int, bool) {
 	renderedLabel, _ := renderInlineMarkdown(label)
 
 	return `<a href="` + stdhtml.EscapeString(href) + `">` + renderedLabel + `</a>`, afterBracket + 1 + closeParen + 1, true
+}
+
+func findMatchingLinkParen(s string) int {
+	depth := 1
+
+	for i := range len(s) {
+		switch s[i] {
+		case ' ', '\t', '\r', '\n':
+			return -1
+		case '(':
+			depth++
+		case ')':
+			depth--
+			if depth == 0 {
+				return i
+			}
+		}
+	}
+
+	return -1
 }
 
 func isAllowedLinkScheme(href string) bool {

@@ -102,12 +102,23 @@ func (g *GoogleChat) handlePosted(msg *googlechatclient.Message) {
 	g.ensureConversationSynced(g.ctx, post.ConversationID)
 
 	ev := g.chatMessageToEvent(g.ctx, post, "posted")
-	if ev != nil {
+	if ev != nil && (len(post.Attachments) == 0 || hasNonEmptyEventText(ev)) {
 		g.sendEvent(ev)
 	}
 
 	if len(post.Attachments) > 0 {
 		g.emitFileEvent(post)
+	}
+}
+
+func hasNonEmptyEventText(ev *bridge.Event) bool {
+	switch d := ev.Data.(type) {
+	case *bridge.ChannelMessageEvent:
+		return d.Text != ""
+	case *bridge.DirectMessageEvent:
+		return d.Text != ""
+	default:
+		return true
 	}
 }
 

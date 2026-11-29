@@ -426,7 +426,7 @@ func summarize(u *User, toUser *User, args []string, service string) {
 	}
 
 	if geminiClient, ok := aiClient.(*ai.GeminiClient); ok {
-		model = geminiClient.ResolveModel(u.ctx, defaultModel)
+		model = geminiClient.ResolveModel(u.ctx, model)
 	}
 
 	ellipsis := "..."
@@ -447,11 +447,11 @@ func summarize(u *User, toUser *User, args []string, service string) {
 		switch e := event.Data.(type) {
 		case *bridge.ChannelMessageEvent:
 			if e.Sender != nil && e.Text != "" {
-				fmt.Fprintf(&transcript, "%s: %s\n", u.sanitizeNick(e.Sender.Nick), e.Text)
+				fmt.Fprintf(&transcript, "%s: %s\n", u.sanitizeUserNick(e.Sender), e.Text)
 			}
 		case *bridge.DirectMessageEvent:
 			if e.Sender != nil && e.Text != "" {
-				fmt.Fprintf(&transcript, "%s: %s\n", u.sanitizeNick(e.Sender.Nick), e.Text)
+				fmt.Fprintf(&transcript, "%s: %s\n", u.sanitizeUserNick(e.Sender), e.Text)
 			}
 		}
 	}

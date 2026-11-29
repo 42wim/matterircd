@@ -362,3 +362,22 @@ func TestFormatSlackArchiveToken(t *testing.T) {
 		s.cleanupMessage("<https://example.com/foo|https://example.com/foo>"),
 	)
 }
+
+func TestDecodeSlackIDLegacyPrefixFallback(t *testing.T) {
+	const (
+		channelID = "C0BQRTTFYAK"
+		ts        = "1794641989.780999"
+	)
+
+	canonical := encodeSlackID(channelID, ts)
+	legacy := "sl" + canonical
+
+	gotCh, gotTS, ok := decodeSlackID(legacy)
+	assert.True(t, ok)
+	assert.Equal(t, channelID, gotCh)
+	assert.Equal(t, ts, gotTS)
+
+	s := &Slack{}
+	assert.Equal(t, canonical, s.NormalizePostID(legacy))
+	assert.Equal(t, canonical, s.NormalizePostID("SL"+strings.ToUpper(canonical)))
+}

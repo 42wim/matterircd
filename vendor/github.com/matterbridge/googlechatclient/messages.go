@@ -377,7 +377,7 @@ func (c *Client) GetMessagesSince(ctx context.Context, convID string, since time
 	sinceMs := since.UnixMilli()
 
 	msgs, err := c.catchUpMessagesSince(ctx, convID, since, limit)
-	if err == nil && len(msgs) > 0 {
+	if err == nil && (len(msgs) > 0 || !c.hasNewerMessages(convID, sinceMs)) {
 		return msgs, nil
 	}
 
@@ -395,6 +395,12 @@ func (c *Client) GetMessagesSince(ctx context.Context, convID string, since time
 	}
 
 	return filtered, nil
+}
+
+func (c *Client) hasNewerMessages(convID string, sinceMs int64) bool {
+	conv := c.GetChannel(convID)
+
+	return conv != nil && conv.LastPostAt > sinceMs
 }
 
 func (c *Client) catchUpMessagesSince(ctx context.Context, convID string, since time.Time, limit int) ([]*ChatMessage, error) {

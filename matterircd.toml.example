@@ -324,7 +324,7 @@ gops = false
 #EnableIRCHexColors = false
 
 # Path to file to store last viewed information. This is useful for replaying only
-# the messages missed. (default "matterircd-lastsaved.db")
+# the messages missed. (default "")
 #LastViewedSaveFile = "matterircd-lastsaved.db"
 # Strategy to use for replaying messages missed. "saved" uses timestamps saved locally
 # in persistent storage. "server" uses the "LastViewedAt" timestamp recorded server-side.
@@ -432,7 +432,7 @@ gops = false
 #QuoteAuthor = "displayname"
 
 # Replay, scrollback & sync settings (same as [mattermost]; all [mattermost] formatter options also apply here)
-# Optional per-protocol DB path; falls back to [mattermost] LastViewedSaveFile (or "matterircd-lastsaved.db") when unset.
+# Optional per-protocol DB path; falls back to [mattermost] LastViewedSaveFile when unset.
 #LastViewedSaveFile = "matterircd-slack-lastsaved.db"
 #ReplayStrategy = "hybrid"
 #MaxReplayDuration = "744h"
@@ -484,7 +484,7 @@ gops = false
 # message is logged when a changed value is detected) for it to take effect. (default "[]")
 #ReplaceColonChar = "[]"
 
-# Encrypted rooms need a build with "go build -tags goolm" and cgo.
+# Encrypted rooms need a build with "go build -tags goolm".
 # Directory for the per-user key databases and the key encrypting them. (default "")
 # Keep both, losing them makes earlier messages undecryptable.
 #EncryptionDir = "/var/lib/matterircd/matrix"
@@ -530,7 +530,7 @@ gops = false
 #LazyJoinDuration = "504h"
 #LazyJoinExclude = ["#some-room"]
 #DefaultDMOfflineThreshold = "24h"
-# Optional per-protocol DB path; falls back to [mattermost] LastViewedSaveFile (or "matterircd-lastsaved.db") when unset.
+# Optional per-protocol DB path; falls back to [mattermost] LastViewedSaveFile when unset.
 #LastViewedSaveFile = "matterircd-matrix-lastsaved.db"
 # Override matrixclient log level (default "", inherits global log level)
 #MatrixclientLogLevel = ""
@@ -624,7 +624,7 @@ gops = false
 #DefaultDMOfflineThreshold = "24h"
 # Override msteamsclient log level (default "", inherits global log level)
 #MsTeamsclientLogLevel = ""
-# Optional per-protocol DB path; falls back to [mattermost] LastViewedSaveFile (or "matterircd-lastsaved.db") when unset.
+# Optional per-protocol DB path; falls back to [mattermost] LastViewedSaveFile when unset.
 #LastViewedSaveFile = "matterircd-msteams-lastsaved.db"
 
 
@@ -711,7 +711,7 @@ gops = false
 #DefaultDMOfflineThreshold = "24h"
 # Override googlechatclient log level (default "", inherits global log level)
 #GooglechatclientLogLevel = ""
-# Optional per-protocol DB path; falls back to [mattermost] LastViewedSaveFile (or "matterircd-lastsaved.db") when unset.
+# Optional per-protocol DB path; falls back to [mattermost] LastViewedSaveFile when unset.
 #LastViewedSaveFile = "matterircd-googlechat-lastsaved.db"
 
 
@@ -782,7 +782,7 @@ gops = false
 #DefaultDMOfflineThreshold = "24h"
 # Override rocketchatclient log level (default "", inherits global log level)
 #RocketchatclientLogLevel = ""
-# Optional per-protocol DB path; falls back to [mattermost] LastViewedSaveFile (or "matterircd-lastsaved.db") when unset.
+# Optional per-protocol DB path; falls back to [mattermost] LastViewedSaveFile when unset.
 #LastViewedSaveFile = "matterircd-rocketchat-lastsaved.db"
 
 

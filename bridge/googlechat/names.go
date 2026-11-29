@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/matterbridge/googlechatclient"
 )
@@ -255,7 +256,7 @@ func sanitizeIRCNick(raw string) string {
 	}
 
 	if len(nick) > maxIRCNickLen {
-		nick = nick[:maxIRCNickLen]
+		nick = truncateUTF8(nick, maxIRCNickLen)
 	}
 
 	return nick
@@ -324,7 +325,7 @@ func sanitizeIRCChannelPart(raw string) string {
 
 func deduplicateName(base, uniqueKey string, used map[string]string, maxLen int) string {
 	if len(base) > maxLen {
-		base = strings.TrimRight(base[:maxLen], "-_.")
+		base = strings.TrimRight(truncateUTF8(base, maxLen), "-_.")
 	}
 
 	if base == "" {
@@ -341,10 +342,23 @@ func deduplicateName(base, uniqueKey string, used map[string]string, maxLen int)
 
 	prefix := base
 	if len(prefix) > prefixMax {
-		prefix = strings.TrimRight(prefix[:prefixMax], "-_.")
+		prefix = strings.TrimRight(truncateUTF8(prefix, prefixMax), "-_.")
 	}
 
 	return prefix + suffix
+}
+
+func truncateUTF8(s string, maxBytes int) string {
+	if len(s) <= maxBytes {
+		return s
+	}
+
+	end := maxBytes
+	for end > 0 && !utf8.RuneStart(s[end]) {
+		end--
+	}
+
+	return s[:end]
 }
 
 func shortHash(s string) string {

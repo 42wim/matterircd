@@ -990,3 +990,18 @@ func TestFormatAndShortenSummaryMultiline(t *testing.T) {
 		})
 	}
 }
+
+func TestParseCodeFenceOpenRejectsInlineBackticks(t *testing.T) {
+	if _, _, ok := parseCodeFenceOpen("```inline```"); ok {
+		t.Fatal("expected single-line triple-backtick span not to open a fenced code block")
+	}
+
+	if _, _, ok := parseCodeFenceOpen("````inline````"); ok {
+		t.Fatal("expected single-line four-backtick span not to open a fenced code block")
+	}
+
+	marker, lang, ok := parseCodeFenceOpen("```go")
+	if !ok || marker != "```" || lang != "go" {
+		t.Fatalf("parseCodeFenceOpen(\"```go\") = (%q, %q, %v), want (\"```\", \"go\", true)", marker, lang, ok)
+	}
+}

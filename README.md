@@ -119,7 +119,7 @@ You can use this program [generate_cert.go](https://golang.org/src/crypto/tls/ge
 
 ### Generic `service` user
 
-Once logged in, the commands below can also be sent to `service`, which hands them to whichever bridge (Mattermost, Slack, Matrix, Microsoft Teams, Rocket.Chat or Mastodon) is logged in, e.g. `/msg service search 10 query` or `/msg service scrollback #bugs 100`.
+Once logged in, the commands below can also be sent to `service`, which hands them to whichever bridge (Mattermost, Slack, Matrix, Microsoft Teams, Google Chat, Rocket.Chat or Mastodon) is logged in, e.g. `/msg service search 10 query` or `/msg service scrollback #bugs 100`.
 
 Only the service of the logged in bridge is available; `/msg` to the others (e.g. `/msg mattermost ...` while connected to Slack) gets *No such nick/channel*. Logging in still has to go through the bridge's own service as `service` can't tell which one you want, e.g. `/msg slack login ...`.
 

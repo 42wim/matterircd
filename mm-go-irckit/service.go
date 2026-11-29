@@ -370,13 +370,16 @@ func parseRocketChatCreds(defaultServer string, args []string) (bridge.Credentia
 		cred.Token = strings.TrimPrefix(rest[0], "token=")
 	case 2:
 		switch {
-		case isRocketChatTokenArg(rest[1]):
+		case strings.HasPrefix(rest[1], "token="):
 			cred.Server = rest[0]
 			cred.Token = strings.TrimPrefix(rest[1], "token=")
 		case defaultServer != "":
 			cred.Server = defaultServer
 			cred.Login = rest[0]
 			cred.Pass = rest[1]
+		case isRocketChatTokenArg(rest[1]):
+			cred.Server = rest[0]
+			cred.Token = rest[1]
 		default:
 			return cred, false
 		}
@@ -726,13 +729,13 @@ func details(u *User, toUser *User, args []string, service string) {
 			case serviceMatrix:
 				u.MsgUser(toUser, "e.g. DETAILS $abc123...")
 			case serviceMsTeams:
-				u.MsgUser(toUser, "e.g. DETAILS mt...")
+				u.MsgUser(toUser, "e.g. DETAILS 0123456789abcdef")
 			case serviceGoogleChat:
-				u.MsgUser(toUser, "e.g. DETAILS gc...")
+				u.MsgUser(toUser, "e.g. DETAILS AbC123_-xYz")
 			case serviceRocketChat:
 				u.MsgUser(toUser, "e.g. DETAILS f6TRc4aouCzgCxKFb")
 			default:
-				u.MsgUser(toUser, "e.g. DETAILS sl...")
+				u.MsgUser(toUser, "e.g. DETAILS 0123456789abcdefghijklmnopqrstuv...")
 			}
 
 			return
@@ -798,9 +801,9 @@ func details(u *User, toUser *User, args []string, service string) {
 
 		switch e := event.Data.(type) {
 		case *bridge.ChannelMessageEvent:
-			createAt, text, nick, channel = e.CreateAt, e.Text, u.sanitizeNick(e.Sender.Nick), u.br.GetChannelName(u.ctx, e.ChannelID)
+			createAt, text, nick, channel = e.CreateAt, e.Text, u.sanitizeUserNick(e.Sender), u.br.GetChannelName(u.ctx, e.ChannelID)
 		case *bridge.DirectMessageEvent:
-			createAt, text, nick, channel = e.CreateAt, e.Text, u.sanitizeNick(e.Sender.Nick), u.br.GetChannelName(u.ctx, e.ChannelID)
+			createAt, text, nick, channel = e.CreateAt, e.Text, u.sanitizeUserNick(e.Sender), u.br.GetChannelName(u.ctx, e.ChannelID)
 		default:
 			continue
 		}
@@ -1296,13 +1299,13 @@ func dispatchHistoricalEvent(u *User, toUser *User, event *bridge.Event, searchC
 
 	switch e := event.Data.(type) {
 	case *bridge.ChannelMessageEvent:
-		createAt, text, nick, msgID, parentID, files, channelID = e.CreateAt, e.Text, u.sanitizeNick(e.Sender.Nick), e.MessageID, e.ParentID, e.Files, e.ChannelID
+		createAt, text, nick, msgID, parentID, files, channelID = e.CreateAt, e.Text, u.sanitizeUserNick(e.Sender), e.MessageID, e.ParentID, e.Files, e.ChannelID
 
 		if e.Sender.Me {
 			nick = u.Nick
 		}
 	case *bridge.DirectMessageEvent:
-		createAt, text, nick, msgID, parentID, files, channelID = e.CreateAt, e.Text, u.sanitizeNick(e.Sender.Nick), e.MessageID, e.ParentID, e.Files, e.ChannelID
+		createAt, text, nick, msgID, parentID, files, channelID = e.CreateAt, e.Text, u.sanitizeUserNick(e.Sender), e.MessageID, e.ParentID, e.Files, e.ChannelID
 
 		// The IRC nick can differ from the account's, own messages must route as ours.
 		if e.Sender.Me {
@@ -1440,6 +1443,8 @@ func formatScrollbackMsg(u *User, channelID string, channel string, user *User, 
 
 	switch {
 	case u.sharedCfg().CollapseScrollback:
+		u.ensureMessagesChannel()
+
 		target = "&messages" //nolint:goconst
 
 		if strings.HasPrefix(channel, "#") {

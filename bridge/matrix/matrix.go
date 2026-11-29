@@ -1823,7 +1823,7 @@ func (m *Matrix) GetPostSizeLimit() int {
 }
 
 func (m *Matrix) GetPost(ctx context.Context, channelID, postID string) (*bridge.QuotedPost, error) {
-	roomID := id.RoomID(channelID)
+	roomID := m.resolveRoomID(channelID)
 	if roomID == "" {
 		var ok bool
 

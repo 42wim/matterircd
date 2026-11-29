@@ -3162,8 +3162,8 @@ func (s *Slack) NormalizePostID(msgID string) string {
 	}
 
 	msgID = strings.ToLower(msgID)
-	if _, _, ok := decodeSlackID(msgID); ok {
-		return msgID
+	if ch, ts, ok := decodeSlackID(msgID); ok {
+		return encodeSlackID(ch, ts)
 	}
 
 	return ""

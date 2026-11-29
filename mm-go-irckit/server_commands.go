@@ -1257,6 +1257,33 @@ func matchesBridgePostID(br bridge.Bridger, id string) bool {
 	}
 }
 
+func isAllLowerASCII(s string) bool {
+	if s == "" {
+		return false
+	}
+
+	for i := range len(s) {
+		if s[i] < 'a' || s[i] > 'z' {
+			return false
+		}
+	}
+
+	return true
+}
+
+func isModifyFallthroughErr(br bridge.Bridger, msgID, text string, err error) bool {
+	msg := err.Error()
+	if strings.Contains(msg, "permissions") {
+		return true
+	}
+
+	// On Google Chat, 11-char IDs can collide with lowercase words in sed-style
+	// messages (e.g. s/environment/environments/). Only fall through for non-delete
+	// edits with all-lowercase ASCII tokens so real base64url IDs fail loudly.
+	return br != nil && br.Protocol() == serviceGoogleChat &&
+		text != "" && isAllLowerASCII(msgID) && strings.Contains(msg, "not found")
+}
+
 //nolint:funlen,gocyclo
 func parseModifyMsg(s Server, u *User, msg *irc.Message, channelID string) bool {
 	query := msg.Params[0]
@@ -1330,8 +1357,8 @@ func parseModifyMsg(s Server, u *User, msg *irc.Message, channelID string) bool 
 	err := u.br.ModifyPost(u.ctx, msgID, text)
 	if err != nil {
 		// probably a wrong id, just put it through as normally
-		if !useLast && strings.Contains(err.Error(), "permissions") {
-			logger.Trace("parseModifyMsg triggered permissions error")
+		if !useLast && isModifyFallthroughErr(u.br, msgID, text, err) {
+			logger.Trace("parseModifyMsg triggered permissions or unknown ID error")
 			return false
 		}
 
