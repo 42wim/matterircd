@@ -1,3 +1,60 @@
+# v0.36.0
+
+## New features
+
+- googlechat: Add EXPERIMENTAL support for Google Chat bridge (#1110, #1111)
+  - Support spaces, group chats, DMs, quoted replies, outgoing rich formatting, @nick mentions, emoji aliases, and Mattermost-style forwarded previews (#1112, #1113, #1114, #1117, #1125, #1155)
+  - Support server-side search, WebChannel event cataloging, HTTP/2 transport isolation, reconnect replay, and WHOIS last activity / last online status (#1119, #1120, #1122, #1133)
+  - Ignore deleted users in &users, channel members, search, and presence, and handle Space system messages (#1115, #1118)
+- msteams: Add EXPERIMENTAL support for Microsoft Teams bridge (#1101, #1103)
+  - Support compact Feistel IDs, threads, actions, reactions, DM scrollback/replay, reconnect replay, and incoming Teams mentions (#1104, #1134, #1154)
+  - Support fresh presence, custom status expiry, last online, timezone/location, channel admin prefixes, and external/federated DM peer resolution (#1105, #1106, #1107, #1108, #1123, #1136, #1150, #1163)
+- rocketchat: Add EXPERIMENTAL support for Rocket.Chat bridge via rocketchatclient (#1069, #1095, #1096, #1097, #1098)
+  - Support native thread IDs, messaging, member sync, room management, reconnect gap sync, history, replay, mentions, files, read receipts, typing, attachments, and status sync (#1095, #1096, #1097, #1098)
+  - Support WHOIS last activity, last online, and local time, room member caching, background user prefetch with pagination/cap, and skipping archived rooms (#1099, #1100, #1124, #1156, #1171)
+- general: Add quote-in-reply support (`>@` / `>@@`) with `L`/`W`/`C` length limits and native `QuoteSender` across Google Chat, Matrix, Microsoft Teams, and Rocket.Chat (#1116, #1117, #1126, #1127)
+- general: Add `PERMALINK` service command and Mattermost/Matrix `PostURL` support (#1142)
+- general: Add `HighlightRepliedThreads` option to auto-highlight replies in participated threads (#1153)
+- general: Enable Matrix E2EE across all release targets in goreleaser and drop the `matterircd-e2ee` split (#979, #1109)
+- general: Make AI features optional via the `noai` build tag (#1121)
+
+## Enhancement
+
+- general: Expand Markdown-to-IRC formatting (headings, lists, rules, images, tables, escapes, inline code), convert ASCII grid tables in code blocks to Unicode boxes, and add `MarkdownLinkText` and `MarkdownLinkURL` options (#1129, #1137, #1138, #1140, #1145)
+- general: Respect `MarkdownBlockQuoteChar` and `DisableMarkdownBlockQuote` in reply summaries (#1130)
+- general: Add server-side `ThreadContextColor` support (#1149)
+- general: Add `ReplyPrefix` option to override thread reply prefix (#1162)
+- general: Add `SyncAwayStatus` option to control remote away sync (#1167)
+- general: Standardize default `SCROLLBACK` limit to 60 across bridges (#1161)
+- general: Drop `sl`, `mt`, and `gc` prefixes from message and thread IDs (#1146)
+- general: Mark bots with `Roles: "bot"` in Microsoft Teams, Google Chat, Mastodon, and Slack (`USLACKBOT`) and omit directory URL for bots (#1173, #1174)
+- general: Standardize startup, user, and channel summary logs at INFO level (#1168)
+- general: Set missing defaults in `setDefaults` and align `matterircd.toml.example` (#1172)
+- general: Parallelize `go get` in Makefile to speed up builds (#1132)
+- irc: Add `!$` shorthand for last received message/thread (#1164)
+- irc: Defer joining `&users` until initial sync and async user prefetch complete, and defer joining `&messages` until after channel sync and replay (#1157, #1166)
+- irc: Shed disposable typing and status events under queue pressure (#1165)
+- irc: Push DM topics via `332 RPL_TOPIC` (#1144)
+- irc: Report private channels in `RPL_NAMREPLY` and support multi-channel `MODE` (#1141)
+- irc: Add sync, user, and LIST server notices (#1169)
+- irc: Set descriptive ircnames for local service users (#1176)
+- irc: Omit file size in download notices when size is unknown (#1139)
+- matrix: Render outgoing Markdown to Matrix HTML via `matrixclient` (#1128)
+- matrix: Convert outbound IRC nick mentions to Matrix user IDs (#1152)
+- matrix: Add `PostIDResolver` and restore Matrix event IDs (#1143)
+- mattermost: Load unjoined public channels lazily on `/LIST` (#1159)
+- slack: Load unjoined public channels lazily on `/LIST` (#1160)
+- slack: Add async Slack user prefetch, `xoxc` edgeapi batching, and channel nicklist backfill (#1158)
+
+## Bugfix
+
+- general: Fix connect/reconnect history replay and remaining replay gaps across Rocket.Chat, Slack, Matrix, and Google Chat (#1147, #1148)
+- general: Fix typos in example config and `ERR_ERRONEUSNICKNAME` text (#1151)
+- irc: Disambiguate service nick collisions and fix `WHOIS` for services (#1175)
+- irc: Sync `User.away` state in `CmdAway` and `loginTo` (#1131)
+- matrix: Keep joined 1-member Matrix DMs (#1169)
+- slack: Refresh channel freshness on every reconnect for history replay (#1135)
+
 # v0.35.0
 
 ## New features
