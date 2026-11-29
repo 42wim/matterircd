@@ -178,11 +178,13 @@ type SharedConfig struct {
 
 	DisableDefaultMentions bool
 
-	DisableAutoView bool
-	ReplayStrategy  string
-	EnableLazyJoin  bool
-	LazyJoinExclude []string
-	ReplayExclude   []string
+	DisableAutoView  bool
+	AntiIdle         bool
+	AntiIdleInterval int
+	ReplayStrategy   string
+	EnableLazyJoin   bool
+	LazyJoinExclude  []string
+	ReplayExclude    []string
 
 	JoinReplayDuration        time.Duration
 	MaxReplayDuration         time.Duration
@@ -218,9 +220,9 @@ type MattermostConfig struct {
 
 	PrefixMainTeam bool
 
-	ForceAntiIdle    bool
-	AntiIdleChannel  string
-	AntiIdleInterval int
+	// Deprecated: anti-idle is now handled across all bridges via SharedConfig.AntiIdle / AntiIdleInterval.
+	ForceAntiIdle   bool
+	AntiIdleChannel string
 
 	ForceSyncOnReconnect bool
 }
@@ -355,6 +357,17 @@ func (c *Config) buildBridgeConfig(section string) BridgeConfig {
 }
 
 func (c *Config) buildSharedConfig(section string) SharedConfig {
+	disableAutoView := c.v.GetBool(section + ".DisableAutoView")
+
+	var antiIdle bool
+
+	switch {
+	case c.v.IsSet(section + ".AntiIdle"):
+		antiIdle = c.v.GetBool(section + ".AntiIdle")
+	case section == "mattermost":
+		antiIdle = !disableAutoView || c.v.GetBool(section+".ForceAntiIdle")
+	}
+
 	return SharedConfig{
 		CollapseScrollback: c.v.GetBool(section + ".CollapseScrollback"),
 
@@ -370,11 +383,13 @@ func (c *Config) buildSharedConfig(section string) SharedConfig {
 
 		DisableDefaultMentions: c.v.GetBool(section + ".DisableDefaultMentions"),
 
-		DisableAutoView: c.v.GetBool(section + ".DisableAutoView"),
-		ReplayStrategy:  c.v.GetString(section + ".ReplayStrategy"),
-		EnableLazyJoin:  c.v.GetBool(section + ".EnableLazyJoin"),
-		LazyJoinExclude: append([]string(nil), c.v.GetStringSlice(section+".LazyJoinExclude")...),
-		ReplayExclude:   append([]string(nil), c.v.GetStringSlice(section+".ReplayExclude")...),
+		DisableAutoView:  disableAutoView,
+		AntiIdle:         antiIdle,
+		AntiIdleInterval: c.v.GetInt(section + ".AntiIdleInterval"),
+		ReplayStrategy:   c.v.GetString(section + ".ReplayStrategy"),
+		EnableLazyJoin:   c.v.GetBool(section + ".EnableLazyJoin"),
+		LazyJoinExclude:  append([]string(nil), c.v.GetStringSlice(section+".LazyJoinExclude")...),
+		ReplayExclude:    append([]string(nil), c.v.GetStringSlice(section+".ReplayExclude")...),
 
 		JoinReplayDuration:        c.v.GetDuration(section + ".JoinReplayDuration"),
 		MaxReplayDuration:         c.v.GetDuration(section + ".MaxReplayDuration"),
@@ -536,9 +551,8 @@ func (c *Config) buildRuntimeCfg() *RuntimeConfig {
 
 			PrefixMainTeam: c.v.GetBool("mattermost.PrefixMainTeam"),
 
-			ForceAntiIdle:    c.v.GetBool("mattermost.ForceAntiIdle"),
-			AntiIdleChannel:  c.v.GetString("mattermost.AntiIdleChannel"),
-			AntiIdleInterval: c.v.GetInt("mattermost.AntiIdleInterval"),
+			ForceAntiIdle:   c.v.GetBool("mattermost.ForceAntiIdle"),
+			AntiIdleChannel: c.v.GetString("mattermost.AntiIdleChannel"),
 
 			ForceSyncOnReconnect: c.v.GetBool("mattermost.ForceSyncOnReconnect"),
 		},
@@ -688,6 +702,7 @@ func setDefaults(v *viper.Viper) {
 
 	sharedSections := []string{"mattermost", "slack", "matrix", "msteams", "googlechat", "rocketchat"}
 	for _, section := range sharedSections {
+		v.SetDefault(section+".AntiIdleInterval", 180)
 		v.SetDefault(section+".ReplayStrategy", "hybrid")
 		v.SetDefault(section+".JoinReplayDuration", "15m")
 		v.SetDefault(section+".MaxReplayDuration", "744h")

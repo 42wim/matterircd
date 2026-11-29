@@ -49,8 +49,9 @@ const (
 	shedTypingPercent = 50
 	shedStatusPercent = 75
 
-	statusOnline = "online"
-	statusAway   = "away"
+	statusOnline  = "online"
+	statusAway    = "away"
+	statusOffline = "offline"
 )
 
 type UserBridge struct {
@@ -60,6 +61,9 @@ type UserBridge struct {
 	inprogress   atomic.Bool
 	eventChan    chan *bridge.Event
 	away         atomic.Bool
+	selfStatus   atomic.Int32
+	statusMu     sync.Mutex
+	lastActivity atomic.Int64
 	quitting     atomic.Bool
 	disconnected atomic.Bool
 
@@ -1330,16 +1334,19 @@ func (u *User) handleStatusChangeEvent(event *bridge.StatusChangeEvent) {
 }
 
 func (u *User) handleSelfStatusChangeEvent(event *bridge.StatusChangeEvent) {
+	status := baseStatus(event.Status)
+	u.setSelfStatus(status)
+
 	if !u.cfg.Current().SyncAwayStatus {
-		if event.Status == statusOnline && !u.br.HasCustomStatus(event.UserID) {
+		if classifySelfStatus(status) == selfStatusOnline && !u.br.HasCustomStatus(event.UserID) {
 			u.ResetAwayNotified()
 		}
 
 		return
 	}
 
-	switch event.Status {
-	case statusOnline:
+	switch status {
+	case statusOnline, "active", "available":
 		if u.away.Load() {
 			logger.Debug("setting myself online")
 			u.away.Store(false)
@@ -1350,7 +1357,7 @@ func (u *User) handleSelfStatusChangeEvent(event *bridge.StatusChangeEvent) {
 			}
 		}
 	// Ignore `offline` status changes to prevent bouncing between being marked away and not.
-	case "offline":
+	case statusOffline:
 		logger.Tracef("doing nothing as status %s", event.Status)
 	default:
 		if !u.away.Load() {
@@ -1900,13 +1907,22 @@ func (u *User) addUsersToChannels() {
 		ctx, stop := context.WithCancel(u.ctx)
 		done := make(chan struct{})
 		u.eventLoopStop, u.eventLoopDone = stop, done
+		br := u.br
 
 		// we did all the initialization, now listen for events
 		go func(eventChan <-chan *bridge.Event) {
+			var wg sync.WaitGroup
+
 			defer close(done)
 			defer stop()
 
+			wg.Go(func() {
+				u.runAntiIdle(ctx, br)
+			})
+
 			u.handleEventChan(ctx, eventChan)
+			stop()
+			wg.Wait()
 		}(u.eventChan)
 	}
 	u.eventLoopMutex.Unlock()
@@ -3152,14 +3168,7 @@ func (u *User) loginTo(protocol string) error {
 		return err
 	}
 
-	if u.cfg.Current().SyncAwayStatus {
-		status, _ := br.StatusUser(u.ctx, br.GetMe().User)
-		if status == statusAway {
-			u.away.Store(true)
-
-			_ = u.Srv.EncodeMessage(u, irc.RPL_NOWAWAY, []string{u.Nick}, "You have been marked as being away")
-		}
-	}
+	u.syncInitialSelfStatus(br)
 
 	info := br.GetMe()
 	u.Me = true

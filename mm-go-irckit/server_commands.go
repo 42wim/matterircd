@@ -46,17 +46,24 @@ func DefaultCommands() Commands {
 }
 
 func CmdAway(s Server, u *User, msg *irc.Message) error {
+	u.statusMu.Lock()
+
 	if msg.Trailing == "" {
 		u.away.Store(false)
+		u.setSelfStatus(statusOnline)
+		u.touchActivity()
 
 		_ = u.br.SetStatus(u.ctx, statusOnline)
+		u.statusMu.Unlock()
 
 		return s.EncodeMessage(u, irc.RPL_UNAWAY, []string{u.Nick}, "You are no longer marked as being away")
 	}
 
 	u.away.Store(true)
+	u.setSelfStatus(statusAway)
 
 	_ = u.br.SetStatus(u.ctx, statusAway)
+	u.statusMu.Unlock()
 
 	return s.EncodeMessage(u, irc.RPL_NOWAWAY, []string{u.Nick}, "You have been marked as being away")
 }

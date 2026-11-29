@@ -54,5 +54,10 @@ func (cmds commands) Run(s Server, u *User, msg *irc.Message) error {
 		return nil
 	}
 
-	return cmd.Call(s, u, msg)
+	err := cmd.Call(s, u, msg)
+	if err == nil && msg.Command == irc.PRIVMSG {
+		u.touchActivity()
+	}
+
+	return err
 }
