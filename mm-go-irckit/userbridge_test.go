@@ -943,3 +943,55 @@ func TestServiceNickCollisionAndWhois(t *testing.T) {
 	assert.NotContains(t, whoisBot, " 313 ")
 	assert.NotEmpty(t, br.whoisCalls)
 }
+
+type partialUsersTestBridge struct {
+	*replayTestBridge
+
+	partial     bool
+	serverTotal int
+}
+
+func (b *partialUsersTestBridge) UsersPartial() (bool, int) {
+	return b.partial, b.serverTotal
+}
+
+func TestFormatUsersLoadedNotice(t *testing.T) {
+	t.Parallel()
+
+	fullBr := &replayTestBridge{}
+	assert.Equal(t, "loaded 4 users (took 2.15s)", formatUsersLoadedNotice(fullBr, 4, 2150*time.Millisecond))
+
+	partialNoTotal := &partialUsersTestBridge{
+		replayTestBridge: fullBr,
+		partial:          true,
+		serverTotal:      0,
+	}
+	assert.Equal(t, "loaded 847 users (partial; additional users loaded on demand) (took 3.12s)", formatUsersLoadedNotice(partialNoTotal, 847, 3123*time.Millisecond))
+
+	partialWithTotal := &partialUsersTestBridge{
+		replayTestBridge: fullBr,
+		partial:          true,
+		serverTotal:      620959,
+	}
+	assert.Equal(t, "loaded 102 of 620959 users (partial; additional users loaded on demand) (took 1.00s)", formatUsersLoadedNotice(partialWithTotal, 102, time.Second))
+
+	nonPartial := &partialUsersTestBridge{
+		replayTestBridge: fullBr,
+		partial:          false,
+		serverTotal:      10,
+	}
+	assert.Equal(t, "loaded 10 users", formatUsersLoadedNotice(nonPartial, 10, 0))
+}
+
+func TestFinishLoginNotice(t *testing.T) {
+	br := &replayTestBridge{protocol: serviceSlack}
+	u, rc := newRecordingTestUserBridge(t, "", br)
+
+	start := time.Now().Add(-3010 * time.Millisecond)
+	u.loginStart.Store(&start)
+
+	u.finishLogin(u, serviceSlack)
+
+	assert.True(t, u.loginReady.Load())
+	assert.Regexp(t, `login OK \(took [34]\.\d{2}s\)`, rc.take())
+}

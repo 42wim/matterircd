@@ -1628,23 +1628,38 @@ func (u *User) joinUsersChannel(br bridge.Bridger) {
 		}
 
 		if count > 0 {
-			u.sendServerNotice(formatUsersLoadedNotice(br, count))
+			var duration time.Duration
+			if start := u.userLoadStart.Swap(nil); start != nil {
+				duration = time.Since(*start)
+			}
+
+			u.sendServerNotice(formatUsersLoadedNotice(br, count, duration))
 		}
 	}
 }
 
-func formatUsersLoadedNotice(br bridge.Bridger, count int) string {
+func formatUsersLoadedNotice(br bridge.Bridger, count int, duration time.Duration) string {
+	var msg string
+
 	if loader, ok := br.(bridge.PartialUserLoader); ok {
 		if partial, serverTotal := loader.UsersPartial(); partial {
 			if serverTotal > count {
-				return fmt.Sprintf("loaded %d of %d users (partial; additional users loaded on demand)", count, serverTotal)
+				msg = fmt.Sprintf("loaded %d of %d users (partial; additional users loaded on demand)", count, serverTotal)
+			} else {
+				msg = fmt.Sprintf("loaded %d users (partial; additional users loaded on demand)", count)
 			}
-
-			return fmt.Sprintf("loaded %d users (partial; additional users loaded on demand)", count)
 		}
 	}
 
-	return fmt.Sprintf("loaded %d users", count)
+	if msg == "" {
+		msg = fmt.Sprintf("loaded %d users", count)
+	}
+
+	if duration > 0 {
+		return fmt.Sprintf("%s (took %.2fs)", msg, duration.Seconds())
+	}
+
+	return msg
 }
 
 func (u *User) backfillJoinedChannelUsers(br bridge.Bridger) {
@@ -1881,7 +1896,7 @@ func (u *User) addUsersToChannels() {
 
 		// Only announce completion if it was a heavy sync and wasn't aborted
 		if isHeavySync && u.ctx != nil && u.ctx.Err() == nil {
-			duration := time.Since(syncStartTime).Round(time.Second)
+			duration := time.Since(syncStartTime)
 			summary := formatSyncSummary(&stats, duration)
 			logger.Info(summary)
 
@@ -2238,7 +2253,7 @@ func formatSyncSummary(stats *syncStats, duration time.Duration) string {
 		msg += ", skipped: " + strings.Join(skipped, ", ")
 	}
 
-	return fmt.Sprintf("%s (took %s)", msg, duration)
+	return fmt.Sprintf("%s (took %.2fs)", msg, duration.Seconds())
 }
 
 func (u *User) addUserToChannelWorker(channels <-chan *bridge.ChannelInfo, throttle *time.Ticker, logger *logrus.Entry) {
@@ -3158,6 +3173,10 @@ func (u *User) loginTo(protocol string) error {
 	u.initialSyncDone.Store(false)
 	u.channelsBackfilled.Store(false)
 
+	now := time.Now()
+	u.loginStart.Store(&now)
+	u.userLoadStart.Store(&now)
+
 	// Reset the event loop tracker in case this User struct is recycled.
 	// The new channel has to be in place before the bridge starts: it calls
 	// addUsersToChannels, which hands the channel to the event loop.
@@ -3253,7 +3272,13 @@ func (u *User) loginTo(protocol string) error {
 }
 
 func (u *User) finishLogin(toUser *User, service string) {
-	u.respondService(toUser, "login OK", service)
+	msg := "login OK"
+
+	if start := u.loginStart.Swap(nil); start != nil {
+		msg = fmt.Sprintf("login OK (took %.2fs)", time.Since(*start).Seconds())
+	}
+
+	u.respondService(toUser, msg, service)
 	u.loginReady.Store(true)
 }
 
@@ -3265,6 +3290,8 @@ func (u *User) logoutFrom(protocol string) error {
 	u.loginReady.Store(false)
 	u.initialSyncDone.Store(false)
 	u.channelsBackfilled.Store(false)
+	u.loginStart.Store(nil)
+	u.userLoadStart.Store(nil)
 
 	// Don't hold eventLoopMutex while logging out: the logout hands an event to the
 	// event loop, and that loop is started while holding the mutex.
