@@ -148,6 +148,7 @@ func NewUserBridge(c net.Conn, srv Server, cfg *config.Config, dbs map[string]*b
 	u.createLoginServices()
 	u.createService(serviceAlias, "System Service")
 	u.createService("matterircd", "System Service")
+	u.createService(systemUser, "System Service")
 
 	return u
 }

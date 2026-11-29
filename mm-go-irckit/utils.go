@@ -91,7 +91,7 @@ func sanitizeNick(nick string, allowColon bool) string {
 func isReservedServiceNick(nick string) bool {
 	lower := strings.ToLower(nick)
 
-	return lower == "matterircd" || isServiceBot(lower)
+	return lower == "matterircd" || lower == systemUser || isServiceBot(lower)
 }
 
 func (u *User) sanitizeNick(nick string) string {
