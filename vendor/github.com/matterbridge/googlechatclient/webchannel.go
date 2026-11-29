@@ -1408,6 +1408,7 @@ func mergeExplicitBatchReactionCache(
 		existing := updated[s.Emoji]
 		for _, uid := range s.UsersAdded {
 			found := false
+
 			for _, u := range existing {
 				if u.UserID == uid {
 					found = true
