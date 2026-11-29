@@ -78,6 +78,14 @@ gops = false
 # Set to false to keep IRC away state strictly controlled by IRC /away commands. (default true)
 #SyncAwayStatus = true
 
+# Optional path (or array of paths) to additional TOML file(s) to merge into the config.
+# Can be used at the top level or inside any section (e.g. [ai], [matrix], [mastodon]) to keep tokens/keys
+# in separate 0600 files (snake_case alias: include_config). Relative paths are resolved against the main
+# config file directory. Keys in included files override the main config (later array entries override earlier
+# ones) and nested tables deep-merge. Live reload watches the main config file; after editing an included
+# file, send SIGHUP or touch the main config file to reload. (default "")
+#IncludeConfig = "/etc/matterircd/secrets.toml"
+
 
 ###################################
 ##### EXPERIMENTAL AI EXAMPLE #####
@@ -93,40 +101,43 @@ gops = false
 # *** WARNING: Information fed through may be used to train these models depending on provider terms. ***
 [ai]
 # Enable AI summarization commands (default false)
-#enabled = false
+#Enabled = false
 # Default provider when not specified on IRC (default "gemini")
-#provider = "gemini"
+#Provider = "gemini"
 # Default number of posts to summarize when no count/duration is given (default 30)
-#default_post_limit = 30
+#DefaultPostLimit = 30
 # Maximum number of posts allowed in a single summarize request (default 100)
-#max_post_limit = 100
+#MaxPostLimit = 100
 # Optional additional instructions appended to the summarizer prompt (default "")
-#prompt = "Pay special attention to code reviews, diffs/patches, and deployment blockers."
+#Prompt = "Pay special attention to code reviews, diffs/patches, and deployment blockers."
 
-# Credentials & Endpoints (all default "")
+# Credentials & Endpoints (all default ""; snake_case aliases are also accepted)
+# RECOMMENDED: Keep API tokens/secrets in a separate 0600 TOML file and include it via IncludeConfig
+# to avoid accidentally leaking credentials if you share or version-control matterircd.toml. (default "")
+#IncludeConfig = "/etc/matterircd/ai-secrets.toml"
 # Default token for the configured provider:
-#token = "ghu_..." # GitHub token for Copilot, or API key for the configured provider
+#Token = "ghu_..." # GitHub token for Copilot, or API key for the configured provider
 # Or specify provider-scoped tokens to safely switch between providers on IRC without leaking keys:
-#claude_token = "sk-..."     # alias: anthropic_token
-#copilot_token = "ghu_..."
-#deepseek_token = "sk-..."
-#gemini_token = "AIzaSy..."  # alias: google_token
-#hetzner_token = "..."
-#muse_token = "..."          # alias: meta_token
-#openai_token = "sk-..."
-#openrouter_token = "sk-or-..."
-#xai_token = "xai-..."       # alias: grok_token
+#ClaudeToken = "sk-..."     # alias: AnthropicToken
+#CopilotToken = "ghu_..."
+#DeepSeekToken = "sk-..."
+#GeminiToken = "AIzaSy..."  # alias: GoogleToken
+#HetznerToken = "..."
+#MuseToken = "..."          # alias: MetaToken
+#OpenAIToken = "sk-..."
+#OpenRouterToken = "sk-or-..."
+#XAIToken = "xai-..."       # alias: GrokToken
 
 # For Gemini via Google Cloud Vertex AI (instead of Google AI Studio API key):
-#service_account_file = "/etc/matterircd/sa.json"  # (default "")
-#project = "myproject-req-10375"                   # (default "", falls back to project_id in service_account_file)
-#location = "us"                                   # (default "", "", "global", or "us" uses aiplatform.googleapis.com)
+#ServiceAccountFile = "/etc/matterircd/sa.json"  # (default "")
+#Project = "myproject-req-10375"                 # (default "", falls back to project_id in ServiceAccountFile)
+#Location = "us"                                 # (default "", "", "global", or "us" uses aiplatform.googleapis.com)
 
-# Fallback base URL for the configured provider or local engines (alias: base_url; default "")
-#url = "http://localhost:11434/v1"
+# Fallback base URL for the configured provider or local engines (alias: BaseURL; default "")
+#URL = "http://localhost:11434/v1"
 
 # Or configure provider-specific endpoints to prevent endpoint bleed (shown with built-in defaults):
-#[ai.urls]
+#[ai.URLs]
 #claude = "https://api.anthropic.com/v1"
 #deepseek = "https://api.deepseek.com"
 #gemini = "https://generativelanguage.googleapis.com/v1beta"
@@ -137,11 +148,11 @@ gops = false
 #xai = "https://api.x.ai/v1"
 #ollama = "http://localhost:11434/v1" # no built-in default; must be set for ollama/local/vllm
 
-# Fallback model if not specified in [ai.models] (default "", uses the provider's built-in default below)
-#model = ""
+# Fallback model if not specified in [ai.Models] (default "", uses the provider's built-in default below)
+#Model = ""
 
 # Provider-specific models (shown with built-in defaults):
-#[ai.models]
+#[ai.Models]
 #claude = "claude-sonnet-5"
 #copilot = "gpt-6-luna"      # or "gpt-6.1-sol"
 #deepseek = "deepseek-chat"
@@ -500,6 +511,8 @@ gops = false
 # Keep both, losing them makes earlier messages undecryptable.
 #EncryptionDir = "/var/lib/matterircd/matrix"
 #EncryptionPickleKey = "change me"
+# Optional path to a separate 0600 TOML file containing [matrix] secrets (e.g. EncryptionDir, EncryptionPickleKey) (default "")
+#IncludeConfig = "/etc/matterircd/matrix-e2ee.toml"
 
 # These options work as their [mattermost] counterparts (all [mattermost] formatter options also apply here):
 #Restrict = []
@@ -820,3 +833,5 @@ gops = false
 #clientID = "clientidstring"
 #clientSecret = "clientsecretstring"
 #accessToken = "accesstokenstring"
+# Optional path to a separate 0600 TOML file containing [mastodon] secrets (e.g. clientSecret, accessToken) (default "")
+#IncludeConfig = "/etc/matterircd/mastodon-secrets.toml"
