@@ -892,6 +892,15 @@ func TestServiceNickCollisionAndWhois(t *testing.T) {
 	svc, ok := u.Srv.HasUser("matterircd")
 	assert.True(t, ok)
 	assert.Equal(t, serviceName, svc.Host)
+	assert.Equal(t, "System Service", svc.Real)
+
+	aliasSvc, ok := u.Srv.HasUser(serviceAlias)
+	assert.True(t, ok)
+	assert.Equal(t, "System Service", aliasSvc.Real)
+
+	protoSvc, ok := u.Srv.HasUser(serviceSlack)
+	assert.True(t, ok)
+	assert.Equal(t, "Slack Service", protoSvc.Real)
 
 	// Remote bridge user with a colliding nick is suffixed so both are addressable.
 	created := u.CreateUsersFromInfo([]*bridge.UserInfo{
