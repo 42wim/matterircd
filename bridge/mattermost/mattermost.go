@@ -454,9 +454,8 @@ func (m *Mattermost) loginToMattermost(ctx context.Context, onWsConnect func(), 
 		mc.NoTLS = true
 	}
 
-	mc.AntiIdle = !rc.Mattermost.DisableAutoView || rc.Mattermost.ForceAntiIdle
-	mc.AntiIdleChan = rc.Mattermost.AntiIdleChannel
-	mc.AntiIdleIntvl = rc.Mattermost.AntiIdleInterval
+	// Anti-idle is handled across all bridges in mm-go-irckit via SetStatus.
+	mc.AntiIdle = false
 	mc.ForceSyncOnReconnect = rc.Mattermost.ForceSyncOnReconnect
 	mc.UserAgent = config.UserAgent
 

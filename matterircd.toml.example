@@ -215,15 +215,13 @@ gops = false
 
 # Only mark a conversation as viewed when you reply to that conversation or
 # channel. This prevents Mattermost from clearing mobile app notifications
-# instantly. Note that this prevents you from always appearing as online
-# (anti-idle support is turned off unless ForceAntiIdle). (default false)
+# instantly. (default false)
 #DisableAutoView = false
-# Force and enable anti-idle. Useful when DisableAutoView is true. (default false)
-#ForceAntiIdle = false
-# Channel used for anti-idle pings (default "town-square")
-#AntiIdleChannel = "town-square"
-# Anti-idle interval in seconds (default 60)
-#AntiIdleInterval = 60
+# Periodically refresh online presence via SetStatus when not away/offline and
+# idle on IRC (applies to all bridges). (default true)
+#AntiIdle = true
+# Anti-idle interval in seconds (0 disables anti-idle). (default 180)
+#AntiIdleInterval = 180
 
 # If users set a Nickname, matterircd could either choose that or the Username
 # to display in the IRC client. The option PreferNickname controls that, the
@@ -440,6 +438,8 @@ gops = false
 #JoinReplayDuration = "15m"
 #HeavySyncThreshold = "15m"
 #DisableAutoView = false
+#AntiIdle = true
+#AntiIdleInterval = 180
 #CollapseScrollback = false
 #EnableLazyJoin = false
 #LazyJoinDuration = "504h"
@@ -518,6 +518,8 @@ gops = false
 #RepliedThreadsCacheSize = 100
 #DisableDefaultMentions = false  # also covers @room, @channel, @all and @here
 #DisableAutoView = false
+#AntiIdle = true
+#AntiIdleInterval = 180
 #ReplayStrategy = "hybrid"
 #ReplayExclude = ["#some-room"]
 #MaxReplayDuration = "744h"
@@ -608,6 +610,8 @@ gops = false
 #JoinExclude = ["#general"]
 #JoinInclude = ["#engineering-.*"]
 #DisableAutoView = false
+#AntiIdle = true
+#AntiIdleInterval = 180
 #ReplayStrategy = "hybrid"
 #ReplayExclude = []
 #MaxReplayDuration = "744h"
@@ -693,6 +697,8 @@ gops = false
 #JoinExclude = ["#general"]
 #JoinInclude = ["#engineering-.*"]
 #DisableAutoView = false
+#AntiIdle = true
+#AntiIdleInterval = 180
 #ReplayStrategy = "hybrid"
 #ReplayExclude = []
 #MaxReplayDuration = "744h"
@@ -762,6 +768,8 @@ gops = false
 #JoinExclude = ["#off-topic"]
 #JoinInclude = ["#general"]
 #DisableAutoView = false
+#AntiIdle = true
+#AntiIdleInterval = 180
 #ReplayStrategy = "hybrid"
 #ReplayExclude = []
 #MaxReplayDuration = "744h"

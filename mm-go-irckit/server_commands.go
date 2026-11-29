@@ -48,6 +48,8 @@ func DefaultCommands() Commands {
 func CmdAway(s Server, u *User, msg *irc.Message) error {
 	if msg.Trailing == "" {
 		u.away.Store(false)
+		u.setSelfStatus(statusOnline)
+		u.touchActivity()
 
 		_ = u.br.SetStatus(u.ctx, statusOnline)
 
@@ -55,6 +57,7 @@ func CmdAway(s Server, u *User, msg *irc.Message) error {
 	}
 
 	u.away.Store(true)
+	u.setSelfStatus(statusAway)
 
 	_ = u.br.SetStatus(u.ctx, statusAway)
 

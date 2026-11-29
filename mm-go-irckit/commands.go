@@ -54,5 +54,9 @@ func (cmds commands) Run(s Server, u *User, msg *irc.Message) error {
 		return nil
 	}
 
+	if isActiveCommand(msg.Command) {
+		u.touchActivity()
+	}
+
 	return cmd.Call(s, u, msg)
 }
