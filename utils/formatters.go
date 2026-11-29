@@ -997,6 +997,12 @@ func parseCodeFenceOpen(s string) (string, string, bool) {
 		return "", "", false
 	}
 
+	// CommonMark forbids backticks in backtick fence info strings so single-line
+	// inline code spans like ```foo``` are not treated as unclosed code blocks.
+	if fenceChar == '`' && strings.ContainsRune(s[n:], '`') {
+		return "", "", false
+	}
+
 	return s[:n], strings.TrimSpace(s[n:]), true
 }
 

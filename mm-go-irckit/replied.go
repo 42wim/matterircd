@@ -157,8 +157,8 @@ func (u *User) applyRepliedHighlight(event *bridge.ChannelMessageEvent) {
 		return
 	}
 
-	if before, after, ok := strings.Cut(event.Text, " (re @"); ok {
-		event.Text = before + " (re " + tag + ", @" + after
+	if idx := strings.LastIndex(event.Text, " (re @"); idx >= 0 {
+		event.Text = event.Text[:idx] + " (re " + tag + ", @" + event.Text[idx+len(" (re @"):]
 		return
 	}
 

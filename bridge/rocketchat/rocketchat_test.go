@@ -484,5 +484,58 @@ func TestRocketChatStatusNickInviteAndTyping(t *testing.T) {
 	if typ, okTyp := typEv.Data.(*bridge.TypingEvent); assert.True(t, okTyp) {
 		assert.Equal(t, "D", typ.ChannelType)
 		assert.Equal(t, testUserAliceID, typ.Sender.User)
+		assert.Equal(t, testUserMeID, typ.Receiver.User)
+	}
+}
+
+func TestRocketChatNormalizePostID(t *testing.T) {
+	rc := &RocketChat{}
+
+	assert.Equal(t, "f6TRc4aouCzgCxKFb", rc.NormalizePostID("f6TRc4aouCzgCxKFb"))
+	assert.Equal(t, "f6TRc4aouCzgCxKFb", rc.NormalizePostID("  f6TRc4aouCzgCxKFb  "))
+	assert.Equal(t, "f6TRc4aouCzgCxKFb", rc.NormalizePostID("https://chat.example.com/channel/general?msg=f6TRc4aouCzgCxKFb"))
+	assert.Empty(t, rc.NormalizePostID("abc"))
+	assert.Empty(t, rc.NormalizePostID("not-a-valid-post-id!"))
+	assert.Empty(t, rc.NormalizePostID("https://chat.example.com/channel/general?msg=short"))
+}
+
+func TestRocketChatDMReceiverRouting(t *testing.T) {
+	rc, evCh, _ := newTestBridge(t, "", historySearchHandler(t))
+
+	peer := &bridge.UserInfo{Nick: testUserAlice, User: testUserAliceID}
+	me := rc.GetMe()
+
+	// Inbound DM from peer -> Receiver must be me.
+	rc.dispatchText(testDMRoomID, "msg12345678901234", "", "", "", "hi from alice", peer, 1000)
+
+	inEv := <-evCh
+	if dm, ok := inEv.Data.(*bridge.DirectMessageEvent); assert.True(t, ok) {
+		assert.Equal(t, testUserAliceID, dm.Sender.User)
+		assert.Equal(t, testUserMeID, dm.Receiver.User)
+	}
+
+	// Outbound DM from me -> Receiver must be peer.
+	rc.dispatchText(testDMRoomID, "msg12345678901235", "", "", "", "hi from me", me, 1001)
+
+	outEv := <-evCh
+	if dm, ok := outEv.Data.(*bridge.DirectMessageEvent); assert.True(t, ok) {
+		assert.Equal(t, testUserMeID, dm.Sender.User)
+		assert.Equal(t, testUserAliceID, dm.Receiver.User)
+	}
+
+	// Inbound DM reaction from peer -> Receiver must be me.
+	rc.OnReaction(&rocketchatclient.ReactionEvent{
+		RoomID:    testDMRoomID,
+		MessageID: "msg12345678901235",
+		Username:  testUserAlice,
+		Emoji:     ":+1:",
+		Added:     true,
+	})
+
+	rxEv := <-evCh
+	if rx, ok := rxEv.Data.(*bridge.ReactionAddEvent); assert.True(t, ok) {
+		assert.Equal(t, "D", rx.ChannelType)
+		assert.Equal(t, testUserAliceID, rx.Sender.User)
+		assert.Equal(t, testUserMeID, rx.Receiver.User)
 	}
 }

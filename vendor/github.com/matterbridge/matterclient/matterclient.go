@@ -915,6 +915,10 @@ func (m *Client) fetchTeamUsersPage(ctx context.Context, team *model.Team, idx, 
 			var mResp *model.Response
 			if resp != nil {
 				mResp = model.BuildResponse(resp)
+
+				if resp.Body != nil {
+					resp.Body.Close()
+				}
 			}
 
 			shouldRetry, hErr := m.HandleRetry(ctx, "GetUsersInTeam", err, pageRetryCount, 10, mResp)

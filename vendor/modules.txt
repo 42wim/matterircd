@@ -114,17 +114,17 @@ github.com/jpillora/backoff
 # github.com/kenshaw/emoji v0.6.2
 ## explicit; go 1.22
 github.com/kenshaw/emoji
-# github.com/matterbridge/googlechatclient v0.0.0-20261128210236-fc86688ea069
+# github.com/matterbridge/googlechatclient v0.0.0-20261129203031-2e6c508f79f7
 ## explicit; go 1.26.2
 github.com/matterbridge/googlechatclient
 # github.com/matterbridge/logrus-prefixed-formatter v0.5.3-0.20200523233437-d971309a77ba
 ## explicit
 github.com/matterbridge/logrus-prefixed-formatter
-# github.com/matterbridge/matrixclient v0.0.0-20261128214124-16208bc6a65c
+# github.com/matterbridge/matrixclient v0.0.0-20261129203019-eda3ffadb5e7
 ## explicit; go 1.26.0
 github.com/matterbridge/matrixclient
 github.com/matterbridge/matrixclient/e2ee
-# github.com/matterbridge/matterclient v0.0.0-20261128204423-06b5a0c81429
+# github.com/matterbridge/matterclient v0.0.0-20261129203057-6151273b0112
 ## explicit; go 1.26.2
 github.com/matterbridge/matterclient
 # github.com/matterbridge/msteamsclient v0.0.0-20261128205828-a9cb0f9bb43b

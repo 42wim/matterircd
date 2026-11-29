@@ -58,6 +58,7 @@ func (u *User) touchActivity() {
 }
 
 func (u *User) syncInitialSelfStatus(br bridge.Bridger) {
+	u.away.Store(false)
 	u.setSelfStatus("")
 	u.lastActivity.Store(0)
 

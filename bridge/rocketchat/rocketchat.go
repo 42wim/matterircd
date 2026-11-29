@@ -382,11 +382,7 @@ func (r *RocketChat) OnReaction(ev *rocketchatclient.ReactionEvent) {
 	)
 
 	if ok && r.isOneToOneDM(room) {
-		receiver = r.dmPeer(room)
-		if receiver == nil {
-			receiver = sender
-		}
-
+		receiver = r.dmReceiver(room, sender)
 		chType = "D"
 	} else {
 		chType = r.channelType(room)
@@ -622,11 +618,6 @@ func (r *RocketChat) OnTyping(roomID, username string) {
 
 	if ok && r.isOneToOneDM(room) {
 		channelType = "D"
-
-		if peer := r.dmPeer(room); peer != nil {
-			receiver = sender
-			sender = peer
-		}
 	}
 
 	r.sendEvent(&bridge.Event{
@@ -670,20 +661,30 @@ func (r *RocketChat) OnInvite(inv *rocketchatclient.Invitation) {
 	})
 }
 
+func (r *RocketChat) dmReceiver(room *rocketchatclient.Room, sender *bridge.UserInfo) *bridge.UserInfo {
+	receiver := r.GetMe()
+	if sender != nil && sender.Me {
+		if peer := r.dmPeer(room); peer != nil {
+			receiver = peer
+		}
+	}
+
+	if receiver == nil {
+		receiver = sender
+	}
+
+	return receiver
+}
+
 func (r *RocketChat) dispatchText(roomID, msgID, parentID, eventType, msgType, text string, sender *bridge.UserInfo, createAt int64) {
 	room, ok := r.rc.Room(roomID)
 	if ok && r.isOneToOneDM(room) {
-		peer := r.dmPeer(room)
-		if peer == nil {
-			peer = sender
-		}
-
 		r.sendEvent(&bridge.Event{
 			Type: "direct_message",
 			Data: &bridge.DirectMessageEvent{
 				Text:      text,
 				ChannelID: roomID,
-				Receiver:  peer,
+				Receiver:  r.dmReceiver(room, sender),
 				Sender:    sender,
 				MessageID: msgID,
 				Event:     eventType,
@@ -971,7 +972,13 @@ func (r *RocketChat) resolveMentions(msg *rocketchatclient.Message, text string)
 
 	for {
 		idx := strings.Index(text, "<@")
-		if idx < 0 {
+
+		end := -1
+		if idx >= 0 {
+			end = strings.IndexByte(text[idx+2:], '>')
+		}
+
+		if idx < 0 || end < 0 {
 			if sb.Len() == 0 {
 				return text
 			}
@@ -981,18 +988,10 @@ func (r *RocketChat) resolveMentions(msg *rocketchatclient.Message, text string)
 			return sb.String()
 		}
 
-		end := strings.IndexByte(text[idx+2:], '>')
-		if end < 0 {
-			if sb.Len() == 0 {
-				return text
-			}
-
-			sb.WriteString(text)
-
-			return sb.String()
+		if sb.Len() == 0 {
+			sb.Grow(len(text))
 		}
 
-		sb.Grow(len(text))
 		sb.WriteString(text[:idx])
 
 		uid := strings.TrimPrefix(text[idx+2:idx+2+end], "!")
@@ -2070,8 +2069,35 @@ func (r *RocketChat) GetLastSentMsgs() []string {
 	return out
 }
 
+func isValidRocketChatID(s string) bool {
+	if len(s) != 17 {
+		return false
+	}
+
+	for i := range len(s) {
+		c := s[i]
+		if (c < '0' || c > '9') && (c < 'A' || c > 'Z') && (c < 'a' || c > 'z') {
+			return false
+		}
+	}
+
+	return true
+}
+
 func (r *RocketChat) NormalizePostID(msgID string) string {
-	return strings.TrimSpace(msgID)
+	msgID = strings.TrimSpace(msgID)
+	if isValidRocketChatID(msgID) {
+		return msgID
+	}
+
+	u, err := url.Parse(msgID)
+	if err == nil && (u.Scheme == "http" || u.Scheme == "https") {
+		if qID := strings.TrimSpace(u.Query().Get("msg")); isValidRocketChatID(qID) {
+			return qID
+		}
+	}
+
+	return ""
 }
 
 func (r *RocketChat) GetTeamName(ctx context.Context, teamID string) string {
@@ -2523,17 +2549,12 @@ func (r *RocketChat) buildHistoricalEvent(room *rocketchatclient.Room, isDM bool
 	sender := r.senderInfo(msg.User)
 
 	if isDM {
-		peer := r.dmPeer(room)
-		if peer == nil {
-			peer = sender
-		}
-
 		return &bridge.Event{
 			Type: "direct_message",
 			Data: &bridge.DirectMessageEvent{
 				Text:      text,
 				ChannelID: msg.RoomID,
-				Receiver:  peer,
+				Receiver:  r.dmReceiver(room, sender),
 				Sender:    sender,
 				Files:     files,
 				MessageID: msg.ID,

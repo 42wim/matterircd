@@ -6,6 +6,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/42wim/matterircd/bridge"
 )
 
 // sleepContext sleeps for d. It returns false as soon as ctx is done.
@@ -106,4 +108,17 @@ func (u *User) sanitizeNick(nick string) string {
 	}
 
 	return sanitized
+}
+
+func (u *User) sanitizeUserNick(info *bridge.UserInfo) string {
+	if info == nil {
+		return ""
+	}
+
+	// Preserve synthetic system senders emitted by bridges with no remote user ID.
+	if info.User == "" && info.Nick == systemUser {
+		return systemUser
+	}
+
+	return u.sanitizeNick(info.Nick)
 }

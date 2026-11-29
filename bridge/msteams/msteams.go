@@ -44,8 +44,9 @@ type MSTeams struct {
 	eventChan   chan *bridge.Event
 	connected   atomic.Bool
 
-	done       chan struct{}
-	logoutOnce sync.Once
+	done        chan struct{}
+	logoutOnce  sync.Once
+	tokenSaveMu sync.Mutex
 
 	unregisterReloadHook func()
 
@@ -123,6 +124,7 @@ func New(
 	m.msgConvCache, _ = lru.New[string, string](msgConvCacheSize)
 
 	mc := m.buildClient(rc, cred, onWsConnect, onWsDisconnect, onAuthPrompt)
+	m.mc = mc
 
 	setBridgeLogLevels := func(rc *config.RuntimeConfig) {
 		applyBridgeLogLevel(ourlog, rc)
@@ -140,7 +142,6 @@ func New(
 		return nil, nil, err
 	}
 
-	m.mc = mc
 	m.connected.Store(true)
 	m.resolveConversationMembers(bridgeCtx)
 	m.rebuildNames()
@@ -178,7 +179,10 @@ func (m *MSTeams) buildClient(
 	tokenFile := rc.MSTeams.TokenSaveFile
 	if tokenFile != "" {
 		mc.OnTokenUpdate = func(state msteamsclient.TokenState) {
+			m.tokenSaveMu.Lock()
 			saveErr := saveTokenState(tokenFile, state)
+			m.tokenSaveMu.Unlock()
+
 			if saveErr != nil {
 				logger.Warnf("Failed to persist Teams token state to %s: %v", tokenFile, saveErr)
 			}
@@ -315,14 +319,46 @@ func saveTokenState(path string, state msteamsclient.TokenState) error {
 		return err
 	}
 
-	tmpPath := path + ".tmp"
-
-	err = os.WriteFile(tmpPath, data, 0o600)
+	tmpFile, err := os.CreateTemp(dir, filepath.Base(path)+".*.tmp")
 	if err != nil {
 		return err
 	}
 
-	return os.Rename(tmpPath, path)
+	tmpPath := tmpFile.Name()
+	cleanup := func() {
+		_ = tmpFile.Close()
+		_ = os.Remove(tmpPath)
+	}
+
+	err = tmpFile.Chmod(0o600)
+	if err != nil {
+		cleanup()
+
+		return err
+	}
+
+	_, err = tmpFile.Write(data)
+	if err != nil {
+		cleanup()
+
+		return err
+	}
+
+	err = tmpFile.Close()
+	if err != nil {
+		_ = os.Remove(tmpPath)
+
+		return err
+	}
+
+	err = os.Rename(tmpPath, path)
+	if err != nil {
+		_ = os.Remove(tmpPath)
+
+		return err
+	}
+
+	return nil
 }
 
 func (m *MSTeams) Protocol() string {
@@ -368,13 +404,25 @@ func (m *MSTeams) Logout(ctx context.Context) error {
 			err = m.mc.Logout(ctx)
 		}
 
-		m.eventChan <- &bridge.Event{
-			Type: "logout",
-			Data: &bridge.LogoutEvent{},
-		}
+		m.sendLogoutEvent(ctx)
 	})
 
 	return err
+}
+
+func (m *MSTeams) sendLogoutEvent(ctx context.Context) {
+	if m.eventChan == nil {
+		return
+	}
+
+	timer := time.NewTimer(time.Second)
+	defer timer.Stop()
+
+	select {
+	case m.eventChan <- &bridge.Event{Type: "logout", Data: &bridge.LogoutEvent{}}:
+	case <-ctx.Done():
+	case <-timer.C:
+	}
 }
 
 func (m *MSTeams) Ping(ctx context.Context, _ ...string) error {
@@ -917,7 +965,7 @@ func (m *MSTeams) GetLastViewedAt(_ context.Context, channelID string) int64 {
 }
 
 func (m *MSTeams) UpdateLastViewed(ctx context.Context, channelID string) {
-	if m.cfg.MSTeams().DisableAutoView || channelID == "" {
+	if channelID == "" {
 		return
 	}
 
@@ -928,10 +976,6 @@ func (m *MSTeams) UpdateLastViewed(ctx context.Context, channelID string) {
 }
 
 func (m *MSTeams) UpdateLastViewedUser(ctx context.Context, userID string) error {
-	if m.cfg.MSTeams().DisableAutoView {
-		return nil
-	}
-
 	convID := m.GetDMChannelID(ctx, userID)
 	if convID == "" {
 		return nil
@@ -1391,7 +1435,9 @@ func (m *MSTeams) resolveUserInfo(ctx context.Context, mri, fallbackDisplay stri
 
 	info := m.userToUserInfo(u)
 	if oldNick != "" && info.Nick != "" && info.Nick != oldNick && m.connected.Load() {
-		m.sendEvent(&bridge.Event{
+		// Non-blocking send: resolveUserInfo is called from Bridger getters on the
+		// eventChan consumer goroutine, so blocking here can self-deadlock during sync.
+		m.trySendEvent(&bridge.Event{
 			Type: "user_updated",
 			Data: &bridge.UserUpdateEvent{
 				User: info,
@@ -1400,6 +1446,13 @@ func (m *MSTeams) resolveUserInfo(ctx context.Context, mri, fallbackDisplay stri
 	}
 
 	return info
+}
+
+func (m *MSTeams) trySendEvent(ev *bridge.Event) {
+	select {
+	case m.eventChan <- ev:
+	default:
+	}
 }
 
 func (m *MSTeams) userToUserInfo(u *msteamsclient.User) *bridge.UserInfo {

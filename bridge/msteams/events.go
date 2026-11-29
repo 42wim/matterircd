@@ -94,12 +94,23 @@ func (m *MSTeams) handlePosted(msg *msteamsclient.Message) {
 	m.ensureConversationSynced(m.ctx, post.ConversationID)
 
 	ev := m.chatMessageToEvent(m.ctx, post, "posted")
-	if ev != nil {
+	if ev != nil && (len(post.Attachments) == 0 || hasNonEmptyEventText(ev)) {
 		m.sendEvent(ev)
 	}
 
 	if len(post.Attachments) > 0 {
 		m.emitFileEvent(post)
+	}
+}
+
+func hasNonEmptyEventText(ev *bridge.Event) bool {
+	switch d := ev.Data.(type) {
+	case *bridge.ChannelMessageEvent:
+		return d.Text != ""
+	case *bridge.DirectMessageEvent:
+		return d.Text != ""
+	default:
+		return true
 	}
 }
 

@@ -10,10 +10,10 @@ require (
 	github.com/grokify/html-strip-tags-go v0.0.1
 	github.com/hashicorp/golang-lru/v2 v2.0.7
 	github.com/kenshaw/emoji v0.6.2
-	github.com/matterbridge/googlechatclient v0.0.0-20261128210236-fc86688ea069
+	github.com/matterbridge/googlechatclient v0.0.0-20261129203031-2e6c508f79f7
 	github.com/matterbridge/logrus-prefixed-formatter v0.5.3-0.20200523233437-d971309a77ba
-	github.com/matterbridge/matrixclient v0.0.0-20261128214124-16208bc6a65c
-	github.com/matterbridge/matterclient v0.0.0-20261128204423-06b5a0c81429
+	github.com/matterbridge/matrixclient v0.0.0-20261129203019-eda3ffadb5e7
+	github.com/matterbridge/matterclient v0.0.0-20261129203057-6151273b0112
 	github.com/matterbridge/msteamsclient v0.0.0-20261128205828-a9cb0f9bb43b
 	github.com/matterbridge/rocketchatclient v0.0.0-20261128222155-39fe5d5d60bb
 	github.com/matterbridge/slackclient v0.0.0-20261128205128-ba74678fb696

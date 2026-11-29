@@ -94,18 +94,19 @@ func (c *Client) fetchAssistivePresences(ctx context.Context, userIDs []string) 
 }
 
 func (c *Client) doAssistiveFeaturesWithKeys(ctx context.Context, pinned string, candidates []string, reqBody []byte) ([]byte, string, error) {
+	var lastErr error
+
 	if pinned != "" {
 		resp, err := c.doAssistiveFeatures(ctx, pinned, reqBody)
 		if err == nil {
 			return resp, pinned, nil
 		}
 
+		lastErr = err
 		if !errors.Is(err, errWrongProjectAPIKey) {
 			return nil, "", err
 		}
 	}
-
-	var lastErr error
 
 	for _, key := range candidates {
 		if key == "" || key == pinned {

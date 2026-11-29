@@ -238,14 +238,44 @@ func threadPrefix(text string) string {
 	return replyRegExp.FindString(text)
 }
 
-func (u *User) threadPrefixFor(text string) string {
+func (u *User) resolveTargetChannelID(target string) string {
+	if u.Srv == nil || target == "" {
+		return ""
+	}
+
+	return getTargetChannelID(u.Srv, u, target)
+}
+
+func (u *User) threadPrefixFor(target, text string) string {
 	if strings.HasPrefix(text, "@@") {
 		if resolver, ok := u.postIDResolver(); ok {
-			text = resolvePostIDRefs(resolver, "", text)
+			text = resolvePostIDRefs(resolver, u.resolveTargetChannelID(target), text)
 		}
 	}
 
 	return threadPrefix(text)
+}
+
+func (u *User) matchesModifyMsg(text string) bool {
+	if !modifyRegExp.MatchString(text) {
+		return false
+	}
+
+	// Matrix event IDs start with '$' and may contain '/' (v3 base64);
+	// modifyRegExp already validated the 43-char ID and closing '/'.
+	if len(text) > 2 && text[2] == '$' {
+		br := u.currentBridge()
+
+		return br == nil || br.Protocol() == serviceMatrix
+	}
+
+	// s// and s/!!/ always refer to the last message; 3-hex IDs are local short IDs.
+	end := strings.IndexByte(text[2:], '/')
+	if end <= 0 || (end == 2 && text[2:4] == "!!") || end == 3 {
+		return true
+	}
+
+	return matchesBridgePostID(u.currentBridge(), text[2:2+end])
 }
 
 // Decode will receive and return a decoded message, or an error.
@@ -355,7 +385,7 @@ func (u *User) Decode() {
 				checkTrailing := msg.Trailing
 				if msg.Command == irc.PRIVMSG && len(msg.Params) > 0 && hasPostIDRefPrefix(msg.Trailing) && !u.isActiveServiceBot(msg.Params[0]) {
 					if resolver, ok := u.postIDResolver(); ok {
-						checkTrailing = resolvePostIDRefs(resolver, "", msg.Trailing)
+						checkTrailing = resolvePostIDRefs(resolver, u.resolveTargetChannelID(msg.Params[0]), msg.Trailing)
 					}
 				}
 
@@ -363,7 +393,7 @@ func (u *User) Decode() {
 					len(msg.Params) == 0 ||
 					u.isActiveServiceBot(msg.Params[0]) ||
 					strings.HasPrefix(msg.Trailing, "\x01") ||
-					modifyRegExp.MatchString(checkTrailing) ||
+					u.matchesModifyMsg(checkTrailing) ||
 					(strings.HasPrefix(checkTrailing, "@@") && parseReactionToMsgRegExp.MatchString(checkTrailing)) {
 					logger.Trace("flushing buffer because of QUIT, PART, CTCP, message modifications, reactions, service bots or a missing target")
 					flush()
@@ -400,7 +430,7 @@ func (u *User) Decode() {
 						}
 
 						if len(bufferedMsg.Trailing)+len(msg.Trailing)+1 > postLimit-50 || time.Until(bufferDeadline) <= 0 {
-							replyPrefix := u.threadPrefixFor(bufferedMsg.Trailing)
+							replyPrefix := u.threadPrefixFor(bufferedMsg.Params[0], bufferedMsg.Trailing)
 
 							flush()
 
@@ -421,7 +451,7 @@ func (u *User) Decode() {
 				// The message has been held for as long as it is allowed to.
 				var target, reply string
 				if bufferedMsg != nil {
-					target, reply = bufferedMsg.Params[0], u.threadPrefixFor(bufferedMsg.Trailing)
+					target, reply = bufferedMsg.Params[0], u.threadPrefixFor(bufferedMsg.Params[0], bufferedMsg.Trailing)
 				}
 
 				flush()

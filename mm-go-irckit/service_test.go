@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"testing"
 
+	"github.com/42wim/matterircd/bridge"
 	"github.com/sorcix/irc"
 	"github.com/stretchr/testify/assert"
 )
@@ -214,4 +215,35 @@ func TestIsSensitiveServiceMsg(t *testing.T) {
 		Command:  irc.PRIVMSG,
 		Trailing: "login OK",
 	}))
+}
+
+func TestParseRocketChatCredsPasswordWithColon(t *testing.T) {
+	cred, ok := parseRocketChatCreds("https://chat.example.com", []string{"alice", "my:pass"})
+	assert.True(t, ok)
+	assert.Equal(t, "https://chat.example.com", cred.Server)
+	assert.Equal(t, "alice", cred.Login)
+	assert.Equal(t, "my:pass", cred.Pass)
+	assert.Empty(t, cred.Token)
+
+	// Explicit token= prefix still works even when defaultServer is set.
+	cred, ok = parseRocketChatCreds("https://chat.example.com", []string{"https://other.example.com", "token=uid:tok"})
+	assert.True(t, ok)
+	assert.Equal(t, "https://other.example.com", cred.Server)
+	assert.Equal(t, "uid:tok", cred.Token)
+
+	// Bare userId:authToken still works when defaultServer is empty.
+	cred, ok = parseRocketChatCreds("", []string{"https://other.example.com", "uid:tok"})
+	assert.True(t, ok)
+	assert.Equal(t, "https://other.example.com", cred.Server)
+	assert.Equal(t, "uid:tok", cred.Token)
+}
+
+func TestSanitizeUserNickSystemSender(t *testing.T) {
+	u := &User{}
+
+	// Synthetic system sender (no remote user ID) stays "system".
+	assert.Equal(t, systemUser, u.sanitizeUserNick(&bridge.UserInfo{Nick: systemUser}))
+
+	// Real remote user named "system" is disambiguated to "system_".
+	assert.Equal(t, "system_", u.sanitizeUserNick(&bridge.UserInfo{Nick: systemUser, User: "U12345"}))
 }

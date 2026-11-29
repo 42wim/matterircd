@@ -18,7 +18,15 @@ func setAILogger(l *logrus.Entry) {
 	ai.SetLogger(l)
 }
 
-//nolint:funlen,gocyclo
+func requiresOpenAIToken(baseURL string) bool {
+	return strings.Contains(baseURL, "api.deepseek.com") ||
+		strings.Contains(baseURL, "api.meta.ai") ||
+		strings.Contains(baseURL, "api.openai.com") ||
+		strings.Contains(baseURL, "api.x.ai") ||
+		strings.Contains(baseURL, "inference.hetzner.com")
+}
+
+//nolint:funlen,gocognit,gocyclo
 func initAI(l *logrus.Entry, aiCfg config.AIConfig) {
 	if !aiCfg.Enabled {
 		l.Debug("AI summarization is disabled")
@@ -35,6 +43,23 @@ func initAI(l *logrus.Entry, aiCfg config.AIConfig) {
 	token := aiCfg.GetToken(provider)
 
 	switch strings.ToLower(provider) {
+	case ai.AIClaudeProvider, ai.AIAnthropicProvider:
+		if token == "" {
+			l.Warn("AI summarization enabled, but token is missing")
+
+			return
+		}
+
+		baseURL := aiCfg.GetBaseURL(provider)
+
+		_, err := ai.NewClaudeClient(token, baseURL, model)
+		if err != nil {
+			l.Errorf("AI summarization setup error: %v", err)
+
+			return
+		}
+
+		l.Infof("AI summarization enabled (default provider: %s, model: %s, url: %s)", provider, model, baseURL)
 	case ai.AICopilotProvider, ai.AIGitHubProvider:
 		if token == "" {
 			l.Warn("AI summarization enabled, but token is missing")
@@ -67,7 +92,7 @@ func initAI(l *logrus.Entry, aiCfg config.AIConfig) {
 		}
 
 		l.Infof("AI summarization enabled (default provider: %s, model: %s, url: %s)", provider, model, client.BaseURL())
-	case ai.AIOpenAIProvider, ai.AIHetznerProvider, ai.AIOllamaProvider, ai.AILocalProvider, ai.AIvLLMProvider:
+	case ai.AIOpenAIProvider, ai.AIDeepSeekProvider, ai.AIXAIProvider, ai.AIGrokProvider, ai.AIMuseProvider, ai.AIMetaProvider, ai.AIHetznerProvider, ai.AIOllamaProvider, ai.AILocalProvider, ai.AIvLLMProvider:
 		baseURL := aiCfg.GetBaseURL(provider)
 		if baseURL == "" {
 			l.Warnf("AI summarization enabled for %s, but url is missing", provider)
@@ -75,7 +100,7 @@ func initAI(l *logrus.Entry, aiCfg config.AIConfig) {
 			return
 		}
 
-		if token == "" && (strings.Contains(baseURL, "api.openai.com") || strings.Contains(baseURL, "inference.hetzner.com")) {
+		if token == "" && requiresOpenAIToken(baseURL) {
 			l.Warn("AI summarization enabled, but token is missing")
 
 			return

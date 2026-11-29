@@ -140,6 +140,7 @@ func New(
 	g.replayedMsgCache, _ = lru.New[string, struct{}](1024)
 
 	gc := g.buildClient(rc, cred, onWsConnect, onWsDisconnect, onAuthPrompt)
+	g.gc = gc
 
 	setBridgeLogLevels := func(rc *config.RuntimeConfig) {
 		applyBridgeLogLevel(ourlog, rc)
@@ -157,7 +158,6 @@ func New(
 		return nil, nil, err
 	}
 
-	g.gc = gc
 	g.connected.Store(true)
 	g.resolveConversationMembers(bridgeCtx)
 	g.rebuildNames()
@@ -341,14 +341,46 @@ func saveTokenState(path string, state googlechatclient.TokenState) error {
 		return err
 	}
 
-	tmpPath := path + ".tmp"
-
-	err = os.WriteFile(tmpPath, data, 0o600)
+	tmpFile, err := os.CreateTemp(dir, filepath.Base(path)+".*.tmp")
 	if err != nil {
 		return err
 	}
 
-	return os.Rename(tmpPath, path)
+	tmpPath := tmpFile.Name()
+	cleanup := func() {
+		_ = tmpFile.Close()
+		_ = os.Remove(tmpPath)
+	}
+
+	err = tmpFile.Chmod(0o600)
+	if err != nil {
+		cleanup()
+
+		return err
+	}
+
+	_, err = tmpFile.Write(data)
+	if err != nil {
+		cleanup()
+
+		return err
+	}
+
+	err = tmpFile.Close()
+	if err != nil {
+		_ = os.Remove(tmpPath)
+
+		return err
+	}
+
+	err = os.Rename(tmpPath, path)
+	if err != nil {
+		_ = os.Remove(tmpPath)
+
+		return err
+	}
+
+	return nil
 }
 
 func (g *GoogleChat) Protocol() string {
@@ -394,13 +426,25 @@ func (g *GoogleChat) Logout(ctx context.Context) error {
 			err = g.gc.Logout(ctx)
 		}
 
-		g.eventChan <- &bridge.Event{
-			Type: "logout",
-			Data: &bridge.LogoutEvent{},
-		}
+		g.sendLogoutEvent(ctx)
 	})
 
 	return err
+}
+
+func (g *GoogleChat) sendLogoutEvent(ctx context.Context) {
+	if g.eventChan == nil {
+		return
+	}
+
+	timer := time.NewTimer(time.Second)
+	defer timer.Stop()
+
+	select {
+	case g.eventChan <- &bridge.Event{Type: "logout", Data: &bridge.LogoutEvent{}}:
+	case <-ctx.Done():
+	case <-timer.C:
+	}
 }
 
 func (g *GoogleChat) Ping(ctx context.Context, _ ...string) error {

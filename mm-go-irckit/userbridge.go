@@ -917,7 +917,16 @@ func (u *User) getMessageChannelUser(channelID string, sender *bridge.UserInfo) 
 		return ch, ghost
 	}
 
-	return u.Srv.Channel("&messages"), ghost
+	return u.ensureMessagesChannel(), ghost
+}
+
+func (u *User) ensureMessagesChannel() Channel {
+	ch := u.Srv.Channel("&messages")
+	if !ch.HasUser(u) {
+		_ = ch.Join(u)
+	}
+
+	return ch
 }
 
 //nolint:funlen,gocognit,gocyclo
@@ -928,7 +937,7 @@ func (u *User) handleChannelMessageEvent(event *bridge.ChannelMessageEvent) bool
 		CHANNEL_DIRECT                 = "D"
 		CHANNEL_GROUP                  = "G"
 	*/
-	nick := u.sanitizeNick(event.Sender.Nick)
+	nick := u.sanitizeUserNick(event.Sender)
 	logger.Tracef("in handleChannelMessageEvent from %s", nick)
 
 	ch, ghost := u.getMessageChannelUser(event.ChannelID, event.Sender)
@@ -1171,7 +1180,7 @@ func (u *User) handleFileEvent(event *bridge.FileEvent) {
 		default:
 			ch := u.getMessageChannel(event.ChannelID, event.Sender)
 
-			from := u.sanitizeNick(event.Sender.Nick)
+			from := u.sanitizeUserNick(event.Sender)
 			prefix := &irc.Prefix{Name: from, User: from, Host: u.Srv.Name()}
 
 			if event.Sender.Me {
@@ -1477,12 +1486,11 @@ func (u *User) CreateUsersFromInfo(info []*bridge.UserInfo) []*User {
 		ghost := NewUser(nil)
 		ghost.UserInfo = userinfo
 
-		nick := ghost.Nick
-		if nick == "" {
-			nick = ghost.Username
+		if ghost.Nick == "" {
+			ghost.Nick = ghost.Username
 		}
 
-		ghost.Nick = u.sanitizeNick(nick)
+		ghost.Nick = u.sanitizeUserNick(ghost.UserInfo)
 
 		u.Srv.Add(ghost)
 
@@ -1504,7 +1512,7 @@ func (u *User) updateUserFromInfo(info *bridge.UserInfo) *User {
 	info.Ghost = true
 
 	if ghost, ok := u.Srv.HasUserID(info.User); ok {
-		newNick := u.sanitizeNick(info.Nick)
+		newNick := u.sanitizeUserNick(info)
 		if ghost.Nick != newNick {
 			changeMsg := &irc.Message{
 				Prefix:  ghost.Prefix(),
@@ -1547,7 +1555,7 @@ func (u *User) createUserFromInfo(info *bridge.UserInfo) *User {
 	ghost.UserInfo = info
 
 	if info.Host != serviceName {
-		ghost.Nick = u.sanitizeNick(ghost.Nick)
+		ghost.Nick = u.sanitizeUserNick(info)
 	}
 
 	u.Srv.Add(ghost)
@@ -1887,11 +1895,7 @@ func (u *User) addUsersToChannels() {
 		// populate and join &users (unless an AsyncUserLoader bridge is still
 		// prefetching users in the background).
 		if u.currentBridge() == syncBr && u.ctx != nil && u.ctx.Err() == nil {
-			msgCh := srv.Channel("&messages")
-			if !msgCh.HasUser(u) {
-				_ = msgCh.Join(u)
-			}
-
+			u.ensureMessagesChannel()
 			u.initialSyncDone.Store(true)
 			u.syncUsersChannel()
 		}
@@ -2566,14 +2570,14 @@ func (u *User) replayHistoryEvents(brchannel *bridge.ChannelInfo, since int64, l
 		// Extract attributes dynamically based on the event payload type
 		switch e := event.Data.(type) {
 		case *bridge.ChannelMessageEvent:
-			createAt, text, nick, msgID, parentID, files = e.CreateAt, e.Text, u.sanitizeNick(e.Sender.Nick), e.MessageID, e.ParentID, e.Files
+			createAt, text, nick, msgID, parentID, files = e.CreateAt, e.Text, u.sanitizeUserNick(e.Sender), e.MessageID, e.ParentID, e.Files
 			if e.Sender.Me {
 				nick = u.Nick
 			} else if isTrackableReceivedMsg(e.Sender, e.MessageID, e.Event) {
 				u.setMsgLastRecv(brchannel.ID, e.MessageID, e.ParentID)
 			}
 		case *bridge.DirectMessageEvent:
-			createAt, text, nick, msgID, parentID, files = e.CreateAt, e.Text, u.sanitizeNick(e.Sender.Nick), e.MessageID, e.ParentID, e.Files
+			createAt, text, nick, msgID, parentID, files = e.CreateAt, e.Text, u.sanitizeUserNick(e.Sender), e.MessageID, e.ParentID, e.Files
 			if e.Sender.Me {
 				nick = u.Nick
 			} else if isTrackableReceivedMsg(e.Sender, e.MessageID, e.Event) {
@@ -3209,6 +3213,7 @@ func (u *User) finishLogin(toUser *User, service string) {
 func (u *User) logoutFrom(protocol string) error {
 	logger.Debug("logging out from", protocol)
 
+	u.away.Store(false)
 	u.loginReady.Store(false)
 	u.initialSyncDone.Store(false)
 	u.channelsBackfilled.Store(false)

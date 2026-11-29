@@ -173,9 +173,22 @@ func decodeRawSlackID(raw []byte) (string, string, bool) {
 }
 
 // decodeSlackID reverses an identifier produced by encodeSlackID back into
-// its Slack channelID and message timestamp.
+// its Slack channelID and message timestamp. Legacy "sl"-prefixed IDs are also
+// accepted as a fallback for backwards compatibility.
 func decodeSlackID(postID string) (string, string, bool) {
 	postID = strings.ToLower(postID)
+	if ch, ts, ok := decodeSlackIDCore(postID); ok {
+		return ch, ts, true
+	}
+
+	if strings.HasPrefix(postID, "sl") {
+		return decodeSlackIDCore(postID[2:])
+	}
+
+	return "", "", false
+}
+
+func decodeSlackIDCore(postID string) (string, string, bool) {
 	if len(postID) < slackIDMinLen || len(postID) > slackIDMaxLen {
 		return "", "", false
 	}
