@@ -134,12 +134,13 @@ func (m *Matrix) handleEdit(e *matrixclient.Edit, peer id.UserID) {
 		parentID = ""
 	}
 
-	text := e.Text
 	mxCfg := m.cfg.Matrix()
 
 	if ghost.Me && mxCfg.DisableShowOwnModified {
 		return
 	}
+
+	text := applyMatrixFontColors(e.Text, e.FormattedBody, mxCfg.Formatter)
 
 	if !mxCfg.HideReplies && parentID != "" {
 		message, err := m.addParentMsg(m.ctx, e.RoomID, parentID, text, mxCfg.ShortenRepliesTo, "@")
@@ -784,7 +785,7 @@ func (m *Matrix) msgToEvent(msg *matrixclient.Message, eventType string) *bridge
 	m.msgRoomCache.Add(msg.EventID, msg.RoomID)
 	m.cacheTextIfAbsent(msg.EventID, msg.Text)
 
-	text := msg.Text
+	text := applyMatrixFontColors(msg.Text, msg.FormattedBody, m.cfg.Matrix().Formatter)
 
 	var files []*bridge.File
 

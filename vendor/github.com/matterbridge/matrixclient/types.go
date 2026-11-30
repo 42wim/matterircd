@@ -126,29 +126,31 @@ type pendingAssoc struct {
 // Message is an incoming room or direct message. Messages sent by ourselves
 // from other sessions are delivered too, compare Sender with Client.UserID.
 type Message struct {
-	RoomID    id.RoomID
-	EventID   id.EventID
-	ParentID  id.EventID
-	Sender    id.UserID
-	Text      string
-	Direct    bool
-	Timestamp int64
-	MsgType   event.MessageType
-	URL       id.ContentURIString // mxc:// URI of m.file, m.image, m.audio and m.video messages
-	FileName  string
-	Info      *event.FileInfo
-	File      *event.EncryptedFileInfo // set instead of URL for encrypted media, see Client.DownloadEncrypted
+	RoomID        id.RoomID
+	EventID       id.EventID
+	ParentID      id.EventID
+	Sender        id.UserID
+	Text          string
+	FormattedBody string // HTML formatted_body when format == org.matrix.custom.html
+	Direct        bool
+	Timestamp     int64
+	MsgType       event.MessageType
+	URL           id.ContentURIString // mxc:// URI of m.file, m.image, m.audio and m.video messages
+	FileName      string
+	Info          *event.FileInfo
+	File          *event.EncryptedFileInfo // set instead of URL for encrypted media, see Client.DownloadEncrypted
 }
 
 // Edit is an incoming edit of a message.
 type Edit struct {
-	RoomID    id.RoomID
-	EventID   id.EventID
-	TargetID  id.EventID // the edited message
-	Sender    id.UserID
-	Text      string
-	Direct    bool
-	Timestamp int64
+	RoomID        id.RoomID
+	EventID       id.EventID
+	TargetID      id.EventID // the edited message
+	Sender        id.UserID
+	Text          string
+	FormattedBody string // HTML formatted_body when format == org.matrix.custom.html
+	Direct        bool
+	Timestamp     int64
 }
 
 // Redaction is an incoming deletion of an event, which can be a message or a

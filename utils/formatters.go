@@ -157,6 +157,196 @@ func FindClosestIRCColor(hexColor string) string {
 	return bestCode
 }
 
+// NormalizeHexColor converts "#RRGGBB", "RRGGBB", "#RGB", "rgb(r, g, b)", or
+// "rgba(r, g, b, a)" (with optional trailing "!important") into an uppercase
+// 6-character hex string ("RRGGBB"), or "" if invalid or fully transparent.
+func NormalizeHexColor(raw string) string {
+	s := trimCSSImportant(strings.TrimSpace(raw))
+	if s == "" {
+		return ""
+	}
+
+	if len(s) > 5 && s[len(s)-1] == ')' {
+		if strings.EqualFold(s[:4], "rgb(") {
+			return parseRGBToHex(s[4:len(s)-1], false)
+		}
+
+		if len(s) > 6 && strings.EqualFold(s[:5], "rgba(") {
+			return parseRGBToHex(s[5:len(s)-1], true)
+		}
+	}
+
+	s = strings.TrimPrefix(s, "#")
+
+	var buf [6]byte
+
+	switch len(s) {
+	case 3:
+		for i := range 3 {
+			ch, ok := upperHexByte(s[i])
+			if !ok {
+				return ""
+			}
+
+			buf[i*2] = ch
+			buf[i*2+1] = ch
+		}
+	case 6:
+		changed := false
+
+		for i := range 6 {
+			ch, ok := upperHexByte(s[i])
+			if !ok {
+				return ""
+			}
+
+			if ch != s[i] {
+				changed = true
+			}
+
+			buf[i] = ch
+		}
+
+		if !changed {
+			return s
+		}
+	default:
+		return ""
+	}
+
+	return string(buf[:])
+}
+
+func trimCSSImportant(s string) string {
+	const suffix = "!important"
+
+	if len(s) >= len(suffix) && strings.EqualFold(s[len(s)-len(suffix):], suffix) {
+		return strings.TrimSpace(s[:len(s)-len(suffix)])
+	}
+
+	return s
+}
+
+func upperHexByte(ch byte) (byte, bool) {
+	switch {
+	case ch >= '0' && ch <= '9', ch >= 'A' && ch <= 'F':
+		return ch, true
+	case ch >= 'a' && ch <= 'f':
+		return ch - ('a' - 'A'), true
+	default:
+		return 0, false
+	}
+}
+
+func parseRGBChannel(s string) (int, bool) {
+	v, err := strconv.Atoi(strings.TrimSpace(s))
+	if err != nil || v < 0 || v > 255 {
+		return 0, false
+	}
+
+	return v, true
+}
+
+func parseRGBToHex(inner string, hasAlpha bool) string {
+	const hexDigits = "0123456789ABCDEF"
+
+	rStr, rest, ok := strings.Cut(inner, ",")
+	if !ok {
+		return ""
+	}
+
+	gStr, rest, ok := strings.Cut(rest, ",")
+	if !ok {
+		return ""
+	}
+
+	bStr := rest
+	if hasAlpha {
+		var aStr string
+
+		bStr, aStr, ok = strings.Cut(rest, ",")
+		if !ok {
+			return ""
+		}
+
+		alpha, err := strconv.ParseFloat(strings.TrimSpace(aStr), 64)
+		if err != nil || !(alpha > 0) {
+			return ""
+		}
+	} else if strings.ContainsRune(rest, ',') {
+		return ""
+	}
+
+	r, ok := parseRGBChannel(rStr)
+	if !ok {
+		return ""
+	}
+
+	g, ok := parseRGBChannel(gStr)
+	if !ok {
+		return ""
+	}
+
+	b, ok := parseRGBChannel(bStr)
+	if !ok {
+		return ""
+	}
+
+	buf := [6]byte{
+		hexDigits[r>>4], hexDigits[r&0x0F],
+		hexDigits[g>>4], hexDigits[g&0x0F],
+		hexDigits[b>>4], hexDigits[b&0x0F],
+	}
+
+	return string(buf[:])
+}
+
+func isUnreadableThemeGray(hex string) bool {
+	r := hexPairToByte(hex[0], hex[1])
+	g := hexPairToByte(hex[2], hex[3])
+	b := hexPairToByte(hex[4], hex[5])
+
+	maxC := max(r, g, b)
+	minC := min(r, g, b)
+
+	if maxC-minC >= 16 {
+		return false
+	}
+
+	lum := (299*r + 587*g + 114*b) / 1000
+
+	return lum <= 40 || lum >= 235
+}
+
+func hexPairToByte(hi, lo byte) int {
+	return hexNibble(hi)<<4 | hexNibble(lo)
+}
+
+func hexNibble(ch byte) int {
+	if ch >= '0' && ch <= '9' {
+		return int(ch - '0')
+	}
+
+	return int(ch-'A') + 10
+}
+
+// FormatIRCFontColor maps an RGB/hex color string to IRC open/close color codes:
+// "\x04RRGGBB" / "\x04" when enableHex is true, or "\x03NN" / "\x03" via
+// FindClosestIRCColor otherwise. Filters near-black/near-white default theme
+// grays that become unreadable on dark or light IRC terminals.
+func FormatIRCFontColor(raw string, enableHex bool) (string, string) {
+	hex := NormalizeHexColor(raw)
+	if hex == "" || isUnreadableThemeGray(hex) {
+		return "", ""
+	}
+
+	if enableHex {
+		return "\x04" + hex, "\x04"
+	}
+
+	return "\x03" + FindClosestIRCColor(hex), "\x03"
+}
+
 // FormatAndShortenSummary formats markdown/emoji, collapses newlines, and shortens text.
 func FormatAndShortenSummary(text string, opts SummaryOpts) string {
 	if text == "" {

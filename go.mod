@@ -10,13 +10,13 @@ require (
 	github.com/grokify/html-strip-tags-go v0.0.1
 	github.com/hashicorp/golang-lru/v2 v2.0.7
 	github.com/kenshaw/emoji v0.6.2
-	github.com/matterbridge/googlechatclient v0.0.0-20261129203031-2e6c508f79f7
+	github.com/matterbridge/googlechatclient v0.0.0-20261130071846-32f8ad0ab16a
 	github.com/matterbridge/logrus-prefixed-formatter v0.5.3-0.20200523233437-d971309a77ba
-	github.com/matterbridge/matrixclient v0.0.0-20261129203019-eda3ffadb5e7
-	github.com/matterbridge/matterclient v0.0.0-20261129203057-6151273b0112
-	github.com/matterbridge/msteamsclient v0.0.0-20261128205828-a9cb0f9bb43b
-	github.com/matterbridge/rocketchatclient v0.0.0-20261128222155-39fe5d5d60bb
-	github.com/matterbridge/slackclient v0.0.0-20261128205128-ba74678fb696
+	github.com/matterbridge/matrixclient v0.0.0-20261130081709-2bb6b040a42f
+	github.com/matterbridge/matterclient v0.0.0-20261130071918-f27edf32fd61
+	github.com/matterbridge/msteamsclient v0.0.0-20261130081728-05d5cde5b275
+	github.com/matterbridge/rocketchatclient v0.0.0-20261130071935-eb3c4bdf6073
+	github.com/matterbridge/slackclient v0.0.0-20261130071943-b8a7de7cae5a
 	github.com/mattermost/mattermost/server/public v0.3.0
 	github.com/mattn/go-mastodon v0.0.6
 	github.com/mitchellh/mapstructure v1.5.0
@@ -27,6 +27,7 @@ require (
 	github.com/spf13/viper v1.21.0
 	github.com/stretchr/testify v1.12.0
 	go.etcd.io/bbolt v1.3.7
+	golang.org/x/net v0.62.0
 	golang.org/x/oauth2 v0.36.0
 	maunium.net/go/mautrix v0.31.0
 )
@@ -88,7 +89,6 @@ require (
 	golang.org/x/crypto v0.59.0 // indirect
 	golang.org/x/exp v0.0.0-20260908205506-85c1c2202aba // indirect
 	golang.org/x/mod v0.42.0 // indirect
-	golang.org/x/net v0.62.0 // indirect
 	golang.org/x/sys v0.50.0 // indirect
 	golang.org/x/term v0.48.0 // indirect
 	golang.org/x/text v0.44.0 // indirect
