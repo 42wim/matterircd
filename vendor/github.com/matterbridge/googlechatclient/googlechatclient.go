@@ -88,6 +88,7 @@ type Client struct {
 	OnTokenUpdate         func(state TokenState)
 	OnAuthPrompt          func(prompt AuthPrompt)
 	ResolveMention        func(token string) (userID, displayName string)
+	FormatFontColor       func(rgbHex string) (openDelim, closeDelim string)
 
 	ForceSyncOnReconnect bool
 	CacheClearCutoff     time.Duration

@@ -2479,6 +2479,33 @@ func (u *User) replayHidesHistory(channelID string) bool {
 	return ok && h.ReplayHidesHistory(channelID)
 }
 
+func collectProcessedLines(text string, opts utils.ProcessMessageOpts) []string {
+	var (
+		lines        []string
+		pendingEmpty []string
+	)
+
+	utils.ProcessMessageText(text, opts, func(line string) {
+		trimmed := strings.TrimRight(line, " \t\r")
+		if strings.TrimSpace(trimmed) == "" {
+			if len(lines) > 0 {
+				pendingEmpty = append(pendingEmpty, "")
+			}
+
+			return
+		}
+
+		if len(pendingEmpty) > 0 {
+			lines = append(lines, pendingEmpty...)
+			pendingEmpty = pendingEmpty[:0]
+		}
+
+		lines = append(lines, trimmed)
+	})
+
+	return lines
+}
+
 func (u *User) replayHistory(brchannel *bridge.ChannelInfo, since int64, logSince string) bool {
 	return u.replayHistoryEvents(brchannel, since, logSince, false, false)
 }
@@ -2644,19 +2671,13 @@ func (u *User) replayHistoryEvents(brchannel *bridge.ChannelInfo, since int64, l
 
 		textToProcess := utils.WrapMessage(text, wrapLimit, hardLineSplit)
 
-		var lines []string
-
-		utils.ProcessMessageText(textToProcess, opts, func(line string) {
-			if line != "" {
-				lines = append(lines, line)
-			}
-		})
+		lines := collectProcessedLines(textToProcess, opts)
 
 		suffixOnly := !u.br.BridgeConfig().PrefixContext && u.br.BridgeConfig().SuffixContext
 		showMulti := u.br.BridgeConfig().ShowContextMulti
 
 		for i, line := range lines {
-			if nick == systemUser {
+			if nick == systemUser && line != "" {
 				line = "\x1d" + line + "\x1d"
 			}
 

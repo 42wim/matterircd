@@ -2,6 +2,7 @@ package googlechatclient
 
 import (
 	"cmp"
+	"fmt"
 	"net/url"
 	"slices"
 	"strings"
@@ -145,30 +146,7 @@ func (c *Client) appendAnnotationSpan(
 ) []textSpan {
 	switch ann.Type {
 	case protoAnnotationFormatData:
-		if ann.FormatType == protoFormatHidden || ann.FormatType == protoFormatClientHidden {
-			return spans
-		}
-
-		open, closeDelim, priority, block, ok := formatTypeDelimiters(ann.FormatType)
-		if !ok {
-			if !isNoopFormatType(ann.FormatType) {
-				c.logger.Debugf("Unrecognized FormatMetadata format_type=%d on span [%d:%d]", ann.FormatType, start, end)
-			}
-
-			return spans
-		}
-
-		sp := textSpan{
-			start:      start,
-			end:        end,
-			open:       open,
-			close:      closeDelim,
-			priority:   priority,
-			formatType: ann.FormatType,
-			block:      block,
-		}
-
-		return appendNormalizedSpan(spans, text, sp, hidden)
+		return c.appendFormatDataSpan(spans, text, ann, start, end, hidden)
 
 	case protoAnnotationURL:
 		if ann.URL == "" {
@@ -197,6 +175,73 @@ func (c *Client) appendAnnotationSpan(
 
 		return spans
 	}
+}
+
+func (c *Client) appendFormatDataSpan(
+	spans []textSpan,
+	text string,
+	ann protoAnnotation,
+	start, end int,
+	hidden [][2]int,
+) []textSpan {
+	if ann.FormatType == protoFormatHidden || ann.FormatType == protoFormatClientHidden {
+		return spans
+	}
+
+	if ann.FormatType == protoFormatFontColor {
+		return c.appendFontColorSpan(spans, text, ann, start, end, hidden)
+	}
+
+	openDelim, closeDelim, priority, block, ok := formatTypeDelimiters(ann.FormatType)
+	if !ok {
+		if !isNoopFormatType(ann.FormatType) {
+			c.logger.Debugf("Unrecognized FormatMetadata format_type=%d on span [%d:%d]", ann.FormatType, start, end)
+		}
+
+		return spans
+	}
+
+	sp := textSpan{
+		start:      start,
+		end:        end,
+		open:       openDelim,
+		close:      closeDelim,
+		priority:   priority,
+		formatType: ann.FormatType,
+		block:      block,
+	}
+
+	return appendNormalizedSpan(spans, text, sp, hidden)
+}
+
+func (c *Client) appendFontColorSpan(
+	spans []textSpan,
+	text string,
+	ann protoAnnotation,
+	start, end int,
+	hidden [][2]int,
+) []textSpan {
+	if c.FormatFontColor == nil || ann.FontColor == 0 {
+		return spans
+	}
+
+	rgb := uint32(ann.FontColor) & 0x00FFFFFF //nolint:gosec // intentional bitmask to extract 24-bit RGB
+
+	openDelim, closeDelim := c.FormatFontColor(fmt.Sprintf("%06X", rgb))
+	if openDelim == "" {
+		return spans
+	}
+
+	sp := textSpan{
+		start:      start,
+		end:        end,
+		open:       openDelim,
+		close:      closeDelim,
+		priority:   55,
+		formatType: protoFormatFontColor,
+	}
+
+	return appendNormalizedSpan(spans, text, sp, hidden)
 }
 
 func formatTypeDelimiters(ft int32) (string, string, int, bool, bool) {

@@ -161,6 +161,7 @@ type FormatterConfig struct {
 	Unicode bool
 
 	EnableIRCHexColors bool
+	EnableFontColors   bool
 
 	PreserveNewLines string
 }
@@ -453,6 +454,7 @@ func (c *Config) buildFormatterConfig(section string) FormatterConfig {
 		Unicode: c.v.GetBool(section + ".Unicode"),
 
 		EnableIRCHexColors: c.v.GetBool(section + ".EnableIRCHexColors"),
+		EnableFontColors:   c.v.GetBool(section + ".EnableFontColors"),
 
 		PreserveNewLines: c.v.GetString(section + ".PreserveNewLines"),
 	}
