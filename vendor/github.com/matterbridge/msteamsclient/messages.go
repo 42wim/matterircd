@@ -652,10 +652,10 @@ func (c *Client) SearchMessages(ctx context.Context, query string, limit int) ([
 		return nil, fmt.Errorf("msteamsclient: search messages: %w", err)
 	}
 
-	return flattenSubstrateSearch(&resp), nil
+	return flattenSubstrateSearch(&resp, c.FormatFontColor), nil
 }
 
-func flattenSubstrateSearch(resp *substrateSearchResponse) []*ChatMessage {
+func flattenSubstrateSearch(resp *substrateSearchResponse, formatColor func(rgbHex string) (openDelim, closeDelim string)) []*ChatMessage {
 	out := make([]*ChatMessage, 0)
 
 	for _, es := range resp.EntitySets {
@@ -678,7 +678,7 @@ func flattenSubstrateSearch(resp *substrateSearchResponse) []*ChatMessage {
 					FromMRI:        extractMRIFromURL(src.SenderMRI),
 					DisplayName:    src.SenderName,
 					ContentHTML:    src.Content,
-					ContentText:    HTMLToText(src.Content),
+					ContentText:    HTMLToTextWithColor(src.Content, formatColor),
 					CreateAt:       parseTeamsTimeMillis(src.DateTimeSent, ""),
 				})
 			}
@@ -738,7 +738,7 @@ func (c *Client) parseRawChatMessage(raw *rawChatMessage, fallbackConvID string)
 
 	text := raw.Content
 	if strings.EqualFold(raw.MessageType, msgTypeRichTextHTML) || strings.ContainsRune(raw.Content, '<') {
-		text = HTMLToText(raw.Content)
+		text = HTMLToTextWithColor(raw.Content, c.FormatFontColor)
 	}
 
 	emotions := parseRawEmotions(raw.Properties.Emotions, raw.Emotions)

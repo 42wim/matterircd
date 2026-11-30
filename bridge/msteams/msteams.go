@@ -166,6 +166,7 @@ func (m *MSTeams) buildClient(
 	mc.ForceSyncOnReconnect = rc.MSTeams.ForceSyncOnReconnect
 	mc.PollFallback = rc.MSTeams.PollFallback
 	mc.OnAuthPrompt = onAuthPrompt
+	mc.FormatFontColor = m.formatFontColor
 	mc.OnWsConnect = func() {
 		m.resolveConversationMembers(m.ctx)
 		m.rebuildNames()
@@ -190,6 +191,15 @@ func (m *MSTeams) buildClient(
 	}
 
 	return mc
+}
+
+func (m *MSTeams) formatFontColor(rgbHex string) (string, string) {
+	fc := m.cfg.Current().MSTeams.Formatter
+	if !fc.EnableFontColors {
+		return "", ""
+	}
+
+	return utils.FormatIRCFontColor(rgbHex, fc.EnableIRCHexColors)
 }
 
 func buildClientCredentials(rc *config.RuntimeConfig, cred bridge.Credentials) msteamsclient.Credentials {

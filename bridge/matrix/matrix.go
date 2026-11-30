@@ -670,7 +670,7 @@ func (m *Matrix) handleMessage(msg *matrixclient.Message, echo bool, peer id.Use
 
 	m.msgRoomCache.Add(msg.EventID, msg.RoomID)
 
-	text := msg.Text
+	text := applyMatrixFontColors(msg.Text, msg.FormattedBody, m.cfg.Matrix().Formatter)
 
 	file := m.fileFromMessage(msg)
 	if file != nil {

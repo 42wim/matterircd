@@ -50,18 +50,24 @@ func (c *Client) messageFromEvent(ctx context.Context, ev *event.Event) *Message
 
 	c.cacheEvent(ev)
 
+	var formattedBody string
+	if content.Format == event.FormatHTML {
+		formattedBody = content.FormattedBody
+	}
+
 	msg := &Message{
-		RoomID:    ev.RoomID,
-		EventID:   ev.ID,
-		Sender:    ev.Sender,
-		Text:      content.Body,
-		Direct:    c.IsDirect(ev.RoomID),
-		Timestamp: ev.Timestamp,
-		MsgType:   content.MsgType,
-		URL:       content.URL,
-		FileName:  content.GetFileName(),
-		Info:      content.Info,
-		File:      content.File,
+		RoomID:        ev.RoomID,
+		EventID:       ev.ID,
+		Sender:        ev.Sender,
+		Text:          content.Body,
+		FormattedBody: formattedBody,
+		Direct:        c.IsDirect(ev.RoomID),
+		Timestamp:     ev.Timestamp,
+		MsgType:       content.MsgType,
+		URL:           content.URL,
+		FileName:      content.GetFileName(),
+		Info:          content.Info,
+		File:          content.File,
 	}
 	if content.RelatesTo != nil {
 		msg.ParentID = content.RelatesTo.EventID

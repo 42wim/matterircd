@@ -4,6 +4,7 @@ import (
 	"fmt"
 	stdhtml "html"
 	"regexp"
+	"strconv"
 	"strings"
 
 	"golang.org/x/net/html"
@@ -26,6 +27,13 @@ var (
 // Markdown/IRC-friendly text, omitting embedded Skype reply quote blocks
 // (whose target ID can be obtained via ExtractReplyParentID).
 func HTMLToText(rawHTML string) string {
+	return HTMLToTextWithColor(rawHTML, nil)
+}
+
+// HTMLToTextWithColor converts Microsoft Teams RichText/Html message content
+// into Markdown/IRC-friendly text, optionally mapping inline font colors via
+// formatColor (receiving uppercase 6-char RGB hex and returning open/close delimiters).
+func HTMLToTextWithColor(rawHTML string, formatColor func(rgbHex string) (openDelim, closeDelim string)) string {
 	if rawHTML == "" {
 		return ""
 	}
@@ -41,7 +49,8 @@ func HTMLToText(rawHTML string) string {
 
 	var b strings.Builder
 
-	renderHTMLNode(&b, doc, false)
+	r := htmlRenderer{formatColor: formatColor}
+	r.renderHTMLNode(&b, doc, false)
 
 	return normalizeRenderedText(b.String())
 }
@@ -79,7 +88,11 @@ func findReplyItemID(n *html.Node) string {
 	return ""
 }
 
-func renderHTMLNode(b *strings.Builder, n *html.Node, inPre bool) {
+type htmlRenderer struct {
+	formatColor func(rgbHex string) (openDelim, closeDelim string)
+}
+
+func (r *htmlRenderer) renderHTMLNode(b *strings.Builder, n *html.Node, inPre bool) {
 	switch n.Type {
 	case html.TextNode:
 		if inPre {
@@ -92,18 +105,18 @@ func renderHTMLNode(b *strings.Builder, n *html.Node, inPre bool) {
 
 		return
 	case html.ElementNode:
-		renderElementNode(b, n, inPre)
+		r.renderElementNode(b, n, inPre)
 
 		return
 	default:
 		for c := n.FirstChild; c != nil; c = c.NextSibling {
-			renderHTMLNode(b, c, inPre)
+			r.renderHTMLNode(b, c, inPre)
 		}
 	}
 }
 
 //nolint:funlen,gocyclo
-func renderElementNode(b *strings.Builder, n *html.Node, inPre bool) {
+func (r *htmlRenderer) renderElementNode(b *strings.Builder, n *html.Node, inPre bool) {
 	switch n.Data {
 	case "script", "style", "head":
 		return
@@ -113,41 +126,45 @@ func renderElementNode(b *strings.Builder, n *html.Node, inPre bool) {
 		return
 	case "p", "div":
 		ensureNewline(b)
-		renderChildren(b, n, inPre)
+		r.renderChildren(b, n, inPre)
 		ensureNewline(b)
 
 		return
 	case "li":
 		ensureNewline(b)
 		b.WriteString("- ")
-		renderChildren(b, n, inPre)
+		r.renderChildren(b, n, inPre)
 		ensureNewline(b)
 
 		return
 	case "b", "strong":
-		renderWrapped(b, n, "**", "**", inPre)
+		r.renderWrapped(b, n, "**", "**", inPre)
 
 		return
 	case "i", "em":
-		renderWrapped(b, n, "*", "*", inPre)
+		r.renderWrapped(b, n, "*", "*", inPre)
 
 		return
 	case "s", "del", "strike":
-		renderWrapped(b, n, "~~", "~~", inPre)
+		r.renderWrapped(b, n, "~~", "~~", inPre)
 
 		return
 	case "u":
-		renderWrapped(b, n, "\x1f", "\x1f", inPre)
+		r.renderWrapped(b, n, "\x1f", "\x1f", inPre)
+
+		return
+	case "span", "font":
+		r.renderColorSpan(b, n, inPre)
 
 		return
 	case "code":
 		if inPre {
-			renderChildren(b, n, true)
+			r.renderChildren(b, n, true)
 
 			return
 		}
 
-		renderWrapped(b, n, "`", "`", true)
+		r.renderWrapped(b, n, "`", "`", true)
 
 		return
 	case "pre":
@@ -155,7 +172,7 @@ func renderElementNode(b *strings.Builder, n *html.Node, inPre bool) {
 		b.WriteString("```")
 		b.WriteString(extractCodeLanguage(n))
 		b.WriteByte('\n')
-		renderChildren(b, n, true)
+		r.renderChildren(b, n, true)
 		ensureNewline(b)
 		b.WriteString("```\n")
 
@@ -167,7 +184,7 @@ func renderElementNode(b *strings.Builder, n *html.Node, inPre bool) {
 
 		var inner strings.Builder
 
-		renderChildren(&inner, n, false)
+		r.renderChildren(&inner, n, false)
 
 		quoted := strings.TrimSpace(inner.String())
 		if quoted == "" {
@@ -184,13 +201,13 @@ func renderElementNode(b *strings.Builder, n *html.Node, inPre bool) {
 
 		return
 	case "a":
-		renderAnchor(b, n, inPre)
+		r.renderAnchor(b, n, inPre)
 
 		return
 	case "at":
 		var inner strings.Builder
 
-		renderChildren(&inner, n, false)
+		r.renderChildren(&inner, n, false)
 
 		label := strings.TrimSpace(inner.String())
 		if label != "" {
@@ -217,20 +234,20 @@ func renderElementNode(b *strings.Builder, n *html.Node, inPre bool) {
 
 		return
 	default:
-		renderChildren(b, n, inPre)
+		r.renderChildren(b, n, inPre)
 	}
 }
 
-func renderChildren(b *strings.Builder, n *html.Node, inPre bool) {
+func (r *htmlRenderer) renderChildren(b *strings.Builder, n *html.Node, inPre bool) {
 	for c := n.FirstChild; c != nil; c = c.NextSibling {
-		renderHTMLNode(b, c, inPre)
+		r.renderHTMLNode(b, c, inPre)
 	}
 }
 
-func renderWrapped(b *strings.Builder, n *html.Node, openTag, closeTag string, inPre bool) {
+func (r *htmlRenderer) renderWrapped(b *strings.Builder, n *html.Node, openTag, closeTag string, inPre bool) {
 	var inner strings.Builder
 
-	renderChildren(&inner, n, inPre)
+	r.renderChildren(&inner, n, inPre)
 
 	content := inner.String()
 
@@ -251,12 +268,136 @@ func renderWrapped(b *strings.Builder, n *html.Node, openTag, closeTag string, i
 	b.WriteString(trail)
 }
 
-func renderAnchor(b *strings.Builder, n *html.Node, inPre bool) {
+func (r *htmlRenderer) renderColorSpan(b *strings.Builder, n *html.Node, inPre bool) {
+	if r.formatColor != nil && !inPre {
+		if hex := extractHTMLFontColor(n); hex != "" {
+			if openDelim, closeDelim := r.formatColor(hex); openDelim != "" {
+				r.renderColorWrapped(b, n, openDelim, closeDelim)
+
+				return
+			}
+		}
+	}
+
+	r.renderChildren(b, n, inPre)
+}
+
+func (r *htmlRenderer) renderColorWrapped(b *strings.Builder, n *html.Node, openTag, closeTag string) {
+	var inner strings.Builder
+
+	r.renderChildren(&inner, n, false)
+
+	content := inner.String()
+	if strings.TrimSpace(content) == "" {
+		b.WriteString(content)
+
+		return
+	}
+
+	lines := strings.Split(content, "\n")
+	for i, line := range lines {
+		if i > 0 {
+			b.WriteByte('\n')
+		}
+
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" {
+			b.WriteString(line)
+
+			continue
+		}
+
+		lead := line[:len(line)-len(strings.TrimLeft(line, " \t\u00a0"))]
+		trail := line[len(strings.TrimRight(line, " \t\u00a0")):]
+
+		b.WriteString(lead)
+		b.WriteString(openTag)
+		b.WriteString(trimmed)
+		b.WriteString(closeTag)
+		b.WriteString(trail)
+	}
+}
+
+func extractHTMLFontColor(n *html.Node) string {
+	if style := getAttr(n, "style"); style != "" {
+		for decl := range strings.SplitSeq(style, ";") {
+			prop, val, ok := strings.Cut(decl, ":")
+			if !ok {
+				continue
+			}
+
+			if strings.EqualFold(strings.TrimSpace(prop), "color") {
+				if hex := normalizeCSSColorToHex(val); hex != "" {
+					return hex
+				}
+			}
+		}
+	}
+
+	if n.Data == "font" {
+		if color := getAttr(n, "color"); color != "" {
+			return normalizeCSSColorToHex(color)
+		}
+	}
+
+	return ""
+}
+
+func normalizeCSSColorToHex(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+
+	if lower := strings.ToLower(s); strings.HasPrefix(lower, "rgb(") && strings.HasSuffix(lower, ")") {
+		return parseRGBFuncToHex(s[4 : len(s)-1])
+	}
+
+	s = strings.TrimPrefix(s, "#")
+	if len(s) == 3 {
+		s = string([]byte{s[0], s[0], s[1], s[1], s[2], s[2]})
+	}
+
+	if len(s) != 6 {
+		return ""
+	}
+
+	for i := range 6 {
+		ch := s[i]
+		if (ch < '0' || ch > '9') && (ch < 'a' || ch > 'f') && (ch < 'A' || ch > 'F') {
+			return ""
+		}
+	}
+
+	return strings.ToUpper(s)
+}
+
+func parseRGBFuncToHex(inner string) string {
+	parts := strings.Split(inner, ",")
+	if len(parts) != 3 {
+		return ""
+	}
+
+	var vals [3]int
+
+	for i, p := range parts {
+		v, err := strconv.Atoi(strings.TrimSpace(p))
+		if err != nil || v < 0 || v > 255 {
+			return ""
+		}
+
+		vals[i] = v
+	}
+
+	return fmt.Sprintf("%02X%02X%02X", vals[0], vals[1], vals[2])
+}
+
+func (r *htmlRenderer) renderAnchor(b *strings.Builder, n *html.Node, inPre bool) {
 	href := strings.TrimSpace(getAttr(n, "href"))
 
 	var inner strings.Builder
 
-	renderChildren(&inner, n, inPre)
+	r.renderChildren(&inner, n, inPre)
 
 	label := strings.TrimSpace(inner.String())
 

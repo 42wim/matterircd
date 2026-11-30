@@ -157,6 +157,73 @@ func FindClosestIRCColor(hexColor string) string {
 	return bestCode
 }
 
+// NormalizeHexColor converts "#RRGGBB", "RRGGBB", "#RGB", or "rgb(r, g, b)"
+// into an uppercase 6-character hex string ("RRGGBB"), or "" if invalid.
+func NormalizeHexColor(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+
+	if lower := strings.ToLower(s); strings.HasPrefix(lower, "rgb(") && strings.HasSuffix(lower, ")") {
+		return parseRGBToHex(s[4 : len(s)-1])
+	}
+
+	s = strings.TrimPrefix(s, "#")
+	if len(s) == 3 {
+		s = string([]byte{s[0], s[0], s[1], s[1], s[2], s[2]})
+	}
+
+	if len(s) != 6 {
+		return ""
+	}
+
+	for i := range 6 {
+		ch := s[i]
+		if (ch < '0' || ch > '9') && (ch < 'a' || ch > 'f') && (ch < 'A' || ch > 'F') {
+			return ""
+		}
+	}
+
+	return strings.ToUpper(s)
+}
+
+func parseRGBToHex(inner string) string {
+	parts := strings.Split(inner, ",")
+	if len(parts) != 3 {
+		return ""
+	}
+
+	var vals [3]int
+
+	for i, p := range parts {
+		n, err := strconv.Atoi(strings.TrimSpace(p))
+		if err != nil || n < 0 || n > 255 {
+			return ""
+		}
+
+		vals[i] = n
+	}
+
+	return fmt.Sprintf("%02X%02X%02X", vals[0], vals[1], vals[2])
+}
+
+// FormatIRCFontColor maps an RGB/hex color string to IRC open/close color codes:
+// "\x04RRGGBB" / "\x04" when enableHex is true, or "\x03NN" / "\x03" via
+// FindClosestIRCColor otherwise. Returns empty strings if raw is invalid.
+func FormatIRCFontColor(raw string, enableHex bool) (string, string) {
+	hex := NormalizeHexColor(raw)
+	if hex == "" {
+		return "", ""
+	}
+
+	if enableHex {
+		return "\x04" + hex, "\x04"
+	}
+
+	return "\x03" + FindClosestIRCColor(hex), "\x03"
+}
+
 // FormatAndShortenSummary formats markdown/emoji, collapses newlines, and shortens text.
 func FormatAndShortenSummary(text string, opts SummaryOpts) string {
 	if text == "" {

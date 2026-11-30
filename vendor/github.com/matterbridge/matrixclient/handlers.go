@@ -525,18 +525,24 @@ func (c *Client) handleMessage(_ context.Context, ev *event.Event) {
 		return
 	}
 
+	var formattedBody string
+	if content.Format == event.FormatHTML {
+		formattedBody = content.FormattedBody
+	}
+
 	msg := &Message{
-		RoomID:    ev.RoomID,
-		EventID:   ev.ID,
-		Sender:    ev.Sender,
-		Text:      content.Body,
-		Direct:    c.IsDirect(ev.RoomID),
-		Timestamp: ev.Timestamp,
-		MsgType:   content.MsgType,
-		URL:       content.URL,
-		FileName:  content.GetFileName(),
-		Info:      content.Info,
-		File:      content.File,
+		RoomID:        ev.RoomID,
+		EventID:       ev.ID,
+		Sender:        ev.Sender,
+		Text:          content.Body,
+		FormattedBody: formattedBody,
+		Direct:        c.IsDirect(ev.RoomID),
+		Timestamp:     ev.Timestamp,
+		MsgType:       content.MsgType,
+		URL:           content.URL,
+		FileName:      content.GetFileName(),
+		Info:          content.Info,
+		File:          content.File,
 	}
 	if content.RelatesTo != nil {
 		msg.ParentID = content.RelatesTo.EventID
@@ -565,18 +571,30 @@ func (c *Client) handleEditMessage(ev *event.Event, content *event.MessageEventC
 	}
 
 	text := content.Body
+
+	var formattedBody string
+	if content.Format == event.FormatHTML {
+		formattedBody = content.FormattedBody
+	}
+
 	if content.NewContent != nil {
 		text = content.NewContent.Body
+		if content.NewContent.Format == event.FormatHTML {
+			formattedBody = content.NewContent.FormattedBody
+		} else {
+			formattedBody = ""
+		}
 	}
 
 	c.deliverOrdered(ev.RoomID, ev.ID, ev.Timestamp, true, &Edit{
-		RoomID:    ev.RoomID,
-		EventID:   ev.ID,
-		TargetID:  targetID,
-		Sender:    ev.Sender,
-		Text:      text,
-		Direct:    c.IsDirect(ev.RoomID),
-		Timestamp: ev.Timestamp,
+		RoomID:        ev.RoomID,
+		EventID:       ev.ID,
+		TargetID:      targetID,
+		Sender:        ev.Sender,
+		Text:          text,
+		FormattedBody: formattedBody,
+		Direct:        c.IsDirect(ev.RoomID),
+		Timestamp:     ev.Timestamp,
 	})
 
 	return true

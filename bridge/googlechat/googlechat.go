@@ -222,15 +222,11 @@ func (g *GoogleChat) buildClient(
 
 func (g *GoogleChat) formatFontColor(rgbHex string) (string, string) {
 	fc := g.cfg.Current().GoogleChat.Formatter
-	if !fc.EnableFontColors || len(rgbHex) != 6 {
+	if !fc.EnableFontColors {
 		return "", ""
 	}
 
-	if fc.EnableIRCHexColors {
-		return "\x04" + strings.ToUpper(rgbHex), "\x04"
-	}
-
-	return "\x03" + utils.FindClosestIRCColor(rgbHex), "\x03"
+	return utils.FormatIRCFontColor(rgbHex, fc.EnableIRCHexColors)
 }
 
 func buildClientCredentials(rc *config.RuntimeConfig, cred bridge.Credentials) googlechatclient.Credentials {

@@ -88,6 +88,7 @@ type Client struct {
 	OnChannelNameResolved func(channelID, name string)
 	OnTokenUpdate         func(state TokenState)
 	OnAuthPrompt          func(prompt AuthPrompt)
+	FormatFontColor       func(rgbHex string) (openDelim, closeDelim string)
 
 	ForceSyncOnReconnect bool
 	CacheClearCutoff     time.Duration
