@@ -55,6 +55,7 @@ type protoAnnotation struct {
 	MentionName       string
 	MentionType       int32
 	FormatType        int32
+	FontColor         int32
 	URL               string
 	URLTitle          string
 	UploadToken       string
@@ -888,8 +889,15 @@ func decodeUserMentionMetadata(b []byte, a *protoAnnotation) {
 
 func decodeFormatMetadata(b []byte, a *protoAnnotation) {
 	_ = walkFields(b, func(num protowire.Number, typ protowire.Type, val []byte) error {
-		if num == 1 && typ == protowire.VarintType {
+		if typ != protowire.VarintType {
+			return nil
+		}
+
+		switch num {
+		case 1:
 			a.FormatType = int32(decodeVarint(val)) //nolint:gosec // enum value
+		case 2:
+			a.FontColor = int32(decodeVarint(val)) //nolint:gosec // ARGB/RGB color value
 		}
 
 		return nil

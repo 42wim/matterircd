@@ -202,6 +202,7 @@ func (g *GoogleChat) buildClient(
 
 		return uid, token
 	}
+	gc.FormatFontColor = g.formatFontColor
 
 	tokenFile := rc.GoogleChat.TokenSaveFile
 	if tokenFile != "" {
@@ -217,6 +218,19 @@ func (g *GoogleChat) buildClient(
 	}
 
 	return gc
+}
+
+func (g *GoogleChat) formatFontColor(rgbHex string) (string, string) {
+	fc := g.cfg.Current().GoogleChat.Formatter
+	if !fc.EnableFontColors || len(rgbHex) != 6 {
+		return "", ""
+	}
+
+	if fc.EnableIRCHexColors {
+		return "\x04" + strings.ToUpper(rgbHex), "\x04"
+	}
+
+	return "\x03" + utils.FindClosestIRCColor(rgbHex), "\x03"
 }
 
 func buildClientCredentials(rc *config.RuntimeConfig, cred bridge.Credentials) googlechatclient.Credentials {

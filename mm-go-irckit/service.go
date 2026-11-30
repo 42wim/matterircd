@@ -1371,19 +1371,13 @@ func dispatchHistoricalEvent(u *User, toUser *User, event *bridge.Event, searchC
 
 	textToProcess := utils.WrapMessage(text, u.maxLineLength())
 
-	var lines []string
-
-	utils.ProcessMessageText(textToProcess, opts, func(line string) {
-		if line != "" {
-			lines = append(lines, line)
-		}
-	})
+	lines := collectProcessedLines(textToProcess, opts)
 
 	suffixOnly := !u.br.BridgeConfig().PrefixContext && u.br.BridgeConfig().SuffixContext
 	showMulti := u.br.BridgeConfig().ShowContextMulti
 
 	for i, line := range lines {
-		if nick == systemUser {
+		if nick == systemUser && line != "" {
 			line = "\x1d" + line + "\x1d"
 		}
 
