@@ -90,6 +90,7 @@ func findReplyItemID(n *html.Node) string {
 
 type htmlRenderer struct {
 	formatColor func(rgbHex string) (openDelim, closeDelim string)
+	activeOpen  string
 }
 
 func (r *htmlRenderer) renderHTMLNode(b *strings.Builder, n *html.Node, inPre bool) {
@@ -251,15 +252,16 @@ func (r *htmlRenderer) renderWrapped(b *strings.Builder, n *html.Node, openTag, 
 
 	content := inner.String()
 
-	trimmed := strings.TrimSpace(content)
-	if trimmed == "" {
+	leftTrimmed := strings.TrimLeft(content, " \t\u00a0\r\n")
+	if leftTrimmed == "" {
 		b.WriteString(content)
 
 		return
 	}
 
-	lead := content[:len(content)-len(strings.TrimLeft(content, " \t\u00a0"))]
-	trail := content[len(strings.TrimRight(content, " \t\u00a0")):]
+	trimmed := strings.TrimRight(leftTrimmed, " \t\u00a0\r\n")
+	lead := content[:len(content)-len(leftTrimmed)]
+	trail := content[len(lead)+len(trimmed):]
 
 	b.WriteString(lead)
 	b.WriteString(openTag)
@@ -269,23 +271,38 @@ func (r *htmlRenderer) renderWrapped(b *strings.Builder, n *html.Node, openTag, 
 }
 
 func (r *htmlRenderer) renderColorSpan(b *strings.Builder, n *html.Node, inPre bool) {
-	if r.formatColor != nil && !inPre {
-		if hex := extractHTMLFontColor(n); hex != "" {
-			if openDelim, closeDelim := r.formatColor(hex); openDelim != "" {
-				r.renderColorWrapped(b, n, openDelim, closeDelim)
+	if r.formatColor == nil || inPre {
+		r.renderChildren(b, n, inPre)
 
-				return
-			}
-		}
+		return
 	}
 
-	r.renderChildren(b, n, inPre)
+	hex := extractHTMLFontColor(n)
+	if hex == "" {
+		r.renderChildren(b, n, false)
+
+		return
+	}
+
+	openDelim, closeDelim := r.formatColor(hex)
+	if openDelim == "" {
+		r.renderChildren(b, n, false)
+
+		return
+	}
+
+	r.renderColorWrapped(b, n, openDelim, closeDelim)
 }
 
 func (r *htmlRenderer) renderColorWrapped(b *strings.Builder, n *html.Node, openTag, closeTag string) {
+	prevOpen := r.activeOpen
+	r.activeOpen = openTag
+
 	var inner strings.Builder
 
 	r.renderChildren(&inner, n, false)
+
+	r.activeOpen = prevOpen
 
 	content := inner.String()
 	if strings.TrimSpace(content) == "" {
@@ -294,26 +311,40 @@ func (r *htmlRenderer) renderColorWrapped(b *strings.Builder, n *html.Node, open
 		return
 	}
 
-	lines := strings.Split(content, "\n")
-	for i, line := range lines {
-		if i > 0 {
+	restoreTag := closeTag
+	if prevOpen != "" {
+		restoreTag = prevOpen
+	}
+
+	first := true
+
+	for line := range strings.SplitSeq(content, "\n") {
+		if !first {
 			b.WriteByte('\n')
 		}
 
-		trimmed := strings.TrimSpace(line)
-		if trimmed == "" {
+		first = false
+
+		leftTrimmed := strings.TrimLeft(line, " \t\u00a0")
+		if leftTrimmed == "" {
 			b.WriteString(line)
 
 			continue
 		}
 
-		lead := line[:len(line)-len(strings.TrimLeft(line, " \t\u00a0"))]
-		trail := line[len(strings.TrimRight(line, " \t\u00a0")):]
+		trimmed := strings.TrimRight(leftTrimmed, " \t\u00a0")
+		lead := line[:len(line)-len(leftTrimmed)]
+		trail := line[len(lead)+len(trimmed):]
 
 		b.WriteString(lead)
 		b.WriteString(openTag)
+
+		if trimmed[0] == ',' {
+			b.WriteString("\x02\x02")
+		}
+
 		b.WriteString(trimmed)
-		b.WriteString(closeTag)
+		b.WriteString(restoreTag)
 		b.WriteString(trail)
 	}
 }
@@ -344,52 +375,144 @@ func extractHTMLFontColor(n *html.Node) string {
 }
 
 func normalizeCSSColorToHex(raw string) string {
-	s := strings.TrimSpace(raw)
+	s := trimCSSImportant(strings.TrimSpace(raw))
 	if s == "" {
 		return ""
 	}
 
-	if lower := strings.ToLower(s); strings.HasPrefix(lower, "rgb(") && strings.HasSuffix(lower, ")") {
-		return parseRGBFuncToHex(s[4 : len(s)-1])
+	if len(s) > 5 && s[len(s)-1] == ')' {
+		if strings.EqualFold(s[:4], "rgb(") {
+			return parseRGBFuncToHex(s[4:len(s)-1], false)
+		}
+
+		if len(s) > 6 && strings.EqualFold(s[:5], "rgba(") {
+			return parseRGBFuncToHex(s[5:len(s)-1], true)
+		}
 	}
 
 	s = strings.TrimPrefix(s, "#")
-	if len(s) == 3 {
-		s = string([]byte{s[0], s[0], s[1], s[1], s[2], s[2]})
-	}
 
-	if len(s) != 6 {
+	var buf [6]byte
+
+	switch len(s) {
+	case 3:
+		for i := range 3 {
+			ch, ok := upperHexByte(s[i])
+			if !ok {
+				return ""
+			}
+
+			buf[i*2] = ch
+			buf[i*2+1] = ch
+		}
+	case 6:
+		changed := false
+
+		for i := range 6 {
+			ch, ok := upperHexByte(s[i])
+			if !ok {
+				return ""
+			}
+
+			if ch != s[i] {
+				changed = true
+			}
+
+			buf[i] = ch
+		}
+
+		if !changed {
+			return s
+		}
+	default:
 		return ""
 	}
 
-	for i := range 6 {
-		ch := s[i]
-		if (ch < '0' || ch > '9') && (ch < 'a' || ch > 'f') && (ch < 'A' || ch > 'F') {
-			return ""
-		}
-	}
-
-	return strings.ToUpper(s)
+	return string(buf[:])
 }
 
-func parseRGBFuncToHex(inner string) string {
-	parts := strings.Split(inner, ",")
-	if len(parts) != 3 {
+func trimCSSImportant(s string) string {
+	const suffix = "!important"
+
+	if len(s) >= len(suffix) && strings.EqualFold(s[len(s)-len(suffix):], suffix) {
+		return strings.TrimSpace(s[:len(s)-len(suffix)])
+	}
+
+	return s
+}
+
+func upperHexByte(ch byte) (byte, bool) {
+	switch {
+	case ch >= '0' && ch <= '9', ch >= 'A' && ch <= 'F':
+		return ch, true
+	case ch >= 'a' && ch <= 'f':
+		return ch - ('a' - 'A'), true
+	default:
+		return 0, false
+	}
+}
+
+func parseRGBChannel(s string) (int, bool) {
+	v, err := strconv.Atoi(strings.TrimSpace(s))
+	if err != nil || v < 0 || v > 255 {
+		return 0, false
+	}
+
+	return v, true
+}
+
+func parseRGBFuncToHex(inner string, hasAlpha bool) string {
+	const hexDigits = "0123456789ABCDEF"
+
+	rStr, rest, ok := strings.Cut(inner, ",")
+	if !ok {
 		return ""
 	}
 
-	var vals [3]int
+	gStr, rest, ok := strings.Cut(rest, ",")
+	if !ok {
+		return ""
+	}
 
-	for i, p := range parts {
-		v, err := strconv.Atoi(strings.TrimSpace(p))
-		if err != nil || v < 0 || v > 255 {
+	bStr := rest
+	if hasAlpha {
+		var aStr string
+
+		bStr, aStr, ok = strings.Cut(rest, ",")
+		if !ok {
 			return ""
 		}
 
-		vals[i] = v
+		alpha, err := strconv.ParseFloat(strings.TrimSpace(aStr), 64)
+		if err != nil || !(alpha > 0) {
+			return ""
+		}
+	} else if strings.ContainsRune(rest, ',') {
+		return ""
 	}
 
-	return fmt.Sprintf("%02X%02X%02X", vals[0], vals[1], vals[2])
+	r, ok := parseRGBChannel(rStr)
+	if !ok {
+		return ""
+	}
+
+	g, ok := parseRGBChannel(gStr)
+	if !ok {
+		return ""
+	}
+
+	b, ok := parseRGBChannel(bStr)
+	if !ok {
+		return ""
+	}
+
+	buf := [6]byte{
+		hexDigits[r>>4], hexDigits[r&0x0F],
+		hexDigits[g>>4], hexDigits[g&0x0F],
+		hexDigits[b>>4], hexDigits[b&0x0F],
+	}
+
+	return string(buf[:])
 }
 
 func (r *htmlRenderer) renderAnchor(b *strings.Builder, n *html.Node, inPre bool) {

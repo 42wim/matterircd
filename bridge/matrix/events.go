@@ -135,11 +135,12 @@ func (m *Matrix) handleEdit(e *matrixclient.Edit, peer id.UserID) {
 	}
 
 	mxCfg := m.cfg.Matrix()
-	text := applyMatrixFontColors(e.Text, e.FormattedBody, mxCfg.Formatter)
 
 	if ghost.Me && mxCfg.DisableShowOwnModified {
 		return
 	}
+
+	text := applyMatrixFontColors(e.Text, e.FormattedBody, mxCfg.Formatter)
 
 	if !mxCfg.HideReplies && parentID != "" {
 		message, err := m.addParentMsg(m.ctx, e.RoomID, parentID, text, mxCfg.ShortenRepliesTo, "@")

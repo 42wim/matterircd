@@ -573,17 +573,15 @@ func (c *Client) handleEditMessage(ev *event.Event, content *event.MessageEventC
 	text := content.Body
 
 	var formattedBody string
-	if content.Format == event.FormatHTML {
-		formattedBody = content.FormattedBody
-	}
 
 	if content.NewContent != nil {
 		text = content.NewContent.Body
+
 		if content.NewContent.Format == event.FormatHTML {
 			formattedBody = content.NewContent.FormattedBody
-		} else {
-			formattedBody = ""
 		}
+	} else if content.Format == event.FormatHTML {
+		formattedBody = content.FormattedBody
 	}
 
 	c.deliverOrdered(ev.RoomID, ev.ID, ev.Timestamp, true, &Edit{
