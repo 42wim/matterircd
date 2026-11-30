@@ -8,10 +8,12 @@ CGO_ENABLED ?= 1
 endif
 endif
 
+MATTERIRCD_PROFILING_URL ?= http://localhost:6060/debug/pprof
+
 # Direct bypassing caches to ensure we don't get stale or out-of-date versions
 export GOPROXY=direct
 
-.PHONY: build build-noai docker release updatedeps
+.PHONY: build build-noai docker lint profiling release updatedeps
 
 build:
 	CGO_ENABLED=$(or $(CGO_ENABLED),0) go build -tags goolm -ldflags="-X main.githash=$(GITHASH)"
@@ -32,6 +34,21 @@ lint:
 	golangci-lint run vendor/github.com/matterbridge/rocketchatclient/
 	golangci-lint run vendor/github.com/matterbridge/slackclient/
 	golangci-lint run vendor/github.com/matterbridge/googlechatclient/
+
+profiling: TMP_HEAP_FILE := $(shell mktemp /tmp/matterircd-heap.XXXXXX.pb.gz)
+profiling:
+	@ps -o user,pid,pcpu,%mem,vsize,rss,stat,bsdtime,cmd,lstart -C matterircd
+	@echo
+
+	@echo -n "goroutines: "
+	@curl -fs "$(MATTERIRCD_PROFILING_URL)/goroutine?debug=2"  | grep -c '^goroutine'
+	@echo
+
+	@curl -fs "$(MATTERIRCD_PROFILING_URL)/heap" > "$(TMP_HEAP_FILE)"
+	@go tool pprof -alloc_space -top -cum -unit mb "$(TMP_HEAP_FILE)" | grep -v '^[[:space:]]*0[[:space:]]*' | head -n 24
+	@echo
+	@go tool pprof -inuse_space -top -cum -unit kb "$(TMP_HEAP_FILE)" | grep -v '^[[:space:]]*0[[:space:]]*' | grep -Ev '(^(File: |Build ID: |Time: )|(%[[:space:]]+5[0-4][0-9](\.[0-9][0-9])?kB ))' | head -n 24
+	@rm -f "$(TMP_HEAP_FILE)"
 
 release:
 	goreleaser release --skip publish
