@@ -16,6 +16,7 @@ import (
 
 	"github.com/42wim/matterircd/bridge"
 	"github.com/42wim/matterircd/config"
+	"github.com/42wim/matterircd/utils"
 	"github.com/sirupsen/logrus"
 	"github.com/sorcix/irc"
 	"github.com/spf13/pflag"
@@ -1022,6 +1023,8 @@ func TestClassifyReplayMention(t *testing.T) {
 		{name: "unicode prefix before at not matched", text: "café@" + testBridgeUser + " and café@all", nick: testBridgeUser},
 		{name: "matrix mxid and continuations not matched", text: "hi @" + testBridgeUser + ":other.example @" + testBridgeUser + "[other.example] @" + testBridgeUser + "/dev @" + testBridgeUser + "=work", nick: testBridgeUser},
 		{name: "reply context quotation ignored", text: "OK (re @" + testBridgeUser + ": heads up @here)", nick: testBridgeUser},
+		{name: "action reply context quotation ignored", text: "\x01ACTION nods (re @" + testBridgeUser + ": original)\x01", nick: testBridgeUser},
+		{name: "attachment reply context quotation ignored", text: "OK (re @" + testBridgeUser + ": original)" + utils.AttachmentMarkerEnd, nick: testBridgeUser},
 		{name: "mention before reply context still matched", text: "thanks @" + testBridgeUser + " (re @bob: original)", nick: testBridgeUser, direct: true},
 		{name: "hyphenated broadcast not matched", text: "hey @all-hands and @all.team", nick: testBridgeUser},
 		{name: "sentence punctuation matched", text: "@" + testBridgeUser + " - please check", nick: testBridgeUser, direct: true},

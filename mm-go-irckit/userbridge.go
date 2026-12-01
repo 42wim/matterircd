@@ -2279,8 +2279,11 @@ func isMentionBoundaryEnd(text string, end int) bool {
 }
 
 func stripReplyContext(text string) string {
-	if idx := strings.LastIndex(text, " (re @"); idx >= 0 && strings.HasSuffix(text, ")") {
-		return text[:idx]
+	trimmed := strings.TrimSuffix(text, "\x01")
+	trimmed = strings.TrimSuffix(trimmed, utils.AttachmentMarkerEnd)
+
+	if idx := strings.LastIndex(trimmed, " (re @"); idx >= 0 && strings.HasSuffix(trimmed, ")") {
+		return trimmed[:idx]
 	}
 
 	return text
