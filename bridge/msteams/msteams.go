@@ -970,8 +970,25 @@ func (m *MSTeams) GetChannelName(_ context.Context, channelID string) string {
 	return "#" + m.ircChannelName(channelID)
 }
 
-func (m *MSTeams) GetChannelID(_ context.Context, name, _ string) string {
-	return m.conversationIDByName(name)
+func (m *MSTeams) GetChannelID(ctx context.Context, name, _ string) string {
+	if id := m.conversationIDByName(name); id != "" {
+		return id
+	}
+
+	if strings.HasPrefix(name, "#") {
+		return ""
+	}
+
+	clean := strings.TrimSpace(name)
+	if id := m.GetDMChannelID(ctx, clean); id != "" {
+		return id
+	}
+
+	if mri := m.mriForNick(clean); mri != "" {
+		return m.GetDMChannelID(ctx, mri)
+	}
+
+	return ""
 }
 
 func (m *MSTeams) GetLastViewedAt(_ context.Context, channelID string) int64 {
