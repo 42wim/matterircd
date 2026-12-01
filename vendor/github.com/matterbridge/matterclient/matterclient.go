@@ -1213,6 +1213,15 @@ func (m *Client) wsSendSnapshot() (*model.WebSocketClient, chan struct{}, bool) 
 	return m.WsClient, m.wsSendSem, true
 }
 
+func (m *Client) wsSendSnapshotFor(target *model.WebSocketClient) (chan struct{}, bool) {
+	ws, sem, connected := m.wsSendSnapshot()
+	if !connected || ws == nil || ws != target {
+		return nil, false
+	}
+
+	return sem, true
+}
+
 func (m *Client) currentLoginContext() context.Context {
 	if lc := m.loginCtx.Load(); lc != nil {
 		return *lc
@@ -1475,7 +1484,7 @@ func (m *Client) resyncStatuses(ctx context.Context, ws *model.WebSocketClient) 
 
 	m.Users.mu.RUnlock()
 
-	err := m.wsGetStatusesByIds(ctx, userIDs)
+	err := m.wsGetStatusesByIds(ctx, ws, userIDs)
 	if err != nil {
 		if ctx.Err() == nil && m.isCurrentWs(ws) {
 			loginCtx := m.currentLoginContext()
@@ -2025,8 +2034,8 @@ func (m *Client) reauthSession(ctx context.Context) error {
 
 			m.lastReauth = time.Now()
 			m.logger.Info("HTTP session re-login successful")
-			//nolint:contextcheck // reconnect uses the long-lived session context
-			m.alignWsSessionToken()
+			//nolint:contextcheck // reconnect uses the long-lived login context
+			m.alignWsSessionToken(m.Client.AuthToken)
 
 			return nil
 		}
@@ -2062,9 +2071,8 @@ func (m *Client) reauthSession(ctx context.Context) error {
 // alignWsSessionToken reconnects the WebSocket in-place when HTTP re-login
 // issued a different session token so server-side UpdateWebConnUserActivity
 // continues to match the active WebConn.
-func (m *Client) alignWsSessionToken() {
-	ws, connected := m.wsSnapshot()
-	if !connected || ws == nil || m.Client == nil || ws.AuthToken == m.Client.AuthToken {
+func (m *Client) alignWsSessionToken(expectedToken string) {
+	if expectedToken == "" {
 		return
 	}
 
@@ -2073,7 +2081,25 @@ func (m *Client) alignWsSessionToken() {
 		return
 	}
 
-	go m.recoverWs(loginCtx, ws)
+	go m.reconnectWsIfTokenStale(loginCtx, expectedToken)
+}
+
+func (m *Client) reconnectWsIfTokenStale(ctx context.Context, expectedToken string) {
+	if ctx.Err() != nil {
+		return
+	}
+
+	// Wait for any in-flight reconnectWs to finish installing its socket so a
+	// concurrent dial that started with the old token is still caught and rotated.
+	m.wsReconnectMu.Lock()
+	ws, connected := m.wsSnapshot()
+	m.wsReconnectMu.Unlock()
+
+	if !connected || ws == nil || ws.AuthToken == expectedToken {
+		return
+	}
+
+	m.recoverWs(ctx, ws)
 }
 
 func (m *Client) handleUnauthorized(ctx context.Context, name string, current int) bool {
@@ -2379,7 +2405,7 @@ func (m *Client) syncActiveContextStatuses(ctx context.Context) {
 		userIDs = append(userIDs, id)
 	}
 
-	_ = m.wsGetStatusesByIds(ctx, userIDs)
+	_ = m.wsGetStatusesByIds(ctx, nil, userIDs)
 }
 
 func (m *Client) UpdateTeamUsersCache(teamID string, user *model.User) {

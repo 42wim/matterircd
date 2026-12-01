@@ -1398,15 +1398,27 @@ func (m *Client) WsGetStatuses() {
 
 // WsGetStatusesByIds requests statuses for specific user IDs in batches over the WebSocket.
 func (m *Client) WsGetStatusesByIds(userIDs []string) {
-	_ = m.wsGetStatusesByIds(m.sessionContext(), userIDs)
+	_ = m.wsGetStatusesByIds(m.sessionContext(), nil, userIDs)
 }
 
-func (m *Client) wsGetStatusesByIds(ctx context.Context, userIDs []string) error {
+func (m *Client) wsGetStatusesByIds(ctx context.Context, target *model.WebSocketClient, userIDs []string) error {
 	if len(userIDs) == 0 {
 		return nil
 	}
 
-	ws, sem, connected := m.wsSendSnapshot()
+	var (
+		ws        *model.WebSocketClient
+		sem       chan struct{}
+		connected bool
+	)
+
+	if target != nil {
+		ws = target
+		sem, connected = m.wsSendSnapshotFor(target)
+	} else {
+		ws, sem, connected = m.wsSendSnapshot()
+	}
+
 	if ws == nil || !connected {
 		return errors.New("websocket not connected")
 	}
@@ -1418,6 +1430,10 @@ func (m *Client) wsGetStatusesByIds(ctx context.Context, userIDs []string) error
 	const batchSize = 250
 
 	for i := 0; i < len(userIDs); i += batchSize {
+		if target != nil && !m.isCurrentWs(target) {
+			return errors.New("websocket superseded")
+		}
+
 		end := min(i+batchSize, len(userIDs))
 		batch := userIDs[i:end]
 
