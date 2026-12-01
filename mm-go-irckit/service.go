@@ -101,25 +101,15 @@ func loginMatrix(u *User, toUser *User, args []string) {
 
 	u.finishLogin(toUser, serviceMatrix)
 
-	if e, ok := u.currentBridge().(interface{ EncryptionEnabled() bool }); ok && e.EncryptionEnabled() { //nolint:nestif
+	ready, ok := waitMatrixInitialSync(u, toUser)
+	if !ok {
+		return
+	}
+
+	if e, ok := u.currentBridge().(interface{ EncryptionEnabled() bool }); ok && e.EncryptionEnabled() {
 		u.respondService(toUser, "end-to-end encryption (e2ee) is enabled", serviceMatrix)
 
 		state := "this session is unverified"
-
-		ready := true
-
-		if w, ok := u.currentBridge().(interface {
-			WaitReady(ctx context.Context) bool
-		}); ok {
-			waitCtx, cancel := context.WithTimeout(u.ctx, matrixReadyTimeout)
-			ready = w.WaitReady(waitCtx)
-
-			cancel()
-
-			if !ready && u.ctx.Err() != nil {
-				return
-			}
-		}
 
 		if !ready {
 			state = "could not determine if this session is verified yet"
@@ -146,6 +136,44 @@ func loginMatrix(u *User, toUser *User, args []string) {
 	} else if u.cfg.Matrix().EncryptionDir != "" {
 		u.respondService(toUser, "WARNING: EncryptionDir is set but end-to-end encryption NOT ENABLED - make sure built with CGO_ENABLED=1 and -tags=goolm (and EncryptionPickleKey is set)", serviceMatrix)
 	}
+}
+
+func waitMatrixInitialSync(u *User, toUser *User) (bool, bool) {
+	br := u.currentBridge()
+
+	w, ok := br.(interface {
+		WaitReady(ctx context.Context) bool
+	})
+	if !ok {
+		return true, true
+	}
+
+	ellipsis := quoteASCIIEllipsis
+	if br.FormatterConfig().Unicode {
+		ellipsis = "…"
+	}
+
+	syncStart := time.Now()
+
+	u.respondService(toUser, fmt.Sprintf("starting initial Matrix sync%s (this could be a while)%s", ellipsis, ellipsis), serviceMatrix)
+
+	waitCtx, cancel := context.WithTimeout(u.ctx, matrixReadyTimeout)
+	ready := w.WaitReady(waitCtx)
+
+	cancel()
+
+	if !ready && u.ctx.Err() != nil {
+		return false, false
+	}
+
+	status := "completed"
+	if !ready {
+		status = "timed out"
+	}
+
+	u.respondService(toUser, fmt.Sprintf("initial Matrix sync %s (took %.2fs).", status, time.Since(syncStart).Seconds()), serviceMatrix)
+
+	return ready, true
 }
 
 const (
