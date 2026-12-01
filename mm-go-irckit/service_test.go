@@ -1,6 +1,7 @@
 package irckit
 
 import (
+	"context"
 	"fmt"
 	"testing"
 
@@ -246,4 +247,53 @@ func TestSanitizeUserNickSystemSender(t *testing.T) {
 
 	// Real remote user named "system" is disambiguated to "system_".
 	assert.Equal(t, "system_", u.sanitizeUserNick(&bridge.UserInfo{Nick: systemUser, User: "U12345"}))
+}
+
+type matrixWaitReadyTestBridge struct {
+	*replayTestBridge
+
+	ready bool
+}
+
+func (b *matrixWaitReadyTestBridge) WaitReady(_ context.Context) bool {
+	return b.ready
+}
+
+func TestWaitMatrixInitialSync(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		ready  bool
+		status string
+	}{
+		{name: "ready", ready: true, status: "completed"},
+		{name: "timed out", ready: false, status: "timed out"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			base := &replayTestBridge{protocol: serviceMatrix}
+			u, rc := newRecordingTestUserBridge(t, "", base)
+			br := &matrixWaitReadyTestBridge{replayTestBridge: base, ready: tc.ready}
+			u.br = br
+
+			ready, ok := waitMatrixInitialSync(u, u, br)
+			assert.Equal(t, tc.ready, ready)
+			assert.True(t, ok)
+
+			out := rc.take()
+			assert.Contains(t, out, "starting initial Matrix sync... (this could be a while)...")
+			assert.Regexp(t, `initial Matrix sync `+tc.status+` \(took \d+\.\d{2}s\)\.`, out)
+		})
+	}
+
+	t.Run("canceled", func(t *testing.T) {
+		base := &replayTestBridge{protocol: serviceMatrix}
+		u, rc := newRecordingTestUserBridge(t, "", base)
+		br := &matrixWaitReadyTestBridge{replayTestBridge: base, ready: false}
+		u.br = br
+		u.cancel()
+
+		ready, ok := waitMatrixInitialSync(u, u, br)
+		assert.False(t, ready)
+		assert.False(t, ok)
+		assert.NotContains(t, rc.take(), "initial Matrix sync timed out")
+	})
 }

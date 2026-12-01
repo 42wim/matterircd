@@ -84,7 +84,14 @@ func loginMatrix(u *User, toUser *User, args []string) {
 		u.respondService(toUser, "login or logout in progress. Please wait", serviceMatrix)
 		return
 	}
-	defer u.inprogress.Store(false)
+
+	handedOff := false
+
+	defer func() {
+		if !handedOff {
+			u.inprogress.Store(false)
+		}
+	}()
 
 	if br := u.currentBridge(); br != nil && br.Connected() {
 		u.respondService(toUser, "already logged in to matrix. Please log out first", serviceMatrix)
@@ -101,29 +108,34 @@ func loginMatrix(u *User, toUser *User, args []string) {
 
 	u.finishLogin(toUser, serviceMatrix)
 
-	if e, ok := u.currentBridge().(interface{ EncryptionEnabled() bool }); ok && e.EncryptionEnabled() { //nolint:nestif
+	br := u.currentBridge()
+	handedOff = true
+
+	go func() {
+		defer u.inprogress.Store(false)
+
+		finishMatrixPostLogin(u, toUser, br)
+	}()
+}
+
+func finishMatrixPostLogin(u *User, toUser *User, br bridge.Bridger) {
+	if br == nil || u.currentBridge() != br || u.ctx.Err() != nil {
+		return
+	}
+
+	ready, ok := waitMatrixInitialSync(u, toUser, br)
+	if !ok || u.currentBridge() != br {
+		return
+	}
+
+	if e, ok := br.(interface{ EncryptionEnabled() bool }); ok && e.EncryptionEnabled() {
 		u.respondService(toUser, "end-to-end encryption (e2ee) is enabled", serviceMatrix)
 
 		state := "this session is unverified"
 
-		ready := true
-
-		if w, ok := u.currentBridge().(interface {
-			WaitReady(ctx context.Context) bool
-		}); ok {
-			waitCtx, cancel := context.WithTimeout(u.ctx, matrixReadyTimeout)
-			ready = w.WaitReady(waitCtx)
-
-			cancel()
-
-			if !ready && u.ctx.Err() != nil {
-				return
-			}
-		}
-
 		if !ready {
 			state = "could not determine if this session is verified yet"
-		} else if v, ok := u.currentBridge().(interface{ DeviceVerified() (bool, error) }); ok {
+		} else if v, ok := br.(interface{ DeviceVerified() (bool, error) }); ok {
 			verified, err := v.DeviceVerified()
 
 			switch {
@@ -138,7 +150,7 @@ func loginMatrix(u *User, toUser *User, args []string) {
 			}
 		}
 
-		if d, ok := u.currentBridge().(interface{ DeviceInfo() (string, string) }); ok && state != "" {
+		if d, ok := br.(interface{ DeviceInfo() (string, string) }); ok && state != "" {
 			deviceID, fingerprint := d.DeviceInfo()
 			u.respondService(toUser, state+", to verify it compare in your other client: device ID "+deviceID+", session key "+fingerprint, serviceMatrix)
 			u.respondService(toUser, "or use VERIFY START to verify interactively", serviceMatrix)
@@ -146,6 +158,42 @@ func loginMatrix(u *User, toUser *User, args []string) {
 	} else if u.cfg.Matrix().EncryptionDir != "" {
 		u.respondService(toUser, "WARNING: EncryptionDir is set but end-to-end encryption NOT ENABLED - make sure built with CGO_ENABLED=1 and -tags=goolm (and EncryptionPickleKey is set)", serviceMatrix)
 	}
+}
+
+func waitMatrixInitialSync(u *User, toUser *User, br bridge.Bridger) (bool, bool) {
+	w, ok := br.(interface {
+		WaitReady(ctx context.Context) bool
+	})
+	if !ok {
+		return true, true
+	}
+
+	ellipsis := quoteASCIIEllipsis
+	if br.FormatterConfig().Unicode {
+		ellipsis = "…"
+	}
+
+	syncStart := time.Now()
+
+	u.respondService(toUser, fmt.Sprintf("starting initial Matrix sync%s (this could be a while)%s", ellipsis, ellipsis), serviceMatrix)
+
+	waitCtx, cancel := context.WithTimeout(u.ctx, matrixReadyTimeout)
+	ready := w.WaitReady(waitCtx)
+
+	cancel()
+
+	if !ready && u.ctx.Err() != nil {
+		return false, false
+	}
+
+	status := "completed"
+	if !ready {
+		status = "timed out"
+	}
+
+	u.respondService(toUser, fmt.Sprintf("initial Matrix sync %s (took %.2fs).", status, time.Since(syncStart).Seconds()), serviceMatrix)
+
+	return ready, true
 }
 
 const (
