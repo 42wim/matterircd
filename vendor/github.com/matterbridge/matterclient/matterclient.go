@@ -2428,6 +2428,12 @@ func (m *Client) WsPing(ctx context.Context) error {
 
 // WsSendTyping broadcasts a user_typing event to Mattermost with a 4-second debounce per channel.
 func (m *Client) WsSendTyping(channelID, parentID string) error {
+	return m.WsSendTypingContext(m.sessionContext(), channelID, parentID)
+}
+
+// WsSendTypingContext broadcasts a user_typing event to Mattermost with a
+// 4-second debounce per channel, bounding the WebSocket send by ctx.
+func (m *Client) WsSendTypingContext(ctx context.Context, channelID, parentID string) error {
 	ws, sem, connected := m.wsSendSnapshot()
 	if ws == nil || !connected {
 		return errors.New("websocket not connected")
@@ -2459,7 +2465,7 @@ func (m *Client) WsSendTyping(channelID, parentID string) error {
 		m.logger.Tracef("WsSendTyping: sending user_typing for channel %s", channelID)
 	}
 
-	sendCtx, cancel := m.wsSendContext()
+	sendCtx, cancel := context.WithTimeout(ctx, wsSendTimeout)
 	defer cancel()
 
 	return wsSend(sendCtx, sem, func() { ws.UserTyping(channelID, parentID) })

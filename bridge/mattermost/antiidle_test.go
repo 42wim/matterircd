@@ -195,8 +195,7 @@ func TestRefreshActivityAndConcurrentWsSends(t *testing.T) {
 
 func TestRefreshActivityRespectsContextCancel(t *testing.T) {
 	blockCh := make(chan struct{})
-
-	t.Cleanup(func() { close(blockCh) })
+	defer close(blockCh)
 
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodGet && r.URL.Path == testUsersMePath {

@@ -409,7 +409,7 @@ func (m *Mattermost) SendTyping(ctx context.Context, channelName string) {
 
 		logger.Tracef("Sending +typing: %s (%s, parent: %s)", channelName, post.ChannelId, parentID)
 
-		_ = m.mc.WsSendTyping(post.ChannelId, parentID)
+		_ = m.mc.WsSendTypingContext(ctx, post.ChannelId, parentID)
 
 		return
 	}
@@ -444,7 +444,7 @@ func (m *Mattermost) SendTyping(ctx context.Context, channelName string) {
 
 	logger.Tracef("Sending +typing: %s (%s)", channelName, channelID)
 
-	_ = m.mc.WsSendTyping(channelID, "")
+	_ = m.mc.WsSendTypingContext(ctx, channelID, "")
 }
 
 //nolint:funlen
