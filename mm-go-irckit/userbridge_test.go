@@ -995,3 +995,112 @@ func TestFinishLoginNotice(t *testing.T) {
 	assert.True(t, u.loginReady.Load())
 	assert.Regexp(t, `login OK \(took [34]\.\d{2}s\)`, rc.take())
 }
+
+func TestFormatSyncSummary(t *testing.T) {
+	t.Parallel()
+
+	t.Run("all empty without skipped", func(t *testing.T) {
+		t.Parallel()
+
+		stats := &syncStats{totalChannels: 2, totalDMs: 1}
+		stats.addSynced(false, 0)
+		stats.addSynced(false, 0)
+		stats.addSynced(true, 0)
+
+		assert.Equal(t,
+			"channel synchronization completed: 3 total (2 channels, 1 DMs/GMs), 3 synced (2 channels, 1 DMs/GMs; 3 empty), 0 msgs replayed (took 0.43s)",
+			formatSyncSummary(stats, 430*time.Millisecond),
+		)
+	})
+
+	t.Run("mixed messages empty and skipped", func(t *testing.T) {
+		t.Parallel()
+
+		stats := &syncStats{totalChannels: 121, totalDMs: 362}
+		for range 10 {
+			stats.addSynced(false, 12)
+		}
+
+		for range 52 {
+			stats.addSynced(false, 0)
+		}
+
+		for range 2 {
+			stats.addSynced(true, 11)
+		}
+
+		for range 3 {
+			stats.addSynced(true, 0)
+		}
+
+		stats.skippedLazy.Store(59)
+		stats.skippedDormant.Store(357)
+
+		assert.Equal(t,
+			"channel synchronization completed: 483 total (121 channels, 362 DMs/GMs), 67 synced (62 channels, 5 DMs/GMs; 55 empty), 142 msgs replayed, skipped: 59 lazy-join, 357 dormant DMs/GMs (took 24.33s)",
+			formatSyncSummary(stats, 24330*time.Millisecond),
+		)
+	})
+
+	t.Run("none synced", func(t *testing.T) {
+		t.Parallel()
+
+		stats := &syncStats{totalChannels: 2, totalDMs: 3}
+		stats.skippedLazy.Store(2)
+		stats.skippedDormant.Store(3)
+
+		assert.Equal(t,
+			"channel synchronization completed: 5 total (2 channels, 3 DMs/GMs), 0 synced, 0 msgs replayed, skipped: 2 lazy-join, 3 dormant DMs/GMs (took 0.10s)",
+			formatSyncSummary(stats, 100*time.Millisecond),
+		)
+	})
+}
+
+func TestReplaySyncHistoryCount(t *testing.T) {
+	const msgsChanID = "ch-msgs"
+
+	eventsByChannel := map[string][]*bridge.Event{
+		"ch-empty": {},
+		msgsChanID: {
+			{
+				Data: &bridge.ChannelMessageEvent{
+					Text:      "first message\nwith second line",
+					ChannelID: msgsChanID,
+					MessageID: "m1",
+					CreateAt:  1700000000000,
+					Sender:    &bridge.UserInfo{Nick: "alice", User: "u1"},
+				},
+			},
+			{
+				Data: &bridge.ChannelMessageEvent{
+					Text:      "",
+					ChannelID: msgsChanID,
+					MessageID: "m2",
+					CreateAt:  1700000001000,
+					Sender:    &bridge.UserInfo{Nick: "bob", User: "u2"},
+					Files:     []*bridge.File{{Name: "photo.png", Size: 1234}},
+				},
+			},
+		},
+	}
+
+	br := &replayTestBridge{
+		getReplayEvents: func(_ context.Context, channelID string, _ int64) []*bridge.Event {
+			return eventsByChannel[channelID]
+		},
+	}
+
+	u, _ := newRecordingTestUserBridge(t, "", br)
+
+	count, ok := u.replaySyncHistory(&bridge.ChannelInfo{ID: "ch-empty", Name: "empty"}, 1699999999000, "stored", false)
+	assert.True(t, ok)
+	assert.Equal(t, 0, count)
+
+	count, ok = u.replaySyncHistory(&bridge.ChannelInfo{ID: msgsChanID, Name: "general"}, 1699999999000, "stored", false)
+	assert.True(t, ok)
+	assert.Equal(t, 2, count)
+
+	count, ok = u.replaySyncHistory(&bridge.ChannelInfo{ID: "ch-fail", Name: "broken"}, 1699999999000, "stored", false)
+	assert.False(t, ok)
+	assert.Equal(t, 0, count)
+}

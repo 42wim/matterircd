@@ -1780,8 +1780,7 @@ func (u *User) addUsersToChannels() {
 	for _, brchannel := range u.br.GetChannels() {
 		lastPost := time.UnixMilli(brchannel.LastPostAt)
 
-		// In Mattermost, both 1-on-1 DMs and Group DMs have no TeamID
-		isAnyDM := brchannel.DM || (u.br.Protocol() == serviceMattermost && brchannel.TeamID == "")
+		isAnyDM := u.isAnyDMChannel(brchannel)
 		if isAnyDM {
 			stats.totalDMs++
 		} else {
@@ -2197,19 +2196,39 @@ func (u *User) getChannelSince(ctx context.Context, brchannel *bridge.ChannelInf
 	return bestSince, source, inDB
 }
 
-type syncStats struct {
-	totalChannels  int
-	totalDMs       int
-	replayed       atomic.Int64
-	skippedLazy    atomic.Int64
-	skippedExclude atomic.Int64
-	skippedDormant atomic.Int64
-	skippedReplay  atomic.Int64
+func (u *User) isAnyDMChannel(brchannel *bridge.ChannelInfo) bool {
+	// In Mattermost, both 1-on-1 DMs and Group DMs have no TeamID
+	return brchannel.DM || (u.br.Protocol() == serviceMattermost && brchannel.TeamID == "")
 }
 
-func (s *syncStats) addReplayed() {
-	if s != nil {
-		s.replayed.Add(1)
+type syncStats struct {
+	totalChannels    int
+	totalDMs         int
+	syncedChannels   atomic.Int64
+	syncedDMs        atomic.Int64
+	syncedEmpty      atomic.Int64
+	replayedMessages atomic.Int64
+	skippedLazy      atomic.Int64
+	skippedExclude   atomic.Int64
+	skippedDormant   atomic.Int64
+	skippedReplay    atomic.Int64
+}
+
+func (s *syncStats) addSynced(isDM bool, msgCount int) {
+	if s == nil {
+		return
+	}
+
+	if isDM {
+		s.syncedDMs.Add(1)
+	} else {
+		s.syncedChannels.Add(1)
+	}
+
+	if msgCount == 0 {
+		s.syncedEmpty.Add(1)
+	} else {
+		s.replayedMessages.Add(int64(msgCount))
 	}
 }
 
@@ -2239,7 +2258,11 @@ func (s *syncStats) addSkippedReplay() {
 
 func formatSyncSummary(stats *syncStats, duration time.Duration) string {
 	total := stats.totalChannels + stats.totalDMs
-	replayed := stats.replayed.Load()
+	syncedChannels := stats.syncedChannels.Load()
+	syncedDMs := stats.syncedDMs.Load()
+	synced := syncedChannels + syncedDMs
+	syncedEmpty := stats.syncedEmpty.Load()
+	replayedMsgs := stats.replayedMessages.Load()
 
 	var skipped []string
 
@@ -2259,8 +2282,14 @@ func formatSyncSummary(stats *syncStats, duration time.Duration) string {
 		skipped = append(skipped, fmt.Sprintf("%d replay-excluded", n))
 	}
 
-	msg := fmt.Sprintf("channel synchronization completed: %d total (%d channels, %d DMs/GMs), %d replayed",
-		total, stats.totalChannels, stats.totalDMs, replayed)
+	syncedPart := "0 synced"
+	if synced > 0 {
+		syncedPart = fmt.Sprintf("%d synced (%d channels, %d DMs/GMs; %d empty)",
+			synced, syncedChannels, syncedDMs, syncedEmpty)
+	}
+
+	msg := fmt.Sprintf("channel synchronization completed: %d total (%d channels, %d DMs/GMs), %s, %d msgs replayed",
+		total, stats.totalChannels, stats.totalDMs, syncedPart, replayedMsgs)
 
 	if len(skipped) > 0 {
 		msg += ", skipped: " + strings.Join(skipped, ", ")
@@ -2476,17 +2505,19 @@ func (u *User) addUserToChannelWorkerWithMode(channels <-chan *bridge.ChannelInf
 				continue
 			}
 
-			switch {
-			case u.isReplayExcluded(brchannel, channelName):
+			if u.isReplayExcluded(brchannel, channelName) {
 				logger.Debugf("Skipping history replay for excluded channel %s (%s)", channelName, brchannel.ID)
 				stats.addSkippedReplay()
-			case !u.replaySyncHistory(brchannel, since, sinceStr, isReconnect):
-				logger.Warnf("Replay of %s failed, keeping its saved position for the next startup", channelName)
-				u.clearPendingReplay(brchannel.ID)
+			} else {
+				replayedMsgs, ok := u.replaySyncHistory(brchannel, since, sinceStr, isReconnect)
+				if !ok {
+					logger.Warnf("Replay of %s failed, keeping its saved position for the next startup", channelName)
+					u.clearPendingReplay(brchannel.ID)
 
-				continue
-			default:
-				stats.addReplayed()
+					continue
+				}
+
+				stats.addSynced(u.isAnyDMChannel(brchannel), replayedMsgs)
 			}
 
 			u.clearPendingReplay(brchannel.ID)
@@ -2535,22 +2566,25 @@ func collectProcessedLines(text string, opts utils.ProcessMessageOpts) []string 
 }
 
 func (u *User) replayHistory(brchannel *bridge.ChannelInfo, since int64, logSince string) bool {
-	return u.replayHistoryEvents(brchannel, since, logSince, false, false)
+	_, ok := u.replayHistoryEvents(brchannel, since, logSince, false, false)
+
+	return ok
 }
 
-func (u *User) replaySyncHistory(brchannel *bridge.ChannelInfo, since int64, logSince string, isReconnect bool) bool {
+func (u *User) replaySyncHistory(brchannel *bridge.ChannelInfo, since int64, logSince string, isReconnect bool) (int, bool) {
 	return u.replayHistoryEvents(brchannel, since, logSince, true, isReconnect)
 }
 
 // replayHistoryEvents handles the actual fetching and spoofing of historical channel messages.
 //
-// It returns false when the history couldn't be fetched, so callers keep the saved position
-// and read marker and the next startup retries instead of skipping the history.
+// It returns the number of replayed messages and false when the history couldn't be fetched,
+// so callers keep the saved position and read marker and the next startup retries instead of
+// skipping the history.
 //
 //nolint:funlen,gocognit,gocyclo
-func (u *User) replayHistoryEvents(brchannel *bridge.ChannelInfo, since int64, logSince string, isSync, isReconnect bool) bool {
+func (u *User) replayHistoryEvents(brchannel *bridge.ChannelInfo, since int64, logSince string, isSync, isReconnect bool) (int, bool) {
 	if since == 0 || u.ctx.Err() != nil || u.br == nil {
-		return true
+		return 0, true
 	}
 
 	channame := brchannel.Name
@@ -2580,7 +2614,7 @@ func (u *User) replayHistoryEvents(brchannel *bridge.ChannelInfo, since int64, l
 		}
 
 		// nil signals a failed history fetch (as opposed to an empty slice for no new messages).
-		return events != nil
+		return 0, events != nil
 	}
 
 	// Create the spoof helper after fetching replay events so any federated/external
@@ -2614,6 +2648,8 @@ func (u *User) replayHistoryEvents(brchannel *bridge.ChannelInfo, since int64, l
 		Unicode:            u.br.FormatterConfig().Unicode,
 		PreserveNewLines:   preserveNewLines,
 	}
+
+	var replayedMsgs int
 
 	for _, event := range events {
 		var (
@@ -2652,7 +2688,7 @@ func (u *User) replayHistoryEvents(brchannel *bridge.ChannelInfo, since int64, l
 			}
 		case *bridge.ChannelTopicEvent:
 			if !u.handleChannelTopicEvent(e) {
-				return false
+				return replayedMsgs, false
 			}
 		default:
 			continue
@@ -2680,7 +2716,7 @@ func (u *User) replayHistoryEvents(brchannel *bridge.ChannelInfo, since int64, l
 
 			err := spoof(target, "\x1d\x02Replaying msgs since "+dateStr+"\x02 ("+logSince+")\x1d", "", irc.NOTICE)
 			if err != nil {
-				return false
+				return replayedMsgs, false
 			}
 
 			logger.Infof("Replaying msgs for %s (%s) since %s (%s)", channame, brchannel.ID, dateStr, logSince)
@@ -2729,7 +2765,7 @@ func (u *User) replayHistoryEvents(brchannel *bridge.ChannelInfo, since int64, l
 				if i == 0 && !showMulti && u.br.BridgeConfig().PrefixContext && threadMsgID != "" && isTableTopBorder(line) {
 					err := spoof(nick, u.formatContextMessage(tsStr, threadMsgID, ""), timeTag)
 					if err != nil {
-						return false
+						return replayedMsgs, false
 					}
 
 					threadMsgID = ""
@@ -2749,7 +2785,7 @@ func (u *User) replayHistoryEvents(brchannel *bridge.ChannelInfo, since int64, l
 
 			err := spoof(nick, replayMsg, timeTag)
 			if err != nil {
-				return false
+				return replayedMsgs, false
 			}
 		}
 
@@ -2771,8 +2807,12 @@ func (u *User) replayHistoryEvents(brchannel *bridge.ChannelInfo, since int64, l
 
 			err := spoof(nick, fileMsg, timeTag)
 			if err != nil {
-				return false
+				return replayedMsgs, false
 			}
+		}
+
+		if len(lines) > 0 || len(files) > 0 {
+			replayedMsgs++
 		}
 	}
 
@@ -2782,7 +2822,7 @@ func (u *User) replayHistoryEvents(brchannel *bridge.ChannelInfo, since int64, l
 		}
 	}
 
-	return true
+	return replayedMsgs, true
 }
 
 func (u *User) MsgUser(toUser *User, msg string) {
