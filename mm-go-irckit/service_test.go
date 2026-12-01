@@ -271,9 +271,10 @@ func TestWaitMatrixInitialSync(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			base := &replayTestBridge{protocol: serviceMatrix}
 			u, rc := newRecordingTestUserBridge(t, "", base)
-			u.br = &matrixWaitReadyTestBridge{replayTestBridge: base, ready: tc.ready}
+			br := &matrixWaitReadyTestBridge{replayTestBridge: base, ready: tc.ready}
+			u.br = br
 
-			ready, ok := waitMatrixInitialSync(u, u)
+			ready, ok := waitMatrixInitialSync(u, u, br)
 			assert.Equal(t, tc.ready, ready)
 			assert.True(t, ok)
 
@@ -282,4 +283,17 @@ func TestWaitMatrixInitialSync(t *testing.T) {
 			assert.Regexp(t, `initial Matrix sync `+tc.status+` \(took \d+\.\d{2}s\)\.`, out)
 		})
 	}
+
+	t.Run("canceled", func(t *testing.T) {
+		base := &replayTestBridge{protocol: serviceMatrix}
+		u, rc := newRecordingTestUserBridge(t, "", base)
+		br := &matrixWaitReadyTestBridge{replayTestBridge: base, ready: false}
+		u.br = br
+		u.cancel()
+
+		ready, ok := waitMatrixInitialSync(u, u, br)
+		assert.False(t, ready)
+		assert.False(t, ok)
+		assert.NotContains(t, rc.take(), "initial Matrix sync timed out")
+	})
 }

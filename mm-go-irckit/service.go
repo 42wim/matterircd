@@ -84,7 +84,14 @@ func loginMatrix(u *User, toUser *User, args []string) {
 		u.respondService(toUser, "login or logout in progress. Please wait", serviceMatrix)
 		return
 	}
-	defer u.inprogress.Store(false)
+
+	handedOff := false
+
+	defer func() {
+		if !handedOff {
+			u.inprogress.Store(false)
+		}
+	}()
 
 	if br := u.currentBridge(); br != nil && br.Connected() {
 		u.respondService(toUser, "already logged in to matrix. Please log out first", serviceMatrix)
@@ -101,19 +108,34 @@ func loginMatrix(u *User, toUser *User, args []string) {
 
 	u.finishLogin(toUser, serviceMatrix)
 
-	ready, ok := waitMatrixInitialSync(u, toUser)
-	if !ok {
+	br := u.currentBridge()
+	handedOff = true
+
+	go func() {
+		defer u.inprogress.Store(false)
+
+		finishMatrixPostLogin(u, toUser, br)
+	}()
+}
+
+func finishMatrixPostLogin(u *User, toUser *User, br bridge.Bridger) {
+	if br == nil || u.currentBridge() != br || u.ctx.Err() != nil {
 		return
 	}
 
-	if e, ok := u.currentBridge().(interface{ EncryptionEnabled() bool }); ok && e.EncryptionEnabled() {
+	ready, ok := waitMatrixInitialSync(u, toUser, br)
+	if !ok || u.currentBridge() != br {
+		return
+	}
+
+	if e, ok := br.(interface{ EncryptionEnabled() bool }); ok && e.EncryptionEnabled() {
 		u.respondService(toUser, "end-to-end encryption (e2ee) is enabled", serviceMatrix)
 
 		state := "this session is unverified"
 
 		if !ready {
 			state = "could not determine if this session is verified yet"
-		} else if v, ok := u.currentBridge().(interface{ DeviceVerified() (bool, error) }); ok {
+		} else if v, ok := br.(interface{ DeviceVerified() (bool, error) }); ok {
 			verified, err := v.DeviceVerified()
 
 			switch {
@@ -128,7 +150,7 @@ func loginMatrix(u *User, toUser *User, args []string) {
 			}
 		}
 
-		if d, ok := u.currentBridge().(interface{ DeviceInfo() (string, string) }); ok && state != "" {
+		if d, ok := br.(interface{ DeviceInfo() (string, string) }); ok && state != "" {
 			deviceID, fingerprint := d.DeviceInfo()
 			u.respondService(toUser, state+", to verify it compare in your other client: device ID "+deviceID+", session key "+fingerprint, serviceMatrix)
 			u.respondService(toUser, "or use VERIFY START to verify interactively", serviceMatrix)
@@ -138,9 +160,7 @@ func loginMatrix(u *User, toUser *User, args []string) {
 	}
 }
 
-func waitMatrixInitialSync(u *User, toUser *User) (bool, bool) {
-	br := u.currentBridge()
-
+func waitMatrixInitialSync(u *User, toUser *User, br bridge.Bridger) (bool, bool) {
 	w, ok := br.(interface {
 		WaitReady(ctx context.Context) bool
 	})
