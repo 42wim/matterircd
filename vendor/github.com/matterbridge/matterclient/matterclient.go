@@ -2477,6 +2477,12 @@ func (m *Client) wsSend(ctx context.Context, ws *model.WebSocketClient, sem chan
 	case err := <-done:
 		return err
 	case <-ctx.Done():
+		select {
+		case err := <-done:
+			return err
+		default:
+		}
+
 		m.retireStalledWs(ws)
 
 		return ctx.Err()
