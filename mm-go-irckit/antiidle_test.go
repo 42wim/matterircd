@@ -199,21 +199,23 @@ func TestAntiIdleRemoteAwayWithSyncDisabled(t *testing.T) {
 	_ = u.antiIdleStep(t.Context(), br, interval)
 	assert.Equal(t, 1, br.refreshCalls)
 
-	// Remote "away" arriving while in "dnd" must not clear the non-online state.
+	// Transitioning from "dnd" to "away" on an ActivityRefresher bridge clears
+	// the non-online suppression so anti-idle resumes (RefreshActivity preserves
+	// manual away on the server).
 	u.handleStatusChangeEvent(&bridge.StatusChangeEvent{UserID: testBridgeUser, Status: statusAway})
 
 	_ = u.antiIdleStep(t.Context(), br, interval)
-	assert.Equal(t, 1, br.refreshCalls)
+	assert.Equal(t, 2, br.refreshCalls)
 
 	u.handleStatusChangeEvent(&bridge.StatusChangeEvent{UserID: testBridgeUser, Status: statusOnline})
 
 	_ = u.antiIdleStep(t.Context(), br, interval)
-	assert.Equal(t, 2, br.refreshCalls)
+	assert.Equal(t, 3, br.refreshCalls)
 
 	u.handleStatusChangeEvent(&bridge.StatusChangeEvent{UserID: testBridgeUser, Status: statusOffline})
 
 	_ = u.antiIdleStep(t.Context(), br, interval)
-	assert.Equal(t, 2, br.refreshCalls)
+	assert.Equal(t, 3, br.refreshCalls)
 
 	u.handleStatusChangeEvent(&bridge.StatusChangeEvent{UserID: testBridgeUser, Status: statusOnline})
 
@@ -221,7 +223,7 @@ func TestAntiIdleRemoteAwayWithSyncDisabled(t *testing.T) {
 	_ = CmdAway(u.Srv, u, &irc.Message{Command: irc.AWAY, Trailing: "brb"})
 
 	_ = u.antiIdleStep(t.Context(), br, interval)
-	assert.Equal(t, 2, br.refreshCalls)
+	assert.Equal(t, 3, br.refreshCalls)
 
 	// Non-ActivityRefresher bridges still pause on remote "away" with SyncAwayStatus = false
 	// so SetStatus("online") does not override a manually set away status.
@@ -307,8 +309,29 @@ func TestLocalPrivMsgDoesNotTouchActivity(t *testing.T) {
 		assert.Zero(t, u.lastActivity.Load(), "target %s should not touch activity", target)
 	}
 
-	// PRIVMSG to a normal channel updates lastActivity.
+	// Remote user whose server host happens to be "service" must still touch activity.
+	u.CreateUserFromInfo(&bridge.UserInfo{
+		Nick:  "remoteuser",
+		User:  "U_REMOTE",
+		Host:  serviceName,
+		Ghost: true,
+	})
+
 	err := cmds.Run(u.Srv, u, &irc.Message{
+		Command:  irc.PRIVMSG,
+		Params:   []string{"remoteuser"},
+		Trailing: "hi",
+	})
+	if err != nil {
+		t.Fatalf("PRIVMSG to remote user failed: %v", err)
+	}
+
+	assert.NotZero(t, u.lastActivity.Load())
+
+	u.lastActivity.Store(0)
+
+	// PRIVMSG to a normal channel updates lastActivity.
+	err = cmds.Run(u.Srv, u, &irc.Message{
 		Command:  irc.PRIVMSG,
 		Params:   []string{"#town-square"},
 		Trailing: "hello",

@@ -1213,6 +1213,14 @@ func (m *Client) wsSendSnapshot() (*model.WebSocketClient, chan struct{}, bool) 
 	return m.WsClient, m.wsSendSem, true
 }
 
+func (m *Client) currentLoginContext() context.Context {
+	if lc := m.loginCtx.Load(); lc != nil {
+		return *lc
+	}
+
+	return nil
+}
+
 func (m *Client) sessionContext() context.Context {
 	if m.Ctx != nil {
 		return m.Ctx
@@ -1470,8 +1478,12 @@ func (m *Client) resyncStatuses(ctx context.Context, ws *model.WebSocketClient) 
 	err := m.wsGetStatusesByIds(ctx, userIDs)
 	if err != nil {
 		if ctx.Err() == nil && m.isCurrentWs(ws) {
-			m.logger.Warnf("websocket reconnect: status refresh failed, recovering websocket: %v", err)
-			m.recoverWs(ctx, ws)
+			loginCtx := m.currentLoginContext()
+			if loginCtx != nil && loginCtx.Err() == nil {
+				m.logger.Warnf("websocket reconnect: status refresh failed, recovering websocket: %v", err)
+				//nolint:contextcheck // recovery must survive resync context replacement while stopping on logout
+				m.recoverWs(loginCtx, ws)
+			}
 		}
 
 		return err
@@ -2056,7 +2068,12 @@ func (m *Client) alignWsSessionToken() {
 		return
 	}
 
-	go m.recoverWs(m.sessionContext(), ws)
+	loginCtx := m.currentLoginContext()
+	if loginCtx == nil || loginCtx.Err() != nil {
+		return
+	}
+
+	go m.recoverWs(loginCtx, ws)
 }
 
 func (m *Client) handleUnauthorized(ctx context.Context, name string, current int) bool {
@@ -2520,7 +2537,22 @@ func (m *Client) WsSendTypingContext(ctx context.Context, channelID, parentID st
 	sendCtx, cancel := context.WithTimeout(ctx, wsSendTimeout)
 	defer cancel()
 
-	return m.wsSend(sendCtx, ws, sem, func() { ws.UserTyping(channelID, parentID) })
+	err := m.wsSend(sendCtx, ws, sem, func() { ws.UserTyping(channelID, parentID) })
+	if err != nil {
+		m.typingLock.Lock()
+
+		if cur, ok := m.lastTypingSent[channelID]; ok && cur.Equal(now) {
+			if exists {
+				m.lastTypingSent[channelID] = lastSent
+			} else {
+				delete(m.lastTypingSent, channelID)
+			}
+		}
+
+		m.typingLock.Unlock()
+	}
+
+	return err
 }
 
 func (m *Client) antiIdle(ctx context.Context, channelID string, interval int) {

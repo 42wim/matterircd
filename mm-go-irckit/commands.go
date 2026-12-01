@@ -77,7 +77,7 @@ func isLocalPrivMsg(s Server, msg *irc.Message) bool {
 		return false
 	}
 
-	if toUser, ok := s.HasUser(target); ok && toUser.Conn == nil && toUser.Host == serviceName {
+	if toUser, ok := s.HasUser(target); ok && toUser.Conn == nil && toUser.Host == serviceName && isReservedServiceNick(toUser.Nick) {
 		return true
 	}
 
