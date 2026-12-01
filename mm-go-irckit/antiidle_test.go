@@ -282,8 +282,8 @@ func TestLocalPrivMsgDoesNotTouchActivity(t *testing.T) {
 		LoggedIn:  true,
 	})
 
-	// PRIVMSG to local service or virtual channels must not defer anti-idle.
-	for _, target := range []string{serviceMattermost, u.Srv.Name(), serviceAlias, systemUser, "&users", "&messages"} {
+	// PRIVMSG to local service or virtual channels (case-insensitive) must not defer anti-idle.
+	for _, target := range []string{serviceMattermost, u.Srv.Name(), serviceAlias, systemUser, "&users", "&USERS", "&messages", "&MESSAGES"} {
 		err := cmds.Run(u.Srv, u, &irc.Message{
 			Command:  irc.PRIVMSG,
 			Params:   []string{target},

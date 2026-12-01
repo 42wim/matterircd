@@ -990,11 +990,12 @@ func (m *Mattermost) SetStatus(ctx context.Context, status string) error {
 
 // RefreshActivity implements bridge.ActivityRefresher.
 func (m *Mattermost) RefreshActivity(ctx context.Context) error {
-	if m.mc == nil {
+	mc := m.mc
+	if mc == nil {
 		return errors.New("client not initialized")
 	}
 
-	return m.mc.RefreshActivity(ctx)
+	return mc.RefreshActivity(ctx)
 }
 
 func (m *Mattermost) Nick(ctx context.Context, name string) error {

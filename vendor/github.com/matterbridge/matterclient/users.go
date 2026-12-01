@@ -1098,8 +1098,10 @@ func (m *Client) UpdateStatus(ctx context.Context, userID string, status string)
 
 			// PUT /users/{id}/status does not call UpdateLastActivityAtIfNeeded on the
 			// server, leaving webConn.lastUserActivityAt stale when returning online.
-			if status == model.StatusOnline && m.User != nil && userID == m.User.Id {
-				_, _, _ = m.Client.GetMe(ctx, "")
+			if status == model.StatusOnline && userID != "" && userID == m.currentUserID() {
+				if client := m.Client; client != nil {
+					_, _, _ = client.GetMe(ctx, "")
+				}
 			}
 
 			return nil
@@ -1383,17 +1385,24 @@ func (m *Client) updateUserLocked(id string, updateAt int64, deleteAt int64, use
 
 // WsGetStatuses requests all user statuses over the WebSocket.
 func (m *Client) WsGetStatuses() {
-	ws, connected := m.wsSnapshot()
+	ws, sem, connected := m.wsSendSnapshot()
 	if ws == nil || !connected {
 		return
 	}
 
-	_ = wsSafely(func() { ws.GetStatuses() })
+	sendCtx, cancel := m.wsSendContext()
+	defer cancel()
+
+	_ = wsSend(sendCtx, sem, func() { ws.GetStatuses() })
 }
 
 // WsGetStatusesByIds requests statuses for specific user IDs in batches over the WebSocket.
 func (m *Client) WsGetStatusesByIds(userIDs []string) {
-	ws, connected := m.wsSnapshot()
+	m.wsGetStatusesByIds(m.sessionContext(), userIDs)
+}
+
+func (m *Client) wsGetStatusesByIds(ctx context.Context, userIDs []string) {
+	ws, sem, connected := m.wsSendSnapshot()
 	if ws == nil || !connected || len(userIDs) == 0 {
 		return
 	}
@@ -1410,16 +1419,21 @@ func (m *Client) WsGetStatusesByIds(userIDs []string) {
 
 		m.logger.Tracef("WsGetStatusesByIds: batch %d-%d of %d: %v", i+1, end, len(userIDs), batch)
 
-		_ = wsSafely(func() { ws.GetStatusesByIds(batch) })
+		sendCtx, cancel := context.WithTimeout(ctx, wsSendTimeout)
+		err := wsSend(sendCtx, sem, func() { ws.GetStatusesByIds(batch) })
+
+		cancel()
+
+		if err != nil {
+			m.logger.Debugf("WsGetStatusesByIds: send failed: %v", err)
+
+			return
+		}
 	}
 }
 
-// WsUpdateActiveStatus sends Mattermost's user_update_active_status WebSocket
-// action. With manual=false, Mattermost refreshes status.LastActivityAt and
-// restores online from automatic away while preserving manually set statuses
-// (away, dnd, offline, ooo).
-func (m *Client) WsUpdateActiveStatus(active, manual bool) error {
-	ws, connected := m.wsSnapshot()
+func (m *Client) wsUpdateActiveStatus(ctx context.Context, active, manual bool) error {
+	ws, sem, connected := m.wsSendSnapshot()
 	if ws == nil || !connected {
 		return errors.New("websocket not connected")
 	}
@@ -1431,7 +1445,18 @@ func (m *Client) WsUpdateActiveStatus(active, manual bool) error {
 
 	m.logger.Tracef("WsUpdateActiveStatus: user_is_active=%t manual=%t", active, manual)
 
-	return wsSafely(func() { ws.SendMessage("user_update_active_status", data) })
+	return wsSend(ctx, sem, func() { ws.SendMessage("user_update_active_status", data) })
+}
+
+// WsUpdateActiveStatus sends Mattermost's user_update_active_status WebSocket
+// action. With manual=false, Mattermost refreshes status.LastActivityAt and
+// restores online from automatic away while preserving manually set statuses
+// (away, dnd, offline, ooo).
+func (m *Client) WsUpdateActiveStatus(active, manual bool) error {
+	sendCtx, cancel := m.wsSendContext()
+	defer cancel()
+
+	return m.wsUpdateActiveStatus(sendCtx, active, manual)
 }
 
 // RefreshActivity refreshes Mattermost presence without overriding manually set
@@ -1443,16 +1468,17 @@ func (m *Client) WsUpdateActiveStatus(active, manual bool) error {
 // (without an ETag) invokes UpdateLastActivityAtIfNeeded so another client
 // disconnecting on the same hub does not rewind status to away.
 func (m *Client) RefreshActivity(ctx context.Context) error {
-	err := m.WsUpdateActiveStatus(true, false)
+	err := m.wsUpdateActiveStatus(ctx, true, false)
 	if err != nil {
 		return err
 	}
 
-	if m.Client == nil {
+	client := m.Client
+	if client == nil {
 		return nil
 	}
 
-	_, _, err = m.Client.GetMe(ctx, "")
+	_, _, err = client.GetMe(ctx, "")
 	if err != nil {
 		m.logger.Debugf("RefreshActivity: GetMe failed: %v", err)
 

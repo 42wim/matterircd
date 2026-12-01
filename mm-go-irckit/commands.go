@@ -2,6 +2,7 @@ package irckit
 
 import (
 	"errors"
+	"strings"
 
 	"github.com/sorcix/irc"
 )
@@ -68,7 +69,7 @@ func isLocalPrivMsg(s Server, msg *irc.Message) bool {
 	}
 
 	target := msg.Params[0]
-	if target == "&users" || target == "&messages" { //nolint:goconst
+	if strings.EqualFold(target, "&users") || strings.EqualFold(target, "&messages") {
 		return true
 	}
 
