@@ -409,7 +409,7 @@ func (m *Mattermost) SendTyping(ctx context.Context, channelName string) {
 
 		logger.Tracef("Sending +typing: %s (%s, parent: %s)", channelName, post.ChannelId, parentID)
 
-		_ = m.mc.WsSendTyping(post.ChannelId, parentID)
+		_ = m.mc.WsSendTypingContext(ctx, post.ChannelId, parentID)
 
 		return
 	}
@@ -444,7 +444,7 @@ func (m *Mattermost) SendTyping(ctx context.Context, channelName string) {
 
 	logger.Tracef("Sending +typing: %s (%s)", channelName, channelID)
 
-	_ = m.mc.WsSendTyping(channelID, "")
+	_ = m.mc.WsSendTypingContext(ctx, channelID, "")
 }
 
 //nolint:funlen
@@ -986,6 +986,16 @@ func (m *Mattermost) Kick(ctx context.Context, channelID, username string) error
 
 func (m *Mattermost) SetStatus(ctx context.Context, status string) error {
 	return m.mc.UpdateStatus(ctx, m.mc.User.Id, status)
+}
+
+// RefreshActivity implements bridge.ActivityRefresher.
+func (m *Mattermost) RefreshActivity(ctx context.Context) error {
+	mc := m.mc
+	if mc == nil {
+		return errors.New("client not initialized")
+	}
+
+	return mc.RefreshActivity(ctx)
 }
 
 func (m *Mattermost) Nick(ctx context.Context, name string) error {

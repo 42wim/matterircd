@@ -1344,9 +1344,22 @@ func (u *User) handleStatusChangeEvent(event *bridge.StatusChangeEvent) {
 
 func (u *User) handleSelfStatusChangeEvent(event *bridge.StatusChangeEvent) {
 	status := baseStatus(event.Status)
-	u.setSelfStatus(status)
+	syncAway := u.cfg.Current().SyncAwayStatus
 
-	if !u.cfg.Current().SyncAwayStatus {
+	// When SyncAwayStatus is disabled on an ActivityRefresher bridge, do not
+	// record remote "away" as non-online so automatic server idle timeouts do
+	// not lock out anti-idle (RefreshActivity preserves manual away on the
+	// server). Resetting to unknown clears any prior dnd/offline suppression.
+	// Non-ActivityRefresher bridges still record "away" so SetStatus("online")
+	// does not override a manually set away status.
+	_, refreshes := u.br.(bridge.ActivityRefresher)
+	if syncAway || !refreshes || status != statusAway {
+		u.setSelfStatus(status)
+	} else {
+		u.setSelfStatus("")
+	}
+
+	if !syncAway {
 		if classifySelfStatus(status) == selfStatusOnline && !u.br.HasCustomStatus(event.UserID) {
 			u.ResetAwayNotified()
 		}

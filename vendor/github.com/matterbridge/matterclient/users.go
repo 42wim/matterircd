@@ -1096,6 +1096,14 @@ func (m *Client) UpdateStatus(ctx context.Context, userID string, status string)
 		if err == nil {
 			m.SetUserStatus(userID, status, false)
 
+			// PUT /users/{id}/status does not call UpdateLastActivityAtIfNeeded on the
+			// server, leaving webConn.lastUserActivityAt stale when returning online.
+			if status == model.StatusOnline && userID != "" && userID == m.currentUserID() {
+				if client := m.Client; client != nil {
+					_, _, _ = client.GetMe(ctx, "")
+				}
+			}
+
 			return nil
 		}
 
@@ -1377,19 +1385,42 @@ func (m *Client) updateUserLocked(id string, updateAt int64, deleteAt int64, use
 
 // WsGetStatuses requests all user statuses over the WebSocket.
 func (m *Client) WsGetStatuses() {
-	ws, connected := m.wsSnapshot()
+	ws, sem, connected := m.wsSendSnapshot()
 	if ws == nil || !connected {
 		return
 	}
 
-	_ = wsSafely(func() { ws.GetStatuses() })
+	sendCtx, cancel := m.wsSendContext()
+	defer cancel()
+
+	_ = m.wsSend(sendCtx, ws, sem, func() { ws.GetStatuses() })
 }
 
 // WsGetStatusesByIds requests statuses for specific user IDs in batches over the WebSocket.
 func (m *Client) WsGetStatusesByIds(userIDs []string) {
-	ws, connected := m.wsSnapshot()
-	if ws == nil || !connected || len(userIDs) == 0 {
-		return
+	_ = m.wsGetStatusesByIds(m.sessionContext(), nil, userIDs)
+}
+
+func (m *Client) wsGetStatusesByIds(ctx context.Context, target *model.WebSocketClient, userIDs []string) error {
+	if len(userIDs) == 0 {
+		return nil
+	}
+
+	var (
+		ws        *model.WebSocketClient
+		sem       chan struct{}
+		connected bool
+	)
+
+	if target != nil {
+		ws = target
+		sem, connected = m.wsSendSnapshotFor(target)
+	} else {
+		ws, sem, connected = m.wsSendSnapshot()
+	}
+
+	if ws == nil || !connected {
+		return errors.New("websocket not connected")
 	}
 
 	m.logger.Debugf("WsGetStatusesByIds: requesting statuses for %d users", len(userIDs))
@@ -1399,11 +1430,97 @@ func (m *Client) WsGetStatusesByIds(userIDs []string) {
 	const batchSize = 250
 
 	for i := 0; i < len(userIDs); i += batchSize {
+		if target != nil && !m.isCurrentWs(target) {
+			return errors.New("websocket superseded")
+		}
+
 		end := min(i+batchSize, len(userIDs))
 		batch := userIDs[i:end]
 
 		m.logger.Tracef("WsGetStatusesByIds: batch %d-%d of %d: %v", i+1, end, len(userIDs), batch)
 
-		_ = wsSafely(func() { ws.GetStatusesByIds(batch) })
+		sendCtx, cancel := context.WithTimeout(ctx, wsSendTimeout)
+		err := m.wsSend(sendCtx, ws, sem, func() { ws.GetStatusesByIds(batch) })
+
+		cancel()
+
+		if err != nil {
+			m.logger.Debugf("WsGetStatusesByIds: send failed: %v", err)
+
+			return err
+		}
+	}
+
+	return nil
+}
+
+func (m *Client) wsUpdateActiveStatus(ctx context.Context, active, manual bool) error {
+	ws, sem, connected := m.wsSendSnapshot()
+	if ws == nil || !connected {
+		return errors.New("websocket not connected")
+	}
+
+	data := map[string]any{
+		"user_is_active": active,
+		"manual":         manual,
+	}
+
+	m.logger.Tracef("WsUpdateActiveStatus: user_is_active=%t manual=%t", active, manual)
+
+	return m.wsSend(ctx, ws, sem, func() { ws.SendMessage("user_update_active_status", data) })
+}
+
+// WsUpdateActiveStatus sends Mattermost's user_update_active_status WebSocket
+// action. With manual=false, Mattermost refreshes status.LastActivityAt and
+// restores online from automatic away while preserving manually set statuses
+// (away, dnd, offline, ooo).
+func (m *Client) WsUpdateActiveStatus(active, manual bool) error {
+	sendCtx, cancel := m.wsSendContext()
+	defer cancel()
+
+	return m.wsUpdateActiveStatus(sendCtx, active, manual)
+}
+
+// RefreshActivity refreshes Mattermost presence without overriding manually set
+// statuses (away, dnd, offline, ooo) and without marking any channel as read.
+//
+// Mattermost tracks status.LastActivityAt and per-WebSocket lastUserActivityAt
+// separately: WsUpdateActiveStatus(true, false) refreshes status.LastActivityAt
+// across the cluster while respecting status.Manual, and GET /api/v4/users/me
+// (without an ETag) invokes UpdateLastActivityAtIfNeeded so another client
+// disconnecting on the same hub does not rewind status to away.
+func (m *Client) RefreshActivity(ctx context.Context) error {
+	wsCtx, cancel := context.WithTimeout(ctx, wsSendTimeout)
+	err := m.wsUpdateActiveStatus(wsCtx, true, false)
+
+	cancel()
+
+	if err != nil {
+		return err
+	}
+
+	client := m.Client
+	if client == nil {
+		return nil
+	}
+
+	retryCount := 0
+
+	for {
+		_, resp, err := client.GetMe(ctx, "")
+		if err == nil {
+			return nil
+		}
+
+		shouldRetry, hErr := m.HandleRetry(ctx, "GetMe", err, retryCount, 2, resp)
+		if hErr == nil && shouldRetry {
+			retryCount++
+
+			continue
+		}
+
+		m.logger.Debugf("RefreshActivity: GetMe failed: %v", err)
+
+		return err
 	}
 }

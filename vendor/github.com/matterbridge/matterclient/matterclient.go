@@ -164,8 +164,9 @@ type Client struct {
 
 	// wsReconnectMu serializes in-place websocket replacement between WsReceiver and checkConnection.
 	wsReconnectMu sync.Mutex
-	// wsMu guards WsClient, WsConnected and WsQuit. Never hold it across network operations.
-	wsMu sync.RWMutex
+	// wsMu guards WsClient, wsSendSem, WsConnected and WsQuit. Never hold it across network operations.
+	wsMu      sync.RWMutex
+	wsSendSem chan struct{}
 	// resyncCancel cancels the resync of the previous in-place reconnect, guarded by wsMu.
 	resyncCancel context.CancelFunc
 
@@ -1182,6 +1183,65 @@ func (m *Client) wsSnapshot() (*model.WebSocketClient, bool) {
 	return m.WsClient, m.WsConnected
 }
 
+func (m *Client) wsSendSnapshot() (*model.WebSocketClient, chan struct{}, bool) {
+	m.wsMu.RLock()
+	ws := m.WsClient
+	connected := m.WsConnected
+	quit := m.WsQuit
+	sem := m.wsSendSem
+	m.wsMu.RUnlock()
+
+	if ws == nil || !connected || quit {
+		return nil, nil, false
+	}
+
+	if sem != nil {
+		return ws, sem, true
+	}
+
+	m.wsMu.Lock()
+	defer m.wsMu.Unlock()
+
+	if m.WsClient == nil || !m.WsConnected || m.WsQuit {
+		return nil, nil, false
+	}
+
+	if m.wsSendSem == nil {
+		m.wsSendSem = make(chan struct{}, 1)
+	}
+
+	return m.WsClient, m.wsSendSem, true
+}
+
+func (m *Client) wsSendSnapshotFor(target *model.WebSocketClient) (chan struct{}, bool) {
+	ws, sem, connected := m.wsSendSnapshot()
+	if !connected || ws == nil || ws != target {
+		return nil, false
+	}
+
+	return sem, true
+}
+
+func (m *Client) currentLoginContext() context.Context {
+	if lc := m.loginCtx.Load(); lc != nil {
+		return *lc
+	}
+
+	return nil
+}
+
+func (m *Client) sessionContext() context.Context {
+	if m.Ctx != nil {
+		return m.Ctx
+	}
+
+	return context.Background()
+}
+
+func (m *Client) wsSendContext() (context.Context, context.CancelFunc) {
+	return context.WithTimeout(m.sessionContext(), wsSendTimeout)
+}
+
 func (m *Client) setWsQuit(quit bool) {
 	m.wsMu.Lock()
 	m.WsQuit = quit
@@ -1204,9 +1264,24 @@ func (m *Client) installWs(ctx context.Context, ws *model.WebSocketClient) error
 	}
 
 	m.WsClient = ws
+	m.wsSendSem = make(chan struct{}, 1)
 	m.WsConnected = true
 
 	return nil
+}
+
+func (m *Client) retireStalledWs(ws *model.WebSocketClient) {
+	m.wsMu.Lock()
+	if m.WsClient != ws {
+		m.wsMu.Unlock()
+
+		return
+	}
+
+	m.WsConnected = false
+	m.wsMu.Unlock()
+
+	discardWs(ws)
 }
 
 // discardWs closes a websocket whose listener is running. The listener closes its channels and stops the ping watchdog
@@ -1384,6 +1459,21 @@ func (m *Client) resyncAfterWsReconnect(ctx context.Context, ws *model.WebSocket
 		return
 	}
 
+	err = m.resyncStatuses(ctx, ws)
+	if err != nil {
+		return
+	}
+
+	if ctx.Err() != nil || !m.isCurrentWs(ws) {
+		return
+	}
+
+	if m.OnWsConnect != nil {
+		m.OnWsConnect()
+	}
+}
+
+func (m *Client) resyncStatuses(ctx context.Context, ws *model.WebSocketClient) error {
 	// GetStatuses only fetches users missing from the cache, so ask for everyone. The responses update the cache.
 	m.Users.mu.RLock()
 	userIDs := make([]string, 0, len(m.Users.users))
@@ -1394,15 +1484,21 @@ func (m *Client) resyncAfterWsReconnect(ctx context.Context, ws *model.WebSocket
 
 	m.Users.mu.RUnlock()
 
-	m.WsGetStatusesByIds(userIDs)
+	err := m.wsGetStatusesByIds(ctx, ws, userIDs)
+	if err != nil {
+		if ctx.Err() == nil && m.isCurrentWs(ws) {
+			loginCtx := m.currentLoginContext()
+			if loginCtx != nil && loginCtx.Err() == nil {
+				m.logger.Warnf("websocket reconnect: status refresh failed, recovering websocket: %v", err)
+				//nolint:contextcheck // recovery must survive resync context replacement while stopping on logout
+				m.recoverWs(loginCtx, ws)
+			}
+		}
 
-	if ctx.Err() != nil || !m.isCurrentWs(ws) {
-		return
+		return err
 	}
 
-	if m.OnWsConnect != nil {
-		m.OnWsConnect()
-	}
+	return nil
 }
 
 // recoverWs re-establishes only the websocket, and falls back to a full Reconnect if that fails. It reports whether
@@ -1528,11 +1624,13 @@ func (m *Client) doCheckAlive(ctx context.Context) (err error) {
 
 	if timeSinceActivity < 45*time.Second {
 		// Send a ping down the websocket to try to keep it active/alive
-		if ws != nil {
+		if ws, sem, connected := m.wsSendSnapshot(); ws != nil && connected {
 			m.logger.Tracef("websocket has been quiet (last event %v ago; up %s), sending websocket ping", timeSinceActivity.Round(time.Second), uptime)
-			ws.SendMessage("ping", nil)
 
-			return nil
+			pingCtx, cancel := context.WithTimeout(ctx, wsSendTimeout)
+			defer cancel()
+
+			return m.wsSend(pingCtx, ws, sem, func() { ws.SendMessage("ping", nil) })
 		}
 	}
 
@@ -1936,6 +2034,8 @@ func (m *Client) reauthSession(ctx context.Context) error {
 
 			m.lastReauth = time.Now()
 			m.logger.Info("HTTP session re-login successful")
+			//nolint:contextcheck // reconnect uses the long-lived login context
+			m.alignWsSessionToken(m.Client.AuthToken)
 
 			return nil
 		}
@@ -1966,6 +2066,40 @@ func (m *Client) reauthSession(ctx context.Context) error {
 	}
 
 	return lastErr
+}
+
+// alignWsSessionToken reconnects the WebSocket in-place when HTTP re-login
+// issued a different session token so server-side UpdateWebConnUserActivity
+// continues to match the active WebConn.
+func (m *Client) alignWsSessionToken(expectedToken string) {
+	if expectedToken == "" {
+		return
+	}
+
+	loginCtx := m.currentLoginContext()
+	if loginCtx == nil || loginCtx.Err() != nil {
+		return
+	}
+
+	go m.reconnectWsIfTokenStale(loginCtx, expectedToken)
+}
+
+func (m *Client) reconnectWsIfTokenStale(ctx context.Context, expectedToken string) {
+	if ctx.Err() != nil {
+		return
+	}
+
+	// Wait for any in-flight reconnectWs to finish installing its socket so a
+	// concurrent dial that started with the old token is still caught and rotated.
+	m.wsReconnectMu.Lock()
+	ws, connected := m.wsSnapshot()
+	m.wsReconnectMu.Unlock()
+
+	if !connected || ws == nil || ws.AuthToken == expectedToken {
+		return
+	}
+
+	m.recoverWs(ctx, ws)
 }
 
 func (m *Client) handleUnauthorized(ctx context.Context, name string, current int) bool {
@@ -2158,9 +2292,12 @@ func (m *Client) SetLogLevel(level string) {
 
 // SyncActiveContextStatuses refreshes statuses for DM peers and users in joined
 // channels, skipping broadcast, archived, dormant, or deactivated accounts.
-//
-//nolint:funlen,gocyclo,gocognit
 func (m *Client) SyncActiveContextStatuses() {
+	m.syncActiveContextStatuses(m.sessionContext())
+}
+
+//nolint:funlen,gocyclo,gocognit
+func (m *Client) syncActiveContextStatuses(ctx context.Context) {
 	if ws, connected := m.wsSnapshot(); ws == nil || !connected {
 		return
 	}
@@ -2268,7 +2405,7 @@ func (m *Client) SyncActiveContextStatuses() {
 		userIDs = append(userIDs, id)
 	}
 
-	m.WsGetStatusesByIds(userIDs)
+	_ = m.wsGetStatusesByIds(ctx, nil, userIDs)
 }
 
 func (m *Client) UpdateTeamUsersCache(teamID string, user *model.User) {
@@ -2292,6 +2429,8 @@ func (m *Client) UpdateTeamUsersCache(teamID string, user *model.User) {
 	m.Users.lastUpdated.Store(time.Now().Unix())
 }
 
+const wsSendTimeout = 5 * time.Second
+
 // wsSafely runs fn, which sends on the websocket client. Once the connection is gone (also when it
 // dropped by itself) the Mattermost websocket client panics with "send on closed channel", return
 // that as an error instead of crashing the process.
@@ -2307,9 +2446,52 @@ func wsSafely(fn func()) (err error) {
 	return nil
 }
 
+// wsSend serializes sends on a single WebSocketClient (the Mattermost SDK
+// mutates WebSocketClient.Sequence without synchronization) and bounds blocking
+// on the SDK's unbuffered write channel so stalled sockets cannot hang callers
+// or shutdown. The semaphore is only released once fn returns, and if ctx
+// expires while fn is blocked in SendMessage, the stalled socket is retired so
+// the timed-out action cannot be delivered later after newer status changes.
+func (m *Client) wsSend(ctx context.Context, ws *model.WebSocketClient, sem chan struct{}, fn func()) error {
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+
+	select {
+	case sem <- struct{}{}:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+
+	done := make(chan error, 1)
+
+	go func() {
+		err := wsSafely(fn)
+
+		<-sem
+
+		done <- err
+	}()
+
+	select {
+	case err := <-done:
+		return err
+	case <-ctx.Done():
+		select {
+		case err := <-done:
+			return err
+		default:
+		}
+
+		m.retireStalledWs(ws)
+
+		return ctx.Err()
+	}
+}
+
 // WsPing sends a WebSocket ping and blocks until the server responds or ctx times out.
 func (m *Client) WsPing(ctx context.Context) error {
-	ws, connected := m.wsSnapshot()
+	ws, sem, connected := m.wsSendSnapshot()
 	if ws == nil || !connected {
 		return errors.New("websocket not connected")
 	}
@@ -2328,7 +2510,7 @@ func (m *Client) WsPing(ctx context.Context) error {
 
 	m.logger.Trace("WsPing: sending ping")
 
-	err := wsSafely(func() { ws.SendMessage("ping", data) })
+	err := m.wsSend(ctx, ws, sem, func() { ws.SendMessage("ping", data) })
 	if err != nil {
 		return err
 	}
@@ -2343,7 +2525,17 @@ func (m *Client) WsPing(ctx context.Context) error {
 
 // WsSendTyping broadcasts a user_typing event to Mattermost with a 4-second debounce per channel.
 func (m *Client) WsSendTyping(channelID, parentID string) error {
-	ws, connected := m.wsSnapshot()
+	return m.WsSendTypingContext(m.sessionContext(), channelID, parentID)
+}
+
+// WsSendTypingContext broadcasts a user_typing event to Mattermost with a
+// 4-second debounce per channel, bounding the WebSocket send by ctx.
+func (m *Client) WsSendTypingContext(ctx context.Context, channelID, parentID string) error {
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+
+	ws, sem, connected := m.wsSendSnapshot()
 	if ws == nil || !connected {
 		return errors.New("websocket not connected")
 	}
@@ -2374,7 +2566,25 @@ func (m *Client) WsSendTyping(channelID, parentID string) error {
 		m.logger.Tracef("WsSendTyping: sending user_typing for channel %s", channelID)
 	}
 
-	return wsSafely(func() { ws.UserTyping(channelID, parentID) })
+	sendCtx, cancel := context.WithTimeout(ctx, wsSendTimeout)
+	defer cancel()
+
+	err := m.wsSend(sendCtx, ws, sem, func() { ws.UserTyping(channelID, parentID) })
+	if err != nil {
+		m.typingLock.Lock()
+
+		if cur, ok := m.lastTypingSent[channelID]; ok && cur.Equal(now) {
+			if exists {
+				m.lastTypingSent[channelID] = lastSent
+			} else {
+				delete(m.lastTypingSent, channelID)
+			}
+		}
+
+		m.typingLock.Unlock()
+	}
+
+	return err
 }
 
 func (m *Client) antiIdle(ctx context.Context, channelID string, interval int) {
@@ -2854,7 +3064,7 @@ func (m *Client) syncPeriodicStatus(ctx context.Context, interval time.Duration)
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			m.SyncActiveContextStatuses()
+			m.syncActiveContextStatuses(ctx)
 		}
 	}
 }

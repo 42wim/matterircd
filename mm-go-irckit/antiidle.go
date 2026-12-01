@@ -62,20 +62,24 @@ func (u *User) syncInitialSelfStatus(br bridge.Bridger) {
 	u.setSelfStatus("")
 	u.lastActivity.Store(0)
 
-	if !u.cfg.Current().SyncAwayStatus && u.antiIdleInterval() <= 0 {
+	syncAway := u.cfg.Current().SyncAwayStatus
+	if !syncAway && u.antiIdleInterval() <= 0 {
 		return
 	}
 
 	status, _ := br.StatusUser(u.ctx, br.GetMe().User)
 	base := baseStatus(status)
 
-	// Do not lock out anti-idle on initial "offline" at login time; the server
-	// often reports offline before the new connection's presence propagates.
-	if base != "" && base != statusOffline {
+	// Do not lock out anti-idle on initial "offline" at login time (presence may
+	// not have propagated yet), or on remote "away" when SyncAwayStatus is off
+	// and the bridge implements ActivityRefresher (non-manual heartbeat that
+	// preserves manual away while recovering from automatic away).
+	_, refreshes := br.(bridge.ActivityRefresher)
+	if base != "" && base != statusOffline && (syncAway || !refreshes || base != statusAway) {
 		u.setSelfStatus(base)
 	}
 
-	if u.cfg.Current().SyncAwayStatus && base == statusAway {
+	if syncAway && base == statusAway {
 		u.away.Store(true)
 
 		_ = u.Srv.EncodeMessage(u, irc.RPL_NOWAWAY, []string{u.Nick}, "You have been marked as being away")
@@ -121,9 +125,16 @@ func (u *User) antiIdleStep(ctx context.Context, br bridge.Bridger, interval tim
 	callCtx, cancel := context.WithTimeout(ctx, antiIdleCallTimeout)
 	defer cancel()
 
-	err := br.SetStatus(callCtx, statusOnline)
+	var err error
+
+	if refresher, ok := br.(bridge.ActivityRefresher); ok {
+		err = refresher.RefreshActivity(callCtx)
+	} else {
+		err = br.SetStatus(callCtx, statusOnline)
+	}
+
 	if err != nil && ctx.Err() == nil {
-		logger.Debugf("anti-idle SetStatus failed: %v", err)
+		logger.Debugf("anti-idle refresh failed: %v", err)
 	}
 
 	return interval
