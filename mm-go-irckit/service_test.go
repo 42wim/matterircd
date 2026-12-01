@@ -2,6 +2,7 @@ package irckit
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"testing"
 
@@ -296,4 +297,110 @@ func TestWaitMatrixInitialSync(t *testing.T) {
 		assert.False(t, ok)
 		assert.NotContains(t, rc.take(), "initial Matrix sync timed out")
 	})
+}
+
+type matrixPostLoginTestBridge struct {
+	*matrixWaitReadyTestBridge
+
+	encEnabled  bool
+	verified    bool
+	verifyErr   error
+	deviceID    string
+	fingerprint string
+}
+
+func (b *matrixPostLoginTestBridge) EncryptionEnabled() bool {
+	return b.encEnabled
+}
+
+func (b *matrixPostLoginTestBridge) DeviceVerified() (bool, error) {
+	return b.verified, b.verifyErr
+}
+
+func (b *matrixPostLoginTestBridge) DeviceInfo() (string, string) {
+	return b.deviceID, b.fingerprint
+}
+
+//nolint:funlen
+func TestFinishMatrixPostLogin(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		encryptionDir string
+		ready         bool
+		encEnabled    bool
+		verified      bool
+		verifyErr     error
+		want          string
+		wantVerify    bool
+	}{
+		{
+			name:       "e2ee verified",
+			ready:      true,
+			encEnabled: true,
+			verified:   true,
+			want:       "end-to-end encryption (e2ee) is enabled (this session is verified)",
+		},
+		{
+			name:       "e2ee unverified",
+			ready:      true,
+			encEnabled: true,
+			want:       "end-to-end encryption (e2ee) is enabled (this session is unverified)",
+			wantVerify: true,
+		},
+		{
+			name:       "e2ee initial sync timed out",
+			ready:      false,
+			encEnabled: true,
+			want:       "end-to-end encryption (e2ee) is enabled (could not determine if this session is verified yet)",
+			wantVerify: true,
+		},
+		{
+			name:       "e2ee verify error",
+			ready:      true,
+			encEnabled: true,
+			verifyErr:  errors.New("boom"),
+			want:       "end-to-end encryption (e2ee) is enabled (could not determine if this session is verified)",
+			wantVerify: true,
+		},
+		{
+			name:          "e2ee disabled with EncryptionDir",
+			encryptionDir: "/tmp/enc",
+			ready:         true,
+			want:          "WARNING: EncryptionDir is set but end-to-end encryption NOT ENABLED",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			base := &replayTestBridge{protocol: serviceMatrix}
+			u, rc := newRecordingTestUserBridge(t, "", base)
+
+			if tc.encryptionDir != "" {
+				u.cfg.Current().Matrix.EncryptionDir = tc.encryptionDir
+			}
+
+			br := &matrixPostLoginTestBridge{
+				matrixWaitReadyTestBridge: &matrixWaitReadyTestBridge{
+					replayTestBridge: base,
+					ready:            tc.ready,
+				},
+				encEnabled:  tc.encEnabled,
+				verified:    tc.verified,
+				verifyErr:   tc.verifyErr,
+				deviceID:    "DEV1",
+				fingerprint: "FP1",
+			}
+			u.br = br
+
+			finishMatrixPostLogin(u, u, br)
+
+			out := rc.take()
+			assert.Contains(t, out, tc.want)
+
+			if tc.wantVerify {
+				assert.Contains(t, out, "to verify it compare in your other client: device ID DEV1, session key FP1")
+				assert.Contains(t, out, "or use VERIFY START to verify interactively")
+			} else {
+				assert.NotContains(t, out, "VERIFY START")
+			}
+		})
+	}
 }

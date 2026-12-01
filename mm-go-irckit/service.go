@@ -128,35 +128,42 @@ func finishMatrixPostLogin(u *User, toUser *User, br bridge.Bridger) {
 		return
 	}
 
-	if e, ok := br.(interface{ EncryptionEnabled() bool }); ok && e.EncryptionEnabled() {
-		u.respondService(toUser, "end-to-end encryption (e2ee) is enabled", serviceMatrix)
-
-		state := "this session is unverified"
-
-		if !ready {
-			state = "could not determine if this session is verified yet"
-		} else if v, ok := br.(interface{ DeviceVerified() (bool, error) }); ok {
-			verified, err := v.DeviceVerified()
-
-			switch {
-			case err != nil:
-				logger.Warnf("could not determine the verification state of this session: %v", err)
-
-				state = "could not determine if this session is verified"
-			case verified:
-				state = ""
-
-				u.respondService(toUser, "this session is verified", serviceMatrix)
-			}
+	e, ok := br.(interface{ EncryptionEnabled() bool })
+	if !ok || !e.EncryptionEnabled() {
+		if u.cfg.Matrix().EncryptionDir != "" {
+			u.respondService(toUser, "WARNING: EncryptionDir is set but end-to-end encryption NOT ENABLED - make sure built with CGO_ENABLED=1 and -tags=goolm (and EncryptionPickleKey is set)", serviceMatrix)
 		}
 
-		if d, ok := br.(interface{ DeviceInfo() (string, string) }); ok && state != "" {
+		return
+	}
+
+	state := "this session is unverified"
+
+	if !ready {
+		state = "could not determine if this session is verified yet"
+	} else if v, ok := br.(interface{ DeviceVerified() (bool, error) }); ok {
+		verified, err := v.DeviceVerified()
+
+		switch {
+		case err != nil:
+			logger.Warnf("could not determine the verification state of this session: %v", err)
+
+			state = "could not determine if this session is verified"
+		case verified:
+			state = ""
+
+			u.respondService(toUser, "end-to-end encryption (e2ee) is enabled (this session is verified)", serviceMatrix)
+		}
+	}
+
+	if state != "" {
+		u.respondService(toUser, "end-to-end encryption (e2ee) is enabled ("+state+")", serviceMatrix)
+
+		if d, ok := br.(interface{ DeviceInfo() (string, string) }); ok {
 			deviceID, fingerprint := d.DeviceInfo()
-			u.respondService(toUser, state+", to verify it compare in your other client: device ID "+deviceID+", session key "+fingerprint, serviceMatrix)
+			u.respondService(toUser, "to verify it compare in your other client: device ID "+deviceID+", session key "+fingerprint, serviceMatrix)
 			u.respondService(toUser, "or use VERIFY START to verify interactively", serviceMatrix)
 		}
-	} else if u.cfg.Matrix().EncryptionDir != "" {
-		u.respondService(toUser, "WARNING: EncryptionDir is set but end-to-end encryption NOT ENABLED - make sure built with CGO_ENABLED=1 and -tags=goolm (and EncryptionPickleKey is set)", serviceMatrix)
 	}
 }
 
