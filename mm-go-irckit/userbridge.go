@@ -2254,13 +2254,33 @@ func isMentionWordByte(b byte) bool {
 	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
 }
 
+func isMentionBoundaryEnd(text string, end int) bool {
+	if end >= len(text) {
+		return true
+	}
+
+	b := text[end]
+	if isMentionWordByte(b) {
+		return false
+	}
+
+	// '-' and '.' are valid username characters when followed by another word character
+	// (e.g. @alice-smith, @all-hands, @alice.doe), but sentence punctuation otherwise
+	// (e.g. "cc @channel.", "@alice - please check").
+	if (b == '-' || b == '.') && end+1 < len(text) && isMentionWordByte(text[end+1]) {
+		return false
+	}
+
+	return true
+}
+
 func matchMentionToken(text string, start int, token string) bool {
 	end := start + len(token)
 	if end > len(text) || !strings.EqualFold(text[start:end], token) {
 		return false
 	}
 
-	return end == len(text) || !isMentionWordByte(text[end])
+	return isMentionBoundaryEnd(text, end)
 }
 
 func matchDefaultMentionToken(text string, start int) bool {
@@ -2271,9 +2291,38 @@ func matchDefaultMentionToken(text string, start int) bool {
 		matchMentionToken(text, start, "room")
 }
 
+func (u *User) replayMentionNicks() []string {
+	var nicks []string
+
+	add := func(s string) {
+		if s == "" {
+			return
+		}
+
+		for _, existing := range nicks {
+			if strings.EqualFold(existing, s) {
+				return
+			}
+		}
+
+		nicks = append(nicks, s)
+	}
+
+	add(u.Nick)
+
+	if u.br != nil {
+		if me := u.br.GetMe(); me != nil {
+			add(me.Nick)
+			add(u.sanitizeUserNick(me))
+		}
+	}
+
+	return nicks
+}
+
 // classifyReplayMention reports whether text contains a direct @nick mention or a
 // default broadcast mention (@all, @here, @channel, @everyone, @room).
-func classifyReplayMention(text, nick string) (bool, bool) {
+func classifyReplayMention(text string, nicks ...string) (bool, bool) {
 	if !strings.ContainsRune(text, '@') {
 		return false, false
 	}
@@ -2293,8 +2342,10 @@ func classifyReplayMention(text, nick string) (bool, bool) {
 			continue
 		}
 
-		if nick != "" && matchMentionToken(text, pos, nick) {
-			return true, false
+		for _, nick := range nicks {
+			if nick != "" && matchMentionToken(text, pos, nick) {
+				return true, false
+			}
 		}
 
 		if !broadcast && matchDefaultMentionToken(text, pos) {
@@ -2741,6 +2792,8 @@ func (u *User) replayHistoryEvents(brchannel *bridge.ChannelInfo, since int64, l
 
 	var res replayResult
 
+	mentionNicks := u.replayMentionNicks()
+
 	for _, event := range events {
 		var (
 			createAt                    int64
@@ -2753,7 +2806,7 @@ func (u *User) replayHistoryEvents(brchannel *bridge.ChannelInfo, since int64, l
 		switch e := event.Data.(type) {
 		case *bridge.ChannelMessageEvent:
 			createAt, text, nick, msgID, parentID, files = e.CreateAt, e.Text, u.sanitizeUserNick(e.Sender), e.MessageID, e.ParentID, e.Files
-			isSelfOrSystem = e.Sender == nil || e.Sender.Me || e.Sender.Nick == systemUser
+			isSelfOrSystem = e.Sender == nil || e.Sender.Me || nick == systemUser
 
 			if e.Sender.Me {
 				nick = u.Nick
@@ -2762,7 +2815,7 @@ func (u *User) replayHistoryEvents(brchannel *bridge.ChannelInfo, since int64, l
 			}
 		case *bridge.DirectMessageEvent:
 			createAt, text, nick, msgID, parentID, files = e.CreateAt, e.Text, u.sanitizeUserNick(e.Sender), e.MessageID, e.ParentID, e.Files
-			isSelfOrSystem = e.Sender == nil || e.Sender.Me || e.Sender.Nick == systemUser
+			isSelfOrSystem = e.Sender == nil || e.Sender.Me || nick == systemUser
 
 			if e.Sender.Me {
 				nick = u.Nick
@@ -2912,7 +2965,7 @@ func (u *User) replayHistoryEvents(brchannel *bridge.ChannelInfo, since int64, l
 			res.messages++
 
 			if !isSelfOrSystem && text != "" {
-				direct, broadcast := classifyReplayMention(text, u.Nick)
+				direct, broadcast := classifyReplayMention(text, mentionNicks...)
 				if direct {
 					res.directMentions++
 				} else if broadcast {

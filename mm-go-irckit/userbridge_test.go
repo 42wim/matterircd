@@ -1010,6 +1010,10 @@ func TestClassifyReplayMention(t *testing.T) {
 		{name: "direct mention", text: "hey @" + testBridgeUser + ", look", nick: testBridgeUser, direct: true},
 		{name: "direct case insensitive", text: "@TESTALICE: ping", nick: testBridgeUser, direct: true},
 		{name: "prefix not matched", text: "hey @" + testBridgeUser + "son", nick: testBridgeUser},
+		{name: "hyphenated username not matched", text: "hey @" + testBridgeUser + "-smith", nick: testBridgeUser},
+		{name: "dotted username not matched", text: "hey @" + testBridgeUser + ".smith", nick: testBridgeUser},
+		{name: "hyphenated broadcast not matched", text: "hey @all-hands and @all.team", nick: testBridgeUser},
+		{name: "sentence punctuation matched", text: "@" + testBridgeUser + " - please check", nick: testBridgeUser, direct: true},
 		{name: "email not matched", text: "mail bob@" + testBridgeUser + ".com or foo@all.com", nick: testBridgeUser},
 		{name: "broadcast all", text: "heads up @all!", nick: testBridgeUser, broadcast: true},
 		{name: "broadcast here", text: "@Here quick check", nick: testBridgeUser, broadcast: true},
@@ -1113,37 +1117,22 @@ func TestFormatSyncSummaryMentions(t *testing.T) {
 func TestReplaySyncHistoryCount(t *testing.T) {
 	const msgsChanID = "ch-msgs"
 
+	mkMsg := func(id, text string, ts int64, sender *bridge.UserInfo, files ...*bridge.File) *bridge.Event {
+		return &bridge.Event{
+			Data: &bridge.ChannelMessageEvent{
+				Text: text, ChannelID: msgsChanID, MessageID: id, CreateAt: ts, Sender: sender, Files: files,
+			},
+		}
+	}
+
 	eventsByChannel := map[string][]*bridge.Event{
 		"ch-empty": {},
 		msgsChanID: {
-			{
-				Data: &bridge.ChannelMessageEvent{
-					Text:      "hey @" + testBridgeUser + "\nwith second line",
-					ChannelID: msgsChanID,
-					MessageID: "m1",
-					CreateAt:  1700000000000,
-					Sender:    &bridge.UserInfo{Nick: "alice", User: "u1"},
-				},
-			},
-			{
-				Data: &bridge.ChannelMessageEvent{
-					Text:      "heads up @here",
-					ChannelID: msgsChanID,
-					MessageID: "m2",
-					CreateAt:  1700000001000,
-					Sender:    &bridge.UserInfo{Nick: "bob", User: "u2"},
-					Files:     []*bridge.File{{Name: "photo.png", Size: 1234}},
-				},
-			},
-			{
-				Data: &bridge.ChannelMessageEvent{
-					Text:      "self @all and @" + testBridgeUser + " ignored",
-					ChannelID: msgsChanID,
-					MessageID: "m3",
-					CreateAt:  1700000002000,
-					Sender:    &bridge.UserInfo{Nick: testBridgeUser, User: testBridgeUser, Me: true},
-				},
-			},
+			mkMsg("m1", "hey @"+testBridgeUser+"\nwith second line", 1700000000000, &bridge.UserInfo{Nick: "alice", User: "u1"}),
+			mkMsg("m2", "heads up @here", 1700000001000, &bridge.UserInfo{Nick: "bob", User: "u2"}, &bridge.File{Name: "photo.png", Size: 1234}),
+			mkMsg("m3", "self @all and @"+testBridgeUser+" ignored", 1700000002000, &bridge.UserInfo{Nick: testBridgeUser, User: testBridgeUser, Me: true}),
+			mkMsg("m4", "real user named system mentioning @"+testBridgeUser, 1700000003000, &bridge.UserInfo{Nick: systemUser, User: "u-real-system"}),
+			mkMsg("m5", "synthetic system notice @all ignored", 1700000004000, &bridge.UserInfo{Nick: systemUser}),
 		},
 	}
 
@@ -1154,6 +1143,7 @@ func TestReplaySyncHistoryCount(t *testing.T) {
 	}
 
 	u, _ := newRecordingTestUserBridge(t, "", br)
+	u.Nick = testBridgeUser + "_"
 
 	res, ok := u.replaySyncHistory(&bridge.ChannelInfo{ID: "ch-empty", Name: "empty"}, 1699999999000, "stored", false)
 	assert.True(t, ok)
@@ -1161,7 +1151,7 @@ func TestReplaySyncHistoryCount(t *testing.T) {
 
 	res, ok = u.replaySyncHistory(&bridge.ChannelInfo{ID: msgsChanID, Name: "general"}, 1699999999000, "stored", false)
 	assert.True(t, ok)
-	assert.Equal(t, replayResult{messages: 3, directMentions: 1, broadcastMentions: 1}, res)
+	assert.Equal(t, replayResult{messages: 5, directMentions: 2, broadcastMentions: 1}, res)
 
 	res, ok = u.replaySyncHistory(&bridge.ChannelInfo{ID: "ch-fail", Name: "broken"}, 1699999999000, "stored", false)
 	assert.False(t, ok)
