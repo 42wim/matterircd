@@ -2255,23 +2255,14 @@ func isMentionWordByte(b byte) bool {
 }
 
 func isMentionBoundaryEnd(text string, end int) bool {
-	if end >= len(text) {
-		return true
+	// '-' and '.' runs are valid username continuations when followed by another word
+	// character (e.g. @alice--smith, @all..hands), but sentence punctuation otherwise
+	// (e.g. "cc @channel...", "@alice - please check").
+	for end < len(text) && (text[end] == '-' || text[end] == '.') {
+		end++
 	}
 
-	b := text[end]
-	if isMentionWordByte(b) {
-		return false
-	}
-
-	// '-' and '.' are valid username characters when followed by another word character
-	// (e.g. @alice-smith, @all-hands, @alice.doe), but sentence punctuation otherwise
-	// (e.g. "cc @channel.", "@alice - please check").
-	if (b == '-' || b == '.') && end+1 < len(text) && isMentionWordByte(text[end+1]) {
-		return false
-	}
-
-	return true
+	return end >= len(text) || !isMentionWordByte(text[end])
 }
 
 func matchMentionToken(text string, start int, token string) bool {
@@ -2313,6 +2304,7 @@ func (u *User) replayMentionNicks() []string {
 	if u.br != nil {
 		if me := u.br.GetMe(); me != nil {
 			add(me.Nick)
+			add(me.Username)
 			add(u.sanitizeUserNick(me))
 		}
 	}

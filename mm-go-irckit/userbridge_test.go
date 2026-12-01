@@ -45,6 +45,7 @@ type replayTestBridge struct {
 
 	protocol        string
 	cfg             *config.Config
+	me              *bridge.UserInfo
 	channels        []*bridge.ChannelInfo
 	getChannelUsers func(ctx context.Context, channelID string) ([]*bridge.UserInfo, error)
 	getReplayEvents func(ctx context.Context, channelID string, since int64) []*bridge.Event
@@ -72,6 +73,10 @@ func (b *replayTestBridge) FormatterConfig() *config.FormatterConfig {
 }
 
 func (b *replayTestBridge) GetMe() *bridge.UserInfo {
+	if b.me != nil {
+		return b.me
+	}
+
 	return &bridge.UserInfo{User: testBridgeUser, Nick: testBridgeUser, TeamID: testBridgeTeam}
 }
 
@@ -1012,8 +1017,10 @@ func TestClassifyReplayMention(t *testing.T) {
 		{name: "prefix not matched", text: "hey @" + testBridgeUser + "son", nick: testBridgeUser},
 		{name: "hyphenated username not matched", text: "hey @" + testBridgeUser + "-smith", nick: testBridgeUser},
 		{name: "dotted username not matched", text: "hey @" + testBridgeUser + ".smith", nick: testBridgeUser},
+		{name: "consecutive punctuation username not matched", text: "hey @" + testBridgeUser + "--smith and @all..hands", nick: testBridgeUser},
 		{name: "hyphenated broadcast not matched", text: "hey @all-hands and @all.team", nick: testBridgeUser},
 		{name: "sentence punctuation matched", text: "@" + testBridgeUser + " - please check", nick: testBridgeUser, direct: true},
+		{name: "trailing ellipsis matched", text: "cc @channel...", nick: testBridgeUser, broadcast: true},
 		{name: "email not matched", text: "mail bob@" + testBridgeUser + ".com or foo@all.com", nick: testBridgeUser},
 		{name: "broadcast all", text: "heads up @all!", nick: testBridgeUser, broadcast: true},
 		{name: "broadcast here", text: "@Here quick check", nick: testBridgeUser, broadcast: true},
@@ -1033,6 +1040,27 @@ func TestClassifyReplayMention(t *testing.T) {
 			assert.Equal(t, tc.broadcast, broadcast)
 		})
 	}
+}
+
+func TestReplayMentionNicks(t *testing.T) {
+	br := &replayTestBridge{
+		me: &bridge.UserInfo{
+			User:     "u-me",
+			Nick:     "preferrednick",
+			Username: "mmusername",
+			TeamID:   testBridgeTeam,
+		},
+	}
+
+	u, _ := newRecordingTestUserBridge(t, "", br)
+	u.Nick = "ircnick"
+
+	nicks := u.replayMentionNicks()
+	assert.Equal(t, []string{"ircnick", "preferrednick", "mmusername"}, nicks)
+
+	direct, broadcast := classifyReplayMention("ping @mmusername", nicks...)
+	assert.True(t, direct)
+	assert.False(t, broadcast)
 }
 
 func TestFormatSyncSummary(t *testing.T) {
