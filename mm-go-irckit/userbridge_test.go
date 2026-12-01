@@ -16,6 +16,7 @@ import (
 
 	"github.com/42wim/matterircd/bridge"
 	"github.com/42wim/matterircd/config"
+	"github.com/42wim/matterircd/utils"
 	"github.com/sirupsen/logrus"
 	"github.com/sorcix/irc"
 	"github.com/spf13/pflag"
@@ -45,6 +46,7 @@ type replayTestBridge struct {
 
 	protocol        string
 	cfg             *config.Config
+	me              *bridge.UserInfo
 	channels        []*bridge.ChannelInfo
 	getChannelUsers func(ctx context.Context, channelID string) ([]*bridge.UserInfo, error)
 	getReplayEvents func(ctx context.Context, channelID string, since int64) []*bridge.Event
@@ -72,6 +74,10 @@ func (b *replayTestBridge) FormatterConfig() *config.FormatterConfig {
 }
 
 func (b *replayTestBridge) GetMe() *bridge.UserInfo {
+	if b.me != nil {
+		return b.me
+	}
+
 	return &bridge.UserInfo{User: testBridgeUser, Nick: testBridgeUser, TeamID: testBridgeTeam}
 }
 
@@ -994,4 +1000,196 @@ func TestFinishLoginNotice(t *testing.T) {
 
 	assert.True(t, u.loginReady.Load())
 	assert.Regexp(t, `login OK \(took [34]\.\d{2}s\)`, rc.take())
+}
+
+func TestClassifyReplayMention(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name      string
+		text      string
+		nick      string
+		direct    bool
+		broadcast bool
+	}{
+		{name: "no at sign", text: "hello world", nick: testBridgeUser},
+		{name: "direct mention", text: "hey @" + testBridgeUser + ", look", nick: testBridgeUser, direct: true},
+		{name: "direct case insensitive", text: "@TESTALICE: ping", nick: testBridgeUser, direct: true},
+		{name: "prefix not matched", text: "hey @" + testBridgeUser + "son", nick: testBridgeUser},
+		{name: "hyphenated username not matched", text: "hey @" + testBridgeUser + "-smith", nick: testBridgeUser},
+		{name: "dotted username not matched", text: "hey @" + testBridgeUser + ".smith", nick: testBridgeUser},
+		{name: "consecutive punctuation username not matched", text: "hey @" + testBridgeUser + "--smith and @all..hands", nick: testBridgeUser},
+		{name: "unicode suffix not matched", text: "hey @" + testBridgeUser + "é and @" + testBridgeUser + ".é and @allé", nick: testBridgeUser},
+		{name: "unicode prefix before at not matched", text: "café@" + testBridgeUser + " and café@all", nick: testBridgeUser},
+		{name: "matrix mxid and continuations not matched", text: "hi @" + testBridgeUser + ":other.example @" + testBridgeUser + "[other.example] @" + testBridgeUser + "/dev @" + testBridgeUser + "=work", nick: testBridgeUser},
+		{name: "reply context quotation ignored", text: "OK (re @" + testBridgeUser + ": heads up @here)", nick: testBridgeUser},
+		{name: "action reply context quotation ignored", text: "\x01ACTION nods (re @" + testBridgeUser + ": original)\x01", nick: testBridgeUser},
+		{name: "attachment reply context quotation ignored", text: "OK (re @" + testBridgeUser + ": original)" + utils.AttachmentMarkerEnd, nick: testBridgeUser},
+		{name: "mention before reply context still matched", text: "thanks @" + testBridgeUser + " (re @bob: original)", nick: testBridgeUser, direct: true},
+		{name: "hyphenated broadcast not matched", text: "hey @all-hands and @all.team", nick: testBridgeUser},
+		{name: "sentence punctuation matched", text: "@" + testBridgeUser + " - please check", nick: testBridgeUser, direct: true},
+		{name: "trailing ellipsis matched", text: "cc @channel...", nick: testBridgeUser, broadcast: true},
+		{name: "email not matched", text: "mail bob@" + testBridgeUser + ".com or foo@all.com", nick: testBridgeUser},
+		{name: "broadcast all", text: "heads up @all!", nick: testBridgeUser, broadcast: true},
+		{name: "broadcast here", text: "@Here quick check", nick: testBridgeUser, broadcast: true},
+		{name: "broadcast channel", text: "cc @channel.", nick: testBridgeUser, broadcast: true},
+		{name: "broadcast everyone", text: "hi @everyone", nick: testBridgeUser, broadcast: true},
+		{name: "broadcast room", text: "hi @room", nick: testBridgeUser, broadcast: true},
+		{name: "defanged broadcast ignored", text: "hi @-all and @\u200chere", nick: testBridgeUser},
+		{name: "both prefers direct", text: "@here and @" + testBridgeUser + " please check", nick: testBridgeUser, direct: true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			direct, broadcast := classifyReplayMention(tc.text, tc.nick)
+			assert.Equal(t, tc.direct, direct)
+			assert.Equal(t, tc.broadcast, broadcast)
+		})
+	}
+}
+
+func TestReplayMentionNicks(t *testing.T) {
+	br := &replayTestBridge{
+		me: &bridge.UserInfo{
+			User:     "u-me",
+			Nick:     "preferrednick",
+			Username: "mmusername",
+			TeamID:   testBridgeTeam,
+		},
+	}
+
+	u, _ := newRecordingTestUserBridge(t, "", br)
+	u.Nick = "ircnick"
+
+	nicks := u.replayMentionNicks()
+	assert.Equal(t, []string{"ircnick", "preferrednick", "mmusername"}, nicks)
+
+	direct, broadcast := classifyReplayMention("ping @mmusername", nicks...)
+	assert.True(t, direct)
+	assert.False(t, broadcast)
+}
+
+func TestFormatSyncSummary(t *testing.T) {
+	t.Parallel()
+
+	t.Run("all empty without skipped", func(t *testing.T) {
+		t.Parallel()
+
+		stats := &syncStats{totalChannels: 2, totalDMs: 1}
+		stats.addSynced(false, replayResult{})
+		stats.addSynced(false, replayResult{})
+		stats.addSynced(true, replayResult{})
+
+		assert.Equal(t,
+			"channel synchronization completed: 3 total (2 channels, 1 DMs/GMs), 3 synced (2 channels, 1 DMs/GMs; 3 empty), 0 msgs replayed (took 0.43s)",
+			formatSyncSummary(stats, 430*time.Millisecond),
+		)
+	})
+
+	t.Run("mixed messages mentions empty and skipped", func(t *testing.T) {
+		t.Parallel()
+
+		stats := &syncStats{totalChannels: 121, totalDMs: 362}
+		for range 10 {
+			stats.addSynced(false, replayResult{messages: 12})
+		}
+
+		for range 52 {
+			stats.addSynced(false, replayResult{})
+		}
+
+		stats.addSynced(true, replayResult{messages: 11, directMentions: 3})
+		stats.addSynced(true, replayResult{messages: 11, broadcastMentions: 2})
+
+		for range 3 {
+			stats.addSynced(true, replayResult{})
+		}
+
+		stats.skippedLazy.Store(59)
+		stats.skippedDormant.Store(357)
+
+		assert.Equal(t,
+			"channel synchronization completed: 483 total (121 channels, 362 DMs/GMs), 67 synced (62 channels, 5 DMs/GMs; 55 empty), 142 msgs replayed (5 mentions: 3 direct, 2 broadcast), skipped: 59 lazy-join, 357 dormant DMs/GMs (took 24.33s)",
+			formatSyncSummary(stats, 24330*time.Millisecond),
+		)
+	})
+
+	t.Run("none synced", func(t *testing.T) {
+		t.Parallel()
+
+		stats := &syncStats{totalChannels: 2, totalDMs: 3}
+		stats.skippedLazy.Store(2)
+		stats.skippedDormant.Store(3)
+
+		assert.Equal(t,
+			"channel synchronization completed: 5 total (2 channels, 3 DMs/GMs), 0 synced, 0 msgs replayed, skipped: 2 lazy-join, 3 dormant DMs/GMs (took 0.10s)",
+			formatSyncSummary(stats, 100*time.Millisecond),
+		)
+	})
+}
+
+func TestFormatSyncSummaryMentions(t *testing.T) {
+	t.Parallel()
+
+	directOne := &syncStats{totalChannels: 1}
+	directOne.addSynced(false, replayResult{messages: 4, directMentions: 1})
+	assert.Contains(t, formatSyncSummary(directOne, time.Second), "4 msgs replayed (1 direct mention)")
+
+	directMany := &syncStats{totalChannels: 1}
+	directMany.addSynced(false, replayResult{messages: 4, directMentions: 3})
+	assert.Contains(t, formatSyncSummary(directMany, time.Second), "4 msgs replayed (3 direct mentions)")
+
+	broadcastOne := &syncStats{totalChannels: 1}
+	broadcastOne.addSynced(false, replayResult{messages: 4, broadcastMentions: 1})
+	assert.Contains(t, formatSyncSummary(broadcastOne, time.Second), "4 msgs replayed (1 broadcast mention)")
+
+	broadcastMany := &syncStats{totalChannels: 1}
+	broadcastMany.addSynced(false, replayResult{messages: 4, broadcastMentions: 2})
+	assert.Contains(t, formatSyncSummary(broadcastMany, time.Second), "4 msgs replayed (2 broadcast mentions)")
+}
+
+func TestReplaySyncHistoryCount(t *testing.T) {
+	const msgsChanID = "ch-msgs"
+
+	mkMsg := func(id, text string, ts int64, sender *bridge.UserInfo, files ...*bridge.File) *bridge.Event {
+		return &bridge.Event{
+			Data: &bridge.ChannelMessageEvent{
+				Text: text, ChannelID: msgsChanID, MessageID: id, CreateAt: ts, Sender: sender, Files: files,
+			},
+		}
+	}
+
+	eventsByChannel := map[string][]*bridge.Event{
+		"ch-empty": {},
+		msgsChanID: {
+			mkMsg("m1", "hey @"+testBridgeUser+"\nwith second line", 1700000000000, &bridge.UserInfo{Nick: "alice", User: "u1"}),
+			mkMsg("m2", "heads up @here", 1700000001000, &bridge.UserInfo{Nick: "bob", User: "u2"}, &bridge.File{Name: "photo.png", Size: 1234}),
+			mkMsg("m3", "self @all and @"+testBridgeUser+" ignored", 1700000002000, &bridge.UserInfo{Nick: testBridgeUser, User: testBridgeUser, Me: true}),
+			mkMsg("m4", "real user named system mentioning @"+testBridgeUser, 1700000003000, &bridge.UserInfo{Nick: systemUser, User: "u-real-system"}),
+			mkMsg("m5", "synthetic system notice @all ignored", 1700000004000, &bridge.UserInfo{Nick: systemUser}),
+		},
+	}
+
+	br := &replayTestBridge{
+		getReplayEvents: func(_ context.Context, channelID string, _ int64) []*bridge.Event {
+			return eventsByChannel[channelID]
+		},
+	}
+
+	u, _ := newRecordingTestUserBridge(t, "", br)
+	u.Nick = testBridgeUser + "_"
+
+	res, ok := u.replaySyncHistory(&bridge.ChannelInfo{ID: "ch-empty", Name: "empty"}, 1699999999000, "stored", false)
+	assert.True(t, ok)
+	assert.Equal(t, replayResult{}, res)
+
+	res, ok = u.replaySyncHistory(&bridge.ChannelInfo{ID: msgsChanID, Name: "general"}, 1699999999000, "stored", false)
+	assert.True(t, ok)
+	assert.Equal(t, replayResult{messages: 5, directMentions: 2, broadcastMentions: 1}, res)
+
+	res, ok = u.replaySyncHistory(&bridge.ChannelInfo{ID: "ch-fail", Name: "broken"}, 1699999999000, "stored", false)
+	assert.False(t, ok)
+	assert.Equal(t, replayResult{}, res)
 }
