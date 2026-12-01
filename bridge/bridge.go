@@ -342,3 +342,11 @@ type Message struct {
 type SharedConfigurer interface {
 	SharedConfig() *config.SharedConfig
 }
+
+// ActivityRefresher is optionally implemented by bridges that support a
+// non-manual anti-idle heartbeat (refreshing server activity without overriding
+// manually set away/dnd/offline states or marking channels read).
+// Bridges that do not implement this fall back to SetStatus(ctx, "online").
+type ActivityRefresher interface {
+	RefreshActivity(ctx context.Context) error
+}

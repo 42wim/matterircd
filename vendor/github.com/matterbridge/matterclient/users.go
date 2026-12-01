@@ -1096,6 +1096,12 @@ func (m *Client) UpdateStatus(ctx context.Context, userID string, status string)
 		if err == nil {
 			m.SetUserStatus(userID, status, false)
 
+			// PUT /users/{id}/status does not call UpdateLastActivityAtIfNeeded on the
+			// server, leaving webConn.lastUserActivityAt stale when returning online.
+			if status == model.StatusOnline && m.User != nil && userID == m.User.Id {
+				_, _, _ = m.Client.GetMe(ctx, "")
+			}
+
 			return nil
 		}
 
@@ -1406,4 +1412,52 @@ func (m *Client) WsGetStatusesByIds(userIDs []string) {
 
 		_ = wsSafely(func() { ws.GetStatusesByIds(batch) })
 	}
+}
+
+// WsUpdateActiveStatus sends Mattermost's user_update_active_status WebSocket
+// action. With manual=false, Mattermost refreshes status.LastActivityAt and
+// restores online from automatic away while preserving manually set statuses
+// (away, dnd, offline, ooo).
+func (m *Client) WsUpdateActiveStatus(active, manual bool) error {
+	ws, connected := m.wsSnapshot()
+	if ws == nil || !connected {
+		return errors.New("websocket not connected")
+	}
+
+	data := map[string]any{
+		"user_is_active": active,
+		"manual":         manual,
+	}
+
+	m.logger.Tracef("WsUpdateActiveStatus: user_is_active=%t manual=%t", active, manual)
+
+	return wsSafely(func() { ws.SendMessage("user_update_active_status", data) })
+}
+
+// RefreshActivity refreshes Mattermost presence without overriding manually set
+// statuses (away, dnd, offline, ooo) and without marking any channel as read.
+//
+// Mattermost tracks status.LastActivityAt and per-WebSocket lastUserActivityAt
+// separately: WsUpdateActiveStatus(true, false) refreshes status.LastActivityAt
+// across the cluster while respecting status.Manual, and GET /api/v4/users/me
+// (without an ETag) invokes UpdateLastActivityAtIfNeeded so another client
+// disconnecting on the same hub does not rewind status to away.
+func (m *Client) RefreshActivity(ctx context.Context) error {
+	err := m.WsUpdateActiveStatus(true, false)
+	if err != nil {
+		return err
+	}
+
+	if m.Client == nil {
+		return nil
+	}
+
+	_, _, err = m.Client.GetMe(ctx, "")
+	if err != nil {
+		m.logger.Debugf("RefreshActivity: GetMe failed: %v", err)
+
+		return err
+	}
+
+	return nil
 }

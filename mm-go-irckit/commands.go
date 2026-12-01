@@ -55,9 +55,26 @@ func (cmds commands) Run(s Server, u *User, msg *irc.Message) error {
 	}
 
 	err := cmd.Call(s, u, msg)
-	if err == nil && msg.Command == irc.PRIVMSG {
+	if err == nil && msg.Command == irc.PRIVMSG && !isLocalPrivMsg(s, msg) {
 		u.touchActivity()
 	}
 
 	return err
+}
+
+func isLocalPrivMsg(s Server, msg *irc.Message) bool {
+	if len(msg.Params) == 0 {
+		return true
+	}
+
+	target := msg.Params[0]
+	if target == "&users" || target == "&messages" { //nolint:goconst
+		return true
+	}
+
+	if toUser, ok := s.HasUser(target); ok && toUser.Conn == nil && toUser.Host == serviceName {
+		return true
+	}
+
+	return false
 }

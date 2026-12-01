@@ -1344,9 +1344,16 @@ func (u *User) handleStatusChangeEvent(event *bridge.StatusChangeEvent) {
 
 func (u *User) handleSelfStatusChangeEvent(event *bridge.StatusChangeEvent) {
 	status := baseStatus(event.Status)
-	u.setSelfStatus(status)
+	syncAway := u.cfg.Current().SyncAwayStatus
 
-	if !u.cfg.Current().SyncAwayStatus {
+	// When SyncAwayStatus is disabled, ignore remote "away" in selfStatus so
+	// automatic server idle timeouts do not permanently lock out anti-idle,
+	// while still respecting explicit remote states such as dnd and offline.
+	if syncAway || status != statusAway {
+		u.setSelfStatus(status)
+	}
+
+	if !syncAway {
 		if classifySelfStatus(status) == selfStatusOnline && !u.br.HasCustomStatus(event.UserID) {
 			u.ResetAwayNotified()
 		}

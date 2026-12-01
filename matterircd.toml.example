@@ -230,7 +230,7 @@ gops = false
 # channel. This prevents Mattermost from clearing mobile app notifications
 # instantly. (default false)
 #DisableAutoView = false
-# Periodically refresh online presence via SetStatus when not away/offline and
+# Periodically refresh online presence when not away/offline and
 # idle on IRC (applies to all bridges). On Mattermost defaults to !DisableAutoView;
 # on other bridges defaults to false.
 #AntiIdle = true
