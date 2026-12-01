@@ -16,6 +16,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	bolt "go.etcd.io/bbolt"
 
@@ -2250,19 +2252,38 @@ func (s *syncStats) addSynced(isDM bool, res replayResult) {
 	}
 }
 
-func isMentionWordByte(b byte) bool {
-	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+func isMentionWordRune(r rune) bool {
+	return unicode.IsLetter(r) || unicode.IsDigit(r) || unicode.IsMark(r) || r == '_'
+}
+
+func isMentionContinuationByte(b byte) bool {
+	return b == '-' || b == '.' || b == ':' || b == '/' || b == '=' || b == '['
 }
 
 func isMentionBoundaryEnd(text string, end int) bool {
-	// '-' and '.' runs are valid username continuations when followed by another word
-	// character (e.g. @alice--smith, @all..hands), but sentence punctuation otherwise
-	// (e.g. "cc @channel...", "@alice - please check").
-	for end < len(text) && (text[end] == '-' || text[end] == '.') {
+	// Continuation punctuation runs (e.g. @alice--smith, @all..hands, @alice:other.example,
+	// @alice[other.example], @alice/dev, @alice=work) are part of a longer identifier when
+	// followed by a word rune, but sentence punctuation otherwise (e.g. "cc @channel...",
+	// "@alice: hello", "@alice - please check").
+	for end < len(text) && isMentionContinuationByte(text[end]) {
 		end++
 	}
 
-	return end >= len(text) || !isMentionWordByte(text[end])
+	if end >= len(text) {
+		return true
+	}
+
+	r, _ := utf8.DecodeRuneInString(text[end:])
+
+	return !isMentionWordRune(r)
+}
+
+func stripReplyContext(text string) string {
+	if idx := strings.LastIndex(text, " (re @"); idx >= 0 && strings.HasSuffix(text, ")") {
+		return text[:idx]
+	}
+
+	return text
 }
 
 func matchMentionToken(text string, start int, token string) bool {
@@ -2315,6 +2336,7 @@ func (u *User) replayMentionNicks() []string {
 // classifyReplayMention reports whether text contains a direct @nick mention or a
 // default broadcast mention (@all, @here, @channel, @everyone, @room).
 func classifyReplayMention(text string, nicks ...string) (bool, bool) {
+	text = stripReplyContext(text)
 	if !strings.ContainsRune(text, '@') {
 		return false, false
 	}
@@ -2330,8 +2352,11 @@ func classifyReplayMention(text string, nicks ...string) (bool, bool) {
 		idx := pos + rel
 		pos = idx + 1
 
-		if idx > 0 && isMentionWordByte(text[idx-1]) {
-			continue
+		if idx > 0 {
+			prev, _ := utf8.DecodeLastRuneInString(text[:idx])
+			if isMentionWordRune(prev) {
+				continue
+			}
 		}
 
 		for _, nick := range nicks {
