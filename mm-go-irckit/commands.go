@@ -73,6 +73,10 @@ func isLocalPrivMsg(s Server, msg *irc.Message) bool {
 		return true
 	}
 
+	if _, ok := s.HasChannel(target); ok {
+		return false
+	}
+
 	if toUser, ok := s.HasUser(target); ok && toUser.Conn == nil && toUser.Host == serviceName {
 		return true
 	}

@@ -72,8 +72,10 @@ func (u *User) syncInitialSelfStatus(br bridge.Bridger) {
 
 	// Do not lock out anti-idle on initial "offline" at login time (presence may
 	// not have propagated yet), or on remote "away" when SyncAwayStatus is off
-	// (backends omit whether away was automatic or manual).
-	if base != "" && base != statusOffline && (syncAway || base != statusAway) {
+	// and the bridge implements ActivityRefresher (non-manual heartbeat that
+	// preserves manual away while recovering from automatic away).
+	_, refreshes := br.(bridge.ActivityRefresher)
+	if base != "" && base != statusOffline && (syncAway || !refreshes || base != statusAway) {
 		u.setSelfStatus(base)
 	}
 

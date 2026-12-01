@@ -222,6 +222,17 @@ func TestAntiIdleRemoteAwayWithSyncDisabled(t *testing.T) {
 
 	_ = u.antiIdleStep(t.Context(), br, interval)
 	assert.Equal(t, 2, br.refreshCalls)
+
+	// Non-ActivityRefresher bridges still pause on remote "away" with SyncAwayStatus = false
+	// so SetStatus("online") does not override a manually set away status.
+	brFallback := &replayTestBridge{protocol: serviceMatrix}
+	uFallback, _ := newTestUserBridge(t, "SyncAwayStatus = false\n", brFallback)
+
+	uFallback.handleStatusChangeEvent(&bridge.StatusChangeEvent{UserID: testBridgeUser, Status: statusAway})
+	assert.False(t, uFallback.away.Load())
+
+	_ = uFallback.antiIdleStep(t.Context(), brFallback, interval)
+	assert.Empty(t, brFallback.statusCalls)
 }
 
 func TestSyncInitialSelfStatus(t *testing.T) {

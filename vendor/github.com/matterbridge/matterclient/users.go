@@ -1393,18 +1393,22 @@ func (m *Client) WsGetStatuses() {
 	sendCtx, cancel := m.wsSendContext()
 	defer cancel()
 
-	_ = wsSend(sendCtx, sem, func() { ws.GetStatuses() })
+	_ = m.wsSend(sendCtx, ws, sem, func() { ws.GetStatuses() })
 }
 
 // WsGetStatusesByIds requests statuses for specific user IDs in batches over the WebSocket.
 func (m *Client) WsGetStatusesByIds(userIDs []string) {
-	m.wsGetStatusesByIds(m.sessionContext(), userIDs)
+	_ = m.wsGetStatusesByIds(m.sessionContext(), userIDs)
 }
 
-func (m *Client) wsGetStatusesByIds(ctx context.Context, userIDs []string) {
+func (m *Client) wsGetStatusesByIds(ctx context.Context, userIDs []string) error {
+	if len(userIDs) == 0 {
+		return nil
+	}
+
 	ws, sem, connected := m.wsSendSnapshot()
-	if ws == nil || !connected || len(userIDs) == 0 {
-		return
+	if ws == nil || !connected {
+		return errors.New("websocket not connected")
 	}
 
 	m.logger.Debugf("WsGetStatusesByIds: requesting statuses for %d users", len(userIDs))
@@ -1420,16 +1424,18 @@ func (m *Client) wsGetStatusesByIds(ctx context.Context, userIDs []string) {
 		m.logger.Tracef("WsGetStatusesByIds: batch %d-%d of %d: %v", i+1, end, len(userIDs), batch)
 
 		sendCtx, cancel := context.WithTimeout(ctx, wsSendTimeout)
-		err := wsSend(sendCtx, sem, func() { ws.GetStatusesByIds(batch) })
+		err := m.wsSend(sendCtx, ws, sem, func() { ws.GetStatusesByIds(batch) })
 
 		cancel()
 
 		if err != nil {
 			m.logger.Debugf("WsGetStatusesByIds: send failed: %v", err)
 
-			return
+			return err
 		}
 	}
+
+	return nil
 }
 
 func (m *Client) wsUpdateActiveStatus(ctx context.Context, active, manual bool) error {
@@ -1445,7 +1451,7 @@ func (m *Client) wsUpdateActiveStatus(ctx context.Context, active, manual bool) 
 
 	m.logger.Tracef("WsUpdateActiveStatus: user_is_active=%t manual=%t", active, manual)
 
-	return wsSend(ctx, sem, func() { ws.SendMessage("user_update_active_status", data) })
+	return m.wsSend(ctx, ws, sem, func() { ws.SendMessage("user_update_active_status", data) })
 }
 
 // WsUpdateActiveStatus sends Mattermost's user_update_active_status WebSocket
@@ -1468,7 +1474,11 @@ func (m *Client) WsUpdateActiveStatus(active, manual bool) error {
 // (without an ETag) invokes UpdateLastActivityAtIfNeeded so another client
 // disconnecting on the same hub does not rewind status to away.
 func (m *Client) RefreshActivity(ctx context.Context) error {
-	err := m.wsUpdateActiveStatus(ctx, true, false)
+	wsCtx, cancel := context.WithTimeout(ctx, wsSendTimeout)
+	err := m.wsUpdateActiveStatus(wsCtx, true, false)
+
+	cancel()
+
 	if err != nil {
 		return err
 	}
@@ -1478,12 +1488,23 @@ func (m *Client) RefreshActivity(ctx context.Context) error {
 		return nil
 	}
 
-	_, _, err = client.GetMe(ctx, "")
-	if err != nil {
+	retryCount := 0
+
+	for {
+		_, resp, err := client.GetMe(ctx, "")
+		if err == nil {
+			return nil
+		}
+
+		shouldRetry, hErr := m.HandleRetry(ctx, "GetMe", err, retryCount, 2, resp)
+		if hErr == nil && shouldRetry {
+			retryCount++
+
+			continue
+		}
+
 		m.logger.Debugf("RefreshActivity: GetMe failed: %v", err)
 
 		return err
 	}
-
-	return nil
 }
