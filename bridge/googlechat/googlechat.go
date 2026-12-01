@@ -969,8 +969,25 @@ func (g *GoogleChat) GetChannelName(_ context.Context, channelID string) string 
 	return "#" + g.ircChannelName(channelID)
 }
 
-func (g *GoogleChat) GetChannelID(_ context.Context, name, _ string) string {
-	return g.conversationIDByName(name)
+func (g *GoogleChat) GetChannelID(ctx context.Context, name, _ string) string {
+	if id := g.conversationIDByName(name); id != "" {
+		return id
+	}
+
+	if strings.HasPrefix(name, "#") {
+		return ""
+	}
+
+	clean := strings.TrimSpace(name)
+	if id := g.GetDMChannelID(ctx, clean); id != "" {
+		return id
+	}
+
+	if uid := g.userIDForNick(clean); uid != "" {
+		return g.GetDMChannelID(ctx, uid)
+	}
+
+	return ""
 }
 
 func (g *GoogleChat) GetLastViewedAt(_ context.Context, channelID string) int64 {
