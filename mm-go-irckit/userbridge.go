@@ -57,17 +57,19 @@ const (
 )
 
 type UserBridge struct {
-	Srv          Server
-	Credentials  bridge.Credentials
-	br           bridge.Bridger
-	inprogress   atomic.Bool
-	eventChan    chan *bridge.Event
-	away         atomic.Bool
-	selfStatus   atomic.Int32
-	statusMu     sync.Mutex
-	lastActivity atomic.Int64
-	quitting     atomic.Bool
-	disconnected atomic.Bool
+	Srv              Server
+	Credentials      bridge.Credentials
+	br               bridge.Bridger
+	inprogress       atomic.Bool
+	eventChan        chan *bridge.Event
+	away             atomic.Bool
+	selfStatus       atomic.Int32
+	statusMu         sync.Mutex
+	lastActivity     atomic.Int64
+	lastReactiveWake atomic.Int64
+	antiIdleWake     chan struct{}
+	quitting         atomic.Bool
+	disconnected     atomic.Bool
 
 	eventLoopMutex   sync.Mutex
 	eventLoopStarted bool
@@ -146,6 +148,7 @@ func NewUserBridge(c net.Conn, srv Server, cfg *config.Config, dbs map[string]*b
 	u.savedSinceSnap = make(map[string]savedSinceSnapshot)
 	u.repliedThreads = make(map[string][]string)
 	u.eventChan = make(chan *bridge.Event, eventChanBufferSize)
+	u.antiIdleWake = make(chan struct{}, 1)
 
 	initialMap := make(map[string]struct{})
 	u.requestedChannels.Store(&initialMap)
@@ -1344,6 +1347,16 @@ func (u *User) handleStatusChangeEvent(event *bridge.StatusChangeEvent) {
 	}
 }
 
+func (u *User) handleSelfStatusNoSync(userID, status string, refreshes bool) {
+	if refreshes && status == statusAway && !u.away.Load() && u.antiIdleInterval() > 0 {
+		u.wakeAntiIdle()
+	}
+
+	if classifySelfStatus(status) == selfStatusOnline && !u.br.HasCustomStatus(userID) {
+		u.ResetAwayNotified()
+	}
+}
+
 func (u *User) handleSelfStatusChangeEvent(event *bridge.StatusChangeEvent) {
 	status := baseStatus(event.Status)
 	syncAway := u.cfg.Current().SyncAwayStatus
@@ -1362,9 +1375,7 @@ func (u *User) handleSelfStatusChangeEvent(event *bridge.StatusChangeEvent) {
 	}
 
 	if !syncAway {
-		if classifySelfStatus(status) == selfStatusOnline && !u.br.HasCustomStatus(event.UserID) {
-			u.ResetAwayNotified()
-		}
+		u.handleSelfStatusNoSync(event.UserID, status, refreshes)
 
 		return
 	}

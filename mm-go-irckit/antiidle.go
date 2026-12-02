@@ -57,6 +57,17 @@ func (u *User) touchActivity() {
 	u.lastActivity.Store(time.Now().UnixNano())
 }
 
+func (u *User) wakeAntiIdle() {
+	if u.antiIdleWake == nil {
+		return
+	}
+
+	select {
+	case u.antiIdleWake <- struct{}{}:
+	default:
+	}
+}
+
 func (u *User) syncInitialSelfStatus(br bridge.Bridger) {
 	u.away.Store(false)
 	u.setSelfStatus("")
@@ -107,7 +118,7 @@ func (u *User) shouldSkipAntiIdle() bool {
 	return u.getSelfStatus() == selfStatusNonOnline
 }
 
-func (u *User) antiIdleStep(ctx context.Context, br bridge.Bridger, interval time.Duration) time.Duration {
+func (u *User) antiIdleStep(ctx context.Context, br bridge.Bridger, interval time.Duration, force bool) time.Duration {
 	u.statusMu.Lock()
 	defer u.statusMu.Unlock()
 
@@ -115,10 +126,12 @@ func (u *User) antiIdleStep(ctx context.Context, br bridge.Bridger, interval tim
 		return interval
 	}
 
-	if lastAct := u.lastActivity.Load(); lastAct > 0 {
-		elapsed := time.Since(time.Unix(0, lastAct))
-		if elapsed >= 0 && elapsed < interval {
-			return interval - elapsed
+	if !force {
+		if lastAct := u.lastActivity.Load(); lastAct > 0 {
+			elapsed := time.Since(time.Unix(0, lastAct))
+			if elapsed >= 0 && elapsed < interval {
+				return interval - elapsed
+			}
 		}
 	}
 
@@ -192,6 +205,21 @@ func (u *User) runAntiIdle(ctx context.Context, br bridge.Bridger) {
 				currentInterval = newInterval
 				timerCh = armTimer(&timer, currentInterval)
 			}
+		case <-u.antiIdleWake:
+			if last := u.lastReactiveWake.Load(); last > 0 && time.Since(time.Unix(0, last)) < minAntiIdleInterval {
+				continue
+			}
+
+			currentInterval = u.antiIdleInterval()
+			if currentInterval <= 0 {
+				timerCh = armTimer(&timer, 0)
+
+				continue
+			}
+
+			u.lastReactiveWake.Store(time.Now().UnixNano())
+			next := u.antiIdleStep(ctx, br, currentInterval, true)
+			timerCh = armTimer(&timer, next)
 		case <-timerCh:
 			currentInterval = u.antiIdleInterval()
 			if currentInterval <= 0 {
@@ -200,7 +228,7 @@ func (u *User) runAntiIdle(ctx context.Context, br bridge.Bridger) {
 				continue
 			}
 
-			next := u.antiIdleStep(ctx, br, currentInterval)
+			next := u.antiIdleStep(ctx, br, currentInterval, false)
 			timerCh = armTimer(&timer, next)
 		}
 	}

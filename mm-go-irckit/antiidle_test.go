@@ -2,6 +2,7 @@ package irckit
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -73,7 +74,7 @@ func TestAntiIdleStepSkipsWhenAwayOrOffline(t *testing.T) {
 	interval := 3 * time.Minute
 
 	// Online and idle -> sends SetStatus("online").
-	next := u.antiIdleStep(t.Context(), br, interval)
+	next := u.antiIdleStep(t.Context(), br, interval, false)
 	assert.Equal(t, interval, next)
 	assert.Equal(t, []string{statusOnline}, br.statusCalls)
 
@@ -82,7 +83,7 @@ func TestAntiIdleStepSkipsWhenAwayOrOffline(t *testing.T) {
 
 	assert.Equal(t, []string{statusOnline, statusAway}, br.statusCalls)
 
-	_ = u.antiIdleStep(t.Context(), br, interval)
+	_ = u.antiIdleStep(t.Context(), br, interval, false)
 	assert.Equal(t, []string{statusOnline, statusAway}, br.statusCalls)
 
 	// Un-AWAY -> updates status and activity; once idle again, anti-idle resumes.
@@ -92,27 +93,27 @@ func TestAntiIdleStepSkipsWhenAwayOrOffline(t *testing.T) {
 
 	// Clear activity to simulate idle period elapsed.
 	u.lastActivity.Store(0)
-	_ = u.antiIdleStep(t.Context(), br, interval)
+	_ = u.antiIdleStep(t.Context(), br, interval, false)
 	assert.Equal(t, []string{statusOnline, statusAway, statusOnline, statusOnline}, br.statusCalls)
 
 	// Bridge reports offline (with suffix) -> u.away stays false, but selfStatus skips anti-idle.
 	u.handleStatusChangeEvent(&bridge.StatusChangeEvent{UserID: testBridgeUser, Status: "offline (last seen 1m ago)"})
 	assert.False(t, u.away.Load())
 
-	_ = u.antiIdleStep(t.Context(), br, interval)
+	_ = u.antiIdleStep(t.Context(), br, interval, false)
 	assert.Len(t, br.statusCalls, 4)
 
 	// Bridge reports dnd -> also skips anti-idle.
 	u.handleStatusChangeEvent(&bridge.StatusChangeEvent{UserID: testBridgeUser, Status: testStatusDnd})
 
-	_ = u.antiIdleStep(t.Context(), br, interval)
+	_ = u.antiIdleStep(t.Context(), br, interval, false)
 	assert.Len(t, br.statusCalls, 4)
 
 	// Bridge reports online (with suffix) -> un-aways and resumes anti-idle.
 	u.handleStatusChangeEvent(&bridge.StatusChangeEvent{UserID: testBridgeUser, Status: "online (Local time: 12:00)"})
 	assert.False(t, u.away.Load())
 
-	_ = u.antiIdleStep(t.Context(), br, interval)
+	_ = u.antiIdleStep(t.Context(), br, interval, false)
 	assert.Len(t, br.statusCalls, 5)
 	assert.Equal(t, statusOnline, br.statusCalls[4])
 }
@@ -122,6 +123,8 @@ type refreshableTestBridge struct {
 
 	initialStatus string
 	refreshCalls  int
+	refreshCh     chan struct{}
+	msgErr        error
 }
 
 func (b *refreshableTestBridge) StatusUser(ctx context.Context, userID string) (string, error) {
@@ -135,9 +138,57 @@ func (b *refreshableTestBridge) StatusUser(ctx context.Context, userID string) (
 func (b *refreshableTestBridge) RefreshActivity(_ context.Context) error {
 	b.mu.Lock()
 	b.refreshCalls++
+	ch := b.refreshCh
 	b.mu.Unlock()
 
+	if ch != nil {
+		select {
+		case ch <- struct{}{}:
+		default:
+		}
+	}
+
 	return nil
+}
+
+func (b *refreshableTestBridge) MsgChannel(_ context.Context, _, _ string) (string, error) {
+	if b.msgErr != nil {
+		return "", b.msgErr
+	}
+
+	return "post-1", nil
+}
+
+func (b *refreshableTestBridge) MsgUser(_ context.Context, _, _ string) (string, error) {
+	if b.msgErr != nil {
+		return "", b.msgErr
+	}
+
+	return "dm-1", nil
+}
+
+func (b *refreshableTestBridge) MsgChannelThread(_ context.Context, _, _, _ string) (string, error) {
+	if b.msgErr != nil {
+		return "", b.msgErr
+	}
+
+	return "thread-1", nil
+}
+
+func (b *refreshableTestBridge) AddReaction(_ context.Context, _, _ string) error {
+	return nil
+}
+
+func (b *refreshableTestBridge) ModifyPost(_ context.Context, _, _ string) error {
+	return nil
+}
+
+func (b *refreshableTestBridge) GetChannelID(_ context.Context, _, _ string) string {
+	return "dm-chan-1"
+}
+
+func (b *refreshableTestBridge) GetDMChannelID(_ context.Context, _ string) string {
+	return "dm-chan-1"
 }
 
 func TestAntiIdleStepUsesActivityRefresher(t *testing.T) {
@@ -149,7 +200,7 @@ func TestAntiIdleStepUsesActivityRefresher(t *testing.T) {
 	interval := 3 * time.Minute
 
 	// Online and idle -> calls RefreshActivity instead of SetStatus.
-	next := u.antiIdleStep(t.Context(), br, interval)
+	next := u.antiIdleStep(t.Context(), br, interval, false)
 	assert.Equal(t, interval, next)
 	assert.Equal(t, 1, br.refreshCalls)
 	assert.Empty(t, br.statusCalls)
@@ -159,7 +210,7 @@ func TestAntiIdleStepUsesActivityRefresher(t *testing.T) {
 
 	assert.Equal(t, []string{statusAway}, br.statusCalls)
 
-	_ = u.antiIdleStep(t.Context(), br, interval)
+	_ = u.antiIdleStep(t.Context(), br, interval, false)
 	assert.Equal(t, 1, br.refreshCalls)
 
 	// Un-AWAY resumes RefreshActivity once idle again.
@@ -168,13 +219,13 @@ func TestAntiIdleStepUsesActivityRefresher(t *testing.T) {
 	assert.Equal(t, []string{statusAway, statusOnline}, br.statusCalls)
 
 	u.lastActivity.Store(0)
-	_ = u.antiIdleStep(t.Context(), br, interval)
+	_ = u.antiIdleStep(t.Context(), br, interval, false)
 	assert.Equal(t, 2, br.refreshCalls)
 
 	// Remote DND skips RefreshActivity.
 	u.handleStatusChangeEvent(&bridge.StatusChangeEvent{UserID: testBridgeUser, Status: testStatusDnd})
 
-	_ = u.antiIdleStep(t.Context(), br, interval)
+	_ = u.antiIdleStep(t.Context(), br, interval, false)
 	assert.Equal(t, 2, br.refreshCalls)
 }
 
@@ -190,13 +241,13 @@ func TestAntiIdleRemoteAwayWithSyncDisabled(t *testing.T) {
 	u.handleStatusChangeEvent(&bridge.StatusChangeEvent{UserID: testBridgeUser, Status: statusAway})
 	assert.False(t, u.away.Load())
 
-	_ = u.antiIdleStep(t.Context(), br, interval)
+	_ = u.antiIdleStep(t.Context(), br, interval, false)
 	assert.Equal(t, 1, br.refreshCalls)
 
 	// Remote "dnd" and "offline" still pause anti-idle even with SyncAwayStatus = false.
 	u.handleStatusChangeEvent(&bridge.StatusChangeEvent{UserID: testBridgeUser, Status: testStatusDnd})
 
-	_ = u.antiIdleStep(t.Context(), br, interval)
+	_ = u.antiIdleStep(t.Context(), br, interval, false)
 	assert.Equal(t, 1, br.refreshCalls)
 
 	// Transitioning from "dnd" to "away" on an ActivityRefresher bridge clears
@@ -204,17 +255,17 @@ func TestAntiIdleRemoteAwayWithSyncDisabled(t *testing.T) {
 	// manual away on the server).
 	u.handleStatusChangeEvent(&bridge.StatusChangeEvent{UserID: testBridgeUser, Status: statusAway})
 
-	_ = u.antiIdleStep(t.Context(), br, interval)
+	_ = u.antiIdleStep(t.Context(), br, interval, false)
 	assert.Equal(t, 2, br.refreshCalls)
 
 	u.handleStatusChangeEvent(&bridge.StatusChangeEvent{UserID: testBridgeUser, Status: statusOnline})
 
-	_ = u.antiIdleStep(t.Context(), br, interval)
+	_ = u.antiIdleStep(t.Context(), br, interval, false)
 	assert.Equal(t, 3, br.refreshCalls)
 
 	u.handleStatusChangeEvent(&bridge.StatusChangeEvent{UserID: testBridgeUser, Status: statusOffline})
 
-	_ = u.antiIdleStep(t.Context(), br, interval)
+	_ = u.antiIdleStep(t.Context(), br, interval, false)
 	assert.Equal(t, 3, br.refreshCalls)
 
 	u.handleStatusChangeEvent(&bridge.StatusChangeEvent{UserID: testBridgeUser, Status: statusOnline})
@@ -222,7 +273,7 @@ func TestAntiIdleRemoteAwayWithSyncDisabled(t *testing.T) {
 	// IRC /AWAY still pauses anti-idle when SyncAwayStatus = false.
 	_ = CmdAway(u.Srv, u, &irc.Message{Command: irc.AWAY, Trailing: "brb"})
 
-	_ = u.antiIdleStep(t.Context(), br, interval)
+	_ = u.antiIdleStep(t.Context(), br, interval, false)
 	assert.Equal(t, 3, br.refreshCalls)
 
 	// Non-ActivityRefresher bridges still pause on remote "away" with SyncAwayStatus = false
@@ -233,7 +284,7 @@ func TestAntiIdleRemoteAwayWithSyncDisabled(t *testing.T) {
 	uFallback.handleStatusChangeEvent(&bridge.StatusChangeEvent{UserID: testBridgeUser, Status: statusAway})
 	assert.False(t, uFallback.away.Load())
 
-	_ = uFallback.antiIdleStep(t.Context(), brFallback, interval)
+	_ = uFallback.antiIdleStep(t.Context(), brFallback, interval, false)
 	assert.Empty(t, brFallback.statusCalls)
 }
 
@@ -250,7 +301,7 @@ func TestSyncInitialSelfStatus(t *testing.T) {
 	uNoSync.syncInitialSelfStatus(brAway)
 	assert.False(t, uNoSync.away.Load())
 
-	_ = uNoSync.antiIdleStep(t.Context(), brAway, interval)
+	_ = uNoSync.antiIdleStep(t.Context(), brAway, interval, false)
 	assert.Equal(t, 1, brAway.refreshCalls)
 
 	// SyncAwayStatus = false: initial "dnd" still skips anti-idle.
@@ -263,7 +314,7 @@ func TestSyncInitialSelfStatus(t *testing.T) {
 	uNoSyncDnd.syncInitialSelfStatus(brDnd)
 	assert.False(t, uNoSyncDnd.away.Load())
 
-	_ = uNoSyncDnd.antiIdleStep(t.Context(), brDnd, interval)
+	_ = uNoSyncDnd.antiIdleStep(t.Context(), brDnd, interval, false)
 	assert.Equal(t, 0, brDnd.refreshCalls)
 
 	// SyncAwayStatus = true: initial "away" marks IRC away and skips anti-idle.
@@ -277,39 +328,79 @@ func TestSyncInitialSelfStatus(t *testing.T) {
 	assert.True(t, uSync.away.Load())
 	assert.Contains(t, rc.take(), " 306 ")
 
-	_ = uSync.antiIdleStep(t.Context(), brSyncAway, interval)
+	_ = uSync.antiIdleStep(t.Context(), brSyncAway, interval, false)
 	assert.Equal(t, 0, brSyncAway.refreshCalls)
 }
 
-func TestLocalPrivMsgDoesNotTouchActivity(t *testing.T) {
-	br := &replayTestBridge{protocol: serviceMattermost}
-	u, _ := newTestUserBridge(t, "", br)
+func TestPrivMsgLocalAndNonPostDoNotTouchActivity(t *testing.T) {
+	br := &refreshableTestBridge{
+		replayTestBridge: &replayTestBridge{protocol: serviceMattermost},
+	}
+	u, rc := newRecordingTestUserBridge(t, "", br.replayTestBridge)
+	u.br = br
 
-	cmds := &commands{}
-	cmds.Add(Handler{
-		Command: irc.PRIVMSG,
-		Call: func(_ Server, _ *User, _ *irc.Message) error {
-			return nil
-		},
-		MinParams: 1,
-		LoggedIn:  true,
-	})
+	ch := u.Srv.Channel("ch-1")
+	_ = ch.Join(u)
 
-	// PRIVMSG to local service or virtual channels (case-insensitive) must not defer anti-idle.
-	for _, target := range []string{serviceMattermost, u.Srv.Name(), serviceAlias, systemUser, "&users", "&USERS", "&messages", "&MESSAGES"} {
-		err := cmds.Run(u.Srv, u, &irc.Message{
-			Command:  irc.PRIVMSG,
-			Params:   []string{target},
-			Trailing: "status",
-		})
-		if err != nil {
-			t.Fatalf("PRIVMSG to %s failed: %v", target, err)
-		}
+	u.setMsgLast(ch.ID(), "post-0", "")
 
-		assert.Zero(t, u.lastActivity.Load(), "target %s should not touch activity", target)
+	// Virtual channels, local services, reactions, and edits must not touch activity.
+	const localTrailing = "ping"
+
+	cases := []struct {
+		target   string
+		trailing string
+	}{
+		{"&users", localTrailing},
+		{"&USERS", localTrailing},
+		{"&messages", localTrailing},
+		{"&MESSAGES", localTrailing},
+		{serviceMattermost, "unknowncmd"},
+		{serviceAlias, "unknowncmd"},
+		{ch.String(), "@@!! +:thumbsup:"},
+		{ch.String(), "s//world/"},
 	}
 
-	// Remote user whose server host happens to be "service" must still touch activity.
+	for _, tc := range cases {
+		err := CmdPrivMsg(u.Srv, u, &irc.Message{
+			Command:  irc.PRIVMSG,
+			Params:   []string{tc.target},
+			Trailing: tc.trailing,
+		})
+		if err != nil {
+			t.Fatalf("PRIVMSG to %s (%q) failed: %v", tc.target, tc.trailing, err)
+		}
+
+		assert.Zero(t, u.lastActivity.Load(), "target %s (%q) should not touch activity", tc.target, tc.trailing)
+	}
+
+	assert.Eventually(t, func() bool { return rc.take() != "" }, time.Second, 5*time.Millisecond)
+
+	// Failed send must not touch activity.
+	br.msgErr = errors.New("network error")
+
+	err := CmdPrivMsg(u.Srv, u, &irc.Message{
+		Command:  irc.PRIVMSG,
+		Params:   []string{ch.String()},
+		Trailing: "will fail",
+	})
+	if err != nil {
+		t.Fatalf("failed PRIVMSG returned unexpected error: %v", err)
+	}
+
+	assert.Zero(t, u.lastActivity.Load())
+}
+
+func TestPrivMsgPostCreationTouchesActivity(t *testing.T) {
+	br := &refreshableTestBridge{
+		replayTestBridge: &replayTestBridge{protocol: serviceMattermost},
+	}
+	u, _ := newTestUserBridge(t, "", br.replayTestBridge)
+	u.br = br
+
+	ch := u.Srv.Channel("ch-1")
+	_ = ch.Join(u)
+
 	u.CreateUserFromInfo(&bridge.UserInfo{
 		Nick:  "remoteuser",
 		User:  "U_REMOTE",
@@ -317,27 +408,40 @@ func TestLocalPrivMsgDoesNotTouchActivity(t *testing.T) {
 		Ghost: true,
 	})
 
-	err := cmds.Run(u.Srv, u, &irc.Message{
+	// Normal channel send updates lastActivity.
+	err := CmdPrivMsg(u.Srv, u, &irc.Message{
+		Command:  irc.PRIVMSG,
+		Params:   []string{ch.String()},
+		Trailing: "hello",
+	})
+	if err != nil {
+		t.Fatalf("PRIVMSG to channel failed: %v", err)
+	}
+
+	assert.NotZero(t, u.lastActivity.Load())
+	u.lastActivity.Store(0)
+
+	// Threaded reply updates lastActivity.
+	err = CmdPrivMsg(u.Srv, u, &irc.Message{
+		Command:  irc.PRIVMSG,
+		Params:   []string{ch.String()},
+		Trailing: "@@post-1 reply",
+	})
+	if err != nil {
+		t.Fatalf("threaded PRIVMSG failed: %v", err)
+	}
+
+	assert.NotZero(t, u.lastActivity.Load())
+	u.lastActivity.Store(0)
+
+	// DM send to remote user updates lastActivity.
+	err = CmdPrivMsg(u.Srv, u, &irc.Message{
 		Command:  irc.PRIVMSG,
 		Params:   []string{"remoteuser"},
 		Trailing: "hi",
 	})
 	if err != nil {
 		t.Fatalf("PRIVMSG to remote user failed: %v", err)
-	}
-
-	assert.NotZero(t, u.lastActivity.Load())
-
-	u.lastActivity.Store(0)
-
-	// PRIVMSG to a normal channel updates lastActivity.
-	err = cmds.Run(u.Srv, u, &irc.Message{
-		Command:  irc.PRIVMSG,
-		Params:   []string{"#town-square"},
-		Trailing: "hello",
-	})
-	if err != nil {
-		t.Fatalf("PRIVMSG to channel failed: %v", err)
 	}
 
 	assert.NotZero(t, u.lastActivity.Load())
@@ -350,7 +454,7 @@ func TestAntiIdleStepSkipsRecentActivity(t *testing.T) {
 
 	u.touchActivity()
 
-	next := u.antiIdleStep(t.Context(), br, interval)
+	next := u.antiIdleStep(t.Context(), br, interval, false)
 	assert.Empty(t, br.statusCalls)
 	assert.Greater(t, next, time.Duration(0))
 	assert.LessOrEqual(t, next, interval)
@@ -358,9 +462,62 @@ func TestAntiIdleStepSkipsRecentActivity(t *testing.T) {
 	// Activity older than interval -> sends SetStatus("online").
 	u.lastActivity.Store(time.Now().Add(-4 * time.Minute).UnixNano())
 
-	next = u.antiIdleStep(t.Context(), br, interval)
+	next = u.antiIdleStep(t.Context(), br, interval, false)
 	assert.Equal(t, interval, next)
 	assert.Equal(t, []string{statusOnline}, br.statusCalls)
+}
+
+func TestRunAntiIdleReactiveWakeOnRemoteAway(t *testing.T) {
+	br := &refreshableTestBridge{
+		replayTestBridge: &replayTestBridge{protocol: serviceMattermost},
+		refreshCh:        make(chan struct{}, 4),
+	}
+	u, _ := newTestUserBridge(t, "SyncAwayStatus = false\n[mattermost]\nAntiIdle = true\nAntiIdleInterval = 180\n", br.replayTestBridge)
+	u.br = br
+
+	// Recent activity should not block reactive recovery on remote away.
+	u.touchActivity()
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	done := make(chan struct{})
+
+	go func() {
+		defer close(done)
+
+		u.runAntiIdle(ctx, br)
+	}()
+
+	u.handleSelfStatusChangeEvent(&bridge.StatusChangeEvent{UserID: testBridgeUser, Status: statusAway})
+
+	select {
+	case <-br.refreshCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("runAntiIdle did not reactively refresh on remote away")
+	}
+
+	// A second immediate away event is suppressed by the reactive cooldown.
+	u.handleSelfStatusChangeEvent(&bridge.StatusChangeEvent{UserID: testBridgeUser, Status: statusAway})
+
+	select {
+	case <-br.refreshCh:
+		t.Fatal("reactive anti-idle wake bypassed cooldown")
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	cancel()
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("runAntiIdle did not exit after context cancellation")
+	}
+
+	br.mu.Lock()
+	calls := br.refreshCalls
+	br.mu.Unlock()
+	assert.Equal(t, 1, calls)
 }
 
 func TestRunAntiIdleStopsCleanly(t *testing.T) {
