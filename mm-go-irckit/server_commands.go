@@ -46,6 +46,14 @@ func DefaultCommands() Commands {
 }
 
 func CmdAway(s Server, u *User, msg *irc.Message) error {
+	if u.br != nil && u.br.BridgeConfig().DisableAway {
+		if msg.Trailing == "" {
+			return s.EncodeMessage(u, irc.RPL_UNAWAY, []string{u.Nick}, "You are no longer marked as being away")
+		}
+
+		return s.EncodeMessage(u, irc.RPL_NOWAWAY, []string{u.Nick}, "You have been marked as being away")
+	}
+
 	u.statusMu.Lock()
 
 	if msg.Trailing == "" {
