@@ -288,14 +288,15 @@ func (u *User) handleEventChan(ctx context.Context, eventChan <-chan *bridge.Eve
 	}
 }
 
-func (u *User) formatTopic(raw string) string {
+func (u *User) topicFormatOpts() (utils.ProcessMessageOpts, bool) {
 	br := u.currentBridge()
-	if raw == "" || br == nil {
-		return ""
+	if br == nil {
+		return utils.ProcessMessageOpts{}, false
 	}
 
 	fc := br.FormatterConfig()
-	topic := utils.FormatMarkdownAndEmojiWithOpts(raw, utils.ProcessMessageOpts{
+
+	return utils.ProcessMessageOpts{
 		DisableMarkdown: fc.DisableMarkdown,
 		DisableEmoji:    fc.DisableEmoji,
 		BlockquoteChar:  blockQuoteCharDefault,
@@ -304,11 +305,25 @@ func (u *User) formatTopic(raw string) string {
 		LinkURL:         fc.MarkdownLinkURL,
 		CustomEmoji:     fc.CustomEmoji,
 		Unicode:         fc.Unicode,
-	})
-	topic = strings.ReplaceAll(topic, "\r", " ")
-	topic = strings.ReplaceAll(topic, "\n", " ")
+	}, true
+}
 
-	return topic
+func (u *User) formatTopic(raw string) string {
+	opts, ok := u.topicFormatOpts()
+	if raw == "" || !ok {
+		return ""
+	}
+
+	return utils.FormatTopic(raw, opts)
+}
+
+func (u *User) mergeTopicEdit(rawOld, newIRC string) string {
+	opts, ok := u.topicFormatOpts()
+	if !ok {
+		return newIRC
+	}
+
+	return utils.MergeTopicEdit(rawOld, newIRC, opts)
 }
 
 func (u *User) dmPeerNick(sender, receiver *bridge.UserInfo) string {
