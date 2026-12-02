@@ -2127,12 +2127,15 @@ func CmdTopic(s Server, u *User, msg *irc.Message) error {
 
 	if ch, exists := s.HasChannel(channelname); exists { //nolint:nestif
 		if msg.Trailing != "" || msg.EmptyTrailing {
-			err := u.br.SetTopic(u.ctx, ch.ID(), utils.Irc2Markdown(msg.Trailing))
+			rawOld := u.br.Topic(u.ctx, ch.ID())
+			newTopic := u.mergeTopicEdit(rawOld, msg.Trailing)
+
+			err := u.br.SetTopic(u.ctx, ch.ID(), newTopic)
 			if err != nil {
 				return s.EncodeMessage(u, irc.ERR_CHANOPRIVSNEEDED, msg.Params, err.Error())
 			}
 
-			ch.Topic(u, msg.Trailing)
+			ch.Topic(u, u.formatTopic(newTopic))
 		} else {
 			r := make([]*irc.Message, 0, ch.Len()+1)
 
@@ -2166,7 +2169,8 @@ func CmdTopic(s Server, u *User, msg *irc.Message) error {
 		}
 
 		if msg.Trailing != "" || msg.EmptyTrailing {
-			newTopic := utils.Irc2Markdown(msg.Trailing)
+			rawOld := u.br.Topic(u.ctx, dmChannelID)
+			newTopic := u.mergeTopicEdit(rawOld, msg.Trailing)
 
 			err := u.br.SetTopic(u.ctx, dmChannelID, newTopic)
 			if err != nil {
