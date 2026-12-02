@@ -1,0 +1,150 @@
+package irckit
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"testing"
+
+	"github.com/42wim/matterircd/bridge"
+	"github.com/42wim/matterircd/config"
+	"github.com/sirupsen/logrus"
+	"github.com/sorcix/irc"
+	"github.com/spf13/pflag"
+)
+
+const (
+	benchHost   = "bench.local"
+	benchSender = "benchsender"
+)
+
+type benchBridge struct {
+	replayTestBridge
+}
+
+func (b *benchBridge) MsgChannel(_ context.Context, _, _ string) (string, error) {
+	return "msg-1", nil
+}
+
+func newBenchServerAndChannel(b *testing.B, numGhosts int) (Server, *channel, *User) {
+	b.Helper()
+
+	prevLogger := logger
+
+	l := logrus.New()
+	l.SetOutput(io.Discard)
+	SetLogger(logrus.NewEntry(l))
+	b.Cleanup(func() {
+		SetLogger(prevLogger)
+	})
+
+	cfgPath := filepath.Join(b.TempDir(), "matterircd.toml")
+
+	err := os.WriteFile(cfgPath, []byte(""), 0o600)
+	if err != nil {
+		b.Fatal(err)
+	}
+
+	cfg, err := config.Load(cfgPath, pflag.NewFlagSet("bench", pflag.ContinueOnError))
+	if err != nil {
+		b.Fatal(err)
+	}
+
+	srv := NewServer(benchHost)
+	br := &benchBridge{replayTestBridge: replayTestBridge{protocol: serviceMattermost, cfg: cfg}}
+
+	realUser := NewUserBridge(nopNetConn{}, srv, cfg, nil)
+	realUser.User = "realuser"
+	realUser.Nick = "realuser"
+	realUser.Me = true
+	realUser.br = br
+	realUser.loginReady.Store(true)
+
+	ch, ok := srv.Channel("ch-bench").(*channel)
+	if !ok {
+		b.Fatal("expected *channel")
+	}
+
+	_ = ch.Join(realUser)
+
+	ghosts := make([]*User, numGhosts)
+	for i := range numGhosts {
+		id := fmt.Sprintf("ghost-%04d", i)
+		ghosts[i] = &User{
+			UserInfo: &bridge.UserInfo{
+				User:  id,
+				Nick:  id,
+				Host:  benchHost,
+				Ghost: true,
+			},
+			channels: map[Channel]struct{}{},
+		}
+	}
+
+	_ = ch.BatchJoin(ghosts)
+
+	return srv, ch, realUser
+}
+
+func BenchmarkChannelSpoofManyGhosts(b *testing.B) {
+	_, ch, _ := newBenchServerAndChannel(b, 1000)
+	prefix := &irc.Prefix{Name: benchSender, User: benchSender, Host: benchHost}
+	text := "Hello from a busy channel with a thousand ghost users!"
+
+	b.ReportAllocs()
+	b.ResetTimer()
+
+	for b.Loop() {
+		_ = ch.spoofWithPrefixTime(prefix, text, irc.PRIVMSG, "", 400)
+	}
+}
+
+func BenchmarkChannelSpoofManyGhostsWithTimeTag(b *testing.B) {
+	_, ch, _ := newBenchServerAndChannel(b, 1000)
+	prefix := &irc.Prefix{Name: benchSender, User: benchSender, Host: benchHost}
+	text := "Hello from a busy channel with a thousand ghost users!"
+	timeTag := "@time=2026-12-03T00:00:00.000Z"
+
+	b.ReportAllocs()
+	b.ResetTimer()
+
+	for b.Loop() {
+		_ = ch.spoofWithPrefixTime(prefix, text, irc.PRIVMSG, timeTag, 400)
+	}
+}
+
+func BenchmarkCmdPrivMsgPlain(b *testing.B) {
+	srv, ch, u := newBenchServerAndChannel(b, 100)
+	chName := ch.String()
+
+	b.ReportAllocs()
+	b.ResetTimer()
+
+	for b.Loop() {
+		msg := &irc.Message{
+			Command:  irc.PRIVMSG,
+			Params:   []string{chName},
+			Trailing: "Hey everyone, looks good to merge once CI is green.",
+		}
+		_ = CmdPrivMsg(srv, u, msg)
+	}
+}
+
+func BenchmarkCmdPrivMsgFormatted(b *testing.B) {
+	srv, ch, u := newBenchServerAndChannel(b, 100)
+	chName := ch.String()
+
+	b.ReportAllocs()
+	b.ResetTimer()
+
+	for b.Loop() {
+		msg := &irc.Message{
+			Command:  irc.PRIVMSG,
+			Params:   []string{chName},
+			Trailing: "Check \x02bold\x02, \x1ditalic\x1d, \x1estrike\x1e, and \x0310color\x03!",
+		}
+		_ = CmdPrivMsg(srv, u, msg)
+	}
+}

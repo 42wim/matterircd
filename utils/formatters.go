@@ -645,105 +645,129 @@ func formatMarkdownAndEmoji(msg string, disableMarkdown, disableEmoji bool, bloc
 	return msg
 }
 
+func ircEmphasisMarkdown(c byte) (string, bool) {
+	switch c {
+	case '\x02':
+		return "**", true // Bold      0x02
+	case '\x1d':
+		return "_", true // Italics   0x1D
+	case '\x1e':
+		return "~~", true // Strikethr 0x1E
+	case '\x11':
+		return "`", true // Monospace 0x11
+	default:
+		return "", false
+	}
+}
+
 // Irc2Markdown converts IRC formatting back to Markdown, handling links and text styles.
 //
-//nolint:funlen,gocyclo
+//nolint:funlen,gocyclo,gocognit
 func Irc2Markdown(msg string) string {
 	if !strings.ContainsAny(msg, "\x02\x1d\x1e\x11\x1f\x03\x04\x0f\x16") {
 		return msg
 	}
 
-	if strings.Contains(msg, "\x03") {
-		msg = stripIrcColors(msg)
-	}
+	// Only pre-strip colors before reverseLinks when underline links may be present;
+	// otherwise strip colors inline in the single builder pass below.
+	if strings.IndexByte(msg, '\x1f') >= 0 {
+		if strings.IndexByte(msg, '\x03') >= 0 {
+			msg = stripIrcColors(msg)
+		}
 
-	if strings.Contains(msg, "\x04") {
-		msg = stripHexColors(msg)
-	}
+		if strings.IndexByte(msg, '\x04') >= 0 {
+			msg = stripHexColors(msg)
+		}
 
-	if strings.Contains(msg, "\x1f") {
 		msg = reverseLinks(msg)
+
+		// Fast path exit if only colors/links were present and stripped
+		if !strings.ContainsAny(msg, "\x02\x1d\x11\x0f\x1f\x1e\x16") {
+			return msg
+		}
+	} else if !strings.ContainsAny(msg, "\x02\x1d\x11\x0f\x1e\x16") {
+		// Colors only: single-pass strip.
+		return stripIRCFormatting(msg)
 	}
 
-	// https://modern.ircdocs.horse/formatting.html
-	emphasisSupported := map[byte]string{
-		'\x02': "**", // Bold      0x02
-		'\x1d': "_",  // Italics   0x1D
-		'\x1e': "~~", // Strikethr 0x1E
-		'\x11': "`",  // Monospace 0x11
-	}
-
-	emphasisUnsupported := map[byte]struct{}{
-		'\x1f': {}, // Underline 0x1F (stripped if not consumed by reverseLinks)
-		'\x16': {}, // Reverse Color
-	}
-
-	// Fast path exit if only colors/links were present and stripped
-	if !strings.ContainsAny(msg, "\x02\x1d\x11\x0f\x1f\x1e\x16") {
-		return msg
-	}
-
-	var b strings.Builder
-
-	var currentEmphasis []byte
+	var (
+		b        strings.Builder
+		stack    [4]byte
+		stackLen int
+	)
 
 	b.Grow(len(msg) + 16)
 
-	for i := range len(msg) {
+	for i := 0; i < len(msg); {
 		char := msg[i]
 
-		// Strip or ignore unsuppored IRC formatting / emphasis
-		if _, ok := emphasisUnsupported[char]; ok {
+		switch char {
+		case '\x03':
+			i = skipIRCColorDigits(msg, i+1)
+
+			continue
+		case '\x04':
+			i = skipIRCHexDigits(msg, i+1)
+
+			continue
+		case '\x1f', '\x16':
+			// Strip or ignore unsupported IRC formatting / emphasis
+			i++
+
+			continue
+		case '\x0f':
+			// IRC reset so close off any current formatting / emphasis (LIFO)
+			for k := stackLen - 1; k >= 0; k-- {
+				if emp, ok := ircEmphasisMarkdown(stack[k]); ok {
+					b.WriteString(emp)
+				}
+			}
+
+			stackLen = 0
+			i++
+
 			continue
 		}
 
-		// Not an IRC formatting / emphasis character so copy as is
-		if emp, ok := emphasisSupported[char]; !ok {
-			// IRC reset so reset formatting
-			if char == '\x0f' {
-				// Close off any current formatting / emphasis
-				for _, c := range currentEmphasis {
-					b.WriteString(emphasisSupported[c])
-				}
-
-				currentEmphasis = nil
-
-				continue
-			}
-
+		emp, ok := ircEmphasisMarkdown(char)
+		if !ok {
 			b.WriteByte(char)
 
+			i++
+
 			continue
-		} else {
-			// Supported formatting character
-			b.WriteString(emp)
-
-			var newEmphasis []byte
-
-			// Closing emphasis, they're in pairs, remove for list of outstanding
-			found := false
-			for _, c := range currentEmphasis {
-				if !found && c == char {
-					found = true
-					continue
-				}
-
-				newEmphasis = append(newEmphasis, c)
-			}
-
-			if found {
-				currentEmphasis = newEmphasis
-				continue
-			}
-
-			// Otherwise, open a new emphasis
-			currentEmphasis = append([]byte{char}, currentEmphasis...)
 		}
+
+		// Supported formatting character
+		b.WriteString(emp)
+
+		// Closing emphasis: if active, remove the most-recent matching entry
+		found := -1
+
+		for k := stackLen - 1; k >= 0; k-- {
+			if stack[k] == char {
+				found = k
+
+				break
+			}
+		}
+
+		if found >= 0 {
+			copy(stack[found:stackLen-1], stack[found+1:stackLen])
+			stackLen--
+		} else if stackLen < len(stack) {
+			stack[stackLen] = char
+			stackLen++
+		}
+
+		i++
 	}
 
-	// Close off any current formatting / emphasis
-	for _, c := range currentEmphasis {
-		b.WriteString(emphasisSupported[c])
+	// Close off any remaining open formatting / emphasis (LIFO)
+	for k := stackLen - 1; k >= 0; k-- {
+		if emp, ok := ircEmphasisMarkdown(stack[k]); ok {
+			b.WriteString(emp)
+		}
 	}
 
 	return b.String()
@@ -1456,8 +1480,8 @@ type tableBoxChars struct {
 }
 
 var (
-	unorderedListBullets      = [3]string{"•", "◦", "▪"}
-	unorderedListBulletsASCII = [3]string{"*", "-", "+"}
+	unorderedListBullets      = [3]string{"• ", "◦ ", "▪ "}
+	unorderedListBulletsASCII = [3]string{"* ", "- ", "+ "}
 
 	headingMarkers      = [6]string{"═══", "━━", "──", "─", "┄", "·"}
 	headingMarkersASCII = [6]string{"===", "==", "--", "-", "..", "."}
@@ -1498,19 +1522,27 @@ func inlineCodeDelims(inlineCode string) (string, string) {
 	return inlineCodeStart, inlineCodeEnd
 }
 
-func appendToken(b *strings.Builder, tokens *[]string, totalLen int, prefix, tok string) {
-	if len(*tokens) == 0 {
+type mdToken struct {
+	prefix string
+	body   string
+	suffix string
+}
+
+func appendToken(b *strings.Builder, tokens []mdToken, totalLen int, before string, tok mdToken) []mdToken {
+	if len(tokens) == 0 {
 		b.Grow(totalLen + 32)
 	}
 
-	b.WriteString(prefix)
+	b.WriteString(before)
 
-	id := len(*tokens)
-	*tokens = append(*tokens, tok)
+	id := len(tokens)
+	tokens = append(tokens, tok)
 
 	b.WriteByte('\x00')
 	b.WriteString(strconv.Itoa(id))
 	b.WriteByte('\x00')
+
+	return tokens
 }
 
 // parseCodeSpan parses a CommonMark inline code span starting at msg[i] == '`',
@@ -1551,14 +1583,13 @@ func parseCodeSpan(msg string, i int) (string, int, bool) {
 
 // tokenizeCodeAndEscapes replaces inline code spans (`...`), backslash-escaped
 // ASCII punctuation (\*), and literal NUL bytes with indexed placeholders.
-func tokenizeCodeAndEscapes(msg, inlineCode string) (string, []string) {
+func tokenizeCodeAndEscapes(msg, inlineCode string, tokens []mdToken) (string, []mdToken) {
 	if !strings.ContainsAny(msg, "`\\\x00") {
-		return msg, nil
+		return msg, tokens
 	}
 
 	var (
 		b                  strings.Builder
-		tokens             []string
 		codeStart, codeEnd string
 		start, i           int
 	)
@@ -1566,13 +1597,13 @@ func tokenizeCodeAndEscapes(msg, inlineCode string) (string, []string) {
 	for i < len(msg) {
 		switch msg[i] {
 		case '\x00':
-			appendToken(&b, &tokens, len(msg), msg[start:i], "\x00")
+			tokens = appendToken(&b, tokens, len(msg), msg[start:i], mdToken{body: "\x00"})
 
 			i++
 			start = i
 		case '\\':
 			if i+1 < len(msg) && isASCIIPunctuation(msg[i+1]) {
-				appendToken(&b, &tokens, len(msg), msg[start:i], msg[i+1:i+2])
+				tokens = appendToken(&b, tokens, len(msg), msg[start:i], mdToken{body: msg[i+1 : i+2]})
 
 				i += 2
 				start = i
@@ -1593,7 +1624,11 @@ func tokenizeCodeAndEscapes(msg, inlineCode string) (string, []string) {
 				codeStart, codeEnd = inlineCodeDelims(inlineCode)
 			}
 
-			appendToken(&b, &tokens, len(msg), msg[start:i], codeStart+code+codeEnd)
+			tokens = appendToken(&b, tokens, len(msg), msg[start:i], mdToken{
+				prefix: codeStart,
+				body:   code,
+				suffix: codeEnd,
+			})
 
 			i = nextIdx
 			start = i
@@ -1603,7 +1638,7 @@ func tokenizeCodeAndEscapes(msg, inlineCode string) (string, []string) {
 	}
 
 	if len(tokens) == 0 {
-		return msg, nil
+		return msg, tokens
 	}
 
 	b.WriteString(msg[start:])
@@ -1679,6 +1714,22 @@ func ircFormatClose(open string) string {
 		return defaultLinkText
 	}
 
+	// Zero-allocation fast paths for single-code formats (e.g. "\x0310", "\x02", "\x04aabbcc").
+	switch open[0] {
+	case '\x02', '\x1d', '\x1e', '\x1f', '\x11', '\x16':
+		if len(open) == 1 {
+			return open
+		}
+	case '\x03':
+		if skipIRCColorDigits(open, 1) == len(open) {
+			return "\x03"
+		}
+	case '\x04':
+		if skipIRCHexDigits(open, 1) == len(open) {
+			return "\x04"
+		}
+	}
+
 	var b strings.Builder
 
 	hasColor := false
@@ -1728,6 +1779,27 @@ func ircLinkParenFormat(open string) string {
 	switch open {
 	case "", defaultLinkText:
 		return ""
+	}
+
+	// Zero-allocation fast path: if open contains only kept codes, return open directly.
+	allKept := true
+
+	for i := 0; i < len(open); {
+		switch open[i] {
+		case '\x02', '\x1d':
+			i++
+		case '\x03':
+			i = skipIRCColorDigits(open, i+1)
+		case '\x04':
+			i = skipIRCHexDigits(open, i+1)
+		default:
+			allKept = false
+			i = len(open)
+		}
+	}
+
+	if allKept {
+		return open
 	}
 
 	var b strings.Builder
@@ -1818,7 +1890,7 @@ func isRedundantLinkLabel(label, url string) bool {
 // storing URLs in tokens so subsequent emphasis passes do not mangle them.
 //
 //nolint:funlen,gocyclo
-func replaceLinksAndImages(msg string, tokens *[]string, linkTextOpen, linkURLOpen string) string {
+func replaceLinksAndImages(msg string, tokens []mdToken, linkTextOpen, linkURLOpen string) (string, []mdToken) {
 	var b strings.Builder
 
 	parenOpen := ircLinkParenFormat(linkTextOpen)
@@ -1887,11 +1959,11 @@ func replaceLinksAndImages(msg string, tokens *[]string, linkTextOpen, linkURLOp
 
 		b.WriteString(msg[start:matchStart])
 
-		resolvedURL := restoreTokens(rawURL, *tokens, "", "")
-		urlID := len(*tokens)
-		*tokens = append(*tokens, resolvedURL)
+		resolvedURL := restoreTokens(rawURL, tokens, "", "")
+		urlID := len(tokens)
+		tokens = append(tokens, mdToken{body: resolvedURL})
 
-		if !isImage && isRedundantLinkLabel(restoreTokens(linkText, *tokens, "", ""), resolvedURL) {
+		if !isImage && isRedundantLinkLabel(restoreTokens(linkText, tokens, "", ""), resolvedURL) {
 			b.WriteByte('\x00')
 			b.WriteString(strconv.Itoa(urlID))
 			b.WriteByte('\x00')
@@ -1904,12 +1976,12 @@ func replaceLinksAndImages(msg string, tokens *[]string, linkTextOpen, linkURLOp
 	}
 
 	if start == 0 {
-		return msg
+		return msg, tokens
 	}
 
 	b.WriteString(msg[start:])
 
-	return b.String()
+	return b.String(), tokens
 }
 
 const (
@@ -1957,17 +2029,26 @@ func writeIRCToggles(b *strings.Builder, mask uint8) {
 // and optionally wrapping runs in open/closeCode IRC control codes.
 //
 //nolint:funlen,gocyclo,gocognit
-func restoreTokens(s string, tokens []string, open, closeCode string) string {
-	if s == "" || len(tokens) == 0 || !strings.ContainsRune(s, '\x00') {
+func restoreTokens(s string, tokens []mdToken, open, closeCode string) string {
+	if s == "" || len(tokens) == 0 || strings.IndexByte(s, '\x00') < 0 {
 		if s == "" {
 			return ""
+		}
+
+		if open == "" && closeCode == "" {
+			return s
 		}
 
 		return open + s + closeCode
 	}
 
+	extraLen := len(open) + len(closeCode)
+	for _, tok := range tokens {
+		extraLen += len(tok.prefix) + len(tok.body) + len(tok.suffix)
+	}
+
 	var b strings.Builder
-	b.Grow(len(s) + len(open) + len(closeCode) + 32)
+	b.Grow(len(s) + extraLen)
 
 	var (
 		active uint8
@@ -2025,8 +2106,14 @@ func restoreTokens(s string, tokens []string, open, closeCode string) string {
 		}
 
 		tok := tokens[id]
-		if !strings.ContainsRune(tok, '\x0f') {
-			writeChunk(tok)
+		hasReset := strings.IndexByte(tok.prefix, '\x0f') >= 0 ||
+			strings.IndexByte(tok.body, '\x0f') >= 0 ||
+			strings.IndexByte(tok.suffix, '\x0f') >= 0
+
+		if !hasReset {
+			writeChunk(tok.prefix)
+			writeChunk(tok.body)
+			writeChunk(tok.suffix)
 
 			i = nextIdx
 
@@ -2040,16 +2127,33 @@ func restoreTokens(s string, tokens []string, open, closeCode string) string {
 			currentActive |= ircToggleBold
 		}
 
-		for len(tok) > 0 {
-			bit := ircToggleBit(tok[0])
+		prefix := tok.prefix
+		body := tok.body
+		suffix := tok.suffix
+
+		for len(prefix) > 0 {
+			bit := ircToggleBit(prefix[0])
 			if bit == 0 || currentActive&bit == 0 {
 				break
 			}
 
-			tok = tok[1:]
+			prefix = prefix[1:]
 		}
 
-		b.WriteString(tok)
+		if prefix == "" {
+			for len(body) > 0 {
+				bit := ircToggleBit(body[0])
+				if bit == 0 || currentActive&bit == 0 {
+					break
+				}
+
+				body = body[1:]
+			}
+		}
+
+		b.WriteString(prefix)
+		b.WriteString(body)
+		b.WriteString(suffix)
 
 		styled = false
 		i = nextIdx
@@ -2101,10 +2205,12 @@ func formatInlineMarkdown(msg, inlineCode, linkText, linkURL string, bold bool) 
 		return msg
 	}
 
-	work, tokens := tokenizeCodeAndEscapes(msg, inlineCode)
+	var tokenBuf [8]mdToken
 
-	if strings.ContainsRune(work, '[') {
-		work = replaceLinksAndImages(work, &tokens, linkText, linkURL)
+	work, tokens := tokenizeCodeAndEscapes(msg, inlineCode, tokenBuf[:0])
+
+	if strings.IndexByte(work, '[') >= 0 {
+		work, tokens = replaceLinksAndImages(work, tokens, linkText, linkURL)
 	}
 
 	boldItalicStart, boldItalicEnd := "\x02\x1d", "\x1d\x02"
@@ -2115,19 +2221,19 @@ func formatInlineMarkdown(msg, inlineCode, linkText, linkURL string, bold bool) 
 		boldStart, boldEnd = "", ""
 	}
 
-	if strings.ContainsRune(work, '*') {
+	if strings.IndexByte(work, '*') >= 0 {
 		work = replacePattern(work, "***", boldItalicStart, boldItalicEnd, false)
 		work = replacePattern(work, "**", boldStart, boldEnd, false)
 		work = replacePattern(work, "*", "\x1d", "\x1d", false)
 	}
 
-	if strings.ContainsRune(work, '_') {
+	if strings.IndexByte(work, '_') >= 0 {
 		work = replacePattern(work, "___", boldItalicStart, boldItalicEnd, true)
 		work = replacePattern(work, "__", boldStart, boldEnd, true)
 		work = replacePattern(work, "_", "\x1d", "\x1d", true)
 	}
 
-	if strings.ContainsRune(work, '~') {
+	if strings.IndexByte(work, '~') >= 0 {
 		work = replacePattern(work, "~~", "\x1e", "\x1e", false)
 	}
 
@@ -2253,8 +2359,11 @@ func parseUnorderedList(line string, useUnicode bool) (string, string, bool) {
 	}
 
 	bullet := bullets[(indentWidth/2)%len(bullets)]
+	if i == 0 {
+		return bullet, rest, true
+	}
 
-	return line[:i] + bullet + " ", rest, true
+	return line[:i] + bullet, rest, true
 }
 
 func skipInlineSpace(s string, idx int) int {
@@ -2268,7 +2377,7 @@ func skipInlineSpace(s string, idx int) int {
 // parseMarkdownQuotePrefix splits and formats any leading blockquote prefix on msg.
 // It supports both raw '>' markers and pre-replaced blockQuoteChar prefixes.
 //
-//nolint:funlen,gocyclo
+//nolint:funlen,gocyclo,gocognit
 func parseMarkdownQuotePrefix(msg, blockQuoteChar string) (string, string, bool, bool) {
 	trimmedText := strings.TrimLeft(msg, " \t")
 	if trimmedText == "" {
@@ -2283,14 +2392,14 @@ func parseMarkdownQuotePrefix(msg, blockQuoteChar string) (string, string, bool,
 		return "", msg, false, false
 	}
 
-	var pre strings.Builder
-
+	bqCount := 0
+	preTrailingSpace := false
 	idx := 0
 	changed := false
 
 	if isPreReplaced {
 		for strings.HasPrefix(trimmedText[idx:], blockQuoteChar) {
-			pre.WriteString(blockQuoteChar)
+			bqCount++
 			idx += len(blockQuoteChar)
 
 			next := skipInlineSpace(trimmedText, idx)
@@ -2301,7 +2410,7 @@ func parseMarkdownQuotePrefix(msg, blockQuoteChar string) (string, string, bool,
 			}
 
 			if idx < len(trimmedText) && trimmedText[idx] == ' ' {
-				pre.WriteByte(' ')
+				preTrailingSpace = true
 
 				idx++
 			}
@@ -2312,7 +2421,7 @@ func parseMarkdownQuotePrefix(msg, blockQuoteChar string) (string, string, bool,
 
 	for idx < len(trimmedText) && trimmedText[idx] == '>' {
 		if hasCustomBQ {
-			pre.WriteString(blockQuoteChar)
+			bqCount++
 
 			changed = true
 		}
@@ -2329,6 +2438,22 @@ func parseMarkdownQuotePrefix(msg, blockQuoteChar string) (string, string, bool,
 
 	if !isPreReplaced && !hasCustomBQ {
 		return msg[:len(msg)-len(trimmedText)+idx], trimmedText[idx:], true, false
+	}
+
+	if bqCount == 1 && !preTrailingSpace {
+		return blockQuoteChar, trimmedText[idx:], true, changed
+	}
+
+	var pre strings.Builder
+
+	pre.Grow(bqCount*len(blockQuoteChar) + 1)
+
+	for range bqCount {
+		pre.WriteString(blockQuoteChar)
+	}
+
+	if preTrailingSpace {
+		pre.WriteByte(' ')
 	}
 
 	return pre.String(), trimmedText[idx:], true, changed

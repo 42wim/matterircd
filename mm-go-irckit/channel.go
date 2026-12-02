@@ -82,29 +82,32 @@ type Channel interface { //nolint:interfacebloat
 }
 
 type channel struct {
-	created time.Time
-	name    string
-	server  Server
-	id      string
-	service string
-	private bool
+	created    time.Time
+	name       string
+	nameParams [1]string
+	server     Server
+	id         string
+	service    string
+	private    bool
 
-	mu       sync.RWMutex
-	joinMu   sync.Mutex
-	topic    string
-	usersIdx map[string]*User
+	mu            sync.RWMutex
+	joinMu        sync.Mutex
+	topic         string
+	usersIdx      map[string]*User
+	realUsersList []*User
 }
 
 // NewChannel returns a Channel implementation for a given Server.
 func NewChannel(server Server, channelID string, name string, service string, modes map[string]bool) Channel {
 	return &channel{
-		created:  time.Now(),
-		server:   server,
-		id:       channelID,
-		name:     name,
-		service:  service,
-		private:  modes["p"],
-		usersIdx: make(map[string]*User),
+		created:    time.Now(),
+		server:     server,
+		id:         channelID,
+		name:       name,
+		nameParams: [1]string{name},
+		service:    service,
+		private:    modes["p"],
+		usersIdx:   make(map[string]*User),
 	}
 }
 
@@ -196,15 +199,15 @@ func (ch *channel) Part(u *User, text string) {
 
 	delete(ch.usersIdx, u.ID())
 
-	// Only real users see the part. Don't copy all the ghosts (a channel can have
-	// thousands) just to skip them again, that adds up when everybody leaves.
-	var users []*User
-
-	for _, to := range ch.usersIdx {
-		if !to.Ghost {
-			users = append(users, to)
-		}
+	if !u.Ghost {
+		ch.removeRealUserLocked(u)
 	}
+
+	// Only real users see the part. Copy from the real-user list instead of
+	// scanning all ghosts (a channel can have thousands).
+	var userBuf [4]*User
+
+	users := append(userBuf[:0], ch.realUsersList...)
 	ch.mu.Unlock()
 
 	u.Lock()
@@ -230,15 +233,14 @@ func (ch *channel) evictIfOnlyGhosts() bool {
 		return true
 	}
 
-	for _, u := range ch.usersIdx {
-		if !u.Ghost {
-			ch.mu.Unlock()
-			return false
-		}
+	if len(ch.realUsersList) > 0 {
+		ch.mu.Unlock()
+		return false
 	}
 
 	evicted := ch.usersIdx
 	ch.usersIdx = make(map[string]*User)
+	ch.realUsersList = nil
 	ch.mu.Unlock()
 
 	for _, u := range evicted {
@@ -286,6 +288,7 @@ func (ch *channel) Close() error {
 	}
 
 	ch.usersIdx = make(map[string]*User)
+	ch.realUsersList = nil
 	ch.mu.Unlock()
 
 	for _, to := range users {
@@ -335,13 +338,9 @@ func (ch *channel) setTopic(from Prefixer, text string) error {
 		Trailing: ch.topic,
 	}
 
-	var users []*User
+	var userBuf [4]*User
 
-	for _, u := range ch.usersIdx {
-		if !u.Ghost {
-			users = append(users, u)
-		}
-	}
+	users := append(userBuf[:0], ch.realUsersList...)
 
 	ch.mu.Unlock()
 
@@ -468,6 +467,9 @@ func (ch *channel) BatchJoin(inputusers []*User) error {
 		uid := u.ID()
 		if _, exists := ch.usersIdx[uid]; !exists {
 			ch.usersIdx[uid] = u
+			if !u.Ghost {
+				ch.realUsersList = append(ch.realUsersList, u)
+			}
 
 			// Only gather the "Me" user(s) for the secondary loop.
 			// This prevents allocating a massive slice for ghost users.
@@ -513,6 +515,9 @@ func (ch *channel) Join(u *User) error {
 	}
 
 	ch.usersIdx[u.ID()] = u
+	if !u.Ghost {
+		ch.realUsersList = append(ch.realUsersList, u)
+	}
 
 	ch.mu.Unlock()
 	u.Lock()
@@ -537,7 +542,9 @@ func (ch *channel) Join(u *User) error {
 	}
 
 	// only send join messages to real users
-	for _, to := range ch.realUsers() {
+	var userBuf [4]*User
+
+	for _, to := range ch.appendRealUsers(userBuf[:0]) {
 		to.Encode(msg) //nolint:errcheck
 	}
 
@@ -568,22 +575,34 @@ func (ch *channel) Users() []*User {
 	return users
 }
 
-// realUsers returns the users who are in the channel and have a connection. Ghosts never
-// see anything, and a channel can have thousands of them, so for everything that is
-// sent to the channel (for every single message) don't copy them just to skip them again.
-func (ch *channel) realUsers() []*User {
-	ch.mu.RLock()
-	defer ch.mu.RUnlock()
-
-	var users []*User
-
-	for _, u := range ch.usersIdx {
-		if !u.Ghost {
-			users = append(users, u)
+func (ch *channel) removeRealUserLocked(u *User) {
+	for i, existing := range ch.realUsersList {
+		if existing != u {
+			continue
 		}
-	}
 
-	return users
+		last := len(ch.realUsersList) - 1
+		ch.realUsersList[i] = ch.realUsersList[last]
+		ch.realUsersList[last] = nil
+		ch.realUsersList = ch.realUsersList[:last]
+
+		return
+	}
+}
+
+// appendRealUsers appends all non-ghost users currently in the channel to dst
+// in O(real users) time, allowing callers to supply a stack buffer for zero allocations.
+func (ch *channel) appendRealUsers(dst []*User) []*User {
+	ch.mu.RLock()
+	dst = append(dst, ch.realUsersList...)
+	ch.mu.RUnlock()
+
+	return dst
+}
+
+// realUsers returns the users who are in the channel and have a connection.
+func (ch *channel) realUsers() []*User {
+	return ch.appendRealUsers(nil)
 }
 
 // eachUser calls fn for every user in the channel, without copying them like Users()
@@ -676,6 +695,7 @@ func (ch *channel) SpoofWithPrefixTime(prefix *irc.Prefix, text string, cmd stri
 	_ = ch.spoofWithPrefixTime(prefix, text, cmd, timeTag, maxlen...)
 }
 
+//nolint:funlen
 func (ch *channel) spoofWithPrefixTime(prefix *irc.Prefix, text string, cmd string, timeTag string, maxlen ...int) error {
 	maxLineLen := ch.server.MaxLineLength()
 
@@ -699,16 +719,38 @@ func (ch *channel) spoofWithPrefixTime(prefix *irc.Prefix, text string, cmd stri
 		}
 	}
 
-	text = utils.WrapMessage(text, limit, hardSplit)
+	var userBuf [4]*User
 
-	msg := irc.Message{Prefix: prefix, Command: cmd, Params: []string{ch.name}, EmptyTrailing: true}
-
-	var timeMsg *irc.Message
-	if timeTag != "" {
-		timeMsg = &irc.Message{Command: timeTag + " :" + prefix.String() + " " + cmd, Params: []string{ch.name}, EmptyTrailing: true}
+	users := ch.appendRealUsers(userBuf[:0])
+	if len(users) == 0 {
+		return nil
 	}
 
-	users := ch.realUsers()
+	text = utils.WrapMessage(text, limit, hardSplit)
+
+	msg := irc.Message{Prefix: prefix, Command: cmd, Params: ch.nameParams[:], EmptyTrailing: true}
+
+	var timeMsg *irc.Message
+
+	if timeTag != "" {
+		hasServerTime := false
+
+		for _, to := range users {
+			if to.HasCapability("server-time") {
+				hasServerTime = true
+
+				break
+			}
+		}
+
+		if hasServerTime {
+			timeMsg = &irc.Message{
+				Command:       timeTag + " :" + prefix.String() + " " + cmd,
+				Params:        ch.nameParams[:],
+				EmptyTrailing: true,
+			}
+		}
+	}
 
 	for {
 		line, rest, found := strings.Cut(text, "\n")
