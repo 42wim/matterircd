@@ -890,6 +890,31 @@ func TestSyncAwayStatusDisabled(t *testing.T) {
 	assert.Equal(t, []string{statusAway, statusOnline}, br.statusCalls)
 }
 
+func TestDisableAway(t *testing.T) {
+	br := &replayTestBridge{protocol: serviceMatrix}
+	u, rc := newRecordingTestUserBridge(t, "[matrix]\nDisableAway = true\n", br)
+
+	assert.True(t, u.br.BridgeConfig().DisableAway)
+
+	err := CmdAway(u.Srv, u, &irc.Message{Command: irc.AWAY, Trailing: "away msg"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	assert.False(t, u.away.Load())
+	assert.Contains(t, rc.take(), " 306 ")
+	assert.Empty(t, br.statusCalls)
+
+	err = CmdAway(u.Srv, u, &irc.Message{Command: irc.AWAY})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	assert.False(t, u.away.Load())
+	assert.Contains(t, rc.take(), " 305 ")
+	assert.Empty(t, br.statusCalls)
+}
+
 func TestServiceNickCollisionAndWhois(t *testing.T) {
 	br := &replayTestBridge{protocol: serviceSlack}
 	u, rc := newRecordingTestUserBridge(t, "", br)
