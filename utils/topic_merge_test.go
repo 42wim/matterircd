@@ -196,6 +196,13 @@ func TestMergeTopicEdit(t *testing.T) {
 			want:   "`20`",
 		},
 		{
+			name:   "multi-backtick inline code span preserves backtick count on edit",
+			rawOld: "Use ``foo`` here",
+			newIRC: strings.Replace(FormatTopic("Use ``foo`` here", defaultOpts), "foo", "bar", 1),
+			opts:   defaultOpts,
+			want:   "Use ``bar`` here",
+		},
+		{
 			name:   "suffix trim does not match literal digits inside trailing IRC color code",
 			rawOld: "Hello 10",
 			newIRC: "Hello world\x0310",

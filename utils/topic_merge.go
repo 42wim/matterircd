@@ -423,6 +423,7 @@ func matchMarkdownLinkSpans(raw, irc string, opts ProcessMessageOpts, out []topi
 	return out, rawConsumed, pos, true
 }
 
+//nolint:gocyclo
 func matchMarkdownDelimiter(raw, irc string, opts ProcessMessageOpts) (string, string, bool) {
 	switch {
 	case strings.HasPrefix(raw, "~~") && strings.HasPrefix(irc, "\x1e"):
@@ -436,13 +437,18 @@ func matchMarkdownDelimiter(raw, irc string, opts ProcessMessageOpts) (string, s
 	case strings.HasPrefix(raw, "_") && strings.HasPrefix(irc, "\x1d"):
 		return "_", "\x1d", true
 	case strings.HasPrefix(raw, "`"):
+		n := 1
+		for n < len(raw) && raw[n] == '`' {
+			n++
+		}
+
 		codeStart, codeEnd := inlineCodeDelims(opts.InlineCodeChar)
 		if strings.HasPrefix(irc, codeStart) {
-			return "`", codeStart, true
+			return raw[:n], codeStart, true
 		}
 
 		if strings.HasPrefix(irc, codeEnd) {
-			return "`", codeEnd, true
+			return raw[:n], codeEnd, true
 		}
 	}
 
