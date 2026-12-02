@@ -2,7 +2,6 @@ package irckit
 
 import (
 	"errors"
-	"strings"
 
 	"github.com/sorcix/irc"
 )
@@ -55,31 +54,5 @@ func (cmds commands) Run(s Server, u *User, msg *irc.Message) error {
 		return nil
 	}
 
-	err := cmd.Call(s, u, msg)
-	if err == nil && msg.Command == irc.PRIVMSG && !isLocalPrivMsg(s, msg) {
-		u.touchActivity()
-	}
-
-	return err
-}
-
-func isLocalPrivMsg(s Server, msg *irc.Message) bool {
-	if len(msg.Params) == 0 {
-		return true
-	}
-
-	target := msg.Params[0]
-	if strings.EqualFold(target, "&users") || strings.EqualFold(target, "&messages") {
-		return true
-	}
-
-	if _, ok := s.HasChannel(target); ok {
-		return false
-	}
-
-	if toUser, ok := s.HasUser(target); ok && toUser.Conn == nil && toUser.Host == serviceName && isReservedServiceNick(toUser.Nick) {
-		return true
-	}
-
-	return false
+	return cmd.Call(s, u, msg)
 }

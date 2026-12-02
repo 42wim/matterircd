@@ -829,6 +829,7 @@ func CmdPrivMsg(s Server, u *User, msg *irc.Message) error {
 			return nil //nolint:nilerr
 		}
 
+		u.touchActivity()
 		u.setMsgLast(ch.ID(), msgID, "")
 		u.addRepliedThread(ch.ID(), msgID)
 		u.saveLastViewedAt(ch.ID())
@@ -902,6 +903,7 @@ func CmdPrivMsg(s Server, u *User, msg *irc.Message) error {
 				return nil //nolint:nilerr
 			}
 
+			u.touchActivity()
 			u.setMsgLast(toUser.User, msgID, "")
 			u.saveLastViewedAt(u.br.GetChannelID(u.ctx, toUser.User, ""))
 			u.maybePushDMTopicForUser(toUser.User, toUser.Nick)
@@ -1470,6 +1472,7 @@ func threadMsgChannelUser(s Server, u *User, msg *irc.Message, channelID string,
 		return false
 	}
 
+	u.touchActivity()
 	u.setMsgLast(channelID, msgID, threadID)
 
 	if !toUser {
@@ -1859,6 +1862,7 @@ func quoteMsgChannelUser(s Server, u *User, msg *irc.Message, channelID string, 
 		return true
 	}
 
+	u.touchActivity()
 	u.setMsgLast(channelID, msgID, threadRootID)
 
 	if !toUser {
