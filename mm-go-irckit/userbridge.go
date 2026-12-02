@@ -57,19 +57,18 @@ const (
 )
 
 type UserBridge struct {
-	Srv              Server
-	Credentials      bridge.Credentials
-	br               bridge.Bridger
-	inprogress       atomic.Bool
-	eventChan        chan *bridge.Event
-	away             atomic.Bool
-	selfStatus       atomic.Int32
-	statusMu         sync.Mutex
-	lastActivity     atomic.Int64
-	lastReactiveWake atomic.Int64
-	antiIdleWake     chan struct{}
-	quitting         atomic.Bool
-	disconnected     atomic.Bool
+	Srv          Server
+	Credentials  bridge.Credentials
+	br           bridge.Bridger
+	inprogress   atomic.Bool
+	eventChan    chan *bridge.Event
+	away         atomic.Bool
+	selfStatus   atomic.Int32
+	statusMu     sync.Mutex
+	lastActivity atomic.Int64
+	antiIdleWake chan struct{}
+	quitting     atomic.Bool
+	disconnected atomic.Bool
 
 	eventLoopMutex   sync.Mutex
 	eventLoopStarted bool

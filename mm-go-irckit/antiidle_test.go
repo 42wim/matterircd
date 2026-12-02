@@ -3,6 +3,7 @@ package irckit
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -123,6 +124,7 @@ type refreshableTestBridge struct {
 
 	initialStatus string
 	refreshCalls  int
+	threadCalls   int
 	refreshCh     chan struct{}
 	msgErr        error
 }
@@ -171,6 +173,10 @@ func (b *refreshableTestBridge) MsgChannelThread(_ context.Context, _, _, _ stri
 	if b.msgErr != nil {
 		return "", b.msgErr
 	}
+
+	b.mu.Lock()
+	b.threadCalls++
+	b.mu.Unlock()
 
 	return "thread-1", nil
 }
@@ -421,16 +427,17 @@ func TestPrivMsgPostCreationTouchesActivity(t *testing.T) {
 	assert.NotZero(t, u.lastActivity.Load())
 	u.lastActivity.Store(0)
 
-	// Threaded reply updates lastActivity.
+	// Threaded reply updates lastActivity via threadMsgChannelUser.
 	err = CmdPrivMsg(u.Srv, u, &irc.Message{
 		Command:  irc.PRIVMSG,
 		Params:   []string{ch.String()},
-		Trailing: "@@post-1 reply",
+		Trailing: "@@a1b2c3d4e5f6g7h8i9j0k1l2m3 reply",
 	})
 	if err != nil {
 		t.Fatalf("threaded PRIVMSG failed: %v", err)
 	}
 
+	assert.Equal(t, 1, br.threadCalls)
 	assert.NotZero(t, u.lastActivity.Load())
 	u.lastActivity.Store(0)
 
@@ -467,12 +474,27 @@ func TestAntiIdleStepSkipsRecentActivity(t *testing.T) {
 	assert.Equal(t, []string{statusOnline}, br.statusCalls)
 }
 
+func waitSignal(t *testing.T, ch <-chan struct{}, msg string) {
+	t.Helper()
+
+	select {
+	case <-ch:
+	case <-time.After(2 * time.Second):
+		t.Fatal(msg)
+	}
+}
+
 func TestRunAntiIdleReactiveWakeOnRemoteAway(t *testing.T) {
+	prevCooldown := antiIdleWakeCooldown
+	antiIdleWakeCooldown = 60 * time.Millisecond
+
+	t.Cleanup(func() { antiIdleWakeCooldown = prevCooldown })
+
 	br := &refreshableTestBridge{
 		replayTestBridge: &replayTestBridge{protocol: serviceMattermost},
 		refreshCh:        make(chan struct{}, 4),
 	}
-	u, _ := newTestUserBridge(t, "SyncAwayStatus = false\n[mattermost]\nAntiIdle = true\nAntiIdleInterval = 180\n", br.replayTestBridge)
+	u, rc := newRecordingTestUserBridge(t, "SyncAwayStatus = false\n[mattermost]\nAntiIdle = true\nAntiIdleInterval = 180\n", br.replayTestBridge)
 	u.br = br
 
 	// Recent activity should not block reactive recovery on remote away.
@@ -490,34 +512,32 @@ func TestRunAntiIdleReactiveWakeOnRemoteAway(t *testing.T) {
 	}()
 
 	u.handleSelfStatusChangeEvent(&bridge.StatusChangeEvent{UserID: testBridgeUser, Status: statusAway})
+	waitSignal(t, br.refreshCh, "runAntiIdle did not reactively refresh on remote away")
 
-	select {
-	case <-br.refreshCh:
-	case <-time.After(2 * time.Second):
-		t.Fatal("runAntiIdle did not reactively refresh on remote away")
-	}
+	assert.Eventually(t, func() bool {
+		return strings.Contains(rc.take(), "NOTICE * :*** Received remote away status")
+	}, time.Second, 5*time.Millisecond)
 
-	// A second immediate away event is suppressed by the reactive cooldown.
+	// A second away event arriving during cooldown is deferred rather than
+	// discarded, and still bypasses recent activity once the cooldown expires.
+	u.touchActivity()
 	u.handleSelfStatusChangeEvent(&bridge.StatusChangeEvent{UserID: testBridgeUser, Status: statusAway})
 
 	select {
 	case <-br.refreshCh:
 		t.Fatal("reactive anti-idle wake bypassed cooldown")
-	case <-time.After(50 * time.Millisecond):
+	case <-time.After(20 * time.Millisecond):
 	}
+
+	waitSignal(t, br.refreshCh, "deferred reactive anti-idle wake did not fire after cooldown")
 
 	cancel()
-
-	select {
-	case <-done:
-	case <-time.After(2 * time.Second):
-		t.Fatal("runAntiIdle did not exit after context cancellation")
-	}
+	waitSignal(t, done, "runAntiIdle did not exit after context cancellation")
 
 	br.mu.Lock()
 	calls := br.refreshCalls
 	br.mu.Unlock()
-	assert.Equal(t, 1, calls)
+	assert.Equal(t, 2, calls)
 }
 
 func TestRunAntiIdleStopsCleanly(t *testing.T) {

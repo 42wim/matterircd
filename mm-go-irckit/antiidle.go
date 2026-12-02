@@ -15,6 +15,8 @@ const (
 	antiIdleCallTimeout = 10 * time.Second
 )
 
+var antiIdleWakeCooldown = minAntiIdleInterval
+
 type selfStatusKind int32
 
 const (
@@ -146,8 +148,17 @@ func (u *User) antiIdleStep(ctx context.Context, br bridge.Bridger, interval tim
 		err = br.SetStatus(callCtx, statusOnline)
 	}
 
-	if err != nil && ctx.Err() == nil {
-		logger.Debugf("anti-idle refresh failed: %v", err)
+	if err != nil {
+		if ctx.Err() == nil {
+			logger.Debugf("anti-idle refresh failed: %v", err)
+		}
+
+		return interval
+	}
+
+	if force {
+		logger.Debugf("anti-idle: received remote away status while not away (SyncAwayStatus=false); refreshed activity")
+		u.sendServerNotice("Received remote away status from server while not away; refreshed activity via anti-idle", br.Protocol())
 	}
 
 	return interval
@@ -171,6 +182,89 @@ func armTimer(t **time.Timer, d time.Duration) <-chan time.Time {
 	return (*t).C
 }
 
+type antiIdleLoop struct {
+	user        *User
+	br          bridge.Bridger
+	timer       *time.Timer
+	timerCh     <-chan time.Time
+	interval    time.Duration
+	lastWake    time.Time
+	pendingWake bool
+}
+
+func (l *antiIdleLoop) stop() {
+	if l.timer != nil {
+		l.timer.Stop()
+	}
+}
+
+func (l *antiIdleLoop) reset(d time.Duration) {
+	l.timerCh = armTimer(&l.timer, d)
+}
+
+func (l *antiIdleLoop) onReload() {
+	newInterval := l.user.antiIdleInterval()
+	if newInterval == l.interval {
+		return
+	}
+
+	l.interval = newInterval
+	if l.interval <= 0 {
+		l.pendingWake = false
+		l.reset(0)
+
+		return
+	}
+
+	if !l.pendingWake {
+		l.reset(l.interval)
+	}
+}
+
+func (l *antiIdleLoop) onWake(ctx context.Context) {
+	l.interval = l.user.antiIdleInterval()
+	if l.interval <= 0 {
+		l.pendingWake = false
+		l.reset(0)
+
+		return
+	}
+
+	if !l.lastWake.IsZero() {
+		if rem := antiIdleWakeCooldown - time.Since(l.lastWake); rem > 0 {
+			if !l.pendingWake {
+				l.pendingWake = true
+				l.reset(rem)
+			}
+
+			return
+		}
+	}
+
+	l.pendingWake = false
+	l.lastWake = time.Now()
+	l.reset(l.user.antiIdleStep(ctx, l.br, l.interval, true))
+}
+
+func (l *antiIdleLoop) onTick(ctx context.Context) {
+	l.interval = l.user.antiIdleInterval()
+	if l.interval <= 0 {
+		l.pendingWake = false
+		l.reset(0)
+
+		return
+	}
+
+	force := l.pendingWake
+	l.pendingWake = false
+
+	if force {
+		l.lastWake = time.Now()
+	}
+
+	l.reset(l.user.antiIdleStep(ctx, l.br, l.interval, force))
+}
+
 func (u *User) runAntiIdle(ctx context.Context, br bridge.Bridger) {
 	reloadCh := make(chan struct{}, 1)
 
@@ -184,52 +278,25 @@ func (u *User) runAntiIdle(ctx context.Context, br bridge.Bridger) {
 		defer unregister()
 	}
 
-	var timer *time.Timer
+	loop := antiIdleLoop{
+		user:     u,
+		br:       br,
+		interval: u.antiIdleInterval(),
+	}
 
-	defer func() {
-		if timer != nil {
-			timer.Stop()
-		}
-	}()
-
-	currentInterval := u.antiIdleInterval()
-	timerCh := armTimer(&timer, currentInterval)
+	loop.reset(loop.interval)
+	defer loop.stop()
 
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-reloadCh:
-			newInterval := u.antiIdleInterval()
-			if newInterval != currentInterval {
-				currentInterval = newInterval
-				timerCh = armTimer(&timer, currentInterval)
-			}
+			loop.onReload()
 		case <-u.antiIdleWake:
-			if last := u.lastReactiveWake.Load(); last > 0 && time.Since(time.Unix(0, last)) < minAntiIdleInterval {
-				continue
-			}
-
-			currentInterval = u.antiIdleInterval()
-			if currentInterval <= 0 {
-				timerCh = armTimer(&timer, 0)
-
-				continue
-			}
-
-			u.lastReactiveWake.Store(time.Now().UnixNano())
-			next := u.antiIdleStep(ctx, br, currentInterval, true)
-			timerCh = armTimer(&timer, next)
-		case <-timerCh:
-			currentInterval = u.antiIdleInterval()
-			if currentInterval <= 0 {
-				timerCh = armTimer(&timer, 0)
-
-				continue
-			}
-
-			next := u.antiIdleStep(ctx, br, currentInterval, false)
-			timerCh = armTimer(&timer, next)
+			loop.onWake(ctx)
+		case <-loop.timerCh:
+			loop.onTick(ctx)
 		}
 	}
 }
