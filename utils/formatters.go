@@ -2042,13 +2042,8 @@ func restoreTokens(s string, tokens []mdToken, open, closeCode string) string {
 		return open + s + closeCode
 	}
 
-	extraLen := len(open) + len(closeCode)
-	for _, tok := range tokens {
-		extraLen += len(tok.prefix) + len(tok.body) + len(tok.suffix)
-	}
-
 	var b strings.Builder
-	b.Grow(len(s) + extraLen)
+	b.Grow(len(s) + len(open) + len(closeCode) + 32)
 
 	var (
 		active uint8
