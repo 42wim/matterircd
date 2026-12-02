@@ -5,7 +5,11 @@ import (
 	"testing"
 )
 
-const testLinkColor = "\x0310"
+const (
+	testLinkColor = "\x0310"
+	testURLColor  = "\x0312"
+	testBenchRaw  = "Latest version: [v0.35.0](https://github.com/42wim/matterircd/releases/tag/v0.34.0)"
+)
 
 //nolint:funlen
 func TestMergeTopicEdit(t *testing.T) {
@@ -141,6 +145,27 @@ func TestMergeTopicEdit(t *testing.T) {
 			opts:   defaultOpts,
 			want:   "New topic",
 		},
+		{
+			name:   "plain or underline link text with nonempty LinkURL preserves link on edit",
+			rawOld: "See [guide](https://example.com/v1) now",
+			newIRC: strings.Replace(FormatTopic("See [guide](https://example.com/v1) now", ProcessMessageOpts{LinkText: "\x1f", LinkURL: testURLColor}), "/v1", "/v2", 1),
+			opts:   ProcessMessageOpts{LinkText: "\x1f", LinkURL: testURLColor},
+			want:   "See [guide](https://example.com/v2) now",
+		},
+		{
+			name:   "empty MarkdownLinkText retains opening bracket when entire label is replaced",
+			rawOld: "[abc](https://example.com)",
+			newIRC: strings.Replace(FormatTopic("[abc](https://example.com)", ProcessMessageOpts{}), "abc", "xyz", 1),
+			opts:   ProcessMessageOpts{},
+			want:   "[xyz](https://example.com)",
+		},
+		{
+			name:   "empty MarkdownLinkText drops opening bracket when link is removed",
+			rawOld: "[abc](https://example.com)",
+			newIRC: "abc",
+			opts:   ProcessMessageOpts{},
+			want:   "abc",
+		},
 	}
 
 	for _, tc := range tests {
@@ -160,14 +185,13 @@ func BenchmarkMergeTopicEdit(b *testing.B) {
 		BlockquoteChar: "> ",
 		LinkText:       testLinkColor,
 	}
-	rawOld := "Latest version: [v0.35.0](https://github.com/42wim/matterircd/releases/tag/v0.34.0)"
-	newIRC := strings.Replace(FormatTopic(rawOld, opts), "v0.34.0", "v0.35.0", 1)
+	newIRC := strings.Replace(FormatTopic(testBenchRaw, opts), "v0.34.0", "v0.35.0", 1)
 
 	b.ReportAllocs()
 	b.ResetTimer()
 
 	for b.Loop() {
-		_ = MergeTopicEdit(rawOld, newIRC, opts)
+		_ = MergeTopicEdit(testBenchRaw, newIRC, opts)
 	}
 }
 
@@ -176,13 +200,33 @@ func BenchmarkMergeTopicEditUnchanged(b *testing.B) {
 		BlockquoteChar: "> ",
 		LinkText:       testLinkColor,
 	}
-	rawOld := "Latest version: [v0.35.0](https://github.com/42wim/matterircd/releases/tag/v0.34.0)"
-	newIRC := FormatTopic(rawOld, opts)
+	newIRC := FormatTopic(testBenchRaw, opts)
 
 	b.ReportAllocs()
 	b.ResetTimer()
 
 	for b.Loop() {
-		_ = MergeTopicEdit(rawOld, newIRC, opts)
+		_ = MergeTopicEdit(testBenchRaw, newIRC, opts)
+	}
+}
+
+func BenchmarkAlignAndDiffTopic(b *testing.B) {
+	opts := ProcessMessageOpts{
+		BlockquoteChar: "> ",
+		LinkText:       testLinkColor,
+	}
+	ircOld := FormatTopic(testBenchRaw, opts)
+	newIRC := strings.Replace(ircOld, "v0.34.0", "v0.35.0", 1)
+
+	b.ReportAllocs()
+	b.ResetTimer()
+
+	for b.Loop() {
+		scratch := getTopicMergeScratch()
+		scratch.spans = alignTopicSpans(testBenchRaw, ircOld, opts, scratch.spans[:0])
+		_ = diffAndMergeTopic(scratch, newIRC)
+		clear(scratch.spans)
+		scratch.spans = scratch.spans[:0]
+		topicMergeScratchPool.Put(scratch)
 	}
 }
