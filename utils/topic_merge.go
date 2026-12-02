@@ -20,6 +20,10 @@ func FormatTopic(raw string, opts ProcessMessageOpts) string {
 	}
 
 	topic := FormatMarkdownAndEmojiWithOpts(raw, opts)
+	if !strings.ContainsAny(topic, "\r\n") {
+		return topic
+	}
+
 	topic = strings.ReplaceAll(topic, "\r", " ")
 	topic = strings.ReplaceAll(topic, "\n", " ")
 
@@ -28,9 +32,9 @@ func FormatTopic(raw string, opts ProcessMessageOpts) string {
 
 // MergeTopicEdit reconciles an IRC-edited topic (newIRC) against the server's
 // current raw topic (rawOld). Unchanged portions—including Markdown formatting
-// wrappers, links, emoji aliases, and newlines—are preserved from rawOld, while
-// newly typed or edited portions are kept as-is (with any stray IRC control
-// codes stripped) so users can write Markdown and :emoji: directly in /topic.
+// wrappers, links, images, emoji aliases, and newlines—are preserved from rawOld,
+// while newly typed or edited portions are kept as-is (with any stray IRC
+// control codes stripped) so users can write Markdown and :emoji: directly in /topic.
 func MergeTopicEdit(rawOld, newIRC string, opts ProcessMessageOpts) string {
 	if newIRC == "" {
 		return ""
@@ -45,7 +49,9 @@ func MergeTopicEdit(rawOld, newIRC string, opts ProcessMessageOpts) string {
 		return rawOld
 	}
 
-	spans := alignTopicSpans(rawOld, ircOld, opts)
+	var spanBuf [64]topicSpan
+
+	spans := alignTopicSpans(rawOld, ircOld, opts, spanBuf[:0])
 
 	return diffAndMergeTopic(spans, newIRC)
 }
@@ -55,9 +61,7 @@ func MergeTopicEdit(rawOld, newIRC string, opts ProcessMessageOpts) string {
 // irc fields equals ircOld.
 //
 //nolint:funlen,gocyclo,gocognit
-func alignTopicSpans(rawOld, ircOld string, opts ProcessMessageOpts) []topicSpan {
-	spans := make([]topicSpan, 0, len(rawOld))
-
+func alignTopicSpans(rawOld, ircOld string, opts ProcessMessageOpts, spans []topicSpan) []topicSpan {
 	i := 0
 	j := 0
 
@@ -71,7 +75,16 @@ func alignTopicSpans(rawOld, ircOld string, opts ProcessMessageOpts) []topicSpan
 			continue
 		}
 
-		// 2. Emoji alias :name: -> rendered emoji.
+		// 2. Backslash-escaped Markdown punctuation (e.g. \* -> *).
+		if !opts.DisableMarkdown && rawOld[i] == '\\' && i+1 < len(rawOld) && rawOld[i+1] == ircOld[j] {
+			spans = append(spans, topicSpan{raw: rawOld[i : i+2], irc: ircOld[j : j+1]})
+			i += 2
+			j++
+
+			continue
+		}
+
+		// 3. Emoji alias :name: -> rendered emoji.
 		if !opts.DisableEmoji && rawOld[i] == ':' {
 			if end := findEmojiAliasEnd(rawOld, i); end > i {
 				rawAlias := rawOld[i:end]
@@ -87,10 +100,10 @@ func alignTopicSpans(rawOld, ircOld string, opts ProcessMessageOpts) []topicSpan
 			}
 		}
 
-		// 3. Markdown links [text](url) and images ![alt](url).
+		// 4. Markdown links [text](url) and images ![alt](url).
 		if !opts.DisableMarkdown && (rawOld[i] == '[' || (rawOld[i] == '!' && i+1 < len(rawOld) && rawOld[i+1] == '[')) {
-			if linkSpans, rawConsumed, ircConsumed, ok := matchMarkdownLinkSpans(rawOld[i:], ircOld[j:], opts); ok {
-				spans = append(spans, linkSpans...)
+			if nextSpans, rawConsumed, ircConsumed, ok := matchMarkdownLinkSpans(rawOld[i:], ircOld[j:], opts, spans); ok {
+				spans = nextSpans
 				i += rawConsumed
 				j += ircConsumed
 
@@ -98,7 +111,7 @@ func alignTopicSpans(rawOld, ircOld string, opts ProcessMessageOpts) []topicSpan
 			}
 		}
 
-		// 4. Markdown emphasis / inline code delimiters.
+		// 5. Markdown emphasis / inline code delimiters.
 		if !opts.DisableMarkdown {
 			if rawDel, ircDel, ok := matchMarkdownDelimiter(rawOld[i:], ircOld[j:], opts); ok {
 				spans = append(spans, topicSpan{raw: rawDel, irc: ircDel})
@@ -109,7 +122,7 @@ func alignTopicSpans(rawOld, ircOld string, opts ProcessMessageOpts) []topicSpan
 			}
 		}
 
-		// 5. Identical rune in rawOld and ircOld.
+		// 6. Identical rune in rawOld and ircOld.
 		rRaw, rawSize := utf8.DecodeRuneInString(rawOld[i:])
 		rIRC, ircSize := utf8.DecodeRuneInString(ircOld[j:])
 
@@ -122,8 +135,9 @@ func alignTopicSpans(rawOld, ircOld string, opts ProcessMessageOpts) []topicSpan
 			continue
 		}
 
-		// 6. Fallback: resync at the next matching rune so any unhandled
-		// transformation (e.g. unicode arrows, blockquotes) is kept as one span.
+		// 7. Fallback: resync at the next matching rune so any unhandled
+		// transformation (e.g. unicode arrows, blockquotes) is kept as one span,
+		// including the matching displayed rune when nextJ == j.
 		nextI, nextJ := resyncTopicStrings(rawOld, ircOld, i, j)
 		spans = append(spans, topicSpan{raw: rawOld[i:nextI], irc: ircOld[j:nextJ]})
 		i = nextI
@@ -158,11 +172,11 @@ func findEmojiAliasEnd(s string, start int) int {
 
 // matchMarkdownLinkSpans attempts to align a markdown link [label](url) or
 // image ![alt](url) at the start of raw against irc, decomposing it into
-// delimiter spans and inner label/url spans so edits inside the label or URL
-// preserve the surrounding [ ]( ) syntax.
+// delimiter spans and inner label/url spans using the exact linkFormat offsets
+// so edits inside the label or URL preserve the surrounding Markdown syntax.
 //
-//nolint:funlen
-func matchMarkdownLinkSpans(raw, irc string, opts ProcessMessageOpts) ([]topicSpan, int, int, bool) {
+//nolint:funlen,gocyclo
+func matchMarkdownLinkSpans(raw, irc string, opts ProcessMessageOpts, out []topicSpan) ([]topicSpan, int, int, bool) {
 	isImage := strings.HasPrefix(raw, "![")
 
 	openBracket := 0
@@ -172,70 +186,87 @@ func matchMarkdownLinkSpans(raw, irc string, opts ProcessMessageOpts) ([]topicSp
 
 	closeBracket := strings.IndexByte(raw[openBracket+1:], ']')
 	if closeBracket == -1 {
-		return nil, 0, 0, false
+		return out, 0, 0, false
 	}
 
 	closeBracket += openBracket + 1
 	if closeBracket+1 >= len(raw) || raw[closeBracket+1] != '(' {
-		return nil, 0, 0, false
+		return out, 0, 0, false
 	}
 
 	closeParen := findClosingParen(raw, closeBracket+2)
 	if closeParen == -1 {
-		return nil, 0, 0, false
+		return out, 0, 0, false
 	}
 
 	rawLink := raw[:closeParen+1]
 	formattedLink := FormatTopic(rawLink, opts)
 
 	if !strings.HasPrefix(irc, formattedLink) {
-		return nil, 0, 0, false
+		return out, 0, 0, false
 	}
 
 	labelRaw := raw[openBracket+1 : closeBracket]
 	urlRaw := raw[closeBracket+2 : closeParen]
 
-	// For images or empty labels, keep as a single span.
-	if isImage || labelRaw == "" {
-		return []topicSpan{{raw: rawLink, irc: formattedLink}}, len(rawLink), len(formattedLink), true
+	linkTextOpen := opts.LinkText
+	parenOpen := ircLinkParenFormat(linkTextOpen)
+	lf := linkFormat{
+		textOpen:   linkTextOpen,
+		textClose:  ircFormatClose(linkTextOpen),
+		urlOpen:    opts.LinkURL,
+		urlClose:   ircFormatClose(opts.LinkURL),
+		parenOpen:  parenOpen,
+		parenClose: ircFormatClose(parenOpen),
+	}
+
+	openRaw := "["
+	openPrefix := lf.textOpen
+
+	if isImage {
+		openRaw = "!["
+
+		if labelRaw != "" {
+			openPrefix += "[image: "
+		} else {
+			openPrefix += "[image"
+		}
 	}
 
 	labelIRC := FormatTopic(labelRaw, opts)
+	labelStart := len(openPrefix)
+	labelEnd := labelStart + len(labelIRC)
 
-	labelIdx := strings.Index(formattedLink, labelIRC)
-	if labelIdx == -1 {
-		return []topicSpan{{raw: rawLink, irc: formattedLink}}, len(rawLink), len(formattedLink), true
+	closeLabelPrefix := lf.textClose
+	if isImage {
+		closeLabelPrefix = "]" + closeLabelPrefix
 	}
 
-	afterLabel := labelIdx + len(labelIRC)
+	sepIRC := closeLabelPrefix + "\u00a0" + lf.parenOpen + "(" + lf.parenClose + lf.urlOpen
+	urlStart := labelEnd + len(sepIRC)
+	urlEnd := urlStart + len(urlRaw)
 
-	urlIdx := strings.Index(formattedLink[afterLabel:], urlRaw)
-	if urlIdx == -1 {
-		return []topicSpan{{raw: rawLink, irc: formattedLink}}, len(rawLink), len(formattedLink), true
+	if urlEnd > len(formattedLink) ||
+		!strings.HasPrefix(formattedLink, openPrefix) ||
+		formattedLink[labelStart:labelEnd] != labelIRC ||
+		formattedLink[labelEnd:urlStart] != sepIRC ||
+		formattedLink[urlStart:urlEnd] != urlRaw {
+		return append(out, topicSpan{raw: rawLink, irc: formattedLink}), len(rawLink), len(formattedLink), true
 	}
 
-	urlIdx += afterLabel
-	afterURL := urlIdx + len(urlRaw)
-
-	var out []topicSpan
-
-	labelSpans := alignTopicSpans(labelRaw, labelIRC, opts)
-	if labelIdx > 0 {
-		out = append(out, topicSpan{raw: "[", irc: formattedLink[:labelIdx]})
-		out = append(out, labelSpans...)
-	} else if len(labelSpans) > 0 {
-		labelSpans[0].raw = "[" + labelSpans[0].raw
-		out = append(out, labelSpans...)
+	out = append(out, topicSpan{raw: openRaw, irc: openPrefix})
+	if labelRaw != "" {
+		out = alignTopicSpans(labelRaw, labelIRC, opts, out)
 	}
 
-	out = append(out, topicSpan{raw: "](", irc: formattedLink[afterLabel:urlIdx]})
+	out = append(out, topicSpan{raw: "](", irc: sepIRC})
 
 	for _, r := range urlRaw {
 		s := string(r)
 		out = append(out, topicSpan{raw: s, irc: s})
 	}
 
-	out = append(out, topicSpan{raw: ")", irc: formattedLink[afterURL:]})
+	out = append(out, topicSpan{raw: ")", irc: formattedLink[urlEnd:]})
 
 	return out, len(rawLink), len(formattedLink), true
 }
@@ -286,12 +317,16 @@ func matchMarkdownDelimiter(raw, irc string, opts ProcessMessageOpts) (string, s
 }
 
 func resyncTopicStrings(rawOld, ircOld string, i, j int) (int, int) {
-	// Advance one rune in rawOld and search for it in a small window of ircOld.
 	_, rawSize := utf8.DecodeRuneInString(rawOld[i:])
 
 	for ni := i + rawSize; ni < len(rawOld); {
 		r, sz := utf8.DecodeRuneInString(rawOld[ni:])
 		if idx := strings.IndexRune(ircOld[j:], r); idx >= 0 && idx < 64 {
+			// If idx == 0, include the matching rune so the span has non-empty irc.
+			if idx == 0 {
+				return ni + sz, j + utf8.RuneLen(r)
+			}
+
 			return ni, j + idx
 		}
 
@@ -301,16 +336,49 @@ func resyncTopicStrings(rawOld, ircOld string, i, j int) (int, int) {
 	return len(rawOld), len(ircOld)
 }
 
+// nextIRCTokenEnd returns the byte offset after the next indivisible IRC token
+// starting at s[pos:]. Complete mIRC (\x03) and hex (\x04) color sequences
+// with their parameters are treated as single tokens so digits inside color
+// codes never match literal digits in the raw topic.
+func nextIRCTokenEnd(s string, pos int) int {
+	switch s[pos] {
+	case '\x03':
+		return skipIRCColorDigits(s, pos+1)
+	case '\x04':
+		return skipIRCHexDigits(s, pos+1)
+	case '\x02', '\x0f', '\x11', '\x16', '\x1d', '\x1e', '\x1f':
+		return pos + 1
+	default:
+		_, size := utf8.DecodeRuneInString(s[pos:])
+
+		return pos + size
+	}
+}
+
+func countIRCTokens(s string) int {
+	count := 0
+
+	for pos := 0; pos < len(s); {
+		pos = nextIRCTokenEnd(s, pos)
+		count++
+	}
+
+	return count
+}
+
 // diffAndMergeTopic aligns spans (whose irc fields form ircOld) against newIRC
-// using LCS over spans and newIRC byte offsets. Matched spans emit span.raw;
-// unmatched slices of newIRC emit stripIRCFormatting(slice).
+// using LCS over spans and indivisible IRC token offsets. Matched spans emit
+// span.raw; unmatched slices of newIRC emit stripIRCFormatting(slice).
 //
 //nolint:funlen,gocyclo,gocognit
 func diffAndMergeTopic(spans []topicSpan, newIRC string) string {
-	// Build rune boundary offsets for newIRC so DP steps cleanly on valid UTF-8.
-	offsets := make([]int, 0, len(newIRC)+1)
-	for idx := range newIRC {
-		offsets = append(offsets, idx)
+	var offsetBuf [128]int
+
+	offsets := offsetBuf[:0]
+
+	for pos := 0; pos < len(newIRC); {
+		offsets = append(offsets, pos)
+		pos = nextIRCTokenEnd(newIRC, pos)
 	}
 
 	offsets = append(offsets, len(newIRC))
@@ -326,10 +394,17 @@ func diffAndMergeTopic(spans []topicSpan, newIRC string) string {
 		return mergeTopicPrefixSuffix(spans, newIRC)
 	}
 
-	// Precompute how many runes each span.irc consumes.
-	spanRunes := make([]int, n)
+	var spanTokenBuf [64]int
+
+	var spanTokens []int
+	if n <= len(spanTokenBuf) {
+		spanTokens = spanTokenBuf[:n]
+	} else {
+		spanTokens = make([]int, n)
+	}
+
 	for i, sp := range spans {
-		spanRunes[i] = utf8.RuneCountInString(sp.irc)
+		spanTokens[i] = countIRCTokens(sp.irc)
 	}
 
 	// dp[i][j] = max matched IRC bytes between spans[i:] and newIRC[offsets[j]:].
@@ -338,7 +413,7 @@ func diffAndMergeTopic(spans []topicSpan, newIRC string) string {
 
 	for i := n - 1; i >= 0; i-- {
 		sp := spans[i]
-		sr := spanRunes[i]
+		st := spanTokens[i]
 		ircLen := len(sp.irc)
 
 		for j := m - 1; j >= 0; j-- {
@@ -347,10 +422,10 @@ func diffAndMergeTopic(spans []topicSpan, newIRC string) string {
 				best = v
 			}
 
-			if sr > 0 && j+sr <= m {
+			if st > 0 && j+st <= m {
 				byteStart := offsets[j]
 				if byteStart+ircLen <= len(newIRC) && newIRC[byteStart:byteStart+ircLen] == sp.irc {
-					if v := ircLen + dp[(i+1)*cols+(j+sr)]; v > best {
+					if v := ircLen + dp[(i+1)*cols+(j+st)]; v > best {
 						best = v
 					}
 				}
@@ -360,18 +435,20 @@ func diffAndMergeTopic(spans []topicSpan, newIRC string) string {
 		}
 	}
 
-	// Backtrack to reconstruct the merged raw topic.
-	var b strings.Builder
+	// Collect matched span indices so we can handle zero-width spans (e.g. "["
+	// when MarkdownLinkText is empty) and isolated transformed spans (e.g. "\n"
+	// -> " " without surrounding matched context).
+	var matchedBuf [64]int
 
-	b.Grow(len(newIRC) + 32)
+	var matchedJ []int
+	if n <= len(matchedBuf) {
+		matchedJ = matchedBuf[:n]
+	} else {
+		matchedJ = make([]int, n)
+	}
 
-	var unmatched strings.Builder
-
-	flushUnmatched := func() {
-		if unmatched.Len() > 0 {
-			b.WriteString(stripIRCFormatting(unmatched.String()))
-			unmatched.Reset()
-		}
+	for k := range matchedJ {
+		matchedJ[k] = -1
 	}
 
 	i := 0
@@ -379,18 +456,16 @@ func diffAndMergeTopic(spans []topicSpan, newIRC string) string {
 
 	for i < n && j < m {
 		sp := spans[i]
-		sr := spanRunes[i]
+		st := spanTokens[i]
 		ircLen := len(sp.irc)
 
-		if sr > 0 && j+sr <= m {
+		if st > 0 && j+st <= m {
 			byteStart := offsets[j]
 			if byteStart+ircLen <= len(newIRC) && newIRC[byteStart:byteStart+ircLen] == sp.irc &&
-				dp[i*cols+j] == ircLen+dp[(i+1)*cols+(j+sr)] {
-				flushUnmatched()
-				b.WriteString(sp.raw)
-
+				dp[i*cols+j] == ircLen+dp[(i+1)*cols+(j+st)] {
+				matchedJ[i] = j
 				i++
-				j += sr
+				j += st
 
 				continue
 			}
@@ -402,15 +477,81 @@ func diffAndMergeTopic(spans []topicSpan, newIRC string) string {
 			continue
 		}
 
-		unmatched.WriteString(newIRC[offsets[j]:offsets[j+1]])
+		j++
+	}
+
+	// Reconstruct the merged raw topic in a single builder pass.
+	var b strings.Builder
+
+	b.Grow(len(newIRC) + 32)
+
+	unmatchedStart := -1
+	flushUnmatched := func(end int) {
+		if unmatchedStart >= 0 && end > unmatchedStart {
+			writeStrippedIRC(&b, newIRC[unmatchedStart:end])
+			unmatchedStart = -1
+		}
+	}
+
+	i = 0
+	j = 0
+
+	for i < n && j < m {
+		if spans[i].irc == "" {
+			// Emit zero-width raw delimiter (e.g. "[") if an adjacent span matched.
+			if (i > 0 && matchedJ[i-1] >= 0) || (i+1 < n && matchedJ[i+1] >= 0) {
+				flushUnmatched(offsets[j])
+				b.WriteString(spans[i].raw)
+			}
+
+			i++
+
+			continue
+		}
+
+		if matchedJ[i] == j {
+			sp := spans[i]
+
+			flushUnmatched(offsets[j])
+
+			// Avoid restoring an isolated newline -> space transformation when
+			// neither neighbor matched, so complete replacements don't inherit
+			// old newlines.
+			if sp.irc == " " && sp.raw != " " &&
+				(i == 0 || matchedJ[i-1] < 0) && (i+1 >= n || matchedJ[i+1] < 0) {
+				b.WriteString(sp.irc)
+			} else {
+				b.WriteString(sp.raw)
+			}
+
+			i++
+			j += spanTokens[i-1]
+
+			continue
+		}
+
+		if dp[i*cols+j] == dp[(i+1)*cols+j] {
+			i++
+
+			continue
+		}
+
+		if unmatchedStart == -1 {
+			unmatchedStart = offsets[j]
+		}
+
 		j++
 	}
 
 	if j < m {
-		unmatched.WriteString(newIRC[offsets[j]:])
-	}
+		if unmatchedStart == -1 {
+			unmatchedStart = offsets[j]
+		}
 
-	flushUnmatched()
+		flushUnmatched(len(newIRC))
+	} else if unmatchedStart >= 0 {
+		flushUnmatched(offsets[j])
+	}
 
 	return b.String()
 }
@@ -451,7 +592,7 @@ func mergeTopicPrefixSuffix(spans []topicSpan, newIRC string) string {
 		b.WriteString(spans[k].raw)
 	}
 
-	b.WriteString(stripIRCFormatting(newIRC[prefBytes:suffBytes]))
+	writeStrippedIRC(&b, newIRC[prefBytes:suffBytes])
 
 	for k := suffSpans; k < len(spans); k++ {
 		b.WriteString(spans[k].raw)
@@ -461,36 +602,33 @@ func mergeTopicPrefixSuffix(spans []topicSpan, newIRC string) string {
 }
 
 // stripIRCFormatting removes IRC formatting/color control codes from s
-// without converting them to Markdown.
+// in a single pass without converting them to Markdown.
 func stripIRCFormatting(s string) string {
 	if !strings.ContainsAny(s, "\x02\x03\x04\x0f\x11\x16\x1d\x1e\x1f") {
-		return s
-	}
-
-	if strings.Contains(s, "\x03") {
-		s = stripIrcColors(s)
-	}
-
-	if strings.Contains(s, "\x04") {
-		s = stripHexColors(s)
-	}
-
-	if !strings.ContainsAny(s, "\x02\x0f\x11\x16\x1d\x1e\x1f") {
 		return s
 	}
 
 	var b strings.Builder
 
 	b.Grow(len(s))
-
-	for i := range len(s) {
-		switch s[i] {
-		case '\x02', '\x0f', '\x11', '\x16', '\x1d', '\x1e', '\x1f':
-			continue
-		default:
-			b.WriteByte(s[i])
-		}
-	}
+	writeStrippedIRC(&b, s)
 
 	return b.String()
+}
+
+func writeStrippedIRC(b *strings.Builder, s string) {
+	for i := 0; i < len(s); {
+		switch s[i] {
+		case '\x03':
+			i = skipIRCColorDigits(s, i+1)
+		case '\x04':
+			i = skipIRCHexDigits(s, i+1)
+		case '\x02', '\x0f', '\x11', '\x16', '\x1d', '\x1e', '\x1f':
+			i++
+		default:
+			b.WriteByte(s[i])
+
+			i++
+		}
+	}
 }

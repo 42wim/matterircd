@@ -5,13 +5,15 @@ import (
 	"testing"
 )
 
+const testLinkColor = "\x0310"
+
 //nolint:funlen
 func TestMergeTopicEdit(t *testing.T) {
 	t.Parallel()
 
 	defaultOpts := ProcessMessageOpts{
 		BlockquoteChar: "> ",
-		LinkText:       "\x0310",
+		LinkText:       testLinkColor,
 		CustomEmoji: map[string]string{
 			"customparty": "🥳",
 		},
@@ -97,6 +99,48 @@ func TestMergeTopicEdit(t *testing.T) {
 			opts:   defaultOpts,
 			want:   "Hello **earth!",
 		},
+		{
+			name:   "preserves escaped markdown when editing surrounding text",
+			rawOld: `Hello \*world\*`,
+			newIRC: strings.Replace(FormatTopic(`Hello \*world\*`, defaultOpts), "Hello", "Hi", 1),
+			opts:   defaultOpts,
+			want:   `Hi \*world\*`,
+		},
+		{
+			name:   "preserves image syntax when editing only URL",
+			rawOld: "![alt](https://example.com/v1)",
+			newIRC: strings.Replace(FormatTopic("![alt](https://example.com/v1)", defaultOpts), "/v1", "/v2", 1),
+			opts:   defaultOpts,
+			want:   "![alt](https://example.com/v2)",
+		},
+		{
+			name:   "handles link label or URL matching color code digits",
+			rawOld: "[10](https://example.com/10)",
+			newIRC: strings.Replace(FormatTopic("[10](https://example.com/10)", defaultOpts), "/10", "/20", 1),
+			opts:   defaultOpts,
+			want:   "[10](https://example.com/20)",
+		},
+		{
+			name:   "preserves opening link bracket when MarkdownLinkText is empty",
+			rawOld: "See [guide](https://example.com)",
+			newIRC: strings.Replace(FormatTopic("See [guide](https://example.com)", ProcessMessageOpts{}), "guide", "Guide", 1),
+			opts:   ProcessMessageOpts{},
+			want:   "See [Guide](https://example.com)",
+		},
+		{
+			name:   "does not match raw digits inside IRC color parameters",
+			rawOld: "Hello 1",
+			newIRC: "Hello \x0310world\x03",
+			opts:   defaultOpts,
+			want:   "Hello world",
+		},
+		{
+			name:   "does not inherit old newline on complete single-line replacement",
+			rawOld: "a\nb",
+			newIRC: "New topic",
+			opts:   defaultOpts,
+			want:   "New topic",
+		},
 	}
 
 	for _, tc := range tests {
@@ -108,5 +152,37 @@ func TestMergeTopicEdit(t *testing.T) {
 				t.Errorf("MergeTopicEdit()\n got: %q\nwant: %q", got, tc.want)
 			}
 		})
+	}
+}
+
+func BenchmarkMergeTopicEdit(b *testing.B) {
+	opts := ProcessMessageOpts{
+		BlockquoteChar: "> ",
+		LinkText:       testLinkColor,
+	}
+	rawOld := "Latest version: [v0.35.0](https://github.com/42wim/matterircd/releases/tag/v0.34.0)"
+	newIRC := strings.Replace(FormatTopic(rawOld, opts), "v0.34.0", "v0.35.0", 1)
+
+	b.ReportAllocs()
+	b.ResetTimer()
+
+	for b.Loop() {
+		_ = MergeTopicEdit(rawOld, newIRC, opts)
+	}
+}
+
+func BenchmarkMergeTopicEditUnchanged(b *testing.B) {
+	opts := ProcessMessageOpts{
+		BlockquoteChar: "> ",
+		LinkText:       testLinkColor,
+	}
+	rawOld := "Latest version: [v0.35.0](https://github.com/42wim/matterircd/releases/tag/v0.34.0)"
+	newIRC := FormatTopic(rawOld, opts)
+
+	b.ReportAllocs()
+	b.ResetTimer()
+
+	for b.Loop() {
+		_ = MergeTopicEdit(rawOld, newIRC, opts)
 	}
 }
