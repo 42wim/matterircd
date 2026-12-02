@@ -486,7 +486,7 @@ func waitSignal(t *testing.T, ch <-chan struct{}, msg string) {
 
 func TestRunAntiIdleReactiveWakeOnRemoteAway(t *testing.T) {
 	prevCooldown := antiIdleWakeCooldown
-	antiIdleWakeCooldown = 60 * time.Millisecond
+	antiIdleWakeCooldown = 5 * time.Second
 
 	t.Cleanup(func() { antiIdleWakeCooldown = prevCooldown })
 
@@ -518,9 +518,7 @@ func TestRunAntiIdleReactiveWakeOnRemoteAway(t *testing.T) {
 		return strings.Contains(rc.take(), "NOTICE * :*** Received remote away status")
 	}, time.Second, 5*time.Millisecond)
 
-	// A second away event arriving during cooldown is deferred rather than
-	// discarded, and still bypasses recent activity once the cooldown expires.
-	u.touchActivity()
+	// A second away event arriving during cooldown is deferred rather than firing immediately.
 	u.handleSelfStatusChangeEvent(&bridge.StatusChangeEvent{UserID: testBridgeUser, Status: statusAway})
 
 	select {
@@ -529,15 +527,40 @@ func TestRunAntiIdleReactiveWakeOnRemoteAway(t *testing.T) {
 	case <-time.After(20 * time.Millisecond):
 	}
 
-	waitSignal(t, br.refreshCh, "deferred reactive anti-idle wake did not fire after cooldown")
-
 	cancel()
 	waitSignal(t, done, "runAntiIdle did not exit after context cancellation")
 
 	br.mu.Lock()
 	calls := br.refreshCalls
 	br.mu.Unlock()
-	assert.Equal(t, 2, calls)
+	assert.Equal(t, 1, calls)
+}
+
+func TestAntiIdleLoopCooldownScheduling(t *testing.T) {
+	br := &refreshableTestBridge{
+		replayTestBridge: &replayTestBridge{protocol: serviceMattermost},
+	}
+	u, _ := newTestUserBridge(t, "SyncAwayStatus = false\n[mattermost]\nAntiIdle = true\nAntiIdleInterval = 180\n", br.replayTestBridge)
+	u.br = br
+
+	loop := antiIdleLoop{
+		user:     u,
+		br:       br,
+		interval: 180 * time.Second,
+		lastWake: time.Now(),
+	}
+	defer loop.stop()
+
+	// Wake during cooldown defers refresh instead of calling RefreshActivity immediately.
+	loop.onWake(t.Context())
+	assert.True(t, loop.pendingWake)
+	assert.Equal(t, 0, br.refreshCalls)
+
+	// When the cooldown timer fires, onTick executes the deferred refresh even with recent activity.
+	u.touchActivity()
+	loop.onTick(t.Context())
+	assert.False(t, loop.pendingWake)
+	assert.Equal(t, 1, br.refreshCalls)
 }
 
 func TestRunAntiIdleStopsCleanly(t *testing.T) {
