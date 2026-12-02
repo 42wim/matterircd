@@ -9,6 +9,7 @@ const (
 	testLinkColor = "\x0310"
 	testURLColor  = "\x0312"
 	testBenchRaw  = "Latest version: [v0.35.0](https://github.com/42wim/matterircd/releases/tag/v0.34.0)"
+	testSimpleLnk = "[abc](https://example.com)"
 )
 
 //nolint:funlen
@@ -154,17 +155,59 @@ func TestMergeTopicEdit(t *testing.T) {
 		},
 		{
 			name:   "empty MarkdownLinkText retains opening bracket when entire label is replaced",
-			rawOld: "[abc](https://example.com)",
-			newIRC: strings.Replace(FormatTopic("[abc](https://example.com)", ProcessMessageOpts{}), "abc", "xyz", 1),
+			rawOld: testSimpleLnk,
+			newIRC: strings.Replace(FormatTopic(testSimpleLnk, ProcessMessageOpts{}), "abc", "xyz", 1),
 			opts:   ProcessMessageOpts{},
 			want:   "[xyz](https://example.com)",
 		},
 		{
 			name:   "empty MarkdownLinkText drops opening bracket when link is removed",
-			rawOld: "[abc](https://example.com)",
+			rawOld: testSimpleLnk,
 			newIRC: "abc",
 			opts:   ProcessMessageOpts{},
 			want:   "abc",
+		},
+		{
+			name:   "redundant link retains full syntax when appending text",
+			rawOld: "[https://example.com](https://example.com)",
+			newIRC: FormatTopic("[https://example.com](https://example.com)", defaultOpts) + "!",
+			opts:   defaultOpts,
+			want:   "[https://example.com](https://example.com)!",
+		},
+		{
+			name:   "formatted link opener is dropped when URL and parens are removed",
+			rawOld: "[guide](https://example.com)",
+			newIRC: testLinkColor + "guide\x03",
+			opts:   defaultOpts,
+			want:   "guide",
+		},
+		{
+			name:   "link with title containing spaces preserves syntax on label edit",
+			rawOld: `[abc](https://example.com "title")`,
+			newIRC: strings.Replace(FormatTopic(`[abc](https://example.com "title")`, ProcessMessageOpts{}), "abc", "Abc", 1),
+			opts:   ProcessMessageOpts{},
+			want:   `[Abc](https://example.com "title")`,
+		},
+		{
+			name:   "default inline code style does not leak color parameter digits on edit",
+			rawOld: "`10`",
+			newIRC: strings.Replace(FormatTopic("`10`", defaultOpts), "10", "20", 1),
+			opts:   defaultOpts,
+			want:   "`20`",
+		},
+		{
+			name:   "suffix trim does not match literal digits inside trailing IRC color code",
+			rawOld: "Hello 10",
+			newIRC: "Hello world\x0310",
+			opts:   defaultOpts,
+			want:   "Hello world",
+		},
+		{
+			name:   "deleting prefix before link with empty MarkdownLinkText retains opening bracket",
+			rawOld: "See [abc](https://example.com)",
+			newIRC: strings.TrimPrefix(FormatTopic("See [abc](https://example.com)", ProcessMessageOpts{}), "See "),
+			opts:   ProcessMessageOpts{},
+			want:   "[abc](https://example.com)",
 		},
 	}
 

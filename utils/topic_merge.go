@@ -292,7 +292,7 @@ func matchMarkdownLinkSpans(raw, irc string, opts ProcessMessageOpts, out []topi
 		return out, 0, 0, false
 	}
 
-	closeParen := findClosingParen(raw, closeBracket+2)
+	closeParen := findMatchingParen(raw, closeBracket+2)
 	if closeParen == -1 {
 		return out, 0, 0, false
 	}
@@ -303,6 +303,10 @@ func matchMarkdownLinkSpans(raw, irc string, opts ProcessMessageOpts, out []topi
 
 	// Handle redundant links [url](url) rendered directly as url without parens.
 	if !isImage && isRedundantLinkLabel(labelRaw, urlRaw) {
+		if strings.HasPrefix(irc, urlRaw) {
+			return append(out, topicSpan{raw: raw[:rawConsumed], irc: irc[:len(urlRaw)], linkAnchor: -1}), rawConsumed, len(urlRaw), true
+		}
+
 		return out, 0, 0, false
 	}
 
@@ -399,9 +403,7 @@ func matchMarkdownLinkSpans(raw, irc string, opts ProcessMessageOpts, out []topi
 	}
 
 	sepIdx := len(out)
-	if openIRC == "" {
-		out[openIdx].linkAnchor = sepIdx
-	}
+	out[openIdx].linkAnchor = sepIdx
 
 	out = append(out, topicSpan{raw: "](", irc: sepIRC, linkAnchor: -1})
 
@@ -421,26 +423,6 @@ func matchMarkdownLinkSpans(raw, irc string, opts ProcessMessageOpts, out []topi
 	return out, rawConsumed, pos, true
 }
 
-func findClosingParen(s string, start int) int {
-	depth := 1
-
-	for k := start; k < len(s); k++ {
-		switch s[k] {
-		case '(':
-			depth++
-		case ')':
-			depth--
-			if depth == 0 {
-				return k
-			}
-		case ' ', '\t', '\r', '\n':
-			return -1
-		}
-	}
-
-	return -1
-}
-
 func matchMarkdownDelimiter(raw, irc string, opts ProcessMessageOpts) (string, string, bool) {
 	switch {
 	case strings.HasPrefix(raw, "~~") && strings.HasPrefix(irc, "\x1e"):
@@ -454,12 +436,13 @@ func matchMarkdownDelimiter(raw, irc string, opts ProcessMessageOpts) (string, s
 	case strings.HasPrefix(raw, "_") && strings.HasPrefix(irc, "\x1d"):
 		return "_", "\x1d", true
 	case strings.HasPrefix(raw, "`"):
-		if opts.InlineCodeChar != "" && strings.HasPrefix(irc, opts.InlineCodeChar) {
-			return "`", opts.InlineCodeChar, true
+		codeStart, codeEnd := inlineCodeDelims(opts.InlineCodeChar)
+		if strings.HasPrefix(irc, codeStart) {
+			return "`", codeStart, true
 		}
 
-		if strings.HasPrefix(irc, "\x11") {
-			return "`", "\x11", true
+		if strings.HasPrefix(irc, codeEnd) {
+			return "`", codeEnd, true
 		}
 	}
 
@@ -513,6 +496,24 @@ func nextIRCTokenEnd(s string, pos int) int {
 	}
 }
 
+// isIRCTokenBoundary reports whether byte offset pos in s lies on a complete
+// IRC token boundary rather than inside an \x03 or \x04 color parameter.
+func isIRCTokenBoundary(s string, pos int) bool {
+	if pos <= 0 || pos >= len(s) {
+		return true
+	}
+
+	start := max(pos-14, 0)
+
+	for k := pos - 1; k >= start; k-- {
+		if s[k] == '\x03' || s[k] == '\x04' {
+			return nextIRCTokenEnd(s, k) <= pos
+		}
+	}
+
+	return true
+}
+
 func countIRCTokens(s string) int {
 	count := 0
 
@@ -537,14 +538,15 @@ func diffAndMergeTopic(scratch *topicMergeScratch, newIRC string) string {
 		return stripIRCFormatting(newIRC)
 	}
 
-	// 1. Trim common prefix (stopping before any zero-width span whose anchor
-	// has not yet been verified).
+	// 1. Trim common prefix on complete IRC token boundaries (stopping before
+	// any zero-width span whose anchor has not yet been verified).
 	prefSpans := 0
 	prefBytes := 0
 
 	for prefSpans < totalSpans {
 		irc := spans[prefSpans].irc
-		if irc == "" || !strings.HasPrefix(newIRC[prefBytes:], irc) {
+		if irc == "" || !strings.HasPrefix(newIRC[prefBytes:], irc) ||
+			!isIRCTokenBoundary(newIRC, prefBytes+len(irc)) {
 			break
 		}
 
@@ -552,13 +554,15 @@ func diffAndMergeTopic(scratch *topicMergeScratch, newIRC string) string {
 		prefSpans++
 	}
 
-	// 2. Trim common suffix.
+	// 2. Trim common suffix on complete IRC token boundaries.
 	suffSpans := totalSpans
 	suffBytes := len(newIRC)
 
 	for suffSpans > prefSpans {
 		irc := spans[suffSpans-1].irc
-		if irc == "" || suffBytes-len(irc) < prefBytes || !strings.HasSuffix(newIRC[:suffBytes], irc) {
+		if irc == "" || suffBytes-len(irc) < prefBytes ||
+			!strings.HasSuffix(newIRC[:suffBytes], irc) ||
+			!isIRCTokenBoundary(newIRC, suffBytes-len(irc)) {
 			break
 		}
 
@@ -569,14 +573,10 @@ func diffAndMergeTopic(scratch *topicMergeScratch, newIRC string) string {
 	midSpans := spans[prefSpans:suffSpans]
 	midIRC := newIRC[prefBytes:suffBytes]
 
-	// Fast path: no middle spans left (pure insertion in the middle).
-	if len(midSpans) == 0 {
-		return buildMergedTopic(spans[:prefSpans], midIRC, spans[suffSpans:])
-	}
-
-	// Fast path: no middle IRC left (pure deletion in the middle).
-	if midIRC == "" {
-		return buildMergedTopic(spans[:prefSpans], "", spans[suffSpans:])
+	// Fast path: no middle spans left (pure insertion in the middle) or no
+	// middle IRC left (pure deletion in the middle).
+	if len(midSpans) == 0 || midIRC == "" {
+		return buildMergedTopic(spans, prefSpans, suffSpans, midIRC, nil)
 	}
 
 	// Build indivisible IRC token boundaries for midIRC.
@@ -593,7 +593,7 @@ func diffAndMergeTopic(scratch *topicMergeScratch, newIRC string) string {
 	m := len(offsets) - 1
 
 	if n*m > maxTopicDiffCells {
-		return buildMergedTopic(spans[:prefSpans], midIRC, spans[suffSpans:])
+		return buildMergedTopic(spans, prefSpans, suffSpans, midIRC, nil)
 	}
 
 	if cap(scratch.spanTokens) < n {
@@ -695,7 +695,12 @@ func diffAndMergeTopic(scratch *topicMergeScratch, newIRC string) string {
 	b.Grow(len(newIRC) + 32)
 
 	for k := range prefSpans {
-		b.WriteString(spans[k].raw)
+		sp := spans[k]
+		if sp.linkAnchor >= 0 && !spanMatched(sp.linkAnchor) {
+			continue
+		}
+
+		b.WriteString(sp.raw)
 	}
 
 	unmatchedStart := -1
@@ -727,6 +732,13 @@ func diffAndMergeTopic(scratch *topicMergeScratch, newIRC string) string {
 
 		if matchedJ[i] == j {
 			flushUnmatched(offsets[j])
+
+			if sp.linkAnchor >= 0 && !spanMatched(sp.linkAnchor) {
+				i++
+				j += spanTokens[i-1]
+
+				continue
+			}
 
 			// Avoid restoring an isolated newline -> space transformation when
 			// neither neighbor matched, so complete replacements don't inherit
@@ -769,33 +781,72 @@ func diffAndMergeTopic(scratch *topicMergeScratch, newIRC string) string {
 	}
 
 	for k := suffSpans; k < totalSpans; k++ {
-		b.WriteString(spans[k].raw)
+		sp := spans[k]
+		if sp.linkAnchor >= 0 && !spanMatched(sp.linkAnchor) {
+			continue
+		}
+
+		b.WriteString(sp.raw)
 	}
 
 	return b.String()
 }
 
-func buildMergedTopic(prefix []topicSpan, midIRC string, suffix []topicSpan) string {
-	totalLen := len(midIRC)
-	for _, sp := range prefix {
-		totalLen += len(sp.raw)
+//nolint:gocyclo
+func buildMergedTopic(spans []topicSpan, prefSpans, suffSpans int, midIRC string, matchedJ []int) string {
+	totalSpans := len(spans)
+
+	spanMatched := func(absIdx int) bool {
+		if absIdx < 0 || absIdx >= totalSpans {
+			return false
+		}
+
+		if absIdx < prefSpans || absIdx >= suffSpans {
+			return true
+		}
+
+		return matchedJ != nil && matchedJ[absIdx-prefSpans] >= 0
 	}
 
-	for _, sp := range suffix {
-		totalLen += len(sp.raw)
+	totalLen := len(midIRC)
+	for k := range prefSpans {
+		totalLen += len(spans[k].raw)
+	}
+
+	for k := suffSpans; k < totalSpans; k++ {
+		totalLen += len(spans[k].raw)
 	}
 
 	var b strings.Builder
 
 	b.Grow(totalLen)
 
-	for _, sp := range prefix {
+	for k := range prefSpans {
+		sp := spans[k]
+		if sp.linkAnchor >= 0 && !spanMatched(sp.linkAnchor) {
+			continue
+		}
+
 		b.WriteString(sp.raw)
 	}
 
 	writeStrippedIRC(&b, midIRC)
 
-	for _, sp := range suffix {
+	// Preserve any zero-width opening delimiters in the deleted middle whose
+	// paired link structure survived in the suffix.
+	for k := prefSpans; k < suffSpans; k++ {
+		sp := spans[k]
+		if sp.irc == "" && sp.linkAnchor >= 0 && spanMatched(sp.linkAnchor) {
+			b.WriteString(sp.raw)
+		}
+	}
+
+	for k := suffSpans; k < totalSpans; k++ {
+		sp := spans[k]
+		if sp.linkAnchor >= 0 && !spanMatched(sp.linkAnchor) {
+			continue
+		}
+
 		b.WriteString(sp.raw)
 	}
 
