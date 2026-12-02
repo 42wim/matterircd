@@ -126,6 +126,7 @@ type BridgeConfig struct {
 	ShowJoinPart   bool
 	ShowOnlyJoined bool
 	PartFake       bool
+	DisableAway    bool
 
 	// Threading / context related
 	PrefixContext      bool
@@ -327,6 +328,7 @@ func (c *Config) buildBridgeConfig(section string) BridgeConfig {
 		ShowJoinPart:   c.v.GetBool(section + ".ShowJoinPart"),
 		ShowOnlyJoined: c.v.GetBool(section + ".ShowOnlyJoined"),
 		PartFake:       c.v.GetBool(section + ".PartFake"),
+		DisableAway:    c.v.GetBool(section + ".DisableAway"),
 
 		PrefixContext:      c.v.GetBool(section + ".PrefixContext"),
 		SuffixContext:      c.v.GetBool(section + ".SuffixContext"),
