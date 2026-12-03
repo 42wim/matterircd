@@ -1634,11 +1634,13 @@ func isHexDigit(c byte) bool {
 }
 
 func skipIRCColorDigits(s string, i int) int {
+	start := i
+
 	for n := 0; n < 2 && i < len(s) && s[i] >= '0' && s[i] <= '9'; n++ {
 		i++
 	}
 
-	if i+1 < len(s) && s[i] == ',' && s[i+1] >= '0' && s[i+1] <= '9' {
+	if i > start && i+1 < len(s) && s[i] == ',' && s[i+1] >= '0' && s[i+1] <= '9' {
 		i++
 
 		for n := 0; n < 2 && i < len(s) && s[i] >= '0' && s[i] <= '9'; n++ {
@@ -1649,17 +1651,28 @@ func skipIRCColorDigits(s string, i int) int {
 	return i
 }
 
-func skipIRCHexDigits(s string, i int) int {
-	for n := 0; n < 6 && i < len(s) && isHexDigit(s[i]); n++ {
-		i++
+func hasHexDigits6(s string, i int) bool {
+	if i+6 > len(s) {
+		return false
 	}
 
-	if i+1 < len(s) && s[i] == ',' && isHexDigit(s[i+1]) {
-		i++
-
-		for n := 0; n < 6 && i < len(s) && isHexDigit(s[i]); n++ {
-			i++
+	for k := range 6 {
+		if !isHexDigit(s[i+k]) {
+			return false
 		}
+	}
+
+	return true
+}
+
+func skipIRCHexDigits(s string, i int) int {
+	if !hasHexDigits6(s, i) {
+		return i
+	}
+
+	i += 6
+	if i < len(s) && s[i] == ',' && hasHexDigits6(s, i+1) {
+		i += 7
 	}
 
 	return i

@@ -1071,6 +1071,31 @@ func TestIrc2Markdown(t *testing.T) {
 			want:  ",hello",
 		},
 		{
+			name:  "bare mIRC color reset preserves trailing comma and digits",
+			input: "\x0310red\x03,10",
+			want:  "red,10",
+		},
+		{
+			name:  "hex color reset preserves trailing comma and hex-like text (colors-only path)",
+			input: "\x04ff0000red\x04,after",
+			want:  "red,after",
+		},
+		{
+			name:  "incomplete hex background parameter preserves comma and text (colors-only path)",
+			input: "\x04ff0000,af",
+			want:  ",af",
+		},
+		{
+			name:  "hex color reset preserves trailing comma and text (emphasis path)",
+			input: "\x02\x04ff0000red\x04,after\x02 and \x1d\x04ff0000,af\x1d",
+			want:  "**red,after** and _,af_",
+		},
+		{
+			name:  "hex color reset and incomplete background preserve text (link path)",
+			input: "\x04ff0000\x1fdocs\x1f (https://example.com)\x04,after \x04ff0000,af",
+			want:  "[docs](https://example.com),after ,af",
+		},
+		{
 			name:  "colors mixed with emphasis and reset",
 			input: "\x0304\x02red bold\x0f \x0400ff00\x1dgreen italic\x1d\x04",
 			want:  "**red bold** _green italic_",
