@@ -128,7 +128,7 @@ type Client struct {
 
 	ResponseSizeLimit int64
 
-	txnID int32
+	txnID atomic.Int32
 
 	// Should the ?user_id= query parameter be set in requests?
 	// See https://spec.matrix.org/v1.6/application-service-api/#identity-assertion
@@ -137,7 +137,7 @@ type Client struct {
 	// See https://github.com/matrix-org/matrix-spec-proposals/pull/3202
 	SetAppServiceDeviceID bool
 
-	syncingID uint32 // Identifies the current Sync. Only one Sync can be active at any given time.
+	syncingID atomic.Uint32 // Identifies the current Sync. Only one Sync can be active at any given time.
 }
 
 type ClientWellKnown struct {
@@ -342,11 +342,11 @@ func (cli *Client) SyncWithContext(ctx context.Context) error {
 }
 
 func (cli *Client) incrementSyncingID() uint32 {
-	return atomic.AddUint32(&cli.syncingID, 1)
+	return cli.syncingID.Add(1)
 }
 
 func (cli *Client) getSyncingID() uint32 {
-	return atomic.LoadUint32(&cli.syncingID)
+	return cli.syncingID.Load()
 }
 
 // StopSync stops the ongoing sync started by Sync.
@@ -462,11 +462,11 @@ type FullRequest struct {
 	Client            *http.Client
 }
 
-var requestID int32
+var requestID atomic.Int32
 var logSensitiveContent = os.Getenv("MAUTRIX_LOG_SENSITIVE_CONTENT") == "yes"
 
 func (params *FullRequest) compileRequest(ctx context.Context) (*http.Request, error) {
-	reqID := atomic.AddInt32(&requestID, 1)
+	reqID := requestID.Add(1)
 	logger := zerolog.Ctx(ctx)
 	if logger.GetLevel() == zerolog.Disabled || logger == zerolog.DefaultContextLogger {
 		logger = params.Logger
@@ -796,7 +796,7 @@ func (cli *Client) prepareRequestAttempt(origCtx context.Context, req *http.Requ
 
 	// if there's no retry trigger, nothing to do
 	if cli.RequestRetryTrigger == nil {
-		return req, nil, "", nil
+		return req, nil, token, nil
 	}
 
 	attemptCtx, cancel := context.WithCancelCause(req.Context())
@@ -1343,7 +1343,11 @@ func (cli *Client) GetRoomSummary(ctx context.Context, roomIDOrAlias string, via
 
 // GetDisplayName returns the display name of the user with the specified MXID. See https://spec.matrix.org/v1.2/client-server-api/#get_matrixclientv3profileuseriddisplayname
 func (cli *Client) GetDisplayName(ctx context.Context, mxid id.UserID) (resp *RespUserDisplayName, err error) {
+	resp = &RespUserDisplayName{}
 	err = cli.GetProfileField(ctx, mxid, "displayname", &resp)
+	if errors.Is(err, MNotFound) {
+		err = nil
+	}
 	return
 }
 
@@ -1395,6 +1399,9 @@ func (cli *Client) GetAvatarURL(ctx context.Context, mxid id.UserID) (url id.Con
 		AvatarURL id.ContentURI `json:"avatar_url"`
 	}{}
 	err = cli.GetProfileField(ctx, mxid, "avatar_url", &s)
+	if errors.Is(err, MNotFound) {
+		err = nil
+	}
 	url = s.AvatarURL
 	return
 }
@@ -1436,14 +1443,14 @@ func (cli *Client) UnstableOverwriteProfile(ctx context.Context, data any) (err 
 }
 
 // GetAccountData gets the user's account data of this type. See https://spec.matrix.org/v1.2/client-server-api/#get_matrixclientv3useruseridaccount_datatype
-func (cli *Client) GetAccountData(ctx context.Context, name string, output interface{}) (err error) {
+func (cli *Client) GetAccountData(ctx context.Context, name string, output any) (err error) {
 	urlPath := cli.BuildClientURL("v3", "user", cli.UserID, "account_data", name)
 	_, err = cli.MakeRequest(ctx, http.MethodGet, urlPath, nil, output)
 	return
 }
 
 // SetAccountData sets the user's account data of this type. See https://spec.matrix.org/v1.2/client-server-api/#put_matrixclientv3useruseridaccount_datatype
-func (cli *Client) SetAccountData(ctx context.Context, name string, data interface{}) (err error) {
+func (cli *Client) SetAccountData(ctx context.Context, name string, data any) (err error) {
 	urlPath := cli.BuildClientURL("v3", "user", cli.UserID, "account_data", name)
 	_, err = cli.MakeRequest(ctx, http.MethodPut, urlPath, data, nil)
 	if err != nil {
@@ -1454,14 +1461,14 @@ func (cli *Client) SetAccountData(ctx context.Context, name string, data interfa
 }
 
 // GetRoomAccountData gets the user's account data of this type in a specific room. See https://spec.matrix.org/v1.2/client-server-api/#put_matrixclientv3useruseridaccount_datatype
-func (cli *Client) GetRoomAccountData(ctx context.Context, roomID id.RoomID, name string, output interface{}) (err error) {
+func (cli *Client) GetRoomAccountData(ctx context.Context, roomID id.RoomID, name string, output any) (err error) {
 	urlPath := cli.BuildClientURL("v3", "user", cli.UserID, "rooms", roomID, "account_data", name)
 	_, err = cli.MakeRequest(ctx, http.MethodGet, urlPath, nil, output)
 	return
 }
 
 // SetRoomAccountData sets the user's account data of this type in a specific room. See https://spec.matrix.org/v1.2/client-server-api/#put_matrixclientv3useruseridroomsroomidaccount_datatype
-func (cli *Client) SetRoomAccountData(ctx context.Context, roomID id.RoomID, name string, data interface{}) (err error) {
+func (cli *Client) SetRoomAccountData(ctx context.Context, roomID id.RoomID, name string, data any) (err error) {
 	urlPath := cli.BuildClientURL("v3", "user", cli.UserID, "rooms", roomID, "account_data", name)
 	_, err = cli.MakeRequest(ctx, http.MethodPut, urlPath, data, nil)
 	if err != nil {
@@ -1473,7 +1480,7 @@ func (cli *Client) SetRoomAccountData(ctx context.Context, roomID id.RoomID, nam
 
 // SendMessageEvent sends a message event into a room. See https://spec.matrix.org/v1.2/client-server-api/#put_matrixclientv3roomsroomidsendeventtypetxnid
 // contentJSON should be a pointer to something that can be encoded as JSON using json.Marshal.
-func (cli *Client) SendMessageEvent(ctx context.Context, roomID id.RoomID, eventType event.Type, contentJSON interface{}, extra ...ReqSendEvent) (resp *RespSendEvent, err error) {
+func (cli *Client) SendMessageEvent(ctx context.Context, roomID id.RoomID, eventType event.Type, contentJSON any, extra ...ReqSendEvent) (resp *RespSendEvent, err error) {
 	var req ReqSendEvent
 	if len(extra) > 0 {
 		req = extra[0]
@@ -1560,7 +1567,7 @@ func (cli *Client) SendStateEvent(ctx context.Context, roomID id.RoomID, eventTy
 // contentJSON should be a pointer to something that can be encoded as JSON using json.Marshal.
 //
 // Deprecated: SendStateEvent accepts a timestamp via ReqSendEvent and should be used instead.
-func (cli *Client) SendMassagedStateEvent(ctx context.Context, roomID id.RoomID, eventType event.Type, stateKey string, contentJSON interface{}, ts int64) (resp *RespSendEvent, err error) {
+func (cli *Client) SendMassagedStateEvent(ctx context.Context, roomID id.RoomID, eventType event.Type, stateKey string, contentJSON any, ts int64) (resp *RespSendEvent, err error) {
 	resp, err = cli.SendStateEvent(ctx, roomID, eventType, stateKey, contentJSON, ReqSendEvent{
 		Timestamp: ts,
 	})
@@ -1634,7 +1641,7 @@ func (cli *Client) RedactEvent(ctx context.Context, roomID id.RoomID, eventID id
 		req = extra[0]
 	}
 	if req.Extra == nil {
-		req.Extra = make(map[string]interface{})
+		req.Extra = make(map[string]any)
 	}
 	if len(req.Reason) > 0 {
 		req.Extra["reason"] = req.Reason
@@ -1682,7 +1689,7 @@ func (cli *Client) CreateRoom(ctx context.Context, req *ReqCreateRoom) (resp *Re
 		for _, evt := range req.InitialState {
 			evt.RoomID = resp.RoomID
 			if evt.StateKey == nil {
-				evt.StateKey = ptr.Ptr("")
+				evt.StateKey = new("")
 			}
 			UpdateStateStore(ctx, cli.StateStore, evt)
 		}
@@ -1699,6 +1706,13 @@ func (cli *Client) CreateRoom(ctx context.Context, req *ReqCreateRoom) (resp *Re
 			}
 		}
 	}
+	return
+}
+
+// UpgradeRoom upgrades the given room to a new room version. See https://spec.matrix.org/v1.16/client-server-api/#post_matrixclientv3roomsroomidupgrade
+func (cli *Client) UpgradeRoom(ctx context.Context, roomID id.RoomID, req *ReqUpgradeRoom) (resp *RespUpgradeRoom, err error) {
+	urlPath := cli.BuildClientURL("v3", "rooms", roomID, "upgrade")
+	_, err = cli.MakeRequest(ctx, http.MethodPost, urlPath, req, &resp)
 	return
 }
 
@@ -1814,7 +1828,7 @@ func (cli *Client) SetPresence(ctx context.Context, presence ReqPresence) (err e
 	return
 }
 
-func (cli *Client) updateStoreWithOutgoingEvent(ctx context.Context, roomID id.RoomID, eventType event.Type, stateKey string, contentJSON interface{}) {
+func (cli *Client) updateStoreWithOutgoingEvent(ctx context.Context, roomID id.RoomID, eventType event.Type, stateKey string, contentJSON any) {
 	if cli == nil || cli.StateStore == nil {
 		return
 	}
@@ -1850,7 +1864,7 @@ func (cli *Client) updateStoreWithOutgoingEvent(ctx context.Context, roomID id.R
 // StateEvent gets the content of a single state event in a room.
 // It will attempt to JSON unmarshal into the given "outContent" struct with the HTTP response body, or return an error.
 // See https://spec.matrix.org/v1.2/client-server-api/#get_matrixclientv3roomsroomidstateeventtypestatekey
-func (cli *Client) StateEvent(ctx context.Context, roomID id.RoomID, eventType event.Type, stateKey string, outContent interface{}) (err error) {
+func (cli *Client) StateEvent(ctx context.Context, roomID id.RoomID, eventType event.Type, stateKey string, outContent any) (err error) {
 	u := cli.BuildClientURL("v3", "rooms", roomID, "state", eventType.String(), stateKey)
 	_, err = cli.MakeRequest(ctx, http.MethodGet, u, nil, outContent)
 	if err == nil && cli.StateStore != nil {
@@ -2167,9 +2181,11 @@ type ReqUploadMedia struct {
 	// UnstableUploadURL specifies the URL to upload the content to. MXC must also be set.
 	// see https://github.com/matrix-org/matrix-spec-proposals/pull/3870 for more info
 	UnstableUploadURL string
+
+	Client *http.Client
 }
 
-func (cli *Client) tryUploadMediaToURL(ctx context.Context, url, contentType string, content io.Reader, contentLength int64) (*http.Response, error) {
+func (cli *Client) tryUploadMediaToURL(ctx context.Context, client *http.Client, url, contentType string, content io.Reader, contentLength int64) (*http.Response, error) {
 	cli.Log.Debug().
 		Str("url", url).
 		Int64("content_length", contentLength).
@@ -2184,11 +2200,13 @@ func (cli *Client) tryUploadMediaToURL(ctx context.Context, url, contentType str
 		req.Header.Set("User-Agent", cli.UserAgent+" (external media uploader)")
 	}
 
-	if cli.ExternalClient != nil {
-		return cli.ExternalClient.Do(req)
-	} else {
-		return http.DefaultClient.Do(req)
+	if client == nil {
+		client = cli.ExternalClient
 	}
+	if client == nil {
+		client = http.DefaultClient
+	}
+	return client.Do(req)
 }
 
 func (cli *Client) uploadMediaToURL(ctx context.Context, data ReqUploadMedia) (*RespMediaUpload, error) {
@@ -2206,7 +2224,7 @@ func (cli *Client) uploadMediaToURL(ctx context.Context, data ReqUploadMedia) (*
 		retries = 0
 	}
 	for {
-		resp, err := cli.tryUploadMediaToURL(ctx, data.UnstableUploadURL, data.ContentType, reader, data.ContentLength)
+		resp, err := cli.tryUploadMediaToURL(ctx, data.Client, data.UnstableUploadURL, data.ContentType, reader, data.ContentLength)
 		if err == nil {
 			if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 				// Everything is fine
@@ -2305,6 +2323,7 @@ func (cli *Client) UploadMedia(ctx context.Context, data ReqUploadMedia) (*RespM
 		RequestBody:   data.Content,
 		RequestLength: data.ContentLength,
 		ResponseJSON:  &m,
+		Client:        data.Client,
 	})
 	return &m, err
 }
@@ -2333,7 +2352,7 @@ func (cli *Client) JoinedMembers(ctx context.Context, roomID id.RoomID) (resp *R
 		i := 0
 		for userID, member := range resp.Joined {
 			fakeEvents[i] = &event.Event{
-				StateKey: ptr.Ptr(userID.String()),
+				StateKey: new(userID.String()),
 				Type:     event.StateMember,
 				RoomID:   roomID,
 				Content: event.Content{Parsed: &event.MemberEventContent{
@@ -2407,9 +2426,37 @@ func (cli *Client) JoinedRooms(ctx context.Context) (resp *RespJoinedRooms, err 
 }
 
 func (cli *Client) PublicRooms(ctx context.Context, req *ReqPublicRooms) (resp *RespPublicRooms, err error) {
-	urlPath := cli.BuildURLWithQuery(ClientURLPath{"v3", "publicRooms"}, req.Query())
-	_, err = cli.MakeRequest(ctx, http.MethodGet, urlPath, nil, &resp)
+	if req.Filter != nil {
+		query := map[string]string{}
+		if req.Server != "" {
+			req = ptr.Clone(req)
+			query["server"] = req.Server
+			req.Server = ""
+		}
+		urlPath := cli.BuildURLWithQuery(ClientURLPath{"v3", "publicRooms"}, query)
+		_, err = cli.MakeRequest(ctx, http.MethodPost, urlPath, req, &resp)
+	} else {
+		urlPath := cli.BuildURLWithQuery(ClientURLPath{"v3", "publicRooms"}, req.Query())
+		_, err = cli.MakeRequest(ctx, http.MethodGet, urlPath, nil, &resp)
+	}
 	return
+}
+
+type roomVisibilityPayload struct {
+	Visibility RoomDirectoryVisibility `json:"visibility"`
+}
+
+func (cli *Client) PublishRoomToDirectory(ctx context.Context, roomID id.RoomID, visibility RoomDirectoryVisibility) error {
+	urlPath := cli.BuildClientURL("v3", "directory", "list", "room", roomID)
+	_, err := cli.MakeRequest(ctx, http.MethodPut, urlPath, roomVisibilityPayload{visibility}, nil)
+	return err
+}
+
+func (cli *Client) GetRoomDirectoryVisibility(ctx context.Context, roomID id.RoomID) (RoomDirectoryVisibility, error) {
+	urlPath := cli.BuildClientURL("v3", "directory", "list", "room", roomID)
+	var resp roomVisibilityPayload
+	_, err := cli.MakeRequest(ctx, http.MethodGet, urlPath, nil, &resp)
+	return resp.Visibility, err
 }
 
 // Hierarchy returns a list of rooms that are in the room's hierarchy. See https://spec.matrix.org/v1.4/client-server-api/#get_matrixclientv1roomsroomidhierarchy
@@ -2516,6 +2563,13 @@ func (cli *Client) GetRelations(ctx context.Context, roomID id.RoomID, eventID i
 	return
 }
 
+// GetThreads gets the thread roots in a room. See https://spec.matrix.org/v1.16/client-server-api/#get_matrixclientv1roomsroomidthreads
+func (cli *Client) GetThreads(ctx context.Context, roomID id.RoomID, req *ReqGetThreads) (resp *RespGetThreads, err error) {
+	urlPath := cli.BuildURLWithQuery(ClientURLPath{"v1", "rooms", roomID, "threads"}, req.Query())
+	_, err = cli.MakeRequest(ctx, http.MethodGet, urlPath, nil, &resp)
+	return
+}
+
 func (cli *Client) MarkRead(ctx context.Context, roomID id.RoomID, eventID id.EventID) (err error) {
 	return cli.SendReceipt(ctx, roomID, eventID, event.ReceiptTypeRead, nil)
 }
@@ -2523,7 +2577,7 @@ func (cli *Client) MarkRead(ctx context.Context, roomID id.RoomID, eventID id.Ev
 // MarkReadWithContent sends a read receipt including custom data.
 //
 // Deprecated: Use SendReceipt instead.
-func (cli *Client) MarkReadWithContent(ctx context.Context, roomID id.RoomID, eventID id.EventID, content interface{}) (err error) {
+func (cli *Client) MarkReadWithContent(ctx context.Context, roomID id.RoomID, eventID id.EventID, content any) (err error) {
 	return cli.SendReceipt(ctx, roomID, eventID, event.ReceiptTypeRead, content)
 }
 
@@ -2531,13 +2585,13 @@ func (cli *Client) MarkReadWithContent(ctx context.Context, roomID id.RoomID, ev
 //
 // Passing nil as the content is safe, the library will automatically replace it with an empty JSON object.
 // To mark a message in a specific thread as read, use pass a ReqSendReceipt as the content.
-func (cli *Client) SendReceipt(ctx context.Context, roomID id.RoomID, eventID id.EventID, receiptType event.ReceiptType, content interface{}) (err error) {
+func (cli *Client) SendReceipt(ctx context.Context, roomID id.RoomID, eventID id.EventID, receiptType event.ReceiptType, content any) (err error) {
 	urlPath := cli.BuildClientURL("v3", "rooms", roomID, "receipt", receiptType, eventID)
 	_, err = cli.MakeRequest(ctx, http.MethodPost, urlPath, content, nil)
 	return
 }
 
-func (cli *Client) SetReadMarkers(ctx context.Context, roomID id.RoomID, content interface{}) (err error) {
+func (cli *Client) SetReadMarkers(ctx context.Context, roomID id.RoomID, content any) (err error) {
 	urlPath := cli.BuildClientURL("v3", "rooms", roomID, "read_markers")
 	_, err = cli.MakeRequest(ctx, http.MethodPost, urlPath, content, nil)
 	return
@@ -2603,6 +2657,32 @@ func (cli *Client) RTCTransports(ctx context.Context) (resp *RespRTCTransports, 
 		return nil, fmt.Errorf("server does not advertise MatrixRTC support")
 	}
 	_, err = cli.MakeRequest(ctx, http.MethodGet, urlPath, nil, &resp)
+	return
+}
+
+func (cli *Client) RTCLivekitGetToken(ctx context.Context, req *ReqRTCLivekitGetToken) (resp *RespRTCLivekitGetToken, err error) {
+	var urlPath string
+	if cli.SpecVersions.Supports(FeatureUnstableMatrixRTC) {
+		urlPath = cli.BuildClientURL("unstable", "io.element.msc4195", "rtc", "livekit", "get_token")
+	} else if cli.SpecVersions.Supports(FeatureStableMatrixRTC) {
+		urlPath = cli.BuildClientURL("v1", "rtc", "livekit", "get_token")
+	} else {
+		return nil, fmt.Errorf("server does not advertise MatrixRTC support")
+	}
+	_, err = cli.MakeRequest(ctx, http.MethodPost, urlPath, req, &resp)
+	return
+}
+
+func (cli *Client) RTCLivekitDelegateDelayedLeave(ctx context.Context, req *ReqRTCLivekitDelegateDelayedLeave) (resp *RespRTCLivekitDelegateDelayedLeave, err error) {
+	var urlPath string
+	if cli.SpecVersions.Supports(FeatureUnstableMatrixRTC) {
+		urlPath = cli.BuildClientURL("unstable", "io.element.msc4195", "rtc", "livekit", "delegate_delayed_leave")
+	} else if cli.SpecVersions.Supports(FeatureStableMatrixRTC) {
+		urlPath = cli.BuildClientURL("v1", "rtc", "livekit", "delegate_delayed_leave")
+	} else {
+		return nil, fmt.Errorf("server does not advertise MatrixRTC support")
+	}
+	_, err = cli.MakeRequest(ctx, http.MethodPost, urlPath, req, &resp)
 	return
 }
 
@@ -2845,7 +2925,7 @@ func (cli *Client) DeleteDevices(ctx context.Context, req *ReqDeleteDevices[any]
 	return err
 }
 
-type UIACallback = func(*RespUserInteractive) interface{}
+type UIACallback = func(*RespUserInteractive) any
 
 // UploadCrossSigningKeys uploads the given cross-signing keys to the server.
 // Because the endpoint requires user-interactive authentication a callback must be provided that,
@@ -2948,6 +3028,12 @@ func (cli *Client) ReportRoom(ctx context.Context, roomID id.RoomID, reason stri
 	return err
 }
 
+func (cli *Client) ReportUser(ctx context.Context, userID id.UserID, reason string) error {
+	urlPath := cli.BuildClientURL("v3", "users", userID, "report")
+	_, err := cli.MakeRequest(ctx, http.MethodPost, urlPath, &ReqReport{Reason: reason}, nil)
+	return err
+}
+
 func (cli *Client) SetPusher(ctx context.Context, req *Pusher) error {
 	urlPath := cli.BuildClientURL("v3", "pushers", "set")
 	_, err := cli.MakeRequest(ctx, http.MethodPost, urlPath, req, nil)
@@ -2956,7 +3042,7 @@ func (cli *Client) SetPusher(ctx context.Context, req *Pusher) error {
 
 func (cli *Client) GetPushers(ctx context.Context) (resp *RespPushers, err error) {
 	urlPath := cli.BuildClientURL("v3", "pushers")
-	_, err = cli.MakeRequest(ctx, http.MethodPost, urlPath, nil, &resp)
+	_, err = cli.MakeRequest(ctx, http.MethodGet, urlPath, nil, &resp)
 	return
 }
 
@@ -3064,7 +3150,7 @@ func (cli *Client) TxnID() string {
 	if cli == nil {
 		return "client is nil"
 	}
-	txnID := atomic.AddInt32(&cli.txnID, 1)
+	txnID := cli.txnID.Add(1)
 	return fmt.Sprintf("mautrix-go_%d_%d", time.Now().UnixNano(), txnID)
 }
 
