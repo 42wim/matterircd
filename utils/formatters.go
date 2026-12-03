@@ -887,30 +887,7 @@ func stripIrcColors(msg string) string {
 
 		b.WriteString(msg[start:i])
 
-		i++
-
-		// Skip up to 2 foreground digits
-		digitCount := 0
-
-		for i < len(msg) && digitCount < 2 && msg[i] >= '0' && msg[i] <= '9' {
-			i++
-
-			digitCount++
-		}
-
-		// Skip comma and up to 2 background digits
-		if i < len(msg) && msg[i] == ',' {
-			i++
-
-			digitCount = 0
-
-			for i < len(msg) && digitCount < 2 && msg[i] >= '0' && msg[i] <= '9' {
-				i++
-
-				digitCount++
-			}
-		}
-
+		i = skipIRCColorDigits(msg, i+1)
 		start = i
 	}
 
@@ -942,21 +919,7 @@ func stripHexColors(msg string) string {
 
 		b.WriteString(msg[start:i])
 
-		i++
-
-		hexCount := 0
-
-		for i < len(msg) && hexCount < 6 {
-			c := msg[i]
-			if (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F') {
-				i++
-
-				hexCount++
-			} else {
-				break
-			}
-		}
-
+		i = skipIRCHexDigits(msg, i+1)
 		start = i
 	}
 
@@ -2143,6 +2106,17 @@ func restoreTokens(s string, tokens []mdToken, open, closeCode string) string {
 				}
 
 				body = body[1:]
+			}
+
+			if body == "" {
+				for len(suffix) > 0 {
+					bit := ircToggleBit(suffix[0])
+					if bit == 0 || currentActive&bit == 0 {
+						break
+					}
+
+					suffix = suffix[1:]
+				}
 			}
 		}
 

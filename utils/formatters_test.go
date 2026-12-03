@@ -1005,3 +1005,155 @@ func TestParseCodeFenceOpenRejectsInlineBackticks(t *testing.T) {
 		t.Fatalf("parseCodeFenceOpen(\"```go\") = (%q, %q, %v), want (\"```\", \"go\", true)", marker, lang, ok)
 	}
 }
+
+//nolint:funlen
+func TestIrc2Markdown(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name  string
+		input string
+		want  string
+	}{
+		{
+			name:  "plain text unchanged",
+			input: "hello world",
+			want:  "hello world",
+		},
+		{
+			name:  "single emphasis styles",
+			input: "\x02bold\x02 \x1ditalic\x1d \x1estrike\x1e \x11mono\x11",
+			want:  "**bold** _italic_ ~~strike~~ `mono`",
+		},
+		{
+			name:  "nested emphasis closed in LIFO order",
+			input: "\x02\x1dbold italic\x1d\x02",
+			want:  "**_bold italic_**",
+		},
+		{
+			name:  "reset closes nested emphasis in LIFO order",
+			input: "\x02\x1d\x1e\x11all four\x0f after",
+			want:  "**_~~`all four`~~_** after",
+		},
+		{
+			name:  "reset with no open emphasis is stripped",
+			input: "\x0fplain\x0f text",
+			want:  "plain text",
+		},
+		{
+			name:  "overlapping emphasis closed by reset",
+			input: "\x02bold \x1ditalic\x02 still italic\x0f end",
+			want:  "**bold _italic** still italic_ end",
+		},
+		{
+			name:  "overlapping emphasis closed by matching toggle",
+			input: "\x02bold \x1ditalic\x02 still italic\x1d end",
+			want:  "**bold _italic** still italic_ end",
+		},
+		{
+			name:  "unclosed nested emphasis closed at end of string in LIFO order",
+			input: "\x02bold \x1ditalic",
+			want:  "**bold _italic_**",
+		},
+		{
+			name:  "multiple open and close cycles across reset",
+			input: "\x02first\x0f middle \x02second\x02",
+			want:  "**first** middle **second**",
+		},
+		{
+			name:  "colors only fast path strips mIRC and hex colors",
+			input: "\x0310,14colored\x03 and \x04ff0000,00ff00hex\x04 text",
+			want:  "colored and hex text",
+		},
+		{
+			name:  "color code comma without background digits preserves comma",
+			input: "\x0310,hello\x03",
+			want:  ",hello",
+		},
+		{
+			name:  "colors mixed with emphasis and reset",
+			input: "\x0304\x02red bold\x0f \x0400ff00\x1dgreen italic\x1d\x04",
+			want:  "**red bold** _green italic_",
+		},
+		{
+			name:  "underline link reversed and colored link stripped consistently",
+			input: "\x0310\x1fdocs\x1f (\x04ff0000,00ff00https://example.com\x04)\x03, ok",
+			want:  "[docs](https://example.com), ok",
+		},
+		{
+			name:  "underline link with emphasis and reset",
+			input: "\x02see \x1fdocs\x1f (https://example.com)\x0f!",
+			want:  "**see [docs](https://example.com)**!",
+		},
+		{
+			name:  "standalone underline and reverse color stripped",
+			input: "\x1funder\x1f and \x16reverse\x16",
+			want:  "under and reverse",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			if got := Irc2Markdown(tc.input); got != tc.want {
+				t.Errorf("Irc2Markdown(%q) = %q, want %q", tc.input, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestRestoreTokensNestedEmphasisAndReset(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name       string
+		input      string
+		inlineCode string
+		want       string
+	}{
+		{
+			name:  "inline code inside bold re-opens bold after reset",
+			input: "**before `code` after**",
+			want:  "\x02before \x0f`\x11\x02\x030,14code\x11\x0f`\x02 after\x02",
+		},
+		{
+			name:  "inline code inside bold-italic re-opens both after reset",
+			input: "***before `code` after***",
+			want:  "\x02\x1dbefore \x0f`\x11\x02\x030,14code\x11\x0f`\x02\x1d after\x1d\x02",
+		},
+		{
+			name:  "inline code at end of bold consumes trailing closing toggle",
+			input: "**before `code`**",
+			want:  "\x02before \x0f`\x11\x02\x030,14code\x11\x0f`",
+		},
+		{
+			name:       "custom bold inline code inside bold strips redundant leading bold toggle",
+			input:      "**before `code` after**",
+			inlineCode: "\x02\x0314",
+			want:       "\x02before \x0314code\x11\x0f\x02 after\x02",
+		},
+		{
+			name:       "custom bold inline code inside H1 heading keeps heading bold",
+			input:      "# Heading `code` tail",
+			inlineCode: "\x02\x0314",
+			want:       "═══ \x02Heading \x0314code\x11\x0f\x02 tail\x02 ═══",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			opts := ProcessMessageOpts{
+				DisableEmoji:   true,
+				InlineCodeChar: tc.inlineCode,
+				Unicode:        true,
+			}
+
+			if got := FormatMarkdownAndEmojiWithOpts(tc.input, opts); got != tc.want {
+				t.Errorf("FormatMarkdownAndEmojiWithOpts(%q) = %q, want %q", tc.input, got, tc.want)
+			}
+		})
+	}
+}
