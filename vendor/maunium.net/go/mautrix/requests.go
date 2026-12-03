@@ -133,18 +133,18 @@ type ReqUIAuthLogin struct {
 
 // ReqCreateRoom is the JSON request for https://spec.matrix.org/v1.2/client-server-api/#post_matrixclientv3createroom
 type ReqCreateRoom struct {
-	Visibility      string                 `json:"visibility,omitempty"`
-	RoomAliasName   string                 `json:"room_alias_name,omitempty"`
-	Name            string                 `json:"name,omitempty"`
-	Topic           string                 `json:"topic,omitempty"`
-	Invite          []id.UserID            `json:"invite,omitempty"`
-	Invite3PID      []ReqInvite3PID        `json:"invite_3pid,omitempty"`
-	InviteReason    string                 `json:"uk.timedout.msc4491.invite_reason,omitempty"`
-	CreationContent map[string]interface{} `json:"creation_content,omitempty"`
-	InitialState    []*event.Event         `json:"initial_state,omitempty"`
-	Preset          string                 `json:"preset,omitempty"`
-	IsDirect        bool                   `json:"is_direct,omitzero"`
-	RoomVersion     id.RoomVersion         `json:"room_version,omitempty"`
+	Visibility      string          `json:"visibility,omitempty"`
+	RoomAliasName   string          `json:"room_alias_name,omitempty"`
+	Name            string          `json:"name,omitempty"`
+	Topic           string          `json:"topic,omitempty"`
+	Invite          []id.UserID     `json:"invite,omitempty"`
+	Invite3PID      []ReqInvite3PID `json:"invite_3pid,omitempty"`
+	InviteReason    string          `json:"uk.timedout.msc4491.invite_reason,omitempty"`
+	CreationContent map[string]any  `json:"creation_content,omitempty"`
+	InitialState    []*event.Event  `json:"initial_state,omitempty"`
+	Preset          string          `json:"preset,omitempty"`
+	IsDirect        bool            `json:"is_direct,omitzero"`
+	RoomVersion     id.RoomVersion  `json:"room_version,omitempty"`
 
 	PowerLevelOverride *event.PowerLevelsEventContent `json:"power_level_content_override,omitempty"`
 
@@ -157,11 +157,17 @@ type ReqCreateRoom struct {
 	BeeperBridgeAccountID string      `json:"com.beeper.bridge_account_id,omitempty"`
 }
 
+// ReqUpgradeRoom is the JSON request for https://spec.matrix.org/v1.16/client-server-api/#post_matrixclientv3roomsroomidupgrade
+type ReqUpgradeRoom struct {
+	NewVersion         id.RoomVersion `json:"new_version"`
+	AdditionalCreators []id.UserID    `json:"additional_creators,omitempty"`
+}
+
 // ReqRedact is the JSON request for https://spec.matrix.org/v1.2/client-server-api/#put_matrixclientv3roomsroomidredacteventidtxnid
 type ReqRedact struct {
 	Reason string
 	TxnID  string
-	Extra  map[string]interface{}
+	Extra  map[string]any
 }
 
 type ReqRedactUser struct {
@@ -487,11 +493,18 @@ type ReqSendReceipt struct {
 }
 
 type ReqPublicRooms struct {
-	IncludeAllNetworks   bool
-	Limit                int
-	Since                string
-	ThirdPartyInstanceID string
-	Server               string
+	IncludeAllNetworks   bool   `json:"include_all_networks,omitzero"`
+	Limit                int    `json:"limit,omitzero"`
+	Since                string `json:"since,omitempty"`
+	ThirdPartyInstanceID string `json:"third_party_instance_id,omitempty"`
+	Server               string `json:"server,omitempty"`
+
+	Filter *PublicRoomsFilter `json:"filter,omitempty"`
+}
+
+type PublicRoomsFilter struct {
+	GenericSearchTerm string           `json:"generic_search_term,omitempty"`
+	RoomTypes         []event.RoomType `json:"room_types,omitempty"`
 }
 
 func (req *ReqPublicRooms) Query() map[string]string {
@@ -516,6 +529,13 @@ func (req *ReqPublicRooms) Query() map[string]string {
 	}
 	return query
 }
+
+type RoomDirectoryVisibility string
+
+const (
+	RoomDirectoryVisibilityPublic  RoomDirectoryVisibility = "public"
+	RoomDirectoryVisibilityPrivate RoomDirectoryVisibility = "private"
+)
 
 // ReqHierarchy contains the parameters for https://spec.matrix.org/v1.4/client-server-api/#get_matrixclientv1roomsroomidhierarchy
 //
@@ -650,6 +670,37 @@ func (rgr *ReqGetRelations) Query() map[string]string {
 	return query
 }
 
+type ThreadInclude string
+
+const (
+	ThreadIncludeAll          ThreadInclude = "all"
+	ThreadIncludeParticipated ThreadInclude = "participated"
+)
+
+// ReqGetThreads is the request for https://spec.matrix.org/v1.16/client-server-api/#get_matrixclientv1roomsroomidthreads
+type ReqGetThreads struct {
+	Include ThreadInclude
+	From    string
+	Limit   int
+}
+
+func (req *ReqGetThreads) Query() map[string]string {
+	query := map[string]string{}
+	if req == nil {
+		return query
+	}
+	if req.Include != "" {
+		query["include"] = string(req.Include)
+	}
+	if req.From != "" {
+		query["from"] = req.From
+	}
+	if req.Limit > 0 {
+		query["limit"] = strconv.Itoa(req.Limit)
+	}
+	return query
+}
+
 // ReqSuspend is the request body for https://github.com/matrix-org/matrix-spec-proposals/pull/4323
 type ReqSuspend struct {
 	Suspended bool `json:"suspended"`
@@ -777,4 +828,20 @@ type Pusher struct {
 type ReqAckWebPusher struct {
 	AppID    PusherAppID `json:"app_id"`
 	AckToken string      `json:"ack_token"`
+}
+
+type ReqRTCLivekitGetToken struct {
+	ServerName string    `json:"server_name,omitempty"`
+	URL        string    `json:"url"`
+	RoomID     id.RoomID `json:"room_id"`
+	SlotID     string    `json:"slot_id"`
+	MemberID   string    `json:"member_id"`
+}
+
+type ReqRTCLivekitDelegateDelayedLeave struct {
+	URL      string     `json:"url"`
+	RoomID   id.RoomID  `json:"room_id"`
+	SlotID   string     `json:"slot_id"`
+	MemberID string     `json:"member_id"`
+	DelayID  id.DelayID `json:"delay_id"`
 }

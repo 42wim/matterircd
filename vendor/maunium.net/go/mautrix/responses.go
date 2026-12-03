@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/tidwall/gjson"
+	"go.mau.fi/util/exmaps"
 	"go.mau.fi/util/jsontime"
 	"go.mau.fi/util/ptr"
 
@@ -155,10 +156,10 @@ type RespPreviewURL = event.LinkPreview
 
 // RespUserInteractive is the JSON response for https://spec.matrix.org/v1.2/client-server-api/#user-interactive-authentication-api
 type RespUserInteractive struct {
-	Flows     []UIAFlow                `json:"flows,omitempty"`
-	Params    map[AuthType]interface{} `json:"params,omitempty"`
-	Session   string                   `json:"session,omitempty"`
-	Completed []string                 `json:"completed,omitempty"`
+	Flows     []UIAFlow        `json:"flows,omitempty"`
+	Params    map[AuthType]any `json:"params,omitempty"`
+	Session   string           `json:"session,omitempty"`
+	Completed []string         `json:"completed,omitempty"`
 
 	ErrCode string `json:"errcode,omitempty"`
 	Error   string `json:"error,omitempty"`
@@ -185,7 +186,7 @@ type RespUserDisplayName struct {
 
 type RespUserProfile struct {
 	DisplayName string         `json:"displayname,omitempty"`
-	AvatarURL   id.ContentURI  `json:"avatar_url,omitempty"`
+	AvatarURL   id.ContentURI  `json:"avatar_url"`
 	Extra       map[string]any `json:"-"`
 }
 
@@ -298,10 +299,8 @@ type RespLoginFlows struct {
 
 func (rlf *RespLoginFlows) FirstFlowOfType(flowTypes ...AuthType) *LoginFlow {
 	for _, flow := range rlf.Flows {
-		for _, flowType := range flowTypes {
-			if flow.Type == flowType {
-				return &flow
-			}
+		if slices.Contains(flowTypes, flow.Type) {
+			return &flow
 		}
 	}
 	return nil
@@ -328,6 +327,11 @@ type RespLogout struct{}
 // RespCreateRoom is the JSON response for https://spec.matrix.org/v1.2/client-server-api/#post_matrixclientv3createroom
 type RespCreateRoom struct {
 	RoomID id.RoomID `json:"room_id"`
+}
+
+// RespUpgradeRoom is the JSON response for https://spec.matrix.org/v1.16/client-server-api/#post_matrixclientv3roomsroomidupgrade
+type RespUpgradeRoom struct {
+	ReplacementRoom id.RoomID `json:"replacement_room"`
 }
 
 type RespMembers struct {
@@ -463,11 +467,43 @@ type UnreadNotificationCounts struct {
 }
 
 type SyncInvitedRoom struct {
-	State SyncEventsList `json:"invite_state"`
+	State     SyncEventsList `json:"invite_state"`
+	FullState SyncEventsList `json:"state,omitzero"`
+}
+
+func mergeStates(stripped, full SyncEventsList) []*event.Event {
+	if len(full.Events) == 0 {
+		return stripped.Events
+	}
+	type typeKeyTuple struct {
+		evtType  string
+		stateKey string
+	}
+	existingFullState := make(exmaps.Set[typeKeyTuple], len(full.Events))
+	bestState := make([]*event.Event, 0, len(stripped.Events))
+	for _, ev := range full.Events {
+		existingFullState.Add(typeKeyTuple{evtType: ev.Type.Type, stateKey: ev.GetStateKey()})
+		bestState = append(bestState, ev)
+	}
+	for _, ev := range stripped.Events {
+		if !existingFullState.Has(typeKeyTuple{evtType: ev.Type.Type, stateKey: ev.GetStateKey()}) {
+			bestState = append(bestState, ev)
+		}
+	}
+	return bestState
+}
+
+func (sir *SyncInvitedRoom) BestState() []*event.Event {
+	return mergeStates(sir.State, sir.FullState)
 }
 
 type SyncKnockedRoom struct {
-	State SyncEventsList `json:"knock_state"`
+	State     SyncEventsList `json:"knock_state"`
+	FullState SyncEventsList `json:"state,omitzero"`
+}
+
+func (skr *SyncKnockedRoom) BestState() []*event.Event {
+	return mergeStates(skr.State, skr.FullState)
 }
 
 type RespTurnServer struct {
@@ -480,6 +516,12 @@ type RespTurnServer struct {
 type RespRTCTransports struct {
 	RTCTransports []*RTCTransport `json:"rtc_transports"`
 }
+
+type RespRTCLivekitGetToken struct {
+	JWT string `json:"jwt"`
+}
+
+type RespRTCLivekitDelegateDelayedLeave struct{}
 
 type RTCTransportType string
 
@@ -508,7 +550,7 @@ type RespUploadKeys struct {
 }
 
 type RespQueryKeys struct {
-	Failures        map[string]interface{}                   `json:"failures,omitempty"`
+	Failures        map[string]any                           `json:"failures,omitempty"`
 	DeviceKeys      map[id.UserID]map[id.DeviceID]DeviceKeys `json:"device_keys"`
 	MasterKeys      map[id.UserID]CrossSigningKeys           `json:"master_keys"`
 	SelfSigningKeys map[id.UserID]CrossSigningKeys           `json:"self_signing_keys"`
@@ -516,12 +558,12 @@ type RespQueryKeys struct {
 }
 
 type RespClaimKeys struct {
-	Failures    map[string]interface{}                                `json:"failures,omitempty"`
+	Failures    map[string]any                                        `json:"failures,omitempty"`
 	OneTimeKeys map[id.UserID]map[id.DeviceID]map[id.KeyID]OneTimeKey `json:"one_time_keys"`
 }
 
 type RespUploadSignatures struct {
-	Failures map[string]interface{} `json:"failures,omitempty"`
+	Failures map[string]any `json:"failures,omitempty"`
 }
 
 type RespKeyChanges struct {
@@ -559,7 +601,7 @@ type RespCapabilities struct {
 	WebPush                   *CapWebPush                   `json:"org.matrix.msc4174.webpush,omitempty"`
 	UnstableAccountModeration *CapUnstableAccountModeration `json:"uk.timedout.msc4323,omitempty"`
 
-	Custom map[string]interface{} `json:"-"`
+	Custom map[string]any `json:"-"`
 }
 
 type serializableRespCapabilities RespCapabilities
@@ -584,7 +626,7 @@ func (rc *RespCapabilities) UnmarshalJSON(data []byte) error {
 	}
 	// Remove non-custom capabilities from the custom map so that they don't get overridden when serializing back
 	for _, field := range reflect.VisibleFields(reflect.TypeOf(rc).Elem()) {
-		jsonTag := strings.Split(field.Tag.Get("json"), ",")[0]
+		jsonTag, _, _ := strings.Cut(field.Tag.Get("json"), ",")
 		if jsonTag != "-" && jsonTag != "" {
 			delete(rc.Custom, jsonTag)
 		}
@@ -593,10 +635,10 @@ func (rc *RespCapabilities) UnmarshalJSON(data []byte) error {
 }
 
 func (rc *RespCapabilities) MarshalJSON() ([]byte, error) {
-	marshalableCopy := make(map[string]interface{}, len(rc.Custom))
+	marshalableCopy := make(map[string]any, len(rc.Custom))
 	val := reflect.ValueOf(rc).Elem()
 	for _, field := range reflect.VisibleFields(val.Type()) {
-		jsonTag := strings.Split(field.Tag.Get("json"), ",")[0]
+		jsonTag, _, _ := strings.Cut(field.Tag.Get("json"), ",")
 		if jsonTag != "-" && jsonTag != "" {
 			fieldVal := val.FieldByIndex(field.Index)
 			if !fieldVal.IsNil() {
@@ -605,9 +647,7 @@ func (rc *RespCapabilities) MarshalJSON() ([]byte, error) {
 		}
 	}
 	if rc.Custom != nil {
-		for key, value := range rc.Custom {
-			marshalableCopy[key] = value
-		}
+		maps.Copy(marshalableCopy, rc.Custom)
 	}
 	var buf bytes.Buffer
 	buf.WriteString(`{"capabilities":`)
@@ -783,6 +823,12 @@ type RespGetRelations struct {
 	RecursionDepth int            `json:"recursion_depth,omitzero"`
 }
 
+// RespGetThreads is the JSON response for https://spec.matrix.org/v1.16/client-server-api/#get_matrixclientv1roomsroomidthreads
+type RespGetThreads struct {
+	Chunk     []*event.Event `json:"chunk"`
+	NextBatch string         `json:"next_batch,omitempty"`
+}
+
 // RespSuspended is the response body for https://github.com/matrix-org/matrix-spec-proposals/pull/4323
 type RespSuspended struct {
 	Suspended bool `json:"suspended"`
@@ -795,7 +841,7 @@ type RespLocked struct {
 
 type ConnectionInfo struct {
 	IP        string             `json:"ip,omitempty"`
-	LastSeen  jsontime.UnixMilli `json:"last_seen,omitempty"`
+	LastSeen  jsontime.UnixMilli `json:"last_seen"`
 	UserAgent string             `json:"user_agent,omitempty"`
 }
 

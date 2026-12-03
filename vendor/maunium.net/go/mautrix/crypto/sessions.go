@@ -11,8 +11,6 @@ import (
 	"fmt"
 	"time"
 
-	"go.mau.fi/util/ptr"
-
 	"maunium.net/go/mautrix/crypto/olm"
 	"maunium.net/go/mautrix/event"
 
@@ -168,6 +166,17 @@ func (igs *InboundGroupSession) RatchetTo(index uint32) error {
 	return nil
 }
 
+func (igs *InboundGroupSession) ImportTrust(other *InboundGroupSession) {
+	igs.KeySource = other.KeySource
+	igs.ForwardingChains = other.ForwardingChains
+	igs.SourceUser = other.SourceUser
+	igs.SigningKey = other.SigningKey
+	igs.SenderKey = other.SenderKey
+	if igs.SharedHistory == nil {
+		igs.SharedHistory = other.SharedHistory
+	}
+}
+
 func (igs *InboundGroupSession) export() (*ExportedSession, error) {
 	key, err := igs.Internal.Export(igs.Internal.FirstKnownIndex())
 	if err != nil {
@@ -238,7 +247,7 @@ func NewOutboundGroupSession(
 		RoomID:      roomID,
 	}
 	if historyVisibilityContent != nil {
-		ogs.SharedHistory = ptr.Ptr(historyVisibilityContent.SharedHistory())
+		ogs.SharedHistory = new(historyVisibilityContent.SharedHistory())
 	}
 	if encryptionContent != nil {
 		// Clamp rotation period to prevent unreasonable values
