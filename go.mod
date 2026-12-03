@@ -10,13 +10,13 @@ require (
 	github.com/grokify/html-strip-tags-go v0.0.1
 	github.com/hashicorp/golang-lru/v2 v2.0.7
 	github.com/kenshaw/emoji v0.6.2
-	github.com/matterbridge/googlechatclient v0.0.0-20261130071846-32f8ad0ab16a
+	github.com/matterbridge/googlechatclient v0.0.0-20261202205904-56d31ed90723
 	github.com/matterbridge/logrus-prefixed-formatter v0.5.3-0.20200523233437-d971309a77ba
-	github.com/matterbridge/matrixclient v0.0.0-20261130081709-2bb6b040a42f
-	github.com/matterbridge/matterclient v0.0.0-20261201191618-7129628a0461
-	github.com/matterbridge/msteamsclient v0.0.0-20261130081728-05d5cde5b275
-	github.com/matterbridge/rocketchatclient v0.0.0-20261130071935-eb3c4bdf6073
-	github.com/matterbridge/slackclient v0.0.0-20261130071943-b8a7de7cae5a
+	github.com/matterbridge/matrixclient v0.0.0-20261203022440-5f54053e404a
+	github.com/matterbridge/matterclient v0.0.0-20261201203300-ab4781127b68
+	github.com/matterbridge/msteamsclient v0.0.0-20261201203325-bed2a4c4ff30
+	github.com/matterbridge/rocketchatclient v0.0.0-20261201203336-3aebc175c3e7
+	github.com/matterbridge/slackclient v0.0.0-20261201203424-7f0110d56b3a
 	github.com/mattermost/mattermost/server/public v0.3.0
 	github.com/mattn/go-mastodon v0.0.6
 	github.com/mitchellh/mapstructure v1.5.0

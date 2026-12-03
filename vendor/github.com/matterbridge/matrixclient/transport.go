@@ -8,7 +8,11 @@ import (
 	"time"
 )
 
-const defaultDialTimeout = 5 * time.Second
+const (
+	defaultDialTimeout        = 5 * time.Second
+	defaultAPIResponseTimeout = 30 * time.Second
+	syncResponseTimeout       = 90 * time.Second
+)
 
 type splitTransport struct {
 	api  *http.Transport
@@ -62,8 +66,10 @@ func (s *splitTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 // dialing and the TLS handshake are bounded by timeout, so an unreachable
 // server fails fast.
 func newTransport(o *options) http.RoundTripper {
+	apiTimeout := max(o.timeout, defaultAPIResponseTimeout)
+
 	return &splitTransport{
-		api:  newBaseTransport(o, 20*time.Second),
-		sync: newBaseTransport(o, 90*time.Second),
+		api:  newBaseTransport(o, apiTimeout),
+		sync: newBaseTransport(o, syncResponseTimeout),
 	}
 }

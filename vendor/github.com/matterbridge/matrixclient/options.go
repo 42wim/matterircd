@@ -85,7 +85,8 @@ func WithSkipTLSVerify(skip bool) Option {
 	return func(o *options) { o.skipTLSVerify = skip }
 }
 
-// WithTimeout sets the dial and TLS handshake timeout, 10 seconds by default.
+// WithTimeout sets the dial and TLS handshake timeout (5 seconds by default),
+// and raises the API response header timeout when larger than its 30 second default.
 func WithTimeout(d time.Duration) Option {
 	return func(o *options) { o.timeout = d }
 }
