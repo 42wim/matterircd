@@ -664,6 +664,8 @@ func (u *User) handleDirectMessageEvent(event *bridge.DirectMessageEvent) bool {
 	// Strip trailing newlines/spaces from the entire message block first
 	text = strings.TrimRight(text, " \t\r\n")
 
+	fc := u.br.FormatterConfig()
+
 	opts := utils.ProcessMessageOpts{
 		DisableEmoji:       disableEmoji,
 		CustomEmoji:        customEmoji,
@@ -673,9 +675,9 @@ func (u *User) handleDirectMessageEvent(event *bridge.DirectMessageEvent) bool {
 		CodeBlockSeparator: codeBlockSeparator,
 		BlockquoteChar:     blockQuoteChar,
 		InlineCodeChar:     inlineCode,
-		LinkText:           u.br.FormatterConfig().MarkdownLinkText,
-		LinkURL:            u.br.FormatterConfig().MarkdownLinkURL,
-		Unicode:            u.br.FormatterConfig().Unicode,
+		LinkText:           fc.MarkdownLinkText,
+		LinkURL:            fc.MarkdownLinkURL,
+		Unicode:            fc.Unicode,
 		PreserveNewLines:   preserveNewLines,
 	}
 
@@ -1071,6 +1073,8 @@ func (u *User) handleChannelMessageEvent(event *bridge.ChannelMessageEvent) bool
 	// Strip trailing newlines/spaces from the entire message block first
 	text = strings.TrimRight(text, " \t\r\n")
 
+	fc := u.br.FormatterConfig()
+
 	opts := utils.ProcessMessageOpts{
 		DisableEmoji:       disableEmoji,
 		CustomEmoji:        customEmoji,
@@ -1080,9 +1084,9 @@ func (u *User) handleChannelMessageEvent(event *bridge.ChannelMessageEvent) bool
 		CodeBlockSeparator: codeBlockSeparator,
 		BlockquoteChar:     blockQuoteChar,
 		InlineCodeChar:     inlineCode,
-		LinkText:           u.br.FormatterConfig().MarkdownLinkText,
-		LinkURL:            u.br.FormatterConfig().MarkdownLinkURL,
-		Unicode:            u.br.FormatterConfig().Unicode,
+		LinkText:           fc.MarkdownLinkText,
+		LinkURL:            fc.MarkdownLinkURL,
+		Unicode:            fc.Unicode,
 		PreserveNewLines:   preserveNewLines,
 	}
 
@@ -2820,6 +2824,8 @@ func (u *User) replayHistoryEvents(brchannel *bridge.ChannelInfo, since int64, l
 	preserveNewLines := u.br.FormatterConfig().PreserveNewLines
 	hardLineSplit := u.cfg.Current().HardLineSplit
 
+	fc := u.br.FormatterConfig()
+
 	opts := utils.ProcessMessageOpts{
 		DisableEmoji:       disableEmoji,
 		CustomEmoji:        customEmoji,
@@ -2829,9 +2835,9 @@ func (u *User) replayHistoryEvents(brchannel *bridge.ChannelInfo, since int64, l
 		CodeBlockSeparator: codeBlockSeparator,
 		BlockquoteChar:     blockQuoteChar,
 		InlineCodeChar:     inlineCode,
-		LinkText:           u.br.FormatterConfig().MarkdownLinkText,
-		LinkURL:            u.br.FormatterConfig().MarkdownLinkURL,
-		Unicode:            u.br.FormatterConfig().Unicode,
+		LinkText:           fc.MarkdownLinkText,
+		LinkURL:            fc.MarkdownLinkURL,
+		Unicode:            fc.Unicode,
 		PreserveNewLines:   preserveNewLines,
 	}
 
