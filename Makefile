@@ -13,7 +13,7 @@ MATTERIRCD_PROFILING_URL ?= http://localhost:6060/debug/pprof
 # Direct bypassing caches to ensure we don't get stale or out-of-date versions
 export GOPROXY=direct
 
-.PHONY: build build-noai docker lint profiling release updatedeps
+.PHONY: build build-noai clean docker lint profiling release updatedeps
 
 build:
 	CGO_ENABLED=$(or $(CGO_ENABLED),0) go build -tags goolm -ldflags="-X main.githash=$(GITHASH)"
@@ -22,6 +22,9 @@ build:
 build-noai:
 	CGO_ENABLED=$(or $(CGO_ENABLED),0) go build -tags "goolm noai" -ldflags="-X main.githash=$(GITHASH)"
 	@echo $(GITHASH)
+
+clean:
+	rm -rf dist/
 
 docker:
 	docker build -t 42wim/matterircd .
