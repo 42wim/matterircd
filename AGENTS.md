@@ -23,6 +23,11 @@
 - **Read-only Git & GitHub CLI commands are allowed:** `git status`, `git diff`, `git log`, `git show`, and `gh pr view` (or read-only `gh api` queries) for PRs against `42wim/matterircd` and `matterbridge/*` repositories (e.g., `googlechatclient`, `matrixclient`, `matterclient`, `msteamsclient`, `rocketchatclient`, `slackclient`, and any other supported chat protocol clients). Always use `gh pr view` or `gh api` for fetching GitHub PR details and review comments rather than `curl` or Python scripts.
 - **When a task is complete:** Leave all edits in the working tree (unstaged), run `git status` to verify the changed files, and provide a concise summary of the changes plus a suggested commit message and PR title & description for the human to review and commit.
 
+## Workspace & File Access Rules (Strict)
+
+- **Restrict file access to this repository:** Only read, inspect, or modify artifacts, files, and data within the checked-out source code directory. Do **not** access files outside the repository unless explicitly approved by the user, except for temporary storage of artifacts, files, and data fetched from remote sources (e.g., scratch/artifact directories).
+- **Use vendored dependencies, not `~/go/pkg`:** Do **not** inspect or read from `~/go/pkg` (such as `~/go/pkg/mod/github.com/matterbridge/matterclient` or other cached Go modules). Always inspect and use the vendored sources under `vendor/*` instead.
+
 ## Idioms, Networking & Performance
 
 - Zero-Allocation Mindset: Aim for zero (or single) allocations in hot networking paths, line parsers, slice slicing, and protocol message transformations.
