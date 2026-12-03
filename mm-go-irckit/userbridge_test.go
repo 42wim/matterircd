@@ -253,6 +253,14 @@ func newTestUserBridge(t *testing.T, tomlContent string, br *replayTestBridge) (
 func readSavedLastViewed(t *testing.T, db *bolt.DB, u *User, channelID string) (int64, bool) {
 	t.Helper()
 
+	u.flushLastViewedAt()
+
+	return readSavedLastViewedRaw(t, db, u, channelID)
+}
+
+func readSavedLastViewedRaw(t *testing.T, db *bolt.DB, u *User, channelID string) (int64, bool) {
+	t.Helper()
+
 	var (
 		ts    int64
 		found bool
@@ -1217,4 +1225,93 @@ func TestReplaySyncHistoryCount(t *testing.T) {
 	res, ok = u.replaySyncHistory(&bridge.ChannelInfo{ID: "ch-fail", Name: "broken"}, 1699999999000, "stored", false)
 	assert.False(t, ok)
 	assert.Equal(t, replayResult{}, res)
+}
+
+func TestSaveLastViewedAtCoalescingAndBatchFlush(t *testing.T) {
+	br := &replayTestBridge{protocol: serviceMattermost}
+	u, db := newTestUserBridge(t, "", br)
+
+	const (
+		chA = "ch-batch-a"
+		chB = "ch-batch-b"
+	)
+
+	u.saveLastViewedAt(chA, 2000)
+	u.saveLastViewedAt(chA, 1500) // lower timestamp must not regress high-water mark
+	u.saveLastViewedAt(chA, 3000)
+	u.saveLastViewedAt(chB, 4500)
+
+	// Not yet persisted to BoltDB before flush.
+	_, ok := readSavedLastViewedRaw(t, db, u, chA)
+	assert.False(t, ok)
+	_, ok = readSavedLastViewedRaw(t, db, u, chB)
+	assert.False(t, ok)
+
+	// Flush writes both channels in one transaction with distinct values (no slice aliasing).
+	u.flushLastViewedAt()
+
+	tsA, okA := readSavedLastViewedRaw(t, db, u, chA)
+	assert.True(t, okA)
+	assert.Equal(t, int64(3000), tsA)
+
+	tsB, okB := readSavedLastViewedRaw(t, db, u, chB)
+	assert.True(t, okB)
+	assert.Equal(t, int64(4500), tsB)
+
+	// Lower subsequent save must not overwrite higher persisted BoltDB value.
+	u.saveLastViewedAt(chA, 2500)
+	u.flushLastViewedAt()
+
+	tsA, okA = readSavedLastViewedRaw(t, db, u, chA)
+	assert.True(t, okA)
+	assert.Equal(t, int64(3000), tsA)
+
+	// snapshotSavedSince flushes pending writes before reading BoltDB.
+	u.saveLastViewedAt(chA, 6000)
+
+	snaps := u.snapshotSavedSince([]string{chA})
+	assert.Equal(t, savedSinceSnapshot{since: 6000, inDB: true}, snaps[chA])
+}
+
+func TestHandleEventChanFlushesLastViewedOnTickerAndCancel(t *testing.T) {
+	prevInterval := lastViewedFlushInterval
+	lastViewedFlushInterval = 20 * time.Millisecond
+
+	t.Cleanup(func() {
+		lastViewedFlushInterval = prevInterval
+	})
+
+	br := &replayTestBridge{protocol: serviceMattermost}
+	u, db := newTestUserBridge(t, "", br)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	evCh := make(chan *bridge.Event, 4)
+	done := make(chan struct{})
+
+	go func() {
+		defer close(done)
+
+		u.handleEventChan(ctx, evCh)
+	}()
+
+	const (
+		chTick   = "ch-tick"
+		chCancel = "ch-cancel"
+	)
+
+	u.saveLastViewedAt(chTick, 7000)
+
+	assert.Eventually(t, func() bool {
+		ts, ok := readSavedLastViewedRaw(t, db, u, chTick)
+		return ok && ts == 7000
+	}, time.Second, 10*time.Millisecond)
+
+	// Verify cancellation flushes pending entries immediately before returning.
+	u.saveLastViewedAt(chCancel, 8000)
+	cancel()
+	<-done
+
+	ts, ok := readSavedLastViewedRaw(t, db, u, chCancel)
+	assert.True(t, ok)
+	assert.Equal(t, int64(8000), ts)
 }
