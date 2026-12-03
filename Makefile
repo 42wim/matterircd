@@ -50,8 +50,9 @@ profiling:
 	@go tool pprof -inuse_space -top -cum -unit kb "$(TMP_HEAP_FILE)" | grep -v '^[[:space:]]*0[[:space:]]*' | grep -Ev '(^(File: |Build ID: |Time: )|(%[[:space:]]+5[0-4][0-9](\.[0-9][0-9])?kB ))' | head -n 24
 	@rm -f "$(TMP_HEAP_FILE)"
 
+release: PARALLELISM := $(shell OMP_THREAD_LIMIT=8 nproc 2>/dev/null || echo 1)
 release:
-	goreleaser release --skip publish
+	goreleaser release --skip publish --parallelism $(PARALLELISM)
 	cd dist && set -e; \
 	for i in $$(awk '{ print $$2 }' checksums.txt); do \
 		dist_arch=$$(echo $$i | awk -F- '{ print $$(NF-1) "-" $$NF }' | sed -e 's/-/_/g' -e 's/.exe//g' -e 's/armv6/arm_6/g'); \
