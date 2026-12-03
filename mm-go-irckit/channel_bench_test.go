@@ -16,8 +16,9 @@ import (
 )
 
 const (
-	benchHost   = "bench.local"
-	benchSender = "benchsender"
+	benchHost        = "bench.local"
+	benchSender      = "benchsender"
+	benchChannelText = "Hello from a busy channel with a thousand ghost users!"
 )
 
 type benchBridge struct {
@@ -91,7 +92,7 @@ func newBenchServerAndChannel(b *testing.B, numGhosts int) (Server, *channel, *U
 func BenchmarkChannelSpoofManyGhosts(b *testing.B) {
 	_, ch, _ := newBenchServerAndChannel(b, 1000)
 	prefix := &irc.Prefix{Name: benchSender, User: benchSender, Host: benchHost}
-	text := "Hello from a busy channel with a thousand ghost users!"
+	text := benchChannelText
 
 	b.ReportAllocs()
 	b.ResetTimer()
@@ -104,7 +105,35 @@ func BenchmarkChannelSpoofManyGhosts(b *testing.B) {
 func BenchmarkChannelSpoofManyGhostsWithTimeTag(b *testing.B) {
 	_, ch, _ := newBenchServerAndChannel(b, 1000)
 	prefix := &irc.Prefix{Name: benchSender, User: benchSender, Host: benchHost}
-	text := "Hello from a busy channel with a thousand ghost users!"
+	text := benchChannelText
+	timeTag := "@time=2026-12-03T00:00:00.000Z"
+
+	b.ReportAllocs()
+	b.ResetTimer()
+
+	for b.Loop() {
+		_ = ch.spoofWithPrefixTime(prefix, text, irc.PRIVMSG, timeTag, 400)
+	}
+}
+
+func BenchmarkChannelSpoofManyGhostsWithServerTimeEnabled(b *testing.B) {
+	_, ch, realUser := newBenchServerAndChannel(b, 1000)
+	realUser.cfg.Current().ServerTime = true
+
+	realUser.capsMu.Lock()
+	if realUser.Caps == nil {
+		realUser.Caps = make(map[string]bool)
+	}
+
+	realUser.Caps["server-time"] = true
+	realUser.capsMu.Unlock()
+
+	if !realUser.HasCapability("server-time") {
+		b.Fatal("expected server-time capability to be enabled")
+	}
+
+	prefix := &irc.Prefix{Name: benchSender, User: benchSender, Host: benchHost}
+	text := benchChannelText
 	timeTag := "@time=2026-12-03T00:00:00.000Z"
 
 	b.ReportAllocs()
