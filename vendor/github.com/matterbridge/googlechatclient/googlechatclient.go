@@ -668,9 +668,40 @@ func truncateBody(b []byte) string {
 	const maxLen = 240
 
 	s := strings.TrimSpace(string(b))
+	if isHTMLBody(s) {
+		if title := extractHTMLTitle(s); title != "" {
+			s = title
+		} else {
+			return "HTML error response"
+		}
+	}
+
 	if len(s) > maxLen {
 		return s[:maxLen] + "..."
 	}
 
 	return s
+}
+
+func isHTMLBody(s string) bool {
+	return (len(s) >= 9 && strings.EqualFold(s[:9], "<!doctype")) ||
+		(len(s) >= 5 && strings.EqualFold(s[:5], "<html"))
+}
+
+func extractHTMLTitle(s string) string {
+	lower := strings.ToLower(s)
+
+	start := strings.Index(lower, "<title>")
+	if start < 0 {
+		return ""
+	}
+
+	start += len("<title>")
+
+	end := strings.Index(lower[start:], "</title>")
+	if end < 0 {
+		return ""
+	}
+
+	return strings.TrimSpace(s[start : start+end])
 }

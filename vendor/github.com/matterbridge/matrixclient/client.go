@@ -160,6 +160,8 @@ func New(ctx context.Context, cred Credentials, h Handler, opts ...Option) (*Cli
 	mc.SyncPresence = event.PresenceOffline
 
 	mc.Client.Transport = newAPILogTransport(newTransport(&o), c.apiLogger, &c.syncDuration)
+	// Start retries at 1s (doubling per attempt) for calls that opt into mautrix retries.
+	mc.DefaultHTTPBackoff = time.Second
 
 	syncer, ok := mc.Syncer.(*mautrix.DefaultSyncer)
 	if !ok {
@@ -315,8 +317,14 @@ func (c *Client) loginToken(ctx context.Context) error {
 }
 
 func (c *Client) login(ctx context.Context, factory CryptoFactory) error {
+	// Retry transient timeouts, 429s, and 502/503/504s during initial login
+	// (including E2EE CryptoHelper.Init's login and key checks), while still
+	// failing fast on 4xx auth errors. Keep ctx unwrapped for InitVerification,
+	// which retains it for the session lifetime.
+	loginCtx := mautrix.WithMaxRetries(ctx, maxInitialLoginRetries)
+
 	if c.cred.Token != "" {
-		err := c.loginToken(ctx)
+		err := c.loginToken(loginCtx)
 		if err != nil {
 			return err
 		}
@@ -327,7 +335,7 @@ func (c *Client) login(ctx context.Context, factory CryptoFactory) error {
 	}
 
 	if factory == nil {
-		_, err := c.mc.Login(ctx, loginReq(c.cred, ""))
+		_, err := c.mc.Login(loginCtx, loginReq(c.cred, ""))
 
 		return err
 	}
@@ -353,7 +361,7 @@ func (c *Client) login(ctx context.Context, factory CryptoFactory) error {
 
 	c.mc.Crypto = crypto
 
-	err = crypto.Init(ctx)
+	err = crypto.Init(loginCtx)
 	if err != nil {
 		_ = crypto.Close()
 

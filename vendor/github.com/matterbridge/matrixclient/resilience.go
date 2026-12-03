@@ -11,11 +11,12 @@ import (
 )
 
 const (
-	maxSyncBackoff   = time.Minute
-	maxSyncRetryWait = 30 * time.Second
-	maxLoginRetries  = 10
-	maxAPIRetries    = 10
-	defaultRateLimit = 3 * time.Second
+	maxSyncBackoff         = time.Minute
+	maxSyncRetryWait       = 30 * time.Second
+	maxInitialLoginRetries = 2
+	maxLoginRetries        = 10
+	maxAPIRetries          = 10
+	defaultRateLimit       = 3 * time.Second
 
 	// Users not seen active for this long are reported offline, matching matterclient.
 	activeThreshold = 20 * time.Minute
