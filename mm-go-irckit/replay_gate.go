@@ -172,6 +172,7 @@ type replayGate struct {
 	spaceCh      chan struct{}
 	drainingHeld bool
 	replayFailed bool
+	failedSince  int64
 	postDrain    *replayPostDrain
 }
 
@@ -309,7 +310,7 @@ func (u *User) isReplayCursorProtected(channelID string) bool {
 	return false
 }
 
-func (u *User) releaseReplayGateLocked(channelID string, replayFailed bool, postDrain *replayPostDrain) (bool, bool) {
+func (u *User) releaseReplayGateLocked(channelID string, replayFailed bool, failedSince int64, postDrain *replayPostDrain) (bool, bool) {
 	gate := u.replayGates[channelID]
 	if gate == nil {
 		if !replayFailed {
@@ -327,8 +328,13 @@ func (u *User) releaseReplayGateLocked(channelID string, replayFailed bool, post
 	if replayFailed {
 		gate.replayFailed = true
 		gate.postDrain = nil
+
+		if failedSince > 0 && (gate.failedSince == 0 || failedSince < gate.failedSince) {
+			gate.failedSince = failedSince
+		}
 	} else {
 		gate.replayFailed = false
+		gate.failedSince = 0
 	}
 
 	if !gate.dedup.empty() {
@@ -358,10 +364,10 @@ func (u *User) releaseReplayGateLocked(channelID string, replayFailed bool, post
 }
 
 func (u *User) clearPendingReplay(channelID string) {
-	u.finishPendingReplay(u.currentReplayGen(), channelID, false, nil)
+	u.finishPendingReplay(u.currentReplayGen(), channelID, false, 0, nil)
 }
 
-func (u *User) finishPendingReplay(gen uint64, channelID string, replayFailed bool, postDrain *replayPostDrain) bool {
+func (u *User) finishPendingReplay(gen uint64, channelID string, replayFailed bool, failedSince int64, postDrain *replayPostDrain) bool {
 	if channelID == "" {
 		return false
 	}
@@ -383,7 +389,7 @@ func (u *User) finishPendingReplay(gen uint64, channelID string, replayFailed bo
 
 	delete(u.pendingReplay, channelID)
 	delete(u.savedSinceSnap, channelID)
-	wake, deferredPostDrain := u.releaseReplayGateLocked(channelID, replayFailed, postDrain)
+	wake, deferredPostDrain := u.releaseReplayGateLocked(channelID, replayFailed, failedSince, postDrain)
 
 	u.pendingReplayMu.Unlock()
 
@@ -397,13 +403,27 @@ func (u *User) finishPendingReplay(gen uint64, channelID string, replayFailed bo
 	return deferredPostDrain
 }
 
-func (u *User) finishHeldDrain(channelID string, gen uint64, completed bool, postDrain *replayPostDrain) {
+func (u *User) canDeleteReplayGateLocked(channelID string, gate *replayGate) bool {
+	if u.pendingReplay[channelID] > 0 || len(gate.held) > 0 || gate.drainingHeld || gate.replayFailed {
+		return false
+	}
+
+	return gate.dedup.empty() || (!gate.dedupUntil.IsZero() && time.Now().After(gate.dedupUntil))
+}
+
+func (u *User) finishHeldDrain(channelID string, gen uint64, completed, writeFailed bool, postDrain *replayPostDrain) {
 	u.pendingReplayMu.Lock()
 
 	if gen == u.replayGen {
-		if gate := u.replayGates[channelID]; gate != nil {
+		gate := u.replayGates[channelID]
+		if writeFailed {
+			gate = u.ensureReplayGateLocked(channelID)
+			gate.replayFailed = true
+		}
+
+		if gate != nil {
 			gate.drainingHeld = false
-			if len(gate.held) == 0 && !gate.replayFailed && (gate.dedup.empty() || (!gate.dedupUntil.IsZero() && time.Now().After(gate.dedupUntil))) {
+			if u.canDeleteReplayGateLocked(channelID, gate) {
 				delete(u.replayGates, channelID)
 			}
 		}
@@ -411,7 +431,7 @@ func (u *User) finishHeldDrain(channelID string, gen uint64, completed bool, pos
 
 	u.pendingReplayMu.Unlock()
 
-	if !completed || postDrain == nil {
+	if !completed || writeFailed || postDrain == nil {
 		return
 	}
 
@@ -421,6 +441,31 @@ func (u *User) finishHeldDrain(channelID string, gen uint64, completed bool, pos
 
 	if postDrain.saveLastViewed {
 		u.saveLastViewedAt(channelID)
+	}
+}
+
+func (u *User) clearReplayFailureIfCovered(channelID string, replayedSince int64) {
+	if channelID == "" || replayedSince <= 0 {
+		return
+	}
+
+	u.pendingReplayMu.Lock()
+	defer u.pendingReplayMu.Unlock()
+
+	gate := u.replayGates[channelID]
+	if gate == nil || !gate.replayFailed {
+		return
+	}
+
+	if gate.failedSince > 0 && replayedSince > gate.failedSince {
+		return
+	}
+
+	gate.replayFailed = false
+	gate.failedSince = 0
+
+	if u.canDeleteReplayGateLocked(channelID, gate) {
+		delete(u.replayGates, channelID)
 	}
 }
 

@@ -292,12 +292,12 @@ func (u *User) handleLiveEvent(ctx context.Context, event *bridge.Event) {
 
 		defer u.endChannelDispatch()
 
-		completed := u.dispatchHeldBatch(ctx, batch)
+		completed, writeFailed := u.dispatchHeldBatch(ctx, batch)
 		if len(batch.held) > 0 {
-			u.finishHeldDrain(batch.channelID, batch.gen, completed, batch.postDrain)
+			u.finishHeldDrain(batch.channelID, batch.gen, completed, writeFailed, batch.postDrain)
 		}
 
-		if !completed || (ctx != nil && ctx.Err() != nil) {
+		if !completed || writeFailed || (ctx != nil && ctx.Err() != nil) {
 			return
 		}
 
@@ -306,18 +306,18 @@ func (u *User) handleLiveEvent(ctx context.Context, event *bridge.Event) {
 			return
 		}
 
-		u.dispatchEvent(filtered)
+		_ = u.dispatchEvent(filtered)
 
 		return
 	}
 
-	u.dispatchEvent(event)
+	_ = u.dispatchEvent(event)
 }
 
-func (u *User) dispatchHeldBatch(ctx context.Context, batch replayBatch) bool {
+func (u *User) dispatchHeldBatch(ctx context.Context, batch replayBatch) (bool, bool) {
 	for _, ev := range batch.held {
 		if ctx != nil && ctx.Err() != nil {
-			return false
+			return false, false
 		}
 
 		filtered, ok := batch.heldDedup.filterEvent(ev)
@@ -325,10 +325,12 @@ func (u *User) dispatchHeldBatch(ctx context.Context, batch replayBatch) bool {
 			continue
 		}
 
-		u.dispatchEvent(filtered)
+		if !u.dispatchEvent(filtered) {
+			return false, true
+		}
 	}
 
-	return true
+	return true, false
 }
 
 func (u *User) drainReadyReplayQueues(ctx context.Context) {
@@ -342,37 +344,45 @@ func (u *User) drainReadyReplayQueues(ctx context.Context) {
 			return
 		}
 
-		completed := u.dispatchHeldBatch(ctx, batch)
+		completed, writeFailed := u.dispatchHeldBatch(ctx, batch)
 		u.endChannelDispatch()
-		u.finishHeldDrain(batch.channelID, batch.gen, completed, batch.postDrain)
+		u.finishHeldDrain(batch.channelID, batch.gen, completed, writeFailed, batch.postDrain)
 	}
 }
 
-//nolint:gocyclo
-func (u *User) dispatchEvent(event *bridge.Event) {
+//nolint:funlen,gocyclo
+func (u *User) dispatchEvent(event *bridge.Event) bool {
 	switch e := event.Data.(type) {
 	case *bridge.BannerChangeEvent:
 		u.handleBannerChangeEvent(e)
 	case *bridge.ChannelMessageEvent:
-		if u.handleChannelMessageEvent(e) {
-			u.updateLastEventTime(e.CreateAt)
+		if !u.handleChannelMessageEvent(e) {
+			return false
 		}
+
+		u.updateLastEventTime(e.CreateAt)
 	case *bridge.DirectMessageEvent:
-		if u.handleDirectMessageEvent(e) {
-			u.updateLastEventTime(e.CreateAt)
+		if !u.handleDirectMessageEvent(e) {
+			return false
 		}
+
+		u.updateLastEventTime(e.CreateAt)
 	case *bridge.ChannelTopicEvent:
-		u.handleChannelTopicEvent(e)
+		return u.handleChannelTopicEvent(e)
 	case *bridge.FileEvent:
 		u.handleFileEvent(e)
 	case *bridge.ChannelAddEvent:
-		if u.handleChannelAddEvent(e) {
-			u.updateLastEventTime(e.CreateAt)
+		if !u.handleChannelAddEvent(e) {
+			return false
 		}
+
+		u.updateLastEventTime(e.CreateAt)
 	case *bridge.ChannelRemoveEvent:
-		if u.handleChannelRemoveEvent(e) {
-			u.updateLastEventTime(e.CreateAt)
+		if !u.handleChannelRemoveEvent(e) {
+			return false
 		}
+
+		u.updateLastEventTime(e.CreateAt)
 	case *bridge.ChannelInviteEvent:
 		u.handleChannelInviteEvent(e)
 	case *bridge.ChannelCreateEvent:
@@ -392,6 +402,8 @@ func (u *User) dispatchEvent(event *bridge.Event) {
 	case *bridge.TypingEvent:
 		u.handleTyping(e)
 	}
+
+	return true
 }
 
 func (u *User) topicFormatOpts() (utils.ProcessMessageOpts, bool) {
@@ -2033,7 +2045,7 @@ func (u *User) addUsersToChannels() {
 		throttle.Stop()
 
 		for brchannel := range channels {
-			u.finishPendingReplay(replayGen, brchannel.ID, false, nil)
+			u.finishPendingReplay(replayGen, brchannel.ID, false, 0, nil)
 		}
 
 		// Now that every worker has successfully finished syncing, move the watermark forward.
@@ -2644,7 +2656,7 @@ func (u *User) addUserToChannelWorkerWithMode(channels <-chan *bridge.ChannelInf
 			// Interruptible throttle wait
 			select {
 			case <-u.ctx.Done():
-				u.finishPendingReplay(replayGen, brchannel.ID, false, nil)
+				u.finishPendingReplay(replayGen, brchannel.ID, false, 0, nil)
 				logger.Debug("addUserToChannelWorker aborted via context during throttle")
 
 				return
@@ -2652,7 +2664,7 @@ func (u *User) addUserToChannelWorkerWithMode(channels <-chan *bridge.ChannelInf
 			}
 
 			if u.ctx.Err() != nil || u.br == nil {
-				u.finishPendingReplay(replayGen, brchannel.ID, false, nil)
+				u.finishPendingReplay(replayGen, brchannel.ID, false, 0, nil)
 
 				return
 			}
@@ -2698,7 +2710,7 @@ func (u *User) addUserToChannelWorkerWithMode(channels <-chan *bridge.ChannelInf
 			// unless the IRC user has already joined it (e.g. via live traffic or prior to a reconnect).
 			if !u.br.BridgeConfig().JoinDM && isGM && !isWhitelisted && !isJoinListMatched && !u.Srv.Channel(brchannel.ID).HasUser(u) {
 				stats.addSkippedDormant()
-				u.finishPendingReplay(replayGen, brchannel.ID, false, nil)
+				u.finishPendingReplay(replayGen, brchannel.ID, false, 0, nil)
 
 				continue
 			}
@@ -2711,7 +2723,7 @@ func (u *User) addUserToChannelWorkerWithMode(channels <-chan *bridge.ChannelInf
 				// Strategy "saved": require prior presence in local BoltDB
 				if strategy == replayStrategySaved && !inDB {
 					stats.addSkippedLazy()
-					u.finishPendingReplay(replayGen, brchannel.ID, false, nil)
+					u.finishPendingReplay(replayGen, brchannel.ID, false, 0, nil)
 
 					continue
 				}
@@ -2719,7 +2731,7 @@ func (u *User) addUserToChannelWorkerWithMode(channels <-chan *bridge.ChannelInf
 				// Strategies "server" & "hybrid": consult server channel state and skip deleted channels
 				if (strategy == replayStrategyServer || strategy == replayStrategyHybrid) && brchannel.DeleteAt > 0 {
 					stats.addSkippedLazy()
-					u.finishPendingReplay(replayGen, brchannel.ID, false, nil)
+					u.finishPendingReplay(replayGen, brchannel.ID, false, 0, nil)
 
 					continue
 				}
@@ -2741,7 +2753,7 @@ func (u *User) addUserToChannelWorkerWithMode(channels <-chan *bridge.ChannelInf
 				if brchannel.LastPostAt < cutoff {
 					logger.Debugf("Smart Lazy-join: Skipping dormant public channel %s (LastPost: %v)", channelName, time.UnixMilli(brchannel.LastPostAt).Format("2006-01-02 15:04:05"))
 					stats.addSkippedLazy()
-					u.finishPendingReplay(replayGen, brchannel.ID, false, nil)
+					u.finishPendingReplay(replayGen, brchannel.ID, false, 0, nil)
 
 					continue
 				}
@@ -2777,7 +2789,7 @@ func (u *User) addUserToChannelWorkerWithMode(channels <-chan *bridge.ChannelInf
 
 					// Fast exit on disconnect / shutdown
 					if errors.Is(syncErr, context.Canceled) || u.ctx.Err() != nil {
-						u.finishPendingReplay(replayGen, brchannel.ID, false, nil)
+						u.finishPendingReplay(replayGen, brchannel.ID, false, 0, nil)
 
 						return
 					}
@@ -2787,7 +2799,7 @@ func (u *User) addUserToChannelWorkerWithMode(channels <-chan *bridge.ChannelInf
 					// Wait 5 seconds before retrying, but abort if the bridge is shutting down
 					select {
 					case <-u.ctx.Done():
-						u.finishPendingReplay(replayGen, brchannel.ID, false, nil)
+						u.finishPendingReplay(replayGen, brchannel.ID, false, 0, nil)
 
 						return
 					case <-time.After(time.Second * 5):
@@ -2800,7 +2812,7 @@ func (u *User) addUserToChannelWorkerWithMode(channels <-chan *bridge.ChannelInf
 			if !success {
 				logger.Errorf("Giving up on syncing %s. Skipping replay to PRESERVE history for next startup.", channelName)
 				u.sendServerNotice(fmt.Sprintf("replay failed for %s, use REPLAY service", channelName))
-				u.finishPendingReplay(replayGen, brchannel.ID, true, nil)
+				u.finishPendingReplay(replayGen, brchannel.ID, true, since, nil)
 
 				continue
 			}
@@ -2808,7 +2820,7 @@ func (u *User) addUserToChannelWorkerWithMode(channels <-chan *bridge.ChannelInf
 			// If mayJoin rejected joining the channel, abort replay so messages aren't spoofed into an empty buffer
 			if !isDM && !u.Srv.Channel(brchannel.ID).HasUser(u) {
 				stats.addSkippedExclude()
-				u.finishPendingReplay(replayGen, brchannel.ID, false, nil)
+				u.finishPendingReplay(replayGen, brchannel.ID, false, 0, nil)
 
 				continue
 			}
@@ -2820,7 +2832,7 @@ func (u *User) addUserToChannelWorkerWithMode(channels <-chan *bridge.ChannelInf
 				res, ok := u.replaySyncHistoryWithGen(brchannel, since, sinceStr, isReconnect, replayGen)
 				if !ok {
 					logger.Warnf("Replay of %s failed, keeping its saved position for the next startup", channelName)
-					u.finishPendingReplay(replayGen, brchannel.ID, true, nil)
+					u.finishPendingReplay(replayGen, brchannel.ID, true, since, nil)
 
 					continue
 				}
@@ -2834,7 +2846,7 @@ func (u *User) addUserToChannelWorkerWithMode(channels <-chan *bridge.ChannelInf
 				saveLastViewed:   true,
 			}
 
-			if !u.finishPendingReplay(replayGen, brchannel.ID, false, postDrain) {
+			if !u.finishPendingReplay(replayGen, brchannel.ID, false, 0, postDrain) {
 				if shouldAutoView {
 					u.updateLastViewed(brchannel.ID)
 				}
@@ -2881,6 +2893,9 @@ func collectProcessedLines(text string, opts utils.ProcessMessageOpts) []string 
 
 func (u *User) replayHistory(brchannel *bridge.ChannelInfo, since int64, logSince string) bool {
 	_, ok := u.replayHistoryEvents(brchannel, since, logSince, false, false, 0)
+	if ok {
+		u.clearReplayFailureIfCovered(brchannel.ID, since)
+	}
 
 	return ok
 }
@@ -4147,7 +4162,7 @@ func (u *User) updateLastViewed(channelID string) {
 
 		// We could have logged out or started replaying this channel while waiting.
 		br := u.currentBridge()
-		if br == nil || u.isPendingReplay(channelID) {
+		if br == nil || u.isReplayCursorProtected(channelID) {
 			return
 		}
 
