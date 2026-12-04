@@ -1332,11 +1332,11 @@ func TestReplayCursorWaitsForInFlightFlush(t *testing.T) {
 
 	started := make(chan struct{})
 	release := make(chan struct{})
-	u.writeLastViewedBatchHook = func(db *bolt.DB, pending map[string]int64) error {
+	u.writeLastViewedBatchHook = func(target lastViewedTarget, pending map[string]int64) error {
 		close(started)
 		<-release
 
-		return u.writeLastViewedBatch(db, pending)
+		return writeLastViewedBatch(target, pending)
 	}
 
 	u.saveLastViewedAt(chID, freshTS)
@@ -1395,7 +1395,7 @@ func TestSnapshotSavedSinceMergesRequeuedOnFlushError(t *testing.T) {
 	u.flushLastViewedAt()
 
 	u.saveLastViewedAt(chID, queuedTS)
-	u.writeLastViewedBatchHook = func(_ *bolt.DB, _ map[string]int64) error {
+	u.writeLastViewedBatchHook = func(_ lastViewedTarget, _ map[string]int64) error {
 		return errors.New("simulated bolt write failure")
 	}
 
@@ -1414,4 +1414,65 @@ func TestSnapshotSavedSinceMergesRequeuedOnFlushError(t *testing.T) {
 	rawTS, ok = readSavedLastViewedRaw(t, db, u, chID)
 	assert.True(t, ok)
 	assert.Equal(t, queuedTS, rawTS)
+}
+
+func TestLastViewedPendingIsolatedAcrossSessions(t *testing.T) {
+	brA := &replayTestBridge{protocol: serviceMattermost}
+	u, db := newTestUserBridge(t, "", brA)
+
+	const (
+		chID = "ch-shared-id"
+		tsA  = int64(5000)
+	)
+
+	u.saveLastViewedAt(chID, tsA)
+	u.writeLastViewedBatchHook = func(_ lastViewedTarget, _ map[string]int64) error {
+		return errors.New("simulated bolt write failure")
+	}
+
+	// Logout fails to flush; batch must stay retained under Account A's target.
+	_ = u.logoutFrom(serviceMattermost)
+
+	// Switch the recycled User struct to Account B on another protocol.
+	u.User = "otherbob"
+	u.br = &replayTestBridge{protocol: serviceSlack}
+
+	// Account B's snapshot must not see Account A's queued cursor.
+	snapsB := u.snapshotSavedSince([]string{chID})
+	assert.Equal(t, savedSinceSnapshot{since: 0, inDB: false}, snapsB[chID])
+
+	// Once BoltDB recovers, flushing writes Account A's cursor to Account A's bucket, not B's.
+	u.writeLastViewedBatchHook = nil
+	u.flushLastViewedAt()
+
+	_, okB := readSavedLastViewedRaw(t, db, u, chID)
+	assert.False(t, okB)
+
+	u.User = testBridgeUser
+	u.br = brA
+
+	gotA, okA := readSavedLastViewedRaw(t, db, u, chID)
+	assert.True(t, okA)
+	assert.Equal(t, tsA, gotA)
+}
+
+func TestQuitFlushesLastViewedBeforeClearingBridge(t *testing.T) {
+	br := &replayTestBridge{protocol: serviceMattermost}
+	u, db := newTestUserBridge(t, "", br)
+
+	const (
+		chID = "ch-quit-startup"
+		ts   = int64(7777)
+	)
+
+	// Event loop is not started (simulating a message sent during startup before addUsersToChannels).
+	u.saveLastViewedAt(chID, ts)
+	u.Srv.Quit(u, "bye")
+
+	// Restore u.br only so readSavedLastViewedRaw resolves the same bucket name.
+	u.br = br
+
+	got, ok := readSavedLastViewedRaw(t, db, u, chID)
+	assert.True(t, ok)
+	assert.Equal(t, ts, got)
 }
