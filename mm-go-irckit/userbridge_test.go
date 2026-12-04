@@ -2054,12 +2054,15 @@ func TestReplayGateDrainWriteFailureAndRecoveryBoundary(t *testing.T) {
 	assert.False(t, u.isReplayCursorProtected(chID))
 
 	// File and reaction write failures propagate as dispatchWriteFailed.
-	assert.Equal(t, dispatchWriteFailed, u.dispatchEvent(&bridge.Event{
+	status, _ := u.dispatchEvent(&bridge.Event{
 		Data: &bridge.FileEvent{ChannelID: chID, MessageID: "pFile", Sender: peer, Files: []*bridge.File{{Name: "a.txt", Size: 1}}},
-	}))
-	assert.Equal(t, dispatchWriteFailed, u.dispatchEvent(&bridge.Event{
+	})
+	assert.Equal(t, dispatchWriteFailed, status)
+
+	status, _ = u.dispatchEvent(&bridge.Event{
 		Data: &bridge.ReactionAddEvent{ChannelID: chID, MessageID: "pReact", Reaction: "+1", Sender: peer},
-	}))
+	})
+	assert.Equal(t, dispatchWriteFailed, status)
 
 	// Unknown failedSince (0) must remain protected against manual REPLAY.
 	u.finishHeldDrain(chID, u.currentReplayGen(), false, true, 0, nil)
@@ -2069,6 +2072,50 @@ func TestReplayGateDrainWriteFailureAndRecoveryBoundary(t *testing.T) {
 	ts, ok := readSavedLastViewed(t, db, u, chID)
 	assert.True(t, ok)
 	assert.Equal(t, seededTS, ts)
+}
+
+func TestReplayGateOverlappingFailureAndExclusiveBoundary(t *testing.T) {
+	const chID = "ch-overlap-bound"
+
+	br := &replayTestBridge{
+		protocol: serviceMattermost,
+		getReplayEvents: func(_ context.Context, _ string, _ int64) []*bridge.Event {
+			return []*bridge.Event{}
+		},
+	}
+
+	u, _ := newTestUserBridge(t, "[mattermost]\n", br)
+	_ = u.Srv.Channel(chID).Join(u)
+	u.Conn = &failingEncodeConn{err: errors.New("broken pipe")}
+
+	chInfo := &bridge.ChannelInfo{ID: chID, Name: chID}
+	peer := &bridge.UserInfo{Nick: "peer2", User: "u2"}
+
+	// Failed held post with nil postDrain uses T-1 as exclusive recovery boundary.
+	_, drainFailed, failedSince := u.dispatchHeldBatch(context.Background(), replayBatch{
+		channelID: chID,
+		gen:       u.currentReplayGen(),
+		held:      []*bridge.Event{{Data: &bridge.ChannelMessageEvent{Text: "fail-post", ChannelID: chID, MessageID: "pFail", Event: testEventPosted, CreateAt: 5000, Sender: peer}}},
+	})
+	assert.True(t, drainFailed)
+	assert.Equal(t, int64(4999), failedSince)
+
+	u.finishHeldDrain(chID, u.currentReplayGen(), false, drainFailed, failedSince, nil)
+	assert.True(t, u.replayHistory(chInfo, 5000, "manual"))
+	assert.True(t, u.isReplayCursorProtected(chID))
+	assert.True(t, u.replayHistory(chInfo, 4999, "manual"))
+	assert.False(t, u.isReplayCursorProtected(chID))
+
+	// Overlapping sync failure must survive a subsequent skipped sync.
+	gen1 := u.markPendingReplay([]*bridge.ChannelInfo{chInfo})
+	gen2 := u.markPendingReplay([]*bridge.ChannelInfo{chInfo})
+	assert.False(t, u.finishPendingReplay(gen1, chID, true, 2500, nil))
+	assert.False(t, u.finishPendingReplay(gen2, chID, false, 0, nil))
+	assert.True(t, u.isReplayCursorProtected(chID))
+	assert.True(t, u.replayHistory(chInfo, 2501, "manual"))
+	assert.True(t, u.isReplayCursorProtected(chID))
+	assert.True(t, u.replayHistory(chInfo, 2500, "manual"))
+	assert.False(t, u.isReplayCursorProtected(chID))
 }
 
 func TestReplayGateSelfJoinHistoryFailureContinuesHeldBatch(t *testing.T) {
@@ -2100,4 +2147,21 @@ func TestReplayGateSelfJoinHistoryFailureContinuesHeldBatch(t *testing.T) {
 	assert.True(t, drainFailed)
 	assert.Equal(t, int64(1500), failedSince)
 	assert.Equal(t, []string{"after-self-join"}, capture.snapshot())
+
+	// With nil postDrain (e.g. after a lazy skip), self-join history failure retains
+	// the JoinReplayDuration lower bound rather than the later join CreateAt.
+	const chID2 = "ch-self-join-nil-postdrain"
+
+	joinCreateAt := time.Now().UnixMilli()
+	completed, drainFailed, failedSince = u.dispatchHeldBatch(context.Background(), replayBatch{
+		channelID: chID2,
+		gen:       u.currentReplayGen(),
+		held: []*bridge.Event{
+			{Data: &bridge.ChannelAddEvent{ChannelID: chID2, CreateAt: joinCreateAt, Added: []*bridge.UserInfo{{User: testBridgeUser, Nick: testBridgeUser, Me: true}}}},
+		},
+	})
+	assert.True(t, completed)
+	assert.True(t, drainFailed)
+	assert.Positive(t, failedSince)
+	assert.Less(t, failedSince, joinCreateAt-int64(30*time.Minute/time.Millisecond))
 }

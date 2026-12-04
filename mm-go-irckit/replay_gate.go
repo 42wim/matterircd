@@ -395,6 +395,11 @@ func (u *User) finishPendingReplay(gen uint64, channelID string, replayFailed bo
 	}
 
 	if count := u.pendingReplay[channelID]; count > 1 {
+		if replayFailed {
+			gate := u.ensureReplayGateLocked(channelID)
+			applyReplayOutcomeLocked(gate, true, failedSince, nil)
+		}
+
 		u.pendingReplay[channelID] = count - 1
 		u.pendingReplayMu.Unlock()
 
@@ -414,7 +419,7 @@ func (u *User) finishPendingReplay(gen uint64, channelID string, replayFailed bo
 		}
 	}
 
-	return !replayFailed && !deferredPostDrain
+	return !replayFailed && !deferredPostDrain && postDrain != nil
 }
 
 func (u *User) canDeleteReplayGateLocked(channelID string, gate *replayGate) bool {

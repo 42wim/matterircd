@@ -314,12 +314,12 @@ func (u *User) handleLiveEvent(ctx context.Context, event *bridge.Event) {
 			return
 		}
 
-		_ = u.dispatchEvent(filtered)
+		_, _ = u.dispatchEvent(filtered)
 
 		return
 	}
 
-	_ = u.dispatchEvent(event)
+	_, _ = u.dispatchEvent(event)
 }
 
 func minPositiveSince(a, b int64) int64 {
@@ -339,20 +339,30 @@ func eventFailureSince(event *bridge.Event) int64 {
 		return 0
 	}
 
+	var createAt int64
+
 	switch e := event.Data.(type) {
 	case *bridge.ChannelMessageEvent:
-		return e.CreateAt
+		createAt = e.CreateAt
 	case *bridge.DirectMessageEvent:
-		return e.CreateAt
+		createAt = e.CreateAt
 	case *bridge.FileEvent:
-		return e.CreateAt
+		createAt = e.CreateAt
 	case *bridge.ChannelAddEvent:
-		return e.CreateAt
+		createAt = e.CreateAt
 	case *bridge.ChannelRemoveEvent:
-		return e.CreateAt
+		createAt = e.CreateAt
 	default:
 		return 0
 	}
+
+	if createAt <= 1 {
+		return 0
+	}
+
+	// Replay queries use exclusive lower bounds (CreateAt > since), so store T-1
+	// so a manual REPLAY starting at T cannot clear protection without redelivering T.
+	return createAt - 1
 }
 
 func (u *User) dispatchHeldBatch(ctx context.Context, batch replayBatch) (bool, bool, int64) {
@@ -376,7 +386,8 @@ func (u *User) dispatchHeldBatch(ctx context.Context, batch replayBatch) (bool, 
 			continue
 		}
 
-		switch u.dispatchEvent(filtered) {
+		status, dispatchFailedSince := u.dispatchEvent(filtered)
+		switch status {
 		case dispatchWriteFailed:
 			failedSince = minPositiveSince(failedSince, minPositiveSince(recoverySince, eventFailureSince(filtered)))
 			return false, true, failedSince
@@ -384,7 +395,8 @@ func (u *User) dispatchHeldBatch(ctx context.Context, batch replayBatch) (bool, 
 			// History fetch failed (e.g., self-join JoinReplayDuration), not IRC write:
 			// latch cursor protection while continuing to deliver remaining held events.
 			drainFailed = true
-			failedSince = minPositiveSince(failedSince, minPositiveSince(recoverySince, eventFailureSince(filtered)))
+			eventSince := minPositiveSince(dispatchFailedSince, eventFailureSince(filtered))
+			failedSince = minPositiveSince(failedSince, minPositiveSince(recoverySince, eventSince))
 		case dispatchOK:
 		}
 	}
@@ -410,40 +422,40 @@ func (u *User) drainReadyReplayQueues(ctx context.Context) {
 }
 
 //nolint:funlen,gocyclo
-func (u *User) dispatchEvent(event *bridge.Event) dispatchStatus {
+func (u *User) dispatchEvent(event *bridge.Event) (dispatchStatus, int64) {
 	switch e := event.Data.(type) {
 	case *bridge.BannerChangeEvent:
 		u.handleBannerChangeEvent(e)
 	case *bridge.ChannelMessageEvent:
 		if !u.handleChannelMessageEvent(e) {
-			return dispatchWriteFailed
+			return dispatchWriteFailed, 0
 		}
 
 		u.updateLastEventTime(e.CreateAt)
 	case *bridge.DirectMessageEvent:
 		if !u.handleDirectMessageEvent(e) {
-			return dispatchWriteFailed
+			return dispatchWriteFailed, 0
 		}
 
 		u.updateLastEventTime(e.CreateAt)
 	case *bridge.ChannelTopicEvent:
 		if !u.handleChannelTopicEvent(e) {
-			return dispatchWriteFailed
+			return dispatchWriteFailed, 0
 		}
 	case *bridge.FileEvent:
 		if !u.handleFileEvent(e) {
-			return dispatchWriteFailed
+			return dispatchWriteFailed, 0
 		}
 	case *bridge.ChannelAddEvent:
-		status := u.handleChannelAddEvent(e)
+		status, failedSince := u.handleChannelAddEvent(e)
 		if status != dispatchOK {
-			return status
+			return status, failedSince
 		}
 
 		u.updateLastEventTime(e.CreateAt)
 	case *bridge.ChannelRemoveEvent:
 		if !u.handleChannelRemoveEvent(e) {
-			return dispatchWriteFailed
+			return dispatchWriteFailed, 0
 		}
 
 		u.updateLastEventTime(e.CreateAt)
@@ -463,13 +475,13 @@ func (u *User) dispatchEvent(event *bridge.Event) dispatchStatus {
 		u.handleStatusChangeEvent(e)
 	case *bridge.ReactionAddEvent, *bridge.ReactionRemoveEvent:
 		if !u.handleReactionEvent(e) {
-			return dispatchWriteFailed
+			return dispatchWriteFailed, 0
 		}
 	case *bridge.TypingEvent:
 		u.handleTyping(e)
 	}
 
-	return dispatchOK
+	return dispatchOK, 0
 }
 
 func (u *User) topicFormatOpts() (utils.ProcessMessageOpts, bool) {
@@ -945,39 +957,45 @@ func (u *User) handleDirectMessageEvent(event *bridge.DirectMessageEvent) bool {
 	return true
 }
 
-func (u *User) handleSelfChannelAdd(ch Channel, channelID string) bool {
+func (u *User) handleSelfChannelAdd(ch Channel, channelID string) (bool, int64) {
 	wasInChannel := ch.HasUser(u)
 	channelName := u.br.GetChannelName(u.ctx, channelID)
 
 	_ = u.syncChannel(channelID, channelName)
 
 	if wasInChannel || !ch.HasUser(u) {
-		return true
+		return true, 0
 	}
 
 	brchannel, err := u.br.GetChannel(u.ctx, channelID)
 	if err != nil || u.isReplayExcluded(brchannel, channelName) {
-		return true
+		return true, 0
 	}
 
 	replayDur := u.sharedCfg().JoinReplayDuration
 	if replayDur <= 0 {
-		return true
+		return true, 0
 	}
 
 	since := time.Now().Add(-replayDur).UnixMilli()
+	if !u.replayHistory(brchannel, since, replayDur.String()) {
+		return false, since
+	}
 
-	return u.replayHistory(brchannel, since, replayDur.String())
+	return true, 0
 }
 
-func (u *User) handleChannelAddEvent(event *bridge.ChannelAddEvent) dispatchStatus {
+func (u *User) handleChannelAddEvent(event *bridge.ChannelAddEvent) (dispatchStatus, int64) {
 	ch := u.Srv.Channel(event.ChannelID)
 	historyFailed := false
+	historyFailedSince := int64(0)
 
 	for _, added := range event.Added {
 		if added.Me {
-			if !u.handleSelfChannelAdd(ch, event.ChannelID) {
+			ok, failedSince := u.handleSelfChannelAdd(ch, event.ChannelID)
+			if !ok {
 				historyFailed = true
+				historyFailedSince = minPositiveSince(historyFailedSince, failedSince)
 			}
 
 			continue
@@ -998,14 +1016,14 @@ func (u *User) handleChannelAddEvent(event *bridge.ChannelAddEvent) dispatchStat
 			if u.sanitizeNick(added.Nick) != adderNick {
 				err := spoofChannelMessage(ch, systemUser, "\x1dadded "+u.sanitizeNick(added.Nick)+" to the channel by "+adderNick+"\x1d")
 				if err != nil {
-					return dispatchWriteFailed
+					return dispatchWriteFailed, 0
 				}
 			}
 		}
 	}
 
 	if historyFailed {
-		return dispatchHistoryFailed
+		return dispatchHistoryFailed, historyFailedSince
 	}
 
 	// Marking a room we're not in as read would clear unseen history.
@@ -1015,7 +1033,7 @@ func (u *User) handleChannelAddEvent(event *bridge.ChannelAddEvent) dispatchStat
 
 	u.saveLastViewedAt(event.ChannelID, event.CreateAt)
 
-	return dispatchOK
+	return dispatchOK, 0
 }
 
 // handleChannelInviteEvent shows an invitation as an IRC INVITE. Joining the
