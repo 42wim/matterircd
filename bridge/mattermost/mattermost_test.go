@@ -146,7 +146,7 @@ func TestChannelOrdererPreservesPerChannelOrderAndCleansUp(t *testing.T) {
 
 	var emitted []string
 
-	emit := func(ev *bridge.Event) {
+	emit := func(_ context.Context, ev *bridge.Event) {
 		emitted = append(emitted, ev.Type)
 	}
 
@@ -183,7 +183,7 @@ func TestChannelOrdererUnlinksSkippedTurnsWithoutRetainingQueueEntries(t *testin
 
 	var emitted []string
 
-	emit := func(ev *bridge.Event) {
+	emit := func(_ context.Context, ev *bridge.Event) {
 		emitted = append(emitted, ev.Type)
 	}
 
@@ -218,7 +218,7 @@ func TestChannelOrdererCancelAndDoneDiscardEventsAndCleanUp(t *testing.T) {
 
 	var emitted []string
 
-	emit := func(ev *bridge.Event) {
+	emit := func(_ context.Context, ev *bridge.Event) {
 		emitted = append(emitted, ev.Type)
 	}
 
@@ -353,7 +353,7 @@ func TestChannelOrdererSaturatedQueueWakesPromotedHead(t *testing.T) {
 
 	var emitted []string
 
-	emit := func(ev *bridge.Event) {
+	emit := func(_ context.Context, ev *bridge.Event) {
 		emitted = append(emitted, ev.Type)
 	}
 
@@ -401,4 +401,54 @@ func TestChannelOrdererSaturatedQueueWakesPromotedHead(t *testing.T) {
 	o.mu.Lock()
 	assert.Empty(t, o.channels)
 	o.mu.Unlock()
+}
+
+func TestChannelOrdererPostEnqueueCancelDiscardsAndInterrupts(t *testing.T) {
+	var o channelOrderer
+
+	done := make(chan struct{})
+
+	var emitted []string
+
+	emit := func(_ context.Context, ev *bridge.Event) {
+		emitted = append(emitted, ev.Type)
+	}
+
+	head := o.acquire("chPostCancel", done, emit)
+	succ := o.acquire("chPostCancel", done, emit)
+
+	succCtx, succCancel := context.WithCancel(context.Background())
+
+	// Enqueue successor while its context is still active, then cancel before head finishes.
+	succ.commit(succCtx, &bridge.Event{Type: "canceled-after-enqueue"})
+	succCancel()
+
+	head.commit(context.Background(), &bridge.Event{Type: "head-ok"})
+	assert.Equal(t, []string{"head-ok"}, emitted)
+
+	o.mu.Lock()
+	assert.Empty(t, o.channels)
+	o.mu.Unlock()
+
+	// Verify sendEventContext interrupts a blocked send on an unbuffered eventChan when ctx cancels.
+	m := newTestMattermost(t)
+	m.eventChan = make(chan *bridge.Event)
+	m.done = make(chan struct{})
+
+	sendCtx, sendCancel := context.WithCancel(context.Background())
+	sendDone := make(chan struct{})
+
+	go func() {
+		defer close(sendDone)
+
+		m.sendEventContext(sendCtx, &bridge.Event{Type: "blocked"})
+	}()
+
+	sendCancel()
+
+	select {
+	case <-sendDone:
+	case <-time.After(time.Second):
+		t.Fatal("sendEventContext remained blocked after ctx cancel")
+	}
 }

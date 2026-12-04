@@ -86,12 +86,14 @@ type channelTurn struct {
 	queue     *channelQueue
 	channelID string
 	done      <-chan struct{}
-	emit      func(*bridge.Event)
-	prev      *channelTurn
-	next      *channelTurn
-	ready     bool
-	events    []*bridge.Event
-	once      sync.Once
+	emit      func(context.Context, *bridge.Event)
+	//nolint:containedctx // per-turn commit context checked on drain and event send
+	ctx    context.Context
+	prev   *channelTurn
+	next   *channelTurn
+	ready  bool
+	events []*bridge.Event
+	once   sync.Once
 }
 
 type wsWorkItem struct {
@@ -99,7 +101,7 @@ type wsWorkItem struct {
 	turn *channelTurn
 }
 
-func (o *channelOrderer) acquire(channelID string, done <-chan struct{}, emit func(*bridge.Event)) *channelTurn {
+func (o *channelOrderer) acquire(channelID string, done <-chan struct{}, emit func(context.Context, *bridge.Event)) *channelTurn {
 	if channelID == "" {
 		return nil
 	}
@@ -252,6 +254,7 @@ func (t *channelTurn) commit(ctx context.Context, events ...*bridge.Event) {
 			filtered = nil
 		}
 
+		t.ctx = ctx
 		t.settleLocked(filtered)
 	})
 }
@@ -273,6 +276,10 @@ func (o *channelOrderer) drainLocked(q *channelQueue, channelID string) {
 		evs := head.events
 		head.events = nil
 
+		emitCtx := head.ctx
+		//nolint:fatcontext // clearing per-turn context reference on pop, not nesting a context
+		head.ctx = nil
+
 		if len(evs) > 0 {
 			q.readyCount--
 		}
@@ -287,23 +294,7 @@ func (o *channelOrderer) drainLocked(q *channelQueue, channelID string) {
 		}
 
 		o.mu.Unlock()
-
-		stopped := false
-
-		if head.done != nil {
-			select {
-			case <-head.done:
-				stopped = true
-			default:
-			}
-		}
-
-		if !stopped {
-			for _, ev := range evs {
-				head.emit(ev)
-			}
-		}
-
+		emitTurnEvents(emitCtx, head.done, head.emit, evs)
 		o.mu.Lock()
 	}
 
@@ -314,6 +305,28 @@ func (o *channelOrderer) drainLocked(q *channelQueue, channelID string) {
 	}
 
 	o.mu.Unlock()
+}
+
+func emitTurnEvents(ctx context.Context, done <-chan struct{}, emit func(context.Context, *bridge.Event), evs []*bridge.Event) {
+	if ctx != nil && ctx.Err() != nil {
+		return
+	}
+
+	if done != nil {
+		select {
+		case <-done:
+			return
+		default:
+		}
+	}
+
+	for _, ev := range evs {
+		if ctx != nil && ctx.Err() != nil {
+			return
+		}
+
+		emit(ctx, ev)
+	}
 }
 
 func postEventChannelID(rmsg *model.WebSocketEvent) string {
@@ -851,7 +864,7 @@ func (m *Mattermost) dispatchWsMessages(ctx context.Context, quitChan <-chan str
 
 			if isOrderedPostEvent(message.Raw.EventType()) {
 				if channelID := postEventChannelID(message.Raw); channelID != "" {
-					turn = m.channelOrder.acquire(channelID, m.done, m.sendEvent)
+					turn = m.channelOrder.acquire(channelID, m.done, m.sendEventContext)
 				}
 			}
 
@@ -1118,6 +1131,19 @@ func logoutContext(ctx context.Context, timeoutSeconds int) (context.Context, co
 func (m *Mattermost) sendEvent(ev *bridge.Event) {
 	select {
 	case m.eventChan <- ev:
+	case <-m.done:
+	}
+}
+
+func (m *Mattermost) sendEventContext(ctx context.Context, ev *bridge.Event) {
+	if ctx == nil {
+		m.sendEvent(ev)
+		return
+	}
+
+	select {
+	case m.eventChan <- ev:
+	case <-ctx.Done():
 	case <-m.done:
 	}
 }
