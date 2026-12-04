@@ -1779,7 +1779,7 @@ func TestReplayGateDrainsHeldEventsOnReplayFailure(t *testing.T) {
 	u.pendingReplayMu.Unlock()
 }
 
-func TestReplayGateCapsHoldQueueAndPrunesExpiredDedup(t *testing.T) {
+func TestReplayGateBackpressureAndPrunesExpiredDedup(t *testing.T) {
 	prevTTL := replayDedupTTL
 	replayDedupTTL = 15 * time.Millisecond
 
@@ -1792,29 +1792,43 @@ func TestReplayGateCapsHoldQueueAndPrunesExpiredDedup(t *testing.T) {
 
 	const chID = "ch-cap"
 
-	u.markPendingReplay([]*bridge.ChannelInfo{{ID: chID, Name: chID}})
+	gen := u.markPendingReplay([]*bridge.ChannelInfo{{ID: chID, Name: chID}})
 
-	for i := range maxReplayHoldPerChannel + 10 {
+	for i := range maxReplayHoldPerChannel {
 		ev := &bridge.Event{Data: &bridge.ChannelMessageEvent{ChannelID: chID, MessageID: string(rune('a' + (i % 26))), CreateAt: int64(i)}}
-		_, _, held := u.checkReplayGate(chID, ev)
+		_, held := u.checkReplayGate(context.Background(), chID, ev)
 		assert.True(t, held)
 	}
 
-	u.recordReplayedID(chID, "p-exp", false)
+	// The 257th event must block on spaceCh (lossless backpressure) rather than evicting oldest.
+	extraDone := make(chan replayBatch, 1)
 
-	u.pendingReplayMu.Lock()
-	assert.Len(t, u.replayGates[chID].held, maxReplayHoldPerChannel)
-	oldest, ok := u.replayGates[chID].held[0].Data.(*bridge.ChannelMessageEvent)
+	go func() {
+		ev := &bridge.Event{Data: &bridge.ChannelMessageEvent{ChannelID: chID, MessageID: "extra", CreateAt: maxReplayHoldPerChannel}}
+
+		batch, held := u.checkReplayGate(context.Background(), chID, ev)
+		assert.False(t, held)
+		u.endChannelDispatch()
+
+		extraDone <- batch
+	}()
+
+	assert.Eventually(t, func() bool {
+		u.pendingReplayMu.Lock()
+		defer u.pendingReplayMu.Unlock()
+
+		return u.replayGates[chID] != nil && u.replayGates[chID].spaceCh != nil
+	}, time.Second, time.Millisecond)
+
+	u.recordReplayedID(gen, chID, "p-exp", nil)
+	u.finishPendingReplay(gen, chID, false, nil)
+
+	batch := <-extraDone
+	assert.Len(t, batch.held, maxReplayHoldPerChannel)
+	oldest, ok := batch.held[0].Data.(*bridge.ChannelMessageEvent)
 	assert.True(t, ok)
-	assert.Equal(t, int64(10), oldest.CreateAt)
-	u.pendingReplayMu.Unlock()
-
-	u.clearPendingReplay(chID)
-
-	// Drain held events, leaving only the TTL-bounded dedup entry.
-	held, _, ok := u.popReadyReplayQueue()
-	assert.True(t, ok)
-	assert.Len(t, held, maxReplayHoldPerChannel)
+	assert.Equal(t, int64(0), oldest.CreateAt)
+	u.finishHeldDrain(chID, batch.gen, true, batch.postDrain)
 
 	time.Sleep(25 * time.Millisecond)
 	u.pruneExpiredReplayDedup()
@@ -1822,4 +1836,115 @@ func TestReplayGateCapsHoldQueueAndPrunesExpiredDedup(t *testing.T) {
 	u.pendingReplayMu.Lock()
 	assert.Empty(t, u.replayGates)
 	u.pendingReplayMu.Unlock()
+}
+
+func TestReplayGateGenerationDedupRingAndFileFilter(t *testing.T) {
+	br := &replayTestBridge{protocol: serviceMattermost}
+	u, _ := newTestUserBridge(t, "", br)
+
+	const chID = "ch-gen"
+
+	// Generation-scoped clear ignores stale workers from a prior session.
+	oldGen := u.markPendingReplay([]*bridge.ChannelInfo{{ID: chID, Name: chID}})
+	u.resetReplayState()
+
+	newGen := u.markPendingReplay([]*bridge.ChannelInfo{{ID: chID, Name: chID}})
+	assert.NotEqual(t, oldGen, newGen)
+
+	u.finishPendingReplay(oldGen, chID, false, nil)
+	assert.True(t, u.isPendingReplay(chID))
+
+	// Dedup ring retains the newest maxReplayDedupIDs rather than only the oldest.
+	var dedup replayDedupState
+	for i := range maxReplayDedupIDs + 5 {
+		dedup.record(string(rune(i+1))+"-id", nil)
+	}
+
+	assert.Len(t, dedup.msgIDs, maxReplayDedupIDs)
+
+	_, hasOldest := dedup.msgIDs[string(rune(1))+"-id"]
+	assert.False(t, hasOldest)
+
+	_, hasNewest := dedup.msgIDs[string(rune(maxReplayDedupIDs+5))+"-id"]
+	assert.True(t, hasNewest)
+
+	// Per-attachment FileEvent dedup keeps newly added attachments on edited posts.
+	dedup.record("p-file", []*bridge.File{{Name: "old.png", URL: "https://ex/old.png"}})
+
+	ev := &bridge.Event{Data: &bridge.FileEvent{
+		ChannelID: chID,
+		MessageID: "p-file",
+		Files: []*bridge.File{
+			{Name: "old.png", URL: "https://ex/old.png"},
+			{Name: "new.png", URL: "https://ex/new.png"},
+		},
+	}}
+
+	filtered, keep := dedup.filterEvent(ev)
+	assert.True(t, keep)
+
+	fe, ok := filtered.Data.(*bridge.FileEvent)
+	assert.True(t, ok)
+	assert.Len(t, fe.Files, 1)
+	assert.Equal(t, "new.png", fe.Files[0].Name)
+
+	// Lifecycle events carry channel IDs for gating.
+	assert.Equal(t, chID, replayGateChannelID(&bridge.Event{Data: &bridge.ChannelUpdateEvent{ChannelID: chID}}))
+	assert.Equal(t, chID, replayGateChannelID(&bridge.Event{Data: &bridge.ChannelDeleteEvent{ChannelID: chID}}))
+	assert.Equal(t, chID, replayGateChannelID(&bridge.Event{Data: &bridge.ChannelCreateEvent{ChannelID: chID}}))
+}
+
+func TestReplayGateHeldDedupSurvivesTTLAndPreservesUnexpiredOnResync(t *testing.T) {
+	prevTTL := replayDedupTTL
+	replayDedupTTL = 15 * time.Millisecond
+
+	t.Cleanup(func() {
+		replayDedupTTL = prevTTL
+	})
+
+	br := &replayTestBridge{protocol: serviceMattermost}
+	u, _ := newTestUserBridge(t, "", br)
+
+	const chID = "ch-ttl"
+
+	gen := u.markPendingReplay([]*bridge.ChannelInfo{{ID: chID, Name: chID}})
+	_, held := u.checkReplayGate(context.Background(), chID, &bridge.Event{
+		Data: &bridge.ChannelMessageEvent{ChannelID: chID, MessageID: "p1", Event: testEventPosted},
+	})
+	assert.True(t, held)
+
+	u.recordReplayedID(gen, chID, "p1", nil)
+	u.finishPendingReplay(gen, chID, false, nil)
+
+	// Even after TTL expires before drain, heldDedup still suppresses the held duplicate.
+	time.Sleep(25 * time.Millisecond)
+
+	batch, ok := u.popReadyReplayQueue()
+	assert.True(t, ok)
+	u.endChannelDispatch()
+	u.finishHeldDrain(chID, batch.gen, true, batch.postDrain)
+
+	_, keepHeld := batch.heldDedup.filterEvent(batch.held[0])
+	assert.False(t, keepHeld)
+	assert.Nil(t, batch.liveDedup)
+
+	// Unexpired dedup IDs survive a back-to-back markPendingReplay even when held is empty.
+	replayDedupTTL = time.Minute
+	gen2 := u.markPendingReplay([]*bridge.ChannelInfo{{ID: chID, Name: chID}})
+	u.recordReplayedID(gen2, chID, "p2", nil)
+	u.finishPendingReplay(gen2, chID, false, nil)
+
+	gen3 := u.markPendingReplay([]*bridge.ChannelInfo{{ID: chID, Name: chID}})
+	u.finishPendingReplay(gen3, chID, false, nil)
+
+	batch3, isHeld := u.checkReplayGate(context.Background(), chID, &bridge.Event{
+		Data: &bridge.ChannelMessageEvent{ChannelID: chID, MessageID: "p2", Event: testEventPosted},
+	})
+	assert.False(t, isHeld)
+	u.endChannelDispatch()
+
+	_, keepLive := batch3.liveDedup.filterEvent(&bridge.Event{
+		Data: &bridge.ChannelMessageEvent{ChannelID: chID, MessageID: "p2", Event: testEventPosted},
+	})
+	assert.False(t, keepLive)
 }

@@ -1,0 +1,615 @@
+package irckit
+
+import (
+	"cmp"
+	"context"
+	"maps"
+	"slices"
+	"time"
+
+	"github.com/42wim/matterircd/bridge"
+)
+
+const (
+	maxReplayHoldPerChannel = 256
+	maxReplayDedupIDs       = 2048
+)
+
+var replayDedupTTL = 30 * time.Second
+
+type replayDedupState struct {
+	msgIDs    map[string]struct{}
+	msgOrder  []string
+	fileKeys  map[string]struct{}
+	fileOrder []string
+}
+
+func (d *replayDedupState) empty() bool {
+	return d == nil || (len(d.msgIDs) == 0 && len(d.fileKeys) == 0)
+}
+
+func (d *replayDedupState) clone() *replayDedupState {
+	if d == nil {
+		return nil
+	}
+
+	return &replayDedupState{
+		msgIDs:    maps.Clone(d.msgIDs),
+		msgOrder:  slices.Clone(d.msgOrder),
+		fileKeys:  maps.Clone(d.fileKeys),
+		fileOrder: slices.Clone(d.fileOrder),
+	}
+}
+
+func (d *replayDedupState) record(msgID string, files []*bridge.File) {
+	if msgID == "" {
+		return
+	}
+
+	if d.msgIDs == nil {
+		d.msgIDs = make(map[string]struct{})
+	}
+
+	recordBoundedID(d.msgIDs, &d.msgOrder, msgID, maxReplayDedupIDs)
+
+	if len(files) == 0 {
+		return
+	}
+
+	if d.fileKeys == nil {
+		d.fileKeys = make(map[string]struct{})
+	}
+
+	for _, f := range files {
+		if f == nil {
+			continue
+		}
+
+		recordBoundedID(d.fileKeys, &d.fileOrder, replayFileKey(msgID, f), maxReplayDedupIDs)
+	}
+}
+
+func recordBoundedID(set map[string]struct{}, order *[]string, key string, limit int) {
+	if key == "" {
+		return
+	}
+
+	if _, exists := set[key]; exists {
+		return
+	}
+
+	if len(*order) >= limit {
+		oldest := (*order)[0]
+		delete(set, oldest)
+		copy(*order, (*order)[1:])
+		(*order)[len(*order)-1] = key
+	} else {
+		*order = append(*order, key)
+	}
+
+	set[key] = struct{}{}
+}
+
+func replayFileKey(msgID string, f *bridge.File) string {
+	return msgID + "\x00" + cmp.Or(f.URL, f.Name)
+}
+
+func (d *replayDedupState) filterEvent(event *bridge.Event) (*bridge.Event, bool) {
+	if event == nil || d.empty() {
+		return event, event != nil
+	}
+
+	switch e := event.Data.(type) {
+	case *bridge.ChannelMessageEvent:
+		if isNewPostEvent(e.Event) && e.MessageID != "" {
+			if _, dup := d.msgIDs[e.MessageID]; dup {
+				return nil, false
+			}
+		}
+	case *bridge.DirectMessageEvent:
+		if isNewPostEvent(e.Event) && e.MessageID != "" {
+			if _, dup := d.msgIDs[e.MessageID]; dup {
+				return nil, false
+			}
+		}
+	case *bridge.FileEvent:
+		return d.filterFileEvent(event, e)
+	}
+
+	return event, true
+}
+
+func (d *replayDedupState) filterFileEvent(event *bridge.Event, fe *bridge.FileEvent) (*bridge.Event, bool) {
+	if fe.MessageID == "" || len(d.fileKeys) == 0 || len(fe.Files) == 0 {
+		return event, true
+	}
+
+	var kept []*bridge.File
+
+	for i, f := range fe.Files {
+		if f != nil {
+			if _, dup := d.fileKeys[replayFileKey(fe.MessageID, f)]; dup {
+				if kept == nil {
+					kept = make([]*bridge.File, 0, len(fe.Files)-1)
+					kept = append(kept, fe.Files[:i]...)
+				}
+
+				continue
+			}
+		}
+
+		if kept != nil {
+			kept = append(kept, f)
+		}
+	}
+
+	if kept == nil {
+		return event, true
+	}
+
+	if len(kept) == 0 {
+		return nil, false
+	}
+
+	cp := *fe
+	cp.Files = kept
+
+	evCopy := *event
+	evCopy.Data = &cp
+
+	return &evCopy, true
+}
+
+type replayPostDrain struct {
+	updateLastViewed bool
+	saveLastViewed   bool
+}
+
+type replayGate struct {
+	held         []*bridge.Event
+	dedup        *replayDedupState
+	dedupUntil   time.Time
+	spaceCh      chan struct{}
+	drainingHeld bool
+	replayFailed bool
+	postDrain    *replayPostDrain
+}
+
+type replayBatch struct {
+	channelID string
+	gen       uint64
+	held      []*bridge.Event
+	heldDedup *replayDedupState
+	liveDedup *replayDedupState
+	postDrain *replayPostDrain
+}
+
+func (u *User) currentReplayGen() uint64 {
+	u.pendingReplayMu.Lock()
+	gen := u.replayGen
+	u.pendingReplayMu.Unlock()
+
+	return gen
+}
+
+func (u *User) resetReplayState() {
+	u.pendingReplayMu.Lock()
+
+	u.replayGen++
+
+	for _, gate := range u.replayGates {
+		if gate != nil && gate.spaceCh != nil {
+			close(gate.spaceCh)
+			gate.spaceCh = nil
+		}
+	}
+
+	clear(u.pendingReplay)
+	clear(u.savedSinceSnap)
+	clear(u.replayGates)
+	clear(u.replayReady)
+
+	u.pendingReplayMu.Unlock()
+}
+
+func (u *User) ensureReplayGateLocked(channelID string) *replayGate {
+	if u.replayGates == nil {
+		u.replayGates = make(map[string]*replayGate)
+	}
+
+	gate := u.replayGates[channelID]
+	if gate == nil {
+		gate = &replayGate{}
+		u.replayGates[channelID] = gate
+	}
+
+	return gate
+}
+
+func (u *User) resetReplayGateLocked(channelID string) {
+	gate := u.replayGates[channelID]
+	if gate == nil {
+		u.replayGates[channelID] = &replayGate{}
+	} else {
+		// Always clone dedup into a fresh map so any immutable snapshot already
+		// handed to handleEventChan is never mutated concurrently. Preserve
+		// unexpired IDs (or IDs for an undrained held batch) across replay cycles.
+		hasUnexpired := !gate.dedup.empty() && !gate.dedupUntil.IsZero() && time.Now().Before(gate.dedupUntil)
+		if !gate.dedup.empty() && (len(gate.held) > 0 || hasUnexpired) {
+			gate.dedup = gate.dedup.clone()
+		} else {
+			gate.dedup = nil
+		}
+
+		gate.dedupUntil = time.Time{}
+		gate.postDrain = nil
+	}
+
+	delete(u.replayReady, channelID)
+}
+
+func (u *User) beginChannelDispatchLocked(channelID string) {
+	u.dispatchingCh = channelID
+	u.dispatchDone = make(chan struct{})
+}
+
+func (u *User) endChannelDispatch() {
+	u.pendingReplayMu.Lock()
+
+	done := u.dispatchDone
+	u.dispatchingCh = ""
+	u.dispatchDone = nil
+
+	u.pendingReplayMu.Unlock()
+
+	if done != nil {
+		close(done)
+	}
+}
+
+func (u *User) waitChannelDispatchIdle(ctx context.Context, channelID string) {
+	if channelID == "" {
+		return
+	}
+
+	u.pendingReplayMu.Lock()
+
+	for u.dispatchingCh == channelID && u.dispatchDone != nil {
+		done := u.dispatchDone
+		u.pendingReplayMu.Unlock()
+
+		select {
+		case <-done:
+		case <-ctx.Done():
+			return
+		}
+
+		u.pendingReplayMu.Lock()
+	}
+
+	u.pendingReplayMu.Unlock()
+}
+
+func (u *User) isReplayCursorProtected(channelID string) bool {
+	if channelID == "" {
+		return false
+	}
+
+	u.pendingReplayMu.Lock()
+	defer u.pendingReplayMu.Unlock()
+
+	if u.pendingReplay[channelID] > 0 {
+		return true
+	}
+
+	if gate := u.replayGates[channelID]; gate != nil {
+		return gate.drainingHeld || gate.replayFailed
+	}
+
+	return false
+}
+
+func (u *User) releaseReplayGateLocked(channelID string, replayFailed bool, postDrain *replayPostDrain) (bool, bool) {
+	gate := u.replayGates[channelID]
+	if gate == nil {
+		if !replayFailed {
+			return false, false
+		}
+
+		gate = u.ensureReplayGateLocked(channelID)
+	}
+
+	if gate.spaceCh != nil {
+		close(gate.spaceCh)
+		gate.spaceCh = nil
+	}
+
+	if replayFailed {
+		gate.replayFailed = true
+		gate.postDrain = nil
+	} else {
+		gate.replayFailed = false
+	}
+
+	if !gate.dedup.empty() {
+		gate.dedupUntil = time.Now().Add(replayDedupTTL)
+	}
+
+	if len(gate.held) > 0 {
+		gate.drainingHeld = true
+		if !replayFailed && postDrain != nil {
+			gate.postDrain = postDrain
+		}
+
+		if u.replayReady == nil {
+			u.replayReady = make(map[string]struct{})
+		}
+
+		u.replayReady[channelID] = struct{}{}
+
+		return true, true
+	}
+
+	if gate.dedup.empty() && !gate.replayFailed {
+		delete(u.replayGates, channelID)
+	}
+
+	return false, false
+}
+
+func (u *User) clearPendingReplay(channelID string) {
+	u.finishPendingReplay(u.currentReplayGen(), channelID, false, nil)
+}
+
+func (u *User) finishPendingReplay(gen uint64, channelID string, replayFailed bool, postDrain *replayPostDrain) bool {
+	if channelID == "" {
+		return false
+	}
+
+	u.pendingReplayMu.Lock()
+
+	if gen != u.replayGen {
+		u.pendingReplayMu.Unlock()
+
+		return false
+	}
+
+	if count := u.pendingReplay[channelID]; count > 1 {
+		u.pendingReplay[channelID] = count - 1
+		u.pendingReplayMu.Unlock()
+
+		return false
+	}
+
+	delete(u.pendingReplay, channelID)
+	delete(u.savedSinceSnap, channelID)
+	wake, deferredPostDrain := u.releaseReplayGateLocked(channelID, replayFailed, postDrain)
+
+	u.pendingReplayMu.Unlock()
+
+	if wake && u.replayWakeCh != nil {
+		select {
+		case u.replayWakeCh <- struct{}{}:
+		default:
+		}
+	}
+
+	return deferredPostDrain
+}
+
+func (u *User) finishHeldDrain(channelID string, gen uint64, completed bool, postDrain *replayPostDrain) {
+	u.pendingReplayMu.Lock()
+
+	if gen == u.replayGen {
+		if gate := u.replayGates[channelID]; gate != nil {
+			gate.drainingHeld = false
+			if len(gate.held) == 0 && !gate.replayFailed && (gate.dedup.empty() || (!gate.dedupUntil.IsZero() && time.Now().After(gate.dedupUntil))) {
+				delete(u.replayGates, channelID)
+			}
+		}
+	}
+
+	u.pendingReplayMu.Unlock()
+
+	if !completed || postDrain == nil {
+		return
+	}
+
+	if postDrain.updateLastViewed {
+		u.updateLastViewed(channelID)
+	}
+
+	if postDrain.saveLastViewed {
+		u.saveLastViewedAt(channelID)
+	}
+}
+
+func (u *User) recordReplayedID(gen uint64, channelID, msgID string, files []*bridge.File) {
+	if channelID == "" || msgID == "" {
+		return
+	}
+
+	u.pendingReplayMu.Lock()
+	defer u.pendingReplayMu.Unlock()
+
+	if gen != u.replayGen || u.pendingReplay[channelID] <= 0 {
+		return
+	}
+
+	gate := u.replayGates[channelID]
+	if gate == nil {
+		return
+	}
+
+	if gate.dedup == nil {
+		gate.dedup = &replayDedupState{}
+	}
+
+	gate.dedup.record(msgID, files)
+}
+
+func (u *User) checkReplayGate(ctx context.Context, channelID string, event *bridge.Event) (replayBatch, bool) {
+	u.pendingReplayMu.Lock()
+
+	for u.pendingReplay[channelID] > 0 {
+		gate := u.ensureReplayGateLocked(channelID)
+		if len(gate.held) < maxReplayHoldPerChannel {
+			gate.held = append(gate.held, event)
+			u.pendingReplayMu.Unlock()
+
+			return replayBatch{}, true
+		}
+
+		// Lossless backpressure: wait for replay to finish and release spaceCh
+		// rather than evicting unconfirmed live events.
+		if gate.spaceCh == nil {
+			gate.spaceCh = make(chan struct{})
+		}
+
+		spaceCh := gate.spaceCh
+		u.pendingReplayMu.Unlock()
+
+		select {
+		case <-spaceCh:
+		case <-ctx.Done():
+			return replayBatch{}, true
+		}
+
+		u.pendingReplayMu.Lock()
+	}
+
+	batch := u.takeReplayBatchLocked(channelID)
+	u.beginChannelDispatchLocked(channelID)
+	u.pendingReplayMu.Unlock()
+
+	return batch, false
+}
+
+func (u *User) popReadyReplayQueue() (replayBatch, bool) {
+	u.pendingReplayMu.Lock()
+
+	for channelID := range u.replayReady {
+		delete(u.replayReady, channelID)
+
+		if u.pendingReplay[channelID] > 0 {
+			continue
+		}
+
+		gate := u.replayGates[channelID]
+		if gate == nil || len(gate.held) == 0 {
+			if gate != nil && !gate.replayFailed && gate.dedup.empty() {
+				delete(u.replayGates, channelID)
+			}
+
+			continue
+		}
+
+		batch := u.takeReplayBatchLocked(channelID)
+		u.beginChannelDispatchLocked(channelID)
+		u.pendingReplayMu.Unlock()
+
+		return batch, true
+	}
+
+	u.pendingReplayMu.Unlock()
+
+	return replayBatch{}, false
+}
+
+func (u *User) takeReplayBatchLocked(channelID string) replayBatch {
+	batch := replayBatch{
+		channelID: channelID,
+		gen:       u.replayGen,
+	}
+
+	gate := u.replayGates[channelID]
+	if gate == nil {
+		return batch
+	}
+
+	batch.held = gate.held
+	gate.held = nil
+	batch.postDrain = gate.postDrain
+	gate.postDrain = nil
+
+	delete(u.replayReady, channelID)
+
+	expired := !gate.dedupUntil.IsZero() && time.Now().After(gate.dedupUntil)
+	// Always retain the dedup snapshot for the held batch even if TTL elapsed
+	// before draining, while expiring it for subsequent live arrivals.
+	if len(batch.held) > 0 {
+		batch.heldDedup = gate.dedup
+	}
+
+	if !expired {
+		batch.liveDedup = gate.dedup
+	} else {
+		gate.dedup = nil
+	}
+
+	if !gate.drainingHeld && !gate.replayFailed && (gate.dedup.empty() || expired) {
+		delete(u.replayGates, channelID)
+	}
+
+	return batch
+}
+
+func (u *User) pruneExpiredReplayDedup() {
+	now := time.Now()
+
+	u.pendingReplayMu.Lock()
+	defer u.pendingReplayMu.Unlock()
+
+	for channelID, gate := range u.replayGates {
+		if u.pendingReplay[channelID] > 0 || len(gate.held) > 0 || gate.drainingHeld {
+			continue
+		}
+
+		if !gate.dedupUntil.IsZero() && now.After(gate.dedupUntil) {
+			gate.dedup = nil
+		}
+
+		if gate.dedup.empty() && !gate.replayFailed {
+			delete(u.replayGates, channelID)
+		}
+	}
+}
+
+func replayGateChannelID(event *bridge.Event) string {
+	if event == nil {
+		return ""
+	}
+
+	switch e := event.Data.(type) {
+	case *bridge.ChannelMessageEvent:
+		return e.ChannelID
+	case *bridge.DirectMessageEvent:
+		return e.ChannelID
+	case *bridge.FileEvent:
+		return e.ChannelID
+	case *bridge.ChannelTopicEvent:
+		return e.ChannelID
+	case *bridge.ChannelAddEvent:
+		return e.ChannelID
+	case *bridge.ChannelRemoveEvent:
+		return e.ChannelID
+	case *bridge.ChannelCreateEvent:
+		return e.ChannelID
+	case *bridge.ChannelDeleteEvent:
+		return e.ChannelID
+	case *bridge.ChannelUpdateEvent:
+		return e.ChannelID
+	case *bridge.ChannelInviteEvent:
+		return e.ChannelID
+	case *bridge.ReactionAddEvent:
+		return e.ChannelID
+	case *bridge.ReactionRemoveEvent:
+		return e.ChannelID
+	default:
+		return ""
+	}
+}
+
+func isNewPostEvent(eventType string) bool {
+	return eventType == "" || eventType == "posted"
+}
