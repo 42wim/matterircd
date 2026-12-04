@@ -46,6 +46,8 @@ const maxInviteTextLen = 400
 // eventChanBufferSize gives bridges headroom while loginTo completes startup sync.
 const eventChanBufferSize = 1000
 
+var lastViewedFlushInterval = 250 * time.Millisecond
+
 const (
 	// Shed disposable events at tiered queue-fill thresholds to protect real messages.
 	shedTypingPercent = 50
@@ -77,6 +79,11 @@ type UserBridge struct {
 
 	lastEventTime atomic.Int64
 	lastViewedDBs map[string]*bolt.DB
+
+	lastViewedFlushMu        sync.RWMutex
+	lastViewedMu             sync.Mutex
+	pendingLastViewed        map[lastViewedTarget]map[string]int64
+	writeLastViewedBatchHook func(target lastViewedTarget, pending map[string]int64) error
 
 	msgChanLockMutex sync.Mutex
 	msgChanLocks     map[string]chan struct{}
@@ -121,6 +128,12 @@ type UserBridge struct {
 type savedSinceSnapshot struct {
 	since int64
 	inDB  bool
+}
+
+type lastViewedTarget struct {
+	db     *bolt.DB
+	bucket string
+	legacy string
 }
 
 func NewUserBridge(c net.Conn, srv Server, cfg *config.Config, dbs map[string]*bolt.DB) *User {
@@ -205,10 +218,15 @@ func (u *User) handleEventChan(ctx context.Context, eventChan <-chan *bridge.Eve
 	flushTicker := time.NewTicker(2 * time.Minute)
 	defer flushTicker.Stop()
 
+	lastViewedTicker := time.NewTicker(lastViewedFlushInterval)
+	defer lastViewedTicker.Stop()
+
 	for {
 		select {
 		case event, ok := <-eventChan:
 			if !ok {
+				u.flushLastViewedAt()
+
 				return
 			}
 
@@ -268,10 +286,14 @@ func (u *User) handleEventChan(ctx context.Context, eventChan <-chan *bridge.Eve
 					u.saveGlobalLastEventTime(u.lastEventTime.Load())
 				}
 
+				u.flushLastViewedAt()
 				u.flushRepliedThreads()
 
 				return
 			}
+
+		case <-lastViewedTicker.C:
+			u.flushLastViewedAt()
 
 		case <-flushTicker.C:
 			// Periodically flush the timestamp to BoltDB
@@ -281,6 +303,7 @@ func (u *User) handleEventChan(ctx context.Context, eventChan <-chan *bridge.Eve
 		case <-ctx.Done():
 			// We're told to stop (the user disconnected or logged out), the logout event may not reach us
 			u.saveGlobalLastEventTime(u.lastEventTime.Load())
+			u.flushLastViewedAt()
 			u.flushRepliedThreads()
 
 			return
@@ -2168,16 +2191,25 @@ func (u *User) getChannelSince(ctx context.Context, brchannel *bridge.ChannelInf
 		if snap, ok := u.getSavedSinceSnap(brchannel.ID); ok {
 			savedSince = snap.since
 			inDB = snap.inDB
-		} else if db := u.getDB(); db != nil {
-			_ = db.View(func(tx *bolt.Tx) error {
+		} else if target, ok := u.currentLastViewedTarget(); ok {
+			u.lastViewedFlushMu.RLock()
+
+			_ = target.db.View(func(tx *bolt.Tx) error {
 				savedSince, inDB = readSavedSinceFromBuckets(
-					tx.Bucket(u.dbBucketName()),
-					tx.Bucket([]byte(u.User)),
+					tx.Bucket([]byte(target.bucket)),
+					tx.Bucket([]byte(target.legacy)),
 					brchannel.ID,
 				)
 
 				return nil
 			})
+
+			if pendingTS, hasPending := u.getPendingLastViewed(target, brchannel.ID); hasPending {
+				savedSince = max(savedSince, pendingTS)
+				inDB = true
+			}
+
+			u.lastViewedFlushMu.RUnlock()
 		}
 	}
 
@@ -3513,6 +3545,7 @@ func (u *User) loginTo(protocol string) error {
 		_ = br.Logout(u.ctx)
 
 		u.stopEventLoop()
+		u.flushLastViewedAt()
 
 		u.eventLoopMutex.Lock()
 		if u.br == br {
@@ -3584,6 +3617,7 @@ func (u *User) logoutFrom(protocol string) error {
 		_ = br.Logout(u.ctx)
 
 		u.stopEventLoop()
+		u.flushLastViewedAt()
 
 		u.eventLoopMutex.Lock()
 		if u.br == br {
@@ -3901,16 +3935,21 @@ func (u *User) snapshotSavedSince(channelIDs []string) map[string]savedSinceSnap
 		return nil
 	}
 
-	db := u.getDB()
-	if db == nil {
+	target, ok := u.currentLastViewedTarget()
+	if !ok {
 		return nil
 	}
 
-	snaps := make(map[string]savedSinceSnapshot, len(channelIDs))
-	bucketName := u.dbBucketName()
-	legacyName := []byte(u.User)
+	u.flushLastViewedAt()
 
-	err := db.View(func(tx *bolt.Tx) error {
+	snaps := make(map[string]savedSinceSnapshot, len(channelIDs))
+	bucketName := []byte(target.bucket)
+	legacyName := []byte(target.legacy)
+
+	u.lastViewedFlushMu.RLock()
+	defer u.lastViewedFlushMu.RUnlock()
+
+	err := target.db.View(func(tx *bolt.Tx) error {
 		primary := tx.Bucket(bucketName)
 		legacy := tx.Bucket(legacyName)
 
@@ -3924,6 +3963,25 @@ func (u *User) snapshotSavedSince(channelIDs []string) map[string]savedSinceSnap
 	if err != nil {
 		return nil
 	}
+
+	// Merge any still-pending high-water marks for this target (e.g., requeued after a failed flush)
+	// so replay snapshots do not freeze a stale BoltDB boundary.
+	u.lastViewedMu.Lock()
+
+	if targetPending := u.pendingLastViewed[target]; len(targetPending) > 0 {
+		for _, id := range channelIDs {
+			if pendingTS, ok := targetPending[id]; ok {
+				snap := snaps[id]
+				if !snap.inDB || pendingTS > snap.since {
+					snap.since = pendingTS
+					snap.inDB = true
+					snaps[id] = snap
+				}
+			}
+		}
+	}
+
+	u.lastViewedMu.Unlock()
 
 	return snaps
 }
@@ -4152,13 +4210,26 @@ func (u *User) clearChannelState(channelID string) {
 	u.dmTopicMu.Unlock()
 }
 
+func (u *User) currentLastViewedTarget() (lastViewedTarget, bool) {
+	db := u.getDB()
+	if db == nil {
+		return lastViewedTarget{}, false
+	}
+
+	return lastViewedTarget{
+		db:     db,
+		bucket: string(u.dbBucketName()),
+		legacy: u.User,
+	}, true
+}
+
 func (u *User) saveLastViewedAt(channelID string, ts ...int64) {
 	if channelID == "" || u.isPendingReplay(channelID) {
 		return
 	}
 
-	db := u.getDB()
-	if db == nil {
+	target, ok := u.currentLastViewedTarget()
+	if !ok {
 		return
 	}
 
@@ -4167,43 +4238,119 @@ func (u *User) saveLastViewedAt(channelID string, ts ...int64) {
 		newTime = ts[0]
 	}
 
-	err := db.Update(func(tx *bolt.Tx) error {
-		b, err := tx.CreateBucketIfNotExists(u.dbBucketName())
+	u.lastViewedMu.Lock()
+
+	if u.pendingLastViewed == nil {
+		u.pendingLastViewed = make(map[lastViewedTarget]map[string]int64)
+	}
+
+	batch := u.pendingLastViewed[target]
+	if batch == nil {
+		batch = make(map[string]int64)
+		u.pendingLastViewed[target] = batch
+	}
+
+	batch[channelID] = max(batch[channelID], newTime)
+	u.lastViewedMu.Unlock()
+}
+
+func (u *User) getPendingLastViewed(target lastViewedTarget, channelID string) (int64, bool) {
+	u.lastViewedMu.Lock()
+	ts, ok := u.pendingLastViewed[target][channelID]
+	u.lastViewedMu.Unlock()
+
+	return ts, ok
+}
+
+func (u *User) flushLastViewedAt() {
+	u.lastViewedFlushMu.Lock()
+	defer u.lastViewedFlushMu.Unlock()
+
+	u.lastViewedMu.Lock()
+
+	if len(u.pendingLastViewed) == 0 {
+		u.lastViewedMu.Unlock()
+
+		return
+	}
+
+	pending := u.pendingLastViewed
+	u.pendingLastViewed = nil
+	u.lastViewedMu.Unlock()
+
+	for target, batch := range pending {
+		if target.db == nil || len(batch) == 0 {
+			continue
+		}
+
+		var err error
+		if u.writeLastViewedBatchHook != nil {
+			err = u.writeLastViewedBatchHook(target, batch)
+		} else {
+			err = writeLastViewedBatch(target, batch)
+		}
+
+		if err != nil {
+			logger.Errorf("Failed to flush last viewed times: %v", err)
+			u.requeuePendingLastViewed(target, batch)
+		}
+	}
+}
+
+func writeLastViewedBatch(target lastViewedTarget, pending map[string]int64) error {
+	bucketName := []byte(target.bucket)
+	legacyName := []byte(target.legacy)
+
+	return target.db.Update(func(tx *bolt.Tx) error {
+		b, err := tx.CreateBucketIfNotExists(bucketName)
 		if err != nil {
 			return err
 		}
 
-		var existingTime int64
+		legacyBucket := tx.Bucket(legacyName)
+		// Allocate a single slab so each b.Put receives its own non-overlapping slice
+		// (bbolt retains value slices until commit).
+		bufs := make([]byte, 8*len(pending))
+		offset := 0
 
-		var v []byte
-		if b != nil {
-			v = b.Get([]byte(channelID))
-		}
+		for channelID, newTime := range pending {
+			existingTime, _ := readSavedSinceFromBuckets(b, legacyBucket, channelID)
+			targetTime := max(newTime, existingTime)
 
-		if v == nil {
-			legacyBucket := tx.Bucket([]byte(u.User))
-			if legacyBucket != nil {
-				v = legacyBucket.Get([]byte(channelID))
+			currentTime := bufs[offset : offset+8]
+			offset += 8
+
+			//nolint:gosec // targetTime is strictly positive UnixMilli, safe to convert
+			binary.LittleEndian.PutUint64(currentTime, uint64(targetTime))
+
+			err = b.Put([]byte(channelID), currentTime)
+			if err != nil {
+				return err
 			}
 		}
 
-		if v != nil {
-			val := binary.LittleEndian.Uint64(v)
-			if val <= math.MaxInt64 {
-				existingTime = int64(val)
-			}
-		}
-
-		targetTime := max(newTime, existingTime)
-
-		currentTime := make([]byte, 8)
-		binary.LittleEndian.PutUint64(currentTime, uint64(targetTime))
-
-		return b.Put([]byte(channelID), currentTime)
+		return nil
 	})
-	if err != nil {
-		logger.Errorf("Failed to save last viewed time for channel %s: %v", channelID, err)
+}
+
+func (u *User) requeuePendingLastViewed(target lastViewedTarget, pending map[string]int64) {
+	u.lastViewedMu.Lock()
+
+	if u.pendingLastViewed == nil {
+		u.pendingLastViewed = make(map[lastViewedTarget]map[string]int64)
 	}
+
+	batch := u.pendingLastViewed[target]
+	if batch == nil {
+		batch = make(map[string]int64, len(pending))
+		u.pendingLastViewed[target] = batch
+	}
+
+	for channelID, ts := range pending {
+		batch[channelID] = max(batch[channelID], ts)
+	}
+
+	u.lastViewedMu.Unlock()
 }
 
 func (u *User) saveGlobalLastEventTime(timestamp int64) {

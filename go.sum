@@ -141,10 +141,10 @@ github.com/matterbridge/googlechatclient v0.0.0-20261202205904-56d31ed90723 h1:o
 github.com/matterbridge/googlechatclient v0.0.0-20261202205904-56d31ed90723/go.mod h1:7BZ2kjdA7KHBMHObHqqm4dpwDWmrvIWln0HGWaR7xXE=
 github.com/matterbridge/logrus-prefixed-formatter v0.5.3-0.20200523233437-d971309a77ba h1:XleOY4IjAEIcxAh+IFwT5JT5Ze3RHiYz6m+4ZfZ0rc0=
 github.com/matterbridge/logrus-prefixed-formatter v0.5.3-0.20200523233437-d971309a77ba/go.mod h1:iXGEotOvwI1R1SjLxRc+BF5rUORTMtE0iMZBT2lxqAU=
-github.com/matterbridge/matrixclient v0.0.0-20261203022440-5f54053e404a h1:YtzX7oW7bYjP6WW3S1ZOtrePGJnQEkuEnvMQMsI1nx4=
-github.com/matterbridge/matrixclient v0.0.0-20261203022440-5f54053e404a/go.mod h1:0qtzg48RCcP16IWnaqXpz0pLPKUVngaRDIDQflRu62k=
-github.com/matterbridge/matterclient v0.0.0-20261201203300-ab4781127b68 h1:qX5xJqH0a/M0sJqYRSWzZhzsrHX4FxMaL9jqQi+w8SM=
-github.com/matterbridge/matterclient v0.0.0-20261201203300-ab4781127b68/go.mod h1:69rJRgvrpV13ZyoA7q1HjHwaM6CSkXQPhCdDFRxwNj0=
+github.com/matterbridge/matrixclient v0.0.0-20261203210740-935effb23af9 h1:pn/bpuR+Vm3pYB/paO+as1xPZ81Bdvw+uUio3EATujk=
+github.com/matterbridge/matrixclient v0.0.0-20261203210740-935effb23af9/go.mod h1:kJOK0m7Xfm9T6QD0wAdXytSNS6Vn5M1QQd5sXOqITL8=
+github.com/matterbridge/matterclient v0.0.0-20261203235413-b2567448a4d7 h1:YT+5DMd34V56CeB0pwiCmKRrOqa92joXC49FgpzakoM=
+github.com/matterbridge/matterclient v0.0.0-20261203235413-b2567448a4d7/go.mod h1:69rJRgvrpV13ZyoA7q1HjHwaM6CSkXQPhCdDFRxwNj0=
 github.com/matterbridge/msteamsclient v0.0.0-20261201203325-bed2a4c4ff30 h1:IzJgjrfgha6s+Pd8C8DNHKIDFkdzTjUyQ0ZL2pEbjgs=
 github.com/matterbridge/msteamsclient v0.0.0-20261201203325-bed2a4c4ff30/go.mod h1:CXH2cfC81TdlIm2Zh8rP3B4uethFeW2hwiWOWxIAJqg=
 github.com/matterbridge/rocketchatclient v0.0.0-20261201203336-3aebc175c3e7 h1:p63aNz8/kVkd8h1+3plQVd6wbSzcvh1B2DS8K9xyQmc=

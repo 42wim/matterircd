@@ -1805,8 +1805,9 @@ func (m *Client) WsReceiver(ctx context.Context) {
 				m.parseMessage(ctx, msg)
 			}
 
-			// parseMessage can write to the event data (team_id), only read it from another goroutine after that.
-			go m.maintainUsersCache(ctx, event)
+			// Synchronously update local caches before handing msg downstream so consumers
+			// see fresh user/channel/post/status state immediately; REST fallbacks stay async.
+			m.maintainUsersCache(ctx, event)
 
 			select {
 			case m.MessageChan <- msg:
@@ -2615,6 +2616,14 @@ func (m *Client) antiIdle(ctx context.Context, channelID string, interval int) {
 func (m *Client) maintainUsersCache(ctx context.Context, event *model.WebSocketEvent) {
 	switch event.EventType() {
 	case model.WebsocketEventNewUser, model.WebsocketEventUserUpdated, model.WebsocketEventUserAdded, model.WebsocketEventAddedToTeam:
+		eventType := event.EventType()
+		channelID := broadcastChannelID(event)
+
+		teamID, _ := event.GetData()["team_id"].(string)
+		if teamID == "" && event.GetBroadcast() != nil {
+			teamID = event.GetBroadcast().TeamId
+		}
+
 		var u *model.User
 
 		if userVal, ok := event.GetData()["user"]; ok { //nolint:nestif
@@ -2642,51 +2651,26 @@ func (m *Client) maintainUsersCache(ctx context.Context, event *model.WebSocketE
 				}
 			}
 		} else if userID, ok := event.GetData()["user_id"].(string); ok && userID != "" {
-			u = m.GetUser(ctx, userID)
+			m.Users.mu.RLock()
+			u = m.Users.users[userID]
+			m.Users.mu.RUnlock()
+
+			if u == nil {
+				go func() {
+					if fetched := m.GetUser(ctx, userID); fetched != nil && fetched.Id != "" {
+						m.applyUserCacheUpdate(eventType, teamID, channelID, fetched)
+					}
+				}()
+
+				break
+			}
 		}
 
-		// If we couldn't resolve a valid user, bail out early
 		if u == nil || u.Id == "" {
 			break
 		}
 
-		eventType := event.EventType()
-
-		if eventType == model.WebsocketEventUserAdded { //nolint:nestif
-			broadcast := event.GetBroadcast()
-			if broadcast != nil && broadcast.ChannelId != "" {
-				m.UpdateChannelUsersCache(broadcast.ChannelId, u)
-				m.Users.lastUpdated.Store(time.Now().Unix())
-			}
-		} else {
-			// Handles NewUser, UserUpdated, and AddedToTeam
-			teamID, _ := event.GetData()["team_id"].(string)
-			if teamID == "" && event.GetBroadcast() != nil {
-				teamID = event.GetBroadcast().TeamId
-			}
-
-			if teamID != "" {
-				m.UpdateTeamUsersCache(teamID, u)
-			} else if eventType == model.WebsocketEventUserUpdated {
-				m.UpdateUser(u)
-			}
-		}
-
-		// Custom Status processing (UserUpdated only)
-		if eventType == model.WebsocketEventUserUpdated {
-			m.Users.mu.RLock()
-			_, tracked := m.Users.customStatuses[u.Id]
-			m.Users.mu.RUnlock()
-
-			if tracked {
-				var tzLoc *time.Location
-				if m.User != nil {
-					tzLoc = m.User.GetTimezoneLocation()
-				}
-
-				m.Users.SetUserCustomStatus(u.Id, u.Props["customStatus"], tzLoc)
-			}
-		}
+		m.applyUserCacheUpdate(eventType, teamID, channelID, u)
 
 	case model.WebsocketEventLeaveTeam:
 		userID, _ := event.GetData()["user_id"].(string)
@@ -2838,7 +2822,8 @@ func (m *Client) maintainUsersCache(ctx context.Context, event *model.WebSocketE
 			}
 		}
 
-		// If we failed to extract a channel, attempt the last resort fallback fetch
+		// If we failed to extract a channel, attempt the last resort fallback fetch asynchronously
+		// so WsReceiver does not block on REST I/O.
 		if channel == nil || channel.Id == "" { //nolint:nestif
 			if event.EventType() != model.WebsocketEventChannelUpdated {
 				channelID, _ := event.GetData()["channel_id"].(string)
@@ -2847,27 +2832,18 @@ func (m *Client) maintainUsersCache(ctx context.Context, event *model.WebSocketE
 				}
 
 				if channelID != "" {
-					channel = m.GetChannel(ctx, channelID)
+					go func(cID string) {
+						if fetched := m.GetChannel(ctx, cID); fetched != nil && fetched.Id != "" {
+							m.applyChannelCacheUpdate(ctx, fetched)
+						}
+					}(channelID)
 				}
 			}
-		}
 
-		if channel == nil || channel.Id == "" {
 			break
 		}
 
-		// We have a valid channel object, cache it
-		m.Users.mu.Lock()
-		m.Users.channelData[channel.Id] = channel
-		m.Users.mu.Unlock()
-		m.Users.lastUpdated.Store(time.Now().Unix())
-
-		// Pre-fetch members for new Group DMs so getGroupChannelName works immediately
-		if channel.Type == model.ChannelTypeGroup {
-			go func(cID string) {
-				_, _ = m.GetChannelUsers(ctx, cID)
-			}(channel.Id)
-		}
+		m.applyChannelCacheUpdate(ctx, channel)
 
 	case model.WebsocketEventChannelDeleted:
 		if channelID, ok := event.GetData()["channel_id"].(string); ok && channelID != "" {
@@ -2973,6 +2949,52 @@ func broadcastChannelID(event *model.WebSocketEvent) string {
 	}
 
 	return ""
+}
+
+func (m *Client) applyUserCacheUpdate(eventType model.WebsocketEventType, teamID, channelID string, u *model.User) {
+	if eventType == model.WebsocketEventUserAdded {
+		if channelID != "" {
+			m.UpdateChannelUsersCache(channelID, u)
+			m.Users.lastUpdated.Store(time.Now().Unix())
+		}
+	} else {
+		// Handles NewUser, UserUpdated, and AddedToTeam
+		if teamID != "" {
+			m.UpdateTeamUsersCache(teamID, u)
+		} else if eventType == model.WebsocketEventUserUpdated {
+			m.UpdateUser(u)
+		}
+	}
+
+	// Custom Status processing (UserUpdated only)
+	if eventType == model.WebsocketEventUserUpdated {
+		m.Users.mu.RLock()
+		_, tracked := m.Users.customStatuses[u.Id]
+		m.Users.mu.RUnlock()
+
+		if tracked {
+			var tzLoc *time.Location
+			if m.User != nil {
+				tzLoc = m.User.GetTimezoneLocation()
+			}
+
+			m.Users.SetUserCustomStatus(u.Id, u.Props["customStatus"], tzLoc)
+		}
+	}
+}
+
+func (m *Client) applyChannelCacheUpdate(ctx context.Context, channel *model.Channel) {
+	m.Users.mu.Lock()
+	m.Users.channelData[channel.Id] = channel
+	m.Users.mu.Unlock()
+	m.Users.lastUpdated.Store(time.Now().Unix())
+
+	// Pre-fetch members for new Group DMs so getGroupChannelName works immediately
+	if channel.Type == model.ChannelTypeGroup {
+		go func(cID string) {
+			_, _ = m.GetChannelUsers(ctx, cID)
+		}(channel.Id)
+	}
 }
 
 // Helper function to handle interruptible sleeps
