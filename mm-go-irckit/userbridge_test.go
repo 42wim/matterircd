@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"errors"
 	"io"
 	"net"
 	"os"
@@ -1314,4 +1315,103 @@ func TestHandleEventChanFlushesLastViewedOnTickerAndCancel(t *testing.T) {
 	ts, ok := readSavedLastViewedRaw(t, db, u, chCancel)
 	assert.True(t, ok)
 	assert.Equal(t, int64(8000), ts)
+}
+
+func TestReplayCursorWaitsForInFlightFlush(t *testing.T) {
+	br := &replayTestBridge{protocol: serviceMattermost}
+	u, db := newTestUserBridge(t, "", br)
+
+	const (
+		chID    = "ch-inflight"
+		oldTS   = int64(1000)
+		freshTS = int64(9000)
+	)
+
+	u.saveLastViewedAt(chID, oldTS)
+	u.flushLastViewedAt()
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	u.writeLastViewedBatchHook = func(db *bolt.DB, pending map[string]int64) error {
+		close(started)
+		<-release
+
+		return u.writeLastViewedBatch(db, pending)
+	}
+
+	u.saveLastViewedAt(chID, freshTS)
+
+	flushDone := make(chan struct{})
+	go func() {
+		defer close(flushDone)
+
+		u.flushLastViewedAt()
+	}()
+
+	<-started
+
+	u.writeLastViewedBatchHook = nil
+
+	snapCh := make(chan map[string]savedSinceSnapshot, 1)
+	sinceCh := make(chan int64, 1)
+
+	go func() { snapCh <- u.snapshotSavedSince([]string{chID}) }()
+	go func() {
+		since, _, _ := u.getChannelSince(context.Background(), &bridge.ChannelInfo{ID: chID, Name: chID}, 0)
+		sinceCh <- since
+	}()
+
+	select {
+	case snaps := <-snapCh:
+		t.Fatalf("snapshotSavedSince returned before in-flight flush committed: %+v", snaps)
+	case since := <-sinceCh:
+		t.Fatalf("getChannelSince returned before in-flight flush committed: %d", since)
+	case <-time.After(30 * time.Millisecond):
+	}
+
+	close(release)
+	<-flushDone
+
+	assert.Equal(t, savedSinceSnapshot{since: freshTS, inDB: true}, (<-snapCh)[chID])
+	assert.Equal(t, freshTS, <-sinceCh)
+
+	ts, ok := readSavedLastViewedRaw(t, db, u, chID)
+	assert.True(t, ok)
+	assert.Equal(t, freshTS, ts)
+}
+
+func TestSnapshotSavedSinceMergesRequeuedOnFlushError(t *testing.T) {
+	br := &replayTestBridge{protocol: serviceMattermost}
+	u, db := newTestUserBridge(t, "", br)
+
+	const (
+		chID     = "ch-flush-err"
+		oldTS    = int64(1000)
+		queuedTS = int64(5000)
+	)
+
+	// Seed BoltDB with an older cursor.
+	u.saveLastViewedAt(chID, oldTS)
+	u.flushLastViewedAt()
+
+	u.saveLastViewedAt(chID, queuedTS)
+	u.writeLastViewedBatchHook = func(_ *bolt.DB, _ map[string]int64) error {
+		return errors.New("simulated bolt write failure")
+	}
+
+	// Flush fails and requeues queuedTS while BoltDB remains readable with oldTS.
+	snaps := u.snapshotSavedSince([]string{chID})
+	assert.Equal(t, savedSinceSnapshot{since: queuedTS, inDB: true}, snaps[chID])
+
+	// Verify BoltDB still has oldTS until a subsequent flush succeeds.
+	rawTS, ok := readSavedLastViewedRaw(t, db, u, chID)
+	assert.True(t, ok)
+	assert.Equal(t, oldTS, rawTS)
+
+	u.writeLastViewedBatchHook = nil
+	u.flushLastViewedAt()
+
+	rawTS, ok = readSavedLastViewedRaw(t, db, u, chID)
+	assert.True(t, ok)
+	assert.Equal(t, queuedTS, rawTS)
 }

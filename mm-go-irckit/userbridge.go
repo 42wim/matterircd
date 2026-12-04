@@ -80,8 +80,10 @@ type UserBridge struct {
 	lastEventTime atomic.Int64
 	lastViewedDBs map[string]*bolt.DB
 
-	lastViewedMu      sync.Mutex
-	pendingLastViewed map[string]int64
+	lastViewedFlushMu        sync.RWMutex
+	lastViewedMu             sync.Mutex
+	pendingLastViewed        map[string]int64
+	writeLastViewedBatchHook func(db *bolt.DB, pending map[string]int64) error
 
 	msgChanLockMutex sync.Mutex
 	msgChanLocks     map[string]chan struct{}
@@ -2184,6 +2186,8 @@ func (u *User) getChannelSince(ctx context.Context, brchannel *bridge.ChannelInf
 			savedSince = snap.since
 			inDB = snap.inDB
 		} else if db := u.getDB(); db != nil {
+			u.lastViewedFlushMu.RLock()
+
 			_ = db.View(func(tx *bolt.Tx) error {
 				savedSince, inDB = readSavedSinceFromBuckets(
 					tx.Bucket(u.dbBucketName()),
@@ -2198,6 +2202,8 @@ func (u *User) getChannelSince(ctx context.Context, brchannel *bridge.ChannelInf
 				savedSince = max(savedSince, pendingTS)
 				inDB = true
 			}
+
+			u.lastViewedFlushMu.RUnlock()
 		}
 	}
 
@@ -3938,6 +3944,9 @@ func (u *User) snapshotSavedSince(channelIDs []string) map[string]savedSinceSnap
 	bucketName := u.dbBucketName()
 	legacyName := []byte(u.User)
 
+	u.lastViewedFlushMu.RLock()
+	defer u.lastViewedFlushMu.RUnlock()
+
 	err := db.View(func(tx *bolt.Tx) error {
 		primary := tx.Bucket(bucketName)
 		legacy := tx.Bucket(legacyName)
@@ -3952,6 +3961,23 @@ func (u *User) snapshotSavedSince(channelIDs []string) map[string]savedSinceSnap
 	if err != nil {
 		return nil
 	}
+
+	// Merge any still-pending high-water marks (e.g., requeued after a failed flush)
+	// so replay snapshots do not freeze a stale BoltDB boundary.
+	u.lastViewedMu.Lock()
+
+	for _, id := range channelIDs {
+		if pendingTS, ok := u.pendingLastViewed[id]; ok {
+			snap := snaps[id]
+			if !snap.inDB || pendingTS > snap.since {
+				snap.since = pendingTS
+				snap.inDB = true
+				snaps[id] = snap
+			}
+		}
+	}
+
+	u.lastViewedMu.Unlock()
 
 	return snaps
 }
@@ -4213,6 +4239,9 @@ func (u *User) getPendingLastViewed(channelID string) (int64, bool) {
 }
 
 func (u *User) flushLastViewedAt() {
+	u.lastViewedFlushMu.Lock()
+	defer u.lastViewedFlushMu.Unlock()
+
 	u.lastViewedMu.Lock()
 
 	if len(u.pendingLastViewed) == 0 {
@@ -4230,7 +4259,13 @@ func (u *User) flushLastViewedAt() {
 		return
 	}
 
-	err := u.writeLastViewedBatch(db, pending)
+	var err error
+	if u.writeLastViewedBatchHook != nil {
+		err = u.writeLastViewedBatchHook(db, pending)
+	} else {
+		err = u.writeLastViewedBatch(db, pending)
+	}
+
 	if err != nil {
 		logger.Errorf("Failed to flush last viewed times: %v", err)
 		u.requeuePendingLastViewed(pending)
