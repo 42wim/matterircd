@@ -2,9 +2,11 @@ package mattermost
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/42wim/matterircd/bridge"
 	"github.com/42wim/matterircd/config"
@@ -33,7 +35,8 @@ func newTestMattermost(t *testing.T) *Mattermost {
 
 	return &Mattermost{
 		mc: &matterclient.Client{
-			User: &model.User{Username: "testuser", Nickname: "testuser"},
+			User:  &model.User{Id: "me-id", Username: "testuser", Nickname: "testuser"},
+			Users: &matterclient.UsersCache{},
 		},
 		cfg: cfg,
 	}
@@ -133,4 +136,149 @@ func TestPostListToEventsNilAndMissingPosts(t *testing.T) {
 
 	assert.Nil(t, m.postListToEvents(context.Background(), nil, "replay", 0))
 	assert.Empty(t, m.postListToEvents(context.Background(), &model.PostList{Order: []string{"missing"}}, "replay", 0))
+}
+
+func TestChannelOrdererPreservesPerChannelOrderAndCleansUp(t *testing.T) {
+	var o channelOrderer
+
+	ctx := context.Background()
+	done := make(chan struct{})
+
+	assert.Nil(t, o.acquire("", done))
+
+	t1 := o.acquire("chA", done)
+	t2 := o.acquire("chA", done)
+	t3 := o.acquire("chA", done)
+	tB := o.acquire("chB", done)
+
+	// Independent channel does not wait on chA.
+	assert.True(t, tB.wait(ctx, done))
+	tB.release()
+
+	t2Ready := make(chan struct{})
+
+	go func() {
+		if t2.wait(ctx, done) {
+			close(t2Ready)
+		}
+	}()
+
+	select {
+	case <-t2Ready:
+		t.Fatal("t2 proceeded before t1 released")
+	case <-time.After(20 * time.Millisecond):
+	}
+
+	assert.True(t, t1.wait(ctx, done))
+	t1.release()
+	<-t2Ready
+
+	// Even if t2 skips without emitting, releasing it unblocks t3.
+	t2.release()
+	assert.True(t, t3.wait(ctx, done))
+	t3.release()
+
+	o.mu.Lock()
+	assert.Empty(t, o.tails)
+	o.mu.Unlock()
+}
+
+func TestChannelOrdererWaitUnblocksOnCancelAndDone(t *testing.T) {
+	var o channelOrderer
+
+	done := make(chan struct{})
+
+	t1 := o.acquire("chCancel", done)
+	t2 := o.acquire("chCancel", done)
+	t3 := o.acquire("chCancel", done)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	assert.False(t, t2.wait(ctx, done))
+
+	close(done)
+
+	assert.False(t, t3.wait(context.Background(), done))
+	t2.release()
+	t3.release()
+	t1.release()
+
+	o.mu.Lock()
+	assert.Empty(t, o.tails)
+	o.mu.Unlock()
+}
+
+func newTestWsPostMessage(t *testing.T, id, text string) *matterclient.Message {
+	t.Helper()
+
+	rawPost, err := json.Marshal(&model.Post{
+		Id:        id,
+		ChannelId: testChannelID,
+		UserId:    "user1",
+		CreateAt:  1000,
+		Message:   text,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ev := model.NewWebSocketEvent(model.WebsocketEventPosted, "", testChannelID, "", nil, "")
+	ev.Add("post", string(rawPost))
+
+	return &matterclient.Message{Raw: ev}
+}
+
+func TestDispatchWsMessagesOrdersSameChannelPosts(t *testing.T) {
+	m := newTestMattermost(t)
+	m.eventChan = make(chan *bridge.Event, 8)
+	m.done = make(chan struct{})
+	m.mc.MessageChan = make(chan *matterclient.Message, 8)
+
+	// Send post1, a malformed post (returns early without sending), and post2.
+	m.mc.MessageChan <- newTestWsPostMessage(t, "p1", "first")
+
+	badEv := model.NewWebSocketEvent(model.WebsocketEventPosted, "", testChannelID, "", nil, "")
+	badEv.Add("post", "{not-json")
+
+	m.mc.MessageChan <- &matterclient.Message{Raw: badEv}
+
+	m.mc.MessageChan <- newTestWsPostMessage(t, "p2", "second")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	quitChan := make(chan struct{})
+	workChan := make(chan wsWorkItem)
+
+	go m.dispatchWsMessages(ctx, quitChan, workChan)
+
+	item1 := <-workChan
+	itemBad := <-workChan
+	item2 := <-workChan
+
+	// Run item2 and itemBad concurrently before item1 finishes; item2 must still commit after item1.
+	done2 := make(chan struct{})
+	go func() {
+		defer close(done2)
+
+		m.handleWsActionPost(ctx, item2.msg.Raw, item2.turn, logger)
+	}()
+
+	m.handleWsActionPost(ctx, itemBad.msg.Raw, itemBad.turn, logger)
+
+	select {
+	case ev := <-m.eventChan:
+		t.Fatalf("post 2 committed before post 1: %+v", ev)
+	case <-time.After(25 * time.Millisecond):
+	}
+
+	m.handleWsActionPost(ctx, item1.msg.Raw, item1.turn, logger)
+	<-done2
+
+	cancel()
+	close(quitChan)
+
+	ev1 := <-m.eventChan
+	ev2 := <-m.eventChan
+
+	assert.Equal(t, []string{"p1", "p2"}, testMessageIDs([]*bridge.Event{ev1, ev2}))
 }

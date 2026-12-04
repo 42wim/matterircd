@@ -62,6 +62,122 @@ type Mattermost struct {
 	lastBannerText string
 
 	lastTypingSent sync.Map
+
+	channelOrder channelOrderer
+}
+
+type channelOrderer struct {
+	mu    sync.Mutex
+	tails map[string]chan struct{}
+}
+
+type channelTurn struct {
+	orderer   *channelOrderer
+	channelID string
+	prev      <-chan struct{}
+	next      chan struct{}
+	done      <-chan struct{}
+	once      sync.Once
+}
+
+type wsWorkItem struct {
+	msg  *matterclient.Message
+	turn *channelTurn
+}
+
+func (o *channelOrderer) acquire(channelID string, done <-chan struct{}) *channelTurn {
+	if channelID == "" {
+		return nil
+	}
+
+	next := make(chan struct{})
+
+	o.mu.Lock()
+
+	if o.tails == nil {
+		o.tails = make(map[string]chan struct{})
+	}
+
+	prev := o.tails[channelID]
+	o.tails[channelID] = next
+	o.mu.Unlock()
+
+	return &channelTurn{
+		orderer:   o,
+		channelID: channelID,
+		prev:      prev,
+		next:      next,
+		done:      done,
+	}
+}
+
+func (t *channelTurn) wait(ctx context.Context, done <-chan struct{}) bool {
+	if t == nil || t.prev == nil {
+		return true
+	}
+
+	select {
+	case <-t.prev:
+		return true
+	case <-ctx.Done():
+		return false
+	case <-done:
+		return false
+	}
+}
+
+func (t *channelTurn) finish() {
+	if t.orderer != nil {
+		t.orderer.mu.Lock()
+		if t.orderer.tails[t.channelID] == t.next {
+			delete(t.orderer.tails, t.channelID)
+		}
+		t.orderer.mu.Unlock()
+	}
+
+	close(t.next)
+}
+
+func (t *channelTurn) release() {
+	if t == nil {
+		return
+	}
+
+	t.once.Do(func() {
+		if t.prev != nil {
+			select {
+			case <-t.prev:
+			case <-t.done:
+			default:
+				// Released early before our predecessor finished: defer closing next
+				// until prev completes so later turns cannot overtake earlier ones.
+				go func() {
+					select {
+					case <-t.prev:
+					case <-t.done:
+					}
+
+					t.finish()
+				}()
+
+				return
+			}
+		}
+
+		t.finish()
+	})
+}
+
+func isOrderedPostEvent(eventType model.WebsocketEventType) bool {
+	switch eventType {
+	case model.WebsocketEventPosted,
+		model.WebsocketEventPostEdited,
+		model.WebsocketEventPostDeleted,
+		model.WebsocketEventEphemeralMessage:
+		return true
+	default:
+		return false
+	}
 }
 
 type CachedPost struct {
@@ -511,6 +627,13 @@ func (m *Mattermost) loginToMattermost(ctx context.Context, onWsConnect func(), 
 	// The workers end with Logout, or when the context of the login is canceled.
 	m.wsCtx, m.wsCancel = context.WithCancel(ctx)
 
+	workChan := make(chan wsWorkItem)
+
+	// Single dispatcher reads MessageChan in FIFO WebSocket order and assigns
+	// per-channel commit turns before fanning out to the 10-worker pool.
+	//nolint:contextcheck
+	go m.dispatchWsMessages(m.wsCtx, quitChan, workChan)
+
 	// Start a pool of 10 concurrent workers
 	for i := range 10 {
 		// Extract the current prefix
@@ -523,14 +646,47 @@ func (m *Mattermost) loginToMattermost(ctx context.Context, onWsConnect func(), 
 		workerLogger := logger.WithField("prefix", fmt.Sprintf("%shandleWsMsg%d", currentPrefix, i))
 
 		//nolint:contextcheck
-		go m.handleWsMessage(m.wsCtx, quitChan, workerLogger)
+		go m.handleWsMessage(m.wsCtx, quitChan, workChan, workerLogger)
 	}
 
 	return mc, nil
 }
 
+func (m *Mattermost) dispatchWsMessages(ctx context.Context, quitChan <-chan struct{}, workChan chan<- wsWorkItem) {
+	for {
+		select {
+		case <-quitChan:
+			return
+		case <-ctx.Done():
+			return
+		case message := <-m.mc.MessageChan:
+			if message == nil || message.Raw == nil {
+				continue
+			}
+
+			var turn *channelTurn
+
+			if isOrderedPostEvent(message.Raw.EventType()) {
+				if b := message.Raw.GetBroadcast(); b != nil && b.ChannelId != "" {
+					turn = m.channelOrder.acquire(b.ChannelId, m.done)
+				}
+			}
+
+			select {
+			case workChan <- wsWorkItem{msg: message, turn: turn}:
+			case <-quitChan:
+				turn.release()
+				return
+			case <-ctx.Done():
+				turn.release()
+				return
+			}
+		}
+	}
+}
+
 //nolint:cyclop,funlen,gocognit,gocyclo
-func (m *Mattermost) handleWsMessage(ctx context.Context, quitChan chan struct{}, logger *logrus.Entry) {
+func (m *Mattermost) handleWsMessage(ctx context.Context, quitChan chan struct{}, workChan <-chan wsWorkItem, logger *logrus.Entry) {
 	for {
 		logger.Trace("in handleWsMessage")
 
@@ -541,7 +697,8 @@ func (m *Mattermost) handleWsMessage(ctx context.Context, quitChan chan struct{}
 		case <-ctx.Done():
 			logger.Trace("exiting handleWsMessage, context done")
 			return
-		case message := <-m.mc.MessageChan:
+		case item := <-workChan:
+			message := item.msg
 			eventType := message.Raw.EventType()
 
 			if logger.Logger.IsLevelEnabled(logrus.DebugLevel) { //nolint:nestif
@@ -583,13 +740,13 @@ func (m *Mattermost) handleWsMessage(ctx context.Context, quitChan chan struct{}
 			case model.WebsocketEventConfigChanged:
 				m.handleConfigChangedEvent(message.Raw, logger)
 			case model.WebsocketEventPosted:
-				m.handleWsActionPost(ctx, message.Raw, logger)
+				m.handleWsActionPost(ctx, message.Raw, item.turn, logger)
 			case model.WebsocketEventPostEdited:
-				m.handleWsActionPost(ctx, message.Raw, logger)
+				m.handleWsActionPost(ctx, message.Raw, item.turn, logger)
 			case model.WebsocketEventPostDeleted:
-				m.handleWsActionPost(ctx, message.Raw, logger)
+				m.handleWsActionPost(ctx, message.Raw, item.turn, logger)
 			case model.WebsocketEventEphemeralMessage:
-				m.handleWsActionPost(ctx, message.Raw, logger)
+				m.handleWsActionPost(ctx, message.Raw, item.turn, logger)
 			case model.WebsocketEventUserRemoved:
 				m.handleWsActionUserRemoved(ctx, message.Raw, logger)
 			case model.WebsocketEventUserAdded:
@@ -1627,7 +1784,9 @@ func (m *Mattermost) handleWsActionLeaveTeam(ctx context.Context, rmsg *model.We
 }
 
 //nolint:funlen,gocognit,gocyclo,cyclop
-func (m *Mattermost) handleWsActionPost(ctx context.Context, rmsg *model.WebSocketEvent, logger *logrus.Entry) {
+func (m *Mattermost) handleWsActionPost(ctx context.Context, rmsg *model.WebSocketEvent, turn *channelTurn, logger *logrus.Entry) {
+	defer turn.release()
+
 	logger.Trace("in handleWsActionPost")
 
 	wsData := rmsg.GetData()
@@ -1738,6 +1897,10 @@ func (m *Mattermost) handleWsActionPost(ctx context.Context, rmsg *model.WebSock
 			}
 		}
 
+		if !turn.wait(ctx, m.done) {
+			return
+		}
+
 		m.wsActionPostJoinLeave(ctx, &data, extraProps, logger)
 
 		return
@@ -1745,6 +1908,10 @@ func (m *Mattermost) handleWsActionPost(ctx context.Context, rmsg *model.WebSock
 	case model.PostTypeHeaderChange:
 		topic, ok := extraProps["new_header"].(string)
 		if !ok {
+			return
+		}
+
+		if !turn.wait(ctx, m.done) {
 			return
 		}
 
@@ -1778,6 +1945,10 @@ func (m *Mattermost) handleWsActionPost(ctx context.Context, rmsg *model.WebSock
 		ghost = &bridge.UserInfo{Nick: systemUser}
 		msgID := ""
 		parentID := ""
+
+		if !turn.wait(ctx, m.done) {
+			return
+		}
 
 		if channelType == "D" {
 			sendSystemDM(data.Message, string(rmsg.EventType()))
@@ -1819,12 +1990,10 @@ func (m *Mattermost) handleWsActionPost(ctx context.Context, rmsg *model.WebSock
 
 	formattedMsg := m.formatMessage(ctx, &data, string(eventType), logger)
 
+	var msgEvent *bridge.Event
+
 	switch channelType {
 	case "D":
-		event := &bridge.Event{
-			Type: "direct_message",
-		}
-
 		d := &bridge.DirectMessageEvent{
 			Text:      formattedMsg,
 			ChannelID: data.ChannelId,
@@ -1849,8 +2018,10 @@ func (m *Mattermost) handleWsActionPost(ctx context.Context, rmsg *model.WebSock
 			return
 		}
 
-		event.Data = d
-		m.sendEvent(event)
+		msgEvent = &bridge.Event{
+			Type: "direct_message",
+			Data: d,
+		}
 
 	default:
 		messageType := ""
@@ -1858,7 +2029,7 @@ func (m *Mattermost) handleWsActionPost(ctx context.Context, rmsg *model.WebSock
 			messageType = "notice"
 		}
 
-		event := &bridge.Event{
+		msgEvent = &bridge.Event{
 			Type: "channel_message",
 			Data: &bridge.ChannelMessageEvent{
 				Text:        formattedMsg,
@@ -1872,19 +2043,28 @@ func (m *Mattermost) handleWsActionPost(ctx context.Context, rmsg *model.WebSock
 				CreateAt:    data.CreateAt,
 			},
 		}
-
-		m.sendEvent(event)
 	}
 
+	var fileEvent *bridge.Event
 	if len(data.FileIds) > 0 {
-		m.handleFileEvent(ctx, channelType, ghost, &data, rmsg, logger)
+		fileEvent = m.buildFileEvent(ctx, channelType, ghost, &data, rmsg, logger)
+	}
+
+	if !turn.wait(ctx, m.done) {
+		return
+	}
+
+	m.sendEvent(msgEvent)
+
+	if fileEvent != nil {
+		m.sendEvent(fileEvent)
 	}
 
 	logger.Debugf("user %s sent %#v", ghost.Nick, formattedMsg)
 	logger.Tracef("%#v", data) //nolint:govet
 }
 
-func (m *Mattermost) handleFileEvent(ctx context.Context, channelType string, ghost *bridge.UserInfo, data *model.Post, rmsg *model.WebSocketEvent, logger *logrus.Entry) {
+func (m *Mattermost) buildFileEvent(ctx context.Context, channelType string, ghost *bridge.UserInfo, data *model.Post, rmsg *model.WebSocketEvent, logger *logrus.Entry) *bridge.Event {
 	event := &bridge.Event{
 		Type: "file_event",
 	}
@@ -1907,11 +2087,10 @@ func (m *Mattermost) handleFileEvent(ctx context.Context, channelType string, gh
 
 	if len(fileEvent.Files) == 0 {
 		logger.Debugf("handleFileEvent: user %s sent 0 files %#v", ghost.Nick, data.FileIds)
-		return
+		return nil
 	}
 
-	switch channelType {
-	case "D":
+	if channelType == "D" {
 		channelName, _ := rmsg.GetData()["channel_name"].(string)
 		if channelName == "" {
 			channelName = m.GetChannelName(ctx, data.ChannelId)
@@ -1929,15 +2108,13 @@ func (m *Mattermost) handleFileEvent(ctx context.Context, channelType string, gh
 
 		if fileEvent.Sender == nil || fileEvent.Receiver == nil {
 			logger.Errorf("filedm: couldn't resolve sender or receiver: %#v", rmsg)
-			return
+			return nil
 		}
-
-		m.sendEvent(event)
-	default:
-		m.sendEvent(event)
 	}
 
 	logger.Debugf("handleFileEvent: user %s sent %d files %#v", ghost.Nick, len(fileEvent.Files), data.FileIds)
+
+	return event
 }
 
 //nolint:funlen
