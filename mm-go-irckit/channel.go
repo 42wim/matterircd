@@ -163,6 +163,9 @@ func (ch *channel) Message(from *User, text string) {
 
 // Quit will remove the user from the channel and emit a PART message.
 func (ch *channel) Part(u *User, text string) {
+	ch.joinMu.Lock()
+	defer ch.joinMu.Unlock()
+
 	msg := &irc.Message{
 		Prefix:   u.Prefix(),
 		Command:  irc.PART,
@@ -306,6 +309,9 @@ func (ch *channel) Topic(from Prefixer, text string) {
 }
 
 func (ch *channel) setTopic(from Prefixer, text string) error {
+	ch.joinMu.Lock()
+	defer ch.joinMu.Unlock()
+
 	ch.mu.Lock()
 
 	// this probably an echo
