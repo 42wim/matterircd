@@ -344,3 +344,61 @@ func TestDispatchWsMessagesOrdersSameChannelPostsWithoutStarvingOtherChannels(t 
 
 	assert.Equal(t, []string{"p1", "p2"}, testMessageIDs([]*bridge.Event{ev1, ev2}))
 }
+
+func TestChannelOrdererSaturatedQueueWakesPromotedHead(t *testing.T) {
+	var o channelOrderer
+
+	ctx := context.Background()
+	done := make(chan struct{})
+
+	var emitted []string
+
+	emit := func(ev *bridge.Event) {
+		emitted = append(emitted, ev.Type)
+	}
+
+	head := o.acquire("chSat", done, emit)
+	second := o.acquire("chSat", done, emit)
+
+	// Saturate the queue with maxPendingChannelTurns ready successors behind second.
+	for i := range maxPendingChannelTurns {
+		succ := o.acquire("chSat", done, emit)
+		succ.commit(ctx, &bridge.Event{Type: fmt.Sprintf("s%d", i)})
+	}
+
+	secondDone := make(chan struct{})
+
+	go func() {
+		defer close(secondDone)
+
+		second.commit(ctx, &bridge.Event{Type: "second"})
+	}()
+
+	// Wait until second is parked on spaceCh.
+	assert.Eventually(t, func() bool {
+		o.mu.Lock()
+		defer o.mu.Unlock()
+
+		q := o.channels["chSat"]
+
+		return q != nil && q.spaceCh != nil
+	}, time.Second, time.Millisecond)
+
+	// Canceling the empty head promotes second and must wake it from spaceCh.
+	head.cancel()
+
+	select {
+	case <-secondDone:
+	case <-time.After(time.Second):
+		t.Fatal("promoted head remained blocked on spaceCh after empty head canceled")
+	}
+
+	assert.Len(t, emitted, maxPendingChannelTurns+1)
+	assert.Equal(t, "second", emitted[0])
+	assert.Equal(t, "s0", emitted[1])
+	assert.Equal(t, fmt.Sprintf("s%d", maxPendingChannelTurns-1), emitted[maxPendingChannelTurns])
+
+	o.mu.Lock()
+	assert.Empty(t, o.channels)
+	o.mu.Unlock()
+}

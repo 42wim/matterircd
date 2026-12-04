@@ -275,11 +275,11 @@ func (o *channelOrderer) drainLocked(q *channelQueue, channelID string) {
 
 		if len(evs) > 0 {
 			q.readyCount--
+		}
 
-			if q.spaceCh != nil {
-				close(q.spaceCh)
-				q.spaceCh = nil
-			}
+		if q.spaceCh != nil {
+			close(q.spaceCh)
+			q.spaceCh = nil
 		}
 
 		if len(evs) == 0 || head.emit == nil {
