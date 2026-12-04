@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -450,5 +451,134 @@ func TestChannelOrdererPostEnqueueCancelDiscardsAndInterrupts(t *testing.T) {
 	case <-sendDone:
 	case <-time.After(time.Second):
 		t.Fatal("sendEventContext remained blocked after ctx cancel")
+	}
+}
+
+func startTestWsWorkerPool(m *Mattermost, ctx context.Context, quitChan chan struct{}) *sync.WaitGroup {
+	workChan := make(chan wsWorkItem)
+
+	var wg sync.WaitGroup
+
+	wg.Go(func() {
+		m.dispatchWsMessages(ctx, quitChan, workChan)
+	})
+
+	for range 10 {
+		wg.Go(func() {
+			m.handleWsMessage(ctx, quitChan, workChan, logger)
+		})
+	}
+
+	return &wg
+}
+
+func collectChannelEvents(t *testing.T, ch <-chan *bridge.Event, total int) map[string][]string {
+	t.Helper()
+
+	got := make(map[string][]string)
+
+	for count := 0; count < total; {
+		select {
+		case ev := <-ch:
+			if msg, ok := ev.Data.(*bridge.ChannelMessageEvent); ok {
+				got[msg.ChannelID] = append(got[msg.ChannelID], msg.MessageID)
+				count++
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("timed out waiting for events: got %d/%d", count, total)
+		}
+	}
+
+	return got
+}
+
+func TestWsWorkerPoolConcurrentOrderingAndSaturation(t *testing.T) {
+	const (
+		chACount = maxPendingChannelTurns + 44
+		chBCount = 50
+	)
+
+	m := newTestMattermost(t)
+	m.eventChan = make(chan *bridge.Event, chACount+chBCount)
+	m.done = make(chan struct{})
+	m.mc.MessageChan = make(chan *matterclient.Message, chACount+chBCount+64)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	quitChan := make(chan struct{})
+	wg := startTestWsWorkerPool(m, ctx, quitChan)
+
+	wantA := make([]string, 0, chACount)
+	wantB := make([]string, 0, chBCount)
+
+	for i := range chACount {
+		id := fmt.Sprintf("a-%03d", i)
+		wantA = append(wantA, id)
+
+		m.mc.MessageChan <- newTestWsPostMessage(t, id, "#chanA", id)
+
+		if i%10 == 0 {
+			bad := model.NewWebSocketEvent(model.WebsocketEventPosted, "", "#chanA", "", nil, "")
+			bad.Add("post", "{bad")
+
+			m.mc.MessageChan <- &matterclient.Message{Raw: bad}
+		}
+
+		if i < chBCount {
+			bID := fmt.Sprintf("b-%03d", i)
+			wantB = append(wantB, bID)
+
+			m.mc.MessageChan <- newTestWsPostMessage(t, bID, "#chanB", bID)
+		}
+	}
+
+	got := collectChannelEvents(t, m.eventChan, chACount+chBCount)
+
+	cancel()
+	close(quitChan)
+	close(m.done)
+	wg.Wait()
+
+	assert.Equal(t, wantA, got["#chanA"])
+	assert.Equal(t, wantB, got["#chanB"])
+
+	m.channelOrder.mu.Lock()
+	assert.Empty(t, m.channelOrder.channels)
+	m.channelOrder.mu.Unlock()
+}
+
+func TestWsWorkerPoolCancelUnderBackpressure(t *testing.T) {
+	m := newTestMattermost(t)
+	// Unbuffered eventChan with no reader forces full downstream backpressure.
+	m.eventChan = make(chan *bridge.Event)
+	m.done = make(chan struct{})
+	m.mc.MessageChan = make(chan *matterclient.Message, maxPendingChannelTurns+32)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	quitChan := make(chan struct{})
+	wg := startTestWsWorkerPool(m, ctx, quitChan)
+
+	for i := range maxPendingChannelTurns + 20 {
+		id := fmt.Sprintf("bp-%03d", i)
+		m.mc.MessageChan <- newTestWsPostMessage(t, id, "#chanBP", id)
+	}
+
+	// Give workers a brief moment to saturate the queue and block on eventChan / spaceCh.
+	time.Sleep(25 * time.Millisecond)
+
+	cancel()
+	close(quitChan)
+	close(m.done)
+
+	stopped := make(chan struct{})
+
+	go func() {
+		wg.Wait()
+		close(stopped)
+	}()
+
+	select {
+	case <-stopped:
+	case <-time.After(2 * time.Second):
+		t.Fatal("10-worker pool did not exit cleanly on cancel under backpressure")
 	}
 }
