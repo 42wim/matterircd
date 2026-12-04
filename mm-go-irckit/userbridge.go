@@ -3142,24 +3142,7 @@ func (u *User) msgSpoofUserTime(sender *User, rcvuser, text, timeTag string, max
 		msg.Command = timeTag + " :" + prefix.String() + " " + irc.PRIVMSG
 	}
 
-	for {
-		line, rest, found := strings.Cut(text, "\n")
-		line = strings.TrimSuffix(line, "\r")
-		msg.Trailing = line
-
-		err := u.Encode(&msg)
-		if err != nil {
-			return err
-		}
-
-		if !found {
-			break
-		}
-
-		text = rest
-	}
-
-	return nil
+	return u.encodeLines(msg, text, false)
 }
 
 func (u *User) syncChannel(id string, name string) error {
