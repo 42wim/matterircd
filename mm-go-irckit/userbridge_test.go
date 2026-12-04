@@ -1545,3 +1545,74 @@ func TestAtomicMultiLineWritesDoNotInterleave(t *testing.T) {
 		}
 	}
 }
+
+type cmdCaptureConn struct {
+	cmds []string
+}
+
+func (c *cmdCaptureConn) Close() error                       { return nil }
+func (c *cmdCaptureConn) Decode() (*irc.Message, error)      { return nil, io.EOF }
+func (c *cmdCaptureConn) ResolveHost() string                { return "localhost" }
+func (c *cmdCaptureConn) SetWriteDeadline(_ time.Time) error { return nil }
+func (c *cmdCaptureConn) Encode(msg *irc.Message) error {
+	c.cmds = append(c.cmds, msg.Command)
+
+	return nil
+}
+
+func TestChannelJoinPartTopicSerializedByJoinMu(t *testing.T) {
+	br := &replayTestBridge{protocol: serviceMattermost}
+	u, _ := newTestUserBridge(t, "", br)
+
+	capture := &cmdCaptureConn{}
+	u.Conn = capture
+
+	ch := u.Srv.Channel("#joinmu")
+
+	var wg sync.WaitGroup
+
+	wg.Go(func() {
+		for range 50 {
+			_ = ch.Join(u)
+		}
+	})
+
+	wg.Go(func() {
+		for range 50 {
+			ch.Part(u, "")
+		}
+	})
+
+	wg.Go(func() {
+		for i := range 50 {
+			if i%2 == 0 {
+				ch.Topic(u, "topic-a")
+			} else {
+				ch.Topic(u, "topic-b")
+			}
+		}
+	})
+
+	wg.Wait()
+
+	// Membership in ch.usersIdx and u.channels must remain strictly consistent.
+	u.RLock()
+	_, inUserMap := u.channels[ch]
+	u.RUnlock()
+
+	assert.Equal(t, ch.HasUser(u), inUserMap)
+
+	// On the wire, JOIN must always be followed by RPL_ENDOFNAMES before PART or TOPIC.
+	inJoinSequence := false
+
+	for _, cmd := range capture.cmds {
+		switch cmd {
+		case irc.JOIN:
+			inJoinSequence = true
+		case irc.RPL_ENDOFNAMES:
+			inJoinSequence = false
+		case irc.PART, irc.TOPIC:
+			assert.False(t, inJoinSequence, "received %s mid-JOIN before RPL_ENDOFNAMES", cmd)
+		}
+	}
+}
