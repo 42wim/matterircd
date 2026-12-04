@@ -29,6 +29,8 @@ const (
 	testBridgeTeam     = "testteam"
 	testBridgeTeamName = "testteamname"
 	testPendingChan    = "ch1"
+	testResolveHost    = "localhost"
+	testEventPosted    = "posted"
 )
 
 type nopNetConn struct{}
@@ -1483,7 +1485,7 @@ type lineCaptureConn struct {
 
 func (c *lineCaptureConn) Close() error                       { return nil }
 func (c *lineCaptureConn) Decode() (*irc.Message, error)      { return nil, io.EOF }
-func (c *lineCaptureConn) ResolveHost() string                { return "localhost" }
+func (c *lineCaptureConn) ResolveHost() string                { return testResolveHost }
 func (c *lineCaptureConn) SetWriteDeadline(_ time.Time) error { return nil }
 func (c *lineCaptureConn) Encode(msg *irc.Message) error {
 	if msg.Command == irc.PRIVMSG {
@@ -1552,7 +1554,7 @@ type cmdCaptureConn struct {
 
 func (c *cmdCaptureConn) Close() error                       { return nil }
 func (c *cmdCaptureConn) Decode() (*irc.Message, error)      { return nil, io.EOF }
-func (c *cmdCaptureConn) ResolveHost() string                { return "localhost" }
+func (c *cmdCaptureConn) ResolveHost() string                { return testResolveHost }
 func (c *cmdCaptureConn) SetWriteDeadline(_ time.Time) error { return nil }
 func (c *cmdCaptureConn) Encode(msg *irc.Message) error {
 	c.cmds = append(c.cmds, msg.Command)
@@ -1615,4 +1617,209 @@ func TestChannelJoinPartTopicSerializedByJoinMu(t *testing.T) {
 			assert.False(t, inJoinSequence, "received %s mid-JOIN before RPL_ENDOFNAMES", cmd)
 		}
 	}
+}
+
+type syncLineCaptureConn struct {
+	mu    sync.Mutex
+	lines []string
+}
+
+func (c *syncLineCaptureConn) Close() error                       { return nil }
+func (c *syncLineCaptureConn) Decode() (*irc.Message, error)      { return nil, io.EOF }
+func (c *syncLineCaptureConn) ResolveHost() string                { return testResolveHost }
+func (c *syncLineCaptureConn) SetWriteDeadline(_ time.Time) error { return nil }
+func (c *syncLineCaptureConn) Encode(msg *irc.Message) error {
+	if msg.Command == irc.PRIVMSG {
+		c.mu.Lock()
+		c.lines = append(c.lines, msg.Trailing)
+		c.mu.Unlock()
+	}
+
+	return nil
+}
+
+func (c *syncLineCaptureConn) snapshot() []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	out := make([]string, len(c.lines))
+	copy(out, c.lines)
+
+	return out
+}
+
+func startTestReplayEventLoop(t *testing.T, u *User) chan *bridge.Event {
+	t.Helper()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	evCh := make(chan *bridge.Event, 16)
+	done := make(chan struct{})
+
+	go func() {
+		defer close(done)
+
+		u.handleEventChan(ctx, evCh)
+	}()
+
+	t.Cleanup(func() {
+		cancel()
+		<-done
+	})
+
+	return evCh
+}
+
+func waitReplayHeldCount(t *testing.T, u *User, chID string, want int) {
+	t.Helper()
+
+	assert.Eventually(t, func() bool {
+		u.pendingReplayMu.Lock()
+		defer u.pendingReplayMu.Unlock()
+
+		return u.replayGates[chID] != nil && len(u.replayGates[chID].held) == want
+	}, time.Second, 5*time.Millisecond)
+}
+
+func TestReplayGateHoldsDedupsAndDrainsInOrder(t *testing.T) {
+	const (
+		chID       = "ch-gate"
+		replayedP1 = "replayed-1"
+	)
+
+	sender := &bridge.UserInfo{Nick: "sender1", User: "u1"}
+	mkMsg := func(id, text, evType string, ts int64, files ...*bridge.File) *bridge.Event {
+		return &bridge.Event{Data: &bridge.ChannelMessageEvent{Text: text, ChannelID: chID, MessageID: id, Event: evType, CreateAt: ts, Sender: sender, Files: files}}
+	}
+	br := &replayTestBridge{
+		protocol: serviceMattermost,
+		getReplayEvents: func(_ context.Context, _ string, _ int64) []*bridge.Event {
+			return []*bridge.Event{
+				mkMsg("p0", "replayed-0", "", 1000),
+				mkMsg("p1", replayedP1, "", 2000, &bridge.File{Name: "doc.txt", Size: 10}),
+			}
+		},
+	}
+
+	u, _ := newTestUserBridge(t, "", br)
+	capture := &syncLineCaptureConn{}
+	u.Conn = capture
+	_ = u.Srv.Channel(chID).Join(u)
+	evCh := startTestReplayEventLoop(t, u)
+
+	chInfo := &bridge.ChannelInfo{ID: chID, Name: chID}
+	u.markPendingReplay([]*bridge.ChannelInfo{chInfo})
+
+	// Send overlapping live events while replay is pending: dup post, dup file, edit of p1, and new p2.
+	for _, ev := range []*bridge.Event{
+		mkMsg("p1", replayedP1, testEventPosted, 2000),
+		{Data: &bridge.FileEvent{ChannelID: chID, MessageID: "p1", Sender: sender, Files: []*bridge.File{{Name: "doc.txt", Size: 10}}}},
+		mkMsg("p1", "edited-1", "post_edited", 2000),
+		mkMsg("p2", "live-2", testEventPosted, 3000),
+	} {
+		evCh <- ev
+	}
+
+	waitReplayHeldCount(t, u, chID, 4)
+	assert.Empty(t, capture.snapshot())
+
+	_, ok := u.replaySyncHistory(chInfo, 500, "stored", false)
+	assert.True(t, ok)
+	u.clearPendingReplay(chID)
+
+	assert.Eventually(t, func() bool { return len(capture.snapshot()) == 5 }, time.Second, 5*time.Millisecond)
+
+	// Send a late duplicate of p1 (as if still buffered in eventChan) plus a brand-new p3.
+	evCh <- mkMsg("p1", replayedP1, testEventPosted, 2000)
+
+	evCh <- mkMsg("p3", "live-3", testEventPosted, 4000)
+
+	assert.Eventually(t, func() bool { return len(capture.snapshot()) == 6 }, time.Second, 5*time.Millisecond)
+
+	got := capture.snapshot()
+	assert.Contains(t, got[0], "replayed-0")
+	assert.Contains(t, got[1], replayedP1)
+	assert.Contains(t, got[2], "doc.txt")
+	assert.Equal(t, []string{"edited-1", "live-2", "live-3"}, got[3:])
+}
+
+func TestReplayGateDrainsHeldEventsOnReplayFailure(t *testing.T) {
+	const chID = "ch-gate-fail"
+
+	sender := &bridge.UserInfo{Nick: "sender2", User: "u2"}
+	br := &replayTestBridge{
+		protocol: serviceMattermost,
+		getReplayEvents: func(_ context.Context, _ string, _ int64) []*bridge.Event {
+			return nil
+		},
+	}
+
+	u, _ := newTestUserBridge(t, "", br)
+	capture := &syncLineCaptureConn{}
+	u.Conn = capture
+	_ = u.Srv.Channel(chID).Join(u)
+	evCh := startTestReplayEventLoop(t, u)
+
+	chInfo := &bridge.ChannelInfo{ID: chID, Name: chID}
+	u.markPendingReplay([]*bridge.ChannelInfo{chInfo})
+
+	evCh <- &bridge.Event{Data: &bridge.ChannelMessageEvent{Text: "live-during-fail", ChannelID: chID, MessageID: "pLive", Event: testEventPosted, CreateAt: 1000, Sender: sender}}
+
+	waitReplayHeldCount(t, u, chID, 1)
+
+	_, ok := u.replaySyncHistory(chInfo, 500, "stored", false)
+	assert.False(t, ok)
+
+	u.clearPendingReplay(chID)
+
+	assert.Eventually(t, func() bool { return len(capture.snapshot()) == 1 }, time.Second, 5*time.Millisecond)
+	assert.Equal(t, []string{"live-during-fail"}, capture.snapshot())
+
+	u.pendingReplayMu.Lock()
+	assert.Empty(t, u.replayGates)
+	u.pendingReplayMu.Unlock()
+}
+
+func TestReplayGateCapsHoldQueueAndPrunesExpiredDedup(t *testing.T) {
+	prevTTL := replayDedupTTL
+	replayDedupTTL = 15 * time.Millisecond
+
+	t.Cleanup(func() {
+		replayDedupTTL = prevTTL
+	})
+
+	br := &replayTestBridge{protocol: serviceMattermost}
+	u, _ := newTestUserBridge(t, "", br)
+
+	const chID = "ch-cap"
+
+	u.markPendingReplay([]*bridge.ChannelInfo{{ID: chID, Name: chID}})
+
+	for i := range maxReplayHoldPerChannel + 10 {
+		ev := &bridge.Event{Data: &bridge.ChannelMessageEvent{ChannelID: chID, MessageID: string(rune('a' + (i % 26))), CreateAt: int64(i)}}
+		_, _, held := u.checkReplayGate(chID, ev)
+		assert.True(t, held)
+	}
+
+	u.recordReplayedID(chID, "p-exp", false)
+
+	u.pendingReplayMu.Lock()
+	assert.Len(t, u.replayGates[chID].held, maxReplayHoldPerChannel)
+	oldest, ok := u.replayGates[chID].held[0].Data.(*bridge.ChannelMessageEvent)
+	assert.True(t, ok)
+	assert.Equal(t, int64(10), oldest.CreateAt)
+	u.pendingReplayMu.Unlock()
+
+	u.clearPendingReplay(chID)
+
+	// Drain held events, leaving only the TTL-bounded dedup entry.
+	held, _, ok := u.popReadyReplayQueue()
+	assert.True(t, ok)
+	assert.Len(t, held, maxReplayHoldPerChannel)
+
+	time.Sleep(25 * time.Millisecond)
+	u.pruneExpiredReplayDedup()
+
+	u.pendingReplayMu.Lock()
+	assert.Empty(t, u.replayGates)
+	u.pendingReplayMu.Unlock()
 }
