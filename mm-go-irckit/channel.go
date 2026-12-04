@@ -156,20 +156,8 @@ func (ch *channel) Message(from *User, text string) {
 
 	users := ch.realUsers()
 
-	for {
-		line, rest, found := strings.Cut(text, "\n")
-		line = strings.TrimSuffix(line, "\r")
-		msg.Trailing = line
-
-		for _, to := range users {
-			to.Encode(&msg) //nolint:errcheck
-		}
-
-		if !found {
-			break
-		}
-
-		text = rest
+	for _, to := range users {
+		_ = to.encodeLines(msg, text, false)
 	}
 }
 
@@ -752,44 +740,13 @@ func (ch *channel) spoofWithPrefixTime(prefix *irc.Prefix, text string, cmd stri
 		}
 	}
 
-	for {
-		line, rest, found := strings.Cut(text, "\n")
-
-		line = strings.TrimSuffix(line, "\r")
-		if isAction {
-			// Encode only trims whitespace after the closing delimiter, so trim it here.
-			line = "\x01ACTION " + strings.TrimRight(line, " \t") + "\x01"
-		}
-
-		msg.Trailing = line
-		if timeMsg != nil {
-			timeMsg.Trailing = line
-		}
-
-		err := encodeChannelMessage(users, &msg, timeMsg)
-		if err != nil {
-			return err
-		}
-
-		if !found {
-			break
-		}
-
-		text = rest
-	}
-
-	return nil
-}
-
-func encodeChannelMessage(users []*User, msg, timeMsg *irc.Message) error {
 	for _, to := range users {
-		var err error
+		base := msg
 		if timeMsg != nil && to.HasCapability("server-time") {
-			err = to.Encode(timeMsg)
-		} else {
-			err = to.Encode(msg)
+			base = *timeMsg
 		}
 
+		err := to.encodeLines(base, text, isAction)
 		if err != nil {
 			return err
 		}

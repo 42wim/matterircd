@@ -1476,3 +1476,72 @@ func TestQuitFlushesLastViewedBeforeClearingBridge(t *testing.T) {
 	assert.True(t, ok)
 	assert.Equal(t, ts, got)
 }
+
+type lineCaptureConn struct {
+	lines []string
+}
+
+func (c *lineCaptureConn) Close() error                       { return nil }
+func (c *lineCaptureConn) Decode() (*irc.Message, error)      { return nil, io.EOF }
+func (c *lineCaptureConn) ResolveHost() string                { return "localhost" }
+func (c *lineCaptureConn) SetWriteDeadline(_ time.Time) error { return nil }
+func (c *lineCaptureConn) Encode(msg *irc.Message) error {
+	if msg.Command == irc.PRIVMSG {
+		c.lines = append(c.lines, msg.Trailing)
+	}
+
+	return nil
+}
+
+func TestAtomicMultiLineWritesDoNotInterleave(t *testing.T) {
+	br := &replayTestBridge{protocol: serviceMattermost}
+	u, _ := newTestUserBridge(t, "", br)
+
+	// No mutex inside lineCaptureConn: -race verifies User.writeMu serializes Conn.Encode.
+	capture := &lineCaptureConn{}
+	u.Conn = capture
+
+	ch := u.Srv.Channel("&messages")
+	_ = ch.Join(u)
+
+	sender := &User{UserInfo: &bridge.UserInfo{Nick: "writer", Host: "mattermost"}}
+	payloads := []string{
+		"A0\nA1\nA2\nA3\nA4",
+		"B0\nB1\nB2\nB3\nB4",
+		"C0\nC1\nC2\nC3\nC4",
+		"D0\nD1\nD2\nD3\nD4",
+	}
+
+	const iterations = 50
+
+	var wg sync.WaitGroup
+
+	for idx, body := range payloads {
+		wg.Go(func() {
+			for range iterations {
+				switch idx % 3 {
+				case 0:
+					ch.SpoofMessage("writer", body)
+				case 1:
+					u.MsgSpoofUser(sender, u.Nick, body)
+				default:
+					ch.Message(sender, body)
+				}
+			}
+		})
+	}
+
+	wg.Wait()
+
+	const blockSize = 5
+
+	assert.Len(t, capture.lines, len(payloads)*iterations*blockSize)
+
+	for i := 0; i < len(capture.lines); i += blockSize {
+		tag := capture.lines[i][0]
+		for j := range blockSize {
+			want := string([]byte{tag, byte('0' + j)})
+			assert.Equal(t, want, capture.lines[i+j])
+		}
+	}
+}

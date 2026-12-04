@@ -72,11 +72,14 @@ type User struct {
 	capsMu sync.RWMutex
 	Caps   map[string]bool
 
-	awayNotifyMu       sync.Mutex
-	awayNotifiedAt     int64
-	awayNotifiedGen    uint64
-	awayLookupBusy     atomic.Bool
-	awaySendMu         sync.Mutex
+	awayNotifyMu    sync.Mutex
+	awayNotifiedAt  int64
+	awayNotifiedGen uint64
+	awayLookupBusy  atomic.Bool
+	awaySendMu      sync.Mutex
+	// writeMu is a strict leaf lock serializing IRC wire writes for this user so
+	// multi-line and multi-message batches cannot interleave across goroutines.
+	writeMu            sync.Mutex
 	loginReady         atomic.Bool
 	initialSyncDone    atomic.Bool
 	channelsBackfilled atomic.Bool
@@ -177,52 +180,89 @@ func (u *User) Encode(msgs ...*irc.Message) error {
 		return nil
 	}
 
+	u.writeMu.Lock()
+	defer u.writeMu.Unlock()
+
 	for _, msg := range msgs {
 		if msg == nil {
 			continue
 		}
 
-		msg.Trailing = strings.TrimRight(msg.Trailing, " \t\r\n")
-
-		err := u.SetWriteDeadline(time.Now().Add(writeTimeout))
-		if err != nil {
-			logger.Warnf("failed to set write deadline for %s: %v", u.Nick, err)
-		}
-
-		if isSensitiveServiceMsg(msg) {
-			logger.Debugf("-> %s %s %s", msg.Command, msg.Name, "[credentials redacted]")
-
-			err := u.Conn.Encode(msg)
-			if err != nil {
-				return err
-			}
-
-			continue
-		}
-
-		// msg.String() allocates, skip it when nobody reads the log.
-		if logger.Logger.IsLevelEnabled(logrus.DebugLevel) {
-			switch msg.Command {
-			case irc.PONG, irc.TOPIC:
-				logger.Tracef("-> %q", msg.String())
-			case irc.RPL_ENDOFBANLIST, irc.RPL_NAMREPLY, irc.RPL_WHOREPLY:
-				logger.Tracef("-> %q", msg.String())
-			default:
-				if strings.Contains(strings.ToLower(msg.Command), "+typing=") {
-					logger.Tracef("-> %q", msg.String())
-				} else {
-					logger.Debugf("-> %q", msg.String())
-				}
-			}
-		}
-
-		err = u.Conn.Encode(msg)
+		err := u.encodeLocked(msg)
 		if err != nil {
 			return err
 		}
 	}
 
 	return nil
+}
+
+// encodeLines writes all newline-delimited lines of text using base as the template
+// message under a single writeMu acquisition so concurrent writers cannot interleave
+// lines mid-message.
+func (u *User) encodeLines(base irc.Message, text string, isAction bool) error {
+	if u == nil || u.Ghost || u.Conn == nil {
+		return nil
+	}
+
+	u.writeMu.Lock()
+	defer u.writeMu.Unlock()
+
+	for {
+		line, rest, found := strings.Cut(text, "\n")
+
+		line = strings.TrimSuffix(line, "\r")
+		if isAction {
+			// Encode only trims whitespace after the closing delimiter, so trim it here.
+			line = "\x01ACTION " + strings.TrimRight(line, " \t") + "\x01"
+		}
+
+		base.Trailing = line
+
+		err := u.encodeLocked(&base)
+		if err != nil {
+			return err
+		}
+
+		if !found {
+			return nil
+		}
+
+		text = rest
+	}
+}
+
+func (u *User) encodeLocked(msg *irc.Message) error {
+	msg.Trailing = strings.TrimRight(msg.Trailing, " \t\r\n")
+
+	err := u.SetWriteDeadline(time.Now().Add(writeTimeout))
+	if err != nil {
+		logger.Warnf("failed to set write deadline for %s: %v", u.Nick, err)
+	}
+
+	if isSensitiveServiceMsg(msg) {
+		logger.Debugf("-> %s %s %s", msg.Command, msg.Name, "[credentials redacted]")
+
+		return u.Conn.Encode(msg)
+	}
+
+	// msg.String() allocates, skip it when nobody reads the log.
+	if logger.Logger.IsLevelEnabled(logrus.DebugLevel) {
+		switch msg.Command {
+		case irc.PONG, irc.TOPIC:
+			logger.Tracef("-> %q", msg.String())
+		case irc.RPL_ENDOFBANLIST, irc.RPL_NAMREPLY, irc.RPL_WHOREPLY:
+			logger.Tracef("-> %q", msg.String())
+		default:
+			if strings.Contains(strings.ToLower(msg.Command), "+typing=") {
+				logger.Tracef("-> %q", msg.String())
+			} else {
+				logger.Debugf("-> %q", msg.String())
+			}
+		}
+	}
+
+	return u.Conn.Encode(msg)
 }
 
 var (
