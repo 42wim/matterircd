@@ -311,6 +311,25 @@ func (u *User) isReplayCursorProtected(channelID string) bool {
 	return false
 }
 
+func applyReplayOutcomeLocked(gate *replayGate, replayFailed bool, failedSince int64, postDrain *replayPostDrain) {
+	if replayFailed {
+		gate.replayFailed = true
+		gate.postDrain = nil
+
+		if failedSince > 0 && (gate.failedSince == 0 || failedSince < gate.failedSince) {
+			gate.failedSince = failedSince
+		}
+
+		return
+	}
+
+	if postDrain != nil {
+		// Only a completed replay clears a prior failure latch; skips/cancels keep it.
+		gate.replayFailed = false
+		gate.failedSince = 0
+	}
+}
+
 func (u *User) releaseReplayGateLocked(channelID string, replayFailed bool, failedSince int64, postDrain *replayPostDrain) (bool, bool) {
 	gate := u.replayGates[channelID]
 	if gate == nil {
@@ -326,17 +345,7 @@ func (u *User) releaseReplayGateLocked(channelID string, replayFailed bool, fail
 		gate.spaceCh = nil
 	}
 
-	if replayFailed {
-		gate.replayFailed = true
-		gate.postDrain = nil
-
-		if failedSince > 0 && (gate.failedSince == 0 || failedSince < gate.failedSince) {
-			gate.failedSince = failedSince
-		}
-	} else {
-		gate.replayFailed = false
-		gate.failedSince = 0
-	}
+	applyReplayOutcomeLocked(gate, replayFailed, failedSince, postDrain)
 
 	if !gate.dedup.empty() {
 		gate.dedupUntil = time.Now().Add(replayDedupTTL)
@@ -368,6 +377,10 @@ func (u *User) clearPendingReplay(channelID string) {
 	u.finishPendingReplay(u.currentReplayGen(), channelID, false, 0, nil)
 }
 
+// finishPendingReplay releases a channel's pending replay refcount for gen.
+// It returns true only when this call completed the final active replay for the
+// current session without failure and without held events awaiting drain,
+// meaning the caller may immediately advance read/saved cursors.
 func (u *User) finishPendingReplay(gen uint64, channelID string, replayFailed bool, failedSince int64, postDrain *replayPostDrain) bool {
 	if channelID == "" {
 		return false
@@ -401,7 +414,7 @@ func (u *User) finishPendingReplay(gen uint64, channelID string, replayFailed bo
 		}
 	}
 
-	return deferredPostDrain
+	return !replayFailed && !deferredPostDrain
 }
 
 func (u *User) canDeleteReplayGateLocked(channelID string, gate *replayGate) bool {

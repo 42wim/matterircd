@@ -2929,7 +2929,7 @@ func (u *User) addUserToChannelWorkerWithMode(channels <-chan *bridge.ChannelInf
 				recoverySince:    since,
 			}
 
-			if !u.finishPendingReplay(replayGen, brchannel.ID, false, 0, postDrain) {
+			if u.finishPendingReplay(replayGen, brchannel.ID, false, 0, postDrain) {
 				if shouldAutoView {
 					u.updateLastViewed(brchannel.ID)
 				}

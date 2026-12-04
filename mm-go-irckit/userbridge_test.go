@@ -1851,7 +1851,8 @@ func TestReplayGateGenerationDedupRingAndFileFilter(t *testing.T) {
 	newGen := u.markPendingReplay([]*bridge.ChannelInfo{{ID: chID, Name: chID}})
 	assert.NotEqual(t, oldGen, newGen)
 
-	u.finishPendingReplay(oldGen, chID, false, 0, nil)
+	// A stale generation release must return false (must not signal cursor save).
+	assert.False(t, u.finishPendingReplay(oldGen, chID, false, 0, &replayPostDrain{saveLastViewed: true}))
 	assert.True(t, u.isPendingReplay(chID))
 
 	// Dedup ring retains the newest maxReplayDedupIDs rather than only the oldest.
@@ -1978,6 +1979,11 @@ func TestReplayGateManualReplayRecoveryAndDrainFailure(t *testing.T) {
 	// Sync failure latches replayFailed with failedSince = 1000.
 	gen := u.markPendingReplay([]*bridge.ChannelInfo{{ID: chID, Name: chID}})
 	u.finishPendingReplay(gen, chID, true, seededTS, nil)
+	assert.True(t, u.isReplayCursorProtected(chID))
+
+	// A subsequent skipped/canceled sync (postDrain == nil) must NOT clear replayFailed.
+	genSkip := u.markPendingReplay([]*bridge.ChannelInfo{{ID: chID, Name: chID}})
+	u.finishPendingReplay(genSkip, chID, false, 0, nil)
 	assert.True(t, u.isReplayCursorProtected(chID))
 
 	// A shorter manual REPLAY (since 2000 > 1000) must NOT clear the latch.
