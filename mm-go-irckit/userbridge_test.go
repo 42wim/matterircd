@@ -1828,7 +1828,7 @@ func TestReplayGateBackpressureAndPrunesExpiredDedup(t *testing.T) {
 	oldest, ok := batch.held[0].Data.(*bridge.ChannelMessageEvent)
 	assert.True(t, ok)
 	assert.Equal(t, int64(0), oldest.CreateAt)
-	u.finishHeldDrain(chID, batch.gen, true, false, batch.postDrain)
+	u.finishHeldDrain(chID, batch.gen, true, false, 0, batch.postDrain)
 
 	time.Sleep(25 * time.Millisecond)
 	u.pruneExpiredReplayDedup()
@@ -1922,7 +1922,7 @@ func TestReplayGateHeldDedupSurvivesTTLAndPreservesUnexpiredOnResync(t *testing.
 	batch, ok := u.popReadyReplayQueue()
 	assert.True(t, ok)
 	u.endChannelDispatch()
-	u.finishHeldDrain(chID, batch.gen, true, false, batch.postDrain)
+	u.finishHeldDrain(chID, batch.gen, true, false, 0, batch.postDrain)
 
 	_, keepHeld := batch.heldDedup.filterEvent(batch.held[0])
 	assert.False(t, keepHeld)
@@ -1991,7 +1991,7 @@ func TestReplayGateManualReplayRecoveryAndDrainFailure(t *testing.T) {
 
 	// finishHeldDrain must not delete the gate if another replay is already pending.
 	gen2 := u.markPendingReplay([]*bridge.ChannelInfo{{ID: chID, Name: chID}})
-	u.finishHeldDrain(chID, gen2, true, false, nil)
+	u.finishHeldDrain(chID, gen2, true, false, 0, nil)
 
 	u.pendingReplayMu.Lock()
 	assert.NotNil(t, u.replayGates[chID])
@@ -1999,27 +1999,99 @@ func TestReplayGateManualReplayRecoveryAndDrainFailure(t *testing.T) {
 
 	u.finishPendingReplay(gen2, chID, false, 0, nil)
 
-	// A write error while draining held events must latch replayFailed and skip postDrain.
+	ts, ok := readSavedLastViewed(t, db, u, chID)
+	assert.True(t, ok)
+	assert.Equal(t, seededTS, ts)
+}
+
+func TestReplayGateDrainWriteFailureAndRecoveryBoundary(t *testing.T) {
+	const (
+		chID     = "ch-drain-err"
+		seededTS = int64(1000)
+	)
+
+	br := &replayTestBridge{
+		protocol: serviceMattermost,
+		getReplayEvents: func(_ context.Context, _ string, _ int64) []*bridge.Event {
+			return []*bridge.Event{}
+		},
+	}
+
+	u, db := newTestUserBridge(t, "", br)
+	u.saveLastViewedAt(chID, seededTS)
 	_ = u.Srv.Channel(chID).Join(u)
 	u.Conn = &failingEncodeConn{err: errors.New("broken pipe")}
 
+	peer := &bridge.UserInfo{Nick: "peer", User: "u2"}
 	batch := replayBatch{
 		channelID: chID,
 		gen:       u.currentReplayGen(),
 		held: []*bridge.Event{
-			{Data: &bridge.ChannelMessageEvent{Text: "fail-write", ChannelID: chID, MessageID: "pErr", Event: testEventPosted, CreateAt: 5000, Sender: &bridge.UserInfo{Nick: "bob", User: "u2"}}},
+			{Data: &bridge.ChannelMessageEvent{Text: "fail-write", ChannelID: chID, MessageID: "pErr", Event: testEventPosted, CreateAt: 5000, Sender: peer}},
 		},
-		postDrain: &replayPostDrain{updateLastViewed: true, saveLastViewed: true},
+		postDrain: &replayPostDrain{updateLastViewed: true, saveLastViewed: true, recoverySince: 3000},
 	}
 
-	completed, writeFailed := u.dispatchHeldBatch(context.Background(), batch)
+	completed, drainFailed, failedSince := u.dispatchHeldBatch(context.Background(), batch)
 	assert.False(t, completed)
-	assert.True(t, writeFailed)
+	assert.True(t, drainFailed)
+	assert.Equal(t, int64(3000), failedSince)
 
-	u.finishHeldDrain(chID, batch.gen, completed, writeFailed, batch.postDrain)
+	u.finishHeldDrain(chID, batch.gen, completed, drainFailed, failedSince, batch.postDrain)
+	assert.True(t, u.isReplayCursorProtected(chID))
+
+	// Manual REPLAY after 3000 must not clear protection; <= 3000 clears it.
+	chInfo := &bridge.ChannelInfo{ID: chID, Name: chID}
+	assert.True(t, u.replayHistory(chInfo, 4000, "manual"))
+	assert.True(t, u.isReplayCursorProtected(chID))
+	assert.True(t, u.replayHistory(chInfo, 3000, "manual"))
+	assert.False(t, u.isReplayCursorProtected(chID))
+
+	// File and reaction write failures propagate as dispatchWriteFailed.
+	assert.Equal(t, dispatchWriteFailed, u.dispatchEvent(&bridge.Event{
+		Data: &bridge.FileEvent{ChannelID: chID, MessageID: "pFile", Sender: peer, Files: []*bridge.File{{Name: "a.txt", Size: 1}}},
+	}))
+	assert.Equal(t, dispatchWriteFailed, u.dispatchEvent(&bridge.Event{
+		Data: &bridge.ReactionAddEvent{ChannelID: chID, MessageID: "pReact", Reaction: "+1", Sender: peer},
+	}))
+
+	// Unknown failedSince (0) must remain protected against manual REPLAY.
+	u.finishHeldDrain(chID, u.currentReplayGen(), false, true, 0, nil)
+	assert.True(t, u.replayHistory(chInfo, 1, "manual"))
 	assert.True(t, u.isReplayCursorProtected(chID))
 
 	ts, ok := readSavedLastViewed(t, db, u, chID)
 	assert.True(t, ok)
 	assert.Equal(t, seededTS, ts)
+}
+
+func TestReplayGateSelfJoinHistoryFailureContinuesHeldBatch(t *testing.T) {
+	const chID = "ch-self-join"
+
+	br := &replayTestBridge{
+		protocol: serviceMattermost,
+		getReplayEvents: func(_ context.Context, _ string, _ int64) []*bridge.Event {
+			return nil
+		},
+	}
+
+	u, _ := newTestUserBridge(t, "[mattermost]\nJoinReplayDuration = \"1h\"\n", br)
+	capture := &syncLineCaptureConn{}
+	u.Conn = capture
+
+	batch := replayBatch{
+		channelID: chID,
+		gen:       u.currentReplayGen(),
+		held: []*bridge.Event{
+			{Data: &bridge.ChannelAddEvent{ChannelID: chID, CreateAt: 2000, Added: []*bridge.UserInfo{{User: testBridgeUser, Nick: testBridgeUser, Me: true}}}},
+			{Data: &bridge.ChannelMessageEvent{Text: "after-self-join", ChannelID: chID, MessageID: "pAfter", Event: testEventPosted, CreateAt: 3000, Sender: &bridge.UserInfo{Nick: "peer", User: "u2"}}},
+		},
+		postDrain: &replayPostDrain{updateLastViewed: true, saveLastViewed: true, recoverySince: 1500},
+	}
+
+	completed, drainFailed, failedSince := u.dispatchHeldBatch(context.Background(), batch)
+	assert.True(t, completed)
+	assert.True(t, drainFailed)
+	assert.Equal(t, int64(1500), failedSince)
+	assert.Equal(t, []string{"after-self-join"}, capture.snapshot())
 }

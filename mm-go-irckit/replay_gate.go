@@ -163,6 +163,7 @@ func (d *replayDedupState) filterFileEvent(event *bridge.Event, fe *bridge.FileE
 type replayPostDrain struct {
 	updateLastViewed bool
 	saveLastViewed   bool
+	recoverySince    int64
 }
 
 type replayGate struct {
@@ -411,27 +412,35 @@ func (u *User) canDeleteReplayGateLocked(channelID string, gate *replayGate) boo
 	return gate.dedup.empty() || (!gate.dedupUntil.IsZero() && time.Now().After(gate.dedupUntil))
 }
 
-func (u *User) finishHeldDrain(channelID string, gen uint64, completed, writeFailed bool, postDrain *replayPostDrain) {
+func (u *User) finishHeldDrain(channelID string, gen uint64, completed, drainFailed bool, failedSince int64, postDrain *replayPostDrain) {
 	u.pendingReplayMu.Lock()
 
-	if gen == u.replayGen {
-		gate := u.replayGates[channelID]
-		if writeFailed {
-			gate = u.ensureReplayGateLocked(channelID)
-			gate.replayFailed = true
-		}
+	if gen != u.replayGen {
+		u.pendingReplayMu.Unlock()
 
-		if gate != nil {
-			gate.drainingHeld = false
-			if u.canDeleteReplayGateLocked(channelID, gate) {
-				delete(u.replayGates, channelID)
-			}
+		return
+	}
+
+	gate := u.replayGates[channelID]
+	if drainFailed {
+		gate = u.ensureReplayGateLocked(channelID)
+		gate.replayFailed = true
+
+		if failedSince > 0 && (gate.failedSince == 0 || failedSince < gate.failedSince) {
+			gate.failedSince = failedSince
+		}
+	}
+
+	if gate != nil {
+		gate.drainingHeld = false
+		if u.canDeleteReplayGateLocked(channelID, gate) {
+			delete(u.replayGates, channelID)
 		}
 	}
 
 	u.pendingReplayMu.Unlock()
 
-	if !completed || writeFailed || postDrain == nil {
+	if !completed || drainFailed || postDrain == nil {
 		return
 	}
 
@@ -457,7 +466,9 @@ func (u *User) clearReplayFailureIfCovered(channelID string, replayedSince int64
 		return
 	}
 
-	if gate.failedSince > 0 && replayedSince > gate.failedSince {
+	// Keep protection if the recovery boundary is unknown or the manual replay
+	// started after the failed boundary.
+	if gate.failedSince <= 0 || replayedSince > gate.failedSince {
 		return
 	}
 
