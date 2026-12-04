@@ -2165,3 +2165,49 @@ func TestReplayGateSelfJoinHistoryFailureContinuesHeldBatch(t *testing.T) {
 	assert.Positive(t, failedSince)
 	assert.Less(t, failedSince, joinCreateAt-int64(30*time.Minute/time.Millisecond))
 }
+
+func TestReplayGateSyncRecoveryCoverageAndTriggerWriteFailure(t *testing.T) {
+	const (
+		chID     = "ch-sync-cover"
+		seededTS = int64(500)
+	)
+
+	br := &replayTestBridge{protocol: serviceMattermost}
+	u, db := newTestUserBridge(t, "", br)
+	u.saveLastViewedAt(chID, seededTS)
+	_ = u.Srv.Channel(chID).Join(u)
+
+	chInfo := &bridge.ChannelInfo{ID: chID, Name: chID}
+
+	// Failure at 1000 must not be cleared by a later sync starting at 2000.
+	gen := u.markPendingReplay([]*bridge.ChannelInfo{chInfo})
+	assert.False(t, u.finishPendingReplay(gen, chID, true, 1000, nil))
+	assert.True(t, u.isReplayCursorProtected(chID))
+
+	gen = u.markPendingReplay([]*bridge.ChannelInfo{chInfo})
+	assert.False(t, u.finishPendingReplay(gen, chID, false, 0, &replayPostDrain{saveLastViewed: true, recoverySince: 2000}))
+	assert.True(t, u.isReplayCursorProtected(chID))
+
+	// A sync starting at <= 1000 covers the failed interval and clears protection.
+	gen = u.markPendingReplay([]*bridge.ChannelInfo{chInfo})
+	assert.True(t, u.finishPendingReplay(gen, chID, false, 0, &replayPostDrain{saveLastViewed: true, recoverySince: 1000}))
+	assert.False(t, u.isReplayCursorProtected(chID))
+
+	// Triggering live event write failure after held batch must block cursor save.
+	u.Conn = &failingEncodeConn{err: errors.New("broken pipe")}
+	gen = u.markPendingReplay([]*bridge.ChannelInfo{chInfo})
+	peer := &bridge.UserInfo{Nick: "peer3", User: "u3"}
+	u.handleLiveEvent(context.Background(), &bridge.Event{
+		Data: &bridge.ChannelMessageEvent{Text: "held-msg", ChannelID: chID, MessageID: "pHeld", Event: testEventPosted, CreateAt: 3000, Sender: peer},
+	})
+	assert.False(t, u.finishPendingReplay(gen, chID, false, 0, &replayPostDrain{saveLastViewed: true, recoverySince: 2500}))
+
+	u.handleLiveEvent(context.Background(), &bridge.Event{
+		Data: &bridge.ChannelMessageEvent{Text: "trigger-msg", ChannelID: chID, MessageID: "pTrig", Event: testEventPosted, CreateAt: 4000, Sender: peer},
+	})
+	assert.True(t, u.isReplayCursorProtected(chID))
+
+	ts, ok := readSavedLastViewed(t, db, u, chID)
+	assert.True(t, ok)
+	assert.Equal(t, seededTS, ts)
+}

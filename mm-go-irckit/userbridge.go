@@ -291,35 +291,62 @@ const (
 	dispatchWriteFailed
 )
 
+func mergeDispatchOutcome(
+	postDrain *replayPostDrain,
+	event *bridge.Event,
+	status dispatchStatus,
+	dispatchFailedSince int64,
+	completed, drainFailed bool,
+	failedSince int64,
+) (bool, bool, int64) {
+	recoverySince := int64(0)
+	if postDrain != nil {
+		recoverySince = postDrain.recoverySince
+	}
+
+	switch status {
+	case dispatchWriteFailed:
+		failedSince = minPositiveSince(failedSince, minPositiveSince(recoverySince, eventFailureSince(event)))
+		return false, true, failedSince
+	case dispatchHistoryFailed:
+		eventSince := minPositiveSince(dispatchFailedSince, eventFailureSince(event))
+		failedSince = minPositiveSince(failedSince, minPositiveSince(recoverySince, eventSince))
+
+		return completed, true, failedSince
+	case dispatchOK:
+		return completed, drainFailed, failedSince
+	default:
+		return completed, drainFailed, failedSince
+	}
+}
+
 func (u *User) handleLiveEvent(ctx context.Context, event *bridge.Event) {
-	if channelID := replayGateChannelID(event); channelID != "" {
-		batch, isHeld := u.checkReplayGate(ctx, channelID, event)
-		if isHeld {
-			return
-		}
-
-		defer u.endChannelDispatch()
-
-		completed, drainFailed, failedSince := u.dispatchHeldBatch(ctx, batch)
-		if len(batch.held) > 0 {
-			u.finishHeldDrain(batch.channelID, batch.gen, completed, drainFailed, failedSince, batch.postDrain)
-		}
-
-		if !completed || (ctx != nil && ctx.Err() != nil) {
-			return
-		}
-
-		filtered, ok := batch.liveDedup.filterEvent(event)
-		if !ok {
-			return
-		}
-
-		_, _ = u.dispatchEvent(filtered)
-
+	channelID := replayGateChannelID(event)
+	if channelID == "" {
+		_, _ = u.dispatchEvent(event)
 		return
 	}
 
-	_, _ = u.dispatchEvent(event)
+	batch, isHeld := u.checkReplayGate(ctx, channelID, event)
+	if isHeld {
+		return
+	}
+
+	defer u.endChannelDispatch()
+
+	completed, drainFailed, failedSince := u.dispatchHeldBatch(ctx, batch)
+	if completed && (ctx == nil || ctx.Err() == nil) {
+		if filtered, ok := batch.liveDedup.filterEvent(event); ok {
+			status, dispatchFailedSince := u.dispatchEvent(filtered)
+			completed, drainFailed, failedSince = mergeDispatchOutcome(
+				batch.postDrain, filtered, status, dispatchFailedSince, completed, drainFailed, failedSince,
+			)
+		}
+	}
+
+	if len(batch.held) > 0 {
+		u.finishHeldDrain(batch.channelID, batch.gen, completed, drainFailed, failedSince, batch.postDrain)
+	}
 }
 
 func minPositiveSince(a, b int64) int64 {

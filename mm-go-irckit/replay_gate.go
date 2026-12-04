@@ -323,10 +323,13 @@ func applyReplayOutcomeLocked(gate *replayGate, replayFailed bool, failedSince i
 		return
 	}
 
-	if postDrain != nil {
-		// Only a completed replay clears a prior failure latch; skips/cancels keep it.
-		gate.replayFailed = false
-		gate.failedSince = 0
+	if postDrain != nil && gate.replayFailed {
+		// Only a completed replay whose recoverySince covers the failed lower bound
+		// clears a prior failure latch; unknown failedSince (<= 0) stays protected.
+		if gate.failedSince > 0 && postDrain.recoverySince > 0 && postDrain.recoverySince <= gate.failedSince {
+			gate.replayFailed = false
+			gate.failedSince = 0
+		}
 	}
 }
 
@@ -334,7 +337,7 @@ func (u *User) releaseReplayGateLocked(channelID string, replayFailed bool, fail
 	gate := u.replayGates[channelID]
 	if gate == nil {
 		if !replayFailed {
-			return false, false
+			return false, postDrain != nil
 		}
 
 		gate = u.ensureReplayGateLocked(channelID)
@@ -353,7 +356,7 @@ func (u *User) releaseReplayGateLocked(channelID string, replayFailed bool, fail
 
 	if len(gate.held) > 0 {
 		gate.drainingHeld = true
-		if !replayFailed && postDrain != nil {
+		if !replayFailed && !gate.replayFailed && postDrain != nil {
 			gate.postDrain = postDrain
 		}
 
@@ -363,14 +366,16 @@ func (u *User) releaseReplayGateLocked(channelID string, replayFailed bool, fail
 
 		u.replayReady[channelID] = struct{}{}
 
-		return true, true
+		return true, false
 	}
+
+	saveNow := !replayFailed && !gate.replayFailed && postDrain != nil
 
 	if gate.dedup.empty() && !gate.replayFailed {
 		delete(u.replayGates, channelID)
 	}
 
-	return false, false
+	return false, saveNow
 }
 
 func (u *User) clearPendingReplay(channelID string) {
@@ -408,7 +413,7 @@ func (u *User) finishPendingReplay(gen uint64, channelID string, replayFailed bo
 
 	delete(u.pendingReplay, channelID)
 	delete(u.savedSinceSnap, channelID)
-	wake, deferredPostDrain := u.releaseReplayGateLocked(channelID, replayFailed, failedSince, postDrain)
+	wake, saveNow := u.releaseReplayGateLocked(channelID, replayFailed, failedSince, postDrain)
 
 	u.pendingReplayMu.Unlock()
 
@@ -419,7 +424,7 @@ func (u *User) finishPendingReplay(gen uint64, channelID string, replayFailed bo
 		}
 	}
 
-	return !replayFailed && !deferredPostDrain && postDrain != nil
+	return saveNow
 }
 
 func (u *User) canDeleteReplayGateLocked(channelID string, gate *replayGate) bool {
