@@ -671,16 +671,20 @@ func (s *Signal) IsDMChannelName(channelName string) bool {
 	return s.sc != nil && s.sc.GetGroup(channelName) == nil
 }
 
-func (s *Signal) GetTeamName(_ context.Context, _ string) string                     { return "" }
-func (s *Signal) GetPostsSince(_ context.Context, _ string, _ int64) []*bridge.Event { return nil }
-func (s *Signal) GetPosts(_ context.Context, _ string, _ int) []*bridge.Event        { return nil }
-func (s *Signal) GetPostChannelID(_ context.Context, _ string) string                { return "" }
-func (s *Signal) GetPostSizeLimit() int                                              { return defaultPostSizeLimit }
-func (s *Signal) GetPostThread(_ context.Context, _ string) []*bridge.Event          { return nil }
-func (s *Signal) GetReplayEvents(_ context.Context, _ string, _ int64) []*bridge.Event {
-	return nil
+func (s *Signal) GetTeamName(_ context.Context, _ string) string { return "" }
+func (s *Signal) GetPostsSince(_ context.Context, _ string, _ int64) []*bridge.Event {
+	return []*bridge.Event{}
 }
-func (s *Signal) SearchPosts(_ context.Context, _ string) []*bridge.Event { return nil }
+func (s *Signal) GetPosts(_ context.Context, _ string, _ int) []*bridge.Event {
+	return []*bridge.Event{}
+}
+func (s *Signal) GetPostChannelID(_ context.Context, _ string) string       { return "" }
+func (s *Signal) GetPostSizeLimit() int                                     { return defaultPostSizeLimit }
+func (s *Signal) GetPostThread(_ context.Context, _ string) []*bridge.Event { return []*bridge.Event{} }
+func (s *Signal) GetReplayEvents(_ context.Context, _ string, _ int64) []*bridge.Event {
+	return []*bridge.Event{}
+}
+func (s *Signal) SearchPosts(_ context.Context, _ string) []*bridge.Event { return []*bridge.Event{} }
 func (s *Signal) GetFilesInfo(_ context.Context, _ []string) []*bridge.File {
 	return nil
 }
