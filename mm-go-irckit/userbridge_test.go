@@ -1800,10 +1800,15 @@ func TestReplayGateBackpressureAndPrunesExpiredDedup(t *testing.T) {
 		assert.True(t, held)
 	}
 
-	// The 257th event must not block handleEventChan; it latches cursor protection
+	// The 257th replayable event must not block handleEventChan; it latches cursor protection
 	// at T-1 while keeping the first 256 held events in order.
 	overflowTS := int64(5000)
 	_, held := u.checkReplayGate(chID, &bridge.Event{Data: &bridge.ChannelMessageEvent{ChannelID: chID, MessageID: "extra", CreateAt: overflowTS}})
+	assert.True(t, held)
+
+	// Non-replayable lifecycle events (e.g. ChannelDeleteEvent) must still be retained
+	// even when the hold queue is full, without zeroing failedSince.
+	_, held = u.checkReplayGate(chID, &bridge.Event{Data: &bridge.ChannelDeleteEvent{ChannelID: chID}})
 	assert.True(t, held)
 
 	u.recordReplayedID(gen, chID, "p-exp", nil)
@@ -1811,18 +1816,23 @@ func TestReplayGateBackpressureAndPrunesExpiredDedup(t *testing.T) {
 
 	batch, ok := u.popReadyReplayQueue()
 	assert.True(t, ok)
-	assert.Len(t, batch.held, maxReplayHoldPerChannel)
+	assert.Len(t, batch.held, maxReplayHoldPerChannel+1)
 	oldest, ok := batch.held[0].Data.(*bridge.ChannelMessageEvent)
 	assert.True(t, ok)
 	assert.Equal(t, int64(1), oldest.CreateAt)
+	assert.IsType(t, &bridge.ChannelDeleteEvent{}, batch.held[maxReplayHoldPerChannel].Data)
 	u.finishHeldDrain(chID, batch.gen, true, false, 0, batch.postDrain)
 	u.endChannelDispatch()
 
-	// Overflow protection survives the in-flight replay and requires recovery <= overflowTS-1.
+	// Overflow protection survives the in-flight replay, rejects stale failRev,
+	// and requires recovery <= overflowTS-1 with matching failRev.
+	curGen, curRev, hasFail := u.replayFailureState(chID)
+	assert.True(t, hasFail)
+	u.clearReplayFailureIfCovered(curGen, chID, overflowTS-1, curRev-1)
 	assert.True(t, u.isReplayCursorProtected(chID))
-	u.clearReplayFailureIfCovered(chID, overflowTS)
+	u.clearReplayFailureIfCovered(curGen, chID, overflowTS, curRev)
 	assert.True(t, u.isReplayCursorProtected(chID))
-	u.clearReplayFailureIfCovered(chID, overflowTS-1)
+	u.clearReplayFailureIfCovered(curGen, chID, overflowTS-1, curRev)
 	assert.False(t, u.isReplayCursorProtected(chID))
 
 	time.Sleep(25 * time.Millisecond)
@@ -2188,12 +2198,14 @@ func TestReplayGateSyncRecoveryCoverageAndTriggerWriteFailure(t *testing.T) {
 	assert.True(t, u.isReplayCursorProtected(chID))
 
 	gen = u.markPendingReplay([]*bridge.ChannelInfo{chInfo})
-	assert.False(t, u.finishPendingReplay(gen, chID, false, 0, &replayPostDrain{saveLastViewed: true, recoverySince: 2000}))
+	_, startRev, _ := u.replayFailureState(chID)
+	assert.False(t, u.finishPendingReplay(gen, chID, false, 0, &replayPostDrain{saveLastViewed: true, recoverySince: 2000, failRev: startRev}))
 	assert.True(t, u.isReplayCursorProtected(chID))
 
-	// A sync starting at <= 1000 covers the failed interval and clears protection.
+	// A sync starting at <= 1000 with matching failRev covers the failed interval and clears protection.
 	gen = u.markPendingReplay([]*bridge.ChannelInfo{chInfo})
-	assert.True(t, u.finishPendingReplay(gen, chID, false, 0, &replayPostDrain{saveLastViewed: true, recoverySince: 1000}))
+	_, startRev, _ = u.replayFailureState(chID)
+	assert.True(t, u.finishPendingReplay(gen, chID, false, 0, &replayPostDrain{saveLastViewed: true, recoverySince: 1000, failRev: startRev}))
 	assert.False(t, u.isReplayCursorProtected(chID))
 
 	// Triggering live event write failure after held batch must block cursor save.

@@ -2952,6 +2952,8 @@ func (u *User) addUserToChannelWorkerWithMode(channels <-chan *bridge.ChannelInf
 				continue
 			}
 
+			_, startFailRev, _ := u.replayFailureState(brchannel.ID)
+
 			if u.isReplayExcluded(brchannel, channelName) {
 				logger.Debugf("Skipping history replay for excluded channel %s (%s)", channelName, brchannel.ID)
 				stats.addSkippedReplay()
@@ -2972,6 +2974,7 @@ func (u *User) addUserToChannelWorkerWithMode(channels <-chan *bridge.ChannelInf
 				updateLastViewed: shouldAutoView,
 				saveLastViewed:   true,
 				recoverySince:    since,
+				failRev:          startFailRev,
 			}
 
 			if u.finishPendingReplay(replayGen, brchannel.ID, false, 0, postDrain) {
@@ -3020,9 +3023,11 @@ func collectProcessedLines(text string, opts utils.ProcessMessageOpts) []string 
 }
 
 func (u *User) replayHistory(brchannel *bridge.ChannelInfo, since int64, logSince string) bool {
+	startGen, startFailRev, _ := u.replayFailureState(brchannel.ID)
+
 	_, ok := u.replayHistoryEvents(brchannel, since, logSince, false, false, 0)
 	if ok {
-		u.clearReplayFailureIfCovered(brchannel.ID, since)
+		u.clearReplayFailureIfCovered(startGen, brchannel.ID, since, startFailRev)
 	}
 
 	return ok
@@ -3056,7 +3061,7 @@ func (u *User) replayHistoryEvents(brchannel *bridge.ChannelInfo, since int64, l
 	// Post everything to the channel we haven't seen yet
 	var events []*bridge.Event
 
-	if isSync {
+	if isSync && !u.hasReplayFailure(brchannel.ID) {
 		if sr, ok := u.br.(interface {
 			GetSyncReplayEvents(ctx context.Context, channelID string, since int64, reconnect bool) []*bridge.Event
 		}); ok {

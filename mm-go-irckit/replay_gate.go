@@ -164,16 +164,17 @@ type replayPostDrain struct {
 	updateLastViewed bool
 	saveLastViewed   bool
 	recoverySince    int64
+	failRev          uint64
 }
 
 type replayGate struct {
 	held         []*bridge.Event
 	dedup        *replayDedupState
 	dedupUntil   time.Time
-	heldOverflow bool
 	drainingHeld bool
 	replayFailed bool
 	failedSince  int64
+	failRev      uint64
 	postDrain    *replayPostDrain
 }
 
@@ -305,6 +306,8 @@ func (u *User) isReplayCursorProtected(channelID string) bool {
 }
 
 func latchReplayFailureLocked(gate *replayGate, failedSince int64) {
+	gate.failRev++
+
 	if !gate.replayFailed {
 		gate.replayFailed = true
 		gate.failedSince = max(failedSince, 0)
@@ -328,16 +331,9 @@ func applyReplayOutcomeLocked(gate *replayGate, replayFailed bool, failedSince i
 	}
 
 	if postDrain != nil && gate.replayFailed {
-		if gate.heldOverflow {
-			// Overflow occurred during this replay, so its history snapshot cannot cover
-			// the dropped live events; keep replayFailed latched for a later recovery.
-			gate.heldOverflow = false
-			return
-		}
-
-		// Only a completed replay whose recoverySince covers the failed lower bound
-		// clears a prior failure latch; unknown failedSince (<= 0) stays protected.
-		if gate.failedSince > 0 && postDrain.recoverySince > 0 && postDrain.recoverySince <= gate.failedSince {
+		// Only a completed replay whose failure revision is unchanged since before the
+		// fetch and whose recoverySince covers the failed lower bound clears protection.
+		if gate.failRev == postDrain.failRev && gate.failedSince > 0 && postDrain.recoverySince > 0 && postDrain.recoverySince <= gate.failedSince {
 			gate.replayFailed = false
 			gate.failedSince = 0
 		}
@@ -478,7 +474,24 @@ func (u *User) finishHeldDrain(channelID string, gen uint64, completed, drainFai
 	}
 }
 
-func (u *User) clearReplayFailureIfCovered(channelID string, replayedSince int64) {
+func (u *User) replayFailureState(channelID string) (uint64, uint64, bool) {
+	u.pendingReplayMu.Lock()
+	defer u.pendingReplayMu.Unlock()
+
+	gate := u.replayGates[channelID]
+	if gate == nil {
+		return u.replayGen, 0, false
+	}
+
+	return u.replayGen, gate.failRev, gate.replayFailed
+}
+
+func (u *User) hasReplayFailure(channelID string) bool {
+	_, _, failed := u.replayFailureState(channelID)
+	return failed
+}
+
+func (u *User) clearReplayFailureIfCovered(gen uint64, channelID string, replayedSince int64, expectedFailRev uint64) {
 	if channelID == "" || replayedSince <= 0 {
 		return
 	}
@@ -486,14 +499,18 @@ func (u *User) clearReplayFailureIfCovered(channelID string, replayedSince int64
 	u.pendingReplayMu.Lock()
 	defer u.pendingReplayMu.Unlock()
 
+	if gen != u.replayGen {
+		return
+	}
+
 	gate := u.replayGates[channelID]
 	if gate == nil || !gate.replayFailed {
 		return
 	}
 
-	// Keep protection if the recovery boundary is unknown or the manual replay
-	// started after the failed boundary.
-	if gate.failedSince <= 0 || replayedSince > gate.failedSince {
+	// Keep protection if a new failure occurred since the replay started, the recovery
+	// boundary is unknown, or the manual replay started after the failed boundary.
+	if gate.failRev != expectedFailRev || gate.failedSince <= 0 || replayedSince > gate.failedSince {
 		return
 	}
 
@@ -529,12 +546,25 @@ func (u *User) recordReplayedID(gen uint64, channelID, msgID string, files []*br
 	gate.dedup.record(msgID, files)
 }
 
+func isReplayableHistoryEvent(event *bridge.Event) bool {
+	if event == nil {
+		return false
+	}
+
+	switch event.Data.(type) {
+	case *bridge.ChannelMessageEvent, *bridge.DirectMessageEvent, *bridge.FileEvent:
+		return true
+	default:
+		return false
+	}
+}
+
 func (u *User) checkReplayGate(channelID string, event *bridge.Event) (replayBatch, bool) {
 	u.pendingReplayMu.Lock()
 
 	if u.pendingReplay[channelID] > 0 {
 		gate := u.ensureReplayGateLocked(channelID)
-		if len(gate.held) < maxReplayHoldPerChannel {
+		if len(gate.held) < maxReplayHoldPerChannel || !isReplayableHistoryEvent(event) {
 			gate.held = append(gate.held, event)
 			u.pendingReplayMu.Unlock()
 
@@ -542,9 +572,8 @@ func (u *User) checkReplayGate(channelID string, event *bridge.Event) (replayBat
 		}
 
 		// Never block handleEventChan's shared dispatcher on a single saturated channel:
-		// latch cursor protection at this event's exclusive lower bound so a later replay
-		// or manual REPLAY recovers the overflowed tail without advancing saved cursors.
-		gate.heldOverflow = true
+		// latch cursor protection at this replayable event's exclusive lower bound so a
+		// later unfiltered replay or manual REPLAY recovers the overflowed tail.
 		gate.postDrain = nil
 		latchReplayFailureLocked(gate, eventFailureSince(event))
 		u.pendingReplayMu.Unlock()
