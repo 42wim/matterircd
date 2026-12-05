@@ -3902,6 +3902,10 @@ func (u *User) loginTo(protocol string) error {
 		for _, ch := range u.Channels() {
 			ch.Part(u, "")
 		}
+
+		if srv, ok := u.Srv.(*server); ok {
+			srv.sweep(nil)
+		}
 	}
 
 	u.disconnected.Store(false)
