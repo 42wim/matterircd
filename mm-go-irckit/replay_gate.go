@@ -294,6 +294,11 @@ func (u *User) waitChannelDispatchIdle(ctx context.Context, channelID string) bo
 		return true
 	}
 
+	var ctxDone <-chan struct{}
+	if ctx != nil {
+		ctxDone = ctx.Done()
+	}
+
 	u.pendingReplayMu.Lock()
 
 	for u.dispatchingCh == channelID && u.dispatchDone != nil {
@@ -302,7 +307,7 @@ func (u *User) waitChannelDispatchIdle(ctx context.Context, channelID string) bo
 
 		select {
 		case <-done:
-		case <-ctx.Done():
+		case <-ctxDone:
 			return false
 		}
 
