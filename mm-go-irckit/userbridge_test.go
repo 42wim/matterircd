@@ -2238,3 +2238,172 @@ func TestReplayGateSyncRecoveryCoverageAndTriggerWriteFailure(t *testing.T) {
 	assert.False(t, u.finishPendingReplay(gen, chUnknown, false, 0, &replayPostDrain{saveLastViewed: true, recoverySince: 1}))
 	assert.True(t, u.isReplayCursorProtected(chUnknown))
 }
+
+type blockingWriteConn struct {
+	mu      sync.Mutex
+	lines   []string
+	block   chan struct{}
+	closed  chan struct{}
+	once    sync.Once
+	failErr error
+}
+
+func newBlockingWriteConn() *blockingWriteConn {
+	return &blockingWriteConn{
+		block:  make(chan struct{}),
+		closed: make(chan struct{}),
+	}
+}
+
+func (c *blockingWriteConn) Close() error {
+	c.once.Do(func() {
+		close(c.closed)
+	})
+
+	return nil
+}
+
+func (c *blockingWriteConn) Decode() (*irc.Message, error)      { return nil, io.EOF }
+func (c *blockingWriteConn) ResolveHost() string                { return testResolveHost }
+func (c *blockingWriteConn) SetWriteDeadline(_ time.Time) error { return nil }
+
+func (c *blockingWriteConn) Encode(msg *irc.Message) error {
+	select {
+	case <-c.block:
+	case <-c.closed:
+		return io.ErrClosedPipe
+	}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if c.failErr != nil {
+		return c.failErr
+	}
+
+	c.lines = append(c.lines, msg.Trailing)
+
+	return nil
+}
+
+func TestUserAsyncWriteLoopNonBlockingAndAtomic(t *testing.T) {
+	const testAsyncChan = "#ch"
+
+	br := &replayTestBridge{protocol: serviceMattermost}
+	u, _ := newTestUserBridge(t, "", br)
+
+	bc := newBlockingWriteConn()
+	u.Conn = bc
+	u.startWriteLoopWithSize(64)
+
+	// Encode must return immediately while the underlying Conn is blocked.
+	done := make(chan error, 1)
+
+	go func() {
+		done <- u.encodeLines(irc.Message{Command: irc.PRIVMSG, Params: []string{testAsyncChan}}, "L0\nL1\nL2", false)
+	}()
+
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("unexpected encodeLines error: %v", err)
+		}
+	case <-time.After(100 * time.Millisecond):
+		t.Fatal("encodeLines blocked despite available outbound queue capacity")
+	}
+
+	close(bc.block)
+
+	err := u.Close()
+	if err != nil {
+		t.Fatalf("unexpected Close error: %v", err)
+	}
+
+	bc.mu.Lock()
+	assert.Equal(t, []string{"L0", "L1", "L2"}, bc.lines)
+	bc.mu.Unlock()
+}
+
+func TestUserAsyncWriteLoopUnblocksFullQueueOnClose(t *testing.T) {
+	const testAsyncChan = "#ch"
+
+	br := &replayTestBridge{protocol: serviceMattermost}
+	u, _ := newTestUserBridge(t, "", br)
+
+	bc := newBlockingWriteConn()
+	u.Conn = bc
+	u.startWriteLoopWithSize(1)
+
+	// First message enters writeLoop and blocks on bc.block; second fills the 1-slot buffer.
+	err := u.Encode(&irc.Message{Command: irc.PRIVMSG, Params: []string{testAsyncChan}, Trailing: "m1"})
+	if err != nil {
+		t.Fatalf("unexpected Encode error for m1: %v", err)
+	}
+
+	err = u.Encode(&irc.Message{Command: irc.PRIVMSG, Params: []string{testAsyncChan}, Trailing: "m2"})
+	if err != nil {
+		t.Fatalf("unexpected Encode error for m2: %v", err)
+	}
+
+	// Third message blocks on the full queue until Close unblocks it without deadlocking.
+	blockedErr := make(chan error, 1)
+
+	go func() {
+		blockedErr <- u.Encode(&irc.Message{Command: irc.PRIVMSG, Params: []string{testAsyncChan}, Trailing: "m3"})
+	}()
+
+	time.Sleep(20 * time.Millisecond)
+
+	err = u.Close()
+	if err != nil {
+		t.Fatalf("unexpected Close error: %v", err)
+	}
+
+	select {
+	case err = <-blockedErr:
+		if !errors.Is(err, errWriteClosed) {
+			t.Fatalf("expected errWriteClosed, got %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Encode remained blocked after User.Close")
+	}
+}
+
+func TestUserAsyncWriteLoopSurfacesWriteError(t *testing.T) {
+	const testAsyncChan = "#ch"
+
+	br := &replayTestBridge{protocol: serviceMattermost}
+	u, _ := newTestUserBridge(t, "", br)
+
+	bc := newBlockingWriteConn()
+	bc.failErr = errors.New("broken pipe")
+	close(bc.block)
+	u.Conn = bc
+	u.startWriteLoopWithSize(8)
+
+	err := u.Encode(&irc.Message{Command: irc.PRIVMSG, Params: []string{testAsyncChan}, Trailing: "fail1"})
+	if err != nil {
+		t.Fatalf("unexpected Encode error for fail1: %v", err)
+	}
+
+	var surfaced error
+
+	for range 20 {
+		time.Sleep(5 * time.Millisecond)
+
+		err = u.Encode(&irc.Message{Command: irc.PRIVMSG, Params: []string{testAsyncChan}, Trailing: "fail2"})
+		if err != nil {
+			surfaced = err
+			break
+		}
+	}
+
+	if surfaced == nil || surfaced.Error() != "broken pipe" {
+		t.Fatalf("expected broken pipe error to surface, got %v", surfaced)
+	}
+
+	err = u.Close()
+	if err != nil {
+		t.Fatalf("unexpected Close error: %v", err)
+	}
+}

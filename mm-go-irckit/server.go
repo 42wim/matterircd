@@ -417,6 +417,8 @@ func (s *server) Connect(u *User) error {
 		return err
 	}
 
+	u.startWriteLoop()
+
 	go s.handle(u)
 
 	return nil
