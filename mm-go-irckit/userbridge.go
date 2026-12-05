@@ -3898,6 +3898,10 @@ func (u *User) loginTo(protocol string) error {
 			u.br = nil
 		}
 		u.eventLoopMutex.Unlock()
+
+		for _, ch := range u.Channels() {
+			ch.Part(u, "")
+		}
 	}
 
 	u.disconnected.Store(false)

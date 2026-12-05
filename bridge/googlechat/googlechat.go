@@ -189,7 +189,15 @@ func (g *GoogleChat) buildClient(
 			onWsConnect()
 		}
 	}
-	gc.OnWsDisconnect = onWsDisconnect
+	gc.OnWsDisconnect = func(err error) {
+		if errors.Is(err, googlechatclient.ErrAuthExpired) {
+			g.connected.Store(false)
+		}
+
+		if onWsDisconnect != nil {
+			onWsDisconnect(err)
+		}
+	}
 	gc.ResolveMention = func(token string) (string, string) {
 		uid := g.userIDForNick(token)
 		if uid == "" {
