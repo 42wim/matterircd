@@ -15,7 +15,7 @@ require (
 	github.com/matterbridge/matterclient v0.0.0-20261205192638-08b81af6373f
 	github.com/matterbridge/msteamsclient v0.0.0-20261205192738-d328d8b55c0f
 	github.com/matterbridge/rocketchatclient v0.0.0-20261201203336-3aebc175c3e7
-	github.com/matterbridge/signalclient v0.0.0-20261205205916-6eb3e71b5d33
+	github.com/matterbridge/signalclient v0.0.0-20261205220225-1fbf48cad510
 	github.com/matterbridge/slackclient v0.0.0-20261205192855-fe67245aea0b
 	github.com/mattermost/mattermost/server/public v0.6.1
 	github.com/mattn/go-mastodon v0.0.13
@@ -69,7 +69,6 @@ require (
 	github.com/petermattis/goid v0.0.0-20261109124353-7cfa343ad0ab // indirect
 	github.com/philhofer/fwd v1.2.1 // indirect
 	github.com/pkg/errors v0.9.1 // indirect
-	github.com/rogpeppe/go-internal v1.10.0 // indirect
 	github.com/rs/zerolog v1.35.1 // indirect
 	github.com/sagikazarmark/locafero v0.12.0 // indirect
 	github.com/spf13/afero v1.15.0 // indirect
@@ -98,7 +97,6 @@ require (
 	google.golang.org/genproto/googleapis/rpc v0.0.0-20261026165753-2ffab32bce7e // indirect
 	google.golang.org/grpc v1.85.0 // indirect
 	google.golang.org/protobuf v1.36.12 // indirect
-	gopkg.in/check.v1 v1.0.0-20201130134442-10cb98267c6c // indirect
 	gopkg.in/natefinch/lumberjack.v2 v2.2.1 // indirect
 	gopkg.in/yaml.v2 v2.4.0 // indirect
 )
