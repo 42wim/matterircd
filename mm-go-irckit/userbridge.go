@@ -3884,6 +3884,22 @@ func (u *User) loginTo(protocol string) error {
 		return fmt.Errorf("%s support is disabled", protocol)
 	}
 
+	if prevBr := u.currentBridge(); prevBr != nil {
+		_ = prevBr.Logout(u.ctx)
+
+		u.stopEventLoop()
+		u.finishOutboundSession()
+		u.flushLastViewedAt()
+		u.saveGlobalLastEventTime(u.lastEventTime.Load())
+
+		u.eventLoopMutex.Lock()
+		if u.br == prevBr {
+			u.br = nil
+		}
+		u.eventLoopMutex.Unlock()
+	}
+
+	u.disconnected.Store(false)
 	u.loginReady.Store(false)
 	u.initialSyncDone.Store(false)
 	u.channelsBackfilled.Store(false)
