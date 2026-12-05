@@ -459,6 +459,7 @@ func (s *server) Quit(u *User, message string) {
 		_ = br.Logout(u.ctx)
 
 		u.stopEventLoop()
+		u.finishOutboundSession()
 		u.flushLastViewedAt()
 
 		u.eventLoopMutex.Lock()

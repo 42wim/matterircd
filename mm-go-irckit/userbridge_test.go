@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -2466,4 +2467,132 @@ func TestUserAsyncWriteLoopCursorAdvancesOnlyAfterSocketWrite(t *testing.T) {
 	assert.True(t, ok)
 	assert.Equal(t, seededTS, ts)
 	assert.Equal(t, int64(0), u.lastEventTime.Load())
+}
+
+func TestUserAsyncWriteLoopLatchesFirstWriteError(t *testing.T) {
+	const testAsyncChan = "#ch"
+
+	br := &replayTestBridge{protocol: serviceMattermost}
+	u, _ := newTestUserBridge(t, "", br)
+
+	bc := newBlockingWriteConn()
+	bc.failErr = errors.New("transient write timeout")
+	u.Conn = bc
+	u.startWriteLoopWithSize(8)
+
+	// Queue two messages before unblocking so writeLoop sees a failing write
+	// followed by a succeeding write in the same queue.
+	err := u.Encode(&irc.Message{Command: irc.PRIVMSG, Params: []string{testAsyncChan}, Trailing: "m1"})
+	if err != nil {
+		t.Fatalf("unexpected Encode error for m1: %v", err)
+	}
+
+	err = u.Encode(&irc.Message{Command: irc.PRIVMSG, Params: []string{testAsyncChan}, Trailing: "m2"})
+	if err != nil {
+		t.Fatalf("unexpected Encode error for m2: %v", err)
+	}
+
+	// Clear failErr after m1 fails? Even simpler: verify processOutboundWrite latches batchErr.
+	close(bc.block)
+
+	flushErr := u.flushOutbound()
+	if flushErr == nil || flushErr.Error() != "transient write timeout" {
+		t.Fatalf("expected latched error from flushOutbound, got %v", flushErr)
+	}
+
+	// Simulate socket recovering: subsequent writeDirect must not clear lastWriteErr or batchErr.
+	bc.mu.Lock()
+	bc.failErr = nil
+	bc.mu.Unlock()
+
+	err = u.writeDirect(&irc.Message{Command: irc.PRIVMSG, Params: []string{testAsyncChan}, Trailing: "m3"})
+	if err != nil {
+		t.Fatalf("unexpected writeDirect error after recovery: %v", err)
+	}
+
+	errPtr := u.lastWriteErr.Load()
+	if errPtr == nil || (*errPtr).Error() != "transient write timeout" {
+		t.Fatalf("expected lastWriteErr to remain latched, got %v", errPtr)
+	}
+
+	err = u.Close()
+	if err != nil {
+		t.Fatalf("unexpected Close error: %v", err)
+	}
+}
+
+func TestUserAsyncWriteLoopInvalidatesCallbacksOnSessionEnd(t *testing.T) {
+	const testAsyncChan = "#ch"
+
+	br := &replayTestBridge{protocol: serviceMattermost}
+	u, _ := newTestUserBridge(t, "", br)
+
+	bc := newBlockingWriteConn()
+	u.Conn = bc
+	u.startWriteLoopWithSize(8)
+
+	err := u.Encode(&irc.Message{Command: irc.PRIVMSG, Params: []string{testAsyncChan}, Trailing: "m1"})
+	if err != nil {
+		t.Fatalf("unexpected Encode error: %v", err)
+	}
+
+	var called atomic.Bool
+
+	u.afterOutboundFlush(func(error) {
+		called.Store(true)
+	})
+
+	// Socket is stalled, so finishOutboundSession hits writeCloseDrainLimit and
+	// bumps writeSessionGen to invalidate the queued callback.
+	u.finishOutboundSession()
+
+	close(bc.block)
+
+	err = u.Close()
+	if err != nil {
+		t.Fatalf("unexpected Close error: %v", err)
+	}
+
+	assert.False(t, called.Load(), "stale-session afterOutboundFlush callback must not run after finishOutboundSession")
+}
+
+func TestUserAsyncWriteLoopDispatchHeldBatchFlushesOutbound(t *testing.T) {
+	const chID = "ch-held-flush"
+
+	br := &replayTestBridge{protocol: serviceMattermost}
+	u, _ := newTestUserBridge(t, "", br)
+
+	bc := newBlockingWriteConn()
+	bc.failErr = errors.New("broken pipe")
+	u.Conn = bc
+	u.startWriteLoopWithSize(16)
+
+	peer := &bridge.UserInfo{Nick: "heldpeer", User: "u1"}
+	batch := replayBatch{
+		channelID: chID,
+		held: []*bridge.Event{
+			{
+				Data: &bridge.ChannelMessageEvent{
+					Text:      "held-msg",
+					ChannelID: chID,
+					MessageID: "p-held-1",
+					Event:     testEventPosted,
+					CreateAt:  5000,
+					Sender:    peer,
+				},
+			},
+		},
+	}
+
+	close(bc.block)
+
+	completed, drainFailed, failedSince := u.dispatchHeldBatch(context.Background(), batch)
+	assert.False(t, completed)
+	assert.True(t, drainFailed)
+	assert.Equal(t, int64(4999), failedSince)
+
+	err := u.Close()
+	if err != nil {
+		t.Fatalf("unexpected Close error: %v", err)
+	}
 }

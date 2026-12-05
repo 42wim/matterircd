@@ -90,6 +90,7 @@ type User struct {
 	writeCtxDone       <-chan struct{}
 	writeStopOnce      sync.Once
 	writeStopped       atomic.Bool
+	writeSessionGen    atomic.Uint64
 	lastWriteErr       atomic.Pointer[error]
 	loginReady         atomic.Bool
 	initialSyncDone    atomic.Bool
@@ -226,6 +227,10 @@ func (u *User) startWriteLoopWithSize(queueSize int) {
 		return
 	}
 
+	// Serialize mode transition with any in-flight synchronous Encode/encodeLines batch.
+	u.writeMu.Lock()
+	defer u.writeMu.Unlock()
+
 	u.writeStateMu.Lock()
 	if u.writeCh != nil || u.writeStopped.Load() {
 		u.writeStateMu.Unlock()
@@ -300,7 +305,13 @@ func (u *User) processOutboundWrite(item outboundWrite, batchErr error) error {
 		return batchErr
 	}
 
-	return u.writeDirect(&item.msg)
+	err := u.writeDirect(&item.msg)
+
+	if batchErr != nil {
+		return batchErr
+	}
+
+	return err
 }
 
 func (u *User) drainWriteQueue(ch <-chan outboundWrite, batchErr error) {
@@ -316,8 +327,6 @@ func (u *User) drainWriteQueue(ch <-chan outboundWrite, batchErr error) {
 			if err != nil {
 				return
 			}
-
-			batchErr = nil
 		default:
 			return
 		}
@@ -327,9 +336,7 @@ func (u *User) drainWriteQueue(ch <-chan outboundWrite, batchErr error) {
 func (u *User) writeDirect(msg *irc.Message) error {
 	err := u.encodeLocked(msg)
 	if err != nil {
-		u.lastWriteErr.Store(&err)
-	} else {
-		u.lastWriteErr.Store(nil)
+		u.lastWriteErr.CompareAndSwap(nil, &err)
 	}
 
 	return err
@@ -396,11 +403,62 @@ func (u *User) afterOutboundFlush(fn func(error)) {
 		return
 	}
 
-	err := u.enqueueLocked(ch, stop, ctxDone, outboundWrite{onFlush: fn})
+	gen := u.writeSessionGen.Load()
+
+	err := u.enqueueLocked(ch, stop, ctxDone, outboundWrite{
+		onFlush: func(flushErr error) {
+			if u.writeSessionGen.Load() != gen {
+				return
+			}
+
+			fn(flushErr)
+		},
+	})
 	u.writeMu.Unlock()
 
 	if err != nil {
 		fn(err)
+	}
+}
+
+// finishOutboundSession drains already-queued outbound writes/callbacks up to
+// writeCloseDrainLimit and then invalidates any remaining callbacks from the
+// ending bridge session so they cannot race with teardown or a later relogin.
+func (u *User) finishOutboundSession() {
+	if u == nil || u.Ghost || u.Conn == nil {
+		return
+	}
+
+	defer u.writeSessionGen.Add(1)
+
+	u.writeMu.Lock()
+	ch, stop, ctxDone := u.writeQueue()
+
+	if ch == nil {
+		u.writeMu.Unlock()
+		return
+	}
+
+	resCh := make(chan struct{}, 1)
+
+	err := u.enqueueLocked(ch, stop, ctxDone, outboundWrite{
+		onFlush: func(error) {
+			resCh <- struct{}{}
+		},
+	})
+	u.writeMu.Unlock()
+
+	if err != nil {
+		return
+	}
+
+	drainTimer := time.NewTimer(writeCloseDrainLimit)
+	defer drainTimer.Stop()
+
+	select {
+	case <-resCh:
+	case <-stop:
+	case <-drainTimer.C:
 	}
 }
 

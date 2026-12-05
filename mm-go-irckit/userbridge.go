@@ -408,8 +408,10 @@ func eventFailureSince(event *bridge.Event) int64 {
 
 func (u *User) dispatchHeldBatch(ctx context.Context, batch replayBatch) (bool, bool, int64) {
 	var (
-		drainFailed bool
-		failedSince int64
+		drainFailed    bool
+		failedSince    int64
+		dispatchedAny  bool
+		firstHeldSince int64
 	)
 
 	recoverySince := int64(0)
@@ -427,6 +429,9 @@ func (u *User) dispatchHeldBatch(ctx context.Context, batch replayBatch) (bool, 
 			continue
 		}
 
+		dispatchedAny = true
+		firstHeldSince = minPositiveSince(firstHeldSince, eventFailureSince(filtered))
+
 		status, dispatchFailedSince := u.dispatchEvent(filtered)
 		switch status {
 		case dispatchWriteFailed:
@@ -440,6 +445,14 @@ func (u *User) dispatchHeldBatch(ctx context.Context, batch replayBatch) (bool, 
 			failedSince = mergeFailureSince(drainFailed, failedSince, candidate)
 			drainFailed = true
 		case dispatchOK:
+		}
+	}
+
+	if dispatchedAny {
+		flushErr := u.flushOutbound()
+		if flushErr != nil {
+			candidate := minPositiveSince(recoverySince, firstHeldSince)
+			return false, true, mergeFailureSince(drainFailed, failedSince, candidate)
 		}
 	}
 
@@ -3856,6 +3869,7 @@ func (u *User) loginTo(protocol string) error {
 		_ = br.Logout(u.ctx)
 
 		u.stopEventLoop()
+		u.finishOutboundSession()
 		u.flushLastViewedAt()
 		u.resetReplayState()
 
@@ -3929,6 +3943,7 @@ func (u *User) logoutFrom(protocol string) error {
 		_ = br.Logout(u.ctx)
 
 		u.stopEventLoop()
+		u.finishOutboundSession()
 		u.flushLastViewedAt()
 
 		u.eventLoopMutex.Lock()
