@@ -93,6 +93,7 @@ type User struct {
 	writeSessionGen    atomic.Uint64
 	writeCallbackMu    sync.Mutex
 	writeEnqueueLimit  time.Duration
+	writeFullSince     atomic.Int64
 	lastWriteErr       atomic.Pointer[error]
 	loginReady         atomic.Bool
 	initialSyncDone    atomic.Bool
@@ -297,6 +298,10 @@ func (u *User) writeLoop(ch <-chan outboundWrite, stop <-chan struct{}, done cha
 	for {
 		select {
 		case item := <-ch:
+			if len(ch) <= cap(ch)/2 {
+				u.writeFullSince.Store(0)
+			}
+
 			batchErr = u.processOutboundWrite(item, batchErr)
 		case <-stop:
 			if batchErr == nil {
@@ -374,7 +379,8 @@ func (u *User) enqueueTimeout() time.Duration {
 func (u *User) disconnectWedgedClient(timeout time.Duration) error {
 	err := errWriteQueueFull
 	if u.lastWriteErr.CompareAndSwap(nil, &err) {
-		logger.Warnf("closing wedged IRC client %s: outbound write queue full for %s", u.Nick, timeout)
+		logger.Warnf("closing wedged IRC client: outbound write queue full for %s", timeout)
+
 		_, _ = u.stopWriteLoop()
 		_ = u.Conn.Close()
 	}
@@ -382,26 +388,37 @@ func (u *User) disconnectWedgedClient(timeout time.Duration) error {
 	return err
 }
 
+func (u *User) prepareOutboundMessage(item *outboundWrite) error {
+	if item.onFlush != nil {
+		return nil
+	}
+
+	if errPtr := u.lastWriteErr.Load(); errPtr != nil {
+		return *errPtr
+	}
+
+	if item.msg.Prefix != nil {
+		prefixCopy := *item.msg.Prefix
+		item.msg.Prefix = &prefixCopy
+	}
+
+	if len(item.msg.Params) > 0 {
+		item.msg.Params = append([]string(nil), item.msg.Params...)
+	}
+
+	item.msg.Trailing = strings.TrimRight(item.msg.Trailing, " \t\r\n")
+
+	return nil
+}
+
 func (u *User) enqueueLockedWithCancel(ch chan outboundWrite, stop, ctxDone, cancelDone <-chan struct{}, item outboundWrite) error {
 	if u.writeStopped.Load() {
 		return errWriteClosed
 	}
 
-	if item.onFlush == nil {
-		if errPtr := u.lastWriteErr.Load(); errPtr != nil {
-			return *errPtr
-		}
-
-		if item.msg.Prefix != nil {
-			prefixCopy := *item.msg.Prefix
-			item.msg.Prefix = &prefixCopy
-		}
-
-		if len(item.msg.Params) > 0 {
-			item.msg.Params = append([]string(nil), item.msg.Params...)
-		}
-
-		item.msg.Trailing = strings.TrimRight(item.msg.Trailing, " \t\r\n")
+	err := u.prepareOutboundMessage(&item)
+	if err != nil {
+		return err
 	}
 
 	select {
@@ -410,13 +427,26 @@ func (u *User) enqueueLockedWithCancel(ch chan outboundWrite, stop, ctxDone, can
 			return errWriteClosed
 		}
 
+		if len(ch) <= cap(ch)/2 {
+			u.writeFullSince.Store(0)
+		}
+
 		return nil
 	default:
 	}
 
 	timeout := u.enqueueTimeout()
+	now := time.Now().UnixNano()
+	u.writeFullSince.CompareAndSwap(0, now)
 
-	enqueueTimer := time.NewTimer(timeout)
+	since := u.writeFullSince.Load()
+
+	remaining := timeout - time.Duration(now-since)
+	if remaining <= 0 {
+		return u.disconnectWedgedClient(timeout)
+	}
+
+	enqueueTimer := time.NewTimer(remaining)
 	defer enqueueTimer.Stop()
 
 	select {
