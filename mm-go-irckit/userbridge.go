@@ -429,8 +429,8 @@ func (u *User) dispatchHeldBatch(ctx context.Context, batch replayBatch) (bool, 
 			continue
 		}
 
+		firstHeldSince = mergeFailureSince(dispatchedAny, firstHeldSince, eventFailureSince(filtered))
 		dispatchedAny = true
-		firstHeldSince = minPositiveSince(firstHeldSince, eventFailureSince(filtered))
 
 		status, dispatchFailedSince := u.dispatchEvent(filtered)
 		switch status {

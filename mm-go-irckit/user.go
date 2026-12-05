@@ -353,6 +353,15 @@ func (u *User) enqueueLocked(ch chan outboundWrite, stop, ctxDone <-chan struct{
 			return *errPtr
 		}
 
+		if item.msg.Prefix != nil {
+			prefixCopy := *item.msg.Prefix
+			item.msg.Prefix = &prefixCopy
+		}
+
+		if len(item.msg.Params) > 0 {
+			item.msg.Params = append([]string(nil), item.msg.Params...)
+		}
+
 		item.msg.Trailing = strings.TrimRight(item.msg.Trailing, " \t\r\n")
 	}
 
@@ -394,7 +403,14 @@ func (u *User) afterOutboundFlush(fn func(error)) {
 		return
 	}
 
+	gen := u.writeSessionGen.Load()
+
 	u.writeMu.Lock()
+	if u.writeSessionGen.Load() != gen {
+		u.writeMu.Unlock()
+		return
+	}
+
 	ch, stop, ctxDone := u.writeQueue()
 
 	if ch == nil {
@@ -403,8 +419,6 @@ func (u *User) afterOutboundFlush(fn func(error)) {
 
 		return
 	}
-
-	gen := u.writeSessionGen.Load()
 
 	err := u.enqueueLocked(ch, stop, ctxDone, outboundWrite{
 		onFlush: func(flushErr error) {
