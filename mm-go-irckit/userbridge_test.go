@@ -2635,3 +2635,43 @@ func TestUserAsyncWriteLoopDispatchHeldBatchFlushesOutbound(t *testing.T) {
 		t.Fatalf("unexpected Close error: %v", err)
 	}
 }
+
+func TestUserAsyncWriteLoopDisconnectsWedgedClient(t *testing.T) {
+	const testAsyncChan = "#ch"
+
+	br := &replayTestBridge{protocol: serviceMattermost}
+	u, _ := newTestUserBridge(t, "", br)
+
+	bc := newBlockingWriteConn()
+	u.Conn = bc
+	u.writeEnqueueLimit = 50 * time.Millisecond
+	u.startWriteLoopWithSize(1)
+
+	// m1 enters writeLoop and blocks on bc.block; m2 fills the 1-slot queue.
+	err := u.Encode(&irc.Message{Command: irc.PRIVMSG, Params: []string{testAsyncChan}, Trailing: "m1"})
+	if err != nil {
+		t.Fatalf("unexpected Encode error for m1: %v", err)
+	}
+
+	err = u.Encode(&irc.Message{Command: irc.PRIVMSG, Params: []string{testAsyncChan}, Trailing: "m2"})
+	if err != nil {
+		t.Fatalf("unexpected Encode error for m2: %v", err)
+	}
+
+	// m3 hits the full queue, exceeds writeEnqueueLimit, and triggers wedged-client disconnect.
+	err = u.Encode(&irc.Message{Command: irc.PRIVMSG, Params: []string{testAsyncChan}, Trailing: "m3"})
+	if !errors.Is(err, errWriteQueueFull) {
+		t.Fatalf("expected errWriteQueueFull, got %v", err)
+	}
+
+	select {
+	case <-bc.closed:
+	case <-time.After(time.Second):
+		t.Fatal("expected underlying Conn to be closed for wedged client")
+	}
+
+	err = u.Close()
+	if err != nil {
+		t.Fatalf("unexpected Close error: %v", err)
+	}
+}
