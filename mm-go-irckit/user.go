@@ -91,6 +91,7 @@ type User struct {
 	writeStopOnce      sync.Once
 	writeStopped       atomic.Bool
 	writeSessionGen    atomic.Uint64
+	writeCallbackMu    sync.Mutex
 	lastWriteErr       atomic.Pointer[error]
 	loginReady         atomic.Bool
 	initialSyncDone    atomic.Bool
@@ -407,11 +408,11 @@ func (u *User) afterOutboundFlush(fn func(error)) {
 
 	err := u.enqueueLocked(ch, stop, ctxDone, outboundWrite{
 		onFlush: func(flushErr error) {
-			if u.writeSessionGen.Load() != gen {
-				return
+			u.writeCallbackMu.Lock()
+			if u.writeSessionGen.Load() == gen {
+				fn(flushErr)
 			}
-
-			fn(flushErr)
+			u.writeCallbackMu.Unlock()
 		},
 	})
 	u.writeMu.Unlock()
@@ -429,31 +430,36 @@ func (u *User) finishOutboundSession() {
 		return
 	}
 
-	defer u.writeSessionGen.Add(1)
+	defer func() {
+		// Synchronize with any callback that already passed the generation check
+		// before advancing the generation, so no ending-session callback can run
+		// after finishOutboundSession returns.
+		u.writeCallbackMu.Lock()
+		u.writeSessionGen.Add(1)
+		u.writeCallbackMu.Unlock()
+	}()
 
-	u.writeMu.Lock()
-	ch, stop, ctxDone := u.writeQueue()
-
+	ch, stop, _ := u.writeQueue()
 	if ch == nil {
-		u.writeMu.Unlock()
 		return
 	}
 
 	resCh := make(chan struct{}, 1)
 
-	err := u.enqueueLocked(ch, stop, ctxDone, outboundWrite{
+	drainTimer := time.NewTimer(writeCloseDrainLimit)
+	defer drainTimer.Stop()
+
+	select {
+	case ch <- outboundWrite{
 		onFlush: func(error) {
 			resCh <- struct{}{}
 		},
-	})
-	u.writeMu.Unlock()
-
-	if err != nil {
+	}:
+	case <-stop:
+		return
+	case <-drainTimer.C:
 		return
 	}
-
-	drainTimer := time.NewTimer(writeCloseDrainLimit)
-	defer drainTimer.Stop()
 
 	select {
 	case <-resCh:

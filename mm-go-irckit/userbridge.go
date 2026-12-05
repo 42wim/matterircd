@@ -741,9 +741,11 @@ func (u *User) maybePushDMTopicForUser(userID, peerNick string) {
 }
 
 func (u *User) saveLastViewedAfterFlush(channelID string) {
+	ts := time.Now().UnixMilli()
+
 	u.afterOutboundFlush(func(err error) {
 		if err == nil {
-			u.saveLastViewedAt(channelID)
+			u.saveLastViewedAt(channelID, ts)
 		}
 	})
 }
@@ -1027,6 +1029,11 @@ func (u *User) handleDirectMessageEvent(event *bridge.DirectMessageEvent) bool {
 		u.maybePushDMTopic(event.ChannelID, u.dmPeerNick(event.Sender, event.Receiver))
 	}
 
+	createAt := event.CreateAt
+	if createAt <= 0 {
+		createAt = time.Now().UnixMilli()
+	}
+
 	u.afterOutboundFlush(func(err error) {
 		if err != nil {
 			return
@@ -1036,7 +1043,7 @@ func (u *User) handleDirectMessageEvent(event *bridge.DirectMessageEvent) bool {
 			u.updateLastViewed(event.ChannelID)
 		}
 
-		u.saveLastViewedAt(event.ChannelID, event.CreateAt)
+		u.saveLastViewedAt(event.ChannelID, createAt)
 	})
 
 	return true
@@ -1464,6 +1471,11 @@ func (u *User) handleChannelMessageEvent(event *bridge.ChannelMessageEvent) bool
 		return false
 	}
 
+	createAt := event.CreateAt
+	if createAt <= 0 {
+		createAt = time.Now().UnixMilli()
+	}
+
 	u.afterOutboundFlush(func(err error) {
 		if err != nil {
 			return
@@ -1473,7 +1485,7 @@ func (u *User) handleChannelMessageEvent(event *bridge.ChannelMessageEvent) bool
 			u.updateLastViewed(event.ChannelID)
 		}
 
-		u.saveLastViewedAt(event.ChannelID, event.CreateAt)
+		u.saveLastViewedAt(event.ChannelID, createAt)
 	})
 
 	return true
@@ -1774,7 +1786,7 @@ func (u *User) handleReactionEvent(event any) bool {
 
 	if u.hasSharedCfg() && u.sharedCfg().HideReactions {
 		logger.Debug("Not showing reaction: " + text + reaction)
-		u.saveLastViewedAt(channelID)
+		u.saveLastViewedAfterFlush(channelID)
 
 		return true
 	}
@@ -3871,6 +3883,7 @@ func (u *User) loginTo(protocol string) error {
 		u.stopEventLoop()
 		u.finishOutboundSession()
 		u.flushLastViewedAt()
+		u.saveGlobalLastEventTime(u.lastEventTime.Load())
 		u.resetReplayState()
 
 		u.eventLoopMutex.Lock()
@@ -3945,6 +3958,7 @@ func (u *User) logoutFrom(protocol string) error {
 		u.stopEventLoop()
 		u.finishOutboundSession()
 		u.flushLastViewedAt()
+		u.saveGlobalLastEventTime(u.lastEventTime.Load())
 
 		u.eventLoopMutex.Lock()
 		if u.br == br {
