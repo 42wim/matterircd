@@ -444,19 +444,25 @@ func (u *User) afterOutboundFlushForSession(gen uint64, fn func(error)) {
 		return
 	}
 
+	var once sync.Once
+
+	invoke := func(cbErr error) {
+		u.writeCallbackMu.Lock()
+		if u.writeSessionGen.Load() == gen {
+			once.Do(func() {
+				fn(cbErr)
+			})
+		}
+		u.writeCallbackMu.Unlock()
+	}
+
 	err := u.enqueueLocked(ch, stop, ctxDone, outboundWrite{
-		onFlush: func(flushErr error) {
-			u.writeCallbackMu.Lock()
-			if u.writeSessionGen.Load() == gen {
-				fn(flushErr)
-			}
-			u.writeCallbackMu.Unlock()
-		},
+		onFlush: invoke,
 	})
 	u.writeMu.Unlock()
 
 	if err != nil {
-		fn(err)
+		invoke(err)
 	}
 }
 
