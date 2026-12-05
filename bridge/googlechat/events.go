@@ -73,9 +73,10 @@ func (g *GoogleChat) dispatchClientMessage(msg *googlechatclient.Message) {
 	case googlechatclient.EventPresenceChange:
 		g.handlePresenceChange(msg)
 	case googlechatclient.EventConnected:
-		g.connected.Store(true)
+		g.connected.Store(!g.authExpired.Load())
 	case googlechatclient.EventDisconnected:
 		if errors.Is(msg.Err, googlechatclient.ErrAuthExpired) {
+			g.authExpired.Store(true)
 			g.connected.Store(false)
 		}
 
