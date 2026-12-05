@@ -2330,12 +2330,21 @@ func TestUserAsyncWriteLoopUnblocksFullQueueOnClose(t *testing.T) {
 	br := &replayTestBridge{protocol: serviceMattermost}
 	u, _ := newTestUserBridge(t, "", br)
 
+	// Join a channel before swapping in the blocked Conn so Close exercises ch.Part
+	// with a full outbound queue and stalled socket.
+	ch := u.Srv.Channel(testAsyncChan)
+
+	err := ch.Join(u)
+	if err != nil {
+		t.Fatalf("unexpected Join error: %v", err)
+	}
+
 	bc := newBlockingWriteConn()
 	u.Conn = bc
 	u.startWriteLoopWithSize(1)
 
 	// First message enters writeLoop and blocks on bc.block; second fills the 1-slot buffer.
-	err := u.Encode(&irc.Message{Command: irc.PRIVMSG, Params: []string{testAsyncChan}, Trailing: "m1"})
+	err = u.Encode(&irc.Message{Command: irc.PRIVMSG, Params: []string{testAsyncChan}, Trailing: "m1"})
 	if err != nil {
 		t.Fatalf("unexpected Encode error for m1: %v", err)
 	}
@@ -2377,14 +2386,16 @@ func TestUserAsyncWriteLoopSurfacesWriteError(t *testing.T) {
 
 	bc := newBlockingWriteConn()
 	bc.failErr = errors.New("broken pipe")
-	close(bc.block)
 	u.Conn = bc
 	u.startWriteLoopWithSize(8)
 
+	// Keep bc.block open until the first Encode returns so error propagation is deterministic.
 	err := u.Encode(&irc.Message{Command: irc.PRIVMSG, Params: []string{testAsyncChan}, Trailing: "fail1"})
 	if err != nil {
 		t.Fatalf("unexpected Encode error for fail1: %v", err)
 	}
+
+	close(bc.block)
 
 	var surfaced error
 
@@ -2406,4 +2417,53 @@ func TestUserAsyncWriteLoopSurfacesWriteError(t *testing.T) {
 	if err != nil {
 		t.Fatalf("unexpected Close error: %v", err)
 	}
+}
+
+func TestUserAsyncWriteLoopCursorAdvancesOnlyAfterSocketWrite(t *testing.T) {
+	const chID = "ch-async-cursor"
+
+	br := &replayTestBridge{protocol: serviceMattermost}
+	u, db := newTestUserBridge(t, "", br)
+
+	const seededTS = int64(1000)
+	u.saveLastViewedAt(chID, seededTS)
+	u.flushLastViewedAt()
+
+	bc := newBlockingWriteConn()
+	bc.failErr = errors.New("broken pipe")
+	u.Conn = bc
+	u.startWriteLoopWithSize(16)
+
+	peer := &bridge.UserInfo{Nick: "asyncpeer", User: "u1"}
+	u.dispatchEvent(&bridge.Event{
+		Data: &bridge.ChannelMessageEvent{
+			Text:      "will-fail",
+			ChannelID: chID,
+			MessageID: "p1",
+			Event:     testEventPosted,
+			CreateAt:  2000,
+			Sender:    peer,
+		},
+	})
+
+	// Release the blocked writer and flush so writeLoop runs both onFlush callbacks
+	// (saveLastViewedAt and updateLastEventTime) before Close; neither may advance.
+	close(bc.block)
+
+	flushErr := u.flushOutbound()
+	if flushErr == nil || flushErr.Error() != "broken pipe" {
+		t.Fatalf("expected broken pipe from flushOutbound, got %v", flushErr)
+	}
+
+	err := u.Close()
+	if err != nil {
+		t.Fatalf("unexpected Close error: %v", err)
+	}
+
+	u.flushLastViewedAt()
+
+	ts, ok := readSavedLastViewed(t, db, u, chID)
+	assert.True(t, ok)
+	assert.Equal(t, seededTS, ts)
+	assert.Equal(t, int64(0), u.lastEventTime.Load())
 }

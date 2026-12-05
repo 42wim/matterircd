@@ -473,13 +473,21 @@ func (u *User) dispatchEvent(event *bridge.Event) (dispatchStatus, int64) {
 			return dispatchWriteFailed, 0
 		}
 
-		u.updateLastEventTime(e.CreateAt)
+		u.afterOutboundFlush(func(err error) {
+			if err == nil {
+				u.updateLastEventTime(e.CreateAt)
+			}
+		})
 	case *bridge.DirectMessageEvent:
 		if !u.handleDirectMessageEvent(e) {
 			return dispatchWriteFailed, 0
 		}
 
-		u.updateLastEventTime(e.CreateAt)
+		u.afterOutboundFlush(func(err error) {
+			if err == nil {
+				u.updateLastEventTime(e.CreateAt)
+			}
+		})
 	case *bridge.ChannelTopicEvent:
 		if !u.handleChannelTopicEvent(e) {
 			return dispatchWriteFailed, 0
@@ -494,13 +502,21 @@ func (u *User) dispatchEvent(event *bridge.Event) (dispatchStatus, int64) {
 			return status, failedSince
 		}
 
-		u.updateLastEventTime(e.CreateAt)
+		u.afterOutboundFlush(func(err error) {
+			if err == nil {
+				u.updateLastEventTime(e.CreateAt)
+			}
+		})
 	case *bridge.ChannelRemoveEvent:
 		if !u.handleChannelRemoveEvent(e) {
 			return dispatchWriteFailed, 0
 		}
 
-		u.updateLastEventTime(e.CreateAt)
+		u.afterOutboundFlush(func(err error) {
+			if err == nil {
+				u.updateLastEventTime(e.CreateAt)
+			}
+		})
 	case *bridge.ChannelInviteEvent:
 		u.handleChannelInviteEvent(e)
 	case *bridge.ChannelCreateEvent:
@@ -711,6 +727,14 @@ func (u *User) maybePushDMTopicForUser(userID, peerNick string) {
 	}
 }
 
+func (u *User) saveLastViewedAfterFlush(channelID string) {
+	u.afterOutboundFlush(func(err error) {
+		if err == nil {
+			u.saveLastViewedAt(channelID)
+		}
+	})
+}
+
 func (u *User) handleChannelTopicEvent(event *bridge.ChannelTopicEvent) bool {
 	if dmNick, isDM := u.resolveDMTopicTarget(event.ChannelID, event.UserID); isDM {
 		if dmNick != "" {
@@ -720,7 +744,7 @@ func (u *User) handleChannelTopicEvent(event *bridge.ChannelTopicEvent) bool {
 			}
 		}
 
-		u.saveLastViewedAt(event.ChannelID)
+		u.saveLastViewedAfterFlush(event.ChannelID)
 
 		return true
 	}
@@ -760,7 +784,7 @@ func (u *User) handleChannelTopicEvent(event *bridge.ChannelTopicEvent) bool {
 			return false
 		}
 
-		u.saveLastViewedAt(event.ChannelID)
+		u.saveLastViewedAfterFlush(event.ChannelID)
 
 		return true
 	}
@@ -990,11 +1014,17 @@ func (u *User) handleDirectMessageEvent(event *bridge.DirectMessageEvent) bool {
 		u.maybePushDMTopic(event.ChannelID, u.dmPeerNick(event.Sender, event.Receiver))
 	}
 
-	if u.hasSharedCfg() && !u.sharedCfg().DisableAutoView {
-		u.updateLastViewed(event.ChannelID)
-	}
+	u.afterOutboundFlush(func(err error) {
+		if err != nil {
+			return
+		}
 
-	u.saveLastViewedAt(event.ChannelID, event.CreateAt)
+		if u.hasSharedCfg() && !u.sharedCfg().DisableAutoView {
+			u.updateLastViewed(event.ChannelID)
+		}
+
+		u.saveLastViewedAt(event.ChannelID, event.CreateAt)
+	})
 
 	return true
 }
@@ -1068,12 +1098,20 @@ func (u *User) handleChannelAddEvent(event *bridge.ChannelAddEvent) (dispatchSta
 		return dispatchHistoryFailed, historyFailedSince
 	}
 
-	// Marking a room we're not in as read would clear unseen history.
-	if u.hasSharedCfg() && !u.sharedCfg().DisableAutoView && ch.HasUser(u) {
-		u.updateLastViewed(event.ChannelID)
-	}
+	hasUser := ch.HasUser(u)
 
-	u.saveLastViewedAt(event.ChannelID, event.CreateAt)
+	u.afterOutboundFlush(func(err error) {
+		if err != nil {
+			return
+		}
+
+		// Marking a room we're not in as read would clear unseen history.
+		if u.hasSharedCfg() && !u.sharedCfg().DisableAutoView && hasUser {
+			u.updateLastViewed(event.ChannelID)
+		}
+
+		u.saveLastViewedAt(event.ChannelID, event.CreateAt)
+	})
 
 	return dispatchOK, 0
 }
@@ -1153,7 +1191,11 @@ func (u *User) handleChannelRemoveEvent(event *bridge.ChannelRemoveEvent) bool {
 		}
 	}
 
-	u.saveLastViewedAt(event.ChannelID, event.CreateAt)
+	u.afterOutboundFlush(func(err error) {
+		if err == nil {
+			u.saveLastViewedAt(event.ChannelID, event.CreateAt)
+		}
+	})
 
 	return true
 }
@@ -1409,11 +1451,17 @@ func (u *User) handleChannelMessageEvent(event *bridge.ChannelMessageEvent) bool
 		return false
 	}
 
-	if u.hasSharedCfg() && !u.sharedCfg().DisableAutoView {
-		u.updateLastViewed(event.ChannelID)
-	}
+	u.afterOutboundFlush(func(err error) {
+		if err != nil {
+			return
+		}
 
-	u.saveLastViewedAt(event.ChannelID, event.CreateAt)
+		if u.hasSharedCfg() && !u.sharedCfg().DisableAutoView {
+			u.updateLastViewed(event.ChannelID)
+		}
+
+		u.saveLastViewedAt(event.ChannelID, event.CreateAt)
+	})
 
 	return true
 }
@@ -1739,7 +1787,7 @@ func (u *User) handleReactionEvent(event any) bool {
 			return false
 		}
 
-		u.saveLastViewedAt(channelID)
+		u.saveLastViewedAfterFlush(channelID)
 
 		return true
 	}
@@ -1758,7 +1806,7 @@ func (u *User) handleReactionEvent(event any) bool {
 		return false
 	}
 
-	u.saveLastViewedAt(channelID)
+	u.saveLastViewedAfterFlush(channelID)
 
 	return true
 }
@@ -3337,6 +3385,11 @@ func (u *User) replayHistoryEvents(brchannel *bridge.ChannelInfo, since int64, l
 		if dmNick, isDM := u.resolveDMTopicTarget(brchannel.ID, ""); isDM && dmNick != "" {
 			u.maybePushDMTopic(brchannel.ID, dmNick)
 		}
+	}
+
+	err := u.flushOutbound()
+	if err != nil {
+		return res, false
 	}
 
 	return res, true
