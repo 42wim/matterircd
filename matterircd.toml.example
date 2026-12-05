@@ -823,14 +823,17 @@ gops = false
 # Disable Signal support (default false)
 #Disable = false
 # Path to the SQLite database storing linked Signal device keys and Double Ratchet sessions (mode 0600, default "matterircd-signal.db")
+# Note: signalmeow also transiently buffers incoming decrypted events in this SQLite DB/WAL before delivery; keep it restricted to 0600.
 #StateSaveFile = "~/.local/share/matterircd/matterircd-signal.db"
 # Linked device name shown in Signal -> Settings -> Linked Devices (default "matterircd")
 #DeviceName = "matterircd"
 # Default Signal account (E.164 phone number or ACI UUID) when multiple devices exist in StateSaveFile (default "")
 #DefaultAccount = "+15551234567"
+# IRC nicks allowed to run /msg signal link and /msg signal login against StateSaveFile (required when bound to a non-loopback address; default [])
+#AllowedNicks = ["myircnick"]
 # Send read receipts when viewing channels/DMs (default false)
 #SendReadReceipts = false
-# Maximum in-memory messages retained per conversation for scrollback/replay (no messages are written to disk; default 200)
+# Reserved for upcoming in-memory scrollback/replay support (currently unused; default 200)
 #HistoryMaxPerChannel = 200
 #ForceSyncOnReconnect = false
 

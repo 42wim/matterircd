@@ -360,7 +360,7 @@ make build-signal
 /msg signal login [account]
 ```
 
-Once linked, subsequent reconnects only require `/msg signal login`. Setting `PartFake = true` under `[signal]` is recommended so `/part` closes a channel locally without leaving the Signal group.
+Once linked, subsequent reconnects only require `/msg signal login`. Setting `PartFake = true` under `[signal]` is recommended so `/part` closes a channel locally without leaving the Signal group. When `matterircd` listens on a non-loopback address, set `AllowedNicks` under `[signal]` to restrict which IRC nicks may link or log in against `StateSaveFile`.
 
 ### Mastodon user commands
 

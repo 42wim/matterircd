@@ -313,6 +313,7 @@ type SignalConfig struct {
 	StateSaveFile        string
 	DefaultAccount       string
 	DeviceName           string
+	AllowedNicks         []string
 	SendReadReceipts     bool
 	HistoryMaxPerChannel int
 }
@@ -686,6 +687,7 @@ func (c *Config) buildRuntimeCfg() *RuntimeConfig {
 			StateSaveFile:        expandHomePath(c.v.GetString("signal.StateSaveFile")),
 			DefaultAccount:       c.v.GetString("signal.DefaultAccount"),
 			DeviceName:           c.v.GetString("signal.DeviceName"),
+			AllowedNicks:         append([]string(nil), c.v.GetStringSlice("signal.AllowedNicks")...),
 			SendReadReceipts:     c.v.GetBool("signal.SendReadReceipts"),
 			HistoryMaxPerChannel: c.v.GetInt("signal.HistoryMaxPerChannel"),
 		},

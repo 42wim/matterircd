@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
+	"os"
 	"regexp"
 	"slices"
 	"strconv"
@@ -222,9 +224,57 @@ func loginGoogleChat(u *User, toUser *User, args []string) {
 	loginExperimentalService(u, toUser, serviceGoogleChat, "Google Chat", googleChatLoginUsage, u.cfg.GoogleChat().Bridge.Disable, cred, ok)
 }
 
+func isLoopbackBind(addr string) bool {
+	addr = strings.TrimSpace(addr)
+	if addr == "" || strings.ContainsRune(addr, os.PathSeparator) {
+		return true
+	}
+
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		host = addr
+	}
+
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+
+	ip := net.ParseIP(host)
+
+	return ip != nil && ip.IsLoopback()
+}
+
+func checkSignalAccess(u *User) error {
+	rc := u.cfg.Current()
+	allowed := rc.Signal.AllowedNicks
+
+	if len(allowed) > 0 {
+		for _, nick := range allowed {
+			if strings.EqualFold(strings.TrimSpace(nick), u.Nick) {
+				return nil
+			}
+		}
+
+		return fmt.Errorf("signal: IRC nick %q is not in [signal] AllowedNicks", u.Nick)
+	}
+
+	if !isLoopbackBind(rc.Bind) || !isLoopbackBind(rc.TLSBind) {
+		return errors.New("signal: [signal] AllowedNicks must be configured when matterircd is bound to a non-loopback address")
+	}
+
+	return nil
+}
+
 func loginSignal(u *User, toUser *User, args []string) {
 	if !signal.Enabled() {
 		u.respondService(toUser, signal.ErrNotCompiled.Error(), serviceSignal)
+
+		return
+	}
+
+	err := checkSignalAccess(u)
+	if err != nil {
+		u.respondService(toUser, err.Error(), serviceSignal)
 
 		return
 	}
@@ -263,6 +313,13 @@ func linkSignal(u *User, toUser *User, args []string, service string) {
 
 	if u.cfg.Signal().Bridge.Disable {
 		u.respondService(toUser, "Signal support is disabled", serviceSignal)
+
+		return
+	}
+
+	err := checkSignalAccess(u)
+	if err != nil {
+		u.respondService(toUser, err.Error(), serviceSignal)
 
 		return
 	}
