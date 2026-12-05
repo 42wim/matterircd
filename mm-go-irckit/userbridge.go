@@ -1150,7 +1150,6 @@ func (u *User) handleChannelAddEvent(sessionGen uint64, event *bridge.ChannelAdd
 		return dispatchHistoryFailed, historyFailedSince
 	}
 
-	hasUser := ch.HasUser(u)
 	createAt := resolveEventCreateAt(event.CreateAt)
 
 	u.afterOutboundFlushForSession(sessionGen, func(err error) {
@@ -1159,7 +1158,7 @@ func (u *User) handleChannelAddEvent(sessionGen uint64, event *bridge.ChannelAdd
 		}
 
 		// Marking a room we're not in as read would clear unseen history.
-		if u.hasSharedCfg() && !u.sharedCfg().DisableAutoView && hasUser {
+		if u.hasSharedCfg() && !u.sharedCfg().DisableAutoView && ch.HasUser(u) {
 			u.updateLastViewed(event.ChannelID)
 		}
 
