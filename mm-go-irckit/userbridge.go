@@ -2953,6 +2953,7 @@ func (u *User) addUserToChannelWorkerWithMode(channels <-chan *bridge.ChannelInf
 			}
 
 			_, startFailRev, _ := u.replayFailureState(brchannel.ID)
+			recoverySince := int64(0)
 
 			if u.isReplayExcluded(brchannel, channelName) {
 				logger.Debugf("Skipping history replay for excluded channel %s (%s)", channelName, brchannel.ID)
@@ -2966,6 +2967,8 @@ func (u *User) addUserToChannelWorkerWithMode(channels <-chan *bridge.ChannelInf
 					continue
 				}
 
+				recoverySince = since
+
 				stats.addSynced(u.isAnyDMChannel(brchannel), res)
 			}
 
@@ -2973,7 +2976,7 @@ func (u *User) addUserToChannelWorkerWithMode(channels <-chan *bridge.ChannelInf
 			postDrain := &replayPostDrain{
 				updateLastViewed: shouldAutoView,
 				saveLastViewed:   true,
-				recoverySince:    since,
+				recoverySince:    recoverySince,
 				failRev:          startFailRev,
 			}
 

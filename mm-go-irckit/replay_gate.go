@@ -5,6 +5,7 @@ import (
 	"context"
 	"maps"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/42wim/matterircd/bridge"
@@ -371,9 +372,9 @@ func (u *User) releaseReplayGateLocked(channelID string, replayFailed bool, fail
 		return true, false
 	}
 
-	saveNow := !replayFailed && !gate.replayFailed && postDrain != nil
+	saveNow := !replayFailed && !gate.replayFailed && !gate.drainingHeld && postDrain != nil
 
-	if gate.dedup.empty() && !gate.replayFailed {
+	if gate.dedup.empty() && !gate.replayFailed && !gate.drainingHeld {
 		delete(u.replayGates, channelID)
 	}
 
@@ -551,12 +552,20 @@ func isReplayableHistoryEvent(event *bridge.Event) bool {
 		return false
 	}
 
-	switch event.Data.(type) {
-	case *bridge.ChannelMessageEvent, *bridge.DirectMessageEvent, *bridge.FileEvent:
+	var eventType string
+
+	switch e := event.Data.(type) {
+	case *bridge.ChannelMessageEvent:
+		eventType = e.Event
+	case *bridge.DirectMessageEvent:
+		eventType = e.Event
+	case *bridge.FileEvent:
 		return true
 	default:
 		return false
 	}
+
+	return !strings.HasPrefix(eventType, "post_") && eventType != eventReaction
 }
 
 func (u *User) checkReplayGate(channelID string, event *bridge.Event) (replayBatch, bool) {
@@ -564,7 +573,7 @@ func (u *User) checkReplayGate(channelID string, event *bridge.Event) (replayBat
 
 	if u.pendingReplay[channelID] > 0 {
 		gate := u.ensureReplayGateLocked(channelID)
-		if len(gate.held) < maxReplayHoldPerChannel || !isReplayableHistoryEvent(event) {
+		if len(gate.held) < maxReplayHoldPerChannel || (!isReplayableHistoryEvent(event) && len(gate.held) < maxReplayHoldPerChannel*2) {
 			gate.held = append(gate.held, event)
 			u.pendingReplayMu.Unlock()
 
