@@ -92,6 +92,8 @@ type User struct {
 	writeStopped       atomic.Bool
 	writeSessionGen    atomic.Uint64
 	writeCallbackMu    sync.Mutex
+	writeEnqueueLimit  time.Duration
+	writeFullSince     atomic.Pointer[time.Time]
 	lastWriteErr       atomic.Pointer[error]
 	loginReady         atomic.Bool
 	initialSyncDone    atomic.Bool
@@ -210,9 +212,13 @@ const (
 	writeTimeout         = 10 * time.Second
 	writeQueueSize       = 4096
 	writeCloseDrainLimit = 250 * time.Millisecond
+	writeEnqueueTimeout  = 30 * time.Second
 )
 
-var errWriteClosed = errors.New("irc outbound writer closed")
+var (
+	errWriteClosed    = errors.New("irc outbound writer closed")
+	errWriteQueueFull = errors.New("irc outbound write queue full")
+)
 
 type outboundWrite struct {
 	msg     irc.Message
@@ -292,9 +298,20 @@ func (u *User) writeLoop(ch <-chan outboundWrite, stop <-chan struct{}, done cha
 	for {
 		select {
 		case item := <-ch:
+			if len(ch) <= cap(ch)/2 {
+				u.writeFullSince.Store(nil)
+			}
+
 			batchErr = u.processOutboundWrite(item, batchErr)
 		case <-stop:
+			if batchErr == nil {
+				if errPtr := u.lastWriteErr.Load(); errPtr != nil {
+					batchErr = *errPtr
+				}
+			}
+
 			u.drainWriteQueue(ch, batchErr)
+
 			return
 		}
 	}
@@ -351,26 +368,57 @@ func (u *User) enqueueLocked(ch chan outboundWrite, stop, ctxDone <-chan struct{
 	return u.enqueueLockedWithCancel(ch, stop, ctxDone, nil, item)
 }
 
+func (u *User) enqueueTimeout() time.Duration {
+	if u.writeEnqueueLimit > 0 {
+		return u.writeEnqueueLimit
+	}
+
+	return writeEnqueueTimeout
+}
+
+func (u *User) disconnectWedgedClient(timeout time.Duration) error {
+	err := errWriteQueueFull
+	if u.lastWriteErr.CompareAndSwap(nil, &err) {
+		logger.Warnf("closing wedged IRC client: outbound write queue full for %s", timeout)
+
+		_, _ = u.stopWriteLoop()
+		_ = u.Conn.Close()
+	}
+
+	return err
+}
+
+func (u *User) prepareOutboundMessage(item *outboundWrite) error {
+	if item.onFlush != nil {
+		return nil
+	}
+
+	if errPtr := u.lastWriteErr.Load(); errPtr != nil {
+		return *errPtr
+	}
+
+	if item.msg.Prefix != nil {
+		prefixCopy := *item.msg.Prefix
+		item.msg.Prefix = &prefixCopy
+	}
+
+	if len(item.msg.Params) > 0 {
+		item.msg.Params = append([]string(nil), item.msg.Params...)
+	}
+
+	item.msg.Trailing = strings.TrimRight(item.msg.Trailing, " \t\r\n")
+
+	return nil
+}
+
 func (u *User) enqueueLockedWithCancel(ch chan outboundWrite, stop, ctxDone, cancelDone <-chan struct{}, item outboundWrite) error {
 	if u.writeStopped.Load() {
 		return errWriteClosed
 	}
 
-	if item.onFlush == nil {
-		if errPtr := u.lastWriteErr.Load(); errPtr != nil {
-			return *errPtr
-		}
-
-		if item.msg.Prefix != nil {
-			prefixCopy := *item.msg.Prefix
-			item.msg.Prefix = &prefixCopy
-		}
-
-		if len(item.msg.Params) > 0 {
-			item.msg.Params = append([]string(nil), item.msg.Params...)
-		}
-
-		item.msg.Trailing = strings.TrimRight(item.msg.Trailing, " \t\r\n")
+	err := u.prepareOutboundMessage(&item)
+	if err != nil {
+		return err
 	}
 
 	select {
@@ -379,9 +427,30 @@ func (u *User) enqueueLockedWithCancel(ch chan outboundWrite, stop, ctxDone, can
 			return errWriteClosed
 		}
 
+		if len(ch) <= cap(ch)/2 {
+			u.writeFullSince.Store(nil)
+		}
+
 		return nil
 	default:
 	}
+
+	timeout := u.enqueueTimeout()
+	now := time.Now()
+	u.writeFullSince.CompareAndSwap(nil, &now)
+
+	since := u.writeFullSince.Load()
+	if since == nil {
+		since = &now
+	}
+
+	remaining := timeout - now.Sub(*since)
+	if remaining <= 0 {
+		return u.disconnectWedgedClient(timeout)
+	}
+
+	enqueueTimer := time.NewTimer(remaining)
+	defer enqueueTimer.Stop()
 
 	select {
 	case ch <- item:
@@ -396,6 +465,8 @@ func (u *User) enqueueLockedWithCancel(ch chan outboundWrite, stop, ctxDone, can
 		return context.Canceled
 	case <-cancelDone:
 		return context.Canceled
+	case <-enqueueTimer.C:
+		return u.disconnectWedgedClient(timeout)
 	}
 }
 

@@ -2635,3 +2635,119 @@ func TestUserAsyncWriteLoopDispatchHeldBatchFlushesOutbound(t *testing.T) {
 		t.Fatalf("unexpected Close error: %v", err)
 	}
 }
+
+func TestUserAsyncWriteLoopDisconnectsWedgedClient(t *testing.T) {
+	const testAsyncChan = "#ch"
+
+	br := &replayTestBridge{protocol: serviceMattermost}
+	u, _ := newTestUserBridge(t, "", br)
+
+	bc := newBlockingWriteConn()
+	u.Conn = bc
+	u.writeEnqueueLimit = 50 * time.Millisecond
+	u.startWriteLoopWithSize(1)
+
+	// m1 enters writeLoop and blocks on bc.block; m2 fills the 1-slot queue.
+	err := u.Encode(&irc.Message{Command: irc.PRIVMSG, Params: []string{testAsyncChan}, Trailing: "m1"})
+	if err != nil {
+		t.Fatalf("unexpected Encode error for m1: %v", err)
+	}
+
+	err = u.Encode(&irc.Message{Command: irc.PRIVMSG, Params: []string{testAsyncChan}, Trailing: "m2"})
+	if err != nil {
+		t.Fatalf("unexpected Encode error for m2: %v", err)
+	}
+
+	// m3 hits the full queue, exceeds writeEnqueueLimit, and triggers wedged-client disconnect.
+	err = u.Encode(&irc.Message{Command: irc.PRIVMSG, Params: []string{testAsyncChan}, Trailing: "m3"})
+	if !errors.Is(err, errWriteQueueFull) {
+		t.Fatalf("expected errWriteQueueFull, got %v", err)
+	}
+
+	select {
+	case <-bc.closed:
+	case <-time.After(time.Second):
+		t.Fatal("expected underlying Conn to be closed for wedged client")
+	}
+
+	err = u.Close()
+	if err != nil {
+		t.Fatalf("unexpected Close error: %v", err)
+	}
+}
+
+type slowWriteConn struct {
+	delay  time.Duration
+	closed chan struct{}
+	once   sync.Once
+}
+
+func newSlowWriteConn(delay time.Duration) *slowWriteConn {
+	return &slowWriteConn{
+		delay:  delay,
+		closed: make(chan struct{}),
+	}
+}
+
+func (c *slowWriteConn) Close() error {
+	c.once.Do(func() {
+		close(c.closed)
+	})
+
+	return nil
+}
+
+func (c *slowWriteConn) Encode(*irc.Message) error {
+	select {
+	case <-c.closed:
+		return io.ErrClosedPipe
+	case <-time.After(c.delay):
+		return nil
+	}
+}
+
+func (c *slowWriteConn) Decode() (*irc.Message, error) {
+	<-c.closed
+	return nil, io.EOF
+}
+
+func (c *slowWriteConn) ResolveHost() string              { return "localhost" }
+func (c *slowWriteConn) SetWriteDeadline(time.Time) error { return nil }
+
+func TestUserAsyncWriteLoopDisconnectsSlowDrainingClient(t *testing.T) {
+	const testAsyncChan = "#ch"
+
+	br := &replayTestBridge{protocol: serviceMattermost}
+	u, _ := newTestUserBridge(t, "", br)
+
+	// Each write takes 20ms (< 60ms writeEnqueueLimit), so individual enqueues succeed,
+	// but sustained backpressure across enqueues must still disconnect the client.
+	sc := newSlowWriteConn(20 * time.Millisecond)
+	u.Conn = sc
+	u.writeEnqueueLimit = 60 * time.Millisecond
+	u.startWriteLoopWithSize(2)
+
+	var gotErr error
+
+	for range 20 {
+		gotErr = u.Encode(&irc.Message{Command: irc.PRIVMSG, Params: []string{testAsyncChan}, Trailing: "slow"})
+		if gotErr != nil {
+			break
+		}
+	}
+
+	if !errors.Is(gotErr, errWriteQueueFull) {
+		t.Fatalf("expected errWriteQueueFull for slow-draining client, got %v", gotErr)
+	}
+
+	select {
+	case <-sc.closed:
+	case <-time.After(time.Second):
+		t.Fatal("expected underlying Conn to be closed for slow-draining client")
+	}
+
+	err := u.Close()
+	if err != nil {
+		t.Fatalf("unexpected Close error: %v", err)
+	}
+}
