@@ -2210,4 +2210,16 @@ func TestReplayGateSyncRecoveryCoverageAndTriggerWriteFailure(t *testing.T) {
 	ts, ok := readSavedLastViewed(t, db, u, chID)
 	assert.True(t, ok)
 	assert.Equal(t, seededTS, ts)
+
+	// Merging an unknown failure boundary (0) with a timestamped failure in either
+	// order must preserve the unknown boundary so later syncs cannot clear protection.
+	const chUnknown = "ch-unknown-merge"
+
+	chUnknownInfo := &bridge.ChannelInfo{ID: chUnknown, Name: chUnknown}
+	gen = u.markPendingReplay([]*bridge.ChannelInfo{chUnknownInfo})
+	assert.False(t, u.finishPendingReplay(gen, chUnknown, true, 0, nil))
+	u.finishHeldDrain(chUnknown, u.currentReplayGen(), false, true, 1000, nil)
+	gen = u.markPendingReplay([]*bridge.ChannelInfo{chUnknownInfo})
+	assert.False(t, u.finishPendingReplay(gen, chUnknown, false, 0, &replayPostDrain{saveLastViewed: true, recoverySince: 1}))
+	assert.True(t, u.isReplayCursorProtected(chUnknown))
 }

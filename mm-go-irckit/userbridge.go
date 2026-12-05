@@ -443,8 +443,8 @@ func (u *User) drainReadyReplayQueues(ctx context.Context) {
 		}
 
 		completed, drainFailed, failedSince := u.dispatchHeldBatch(ctx, batch)
-		u.endChannelDispatch()
 		u.finishHeldDrain(batch.channelID, batch.gen, completed, drainFailed, failedSince, batch.postDrain)
+		u.endChannelDispatch()
 	}
 }
 

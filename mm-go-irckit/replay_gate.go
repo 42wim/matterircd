@@ -311,14 +311,25 @@ func (u *User) isReplayCursorProtected(channelID string) bool {
 	return false
 }
 
+func latchReplayFailureLocked(gate *replayGate, failedSince int64) {
+	if !gate.replayFailed {
+		gate.replayFailed = true
+		gate.failedSince = max(failedSince, 0)
+
+		return
+	}
+
+	if failedSince <= 0 || gate.failedSince <= 0 {
+		gate.failedSince = 0
+	} else if failedSince < gate.failedSince {
+		gate.failedSince = failedSince
+	}
+}
+
 func applyReplayOutcomeLocked(gate *replayGate, replayFailed bool, failedSince int64, postDrain *replayPostDrain) {
 	if replayFailed {
-		gate.replayFailed = true
 		gate.postDrain = nil
-
-		if failedSince > 0 && (gate.failedSince == 0 || failedSince < gate.failedSince) {
-			gate.failedSince = failedSince
-		}
+		latchReplayFailureLocked(gate, failedSince)
 
 		return
 	}
@@ -447,11 +458,7 @@ func (u *User) finishHeldDrain(channelID string, gen uint64, completed, drainFai
 	gate := u.replayGates[channelID]
 	if drainFailed {
 		gate = u.ensureReplayGateLocked(channelID)
-		gate.replayFailed = true
-
-		if failedSince > 0 && (gate.failedSince == 0 || failedSince < gate.failedSince) {
-			gate.failedSince = failedSince
-		}
+		latchReplayFailureLocked(gate, failedSince)
 	}
 
 	if gate != nil {
