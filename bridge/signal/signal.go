@@ -90,15 +90,14 @@ func resolveStatePath(rc *config.RuntimeConfig) string {
 	return defaultStateSaveFile
 }
 
-// Link performs secondary-device provisioning for Signal and persists the linked
-// device to the configured StateSaveFile.
+// Link performs secondary-device provisioning for Signal, persists the linked
+// device to StateSaveFile, and returns the linked user and generated login password.
 func Link(
 	ctx context.Context,
 	cfg *config.Config,
-	password string,
 	deviceName string,
 	onLinkPrompt func(string),
-) (*signalclient.User, error) {
+) (*signalclient.User, string, error) {
 	rc := cfg.Current()
 	initLogger(rc)
 
@@ -109,7 +108,6 @@ func Link(
 
 	sc := signalclient.New(signalclient.Credentials{
 		StatePath:  resolveStatePath(rc),
-		Password:   password,
 		DeviceName: name,
 	})
 	applyClientLogLevels(sc, rc)

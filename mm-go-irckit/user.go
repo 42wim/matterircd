@@ -1238,6 +1238,7 @@ func isSensitiveServiceMsg(msg *irc.Message) bool {
 
 	return (lower != "login ok" && strings.HasPrefix(lower, "login ")) ||
 		strings.HasPrefix(lower, "link ") ||
+		strings.Contains(lower, "save this login password:") ||
 		strings.Contains(lower, "token") ||
 		strings.Contains(lower, "sapisid") ||
 		strings.Contains(lower, "xoxp-") ||

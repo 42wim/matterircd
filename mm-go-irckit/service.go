@@ -209,8 +209,8 @@ const (
 	loginArgCookie       = "cookie"
 	msTeamsLoginUsage    = "usage: LOGIN [work|personal|<tenant>] | LOGIN refresh <refresh_token> [work|personal|<tenant>] | LOGIN token <skypetoken> [chat_service_url]"
 	googleChatLoginUsage = "usage: LOGIN [work|personal|<authuser>] | LOGIN cookie <cookie_string_or_json> [work|personal]"
-	signalLoginUsage     = "usage: LOGIN <password> [account] (link first with /msg signal link <password> [device_name])"
-	signalLinkUsage      = "usage: LINK <password> [device_name]"
+	signalLoginUsage     = "usage: LOGIN <password> [account] (link first with /msg signal link [device_name])"
+	signalLinkUsage      = "usage: LINK [device_name]"
 )
 
 func loginMSTeams(u *User, toUser *User, args []string) {
@@ -268,7 +268,7 @@ func linkSignal(u *User, toUser *User, args []string, service string) {
 		return
 	}
 
-	if len(args) < 1 || len(args) > 2 || strings.EqualFold(args[0], helpArg) {
+	if len(args) > 1 || (len(args) == 1 && strings.EqualFold(args[0], helpArg)) {
 		u.respondService(toUser, signalLinkUsage, serviceSignal)
 
 		return
@@ -281,25 +281,23 @@ func linkSignal(u *User, toUser *User, args []string, service string) {
 	}
 	defer u.inprogress.Store(false)
 
-	password := args[0]
 	deviceName := ""
-
-	if len(args) > 1 {
-		deviceName = args[1]
+	if len(args) == 1 {
+		deviceName = args[0]
 	}
 
 	onLinkPrompt := func(uri string) {
 		u.sendServerNotice("Link Signal device with URI: "+uri, serviceSignal)
 	}
 
-	user, err := signal.Link(u.ctx, u.cfg, password, deviceName, onLinkPrompt)
+	user, password, err := signal.Link(u.ctx, u.cfg, deviceName, onLinkPrompt)
 	if err != nil {
 		u.respondService(toUser, err.Error(), serviceSignal)
 
 		return
 	}
 
-	u.respondService(toUser, fmt.Sprintf("Signal device linked for %s (%s). Run LOGIN <password> to connect.", user.PhoneNumber, user.ACI), serviceSignal)
+	u.respondService(toUser, fmt.Sprintf("Signal device linked for %s (%s). Save this login password: %s (use LOGIN <password> [%s])", user.PhoneNumber, user.ACI, password, user.PhoneNumber), serviceSignal)
 }
 
 func loginExperimentalService(u *User, toUser *User, service, displayName, usage string, disabled bool, cred bridge.Credentials, ok bool) {
@@ -1766,7 +1764,7 @@ var cmds = map[string]Command{
 	"tldr":             {handler: summarize, login: true, minParams: 1, maxParams: 5},
 	"updatelastviewed": {handler: updatelastviewed, login: true, minParams: 1, maxParams: 1},
 	"verify":           {handler: verify, login: true, minParams: 1, maxParams: 2},
-	"link":             {handler: linkSignal, login: false, minParams: 1, maxParams: 2},
+	"link":             {handler: linkSignal, login: false, minParams: 0, maxParams: 1},
 }
 
 func (u *User) handleServiceBot(service string, toUser *User, msg string) {

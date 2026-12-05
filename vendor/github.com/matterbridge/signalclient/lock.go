@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"syscall"
 )
@@ -22,29 +23,31 @@ type sessionLock struct {
 	lockFile  *os.File
 }
 
-func acquireSessionLock(statePath string) (*sessionLock, error) {
+func acquireSessionLock(statePath, accountKey string) (*sessionLock, error) {
 	absPath, err := filepath.Abs(statePath)
 	if err != nil {
 		return nil, fmt.Errorf("signalclient: resolve state path: %w", err)
 	}
 
+	lockKey := absPath + ":" + accountKey
+
 	activeStateMu.Lock()
-	if _, exists := activeStateLocks[absPath]; exists {
+	if _, exists := activeStateLocks[lockKey]; exists {
 		activeStateMu.Unlock()
 
 		return nil, ErrSessionLocked
 	}
 
-	activeStateLocks[absPath] = struct{}{}
+	activeStateLocks[lockKey] = struct{}{}
 	activeStateMu.Unlock()
 
-	lockPath := absPath + ".lock"
+	lockPath := absPath + "." + sanitizeLockKey(accountKey) + ".lock"
 
 	dir := filepath.Dir(lockPath)
 	if dir != "" {
 		mkdirErr := os.MkdirAll(dir, 0o700)
 		if mkdirErr != nil {
-			releaseInProcessLock(absPath)
+			releaseInProcessLock(lockKey)
 
 			return nil, fmt.Errorf("signalclient: create state directory: %w", mkdirErr)
 		}
@@ -52,7 +55,7 @@ func acquireSessionLock(statePath string) (*sessionLock, error) {
 
 	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
-		releaseInProcessLock(absPath)
+		releaseInProcessLock(lockKey)
 
 		return nil, fmt.Errorf("signalclient: open lock file: %w", err)
 	}
@@ -60,15 +63,32 @@ func acquireSessionLock(statePath string) (*sessionLock, error) {
 	err = syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
 	if err != nil {
 		_ = f.Close()
-		releaseInProcessLock(absPath)
+		releaseInProcessLock(lockKey)
 
 		return nil, ErrSessionLocked
 	}
 
 	return &sessionLock{
-		cleanPath: absPath,
+		cleanPath: lockKey,
 		lockFile:  f,
 	}, nil
+}
+
+func sanitizeLockKey(key string) string {
+	var b strings.Builder
+
+	for i := range len(key) {
+		c := key[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' {
+			b.WriteByte(c)
+		}
+	}
+
+	if b.Len() == 0 {
+		return "default"
+	}
+
+	return b.String()
 }
 
 func (l *sessionLock) Release() {

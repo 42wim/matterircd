@@ -159,29 +159,20 @@ func (c *Client) Login(ctx context.Context) error {
 		return errors.New("signalclient: StatePath must be configured")
 	}
 
-	lock, err := acquireSessionLock(c.cred.StatePath)
-	if err != nil {
-		return err
-	}
-
 	rawDB, container, err := c.openStore(ctx, c.cred.StatePath)
 	if err != nil {
-		lock.Release()
-
 		return err
 	}
 
 	device, err := c.loadDevice(ctx, container, c.cred.Account)
 	if err != nil {
 		_ = rawDB.Close()
-		lock.Release()
 
 		return err
 	}
 
 	if device == nil {
 		_ = rawDB.Close()
-		lock.Release()
 
 		return ErrNotLinked
 	}
@@ -189,7 +180,13 @@ func (c *Client) Login(ctx context.Context) error {
 	err = verifyDevicePassword(ctx, rawDB, device.ACI.String(), c.cred.Password)
 	if err != nil {
 		_ = rawDB.Close()
-		lock.Release()
+
+		return err
+	}
+
+	lock, err := acquireSessionLock(c.cred.StatePath, device.ACI.String())
+	if err != nil {
+		_ = rawDB.Close()
 
 		return err
 	}
@@ -337,6 +334,10 @@ func (c *Client) loadDevice(ctx context.Context, container *store.Container, acc
 	}
 
 	if account == "" {
+		if len(devices) > 1 {
+			return nil, errors.New("signalclient: multiple linked devices exist; specify account (phone number or ACI) on LOGIN")
+		}
+
 		return devices[0], nil
 	}
 

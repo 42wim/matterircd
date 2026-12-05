@@ -36,6 +36,17 @@ func ensureAuthTable(ctx context.Context, db *sql.DB) error {
 	return nil
 }
 
+func generatePassword() (string, error) {
+	buf := make([]byte, 24)
+
+	_, err := rand.Read(buf)
+	if err != nil {
+		return "", fmt.Errorf("signalclient: generate password: %w", err)
+	}
+
+	return base64.RawURLEncoding.EncodeToString(buf), nil
+}
+
 func hashPassword(password string) (string, error) {
 	salt := make([]byte, pbkdf2SaltLen)
 

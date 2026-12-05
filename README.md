@@ -349,10 +349,10 @@ make build-signal
 #### 1. Link your Signal mobile device (one-time)
 
 ```
-/msg signal link <password> [device_name]
+/msg signal link [device_name]
 ```
 
-`<password>` sets a per-account password (stored as a salted PBKDF2-SHA256 hash inside `StateSaveFile`) required for future logins to that linked Signal account. `matterircd` sends a server `NOTICE` containing a `sgnl://linkdevice?...` URI. Render it as a QR code in a terminal (e.g. `qrencode -t ansiutf8 'sgnl://linkdevice?...'`) and scan it from your phone via **Signal → Settings → Linked Devices → Link New Device**. Device keys are persisted to `matterircd-signal.db` (or `[signal] StateSaveFile` in `matterircd.toml`).
+`matterircd` sends a server `NOTICE` containing a `sgnl://linkdevice?...` URI. Render it as a QR code in a terminal (e.g. `qrencode -t ansiutf8 'sgnl://linkdevice?...'`) and scan it from your phone via **Signal → Settings → Linked Devices → Link New Device**. Once linked, `matterircd` generates and returns a per-account login password (stored as a salted PBKDF2-SHA256 hash inside `StateSaveFile`) that is required for future logins to that account. Multiple users can link and stay logged in simultaneously against the same `StateSaveFile` (each passing their own `<password>` and `<account>`).
 
 #### 2. Login
 
@@ -360,7 +360,7 @@ make build-signal
 /msg signal login <password> [account]
 ```
 
-Once linked, subsequent reconnects only require `/msg signal login <password>` (or `PASS signal <password>` for auto-login). Setting `PartFake = true` under `[signal]` is recommended so `/part` closes a channel locally without leaving the Signal group.
+Once linked, subsequent reconnects only require `/msg signal login <password> [account]` (or `PASS signal <password> [account]` for auto-login; `[account]` is optional when only one device is linked). Setting `PartFake = true` under `[signal]` is recommended so `/part` closes a channel locally without leaving the Signal group.
 
 ### Mastodon user commands
 

@@ -818,7 +818,7 @@ gops = false
 ##### SIGNAL EXAMPLE ########
 #############################
 # Opt-in build required: make libsignal && make build-signal (AGPL-3.0 when built with -tags signal)
-# Connect to matterircd, link once with /msg signal link <password> [device_name], then /msg signal login <password> [account]
+# Connect to matterircd, link once with /msg signal link [device_name] (returns a generated password), then /msg signal login <password> [account]
 [signal]
 # Disable Signal support (default false)
 #Disable = false

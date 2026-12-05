@@ -34,8 +34,8 @@ func (c *Client) Login(_ context.Context) error {
 	return ErrNotCompiled
 }
 
-func (c *Client) Link(_ context.Context, _ string) (*User, error) {
-	return nil, ErrNotCompiled
+func (c *Client) Link(_ context.Context, _ string) (*User, string, error) {
+	return nil, "", ErrNotCompiled
 }
 
 func (c *Client) Logout(_ context.Context) error {
