@@ -338,8 +338,9 @@ func (u *User) isReplayCursorProtected(channelID string) bool {
 	return false
 }
 
-func latchReplayFailureLocked(gate *replayGate, failedSince int64) {
-	gate.failRev++
+func (u *User) latchReplayFailureLocked(gate *replayGate, failedSince int64) {
+	u.replayFailSeq++
+	gate.failRev = u.replayFailSeq
 
 	if !gate.replayFailed {
 		gate.replayFailed = true
@@ -355,10 +356,10 @@ func latchReplayFailureLocked(gate *replayGate, failedSince int64) {
 	}
 }
 
-func applyReplayOutcomeLocked(gate *replayGate, replayFailed bool, failedSince int64, postDrain *replayPostDrain) {
+func (u *User) applyReplayOutcomeLocked(gate *replayGate, replayFailed bool, failedSince int64, postDrain *replayPostDrain) {
 	if replayFailed {
 		gate.postDrain = nil
-		latchReplayFailureLocked(gate, failedSince)
+		u.latchReplayFailureLocked(gate, failedSince)
 
 		return
 	}
@@ -383,7 +384,7 @@ func (u *User) releaseReplayGateLocked(channelID string, replayFailed bool, fail
 		gate = u.ensureReplayGateLocked(channelID)
 	}
 
-	applyReplayOutcomeLocked(gate, replayFailed, failedSince, postDrain)
+	u.applyReplayOutcomeLocked(gate, replayFailed, failedSince, postDrain)
 
 	if !gate.dedup.empty() {
 		gate.dedupUntil = time.Now().Add(replayDedupTTL)
@@ -437,7 +438,7 @@ func (u *User) finishPendingReplay(gen uint64, channelID string, replayFailed bo
 	if count := u.pendingReplay[channelID]; count > 1 {
 		if replayFailed {
 			gate := u.ensureReplayGateLocked(channelID)
-			applyReplayOutcomeLocked(gate, true, failedSince, nil)
+			u.applyReplayOutcomeLocked(gate, true, failedSince, nil)
 		}
 
 		u.pendingReplay[channelID] = count - 1
@@ -482,7 +483,7 @@ func (u *User) finishHeldDrain(channelID string, gen uint64, completed, drainFai
 	gate := u.replayGates[channelID]
 	if drainFailed {
 		gate = u.ensureReplayGateLocked(channelID)
-		latchReplayFailureLocked(gate, failedSince)
+		u.latchReplayFailureLocked(gate, failedSince)
 	}
 
 	if gate != nil {
@@ -616,7 +617,7 @@ func (u *User) checkReplayGate(channelID string, event *bridge.Event) (replayBat
 		// latch cursor protection at this replayable event's exclusive lower bound so a
 		// later unfiltered replay or manual REPLAY recovers the overflowed tail.
 		gate.postDrain = nil
-		latchReplayFailureLocked(gate, eventFailureSince(event))
+		u.latchReplayFailureLocked(gate, eventFailureSince(event))
 		u.pendingReplayMu.Unlock()
 
 		return replayBatch{}, true

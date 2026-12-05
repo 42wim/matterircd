@@ -126,6 +126,7 @@ type UserBridge struct {
 	dispatchingCh   string
 	dispatchDone    chan struct{}
 	dispatchToken   uint64
+	replayFailSeq   uint64
 
 	repliedMu      sync.Mutex
 	repliedThreads map[string][]string
@@ -292,6 +293,18 @@ const (
 	dispatchWriteFailed
 )
 
+func mergeFailureSince(hadFailure bool, existing, candidate int64) int64 {
+	if !hadFailure {
+		return candidate
+	}
+
+	if existing <= 0 || candidate <= 0 {
+		return 0
+	}
+
+	return min(existing, candidate)
+}
+
 func mergeDispatchOutcome(
 	postDrain *replayPostDrain,
 	event *bridge.Event,
@@ -307,13 +320,13 @@ func mergeDispatchOutcome(
 
 	switch status {
 	case dispatchWriteFailed:
-		failedSince = minPositiveSince(failedSince, minPositiveSince(recoverySince, eventFailureSince(event)))
-		return false, true, failedSince
+		candidate := minPositiveSince(recoverySince, eventFailureSince(event))
+		return false, true, mergeFailureSince(drainFailed, failedSince, candidate)
 	case dispatchHistoryFailed:
 		eventSince := minPositiveSince(dispatchFailedSince, eventFailureSince(event))
-		failedSince = minPositiveSince(failedSince, minPositiveSince(recoverySince, eventSince))
+		candidate := minPositiveSince(recoverySince, eventSince)
 
-		return completed, true, failedSince
+		return completed, true, mergeFailureSince(drainFailed, failedSince, candidate)
 	case dispatchOK:
 		return completed, drainFailed, failedSince
 	default:
@@ -417,14 +430,15 @@ func (u *User) dispatchHeldBatch(ctx context.Context, batch replayBatch) (bool, 
 		status, dispatchFailedSince := u.dispatchEvent(filtered)
 		switch status {
 		case dispatchWriteFailed:
-			failedSince = minPositiveSince(failedSince, minPositiveSince(recoverySince, eventFailureSince(filtered)))
-			return false, true, failedSince
+			candidate := minPositiveSince(recoverySince, eventFailureSince(filtered))
+			return false, true, mergeFailureSince(drainFailed, failedSince, candidate)
 		case dispatchHistoryFailed:
 			// History fetch failed (e.g., self-join JoinReplayDuration), not IRC write:
 			// latch cursor protection while continuing to deliver remaining held events.
-			drainFailed = true
 			eventSince := minPositiveSince(dispatchFailedSince, eventFailureSince(filtered))
-			failedSince = minPositiveSince(failedSince, minPositiveSince(recoverySince, eventSince))
+			candidate := minPositiveSince(recoverySince, eventSince)
+			failedSince = mergeFailureSince(drainFailed, failedSince, candidate)
+			drainFailed = true
 		case dispatchOK:
 		}
 	}
