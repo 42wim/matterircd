@@ -319,7 +319,7 @@ func (c *Client) loadDevice(ctx context.Context, container *store.Container, acc
 		}
 	}
 
-	devices, err := container.AllDevices(ctx)
+	devices, err := container.GetAllDevices(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("signalclient: list linked devices: %w", err)
 	}
@@ -354,21 +354,21 @@ func (c *Client) watchConnectionStatus(ctx context.Context, statusChan chan sign
 			}
 
 			switch status.Event {
-			case signalmeow.SignalConnected:
+			case signalmeow.SignalConnectionEventConnected:
 				c.connected.Store(true)
 				c.emit(&Message{Type: EventConnected})
 
 				if c.OnConnect != nil {
 					c.OnConnect()
 				}
-			case signalmeow.SignalDisconnected:
+			case signalmeow.SignalConnectionEventDisconnected:
 				c.connected.Store(false)
 				c.emit(&Message{Type: EventDisconnected, Err: status.Err})
 
 				if c.OnDisconnect != nil {
 					c.OnDisconnect(status.Err)
 				}
-			case signalmeow.SignalLoggedOut:
+			case signalmeow.SignalConnectionEventLoggedOut:
 				c.connected.Store(false)
 				c.emit(&Message{Type: EventLoggedOut, Err: status.Err})
 

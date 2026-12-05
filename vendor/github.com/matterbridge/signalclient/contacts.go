@@ -164,7 +164,7 @@ func recipientToUser(r *types.Recipient, me *User) *User {
 	u := &User{
 		ACI:         aci,
 		PhoneNumber: r.E164,
-		Username:    r.Username,
+		Username:    r.Nickname,
 		ContactName: r.ContactName,
 		ProfileName: strings.TrimSpace(r.Profile.Name),
 	}

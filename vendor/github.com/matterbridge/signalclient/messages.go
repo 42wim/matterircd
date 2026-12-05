@@ -48,9 +48,11 @@ func (c *Client) SendDirectMessage(ctx context.Context, peerACI, text string) (u
 	c.sentCache.Add(sentCacheKey(peerACI, ts), struct{}{})
 
 	content := &signalpb.Content{
-		DataMessage: &signalpb.DataMessage{
-			Body:      proto.String(text),
-			Timestamp: proto.Uint64(ts),
+		Content: &signalpb.Content_DataMessage{
+			DataMessage: &signalpb.DataMessage{
+				Body:      proto.String(text),
+				Timestamp: proto.Uint64(ts),
+			},
 		},
 	}
 
@@ -80,9 +82,11 @@ func (c *Client) SendGroupMessage(ctx context.Context, groupID, text string) (ui
 	c.sentCache.Add(sentCacheKey(groupID, ts), struct{}{})
 
 	content := &signalpb.Content{
-		DataMessage: &signalpb.DataMessage{
-			Body:      proto.String(text),
-			Timestamp: proto.Uint64(ts),
+		Content: &signalpb.Content_DataMessage{
+			DataMessage: &signalpb.DataMessage{
+				Body:      proto.String(text),
+				Timestamp: proto.Uint64(ts),
+			},
 		},
 	}
 

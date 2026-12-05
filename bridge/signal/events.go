@@ -100,7 +100,7 @@ func (s *Signal) handlePostDeleted(msg *signalclient.Message) {
 }
 
 func (s *Signal) emitChatPost(post *signalclient.ChatMessage, eventType string) {
-	sender := s.GetUser(post.SenderACI)
+	sender := s.GetUser(s.ctx, post.SenderACI)
 	if sender == nil {
 		return
 	}
@@ -141,7 +141,7 @@ func (s *Signal) emitChatPost(post *signalclient.ChatMessage, eventType string) 
 
 	receiver := s.GetMe()
 	if sender.Me && !post.IsSelfNote {
-		receiver = s.GetUser(post.ConvID)
+		receiver = s.GetUser(s.ctx, post.ConvID)
 	}
 
 	s.sendEvent(&bridge.Event{

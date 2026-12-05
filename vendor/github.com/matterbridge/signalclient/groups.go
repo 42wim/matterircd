@@ -6,7 +6,6 @@ import (
 	"context"
 
 	"go.mau.fi/mautrix-signal/pkg/signalmeow"
-	"go.mau.fi/mautrix-signal/pkg/signalmeow/protobuf/signalpb"
 	"go.mau.fi/mautrix-signal/pkg/signalmeow/types"
 )
 
@@ -62,27 +61,41 @@ func (c *Client) GetGroup(groupID string) *Group {
 func (c *Client) SyncGroups(ctx context.Context) {
 	c.RLock()
 	sm := c.sm
+	rawDB := c.rawDB
+	me := c.User
 	c.RUnlock()
 
-	if sm == nil || sm.Store == nil || sm.Store.GroupStore == nil {
+	if sm == nil || rawDB == nil || me == nil {
 		return
 	}
 
-	stored, err := sm.Store.GroupStore.GetAllGroups(ctx)
+	rows, err := rawDB.QueryContext(ctx, `SELECT group_identifier FROM signalmeow_groups WHERE account_id=?`, me.ACI)
 	if err != nil {
-		c.logger.Debugf("GetAllGroups failed: %v", err)
+		c.logger.Debugf("query signalmeow_groups failed: %v", err)
 
 		return
 	}
+	defer rows.Close()
 
-	for _, sg := range stored {
-		if sg == nil || sg.GroupIdentifier == "" {
+	var groupIDs []types.GroupIdentifier
+
+	for rows.Next() {
+		var gid string
+
+		scanErr := rows.Scan(&gid)
+		if scanErr != nil {
 			continue
 		}
 
-		grp, _, fetchErr := sm.RetrieveGroupByID(ctx, sg.GroupIdentifier, sg.Revision)
+		if gid != "" {
+			groupIDs = append(groupIDs, types.GroupIdentifier(gid))
+		}
+	}
+
+	for _, gid := range groupIDs {
+		grp, _, fetchErr := sm.RetrieveGroupByID(ctx, gid, 0)
 		if fetchErr != nil {
-			c.logger.Debugf("RetrieveGroupByID(%s) failed: %v", sg.GroupIdentifier, fetchErr)
+			c.logger.Debugf("RetrieveGroupByID(%s) failed: %v", gid, fetchErr)
 
 			continue
 		}
@@ -109,7 +122,7 @@ func signalGroupToModel(grp *signalmeow.Group) *Group {
 		aci := m.ACI.String()
 		members = append(members, aci)
 
-		if m.Role == signalpb.Member_ADMINISTRATOR {
+		if m.Role == signalmeow.GroupMember_ADMINISTRATOR {
 			admins = append(admins, aci)
 		}
 	}

@@ -358,7 +358,7 @@ func (s *Signal) GetUsers() []*bridge.UserInfo {
 	return out
 }
 
-func (s *Signal) GetUser(userID string) *bridge.UserInfo {
+func (s *Signal) GetUser(_ context.Context, userID string) *bridge.UserInfo {
 	if s.sc == nil || userID == "" {
 		return nil
 	}
@@ -383,7 +383,7 @@ func (s *Signal) GetUserByUsername(_ context.Context, username string) *bridge.U
 	}
 
 	if aci := s.aciByIRCNick(username); aci != "" {
-		return s.GetUser(aci)
+		return s.GetUser(s.ctx, aci)
 	}
 
 	if u := s.sc.GetUser(username); u != nil {
@@ -488,7 +488,7 @@ func (s *Signal) GetChannelUsers(_ context.Context, channelID string) ([]*bridge
 
 	out := make([]*bridge.UserInfo, 0, len(g.Members))
 	for _, aci := range g.Members {
-		if u := s.GetUser(aci); u != nil {
+		if u := s.GetUser(s.ctx, aci); u != nil {
 			out = append(out, u)
 		}
 	}
@@ -634,8 +634,8 @@ func (s *Signal) GetDMChannelName(userID1, userID2 string) string {
 	return userID1
 }
 
-func (s *Signal) GetDMUser(_ context.Context, channelName string) *bridge.UserInfo {
-	return s.GetUser(channelName)
+func (s *Signal) GetDMUser(ctx context.Context, channelName string) *bridge.UserInfo {
+	return s.GetUser(ctx, channelName)
 }
 
 func (s *Signal) GetDMUserIDs(channelName string) (string, string, bool) {
