@@ -139,48 +139,7 @@ func main() {
 		}
 	}
 
-	// Determine the database file path for each protocol.
-	// Fall back to mattermost's setting or default if unset.
-	defaultFile := project + "-lastsaved.db"
-
-	mmFile := rc.Mattermost.LastViewedSaveFile
-	if mmFile == "" {
-		mmFile = defaultFile
-	}
-
-	mxFile := rc.Matrix.LastViewedSaveFile
-	if mxFile == "" {
-		mxFile = mmFile
-	}
-
-	slFile := rc.Slack.LastViewedSaveFile
-	if slFile == "" {
-		slFile = mmFile
-	}
-
-	mtFile := rc.MSTeams.LastViewedSaveFile
-	if mtFile == "" {
-		mtFile = mmFile
-	}
-
-	gcFile := rc.GoogleChat.LastViewedSaveFile
-	if gcFile == "" {
-		gcFile = mmFile
-	}
-
-	rcFile := rc.RocketChat.LastViewedSaveFile
-	if rcFile == "" {
-		rcFile = mmFile
-	}
-
-	protoFiles := map[string]string{
-		"mattermost": mmFile,
-		"matrix":     mxFile,
-		"slack":      slFile,
-		"msteams":    mtFile,
-		"googlechat": gcFile,
-		"rocketchat": rcFile,
-	}
+	protoFiles := resolveProtoDBFiles(rc, project+"-lastsaved.db")
 
 	openedDBs := make(map[string]*bolt.DB)
 	protoDBs := make(map[string]*bolt.DB)
@@ -238,59 +197,59 @@ func main() {
 	select {}
 }
 
+func resolveProtoDBFiles(rc *config.RuntimeConfig, defaultFile string) map[string]string {
+	mmFile := rc.Mattermost.LastViewedSaveFile
+	if mmFile == "" {
+		mmFile = defaultFile
+	}
+
+	fallback := func(path string) string {
+		if path == "" {
+			return mmFile
+		}
+
+		return path
+	}
+
+	return map[string]string{
+		"mattermost": mmFile,
+		"matrix":     fallback(rc.Matrix.LastViewedSaveFile),
+		"slack":      fallback(rc.Slack.LastViewedSaveFile),
+		"msteams":    fallback(rc.MSTeams.LastViewedSaveFile),
+		"googlechat": fallback(rc.GoogleChat.LastViewedSaveFile),
+		"rocketchat": fallback(rc.RocketChat.LastViewedSaveFile),
+	}
+}
+
 func setupDBReloadHook(cfg *config.Config) {
+	type dbWatcher struct {
+		name string
+		get  func(*config.RuntimeConfig) string
+		last atomic.Value
+	}
+
+	watchers := []*dbWatcher{
+		{name: "mattermost", get: func(rc *config.RuntimeConfig) string { return rc.Mattermost.LastViewedSaveFile }},
+		{name: "matrix", get: func(rc *config.RuntimeConfig) string { return rc.Matrix.LastViewedSaveFile }},
+		{name: "slack", get: func(rc *config.RuntimeConfig) string { return rc.Slack.LastViewedSaveFile }},
+		{name: "msteams", get: func(rc *config.RuntimeConfig) string { return rc.MSTeams.LastViewedSaveFile }},
+		{name: "googlechat", get: func(rc *config.RuntimeConfig) string { return rc.GoogleChat.LastViewedSaveFile }},
+		{name: "rocketchat", get: func(rc *config.RuntimeConfig) string { return rc.RocketChat.LastViewedSaveFile }},
+	}
+
 	rc := cfg.Current()
-
-	var lastMMFile, lastMXFile, lastSLFile, lastMTFile, lastGCFile, lastRCFile atomic.Value
-
-	lastMMFile.Store(rc.Mattermost.LastViewedSaveFile)
-	lastMXFile.Store(rc.Matrix.LastViewedSaveFile)
-	lastSLFile.Store(rc.Slack.LastViewedSaveFile)
-	lastMTFile.Store(rc.MSTeams.LastViewedSaveFile)
-	lastGCFile.Store(rc.GoogleChat.LastViewedSaveFile)
-	lastRCFile.Store(rc.RocketChat.LastViewedSaveFile)
+	for _, w := range watchers {
+		w.last.Store(w.get(rc))
+	}
 
 	cfg.RegisterReloadHook(func(newRC *config.RuntimeConfig) {
-		newMM := newRC.Mattermost.LastViewedSaveFile
-		lastMM := lastMMFile.Swap(newMM)
+		for _, w := range watchers {
+			next := w.get(newRC)
+			prev := w.last.Swap(next)
 
-		if lastMM != newMM {
-			logger.Warnf("mattermost.LastViewedSaveFile changed from %q to %q, a matterircd restart is required for it to take effect", lastMM, newMM)
-		}
-
-		newMX := newRC.Matrix.LastViewedSaveFile
-		lastMX := lastMXFile.Swap(newMX)
-
-		if lastMX != newMX {
-			logger.Warnf("matrix.LastViewedSaveFile changed from %q to %q, a matterircd restart is required for it to take effect", lastMX, newMX)
-		}
-
-		newSL := newRC.Slack.LastViewedSaveFile
-		lastSL := lastSLFile.Swap(newSL)
-
-		if lastSL != newSL {
-			logger.Warnf("slack.LastViewedSaveFile changed from %q to %q, a matterircd restart is required for it to take effect", lastSL, newSL)
-		}
-
-		newMTFile := newRC.MSTeams.LastViewedSaveFile
-		lastMT := lastMTFile.Swap(newMTFile)
-
-		if lastMT != newMTFile {
-			logger.Warnf("msteams.LastViewedSaveFile changed from %q to %q, a matterircd restart is required for it to take effect", lastMT, newMTFile)
-		}
-
-		newGCFile := newRC.GoogleChat.LastViewedSaveFile
-		lastGC := lastGCFile.Swap(newGCFile)
-
-		if lastGC != newGCFile {
-			logger.Warnf("googlechat.LastViewedSaveFile changed from %q to %q, a matterircd restart is required for it to take effect", lastGC, newGCFile)
-		}
-
-		newRCFile := newRC.RocketChat.LastViewedSaveFile
-		lastRC := lastRCFile.Swap(newRCFile)
-
-		if lastRC != newRCFile {
-			logger.Warnf("rocketchat.LastViewedSaveFile changed from %q to %q, a matterircd restart is required for it to take effect", lastRC, newRCFile)
+			if prev != next {
+				logger.Warnf("%s.LastViewedSaveFile changed from %q to %q, a matterircd restart is required for it to take effect", w.name, prev, next)
+			}
 		}
 	})
 }
