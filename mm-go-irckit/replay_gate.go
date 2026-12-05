@@ -202,6 +202,12 @@ func (u *User) resetReplayState() {
 
 	u.replayGen++
 
+	if u.dispatchDone != nil {
+		close(u.dispatchDone)
+		u.dispatchingCh = ""
+		u.dispatchDone = nil
+	}
+
 	clear(u.pendingReplay)
 	clear(u.savedSinceSnap)
 	clear(u.replayGates)
@@ -247,6 +253,10 @@ func (u *User) resetReplayGateLocked(channelID string) {
 }
 
 func (u *User) beginChannelDispatchLocked(channelID string) uint64 {
+	if u.dispatchDone != nil {
+		close(u.dispatchDone)
+	}
+
 	u.dispatchToken++
 	u.dispatchingCh = channelID
 	u.dispatchDone = make(chan struct{})
