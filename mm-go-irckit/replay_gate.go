@@ -21,8 +21,10 @@ var replayDedupTTL = 30 * time.Second
 type replayDedupState struct {
 	msgIDs    map[string]struct{}
 	msgOrder  []string
+	msgHead   int
 	fileKeys  map[string]struct{}
 	fileOrder []string
+	fileHead  int
 }
 
 func (d *replayDedupState) empty() bool {
@@ -37,8 +39,10 @@ func (d *replayDedupState) clone() *replayDedupState {
 	return &replayDedupState{
 		msgIDs:    maps.Clone(d.msgIDs),
 		msgOrder:  slices.Clone(d.msgOrder),
+		msgHead:   d.msgHead,
 		fileKeys:  maps.Clone(d.fileKeys),
 		fileOrder: slices.Clone(d.fileOrder),
+		fileHead:  d.fileHead,
 	}
 }
 
@@ -51,7 +55,7 @@ func (d *replayDedupState) record(msgID string, files []*bridge.File) {
 		d.msgIDs = make(map[string]struct{})
 	}
 
-	recordBoundedID(d.msgIDs, &d.msgOrder, msgID, maxReplayDedupIDs)
+	recordBoundedID(d.msgIDs, &d.msgOrder, &d.msgHead, msgID, maxReplayDedupIDs)
 
 	if len(files) == 0 {
 		return
@@ -66,11 +70,11 @@ func (d *replayDedupState) record(msgID string, files []*bridge.File) {
 			continue
 		}
 
-		recordBoundedID(d.fileKeys, &d.fileOrder, replayFileKey(msgID, f), maxReplayDedupIDs)
+		recordBoundedID(d.fileKeys, &d.fileOrder, &d.fileHead, replayFileKey(msgID, f), maxReplayDedupIDs)
 	}
 }
 
-func recordBoundedID(set map[string]struct{}, order *[]string, key string, limit int) {
+func recordBoundedID(set map[string]struct{}, order *[]string, head *int, key string, limit int) {
 	if key == "" {
 		return
 	}
@@ -80,10 +84,11 @@ func recordBoundedID(set map[string]struct{}, order *[]string, key string, limit
 	}
 
 	if len(*order) >= limit {
-		oldest := (*order)[0]
+		oldest := (*order)[*head]
 		delete(set, oldest)
-		copy(*order, (*order)[1:])
-		(*order)[len(*order)-1] = key
+
+		(*order)[*head] = key
+		*head = (*head + 1) % limit
 	} else {
 		*order = append(*order, key)
 	}
@@ -284,9 +289,9 @@ func (u *User) endChannelDispatch(token uint64) {
 	}
 }
 
-func (u *User) waitChannelDispatchIdle(ctx context.Context, channelID string) {
+func (u *User) waitChannelDispatchIdle(ctx context.Context, channelID string) bool {
 	if channelID == "" {
-		return
+		return true
 	}
 
 	u.pendingReplayMu.Lock()
@@ -298,13 +303,15 @@ func (u *User) waitChannelDispatchIdle(ctx context.Context, channelID string) {
 		select {
 		case <-done:
 		case <-ctx.Done():
-			return
+			return false
 		}
 
 		u.pendingReplayMu.Lock()
 	}
 
 	u.pendingReplayMu.Unlock()
+
+	return ctx == nil || ctx.Err() == nil
 }
 
 func (u *User) isReplayCursorProtected(channelID string) bool {

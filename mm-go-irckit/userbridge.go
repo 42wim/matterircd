@@ -2898,7 +2898,11 @@ func (u *User) addUserToChannelWorkerWithMode(channels <-chan *bridge.ChannelInf
 				sinceStr = "replay-cutoff"
 			}
 
-			u.waitChannelDispatchIdle(u.ctx, brchannel.ID)
+			if !u.waitChannelDispatchIdle(u.ctx, brchannel.ID) {
+				u.finishPendingReplay(replayGen, brchannel.ID, false, 0, nil)
+
+				return
+			}
 
 			var syncErr error
 
