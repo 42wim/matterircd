@@ -10,10 +10,11 @@ import (
 	"strings"
 	"sync"
 
+	"golang.org/x/net/html"
+
 	"github.com/42wim/matterircd/bridge"
 	"github.com/42wim/matterircd/config"
 	"github.com/davecgh/go-spew/spew"
-	strip "github.com/grokify/html-strip-tags-go"
 	"github.com/mattn/go-mastodon"
 	logger "github.com/sirupsen/logrus"
 )
@@ -336,8 +337,32 @@ func (m *Mastodon) handleMastodon() {
 	}
 }
 
+func stripHTMLTags(s string) string {
+	if !strings.ContainsAny(s, "<&") {
+		return s
+	}
+
+	var b strings.Builder
+	b.Grow(len(s))
+
+	z := html.NewTokenizer(strings.NewReader(s))
+
+	for {
+		tt := z.Next()
+		if tt == html.ErrorToken {
+			break
+		}
+
+		if tt == html.TextToken {
+			b.Write(z.Text())
+		}
+	}
+
+	return b.String()
+}
+
 func (m *Mastodon) sendPublicMessage(ghost *bridge.UserInfo, msg, channelID string) {
-	msg = strip.StripTags(msg)
+	msg = stripHTMLTags(msg)
 
 	event := &bridge.Event{
 		Type: "channel_message",

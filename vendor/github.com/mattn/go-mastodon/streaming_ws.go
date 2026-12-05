@@ -3,6 +3,7 @@ package mastodon
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/url"
 	"path"
@@ -56,12 +57,21 @@ func (c *WSClient) StreamingWSList(ctx context.Context, id ID) (chan Event, erro
 	return c.streamingWS(ctx, "list", string(id))
 }
 
+// StreamingWSDirect return channel to read events on a direct messages using WebSocket.
+func (c *WSClient) StreamingWSDirect(ctx context.Context) (chan Event, error) {
+	return c.streamingWS(ctx, "direct", "")
+}
+
 func (c *WSClient) streamingWS(ctx context.Context, stream, tag string) (chan Event, error) {
 	params := url.Values{}
 	params.Set("access_token", c.client.Config.AccessToken)
 	params.Set("stream", stream)
 	if tag != "" {
-		params.Set("tag", tag)
+		if stream == "list" {
+			params.Set("list", tag)
+		} else {
+			params.Set("tag", tag)
+		}
 	}
 
 	u, err := changeWebSocketScheme(c.client.Config.Server)
@@ -88,22 +98,29 @@ func (c *WSClient) streamingWS(ctx context.Context, stream, tag string) (chan Ev
 func (c *WSClient) handleWS(ctx context.Context, rawurl string, q chan Event) error {
 	conn, err := c.dialRedirect(rawurl)
 	if err != nil {
-		q <- &ErrorEvent{err: err}
+		q <- &ErrorEvent{Err: err}
 
 		// End.
 		return err
 	}
 
+	defer conn.Close()
+
 	// Close the WebSocket when the context is canceled.
+	done := make(chan struct{})
+	defer close(done)
 	go func() {
-		<-ctx.Done()
-		conn.Close()
+		select {
+		case <-ctx.Done():
+			conn.Close()
+		case <-done:
+		}
 	}()
 
 	for {
 		select {
 		case <-ctx.Done():
-			q <- &ErrorEvent{err: ctx.Err()}
+			q <- &ErrorEvent{Err: ctx.Err()}
 
 			// End.
 			return ctx.Err()
@@ -113,7 +130,7 @@ func (c *WSClient) handleWS(ctx context.Context, rawurl string, q chan Event) er
 		var s Stream
 		err := conn.ReadJSON(&s)
 		if err != nil {
-			q <- &ErrorEvent{err: err}
+			q <- &ErrorEvent{Err: err}
 
 			// Reconnect.
 			break
@@ -127,11 +144,23 @@ func (c *WSClient) handleWS(ctx context.Context, rawurl string, q chan Event) er
 			if err == nil {
 				q <- &UpdateEvent{Status: &status}
 			}
+		case "status.update":
+			var status Status
+			err = json.Unmarshal([]byte(s.Payload.(string)), &status)
+			if err == nil {
+				q <- &UpdateEditEvent{Status: &status}
+			}
 		case "notification":
 			var notification Notification
 			err = json.Unmarshal([]byte(s.Payload.(string)), &notification)
 			if err == nil {
 				q <- &NotificationEvent{Notification: &notification}
+			}
+		case "conversation":
+			var conversation Conversation
+			err = json.Unmarshal([]byte(s.Payload.(string)), &conversation)
+			if err == nil {
+				q <- &ConversationEvent{Conversation: &conversation}
 			}
 		case "delete":
 			if f, ok := s.Payload.(float64); ok {
@@ -149,7 +178,7 @@ func (c *WSClient) handleWS(ctx context.Context, rawurl string, q chan Event) er
 }
 
 func (c *WSClient) dialRedirect(rawurl string) (conn *websocket.Conn, err error) {
-	for {
+	for i := 0; i < 10; i++ {
 		conn, rawurl, err = c.dial(rawurl)
 		if err != nil {
 			return nil, err
@@ -157,6 +186,7 @@ func (c *WSClient) dialRedirect(rawurl string) (conn *websocket.Conn, err error)
 			return conn, nil
 		}
 	}
+	return nil, errors.New("too many redirects")
 }
 
 func (c *WSClient) dial(rawurl string) (*websocket.Conn, string, error) {

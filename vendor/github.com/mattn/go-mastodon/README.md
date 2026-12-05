@@ -8,66 +8,32 @@
 
 ## Usage
 
-### Application
+There are three ways to authenticate users. Fully working examples can be found in the [examples](./examples) directory.
 
-```go
-package main
+### User Credentials
 
-import (
-	"context"
-	"fmt"
-	"log"
+This method is the simplest and allows you to use an application registered in your account to interact with the Mastodon API on your behalf.
 
-	"github.com/mattn/go-mastodon"
-)
+* Create an application on Mastodon by navigating to: Preferences > Development > New Application
+* Select the necessary scopes
 
-func main() {
-	app, err := mastodon.RegisterApp(context.Background(), &mastodon.AppConfig{
-		Server:     "https://mstdn.jp",
-		ClientName: "client-name",
-		Scopes:     "read write follow",
-		Website:    "https://github.com/mattn/go-mastodon",
-	})
-	if err != nil {
-		log.Fatal(err)
-	}
-	fmt.Printf("client-id    : %s\n", app.ClientID)
-	fmt.Printf("client-secret: %s\n", app.ClientSecret)
-}
-```
+**Working example:** [examples/user-credentials/main.go](./examples/user-credentials/main.go)
 
-### Client
+### Public Application
 
-```go
-package main
+Public applications use application tokens and have limited access to the API, allowing access only to public data.
 
-import (
-	"context"
-	"fmt"
-	"log"
+**Learn more at:** [Mastodon docs](https://docs.joinmastodon.org/client/token/)
 
-	"github.com/mattn/go-mastodon"
-)
+**Working example:** [examples/public-application/main.go](./examples/public-application/main.go)
 
-func main() {
-	c := mastodon.NewClient(&mastodon.Config{
-		Server:       "https://mstdn.jp",
-		ClientID:     "client-id",
-		ClientSecret: "client-secret",
-	})
-	err := c.Authenticate(context.Background(), "your-email", "your-password")
-	if err != nil {
-		log.Fatal(err)
-	}
-	timeline, err := c.GetTimelineHome(context.Background(), nil)
-	if err != nil {
-		log.Fatal(err)
-	}
-	for i := len(timeline) - 1; i >= 0; i-- {
-		fmt.Println(timeline[i])
-	}
-}
-```
+### Application with Client Credentials (OAuth)
+
+This option allows you to create an application that can interact with the Mastodon API on behalf of a user. It registers the application and requests user authorization to obtain an access token.
+
+**Learn more at:** [Mastodon docs](https://docs.joinmastodon.org/client/authorized/)
+
+**Working example:** [examples/user-oauth-authorization/main.go](./examples/user-oauth-authorization/main.go)
 
 ## Status of implementations
 
@@ -102,6 +68,7 @@ func main() {
 * [x] GET /api/v1/follow_requests
 * [x] POST /api/v1/follow_requests/:id/authorize
 * [x] POST /api/v1/follow_requests/:id/reject
+* [x] GET /api/v1/followed_tags
 * [x] POST /api/v1/follows
 * [x] GET /api/v1/instance
 * [x] GET /api/v1/instance/activity
@@ -130,9 +97,12 @@ func main() {
 * [x] GET /api/v1/statuses/:id
 * [x] GET /api/v1/statuses/:id/context
 * [x] GET /api/v1/statuses/:id/card
+* [x] GET /api/v1/statuses/:id/history
 * [x] GET /api/v1/statuses/:id/reblogged_by
+* [x] GET /api/v1/statuses/:id/source
 * [x] GET /api/v1/statuses/:id/favourited_by
 * [x] POST /api/v1/statuses
+* [x] PUT /api/v1/statuses/:id
 * [x] DELETE /api/v1/statuses/:id
 * [x] POST /api/v1/statuses/:id/reblog
 * [x] POST /api/v1/statuses/:id/unreblog
@@ -150,6 +120,10 @@ func main() {
 * [x] GET /api/v1/streaming/hashtag/local?tag=:hashtag
 * [x] GET /api/v1/streaming/list?list=:list_id
 * [x] GET /api/v1/streaming/direct
+* [x] GET /api/v1/endorsements
+* [x] GET /api/v1/tags/:hashtag
+* [x] POST /api/v1/tags/:hashtag/follow
+* [x] POST /api/v1/tags/:hashtag/unfollow
 
 ## Installation
 

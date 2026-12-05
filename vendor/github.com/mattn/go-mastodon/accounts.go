@@ -2,7 +2,9 @@ package mastodon
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"iter"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -22,6 +24,7 @@ type Account struct {
 	StatusesCount  int64          `json:"statuses_count"`
 	Note           string         `json:"note"`
 	URL            string         `json:"url"`
+	URI            string         `json:"uri"`
 	Avatar         string         `json:"avatar"`
 	AvatarStatic   string         `json:"avatar_static"`
 	Header         string         `json:"header"`
@@ -32,6 +35,7 @@ type Account struct {
 	Bot            bool           `json:"bot"`
 	Discoverable   bool           `json:"discoverable"`
 	Source         *AccountSource `json:"source"`
+	FollowedTag    []FollowedTag  `json:"followed_tags"`
 }
 
 // Field is a Mastodon account profile field.
@@ -50,6 +54,44 @@ type AccountSource struct {
 	Fields    *[]Field `json:"fields"`
 }
 
+// UnixTimeString represents a time in a Unix Epoch string
+type UnixTimeString struct {
+	time.Time
+}
+
+func (u *UnixTimeString) UnmarshalJSON(b []byte) error {
+	var timestampSring string
+	err := json.Unmarshal(b, &timestampSring)
+	if err != nil {
+		return err
+	}
+	timestamp, err := strconv.ParseInt(timestampSring, 0, 0)
+	if err != nil {
+		return err
+	}
+	u.Time = time.Unix(timestamp, 0)
+	return nil
+}
+
+func (u UnixTimeString) MarshalJSON() ([]byte, error) {
+	return json.Marshal(strconv.FormatInt(u.Unix(), 10))
+}
+
+// History is the history of a followed tag
+type FollowedTagHistory struct {
+	Day      UnixTimeString `json:"day,omitempty"`
+	Accounts int            `json:"accounts,string,omitempty"`
+	Uses     int            `json:"uses,string,omitempty"`
+}
+
+// FollowedTag is a Hash Tag followed by the user
+type FollowedTag struct {
+	Name      string               `json:"name,omitempty"`
+	URL       string               `json:"url,omitempty"`
+	History   []FollowedTagHistory `json:"history,omitempty"`
+	Following bool                 `json:"following,omitempty"`
+}
+
 // GetAccount return Account.
 func (c *Client) GetAccount(ctx context.Context, id ID) (*Account, error) {
 	var account Account
@@ -64,6 +106,18 @@ func (c *Client) GetAccount(ctx context.Context, id ID) (*Account, error) {
 func (c *Client) GetAccountCurrentUser(ctx context.Context) (*Account, error) {
 	var account Account
 	err := c.doAPI(ctx, http.MethodGet, "/api/v1/accounts/verify_credentials", nil, &account, nil)
+	if err != nil {
+		return nil, err
+	}
+	return &account, nil
+}
+
+// AccountLookup returns the Account of specified acct uri.
+func (c *Client) AccountLookup(ctx context.Context, acct string) (*Account, error) {
+	var account Account
+	params := url.Values{}
+	params.Set("acct", acct)
+	err := c.doAPI(ctx, http.MethodGet, "/api/v1/accounts/lookup", params, &account, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -129,10 +183,47 @@ func (c *Client) AccountUpdate(ctx context.Context, profile *Profile) (*Account,
 	return &account, nil
 }
 
+// AccountStatuses iterates over statuses for the provided account id.
+func (c *Client) AccountStatuses(ctx context.Context, id ID, pg *Pagination) iter.Seq2[*Status, error] {
+	return func(yield func(*Status, error) bool) {
+		var zero Pagination
+		if pg == nil {
+			pg = &Pagination{}
+		}
+		for {
+			vs, err := c.GetAccountStatuses(ctx, id, pg)
+			if err != nil {
+				_ = yield(nil, err)
+				return
+			}
+
+			for _, v := range vs {
+				if !yield(v, nil) {
+					return
+				}
+			}
+
+			if *pg == zero {
+				return
+			}
+		}
+	}
+}
+
 // GetAccountStatuses return statuses by specified account.
 func (c *Client) GetAccountStatuses(ctx context.Context, id ID, pg *Pagination) ([]*Status, error) {
 	var statuses []*Status
 	err := c.doAPI(ctx, http.MethodGet, fmt.Sprintf("/api/v1/accounts/%s/statuses", url.PathEscape(string(id))), nil, &statuses, pg)
+	if err != nil {
+		return nil, err
+	}
+	return statuses, nil
+}
+
+// GetAccountStatusesParams return statuses by specified account.
+func (c *Client) GetAccountStatusesParams(ctx context.Context, id ID, params url.Values, pg *Pagination) ([]*Status, error) {
+	var statuses []*Status
+	err := c.doAPI(ctx, http.MethodGet, fmt.Sprintf("/api/v1/accounts/%s/statuses", url.PathEscape(string(id))), params, &statuses, pg)
 	if err != nil {
 		return nil, err
 	}
@@ -175,6 +266,16 @@ func (c *Client) GetAccountFollowing(ctx context.Context, id ID, pg *Pagination)
 func (c *Client) GetBlocks(ctx context.Context, pg *Pagination) ([]*Account, error) {
 	var accounts []*Account
 	err := c.doAPI(ctx, http.MethodGet, "/api/v1/blocks", nil, &accounts, pg)
+	if err != nil {
+		return nil, err
+	}
+	return accounts, nil
+}
+
+// GetEndorsements return accounts that the user is currently featuring on their profile.
+func (c *Client) GetEndorsements(ctx context.Context, pg *Pagination) ([]*Account, error) {
+	var accounts []*Account
+	err := c.doAPI(ctx, http.MethodGet, "/api/v1/endorsements", nil, &accounts, pg)
 	if err != nil {
 		return nil, err
 	}
@@ -284,6 +385,20 @@ func (c *Client) AccountsSearch(ctx context.Context, q string, limit int64) ([]*
 	return accounts, nil
 }
 
+func (c *Client) AccountsSearchResolve(ctx context.Context, q string, limit int64, resolve bool) ([]*Account, error) {
+	params := url.Values{}
+	params.Set("q", q)
+	params.Set("limit", fmt.Sprint(limit))
+	params.Set("resolve", fmt.Sprint(resolve))
+
+	var accounts []*Account
+	err := c.doAPI(ctx, http.MethodGet, "/api/v1/accounts/search", params, &accounts, nil)
+	if err != nil {
+		return nil, err
+	}
+	return accounts, nil
+}
+
 // FollowRemoteUser sends follow-request.
 func (c *Client) FollowRemoteUser(ctx context.Context, uri string) (*Account, error) {
 	params := url.Values{}
@@ -325,4 +440,14 @@ func (c *Client) GetMutes(ctx context.Context, pg *Pagination) ([]*Account, erro
 		return nil, err
 	}
 	return accounts, nil
+}
+
+// GetFollowedTags returns the list of Hashtags followed by the user.
+func (c *Client) GetFollowedTags(ctx context.Context, pg *Pagination) ([]*FollowedTag, error) {
+	var followedTags []*FollowedTag
+	err := c.doAPI(ctx, http.MethodGet, "/api/v1/followed_tags", nil, &followedTags, pg)
+	if err != nil {
+		return nil, err
+	}
+	return followedTags, nil
 }
