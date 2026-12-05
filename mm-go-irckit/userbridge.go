@@ -3891,6 +3891,7 @@ func (u *User) loginTo(protocol string) error {
 		u.finishOutboundSession()
 		u.flushLastViewedAt()
 		u.saveGlobalLastEventTime(u.lastEventTime.Load())
+		u.resetReplayState()
 
 		u.eventLoopMutex.Lock()
 		if u.br == prevBr {
