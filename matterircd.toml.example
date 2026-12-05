@@ -815,6 +815,45 @@ gops = false
 
 
 #############################
+##### SIGNAL EXAMPLE ########
+#############################
+# Opt-in build required: make libsignal && make build-signal (AGPL-3.0 when built with -tags signal)
+# Connect to matterircd, link once with /msg signal link [device_name], then /msg signal login [account]
+[signal]
+# Disable Signal support (default false)
+#Disable = false
+# Path to the SQLite database storing linked Signal device keys and Double Ratchet sessions (mode 0600, default "matterircd-signal.db")
+#StateSaveFile = "~/.local/share/matterircd/matterircd-signal.db"
+# Linked device name shown in Signal -> Settings -> Linked Devices (default "matterircd")
+#DeviceName = "matterircd"
+# Default Signal account (E.164 phone number or ACI UUID) when multiple devices exist in StateSaveFile (default "")
+#DefaultAccount = "+15551234567"
+# Send read receipts when viewing channels/DMs (default false)
+#SendReadReceipts = false
+# Maximum in-memory messages retained per conversation for scrollback/replay (no messages are written to disk; default 200)
+#HistoryMaxPerChannel = 200
+#ForceSyncOnReconnect = false
+
+# Bridge behavior (PartFake = true is recommended so /part closes channels locally without leaving Signal groups)
+#PartFake = true
+#JoinDM = false
+#JoinOnly = []
+#JoinExclude = []
+#JoinInclude = []
+#DisableAutoView = false
+#AntiIdle = false
+#DisableAway = false
+#ReplayStrategy = "hybrid"
+#MaxReplayDuration = "744h"
+#EnableLazyJoin = false
+
+# Override client log level (default "", inherits global log level; legacy alias: SignalclientLogLevel)
+#ClientLogLevel = ""
+# Optional per-protocol DB path; falls back to [mattermost] LastViewedSaveFile when unset.
+#LastViewedSaveFile = "matterircd-signal-lastsaved.db"
+
+
+#############################
 ##### MASTODON EXAMPLE ######
 #############################
 [mastodon]
