@@ -93,7 +93,7 @@ type User struct {
 	writeSessionGen    atomic.Uint64
 	writeCallbackMu    sync.Mutex
 	writeEnqueueLimit  time.Duration
-	writeFullSince     atomic.Int64
+	writeFullSince     atomic.Pointer[time.Time]
 	lastWriteErr       atomic.Pointer[error]
 	loginReady         atomic.Bool
 	initialSyncDone    atomic.Bool
@@ -299,7 +299,7 @@ func (u *User) writeLoop(ch <-chan outboundWrite, stop <-chan struct{}, done cha
 		select {
 		case item := <-ch:
 			if len(ch) <= cap(ch)/2 {
-				u.writeFullSince.Store(0)
+				u.writeFullSince.Store(nil)
 			}
 
 			batchErr = u.processOutboundWrite(item, batchErr)
@@ -428,7 +428,7 @@ func (u *User) enqueueLockedWithCancel(ch chan outboundWrite, stop, ctxDone, can
 		}
 
 		if len(ch) <= cap(ch)/2 {
-			u.writeFullSince.Store(0)
+			u.writeFullSince.Store(nil)
 		}
 
 		return nil
@@ -436,15 +436,15 @@ func (u *User) enqueueLockedWithCancel(ch chan outboundWrite, stop, ctxDone, can
 	}
 
 	timeout := u.enqueueTimeout()
-	now := time.Now().UnixNano()
-	u.writeFullSince.CompareAndSwap(0, now)
+	now := time.Now()
+	u.writeFullSince.CompareAndSwap(nil, &now)
 
 	since := u.writeFullSince.Load()
-	if since <= 0 {
-		since = now
+	if since == nil {
+		since = &now
 	}
 
-	remaining := timeout - time.Duration(now-since)
+	remaining := timeout - now.Sub(*since)
 	if remaining <= 0 {
 		return u.disconnectWedgedClient(timeout)
 	}
