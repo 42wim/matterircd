@@ -184,6 +184,11 @@ func (t *channelTurn) waitForSpaceLocked(ctx context.Context) bool {
 	o := t.orderer
 	q := t.queue
 
+	var ctxDone <-chan struct{}
+	if ctx != nil {
+		ctxDone = ctx.Done()
+	}
+
 	for t != q.head && q.readyCount >= maxPendingChannelTurns {
 		if q.spaceCh == nil {
 			q.spaceCh = make(chan struct{})
@@ -197,7 +202,7 @@ func (t *channelTurn) waitForSpaceLocked(ctx context.Context) bool {
 
 		select {
 		case <-spaceCh:
-		case <-ctx.Done():
+		case <-ctxDone:
 			canceled = true
 		case <-t.done:
 			canceled = true

@@ -117,8 +117,16 @@ type UserBridge struct {
 	updateCounter      map[string]time.Time
 
 	pendingReplayMu sync.Mutex
+	replayGen       uint64
 	pendingReplay   map[string]int
 	savedSinceSnap  map[string]savedSinceSnapshot
+	replayGates     map[string]*replayGate
+	replayReady     map[string]struct{}
+	replayWakeCh    chan struct{}
+	dispatchingCh   string
+	dispatchDone    chan struct{}
+	dispatchToken   uint64
+	replayFailSeq   uint64
 
 	repliedMu      sync.Mutex
 	repliedThreads map[string][]string
@@ -158,6 +166,9 @@ func NewUserBridge(c net.Conn, srv Server, cfg *config.Config, dbs map[string]*b
 	u.updateCounter = make(map[string]time.Time)
 	u.pendingReplay = make(map[string]int)
 	u.savedSinceSnap = make(map[string]savedSinceSnapshot)
+	u.replayGates = make(map[string]*replayGate)
+	u.replayReady = make(map[string]struct{})
+	u.replayWakeCh = make(chan struct{}, 1)
 	u.repliedThreads = make(map[string][]string)
 	u.eventChan = make(chan *bridge.Event, eventChanBufferSize)
 	u.antiIdleWake = make(chan struct{}, 1)
@@ -212,7 +223,6 @@ func (u *User) shouldShedEvent(eventChan <-chan *bridge.Event, event *bridge.Eve
 	return false
 }
 
-//nolint:funlen,gocognit,gocyclo
 func (u *User) handleEventChan(ctx context.Context, eventChan <-chan *bridge.Event) {
 	// Flush to disk every 2 minutes to prevent I/O bottlenecks
 	flushTicker := time.NewTicker(2 * time.Minute)
@@ -238,49 +248,7 @@ func (u *User) handleEventChan(ctx context.Context, eventChan <-chan *bridge.Eve
 				continue
 			}
 
-			// Process the event
-			switch e := event.Data.(type) {
-			case *bridge.BannerChangeEvent:
-				u.handleBannerChangeEvent(e)
-			case *bridge.ChannelMessageEvent:
-				if u.handleChannelMessageEvent(e) {
-					u.updateLastEventTime(e.CreateAt)
-				}
-			case *bridge.DirectMessageEvent:
-				if u.handleDirectMessageEvent(e) {
-					u.updateLastEventTime(e.CreateAt)
-				}
-			case *bridge.ChannelTopicEvent:
-				u.handleChannelTopicEvent(e)
-			case *bridge.FileEvent:
-				u.handleFileEvent(e)
-			case *bridge.ChannelAddEvent:
-				if u.handleChannelAddEvent(e) {
-					u.updateLastEventTime(e.CreateAt)
-				}
-			case *bridge.ChannelRemoveEvent:
-				if u.handleChannelRemoveEvent(e) {
-					u.updateLastEventTime(e.CreateAt)
-				}
-			case *bridge.ChannelInviteEvent:
-				u.handleChannelInviteEvent(e)
-			case *bridge.ChannelCreateEvent:
-				u.handleChannelCreateEvent(e)
-			case *bridge.ChannelDeleteEvent:
-				u.handleChannelDeleteEvent(e)
-			case *bridge.ChannelUpdateEvent:
-				u.handleChannelUpdateEvent(e)
-			case *bridge.UserUpdateEvent:
-				u.handleUserUpdateEvent(e)
-			case *bridge.UsersLoadedEvent:
-				u.syncUsersChannel()
-			case *bridge.StatusChangeEvent:
-				u.handleStatusChangeEvent(e)
-			case *bridge.ReactionAddEvent, *bridge.ReactionRemoveEvent:
-				u.handleReactionEvent(e)
-			case *bridge.TypingEvent:
-				u.handleTyping(e)
-			case *bridge.LogoutEvent:
+			if _, isLogout := event.Data.(*bridge.LogoutEvent); isLogout {
 				// Flush immediately on explicit logout
 				if u.lastEventTime.Load() > 0 {
 					u.saveGlobalLastEventTime(u.lastEventTime.Load())
@@ -292,6 +260,11 @@ func (u *User) handleEventChan(ctx context.Context, eventChan <-chan *bridge.Eve
 				return
 			}
 
+			u.handleLiveEvent(ctx, event)
+
+		case <-u.replayWakeCh:
+			u.drainReadyReplayQueues(ctx)
+
 		case <-lastViewedTicker.C:
 			u.flushLastViewedAt()
 
@@ -299,6 +272,7 @@ func (u *User) handleEventChan(ctx context.Context, eventChan <-chan *bridge.Eve
 			// Periodically flush the timestamp to BoltDB
 			u.saveGlobalLastEventTime(u.lastEventTime.Load())
 			u.flushRepliedThreads()
+			u.pruneExpiredReplayDedup()
 
 		case <-ctx.Done():
 			// We're told to stop (the user disconnected or logged out), the logout event may not reach us
@@ -309,6 +283,247 @@ func (u *User) handleEventChan(ctx context.Context, eventChan <-chan *bridge.Eve
 			return
 		}
 	}
+}
+
+type dispatchStatus uint8
+
+const (
+	dispatchOK dispatchStatus = iota
+	dispatchHistoryFailed
+	dispatchWriteFailed
+)
+
+func mergeFailureSince(hadFailure bool, existing, candidate int64) int64 {
+	if !hadFailure {
+		return candidate
+	}
+
+	if existing <= 0 || candidate <= 0 {
+		return 0
+	}
+
+	return min(existing, candidate)
+}
+
+func mergeDispatchOutcome(
+	postDrain *replayPostDrain,
+	event *bridge.Event,
+	status dispatchStatus,
+	dispatchFailedSince int64,
+	completed, drainFailed bool,
+	failedSince int64,
+) (bool, bool, int64) {
+	recoverySince := int64(0)
+	if postDrain != nil {
+		recoverySince = postDrain.recoverySince
+	}
+
+	switch status {
+	case dispatchWriteFailed:
+		candidate := minPositiveSince(recoverySince, eventFailureSince(event))
+		return false, true, mergeFailureSince(drainFailed, failedSince, candidate)
+	case dispatchHistoryFailed:
+		eventSince := minPositiveSince(dispatchFailedSince, eventFailureSince(event))
+		candidate := minPositiveSince(recoverySince, eventSince)
+
+		return completed, true, mergeFailureSince(drainFailed, failedSince, candidate)
+	case dispatchOK:
+		return completed, drainFailed, failedSince
+	default:
+		return completed, drainFailed, failedSince
+	}
+}
+
+func (u *User) handleLiveEvent(ctx context.Context, event *bridge.Event) {
+	channelID := replayGateChannelID(event)
+	if channelID == "" {
+		_, _ = u.dispatchEvent(event)
+		return
+	}
+
+	batch, isHeld := u.checkReplayGate(channelID, event)
+	if isHeld {
+		return
+	}
+
+	defer u.endChannelDispatch(batch.dispatchToken)
+
+	completed, drainFailed, failedSince := u.dispatchHeldBatch(ctx, batch)
+	if completed && (ctx == nil || ctx.Err() == nil) {
+		if filtered, ok := batch.liveDedup.filterEvent(event); ok {
+			status, dispatchFailedSince := u.dispatchEvent(filtered)
+			completed, drainFailed, failedSince = mergeDispatchOutcome(
+				batch.postDrain, filtered, status, dispatchFailedSince, completed, drainFailed, failedSince,
+			)
+		}
+	}
+
+	if len(batch.held) > 0 || drainFailed {
+		u.finishHeldDrain(batch.channelID, batch.gen, completed, drainFailed, failedSince, batch.postDrain)
+	}
+}
+
+func minPositiveSince(a, b int64) int64 {
+	if a <= 0 {
+		return b
+	}
+
+	if b <= 0 {
+		return a
+	}
+
+	return min(a, b)
+}
+
+func eventFailureSince(event *bridge.Event) int64 {
+	if event == nil {
+		return 0
+	}
+
+	var createAt int64
+
+	switch e := event.Data.(type) {
+	case *bridge.ChannelMessageEvent:
+		createAt = e.CreateAt
+	case *bridge.DirectMessageEvent:
+		createAt = e.CreateAt
+	case *bridge.FileEvent:
+		createAt = e.CreateAt
+	case *bridge.ChannelAddEvent:
+		createAt = e.CreateAt
+	case *bridge.ChannelRemoveEvent:
+		createAt = e.CreateAt
+	default:
+		return 0
+	}
+
+	if createAt <= 1 {
+		return 0
+	}
+
+	// Replay queries use exclusive lower bounds (CreateAt > since), so store T-1
+	// so a manual REPLAY starting at T cannot clear protection without redelivering T.
+	return createAt - 1
+}
+
+func (u *User) dispatchHeldBatch(ctx context.Context, batch replayBatch) (bool, bool, int64) {
+	var (
+		drainFailed bool
+		failedSince int64
+	)
+
+	recoverySince := int64(0)
+	if batch.postDrain != nil {
+		recoverySince = batch.postDrain.recoverySince
+	}
+
+	for _, ev := range batch.held {
+		if ctx != nil && ctx.Err() != nil {
+			return false, drainFailed, failedSince
+		}
+
+		filtered, ok := batch.heldDedup.filterEvent(ev)
+		if !ok {
+			continue
+		}
+
+		status, dispatchFailedSince := u.dispatchEvent(filtered)
+		switch status {
+		case dispatchWriteFailed:
+			candidate := minPositiveSince(recoverySince, eventFailureSince(filtered))
+			return false, true, mergeFailureSince(drainFailed, failedSince, candidate)
+		case dispatchHistoryFailed:
+			// History fetch failed (e.g., self-join JoinReplayDuration), not IRC write:
+			// latch cursor protection while continuing to deliver remaining held events.
+			eventSince := minPositiveSince(dispatchFailedSince, eventFailureSince(filtered))
+			candidate := minPositiveSince(recoverySince, eventSince)
+			failedSince = mergeFailureSince(drainFailed, failedSince, candidate)
+			drainFailed = true
+		case dispatchOK:
+		}
+	}
+
+	return true, drainFailed, failedSince
+}
+
+func (u *User) drainReadyReplayQueues(ctx context.Context) {
+	for {
+		if ctx != nil && ctx.Err() != nil {
+			return
+		}
+
+		batch, ok := u.popReadyReplayQueue()
+		if !ok {
+			return
+		}
+
+		completed, drainFailed, failedSince := u.dispatchHeldBatch(ctx, batch)
+		u.finishHeldDrain(batch.channelID, batch.gen, completed, drainFailed, failedSince, batch.postDrain)
+		u.endChannelDispatch(batch.dispatchToken)
+	}
+}
+
+//nolint:funlen,gocyclo
+func (u *User) dispatchEvent(event *bridge.Event) (dispatchStatus, int64) {
+	switch e := event.Data.(type) {
+	case *bridge.BannerChangeEvent:
+		u.handleBannerChangeEvent(e)
+	case *bridge.ChannelMessageEvent:
+		if !u.handleChannelMessageEvent(e) {
+			return dispatchWriteFailed, 0
+		}
+
+		u.updateLastEventTime(e.CreateAt)
+	case *bridge.DirectMessageEvent:
+		if !u.handleDirectMessageEvent(e) {
+			return dispatchWriteFailed, 0
+		}
+
+		u.updateLastEventTime(e.CreateAt)
+	case *bridge.ChannelTopicEvent:
+		if !u.handleChannelTopicEvent(e) {
+			return dispatchWriteFailed, 0
+		}
+	case *bridge.FileEvent:
+		if !u.handleFileEvent(e) {
+			return dispatchWriteFailed, 0
+		}
+	case *bridge.ChannelAddEvent:
+		status, failedSince := u.handleChannelAddEvent(e)
+		if status != dispatchOK {
+			return status, failedSince
+		}
+
+		u.updateLastEventTime(e.CreateAt)
+	case *bridge.ChannelRemoveEvent:
+		if !u.handleChannelRemoveEvent(e) {
+			return dispatchWriteFailed, 0
+		}
+
+		u.updateLastEventTime(e.CreateAt)
+	case *bridge.ChannelInviteEvent:
+		u.handleChannelInviteEvent(e)
+	case *bridge.ChannelCreateEvent:
+		u.handleChannelCreateEvent(e)
+	case *bridge.ChannelDeleteEvent:
+		u.handleChannelDeleteEvent(e)
+	case *bridge.ChannelUpdateEvent:
+		u.handleChannelUpdateEvent(e)
+	case *bridge.UserUpdateEvent:
+		u.handleUserUpdateEvent(e)
+	case *bridge.UsersLoadedEvent:
+		u.syncUsersChannel()
+	case *bridge.StatusChangeEvent:
+		u.handleStatusChangeEvent(e)
+	case *bridge.ReactionAddEvent, *bridge.ReactionRemoveEvent:
+		if !u.handleReactionEvent(e) {
+			return dispatchWriteFailed, 0
+		}
+	case *bridge.TypingEvent:
+		u.handleTyping(e)
+	}
+
+	return dispatchOK, 0
 }
 
 func (u *User) topicFormatOpts() (utils.ProcessMessageOpts, bool) {
@@ -784,35 +999,45 @@ func (u *User) handleDirectMessageEvent(event *bridge.DirectMessageEvent) bool {
 	return true
 }
 
-//nolint:gocognit,gocyclo
-func (u *User) handleChannelAddEvent(event *bridge.ChannelAddEvent) bool {
+func (u *User) handleSelfChannelAdd(ch Channel, channelID string) (bool, int64) {
+	wasInChannel := ch.HasUser(u)
+	channelName := u.br.GetChannelName(u.ctx, channelID)
+
+	_ = u.syncChannel(channelID, channelName)
+
+	if wasInChannel || !ch.HasUser(u) {
+		return true, 0
+	}
+
+	brchannel, err := u.br.GetChannel(u.ctx, channelID)
+	if err != nil || u.isReplayExcluded(brchannel, channelName) {
+		return true, 0
+	}
+
+	replayDur := u.sharedCfg().JoinReplayDuration
+	if replayDur <= 0 {
+		return true, 0
+	}
+
+	since := time.Now().Add(-replayDur).UnixMilli()
+	if !u.replayHistory(brchannel, since, replayDur.String()) {
+		return false, since
+	}
+
+	return true, 0
+}
+
+func (u *User) handleChannelAddEvent(event *bridge.ChannelAddEvent) (dispatchStatus, int64) {
 	ch := u.Srv.Channel(event.ChannelID)
+	historyFailed := false
+	historyFailedSince := int64(0)
 
 	for _, added := range event.Added {
 		if added.Me {
-			wasInChannel := ch.HasUser(u)
-			channelName := u.br.GetChannelName(u.ctx, event.ChannelID)
-
-			_ = u.syncChannel(event.ChannelID, channelName)
-
-			if wasInChannel || !ch.HasUser(u) {
-				continue
-			}
-
-			brchannel, err := u.br.GetChannel(u.ctx, event.ChannelID)
-			if err != nil || u.isReplayExcluded(brchannel, channelName) {
-				continue
-			}
-
-			replayDur := u.sharedCfg().JoinReplayDuration
-			if replayDur <= 0 {
-				continue
-			}
-
-			since := time.Now().Add(-replayDur).UnixMilli()
-
-			if !u.replayHistory(brchannel, since, replayDur.String()) {
-				return false
+			ok, failedSince := u.handleSelfChannelAdd(ch, event.ChannelID)
+			if !ok {
+				historyFailed = true
+				historyFailedSince = minPositiveSince(historyFailedSince, failedSince)
 			}
 
 			continue
@@ -833,10 +1058,14 @@ func (u *User) handleChannelAddEvent(event *bridge.ChannelAddEvent) bool {
 			if u.sanitizeNick(added.Nick) != adderNick {
 				err := spoofChannelMessage(ch, systemUser, "\x1dadded "+u.sanitizeNick(added.Nick)+" to the channel by "+adderNick+"\x1d")
 				if err != nil {
-					return false
+					return dispatchWriteFailed, 0
 				}
 			}
 		}
+	}
+
+	if historyFailed {
+		return dispatchHistoryFailed, historyFailedSince
 	}
 
 	// Marking a room we're not in as read would clear unseen history.
@@ -846,7 +1075,7 @@ func (u *User) handleChannelAddEvent(event *bridge.ChannelAddEvent) bool {
 
 	u.saveLastViewedAt(event.ChannelID, event.CreateAt)
 
-	return true
+	return dispatchOK, 0
 }
 
 // handleChannelInviteEvent shows an invitation as an IRC INVITE. Joining the
@@ -1199,11 +1428,11 @@ func formatFileDownloadMessage(f *bridge.File) string {
 	return "\x1ddownload file - " + f.URL + " (" + f.Name + ", " + strconv.FormatInt(sizeKB, 10) + "KBytes)\x1d"
 }
 
-func (u *User) handleFileEvent(event *bridge.FileEvent) {
+func (u *User) handleFileEvent(event *bridge.FileEvent) bool {
 	if u.br.BridgeConfig().ShowOnlyJoined && event.ChannelType != "D" {
 		ch := u.getMessageChannel(event.ChannelID, event.Sender)
 		if ch.ID() == "&messages" {
-			return
+			return true
 		}
 	}
 
@@ -1221,7 +1450,7 @@ func (u *User) handleFileEvent(event *bridge.FileEvent) {
 		case "D":
 			err := u.msgSpoofDMTime(event.Sender, event.Receiver, fileMsg, timeTag)
 			if err != nil {
-				return
+				return false
 			}
 		default:
 			ch := u.getMessageChannel(event.ChannelID, event.Sender)
@@ -1237,7 +1466,7 @@ func (u *User) handleFileEvent(event *bridge.FileEvent) {
 
 			err := spoofChannelWithPrefixTime(ch, prefix, fileMsg, irc.PRIVMSG, timeTag)
 			if err != nil {
-				return
+				return false
 			}
 		}
 	}
@@ -1247,6 +1476,8 @@ func (u *User) handleFileEvent(event *bridge.FileEvent) {
 	if event.ChannelType == "D" && len(event.Files) > 0 {
 		u.maybePushDMTopic(event.ChannelID, u.dmPeerNick(event.Sender, event.Receiver))
 	}
+
+	return true
 }
 
 func (u *User) recordReceivedFile(event *bridge.FileEvent) {
@@ -1445,7 +1676,7 @@ func (u *User) handleSelfStatusChangeEvent(event *bridge.StatusChangeEvent) {
 }
 
 //nolint:funlen
-func (u *User) handleReactionEvent(event any) {
+func (u *User) handleReactionEvent(event any) bool {
 	var (
 		text, channelID, messageID, parentID, channelType, reaction string
 		receiver, sender                                            *bridge.UserInfo
@@ -1484,7 +1715,7 @@ func (u *User) handleReactionEvent(event any) {
 		logger.Debug("Not showing reaction: " + text + reaction)
 		u.saveLastViewedAt(channelID)
 
-		return
+		return true
 	}
 
 	if !u.br.FormatterConfig().DisableEmoji {
@@ -1504,11 +1735,13 @@ func (u *User) handleReactionEvent(event any) {
 			ParentID:  parentID,
 		}
 
-		if u.handleDirectMessageEvent(e) {
-			u.saveLastViewedAt(channelID)
+		if !u.handleDirectMessageEvent(e) {
+			return false
 		}
 
-		return
+		u.saveLastViewedAt(channelID)
+
+		return true
 	}
 
 	e := &bridge.ChannelMessageEvent{
@@ -1521,9 +1754,13 @@ func (u *User) handleReactionEvent(event any) {
 		ParentID:    parentID,
 	}
 
-	if u.handleChannelMessageEvent(e) {
-		u.saveLastViewedAt(channelID)
+	if !u.handleChannelMessageEvent(e) {
+		return false
 	}
+
+	u.saveLastViewedAt(channelID)
+
+	return true
 }
 
 func (u *User) CreateUserFromInfo(info *bridge.UserInfo) *User {
@@ -1915,7 +2152,7 @@ func (u *User) addUsersToChannels() {
 	})
 
 	channels := make(chan *bridge.ChannelInfo, len(joinChannels))
-	u.markPendingReplay(joinChannels)
+	replayGen := u.markPendingReplay(joinChannels)
 
 	var wg sync.WaitGroup
 
@@ -1931,7 +2168,7 @@ func (u *User) addUsersToChannels() {
 		workerLogger := logger.WithField("prefix", fmt.Sprintf("%saddUserToChannelWorker%d", currentPrefix, i))
 
 		wg.Go(func() {
-			u.addUserToChannelWorkerWithMode(channels, throttle, workerLogger, isReconnect, &stats)
+			u.addUserToChannelWorkerWithMode(channels, throttle, workerLogger, isReconnect, &stats, replayGen)
 		})
 	}
 
@@ -1950,7 +2187,7 @@ func (u *User) addUsersToChannels() {
 		throttle.Stop()
 
 		for brchannel := range channels {
-			u.clearPendingReplay(brchannel.ID)
+			u.finishPendingReplay(replayGen, brchannel.ID, false, 0, nil)
 		}
 
 		// Now that every worker has successfully finished syncing, move the watermark forward.
@@ -2522,11 +2759,11 @@ func formatSyncSummary(stats *syncStats, duration time.Duration) string {
 }
 
 func (u *User) addUserToChannelWorker(channels <-chan *bridge.ChannelInfo, throttle *time.Ticker, logger *logrus.Entry) {
-	u.addUserToChannelWorkerWithMode(channels, throttle, logger, false, nil)
+	u.addUserToChannelWorkerWithMode(channels, throttle, logger, false, nil, u.currentReplayGen())
 }
 
 //nolint:funlen,cyclop,gocognit,gocyclo
-func (u *User) addUserToChannelWorkerWithMode(channels <-chan *bridge.ChannelInfo, throttle *time.Ticker, logger *logrus.Entry, isReconnect bool, stats *syncStats) {
+func (u *User) addUserToChannelWorkerWithMode(channels <-chan *bridge.ChannelInfo, throttle *time.Ticker, logger *logrus.Entry, isReconnect bool, stats *syncStats, replayGen uint64) {
 	strategy := normalizeReplayStrategy(u.sharedCfg().ReplayStrategy)
 
 	replayDuration := u.sharedCfg().MaxReplayDuration
@@ -2561,7 +2798,7 @@ func (u *User) addUserToChannelWorkerWithMode(channels <-chan *bridge.ChannelInf
 			// Interruptible throttle wait
 			select {
 			case <-u.ctx.Done():
-				u.clearPendingReplay(brchannel.ID)
+				u.finishPendingReplay(replayGen, brchannel.ID, false, 0, nil)
 				logger.Debug("addUserToChannelWorker aborted via context during throttle")
 
 				return
@@ -2569,7 +2806,7 @@ func (u *User) addUserToChannelWorkerWithMode(channels <-chan *bridge.ChannelInf
 			}
 
 			if u.ctx.Err() != nil || u.br == nil {
-				u.clearPendingReplay(brchannel.ID)
+				u.finishPendingReplay(replayGen, brchannel.ID, false, 0, nil)
 
 				return
 			}
@@ -2615,7 +2852,7 @@ func (u *User) addUserToChannelWorkerWithMode(channels <-chan *bridge.ChannelInf
 			// unless the IRC user has already joined it (e.g. via live traffic or prior to a reconnect).
 			if !u.br.BridgeConfig().JoinDM && isGM && !isWhitelisted && !isJoinListMatched && !u.Srv.Channel(brchannel.ID).HasUser(u) {
 				stats.addSkippedDormant()
-				u.clearPendingReplay(brchannel.ID)
+				u.finishPendingReplay(replayGen, brchannel.ID, false, 0, nil)
 
 				continue
 			}
@@ -2628,7 +2865,7 @@ func (u *User) addUserToChannelWorkerWithMode(channels <-chan *bridge.ChannelInf
 				// Strategy "saved": require prior presence in local BoltDB
 				if strategy == replayStrategySaved && !inDB {
 					stats.addSkippedLazy()
-					u.clearPendingReplay(brchannel.ID)
+					u.finishPendingReplay(replayGen, brchannel.ID, false, 0, nil)
 
 					continue
 				}
@@ -2636,7 +2873,7 @@ func (u *User) addUserToChannelWorkerWithMode(channels <-chan *bridge.ChannelInf
 				// Strategies "server" & "hybrid": consult server channel state and skip deleted channels
 				if (strategy == replayStrategyServer || strategy == replayStrategyHybrid) && brchannel.DeleteAt > 0 {
 					stats.addSkippedLazy()
-					u.clearPendingReplay(brchannel.ID)
+					u.finishPendingReplay(replayGen, brchannel.ID, false, 0, nil)
 
 					continue
 				}
@@ -2658,7 +2895,7 @@ func (u *User) addUserToChannelWorkerWithMode(channels <-chan *bridge.ChannelInf
 				if brchannel.LastPostAt < cutoff {
 					logger.Debugf("Smart Lazy-join: Skipping dormant public channel %s (LastPost: %v)", channelName, time.UnixMilli(brchannel.LastPostAt).Format("2006-01-02 15:04:05"))
 					stats.addSkippedLazy()
-					u.clearPendingReplay(brchannel.ID)
+					u.finishPendingReplay(replayGen, brchannel.ID, false, 0, nil)
 
 					continue
 				}
@@ -2673,6 +2910,12 @@ func (u *User) addUserToChannelWorkerWithMode(channels <-chan *bridge.ChannelInf
 				)
 				since = replayCutoff
 				sinceStr = "replay-cutoff"
+			}
+
+			if !u.waitChannelDispatchIdle(u.ctx, brchannel.ID) {
+				u.finishPendingReplay(replayGen, brchannel.ID, false, 0, nil)
+
+				return
 			}
 
 			var syncErr error
@@ -2692,7 +2935,7 @@ func (u *User) addUserToChannelWorkerWithMode(channels <-chan *bridge.ChannelInf
 
 					// Fast exit on disconnect / shutdown
 					if errors.Is(syncErr, context.Canceled) || u.ctx.Err() != nil {
-						u.clearPendingReplay(brchannel.ID)
+						u.finishPendingReplay(replayGen, brchannel.ID, false, 0, nil)
 
 						return
 					}
@@ -2702,7 +2945,7 @@ func (u *User) addUserToChannelWorkerWithMode(channels <-chan *bridge.ChannelInf
 					// Wait 5 seconds before retrying, but abort if the bridge is shutting down
 					select {
 					case <-u.ctx.Done():
-						u.clearPendingReplay(brchannel.ID)
+						u.finishPendingReplay(replayGen, brchannel.ID, false, 0, nil)
 
 						return
 					case <-time.After(time.Second * 5):
@@ -2715,7 +2958,7 @@ func (u *User) addUserToChannelWorkerWithMode(channels <-chan *bridge.ChannelInf
 			if !success {
 				logger.Errorf("Giving up on syncing %s. Skipping replay to PRESERVE history for next startup.", channelName)
 				u.sendServerNotice(fmt.Sprintf("replay failed for %s, use REPLAY service", channelName))
-				u.clearPendingReplay(brchannel.ID)
+				u.finishPendingReplay(replayGen, brchannel.ID, true, since, nil)
 
 				continue
 			}
@@ -2723,33 +2966,46 @@ func (u *User) addUserToChannelWorkerWithMode(channels <-chan *bridge.ChannelInf
 			// If mayJoin rejected joining the channel, abort replay so messages aren't spoofed into an empty buffer
 			if !isDM && !u.Srv.Channel(brchannel.ID).HasUser(u) {
 				stats.addSkippedExclude()
-				u.clearPendingReplay(brchannel.ID)
+				u.finishPendingReplay(replayGen, brchannel.ID, false, 0, nil)
 
 				continue
 			}
+
+			_, startFailRev, _ := u.replayFailureState(brchannel.ID)
+			recoverySince := int64(0)
 
 			if u.isReplayExcluded(brchannel, channelName) {
 				logger.Debugf("Skipping history replay for excluded channel %s (%s)", channelName, brchannel.ID)
 				stats.addSkippedReplay()
 			} else {
-				res, ok := u.replaySyncHistory(brchannel, since, sinceStr, isReconnect)
+				res, ok := u.replaySyncHistoryWithGen(brchannel, since, sinceStr, isReconnect, replayGen)
 				if !ok {
 					logger.Warnf("Replay of %s failed, keeping its saved position for the next startup", channelName)
-					u.clearPendingReplay(brchannel.ID)
+					u.finishPendingReplay(replayGen, brchannel.ID, true, since, nil)
 
 					continue
 				}
 
+				recoverySince = since
+
 				stats.addSynced(u.isAnyDMChannel(brchannel), res)
 			}
 
-			u.clearPendingReplay(brchannel.ID)
-
-			if u.hasSharedCfg() && !u.sharedCfg().DisableAutoView && !u.replayHidesHistory(brchannel.ID) {
-				u.updateLastViewed(brchannel.ID)
+			shouldAutoView := u.hasSharedCfg() && !u.sharedCfg().DisableAutoView && !u.replayHidesHistory(brchannel.ID)
+			postDrain := &replayPostDrain{
+				updateLastViewed: shouldAutoView,
+				saveLastViewed:   true,
+				recoverySince:    recoverySince,
+				failRev:          startFailRev,
 			}
 
-			u.saveLastViewedAt(brchannel.ID)
+			if u.finishPendingReplay(replayGen, brchannel.ID, false, 0, postDrain) {
+				if shouldAutoView {
+					u.updateLastViewed(brchannel.ID)
+				}
+
+				u.saveLastViewedAt(brchannel.ID)
+			}
 		}
 	}
 }
@@ -2789,13 +3045,23 @@ func collectProcessedLines(text string, opts utils.ProcessMessageOpts) []string 
 }
 
 func (u *User) replayHistory(brchannel *bridge.ChannelInfo, since int64, logSince string) bool {
-	_, ok := u.replayHistoryEvents(brchannel, since, logSince, false, false)
+	startGen, startFailRev, _ := u.replayFailureState(brchannel.ID)
+
+	_, ok := u.replayHistoryEvents(brchannel, since, logSince, false, false, 0)
+	if ok {
+		u.clearReplayFailureIfCovered(startGen, brchannel.ID, since, startFailRev)
+	}
 
 	return ok
 }
 
+//nolint:unparam
 func (u *User) replaySyncHistory(brchannel *bridge.ChannelInfo, since int64, logSince string, isReconnect bool) (replayResult, bool) {
-	return u.replayHistoryEvents(brchannel, since, logSince, true, isReconnect)
+	return u.replayHistoryEvents(brchannel, since, logSince, true, isReconnect, u.currentReplayGen())
+}
+
+func (u *User) replaySyncHistoryWithGen(brchannel *bridge.ChannelInfo, since int64, logSince string, isReconnect bool, replayGen uint64) (replayResult, bool) {
+	return u.replayHistoryEvents(brchannel, since, logSince, true, isReconnect, replayGen)
 }
 
 // replayHistoryEvents handles the actual fetching and spoofing of historical channel messages.
@@ -2804,7 +3070,7 @@ func (u *User) replaySyncHistory(brchannel *bridge.ChannelInfo, since int64, log
 // the saved position and read marker and the next startup retries instead of skipping the history.
 //
 //nolint:funlen,gocognit,gocyclo
-func (u *User) replayHistoryEvents(brchannel *bridge.ChannelInfo, since int64, logSince string, isSync, isReconnect bool) (replayResult, bool) {
+func (u *User) replayHistoryEvents(brchannel *bridge.ChannelInfo, since int64, logSince string, isSync, isReconnect bool, replayGen uint64) (replayResult, bool) {
 	if since == 0 || u.ctx.Err() != nil || u.br == nil {
 		return replayResult{}, true
 	}
@@ -2817,7 +3083,7 @@ func (u *User) replayHistoryEvents(brchannel *bridge.ChannelInfo, since int64, l
 	// Post everything to the channel we haven't seen yet
 	var events []*bridge.Event
 
-	if isSync {
+	if isSync && !u.hasReplayFailure(brchannel.ID) {
 		if sr, ok := u.br.(interface {
 			GetSyncReplayEvents(ctx context.Context, channelID string, since int64, reconnect bool) []*bridge.Event
 		}); ok {
@@ -2893,6 +3159,9 @@ func (u *User) replayHistoryEvents(brchannel *bridge.ChannelInfo, since int64, l
 
 			if e.Sender.Me {
 				nick = u.Nick
+				if isSync && e.ChannelType != "D" && e.Event != eventPostDeleted && e.Event != eventReaction {
+					u.addRepliedThread(brchannel.ID, threadOrMsgID(e.ParentID, e.MessageID))
+				}
 			} else if isTrackableReceivedMsg(e.Sender, e.MessageID, e.Event) {
 				u.setMsgLastRecv(brchannel.ID, e.MessageID, e.ParentID)
 			}
@@ -3044,16 +3313,22 @@ func (u *User) replayHistoryEvents(brchannel *bridge.ChannelInfo, since int64, l
 			}
 		}
 
-		if len(lines) > 0 || len(files) > 0 {
-			res.messages++
+		if len(lines) == 0 && len(files) == 0 {
+			continue
+		}
 
-			if !isSelfOrSystem && text != "" {
-				direct, broadcast := classifyReplayMention(text, mentionNicks...)
-				if direct {
-					res.directMentions++
-				} else if broadcast {
-					res.broadcastMentions++
-				}
+		if isSync && msgID != "" {
+			u.recordReplayedID(replayGen, brchannel.ID, msgID, files)
+		}
+
+		res.messages++
+
+		if !isSelfOrSystem && text != "" {
+			direct, broadcast := classifyReplayMention(text, mentionNicks...)
+			if direct {
+				res.directMentions++
+			} else if broadcast {
+				res.broadcastMentions++
 			}
 		}
 	}
@@ -3529,6 +3804,7 @@ func (u *User) loginTo(protocol string) error {
 
 		u.stopEventLoop()
 		u.flushLastViewedAt()
+		u.resetReplayState()
 
 		u.eventLoopMutex.Lock()
 		if u.br == br {
@@ -3614,6 +3890,8 @@ func (u *User) logoutFrom(protocol string) error {
 			defer u.awaySendMu.Unlock()
 		}()
 	}
+
+	u.resetReplayState()
 
 	u.dmTopicMu.Lock()
 	clear(u.dmTopicPushed)
@@ -3858,41 +4136,63 @@ func (u *User) stopEventLoop() {
 // lastViewedMaxDelay is the maximum random delay before the server is told that a channel has been read.
 var lastViewedMaxDelay = 3 * time.Second
 
-func (u *User) markPendingReplay(channels []*bridge.ChannelInfo) {
+func (u *User) markPendingReplay(channels []*bridge.ChannelInfo) uint64 {
 	if len(channels) == 0 {
-		return
+		return u.currentReplayGen()
 	}
 
 	var needSnap []string
 
 	u.pendingReplayMu.Lock()
+	gen := u.replayGen
 
 	if u.pendingReplay == nil {
 		u.pendingReplay = make(map[string]int, len(channels))
 	}
 
-	for _, ch := range channels {
-		if ch != nil && ch.ID != "" {
-			u.pendingReplay[ch.ID]++
+	if u.replayGates == nil {
+		u.replayGates = make(map[string]*replayGate, len(channels))
+	}
 
-			if _, ok := u.savedSinceSnap[ch.ID]; !ok {
-				needSnap = append(needSnap, ch.ID)
-			}
+	for _, ch := range channels {
+		if ch == nil || ch.ID == "" {
+			continue
+		}
+
+		prevCount := u.pendingReplay[ch.ID]
+		u.pendingReplay[ch.ID] = prevCount + 1
+
+		if prevCount == 0 {
+			u.resetReplayGateLocked(ch.ID)
+		}
+
+		if _, ok := u.savedSinceSnap[ch.ID]; !ok {
+			needSnap = append(needSnap, ch.ID)
 		}
 	}
 
 	u.pendingReplayMu.Unlock()
 
 	if len(needSnap) == 0 {
-		return
+		return gen
 	}
 
 	snaps := u.snapshotSavedSince(needSnap)
 	if len(snaps) == 0 {
-		return
+		return gen
 	}
 
 	u.pendingReplayMu.Lock()
+	u.storeSavedSinceSnapsLocked(gen, snaps)
+	u.pendingReplayMu.Unlock()
+
+	return gen
+}
+
+func (u *User) storeSavedSinceSnapsLocked(gen uint64, snaps map[string]savedSinceSnapshot) {
+	if gen != u.replayGen {
+		return
+	}
 
 	if u.savedSinceSnap == nil {
 		u.savedSinceSnap = make(map[string]savedSinceSnapshot, len(snaps))
@@ -3905,8 +4205,6 @@ func (u *User) markPendingReplay(channels []*bridge.ChannelInfo) {
 			}
 		}
 	}
-
-	u.pendingReplayMu.Unlock()
 }
 
 func (u *User) snapshotSavedSince(channelIDs []string) map[string]savedSinceSnapshot {
@@ -3981,23 +4279,6 @@ func (u *User) getSavedSinceSnap(channelID string) (savedSinceSnapshot, bool) {
 	return snap, ok
 }
 
-func (u *User) clearPendingReplay(channelID string) {
-	if channelID == "" {
-		return
-	}
-
-	u.pendingReplayMu.Lock()
-
-	if count := u.pendingReplay[channelID]; count <= 1 {
-		delete(u.pendingReplay, channelID)
-		delete(u.savedSinceSnap, channelID)
-	} else {
-		u.pendingReplay[channelID] = count - 1
-	}
-
-	u.pendingReplayMu.Unlock()
-}
-
 func (u *User) isPendingReplay(channelID string) bool {
 	if channelID == "" {
 		return false
@@ -4011,7 +4292,7 @@ func (u *User) isPendingReplay(channelID string) bool {
 }
 
 func (u *User) updateLastViewed(channelID string) {
-	if u.currentBridge() == nil || u.isPendingReplay(channelID) {
+	if u.currentBridge() == nil || u.isReplayCursorProtected(channelID) {
 		return
 	}
 
@@ -4036,7 +4317,7 @@ func (u *User) updateLastViewed(channelID string) {
 
 		// We could have logged out or started replaying this channel while waiting.
 		br := u.currentBridge()
-		if br == nil || u.isPendingReplay(channelID) {
+		if br == nil || u.isReplayCursorProtected(channelID) {
 			return
 		}
 
@@ -4207,7 +4488,7 @@ func (u *User) currentLastViewedTarget() (lastViewedTarget, bool) {
 }
 
 func (u *User) saveLastViewedAt(channelID string, ts ...int64) {
-	if channelID == "" || u.isPendingReplay(channelID) {
+	if channelID == "" || u.isReplayCursorProtected(channelID) {
 		return
 	}
 

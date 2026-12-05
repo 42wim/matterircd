@@ -29,6 +29,8 @@ const (
 	testBridgeTeam     = "testteam"
 	testBridgeTeamName = "testteamname"
 	testPendingChan    = "ch1"
+	testResolveHost    = "localhost"
+	testEventPosted    = "posted"
 )
 
 type nopNetConn struct{}
@@ -1483,7 +1485,7 @@ type lineCaptureConn struct {
 
 func (c *lineCaptureConn) Close() error                       { return nil }
 func (c *lineCaptureConn) Decode() (*irc.Message, error)      { return nil, io.EOF }
-func (c *lineCaptureConn) ResolveHost() string                { return "localhost" }
+func (c *lineCaptureConn) ResolveHost() string                { return testResolveHost }
 func (c *lineCaptureConn) SetWriteDeadline(_ time.Time) error { return nil }
 func (c *lineCaptureConn) Encode(msg *irc.Message) error {
 	if msg.Command == irc.PRIVMSG {
@@ -1552,7 +1554,7 @@ type cmdCaptureConn struct {
 
 func (c *cmdCaptureConn) Close() error                       { return nil }
 func (c *cmdCaptureConn) Decode() (*irc.Message, error)      { return nil, io.EOF }
-func (c *cmdCaptureConn) ResolveHost() string                { return "localhost" }
+func (c *cmdCaptureConn) ResolveHost() string                { return testResolveHost }
 func (c *cmdCaptureConn) SetWriteDeadline(_ time.Time) error { return nil }
 func (c *cmdCaptureConn) Encode(msg *irc.Message) error {
 	c.cmds = append(c.cmds, msg.Command)
@@ -1615,4 +1617,624 @@ func TestChannelJoinPartTopicSerializedByJoinMu(t *testing.T) {
 			assert.False(t, inJoinSequence, "received %s mid-JOIN before RPL_ENDOFNAMES", cmd)
 		}
 	}
+}
+
+type syncLineCaptureConn struct {
+	mu    sync.Mutex
+	lines []string
+}
+
+func (c *syncLineCaptureConn) Close() error                       { return nil }
+func (c *syncLineCaptureConn) Decode() (*irc.Message, error)      { return nil, io.EOF }
+func (c *syncLineCaptureConn) ResolveHost() string                { return testResolveHost }
+func (c *syncLineCaptureConn) SetWriteDeadline(_ time.Time) error { return nil }
+func (c *syncLineCaptureConn) Encode(msg *irc.Message) error {
+	if msg.Command == irc.PRIVMSG {
+		c.mu.Lock()
+		c.lines = append(c.lines, msg.Trailing)
+		c.mu.Unlock()
+	}
+
+	return nil
+}
+
+func (c *syncLineCaptureConn) snapshot() []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	out := make([]string, len(c.lines))
+	copy(out, c.lines)
+
+	return out
+}
+
+func startTestReplayEventLoop(t *testing.T, u *User) chan *bridge.Event {
+	t.Helper()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	evCh := make(chan *bridge.Event, 16)
+	done := make(chan struct{})
+
+	go func() {
+		defer close(done)
+
+		u.handleEventChan(ctx, evCh)
+	}()
+
+	t.Cleanup(func() {
+		cancel()
+		<-done
+	})
+
+	return evCh
+}
+
+func waitReplayHeldCount(t *testing.T, u *User, chID string, want int) {
+	t.Helper()
+
+	assert.Eventually(t, func() bool {
+		u.pendingReplayMu.Lock()
+		defer u.pendingReplayMu.Unlock()
+
+		return u.replayGates[chID] != nil && len(u.replayGates[chID].held) == want
+	}, time.Second, 5*time.Millisecond)
+}
+
+func TestReplayGateHoldsDedupsAndDrainsInOrder(t *testing.T) {
+	const (
+		chID       = "ch-gate"
+		replayedP1 = "replayed-1"
+	)
+
+	sender := &bridge.UserInfo{Nick: "sender1", User: "u1"}
+	mkMsg := func(id, text, evType string, ts int64, files ...*bridge.File) *bridge.Event {
+		return &bridge.Event{Data: &bridge.ChannelMessageEvent{Text: text, ChannelID: chID, MessageID: id, Event: evType, CreateAt: ts, Sender: sender, Files: files}}
+	}
+	br := &replayTestBridge{
+		protocol: serviceMattermost,
+		getReplayEvents: func(_ context.Context, _ string, _ int64) []*bridge.Event {
+			return []*bridge.Event{
+				mkMsg("p0", "replayed-0", "", 1000),
+				mkMsg("p1", replayedP1, "", 2000, &bridge.File{Name: "doc.txt", Size: 10}),
+			}
+		},
+	}
+
+	u, _ := newTestUserBridge(t, "", br)
+	capture := &syncLineCaptureConn{}
+	u.Conn = capture
+	_ = u.Srv.Channel(chID).Join(u)
+	evCh := startTestReplayEventLoop(t, u)
+
+	chInfo := &bridge.ChannelInfo{ID: chID, Name: chID}
+	u.markPendingReplay([]*bridge.ChannelInfo{chInfo})
+
+	// Send overlapping live events while replay is pending: dup post, dup file, edit of p1, and new p2.
+	for _, ev := range []*bridge.Event{
+		mkMsg("p1", replayedP1, testEventPosted, 2000),
+		{Data: &bridge.FileEvent{ChannelID: chID, MessageID: "p1", Sender: sender, Files: []*bridge.File{{Name: "doc.txt", Size: 10}}}},
+		mkMsg("p1", "edited-1", "post_edited", 2000),
+		mkMsg("p2", "live-2", testEventPosted, 3000),
+	} {
+		evCh <- ev
+	}
+
+	waitReplayHeldCount(t, u, chID, 4)
+	assert.Empty(t, capture.snapshot())
+
+	_, ok := u.replaySyncHistory(chInfo, 500, "stored", false)
+	assert.True(t, ok)
+	u.clearPendingReplay(chID)
+
+	assert.Eventually(t, func() bool { return len(capture.snapshot()) == 5 }, time.Second, 5*time.Millisecond)
+
+	// Send a late duplicate of p1 (as if still buffered in eventChan) plus a brand-new p3.
+	evCh <- mkMsg("p1", replayedP1, testEventPosted, 2000)
+
+	evCh <- mkMsg("p3", "live-3", testEventPosted, 4000)
+
+	assert.Eventually(t, func() bool { return len(capture.snapshot()) == 6 }, time.Second, 5*time.Millisecond)
+
+	got := capture.snapshot()
+	assert.Contains(t, got[0], "replayed-0")
+	assert.Contains(t, got[1], replayedP1)
+	assert.Contains(t, got[2], "doc.txt")
+	assert.Equal(t, []string{"edited-1", "live-2", "live-3"}, got[3:])
+}
+
+func TestReplayGateDrainsHeldEventsOnReplayFailure(t *testing.T) {
+	const chID = "ch-gate-fail"
+
+	sender := &bridge.UserInfo{Nick: "sender2", User: "u2"}
+	br := &replayTestBridge{
+		protocol: serviceMattermost,
+		getReplayEvents: func(_ context.Context, _ string, _ int64) []*bridge.Event {
+			return nil
+		},
+	}
+
+	u, _ := newTestUserBridge(t, "", br)
+	capture := &syncLineCaptureConn{}
+	u.Conn = capture
+	_ = u.Srv.Channel(chID).Join(u)
+	evCh := startTestReplayEventLoop(t, u)
+
+	chInfo := &bridge.ChannelInfo{ID: chID, Name: chID}
+	u.markPendingReplay([]*bridge.ChannelInfo{chInfo})
+
+	evCh <- &bridge.Event{Data: &bridge.ChannelMessageEvent{Text: "live-during-fail", ChannelID: chID, MessageID: "pLive", Event: testEventPosted, CreateAt: 1000, Sender: sender}}
+
+	waitReplayHeldCount(t, u, chID, 1)
+
+	_, ok := u.replaySyncHistory(chInfo, 500, "stored", false)
+	assert.False(t, ok)
+
+	u.clearPendingReplay(chID)
+
+	assert.Eventually(t, func() bool { return len(capture.snapshot()) == 1 }, time.Second, 5*time.Millisecond)
+	assert.Equal(t, []string{"live-during-fail"}, capture.snapshot())
+
+	u.pendingReplayMu.Lock()
+	assert.Empty(t, u.replayGates)
+	u.pendingReplayMu.Unlock()
+}
+
+func TestReplayGateBackpressureAndPrunesExpiredDedup(t *testing.T) {
+	prevTTL := replayDedupTTL
+	replayDedupTTL = 15 * time.Millisecond
+
+	t.Cleanup(func() {
+		replayDedupTTL = prevTTL
+	})
+
+	br := &replayTestBridge{protocol: serviceMattermost}
+	u, _ := newTestUserBridge(t, "", br)
+
+	const chID = "ch-cap"
+
+	gen := u.markPendingReplay([]*bridge.ChannelInfo{{ID: chID, Name: chID}})
+
+	for i := range maxReplayHoldPerChannel {
+		ev := &bridge.Event{Data: &bridge.ChannelMessageEvent{ChannelID: chID, MessageID: string(rune('a' + (i % 26))), CreateAt: int64(i + 1)}}
+		_, held := u.checkReplayGate(chID, ev)
+		assert.True(t, held)
+	}
+
+	// The 257th replayable event must not block handleEventChan; it latches cursor protection
+	// at T-1 while keeping the first 256 held events in order.
+	overflowTS := int64(5000)
+	_, held := u.checkReplayGate(chID, &bridge.Event{Data: &bridge.ChannelMessageEvent{ChannelID: chID, MessageID: "extra", CreateAt: overflowTS}})
+	assert.True(t, held)
+
+	// Non-replayable lifecycle events (e.g. ChannelDeleteEvent) must still be retained
+	// even when the hold queue is full, without zeroing failedSince.
+	_, held = u.checkReplayGate(chID, &bridge.Event{Data: &bridge.ChannelDeleteEvent{ChannelID: chID}})
+	assert.True(t, held)
+
+	u.recordReplayedID(gen, chID, "p-exp", nil)
+	assert.False(t, u.finishPendingReplay(gen, chID, false, 0, &replayPostDrain{saveLastViewed: true, recoverySince: 100}))
+
+	batch, ok := u.popReadyReplayQueue()
+	assert.True(t, ok)
+	assert.Len(t, batch.held, maxReplayHoldPerChannel+1)
+	oldest, ok := batch.held[0].Data.(*bridge.ChannelMessageEvent)
+	assert.True(t, ok)
+	assert.Equal(t, int64(1), oldest.CreateAt)
+	assert.IsType(t, &bridge.ChannelDeleteEvent{}, batch.held[maxReplayHoldPerChannel].Data)
+	u.finishHeldDrain(chID, batch.gen, true, false, 0, batch.postDrain)
+	u.endChannelDispatch(batch.dispatchToken)
+
+	// Overflow protection survives the in-flight replay, rejects stale failRev,
+	// and requires recovery <= overflowTS-1 with matching failRev.
+	curGen, curRev, hasFail := u.replayFailureState(chID)
+	assert.True(t, hasFail)
+	u.clearReplayFailureIfCovered(curGen, chID, overflowTS-1, curRev-1)
+	assert.True(t, u.isReplayCursorProtected(chID))
+	u.clearReplayFailureIfCovered(curGen, chID, overflowTS, curRev)
+	assert.True(t, u.isReplayCursorProtected(chID))
+	u.clearReplayFailureIfCovered(curGen, chID, overflowTS-1, curRev)
+	assert.False(t, u.isReplayCursorProtected(chID))
+
+	time.Sleep(25 * time.Millisecond)
+	u.pruneExpiredReplayDedup()
+
+	u.pendingReplayMu.Lock()
+	assert.Empty(t, u.replayGates)
+	u.pendingReplayMu.Unlock()
+}
+
+func TestReplayGateGenerationDedupRingAndFileFilter(t *testing.T) {
+	br := &replayTestBridge{protocol: serviceMattermost}
+	u, _ := newTestUserBridge(t, "", br)
+
+	const chID = "ch-gen"
+
+	// Generation-scoped clear ignores stale workers from a prior session.
+	oldGen := u.markPendingReplay([]*bridge.ChannelInfo{{ID: chID, Name: chID}})
+	u.resetReplayState()
+
+	newGen := u.markPendingReplay([]*bridge.ChannelInfo{{ID: chID, Name: chID}})
+	assert.NotEqual(t, oldGen, newGen)
+
+	// A stale generation release must return false (must not signal cursor save).
+	assert.False(t, u.finishPendingReplay(oldGen, chID, false, 0, &replayPostDrain{saveLastViewed: true}))
+	assert.True(t, u.isPendingReplay(chID))
+
+	// Dedup ring retains the newest maxReplayDedupIDs rather than only the oldest.
+	var dedup replayDedupState
+	for i := range maxReplayDedupIDs + 5 {
+		dedup.record(string(rune(i+1))+"-id", nil)
+	}
+
+	assert.Len(t, dedup.msgIDs, maxReplayDedupIDs)
+
+	_, hasOldest := dedup.msgIDs[string(rune(1))+"-id"]
+	assert.False(t, hasOldest)
+
+	_, hasNewest := dedup.msgIDs[string(rune(maxReplayDedupIDs+5))+"-id"]
+	assert.True(t, hasNewest)
+
+	// Per-attachment FileEvent dedup keeps newly added attachments on edited posts.
+	dedup.record("p-file", []*bridge.File{{Name: "old.png", URL: "https://ex/old.png"}})
+
+	ev := &bridge.Event{Data: &bridge.FileEvent{
+		ChannelID: chID,
+		MessageID: "p-file",
+		Files: []*bridge.File{
+			{Name: "old.png", URL: "https://ex/old.png"},
+			{Name: "new.png", URL: "https://ex/new.png"},
+		},
+	}}
+
+	filtered, keep := dedup.filterEvent(ev)
+	assert.True(t, keep)
+
+	fe, ok := filtered.Data.(*bridge.FileEvent)
+	assert.True(t, ok)
+	assert.Len(t, fe.Files, 1)
+	assert.Equal(t, "new.png", fe.Files[0].Name)
+
+	// Lifecycle events carry channel IDs for gating.
+	assert.Equal(t, chID, replayGateChannelID(&bridge.Event{Data: &bridge.ChannelUpdateEvent{ChannelID: chID}}))
+	assert.Equal(t, chID, replayGateChannelID(&bridge.Event{Data: &bridge.ChannelDeleteEvent{ChannelID: chID}}))
+	assert.Equal(t, chID, replayGateChannelID(&bridge.Event{Data: &bridge.ChannelCreateEvent{ChannelID: chID}}))
+}
+
+func TestReplayGateHeldDedupSurvivesTTLAndPreservesUnexpiredOnResync(t *testing.T) {
+	prevTTL := replayDedupTTL
+	replayDedupTTL = 15 * time.Millisecond
+
+	t.Cleanup(func() {
+		replayDedupTTL = prevTTL
+	})
+
+	br := &replayTestBridge{protocol: serviceMattermost}
+	u, _ := newTestUserBridge(t, "", br)
+
+	const chID = "ch-ttl"
+
+	gen := u.markPendingReplay([]*bridge.ChannelInfo{{ID: chID, Name: chID}})
+	_, held := u.checkReplayGate(chID, &bridge.Event{
+		Data: &bridge.ChannelMessageEvent{ChannelID: chID, MessageID: "p1", Event: testEventPosted},
+	})
+	assert.True(t, held)
+
+	u.recordReplayedID(gen, chID, "p1", nil)
+	u.finishPendingReplay(gen, chID, false, 0, nil)
+
+	// Even after TTL expires before drain, heldDedup still suppresses the held duplicate.
+	time.Sleep(25 * time.Millisecond)
+
+	batch, ok := u.popReadyReplayQueue()
+	assert.True(t, ok)
+	u.finishHeldDrain(chID, batch.gen, true, false, 0, batch.postDrain)
+	u.endChannelDispatch(batch.dispatchToken)
+
+	_, keepHeld := batch.heldDedup.filterEvent(batch.held[0])
+	assert.False(t, keepHeld)
+	assert.Nil(t, batch.liveDedup)
+
+	// Unexpired dedup IDs survive a back-to-back markPendingReplay even when held is empty.
+	replayDedupTTL = time.Minute
+	gen2 := u.markPendingReplay([]*bridge.ChannelInfo{{ID: chID, Name: chID}})
+	u.recordReplayedID(gen2, chID, "p2", nil)
+	u.finishPendingReplay(gen2, chID, false, 0, nil)
+
+	gen3 := u.markPendingReplay([]*bridge.ChannelInfo{{ID: chID, Name: chID}})
+	u.finishPendingReplay(gen3, chID, false, 0, nil)
+
+	batch3, isHeld := u.checkReplayGate(chID, &bridge.Event{
+		Data: &bridge.ChannelMessageEvent{ChannelID: chID, MessageID: "p2", Event: testEventPosted},
+	})
+	assert.False(t, isHeld)
+	u.endChannelDispatch(batch3.dispatchToken)
+
+	_, keepLive := batch3.liveDedup.filterEvent(&bridge.Event{
+		Data: &bridge.ChannelMessageEvent{ChannelID: chID, MessageID: "p2", Event: testEventPosted},
+	})
+	assert.False(t, keepLive)
+}
+
+type failingEncodeConn struct {
+	err error
+}
+
+func (c *failingEncodeConn) Close() error                       { return nil }
+func (c *failingEncodeConn) Decode() (*irc.Message, error)      { return nil, io.EOF }
+func (c *failingEncodeConn) ResolveHost() string                { return testResolveHost }
+func (c *failingEncodeConn) SetWriteDeadline(_ time.Time) error { return nil }
+func (c *failingEncodeConn) Encode(_ *irc.Message) error        { return c.err }
+
+func TestReplayGateManualReplayRecoveryAndDrainFailure(t *testing.T) {
+	const (
+		chID     = "ch-recover"
+		seededTS = int64(1000)
+	)
+
+	br := &replayTestBridge{
+		protocol: serviceMattermost,
+		getReplayEvents: func(_ context.Context, _ string, _ int64) []*bridge.Event {
+			return []*bridge.Event{}
+		},
+	}
+
+	u, db := newTestUserBridge(t, "", br)
+	u.saveLastViewedAt(chID, seededTS)
+
+	// Sync failure latches replayFailed with failedSince = 1000.
+	gen := u.markPendingReplay([]*bridge.ChannelInfo{{ID: chID, Name: chID}})
+	u.finishPendingReplay(gen, chID, true, seededTS, nil)
+	assert.True(t, u.isReplayCursorProtected(chID))
+
+	// A subsequent skipped/canceled sync (postDrain == nil) must NOT clear replayFailed.
+	genSkip := u.markPendingReplay([]*bridge.ChannelInfo{{ID: chID, Name: chID}})
+	u.finishPendingReplay(genSkip, chID, false, 0, nil)
+	assert.True(t, u.isReplayCursorProtected(chID))
+
+	// A shorter manual REPLAY (since 2000 > 1000) must NOT clear the latch.
+	chInfo := &bridge.ChannelInfo{ID: chID, Name: chID}
+	assert.True(t, u.replayHistory(chInfo, 2000, "manual"))
+	assert.True(t, u.isReplayCursorProtected(chID))
+
+	// A manual REPLAY covering <= failedSince clears the latch and re-enables cursor saves.
+	assert.True(t, u.replayHistory(chInfo, seededTS, "manual"))
+	assert.False(t, u.isReplayCursorProtected(chID))
+
+	// finishHeldDrain must not delete the gate if another replay is already pending.
+	gen2 := u.markPendingReplay([]*bridge.ChannelInfo{{ID: chID, Name: chID}})
+	u.finishHeldDrain(chID, gen2, true, false, 0, nil)
+
+	u.pendingReplayMu.Lock()
+	assert.NotNil(t, u.replayGates[chID])
+	u.pendingReplayMu.Unlock()
+
+	u.finishPendingReplay(gen2, chID, false, 0, nil)
+
+	ts, ok := readSavedLastViewed(t, db, u, chID)
+	assert.True(t, ok)
+	assert.Equal(t, seededTS, ts)
+}
+
+func TestReplayGateDrainWriteFailureAndRecoveryBoundary(t *testing.T) {
+	const (
+		chID     = "ch-drain-err"
+		seededTS = int64(1000)
+	)
+
+	br := &replayTestBridge{
+		protocol: serviceMattermost,
+		getReplayEvents: func(_ context.Context, _ string, _ int64) []*bridge.Event {
+			return []*bridge.Event{}
+		},
+	}
+
+	u, db := newTestUserBridge(t, "", br)
+	u.saveLastViewedAt(chID, seededTS)
+	_ = u.Srv.Channel(chID).Join(u)
+	u.Conn = &failingEncodeConn{err: errors.New("broken pipe")}
+
+	peer := &bridge.UserInfo{Nick: "peer", User: "u2"}
+	batch := replayBatch{
+		channelID: chID,
+		gen:       u.currentReplayGen(),
+		held: []*bridge.Event{
+			{Data: &bridge.ChannelMessageEvent{Text: "fail-write", ChannelID: chID, MessageID: "pErr", Event: testEventPosted, CreateAt: 5000, Sender: peer}},
+		},
+		postDrain: &replayPostDrain{updateLastViewed: true, saveLastViewed: true, recoverySince: 3000},
+	}
+
+	completed, drainFailed, failedSince := u.dispatchHeldBatch(context.Background(), batch)
+	assert.False(t, completed)
+	assert.True(t, drainFailed)
+	assert.Equal(t, int64(3000), failedSince)
+
+	u.finishHeldDrain(chID, batch.gen, completed, drainFailed, failedSince, batch.postDrain)
+	assert.True(t, u.isReplayCursorProtected(chID))
+
+	// Manual REPLAY after 3000 must not clear protection; <= 3000 clears it.
+	chInfo := &bridge.ChannelInfo{ID: chID, Name: chID}
+	assert.True(t, u.replayHistory(chInfo, 4000, "manual"))
+	assert.True(t, u.isReplayCursorProtected(chID))
+	assert.True(t, u.replayHistory(chInfo, 3000, "manual"))
+	assert.False(t, u.isReplayCursorProtected(chID))
+
+	// File and reaction write failures propagate as dispatchWriteFailed.
+	status, _ := u.dispatchEvent(&bridge.Event{
+		Data: &bridge.FileEvent{ChannelID: chID, MessageID: "pFile", Sender: peer, Files: []*bridge.File{{Name: "a.txt", Size: 1}}},
+	})
+	assert.Equal(t, dispatchWriteFailed, status)
+
+	status, _ = u.dispatchEvent(&bridge.Event{
+		Data: &bridge.ReactionAddEvent{ChannelID: chID, MessageID: "pReact", Reaction: "+1", Sender: peer},
+	})
+	assert.Equal(t, dispatchWriteFailed, status)
+
+	// Unknown failedSince (0) must remain protected against manual REPLAY.
+	u.finishHeldDrain(chID, u.currentReplayGen(), false, true, 0, nil)
+	assert.True(t, u.replayHistory(chInfo, 1, "manual"))
+	assert.True(t, u.isReplayCursorProtected(chID))
+
+	ts, ok := readSavedLastViewed(t, db, u, chID)
+	assert.True(t, ok)
+	assert.Equal(t, seededTS, ts)
+}
+
+func TestReplayGateOverlappingFailureAndExclusiveBoundary(t *testing.T) {
+	const chID = "ch-overlap-bound"
+
+	br := &replayTestBridge{
+		protocol: serviceMattermost,
+		getReplayEvents: func(_ context.Context, _ string, _ int64) []*bridge.Event {
+			return []*bridge.Event{}
+		},
+	}
+
+	u, _ := newTestUserBridge(t, "[mattermost]\n", br)
+	_ = u.Srv.Channel(chID).Join(u)
+	u.Conn = &failingEncodeConn{err: errors.New("broken pipe")}
+
+	chInfo := &bridge.ChannelInfo{ID: chID, Name: chID}
+	peer := &bridge.UserInfo{Nick: "peer2", User: "u2"}
+
+	// Failed held post with nil postDrain uses T-1 as exclusive recovery boundary.
+	_, drainFailed, failedSince := u.dispatchHeldBatch(context.Background(), replayBatch{
+		channelID: chID,
+		gen:       u.currentReplayGen(),
+		held:      []*bridge.Event{{Data: &bridge.ChannelMessageEvent{Text: "fail-post", ChannelID: chID, MessageID: "pFail", Event: testEventPosted, CreateAt: 5000, Sender: peer}}},
+	})
+	assert.True(t, drainFailed)
+	assert.Equal(t, int64(4999), failedSince)
+
+	u.finishHeldDrain(chID, u.currentReplayGen(), false, drainFailed, failedSince, nil)
+	assert.True(t, u.replayHistory(chInfo, 5000, "manual"))
+	assert.True(t, u.isReplayCursorProtected(chID))
+	assert.True(t, u.replayHistory(chInfo, 4999, "manual"))
+	assert.False(t, u.isReplayCursorProtected(chID))
+
+	// Overlapping sync failure must survive a subsequent skipped sync.
+	gen1 := u.markPendingReplay([]*bridge.ChannelInfo{chInfo})
+	gen2 := u.markPendingReplay([]*bridge.ChannelInfo{chInfo})
+	assert.False(t, u.finishPendingReplay(gen1, chID, true, 2500, nil))
+	assert.False(t, u.finishPendingReplay(gen2, chID, false, 0, nil))
+	assert.True(t, u.isReplayCursorProtected(chID))
+	assert.True(t, u.replayHistory(chInfo, 2501, "manual"))
+	assert.True(t, u.isReplayCursorProtected(chID))
+	assert.True(t, u.replayHistory(chInfo, 2500, "manual"))
+	assert.False(t, u.isReplayCursorProtected(chID))
+}
+
+func TestReplayGateSelfJoinHistoryFailureContinuesHeldBatch(t *testing.T) {
+	const chID = "ch-self-join"
+
+	br := &replayTestBridge{
+		protocol: serviceMattermost,
+		getReplayEvents: func(_ context.Context, _ string, _ int64) []*bridge.Event {
+			return nil
+		},
+	}
+
+	u, _ := newTestUserBridge(t, "[mattermost]\nJoinReplayDuration = \"1h\"\n", br)
+	capture := &syncLineCaptureConn{}
+	u.Conn = capture
+
+	batch := replayBatch{
+		channelID: chID,
+		gen:       u.currentReplayGen(),
+		held: []*bridge.Event{
+			{Data: &bridge.ChannelAddEvent{ChannelID: chID, CreateAt: 2000, Added: []*bridge.UserInfo{{User: testBridgeUser, Nick: testBridgeUser, Me: true}}}},
+			{Data: &bridge.ChannelMessageEvent{Text: "after-self-join", ChannelID: chID, MessageID: "pAfter", Event: testEventPosted, CreateAt: 3000, Sender: &bridge.UserInfo{Nick: "peer", User: "u2"}}},
+		},
+		postDrain: &replayPostDrain{updateLastViewed: true, saveLastViewed: true, recoverySince: 1500},
+	}
+
+	completed, drainFailed, failedSince := u.dispatchHeldBatch(context.Background(), batch)
+	assert.True(t, completed)
+	assert.True(t, drainFailed)
+	assert.Equal(t, int64(1500), failedSince)
+	assert.Equal(t, []string{"after-self-join"}, capture.snapshot())
+
+	// With nil postDrain (e.g. after a lazy skip), self-join history failure retains
+	// the JoinReplayDuration lower bound rather than the later join CreateAt.
+	const chID2 = "ch-self-join-nil-postdrain"
+
+	joinCreateAt := time.Now().UnixMilli()
+	completed, drainFailed, failedSince = u.dispatchHeldBatch(context.Background(), replayBatch{
+		channelID: chID2,
+		gen:       u.currentReplayGen(),
+		held: []*bridge.Event{
+			{Data: &bridge.ChannelAddEvent{ChannelID: chID2, CreateAt: joinCreateAt, Added: []*bridge.UserInfo{{User: testBridgeUser, Nick: testBridgeUser, Me: true}}}},
+		},
+	})
+	assert.True(t, completed)
+	assert.True(t, drainFailed)
+	assert.Positive(t, failedSince)
+	assert.Less(t, failedSince, joinCreateAt-int64(30*time.Minute/time.Millisecond))
+
+	// Normal live self-join (no held batch) whose history fetch fails must also latch protection.
+	const chID3 = "ch-self-join-live"
+
+	u.handleLiveEvent(context.Background(), &bridge.Event{
+		Data: &bridge.ChannelAddEvent{ChannelID: chID3, CreateAt: joinCreateAt, Added: []*bridge.UserInfo{{User: testBridgeUser, Nick: testBridgeUser, Me: true}}},
+	})
+	assert.True(t, u.isReplayCursorProtected(chID3))
+}
+
+func TestReplayGateSyncRecoveryCoverageAndTriggerWriteFailure(t *testing.T) {
+	const (
+		chID     = "ch-sync-cover"
+		seededTS = int64(500)
+	)
+
+	br := &replayTestBridge{protocol: serviceMattermost}
+	u, db := newTestUserBridge(t, "", br)
+	u.saveLastViewedAt(chID, seededTS)
+	_ = u.Srv.Channel(chID).Join(u)
+
+	chInfo := &bridge.ChannelInfo{ID: chID, Name: chID}
+
+	// Failure at 1000 must not be cleared by a later sync starting at 2000.
+	gen := u.markPendingReplay([]*bridge.ChannelInfo{chInfo})
+	assert.False(t, u.finishPendingReplay(gen, chID, true, 1000, nil))
+	assert.True(t, u.isReplayCursorProtected(chID))
+
+	gen = u.markPendingReplay([]*bridge.ChannelInfo{chInfo})
+	_, startRev, _ := u.replayFailureState(chID)
+	assert.False(t, u.finishPendingReplay(gen, chID, false, 0, &replayPostDrain{saveLastViewed: true, recoverySince: 2000, failRev: startRev}))
+	assert.True(t, u.isReplayCursorProtected(chID))
+
+	// A sync starting at <= 1000 with matching failRev covers the failed interval and clears protection.
+	gen = u.markPendingReplay([]*bridge.ChannelInfo{chInfo})
+	_, startRev, _ = u.replayFailureState(chID)
+	assert.True(t, u.finishPendingReplay(gen, chID, false, 0, &replayPostDrain{saveLastViewed: true, recoverySince: 1000, failRev: startRev}))
+	assert.False(t, u.isReplayCursorProtected(chID))
+
+	// Triggering live event write failure after held batch must block cursor save.
+	u.Conn = &failingEncodeConn{err: errors.New("broken pipe")}
+	gen = u.markPendingReplay([]*bridge.ChannelInfo{chInfo})
+	peer := &bridge.UserInfo{Nick: "peer3", User: "u3"}
+	u.handleLiveEvent(context.Background(), &bridge.Event{
+		Data: &bridge.ChannelMessageEvent{Text: "held-msg", ChannelID: chID, MessageID: "pHeld", Event: testEventPosted, CreateAt: 3000, Sender: peer},
+	})
+	assert.False(t, u.finishPendingReplay(gen, chID, false, 0, &replayPostDrain{saveLastViewed: true, recoverySince: 2500}))
+
+	u.handleLiveEvent(context.Background(), &bridge.Event{
+		Data: &bridge.ChannelMessageEvent{Text: "trigger-msg", ChannelID: chID, MessageID: "pTrig", Event: testEventPosted, CreateAt: 4000, Sender: peer},
+	})
+	assert.True(t, u.isReplayCursorProtected(chID))
+
+	ts, ok := readSavedLastViewed(t, db, u, chID)
+	assert.True(t, ok)
+	assert.Equal(t, seededTS, ts)
+
+	// Merging an unknown failure boundary (0) with a timestamped failure in either
+	// order must preserve the unknown boundary so later syncs cannot clear protection.
+	const chUnknown = "ch-unknown-merge"
+
+	chUnknownInfo := &bridge.ChannelInfo{ID: chUnknown, Name: chUnknown}
+	gen = u.markPendingReplay([]*bridge.ChannelInfo{chUnknownInfo})
+	assert.False(t, u.finishPendingReplay(gen, chUnknown, true, 0, nil))
+	u.finishHeldDrain(chUnknown, u.currentReplayGen(), false, true, 1000, nil)
+	gen = u.markPendingReplay([]*bridge.ChannelInfo{chUnknownInfo})
+	assert.False(t, u.finishPendingReplay(gen, chUnknown, false, 0, &replayPostDrain{saveLastViewed: true, recoverySince: 1}))
+	assert.True(t, u.isReplayCursorProtected(chUnknown))
 }
