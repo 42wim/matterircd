@@ -1822,7 +1822,7 @@ func TestReplayGateBackpressureAndPrunesExpiredDedup(t *testing.T) {
 	assert.Equal(t, int64(1), oldest.CreateAt)
 	assert.IsType(t, &bridge.ChannelDeleteEvent{}, batch.held[maxReplayHoldPerChannel].Data)
 	u.finishHeldDrain(chID, batch.gen, true, false, 0, batch.postDrain)
-	u.endChannelDispatch()
+	u.endChannelDispatch(batch.dispatchToken)
 
 	// Overflow protection survives the in-flight replay, rejects stale failRev,
 	// and requires recovery <= overflowTS-1 with matching failRev.
@@ -1927,8 +1927,8 @@ func TestReplayGateHeldDedupSurvivesTTLAndPreservesUnexpiredOnResync(t *testing.
 
 	batch, ok := u.popReadyReplayQueue()
 	assert.True(t, ok)
-	u.endChannelDispatch()
 	u.finishHeldDrain(chID, batch.gen, true, false, 0, batch.postDrain)
+	u.endChannelDispatch(batch.dispatchToken)
 
 	_, keepHeld := batch.heldDedup.filterEvent(batch.held[0])
 	assert.False(t, keepHeld)
@@ -1947,7 +1947,7 @@ func TestReplayGateHeldDedupSurvivesTTLAndPreservesUnexpiredOnResync(t *testing.
 		Data: &bridge.ChannelMessageEvent{ChannelID: chID, MessageID: "p2", Event: testEventPosted},
 	})
 	assert.False(t, isHeld)
-	u.endChannelDispatch()
+	u.endChannelDispatch(batch3.dispatchToken)
 
 	_, keepLive := batch3.liveDedup.filterEvent(&bridge.Event{
 		Data: &bridge.ChannelMessageEvent{ChannelID: chID, MessageID: "p2", Event: testEventPosted},

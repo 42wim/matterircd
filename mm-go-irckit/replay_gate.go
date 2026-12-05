@@ -180,12 +180,13 @@ type replayGate struct {
 }
 
 type replayBatch struct {
-	channelID string
-	gen       uint64
-	held      []*bridge.Event
-	heldDedup *replayDedupState
-	liveDedup *replayDedupState
-	postDrain *replayPostDrain
+	channelID     string
+	gen           uint64
+	dispatchToken uint64
+	held          []*bridge.Event
+	heldDedup     *replayDedupState
+	liveDedup     *replayDedupState
+	postDrain     *replayPostDrain
 }
 
 func (u *User) currentReplayGen() uint64 {
@@ -245,13 +246,22 @@ func (u *User) resetReplayGateLocked(channelID string) {
 	delete(u.replayReady, channelID)
 }
 
-func (u *User) beginChannelDispatchLocked(channelID string) {
+func (u *User) beginChannelDispatchLocked(channelID string) uint64 {
+	u.dispatchToken++
 	u.dispatchingCh = channelID
 	u.dispatchDone = make(chan struct{})
+
+	return u.dispatchToken
 }
 
-func (u *User) endChannelDispatch() {
+func (u *User) endChannelDispatch(token uint64) {
 	u.pendingReplayMu.Lock()
+
+	if u.dispatchToken != token {
+		u.pendingReplayMu.Unlock()
+
+		return
+	}
 
 	done := u.dispatchDone
 	u.dispatchingCh = ""
@@ -454,7 +464,7 @@ func (u *User) finishHeldDrain(channelID string, gen uint64, completed, drainFai
 	}
 
 	if gate != nil {
-		gate.drainingHeld = false
+		gate.drainingHeld = len(gate.held) > 0 && u.pendingReplay[channelID] == 0
 		if u.canDeleteReplayGateLocked(channelID, gate) {
 			delete(u.replayGates, channelID)
 		}
@@ -591,7 +601,7 @@ func (u *User) checkReplayGate(channelID string, event *bridge.Event) (replayBat
 	}
 
 	batch := u.takeReplayBatchLocked(channelID)
-	u.beginChannelDispatchLocked(channelID)
+	batch.dispatchToken = u.beginChannelDispatchLocked(channelID)
 	u.pendingReplayMu.Unlock()
 
 	return batch, false
@@ -617,7 +627,7 @@ func (u *User) popReadyReplayQueue() (replayBatch, bool) {
 		}
 
 		batch := u.takeReplayBatchLocked(channelID)
-		u.beginChannelDispatchLocked(channelID)
+		batch.dispatchToken = u.beginChannelDispatchLocked(channelID)
 		u.pendingReplayMu.Unlock()
 
 		return batch, true

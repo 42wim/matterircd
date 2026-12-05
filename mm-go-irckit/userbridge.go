@@ -125,6 +125,7 @@ type UserBridge struct {
 	replayWakeCh    chan struct{}
 	dispatchingCh   string
 	dispatchDone    chan struct{}
+	dispatchToken   uint64
 
 	repliedMu      sync.Mutex
 	repliedThreads map[string][]string
@@ -332,7 +333,7 @@ func (u *User) handleLiveEvent(ctx context.Context, event *bridge.Event) {
 		return
 	}
 
-	defer u.endChannelDispatch()
+	defer u.endChannelDispatch(batch.dispatchToken)
 
 	completed, drainFailed, failedSince := u.dispatchHeldBatch(ctx, batch)
 	if completed && (ctx == nil || ctx.Err() == nil) {
@@ -444,7 +445,7 @@ func (u *User) drainReadyReplayQueues(ctx context.Context) {
 
 		completed, drainFailed, failedSince := u.dispatchHeldBatch(ctx, batch)
 		u.finishHeldDrain(batch.channelID, batch.gen, completed, drainFailed, failedSince, batch.postDrain)
-		u.endChannelDispatch()
+		u.endChannelDispatch(batch.dispatchToken)
 	}
 }
 
