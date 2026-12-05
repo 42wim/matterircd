@@ -338,14 +338,20 @@ func (u *User) drainWriteQueue(ch <-chan outboundWrite, batchErr error) {
 
 func (u *User) writeDirect(msg *irc.Message) error {
 	err := u.encodeLocked(msg)
-	if err != nil {
-		u.lastWriteErr.CompareAndSwap(nil, &err)
+	if err != nil && u.lastWriteErr.CompareAndSwap(nil, &err) {
+		// Close the underlying Conn (not User.Close, which waits for writeLoop)
+		// so the read loop observes EOF/closed and triggers disconnect cleanup.
+		_ = u.Conn.Close()
 	}
 
 	return err
 }
 
 func (u *User) enqueueLocked(ch chan outboundWrite, stop, ctxDone <-chan struct{}, item outboundWrite) error {
+	return u.enqueueLockedWithCancel(ch, stop, ctxDone, nil, item)
+}
+
+func (u *User) enqueueLockedWithCancel(ch chan outboundWrite, stop, ctxDone, cancelDone <-chan struct{}, item outboundWrite) error {
 	if u.writeStopped.Load() {
 		return errWriteClosed
 	}
@@ -387,6 +393,8 @@ func (u *User) enqueueLocked(ch chan outboundWrite, stop, ctxDone <-chan struct{
 	case <-stop:
 		return errWriteClosed
 	case <-ctxDone:
+		return context.Canceled
+	case <-cancelDone:
 		return context.Canceled
 	}
 }
@@ -497,6 +505,25 @@ func (u *User) finishOutboundSession() {
 // flushOutbound waits until all messages currently queued for u have been
 // written to u.Conn, returning any write or shutdown error.
 func (u *User) flushOutbound() error {
+	return u.flushOutboundWithCancel(nil)
+}
+
+// flushOutboundContext is like flushOutbound but also unblocks if ctx is
+// canceled (e.g., bridge event-loop teardown during logout).
+func (u *User) flushOutboundContext(ctx context.Context) error {
+	if ctx == nil {
+		return u.flushOutboundWithCancel(nil)
+	}
+
+	err := ctx.Err()
+	if err != nil {
+		return err
+	}
+
+	return u.flushOutboundWithCancel(ctx.Done())
+}
+
+func (u *User) flushOutboundWithCancel(callerDone <-chan struct{}) error {
 	if u == nil || u.Ghost || u.Conn == nil {
 		return nil
 	}
@@ -511,7 +538,7 @@ func (u *User) flushOutbound() error {
 
 	resCh := make(chan error, 1)
 
-	err := u.enqueueLocked(ch, stop, ctxDone, outboundWrite{
+	err := u.enqueueLockedWithCancel(ch, stop, ctxDone, callerDone, outboundWrite{
 		onFlush: func(flushErr error) {
 			resCh <- flushErr
 		},
@@ -528,6 +555,8 @@ func (u *User) flushOutbound() error {
 	case <-stop:
 		return errWriteClosed
 	case <-ctxDone:
+		return context.Canceled
+	case <-callerDone:
 		return context.Canceled
 	}
 }

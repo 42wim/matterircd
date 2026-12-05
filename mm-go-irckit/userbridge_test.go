@@ -2541,14 +2541,12 @@ func TestUserAsyncWriteLoopLatchesFirstWriteError(t *testing.T) {
 		t.Fatalf("expected latched error from flushOutbound, got %v", flushErr)
 	}
 
-	// Simulate socket recovering: subsequent writeDirect must not clear lastWriteErr or batchErr.
-	bc.mu.Lock()
-	bc.failErr = nil
-	bc.mu.Unlock()
-
-	err = u.writeDirect(&irc.Message{Command: irc.PRIVMSG, Params: []string{testAsyncChan}, Trailing: "m3"})
-	if err != nil {
-		t.Fatalf("unexpected writeDirect error after recovery: %v", err)
+	// First latched write error must close the underlying Conn so the read loop
+	// observes EOF/closed and triggers disconnect cleanup, while keeping lastWriteErr latched.
+	select {
+	case <-bc.closed:
+	case <-time.After(time.Second):
+		t.Fatal("expected underlying Conn to be closed on first latched write error")
 	}
 
 	errPtr := u.lastWriteErr.Load()

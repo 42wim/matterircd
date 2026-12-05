@@ -351,7 +351,7 @@ func (u *User) handleLiveEvent(ctx context.Context, event *bridge.Event) {
 	completed, drainFailed, failedSince := u.dispatchHeldBatch(ctx, batch)
 	if completed && (ctx == nil || ctx.Err() == nil) {
 		completed, drainFailed, failedSince = u.dispatchTriggerEvent(
-			event, batch, completed, drainFailed, failedSince,
+			ctx, event, batch, completed, drainFailed, failedSince,
 		)
 	}
 
@@ -361,6 +361,7 @@ func (u *User) handleLiveEvent(ctx context.Context, event *bridge.Event) {
 }
 
 func (u *User) dispatchTriggerEvent(
+	ctx context.Context,
 	event *bridge.Event,
 	batch replayBatch,
 	completed, drainFailed bool,
@@ -373,7 +374,7 @@ func (u *User) dispatchTriggerEvent(
 
 	status, dispatchFailedSince := u.dispatchEvent(filtered)
 	if status == dispatchOK && len(batch.held) > 0 {
-		flushErr := u.flushOutbound()
+		flushErr := u.flushOutboundContext(ctx)
 		if flushErr != nil {
 			status = dispatchWriteFailed
 		}
@@ -470,7 +471,7 @@ func (u *User) dispatchHeldBatch(ctx context.Context, batch replayBatch) (bool, 
 	}
 
 	if dispatchedAny {
-		flushErr := u.flushOutbound()
+		flushErr := u.flushOutboundContext(ctx)
 		if flushErr != nil {
 			candidate := minPositiveSince(recoverySince, firstHeldSince)
 			return false, true, mergeFailureSince(drainFailed, failedSince, candidate)
