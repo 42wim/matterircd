@@ -350,17 +350,38 @@ func (u *User) handleLiveEvent(ctx context.Context, event *bridge.Event) {
 
 	completed, drainFailed, failedSince := u.dispatchHeldBatch(ctx, batch)
 	if completed && (ctx == nil || ctx.Err() == nil) {
-		if filtered, ok := batch.liveDedup.filterEvent(event); ok {
-			status, dispatchFailedSince := u.dispatchEvent(filtered)
-			completed, drainFailed, failedSince = mergeDispatchOutcome(
-				batch.postDrain, filtered, status, dispatchFailedSince, completed, drainFailed, failedSince,
-			)
-		}
+		completed, drainFailed, failedSince = u.dispatchTriggerEvent(
+			event, batch, completed, drainFailed, failedSince,
+		)
 	}
 
 	if len(batch.held) > 0 || drainFailed {
 		u.finishHeldDrain(batch.channelID, batch.gen, completed, drainFailed, failedSince, batch.postDrain)
 	}
+}
+
+func (u *User) dispatchTriggerEvent(
+	event *bridge.Event,
+	batch replayBatch,
+	completed, drainFailed bool,
+	failedSince int64,
+) (bool, bool, int64) {
+	filtered, ok := batch.liveDedup.filterEvent(event)
+	if !ok {
+		return completed, drainFailed, failedSince
+	}
+
+	status, dispatchFailedSince := u.dispatchEvent(filtered)
+	if status == dispatchOK && len(batch.held) > 0 {
+		flushErr := u.flushOutbound()
+		if flushErr != nil {
+			status = dispatchWriteFailed
+		}
+	}
+
+	return mergeDispatchOutcome(
+		batch.postDrain, filtered, status, dispatchFailedSince, completed, drainFailed, failedSince,
+	)
 }
 
 func minPositiveSince(a, b int64) int64 {

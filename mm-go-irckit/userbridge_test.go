@@ -2240,6 +2240,47 @@ func TestReplayGateSyncRecoveryCoverageAndTriggerWriteFailure(t *testing.T) {
 	assert.True(t, u.isReplayCursorProtected(chUnknown))
 }
 
+func TestReplayGateAsyncTriggerWriteFailure(t *testing.T) {
+	const (
+		chAsyncTrig = "ch-async-trigger-fail"
+		seededTS    = int64(500)
+	)
+
+	br := &replayTestBridge{protocol: serviceMattermost}
+	uAsync, dbAsync := newTestUserBridge(t, "", br)
+	uAsync.saveLastViewedAt(chAsyncTrig, seededTS)
+	_ = uAsync.Srv.Channel(chAsyncTrig).Join(uAsync)
+
+	bc := newBlockingWriteConn()
+	bc.failErr = errors.New("broken pipe")
+	uAsync.Conn = bc
+	uAsync.startWriteLoopWithSize(16)
+
+	peer := &bridge.UserInfo{Nick: "peer3", User: "u3"}
+	chAsyncInfo := &bridge.ChannelInfo{ID: chAsyncTrig, Name: chAsyncTrig}
+	gen := uAsync.markPendingReplay([]*bridge.ChannelInfo{chAsyncInfo})
+	uAsync.handleLiveEvent(context.Background(), &bridge.Event{
+		Data: &bridge.ChannelMessageEvent{Text: "async-held-msg", ChannelID: chAsyncTrig, MessageID: "pAsyncHeld", Event: testEventPosted, CreateAt: 3000, Sender: peer},
+	})
+	assert.False(t, uAsync.finishPendingReplay(gen, chAsyncTrig, false, 0, &replayPostDrain{saveLastViewed: true, recoverySince: 2500}))
+
+	close(bc.block)
+
+	uAsync.handleLiveEvent(context.Background(), &bridge.Event{
+		Data: &bridge.ChannelMessageEvent{Text: "async-trigger-msg", ChannelID: chAsyncTrig, MessageID: "pAsyncTrig", Event: testEventPosted, CreateAt: 4000, Sender: peer},
+	})
+	assert.True(t, uAsync.isReplayCursorProtected(chAsyncTrig))
+
+	tsAsync, okAsync := readSavedLastViewed(t, dbAsync, uAsync, chAsyncTrig)
+	assert.True(t, okAsync)
+	assert.Equal(t, seededTS, tsAsync)
+
+	err := uAsync.Close()
+	if err != nil {
+		t.Fatalf("unexpected Close error: %v", err)
+	}
+}
+
 type blockingWriteConn struct {
 	mu      sync.Mutex
 	lines   []string
