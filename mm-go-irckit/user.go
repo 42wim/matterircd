@@ -440,6 +440,9 @@ func (u *User) enqueueLockedWithCancel(ch chan outboundWrite, stop, ctxDone, can
 	u.writeFullSince.CompareAndSwap(0, now)
 
 	since := u.writeFullSince.Load()
+	if since <= 0 {
+		since = now
+	}
 
 	remaining := timeout - time.Duration(now-since)
 	if remaining <= 0 {
