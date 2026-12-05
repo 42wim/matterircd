@@ -425,6 +425,10 @@ func (u *User) afterOutboundFlushForSession(gen uint64, fn func(error)) {
 		return
 	}
 
+	if u.writeSessionGen.Load() != gen {
+		return
+	}
+
 	u.writeMu.Lock()
 	if u.writeSessionGen.Load() != gen {
 		u.writeMu.Unlock()
@@ -528,11 +532,8 @@ func (u *User) flushOutboundWithCancel(callerDone <-chan struct{}) error {
 		return nil
 	}
 
-	u.writeMu.Lock()
 	ch, stop, ctxDone := u.writeQueue()
-
 	if ch == nil {
-		u.writeMu.Unlock()
 		return nil
 	}
 
@@ -543,8 +544,6 @@ func (u *User) flushOutboundWithCancel(callerDone <-chan struct{}) error {
 			resCh <- flushErr
 		},
 	})
-	u.writeMu.Unlock()
-
 	if err != nil {
 		return err
 	}

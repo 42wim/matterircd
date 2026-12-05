@@ -500,31 +500,33 @@ func (u *User) drainReadyReplayQueues(ctx context.Context) {
 
 //nolint:funlen,gocyclo
 func (u *User) dispatchEvent(event *bridge.Event) (dispatchStatus, int64) {
+	sessionGen := u.writeSessionGen.Load()
+
 	switch e := event.Data.(type) {
 	case *bridge.BannerChangeEvent:
 		u.handleBannerChangeEvent(e)
 	case *bridge.ChannelMessageEvent:
-		if !u.handleChannelMessageEvent(e) {
+		if !u.handleChannelMessageEvent(sessionGen, e) {
 			return dispatchWriteFailed, 0
 		}
 
-		u.afterOutboundFlush(func(err error) {
+		u.afterOutboundFlushForSession(sessionGen, func(err error) {
 			if err == nil {
 				u.updateLastEventTime(e.CreateAt)
 			}
 		})
 	case *bridge.DirectMessageEvent:
-		if !u.handleDirectMessageEvent(e) {
+		if !u.handleDirectMessageEvent(sessionGen, e) {
 			return dispatchWriteFailed, 0
 		}
 
-		u.afterOutboundFlush(func(err error) {
+		u.afterOutboundFlushForSession(sessionGen, func(err error) {
 			if err == nil {
 				u.updateLastEventTime(e.CreateAt)
 			}
 		})
 	case *bridge.ChannelTopicEvent:
-		if !u.handleChannelTopicEvent(e) {
+		if !u.handleChannelTopicEvent(sessionGen, e) {
 			return dispatchWriteFailed, 0
 		}
 	case *bridge.FileEvent:
@@ -532,22 +534,22 @@ func (u *User) dispatchEvent(event *bridge.Event) (dispatchStatus, int64) {
 			return dispatchWriteFailed, 0
 		}
 	case *bridge.ChannelAddEvent:
-		status, failedSince := u.handleChannelAddEvent(e)
+		status, failedSince := u.handleChannelAddEvent(sessionGen, e)
 		if status != dispatchOK {
 			return status, failedSince
 		}
 
-		u.afterOutboundFlush(func(err error) {
+		u.afterOutboundFlushForSession(sessionGen, func(err error) {
 			if err == nil {
 				u.updateLastEventTime(e.CreateAt)
 			}
 		})
 	case *bridge.ChannelRemoveEvent:
-		if !u.handleChannelRemoveEvent(e) {
+		if !u.handleChannelRemoveEvent(sessionGen, e) {
 			return dispatchWriteFailed, 0
 		}
 
-		u.afterOutboundFlush(func(err error) {
+		u.afterOutboundFlushForSession(sessionGen, func(err error) {
 			if err == nil {
 				u.updateLastEventTime(e.CreateAt)
 			}
@@ -567,7 +569,7 @@ func (u *User) dispatchEvent(event *bridge.Event) (dispatchStatus, int64) {
 	case *bridge.StatusChangeEvent:
 		u.handleStatusChangeEvent(e)
 	case *bridge.ReactionAddEvent, *bridge.ReactionRemoveEvent:
-		if !u.handleReactionEvent(e) {
+		if !u.handleReactionEvent(sessionGen, e) {
 			return dispatchWriteFailed, 0
 		}
 	case *bridge.TypingEvent:
@@ -770,17 +772,17 @@ func resolveEventCreateAt(createAt int64) int64 {
 	return time.Now().UnixMilli()
 }
 
-func (u *User) saveLastViewedAfterFlush(channelID string) {
+func (u *User) saveLastViewedAfterFlush(sessionGen uint64, channelID string) {
 	ts := time.Now().UnixMilli()
 
-	u.afterOutboundFlush(func(err error) {
+	u.afterOutboundFlushForSession(sessionGen, func(err error) {
 		if err == nil {
 			u.saveLastViewedAt(channelID, ts)
 		}
 	})
 }
 
-func (u *User) handleChannelTopicEvent(event *bridge.ChannelTopicEvent) bool {
+func (u *User) handleChannelTopicEvent(sessionGen uint64, event *bridge.ChannelTopicEvent) bool {
 	if dmNick, isDM := u.resolveDMTopicTarget(event.ChannelID, event.UserID); isDM {
 		if dmNick != "" {
 			err := u.pushDMTopic(event.ChannelID, dmNick, event.Text, true)
@@ -789,7 +791,7 @@ func (u *User) handleChannelTopicEvent(event *bridge.ChannelTopicEvent) bool {
 			}
 		}
 
-		u.saveLastViewedAfterFlush(event.ChannelID)
+		u.saveLastViewedAfterFlush(sessionGen, event.ChannelID)
 
 		return true
 	}
@@ -829,7 +831,7 @@ func (u *User) handleChannelTopicEvent(event *bridge.ChannelTopicEvent) bool {
 			return false
 		}
 
-		u.saveLastViewedAfterFlush(event.ChannelID)
+		u.saveLastViewedAfterFlush(sessionGen, event.ChannelID)
 
 		return true
 	}
@@ -898,7 +900,7 @@ func (u *User) applyShowMentions(text string) string {
 }
 
 //nolint:funlen,gocognit,gocyclo
-func (u *User) handleDirectMessageEvent(event *bridge.DirectMessageEvent) bool {
+func (u *User) handleDirectMessageEvent(sessionGen uint64, event *bridge.DirectMessageEvent) bool {
 	event.Text = u.applyShowMentions(event.Text)
 
 	var (
@@ -1064,7 +1066,7 @@ func (u *User) handleDirectMessageEvent(event *bridge.DirectMessageEvent) bool {
 		createAt = time.Now().UnixMilli()
 	}
 
-	u.afterOutboundFlush(func(err error) {
+	u.afterOutboundFlushForSession(sessionGen, func(err error) {
 		if err != nil {
 			return
 		}
@@ -1107,7 +1109,7 @@ func (u *User) handleSelfChannelAdd(ch Channel, channelID string) (bool, int64) 
 	return true, 0
 }
 
-func (u *User) handleChannelAddEvent(event *bridge.ChannelAddEvent) (dispatchStatus, int64) {
+func (u *User) handleChannelAddEvent(sessionGen uint64, event *bridge.ChannelAddEvent) (dispatchStatus, int64) {
 	ch := u.Srv.Channel(event.ChannelID)
 	historyFailed := false
 	historyFailedSince := int64(0)
@@ -1151,7 +1153,7 @@ func (u *User) handleChannelAddEvent(event *bridge.ChannelAddEvent) (dispatchSta
 	hasUser := ch.HasUser(u)
 	createAt := resolveEventCreateAt(event.CreateAt)
 
-	u.afterOutboundFlush(func(err error) {
+	u.afterOutboundFlushForSession(sessionGen, func(err error) {
 		if err != nil {
 			return
 		}
@@ -1209,7 +1211,7 @@ func (u *User) handleChannelInviteEvent(event *bridge.ChannelInviteEvent) {
 	u.MsgUser(svc, "Accept with /join "+target)
 }
 
-func (u *User) handleChannelRemoveEvent(event *bridge.ChannelRemoveEvent) bool {
+func (u *User) handleChannelRemoveEvent(sessionGen uint64, event *bridge.ChannelRemoveEvent) bool {
 	ch := u.Srv.Channel(event.ChannelID)
 
 	for _, removed := range event.Removed {
@@ -1247,7 +1249,7 @@ func (u *User) handleChannelRemoveEvent(event *bridge.ChannelRemoveEvent) bool {
 		createAt = time.Now().UnixMilli()
 	}
 
-	u.afterOutboundFlush(func(err error) {
+	u.afterOutboundFlushForSession(sessionGen, func(err error) {
 		if err == nil {
 			u.saveLastViewedAt(event.ChannelID, createAt)
 		}
@@ -1301,7 +1303,7 @@ func (u *User) ensureMessagesChannel() Channel {
 }
 
 //nolint:funlen,gocognit,gocyclo
-func (u *User) handleChannelMessageEvent(event *bridge.ChannelMessageEvent) bool {
+func (u *User) handleChannelMessageEvent(sessionGen uint64, event *bridge.ChannelMessageEvent) bool {
 	/*
 		CHANNEL_OPEN                   = "O"
 		CHANNEL_PRIVATE                = "P"
@@ -1512,7 +1514,7 @@ func (u *User) handleChannelMessageEvent(event *bridge.ChannelMessageEvent) bool
 		createAt = time.Now().UnixMilli()
 	}
 
-	u.afterOutboundFlush(func(err error) {
+	u.afterOutboundFlushForSession(sessionGen, func(err error) {
 		if err != nil {
 			return
 		}
@@ -1785,7 +1787,7 @@ func (u *User) handleSelfStatusChangeEvent(event *bridge.StatusChangeEvent) {
 }
 
 //nolint:funlen
-func (u *User) handleReactionEvent(event any) bool {
+func (u *User) handleReactionEvent(sessionGen uint64, event any) bool {
 	var (
 		text, channelID, messageID, parentID, channelType, reaction string
 		receiver, sender                                            *bridge.UserInfo
@@ -1822,7 +1824,7 @@ func (u *User) handleReactionEvent(event any) bool {
 
 	if u.hasSharedCfg() && u.sharedCfg().HideReactions {
 		logger.Debug("Not showing reaction: " + text + reaction)
-		u.saveLastViewedAfterFlush(channelID)
+		u.saveLastViewedAfterFlush(sessionGen, channelID)
 
 		return true
 	}
@@ -1844,11 +1846,11 @@ func (u *User) handleReactionEvent(event any) bool {
 			ParentID:  parentID,
 		}
 
-		if !u.handleDirectMessageEvent(e) {
+		if !u.handleDirectMessageEvent(sessionGen, e) {
 			return false
 		}
 
-		u.saveLastViewedAfterFlush(channelID)
+		u.saveLastViewedAfterFlush(sessionGen, channelID)
 
 		return true
 	}
@@ -1863,11 +1865,11 @@ func (u *User) handleReactionEvent(event any) bool {
 		ParentID:    parentID,
 	}
 
-	if !u.handleChannelMessageEvent(e) {
+	if !u.handleChannelMessageEvent(sessionGen, e) {
 		return false
 	}
 
-	u.saveLastViewedAfterFlush(channelID)
+	u.saveLastViewedAfterFlush(sessionGen, channelID)
 
 	return true
 }
@@ -3312,7 +3314,7 @@ func (u *User) replayHistoryEvents(brchannel *bridge.ChannelInfo, since int64, l
 				u.Srv.Channel(brchannel.ID).Part(ghost, "")
 			}
 		case *bridge.ChannelTopicEvent:
-			if !u.handleChannelTopicEvent(e) {
+			if !u.handleChannelTopicEvent(u.writeSessionGen.Load(), e) {
 				return res, false
 			}
 
