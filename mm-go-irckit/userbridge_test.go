@@ -1795,40 +1795,35 @@ func TestReplayGateBackpressureAndPrunesExpiredDedup(t *testing.T) {
 	gen := u.markPendingReplay([]*bridge.ChannelInfo{{ID: chID, Name: chID}})
 
 	for i := range maxReplayHoldPerChannel {
-		ev := &bridge.Event{Data: &bridge.ChannelMessageEvent{ChannelID: chID, MessageID: string(rune('a' + (i % 26))), CreateAt: int64(i)}}
-		_, held := u.checkReplayGate(context.Background(), chID, ev)
+		ev := &bridge.Event{Data: &bridge.ChannelMessageEvent{ChannelID: chID, MessageID: string(rune('a' + (i % 26))), CreateAt: int64(i + 1)}}
+		_, held := u.checkReplayGate(chID, ev)
 		assert.True(t, held)
 	}
 
-	// The 257th event must block on spaceCh (lossless backpressure) rather than evicting oldest.
-	extraDone := make(chan replayBatch, 1)
-
-	go func() {
-		ev := &bridge.Event{Data: &bridge.ChannelMessageEvent{ChannelID: chID, MessageID: "extra", CreateAt: maxReplayHoldPerChannel}}
-
-		batch, held := u.checkReplayGate(context.Background(), chID, ev)
-		assert.False(t, held)
-		u.endChannelDispatch()
-
-		extraDone <- batch
-	}()
-
-	assert.Eventually(t, func() bool {
-		u.pendingReplayMu.Lock()
-		defer u.pendingReplayMu.Unlock()
-
-		return u.replayGates[chID] != nil && u.replayGates[chID].spaceCh != nil
-	}, time.Second, time.Millisecond)
+	// The 257th event must not block handleEventChan; it latches cursor protection
+	// at T-1 while keeping the first 256 held events in order.
+	overflowTS := int64(5000)
+	_, held := u.checkReplayGate(chID, &bridge.Event{Data: &bridge.ChannelMessageEvent{ChannelID: chID, MessageID: "extra", CreateAt: overflowTS}})
+	assert.True(t, held)
 
 	u.recordReplayedID(gen, chID, "p-exp", nil)
-	u.finishPendingReplay(gen, chID, false, 0, nil)
+	assert.False(t, u.finishPendingReplay(gen, chID, false, 0, &replayPostDrain{saveLastViewed: true, recoverySince: 100}))
 
-	batch := <-extraDone
+	batch, ok := u.popReadyReplayQueue()
+	assert.True(t, ok)
 	assert.Len(t, batch.held, maxReplayHoldPerChannel)
 	oldest, ok := batch.held[0].Data.(*bridge.ChannelMessageEvent)
 	assert.True(t, ok)
-	assert.Equal(t, int64(0), oldest.CreateAt)
+	assert.Equal(t, int64(1), oldest.CreateAt)
 	u.finishHeldDrain(chID, batch.gen, true, false, 0, batch.postDrain)
+	u.endChannelDispatch()
+
+	// Overflow protection survives the in-flight replay and requires recovery <= overflowTS-1.
+	assert.True(t, u.isReplayCursorProtected(chID))
+	u.clearReplayFailureIfCovered(chID, overflowTS)
+	assert.True(t, u.isReplayCursorProtected(chID))
+	u.clearReplayFailureIfCovered(chID, overflowTS-1)
+	assert.False(t, u.isReplayCursorProtected(chID))
 
 	time.Sleep(25 * time.Millisecond)
 	u.pruneExpiredReplayDedup()
@@ -1909,7 +1904,7 @@ func TestReplayGateHeldDedupSurvivesTTLAndPreservesUnexpiredOnResync(t *testing.
 	const chID = "ch-ttl"
 
 	gen := u.markPendingReplay([]*bridge.ChannelInfo{{ID: chID, Name: chID}})
-	_, held := u.checkReplayGate(context.Background(), chID, &bridge.Event{
+	_, held := u.checkReplayGate(chID, &bridge.Event{
 		Data: &bridge.ChannelMessageEvent{ChannelID: chID, MessageID: "p1", Event: testEventPosted},
 	})
 	assert.True(t, held)
@@ -1938,7 +1933,7 @@ func TestReplayGateHeldDedupSurvivesTTLAndPreservesUnexpiredOnResync(t *testing.
 	gen3 := u.markPendingReplay([]*bridge.ChannelInfo{{ID: chID, Name: chID}})
 	u.finishPendingReplay(gen3, chID, false, 0, nil)
 
-	batch3, isHeld := u.checkReplayGate(context.Background(), chID, &bridge.Event{
+	batch3, isHeld := u.checkReplayGate(chID, &bridge.Event{
 		Data: &bridge.ChannelMessageEvent{ChannelID: chID, MessageID: "p2", Event: testEventPosted},
 	})
 	assert.False(t, isHeld)
@@ -2164,6 +2159,14 @@ func TestReplayGateSelfJoinHistoryFailureContinuesHeldBatch(t *testing.T) {
 	assert.True(t, drainFailed)
 	assert.Positive(t, failedSince)
 	assert.Less(t, failedSince, joinCreateAt-int64(30*time.Minute/time.Millisecond))
+
+	// Normal live self-join (no held batch) whose history fetch fails must also latch protection.
+	const chID3 = "ch-self-join-live"
+
+	u.handleLiveEvent(context.Background(), &bridge.Event{
+		Data: &bridge.ChannelAddEvent{ChannelID: chID3, CreateAt: joinCreateAt, Added: []*bridge.UserInfo{{User: testBridgeUser, Nick: testBridgeUser, Me: true}}},
+	})
+	assert.True(t, u.isReplayCursorProtected(chID3))
 }
 
 func TestReplayGateSyncRecoveryCoverageAndTriggerWriteFailure(t *testing.T) {

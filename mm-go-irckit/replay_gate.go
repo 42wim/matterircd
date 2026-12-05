@@ -170,7 +170,7 @@ type replayGate struct {
 	held         []*bridge.Event
 	dedup        *replayDedupState
 	dedupUntil   time.Time
-	spaceCh      chan struct{}
+	heldOverflow bool
 	drainingHeld bool
 	replayFailed bool
 	failedSince  int64
@@ -198,13 +198,6 @@ func (u *User) resetReplayState() {
 	u.pendingReplayMu.Lock()
 
 	u.replayGen++
-
-	for _, gate := range u.replayGates {
-		if gate != nil && gate.spaceCh != nil {
-			close(gate.spaceCh)
-			gate.spaceCh = nil
-		}
-	}
 
 	clear(u.pendingReplay)
 	clear(u.savedSinceSnap)
@@ -335,6 +328,13 @@ func applyReplayOutcomeLocked(gate *replayGate, replayFailed bool, failedSince i
 	}
 
 	if postDrain != nil && gate.replayFailed {
+		if gate.heldOverflow {
+			// Overflow occurred during this replay, so its history snapshot cannot cover
+			// the dropped live events; keep replayFailed latched for a later recovery.
+			gate.heldOverflow = false
+			return
+		}
+
 		// Only a completed replay whose recoverySince covers the failed lower bound
 		// clears a prior failure latch; unknown failedSince (<= 0) stays protected.
 		if gate.failedSince > 0 && postDrain.recoverySince > 0 && postDrain.recoverySince <= gate.failedSince {
@@ -352,11 +352,6 @@ func (u *User) releaseReplayGateLocked(channelID string, replayFailed bool, fail
 		}
 
 		gate = u.ensureReplayGateLocked(channelID)
-	}
-
-	if gate.spaceCh != nil {
-		close(gate.spaceCh)
-		gate.spaceCh = nil
 	}
 
 	applyReplayOutcomeLocked(gate, replayFailed, failedSince, postDrain)
@@ -534,10 +529,10 @@ func (u *User) recordReplayedID(gen uint64, channelID, msgID string, files []*br
 	gate.dedup.record(msgID, files)
 }
 
-func (u *User) checkReplayGate(ctx context.Context, channelID string, event *bridge.Event) (replayBatch, bool) {
+func (u *User) checkReplayGate(channelID string, event *bridge.Event) (replayBatch, bool) {
 	u.pendingReplayMu.Lock()
 
-	for u.pendingReplay[channelID] > 0 {
+	if u.pendingReplay[channelID] > 0 {
 		gate := u.ensureReplayGateLocked(channelID)
 		if len(gate.held) < maxReplayHoldPerChannel {
 			gate.held = append(gate.held, event)
@@ -546,22 +541,15 @@ func (u *User) checkReplayGate(ctx context.Context, channelID string, event *bri
 			return replayBatch{}, true
 		}
 
-		// Lossless backpressure: wait for replay to finish and release spaceCh
-		// rather than evicting unconfirmed live events.
-		if gate.spaceCh == nil {
-			gate.spaceCh = make(chan struct{})
-		}
-
-		spaceCh := gate.spaceCh
+		// Never block handleEventChan's shared dispatcher on a single saturated channel:
+		// latch cursor protection at this event's exclusive lower bound so a later replay
+		// or manual REPLAY recovers the overflowed tail without advancing saved cursors.
+		gate.heldOverflow = true
+		gate.postDrain = nil
+		latchReplayFailureLocked(gate, eventFailureSince(event))
 		u.pendingReplayMu.Unlock()
 
-		select {
-		case <-spaceCh:
-		case <-ctx.Done():
-			return replayBatch{}, true
-		}
-
-		u.pendingReplayMu.Lock()
+		return replayBatch{}, true
 	}
 
 	batch := u.takeReplayBatchLocked(channelID)

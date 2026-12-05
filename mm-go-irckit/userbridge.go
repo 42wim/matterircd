@@ -327,7 +327,7 @@ func (u *User) handleLiveEvent(ctx context.Context, event *bridge.Event) {
 		return
 	}
 
-	batch, isHeld := u.checkReplayGate(ctx, channelID, event)
+	batch, isHeld := u.checkReplayGate(channelID, event)
 	if isHeld {
 		return
 	}
@@ -344,7 +344,7 @@ func (u *User) handleLiveEvent(ctx context.Context, event *bridge.Event) {
 		}
 	}
 
-	if len(batch.held) > 0 {
+	if len(batch.held) > 0 || drainFailed {
 		u.finishHeldDrain(batch.channelID, batch.gen, completed, drainFailed, failedSince, batch.postDrain)
 	}
 }
