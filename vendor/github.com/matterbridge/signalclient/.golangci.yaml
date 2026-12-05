@@ -3,7 +3,7 @@ run:
   issues-exit-code: 1
   tests: true
   build-tags:
-    - signal
+    - goolm
 linters:
   default: all
   disable:

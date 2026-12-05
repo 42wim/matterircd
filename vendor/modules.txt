@@ -17,6 +17,13 @@ github.com/alecthomas/chroma/v2/formatters/svg
 github.com/alecthomas/chroma/v2/lexers
 github.com/alecthomas/chroma/v2/quick
 github.com/alecthomas/chroma/v2/styles
+# github.com/coder/websocket v1.8.15
+## explicit; go 1.23
+github.com/coder/websocket
+github.com/coder/websocket/internal/bpool
+github.com/coder/websocket/internal/errd
+github.com/coder/websocket/internal/util
+github.com/coder/websocket/internal/wsjs
 # github.com/davecgh/go-spew v1.1.2-0.20180830191138-d8f796af33cc
 ## explicit
 github.com/davecgh/go-spew/spew
@@ -127,6 +134,9 @@ github.com/matterbridge/msteamsclient
 # github.com/matterbridge/rocketchatclient v0.0.0-20261201203336-3aebc175c3e7
 ## explicit; go 1.26.2
 github.com/matterbridge/rocketchatclient
+# github.com/matterbridge/signalclient v0.0.0-20261205205916-6eb3e71b5d33
+## explicit; go 1.26
+github.com/matterbridge/signalclient
 # github.com/matterbridge/slackclient v0.0.0-20261205192855-fe67245aea0b
 ## explicit; go 1.26.2
 github.com/matterbridge/slackclient
@@ -163,6 +173,9 @@ github.com/mattn/go-isatty
 # github.com/mattn/go-mastodon v0.0.13
 ## explicit; go 1.25
 github.com/mattn/go-mastodon
+# github.com/mattn/go-pointer v0.0.1
+## explicit
+github.com/mattn/go-pointer
 # github.com/mattn/go-sqlite3 v1.14.53
 ## explicit; go 1.21
 github.com/mattn/go-sqlite3
@@ -304,6 +317,42 @@ go.etcd.io/bbolt
 go.etcd.io/bbolt/errors
 go.etcd.io/bbolt/internal/common
 go.etcd.io/bbolt/internal/freelist
+# go.mau.fi/mautrix-signal v0.2611.0
+## explicit; go 1.26.0
+go.mau.fi/mautrix-signal/pkg/libsignalgo
+go.mau.fi/mautrix-signal/pkg/libsignalgo/signalversion
+go.mau.fi/mautrix-signal/pkg/signalmeow
+go.mau.fi/mautrix-signal/pkg/signalmeow/events
+go.mau.fi/mautrix-signal/pkg/signalmeow/protobuf/backuppb
+go.mau.fi/mautrix-signal/pkg/signalmeow/protobuf/cds2pb
+go.mau.fi/mautrix-signal/pkg/signalmeow/protobuf/rpc/account
+go.mau.fi/mautrix-signal/pkg/signalmeow/protobuf/rpc/attachments
+go.mau.fi/mautrix-signal/pkg/signalmeow/protobuf/rpc/backups
+go.mau.fi/mautrix-signal/pkg/signalmeow/protobuf/rpc/call_quality
+go.mau.fi/mautrix-signal/pkg/signalmeow/protobuf/rpc/calling
+go.mau.fi/mautrix-signal/pkg/signalmeow/protobuf/rpc/challenge
+go.mau.fi/mautrix-signal/pkg/signalmeow/protobuf/rpc/common
+go.mau.fi/mautrix-signal/pkg/signalmeow/protobuf/rpc/credentials
+go.mau.fi/mautrix-signal/pkg/signalmeow/protobuf/rpc/device
+go.mau.fi/mautrix-signal/pkg/signalmeow/protobuf/rpc/donations
+go.mau.fi/mautrix-signal/pkg/signalmeow/protobuf/rpc/errors
+go.mau.fi/mautrix-signal/pkg/signalmeow/protobuf/rpc/keys
+go.mau.fi/mautrix-signal/pkg/signalmeow/protobuf/rpc/login_purchase
+go.mau.fi/mautrix-signal/pkg/signalmeow/protobuf/rpc/messages
+go.mau.fi/mautrix-signal/pkg/signalmeow/protobuf/rpc/one_time_donations
+go.mau.fi/mautrix-signal/pkg/signalmeow/protobuf/rpc/payments
+go.mau.fi/mautrix-signal/pkg/signalmeow/protobuf/rpc/product_configuration
+go.mau.fi/mautrix-signal/pkg/signalmeow/protobuf/rpc/profile
+go.mau.fi/mautrix-signal/pkg/signalmeow/protobuf/rpc/remote_configuration
+go.mau.fi/mautrix-signal/pkg/signalmeow/protobuf/rpc/require
+go.mau.fi/mautrix-signal/pkg/signalmeow/protobuf/rpc/subscriptions
+go.mau.fi/mautrix-signal/pkg/signalmeow/protobuf/rpc/tag
+go.mau.fi/mautrix-signal/pkg/signalmeow/protobuf/signalpb
+go.mau.fi/mautrix-signal/pkg/signalmeow/store
+go.mau.fi/mautrix-signal/pkg/signalmeow/store/upgrades
+go.mau.fi/mautrix-signal/pkg/signalmeow/types
+go.mau.fi/mautrix-signal/pkg/signalmeow/web
+go.mau.fi/mautrix-signal/pkg/signalmeow/wspb
 # go.mau.fi/util v0.11.1
 ## explicit; go 1.26.0
 go.mau.fi/util/base58
@@ -312,6 +361,7 @@ go.mau.fi/util/dbutil
 go.mau.fi/util/dbutil/litestream
 go.mau.fi/util/exbytes
 go.mau.fi/util/exerrors
+go.mau.fi/util/exfmt
 go.mau.fi/util/exgjson
 go.mau.fi/util/exhttp
 go.mau.fi/util/exmaps
@@ -319,6 +369,7 @@ go.mau.fi/util/exslices
 go.mau.fi/util/exstrings
 go.mau.fi/util/exsync
 go.mau.fi/util/exzerolog
+go.mau.fi/util/fallocate
 go.mau.fi/util/glob
 go.mau.fi/util/jsonbytes
 go.mau.fi/util/jsontime
@@ -370,6 +421,9 @@ golang.org/x/oauth2/google/internal/stsexchange
 golang.org/x/oauth2/internal
 golang.org/x/oauth2/jws
 golang.org/x/oauth2/jwt
+# golang.org/x/sync v0.25.0
+## explicit; go 1.26.0
+golang.org/x/sync/semaphore
 # golang.org/x/sys v0.50.0
 ## explicit; go 1.26.0
 golang.org/x/sys/plan9

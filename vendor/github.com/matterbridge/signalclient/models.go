@@ -21,20 +21,20 @@ var ErrSessionLocked = errors.New("signalclient: state database is already locke
 type EventType string
 
 const (
-	EventPosted             EventType = "posted"
-	EventPostEdited         EventType = "post_edited"
-	EventPostDeleted        EventType = "post_deleted"
-	EventReactionAdded      EventType = "reaction_added"
-	EventReactionRemoved    EventType = "reaction_removed"
-	EventTyping             EventType = "typing"
-	EventReadReceipt        EventType = "read_receipt"
-	EventGroupUpdate        EventType = "group_update"
-	EventContactUpdate      EventType = "contact_update"
-	EventConnected          EventType = "connected"
-	EventDisconnected       EventType = "disconnected"
-	EventLoggedOut          EventType = "logged_out"
-	EventDecryptionError    EventType = "decryption_error"
-	EventIdentityChange     EventType = "identity_change"
+	EventPosted          EventType = "posted"
+	EventPostEdited      EventType = "post_edited"
+	EventPostDeleted     EventType = "post_deleted"
+	EventReactionAdded   EventType = "reaction_added"
+	EventReactionRemoved EventType = "reaction_removed"
+	EventTyping          EventType = "typing"
+	EventReadReceipt     EventType = "read_receipt"
+	EventGroupUpdate     EventType = "group_update"
+	EventContactUpdate   EventType = "contact_update"
+	EventConnected       EventType = "connected"
+	EventDisconnected    EventType = "disconnected"
+	EventLoggedOut       EventType = "logged_out"
+	EventDecryptionError EventType = "decryption_error"
+	EventIdentityChange  EventType = "identity_change"
 )
 
 // Credentials configures a Signal client session.
@@ -57,7 +57,7 @@ type User struct {
 
 // Group represents a Signal Groups v2 conversation.
 type Group struct {
-	ID          string   // Base64-encoded Signal group identifier
+	ID          string // Base64-encoded Signal group identifier
 	Title       string
 	Description string
 	Revision    uint32
