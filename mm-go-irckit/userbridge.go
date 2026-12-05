@@ -456,7 +456,7 @@ func (u *User) dispatchHeldBatch(ctx context.Context, batch replayBatch) (bool, 
 		status, dispatchFailedSince := u.dispatchEvent(filtered)
 		switch status {
 		case dispatchWriteFailed:
-			candidate := minPositiveSince(recoverySince, eventFailureSince(filtered))
+			candidate := minPositiveSince(recoverySince, firstHeldSince)
 			return false, true, mergeFailureSince(drainFailed, failedSince, candidate)
 		case dispatchHistoryFailed:
 			// History fetch failed (e.g., self-join JoinReplayDuration), not IRC write:
@@ -759,6 +759,14 @@ func (u *User) maybePushDMTopicForUser(userID, peerNick string) {
 	if dmChannelID := br.GetDMChannelID(u.ctx, userID); dmChannelID != "" {
 		u.maybePushDMTopic(dmChannelID, peerNick)
 	}
+}
+
+func resolveEventCreateAt(createAt int64) int64 {
+	if createAt > 0 {
+		return createAt
+	}
+
+	return time.Now().UnixMilli()
 }
 
 func (u *User) saveLastViewedAfterFlush(channelID string) {
@@ -1140,6 +1148,7 @@ func (u *User) handleChannelAddEvent(event *bridge.ChannelAddEvent) (dispatchSta
 	}
 
 	hasUser := ch.HasUser(u)
+	createAt := resolveEventCreateAt(event.CreateAt)
 
 	u.afterOutboundFlush(func(err error) {
 		if err != nil {
@@ -1151,7 +1160,7 @@ func (u *User) handleChannelAddEvent(event *bridge.ChannelAddEvent) (dispatchSta
 			u.updateLastViewed(event.ChannelID)
 		}
 
-		u.saveLastViewedAt(event.ChannelID, event.CreateAt)
+		u.saveLastViewedAt(event.ChannelID, createAt)
 	})
 
 	return dispatchOK, 0
@@ -1232,9 +1241,14 @@ func (u *User) handleChannelRemoveEvent(event *bridge.ChannelRemoveEvent) bool {
 		}
 	}
 
+	createAt := event.CreateAt
+	if createAt <= 0 {
+		createAt = time.Now().UnixMilli()
+	}
+
 	u.afterOutboundFlush(func(err error) {
 		if err == nil {
-			u.saveLastViewedAt(event.ChannelID, event.CreateAt)
+			u.saveLastViewedAt(event.ChannelID, createAt)
 		}
 	})
 
@@ -3071,6 +3085,13 @@ func (u *User) addUserToChannelWorkerWithMode(channels <-chan *bridge.ChannelInf
 			if u.isReplayExcluded(brchannel, channelName) {
 				logger.Debugf("Skipping history replay for excluded channel %s (%s)", channelName, brchannel.ID)
 				stats.addSkippedReplay()
+
+				err := u.flushOutbound()
+				if err != nil {
+					u.finishPendingReplay(replayGen, brchannel.ID, true, since, nil)
+
+					continue
+				}
 			} else {
 				res, ok := u.replaySyncHistoryWithGen(brchannel, since, sinceStr, isReconnect, replayGen)
 				if !ok {
@@ -3196,7 +3217,16 @@ func (u *User) replayHistoryEvents(brchannel *bridge.ChannelInfo, since int64, l
 		}
 
 		// nil signals a failed history fetch (as opposed to an empty slice for no new messages).
-		return replayResult{}, events != nil
+		if events == nil {
+			return replayResult{}, false
+		}
+
+		err := u.flushOutbound()
+		if err != nil {
+			return replayResult{}, false
+		}
+
+		return replayResult{}, true
 	}
 
 	// Create the spoof helper after fetching replay events so any federated/external

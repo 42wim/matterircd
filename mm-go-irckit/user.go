@@ -306,13 +306,11 @@ func (u *User) processOutboundWrite(item outboundWrite, batchErr error) error {
 		return batchErr
 	}
 
-	err := u.writeDirect(&item.msg)
-
 	if batchErr != nil {
 		return batchErr
 	}
 
-	return err
+	return u.writeDirect(&item.msg)
 }
 
 func (u *User) drainWriteQueue(ch <-chan outboundWrite, batchErr error) {
@@ -321,6 +319,10 @@ func (u *User) drainWriteQueue(ch <-chan outboundWrite, batchErr error) {
 		case item := <-ch:
 			if item.onFlush != nil {
 				item.onFlush(batchErr)
+				continue
+			}
+
+			if batchErr != nil {
 				continue
 			}
 
@@ -394,6 +396,18 @@ func (u *User) enqueueLocked(ch chan outboundWrite, stop, ctxDone <-chan struct{
 // If any preceding write in the batch failed or the writer stops before reaching
 // the barrier, fn receives a non-nil error (or is not called with nil).
 func (u *User) afterOutboundFlush(fn func(error)) {
+	if u == nil {
+		if fn != nil {
+			fn(nil)
+		}
+
+		return
+	}
+
+	u.afterOutboundFlushForSession(u.writeSessionGen.Load(), fn)
+}
+
+func (u *User) afterOutboundFlushForSession(gen uint64, fn func(error)) {
 	if fn == nil {
 		return
 	}
@@ -402,8 +416,6 @@ func (u *User) afterOutboundFlush(fn func(error)) {
 		fn(nil)
 		return
 	}
-
-	gen := u.writeSessionGen.Load()
 
 	u.writeMu.Lock()
 	if u.writeSessionGen.Load() != gen {
