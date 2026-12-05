@@ -2,6 +2,7 @@ package googlechat
 
 import (
 	"context"
+	"errors"
 	"regexp"
 	"strings"
 
@@ -74,6 +75,10 @@ func (g *GoogleChat) dispatchClientMessage(msg *googlechatclient.Message) {
 	case googlechatclient.EventConnected:
 		g.connected.Store(true)
 	case googlechatclient.EventDisconnected:
+		if errors.Is(msg.Err, googlechatclient.ErrAuthExpired) {
+			g.connected.Store(false)
+		}
+
 		logger.Debugf("WebChannel disconnected: %v", msg.Err)
 	}
 }
