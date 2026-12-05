@@ -15,6 +15,7 @@ require (
 	github.com/matterbridge/matterclient v0.0.0-20261205192638-08b81af6373f
 	github.com/matterbridge/msteamsclient v0.0.0-20261205192738-d328d8b55c0f
 	github.com/matterbridge/rocketchatclient v0.0.0-20261201203336-3aebc175c3e7
+	github.com/matterbridge/signalclient v0.0.0-20261205205916-6eb3e71b5d33
 	github.com/matterbridge/slackclient v0.0.0-20261205192855-fe67245aea0b
 	github.com/mattermost/mattermost/server/public v0.6.1
 	github.com/mattn/go-mastodon v0.0.13
@@ -34,6 +35,7 @@ require (
 	cloud.google.com/go/compute/metadata v0.9.0 // indirect
 	filippo.io/edwards25519 v1.2.0 // indirect
 	github.com/Masterminds/semver/v3 v3.5.0 // indirect
+	github.com/coder/websocket v1.8.15 // indirect
 	github.com/dlclark/regexp2/v2 v2.2.1 // indirect
 	github.com/dyatlov/go-opengraph/opengraph v0.0.0-20220524092352-606d7b1e5f8a // indirect
 	github.com/fatih/color v1.19.0 // indirect
@@ -53,6 +55,7 @@ require (
 	github.com/mattermost/logr/v2 v2.0.25 // indirect
 	github.com/mattn/go-colorable v0.1.16 // indirect
 	github.com/mattn/go-isatty v0.0.24 // indirect
+	github.com/mattn/go-pointer v0.0.1 // indirect
 	github.com/mattn/go-sqlite3 v1.14.53 // indirect
 	github.com/mgutz/ansi v0.0.0-20200706080929-d51e80ef957d // indirect
 	github.com/ncruces/go-sqlite3 v0.38.0 // indirect
@@ -82,11 +85,13 @@ require (
 	github.com/vmihailenco/tagparser/v2 v2.0.0 // indirect
 	github.com/wiggin77/merror v1.0.5 // indirect
 	github.com/wiggin77/srslog v1.0.1 // indirect
+	go.mau.fi/mautrix-signal v0.2611.0 // indirect
 	go.mau.fi/util v0.11.1 // indirect
 	go.yaml.in/yaml/v3 v3.0.6 // indirect
 	golang.org/x/crypto v0.59.0 // indirect
 	golang.org/x/exp v0.0.0-20261113113407-e3970619a1a4 // indirect
 	golang.org/x/mod v0.43.0 // indirect
+	golang.org/x/sync v0.25.0 // indirect
 	golang.org/x/sys v0.50.0 // indirect
 	golang.org/x/term v0.48.0 // indirect
 	golang.org/x/text v0.44.0 // indirect

@@ -82,6 +82,7 @@ type RuntimeConfig struct {
 	MSTeams    MSTeamsConfig
 	GoogleChat GoogleChatConfig
 	RocketChat RocketChatConfig
+	Signal     SignalConfig
 }
 
 type GlobalConfig struct {
@@ -303,6 +304,19 @@ type RocketChatConfig struct {
 	ShowTopic     bool
 }
 
+type SignalConfig struct {
+	SharedConfig
+
+	Bridge    BridgeConfig
+	Formatter FormatterConfig
+
+	StateSaveFile        string
+	DefaultAccount       string
+	DeviceName           string
+	SendReadReceipts     bool
+	HistoryMaxPerChannel int
+}
+
 type MastodonConfig struct {
 	Bridge    BridgeConfig
 	Formatter FormatterConfig
@@ -351,6 +365,7 @@ const (
 	sectionMSTeams    = "msteams"
 	sectionGoogleChat = "googlechat"
 	sectionRocketChat = "rocketchat"
+	sectionSignal     = "signal"
 	sectionMastodon   = "mastodon"
 )
 
@@ -368,6 +383,8 @@ func legacyClientLogLevelKey(section string) string {
 		return "googlechat.GooglechatclientLogLevel"
 	case sectionRocketChat:
 		return "rocketchat.RocketchatclientLogLevel"
+	case sectionSignal:
+		return "signal.SignalclientLogLevel"
 	default:
 		return ""
 	}
@@ -528,6 +545,7 @@ func (c *Config) buildRuntimeCfg() *RuntimeConfig {
 	mtBridge := c.buildBridgeConfig("msteams")
 	gcBridge := c.buildBridgeConfig("googlechat")
 	rcBridge := c.buildBridgeConfig("rocketchat")
+	sgBridge := c.buildBridgeConfig("signal")
 
 	mmFormatter := c.buildFormatterConfig("mattermost")
 	slFormatter := c.buildFormatterConfig("slack")
@@ -536,6 +554,7 @@ func (c *Config) buildRuntimeCfg() *RuntimeConfig {
 	mtFormatter := c.buildFormatterConfig("msteams")
 	gcFormatter := c.buildFormatterConfig("googlechat")
 	rcFormatter := c.buildFormatterConfig("rocketchat")
+	sgFormatter := c.buildFormatterConfig("signal")
 
 	rcDefaultServer := c.v.GetString("rocketchat.DefaultServer")
 	if rcDefaultServer == "" {
@@ -659,6 +678,18 @@ func (c *Config) buildRuntimeCfg() *RuntimeConfig {
 			ShowTopic:     c.v.GetBool("rocketchat.ShowTopic"),
 		},
 
+		Signal: SignalConfig{
+			Bridge:       sgBridge,
+			Formatter:    sgFormatter,
+			SharedConfig: c.buildSharedConfig("signal"),
+
+			StateSaveFile:        expandHomePath(c.v.GetString("signal.StateSaveFile")),
+			DefaultAccount:       c.v.GetString("signal.DefaultAccount"),
+			DeviceName:           c.v.GetString("signal.DeviceName"),
+			SendReadReceipts:     c.v.GetBool("signal.SendReadReceipts"),
+			HistoryMaxPerChannel: c.v.GetInt("signal.HistoryMaxPerChannel"),
+		},
+
 		Mastodon: MastodonConfig{
 			Bridge:    mdBridge,
 			Formatter: mdFormatter,
@@ -705,6 +736,10 @@ func (c *Config) RocketChat() *RocketChatConfig {
 	return &c.Current().RocketChat
 }
 
+func (c *Config) Signal() *SignalConfig {
+	return &c.Current().Signal
+}
+
 func (c *Config) Mastodon() *MastodonConfig {
 	return &c.Current().Mastodon
 }
@@ -721,8 +756,10 @@ func setDefaults(v *viper.Viper) {
 	v.SetDefault("matrix.ReplaceColonChar", "[]")
 	v.SetDefault("msteams.AccountType", "auto")
 	v.SetDefault("googlechat.AccountType", "auto")
+	v.SetDefault("signal.DeviceName", "matterircd")
+	v.SetDefault("signal.HistoryMaxPerChannel", 200)
 
-	sharedSections := []string{"mattermost", "slack", "matrix", "msteams", "googlechat", "rocketchat"}
+	sharedSections := []string{"mattermost", "slack", "matrix", "msteams", "googlechat", "rocketchat", "signal"}
 	for _, section := range sharedSections {
 		v.SetDefault(section+".AntiIdleInterval", 180)
 		v.SetDefault(section+".ReplayStrategy", "hybrid")
@@ -974,6 +1011,7 @@ func (c *Config) applyIncludeConfigs() error {
 		sectionMSTeams,
 		sectionGoogleChat,
 		sectionRocketChat,
+		sectionSignal,
 		sectionMastodon,
 	}
 

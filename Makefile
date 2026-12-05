@@ -13,7 +13,7 @@ MATTERIRCD_PROFILING_URL ?= http://localhost:6060/debug/pprof
 # Direct bypassing caches to ensure we don't get stale or out-of-date versions
 export GOPROXY=direct
 
-.PHONY: build build-noai clean docker lint profiling release updatedeps
+.PHONY: build build-noai build-signal clean docker libsignal lint lint-signal profiling release updatedeps
 
 build:
 	CGO_ENABLED=$(or $(CGO_ENABLED),0) go build -tags goolm -ldflags="-X main.githash=$(GITHASH)"
@@ -22,6 +22,20 @@ build:
 build-noai:
 	CGO_ENABLED=$(or $(CGO_ENABLED),0) go build -tags "goolm noai" -ldflags="-X main.githash=$(GITHASH)"
 	@echo $(GITHASH)
+
+libsignal:
+	sh vendor/github.com/matterbridge/signalclient/build-libsignal.sh build
+
+build-signal:
+	LIBRARY_PATH="$$(sh vendor/github.com/matterbridge/signalclient/build-libsignal.sh path)" \
+		CGO_ENABLED=1 go build -tags "goolm,signal" -ldflags="-X main.githash=$(GITHASH)"
+	@echo $(GITHASH)
+
+lint-signal:
+	LIBRARY_PATH="$$(sh vendor/github.com/matterbridge/signalclient/build-libsignal.sh path)" \
+		CGO_ENABLED=1 golangci-lint run --build-tags goolm,signal
+	LIBRARY_PATH="$$(sh vendor/github.com/matterbridge/signalclient/build-libsignal.sh path)" \
+		CGO_ENABLED=1 golangci-lint run vendor/github.com/matterbridge/signalclient/
 
 clean:
 	rm -rf dist/
@@ -70,7 +84,8 @@ updatedeps:
 		github.com/matterbridge/msteamsclient@master \
 		github.com/matterbridge/rocketchatclient@master \
 		github.com/matterbridge/slackclient@master \
-		github.com/matterbridge/googlechatclient@master
+		github.com/matterbridge/googlechatclient@master \
+		github.com/matterbridge/signalclient@master \
 	go mod tidy && go mod vendor
 	# https://github.com/alecthomas/chroma/pull/1344
 	git checkout -q vendor/github.com/alecthomas/chroma/v2/formatters/mirc.go

@@ -1,0 +1,402 @@
+//go:build signal
+
+package signalclient
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/google/uuid"
+	lru "github.com/hashicorp/golang-lru/v2"
+	_ "github.com/mattn/go-sqlite3" // Register sqlite3 driver for signalmeow store.
+	"github.com/sirupsen/logrus"
+	"go.mau.fi/mautrix-signal/pkg/signalmeow"
+	"go.mau.fi/mautrix-signal/pkg/signalmeow/store"
+	"go.mau.fi/util/dbutil"
+)
+
+const (
+	defaultDeviceName = "matterircd"
+	messageChanCap    = 100
+	sentCacheSize     = 256
+	msgCacheSize      = 2000
+)
+
+// Enabled reports whether signalclient was compiled with -tags signal.
+func Enabled() bool {
+	return true
+}
+
+// UsersCache holds cached Signal contacts, groups, and canonical identity aliases.
+// Its lock is separate from Client.RWMutex so I/O never blocks cache reads.
+type UsersCache struct {
+	mu           sync.RWMutex
+	users        map[string]*User
+	pniToACI     map[string]string
+	phoneToACI   map[string]string
+	usernameToID map[string]string
+	groups       map[string]*Group
+}
+
+func newUsersCache() *UsersCache {
+	return &UsersCache{
+		users:        make(map[string]*User),
+		pniToACI:     make(map[string]string),
+		phoneToACI:   make(map[string]string),
+		usernameToID: make(map[string]string),
+		groups:       make(map[string]*Group),
+	}
+}
+
+// Client is a Signal client mirroring matterclient's API and lifecycle.
+type Client struct {
+	sync.RWMutex
+
+	cred Credentials
+
+	User        *User
+	Users       *UsersCache
+	MessageChan chan *Message
+
+	OnConnect    func()
+	OnDisconnect func(err error)
+	OnLinkPrompt func(uri string)
+
+	ForceSyncOnReconnect bool
+
+	//nolint:containedctx // Tied to the lifecycle of the persistent client session, matching matterclient.
+	Ctx         context.Context
+	loginCancel context.CancelFunc
+	wg          sync.WaitGroup
+
+	connected atomic.Bool
+
+	sm        *signalmeow.Client
+	container *store.Container
+	rawDB     *sql.DB
+	lock      *sessionLock
+
+	sentCache *lru.Cache[string, struct{}]
+	msgCache  *lru.Cache[string, *ChatMessage]
+
+	logger        *logrus.Entry
+	rootLogger    *logrus.Logger
+	apiLogger     *logrus.Entry
+	rootAPILogger *logrus.Logger
+}
+
+// New creates a new Signal client configured with cred.
+func New(cred Credentials) *Client {
+	rootLogger, rootAPILogger := newLoggers()
+	logger := rootLogger.WithFields(logrus.Fields{"prefix": "signalclient"})
+	apiLogger := rootAPILogger.WithFields(logrus.Fields{"prefix": "signalclient: API"})
+
+	sentCache, _ := lru.New[string, struct{}](sentCacheSize)
+	msgCache, _ := lru.New[string, *ChatMessage](msgCacheSize)
+
+	return &Client{
+		cred:          cred,
+		Users:         newUsersCache(),
+		MessageChan:   make(chan *Message, messageChanCap),
+		sentCache:     sentCache,
+		msgCache:      msgCache,
+		rootLogger:    rootLogger,
+		logger:        logger,
+		rootAPILogger: rootAPILogger,
+		apiLogger:     apiLogger,
+	}
+}
+
+// SetLogLevel sets the log level for signalclient internal logging.
+func (c *Client) SetLogLevel(level string) {
+	l, err := logrus.ParseLevel(level)
+	if err != nil {
+		c.logger.Warnf("Failed to parse specified log-level '%s': %#v", level, err)
+	} else {
+		c.rootLogger.SetLevel(l)
+	}
+}
+
+// SetLogAPICalls sets the log level for signalmeow / Signal API call logging.
+func (c *Client) SetLogAPICalls(level string) {
+	l, err := logrus.ParseLevel(level)
+	if err != nil {
+		c.logger.Warnf("Failed to parse specified log-level '%s': %#v", level, err)
+	} else {
+		c.rootAPILogger.SetLevel(l)
+	}
+}
+
+// Connected reports whether the client currently has an active Signal WebSocket session.
+func (c *Client) Connected() bool {
+	return c.connected.Load()
+}
+
+// Me returns a copy of the authenticated Signal account, or nil before login.
+func (c *Client) Me() *User {
+	c.RLock()
+	defer c.RUnlock()
+
+	if c.User == nil {
+		return nil
+	}
+
+	cp := *c.User
+
+	return &cp
+}
+
+// Login opens the persisted Signal device store, connects to Signal's WebSockets,
+// hydrates contacts and groups, and starts delivering events on MessageChan.
+func (c *Client) Login(ctx context.Context) error {
+	if strings.TrimSpace(c.cred.StatePath) == "" {
+		return errors.New("signalclient: StatePath must be configured")
+	}
+
+	lock, err := acquireSessionLock(c.cred.StatePath)
+	if err != nil {
+		return err
+	}
+
+	rawDB, container, err := c.openStore(ctx, c.cred.StatePath)
+	if err != nil {
+		lock.Release()
+
+		return err
+	}
+
+	device, err := c.loadDevice(ctx, container, c.cred.Account)
+	if err != nil {
+		_ = rawDB.Close()
+		lock.Release()
+
+		return err
+	}
+
+	if device == nil {
+		_ = rawDB.Close()
+		lock.Release()
+
+		return ErrNotLinked
+	}
+
+	loginCtx, cancel := context.WithCancel(ctx)
+	zlog := newZerologger(c.apiLogger)
+	sm := signalmeow.NewClient(device, zlog, c.handleSignalEvent)
+
+	me := &User{
+		ACI:         device.ACI.String(),
+		PhoneNumber: device.Number,
+		Me:          true,
+	}
+	if device.PNI != uuid.Nil {
+		me.PNI = device.PNI.String()
+	}
+
+	c.Lock()
+	c.Ctx = loginCtx
+	c.loginCancel = cancel
+	c.lock = lock
+	c.rawDB = rawDB
+	c.container = container
+	c.sm = sm
+	c.User = me
+	c.Unlock()
+
+	c.CacheUser(me)
+
+	statusChan, err := sm.StartReceiveLoops(loginCtx)
+	if err != nil {
+		cancel()
+		_ = rawDB.Close()
+		lock.Release()
+
+		return fmt.Errorf("signalclient: start receive loops: %w", err)
+	}
+
+	c.connected.Store(true)
+
+	c.wg.Add(1)
+
+	go c.watchConnectionStatus(loginCtx, statusChan)
+
+	// Hydrate contacts and groups from local store + storage service.
+	c.SyncContacts(loginCtx)
+	c.SyncGroups(loginCtx)
+
+	return nil
+}
+
+// Logout stops signalmeow receive loops, closes the SQLite store, and releases the session lock.
+func (c *Client) Logout(_ context.Context) error {
+	c.connected.Store(false)
+
+	c.Lock()
+	cancel := c.loginCancel
+	c.loginCancel = nil
+	sm := c.sm
+	c.sm = nil
+	rawDB := c.rawDB
+	c.rawDB = nil
+	lock := c.lock
+	c.lock = nil
+	c.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
+
+	if sm != nil {
+		_ = sm.StopReceiveLoops()
+	}
+
+	c.wg.Wait()
+
+	if rawDB != nil {
+		_ = rawDB.Close()
+	}
+
+	if lock != nil {
+		lock.Release()
+	}
+
+	return nil
+}
+
+// Ping verifies that the Signal WebSocket session is connected.
+func (c *Client) Ping(_ context.Context) error {
+	c.RLock()
+	sm := c.sm
+	c.RUnlock()
+
+	if sm == nil || !sm.IsConnected() {
+		return errors.New("signalclient: not connected")
+	}
+
+	return nil
+}
+
+func (c *Client) openStore(ctx context.Context, statePath string) (*sql.DB, *store.Container, error) {
+	dsn := fmt.Sprintf("file:%s?_foreign_keys=on&_busy_timeout=5000&_journal_mode=WAL", statePath)
+
+	rawDB, err := sql.Open("sqlite3", dsn)
+	if err != nil {
+		return nil, nil, fmt.Errorf("signalclient: open sqlite store: %w", err)
+	}
+
+	rawDB.SetMaxOpenConns(1)
+
+	db, err := dbutil.NewWithDB(rawDB, "sqlite3")
+	if err != nil {
+		_ = rawDB.Close()
+
+		return nil, nil, fmt.Errorf("signalclient: wrap sqlite store: %w", err)
+	}
+
+	container := store.NewStore(db, dbutil.NoopLogger)
+
+	err = container.Upgrade(ctx)
+	if err != nil {
+		_ = rawDB.Close()
+
+		return nil, nil, fmt.Errorf("signalclient: upgrade sqlite schema: %w", err)
+	}
+
+	return rawDB, container, nil
+}
+
+func (c *Client) loadDevice(ctx context.Context, container *store.Container, account string) (*store.Device, error) {
+	account = strings.TrimSpace(account)
+	if account != "" {
+		if parsed, err := uuid.Parse(account); err == nil {
+			return container.DeviceByACI(ctx, parsed)
+		}
+	}
+
+	devices, err := container.AllDevices(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("signalclient: list linked devices: %w", err)
+	}
+
+	if len(devices) == 0 {
+		return nil, nil
+	}
+
+	if account == "" {
+		return devices[0], nil
+	}
+
+	for _, dev := range devices {
+		if strings.EqualFold(dev.Number, account) || strings.EqualFold(dev.ACI.String(), account) {
+			return dev, nil
+		}
+	}
+
+	return nil, nil
+}
+
+func (c *Client) watchConnectionStatus(ctx context.Context, statusChan chan signalmeow.SignalConnectionStatus) {
+	defer c.wg.Done()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case status, ok := <-statusChan:
+			if !ok {
+				return
+			}
+
+			switch status.Event {
+			case signalmeow.SignalConnected:
+				c.connected.Store(true)
+				c.emit(&Message{Type: EventConnected})
+
+				if c.OnConnect != nil {
+					c.OnConnect()
+				}
+			case signalmeow.SignalDisconnected:
+				c.connected.Store(false)
+				c.emit(&Message{Type: EventDisconnected, Err: status.Err})
+
+				if c.OnDisconnect != nil {
+					c.OnDisconnect(status.Err)
+				}
+			case signalmeow.SignalLoggedOut:
+				c.connected.Store(false)
+				c.emit(&Message{Type: EventLoggedOut, Err: status.Err})
+
+				if c.OnDisconnect != nil {
+					c.OnDisconnect(status.Err)
+				}
+			}
+		}
+	}
+}
+
+func (c *Client) emit(msg *Message) {
+	if msg == nil {
+		return
+	}
+
+	c.RLock()
+	ctx := c.Ctx
+	c.RUnlock()
+
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	select {
+	case c.MessageChan <- msg:
+	case <-ctx.Done():
+	case <-time.After(5 * time.Second):
+		c.logger.Warnf("dropping Signal event %s: MessageChan full", msg.Type)
+	}
+}

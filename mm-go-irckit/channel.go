@@ -137,7 +137,7 @@ func (ch *channel) Created() time.Time {
 
 // ID returns a normalized unique identifier for the channel.
 func (ch *channel) ID() string {
-	if ch.service == serviceMatrix || ch.service == serviceSlack || ch.service == serviceMsTeams || ch.service == serviceGoogleChat || ch.service == serviceRocketChat {
+	if ch.service == serviceMatrix || ch.service == serviceSlack || ch.service == serviceMsTeams || ch.service == serviceGoogleChat || ch.service == serviceRocketChat || ch.service == serviceSignal {
 		return ch.id
 	}
 

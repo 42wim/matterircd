@@ -1,0 +1,117 @@
+// Package signalclient is a Signal client library used by matterircd
+// (and usable by matterbridge), modeled on matterclient and matrixclient.
+//
+// Build with -tags signal and CGO_ENABLED=1 (with libsignal_ffi.a on LIBRARY_PATH)
+// to enable the embedded signalmeow backend. Without -tags signal, stub.go is
+// compiled with zero CGO or AGPL dependencies.
+package signalclient
+
+import "errors"
+
+// ErrNotCompiled is returned when signalclient is built without the "signal" build tag.
+var ErrNotCompiled = errors.New("signalclient: not compiled with -tags signal")
+
+// ErrNotLinked is returned when no linked Signal device exists in the state store.
+var ErrNotLinked = errors.New("signalclient: no linked Signal device found (run LINK first)")
+
+// ErrSessionLocked is returned when another session already holds the exclusive lock on StatePath.
+var ErrSessionLocked = errors.New("signalclient: state database is already locked by another active session")
+
+// EventType identifies normalized events emitted on Client.MessageChan.
+type EventType string
+
+const (
+	EventPosted             EventType = "posted"
+	EventPostEdited         EventType = "post_edited"
+	EventPostDeleted        EventType = "post_deleted"
+	EventReactionAdded      EventType = "reaction_added"
+	EventReactionRemoved    EventType = "reaction_removed"
+	EventTyping             EventType = "typing"
+	EventReadReceipt        EventType = "read_receipt"
+	EventGroupUpdate        EventType = "group_update"
+	EventContactUpdate      EventType = "contact_update"
+	EventConnected          EventType = "connected"
+	EventDisconnected       EventType = "disconnected"
+	EventLoggedOut          EventType = "logged_out"
+	EventDecryptionError    EventType = "decryption_error"
+	EventIdentityChange     EventType = "identity_change"
+)
+
+// Credentials configures a Signal client session.
+type Credentials struct {
+	StatePath  string // Path to the SQLite device/session database (mode 0600)
+	Account    string // Optional ACI UUID or E.164 phone number; auto-selected when sole device in store
+	DeviceName string // Linked device name used during Link() (defaults to "matterircd")
+}
+
+// User represents a Signal contact or account.
+type User struct {
+	ACI         string // Canonical Account Identifier UUID
+	PNI         string // Phone Number Identifier UUID (optional)
+	PhoneNumber string // E.164 phone number (optional)
+	Username    string // Signal username (e.g. "alice.01", optional)
+	ContactName string // Address book / synced contact name
+	ProfileName string // Decrypted Signal profile given + family name
+	Me          bool
+}
+
+// Group represents a Signal Groups v2 conversation.
+type Group struct {
+	ID          string   // Base64-encoded Signal group identifier
+	Title       string
+	Description string
+	Revision    uint32
+	Members     []string // Member ACI UUIDs
+	Admins      []string // Admin ACI UUIDs
+}
+
+// Attachment holds metadata for an encrypted Signal attachment (metadata-only).
+type Attachment struct {
+	ID          string
+	Filename    string
+	ContentType string
+	Size        uint32
+}
+
+// Mention describes a Signal @mention using UTF-16 code unit offsets.
+type Mention struct {
+	AuthorACI string
+	Start     uint32
+	Length    uint32
+}
+
+// Quote describes a native Signal quoted reply.
+type Quote struct {
+	Timestamp uint64
+	AuthorACI string
+	Text      string
+}
+
+// ChatMessage represents a normalized Signal DM or group message.
+type ChatMessage struct {
+	Timestamp        uint64
+	TargetTimestamp  uint64 // Set for edits, remote deletes, and reactions
+	TargetAuthorACI  string // Set for reactions and quotes
+	ConvID           string // Group ID for group chats, or peer ACI UUID for DMs
+	IsGroup          bool
+	IsSelfNote       bool
+	SenderACI        string
+	Text             string
+	Emoji            string // Set for reactions
+	Attachments      []Attachment
+	Mentions         []Mention
+	Quote            *Quote
+	ExpiresInSeconds uint32
+}
+
+// Message is the envelope pushed onto Client.MessageChan.
+type Message struct {
+	Type    EventType
+	Post    *ChatMessage
+	Group   *Group
+	User    *User
+	ConvID  string
+	UserID  string
+	IsGroup bool
+	Err     error
+}

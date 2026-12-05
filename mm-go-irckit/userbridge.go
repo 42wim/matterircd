@@ -28,6 +28,7 @@ import (
 	"github.com/42wim/matterircd/bridge/mattermost"
 	"github.com/42wim/matterircd/bridge/msteams"
 	"github.com/42wim/matterircd/bridge/rocketchat"
+	"github.com/42wim/matterircd/bridge/signal"
 	"github.com/42wim/matterircd/bridge/slack"
 	"github.com/42wim/matterircd/config"
 	"github.com/42wim/matterircd/utils"
@@ -3674,7 +3675,7 @@ func (u *User) hasSharedCfg() bool {
 		return sc.SharedConfig() != nil
 	}
 
-	return u.br.Protocol() == serviceMattermost || u.br.Protocol() == serviceMatrix || u.br.Protocol() == serviceSlack || u.br.Protocol() == serviceMsTeams || u.br.Protocol() == serviceGoogleChat || u.br.Protocol() == serviceRocketChat
+	return u.br.Protocol() == serviceMattermost || u.br.Protocol() == serviceMatrix || u.br.Protocol() == serviceSlack || u.br.Protocol() == serviceMsTeams || u.br.Protocol() == serviceGoogleChat || u.br.Protocol() == serviceRocketChat || u.br.Protocol() == serviceSignal
 }
 
 // sharedCfg returns the shared options of the bridge's protocol.
@@ -3697,6 +3698,8 @@ func (u *User) sharedCfg() *config.SharedConfig {
 			return &u.cfg.GoogleChat().SharedConfig
 		case serviceRocketChat:
 			return &u.cfg.RocketChat().SharedConfig
+		case serviceSignal:
+			return &u.cfg.Signal().SharedConfig
 		}
 	}
 
@@ -3753,6 +3756,8 @@ func (u *User) isValidServer(server, protocol string) bool {
 
 	case serviceRocketChat:
 		restrict = u.cfg.RocketChat().Bridge.Restrict
+	case serviceSignal:
+		restrict = u.cfg.Signal().Bridge.Restrict
 
 	default:
 		return true
@@ -3787,6 +3792,7 @@ func (u *User) serviceForPass(pass []string) string {
 		{serviceMsTeams, &rc.MSTeams.Bridge},
 		{serviceGoogleChat, &rc.GoogleChat.Bridge},
 		{serviceRocketChat, &rc.RocketChat.Bridge},
+		{serviceSignal, &rc.Signal.Bridge},
 	}
 
 	for _, c := range candidates {
@@ -3846,6 +3852,10 @@ func (u *User) openBridge(protocol string, eventChan chan *bridge.Event, onWsErr
 		br, _, err := rocketchat.New(u.ctx, u.cfg, u.Credentials, eventChan, u.addUsersToChannels)
 
 		return br, err
+	case serviceSignal:
+		br, _, err := signal.New(u.ctx, u.cfg, u.Credentials, eventChan, u.addUsersToChannels, onWsError)
+
+		return br, err
 	default:
 		return nil, fmt.Errorf("unknown protocol %q", protocol)
 	}
@@ -3873,6 +3883,8 @@ func (u *User) isServiceDisabled(protocol string) bool {
 		return rc.GoogleChat.Bridge.Disable
 	case serviceRocketChat:
 		return rc.RocketChat.Bridge.Disable
+	case serviceSignal:
+		return rc.Signal.Bridge.Disable
 	default:
 		return false
 	}
@@ -4196,7 +4208,7 @@ func (u *User) formatContextMessage(ts, threadMsgID, msg string) string {
 func isNativeThreadContext(tc string) bool {
 	base := strings.TrimSuffix(tc, "+post")
 
-	return base == serviceMattermost || base == serviceMatrix || base == serviceSlack || base == serviceMsTeams || base == serviceGoogleChat || base == serviceRocketChat
+	return base == serviceMattermost || base == serviceMatrix || base == serviceSlack || base == serviceMsTeams || base == serviceGoogleChat || base == serviceRocketChat || base == serviceSignal
 }
 
 func (u *User) prefixContext(channelID, messageID, parentID, event string) string {
@@ -5267,6 +5279,8 @@ func (u *User) protocolServerName(service ...string) string {
 		return "GoogleChat"
 	case serviceRocketChat:
 		return "Rocket.Chat"
+	case serviceSignal:
+		return "Signal"
 	default:
 		if proto != "" {
 			return strings.ToUpper(proto[:1]) + proto[1:]
