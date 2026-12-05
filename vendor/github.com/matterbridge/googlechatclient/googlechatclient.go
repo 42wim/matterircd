@@ -7,6 +7,7 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -102,12 +103,14 @@ type Client struct {
 	loginCancel context.CancelFunc
 	wg          sync.WaitGroup
 
-	connected         atomic.Bool
-	aborted           atomic.Bool
-	wsConnected       atomic.Bool
-	initialSyncLogged atomic.Bool
-	lastWsActivity    atomic.Int64
-	apiReqSeq         atomic.Int64
+	connected          atomic.Bool
+	aborted            atomic.Bool
+	sessionExpired     atomic.Bool
+	wsConnected        atomic.Bool
+	disconnectNotified atomic.Bool
+	initialSyncLogged  atomic.Bool
+	lastWsActivity     atomic.Int64
+	apiReqSeq          atomic.Int64
 
 	// Lock ordering: reauthMu -> authMu. Never hold authMu or Client.RWMutex across I/O.
 	reauthMu   sync.Mutex
@@ -305,6 +308,8 @@ func (c *Client) TokenState() TokenState {
 // the background WebChannel real-time event loop.
 func (c *Client) Login(ctx context.Context) error {
 	c.aborted.Store(false)
+	c.sessionExpired.Store(false)
+	c.disconnectNotified.Store(false)
 	c.initHTTPClients()
 
 	loginCtx, cancel := context.WithCancel(ctx)
@@ -327,6 +332,18 @@ func (c *Client) Login(ctx context.Context) error {
 	err = c.UpdateChannels(loginCtx)
 	if err != nil {
 		c.logger.Warnf("Initial channel sync failed: %v", err)
+	}
+
+	if c.sessionExpired.Load() {
+		cancel()
+
+		return ErrAuthExpired
+	}
+
+	if loginCtx.Err() != nil {
+		cancel()
+
+		return loginCtx.Err()
 	}
 
 	c.connected.Store(true)
@@ -468,7 +485,7 @@ func (c *Client) HandleRetry(ctx context.Context, name string, err error, curren
 		return true, nil
 
 	case resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden:
-		return c.handleUnauthorizedRetry(ctx, name, current, resp.StatusCode), nil
+		return c.handleUnauthorizedRetry(ctx, name, current, resp.StatusCode)
 
 	case resp.StatusCode >= http.StatusInternalServerError:
 		c.logger.Warnf("Transient error %d on %s, backing off: %s (attempt %d/%d)",
@@ -485,9 +502,9 @@ func (c *Client) HandleRetry(ctx context.Context, name string, err error, curren
 	}
 }
 
-func (c *Client) handleUnauthorizedRetry(ctx context.Context, name string, current, status int) bool {
+func (c *Client) handleUnauthorizedRetry(ctx context.Context, name string, current, status int) (bool, error) {
 	if current > 0 || c.IsAborted(ctx) {
-		return false
+		return false, nil
 	}
 
 	c.logger.Warnf("HTTP %d on %s, attempting session cookie/XSRF refresh", status, name)
@@ -496,10 +513,14 @@ func (c *Client) handleUnauthorizedRetry(ctx context.Context, name string, curre
 	if refreshErr != nil {
 		c.logger.Errorf("Session refresh failed on %s: %v", name, refreshErr)
 
-		return false
+		if errors.Is(refreshErr, ErrAuthExpired) {
+			return false, refreshErr
+		}
+
+		return false, nil
 	}
 
-	return true
+	return true, nil
 }
 
 func (c *Client) doProto(ctx context.Context, endpoint string, reqBytes []byte) ([]byte, error) {

@@ -57,6 +57,7 @@ type GoogleChat struct {
 	credentials bridge.Credentials
 	eventChan   chan *bridge.Event
 	connected   atomic.Bool
+	authExpired atomic.Bool
 
 	done       chan struct{}
 	logoutOnce sync.Once
@@ -189,7 +190,16 @@ func (g *GoogleChat) buildClient(
 			onWsConnect()
 		}
 	}
-	gc.OnWsDisconnect = onWsDisconnect
+	gc.OnWsDisconnect = func(err error) {
+		if errors.Is(err, googlechatclient.ErrAuthExpired) {
+			g.authExpired.Store(true)
+			g.connected.Store(false)
+		}
+
+		if onWsDisconnect != nil {
+			onWsDisconnect(err)
+		}
+	}
 	gc.ResolveMention = func(token string) (string, string) {
 		uid := g.userIDForNick(token)
 		if uid == "" {
@@ -414,7 +424,7 @@ func (g *GoogleChat) FormatterConfig() *config.FormatterConfig {
 }
 
 func (g *GoogleChat) Connected() bool {
-	return g.connected.Load()
+	return g.connected.Load() && !g.authExpired.Load()
 }
 
 func (g *GoogleChat) GetPostSizeLimit() int {

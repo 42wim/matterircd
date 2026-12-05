@@ -922,23 +922,25 @@ func (s *server) sweep(u *User) {
 	s.unlinkChannels(emptied)
 
 	// Global Server Registry & Pointer Sweep
-	s.Lock()
-	for id, userPtr := range s.users {
-		if userPtr == u {
-			delete(s.users, id)
-		}
-	}
-
-	if s.u == u {
-		s.u = nil
-		for _, other := range s.users {
-			if !other.Ghost && other.br != nil {
-				s.u = other
-				break
+	if u != nil {
+		s.Lock()
+		for id, userPtr := range s.users {
+			if userPtr == u {
+				delete(s.users, id)
 			}
 		}
+
+		if s.u == u {
+			s.u = nil
+			for _, other := range s.users {
+				if !other.Ghost && other.br != nil {
+					s.u = other
+					break
+				}
+			}
+		}
+		s.Unlock()
 	}
-	s.Unlock()
 
 	// Ghost Sweeper
 	s.RLock()

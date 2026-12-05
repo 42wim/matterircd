@@ -3829,7 +3829,17 @@ func (u *User) openBridge(protocol string, eventChan chan *bridge.Event, onWsErr
 			u.sendServerNotice(prompt.Message, serviceGoogleChat)
 		}
 
-		br, _, err := googlechat.New(u.ctx, u.cfg, u.Credentials, eventChan, u.addUsersToChannels, onWsError, onAuthPrompt)
+		onGCWsDisconnect := func(err error) {
+			if errors.Is(err, googlechatclient.ErrAuthExpired) {
+				u.handleBridgeAuthExpired(err.Error())
+
+				return
+			}
+
+			onWsError(err)
+		}
+
+		br, _, err := googlechat.New(u.ctx, u.cfg, u.Credentials, eventChan, u.addUsersToChannels, onGCWsDisconnect, onAuthPrompt)
 
 		return br, err
 	case serviceRocketChat:
@@ -3874,6 +3884,31 @@ func (u *User) loginTo(protocol string) error {
 		return fmt.Errorf("%s support is disabled", protocol)
 	}
 
+	if prevBr := u.currentBridge(); prevBr != nil {
+		_ = prevBr.Logout(u.ctx)
+
+		u.stopEventLoop()
+		u.finishOutboundSession()
+		u.flushLastViewedAt()
+		u.saveGlobalLastEventTime(u.lastEventTime.Load())
+		u.resetReplayState()
+
+		u.eventLoopMutex.Lock()
+		if u.br == prevBr {
+			u.br = nil
+		}
+		u.eventLoopMutex.Unlock()
+
+		for _, ch := range u.Channels() {
+			ch.Part(u, "")
+		}
+
+		if srv, ok := u.Srv.(*server); ok {
+			srv.sweep(nil)
+		}
+	}
+
+	u.disconnected.Store(false)
 	u.loginReady.Store(false)
 	u.initialSyncDone.Store(false)
 	u.channelsBackfilled.Store(false)
@@ -5146,6 +5181,19 @@ func (u *User) handleBridgeDisconnect(reason string) {
 	}
 
 	u.sendServerNotice(fmt.Sprintf("Disconnected from %s%s, reconnecting...", protoName, detail))
+}
+
+func (u *User) handleBridgeAuthExpired(reason string) {
+	u.disconnected.Store(true)
+
+	protoName := u.protocolServerName()
+
+	detail := ""
+	if reason != "" {
+		detail = " (" + sanitizeIRCTrailing(reason) + ")"
+	}
+
+	u.sendServerNotice(fmt.Sprintf("Disconnected from %s%s — session expired, please re-authenticate", protoName, detail))
 }
 
 func (u *User) handleBridgeReconnect() {
