@@ -186,6 +186,14 @@ func (c *Client) Login(ctx context.Context) error {
 		return ErrNotLinked
 	}
 
+	err = verifyDevicePassword(ctx, rawDB, device.ACI.String(), c.cred.Password)
+	if err != nil {
+		_ = rawDB.Close()
+		lock.Release()
+
+		return err
+	}
+
 	loginCtx, cancel := context.WithCancel(ctx)
 	zlog := newZerologger(c.apiLogger)
 	sm := signalmeow.NewClient(device, zlog, c.handleSignalEvent)

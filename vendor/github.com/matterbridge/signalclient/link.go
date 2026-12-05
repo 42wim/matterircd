@@ -19,6 +19,10 @@ func (c *Client) Link(ctx context.Context, deviceName string) (*User, error) {
 		return nil, errors.New("signalclient: StatePath must be configured")
 	}
 
+	if strings.TrimSpace(c.cred.Password) == "" {
+		return nil, ErrInvalidPassword
+	}
+
 	deviceName = strings.TrimSpace(deviceName)
 	if deviceName == "" {
 		deviceName = strings.TrimSpace(c.cred.DeviceName)
@@ -68,6 +72,12 @@ func (c *Client) Link(ctx context.Context, deviceName string) (*User, error) {
 				}
 
 				dd := resp.ProvisioningData
+
+				saveErr := saveDevicePassword(ctx, rawDB, dd.ACI.String(), c.cred.Password)
+				if saveErr != nil {
+					return nil, saveErr
+				}
+
 				u := &User{
 					ACI:         dd.ACI.String(),
 					PhoneNumber: dd.Number,

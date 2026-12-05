@@ -818,19 +818,17 @@ gops = false
 ##### SIGNAL EXAMPLE ########
 #############################
 # Opt-in build required: make libsignal && make build-signal (AGPL-3.0 when built with -tags signal)
-# Connect to matterircd, link once with /msg signal link [device_name], then /msg signal login [account]
+# Connect to matterircd, link once with /msg signal link <password> [device_name], then /msg signal login <password> [account]
 [signal]
 # Disable Signal support (default false)
 #Disable = false
-# Path to the SQLite database storing linked Signal device keys and Double Ratchet sessions (mode 0600, default "matterircd-signal.db")
+# Path to the SQLite database storing linked Signal device keys, per-account PBKDF2-SHA256 password hashes, and Double Ratchet sessions (mode 0600, default "matterircd-signal.db")
 # Note: signalmeow also transiently buffers incoming decrypted events in this SQLite DB/WAL before delivery; keep it restricted to 0600.
 #StateSaveFile = "~/.local/share/matterircd/matterircd-signal.db"
 # Linked device name shown in Signal -> Settings -> Linked Devices (default "matterircd")
 #DeviceName = "matterircd"
 # Default Signal account (E.164 phone number or ACI UUID) when multiple devices exist in StateSaveFile (default "")
 #DefaultAccount = "+15551234567"
-# IRC nicks allowed to run /msg signal link and /msg signal login against StateSaveFile (required when bound to a non-loopback address; default [])
-#AllowedNicks = ["myircnick"]
 # Send read receipts when viewing channels/DMs (default false)
 #SendReadReceipts = false
 # Reserved for upcoming in-memory scrollback/replay support (currently unused; default 200)

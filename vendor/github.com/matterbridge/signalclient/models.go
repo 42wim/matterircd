@@ -17,6 +17,12 @@ var ErrNotLinked = errors.New("signalclient: no linked Signal device found (run 
 // ErrSessionLocked is returned when another session already holds the exclusive lock on StatePath.
 var ErrSessionLocked = errors.New("signalclient: state database is already locked by another active session")
 
+// ErrInvalidPassword is returned when the supplied password does not match the linked device's stored password.
+var ErrInvalidPassword = errors.New("signalclient: invalid password")
+
+// ErrPasswordNotSet is returned when a linked device has no password stored (re-link with LINK <password>).
+var ErrPasswordNotSet = errors.New("signalclient: no password set for linked device (re-link with LINK <password>)")
+
 // EventType identifies normalized events emitted on Client.MessageChan.
 type EventType string
 
@@ -41,6 +47,7 @@ const (
 type Credentials struct {
 	StatePath  string // Path to the SQLite device/session database (mode 0600)
 	Account    string // Optional ACI UUID or E.164 phone number; auto-selected when sole device in store
+	Password   string // Per-account password verified against signalclient_auth in StatePath
 	DeviceName string // Linked device name used during Link() (defaults to "matterircd")
 }
 

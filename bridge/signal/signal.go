@@ -95,6 +95,7 @@ func resolveStatePath(rc *config.RuntimeConfig) string {
 func Link(
 	ctx context.Context,
 	cfg *config.Config,
+	password string,
 	deviceName string,
 	onLinkPrompt func(string),
 ) (*signalclient.User, error) {
@@ -108,6 +109,7 @@ func Link(
 
 	sc := signalclient.New(signalclient.Credentials{
 		StatePath:  resolveStatePath(rc),
+		Password:   password,
 		DeviceName: name,
 	})
 	applyClientLogLevels(sc, rc)
@@ -154,6 +156,7 @@ func New(
 	sc := signalclient.New(signalclient.Credentials{
 		StatePath:  resolveStatePath(rc),
 		Account:    account,
+		Password:   cred.Pass,
 		DeviceName: rc.Signal.DeviceName,
 	})
 	sc.ForceSyncOnReconnect = rc.Signal.ForceSyncOnReconnect

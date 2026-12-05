@@ -4,8 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"net"
-	"os"
 	"regexp"
 	"slices"
 	"strconv"
@@ -211,7 +209,8 @@ const (
 	loginArgCookie       = "cookie"
 	msTeamsLoginUsage    = "usage: LOGIN [work|personal|<tenant>] | LOGIN refresh <refresh_token> [work|personal|<tenant>] | LOGIN token <skypetoken> [chat_service_url]"
 	googleChatLoginUsage = "usage: LOGIN [work|personal|<authuser>] | LOGIN cookie <cookie_string_or_json> [work|personal]"
-	signalLoginUsage     = "usage: LOGIN [account] (link first with /msg signal link [device_name])"
+	signalLoginUsage     = "usage: LOGIN <password> [account] (link first with /msg signal link <password> [device_name])"
+	signalLinkUsage      = "usage: LINK <password> [device_name]"
 )
 
 func loginMSTeams(u *User, toUser *User, args []string) {
@@ -224,47 +223,6 @@ func loginGoogleChat(u *User, toUser *User, args []string) {
 	loginExperimentalService(u, toUser, serviceGoogleChat, "Google Chat", googleChatLoginUsage, u.cfg.GoogleChat().Bridge.Disable, cred, ok)
 }
 
-func isLoopbackBind(addr string) bool {
-	addr = strings.TrimSpace(addr)
-	if addr == "" || strings.ContainsRune(addr, os.PathSeparator) {
-		return true
-	}
-
-	host, _, err := net.SplitHostPort(addr)
-	if err != nil {
-		host = addr
-	}
-
-	if strings.EqualFold(host, "localhost") {
-		return true
-	}
-
-	ip := net.ParseIP(host)
-
-	return ip != nil && ip.IsLoopback()
-}
-
-func checkSignalAccess(u *User) error {
-	rc := u.cfg.Current()
-	allowed := rc.Signal.AllowedNicks
-
-	if len(allowed) > 0 {
-		for _, nick := range allowed {
-			if strings.EqualFold(strings.TrimSpace(nick), u.Nick) {
-				return nil
-			}
-		}
-
-		return fmt.Errorf("signal: IRC nick %q is not in [signal] AllowedNicks", u.Nick)
-	}
-
-	if !isLoopbackBind(rc.Bind) || !isLoopbackBind(rc.TLSBind) {
-		return errors.New("signal: [signal] AllowedNicks must be configured when matterircd is bound to a non-loopback address")
-	}
-
-	return nil
-}
-
 func loginSignal(u *User, toUser *User, args []string) {
 	if !signal.Enabled() {
 		u.respondService(toUser, signal.ErrNotCompiled.Error(), serviceSignal)
@@ -272,27 +230,20 @@ func loginSignal(u *User, toUser *User, args []string) {
 		return
 	}
 
-	err := checkSignalAccess(u)
-	if err != nil {
-		u.respondService(toUser, err.Error(), serviceSignal)
-
-		return
-	}
-
 	var cred bridge.Credentials
 
-	ok := true
+	ok := false
 
 	switch len(args) {
-	case 0:
 	case 1:
-		if strings.EqualFold(args[0], helpArg) {
-			ok = false
-		} else {
-			cred.Login = args[0]
+		if !strings.EqualFold(args[0], helpArg) {
+			cred.Pass = args[0]
+			ok = true
 		}
-	default:
-		ok = false
+	case 2:
+		cred.Pass = args[0]
+		cred.Login = args[1]
+		ok = true
 	}
 
 	loginExperimentalService(u, toUser, serviceSignal, "Signal", signalLoginUsage, u.cfg.Signal().Bridge.Disable, cred, ok)
@@ -317,9 +268,8 @@ func linkSignal(u *User, toUser *User, args []string, service string) {
 		return
 	}
 
-	err := checkSignalAccess(u)
-	if err != nil {
-		u.respondService(toUser, err.Error(), serviceSignal)
+	if len(args) < 1 || len(args) > 2 || strings.EqualFold(args[0], helpArg) {
+		u.respondService(toUser, signalLinkUsage, serviceSignal)
 
 		return
 	}
@@ -331,23 +281,25 @@ func linkSignal(u *User, toUser *User, args []string, service string) {
 	}
 	defer u.inprogress.Store(false)
 
+	password := args[0]
 	deviceName := ""
-	if len(args) > 0 {
-		deviceName = args[0]
+
+	if len(args) > 1 {
+		deviceName = args[1]
 	}
 
 	onLinkPrompt := func(uri string) {
 		u.sendServerNotice("Link Signal device with URI: "+uri, serviceSignal)
 	}
 
-	user, err := signal.Link(u.ctx, u.cfg, deviceName, onLinkPrompt)
+	user, err := signal.Link(u.ctx, u.cfg, password, deviceName, onLinkPrompt)
 	if err != nil {
 		u.respondService(toUser, err.Error(), serviceSignal)
 
 		return
 	}
 
-	u.respondService(toUser, fmt.Sprintf("Signal device linked for %s (%s). Run LOGIN to connect.", user.PhoneNumber, user.ACI), serviceSignal)
+	u.respondService(toUser, fmt.Sprintf("Signal device linked for %s (%s). Run LOGIN <password> to connect.", user.PhoneNumber, user.ACI), serviceSignal)
 }
 
 func loginExperimentalService(u *User, toUser *User, service, displayName, usage string, disabled bool, cred bridge.Credentials, ok bool) {
@@ -1814,7 +1766,7 @@ var cmds = map[string]Command{
 	"tldr":             {handler: summarize, login: true, minParams: 1, maxParams: 5},
 	"updatelastviewed": {handler: updatelastviewed, login: true, minParams: 1, maxParams: 1},
 	"verify":           {handler: verify, login: true, minParams: 1, maxParams: 2},
-	"link":             {handler: linkSignal, login: false, minParams: 0, maxParams: 1},
+	"link":             {handler: linkSignal, login: false, minParams: 1, maxParams: 2},
 }
 
 func (u *User) handleServiceBot(service string, toUser *User, msg string) {

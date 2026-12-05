@@ -36,6 +36,7 @@ func Link(
 	_ context.Context,
 	_ *config.Config,
 	_ string,
+	_ string,
 	_ func(string),
 ) (*signalclient.User, error) {
 	return nil, ErrNotCompiled

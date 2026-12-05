@@ -1237,6 +1237,7 @@ func isSensitiveServiceMsg(msg *irc.Message) bool {
 	lower := strings.ToLower(strings.TrimSpace(msg.Trailing))
 
 	return (lower != "login ok" && strings.HasPrefix(lower, "login ")) ||
+		strings.HasPrefix(lower, "link ") ||
 		strings.Contains(lower, "token") ||
 		strings.Contains(lower, "sapisid") ||
 		strings.Contains(lower, "xoxp-") ||
