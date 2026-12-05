@@ -22,6 +22,7 @@
 - **NEVER** run `git commit`, `git push`, `git tag`, or any command that modifies Git history or remote repositories (including `git commit --amend`, `git rebase`, or `git push --force`).
 - **Read-only Git & GitHub CLI commands are allowed:** `git status`, `git diff`, `git log`, `git show`, and `gh pr view` (or read-only `gh api` queries) for PRs against `42wim/matterircd` and `matterbridge/*` repositories (e.g., `googlechatclient`, `matrixclient`, `matterclient`, `msteamsclient`, `rocketchatclient`, `slackclient`, and any other supported chat protocol clients). Always use `gh pr view` or `gh api` for fetching GitHub PR details and review comments rather than `curl` or Python scripts.
 - **When a task is complete:** Leave all edits in the working tree (unstaged), run `git status` to verify the changed files, and provide a concise summary of the changes plus a suggested commit message and PR title & description for the human to review and commit.
+- **Naming:** Always refer to the `mm-go-irckit` package/directory as `mm-go-irckit`, not `irckit` (including in commit messages, PR titles/descriptions, summaries, and review comments).
 
 ## Workspace & File Access Rules (Strict)
 

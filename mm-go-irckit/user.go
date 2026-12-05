@@ -77,9 +77,22 @@ type User struct {
 	awayNotifiedGen uint64
 	awayLookupBusy  atomic.Bool
 	awaySendMu      sync.Mutex
-	// writeMu is a strict leaf lock serializing IRC wire writes for this user so
-	// multi-line and multi-message batches cannot interleave across goroutines.
-	writeMu            sync.Mutex
+	// writeMu is a strict leaf lock serializing IRC wire writes (and outbound queue
+	// batches) for this user so multi-line and multi-message batches cannot interleave.
+	writeMu sync.Mutex
+
+	// writeStateMu guards writeCh, writeStop, writeDone, and writeCtxDone without ever
+	// being held across channel sends, so Close can stop writeLoop even when writeCh is full.
+	writeStateMu       sync.Mutex
+	writeCh            chan outboundWrite
+	writeStop          chan struct{}
+	writeDone          chan struct{}
+	writeCtxDone       <-chan struct{}
+	writeStopOnce      sync.Once
+	writeStopped       atomic.Bool
+	writeSessionGen    atomic.Uint64
+	writeCallbackMu    sync.Mutex
+	lastWriteErr       atomic.Pointer[error]
 	loginReady         atomic.Bool
 	initialSyncDone    atomic.Bool
 	channelsBackfilled atomic.Bool
@@ -101,6 +114,10 @@ func (u *User) Prefix() *irc.Prefix {
 }
 
 func (u *User) Close() error {
+	// Signal writer shutdown before parting channels so ch.Part cannot block on
+	// a full outbound queue when the client socket is stalled.
+	done, hasWriter := u.stopWriteLoop()
+
 	// Channels() copies under the lock, Part modifies u.channels.
 	for _, ch := range u.Channels() {
 		ch.Part(u, defaultCloseMsg)
@@ -111,7 +128,24 @@ func (u *User) Close() error {
 		return nil
 	}
 
-	return u.Conn.Close()
+	if hasWriter {
+		drainTimer := time.NewTimer(writeCloseDrainLimit)
+
+		select {
+		case <-done:
+		case <-drainTimer.C:
+		}
+
+		drainTimer.Stop()
+	}
+
+	err := u.Conn.Close()
+
+	if hasWriter {
+		<-done
+	}
+
+	return err
 }
 
 func (u *User) String() string {
@@ -172,7 +206,365 @@ func (u *User) VisibleTo() []*User {
 	return users
 }
 
-const writeTimeout = 10 * time.Second
+const (
+	writeTimeout         = 10 * time.Second
+	writeQueueSize       = 4096
+	writeCloseDrainLimit = 250 * time.Millisecond
+)
+
+var errWriteClosed = errors.New("irc outbound writer closed")
+
+type outboundWrite struct {
+	msg     irc.Message
+	onFlush func(error)
+}
+
+func (u *User) startWriteLoop() {
+	u.startWriteLoopWithSize(writeQueueSize)
+}
+
+func (u *User) startWriteLoopWithSize(queueSize int) {
+	if u == nil || u.Ghost || u.Conn == nil || queueSize <= 0 {
+		return
+	}
+
+	// Serialize mode transition with any in-flight synchronous Encode/encodeLines batch.
+	u.writeMu.Lock()
+	defer u.writeMu.Unlock()
+
+	u.writeStateMu.Lock()
+	if u.writeCh != nil || u.writeStopped.Load() {
+		u.writeStateMu.Unlock()
+		return
+	}
+
+	ch := make(chan outboundWrite, queueSize)
+	stop := make(chan struct{})
+	done := make(chan struct{})
+
+	var ctxDone <-chan struct{}
+	if u.ctx != nil {
+		ctxDone = u.ctx.Done()
+	}
+
+	u.writeCh = ch
+	u.writeStop = stop
+	u.writeDone = done
+	u.writeCtxDone = ctxDone
+	u.writeStateMu.Unlock()
+
+	go u.writeLoop(ch, stop, done)
+}
+
+func (u *User) stopWriteLoop() (chan struct{}, bool) {
+	u.writeStateMu.Lock()
+	stop := u.writeStop
+	done := u.writeDone
+	u.writeStopped.Store(true)
+	u.writeStateMu.Unlock()
+
+	if stop == nil {
+		return nil, false
+	}
+
+	u.writeStopOnce.Do(func() {
+		close(stop)
+	})
+
+	return done, true
+}
+
+func (u *User) writeQueue() (chan outboundWrite, <-chan struct{}, <-chan struct{}) {
+	u.writeStateMu.Lock()
+	ch := u.writeCh
+	stop := u.writeStop
+	ctxDone := u.writeCtxDone
+	u.writeStateMu.Unlock()
+
+	return ch, stop, ctxDone
+}
+
+func (u *User) writeLoop(ch <-chan outboundWrite, stop <-chan struct{}, done chan<- struct{}) {
+	defer close(done)
+
+	var batchErr error
+
+	for {
+		select {
+		case item := <-ch:
+			batchErr = u.processOutboundWrite(item, batchErr)
+		case <-stop:
+			u.drainWriteQueue(ch, batchErr)
+			return
+		}
+	}
+}
+
+func (u *User) processOutboundWrite(item outboundWrite, batchErr error) error {
+	if item.onFlush != nil {
+		item.onFlush(batchErr)
+		return batchErr
+	}
+
+	if batchErr != nil {
+		return batchErr
+	}
+
+	return u.writeDirect(&item.msg)
+}
+
+func (u *User) drainWriteQueue(ch <-chan outboundWrite, batchErr error) {
+	for {
+		select {
+		case item := <-ch:
+			if item.onFlush != nil {
+				item.onFlush(batchErr)
+				continue
+			}
+
+			if batchErr != nil {
+				continue
+			}
+
+			err := u.writeDirect(&item.msg)
+			if err != nil {
+				return
+			}
+		default:
+			return
+		}
+	}
+}
+
+func (u *User) writeDirect(msg *irc.Message) error {
+	err := u.encodeLocked(msg)
+	if err != nil && u.lastWriteErr.CompareAndSwap(nil, &err) {
+		// Close the underlying Conn (not User.Close, which waits for writeLoop)
+		// so the read loop observes EOF/closed and triggers disconnect cleanup.
+		_ = u.Conn.Close()
+	}
+
+	return err
+}
+
+func (u *User) enqueueLocked(ch chan outboundWrite, stop, ctxDone <-chan struct{}, item outboundWrite) error {
+	return u.enqueueLockedWithCancel(ch, stop, ctxDone, nil, item)
+}
+
+func (u *User) enqueueLockedWithCancel(ch chan outboundWrite, stop, ctxDone, cancelDone <-chan struct{}, item outboundWrite) error {
+	if u.writeStopped.Load() {
+		return errWriteClosed
+	}
+
+	if item.onFlush == nil {
+		if errPtr := u.lastWriteErr.Load(); errPtr != nil {
+			return *errPtr
+		}
+
+		if item.msg.Prefix != nil {
+			prefixCopy := *item.msg.Prefix
+			item.msg.Prefix = &prefixCopy
+		}
+
+		if len(item.msg.Params) > 0 {
+			item.msg.Params = append([]string(nil), item.msg.Params...)
+		}
+
+		item.msg.Trailing = strings.TrimRight(item.msg.Trailing, " \t\r\n")
+	}
+
+	select {
+	case ch <- item:
+		if u.writeStopped.Load() {
+			return errWriteClosed
+		}
+
+		return nil
+	default:
+	}
+
+	select {
+	case ch <- item:
+		if u.writeStopped.Load() {
+			return errWriteClosed
+		}
+
+		return nil
+	case <-stop:
+		return errWriteClosed
+	case <-ctxDone:
+		return context.Canceled
+	case <-cancelDone:
+		return context.Canceled
+	}
+}
+
+// afterOutboundFlush invokes fn once all messages queued ahead of it have been
+// written to u.Conn. When writeLoop is not active, fn runs synchronously with nil.
+// If any preceding write in the batch failed or the writer stops before reaching
+// the barrier, fn receives a non-nil error (or is not called with nil).
+func (u *User) afterOutboundFlush(fn func(error)) {
+	if u == nil {
+		if fn != nil {
+			fn(nil)
+		}
+
+		return
+	}
+
+	u.afterOutboundFlushForSession(u.writeSessionGen.Load(), fn)
+}
+
+func (u *User) afterOutboundFlushForSession(gen uint64, fn func(error)) {
+	if fn == nil {
+		return
+	}
+
+	if u == nil || u.Ghost || u.Conn == nil {
+		fn(nil)
+		return
+	}
+
+	if u.writeSessionGen.Load() != gen {
+		return
+	}
+
+	u.writeMu.Lock()
+	if u.writeSessionGen.Load() != gen {
+		u.writeMu.Unlock()
+		return
+	}
+
+	ch, stop, ctxDone := u.writeQueue()
+
+	if ch == nil {
+		u.writeMu.Unlock()
+		fn(nil)
+
+		return
+	}
+
+	var once sync.Once
+
+	invoke := func(cbErr error) {
+		u.writeCallbackMu.Lock()
+		if u.writeSessionGen.Load() == gen {
+			once.Do(func() {
+				fn(cbErr)
+			})
+		}
+		u.writeCallbackMu.Unlock()
+	}
+
+	err := u.enqueueLocked(ch, stop, ctxDone, outboundWrite{
+		onFlush: invoke,
+	})
+	u.writeMu.Unlock()
+
+	if err != nil {
+		invoke(err)
+	}
+}
+
+// finishOutboundSession drains already-queued outbound writes/callbacks up to
+// writeCloseDrainLimit and then invalidates any remaining callbacks from the
+// ending bridge session so they cannot race with teardown or a later relogin.
+func (u *User) finishOutboundSession() {
+	if u == nil || u.Ghost || u.Conn == nil {
+		return
+	}
+
+	defer func() {
+		// Synchronize with any callback that already passed the generation check
+		// before advancing the generation, so no ending-session callback can run
+		// after finishOutboundSession returns.
+		u.writeCallbackMu.Lock()
+		u.writeSessionGen.Add(1)
+		u.writeCallbackMu.Unlock()
+	}()
+
+	ch, stop, _ := u.writeQueue()
+	if ch == nil {
+		return
+	}
+
+	resCh := make(chan struct{}, 1)
+
+	drainTimer := time.NewTimer(writeCloseDrainLimit)
+	defer drainTimer.Stop()
+
+	select {
+	case ch <- outboundWrite{
+		onFlush: func(error) {
+			resCh <- struct{}{}
+		},
+	}:
+	case <-stop:
+		return
+	case <-drainTimer.C:
+		return
+	}
+
+	select {
+	case <-resCh:
+	case <-stop:
+	case <-drainTimer.C:
+	}
+}
+
+// flushOutbound waits until all messages currently queued for u have been
+// written to u.Conn, returning any write or shutdown error.
+func (u *User) flushOutbound() error {
+	return u.flushOutboundWithCancel(nil)
+}
+
+// flushOutboundContext is like flushOutbound but also unblocks if ctx is
+// canceled (e.g., bridge event-loop teardown during logout).
+func (u *User) flushOutboundContext(ctx context.Context) error {
+	if ctx == nil {
+		return u.flushOutboundWithCancel(nil)
+	}
+
+	err := ctx.Err()
+	if err != nil {
+		return err
+	}
+
+	return u.flushOutboundWithCancel(ctx.Done())
+}
+
+func (u *User) flushOutboundWithCancel(callerDone <-chan struct{}) error {
+	if u == nil || u.Ghost || u.Conn == nil {
+		return nil
+	}
+
+	ch, stop, ctxDone := u.writeQueue()
+	if ch == nil {
+		return nil
+	}
+
+	resCh := make(chan error, 1)
+
+	err := u.enqueueLockedWithCancel(ch, stop, ctxDone, callerDone, outboundWrite{
+		onFlush: func(flushErr error) {
+			resCh <- flushErr
+		},
+	})
+	if err != nil {
+		return err
+	}
+
+	select {
+	case err = <-resCh:
+		return err
+	case <-stop:
+		return errWriteClosed
+	case <-ctxDone:
+		return context.Canceled
+	case <-callerDone:
+		return context.Canceled
+	}
+}
 
 // Encode and send each msg until an error occurs, then returns.
 func (u *User) Encode(msgs ...*irc.Message) error {
@@ -183,12 +575,21 @@ func (u *User) Encode(msgs ...*irc.Message) error {
 	u.writeMu.Lock()
 	defer u.writeMu.Unlock()
 
+	ch, stop, ctxDone := u.writeQueue()
+
 	for _, msg := range msgs {
 		if msg == nil {
 			continue
 		}
 
-		err := u.encodeLocked(msg)
+		var err error
+		if ch != nil {
+			err = u.enqueueLocked(ch, stop, ctxDone, outboundWrite{msg: *msg})
+		} else {
+			copyMsg := *msg
+			err = u.encodeLocked(&copyMsg)
+		}
+
 		if err != nil {
 			return err
 		}
@@ -208,6 +609,8 @@ func (u *User) encodeLines(base irc.Message, text string, isAction bool) error {
 	u.writeMu.Lock()
 	defer u.writeMu.Unlock()
 
+	ch, stop, ctxDone := u.writeQueue()
+
 	for {
 		line, rest, found := strings.Cut(text, "\n")
 
@@ -219,7 +622,13 @@ func (u *User) encodeLines(base irc.Message, text string, isAction bool) error {
 
 		base.Trailing = line
 
-		err := u.encodeLocked(&base)
+		var err error
+		if ch != nil {
+			err = u.enqueueLocked(ch, stop, ctxDone, outboundWrite{msg: base})
+		} else {
+			err = u.encodeLocked(&base)
+		}
+
 		if err != nil {
 			return err
 		}

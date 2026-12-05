@@ -417,6 +417,8 @@ func (s *server) Connect(u *User) error {
 		return err
 	}
 
+	u.startWriteLoop()
+
 	go s.handle(u)
 
 	return nil
@@ -457,7 +459,9 @@ func (s *server) Quit(u *User, message string) {
 		_ = br.Logout(u.ctx)
 
 		u.stopEventLoop()
+		u.finishOutboundSession()
 		u.flushLastViewedAt()
+		u.saveGlobalLastEventTime(u.lastEventTime.Load())
 
 		u.eventLoopMutex.Lock()
 		if u.br == br {
