@@ -83,6 +83,12 @@ func (c *Client) webChannelLoop(ctx context.Context) {
 			return
 		}
 
+		if errors.Is(err, ErrAuthExpired) {
+			c.handleSessionExpired(err)
+
+			return
+		}
+
 		reconnecting = true
 
 		if time.Since(sessionStart) > 30*time.Second {
@@ -261,6 +267,7 @@ func (c *Client) rotateCookiesIfStale(ctx context.Context) {
 
 func (c *Client) markStreamConnected(sessionCtx context.Context, sess *webChannelSession, reconnecting bool) {
 	c.lastWsActivity.Store(time.Now().UnixNano())
+	c.disconnectNotified.Store(false)
 	c.wsConnected.Store(true)
 
 	if reconnecting {
@@ -347,8 +354,8 @@ func (c *Client) resyncAfterReconnect(sessionCtx context.Context, sess *webChann
 	}
 }
 
-func (c *Client) markStreamDisconnected(err error) {
-	if !c.wsConnected.Swap(false) {
+func (c *Client) notifyDisconnected(err error) {
+	if !c.disconnectNotified.CompareAndSwap(false, true) {
 		return
 	}
 
@@ -363,11 +370,44 @@ func (c *Client) markStreamDisconnected(err error) {
 	}
 }
 
+func (c *Client) markStreamDisconnected(err error) {
+	if !c.wsConnected.Swap(false) {
+		return
+	}
+
+	c.notifyDisconnected(err)
+}
+
 func (c *Client) currentCSessionID() string {
 	c.authMu.RLock()
 	defer c.authMu.RUnlock()
 
 	return c.tokenState.CSessionID
+}
+
+func (c *Client) handleWebChannelHTTPStatus(ctx context.Context, prefix string, resp *http.Response, includeBody bool) error {
+	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+
+		refreshErr := c.handleUnauthorized(ctx)
+		if refreshErr != nil {
+			return fmt.Errorf("%sHTTP %d (refresh failed: %w)", prefix, resp.StatusCode, refreshErr)
+		}
+
+		return fmt.Errorf("%sHTTP %d (refreshed XSRF, retrying)", prefix, resp.StatusCode)
+	}
+
+	if resp.StatusCode >= http.StatusBadRequest {
+		if includeBody {
+			body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+
+			return fmt.Errorf("%sHTTP %d: %s", prefix, resp.StatusCode, truncateBody(body))
+		}
+
+		return fmt.Errorf("%sHTTP %d", prefix, resp.StatusCode)
+	}
+
+	return nil
 }
 
 func (c *Client) registerWebChannel(ctx context.Context) error {
@@ -391,20 +431,7 @@ func (c *Client) registerWebChannel(ctx context.Context) error {
 	c.absorbResponseCookies(resp.Cookies())
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<20))
 
-	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
-		refreshErr := c.handleUnauthorized(ctx)
-		if refreshErr != nil {
-			return fmt.Errorf("HTTP %d (refresh failed: %w)", resp.StatusCode, refreshErr)
-		}
-
-		return fmt.Errorf("HTTP %d (refreshed XSRF, retrying)", resp.StatusCode)
-	}
-
-	if resp.StatusCode >= http.StatusBadRequest {
-		return fmt.Errorf("HTTP %d", resp.StatusCode)
-	}
-
-	return nil
+	return c.handleWebChannelHTTPStatus(ctx, "", resp, false)
 }
 
 func (c *Client) initWebChannelSID(ctx context.Context) (string, error) {
@@ -439,10 +466,9 @@ func (c *Client) initWebChannelSID(ctx context.Context) (string, error) {
 
 	c.absorbResponseCookies(resp.Cookies())
 
-	if resp.StatusCode >= http.StatusBadRequest {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-
-		return "", fmt.Errorf("HTTP %d: %s", resp.StatusCode, truncateBody(body))
+	err = c.handleWebChannelHTTPStatus(ctx, "", resp, true)
+	if err != nil {
+		return "", err
 	}
 
 	headerVal := resp.Header.Get("X-Http-Initial-Response")
@@ -620,11 +646,7 @@ func (c *Client) sendStreamEvent(ctx context.Context, sess *webChannelSession, k
 	c.absorbResponseCookies(resp.Cookies())
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<20))
 
-	if resp.StatusCode >= http.StatusBadRequest {
-		return fmt.Errorf("HTTP %d", resp.StatusCode)
-	}
-
-	return nil
+	return c.handleWebChannelHTTPStatus(ctx, "", resp, false)
 }
 
 func (c *Client) runWebChannelKeepalive(ctx context.Context, cancel context.CancelFunc, sess *webChannelSession, errCh chan<- error) {
@@ -659,7 +681,12 @@ func (c *Client) runWebChannelKeepalive(ctx context.Context, cancel context.Canc
 				return
 			}
 
-			_, _ = c.doProto(ctx, "heartbeat", encodeHeartbeatRequest(true))
+			_, hbErr := c.doProto(ctx, "heartbeat", encodeHeartbeatRequest(true))
+			if errors.Is(hbErr, ErrAuthExpired) {
+				abort(hbErr)
+
+				return
+			}
 		case <-watchdogTicker.C:
 			nowWall := time.Now().Round(0)
 			wallDelta := nowWall.Sub(prevWall)
@@ -771,10 +798,9 @@ func (c *Client) readWebChannelLongPoll(ctx context.Context, sess *webChannelSes
 
 	c.absorbResponseCookies(resp.Cookies())
 
-	if resp.StatusCode >= http.StatusBadRequest {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-
-		return fmt.Errorf("long-poll HTTP %d: %s", resp.StatusCode, truncateBody(body))
+	err = c.handleWebChannelHTTPStatus(ctx, "long-poll ", resp, true)
+	if err != nil {
+		return err
 	}
 
 	var stats webChannelPollStats

@@ -31,6 +31,10 @@ const (
 	cookieRotateInterval = 9 * time.Minute
 )
 
+// ErrAuthExpired indicates that Google Chat session cookies have expired or
+// been revoked and cannot be refreshed automatically without re-authentication.
+var ErrAuthExpired = errors.New("googlechatclient: authentication failed (cookies expired or redirected to Google sign-in)")
+
 // ParseCookies parses browser cookies from a JSON TokenState, a browser DevTools
 // JSON cookie array ([{"name":...,"value":...}]), a flat JSON object
 // ({"SID":...}), or a raw "Cookie:" header string ("SID=...; HSID=...").
@@ -300,7 +304,7 @@ func (c *Client) refreshXSRFToken(ctx context.Context) error {
 		}
 
 		if strings.Contains(loc, "accounts.google.com") {
-			return errors.New("googlechatclient: authentication failed (cookies expired or redirected to Google sign-in)")
+			return ErrAuthExpired
 		}
 
 		return fmt.Errorf("googlechatclient: unexpected redirect (%d) from /mole/world", resp.StatusCode)
@@ -337,7 +341,7 @@ func (c *Client) parseWizGlobalData(htmlBody string) error {
 	}
 
 	if uiType, _ := wiz["qwAQke"].(string); uiType == "AccountsSignInUi" {
-		return errors.New("googlechatclient: authentication failed (cookies expired)")
+		return ErrAuthExpired
 	}
 
 	xsrf, _ := wiz["SMqcke"].(string)
@@ -539,9 +543,16 @@ func (c *Client) validateAccountType() error {
 
 func (c *Client) handleUnauthorized(ctx context.Context) error {
 	c.reauthMu.Lock()
-	defer c.reauthMu.Unlock()
+
+	if c.sessionExpired.Load() {
+		c.reauthMu.Unlock()
+
+		return ErrAuthExpired
+	}
 
 	if !c.lastReauth.IsZero() && time.Since(c.lastReauth) < reauthCooldown {
+		c.reauthMu.Unlock()
+
 		return nil
 	}
 
@@ -550,15 +561,44 @@ func (c *Client) handleUnauthorized(ctx context.Context) error {
 		c.logger.Debugf("RotateCookies during reauth failed: %v", rotErr)
 	}
 
-	err := c.refreshXSRFWithRecovery(ctx)
+	err := c.refreshXSRFToken(ctx)
 	if err != nil {
+		c.reauthMu.Unlock()
+
+		if errors.Is(err, ErrAuthExpired) {
+			c.handleSessionExpired(err)
+		}
+
 		return err
 	}
 
 	c.lastReauth = time.Now()
+	c.reauthMu.Unlock()
 	c.notifyTokenUpdate(c.TokenState())
 
 	return nil
+}
+
+func (c *Client) handleSessionExpired(err error) {
+	if !c.sessionExpired.CompareAndSwap(false, true) {
+		return
+	}
+
+	c.logger.Errorf("Google Chat session expired; stopping background loops (re-authentication required): %v", err)
+	c.connected.Store(false)
+	c.wsConnected.Store(false)
+
+	c.Lock()
+	cancel := c.loginCancel
+	c.loginCancel = nil
+	c.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
+
+	c.cancelActiveStream()
+	c.notifyDisconnected(err)
 }
 
 func (c *Client) refreshXSRFWithRecovery(ctx context.Context) error {
