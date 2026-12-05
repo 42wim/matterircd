@@ -13,7 +13,6 @@ import (
 
 	"github.com/42wim/matterircd/bridge"
 	"github.com/42wim/matterircd/config"
-	"github.com/desertbit/timer"
 	"github.com/sirupsen/logrus"
 	"github.com/sorcix/irc"
 )
@@ -815,7 +814,7 @@ func (u *User) Decode() {
 		u.cfg.Current().PasteBufferTimeout, 100)
 	logger.Tracef("using paste buffer timeout: %#v", bufferTimeout)
 	timeout := time.Duration(bufferTimeout) * time.Millisecond
-	t := timer.NewTimer(timeout)
+	t := time.NewTimer(timeout)
 	t.Stop()
 
 	var wg sync.WaitGroup

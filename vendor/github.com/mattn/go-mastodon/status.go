@@ -15,34 +15,62 @@ import (
 
 // Status is struct to hold status.
 type Status struct {
-	ID                 ID           `json:"id"`
-	URI                string       `json:"uri"`
-	URL                string       `json:"url"`
-	Account            Account      `json:"account"`
-	InReplyToID        interface{}  `json:"in_reply_to_id"`
-	InReplyToAccountID interface{}  `json:"in_reply_to_account_id"`
-	Reblog             *Status      `json:"reblog"`
-	Content            string       `json:"content"`
-	CreatedAt          time.Time    `json:"created_at"`
-	Emojis             []Emoji      `json:"emojis"`
-	RepliesCount       int64        `json:"replies_count"`
-	ReblogsCount       int64        `json:"reblogs_count"`
-	FavouritesCount    int64        `json:"favourites_count"`
-	Reblogged          interface{}  `json:"reblogged"`
-	Favourited         interface{}  `json:"favourited"`
-	Bookmarked         interface{}  `json:"bookmarked"`
-	Muted              interface{}  `json:"muted"`
-	Sensitive          bool         `json:"sensitive"`
-	SpoilerText        string       `json:"spoiler_text"`
-	Visibility         string       `json:"visibility"`
-	MediaAttachments   []Attachment `json:"media_attachments"`
-	Mentions           []Mention    `json:"mentions"`
-	Tags               []Tag        `json:"tags"`
-	Card               *Card        `json:"card"`
-	Poll               *Poll        `json:"poll"`
-	Application        Application  `json:"application"`
-	Language           string       `json:"language"`
-	Pinned             interface{}  `json:"pinned"`
+	ID                 ID              `json:"id"`
+	URI                string          `json:"uri"`
+	URL                string          `json:"url"`
+	Account            Account         `json:"account"`
+	InReplyToID        interface{}     `json:"in_reply_to_id"`
+	InReplyToAccountID interface{}     `json:"in_reply_to_account_id"`
+	Reblog             *Status         `json:"reblog"`
+	Content            string          `json:"content"`
+	CreatedAt          time.Time       `json:"created_at"`
+	EditedAt           time.Time       `json:"edited_at"`
+	Emojis             []Emoji         `json:"emojis"`
+	RepliesCount       int64           `json:"replies_count"`
+	ReblogsCount       int64           `json:"reblogs_count"`
+	FavouritesCount    int64           `json:"favourites_count"`
+	Reblogged          interface{}     `json:"reblogged"`
+	Favourited         interface{}     `json:"favourited"`
+	Bookmarked         interface{}     `json:"bookmarked"`
+	Muted              interface{}     `json:"muted"`
+	Sensitive          bool            `json:"sensitive"`
+	SpoilerText        string          `json:"spoiler_text"`
+	Visibility         string          `json:"visibility"`
+	MediaAttachments   []Attachment    `json:"media_attachments"`
+	Mentions           []Mention       `json:"mentions"`
+	Tags               []Tag           `json:"tags"`
+	Card               *Card           `json:"card"`
+	Poll               *Poll           `json:"poll"`
+	Application        Application     `json:"application"`
+	Language           string          `json:"language"`
+	Pinned             interface{}     `json:"pinned"`
+	ScheduledParams    ScheduledParams `json:"params"`
+	Filtered           []FilterResult  `json:"filtered"`
+}
+
+// StatusHistory is a struct to hold status history data.
+type StatusHistory struct {
+	Content          string       `json:"content"`
+	SpoilerText      string       `json:"spoiler_text"`
+	Account          Account      `json:"account"`
+	Sensitive        bool         `json:"sensitive"`
+	CreatedAt        time.Time    `json:"created_at"`
+	Emojis           []Emoji      `json:"emojis"`
+	MediaAttachments []Attachment `json:"media_attachments"`
+}
+
+// ScheduledStatus holds information returned when ScheduledAt is set on a status
+type ScheduledParams struct {
+	ApplicationID ID          `json:"application_id"`
+	Idempotency   string      `json:"idempotency"`
+	InReplyToID   interface{} `json:"in_reply_to_id"`
+	MediaIDs      []ID        `json:"media_ids"`
+	Poll          *Poll       `json:"poll"`
+	ScheduledAt   *time.Time  `json:"scheduled_at,omitempty"`
+	Sensitive     bool        `json:"sensitive"`
+	SpoilerText   string      `json:"spoiler_text"`
+	Text          string      `json:"text"`
+	Visibility    string      `json:"visibility"`
 }
 
 // Context holds information for a mastodon context.
@@ -67,6 +95,13 @@ type Card struct {
 	Height       int64  `json:"height"`
 }
 
+// Source holds source properties so a status can be edited.
+type Source struct {
+	ID          ID     `json:"id"`
+	Text        string `json:"text"`
+	SpoilerText string `json:"spoiler_text"`
+}
+
 // Conversation holds information for a mastodon conversation.
 type Conversation struct {
 	ID         ID         `json:"id"`
@@ -81,6 +116,12 @@ type Media struct {
 	Thumbnail   io.Reader
 	Description string
 	Focus       string
+}
+
+type TagData struct {
+	Any  []string
+	All  []string
+	None []string
 }
 
 func (m *Media) bodyAndContentType() (io.Reader, string, error) {
@@ -190,6 +231,26 @@ func (c *Client) GetStatusCard(ctx context.Context, id ID) (*Card, error) {
 	return &card, nil
 }
 
+// GetStatusSource returns source data specified by id.
+func (c *Client) GetStatusSource(ctx context.Context, id ID) (*Source, error) {
+	var source Source
+	err := c.doAPI(ctx, http.MethodGet, fmt.Sprintf("/api/v1/statuses/%s/source", id), nil, &source, nil)
+	if err != nil {
+		return nil, err
+	}
+	return &source, nil
+}
+
+// GetStatusHistory returns the status history specified by id.
+func (c *Client) GetStatusHistory(ctx context.Context, id ID) ([]*StatusHistory, error) {
+	var statuses []*StatusHistory
+	err := c.doAPI(ctx, http.MethodGet, fmt.Sprintf("/api/v1/statuses/%s/history", id), nil, &statuses, nil)
+	if err != nil {
+		return nil, err
+	}
+	return statuses, nil
+}
+
 // GetRebloggedBy returns the account list of the user who reblogged the toot of id.
 func (c *Client) GetRebloggedBy(ctx context.Context, id ID, pg *Pagination) ([]*Account, error) {
 	var accounts []*Account
@@ -280,6 +341,16 @@ func (c *Client) GetTimelineHome(ctx context.Context, pg *Pagination) ([]*Status
 	return statuses, nil
 }
 
+// GetTrendingStatuses return statuses from explore timeline.
+func (c *Client) GetTrendingStatuses(ctx context.Context, pg *Pagination) ([]*Status, error) {
+	var statuses []*Status
+	err := c.doAPI(ctx, http.MethodGet, "/api/v1/trends/statuses", nil, &statuses, pg)
+	if err != nil {
+		return nil, err
+	}
+	return statuses, nil
+}
+
 // GetTimelinePublic return statuses from public timeline.
 func (c *Client) GetTimelinePublic(ctx context.Context, isLocal bool, pg *Pagination) ([]*Status, error) {
 	params := url.Values{}
@@ -300,6 +371,32 @@ func (c *Client) GetTimelineHashtag(ctx context.Context, tag string, isLocal boo
 	params := url.Values{}
 	if isLocal {
 		params.Set("local", "t")
+	}
+
+	var statuses []*Status
+	err := c.doAPI(ctx, http.MethodGet, fmt.Sprintf("/api/v1/timelines/tag/%s", url.PathEscape(tag)), params, &statuses, pg)
+	if err != nil {
+		return nil, err
+	}
+	return statuses, nil
+}
+
+// GetTimelineHashtagMultiple return statuses from tagged timeline.
+func (c *Client) GetTimelineHashtagMultiple(ctx context.Context, tag string, isLocal bool, td *TagData, pg *Pagination) ([]*Status, error) {
+	params := url.Values{}
+	if isLocal {
+		params.Set("local", "t")
+	}
+	if td != nil {
+		for _, v := range td.Any {
+			params.Add("any[]", v)
+		}
+		for _, v := range td.All {
+			params.Add("all[]", v)
+		}
+		for _, v := range td.None {
+			params.Add("none[]", v)
+		}
 	}
 
 	var statuses []*Status
@@ -339,6 +436,15 @@ func (c *Client) GetTimelineMedia(ctx context.Context, isLocal bool, pg *Paginat
 
 // PostStatus post the toot.
 func (c *Client) PostStatus(ctx context.Context, toot *Toot) (*Status, error) {
+	return c.postStatus(ctx, toot, false, ID("none"))
+}
+
+// UpdateStatus updates the toot.
+func (c *Client) UpdateStatus(ctx context.Context, toot *Toot, id ID) (*Status, error) {
+	return c.postStatus(ctx, toot, true, id)
+}
+
+func (c *Client) postStatus(ctx context.Context, toot *Toot, update bool, updateID ID) (*Status, error) {
 	params := url.Values{}
 	params.Set("status", toot.Status)
 	if toot.InReplyToID != "" {
@@ -374,9 +480,17 @@ func (c *Client) PostStatus(ctx context.Context, toot *Toot) (*Status, error) {
 	if toot.SpoilerText != "" {
 		params.Set("spoiler_text", toot.SpoilerText)
 	}
+	if toot.ScheduledAt != nil {
+		params.Set("scheduled_at", toot.ScheduledAt.Format(time.RFC3339))
+	}
 
 	var status Status
-	err := c.doAPI(ctx, http.MethodPost, "/api/v1/statuses", params, &status, nil)
+	var err error
+	if !update {
+		err = c.doAPI(ctx, http.MethodPost, "/api/v1/statuses", params, &status, nil)
+	} else {
+		err = c.doAPI(ctx, http.MethodPut, fmt.Sprintf("/api/v1/statuses/%s", updateID), params, &status, nil)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -425,10 +539,16 @@ func (c *Client) UploadMediaFromReader(ctx context.Context, reader io.Reader) (*
 // UploadMediaFromMedia uploads a media attachment from a Media struct.
 func (c *Client) UploadMediaFromMedia(ctx context.Context, media *Media) (*Attachment, error) {
 	var attachment Attachment
-	if err := c.doAPI(ctx, http.MethodPost, "/api/v1/media", media, &attachment, nil); err != nil {
+	// "/api/v2/media" USING V2 TODO: IMPORTANT
+	if err := c.doAPI(ctx, http.MethodPost, "/api/v2/media", media, &attachment, nil); err != nil {
 		return nil, err
 	}
 	return &attachment, nil
+}
+
+// GetMediaStatus checks the status of a media attachment.
+func (c *Client) GetMediaStatus(ctx context.Context, attachment *Attachment) error {
+	return c.doAPI(ctx, http.MethodGet, "/api/v1/media/"+url.PathEscape(string(attachment.ID)), nil, nil, nil)
 }
 
 // GetTimelineDirect return statuses from direct timeline.
@@ -444,8 +564,10 @@ func (c *Client) GetTimelineDirect(ctx context.Context, pg *Pagination) ([]*Stat
 	var statuses = []*Status{}
 
 	for _, c := range conversations {
-		s := c.LastStatus
-		statuses = append(statuses, s)
+		// LastStatus is nullable, e.g. when the last status was deleted.
+		if c.LastStatus != nil {
+			statuses = append(statuses, c.LastStatus)
+		}
 	}
 
 	return statuses, nil
