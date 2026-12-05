@@ -464,7 +464,15 @@ func (s *Signal) GetChannelCount() int {
 }
 
 func (s *Signal) GetChannelName(_ context.Context, channelID string) string {
-	return s.channelNameByID(channelID)
+	if channelID == "" || strings.HasPrefix(channelID, "&") || strings.HasPrefix(channelID, "#") {
+		return channelID
+	}
+
+	if s.IsDMChannelName(channelID) {
+		return channelID
+	}
+
+	return "#" + s.channelNameByID(channelID)
 }
 
 func (s *Signal) GetChannelID(_ context.Context, name, _ string) string {
