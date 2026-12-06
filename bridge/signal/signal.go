@@ -718,6 +718,26 @@ func (s *Signal) GetChannel(_ context.Context, channelID string) (*bridge.Channe
 		}, nil
 	}
 
+	if u := s.sc.GetUser(channelID); u != nil && u.ACI != "" {
+		return &bridge.ChannelInfo{
+			Name:        u.ACI,
+			ID:          u.ACI,
+			DM:          true,
+			Private:     true,
+			DisplayName: s.nickByUserACI(u.ACI),
+		}, nil
+	}
+
+	if me := s.sc.Me(); me != nil && me.ACI != "" && channelID == me.ACI {
+		return &bridge.ChannelInfo{
+			Name:        me.ACI,
+			ID:          me.ACI,
+			DM:          true,
+			Private:     true,
+			DisplayName: s.nickByUserACI(me.ACI),
+		}, nil
+	}
+
 	return nil, fmt.Errorf("signal: channel %q not found", channelID)
 }
 
