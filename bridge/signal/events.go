@@ -38,6 +38,10 @@ func (s *Signal) dispatchClientMessage(msg *signalclient.Message) {
 		s.handlePostEdited(msg)
 	case signalclient.EventPostDeleted:
 		s.handlePostDeleted(msg)
+	case signalclient.EventReactionAdded:
+		s.handleReaction(msg, true)
+	case signalclient.EventReactionRemoved:
+		s.handleReaction(msg, false)
 	case signalclient.EventContactUpdate, signalclient.EventGroupUpdate:
 		s.rebuildNames()
 	case signalclient.EventConnected:
@@ -86,7 +90,73 @@ func (s *Signal) handlePostEdited(msg *signalclient.Message) {
 		return
 	}
 
+	if s.cfg.Signal().DisableShowOwnModified {
+		if me := s.sc.Me(); me != nil && post.SenderACI == me.ACI {
+			return
+		}
+	}
+
 	s.emitChatPost(post, "post_edited")
+}
+
+func (s *Signal) handleReaction(msg *signalclient.Message, added bool) {
+	post := msg.Post
+	if post == nil {
+		return
+	}
+
+	sender := s.GetUser(s.ctx, post.SenderACI)
+	if sender == nil {
+		return
+	}
+
+	if sender.Me && !s.cfg.Signal().ShowOwnReactions {
+		return
+	}
+
+	s.emitReactionEvent(post.ConvID, post.IsGroup, post.IsSelfNote, sender, post.TargetAuthorACI, post.TargetTimestamp, post.Emoji, added)
+}
+
+func (s *Signal) emitReactionEvent(convID string, isGroup, isSelfNote bool, sender *bridge.UserInfo, targetAuthorACI string, targetTS uint64, emoji string, added bool) {
+	targetID := encodeSignalID(convID, targetAuthorACI, targetTS)
+	channelType := "D"
+
+	if isGroup {
+		channelType = "G"
+	}
+
+	var receiver *bridge.UserInfo
+	if !isGroup {
+		receiver = s.GetMe()
+		if sender.Me && !isSelfNote {
+			receiver = s.GetUser(s.ctx, convID)
+		}
+	}
+
+	var parentUser *bridge.UserInfo
+	if targetAuthorACI != "" {
+		parentUser = s.GetUser(s.ctx, targetAuthorACI)
+	}
+
+	data := bridge.ReactionAddEvent{
+		Receiver:    receiver,
+		Sender:      sender,
+		ChannelID:   convID,
+		MessageID:   targetID,
+		Reaction:    emoji,
+		ChannelType: channelType,
+		ParentUser:  parentUser,
+		ParentID:    targetID,
+	}
+
+	if added {
+		s.sendEvent(&bridge.Event{Type: "reaction_add", Data: &data})
+
+		return
+	}
+
+	rm := bridge.ReactionRemoveEvent(data)
+	s.sendEvent(&bridge.Event{Type: "reaction_remove", Data: &rm})
 }
 
 func (s *Signal) handlePostDeleted(msg *signalclient.Message) {
@@ -95,17 +165,24 @@ func (s *Signal) handlePostDeleted(msg *signalclient.Message) {
 		return
 	}
 
+	if s.cfg.Signal().DisableShowOwnModified && s.sc != nil {
+		if me := s.sc.Me(); me != nil && post.SenderACI == me.ACI {
+			return
+		}
+	}
+
 	post.Text = "(message deleted)"
 	s.emitChatPost(post, "post_deleted")
 }
 
+//nolint:funlen
 func (s *Signal) emitChatPost(post *signalclient.ChatMessage, eventType string) {
 	sender := s.GetUser(s.ctx, post.SenderACI)
 	if sender == nil {
 		return
 	}
 
-	text := post.Text
+	text := s.formatIncomingBody(post)
 	if len(post.Attachments) > 0 {
 		attText := formatAttachmentMetadata(post.Attachments)
 		if text == "" {
@@ -119,7 +196,28 @@ func (s *Signal) emitChatPost(post *signalclient.ChatMessage, eventType string) 
 		return
 	}
 
-	msgID := strconv.FormatUint(post.Timestamp, 10)
+	ts := post.Timestamp
+	if (eventType == "post_edited" || eventType == "post_deleted") && post.TargetTimestamp != 0 {
+		ts = post.TargetTimestamp
+	}
+
+	msgID := encodeSignalID(post.ConvID, post.SenderACI, ts)
+	if msgID == "" {
+		msgID = strconv.FormatUint(ts, 10)
+	}
+
+	s.msgMetaCache.Add(msgID, msgMeta{
+		convID:    post.ConvID,
+		timestamp: ts,
+		authorACI: post.SenderACI,
+		isGroup:   post.IsGroup,
+	})
+
+	parentID := ""
+	if post.Quote != nil && post.Quote.Timestamp != 0 {
+		parentID = encodeSignalID(post.ConvID, post.Quote.AuthorACI, post.Quote.Timestamp)
+	}
+
 	createAt := int64(post.Timestamp) //nolint:gosec // Unix millisecond timestamps fit in int64.
 
 	if post.IsGroup {
@@ -131,6 +229,7 @@ func (s *Signal) emitChatPost(post *signalclient.ChatMessage, eventType string) 
 				Sender:      sender,
 				ChannelType: "G",
 				MessageID:   msgID,
+				ParentID:    parentID,
 				Event:       eventType,
 				CreateAt:    createAt,
 			},
@@ -152,6 +251,7 @@ func (s *Signal) emitChatPost(post *signalclient.ChatMessage, eventType string) 
 			Sender:    sender,
 			Receiver:  receiver,
 			MessageID: msgID,
+			ParentID:  parentID,
 			Event:     eventType,
 			CreateAt:  createAt,
 		},
