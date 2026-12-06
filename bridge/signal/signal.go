@@ -718,6 +718,26 @@ func (s *Signal) GetChannel(_ context.Context, channelID string) (*bridge.Channe
 		}, nil
 	}
 
+	if u := s.sc.GetUser(channelID); u != nil && u.ACI != "" {
+		return &bridge.ChannelInfo{
+			Name:        u.ACI,
+			ID:          u.ACI,
+			DM:          true,
+			Private:     true,
+			DisplayName: s.nickByUserACI(u.ACI),
+		}, nil
+	}
+
+	if me := s.sc.Me(); me != nil && me.ACI != "" && channelID == me.ACI {
+		return &bridge.ChannelInfo{
+			Name:        me.ACI,
+			ID:          me.ACI,
+			DM:          true,
+			Private:     true,
+			DisplayName: s.nickByUserACI(me.ACI),
+		}, nil
+	}
+
 	return nil, fmt.Errorf("signal: channel %q not found", channelID)
 }
 
@@ -743,11 +763,33 @@ func (s *Signal) GetChannelName(_ context.Context, channelID string) string {
 
 func (s *Signal) GetChannelID(_ context.Context, name, _ string) string {
 	clean := strings.TrimPrefix(name, "#")
+	if clean == "" {
+		return ""
+	}
+
 	if id := s.channelIDByName(clean); id != "" {
 		return id
 	}
 
-	return clean
+	if s.sc != nil {
+		if s.sc.GetGroup(clean) != nil {
+			return clean
+		}
+
+		if u := s.sc.GetUser(clean); u != nil && u.ACI != "" {
+			return u.ACI
+		}
+
+		if me := s.sc.Me(); me != nil && me.ACI != "" && clean == me.ACI {
+			return me.ACI
+		}
+	}
+
+	if aci := s.aciByIRCNick(clean); aci != "" {
+		return aci
+	}
+
+	return ""
 }
 
 func (s *Signal) GetChannelUsers(ctx context.Context, channelID string) ([]*bridge.UserInfo, error) {
