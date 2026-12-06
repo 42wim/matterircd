@@ -3835,17 +3835,7 @@ func (u *User) openBridge(protocol string, eventChan chan *bridge.Event, onWsErr
 			u.sendServerNotice(prompt.Message, serviceGoogleChat)
 		}
 
-		onGCWsDisconnect := func(err error) {
-			if errors.Is(err, googlechatclient.ErrAuthExpired) {
-				u.handleBridgeAuthExpired(err.Error())
-
-				return
-			}
-
-			onWsError(err)
-		}
-
-		br, _, err := googlechat.New(u.ctx, u.cfg, u.Credentials, eventChan, u.addUsersToChannels, onGCWsDisconnect, onAuthPrompt)
+		br, _, err := googlechat.New(u.ctx, u.cfg, u.Credentials, eventChan, u.addUsersToChannels, onWsError, onAuthPrompt)
 
 		return br, err
 	case serviceRocketChat:
@@ -3938,16 +3928,7 @@ func (u *User) loginTo(protocol string) error {
 	eventChan := u.eventChan
 	u.eventLoopMutex.Unlock()
 
-	onWsError := func(err error) {
-		if err != nil {
-			u.handleBridgeDisconnect(err.Error())
-			return
-		}
-
-		u.handleBridgeDisconnect("")
-	}
-
-	br, err := u.openBridge(protocol, eventChan, onWsError)
+	br, err := u.openBridge(protocol, eventChan, u.handleBridgeWsError)
 	if err != nil {
 		u.eventLoopMutex.Lock()
 		u.br = nil
@@ -5178,6 +5159,21 @@ func (u *User) getDB(protocol ...string) *bolt.DB {
 	}
 
 	return u.lastViewedDBs[serviceMattermost]
+}
+
+func (u *User) handleBridgeWsError(err error) {
+	if errors.Is(err, bridge.ErrAuthExpired) {
+		u.handleBridgeAuthExpired(err.Error())
+
+		return
+	}
+
+	if err != nil {
+		u.handleBridgeDisconnect(err.Error())
+		return
+	}
+
+	u.handleBridgeDisconnect("")
 }
 
 func (u *User) handleBridgeDisconnect(reason string) {

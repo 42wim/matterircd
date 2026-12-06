@@ -2,10 +2,45 @@ package bridge
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"github.com/42wim/matterircd/config"
 )
+
+// ErrAuthExpired indicates that a bridge's authentication session has expired
+// or been revoked and cannot be recovered without re-authenticating.
+var ErrAuthExpired = errors.New("authentication expired")
+
+type authExpiredError struct {
+	err error
+}
+
+func (e authExpiredError) Error() string {
+	if e.err != nil {
+		return e.err.Error()
+	}
+
+	return ErrAuthExpired.Error()
+}
+
+func (e authExpiredError) Unwrap() []error {
+	if e.err == nil {
+		return []error{ErrAuthExpired}
+	}
+
+	return []error{ErrAuthExpired, e.err}
+}
+
+// WrapAuthExpired tags err with ErrAuthExpired while preserving its message
+// and unwrap chain.
+func WrapAuthExpired(err error) error {
+	if errors.Is(err, ErrAuthExpired) {
+		return err
+	}
+
+	return authExpiredError{err: err}
+}
 
 type Bridger interface { //nolint:interfacebloat
 	Invite(ctx context.Context, channelID, username string) error

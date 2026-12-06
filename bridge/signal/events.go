@@ -3,6 +3,7 @@
 package signal
 
 import (
+	"errors"
 	"fmt"
 	"slices"
 	"strconv"
@@ -51,12 +52,25 @@ func (s *Signal) dispatchClientMessage(msg *signalclient.Message) {
 	case signalclient.EventGroupUpdate:
 		s.handleGroupUpdate(msg)
 	case signalclient.EventConnected:
-		s.connected.Store(true)
-		go s.sc.RefreshGroups(s.ctx)
+		if !s.authExpired.Load() {
+			s.connected.Store(true)
+			go s.sc.RefreshGroups(s.ctx)
+		}
 	case signalclient.EventDisconnected:
 		logger.Debugf("Signal disconnected: %v", msg.Err)
 	case signalclient.EventLoggedOut:
+		s.authExpired.Store(true)
 		s.connected.Store(false)
+
+		if s.onWsDisconnect != nil {
+			err := msg.Err
+			if err == nil {
+				err = errors.New("signal: session logged out")
+			}
+
+			s.onWsDisconnect(bridge.WrapAuthExpired(err))
+		}
+
 		s.sendEvent(&bridge.Event{
 			Type: "banner_change",
 			Data: &bridge.BannerChangeEvent{Text: "Signal session logged out; re-link with /msg signal link"},

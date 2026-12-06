@@ -40,7 +40,9 @@ type Signal struct {
 	sc          *signalclient.Client
 	credentials bridge.Credentials
 	eventChan   chan *bridge.Event
-	connected   atomic.Bool
+	connected      atomic.Bool
+	authExpired    atomic.Bool
+	onWsDisconnect func(error)
 
 	done       chan struct{}
 	logoutOnce sync.Once
@@ -144,6 +146,7 @@ func New(
 	s := &Signal{
 		credentials:    cred,
 		eventChan:      eventChan,
+		onWsDisconnect: onWsDisconnect,
 		cfg:            cfg,
 		done:           make(chan struct{}),
 		ctx:            bridgeCtx,
@@ -246,7 +249,7 @@ func (s *Signal) Protocol() string {
 }
 
 func (s *Signal) Connected() bool {
-	return s.connected.Load() && s.sc != nil && s.sc.Connected()
+	return s.connected.Load() && !s.authExpired.Load() && s.sc != nil && s.sc.Connected()
 }
 
 func (s *Signal) Logout(ctx context.Context) error {

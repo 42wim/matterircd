@@ -194,6 +194,8 @@ func (g *GoogleChat) buildClient(
 		if errors.Is(err, googlechatclient.ErrAuthExpired) {
 			g.authExpired.Store(true)
 			g.connected.Store(false)
+
+			err = bridge.WrapAuthExpired(err)
 		}
 
 		if onWsDisconnect != nil {
