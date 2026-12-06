@@ -247,8 +247,10 @@ func applyClientLogLevels(sc *signalclient.Client, rc *config.RuntimeConfig) {
 
 	if rc.Profiling {
 		if rc.Trace {
+			logger.Infof("enabling signalclient API logging: level: trace")
 			sc.SetLogAPICalls("trace")
 		} else if rc.Debug {
+			logger.Infof("enabling signalclient API logging: level: warn")
 			sc.SetLogAPICalls("warn")
 		}
 	}
