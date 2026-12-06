@@ -12,7 +12,11 @@ import (
 	"github.com/matterbridge/signalclient"
 )
 
-const mentionPlaceholder = '\uFFFC'
+const (
+	mentionPlaceholder = '\uFFFC'
+	styleItalic        = "ITALIC"
+	styleMonospace     = "MONOSPACE"
+)
 
 type utf16Mention struct {
 	start int
@@ -191,11 +195,11 @@ func styleMarkdownDelim(style string) string {
 	switch style {
 	case "BOLD":
 		return "**"
-	case "ITALIC":
+	case styleItalic:
 		return "*"
 	case "STRIKETHROUGH":
 		return "~~"
-	case "MONOSPACE":
+	case styleMonospace:
 		return "`"
 	case "SPOILER":
 		return "||"
@@ -234,17 +238,29 @@ var outboundMDDelims = []mdDelim{
 	{token: "**", style: "BOLD"},
 	{token: "~~", style: "STRIKETHROUGH"},
 	{token: "||", style: "SPOILER"},
-	{token: "`", style: "MONOSPACE"},
-	{token: "*", style: "ITALIC"},
+	{token: "`", style: styleMonospace},
+	{token: "*", style: styleItalic},
+	{token: "_", style: styleItalic},
 }
 
-// parseOutboundMarkdown converts inline Markdown (**bold**, *italic*,
-// ~~strike~~, ||spoiler||, `code`) into plain text plus UTF-16 TextStyle ranges.
+// parseOutboundMarkdown converts inline Markdown (**bold**, *italic*, _italic_,
+// ~~strike~~, ||spoiler||, `code`) into plain text plus UTF-16 TextStyle ranges,
+// supporting nested non-code spans and backslash escapes.
 func parseOutboundMarkdown(text string) (string, []signalclient.TextStyle) {
-	if !strings.ContainsAny(text, "*~|`") {
+	if !strings.ContainsAny(text, "*_~|`\\") {
 		return text, nil
 	}
 
+	out, styles := parseMarkdownSpan(text)
+	if len(styles) == 0 && out == text {
+		return text, nil
+	}
+
+	return out, styles
+}
+
+//nolint:funlen
+func parseMarkdownSpan(text string) (string, []signalclient.TextStyle) {
 	var (
 		out      strings.Builder
 		styles   []signalclient.TextStyle
@@ -252,11 +268,31 @@ func parseOutboundMarkdown(text string) (string, []signalclient.TextStyle) {
 	)
 
 	for i := 0; i < len(text); {
+		if text[i] == '\\' && i+1 < len(text) && isEscapableMDChar(text[i+1]) {
+			r, size := decodeUTF8Rune(text[i+1:])
+			out.WriteRune(r)
+			utf16Pos += runeUTF16Len(r)
+			i += 1 + size
+
+			continue
+		}
+
 		if d, endIdx, ok := matchMDDelim(text, i); ok {
 			inner := text[i+len(d.token) : endIdx]
 			startPos := utf16Pos
 
-			for _, r := range inner {
+			var (
+				rendered string
+				nested   []signalclient.TextStyle
+			)
+
+			if d.style == styleMonospace {
+				rendered = inner
+			} else {
+				rendered, nested = parseMarkdownSpan(inner)
+			}
+
+			for _, r := range rendered {
 				out.WriteRune(r)
 				utf16Pos += runeUTF16Len(r)
 			}
@@ -267,6 +303,11 @@ func parseOutboundMarkdown(text string) (string, []signalclient.TextStyle) {
 					Start:  startPos,
 					Length: utf16Pos - startPos,
 				})
+
+				for _, st := range nested {
+					st.Start += startPos
+					styles = append(styles, st)
+				}
 			}
 
 			i = endIdx + len(d.token)
@@ -278,10 +319,6 @@ func parseOutboundMarkdown(text string) (string, []signalclient.TextStyle) {
 		out.WriteRune(r)
 		utf16Pos += runeUTF16Len(r)
 		i += size
-	}
-
-	if len(styles) == 0 {
-		return text, nil
 	}
 
 	return out.String(), styles
@@ -300,18 +337,12 @@ func matchMDDelim(text string, i int) (mdDelim, int, bool) {
 			continue
 		}
 
-		// Avoid matching single '*' when it's actually '**' or surrounded by spaces (e.g. "2 * 3 * 4").
-		if d.token == "*" && (text[afterOpen] == '*' || text[afterOpen] == ' ') {
+		if !validOpeningDelim(text, i, afterOpen, d.token) {
 			continue
 		}
 
-		relClose := strings.Index(text[afterOpen:], d.token)
-		if relClose <= 0 {
-			continue
-		}
-
-		closeIdx := afterOpen + relClose
-		if d.token == "*" && text[closeIdx-1] == ' ' {
+		closeIdx := findClosingDelim(text, afterOpen, d.token)
+		if closeIdx <= afterOpen {
 			continue
 		}
 
@@ -319,6 +350,65 @@ func matchMDDelim(text string, i int) (mdDelim, int, bool) {
 	}
 
 	return mdDelim{}, 0, false
+}
+
+func validOpeningDelim(text string, openIdx, afterOpen int, token string) bool {
+	if token == "*" && (text[afterOpen] == '*' || text[afterOpen] == ' ') {
+		return false
+	}
+
+	if token == "_" {
+		if text[afterOpen] == '_' || text[afterOpen] == ' ' {
+			return false
+		}
+
+		if openIdx > 0 && isWordByte(text[openIdx-1]) {
+			return false
+		}
+	}
+
+	return true
+}
+
+func findClosingDelim(text string, start int, token string) int {
+	for j := start; j < len(text); {
+		if token != "`" && text[j] == '\\' && j+1 < len(text) {
+			j += 2
+
+			continue
+		}
+
+		if strings.HasPrefix(text[j:], token) {
+			if token == "*" && (text[j-1] == ' ' || (j+1 < len(text) && text[j+1] == '*')) {
+				j++
+
+				continue
+			}
+
+			if token == "_" {
+				afterClose := j + len(token)
+				if text[j-1] == ' ' || (afterClose < len(text) && isWordByte(text[afterClose])) {
+					j++
+
+					continue
+				}
+			}
+
+			return j
+		}
+
+		j++
+	}
+
+	return -1
+}
+
+func isEscapableMDChar(b byte) bool {
+	return b == '*' || b == '_' || b == '~' || b == '|' || b == '`' || b == '\\'
+}
+
+func isWordByte(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
 }
 
 func runeUTF16Len(r rune) uint32 {
@@ -406,18 +496,31 @@ func adjustStylesForReplacement(styles []signalclient.TextStyle, start, origLen,
 
 	diff := int64(newLen) - int64(origLen)
 	origEnd := start + origLen
+	newEnd := start + newLen
 
 	for i := range styles {
-		sStart := styles[i].Start
-		sEnd := sStart + styles[i].Length
+		sStart := mapReplacementBoundary(styles[i].Start, start, origEnd, newEnd, diff)
+		sEnd := mapReplacementBoundary(styles[i].Start+styles[i].Length, start, origEnd, newEnd, diff)
+		styles[i].Start = sStart
 
-		if sStart >= origEnd {
-			styles[i].Start = uint32(int64(sStart) + diff) //nolint:gosec // Bounded by text length.
-		} else if sEnd > start {
-			newEnd := max(int64(sEnd)+diff, int64(sStart))
-			styles[i].Length = uint32(newEnd - int64(sStart)) //nolint:gosec // Bounded by text length.
+		if sEnd > sStart {
+			styles[i].Length = sEnd - sStart
+		} else {
+			styles[i].Length = 0
 		}
 	}
+}
+
+func mapReplacementBoundary(pos, start, origEnd, newEnd uint32, diff int64) uint32 {
+	if pos <= start {
+		return pos
+	}
+
+	if pos >= origEnd {
+		return uint32(int64(pos) + diff) //nolint:gosec // Bounded by text length.
+	}
+
+	return newEnd
 }
 
 func (s *Signal) matchMentionAt(runes []rune, i int, memberSet map[string]struct{}) (string, int, bool) {
