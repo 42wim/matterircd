@@ -24,6 +24,7 @@ const (
 	protocolName         = "signal"
 	defaultPostSizeLimit = 2000
 	defaultStateSaveFile = "matterircd-signal.db"
+	msgMetaCacheSize     = 4096
 )
 
 // ErrNotCompiled is exported for build parity with signal_stub.go.
@@ -46,6 +47,7 @@ type Signal struct {
 	unregisterReloadHook func()
 
 	msgLastSentCache *lru.Cache[string, string]
+	msgMetaCache     *lru.Cache[string, msgMeta]
 
 	namesMu   sync.RWMutex
 	chanByID  map[string]string
@@ -147,6 +149,7 @@ func New(
 	}
 
 	s.msgLastSentCache, _ = lru.New[string, string](128)
+	s.msgMetaCache, _ = lru.New[string, msgMeta](msgMetaCacheSize)
 
 	account := strings.TrimSpace(cred.Login)
 	if account == "" {
@@ -294,43 +297,179 @@ func (s *Signal) UpdateChannels(ctx context.Context) error {
 }
 
 func (s *Signal) MsgUser(ctx context.Context, userID, text string) (string, error) {
-	if s.sc == nil {
-		return "", errors.New("signal: not connected")
-	}
-
-	ts, err := s.sc.SendDirectMessage(ctx, userID, text)
-	if err != nil {
-		return "", err
-	}
-
-	id := strconv.FormatUint(ts, 10)
-	s.msgLastSentCache.Add(id, text)
-
-	return id, nil
+	return s.sendDM(ctx, userID, "", text)
 }
 
-func (s *Signal) MsgUserThread(ctx context.Context, userID, _ string, text string) (string, error) {
-	return s.MsgUser(ctx, userID, text)
+func (s *Signal) MsgUserThread(ctx context.Context, userID, parentID, text string) (string, error) {
+	return s.sendDM(ctx, userID, parentID, text)
+}
+
+func (s *Signal) MsgUserQuote(ctx context.Context, userID, _, quotedPostID string, _ bool, text string) (string, string, error) {
+	msgID, err := s.sendDM(ctx, userID, quotedPostID, text)
+
+	return msgID, quotedPostID, err
 }
 
 func (s *Signal) MsgChannel(ctx context.Context, channelID, text string) (string, error) {
+	return s.sendGroup(ctx, channelID, "", text)
+}
+
+func (s *Signal) MsgChannelThread(ctx context.Context, channelID, parentID, text string) (string, error) {
+	return s.sendGroup(ctx, channelID, parentID, text)
+}
+
+func (s *Signal) MsgChannelQuote(ctx context.Context, channelID, _, quotedPostID string, _ bool, text string) (string, string, error) {
+	msgID, err := s.sendGroup(ctx, channelID, quotedPostID, text)
+
+	return msgID, quotedPostID, err
+}
+
+func (s *Signal) sendDM(ctx context.Context, userID, quotePostID, text string) (string, error) {
 	if s.sc == nil {
 		return "", errors.New("signal: not connected")
 	}
 
-	ts, err := s.sc.SendGroupMessage(ctx, channelID, text)
+	opts := signalclient.SendOptions{
+		Quote: s.buildQuote(userID, quotePostID),
+	}
+
+	ts, err := s.sc.SendDirectMessageWithOptions(ctx, userID, text, opts)
 	if err != nil {
 		return "", err
 	}
 
-	id := strconv.FormatUint(ts, 10)
-	s.msgLastSentCache.Add(id, text)
-
-	return id, nil
+	return s.recordSentMessage(userID, false, ts, text), nil
 }
 
-func (s *Signal) MsgChannelThread(ctx context.Context, channelID, _ string, text string) (string, error) {
-	return s.MsgChannel(ctx, channelID, text)
+func (s *Signal) sendGroup(ctx context.Context, channelID, quotePostID, text string) (string, error) {
+	if s.sc == nil {
+		return "", errors.New("signal: not connected")
+	}
+
+	body, mentions := s.buildOutboundMentions(text, channelID)
+	opts := signalclient.SendOptions{
+		Quote:    s.buildQuote(channelID, quotePostID),
+		Mentions: mentions,
+	}
+
+	ts, err := s.sc.SendGroupMessageWithOptions(ctx, channelID, body, opts)
+	if err != nil {
+		return "", err
+	}
+
+	return s.recordSentMessage(channelID, true, ts, text), nil
+}
+
+func (s *Signal) recordSentMessage(convID string, isGroup bool, ts uint64, text string) string {
+	id := encodeSignalID(convID, ts)
+	if id == "" {
+		id = strconv.FormatUint(ts, 10)
+	}
+
+	me := s.GetMe()
+	authorACI := ""
+
+	if me != nil {
+		authorACI = me.User
+	}
+
+	s.msgMetaCache.Add(id, msgMeta{
+		convID:    convID,
+		timestamp: ts,
+		authorACI: authorACI,
+		isGroup:   isGroup,
+	})
+	s.msgLastSentCache.Add(id, text)
+
+	return id
+}
+
+func (s *Signal) buildQuote(convID, rawPostID string) *signalclient.Quote {
+	if rawPostID == "" {
+		return nil
+	}
+
+	meta, ok := s.resolvePostMeta(convID, rawPostID)
+	if !ok || meta.timestamp == 0 {
+		return nil
+	}
+
+	q := &signalclient.Quote{
+		Timestamp: meta.timestamp,
+		AuthorACI: meta.authorACI,
+	}
+
+	if cached := s.sc.GetCachedMessage(meta.convID, meta.timestamp); cached != nil {
+		q.Text = cached.Text
+		if q.AuthorACI == "" {
+			q.AuthorACI = cached.SenderACI
+		}
+	}
+
+	return q
+}
+
+func (s *Signal) resolvePostMeta(convID, rawPostID string) (msgMeta, bool) {
+	clean := strings.TrimPrefix(strings.TrimSpace(rawPostID), "@@")
+	if clean == "" {
+		return msgMeta{}, false
+	}
+
+	if meta, ok := s.msgMetaCache.Get(clean); ok {
+		return meta, true
+	}
+
+	ts, fp, ok := decodeSignalID(clean)
+	if !ok {
+		return msgMeta{}, false
+	}
+
+	resolvedConv := convID
+	isGroup := false
+
+	if resolvedConv == "" || convFingerprint(resolvedConv) != fp {
+		resolvedConv, isGroup = s.findConvByFingerprint(fp)
+	} else if s.sc != nil && s.sc.GetGroup(resolvedConv) != nil {
+		isGroup = true
+	}
+
+	if resolvedConv == "" {
+		return msgMeta{}, false
+	}
+
+	meta := msgMeta{
+		convID:    resolvedConv,
+		timestamp: ts,
+		isGroup:   isGroup,
+	}
+
+	if s.sc != nil {
+		if cached := s.sc.GetCachedMessage(resolvedConv, ts); cached != nil {
+			meta.authorACI = cached.SenderACI
+		}
+	}
+
+	return meta, true
+}
+
+func (s *Signal) findConvByFingerprint(fp [4]byte) (string, bool) {
+	if s.sc == nil {
+		return "", false
+	}
+
+	for _, g := range s.sc.GetGroups() {
+		if convFingerprint(g.ID) == fp {
+			return g.ID, true
+		}
+	}
+
+	for _, u := range s.sc.GetUsers() {
+		if convFingerprint(u.ACI) == fp {
+			return u.ACI, false
+		}
+	}
+
+	return "", false
 }
 
 func (s *Signal) GetMe() *bridge.UserInfo {
@@ -610,16 +749,87 @@ func (s *Signal) CreateChannel(_ context.Context, _, _ string) (*bridge.ChannelI
 	return nil, errors.New("signal: creating groups is not implemented yet")
 }
 
-func (s *Signal) AddReaction(_ context.Context, _, _ string) error {
-	return errors.New("signal: reactions are not implemented yet")
+func (s *Signal) AddReaction(ctx context.Context, msgID, emoji string) error {
+	return s.sendReaction(ctx, msgID, emoji, false)
 }
 
-func (s *Signal) RemoveReaction(_ context.Context, _, _ string) error {
-	return errors.New("signal: reactions are not implemented yet")
+func (s *Signal) RemoveReaction(ctx context.Context, msgID, emoji string) error {
+	return s.sendReaction(ctx, msgID, emoji, true)
 }
 
-func (s *Signal) ModifyPost(_ context.Context, _, _ string) error {
-	return errors.New("signal: editing/deleting messages is not implemented yet")
+func (s *Signal) sendReaction(ctx context.Context, msgID, emoji string, remove bool) error {
+	if s.sc == nil {
+		return errors.New("signal: not connected")
+	}
+
+	meta, ok := s.resolvePostMeta("", msgID)
+	if !ok {
+		return fmt.Errorf("signal: unknown message ID %q", msgID)
+	}
+
+	if meta.authorACI == "" {
+		return fmt.Errorf("signal: unknown target author for message %q", msgID)
+	}
+
+	return s.sc.SendReaction(ctx, meta.convID, meta.isGroup, meta.authorACI, meta.timestamp, s.resolveReactionEmoji(emoji), remove)
+}
+
+func (s *Signal) ModifyPost(ctx context.Context, msgID, text string) error {
+	if s.sc == nil {
+		return errors.New("signal: not connected")
+	}
+
+	meta, ok := s.resolvePostMeta("", msgID)
+	if !ok {
+		return fmt.Errorf("signal: unknown message ID %q", msgID)
+	}
+
+	if strings.TrimSpace(text) == "" {
+		return s.sc.DeleteMessage(ctx, meta.convID, meta.isGroup, meta.timestamp)
+	}
+
+	var (
+		body     = text
+		mentions []signalclient.Mention
+	)
+
+	if meta.isGroup {
+		body, mentions = s.buildOutboundMentions(text, meta.convID)
+	}
+
+	_, err := s.sc.EditMessage(ctx, meta.convID, meta.isGroup, meta.timestamp, body, mentions)
+
+	return err
+}
+
+func (s *Signal) GetPost(ctx context.Context, channelID, postID string) (*bridge.QuotedPost, error) {
+	meta, ok := s.resolvePostMeta(channelID, postID)
+	if !ok {
+		return nil, fmt.Errorf("signal: message %q not found", postID)
+	}
+
+	qp := &bridge.QuotedPost{
+		ID: encodeSignalID(meta.convID, meta.timestamp),
+	}
+
+	if s.sc != nil {
+		if cached := s.sc.GetCachedMessage(meta.convID, meta.timestamp); cached != nil {
+			qp.Text = s.formatIncomingBody(cached)
+			if cached.SenderACI != "" {
+				qp.Author = s.GetUser(ctx, cached.SenderACI)
+			}
+		}
+	}
+
+	if qp.Author == nil && meta.authorACI != "" {
+		qp.Author = s.GetUser(ctx, meta.authorACI)
+	}
+
+	return qp, nil
+}
+
+func (s *Signal) ResolvePostID(_, rawID string) string {
+	return s.NormalizePostID(rawID)
 }
 
 func (s *Signal) HasCustomStatus(_ string) bool                          { return false }
@@ -684,8 +894,15 @@ func (s *Signal) GetPosts(_ context.Context, _ string, _ int) []*bridge.Event {
 	return []*bridge.Event{}
 }
 
-func (s *Signal) GetPostChannelID(_ context.Context, _ string) string { return "" }
-func (s *Signal) GetPostSizeLimit() int                               { return defaultPostSizeLimit }
+func (s *Signal) GetPostChannelID(_ context.Context, postID string) string {
+	meta, ok := s.resolvePostMeta("", postID)
+	if !ok {
+		return ""
+	}
+
+	return meta.convID
+}
+func (s *Signal) GetPostSizeLimit() int { return defaultPostSizeLimit }
 
 func (s *Signal) GetPostThread(_ context.Context, _ string) []*bridge.Event { return []*bridge.Event{} }
 
@@ -717,7 +934,12 @@ func (s *Signal) GetLastSentMsgs() []string {
 }
 
 func (s *Signal) NormalizePostID(msgID string) string {
-	return strings.TrimSpace(msgID)
+	clean := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(msgID), "@@"))
+	if _, _, ok := decodeSignalID(clean); ok {
+		return clean
+	}
+
+	return ""
 }
 
 func (s *Signal) SendTyping(_ context.Context, _ string) {}

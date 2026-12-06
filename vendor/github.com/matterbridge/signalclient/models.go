@@ -87,11 +87,24 @@ type Mention struct {
 	Length    uint32
 }
 
+// TextStyle describes a Signal rich-text body range using UTF-16 code unit offsets.
+type TextStyle struct {
+	Style  string // "BOLD", "ITALIC", "SPOILER", "STRIKETHROUGH", "MONOSPACE"
+	Start  uint32
+	Length uint32
+}
+
 // Quote describes a native Signal quoted reply.
 type Quote struct {
 	Timestamp uint64
 	AuthorACI string
 	Text      string
+}
+
+// SendOptions configures optional quote and mention metadata on outbound messages.
+type SendOptions struct {
+	Quote    *Quote
+	Mentions []Mention
 }
 
 // ChatMessage represents a normalized Signal DM or group message.
@@ -107,6 +120,7 @@ type ChatMessage struct {
 	Emoji            string // Set for reactions
 	Attachments      []Attachment
 	Mentions         []Mention
+	TextStyles       []TextStyle
 	Quote            *Quote
 	ExpiresInSeconds uint32
 }

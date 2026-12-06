@@ -73,6 +73,12 @@ func (c *Client) handleChatEvent(e *events.ChatEvent) {
 
 		post := dataMessageToChatMessage(content.GetDataMessage(), convID, senderACI, isGroup, isSelfNote)
 		post.TargetTimestamp = content.GetTargetSentTimestamp()
+
+		if cached := c.GetCachedMessage(convID, post.TargetTimestamp); cached != nil {
+			cached.Text = post.Text
+			c.CacheMessage(cached)
+		}
+
 		c.emit(&Message{Type: EventPostEdited, Post: post, ConvID: convID, IsGroup: isGroup})
 	}
 }
@@ -102,10 +108,11 @@ func (c *Client) handleDataMessage(dm *signalpb.DataMessage, convID, senderACI s
 			evType = EventReactionRemoved
 		}
 
+		targetAuthor := resolveACI(react.GetTargetAuthorAci(), react.GetTargetAuthorAciBinary())
 		post := &ChatMessage{
 			Timestamp:       dm.GetTimestamp(),
 			TargetTimestamp: react.GetTargetSentTimestamp(),
-			TargetAuthorACI: react.GetTargetAuthorAci(),
+			TargetAuthorACI: targetAuthor,
 			ConvID:          convID,
 			IsGroup:         isGroup,
 			IsSelfNote:      isSelfNote,
@@ -122,9 +129,11 @@ func (c *Client) handleDataMessage(dm *signalpb.DataMessage, convID, senderACI s
 		return
 	}
 
+	c.CacheMessage(post)
 	c.emit(&Message{Type: EventPosted, Post: post, ConvID: convID, IsGroup: isGroup})
 }
 
+//nolint:funlen
 func dataMessageToChatMessage(dm *signalpb.DataMessage, convID, senderACI string, isGroup, isSelfNote bool) *ChatMessage {
 	post := &ChatMessage{
 		Timestamp:        dm.GetTimestamp(),
@@ -148,13 +157,76 @@ func dataMessageToChatMessage(dm *signalpb.DataMessage, convID, senderACI string
 		})
 	}
 
+	for _, br := range dm.GetBodyRanges() {
+		if br == nil || br.GetLength() == 0 {
+			continue
+		}
+
+		switch v := br.GetAssociatedValue().(type) {
+		case *signalpb.BodyRange_MentionAci:
+			post.Mentions = append(post.Mentions, Mention{
+				AuthorACI: v.MentionAci,
+				Start:     br.GetStart(),
+				Length:    br.GetLength(),
+			})
+		case *signalpb.BodyRange_MentionAciBinary:
+			if aci := resolveACI("", v.MentionAciBinary); aci != "" {
+				post.Mentions = append(post.Mentions, Mention{
+					AuthorACI: aci,
+					Start:     br.GetStart(),
+					Length:    br.GetLength(),
+				})
+			}
+		case *signalpb.BodyRange_Style_:
+			if style := bodyRangeStyleName(v.Style); style != "" {
+				post.TextStyles = append(post.TextStyles, TextStyle{
+					Style:  style,
+					Start:  br.GetStart(),
+					Length: br.GetLength(),
+				})
+			}
+		}
+	}
+
 	if q := dm.GetQuote(); q != nil {
 		post.Quote = &Quote{
 			Timestamp: q.GetId(),
-			AuthorACI: q.GetAuthorAci(),
+			AuthorACI: resolveACI(q.GetAuthorAci(), q.GetAuthorAciBinary()),
 			Text:      q.GetText(),
 		}
 	}
 
 	return post
+}
+
+func resolveACI(aciStr string, aciBin []byte) string {
+	if aciStr != "" {
+		return aciStr
+	}
+
+	if len(aciBin) == 16 {
+		parsed, err := uuid.FromBytes(aciBin)
+		if err == nil {
+			return parsed.String()
+		}
+	}
+
+	return ""
+}
+
+func bodyRangeStyleName(s signalpb.BodyRange_Style) string {
+	switch s {
+	case signalpb.BodyRange_BOLD:
+		return "BOLD"
+	case signalpb.BodyRange_ITALIC:
+		return "ITALIC"
+	case signalpb.BodyRange_SPOILER:
+		return "SPOILER"
+	case signalpb.BodyRange_STRIKETHROUGH:
+		return "STRIKETHROUGH"
+	case signalpb.BodyRange_MONOSPACE:
+		return "MONOSPACE"
+	default:
+		return ""
+	}
 }
