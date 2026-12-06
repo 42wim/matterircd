@@ -39,6 +39,12 @@ import (
 	"github.com/sorcix/irc"
 )
 
+const (
+	connStateConnected int32 = iota
+	connStateDisconnected
+	connStateAuthExpired
+)
+
 const systemUser = "system"
 
 // maxInviteTextLen keeps an invitation notice well below the IRC line limit.
@@ -71,7 +77,7 @@ type UserBridge struct {
 	lastActivity atomic.Int64
 	antiIdleWake chan struct{}
 	quitting     atomic.Bool
-	disconnected atomic.Bool
+	connState    atomic.Int32
 
 	eventLoopMutex   sync.Mutex
 	eventLoopStarted bool
@@ -3910,7 +3916,7 @@ func (u *User) loginTo(protocol string) error {
 		}
 	}
 
-	u.disconnected.Store(false)
+	u.connState.Store(connStateConnected)
 	u.loginReady.Store(false)
 	u.initialSyncDone.Store(false)
 	u.channelsBackfilled.Store(false)
@@ -5177,7 +5183,7 @@ func (u *User) handleBridgeWsError(err error) {
 }
 
 func (u *User) handleBridgeDisconnect(reason string) {
-	if !u.disconnected.CompareAndSwap(false, true) {
+	if !u.connState.CompareAndSwap(connStateConnected, connStateDisconnected) {
 		return
 	}
 
@@ -5192,7 +5198,9 @@ func (u *User) handleBridgeDisconnect(reason string) {
 }
 
 func (u *User) handleBridgeAuthExpired(reason string) {
-	u.disconnected.Store(true)
+	if u.connState.Swap(connStateAuthExpired) == connStateAuthExpired {
+		return
+	}
 
 	protoName := u.protocolServerName()
 
@@ -5205,7 +5213,7 @@ func (u *User) handleBridgeAuthExpired(reason string) {
 }
 
 func (u *User) handleBridgeReconnect() {
-	if !u.disconnected.CompareAndSwap(true, false) {
+	if !u.connState.CompareAndSwap(connStateDisconnected, connStateConnected) {
 		return
 	}
 

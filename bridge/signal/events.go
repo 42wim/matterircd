@@ -58,8 +58,7 @@ func (s *Signal) dispatchClientMessage(msg *signalclient.Message) {
 	case signalclient.EventDisconnected:
 		logger.Debugf("Signal disconnected: %v", msg.Err)
 	case signalclient.EventLoggedOut:
-		s.authExpired.Store(true)
-		s.connected.Store(false)
+		s.handleAuthExpired(msg.Err)
 
 		s.sendEvent(&bridge.Event{
 			Type: "banner_change",
