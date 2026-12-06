@@ -329,8 +329,15 @@ func (s *Signal) sendDM(ctx context.Context, userID, quotePostID, text string) (
 		return "", errors.New("signal: not connected")
 	}
 
-	opts := signalclient.SendOptions{
-		Quote: s.buildQuote(userID, quotePostID),
+	var opts signalclient.SendOptions
+
+	if quotePostID != "" {
+		quote, err := s.buildQuote(userID, quotePostID)
+		if err != nil {
+			return "", err
+		}
+
+		opts.Quote = quote
 	}
 
 	ts, err := s.sc.SendDirectMessageWithOptions(ctx, userID, text, opts)
@@ -348,8 +355,16 @@ func (s *Signal) sendGroup(ctx context.Context, channelID, quotePostID, text str
 
 	body, mentions := s.buildOutboundMentions(text, channelID)
 	opts := signalclient.SendOptions{
-		Quote:    s.buildQuote(channelID, quotePostID),
 		Mentions: mentions,
+	}
+
+	if quotePostID != "" {
+		quote, err := s.buildQuote(channelID, quotePostID)
+		if err != nil {
+			return "", err
+		}
+
+		opts.Quote = quote
 	}
 
 	ts, err := s.sc.SendGroupMessageWithOptions(ctx, channelID, body, opts)
@@ -361,16 +376,16 @@ func (s *Signal) sendGroup(ctx context.Context, channelID, quotePostID, text str
 }
 
 func (s *Signal) recordSentMessage(convID string, isGroup bool, ts uint64, text string) string {
-	id := encodeSignalID(convID, ts)
-	if id == "" {
-		id = strconv.FormatUint(ts, 10)
-	}
-
 	me := s.GetMe()
 	authorACI := ""
 
 	if me != nil {
 		authorACI = me.User
+	}
+
+	id := encodeSignalID(convID, authorACI, ts)
+	if id == "" {
+		id = strconv.FormatUint(ts, 10)
 	}
 
 	s.msgMetaCache.Add(id, msgMeta{
@@ -384,14 +399,10 @@ func (s *Signal) recordSentMessage(convID string, isGroup bool, ts uint64, text 
 	return id
 }
 
-func (s *Signal) buildQuote(convID, rawPostID string) *signalclient.Quote {
-	if rawPostID == "" {
-		return nil
-	}
-
+func (s *Signal) buildQuote(convID, rawPostID string) (*signalclient.Quote, error) {
 	meta, ok := s.resolvePostMeta(convID, rawPostID)
 	if !ok || meta.timestamp == 0 {
-		return nil
+		return nil, fmt.Errorf("signal: unknown quoted message ID %q", rawPostID)
 	}
 
 	q := &signalclient.Quote{
@@ -399,14 +410,17 @@ func (s *Signal) buildQuote(convID, rawPostID string) *signalclient.Quote {
 		AuthorACI: meta.authorACI,
 	}
 
-	if cached := s.sc.GetCachedMessage(meta.convID, meta.timestamp); cached != nil {
-		q.Text = s.formatIncomingBody(cached)
+	if cached := s.sc.GetCachedMessage(meta.convID, meta.authorACI, meta.timestamp); cached != nil {
+		q.Text = cached.Text
+		q.Mentions = cached.Mentions
+		q.TextStyles = cached.TextStyles
+
 		if q.AuthorACI == "" {
 			q.AuthorACI = cached.SenderACI
 		}
 	}
 
-	return q
+	return q, nil
 }
 
 func (s *Signal) resolvePostMeta(convID, rawPostID string) (msgMeta, bool) {
@@ -424,15 +438,7 @@ func (s *Signal) resolvePostMeta(convID, rawPostID string) (msgMeta, bool) {
 		return msgMeta{}, false
 	}
 
-	resolvedConv := convID
-	isGroup := false
-
-	if resolvedConv == "" || convFingerprint(resolvedConv) != fp {
-		resolvedConv, isGroup = s.findConvByFingerprint(fp)
-	} else if s.sc != nil && s.sc.GetGroup(resolvedConv) != nil {
-		isGroup = true
-	}
-
+	resolvedConv, authorACI, isGroup := s.findConvAndAuthorByFingerprint(convID, fp)
 	if resolvedConv == "" {
 		return msgMeta{}, false
 	}
@@ -440,36 +446,68 @@ func (s *Signal) resolvePostMeta(convID, rawPostID string) (msgMeta, bool) {
 	meta := msgMeta{
 		convID:    resolvedConv,
 		timestamp: ts,
+		authorACI: authorACI,
 		isGroup:   isGroup,
-	}
-
-	if s.sc != nil {
-		if cached := s.sc.GetCachedMessage(resolvedConv, ts); cached != nil {
-			meta.authorACI = cached.SenderACI
-		}
 	}
 
 	return meta, true
 }
 
-func (s *Signal) findConvByFingerprint(fp [4]byte) (string, bool) {
+func (s *Signal) findConvAndAuthorByFingerprint(hintConvID string, fp [4]byte) (string, string, bool) {
 	if s.sc == nil {
-		return "", false
+		return "", "", false
+	}
+
+	ownACI := ""
+	if me := s.sc.Me(); me != nil {
+		ownACI = me.ACI
+	}
+
+	if hintConvID != "" {
+		if g := s.sc.GetGroup(hintConvID); g != nil {
+			if author := matchGroupAuthorFingerprint(g, fp); author != "" {
+				return g.ID, author, true
+			}
+		} else if author := matchDMAuthorFingerprint(hintConvID, ownACI, fp); author != "" {
+			return hintConvID, author, false
+		}
 	}
 
 	for _, g := range s.sc.GetGroups() {
-		if convFingerprint(g.ID) == fp {
-			return g.ID, true
+		if author := matchGroupAuthorFingerprint(g, fp); author != "" {
+			return g.ID, author, true
 		}
 	}
 
 	for _, u := range s.sc.GetUsers() {
-		if convFingerprint(u.ACI) == fp {
-			return u.ACI, false
+		if author := matchDMAuthorFingerprint(u.ACI, ownACI, fp); author != "" {
+			return u.ACI, author, false
 		}
 	}
 
-	return "", false
+	return "", "", false
+}
+
+func matchGroupAuthorFingerprint(g *signalclient.Group, fp [4]byte) string {
+	for _, member := range g.Members {
+		if msgFingerprint(g.ID, member) == fp {
+			return member
+		}
+	}
+
+	return ""
+}
+
+func matchDMAuthorFingerprint(peerACI, ownACI string, fp [4]byte) string {
+	if msgFingerprint(peerACI, peerACI) == fp {
+		return peerACI
+	}
+
+	if ownACI != "" && msgFingerprint(peerACI, ownACI) == fp {
+		return ownACI
+	}
+
+	return ""
 }
 
 func (s *Signal) GetMe() *bridge.UserInfo {
@@ -814,11 +852,11 @@ func (s *Signal) GetPost(ctx context.Context, channelID, postID string) (*bridge
 	}
 
 	qp := &bridge.QuotedPost{
-		ID: encodeSignalID(meta.convID, meta.timestamp),
+		ID: encodeSignalID(meta.convID, meta.authorACI, meta.timestamp),
 	}
 
 	if s.sc != nil {
-		if cached := s.sc.GetCachedMessage(meta.convID, meta.timestamp); cached != nil {
+		if cached := s.sc.GetCachedMessage(meta.convID, meta.authorACI, meta.timestamp); cached != nil {
 			qp.Text = s.formatIncomingBody(cached)
 			if cached.SenderACI != "" {
 				qp.Author = s.GetUser(ctx, cached.SenderACI)

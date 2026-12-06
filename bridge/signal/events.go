@@ -114,7 +114,7 @@ func (s *Signal) handleReaction(msg *signalclient.Message, added bool) {
 		return
 	}
 
-	targetID := encodeSignalID(post.ConvID, post.TargetTimestamp)
+	targetID := encodeSignalID(post.ConvID, post.TargetAuthorACI, post.TargetTimestamp)
 	channelType := "D"
 
 	if post.IsGroup {
@@ -197,7 +197,7 @@ func (s *Signal) emitChatPost(post *signalclient.ChatMessage, eventType string) 
 		ts = post.TargetTimestamp
 	}
 
-	msgID := encodeSignalID(post.ConvID, ts)
+	msgID := encodeSignalID(post.ConvID, post.SenderACI, ts)
 	if msgID == "" {
 		msgID = strconv.FormatUint(ts, 10)
 	}
@@ -211,7 +211,7 @@ func (s *Signal) emitChatPost(post *signalclient.ChatMessage, eventType string) 
 
 	parentID := ""
 	if post.Quote != nil && post.Quote.Timestamp != 0 {
-		parentID = encodeSignalID(post.ConvID, post.Quote.Timestamp)
+		parentID = encodeSignalID(post.ConvID, post.Quote.AuthorACI, post.Quote.Timestamp)
 	}
 
 	createAt := int64(post.Timestamp) //nolint:gosec // Unix millisecond timestamps fit in int64.

@@ -96,9 +96,11 @@ type TextStyle struct {
 
 // Quote describes a native Signal quoted reply.
 type Quote struct {
-	Timestamp uint64
-	AuthorACI string
-	Text      string
+	Timestamp  uint64
+	AuthorACI  string
+	Text       string
+	Mentions   []Mention
+	TextStyles []TextStyle
 }
 
 // SendOptions configures optional quote and mention metadata on outbound messages.

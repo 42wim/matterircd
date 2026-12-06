@@ -72,8 +72,13 @@ func mixSignalPayload(data []byte, forward bool) {
 	xorMask(b, feistelMask(1, h, len(b)))
 }
 
-func convFingerprint(convID string) [4]byte {
-	sum := sha256.Sum256([]byte(convID))
+func msgFingerprint(convID, authorACI string) [4]byte {
+	key := convID
+	if authorACI != "" {
+		key = convID + "\x00" + authorACI
+	}
+
+	sum := sha256.Sum256([]byte(key))
 
 	var out [4]byte
 	copy(out[:], sum[:4])
@@ -81,9 +86,9 @@ func convFingerprint(convID string) [4]byte {
 	return out
 }
 
-// encodeSignalID packs a Signal (conversationID, timestampMs) pair into a fixed
-// 16-character lowercase identifier ([0-9a-v]{16}), matching bridge/msteams.
-func encodeSignalID(convID string, ts uint64) string {
+// encodeSignalID packs a Signal (conversationID, authorACI, timestampMs) tuple into
+// a fixed 16-character lowercase identifier ([0-9a-v]{16}), matching bridge/msteams.
+func encodeSignalID(convID, authorACI string, ts uint64) string {
 	if convID == "" || ts == 0 || ts > maxUint48 {
 		return ""
 	}
@@ -94,7 +99,7 @@ func encodeSignalID(convID string, ts uint64) string {
 	var buf [signalIDPayloadSz]byte
 	copy(buf[:6], be8[2:])
 
-	fp := convFingerprint(convID)
+	fp := msgFingerprint(convID, authorACI)
 	copy(buf[6:], fp[:])
 
 	mixSignalPayload(buf[:], true)

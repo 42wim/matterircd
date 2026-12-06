@@ -69,8 +69,13 @@ func (s *Signal) collectMentions(raw []signalclient.Mention, maxLen int) []utf16
 }
 
 func collectStyleBounds(styles []signalclient.TextStyle, maxLen int) (map[int][]string, map[int][]string) {
-	opens := make(map[int][]string)
-	closes := make(map[int][]string)
+	type validStyle struct {
+		start int
+		end   int
+		delim string
+	}
+
+	var valid []validStyle
 
 	for _, st := range styles {
 		start := int(st.Start)
@@ -85,9 +90,25 @@ func collectStyleBounds(styles []signalclient.TextStyle, maxLen int) (map[int][]
 			continue
 		}
 
-		opens[start] = append(opens[start], delim)
-		// Prepend closing delimiter so nested styles close in LIFO order.
-		closes[end] = append([]string{delim}, closes[end]...)
+		valid = append(valid, validStyle{start: start, end: end, delim: delim})
+	}
+
+	// Order outermost-first (start ascending, length descending) so prepending
+	// closing delimiters always yields LIFO nesting regardless of wire order.
+	slices.SortFunc(valid, func(a, b validStyle) int {
+		if a.start != b.start {
+			return a.start - b.start
+		}
+
+		return (b.end - b.start) - (a.end - a.start)
+	})
+
+	opens := make(map[int][]string, len(valid))
+	closes := make(map[int][]string, len(valid))
+
+	for _, st := range valid {
+		opens[st.start] = append(opens[st.start], st.delim)
+		closes[st.end] = append([]string{st.delim}, closes[st.end]...)
 	}
 
 	return opens, closes
@@ -95,17 +116,20 @@ func collectStyleBounds(styles []signalclient.TextStyle, maxLen int) (map[int][]
 
 func renderFormattedUTF16(units []uint16, mentions []utf16Mention, opens, closes map[int][]string) string {
 	var (
-		out strings.Builder
-		mi  int
+		out    strings.Builder
+		active []string
+		mi     int
 	)
 
 	for pos := 0; pos < len(units); {
 		for _, d := range closes[pos] {
 			out.WriteString(d)
+			active = popStyleDelim(active, d)
 		}
 
 		for _, d := range opens[pos] {
 			out.WriteString(d)
+			active = append(active, d)
 		}
 
 		for mi < len(mentions) && mentions[mi].start < pos {
@@ -120,13 +144,30 @@ func renderFormattedUTF16(units []uint16, mentions []utf16Mention, opens, closes
 			continue
 		}
 
+		var r rune
 		if utf16.IsSurrogate(rune(units[pos])) && pos+1 < len(units) {
-			out.WriteRune(utf16.DecodeRune(rune(units[pos]), rune(units[pos+1])))
+			r = utf16.DecodeRune(rune(units[pos]), rune(units[pos+1]))
 			pos += 2
 		} else {
-			out.WriteRune(rune(units[pos]))
+			r = rune(units[pos])
 			pos++
 		}
+
+		if r == '\n' && len(active) > 0 {
+			for _, d := range slices.Backward(active) {
+				out.WriteString(d)
+			}
+
+			out.WriteRune('\n')
+
+			for _, d := range active {
+				out.WriteString(d)
+			}
+
+			continue
+		}
+
+		out.WriteRune(r)
 	}
 
 	for _, d := range closes[len(units)] {
@@ -134,6 +175,16 @@ func renderFormattedUTF16(units []uint16, mentions []utf16Mention, opens, closes
 	}
 
 	return out.String()
+}
+
+func popStyleDelim(active []string, delim string) []string {
+	for i, d := range slices.Backward(active) {
+		if d == delim {
+			return append(active[:i], active[i+1:]...)
+		}
+	}
+
+	return active
 }
 
 func styleMarkdownDelim(style string) string {

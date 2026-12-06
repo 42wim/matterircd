@@ -74,7 +74,7 @@ func (c *Client) handleChatEvent(e *events.ChatEvent) {
 		post := dataMessageToChatMessage(content.GetDataMessage(), convID, senderACI, isGroup, isSelfNote)
 		post.TargetTimestamp = content.GetTargetSentTimestamp()
 
-		if cached := c.GetCachedMessage(convID, post.TargetTimestamp); cached != nil {
+		if cached := c.GetCachedMessage(convID, senderACI, post.TargetTimestamp); cached != nil {
 			cached.Text = post.Text
 			c.CacheMessage(cached)
 		}

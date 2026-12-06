@@ -20,6 +20,10 @@ func sentCacheKey(convID string, ts uint64) string {
 	return convID + ":" + strconv.FormatUint(ts, 10)
 }
 
+func msgCacheKey(convID, authorACI string, ts uint64) string {
+	return convID + ":" + authorACI + ":" + strconv.FormatUint(ts, 10)
+}
+
 // IsOwnMessageEcho reports whether (convID, timestamp) was sent by this client session.
 func (c *Client) IsOwnMessageEcho(convID string, ts uint64) bool {
 	if c.sentCache == nil || ts == 0 {
@@ -37,16 +41,16 @@ func (c *Client) CacheMessage(post *ChatMessage) {
 	}
 
 	cp := *post
-	c.msgCache.Add(sentCacheKey(post.ConvID, post.Timestamp), &cp)
+	c.msgCache.Add(msgCacheKey(post.ConvID, post.SenderACI, post.Timestamp), &cp)
 }
 
-// GetCachedMessage returns a copy of a cached message by (convID, timestamp), or nil.
-func (c *Client) GetCachedMessage(convID string, ts uint64) *ChatMessage {
+// GetCachedMessage returns a copy of a cached message by (convID, authorACI, timestamp), or nil.
+func (c *Client) GetCachedMessage(convID, authorACI string, ts uint64) *ChatMessage {
 	if c.msgCache == nil || convID == "" || ts == 0 {
 		return nil
 	}
 
-	post, ok := c.msgCache.Get(sentCacheKey(convID, ts))
+	post, ok := c.msgCache.Get(msgCacheKey(convID, authorACI, ts))
 	if !ok || post == nil {
 		return nil
 	}
@@ -124,8 +128,14 @@ func (c *Client) EditMessage(ctx context.Context, convID string, isGroup bool, t
 		return 0, err
 	}
 
-	if cached := c.GetCachedMessage(convID, targetTS); cached != nil {
+	ownACI := ""
+	if me := c.Me(); me != nil {
+		ownACI = me.ACI
+	}
+
+	if cached := c.GetCachedMessage(convID, ownACI, targetTS); cached != nil {
 		cached.Text = newText
+		cached.Mentions = mentions
 		c.CacheMessage(cached)
 	}
 
@@ -262,10 +272,22 @@ func buildDataMessage(text string, ts uint64, opts SendOptions) *signalpb.DataMe
 			}
 		}
 
+		if len(opts.Quote.Mentions) > 0 || len(opts.Quote.TextStyles) > 0 {
+			q.BodyRanges = buildBodyRanges(opts.Quote.Mentions, opts.Quote.TextStyles)
+		}
+
 		dm.Quote = q
 	}
 
-	for _, m := range opts.Mentions {
+	dm.BodyRanges = buildBodyRanges(opts.Mentions, nil)
+
+	return dm
+}
+
+func buildBodyRanges(mentions []Mention, styles []TextStyle) []*signalpb.BodyRange {
+	var ranges []*signalpb.BodyRange
+
+	for _, m := range mentions {
 		if m.AuthorACI == "" || m.Length == 0 {
 			continue
 		}
@@ -282,10 +304,44 @@ func buildDataMessage(text string, ts uint64, opts SendOptions) *signalpb.DataMe
 			br.AssociatedValue = &signalpb.BodyRange_MentionAci{MentionAci: m.AuthorACI}
 		}
 
-		dm.BodyRanges = append(dm.BodyRanges, br)
+		ranges = append(ranges, br)
 	}
 
-	return dm
+	for _, st := range styles {
+		if st.Length == 0 {
+			continue
+		}
+
+		pbStyle, ok := textStyleToProto(st.Style)
+		if !ok {
+			continue
+		}
+
+		ranges = append(ranges, &signalpb.BodyRange{
+			Start:           new(st.Start),
+			Length:          new(st.Length),
+			AssociatedValue: &signalpb.BodyRange_Style_{Style: pbStyle},
+		})
+	}
+
+	return ranges
+}
+
+func textStyleToProto(style string) (signalpb.BodyRange_Style, bool) {
+	switch style {
+	case "BOLD":
+		return signalpb.BodyRange_BOLD, true
+	case "ITALIC":
+		return signalpb.BodyRange_ITALIC, true
+	case "SPOILER":
+		return signalpb.BodyRange_SPOILER, true
+	case "STRIKETHROUGH":
+		return signalpb.BodyRange_STRIKETHROUGH, true
+	case "MONOSPACE":
+		return signalpb.BodyRange_MONOSPACE, true
+	default:
+		return signalpb.BodyRange_NONE, false
+	}
 }
 
 func (c *Client) cacheOutbound(convID string, isGroup bool, ts uint64, text string, opts SendOptions) {
