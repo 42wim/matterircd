@@ -204,16 +204,149 @@ func styleMarkdownDelim(style string) string {
 	}
 }
 
-// buildOutboundMentions replaces @nick tokens matching known group members with
-// Signal's \uFFFC placeholder and returns the corresponding UTF-16 Mention ranges.
-func (s *Signal) buildOutboundMentions(text string, groupID string) (string, []signalclient.Mention) {
-	if !strings.Contains(text, "@") || s.sc == nil {
+// formatOutboundMessage parses outbound Markdown into Signal TextStyles (when
+// DisableMarkdown is false) and, for groups, resolves @nick mentions into
+// \uFFFC placeholders while adjusting style UTF-16 offsets.
+func (s *Signal) formatOutboundMessage(text, convID string, isGroup bool) (string, []signalclient.Mention, []signalclient.TextStyle) {
+	body := text
+
+	var styles []signalclient.TextStyle
+
+	if !s.FormatterConfig().DisableMarkdown {
+		body, styles = parseOutboundMarkdown(text)
+	}
+
+	if !isGroup {
+		return body, nil, styles
+	}
+
+	body, mentions, styles := s.buildOutboundMentionsWithStyles(body, convID, styles)
+
+	return body, mentions, styles
+}
+
+type mdDelim struct {
+	token string
+	style string
+}
+
+var outboundMDDelims = []mdDelim{
+	{token: "**", style: "BOLD"},
+	{token: "~~", style: "STRIKETHROUGH"},
+	{token: "||", style: "SPOILER"},
+	{token: "`", style: "MONOSPACE"},
+	{token: "*", style: "ITALIC"},
+}
+
+// parseOutboundMarkdown converts inline Markdown (**bold**, *italic*,
+// ~~strike~~, ||spoiler||, `code`) into plain text plus UTF-16 TextStyle ranges.
+func parseOutboundMarkdown(text string) (string, []signalclient.TextStyle) {
+	if !strings.ContainsAny(text, "*~|`") {
 		return text, nil
+	}
+
+	var (
+		out      strings.Builder
+		styles   []signalclient.TextStyle
+		utf16Pos uint32
+	)
+
+	for i := 0; i < len(text); {
+		if d, endIdx, ok := matchMDDelim(text, i); ok {
+			inner := text[i+len(d.token) : endIdx]
+			startPos := utf16Pos
+
+			for _, r := range inner {
+				out.WriteRune(r)
+				utf16Pos += runeUTF16Len(r)
+			}
+
+			if utf16Pos > startPos {
+				styles = append(styles, signalclient.TextStyle{
+					Style:  d.style,
+					Start:  startPos,
+					Length: utf16Pos - startPos,
+				})
+			}
+
+			i = endIdx + len(d.token)
+
+			continue
+		}
+
+		r, size := decodeUTF8Rune(text[i:])
+		out.WriteRune(r)
+		utf16Pos += runeUTF16Len(r)
+		i += size
+	}
+
+	if len(styles) == 0 {
+		return text, nil
+	}
+
+	return out.String(), styles
+}
+
+func matchMDDelim(text string, i int) (mdDelim, int, bool) {
+	rest := text[i:]
+
+	for _, d := range outboundMDDelims {
+		if !strings.HasPrefix(rest, d.token) {
+			continue
+		}
+
+		afterOpen := i + len(d.token)
+		if afterOpen >= len(text) {
+			continue
+		}
+
+		// Avoid matching single '*' when it's actually '**' or surrounded by spaces (e.g. "2 * 3 * 4").
+		if d.token == "*" && (text[afterOpen] == '*' || text[afterOpen] == ' ') {
+			continue
+		}
+
+		relClose := strings.Index(text[afterOpen:], d.token)
+		if relClose <= 0 {
+			continue
+		}
+
+		closeIdx := afterOpen + relClose
+		if d.token == "*" && text[closeIdx-1] == ' ' {
+			continue
+		}
+
+		return d, closeIdx, true
+	}
+
+	return mdDelim{}, 0, false
+}
+
+func runeUTF16Len(r rune) uint32 {
+	if r > 0xFFFF {
+		return 2
+	}
+
+	return 1
+}
+
+func decodeUTF8Rune(s string) (rune, int) {
+	for _, r := range s {
+		return r, len(string(r))
+	}
+
+	return 0, 0
+}
+
+// buildOutboundMentionsWithStyles replaces @nick tokens matching known group
+// members with Signal's \uFFFC placeholder and adjusts any TextStyle UTF-16 ranges.
+func (s *Signal) buildOutboundMentionsWithStyles(text, groupID string, styles []signalclient.TextStyle) (string, []signalclient.Mention, []signalclient.TextStyle) {
+	if !strings.Contains(text, "@") || s.sc == nil {
+		return text, nil, styles
 	}
 
 	g := s.sc.GetGroup(groupID)
 	if g == nil || len(g.Members) == 0 {
-		return text, nil
+		return text, nil, styles
 	}
 
 	memberSet := make(map[string]struct{}, len(g.Members))
@@ -227,10 +360,13 @@ func (s *Signal) buildOutboundMentions(text string, groupID string) (string, []s
 		utf16Pos uint32
 	)
 
+	adjStyles := append([]signalclient.TextStyle(nil), styles...)
 	runes := []rune(text)
 
 	for i := 0; i < len(runes); {
 		if aci, nextIdx, ok := s.matchMentionAt(runes, i, memberSet); ok {
+			origLen := utf16SliceLen(runes[i:nextIdx])
+
 			out.WriteRune(mentionPlaceholder)
 
 			mentions = append(mentions, signalclient.Mention{
@@ -238,6 +374,7 @@ func (s *Signal) buildOutboundMentions(text string, groupID string) (string, []s
 				Start:     utf16Pos,
 				Length:    1,
 			})
+			adjustStylesForReplacement(adjStyles, utf16Pos, origLen, 1)
 			utf16Pos++
 			i = nextIdx
 
@@ -246,17 +383,41 @@ func (s *Signal) buildOutboundMentions(text string, groupID string) (string, []s
 
 		r := runes[i]
 		out.WriteRune(r)
-
-		if r > 0xFFFF {
-			utf16Pos += 2
-		} else {
-			utf16Pos++
-		}
-
+		utf16Pos += runeUTF16Len(r)
 		i++
 	}
 
-	return out.String(), mentions
+	return out.String(), mentions, adjStyles
+}
+
+func utf16SliceLen(runes []rune) uint32 {
+	var n uint32
+	for _, r := range runes {
+		n += runeUTF16Len(r)
+	}
+
+	return n
+}
+
+func adjustStylesForReplacement(styles []signalclient.TextStyle, start, origLen, newLen uint32) {
+	if origLen == newLen {
+		return
+	}
+
+	diff := int64(newLen) - int64(origLen)
+	origEnd := start + origLen
+
+	for i := range styles {
+		sStart := styles[i].Start
+		sEnd := sStart + styles[i].Length
+
+		if sStart >= origEnd {
+			styles[i].Start = uint32(int64(sStart) + diff) //nolint:gosec // Bounded by text length.
+		} else if sEnd > start {
+			newEnd := max(int64(sEnd)+diff, int64(sStart))
+			styles[i].Length = uint32(newEnd - int64(sStart)) //nolint:gosec // Bounded by text length.
+		}
+	}
 }
 
 func (s *Signal) matchMentionAt(runes []rune, i int, memberSet map[string]struct{}) (string, int, bool) {
