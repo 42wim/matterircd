@@ -856,6 +856,50 @@ gops = false
 
 
 #############################
+##### WHATSAPP EXAMPLE ######
+#############################
+# Built into default pure-Go builds (no extra build tags required).
+# Connect to matterircd, link once with /msg whatsapp link [device_name] (QR code) or
+# /msg whatsapp link phone <+E164> [device_name] (8-char pairing code) — returns a generated password —
+# then /msg whatsapp login <password> [account]
+[whatsapp]
+# Disable WhatsApp support (default false)
+#Disable = false
+# Path to the SQLite database storing linked WhatsApp device keys, per-account PBKDF2-SHA256 password hashes, and Signal sessions (mode 0600, default "matterircd-whatsapp.db")
+#StateSaveFile = "~/.local/share/matterircd/matterircd-whatsapp.db"
+# Linked device name shown in WhatsApp -> Linked Devices (default "matterircd")
+#DeviceName = "matterircd"
+# Default WhatsApp account (E.164 phone number or JID) when multiple devices exist in StateSaveFile (default "")
+#DefaultAccount = "+15551234567"
+# Maximum number of messages kept in memory per conversation for SCROLLBACK/REPLAY/SEARCH/DETAILS (default 200; no message contents are written to disk)
+#HistoryMaxPerChannel = 200
+#ForceSyncOnReconnect = false
+
+# Bridge behavior (PartFake = true is recommended so /part closes channels locally without leaving WhatsApp groups)
+#PartFake = true
+# Enable bidirectional typing indicators (also controls WhatsApp online presence announcement; default false)
+#EnableTyping = false
+#JoinDM = false
+#JoinOnly = []
+#JoinExclude = []
+#JoinInclude = []
+#ShowOwnReactions = false
+#DisableShowOwnModified = false
+#ThreadContext = "whatsapp+post"
+#DisableAutoView = false
+#AntiIdle = false
+#DisableAway = false
+#ReplayStrategy = "hybrid"
+#MaxReplayDuration = "744h"
+#EnableLazyJoin = false
+
+# Override client log level (default "", inherits global log level; legacy alias: WhatsappclientLogLevel)
+#ClientLogLevel = ""
+# Optional per-protocol DB path; falls back to [mattermost] LastViewedSaveFile when unset.
+#LastViewedSaveFile = "matterircd-whatsapp-lastsaved.db"
+
+
+#############################
 ##### MASTODON EXAMPLE ######
 #############################
 [mastodon]
