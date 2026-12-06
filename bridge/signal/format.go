@@ -5,6 +5,7 @@ package signal
 import (
 	"slices"
 	"strings"
+	"unicode"
 	"unicode/utf16"
 
 	"github.com/42wim/matterircd/utils"
@@ -13,7 +14,7 @@ import (
 
 const mentionPlaceholder = '\uFFFC'
 
-type utf16Replacement struct {
+type utf16Mention struct {
 	start int
 	end   int
 	text  string
@@ -31,26 +32,51 @@ func (s *Signal) formatIncomingBody(post *signalclient.ChatMessage) string {
 	}
 
 	units := utf16.Encode([]rune(post.Text))
+	mentions := s.collectMentions(post.Mentions, len(units))
+	opens, closes := collectStyleBounds(post.TextStyles, len(units))
 
-	var reps []utf16Replacement
+	if len(mentions) == 0 && len(opens) == 0 {
+		return post.Text
+	}
 
-	for _, m := range post.Mentions {
+	return renderFormattedUTF16(units, mentions, opens, closes)
+}
+
+func (s *Signal) collectMentions(raw []signalclient.Mention, maxLen int) []utf16Mention {
+	var mentions []utf16Mention
+
+	for _, m := range raw {
 		start := int(m.Start)
 		end := start + int(m.Length)
 
-		if start < 0 || end > len(units) || start >= end {
+		if start < 0 || end > maxLen || start >= end {
 			continue
 		}
 
 		nick := s.nickByUserACI(m.AuthorACI)
-		reps = append(reps, utf16Replacement{start: start, end: end, text: "@" + nick})
+		mentions = append(mentions, utf16Mention{start: start, end: end, text: "@" + nick})
 	}
 
-	for _, st := range post.TextStyles {
+	slices.SortFunc(mentions, func(a, b utf16Mention) int {
+		if a.start != b.start {
+			return a.start - b.start
+		}
+
+		return a.end - b.end
+	})
+
+	return mentions
+}
+
+func collectStyleBounds(styles []signalclient.TextStyle, maxLen int) (map[int][]string, map[int][]string) {
+	opens := make(map[int][]string)
+	closes := make(map[int][]string)
+
+	for _, st := range styles {
 		start := int(st.Start)
 		end := start + int(st.Length)
 
-		if start < 0 || end > len(units) || start >= end {
+		if start < 0 || end > maxLen || start >= end {
 			continue
 		}
 
@@ -59,45 +85,55 @@ func (s *Signal) formatIncomingBody(post *signalclient.ChatMessage) string {
 			continue
 		}
 
-		sliceText := string(utf16.Decode(units[start:end]))
-		reps = append(reps, utf16Replacement{start: start, end: end, text: delim + sliceText + delim})
+		opens[start] = append(opens[start], delim)
+		// Prepend closing delimiter so nested styles close in LIFO order.
+		closes[end] = append([]string{delim}, closes[end]...)
 	}
 
-	if len(reps) == 0 {
-		return post.Text
-	}
-
-	return applyUTF16Replacements(units, reps)
+	return opens, closes
 }
 
-func applyUTF16Replacements(units []uint16, reps []utf16Replacement) string {
-	// Sort descending by start offset so non-overlapping replacements can be applied in-place.
-	slices.SortFunc(reps, func(a, b utf16Replacement) int {
-		if a.start != b.start {
-			return b.start - a.start
+func renderFormattedUTF16(units []uint16, mentions []utf16Mention, opens, closes map[int][]string) string {
+	var (
+		out strings.Builder
+		mi  int
+	)
+
+	for pos := 0; pos < len(units); {
+		for _, d := range closes[pos] {
+			out.WriteString(d)
 		}
 
-		return b.end - a.end
-	})
+		for _, d := range opens[pos] {
+			out.WriteString(d)
+		}
 
-	lastStart := len(units) + 1
-	outUnits := append([]uint16(nil), units...)
+		for mi < len(mentions) && mentions[mi].start < pos {
+			mi++
+		}
 
-	for _, r := range reps {
-		if r.end > lastStart {
+		if mi < len(mentions) && mentions[mi].start == pos {
+			out.WriteString(mentions[mi].text)
+			pos = mentions[mi].end
+			mi++
+
 			continue
 		}
 
-		repUnits := utf16.Encode([]rune(r.text))
-		next := make([]uint16, 0, len(outUnits)-(r.end-r.start)+len(repUnits))
-		next = append(next, outUnits[:r.start]...)
-		next = append(next, repUnits...)
-		next = append(next, outUnits[r.end:]...)
-		outUnits = next
-		lastStart = r.start
+		if utf16.IsSurrogate(rune(units[pos])) && pos+1 < len(units) {
+			out.WriteRune(utf16.DecodeRune(rune(units[pos]), rune(units[pos+1])))
+			pos += 2
+		} else {
+			out.WriteRune(rune(units[pos]))
+			pos++
+		}
 	}
 
-	return string(utf16.Decode(outUnits))
+	for _, d := range closes[len(units)] {
+		out.WriteString(d)
+	}
+
+	return out.String()
 }
 
 func styleMarkdownDelim(style string) string {
@@ -199,7 +235,7 @@ func (s *Signal) matchMentionAt(runes []rune, i int, memberSet map[string]struct
 }
 
 func isMentionWordRune(r rune) bool {
-	return (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' || r == '.'
+	return unicode.IsLetter(r) || unicode.IsDigit(r) || r == '-' || r == '_' || r == '.'
 }
 
 func (s *Signal) resolveReactionEmoji(raw string) string {

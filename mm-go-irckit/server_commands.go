@@ -1254,7 +1254,7 @@ func matchesBridgePostID(br bridge.Bridger, id string) bool {
 		return len(id) > 1 && id[0] == '$'
 	case serviceGoogleChat:
 		return len(id) == 11
-	case serviceMsTeams:
+	case serviceMsTeams, serviceSignal:
 		return len(id) == 16
 	case serviceRocketChat:
 		return len(id) == 17

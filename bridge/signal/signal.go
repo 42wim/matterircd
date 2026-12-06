@@ -400,7 +400,7 @@ func (s *Signal) buildQuote(convID, rawPostID string) *signalclient.Quote {
 	}
 
 	if cached := s.sc.GetCachedMessage(meta.convID, meta.timestamp); cached != nil {
-		q.Text = cached.Text
+		q.Text = s.formatIncomingBody(cached)
 		if q.AuthorACI == "" {
 			q.AuthorACI = cached.SenderACI
 		}
@@ -784,7 +784,12 @@ func (s *Signal) ModifyPost(ctx context.Context, msgID, text string) error {
 		return fmt.Errorf("signal: unknown message ID %q", msgID)
 	}
 
-	if strings.TrimSpace(text) == "" {
+	me := s.sc.Me()
+	if me == nil || meta.authorACI == "" || meta.authorACI != me.ACI {
+		return fmt.Errorf("signal: cannot modify message %q authored by another user", msgID)
+	}
+
+	if text == "" {
 		return s.sc.DeleteMessage(ctx, meta.convID, meta.isGroup, meta.timestamp)
 	}
 

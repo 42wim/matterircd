@@ -110,6 +110,10 @@ func (s *Signal) handleReaction(msg *signalclient.Message, added bool) {
 		return
 	}
 
+	if sender.Me && !s.cfg.Signal().ShowOwnReactions {
+		return
+	}
+
 	targetID := encodeSignalID(post.ConvID, post.TargetTimestamp)
 	channelType := "D"
 
@@ -157,6 +161,12 @@ func (s *Signal) handlePostDeleted(msg *signalclient.Message) {
 		return
 	}
 
+	if s.cfg.Signal().DisableShowOwnModified && s.sc != nil {
+		if me := s.sc.Me(); me != nil && post.SenderACI == me.ACI {
+			return
+		}
+	}
+
 	post.Text = "(message deleted)"
 	s.emitChatPost(post, "post_deleted")
 }
@@ -183,7 +193,7 @@ func (s *Signal) emitChatPost(post *signalclient.ChatMessage, eventType string) 
 	}
 
 	ts := post.Timestamp
-	if eventType == "post_edited" && post.TargetTimestamp != 0 {
+	if (eventType == "post_edited" || eventType == "post_deleted") && post.TargetTimestamp != 0 {
 		ts = post.TargetTimestamp
 	}
 
