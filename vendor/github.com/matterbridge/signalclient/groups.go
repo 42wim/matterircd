@@ -4,9 +4,15 @@ package signalclient
 
 import (
 	"context"
+	"errors"
+	"fmt"
+	"time"
 
+	"go.mau.fi/mautrix-signal/pkg/libsignalgo"
 	"go.mau.fi/mautrix-signal/pkg/signalmeow"
 	"go.mau.fi/mautrix-signal/pkg/signalmeow/types"
+
+	"github.com/google/uuid"
 )
 
 // CacheGroup inserts or updates a Group in UsersCache.
@@ -163,4 +169,204 @@ func (c *Client) FetchGroup(ctx context.Context, groupID string) (*Group, error)
 	}
 
 	return g, nil
+}
+
+// RemoveGroup deletes a group from the local cache.
+func (c *Client) RemoveGroup(groupID string) {
+	if groupID == "" {
+		return
+	}
+
+	c.Users.mu.Lock()
+	defer c.Users.mu.Unlock()
+
+	delete(c.Users.groups, groupID)
+}
+
+// CreateGroup creates a new Signal Groups v2 group with the authenticated account as administrator.
+//
+//nolint:funlen
+func (c *Client) CreateGroup(ctx context.Context, title, description string, memberACIs []string) (*Group, error) {
+	c.RLock()
+	sm := c.sm
+	me := c.User
+	c.RUnlock()
+
+	if sm == nil || me == nil {
+		return nil, ErrNotLinked
+	}
+
+	ownUUID, err := uuid.Parse(me.ACI)
+	if err != nil {
+		return nil, fmt.Errorf("signalclient: invalid own ACI %q: %w", me.ACI, err)
+	}
+
+	members := []*signalmeow.GroupMember{
+		{
+			ACI:  ownUUID,
+			Role: signalmeow.GroupMember_ADMINISTRATOR,
+		},
+	}
+
+	ownContact, contactErr := sm.ContactByACI(ctx, ownUUID)
+	if contactErr == nil && ownContact != nil {
+		members[0].ProfileKey = ownContact.Profile.Key
+	}
+
+	for _, aci := range memberACIs {
+		if aci == "" || aci == me.ACI {
+			continue
+		}
+
+		parsed, parseErr := uuid.Parse(aci)
+		if parseErr != nil {
+			continue
+		}
+
+		gm := &signalmeow.GroupMember{
+			ACI:  parsed,
+			Role: signalmeow.GroupMember_DEFAULT,
+		}
+
+		contact, mErr := sm.ContactByACI(ctx, parsed)
+		if mErr == nil && contact != nil {
+			gm.ProfileKey = contact.Profile.Key
+		}
+
+		members = append(members, gm)
+	}
+
+	created, err := sm.CreateGroup(ctx, &signalmeow.Group{
+		Title:       title,
+		Description: description,
+		Members:     members,
+		AccessControl: &signalmeow.GroupAccessControl{
+			Members:           signalmeow.AccessControl_MEMBER,
+			Attributes:        signalmeow.AccessControl_MEMBER,
+			AddFromInviteLink: signalmeow.AccessControl_UNSATISFIABLE,
+		},
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	g := signalGroupToModel(created)
+	if g != nil {
+		c.CacheGroup(g)
+	}
+
+	return g, nil
+}
+
+// UpdateGroupTitle updates a Signal group's title.
+func (c *Client) UpdateGroupTitle(ctx context.Context, groupID, title string) error {
+	return c.applyGroupChange(ctx, groupID, &signalmeow.GroupChange{
+		ModifyTitle: new(title),
+	})
+}
+
+// UpdateGroupDescription updates a Signal group's description.
+func (c *Client) UpdateGroupDescription(ctx context.Context, groupID, description string) error {
+	return c.applyGroupChange(ctx, groupID, &signalmeow.GroupChange{
+		ModifyDescription: new(description),
+	})
+}
+
+// InviteToGroup adds a member (or pending invite if no profile key is known) to a Signal group.
+func (c *Client) InviteToGroup(ctx context.Context, groupID, memberACI string) error {
+	c.RLock()
+	sm := c.sm
+	me := c.User
+	c.RUnlock()
+
+	if sm == nil || me == nil {
+		return ErrNotLinked
+	}
+
+	parsed, err := uuid.Parse(memberACI)
+	if err != nil {
+		return fmt.Errorf("signalclient: invalid member ACI %q: %w", memberACI, err)
+	}
+
+	var change signalmeow.GroupChange
+
+	contact, contactErr := sm.ContactByACI(ctx, parsed)
+	if contactErr == nil && contact != nil && len(contact.Profile.Key) > 0 {
+		change.AddMembers = []*signalmeow.AddMember{
+			{
+				GroupMember: signalmeow.GroupMember{
+					ACI:        parsed,
+					Role:       signalmeow.GroupMember_DEFAULT,
+					ProfileKey: contact.Profile.Key,
+				},
+			},
+		}
+	} else {
+		ownUUID, _ := uuid.Parse(me.ACI)
+		change.AddPendingMembers = []*signalmeow.PendingMember{
+			{
+				ServiceID:     libsignalgo.NewACIServiceID(parsed),
+				Role:          signalmeow.GroupMember_DEFAULT,
+				AddedByUserID: ownUUID,
+				Timestamp:     uint64(time.Now().UnixMilli()),
+			},
+		}
+	}
+
+	return c.applyGroupChange(ctx, groupID, &change)
+}
+
+// RemoveFromGroup removes a member from a Signal group.
+func (c *Client) RemoveFromGroup(ctx context.Context, groupID, memberACI string) error {
+	parsed, err := uuid.Parse(memberACI)
+	if err != nil {
+		return fmt.Errorf("signalclient: invalid member ACI %q: %w", memberACI, err)
+	}
+
+	return c.applyGroupChange(ctx, groupID, &signalmeow.GroupChange{
+		DeleteMembers: []*uuid.UUID{&parsed},
+	})
+}
+
+// LeaveGroup removes the authenticated account from a Signal group and clears it from the local cache.
+func (c *Client) LeaveGroup(ctx context.Context, groupID string) error {
+	me := c.Me()
+	if me == nil || me.ACI == "" {
+		return ErrNotLinked
+	}
+
+	err := c.RemoveFromGroup(ctx, groupID, me.ACI)
+	if err != nil {
+		return err
+	}
+
+	c.RemoveGroup(groupID)
+
+	return nil
+}
+
+func (c *Client) applyGroupChange(ctx context.Context, groupID string, change *signalmeow.GroupChange) error {
+	if groupID == "" {
+		return errors.New("signalclient: empty group ID")
+	}
+
+	c.RLock()
+	sm := c.sm
+	c.RUnlock()
+
+	if sm == nil {
+		return ErrNotLinked
+	}
+
+	_, err := sm.UpdateGroup(ctx, change, types.GroupIdentifier(groupID))
+	if err != nil {
+		return err
+	}
+
+	_, fetchErr := c.FetchGroup(ctx, groupID)
+	if fetchErr != nil {
+		c.logger.Debugf("FetchGroup(%s) after update failed: %v", groupID, fetchErr)
+	}
+
+	return nil
 }

@@ -42,10 +42,17 @@ func (s *Signal) dispatchClientMessage(msg *signalclient.Message) {
 		s.handleReaction(msg, true)
 	case signalclient.EventReactionRemoved:
 		s.handleReaction(msg, false)
-	case signalclient.EventContactUpdate, signalclient.EventGroupUpdate:
+	case signalclient.EventContactUpdate:
 		s.rebuildNames()
+	case signalclient.EventGroupUpdate:
+		s.handleGroupUpdate(msg)
 	case signalclient.EventConnected:
 		s.connected.Store(true)
+		go func() {
+			s.sc.SyncGroups(s.ctx)
+			s.snapshotAllGroups()
+			s.rebuildNames()
+		}()
 	case signalclient.EventDisconnected:
 		logger.Debugf("Signal disconnected: %v", msg.Err)
 	case signalclient.EventLoggedOut:
@@ -69,6 +76,118 @@ func (s *Signal) sendEvent(ev *bridge.Event) {
 	case s.eventChan <- ev:
 	case <-s.done:
 	}
+}
+
+//nolint:funlen
+func (s *Signal) handleGroupUpdate(msg *signalclient.Message) {
+	g := msg.Group
+	if g == nil || g.ID == "" {
+		s.rebuildNames()
+
+		return
+	}
+
+	prev := s.swapGroupSnapshot(g)
+	s.rebuildNames()
+
+	if prev == nil {
+		return
+	}
+
+	actor := s.GetUser(s.ctx, msg.UserID)
+	added, removed := diffGroupMembers(prev.Members, g.Members)
+
+	if len(added) > 0 {
+		users := make([]*bridge.UserInfo, 0, len(added))
+		for _, aci := range added {
+			if u := s.GetUser(s.ctx, aci); u != nil {
+				users = append(users, u)
+			}
+		}
+
+		if len(users) > 0 {
+			s.sendEvent(&bridge.Event{
+				Type: "channel_add",
+				Data: &bridge.ChannelAddEvent{
+					Adder:     actor,
+					Added:     users,
+					ChannelID: g.ID,
+				},
+			})
+		}
+	}
+
+	if len(removed) > 0 {
+		users := make([]*bridge.UserInfo, 0, len(removed))
+		for _, aci := range removed {
+			if u := s.GetUser(s.ctx, aci); u != nil {
+				users = append(users, u)
+			}
+		}
+
+		if len(users) > 0 {
+			s.sendEvent(&bridge.Event{
+				Type: "channel_remove",
+				Data: &bridge.ChannelRemoveEvent{
+					Remover:   actor,
+					Removed:   users,
+					ChannelID: g.ID,
+				},
+			})
+		}
+	}
+
+	if prev.Description != g.Description {
+		s.sendEvent(&bridge.Event{
+			Type: "channel_topic",
+			Data: &bridge.ChannelTopicEvent{
+				Text:      g.Description,
+				ChannelID: g.ID,
+				UserID:    msg.UserID,
+			},
+		})
+	}
+
+	if prev.Title != g.Title {
+		s.sendEvent(&bridge.Event{
+			Type: "channel_update",
+			Data: &bridge.ChannelUpdateEvent{
+				ChannelID:   g.ID,
+				Name:        s.channelNameByID(g.ID),
+				DisplayName: g.Title,
+			},
+		})
+	}
+}
+
+func diffGroupMembers(oldMembers, newMembers []string) ([]string, []string) {
+	oldSet := make(map[string]struct{}, len(oldMembers))
+	for _, m := range oldMembers {
+		oldSet[m] = struct{}{}
+	}
+
+	newSet := make(map[string]struct{}, len(newMembers))
+	for _, m := range newMembers {
+		newSet[m] = struct{}{}
+	}
+
+	var added []string
+
+	for _, m := range newMembers {
+		if _, ok := oldSet[m]; !ok {
+			added = append(added, m)
+		}
+	}
+
+	var removed []string
+
+	for _, m := range oldMembers {
+		if _, ok := newSet[m]; !ok {
+			removed = append(removed, m)
+		}
+	}
+
+	return added, removed
 }
 
 func (s *Signal) handlePosted(msg *signalclient.Message) {

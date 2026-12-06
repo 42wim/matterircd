@@ -3,6 +3,8 @@
 package signalclient
 
 import (
+	"context"
+
 	"go.mau.fi/mautrix-signal/pkg/signalmeow/events"
 	"go.mau.fi/mautrix-signal/pkg/signalmeow/protobuf/signalpb"
 
@@ -85,6 +87,7 @@ func (c *Client) handleChatEvent(e *events.ChatEvent) {
 	}
 }
 
+//nolint:funlen
 func (c *Client) handleDataMessage(dm *signalpb.DataMessage, convID, senderACI string, isGroup, isSelfNote bool) {
 	if dm == nil {
 		return
@@ -124,6 +127,26 @@ func (c *Client) handleDataMessage(dm *signalpb.DataMessage, convID, senderACI s
 		c.emit(&Message{Type: evType, Post: post, ConvID: convID, IsGroup: isGroup})
 
 		return
+	}
+
+	if gv2 := dm.GetGroupV2(); isGroup && gv2 != nil && len(gv2.GetGroupChange()) > 0 {
+		ctx := c.Ctx
+		if ctx == nil {
+			ctx = context.Background()
+		}
+
+		updated, fetchErr := c.FetchGroup(ctx, convID)
+		if fetchErr != nil {
+			c.logger.Debugf("FetchGroup(%s) on GroupChange failed: %v", convID, fetchErr)
+		} else if updated != nil {
+			c.emit(&Message{
+				Type:    EventGroupUpdate,
+				Group:   updated,
+				ConvID:  convID,
+				IsGroup: true,
+				UserID:  senderACI,
+			})
+		}
 	}
 
 	post := dataMessageToChatMessage(dm, convID, senderACI, isGroup, isSelfNote)
