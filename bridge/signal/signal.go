@@ -37,9 +37,9 @@ func Enabled() bool {
 }
 
 type Signal struct {
-	sc          *signalclient.Client
-	credentials bridge.Credentials
-	eventChan   chan *bridge.Event
+	sc             *signalclient.Client
+	credentials    bridge.Credentials
+	eventChan      chan *bridge.Event
 	connected      atomic.Bool
 	authExpired    atomic.Bool
 	onWsDisconnect func(error)
@@ -805,7 +805,7 @@ func (s *Signal) GetUserChannels(_ context.Context, userID string) ([]string, er
 
 	for _, g := range groups {
 		if slices.Contains(g.Members, userID) {
-			out = append(out, g.ID)
+			out = append(out, s.channelNameByID(g.ID))
 		}
 	}
 
