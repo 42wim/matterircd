@@ -106,10 +106,11 @@ type Quote struct {
 	TextStyles []TextStyle
 }
 
-// SendOptions configures optional quote and mention metadata on outbound messages.
+// SendOptions configures optional quote, mention, and text style metadata on outbound messages.
 type SendOptions struct {
-	Quote    *Quote
-	Mentions []Mention
+	Quote      *Quote
+	Mentions   []Mention
+	TextStyles []TextStyle
 }
 
 // ChatMessage represents a normalized Signal DM or group message.

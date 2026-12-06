@@ -107,8 +107,16 @@ func (c *Client) SendGroupMessageWithOptions(ctx context.Context, groupID, text 
 
 // EditMessage edits a previously sent Signal message identified by targetTS.
 func (c *Client) EditMessage(ctx context.Context, convID string, isGroup bool, targetTS uint64, newText string, mentions []Mention) (uint64, error) {
+	return c.EditMessageWithOptions(ctx, convID, isGroup, targetTS, newText, SendOptions{Mentions: mentions})
+}
+
+// EditMessageWithOptions edits a previously sent Signal message with optional mentions and text styles.
+func (c *Client) EditMessageWithOptions(ctx context.Context, convID string, isGroup bool, targetTS uint64, newText string, opts SendOptions) (uint64, error) {
 	ts := uint64(time.Now().UnixMilli())
-	dm := buildDataMessage(newText, ts, SendOptions{Mentions: mentions})
+	dm := buildDataMessage(newText, ts, SendOptions{
+		Mentions:   opts.Mentions,
+		TextStyles: opts.TextStyles,
+	})
 	content := &signalpb.Content{
 		Content: &signalpb.Content_EditMessage{
 			EditMessage: &signalpb.EditMessage{
@@ -136,8 +144,8 @@ func (c *Client) EditMessage(ctx context.Context, convID string, isGroup bool, t
 
 	if cached := c.GetCachedMessage(convID, ownACI, targetTS); cached != nil {
 		cached.Text = newText
-		cached.Mentions = mentions
-		cached.TextStyles = nil
+		cached.Mentions = opts.Mentions
+		cached.TextStyles = opts.TextStyles
 		c.CacheMessage(cached)
 	}
 
@@ -335,7 +343,7 @@ func buildDataMessage(text string, ts uint64, opts SendOptions) *signalpb.DataMe
 		dm.Quote = q
 	}
 
-	dm.BodyRanges = buildBodyRanges(opts.Mentions, nil)
+	dm.BodyRanges = buildBodyRanges(opts.Mentions, opts.TextStyles)
 
 	return dm
 }
@@ -416,6 +424,7 @@ func (c *Client) cacheOutbound(convID string, isGroup bool, ts uint64, text stri
 		SenderACI:  senderACI,
 		Text:       text,
 		Mentions:   opts.Mentions,
+		TextStyles: opts.TextStyles,
 		Quote:      opts.Quote,
 	})
 }

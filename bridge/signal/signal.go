@@ -368,7 +368,10 @@ func (s *Signal) sendDM(ctx context.Context, userID, quotePostID, text string) (
 		return "", errors.New("signal: not connected")
 	}
 
-	var opts signalclient.SendOptions
+	body, _, styles := s.formatOutboundMessage(text, userID, false)
+	opts := signalclient.SendOptions{
+		TextStyles: styles,
+	}
 
 	if quotePostID != "" {
 		quote, err := s.buildQuote(userID, quotePostID)
@@ -379,7 +382,7 @@ func (s *Signal) sendDM(ctx context.Context, userID, quotePostID, text string) (
 		opts.Quote = quote
 	}
 
-	ts, err := s.sc.SendDirectMessageWithOptions(ctx, userID, text, opts)
+	ts, err := s.sc.SendDirectMessageWithOptions(ctx, userID, body, opts)
 	if err != nil {
 		return "", err
 	}
@@ -392,9 +395,10 @@ func (s *Signal) sendGroup(ctx context.Context, channelID, quotePostID, text str
 		return "", errors.New("signal: not connected")
 	}
 
-	body, mentions := s.buildOutboundMentions(text, channelID)
+	body, mentions, styles := s.formatOutboundMessage(text, channelID, true)
 	opts := signalclient.SendOptions{
-		Mentions: mentions,
+		Mentions:   mentions,
+		TextStyles: styles,
 	}
 
 	if quotePostID != "" {
@@ -1105,16 +1109,12 @@ func (s *Signal) ModifyPost(ctx context.Context, msgID, text string) error {
 		return s.sc.DeleteMessage(ctx, meta.convID, meta.isGroup, meta.timestamp)
 	}
 
-	var (
-		body     = text
-		mentions []signalclient.Mention
-	)
+	body, mentions, styles := s.formatOutboundMessage(text, meta.convID, meta.isGroup)
 
-	if meta.isGroup {
-		body, mentions = s.buildOutboundMentions(text, meta.convID)
-	}
-
-	_, err := s.sc.EditMessage(ctx, meta.convID, meta.isGroup, meta.timestamp, body, mentions)
+	_, err := s.sc.EditMessageWithOptions(ctx, meta.convID, meta.isGroup, meta.timestamp, body, signalclient.SendOptions{
+		Mentions:   mentions,
+		TextStyles: styles,
+	})
 
 	return err
 }
