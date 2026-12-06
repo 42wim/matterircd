@@ -355,7 +355,7 @@ func (s *Signal) sendDM(ctx context.Context, userID, quotePostID, text string) (
 		return "", err
 	}
 
-	return s.recordSentMessage(userID, false, ts, text), nil
+	return s.recordSentMessage(userID, false, ts, text, s.NormalizePostID(quotePostID)), nil
 }
 
 func (s *Signal) sendGroup(ctx context.Context, channelID, quotePostID, text string) (string, error) {
@@ -382,11 +382,11 @@ func (s *Signal) sendGroup(ctx context.Context, channelID, quotePostID, text str
 		return "", err
 	}
 
-	return s.recordSentMessage(channelID, true, ts, text), nil
+	return s.recordSentMessage(channelID, true, ts, text, s.NormalizePostID(quotePostID)), nil
 }
 
 //nolint:funlen
-func (s *Signal) recordSentMessage(convID string, isGroup bool, ts uint64, text string) string {
+func (s *Signal) recordSentMessage(convID string, isGroup bool, ts uint64, text, parentID string) string {
 	me := s.GetMe()
 	authorACI := ""
 
@@ -420,6 +420,7 @@ func (s *Signal) recordSentMessage(convID string, isGroup bool, ts uint64, text 
 					Sender:      me,
 					ChannelType: "G",
 					MessageID:   id,
+					ParentID:    parentID,
 					Event:       "posted",
 					CreateAt:    createAt,
 				},
@@ -434,6 +435,7 @@ func (s *Signal) recordSentMessage(convID string, isGroup bool, ts uint64, text 
 					Sender:    me,
 					Receiver:  receiver,
 					MessageID: id,
+					ParentID:  parentID,
 					Event:     "posted",
 					CreateAt:  createAt,
 				},
@@ -443,6 +445,7 @@ func (s *Signal) recordSentMessage(convID string, isGroup bool, ts uint64, text 
 		s.history.add(convID, historyEntry{
 			event:     ev,
 			msgID:     id,
+			parentID:  parentID,
 			text:      text,
 			authorACI: authorACI,
 			timestamp: ts,
@@ -1191,27 +1194,53 @@ func (s *Signal) NormalizePostID(msgID string) string {
 
 const typingDebounceInterval = 5 * time.Second
 
-func (s *Signal) SendTyping(ctx context.Context, channelID string) {
-	if s.sc == nil || channelID == "" {
+func (s *Signal) SendTyping(ctx context.Context, target string) {
+	rc := s.cfg.Current()
+	if s.sc == nil || target == "" || !rc.EnableTyping || rc.DisableSendTyping {
+		return
+	}
+
+	convID := s.resolveTypingTarget(ctx, target)
+	if convID == "" {
 		return
 	}
 
 	now := time.Now()
 
 	s.typingMu.Lock()
-	if last, ok := s.lastTyping[channelID]; ok && now.Sub(last) < typingDebounceInterval {
+	if last, ok := s.lastTyping[convID]; ok && now.Sub(last) < typingDebounceInterval {
 		s.typingMu.Unlock()
 
 		return
 	}
 
-	s.lastTyping[channelID] = now
+	s.lastTyping[convID] = now
 	s.typingMu.Unlock()
 
-	isGroup := s.sc.GetGroup(channelID) != nil
+	isGroup := s.sc.GetGroup(convID) != nil
 
-	err := s.sc.SendTyping(ctx, channelID, isGroup, true)
+	err := s.sc.SendTyping(ctx, convID, isGroup, true)
 	if err != nil {
-		logger.Debugf("SendTyping(%s) failed: %v", channelID, err)
+		logger.Debugf("SendTyping(%s) failed: %v", convID, err)
+	}
+}
+
+func (s *Signal) resolveTypingTarget(ctx context.Context, target string) string {
+	clean := strings.TrimSpace(target)
+	if clean == "" {
+		return ""
+	}
+
+	switch {
+	case strings.HasPrefix(clean, "@@"):
+		return s.GetPostChannelID(ctx, clean)
+	case strings.HasPrefix(clean, "#"):
+		return s.GetChannelID(ctx, clean, "")
+	default:
+		if s.sc.GetGroup(clean) != nil {
+			return clean
+		}
+
+		return s.resolveUserACI(clean)
 	}
 }

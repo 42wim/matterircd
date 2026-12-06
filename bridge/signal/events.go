@@ -79,7 +79,7 @@ func (s *Signal) sendEvent(ev *bridge.Event) {
 }
 
 func (s *Signal) handleTyping(msg *signalclient.Message) {
-	if msg.ConvID == "" || msg.UserID == "" {
+	if !s.cfg.Current().EnableTyping || msg.ConvID == "" || msg.UserID == "" {
 		return
 	}
 
@@ -277,6 +277,11 @@ func (s *Signal) handlePosted(msg *signalclient.Message) {
 	}
 
 	if me := s.sc.Me(); me != nil && post.SenderACI == me.ACI && s.sc.IsOwnMessageEcho(post.ConvID, post.Timestamp) {
+		if post.ExpiresInSeconds > 0 {
+			msgID := encodeSignalID(post.ConvID, post.SenderACI, post.Timestamp)
+			s.history.setExpiry(post.ConvID, msgID, time.Now().Add(time.Duration(post.ExpiresInSeconds)*time.Second))
+		}
+
 		return
 	}
 

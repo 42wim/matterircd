@@ -78,15 +78,10 @@ func (h *historyStore) add(convID string, entry historyEntry) {
 	ch.updated = now
 	ch.entries = pruneExpired(ch.entries, now)
 
-	// Update existing entry in-place on edit/delete so scrollback reflects the latest text.
-	if entry.msgID != "" {
-		for i := range ch.entries {
-			if ch.entries[i].msgID == entry.msgID {
-				ch.entries[i] = entry
-
-				return
-			}
-		}
+	// Update existing entry in-place on edit/delete so scrollback reflects the latest text,
+	// preserving disappearing-message TTL and parentID when omitted by the update.
+	if updateEntry(ch.entries, entry) {
+		return
 	}
 
 	ch.entries = append(ch.entries, entry)
@@ -242,6 +237,73 @@ func (h *historyStore) search(query string) []*bridge.Event {
 	}
 
 	return out
+}
+
+func (h *historyStore) setExpiry(convID, msgID string, expiresAt time.Time) {
+	if h == nil || convID == "" || msgID == "" || expiresAt.IsZero() {
+		return
+	}
+
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
+	ch, ok := h.convs[convID]
+	if !ok {
+		return
+	}
+
+	for i := range ch.entries {
+		if ch.entries[i].msgID == msgID {
+			ch.entries[i].expiresAt = expiresAt
+
+			return
+		}
+	}
+}
+
+func updateEntry(entries []historyEntry, entry historyEntry) bool {
+	if entry.msgID == "" {
+		return false
+	}
+
+	for i := range entries {
+		if entries[i].msgID != entry.msgID {
+			continue
+		}
+
+		existing := entries[i]
+		if entry.expiresAt.IsZero() {
+			entry.expiresAt = existing.expiresAt
+		}
+
+		if entry.parentID == "" {
+			entry.parentID = existing.parentID
+			preserveEventParentID(entry.event, existing.parentID)
+		}
+
+		entries[i] = entry
+
+		return true
+	}
+
+	return false
+}
+
+func preserveEventParentID(ev *bridge.Event, parentID string) {
+	if ev == nil || parentID == "" {
+		return
+	}
+
+	switch d := ev.Data.(type) {
+	case *bridge.ChannelMessageEvent:
+		if d.ParentID == "" {
+			d.ParentID = parentID
+		}
+	case *bridge.DirectMessageEvent:
+		if d.ParentID == "" {
+			d.ParentID = parentID
+		}
+	}
 }
 
 func pruneExpired(entries []historyEntry, now time.Time) []historyEntry {
