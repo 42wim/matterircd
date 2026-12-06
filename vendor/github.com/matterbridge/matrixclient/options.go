@@ -54,6 +54,7 @@ type options struct {
 	crypto          CryptoFactory
 	defaultProvider string
 	nameResolved    func(roomID id.RoomID, name string)
+	onDisconnect    func(err error)
 	skipTLSVerify   bool
 	timeout         time.Duration
 	userAgent       string
@@ -78,6 +79,12 @@ func WithDefaultProvider(provider string) Option {
 // called one at a time and must not block.
 func WithRoomNameResolved(f func(roomID id.RoomID, name string)) Option {
 	return func(o *options) { o.nameResolved = f }
+}
+
+// WithOnDisconnect sets the callback invoked when the client disconnects due
+// to a terminal authentication error (ErrAuthExpired) or sync disconnect.
+func WithOnDisconnect(f func(err error)) Option {
+	return func(o *options) { o.onDisconnect = f }
 }
 
 // WithSkipTLSVerify disables verification of the homeserver certificate.

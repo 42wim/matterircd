@@ -2,6 +2,7 @@ package msteams
 
 import (
 	"context"
+	"errors"
 	"regexp"
 	"strings"
 
@@ -70,8 +71,13 @@ func (m *MSTeams) dispatchClientMessage(msg *msteamsclient.Message) {
 	case msteamsclient.EventPresenceChange:
 		m.handlePresenceChange(msg)
 	case msteamsclient.EventConnected:
-		m.connected.Store(true)
+		m.connected.Store(!m.authExpired.Load())
 	case msteamsclient.EventDisconnected:
+		if errors.Is(msg.Err, msteamsclient.ErrAuthExpired) {
+			m.authExpired.Store(true)
+			m.connected.Store(false)
+		}
+
 		logger.Debugf("Trouter disconnected: %v", msg.Err)
 	}
 }

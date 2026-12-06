@@ -104,6 +104,7 @@ type Client struct {
 
 	connected         atomic.Bool
 	wsConnected       atomic.Bool
+	sessionExpired    atomic.Bool
 	initialSyncLogged atomic.Bool
 	lastWsActivity    atomic.Int64
 
@@ -266,6 +267,7 @@ func (c *Client) Endpoints() RegionEndpoints {
 // channel/conversation synchronization. Phase 3 adds the Trouter real-time loop.
 func (c *Client) Login(ctx context.Context) error {
 	c.initHTTPClient()
+	c.sessionExpired.Store(false)
 
 	loginCtx, cancel := context.WithCancel(ctx)
 
@@ -406,6 +408,12 @@ func (c *Client) shouldRetryHTTP(ctx context.Context, method, rawURL string, kin
 	case status == http.StatusUnauthorized && attempt == 0:
 		refreshErr := c.handleUnauthorized(ctx, kind, scope)
 		if refreshErr != nil {
+			if errors.Is(refreshErr, ErrAuthExpired) {
+				c.handleSessionExpired(refreshErr)
+
+				return false, refreshErr
+			}
+
 			return false, fmt.Errorf("msteamsclient: HTTP 401 unauthorized (refresh failed: %w)", refreshErr)
 		}
 

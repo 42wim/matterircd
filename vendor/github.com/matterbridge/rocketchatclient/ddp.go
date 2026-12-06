@@ -515,6 +515,24 @@ func (c *Client) enqueueChanged(ctx context.Context, conn *ddpConn, env *ddpEnve
 	}
 }
 
+// ErrAuthExpired indicates that the Rocket.Chat authentication token or
+// credentials have expired or been revoked and cannot be refreshed.
+var ErrAuthExpired = errors.New("rocketchatclient: authentication failed (session expired or revoked)")
+
+func (c *Client) handleSessionExpired(err error) {
+	if !c.sessionExpired.CompareAndSwap(false, true) {
+		return
+	}
+
+	c.logger.Errorf("Rocket.Chat session expired; stopping DDP loop (re-authentication required): %v", err)
+	c.connected.Store(false)
+	c.cancel()
+
+	if c.opts.onDisconnect != nil {
+		c.opts.onDisconnect(err)
+	}
+}
+
 func (c *Client) runLoop() {
 	defer c.wg.Done()
 
@@ -530,15 +548,25 @@ func (c *Client) runLoop() {
 			backoff = time.Second
 		}
 
-		if err != nil {
-			c.logger.Warnf("ddp session ended: %s; reconnecting in %s", err, backoff.Round(time.Millisecond))
-		}
+		if isAuthError(err) {
+			if c.isTokenLogin() {
+				c.handleSessionExpired(fmt.Errorf("%w: %w", ErrAuthExpired, err))
 
-		if c.shouldReauth(err) {
+				return
+			}
+
 			authErr := c.authenticate(c.ctx)
 			if authErr != nil {
 				c.logger.Warnf("re-authentication failed: %s", authErr)
+
+				if isAuthError(authErr) || strings.Contains(strings.ToLower(authErr.Error()), "unauthorized") {
+					c.handleSessionExpired(fmt.Errorf("%w: %w", ErrAuthExpired, authErr))
+
+					return
+				}
 			}
+		} else if err != nil {
+			c.logger.Warnf("ddp session ended: %s; reconnecting in %s", err, backoff.Round(time.Millisecond))
 		}
 
 		wait := addJitter(backoff)
@@ -552,16 +580,16 @@ func (c *Client) runLoop() {
 	}
 }
 
-func (c *Client) shouldReauth(err error) bool {
-	if err == nil {
-		return false
-	}
-
+func (c *Client) isTokenLogin() bool {
 	c.authMu.RLock()
 	tokenLogin := c.tokenLogin
 	c.authMu.RUnlock()
 
-	if tokenLogin {
+	return tokenLogin
+}
+
+func isAuthError(err error) bool {
+	if err == nil {
 		return false
 	}
 

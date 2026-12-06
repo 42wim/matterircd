@@ -3809,7 +3809,7 @@ func (u *User) openBridge(protocol string, eventChan chan *bridge.Event, onWsErr
 	case serviceMastodon:
 		return mastodon.New(u.cfg, u.Credentials, eventChan, u.addUsersToChannels)
 	case serviceMatrix:
-		br, _, err := matrix.New(u.ctx, u.cfg, u.Credentials, eventChan, u.addUsersToChannels)
+		br, _, err := matrix.New(u.ctx, u.cfg, u.Credentials, eventChan, u.addUsersToChannels, onWsError)
 
 		return br, err
 	case serviceSlack:
@@ -3839,7 +3839,7 @@ func (u *User) openBridge(protocol string, eventChan chan *bridge.Event, onWsErr
 
 		return br, err
 	case serviceRocketChat:
-		br, _, err := rocketchat.New(u.ctx, u.cfg, u.Credentials, eventChan, u.addUsersToChannels)
+		br, _, err := rocketchat.New(u.ctx, u.cfg, u.Credentials, eventChan, u.addUsersToChannels, onWsError)
 
 		return br, err
 	case serviceSignal:

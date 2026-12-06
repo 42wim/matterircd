@@ -40,9 +40,8 @@ type Signal struct {
 	sc          *signalclient.Client
 	credentials bridge.Credentials
 	eventChan   chan *bridge.Event
-	connected      atomic.Bool
-	authExpired    atomic.Bool
-	onWsDisconnect func(error)
+	connected   atomic.Bool
+	authExpired atomic.Bool
 
 	done       chan struct{}
 	logoutOnce sync.Once
@@ -146,7 +145,6 @@ func New(
 	s := &Signal{
 		credentials:    cred,
 		eventChan:      eventChan,
-		onWsDisconnect: onWsDisconnect,
 		cfg:            cfg,
 		done:           make(chan struct{}),
 		ctx:            bridgeCtx,
@@ -186,7 +184,18 @@ func New(
 			onWsConnect()
 		}
 	}
-	sc.OnDisconnect = onWsDisconnect
+	sc.OnDisconnect = func(err error) {
+		if errors.Is(err, signalclient.ErrAuthExpired) {
+			s.authExpired.Store(true)
+			s.connected.Store(false)
+
+			err = bridge.WrapAuthExpired(err)
+		}
+
+		if onWsDisconnect != nil {
+			onWsDisconnect(err)
+		}
+	}
 
 	setBridgeLogLevels := func(rc *config.RuntimeConfig) {
 		applyBridgeLogLevel(ourlog, rc)

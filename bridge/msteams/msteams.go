@@ -43,6 +43,7 @@ type MSTeams struct {
 	credentials bridge.Credentials
 	eventChan   chan *bridge.Event
 	connected   atomic.Bool
+	authExpired atomic.Bool
 
 	done        chan struct{}
 	logoutOnce  sync.Once
@@ -175,7 +176,18 @@ func (m *MSTeams) buildClient(
 			onWsConnect()
 		}
 	}
-	mc.OnWsDisconnect = onWsDisconnect
+	mc.OnWsDisconnect = func(err error) {
+		if errors.Is(err, msteamsclient.ErrAuthExpired) {
+			m.authExpired.Store(true)
+			m.connected.Store(false)
+
+			err = bridge.WrapAuthExpired(err)
+		}
+
+		if onWsDisconnect != nil {
+			onWsDisconnect(err)
+		}
+	}
 
 	tokenFile := rc.MSTeams.TokenSaveFile
 	if tokenFile != "" {
@@ -392,7 +404,7 @@ func (m *MSTeams) FormatterConfig() *config.FormatterConfig {
 }
 
 func (m *MSTeams) Connected() bool {
-	return m.connected.Load()
+	return m.connected.Load() && !m.authExpired.Load()
 }
 
 func (m *MSTeams) GetPostSizeLimit() int {

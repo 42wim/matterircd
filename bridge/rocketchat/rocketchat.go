@@ -64,7 +64,8 @@ type RocketChat struct {
 	initDone chan struct{}
 	readyCh  chan struct{}
 
-	connected  atomic.Bool
+	connected   atomic.Bool
+	authExpired atomic.Bool
 	ready      atomic.Bool
 	usersReady atomic.Bool
 
@@ -90,7 +91,7 @@ type roomSnapshot struct {
 }
 
 // New authenticates with Rocket.Chat, starts the DDP event loop, and returns a bridge.Bridger.
-func New(ctx context.Context, cfg *config.Config, cred bridge.Credentials, eventChan chan *bridge.Event, onConnect func()) (bridge.Bridger, *rocketchatclient.Client, error) {
+func New(ctx context.Context, cfg *config.Config, cred bridge.Credentials, eventChan chan *bridge.Event, onConnect func(), onWsDisconnect ...func(error)) (bridge.Bridger, *rocketchatclient.Client, error) {
 	rcCfg := cfg.RocketChat()
 
 	server := cmp.Or(cred.Server, rcCfg.DefaultServer)
@@ -120,7 +121,7 @@ func New(ctx context.Context, cfg *config.Config, cred bridge.Credentials, event
 
 	defer close(r.initDone)
 
-	var opts []rocketchatclient.Option
+	opts := []rocketchatclient.Option{rocketchatclient.WithOnDisconnect(r.disconnectHandler(onWsDisconnect))}
 	if config.UserAgent != "" {
 		opts = append(opts, rocketchatclient.WithUserAgent(config.UserAgent))
 	}
@@ -150,6 +151,26 @@ func New(ctx context.Context, cfg *config.Config, cred bridge.Credentials, event
 	r.connected.Store(true)
 
 	return r, rc, nil
+}
+
+func (r *RocketChat) disconnectHandler(onWsDisconnect []func(error)) func(error) {
+	var onDisconnect func(error)
+	if len(onWsDisconnect) > 0 {
+		onDisconnect = onWsDisconnect[0]
+	}
+
+	return func(err error) {
+		if errors.Is(err, rocketchatclient.ErrAuthExpired) {
+			r.authExpired.Store(true)
+			r.connected.Store(false)
+
+			err = bridge.WrapAuthExpired(err)
+		}
+
+		if onDisconnect != nil {
+			onDisconnect(err)
+		}
+	}
 }
 
 func makeLogLevelSetter(rc *rocketchatclient.Client) func(*config.RuntimeConfig) {
@@ -1567,7 +1588,7 @@ func (r *RocketChat) Protocol() string {
 }
 
 func (r *RocketChat) Connected() bool {
-	return r.connected.Load() && r.rc != nil && r.rc.Connected()
+	return r.connected.Load() && !r.authExpired.Load() && r.rc != nil && r.rc.Connected()
 }
 
 func (r *RocketChat) Logout(ctx context.Context) error {

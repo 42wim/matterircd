@@ -56,6 +56,8 @@ type Client struct {
 	activeConn     *ddpConn
 	roomDeleteSubs map[string]string
 	roomTypingSubs map[string]string
+
+	sessionExpired atomic.Bool
 }
 
 func resolveClientOptions(cred Credentials, opts []Option) options {
