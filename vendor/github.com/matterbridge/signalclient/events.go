@@ -40,6 +40,22 @@ func (c *Client) handleSignalEvent(evt events.SignalEvent) bool {
 			Type:   EventIdentityChange,
 			UserID: e.ServiceID.UUID.String(),
 		})
+	case *events.ReadSelf:
+		for _, m := range e.Messages {
+			if m == nil {
+				continue
+			}
+
+			c.emit(&Message{
+				Type:   EventReadReceipt,
+				UserID: m.GetSenderAci(),
+				Post: &ChatMessage{
+					Timestamp:       m.GetTimestamp(),
+					TargetTimestamp: m.GetTimestamp(),
+					SenderACI:       m.GetSenderAci(),
+				},
+			})
+		}
 	case *events.LoggedOut:
 		c.connected.Store(false)
 		c.emit(&Message{Type: EventLoggedOut, Err: e.Error})
@@ -84,6 +100,15 @@ func (c *Client) handleChatEvent(e *events.ChatEvent) {
 		}
 
 		c.emit(&Message{Type: EventPostEdited, Post: post, ConvID: convID, IsGroup: isGroup})
+	case *signalpb.TypingMessage:
+		if content.GetAction() == signalpb.TypingMessage_STARTED {
+			c.emit(&Message{
+				Type:    EventTyping,
+				ConvID:  convID,
+				UserID:  senderACI,
+				IsGroup: isGroup,
+			})
+		}
 	}
 }
 

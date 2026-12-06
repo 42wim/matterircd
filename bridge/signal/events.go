@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/42wim/matterircd/bridge"
 	"github.com/matterbridge/signalclient"
@@ -43,6 +44,8 @@ func (s *Signal) dispatchClientMessage(msg *signalclient.Message) {
 		s.handleReaction(msg, true)
 	case signalclient.EventReactionRemoved:
 		s.handleReaction(msg, false)
+	case signalclient.EventTyping:
+		s.handleTyping(msg)
 	case signalclient.EventContactUpdate:
 		s.rebuildNames()
 	case signalclient.EventGroupUpdate:
@@ -73,6 +76,35 @@ func (s *Signal) sendEvent(ev *bridge.Event) {
 	case s.eventChan <- ev:
 	case <-s.done:
 	}
+}
+
+func (s *Signal) handleTyping(msg *signalclient.Message) {
+	if !s.cfg.Current().EnableTyping || msg.ConvID == "" || msg.UserID == "" {
+		return
+	}
+
+	sender := s.GetUser(s.ctx, msg.UserID)
+	if sender == nil || sender.Me {
+		return
+	}
+
+	channelType := "D"
+	receiver := s.GetMe()
+
+	if msg.IsGroup {
+		channelType = "G"
+		receiver = nil
+	}
+
+	s.sendEvent(&bridge.Event{
+		Type: "typing",
+		Data: &bridge.TypingEvent{
+			ChannelID:   msg.ConvID,
+			ChannelType: channelType,
+			Receiver:    receiver,
+			Sender:      sender,
+		},
+	})
 }
 
 func (s *Signal) handleGroupUpdate(msg *signalclient.Message) {
@@ -245,6 +277,11 @@ func (s *Signal) handlePosted(msg *signalclient.Message) {
 	}
 
 	if me := s.sc.Me(); me != nil && post.SenderACI == me.ACI && s.sc.IsOwnMessageEcho(post.ConvID, post.Timestamp) {
+		if post.ExpiresInSeconds > 0 {
+			msgID := encodeSignalID(post.ConvID, post.SenderACI, post.Timestamp)
+			s.history.setExpiry(post.ConvID, msgID, time.Now().Add(time.Duration(post.ExpiresInSeconds)*time.Second))
+		}
+
 		return
 	}
 
@@ -387,8 +424,15 @@ func (s *Signal) emitChatPost(post *signalclient.ChatMessage, eventType string) 
 
 	createAt := int64(post.Timestamp) //nolint:gosec // Unix millisecond timestamps fit in int64.
 
+	var expiresAt time.Time
+	if post.ExpiresInSeconds > 0 {
+		expiresAt = time.Now().Add(time.Duration(post.ExpiresInSeconds) * time.Second)
+	}
+
+	var ev *bridge.Event
+
 	if post.IsGroup {
-		s.sendEvent(&bridge.Event{
+		ev = &bridge.Event{
 			Type: "channel_message",
 			Data: &bridge.ChannelMessageEvent{
 				Text:        text,
@@ -400,29 +444,50 @@ func (s *Signal) emitChatPost(post *signalclient.ChatMessage, eventType string) 
 				Event:       eventType,
 				CreateAt:    createAt,
 			},
-		})
+		}
+	} else {
+		receiver := s.GetMe()
+		if sender.Me && !post.IsSelfNote {
+			receiver = s.GetUser(s.ctx, post.ConvID)
+		}
+
+		ev = &bridge.Event{
+			Type: "direct_message",
+			Data: &bridge.DirectMessageEvent{
+				Text:      text,
+				ChannelID: post.ConvID,
+				Sender:    sender,
+				Receiver:  receiver,
+				MessageID: msgID,
+				ParentID:  parentID,
+				Event:     eventType,
+				CreateAt:  createAt,
+			},
+		}
+	}
+
+	s.recordHistory(post.ConvID, eventType, historyEntry{
+		event:     ev,
+		msgID:     msgID,
+		parentID:  parentID,
+		text:      text,
+		authorACI: post.SenderACI,
+		timestamp: ts,
+		createAt:  createAt,
+		expiresAt: expiresAt,
+	})
+
+	s.sendEvent(ev)
+}
+
+func (s *Signal) recordHistory(convID, eventType string, entry historyEntry) {
+	if eventType == "post_edited" || eventType == "post_deleted" {
+		s.history.update(convID, entry)
 
 		return
 	}
 
-	receiver := s.GetMe()
-	if sender.Me && !post.IsSelfNote {
-		receiver = s.GetUser(s.ctx, post.ConvID)
-	}
-
-	s.sendEvent(&bridge.Event{
-		Type: "direct_message",
-		Data: &bridge.DirectMessageEvent{
-			Text:      text,
-			ChannelID: post.ConvID,
-			Sender:    sender,
-			Receiver:  receiver,
-			MessageID: msgID,
-			ParentID:  parentID,
-			Event:     eventType,
-			CreateAt:  createAt,
-		},
-	})
+	s.history.add(convID, entry)
 }
 
 func formatAttachmentMetadata(atts []signalclient.Attachment) string {

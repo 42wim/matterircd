@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/42wim/matterircd/bridge"
 	"github.com/42wim/matterircd/config"
@@ -48,6 +49,10 @@ type Signal struct {
 
 	msgLastSentCache *lru.Cache[string, string]
 	msgMetaCache     *lru.Cache[string, msgMeta]
+	history          *historyStore
+
+	typingMu   sync.Mutex
+	lastTyping map[string]time.Time
 
 	namesMu        sync.RWMutex
 	chanByID       map[string]string
@@ -148,6 +153,8 @@ func New(
 		nickByACI:      make(map[string]string),
 		aciByNick:      make(map[string]string),
 		groupSnapshots: make(map[string]*signalclient.Group),
+		history:        newHistoryStore(rc.Signal.HistoryMaxPerChannel),
+		lastTyping:     make(map[string]time.Time),
 	}
 
 	s.msgLastSentCache, _ = lru.New[string, string](128)
@@ -348,7 +355,7 @@ func (s *Signal) sendDM(ctx context.Context, userID, quotePostID, text string) (
 		return "", err
 	}
 
-	return s.recordSentMessage(userID, false, ts, text), nil
+	return s.recordSentMessage(userID, false, ts, text, s.NormalizePostID(quotePostID)), nil
 }
 
 func (s *Signal) sendGroup(ctx context.Context, channelID, quotePostID, text string) (string, error) {
@@ -375,10 +382,11 @@ func (s *Signal) sendGroup(ctx context.Context, channelID, quotePostID, text str
 		return "", err
 	}
 
-	return s.recordSentMessage(channelID, true, ts, text), nil
+	return s.recordSentMessage(channelID, true, ts, text, s.NormalizePostID(quotePostID)), nil
 }
 
-func (s *Signal) recordSentMessage(convID string, isGroup bool, ts uint64, text string) string {
+//nolint:funlen
+func (s *Signal) recordSentMessage(convID string, isGroup bool, ts uint64, text, parentID string) string {
 	me := s.GetMe()
 	authorACI := ""
 
@@ -398,6 +406,52 @@ func (s *Signal) recordSentMessage(convID string, isGroup bool, ts uint64, text 
 		isGroup:   isGroup,
 	})
 	s.msgLastSentCache.Add(id, text)
+
+	if me != nil {
+		createAt := int64(ts) //nolint:gosec // Unix millisecond timestamps fit in int64.
+
+		var ev *bridge.Event
+		if isGroup {
+			ev = &bridge.Event{
+				Type: "channel_message",
+				Data: &bridge.ChannelMessageEvent{
+					Text:        text,
+					ChannelID:   convID,
+					Sender:      me,
+					ChannelType: "G",
+					MessageID:   id,
+					ParentID:    parentID,
+					Event:       "posted",
+					CreateAt:    createAt,
+				},
+			}
+		} else {
+			receiver := s.GetUser(s.ctx, convID)
+			ev = &bridge.Event{
+				Type: "direct_message",
+				Data: &bridge.DirectMessageEvent{
+					Text:      text,
+					ChannelID: convID,
+					Sender:    me,
+					Receiver:  receiver,
+					MessageID: id,
+					ParentID:  parentID,
+					Event:     "posted",
+					CreateAt:  createAt,
+				},
+			}
+		}
+
+		s.history.add(convID, historyEntry{
+			event:     ev,
+			msgID:     id,
+			parentID:  parentID,
+			text:      text,
+			authorACI: authorACI,
+			timestamp: ts,
+			createAt:  createAt,
+		})
+	}
 
 	return id
 }
@@ -1078,12 +1132,12 @@ func (s *Signal) IsDMChannelName(channelName string) bool {
 }
 
 func (s *Signal) GetTeamName(_ context.Context, _ string) string { return "" }
-func (s *Signal) GetPostsSince(_ context.Context, _ string, _ int64) []*bridge.Event {
-	return []*bridge.Event{}
+func (s *Signal) GetPostsSince(_ context.Context, channelID string, since int64) []*bridge.Event {
+	return s.history.getSince(channelID, since)
 }
 
-func (s *Signal) GetPosts(_ context.Context, _ string, _ int) []*bridge.Event {
-	return []*bridge.Event{}
+func (s *Signal) GetPosts(_ context.Context, channelID string, limit int) []*bridge.Event {
+	return s.history.getRecent(channelID, limit)
 }
 
 func (s *Signal) GetPostChannelID(_ context.Context, postID string) string {
@@ -1096,13 +1150,17 @@ func (s *Signal) GetPostChannelID(_ context.Context, postID string) string {
 }
 func (s *Signal) GetPostSizeLimit() int { return defaultPostSizeLimit }
 
-func (s *Signal) GetPostThread(_ context.Context, _ string) []*bridge.Event { return []*bridge.Event{} }
-
-func (s *Signal) GetReplayEvents(_ context.Context, _ string, _ int64) []*bridge.Event {
-	return []*bridge.Event{}
+func (s *Signal) GetPostThread(_ context.Context, postID string) []*bridge.Event {
+	return s.history.getThread(s.NormalizePostID(postID))
 }
 
-func (s *Signal) SearchPosts(_ context.Context, _ string) []*bridge.Event { return []*bridge.Event{} }
+func (s *Signal) GetReplayEvents(_ context.Context, channelID string, since int64) []*bridge.Event {
+	return s.history.getSince(channelID, since)
+}
+
+func (s *Signal) SearchPosts(_ context.Context, query string) []*bridge.Event {
+	return s.history.search(query)
+}
 
 func (s *Signal) GetFilesInfo(_ context.Context, _ []string) []*bridge.File {
 	return nil
@@ -1134,4 +1192,61 @@ func (s *Signal) NormalizePostID(msgID string) string {
 	return ""
 }
 
-func (s *Signal) SendTyping(_ context.Context, _ string) {}
+const typingDebounceInterval = 5 * time.Second
+
+func (s *Signal) SendTyping(ctx context.Context, target string) {
+	rc := s.cfg.Current()
+	if s.sc == nil || target == "" || !rc.EnableTyping || rc.DisableSendTyping {
+		return
+	}
+
+	convID := s.resolveTypingTarget(ctx, target)
+	if convID == "" {
+		return
+	}
+
+	now := time.Now()
+
+	s.typingMu.Lock()
+	for id, last := range s.lastTyping {
+		if now.Sub(last) >= typingDebounceInterval {
+			delete(s.lastTyping, id)
+		}
+	}
+
+	if last, ok := s.lastTyping[convID]; ok && now.Sub(last) < typingDebounceInterval {
+		s.typingMu.Unlock()
+
+		return
+	}
+
+	s.lastTyping[convID] = now
+	s.typingMu.Unlock()
+
+	isGroup := s.sc.GetGroup(convID) != nil
+
+	err := s.sc.SendTyping(ctx, convID, isGroup, true)
+	if err != nil {
+		logger.Debugf("SendTyping(%s) failed: %v", convID, err)
+	}
+}
+
+func (s *Signal) resolveTypingTarget(ctx context.Context, target string) string {
+	clean := strings.TrimSpace(target)
+	if clean == "" {
+		return ""
+	}
+
+	switch {
+	case strings.HasPrefix(clean, "@@"):
+		return s.GetPostChannelID(ctx, clean)
+	case strings.HasPrefix(clean, "#"):
+		return s.GetChannelID(ctx, clean, "")
+	default:
+		if s.sc.GetGroup(clean) != nil {
+			return clean
+		}
+
+		return s.resolveUserACI(clean)
+	}
+}

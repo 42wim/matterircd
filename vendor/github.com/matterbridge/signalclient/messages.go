@@ -4,6 +4,7 @@ package signalclient
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"strconv"
@@ -197,6 +198,59 @@ func (c *Client) SendReaction(ctx context.Context, convID string, isGroup bool, 
 	}
 
 	return c.sendDirectContent(ctx, convID, ts, content)
+}
+
+// SendTyping sends a Signal typing indicator (started or stopped) to a DM or group.
+func (c *Client) SendTyping(ctx context.Context, convID string, isGroup, started bool) error {
+	ts := uint64(time.Now().UnixMilli())
+	action := signalpb.TypingMessage_STOPPED
+
+	if started {
+		action = signalpb.TypingMessage_STARTED
+	}
+
+	tm := &signalpb.TypingMessage{
+		Timestamp: new(ts),
+		Action:    new(action),
+	}
+
+	if isGroup {
+		rawID, err := base64.StdEncoding.DecodeString(convID)
+		if err != nil {
+			return fmt.Errorf("signalclient: invalid group ID %q: %w", convID, err)
+		}
+
+		tm.GroupId = rawID
+	}
+
+	content := &signalpb.Content{
+		Content: &signalpb.Content_TypingMessage{TypingMessage: tm},
+	}
+
+	if isGroup {
+		return c.sendGroupContent(ctx, convID, ts, content)
+	}
+
+	return c.sendDirectContent(ctx, convID, ts, content)
+}
+
+// SendReadReceipt sends a Signal READ receipt to senderACI for the given message timestamps.
+func (c *Client) SendReadReceipt(ctx context.Context, senderACI string, timestamps []uint64) error {
+	if senderACI == "" || len(timestamps) == 0 {
+		return nil
+	}
+
+	ts := uint64(time.Now().UnixMilli())
+	content := &signalpb.Content{
+		Content: &signalpb.Content_ReceiptMessage{
+			ReceiptMessage: &signalpb.ReceiptMessage{
+				Type:      new(signalpb.ReceiptMessage_READ),
+				Timestamp: timestamps,
+			},
+		},
+	}
+
+	return c.sendDirectContent(ctx, senderACI, ts, content)
 }
 
 func (c *Client) sendDirectContent(ctx context.Context, peerACI string, ts uint64, content *signalpb.Content) error {
