@@ -10,7 +10,15 @@ import (
 	"time"
 
 	"github.com/42wim/matterircd/bridge"
+	"github.com/42wim/matterircd/utils"
 	"github.com/matterbridge/signalclient"
+)
+
+const (
+	eventPostEdited     = "post_edited"
+	eventPostDeleted    = "post_deleted"
+	eventChannelMessage = "channel_message"
+	eventDirectMessage  = "direct_message"
 )
 
 func (s *Signal) handleSignal() {
@@ -303,7 +311,7 @@ func (s *Signal) handlePostEdited(msg *signalclient.Message) {
 		}
 	}
 
-	s.emitChatPost(post, "post_edited")
+	s.emitChatPost(post, eventPostEdited)
 }
 
 func (s *Signal) handleReaction(msg *signalclient.Message, added bool) {
@@ -379,7 +387,20 @@ func (s *Signal) handlePostDeleted(msg *signalclient.Message) {
 	}
 
 	post.Text = "(message deleted)"
-	s.emitChatPost(post, "post_deleted")
+	s.emitChatPost(post, eventPostDeleted)
+}
+
+func (s *Signal) appendActionSuffix(text, eventType string) string {
+	useUnicode := s.cfg.Signal().Formatter.Unicode
+
+	switch eventType {
+	case eventPostEdited:
+		return utils.AppendMessageSuffix(text, utils.FormatActionSuffix(utils.SuffixEdited, useUnicode))
+	case eventPostDeleted:
+		return utils.AppendMessageSuffix(text, utils.FormatActionSuffix(utils.SuffixDeleted, useUnicode))
+	default:
+		return text
+	}
 }
 
 //nolint:funlen
@@ -403,8 +424,10 @@ func (s *Signal) emitChatPost(post *signalclient.ChatMessage, eventType string) 
 		return
 	}
 
+	text = s.appendActionSuffix(text, eventType)
+
 	ts := post.Timestamp
-	if (eventType == "post_edited" || eventType == "post_deleted") && post.TargetTimestamp != 0 {
+	if (eventType == eventPostEdited || eventType == eventPostDeleted) && post.TargetTimestamp != 0 {
 		ts = post.TargetTimestamp
 	}
 
@@ -436,7 +459,7 @@ func (s *Signal) emitChatPost(post *signalclient.ChatMessage, eventType string) 
 
 	if post.IsGroup {
 		ev = &bridge.Event{
-			Type: "channel_message",
+			Type: eventChannelMessage,
 			Data: &bridge.ChannelMessageEvent{
 				Text:        text,
 				ChannelID:   post.ConvID,
@@ -455,7 +478,7 @@ func (s *Signal) emitChatPost(post *signalclient.ChatMessage, eventType string) 
 		}
 
 		ev = &bridge.Event{
-			Type: "direct_message",
+			Type: eventDirectMessage,
 			Data: &bridge.DirectMessageEvent{
 				Text:      text,
 				ChannelID: post.ConvID,
@@ -484,7 +507,7 @@ func (s *Signal) emitChatPost(post *signalclient.ChatMessage, eventType string) 
 }
 
 func (s *Signal) recordHistory(convID, eventType string, entry historyEntry) {
-	if eventType == "post_edited" || eventType == "post_deleted" {
+	if eventType == eventPostEdited || eventType == eventPostDeleted {
 		s.history.update(convID, entry)
 
 		return

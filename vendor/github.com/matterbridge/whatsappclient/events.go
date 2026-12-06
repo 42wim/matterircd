@@ -31,6 +31,8 @@ func (c *Client) handleWhatsAppEvent(rawEvt any) {
 		c.handleGroupInfoEvent(evt)
 	case *events.ChatPresence:
 		c.handleChatPresenceEvent(evt)
+	case *events.DeleteForMe:
+		c.handleDeleteForMeEvent(evt)
 	case *events.AppStateSyncComplete:
 		if c.presencePending.Load() && c.enablePresence.Load() {
 			c.announcePresenceAsync()
@@ -160,7 +162,7 @@ func (c *Client) handleMessageEvent(evt *events.Message) {
 
 	// Suppress our own outbound echoes already sent through this client.
 	sentKey := chatJID.String() + ":" + evt.Info.ID
-	if evt.Info.IsFromMe && c.sentCache.Contains(sentKey) {
+	if c.isOutboundEcho(evt, sentKey) {
 		return
 	}
 
@@ -185,6 +187,74 @@ func (c *Client) handleMessageEvent(evt *events.Message) {
 
 	c.emit(&Message{
 		Type:    EventPosted,
+		Post:    post,
+		ConvID:  post.ConvID,
+		UserID:  post.SenderJID,
+		IsGroup: post.IsGroup,
+	})
+}
+
+// isOutboundEcho reports whether evt is a self-echo of a message sent by this
+// client. Edits and revokes carry a non-empty Edit attribute and may reuse the
+// original message ID on the wire, so they are never suppressed via sentCache.
+func (c *Client) isOutboundEcho(evt *events.Message, sentKey string) bool {
+	if !evt.Info.IsFromMe || evt.IsEdit || evt.Info.Edit != types.EditAttributeEmpty {
+		return false
+	}
+
+	return c.sentCache.Contains(sentKey)
+}
+
+func (c *Client) handleDeleteForMeEvent(evt *events.DeleteForMe) {
+	if evt == nil || evt.FromFullSync || evt.MessageID == "" || isIgnoredJID(evt.ChatJID) {
+		return
+	}
+
+	ctx := c.eventCtx()
+	isGroup := evt.ChatJID.Server == types.GroupServer
+
+	chatJID := c.resolveChatJID(ctx, evt.ChatJID, types.EmptyJID, isGroup)
+	if chatJID.IsEmpty() {
+		return
+	}
+
+	me := c.Me()
+	if me == nil || me.JID == "" {
+		return
+	}
+
+	isSelfNote := !isGroup && chatJID.String() == me.JID
+
+	targetAuthorJID := me.JID
+
+	if !evt.IsFromMe {
+		if !evt.SenderJID.IsEmpty() {
+			resolved, _ := c.resolveCanonicalJID(ctx, evt.SenderJID, types.EmptyJID)
+			if !resolved.IsEmpty() {
+				targetAuthorJID = resolved.String()
+			}
+		} else if !isGroup {
+			targetAuthorJID = chatJID.String()
+		}
+	}
+
+	cacheKey := chatJID.String() + ":" + evt.MessageID
+	c.msgCache.Remove(cacheKey)
+	c.authorCache.Remove(cacheKey)
+
+	post := &ChatMessage{
+		ID:              evt.MessageID,
+		TargetID:        evt.MessageID,
+		TargetAuthorJID: targetAuthorJID,
+		Timestamp:       evt.Timestamp.UnixMilli(),
+		ConvID:          chatJID.String(),
+		IsGroup:         isGroup,
+		IsSelfNote:      isSelfNote,
+		SenderJID:       me.JID,
+	}
+
+	c.emit(&Message{
+		Type:    EventPostDeleted,
 		Post:    post,
 		ConvID:  post.ConvID,
 		UserID:  post.SenderJID,
@@ -229,6 +299,12 @@ func (c *Client) handleSpecialMessage(ctx context.Context, evt *events.Message, 
 
 	if encReact := msg.GetEncReactionMessage(); encReact != nil {
 		c.handleIncomingEncReaction(ctx, evt, chatJID, senderJID, isSelfNote, encReact)
+
+		return true
+	}
+
+	if secEnc := msg.GetSecretEncryptedMessage(); secEnc != nil && secEnc.GetSecretEncType() == waE2E.SecretEncryptedMessage_MESSAGE_EDIT {
+		c.handleIncomingSecretEdit(ctx, evt, chatJID, senderJID, isSelfNote, secEnc)
 
 		return true
 	}
@@ -287,6 +363,48 @@ func (c *Client) handleIncomingEncReaction(
 	c.handleIncomingReaction(ctx, evt, chatJID, senderJID, isSelfNote, react)
 }
 
+func (c *Client) handleIncomingSecretEdit(
+	ctx context.Context,
+	evt *events.Message,
+	chatJID, senderJID types.JID,
+	isSelfNote bool,
+	secEnc *waE2E.SecretEncryptedMessage,
+) {
+	c.RLock()
+	wa := c.wa
+	c.RUnlock()
+
+	if wa == nil {
+		return
+	}
+
+	decrypted, err := wa.DecryptSecretEncryptedMessage(ctx, evt)
+	if err != nil {
+		c.logger.Debugf("failed to decrypt WhatsApp secret edit in %s: %v", chatJID.String(), err)
+
+		return
+	}
+
+	protoMsg := decrypted.GetProtocolMessage()
+	if protoMsg == nil {
+		if ed := decrypted.GetEditedMessage().GetMessage(); ed != nil {
+			protoMsg = ed.GetProtocolMessage()
+		}
+	}
+
+	if protoMsg == nil {
+		protoMsg = &waE2E.ProtocolMessage{
+			Key:           secEnc.GetTargetMessageKey(),
+			Type:          waE2E.ProtocolMessage_MESSAGE_EDIT.Enum(),
+			EditedMessage: decrypted,
+		}
+	} else if protoMsg.GetKey() == nil {
+		protoMsg.Key = secEnc.GetTargetMessageKey()
+	}
+
+	c.handleIncomingEdit(ctx, evt, chatJID, senderJID, isSelfNote, protoMsg)
+}
+
 func (c *Client) handleIncomingReaction(
 	ctx context.Context,
 	evt *events.Message,
@@ -340,7 +458,7 @@ func (c *Client) handleIncomingEdit(
 	}
 
 	cacheKey := chatJID.String() + ":" + targetID
-	if !c.matchesCachedAuthor(ctx, cacheKey, senderJID) {
+	if (!evt.Info.IsFromMe || !protoMsg.GetKey().GetFromMe()) && !c.matchesCachedAuthor(ctx, cacheKey, senderJID) {
 		c.logger.Debugf("ignoring WhatsApp edit for %s from unverified/non-author %s", targetID, senderJID.String())
 
 		return

@@ -448,7 +448,7 @@ func (s *Signal) recordSentMessage(convID string, isGroup bool, ts uint64, text,
 		var ev *bridge.Event
 		if isGroup {
 			ev = &bridge.Event{
-				Type: "channel_message",
+				Type: eventChannelMessage,
 				Data: &bridge.ChannelMessageEvent{
 					Text:        text,
 					ChannelID:   convID,
@@ -463,7 +463,7 @@ func (s *Signal) recordSentMessage(convID string, isGroup bool, ts uint64, text,
 		} else {
 			receiver := s.GetUser(s.ctx, convID)
 			ev = &bridge.Event{
-				Type: "direct_message",
+				Type: eventDirectMessage,
 				Data: &bridge.DirectMessageEvent{
 					Text:      text,
 					ChannelID: convID,
@@ -1108,7 +1108,14 @@ func (s *Signal) ModifyPost(ctx context.Context, msgID, text string) error {
 	}
 
 	if text == "" {
-		return s.sc.DeleteMessage(ctx, meta.convID, meta.isGroup, meta.timestamp)
+		err := s.sc.DeleteMessage(ctx, meta.convID, meta.isGroup, meta.timestamp)
+		if err != nil {
+			return err
+		}
+
+		s.updateLocalHistory(meta, "(message deleted)", eventPostDeleted)
+
+		return nil
 	}
 
 	body, mentions, styles := s.formatOutboundMessage(text, meta.convID, meta.isGroup)
@@ -1117,8 +1124,76 @@ func (s *Signal) ModifyPost(ctx context.Context, msgID, text string) error {
 		Mentions:   mentions,
 		TextStyles: styles,
 	})
+	if err != nil {
+		return err
+	}
 
-	return err
+	s.updateLocalHistory(meta, text, eventPostEdited)
+
+	return nil
+}
+
+func (s *Signal) updateLocalHistory(meta msgMeta, text, eventType string) {
+	if meta.convID == "" || meta.timestamp == 0 {
+		return
+	}
+
+	me := s.GetMe()
+	if me == nil {
+		return
+	}
+
+	id := encodeSignalID(meta.convID, meta.authorACI, meta.timestamp)
+	if id == "" {
+		id = strconv.FormatUint(meta.timestamp, 10)
+	}
+
+	text = s.appendActionSuffix(text, eventType)
+	now := time.Now().UnixMilli()
+
+	var ev *bridge.Event
+	if meta.isGroup {
+		ev = &bridge.Event{
+			Type: eventChannelMessage,
+			Data: &bridge.ChannelMessageEvent{
+				Text:        text,
+				ChannelID:   meta.convID,
+				Sender:      me,
+				ChannelType: "G",
+				MessageID:   id,
+				Event:       eventType,
+				CreateAt:    now,
+			},
+		}
+	} else {
+		receiver := s.GetUser(s.ctx, meta.convID)
+		ev = &bridge.Event{
+			Type: eventDirectMessage,
+			Data: &bridge.DirectMessageEvent{
+				Text:      text,
+				ChannelID: meta.convID,
+				Sender:    me,
+				Receiver:  receiver,
+				MessageID: id,
+				Event:     eventType,
+				CreateAt:  now,
+			},
+		}
+	}
+
+	if s.history != nil {
+		s.history.update(meta.convID, historyEntry{
+			event:     cloneBridgeEvent(ev),
+			msgID:     id,
+			text:      text,
+			authorACI: meta.authorACI,
+			createAt:  now,
+		})
+	}
+
+	if !s.cfg.Signal().DisableShowOwnModified {
+		s.sendEvent(ev)
+	}
 }
 
 func (s *Signal) GetPost(ctx context.Context, channelID, postID string) (*bridge.QuotedPost, error) {
