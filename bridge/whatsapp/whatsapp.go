@@ -1,0 +1,842 @@
+package whatsapp
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
+
+	"github.com/42wim/matterircd/bridge"
+	"github.com/42wim/matterircd/config"
+	lru "github.com/hashicorp/golang-lru/v2"
+	prefixed "github.com/matterbridge/logrus-prefixed-formatter"
+	"github.com/matterbridge/whatsappclient"
+	"github.com/sirupsen/logrus"
+)
+
+const (
+	protocolName         = "whatsapp"
+	defaultPostSizeLimit = 4096
+	defaultStateSaveFile = "matterircd-whatsapp.db"
+)
+
+type WhatsApp struct {
+	wc             *whatsappclient.Client
+	credentials    bridge.Credentials
+	eventChan      chan *bridge.Event
+	onWsDisconnect func(error)
+	connected      atomic.Bool
+	authExpired    atomic.Bool
+
+	done       chan struct{}
+	logoutOnce sync.Once
+
+	unregisterReloadHook func()
+
+	msgLastSentCache *lru.Cache[string, string]
+
+	namesMu   sync.RWMutex
+	chanByID  map[string]string
+	idByChan  map[string]string
+	nickByJID map[string]string
+	jidByNick map[string]string
+
+	cfg *config.Config
+
+	//nolint:containedctx // Tied to bridge lifecycle, matching bridge/mattermost and bridge/signal.
+	ctx    context.Context
+	cancel context.CancelFunc
+}
+
+var (
+	logger     *logrus.Entry
+	loggerOnce sync.Once
+)
+
+func initLogger(rc *config.RuntimeConfig) *logrus.Logger {
+	loggerOnce.Do(func() {
+		l := logrus.New()
+		l.SetFormatter(&prefixed.TextFormatter{
+			PrefixPadding: 13,
+			DisableColors: false,
+			FullTimestamp: true,
+		})
+		logger = l.WithFields(logrus.Fields{"prefix": "bridge/whatsapp"})
+	})
+
+	ourlog := logger.Logger
+	applyBridgeLogLevel(ourlog, rc)
+
+	return ourlog
+}
+
+func resolveStatePath(rc *config.RuntimeConfig) string {
+	if p := strings.TrimSpace(rc.WhatsApp.StateSaveFile); p != "" {
+		return p
+	}
+
+	return defaultStateSaveFile
+}
+
+// Link performs secondary-device QR provisioning for WhatsApp, persists the
+// linked device to StateSaveFile, and returns the linked user and generated
+// login password.
+func Link(
+	ctx context.Context,
+	cfg *config.Config,
+	deviceName string,
+	onLinkPrompt func(string),
+) (*whatsappclient.User, string, error) {
+	rc := cfg.Current()
+	initLogger(rc)
+
+	name := strings.TrimSpace(deviceName)
+	if name == "" {
+		name = strings.TrimSpace(rc.WhatsApp.DeviceName)
+	}
+
+	wc := whatsappclient.New(whatsappclient.Credentials{
+		StatePath:  resolveStatePath(rc),
+		DeviceName: name,
+	})
+	applyClientLogLevels(wc, rc)
+	wc.OnLinkPrompt = onLinkPrompt
+
+	return wc.Link(ctx, name)
+}
+
+// LinkWithPhone performs secondary-device pairing using an 8-digit phone-number
+// linking code for WhatsApp, persists the linked device to StateSaveFile, and
+// returns the linked user and generated login password.
+func LinkWithPhone(
+	ctx context.Context,
+	cfg *config.Config,
+	phoneNumber, deviceName string,
+	onPairCode func(string),
+) (*whatsappclient.User, string, error) {
+	rc := cfg.Current()
+	initLogger(rc)
+
+	name := strings.TrimSpace(deviceName)
+	if name == "" {
+		name = strings.TrimSpace(rc.WhatsApp.DeviceName)
+	}
+
+	wc := whatsappclient.New(whatsappclient.Credentials{
+		StatePath:  resolveStatePath(rc),
+		DeviceName: name,
+	})
+	applyClientLogLevels(wc, rc)
+	wc.OnPairCode = onPairCode
+
+	return wc.LinkWithPhone(ctx, phoneNumber, name)
+}
+
+// New logs in to WhatsApp using the linked device in StateSaveFile and returns
+// a bridge.Bridger plus the underlying whatsappclient.Client.
+//
+//nolint:funlen
+func New(
+	ctx context.Context,
+	cfg *config.Config,
+	cred bridge.Credentials,
+	eventChan chan *bridge.Event,
+	onWsConnect func(),
+	onWsDisconnect func(error),
+) (bridge.Bridger, *whatsappclient.Client, error) {
+	rc := cfg.Current()
+	ourlog := initLogger(rc)
+
+	bridgeCtx, bridgeCancel := context.WithCancel(ctx)
+
+	w := &WhatsApp{
+		credentials:    cred,
+		eventChan:      eventChan,
+		onWsDisconnect: onWsDisconnect,
+		cfg:            cfg,
+		done:           make(chan struct{}),
+		ctx:            bridgeCtx,
+		cancel:         bridgeCancel,
+		chanByID:       make(map[string]string),
+		idByChan:       make(map[string]string),
+		nickByJID:      make(map[string]string),
+		jidByNick:      make(map[string]string),
+	}
+
+	w.msgLastSentCache, _ = lru.New[string, string](128)
+
+	account := strings.TrimSpace(cred.Login)
+	if account == "" {
+		account = strings.TrimSpace(rc.WhatsApp.DefaultAccount)
+	}
+
+	wc := whatsappclient.New(whatsappclient.Credentials{
+		StatePath:  resolveStatePath(rc),
+		Account:    account,
+		Password:   cred.Pass,
+		DeviceName: rc.WhatsApp.DeviceName,
+	})
+	wc.OnConnect = func() {
+		if rc.WhatsApp.ForceSyncOnReconnect {
+			wc.SyncContacts(w.ctx)
+			wc.SyncGroups(w.ctx)
+			w.rebuildNames()
+		}
+
+		if onWsConnect != nil {
+			onWsConnect()
+		}
+	}
+	wc.OnDisconnect = func(err error) {
+		if errors.Is(err, whatsappclient.ErrAuthExpired) || errors.Is(err, whatsappclient.ErrClientOutdated) {
+			w.handleAuthExpired(err)
+
+			return
+		}
+
+		if onWsDisconnect != nil {
+			onWsDisconnect(err)
+		}
+	}
+
+	setBridgeLogLevels := func(rc *config.RuntimeConfig) {
+		applyBridgeLogLevel(ourlog, rc)
+		applyClientLogLevels(wc, rc)
+	}
+
+	setBridgeLogLevels(rc)
+	w.unregisterReloadHook = cfg.RegisterReloadHook(setBridgeLogLevels)
+
+	err := wc.Login(bridgeCtx)
+	if err != nil {
+		w.unregisterReloadHook()
+		bridgeCancel()
+
+		return nil, nil, err
+	}
+
+	w.wc = wc
+	w.connected.Store(true)
+	w.rebuildNames()
+
+	go w.handleWhatsApp()
+
+	return w, wc, nil
+}
+
+func applyBridgeLogLevel(ourlog *logrus.Logger, rc *config.RuntimeConfig) {
+	switch {
+	case rc.Trace:
+		ourlog.SetLevel(logrus.TraceLevel)
+	case rc.Debug:
+		ourlog.SetLevel(logrus.DebugLevel)
+	default:
+		ourlog.SetLevel(logrus.InfoLevel)
+	}
+}
+
+func applyClientLogLevels(wc *whatsappclient.Client, rc *config.RuntimeConfig) {
+	wc.SetLogLevel("info")
+
+	if rc.WhatsApp.ClientLogLevel != "" {
+		logger.Infof("enabling whatsappclient logging: level: %s", rc.WhatsApp.ClientLogLevel)
+		wc.SetLogLevel(strings.ToLower(rc.WhatsApp.ClientLogLevel))
+	}
+
+	wc.SetLogAPICalls("error")
+
+	if rc.Profiling {
+		if rc.Trace {
+			logger.Infof("enabling whatsappclient API logging: level: trace")
+			wc.SetLogAPICalls("trace")
+		} else if rc.Debug {
+			logger.Infof("enabling whatsappclient API logging: level: warn")
+			wc.SetLogAPICalls("warn")
+		}
+	}
+}
+
+func (w *WhatsApp) Protocol() string {
+	return protocolName
+}
+
+func (w *WhatsApp) handleAuthExpired(err error) {
+	if !w.authExpired.CompareAndSwap(false, true) {
+		return
+	}
+
+	w.connected.Store(false)
+
+	if err == nil {
+		err = whatsappclient.ErrAuthExpired
+	}
+
+	if w.onWsDisconnect != nil {
+		w.onWsDisconnect(bridge.WrapAuthExpired(err))
+	}
+}
+
+func (w *WhatsApp) Connected() bool {
+	return w.connected.Load() && !w.authExpired.Load() && w.wc != nil && w.wc.Connected()
+}
+
+func (w *WhatsApp) Logout(ctx context.Context) error {
+	var err error
+
+	w.logoutOnce.Do(func() {
+		w.connected.Store(false)
+
+		if w.unregisterReloadHook != nil {
+			w.unregisterReloadHook()
+		}
+
+		close(w.done)
+		w.cancel()
+
+		if w.wc != nil {
+			err = w.wc.Logout(ctx)
+		}
+	})
+
+	return err
+}
+
+func (w *WhatsApp) Ping(ctx context.Context, _ ...string) error {
+	if w.wc == nil {
+		return errors.New("whatsapp: not connected")
+	}
+
+	return w.wc.Ping(ctx)
+}
+
+func (w *WhatsApp) Config() any {
+	return w.cfg.WhatsApp()
+}
+
+func (w *WhatsApp) BridgeConfig() *config.BridgeConfig {
+	return &w.cfg.WhatsApp().Bridge
+}
+
+func (w *WhatsApp) FormatterConfig() *config.FormatterConfig {
+	return &w.cfg.WhatsApp().Formatter
+}
+
+func (w *WhatsApp) SharedConfig() *config.SharedConfig {
+	return &w.cfg.WhatsApp().SharedConfig
+}
+
+func (w *WhatsApp) UpdateChannels(ctx context.Context) error {
+	if w.wc == nil {
+		return nil
+	}
+
+	w.wc.SyncContacts(ctx)
+	w.wc.SyncGroups(ctx)
+	w.rebuildNames()
+
+	return nil
+}
+
+func (w *WhatsApp) MsgUser(ctx context.Context, userID, text string) (string, error) {
+	if w.wc == nil {
+		return "", errors.New("whatsapp: not connected")
+	}
+
+	targetJID := w.resolveUserJID(userID)
+	if targetJID == "" {
+		return "", fmt.Errorf("whatsapp: unknown user %q", userID)
+	}
+
+	post, err := w.wc.SendDirectMessage(ctx, targetJID, text)
+	if err != nil {
+		return "", err
+	}
+
+	if post != nil && post.ID != "" {
+		w.msgLastSentCache.Add(post.ID, text)
+
+		return post.ID, nil
+	}
+
+	return "", nil
+}
+
+func (w *WhatsApp) MsgUserThread(ctx context.Context, userID, _, text string) (string, error) {
+	return w.MsgUser(ctx, userID, text)
+}
+
+func (w *WhatsApp) MsgChannel(ctx context.Context, channelID, text string) (string, error) {
+	if w.wc == nil {
+		return "", errors.New("whatsapp: not connected")
+	}
+
+	if w.IsDMChannelName(channelID) {
+		return w.MsgUser(ctx, channelID, text)
+	}
+
+	post, err := w.wc.SendGroupMessage(ctx, channelID, text)
+	if err != nil {
+		return "", err
+	}
+
+	if post != nil && post.ID != "" {
+		w.msgLastSentCache.Add(post.ID, text)
+
+		return post.ID, nil
+	}
+
+	return "", nil
+}
+
+func (w *WhatsApp) MsgChannelThread(ctx context.Context, channelID, _, text string) (string, error) {
+	return w.MsgChannel(ctx, channelID, text)
+}
+
+func (w *WhatsApp) GetMe() *bridge.UserInfo {
+	if w.wc == nil {
+		return &bridge.UserInfo{Me: true}
+	}
+
+	me := w.wc.Me()
+	if me == nil {
+		return &bridge.UserInfo{Me: true}
+	}
+
+	return w.userToBridgeInfo(me)
+}
+
+func (w *WhatsApp) GetUsers() []*bridge.UserInfo {
+	if w.wc == nil {
+		return nil
+	}
+
+	users := w.wc.GetUsers()
+	out := make([]*bridge.UserInfo, 0, len(users))
+
+	for _, u := range users {
+		out = append(out, w.userToBridgeInfo(u))
+	}
+
+	return out
+}
+
+func (w *WhatsApp) GetUser(_ context.Context, userID string) *bridge.UserInfo {
+	if w.wc == nil || userID == "" {
+		return nil
+	}
+
+	u := w.wc.GetUser(userID)
+	if u == nil {
+		return &bridge.UserInfo{
+			Nick:     shortJID(userID),
+			User:     userID,
+			Username: userID,
+			Host:     protocolName,
+			Ghost:    true,
+		}
+	}
+
+	return w.userToBridgeInfo(u)
+}
+
+func (w *WhatsApp) GetUserByUsername(ctx context.Context, username string) *bridge.UserInfo {
+	if w.wc == nil || username == "" {
+		return nil
+	}
+
+	if jid := w.jidByIRCNick(username); jid != "" {
+		return w.GetUser(ctx, jid)
+	}
+
+	if u := w.wc.GetUser(username); u != nil {
+		return w.userToBridgeInfo(u)
+	}
+
+	return nil
+}
+
+func (w *WhatsApp) GetUserCount() int {
+	if w.wc == nil {
+		return 0
+	}
+
+	return len(w.wc.GetUsers())
+}
+
+func (w *WhatsApp) SearchUsers(_ context.Context, query string) ([]*bridge.UserInfo, error) {
+	q := strings.ToLower(strings.TrimSpace(query))
+	users := w.GetUsers()
+	out := make([]*bridge.UserInfo, 0)
+
+	for _, u := range users {
+		if q == "" ||
+			strings.Contains(strings.ToLower(u.Nick), q) ||
+			strings.Contains(strings.ToLower(u.DisplayName), q) ||
+			strings.Contains(strings.ToLower(u.Username), q) {
+			out = append(out, u)
+		}
+	}
+
+	return out, nil
+}
+
+func (w *WhatsApp) GetChannels() []*bridge.ChannelInfo {
+	if w.wc == nil {
+		return nil
+	}
+
+	groups := w.wc.GetGroups()
+	out := make([]*bridge.ChannelInfo, 0, len(groups))
+
+	for _, g := range groups {
+		out = append(out, &bridge.ChannelInfo{
+			Name:        w.channelNameByID(g.ID),
+			ID:          g.ID,
+			Private:     true,
+			DisplayName: g.Title,
+		})
+	}
+
+	return out
+}
+
+func (w *WhatsApp) GetChannel(_ context.Context, channelID string) (*bridge.ChannelInfo, error) {
+	if w.wc == nil {
+		return nil, errors.New("whatsapp: not connected")
+	}
+
+	if g := w.wc.GetGroup(channelID); g != nil {
+		return &bridge.ChannelInfo{
+			Name:        w.channelNameByID(g.ID),
+			ID:          g.ID,
+			Private:     true,
+			DisplayName: g.Title,
+		}, nil
+	}
+
+	if u := w.wc.GetUser(channelID); u != nil && u.JID != "" {
+		return &bridge.ChannelInfo{
+			Name:        u.JID,
+			ID:          u.JID,
+			DM:          true,
+			Private:     true,
+			DisplayName: w.nickByUserJID(u.JID),
+		}, nil
+	}
+
+	if me := w.wc.Me(); me != nil && me.JID != "" && channelID == me.JID {
+		return &bridge.ChannelInfo{
+			Name:        me.JID,
+			ID:          me.JID,
+			DM:          true,
+			Private:     true,
+			DisplayName: w.nickByUserJID(me.JID),
+		}, nil
+	}
+
+	return nil, fmt.Errorf("whatsapp: channel %q not found", channelID)
+}
+
+func (w *WhatsApp) GetChannelCount() int {
+	if w.wc == nil {
+		return 0
+	}
+
+	return len(w.wc.GetGroups())
+}
+
+func (w *WhatsApp) GetChannelName(_ context.Context, channelID string) string {
+	if channelID == "" || strings.HasPrefix(channelID, "&") || strings.HasPrefix(channelID, "#") {
+		return channelID
+	}
+
+	if w.IsDMChannelName(channelID) {
+		return channelID
+	}
+
+	return "#" + w.channelNameByID(channelID)
+}
+
+func (w *WhatsApp) GetChannelID(_ context.Context, name, _ string) string {
+	clean := strings.TrimPrefix(name, "#")
+	if clean == "" {
+		return ""
+	}
+
+	if id := w.channelIDByName(clean); id != "" {
+		return id
+	}
+
+	if w.wc != nil {
+		if w.wc.GetGroup(clean) != nil {
+			return clean
+		}
+
+		if u := w.wc.GetUser(clean); u != nil && u.JID != "" {
+			return u.JID
+		}
+
+		if me := w.wc.Me(); me != nil && me.JID != "" && clean == me.JID {
+			return me.JID
+		}
+	}
+
+	if jid := w.jidByIRCNick(clean); jid != "" {
+		return jid
+	}
+
+	return ""
+}
+
+func (w *WhatsApp) GetChannelUsers(ctx context.Context, channelID string) ([]*bridge.UserInfo, error) {
+	if w.wc == nil {
+		return nil, nil
+	}
+
+	g := w.wc.GetGroup(channelID)
+	if g == nil {
+		return nil, nil
+	}
+
+	out := make([]*bridge.UserInfo, 0, len(g.Members))
+	for _, jid := range g.Members {
+		if u := w.GetUser(ctx, jid); u != nil {
+			out = append(out, u)
+		}
+	}
+
+	return out, nil
+}
+
+func (w *WhatsApp) IsChannelMember(channelID string) bool {
+	if w.wc == nil {
+		return false
+	}
+
+	return w.wc.GetGroup(channelID) != nil
+}
+
+func (w *WhatsApp) GetUserChannels(_ context.Context, userID string) ([]string, error) {
+	if w.wc == nil {
+		return nil, nil
+	}
+
+	groups := w.wc.GetGroups()
+	out := make([]string, 0)
+
+	for _, g := range groups {
+		if slices.Contains(g.Members, userID) {
+			out = append(out, w.channelNameByID(g.ID))
+		}
+	}
+
+	return out, nil
+}
+
+func (w *WhatsApp) List(_ context.Context) (map[string]string, error) {
+	out := make(map[string]string)
+
+	for _, g := range w.wc.GetGroups() {
+		out["#"+w.channelNameByID(g.ID)] = g.Description
+	}
+
+	return out, nil
+}
+
+func (w *WhatsApp) Join(ctx context.Context, channelName string) (string, string, error) {
+	clean := strings.TrimPrefix(channelName, "#")
+
+	id := w.channelIDByName(clean)
+	if id == "" {
+		return "", "", fmt.Errorf("whatsapp: unknown group %q", channelName)
+	}
+
+	return id, w.Topic(ctx, id), nil
+}
+
+func (w *WhatsApp) Part(_ context.Context, _ string) error {
+	if w.cfg.WhatsApp().Bridge.PartFake {
+		return nil
+	}
+
+	return errors.New("whatsapp: leaving groups is not implemented yet")
+}
+
+func (w *WhatsApp) Topic(_ context.Context, channelID string) string {
+	if w.wc == nil {
+		return ""
+	}
+
+	if g := w.wc.GetGroup(channelID); g != nil {
+		return g.Description
+	}
+
+	return ""
+}
+
+func (w *WhatsApp) SetTopic(_ context.Context, _, _ string) error {
+	return errors.New("whatsapp: setting group topic is not implemented yet")
+}
+
+func (w *WhatsApp) Invite(_ context.Context, _, _ string) error {
+	return errors.New("whatsapp: inviting users to groups is not implemented yet")
+}
+
+func (w *WhatsApp) Kick(_ context.Context, _, _ string) error {
+	return errors.New("whatsapp: removing users from groups is not implemented yet")
+}
+
+func (w *WhatsApp) Nick(_ context.Context, _ string) error {
+	return errors.New("whatsapp: changing profile nick is not implemented yet")
+}
+
+func (w *WhatsApp) CreateChannel(_ context.Context, _, _ string) (*bridge.ChannelInfo, error) {
+	return nil, errors.New("whatsapp: creating groups is not implemented yet")
+}
+
+func (w *WhatsApp) AddReaction(_ context.Context, _, _ string) error {
+	return errors.New("whatsapp: reactions are not implemented yet")
+}
+
+func (w *WhatsApp) RemoveReaction(_ context.Context, _, _ string) error {
+	return errors.New("whatsapp: reactions are not implemented yet")
+}
+
+func (w *WhatsApp) ModifyPost(_ context.Context, _, _ string) error {
+	return errors.New("whatsapp: editing or deleting messages is not implemented yet")
+}
+
+func (w *WhatsApp) resolveUserJID(username string) string {
+	clean := strings.TrimSpace(username)
+	if clean == "" {
+		return ""
+	}
+
+	if jid := w.jidByIRCNick(clean); jid != "" {
+		return jid
+	}
+
+	if w.wc != nil {
+		if u := w.wc.GetUser(clean); u != nil && u.JID != "" {
+			return u.JID
+		}
+	}
+
+	return clean
+}
+
+func (w *WhatsApp) HasCustomStatus(_ string) bool                          { return false }
+func (w *WhatsApp) IsOnline(_ string) bool                                 { return true }
+func (w *WhatsApp) StatusUser(_ context.Context, _ string) (string, error) { return "online", nil }
+func (w *WhatsApp) StatusUsers(_ context.Context) (map[string]string, error) {
+	return map[string]string{}, nil
+}
+func (w *WhatsApp) SetStatus(_ context.Context, _ string) error            { return nil }
+func (w *WhatsApp) GetLastViewedAt(_ context.Context, _ string) int64      { return 0 }
+func (w *WhatsApp) UpdateLastViewed(_ context.Context, _ string)           {}
+func (w *WhatsApp) UpdateLastViewedUser(_ context.Context, _ string) error { return nil }
+
+func (w *WhatsApp) GetDMChannelID(_ context.Context, userID string) string {
+	return userID
+}
+
+func (w *WhatsApp) GetDMChannelName(userID1, userID2 string) string {
+	me := w.GetMe()
+	if me != nil && userID1 == me.User {
+		return userID2
+	}
+
+	return userID1
+}
+
+func (w *WhatsApp) GetDMUser(ctx context.Context, channelName string) *bridge.UserInfo {
+	return w.GetUser(ctx, channelName)
+}
+
+func (w *WhatsApp) GetDMUserIDs(channelName string) (string, string, bool) {
+	me := w.GetMe()
+	if me == nil || channelName == "" {
+		return "", "", false
+	}
+
+	return me.User, channelName, true
+}
+
+func (w *WhatsApp) GetDMOtherUserID(channelName, myUserID string) (string, bool) {
+	if channelName == "" {
+		return "", false
+	}
+
+	if channelName == myUserID {
+		return myUserID, true
+	}
+
+	return channelName, true
+}
+
+func (w *WhatsApp) IsDMChannelName(channelName string) bool {
+	if w.wc == nil || channelName == "" {
+		return false
+	}
+
+	clean := strings.TrimPrefix(channelName, "#")
+	if w.wc.GetGroup(clean) != nil || w.channelIDByName(clean) != "" {
+		return false
+	}
+
+	return w.wc.GetUser(clean) != nil || w.jidByIRCNick(clean) != ""
+}
+
+func (w *WhatsApp) GetTeamName(_ context.Context, _ string) string { return "" }
+
+func (w *WhatsApp) GetPostsSince(_ context.Context, _ string, _ int64) []*bridge.Event {
+	return []*bridge.Event{}
+}
+
+func (w *WhatsApp) GetPosts(_ context.Context, _ string, _ int) []*bridge.Event {
+	return []*bridge.Event{}
+}
+
+func (w *WhatsApp) GetPostChannelID(_ context.Context, _ string) string { return "" }
+
+func (w *WhatsApp) GetPostSizeLimit() int { return defaultPostSizeLimit }
+
+func (w *WhatsApp) GetPostThread(_ context.Context, _ string) []*bridge.Event {
+	return []*bridge.Event{}
+}
+
+func (w *WhatsApp) GetReplayEvents(_ context.Context, _ string, _ int64) []*bridge.Event {
+	return []*bridge.Event{}
+}
+
+func (w *WhatsApp) SearchPosts(_ context.Context, _ string) []*bridge.Event {
+	return []*bridge.Event{}
+}
+
+func (w *WhatsApp) GetFilesInfo(_ context.Context, _ []string) []*bridge.File { return nil }
+
+func (w *WhatsApp) GetLastSentMsgs() []string {
+	if w.msgLastSentCache == nil {
+		return nil
+	}
+
+	keys := w.msgLastSentCache.Keys()
+	out := make([]string, 0, len(keys))
+
+	for _, k := range keys {
+		if v, ok := w.msgLastSentCache.Peek(k); ok {
+			out = append(out, "[@@"+k+"] "+v)
+		}
+	}
+
+	return out
+}
+
+func (w *WhatsApp) NormalizePostID(msgID string) string {
+	return strings.TrimPrefix(strings.TrimSpace(msgID), "@@")
+}
+
+func (w *WhatsApp) SendTyping(_ context.Context, _ string) {}

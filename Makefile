@@ -51,6 +51,7 @@ lint:
 	golangci-lint run vendor/github.com/matterbridge/rocketchatclient/
 	golangci-lint run vendor/github.com/matterbridge/slackclient/
 	golangci-lint run vendor/github.com/matterbridge/googlechatclient/
+	golangci-lint run vendor/github.com/matterbridge/whatsappclient/
 
 profiling: TMP_HEAP_FILE := $(shell mktemp /tmp/matterircd-heap.XXXXXX.pb.gz)
 profiling:
@@ -85,7 +86,8 @@ updatedeps:
 		github.com/matterbridge/rocketchatclient@master \
 		github.com/matterbridge/slackclient@master \
 		github.com/matterbridge/googlechatclient@master \
-		github.com/matterbridge/signalclient@master
+		github.com/matterbridge/signalclient@master \
+		github.com/matterbridge/whatsappclient@master
 	go mod tidy && go mod vendor
 	# https://github.com/alecthomas/chroma/pull/1344
 	git checkout -q vendor/github.com/alecthomas/chroma/v2/formatters/mirc.go

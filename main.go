@@ -219,6 +219,7 @@ func resolveProtoDBFiles(rc *config.RuntimeConfig, defaultFile string) map[strin
 		"googlechat": fallback(rc.GoogleChat.LastViewedSaveFile),
 		"rocketchat": fallback(rc.RocketChat.LastViewedSaveFile),
 		"signal":     fallback(rc.Signal.LastViewedSaveFile),
+		"whatsapp":   fallback(rc.WhatsApp.LastViewedSaveFile),
 	}
 }
 
@@ -237,6 +238,7 @@ func setupDBReloadHook(cfg *config.Config) {
 		{name: "googlechat", get: func(rc *config.RuntimeConfig) string { return rc.GoogleChat.LastViewedSaveFile }},
 		{name: "rocketchat", get: func(rc *config.RuntimeConfig) string { return rc.RocketChat.LastViewedSaveFile }},
 		{name: "signal", get: func(rc *config.RuntimeConfig) string { return rc.Signal.LastViewedSaveFile }},
+		{name: "whatsapp", get: func(rc *config.RuntimeConfig) string { return rc.WhatsApp.LastViewedSaveFile }},
 	}
 
 	rc := cfg.Current()
