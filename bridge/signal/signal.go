@@ -1287,6 +1287,10 @@ func (s *Signal) SendTyping(ctx context.Context, target string) {
 		return
 	}
 
+	if me := s.sc.Me(); me != nil && convID == me.ACI {
+		return
+	}
+
 	now := time.Now()
 
 	s.typingMu.Lock()
@@ -1319,16 +1323,9 @@ func (s *Signal) resolveTypingTarget(ctx context.Context, target string) string 
 		return ""
 	}
 
-	switch {
-	case strings.HasPrefix(clean, "@@"):
+	if strings.HasPrefix(clean, "@@") {
 		return s.GetPostChannelID(ctx, clean)
-	case strings.HasPrefix(clean, "#"):
-		return s.GetChannelID(ctx, clean, "")
-	default:
-		if s.sc.GetGroup(clean) != nil {
-			return clean
-		}
-
-		return s.resolveUserACI(clean)
 	}
+
+	return s.GetChannelID(ctx, clean, "")
 }
