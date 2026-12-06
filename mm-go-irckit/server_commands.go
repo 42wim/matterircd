@@ -2398,6 +2398,15 @@ func CmdWhois(s Server, u *User, msg *irc.Message) error {
 				})
 			}
 
+			if otherUser.Phone != "" {
+				r = append(r, &irc.Message{
+					Prefix:   s.Prefix(),
+					Params:   []string{u.Nick, other.Nick},
+					Command:  RPL_WHOISSPECIAL,
+					Trailing: "phone: " + sanitizeIRCTrailing(otherUser.Phone),
+				})
+			}
+
 			if otherUser.Directory != "" {
 				r = append(r, &irc.Message{
 					Prefix:   s.Prefix(),

@@ -144,6 +144,7 @@ func (s *Signal) userToBridgeInfo(u *signalclient.User) *bridge.UserInfo {
 		Real:        formatUserRealName(u, display),
 		DisplayName: display,
 		Username:    firstNonEmpty(u.Username, u.PhoneNumber, u.ACI),
+		Phone:       u.PhoneNumber,
 		Host:        protocolName,
 		Me:          u.Me,
 		Ghost:       !u.Me,
@@ -159,10 +160,6 @@ func formatUserRealName(u *signalclient.User, display string) string {
 
 	if u.Username != "" && !strings.EqualFold(u.Username, display) {
 		extras = append(extras, "@"+strings.TrimPrefix(u.Username, "@"))
-	}
-
-	if u.PhoneNumber != "" && u.PhoneNumber != display {
-		extras = append(extras, u.PhoneNumber)
 	}
 
 	if len(extras) == 0 {
