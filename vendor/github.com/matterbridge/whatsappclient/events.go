@@ -815,6 +815,12 @@ func (c *Client) handleGroupInfoEvent(evt *events.GroupInfo) {
 		if prev := c.Users.GetGroup(groupID); prev != nil {
 			g = c.applyGroupInfoDelta(ctx, prev, evt)
 			if me := c.Me(); me != nil && c.jidListContainsMe(ctx, evt.Leave, me) {
+				isMe := func(id string) bool {
+					return id == me.JID || (me.LID != "" && id == me.LID)
+				}
+				g.Members = slices.DeleteFunc(g.Members, isMe)
+				g.Admins = slices.DeleteFunc(g.Admins, isMe)
+
 				c.Users.DeleteGroup(groupID)
 			} else {
 				c.Users.SetGroup(g)

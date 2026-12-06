@@ -3,6 +3,7 @@ package googlechatclient
 import (
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	prefixed "github.com/matterbridge/logrus-prefixed-formatter"
@@ -33,8 +34,9 @@ func newLoggers() (*logrus.Logger, *logrus.Logger) {
 // apiLogTransport logs Google Chat API requests on the API logger without ever logging
 // query parameters, cookies, headers, or credentials.
 type apiLogTransport struct {
-	next   http.RoundTripper
-	logger *logrus.Entry
+	next                http.RoundTripper
+	logger              *logrus.Entry
+	rotateCookiesFailed atomic.Bool
 }
 
 func newAPILogTransport(next http.RoundTripper, logger *logrus.Entry) http.RoundTripper {
@@ -56,11 +58,33 @@ func (t *apiLogTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 
 	// Log only host + path; query strings can contain SID, csessionid, or attachment tokens.
 	target := req.URL.Host + req.URL.Path
+	isRotateCookies := req.URL.Path == "/RotateCookies"
 
 	if err != nil {
+		if isRotateCookies {
+			t.rotateCookiesFailed.Store(true)
+		}
+
 		t.logger.Warnf("%s %s: %s (%s)", req.Method, target, err, duration)
 
 		return resp, err
+	}
+
+	if isRotateCookies {
+		if resp.StatusCode != http.StatusOK {
+			t.rotateCookiesFailed.Store(true)
+			t.logger.Warnf("%s %s: %d (%s)", req.Method, target, resp.StatusCode, duration)
+
+			return resp, nil
+		}
+
+		if t.rotateCookiesFailed.Swap(false) {
+			t.logger.Warnf("%s %s: %d (%s) (recovered)", req.Method, target, resp.StatusCode, duration)
+		} else {
+			t.logger.Debugf("%s %s: %d (%s)", req.Method, target, resp.StatusCode, duration)
+		}
+
+		return resp, nil
 	}
 
 	if resp.StatusCode >= http.StatusBadRequest {

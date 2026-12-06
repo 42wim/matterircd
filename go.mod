@@ -9,7 +9,7 @@ require (
 	github.com/gorilla/websocket v1.5.3
 	github.com/hashicorp/golang-lru/v2 v2.0.7
 	github.com/kenshaw/emoji v0.6.2
-	github.com/matterbridge/googlechatclient v0.0.0-20261206050616-6068cb4501f5
+	github.com/matterbridge/googlechatclient v0.0.0-20261206204752-5c58bc4e5437
 	github.com/matterbridge/logrus-prefixed-formatter v0.5.3-0.20200523233437-d971309a77ba
 	github.com/matterbridge/matrixclient v0.0.0-20261206045402-398338dbbe34
 	github.com/matterbridge/matterclient v0.0.0-20261206044754-025e49f0ab0d
@@ -17,7 +17,7 @@ require (
 	github.com/matterbridge/rocketchatclient v0.0.0-20261206053533-9a95ca0d9cd4
 	github.com/matterbridge/signalclient v0.0.0-20261206184804-b0098ced196b
 	github.com/matterbridge/slackclient v0.0.0-20261206050456-bc6d31a22bee
-	github.com/matterbridge/whatsappclient v0.0.0-20261206195456-d50fc106fdec
+	github.com/matterbridge/whatsappclient v0.0.0-20261206204538-eb551b5e6e1e
 	github.com/mattermost/mattermost/server/public v0.6.1
 	github.com/mattn/go-mastodon v0.0.13
 	github.com/sirupsen/logrus v1.10.2
