@@ -889,7 +889,7 @@ func login(u *User, toUser *User, args []string, service string) {
 
 //nolint:funlen
 func replay(u *User, toUser *User, args []string, service string) {
-	if !slices.Contains([]string{serviceMattermost, serviceMatrix, serviceSlack, serviceMsTeams, serviceGoogleChat, serviceRocketChat, serviceSignal}, service) {
+	if !slices.Contains([]string{serviceMattermost, serviceMatrix, serviceSlack, serviceMsTeams, serviceGoogleChat, serviceRocketChat, serviceSignal, serviceWhatsApp}, service) {
 		u.MsgUser(toUser, "not implemented")
 		return
 	}
@@ -979,7 +979,7 @@ type postURLFormatter interface {
 
 //nolint:funlen,gocyclo
 func details(u *User, toUser *User, args []string, service string) {
-	if service != serviceMattermost && service != serviceMatrix && service != serviceSlack && service != serviceMsTeams && service != serviceGoogleChat && service != serviceRocketChat && service != serviceSignal {
+	if service != serviceMattermost && service != serviceMatrix && service != serviceSlack && service != serviceMsTeams && service != serviceGoogleChat && service != serviceRocketChat && service != serviceSignal && service != serviceWhatsApp {
 		u.MsgUser(toUser, "not implemented")
 		return
 	}
@@ -1001,7 +1001,7 @@ func details(u *User, toUser *User, args []string, service string) {
 	postlistURL := proto + "://" + u.Credentials.Server + "/" + u.Credentials.Team + "/pl/"
 
 	switch {
-	case service == serviceMatrix || service == serviceSlack || service == serviceMsTeams || service == serviceGoogleChat || service == serviceRocketChat || service == serviceSignal:
+	case service == serviceMatrix || service == serviceSlack || service == serviceMsTeams || service == serviceGoogleChat || service == serviceRocketChat || service == serviceSignal || service == serviceWhatsApp:
 		postID = u.br.NormalizePostID(strings.TrimPrefix(postID, "@@"))
 		postlistURL = ""
 
@@ -1011,7 +1011,7 @@ func details(u *User, toUser *User, args []string, service string) {
 			switch service {
 			case serviceMatrix:
 				u.MsgUser(toUser, "e.g. DETAILS $abc123...")
-			case serviceMsTeams, serviceSignal:
+			case serviceMsTeams, serviceSignal, serviceWhatsApp:
 				u.MsgUser(toUser, "e.g. DETAILS 0123456789abcdef")
 			case serviceGoogleChat:
 				u.MsgUser(toUser, "e.g. DETAILS AbC123_-xYz")
@@ -1108,7 +1108,7 @@ func details(u *User, toUser *User, args []string, service string) {
 }
 
 func isChatService(service string) bool {
-	return service == serviceMattermost || service == serviceMatrix || service == serviceSlack || service == serviceMsTeams || service == serviceGoogleChat || service == serviceRocketChat || service == serviceSignal
+	return service == serviceMattermost || service == serviceMatrix || service == serviceSlack || service == serviceMsTeams || service == serviceGoogleChat || service == serviceRocketChat || service == serviceSignal || service == serviceWhatsApp
 }
 
 func search(u *User, toUser *User, args []string, service string) {
@@ -1165,7 +1165,7 @@ func search(u *User, toUser *User, args []string, service string) {
 }
 
 func searchUsers(u *User, toUser *User, args []string, service string) {
-	if service != serviceMattermost && service != serviceMatrix && service != serviceSlack && service != serviceMsTeams && service != serviceGoogleChat && service != serviceRocketChat && service != serviceSignal {
+	if service != serviceMattermost && service != serviceMatrix && service != serviceSlack && service != serviceMsTeams && service != serviceGoogleChat && service != serviceRocketChat && service != serviceSignal && service != serviceWhatsApp {
 		u.MsgUser(toUser, "not implemented")
 		return
 	}
@@ -1485,7 +1485,7 @@ func parseScrollbackArgs(args []string) (string, int, bool, bool) {
 
 //nolint:funlen,gocyclo,cyclop
 func scrollback(u *User, toUser *User, args []string, service string) {
-	if service != serviceMattermost && service != serviceMatrix && service != serviceSlack && service != serviceMsTeams && service != serviceGoogleChat && service != serviceRocketChat && service != serviceSignal {
+	if service != serviceMattermost && service != serviceMatrix && service != serviceSlack && service != serviceMsTeams && service != serviceGoogleChat && service != serviceRocketChat && service != serviceSignal && service != serviceWhatsApp {
 		u.MsgUser(toUser, "not implemented")
 		return
 	}
@@ -1516,10 +1516,10 @@ func scrollback(u *User, toUser *User, args []string, service string) {
 	case exists && (scrollbackUser.Ghost || scrollbackUser == u):
 		dmName := u.br.GetDMChannelName(u.User, scrollbackUser.User)
 		channelID = u.br.GetChannelID(u.ctx, dmName, u.br.GetMe().TeamID)
-	case service == serviceMatrix || service == serviceSlack || service == serviceMsTeams || service == serviceGoogleChat || service == serviceRocketChat || service == serviceSignal:
+	case service == serviceMatrix || service == serviceSlack || service == serviceMsTeams || service == serviceGoogleChat || service == serviceRocketChat || service == serviceSignal || service == serviceWhatsApp:
 		searchPostID = u.br.NormalizePostID(strings.TrimPrefix(search, "@@"))
 		if searchPostID == "" {
-			if service == serviceSlack || service == serviceMsTeams || service == serviceGoogleChat || service == serviceRocketChat || service == serviceSignal {
+			if service == serviceSlack || service == serviceMsTeams || service == serviceGoogleChat || service == serviceRocketChat || service == serviceSignal || service == serviceWhatsApp {
 				u.MsgUser(toUser, "need SCROLLBACK (#<channel>|<user>|<post/thread ID>) [lines] [server-time]")
 			} else {
 				u.MsgUser(toUser, "need SCROLLBACK (#<room>|<user>|<event ID>) [lines] [server-time]")

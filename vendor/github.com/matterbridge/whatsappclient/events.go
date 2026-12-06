@@ -13,27 +13,11 @@ import (
 )
 
 func (c *Client) handleWhatsAppEvent(rawEvt any) {
-	switch evt := rawEvt.(type) {
-	case *events.Connected:
-		c.connected.Store(true)
-		c.signalConnectReady(nil)
-		c.emit(&Message{Type: EventConnected})
+	if c.handleConnectionEvent(rawEvt) {
+		return
+	}
 
-		if cb := c.OnConnect; cb != nil {
-			go cb()
-		}
-	case *events.Disconnected:
-		c.notifyDisconnect(EventDisconnected, nil, false)
-	case *events.StreamReplaced:
-		c.notifyDisconnect(EventDisconnected, errors.New("whatsappclient: stream replaced by another connection"), true)
-	case *events.LoggedOut:
-		c.notifyDisconnect(EventLoggedOut, ErrAuthExpired, true)
-	case *events.ClientOutdated:
-		c.notifyDisconnect(EventClientOutdated, ErrClientOutdated, true)
-	case *events.TemporaryBan:
-		c.notifyDisconnect(EventDisconnected, fmt.Errorf("whatsappclient: temporarily banned (%s)", evt.String()), true)
-	case *events.ConnectFailure:
-		c.notifyDisconnect(EventDisconnected, fmt.Errorf("whatsappclient: connect failure (%s)", evt.Reason.String()), true)
+	switch evt := rawEvt.(type) {
 	case *events.Message:
 		c.handleMessageEvent(evt)
 	case *events.PushName:
@@ -44,8 +28,51 @@ func (c *Client) handleWhatsAppEvent(rawEvt any) {
 		c.handleJoinedGroupEvent(evt)
 	case *events.GroupInfo:
 		c.handleGroupInfoEvent(evt)
+	case *events.ChatPresence:
+		c.handleChatPresenceEvent(evt)
 	case *events.HistorySync:
 		c.handleHistorySyncEvent(evt)
+	}
+}
+
+func (c *Client) handleConnectionEvent(rawEvt any) bool {
+	switch evt := rawEvt.(type) {
+	case *events.Connected:
+		c.connected.Store(true)
+		c.signalConnectReady(nil)
+		c.emit(&Message{Type: EventConnected})
+
+		if cb := c.OnConnect; cb != nil {
+			go cb()
+		}
+
+		return true
+	case *events.Disconnected:
+		c.notifyDisconnect(EventDisconnected, nil, false)
+
+		return true
+	case *events.StreamReplaced:
+		c.notifyDisconnect(EventDisconnected, errors.New("whatsappclient: stream replaced by another connection"), true)
+
+		return true
+	case *events.LoggedOut:
+		c.notifyDisconnect(EventLoggedOut, ErrAuthExpired, true)
+
+		return true
+	case *events.ClientOutdated:
+		c.notifyDisconnect(EventClientOutdated, ErrClientOutdated, true)
+
+		return true
+	case *events.TemporaryBan:
+		c.notifyDisconnect(EventDisconnected, fmt.Errorf("whatsappclient: temporarily banned (%s)", evt.String()), true)
+
+		return true
+	case *events.ConnectFailure:
+		c.notifyDisconnect(EventDisconnected, fmt.Errorf("whatsappclient: connect failure (%s)", evt.Reason.String()), true)
+
+		return true
+	default:
+		return false
 	}
 }
 
@@ -927,6 +954,35 @@ func (c *Client) jidListContainsMe(ctx context.Context, list []types.JID, me *Us
 	}
 
 	return false
+}
+
+func (c *Client) handleChatPresenceEvent(evt *events.ChatPresence) {
+	if evt == nil || evt.State != types.ChatPresenceComposing || evt.IsFromMe {
+		return
+	}
+
+	if isIgnoredJID(evt.Chat) || evt.IsIncomingBroadcast() {
+		return
+	}
+
+	ctx := c.eventCtx()
+
+	chatJID := c.resolveChatJID(ctx, evt.Chat, evt.RecipientAlt, evt.IsGroup)
+	if chatJID.IsEmpty() {
+		return
+	}
+
+	senderJID, _ := c.resolveCanonicalJID(ctx, evt.Sender, evt.SenderAlt)
+	if senderJID.IsEmpty() {
+		return
+	}
+
+	c.emit(&Message{
+		Type:    EventTyping,
+		ConvID:  chatJID.String(),
+		UserID:  senderJID.String(),
+		IsGroup: evt.IsGroup,
+	})
 }
 
 func (c *Client) handleHistorySyncEvent(evt *events.HistorySync) {

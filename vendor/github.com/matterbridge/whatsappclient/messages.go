@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"time"
 
 	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/proto/waE2E"
@@ -239,6 +240,37 @@ func (c *Client) SendReaction(ctx context.Context, convID string, isGroup bool, 
 	})
 	if err != nil {
 		return fmt.Errorf("whatsappclient: SendReaction: %w", err)
+	}
+
+	return nil
+}
+
+// SendTyping sends a typing (composing/paused) chat presence update to convID.
+func (c *Client) SendTyping(ctx context.Context, convID string, isGroup, composing bool) error {
+	c.RLock()
+	wa := c.wa
+	c.RUnlock()
+
+	if wa == nil {
+		return errors.New("whatsappclient: not logged in")
+	}
+
+	targetJID, err := c.resolveSendTarget(ctx, convID, isGroup)
+	if err != nil {
+		return err
+	}
+
+	state := types.ChatPresencePaused
+	if composing {
+		state = types.ChatPresenceComposing
+	}
+
+	start := time.Now()
+	err = wa.SendChatPresence(ctx, targetJID, state, types.ChatPresenceMediaText)
+	c.logAPICall("SendChatPresence", 0, start, err)
+
+	if err != nil {
+		return fmt.Errorf("whatsappclient: SendChatPresence: %w", err)
 	}
 
 	return nil
