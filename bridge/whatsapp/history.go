@@ -332,6 +332,10 @@ func updateEntry(entries []historyEntry, entry historyEntry) bool {
 			preserveEventParentID(entry.event, existing.parentID)
 		}
 
+		if existing.createAt > 0 {
+			entry.createAt = existing.createAt
+		}
+
 		preserveEventCreateAt(entry.event, existing.event)
 
 		entries[i] = entry
