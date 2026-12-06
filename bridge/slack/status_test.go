@@ -2,6 +2,7 @@ package slack
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -331,6 +332,47 @@ func TestSlackDisconnectReconnectEvents(t *testing.T) {
 	})
 	<-reconnected
 	assert.False(t, s.wasDisconnected.Load())
+}
+
+func TestSlackInvalidAuthEvent(t *testing.T) {
+	var (
+		gotErr      error
+		reconnected = make(chan struct{}, 1)
+	)
+
+	s := &Slack{
+		onWsError: func(err error) {
+			gotErr = err
+		},
+		onConnect: func() {
+			reconnected <- struct{}{}
+		},
+	}
+	s.connected.Store(true)
+
+	s.handleSlackEvent(context.Background(), slack.RTMEvent{
+		Data: &slack.InvalidAuthEvent{},
+	})
+
+	assert.False(t, s.Connected())
+
+	if !errors.Is(gotErr, bridge.ErrAuthExpired) {
+		t.Fatalf("expected bridge.ErrAuthExpired, got %v", gotErr)
+	}
+
+	// A late ConnectedEvent after InvalidAuthEvent must not re-mark connected or trigger onConnect.
+	s.wasDisconnected.Store(true)
+	s.handleSlackEvent(context.Background(), slack.RTMEvent{
+		Data: &slack.ConnectedEvent{},
+	})
+
+	assert.False(t, s.Connected())
+
+	select {
+	case <-reconnected:
+		t.Fatal("unexpected onConnect after InvalidAuthEvent")
+	default:
+	}
 }
 
 func TestSlackFileAttachments(t *testing.T) {

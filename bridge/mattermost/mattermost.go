@@ -37,6 +37,7 @@ type Mattermost struct {
 	quitChan    []chan struct{}
 	eventChan   chan *bridge.Event
 	connected   atomic.Bool
+	authExpired atomic.Bool
 	usersReady  atomic.Bool
 	instanceTag string
 
@@ -409,7 +410,7 @@ func (m *Mattermost) FormatterConfig() *config.FormatterConfig {
 }
 
 func (m *Mattermost) Connected() bool {
-	return m.connected.Load()
+	return m.connected.Load() && !m.authExpired.Load()
 }
 
 // UsersReady implements bridge.AsyncUserLoader.
@@ -787,7 +788,18 @@ func (m *Mattermost) loginToMattermost(ctx context.Context, onWsConnect func(), 
 
 	mc.Ctx = ctx
 	mc.OnWsConnect = onWsConnect
-	mc.OnWsDisconnect = onWsDisconnect
+	mc.OnWsDisconnect = func(err error) {
+		if errors.Is(err, matterclient.ErrAuthExpired) {
+			m.authExpired.Store(true)
+			m.connected.Store(false)
+
+			err = bridge.WrapAuthExpired(err)
+		}
+
+		if onWsDisconnect != nil {
+			onWsDisconnect(err)
+		}
+	}
 	mc.AsyncUserPrefetch = true
 	mc.OnUsersLoaded = m.onUsersLoaded
 	mc.LazyPublicChannels = true

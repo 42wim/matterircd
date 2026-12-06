@@ -168,6 +168,7 @@ func New(
 	return g, gc, nil
 }
 
+//nolint:funlen
 func (g *GoogleChat) buildClient(
 	rc *config.RuntimeConfig,
 	cred bridge.Credentials,
@@ -194,6 +195,8 @@ func (g *GoogleChat) buildClient(
 		if errors.Is(err, googlechatclient.ErrAuthExpired) {
 			g.authExpired.Store(true)
 			g.connected.Store(false)
+
+			err = bridge.WrapAuthExpired(err)
 		}
 
 		if onWsDisconnect != nil {

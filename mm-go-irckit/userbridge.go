@@ -39,6 +39,12 @@ import (
 	"github.com/sorcix/irc"
 )
 
+const (
+	connStateConnected int32 = iota
+	connStateDisconnected
+	connStateAuthExpired
+)
+
 const systemUser = "system"
 
 // maxInviteTextLen keeps an invitation notice well below the IRC line limit.
@@ -71,7 +77,7 @@ type UserBridge struct {
 	lastActivity atomic.Int64
 	antiIdleWake chan struct{}
 	quitting     atomic.Bool
-	disconnected atomic.Bool
+	connState    atomic.Int32
 
 	eventLoopMutex   sync.Mutex
 	eventLoopStarted bool
@@ -3809,7 +3815,7 @@ func (u *User) openBridge(protocol string, eventChan chan *bridge.Event, onWsErr
 	case serviceMastodon:
 		return mastodon.New(u.cfg, u.Credentials, eventChan, u.addUsersToChannels)
 	case serviceMatrix:
-		br, _, err := matrix.New(u.ctx, u.cfg, u.Credentials, eventChan, u.addUsersToChannels)
+		br, _, err := matrix.New(u.ctx, u.cfg, u.Credentials, eventChan, u.addUsersToChannels, onWsError)
 
 		return br, err
 	case serviceSlack:
@@ -3835,21 +3841,11 @@ func (u *User) openBridge(protocol string, eventChan chan *bridge.Event, onWsErr
 			u.sendServerNotice(prompt.Message, serviceGoogleChat)
 		}
 
-		onGCWsDisconnect := func(err error) {
-			if errors.Is(err, googlechatclient.ErrAuthExpired) {
-				u.handleBridgeAuthExpired(err.Error())
-
-				return
-			}
-
-			onWsError(err)
-		}
-
-		br, _, err := googlechat.New(u.ctx, u.cfg, u.Credentials, eventChan, u.addUsersToChannels, onGCWsDisconnect, onAuthPrompt)
+		br, _, err := googlechat.New(u.ctx, u.cfg, u.Credentials, eventChan, u.addUsersToChannels, onWsError, onAuthPrompt)
 
 		return br, err
 	case serviceRocketChat:
-		br, _, err := rocketchat.New(u.ctx, u.cfg, u.Credentials, eventChan, u.addUsersToChannels)
+		br, _, err := rocketchat.New(u.ctx, u.cfg, u.Credentials, eventChan, u.addUsersToChannels, onWsError)
 
 		return br, err
 	case serviceSignal:
@@ -3920,7 +3916,7 @@ func (u *User) loginTo(protocol string) error {
 		}
 	}
 
-	u.disconnected.Store(false)
+	u.connState.Store(connStateConnected)
 	u.loginReady.Store(false)
 	u.initialSyncDone.Store(false)
 	u.channelsBackfilled.Store(false)
@@ -3938,16 +3934,7 @@ func (u *User) loginTo(protocol string) error {
 	eventChan := u.eventChan
 	u.eventLoopMutex.Unlock()
 
-	onWsError := func(err error) {
-		if err != nil {
-			u.handleBridgeDisconnect(err.Error())
-			return
-		}
-
-		u.handleBridgeDisconnect("")
-	}
-
-	br, err := u.openBridge(protocol, eventChan, onWsError)
+	br, err := u.openBridge(protocol, eventChan, u.handleBridgeWsError)
 	if err != nil {
 		u.eventLoopMutex.Lock()
 		u.br = nil
@@ -5180,8 +5167,23 @@ func (u *User) getDB(protocol ...string) *bolt.DB {
 	return u.lastViewedDBs[serviceMattermost]
 }
 
+func (u *User) handleBridgeWsError(err error) {
+	if errors.Is(err, bridge.ErrAuthExpired) {
+		u.handleBridgeAuthExpired(err.Error())
+
+		return
+	}
+
+	if err != nil {
+		u.handleBridgeDisconnect(err.Error())
+		return
+	}
+
+	u.handleBridgeDisconnect("")
+}
+
 func (u *User) handleBridgeDisconnect(reason string) {
-	if !u.disconnected.CompareAndSwap(false, true) {
+	if !u.connState.CompareAndSwap(connStateConnected, connStateDisconnected) {
 		return
 	}
 
@@ -5196,7 +5198,9 @@ func (u *User) handleBridgeDisconnect(reason string) {
 }
 
 func (u *User) handleBridgeAuthExpired(reason string) {
-	u.disconnected.Store(true)
+	if u.connState.Swap(connStateAuthExpired) == connStateAuthExpired {
+		return
+	}
 
 	protoName := u.protocolServerName()
 
@@ -5209,7 +5213,7 @@ func (u *User) handleBridgeAuthExpired(reason string) {
 }
 
 func (u *User) handleBridgeReconnect() {
-	if !u.disconnected.CompareAndSwap(true, false) {
+	if !u.connState.CompareAndSwap(connStateDisconnected, connStateConnected) {
 		return
 	}
 

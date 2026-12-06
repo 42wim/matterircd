@@ -21,6 +21,7 @@ type options struct {
 	sentLRUSize     int
 	msgLRUSize      int
 	reactionLRUSize int
+	onDisconnect    func(err error)
 }
 
 func defaultOptions() options {
@@ -71,4 +72,10 @@ func WithLRUSizes(sentIDs, messages, reactions int) Option {
 			o.reactionLRUSize = reactions
 		}
 	}
+}
+
+// WithOnDisconnect sets the callback invoked when the client disconnects due
+// to a terminal authentication error (ErrAuthExpired).
+func WithOnDisconnect(f func(err error)) Option {
+	return func(o *options) { o.onDisconnect = f }
 }

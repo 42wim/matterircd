@@ -23,6 +23,9 @@ var ErrInvalidPassword = errors.New("signalclient: invalid password")
 // ErrPasswordNotSet is returned when a linked device has no password stored (re-link with LINK <password>).
 var ErrPasswordNotSet = errors.New("signalclient: no password set for linked device (re-link with LINK <password>)")
 
+// ErrAuthExpired indicates that the linked Signal session was logged out or unlinked and requires re-linking.
+var ErrAuthExpired = errors.New("signalclient: session logged out or device unlinked")
+
 // EventType identifies normalized events emitted on Client.MessageChan.
 type EventType string
 

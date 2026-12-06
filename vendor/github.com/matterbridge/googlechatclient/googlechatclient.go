@@ -265,12 +265,12 @@ func (c *Client) SetLogLevel(level string) {
 
 // Connected reports whether the client currently has an active session.
 func (c *Client) Connected() bool {
-	return c.connected.Load()
+	return c.connected.Load() && !c.sessionExpired.Load()
 }
 
 // WsConnected reports whether the real-time WebChannel stream is currently active.
 func (c *Client) WsConnected() bool {
-	return c.wsConnected.Load()
+	return c.wsConnected.Load() && !c.sessionExpired.Load()
 }
 
 // Reconnect aborts the active WebChannel stream so the supervisor immediately

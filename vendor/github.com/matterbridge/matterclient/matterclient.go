@@ -214,6 +214,47 @@ type Client struct {
 
 	//nolint:containedctx // Tied to the lifecycle of the persistent client session
 	Ctx context.Context
+
+	sessionExpired atomic.Bool
+}
+
+// ErrAuthExpired indicates that the Mattermost session token or credentials
+// have expired or been revoked and cannot be automatically refreshed.
+var ErrAuthExpired = errors.New("matterclient: authentication failed (session expired or revoked)")
+
+func (m *Client) cannotAutoRelogin() bool {
+	return m.Credentials == nil || m.Token != "" || m.MFAToken != "" || m.Credentials.Login == "" || m.Pass == ""
+}
+
+func (m *Client) handleSessionExpired(err error) {
+	if !m.sessionExpired.CompareAndSwap(false, true) {
+		return
+	}
+
+	m.logger.Errorf("Mattermost session expired; stopping background loops (re-authentication required): %v", err)
+
+	m.Lock()
+	cancel := m.loginCancel
+	m.loginCancel = nil
+	m.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
+
+	m.wsMu.Lock()
+	m.WsQuit = true
+	m.WsConnected = false
+	ws := m.WsClient
+	m.wsMu.Unlock()
+
+	if ws != nil {
+		discardWs(ws)
+	}
+
+	if m.OnWsDisconnect != nil {
+		m.OnWsDisconnect(err)
+	}
 }
 
 var Matterircd bool
@@ -304,6 +345,8 @@ func New(login string, pass string, team string, server string, mfatoken string)
 //
 //nolint:funlen,gocyclo
 func (m *Client) Login(ctx context.Context) error {
+	m.sessionExpired.Store(false)
+
 	// check if this is a first connect or a reconnection
 	// A retained websocket means a reconnect, even when an in-place redial left WsConnected false.
 	firstConnection := true
@@ -455,6 +498,10 @@ func (m *Client) Reconnect(ctx context.Context) {
 		return
 	}
 
+	if m.sessionExpired.Load() {
+		return
+	}
+
 	m.reconnectBusy = true
 	defer func() { m.reconnectBusy = false }()
 
@@ -484,6 +531,12 @@ func (m *Client) Reconnect(ctx context.Context) {
 
 		err := m.Login(sessionCtx)
 		if err != nil {
+			if errors.Is(err, ErrAuthExpired) || m.sessionExpired.Load() {
+				m.handleSessionExpired(err)
+
+				return
+			}
+
 			m.logger.Errorf("reconnect: login failed: %s, retrying in 10 seconds", err)
 
 			select {
@@ -1348,6 +1401,10 @@ func (m *Client) reconnectWs(ctx context.Context, old *model.WebSocketClient) er
 	// Only an invalid session needs a full login; a transient network error is covered by the dial retries below.
 	_, resp, err := m.Client.GetMe(ctx, "")
 	if err != nil && resp != nil && (resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden) {
+		if m.cannotAutoRelogin() {
+			return fmt.Errorf("%w: session no longer valid: %w", ErrAuthExpired, err)
+		}
+
 		return fmt.Errorf("session no longer valid: %w", err)
 	}
 
@@ -1511,6 +1568,12 @@ func (m *Client) recoverWs(ctx context.Context, old *model.WebSocketClient) bool
 	err := m.reconnectWs(ctx, old)
 	if err == nil {
 		return true
+	}
+
+	if errors.Is(err, ErrAuthExpired) || m.sessionExpired.Load() {
+		m.handleSessionExpired(err)
+
+		return false
 	}
 
 	if ctx.Err() != nil {
@@ -2049,7 +2112,7 @@ func (m *Client) reauthSession(ctx context.Context) error {
 
 		// Don't retry invalid credentials or forbidden accounts.
 		if resp != nil && (resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden) {
-			return lastErr
+			return fmt.Errorf("%w: %w", ErrAuthExpired, lastErr)
 		}
 
 		if attempt+1 < reauthMaxAttempts {
@@ -2108,8 +2171,10 @@ func (m *Client) handleUnauthorized(ctx context.Context, name string, current in
 		return false
 	}
 
-	if m.Credentials == nil || m.Token != "" || m.MFAToken != "" || m.Credentials.Login == "" || m.Pass == "" {
+	if m.cannotAutoRelogin() {
 		m.logger.Warnf("HTTP 401 Unauthorized on %s: cannot auto-relogin with token/MFA credentials, please LOGOUT and LOGIN again", name)
+		m.handleSessionExpired(fmt.Errorf("%w (HTTP 401 on %s)", ErrAuthExpired, name))
+
 		return false
 	}
 
@@ -2118,6 +2183,11 @@ func (m *Client) handleUnauthorized(ctx context.Context, name string, current in
 	loginErr := m.reauthSession(ctx)
 	if loginErr != nil {
 		m.logger.Errorf("HTTP session re-login failed on %s: %v", name, loginErr)
+
+		if errors.Is(loginErr, ErrAuthExpired) {
+			m.handleSessionExpired(loginErr)
+		}
+
 		return false
 	}
 

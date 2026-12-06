@@ -113,7 +113,7 @@ func (u *User) antiIdleInterval() time.Duration {
 }
 
 func (u *User) shouldSkipAntiIdle() bool {
-	if u.away.Load() || u.quitting.Load() || u.disconnected.Load() {
+	if u.away.Load() || u.quitting.Load() || u.connState.Load() != connStateConnected {
 		return true
 	}
 

@@ -82,11 +82,13 @@ type Client struct {
 
 	defaultProvider string
 
-	lastSync     atomic.Int64 // unix nanoseconds of the last processed sync response
-	syncDuration atomic.Int64 // duration in nanoseconds of the last /sync HTTP request
-	forceRelogin atomic.Bool
+	lastSync       atomic.Int64 // unix nanoseconds of the last processed sync response
+	syncDuration   atomic.Int64 // duration in nanoseconds of the last /sync HTTP request
+	forceRelogin   atomic.Bool
+	sessionExpired atomic.Bool
 
 	nameResolved func(roomID id.RoomID, name string) // see WithRoomNameResolved
+	onDisconnect func(err error)                     // see WithOnDisconnect
 	// nameHealing tracks the room IDs with a running healing goroutine.
 	nameHealing sync.Map
 	nameLookups chan struct{} // bounds the concurrent name lookups of all healing goroutines
@@ -118,6 +120,7 @@ func New(ctx context.Context, cred Credentials, h Handler, opts ...Option) (*Cli
 		cred:    cred,
 
 		defaultProvider: o.defaultProvider,
+		onDisconnect:    o.onDisconnect,
 
 		rootLogger:    rootLogger,
 		logger:        rootLogger.WithFields(logrus.Fields{"prefix": "matrixclient"}),
@@ -478,9 +481,15 @@ func (c *Client) syncLoop() {
 		c.apiLogger.Errorf("sync: %s", err)
 
 		if errors.Is(err, mautrix.MUnknownToken) {
-			err = c.relogin(c.ctx)
-			if err != nil {
-				c.apiLogger.Errorf("relogin: %s", err)
+			reloginErr := c.relogin(c.ctx)
+			if reloginErr != nil {
+				c.apiLogger.Errorf("relogin: %s", reloginErr)
+
+				if errors.Is(reloginErr, ErrAuthExpired) {
+					c.handleSessionExpired(reloginErr)
+
+					return
+				}
 			}
 		}
 

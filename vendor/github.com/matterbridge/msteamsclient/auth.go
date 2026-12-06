@@ -185,6 +185,41 @@ func (c *Client) EnsureSkypeToken(ctx context.Context) (string, error) {
 	return token, nil
 }
 
+// ErrAuthExpired indicates that Microsoft Teams session tokens have expired or
+// been revoked and cannot be refreshed without re-authenticating.
+var ErrAuthExpired = errors.New("msteamsclient: authentication failed (session expired or revoked)")
+
+func isTerminalOAuthError(code string) bool {
+	switch strings.ToLower(strings.TrimSpace(code)) {
+	case "invalid_grant", "interaction_required", "login_required", "consent_required", "unauthorized_client":
+		return true
+	default:
+		return false
+	}
+}
+
+func (c *Client) handleSessionExpired(err error) {
+	if !c.sessionExpired.CompareAndSwap(false, true) {
+		return
+	}
+
+	c.logger.Errorf("Microsoft Teams session expired; stopping background loops (re-authentication required): %v", err)
+	c.connected.Store(false)
+	c.wsConnected.Store(false)
+
+	c.Lock()
+	cancel := c.loginCancel
+	c.loginCancel = nil
+	c.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
+
+	c.closeActiveWS()
+	c.notifyWsDisconnected(err)
+}
+
 // ForceRefreshSkypeToken unconditionally re-exchanges the refresh token for a
 // fresh skypetoken after a 401 Unauthorized response.
 func (c *Client) ForceRefreshSkypeToken(ctx context.Context) (string, error) {
@@ -192,7 +227,7 @@ func (c *Client) ForceRefreshSkypeToken(ctx context.Context) (string, error) {
 	defer c.reauthMu.Unlock()
 
 	if c.currentRefreshToken() == "" {
-		return "", errors.New("msteamsclient: cannot refresh expired skypetoken without a refresh token")
+		return "", fmt.Errorf("%w: cannot refresh expired skypetoken without a refresh token", ErrAuthExpired)
 	}
 
 	err := c.refreshSession(ctx)
@@ -231,7 +266,7 @@ func (c *Client) AccessToken(ctx context.Context, scope string) (string, error) 
 	}
 
 	if refresh == "" {
-		return "", fmt.Errorf("msteamsclient: no refresh token available to acquire scope %q", scope)
+		return "", fmt.Errorf("%w: no refresh token available to acquire scope %q", ErrAuthExpired, scope)
 	}
 
 	resp, err := c.exchangeRefreshToken(ctx, refresh, scope)
@@ -582,6 +617,10 @@ func (c *Client) exchangeRefreshToken(ctx context.Context, refreshToken, scope s
 	}
 
 	if status >= http.StatusBadRequest || tokResp.Error != "" {
+		if isTerminalOAuthError(tokResp.Error) {
+			return nil, fmt.Errorf("%w (%s: %s)", ErrAuthExpired, tokResp.Error, tokResp.ErrorDesc)
+		}
+
 		return nil, fmt.Errorf("msteamsclient: refresh token error %s: %s", tokResp.Error, tokResp.ErrorDesc)
 	}
 

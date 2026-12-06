@@ -444,10 +444,16 @@ func (c *Client) watchConnectionStatus(ctx context.Context, statusChan chan sign
 				}
 			case signalmeow.SignalConnectionEventLoggedOut:
 				c.connected.Store(false)
-				c.emit(&Message{Type: EventLoggedOut, Err: status.Err})
+
+				err := ErrAuthExpired
+				if status.Err != nil {
+					err = fmt.Errorf("%w: %w", ErrAuthExpired, status.Err)
+				}
+
+				c.emit(&Message{Type: EventLoggedOut, Err: err})
 
 				if c.OnDisconnect != nil {
-					c.OnDisconnect(status.Err)
+					c.OnDisconnect(err)
 				}
 			}
 		}

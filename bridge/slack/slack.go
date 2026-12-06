@@ -51,6 +51,7 @@ type Slack struct {
 
 	sc                   *slackclient.Client
 	connected            atomic.Bool
+	authExpired          atomic.Bool
 	usersReady           atomic.Bool
 	credentials          bridge.Credentials
 	eventChan            chan *bridge.Event
@@ -1456,6 +1457,10 @@ func (s *Slack) handleSlackEvent(ctx context.Context, msg slack.RTMEvent) {
 }
 
 func (s *Slack) handleSlackConnected() {
+	if s.authExpired.Load() {
+		return
+	}
+
 	if !s.wasDisconnected.CompareAndSwap(true, false) {
 		return
 	}
@@ -1511,6 +1516,19 @@ func (s *Slack) handleSlackDisconnected(ev *slack.DisconnectedEvent) {
 		if s.onWsError != nil {
 			s.onWsError(ev.Cause)
 		}
+	}
+}
+
+func (s *Slack) handleSlackInvalidAuth() {
+	if logger != nil {
+		logger.Warn("invalid auth event received — Slack session expired or revoked")
+	}
+
+	s.authExpired.Store(true)
+	s.connected.Store(false)
+
+	if s.onWsError != nil {
+		s.onWsError(bridge.WrapAuthExpired(slackclient.ErrAuthExpired))
 	}
 }
 
@@ -1619,10 +1637,19 @@ func (s *Slack) handleSlackLifecycleEvent(data any) {
 		s.emitChannelRemove(ev.Channel)
 	case *slack.UserTypingEvent:
 		s.handleSlackTyping(ev)
+	default:
+		s.handleSlackConnectionEvent(data)
+	}
+}
+
+func (s *Slack) handleSlackConnectionEvent(data any) {
+	switch ev := data.(type) {
 	case *slack.ConnectedEvent:
 		s.handleSlackConnected()
 	case *slack.DisconnectedEvent:
 		s.handleSlackDisconnected(ev)
+	case *slack.InvalidAuthEvent:
+		s.handleSlackInvalidAuth()
 	}
 }
 
@@ -2904,7 +2931,7 @@ func (s *Slack) createUser(slackuser *slack.User) *bridge.UserInfo {
 }
 
 func (s *Slack) Connected() bool {
-	return s.connected.Load()
+	return s.connected.Load() && !s.authExpired.Load()
 }
 
 // UsersReady implements bridge.AsyncUserLoader.

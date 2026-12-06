@@ -3,6 +3,7 @@ package matrixclient
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"time"
 
@@ -106,17 +107,40 @@ func (c *Client) onSyncFailed(err error, wait time.Duration) {
 	c.apiLogger.Warnf("sync failed: %s, retrying in %s", err, wait.Round(time.Millisecond))
 }
 
+// ErrAuthExpired indicates that the Matrix access token or credentials have
+// expired or been revoked and cannot be renewed without re-authenticating.
+var ErrAuthExpired = errors.New("matrixclient: access token expired or revoked and cannot be renewed")
+
 // relogin obtains a new access token, reusing the device. It must only be
 // called while the sync loop is not running a sync, as it replaces the token.
+func (c *Client) handleSessionExpired(err error) {
+	if !c.sessionExpired.CompareAndSwap(false, true) {
+		return
+	}
+
+	c.apiLogger.Errorf("Matrix session expired; stopping sync loop (re-authentication required): %v", err)
+	c.connected.Store(false)
+	c.cancel()
+	c.stopHoldbacks()
+
+	if c.onDisconnect != nil {
+		c.onDisconnect(err)
+	}
+}
+
 func (c *Client) relogin(ctx context.Context) error {
 	if c.cred.Token != "" {
-		return errors.New("matrixclient: access token expired and cannot be renewed")
+		return ErrAuthExpired
 	}
 
 	for attempt := 0; ; attempt++ {
 		_, err := c.mc.Login(ctx, loginReq(c.cred, c.mc.DeviceID))
 		if err == nil {
 			return nil
+		}
+
+		if errors.Is(err, mautrix.MForbidden) || errors.Is(err, mautrix.MUserDeactivated) {
+			return fmt.Errorf("%w: %w", ErrAuthExpired, err)
 		}
 
 		retry, herr := c.HandleRetry(ctx, "login", err, attempt, maxLoginRetries)

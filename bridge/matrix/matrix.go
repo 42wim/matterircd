@@ -87,10 +87,11 @@ type Matrix struct {
 	defaultProvider string
 	onConnect       func()
 
-	connected atomic.Bool
-	e2ee      atomic.Bool
-	ready     atomic.Bool
-	readyCh   chan struct{} // closed once the initial sync was processed
+	connected   atomic.Bool
+	authExpired atomic.Bool
+	e2ee        atomic.Bool
+	ready       atomic.Bool
+	readyCh     chan struct{} // closed once the initial sync was processed
 
 	// nameResolveTried holds when a room name was last looked up synchronously, see
 	// nameResolveDue, so an unreachable homeserver cannot stall every lookup.
@@ -213,7 +214,7 @@ func sessionSettingsHook(sep, provider string, setLogLevels func(rc *config.Runt
 }
 
 //nolint:funlen
-func New(ctx context.Context, cfg *config.Config, cred bridge.Credentials, eventChan chan *bridge.Event, onConnect func()) (bridge.Bridger, *matrixclient.Client, error) {
+func New(ctx context.Context, cfg *config.Config, cred bridge.Credentials, eventChan chan *bridge.Event, onConnect func(), onWsDisconnect ...func(error)) (bridge.Bridger, *matrixclient.Client, error) {
 	// The lifetime of this bridge, so Logout can release goroutines blocked on eventChan.
 	bridgeCtx, cancel := context.WithCancel(ctx)
 
@@ -282,6 +283,7 @@ func New(ctx context.Context, cfg *config.Config, cred bridge.Credentials, event
 	}
 
 	opts = append(opts, matrixclient.WithRoomNameResolved(m.onRoomNameResolved))
+	opts = append(opts, matrixclient.WithOnDisconnect(m.disconnectHandler(onWsDisconnect)))
 
 	mc, err := matrixclient.New(ctx, matrixclient.Credentials{
 		Server: normalizeMatrixServer(server, m.cfg.Matrix().Insecure),
@@ -347,6 +349,26 @@ func New(ctx context.Context, cfg *config.Config, cred bridge.Credentials, event
 	m.connected.Store(true)
 
 	return m, mc, nil
+}
+
+func (m *Matrix) disconnectHandler(onWsDisconnect []func(error)) func(error) {
+	var onDisconnect func(error)
+	if len(onWsDisconnect) > 0 {
+		onDisconnect = onWsDisconnect[0]
+	}
+
+	return func(err error) {
+		if errors.Is(err, matrixclient.ErrAuthExpired) {
+			m.authExpired.Store(true)
+			m.connected.Store(false)
+
+			err = bridge.WrapAuthExpired(err)
+		}
+
+		if onDisconnect != nil {
+			onDisconnect(err)
+		}
+	}
 }
 
 // Ready implements matrixclient.Handler.
@@ -2206,7 +2228,7 @@ func (m *Matrix) DeviceVerified() (bool, error) {
 }
 
 func (m *Matrix) Connected() bool {
-	return m.connected.Load()
+	return m.connected.Load() && !m.authExpired.Load()
 }
 
 func (m *Matrix) reactionKey(emoji string) string {

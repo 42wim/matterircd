@@ -120,6 +120,12 @@ func (c *Client) trouterSupervisor(ctx context.Context) {
 			return
 		}
 
+		if errors.Is(err, ErrAuthExpired) {
+			c.handleSessionExpired(err)
+
+			return
+		}
+
 		if time.Since(startedAt) >= trouterStableDuration {
 			b.Reset()
 
@@ -255,7 +261,10 @@ func (c *Client) allocateTrouter(ctx context.Context, epid string) (*trouterAllo
 	}
 
 	if resp.StatusCode == http.StatusUnauthorized {
-		_, _ = c.ForceRefreshSkypeToken(ctx)
+		_, refreshErr := c.ForceRefreshSkypeToken(ctx)
+		if errors.Is(refreshErr, ErrAuthExpired) {
+			return nil, refreshErr
+		}
 
 		return nil, errors.New("msteamsclient: trouter /v4/a returned HTTP 401")
 	}
