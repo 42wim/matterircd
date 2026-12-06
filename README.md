@@ -120,7 +120,7 @@ You can use this program [generate_cert.go](https://golang.org/src/crypto/tls/ge
 
 ### Generic `service` user
 
-Once logged in, the commands below can also be sent to `service`, which hands them to whichever bridge (Mattermost, Slack, Matrix, Microsoft Teams, Google Chat, Rocket.Chat or Mastodon) is logged in, e.g. `/msg service search 10 query` or `/msg service scrollback #bugs 100`.
+Once logged in, the commands below can also be sent to `service`, which hands them to whichever bridge (Mattermost, Slack, Matrix, Microsoft Teams, Google Chat, Rocket.Chat, Signal or Mastodon) is logged in, e.g. `/msg service search 10 query` or `/msg service scrollback #bugs 100`.
 
 Only the service of the logged in bridge is available; `/msg` to the others (e.g. `/msg mattermost ...` while connected to Slack) gets *No such nick/channel*. Logging in still has to go through the bridge's own service as `service` can't tell which one you want, e.g. `/msg slack login ...`.
 
@@ -335,7 +335,7 @@ Settings are in the `[rocketchat]` section in [matterircd.toml.example](https://
 
 ### Signal user commands
 
-(EXPERIMENTAL, work in progress — opt-in build)
+(EXPERIMENTAL — opt-in build)
 
 Signal support is disabled in default pure-Go builds. To enable it, build `libsignal_ffi.a` once per pinned `libsignal` version (requires Rust/`cargo`, `protobuf-compiler`, `cmake`, `clang`, `libclang-dev`, `g++`, `zlib1g-dev`) and compile with `-tags signal`:
 
@@ -361,6 +361,10 @@ make build-signal
 ```
 
 Once linked, subsequent reconnects only require `/msg signal login <password> [account]` (or `PASS signal <password> [account]` for auto-login; `[account]` is optional when only one device is linked). Setting `PartFake = true` under `[signal]` is recommended so `/part` closes a channel locally without leaving the Signal group.
+
+Supported features include 1:1 DMs, Note-to-Self, Groups v2 (create, topic/description, invite, kick, leave, admin `@` prefix, dynamic membership/topic updates), native quoted replies, edits, remote deletes, reactions, bidirectional UTF-16 mentions and text formatting, typing indicators, metadata-only attachments, and in-memory `SCROLLBACK`/`REPLAY`/`SEARCH`/`DETAILS`/`SUMMARIZE` with disappearing-message TTL eviction.
+
+Settings are in the `[signal]` section in [matterircd.toml.example](https://github.com/42wim/matterircd/blob/master/matterircd.toml.example).
 
 ### Mastodon user commands
 

@@ -829,9 +829,7 @@ gops = false
 #DeviceName = "matterircd"
 # Default Signal account (E.164 phone number or ACI UUID) when multiple devices exist in StateSaveFile (default "")
 #DefaultAccount = "+15551234567"
-# Send read receipts when viewing channels/DMs (default false)
-#SendReadReceipts = false
-# Reserved for upcoming in-memory scrollback/replay support (currently unused; default 200)
+# Maximum number of messages kept in memory per conversation for SCROLLBACK/REPLAY/SEARCH/DETAILS (default 200; no message contents are written to disk)
 #HistoryMaxPerChannel = 200
 #ForceSyncOnReconnect = false
 
@@ -841,6 +839,9 @@ gops = false
 #JoinOnly = []
 #JoinExclude = []
 #JoinInclude = []
+#ShowOwnReactions = false
+#DisableShowOwnModified = false
+#ThreadContext = "signal+post"
 #DisableAutoView = false
 #AntiIdle = false
 #DisableAway = false
