@@ -66,8 +66,8 @@ type RocketChat struct {
 
 	connected   atomic.Bool
 	authExpired atomic.Bool
-	ready      atomic.Bool
-	usersReady atomic.Bool
+	ready       atomic.Bool
+	usersReady  atomic.Bool
 
 	msgRoomCache     *lru.Cache[string, string]
 	msgTextCache     *lru.Cache[string, string]

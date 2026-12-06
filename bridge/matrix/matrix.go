@@ -89,9 +89,9 @@ type Matrix struct {
 
 	connected   atomic.Bool
 	authExpired atomic.Bool
-	e2ee      atomic.Bool
-	ready     atomic.Bool
-	readyCh   chan struct{} // closed once the initial sync was processed
+	e2ee        atomic.Bool
+	ready       atomic.Bool
+	readyCh     chan struct{} // closed once the initial sync was processed
 
 	// nameResolveTried holds when a room name was last looked up synchronously, see
 	// nameResolveDue, so an unreachable homeserver cannot stall every lookup.
