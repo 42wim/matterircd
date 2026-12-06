@@ -4,6 +4,7 @@ package signal
 
 import (
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -42,10 +43,13 @@ func (s *Signal) dispatchClientMessage(msg *signalclient.Message) {
 		s.handleReaction(msg, true)
 	case signalclient.EventReactionRemoved:
 		s.handleReaction(msg, false)
-	case signalclient.EventContactUpdate, signalclient.EventGroupUpdate:
+	case signalclient.EventContactUpdate:
 		s.rebuildNames()
+	case signalclient.EventGroupUpdate:
+		s.handleGroupUpdate(msg)
 	case signalclient.EventConnected:
 		s.connected.Store(true)
+		go s.sc.RefreshGroups(s.ctx)
 	case signalclient.EventDisconnected:
 		logger.Debugf("Signal disconnected: %v", msg.Err)
 	case signalclient.EventLoggedOut:
@@ -69,6 +73,169 @@ func (s *Signal) sendEvent(ev *bridge.Event) {
 	case s.eventChan <- ev:
 	case <-s.done:
 	}
+}
+
+func (s *Signal) handleGroupUpdate(msg *signalclient.Message) {
+	g := msg.Group
+	if g == nil || g.ID == "" {
+		s.rebuildNames()
+
+		return
+	}
+
+	prev := s.swapGroupSnapshot(g)
+	renamed := s.rebuildNames()
+
+	isNew := prev == nil
+	if isNew {
+		prev = &signalclient.Group{}
+	}
+
+	actor := s.GetUser(s.ctx, msg.UserID)
+	s.emitGroupMembershipDiff(g.ID, actor, prev.Members, g.Members)
+
+	// If the authenticated account is no longer a member, evict the group from
+	// local caches so GetChannels/IsChannelMember no longer report it.
+	if s.sc != nil {
+		if me := s.sc.Me(); me != nil && me.ACI != "" && !slices.Contains(g.Members, me.ACI) {
+			s.sc.RemoveGroup(g.ID)
+
+			s.namesMu.Lock()
+			delete(s.groupSnapshots, g.ID)
+			s.namesMu.Unlock()
+
+			evictRenamed := s.rebuildNames()
+			s.emitRenamedChannels(evictRenamed, g.ID)
+
+			return
+		}
+	}
+
+	if prev.Description != g.Description {
+		s.sendEvent(&bridge.Event{
+			Type: "channel_topic",
+			Data: &bridge.ChannelTopicEvent{
+				Text:      g.Description,
+				ChannelID: g.ID,
+				UserID:    msg.UserID,
+			},
+		})
+	}
+
+	skipID := ""
+
+	if !isNew && prev.Title != g.Title {
+		s.sendEvent(&bridge.Event{
+			Type: "channel_update",
+			Data: &bridge.ChannelUpdateEvent{
+				ChannelID:   g.ID,
+				Name:        s.channelNameByID(g.ID),
+				DisplayName: g.Title,
+			},
+		})
+
+		skipID = g.ID
+	}
+
+	s.emitRenamedChannels(renamed, skipID)
+}
+
+func (s *Signal) emitGroupMembershipDiff(groupID string, actor *bridge.UserInfo, oldMembers, newMembers []string) {
+	added, removed := diffGroupMembers(oldMembers, newMembers)
+
+	if len(added) > 0 {
+		users := s.resolveUserInfos(added)
+		if len(users) > 0 {
+			s.sendEvent(&bridge.Event{
+				Type: "channel_add",
+				Data: &bridge.ChannelAddEvent{
+					Adder:     actor,
+					Added:     users,
+					ChannelID: groupID,
+				},
+			})
+		}
+	}
+
+	if len(removed) > 0 {
+		users := s.resolveUserInfos(removed)
+		if len(users) > 0 {
+			s.sendEvent(&bridge.Event{
+				Type: "channel_remove",
+				Data: &bridge.ChannelRemoveEvent{
+					Remover:   actor,
+					Removed:   users,
+					ChannelID: groupID,
+				},
+			})
+		}
+	}
+}
+
+func (s *Signal) resolveUserInfos(acis []string) []*bridge.UserInfo {
+	users := make([]*bridge.UserInfo, 0, len(acis))
+	for _, aci := range acis {
+		if u := s.GetUser(s.ctx, aci); u != nil {
+			users = append(users, u)
+		}
+	}
+
+	return users
+}
+
+func (s *Signal) emitRenamedChannels(renamed []string, skipID string) {
+	for _, id := range renamed {
+		if id == skipID {
+			continue
+		}
+
+		displayName := ""
+
+		if s.sc != nil {
+			if grp := s.sc.GetGroup(id); grp != nil {
+				displayName = grp.Title
+			}
+		}
+
+		s.sendEvent(&bridge.Event{
+			Type: "channel_update",
+			Data: &bridge.ChannelUpdateEvent{
+				ChannelID:   id,
+				Name:        s.channelNameByID(id),
+				DisplayName: displayName,
+			},
+		})
+	}
+}
+
+func diffGroupMembers(oldMembers, newMembers []string) ([]string, []string) {
+	oldSet := make(map[string]struct{}, len(oldMembers))
+	for _, m := range oldMembers {
+		oldSet[m] = struct{}{}
+	}
+
+	newSet := make(map[string]struct{}, len(newMembers))
+	for _, m := range newMembers {
+		newSet[m] = struct{}{}
+	}
+
+	var added []string
+
+	for _, m := range newMembers {
+		if _, ok := oldSet[m]; !ok {
+			added = append(added, m)
+		}
+	}
+
+	var removed []string
+
+	for _, m := range oldMembers {
+		if _, ok := newSet[m]; !ok {
+			removed = append(removed, m)
+		}
+	}
+
+	return added, removed
 }
 
 func (s *Signal) handlePosted(msg *signalclient.Message) {

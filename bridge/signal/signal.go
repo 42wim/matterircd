@@ -49,11 +49,12 @@ type Signal struct {
 	msgLastSentCache *lru.Cache[string, string]
 	msgMetaCache     *lru.Cache[string, msgMeta]
 
-	namesMu   sync.RWMutex
-	chanByID  map[string]string
-	idByChan  map[string]string
-	nickByACI map[string]string
-	aciByNick map[string]string
+	namesMu        sync.RWMutex
+	chanByID       map[string]string
+	idByChan       map[string]string
+	nickByACI      map[string]string
+	aciByNick      map[string]string
+	groupSnapshots map[string]*signalclient.Group
 
 	cfg *config.Config
 
@@ -136,16 +137,17 @@ func New(
 	bridgeCtx, bridgeCancel := context.WithCancel(ctx)
 
 	s := &Signal{
-		credentials: cred,
-		eventChan:   eventChan,
-		cfg:         cfg,
-		done:        make(chan struct{}),
-		ctx:         bridgeCtx,
-		cancel:      bridgeCancel,
-		chanByID:    make(map[string]string),
-		idByChan:    make(map[string]string),
-		nickByACI:   make(map[string]string),
-		aciByNick:   make(map[string]string),
+		credentials:    cred,
+		eventChan:      eventChan,
+		cfg:            cfg,
+		done:           make(chan struct{}),
+		ctx:            bridgeCtx,
+		cancel:         bridgeCancel,
+		chanByID:       make(map[string]string),
+		idByChan:       make(map[string]string),
+		nickByACI:      make(map[string]string),
+		aciByNick:      make(map[string]string),
+		groupSnapshots: make(map[string]*signalclient.Group),
 	}
 
 	s.msgLastSentCache, _ = lru.New[string, string](128)
@@ -194,6 +196,7 @@ func New(
 
 	s.sc = sc
 	s.connected.Store(true)
+	s.snapshotAllGroups()
 	s.rebuildNames()
 
 	go s.handleSignal()
@@ -747,12 +750,27 @@ func (s *Signal) Join(ctx context.Context, channelName string) (string, string, 
 	return id, s.Topic(ctx, id), nil
 }
 
-func (s *Signal) Part(_ context.Context, _ string) error {
+func (s *Signal) Part(ctx context.Context, channelID string) error {
 	if s.cfg.Signal().Bridge.PartFake {
 		return nil
 	}
 
-	return errors.New("signal: leaving groups is not implemented yet (set PartFake = true to close channel locally)")
+	if s.sc == nil {
+		return errors.New("signal: not connected")
+	}
+
+	err := s.sc.LeaveGroup(ctx, channelID)
+	if err != nil {
+		return err
+	}
+
+	s.namesMu.Lock()
+	delete(s.groupSnapshots, channelID)
+	s.namesMu.Unlock()
+
+	s.rebuildNames()
+
+	return nil
 }
 
 func (s *Signal) Topic(_ context.Context, channelID string) string {
@@ -767,24 +785,132 @@ func (s *Signal) Topic(_ context.Context, channelID string) string {
 	return ""
 }
 
-func (s *Signal) SetTopic(_ context.Context, _, _ string) error {
-	return errors.New("signal: setting group topic is not implemented yet")
+func (s *Signal) SetTopic(ctx context.Context, channelID, text string) error {
+	if s.sc == nil {
+		return errors.New("signal: not connected")
+	}
+
+	return s.sc.UpdateGroupDescription(ctx, channelID, text)
 }
 
-func (s *Signal) Invite(_ context.Context, _, _ string) error {
-	return errors.New("signal: inviting to groups is not implemented yet")
+func (s *Signal) Invite(ctx context.Context, channelID, username string) error {
+	if s.sc == nil {
+		return errors.New("signal: not connected")
+	}
+
+	aci := s.resolveUserACI(username)
+	if aci == "" {
+		return fmt.Errorf("signal: unknown user %q", username)
+	}
+
+	return s.sc.InviteToGroup(ctx, channelID, aci)
 }
 
-func (s *Signal) Kick(_ context.Context, _, _ string) error {
-	return errors.New("signal: removing group members is not implemented yet")
+func (s *Signal) Kick(ctx context.Context, channelID, username string) error {
+	if s.sc == nil {
+		return errors.New("signal: not connected")
+	}
+
+	aci := s.resolveUserACI(username)
+	if aci == "" {
+		return fmt.Errorf("signal: unknown user %q", username)
+	}
+
+	return s.sc.RemoveFromGroup(ctx, channelID, aci)
 }
 
 func (s *Signal) Nick(_ context.Context, _ string) error {
 	return errors.New("signal: changing profile nick is not implemented yet")
 }
 
-func (s *Signal) CreateChannel(_ context.Context, _, _ string) (*bridge.ChannelInfo, error) {
-	return nil, errors.New("signal: creating groups is not implemented yet")
+func (s *Signal) CreateChannel(ctx context.Context, channelName, _ string) (*bridge.ChannelInfo, error) {
+	if s.sc == nil {
+		return nil, errors.New("signal: not connected")
+	}
+
+	title := strings.TrimPrefix(strings.TrimSpace(channelName), "#")
+	if title == "" {
+		return nil, errors.New("signal: empty group name")
+	}
+
+	g, err := s.sc.CreateGroup(ctx, title, "", nil)
+	if err != nil {
+		return nil, err
+	}
+
+	if g == nil {
+		return nil, errors.New("signal: group creation returned empty group")
+	}
+
+	s.swapGroupSnapshot(g)
+
+	renamed := s.rebuildNames()
+	s.emitRenamedChannels(renamed, g.ID)
+
+	return &bridge.ChannelInfo{
+		ID:      g.ID,
+		Name:    s.channelNameByID(g.ID),
+		TeamID:  "signal",
+		DM:      false,
+		Private: true,
+	}, nil
+}
+
+func (s *Signal) resolveUserACI(username string) string {
+	clean := strings.TrimSpace(username)
+	if clean == "" {
+		return ""
+	}
+
+	if aci := s.aciByIRCNick(clean); aci != "" {
+		return aci
+	}
+
+	if s.sc != nil {
+		if u := s.sc.GetUser(clean); u != nil && u.ACI != "" {
+			return u.ACI
+		}
+	}
+
+	return clean
+}
+
+func (s *Signal) swapGroupSnapshot(g *signalclient.Group) *signalclient.Group {
+	if g == nil || g.ID == "" {
+		return nil
+	}
+
+	cp := *g
+	cp.Members = append([]string(nil), g.Members...)
+	cp.Admins = append([]string(nil), g.Admins...)
+
+	s.namesMu.Lock()
+	prev := s.groupSnapshots[g.ID]
+	s.groupSnapshots[g.ID] = &cp
+	s.namesMu.Unlock()
+
+	return prev
+}
+
+func (s *Signal) snapshotAllGroups() {
+	if s.sc == nil {
+		return
+	}
+
+	groups := s.sc.GetGroups()
+
+	s.namesMu.Lock()
+	for _, g := range groups {
+		if g == nil || g.ID == "" {
+			continue
+		}
+
+		cp := *g
+		cp.Members = append([]string(nil), g.Members...)
+		cp.Admins = append([]string(nil), g.Admins...)
+		s.groupSnapshots[g.ID] = &cp
+	}
+	s.namesMu.Unlock()
 }
 
 func (s *Signal) AddReaction(ctx context.Context, msgID, emoji string) error {
@@ -939,7 +1065,16 @@ func (s *Signal) GetDMOtherUserID(channelName, myUserID string) (string, bool) {
 }
 
 func (s *Signal) IsDMChannelName(channelName string) bool {
-	return s.sc != nil && s.sc.GetGroup(channelName) == nil
+	if s.sc == nil || channelName == "" {
+		return false
+	}
+
+	clean := strings.TrimPrefix(channelName, "#")
+	if s.sc.GetGroup(clean) != nil || s.channelIDByName(clean) != "" {
+		return false
+	}
+
+	return s.sc.GetUser(clean) != nil || s.aciByIRCNick(clean) != ""
 }
 
 func (s *Signal) GetTeamName(_ context.Context, _ string) string { return "" }
