@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/42wim/matterircd/bridge"
+	"github.com/42wim/matterircd/utils"
 	"github.com/matterbridge/whatsappclient"
 )
 
@@ -470,6 +471,8 @@ func (w *WhatsApp) emitChatPost(post *whatsappclient.ChatMessage, eventType stri
 		return
 	}
 
+	text = w.appendActionSuffix(text, eventType)
+
 	waID := post.ID
 	if (eventType == eventPostEdited || eventType == eventPostDeleted) && post.TargetID != "" {
 		waID = post.TargetID
@@ -506,6 +509,19 @@ func (w *WhatsApp) emitChatPost(post *whatsappclient.ChatMessage, eventType stri
 	}
 
 	w.dispatchChatEvent(post, sender, text, msgID, parentID, eventType, suppressLive)
+}
+
+func (w *WhatsApp) appendActionSuffix(text, eventType string) string {
+	useUnicode := w.cfg.WhatsApp().Formatter.Unicode
+
+	switch eventType {
+	case eventPostEdited:
+		return utils.AppendMessageSuffix(text, utils.FormatActionSuffix(utils.SuffixEdited, useUnicode))
+	case eventPostDeleted:
+		return utils.AppendMessageSuffix(text, utils.FormatActionSuffix(utils.SuffixDeleted, useUnicode))
+	default:
+		return text
+	}
 }
 
 func (w *WhatsApp) composePostText(post *whatsappclient.ChatMessage) string {

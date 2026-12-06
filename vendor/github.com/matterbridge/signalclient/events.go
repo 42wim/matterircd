@@ -4,6 +4,7 @@ package signalclient
 
 import (
 	"context"
+	"encoding/base64"
 
 	"go.mau.fi/mautrix-signal/pkg/signalmeow/events"
 	"go.mau.fi/mautrix-signal/pkg/signalmeow/protobuf/signalpb"
@@ -56,12 +57,107 @@ func (c *Client) handleSignalEvent(evt events.SignalEvent) bool {
 				},
 			})
 		}
+	case *events.DeleteForMe:
+		c.handleDeleteForMe(e)
 	case *events.LoggedOut:
 		c.connected.Store(false)
 		c.emit(&Message{Type: EventLoggedOut, Err: e.Error})
 	}
 
 	return true
+}
+
+func (c *Client) handleDeleteForMe(e *events.DeleteForMe) {
+	if e == nil || e.SyncMessage_DeleteForMe == nil {
+		return
+	}
+
+	me := c.Me()
+	ownACI := ""
+
+	if me != nil {
+		ownACI = me.ACI
+	}
+
+	for _, md := range e.GetMessageDeletes() {
+		if md == nil {
+			continue
+		}
+
+		convID, isGroup := c.resolveDeleteForMeConv(md.GetConversation())
+		if convID == "" {
+			continue
+		}
+
+		isSelfNote := !isGroup && ownACI != "" && convID == ownACI
+
+		for _, m := range md.GetMessages() {
+			if m == nil || m.GetSentTimestamp() == 0 {
+				continue
+			}
+
+			post := &ChatMessage{
+				Timestamp:       m.GetSentTimestamp(),
+				TargetTimestamp: m.GetSentTimestamp(),
+				ConvID:          convID,
+				IsGroup:         isGroup,
+				IsSelfNote:      isSelfNote,
+				SenderACI:       c.resolveDeleteForMeAuthor(m, ownACI),
+			}
+
+			c.emit(&Message{Type: EventPostDeleted, Post: post, ConvID: convID, IsGroup: isGroup})
+		}
+	}
+}
+
+func (c *Client) resolveDeleteForMeAuthor(m *signalpb.AddressableMessage, ownACI string) string {
+	if a := m.GetAuthorServiceId(); a != "" {
+		return a
+	}
+
+	if b := m.GetAuthorServiceIdBinary(); len(b) == 16 {
+		u, err := uuid.FromBytes(b)
+		if err == nil {
+			return u.String()
+		}
+	}
+
+	if phone := m.GetAuthorE164(); phone != "" {
+		if u := c.GetUser(phone); u != nil && u.ACI != "" {
+			return u.ACI
+		}
+	}
+
+	return ownACI
+}
+
+func (c *Client) resolveDeleteForMeConv(conv *signalpb.ConversationIdentifier) (string, bool) {
+	if conv == nil {
+		return "", false
+	}
+
+	if gid := conv.GetThreadGroupId(); len(gid) > 0 {
+		return base64.StdEncoding.EncodeToString(gid), true
+	}
+
+	if sid := conv.GetThreadServiceId(); sid != "" {
+		return sid, false
+	}
+
+	if b := conv.GetThreadServiceIdBinary(); len(b) == 16 {
+		u, err := uuid.FromBytes(b)
+		if err == nil {
+			return u.String(), false
+		}
+	}
+
+	if phone := conv.GetThreadE164(); phone != "" {
+		if u := c.GetUser(phone); u != nil && u.ACI != "" {
+			return u.ACI, false
+		}
+	}
+
+	return "", false
 }
 
 func (c *Client) handleChatEvent(e *events.ChatEvent) {

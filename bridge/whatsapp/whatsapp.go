@@ -1095,7 +1095,7 @@ func (w *WhatsApp) ModifyPost(ctx context.Context, msgID, text string) error {
 }
 
 func (w *WhatsApp) updateLocalHistory(meta msgMeta, text, eventType string) {
-	if w.history == nil || meta.convID == "" || meta.waMsgID == "" {
+	if meta.convID == "" || meta.waMsgID == "" {
 		return
 	}
 
@@ -1109,6 +1109,7 @@ func (w *WhatsApp) updateLocalHistory(meta msgMeta, text, eventType string) {
 		id = meta.waMsgID
 	}
 
+	text = w.appendActionSuffix(text, eventType)
 	now := time.Now().UnixMilli()
 
 	var ev *bridge.Event
@@ -1141,13 +1142,19 @@ func (w *WhatsApp) updateLocalHistory(meta msgMeta, text, eventType string) {
 		}
 	}
 
-	w.history.update(meta.convID, historyEntry{
-		event:     cloneBridgeEvent(ev),
-		msgID:     id,
-		text:      text,
-		authorJID: meta.authorJID,
-		createAt:  now,
-	})
+	if w.history != nil {
+		w.history.update(meta.convID, historyEntry{
+			event:     cloneBridgeEvent(ev),
+			msgID:     id,
+			text:      text,
+			authorJID: meta.authorJID,
+			createAt:  now,
+		})
+	}
+
+	if !w.cfg.WhatsApp().DisableShowOwnModified {
+		w.sendEvent(ev)
+	}
 }
 
 func (w *WhatsApp) GetPost(ctx context.Context, _, postID string) (*bridge.QuotedPost, error) {
