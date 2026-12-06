@@ -159,14 +159,25 @@ func formatUserRealName(u *signalclient.User, display string) string {
 	}
 
 	if u.Username != "" && !strings.EqualFold(u.Username, display) {
-		extras = append(extras, "@"+strings.TrimPrefix(u.Username, "@"))
+		extras = append(extras, u.Username)
 	}
 
-	if len(extras) == 0 {
-		return display
+	out := display
+	if len(extras) > 0 {
+		out = display + " (" + strings.Join(extras, ", ") + ")"
 	}
 
-	return display + " (" + strings.Join(extras, ", ") + ")"
+	return sanitizeRealName(out)
+}
+
+func sanitizeRealName(s string) string {
+	return strings.Map(func(r rune) rune {
+		if r == '\r' || r == '\n' || r == '\x00' {
+			return ' '
+		}
+
+		return r
+	}, s)
 }
 
 func baseNickForUser(u *signalclient.User) string {
