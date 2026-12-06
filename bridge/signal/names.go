@@ -1,0 +1,228 @@
+//go:build signal
+
+package signal
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"slices"
+	"strings"
+	"unicode"
+
+	"github.com/42wim/matterircd/bridge"
+	"github.com/matterbridge/signalclient"
+)
+
+const (
+	maxIRCChannelNameLen = 64
+	maxIRCNickLen        = 48
+)
+
+func (s *Signal) rebuildNames() {
+	if s.sc == nil {
+		return
+	}
+
+	users := s.sc.GetUsers()
+	groups := s.sc.GetGroups()
+
+	s.namesMu.Lock()
+	defer s.namesMu.Unlock()
+
+	s.rebuildNicksLocked(users)
+	s.rebuildChannelNamesLocked(groups)
+}
+
+func (s *Signal) rebuildNicksLocked(users []*signalclient.User) {
+	slices.SortFunc(users, func(a, b *signalclient.User) int {
+		return strings.Compare(a.ACI, b.ACI)
+	})
+
+	nickByACI := make(map[string]string, len(users))
+	aciByNick := make(map[string]string, len(users))
+
+	for _, u := range users {
+		if u == nil || u.ACI == "" {
+			continue
+		}
+
+		base := baseNickForUser(u)
+		nick := deduplicateName(base, u.ACI, aciByNick, maxIRCNickLen)
+
+		nickByACI[u.ACI] = nick
+		aciByNick[strings.ToLower(nick)] = u.ACI
+	}
+
+	s.nickByACI = nickByACI
+	s.aciByNick = aciByNick
+}
+
+func (s *Signal) rebuildChannelNamesLocked(groups []*signalclient.Group) {
+	slices.SortFunc(groups, func(a, b *signalclient.Group) int {
+		return strings.Compare(a.ID, b.ID)
+	})
+
+	chanByID := make(map[string]string, len(groups))
+	idByChan := make(map[string]string, len(groups))
+
+	for _, g := range groups {
+		if g == nil || g.ID == "" {
+			continue
+		}
+
+		base := sanitizeIRCName(g.Title)
+		if base == "" {
+			base = "group-" + shortHash(g.ID)
+		}
+
+		name := deduplicateName(base, g.ID, idByChan, maxIRCChannelNameLen)
+		chanByID[g.ID] = name
+		idByChan[strings.ToLower(name)] = g.ID
+	}
+
+	s.chanByID = chanByID
+	s.idByChan = idByChan
+}
+
+func (s *Signal) nickByUserACI(aci string) string {
+	s.namesMu.RLock()
+	nick := s.nickByACI[aci]
+	s.namesMu.RUnlock()
+
+	if nick != "" {
+		return nick
+	}
+
+	return shortACI(aci)
+}
+
+func (s *Signal) aciByIRCNick(nick string) string {
+	s.namesMu.RLock()
+	aci := s.aciByNick[strings.ToLower(nick)]
+	s.namesMu.RUnlock()
+
+	return aci
+}
+
+func (s *Signal) channelNameByID(groupID string) string {
+	s.namesMu.RLock()
+	name := s.chanByID[groupID]
+	s.namesMu.RUnlock()
+
+	if name != "" {
+		return name
+	}
+
+	return "group-" + shortHash(groupID)
+}
+
+func (s *Signal) channelIDByName(name string) string {
+	s.namesMu.RLock()
+	id := s.idByChan[strings.ToLower(name)]
+	s.namesMu.RUnlock()
+
+	return id
+}
+
+func (s *Signal) userToBridgeInfo(u *signalclient.User) *bridge.UserInfo {
+	nick := s.nickByUserACI(u.ACI)
+	display := firstNonEmpty(u.ContactName, u.ProfileName, u.Username, u.PhoneNumber, nick)
+
+	return &bridge.UserInfo{
+		Nick:        nick,
+		User:        u.ACI,
+		Real:        display,
+		DisplayName: display,
+		Username:    firstNonEmpty(u.Username, u.PhoneNumber, u.ACI),
+		Host:        protocolName,
+		Me:          u.Me,
+		Ghost:       !u.Me,
+	}
+}
+
+func baseNickForUser(u *signalclient.User) string {
+	for _, candidate := range []string{u.Username, u.ContactName, u.ProfileName, u.PhoneNumber} {
+		if slug := sanitizeIRCName(candidate); slug != "" {
+			return slug
+		}
+	}
+
+	return shortACI(u.ACI)
+}
+
+func sanitizeIRCName(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+
+	var b strings.Builder
+
+	prevDash := false
+
+	for _, r := range raw {
+		switch {
+		case unicode.IsLetter(r) || unicode.IsDigit(r):
+			b.WriteRune(unicode.ToLower(r))
+
+			prevDash = false
+		case r == '-' || r == '_' || r == '.':
+			if b.Len() > 0 && !prevDash {
+				b.WriteRune(r)
+
+				prevDash = true
+			}
+		default:
+			if b.Len() > 0 && !prevDash {
+				b.WriteByte('-')
+
+				prevDash = true
+			}
+		}
+	}
+
+	return strings.Trim(b.String(), "-_.")
+}
+
+func deduplicateName(base, uniqueID string, used map[string]string, maxLen int) string {
+	if len(base) > maxLen {
+		base = base[:maxLen]
+	}
+
+	if existing, taken := used[strings.ToLower(base)]; !taken || existing == uniqueID {
+		return base
+	}
+
+	suffix := "-" + shortHash(uniqueID)
+	trim := max(maxLen-len(suffix), 1)
+
+	if len(base) > trim {
+		base = base[:trim]
+	}
+
+	return base + suffix
+}
+
+func shortHash(s string) string {
+	sum := sha256.Sum256([]byte(s))
+
+	return hex.EncodeToString(sum[:3])
+}
+
+func shortACI(aci string) string {
+	if len(aci) >= 8 {
+		return "sig-" + strings.ToLower(aci[:8])
+	}
+
+	return "sig-" + shortHash(aci)
+}
+
+func firstNonEmpty(vals ...string) string {
+	for _, v := range vals {
+		if strings.TrimSpace(v) != "" {
+			return strings.TrimSpace(v)
+		}
+	}
+
+	return ""
+}

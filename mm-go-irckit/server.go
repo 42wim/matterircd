@@ -872,6 +872,9 @@ outerloop:
 					case !u.cfg.GoogleChat().Bridge.Disable && len(u.Pass) >= 1 && strings.EqualFold(u.Pass[0], serviceGoogleChat):
 						service = serviceGoogleChat
 						passArgs = u.Pass[1:]
+					case !u.cfg.Signal().Bridge.Disable && len(u.Pass) >= 1 && strings.EqualFold(u.Pass[0], serviceSignal):
+						service = serviceSignal
+						passArgs = u.Pass[1:]
 					default:
 						service = serviceMattermost
 					}

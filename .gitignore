@@ -4,6 +4,7 @@ matterircd.toml
 matterircd-lastsaved.db
 matterircd-lastsaved-*.db
 matterircd-*-lastsaved.db
+matterircd-signal.db*
 TODO*
 vendor/github.com/matterbridge/*client/AGENTS.md
 vendor/github.com/matterbridge/*client/CLAUDE.md

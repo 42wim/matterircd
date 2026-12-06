@@ -1,0 +1,113 @@
+//go:build signal
+
+package signalclient
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"syscall"
+)
+
+// activeStateLocks prevents two goroutines in the same process from opening the
+// same Signal SQLite device store simultaneously and corrupting Double Ratchet state.
+var (
+	activeStateMu    sync.Mutex
+	activeStateLocks = make(map[string]struct{})
+)
+
+type sessionLock struct {
+	cleanPath string
+	lockFile  *os.File
+}
+
+func acquireSessionLock(statePath, accountKey string) (*sessionLock, error) {
+	absPath, err := filepath.Abs(statePath)
+	if err != nil {
+		return nil, fmt.Errorf("signalclient: resolve state path: %w", err)
+	}
+
+	lockKey := absPath + ":" + accountKey
+
+	activeStateMu.Lock()
+	if _, exists := activeStateLocks[lockKey]; exists {
+		activeStateMu.Unlock()
+
+		return nil, ErrSessionLocked
+	}
+
+	activeStateLocks[lockKey] = struct{}{}
+	activeStateMu.Unlock()
+
+	lockPath := absPath + "." + sanitizeLockKey(accountKey) + ".lock"
+
+	dir := filepath.Dir(lockPath)
+	if dir != "" {
+		mkdirErr := os.MkdirAll(dir, 0o700)
+		if mkdirErr != nil {
+			releaseInProcessLock(lockKey)
+
+			return nil, fmt.Errorf("signalclient: create state directory: %w", mkdirErr)
+		}
+	}
+
+	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		releaseInProcessLock(lockKey)
+
+		return nil, fmt.Errorf("signalclient: open lock file: %w", err)
+	}
+
+	err = syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+	if err != nil {
+		_ = f.Close()
+
+		releaseInProcessLock(lockKey)
+
+		return nil, ErrSessionLocked
+	}
+
+	return &sessionLock{
+		cleanPath: lockKey,
+		lockFile:  f,
+	}, nil
+}
+
+func sanitizeLockKey(key string) string {
+	var b strings.Builder
+
+	for i := range len(key) {
+		c := key[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' {
+			b.WriteByte(c)
+		}
+	}
+
+	if b.Len() == 0 {
+		return "default"
+	}
+
+	return b.String()
+}
+
+func (l *sessionLock) Release() {
+	if l == nil {
+		return
+	}
+
+	if l.lockFile != nil {
+		_ = syscall.Flock(int(l.lockFile.Fd()), syscall.LOCK_UN)
+		_ = l.lockFile.Close()
+		l.lockFile = nil
+	}
+
+	releaseInProcessLock(l.cleanPath)
+}
+
+func releaseInProcessLock(absPath string) {
+	activeStateMu.Lock()
+	delete(activeStateLocks, absPath)
+	activeStateMu.Unlock()
+}

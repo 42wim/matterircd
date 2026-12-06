@@ -14,6 +14,7 @@
         - [Microsoft Teams user commands](#microsoft-teams-user-commands)
         - [Google Chat user commands](#google-chat-user-commands)
         - [Rocket.Chat user commands](#rocketchat-user-commands)
+        - [Signal user commands](#signal-user-commands)
         - [Mastodon user commands](#mastodon-user-commands)
     - [Docker](#docker)
     - [FreeBSD](#freebsd)
@@ -34,7 +35,7 @@ Tested on FreeBSD / Linux / Windows
 ## Compatibility
 
 - Matterircd works with mattermost 10.x, 11.x, slack, matrix, and mastodon
-- Microsoft Teams (EXPERIMENTAL), Google Chat (EXPERIMENTAL), and Rocket.Chat (EXPERIMENTAL) support is also available
+- Microsoft Teams (EXPERIMENTAL), Google Chat (EXPERIMENTAL), Rocket.Chat (EXPERIMENTAL), and opt-in Signal (EXPERIMENTAL) support is also available
 
 Master branch of matterircd should always work against latest STABLE mattermost release.
 
@@ -331,6 +332,35 @@ Or with a personal access token (`<userId>:<authToken>`):
 ```
 
 Settings are in the `[rocketchat]` section in [matterircd.toml.example](https://github.com/42wim/matterircd/blob/master/matterircd.toml.example)
+
+### Signal user commands
+
+(EXPERIMENTAL, work in progress — opt-in build)
+
+Signal support is disabled in default pure-Go builds. To enable it, build `libsignal_ffi.a` once per pinned `libsignal` version (requires Rust/`cargo`, `protobuf-compiler`, `cmake`, `clang`, `libclang-dev`, `g++`, `zlib1g-dev`) and compile with `-tags signal`:
+
+```bash
+make libsignal
+make build-signal
+```
+
+> **Note:** Binaries compiled with `-tags signal` link against `go.mau.fi/mautrix-signal` and `signalapp/libsignal` (AGPL-3.0).
+
+#### 1. Link your Signal mobile device (one-time)
+
+```
+/msg signal link [device_name]
+```
+
+`matterircd` sends a server `NOTICE` containing a `sgnl://linkdevice?...` URI. Render it as a QR code in a terminal (e.g. `qrencode -t ansiutf8 'sgnl://linkdevice?...'`) and scan it from your phone via **Signal → Settings → Linked Devices → Link New Device**. Once linked, `matterircd` generates and returns a per-account login password (stored as a salted PBKDF2-SHA256 hash inside `StateSaveFile`) that is required for future logins to that account. Multiple users can link and stay logged in simultaneously against the same `StateSaveFile` (each passing their own `<password>` and `<account>`).
+
+#### 2. Login
+
+```
+/msg signal login <password> [account]
+```
+
+Once linked, subsequent reconnects only require `/msg signal login <password> [account]` (or `PASS signal <password> [account]` for auto-login; `[account]` is optional when only one device is linked). Setting `PartFake = true` under `[signal]` is recommended so `/part` closes a channel locally without leaving the Signal group.
 
 ### Mastodon user commands
 
