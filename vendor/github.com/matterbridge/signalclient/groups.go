@@ -252,7 +252,15 @@ func (c *Client) FetchGroup(ctx context.Context, groupID string) (*Group, error)
 		return nil, ErrNotLinked
 	}
 
-	grp, _, err := sm.RetrieveGroupByID(ctx, types.GroupIdentifier(groupID), 0)
+	var grp *signalmeow.Group
+
+	err := c.retryAPICall(ctx, "RetrieveGroupByID", func() error {
+		var fetchErr error
+
+		grp, _, fetchErr = sm.RetrieveGroupByID(ctx, types.GroupIdentifier(groupID), 0)
+
+		return fetchErr
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -452,7 +460,11 @@ func (c *Client) applyGroupChange(ctx context.Context, groupID string, change *s
 		return ErrNotLinked
 	}
 
-	_, err := sm.UpdateGroup(ctx, change, types.GroupIdentifier(groupID))
+	err := c.retryAPICall(ctx, "UpdateGroup", func() error {
+		_, updateErr := sm.UpdateGroup(ctx, change, types.GroupIdentifier(groupID))
+
+		return updateErr
+	})
 	if err != nil {
 		return err
 	}

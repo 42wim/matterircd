@@ -3,8 +3,13 @@
 package signalclient
 
 import (
+	"context"
+	"errors"
 	"io"
 	"strings"
+	"time"
+
+	"go.mau.fi/mautrix-signal/pkg/signalmeow"
 
 	prefixed "github.com/matterbridge/logrus-prefixed-formatter"
 	"github.com/rs/zerolog"
@@ -74,4 +79,95 @@ func newZerologger(apiEntry *logrus.Entry) zerolog.Logger {
 	var w io.Writer = logrusWriter{entry: apiEntry}
 
 	return zerolog.New(w)
+}
+
+const (
+	maxAPIRetries  = 3
+	baseAPIBackoff = time.Second
+	maxRetryAfter  = 30 * time.Second
+)
+
+func (c *Client) logAPICall(op string, start time.Time, err error) {
+	if c.apiLogger == nil {
+		return
+	}
+
+	dur := time.Since(start).Round(time.Millisecond)
+	if err != nil {
+		c.apiLogger.Errorf("%s failed (%s): %v", op, dur, err)
+
+		return
+	}
+
+	c.apiLogger.Warnf("%s (%s)", op, dur)
+}
+
+// retryAPICall executes fn with bounded exponential backoff on Signal HTTP 429
+// rate limits and transient 5xx responses, respecting context cancellation.
+func (c *Client) retryAPICall(ctx context.Context, op string, fn func() error) error {
+	start := time.Now()
+
+	var err error
+
+	for attempt := 0; attempt <= maxAPIRetries; attempt++ {
+		err = fn()
+		if err == nil {
+			c.logAPICall(op, start, nil)
+
+			return nil
+		}
+
+		if ctx.Err() != nil || attempt == maxAPIRetries {
+			break
+		}
+
+		wait, retryable := retryBackoff(err, attempt)
+		if !retryable {
+			break
+		}
+
+		if c.apiLogger != nil {
+			c.apiLogger.Warnf("%s retryable error (attempt %d/%d), retrying in %s: %v", op, attempt+1, maxAPIRetries, wait.Round(time.Millisecond), err)
+		}
+
+		timer := time.NewTimer(wait)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			c.logAPICall(op, start, ctx.Err())
+
+			return ctx.Err()
+		case <-timer.C:
+		}
+	}
+
+	c.logAPICall(op, start, err)
+
+	return err
+}
+
+func retryBackoff(err error, attempt int) (time.Duration, bool) {
+	var cdErr signalmeow.ContactDiscoveryRateLimitError
+	if errors.As(err, &cdErr) && cdErr.RetryAfter > 0 {
+		return min(cdErr.RetryAfter, maxRetryAfter), true
+	}
+
+	if errors.Is(err, signalmeow.ErrRateLimited) || errors.Is(err, signalmeow.RateLimitError) {
+		return min(baseAPIBackoff<<attempt, maxRetryAfter), true
+	}
+
+	msg := err.Error()
+	if strings.Contains(msg, "status: 429") ||
+		strings.Contains(msg, "status: 500") ||
+		strings.Contains(msg, "status: 502") ||
+		strings.Contains(msg, "status: 503") ||
+		strings.Contains(msg, "status: 504") ||
+		strings.Contains(msg, "sending: 500") ||
+		strings.Contains(msg, "sending: 502") ||
+		strings.Contains(msg, "sending: 503") ||
+		strings.Contains(msg, "sending: 504") {
+		return min(baseAPIBackoff<<attempt, maxRetryAfter), true
+	}
+
+	return 0, false
 }
