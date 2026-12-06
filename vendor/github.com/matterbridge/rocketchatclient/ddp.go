@@ -548,7 +548,7 @@ func (c *Client) runLoop() {
 			backoff = time.Second
 		}
 
-		if isAuthError(err) {
+		if isAuthError(err) { //nolint:nestif
 			if c.isTokenLogin() {
 				c.handleSessionExpired(fmt.Errorf("%w: %w", ErrAuthExpired, err))
 

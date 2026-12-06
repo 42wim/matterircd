@@ -107,12 +107,12 @@ func (c *Client) onSyncFailed(err error, wait time.Duration) {
 	c.apiLogger.Warnf("sync failed: %s, retrying in %s", err, wait.Round(time.Millisecond))
 }
 
-// relogin obtains a new access token, reusing the device. It must only be
-// called while the sync loop is not running a sync, as it replaces the token.
 // ErrAuthExpired indicates that the Matrix access token or credentials have
 // expired or been revoked and cannot be renewed without re-authenticating.
 var ErrAuthExpired = errors.New("matrixclient: access token expired or revoked and cannot be renewed")
 
+// relogin obtains a new access token, reusing the device. It must only be
+// called while the sync loop is not running a sync, as it replaces the token.
 func (c *Client) handleSessionExpired(err error) {
 	if !c.sessionExpired.CompareAndSwap(false, true) {
 		return
