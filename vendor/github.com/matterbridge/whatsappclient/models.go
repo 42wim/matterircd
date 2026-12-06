@@ -79,16 +79,34 @@ type Attachment struct {
 	Size        uint64
 }
 
+// Quote describes a native WhatsApp quoted reply.
+type Quote struct {
+	ID        string
+	AuthorJID string
+	Text      string
+}
+
+// SendOptions configures optional quote and mention metadata on outbound messages.
+type SendOptions struct {
+	Quote    *Quote
+	Mentions []string // Canonical JIDs mentioned in the message body
+}
+
 // ChatMessage represents a normalized WhatsApp DM or group message.
 type ChatMessage struct {
 	ID               string // Native WhatsApp message ID
+	TargetID         string // Target native WhatsApp message ID for edits, deletes, and reactions
+	TargetAuthorJID  string // Canonical JID of the target message's author (when known)
 	Timestamp        int64  // Unix milliseconds
 	ConvID           string // Group JID for group chats, or peer canonical JID for DMs
 	IsGroup          bool
 	IsSelfNote       bool
 	SenderJID        string
 	Text             string
+	Emoji            string // Set for reaction events
 	Attachments      []Attachment
+	Mentions         []string // Canonical JIDs mentioned in the message
+	Quote            *Quote
 	ExpiresInSeconds uint32
 }
 

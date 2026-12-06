@@ -87,6 +87,40 @@ func verifyPasswordHash(password, encoded string) bool {
 	return subtle.ConstantTimeCompare(actual, expected) == 1
 }
 
+func readDevicePasswordHash(ctx context.Context, db *sql.DB, jid string) (string, bool, error) {
+	err := ensureAuthTable(ctx, db)
+	if err != nil {
+		return "", false, err
+	}
+
+	var storedHash string
+
+	err = db.QueryRowContext(ctx, `SELECT password_hash FROM whatsappclient_auth WHERE jid = ?`, jid).Scan(&storedHash)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", false, nil
+	}
+
+	if err != nil {
+		return "", false, fmt.Errorf("whatsappclient: read device password: %w", err)
+	}
+
+	return storedHash, true, nil
+}
+
+func restoreDevicePasswordHash(ctx context.Context, db *sql.DB, jid, prevHash string, hadPrev bool) {
+	if hadPrev {
+		_, _ = db.ExecContext(ctx,
+			`INSERT INTO whatsappclient_auth (jid, password_hash) VALUES (?, ?)
+			 ON CONFLICT(jid) DO UPDATE SET password_hash = excluded.password_hash`,
+			jid, prevHash,
+		)
+
+		return
+	}
+
+	_, _ = db.ExecContext(ctx, `DELETE FROM whatsappclient_auth WHERE jid = ?`, jid)
+}
+
 func saveDevicePassword(ctx context.Context, db *sql.DB, jid, password string) error {
 	if strings.TrimSpace(password) == "" {
 		return ErrInvalidPassword

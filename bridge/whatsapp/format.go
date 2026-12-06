@@ -1,0 +1,407 @@
+package whatsapp
+
+import (
+	"fmt"
+	"strconv"
+	"strings"
+	"unicode"
+	"unicode/utf8"
+
+	"github.com/42wim/matterircd/utils"
+	"github.com/matterbridge/whatsappclient"
+)
+
+const (
+	protectedSentinelPrefix = "\x00WA"
+	protectedSentinelSuffix = "\x00"
+	boldTempSentinel        = "\x01"
+)
+
+// formatIncomingBody resolves WhatsApp @mentions to IRC @nicks and converts
+// WhatsApp inline formatting (*bold*, _italic_, ~strike~) to standard Markdown,
+// leaving fenced code blocks, inline code, and URLs untouched while still
+// allowing formatting spans to wrap protected tokens.
+func (w *WhatsApp) formatIncomingBody(post *whatsappclient.ChatMessage) string {
+	if post == nil || post.Text == "" {
+		return ""
+	}
+
+	masked, spans := maskProtectedSpans(post.Text)
+	if len(post.Mentions) > 0 {
+		masked = w.resolveIncomingMentions(masked, post.Mentions)
+	}
+
+	masked = convertWhatsAppToMarkdownMasked(masked)
+
+	return restoreProtectedSpans(masked, spans)
+}
+
+func (w *WhatsApp) resolveIncomingMentions(text string, mentions []string) string {
+	byUser := make(map[string]string, len(mentions))
+	for _, jid := range mentions {
+		userPart, _, ok := strings.Cut(jid, "@")
+		if !ok || userPart == "" {
+			continue
+		}
+
+		nick := w.nickByUserJID(jid)
+		if nick != "" {
+			byUser[userPart] = nick
+		}
+	}
+
+	if len(byUser) == 0 {
+		return text
+	}
+
+	runes := []rune(text)
+
+	var out strings.Builder
+
+	for i := 0; i < len(runes); {
+		if runes[i] == '@' && (i == 0 || !isMentionWordRune(runes[i-1])) {
+			j := i + 1
+			for j < len(runes) && isMentionWordRune(runes[j]) {
+				j++
+			}
+
+			if j > i+1 {
+				token := string(runes[i+1 : j])
+				if nick, ok := byUser[token]; ok {
+					out.WriteByte('@')
+					out.WriteString(nick)
+
+					i = j
+
+					continue
+				}
+			}
+		}
+
+		out.WriteRune(runes[i])
+		i++
+	}
+
+	return out.String()
+}
+
+// formatOutboundMessage converts IRC Markdown (**bold**, *italic*, ~~strike~~)
+// to WhatsApp inline syntax (*bold*, _italic_, ~strike~) when Markdown is enabled
+// and resolves group @nick mentions outside code blocks and URLs.
+func (w *WhatsApp) formatOutboundMessage(text, convID string, isGroup bool) (string, []string) {
+	if text == "" {
+		return "", nil
+	}
+
+	masked, spans := maskProtectedSpans(text)
+	if !w.FormatterConfig().DisableMarkdown {
+		masked = convertMarkdownToWhatsAppMasked(masked)
+	}
+
+	var mentions []string
+
+	if isGroup && w.wc != nil {
+		if g := w.wc.GetGroup(convID); g != nil && len(g.Members) > 0 {
+			memberSet := make(map[string]struct{}, len(g.Members))
+			for _, m := range g.Members {
+				memberSet[m] = struct{}{}
+			}
+
+			masked, mentions = w.extractOutboundMentions(masked, memberSet)
+		}
+	}
+
+	return restoreProtectedSpans(masked, spans), mentions
+}
+
+func (w *WhatsApp) extractOutboundMentions(text string, memberSet map[string]struct{}) (string, []string) {
+	runes := []rune(text)
+
+	var (
+		out      strings.Builder
+		mentions []string
+		seen     = make(map[string]struct{})
+	)
+
+	for i := 0; i < len(runes); {
+		if jid, nextIdx, ok := w.matchMentionAt(runes, i, memberSet); ok {
+			userPart, _, hasAt := strings.Cut(jid, "@")
+			if hasAt && userPart != "" {
+				out.WriteByte('@')
+				out.WriteString(userPart)
+
+				if _, dup := seen[jid]; !dup {
+					seen[jid] = struct{}{}
+					mentions = append(mentions, jid)
+				}
+
+				i = nextIdx
+
+				continue
+			}
+		}
+
+		out.WriteRune(runes[i])
+		i++
+	}
+
+	return out.String(), mentions
+}
+
+func (w *WhatsApp) matchMentionAt(runes []rune, i int, memberSet map[string]struct{}) (string, int, bool) {
+	if runes[i] != '@' || (i > 0 && isMentionWordRune(runes[i-1])) {
+		return "", 0, false
+	}
+
+	j := i + 1
+	for j < len(runes) && isMentionWordRune(runes[j]) {
+		j++
+	}
+
+	// Try the full token first, then trim trailing '.' punctuation (e.g. "@alice.")
+	// so sentence-ending periods remain in the message body.
+	for end := j; end > i+1; end-- {
+		if end < j && runes[end] != '.' {
+			break
+		}
+
+		jid := w.jidByIRCNick(string(runes[i+1 : end]))
+		if jid == "" {
+			continue
+		}
+
+		if _, ok := memberSet[jid]; ok {
+			return jid, end, true
+		}
+	}
+
+	return "", 0, false
+}
+
+func isMentionWordRune(r rune) bool {
+	return unicode.IsLetter(r) || unicode.IsDigit(r) || r == '-' || r == '_' || r == '.'
+}
+
+func (w *WhatsApp) resolveReactionEmoji(raw string) string {
+	cleaned := strings.Trim(strings.TrimSpace(raw), ":")
+	if cleaned == "" {
+		return raw
+	}
+
+	if emoji, ok := utils.EmojiFromAlias(cleaned, w.FormatterConfig().CustomEmoji); ok && emoji != "" {
+		return emoji
+	}
+
+	return raw
+}
+
+func formatAttachmentMetadata(atts []whatsappclient.Attachment) string {
+	parts := make([]string, 0, len(atts))
+
+	for _, a := range atts {
+		name := a.Filename
+		if name == "" {
+			name = "attachment"
+		}
+
+		ct := a.ContentType
+		if ct == "" {
+			ct = "application/octet-stream"
+		}
+
+		sizeKB := max(a.Size/1024, 1)
+		parts = append(parts, fmt.Sprintf("[attachment: %s (%s, %d KB)]", name, ct, sizeKB))
+	}
+
+	return strings.Join(parts, " ")
+}
+
+func convertWhatsAppToMarkdownMasked(text string) string {
+	text = replaceDelimitedSpan(text, "*", "**")
+	text = replaceDelimitedSpan(text, "_", "*")
+	text = replaceDelimitedSpan(text, "~", "~~")
+
+	return text
+}
+
+func convertMarkdownToWhatsAppMasked(text string) string {
+	// Convert **bold** to a temporary sentinel first so *italic* -> _italic_
+	// cannot collide with bold markers.
+	text = replaceDelimitedSpan(text, "**", boldTempSentinel)
+	text = replaceDelimitedSpan(text, "*", "_")
+	text = strings.ReplaceAll(text, boldTempSentinel, "*")
+	text = replaceDelimitedSpan(text, "~~", "~")
+
+	return text
+}
+
+func maskProtectedSpans(text string) (string, []string) {
+	var (
+		out   strings.Builder
+		spans []string
+	)
+
+	for i := 0; i < len(text); {
+		if token, nextIdx, ok := matchProtectedSpan(text, i); ok {
+			out.WriteString(protectedSentinelPrefix)
+			out.WriteString(strconv.Itoa(len(spans)))
+			out.WriteString(protectedSentinelSuffix)
+
+			spans = append(spans, token)
+			i = nextIdx
+
+			continue
+		}
+
+		r, size := utf8.DecodeRuneInString(text[i:])
+		out.WriteRune(r)
+
+		i += size
+	}
+
+	return out.String(), spans
+}
+
+func restoreProtectedSpans(text string, spans []string) string {
+	if len(spans) == 0 {
+		return text
+	}
+
+	for idx, token := range spans {
+		placeholder := protectedSentinelPrefix + strconv.Itoa(idx) + protectedSentinelSuffix
+		text = strings.ReplaceAll(text, placeholder, token)
+	}
+
+	return text
+}
+
+func matchProtectedSpan(text string, i int) (string, int, bool) {
+	if strings.HasPrefix(text[i:], "```") {
+		end := strings.Index(text[i+3:], "```")
+		if end >= 0 {
+			return text[i : i+3+end+3], i + 3 + end + 3, true
+		}
+
+		return text[i:], len(text), true
+	}
+
+	if text[i] == '`' {
+		end := strings.IndexByte(text[i+1:], '`')
+		if end >= 0 {
+			return text[i : i+1+end+1], i + 1 + end + 1, true
+		}
+
+		return "`", i + 1, true
+	}
+
+	if strings.HasPrefix(text[i:], "http://") || strings.HasPrefix(text[i:], "https://") {
+		j := i
+		for j < len(text) {
+			r, size := utf8.DecodeRuneInString(text[j:])
+			if unicode.IsSpace(r) {
+				break
+			}
+
+			j += size
+		}
+
+		return text[i:j], j, true
+	}
+
+	return "", i, false
+}
+
+func replaceDelimitedSpan(s, openDelim, replDelim string) string {
+	dlen := len(openDelim)
+	if len(s) < 2*dlen+1 {
+		return s
+	}
+
+	var out strings.Builder
+
+	for i := 0; i < len(s); {
+		if content, nextIdx, ok := matchDelimitedSpan(s, i, openDelim); ok {
+			out.WriteString(replDelim)
+			out.WriteString(content)
+			out.WriteString(replDelim)
+
+			i = nextIdx
+
+			continue
+		}
+
+		r, size := utf8.DecodeRuneInString(s[i:])
+		out.WriteRune(r)
+
+		i += size
+	}
+
+	return out.String()
+}
+
+func matchDelimitedSpan(s string, i int, openDelim string) (string, int, bool) {
+	if !strings.HasPrefix(s[i:], openDelim) || !isOpenBoundary(s, i) {
+		return "", i, false
+	}
+
+	dlen := len(openDelim)
+	contentStart := i + dlen
+
+	if contentStart >= len(s) {
+		return "", i, false
+	}
+
+	firstRune, _ := utf8.DecodeRuneInString(s[contentStart:])
+	if unicode.IsSpace(firstRune) {
+		return "", i, false
+	}
+
+	closeIdx := findCloseDelim(s, contentStart, openDelim)
+	if closeIdx <= contentStart {
+		return "", i, false
+	}
+
+	return s[contentStart:closeIdx], closeIdx + dlen, true
+}
+
+func isOpenBoundary(s string, idx int) bool {
+	if idx == 0 {
+		return true
+	}
+
+	prev, _ := utf8.DecodeLastRuneInString(s[:idx])
+
+	return !unicode.IsLetter(prev) && !unicode.IsDigit(prev) && prev != '*' && prev != '_' && prev != '~'
+}
+
+func isCloseBoundary(s string, endIdx int) bool {
+	if endIdx >= len(s) {
+		return true
+	}
+
+	next, _ := utf8.DecodeRuneInString(s[endIdx:])
+
+	return !unicode.IsLetter(next) && !unicode.IsDigit(next) && next != '*' && next != '_' && next != '~'
+}
+
+func findCloseDelim(s string, from int, delim string) int {
+	dlen := len(delim)
+
+	for pos := from; pos+dlen <= len(s); {
+		if s[pos] == '\n' {
+			return -1
+		}
+
+		if strings.HasPrefix(s[pos:], delim) && pos > from {
+			prevRune, _ := utf8.DecodeLastRuneInString(s[:pos])
+			if !unicode.IsSpace(prevRune) && isCloseBoundary(s, pos+dlen) {
+				return pos
+			}
+		}
+
+		_, size := utf8.DecodeRuneInString(s[pos:])
+		pos += size
+	}
+
+	return -1
+}
