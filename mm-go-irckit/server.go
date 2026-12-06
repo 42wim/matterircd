@@ -875,6 +875,9 @@ outerloop:
 					case !u.cfg.Signal().Bridge.Disable && len(u.Pass) >= 1 && strings.EqualFold(u.Pass[0], serviceSignal):
 						service = serviceSignal
 						passArgs = u.Pass[1:]
+					case !u.cfg.WhatsApp().Bridge.Disable && len(u.Pass) >= 1 && strings.EqualFold(u.Pass[0], serviceWhatsApp):
+						service = serviceWhatsApp
+						passArgs = u.Pass[1:]
 					default:
 						service = serviceMattermost
 					}

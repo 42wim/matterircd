@@ -13,6 +13,7 @@ import (
 
 	"github.com/42wim/matterircd/bridge"
 	"github.com/42wim/matterircd/bridge/signal"
+	"github.com/42wim/matterircd/bridge/whatsapp"
 	"github.com/42wim/matterircd/utils"
 	"github.com/sorcix/irc"
 )
@@ -211,6 +212,8 @@ const (
 	googleChatLoginUsage = "usage: LOGIN [work|personal|<authuser>] | LOGIN cookie <cookie_string_or_json> [work|personal]"
 	signalLoginUsage     = "usage: LOGIN <password> [account] (link first with /msg signal link [device_name])"
 	signalLinkUsage      = "usage: LINK [device_name]"
+	whatsappLoginUsage   = "usage: LOGIN <password> [account] (link first with /msg whatsapp link [device_name] or /msg whatsapp link phone <phone_number> [device_name])"
+	whatsappLinkUsage    = "usage: LINK [device_name] | LINK phone <phone_number> [device_name]"
 )
 
 func loginMSTeams(u *User, toUser *User, args []string) {
@@ -249,13 +252,38 @@ func loginSignal(u *User, toUser *User, args []string) {
 	loginExperimentalService(u, toUser, serviceSignal, "Signal", signalLoginUsage, u.cfg.Signal().Bridge.Disable, cred, ok)
 }
 
-func linkSignal(u *User, toUser *User, args []string, service string) {
-	if service != serviceSignal {
-		u.respondService(toUser, "LINK is only supported on signal", service)
+func loginWhatsApp(u *User, toUser *User, args []string) {
+	var cred bridge.Credentials
 
-		return
+	ok := false
+
+	switch len(args) {
+	case 1:
+		if !strings.EqualFold(args[0], helpArg) {
+			cred.Pass = args[0]
+			ok = true
+		}
+	case 2:
+		cred.Pass = args[0]
+		cred.Login = args[1]
+		ok = true
 	}
 
+	loginExperimentalService(u, toUser, serviceWhatsApp, "WhatsApp", whatsappLoginUsage, u.cfg.WhatsApp().Bridge.Disable, cred, ok)
+}
+
+func linkDevice(u *User, toUser *User, args []string, service string) {
+	switch service {
+	case serviceSignal:
+		linkSignal(u, toUser, args)
+	case serviceWhatsApp:
+		linkWhatsApp(u, toUser, args)
+	default:
+		u.respondService(toUser, "LINK is only supported on signal and whatsapp", service)
+	}
+}
+
+func linkSignal(u *User, toUser *User, args []string) {
 	if !signal.Enabled() {
 		u.respondService(toUser, signal.ErrNotCompiled.Error(), serviceSignal)
 
@@ -298,6 +326,104 @@ func linkSignal(u *User, toUser *User, args []string, service string) {
 	}
 
 	u.respondService(toUser, fmt.Sprintf("Signal device linked for %s (%s). Save this login password: %s (use LOGIN <password> [%s])", user.PhoneNumber, user.ACI, password, user.PhoneNumber), serviceSignal)
+}
+
+func parseWhatsAppLinkArgs(args []string) (string, string, bool) {
+	if len(args) == 1 && strings.EqualFold(args[0], helpArg) {
+		return "", "", false
+	}
+
+	if len(args) >= 1 && strings.EqualFold(args[0], "phone") {
+		if len(args) < 2 || len(args) > 3 {
+			return "", "", false
+		}
+
+		if len(args) == 3 {
+			return args[1], args[2], true
+		}
+
+		return args[1], "", true
+	}
+
+	if len(args) > 1 {
+		return "", "", false
+	}
+
+	if len(args) == 1 {
+		return "", args[0], true
+	}
+
+	return "", "", true
+}
+
+func linkWhatsApp(u *User, toUser *User, args []string) {
+	if u.cfg.WhatsApp().Bridge.Disable {
+		u.respondService(toUser, "WhatsApp support is disabled", serviceWhatsApp)
+
+		return
+	}
+
+	phoneNumber, deviceName, ok := parseWhatsAppLinkArgs(args)
+	if !ok {
+		u.respondService(toUser, whatsappLinkUsage, serviceWhatsApp)
+
+		return
+	}
+
+	if !u.inprogress.CompareAndSwap(false, true) {
+		u.respondService(toUser, "login or link already in progress. Please wait", serviceWhatsApp)
+
+		return
+	}
+	defer u.inprogress.Store(false)
+
+	phone, jid, password, err := runWhatsAppLink(u, phoneNumber, deviceName)
+	if err != nil {
+		u.respondService(toUser, err.Error(), serviceWhatsApp)
+
+		return
+	}
+
+	accountHint := phone
+	if accountHint == "" {
+		accountHint = jid
+	}
+
+	u.respondService(toUser, fmt.Sprintf("WhatsApp device linked for %s (%s). Save this login password: %s (use LOGIN <password> [%s])", phone, jid, password, accountHint), serviceWhatsApp)
+}
+
+func runWhatsAppLink(u *User, phoneNumber, deviceName string) (string, string, string, error) {
+	if phoneNumber != "" {
+		onPairCode := func(code string) {
+			u.sendServerNotice("WhatsApp pairing code: "+code, serviceWhatsApp)
+		}
+
+		waUser, pw, linkErr := whatsapp.LinkWithPhone(u.ctx, u.cfg, phoneNumber, deviceName, onPairCode)
+		if linkErr != nil {
+			return "", "", "", linkErr
+		}
+
+		if waUser != nil {
+			return waUser.PhoneNumber, waUser.JID, pw, nil
+		}
+
+		return "", "", pw, nil
+	}
+
+	onLinkPrompt := func(qr string) {
+		u.sendServerNotice("Link WhatsApp device with QR: "+qr, serviceWhatsApp)
+	}
+
+	waUser, pw, linkErr := whatsapp.Link(u.ctx, u.cfg, deviceName, onLinkPrompt)
+	if linkErr != nil {
+		return "", "", "", linkErr
+	}
+
+	if waUser != nil {
+		return waUser.PhoneNumber, waUser.JID, pw, nil
+	}
+
+	return "", "", pw, nil
 }
 
 func loginExperimentalService(u *User, toUser *User, service, displayName, usage string, disabled bool, cred bridge.Credentials, ok bool) {
@@ -572,6 +698,12 @@ func login(u *User, toUser *User, args []string, service string) {
 
 	if service == serviceSignal {
 		loginSignal(u, toUser, args)
+
+		return
+	}
+
+	if service == serviceWhatsApp {
+		loginWhatsApp(u, toUser, args)
 
 		return
 	}
@@ -1764,7 +1896,7 @@ var cmds = map[string]Command{
 	"tldr":             {handler: summarize, login: true, minParams: 1, maxParams: 5},
 	"updatelastviewed": {handler: updatelastviewed, login: true, minParams: 1, maxParams: 1},
 	"verify":           {handler: verify, login: true, minParams: 1, maxParams: 2},
-	"link":             {handler: linkSignal, login: false, minParams: 0, maxParams: 1},
+	"link":             {handler: linkDevice, login: false, minParams: 0, maxParams: 3},
 }
 
 func (u *User) handleServiceBot(service string, toUser *User, msg string) {

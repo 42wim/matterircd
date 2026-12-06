@@ -1059,6 +1059,7 @@ const (
 	serviceGoogleChat = "googlechat"
 	serviceRocketChat = "rocketchat"
 	serviceSignal     = "signal"
+	serviceWhatsApp   = "whatsapp"
 
 	// serviceAlias is the service bot that handles the commands of whichever bridge is logged in.
 	serviceAlias = "service"
@@ -1073,11 +1074,12 @@ var loginServices = [...]string{
 	serviceGoogleChat,
 	serviceRocketChat,
 	serviceSignal,
+	serviceWhatsApp,
 }
 
 // isServiceBot tells if nick is one of the service bots (the ones to login to and to send commands to).
 func isServiceBot(nick string) bool {
-	return nick == serviceSlack || nick == serviceMattermost || nick == serviceMastodon || nick == serviceMatrix || nick == serviceMsTeams || nick == serviceGoogleChat || nick == serviceRocketChat || nick == serviceSignal || nick == serviceAlias
+	return nick == serviceSlack || nick == serviceMattermost || nick == serviceMastodon || nick == serviceMatrix || nick == serviceMsTeams || nick == serviceGoogleChat || nick == serviceRocketChat || nick == serviceSignal || nick == serviceWhatsApp || nick == serviceAlias
 }
 
 // isServiceUser reports whether target is one of the local bridge service bots, not a remote user with the same nick.
@@ -1232,7 +1234,7 @@ func isSensitiveServiceMsg(msg *irc.Message) bool {
 
 	lower := strings.ToLower(strings.TrimSpace(msg.Trailing))
 
-	if msg.Command == irc.NOTICE && strings.Contains(lower, "sgnl://linkdevice") {
+	if msg.Command == irc.NOTICE && (strings.Contains(lower, "sgnl://linkdevice") || strings.Contains(lower, "link whatsapp device with qr:") || strings.Contains(lower, "whatsapp pairing code:")) {
 		return true
 	}
 
@@ -1240,7 +1242,7 @@ func isSensitiveServiceMsg(msg *irc.Message) bool {
 		return false
 	}
 
-	if msg.Name != serviceSlack && msg.Name != serviceMattermost && msg.Name != serviceMatrix && msg.Name != serviceMsTeams && msg.Name != serviceGoogleChat && msg.Name != serviceRocketChat && msg.Name != serviceSignal && msg.Name != serviceAlias {
+	if msg.Name != serviceSlack && msg.Name != serviceMattermost && msg.Name != serviceMatrix && msg.Name != serviceMsTeams && msg.Name != serviceGoogleChat && msg.Name != serviceRocketChat && msg.Name != serviceSignal && msg.Name != serviceWhatsApp && msg.Name != serviceAlias {
 		return false
 	}
 

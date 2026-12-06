@@ -83,6 +83,7 @@ type RuntimeConfig struct {
 	GoogleChat GoogleChatConfig
 	RocketChat RocketChatConfig
 	Signal     SignalConfig
+	WhatsApp   WhatsAppConfig
 }
 
 type GlobalConfig struct {
@@ -317,6 +318,19 @@ type SignalConfig struct {
 	HistoryMaxPerChannel int
 }
 
+type WhatsAppConfig struct {
+	SharedConfig
+
+	Bridge    BridgeConfig
+	Formatter FormatterConfig
+
+	StateSaveFile        string
+	DefaultAccount       string
+	DeviceName           string
+	SendReadReceipts     bool
+	HistoryMaxPerChannel int
+}
+
 type MastodonConfig struct {
 	Bridge    BridgeConfig
 	Formatter FormatterConfig
@@ -366,6 +380,7 @@ const (
 	sectionGoogleChat = "googlechat"
 	sectionRocketChat = "rocketchat"
 	sectionSignal     = "signal"
+	sectionWhatsApp   = "whatsapp"
 	sectionMastodon   = "mastodon"
 )
 
@@ -385,6 +400,8 @@ func legacyClientLogLevelKey(section string) string {
 		return "rocketchat.RocketchatclientLogLevel"
 	case sectionSignal:
 		return "signal.SignalclientLogLevel"
+	case sectionWhatsApp:
+		return "whatsapp.WhatsappclientLogLevel"
 	default:
 		return ""
 	}
@@ -546,6 +563,7 @@ func (c *Config) buildRuntimeCfg() *RuntimeConfig {
 	gcBridge := c.buildBridgeConfig("googlechat")
 	rcBridge := c.buildBridgeConfig("rocketchat")
 	sgBridge := c.buildBridgeConfig("signal")
+	waBridge := c.buildBridgeConfig("whatsapp")
 
 	mmFormatter := c.buildFormatterConfig("mattermost")
 	slFormatter := c.buildFormatterConfig("slack")
@@ -555,6 +573,7 @@ func (c *Config) buildRuntimeCfg() *RuntimeConfig {
 	gcFormatter := c.buildFormatterConfig("googlechat")
 	rcFormatter := c.buildFormatterConfig("rocketchat")
 	sgFormatter := c.buildFormatterConfig("signal")
+	waFormatter := c.buildFormatterConfig("whatsapp")
 
 	rcDefaultServer := c.v.GetString("rocketchat.DefaultServer")
 	if rcDefaultServer == "" {
@@ -690,6 +709,18 @@ func (c *Config) buildRuntimeCfg() *RuntimeConfig {
 			HistoryMaxPerChannel: c.v.GetInt("signal.HistoryMaxPerChannel"),
 		},
 
+		WhatsApp: WhatsAppConfig{
+			Bridge:       waBridge,
+			Formatter:    waFormatter,
+			SharedConfig: c.buildSharedConfig("whatsapp"),
+
+			StateSaveFile:        expandHomePath(c.v.GetString("whatsapp.StateSaveFile")),
+			DefaultAccount:       c.v.GetString("whatsapp.DefaultAccount"),
+			DeviceName:           c.v.GetString("whatsapp.DeviceName"),
+			SendReadReceipts:     c.v.GetBool("whatsapp.SendReadReceipts"),
+			HistoryMaxPerChannel: c.v.GetInt("whatsapp.HistoryMaxPerChannel"),
+		},
+
 		Mastodon: MastodonConfig{
 			Bridge:    mdBridge,
 			Formatter: mdFormatter,
@@ -740,6 +771,10 @@ func (c *Config) Signal() *SignalConfig {
 	return &c.Current().Signal
 }
 
+func (c *Config) WhatsApp() *WhatsAppConfig {
+	return &c.Current().WhatsApp
+}
+
 func (c *Config) Mastodon() *MastodonConfig {
 	return &c.Current().Mastodon
 }
@@ -758,8 +793,10 @@ func setDefaults(v *viper.Viper) {
 	v.SetDefault("googlechat.AccountType", "auto")
 	v.SetDefault("signal.DeviceName", "matterircd")
 	v.SetDefault("signal.HistoryMaxPerChannel", 200)
+	v.SetDefault("whatsapp.DeviceName", "matterircd")
+	v.SetDefault("whatsapp.HistoryMaxPerChannel", 200)
 
-	sharedSections := []string{"mattermost", "slack", "matrix", "msteams", "googlechat", "rocketchat", "signal"}
+	sharedSections := []string{"mattermost", "slack", "matrix", "msteams", "googlechat", "rocketchat", "signal", "whatsapp"}
 	for _, section := range sharedSections {
 		v.SetDefault(section+".AntiIdleInterval", 180)
 		v.SetDefault(section+".ReplayStrategy", "hybrid")

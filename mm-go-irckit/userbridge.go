@@ -30,6 +30,7 @@ import (
 	"github.com/42wim/matterircd/bridge/rocketchat"
 	"github.com/42wim/matterircd/bridge/signal"
 	"github.com/42wim/matterircd/bridge/slack"
+	"github.com/42wim/matterircd/bridge/whatsapp"
 	"github.com/42wim/matterircd/config"
 	"github.com/42wim/matterircd/utils"
 	"github.com/davecgh/go-spew/spew"
@@ -3681,7 +3682,7 @@ func (u *User) hasSharedCfg() bool {
 		return sc.SharedConfig() != nil
 	}
 
-	return u.br.Protocol() == serviceMattermost || u.br.Protocol() == serviceMatrix || u.br.Protocol() == serviceSlack || u.br.Protocol() == serviceMsTeams || u.br.Protocol() == serviceGoogleChat || u.br.Protocol() == serviceRocketChat || u.br.Protocol() == serviceSignal
+	return u.br.Protocol() == serviceMattermost || u.br.Protocol() == serviceMatrix || u.br.Protocol() == serviceSlack || u.br.Protocol() == serviceMsTeams || u.br.Protocol() == serviceGoogleChat || u.br.Protocol() == serviceRocketChat || u.br.Protocol() == serviceSignal || u.br.Protocol() == serviceWhatsApp
 }
 
 // sharedCfg returns the shared options of the bridge's protocol.
@@ -3706,6 +3707,8 @@ func (u *User) sharedCfg() *config.SharedConfig {
 			return &u.cfg.RocketChat().SharedConfig
 		case serviceSignal:
 			return &u.cfg.Signal().SharedConfig
+		case serviceWhatsApp:
+			return &u.cfg.WhatsApp().SharedConfig
 		}
 	}
 
@@ -3764,6 +3767,8 @@ func (u *User) isValidServer(server, protocol string) bool {
 		restrict = u.cfg.RocketChat().Bridge.Restrict
 	case serviceSignal:
 		restrict = u.cfg.Signal().Bridge.Restrict
+	case serviceWhatsApp:
+		restrict = u.cfg.WhatsApp().Bridge.Restrict
 
 	default:
 		return true
@@ -3799,6 +3804,7 @@ func (u *User) serviceForPass(pass []string) string {
 		{serviceGoogleChat, &rc.GoogleChat.Bridge},
 		{serviceRocketChat, &rc.RocketChat.Bridge},
 		{serviceSignal, &rc.Signal.Bridge},
+		{serviceWhatsApp, &rc.WhatsApp.Bridge},
 	}
 
 	for _, c := range candidates {
@@ -3852,6 +3858,10 @@ func (u *User) openBridge(protocol string, eventChan chan *bridge.Event, onWsErr
 		br, _, err := signal.New(u.ctx, u.cfg, u.Credentials, eventChan, u.addUsersToChannels, onWsError)
 
 		return br, err
+	case serviceWhatsApp:
+		br, _, err := whatsapp.New(u.ctx, u.cfg, u.Credentials, eventChan, u.addUsersToChannels, onWsError)
+
+		return br, err
 	default:
 		return nil, fmt.Errorf("unknown protocol %q", protocol)
 	}
@@ -3881,6 +3891,8 @@ func (u *User) isServiceDisabled(protocol string) bool {
 		return rc.RocketChat.Bridge.Disable
 	case serviceSignal:
 		return rc.Signal.Bridge.Disable
+	case serviceWhatsApp:
+		return rc.WhatsApp.Bridge.Disable
 	default:
 		return false
 	}
@@ -4195,7 +4207,7 @@ func (u *User) formatContextMessage(ts, threadMsgID, msg string) string {
 func isNativeThreadContext(tc string) bool {
 	base := strings.TrimSuffix(tc, "+post")
 
-	return base == serviceMattermost || base == serviceMatrix || base == serviceSlack || base == serviceMsTeams || base == serviceGoogleChat || base == serviceRocketChat || base == serviceSignal
+	return base == serviceMattermost || base == serviceMatrix || base == serviceSlack || base == serviceMsTeams || base == serviceGoogleChat || base == serviceRocketChat || base == serviceSignal || base == serviceWhatsApp
 }
 
 func (u *User) prefixContext(channelID, messageID, parentID, event string) string {
@@ -5285,6 +5297,8 @@ func (u *User) protocolServerName(service ...string) string {
 		return "Rocket.Chat"
 	case serviceSignal:
 		return "Signal"
+	case serviceWhatsApp:
+		return "WhatsApp"
 	default:
 		if proto != "" {
 			return strings.ToUpper(proto[:1]) + proto[1:]

@@ -51,6 +51,7 @@ lint:
 	golangci-lint run vendor/github.com/matterbridge/rocketchatclient/
 	golangci-lint run vendor/github.com/matterbridge/slackclient/
 	golangci-lint run vendor/github.com/matterbridge/googlechatclient/
+	golangci-lint run vendor/github.com/matterbridge/whatsappclient/
 
 profiling: TMP_HEAP_FILE := $(shell mktemp /tmp/matterircd-heap.XXXXXX.pb.gz)
 profiling:
