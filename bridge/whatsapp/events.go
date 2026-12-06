@@ -1,9 +1,6 @@
 package whatsapp
 
 import (
-	"fmt"
-	"strings"
-
 	"github.com/42wim/matterircd/bridge"
 	"github.com/matterbridge/whatsappclient"
 )
@@ -31,6 +28,14 @@ func (w *WhatsApp) dispatchClientMessage(msg *whatsappclient.Message) {
 	switch msg.Type {
 	case whatsappclient.EventPosted:
 		w.handlePosted(msg)
+	case whatsappclient.EventPostEdited:
+		w.handlePostEdited(msg)
+	case whatsappclient.EventPostDeleted:
+		w.handlePostDeleted(msg)
+	case whatsappclient.EventReactionAdded:
+		w.handleReaction(msg, true)
+	case whatsappclient.EventReactionRemoved:
+		w.handleReaction(msg, false)
 	case whatsappclient.EventContactUpdate:
 		w.rebuildNames()
 	case whatsappclient.EventConnected:
@@ -56,13 +61,47 @@ func (w *WhatsApp) sendEvent(ev *bridge.Event) {
 }
 
 func (w *WhatsApp) handlePosted(msg *whatsappclient.Message) {
+	if msg.Post == nil {
+		return
+	}
+
+	w.emitChatPost(msg.Post, "posted")
+}
+
+func (w *WhatsApp) handlePostEdited(msg *whatsappclient.Message) {
 	post := msg.Post
 	if post == nil {
 		return
 	}
 
-	text := formatIncomingBody(post)
-	if text == "" {
+	if w.cfg.WhatsApp().DisableShowOwnModified && w.wc != nil {
+		if me := w.wc.Me(); me != nil && post.SenderJID == me.JID {
+			return
+		}
+	}
+
+	w.emitChatPost(post, "post_edited")
+}
+
+func (w *WhatsApp) handlePostDeleted(msg *whatsappclient.Message) {
+	post := msg.Post
+	if post == nil {
+		return
+	}
+
+	if w.cfg.WhatsApp().DisableShowOwnModified && w.wc != nil {
+		if me := w.wc.Me(); me != nil && post.SenderJID == me.JID {
+			return
+		}
+	}
+
+	post.Text = "(message deleted)"
+	w.emitChatPost(post, "post_deleted")
+}
+
+func (w *WhatsApp) handleReaction(msg *whatsappclient.Message, added bool) {
+	post := msg.Post
+	if post == nil {
 		return
 	}
 
@@ -71,6 +110,111 @@ func (w *WhatsApp) handlePosted(msg *whatsappclient.Message) {
 		return
 	}
 
+	if sender.Me && !w.cfg.WhatsApp().ShowOwnReactions {
+		return
+	}
+
+	w.emitReactionEvent(post.ConvID, post.IsGroup, post.IsSelfNote, sender, post.TargetAuthorJID, post.TargetID, post.Emoji, added)
+}
+
+func (w *WhatsApp) emitReactionEvent(convID string, isGroup, isSelfNote bool, sender *bridge.UserInfo, targetAuthorJID, targetWaID, emoji string, added bool) {
+	targetID := encodeWhatsAppID(convID, targetWaID)
+	channelType := "D"
+
+	if isGroup {
+		channelType = "G"
+	}
+
+	var receiver *bridge.UserInfo
+	if !isGroup {
+		receiver = w.GetMe()
+		if sender.Me && !isSelfNote {
+			receiver = w.GetUser(w.ctx, convID)
+		}
+	}
+
+	var parentUser *bridge.UserInfo
+	if targetAuthorJID != "" {
+		parentUser = w.GetUser(w.ctx, targetAuthorJID)
+	}
+
+	data := bridge.ReactionAddEvent{
+		Receiver:    receiver,
+		Sender:      sender,
+		ChannelID:   convID,
+		MessageID:   targetID,
+		Reaction:    emoji,
+		ChannelType: channelType,
+		ParentUser:  parentUser,
+		ParentID:    targetID,
+	}
+
+	if added {
+		w.sendEvent(&bridge.Event{Type: "reaction_add", Data: &data})
+
+		return
+	}
+
+	rm := bridge.ReactionRemoveEvent(data)
+	w.sendEvent(&bridge.Event{Type: "reaction_remove", Data: &rm})
+}
+
+func (w *WhatsApp) emitChatPost(post *whatsappclient.ChatMessage, eventType string) {
+	sender := w.GetUser(w.ctx, post.SenderJID)
+	if sender == nil {
+		return
+	}
+
+	text := w.composePostText(post)
+	if text == "" {
+		return
+	}
+
+	waID := post.ID
+	if (eventType == "post_edited" || eventType == "post_deleted") && post.TargetID != "" {
+		waID = post.TargetID
+	}
+
+	msgID := encodeWhatsAppID(post.ConvID, waID)
+	if msgID == "" {
+		msgID = waID
+	}
+
+	authorJID := post.SenderJID
+	if eventType == "post_deleted" && post.TargetAuthorJID != "" {
+		authorJID = post.TargetAuthorJID
+	}
+
+	w.msgMetaCache.Add(msgID, msgMeta{
+		convID:    post.ConvID,
+		waMsgID:   waID,
+		authorJID: authorJID,
+		isGroup:   post.IsGroup,
+	})
+
+	parentID := ""
+	if post.Quote != nil && post.Quote.ID != "" {
+		parentID = encodeWhatsAppID(post.ConvID, post.Quote.ID)
+	}
+
+	w.dispatchChatEvent(post, sender, text, msgID, parentID, eventType)
+}
+
+func (w *WhatsApp) composePostText(post *whatsappclient.ChatMessage) string {
+	text := w.formatIncomingBody(post)
+	if len(post.Attachments) == 0 {
+		return text
+	}
+
+	attText := formatAttachmentMetadata(post.Attachments)
+	if text == "" {
+		return attText
+	}
+
+	return text + " " + attText
+}
+
+func (w *WhatsApp) dispatchChatEvent(post *whatsappclient.ChatMessage, sender *bridge.UserInfo, text, msgID, parentID, eventType string) {
 	createAt := post.Timestamp
 
 	if post.IsGroup {
@@ -81,8 +225,9 @@ func (w *WhatsApp) handlePosted(msg *whatsappclient.Message) {
 				ChannelID:   post.ConvID,
 				Sender:      sender,
 				ChannelType: "G",
-				MessageID:   post.ID,
-				Event:       "posted",
+				MessageID:   msgID,
+				ParentID:    parentID,
+				Event:       eventType,
 				CreateAt:    createAt,
 			},
 		})
@@ -102,36 +247,10 @@ func (w *WhatsApp) handlePosted(msg *whatsappclient.Message) {
 			ChannelID: post.ConvID,
 			Sender:    sender,
 			Receiver:  receiver,
-			MessageID: post.ID,
-			Event:     "posted",
+			MessageID: msgID,
+			ParentID:  parentID,
+			Event:     eventType,
 			CreateAt:  createAt,
 		},
 	})
-}
-
-func formatIncomingBody(post *whatsappclient.ChatMessage) string {
-	var parts []string
-
-	if t := strings.TrimSpace(post.Text); t != "" {
-		parts = append(parts, post.Text)
-	}
-
-	for _, att := range post.Attachments {
-		label := att.Filename
-		if label == "" {
-			label = att.ContentType
-		}
-
-		if label == "" {
-			label = "attachment"
-		}
-
-		if att.Size > 0 {
-			parts = append(parts, fmt.Sprintf("[attachment: %s (%d bytes)]", label, att.Size))
-		} else {
-			parts = append(parts, fmt.Sprintf("[attachment: %s]", label))
-		}
-	}
-
-	return strings.Join(parts, "\n")
 }

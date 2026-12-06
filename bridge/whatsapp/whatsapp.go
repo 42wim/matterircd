@@ -21,6 +21,7 @@ const (
 	protocolName         = "whatsapp"
 	defaultPostSizeLimit = 4096
 	defaultStateSaveFile = "matterircd-whatsapp.db"
+	msgMetaCacheSize     = 4096
 )
 
 type WhatsApp struct {
@@ -37,6 +38,7 @@ type WhatsApp struct {
 	unregisterReloadHook func()
 
 	msgLastSentCache *lru.Cache[string, string]
+	msgMetaCache     *lru.Cache[string, msgMeta]
 
 	namesMu   sync.RWMutex
 	chanByID  map[string]string
@@ -167,6 +169,7 @@ func New(
 	}
 
 	w.msgLastSentCache, _ = lru.New[string, string](128)
+	w.msgMetaCache, _ = lru.New[string, msgMeta](msgMetaCacheSize)
 
 	account := strings.TrimSpace(cred.Login)
 	if account == "" {
@@ -341,6 +344,34 @@ func (w *WhatsApp) UpdateChannels(ctx context.Context) error {
 }
 
 func (w *WhatsApp) MsgUser(ctx context.Context, userID, text string) (string, error) {
+	return w.sendDM(ctx, userID, "", text)
+}
+
+func (w *WhatsApp) MsgUserThread(ctx context.Context, userID, parentID, text string) (string, error) {
+	return w.sendDM(ctx, userID, parentID, text)
+}
+
+func (w *WhatsApp) MsgUserQuote(ctx context.Context, userID, _, quotedPostID string, _ bool, text string) (string, string, error) {
+	msgID, err := w.sendDM(ctx, userID, quotedPostID, text)
+
+	return msgID, quotedPostID, err
+}
+
+func (w *WhatsApp) MsgChannel(ctx context.Context, channelID, text string) (string, error) {
+	return w.sendGroup(ctx, channelID, "", text)
+}
+
+func (w *WhatsApp) MsgChannelThread(ctx context.Context, channelID, parentID, text string) (string, error) {
+	return w.sendGroup(ctx, channelID, parentID, text)
+}
+
+func (w *WhatsApp) MsgChannelQuote(ctx context.Context, channelID, _, quotedPostID string, _ bool, text string) (string, string, error) {
+	msgID, err := w.sendGroup(ctx, channelID, quotedPostID, text)
+
+	return msgID, quotedPostID, err
+}
+
+func (w *WhatsApp) sendDM(ctx context.Context, userID, quotePostID, text string) (string, error) {
 	if w.wc == nil {
 		return "", errors.New("whatsapp: not connected")
 	}
@@ -350,49 +381,120 @@ func (w *WhatsApp) MsgUser(ctx context.Context, userID, text string) (string, er
 		return "", fmt.Errorf("whatsapp: unknown user %q", userID)
 	}
 
-	post, err := w.wc.SendDirectMessage(ctx, targetJID, text)
+	body, _ := w.formatOutboundMessage(text, targetJID, false)
+	opts := whatsappclient.SendOptions{}
+
+	if quotePostID != "" {
+		quote, err := w.buildQuote(quotePostID)
+		if err != nil {
+			return "", err
+		}
+
+		opts.Quote = quote
+	}
+
+	post, err := w.wc.SendDirectMessageWithOptions(ctx, targetJID, body, opts)
 	if err != nil {
 		return "", err
 	}
 
-	if post != nil && post.ID != "" {
-		w.msgLastSentCache.Add(post.ID, text)
-
-		return post.ID, nil
-	}
-
-	return "", nil
+	return w.recordSentMessage(post, targetJID, false, text), nil
 }
 
-func (w *WhatsApp) MsgUserThread(ctx context.Context, userID, _, text string) (string, error) {
-	return w.MsgUser(ctx, userID, text)
-}
-
-func (w *WhatsApp) MsgChannel(ctx context.Context, channelID, text string) (string, error) {
+func (w *WhatsApp) sendGroup(ctx context.Context, channelID, quotePostID, text string) (string, error) {
 	if w.wc == nil {
 		return "", errors.New("whatsapp: not connected")
 	}
 
 	if w.IsDMChannelName(channelID) {
-		return w.MsgUser(ctx, channelID, text)
+		return w.sendDM(ctx, channelID, quotePostID, text)
 	}
 
-	post, err := w.wc.SendGroupMessage(ctx, channelID, text)
+	body, mentions := w.formatOutboundMessage(text, channelID, true)
+	opts := whatsappclient.SendOptions{
+		Mentions: mentions,
+	}
+
+	if quotePostID != "" {
+		quote, err := w.buildQuote(quotePostID)
+		if err != nil {
+			return "", err
+		}
+
+		opts.Quote = quote
+	}
+
+	post, err := w.wc.SendGroupMessageWithOptions(ctx, channelID, body, opts)
 	if err != nil {
 		return "", err
 	}
 
-	if post != nil && post.ID != "" {
-		w.msgLastSentCache.Add(post.ID, text)
-
-		return post.ID, nil
-	}
-
-	return "", nil
+	return w.recordSentMessage(post, channelID, true, text), nil
 }
 
-func (w *WhatsApp) MsgChannelThread(ctx context.Context, channelID, _, text string) (string, error) {
-	return w.MsgChannel(ctx, channelID, text)
+func (w *WhatsApp) recordSentMessage(post *whatsappclient.ChatMessage, fallbackConvID string, isGroup bool, text string) string {
+	if post == nil || post.ID == "" {
+		return ""
+	}
+
+	convID := post.ConvID
+	if convID == "" {
+		convID = fallbackConvID
+	}
+
+	authorJID := post.SenderJID
+	if authorJID == "" {
+		if me := w.GetMe(); me != nil {
+			authorJID = me.User
+		}
+	}
+
+	id := encodeWhatsAppID(convID, post.ID)
+	if id == "" {
+		id = post.ID
+	}
+
+	w.msgMetaCache.Add(id, msgMeta{
+		convID:    convID,
+		waMsgID:   post.ID,
+		authorJID: authorJID,
+		isGroup:   isGroup,
+	})
+	w.msgLastSentCache.Add(id, text)
+
+	return id
+}
+
+func (w *WhatsApp) buildQuote(rawPostID string) (*whatsappclient.Quote, error) {
+	meta, ok := w.resolvePostMeta(rawPostID)
+	if !ok || meta.waMsgID == "" {
+		return nil, fmt.Errorf("whatsapp: unknown quoted message ID %q", rawPostID)
+	}
+
+	q := &whatsappclient.Quote{
+		ID:        meta.waMsgID,
+		AuthorJID: meta.authorJID,
+	}
+
+	if w.wc != nil {
+		if cached := w.wc.GetCachedMessage(meta.convID, meta.waMsgID); cached != nil {
+			q.Text = cached.Text
+			if q.AuthorJID == "" {
+				q.AuthorJID = cached.SenderJID
+			}
+		}
+	}
+
+	return q, nil
+}
+
+func (w *WhatsApp) resolvePostMeta(rawPostID string) (msgMeta, bool) {
+	clean := cleanWhatsAppID(rawPostID)
+	if clean == "" || w.msgMetaCache == nil {
+		return msgMeta{}, false
+	}
+
+	return w.msgMetaCache.Get(clean)
 }
 
 func (w *WhatsApp) GetMe() *bridge.UserInfo {
@@ -697,16 +799,102 @@ func (w *WhatsApp) CreateChannel(_ context.Context, _, _ string) (*bridge.Channe
 	return nil, errors.New("whatsapp: creating groups is not implemented yet")
 }
 
-func (w *WhatsApp) AddReaction(_ context.Context, _, _ string) error {
-	return errors.New("whatsapp: reactions are not implemented yet")
+func (w *WhatsApp) AddReaction(ctx context.Context, msgID, emoji string) error {
+	return w.sendReaction(ctx, msgID, emoji, false)
 }
 
-func (w *WhatsApp) RemoveReaction(_ context.Context, _, _ string) error {
-	return errors.New("whatsapp: reactions are not implemented yet")
+func (w *WhatsApp) RemoveReaction(ctx context.Context, msgID, emoji string) error {
+	return w.sendReaction(ctx, msgID, emoji, true)
 }
 
-func (w *WhatsApp) ModifyPost(_ context.Context, _, _ string) error {
-	return errors.New("whatsapp: editing or deleting messages is not implemented yet")
+func (w *WhatsApp) sendReaction(ctx context.Context, msgID, emoji string, remove bool) error {
+	if w.wc == nil {
+		return errors.New("whatsapp: not connected")
+	}
+
+	meta, ok := w.resolvePostMeta(msgID)
+	if !ok {
+		return fmt.Errorf("whatsapp: unknown message ID %q", msgID)
+	}
+
+	resolvedEmoji := w.resolveReactionEmoji(emoji)
+	wireEmoji := resolvedEmoji
+
+	if remove {
+		wireEmoji = ""
+	}
+
+	err := w.wc.SendReaction(ctx, meta.convID, meta.isGroup, meta.authorJID, meta.waMsgID, wireEmoji)
+	if err != nil {
+		return err
+	}
+
+	if w.cfg.WhatsApp().ShowOwnReactions {
+		if me := w.GetMe(); me != nil {
+			isSelfNote := !meta.isGroup && me.User != "" && meta.convID == me.User
+			w.emitReactionEvent(meta.convID, meta.isGroup, isSelfNote, me, meta.authorJID, meta.waMsgID, resolvedEmoji, !remove)
+		}
+	}
+
+	return nil
+}
+
+func (w *WhatsApp) ModifyPost(ctx context.Context, msgID, text string) error {
+	if w.wc == nil {
+		return errors.New("whatsapp: not connected")
+	}
+
+	meta, ok := w.resolvePostMeta(msgID)
+	if !ok {
+		return fmt.Errorf("whatsapp: unknown message ID %q", msgID)
+	}
+
+	if text == "" {
+		return w.wc.DeleteMessage(ctx, meta.convID, meta.isGroup, meta.authorJID, meta.waMsgID)
+	}
+
+	me := w.wc.Me()
+	if me == nil || meta.authorJID == "" || meta.authorJID != me.JID {
+		return fmt.Errorf("whatsapp: cannot edit message %q authored by another user", msgID)
+	}
+
+	body, mentions := w.formatOutboundMessage(text, meta.convID, meta.isGroup)
+
+	_, err := w.wc.EditMessage(ctx, meta.convID, meta.isGroup, meta.waMsgID, body, whatsappclient.SendOptions{
+		Mentions: mentions,
+	})
+
+	return err
+}
+
+func (w *WhatsApp) GetPost(ctx context.Context, _, postID string) (*bridge.QuotedPost, error) {
+	meta, ok := w.resolvePostMeta(postID)
+	if !ok {
+		return nil, fmt.Errorf("whatsapp: message %q not found", postID)
+	}
+
+	qp := &bridge.QuotedPost{
+		ID: encodeWhatsAppID(meta.convID, meta.waMsgID),
+	}
+
+	if w.wc != nil {
+		if cached := w.wc.GetCachedMessage(meta.convID, meta.waMsgID); cached != nil {
+			qp.Text = w.formatIncomingBody(cached)
+			if cached.SenderJID != "" {
+				qp.Author = w.GetUser(ctx, cached.SenderJID)
+			}
+		}
+	}
+
+	if qp.Author == nil && meta.authorJID != "" {
+		qp.Author = w.GetUser(ctx, meta.authorJID)
+	}
+
+	return qp, nil
+}
+
+func (w *WhatsApp) ResolvePostID(_, rawID string) string {
+	return w.NormalizePostID(rawID)
 }
 
 func (w *WhatsApp) resolveUserJID(username string) string {
@@ -800,7 +988,14 @@ func (w *WhatsApp) GetPosts(_ context.Context, _ string, _ int) []*bridge.Event 
 	return []*bridge.Event{}
 }
 
-func (w *WhatsApp) GetPostChannelID(_ context.Context, _ string) string { return "" }
+func (w *WhatsApp) GetPostChannelID(_ context.Context, postID string) string {
+	meta, ok := w.resolvePostMeta(postID)
+	if !ok {
+		return ""
+	}
+
+	return meta.convID
+}
 
 func (w *WhatsApp) GetPostSizeLimit() int { return defaultPostSizeLimit }
 
@@ -836,7 +1031,12 @@ func (w *WhatsApp) GetLastSentMsgs() []string {
 }
 
 func (w *WhatsApp) NormalizePostID(msgID string) string {
-	return strings.TrimPrefix(strings.TrimSpace(msgID), "@@")
+	clean := cleanWhatsAppID(msgID)
+	if isValidWhatsAppID(clean) {
+		return clean
+	}
+
+	return ""
 }
 
 func (w *WhatsApp) SendTyping(_ context.Context, _ string) {}

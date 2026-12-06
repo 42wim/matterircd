@@ -13,15 +13,25 @@ import (
 
 // SendDirectMessage sends a plain-text WhatsApp direct message to recipientJID.
 func (c *Client) SendDirectMessage(ctx context.Context, recipientJID, text string) (*ChatMessage, error) {
-	return c.sendTextMessage(ctx, recipientJID, text, false)
+	return c.SendDirectMessageWithOptions(ctx, recipientJID, text, SendOptions{})
+}
+
+// SendDirectMessageWithOptions sends a WhatsApp direct message with optional quote/mentions.
+func (c *Client) SendDirectMessageWithOptions(ctx context.Context, recipientJID, text string, opts SendOptions) (*ChatMessage, error) {
+	return c.sendTextMessage(ctx, recipientJID, text, false, opts)
 }
 
 // SendGroupMessage sends a plain-text WhatsApp message to groupJID.
 func (c *Client) SendGroupMessage(ctx context.Context, groupJID, text string) (*ChatMessage, error) {
-	return c.sendTextMessage(ctx, groupJID, text, true)
+	return c.SendGroupMessageWithOptions(ctx, groupJID, text, SendOptions{})
 }
 
-func (c *Client) sendTextMessage(ctx context.Context, targetID, text string, isGroup bool) (*ChatMessage, error) {
+// SendGroupMessageWithOptions sends a WhatsApp group message with optional quote/mentions.
+func (c *Client) SendGroupMessageWithOptions(ctx context.Context, groupJID, text string, opts SendOptions) (*ChatMessage, error) {
+	return c.sendTextMessage(ctx, groupJID, text, true, opts)
+}
+
+func (c *Client) sendTextMessage(ctx context.Context, targetID, text string, isGroup bool, opts SendOptions) (*ChatMessage, error) {
 	c.RLock()
 	wa := c.wa
 	me := c.User
@@ -40,9 +50,7 @@ func (c *Client) sendTextMessage(ctx context.Context, targetID, text string, isG
 	sentKey := targetJID.String() + ":" + msgID
 	c.sentCache.Add(sentKey, struct{}{})
 
-	payload := &waE2E.Message{
-		Conversation: new(text),
-	}
+	payload := buildOutboundTextPayload(text, isGroup, opts)
 
 	var resp whatsmeow.SendResponse
 
@@ -77,11 +85,214 @@ func (c *Client) sendTextMessage(ctx context.Context, targetID, text string, isG
 		IsSelfNote: !isGroup && me != nil && targetJID.String() == me.JID,
 		SenderJID:  senderJID,
 		Text:       text,
+		Mentions:   opts.Mentions,
+		Quote:      opts.Quote,
 	}
 
 	c.msgCache.Add(targetJID.String()+":"+resp.ID, post)
 
 	return post, nil
+}
+
+// EditMessage edits a previously sent message in convID.
+func (c *Client) EditMessage(ctx context.Context, convID string, isGroup bool, targetMsgID, newText string, opts SendOptions) (*ChatMessage, error) {
+	c.RLock()
+	wa := c.wa
+	me := c.User
+	c.RUnlock()
+
+	if wa == nil {
+		return nil, errors.New("whatsappclient: not logged in")
+	}
+
+	if strings.TrimSpace(targetMsgID) == "" {
+		return nil, errors.New("whatsappclient: target message ID is required for edit")
+	}
+
+	targetJID, err := c.resolveSendTarget(ctx, convID, isGroup)
+	if err != nil {
+		return nil, err
+	}
+
+	newPayload := buildOutboundTextPayload(newText, isGroup, opts)
+	editMsg := wa.BuildEdit(targetJID, targetMsgID, newPayload)
+
+	var resp whatsmeow.SendResponse
+
+	err = c.retryAPICall(ctx, "EditMessage", func() error {
+		var sendErr error
+
+		resp, sendErr = wa.SendMessage(ctx, targetJID, editMsg)
+
+		return sendErr
+	})
+	if err != nil {
+		return nil, fmt.Errorf("whatsappclient: EditMessage: %w", err)
+	}
+
+	senderJID := ""
+	if me != nil {
+		senderJID = me.JID
+	}
+
+	post := &ChatMessage{
+		ID:         resp.ID,
+		TargetID:   targetMsgID,
+		Timestamp:  resp.Timestamp.UnixMilli(),
+		ConvID:     targetJID.String(),
+		IsGroup:    isGroup,
+		IsSelfNote: !isGroup && me != nil && targetJID.String() == me.JID,
+		SenderJID:  senderJID,
+		Text:       newText,
+		Mentions:   opts.Mentions,
+	}
+
+	c.msgCache.Add(targetJID.String()+":"+targetMsgID, post)
+
+	return post, nil
+}
+
+// DeleteMessage revokes a previously sent message in convID.
+// Pass targetSenderJID empty (or own JID) to revoke an own message, or the
+// author's JID to revoke another user's message as a group admin.
+func (c *Client) DeleteMessage(ctx context.Context, convID string, isGroup bool, targetSenderJID, targetMsgID string) error {
+	c.RLock()
+	wa := c.wa
+	c.RUnlock()
+
+	if wa == nil {
+		return errors.New("whatsappclient: not logged in")
+	}
+
+	if strings.TrimSpace(targetMsgID) == "" {
+		return errors.New("whatsappclient: target message ID is required for delete")
+	}
+
+	targetJID, err := c.resolveSendTarget(ctx, convID, isGroup)
+	if err != nil {
+		return err
+	}
+
+	senderJID, err := parseOptionalSenderJID(targetSenderJID)
+	if err != nil {
+		return err
+	}
+
+	revokeMsg := wa.BuildRevoke(targetJID, senderJID, targetMsgID)
+
+	err = c.retryAPICall(ctx, "DeleteMessage", func() error {
+		_, sendErr := wa.SendMessage(ctx, targetJID, revokeMsg)
+
+		return sendErr
+	})
+	if err != nil {
+		return fmt.Errorf("whatsappclient: DeleteMessage: %w", err)
+	}
+
+	c.msgCache.Remove(targetJID.String() + ":" + targetMsgID)
+
+	return nil
+}
+
+// SendReaction sends (or removes when emoji is "") a reaction to targetMsgID in convID.
+func (c *Client) SendReaction(ctx context.Context, convID string, isGroup bool, targetSenderJID, targetMsgID, emoji string) error {
+	c.RLock()
+	wa := c.wa
+	c.RUnlock()
+
+	if wa == nil {
+		return errors.New("whatsappclient: not logged in")
+	}
+
+	if strings.TrimSpace(targetMsgID) == "" {
+		return errors.New("whatsappclient: target message ID is required for reaction")
+	}
+
+	targetJID, err := c.resolveSendTarget(ctx, convID, isGroup)
+	if err != nil {
+		return err
+	}
+
+	senderJID, err := parseOptionalSenderJID(targetSenderJID)
+	if err != nil {
+		return err
+	}
+
+	reactMsg := wa.BuildReaction(targetJID, senderJID, targetMsgID, emoji)
+
+	err = c.retryAPICall(ctx, "SendReaction", func() error {
+		_, sendErr := wa.SendMessage(ctx, targetJID, reactMsg)
+
+		return sendErr
+	})
+	if err != nil {
+		return fmt.Errorf("whatsappclient: SendReaction: %w", err)
+	}
+
+	return nil
+}
+
+// GetCachedMessage returns a copy of a recently seen or sent message from msgCache, or nil.
+func (c *Client) GetCachedMessage(convID, msgID string) *ChatMessage {
+	if convID == "" || msgID == "" {
+		return nil
+	}
+
+	msg, ok := c.msgCache.Get(convID + ":" + msgID)
+	if !ok || msg == nil {
+		return nil
+	}
+
+	cp := *msg
+
+	return &cp
+}
+
+func buildOutboundTextPayload(text string, isGroup bool, opts SendOptions) *waE2E.Message {
+	if opts.Quote == nil && len(opts.Mentions) == 0 {
+		return &waE2E.Message{
+			Conversation: new(text),
+		}
+	}
+
+	ci := &waE2E.ContextInfo{}
+	if len(opts.Mentions) > 0 {
+		ci.MentionedJID = opts.Mentions
+	}
+
+	if opts.Quote != nil && opts.Quote.ID != "" {
+		ci.StanzaID = new(opts.Quote.ID)
+		if opts.Quote.AuthorJID != "" && (isGroup || strings.Contains(opts.Quote.AuthorJID, "@")) {
+			ci.Participant = new(opts.Quote.AuthorJID)
+		}
+
+		if opts.Quote.Text != "" {
+			ci.QuotedMessage = &waE2E.Message{
+				Conversation: new(opts.Quote.Text),
+			}
+		}
+	}
+
+	return &waE2E.Message{
+		ExtendedTextMessage: &waE2E.ExtendedTextMessage{
+			Text:        new(text),
+			ContextInfo: ci,
+		},
+	}
+}
+
+func parseOptionalSenderJID(raw string) (types.JID, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return types.EmptyJID, nil
+	}
+
+	jid, err := types.ParseJID(raw)
+	if err != nil {
+		return types.EmptyJID, fmt.Errorf("whatsappclient: invalid sender JID %q: %w", raw, err)
+	}
+
+	return jid.ToNonAD(), nil
 }
 
 func (c *Client) resolveSendTarget(ctx context.Context, targetID string, isGroup bool) (types.JID, error) {

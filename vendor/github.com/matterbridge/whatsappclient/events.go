@@ -90,23 +90,17 @@ func (c *Client) handleMessageEvent(evt *events.Message) {
 
 	c.cacheMessageSender(senderJID, senderLID, evt.Info.PushName, me)
 
-	text, attachments, expiresSec := extractMessageContent(evt.Message)
+	// Handle reactions, edits, and revokes before regular message extraction.
+	if c.handleSpecialMessage(ctx, evt, chatJID, senderJID, isSelfNote) {
+		return
+	}
+
+	text, attachments, ci := extractMessageContent(evt.Message)
 	if text == "" && len(attachments) == 0 {
 		return
 	}
 
-	post := &ChatMessage{
-		ID:               evt.Info.ID,
-		Timestamp:        evt.Info.Timestamp.UnixMilli(),
-		ConvID:           chatJID.String(),
-		IsGroup:          evt.Info.IsGroup,
-		IsSelfNote:       isSelfNote,
-		SenderJID:        senderJID.String(),
-		Text:             text,
-		Attachments:      attachments,
-		ExpiresInSeconds: expiresSec,
-	}
-
+	post := c.buildChatMessage(ctx, evt, chatJID, senderJID, isSelfNote, text, attachments, ci)
 	c.msgCache.Add(sentKey, post)
 
 	c.emit(&Message{
@@ -116,6 +110,255 @@ func (c *Client) handleMessageEvent(evt *events.Message) {
 		UserID:  post.SenderJID,
 		IsGroup: post.IsGroup,
 	})
+}
+
+func (c *Client) buildChatMessage(
+	ctx context.Context,
+	evt *events.Message,
+	chatJID, senderJID types.JID,
+	isSelfNote bool,
+	text string,
+	attachments []Attachment,
+	ci *waE2E.ContextInfo,
+) *ChatMessage {
+	return &ChatMessage{
+		ID:               evt.Info.ID,
+		Timestamp:        evt.Info.Timestamp.UnixMilli(),
+		ConvID:           chatJID.String(),
+		IsGroup:          evt.Info.IsGroup,
+		IsSelfNote:       isSelfNote,
+		SenderJID:        senderJID.String(),
+		Text:             text,
+		Attachments:      attachments,
+		Mentions:         c.extractMentions(ctx, ci),
+		Quote:            c.extractQuote(ctx, ci),
+		ExpiresInSeconds: ci.GetExpiration(),
+	}
+}
+
+func (c *Client) handleSpecialMessage(ctx context.Context, evt *events.Message, chatJID, senderJID types.JID, isSelfNote bool) bool {
+	msg := unwrapMessageContainer(evt.Message)
+
+	if react := msg.GetReactionMessage(); react != nil {
+		c.handleIncomingReaction(ctx, evt, chatJID, senderJID, isSelfNote, react)
+
+		return true
+	}
+
+	protoMsg := msg.GetProtocolMessage()
+	if protoMsg == nil {
+		if ed := msg.GetEditedMessage().GetMessage(); ed != nil {
+			protoMsg = ed.GetProtocolMessage()
+		}
+	}
+
+	if protoMsg == nil {
+		return false
+	}
+
+	switch protoMsg.GetType() {
+	case waE2E.ProtocolMessage_MESSAGE_EDIT:
+		c.handleIncomingEdit(ctx, evt, chatJID, senderJID, isSelfNote, protoMsg)
+
+		return true
+	case waE2E.ProtocolMessage_REVOKE:
+		c.handleIncomingRevoke(ctx, evt, chatJID, senderJID, isSelfNote, protoMsg)
+
+		return true
+	default:
+		return false
+	}
+}
+
+func (c *Client) handleIncomingReaction(
+	ctx context.Context,
+	evt *events.Message,
+	chatJID, senderJID types.JID,
+	isSelfNote bool,
+	react *waE2E.ReactionMessage,
+) {
+	key := react.GetKey()
+	if key == nil || key.GetID() == "" {
+		return
+	}
+
+	emoji := react.GetText()
+
+	evType := EventReactionAdded
+	if emoji == "" {
+		evType = EventReactionRemoved
+	}
+
+	post := &ChatMessage{
+		ID:              evt.Info.ID,
+		TargetID:        key.GetID(),
+		TargetAuthorJID: c.resolveKeyAuthorJID(ctx, chatJID, key.GetParticipant(), key.GetFromMe(), evt.Info.IsGroup),
+		Timestamp:       evt.Info.Timestamp.UnixMilli(),
+		ConvID:          chatJID.String(),
+		IsGroup:         evt.Info.IsGroup,
+		IsSelfNote:      isSelfNote,
+		SenderJID:       senderJID.String(),
+		Emoji:           emoji,
+	}
+
+	c.emit(&Message{
+		Type:    evType,
+		Post:    post,
+		ConvID:  post.ConvID,
+		UserID:  post.SenderJID,
+		IsGroup: post.IsGroup,
+	})
+}
+
+func (c *Client) handleIncomingEdit(
+	ctx context.Context,
+	evt *events.Message,
+	chatJID, senderJID types.JID,
+	isSelfNote bool,
+	protoMsg *waE2E.ProtocolMessage,
+) {
+	targetID := protoMsg.GetKey().GetID()
+	if targetID == "" {
+		return
+	}
+
+	text, attachments, ci := extractMessageContent(protoMsg.GetEditedMessage())
+	if text == "" && len(attachments) == 0 {
+		return
+	}
+
+	post := &ChatMessage{
+		ID:               evt.Info.ID,
+		TargetID:         targetID,
+		Timestamp:        evt.Info.Timestamp.UnixMilli(),
+		ConvID:           chatJID.String(),
+		IsGroup:          evt.Info.IsGroup,
+		IsSelfNote:       isSelfNote,
+		SenderJID:        senderJID.String(),
+		Text:             text,
+		Attachments:      attachments,
+		Mentions:         c.extractMentions(ctx, ci),
+		Quote:            c.extractQuote(ctx, ci),
+		ExpiresInSeconds: ci.GetExpiration(),
+	}
+
+	c.msgCache.Add(chatJID.String()+":"+targetID, post)
+
+	c.emit(&Message{
+		Type:    EventPostEdited,
+		Post:    post,
+		ConvID:  post.ConvID,
+		UserID:  post.SenderJID,
+		IsGroup: post.IsGroup,
+	})
+}
+
+func (c *Client) handleIncomingRevoke(
+	ctx context.Context,
+	evt *events.Message,
+	chatJID, senderJID types.JID,
+	isSelfNote bool,
+	protoMsg *waE2E.ProtocolMessage,
+) {
+	key := protoMsg.GetKey()
+	if key == nil || key.GetID() == "" {
+		return
+	}
+
+	targetID := key.GetID()
+	c.msgCache.Remove(chatJID.String() + ":" + targetID)
+
+	post := &ChatMessage{
+		ID:              evt.Info.ID,
+		TargetID:        targetID,
+		TargetAuthorJID: c.resolveKeyAuthorJID(ctx, chatJID, key.GetParticipant(), key.GetFromMe(), evt.Info.IsGroup),
+		Timestamp:       evt.Info.Timestamp.UnixMilli(),
+		ConvID:          chatJID.String(),
+		IsGroup:         evt.Info.IsGroup,
+		IsSelfNote:      isSelfNote,
+		SenderJID:       senderJID.String(),
+	}
+
+	c.emit(&Message{
+		Type:    EventPostDeleted,
+		Post:    post,
+		ConvID:  post.ConvID,
+		UserID:  post.SenderJID,
+		IsGroup: post.IsGroup,
+	})
+}
+
+func (c *Client) resolveKeyAuthorJID(ctx context.Context, chatJID types.JID, participant string, fromMe, isGroup bool) string {
+	if participant != "" {
+		jid, err := types.ParseJID(participant)
+		if err == nil {
+			canon, _ := c.resolveCanonicalJID(ctx, jid, types.EmptyJID)
+			if !canon.IsEmpty() {
+				return canon.String()
+			}
+		}
+	}
+
+	if fromMe {
+		if me := c.Me(); me != nil {
+			return me.JID
+		}
+	}
+
+	if !isGroup {
+		return chatJID.String()
+	}
+
+	return ""
+}
+
+func (c *Client) extractMentions(ctx context.Context, ci *waE2E.ContextInfo) []string {
+	if ci == nil || len(ci.GetMentionedJID()) == 0 {
+		return nil
+	}
+
+	raw := ci.GetMentionedJID()
+	out := make([]string, 0, len(raw))
+
+	for _, s := range raw {
+		jid, err := types.ParseJID(s)
+		if err != nil {
+			continue
+		}
+
+		canon, _ := c.resolveCanonicalJID(ctx, jid, types.EmptyJID)
+		if !canon.IsEmpty() {
+			out = append(out, canon.String())
+		}
+	}
+
+	return out
+}
+
+func (c *Client) extractQuote(ctx context.Context, ci *waE2E.ContextInfo) *Quote {
+	if ci == nil || ci.GetStanzaID() == "" {
+		return nil
+	}
+
+	authorJID := ""
+
+	if p := ci.GetParticipant(); p != "" {
+		jid, err := types.ParseJID(p)
+		if err == nil {
+			canon, _ := c.resolveCanonicalJID(ctx, jid, types.EmptyJID)
+			if !canon.IsEmpty() {
+				authorJID = canon.String()
+			}
+		}
+	}
+
+	qText, _, _ := extractMessageContent(ci.GetQuotedMessage())
+
+	return &Quote{
+		ID:        ci.GetStanzaID(),
+		AuthorJID: authorJID,
+		Text:      qText,
+	}
 }
 
 func (c *Client) resolveChatJID(ctx context.Context, chat, alt types.JID, isGroup bool) types.JID {
@@ -159,56 +402,56 @@ func unwrapMessageContainer(msg *waE2E.Message) *waE2E.Message {
 	return msg
 }
 
-func extractMessageContent(msg *waE2E.Message) (string, []Attachment, uint32) {
+func extractMessageContent(msg *waE2E.Message) (string, []Attachment, *waE2E.ContextInfo) {
 	if msg == nil {
-		return "", nil, 0
+		return "", nil, nil
 	}
 
 	msg = unwrapMessageContainer(msg)
 
 	if conv := msg.GetConversation(); conv != "" {
-		return conv, nil, 0
+		return conv, nil, nil
 	}
 
 	if ext := msg.GetExtendedTextMessage(); ext != nil {
-		return ext.GetText(), nil, ext.GetContextInfo().GetExpiration()
+		return ext.GetText(), nil, ext.GetContextInfo()
 	}
 
 	return extractMediaContent(msg)
 }
 
-func extractMediaContent(msg *waE2E.Message) (string, []Attachment, uint32) {
+func extractMediaContent(msg *waE2E.Message) (string, []Attachment, *waE2E.ContextInfo) {
 	if img := msg.GetImageMessage(); img != nil {
 		att := Attachment{ContentType: img.GetMimetype(), Size: img.GetFileLength()}
 
-		return img.GetCaption(), []Attachment{att}, img.GetContextInfo().GetExpiration()
+		return img.GetCaption(), []Attachment{att}, img.GetContextInfo()
 	}
 
 	if vid := msg.GetVideoMessage(); vid != nil {
 		att := Attachment{ContentType: vid.GetMimetype(), Size: vid.GetFileLength()}
 
-		return vid.GetCaption(), []Attachment{att}, vid.GetContextInfo().GetExpiration()
+		return vid.GetCaption(), []Attachment{att}, vid.GetContextInfo()
 	}
 
 	if doc := msg.GetDocumentMessage(); doc != nil {
 		att := Attachment{Filename: doc.GetFileName(), ContentType: doc.GetMimetype(), Size: doc.GetFileLength()}
 
-		return doc.GetCaption(), []Attachment{att}, doc.GetContextInfo().GetExpiration()
+		return doc.GetCaption(), []Attachment{att}, doc.GetContextInfo()
 	}
 
 	if aud := msg.GetAudioMessage(); aud != nil {
 		att := Attachment{ContentType: aud.GetMimetype(), Size: aud.GetFileLength()}
 
-		return "", []Attachment{att}, aud.GetContextInfo().GetExpiration()
+		return "", []Attachment{att}, aud.GetContextInfo()
 	}
 
 	if stk := msg.GetStickerMessage(); stk != nil {
 		att := Attachment{ContentType: stk.GetMimetype(), Size: stk.GetFileLength()}
 
-		return "", []Attachment{att}, 0
+		return "", []Attachment{att}, stk.GetContextInfo()
 	}
 
-	return "", nil, 0
+	return "", nil, nil
 }
 
 func (c *Client) handlePushNameEvent(evt *events.PushName) {
