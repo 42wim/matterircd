@@ -594,6 +594,9 @@ func isAuthError(err error) bool {
 	}
 
 	msg := strings.ToLower(err.Error())
+	if strings.Contains(msg, "x509:") || strings.Contains(msg, "certificate") || strings.Contains(msg, "tls:") {
+		return false
+	}
 
 	return strings.Contains(msg, "expired") || strings.Contains(msg, "invalid token") || strings.Contains(msg, "not-authorized")
 }
