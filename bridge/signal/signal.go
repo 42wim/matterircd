@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/42wim/matterircd/bridge"
 	"github.com/42wim/matterircd/config"
@@ -48,6 +49,10 @@ type Signal struct {
 
 	msgLastSentCache *lru.Cache[string, string]
 	msgMetaCache     *lru.Cache[string, msgMeta]
+	history          *historyStore
+
+	typingMu   sync.Mutex
+	lastTyping map[string]time.Time
 
 	namesMu        sync.RWMutex
 	chanByID       map[string]string
@@ -148,6 +153,8 @@ func New(
 		nickByACI:      make(map[string]string),
 		aciByNick:      make(map[string]string),
 		groupSnapshots: make(map[string]*signalclient.Group),
+		history:        newHistoryStore(rc.Signal.HistoryMaxPerChannel),
+		lastTyping:     make(map[string]time.Time),
 	}
 
 	s.msgLastSentCache, _ = lru.New[string, string](128)
@@ -378,6 +385,7 @@ func (s *Signal) sendGroup(ctx context.Context, channelID, quotePostID, text str
 	return s.recordSentMessage(channelID, true, ts, text), nil
 }
 
+//nolint:funlen
 func (s *Signal) recordSentMessage(convID string, isGroup bool, ts uint64, text string) string {
 	me := s.GetMe()
 	authorACI := ""
@@ -398,6 +406,49 @@ func (s *Signal) recordSentMessage(convID string, isGroup bool, ts uint64, text 
 		isGroup:   isGroup,
 	})
 	s.msgLastSentCache.Add(id, text)
+
+	if me != nil {
+		createAt := int64(ts) //nolint:gosec // Unix millisecond timestamps fit in int64.
+
+		var ev *bridge.Event
+		if isGroup {
+			ev = &bridge.Event{
+				Type: "channel_message",
+				Data: &bridge.ChannelMessageEvent{
+					Text:        text,
+					ChannelID:   convID,
+					Sender:      me,
+					ChannelType: "G",
+					MessageID:   id,
+					Event:       "posted",
+					CreateAt:    createAt,
+				},
+			}
+		} else {
+			receiver := s.GetUser(s.ctx, convID)
+			ev = &bridge.Event{
+				Type: "direct_message",
+				Data: &bridge.DirectMessageEvent{
+					Text:      text,
+					ChannelID: convID,
+					Sender:    me,
+					Receiver:  receiver,
+					MessageID: id,
+					Event:     "posted",
+					CreateAt:  createAt,
+				},
+			}
+		}
+
+		s.history.add(convID, historyEntry{
+			event:     ev,
+			msgID:     id,
+			text:      text,
+			authorACI: authorACI,
+			timestamp: ts,
+			createAt:  createAt,
+		})
+	}
 
 	return id
 }
@@ -1021,10 +1072,34 @@ func (s *Signal) StatusUser(_ context.Context, _ string) (string, error) { retur
 func (s *Signal) StatusUsers(_ context.Context) (map[string]string, error) {
 	return map[string]string{}, nil
 }
-func (s *Signal) SetStatus(_ context.Context, _ string) error            { return nil }
-func (s *Signal) GetLastViewedAt(_ context.Context, _ string) int64      { return 0 }
-func (s *Signal) UpdateLastViewed(_ context.Context, _ string)           {}
-func (s *Signal) UpdateLastViewedUser(_ context.Context, _ string) error { return nil }
+func (s *Signal) SetStatus(_ context.Context, _ string) error       { return nil }
+func (s *Signal) GetLastViewedAt(_ context.Context, _ string) int64 { return 0 }
+func (s *Signal) UpdateLastViewed(ctx context.Context, channelID string) {
+	if !s.cfg.Signal().SendReadReceipts || s.sc == nil || s.history == nil {
+		return
+	}
+
+	ownACI := ""
+	if me := s.sc.Me(); me != nil {
+		ownACI = me.ACI
+	}
+
+	senderACI, ts, ok := s.history.latestIncoming(channelID, ownACI)
+	if !ok {
+		return
+	}
+
+	err := s.sc.SendReadReceipt(ctx, senderACI, []uint64{ts})
+	if err != nil {
+		logger.Debugf("SendReadReceipt(%s, %d) failed: %v", senderACI, ts, err)
+	}
+}
+
+func (s *Signal) UpdateLastViewedUser(ctx context.Context, userID string) error {
+	s.UpdateLastViewed(ctx, userID)
+
+	return nil
+}
 
 func (s *Signal) GetDMChannelID(_ context.Context, userID string) string {
 	return userID
@@ -1078,12 +1153,12 @@ func (s *Signal) IsDMChannelName(channelName string) bool {
 }
 
 func (s *Signal) GetTeamName(_ context.Context, _ string) string { return "" }
-func (s *Signal) GetPostsSince(_ context.Context, _ string, _ int64) []*bridge.Event {
-	return []*bridge.Event{}
+func (s *Signal) GetPostsSince(_ context.Context, channelID string, since int64) []*bridge.Event {
+	return s.history.getSince(channelID, since)
 }
 
-func (s *Signal) GetPosts(_ context.Context, _ string, _ int) []*bridge.Event {
-	return []*bridge.Event{}
+func (s *Signal) GetPosts(_ context.Context, channelID string, limit int) []*bridge.Event {
+	return s.history.getRecent(channelID, limit)
 }
 
 func (s *Signal) GetPostChannelID(_ context.Context, postID string) string {
@@ -1096,13 +1171,17 @@ func (s *Signal) GetPostChannelID(_ context.Context, postID string) string {
 }
 func (s *Signal) GetPostSizeLimit() int { return defaultPostSizeLimit }
 
-func (s *Signal) GetPostThread(_ context.Context, _ string) []*bridge.Event { return []*bridge.Event{} }
-
-func (s *Signal) GetReplayEvents(_ context.Context, _ string, _ int64) []*bridge.Event {
-	return []*bridge.Event{}
+func (s *Signal) GetPostThread(_ context.Context, postID string) []*bridge.Event {
+	return s.history.getThread(s.NormalizePostID(postID))
 }
 
-func (s *Signal) SearchPosts(_ context.Context, _ string) []*bridge.Event { return []*bridge.Event{} }
+func (s *Signal) GetReplayEvents(_ context.Context, channelID string, since int64) []*bridge.Event {
+	return s.history.getSince(channelID, since)
+}
+
+func (s *Signal) SearchPosts(_ context.Context, query string) []*bridge.Event {
+	return s.history.search(query)
+}
 
 func (s *Signal) GetFilesInfo(_ context.Context, _ []string) []*bridge.File {
 	return nil
@@ -1134,4 +1213,29 @@ func (s *Signal) NormalizePostID(msgID string) string {
 	return ""
 }
 
-func (s *Signal) SendTyping(_ context.Context, _ string) {}
+const typingDebounceInterval = 5 * time.Second
+
+func (s *Signal) SendTyping(ctx context.Context, channelID string) {
+	if s.sc == nil || channelID == "" {
+		return
+	}
+
+	now := time.Now()
+
+	s.typingMu.Lock()
+	if last, ok := s.lastTyping[channelID]; ok && now.Sub(last) < typingDebounceInterval {
+		s.typingMu.Unlock()
+
+		return
+	}
+
+	s.lastTyping[channelID] = now
+	s.typingMu.Unlock()
+
+	isGroup := s.sc.GetGroup(channelID) != nil
+
+	err := s.sc.SendTyping(ctx, channelID, isGroup, true)
+	if err != nil {
+		logger.Debugf("SendTyping(%s) failed: %v", channelID, err)
+	}
+}
