@@ -18,9 +18,9 @@ const (
 	maxIRCNickLen        = 48
 )
 
-func (s *Signal) rebuildNames() {
+func (s *Signal) rebuildNames() []string {
 	if s.sc == nil {
-		return
+		return nil
 	}
 
 	users := s.sc.GetUsers()
@@ -30,7 +30,8 @@ func (s *Signal) rebuildNames() {
 	defer s.namesMu.Unlock()
 
 	s.rebuildNicksLocked(users)
-	s.rebuildChannelNamesLocked(groups)
+
+	return s.rebuildChannelNamesLocked(groups)
 }
 
 func (s *Signal) rebuildNicksLocked(users []*signalclient.User) {
@@ -57,13 +58,16 @@ func (s *Signal) rebuildNicksLocked(users []*signalclient.User) {
 	s.aciByNick = aciByNick
 }
 
-func (s *Signal) rebuildChannelNamesLocked(groups []*signalclient.Group) {
+func (s *Signal) rebuildChannelNamesLocked(groups []*signalclient.Group) []string {
 	slices.SortFunc(groups, func(a, b *signalclient.Group) int {
 		return strings.Compare(a.ID, b.ID)
 	})
 
+	prevByID := s.chanByID
 	chanByID := make(map[string]string, len(groups))
 	idByChan := make(map[string]string, len(groups))
+
+	var renamed []string
 
 	for _, g := range groups {
 		if g == nil || g.ID == "" {
@@ -78,10 +82,16 @@ func (s *Signal) rebuildChannelNamesLocked(groups []*signalclient.Group) {
 		name := deduplicateName(base, g.ID, idByChan, maxIRCChannelNameLen)
 		chanByID[g.ID] = name
 		idByChan[strings.ToLower(name)] = g.ID
+
+		if prev, hadPrev := prevByID[g.ID]; hadPrev && prev != name {
+			renamed = append(renamed, g.ID)
+		}
 	}
 
 	s.chanByID = chanByID
 	s.idByChan = idByChan
+
+	return renamed
 }
 
 func (s *Signal) nickByUserACI(aci string) string {

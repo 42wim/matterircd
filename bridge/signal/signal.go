@@ -843,7 +843,9 @@ func (s *Signal) CreateChannel(ctx context.Context, channelName, _ string) (*bri
 	}
 
 	s.swapGroupSnapshot(g)
-	s.rebuildNames()
+
+	renamed := s.rebuildNames()
+	s.emitRenamedChannels(renamed, g.ID)
 
 	return &bridge.ChannelInfo{
 		ID:     g.ID,
@@ -869,7 +871,7 @@ func (s *Signal) resolveUserACI(username string) string {
 		}
 	}
 
-	return ""
+	return clean
 }
 
 func (s *Signal) swapGroupSnapshot(g *signalclient.Group) *signalclient.Group {

@@ -117,6 +117,45 @@ func (c *Client) SyncGroups(ctx context.Context) {
 	}
 }
 
+// RefreshGroups invalidates the in-memory group cache for all known groups,
+// fetches fresh state from the Signal server, and emits EventGroupUpdate for
+// each refreshed group so consumers can reconcile changes serially.
+func (c *Client) RefreshGroups(ctx context.Context) {
+	c.RLock()
+	sm := c.sm
+	c.RUnlock()
+
+	if sm == nil {
+		return
+	}
+
+	existing := c.GetGroups()
+	for _, g := range existing {
+		if g == nil || g.ID == "" {
+			continue
+		}
+
+		gid := types.GroupIdentifier(g.ID)
+		sm.GroupCache.Delete(gid)
+
+		updated, err := c.FetchGroup(ctx, g.ID)
+		if err != nil {
+			c.logger.Debugf("RefreshGroups FetchGroup(%s) failed: %v", g.ID, err)
+
+			continue
+		}
+
+		if updated != nil {
+			c.emit(&Message{
+				Type:    EventGroupUpdate,
+				Group:   updated,
+				ConvID:  updated.ID,
+				IsGroup: true,
+			})
+		}
+	}
+}
+
 func signalGroupToModel(grp *signalmeow.Group) *Group {
 	if grp == nil || grp.GroupIdentifier == "" {
 		return nil

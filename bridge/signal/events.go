@@ -48,11 +48,7 @@ func (s *Signal) dispatchClientMessage(msg *signalclient.Message) {
 		s.handleGroupUpdate(msg)
 	case signalclient.EventConnected:
 		s.connected.Store(true)
-		go func() {
-			s.sc.SyncGroups(s.ctx)
-			s.snapshotAllGroups()
-			s.rebuildNames()
-		}()
+		go s.sc.RefreshGroups(s.ctx)
 	case signalclient.EventDisconnected:
 		logger.Debugf("Signal disconnected: %v", msg.Err)
 	case signalclient.EventLoggedOut:
@@ -88,10 +84,11 @@ func (s *Signal) handleGroupUpdate(msg *signalclient.Message) {
 	}
 
 	prev := s.swapGroupSnapshot(g)
-	s.rebuildNames()
+	renamed := s.rebuildNames()
 
-	if prev == nil {
-		return
+	isNew := prev == nil
+	if isNew {
+		prev = &signalclient.Group{}
 	}
 
 	actor := s.GetUser(s.ctx, msg.UserID)
@@ -148,13 +145,44 @@ func (s *Signal) handleGroupUpdate(msg *signalclient.Message) {
 		})
 	}
 
-	if prev.Title != g.Title {
+	skipID := ""
+
+	if !isNew && prev.Title != g.Title {
 		s.sendEvent(&bridge.Event{
 			Type: "channel_update",
 			Data: &bridge.ChannelUpdateEvent{
 				ChannelID:   g.ID,
 				Name:        s.channelNameByID(g.ID),
 				DisplayName: g.Title,
+			},
+		})
+
+		skipID = g.ID
+	}
+
+	s.emitRenamedChannels(renamed, skipID)
+}
+
+func (s *Signal) emitRenamedChannels(renamed []string, skipID string) {
+	for _, id := range renamed {
+		if id == skipID {
+			continue
+		}
+
+		displayName := ""
+
+		if s.sc != nil {
+			if grp := s.sc.GetGroup(id); grp != nil {
+				displayName = grp.Title
+			}
+		}
+
+		s.sendEvent(&bridge.Event{
+			Type: "channel_update",
+			Data: &bridge.ChannelUpdateEvent{
+				ChannelID:   id,
+				Name:        s.channelNameByID(id),
+				DisplayName: displayName,
 			},
 		})
 	}
