@@ -274,6 +274,18 @@ func (h *historyStore) search(query string) []*bridge.Event {
 	return out
 }
 
+func cloneUserInfo(u *bridge.UserInfo) *bridge.UserInfo {
+	if u == nil {
+		return nil
+	}
+
+	cp := *u
+	cp.Pass = slices.Clone(u.Pass)
+	cp.MentionKeys = slices.Clone(u.MentionKeys)
+
+	return &cp
+}
+
 func cloneBridgeEvent(ev *bridge.Event) *bridge.Event {
 	if ev == nil {
 		return nil
@@ -285,11 +297,14 @@ func cloneBridgeEvent(ev *bridge.Event) *bridge.Event {
 	case *bridge.ChannelMessageEvent:
 		if d != nil {
 			dc := *d
+			dc.Sender = cloneUserInfo(d.Sender)
 			cp.Data = &dc
 		}
 	case *bridge.DirectMessageEvent:
 		if d != nil {
 			dc := *d
+			dc.Sender = cloneUserInfo(d.Sender)
+			dc.Receiver = cloneUserInfo(d.Receiver)
 			cp.Data = &dc
 		}
 	}
@@ -317,12 +332,48 @@ func updateEntry(entries []historyEntry, entry historyEntry) bool {
 			preserveEventParentID(entry.event, existing.parentID)
 		}
 
+		preserveEventCreateAt(entry.event, existing.event)
+
 		entries[i] = entry
 
 		return true
 	}
 
 	return false
+}
+
+func preserveEventCreateAt(dst, src *bridge.Event) {
+	if dst == nil || src == nil {
+		return
+	}
+
+	var origCreateAt int64
+
+	switch s := src.Data.(type) {
+	case *bridge.ChannelMessageEvent:
+		if s != nil {
+			origCreateAt = s.CreateAt
+		}
+	case *bridge.DirectMessageEvent:
+		if s != nil {
+			origCreateAt = s.CreateAt
+		}
+	}
+
+	if origCreateAt == 0 {
+		return
+	}
+
+	switch d := dst.Data.(type) {
+	case *bridge.ChannelMessageEvent:
+		if d != nil {
+			d.CreateAt = origCreateAt
+		}
+	case *bridge.DirectMessageEvent:
+		if d != nil {
+			d.CreateAt = origCreateAt
+		}
+	}
 }
 
 func preserveEventParentID(ev *bridge.Event, parentID string) {

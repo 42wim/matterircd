@@ -76,7 +76,8 @@ type Client struct {
 	connectReady chan error
 	teardownDone chan struct{}
 
-	connected atomic.Bool
+	connected       atomic.Bool
+	presencePending atomic.Bool
 
 	wa        *whatsmeow.Client
 	handlerID uint32

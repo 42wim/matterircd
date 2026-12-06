@@ -9,8 +9,10 @@ import (
 )
 
 const (
-	eventPostEdited  = "post_edited"
-	eventPostDeleted = "post_deleted"
+	eventPostEdited     = "post_edited"
+	eventPostDeleted    = "post_deleted"
+	eventChannelMessage = "channel_message"
+	eventDirectMessage  = "direct_message"
 )
 
 func (w *WhatsApp) handleWhatsApp() {
@@ -541,7 +543,7 @@ func (w *WhatsApp) dispatchChatEvent(post *whatsappclient.ChatMessage, sender *b
 
 	if post.IsGroup {
 		ev = &bridge.Event{
-			Type: "channel_message",
+			Type: eventChannelMessage,
 			Data: &bridge.ChannelMessageEvent{
 				Text:        text,
 				ChannelID:   post.ConvID,
@@ -560,7 +562,7 @@ func (w *WhatsApp) dispatchChatEvent(post *whatsappclient.ChatMessage, sender *b
 		}
 
 		ev = &bridge.Event{
-			Type: "direct_message",
+			Type: eventDirectMessage,
 			Data: &bridge.DirectMessageEvent{
 				Text:      text,
 				ChannelID: post.ConvID,

@@ -256,6 +256,10 @@ func (c *Client) SendPresence(ctx context.Context, available bool) error {
 		return errors.New("whatsappclient: not logged in")
 	}
 
+	return c.sendPresenceOn(ctx, wa, available)
+}
+
+func (c *Client) sendPresenceOn(ctx context.Context, wa *whatsmeow.Client, available bool) error {
 	state := types.PresenceUnavailable
 	if available {
 		state = types.PresenceAvailable

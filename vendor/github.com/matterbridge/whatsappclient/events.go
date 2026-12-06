@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 
+	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/proto/waE2E"
 	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
@@ -30,6 +31,10 @@ func (c *Client) handleWhatsAppEvent(rawEvt any) {
 		c.handleGroupInfoEvent(evt)
 	case *events.ChatPresence:
 		c.handleChatPresenceEvent(evt)
+	case *events.AppStateSyncComplete:
+		if c.presencePending.Load() && c.EnablePresence {
+			c.announcePresenceAsync()
+		}
 	case *events.HistorySync:
 		c.handleHistorySyncEvent(evt)
 	}
@@ -42,12 +47,7 @@ func (c *Client) handleConnectionEvent(rawEvt any) bool {
 		c.signalConnectReady(nil)
 
 		if c.EnablePresence {
-			go func() {
-				err := c.SendPresence(c.eventCtx(), true)
-				if err != nil {
-					c.logger.Warnf("failed to announce WhatsApp presence: %v", err)
-				}
-			}()
+			c.announcePresenceAsync()
 		}
 
 		c.emit(&Message{Type: EventConnected})
@@ -84,6 +84,34 @@ func (c *Client) handleConnectionEvent(rawEvt any) bool {
 	default:
 		return false
 	}
+}
+
+func (c *Client) announcePresenceAsync() {
+	c.RLock()
+	wa := c.wa
+	ctx := c.Ctx
+	c.RUnlock()
+
+	if wa == nil || ctx == nil || ctx.Err() != nil {
+		return
+	}
+
+	c.presencePending.Store(true)
+
+	go func() {
+		err := c.sendPresenceOn(ctx, wa, true)
+		if errors.Is(err, whatsmeow.ErrNoPushName) {
+			c.logger.Debugf("deferring WhatsApp presence announcement until push name syncs: %v", err)
+
+			return
+		}
+
+		c.presencePending.Store(false)
+
+		if err != nil {
+			c.logger.Warnf("failed to announce WhatsApp presence: %v", err)
+		}
+	}()
 }
 
 func (c *Client) notifyDisconnect(evType EventType, err error, signalReady bool) {

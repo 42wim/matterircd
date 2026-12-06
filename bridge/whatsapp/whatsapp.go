@@ -213,9 +213,21 @@ func New(
 		}
 	}
 
-	setBridgeLogLevels := func(rc *config.RuntimeConfig) {
-		applyBridgeLogLevel(ourlog, rc)
-		applyClientLogLevels(wc, rc)
+	setBridgeLogLevels := func(newRC *config.RuntimeConfig) {
+		applyBridgeLogLevel(ourlog, newRC)
+		applyClientLogLevels(wc, newRC)
+
+		if wc.EnablePresence != newRC.EnableTyping {
+			wc.EnablePresence = newRC.EnableTyping
+			if wc.Connected() {
+				go func(enable bool) {
+					err := wc.SendPresence(w.ctx, enable)
+					if err != nil {
+						logger.Debugf("SendPresence(%v) on config reload failed: %v", enable, err)
+					}
+				}(newRC.EnableTyping)
+			}
+		}
 	}
 
 	setBridgeLogLevels(rc)
@@ -483,7 +495,7 @@ func (w *WhatsApp) recordSentMessage(post *whatsappclient.ChatMessage, fallbackC
 		var ev *bridge.Event
 		if isGroup {
 			ev = &bridge.Event{
-				Type: "channel_message",
+				Type: eventChannelMessage,
 				Data: &bridge.ChannelMessageEvent{
 					Text:        text,
 					ChannelID:   convID,
@@ -498,7 +510,7 @@ func (w *WhatsApp) recordSentMessage(post *whatsappclient.ChatMessage, fallbackC
 		} else {
 			receiver := w.GetUser(w.ctx, convID)
 			ev = &bridge.Event{
-				Type: "direct_message",
+				Type: eventDirectMessage,
 				Data: &bridge.DirectMessageEvent{
 					Text:      text,
 					ChannelID: convID,
@@ -1044,7 +1056,14 @@ func (w *WhatsApp) ModifyPost(ctx context.Context, msgID, text string) error {
 	}
 
 	if text == "" {
-		return w.wc.DeleteMessage(ctx, meta.convID, meta.isGroup, meta.authorJID, meta.waMsgID)
+		err := w.wc.DeleteMessage(ctx, meta.convID, meta.isGroup, meta.authorJID, meta.waMsgID)
+		if err != nil {
+			return err
+		}
+
+		w.updateLocalHistory(meta, "(message deleted)", eventPostDeleted)
+
+		return nil
 	}
 
 	me := w.wc.Me()
@@ -1062,8 +1081,69 @@ func (w *WhatsApp) ModifyPost(ctx context.Context, msgID, text string) error {
 	}
 
 	_, err := w.wc.EditMessage(ctx, meta.convID, meta.isGroup, meta.waMsgID, body, opts)
+	if err != nil {
+		return err
+	}
 
-	return err
+	w.updateLocalHistory(meta, text, eventPostEdited)
+
+	return nil
+}
+
+func (w *WhatsApp) updateLocalHistory(meta msgMeta, text, eventType string) {
+	if w.history == nil || meta.convID == "" || meta.waMsgID == "" {
+		return
+	}
+
+	me := w.GetMe()
+	if me == nil {
+		return
+	}
+
+	id := encodeWhatsAppID(meta.convID, meta.waMsgID)
+	if id == "" {
+		id = meta.waMsgID
+	}
+
+	now := time.Now().UnixMilli()
+
+	var ev *bridge.Event
+	if meta.isGroup {
+		ev = &bridge.Event{
+			Type: eventChannelMessage,
+			Data: &bridge.ChannelMessageEvent{
+				Text:        text,
+				ChannelID:   meta.convID,
+				Sender:      me,
+				ChannelType: "G",
+				MessageID:   id,
+				Event:       eventType,
+				CreateAt:    now,
+			},
+		}
+	} else {
+		receiver := w.GetUser(w.ctx, meta.convID)
+		ev = &bridge.Event{
+			Type: eventDirectMessage,
+			Data: &bridge.DirectMessageEvent{
+				Text:      text,
+				ChannelID: meta.convID,
+				Sender:    me,
+				Receiver:  receiver,
+				MessageID: id,
+				Event:     eventType,
+				CreateAt:  now,
+			},
+		}
+	}
+
+	w.history.update(meta.convID, historyEntry{
+		event:     cloneBridgeEvent(ev),
+		msgID:     id,
+		text:      text,
+		authorJID: meta.authorJID,
+		createAt:  now,
+	})
 }
 
 func (w *WhatsApp) GetPost(ctx context.Context, _, postID string) (*bridge.QuotedPost, error) {
