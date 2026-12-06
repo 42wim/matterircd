@@ -1528,7 +1528,7 @@ func (s *Slack) handleSlackInvalidAuth() {
 	s.connected.Store(false)
 
 	if s.onWsError != nil {
-		s.onWsError(bridge.WrapAuthExpired(errors.New("slack: authentication failed (invalid or revoked token/cookie)")))
+		s.onWsError(bridge.WrapAuthExpired(slackclient.ErrAuthExpired))
 	}
 }
 

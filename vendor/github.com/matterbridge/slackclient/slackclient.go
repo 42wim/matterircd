@@ -124,6 +124,10 @@ func New(cred Credentials) *Client {
 	}
 }
 
+// ErrAuthExpired indicates that the Slack token or browser session cookie has
+// expired or been revoked and cannot be recovered without re-authenticating.
+var ErrAuthExpired = errors.New("slackclient: authentication failed (invalid or revoked token/cookie)")
+
 func (c *Client) Login() error {
 	var err error
 

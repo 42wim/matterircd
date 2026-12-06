@@ -168,6 +168,7 @@ func New(
 	return g, gc, nil
 }
 
+//nolint:funlen
 func (g *GoogleChat) buildClient(
 	rc *config.RuntimeConfig,
 	cred bridge.Credentials,
