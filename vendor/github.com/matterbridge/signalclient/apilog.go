@@ -87,19 +87,19 @@ const (
 	maxRetryAfter  = 30 * time.Second
 )
 
-func (c *Client) logAPICall(op string, start time.Time, err error) {
+func (c *Client) logAPICall(op string, attempt int, start time.Time, err error) {
 	if c.apiLogger == nil {
 		return
 	}
 
 	dur := time.Since(start).Round(time.Millisecond)
 	if err != nil {
-		c.apiLogger.Errorf("%s failed (%s): %v", op, dur, err)
+		c.apiLogger.Errorf("%s #%d failed (%s): %v", op, attempt, dur, err)
 
 		return
 	}
 
-	c.apiLogger.Warnf("%s (%s)", op, dur)
+	c.apiLogger.Warnf("%s #%d (%s)", op, attempt, dur)
 }
 
 // retryAPICall executes fn with bounded exponential backoff on Signal HTTP 429
@@ -107,12 +107,15 @@ func (c *Client) logAPICall(op string, start time.Time, err error) {
 func (c *Client) retryAPICall(ctx context.Context, op string, fn func() error) error {
 	start := time.Now()
 
-	var err error
+	var (
+		err     error
+		attempt int
+	)
 
-	for attempt := 0; attempt <= maxAPIRetries; attempt++ {
+	for attempt = range maxAPIRetries + 1 {
 		err = fn()
 		if err == nil {
-			c.logAPICall(op, start, nil)
+			c.logAPICall(op, attempt, start, nil)
 
 			return nil
 		}
@@ -127,21 +130,21 @@ func (c *Client) retryAPICall(ctx context.Context, op string, fn func() error) e
 		}
 
 		if c.apiLogger != nil {
-			c.apiLogger.Warnf("%s retryable error (attempt %d/%d), retrying in %s: %v", op, attempt+1, maxAPIRetries, wait.Round(time.Millisecond), err)
+			c.apiLogger.Warnf("%s #%d retryable error, retrying in %s: %v", op, attempt, wait.Round(time.Millisecond), err)
 		}
 
 		timer := time.NewTimer(wait)
 		select {
 		case <-ctx.Done():
 			timer.Stop()
-			c.logAPICall(op, start, ctx.Err())
+			c.logAPICall(op, attempt, start, ctx.Err())
 
 			return ctx.Err()
 		case <-timer.C:
 		}
 	}
 
-	c.logAPICall(op, start, err)
+	c.logAPICall(op, attempt, start, err)
 
 	return err
 }
