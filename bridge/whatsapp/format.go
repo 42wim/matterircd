@@ -337,13 +337,23 @@ func matchProtectedSpan(text string, i int) (string, int, bool) {
 	return "", i, false
 }
 
-// trimEnclosingURLDelims keeps matched enclosing formatting delimiters (*, _, ~)
-// outside the protected URL span so spans like **https://example.org** convert.
+// trimEnclosingURLDelims keeps trailing sentence punctuation and closing
+// formatting delimiters (*, _, ~) that match an earlier opener on the same line
+// outside the protected URL span (e.g. "**https://example.org**." or
+// "**visit https://example.org**").
 func trimEnclosingURLDelims(text string, start, end int) int {
-	for start > 0 && end > start {
-		prev := text[start-1]
-		if (prev == '*' || prev == '_' || prev == '~') && text[end-1] == prev {
-			start--
+	lineStart := strings.LastIndexByte(text[:start], '\n') + 1
+	prefix := text[lineStart:start]
+
+	for end > start {
+		last := text[end-1]
+		if isTrailingURLPunct(last, text[start:end]) {
+			end--
+
+			continue
+		}
+
+		if (last == '*' || last == '_' || last == '~') && strings.IndexByte(prefix, last) >= 0 {
 			end--
 
 			continue
@@ -353,6 +363,19 @@ func trimEnclosingURLDelims(text string, start, end int) int {
 	}
 
 	return end
+}
+
+func isTrailingURLPunct(b byte, urlSpan string) bool {
+	switch b {
+	case '.', ',', ';', ':', '!', '?':
+		return true
+	case ')':
+		return strings.Count(urlSpan, ")") > strings.Count(urlSpan, "(")
+	case ']':
+		return strings.Count(urlSpan, "]") > strings.Count(urlSpan, "[")
+	default:
+		return false
+	}
 }
 
 func replaceDelimitedSpan(s, openDelim, replDelim string) string {
