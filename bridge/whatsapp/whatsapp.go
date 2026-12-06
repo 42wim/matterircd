@@ -859,10 +859,15 @@ func (w *WhatsApp) ModifyPost(ctx context.Context, msgID, text string) error {
 	}
 
 	body, mentions := w.formatOutboundMessage(text, meta.convID, meta.isGroup)
-
-	_, err := w.wc.EditMessage(ctx, meta.convID, meta.isGroup, meta.waMsgID, body, whatsappclient.SendOptions{
+	opts := whatsappclient.SendOptions{
 		Mentions: mentions,
-	})
+	}
+
+	if cached := w.wc.GetCachedMessage(meta.convID, meta.waMsgID); cached != nil {
+		opts.Quote = cached.Quote
+	}
+
+	_, err := w.wc.EditMessage(ctx, meta.convID, meta.isGroup, meta.waMsgID, body, opts)
 
 	return err
 }

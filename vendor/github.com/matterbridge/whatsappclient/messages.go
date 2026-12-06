@@ -302,9 +302,13 @@ func parseOptionalSenderJID(raw string) (types.JID, error) {
 		return types.EmptyJID, nil
 	}
 
+	if strings.Count(raw, "@") != 1 {
+		return types.EmptyJID, fmt.Errorf("whatsappclient: invalid sender JID %q", raw)
+	}
+
 	jid, err := types.ParseJID(raw)
-	if err != nil {
-		return types.EmptyJID, fmt.Errorf("whatsappclient: invalid sender JID %q: %w", raw, err)
+	if err != nil || jid.User == "" || jid.Server == "" {
+		return types.EmptyJID, fmt.Errorf("whatsappclient: invalid sender JID %q", raw)
 	}
 
 	return jid.ToNonAD(), nil

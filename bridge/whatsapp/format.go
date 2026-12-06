@@ -59,22 +59,19 @@ func (w *WhatsApp) resolveIncomingMentions(text string, mentions []string) strin
 	var out strings.Builder
 
 	for i := 0; i < len(runes); {
-		if runes[i] == '@' && (i == 0 || !isMentionWordRune(runes[i-1])) {
+		if canStartMention(runes, i) {
 			j := i + 1
 			for j < len(runes) && isMentionWordRune(runes[j]) {
 				j++
 			}
 
-			if j > i+1 {
-				token := string(runes[i+1 : j])
-				if nick, ok := byUser[token]; ok {
-					out.WriteByte('@')
-					out.WriteString(nick)
+			if nick, end, ok := matchIncomingMentionToken(runes, i, j, byUser); ok {
+				out.WriteByte('@')
+				out.WriteString(nick)
 
-					i = j
+				i = end
 
-					continue
-				}
+				continue
 			}
 		}
 
@@ -83,6 +80,20 @@ func (w *WhatsApp) resolveIncomingMentions(text string, mentions []string) strin
 	}
 
 	return out.String()
+}
+
+func matchIncomingMentionToken(runes []rune, atIdx, maxEnd int, byUser map[string]string) (string, int, bool) {
+	for end := maxEnd; end > atIdx+1; end-- {
+		if end < maxEnd && runes[end] != '.' && runes[end] != '_' {
+			break
+		}
+
+		if nick, ok := byUser[string(runes[atIdx+1:end])]; ok {
+			return nick, end, true
+		}
+	}
+
+	return "", 0, false
 }
 
 // formatOutboundMessage converts IRC Markdown (**bold**, *italic*, ~~strike~~)
@@ -149,7 +160,7 @@ func (w *WhatsApp) extractOutboundMentions(text string, memberSet map[string]str
 }
 
 func (w *WhatsApp) matchMentionAt(runes []rune, i int, memberSet map[string]struct{}) (string, int, bool) {
-	if runes[i] != '@' || (i > 0 && isMentionWordRune(runes[i-1])) {
+	if !canStartMention(runes, i) {
 		return "", 0, false
 	}
 
@@ -158,10 +169,10 @@ func (w *WhatsApp) matchMentionAt(runes []rune, i int, memberSet map[string]stru
 		j++
 	}
 
-	// Try the full token first, then trim trailing '.' punctuation (e.g. "@alice.")
-	// so sentence-ending periods remain in the message body.
+	// Try the full token first, then trim trailing '.' or '_' punctuation
+	// (e.g. "@alice." or "_@alice_") so punctuation/formatting remains in the body.
 	for end := j; end > i+1; end-- {
-		if end < j && runes[end] != '.' {
+		if end < j && runes[end] != '.' && runes[end] != '_' {
 			break
 		}
 
@@ -176,6 +187,19 @@ func (w *WhatsApp) matchMentionAt(runes []rune, i int, memberSet map[string]stru
 	}
 
 	return "", 0, false
+}
+
+func canStartMention(runes []rune, i int) bool {
+	if runes[i] != '@' {
+		return false
+	}
+
+	if i == 0 || !isMentionWordRune(runes[i-1]) {
+		return true
+	}
+
+	// Allow an opening '_' italic delimiter immediately before '@' (e.g. "_@alice_").
+	return runes[i-1] == '_' && (i == 1 || !isMentionWordRune(runes[i-2]))
 }
 
 func isMentionWordRune(r rune) bool {
@@ -305,10 +329,30 @@ func matchProtectedSpan(text string, i int) (string, int, bool) {
 			j += size
 		}
 
+		j = trimEnclosingURLDelims(text, i, j)
+
 		return text[i:j], j, true
 	}
 
 	return "", i, false
+}
+
+// trimEnclosingURLDelims keeps matched enclosing formatting delimiters (*, _, ~)
+// outside the protected URL span so spans like **https://example.org** convert.
+func trimEnclosingURLDelims(text string, start, end int) int {
+	for start > 0 && end > start {
+		prev := text[start-1]
+		if (prev == '*' || prev == '_' || prev == '~') && text[end-1] == prev {
+			start--
+			end--
+
+			continue
+		}
+
+		break
+	}
+
+	return end
 }
 
 func replaceDelimitedSpan(s, openDelim, replDelim string) string {

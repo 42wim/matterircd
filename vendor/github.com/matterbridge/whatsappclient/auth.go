@@ -107,18 +107,26 @@ func readDevicePasswordHash(ctx context.Context, db *sql.DB, jid string) (string
 	return storedHash, true, nil
 }
 
-func restoreDevicePasswordHash(ctx context.Context, db *sql.DB, jid, prevHash string, hadPrev bool) {
+func restoreDevicePasswordHash(ctx context.Context, db *sql.DB, jid, prevHash string, hadPrev bool) error {
 	if hadPrev {
-		_, _ = db.ExecContext(ctx,
+		_, err := db.ExecContext(ctx,
 			`INSERT INTO whatsappclient_auth (jid, password_hash) VALUES (?, ?)
 			 ON CONFLICT(jid) DO UPDATE SET password_hash = excluded.password_hash`,
 			jid, prevHash,
 		)
+		if err != nil {
+			return fmt.Errorf("whatsappclient: restore device password: %w", err)
+		}
 
-		return
+		return nil
 	}
 
-	_, _ = db.ExecContext(ctx, `DELETE FROM whatsappclient_auth WHERE jid = ?`, jid)
+	_, err := db.ExecContext(ctx, `DELETE FROM whatsappclient_auth WHERE jid = ?`, jid)
+	if err != nil {
+		return fmt.Errorf("whatsappclient: delete rolled-back device password: %w", err)
+	}
+
+	return nil
 }
 
 func saveDevicePassword(ctx context.Context, db *sql.DB, jid, password string) error {

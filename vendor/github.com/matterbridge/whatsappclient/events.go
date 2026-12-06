@@ -121,6 +121,8 @@ func (c *Client) buildChatMessage(
 	attachments []Attachment,
 	ci *waE2E.ContextInfo,
 ) *ChatMessage {
+	mentions, normText := c.extractMentions(ctx, ci, text)
+
 	return &ChatMessage{
 		ID:               evt.Info.ID,
 		Timestamp:        evt.Info.Timestamp.UnixMilli(),
@@ -128,9 +130,9 @@ func (c *Client) buildChatMessage(
 		IsGroup:          evt.Info.IsGroup,
 		IsSelfNote:       isSelfNote,
 		SenderJID:        senderJID.String(),
-		Text:             text,
+		Text:             normText,
 		Attachments:      attachments,
-		Mentions:         c.extractMentions(ctx, ci),
+		Mentions:         mentions,
 		Quote:            c.extractQuote(ctx, ci),
 		ExpiresInSeconds: ci.GetExpiration(),
 	}
@@ -141,6 +143,12 @@ func (c *Client) handleSpecialMessage(ctx context.Context, evt *events.Message, 
 
 	if react := msg.GetReactionMessage(); react != nil {
 		c.handleIncomingReaction(ctx, evt, chatJID, senderJID, isSelfNote, react)
+
+		return true
+	}
+
+	if encReact := msg.GetEncReactionMessage(); encReact != nil {
+		c.handleIncomingEncReaction(ctx, evt, chatJID, senderJID, isSelfNote, encReact)
 
 		return true
 	}
@@ -168,6 +176,35 @@ func (c *Client) handleSpecialMessage(ctx context.Context, evt *events.Message, 
 	default:
 		return false
 	}
+}
+
+func (c *Client) handleIncomingEncReaction(
+	ctx context.Context,
+	evt *events.Message,
+	chatJID, senderJID types.JID,
+	isSelfNote bool,
+	encReact *waE2E.EncReactionMessage,
+) {
+	c.RLock()
+	wa := c.wa
+	c.RUnlock()
+
+	if wa == nil {
+		return
+	}
+
+	react, err := wa.DecryptReaction(ctx, evt)
+	if err != nil {
+		c.logger.Debugf("failed to decrypt WhatsApp reaction in %s: %v", chatJID.String(), err)
+
+		return
+	}
+
+	if react.GetKey() == nil {
+		react.Key = encReact.GetTargetMessageKey()
+	}
+
+	c.handleIncomingReaction(ctx, evt, chatJID, senderJID, isSelfNote, react)
 }
 
 func (c *Client) handleIncomingReaction(
@@ -227,6 +264,8 @@ func (c *Client) handleIncomingEdit(
 		return
 	}
 
+	mentions, normText := c.extractMentions(ctx, ci, text)
+
 	post := &ChatMessage{
 		ID:               evt.Info.ID,
 		TargetID:         targetID,
@@ -235,9 +274,9 @@ func (c *Client) handleIncomingEdit(
 		IsGroup:          evt.Info.IsGroup,
 		IsSelfNote:       isSelfNote,
 		SenderJID:        senderJID.String(),
-		Text:             text,
+		Text:             normText,
 		Attachments:      attachments,
-		Mentions:         c.extractMentions(ctx, ci),
+		Mentions:         mentions,
 		Quote:            c.extractQuote(ctx, ci),
 		ExpiresInSeconds: ci.GetExpiration(),
 	}
@@ -320,13 +359,14 @@ func (c *Client) resolveKeyAuthorJID(ctx context.Context, chatJID, senderJID typ
 	return ""
 }
 
-func (c *Client) extractMentions(ctx context.Context, ci *waE2E.ContextInfo) []string {
+func (c *Client) extractMentions(ctx context.Context, ci *waE2E.ContextInfo, text string) ([]string, string) {
 	if ci == nil || len(ci.GetMentionedJID()) == 0 {
-		return nil
+		return nil, text
 	}
 
 	raw := ci.GetMentionedJID()
 	out := make([]string, 0, len(raw))
+	remaps := make(map[string]string)
 
 	for _, s := range raw {
 		jid, err := types.ParseJID(s)
@@ -337,10 +377,51 @@ func (c *Client) extractMentions(ctx context.Context, ci *waE2E.ContextInfo) []s
 		canon, _ := c.resolveCanonicalJID(ctx, jid, types.EmptyJID)
 		if !canon.IsEmpty() {
 			out = append(out, canon.String())
+
+			if jid.User != "" && canon.User != "" && jid.User != canon.User {
+				remaps[jid.User] = canon.User
+			}
 		}
 	}
 
-	return out
+	if len(remaps) > 0 && text != "" {
+		text = rewriteMentionTokens(text, remaps)
+	}
+
+	return out, text
+}
+
+func rewriteMentionTokens(text string, remaps map[string]string) string {
+	var out strings.Builder
+
+	for i := 0; i < len(text); {
+		if text[i] == '@' && (i == 0 || !isASCIIWordByte(text[i-1])) {
+			j := i + 1
+			for j < len(text) && isASCIIWordByte(text[j]) {
+				j++
+			}
+
+			if j > i+1 {
+				if repl, ok := remaps[text[i+1:j]]; ok {
+					out.WriteByte('@')
+					out.WriteString(repl)
+
+					i = j
+
+					continue
+				}
+			}
+		}
+
+		out.WriteByte(text[i])
+		i++
+	}
+
+	return out.String()
+}
+
+func isASCIIWordByte(b byte) bool {
+	return (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' || b == '-' || b == '.'
 }
 
 func (c *Client) extractQuote(ctx context.Context, ci *waE2E.ContextInfo) *Quote {

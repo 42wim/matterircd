@@ -172,26 +172,26 @@ func (c *Client) linkInternal(ctx context.Context, phoneNumber, deviceName strin
 
 				prevHash, hadPrev, readErr := readDevicePasswordHash(ctx, rawDB, u.JID)
 				if readErr != nil {
-					_ = container.DeleteDevice(context.WithoutCancel(ctx), device)
+					delErr := container.DeleteDevice(context.WithoutCancel(ctx), device)
 
-					return nil, "", readErr
+					return nil, "", errors.Join(readErr, delErr)
 				}
 
 				saveErr := saveDevicePassword(ctx, rawDB, u.JID, password)
 				if saveErr != nil {
-					_ = container.DeleteDevice(context.WithoutCancel(ctx), device)
+					delErr := container.DeleteDevice(context.WithoutCancel(ctx), device)
 
-					return nil, "", saveErr
+					return nil, "", errors.Join(saveErr, delErr)
 				}
 
 				// Replace any prior device rows for the same account; roll back password and new device on failure.
 				pruneErr := pruneReplacedAccountDevices(ctx, container, u.JID, device.ID.String())
 				if pruneErr != nil {
 					rollbackCtx := context.WithoutCancel(ctx)
-					restoreDevicePasswordHash(rollbackCtx, rawDB, u.JID, prevHash, hadPrev)
-					_ = container.DeleteDevice(rollbackCtx, device)
+					restoreErr := restoreDevicePasswordHash(rollbackCtx, rawDB, u.JID, prevHash, hadPrev)
+					delErr := container.DeleteDevice(rollbackCtx, device)
 
-					return nil, "", pruneErr
+					return nil, "", errors.Join(pruneErr, restoreErr, delErr)
 				}
 
 				return u, password, nil

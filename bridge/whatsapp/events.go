@@ -119,6 +119,15 @@ func (w *WhatsApp) handleReaction(msg *whatsappclient.Message, added bool) {
 
 func (w *WhatsApp) emitReactionEvent(convID string, isGroup, isSelfNote bool, sender *bridge.UserInfo, targetAuthorJID, targetWaID, emoji string, added bool) {
 	targetID := encodeWhatsAppID(convID, targetWaID)
+	if targetID != "" && targetWaID != "" && w.msgMetaCache != nil && !w.msgMetaCache.Contains(targetID) {
+		w.msgMetaCache.Add(targetID, msgMeta{
+			convID:    convID,
+			waMsgID:   targetWaID,
+			authorJID: targetAuthorJID,
+			isGroup:   isGroup,
+		})
+	}
+
 	channelType := "D"
 
 	if isGroup {
@@ -195,6 +204,14 @@ func (w *WhatsApp) emitChatPost(post *whatsappclient.ChatMessage, eventType stri
 	parentID := ""
 	if post.Quote != nil && post.Quote.ID != "" {
 		parentID = encodeWhatsAppID(post.ConvID, post.Quote.ID)
+		if parentID != "" && w.msgMetaCache != nil && !w.msgMetaCache.Contains(parentID) {
+			w.msgMetaCache.Add(parentID, msgMeta{
+				convID:    post.ConvID,
+				waMsgID:   post.Quote.ID,
+				authorJID: post.Quote.AuthorJID,
+				isGroup:   post.IsGroup,
+			})
+		}
 	}
 
 	w.dispatchChatEvent(post, sender, text, msgID, parentID, eventType)
