@@ -192,7 +192,7 @@ func (c *Client) handleIncomingReaction(
 	post := &ChatMessage{
 		ID:              evt.Info.ID,
 		TargetID:        key.GetID(),
-		TargetAuthorJID: c.resolveKeyAuthorJID(ctx, chatJID, key.GetParticipant(), key.GetFromMe(), evt.Info.IsGroup),
+		TargetAuthorJID: c.resolveKeyAuthorJID(ctx, chatJID, senderJID, key.GetParticipant(), key.GetFromMe(), evt.Info.IsFromMe, evt.Info.IsGroup),
 		Timestamp:       evt.Info.Timestamp.UnixMilli(),
 		ConvID:          chatJID.String(),
 		IsGroup:         evt.Info.IsGroup,
@@ -242,7 +242,10 @@ func (c *Client) handleIncomingEdit(
 		ExpiresInSeconds: ci.GetExpiration(),
 	}
 
-	c.msgCache.Add(chatJID.String()+":"+targetID, post)
+	cached := *post
+	cached.ID = targetID
+	cached.TargetID = ""
+	c.msgCache.Add(chatJID.String()+":"+targetID, &cached)
 
 	c.emit(&Message{
 		Type:    EventPostEdited,
@@ -271,7 +274,7 @@ func (c *Client) handleIncomingRevoke(
 	post := &ChatMessage{
 		ID:              evt.Info.ID,
 		TargetID:        targetID,
-		TargetAuthorJID: c.resolveKeyAuthorJID(ctx, chatJID, key.GetParticipant(), key.GetFromMe(), evt.Info.IsGroup),
+		TargetAuthorJID: c.resolveKeyAuthorJID(ctx, chatJID, senderJID, key.GetParticipant(), key.GetFromMe(), evt.Info.IsFromMe, evt.Info.IsGroup),
 		Timestamp:       evt.Info.Timestamp.UnixMilli(),
 		ConvID:          chatJID.String(),
 		IsGroup:         evt.Info.IsGroup,
@@ -288,7 +291,7 @@ func (c *Client) handleIncomingRevoke(
 	})
 }
 
-func (c *Client) resolveKeyAuthorJID(ctx context.Context, chatJID types.JID, participant string, fromMe, isGroup bool) string {
+func (c *Client) resolveKeyAuthorJID(ctx context.Context, chatJID, senderJID types.JID, participant string, keyFromMe, evtFromMe, isGroup bool) string {
 	if participant != "" {
 		jid, err := types.ParseJID(participant)
 		if err == nil {
@@ -299,14 +302,19 @@ func (c *Client) resolveKeyAuthorJID(ctx context.Context, chatJID types.JID, par
 		}
 	}
 
-	if fromMe {
-		if me := c.Me(); me != nil {
-			return me.JID
-		}
+	// key.FromMe is relative to the event sender, not this client.
+	if keyFromMe {
+		return senderJID.String()
 	}
 
 	if !isGroup {
-		return chatJID.String()
+		if evtFromMe {
+			return chatJID.String()
+		}
+
+		if me := c.Me(); me != nil {
+			return me.JID
+		}
 	}
 
 	return ""

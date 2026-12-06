@@ -2,30 +2,42 @@ package whatsapp
 
 import (
 	"fmt"
+	"strconv"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/42wim/matterircd/utils"
 	"github.com/matterbridge/whatsappclient"
 )
 
+const (
+	protectedSentinelPrefix = "\x00WA"
+	protectedSentinelSuffix = "\x00"
+	boldTempSentinel        = "\x01"
+)
+
 // formatIncomingBody resolves WhatsApp @mentions to IRC @nicks and converts
 // WhatsApp inline formatting (*bold*, _italic_, ~strike~) to standard Markdown,
-// leaving fenced code blocks, inline code, and URLs untouched.
+// leaving fenced code blocks, inline code, and URLs untouched while still
+// allowing formatting spans to wrap protected tokens.
 func (w *WhatsApp) formatIncomingBody(post *whatsappclient.ChatMessage) string {
 	if post == nil || post.Text == "" {
 		return ""
 	}
 
-	text := post.Text
+	masked, spans := maskProtectedSpans(post.Text)
 	if len(post.Mentions) > 0 {
-		text = w.resolveIncomingMentions(text, post.Mentions)
+		masked = w.resolveIncomingMentions(masked, post.Mentions)
 	}
 
-	return convertWhatsAppToMarkdown(text)
+	masked = convertWhatsAppToMarkdownMasked(masked)
+
+	return restoreProtectedSpans(masked, spans)
 }
 
 func (w *WhatsApp) resolveIncomingMentions(text string, mentions []string) string {
+	byUser := make(map[string]string, len(mentions))
 	for _, jid := range mentions {
 		userPart, _, ok := strings.Cut(jid, "@")
 		if !ok || userPart == "" {
@@ -33,40 +45,73 @@ func (w *WhatsApp) resolveIncomingMentions(text string, mentions []string) strin
 		}
 
 		nick := w.nickByUserJID(jid)
-		if nick == "" {
-			continue
+		if nick != "" {
+			byUser[userPart] = nick
 		}
-
-		text = strings.ReplaceAll(text, "@"+userPart, "@"+nick)
 	}
 
-	return text
+	if len(byUser) == 0 {
+		return text
+	}
+
+	runes := []rune(text)
+
+	var out strings.Builder
+
+	for i := 0; i < len(runes); {
+		if runes[i] == '@' && (i == 0 || !isMentionWordRune(runes[i-1])) {
+			j := i + 1
+			for j < len(runes) && isMentionWordRune(runes[j]) {
+				j++
+			}
+
+			if j > i+1 {
+				token := string(runes[i+1 : j])
+				if nick, ok := byUser[token]; ok {
+					out.WriteByte('@')
+					out.WriteString(nick)
+
+					i = j
+
+					continue
+				}
+			}
+		}
+
+		out.WriteRune(runes[i])
+		i++
+	}
+
+	return out.String()
 }
 
-// formatOutboundMessage converts IRC Markdown (**bold**, ~~strike~~) to
-// WhatsApp inline syntax (*bold*, ~strike~) and resolves group @nick mentions
-// into WhatsApp @<user> + MentionedJID entries.
+// formatOutboundMessage converts IRC Markdown (**bold**, *italic*, ~~strike~~)
+// to WhatsApp inline syntax (*bold*, _italic_, ~strike~) when Markdown is enabled
+// and resolves group @nick mentions outside code blocks and URLs.
 func (w *WhatsApp) formatOutboundMessage(text, convID string, isGroup bool) (string, []string) {
 	if text == "" {
 		return "", nil
 	}
 
-	converted := convertMarkdownToWhatsApp(text)
-	if !isGroup || w.wc == nil {
-		return converted, nil
+	masked, spans := maskProtectedSpans(text)
+	if !w.FormatterConfig().DisableMarkdown {
+		masked = convertMarkdownToWhatsAppMasked(masked)
 	}
 
-	g := w.wc.GetGroup(convID)
-	if g == nil || len(g.Members) == 0 {
-		return converted, nil
+	var mentions []string
+
+	if isGroup && w.wc != nil {
+		if g := w.wc.GetGroup(convID); g != nil && len(g.Members) > 0 {
+			memberSet := make(map[string]struct{}, len(g.Members))
+			for _, m := range g.Members {
+				memberSet[m] = struct{}{}
+			}
+
+			masked, mentions = w.extractOutboundMentions(masked, memberSet)
+		}
 	}
 
-	memberSet := make(map[string]struct{}, len(g.Members))
-	for _, m := range g.Members {
-		memberSet[m] = struct{}{}
-	}
-
-	return w.extractOutboundMentions(converted, memberSet)
+	return restoreProtectedSpans(masked, spans), mentions
 }
 
 func (w *WhatsApp) extractOutboundMentions(text string, memberSet map[string]struct{}) (string, []string) {
@@ -113,20 +158,24 @@ func (w *WhatsApp) matchMentionAt(runes []rune, i int, memberSet map[string]stru
 		j++
 	}
 
-	if j == i+1 {
-		return "", 0, false
+	// Try the full token first, then trim trailing '.' punctuation (e.g. "@alice.")
+	// so sentence-ending periods remain in the message body.
+	for end := j; end > i+1; end-- {
+		if end < j && runes[end] != '.' {
+			break
+		}
+
+		jid := w.jidByIRCNick(string(runes[i+1 : end]))
+		if jid == "" {
+			continue
+		}
+
+		if _, ok := memberSet[jid]; ok {
+			return jid, end, true
+		}
 	}
 
-	jid := w.jidByIRCNick(string(runes[i+1 : j]))
-	if jid == "" {
-		return "", 0, false
-	}
-
-	if _, ok := memberSet[jid]; !ok {
-		return "", 0, false
-	}
-
-	return jid, j, true
+	return "", 0, false
 }
 
 func isMentionWordRune(r rune) bool {
@@ -167,61 +216,63 @@ func formatAttachmentMetadata(atts []whatsappclient.Attachment) string {
 	return strings.Join(parts, " ")
 }
 
-// convertWhatsAppToMarkdown converts WhatsApp *bold*, _italic_, and ~strike~
-// to standard Markdown (**bold**, *italic*, ~~strike~~) while preserving code
-// blocks, inline code, and URLs.
-func convertWhatsAppToMarkdown(text string) string {
-	return transformOutsideCodeAndURLs(text, func(seg string) string {
-		seg = replaceDelimitedSpan(seg, "*", "**")
-		seg = replaceDelimitedSpan(seg, "_", "*")
-		seg = replaceDelimitedSpan(seg, "~", "~~")
+func convertWhatsAppToMarkdownMasked(text string) string {
+	text = replaceDelimitedSpan(text, "*", "**")
+	text = replaceDelimitedSpan(text, "_", "*")
+	text = replaceDelimitedSpan(text, "~", "~~")
 
-		return seg
-	})
+	return text
 }
 
-// convertMarkdownToWhatsApp converts standard Markdown **bold** and ~~strike~~
-// to WhatsApp *bold* and ~strike~ while preserving code blocks, inline code,
-// and URLs.
-func convertMarkdownToWhatsApp(text string) string {
-	return transformOutsideCodeAndURLs(text, func(seg string) string {
-		seg = replaceDelimitedSpan(seg, "**", "*")
-		seg = replaceDelimitedSpan(seg, "~~", "~")
+func convertMarkdownToWhatsAppMasked(text string) string {
+	// Convert **bold** to a temporary sentinel first so *italic* -> _italic_
+	// cannot collide with bold markers.
+	text = replaceDelimitedSpan(text, "**", boldTempSentinel)
+	text = replaceDelimitedSpan(text, "*", "_")
+	text = strings.ReplaceAll(text, boldTempSentinel, "*")
+	text = replaceDelimitedSpan(text, "~~", "~")
 
-		return seg
-	})
+	return text
 }
 
-func transformOutsideCodeAndURLs(text string, fn func(string) string) string {
+func maskProtectedSpans(text string) (string, []string) {
 	var (
 		out   strings.Builder
-		plain strings.Builder
+		spans []string
 	)
-
-	flushPlain := func() {
-		if plain.Len() > 0 {
-			out.WriteString(fn(plain.String()))
-			plain.Reset()
-		}
-	}
 
 	for i := 0; i < len(text); {
 		if token, nextIdx, ok := matchProtectedSpan(text, i); ok {
-			flushPlain()
-			out.WriteString(token)
+			out.WriteString(protectedSentinelPrefix)
+			out.WriteString(strconv.Itoa(len(spans)))
+			out.WriteString(protectedSentinelSuffix)
 
+			spans = append(spans, token)
 			i = nextIdx
 
 			continue
 		}
 
-		plain.WriteByte(text[i])
-		i++
+		r, size := utf8.DecodeRuneInString(text[i:])
+		out.WriteRune(r)
+
+		i += size
 	}
 
-	flushPlain()
+	return out.String(), spans
+}
 
-	return out.String()
+func restoreProtectedSpans(text string, spans []string) string {
+	if len(spans) == 0 {
+		return text
+	}
+
+	for idx, token := range spans {
+		placeholder := protectedSentinelPrefix + strconv.Itoa(idx) + protectedSentinelSuffix
+		text = strings.ReplaceAll(text, placeholder, token)
+	}
+
+	return text
 }
 
 func matchProtectedSpan(text string, i int) (string, int, bool) {
@@ -245,8 +296,13 @@ func matchProtectedSpan(text string, i int) (string, int, bool) {
 
 	if strings.HasPrefix(text[i:], "http://") || strings.HasPrefix(text[i:], "https://") {
 		j := i
-		for j < len(text) && !unicode.IsSpace(rune(text[j])) {
-			j++
+		for j < len(text) {
+			r, size := utf8.DecodeRuneInString(text[j:])
+			if unicode.IsSpace(r) {
+				break
+			}
+
+			j += size
 		}
 
 		return text[i:j], j, true
@@ -264,26 +320,48 @@ func replaceDelimitedSpan(s, openDelim, replDelim string) string {
 	var out strings.Builder
 
 	for i := 0; i < len(s); {
-		if strings.HasPrefix(s[i:], openDelim) && isOpenBoundary(s, i) {
-			contentStart := i + dlen
-			if contentStart < len(s) && !unicode.IsSpace(rune(s[contentStart])) {
-				if closeIdx := findCloseDelim(s, contentStart, openDelim); closeIdx > contentStart {
-					out.WriteString(replDelim)
-					out.WriteString(s[contentStart:closeIdx])
-					out.WriteString(replDelim)
+		if content, nextIdx, ok := matchDelimitedSpan(s, i, openDelim); ok {
+			out.WriteString(replDelim)
+			out.WriteString(content)
+			out.WriteString(replDelim)
 
-					i = closeIdx + dlen
+			i = nextIdx
 
-					continue
-				}
-			}
+			continue
 		}
 
-		out.WriteByte(s[i])
-		i++
+		r, size := utf8.DecodeRuneInString(s[i:])
+		out.WriteRune(r)
+
+		i += size
 	}
 
 	return out.String()
+}
+
+func matchDelimitedSpan(s string, i int, openDelim string) (string, int, bool) {
+	if !strings.HasPrefix(s[i:], openDelim) || !isOpenBoundary(s, i) {
+		return "", i, false
+	}
+
+	dlen := len(openDelim)
+	contentStart := i + dlen
+
+	if contentStart >= len(s) {
+		return "", i, false
+	}
+
+	firstRune, _ := utf8.DecodeRuneInString(s[contentStart:])
+	if unicode.IsSpace(firstRune) {
+		return "", i, false
+	}
+
+	closeIdx := findCloseDelim(s, contentStart, openDelim)
+	if closeIdx <= contentStart {
+		return "", i, false
+	}
+
+	return s[contentStart:closeIdx], closeIdx + dlen, true
 }
 
 func isOpenBoundary(s string, idx int) bool {
@@ -291,7 +369,7 @@ func isOpenBoundary(s string, idx int) bool {
 		return true
 	}
 
-	prev := rune(s[idx-1])
+	prev, _ := utf8.DecodeLastRuneInString(s[:idx])
 
 	return !unicode.IsLetter(prev) && !unicode.IsDigit(prev) && prev != '*' && prev != '_' && prev != '~'
 }
@@ -301,7 +379,7 @@ func isCloseBoundary(s string, endIdx int) bool {
 		return true
 	}
 
-	next := rune(s[endIdx])
+	next, _ := utf8.DecodeRuneInString(s[endIdx:])
 
 	return !unicode.IsLetter(next) && !unicode.IsDigit(next) && next != '*' && next != '_' && next != '~'
 }
@@ -309,14 +387,20 @@ func isCloseBoundary(s string, endIdx int) bool {
 func findCloseDelim(s string, from int, delim string) int {
 	dlen := len(delim)
 
-	for pos := from; pos+dlen <= len(s); pos++ {
+	for pos := from; pos+dlen <= len(s); {
 		if s[pos] == '\n' {
 			return -1
 		}
 
-		if strings.HasPrefix(s[pos:], delim) && pos > from && !unicode.IsSpace(rune(s[pos-1])) && isCloseBoundary(s, pos+dlen) {
-			return pos
+		if strings.HasPrefix(s[pos:], delim) && pos > from {
+			prevRune, _ := utf8.DecodeLastRuneInString(s[:pos])
+			if !unicode.IsSpace(prevRune) && isCloseBoundary(s, pos+dlen) {
+				return pos
+			}
 		}
+
+		_, size := utf8.DecodeRuneInString(s[pos:])
+		pos += size
 	}
 
 	return -1

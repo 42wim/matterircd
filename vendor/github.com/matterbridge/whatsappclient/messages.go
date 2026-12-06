@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 
 	"go.mau.fi/whatsmeow"
@@ -116,13 +117,14 @@ func (c *Client) EditMessage(ctx context.Context, convID string, isGroup bool, t
 
 	newPayload := buildOutboundTextPayload(newText, isGroup, opts)
 	editMsg := wa.BuildEdit(targetJID, targetMsgID, newPayload)
+	reqID := wa.GenerateMessageID()
 
 	var resp whatsmeow.SendResponse
 
 	err = c.retryAPICall(ctx, "EditMessage", func() error {
 		var sendErr error
 
-		resp, sendErr = wa.SendMessage(ctx, targetJID, editMsg)
+		resp, sendErr = wa.SendMessage(ctx, targetJID, editMsg, whatsmeow.SendRequestExtra{ID: reqID})
 
 		return sendErr
 	})
@@ -145,9 +147,13 @@ func (c *Client) EditMessage(ctx context.Context, convID string, isGroup bool, t
 		SenderJID:  senderJID,
 		Text:       newText,
 		Mentions:   opts.Mentions,
+		Quote:      opts.Quote,
 	}
 
-	c.msgCache.Add(targetJID.String()+":"+targetMsgID, post)
+	cached := *post
+	cached.ID = targetMsgID
+	cached.TargetID = ""
+	c.msgCache.Add(targetJID.String()+":"+targetMsgID, &cached)
 
 	return post, nil
 }
@@ -179,9 +185,10 @@ func (c *Client) DeleteMessage(ctx context.Context, convID string, isGroup bool,
 	}
 
 	revokeMsg := wa.BuildRevoke(targetJID, senderJID, targetMsgID)
+	reqID := wa.GenerateMessageID()
 
 	err = c.retryAPICall(ctx, "DeleteMessage", func() error {
-		_, sendErr := wa.SendMessage(ctx, targetJID, revokeMsg)
+		_, sendErr := wa.SendMessage(ctx, targetJID, revokeMsg, whatsmeow.SendRequestExtra{ID: reqID})
 
 		return sendErr
 	})
@@ -219,9 +226,10 @@ func (c *Client) SendReaction(ctx context.Context, convID string, isGroup bool, 
 	}
 
 	reactMsg := wa.BuildReaction(targetJID, senderJID, targetMsgID, emoji)
+	reqID := wa.GenerateMessageID()
 
 	err = c.retryAPICall(ctx, "SendReaction", func() error {
-		_, sendErr := wa.SendMessage(ctx, targetJID, reactMsg)
+		_, sendErr := wa.SendMessage(ctx, targetJID, reactMsg, whatsmeow.SendRequestExtra{ID: reqID})
 
 		return sendErr
 	})
@@ -244,6 +252,13 @@ func (c *Client) GetCachedMessage(convID, msgID string) *ChatMessage {
 	}
 
 	cp := *msg
+	cp.Attachments = slices.Clone(msg.Attachments)
+	cp.Mentions = slices.Clone(msg.Mentions)
+
+	if msg.Quote != nil {
+		q := *msg.Quote
+		cp.Quote = &q
+	}
 
 	return &cp
 }
