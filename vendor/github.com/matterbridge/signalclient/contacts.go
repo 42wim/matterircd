@@ -6,8 +6,9 @@ import (
 	"context"
 	"strings"
 
-	"github.com/google/uuid"
 	"go.mau.fi/mautrix-signal/pkg/signalmeow/types"
+
+	"github.com/google/uuid"
 )
 
 // CacheUser inserts or merges a User into UsersCache and updates alias indexes.
@@ -21,31 +22,7 @@ func (c *Client) CacheUser(u *User) {
 
 	existing, ok := c.Users.users[u.ACI]
 	if ok && existing != nil {
-		merged := *existing
-		if u.PNI != "" {
-			merged.PNI = u.PNI
-		}
-
-		if u.PhoneNumber != "" {
-			merged.PhoneNumber = u.PhoneNumber
-		}
-
-		if u.Username != "" {
-			merged.Username = u.Username
-		}
-
-		if u.ContactName != "" {
-			merged.ContactName = u.ContactName
-		}
-
-		if u.ProfileName != "" {
-			merged.ProfileName = u.ProfileName
-		}
-
-		if u.Me {
-			merged.Me = true
-		}
-
+		merged := mergeUser(existing, u)
 		c.Users.users[u.ACI] = &merged
 		c.indexUserAliasesLocked(&merged)
 
@@ -55,6 +32,35 @@ func (c *Client) CacheUser(u *User) {
 	cp := *u
 	c.Users.users[u.ACI] = &cp
 	c.indexUserAliasesLocked(&cp)
+}
+
+func mergeUser(existing, incoming *User) User {
+	merged := *existing
+	if incoming.PNI != "" {
+		merged.PNI = incoming.PNI
+	}
+
+	if incoming.PhoneNumber != "" {
+		merged.PhoneNumber = incoming.PhoneNumber
+	}
+
+	if incoming.Username != "" {
+		merged.Username = incoming.Username
+	}
+
+	if incoming.ContactName != "" {
+		merged.ContactName = incoming.ContactName
+	}
+
+	if incoming.ProfileName != "" {
+		merged.ProfileName = incoming.ProfileName
+	}
+
+	if incoming.Me {
+		merged.Me = true
+	}
+
+	return merged
 }
 
 func (c *Client) indexUserAliasesLocked(u *User) {

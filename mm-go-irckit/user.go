@@ -1226,15 +1226,23 @@ func (u *User) ResetAwayNotified() {
 
 //nolint:gocyclo
 func isSensitiveServiceMsg(msg *irc.Message) bool {
-	if msg == nil || msg.Prefix == nil || msg.Command != irc.PRIVMSG || msg.Host != "service" {
+	if msg == nil || msg.Prefix == nil {
+		return false
+	}
+
+	lower := strings.ToLower(strings.TrimSpace(msg.Trailing))
+
+	if msg.Command == irc.NOTICE && strings.Contains(lower, "sgnl://linkdevice") {
+		return true
+	}
+
+	if msg.Command != irc.PRIVMSG || msg.Host != "service" {
 		return false
 	}
 
 	if msg.Name != serviceSlack && msg.Name != serviceMattermost && msg.Name != serviceMatrix && msg.Name != serviceMsTeams && msg.Name != serviceGoogleChat && msg.Name != serviceRocketChat && msg.Name != serviceSignal && msg.Name != serviceAlias {
 		return false
 	}
-
-	lower := strings.ToLower(strings.TrimSpace(msg.Trailing))
 
 	return (lower != "login ok" && strings.HasPrefix(lower, "login ")) ||
 		strings.HasPrefix(lower, "link ") ||

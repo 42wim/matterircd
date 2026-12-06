@@ -92,6 +92,11 @@ func (c *Client) SyncGroups(ctx context.Context) {
 		}
 	}
 
+	rowsErr := rows.Err()
+	if rowsErr != nil {
+		c.logger.Debugf("iterate signalmeow_groups failed: %v", rowsErr)
+	}
+
 	for _, gid := range groupIDs {
 		grp, _, fetchErr := sm.RetrieveGroupByID(ctx, gid, 0)
 		if fetchErr != nil {

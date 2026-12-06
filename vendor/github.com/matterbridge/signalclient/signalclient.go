@@ -12,13 +12,14 @@ import (
 	"sync/atomic"
 	"time"
 
+	"go.mau.fi/mautrix-signal/pkg/signalmeow"
+	"go.mau.fi/mautrix-signal/pkg/signalmeow/store"
+	"go.mau.fi/util/dbutil"
+
 	"github.com/google/uuid"
 	lru "github.com/hashicorp/golang-lru/v2"
 	_ "github.com/mattn/go-sqlite3" // Register sqlite3 driver for signalmeow store.
 	"github.com/sirupsen/logrus"
-	"go.mau.fi/mautrix-signal/pkg/signalmeow"
-	"go.mau.fi/mautrix-signal/pkg/signalmeow/store"
-	"go.mau.fi/util/dbutil"
 )
 
 const (
@@ -154,6 +155,8 @@ func (c *Client) Me() *User {
 
 // Login opens the persisted Signal device store, connects to Signal's WebSockets,
 // hydrates contacts and groups, and starts delivering events on MessageChan.
+//
+//nolint:funlen
 func (c *Client) Login(ctx context.Context) error {
 	if strings.TrimSpace(c.cred.StatePath) == "" {
 		return errors.New("signalclient: StatePath must be configured")
@@ -219,7 +222,9 @@ func (c *Client) Login(ctx context.Context) error {
 	statusChan, err := sm.StartReceiveLoops(loginCtx)
 	if err != nil {
 		cancel()
+
 		_ = rawDB.Close()
+
 		lock.Release()
 
 		return fmt.Errorf("signalclient: start receive loops: %w", err)
@@ -318,10 +323,10 @@ func (c *Client) openStore(ctx context.Context, statePath string) (*sql.DB, *sto
 
 func (c *Client) loadDevice(ctx context.Context, container *store.Container, account string) (*store.Device, error) {
 	account = strings.TrimSpace(account)
-	if account != "" {
-		if parsed, err := uuid.Parse(account); err == nil {
-			return container.DeviceByACI(ctx, parsed)
-		}
+	parsed, parseErr := uuid.Parse(account)
+
+	if account != "" && parseErr == nil {
+		return c.loadDeviceByACI(ctx, container, parsed)
 	}
 
 	devices, err := container.GetAllDevices(ctx)
@@ -330,7 +335,7 @@ func (c *Client) loadDevice(ctx context.Context, container *store.Container, acc
 	}
 
 	if len(devices) == 0 {
-		return nil, nil
+		return nil, ErrNotLinked
 	}
 
 	if account == "" {
@@ -347,7 +352,20 @@ func (c *Client) loadDevice(ctx context.Context, container *store.Container, acc
 		}
 	}
 
-	return nil, nil
+	return nil, ErrNotLinked
+}
+
+func (c *Client) loadDeviceByACI(ctx context.Context, container *store.Container, aci uuid.UUID) (*store.Device, error) {
+	dev, err := container.DeviceByACI(ctx, aci)
+	if err != nil {
+		return nil, err
+	}
+
+	if dev == nil {
+		return nil, ErrNotLinked
+	}
+
+	return dev, nil
 }
 
 func (c *Client) watchConnectionStatus(ctx context.Context, statusChan chan signalmeow.SignalConnectionStatus) {

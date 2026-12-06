@@ -8,13 +8,16 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/google/uuid"
 	"go.mau.fi/mautrix-signal/pkg/signalmeow"
+
+	"github.com/google/uuid"
 )
 
 // Link performs secondary-device provisioning against Signal, invoking OnLinkPrompt
 // with the sgnl://linkdevice?... URI, persisting the linked device to StatePath,
 // and returning the linked user plus its generated (or configured) login password.
+//
+//nolint:funlen,gocognit,gocyclo
 func (c *Client) Link(ctx context.Context, deviceName string) (*User, string, error) {
 	if strings.TrimSpace(c.cred.StatePath) == "" {
 		return nil, "", errors.New("signalclient: StatePath must be configured")

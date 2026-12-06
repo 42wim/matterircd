@@ -63,6 +63,7 @@ func acquireSessionLock(statePath, accountKey string) (*sessionLock, error) {
 	err = syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
 	if err != nil {
 		_ = f.Close()
+
 		releaseInProcessLock(lockKey)
 
 		return nil, ErrSessionLocked

@@ -35,7 +35,7 @@ lint-signal:
 	LIBRARY_PATH="$$(sh vendor/github.com/matterbridge/signalclient/build-libsignal.sh path)" \
 		CGO_ENABLED=1 golangci-lint run --build-tags goolm,signal
 	LIBRARY_PATH="$$(sh vendor/github.com/matterbridge/signalclient/build-libsignal.sh path)" \
-		CGO_ENABLED=1 golangci-lint run vendor/github.com/matterbridge/signalclient/
+		CGO_ENABLED=1 golangci-lint run --build-tags goolm,signal vendor/github.com/matterbridge/signalclient/
 
 clean:
 	rm -rf dist/

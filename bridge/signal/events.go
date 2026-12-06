@@ -73,7 +73,7 @@ func (s *Signal) handlePosted(msg *signalclient.Message) {
 		return
 	}
 
-	if s.sc.IsOwnMessageEcho(post.ConvID, post.Timestamp) {
+	if me := s.sc.Me(); me != nil && post.SenderACI == me.ACI && s.sc.IsOwnMessageEcho(post.ConvID, post.Timestamp) {
 		return
 	}
 
@@ -120,7 +120,7 @@ func (s *Signal) emitChatPost(post *signalclient.ChatMessage, eventType string) 
 	}
 
 	msgID := strconv.FormatUint(post.Timestamp, 10)
-	createAt := int64(post.Timestamp)
+	createAt := int64(post.Timestamp) //nolint:gosec // Unix millisecond timestamps fit in int64.
 
 	if post.IsGroup {
 		s.sendEvent(&bridge.Event{

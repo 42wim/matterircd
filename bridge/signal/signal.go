@@ -118,6 +118,8 @@ func Link(
 
 // New logs in to Signal using the linked device in StateSaveFile and returns a
 // bridge.Bridger plus the underlying signalclient.Client.
+//
+//nolint:funlen
 func New(
 	ctx context.Context,
 	cfg *config.Config,
@@ -378,13 +380,13 @@ func (s *Signal) GetUser(_ context.Context, userID string) *bridge.UserInfo {
 	return s.userToBridgeInfo(u)
 }
 
-func (s *Signal) GetUserByUsername(_ context.Context, username string) *bridge.UserInfo {
+func (s *Signal) GetUserByUsername(ctx context.Context, username string) *bridge.UserInfo {
 	if s.sc == nil || username == "" {
 		return nil
 	}
 
 	if aci := s.aciByIRCNick(username); aci != "" {
-		return s.GetUser(s.ctx, aci)
+		return s.GetUser(ctx, aci)
 	}
 
 	if u := s.sc.GetUser(username); u != nil {
@@ -485,7 +487,7 @@ func (s *Signal) GetChannelID(_ context.Context, name, _ string) string {
 	return clean
 }
 
-func (s *Signal) GetChannelUsers(_ context.Context, channelID string) ([]*bridge.UserInfo, error) {
+func (s *Signal) GetChannelUsers(ctx context.Context, channelID string) ([]*bridge.UserInfo, error) {
 	if s.sc == nil {
 		return nil, nil
 	}
@@ -497,7 +499,7 @@ func (s *Signal) GetChannelUsers(_ context.Context, channelID string) ([]*bridge
 
 	out := make([]*bridge.UserInfo, 0, len(g.Members))
 	for _, aci := range g.Members {
-		if u := s.GetUser(s.ctx, aci); u != nil {
+		if u := s.GetUser(ctx, aci); u != nil {
 			out = append(out, u)
 		}
 	}
@@ -557,14 +559,15 @@ func (s *Signal) List(_ context.Context) (map[string]string, error) {
 	return out, nil
 }
 
-func (s *Signal) Join(_ context.Context, channelName string) (string, string, error) {
+func (s *Signal) Join(ctx context.Context, channelName string) (string, string, error) {
 	clean := strings.TrimPrefix(channelName, "#")
+
 	id := s.channelIDByName(clean)
 	if id == "" {
 		return "", "", fmt.Errorf("signal: unknown group %q", channelName)
 	}
 
-	return id, s.Topic(s.ctx, id), nil
+	return id, s.Topic(ctx, id), nil
 }
 
 func (s *Signal) Part(_ context.Context, _ string) error {
@@ -619,15 +622,15 @@ func (s *Signal) ModifyPost(_ context.Context, _, _ string) error {
 	return errors.New("signal: editing/deleting messages is not implemented yet")
 }
 
-func (s *Signal) HasCustomStatus(_ string) bool                      { return false }
-func (s *Signal) IsOnline(_ string) bool                             { return true }
+func (s *Signal) HasCustomStatus(_ string) bool                          { return false }
+func (s *Signal) IsOnline(_ string) bool                                 { return true }
 func (s *Signal) StatusUser(_ context.Context, _ string) (string, error) { return "online", nil }
 func (s *Signal) StatusUsers(_ context.Context) (map[string]string, error) {
 	return map[string]string{}, nil
 }
-func (s *Signal) SetStatus(_ context.Context, _ string) error      { return nil }
-func (s *Signal) GetLastViewedAt(_ context.Context, _ string) int64 { return 0 }
-func (s *Signal) UpdateLastViewed(_ context.Context, _ string)     {}
+func (s *Signal) SetStatus(_ context.Context, _ string) error            { return nil }
+func (s *Signal) GetLastViewedAt(_ context.Context, _ string) int64      { return 0 }
+func (s *Signal) UpdateLastViewed(_ context.Context, _ string)           {}
 func (s *Signal) UpdateLastViewedUser(_ context.Context, _ string) error { return nil }
 
 func (s *Signal) GetDMChannelID(_ context.Context, userID string) string {
@@ -676,16 +679,22 @@ func (s *Signal) GetTeamName(_ context.Context, _ string) string { return "" }
 func (s *Signal) GetPostsSince(_ context.Context, _ string, _ int64) []*bridge.Event {
 	return []*bridge.Event{}
 }
+
 func (s *Signal) GetPosts(_ context.Context, _ string, _ int) []*bridge.Event {
 	return []*bridge.Event{}
 }
-func (s *Signal) GetPostChannelID(_ context.Context, _ string) string       { return "" }
-func (s *Signal) GetPostSizeLimit() int                                     { return defaultPostSizeLimit }
+
+func (s *Signal) GetPostChannelID(_ context.Context, _ string) string { return "" }
+func (s *Signal) GetPostSizeLimit() int                               { return defaultPostSizeLimit }
+
 func (s *Signal) GetPostThread(_ context.Context, _ string) []*bridge.Event { return []*bridge.Event{} }
+
 func (s *Signal) GetReplayEvents(_ context.Context, _ string, _ int64) []*bridge.Event {
 	return []*bridge.Event{}
 }
+
 func (s *Signal) SearchPosts(_ context.Context, _ string) []*bridge.Event { return []*bridge.Event{} }
+
 func (s *Signal) GetFilesInfo(_ context.Context, _ []string) []*bridge.File {
 	return nil
 }

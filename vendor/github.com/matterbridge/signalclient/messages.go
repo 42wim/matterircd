@@ -9,11 +9,11 @@ import (
 	"strconv"
 	"time"
 
-	"github.com/google/uuid"
 	"go.mau.fi/mautrix-signal/pkg/libsignalgo"
 	"go.mau.fi/mautrix-signal/pkg/signalmeow/protobuf/signalpb"
 	"go.mau.fi/mautrix-signal/pkg/signalmeow/types"
-	"google.golang.org/protobuf/proto"
+
+	"github.com/google/uuid"
 )
 
 func sentCacheKey(convID string, ts uint64) string {
@@ -50,8 +50,8 @@ func (c *Client) SendDirectMessage(ctx context.Context, peerACI, text string) (u
 	content := &signalpb.Content{
 		Content: &signalpb.Content_DataMessage{
 			DataMessage: &signalpb.DataMessage{
-				Body:      proto.String(text),
-				Timestamp: proto.Uint64(ts),
+				Body:      new(text),
+				Timestamp: new(ts),
 			},
 		},
 	}
@@ -84,8 +84,8 @@ func (c *Client) SendGroupMessage(ctx context.Context, groupID, text string) (ui
 	content := &signalpb.Content{
 		Content: &signalpb.Content_DataMessage{
 			DataMessage: &signalpb.DataMessage{
-				Body:      proto.String(text),
-				Timestamp: proto.Uint64(ts),
+				Body:      new(text),
+				Timestamp: new(ts),
 			},
 		},
 	}
@@ -96,7 +96,8 @@ func (c *Client) SendGroupMessage(ctx context.Context, groupID, text string) (ui
 	}
 
 	if res != nil {
-		if failErr := res.FailureError(); failErr != nil {
+		failErr := res.FailureError()
+		if failErr != nil {
 			return 0, failErr
 		}
 	}

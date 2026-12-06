@@ -3,9 +3,10 @@
 package signalclient
 
 import (
-	"github.com/google/uuid"
 	"go.mau.fi/mautrix-signal/pkg/signalmeow/events"
 	"go.mau.fi/mautrix-signal/pkg/signalmeow/protobuf/signalpb"
+
+	"github.com/google/uuid"
 )
 
 func (c *Client) handleSignalEvent(evt events.SignalEvent) bool {
@@ -54,7 +55,8 @@ func (c *Client) handleChatEvent(e *events.ChatEvent) {
 	convID := e.Info.ChatID
 	isGroup := false
 
-	if _, parseErr := uuid.Parse(convID); parseErr != nil && convID != "" {
+	_, parseErr := uuid.Parse(convID)
+	if parseErr != nil && convID != "" {
 		isGroup = true
 	}
 
