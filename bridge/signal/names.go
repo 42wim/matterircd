@@ -141,13 +141,43 @@ func (s *Signal) userToBridgeInfo(u *signalclient.User) *bridge.UserInfo {
 	return &bridge.UserInfo{
 		Nick:        nick,
 		User:        u.ACI,
-		Real:        display,
+		Real:        formatUserRealName(u, display),
 		DisplayName: display,
 		Username:    firstNonEmpty(u.Username, u.PhoneNumber, u.ACI),
+		Phone:       u.PhoneNumber,
 		Host:        protocolName,
 		Me:          u.Me,
 		Ghost:       !u.Me,
 	}
+}
+
+func formatUserRealName(u *signalclient.User, display string) string {
+	var extras []string
+
+	if u.ProfileName != "" && !strings.EqualFold(u.ProfileName, display) {
+		extras = append(extras, u.ProfileName)
+	}
+
+	if u.Username != "" && !strings.EqualFold(u.Username, display) {
+		extras = append(extras, u.Username)
+	}
+
+	out := display
+	if len(extras) > 0 {
+		out = display + " (" + strings.Join(extras, ", ") + ")"
+	}
+
+	return sanitizeRealName(out)
+}
+
+func sanitizeRealName(s string) string {
+	return strings.Map(func(r rune) rune {
+		if r == '\r' || r == '\n' || r == '\x00' {
+			return ' '
+		}
+
+		return r
+	}, s)
 }
 
 func baseNickForUser(u *signalclient.User) string {

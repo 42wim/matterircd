@@ -185,3 +185,42 @@ func recipientToUser(r *types.Recipient, me *User) *User {
 
 	return u
 }
+
+// UserVerified reports whether the Signal identity key for aci is marked
+// TRUSTED_VERIFIED in the local signalmeow identity store (or is our own ACI).
+func (c *Client) UserVerified(ctx context.Context, aci string) bool {
+	if aci == "" {
+		return false
+	}
+
+	c.RLock()
+	rawDB := c.rawDB
+	me := c.User
+	c.RUnlock()
+
+	if me == nil || me.ACI == "" {
+		return false
+	}
+
+	if aci == me.ACI {
+		return true
+	}
+
+	if rawDB == nil {
+		return false
+	}
+
+	var trustLevel string
+
+	err := rawDB.QueryRowContext(
+		ctx,
+		`SELECT trust_level FROM signalmeow_identity_keys WHERE account_id=? AND their_service_id=?`,
+		me.ACI,
+		aci,
+	).Scan(&trustLevel)
+	if err != nil {
+		return false
+	}
+
+	return trustLevel == "TRUSTED_VERIFIED"
+}

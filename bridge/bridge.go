@@ -151,6 +151,7 @@ type UserInfo struct {
 	FirstName   string
 	LastName    string
 	Email       string
+	Phone       string
 	Directory   string
 	Position    string
 	Photo       string
