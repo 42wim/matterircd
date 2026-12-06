@@ -810,15 +810,14 @@ func (c *Client) handleGroupInfoEvent(evt *events.GroupInfo) {
 
 	g := c.refreshGroupInfo(ctx, evt.JID)
 	if g == nil {
-		// If we were removed/left, GetGroupInfo may fail; synthesize a snapshot
-		// without our JID and delete from cache so consumers evict the group cleanly.
+		// If GetGroupInfo fails (e.g. after self-removal or transient IQ timeout),
+		// apply the available event deltas to the cached snapshot.
 		if prev := c.Users.GetGroup(groupID); prev != nil {
-			g = prev
+			g = c.applyGroupInfoDelta(ctx, prev, evt)
 			if me := c.Me(); me != nil && c.jidListContainsMe(ctx, evt.Leave, me) {
-				g.Members = slices.DeleteFunc(g.Members, func(m string) bool { return m == me.JID })
-				g.Admins = slices.DeleteFunc(g.Admins, func(m string) bool { return m == me.JID })
-
 				c.Users.DeleteGroup(groupID)
+			} else {
+				c.Users.SetGroup(g)
 			}
 		}
 	}
@@ -834,6 +833,57 @@ func (c *Client) handleGroupInfoEvent(evt *events.GroupInfo) {
 		UserID:  actorJID,
 		IsGroup: true,
 	})
+}
+
+func (c *Client) applyGroupInfoDelta(ctx context.Context, g *Group, evt *events.GroupInfo) *Group {
+	if evt.Name != nil {
+		g.Title = evt.Name.Name
+	}
+
+	if evt.Topic != nil {
+		g.Description = evt.Topic.Topic
+	}
+
+	if evt.Locked != nil {
+		g.IsLocked = evt.Locked.IsLocked
+	}
+
+	if evt.Announce != nil {
+		g.IsAnnounce = evt.Announce.IsAnnounce
+	}
+
+	for _, jid := range evt.Join {
+		canon, _ := c.resolveCanonicalJID(ctx, jid, types.EmptyJID)
+		if !canon.IsEmpty() && !slices.Contains(g.Members, canon.String()) {
+			g.Members = append(g.Members, canon.String())
+		}
+	}
+
+	for _, jid := range evt.Leave {
+		canon, _ := c.resolveCanonicalJID(ctx, jid, types.EmptyJID)
+		if !canon.IsEmpty() {
+			s := canon.String()
+			g.Members = slices.DeleteFunc(g.Members, func(m string) bool { return m == s })
+			g.Admins = slices.DeleteFunc(g.Admins, func(a string) bool { return a == s })
+		}
+	}
+
+	for _, jid := range evt.Promote {
+		canon, _ := c.resolveCanonicalJID(ctx, jid, types.EmptyJID)
+		if !canon.IsEmpty() && !slices.Contains(g.Admins, canon.String()) {
+			g.Admins = append(g.Admins, canon.String())
+		}
+	}
+
+	for _, jid := range evt.Demote {
+		canon, _ := c.resolveCanonicalJID(ctx, jid, types.EmptyJID)
+		if !canon.IsEmpty() {
+			s := canon.String()
+			g.Admins = slices.DeleteFunc(g.Admins, func(a string) bool { return a == s })
+		}
+	}
+
+	return g
 }
 
 func (c *Client) resolveOptionalEventSender(ctx context.Context, sender, senderPN *types.JID) string {

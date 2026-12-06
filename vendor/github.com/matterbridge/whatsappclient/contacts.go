@@ -352,6 +352,9 @@ func (c *Client) SyncContacts(ctx context.Context) {
 
 // SyncGroups fetches all joined WhatsApp groups and populates UsersCache.
 func (c *Client) SyncGroups(ctx context.Context) {
+	c.groupSyncMu.Lock()
+	defer c.groupSyncMu.Unlock()
+
 	c.RLock()
 	wa := c.wa
 	c.RUnlock()

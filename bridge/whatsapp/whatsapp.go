@@ -339,7 +339,9 @@ func (w *WhatsApp) UpdateChannels(ctx context.Context) error {
 
 	w.wc.SyncContacts(ctx)
 	w.wc.SyncGroups(ctx)
-	w.rebuildNames()
+
+	renamed := w.rebuildNames()
+	w.emitRenamedChannels(renamed, "")
 
 	return nil
 }

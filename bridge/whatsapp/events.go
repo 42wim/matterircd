@@ -39,7 +39,7 @@ func (w *WhatsApp) dispatchClientMessage(msg *whatsappclient.Message) {
 	case whatsappclient.EventReactionRemoved:
 		w.handleReaction(msg, false)
 	case whatsappclient.EventContactUpdate:
-		w.rebuildNames()
+		w.rebuildNicks()
 	case whatsappclient.EventGroupUpdate:
 		w.handleGroupUpdate(msg)
 	case whatsappclient.EventConnected:
@@ -79,11 +79,11 @@ func (w *WhatsApp) handleGroupUpdate(msg *whatsappclient.Message) {
 		prev = &whatsappclient.Group{}
 	}
 
-	// Emit displaced-channel renames before a new group's JOIN so the IRC client
-	// receives the displaced channel's PART/rename before joining the new name.
+	// Emit displaced-channel renames before a new or renamed group's JOIN/update
+	// so the IRC client parts/renames the displaced channel first.
 	displacedEmitted := false
 
-	if isNew && len(renamed) > 0 {
+	if (isNew || prev.Title != g.Title) && len(renamed) > 0 {
 		w.emitRenamedChannels(renamed, g.ID)
 
 		displacedEmitted = true
@@ -118,6 +118,7 @@ func (w *WhatsApp) handleGroupUpdate(msg *whatsappclient.Message) {
 				DisplayName: g.Title,
 			},
 		})
+		w.rehydrateRenamedChannel(g)
 
 		skipID = g.ID
 	}
@@ -136,8 +137,6 @@ func (w *WhatsApp) evictGroupIfRemoved(g *whatsappclient.Group, prevRenamed []st
 	if me == nil || me.JID == "" || slices.Contains(g.Members, me.JID) {
 		return false
 	}
-
-	w.wc.RemoveGroup(g.ID)
 
 	w.namesMu.Lock()
 	delete(w.groupSnapshots, g.ID)
@@ -220,12 +219,14 @@ func (w *WhatsApp) emitRenamedChannels(renamed []string, skipID string) {
 			continue
 		}
 
-		displayName := ""
-
+		var grp *whatsappclient.Group
 		if w.wc != nil {
-			if grp := w.wc.GetGroup(id); grp != nil {
-				displayName = grp.Title
-			}
+			grp = w.wc.GetGroup(id)
+		}
+
+		displayName := ""
+		if grp != nil {
+			displayName = grp.Title
 		}
 
 		w.sendEvent(&bridge.Event{
@@ -234,6 +235,48 @@ func (w *WhatsApp) emitRenamedChannels(renamed []string, skipID string) {
 				ChannelID:   id,
 				Name:        w.channelNameByID(id),
 				DisplayName: displayName,
+			},
+		})
+		w.rehydrateRenamedChannel(grp)
+	}
+}
+
+func (w *WhatsApp) rehydrateRenamedChannel(g *whatsappclient.Group) {
+	if g == nil || g.ID == "" {
+		return
+	}
+
+	ownJID := ""
+
+	if w.wc != nil {
+		if me := w.wc.Me(); me != nil {
+			ownJID = me.JID
+		}
+	}
+
+	otherMembers := make([]string, 0, len(g.Members))
+	for _, m := range g.Members {
+		if m != ownJID {
+			otherMembers = append(otherMembers, m)
+		}
+	}
+
+	if users := w.resolveUserInfos(otherMembers); len(users) > 0 {
+		w.sendEvent(&bridge.Event{
+			Type: "channel_add",
+			Data: &bridge.ChannelAddEvent{
+				Added:     users,
+				ChannelID: g.ID,
+			},
+		})
+	}
+
+	if g.Description != "" {
+		w.sendEvent(&bridge.Event{
+			Type: "channel_topic",
+			Data: &bridge.ChannelTopicEvent{
+				Text:      g.Description,
+				ChannelID: g.ID,
 			},
 		})
 	}

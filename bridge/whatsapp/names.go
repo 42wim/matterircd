@@ -16,6 +16,19 @@ const (
 	maxIRCNickLen        = 48
 )
 
+func (w *WhatsApp) rebuildNicks() {
+	if w.wc == nil {
+		return
+	}
+
+	users := w.wc.GetUsers()
+
+	w.namesMu.Lock()
+	defer w.namesMu.Unlock()
+
+	w.rebuildNicksLocked(users)
+}
+
 func (w *WhatsApp) rebuildNames() []string {
 	if w.wc == nil {
 		return nil
