@@ -809,7 +809,21 @@ func (s *Signal) sendReaction(ctx context.Context, msgID, emoji string, remove b
 		return fmt.Errorf("signal: unknown target author for message %q", msgID)
 	}
 
-	return s.sc.SendReaction(ctx, meta.convID, meta.isGroup, meta.authorACI, meta.timestamp, s.resolveReactionEmoji(emoji), remove)
+	resolvedEmoji := s.resolveReactionEmoji(emoji)
+
+	err := s.sc.SendReaction(ctx, meta.convID, meta.isGroup, meta.authorACI, meta.timestamp, resolvedEmoji, remove)
+	if err != nil {
+		return err
+	}
+
+	if s.cfg.Signal().ShowOwnReactions {
+		if me := s.GetMe(); me != nil {
+			isSelfNote := !meta.isGroup && me.User != "" && meta.convID == me.User
+			s.emitReactionEvent(meta.convID, meta.isGroup, isSelfNote, me, meta.authorACI, meta.timestamp, resolvedEmoji, !remove)
+		}
+	}
+
+	return nil
 }
 
 func (s *Signal) ModifyPost(ctx context.Context, msgID, text string) error {
@@ -969,7 +983,7 @@ func (s *Signal) GetLastSentMsgs() []string {
 
 	for _, k := range keys {
 		if v, ok := s.msgLastSentCache.Peek(k); ok {
-			out = append(out, v)
+			out = append(out, "[@@"+k+"] "+v)
 		}
 	}
 

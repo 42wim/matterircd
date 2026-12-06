@@ -114,32 +114,36 @@ func (s *Signal) handleReaction(msg *signalclient.Message, added bool) {
 		return
 	}
 
-	targetID := encodeSignalID(post.ConvID, post.TargetAuthorACI, post.TargetTimestamp)
+	s.emitReactionEvent(post.ConvID, post.IsGroup, post.IsSelfNote, sender, post.TargetAuthorACI, post.TargetTimestamp, post.Emoji, added)
+}
+
+func (s *Signal) emitReactionEvent(convID string, isGroup, isSelfNote bool, sender *bridge.UserInfo, targetAuthorACI string, targetTS uint64, emoji string, added bool) {
+	targetID := encodeSignalID(convID, targetAuthorACI, targetTS)
 	channelType := "D"
 
-	if post.IsGroup {
+	if isGroup {
 		channelType = "G"
 	}
 
 	var receiver *bridge.UserInfo
-	if !post.IsGroup {
+	if !isGroup {
 		receiver = s.GetMe()
-		if sender.Me && !post.IsSelfNote {
-			receiver = s.GetUser(s.ctx, post.ConvID)
+		if sender.Me && !isSelfNote {
+			receiver = s.GetUser(s.ctx, convID)
 		}
 	}
 
 	var parentUser *bridge.UserInfo
-	if post.TargetAuthorACI != "" {
-		parentUser = s.GetUser(s.ctx, post.TargetAuthorACI)
+	if targetAuthorACI != "" {
+		parentUser = s.GetUser(s.ctx, targetAuthorACI)
 	}
 
 	data := bridge.ReactionAddEvent{
 		Receiver:    receiver,
 		Sender:      sender,
-		ChannelID:   post.ConvID,
+		ChannelID:   convID,
 		MessageID:   targetID,
-		Reaction:    post.Emoji,
+		Reaction:    emoji,
 		ChannelType: channelType,
 		ParentUser:  parentUser,
 		ParentID:    targetID,
