@@ -1208,6 +1208,12 @@ func (s *Signal) SendTyping(ctx context.Context, target string) {
 	now := time.Now()
 
 	s.typingMu.Lock()
+	for id, last := range s.lastTyping {
+		if now.Sub(last) >= typingDebounceInterval {
+			delete(s.lastTyping, id)
+		}
+	}
+
 	if last, ok := s.lastTyping[convID]; ok && now.Sub(last) < typingDebounceInterval {
 		s.typingMu.Unlock()
 

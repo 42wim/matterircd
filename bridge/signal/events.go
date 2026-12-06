@@ -466,7 +466,7 @@ func (s *Signal) emitChatPost(post *signalclient.ChatMessage, eventType string) 
 		}
 	}
 
-	s.history.add(post.ConvID, historyEntry{
+	s.recordHistory(post.ConvID, eventType, historyEntry{
 		event:     ev,
 		msgID:     msgID,
 		parentID:  parentID,
@@ -478,6 +478,16 @@ func (s *Signal) emitChatPost(post *signalclient.ChatMessage, eventType string) 
 	})
 
 	s.sendEvent(ev)
+}
+
+func (s *Signal) recordHistory(convID, eventType string, entry historyEntry) {
+	if eventType == "post_edited" || eventType == "post_deleted" {
+		s.history.update(convID, entry)
+
+		return
+	}
+
+	s.history.add(convID, entry)
 }
 
 func formatAttachmentMetadata(atts []signalclient.Attachment) string {

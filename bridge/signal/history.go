@@ -39,9 +39,10 @@ type convHistory struct {
 // historyStore is an in-memory bounded ring buffer per Signal conversation with
 // disappearing-message TTL eviction. No message contents are written to disk.
 type historyStore struct {
-	mu         sync.RWMutex
-	maxPerConv int
-	convs      map[string]*convHistory
+	mu            sync.RWMutex
+	maxPerConv    int
+	convs         map[string]*convHistory
+	pendingExpiry map[string]time.Time
 }
 
 func newHistoryStore(maxPerConv int) *historyStore {
@@ -50,8 +51,9 @@ func newHistoryStore(maxPerConv int) *historyStore {
 	}
 
 	return &historyStore{
-		maxPerConv: maxPerConv,
-		convs:      make(map[string]*convHistory),
+		maxPerConv:    maxPerConv,
+		convs:         make(map[string]*convHistory),
+		pendingExpiry: make(map[string]time.Time),
 	}
 }
 
@@ -64,6 +66,17 @@ func (h *historyStore) add(convID string, entry historyEntry) {
 
 	h.mu.Lock()
 	defer h.mu.Unlock()
+
+	if entry.expiresAt.IsZero() && entry.msgID != "" {
+		if exp, ok := h.pendingExpiry[entry.msgID]; ok {
+			entry.expiresAt = exp
+			delete(h.pendingExpiry, entry.msgID)
+		}
+	}
+
+	if entry.isExpired(now) {
+		return
+	}
 
 	ch, ok := h.convs[convID]
 	if !ok {
@@ -87,6 +100,29 @@ func (h *historyStore) add(convID string, entry historyEntry) {
 	ch.entries = append(ch.entries, entry)
 	if len(ch.entries) > h.maxPerConv {
 		ch.entries = ch.entries[len(ch.entries)-h.maxPerConv:]
+	}
+}
+
+// update updates an existing history entry in-place (for edits/deletes) without
+// re-inserting messages that have already expired or been evicted.
+func (h *historyStore) update(convID string, entry historyEntry) {
+	if h == nil || convID == "" || entry.event == nil || entry.msgID == "" {
+		return
+	}
+
+	now := time.Now()
+
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
+	ch, ok := h.convs[convID]
+	if !ok {
+		return
+	}
+
+	ch.entries = pruneExpired(ch.entries, now)
+	if updateEntry(ch.entries, entry) {
+		ch.updated = now
 	}
 }
 
@@ -132,7 +168,7 @@ func (h *historyStore) getRecent(convID string, limit int) []*bridge.Event {
 
 	out := make([]*bridge.Event, 0, len(entries))
 	for _, e := range entries {
-		out = append(out, e.event)
+		out = append(out, cloneBridgeEvent(e.event))
 	}
 
 	return out
@@ -159,7 +195,7 @@ func (h *historyStore) getSince(convID string, since int64) []*bridge.Event {
 
 	for _, e := range ch.entries {
 		if e.createAt > since {
-			out = append(out, e.event)
+			out = append(out, cloneBridgeEvent(e.event))
 		}
 	}
 
@@ -183,7 +219,7 @@ func (h *historyStore) getThread(postID string) []*bridge.Event {
 
 		for _, e := range ch.entries {
 			if e.msgID == postID || e.parentID == postID {
-				out = append(out, e.event)
+				out = append(out, cloneBridgeEvent(e.event))
 			}
 		}
 	}
@@ -233,7 +269,7 @@ func (h *historyStore) search(query string) []*bridge.Event {
 
 	out := make([]*bridge.Event, 0, len(matches))
 	for _, m := range matches {
-		out = append(out, m.event)
+		out = append(out, cloneBridgeEvent(m.event))
 	}
 
 	return out
@@ -244,21 +280,55 @@ func (h *historyStore) setExpiry(convID, msgID string, expiresAt time.Time) {
 		return
 	}
 
+	now := time.Now()
+
 	h.mu.Lock()
 	defer h.mu.Unlock()
 
-	ch, ok := h.convs[convID]
-	if !ok {
-		return
-	}
+	if ch, ok := h.convs[convID]; ok {
+		for i := range ch.entries {
+			if ch.entries[i].msgID == msgID {
+				ch.entries[i].expiresAt = expiresAt
 
-	for i := range ch.entries {
-		if ch.entries[i].msgID == msgID {
-			ch.entries[i].expiresAt = expiresAt
-
-			return
+				return
+			}
 		}
 	}
+
+	// Self-echo can arrive before recordSentMessage inserts the outbound entry;
+	// retain pending expiry so add() applies it atomically on insertion.
+	for id, exp := range h.pendingExpiry {
+		if now.After(exp) {
+			delete(h.pendingExpiry, id)
+		}
+	}
+
+	if len(h.pendingExpiry) < maxHistoryConversations {
+		h.pendingExpiry[msgID] = expiresAt
+	}
+}
+
+func cloneBridgeEvent(ev *bridge.Event) *bridge.Event {
+	if ev == nil {
+		return nil
+	}
+
+	cp := *ev
+
+	switch d := ev.Data.(type) {
+	case *bridge.ChannelMessageEvent:
+		if d != nil {
+			dc := *d
+			cp.Data = &dc
+		}
+	case *bridge.DirectMessageEvent:
+		if d != nil {
+			dc := *d
+			cp.Data = &dc
+		}
+	}
+
+	return &cp
 }
 
 func updateEntry(entries []historyEntry, entry historyEntry) bool {
