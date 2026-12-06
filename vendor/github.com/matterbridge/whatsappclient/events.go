@@ -32,7 +32,7 @@ func (c *Client) handleWhatsAppEvent(rawEvt any) {
 	case *events.ChatPresence:
 		c.handleChatPresenceEvent(evt)
 	case *events.AppStateSyncComplete:
-		if c.presencePending.Load() && c.EnablePresence {
+		if c.presencePending.Load() && c.enablePresence.Load() {
 			c.announcePresenceAsync()
 		}
 	case *events.HistorySync:
@@ -46,7 +46,7 @@ func (c *Client) handleConnectionEvent(rawEvt any) bool {
 		c.connected.Store(true)
 		c.signalConnectReady(nil)
 
-		if c.EnablePresence {
+		if c.enablePresence.Load() {
 			c.announcePresenceAsync()
 		}
 
@@ -100,6 +100,15 @@ func (c *Client) announcePresenceAsync() {
 
 	go func() {
 		err := c.sendPresenceOn(ctx, wa, true)
+
+		c.RLock()
+		stillCurrent := c.wa == wa
+		c.RUnlock()
+
+		if !stillCurrent {
+			return
+		}
+
 		if errors.Is(err, whatsmeow.ErrNoPushName) {
 			c.logger.Debugf("deferring WhatsApp presence announcement until push name syncs: %v", err)
 

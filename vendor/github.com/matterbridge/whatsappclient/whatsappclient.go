@@ -63,11 +63,6 @@ type Client struct {
 	OnLinkPrompt func(qrCode string)
 	OnPairCode   func(pairCode string)
 
-	// EnablePresence announces PresenceAvailable on connect/reconnect, which
-	// WhatsApp requires to receive inbound ChatPresence (typing) events.
-	// Note that advertising PresenceAvailable makes the account appear online.
-	EnablePresence bool
-
 	//nolint:containedctx // Tied to the lifecycle of the persistent client session, matching matterclient.
 	Ctx          context.Context
 	loginCancel  context.CancelFunc
@@ -77,6 +72,7 @@ type Client struct {
 	teardownDone chan struct{}
 
 	connected       atomic.Bool
+	enablePresence  atomic.Bool
 	presencePending atomic.Bool
 
 	wa        *whatsmeow.Client
@@ -138,6 +134,12 @@ func (c *Client) SetLogAPICalls(level string) {
 	} else {
 		c.rootAPILogger.SetLevel(l)
 	}
+}
+
+// SetEnablePresence configures whether the client announces PresenceAvailable
+// on connect/reconnect (required by WhatsApp for inbound ChatPresence typing events).
+func (c *Client) SetEnablePresence(enable bool) {
+	c.enablePresence.Store(enable)
 }
 
 // Connected reports whether the client currently has an active WhatsApp WebSocket session.

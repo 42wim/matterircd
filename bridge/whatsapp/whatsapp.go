@@ -191,7 +191,7 @@ func New(
 		Password:   cred.Pass,
 		DeviceName: rc.WhatsApp.DeviceName,
 	})
-	wc.EnablePresence = rc.EnableTyping
+	wc.SetEnablePresence(rc.EnableTyping)
 	wc.OnConnect = func() {
 		if rc.WhatsApp.ForceSyncOnReconnect {
 			wc.SyncContacts(w.ctx)
@@ -220,13 +220,17 @@ func New(
 		applyBridgeLogLevel(ourlog, newRC)
 		applyClientLogLevels(wc, newRC)
 
-		if lastEnableTyping.Swap(newRC.EnableTyping) != newRC.EnableTyping && wc.Connected() {
-			go func(enable bool) {
-				err := wc.SendPresence(w.ctx, enable)
-				if err != nil {
-					logger.Debugf("SendPresence(%v) on config reload failed: %v", enable, err)
-				}
-			}(newRC.EnableTyping)
+		if lastEnableTyping.Swap(newRC.EnableTyping) != newRC.EnableTyping {
+			wc.SetEnablePresence(newRC.EnableTyping)
+
+			if wc.Connected() {
+				go func(enable bool) {
+					err := wc.SendPresence(w.ctx, enable)
+					if err != nil {
+						logger.Debugf("SendPresence(%v) on config reload failed: %v", enable, err)
+					}
+				}(newRC.EnableTyping)
+			}
 		}
 	}
 
