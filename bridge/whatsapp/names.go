@@ -213,9 +213,7 @@ func sanitizeIRCName(raw string) string {
 }
 
 func deduplicateName(base, uniqueID string, used map[string]string, maxLen int) string {
-	if len(base) > maxLen {
-		base = base[:maxLen]
-	}
+	base = truncateRunes(base, maxLen)
 
 	if existing, taken := used[strings.ToLower(base)]; !taken || existing == uniqueID {
 		return base
@@ -223,12 +221,26 @@ func deduplicateName(base, uniqueID string, used map[string]string, maxLen int) 
 
 	suffix := "-" + shortHash(uniqueID)
 	trim := max(maxLen-len(suffix), 1)
-
-	if len(base) > trim {
-		base = base[:trim]
-	}
+	base = truncateRunes(base, trim)
 
 	return base + suffix
+}
+
+func truncateRunes(s string, maxRunes int) string {
+	if maxRunes <= 0 {
+		return ""
+	}
+
+	count := 0
+	for i := range s {
+		if count == maxRunes {
+			return s[:i]
+		}
+
+		count++
+	}
+
+	return s
 }
 
 func shortHash(s string) string {

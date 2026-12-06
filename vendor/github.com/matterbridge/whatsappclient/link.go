@@ -65,7 +65,6 @@ func (c *Client) linkInternal(ctx context.Context, phoneNumber, deviceName strin
 	if err != nil {
 		return nil, "", err
 	}
-	defer rawDB.Close()
 
 	var (
 		linkLockMu sync.Mutex
@@ -79,6 +78,8 @@ func (c *Client) linkInternal(ctx context.Context, phoneNumber, deviceName strin
 		l := linkLock
 		linkLock = nil
 		linkLockMu.Unlock()
+
+		_ = rawDB.Close()
 
 		if l != nil {
 			l.Release()
@@ -169,15 +170,17 @@ func (c *Client) linkInternal(ctx context.Context, phoneNumber, deviceName strin
 
 				u := deviceToUser(device)
 
-				// Replace any prior device rows for the same account while holding the account lock.
+				saveErr := saveDevicePassword(ctx, rawDB, u.JID, password)
+				if saveErr != nil {
+					_ = container.DeleteDevice(context.WithoutCancel(ctx), device)
+
+					return nil, "", saveErr
+				}
+
+				// Replace any prior device rows for the same account only after the new password is saved.
 				pruneErr := pruneReplacedAccountDevices(ctx, container, u.JID, device.ID.String())
 				if pruneErr != nil {
 					return nil, "", pruneErr
-				}
-
-				saveErr := saveDevicePassword(ctx, rawDB, u.JID, password)
-				if saveErr != nil {
-					return nil, "", saveErr
 				}
 
 				return u, password, nil
