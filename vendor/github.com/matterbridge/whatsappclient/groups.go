@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/types"
@@ -35,18 +36,15 @@ func (c *Client) CreateGroup(ctx context.Context, title string, members []string
 		participants = append(participants, jid)
 	}
 
-	var gi *types.GroupInfo
-
-	err := c.retryAPICall(ctx, "CreateGroup", func() error {
-		var callErr error
-
-		gi, callErr = wa.CreateGroup(ctx, whatsmeow.ReqCreateGroup{
-			Name:         title,
-			Participants: participants,
-		})
-
-		return callErr
+	// Single attempt: whatsmeow CreateGroup has no idempotency key, so retrying
+	// an IQ timeout could create duplicate groups.
+	start := time.Now()
+	gi, err := wa.CreateGroup(ctx, whatsmeow.ReqCreateGroup{
+		Name:         title,
+		Participants: participants,
 	})
+	c.logAPICall("CreateGroup", 0, start, err)
+
 	if err != nil {
 		return nil, fmt.Errorf("whatsappclient: CreateGroup: %w", err)
 	}
@@ -81,10 +79,9 @@ func (c *Client) UpdateGroupDescription(ctx context.Context, groupID, descriptio
 		return fmt.Errorf("whatsappclient: SetGroupTopic: %w", err)
 	}
 
-	if g := c.Users.GetGroup(groupJID.String()); g != nil {
+	c.Users.UpdateGroupField(groupJID.String(), func(g *Group) {
 		g.Description = description
-		c.Users.SetGroup(g)
-	}
+	})
 
 	return nil
 }
@@ -111,10 +108,9 @@ func (c *Client) UpdateGroupTitle(ctx context.Context, groupID, title string) er
 		return fmt.Errorf("whatsappclient: SetGroupName: %w", err)
 	}
 
-	if g := c.Users.GetGroup(groupJID.String()); g != nil {
+	c.Users.UpdateGroupField(groupJID.String(), func(g *Group) {
 		g.Title = title
-		c.Users.SetGroup(g)
-	}
+	})
 
 	return nil
 }
@@ -148,13 +144,23 @@ func (c *Client) updateGroupMember(ctx context.Context, groupID, userJID string,
 		return err
 	}
 
+	var results []types.GroupParticipant
+
 	err = c.retryAPICall(ctx, op, func() error {
-		_, callErr := wa.UpdateGroupParticipants(ctx, groupJID, []types.JID{memberJID}, action)
+		var callErr error
+
+		results, callErr = wa.UpdateGroupParticipants(ctx, groupJID, []types.JID{memberJID}, action)
 
 		return callErr
 	})
 	if err != nil {
 		return fmt.Errorf("whatsappclient: %s: %w", op, err)
+	}
+
+	for _, p := range results {
+		if p.Error != 0 {
+			return fmt.Errorf("whatsappclient: %s rejected for %s (code %d)", op, p.JID.String(), p.Error)
+		}
 	}
 
 	_ = c.refreshGroupInfo(ctx, groupJID)
@@ -197,6 +203,9 @@ func (c *Client) RemoveGroup(groupID string) {
 // RefreshGroups re-fetches all joined groups and emits EventGroupUpdate for
 // each group (including previously cached groups that are no longer joined).
 func (c *Client) RefreshGroups(ctx context.Context) {
+	c.groupSyncMu.Lock()
+	defer c.groupSyncMu.Unlock()
+
 	c.RLock()
 	wa := c.wa
 	c.RUnlock()

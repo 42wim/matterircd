@@ -328,6 +328,7 @@ func (c *Client) handleIncomingRevoke(
 	}
 
 	c.msgCache.Remove(cacheKey)
+	c.authorCache.Remove(cacheKey)
 
 	post := &ChatMessage{
 		ID:              evt.Info.ID,
@@ -412,7 +413,7 @@ func (c *Client) refreshGroupInfo(ctx context.Context, groupJID types.JID) *Grou
 	}
 
 	gi, err := wa.GetGroupInfo(ctx, groupJID)
-	if err != nil || gi == nil {
+	if err != nil || gi == nil || gi.IsParent {
 		return nil
 	}
 
@@ -752,6 +753,9 @@ func (c *Client) handleJoinedGroupEvent(evt *events.JoinedGroup) {
 		return
 	}
 
+	c.groupSyncMu.Lock()
+	defer c.groupSyncMu.Unlock()
+
 	ctx := c.eventCtx()
 
 	g := c.groupInfoToModel(ctx, &evt.GroupInfo)
@@ -776,6 +780,9 @@ func (c *Client) handleGroupInfoEvent(evt *events.GroupInfo) {
 	if evt == nil || evt.JID.IsEmpty() {
 		return
 	}
+
+	c.groupSyncMu.Lock()
+	defer c.groupSyncMu.Unlock()
 
 	ctx := c.eventCtx()
 	groupID := evt.JID.ToNonAD().String()
@@ -804,12 +811,14 @@ func (c *Client) handleGroupInfoEvent(evt *events.GroupInfo) {
 	g := c.refreshGroupInfo(ctx, evt.JID)
 	if g == nil {
 		// If we were removed/left, GetGroupInfo may fail; synthesize a snapshot
-		// without our JID so consumers evict the group cleanly.
+		// without our JID and delete from cache so consumers evict the group cleanly.
 		if prev := c.Users.GetGroup(groupID); prev != nil {
 			g = prev
 			if me := c.Me(); me != nil && c.jidListContainsMe(ctx, evt.Leave, me) {
 				g.Members = slices.DeleteFunc(g.Members, func(m string) bool { return m == me.JID })
 				g.Admins = slices.DeleteFunc(g.Admins, func(m string) bool { return m == me.JID })
+
+				c.Users.DeleteGroup(groupID)
 			}
 		}
 	}

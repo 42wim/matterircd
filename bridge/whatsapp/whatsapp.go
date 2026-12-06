@@ -187,8 +187,6 @@ func New(
 	wc.OnConnect = func() {
 		if rc.WhatsApp.ForceSyncOnReconnect {
 			wc.SyncContacts(w.ctx)
-			wc.SyncGroups(w.ctx)
-			w.rebuildNames()
 		}
 
 		if onWsConnect != nil {
@@ -794,11 +792,23 @@ func (w *WhatsApp) Part(ctx context.Context, channelID string) error {
 		return err
 	}
 
+	if me := w.GetMe(); me != nil {
+		w.sendEvent(&bridge.Event{
+			Type: "channel_remove",
+			Data: &bridge.ChannelRemoveEvent{
+				Remover:   me,
+				Removed:   []*bridge.UserInfo{me},
+				ChannelID: channelID,
+			},
+		})
+	}
+
 	w.namesMu.Lock()
 	delete(w.groupSnapshots, channelID)
 	w.namesMu.Unlock()
 
-	w.rebuildNames()
+	renamed := w.rebuildNames()
+	w.emitRenamedChannels(renamed, channelID)
 
 	return nil
 }

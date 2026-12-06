@@ -82,6 +82,7 @@ type Client struct {
 	sentCache   *lru.Cache[string, struct{}]
 	msgCache    *lru.Cache[string, *ChatMessage]
 	authorCache *lru.Cache[string, string]
+	groupSyncMu sync.Mutex
 
 	logger        *logrus.Entry
 	rootLogger    *logrus.Logger

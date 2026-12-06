@@ -79,24 +79,21 @@ func (w *WhatsApp) handleGroupUpdate(msg *whatsappclient.Message) {
 		prev = &whatsappclient.Group{}
 	}
 
+	// Emit displaced-channel renames before a new group's JOIN so the IRC client
+	// receives the displaced channel's PART/rename before joining the new name.
+	displacedEmitted := false
+
+	if isNew && len(renamed) > 0 {
+		w.emitRenamedChannels(renamed, g.ID)
+
+		displacedEmitted = true
+	}
+
 	actor := w.GetUser(w.ctx, msg.UserID)
 	w.emitGroupMembershipDiff(g.ID, actor, prev.Members, g.Members)
 
-	// If the authenticated account is no longer a member, evict the group from
-	// local caches so GetChannels/IsChannelMember no longer report it.
-	if w.wc != nil {
-		if me := w.wc.Me(); me != nil && me.JID != "" && !slices.Contains(g.Members, me.JID) {
-			w.wc.RemoveGroup(g.ID)
-
-			w.namesMu.Lock()
-			delete(w.groupSnapshots, g.ID)
-			w.namesMu.Unlock()
-
-			evictRenamed := w.rebuildNames()
-			w.emitRenamedChannels(evictRenamed, g.ID)
-
-			return
-		}
+	if w.evictGroupIfRemoved(g, renamed) {
+		return
 	}
 
 	if prev.Description != g.Description {
@@ -125,7 +122,53 @@ func (w *WhatsApp) handleGroupUpdate(msg *whatsappclient.Message) {
 		skipID = g.ID
 	}
 
-	w.emitRenamedChannels(renamed, skipID)
+	if !displacedEmitted {
+		w.emitRenamedChannels(renamed, skipID)
+	}
+}
+
+func (w *WhatsApp) evictGroupIfRemoved(g *whatsappclient.Group, prevRenamed []string) bool {
+	if w.wc == nil {
+		return false
+	}
+
+	me := w.wc.Me()
+	if me == nil || me.JID == "" || slices.Contains(g.Members, me.JID) {
+		return false
+	}
+
+	w.wc.RemoveGroup(g.ID)
+
+	w.namesMu.Lock()
+	delete(w.groupSnapshots, g.ID)
+	w.namesMu.Unlock()
+
+	evictRenamed := w.rebuildNames()
+	allRenamed := mergeUniqueStrings(prevRenamed, evictRenamed)
+	w.emitRenamedChannels(allRenamed, g.ID)
+
+	return true
+}
+
+func mergeUniqueStrings(a, b []string) []string {
+	out := make([]string, 0, len(a)+len(b))
+	seen := make(map[string]struct{}, len(a)+len(b))
+
+	for _, s := range a {
+		if _, ok := seen[s]; !ok {
+			seen[s] = struct{}{}
+			out = append(out, s)
+		}
+	}
+
+	for _, s := range b {
+		if _, ok := seen[s]; !ok {
+			seen[s] = struct{}{}
+			out = append(out, s)
+		}
+	}
+
+	return out
 }
 
 func (w *WhatsApp) emitGroupMembershipDiff(groupID string, actor *bridge.UserInfo, oldMembers, newMembers []string) {

@@ -197,6 +197,20 @@ func (uc *UsersCache) DeleteGroup(groupID string) {
 	delete(uc.groups, groupID)
 }
 
+// UpdateGroupField mutates a cached group in-place under the cache lock.
+func (uc *UsersCache) UpdateGroupField(groupID string, fn func(*Group)) {
+	if groupID == "" || fn == nil {
+		return
+	}
+
+	uc.mu.Lock()
+	defer uc.mu.Unlock()
+
+	if g, ok := uc.groups[groupID]; ok && g != nil {
+		fn(g)
+	}
+}
+
 func cloneGroup(g *Group) *Group {
 	if g == nil {
 		return nil
@@ -387,6 +401,10 @@ func (c *Client) groupInfoToModel(ctx context.Context, gi *types.GroupInfo) *Gro
 	admins := make([]string, 0)
 
 	for _, p := range gi.Participants {
+		if p.Error != 0 {
+			continue
+		}
+
 		canon, lidStr := c.resolveCanonicalJID(ctx, p.JID, p.PhoneNumber)
 		if canon.IsEmpty() {
 			continue
