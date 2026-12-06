@@ -40,11 +40,12 @@ type WhatsApp struct {
 	msgLastSentCache *lru.Cache[string, string]
 	msgMetaCache     *lru.Cache[string, msgMeta]
 
-	namesMu   sync.RWMutex
-	chanByID  map[string]string
-	idByChan  map[string]string
-	nickByJID map[string]string
-	jidByNick map[string]string
+	namesMu        sync.RWMutex
+	chanByID       map[string]string
+	idByChan       map[string]string
+	nickByJID      map[string]string
+	jidByNick      map[string]string
+	groupSnapshots map[string]*whatsappclient.Group
 
 	cfg *config.Config
 
@@ -166,6 +167,7 @@ func New(
 		idByChan:       make(map[string]string),
 		nickByJID:      make(map[string]string),
 		jidByNick:      make(map[string]string),
+		groupSnapshots: make(map[string]*whatsappclient.Group),
 	}
 
 	w.msgLastSentCache, _ = lru.New[string, string](128)
@@ -185,8 +187,6 @@ func New(
 	wc.OnConnect = func() {
 		if rc.WhatsApp.ForceSyncOnReconnect {
 			wc.SyncContacts(w.ctx)
-			wc.SyncGroups(w.ctx)
-			w.rebuildNames()
 		}
 
 		if onWsConnect != nil {
@@ -223,6 +223,7 @@ func New(
 
 	w.wc = wc
 	w.connected.Store(true)
+	w.snapshotAllGroups()
 	w.rebuildNames()
 
 	go w.handleWhatsApp()
@@ -338,7 +339,9 @@ func (w *WhatsApp) UpdateChannels(ctx context.Context) error {
 
 	w.wc.SyncContacts(ctx)
 	w.wc.SyncGroups(ctx)
-	w.rebuildNames()
+
+	renamed := w.rebuildNames()
+	w.emitRenamedChannels(renamed, "")
 
 	return nil
 }
@@ -713,6 +716,24 @@ func (w *WhatsApp) GetChannelUsers(ctx context.Context, channelID string) ([]*br
 	return out, nil
 }
 
+// ChannelUserPrefix implements bridge.ChannelRolePrefixer, returning "@" for group admins.
+func (w *WhatsApp) ChannelUserPrefix(channelID, userID string) string {
+	if w.wc == nil {
+		return ""
+	}
+
+	g := w.wc.GetGroup(channelID)
+	if g == nil {
+		return ""
+	}
+
+	if slices.Contains(g.Admins, userID) {
+		return "@"
+	}
+
+	return ""
+}
+
 func (w *WhatsApp) IsChannelMember(channelID string) bool {
 	if w.wc == nil {
 		return false
@@ -759,12 +780,39 @@ func (w *WhatsApp) Join(ctx context.Context, channelName string) (string, string
 	return id, w.Topic(ctx, id), nil
 }
 
-func (w *WhatsApp) Part(_ context.Context, _ string) error {
+func (w *WhatsApp) Part(ctx context.Context, channelID string) error {
 	if w.cfg.WhatsApp().Bridge.PartFake {
 		return nil
 	}
 
-	return errors.New("whatsapp: leaving groups is not implemented yet")
+	if w.wc == nil {
+		return errors.New("whatsapp: not connected")
+	}
+
+	err := w.wc.LeaveGroup(ctx, channelID)
+	if err != nil {
+		return err
+	}
+
+	if me := w.GetMe(); me != nil {
+		w.sendEvent(&bridge.Event{
+			Type: "channel_remove",
+			Data: &bridge.ChannelRemoveEvent{
+				Remover:   me,
+				Removed:   []*bridge.UserInfo{me},
+				ChannelID: channelID,
+			},
+		})
+	}
+
+	w.namesMu.Lock()
+	delete(w.groupSnapshots, channelID)
+	w.namesMu.Unlock()
+
+	renamed := w.rebuildNames()
+	w.emitRenamedChannels(renamed, channelID)
+
+	return nil
 }
 
 func (w *WhatsApp) Topic(_ context.Context, channelID string) string {
@@ -779,24 +827,113 @@ func (w *WhatsApp) Topic(_ context.Context, channelID string) string {
 	return ""
 }
 
-func (w *WhatsApp) SetTopic(_ context.Context, _, _ string) error {
-	return errors.New("whatsapp: setting group topic is not implemented yet")
+func (w *WhatsApp) SetTopic(ctx context.Context, channelID, text string) error {
+	if w.wc == nil {
+		return errors.New("whatsapp: not connected")
+	}
+
+	return w.wc.UpdateGroupDescription(ctx, channelID, text)
 }
 
-func (w *WhatsApp) Invite(_ context.Context, _, _ string) error {
-	return errors.New("whatsapp: inviting users to groups is not implemented yet")
+func (w *WhatsApp) Invite(ctx context.Context, channelID, username string) error {
+	if w.wc == nil {
+		return errors.New("whatsapp: not connected")
+	}
+
+	jid := w.resolveUserJID(username)
+	if jid == "" {
+		return fmt.Errorf("whatsapp: unknown user %q", username)
+	}
+
+	return w.wc.InviteToGroup(ctx, channelID, jid)
 }
 
-func (w *WhatsApp) Kick(_ context.Context, _, _ string) error {
-	return errors.New("whatsapp: removing users from groups is not implemented yet")
+func (w *WhatsApp) Kick(ctx context.Context, channelID, username string) error {
+	if w.wc == nil {
+		return errors.New("whatsapp: not connected")
+	}
+
+	jid := w.resolveUserJID(username)
+	if jid == "" {
+		return fmt.Errorf("whatsapp: unknown user %q", username)
+	}
+
+	return w.wc.RemoveFromGroup(ctx, channelID, jid)
 }
 
 func (w *WhatsApp) Nick(_ context.Context, _ string) error {
 	return errors.New("whatsapp: changing profile nick is not implemented yet")
 }
 
-func (w *WhatsApp) CreateChannel(_ context.Context, _, _ string) (*bridge.ChannelInfo, error) {
-	return nil, errors.New("whatsapp: creating groups is not implemented yet")
+func (w *WhatsApp) CreateChannel(ctx context.Context, channelName, _ string) (*bridge.ChannelInfo, error) {
+	if w.wc == nil {
+		return nil, errors.New("whatsapp: not connected")
+	}
+
+	title := strings.TrimPrefix(strings.TrimSpace(channelName), "#")
+	if title == "" {
+		return nil, errors.New("whatsapp: empty group name")
+	}
+
+	g, err := w.wc.CreateGroup(ctx, title, nil)
+	if err != nil {
+		return nil, err
+	}
+
+	if g == nil {
+		return nil, errors.New("whatsapp: group creation returned empty group")
+	}
+
+	w.swapGroupSnapshot(g)
+
+	renamed := w.rebuildNames()
+	w.emitRenamedChannels(renamed, g.ID)
+
+	return &bridge.ChannelInfo{
+		ID:      g.ID,
+		Name:    w.channelNameByID(g.ID),
+		TeamID:  protocolName,
+		DM:      false,
+		Private: true,
+	}, nil
+}
+
+func (w *WhatsApp) swapGroupSnapshot(g *whatsappclient.Group) *whatsappclient.Group {
+	if g == nil || g.ID == "" {
+		return nil
+	}
+
+	cp := *g
+	cp.Members = slices.Clone(g.Members)
+	cp.Admins = slices.Clone(g.Admins)
+
+	w.namesMu.Lock()
+	prev := w.groupSnapshots[g.ID]
+	w.groupSnapshots[g.ID] = &cp
+	w.namesMu.Unlock()
+
+	return prev
+}
+
+func (w *WhatsApp) snapshotAllGroups() {
+	if w.wc == nil {
+		return
+	}
+
+	groups := w.wc.GetGroups()
+
+	w.namesMu.Lock()
+	for _, g := range groups {
+		if g == nil || g.ID == "" {
+			continue
+		}
+
+		cp := *g
+		cp.Members = slices.Clone(g.Members)
+		cp.Admins = slices.Clone(g.Admins)
+		w.groupSnapshots[g.ID] = &cp
+	}
+	w.namesMu.Unlock()
 }
 
 func (w *WhatsApp) AddReaction(ctx context.Context, msgID, emoji string) error {

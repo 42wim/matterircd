@@ -1,6 +1,8 @@
 package whatsapp
 
 import (
+	"slices"
+
 	"github.com/42wim/matterircd/bridge"
 	"github.com/matterbridge/whatsappclient"
 )
@@ -37,9 +39,12 @@ func (w *WhatsApp) dispatchClientMessage(msg *whatsappclient.Message) {
 	case whatsappclient.EventReactionRemoved:
 		w.handleReaction(msg, false)
 	case whatsappclient.EventContactUpdate:
-		w.rebuildNames()
+		w.rebuildNicks()
+	case whatsappclient.EventGroupUpdate:
+		w.handleGroupUpdate(msg)
 	case whatsappclient.EventConnected:
 		w.connected.Store(true)
+		go w.wc.RefreshGroups(w.ctx)
 	case whatsappclient.EventDisconnected:
 		logger.Debugf("WhatsApp disconnected: %v", msg.Err)
 	case whatsappclient.EventLoggedOut:
@@ -58,6 +63,253 @@ func (w *WhatsApp) sendEvent(ev *bridge.Event) {
 	case w.eventChan <- ev:
 	case <-w.done:
 	}
+}
+
+func (w *WhatsApp) handleGroupUpdate(msg *whatsappclient.Message) {
+	g := msg.Group
+	if g == nil || g.ID == "" {
+		return
+	}
+
+	prev := w.swapGroupSnapshot(g)
+	renamed := w.rebuildNames()
+
+	isNew := prev == nil
+	if isNew {
+		prev = &whatsappclient.Group{}
+	}
+
+	// Emit displaced-channel renames before a new or renamed group's JOIN/update
+	// so the IRC client parts/renames the displaced channel first.
+	displacedEmitted := false
+
+	if (isNew || prev.Title != g.Title) && len(renamed) > 0 {
+		w.emitRenamedChannels(renamed, g.ID)
+
+		displacedEmitted = true
+	}
+
+	actor := w.GetUser(w.ctx, msg.UserID)
+	w.emitGroupMembershipDiff(g.ID, actor, prev.Members, g.Members)
+
+	if w.evictGroupIfRemoved(g, renamed) {
+		return
+	}
+
+	if prev.Description != g.Description {
+		w.sendEvent(&bridge.Event{
+			Type: "channel_topic",
+			Data: &bridge.ChannelTopicEvent{
+				Text:      g.Description,
+				ChannelID: g.ID,
+				UserID:    msg.UserID,
+			},
+		})
+	}
+
+	skipID := ""
+
+	if !isNew && prev.Title != g.Title {
+		w.sendEvent(&bridge.Event{
+			Type: "channel_update",
+			Data: &bridge.ChannelUpdateEvent{
+				ChannelID:   g.ID,
+				Name:        w.channelNameByID(g.ID),
+				DisplayName: g.Title,
+			},
+		})
+		w.rehydrateRenamedChannel(g)
+
+		skipID = g.ID
+	}
+
+	if !displacedEmitted {
+		w.emitRenamedChannels(renamed, skipID)
+	}
+}
+
+func (w *WhatsApp) evictGroupIfRemoved(g *whatsappclient.Group, prevRenamed []string) bool {
+	if w.wc == nil {
+		return false
+	}
+
+	me := w.wc.Me()
+	if me == nil || me.JID == "" || slices.Contains(g.Members, me.JID) {
+		return false
+	}
+
+	w.namesMu.Lock()
+	delete(w.groupSnapshots, g.ID)
+	w.namesMu.Unlock()
+
+	evictRenamed := w.rebuildNames()
+	allRenamed := mergeUniqueStrings(prevRenamed, evictRenamed)
+	w.emitRenamedChannels(allRenamed, g.ID)
+
+	return true
+}
+
+func mergeUniqueStrings(a, b []string) []string {
+	out := make([]string, 0, len(a)+len(b))
+	seen := make(map[string]struct{}, len(a)+len(b))
+
+	for _, s := range a {
+		if _, ok := seen[s]; !ok {
+			seen[s] = struct{}{}
+			out = append(out, s)
+		}
+	}
+
+	for _, s := range b {
+		if _, ok := seen[s]; !ok {
+			seen[s] = struct{}{}
+			out = append(out, s)
+		}
+	}
+
+	return out
+}
+
+func (w *WhatsApp) emitGroupMembershipDiff(groupID string, actor *bridge.UserInfo, oldMembers, newMembers []string) {
+	added, removed := diffGroupMembers(oldMembers, newMembers)
+
+	if len(added) > 0 {
+		users := w.resolveUserInfos(added)
+		if len(users) > 0 {
+			w.sendEvent(&bridge.Event{
+				Type: "channel_add",
+				Data: &bridge.ChannelAddEvent{
+					Adder:     actor,
+					Added:     users,
+					ChannelID: groupID,
+				},
+			})
+		}
+	}
+
+	if len(removed) > 0 {
+		users := w.resolveUserInfos(removed)
+		if len(users) > 0 {
+			w.sendEvent(&bridge.Event{
+				Type: "channel_remove",
+				Data: &bridge.ChannelRemoveEvent{
+					Remover:   actor,
+					Removed:   users,
+					ChannelID: groupID,
+				},
+			})
+		}
+	}
+}
+
+func (w *WhatsApp) resolveUserInfos(jids []string) []*bridge.UserInfo {
+	users := make([]*bridge.UserInfo, 0, len(jids))
+	for _, jid := range jids {
+		if u := w.GetUser(w.ctx, jid); u != nil {
+			users = append(users, u)
+		}
+	}
+
+	return users
+}
+
+func (w *WhatsApp) emitRenamedChannels(renamed []string, skipID string) {
+	for _, id := range renamed {
+		if id == skipID {
+			continue
+		}
+
+		var grp *whatsappclient.Group
+		if w.wc != nil {
+			grp = w.wc.GetGroup(id)
+		}
+
+		displayName := ""
+		if grp != nil {
+			displayName = grp.Title
+		}
+
+		w.sendEvent(&bridge.Event{
+			Type: "channel_update",
+			Data: &bridge.ChannelUpdateEvent{
+				ChannelID:   id,
+				Name:        w.channelNameByID(id),
+				DisplayName: displayName,
+			},
+		})
+		w.rehydrateRenamedChannel(grp)
+	}
+}
+
+func (w *WhatsApp) rehydrateRenamedChannel(g *whatsappclient.Group) {
+	if g == nil || g.ID == "" {
+		return
+	}
+
+	ownJID := ""
+
+	if w.wc != nil {
+		if me := w.wc.Me(); me != nil {
+			ownJID = me.JID
+		}
+	}
+
+	otherMembers := make([]string, 0, len(g.Members))
+	for _, m := range g.Members {
+		if m != ownJID {
+			otherMembers = append(otherMembers, m)
+		}
+	}
+
+	if users := w.resolveUserInfos(otherMembers); len(users) > 0 {
+		w.sendEvent(&bridge.Event{
+			Type: "channel_add",
+			Data: &bridge.ChannelAddEvent{
+				Added:     users,
+				ChannelID: g.ID,
+			},
+		})
+	}
+
+	if g.Description != "" {
+		w.sendEvent(&bridge.Event{
+			Type: "channel_topic",
+			Data: &bridge.ChannelTopicEvent{
+				Text:      g.Description,
+				ChannelID: g.ID,
+			},
+		})
+	}
+}
+
+func diffGroupMembers(oldMembers, newMembers []string) ([]string, []string) {
+	oldSet := make(map[string]struct{}, len(oldMembers))
+	for _, m := range oldMembers {
+		oldSet[m] = struct{}{}
+	}
+
+	newSet := make(map[string]struct{}, len(newMembers))
+	for _, m := range newMembers {
+		newSet[m] = struct{}{}
+	}
+
+	var added []string
+
+	for _, m := range newMembers {
+		if _, ok := oldSet[m]; !ok {
+			added = append(added, m)
+		}
+	}
+
+	var removed []string
+
+	for _, m := range oldMembers {
+		if _, ok := newSet[m]; !ok {
+			removed = append(removed, m)
+		}
+	}
+
+	return added, removed
 }
 
 func (w *WhatsApp) handlePosted(msg *whatsappclient.Message) {

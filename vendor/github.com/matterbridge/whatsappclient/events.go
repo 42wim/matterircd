@@ -40,6 +40,10 @@ func (c *Client) handleWhatsAppEvent(rawEvt any) {
 		c.handlePushNameEvent(evt)
 	case *events.Contact:
 		c.handleContactEvent(evt)
+	case *events.JoinedGroup:
+		c.handleJoinedGroupEvent(evt)
+	case *events.GroupInfo:
+		c.handleGroupInfoEvent(evt)
 	case *events.HistorySync:
 		c.handleHistorySyncEvent(evt)
 	}
@@ -103,6 +107,7 @@ func (c *Client) handleMessageEvent(evt *events.Message) {
 
 	post := c.buildChatMessage(ctx, evt, chatJID, senderJID, isSelfNote, text, attachments, ci)
 	c.msgCache.Add(sentKey, post)
+	c.authorCache.Add(sentKey, post.SenderJID)
 
 	c.emit(&Message{
 		Type:    EventPosted,
@@ -323,6 +328,7 @@ func (c *Client) handleIncomingRevoke(
 	}
 
 	c.msgCache.Remove(cacheKey)
+	c.authorCache.Remove(cacheKey)
 
 	post := &ChatMessage{
 		ID:              evt.Info.ID,
@@ -345,16 +351,22 @@ func (c *Client) handleIncomingRevoke(
 }
 
 func (c *Client) matchesCachedAuthor(ctx context.Context, cacheKey string, senderJID types.JID) bool {
-	existing, ok := c.msgCache.Get(cacheKey)
-	if !ok || existing == nil || existing.SenderJID == "" {
+	cachedAuthor := ""
+	if existing, ok := c.msgCache.Get(cacheKey); ok && existing != nil && existing.SenderJID != "" {
+		cachedAuthor = existing.SenderJID
+	} else if author, ok := c.authorCache.Get(cacheKey); ok && author != "" {
+		cachedAuthor = author
+	}
+
+	if cachedAuthor == "" {
 		return false
 	}
 
-	if existing.SenderJID == senderJID.String() {
+	if cachedAuthor == senderJID.String() {
 		return true
 	}
 
-	parsed, err := types.ParseJID(existing.SenderJID)
+	parsed, err := types.ParseJID(cachedAuthor)
 	if err != nil {
 		return false
 	}
@@ -401,7 +413,7 @@ func (c *Client) refreshGroupInfo(ctx context.Context, groupJID types.JID) *Grou
 	}
 
 	gi, err := wa.GetGroupInfo(ctx, groupJID)
-	if err != nil || gi == nil {
+	if err != nil || gi == nil || gi.IsParent {
 		return nil
 	}
 
@@ -734,6 +746,187 @@ func (c *Client) handleContactEvent(evt *events.Contact) {
 			UserID: canon.String(),
 		})
 	}
+}
+
+func (c *Client) handleJoinedGroupEvent(evt *events.JoinedGroup) {
+	if evt == nil || evt.IsParent {
+		return
+	}
+
+	c.groupSyncMu.Lock()
+	defer c.groupSyncMu.Unlock()
+
+	ctx := c.eventCtx()
+
+	g := c.groupInfoToModel(ctx, &evt.GroupInfo)
+	if g == nil {
+		return
+	}
+
+	c.Users.SetGroup(g)
+
+	actorJID := c.resolveOptionalEventSender(ctx, evt.Sender, evt.SenderPN)
+
+	c.emit(&Message{
+		Type:    EventGroupUpdate,
+		Group:   cloneGroup(g),
+		ConvID:  g.ID,
+		UserID:  actorJID,
+		IsGroup: true,
+	})
+}
+
+func (c *Client) handleGroupInfoEvent(evt *events.GroupInfo) {
+	if evt == nil || evt.JID.IsEmpty() {
+		return
+	}
+
+	c.groupSyncMu.Lock()
+	defer c.groupSyncMu.Unlock()
+
+	ctx := c.eventCtx()
+	groupID := evt.JID.ToNonAD().String()
+	actorJID := c.resolveOptionalEventSender(ctx, evt.Sender, evt.SenderPN)
+
+	if evt.Delete != nil {
+		prev := c.Users.GetGroup(groupID)
+		c.Users.DeleteGroup(groupID)
+
+		title := ""
+		if prev != nil {
+			title = prev.Title
+		}
+
+		c.emit(&Message{
+			Type:    EventGroupUpdate,
+			Group:   &Group{ID: groupID, Title: title},
+			ConvID:  groupID,
+			UserID:  actorJID,
+			IsGroup: true,
+		})
+
+		return
+	}
+
+	g := c.refreshGroupInfo(ctx, evt.JID)
+	if g == nil {
+		// If GetGroupInfo fails (e.g. after self-removal or transient IQ timeout),
+		// apply the available event deltas to the cached snapshot.
+		if prev := c.Users.GetGroup(groupID); prev != nil {
+			g = c.applyGroupInfoDelta(ctx, prev, evt)
+			if me := c.Me(); me != nil && c.jidListContainsMe(ctx, evt.Leave, me) {
+				isMe := func(id string) bool {
+					return id == me.JID || (me.LID != "" && id == me.LID)
+				}
+				g.Members = slices.DeleteFunc(g.Members, isMe)
+				g.Admins = slices.DeleteFunc(g.Admins, isMe)
+
+				c.Users.DeleteGroup(groupID)
+			} else {
+				c.Users.SetGroup(g)
+			}
+		}
+	}
+
+	if g == nil {
+		return
+	}
+
+	c.emit(&Message{
+		Type:    EventGroupUpdate,
+		Group:   cloneGroup(g),
+		ConvID:  g.ID,
+		UserID:  actorJID,
+		IsGroup: true,
+	})
+}
+
+func (c *Client) applyGroupInfoDelta(ctx context.Context, g *Group, evt *events.GroupInfo) *Group {
+	if evt.Name != nil {
+		g.Title = evt.Name.Name
+	}
+
+	if evt.Topic != nil {
+		g.Description = evt.Topic.Topic
+	}
+
+	if evt.Locked != nil {
+		g.IsLocked = evt.Locked.IsLocked
+	}
+
+	if evt.Announce != nil {
+		g.IsAnnounce = evt.Announce.IsAnnounce
+	}
+
+	for _, jid := range evt.Join {
+		canon, _ := c.resolveCanonicalJID(ctx, jid, types.EmptyJID)
+		if !canon.IsEmpty() && !slices.Contains(g.Members, canon.String()) {
+			g.Members = append(g.Members, canon.String())
+		}
+	}
+
+	for _, jid := range evt.Leave {
+		canon, _ := c.resolveCanonicalJID(ctx, jid, types.EmptyJID)
+		if !canon.IsEmpty() {
+			s := canon.String()
+			g.Members = slices.DeleteFunc(g.Members, func(m string) bool { return m == s })
+			g.Admins = slices.DeleteFunc(g.Admins, func(a string) bool { return a == s })
+		}
+	}
+
+	for _, jid := range evt.Promote {
+		canon, _ := c.resolveCanonicalJID(ctx, jid, types.EmptyJID)
+		if !canon.IsEmpty() && !slices.Contains(g.Admins, canon.String()) {
+			g.Admins = append(g.Admins, canon.String())
+		}
+	}
+
+	for _, jid := range evt.Demote {
+		canon, _ := c.resolveCanonicalJID(ctx, jid, types.EmptyJID)
+		if !canon.IsEmpty() {
+			s := canon.String()
+			g.Admins = slices.DeleteFunc(g.Admins, func(a string) bool { return a == s })
+		}
+	}
+
+	return g
+}
+
+func (c *Client) resolveOptionalEventSender(ctx context.Context, sender, senderPN *types.JID) string {
+	var s, alt types.JID
+	if sender != nil {
+		s = *sender
+	}
+
+	if senderPN != nil {
+		alt = *senderPN
+	}
+
+	if s.IsEmpty() && alt.IsEmpty() {
+		return ""
+	}
+
+	canon, _ := c.resolveCanonicalJID(ctx, s, alt)
+	if canon.IsEmpty() {
+		return ""
+	}
+
+	return canon.String()
+}
+
+func (c *Client) jidListContainsMe(ctx context.Context, list []types.JID, me *User) bool {
+	if me == nil {
+		return false
+	}
+
+	for _, jid := range list {
+		canon, _ := c.resolveCanonicalJID(ctx, jid, types.EmptyJID)
+		if canon.String() == me.JID || (me.LID != "" && jid.ToNonAD().String() == me.LID) {
+			return true
+		}
+	}
+
+	return false
 }
 
 func (c *Client) handleHistorySyncEvent(evt *events.HistorySync) {
