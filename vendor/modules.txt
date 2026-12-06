@@ -149,13 +149,13 @@ github.com/matterbridge/msteamsclient
 # github.com/matterbridge/rocketchatclient v0.0.0-20261206053533-9a95ca0d9cd4
 ## explicit; go 1.26.2
 github.com/matterbridge/rocketchatclient
-# github.com/matterbridge/signalclient v0.0.0-20261206093036-398cdc5d7c7e
-## explicit; go 1.26
+# github.com/matterbridge/signalclient v0.0.0-20261206184804-b0098ced196b
+## explicit; go 1.26.0
 github.com/matterbridge/signalclient
 # github.com/matterbridge/slackclient v0.0.0-20261206050456-bc6d31a22bee
 ## explicit; go 1.26.2
 github.com/matterbridge/slackclient
-# github.com/matterbridge/whatsappclient v0.0.0-20261206113738-f43e9b397072
+# github.com/matterbridge/whatsappclient v0.0.0-20261206195456-d50fc106fdec
 ## explicit; go 1.26.0
 github.com/matterbridge/whatsappclient
 # github.com/mattermost/go-i18n v1.11.1-0.20211013152124-5c415071e404

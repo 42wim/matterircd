@@ -2,6 +2,7 @@ package whatsappclient
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"strings"
@@ -170,28 +171,11 @@ func (c *Client) linkInternal(ctx context.Context, phoneNumber, deviceName strin
 
 				u := deviceToUser(device)
 
-				prevHash, hadPrev, readErr := readDevicePasswordHash(ctx, rawDB, u.JID)
-				if readErr != nil {
+				finalizeErr := finalizeLinkedAccount(ctx, rawDB, container, u.JID, device.ID.String(), password)
+				if finalizeErr != nil {
 					delErr := container.DeleteDevice(context.WithoutCancel(ctx), device)
 
-					return nil, "", errors.Join(readErr, delErr)
-				}
-
-				saveErr := saveDevicePassword(ctx, rawDB, u.JID, password)
-				if saveErr != nil {
-					delErr := container.DeleteDevice(context.WithoutCancel(ctx), device)
-
-					return nil, "", errors.Join(saveErr, delErr)
-				}
-
-				// Replace any prior device rows for the same account; roll back password and new device on failure.
-				pruneErr := pruneReplacedAccountDevices(ctx, container, u.JID, device.ID.String())
-				if pruneErr != nil {
-					rollbackCtx := context.WithoutCancel(ctx)
-					restoreErr := restoreDevicePasswordHash(rollbackCtx, rawDB, u.JID, prevHash, hadPrev)
-					delErr := container.DeleteDevice(rollbackCtx, device)
-
-					return nil, "", errors.Join(pruneErr, restoreErr, delErr)
+					return nil, "", errors.Join(finalizeErr, delErr)
 				}
 
 				return u, password, nil
@@ -243,23 +227,65 @@ func (c *Client) handleQRCodeEvent(ctx context.Context, wa *whatsmeow.Client, ph
 	return nil
 }
 
-func pruneReplacedAccountDevices(ctx context.Context, container *sqlstore.Container, canonicalJID, keepFullJID string) error {
+// finalizeLinkedAccount atomically updates the account password and deletes any
+// prior AD-JID device rows for the same canonical account in a single SQLite
+// transaction so a failure leaves the previous device and password intact.
+func finalizeLinkedAccount(ctx context.Context, rawDB *sql.DB, container *sqlstore.Container, canonicalJID, keepFullJID, password string) error {
+	if strings.TrimSpace(password) == "" {
+		return ErrInvalidPassword
+	}
+
+	err := ensureAuthTable(ctx, rawDB)
+	if err != nil {
+		return err
+	}
+
+	hash, err := hashPassword(password)
+	if err != nil {
+		return err
+	}
+
 	devices, err := container.GetAllDevices(ctx)
 	if err != nil {
 		return fmt.Errorf("whatsappclient: list devices for replacement: %w", err)
 	}
 
-	for _, dev := range devices {
-		if dev == nil || dev.ID == nil {
-			continue
-		}
+	var replacedJIDs []string
 
-		if dev.ID.ToNonAD().String() == canonicalJID && dev.ID.String() != keepFullJID {
-			delErr := container.DeleteDevice(ctx, dev)
-			if delErr != nil {
-				return fmt.Errorf("whatsappclient: remove replaced device %s: %w", dev.ID.String(), delErr)
-			}
+	for _, dev := range devices {
+		if dev != nil && dev.ID != nil && dev.ID.ToNonAD().String() == canonicalJID && dev.ID.String() != keepFullJID {
+			replacedJIDs = append(replacedJIDs, dev.ID.String())
 		}
+	}
+
+	tx, err := rawDB.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("whatsappclient: begin link finalization tx: %w", err)
+	}
+
+	_, err = tx.ExecContext(ctx,
+		`INSERT INTO whatsappclient_auth (jid, password_hash) VALUES (?, ?)
+		 ON CONFLICT(jid) DO UPDATE SET password_hash = excluded.password_hash`,
+		canonicalJID, hash,
+	)
+	if err != nil {
+		_ = tx.Rollback()
+
+		return fmt.Errorf("whatsappclient: save device password: %w", err)
+	}
+
+	for _, oldJID := range replacedJIDs {
+		_, delErr := tx.ExecContext(ctx, `DELETE FROM whatsmeow_device WHERE jid = ?`, oldJID)
+		if delErr != nil {
+			_ = tx.Rollback()
+
+			return fmt.Errorf("whatsappclient: remove replaced device %s: %w", oldJID, delErr)
+		}
+	}
+
+	err = tx.Commit()
+	if err != nil {
+		return fmt.Errorf("whatsappclient: commit link finalization: %w", err)
 	}
 
 	return nil

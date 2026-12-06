@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 
 	"go.mau.fi/whatsmeow/proto/waE2E"
@@ -259,6 +260,13 @@ func (c *Client) handleIncomingEdit(
 		return
 	}
 
+	cacheKey := chatJID.String() + ":" + targetID
+	if !c.matchesCachedAuthor(ctx, cacheKey, senderJID) {
+		c.logger.Debugf("ignoring WhatsApp edit for %s from unverified/non-author %s", targetID, senderJID.String())
+
+		return
+	}
+
 	text, attachments, ci := extractMessageContent(protoMsg.GetEditedMessage())
 	if text == "" && len(attachments) == 0 {
 		return
@@ -308,7 +316,13 @@ func (c *Client) handleIncomingRevoke(
 	}
 
 	targetID := key.GetID()
-	c.msgCache.Remove(chatJID.String() + ":" + targetID)
+	cacheKey := chatJID.String() + ":" + targetID
+
+	if !c.isAuthorizedRevoke(ctx, chatJID, senderJID, key.GetFromMe(), evt.Info.IsGroup, cacheKey) {
+		return
+	}
+
+	c.msgCache.Remove(cacheKey)
 
 	post := &ChatMessage{
 		ID:              evt.Info.ID,
@@ -328,6 +342,75 @@ func (c *Client) handleIncomingRevoke(
 		UserID:  post.SenderJID,
 		IsGroup: post.IsGroup,
 	})
+}
+
+func (c *Client) matchesCachedAuthor(ctx context.Context, cacheKey string, senderJID types.JID) bool {
+	existing, ok := c.msgCache.Get(cacheKey)
+	if !ok || existing == nil || existing.SenderJID == "" {
+		return false
+	}
+
+	if existing.SenderJID == senderJID.String() {
+		return true
+	}
+
+	parsed, err := types.ParseJID(existing.SenderJID)
+	if err != nil {
+		return false
+	}
+
+	canon, _ := c.resolveCanonicalJID(ctx, parsed, types.EmptyJID)
+
+	return !canon.IsEmpty() && canon.String() == senderJID.String()
+}
+
+func (c *Client) isAuthorizedRevoke(ctx context.Context, chatJID, senderJID types.JID, keyFromMe, isGroup bool, cacheKey string) bool {
+	if keyFromMe {
+		if !c.matchesCachedAuthor(ctx, cacheKey, senderJID) {
+			c.logger.Debugf("ignoring WhatsApp own-message revoke for %s from unverified/non-author %s", cacheKey, senderJID.String())
+
+			return false
+		}
+
+		return true
+	}
+
+	if !isGroup {
+		return false
+	}
+
+	// Always verify against fresh group metadata and fail closed if lookup fails
+	// or the sender is not a current group administrator.
+	fresh := c.refreshGroupInfo(ctx, chatJID)
+	if fresh == nil || !slices.Contains(fresh.Admins, senderJID.String()) {
+		c.logger.Debugf("ignoring WhatsApp admin revoke for %s from unverified/non-admin %s", cacheKey, senderJID.String())
+
+		return false
+	}
+
+	return true
+}
+
+func (c *Client) refreshGroupInfo(ctx context.Context, groupJID types.JID) *Group {
+	c.RLock()
+	wa := c.wa
+	c.RUnlock()
+
+	if wa == nil {
+		return nil
+	}
+
+	gi, err := wa.GetGroupInfo(ctx, groupJID)
+	if err != nil || gi == nil {
+		return nil
+	}
+
+	fresh := c.groupInfoToModel(ctx, gi)
+	if fresh != nil {
+		c.Users.SetGroup(fresh)
+	}
+
+	return fresh
 }
 
 func (c *Client) resolveKeyAuthorJID(ctx context.Context, chatJID, senderJID types.JID, participant string, keyFromMe, evtFromMe, isGroup bool) string {
@@ -395,21 +478,27 @@ func rewriteMentionTokens(text string, remaps map[string]string) string {
 	var out strings.Builder
 
 	for i := 0; i < len(text); {
-		if text[i] == '@' && (i == 0 || !isASCIIWordByte(text[i-1])) {
+		if nextIdx, ok := matchCodeOrURLSpan(text, i); ok {
+			out.WriteString(text[i:nextIdx])
+
+			i = nextIdx
+
+			continue
+		}
+
+		if text[i] == '@' && canStartMentionByte(text, i) {
 			j := i + 1
 			for j < len(text) && isASCIIWordByte(text[j]) {
 				j++
 			}
 
-			if j > i+1 {
-				if repl, ok := remaps[text[i+1:j]]; ok {
-					out.WriteByte('@')
-					out.WriteString(repl)
+			if repl, end, ok := lookupRemapToken(text, i, j, remaps); ok {
+				out.WriteByte('@')
+				out.WriteString(repl)
 
-					i = j
+				i = end
 
-					continue
-				}
+				continue
 			}
 		}
 
@@ -418,6 +507,57 @@ func rewriteMentionTokens(text string, remaps map[string]string) string {
 	}
 
 	return out.String()
+}
+
+func canStartMentionByte(text string, i int) bool {
+	if i == 0 || !isASCIIWordByte(text[i-1]) {
+		return true
+	}
+
+	return text[i-1] == '_' && (i == 1 || !isASCIIWordByte(text[i-2]))
+}
+
+func lookupRemapToken(text string, atIdx, maxEnd int, remaps map[string]string) (string, int, bool) {
+	for end := maxEnd; end > atIdx+1; end-- {
+		if end < maxEnd && text[end] != '.' && text[end] != '_' {
+			break
+		}
+
+		if repl, ok := remaps[text[atIdx+1:end]]; ok {
+			return repl, end, true
+		}
+	}
+
+	return "", 0, false
+}
+
+func matchCodeOrURLSpan(text string, i int) (int, bool) {
+	if strings.HasPrefix(text[i:], "```") {
+		if end := strings.Index(text[i+3:], "```"); end >= 0 {
+			return i + 3 + end + 3, true
+		}
+
+		return len(text), true
+	}
+
+	if text[i] == '`' {
+		if end := strings.IndexByte(text[i+1:], '`'); end >= 0 {
+			return i + 1 + end + 1, true
+		}
+
+		return i + 1, true
+	}
+
+	if strings.HasPrefix(text[i:], "http://") || strings.HasPrefix(text[i:], "https://") {
+		j := i
+		for j < len(text) && text[j] != ' ' && text[j] != '\t' && text[j] != '\n' && text[j] != '\r' {
+			j++
+		}
+
+		return j, true
+	}
+
+	return i, false
 }
 
 func isASCIIWordByte(b byte) bool {
