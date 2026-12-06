@@ -26,6 +26,7 @@ const (
 	messageChanCap    = 100
 	sentCacheSize     = 256
 	msgCacheSize      = 2000
+	authorCacheSize   = 20000
 )
 
 // UsersCache holds cached WhatsApp contacts, groups, and canonical LID/phone aliases.
@@ -78,8 +79,9 @@ type Client struct {
 	rawDB     *sql.DB
 	lock      *sessionLock
 
-	sentCache *lru.Cache[string, struct{}]
-	msgCache  *lru.Cache[string, *ChatMessage]
+	sentCache   *lru.Cache[string, struct{}]
+	msgCache    *lru.Cache[string, *ChatMessage]
+	authorCache *lru.Cache[string, string]
 
 	logger        *logrus.Entry
 	rootLogger    *logrus.Logger
@@ -95,6 +97,7 @@ func New(cred Credentials) *Client {
 
 	sentCache, _ := lru.New[string, struct{}](sentCacheSize)
 	msgCache, _ := lru.New[string, *ChatMessage](msgCacheSize)
+	authorCache, _ := lru.New[string, string](authorCacheSize)
 
 	return &Client{
 		cred:          cred,
@@ -102,6 +105,7 @@ func New(cred Credentials) *Client {
 		MessageChan:   make(chan *Message, messageChanCap),
 		sentCache:     sentCache,
 		msgCache:      msgCache,
+		authorCache:   authorCache,
 		rootLogger:    rootLogger,
 		logger:        logger,
 		rootAPILogger: rootAPILogger,

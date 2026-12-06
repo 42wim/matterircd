@@ -1,6 +1,8 @@
 package whatsapp
 
 import (
+	"slices"
+
 	"github.com/42wim/matterircd/bridge"
 	"github.com/matterbridge/whatsappclient"
 )
@@ -38,8 +40,11 @@ func (w *WhatsApp) dispatchClientMessage(msg *whatsappclient.Message) {
 		w.handleReaction(msg, false)
 	case whatsappclient.EventContactUpdate:
 		w.rebuildNames()
+	case whatsappclient.EventGroupUpdate:
+		w.handleGroupUpdate(msg)
 	case whatsappclient.EventConnected:
 		w.connected.Store(true)
+		go w.wc.RefreshGroups(w.ctx)
 	case whatsappclient.EventDisconnected:
 		logger.Debugf("WhatsApp disconnected: %v", msg.Err)
 	case whatsappclient.EventLoggedOut:
@@ -58,6 +63,167 @@ func (w *WhatsApp) sendEvent(ev *bridge.Event) {
 	case w.eventChan <- ev:
 	case <-w.done:
 	}
+}
+
+func (w *WhatsApp) handleGroupUpdate(msg *whatsappclient.Message) {
+	g := msg.Group
+	if g == nil || g.ID == "" {
+		return
+	}
+
+	prev := w.swapGroupSnapshot(g)
+	renamed := w.rebuildNames()
+
+	isNew := prev == nil
+	if isNew {
+		prev = &whatsappclient.Group{}
+	}
+
+	actor := w.GetUser(w.ctx, msg.UserID)
+	w.emitGroupMembershipDiff(g.ID, actor, prev.Members, g.Members)
+
+	// If the authenticated account is no longer a member, evict the group from
+	// local caches so GetChannels/IsChannelMember no longer report it.
+	if w.wc != nil {
+		if me := w.wc.Me(); me != nil && me.JID != "" && !slices.Contains(g.Members, me.JID) {
+			w.wc.RemoveGroup(g.ID)
+
+			w.namesMu.Lock()
+			delete(w.groupSnapshots, g.ID)
+			w.namesMu.Unlock()
+
+			evictRenamed := w.rebuildNames()
+			w.emitRenamedChannels(evictRenamed, g.ID)
+
+			return
+		}
+	}
+
+	if prev.Description != g.Description {
+		w.sendEvent(&bridge.Event{
+			Type: "channel_topic",
+			Data: &bridge.ChannelTopicEvent{
+				Text:      g.Description,
+				ChannelID: g.ID,
+				UserID:    msg.UserID,
+			},
+		})
+	}
+
+	skipID := ""
+
+	if !isNew && prev.Title != g.Title {
+		w.sendEvent(&bridge.Event{
+			Type: "channel_update",
+			Data: &bridge.ChannelUpdateEvent{
+				ChannelID:   g.ID,
+				Name:        w.channelNameByID(g.ID),
+				DisplayName: g.Title,
+			},
+		})
+
+		skipID = g.ID
+	}
+
+	w.emitRenamedChannels(renamed, skipID)
+}
+
+func (w *WhatsApp) emitGroupMembershipDiff(groupID string, actor *bridge.UserInfo, oldMembers, newMembers []string) {
+	added, removed := diffGroupMembers(oldMembers, newMembers)
+
+	if len(added) > 0 {
+		users := w.resolveUserInfos(added)
+		if len(users) > 0 {
+			w.sendEvent(&bridge.Event{
+				Type: "channel_add",
+				Data: &bridge.ChannelAddEvent{
+					Adder:     actor,
+					Added:     users,
+					ChannelID: groupID,
+				},
+			})
+		}
+	}
+
+	if len(removed) > 0 {
+		users := w.resolveUserInfos(removed)
+		if len(users) > 0 {
+			w.sendEvent(&bridge.Event{
+				Type: "channel_remove",
+				Data: &bridge.ChannelRemoveEvent{
+					Remover:   actor,
+					Removed:   users,
+					ChannelID: groupID,
+				},
+			})
+		}
+	}
+}
+
+func (w *WhatsApp) resolveUserInfos(jids []string) []*bridge.UserInfo {
+	users := make([]*bridge.UserInfo, 0, len(jids))
+	for _, jid := range jids {
+		if u := w.GetUser(w.ctx, jid); u != nil {
+			users = append(users, u)
+		}
+	}
+
+	return users
+}
+
+func (w *WhatsApp) emitRenamedChannels(renamed []string, skipID string) {
+	for _, id := range renamed {
+		if id == skipID {
+			continue
+		}
+
+		displayName := ""
+
+		if w.wc != nil {
+			if grp := w.wc.GetGroup(id); grp != nil {
+				displayName = grp.Title
+			}
+		}
+
+		w.sendEvent(&bridge.Event{
+			Type: "channel_update",
+			Data: &bridge.ChannelUpdateEvent{
+				ChannelID:   id,
+				Name:        w.channelNameByID(id),
+				DisplayName: displayName,
+			},
+		})
+	}
+}
+
+func diffGroupMembers(oldMembers, newMembers []string) ([]string, []string) {
+	oldSet := make(map[string]struct{}, len(oldMembers))
+	for _, m := range oldMembers {
+		oldSet[m] = struct{}{}
+	}
+
+	newSet := make(map[string]struct{}, len(newMembers))
+	for _, m := range newMembers {
+		newSet[m] = struct{}{}
+	}
+
+	var added []string
+
+	for _, m := range newMembers {
+		if _, ok := oldSet[m]; !ok {
+			added = append(added, m)
+		}
+	}
+
+	var removed []string
+
+	for _, m := range oldMembers {
+		if _, ok := newSet[m]; !ok {
+			removed = append(removed, m)
+		}
+	}
+
+	return added, removed
 }
 
 func (w *WhatsApp) handlePosted(msg *whatsappclient.Message) {

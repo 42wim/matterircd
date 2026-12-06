@@ -32,6 +32,7 @@ func (c *Client) SendGroupMessageWithOptions(ctx context.Context, groupJID, text
 	return c.sendTextMessage(ctx, groupJID, text, true, opts)
 }
 
+//nolint:funlen
 func (c *Client) sendTextMessage(ctx context.Context, targetID, text string, isGroup bool, opts SendOptions) (*ChatMessage, error) {
 	c.RLock()
 	wa := c.wa
@@ -90,7 +91,12 @@ func (c *Client) sendTextMessage(ctx context.Context, targetID, text string, isG
 		Quote:      opts.Quote,
 	}
 
-	c.msgCache.Add(targetJID.String()+":"+resp.ID, post)
+	cacheKey := targetJID.String() + ":" + resp.ID
+	c.msgCache.Add(cacheKey, post)
+
+	if senderJID != "" {
+		c.authorCache.Add(cacheKey, senderJID)
+	}
 
 	return post, nil
 }

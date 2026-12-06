@@ -16,9 +16,9 @@ const (
 	maxIRCNickLen        = 48
 )
 
-func (w *WhatsApp) rebuildNames() {
+func (w *WhatsApp) rebuildNames() []string {
 	if w.wc == nil {
-		return
+		return nil
 	}
 
 	users := w.wc.GetUsers()
@@ -28,7 +28,8 @@ func (w *WhatsApp) rebuildNames() {
 	defer w.namesMu.Unlock()
 
 	w.rebuildNicksLocked(users)
-	w.rebuildChannelNamesLocked(groups)
+
+	return w.rebuildChannelNamesLocked(groups)
 }
 
 func (w *WhatsApp) rebuildNicksLocked(users []*whatsappclient.User) {
@@ -55,13 +56,16 @@ func (w *WhatsApp) rebuildNicksLocked(users []*whatsappclient.User) {
 	w.jidByNick = jidByNick
 }
 
-func (w *WhatsApp) rebuildChannelNamesLocked(groups []*whatsappclient.Group) {
+func (w *WhatsApp) rebuildChannelNamesLocked(groups []*whatsappclient.Group) []string {
 	slices.SortFunc(groups, func(a, b *whatsappclient.Group) int {
 		return strings.Compare(a.ID, b.ID)
 	})
 
+	prevByID := w.chanByID
 	chanByID := make(map[string]string, len(groups))
 	idByChan := make(map[string]string, len(groups))
+
+	var renamed []string
 
 	for _, g := range groups {
 		if g == nil || g.ID == "" {
@@ -76,10 +80,16 @@ func (w *WhatsApp) rebuildChannelNamesLocked(groups []*whatsappclient.Group) {
 		name := deduplicateName(base, g.ID, idByChan, maxIRCChannelNameLen)
 		chanByID[g.ID] = name
 		idByChan[strings.ToLower(name)] = g.ID
+
+		if prev, hadPrev := prevByID[g.ID]; hadPrev && prev != name {
+			renamed = append(renamed, g.ID)
+		}
 	}
 
 	w.chanByID = chanByID
 	w.idByChan = idByChan
+
+	return renamed
 }
 
 func (w *WhatsApp) nickByUserJID(jid string) string {
