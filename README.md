@@ -15,6 +15,7 @@
         - [Google Chat user commands](#google-chat-user-commands)
         - [Rocket.Chat user commands](#rocketchat-user-commands)
         - [Signal user commands](#signal-user-commands)
+        - [WhatsApp user commands](#whatsapp-user-commands)
         - [Mastodon user commands](#mastodon-user-commands)
     - [Docker](#docker)
     - [FreeBSD](#freebsd)
@@ -29,13 +30,13 @@
 
 [![Join the IRC chat at https://web.libera.chat/gamja/?channels=#matterircd](https://img.shields.io/badge/IRC-matterircd-green.svg)](https://web.libera.chat/gamja/?channels=#matterircd)
 
-Minimal IRC server which integrates with [mattermost](https://www.mattermost.org), [slack](https://www.slack.com), [matrix](https://matrix.org), [Microsoft Teams](https://teams.cloud.microsoft/), [Google Chat](https://chat.google.com/), [Rocket.Chat](https://rocket.chat/), and Mastodon.  
+Minimal IRC server which integrates with [mattermost](https://www.mattermost.org), [slack](https://www.slack.com), [matrix](https://matrix.org), [Microsoft Teams](https://teams.cloud.microsoft/), [Google Chat](https://chat.google.com/), [Rocket.Chat](https://rocket.chat/), [Signal](https://signal.org/), [WhatsApp](https://www.whatsapp.com/), and Mastodon.  
 Tested on FreeBSD / Linux / Windows
 
 ## Compatibility
 
 - Matterircd works with mattermost 10.x, 11.x, slack, matrix, and mastodon
-- Microsoft Teams (EXPERIMENTAL), Google Chat (EXPERIMENTAL), Rocket.Chat (EXPERIMENTAL), and opt-in Signal (EXPERIMENTAL) support is also available
+- Microsoft Teams (EXPERIMENTAL), Google Chat (EXPERIMENTAL), Rocket.Chat (EXPERIMENTAL), WhatsApp (EXPERIMENTAL), and opt-in Signal (EXPERIMENTAL) support is also available
 
 Master branch of matterircd should always work against latest STABLE mattermost release.
 
@@ -365,6 +366,40 @@ Once linked, subsequent reconnects only require `/msg signal login <password> [a
 Supported features include 1:1 DMs, Note-to-Self, Groups v2 (create, topic/description, invite, kick, leave, admin `@` prefix, dynamic membership/topic updates), native quoted replies, edits, remote deletes, reactions, bidirectional UTF-16 mentions and text formatting, typing indicators, metadata-only attachments, and in-memory `SCROLLBACK`/`REPLAY`/`SEARCH`/`DETAILS`/`SUMMARIZE` with disappearing-message TTL eviction.
 
 Settings are in the `[signal]` section in [matterircd.toml.example](https://github.com/42wim/matterircd/blob/master/matterircd.toml.example).
+
+### WhatsApp user commands
+
+(EXPERIMENTAL)
+
+WhatsApp support is built into default pure-Go builds (no extra build tags required).
+
+#### 1. Link your WhatsApp mobile device (one-time)
+
+Link via QR code:
+
+```
+/msg whatsapp link [device_name]
+```
+
+Or link via an 8-character pairing code (no QR scanner required):
+
+```
+/msg whatsapp link phone <+E164> [device_name]
+```
+
+For QR linking, `matterircd` sends a server `NOTICE` containing the pairing string; render it as a QR code in a terminal (e.g. `qrencode -t ansiutf8 '<qr_string>'`) and scan it from your phone via **WhatsApp → Settings → Linked Devices → Link a Device**. For phone-number linking, enter the returned 8-character code in **WhatsApp → Settings → Linked Devices → Link a Device → Link with phone number instead**. Once linked, `matterircd` generates and returns a per-account login password (stored as a salted PBKDF2-SHA256 hash inside `StateSaveFile`) that is required for future logins to that account. Multiple users can link and stay logged in simultaneously against the same `StateSaveFile` (each passing their own `<password>` and `<account>`).
+
+#### 2. Login
+
+```
+/msg whatsapp login <password> [account]
+```
+
+Once linked, subsequent reconnects only require `/msg whatsapp login <password> [account]` (or `PASS whatsapp <password> [account]` for auto-login; `[account]` is optional when only one device is linked). Setting `PartFake = true` under `[whatsapp]` is recommended so `/part` closes a channel locally without leaving the WhatsApp group.
+
+Supported features include 1:1 DMs, Message Yourself, groups (create, topic/description, invite, kick, leave, admin `@` prefix, dynamic membership/topic updates), native quoted replies, edits, remote deletes, reactions, bidirectional mentions and text formatting, bidirectional typing indicators, metadata-only attachments, and in-memory `SCROLLBACK`/`REPLAY`/`SEARCH`/`DETAILS`/`SUMMARIZE` with disappearing-message TTL eviction.
+
+Settings are in the `[whatsapp]` section in [matterircd.toml.example](https://github.com/42wim/matterircd/blob/master/matterircd.toml.example).
 
 ### Mastodon user commands
 
