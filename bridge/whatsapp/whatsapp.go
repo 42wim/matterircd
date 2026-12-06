@@ -191,6 +191,7 @@ func New(
 		Password:   cred.Pass,
 		DeviceName: rc.WhatsApp.DeviceName,
 	})
+	wc.EnablePresence = rc.EnableTyping
 	wc.OnConnect = func() {
 		if rc.WhatsApp.ForceSyncOnReconnect {
 			wc.SyncContacts(w.ctx)

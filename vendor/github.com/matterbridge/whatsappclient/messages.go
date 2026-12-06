@@ -245,6 +245,33 @@ func (c *Client) SendReaction(ctx context.Context, convID string, isGroup bool, 
 	return nil
 }
 
+// SendPresence announces available or unavailable presence to WhatsApp.
+// WhatsApp requires PresenceAvailable to deliver inbound ChatPresence (typing) updates.
+func (c *Client) SendPresence(ctx context.Context, available bool) error {
+	c.RLock()
+	wa := c.wa
+	c.RUnlock()
+
+	if wa == nil {
+		return errors.New("whatsappclient: not logged in")
+	}
+
+	state := types.PresenceUnavailable
+	if available {
+		state = types.PresenceAvailable
+	}
+
+	start := time.Now()
+	err := wa.SendPresence(ctx, state)
+	c.logAPICall("SendPresence", 0, start, err)
+
+	if err != nil {
+		return fmt.Errorf("whatsappclient: SendPresence: %w", err)
+	}
+
+	return nil
+}
+
 // SendTyping sends a typing (composing/paused) chat presence update to convID.
 func (c *Client) SendTyping(ctx context.Context, convID string, isGroup, composing bool) error {
 	c.RLock()

@@ -40,6 +40,16 @@ func (c *Client) handleConnectionEvent(rawEvt any) bool {
 	case *events.Connected:
 		c.connected.Store(true)
 		c.signalConnectReady(nil)
+
+		if c.EnablePresence {
+			go func() {
+				err := c.SendPresence(c.eventCtx(), true)
+				if err != nil {
+					c.logger.Warnf("failed to announce WhatsApp presence: %v", err)
+				}
+			}()
+		}
+
 		c.emit(&Message{Type: EventConnected})
 
 		if cb := c.OnConnect; cb != nil {
@@ -967,7 +977,7 @@ func (c *Client) handleChatPresenceEvent(evt *events.ChatPresence) {
 
 	ctx := c.eventCtx()
 
-	chatJID := c.resolveChatJID(ctx, evt.Chat, evt.RecipientAlt, evt.IsGroup)
+	chatJID := c.resolveChatJID(ctx, evt.Chat, evt.SenderAlt, evt.IsGroup)
 	if chatJID.IsEmpty() {
 		return
 	}

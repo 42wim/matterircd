@@ -63,6 +63,11 @@ type Client struct {
 	OnLinkPrompt func(qrCode string)
 	OnPairCode   func(pairCode string)
 
+	// EnablePresence announces PresenceAvailable on connect/reconnect, which
+	// WhatsApp requires to receive inbound ChatPresence (typing) events.
+	// Note that advertising PresenceAvailable makes the account appear online.
+	EnablePresence bool
+
 	//nolint:containedctx // Tied to the lifecycle of the persistent client session, matching matterclient.
 	Ctx          context.Context
 	loginCancel  context.CancelFunc
