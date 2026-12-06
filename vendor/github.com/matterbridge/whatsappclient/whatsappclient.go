@@ -71,7 +71,9 @@ type Client struct {
 	connectReady chan error
 	teardownDone chan struct{}
 
-	connected atomic.Bool
+	connected       atomic.Bool
+	enablePresence  atomic.Bool
+	presencePending atomic.Bool
 
 	wa        *whatsmeow.Client
 	handlerID uint32
@@ -132,6 +134,12 @@ func (c *Client) SetLogAPICalls(level string) {
 	} else {
 		c.rootAPILogger.SetLevel(l)
 	}
+}
+
+// SetEnablePresence configures whether the client announces PresenceAvailable
+// on connect/reconnect (required by WhatsApp for inbound ChatPresence typing events).
+func (c *Client) SetEnablePresence(enable bool) {
+	c.enablePresence.Store(enable)
 }
 
 // Connected reports whether the client currently has an active WhatsApp WebSocket session.

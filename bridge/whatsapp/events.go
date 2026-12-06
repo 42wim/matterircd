@@ -2,9 +2,17 @@ package whatsapp
 
 import (
 	"slices"
+	"time"
 
 	"github.com/42wim/matterircd/bridge"
 	"github.com/matterbridge/whatsappclient"
+)
+
+const (
+	eventPostEdited     = "post_edited"
+	eventPostDeleted    = "post_deleted"
+	eventChannelMessage = "channel_message"
+	eventDirectMessage  = "direct_message"
 )
 
 func (w *WhatsApp) handleWhatsApp() {
@@ -38,6 +46,8 @@ func (w *WhatsApp) dispatchClientMessage(msg *whatsappclient.Message) {
 		w.handleReaction(msg, true)
 	case whatsappclient.EventReactionRemoved:
 		w.handleReaction(msg, false)
+	case whatsappclient.EventTyping:
+		w.handleTyping(msg)
 	case whatsappclient.EventContactUpdate:
 		w.rebuildNicks()
 	case whatsappclient.EventGroupUpdate:
@@ -63,6 +73,35 @@ func (w *WhatsApp) sendEvent(ev *bridge.Event) {
 	case w.eventChan <- ev:
 	case <-w.done:
 	}
+}
+
+func (w *WhatsApp) handleTyping(msg *whatsappclient.Message) {
+	if !w.cfg.Current().EnableTyping || msg.ConvID == "" || msg.UserID == "" {
+		return
+	}
+
+	sender := w.GetUser(w.ctx, msg.UserID)
+	if sender == nil || sender.Me {
+		return
+	}
+
+	channelType := "D"
+	receiver := w.GetMe()
+
+	if msg.IsGroup {
+		channelType = "G"
+		receiver = nil
+	}
+
+	w.sendEvent(&bridge.Event{
+		Type: "typing",
+		Data: &bridge.TypingEvent{
+			ChannelID:   msg.ConvID,
+			Sender:      sender,
+			Receiver:    receiver,
+			ChannelType: channelType,
+		},
+	})
 }
 
 func (w *WhatsApp) handleGroupUpdate(msg *whatsappclient.Message) {
@@ -317,7 +356,7 @@ func (w *WhatsApp) handlePosted(msg *whatsappclient.Message) {
 		return
 	}
 
-	w.emitChatPost(msg.Post, "posted")
+	w.emitChatPost(msg.Post, "posted", false)
 }
 
 func (w *WhatsApp) handlePostEdited(msg *whatsappclient.Message) {
@@ -326,13 +365,8 @@ func (w *WhatsApp) handlePostEdited(msg *whatsappclient.Message) {
 		return
 	}
 
-	if w.cfg.WhatsApp().DisableShowOwnModified && w.wc != nil {
-		if me := w.wc.Me(); me != nil && post.SenderJID == me.JID {
-			return
-		}
-	}
-
-	w.emitChatPost(post, "post_edited")
+	suppressLive := w.isOwnModifiedSuppressed(post.SenderJID)
+	w.emitChatPost(post, eventPostEdited, suppressLive)
 }
 
 func (w *WhatsApp) handlePostDeleted(msg *whatsappclient.Message) {
@@ -341,14 +375,19 @@ func (w *WhatsApp) handlePostDeleted(msg *whatsappclient.Message) {
 		return
 	}
 
-	if w.cfg.WhatsApp().DisableShowOwnModified && w.wc != nil {
-		if me := w.wc.Me(); me != nil && post.SenderJID == me.JID {
-			return
-		}
+	suppressLive := w.isOwnModifiedSuppressed(post.SenderJID)
+	post.Text = "(message deleted)"
+	w.emitChatPost(post, eventPostDeleted, suppressLive)
+}
+
+func (w *WhatsApp) isOwnModifiedSuppressed(senderJID string) bool {
+	if !w.cfg.WhatsApp().DisableShowOwnModified || w.wc == nil {
+		return false
 	}
 
-	post.Text = "(message deleted)"
-	w.emitChatPost(post, "post_deleted")
+	me := w.wc.Me()
+
+	return me != nil && senderJID == me.JID
 }
 
 func (w *WhatsApp) handleReaction(msg *whatsappclient.Message, added bool) {
@@ -420,7 +459,7 @@ func (w *WhatsApp) emitReactionEvent(convID string, isGroup, isSelfNote bool, se
 	w.sendEvent(&bridge.Event{Type: "reaction_remove", Data: &rm})
 }
 
-func (w *WhatsApp) emitChatPost(post *whatsappclient.ChatMessage, eventType string) {
+func (w *WhatsApp) emitChatPost(post *whatsappclient.ChatMessage, eventType string, suppressLive bool) {
 	sender := w.GetUser(w.ctx, post.SenderJID)
 	if sender == nil {
 		return
@@ -432,7 +471,7 @@ func (w *WhatsApp) emitChatPost(post *whatsappclient.ChatMessage, eventType stri
 	}
 
 	waID := post.ID
-	if (eventType == "post_edited" || eventType == "post_deleted") && post.TargetID != "" {
+	if (eventType == eventPostEdited || eventType == eventPostDeleted) && post.TargetID != "" {
 		waID = post.TargetID
 	}
 
@@ -442,7 +481,7 @@ func (w *WhatsApp) emitChatPost(post *whatsappclient.ChatMessage, eventType stri
 	}
 
 	authorJID := post.SenderJID
-	if eventType == "post_deleted" && post.TargetAuthorJID != "" {
+	if eventType == eventPostDeleted && post.TargetAuthorJID != "" {
 		authorJID = post.TargetAuthorJID
 	}
 
@@ -466,7 +505,7 @@ func (w *WhatsApp) emitChatPost(post *whatsappclient.ChatMessage, eventType stri
 		}
 	}
 
-	w.dispatchChatEvent(post, sender, text, msgID, parentID, eventType)
+	w.dispatchChatEvent(post, sender, text, msgID, parentID, eventType, suppressLive)
 }
 
 func (w *WhatsApp) composePostText(post *whatsappclient.ChatMessage) string {
@@ -483,12 +522,28 @@ func (w *WhatsApp) composePostText(post *whatsappclient.ChatMessage) string {
 	return text + " " + attText
 }
 
-func (w *WhatsApp) dispatchChatEvent(post *whatsappclient.ChatMessage, sender *bridge.UserInfo, text, msgID, parentID, eventType string) {
+func computeMessageExpiry(createAt int64, expiresInSeconds uint32) time.Time {
+	if expiresInSeconds == 0 {
+		return time.Time{}
+	}
+
+	baseTime := time.Now()
+	if createAt > 0 {
+		baseTime = time.UnixMilli(createAt)
+	}
+
+	return baseTime.Add(time.Duration(expiresInSeconds) * time.Second)
+}
+
+func (w *WhatsApp) dispatchChatEvent(post *whatsappclient.ChatMessage, sender *bridge.UserInfo, text, msgID, parentID, eventType string, suppressLive bool) {
 	createAt := post.Timestamp
+	expiresAt := computeMessageExpiry(createAt, post.ExpiresInSeconds)
+
+	var ev *bridge.Event
 
 	if post.IsGroup {
-		w.sendEvent(&bridge.Event{
-			Type: "channel_message",
+		ev = &bridge.Event{
+			Type: eventChannelMessage,
 			Data: &bridge.ChannelMessageEvent{
 				Text:        text,
 				ChannelID:   post.ConvID,
@@ -499,27 +554,49 @@ func (w *WhatsApp) dispatchChatEvent(post *whatsappclient.ChatMessage, sender *b
 				Event:       eventType,
 				CreateAt:    createAt,
 			},
-		})
+		}
+	} else {
+		receiver := w.GetMe()
+		if sender.Me && !post.IsSelfNote {
+			receiver = w.GetUser(w.ctx, post.ConvID)
+		}
+
+		ev = &bridge.Event{
+			Type: eventDirectMessage,
+			Data: &bridge.DirectMessageEvent{
+				Text:      text,
+				ChannelID: post.ConvID,
+				Sender:    sender,
+				Receiver:  receiver,
+				MessageID: msgID,
+				ParentID:  parentID,
+				Event:     eventType,
+				CreateAt:  createAt,
+			},
+		}
+	}
+
+	w.recordHistory(post.ConvID, eventType, historyEntry{
+		event:     cloneBridgeEvent(ev),
+		msgID:     msgID,
+		parentID:  parentID,
+		text:      text,
+		authorJID: post.SenderJID,
+		createAt:  createAt,
+		expiresAt: expiresAt,
+	})
+
+	if !suppressLive {
+		w.sendEvent(ev)
+	}
+}
+
+func (w *WhatsApp) recordHistory(convID, eventType string, entry historyEntry) {
+	if eventType == eventPostEdited || eventType == eventPostDeleted {
+		w.history.update(convID, entry)
 
 		return
 	}
 
-	receiver := w.GetMe()
-	if sender.Me && !post.IsSelfNote {
-		receiver = w.GetUser(w.ctx, post.ConvID)
-	}
-
-	w.sendEvent(&bridge.Event{
-		Type: "direct_message",
-		Data: &bridge.DirectMessageEvent{
-			Text:      text,
-			ChannelID: post.ConvID,
-			Sender:    sender,
-			Receiver:  receiver,
-			MessageID: msgID,
-			ParentID:  parentID,
-			Event:     eventType,
-			CreateAt:  createAt,
-		},
-	})
+	w.history.add(convID, entry)
 }

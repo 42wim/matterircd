@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/42wim/matterircd/bridge"
 	"github.com/42wim/matterircd/config"
@@ -39,6 +40,10 @@ type WhatsApp struct {
 
 	msgLastSentCache *lru.Cache[string, string]
 	msgMetaCache     *lru.Cache[string, msgMeta]
+	history          *historyStore
+
+	typingMu   sync.Mutex
+	lastTyping map[string]time.Time
 
 	namesMu        sync.RWMutex
 	chanByID       map[string]string
@@ -168,6 +173,8 @@ func New(
 		nickByJID:      make(map[string]string),
 		jidByNick:      make(map[string]string),
 		groupSnapshots: make(map[string]*whatsappclient.Group),
+		history:        newHistoryStore(rc.WhatsApp.HistoryMaxPerChannel),
+		lastTyping:     make(map[string]time.Time),
 	}
 
 	w.msgLastSentCache, _ = lru.New[string, string](128)
@@ -184,6 +191,7 @@ func New(
 		Password:   cred.Pass,
 		DeviceName: rc.WhatsApp.DeviceName,
 	})
+	wc.SetEnablePresence(rc.EnableTyping)
 	wc.OnConnect = func() {
 		if rc.WhatsApp.ForceSyncOnReconnect {
 			wc.SyncContacts(w.ctx)
@@ -205,9 +213,25 @@ func New(
 		}
 	}
 
-	setBridgeLogLevels := func(rc *config.RuntimeConfig) {
-		applyBridgeLogLevel(ourlog, rc)
-		applyClientLogLevels(wc, rc)
+	var lastEnableTyping atomic.Bool
+	lastEnableTyping.Store(rc.EnableTyping)
+
+	setBridgeLogLevels := func(newRC *config.RuntimeConfig) {
+		applyBridgeLogLevel(ourlog, newRC)
+		applyClientLogLevels(wc, newRC)
+
+		if lastEnableTyping.Swap(newRC.EnableTyping) != newRC.EnableTyping {
+			wc.SetEnablePresence(newRC.EnableTyping)
+
+			if wc.Connected() {
+				go func(enable bool) {
+					err := wc.SendPresence(w.ctx, enable)
+					if err != nil {
+						logger.Debugf("SendPresence(%v) on config reload failed: %v", enable, err)
+					}
+				}(newRC.EnableTyping)
+			}
+		}
 	}
 
 	setBridgeLogLevels(rc)
@@ -401,7 +425,7 @@ func (w *WhatsApp) sendDM(ctx context.Context, userID, quotePostID, text string)
 		return "", err
 	}
 
-	return w.recordSentMessage(post, targetJID, false, text), nil
+	return w.recordSentMessage(post, targetJID, false, text, w.NormalizePostID(quotePostID)), nil
 }
 
 func (w *WhatsApp) sendGroup(ctx context.Context, channelID, quotePostID, text string) (string, error) {
@@ -432,10 +456,11 @@ func (w *WhatsApp) sendGroup(ctx context.Context, channelID, quotePostID, text s
 		return "", err
 	}
 
-	return w.recordSentMessage(post, channelID, true, text), nil
+	return w.recordSentMessage(post, channelID, true, text, w.NormalizePostID(quotePostID)), nil
 }
 
-func (w *WhatsApp) recordSentMessage(post *whatsappclient.ChatMessage, fallbackConvID string, isGroup bool, text string) string {
+//nolint:funlen
+func (w *WhatsApp) recordSentMessage(post *whatsappclient.ChatMessage, fallbackConvID string, isGroup bool, text, parentID string) string {
 	if post == nil || post.ID == "" {
 		return ""
 	}
@@ -445,11 +470,11 @@ func (w *WhatsApp) recordSentMessage(post *whatsappclient.ChatMessage, fallbackC
 		convID = fallbackConvID
 	}
 
+	me := w.GetMe()
+
 	authorJID := post.SenderJID
-	if authorJID == "" {
-		if me := w.GetMe(); me != nil {
-			authorJID = me.User
-		}
+	if authorJID == "" && me != nil {
+		authorJID = me.User
 	}
 
 	id := encodeWhatsAppID(convID, post.ID)
@@ -464,6 +489,54 @@ func (w *WhatsApp) recordSentMessage(post *whatsappclient.ChatMessage, fallbackC
 		isGroup:   isGroup,
 	})
 	w.msgLastSentCache.Add(id, text)
+
+	if me != nil {
+		createAt := post.Timestamp
+		if createAt == 0 {
+			createAt = time.Now().UnixMilli()
+		}
+
+		var ev *bridge.Event
+		if isGroup {
+			ev = &bridge.Event{
+				Type: eventChannelMessage,
+				Data: &bridge.ChannelMessageEvent{
+					Text:        text,
+					ChannelID:   convID,
+					Sender:      me,
+					ChannelType: "G",
+					MessageID:   id,
+					ParentID:    parentID,
+					Event:       "posted",
+					CreateAt:    createAt,
+				},
+			}
+		} else {
+			receiver := w.GetUser(w.ctx, convID)
+			ev = &bridge.Event{
+				Type: eventDirectMessage,
+				Data: &bridge.DirectMessageEvent{
+					Text:      text,
+					ChannelID: convID,
+					Sender:    me,
+					Receiver:  receiver,
+					MessageID: id,
+					ParentID:  parentID,
+					Event:     "posted",
+					CreateAt:  createAt,
+				},
+			}
+		}
+
+		w.history.add(convID, historyEntry{
+			event:     ev,
+			msgID:     id,
+			parentID:  parentID,
+			text:      text,
+			authorJID: authorJID,
+			createAt:  createAt,
+		})
+	}
 
 	return id
 }
@@ -987,7 +1060,14 @@ func (w *WhatsApp) ModifyPost(ctx context.Context, msgID, text string) error {
 	}
 
 	if text == "" {
-		return w.wc.DeleteMessage(ctx, meta.convID, meta.isGroup, meta.authorJID, meta.waMsgID)
+		err := w.wc.DeleteMessage(ctx, meta.convID, meta.isGroup, meta.authorJID, meta.waMsgID)
+		if err != nil {
+			return err
+		}
+
+		w.updateLocalHistory(meta, "(message deleted)", eventPostDeleted)
+
+		return nil
 	}
 
 	me := w.wc.Me()
@@ -1005,8 +1085,69 @@ func (w *WhatsApp) ModifyPost(ctx context.Context, msgID, text string) error {
 	}
 
 	_, err := w.wc.EditMessage(ctx, meta.convID, meta.isGroup, meta.waMsgID, body, opts)
+	if err != nil {
+		return err
+	}
 
-	return err
+	w.updateLocalHistory(meta, text, eventPostEdited)
+
+	return nil
+}
+
+func (w *WhatsApp) updateLocalHistory(meta msgMeta, text, eventType string) {
+	if w.history == nil || meta.convID == "" || meta.waMsgID == "" {
+		return
+	}
+
+	me := w.GetMe()
+	if me == nil {
+		return
+	}
+
+	id := encodeWhatsAppID(meta.convID, meta.waMsgID)
+	if id == "" {
+		id = meta.waMsgID
+	}
+
+	now := time.Now().UnixMilli()
+
+	var ev *bridge.Event
+	if meta.isGroup {
+		ev = &bridge.Event{
+			Type: eventChannelMessage,
+			Data: &bridge.ChannelMessageEvent{
+				Text:        text,
+				ChannelID:   meta.convID,
+				Sender:      me,
+				ChannelType: "G",
+				MessageID:   id,
+				Event:       eventType,
+				CreateAt:    now,
+			},
+		}
+	} else {
+		receiver := w.GetUser(w.ctx, meta.convID)
+		ev = &bridge.Event{
+			Type: eventDirectMessage,
+			Data: &bridge.DirectMessageEvent{
+				Text:      text,
+				ChannelID: meta.convID,
+				Sender:    me,
+				Receiver:  receiver,
+				MessageID: id,
+				Event:     eventType,
+				CreateAt:  now,
+			},
+		}
+	}
+
+	w.history.update(meta.convID, historyEntry{
+		event:     cloneBridgeEvent(ev),
+		msgID:     id,
+		text:      text,
+		authorJID: meta.authorJID,
+		createAt:  now,
+	})
 }
 
 func (w *WhatsApp) GetPost(ctx context.Context, _, postID string) (*bridge.QuotedPost, error) {
@@ -1122,12 +1263,12 @@ func (w *WhatsApp) IsDMChannelName(channelName string) bool {
 
 func (w *WhatsApp) GetTeamName(_ context.Context, _ string) string { return "" }
 
-func (w *WhatsApp) GetPostsSince(_ context.Context, _ string, _ int64) []*bridge.Event {
-	return []*bridge.Event{}
+func (w *WhatsApp) GetPostsSince(_ context.Context, channelID string, since int64) []*bridge.Event {
+	return w.history.getSince(channelID, since)
 }
 
-func (w *WhatsApp) GetPosts(_ context.Context, _ string, _ int) []*bridge.Event {
-	return []*bridge.Event{}
+func (w *WhatsApp) GetPosts(_ context.Context, channelID string, limit int) []*bridge.Event {
+	return w.history.getRecent(channelID, limit)
 }
 
 func (w *WhatsApp) GetPostChannelID(_ context.Context, postID string) string {
@@ -1141,16 +1282,16 @@ func (w *WhatsApp) GetPostChannelID(_ context.Context, postID string) string {
 
 func (w *WhatsApp) GetPostSizeLimit() int { return defaultPostSizeLimit }
 
-func (w *WhatsApp) GetPostThread(_ context.Context, _ string) []*bridge.Event {
-	return []*bridge.Event{}
+func (w *WhatsApp) GetPostThread(_ context.Context, postID string) []*bridge.Event {
+	return w.history.getThread(w.NormalizePostID(postID))
 }
 
-func (w *WhatsApp) GetReplayEvents(_ context.Context, _ string, _ int64) []*bridge.Event {
-	return []*bridge.Event{}
+func (w *WhatsApp) GetReplayEvents(_ context.Context, channelID string, since int64) []*bridge.Event {
+	return w.history.getSince(channelID, since)
 }
 
-func (w *WhatsApp) SearchPosts(_ context.Context, _ string) []*bridge.Event {
-	return []*bridge.Event{}
+func (w *WhatsApp) SearchPosts(_ context.Context, query string) []*bridge.Event {
+	return w.history.search(query)
 }
 
 func (w *WhatsApp) GetFilesInfo(_ context.Context, _ []string) []*bridge.File { return nil }
@@ -1181,4 +1322,74 @@ func (w *WhatsApp) NormalizePostID(msgID string) string {
 	return ""
 }
 
-func (w *WhatsApp) SendTyping(_ context.Context, _ string) {}
+const typingDebounceInterval = 5 * time.Second
+
+func (w *WhatsApp) SendTyping(ctx context.Context, target string) {
+	rc := w.cfg.Current()
+	if w.wc == nil || target == "" || !rc.EnableTyping || rc.DisableSendTyping {
+		return
+	}
+
+	convID := w.resolveTypingTarget(ctx, target)
+	if convID == "" {
+		return
+	}
+
+	// Avoid sending typing indicators to Note-to-Self.
+	if me := w.wc.Me(); me != nil && me.JID != "" && convID == me.JID {
+		return
+	}
+
+	now := time.Now()
+
+	w.typingMu.Lock()
+	for id, last := range w.lastTyping {
+		if now.Sub(last) >= typingDebounceInterval {
+			delete(w.lastTyping, id)
+		}
+	}
+
+	if last, ok := w.lastTyping[convID]; ok && now.Sub(last) < typingDebounceInterval {
+		w.typingMu.Unlock()
+
+		return
+	}
+
+	w.lastTyping[convID] = now
+	w.typingMu.Unlock()
+
+	isGroup := w.wc.GetGroup(convID) != nil
+
+	err := w.wc.SendTyping(ctx, convID, isGroup, true)
+	if err != nil {
+		logger.Debugf("SendTyping(%s) failed: %v", convID, err)
+	}
+}
+
+func (w *WhatsApp) resolveTypingTarget(ctx context.Context, target string) string {
+	clean := strings.TrimSpace(target)
+	if clean == "" {
+		return ""
+	}
+
+	switch {
+	case strings.HasPrefix(clean, "@@"):
+		return w.GetPostChannelID(ctx, clean)
+	case strings.HasPrefix(clean, "#"):
+		return w.GetChannelID(ctx, clean, "")
+	default:
+		if w.wc.GetGroup(clean) != nil {
+			return clean
+		}
+
+		if jid := w.jidByIRCNick(clean); jid != "" {
+			return jid
+		}
+
+		if u := w.wc.GetUser(clean); u != nil && u.JID != "" {
+			return u.JID
+		}
+
+		return ""
+	}
+}
