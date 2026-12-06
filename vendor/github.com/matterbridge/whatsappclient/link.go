@@ -9,6 +9,8 @@ import (
 
 	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/store"
+	"go.mau.fi/whatsmeow/store/sqlstore"
+	"go.mau.fi/whatsmeow/types"
 )
 
 var devicePropsMu sync.Mutex
@@ -40,8 +42,8 @@ func (c *Client) linkInternal(ctx context.Context, phoneNumber, deviceName strin
 		return nil, "", errors.New("whatsappclient: StatePath must be configured")
 	}
 
-	password := strings.TrimSpace(c.cred.Password)
-	if password == "" {
+	password := c.cred.Password
+	if strings.TrimSpace(password) == "" {
 		var genErr error
 
 		password, genErr = generatePassword()
@@ -65,23 +67,83 @@ func (c *Client) linkInternal(ctx context.Context, phoneNumber, deviceName strin
 	}
 	defer rawDB.Close()
 
+	var (
+		linkLockMu sync.Mutex
+		linkLock   *sessionLock
+		linkClosed bool
+	)
+
+	defer func() {
+		linkLockMu.Lock()
+		linkClosed = true
+		l := linkLock
+		linkLock = nil
+		linkLockMu.Unlock()
+
+		if l != nil {
+			l.Release()
+		}
+	}()
+
+	linkCtx, linkCancel := context.WithCancel(ctx)
+
 	devicePropsMu.Lock()
 	store.DeviceProps.Os = new(deviceName)
-	devicePropsMu.Unlock()
 
 	device := container.NewDevice()
 	wa := whatsmeow.NewClient(device, newWALogger(c.apiLogger, "whatsmeow"))
+	wa.BackgroundEventCtx = linkCtx
+	wa.PrePairCallback = func(jid types.JID, _, _ string) bool {
+		linkLockMu.Lock()
+		if linkClosed || ctx.Err() != nil {
+			linkLockMu.Unlock()
 
-	qrChan, err := wa.GetQRChannel(ctx)
+			return false
+		}
+		linkLockMu.Unlock()
+
+		lock, lockErr := acquireSessionLock(c.cred.StatePath, jid.ToNonAD().String())
+		if lockErr != nil {
+			return false
+		}
+
+		linkLockMu.Lock()
+		if linkClosed || ctx.Err() != nil {
+			linkLockMu.Unlock()
+			lock.Release()
+
+			return false
+		}
+
+		if linkLock != nil {
+			linkLock.Release()
+		}
+
+		linkLock = lock
+		linkLockMu.Unlock()
+
+		return true
+	}
+
+	qrChan, err := wa.GetQRChannel(linkCtx)
 	if err != nil {
+		devicePropsMu.Unlock()
+		linkCancel()
+
 		return nil, "", fmt.Errorf("whatsappclient: get QR channel: %w", err)
 	}
 
-	err = wa.ConnectContext(ctx)
+	err = wa.ConnectContext(linkCtx)
+	devicePropsMu.Unlock()
+
 	if err != nil {
+		linkCancel()
+
 		return nil, "", fmt.Errorf("whatsappclient: connect for pairing: %w", err)
 	}
+
 	defer wa.Disconnect()
+	defer linkCancel()
 
 	pairCodeSent := false
 
@@ -106,6 +168,12 @@ func (c *Client) linkInternal(ctx context.Context, phoneNumber, deviceName strin
 				}
 
 				u := deviceToUser(device)
+
+				// Replace any prior device rows for the same account while holding the account lock.
+				pruneErr := pruneReplacedAccountDevices(ctx, container, u.JID, device.ID.String())
+				if pruneErr != nil {
+					return nil, "", pruneErr
+				}
 
 				saveErr := saveDevicePassword(ctx, rawDB, u.JID, password)
 				if saveErr != nil {
@@ -156,6 +224,28 @@ func (c *Client) handleQRCodeEvent(ctx context.Context, wa *whatsmeow.Client, ph
 		c.OnPairCode(code)
 	} else if c.OnLinkPrompt != nil {
 		c.OnLinkPrompt(code)
+	}
+
+	return nil
+}
+
+func pruneReplacedAccountDevices(ctx context.Context, container *sqlstore.Container, canonicalJID, keepFullJID string) error {
+	devices, err := container.GetAllDevices(ctx)
+	if err != nil {
+		return fmt.Errorf("whatsappclient: list devices for replacement: %w", err)
+	}
+
+	for _, dev := range devices {
+		if dev == nil || dev.ID == nil {
+			continue
+		}
+
+		if dev.ID.ToNonAD().String() == canonicalJID && dev.ID.String() != keepFullJID {
+			delErr := container.DeleteDevice(ctx, dev)
+			if delErr != nil {
+				return fmt.Errorf("whatsappclient: remove replaced device %s: %w", dev.ID.String(), delErr)
+			}
+		}
 	}
 
 	return nil

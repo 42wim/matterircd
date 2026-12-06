@@ -31,7 +31,7 @@ func (c *Client) sendTextMessage(ctx context.Context, targetID, text string, isG
 		return nil, errors.New("whatsappclient: not logged in")
 	}
 
-	targetJID, err := parseTargetJID(targetID, isGroup)
+	targetJID, err := c.resolveSendTarget(ctx, targetID, isGroup)
 	if err != nil {
 		return nil, err
 	}
@@ -84,6 +84,19 @@ func (c *Client) sendTextMessage(ctx context.Context, targetID, text string, isG
 	return post, nil
 }
 
+func (c *Client) resolveSendTarget(ctx context.Context, targetID string, isGroup bool) (types.JID, error) {
+	targetJID, err := parseTargetJID(targetID, isGroup)
+	if err != nil {
+		return types.EmptyJID, err
+	}
+
+	if !isGroup {
+		targetJID, _ = c.resolveCanonicalJID(ctx, targetJID, types.EmptyJID)
+	}
+
+	return targetJID, nil
+}
+
 func parseTargetJID(target string, isGroup bool) (types.JID, error) {
 	target = strings.TrimSpace(target)
 	if target == "" {
@@ -96,7 +109,16 @@ func parseTargetJID(target string, isGroup bool) (types.JID, error) {
 			return types.EmptyJID, fmt.Errorf("whatsappclient: invalid target JID %q: %w", target, err)
 		}
 
-		return jid.ToNonAD(), nil
+		jid = jid.ToNonAD()
+		if isGroup && jid.Server != types.GroupServer {
+			return types.EmptyJID, fmt.Errorf("whatsappclient: group target %q is not a group JID", target)
+		}
+
+		if !isGroup && (jid.Server == types.GroupServer || isIgnoredJID(jid)) {
+			return types.EmptyJID, fmt.Errorf("whatsappclient: direct message target %q is not a user JID", target)
+		}
+
+		return jid, nil
 	}
 
 	if isGroup {

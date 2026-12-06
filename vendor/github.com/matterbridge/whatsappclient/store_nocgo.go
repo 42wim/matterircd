@@ -10,9 +10,15 @@ import (
 )
 
 func sqliteDSN(statePath string) string {
+	absPath, err := filepath.Abs(statePath)
+	if err == nil {
+		statePath = absPath
+	}
+
 	return (&url.URL{
-		Scheme: "file",
-		Path:   filepath.ToSlash(statePath),
+		Scheme:   "file",
+		OmitHost: true,
+		Path:     filepath.ToSlash(statePath),
 		RawQuery: url.Values{
 			"_txlock": {"immediate"},
 			"_pragma": {

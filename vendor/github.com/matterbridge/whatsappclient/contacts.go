@@ -17,6 +17,23 @@ func (c *Client) CacheUser(u *User) {
 	c.Users.mu.Lock()
 	defer c.Users.mu.Unlock()
 
+	if canonical, ok := c.Users.lidToJID[u.JID]; ok && canonical != u.JID {
+		cp := *u
+		if cp.LID == "" {
+			cp.LID = u.JID
+		}
+
+		cp.JID = canonical
+		u = &cp
+	}
+
+	if u.LID != "" && u.JID != u.LID {
+		if oldLID, hasOld := c.Users.users[u.LID]; hasOld {
+			u = mergeUser(oldLID, u)
+			delete(c.Users.users, u.LID)
+		}
+	}
+
 	existing, ok := c.Users.users[u.JID]
 	if ok {
 		u = mergeUser(existing, u)
@@ -38,6 +55,10 @@ func (c *Client) CacheUser(u *User) {
 
 func mergeUser(existing, incoming *User) *User {
 	merged := *existing
+	if incoming.JID != "" {
+		merged.JID = incoming.JID
+	}
+
 	if incoming.LID != "" {
 		merged.LID = incoming.LID
 	}
@@ -82,6 +103,10 @@ func (uc *UsersCache) Get(id string) *User {
 
 			return &cp
 		}
+	}
+
+	if strings.Contains(id, "@") {
+		return nil
 	}
 
 	if digits := normalizeDigits(id); digits != "" {
@@ -147,6 +172,21 @@ func (uc *UsersCache) SetGroup(g *Group) {
 	defer uc.mu.Unlock()
 
 	uc.groups[g.ID] = cloneGroup(g)
+}
+
+// SetGroups replaces the entire cached group snapshot atomically with defensive copies.
+func (uc *UsersCache) SetGroups(groups map[string]*Group) {
+	copied := make(map[string]*Group, len(groups))
+	for id, g := range groups {
+		if g != nil && id != "" {
+			copied[id] = cloneGroup(g)
+		}
+	}
+
+	uc.mu.Lock()
+	defer uc.mu.Unlock()
+
+	uc.groups = copied
 }
 
 // DeleteGroup removes groupID from the group cache.
@@ -321,6 +361,8 @@ func (c *Client) SyncGroups(ctx context.Context) {
 		return
 	}
 
+	next := make(map[string]*Group, len(groups))
+
 	for _, gi := range groups {
 		if gi == nil || gi.IsParent {
 			// Skip WhatsApp Community parent containers (not regular chat rooms).
@@ -329,9 +371,11 @@ func (c *Client) SyncGroups(ctx context.Context) {
 
 		g := c.groupInfoToModel(ctx, gi)
 		if g != nil {
-			c.Users.SetGroup(g)
+			next[g.ID] = g
 		}
 	}
+
+	c.Users.SetGroups(next)
 }
 
 func (c *Client) groupInfoToModel(ctx context.Context, gi *types.GroupInfo) *Group {

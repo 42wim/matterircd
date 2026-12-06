@@ -63,8 +63,12 @@ type Client struct {
 	OnPairCode   func(pairCode string)
 
 	//nolint:containedctx // Tied to the lifecycle of the persistent client session, matching matterclient.
-	Ctx         context.Context
-	loginCancel context.CancelFunc
+	Ctx          context.Context
+	loginCancel  context.CancelFunc
+	stopCleanup  func() bool
+	sessionGen   uint64
+	connectReady chan error
+	teardownDone chan struct{}
 
 	connected atomic.Bool
 
@@ -153,34 +157,16 @@ func (c *Client) Login(ctx context.Context) error {
 		return errors.New("whatsappclient: StatePath must be configured")
 	}
 
+	c.RLock()
+	gen := c.sessionGen
+	c.RUnlock()
+
 	rawDB, container, err := c.openStore(ctx, c.cred.StatePath)
 	if err != nil {
 		return err
 	}
 
-	device, err := c.loadDevice(ctx, container, c.cred.Account)
-	if err != nil {
-		_ = rawDB.Close()
-
-		return err
-	}
-
-	if device == nil || device.ID == nil {
-		_ = rawDB.Close()
-
-		return ErrNotLinked
-	}
-
-	canonicalJID := device.ID.ToNonAD().String()
-
-	err = verifyDevicePassword(ctx, rawDB, canonicalJID, c.cred.Password)
-	if err != nil {
-		_ = rawDB.Close()
-
-		return err
-	}
-
-	lock, err := acquireSessionLock(c.cred.StatePath, canonicalJID)
+	device, lock, err := c.openLockedDevice(ctx, container, rawDB)
 	if err != nil {
 		_ = rawDB.Close()
 
@@ -189,10 +175,23 @@ func (c *Client) Login(ctx context.Context) error {
 
 	loginCtx, cancel := context.WithCancel(ctx)
 	wa := whatsmeow.NewClient(device, newWALogger(c.apiLogger, "whatsmeow"))
+	wa.BackgroundEventCtx = loginCtx
 
 	me := deviceToUser(device)
+	readyCh := make(chan error, 1)
 
 	c.Lock()
+	if c.sessionGen != gen {
+		c.Unlock()
+		cancel()
+
+		_ = rawDB.Close()
+
+		lock.Release()
+
+		return context.Canceled
+	}
+
 	c.Ctx = loginCtx
 	c.loginCancel = cancel
 	c.lock = lock
@@ -200,6 +199,7 @@ func (c *Client) Login(ctx context.Context) error {
 	c.container = container
 	c.wa = wa
 	c.User = me
+	c.connectReady = readyCh
 	c.Unlock()
 
 	c.CacheUser(me)
@@ -207,11 +207,8 @@ func (c *Client) Login(ctx context.Context) error {
 	handlerID := wa.AddEventHandler(c.handleWhatsAppEvent)
 
 	c.Lock()
-	c.handlerID = handlerID
-	c.Unlock()
-
-	err = wa.ConnectContext(loginCtx)
-	if err != nil {
+	if c.sessionGen != gen || c.wa != wa {
+		c.Unlock()
 		wa.RemoveEventHandler(handlerID)
 		cancel()
 
@@ -219,53 +216,253 @@ func (c *Client) Login(ctx context.Context) error {
 
 		lock.Release()
 
+		return context.Canceled
+	}
+
+	c.handlerID = handlerID
+	c.Unlock()
+
+	err = wa.ConnectContext(loginCtx)
+	if err != nil {
+		c.teardownSession(wa, handlerID)
+
 		return fmt.Errorf("whatsappclient: connect: %w", err)
 	}
 
-	c.connected.Store(true)
+	select {
+	case readyErr := <-readyCh:
+		if readyErr != nil {
+			c.teardownSession(wa, handlerID)
+
+			return readyErr
+		}
+	case <-loginCtx.Done():
+		c.teardownSession(wa, handlerID)
+
+		return loginCtx.Err()
+	}
+
+	c.registerSessionCleanup(loginCtx, wa, handlerID)
 
 	// Hydrate contacts from local SQLite store and joined groups from WhatsApp.
 	c.SyncContacts(loginCtx)
 	c.SyncGroups(loginCtx)
 
+	ctxErr := loginCtx.Err()
+	if ctxErr != nil {
+		c.teardownSession(wa, handlerID)
+
+		return ctxErr
+	}
+
 	return nil
+}
+
+func (c *Client) openLockedDevice(ctx context.Context, container *sqlstore.Container, rawDB *sql.DB) (*store.Device, *sessionLock, error) {
+	device, err := c.loadDevice(ctx, container, c.cred.Account)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	if device == nil || device.ID == nil {
+		return nil, nil, ErrNotLinked
+	}
+
+	canonicalJID := device.ID.ToNonAD().String()
+
+	lock, err := acquireSessionLock(c.cred.StatePath, canonicalJID)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	// Reload the device and verify its password while holding the exclusive account lock
+	// so a concurrent LINK cannot swap keys or credentials between check and lock acquisition.
+	device, err = c.loadDevice(ctx, container, canonicalJID)
+	if err != nil {
+		lock.Release()
+
+		return nil, nil, err
+	}
+
+	if device == nil || device.ID == nil {
+		lock.Release()
+
+		return nil, nil, ErrNotLinked
+	}
+
+	err = verifyDevicePassword(ctx, rawDB, canonicalJID, c.cred.Password)
+	if err != nil {
+		lock.Release()
+
+		return nil, nil, err
+	}
+
+	return device, lock, nil
+}
+
+func (c *Client) registerSessionCleanup(loginCtx context.Context, wa *whatsmeow.Client, handlerID uint32) {
+	// Ensure session resources are released if loginCtx is canceled after Login returns.
+	stopCleanup := context.AfterFunc(loginCtx, func() {
+		c.teardownSession(wa, handlerID)
+	})
+
+	c.Lock()
+	if c.wa == wa {
+		c.stopCleanup = stopCleanup
+	} else {
+		stopCleanup()
+	}
+	c.Unlock()
+}
+
+func (c *Client) signalConnectReady(err error) {
+	c.Lock()
+	ch := c.connectReady
+	c.connectReady = nil
+	c.Unlock()
+
+	if ch != nil {
+		select {
+		case ch <- err:
+		default:
+		}
+	}
+}
+
+type sessionResources struct {
+	cancel      context.CancelFunc
+	stopCleanup func() bool
+	readyCh     chan error
+	wa          *whatsmeow.Client
+	handlerID   uint32
+	rawDB       *sql.DB
+	lock        *sessionLock
+}
+
+func (c *Client) takeSessionResourcesLocked() sessionResources {
+	res := sessionResources{
+		cancel:      c.loginCancel,
+		stopCleanup: c.stopCleanup,
+		readyCh:     c.connectReady,
+		wa:          c.wa,
+		handlerID:   c.handlerID,
+		rawDB:       c.rawDB,
+		lock:        c.lock,
+	}
+
+	c.connected.Store(false)
+	c.loginCancel = nil
+	c.stopCleanup = nil
+	c.Ctx = nil
+	c.connectReady = nil
+	c.wa = nil
+	c.handlerID = 0
+	c.container = nil
+	c.rawDB = nil
+	c.lock = nil
+	c.User = nil
+
+	return res
+}
+
+func (c *Client) releaseSessionResources(res sessionResources) {
+	if res.stopCleanup != nil {
+		res.stopCleanup()
+	}
+
+	if res.readyCh != nil {
+		select {
+		case res.readyCh <- context.Canceled:
+		default:
+		}
+	}
+
+	if res.cancel != nil {
+		res.cancel()
+	}
+
+	if res.wa != nil {
+		if res.handlerID != 0 {
+			res.wa.RemoveEventHandler(res.handlerID)
+		}
+
+		res.wa.Disconnect()
+	}
+
+	c.Lock()
+	if c.wa == nil {
+		c.connected.Store(false)
+	}
+	c.Unlock()
+
+	if res.rawDB != nil {
+		_ = res.rawDB.Close()
+	}
+
+	if res.lock != nil {
+		res.lock.Release()
+	}
+}
+
+func (c *Client) teardownSession(expectedWA *whatsmeow.Client, expectedHandlerID uint32) {
+	c.Lock()
+	if c.wa != expectedWA {
+		c.Unlock()
+
+		return
+	}
+
+	res := c.takeSessionResourcesLocked()
+	done := make(chan struct{})
+	c.teardownDone = done
+	c.Unlock()
+
+	defer func() {
+		close(done)
+		c.Lock()
+		if c.teardownDone == done {
+			c.teardownDone = nil
+		}
+		c.Unlock()
+	}()
+
+	if res.handlerID == 0 {
+		res.handlerID = expectedHandlerID
+	}
+
+	res.readyCh = nil
+	c.releaseSessionResources(res)
 }
 
 // Logout disconnects whatsmeow, closes the SQLite store, and releases the session lock.
 func (c *Client) Logout(_ context.Context) error {
-	c.connected.Store(false)
-
 	c.Lock()
-	cancel := c.loginCancel
-	c.loginCancel = nil
-	wa := c.wa
-	c.wa = nil
-	handlerID := c.handlerID
-	c.handlerID = 0
-	rawDB := c.rawDB
-	c.rawDB = nil
-	lock := c.lock
-	c.lock = nil
+	c.sessionGen++
+	res := c.takeSessionResourcesLocked()
+	inFlight := c.teardownDone
+
+	var done chan struct{}
+	if res.wa != nil || res.rawDB != nil || res.lock != nil {
+		done = make(chan struct{})
+		c.teardownDone = done
+	}
 	c.Unlock()
 
-	if cancel != nil {
-		cancel()
-	}
+	if done != nil {
+		c.releaseSessionResources(res)
+		close(done)
 
-	if wa != nil {
-		if handlerID != 0 {
-			wa.RemoveEventHandler(handlerID)
+		c.Lock()
+		if c.teardownDone == done {
+			c.teardownDone = nil
 		}
+		c.Unlock()
 
-		wa.Disconnect()
+		return nil
 	}
 
-	if rawDB != nil {
-		_ = rawDB.Close()
-	}
-
-	if lock != nil {
-		lock.Release()
+	if inFlight != nil {
+		<-inFlight
 	}
 
 	return nil
@@ -306,7 +503,12 @@ func (c *Client) openStore(ctx context.Context, statePath string) (*sql.DB, *sql
 		return nil, nil, fmt.Errorf("whatsappclient: upgrade sqlite schema: %w", err)
 	}
 
-	_ = restrictSQLiteSidecarPerms(statePath)
+	err = restrictSQLiteSidecarPerms(statePath)
+	if err != nil {
+		_ = rawDB.Close()
+
+		return nil, nil, err
+	}
 
 	return rawDB, container, nil
 }
@@ -314,9 +516,9 @@ func (c *Client) openStore(ctx context.Context, statePath string) (*sql.DB, *sql
 func restrictStateFilePerms(statePath string) error {
 	dir := filepath.Dir(statePath)
 	if dir != "" && dir != "." {
-		err := os.MkdirAll(dir, 0o700)
+		err := restrictDirPerms(dir)
 		if err != nil {
-			return fmt.Errorf("whatsappclient: create state directory: %w", err)
+			return err
 		}
 	}
 
@@ -327,9 +529,9 @@ func restrictStateFilePerms(statePath string) error {
 
 	_ = f.Close()
 
-	err = os.Chmod(statePath, 0o600)
+	err = restrictFilePerms(statePath)
 	if err != nil {
-		return fmt.Errorf("whatsappclient: chmod state file: %w", err)
+		return err
 	}
 
 	return restrictSQLiteSidecarPerms(statePath)
@@ -340,9 +542,15 @@ func restrictSQLiteSidecarPerms(statePath string) error {
 		sidecar := statePath + suffix
 
 		f, err := os.OpenFile(sidecar, os.O_CREATE|os.O_RDWR, 0o600)
-		if err == nil {
-			_ = f.Close()
-			_ = os.Chmod(sidecar, 0o600)
+		if err != nil {
+			return fmt.Errorf("whatsappclient: open sqlite sidecar %s: %w", suffix, err)
+		}
+
+		_ = f.Close()
+
+		err = restrictFilePerms(sidecar)
+		if err != nil {
+			return err
 		}
 	}
 
@@ -369,7 +577,10 @@ func (c *Client) loadDevice(ctx context.Context, container *sqlstore.Container, 
 		return devices[0], nil
 	}
 
-	normDigits := normalizeDigits(account)
+	normDigits := ""
+	if !strings.Contains(account, "@") {
+		normDigits = normalizeDigits(account)
+	}
 
 	for _, dev := range devices {
 		if dev.ID == nil {

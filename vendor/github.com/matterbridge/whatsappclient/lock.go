@@ -16,14 +16,34 @@ var (
 )
 
 type sessionLock struct {
-	cleanPath string
-	lockFile  *os.File
+	cleanPath   string
+	lockFile    *os.File
+	releaseOnce sync.Once
+}
+
+func resolveCanonicalStatePath(statePath string) (string, error) {
+	absPath, err := filepath.Abs(statePath)
+	if err != nil {
+		return "", fmt.Errorf("whatsappclient: resolve state path: %w", err)
+	}
+
+	resolved, err := filepath.EvalSymlinks(absPath)
+	if err == nil {
+		return resolved, nil
+	}
+
+	dirResolved, dirErr := filepath.EvalSymlinks(filepath.Dir(absPath))
+	if dirErr == nil {
+		return filepath.Join(dirResolved, filepath.Base(absPath)), nil
+	}
+
+	return absPath, nil
 }
 
 func acquireSessionLock(statePath, accountKey string) (*sessionLock, error) {
-	absPath, err := filepath.Abs(statePath)
+	absPath, err := resolveCanonicalStatePath(statePath)
 	if err != nil {
-		return nil, fmt.Errorf("whatsappclient: resolve state path: %w", err)
+		return nil, err
 	}
 
 	lockKey := absPath + ":" + accountKey
@@ -94,13 +114,15 @@ func (l *sessionLock) Release() {
 		return
 	}
 
-	if l.lockFile != nil {
-		_ = flockUnlock(l.lockFile)
-		_ = l.lockFile.Close()
-		l.lockFile = nil
-	}
+	l.releaseOnce.Do(func() {
+		if l.lockFile != nil {
+			_ = flockUnlock(l.lockFile)
+			_ = l.lockFile.Close()
+			l.lockFile = nil
+		}
 
-	releaseInProcessLock(l.cleanPath)
+		releaseInProcessLock(l.cleanPath)
+	})
 }
 
 func releaseInProcessLock(lockKey string) {

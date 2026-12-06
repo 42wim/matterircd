@@ -2,10 +2,12 @@ package whatsappclient
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
 
+	"go.mau.fi/whatsmeow"
 	waLog "go.mau.fi/whatsmeow/util/log"
 
 	prefixed "github.com/matterbridge/logrus-prefixed-formatter"
@@ -152,6 +154,10 @@ func (c *Client) retryAPICall(ctx context.Context, op string, fn func() error) e
 }
 
 func retryBackoff(err error, attempt int) (time.Duration, bool) {
+	if errors.Is(err, whatsmeow.ErrIQTimedOut) || errors.Is(err, whatsmeow.ErrMessageTimedOut) {
+		return min(baseAPIBackoff<<attempt, maxRetryAfter), true
+	}
+
 	msg := strings.ToLower(err.Error())
 	if strings.Contains(msg, "rate-overlimit") ||
 		strings.Contains(msg, "status 429") ||

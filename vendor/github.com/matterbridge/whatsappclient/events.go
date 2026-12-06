@@ -2,6 +2,8 @@ package whatsappclient
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"strings"
 
 	"go.mau.fi/whatsmeow/proto/waE2E"
@@ -13,39 +15,24 @@ func (c *Client) handleWhatsAppEvent(rawEvt any) {
 	switch evt := rawEvt.(type) {
 	case *events.Connected:
 		c.connected.Store(true)
+		c.signalConnectReady(nil)
 		c.emit(&Message{Type: EventConnected})
 
-		if c.OnConnect != nil {
-			c.OnConnect()
+		if cb := c.OnConnect; cb != nil {
+			go cb()
 		}
 	case *events.Disconnected:
-		c.connected.Store(false)
-		c.emit(&Message{Type: EventDisconnected})
-
-		if c.OnDisconnect != nil {
-			c.OnDisconnect(nil)
-		}
+		c.notifyDisconnect(EventDisconnected, nil, false)
 	case *events.StreamReplaced:
-		c.connected.Store(false)
-		c.emit(&Message{Type: EventDisconnected})
-
-		if c.OnDisconnect != nil {
-			c.OnDisconnect(nil)
-		}
+		c.notifyDisconnect(EventDisconnected, errors.New("whatsappclient: stream replaced by another connection"), true)
 	case *events.LoggedOut:
-		c.connected.Store(false)
-		c.emit(&Message{Type: EventLoggedOut, Err: ErrAuthExpired})
-
-		if c.OnDisconnect != nil {
-			c.OnDisconnect(ErrAuthExpired)
-		}
+		c.notifyDisconnect(EventLoggedOut, ErrAuthExpired, true)
 	case *events.ClientOutdated:
-		c.connected.Store(false)
-		c.emit(&Message{Type: EventClientOutdated, Err: ErrClientOutdated})
-
-		if c.OnDisconnect != nil {
-			c.OnDisconnect(ErrClientOutdated)
-		}
+		c.notifyDisconnect(EventClientOutdated, ErrClientOutdated, true)
+	case *events.TemporaryBan:
+		c.notifyDisconnect(EventDisconnected, fmt.Errorf("whatsappclient: temporarily banned (%s)", evt.String()), true)
+	case *events.ConnectFailure:
+		c.notifyDisconnect(EventDisconnected, fmt.Errorf("whatsappclient: connect failure (%s)", evt.Reason.String()), true)
 	case *events.Message:
 		c.handleMessageEvent(evt)
 	case *events.PushName:
@@ -54,6 +41,20 @@ func (c *Client) handleWhatsAppEvent(rawEvt any) {
 		c.handleContactEvent(evt)
 	case *events.HistorySync:
 		c.handleHistorySyncEvent(evt)
+	}
+}
+
+func (c *Client) notifyDisconnect(evType EventType, err error, signalReady bool) {
+	c.connected.Store(false)
+
+	if signalReady {
+		c.signalConnectReady(err)
+	}
+
+	c.emit(&Message{Type: evType, Err: err})
+
+	if cb := c.OnDisconnect; cb != nil {
+		go cb(err)
 	}
 }
 
