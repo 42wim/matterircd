@@ -643,6 +643,15 @@ func (s *Signal) GetUser(_ context.Context, userID string) *bridge.UserInfo {
 	return s.userToBridgeInfo(u)
 }
 
+// UserDetails implements bridge.UserDetailer for WHOIS verification status.
+func (s *Signal) UserDetails(ctx context.Context, userID string) (string, bool) {
+	if s.sc == nil || userID == "" {
+		return "", false
+	}
+
+	return "", s.sc.UserVerified(ctx, userID)
+}
+
 func (s *Signal) GetUserByUsername(ctx context.Context, username string) *bridge.UserInfo {
 	if s.sc == nil || username == "" {
 		return nil
