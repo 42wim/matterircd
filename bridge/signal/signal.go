@@ -1062,7 +1062,16 @@ func (s *Signal) GetDMOtherUserID(channelName, myUserID string) (string, bool) {
 }
 
 func (s *Signal) IsDMChannelName(channelName string) bool {
-	return s.sc != nil && s.sc.GetGroup(channelName) == nil
+	if s.sc == nil || channelName == "" {
+		return false
+	}
+
+	clean := strings.TrimPrefix(channelName, "#")
+	if s.sc.GetGroup(clean) != nil || s.channelIDByName(clean) != "" {
+		return false
+	}
+
+	return s.sc.GetUser(clean) != nil || s.aciByIRCNick(clean) != ""
 }
 
 func (s *Signal) GetTeamName(_ context.Context, _ string) string { return "" }
