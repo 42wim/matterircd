@@ -7,6 +7,8 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -293,6 +295,11 @@ func (c *Client) Ping(_ context.Context) error {
 }
 
 func (c *Client) openStore(ctx context.Context, statePath string) (*sql.DB, *store.Container, error) {
+	err := restrictStateFilePerms(statePath)
+	if err != nil {
+		return nil, nil, err
+	}
+
 	dsn := fmt.Sprintf("file:%s?_foreign_keys=on&_busy_timeout=5000&_journal_mode=WAL", statePath)
 
 	rawDB, err := sql.Open("sqlite3", dsn)
@@ -318,7 +325,47 @@ func (c *Client) openStore(ctx context.Context, statePath string) (*sql.DB, *sto
 		return nil, nil, fmt.Errorf("signalclient: upgrade sqlite schema: %w", err)
 	}
 
+	_ = restrictSQLiteSidecarPerms(statePath)
+
 	return rawDB, container, nil
+}
+
+func restrictStateFilePerms(statePath string) error {
+	dir := filepath.Dir(statePath)
+	if dir != "" && dir != "." {
+		err := os.MkdirAll(dir, 0o700)
+		if err != nil {
+			return fmt.Errorf("signalclient: create state directory: %w", err)
+		}
+	}
+
+	f, err := os.OpenFile(statePath, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return fmt.Errorf("signalclient: create state file: %w", err)
+	}
+
+	_ = f.Close()
+
+	err = os.Chmod(statePath, 0o600)
+	if err != nil {
+		return fmt.Errorf("signalclient: chmod state file: %w", err)
+	}
+
+	return restrictSQLiteSidecarPerms(statePath)
+}
+
+func restrictSQLiteSidecarPerms(statePath string) error {
+	for _, suffix := range []string{"-wal", "-shm"} {
+		sidecar := statePath + suffix
+
+		f, err := os.OpenFile(sidecar, os.O_CREATE|os.O_RDWR, 0o600)
+		if err == nil {
+			_ = f.Close()
+			_ = os.Chmod(sidecar, 0o600)
+		}
+	}
+
+	return nil
 }
 
 func (c *Client) loadDevice(ctx context.Context, container *store.Container, account string) (*store.Device, error) {
