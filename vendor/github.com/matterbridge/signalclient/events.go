@@ -76,6 +76,8 @@ func (c *Client) handleChatEvent(e *events.ChatEvent) {
 
 		if cached := c.GetCachedMessage(convID, senderACI, post.TargetTimestamp); cached != nil {
 			cached.Text = post.Text
+			cached.Mentions = post.Mentions
+			cached.TextStyles = post.TextStyles
 			c.CacheMessage(cached)
 		}
 

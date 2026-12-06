@@ -136,6 +136,7 @@ func (c *Client) EditMessage(ctx context.Context, convID string, isGroup bool, t
 	if cached := c.GetCachedMessage(convID, ownACI, targetTS); cached != nil {
 		cached.Text = newText
 		cached.Mentions = mentions
+		cached.TextStyles = nil
 		c.CacheMessage(cached)
 	}
 
