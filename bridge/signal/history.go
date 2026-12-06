@@ -244,32 +244,6 @@ func (h *historyStore) search(query string) []*bridge.Event {
 	return out
 }
 
-func (h *historyStore) latestIncoming(convID, ownACI string) (string, uint64, bool) {
-	if h == nil || convID == "" {
-		return "", 0, false
-	}
-
-	now := time.Now()
-
-	h.mu.Lock()
-	defer h.mu.Unlock()
-
-	ch, ok := h.convs[convID]
-	if !ok {
-		return "", 0, false
-	}
-
-	ch.entries = pruneExpired(ch.entries, now)
-
-	for _, e := range slices.Backward(ch.entries) {
-		if e.timestamp > 0 && e.authorACI != "" && e.authorACI != ownACI {
-			return e.authorACI, e.timestamp, true
-		}
-	}
-
-	return "", 0, false
-}
-
 func pruneExpired(entries []historyEntry, now time.Time) []historyEntry {
 	n := 0
 

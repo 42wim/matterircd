@@ -1072,34 +1072,10 @@ func (s *Signal) StatusUser(_ context.Context, _ string) (string, error) { retur
 func (s *Signal) StatusUsers(_ context.Context) (map[string]string, error) {
 	return map[string]string{}, nil
 }
-func (s *Signal) SetStatus(_ context.Context, _ string) error       { return nil }
-func (s *Signal) GetLastViewedAt(_ context.Context, _ string) int64 { return 0 }
-func (s *Signal) UpdateLastViewed(ctx context.Context, channelID string) {
-	if !s.cfg.Signal().SendReadReceipts || s.sc == nil || s.history == nil {
-		return
-	}
-
-	ownACI := ""
-	if me := s.sc.Me(); me != nil {
-		ownACI = me.ACI
-	}
-
-	senderACI, ts, ok := s.history.latestIncoming(channelID, ownACI)
-	if !ok {
-		return
-	}
-
-	err := s.sc.SendReadReceipt(ctx, senderACI, []uint64{ts})
-	if err != nil {
-		logger.Debugf("SendReadReceipt(%s, %d) failed: %v", senderACI, ts, err)
-	}
-}
-
-func (s *Signal) UpdateLastViewedUser(ctx context.Context, userID string) error {
-	s.UpdateLastViewed(ctx, userID)
-
-	return nil
-}
+func (s *Signal) SetStatus(_ context.Context, _ string) error            { return nil }
+func (s *Signal) GetLastViewedAt(_ context.Context, _ string) int64      { return 0 }
+func (s *Signal) UpdateLastViewed(_ context.Context, _ string)           {}
+func (s *Signal) UpdateLastViewedUser(_ context.Context, _ string) error { return nil }
 
 func (s *Signal) GetDMChannelID(_ context.Context, userID string) string {
 	return userID
