@@ -117,9 +117,10 @@ func (c *Client) SyncGroups(ctx context.Context) {
 	}
 }
 
-// RefreshGroups invalidates the in-memory group cache for all known groups,
-// fetches fresh state from the Signal server, and emits EventGroupUpdate for
-// each refreshed group so consumers can reconcile changes serially.
+// RefreshGroups queries all known groups from both the persistent store and
+// local cache, invalidates signalmeow's in-memory group cache, fetches fresh
+// state from the Signal server, and emits EventGroupUpdate for each group so
+// consumers can reconcile changes serially.
 func (c *Client) RefreshGroups(ctx context.Context) {
 	c.RLock()
 	sm := c.sm
@@ -129,18 +130,33 @@ func (c *Client) RefreshGroups(ctx context.Context) {
 		return
 	}
 
-	existing := c.GetGroups()
-	for _, g := range existing {
+	seen := make(map[string]struct{})
+	groupIDs := make([]string, 0)
+
+	for _, gid := range c.storedGroupIDs(ctx) {
+		if _, ok := seen[gid]; !ok {
+			seen[gid] = struct{}{}
+			groupIDs = append(groupIDs, gid)
+		}
+	}
+
+	for _, g := range c.GetGroups() {
 		if g == nil || g.ID == "" {
 			continue
 		}
 
-		gid := types.GroupIdentifier(g.ID)
-		sm.GroupCache.Delete(gid)
+		if _, ok := seen[g.ID]; !ok {
+			seen[g.ID] = struct{}{}
+			groupIDs = append(groupIDs, g.ID)
+		}
+	}
 
-		updated, err := c.FetchGroup(ctx, g.ID)
+	for _, id := range groupIDs {
+		sm.GroupCache.Delete(types.GroupIdentifier(id))
+
+		updated, err := c.FetchGroup(ctx, id)
 		if err != nil {
-			c.logger.Debugf("RefreshGroups FetchGroup(%s) failed: %v", g.ID, err)
+			c.logger.Debugf("RefreshGroups FetchGroup(%s) failed: %v", id, err)
 
 			continue
 		}
@@ -154,6 +170,45 @@ func (c *Client) RefreshGroups(ctx context.Context) {
 			})
 		}
 	}
+}
+
+func (c *Client) storedGroupIDs(ctx context.Context) []string {
+	c.RLock()
+	rawDB := c.rawDB
+	me := c.User
+	c.RUnlock()
+
+	if rawDB == nil || me == nil {
+		return nil
+	}
+
+	rows, err := rawDB.QueryContext(ctx, `SELECT group_identifier FROM signalmeow_groups WHERE account_id=?`, me.ACI)
+	if err != nil {
+		c.logger.Debugf("query signalmeow_groups failed: %v", err)
+
+		return nil
+	}
+	defer rows.Close()
+
+	var groupIDs []string
+
+	for rows.Next() {
+		var gid string
+
+		scanErr := rows.Scan(&gid)
+		if scanErr != nil || gid == "" {
+			continue
+		}
+
+		groupIDs = append(groupIDs, gid)
+	}
+
+	rowsErr := rows.Err()
+	if rowsErr != nil {
+		c.logger.Debugf("iterate signalmeow_groups failed: %v", rowsErr)
+	}
+
+	return groupIDs
 }
 
 func signalGroupToModel(grp *signalmeow.Group) *Group {

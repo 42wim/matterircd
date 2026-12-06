@@ -848,10 +848,11 @@ func (s *Signal) CreateChannel(ctx context.Context, channelName, _ string) (*bri
 	s.emitRenamedChannels(renamed, g.ID)
 
 	return &bridge.ChannelInfo{
-		ID:     g.ID,
-		Name:   s.channelNameByID(g.ID),
-		TeamID: "signal",
-		DM:     false,
+		ID:      g.ID,
+		Name:    s.channelNameByID(g.ID),
+		TeamID:  "signal",
+		DM:      false,
+		Private: true,
 	}, nil
 }
 
