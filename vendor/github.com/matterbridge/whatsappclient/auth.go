@@ -87,33 +87,6 @@ func verifyPasswordHash(password, encoded string) bool {
 	return subtle.ConstantTimeCompare(actual, expected) == 1
 }
 
-func saveDevicePassword(ctx context.Context, db *sql.DB, jid, password string) error {
-	if strings.TrimSpace(password) == "" {
-		return ErrInvalidPassword
-	}
-
-	err := ensureAuthTable(ctx, db)
-	if err != nil {
-		return err
-	}
-
-	hash, err := hashPassword(password)
-	if err != nil {
-		return err
-	}
-
-	_, err = db.ExecContext(ctx,
-		`INSERT INTO whatsappclient_auth (jid, password_hash) VALUES (?, ?)
-		 ON CONFLICT(jid) DO UPDATE SET password_hash = excluded.password_hash`,
-		jid, hash,
-	)
-	if err != nil {
-		return fmt.Errorf("whatsappclient: save device password: %w", err)
-	}
-
-	return nil
-}
-
 func verifyDevicePassword(ctx context.Context, db *sql.DB, jid, password string) error {
 	if strings.TrimSpace(password) == "" {
 		return ErrInvalidPassword

@@ -93,7 +93,14 @@ func (c *Client) logAPICall(op string, attempt int, start time.Time, err error) 
 	}
 
 	dur := time.Since(start).Round(time.Millisecond)
+
 	if err != nil {
+		if op == "RetrieveGroupByID" && strings.Contains(err.Error(), "status: 403") {
+			c.apiLogger.Debugf("%s #%d forbidden (%s): %v", op, attempt, dur, err)
+
+			return
+		}
+
 		c.apiLogger.Errorf("%s #%d failed (%s): %v", op, attempt, dur, err)
 
 		return

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 
 	"go.mau.fi/whatsmeow/proto/waE2E"
@@ -90,23 +91,17 @@ func (c *Client) handleMessageEvent(evt *events.Message) {
 
 	c.cacheMessageSender(senderJID, senderLID, evt.Info.PushName, me)
 
-	text, attachments, expiresSec := extractMessageContent(evt.Message)
+	// Handle reactions, edits, and revokes before regular message extraction.
+	if c.handleSpecialMessage(ctx, evt, chatJID, senderJID, isSelfNote) {
+		return
+	}
+
+	text, attachments, ci := extractMessageContent(evt.Message)
 	if text == "" && len(attachments) == 0 {
 		return
 	}
 
-	post := &ChatMessage{
-		ID:               evt.Info.ID,
-		Timestamp:        evt.Info.Timestamp.UnixMilli(),
-		ConvID:           chatJID.String(),
-		IsGroup:          evt.Info.IsGroup,
-		IsSelfNote:       isSelfNote,
-		SenderJID:        senderJID.String(),
-		Text:             text,
-		Attachments:      attachments,
-		ExpiresInSeconds: expiresSec,
-	}
-
+	post := c.buildChatMessage(ctx, evt, chatJID, senderJID, isSelfNote, text, attachments, ci)
 	c.msgCache.Add(sentKey, post)
 
 	c.emit(&Message{
@@ -116,6 +111,483 @@ func (c *Client) handleMessageEvent(evt *events.Message) {
 		UserID:  post.SenderJID,
 		IsGroup: post.IsGroup,
 	})
+}
+
+func (c *Client) buildChatMessage(
+	ctx context.Context,
+	evt *events.Message,
+	chatJID, senderJID types.JID,
+	isSelfNote bool,
+	text string,
+	attachments []Attachment,
+	ci *waE2E.ContextInfo,
+) *ChatMessage {
+	mentions, normText := c.extractMentions(ctx, ci, text)
+
+	return &ChatMessage{
+		ID:               evt.Info.ID,
+		Timestamp:        evt.Info.Timestamp.UnixMilli(),
+		ConvID:           chatJID.String(),
+		IsGroup:          evt.Info.IsGroup,
+		IsSelfNote:       isSelfNote,
+		SenderJID:        senderJID.String(),
+		Text:             normText,
+		Attachments:      attachments,
+		Mentions:         mentions,
+		Quote:            c.extractQuote(ctx, ci),
+		ExpiresInSeconds: ci.GetExpiration(),
+	}
+}
+
+func (c *Client) handleSpecialMessage(ctx context.Context, evt *events.Message, chatJID, senderJID types.JID, isSelfNote bool) bool {
+	msg := unwrapMessageContainer(evt.Message)
+
+	if react := msg.GetReactionMessage(); react != nil {
+		c.handleIncomingReaction(ctx, evt, chatJID, senderJID, isSelfNote, react)
+
+		return true
+	}
+
+	if encReact := msg.GetEncReactionMessage(); encReact != nil {
+		c.handleIncomingEncReaction(ctx, evt, chatJID, senderJID, isSelfNote, encReact)
+
+		return true
+	}
+
+	protoMsg := msg.GetProtocolMessage()
+	if protoMsg == nil {
+		if ed := msg.GetEditedMessage().GetMessage(); ed != nil {
+			protoMsg = ed.GetProtocolMessage()
+		}
+	}
+
+	if protoMsg == nil {
+		return false
+	}
+
+	switch protoMsg.GetType() {
+	case waE2E.ProtocolMessage_MESSAGE_EDIT:
+		c.handleIncomingEdit(ctx, evt, chatJID, senderJID, isSelfNote, protoMsg)
+
+		return true
+	case waE2E.ProtocolMessage_REVOKE:
+		c.handleIncomingRevoke(ctx, evt, chatJID, senderJID, isSelfNote, protoMsg)
+
+		return true
+	default:
+		return false
+	}
+}
+
+func (c *Client) handleIncomingEncReaction(
+	ctx context.Context,
+	evt *events.Message,
+	chatJID, senderJID types.JID,
+	isSelfNote bool,
+	encReact *waE2E.EncReactionMessage,
+) {
+	c.RLock()
+	wa := c.wa
+	c.RUnlock()
+
+	if wa == nil {
+		return
+	}
+
+	react, err := wa.DecryptReaction(ctx, evt)
+	if err != nil {
+		c.logger.Debugf("failed to decrypt WhatsApp reaction in %s: %v", chatJID.String(), err)
+
+		return
+	}
+
+	if react.GetKey() == nil {
+		react.Key = encReact.GetTargetMessageKey()
+	}
+
+	c.handleIncomingReaction(ctx, evt, chatJID, senderJID, isSelfNote, react)
+}
+
+func (c *Client) handleIncomingReaction(
+	ctx context.Context,
+	evt *events.Message,
+	chatJID, senderJID types.JID,
+	isSelfNote bool,
+	react *waE2E.ReactionMessage,
+) {
+	key := react.GetKey()
+	if key == nil || key.GetID() == "" {
+		return
+	}
+
+	emoji := react.GetText()
+
+	evType := EventReactionAdded
+	if emoji == "" {
+		evType = EventReactionRemoved
+	}
+
+	post := &ChatMessage{
+		ID:              evt.Info.ID,
+		TargetID:        key.GetID(),
+		TargetAuthorJID: c.resolveKeyAuthorJID(ctx, chatJID, senderJID, key.GetParticipant(), key.GetFromMe(), evt.Info.IsFromMe, evt.Info.IsGroup),
+		Timestamp:       evt.Info.Timestamp.UnixMilli(),
+		ConvID:          chatJID.String(),
+		IsGroup:         evt.Info.IsGroup,
+		IsSelfNote:      isSelfNote,
+		SenderJID:       senderJID.String(),
+		Emoji:           emoji,
+	}
+
+	c.emit(&Message{
+		Type:    evType,
+		Post:    post,
+		ConvID:  post.ConvID,
+		UserID:  post.SenderJID,
+		IsGroup: post.IsGroup,
+	})
+}
+
+func (c *Client) handleIncomingEdit(
+	ctx context.Context,
+	evt *events.Message,
+	chatJID, senderJID types.JID,
+	isSelfNote bool,
+	protoMsg *waE2E.ProtocolMessage,
+) {
+	targetID := protoMsg.GetKey().GetID()
+	if targetID == "" {
+		return
+	}
+
+	cacheKey := chatJID.String() + ":" + targetID
+	if !c.matchesCachedAuthor(ctx, cacheKey, senderJID) {
+		c.logger.Debugf("ignoring WhatsApp edit for %s from unverified/non-author %s", targetID, senderJID.String())
+
+		return
+	}
+
+	text, attachments, ci := extractMessageContent(protoMsg.GetEditedMessage())
+	if text == "" && len(attachments) == 0 {
+		return
+	}
+
+	mentions, normText := c.extractMentions(ctx, ci, text)
+
+	post := &ChatMessage{
+		ID:               evt.Info.ID,
+		TargetID:         targetID,
+		Timestamp:        evt.Info.Timestamp.UnixMilli(),
+		ConvID:           chatJID.String(),
+		IsGroup:          evt.Info.IsGroup,
+		IsSelfNote:       isSelfNote,
+		SenderJID:        senderJID.String(),
+		Text:             normText,
+		Attachments:      attachments,
+		Mentions:         mentions,
+		Quote:            c.extractQuote(ctx, ci),
+		ExpiresInSeconds: ci.GetExpiration(),
+	}
+
+	cached := *post
+	cached.ID = targetID
+	cached.TargetID = ""
+	c.msgCache.Add(chatJID.String()+":"+targetID, &cached)
+
+	c.emit(&Message{
+		Type:    EventPostEdited,
+		Post:    post,
+		ConvID:  post.ConvID,
+		UserID:  post.SenderJID,
+		IsGroup: post.IsGroup,
+	})
+}
+
+func (c *Client) handleIncomingRevoke(
+	ctx context.Context,
+	evt *events.Message,
+	chatJID, senderJID types.JID,
+	isSelfNote bool,
+	protoMsg *waE2E.ProtocolMessage,
+) {
+	key := protoMsg.GetKey()
+	if key == nil || key.GetID() == "" {
+		return
+	}
+
+	targetID := key.GetID()
+	cacheKey := chatJID.String() + ":" + targetID
+
+	if !c.isAuthorizedRevoke(ctx, chatJID, senderJID, key.GetFromMe(), evt.Info.IsGroup, cacheKey) {
+		return
+	}
+
+	c.msgCache.Remove(cacheKey)
+
+	post := &ChatMessage{
+		ID:              evt.Info.ID,
+		TargetID:        targetID,
+		TargetAuthorJID: c.resolveKeyAuthorJID(ctx, chatJID, senderJID, key.GetParticipant(), key.GetFromMe(), evt.Info.IsFromMe, evt.Info.IsGroup),
+		Timestamp:       evt.Info.Timestamp.UnixMilli(),
+		ConvID:          chatJID.String(),
+		IsGroup:         evt.Info.IsGroup,
+		IsSelfNote:      isSelfNote,
+		SenderJID:       senderJID.String(),
+	}
+
+	c.emit(&Message{
+		Type:    EventPostDeleted,
+		Post:    post,
+		ConvID:  post.ConvID,
+		UserID:  post.SenderJID,
+		IsGroup: post.IsGroup,
+	})
+}
+
+func (c *Client) matchesCachedAuthor(ctx context.Context, cacheKey string, senderJID types.JID) bool {
+	existing, ok := c.msgCache.Get(cacheKey)
+	if !ok || existing == nil || existing.SenderJID == "" {
+		return false
+	}
+
+	if existing.SenderJID == senderJID.String() {
+		return true
+	}
+
+	parsed, err := types.ParseJID(existing.SenderJID)
+	if err != nil {
+		return false
+	}
+
+	canon, _ := c.resolveCanonicalJID(ctx, parsed, types.EmptyJID)
+
+	return !canon.IsEmpty() && canon.String() == senderJID.String()
+}
+
+func (c *Client) isAuthorizedRevoke(ctx context.Context, chatJID, senderJID types.JID, keyFromMe, isGroup bool, cacheKey string) bool {
+	if keyFromMe {
+		if !c.matchesCachedAuthor(ctx, cacheKey, senderJID) {
+			c.logger.Debugf("ignoring WhatsApp own-message revoke for %s from unverified/non-author %s", cacheKey, senderJID.String())
+
+			return false
+		}
+
+		return true
+	}
+
+	if !isGroup {
+		return false
+	}
+
+	// Always verify against fresh group metadata and fail closed if lookup fails
+	// or the sender is not a current group administrator.
+	fresh := c.refreshGroupInfo(ctx, chatJID)
+	if fresh == nil || !slices.Contains(fresh.Admins, senderJID.String()) {
+		c.logger.Debugf("ignoring WhatsApp admin revoke for %s from unverified/non-admin %s", cacheKey, senderJID.String())
+
+		return false
+	}
+
+	return true
+}
+
+func (c *Client) refreshGroupInfo(ctx context.Context, groupJID types.JID) *Group {
+	c.RLock()
+	wa := c.wa
+	c.RUnlock()
+
+	if wa == nil {
+		return nil
+	}
+
+	gi, err := wa.GetGroupInfo(ctx, groupJID)
+	if err != nil || gi == nil {
+		return nil
+	}
+
+	fresh := c.groupInfoToModel(ctx, gi)
+	if fresh != nil {
+		c.Users.SetGroup(fresh)
+	}
+
+	return fresh
+}
+
+func (c *Client) resolveKeyAuthorJID(ctx context.Context, chatJID, senderJID types.JID, participant string, keyFromMe, evtFromMe, isGroup bool) string {
+	if participant != "" {
+		jid, err := types.ParseJID(participant)
+		if err == nil {
+			canon, _ := c.resolveCanonicalJID(ctx, jid, types.EmptyJID)
+			if !canon.IsEmpty() {
+				return canon.String()
+			}
+		}
+	}
+
+	// key.FromMe is relative to the event sender, not this client.
+	if keyFromMe {
+		return senderJID.String()
+	}
+
+	if !isGroup {
+		if evtFromMe {
+			return chatJID.String()
+		}
+
+		if me := c.Me(); me != nil {
+			return me.JID
+		}
+	}
+
+	return ""
+}
+
+func (c *Client) extractMentions(ctx context.Context, ci *waE2E.ContextInfo, text string) ([]string, string) {
+	if ci == nil || len(ci.GetMentionedJID()) == 0 {
+		return nil, text
+	}
+
+	raw := ci.GetMentionedJID()
+	out := make([]string, 0, len(raw))
+	remaps := make(map[string]string)
+
+	for _, s := range raw {
+		jid, err := types.ParseJID(s)
+		if err != nil {
+			continue
+		}
+
+		canon, _ := c.resolveCanonicalJID(ctx, jid, types.EmptyJID)
+		if !canon.IsEmpty() {
+			out = append(out, canon.String())
+
+			if jid.User != "" && canon.User != "" && jid.User != canon.User {
+				remaps[jid.User] = canon.User
+			}
+		}
+	}
+
+	if len(remaps) > 0 && text != "" {
+		text = rewriteMentionTokens(text, remaps)
+	}
+
+	return out, text
+}
+
+func rewriteMentionTokens(text string, remaps map[string]string) string {
+	var out strings.Builder
+
+	for i := 0; i < len(text); {
+		if nextIdx, ok := matchCodeOrURLSpan(text, i); ok {
+			out.WriteString(text[i:nextIdx])
+
+			i = nextIdx
+
+			continue
+		}
+
+		if text[i] == '@' && canStartMentionByte(text, i) {
+			j := i + 1
+			for j < len(text) && isASCIIWordByte(text[j]) {
+				j++
+			}
+
+			if repl, end, ok := lookupRemapToken(text, i, j, remaps); ok {
+				out.WriteByte('@')
+				out.WriteString(repl)
+
+				i = end
+
+				continue
+			}
+		}
+
+		out.WriteByte(text[i])
+		i++
+	}
+
+	return out.String()
+}
+
+func canStartMentionByte(text string, i int) bool {
+	if i == 0 || !isASCIIWordByte(text[i-1]) {
+		return true
+	}
+
+	return text[i-1] == '_' && (i == 1 || !isASCIIWordByte(text[i-2]))
+}
+
+func lookupRemapToken(text string, atIdx, maxEnd int, remaps map[string]string) (string, int, bool) {
+	for end := maxEnd; end > atIdx+1; end-- {
+		if end < maxEnd && text[end] != '.' && text[end] != '_' {
+			break
+		}
+
+		if repl, ok := remaps[text[atIdx+1:end]]; ok {
+			return repl, end, true
+		}
+	}
+
+	return "", 0, false
+}
+
+func matchCodeOrURLSpan(text string, i int) (int, bool) {
+	if strings.HasPrefix(text[i:], "```") {
+		if end := strings.Index(text[i+3:], "```"); end >= 0 {
+			return i + 3 + end + 3, true
+		}
+
+		return len(text), true
+	}
+
+	if text[i] == '`' {
+		if end := strings.IndexByte(text[i+1:], '`'); end >= 0 {
+			return i + 1 + end + 1, true
+		}
+
+		return i + 1, true
+	}
+
+	if strings.HasPrefix(text[i:], "http://") || strings.HasPrefix(text[i:], "https://") {
+		j := i
+		for j < len(text) && text[j] != ' ' && text[j] != '\t' && text[j] != '\n' && text[j] != '\r' {
+			j++
+		}
+
+		return j, true
+	}
+
+	return i, false
+}
+
+func isASCIIWordByte(b byte) bool {
+	return (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' || b == '-' || b == '.'
+}
+
+func (c *Client) extractQuote(ctx context.Context, ci *waE2E.ContextInfo) *Quote {
+	if ci == nil || ci.GetStanzaID() == "" {
+		return nil
+	}
+
+	authorJID := ""
+
+	if p := ci.GetParticipant(); p != "" {
+		jid, err := types.ParseJID(p)
+		if err == nil {
+			canon, _ := c.resolveCanonicalJID(ctx, jid, types.EmptyJID)
+			if !canon.IsEmpty() {
+				authorJID = canon.String()
+			}
+		}
+	}
+
+	qText, _, _ := extractMessageContent(ci.GetQuotedMessage())
+
+	return &Quote{
+		ID:        ci.GetStanzaID(),
+		AuthorJID: authorJID,
+		Text:      qText,
+	}
 }
 
 func (c *Client) resolveChatJID(ctx context.Context, chat, alt types.JID, isGroup bool) types.JID {
@@ -159,56 +631,56 @@ func unwrapMessageContainer(msg *waE2E.Message) *waE2E.Message {
 	return msg
 }
 
-func extractMessageContent(msg *waE2E.Message) (string, []Attachment, uint32) {
+func extractMessageContent(msg *waE2E.Message) (string, []Attachment, *waE2E.ContextInfo) {
 	if msg == nil {
-		return "", nil, 0
+		return "", nil, nil
 	}
 
 	msg = unwrapMessageContainer(msg)
 
 	if conv := msg.GetConversation(); conv != "" {
-		return conv, nil, 0
+		return conv, nil, nil
 	}
 
 	if ext := msg.GetExtendedTextMessage(); ext != nil {
-		return ext.GetText(), nil, ext.GetContextInfo().GetExpiration()
+		return ext.GetText(), nil, ext.GetContextInfo()
 	}
 
 	return extractMediaContent(msg)
 }
 
-func extractMediaContent(msg *waE2E.Message) (string, []Attachment, uint32) {
+func extractMediaContent(msg *waE2E.Message) (string, []Attachment, *waE2E.ContextInfo) {
 	if img := msg.GetImageMessage(); img != nil {
 		att := Attachment{ContentType: img.GetMimetype(), Size: img.GetFileLength()}
 
-		return img.GetCaption(), []Attachment{att}, img.GetContextInfo().GetExpiration()
+		return img.GetCaption(), []Attachment{att}, img.GetContextInfo()
 	}
 
 	if vid := msg.GetVideoMessage(); vid != nil {
 		att := Attachment{ContentType: vid.GetMimetype(), Size: vid.GetFileLength()}
 
-		return vid.GetCaption(), []Attachment{att}, vid.GetContextInfo().GetExpiration()
+		return vid.GetCaption(), []Attachment{att}, vid.GetContextInfo()
 	}
 
 	if doc := msg.GetDocumentMessage(); doc != nil {
 		att := Attachment{Filename: doc.GetFileName(), ContentType: doc.GetMimetype(), Size: doc.GetFileLength()}
 
-		return doc.GetCaption(), []Attachment{att}, doc.GetContextInfo().GetExpiration()
+		return doc.GetCaption(), []Attachment{att}, doc.GetContextInfo()
 	}
 
 	if aud := msg.GetAudioMessage(); aud != nil {
 		att := Attachment{ContentType: aud.GetMimetype(), Size: aud.GetFileLength()}
 
-		return "", []Attachment{att}, aud.GetContextInfo().GetExpiration()
+		return "", []Attachment{att}, aud.GetContextInfo()
 	}
 
 	if stk := msg.GetStickerMessage(); stk != nil {
 		att := Attachment{ContentType: stk.GetMimetype(), Size: stk.GetFileLength()}
 
-		return "", []Attachment{att}, 0
+		return "", []Attachment{att}, stk.GetContextInfo()
 	}
 
-	return "", nil, 0
+	return "", nil, nil
 }
 
 func (c *Client) handlePushNameEvent(evt *events.PushName) {
