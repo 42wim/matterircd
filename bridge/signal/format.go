@@ -14,6 +14,7 @@ import (
 
 const (
 	mentionPlaceholder = '\uFFFC'
+	styleBold          = "BOLD"
 	styleItalic        = "ITALIC"
 	styleMonospace     = "MONOSPACE"
 )
@@ -193,7 +194,7 @@ func popStyleDelim(active []string, delim string) []string {
 
 func styleMarkdownDelim(style string) string {
 	switch style {
-	case "BOLD":
+	case styleBold:
 		return "**"
 	case styleItalic:
 		return "*"
@@ -230,17 +231,18 @@ func (s *Signal) formatOutboundMessage(text, convID string, isGroup bool) (strin
 }
 
 type mdDelim struct {
-	token string
-	style string
+	token  string
+	styles []string
 }
 
 var outboundMDDelims = []mdDelim{
-	{token: "**", style: "BOLD"},
-	{token: "~~", style: "STRIKETHROUGH"},
-	{token: "||", style: "SPOILER"},
-	{token: "`", style: styleMonospace},
-	{token: "*", style: styleItalic},
-	{token: "_", style: styleItalic},
+	{token: "***", styles: []string{styleBold, styleItalic}},
+	{token: "**", styles: []string{styleBold}},
+	{token: "~~", styles: []string{"STRIKETHROUGH"}},
+	{token: "||", styles: []string{"SPOILER"}},
+	{token: "`", styles: []string{styleMonospace}},
+	{token: "*", styles: []string{styleItalic}},
+	{token: "_", styles: []string{styleItalic}},
 }
 
 // parseOutboundMarkdown converts inline Markdown (**bold**, *italic*, _italic_,
@@ -286,7 +288,7 @@ func parseMarkdownSpan(text string) (string, []signalclient.TextStyle) {
 				nested   []signalclient.TextStyle
 			)
 
-			if d.style == styleMonospace {
+			if len(d.styles) == 1 && d.styles[0] == styleMonospace {
 				rendered = inner
 			} else {
 				rendered, nested = parseMarkdownSpan(inner)
@@ -298,11 +300,13 @@ func parseMarkdownSpan(text string) (string, []signalclient.TextStyle) {
 			}
 
 			if utf16Pos > startPos {
-				styles = append(styles, signalclient.TextStyle{
-					Style:  d.style,
-					Start:  startPos,
-					Length: utf16Pos - startPos,
-				})
+				for _, stName := range d.styles {
+					styles = append(styles, signalclient.TextStyle{
+						Style:  stName,
+						Start:  startPos,
+						Length: utf16Pos - startPos,
+					})
+				}
 
 				for _, st := range nested {
 					st.Start += startPos
@@ -378,22 +382,7 @@ func findClosingDelim(text string, start int, token string) int {
 			continue
 		}
 
-		if strings.HasPrefix(text[j:], token) {
-			if token == "*" && (text[j-1] == ' ' || (j+1 < len(text) && text[j+1] == '*')) {
-				j++
-
-				continue
-			}
-
-			if token == "_" {
-				afterClose := j + len(token)
-				if text[j-1] == ' ' || (afterClose < len(text) && isWordByte(text[afterClose])) {
-					j++
-
-					continue
-				}
-			}
-
+		if strings.HasPrefix(text[j:], token) && validClosingDelim(text, j, token) {
 			return j
 		}
 
@@ -401,6 +390,23 @@ func findClosingDelim(text string, start int, token string) int {
 	}
 
 	return -1
+}
+
+func validClosingDelim(text string, j int, token string) bool {
+	switch token {
+	case "**":
+		// In a "***" run closing a nested "*italic*" inside "**bold ...**",
+		// leave the first "*" for the inner italic span and close "**" at j+1.
+		return j+2 >= len(text) || text[j+2] != '*'
+	case "*":
+		return text[j-1] != ' ' && (j+1 >= len(text) || text[j+1] != '*')
+	case "_":
+		afterClose := j + len(token)
+
+		return text[j-1] != ' ' && (afterClose >= len(text) || !isWordByte(text[afterClose]))
+	default:
+		return true
+	}
 }
 
 func isEscapableMDChar(b byte) bool {
