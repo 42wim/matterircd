@@ -269,16 +269,18 @@ func (c *Client) sendDirectContent(ctx context.Context, peerACI string, ts uint6
 
 	c.sentCache.Add(sentCacheKey(peerACI, ts), struct{}{})
 
-	res := sm.SendMessage(ctx, libsignalgo.NewACIServiceID(parsed), content)
-	if !res.WasSuccessful {
-		if res.Error != nil {
-			return res.Error
+	return c.retryAPICall(ctx, "SendMessage", func() error {
+		res := sm.SendMessage(ctx, libsignalgo.NewACIServiceID(parsed), content)
+		if !res.WasSuccessful {
+			if res.Error != nil {
+				return res.Error
+			}
+
+			return errors.New("signalclient: failed to send direct message")
 		}
 
-		return errors.New("signalclient: failed to send direct message")
-	}
-
-	return nil
+		return nil
+	})
 }
 
 func (c *Client) sendGroupContent(ctx context.Context, groupID string, ts uint64, content *signalpb.Content) error {
@@ -292,19 +294,18 @@ func (c *Client) sendGroupContent(ctx context.Context, groupID string, ts uint64
 
 	c.sentCache.Add(sentCacheKey(groupID, ts), struct{}{})
 
-	res, err := sm.SendGroupMessage(ctx, types.GroupIdentifier(groupID), content)
-	if err != nil {
-		return err
-	}
-
-	if res != nil {
-		failErr := res.FailureError()
-		if failErr != nil {
-			return failErr
+	return c.retryAPICall(ctx, "SendGroupMessage", func() error {
+		res, err := sm.SendGroupMessage(ctx, types.GroupIdentifier(groupID), content)
+		if err != nil {
+			return err
 		}
-	}
 
-	return nil
+		if res != nil {
+			return res.FailureError()
+		}
+
+		return nil
+	})
 }
 
 func buildDataMessage(text string, ts uint64, opts SendOptions) *signalpb.DataMessage {
