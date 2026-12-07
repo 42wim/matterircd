@@ -7,6 +7,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/42wim/matterircd/bridge"
 	"github.com/sorcix/irc"
@@ -240,11 +242,9 @@ func (s *server) HasUser(nick string) (*User, bool) {
 	s.RLock()
 	defer s.RUnlock()
 
-	lower := strings.ToLower(nick)
-
 	// Service bots are keyed by their nick. Check that first as the index below may
 	// also contain a remote user with the same nick.
-	if u, ok := s.users[lower]; ok && u.Nick == nick {
+	if u, ok := s.users[strings.ToLower(nick)]; ok && u.Nick == nick {
 		return u, true
 	}
 
@@ -253,7 +253,7 @@ func (s *server) HasUser(nick string) (*User, bool) {
 		foldAmbiguous bool
 	)
 
-	for _, u := range s.usersByNick[lower] {
+	for _, u := range s.usersByNick[canonicalFoldKey(nick)] {
 		if u.Nick == nick {
 			return u, true
 		}
@@ -274,6 +274,58 @@ func (s *server) HasUser(nick string) (*User, bool) {
 	return nil, false
 }
 
+// canonicalFoldKey maps s to a canonical key that is identical for any two strings
+// for which strings.EqualFold returns true, with a zero-allocation fast path for
+// already-lowercase ASCII strings.
+func canonicalFoldKey(s string) string {
+	for i := range len(s) {
+		b := s[i]
+		if b >= utf8.RuneSelf || (b >= 'A' && b <= 'Z') {
+			return canonicalFoldKeySlow(s, i)
+		}
+	}
+
+	return s
+}
+
+func canonicalFoldKeySlow(s string, first int) string {
+	var b strings.Builder
+
+	b.Grow(len(s))
+	b.WriteString(s[:first])
+
+	for _, r := range s[first:] {
+		if r < utf8.RuneSelf {
+			if r >= 'A' && r <= 'Z' {
+				r += 'a' - 'A'
+			}
+
+			b.WriteRune(r)
+
+			continue
+		}
+
+		b.WriteRune(canonicalSimpleFoldRune(r))
+	}
+
+	return b.String()
+}
+
+func canonicalSimpleFoldRune(r rune) rune {
+	minR := r
+	for f := unicode.SimpleFold(r); f != r; f = unicode.SimpleFold(f) {
+		if f < minR {
+			minR = f
+		}
+	}
+
+	if minR >= 'A' && minR <= 'Z' {
+		minR += 'a' - 'A'
+	}
+
+	return minR
+}
+
 func (s *server) indexUserNickLocked(u *User) {
 	if u == nil || u.Nick == "" {
 		return
@@ -283,7 +335,7 @@ func (s *server) indexUserNickLocked(u *User) {
 		s.usersByNick = make(map[string][]*User)
 	}
 
-	key := strings.ToLower(u.Nick)
+	key := canonicalFoldKey(u.Nick)
 	s.usersByNick[key] = append(s.usersByNick[key], u)
 }
 
@@ -292,7 +344,7 @@ func (s *server) unindexUserNickLocked(u *User, nick string) {
 		return
 	}
 
-	key := strings.ToLower(nick)
+	key := canonicalFoldKey(nick)
 
 	bucket := s.usersByNick[key]
 	for i, existing := range bucket {
