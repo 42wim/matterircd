@@ -187,6 +187,10 @@ func ParseMessage(raw string) (m *Message) {
 
 		// Skip space at the end of the prefix
 		i++
+
+		if i >= len(raw) {
+			return nil
+		}
 	}
 
 	// Find end of command
