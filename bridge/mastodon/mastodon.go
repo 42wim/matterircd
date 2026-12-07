@@ -1,6 +1,7 @@
 package mastodon
 
 import (
+	"cmp"
 	"context"
 	"crypto/tls"
 	"errors"
@@ -453,6 +454,7 @@ func (m *Mastodon) createUser(muser *mastodon.Account) *bridge.UserInfo {
 		Username:    muser.Username,
 		FirstName:   "",
 		LastName:    "",
+		Photo:       cmp.Or(muser.Avatar, muser.AvatarStatic),
 		TeamID:      "mastodon",
 	}
 

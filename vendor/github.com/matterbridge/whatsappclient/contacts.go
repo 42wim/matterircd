@@ -243,6 +243,39 @@ func (c *Client) GetGroups() []*Group {
 	return c.Users.AllGroups()
 }
 
+// GetUserAvatarURL fetches the profile picture URL for userID (JID, LID, or phone number).
+// Returns "" when unavailable, hidden by privacy settings, or not set.
+func (c *Client) GetUserAvatarURL(ctx context.Context, userID string) string {
+	if userID == "" {
+		return ""
+	}
+
+	c.RLock()
+	wa := c.wa
+	c.RUnlock()
+
+	if wa == nil || !wa.IsConnected() {
+		return ""
+	}
+
+	target := userID
+	if u := c.Users.Get(userID); u != nil && u.JID != "" {
+		target = u.JID
+	}
+
+	jid, err := types.ParseJID(target)
+	if err != nil || jid.IsEmpty() {
+		return ""
+	}
+
+	info, err := wa.GetProfilePictureInfo(ctx, jid.ToNonAD(), nil)
+	if err != nil || info == nil {
+		return ""
+	}
+
+	return info.URL
+}
+
 // resolveCanonicalJID prefers a phone-number JID (@s.whatsapp.net) over an @lid JID
 // when an alternate JID or LIDStore mapping is available.
 func (c *Client) resolveCanonicalJID(ctx context.Context, jid, alt types.JID) (types.JID, string) {
