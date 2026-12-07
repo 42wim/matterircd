@@ -177,3 +177,31 @@ func BenchmarkCmdPrivMsgFormatted(b *testing.B) {
 		_ = CmdPrivMsg(srv, u, msg)
 	}
 }
+
+func BenchmarkServerHasUserManyGhosts(b *testing.B) {
+	srv := NewServer(benchHost)
+
+	ghosts := make([]*User, 1000)
+	for i := range ghosts {
+		ghosts[i] = &User{
+			UserInfo: &bridge.UserInfo{
+				User:  fmt.Sprintf("uid-%04d", i),
+				Nick:  fmt.Sprintf("ghost-%04d", i),
+				Host:  benchHost,
+				Ghost: true,
+			},
+			channels: map[Channel]struct{}{},
+		}
+	}
+
+	srv.BatchAdd(ghosts)
+
+	b.ReportAllocs()
+	b.ResetTimer()
+
+	for b.Loop() {
+		if _, ok := srv.HasUser("ghost-0500"); !ok {
+			b.Fatal("expected ghost-0500 to be found")
+		}
+	}
+}
