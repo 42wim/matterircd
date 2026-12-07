@@ -1,10 +1,19 @@
 package irckit
 
 import (
+	"cmp"
 	"errors"
 
 	"github.com/sorcix/irc"
 )
+
+func nickOrStar(u *User) string {
+	if u == nil {
+		return "*"
+	}
+
+	return cmp.Or(u.Nick, "*")
+}
 
 // ErrUnknownCommand The error returned when an invalid command is issued.
 var ErrUnknownCommand = errors.New("unknown command")
@@ -43,14 +52,15 @@ func (cmds commands) Run(s Server, u *User, msg *irc.Message) error {
 
 	if len(msg.Params) < cmd.MinParams {
 		return u.Encode(&irc.Message{
-			Prefix:  s.Prefix(),
-			Command: irc.ERR_NEEDMOREPARAMS,
-			Params:  []string{msg.Command},
+			Prefix:   s.Prefix(),
+			Command:  irc.ERR_NEEDMOREPARAMS,
+			Params:   []string{nickOrStar(u), msg.Command},
+			Trailing: "Not enough parameters",
 		})
 	}
 
 	// check if we're logged in
-	if cmd.LoggedIn && u.br == nil {
+	if cmd.LoggedIn && u.currentBridge() == nil {
 		return nil
 	}
 

@@ -73,7 +73,7 @@ func removeStringInSlice(a string, list []string) []string {
 // allowColon keeps a non-leading ':', only used for Matrix when explicitly configured.
 func sanitizeNick(nick string, allowColon bool) string {
 	sanitize := func(r rune) rune {
-		if strings.ContainsRune("!+%@&#$'\"?*, ", r) || (r == ':' && !allowColon) {
+		if r < 0x20 || r == 0x7f || strings.ContainsRune("!+%@&#$'\"?*, ", r) || (r == ':' && !allowColon) {
 			return '-'
 		}
 

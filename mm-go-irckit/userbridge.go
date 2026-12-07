@@ -1662,20 +1662,13 @@ func (u *User) handleChannelDeleteEvent(event *bridge.ChannelDeleteEvent) {
 
 	if ch.HasUser(u) {
 		logger.Debugf("ACTION_CHANNEL_DELETED removing myself from %s (%s)", u.br.GetChannelName(u.ctx, event.ChannelID), event.ChannelID)
-		ch.Part(u, "")
 	} else {
 		logger.Debugf("ACTION_CHANNEL_DELETED not in channel %s (%s)", u.br.GetChannelName(u.ctx, event.ChannelID), event.ChannelID)
 	}
 
-	// Unlink it so a channel created later for this ID, a room restored after
-	// turning into a DM for instance, gets the current name instead of reusing this one.
-	// The ghosts left in it are evicted and unlinked atomically so concurrent joins
-	// cannot add members to an unlinked channel.
-	u.Lock()
-	delete(u.channels, ch)
-	u.Unlock()
-
-	retireIfOnlyGhosts(ch)
+	// Atomically part, mark unlinked, evict ghosts, and remove from the server
+	// registry so concurrent joins cannot repopulate the deleted channel.
+	retireChannel(ch, u, "")
 
 	u.clearChannelState(event.ChannelID)
 }
@@ -1706,14 +1699,9 @@ func (u *User) handleChannelUpdateEvent(e *bridge.ChannelUpdateEvent) {
 	// Part the stale channels, purge them from our routing map, AND Unlink them!
 	// We MUST do this before joining the new one, so the IRC server forgets the old object completely.
 	for _, ch := range staleChannels {
-		ch.Part(u, fmt.Sprintf("Channel renamed to %s", newIRCChanStr))
-
-		u.Lock()
-		delete(u.channels, ch)
-		u.Unlock()
-
-		// Atomically evict ghosts, mark unlinked, and remove from the server registry.
-		retireIfOnlyGhosts(ch)
+		// Atomically part, mark unlinked, evict ghosts, and remove from the server
+		// registry before reusing the channel ID under the new name.
+		retireChannel(ch, u, fmt.Sprintf("Channel renamed to %s", newIRCChanStr))
 	}
 
 	// Only join the new channel if we actually parted a stale channel we were in
@@ -2161,6 +2149,19 @@ func (u *User) addUsersToChannels() {
 		return
 	}
 
+	syncCtx, doneSync, ok := u.enterSyncTask(syncBr)
+	if !ok {
+		return
+	}
+
+	handedOff := false
+
+	defer func() {
+		if !handedOff {
+			doneSync()
+		}
+	}()
+
 	// Strip monotonic clock so time.Since(u.lastSync) includes system sleep/suspend time.
 	syncStartTime := time.Now().Round(0)
 	syncThresh := u.sharedCfgFor(syncBr).HeavySyncThreshold
@@ -2243,7 +2244,7 @@ func (u *User) addUsersToChannels() {
 			}
 
 			formatChannelDesc := func() string {
-				if mUser := syncBr.GetDMUser(u.ctx, brchannel.Name); mUser != nil {
+				if mUser := syncBr.GetDMUser(syncCtx, brchannel.Name); mUser != nil {
 					nick := u.sanitizeNick(mUser.Nick)
 					if mUser.Me {
 						nick = u.Nick
@@ -2303,7 +2304,11 @@ func (u *User) addUsersToChannels() {
 	channels := make(chan *bridge.ChannelInfo, len(joinChannels))
 	replayGen := u.markPendingReplay(joinChannels)
 
-	started := u.startSyncTask(syncBr, func(syncCtx context.Context) {
+	handedOff = true
+
+	go func() {
+		defer doneSync()
+
 		var wg sync.WaitGroup
 
 		// Use 4 workers instead of the previous 10 to preserve alphabetical pacing
@@ -2363,17 +2368,7 @@ func (u *User) addUsersToChannels() {
 		u.ensureMessagesChannel()
 		u.initialSyncDone.Store(true)
 		u.syncUsersChannel() //nolint:contextcheck
-	})
-	if !started {
-		throttle.Stop()
-		close(channels)
-
-		for _, brchannel := range joinChannels {
-			u.finishPendingReplay(replayGen, brchannel.ID, false, 0, nil)
-		}
-
-		return
-	}
+	}()
 
 	// Prevent leaking goroutines on internal bridge reconnects
 	// by ensuring we only launch one event loop per session.
@@ -4423,12 +4418,12 @@ func (u *User) sessionContext() context.Context {
 	return u.ctx
 }
 
-func (u *User) startSyncTask(br bridge.Bridger, fn func(ctx context.Context)) bool {
+func (u *User) enterSyncTask(br bridge.Bridger) (context.Context, func(), bool) {
 	u.eventLoopMutex.Lock()
 
 	if u.sessionStopping || br == nil || u.br != br {
 		u.eventLoopMutex.Unlock()
-		return false
+		return nil, nil, false
 	}
 
 	if u.sessionCtx == nil || u.sessionWg == nil {
@@ -4440,14 +4435,23 @@ func (u *User) startSyncTask(br bridge.Bridger, fn func(ctx context.Context)) bo
 
 	if ctx != nil && ctx.Err() != nil {
 		u.eventLoopMutex.Unlock()
-		return false
+		return nil, nil, false
 	}
 
 	wg.Add(1)
 	u.eventLoopMutex.Unlock()
 
+	return ctx, wg.Done, true
+}
+
+func (u *User) startSyncTask(br bridge.Bridger, fn func(ctx context.Context)) bool {
+	ctx, done, ok := u.enterSyncTask(br)
+	if !ok {
+		return false
+	}
+
 	go func() {
-		defer wg.Done()
+		defer done()
 
 		fn(ctx)
 	}()
@@ -4459,8 +4463,6 @@ func (u *User) stopSyncWorkers() {
 	u.eventLoopMutex.Lock()
 	cancel := u.sessionCancel
 	wg := u.sessionWg
-	u.sessionCancel = nil
-	u.sessionWg = nil
 	u.sessionStopping = true
 	u.eventLoopMutex.Unlock()
 

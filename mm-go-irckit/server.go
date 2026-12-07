@@ -244,12 +244,29 @@ func (s *server) HasUser(nick string) (*User, bool) {
 		return u, true
 	}
 
+	var (
+		foldMatch     *User
+		foldAmbiguous bool
+	)
+
 	for _, u := range s.users {
 		if u.Nick == nick {
 			return u, true
 		}
+
+		if strings.EqualFold(u.Nick, nick) {
+			if foldMatch != nil && foldMatch != u {
+				foldAmbiguous = true
+			} else {
+				foldMatch = u
+			}
+		}
 	}
-	//	u, exists := s.users[ID(nick)]
+
+	if foldMatch != nil && !foldAmbiguous {
+		return foldMatch, true
+	}
+
 	return nil, false
 }
 
@@ -270,7 +287,7 @@ func (s *server) RenameUser(u *User, newNick string) bool {
 	s.Lock()
 	if _, exists := s.users[ID(newNick)]; exists {
 		s.Unlock()
-		_ = s.EncodeMessage(u, irc.ERR_NICKNAMEINUSE, []string{newNick}, "Nickname is already in use")
+		_ = s.EncodeMessage(u, irc.ERR_NICKNAMEINUSE, []string{nickOrStar(u), newNick}, "Nickname is already in use")
 
 		return false
 	}
@@ -301,7 +318,11 @@ func (s *server) HasChannel(channelID string) (Channel, bool) {
 	ch, exists := s.channels[channelID]
 	s.RUnlock()
 
-	return ch, exists
+	if !exists || isChannelUnlinked(ch) {
+		return nil, false
+	}
+
+	return ch, true
 }
 
 func (s *server) userBridge() bridge.Bridger {
@@ -337,7 +358,7 @@ func (s *server) ChannelWithName(channelID, nameOverride string) Channel {
 	ch, ok := s.channels[channelID]
 	s.RUnlock()
 
-	if ok {
+	if ok && !isChannelUnlinked(ch) {
 		return ch
 	}
 
@@ -386,7 +407,7 @@ func (s *server) ChannelWithName(channelID, nameOverride string) Channel {
 	s.Lock()
 	defer s.Unlock()
 
-	if ch, ok := s.channels[channelID]; ok {
+	if ch, ok := s.channels[channelID]; ok && !isChannelUnlinked(ch) {
 		return ch
 	}
 
@@ -833,7 +854,7 @@ outerloop:
 
 			ok = s.add(u)
 			if !ok {
-				_ = s.EncodeMessage(u, irc.ERR_NICKNAMEINUSE, []string{u.Nick}, "Nickname is already in use")
+				_ = s.EncodeMessage(u, irc.ERR_NICKNAMEINUSE, []string{nickOrStar(u), u.Nick}, "Nickname is already in use")
 				continue
 			}
 

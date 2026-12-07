@@ -10,6 +10,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -3408,5 +3409,303 @@ func TestDecodeBoundedBurstBeyondBufferCapacityWithoutReader(t *testing.T) {
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("Decode deadlocked on 520-PART burst with no DecodeCh reader")
+	}
+}
+
+func TestChannelLookupSkipsMarkedUnlinkedBeforeRegistryRemoval(t *testing.T) {
+	base := &replayTestBridge{
+		protocol: serviceMattermost,
+		channels: []*bridge.ChannelInfo{{ID: "ch1", Name: "general"}},
+	}
+
+	u, _ := newTestUserBridge(t, "", base)
+
+	srv, ok := u.Srv.(*server)
+	if !ok {
+		t.Fatal("expected *server")
+	}
+
+	srv.Lock()
+	srv.u = u
+	srv.Unlock()
+
+	oldCh := u.Srv.ChannelWithName("ch1", "#general")
+
+	// Mark unlinked without removing from srv.channels yet (simulating the sweep/retire window).
+	if !evictAndMarkUnlinkedIfOnlyGhosts(oldCh) {
+		t.Fatal("expected evictAndMarkUnlinkedIfOnlyGhosts to succeed")
+	}
+
+	if _, exists := u.Srv.HasChannel("ch1"); exists {
+		t.Fatal("expected HasChannel to skip marked-unlinked channel before registry removal")
+	}
+
+	freshCh := u.Srv.Channel("ch1")
+	if freshCh == oldCh {
+		t.Fatal("expected Channel() to create a fresh channel instead of returning marked-unlinked channel")
+	}
+}
+
+func TestConcurrentStopSyncWorkersBothWait(t *testing.T) {
+	base := &replayTestBridge{protocol: serviceMattermost}
+	u, _ := newTestUserBridge(t, "", base)
+
+	release := make(chan struct{})
+	started := make(chan struct{})
+
+	if !u.startSyncTask(base, func(_ context.Context) {
+		close(started)
+		<-release
+	}) {
+		t.Fatal("expected startSyncTask to succeed")
+	}
+
+	<-started
+
+	done1 := make(chan struct{})
+	done2 := make(chan struct{})
+
+	go func() {
+		u.stopSyncWorkers()
+		close(done1)
+	}()
+
+	go func() {
+		u.stopSyncWorkers()
+		close(done2)
+	}()
+
+	select {
+	case <-done1:
+		t.Fatal("first stopSyncWorkers returned while worker was still running")
+	case <-done2:
+		t.Fatal("second stopSyncWorkers returned while worker was still running")
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	close(release)
+
+	for _, ch := range []chan struct{}{done1, done2} {
+		select {
+		case <-ch:
+		case <-time.After(time.Second):
+			t.Fatal("stopSyncWorkers did not unblock after worker finished")
+		}
+	}
+}
+
+func TestParseMessagePreservesIRCv3TagCase(t *testing.T) {
+	msg := irc.ParseMessage("@+typing=active;+draft/thread=$AbCdEf123 TAGMSG #general")
+	if msg == nil {
+		t.Fatal("expected parsed message")
+	}
+
+	if got := parseThreadTag(msg.Command); got != "$AbCdEf123" {
+		t.Fatalf("expected case-preserved thread tag %q, got %q", "$AbCdEf123", got)
+	}
+
+	hexMsg := irc.ParseMessage("@+typing=active;+draft/thread=abc TAGMSG #general")
+	if hexMsg == nil {
+		t.Fatal("expected parsed hex tag message")
+	}
+
+	if got := parseThreadTag(hexMsg.Command); got != "abc" {
+		t.Fatalf("expected lowercase hex thread tag %q, got %q", "abc", got)
+	}
+
+	plain := irc.ParseMessage("privmsg #general :hello")
+	if plain == nil || plain.Command != irc.PRIVMSG {
+		t.Fatalf("expected regular command to remain uppercased, got %#v", plain)
+	}
+
+	if prefixOnly := irc.ParseMessage(":prefix "); prefixOnly != nil {
+		t.Fatalf("expected prefix-only IRC line to return nil, got %#v", prefixOnly)
+	}
+}
+
+func TestSanitizeNickAndEncodeTrailingCRLF(t *testing.T) {
+	if got := sanitizeNick("ali\r\nce\x00\tbob", false); got != "ali--ce--bob" {
+		t.Fatalf("expected control chars replaced in nick, got %q", got)
+	}
+
+	br := &replayTestBridge{protocol: serviceMattermost}
+	u, rec := newRecordingTestUserBridge(t, "", br)
+
+	err := u.Encode(&irc.Message{
+		Command:  irc.PRIVMSG,
+		Params:   []string{"#general"},
+		Trailing: "\x01ACTION line1\r\nINJECTED\x00\x01",
+	})
+	if err != nil {
+		t.Fatalf("Encode failed: %v", err)
+	}
+
+	got := rec.take()
+	want := "PRIVMSG #general :\x01ACTION line1  INJECTED \x01\r\n"
+
+	if got != want {
+		t.Fatalf("expected CRLF/NUL sanitized while preserving CTCP, got %q want %q", got, want)
+	}
+}
+
+func TestNumericErrorRepliesIncludeClientTarget(t *testing.T) {
+	br := &replayTestBridge{protocol: serviceMattermost}
+	u, rec := newRecordingTestUserBridge(t, "", br)
+
+	cmds := DefaultCommands()
+
+	err := cmds.Run(u.Srv, u, &irc.Message{Command: irc.JOIN})
+	if err != nil {
+		t.Fatalf("Run JOIN without params failed: %v", err)
+	}
+
+	if got, want := rec.take(), ":matterircd 461 "+u.Nick+" JOIN :Not enough parameters\r\n"; got != want {
+		t.Fatalf("ERR_NEEDMOREPARAMS mismatch: got %q want %q", got, want)
+	}
+
+	err = CmdPart(u.Srv, u, &irc.Message{Command: irc.PART, Params: []string{"#missing"}})
+	if err != nil {
+		t.Fatalf("CmdPart failed: %v", err)
+	}
+
+	if got, want := rec.take(), ":matterircd 403 "+u.Nick+" #missing :No such channel\r\n"; got != want {
+		t.Fatalf("ERR_NOSUCHCHANNEL mismatch: got %q want %q", got, want)
+	}
+
+	err = CmdWhois(u.Srv, u, &irc.Message{Command: irc.WHOIS, Params: []string{"nobody"}})
+	if err != nil {
+		t.Fatalf("CmdWhois failed: %v", err)
+	}
+
+	if got, want := rec.take(), ":matterircd 401 "+u.Nick+" nobody :No such nick/channel\r\n"; got != want {
+		t.Fatalf("ERR_NOSUCHNICK mismatch: got %q want %q", got, want)
+	}
+}
+
+func TestModeUserAndMissingNamesWhoTerminators(t *testing.T) {
+	br := &replayTestBridge{protocol: serviceMattermost}
+	u, rec := newRecordingTestUserBridge(t, "", br)
+
+	err := CmdMode(u.Srv, u, &irc.Message{Command: irc.MODE, Params: []string{u.Nick}})
+	if err != nil {
+		t.Fatalf("CmdMode user failed: %v", err)
+	}
+
+	if got, want := rec.take(), ":matterircd 221 "+u.Nick+" +\r\n"; got != want {
+		t.Fatalf("RPL_UMODEIS mismatch: got %q want %q", got, want)
+	}
+
+	err = CmdNames(u.Srv, u, &irc.Message{Command: irc.NAMES, Params: []string{"#missing"}})
+	if err != nil {
+		t.Fatalf("CmdNames missing failed: %v", err)
+	}
+
+	if got, want := rec.take(), ":matterircd 366 "+u.Nick+" #missing :End of /NAMES list.\r\n"; got != want {
+		t.Fatalf("RPL_ENDOFNAMES mismatch: got %q want %q", got, want)
+	}
+
+	err = CmdWho(u.Srv, u, &irc.Message{Command: irc.WHO, Params: []string{"#missing"}})
+	if err != nil {
+		t.Fatalf("CmdWho missing failed: %v", err)
+	}
+
+	if got, want := rec.take(), ":matterircd 315 "+u.Nick+" #missing :End of /WHO list.\r\n"; got != want {
+		t.Fatalf("RPL_ENDOFWHO mismatch: got %q want %q", got, want)
+	}
+}
+
+func TestCmdCapStructuredWireFormat(t *testing.T) {
+	br := &replayTestBridge{protocol: serviceMattermost}
+	u, rec := newRecordingTestUserBridge(t, "", br)
+
+	_ = CmdCap(u.Srv, u, &irc.Message{Command: irc.CAP, Params: []string{irc.CAP_LS}})
+
+	if got, want := rec.take(), ":matterircd CAP * LS :message-tags server-time\r\n"; got != want {
+		t.Fatalf("CAP LS mismatch: got %q want %q", got, want)
+	}
+
+	_ = CmdCap(u.Srv, u, &irc.Message{Command: irc.CAP, Params: []string{irc.CAP_LIST}})
+
+	if got, want := rec.take(), ":matterircd CAP * LIST :\r\n"; got != want {
+		t.Fatalf("CAP LIST empty mismatch: got %q want %q", got, want)
+	}
+
+	_ = CmdCap(u.Srv, u, &irc.Message{Command: irc.CAP, Params: []string{irc.CAP_REQ}, Trailing: "message-tags"})
+
+	if got, want := rec.take(), ":matterircd CAP * ACK :message-tags\r\n"; got != want {
+		t.Fatalf("CAP ACK mismatch: got %q want %q", got, want)
+	}
+}
+
+func TestSendNamesResponseRespectsWireBudgetAndHasUserCaseInsensitive(t *testing.T) {
+	br := &replayTestBridge{protocol: serviceMattermost}
+	u, rec := newRecordingTestUserBridge(t, "", br)
+
+	srv, ok := u.Srv.(*server)
+	if !ok {
+		t.Fatal("expected *server")
+	}
+
+	srv.Lock()
+	srv.u = u
+	srv.Unlock()
+
+	longChanName := "#" + strings.Repeat("a", 200)
+	ch := u.Srv.ChannelWithName("ch1", longChanName)
+
+	users := make([]*User, 0, 20)
+
+	for i := range 20 {
+		g := u.CreateUserFromInfo(&bridge.UserInfo{
+			Nick:  fmt.Sprintf("nick%02d_%s", i, strings.Repeat("x", 20)),
+			User:  fmt.Sprintf("u%d", i),
+			Ghost: true,
+		})
+		users = append(users, g)
+	}
+
+	err := ch.BatchJoin(users)
+	if err != nil {
+		t.Fatalf("BatchJoin failed: %v", err)
+	}
+
+	err = ch.SendNamesResponse(u)
+	if err != nil {
+		t.Fatalf("SendNamesResponse failed: %v", err)
+	}
+
+	raw := rec.take()
+	for line := range strings.SplitSeq(strings.TrimSuffix(raw, "\r\n"), "\r\n") {
+		if len(line)+2 > 512 {
+			t.Fatalf("NAMES reply exceeded 512 bytes (%d): %q", len(line)+2, line)
+		}
+	}
+
+	// Case-insensitive HasUser fallback
+	alice := u.CreateUserFromInfo(&bridge.UserInfo{Nick: "alice", User: "alice-id", Ghost: true})
+
+	if got, found := u.Srv.HasUser("ALICE"); !found || got != alice {
+		t.Fatalf("expected case-insensitive HasUser match for ALICE, got %v (found=%v)", got, found)
+	}
+
+	// Ambiguous folded match must be rejected while exact match still succeeds
+	aliceUpper := u.CreateUserFromInfo(&bridge.UserInfo{Nick: "Alice", User: "alice-upper-id", Ghost: true})
+
+	if _, found := u.Srv.HasUser("ALICE"); found {
+		t.Fatal("expected ambiguous folded HasUser(\"ALICE\") to return false")
+	}
+
+	if got, found := u.Srv.HasUser("Alice"); !found || got != aliceUpper {
+		t.Fatalf("expected exact HasUser(\"Alice\") to still match, got %v (found=%v)", got, found)
+	}
+
+	// MODE targeting another user must return 502 ERR_USERSDONTMATCH
+	err = CmdMode(u.Srv, u, &irc.Message{Command: irc.MODE, Params: []string{"alice"}})
+	if err != nil {
+		t.Fatalf("CmdMode other user failed: %v", err)
+	}
+
+	if got, want := rec.take(), ":matterircd 502 "+u.Nick+" :Cannot change mode for other users\r\n"; got != want {
+		t.Fatalf("ERR_USERSDONTMATCH mismatch: got %q want %q", got, want)
 	}
 }
