@@ -186,7 +186,7 @@ func (ch *channel) Part(u *User, text string) {
 		_ = u.Encode(&irc.Message{
 			Prefix:   ch.Prefix(),
 			Command:  irc.ERR_NOTONCHANNEL,
-			Params:   []string{ch.name},
+			Params:   []string{nickOrStar(u), ch.name},
 			Trailing: "User not on that channel",
 		})
 

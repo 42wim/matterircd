@@ -3542,3 +3542,37 @@ func TestSanitizeNickAndEncodeTrailingCRLF(t *testing.T) {
 		t.Fatalf("expected CRLF/NUL sanitized while preserving CTCP, got %q want %q", got, want)
 	}
 }
+
+func TestNumericErrorRepliesIncludeClientTarget(t *testing.T) {
+	br := &replayTestBridge{protocol: serviceMattermost}
+	u, rec := newRecordingTestUserBridge(t, "", br)
+
+	cmds := DefaultCommands()
+
+	err := cmds.Run(u.Srv, u, &irc.Message{Command: irc.JOIN})
+	if err != nil {
+		t.Fatalf("Run JOIN without params failed: %v", err)
+	}
+
+	if got, want := rec.take(), ":matterircd 461 "+u.Nick+" JOIN :Not enough parameters\r\n"; got != want {
+		t.Fatalf("ERR_NEEDMOREPARAMS mismatch: got %q want %q", got, want)
+	}
+
+	err = CmdPart(u.Srv, u, &irc.Message{Command: irc.PART, Params: []string{"#missing"}})
+	if err != nil {
+		t.Fatalf("CmdPart failed: %v", err)
+	}
+
+	if got, want := rec.take(), ":matterircd 403 "+u.Nick+" #missing :No such channel\r\n"; got != want {
+		t.Fatalf("ERR_NOSUCHCHANNEL mismatch: got %q want %q", got, want)
+	}
+
+	err = CmdWhois(u.Srv, u, &irc.Message{Command: irc.WHOIS, Params: []string{"nobody"}})
+	if err != nil {
+		t.Fatalf("CmdWhois failed: %v", err)
+	}
+
+	if got, want := rec.take(), ":matterircd 401 "+u.Nick+" nobody :No such nick/channel\r\n"; got != want {
+		t.Fatalf("ERR_NOSUCHNICK mismatch: got %q want %q", got, want)
+	}
+}

@@ -270,7 +270,7 @@ func (s *server) RenameUser(u *User, newNick string) bool {
 	s.Lock()
 	if _, exists := s.users[ID(newNick)]; exists {
 		s.Unlock()
-		_ = s.EncodeMessage(u, irc.ERR_NICKNAMEINUSE, []string{newNick}, "Nickname is already in use")
+		_ = s.EncodeMessage(u, irc.ERR_NICKNAMEINUSE, []string{nickOrStar(u), newNick}, "Nickname is already in use")
 
 		return false
 	}
@@ -837,7 +837,7 @@ outerloop:
 
 			ok = s.add(u)
 			if !ok {
-				_ = s.EncodeMessage(u, irc.ERR_NICKNAMEINUSE, []string{u.Nick}, "Nickname is already in use")
+				_ = s.EncodeMessage(u, irc.ERR_NICKNAMEINUSE, []string{nickOrStar(u), u.Nick}, "Nickname is already in use")
 				continue
 			}
 

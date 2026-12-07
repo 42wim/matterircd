@@ -577,7 +577,7 @@ func CmdNick(s Server, u *User, msg *irc.Message) error {
 	// only update mattermost nick if we're logged in
 	err := u.br.Nick(u.ctx, msg.Params[0])
 	if err != nil {
-		_ = s.EncodeMessage(u, irc.ERR_ERRONEUSNICKNAME, []string{u.Nick}, "Erroneous nickname")
+		_ = s.EncodeMessage(u, irc.ERR_ERRONEUSNICKNAME, []string{nickOrStar(u), msg.Params[0]}, "Erroneous nickname")
 		return err
 	}
 
@@ -599,7 +599,7 @@ func CmdPart(s Server, u *User, msg *irc.Message) error {
 
 		ch, exists := s.HasChannel(chName)
 		if !exists {
-			err = s.EncodeMessage(u, irc.ERR_NOSUCHCHANNEL, []string{chName}, "No such channel")
+			err = s.EncodeMessage(u, irc.ERR_NOSUCHCHANNEL, []string{nickOrStar(u), chName}, "No such channel")
 			continue
 		}
 		// first part on irc
@@ -2161,7 +2161,7 @@ func CmdTopic(s Server, u *User, msg *irc.Message) error {
 
 			err := u.br.SetTopic(u.ctx, ch.ID(), newTopic)
 			if err != nil {
-				return s.EncodeMessage(u, irc.ERR_CHANOPRIVSNEEDED, msg.Params, err.Error())
+				return s.EncodeMessage(u, irc.ERR_CHANOPRIVSNEEDED, []string{nickOrStar(u), channelname}, err.Error())
 			}
 
 			ch.Topic(u, u.formatTopic(newTopic))
@@ -2194,7 +2194,7 @@ func CmdTopic(s Server, u *User, msg *irc.Message) error {
 	if toUser, exists := s.HasUser(channelname); exists { //nolint:nestif
 		dmChannelID := u.br.GetDMChannelID(u.ctx, toUser.User)
 		if dmChannelID == "" {
-			return s.EncodeMessage(u, irc.ERR_NOSUCHNICK, msg.Params, "No such nick/channel")
+			return s.EncodeMessage(u, irc.ERR_NOSUCHNICK, []string{nickOrStar(u), channelname}, "No such nick/channel")
 		}
 
 		if msg.Trailing != "" || msg.EmptyTrailing {
@@ -2203,7 +2203,7 @@ func CmdTopic(s Server, u *User, msg *irc.Message) error {
 
 			err := u.br.SetTopic(u.ctx, dmChannelID, newTopic)
 			if err != nil {
-				return s.EncodeMessage(u, irc.ERR_CHANOPRIVSNEEDED, msg.Params, err.Error())
+				return s.EncodeMessage(u, irc.ERR_CHANOPRIVSNEEDED, []string{nickOrStar(u), channelname}, err.Error())
 			}
 
 			_ = u.pushDMTopic(dmChannelID, toUser.Nick, newTopic, true)
@@ -2222,10 +2222,10 @@ func CmdTopic(s Server, u *User, msg *irc.Message) error {
 	}
 
 	if strings.HasPrefix(channelname, "#") || strings.HasPrefix(channelname, "&") {
-		return s.EncodeMessage(u, irc.ERR_NOSUCHCHANNEL, []string{channelname}, "No such channel")
+		return s.EncodeMessage(u, irc.ERR_NOSUCHCHANNEL, []string{nickOrStar(u), channelname}, "No such channel")
 	}
 
-	return s.EncodeMessage(u, irc.ERR_NOSUCHNICK, msg.Params, "No such nick/channel")
+	return s.EncodeMessage(u, irc.ERR_NOSUCHNICK, []string{nickOrStar(u), channelname}, "No such nick/channel")
 }
 
 // CmdWho is a handler for the /WHO command.
@@ -2542,7 +2542,7 @@ func CmdWhois(s Server, u *User, msg *irc.Message) error {
 		return u.Encode(r...)
 	}
 
-	return s.EncodeMessage(u, irc.ERR_NOSUCHNICK, msg.Params, "No such nick/channel")
+	return s.EncodeMessage(u, irc.ERR_NOSUCHNICK, []string{nickOrStar(u), who}, "No such nick/channel")
 }
 
 //nolint:funlen,gocyclo
