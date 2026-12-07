@@ -214,6 +214,8 @@ const (
 	writeEnqueueTimeout  = 30 * time.Second
 )
 
+var decodeDrainTimeout = time.Second
+
 var (
 	errWriteClosed    = errors.New("irc outbound writer closed")
 	errWriteQueueFull = errors.New("irc outbound write queue full")
@@ -825,7 +827,13 @@ func (u *User) Decode() {
 
 	wg.Add(1)
 
+	var ctxDone <-chan struct{}
+	if u.ctx != nil {
+		ctxDone = u.ctx.Done()
+	}
+
 	closing := make(chan struct{})
+	abortDrain := make(chan struct{})
 
 	go func(buffer chan *irc.Message) {
 		defer wg.Done()
@@ -851,8 +859,11 @@ func (u *User) Decode() {
 				select {
 				case u.DecodeCh <- msg:
 					return true
+				case <-abortDrain:
+					drainTimedOut = true
+					return false
 				case <-closing:
-					drainTimer = time.NewTimer(time.Second)
+					drainTimer = time.NewTimer(decodeDrainTimeout)
 					drainC = drainTimer.C
 				}
 			}
@@ -860,6 +871,9 @@ func (u *User) Decode() {
 			select {
 			case u.DecodeCh <- msg:
 				return true
+			case <-abortDrain:
+				drainTimedOut = true
+				return false
 			case <-drainC:
 				drainTimedOut = true
 
@@ -1036,12 +1050,52 @@ func (u *User) Decode() {
 		}
 	}(buffer)
 
+	stopBuffer := func(abort bool) {
+		if abort {
+			close(abortDrain)
+		}
+
+		close(closing)
+		close(buffer)
+		wg.Wait()
+	}
+
+	enqueueBuffer := func(msg *irc.Message) bool {
+		select {
+		case buffer <- msg:
+			return true
+		default:
+		}
+
+		enqueueTimer := time.NewTimer(decodeDrainTimeout)
+		defer enqueueTimer.Stop()
+
+		select {
+		case buffer <- msg:
+			return true
+		case <-ctxDone:
+			return false
+		case <-enqueueTimer.C:
+			logger.Warnf("timed out enqueueing decode buffer for %s", u.Nick)
+
+			return false
+		}
+	}
+
+	sendDirect := func(msg *irc.Message) bool {
+		select {
+		case u.DecodeCh <- msg:
+			return true
+		case <-ctxDone:
+			return false
+		}
+	}
+
+decodeLoop:
 	for {
 		msg, err := u.Conn.Decode()
 		if err != nil {
-			close(closing)
-			close(buffer)
-			wg.Wait()
+			stopBuffer(false)
 
 			// The message that was held has been handed over by now, but handle() may not have
 			// queued it yet and Quit has to wait for it. handle() only takes this empty message
@@ -1049,7 +1103,7 @@ func (u *User) Decode() {
 			if u.DecodeCh != nil && !drainTimedOut {
 				select {
 				case u.DecodeCh <- nil:
-				case <-time.After(1 * time.Second):
+				case <-time.After(decodeDrainTimeout):
 				}
 			}
 
@@ -1084,15 +1138,24 @@ func (u *User) Decode() {
 		case irc.PRIVMSG, irc.QUIT, irc.PART:
 			logger.Debugf("B: %#v", dmsg)
 
-			buffer <- msg
+			if !enqueueBuffer(msg) {
+				stopBuffer(true)
+				break decodeLoop
+			}
 		case irc.PING, irc.MODE:
 			logger.Trace(dmsg)
 
-			u.DecodeCh <- msg
+			if !sendDirect(msg) {
+				stopBuffer(true)
+				break decodeLoop
+			}
 		default:
 			logger.Debug(dmsg)
 
-			u.DecodeCh <- msg
+			if !sendDirect(msg) {
+				stopBuffer(true)
+				break decodeLoop
+			}
 		}
 	}
 

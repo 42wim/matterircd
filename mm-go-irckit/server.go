@@ -471,6 +471,7 @@ func (s *server) Quit(u *User, message string) {
 	if br != nil {
 		_ = br.Logout(u.ctx)
 
+		u.stopSyncWorkers()
 		u.stopEventLoop()
 		u.finishOutboundSession()
 		u.flushLastViewedAt()
@@ -763,7 +764,10 @@ func (s *server) handshake(u *User) error {
 outerloop:
 	for {
 		select {
-		case msg := <-u.DecodeCh:
+		case msg, ok := <-u.DecodeCh:
+			if !ok {
+				return ErrHandshakeFailed
+			}
 			// fmt.Printf("in handshake %#v\n", msg)
 			i--
 			// Consume N messages then give up.
@@ -827,7 +831,7 @@ outerloop:
 				u.Nick = u.Nick[:s.config.MaxNickLen]
 			}
 
-			ok := s.add(u)
+			ok = s.add(u)
 			if !ok {
 				_ = s.EncodeMessage(u, irc.ERR_NICKNAMEINUSE, []string{u.Nick}, "Nickname is already in use")
 				continue
@@ -849,7 +853,11 @@ outerloop:
 		postWelcomeLoop:
 			for {
 				select {
-				case postMsg := <-u.DecodeCh:
+				case postMsg, ok := <-u.DecodeCh:
+					if !ok {
+						return ErrHandshakeFailed
+					}
+
 					if postMsg == nil {
 						break postWelcomeLoop
 					}
@@ -877,6 +885,8 @@ outerloop:
 
 				case <-drainTimer.C:
 					break postWelcomeLoop
+				case <-handshakeTimer.C:
+					return ErrHandshakeFailed
 				}
 			}
 
@@ -945,7 +955,7 @@ func (s *server) sweep(u *User) {
 	var emptied []Channel
 
 	for ch := range uniqueChannels {
-		if evictIfOnlyGhosts(ch) {
+		if evictAndMarkUnlinkedIfOnlyGhosts(ch) {
 			emptied = append(emptied, ch)
 		}
 	}

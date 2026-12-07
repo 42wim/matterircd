@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"os"
@@ -3160,8 +3161,252 @@ func TestSyncHelpersSafeDuringConcurrentLogout(t *testing.T) {
 		_ = u.sharedCfgFor(br)
 		_ = u.hasSharedCfg()
 		_ = u.sharedCfg()
-		_ = u.syncChannelFor(br, chInfo.ID, "#general")
+		_ = u.syncChannelFor(context.Background(), br, chInfo.ID, "#general")
 	}
 
 	wg.Wait()
+}
+
+func TestUnlinkedChannelRejectsJoinAndCmdJoinUsesFreshChannel(t *testing.T) {
+	base := &replayTestBridge{
+		protocol: serviceMattermost,
+		channels: []*bridge.ChannelInfo{{ID: "ch1", Name: "general"}},
+	}
+
+	u, _ := newTestUserBridge(t, "", base)
+
+	srv, ok := u.Srv.(*server)
+	if !ok {
+		t.Fatal("expected *server")
+	}
+
+	srv.Lock()
+	srv.u = u
+	srv.Unlock()
+
+	oldCh := u.Srv.ChannelWithName("ch1", "#general")
+	if !retireIfOnlyGhosts(oldCh) {
+		t.Fatal("expected retireIfOnlyGhosts to succeed on empty channel")
+	}
+
+	err := oldCh.Join(u)
+	if !errors.Is(err, errChannelUnlinked) {
+		t.Fatalf("expected errChannelUnlinked from Join on retired channel, got %v", err)
+	}
+
+	if u.NumChannels() != 0 {
+		t.Fatalf("expected unlinked channel not to be retained in u.channels, got %d", u.NumChannels())
+	}
+
+	err = oldCh.BatchJoin([]*User{u})
+	if !errors.Is(err, errChannelUnlinked) {
+		t.Fatalf("expected errChannelUnlinked from BatchJoin on retired channel, got %v", err)
+	}
+
+	joinActiveChannel(u.Srv, u, "ch1")
+
+	liveCh, exists := u.Srv.HasChannel("ch1")
+	if !exists || liveCh == oldCh {
+		t.Fatal("expected joinActiveChannel to join a fresh live channel")
+	}
+
+	if !liveCh.HasUser(u) {
+		t.Fatal("expected user to be in the fresh live channel")
+	}
+}
+
+type blockingSyncBridge struct {
+	*replayTestBridge
+
+	started chan struct{}
+	release chan struct{}
+}
+
+func (b *blockingSyncBridge) GetChannelUsers(ctx context.Context, _ string) ([]*bridge.UserInfo, error) {
+	select {
+	case <-b.started:
+	default:
+		close(b.started)
+	}
+
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-b.release:
+		return []*bridge.UserInfo{{User: "u2", Nick: "bob", Ghost: true}}, nil
+	}
+}
+
+func (b *blockingSyncBridge) IsChannelMember(_ string) bool  { return true }
+func (b *blockingSyncBridge) Logout(_ context.Context) error { return nil }
+
+func TestLogoutCancelsAndWaitsForSyncWorkers(t *testing.T) {
+	base := &replayTestBridge{
+		protocol: serviceMattermost,
+		channels: []*bridge.ChannelInfo{{ID: "ch1", Name: "general"}},
+	}
+
+	br := &blockingSyncBridge{
+		replayTestBridge: base,
+		started:          make(chan struct{}),
+		release:          make(chan struct{}),
+	}
+
+	u, _ := newTestUserBridge(t, "", base)
+
+	u.eventLoopMutex.Lock()
+	u.br = br
+	u.beginBridgeSessionLocked()
+	u.eventLoopMutex.Unlock()
+
+	srv, ok := u.Srv.(*server)
+	if !ok {
+		t.Fatal("expected *server")
+	}
+
+	srv.Lock()
+	srv.u = u
+	srv.Unlock()
+
+	workerDone := make(chan error, 1)
+
+	started := u.startSyncTask(br, func(ctx context.Context) {
+		workerDone <- u.syncChannelFor(ctx, br, "ch1", "#general")
+	})
+	if !started {
+		t.Fatal("expected startSyncTask to start worker")
+	}
+
+	<-br.started
+
+	err := u.logoutFrom(serviceMattermost)
+	if err != nil {
+		t.Fatalf("logoutFrom failed: %v", err)
+	}
+
+	select {
+	case syncErr := <-workerDone:
+		if !errors.Is(syncErr, context.Canceled) {
+			t.Fatalf("expected context.Canceled from syncChannelFor on logout, got %v", syncErr)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("sync worker did not finish before logoutFrom returned")
+	}
+
+	if u.NumChannels() != 0 {
+		t.Fatalf("expected no channels after logout, got %d", u.NumChannels())
+	}
+}
+
+func TestHandshakePostWelcomeLoopRespectsHandshakeTimeout(t *testing.T) {
+	br := &replayTestBridge{protocol: serviceMattermost}
+	u, _ := newTestUserBridge(t, "HandshakeTimeout=1\n", br)
+
+	// Handshake runs before bridge login, so u.br is nil.
+	u.eventLoopMutex.Lock()
+	u.br = nil
+	u.eventLoopMutex.Unlock()
+
+	srv, ok := u.Srv.(*server)
+	if !ok {
+		t.Fatal("expected *server")
+	}
+
+	clientConn, serverConn := net.Pipe()
+
+	t.Cleanup(func() {
+		_ = clientConn.Close()
+		_ = serverConn.Close()
+	})
+
+	u.Conn = &conn{
+		Conn:    serverConn,
+		Encoder: irc.NewEncoder(serverConn),
+		Decoder: irc.NewDecoder(serverConn),
+	}
+
+	stopClient := make(chan struct{})
+	defer close(stopClient)
+
+	go func() {
+		// Drain server responses so welcome writes never block.
+		buf := make([]byte, 4096)
+		for {
+			_, err := clientConn.Read(buf)
+			if err != nil {
+				return
+			}
+		}
+	}()
+
+	go func() {
+		_, _ = clientConn.Write([]byte("NICK alice\r\nUSER alice 0 * :Alice\r\n"))
+
+		ticker := time.NewTicker(30 * time.Millisecond)
+		defer ticker.Stop()
+
+		for i := 0; ; i++ {
+			select {
+			case <-stopClient:
+				return
+			case <-ticker.C:
+				_, err := fmt.Fprintf(clientConn, "JOIN #ch%d\r\n", i)
+				if err != nil {
+					return
+				}
+			}
+		}
+	}()
+
+	start := time.Now()
+	err := srv.handshake(u)
+
+	_ = clientConn.Close()
+	_ = serverConn.Close()
+
+	// Drain DecodeCh until Decode closes it so no background goroutine outlives the test.
+	for range u.DecodeCh {
+	}
+
+	if !errors.Is(err, ErrHandshakeFailed) {
+		t.Fatalf("expected ErrHandshakeFailed when postWelcomeLoop exceeds HandshakeTimeout, got %v", err)
+	}
+
+	if elapsed := time.Since(start); elapsed > 2500*time.Millisecond {
+		t.Fatalf("handshake took %s, expected ~1s bound", elapsed)
+	}
+}
+
+func TestDecodeBoundedBurstBeyondBufferCapacityWithoutReader(t *testing.T) {
+	br := &replayTestBridge{protocol: serviceMattermost}
+	u, _ := newTestUserBridge(t, "", br)
+
+	msgs := make([]*irc.Message, 520)
+	for i := range msgs {
+		msgs[i] = &irc.Message{Command: irc.PART, Params: []string{fmt.Sprintf("#ch%d", i)}}
+	}
+
+	u.Conn = &scriptedDecodeConn{msgs: msgs}
+
+	start := time.Now()
+	done := make(chan struct{})
+
+	go func() {
+		defer close(done)
+
+		u.Decode()
+	}()
+
+	select {
+	case <-done:
+		if elapsed := time.Since(start); elapsed >= 2500*time.Millisecond {
+			t.Fatalf("Decode took %s on 520-PART burst, expected ~1s bound", elapsed)
+		}
+
+		if u.ctx.Err() == nil {
+			t.Fatal("expected u.ctx to be canceled after Decode aborted on full buffer")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("Decode deadlocked on 520-PART burst with no DecodeCh reader")
+	}
 }
