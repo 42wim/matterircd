@@ -287,12 +287,13 @@ func (m *Message) Len() (length int) {
 // exceeding the length limit.
 func (m *Message) Bytes() []byte {
 
-	buffer := new(bytes.Buffer)
+	var buffer bytes.Buffer
+	buffer.Grow(m.Len())
 
 	// Message prefix
 	if m.Prefix != nil {
 		buffer.WriteByte(prefix)
-		m.Prefix.writeTo(buffer)
+		m.Prefix.writeTo(&buffer)
 		buffer.WriteByte(space)
 	}
 
@@ -300,9 +301,9 @@ func (m *Message) Bytes() []byte {
 	buffer.WriteString(m.Command)
 
 	// Space separated list of arguments
-	if len(m.Params) > 0 {
+	for _, param := range m.Params {
 		buffer.WriteByte(space)
-		buffer.WriteString(strings.Join(m.Params, string(space)))
+		buffer.WriteString(param)
 	}
 
 	if len(m.Trailing) > 0 || m.EmptyTrailing {
