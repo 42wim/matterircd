@@ -596,6 +596,11 @@ func CmdPart(s Server, u *User, msg *irc.Message) error {
 				ch.Part(k, "")
 			}
 		}
+
+		if !u.br.BridgeConfig().PartFake {
+			u.clearChannelState(ch.ID())
+			ch.Unlink()
+		}
 	}
 
 	return err

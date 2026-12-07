@@ -1228,6 +1228,10 @@ func (u *User) handleChannelRemoveEvent(sessionGen uint64, event *bridge.Channel
 				ch.Part(u, event.Text)
 			}
 
+			evictIfOnlyGhosts(ch)
+			u.clearChannelState(event.ChannelID)
+			ch.Unlink()
+
 			continue
 		}
 
@@ -3917,6 +3921,7 @@ func (u *User) loginTo(protocol string) error {
 		u.flushLastViewedAt()
 		u.saveGlobalLastEventTime(u.lastEventTime.Load())
 		u.resetReplayState()
+		u.resetSessionState()
 
 		u.eventLoopMutex.Lock()
 		if u.br == prevBr {
@@ -3989,6 +3994,7 @@ func (u *User) loginTo(protocol string) error {
 		u.flushLastViewedAt()
 		u.saveGlobalLastEventTime(u.lastEventTime.Load())
 		u.resetReplayState()
+		u.resetSessionState()
 
 		u.eventLoopMutex.Lock()
 		if u.br == br {
@@ -4078,16 +4084,7 @@ func (u *User) logoutFrom(protocol string) error {
 	}
 
 	u.resetReplayState()
-
-	u.dmTopicMu.Lock()
-	clear(u.dmTopicPushed)
-	u.dmTopicMu.Unlock()
-
-	u.msgLastMutex.Lock()
-	clear(u.msgLastRecv)
-	u.msgLastMutex.Unlock()
-
-	u.clearRepliedThreadsCache()
+	u.resetSessionState()
 
 	u.Srv.Logout(u)
 	u.createLoginServices()
@@ -4672,6 +4669,42 @@ func (u *User) clearChannelState(channelID string) {
 	u.dmTopicMu.Lock()
 	delete(u.dmTopicPushed, channelID)
 	u.dmTopicMu.Unlock()
+
+	u.repliedMu.Lock()
+	if _, ok := u.repliedThreads[channelID]; ok {
+		delete(u.repliedThreads, channelID)
+		u.repliedDirty = true
+	}
+	u.repliedMu.Unlock()
+}
+
+func (u *User) resetSessionState() {
+	u.msgMapMutex.Lock()
+	clear(u.msgMap)
+	u.msgMapIndexMutex.Lock()
+	clear(u.msgMapIndex)
+	u.msgMapIndexMutex.Unlock()
+	u.msgCounterMutex.Lock()
+	clear(u.msgCounter)
+	u.msgCounterMutex.Unlock()
+	u.msgMapMutex.Unlock()
+
+	u.msgLastMutex.Lock()
+	clear(u.msgLast)
+	clear(u.msgPrev)
+	clear(u.msgLastRecv)
+	u.lastSent = [3]string{}
+	u.msgLastMutex.Unlock()
+
+	u.updateCounterMutex.Lock()
+	clear(u.updateCounter)
+	u.updateCounterMutex.Unlock()
+
+	u.dmTopicMu.Lock()
+	clear(u.dmTopicPushed)
+	u.dmTopicMu.Unlock()
+
+	u.clearRepliedThreadsCache()
 }
 
 func (u *User) currentLastViewedTarget() (lastViewedTarget, bool) {

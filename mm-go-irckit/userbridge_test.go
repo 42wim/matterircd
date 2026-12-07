@@ -2856,3 +2856,119 @@ func TestPruneUpdateCounter(t *testing.T) {
 		t.Fatal("expected fresh updateCounter entry to be retained")
 	}
 }
+
+func TestClearChannelStateAndResetSessionState(t *testing.T) {
+	br := &replayTestBridge{protocol: serviceMattermost}
+	u, _ := newTestUserBridge(t, "", br)
+
+	_ = u.getMsgCounterHex("ch1", "post1")
+	_ = u.getMsgCounterHex("ch2", "post2")
+	u.setMsgLast("ch1", "post1", "root1")
+	u.setMsgLast("ch2", "post2", "root2")
+	u.setMsgLastRecv("ch1", "recv1", "")
+	u.recordDMTopic("ch1", "topic1")
+
+	u.updateCounterMutex.Lock()
+	u.updateCounter["ch1"] = time.Now()
+	u.updateCounter["ch2"] = time.Now()
+	u.updateCounterMutex.Unlock()
+
+	u.repliedMu.Lock()
+	u.repliedThreads["ch1"] = []string{"t1"}
+	u.repliedThreads["ch2"] = []string{"t2"}
+	u.repliedDirty = false
+	u.repliedMu.Unlock()
+
+	u.clearChannelState("ch1")
+
+	if u.getPostIDFromHex("ch1", "001") != "" {
+		t.Fatal("expected ch1 msgMapIndex to be cleared")
+	}
+
+	if u.getPostIDFromHex("ch2", "001") != "post2" {
+		t.Fatal("expected ch2 msgMapIndex to be preserved")
+	}
+
+	u.repliedMu.Lock()
+	_, hasCh1Replied := u.repliedThreads["ch1"]
+	dirty := u.repliedDirty
+	u.repliedMu.Unlock()
+
+	if hasCh1Replied || !dirty {
+		t.Fatalf("expected ch1 repliedThreads cleared and dirty=true, got has=%v dirty=%v", hasCh1Replied, dirty)
+	}
+
+	u.resetSessionState()
+
+	if u.getPostIDFromHex("ch2", "001") != "" {
+		t.Fatal("expected ch2 msgMapIndex to be cleared after resetSessionState")
+	}
+
+	msgID, threadID, targetID := u.getLastSent()
+	if msgID != "" || threadID != "" || targetID != "" {
+		t.Fatalf("expected lastSent cleared, got %q %q %q", msgID, threadID, targetID)
+	}
+
+	u.repliedMu.Lock()
+	repliedLen := len(u.repliedThreads)
+	u.repliedMu.Unlock()
+
+	if repliedLen != 0 {
+		t.Fatalf("expected repliedThreads empty after resetSessionState, got %d", repliedLen)
+	}
+}
+
+func TestHandleChannelRemoveEventSelfCleansChannel(t *testing.T) {
+	br := &replayTestBridge{
+		protocol: serviceMattermost,
+		channels: []*bridge.ChannelInfo{
+			{ID: "ch1", Name: "general"},
+		},
+	}
+
+	u, _ := newTestUserBridge(t, "", br)
+
+	ch := u.Srv.ChannelWithName("ch1", "#general")
+
+	err := ch.Join(u)
+	if err != nil {
+		t.Fatalf("Join user failed: %v", err)
+	}
+
+	ghost := u.CreateUserFromInfo(&bridge.UserInfo{
+		Nick:  "bob",
+		User:  "bob-id",
+		Ghost: true,
+	})
+
+	err = ch.Join(ghost)
+	if err != nil {
+		t.Fatalf("Join ghost failed: %v", err)
+	}
+
+	_ = u.getMsgCounterHex("ch1", "post1")
+
+	ok := u.handleChannelRemoveEvent(u.writeSessionGen.Load(), &bridge.ChannelRemoveEvent{
+		ChannelID: "ch1",
+		Removed:   []*bridge.UserInfo{{User: u.User, Nick: u.Nick, Me: true}},
+	})
+	if !ok {
+		t.Fatal("expected handleChannelRemoveEvent to return true")
+	}
+
+	if ch.Len() != 0 {
+		t.Fatalf("expected channel to be empty after self-remove, got %d", ch.Len())
+	}
+
+	if ghost.NumChannels() != 0 {
+		t.Fatalf("expected ghost evicted after self-remove, still in %d channel(s)", ghost.NumChannels())
+	}
+
+	if _, exists := u.Srv.HasChannel("ch1"); exists {
+		t.Fatal("expected channel to be unlinked after self-remove")
+	}
+
+	if u.getPostIDFromHex("ch1", "001") != "" {
+		t.Fatal("expected per-channel msgMap state cleared after self-remove")
+	}
+}
