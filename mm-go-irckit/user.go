@@ -820,8 +820,29 @@ func (u *User) Decode() {
 	var wg sync.WaitGroup
 	wg.Add(1)
 
+	closing := make(chan struct{})
+
 	go func(buffer chan *irc.Message) {
 		defer wg.Done()
+
+		sendDecoded := func(msg *irc.Message) bool {
+			select {
+			case u.DecodeCh <- msg:
+				return true
+			case <-closing:
+			}
+
+			sendTimer := time.NewTimer(time.Second)
+			defer sendTimer.Stop()
+
+			select {
+			case u.DecodeCh <- msg:
+				return true
+			case <-sendTimer.C:
+				logger.Warnf("timed out flushing decode buffer for %s", u.Nick)
+				return false
+			}
+		}
 
 		var (
 			bufferedMsg    *irc.Message
@@ -856,9 +877,10 @@ func (u *User) Decode() {
 
 			logger.Tracef("flushing buffer: %#v", logMsg)
 
-			u.DecodeCh <- bufferedMsg
+			msgToSend := bufferedMsg
 			// clear buffer
 			bufferedMsg = nil
+			_ = sendDecoded(msgToSend)
 		}
 
 		// The timer is not restarted by the lines added to the message, it is the limit
@@ -882,11 +904,7 @@ func (u *User) Decode() {
 					if bufferedMsg != nil {
 						// trim last newline
 						bufferedMsg.Trailing = strings.TrimSpace(bufferedMsg.Trailing)
-						select {
-						case u.DecodeCh <- bufferedMsg:
-						case <-time.After(1 * time.Second):
-							logger.Warnf("timed out flushing decode buffer for %s", u.Nick)
-						}
+						_ = sendDecoded(bufferedMsg)
 
 						bufferedMsg = nil
 					}
@@ -919,7 +937,9 @@ func (u *User) Decode() {
 					logger.Trace("flushing buffer because of QUIT, PART, CTCP, message modifications, reactions, service bots or a missing target")
 					flush()
 
-					u.DecodeCh <- msg
+					if !sendDecoded(msg) {
+						return
+					}
 
 					continue
 				}
@@ -985,6 +1005,7 @@ func (u *User) Decode() {
 	for {
 		msg, err := u.Conn.Decode()
 		if err != nil {
+			close(closing)
 			close(buffer)
 			wg.Wait()
 

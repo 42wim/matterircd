@@ -2972,3 +2972,47 @@ func TestHandleChannelRemoveEventSelfCleansChannel(t *testing.T) {
 		t.Fatal("expected per-channel msgMap state cleared after self-remove")
 	}
 }
+
+type scriptedDecodeConn struct {
+	msgs []*irc.Message
+	idx  int
+}
+
+func (c *scriptedDecodeConn) Close() error                       { return nil }
+func (c *scriptedDecodeConn) Encode(*irc.Message) error          { return nil }
+func (c *scriptedDecodeConn) ResolveHost() string                { return "localhost" }
+func (c *scriptedDecodeConn) SetWriteDeadline(time.Time) error   { return nil }
+func (c *scriptedDecodeConn) Decode() (*irc.Message, error) {
+	if c.idx >= len(c.msgs) {
+		return nil, io.EOF
+	}
+
+	msg := c.msgs[c.idx]
+	c.idx++
+
+	return msg, nil
+}
+
+func TestDecodeExitsOnEOFWithoutDecodeChReader(t *testing.T) {
+	br := &replayTestBridge{protocol: serviceMattermost}
+	u, _ := newTestUserBridge(t, "", br)
+	u.Conn = &scriptedDecodeConn{
+		msgs: []*irc.Message{
+			{Command: irc.PRIVMSG, Params: []string{"#ch"}, Trailing: "hello"},
+			{Command: irc.QUIT, Trailing: "bye"},
+		},
+	}
+
+	done := make(chan struct{})
+
+	go func() {
+		defer close(done)
+		u.Decode()
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(4 * time.Second):
+		t.Fatal("Decode blocked on EOF with no DecodeCh reader")
+	}
+}
