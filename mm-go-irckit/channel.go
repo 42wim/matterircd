@@ -332,7 +332,6 @@ func (ch *channel) retire(partUser *User, partReason string) {
 	ch.joinMu.Lock()
 
 	ch.mu.Lock()
-	ch.unlinked.Store(true)
 
 	hadPartUser := false
 	if partUser != nil {
@@ -372,6 +371,9 @@ func (ch *channel) retire(partUser *User, partReason string) {
 		}
 	}
 
+	// Publish unlinked only after PART is queued so a replacement channel
+	// cannot queue JOIN ahead of the old channel's PART.
+	ch.unlinked.Store(true)
 	ch.joinMu.Unlock()
 
 	ch.server.UnlinkChannel(ch)

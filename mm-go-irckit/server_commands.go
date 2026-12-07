@@ -412,6 +412,8 @@ func CmdLusers(s Server, u *User, msg *irc.Message) error {
 }
 
 // CmdMode is a handler for the /MODE command.
+//
+//nolint:funlen
 func CmdMode(s Server, u *User, msg *irc.Message) error {
 	modetype := ""
 	if len(msg.Params) > 1 {
@@ -434,6 +436,17 @@ func CmdMode(s Server, u *User, msg *irc.Message) error {
 		switch modetype {
 		case "":
 			if !strings.HasPrefix(channel, "#") && !strings.HasPrefix(channel, "&") {
+				if !strings.EqualFold(channel, u.Nick) {
+					r = append(r, &irc.Message{
+						Prefix:   prefix,
+						Command:  irc.ERR_USERSDONTMATCH,
+						Params:   []string{nickOrStar(u)},
+						Trailing: "Cannot change mode for other users",
+					})
+
+					continue
+				}
+
 				r = append(r, &irc.Message{
 					Prefix:  prefix,
 					Command: irc.RPL_UMODEIS,

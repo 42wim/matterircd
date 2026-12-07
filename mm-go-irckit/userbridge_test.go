@@ -3683,4 +3683,25 @@ func TestSendNamesResponseRespectsWireBudgetAndHasUserCaseInsensitive(t *testing
 	if got, found := u.Srv.HasUser("ALICE"); !found || got != alice {
 		t.Fatalf("expected case-insensitive HasUser match for ALICE, got %v (found=%v)", got, found)
 	}
+
+	// Ambiguous folded match must be rejected while exact match still succeeds
+	aliceUpper := u.CreateUserFromInfo(&bridge.UserInfo{Nick: "Alice", User: "alice-upper-id", Ghost: true})
+
+	if _, found := u.Srv.HasUser("ALICE"); found {
+		t.Fatal("expected ambiguous folded HasUser(\"ALICE\") to return false")
+	}
+
+	if got, found := u.Srv.HasUser("Alice"); !found || got != aliceUpper {
+		t.Fatalf("expected exact HasUser(\"Alice\") to still match, got %v (found=%v)", got, found)
+	}
+
+	// MODE targeting another user must return 502 ERR_USERSDONTMATCH
+	err = CmdMode(u.Srv, u, &irc.Message{Command: irc.MODE, Params: []string{"alice"}})
+	if err != nil {
+		t.Fatalf("CmdMode other user failed: %v", err)
+	}
+
+	if got, want := rec.take(), ":matterircd 502 "+u.Nick+" :Cannot change mode for other users\r\n"; got != want {
+		t.Fatalf("ERR_USERSDONTMATCH mismatch: got %q want %q", got, want)
+	}
 }

@@ -244,19 +244,26 @@ func (s *server) HasUser(nick string) (*User, bool) {
 		return u, true
 	}
 
-	var foldMatch *User
+	var (
+		foldMatch     *User
+		foldAmbiguous bool
+	)
 
 	for _, u := range s.users {
 		if u.Nick == nick {
 			return u, true
 		}
 
-		if foldMatch == nil && strings.EqualFold(u.Nick, nick) {
-			foldMatch = u
+		if strings.EqualFold(u.Nick, nick) {
+			if foldMatch != nil && foldMatch != u {
+				foldAmbiguous = true
+			} else {
+				foldMatch = u
+			}
 		}
 	}
 
-	if foldMatch != nil {
+	if foldMatch != nil && !foldAmbiguous {
 		return foldMatch, true
 	}
 
