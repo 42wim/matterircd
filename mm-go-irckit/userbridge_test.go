@@ -3608,3 +3608,26 @@ func TestModeUserAndMissingNamesWhoTerminators(t *testing.T) {
 		t.Fatalf("RPL_ENDOFWHO mismatch: got %q want %q", got, want)
 	}
 }
+
+func TestCmdCapStructuredWireFormat(t *testing.T) {
+	br := &replayTestBridge{protocol: serviceMattermost}
+	u, rec := newRecordingTestUserBridge(t, "", br)
+
+	_ = CmdCap(u.Srv, u, &irc.Message{Command: irc.CAP, Params: []string{irc.CAP_LS}})
+
+	if got, want := rec.take(), ":matterircd CAP * LS :message-tags server-time\r\n"; got != want {
+		t.Fatalf("CAP LS mismatch: got %q want %q", got, want)
+	}
+
+	_ = CmdCap(u.Srv, u, &irc.Message{Command: irc.CAP, Params: []string{irc.CAP_LIST}})
+
+	if got, want := rec.take(), ":matterircd CAP * LIST :\r\n"; got != want {
+		t.Fatalf("CAP LIST empty mismatch: got %q want %q", got, want)
+	}
+
+	_ = CmdCap(u.Srv, u, &irc.Message{Command: irc.CAP, Params: []string{irc.CAP_REQ}, Trailing: "message-tags"})
+
+	if got, want := rec.take(), ":matterircd CAP * ACK :message-tags\r\n"; got != want {
+		t.Fatalf("CAP ACK mismatch: got %q want %q", got, want)
+	}
+}

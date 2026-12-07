@@ -85,8 +85,13 @@ func CmdCap(s Server, u *User, msg *irc.Message) error {
 	subcommand := strings.ToUpper(msg.Params[0])
 	switch subcommand {
 	case irc.CAP_LS:
-		params := "* LS :message-tags server-time"
-		_ = s.EncodeMessage(u, irc.CAP, []string{params}, "")
+		_ = u.Encode(&irc.Message{
+			Prefix:        s.Prefix(),
+			Command:       irc.CAP,
+			Params:        []string{"*", irc.CAP_LS},
+			Trailing:      "message-tags server-time",
+			EmptyTrailing: true,
+		})
 
 	case irc.CAP_LIST:
 		var enabled []string
@@ -103,8 +108,13 @@ func CmdCap(s Server, u *User, msg *irc.Message) error {
 
 		sort.Strings(enabled)
 
-		params := "* LIST :" + strings.Join(enabled, " ")
-		_ = s.EncodeMessage(u, irc.CAP, []string{params}, "")
+		_ = u.Encode(&irc.Message{
+			Prefix:        s.Prefix(),
+			Command:       irc.CAP,
+			Params:        []string{"*", irc.CAP_LIST},
+			Trailing:      strings.Join(enabled, " "),
+			EmptyTrailing: true,
+		})
 
 	case irc.CAP_REQ:
 		reqCaps := msg.Trailing
@@ -147,18 +157,27 @@ func CmdCap(s Server, u *User, msg *irc.Message) error {
 
 			// Ensure we are sending the ACK EXACTLY as IRCv3 expects.
 			// IRC formatting: CAP * ACK :message-tags
-			params := "* ACK :" + reqCaps
-			_ = s.EncodeMessage(u, irc.CAP, []string{params}, "")
+			_ = u.Encode(&irc.Message{
+				Prefix:        s.Prefix(),
+				Command:       irc.CAP,
+				Params:        []string{"*", irc.CAP_ACK},
+				Trailing:      reqCaps,
+				EmptyTrailing: true,
+			})
 		} else {
-			params := "* NAK :" + reqCaps
-			_ = s.EncodeMessage(u, irc.CAP, []string{params}, "")
+			_ = u.Encode(&irc.Message{
+				Prefix:        s.Prefix(),
+				Command:       irc.CAP,
+				Params:        []string{"*", irc.CAP_NAK},
+				Trailing:      reqCaps,
+				EmptyTrailing: true,
+			})
 		}
 
 	case irc.CAP_END:
 		// Do nothing
 	default:
-		params := "* " + subcommand
-		_ = s.EncodeMessage(u, "410", []string{params}, "Invalid or unsupported CAP command")
+		_ = s.EncodeMessage(u, "410", []string{"*", subcommand}, "Invalid or unsupported CAP command")
 	}
 
 	return nil
