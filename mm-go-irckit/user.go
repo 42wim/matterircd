@@ -79,6 +79,9 @@ type User struct {
 	// writeMu is a strict leaf lock serializing IRC wire writes (and outbound queue
 	// batches) for this user so multi-line and multi-message batches cannot interleave.
 	writeMu sync.Mutex
+	// encodeMsg is a reusable scratch buffer for synchronous encodeLocked calls under writeMu
+	// so passing a pointer to Conn.Encode does not heap-allocate an irc.Message per call.
+	encodeMsg irc.Message
 
 	// writeStateMu guards writeCh, writeStop, writeDone, and writeCtxDone without ever
 	// being held across channel sends, so Close can stop writeLoop even when writeCh is full.
@@ -659,8 +662,8 @@ func (u *User) Encode(msgs ...*irc.Message) error {
 		if ch != nil {
 			err = u.enqueueLocked(ch, stop, ctxDone, outboundWrite{msg: *msg})
 		} else {
-			copyMsg := *msg
-			err = u.encodeLocked(&copyMsg)
+			u.encodeMsg = *msg
+			err = u.encodeLocked(&u.encodeMsg)
 		}
 
 		if err != nil {
@@ -699,7 +702,8 @@ func (u *User) encodeLines(base irc.Message, text string, isAction bool) error {
 		if ch != nil {
 			err = u.enqueueLocked(ch, stop, ctxDone, outboundWrite{msg: base})
 		} else {
-			err = u.encodeLocked(&base)
+			u.encodeMsg = base
+			err = u.encodeLocked(&u.encodeMsg)
 		}
 
 		if err != nil {
@@ -722,14 +726,14 @@ func (u *User) encodeLocked(msg *irc.Message) error {
 		logger.Warnf("failed to set write deadline for %s: %v", u.Nick, err)
 	}
 
-	if isSensitiveServiceMsg(msg) {
-		logger.Debugf("-> %s %s %s", msg.Command, msg.Name, "[credentials redacted]")
-
-		return u.Conn.Encode(msg)
-	}
-
-	// msg.String() allocates, skip it when nobody reads the log.
+	// msg.String() and isSensitiveServiceMsg() allocate, skip them when nobody reads the log.
 	if logger.Logger.IsLevelEnabled(logrus.DebugLevel) {
+		if isSensitiveServiceMsg(msg) {
+			logger.Debugf("-> %s %s %s", msg.Command, msg.Name, "[credentials redacted]")
+
+			return u.Conn.Encode(msg)
+		}
+
 		switch msg.Command {
 		case irc.PONG, irc.TOPIC:
 			logger.Tracef("-> %q", msg.String())
@@ -1350,10 +1354,12 @@ func isSensitiveServiceMsg(msg *irc.Message) bool {
 		return false
 	}
 
-	lower := strings.ToLower(strings.TrimSpace(msg.Trailing))
+	if msg.Command == irc.NOTICE {
+		lower := strings.ToLower(strings.TrimSpace(msg.Trailing))
 
-	if msg.Command == irc.NOTICE && (strings.Contains(lower, "sgnl://linkdevice") || strings.Contains(lower, "link whatsapp device with qr:") || strings.Contains(lower, "whatsapp pairing code:")) {
-		return true
+		return strings.Contains(lower, "sgnl://linkdevice") ||
+			strings.Contains(lower, "link whatsapp device with qr:") ||
+			strings.Contains(lower, "whatsapp pairing code:")
 	}
 
 	if msg.Command != irc.PRIVMSG || msg.Host != "service" {
@@ -1363,6 +1369,8 @@ func isSensitiveServiceMsg(msg *irc.Message) bool {
 	if msg.Name != serviceSlack && msg.Name != serviceMattermost && msg.Name != serviceMatrix && msg.Name != serviceMsTeams && msg.Name != serviceGoogleChat && msg.Name != serviceRocketChat && msg.Name != serviceSignal && msg.Name != serviceWhatsApp && msg.Name != serviceAlias {
 		return false
 	}
+
+	lower := strings.ToLower(strings.TrimSpace(msg.Trailing))
 
 	return (lower != "login ok" && strings.HasPrefix(lower, "login ")) ||
 		strings.HasPrefix(lower, "link ") ||

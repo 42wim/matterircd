@@ -3709,3 +3709,71 @@ func TestSendNamesResponseRespectsWireBudgetAndHasUserCaseInsensitive(t *testing
 		t.Fatalf("ERR_USERSDONTMATCH mismatch: got %q want %q", got, want)
 	}
 }
+
+func TestHasUserUnicodeSimpleFold(t *testing.T) {
+	srv := NewServer("matterircd")
+
+	// Greek final sigma ("ος") and uppercase ("ΟΣ") fold together under strings.EqualFold,
+	// even though strings.ToLower("ΟΣ") == "οσ" != "ος".
+	finalSigma := &User{
+		UserInfo: &bridge.UserInfo{User: "uid-final-sigma", Nick: "ος", Ghost: true},
+		channels: map[Channel]struct{}{},
+	}
+	srv.Add(finalSigma)
+
+	if got, found := srv.HasUser("ΟΣ"); !found || got != finalSigma {
+		t.Fatalf("expected HasUser(%q) to match %q, got %v (found=%v)", "ΟΣ", finalSigma.Nick, got, found)
+	}
+
+	// Registering medial sigma ("οσ") as well makes "ΟΣ" ambiguous, while exact matches still work.
+	medialSigma := &User{
+		UserInfo: &bridge.UserInfo{User: "uid-medial-sigma", Nick: "οσ", Ghost: true},
+		channels: map[Channel]struct{}{},
+	}
+	srv.Add(medialSigma)
+
+	if _, found := srv.HasUser("ΟΣ"); found {
+		t.Fatal("expected ambiguous Unicode folded HasUser(\"ΟΣ\") to return false")
+	}
+
+	if got, found := srv.HasUser("ος"); !found || got != finalSigma {
+		t.Fatalf("expected exact HasUser(%q) to match finalSigma, got %v (found=%v)", "ος", got, found)
+	}
+
+	if got, found := srv.HasUser("οσ"); !found || got != medialSigma {
+		t.Fatalf("expected exact HasUser(%q) to match medialSigma, got %v (found=%v)", "οσ", got, found)
+	}
+
+	// Updating ghost nick re-indexes cleanly and resolves ambiguity.
+	setGhostNick(srv, medialSigma, "other")
+
+	if got, found := srv.HasUser("ΟΣ"); !found || got != finalSigma {
+		t.Fatalf("expected HasUser(%q) to match finalSigma after rename, got %v (found=%v)", "ΟΣ", got, found)
+	}
+
+	if got, found := srv.HasUser("OTHER"); !found || got != medialSigma {
+		t.Fatalf("expected HasUser(%q) to match renamed ghost, got %v (found=%v)", "OTHER", got, found)
+	}
+
+	// Cross-script ASCII/non-ASCII simple fold: Kelvin sign ('\u212A') folds with 'k'/'K'.
+	kelvin := &User{
+		UserInfo: &bridge.UserInfo{User: "uid-kelvin", Nick: "\u212Aelvin", Ghost: true},
+		channels: map[Channel]struct{}{},
+	}
+	srv.Add(kelvin)
+
+	if got, found := srv.HasUser("kelvin"); !found || got != kelvin {
+		t.Fatalf("expected HasUser(\"kelvin\") to match Kelvin-sign nick, got %v (found=%v)", got, found)
+	}
+
+	// Updating a ghost that is no longer in s.users must not re-insert it into usersByNick.
+	swept := &User{
+		UserInfo: &bridge.UserInfo{User: "uid-swept", Nick: "sweptold", Ghost: true},
+		channels: map[Channel]struct{}{},
+	}
+	setGhostNick(srv, swept, "sweptnew")
+
+	if _, found := srv.HasUser("sweptnew"); found {
+		t.Fatal("expected setGhostNick not to index a ghost absent from s.users")
+	}
+}

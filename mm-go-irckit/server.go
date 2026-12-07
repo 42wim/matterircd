@@ -7,6 +7,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/42wim/matterircd/bridge"
 	"github.com/sorcix/irc"
@@ -144,11 +146,12 @@ func (c ServerConfig) Server() Server {
 	}
 
 	srv := &server{
-		config:   c,
-		users:    map[string]*User{},
-		channels: map[string]Channel{},
-		created:  time.Now(),
-		commands: c.Commands,
+		config:      c,
+		users:       map[string]*User{},
+		usersByNick: map[string][]*User{},
+		channels:    map[string]Channel{},
+		created:     time.Now(),
+		commands:    c.Commands,
 	}
 
 	return srv
@@ -166,9 +169,10 @@ type server struct {
 	created  time.Time
 	commands Commands
 
-	u        *User
-	users    map[string]*User
-	channels map[string]Channel
+	u           *User
+	users       map[string]*User
+	usersByNick map[string][]*User
+	channels    map[string]Channel
 
 	closeOnce sync.Once
 }
@@ -238,8 +242,8 @@ func (s *server) HasUser(nick string) (*User, bool) {
 	s.RLock()
 	defer s.RUnlock()
 
-	// Service bots are keyed by their nick. Check that first as the scan below is in random
-	// map order, which would make a remote user with the same nick shadow the service bot.
+	// Service bots are keyed by their nick. Check that first as the index below may
+	// also contain a remote user with the same nick.
 	if u, ok := s.users[strings.ToLower(nick)]; ok && u.Nick == nick {
 		return u, true
 	}
@@ -249,7 +253,7 @@ func (s *server) HasUser(nick string) (*User, bool) {
 		foldAmbiguous bool
 	)
 
-	for _, u := range s.users {
+	for _, u := range s.usersByNick[canonicalFoldKey(nick)] {
 		if u.Nick == nick {
 			return u, true
 		}
@@ -268,6 +272,121 @@ func (s *server) HasUser(nick string) (*User, bool) {
 	}
 
 	return nil, false
+}
+
+// canonicalFoldKey maps s to a canonical key that is identical for any two strings
+// for which strings.EqualFold returns true, with a zero-allocation fast path for
+// already-lowercase ASCII strings.
+func canonicalFoldKey(s string) string {
+	for i := range len(s) {
+		b := s[i]
+		if b >= utf8.RuneSelf || (b >= 'A' && b <= 'Z') {
+			return canonicalFoldKeySlow(s, i)
+		}
+	}
+
+	return s
+}
+
+func canonicalFoldKeySlow(s string, first int) string {
+	var b strings.Builder
+
+	b.Grow(len(s))
+	b.WriteString(s[:first])
+
+	for _, r := range s[first:] {
+		if r < utf8.RuneSelf {
+			if r >= 'A' && r <= 'Z' {
+				r += 'a' - 'A'
+			}
+
+			b.WriteRune(r)
+
+			continue
+		}
+
+		b.WriteRune(canonicalSimpleFoldRune(r))
+	}
+
+	return b.String()
+}
+
+func canonicalSimpleFoldRune(r rune) rune {
+	minR := r
+	for f := unicode.SimpleFold(r); f != r; f = unicode.SimpleFold(f) {
+		if f < minR {
+			minR = f
+		}
+	}
+
+	if minR >= 'A' && minR <= 'Z' {
+		minR += 'a' - 'A'
+	}
+
+	return minR
+}
+
+func (s *server) indexUserNickLocked(u *User) {
+	if u == nil || u.Nick == "" {
+		return
+	}
+
+	if s.usersByNick == nil {
+		s.usersByNick = make(map[string][]*User)
+	}
+
+	key := canonicalFoldKey(u.Nick)
+	s.usersByNick[key] = append(s.usersByNick[key], u)
+}
+
+func (s *server) unindexUserNickLocked(u *User, nick string) {
+	if u == nil || nick == "" || s.usersByNick == nil {
+		return
+	}
+
+	key := canonicalFoldKey(nick)
+
+	bucket := s.usersByNick[key]
+	for i, existing := range bucket {
+		if existing != u {
+			continue
+		}
+
+		last := len(bucket) - 1
+		bucket[i] = bucket[last]
+		bucket[last] = nil
+		bucket = bucket[:last]
+
+		if len(bucket) == 0 {
+			delete(s.usersByNick, key)
+		} else {
+			s.usersByNick[key] = bucket
+		}
+
+		return
+	}
+}
+
+func (s *server) updateGhostNick(u *User, newNick string) {
+	s.Lock()
+	s.unindexUserNickLocked(u, u.Nick)
+	u.Nick = newNick
+
+	if s.users[u.ID()] == u {
+		s.indexUserNickLocked(u)
+	}
+
+	s.Unlock()
+}
+
+func setGhostNick(srv Server, ghost *User, newNick string) {
+	if s, ok := srv.(*server); ok {
+		s.updateGhostNick(ghost, newNick)
+
+		return
+	}
+
+	ghost.Nick = newNick
 }
 
 func (s *server) HasUserID(userID string) (*User, bool) {
@@ -294,8 +413,10 @@ func (s *server) RenameUser(u *User, newNick string) bool {
 
 	delete(s.users, u.ID())
 	oldPrefix := u.Prefix()
+	s.unindexUserNickLocked(u, u.Nick)
 	u.Nick = newNick
 	s.users[u.ID()] = u
+	s.indexUserNickLocked(u)
 	s.Unlock()
 
 	changeMsg := &irc.Message{
@@ -733,6 +854,7 @@ func (s *server) BatchAdd(users []*User) {
 		id := u.ID()
 		if _, exists := s.users[id]; !exists {
 			s.users[id] = u
+			s.indexUserNickLocked(u)
 		}
 	}
 }
@@ -751,6 +873,7 @@ func (s *server) add(u *User) bool {
 	}
 
 	s.users[id] = u
+	s.indexUserNickLocked(u)
 
 	return true
 }
@@ -761,6 +884,7 @@ func (s *server) removeService(nick string) {
 
 	id := strings.ToLower(nick)
 	if usr, ok := s.users[id]; ok && usr.Conn == nil && usr.Host == serviceName {
+		s.unindexUserNickLocked(usr, usr.Nick)
 		delete(s.users, id)
 	}
 }
@@ -988,6 +1112,7 @@ func (s *server) sweep(u *User) {
 		s.Lock()
 		for id, userPtr := range s.users {
 			if userPtr == u {
+				s.unindexUserNickLocked(userPtr, userPtr.Nick)
 				delete(s.users, id)
 			}
 		}
@@ -1050,6 +1175,8 @@ func (s *server) sweep(u *User) {
 		s.Lock()
 		for _, id := range orphaned {
 			if ghost, ok := s.users[id]; ok {
+				s.unindexUserNickLocked(ghost, ghost.Nick)
+
 				// EXPLICITLY release the context to prevent the Go runtime
 				// from leaking the struct in the heap!
 				if ghost.cancel != nil {

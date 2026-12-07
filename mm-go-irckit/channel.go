@@ -875,22 +875,23 @@ func (ch *channel) spoofWithPrefixTime(prefix *irc.Prefix, text string, cmd stri
 
 	msg := irc.Message{Prefix: prefix, Command: cmd, Params: ch.nameParams[:], EmptyTrailing: true}
 
-	var timeMsg *irc.Message
+	var (
+		timeMsg    irc.Message
+		hasTimeMsg bool
+	)
 
 	if timeTag != "" {
-		hasServerTime := false
-
 		for _, to := range users {
 			if to.HasCapability("server-time") {
-				hasServerTime = true
+				hasTimeMsg = true
 
 				break
 			}
 		}
 
-		if hasServerTime {
-			timeMsg = &irc.Message{
-				Command:       timeTag + " :" + prefix.String() + " " + cmd,
+		if hasTimeMsg {
+			timeMsg = irc.Message{
+				Command:       buildServerTimeCommand(timeTag, prefix, cmd),
 				Params:        ch.nameParams[:],
 				EmptyTrailing: true,
 			}
@@ -899,8 +900,8 @@ func (ch *channel) spoofWithPrefixTime(prefix *irc.Prefix, text string, cmd stri
 
 	for _, to := range users {
 		base := msg
-		if timeMsg != nil && to.HasCapability("server-time") {
-			base = *timeMsg
+		if hasTimeMsg && to.HasCapability("server-time") {
+			base = timeMsg
 		}
 
 		err := to.encodeLines(base, text, isAction)
@@ -910,6 +911,30 @@ func (ch *channel) spoofWithPrefixTime(prefix *irc.Prefix, text string, cmd stri
 	}
 
 	return nil
+}
+
+func buildServerTimeCommand(timeTag string, prefix *irc.Prefix, cmd string) string {
+	var b strings.Builder
+
+	b.Grow(len(timeTag) + 2 + prefix.Len() + 1 + len(cmd))
+	b.WriteString(timeTag)
+	b.WriteString(" :")
+	b.WriteString(prefix.Name)
+
+	if len(prefix.User) > 0 {
+		b.WriteByte('!')
+		b.WriteString(prefix.User)
+	}
+
+	if len(prefix.Host) > 0 {
+		b.WriteByte('@')
+		b.WriteString(prefix.Host)
+	}
+
+	b.WriteByte(' ')
+	b.WriteString(cmd)
+
+	return b.String()
 }
 
 func (ch *channel) SpoofMessage(from string, text string, maxlen ...int) {

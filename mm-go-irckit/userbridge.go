@@ -1952,7 +1952,7 @@ func (u *User) updateUserFromInfo(info *bridge.UserInfo) *User {
 			_ = u.Encode(changeMsg)
 
 			if ghost.UserInfo != nil {
-				ghost.Nick = newNick
+				setGhostNick(u.Srv, ghost, newNick)
 				ghost.Username = info.Username
 				ghost.Roles = info.Roles
 			}
