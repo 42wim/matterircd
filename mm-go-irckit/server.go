@@ -213,10 +213,17 @@ func (s *server) Close() error {
 	// TODO: Send notice or something?
 	// TODO: Clear channels?
 	s.Lock()
+
+	users := make([]*User, 0, len(s.users))
 	for _, u := range s.users {
+		users = append(users, u)
+	}
+
+	s.Unlock()
+
+	for _, u := range users {
 		u.Close()
 	}
-	s.Unlock()
 
 	return nil
 }
@@ -821,7 +828,9 @@ outerloop:
 				continue
 			}
 
+			s.Lock()
 			s.u = u
+			s.Unlock()
 
 			err := s.welcome(u)
 			if err != nil {
@@ -1040,10 +1049,16 @@ func (s *server) unlinkChannels(chs []Channel) {
 }
 
 func (s *server) ChannelCount() int {
+	s.RLock()
+	defer s.RUnlock()
+
 	return len(s.channels)
 }
 
 func (s *server) UserCount() int {
+	s.RLock()
+	defer s.RUnlock()
+
 	return len(s.users)
 }
 

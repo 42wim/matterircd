@@ -217,6 +217,9 @@ func (ch *channel) Part(u *User, text string) {
 // is what parting the ghosts one by one does, without copying all the other ghosts of
 // the channel for every single one of them.
 func (ch *channel) evictIfOnlyGhosts() bool {
+	ch.joinMu.Lock()
+	defer ch.joinMu.Unlock()
+
 	ch.mu.Lock()
 
 	if len(ch.usersIdx) == 0 {
