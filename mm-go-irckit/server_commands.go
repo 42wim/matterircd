@@ -414,6 +414,16 @@ func CmdMode(s Server, u *User, msg *irc.Message) error {
 
 		switch modetype {
 		case "":
+			if !strings.HasPrefix(channel, "#") && !strings.HasPrefix(channel, "&") {
+				r = append(r, &irc.Message{
+					Prefix:  prefix,
+					Command: irc.RPL_UMODEIS,
+					Params:  []string{nickOrStar(u), "+"},
+				})
+
+				continue
+			}
+
 			mode := "+"
 			if ch, exists := s.HasChannel(channel); exists && ch.IsPrivate() {
 				mode = "+p"
@@ -422,7 +432,7 @@ func CmdMode(s Server, u *User, msg *irc.Message) error {
 			r = append(r, &irc.Message{
 				Prefix:  prefix,
 				Command: irc.RPL_CHANNELMODEIS,
-				Params:  []string{u.Nick, channel, mode},
+				Params:  []string{nickOrStar(u), channel, mode},
 			})
 		case "b":
 			r = append(r, &irc.Message{
@@ -562,6 +572,8 @@ func CmdNames(s Server, u *User, msg *irc.Message) error {
 
 		if ch, exists := s.HasChannel(channel); exists {
 			_ = ch.SendNamesResponse(u)
+		} else {
+			_ = s.EncodeMessage(u, irc.RPL_ENDOFNAMES, []string{nickOrStar(u), channel}, "End of /NAMES list.")
 		}
 	}
 
@@ -2237,7 +2249,7 @@ func CmdWho(s Server, u *User, msg *irc.Message) error {
 	// TODO: Handle arbitrary masks, not just channels
 	ch, exists := s.HasChannel(mask)
 	if !exists {
-		return nil
+		return s.EncodeMessage(u, irc.RPL_ENDOFWHO, []string{nickOrStar(u), mask}, "End of /WHO list.")
 	}
 
 	users := ch.Users()

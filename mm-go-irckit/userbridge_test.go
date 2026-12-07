@@ -3576,3 +3576,35 @@ func TestNumericErrorRepliesIncludeClientTarget(t *testing.T) {
 		t.Fatalf("ERR_NOSUCHNICK mismatch: got %q want %q", got, want)
 	}
 }
+
+func TestModeUserAndMissingNamesWhoTerminators(t *testing.T) {
+	br := &replayTestBridge{protocol: serviceMattermost}
+	u, rec := newRecordingTestUserBridge(t, "", br)
+
+	err := CmdMode(u.Srv, u, &irc.Message{Command: irc.MODE, Params: []string{u.Nick}})
+	if err != nil {
+		t.Fatalf("CmdMode user failed: %v", err)
+	}
+
+	if got, want := rec.take(), ":matterircd 221 "+u.Nick+" +\r\n"; got != want {
+		t.Fatalf("RPL_UMODEIS mismatch: got %q want %q", got, want)
+	}
+
+	err = CmdNames(u.Srv, u, &irc.Message{Command: irc.NAMES, Params: []string{"#missing"}})
+	if err != nil {
+		t.Fatalf("CmdNames missing failed: %v", err)
+	}
+
+	if got, want := rec.take(), ":matterircd 366 "+u.Nick+" #missing :End of /NAMES list.\r\n"; got != want {
+		t.Fatalf("RPL_ENDOFNAMES mismatch: got %q want %q", got, want)
+	}
+
+	err = CmdWho(u.Srv, u, &irc.Message{Command: irc.WHO, Params: []string{"#missing"}})
+	if err != nil {
+		t.Fatalf("CmdWho missing failed: %v", err)
+	}
+
+	if got, want := rec.take(), ":matterircd 315 "+u.Nick+" #missing :End of /WHO list.\r\n"; got != want {
+		t.Fatalf("RPL_ENDOFWHO mismatch: got %q want %q", got, want)
+	}
+}
