@@ -311,12 +311,12 @@ func (s *server) userBridge() bridge.Bridger {
 
 // channelNameOr returns name, or the current name of the channel if it is empty, which
 // the bridge may have to look up.
-func channelNameOr(u *User, channelID, name string) string {
+func channelNameOr(u *User, br bridge.Bridger, channelID, name string) string {
 	if name != "" {
 		return name
 	}
 
-	return u.br.GetChannelName(u.ctx, channelID)
+	return br.GetChannelName(u.ctx, channelID)
 }
 
 // Channel returns an existing or new channel with the give name.
@@ -344,10 +344,15 @@ func (s *server) ChannelWithName(channelID, nameOverride string) Channel {
 	u := s.u
 	s.RUnlock()
 
-	if u != nil && u.br != nil {
-		service = u.br.Protocol()
-		name = channelNameOr(u, channelID, nameOverride)
-		info, err = u.br.GetChannel(u.ctx, channelID)
+	var br bridge.Bridger
+	if u != nil {
+		br = u.currentBridge()
+	}
+
+	if br != nil {
+		service = br.Protocol()
+		name = channelNameOr(u, br, channelID, nameOverride)
+		info, err = br.GetChannel(u.ctx, channelID)
 	} else {
 		service = serviceName
 		name = channelID
@@ -945,7 +950,7 @@ func (s *server) sweep(u *User) {
 		if s.u == u {
 			s.u = nil
 			for _, other := range s.users {
-				if !other.Ghost && other.br != nil {
+				if !other.Ghost && other.currentBridge() != nil {
 					s.u = other
 					break
 				}

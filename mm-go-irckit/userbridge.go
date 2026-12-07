@@ -2148,8 +2148,13 @@ func (u *User) addUsersToChannels() {
 	isHeavySync := !u.eventLoopStarted || time.Since(u.lastSync.Round(0)) > syncThresh
 	u.eventLoopMutex.Unlock()
 
+	syncBr := u.currentBridge()
+	if syncBr == nil {
+		return
+	}
+
 	ellipsis := "..."
-	if u.br.FormatterConfig().Unicode {
+	if syncBr.FormatterConfig().Unicode {
 		ellipsis = "…"
 	}
 
@@ -2167,24 +2172,19 @@ func (u *User) addUsersToChannels() {
 		u.updateLastEventTime(globalSince)
 	}
 
-	syncBr := u.currentBridge()
-	if syncBr == nil {
-		return
-	}
-
 	srv := u.Srv
 	throttle := time.NewTicker(time.Millisecond * 8)
 
 	logger.Trace("in addUsersToChannels")
 	// Pre-populate already cached users silently; joining &users is deferred until
 	// initial channel synchronization, history replay, and any async user prefetch complete.
-	users := u.CreateUsersFromInfo(u.br.GetUsers())
+	users := u.CreateUsersFromInfo(syncBr.GetUsers())
 	if len(users) > 0 {
 		srv.BatchAdd(users)
 		u.addUsersToChannel(users, "&users", "&users")
 	}
 
-	if u.br.Protocol() == serviceMastodon {
+	if syncBr.Protocol() == serviceMastodon {
 		ch := srv.Channel(serviceMastodon)
 		ch.Join(u) //nolint:errcheck
 	}
@@ -2195,7 +2195,7 @@ func (u *User) addUsersToChannels() {
 		stats        syncStats
 	)
 
-	for _, brchannel := range u.br.GetChannels() {
+	for _, brchannel := range syncBr.GetChannels() {
 		lastPost := time.UnixMilli(brchannel.LastPostAt)
 
 		isAnyDM := u.isAnyDMChannel(brchannel)
@@ -2205,7 +2205,7 @@ func (u *User) addUsersToChannels() {
 			stats.totalChannels++
 		}
 
-		if isAnyDM && !u.br.BridgeConfig().JoinDM { //nolint:nestif
+		if isAnyDM && !syncBr.BridgeConfig().JoinDM { //nolint:nestif
 			// Skip channels with no activity or older than 1 year (~365 days)
 			if brchannel.LastPostAt == 0 || time.Since(lastPost) > 365*24*time.Hour {
 				stats.skippedDormant.Add(1)
@@ -2221,7 +2221,7 @@ func (u *User) addUsersToChannels() {
 			}
 
 			formatChannelDesc := func() string {
-				if mUser := u.br.GetDMUser(u.ctx, brchannel.Name); mUser != nil {
+				if mUser := syncBr.GetDMUser(u.ctx, brchannel.Name); mUser != nil {
 					nick := u.sanitizeNick(mUser.Nick)
 					if mUser.Me {
 						nick = u.Nick
@@ -2230,8 +2230,8 @@ func (u *User) addUsersToChannels() {
 					return fmt.Sprintf("DM with %s (%s)", nick, mUser.User)
 				}
 
-				if u.br.IsDMChannelName(brchannel.Name) {
-					if otherUserID, ok := u.br.GetDMOtherUserID(brchannel.Name, u.User); ok {
+				if syncBr.IsDMChannelName(brchannel.Name) {
+					if otherUserID, ok := syncBr.GetDMOtherUserID(brchannel.Name, u.User); ok {
 						return fmt.Sprintf("DM with UNKNOWN (%s)", otherUserID)
 					}
 				}
@@ -2932,24 +2932,25 @@ func (u *User) addUserToChannelWorkerWithMode(channels <-chan *bridge.ChannelInf
 			case <-throttle.C:
 			}
 
-			if u.ctx.Err() != nil || u.br == nil {
+			br := u.currentBridge()
+			if u.ctx.Err() != nil || br == nil {
 				u.finishPendingReplay(replayGen, brchannel.ID, false, 0, nil)
 
 				return
 			}
 
 			since, sinceStr, inDB := u.getChannelSince(u.ctx, brchannel, replayCutoff)
-			isDM := u.br.IsDMChannelName(brchannel.Name)
+			isDM := br.IsDMChannelName(brchannel.Name)
 			isGM := !isDM && brchannel.DM
 
 			// Determine if this channel is explicitly whitelisted to bypass LazyJoin
 			channelName := brchannel.Name
 			if isGM {
-				if name := u.br.GetChannelName(u.ctx, brchannel.ID); name != "" {
+				if name := br.GetChannelName(u.ctx, brchannel.ID); name != "" {
 					channelName = strings.TrimPrefix(name, "#")
 				}
-			} else if brchannel.TeamID != "" && (brchannel.TeamID != u.br.GetMe().TeamID || (u.br.Protocol() == serviceMattermost && u.cfg.Mattermost().PrefixMainTeam)) {
-				channelName = u.br.GetTeamName(u.ctx, brchannel.TeamID) + "/" + brchannel.Name
+			} else if brchannel.TeamID != "" && (brchannel.TeamID != br.GetMe().TeamID || (br.Protocol() == serviceMattermost && u.cfg.Mattermost().PrefixMainTeam)) {
+				channelName = br.GetTeamName(u.ctx, brchannel.TeamID) + "/" + brchannel.Name
 			}
 
 			lje := u.sharedCfg().LazyJoinExclude
@@ -2965,8 +2966,8 @@ func (u *User) addUserToChannelWorkerWithMode(channels <-chan *bridge.ChannelInf
 				logger.Debugf("Whitelisted channel from LazyJoin: %s", channelName)
 			}
 
-			jo := u.br.BridgeConfig().JoinOnly
-			ji := u.br.BridgeConfig().JoinInclude
+			jo := br.BridgeConfig().JoinOnly
+			ji := br.BridgeConfig().JoinInclude
 
 			var isJoinListMatched bool
 			if len(jo) > 0 {
@@ -2977,7 +2978,7 @@ func (u *User) addUserToChannelWorkerWithMode(channels <-chan *bridge.ChannelInf
 
 			// If JoinDM is disabled and this GM is not whitelisted or explicitly in join-lists, skip joining it on boot
 			// unless the IRC user has already joined it (e.g. via live traffic or prior to a reconnect).
-			if !u.br.BridgeConfig().JoinDM && isGM && !isWhitelisted && !isJoinListMatched && !u.Srv.Channel(brchannel.ID).HasUser(u) {
+			if !br.BridgeConfig().JoinDM && isGM && !isWhitelisted && !isJoinListMatched && !u.Srv.Channel(brchannel.ID).HasUser(u) {
 				stats.addSkippedDormant()
 				u.finishPendingReplay(replayGen, brchannel.ID, false, 0, nil)
 
