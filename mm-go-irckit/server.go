@@ -301,7 +301,11 @@ func (s *server) HasChannel(channelID string) (Channel, bool) {
 	ch, exists := s.channels[channelID]
 	s.RUnlock()
 
-	return ch, exists
+	if !exists || isChannelUnlinked(ch) {
+		return nil, false
+	}
+
+	return ch, true
 }
 
 func (s *server) userBridge() bridge.Bridger {
@@ -337,7 +341,7 @@ func (s *server) ChannelWithName(channelID, nameOverride string) Channel {
 	ch, ok := s.channels[channelID]
 	s.RUnlock()
 
-	if ok {
+	if ok && !isChannelUnlinked(ch) {
 		return ch
 	}
 
@@ -386,7 +390,7 @@ func (s *server) ChannelWithName(channelID, nameOverride string) Channel {
 	s.Lock()
 	defer s.Unlock()
 
-	if ch, ok := s.channels[channelID]; ok {
+	if ch, ok := s.channels[channelID]; ok && !isChannelUnlinked(ch) {
 		return ch
 	}
 

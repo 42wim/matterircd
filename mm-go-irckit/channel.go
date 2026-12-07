@@ -5,6 +5,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/42wim/matterircd/bridge"
@@ -95,7 +96,7 @@ type channel struct {
 
 	mu            sync.RWMutex
 	joinMu        sync.Mutex
-	unlinked      bool
+	unlinked      atomic.Bool
 	topic         string
 	usersIdx      map[string]*User
 	realUsersList []*User
@@ -240,7 +241,7 @@ func (ch *channel) evictIfOnlyGhostsMode(markUnlinked bool) bool {
 	}
 
 	if markUnlinked {
-		ch.unlinked = true
+		ch.unlinked.Store(true)
 	}
 
 	if len(ch.usersIdx) == 0 {
@@ -316,11 +317,85 @@ func retireIfOnlyGhosts(ch Channel) bool {
 	return true
 }
 
+func isChannelUnlinked(ch Channel) bool {
+	if c, ok := ch.(*channel); ok {
+		return c.unlinked.Load()
+	}
+
+	return false
+}
+
+// retire atomically parts partUser (if present), marks the channel unlinked,
+// evicts all remaining members, and unlinks the channel from the server so no
+// concurrent Join/BatchJoin can repopulate a deleted or renamed channel.
+func (ch *channel) retire(partUser *User, partReason string) {
+	ch.joinMu.Lock()
+
+	ch.mu.Lock()
+	ch.unlinked.Store(true)
+
+	hadPartUser := false
+	if partUser != nil {
+		_, hadPartUser = ch.usersIdx[partUser.ID()]
+	}
+
+	var userBuf [4]*User
+
+	realUsers := append(userBuf[:0], ch.realUsersList...)
+	evicted := ch.usersIdx
+	ch.usersIdx = make(map[string]*User)
+	ch.realUsersList = nil
+	ch.mu.Unlock()
+
+	for _, usr := range evicted {
+		usr.Lock()
+		delete(usr.channels, ch)
+		usr.Unlock()
+	}
+
+	if partUser != nil && !hadPartUser {
+		partUser.Lock()
+		delete(partUser.channels, ch)
+		partUser.Unlock()
+	}
+
+	if hadPartUser {
+		msg := &irc.Message{
+			Prefix:   partUser.Prefix(),
+			Command:  irc.PART,
+			Params:   []string{ch.name},
+			Trailing: partReason,
+		}
+
+		for _, to := range realUsers {
+			_ = to.Encode(msg)
+		}
+	}
+
+	ch.joinMu.Unlock()
+
+	ch.server.UnlinkChannel(ch)
+}
+
+func retireChannel(ch Channel, partUser *User, partReason string) {
+	if c, ok := ch.(*channel); ok {
+		c.retire(partUser, partReason)
+		return
+	}
+
+	if partUser != nil && ch.HasUser(partUser) {
+		ch.Part(partUser, partReason)
+	}
+
+	evictIfOnlyGhosts(ch)
+	ch.Unlink()
+}
+
 // Unlink will disassociate the Channel from the Server.
 func (ch *channel) Unlink() {
 	ch.joinMu.Lock()
 	ch.mu.Lock()
-	ch.unlinked = true
+	ch.unlinked.Store(true)
 	ch.mu.Unlock()
 	ch.joinMu.Unlock()
 
@@ -515,7 +590,7 @@ func (ch *channel) BatchJoin(inputusers []*User) error {
 	defer ch.joinMu.Unlock()
 
 	ch.mu.Lock()
-	if ch.unlinked {
+	if ch.unlinked.Load() {
 		ch.mu.Unlock()
 		return errChannelUnlinked
 	}
@@ -572,7 +647,7 @@ func (ch *channel) Join(u *User) error {
 	defer ch.joinMu.Unlock()
 
 	ch.mu.Lock()
-	if ch.unlinked {
+	if ch.unlinked.Load() {
 		ch.mu.Unlock()
 		return errChannelUnlinked
 	}

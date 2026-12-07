@@ -3410,3 +3410,85 @@ func TestDecodeBoundedBurstBeyondBufferCapacityWithoutReader(t *testing.T) {
 		t.Fatal("Decode deadlocked on 520-PART burst with no DecodeCh reader")
 	}
 }
+
+func TestChannelLookupSkipsMarkedUnlinkedBeforeRegistryRemoval(t *testing.T) {
+	base := &replayTestBridge{
+		protocol: serviceMattermost,
+		channels: []*bridge.ChannelInfo{{ID: "ch1", Name: "general"}},
+	}
+
+	u, _ := newTestUserBridge(t, "", base)
+
+	srv, ok := u.Srv.(*server)
+	if !ok {
+		t.Fatal("expected *server")
+	}
+
+	srv.Lock()
+	srv.u = u
+	srv.Unlock()
+
+	oldCh := u.Srv.ChannelWithName("ch1", "#general")
+
+	// Mark unlinked without removing from srv.channels yet (simulating the sweep/retire window).
+	if !evictAndMarkUnlinkedIfOnlyGhosts(oldCh) {
+		t.Fatal("expected evictAndMarkUnlinkedIfOnlyGhosts to succeed")
+	}
+
+	if _, exists := u.Srv.HasChannel("ch1"); exists {
+		t.Fatal("expected HasChannel to skip marked-unlinked channel before registry removal")
+	}
+
+	freshCh := u.Srv.Channel("ch1")
+	if freshCh == oldCh {
+		t.Fatal("expected Channel() to create a fresh channel instead of returning marked-unlinked channel")
+	}
+}
+
+func TestConcurrentStopSyncWorkersBothWait(t *testing.T) {
+	base := &replayTestBridge{protocol: serviceMattermost}
+	u, _ := newTestUserBridge(t, "", base)
+
+	release := make(chan struct{})
+	started := make(chan struct{})
+
+	if !u.startSyncTask(base, func(_ context.Context) {
+		close(started)
+		<-release
+	}) {
+		t.Fatal("expected startSyncTask to succeed")
+	}
+
+	<-started
+
+	done1 := make(chan struct{})
+	done2 := make(chan struct{})
+
+	go func() {
+		u.stopSyncWorkers()
+		close(done1)
+	}()
+
+	go func() {
+		u.stopSyncWorkers()
+		close(done2)
+	}()
+
+	select {
+	case <-done1:
+		t.Fatal("first stopSyncWorkers returned while worker was still running")
+	case <-done2:
+		t.Fatal("second stopSyncWorkers returned while worker was still running")
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	close(release)
+
+	for _, ch := range []chan struct{}{done1, done2} {
+		select {
+		case <-ch:
+		case <-time.After(time.Second):
+			t.Fatal("stopSyncWorkers did not unblock after worker finished")
+		}
+	}
+}
