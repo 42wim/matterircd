@@ -371,7 +371,11 @@ func (s *server) updateGhostNick(u *User, newNick string) {
 	s.Lock()
 	s.unindexUserNickLocked(u, u.Nick)
 	u.Nick = newNick
-	s.indexUserNickLocked(u)
+
+	if s.users[u.ID()] == u {
+		s.indexUserNickLocked(u)
+	}
+
 	s.Unlock()
 }
 

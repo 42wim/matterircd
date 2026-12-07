@@ -3765,4 +3765,15 @@ func TestHasUserUnicodeSimpleFold(t *testing.T) {
 	if got, found := srv.HasUser("kelvin"); !found || got != kelvin {
 		t.Fatalf("expected HasUser(\"kelvin\") to match Kelvin-sign nick, got %v (found=%v)", got, found)
 	}
+
+	// Updating a ghost that is no longer in s.users must not re-insert it into usersByNick.
+	swept := &User{
+		UserInfo: &bridge.UserInfo{User: "uid-swept", Nick: "sweptold", Ghost: true},
+		channels: map[Channel]struct{}{},
+	}
+	setGhostNick(srv, swept, "sweptnew")
+
+	if _, found := srv.HasUser("sweptnew"); found {
+		t.Fatal("expected setGhostNick not to index a ghost absent from s.users")
+	}
 }
