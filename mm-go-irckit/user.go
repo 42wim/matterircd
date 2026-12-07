@@ -722,14 +722,14 @@ func (u *User) encodeLocked(msg *irc.Message) error {
 		logger.Warnf("failed to set write deadline for %s: %v", u.Nick, err)
 	}
 
-	if isSensitiveServiceMsg(msg) {
-		logger.Debugf("-> %s %s %s", msg.Command, msg.Name, "[credentials redacted]")
-
-		return u.Conn.Encode(msg)
-	}
-
-	// msg.String() allocates, skip it when nobody reads the log.
+	// msg.String() and isSensitiveServiceMsg() allocate, skip them when nobody reads the log.
 	if logger.Logger.IsLevelEnabled(logrus.DebugLevel) {
+		if isSensitiveServiceMsg(msg) {
+			logger.Debugf("-> %s %s %s", msg.Command, msg.Name, "[credentials redacted]")
+
+			return u.Conn.Encode(msg)
+		}
+
 		switch msg.Command {
 		case irc.PONG, irc.TOPIC:
 			logger.Tracef("-> %q", msg.String())
@@ -1350,10 +1350,12 @@ func isSensitiveServiceMsg(msg *irc.Message) bool {
 		return false
 	}
 
-	lower := strings.ToLower(strings.TrimSpace(msg.Trailing))
+	if msg.Command == irc.NOTICE {
+		lower := strings.ToLower(strings.TrimSpace(msg.Trailing))
 
-	if msg.Command == irc.NOTICE && (strings.Contains(lower, "sgnl://linkdevice") || strings.Contains(lower, "link whatsapp device with qr:") || strings.Contains(lower, "whatsapp pairing code:")) {
-		return true
+		return strings.Contains(lower, "sgnl://linkdevice") ||
+			strings.Contains(lower, "link whatsapp device with qr:") ||
+			strings.Contains(lower, "whatsapp pairing code:")
 	}
 
 	if msg.Command != irc.PRIVMSG || msg.Host != "service" {
@@ -1363,6 +1365,8 @@ func isSensitiveServiceMsg(msg *irc.Message) bool {
 	if msg.Name != serviceSlack && msg.Name != serviceMattermost && msg.Name != serviceMatrix && msg.Name != serviceMsTeams && msg.Name != serviceGoogleChat && msg.Name != serviceRocketChat && msg.Name != serviceSignal && msg.Name != serviceWhatsApp && msg.Name != serviceAlias {
 		return false
 	}
+
+	lower := strings.ToLower(strings.TrimSpace(msg.Trailing))
 
 	return (lower != "login ok" && strings.HasPrefix(lower, "login ")) ||
 		strings.HasPrefix(lower, "link ") ||
