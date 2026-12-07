@@ -818,29 +818,53 @@ func (u *User) Decode() {
 	t := time.NewTimer(timeout)
 	t.Stop()
 
-	var wg sync.WaitGroup
+	var (
+		wg            sync.WaitGroup
+		drainTimedOut bool
+	)
+
 	wg.Add(1)
 
 	closing := make(chan struct{})
 
 	go func(buffer chan *irc.Message) {
 		defer wg.Done()
+		defer t.Stop()
+
+		var (
+			drainTimer *time.Timer
+			drainC     <-chan time.Time
+		)
+
+		defer func() {
+			if drainTimer != nil {
+				drainTimer.Stop()
+			}
+		}()
 
 		sendDecoded := func(msg *irc.Message) bool {
-			select {
-			case u.DecodeCh <- msg:
-				return true
-			case <-closing:
+			if drainTimedOut {
+				return false
 			}
 
-			sendTimer := time.NewTimer(time.Second)
-			defer sendTimer.Stop()
+			if drainC == nil {
+				select {
+				case u.DecodeCh <- msg:
+					return true
+				case <-closing:
+					drainTimer = time.NewTimer(time.Second)
+					drainC = drainTimer.C
+				}
+			}
 
 			select {
 			case u.DecodeCh <- msg:
 				return true
-			case <-sendTimer.C:
+			case <-drainC:
+				drainTimedOut = true
+
 				logger.Warnf("timed out flushing decode buffer for %s", u.Nick)
+
 				return false
 			}
 		}
@@ -855,13 +879,13 @@ func (u *User) Decode() {
 			resumeTarget, resumeReply string
 		)
 
-		flush := func() {
+		flush := func() bool {
 			t.Stop()
 
 			resumeTarget, resumeReply = "", ""
 
 			if bufferedMsg == nil {
-				return
+				return true
 			}
 
 			// trim last newline
@@ -881,7 +905,8 @@ func (u *User) Decode() {
 			msgToSend := bufferedMsg
 			// clear buffer
 			bufferedMsg = nil
-			_ = sendDecoded(msgToSend)
+
+			return sendDecoded(msgToSend)
 		}
 
 		// The timer is not restarted by the lines added to the message, it is the limit
@@ -936,9 +961,8 @@ func (u *User) Decode() {
 					u.matchesModifyMsg(checkTrailing) ||
 					(strings.HasPrefix(checkTrailing, "@@") && parseReactionToMsgRegExp.MatchString(checkTrailing)) {
 					logger.Trace("flushing buffer because of QUIT, PART, CTCP, message modifications, reactions, service bots or a missing target")
-					flush()
 
-					if !sendDecoded(msg) {
+					if !flush() || !sendDecoded(msg) {
 						return
 					}
 
@@ -949,7 +973,10 @@ func (u *User) Decode() {
 				if (strings.HasPrefix(checkTrailing, "@@") && replyRegExp.MatchString(checkTrailing)) ||
 					(strings.HasPrefix(checkTrailing, ">") && unthreadedQuoteRegExp.MatchString(checkTrailing)) {
 					logger.Trace("flushing buffer because of replies to threads")
-					flush()
+
+					if !flush() {
+						return
+					}
 				}
 
 				// are we starting a new buffer ?
@@ -974,7 +1001,9 @@ func (u *User) Decode() {
 						if len(bufferedMsg.Trailing)+len(msg.Trailing)+1 > postLimit-50 || time.Until(bufferDeadline) <= 0 {
 							replyPrefix := u.threadPrefixFor(bufferedMsg.Params[0], bufferedMsg.Trailing)
 
-							flush()
+							if !flush() {
+								return
+							}
 
 							msg.Trailing = replyPrefix + msg.Trailing
 
@@ -984,7 +1013,9 @@ func (u *User) Decode() {
 							lastLine = time.Now()
 						}
 					} else {
-						flush()
+						if !flush() {
+							return
+						}
 
 						startBuffer(msg)
 					}
@@ -996,7 +1027,9 @@ func (u *User) Decode() {
 					target, reply = bufferedMsg.Params[0], u.threadPrefixFor(bufferedMsg.Params[0], bufferedMsg.Trailing)
 				}
 
-				flush()
+				if !flush() {
+					return
+				}
 
 				resumeTarget, resumeReply = target, reply
 			}
@@ -1013,7 +1046,7 @@ func (u *User) Decode() {
 			// The message that was held has been handed over by now, but handle() may not have
 			// queued it yet and Quit has to wait for it. handle() only takes this empty message
 			// when it is done with the previous one.
-			if u.DecodeCh != nil {
+			if u.DecodeCh != nil && !drainTimedOut {
 				select {
 				case u.DecodeCh <- nil:
 				case <-time.After(1 * time.Second):

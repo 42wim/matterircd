@@ -791,6 +791,7 @@ func (u *User) saveLastViewedAfterFlush(sessionGen uint64, channelID string) {
 	})
 }
 
+//nolint:gocyclo
 func (u *User) handleChannelTopicEvent(sessionGen uint64, event *bridge.ChannelTopicEvent) bool {
 	if dmNick, isDM := u.resolveDMTopicTarget(event.ChannelID, event.UserID); isDM {
 		if dmNick != "" {
@@ -811,11 +812,13 @@ func (u *User) handleChannelTopicEvent(sessionGen uint64, event *bridge.ChannelT
 		tu = u
 	}
 
-	if !ok {
-		if info := u.br.GetUser(u.ctx, event.UserID); info != nil {
+	br := u.currentBridge()
+
+	if !ok && br != nil {
+		if info := br.GetUser(u.ctx, event.UserID); info != nil {
 			tu = u.createUserFromInfo(info)
 			ok = true
-		} else if svc, hasSvc := u.Srv.HasUser(u.br.Protocol()); hasSvc {
+		} else if svc, hasSvc := u.Srv.HasUser(br.Protocol()); hasSvc {
 			tu = svc
 			ok = true
 		}
@@ -825,8 +828,8 @@ func (u *User) handleChannelTopicEvent(sessionGen uint64, event *bridge.ChannelT
 		ch := u.Srv.Channel(event.ChannelID)
 
 		// If we are permitted to be in the channel but haven't synced/joined it yet, do so now
-		if !ch.HasUser(u) && u.mayJoin(event.ChannelID) {
-			_ = u.syncChannel(event.ChannelID, u.br.GetChannelName(u.ctx, event.ChannelID))
+		if br != nil && !ch.HasUser(u) && u.mayJoinFor(br, event.ChannelID) {
+			_ = u.syncChannelFor(br, event.ChannelID, br.GetChannelName(u.ctx, event.ChannelID))
 		}
 
 		if tu.Ghost && !isServiceUser(tu) && !ch.HasUser(tu) {
@@ -860,14 +863,23 @@ const (
 )
 
 func (u *User) getMarkdownBlockCodePrefix() (string, string) {
-	disableMarkdown := u.br.FormatterConfig().DisableMarkdown
-	enableUnicode := u.br.FormatterConfig().Unicode
+	return u.getMarkdownBlockCodePrefixFor(u.currentBridge())
+}
+
+func (u *User) getMarkdownBlockCodePrefixFor(br bridge.Bridger) (string, string) {
+	if br == nil {
+		return blockQuoteCharDefault, codeBlockCharDefault
+	}
+
+	fc := br.FormatterConfig()
+	disableMarkdown := fc.DisableMarkdown
+	enableUnicode := fc.Unicode
 
 	// Block quotes
 	var blockQuoteChar string
-	if u.br.FormatterConfig().DisableMarkdownBlockQuote || disableMarkdown {
+	if fc.DisableMarkdownBlockQuote || disableMarkdown {
 		blockQuoteChar = blockQuoteCharDefault
-	} else if custom := u.br.FormatterConfig().MarkdownBlockQuoteChar; custom != "" {
+	} else if custom := fc.MarkdownBlockQuoteChar; custom != "" {
 		blockQuoteChar = custom
 	} else if enableUnicode {
 		blockQuoteChar = blockQuoteCharUnicode
@@ -877,9 +889,9 @@ func (u *User) getMarkdownBlockCodePrefix() (string, string) {
 
 	// Code blocks
 	var codeBlockPrefix string
-	if u.br.FormatterConfig().DisableCodeBlockPrefix || disableMarkdown {
+	if fc.DisableCodeBlockPrefix || disableMarkdown {
 		codeBlockPrefix = codeBlockCharDefault
-	} else if custom := u.br.FormatterConfig().CodeBlockPrefix; custom != "" {
+	} else if custom := fc.CodeBlockPrefix; custom != "" {
 		codeBlockPrefix = custom
 	} else if enableUnicode {
 		codeBlockPrefix = codeBlockPrefixUnicode
@@ -2134,9 +2146,14 @@ func (u *User) addUsersToChannels() {
 		}
 	}
 
+	syncBr := u.currentBridge()
+	if syncBr == nil {
+		return
+	}
+
 	// Strip monotonic clock so time.Since(u.lastSync) includes system sleep/suspend time.
 	syncStartTime := time.Now().Round(0)
-	syncThresh := u.sharedCfg().HeavySyncThreshold
+	syncThresh := u.sharedCfgFor(syncBr).HeavySyncThreshold
 
 	if syncThresh <= 0 {
 		syncThresh = 15 * time.Minute
@@ -2147,11 +2164,6 @@ func (u *User) addUsersToChannels() {
 	isReconnect := u.eventLoopStarted
 	isHeavySync := !u.eventLoopStarted || time.Since(u.lastSync.Round(0)) > syncThresh
 	u.eventLoopMutex.Unlock()
-
-	syncBr := u.currentBridge()
-	if syncBr == nil {
-		return
-	}
 
 	ellipsis := "..."
 	if syncBr.FormatterConfig().Unicode {
@@ -2198,7 +2210,7 @@ func (u *User) addUsersToChannels() {
 	for _, brchannel := range syncBr.GetChannels() {
 		lastPost := time.UnixMilli(brchannel.LastPostAt)
 
-		isAnyDM := u.isAnyDMChannel(brchannel)
+		isAnyDM := u.isAnyDMChannel(syncBr, brchannel)
 		if isAnyDM {
 			stats.totalDMs++
 		} else {
@@ -2215,7 +2227,7 @@ func (u *User) addUsersToChannels() {
 
 			threshold := lastSyncThreshold
 			if threshold.IsZero() {
-				dmThresh := cmp.Or(u.sharedCfg().DefaultDMOfflineThreshold, 24*time.Hour)
+				dmThresh := cmp.Or(u.sharedCfgFor(syncBr).DefaultDMOfflineThreshold, 24*time.Hour)
 
 				threshold = time.Now().Add(-dmThresh)
 			}
@@ -2264,7 +2276,7 @@ func (u *User) addUsersToChannels() {
 		}
 
 		// If the channel is explicitly excluded in matterircd.toml, drop it now.
-		if !isAnyDM && !u.mayJoin(brchannel.ID) {
+		if !isAnyDM && !u.mayJoinFor(syncBr, brchannel.ID) {
 			logger.Debugf("Skipping channel %s due to JoinExclude/JoinOnly configuration (LastPost: %v)", brchannel.Name, lastPost)
 			stats.skippedExclude.Add(1)
 
@@ -2295,7 +2307,7 @@ func (u *User) addUsersToChannels() {
 		workerLogger := logger.WithField("prefix", fmt.Sprintf("%saddUserToChannelWorker%d", currentPrefix, i))
 
 		wg.Go(func() {
-			u.addUserToChannelWorkerWithMode(channels, throttle, workerLogger, isReconnect, &stats, replayGen)
+			u.addUserToChannelWorkerWithMode(syncBr, channels, throttle, workerLogger, isReconnect, &stats, replayGen)
 		})
 	}
 
@@ -2378,8 +2390,8 @@ func (u *User) addUsersToChannels() {
 }
 
 //nolint:funlen,gocognit,gocyclo
-func (u *User) createSpoof(mmchannel *bridge.ChannelInfo) func(nick, msg, timeTag string, ircCmd ...string) error {
-	isDM := u.br.IsDMChannelName(mmchannel.Name)
+func (u *User) createSpoof(br bridge.Bridger, mmchannel *bridge.ChannelInfo) func(nick, msg, timeTag string, ircCmd ...string) error {
+	isDM := br != nil && br.IsDMChannelName(mmchannel.Name)
 
 	var (
 		channelTarget string
@@ -2388,7 +2400,7 @@ func (u *User) createSpoof(mmchannel *bridge.ChannelInfo) func(nick, msg, timeTa
 
 	// Resolve the other participant's IRC nick for DMs
 	if isDM {
-		dmUser := u.br.GetDMUser(u.ctx, mmchannel.Name)
+		dmUser := br.GetDMUser(u.ctx, mmchannel.Name)
 		if dmUser != nil && dmUser.Me {
 			otherNick = u.Nick
 		} else if dmUser != nil {
@@ -2517,15 +2529,18 @@ func readSavedSinceFromBuckets(primary, legacy *bolt.Bucket, channelID string) (
 }
 
 // getChannelSince calculates the 'since' timestamp for a channel based on the configured strategy.
-//
-//nolint:funlen,gocognit,gocyclo
 func (u *User) getChannelSince(ctx context.Context, brchannel *bridge.ChannelInfo, replayCutoff int64) (int64, string, bool) {
+	return u.getChannelSinceFor(ctx, u.currentBridge(), brchannel, replayCutoff)
+}
+
+//nolint:funlen,gocognit,gocyclo
+func (u *User) getChannelSinceFor(ctx context.Context, br bridge.Bridger, brchannel *bridge.ChannelInfo, replayCutoff int64) (int64, string, bool) {
 	// Fetch server-side last viewed if strategy allows
-	strategy := normalizeReplayStrategy(u.sharedCfg().ReplayStrategy)
+	strategy := normalizeReplayStrategy(u.sharedCfgFor(br).ReplayStrategy)
 
 	var serverSince int64
-	if strategy != replayStrategySaved {
-		serverSince = u.br.GetLastViewedAt(ctx, brchannel.ID)
+	if strategy != replayStrategySaved && br != nil {
+		serverSince = br.GetLastViewedAt(ctx, brchannel.ID)
 	}
 
 	// If strategy is server, return immediately
@@ -2586,7 +2601,7 @@ func (u *User) getChannelSince(ctx context.Context, brchannel *bridge.ChannelInf
 	}
 
 	// If both server and BoltDB are 0 (or we don't have it in DB for a DM)
-	isDM := u.br.IsDMChannelName(brchannel.Name)
+	isDM := br != nil && br.IsDMChannelName(brchannel.Name)
 
 	if strategy == replayStrategySaved && !inDB {
 		return replayCutoff, "cutoff-fallback", false
@@ -2623,9 +2638,9 @@ func (u *User) getChannelSince(ctx context.Context, brchannel *bridge.ChannelInf
 	return bestSince, source, inDB
 }
 
-func (u *User) isAnyDMChannel(brchannel *bridge.ChannelInfo) bool {
+func (u *User) isAnyDMChannel(br bridge.Bridger, brchannel *bridge.ChannelInfo) bool {
 	// In Mattermost, both 1-on-1 DMs and Group DMs have no TeamID
-	return brchannel.DM || (u.br.Protocol() == serviceMattermost && brchannel.TeamID == "")
+	return brchannel.DM || (br != nil && br.Protocol() == serviceMattermost && brchannel.TeamID == "")
 }
 
 type replayResult struct {
@@ -2732,6 +2747,10 @@ func matchDefaultMentionToken(text string, start int) bool {
 }
 
 func (u *User) replayMentionNicks() []string {
+	return u.replayMentionNicksFor(u.currentBridge())
+}
+
+func (u *User) replayMentionNicksFor(br bridge.Bridger) []string {
 	var nicks []string
 
 	add := func(s string) {
@@ -2750,8 +2769,8 @@ func (u *User) replayMentionNicks() []string {
 
 	add(u.Nick)
 
-	if u.br != nil {
-		if me := u.br.GetMe(); me != nil {
+	if br != nil {
+		if me := br.GetMe(); me != nil {
 			add(me.Nick)
 			add(me.Username)
 			add(u.sanitizeUserNick(me))
@@ -2886,23 +2905,24 @@ func formatSyncSummary(stats *syncStats, duration time.Duration) string {
 }
 
 func (u *User) addUserToChannelWorker(channels <-chan *bridge.ChannelInfo, throttle *time.Ticker, logger *logrus.Entry) {
-	u.addUserToChannelWorkerWithMode(channels, throttle, logger, false, nil, u.currentReplayGen())
+	u.addUserToChannelWorkerWithMode(u.currentBridge(), channels, throttle, logger, false, nil, u.currentReplayGen())
 }
 
 //nolint:funlen,cyclop,gocognit,gocyclo
-func (u *User) addUserToChannelWorkerWithMode(channels <-chan *bridge.ChannelInfo, throttle *time.Ticker, logger *logrus.Entry, isReconnect bool, stats *syncStats, replayGen uint64) {
-	strategy := normalizeReplayStrategy(u.sharedCfg().ReplayStrategy)
+func (u *User) addUserToChannelWorkerWithMode(br bridge.Bridger, channels <-chan *bridge.ChannelInfo, throttle *time.Ticker, logger *logrus.Entry, isReconnect bool, stats *syncStats, replayGen uint64) {
+	sc := u.sharedCfgFor(br)
+	strategy := normalizeReplayStrategy(sc.ReplayStrategy)
 
-	replayDuration := u.sharedCfg().MaxReplayDuration
+	replayDuration := sc.MaxReplayDuration
 	if replayDuration == 0 {
 		replayDuration = 31 * 24 * time.Hour
 	}
 
 	replayCutoff := time.Now().Add(-replayDuration).UnixMilli()
 
-	lazyJoin := u.hasSharedCfg() && u.sharedCfg().EnableLazyJoin
+	lazyJoin := u.hasSharedCfgFor(br) && sc.EnableLazyJoin
 
-	lazyJoinDuration := u.sharedCfg().LazyJoinDuration
+	lazyJoinDuration := sc.LazyJoinDuration
 	if lazyJoinDuration == 0 {
 		lazyJoinDuration = 21 * 24 * time.Hour
 	}
@@ -2932,14 +2952,13 @@ func (u *User) addUserToChannelWorkerWithMode(channels <-chan *bridge.ChannelInf
 			case <-throttle.C:
 			}
 
-			br := u.currentBridge()
-			if u.ctx.Err() != nil || br == nil {
+			if u.ctx.Err() != nil || br == nil || u.currentBridge() != br {
 				u.finishPendingReplay(replayGen, brchannel.ID, false, 0, nil)
 
 				return
 			}
 
-			since, sinceStr, inDB := u.getChannelSince(u.ctx, brchannel, replayCutoff)
+			since, sinceStr, inDB := u.getChannelSinceFor(u.ctx, br, brchannel, replayCutoff)
 			isDM := br.IsDMChannelName(brchannel.Name)
 			isGM := !isDM && brchannel.DM
 
@@ -2953,7 +2972,7 @@ func (u *User) addUserToChannelWorkerWithMode(channels <-chan *bridge.ChannelInf
 				channelName = br.GetTeamName(u.ctx, brchannel.TeamID) + "/" + brchannel.Name
 			}
 
-			lje := u.sharedCfg().LazyJoinExclude
+			lje := u.sharedCfgFor(br).LazyJoinExclude
 			isConfigWhitelisted := len(lje) > 0 && (stringInRegexp(channelName, lje) || stringInRegexp("#"+channelName, lje))
 
 			isRequested := u.isRequestedChannel(channelName)
@@ -3054,7 +3073,7 @@ func (u *User) addUserToChannelWorkerWithMode(channels <-chan *bridge.ChannelInf
 				success = false
 
 				for attempts := 1; attempts <= 3; attempts++ {
-					syncErr = u.syncChannel(brchannel.ID, "#"+channelName)
+					syncErr = u.syncChannelFor(br, brchannel.ID, "#"+channelName)
 					if syncErr == nil {
 						success = true
 
@@ -3102,7 +3121,7 @@ func (u *User) addUserToChannelWorkerWithMode(channels <-chan *bridge.ChannelInf
 			_, startFailRev, _ := u.replayFailureState(brchannel.ID)
 			recoverySince := int64(0)
 
-			if u.isReplayExcluded(brchannel, channelName) {
+			if u.isReplayExcludedFor(br, brchannel, channelName) {
 				logger.Debugf("Skipping history replay for excluded channel %s (%s)", channelName, brchannel.ID)
 				stats.addSkippedReplay()
 
@@ -3113,7 +3132,7 @@ func (u *User) addUserToChannelWorkerWithMode(channels <-chan *bridge.ChannelInf
 					continue
 				}
 			} else {
-				res, ok := u.replaySyncHistoryWithGen(brchannel, since, sinceStr, isReconnect, replayGen)
+				res, ok := u.replaySyncHistoryWithGen(br, brchannel, since, sinceStr, isReconnect, replayGen)
 				if !ok {
 					logger.Warnf("Replay of %s failed, keeping its saved position for the next startup", channelName)
 					u.finishPendingReplay(replayGen, brchannel.ID, true, since, nil)
@@ -3123,10 +3142,10 @@ func (u *User) addUserToChannelWorkerWithMode(channels <-chan *bridge.ChannelInf
 
 				recoverySince = since
 
-				stats.addSynced(u.isAnyDMChannel(brchannel), res)
+				stats.addSynced(u.isAnyDMChannel(br, brchannel), res)
 			}
 
-			shouldAutoView := u.hasSharedCfg() && !u.sharedCfg().DisableAutoView && !u.replayHidesHistory(brchannel.ID)
+			shouldAutoView := u.hasSharedCfgFor(br) && !u.sharedCfgFor(br).DisableAutoView && !u.replayHidesHistory(br, brchannel.ID)
 			postDrain := &replayPostDrain{
 				updateLastViewed: shouldAutoView,
 				saveLastViewed:   true,
@@ -3146,8 +3165,8 @@ func (u *User) addUserToChannelWorkerWithMode(channels <-chan *bridge.ChannelInf
 }
 
 // replayHidesHistory reports whether the bridge can't replay the channel's history in full.
-func (u *User) replayHidesHistory(channelID string) bool {
-	h, ok := u.br.(interface{ ReplayHidesHistory(channelID string) bool })
+func (u *User) replayHidesHistory(br bridge.Bridger, channelID string) bool {
+	h, ok := br.(interface{ ReplayHidesHistory(channelID string) bool })
 
 	return ok && h.ReplayHidesHistory(channelID)
 }
@@ -3182,7 +3201,7 @@ func collectProcessedLines(text string, opts utils.ProcessMessageOpts) []string 
 func (u *User) replayHistory(brchannel *bridge.ChannelInfo, since int64, logSince string) bool {
 	startGen, startFailRev, _ := u.replayFailureState(brchannel.ID)
 
-	_, ok := u.replayHistoryEvents(brchannel, since, logSince, false, false, 0)
+	_, ok := u.replayHistoryEvents(u.currentBridge(), brchannel, since, logSince, false, false, 0)
 	if ok {
 		u.clearReplayFailureIfCovered(startGen, brchannel.ID, since, startFailRev)
 	}
@@ -3192,11 +3211,11 @@ func (u *User) replayHistory(brchannel *bridge.ChannelInfo, since int64, logSinc
 
 //nolint:unparam
 func (u *User) replaySyncHistory(brchannel *bridge.ChannelInfo, since int64, logSince string, isReconnect bool) (replayResult, bool) {
-	return u.replayHistoryEvents(brchannel, since, logSince, true, isReconnect, u.currentReplayGen())
+	return u.replayHistoryEvents(u.currentBridge(), brchannel, since, logSince, true, isReconnect, u.currentReplayGen())
 }
 
-func (u *User) replaySyncHistoryWithGen(brchannel *bridge.ChannelInfo, since int64, logSince string, isReconnect bool, replayGen uint64) (replayResult, bool) {
-	return u.replayHistoryEvents(brchannel, since, logSince, true, isReconnect, replayGen)
+func (u *User) replaySyncHistoryWithGen(br bridge.Bridger, brchannel *bridge.ChannelInfo, since int64, logSince string, isReconnect bool, replayGen uint64) (replayResult, bool) {
+	return u.replayHistoryEvents(br, brchannel, since, logSince, true, isReconnect, replayGen)
 }
 
 // replayHistoryEvents handles the actual fetching and spoofing of historical channel messages.
@@ -3205,8 +3224,8 @@ func (u *User) replaySyncHistoryWithGen(brchannel *bridge.ChannelInfo, since int
 // the saved position and read marker and the next startup retries instead of skipping the history.
 //
 //nolint:funlen,gocognit,gocyclo
-func (u *User) replayHistoryEvents(brchannel *bridge.ChannelInfo, since int64, logSince string, isSync, isReconnect bool, replayGen uint64) (replayResult, bool) {
-	if since == 0 || u.ctx.Err() != nil || u.br == nil {
+func (u *User) replayHistoryEvents(br bridge.Bridger, brchannel *bridge.ChannelInfo, since int64, logSince string, isSync, isReconnect bool, replayGen uint64) (replayResult, bool) {
+	if since == 0 || u.ctx.Err() != nil || br == nil {
 		return replayResult{}, true
 	}
 
@@ -3219,20 +3238,20 @@ func (u *User) replayHistoryEvents(brchannel *bridge.ChannelInfo, since int64, l
 	var events []*bridge.Event
 
 	if isSync && !u.hasReplayFailure(brchannel.ID) {
-		if sr, ok := u.br.(interface {
+		if sr, ok := br.(interface {
 			GetSyncReplayEvents(ctx context.Context, channelID string, since int64, reconnect bool) []*bridge.Event
 		}); ok {
 			events = sr.GetSyncReplayEvents(u.ctx, brchannel.ID, since, isReconnect)
 		} else {
-			events = u.br.GetReplayEvents(u.ctx, brchannel.ID, since)
+			events = br.GetReplayEvents(u.ctx, brchannel.ID, since)
 		}
 	} else {
-		events = u.br.GetReplayEvents(u.ctx, brchannel.ID, since)
+		events = br.GetReplayEvents(u.ctx, brchannel.ID, since)
 	}
 
 	if len(events) == 0 {
 		// If the channel is not from the primary team id, we can't get posts
-		if events == nil && brchannel.TeamID == u.br.GetMe().TeamID {
+		if events == nil && brchannel.TeamID == br.GetMe().TeamID {
 			logger.Errorf("something wrong with GetReplayEvents for %s for channel %s (%s)", u.Nick, channame, brchannel.ID)
 		}
 
@@ -3252,21 +3271,20 @@ func (u *User) replayHistoryEvents(brchannel *bridge.ChannelInfo, since int64, l
 	// Create the spoof helper after fetching replay events so any federated/external
 	// DM peer whose display name was learned from the fetched messages resolves to
 	// their real nick instead of a pre-fetch fallback (e.g. user-<hash>).
-	spoof := u.createSpoof(brchannel)
+	spoof := u.createSpoof(br, brchannel)
 
 	showReplayHdr := true
 
-	customEmoji := u.br.FormatterConfig().CustomEmoji
-	disableEmoji := u.br.FormatterConfig().DisableEmoji
-	disableMarkdown := u.br.FormatterConfig().DisableMarkdown
-	inlineCode := u.br.FormatterConfig().MarkdownInlineCode
-	blockQuoteChar, codeBlockPrefix := u.getMarkdownBlockCodePrefix()
-	syntaxHighlighting := u.br.FormatterConfig().SyntaxHighlighting
-	codeBlockSeparator := u.br.FormatterConfig().CodeBlockSeparator
-	preserveNewLines := u.br.FormatterConfig().PreserveNewLines
+	fc := br.FormatterConfig()
+	customEmoji := fc.CustomEmoji
+	disableEmoji := fc.DisableEmoji
+	disableMarkdown := fc.DisableMarkdown
+	inlineCode := fc.MarkdownInlineCode
+	blockQuoteChar, codeBlockPrefix := u.getMarkdownBlockCodePrefixFor(br)
+	syntaxHighlighting := fc.SyntaxHighlighting
+	codeBlockSeparator := fc.CodeBlockSeparator
+	preserveNewLines := fc.PreserveNewLines
 	hardLineSplit := u.cfg.Current().HardLineSplit
-
-	fc := u.br.FormatterConfig()
 
 	opts := utils.ProcessMessageOpts{
 		DisableEmoji:       disableEmoji,
@@ -3285,7 +3303,7 @@ func (u *User) replayHistoryEvents(brchannel *bridge.ChannelInfo, since int64, l
 
 	var res replayResult
 
-	mentionNicks := u.replayMentionNicks()
+	mentionNicks := u.replayMentionNicksFor(br)
 
 	for _, event := range events {
 		var (
@@ -3356,7 +3374,7 @@ func (u *User) replayHistoryEvents(brchannel *bridge.ChannelInfo, since int64, l
 
 			target := "matterircd"
 
-			if u.br.IsDMChannelName(brchannel.Name) {
+			if br.IsDMChannelName(brchannel.Name) {
 				target = nick
 			}
 
@@ -3370,9 +3388,11 @@ func (u *User) replayHistoryEvents(brchannel *bridge.ChannelInfo, since int64, l
 			showReplayHdr = false
 		}
 
+		brCfg := br.BridgeConfig()
+
 		wrapLimit := u.maxLineLength()
-		if (u.br.BridgeConfig().PrefixContext || u.br.BridgeConfig().SuffixContext) && nick != systemUser {
-			wrapLimit -= len(u.prefixContext(brchannel.ID, msgID, parentID, "replay")) + 1
+		if (brCfg.PrefixContext || brCfg.SuffixContext) && nick != systemUser {
+			wrapLimit -= len(u.prefixContextFor(br, brchannel.ID, msgID, parentID, "replay")) + 1
 		}
 
 		if tsStr != "" {
@@ -3383,8 +3403,8 @@ func (u *User) replayHistoryEvents(brchannel *bridge.ChannelInfo, since int64, l
 
 		lines := collectProcessedLines(textToProcess, opts)
 
-		suffixOnly := !u.br.BridgeConfig().PrefixContext && u.br.BridgeConfig().SuffixContext
-		showMulti := u.br.BridgeConfig().ShowContextMulti
+		suffixOnly := !brCfg.PrefixContext && brCfg.SuffixContext
+		showMulti := brCfg.ShowContextMulti
 
 		for i, line := range lines {
 			if nick == systemUser && line != "" {
@@ -3400,16 +3420,16 @@ func (u *User) replayHistoryEvents(brchannel *bridge.ChannelInfo, since int64, l
 			var replayMsg string
 
 			switch {
-			case (u.br.BridgeConfig().PrefixContext || u.br.BridgeConfig().SuffixContext) && nick != systemUser:
+			case (brCfg.PrefixContext || brCfg.SuffixContext) && nick != systemUser:
 				var threadMsgID string
 
 				showContext := showMulti || (!suffixOnly && i == 0) || (suffixOnly && len(files) == 0 && i == len(lines)-1)
 				if showContext {
-					threadMsgID = u.prefixContext(brchannel.ID, msgID, parentID, "replay")
+					threadMsgID = u.prefixContextFor(br, brchannel.ID, msgID, parentID, "replay")
 				}
 
-				if i == 0 && !showMulti && u.br.BridgeConfig().PrefixContext && threadMsgID != "" && isTableTopBorder(line) {
-					err := spoof(nick, u.formatContextMessage(tsStr, threadMsgID, ""), timeTag)
+				if i == 0 && !showMulti && brCfg.PrefixContext && threadMsgID != "" && isTableTopBorder(line) {
+					err := spoof(nick, u.formatContextMessageFor(br, tsStr, threadMsgID, ""), timeTag)
 					if err != nil {
 						return res, false
 					}
@@ -3417,7 +3437,7 @@ func (u *User) replayHistoryEvents(brchannel *bridge.ChannelInfo, since int64, l
 					threadMsgID = ""
 				}
 
-				replayMsg = u.formatContextMessage(tsStr, threadMsgID, line)
+				replayMsg = u.formatContextMessageFor(br, tsStr, threadMsgID, line)
 			case tsStr != "":
 				replayMsg = "[" + tsStr + "] " + line
 			default:
@@ -3438,15 +3458,15 @@ func (u *User) replayHistoryEvents(brchannel *bridge.ChannelInfo, since int64, l
 		for i, f := range files {
 			fileMsg := formatFileDownloadMessage(f)
 
-			if u.br.BridgeConfig().PrefixContext || u.br.BridgeConfig().SuffixContext {
+			if brCfg.PrefixContext || brCfg.SuffixContext {
 				var threadMsgID string
 
 				showContext := showMulti || (!suffixOnly && len(lines) == 0 && i == 0) || (suffixOnly && i == len(files)-1)
 				if showContext {
-					threadMsgID = u.prefixContext(brchannel.ID, msgID, parentID, "replay_file")
+					threadMsgID = u.prefixContextFor(br, brchannel.ID, msgID, parentID, "replay_file")
 				}
 
-				fileMsg = u.formatContextMessage(tsStr, threadMsgID, fileMsg)
+				fileMsg = u.formatContextMessageFor(br, tsStr, threadMsgID, fileMsg)
 			} else if tsStr != "" {
 				fileMsg = "[" + tsStr + "] " + fileMsg
 			}
@@ -3477,7 +3497,7 @@ func (u *User) replayHistoryEvents(brchannel *bridge.ChannelInfo, since int64, l
 		}
 	}
 
-	if !showReplayHdr && u.br.IsDMChannelName(brchannel.Name) {
+	if !showReplayHdr && br.IsDMChannelName(brchannel.Name) {
 		if dmNick, isDM := u.resolveDMTopicTarget(brchannel.ID, ""); isDM && dmNick != "" {
 			u.maybePushDMTopic(brchannel.ID, dmNick)
 		}
@@ -3570,15 +3590,19 @@ func (u *User) msgSpoofUserTime(sender *User, rcvuser, text, timeTag string, max
 }
 
 func (u *User) syncChannel(id string, name string) error {
+	return u.syncChannelFor(u.currentBridge(), id, name)
+}
+
+func (u *User) syncChannelFor(br bridge.Bridger, id string, name string) error {
 	if u.ctx.Err() != nil {
 		return u.ctx.Err()
 	}
 
-	if u.br == nil {
+	if br == nil {
 		return context.Canceled
 	}
 
-	users, err := u.br.GetChannelUsers(u.ctx, id)
+	users, err := br.GetChannelUsers(u.ctx, id)
 	if err != nil {
 		logger.Error(err)
 
@@ -3593,29 +3617,30 @@ func (u *User) syncChannel(id string, name string) error {
 	u.addUsersToChannel(batchUsers, "&users", "&users")
 	u.addUsersToChannel(batchUsers, name, id)
 
-	customEmoji := u.br.FormatterConfig().CustomEmoji
-	disableEmoji := u.br.FormatterConfig().DisableEmoji
-	disableMarkdown := u.br.FormatterConfig().DisableMarkdown
-	inlineCode := u.br.FormatterConfig().MarkdownInlineCode
+	fc := br.FormatterConfig()
+	customEmoji := fc.CustomEmoji
+	disableEmoji := fc.DisableEmoji
+	disableMarkdown := fc.DisableMarkdown
+	inlineCode := fc.MarkdownInlineCode
 
 	// add myself ONLY if I am actually a member and permitted by join rules
 	ch := srv.Channel(id)
-	if u.br.IsChannelMember(id) && !ch.HasUser(u) && u.mayJoin(id) {
+	if br.IsChannelMember(id) && !ch.HasUser(u) && u.mayJoinFor(br, id) {
 		logger.Tracef("syncChannel adding myself to %s (id: %s)", name, id)
 
 		_ = ch.Join(u)
-		svc, _ := srv.HasUser(u.br.Protocol())
+		svc, _ := srv.HasUser(br.Protocol())
 
-		rawTopic := u.br.Topic(u.ctx, ch.ID())
+		rawTopic := br.Topic(u.ctx, ch.ID())
 		topic := utils.FormatMarkdownAndEmojiWithOpts(rawTopic, utils.ProcessMessageOpts{
 			DisableMarkdown: disableMarkdown,
 			DisableEmoji:    disableEmoji,
 			BlockquoteChar:  blockQuoteCharDefault,
 			InlineCodeChar:  inlineCode,
-			LinkText:        u.br.FormatterConfig().MarkdownLinkText,
-			LinkURL:         u.br.FormatterConfig().MarkdownLinkURL,
+			LinkText:        fc.MarkdownLinkText,
+			LinkURL:         fc.MarkdownLinkURL,
 			CustomEmoji:     customEmoji,
-			Unicode:         u.br.FormatterConfig().Unicode,
+			Unicode:         fc.Unicode,
 		})
 
 		ch.Topic(svc, topic)
@@ -3624,13 +3649,22 @@ func (u *User) syncChannel(id string, name string) error {
 	return nil
 }
 
-//nolint:gocyclo
 func (u *User) mayJoin(channelID string) bool {
+	return u.mayJoinFor(u.currentBridge(), channelID)
+}
+
+//nolint:gocyclo
+func (u *User) mayJoinFor(br bridge.Bridger, channelID string) bool {
+	if br == nil {
+		return false
+	}
+
 	ch := u.Srv.Channel(channelID)
 
-	jo := u.br.BridgeConfig().JoinOnly
-	ji := u.br.BridgeConfig().JoinInclude
-	je := u.br.BridgeConfig().JoinExclude
+	brCfg := br.BridgeConfig()
+	jo := brCfg.JoinOnly
+	ji := brCfg.JoinInclude
+	je := brCfg.JoinExclude
 
 	// If no join restrictions are configured, allow instantly
 	if len(jo) == 0 && len(ji) == 0 && len(je) == 0 {
@@ -3684,27 +3718,37 @@ func (u *User) mayJoin(channelID string) bool {
 
 // hasSharedCfg reports whether the bridge takes the options of config.SharedConfig.
 func (u *User) hasSharedCfg() bool {
-	if u.br == nil {
+	return u.hasSharedCfgFor(u.currentBridge())
+}
+
+func (u *User) hasSharedCfgFor(br bridge.Bridger) bool {
+	if br == nil {
 		return false
 	}
 
-	if sc, ok := u.br.(bridge.SharedConfigurer); ok {
+	if sc, ok := br.(bridge.SharedConfigurer); ok {
 		return sc.SharedConfig() != nil
 	}
 
-	return u.br.Protocol() == serviceMattermost || u.br.Protocol() == serviceMatrix || u.br.Protocol() == serviceSlack || u.br.Protocol() == serviceMsTeams || u.br.Protocol() == serviceGoogleChat || u.br.Protocol() == serviceRocketChat || u.br.Protocol() == serviceSignal || u.br.Protocol() == serviceWhatsApp
+	proto := br.Protocol()
+
+	return proto == serviceMattermost || proto == serviceMatrix || proto == serviceSlack || proto == serviceMsTeams || proto == serviceGoogleChat || proto == serviceRocketChat || proto == serviceSignal || proto == serviceWhatsApp
 }
 
 // sharedCfg returns the shared options of the bridge's protocol.
 func (u *User) sharedCfg() *config.SharedConfig {
-	if u.br != nil {
-		if sc, ok := u.br.(bridge.SharedConfigurer); ok {
+	return u.sharedCfgFor(u.currentBridge())
+}
+
+func (u *User) sharedCfgFor(br bridge.Bridger) *config.SharedConfig {
+	if br != nil {
+		if sc, ok := br.(bridge.SharedConfigurer); ok {
 			if cfg := sc.SharedConfig(); cfg != nil {
 				return cfg
 			}
 		}
 
-		switch u.br.Protocol() {
+		switch br.Protocol() {
 		case serviceMatrix:
 			return &u.cfg.Matrix().SharedConfig
 		case serviceSlack:
@@ -3726,11 +3770,15 @@ func (u *User) sharedCfg() *config.SharedConfig {
 }
 
 func (u *User) isReplayExcluded(brchannel *bridge.ChannelInfo, channelName string) bool {
-	if u.br == nil || !u.hasSharedCfg() {
+	return u.isReplayExcludedFor(u.currentBridge(), brchannel, channelName)
+}
+
+func (u *User) isReplayExcludedFor(br bridge.Bridger, brchannel *bridge.ChannelInfo, channelName string) bool {
+	if br == nil || !u.hasSharedCfgFor(br) {
 		return false
 	}
 
-	re := u.sharedCfg().ReplayExclude
+	re := u.sharedCfgFor(br).ReplayExclude
 	if len(re) == 0 {
 		return false
 	}
@@ -4181,16 +4229,25 @@ func isTableTopBorder(line string) bool {
 }
 
 func (u *User) formatContextMessage(ts, threadMsgID, msg string) string {
+	return u.formatContextMessageFor(u.currentBridge(), ts, threadMsgID, msg)
+}
+
+func (u *User) formatContextMessageFor(br bridge.Bridger, ts, threadMsgID, msg string) string {
 	var formattedMsg string
 
+	var brCfg *config.BridgeConfig
+	if br != nil {
+		brCfg = br.BridgeConfig()
+	}
+
 	switch {
-	case u.br.BridgeConfig().PrefixContext && threadMsgID != "":
+	case brCfg != nil && brCfg.PrefixContext && threadMsgID != "":
 		if msg == "" {
 			formattedMsg = threadMsgID
 		} else {
 			formattedMsg = threadMsgID + " " + msg
 		}
-	case u.br.BridgeConfig().SuffixContext && threadMsgID != "":
+	case brCfg != nil && brCfg.SuffixContext && threadMsgID != "":
 		if msg == "" {
 			formattedMsg = threadMsgID
 		} else {
@@ -4214,20 +4271,24 @@ func isNativeThreadContext(tc string) bool {
 }
 
 func (u *User) prefixContext(channelID, messageID, parentID, event string) string {
+	return u.prefixContextFor(u.currentBridge(), channelID, messageID, parentID, event)
+}
+
+func (u *User) prefixContextFor(br bridge.Bridger, channelID, messageID, parentID, event string) string {
 	logger.Tracef("prefixContext ch %s msg %s parent %s event %s", channelID, messageID, parentID, event)
 
 	// If the MessageID was deliberately blanked out (e.g., for system messages),
 	// it is impossible to reply to it. Abort and return no thread context.
-	if messageID == "" {
+	if messageID == "" || br == nil {
 		return ""
 	}
 
-	brCfg := u.br.BridgeConfig()
+	brCfg := br.BridgeConfig()
 
 	prefixChar := "->"
 	if brCfg.ReplyPrefix != "" {
 		prefixChar = brCfg.ReplyPrefix
-	} else if u.br.FormatterConfig().Unicode {
+	} else if br.FormatterConfig().Unicode {
 		prefixChar = "↪"
 	}
 

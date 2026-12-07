@@ -583,9 +583,13 @@ func CmdPart(s Server, u *User, msg *irc.Message) error {
 		}
 		// first part on irc
 		ch.Part(u, msg.Trailing)
+
+		br := u.currentBridge()
+		partFake := br == nil || br.BridgeConfig().PartFake
+
 		// now part on mattermost/slack
-		if !u.br.BridgeConfig().PartFake {
-			err = u.br.Part(u.ctx, ch.ID())
+		if !partFake {
+			err = br.Part(u.ctx, ch.ID())
 			if err != nil {
 				return err
 			}
@@ -597,7 +601,7 @@ func CmdPart(s Server, u *User, msg *irc.Message) error {
 			}
 		}
 
-		if !u.br.BridgeConfig().PartFake {
+		if !partFake {
 			u.clearChannelState(ch.ID())
 			ch.Unlink()
 		}

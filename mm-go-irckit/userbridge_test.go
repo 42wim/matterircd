@@ -3017,3 +3017,151 @@ func TestDecodeExitsOnEOFWithoutDecodeChReader(t *testing.T) {
 		t.Fatal("Decode blocked on EOF with no DecodeCh reader")
 	}
 }
+
+func TestDecodeBoundedDrainOnMultipleTargetsWithoutReader(t *testing.T) {
+	br := &replayTestBridge{protocol: serviceMattermost}
+	u, _ := newTestUserBridge(t, "", br)
+	u.Conn = &scriptedDecodeConn{
+		msgs: []*irc.Message{
+			{Command: irc.PRIVMSG, Params: []string{"#ch1"}, Trailing: "one"},
+			{Command: irc.PRIVMSG, Params: []string{"#ch2"}, Trailing: "two"},
+			{Command: irc.PRIVMSG, Params: []string{"#ch3"}, Trailing: "three"},
+			{Command: irc.PRIVMSG, Params: []string{"#ch4"}, Trailing: "four"},
+			{Command: irc.PRIVMSG, Params: []string{"#ch5"}, Trailing: "five"},
+		},
+	}
+
+	start := time.Now()
+	done := make(chan struct{})
+
+	go func() {
+		defer close(done)
+
+		u.Decode()
+	}()
+
+	select {
+	case <-done:
+		if elapsed := time.Since(start); elapsed >= 2500*time.Millisecond {
+			t.Fatalf("Decode drain took %s, expected a single bounded ~1s deadline", elapsed)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("Decode did not bound total shutdown drain across multiple targets")
+	}
+}
+
+type partLogoutBridge struct {
+	*replayTestBridge
+
+	onPart func()
+}
+
+func (b *partLogoutBridge) Part(_ context.Context, _ string) error {
+	if b.onPart != nil {
+		b.onPart()
+	}
+
+	return nil
+}
+
+func TestCmdPartConcurrentLogoutDoesNotPanic(t *testing.T) {
+	base := &replayTestBridge{
+		protocol: serviceMattermost,
+		channels: []*bridge.ChannelInfo{{ID: "ch1", Name: "general"}},
+	}
+
+	var (
+		u          *User
+		partCalled bool
+	)
+
+	br := &partLogoutBridge{
+		replayTestBridge: base,
+		onPart: func() {
+			partCalled = true
+
+			u.eventLoopMutex.Lock()
+			u.br = nil
+			u.eventLoopMutex.Unlock()
+		},
+	}
+
+	u, _ = newTestUserBridge(t, "", base)
+
+	u.eventLoopMutex.Lock()
+	u.br = br
+	u.eventLoopMutex.Unlock()
+
+	srv, ok := u.Srv.(*server)
+	if !ok {
+		t.Fatal("expected *server")
+	}
+
+	srv.Lock()
+	srv.u = u
+	srv.Unlock()
+
+	ch := u.Srv.ChannelWithName("ch1", "#general")
+
+	err := ch.Join(u)
+	if err != nil {
+		t.Fatalf("Join failed: %v", err)
+	}
+
+	_ = u.getMsgCounterHex("ch1", "post1")
+
+	err = CmdPart(u.Srv, u, &irc.Message{Command: irc.PART, Params: []string{"#general"}})
+	if err != nil {
+		t.Fatalf("CmdPart returned unexpected error: %v", err)
+	}
+
+	if !partCalled {
+		t.Fatal("expected bridge Part to be called")
+	}
+
+	if _, exists := u.Srv.HasChannel("ch1"); exists {
+		t.Fatal("expected channel to be unlinked after real PART")
+	}
+
+	if u.getPostIDFromHex("ch1", "001") != "" {
+		t.Fatal("expected channel state to be cleared after real PART")
+	}
+}
+
+func TestSyncHelpersSafeDuringConcurrentLogout(t *testing.T) {
+	br := &replayTestBridge{
+		protocol: serviceMattermost,
+		channels: []*bridge.ChannelInfo{{ID: "ch1", Name: "general"}},
+	}
+
+	u, _ := newTestUserBridge(t, "", br)
+	chInfo := &bridge.ChannelInfo{ID: "ch1", Name: "general"}
+
+	var wg sync.WaitGroup
+
+	wg.Go(func() {
+		for range 50 {
+			u.eventLoopMutex.Lock()
+			u.br = nil
+			u.eventLoopMutex.Unlock()
+
+			u.eventLoopMutex.Lock()
+			u.br = br
+			u.eventLoopMutex.Unlock()
+		}
+	})
+
+	for range 50 {
+		_ = u.isAnyDMChannel(br, chInfo)
+		_ = u.mayJoinFor(br, chInfo.ID)
+		_, _, _ = u.getChannelSinceFor(context.Background(), br, chInfo, 0)
+		_ = u.isReplayExcludedFor(br, chInfo, chInfo.Name)
+		_ = u.hasSharedCfgFor(br)
+		_ = u.sharedCfgFor(br)
+		_ = u.hasSharedCfg()
+		_ = u.sharedCfg()
+		_ = u.syncChannelFor(br, chInfo.ID, "#general")
+	}
+
+	wg.Wait()
+}
