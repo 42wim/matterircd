@@ -1533,12 +1533,10 @@ func (m *MSTeams) userToUserInfo(u *msteamsclient.User) *bridge.UserInfo {
 	}
 
 	position := u.JobTitle
-	if u.Location != "" {
-		if position != "" {
-			position = position + " (" + u.Location + ")"
-		} else {
-			position = u.Location
-		}
+	if u.Location != "" && position != "" {
+		position += " (" + u.Location + ")"
+	} else if u.Location != "" {
+		position = u.Location
 	}
 
 	return &bridge.UserInfo{
@@ -1557,6 +1555,7 @@ func (m *MSTeams) userToUserInfo(u *msteamsclient.User) *bridge.UserInfo {
 		Email:       u.Email,
 		Directory:   dirURL,
 		Position:    position,
+		Photo:       m.mc.GetUserAvatarURL(u.MRI),
 		MentionKeys: mentionKeysForUser(nick, realName, u, isMe),
 	}
 }
