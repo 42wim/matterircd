@@ -408,7 +408,7 @@ func (u *User) prepareOutboundMessage(item *outboundWrite) error {
 		item.msg.Params = append([]string(nil), item.msg.Params...)
 	}
 
-	item.msg.Trailing = strings.TrimRight(item.msg.Trailing, " \t\r\n")
+	item.msg.Trailing = sanitizeIRCTrailing(strings.TrimRight(item.msg.Trailing, " \t\r\n"))
 
 	return nil
 }
@@ -715,7 +715,7 @@ func (u *User) encodeLines(base irc.Message, text string, isAction bool) error {
 }
 
 func (u *User) encodeLocked(msg *irc.Message) error {
-	msg.Trailing = strings.TrimRight(msg.Trailing, " \t\r\n")
+	msg.Trailing = sanitizeIRCTrailing(strings.TrimRight(msg.Trailing, " \t\r\n"))
 
 	err := u.SetWriteDeadline(time.Now().Add(writeTimeout))
 	if err != nil {

@@ -328,10 +328,11 @@ func CmdList(s Server, u *User, msg *irc.Message) error {
 	for _, channelName := range channelNames {
 		topic := info[channelName]
 		r = append(r, &irc.Message{
-			Prefix:   s.Prefix(),
-			Command:  irc.RPL_LIST,
-			Params:   []string{u.Nick, channelName, "0", topic},
-			Trailing: "",
+			Prefix:        s.Prefix(),
+			Command:       irc.RPL_LIST,
+			Params:        []string{u.Nick, channelName, "0"},
+			Trailing:      sanitizeIRCTrailing(topic),
+			EmptyTrailing: true,
 		})
 	}
 
@@ -2277,7 +2278,7 @@ func CmdWho(s Server, u *User, msg *irc.Message) error {
 			Prefix:   prefix,
 			Params:   params,
 			Command:  irc.RPL_WHOREPLY,
-			Trailing: "0 " + other.Real,
+			Trailing: "0 " + sanitizeIRCTrailing(other.Real),
 		}
 
 		r[i] = &messages[i]
@@ -2330,7 +2331,7 @@ func CmdWhois(s Server, u *User, msg *irc.Message) error {
 			Prefix:   s.Prefix(),
 			Params:   []string{u.Nick, other.Nick, other.User, other.Host, "*"},
 			Command:  irc.RPL_WHOISUSER,
-			Trailing: other.Real,
+			Trailing: sanitizeIRCTrailing(other.Real),
 		})
 
 		seen := make(map[string]struct{})
@@ -2459,7 +2460,7 @@ func CmdWhois(s Server, u *User, msg *irc.Message) error {
 				Prefix:   s.Prefix(),
 				Params:   []string{u.Nick, other.Nick},
 				Command:  RPL_WHOISSPECIAL,
-				Trailing: "photo: " + otherUser.Photo,
+				Trailing: "photo: " + sanitizeIRCTrailing(otherUser.Photo),
 			})
 		}
 
@@ -2472,7 +2473,7 @@ func CmdWhois(s Server, u *User, msg *irc.Message) error {
 						Prefix:   s.Prefix(),
 						Params:   []string{u.Nick, other.Nick},
 						Command:  RPL_WHOISSPECIAL,
-						Trailing: "photo: " + photo,
+						Trailing: "photo: " + sanitizeIRCTrailing(photo),
 					})
 				}
 
@@ -2494,14 +2495,14 @@ func CmdWhois(s Server, u *User, msg *irc.Message) error {
 						Prefix:   s.Prefix(),
 						Params:   []string{u.Nick, other.Nick},
 						Command:  irc.RPL_AWAY,
-						Trailing: utils.EmojiReplaceAliases(status, br.FormatterConfig().CustomEmoji),
+						Trailing: sanitizeIRCTrailing(utils.EmojiReplaceAliases(status, br.FormatterConfig().CustomEmoji)),
 					})
 				} else if status != statusOnline {
 					r = append(r, &irc.Message{
 						Prefix:   s.Prefix(),
 						Params:   []string{u.Nick, other.Nick},
 						Command:  RPL_WHOISSPECIAL,
-						Trailing: utils.EmojiReplaceAliases(status, br.FormatterConfig().CustomEmoji),
+						Trailing: sanitizeIRCTrailing(utils.EmojiReplaceAliases(status, br.FormatterConfig().CustomEmoji)),
 					})
 				}
 			}

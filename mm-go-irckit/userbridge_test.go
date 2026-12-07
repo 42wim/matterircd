@@ -3517,3 +3517,28 @@ func TestParseMessagePreservesIRCv3TagCase(t *testing.T) {
 		t.Fatalf("expected regular command to remain uppercased, got %#v", plain)
 	}
 }
+
+func TestSanitizeNickAndEncodeTrailingCRLF(t *testing.T) {
+	if got := sanitizeNick("ali\r\nce\x00\tbob", false); got != "ali--ce--bob" {
+		t.Fatalf("expected control chars replaced in nick, got %q", got)
+	}
+
+	br := &replayTestBridge{protocol: serviceMattermost}
+	u, rec := newRecordingTestUserBridge(t, "", br)
+
+	err := u.Encode(&irc.Message{
+		Command:  irc.PRIVMSG,
+		Params:   []string{"#general"},
+		Trailing: "\x01ACTION line1\r\nINJECTED\x00\x01",
+	})
+	if err != nil {
+		t.Fatalf("Encode failed: %v", err)
+	}
+
+	got := rec.take()
+	want := "PRIVMSG #general :\x01ACTION line1  INJECTED \x01\r\n"
+
+	if got != want {
+		t.Fatalf("expected CRLF/NUL sanitized while preserving CTCP, got %q want %q", got, want)
+	}
+}
