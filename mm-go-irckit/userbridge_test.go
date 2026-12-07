@@ -3517,6 +3517,10 @@ func TestParseMessagePreservesIRCv3TagCase(t *testing.T) {
 	if plain == nil || plain.Command != irc.PRIVMSG {
 		t.Fatalf("expected regular command to remain uppercased, got %#v", plain)
 	}
+
+	if prefixOnly := irc.ParseMessage(":prefix "); prefixOnly != nil {
+		t.Fatalf("expected prefix-only IRC line to return nil, got %#v", prefixOnly)
+	}
 }
 
 func TestSanitizeNickAndEncodeTrailingCRLF(t *testing.T) {
