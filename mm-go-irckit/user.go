@@ -344,7 +344,8 @@ func (u *User) drainWriteQueue(ch <-chan outboundWrite, batchErr error) {
 
 			err := u.writeDirect(&item.msg)
 			if err != nil {
-				return
+				batchErr = err
+				continue
 			}
 		default:
 			return
