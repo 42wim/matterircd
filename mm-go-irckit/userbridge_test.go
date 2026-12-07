@@ -3492,3 +3492,28 @@ func TestConcurrentStopSyncWorkersBothWait(t *testing.T) {
 		}
 	}
 }
+
+func TestParseMessagePreservesIRCv3TagCase(t *testing.T) {
+	msg := irc.ParseMessage("@+typing=active;+draft/thread=$AbCdEf123 TAGMSG #general")
+	if msg == nil {
+		t.Fatal("expected parsed message")
+	}
+
+	if got := parseThreadTag(msg.Command); got != "$AbCdEf123" {
+		t.Fatalf("expected case-preserved thread tag %q, got %q", "$AbCdEf123", got)
+	}
+
+	hexMsg := irc.ParseMessage("@+typing=active;+draft/thread=abc TAGMSG #general")
+	if hexMsg == nil {
+		t.Fatal("expected parsed hex tag message")
+	}
+
+	if got := parseThreadTag(hexMsg.Command); got != "abc" {
+		t.Fatalf("expected lowercase hex thread tag %q, got %q", "abc", got)
+	}
+
+	plain := irc.ParseMessage("privmsg #general :hello")
+	if plain == nil || plain.Command != irc.PRIVMSG {
+		t.Fatalf("expected regular command to remain uppercased, got %#v", plain)
+	}
+}

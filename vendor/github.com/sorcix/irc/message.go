@@ -192,11 +192,19 @@ func ParseMessage(raw string) (m *Message) {
 	// Find end of command
 	j = i + indexByte(raw[i:], space)
 
-	// Extract command
+	// Extract command (preserve case for IRCv3 @tags prefix).
 	if j > i {
-		m.Command = strings.ToUpper(raw[i:j])
+		if raw[i] == '@' {
+			m.Command = raw[i:j]
+		} else {
+			m.Command = strings.ToUpper(raw[i:j])
+		}
 	} else {
-		m.Command = strings.ToUpper(raw[i:])
+		if raw[i] == '@' {
+			m.Command = raw[i:]
+		} else {
+			m.Command = strings.ToUpper(raw[i:])
+		}
 
 		// We're done here!
 		return m
