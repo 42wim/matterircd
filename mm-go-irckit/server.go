@@ -331,6 +331,7 @@ func (s *server) Channel(channelID string) Channel {
 	return s.ChannelWithName(channelID, "")
 }
 
+//nolint:funlen
 func (s *server) ChannelWithName(channelID, nameOverride string) Channel {
 	s.RLock()
 	ch, ok := s.channels[channelID]

@@ -2978,10 +2978,10 @@ type scriptedDecodeConn struct {
 	idx  int
 }
 
-func (c *scriptedDecodeConn) Close() error                       { return nil }
-func (c *scriptedDecodeConn) Encode(*irc.Message) error          { return nil }
-func (c *scriptedDecodeConn) ResolveHost() string                { return "localhost" }
-func (c *scriptedDecodeConn) SetWriteDeadline(time.Time) error   { return nil }
+func (c *scriptedDecodeConn) Close() error                     { return nil }
+func (c *scriptedDecodeConn) Encode(*irc.Message) error        { return nil }
+func (c *scriptedDecodeConn) ResolveHost() string              { return "localhost" }
+func (c *scriptedDecodeConn) SetWriteDeadline(time.Time) error { return nil }
 func (c *scriptedDecodeConn) Decode() (*irc.Message, error) {
 	if c.idx >= len(c.msgs) {
 		return nil, io.EOF
@@ -3007,6 +3007,7 @@ func TestDecodeExitsOnEOFWithoutDecodeChReader(t *testing.T) {
 
 	go func() {
 		defer close(done)
+
 		u.Decode()
 	}()
 
