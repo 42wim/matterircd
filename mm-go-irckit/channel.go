@@ -274,6 +274,9 @@ func (ch *channel) Unlink() {
 
 // Close will evict all users in the channel.
 func (ch *channel) Close() error {
+	ch.joinMu.Lock()
+	defer ch.joinMu.Unlock()
+
 	ch.mu.Lock()
 
 	users := make([]*User, 0, len(ch.usersIdx))
@@ -286,6 +289,10 @@ func (ch *channel) Close() error {
 	ch.mu.Unlock()
 
 	for _, to := range users {
+		to.Lock()
+		delete(to.channels, ch)
+		to.Unlock()
+
 		_ = to.Encode(&irc.Message{
 			Prefix:  to.Prefix(),
 			Command: irc.PART,

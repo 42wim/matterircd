@@ -752,6 +752,10 @@ func (s *server) handshake(u *User) error {
 	if timeout == 0 {
 		timeout = 10
 	}
+
+	handshakeTimer := time.NewTimer(time.Duration(timeout) * time.Second)
+	defer handshakeTimer.Stop()
+
 	// Consume N messages then give up.
 	i := handshakeMsgTolerance
 	// Read messages until we filled in USER details.
@@ -907,7 +911,7 @@ outerloop:
 			}
 
 			return nil
-		case <-time.After(time.Duration(timeout) * time.Second):
+		case <-handshakeTimer.C:
 			return ErrHandshakeFailed
 		}
 	}
