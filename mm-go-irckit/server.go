@@ -610,8 +610,9 @@ func (s *server) handle(u *User) {
 		}
 
 		var (
-			prevs []<-chan struct{}
-			next  chan struct{}
+			prevs       []<-chan struct{}
+			next        chan struct{}
+			lockTargets []string
 		)
 
 		switch msg.Command {
@@ -626,6 +627,7 @@ func (s *server) handle(u *User) {
 				}
 
 				if target != "" {
+					lockTargets = []string{target}
 					prevs, next = u.getMsgChanLocks(target)
 				}
 			}
@@ -641,14 +643,18 @@ func (s *server) handle(u *User) {
 				}
 
 				if len(targets) > 0 {
+					lockTargets = targets
 					prevs, next = u.getMsgChanLocks(targets...)
 				}
 			}
 		}
 
-		go func(msg *irc.Message, prevs []<-chan struct{}, next chan struct{}) {
+		go func(msg *irc.Message, prevs []<-chan struct{}, next chan struct{}, lockTargets []string) {
 			if next != nil {
-				defer close(next)
+				defer func() {
+					close(next)
+					u.releaseMsgChanLocks(next, lockTargets...)
+				}()
 
 				for _, prev := range prevs {
 					<-prev
@@ -672,7 +678,7 @@ func (s *server) handle(u *User) {
 				logger.Errorf("handler error for %s: %s", u.ID(), errMsg)
 				s.EncodeMessage(u, irc.PRIVMSG, []string{u.Nick}, errMsg) //nolint:errcheck
 			}
-		}(msg, prevs, next)
+		}(msg, prevs, next, lockTargets)
 	}
 }
 

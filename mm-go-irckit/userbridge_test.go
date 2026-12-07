@@ -2794,3 +2794,65 @@ func TestHandleChannelUpdateEventEvictsGhosts(t *testing.T) {
 		t.Fatalf("expected ghost to be evicted from old channel, still in %d channel(s)", ghost.NumChannels())
 	}
 }
+
+func TestReleaseMsgChanLocksDeletesIdleAndPreservesReplaced(t *testing.T) {
+	u := &User{}
+	u.msgChanLocks = make(map[string]chan struct{})
+
+	_, first := u.getMsgChanLocks("ch1", "ch2")
+	prevs, second := u.getMsgChanLocks("ch1")
+
+	if len(prevs) != 1 || prevs[0] != first {
+		t.Fatalf("expected second lock on ch1 to chain onto first")
+	}
+
+	close(first)
+	u.releaseMsgChanLocks(first, "ch1", "ch2")
+
+	u.msgChanLockMutex.Lock()
+	_, ch2Exists := u.msgChanLocks["ch2"]
+	ch1Tail := u.msgChanLocks["ch1"]
+	u.msgChanLockMutex.Unlock()
+
+	if ch2Exists {
+		t.Fatal("expected idle ch2 lock entry to be deleted")
+	}
+
+	if ch1Tail != second {
+		t.Fatal("expected replaced ch1 lock entry to remain pointing to second")
+	}
+
+	close(second)
+	u.releaseMsgChanLocks(second, "ch1")
+
+	u.msgChanLockMutex.Lock()
+	remaining := len(u.msgChanLocks)
+	u.msgChanLockMutex.Unlock()
+
+	if remaining != 0 {
+		t.Fatalf("expected msgChanLocks to be empty after all locks released, got %d", remaining)
+	}
+}
+
+func TestPruneUpdateCounter(t *testing.T) {
+	u := &User{}
+	u.updateCounter = map[string]time.Time{
+		"expired": time.Now().Add(-updateLastViewedDebounce - time.Second),
+		"fresh":   time.Now(),
+	}
+
+	u.pruneUpdateCounter()
+
+	u.updateCounterMutex.Lock()
+	_, hasExpired := u.updateCounter["expired"]
+	_, hasFresh := u.updateCounter["fresh"]
+	u.updateCounterMutex.Unlock()
+
+	if hasExpired {
+		t.Fatal("expected expired updateCounter entry to be pruned")
+	}
+
+	if !hasFresh {
+		t.Fatal("expected fresh updateCounter entry to be retained")
+	}
+}

@@ -281,6 +281,7 @@ func (u *User) handleEventChan(ctx context.Context, eventChan <-chan *bridge.Eve
 			u.saveGlobalLastEventTime(u.lastEventTime.Load())
 			u.flushRepliedThreads()
 			u.pruneExpiredReplayDedup()
+			u.pruneUpdateCounter()
 
 		case <-ctx.Done():
 			// We're told to stop (the user disconnected or logged out), the logout event may not reach us
@@ -4476,6 +4477,8 @@ func (u *User) isPendingReplay(channelID string) bool {
 	return pending
 }
 
+const updateLastViewedDebounce = 5 * time.Second
+
 func (u *User) updateLastViewed(channelID string) {
 	if u.currentBridge() == nil || u.isReplayCursorProtected(channelID) {
 		return
@@ -4485,7 +4488,7 @@ func (u *User) updateLastViewed(channelID string) {
 	defer u.updateCounterMutex.Unlock()
 
 	if t, ok := u.updateCounter[channelID]; ok {
-		if time.Since(t) < time.Second*5 {
+		if time.Since(t) < updateLastViewedDebounce {
 			return
 		}
 	}
@@ -4508,6 +4511,18 @@ func (u *User) updateLastViewed(channelID string) {
 
 		br.UpdateLastViewed(u.ctx, channelID)
 	}()
+}
+
+func (u *User) pruneUpdateCounter() {
+	now := time.Now()
+
+	u.updateCounterMutex.Lock()
+	for chID, t := range u.updateCounter {
+		if now.Sub(t) >= updateLastViewedDebounce {
+			delete(u.updateCounter, chID)
+		}
+	}
+	u.updateCounterMutex.Unlock()
 }
 
 func (u *User) dbBucketName() []byte {
@@ -5148,6 +5163,20 @@ func (u *UserBridge) getMsgChanLocks(targets ...string) ([]<-chan struct{}, chan
 	}
 
 	return prevs, next
+}
+
+func (u *UserBridge) releaseMsgChanLocks(next chan struct{}, targets ...string) {
+	if next == nil || len(targets) == 0 {
+		return
+	}
+
+	u.msgChanLockMutex.Lock()
+	for _, target := range targets {
+		if u.msgChanLocks[target] == next {
+			delete(u.msgChanLocks, target)
+		}
+	}
+	u.msgChanLockMutex.Unlock()
 }
 
 func (u *User) currentProtocol() string {
