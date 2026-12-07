@@ -228,6 +228,15 @@ func CmdKick(s Server, u *User, msg *irc.Message) error {
 	return nil
 }
 
+func joinActiveChannel(s Server, u *User, channelID string) {
+	for range 2 {
+		ch := s.Channel(channelID)
+		if !errors.Is(ch.Join(u), errChannelUnlinked) {
+			return
+		}
+	}
+}
+
 // CmdJoin is a handler for the /JOIN command.
 func CmdJoin(s Server, u *User, msg *irc.Message) error {
 	channels := strings.SplitSeq(msg.Params[0], ",")
@@ -237,7 +246,14 @@ func CmdJoin(s Server, u *User, msg *irc.Message) error {
 			continue
 		}
 
-		channelID, _, err := u.br.Join(u.ctx, channelName)
+		br := u.currentBridge()
+		if br == nil {
+			continue
+		}
+
+		ctx := u.sessionContext()
+
+		channelID, _, err := br.Join(ctx, channelName)
 		if err != nil {
 			logger.Errorf("Cannot join channel %s, id %s, err: %v", channelName, channelID, err)
 
@@ -248,12 +264,16 @@ func CmdJoin(s Server, u *User, msg *irc.Message) error {
 
 		logger.Tracef("Join channel %s, id %s, err: %v", channelName, channelID, err)
 
-		ch := s.Channel(channelID)
-
-		err = u.syncChannel(channelID, channelName)
+		err = u.syncChannelFor(ctx, br, channelID, channelName)
 		if err == nil {
-			_ = ch.Join(u)
+			if ctx.Err() == nil && u.currentBridge() == br {
+				joinActiveChannel(s, u, channelID)
+			}
 
+			continue
+		}
+
+		if ctx.Err() != nil || u.currentBridge() != br {
 			continue
 		}
 
@@ -262,13 +282,13 @@ func CmdJoin(s Server, u *User, msg *irc.Message) error {
 
 		errMsg := fmt.Sprintf("Warning: Failed to fetch the user list for %s (timeout). You have joined the channel, but the nicklist may be incomplete.", channel)
 
-		if svc, ok := s.HasUser(u.br.Protocol()); ok {
+		if svc, ok := s.HasUser(br.Protocol()); ok {
 			u.MsgUser(svc, errMsg)
 		} else {
 			_ = s.EncodeMessage(u, "NOTICE", []string{u.Nick}, errMsg)
 		}
 
-		_ = ch.Join(u)
+		joinActiveChannel(s, u, channelID)
 	}
 
 	return nil
@@ -583,15 +603,23 @@ func CmdPart(s Server, u *User, msg *irc.Message) error {
 		}
 		// first part on irc
 		ch.Part(u, msg.Trailing)
+
+		br := u.currentBridge()
+		partFake := br == nil || br.BridgeConfig().PartFake
+
 		// now part on mattermost/slack
-		if !u.br.BridgeConfig().PartFake {
-			err = u.br.Part(u.ctx, ch.ID())
+		if !partFake {
+			err = br.Part(u.ctx, ch.ID())
 			if err != nil {
 				return err
 			}
 		}
 		// part all other (ghost)users on the channel
-		if !evictIfOnlyGhosts(ch) {
+		if !partFake {
+			if retireIfOnlyGhosts(ch) {
+				u.clearChannelState(ch.ID())
+			}
+		} else if !evictIfOnlyGhosts(ch) {
 			for _, k := range ch.Users() {
 				ch.Part(k, "")
 			}

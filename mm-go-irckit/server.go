@@ -213,10 +213,17 @@ func (s *server) Close() error {
 	// TODO: Send notice or something?
 	// TODO: Clear channels?
 	s.Lock()
+
+	users := make([]*User, 0, len(s.users))
 	for _, u := range s.users {
+		users = append(users, u)
+	}
+
+	s.Unlock()
+
+	for _, u := range users {
 		u.Close()
 	}
-	s.Unlock()
 
 	return nil
 }
@@ -311,12 +318,12 @@ func (s *server) userBridge() bridge.Bridger {
 
 // channelNameOr returns name, or the current name of the channel if it is empty, which
 // the bridge may have to look up.
-func channelNameOr(u *User, channelID, name string) string {
+func channelNameOr(u *User, br bridge.Bridger, channelID, name string) string {
 	if name != "" {
 		return name
 	}
 
-	return u.br.GetChannelName(u.ctx, channelID)
+	return br.GetChannelName(u.ctx, channelID)
 }
 
 // Channel returns an existing or new channel with the give name.
@@ -324,6 +331,7 @@ func (s *server) Channel(channelID string) Channel {
 	return s.ChannelWithName(channelID, "")
 }
 
+//nolint:funlen
 func (s *server) ChannelWithName(channelID, nameOverride string) Channel {
 	s.RLock()
 	ch, ok := s.channels[channelID]
@@ -344,10 +352,15 @@ func (s *server) ChannelWithName(channelID, nameOverride string) Channel {
 	u := s.u
 	s.RUnlock()
 
-	if u != nil && u.br != nil {
-		service = u.br.Protocol()
-		name = channelNameOr(u, channelID, nameOverride)
-		info, err = u.br.GetChannel(u.ctx, channelID)
+	var br bridge.Bridger
+	if u != nil {
+		br = u.currentBridge()
+	}
+
+	if br != nil {
+		service = br.Protocol()
+		name = channelNameOr(u, br, channelID, nameOverride)
+		info, err = br.GetChannel(u.ctx, channelID)
 	} else {
 		service = serviceName
 		name = channelID
@@ -458,6 +471,7 @@ func (s *server) Quit(u *User, message string) {
 	if br != nil {
 		_ = br.Logout(u.ctx)
 
+		u.stopSyncWorkers()
 		u.stopEventLoop()
 		u.finishOutboundSession()
 		u.flushLastViewedAt()
@@ -610,8 +624,9 @@ func (s *server) handle(u *User) {
 		}
 
 		var (
-			prevs []<-chan struct{}
-			next  chan struct{}
+			prevs       []<-chan struct{}
+			next        chan struct{}
+			lockTargets []string
 		)
 
 		switch msg.Command {
@@ -626,6 +641,7 @@ func (s *server) handle(u *User) {
 				}
 
 				if target != "" {
+					lockTargets = []string{target}
 					prevs, next = u.getMsgChanLocks(target)
 				}
 			}
@@ -641,14 +657,18 @@ func (s *server) handle(u *User) {
 				}
 
 				if len(targets) > 0 {
+					lockTargets = targets
 					prevs, next = u.getMsgChanLocks(targets...)
 				}
 			}
 		}
 
-		go func(msg *irc.Message, prevs []<-chan struct{}, next chan struct{}) {
+		go func(msg *irc.Message, prevs []<-chan struct{}, next chan struct{}, lockTargets []string) {
 			if next != nil {
-				defer close(next)
+				defer func() {
+					close(next)
+					u.releaseMsgChanLocks(next, lockTargets...)
+				}()
 
 				for _, prev := range prevs {
 					<-prev
@@ -672,7 +692,7 @@ func (s *server) handle(u *User) {
 				logger.Errorf("handler error for %s: %s", u.ID(), errMsg)
 				s.EncodeMessage(u, irc.PRIVMSG, []string{u.Nick}, errMsg) //nolint:errcheck
 			}
-		}(msg, prevs, next)
+		}(msg, prevs, next, lockTargets)
 	}
 }
 
@@ -734,13 +754,20 @@ func (s *server) handshake(u *User) error {
 	if timeout == 0 {
 		timeout = 10
 	}
+
+	handshakeTimer := time.NewTimer(time.Duration(timeout) * time.Second)
+	defer handshakeTimer.Stop()
+
 	// Consume N messages then give up.
 	i := handshakeMsgTolerance
 	// Read messages until we filled in USER details.
 outerloop:
 	for {
 		select {
-		case msg := <-u.DecodeCh:
+		case msg, ok := <-u.DecodeCh:
+			if !ok {
+				return ErrHandshakeFailed
+			}
 			// fmt.Printf("in handshake %#v\n", msg)
 			i--
 			// Consume N messages then give up.
@@ -804,13 +831,15 @@ outerloop:
 				u.Nick = u.Nick[:s.config.MaxNickLen]
 			}
 
-			ok := s.add(u)
+			ok = s.add(u)
 			if !ok {
 				_ = s.EncodeMessage(u, irc.ERR_NICKNAMEINUSE, []string{u.Nick}, "Nickname is already in use")
 				continue
 			}
 
+			s.Lock()
 			s.u = u
+			s.Unlock()
 
 			err := s.welcome(u)
 			if err != nil {
@@ -824,7 +853,11 @@ outerloop:
 		postWelcomeLoop:
 			for {
 				select {
-				case postMsg := <-u.DecodeCh:
+				case postMsg, ok := <-u.DecodeCh:
+					if !ok {
+						return ErrHandshakeFailed
+					}
+
 					if postMsg == nil {
 						break postWelcomeLoop
 					}
@@ -852,6 +885,8 @@ outerloop:
 
 				case <-drainTimer.C:
 					break postWelcomeLoop
+				case <-handshakeTimer.C:
+					return ErrHandshakeFailed
 				}
 			}
 
@@ -887,7 +922,7 @@ outerloop:
 			}
 
 			return nil
-		case <-time.After(time.Duration(timeout) * time.Second):
+		case <-handshakeTimer.C:
 			return ErrHandshakeFailed
 		}
 	}
@@ -920,7 +955,7 @@ func (s *server) sweep(u *User) {
 	var emptied []Channel
 
 	for ch := range uniqueChannels {
-		if evictIfOnlyGhosts(ch) {
+		if evictAndMarkUnlinkedIfOnlyGhosts(ch) {
 			emptied = append(emptied, ch)
 		}
 	}
@@ -939,7 +974,7 @@ func (s *server) sweep(u *User) {
 		if s.u == u {
 			s.u = nil
 			for _, other := range s.users {
-				if !other.Ghost && other.br != nil {
+				if !other.Ghost && other.currentBridge() != nil {
 					s.u = other
 					break
 				}
@@ -1029,10 +1064,16 @@ func (s *server) unlinkChannels(chs []Channel) {
 }
 
 func (s *server) ChannelCount() int {
+	s.RLock()
+	defer s.RUnlock()
+
 	return len(s.channels)
 }
 
 func (s *server) UserCount() int {
+	s.RLock()
+	defer s.RUnlock()
+
 	return len(s.users)
 }
 

@@ -214,6 +214,8 @@ const (
 	writeEnqueueTimeout  = 30 * time.Second
 )
 
+var decodeDrainTimeout = time.Second
+
 var (
 	errWriteClosed    = errors.New("irc outbound writer closed")
 	errWriteQueueFull = errors.New("irc outbound write queue full")
@@ -344,7 +346,8 @@ func (u *User) drainWriteQueue(ch <-chan outboundWrite, batchErr error) {
 
 			err := u.writeDirect(&item.msg)
 			if err != nil {
-				return
+				batchErr = err
+				continue
 			}
 		default:
 			return
@@ -817,11 +820,68 @@ func (u *User) Decode() {
 	t := time.NewTimer(timeout)
 	t.Stop()
 
-	var wg sync.WaitGroup
+	var (
+		wg            sync.WaitGroup
+		drainTimedOut bool
+	)
+
 	wg.Add(1)
+
+	var ctxDone <-chan struct{}
+	if u.ctx != nil {
+		ctxDone = u.ctx.Done()
+	}
+
+	closing := make(chan struct{})
+	abortDrain := make(chan struct{})
 
 	go func(buffer chan *irc.Message) {
 		defer wg.Done()
+		defer t.Stop()
+
+		var (
+			drainTimer *time.Timer
+			drainC     <-chan time.Time
+		)
+
+		defer func() {
+			if drainTimer != nil {
+				drainTimer.Stop()
+			}
+		}()
+
+		sendDecoded := func(msg *irc.Message) bool {
+			if drainTimedOut {
+				return false
+			}
+
+			if drainC == nil {
+				select {
+				case u.DecodeCh <- msg:
+					return true
+				case <-abortDrain:
+					drainTimedOut = true
+					return false
+				case <-closing:
+					drainTimer = time.NewTimer(decodeDrainTimeout)
+					drainC = drainTimer.C
+				}
+			}
+
+			select {
+			case u.DecodeCh <- msg:
+				return true
+			case <-abortDrain:
+				drainTimedOut = true
+				return false
+			case <-drainC:
+				drainTimedOut = true
+
+				logger.Warnf("timed out flushing decode buffer for %s", u.Nick)
+
+				return false
+			}
+		}
 
 		var (
 			bufferedMsg    *irc.Message
@@ -833,13 +893,13 @@ func (u *User) Decode() {
 			resumeTarget, resumeReply string
 		)
 
-		flush := func() {
+		flush := func() bool {
 			t.Stop()
 
 			resumeTarget, resumeReply = "", ""
 
 			if bufferedMsg == nil {
-				return
+				return true
 			}
 
 			// trim last newline
@@ -856,9 +916,11 @@ func (u *User) Decode() {
 
 			logger.Tracef("flushing buffer: %#v", logMsg)
 
-			u.DecodeCh <- bufferedMsg
+			msgToSend := bufferedMsg
 			// clear buffer
 			bufferedMsg = nil
+
+			return sendDecoded(msgToSend)
 		}
 
 		// The timer is not restarted by the lines added to the message, it is the limit
@@ -882,11 +944,7 @@ func (u *User) Decode() {
 					if bufferedMsg != nil {
 						// trim last newline
 						bufferedMsg.Trailing = strings.TrimSpace(bufferedMsg.Trailing)
-						select {
-						case u.DecodeCh <- bufferedMsg:
-						case <-time.After(1 * time.Second):
-							logger.Warnf("timed out flushing decode buffer for %s", u.Nick)
-						}
+						_ = sendDecoded(bufferedMsg)
 
 						bufferedMsg = nil
 					}
@@ -917,9 +975,10 @@ func (u *User) Decode() {
 					u.matchesModifyMsg(checkTrailing) ||
 					(strings.HasPrefix(checkTrailing, "@@") && parseReactionToMsgRegExp.MatchString(checkTrailing)) {
 					logger.Trace("flushing buffer because of QUIT, PART, CTCP, message modifications, reactions, service bots or a missing target")
-					flush()
 
-					u.DecodeCh <- msg
+					if !flush() || !sendDecoded(msg) {
+						return
+					}
 
 					continue
 				}
@@ -928,7 +987,10 @@ func (u *User) Decode() {
 				if (strings.HasPrefix(checkTrailing, "@@") && replyRegExp.MatchString(checkTrailing)) ||
 					(strings.HasPrefix(checkTrailing, ">") && unthreadedQuoteRegExp.MatchString(checkTrailing)) {
 					logger.Trace("flushing buffer because of replies to threads")
-					flush()
+
+					if !flush() {
+						return
+					}
 				}
 
 				// are we starting a new buffer ?
@@ -953,7 +1015,9 @@ func (u *User) Decode() {
 						if len(bufferedMsg.Trailing)+len(msg.Trailing)+1 > postLimit-50 || time.Until(bufferDeadline) <= 0 {
 							replyPrefix := u.threadPrefixFor(bufferedMsg.Params[0], bufferedMsg.Trailing)
 
-							flush()
+							if !flush() {
+								return
+							}
 
 							msg.Trailing = replyPrefix + msg.Trailing
 
@@ -963,7 +1027,9 @@ func (u *User) Decode() {
 							lastLine = time.Now()
 						}
 					} else {
-						flush()
+						if !flush() {
+							return
+						}
 
 						startBuffer(msg)
 					}
@@ -975,26 +1041,69 @@ func (u *User) Decode() {
 					target, reply = bufferedMsg.Params[0], u.threadPrefixFor(bufferedMsg.Params[0], bufferedMsg.Trailing)
 				}
 
-				flush()
+				if !flush() {
+					return
+				}
 
 				resumeTarget, resumeReply = target, reply
 			}
 		}
 	}(buffer)
 
+	stopBuffer := func(abort bool) {
+		if abort {
+			close(abortDrain)
+		}
+
+		close(closing)
+		close(buffer)
+		wg.Wait()
+	}
+
+	enqueueBuffer := func(msg *irc.Message) bool {
+		select {
+		case buffer <- msg:
+			return true
+		default:
+		}
+
+		enqueueTimer := time.NewTimer(decodeDrainTimeout)
+		defer enqueueTimer.Stop()
+
+		select {
+		case buffer <- msg:
+			return true
+		case <-ctxDone:
+			return false
+		case <-enqueueTimer.C:
+			logger.Warnf("timed out enqueueing decode buffer for %s", u.Nick)
+
+			return false
+		}
+	}
+
+	sendDirect := func(msg *irc.Message) bool {
+		select {
+		case u.DecodeCh <- msg:
+			return true
+		case <-ctxDone:
+			return false
+		}
+	}
+
+decodeLoop:
 	for {
 		msg, err := u.Conn.Decode()
 		if err != nil {
-			close(buffer)
-			wg.Wait()
+			stopBuffer(false)
 
 			// The message that was held has been handed over by now, but handle() may not have
 			// queued it yet and Quit has to wait for it. handle() only takes this empty message
 			// when it is done with the previous one.
-			if u.DecodeCh != nil {
+			if u.DecodeCh != nil && !drainTimedOut {
 				select {
 				case u.DecodeCh <- nil:
-				case <-time.After(1 * time.Second):
+				case <-time.After(decodeDrainTimeout):
 				}
 			}
 
@@ -1029,15 +1138,24 @@ func (u *User) Decode() {
 		case irc.PRIVMSG, irc.QUIT, irc.PART:
 			logger.Debugf("B: %#v", dmsg)
 
-			buffer <- msg
+			if !enqueueBuffer(msg) {
+				stopBuffer(true)
+				break decodeLoop
+			}
 		case irc.PING, irc.MODE:
 			logger.Trace(dmsg)
 
-			u.DecodeCh <- msg
+			if !sendDirect(msg) {
+				stopBuffer(true)
+				break decodeLoop
+			}
 		default:
 			logger.Debug(dmsg)
 
-			u.DecodeCh <- msg
+			if !sendDirect(msg) {
+				stopBuffer(true)
+				break decodeLoop
+			}
 		}
 	}
 

@@ -1,6 +1,7 @@
 package irckit
 
 import (
+	"errors"
 	"sort"
 	"strings"
 	"sync"
@@ -10,6 +11,8 @@ import (
 	"github.com/42wim/matterircd/utils"
 	"github.com/sorcix/irc"
 )
+
+var errChannelUnlinked = errors.New("channel unlinked")
 
 // Channel is a representation of a room in our server
 type Channel interface { //nolint:interfacebloat
@@ -92,6 +95,7 @@ type channel struct {
 
 	mu            sync.RWMutex
 	joinMu        sync.Mutex
+	unlinked      bool
 	topic         string
 	usersIdx      map[string]*User
 	realUsersList []*User
@@ -217,16 +221,31 @@ func (ch *channel) Part(u *User, text string) {
 // is what parting the ghosts one by one does, without copying all the other ghosts of
 // the channel for every single one of them.
 func (ch *channel) evictIfOnlyGhosts() bool {
-	ch.mu.Lock()
+	return ch.evictIfOnlyGhostsMode(false)
+}
 
-	if len(ch.usersIdx) == 0 {
-		ch.mu.Unlock()
-		return true
-	}
+func (ch *channel) evictAndMarkUnlinkedIfOnlyGhosts() bool {
+	return ch.evictIfOnlyGhostsMode(true)
+}
+
+func (ch *channel) evictIfOnlyGhostsMode(markUnlinked bool) bool {
+	ch.joinMu.Lock()
+	defer ch.joinMu.Unlock()
+
+	ch.mu.Lock()
 
 	if len(ch.realUsersList) > 0 {
 		ch.mu.Unlock()
 		return false
+	}
+
+	if markUnlinked {
+		ch.unlinked = true
+	}
+
+	if len(ch.usersIdx) == 0 {
+		ch.mu.Unlock()
+		return true
 	}
 
 	evicted := ch.usersIdx
@@ -264,13 +283,55 @@ func evictIfOnlyGhosts(ch Channel) bool {
 	return true
 }
 
+// evictAndMarkUnlinkedIfOnlyGhosts atomically evicts ghosts and marks the channel
+// unlinked if no real user remains, preventing concurrent joins from adding members
+// to a channel that is about to be unlinked from the server.
+func evictAndMarkUnlinkedIfOnlyGhosts(ch Channel) bool {
+	if c, ok := ch.(*channel); ok {
+		return c.evictAndMarkUnlinkedIfOnlyGhosts()
+	}
+
+	return evictIfOnlyGhosts(ch)
+}
+
+// retireIfOnlyGhosts atomically evicts ghosts, marks the channel unlinked, and
+// unlinks it from the server if no real user remains.
+func retireIfOnlyGhosts(ch Channel) bool {
+	if c, ok := ch.(*channel); ok {
+		if !c.evictAndMarkUnlinkedIfOnlyGhosts() {
+			return false
+		}
+
+		c.server.UnlinkChannel(c)
+
+		return true
+	}
+
+	if !evictIfOnlyGhosts(ch) {
+		return false
+	}
+
+	ch.Unlink()
+
+	return true
+}
+
 // Unlink will disassociate the Channel from the Server.
 func (ch *channel) Unlink() {
+	ch.joinMu.Lock()
+	ch.mu.Lock()
+	ch.unlinked = true
+	ch.mu.Unlock()
+	ch.joinMu.Unlock()
+
 	ch.server.UnlinkChannel(ch)
 }
 
 // Close will evict all users in the channel.
 func (ch *channel) Close() error {
+	ch.joinMu.Lock()
+	defer ch.joinMu.Unlock()
+
 	ch.mu.Lock()
 
 	users := make([]*User, 0, len(ch.usersIdx))
@@ -283,6 +344,10 @@ func (ch *channel) Close() error {
 	ch.mu.Unlock()
 
 	for _, to := range users {
+		to.Lock()
+		delete(to.channels, ch)
+		to.Unlock()
+
 		_ = to.Encode(&irc.Message{
 			Prefix:  to.Prefix(),
 			Command: irc.PART,
@@ -446,7 +511,15 @@ func (ch *channel) BatchJoin(inputusers []*User) error {
 		return nil
 	}
 
+	ch.joinMu.Lock()
+	defer ch.joinMu.Unlock()
+
 	ch.mu.Lock()
+	if ch.unlinked {
+		ch.mu.Unlock()
+		return errChannelUnlinked
+	}
+
 	if ch.usersIdx == nil {
 		ch.usersIdx = make(map[string]*User, len(inputusers))
 	}
@@ -499,6 +572,11 @@ func (ch *channel) Join(u *User) error {
 	defer ch.joinMu.Unlock()
 
 	ch.mu.Lock()
+	if ch.unlinked {
+		ch.mu.Unlock()
+		return errChannelUnlinked
+	}
+
 	if ch.usersIdx == nil {
 		ch.usersIdx = make(map[string]*User)
 	}
