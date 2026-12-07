@@ -1688,6 +1688,10 @@ func (u *User) handleChannelUpdateEvent(e *bridge.ChannelUpdateEvent) {
 	for _, ch := range staleChannels {
 		ch.Part(u, fmt.Sprintf("Channel renamed to %s", newIRCChanStr))
 
+		// Evict ghosts before unlinking so they don't retain the unlinked channel
+		// where server.sweep cannot reach it.
+		evictIfOnlyGhosts(ch)
+
 		u.Lock()
 		delete(u.channels, ch)
 		u.Unlock()

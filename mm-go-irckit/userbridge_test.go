@@ -2751,3 +2751,46 @@ func TestUserAsyncWriteLoopDisconnectsSlowDrainingClient(t *testing.T) {
 		t.Fatalf("unexpected Close error: %v", err)
 	}
 }
+
+func TestHandleChannelUpdateEventEvictsGhosts(t *testing.T) {
+	br := &replayTestBridge{
+		protocol: serviceMattermost,
+		channels: []*bridge.ChannelInfo{
+			{ID: "ch1", Name: "new-name"},
+		},
+	}
+
+	u, _ := newTestUserBridge(t, "", br)
+
+	oldCh := u.Srv.ChannelWithName("ch1", "#old-name")
+
+	err := oldCh.Join(u)
+	if err != nil {
+		t.Fatalf("Join user failed: %v", err)
+	}
+
+	ghost := u.CreateUserFromInfo(&bridge.UserInfo{
+		Nick:  "alice",
+		User:  "alice-id",
+		Ghost: true,
+	})
+
+	err = oldCh.Join(ghost)
+	if err != nil {
+		t.Fatalf("Join ghost failed: %v", err)
+	}
+
+	u.handleChannelUpdateEvent(&bridge.ChannelUpdateEvent{
+		ChannelID:   "ch1",
+		Name:        "new-name",
+		DisplayName: "New Name",
+	})
+
+	if oldCh.Len() != 0 {
+		t.Fatalf("expected old channel to have 0 users after rename, got %d", oldCh.Len())
+	}
+
+	if ghost.NumChannels() != 0 {
+		t.Fatalf("expected ghost to be evicted from old channel, still in %d channel(s)", ghost.NumChannels())
+	}
+}
