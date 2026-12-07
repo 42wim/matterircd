@@ -529,20 +529,14 @@ func (ch *channel) SendNamesResponse(u *User) error {
 	}
 
 	sharedNamReplyParams := []string{u.Nick, chanType, ch.name}
+	maxLineLen := ch.server.MaxLineLength()
+	maxTrailingLen := max(min(maxLineLen, wireTextBudget(prefix, irc.RPL_NAMREPLY, u.Nick+" "+chanType+" "+ch.name, maxLineLen)), 1)
 
 	var line strings.Builder
-	line.Grow(512)
-
-	i := 0
+	line.Grow(min(maxTrailingLen, 512))
 
 	for _, name := range names {
-		nameLen := len(name) + 1
-		if i+nameLen < 400 {
-			line.WriteString(name)
-			line.WriteByte(' ')
-
-			i += nameLen
-		} else {
+		if line.Len() > 0 && line.Len()+1+len(name) > maxTrailingLen {
 			messages = append(messages, irc.Message{
 				Prefix:   prefix,
 				Command:  irc.RPL_NAMREPLY,
@@ -550,11 +544,13 @@ func (ch *channel) SendNamesResponse(u *User) error {
 				Trailing: line.String(),
 			})
 			line.Reset()
-			line.WriteString(name)
-			line.WriteByte(' ')
-
-			i = nameLen
 		}
+
+		if line.Len() > 0 {
+			line.WriteByte(' ')
+		}
+
+		line.WriteString(name)
 	}
 
 	if line.Len() > 0 {

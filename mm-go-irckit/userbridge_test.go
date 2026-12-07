@@ -10,6 +10,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -3629,5 +3630,57 @@ func TestCmdCapStructuredWireFormat(t *testing.T) {
 
 	if got, want := rec.take(), ":matterircd CAP * ACK :message-tags\r\n"; got != want {
 		t.Fatalf("CAP ACK mismatch: got %q want %q", got, want)
+	}
+}
+
+func TestSendNamesResponseRespectsWireBudgetAndHasUserCaseInsensitive(t *testing.T) {
+	br := &replayTestBridge{protocol: serviceMattermost}
+	u, rec := newRecordingTestUserBridge(t, "", br)
+
+	srv, ok := u.Srv.(*server)
+	if !ok {
+		t.Fatal("expected *server")
+	}
+
+	srv.Lock()
+	srv.u = u
+	srv.Unlock()
+
+	longChanName := "#" + strings.Repeat("a", 200)
+	ch := u.Srv.ChannelWithName("ch1", longChanName)
+
+	users := make([]*User, 0, 20)
+
+	for i := range 20 {
+		g := u.CreateUserFromInfo(&bridge.UserInfo{
+			Nick:  fmt.Sprintf("nick%02d_%s", i, strings.Repeat("x", 20)),
+			User:  fmt.Sprintf("u%d", i),
+			Ghost: true,
+		})
+		users = append(users, g)
+	}
+
+	err := ch.BatchJoin(users)
+	if err != nil {
+		t.Fatalf("BatchJoin failed: %v", err)
+	}
+
+	err = ch.SendNamesResponse(u)
+	if err != nil {
+		t.Fatalf("SendNamesResponse failed: %v", err)
+	}
+
+	raw := rec.take()
+	for line := range strings.SplitSeq(strings.TrimSuffix(raw, "\r\n"), "\r\n") {
+		if len(line)+2 > 512 {
+			t.Fatalf("NAMES reply exceeded 512 bytes (%d): %q", len(line)+2, line)
+		}
+	}
+
+	// Case-insensitive HasUser fallback
+	alice := u.CreateUserFromInfo(&bridge.UserInfo{Nick: "alice", User: "alice-id", Ghost: true})
+
+	if got, found := u.Srv.HasUser("ALICE"); !found || got != alice {
+		t.Fatalf("expected case-insensitive HasUser match for ALICE, got %v (found=%v)", got, found)
 	}
 }

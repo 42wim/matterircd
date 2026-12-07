@@ -244,12 +244,22 @@ func (s *server) HasUser(nick string) (*User, bool) {
 		return u, true
 	}
 
+	var foldMatch *User
+
 	for _, u := range s.users {
 		if u.Nick == nick {
 			return u, true
 		}
+
+		if foldMatch == nil && strings.EqualFold(u.Nick, nick) {
+			foldMatch = u
+		}
 	}
-	//	u, exists := s.users[ID(nick)]
+
+	if foldMatch != nil {
+		return foldMatch, true
+	}
+
 	return nil, false
 }
 
