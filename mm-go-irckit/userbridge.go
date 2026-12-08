@@ -1083,7 +1083,7 @@ func (u *User) handleDirectMessageEvent(sessionGen uint64, event *bridge.DirectM
 		return false
 	}
 
-	if (hasEmitted || len(pendingEmpty) > 0) && event.Event != "dm_topic" {
+	if (hasEmitted || len(pendingEmpty) > 0) && event.Event != eventDMTopic {
 		u.maybePushDMTopic(event.ChannelID, u.dmPeerNick(event.Sender, event.Receiver))
 	}
 
@@ -1857,7 +1857,7 @@ func (u *User) handleReactionEvent(sessionGen uint64, event any) bool {
 			Receiver:  receiver,
 			Sender:    sender,
 			MessageID: messageID,
-			Event:     "reaction",
+			Event:     eventReaction,
 			ParentID:  parentID,
 		}
 
@@ -1876,7 +1876,7 @@ func (u *User) handleReactionEvent(sessionGen uint64, event any) bool {
 		ChannelType: channelType,
 		Sender:      sender,
 		MessageID:   messageID,
-		Event:       "reaction",
+		Event:       eventReaction,
 		ParentID:    parentID,
 	}
 
@@ -4781,7 +4781,7 @@ func isTrackableReceivedMsg(sender *bridge.UserInfo, msgID, eventName string) bo
 	}
 
 	switch eventName {
-	case "post_edited", eventPostDeleted, "post_unfurl", eventReaction, "reaction_added", "reaction_removed", eventChannelPurpose, eventDMTopic:
+	case eventPostEdited, eventPostDeleted, "post_unfurl", eventReaction, "reaction_added", "reaction_removed", eventChannelPurpose, eventDMTopic:
 		return false
 	}
 

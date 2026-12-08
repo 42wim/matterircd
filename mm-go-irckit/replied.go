@@ -20,6 +20,7 @@ const (
 	repliedModeTrue               = "true"
 	repliedModeNick               = "nick"
 	eventReaction                 = "reaction"
+	eventPostEdited               = "post_edited"
 	eventPostDeleted              = "post_deleted"
 	eventChannelPurpose           = "channel_purpose"
 	eventDMTopic                  = "dm_topic"
@@ -140,7 +141,7 @@ func (u *User) textAlreadyHighlights(text, tag string) bool {
 
 func (u *User) applyRepliedHighlight(event *bridge.ChannelMessageEvent) {
 	tag := u.repliedHighlightTag()
-	if tag == "" || event == nil || event.ParentID == "" || event.ChannelType == "D" {
+	if tag == "" || event == nil || event.ChannelType == "D" {
 		return
 	}
 
@@ -149,11 +150,16 @@ func (u *User) applyRepliedHighlight(event *bridge.ChannelMessageEvent) {
 	}
 
 	switch event.Event {
-	case "post_edited", eventPostDeleted, eventReaction, eventChannelPurpose:
+	case eventReaction, eventChannelPurpose:
 		return
 	}
 
-	if !u.isRepliedThread(event.ChannelID, event.ParentID) || u.textAlreadyHighlights(event.Text, tag) {
+	threadID := event.ParentID
+	if threadID == "" && (event.Event == eventPostEdited || event.Event == eventPostDeleted) {
+		threadID = event.MessageID
+	}
+
+	if threadID == "" || !u.isRepliedThread(event.ChannelID, threadID) || u.textAlreadyHighlights(event.Text, tag) {
 		return
 	}
 
