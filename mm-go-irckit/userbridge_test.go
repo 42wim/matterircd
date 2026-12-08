@@ -1716,7 +1716,7 @@ func TestReplayGateHoldsDedupsAndDrainsInOrder(t *testing.T) {
 	for _, ev := range []*bridge.Event{
 		mkMsg("p1", replayedP1, testEventPosted, 2000),
 		{Data: &bridge.FileEvent{ChannelID: chID, MessageID: "p1", Sender: sender, Files: []*bridge.File{{Name: "doc.txt", Size: 10}}}},
-		mkMsg("p1", "edited-1", "post_edited", 2000),
+		mkMsg("p1", "edited-1", eventPostEdited, 2000),
 		mkMsg("p2", "live-2", testEventPosted, 3000),
 	} {
 		evCh <- ev
