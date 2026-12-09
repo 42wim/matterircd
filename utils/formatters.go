@@ -3454,6 +3454,23 @@ func writeASCIIGridTitledSegment(b *strings.Builder, seg string) {
 	writeASCIIGridFill(b, seg[trail:])
 }
 
+func isASCIIGridBorderFill(b byte) bool {
+	return b == '-' || b == '='
+}
+
+func isASCIIGridJunction(body string, pos int) bool {
+	if pos == 0 || pos == len(body)-1 {
+		return true
+	}
+
+	prev, next := body[pos-1], body[pos+1]
+	prevFill, nextFill := isASCIIGridBorderFill(prev), isASCIIGridBorderFill(next)
+
+	return (prevFill || nextFill) &&
+		(prevFill || prev == ' ') &&
+		(nextFill || next == ' ')
+}
+
 func matchASCIIGridTitledBorder(indent, line string, cols []int) (string, []int, bool) {
 	trimmed := strings.TrimRight(line, " \t\r")
 	if !strings.HasPrefix(trimmed, indent) {
@@ -3466,23 +3483,29 @@ func matchASCIIGridTitledBorder(indent, line string, cols []int) (string, []int,
 	}
 
 	seps := make([]int, 0, len(cols))
-	col, ci := 0, 0
+	seps = append(seps, 0)
+	col, ci, segStart := 1, 1, 1
 
-	for byteIdx, r := range body {
+	for segStart < len(body) {
+		rel := strings.IndexByte(body[segStart:], '+')
+		if rel < 0 {
+			break
+		}
+
+		pos := segStart + rel
+		col += StringWidth(body[segStart:pos])
+
 		for ci < len(cols) && cols[ci] < col {
 			ci++
 		}
 
-		if ci < len(cols) && col == cols[ci] && r == '+' {
-			seps = append(seps, byteIdx)
+		if ci < len(cols) && col == cols[ci] && isASCIIGridJunction(body, pos) {
+			seps = append(seps, pos)
 			ci++
 		}
 
-		if r < 0x80 {
-			col++
-		} else {
-			col += StringWidth(string(r))
-		}
+		col++
+		segStart = pos + 1
 	}
 
 	if col-1 != cols[len(cols)-1] || seps[len(seps)-1] != len(body)-1 {

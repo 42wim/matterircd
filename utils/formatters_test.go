@@ -953,6 +953,60 @@ func TestASCIIGridTablesInCodeBlocks(t *testing.T) {
 				"🮇 └─────┴─────┘",
 			},
 		},
+		{
+			name: "titled top border preserves literal plus signs aligned with column boundaries",
+			opts: unicodeOpts,
+			input: "```\n" +
+				"+ C++ --------+\n" +
+				"| k| val      |\n" +
+				"+--+----------+\n" +
+				"| 1| ok       |\n" +
+				"+--+----------+\n" +
+				"```",
+			wantLines: []string{
+				"🮇 ┌ C++ ────────┐",
+				"🮇 │ \x02k\x02│ \x02val\x02      │",
+				"🮇 ├──┼──────────┤",
+				"🮇 │ 1│ ok       │",
+				"🮇 └──┴──────────┘",
+			},
+		},
+		{
+			name: "titled top border preserves space-padded plus inside title while converting border junction",
+			opts: unicodeOpts,
+			input: "```\n" +
+				"+ A + B ---+---+\n" +
+				"| x | y    | z |\n" +
+				"+---+------+---+\n" +
+				"| 1 | 2    | 3 |\n" +
+				"+---+------+---+\n" +
+				"```",
+			wantLines: []string{
+				"🮇 ┌ A + B ───┬───┐",
+				"🮇 │ \x02x\x02 │ \x02y\x02    │ \x02z\x02 │",
+				"🮇 ├───┼──────┼───┤",
+				"🮇 │ 1 │ 2    │ 3 │",
+				"🮇 └───┴──────┴───┘",
+			},
+		},
+		{
+			name: "titled top border measures multi-rune emoji sequences as complete substrings",
+			opts: unicodeOpts,
+			input: "```\n" +
+				"+-- 🇺🇸 ---+\n" +
+				"| a  | b  |\n" +
+				"+----+----+\n" +
+				"| 1  | 2  |\n" +
+				"+----+----+\n" +
+				"```",
+			wantLines: []string{
+				"🮇 ┌── 🇺🇸 ───┐",
+				"🮇 │ \x02a\x02  │ \x02b\x02  │",
+				"🮇 ├────┼────┤",
+				"🮇 │ 1  │ 2  │",
+				"🮇 └────┴────┘",
+			},
+		},
 	}
 
 	for _, tc := range tests {
