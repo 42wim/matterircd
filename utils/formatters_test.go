@@ -2,6 +2,7 @@ package utils
 
 import (
 	"slices"
+	"strings"
 	"testing"
 	"time"
 )
@@ -1212,6 +1213,255 @@ func TestRestoreTokensNestedEmphasisAndReset(t *testing.T) {
 
 			if got := FormatMarkdownAndEmojiWithOpts(tc.input, opts); got != tc.want {
 				t.Errorf("FormatMarkdownAndEmojiWithOpts(%q) = %q, want %q", tc.input, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestProcessMessageTextListsAndDiffs(t *testing.T) {
+	t.Parallel()
+
+	unicodeOpts := ProcessMessageOpts{
+		DisableEmoji:   true,
+		Unicode:        true,
+		BlockquoteChar: "🮇 ",
+	}
+
+	tests := []struct {
+		name  string
+		input string
+		opts  ProcessMessageOpts
+		want  []string
+	}{
+		{
+			name: "terraform outputs diff with 6-space indent preserves +/-",
+			input: strings.Join([]string{
+				"Changes to Outputs:",
+				"  ~ member_emails   = [",
+				`      - "a@domain.com",`,
+				`      - "b@domain.com",`,
+				`      + "c@domain.com",`,
+				`        "d@domain.com",`,
+				`      + "e@domain.com",`,
+				"    ]",
+			}, "\n"),
+			opts: unicodeOpts,
+			want: []string{
+				"Changes to Outputs:",
+				"  ~ member_emails   = [",
+				`      - "a@domain.com",`,
+				`      - "b@domain.com",`,
+				`      + "c@domain.com",`,
+				`        "d@domain.com",`,
+				`      + "e@domain.com",`,
+				"    ]",
+			},
+		},
+		{
+			name: "terraform outputs additions only with 6-space indent preserves +",
+			input: strings.Join([]string{
+				"Changes to Outputs:",
+				"  ~ member_emails   = [",
+				`      + "a@domain.com",`,
+				`      + "b@domain.com",`,
+				"    ]",
+			}, "\n"),
+			opts: unicodeOpts,
+			want: []string{
+				"Changes to Outputs:",
+				"  ~ member_emails   = [",
+				`      + "a@domain.com",`,
+				`      + "b@domain.com",`,
+				"    ]",
+			},
+		},
+		{
+			name: "terraform resource actions legend at 2-space indent preserves +/-",
+			input: strings.Join([]string{
+				"Resource actions are indicated with the following symbols:",
+				"  + create",
+				"  - destroy",
+				"  ~ update in-place",
+			}, "\n"),
+			opts: unicodeOpts,
+			want: []string{
+				"Resource actions are indicated with the following symbols:",
+				"  + create",
+				"  - destroy",
+				"  ~ update in-place",
+			},
+		},
+		{
+			name: "terraform tilde before plus at 2-space indent preserves +",
+			input: strings.Join([]string{
+				"Changes to Outputs:",
+				`  ~ changed = "a" -> "b"`,
+				`  + added   = "c"`,
+			}, "\n"),
+			opts: unicodeOpts,
+			want: []string{
+				"Changes to Outputs:",
+				`  ~ changed = "a" -> "b"`,
+				`  + added   = "c"`,
+			},
+		},
+		{
+			name: "unified diff with headers preserves deletions",
+			input: strings.Join([]string{
+				"--- a/file.go",
+				"+++ b/file.go",
+				"@@ -1,3 +1,2 @@",
+				" func main() {",
+				"-  old()",
+				" }",
+			}, "\n"),
+			opts: unicodeOpts,
+			want: []string{
+				"--- a/file.go",
+				"+++ b/file.go",
+				"@@ -1,3 +1,2 @@",
+				" func main() {",
+				"-  old()",
+				" }",
+			},
+		},
+		{
+			name: "inline diff at indent 0 preserves +/-",
+			input: strings.Join([]string{
+				"- old_value",
+				"+ new_value",
+			}, "\n"),
+			opts: unicodeOpts,
+			want: []string{
+				"- old_value",
+				"+ new_value",
+			},
+		},
+		{
+			name: "diff lines with pipe preserve +/- after table flush",
+			input: strings.Join([]string{
+				"- a | b",
+				"+ c | d",
+			}, "\n"),
+			opts: unicodeOpts,
+			want: []string{
+				"- a | b",
+				"+ c | d",
+			},
+		},
+		{
+			name: "quoted diff preserves +/-",
+			input: strings.Join([]string{
+				"> - old_value",
+				"> + new_value",
+			}, "\n"),
+			opts: unicodeOpts,
+			want: []string{
+				"🮇 - old_value",
+				"🮇 + new_value",
+			},
+		},
+		{
+			name: "standalone 4-space or tab indented dash is not a list",
+			input: strings.Join([]string{
+				"    - indented code",
+				"\t- tabbed code",
+			}, "\n"),
+			opts: unicodeOpts,
+			want: []string{
+				"    - indented code",
+				"\t- tabbed code",
+			},
+		},
+		{
+			name: "nested markdown list 0/2/4/6 spaces still formats bullets",
+			input: strings.Join([]string{
+				"- level 0",
+				"  - level 1",
+				"    - level 2",
+				"      - level 3",
+			}, "\n"),
+			opts: unicodeOpts,
+			want: []string{
+				"• level 0",
+				"  ◦ level 1",
+				"    ▪ level 2",
+				"      • level 3",
+			},
+		},
+		{
+			name: "nested markdown list with tabs and continuation line still formats bullets",
+			input: strings.Join([]string{
+				"- top",
+				"  continuation",
+				"\t- tabbed child",
+			}, "\n"),
+			opts: unicodeOpts,
+			want: []string{
+				"• top",
+				"  continuation",
+				"\t◦ tabbed child",
+			},
+		},
+		{
+			name: "nested markdown list mixing dash at 0 and plus at 2 still formats bullets",
+			input: strings.Join([]string{
+				"- parent",
+				"  + child",
+			}, "\n"),
+			opts: unicodeOpts,
+			want: []string{
+				"• parent",
+				"  ◦ child",
+			},
+		},
+		{
+			name: "quoted nested list still formats bullets",
+			input: strings.Join([]string{
+				"> - parent",
+				">   - child",
+				">     - grandchild",
+			}, "\n"),
+			opts: unicodeOpts,
+			want: []string{
+				"🮇 • parent",
+				"🮇   ◦ child",
+				"🮇     ▪ grandchild",
+			},
+		},
+		{
+			name: "markdown list followed by blank line and diff block",
+			input: strings.Join([]string{
+				"Summary:",
+				"- updated config",
+				"- restarted service",
+				"",
+				"  - old_setting",
+				"  + new_setting",
+			}, "\n"),
+			opts: ProcessMessageOpts{
+				DisableEmoji:     true,
+				Unicode:          true,
+				PreserveNewLines: "max-one",
+			},
+			want: []string{
+				"Summary:",
+				"• updated config",
+				"• restarted service",
+				"",
+				"  - old_setting",
+				"  + new_setting",
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			got := collectProcessedLines(tc.input, tc.opts)
+			if !slices.Equal(got, tc.want) {
+				t.Errorf("ProcessMessageText() =\n%q\nwant:\n%q", got, tc.want)
 			}
 		})
 	}
