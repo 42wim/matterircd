@@ -1508,6 +1508,150 @@ func TestProcessMessageTextListsAndDiffs(t *testing.T) {
 				"  + new_setting",
 			},
 		},
+		{
+			name: "nested list preserved across blank line",
+			input: strings.Join([]string{
+				"- parent",
+				"",
+				"  - child",
+			}, "\n"),
+			opts: ProcessMessageOpts{
+				DisableEmoji:     true,
+				Unicode:          true,
+				PreserveNewLines: "max-one",
+			},
+			want: []string{
+				"• parent",
+				"",
+				"  ◦ child",
+			},
+		},
+		{
+			name: "unified diff preserves deletions across space-prefixed blank line",
+			input: strings.Join([]string{
+				"@@ -1,4 +1,3 @@",
+				" before",
+				" ",
+				"- old",
+				" after",
+			}, "\n"),
+			opts: ProcessMessageOpts{
+				DisableEmoji:     true,
+				Unicode:          true,
+				PreserveNewLines: "max-one",
+			},
+			want: []string{
+				"@@ -1,4 +1,3 @@",
+				" before",
+				"",
+				"- old",
+				" after",
+			},
+		},
+		{
+			name: "deeply indented (16+ spaces) and tab-indented diff markers preserved",
+			input: strings.Join([]string{
+				"- changes",
+				"                - old",
+				"                + new",
+			}, "\n"),
+			opts: unicodeOpts,
+			want: []string{
+				"- changes",
+				"                - old",
+				"                + new",
+			},
+		},
+		{
+			name: "tab-indented diff markers under list item preserved",
+			input: strings.Join([]string{
+				"- changes",
+				"\t- old",
+				"\t+ new",
+			}, "\n"),
+			opts: unicodeOpts,
+			want: []string{
+				"- changes",
+				"\t- old",
+				"\t+ new",
+			},
+		},
+		{
+			name: "very deeply indented (64+ spaces) diff markers preserved",
+			input: strings.Join([]string{
+				"- changes",
+				strings.Repeat(" ", 64) + "- old",
+				strings.Repeat(" ", 64) + "+ new",
+			}, "\n"),
+			opts: unicodeOpts,
+			want: []string{
+				"- changes",
+				strings.Repeat(" ", 64) + "- old",
+				strings.Repeat(" ", 64) + "+ new",
+			},
+		},
+		{
+			name: "quoted blank line separates list items from lookahead",
+			input: strings.Join([]string{
+				"> - first",
+				">",
+				"> + second",
+			}, "\n"),
+			opts: unicodeOpts,
+			want: []string{
+				"🮇 • first",
+				"🮇 ",
+				"🮇 • second",
+			},
+		},
+		{
+			name: "pre-replaced quote prefix matches raw quote prefix for diff detection",
+			input: strings.Join([]string{
+				"🮇 - old",
+				"> + new",
+			}, "\n"),
+			opts: ProcessMessageOpts{
+				DisableEmoji:   true,
+				Unicode:        true,
+				BlockquoteChar: "🮇",
+			},
+			want: []string{
+				"🮇 - old",
+				"🮇+ new",
+			},
+		},
+		{
+			name: "unordered sublist nested under ordered list item",
+			input: strings.Join([]string{
+				"1. parent",
+				"   - child",
+				"     - grandchild",
+			}, "\n"),
+			opts: unicodeOpts,
+			want: []string{
+				"1. parent",
+				"   ◦ child",
+				"     ▪ grandchild",
+			},
+		},
+		{
+			name: "unordered sublist nested under ordered list item across blank line",
+			input: strings.Join([]string{
+				"1) parent",
+				"",
+				"  - child",
+			}, "\n"),
+			opts: ProcessMessageOpts{
+				DisableEmoji:     true,
+				Unicode:          true,
+				PreserveNewLines: "max-one",
+			},
+			want: []string{
+				"1) parent",
+				"",
+				"  ◦ child",
+			},
+		},
 	}
 
 	for _, tc := range tests {

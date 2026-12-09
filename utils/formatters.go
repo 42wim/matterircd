@@ -3,6 +3,7 @@ package utils
 import (
 	"bytes"
 	"fmt"
+	"maps"
 	"math"
 	neturl "net/url"
 	"slices"
@@ -1155,7 +1156,7 @@ func ProcessMessageText(text string, opts ProcessMessageOpts, yield func(line st
 			// Buffer empty lines
 			emptyLines++
 
-			listTracker.reset()
+			listTracker.onBlankLine(line)
 		} else if !tbl.tryStart(line, opts) {
 			emitLine(line)
 		}
@@ -2562,12 +2563,61 @@ func markdown2ircWithList(msg, blockQuoteChar, inlineCode, linkText, linkURL str
 	return quotePrefix + formatted
 }
 
+const (
+	diffBitPlus uint8 = 1 << iota
+	diffBitMinus
+	diffBitTilde
+)
+
 type diffSignals struct {
-	plusMask      uint16
-	minusMask     uint16
-	tildeMask     uint16
+	plusMask      uint64
+	minusMask     uint64
+	tildeMask     uint64
+	deep          map[int]uint8
+	hasDeepDiff   bool
 	hasMinusHdr   bool
 	hasDiffHeader bool
+}
+
+func (s *diffSignals) clone() diffSignals {
+	cp := *s
+	if len(s.deep) > 0 {
+		cp.deep = maps.Clone(s.deep)
+	}
+
+	return cp
+}
+
+func diffMarkerKind(marker byte, isList bool) uint8 {
+	switch marker {
+	case '~':
+		return diffBitTilde
+	case '+':
+		if isList {
+			return diffBitPlus
+		}
+	case '-':
+		if isList {
+			return diffBitMinus
+		}
+	}
+
+	return 0
+}
+
+func (s *diffSignals) recordDeep(indentWidth int, kind uint8) {
+	if s.deep == nil {
+		s.deep = make(map[int]uint8)
+	}
+
+	flags := s.deep[indentWidth] | kind
+	s.deep[indentWidth] = flags
+
+	if flags&(diffBitPlus|diffBitMinus) == (diffBitPlus|diffBitMinus) ||
+		flags&(diffBitPlus|diffBitTilde) == (diffBitPlus|diffBitTilde) ||
+		flags&(diffBitMinus|diffBitTilde) == (diffBitMinus|diffBitTilde) {
+		s.hasDeepDiff = true
+	}
 }
 
 func (s *diffSignals) record(content string, indentWidth int, hasTab bool, marker byte, isList bool) {
@@ -2582,28 +2632,32 @@ func (s *diffSignals) record(content string, indentWidth int, hasTab bool, marke
 		}
 	}
 
-	if hasTab || indentWidth >= 16 {
+	kind := diffMarkerKind(marker, isList)
+	if kind == 0 {
 		return
 	}
 
-	bit := uint16(1) << indentWidth
+	if indentWidth >= 64 {
+		s.recordDeep(indentWidth, kind)
 
-	switch marker {
-	case '~':
+		return
+	}
+
+	bit := uint64(1) << indentWidth
+
+	switch kind {
+	case diffBitTilde:
 		s.tildeMask |= bit
-	case '+':
-		if isList {
-			s.plusMask |= bit
-		}
-	case '-':
-		if isList {
-			s.minusMask |= bit
-		}
+	case diffBitPlus:
+		s.plusMask |= bit
+	case diffBitMinus:
+		s.minusMask |= bit
 	}
 }
 
 func (s *diffSignals) isDiff() bool {
 	return s.hasDiffHeader ||
+		s.hasDeepDiff ||
 		(s.plusMask&s.minusMask) != 0 ||
 		(s.plusMask&s.tildeMask) != 0 ||
 		(s.minusMask&s.tildeMask) != 0
@@ -2612,7 +2666,7 @@ func (s *diffSignals) isDiff() bool {
 type unorderedListTracker struct {
 	inList      bool
 	minIndent   int
-	quotePrefix string
+	quoteKey    string
 	hasQuote    bool
 	signals     diffSignals
 	inDiffBlock bool
@@ -2623,7 +2677,46 @@ func (t *unorderedListTracker) reset() {
 	*t = unorderedListTracker{}
 }
 
-func scanLeadingMarker(line string) (int, bool, byte, bool) {
+func (t *unorderedListTracker) resetDiff() {
+	t.signals = diffSignals{}
+	t.inDiffBlock = false
+	t.diffChecked = false
+}
+
+func (t *unorderedListTracker) onBlankLine(rawLine string) {
+	if t.signals.hasDiffHeader && strings.HasPrefix(rawLine, " ") {
+		return
+	}
+
+	t.resetDiff()
+}
+
+func normalizeQuoteKey(prefix string) string {
+	return strings.TrimRight(prefix, " \t")
+}
+
+func isOrderedListItem(trimmed string) bool {
+	digits := 0
+	for digits < len(trimmed) && digits < 9 && trimmed[digits] >= '0' && trimmed[digits] <= '9' {
+		digits++
+	}
+
+	if digits == 0 || digits+1 >= len(trimmed) {
+		return false
+	}
+
+	if trimmed[digits] != '.' && trimmed[digits] != ')' {
+		return false
+	}
+
+	if trimmed[digits+1] != ' ' && trimmed[digits+1] != '\t' {
+		return false
+	}
+
+	return strings.TrimLeft(trimmed[digits+1:], " \t") != ""
+}
+
+func scanLeadingMarker(line string) (int, bool, byte, bool, bool) {
 	i, indentWidth := 0, 0
 	hasTab := false
 
@@ -2638,26 +2731,35 @@ func scanLeadingMarker(line string) (int, bool, byte, bool) {
 		i++
 	}
 
+	if i >= len(line) {
+		return indentWidth, hasTab, 0, false, false
+	}
+
+	if isOrderedListItem(line[i:]) {
+		return indentWidth, hasTab, 0, false, true
+	}
+
 	if i+1 >= len(line) || (line[i+1] != ' ' && line[i+1] != '\t') {
-		return indentWidth, hasTab, 0, false
+		return indentWidth, hasTab, 0, false, false
 	}
 
 	if strings.TrimLeft(line[i+1:], " \t") == "" {
-		return indentWidth, hasTab, 0, false
+		return indentWidth, hasTab, 0, false, false
 	}
 
 	marker := line[i]
 	if marker != '-' && marker != '*' && marker != '+' {
-		return indentWidth, hasTab, marker, false
+		return indentWidth, hasTab, marker, false, false
 	}
 
 	blockBody, _ := splitTrailingActionSuffix(line)
 
-	return indentWidth, hasTab, marker, !isHorizontalRule(blockBody)
+	return indentWidth, hasTab, marker, !isHorizontalRule(blockBody), false
 }
 
+//nolint:gocyclo
 func (t *unorderedListTracker) scanBlockForDiff(content string, indentWidth int, hasTab bool, marker byte, isList bool, remaining, blockQuoteChar string) bool {
-	signals := t.signals
+	signals := t.signals.clone()
 
 	signals.record(content, indentWidth, hasTab, marker, isList)
 
@@ -2676,6 +2778,10 @@ func (t *unorderedListTracker) scanBlockForDiff(content string, indentWidth int,
 		}
 
 		if strings.TrimSpace(nextLine) == "" {
+			if !t.hasQuote && signals.hasDiffHeader && strings.HasPrefix(nextLine, " ") {
+				continue
+			}
+
 			break
 		}
 
@@ -2684,7 +2790,15 @@ func (t *unorderedListTracker) scanBlockForDiff(content string, indentWidth int,
 			nextContent = nextLine
 		}
 
-		if nextHasQuote != t.hasQuote || nextQP != t.quotePrefix {
+		if nextHasQuote != t.hasQuote || normalizeQuoteKey(nextQP) != t.quoteKey {
+			break
+		}
+
+		if strings.TrimSpace(nextContent) == "" {
+			if signals.hasDiffHeader && strings.HasPrefix(nextContent, " ") {
+				continue
+			}
+
 			break
 		}
 
@@ -2692,7 +2806,7 @@ func (t *unorderedListTracker) scanBlockForDiff(content string, indentWidth int,
 			break
 		}
 
-		nextIndent, nextHasTab, nextMarker, nextIsList := scanLeadingMarker(nextContent)
+		nextIndent, nextHasTab, nextMarker, nextIsList, _ := scanLeadingMarker(nextContent)
 
 		signals.record(nextContent, nextIndent, nextHasTab, nextMarker, nextIsList)
 
@@ -2717,27 +2831,48 @@ func (t *unorderedListTracker) recordActiveList(indentWidth int, hasTab bool) {
 	}
 }
 
+func (t *unorderedListTracker) syncQuoteContext(quotePrefix string, hasQuote bool) {
+	quoteKey := normalizeQuoteKey(quotePrefix)
+	if hasQuote != t.hasQuote || quoteKey != t.quoteKey {
+		*t = unorderedListTracker{
+			quoteKey: quoteKey,
+			hasQuote: hasQuote,
+		}
+	}
+}
+
+func (t *unorderedListTracker) consumeNonListLine(content string, indentWidth int, hasTab bool, marker byte, isOrdered bool) {
+	if isOrdered && (t.inList || (!hasTab && indentWidth == 0)) {
+		t.recordActiveList(indentWidth, hasTab)
+
+		return
+	}
+
+	t.signals.record(content, indentWidth, hasTab, marker, false)
+
+	if t.inList && !hasTab && indentWidth <= t.minIndent {
+		t.inList = false
+	}
+}
+
 func (t *unorderedListTracker) allowUnorderedList(line, remaining, blockQuoteChar string) bool {
 	quotePrefix, content, hasQuote, _ := parseMarkdownQuotePrefix(line, blockQuoteChar)
 	if !hasQuote {
 		content = line
 	}
 
-	if hasQuote != t.hasQuote || quotePrefix != t.quotePrefix {
-		*t = unorderedListTracker{
-			quotePrefix: quotePrefix,
-			hasQuote:    hasQuote,
-		}
+	t.syncQuoteContext(quotePrefix, hasQuote)
+
+	if strings.TrimSpace(content) == "" {
+		t.onBlankLine(content)
+
+		return false
 	}
 
-	indentWidth, hasTab, marker, isList := scanLeadingMarker(content)
+	indentWidth, hasTab, marker, isList, isOrdered := scanLeadingMarker(content)
 
 	if !isList {
-		t.signals.record(content, indentWidth, hasTab, marker, false)
-
-		if t.inList && !hasTab && indentWidth <= t.minIndent {
-			t.inList = false
-		}
+		t.consumeNonListLine(content, indentWidth, hasTab, marker, isOrdered)
 
 		return false
 	}
