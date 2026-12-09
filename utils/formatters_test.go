@@ -917,6 +917,40 @@ func TestASCIIGridTablesInCodeBlocks(t *testing.T) {
 				"🮇 +---+---+",
 			},
 		},
+		{
+			name: "titled top border (patronictl style) preserves hyphens in title",
+			opts: unicodeOpts,
+			input: "```\n" +
+				"#### postgresql16/0 ####\n" +
+				"+ Cluster: my-pg16 (7711459873796606614) -------+-----------+----+-----------+\n" +
+				"| Member         | Host          | Role         | State     | TL | Lag in MB |\n" +
+				"+----------------+---------------+--------------+-----------+----+-----------+\n" +
+				"| postgresql16-0 | 10.141.38.134 | Sync Standby | streaming | 20 |         0 |\n" +
+				"| postgresql16-1 | 10.141.38.85  | Leader       | running   | 20 |           |\n" +
+				"+----------------+---------------+--------------+-----------+----+-----------+\n" +
+				"Connection to 10.141.38.134 closed.\n" +
+				"```",
+			wantLines: []string{
+				"🮇 #### postgresql16/0 ####",
+				"🮇 ┌ Cluster: my-pg16 (7711459873796606614) ───────┬───────────┬────┬───────────┐",
+				"🮇 │ \x02Member\x02         │ \x02Host\x02          │ \x02Role\x02         │ \x02State\x02     │ \x02TL\x02 │ \x02Lag in MB\x02 │",
+				"🮇 ├────────────────┼───────────────┼──────────────┼───────────┼────┼───────────┤",
+				"🮇 │ postgresql16-0 │ 10.141.38.134 │ Sync Standby │ streaming │ 20 │         0 │",
+				"🮇 │ postgresql16-1 │ 10.141.38.85  │ Leader       │ running   │ 20 │           │",
+				"🮇 └────────────────┴───────────────┴──────────────┴───────────┴────┴───────────┘",
+				"🮇 Connection to 10.141.38.134 closed.",
+			},
+		},
+		{
+			name:  "single-row titled box does not bold",
+			opts:  unicodeOpts,
+			input: "```\n+-- Title --+\n| a   | b   |\n+-----+-----+\n```",
+			wantLines: []string{
+				"🮇 ┌── Title ──┐",
+				"🮇 │ a   │ b   │",
+				"🮇 └─────┴─────┘",
+			},
+		},
 	}
 
 	for _, tc := range tests {

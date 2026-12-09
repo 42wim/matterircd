@@ -3068,11 +3068,102 @@ func renderASCIIGridRow(prefix, indent, body string, seps []int, bold bool) stri
 	return b.String()
 }
 
+func writeASCIIGridFill(b *strings.Builder, fill string) {
+	for i := range len(fill) {
+		if fill[i] == '=' {
+			b.WriteString("═")
+		} else {
+			b.WriteString("─")
+		}
+	}
+}
+
+func writeASCIIGridTitledSegment(b *strings.Builder, seg string) {
+	lead := 0
+
+	for lead < len(seg) && (seg[lead] == '-' || seg[lead] == '=') {
+		lead++
+	}
+
+	trail := len(seg)
+
+	for trail > lead && (seg[trail-1] == '-' || seg[trail-1] == '=') {
+		trail--
+	}
+
+	writeASCIIGridFill(b, seg[:lead])
+	b.WriteString(seg[lead:trail])
+	writeASCIIGridFill(b, seg[trail:])
+}
+
+func matchASCIIGridTitledBorder(indent, line string, cols []int) (string, []int, bool) {
+	trimmed := strings.TrimRight(line, " \t\r")
+	if !strings.HasPrefix(trimmed, indent) {
+		return "", nil, false
+	}
+
+	body := trimmed[len(indent):]
+	if len(body) < 3 || body[0] != '+' || body[len(body)-1] != '+' {
+		return "", nil, false
+	}
+
+	seps := make([]int, 0, len(cols))
+	col, ci := 0, 0
+
+	for byteIdx, r := range body {
+		for ci < len(cols) && cols[ci] < col {
+			ci++
+		}
+
+		if ci < len(cols) && col == cols[ci] && r == '+' {
+			seps = append(seps, byteIdx)
+			ci++
+		}
+
+		if r < 0x80 {
+			col++
+		} else {
+			col += StringWidth(string(r))
+		}
+	}
+
+	if col-1 != cols[len(cols)-1] || seps[len(seps)-1] != len(body)-1 {
+		return "", nil, false
+	}
+
+	return body, seps, true
+}
+
+func renderASCIIGridTitledBorder(prefix, indent, line string, cols []int) (string, bool) {
+	body, seps, ok := matchASCIIGridTitledBorder(indent, line, cols)
+	if !ok {
+		return "", false
+	}
+
+	var b strings.Builder
+	b.Grow(len(prefix) + len(indent) + len(body)*3)
+	b.WriteString(prefix)
+	b.WriteString(indent)
+	b.WriteString("┌")
+
+	for i := range len(seps) - 1 {
+		if i > 0 {
+			b.WriteString("┬")
+		}
+
+		writeASCIIGridTitledSegment(&b, body[seps[i]+1:seps[i+1]])
+	}
+
+	b.WriteString("┐")
+
+	return b.String(), true
+}
+
 // emitASCIIGridTables scans a code block for ASCII grid tables (+---+---+ / |...|),
 // emitting matched tables as Unicode box-drawing rows (with bold headers) via yield
 // and passing surrounding non-table segments to emitPlain.
 //
-//nolint:funlen,gocyclo
+//nolint:funlen,gocyclo,gocognit
 func emitASCIIGridTables(text, prefix string, emitPlain, yield func(string)) bool {
 	if !strings.Contains(text, "+-") && !strings.Contains(text, "+=") {
 		return false
@@ -3083,6 +3174,7 @@ func emitASCIIGridTables(text, prefix string, emitPlain, yield func(string)) boo
 		fill     byte
 		body     string
 		seps     []int
+		rendered string
 	}
 
 	lines := strings.Split(text, "\n")
@@ -3097,9 +3189,25 @@ func emitASCIIGridTables(text, prefix string, emitPlain, yield func(string)) boo
 			continue
 		}
 
+		start := i
 		rows := []gridRow{{isBorder: true, fill: topFill}}
 		lastBorder := -1
 		seenData, hasData := false, false
+
+		if i >= plainFrom+2 {
+			if hdrBody, hdrSeps, ok := matchASCIIGridRow(lines[i-1], indent, cols); ok {
+				if titledBorder, ok := renderASCIIGridTitledBorder(prefix, indent, lines[i-2], cols); ok {
+					start = i - 2
+					rows = []gridRow{
+						{isBorder: true, rendered: titledBorder},
+						{body: hdrBody, seps: hdrSeps},
+						{isBorder: true, fill: topFill},
+					}
+					lastBorder = i
+					seenData, hasData = true, true
+				}
+			}
+		}
 
 		for j := i + 1; j < len(lines); j++ {
 			if bIndent, bCols, bFill, ok := parseASCIIGridBorder(lines[j]); ok && bIndent == indent && slices.Equal(bCols, cols) {
@@ -3114,21 +3222,23 @@ func emitASCIIGridTables(text, prefix string, emitPlain, yield func(string)) boo
 			}
 		}
 
-		if lastBorder <= i || !hasData {
+		if lastBorder <= start || !hasData {
 			i++
 
 			continue
 		}
 
-		if i > plainFrom {
-			emitPlain(strings.Join(lines[plainFrom:i], "\n"))
+		if start > plainFrom {
+			emitPlain(strings.Join(lines[plainFrom:start], "\n"))
 		}
 
-		rows = rows[:lastBorder-i+1]
+		rows = rows[:lastBorder-start+1]
 		hasHeader := len(rows) > 3 && !rows[1].isBorder && rows[2].isBorder
 
 		for k, r := range rows {
 			switch {
+			case r.rendered != "":
+				yield(r.rendered)
 			case !r.isBorder:
 				yield(renderASCIIGridRow(prefix, indent, r.body, r.seps, hasHeader && k == 1))
 			case k == 0:
