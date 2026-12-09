@@ -2288,23 +2288,23 @@ func isHorizontalRule(line string) bool {
 	return count >= 3
 }
 
-// parseHeading parses a CommonMark ATX heading (# through ###### followed by space/tab).
+// parseHeading parses an ATX heading (# through ###### at column 0, followed by space/tab).
+// Leading spaces are rejected so indented comments (e.g. Terraform/YAML/shell) are not misparsed.
 func parseHeading(line string) (int, string, bool) {
-	rest, ok := trimLeadingSpacesMax3(line)
-	if !ok || rest[0] != '#' {
+	if line == "" || line[0] != '#' {
 		return 0, "", false
 	}
 
 	hashes := 0
-	for hashes < len(rest) && rest[hashes] == '#' {
+	for hashes < len(line) && line[hashes] == '#' {
 		hashes++
 	}
 
-	if hashes > 6 || hashes >= len(rest) || (rest[hashes] != ' ' && rest[hashes] != '\t') {
+	if hashes > 6 || hashes >= len(line) || (line[hashes] != ' ' && line[hashes] != '\t') {
 		return 0, "", false
 	}
 
-	content := strings.TrimSpace(rest[hashes:])
+	content := strings.TrimSpace(line[hashes:])
 	if content == "" {
 		return 0, "", false
 	}
@@ -2742,9 +2742,9 @@ func (t *unorderedListTracker) allowUnorderedList(line, remaining, blockQuoteCha
 		return false
 	}
 
-	// CommonMark §5.2: top-level list items may have at most 3 leading spaces (no leading tab).
-	// Deeper indents are only valid nested items inside an active list.
-	if !t.inList && (hasTab || indentWidth >= 4) {
+	// Require top-level list items to start at column 0; indented items are only
+	// treated as bullets when nested inside an active list.
+	if !t.inList && (hasTab || indentWidth > 0) {
 		return false
 	}
 
