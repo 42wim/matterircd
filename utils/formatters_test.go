@@ -1706,6 +1706,130 @@ func TestProcessMessageTextListsAndDiffs(t *testing.T) {
 				"  ◦ child",
 			},
 		},
+		{
+			name: "unified diff preserves deletion resembling horizontal rule",
+			input: strings.Join([]string{
+				"@@ -1 +1 @@",
+				"- ---",
+				"+ replacement",
+			}, "\n"),
+			opts: unicodeOpts,
+			want: []string{
+				"@@ -1 +1 @@",
+				"- ---",
+				"+ replacement",
+			},
+		},
+		{
+			name: "inline diff preserves deletion resembling horizontal rule",
+			input: strings.Join([]string{
+				"- ---",
+				"+ replacement",
+			}, "\n"),
+			opts: unicodeOpts,
+			want: []string{
+				"- ---",
+				"+ replacement",
+			},
+		},
+		{
+			name: "nested table inside list preserves parent list context",
+			input: strings.Join([]string{
+				"- parent",
+				"  | A | B |",
+				"  | --- | --- |",
+				"  - child",
+			}, "\n"),
+			opts: unicodeOpts,
+			want: []string{
+				"• parent",
+				"  ┌───┬───┐",
+				"  │ \x02A\x02 │ \x02B\x02 │",
+				"  └───┴───┘",
+				"  ◦ child",
+			},
+		},
+		{
+			name: "nested code fence inside list preserves parent list context",
+			input: strings.Join([]string{
+				"- parent",
+				"  ```",
+				"  code",
+				"  ```",
+				"  - child",
+			}, "\n"),
+			opts: ProcessMessageOpts{
+				DisableEmoji:    true,
+				Unicode:         true,
+				CodeBlockPrefix: "🮇 ",
+			},
+			want: []string{
+				"• parent",
+				"  🮇 code",
+				"  ◦ child",
+			},
+		},
+		{
+			name: "quote context key trims leading indentation for raw > quotes",
+			input: strings.Join([]string{
+				"> - old",
+				" > + new",
+			}, "\n"),
+			opts: ProcessMessageOpts{
+				DisableEmoji: true,
+				Unicode:      true,
+			},
+			want: []string{
+				"> - old",
+				" > + new",
+			},
+		},
+		{
+			name: "nested blockquote inside list restores outer list context",
+			input: strings.Join([]string{
+				"- parent",
+				"",
+				"  > details",
+				"",
+				"  - child",
+			}, "\n"),
+			opts: ProcessMessageOpts{
+				DisableEmoji:     true,
+				Unicode:          true,
+				BlockquoteChar:   "🮇 ",
+				PreserveNewLines: "max-one",
+			},
+			want: []string{
+				"• parent",
+				"",
+				"🮇 details",
+				"",
+				"  ◦ child",
+			},
+		},
+		{
+			name: "top-level blockquote exits outer list context",
+			input: strings.Join([]string{
+				"- parent",
+				"",
+				"> top-level quote",
+				"",
+				"  - not a child",
+			}, "\n"),
+			opts: ProcessMessageOpts{
+				DisableEmoji:     true,
+				Unicode:          true,
+				BlockquoteChar:   "🮇 ",
+				PreserveNewLines: "max-one",
+			},
+			want: []string{
+				"• parent",
+				"",
+				"🮇 top-level quote",
+				"",
+				"  - not a child",
+			},
+		},
 	}
 
 	for _, tc := range tests {
