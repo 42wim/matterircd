@@ -2959,9 +2959,12 @@ func (t *unorderedListTracker) checkLine(line, remaining, blockQuoteChar string)
 	indentWidth, hasTab, marker, isList, isOrdered := scanLeadingMarker(content)
 
 	if !isList {
-		inDiff := false
-		if marker == '-' || marker == '*' {
-			inDiff = t.ensureDiffChecked(content, indentWidth, hasTab, marker, remaining, blockQuoteChar)
+		inDiff := t.inDiffBlock || t.signals.hasDiffHeader
+		if !inDiff {
+			blockBody, _ := splitTrailingActionSuffix(content)
+			if isHorizontalRule(blockBody) {
+				inDiff = t.ensureDiffChecked(content, indentWidth, hasTab, marker, remaining, blockQuoteChar)
+			}
 		}
 
 		t.consumeNonListLine(content, indentWidth, hasTab, marker, isOrdered)

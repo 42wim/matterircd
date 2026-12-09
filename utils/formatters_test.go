@@ -1721,6 +1721,20 @@ func TestProcessMessageTextListsAndDiffs(t *testing.T) {
 			},
 		},
 		{
+			name: "unified diff preserves adjacent-dash deletion resembling horizontal rule",
+			input: strings.Join([]string{
+				"@@ -1 +1 @@",
+				"---",
+				"+ replacement",
+			}, "\n"),
+			opts: unicodeOpts,
+			want: []string{
+				"@@ -1 +1 @@",
+				"---",
+				"+ replacement",
+			},
+		},
+		{
 			name: "inline diff preserves deletion resembling horizontal rule",
 			input: strings.Join([]string{
 				"- ---",
