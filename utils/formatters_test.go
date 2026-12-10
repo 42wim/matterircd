@@ -1913,11 +1913,22 @@ func TestNormalizeLexer(t *testing.T) {
 		{input: "rust,no_run", want: "rust"},
 		{input: "{.go}", want: ""},
 
-		// Prefix and case normalization
+		// Prefix stripping and case preservation
 		{input: "language-bash", want: "bash"},
-		{input: "LANG-SQL", want: "sql"},
-		{input: "  PostgreSQL  ", want: "postgresql"},
+		{input: "LANG-SQL", want: "SQL"},
+		{input: "  PostgreSQL  ", want: "PostgreSQL"},
 		{input: `language-go title="main.go"`, want: "go"},
+		{input: "language-Rakefile", want: "Rakefile"},
+
+		// Exact registered Chroma names with spaces or delimiters preserved
+		{input: "Common Lisp", want: "Common Lisp"},
+		{input: "  Common Lisp  ", want: "Common Lisp"},
+		{input: "1S:Enterprise", want: "1S:Enterprise"},
+
+		// Case-sensitive filenames preserved
+		{input: "Rakefile", want: "Rakefile"},
+		{input: "CMakeLists.txt", want: "CMakeLists.txt"},
+		{input: `CMakeLists.txt title="root"`, want: "CMakeLists.txt"},
 
 		// Punctuation preserved
 		{input: "c++", want: "c++"},
@@ -1958,17 +1969,24 @@ func TestResolveChromaLexer(t *testing.T) {
 	}
 
 	tests := []struct {
-		name   string
-		input  string
-		want   string
-		wantOK bool
+		name           string
+		input          string
+		want           string
+		wantOK         bool
+		wantChromaName string
 	}{
-		// Native Chroma lexers and extension fallbacks
-		{name: "native/go", input: "go", want: "go", wantOK: true},
-		{name: "native/golang", input: "golang", want: "golang", wantOK: true},
-		{name: "native/dockerfile", input: "dockerfile", want: "dockerfile", wantOK: true},
-		{name: "native/yml", input: "yml", want: "yml", wantOK: true},
-		{name: "native/cmd", input: "cmd", want: "cmd", wantOK: true},
+		// Native Chroma lexers, multiword names, and filename/extension fallbacks
+		{name: "native/go", input: "go", want: "go", wantOK: true, wantChromaName: "Go"},
+		{name: "native/golang", input: "golang", want: "golang", wantOK: true, wantChromaName: "Go"},
+		{name: "native/dockerfile", input: "dockerfile", want: "dockerfile", wantOK: true, wantChromaName: "Docker"},
+		{name: "native/yml", input: "yml", want: "yml", wantOK: true, wantChromaName: "YAML"},
+		{name: "native/YML", input: "YML", want: "yml", wantOK: true, wantChromaName: "YAML"},
+		{name: "native/cmd", input: "cmd", want: "cmd", wantOK: true, wantChromaName: "Batchfile"},
+		{name: "native/CMD", input: "CMD", want: "cmd", wantOK: true, wantChromaName: "Batchfile"},
+		{name: "multiword/Common Lisp", input: "Common Lisp", want: "Common Lisp", wantOK: true, wantChromaName: "Common Lisp"},
+		{name: "delimiter/1S:Enterprise", input: "1S:Enterprise", want: "1S:Enterprise", wantOK: true, wantChromaName: "OnesEnterprise"},
+		{name: "filename/Rakefile", input: "Rakefile", want: "Rakefile", wantOK: true, wantChromaName: "Ruby"},
+		{name: "filename/CMakeLists.txt", input: "CMakeLists.txt", want: "CMakeLists.txt", wantOK: true, wantChromaName: "CMake"},
 
 		// Case-insensitive alias resolution
 		{name: "case/JSONC", input: "JSONC", want: "javascript", wantOK: true},
@@ -1990,6 +2008,13 @@ func TestResolveChromaLexer(t *testing.T) {
 			got, ok := resolveChromaLexer(tc.input)
 			if got != tc.want || ok != tc.wantOK {
 				t.Errorf("resolveChromaLexer(%q) = (%q, %v), want (%q, %v)", tc.input, got, ok, tc.want, tc.wantOK)
+			}
+
+			if tc.wantChromaName != "" {
+				l := lexers.Get(got)
+				if l == nil || l.Config().Name != tc.wantChromaName {
+					t.Errorf("lexers.Get(%q) = %v, want Chroma lexer %q", got, l, tc.wantChromaName)
+				}
 			}
 		})
 	}
@@ -2026,7 +2051,9 @@ func TestIsASCIIGridTableLexer(t *testing.T) {
 	}
 
 	wantFalse := []string{
-		"yaml", "yml", "json", "diff", "patch", "go", "python",
+		"yaml", "yml", "YML", "json", "diff", "patch", "go", "python",
+		// Multiword Chroma names and case-sensitive filenames
+		"Common Lisp", "1S:Enterprise", "Rakefile", "CMakeLists.txt", `CMakeLists.txt title="root"`,
 		// Non-table aliased tags
 		"less", "jsonc", "json5", "env", "dotenv", "conf",
 		"objective_c", "delphi", "pascal", "mustache",
@@ -2087,6 +2114,9 @@ func TestCodeBlockNonTableAliasedTagsHighlightWithoutTableConversion(t *testing.
 		{tag: "jsonc", code: "// comment\n+---+---+\n| a | b |\n+---+---+"},
 		{tag: "less", code: "@color: #fff;\n+---+---+\n| a | b |\n+---+---+"},
 		{tag: "env", code: "FOO=\"bar\"\n+---+---+\n| a | b |\n+---+---+"},
+		{tag: "Common Lisp", code: "(defun hello () \"hi\")\n+---+---+\n| a | b |\n+---+---+"},
+		{tag: "Rakefile", code: "task :default do\n+---+---+\n| a | b |\n+---+---+"},
+		{tag: "CMakeLists.txt", code: "cmake_minimum_required(VERSION 3.20)\n+---+---+\n| a | b |\n+---+---+"},
 	}
 
 	for _, tc := range cases {

@@ -3412,22 +3412,38 @@ var lexerAliases = map[string]string{
 	"terminal":     "bash-session",
 }
 
+// getDelimiterChromaLexers caches lowercased registered Chroma lexer names and
+// aliases that contain metadata delimiters (e.g. "common lisp", "go template",
+// "1s:enterprise") so normalizeLexer can preserve exact registered names in
+// O(1) without triggering Chroma's filename glob scan on fence metadata.
+var getDelimiterChromaLexers = sync.OnceValue(func() map[string]struct{} {
+	m := make(map[string]struct{})
+
+	for _, name := range lexers.Names(true) {
+		if strings.ContainsAny(name, " \t\r\n{:,") {
+			m[strings.ToLower(name)] = struct{}{}
+		}
+	}
+
+	return m
+})
+
 func normalizeLexer(info string) string {
 	info = strings.TrimSpace(info)
 	if info == "" {
 		return ""
 	}
 
-	if idx := strings.IndexAny(info, " \t\r\n{:,"); idx >= 0 {
-		info = info[:idx]
+	if len(info) >= len("language-") && strings.EqualFold(info[:len("language-")], "language-") {
+		info = info[len("language-"):]
+	} else if len(info) >= len("lang-") && strings.EqualFold(info[:len("lang-")], "lang-") {
+		info = info[len("lang-"):]
 	}
 
-	info = strings.ToLower(info)
-
-	if rest, ok := strings.CutPrefix(info, "language-"); ok {
-		info = rest
-	} else if rest, ok := strings.CutPrefix(info, "lang-"); ok {
-		info = rest
+	if idx := strings.IndexAny(info, " \t\r\n{:,"); idx >= 0 {
+		if _, ok := getDelimiterChromaLexers()[strings.ToLower(info)]; !ok {
+			info = info[:idx]
+		}
 	}
 
 	return info
@@ -3438,15 +3454,22 @@ func resolveChromaLexer(lexer string) (string, bool) {
 		return "", false
 	}
 
+	lower := strings.ToLower(lexer)
+
 	// Check explicit aliases before lexers.Get so tags like "jsonc", "json5",
 	// "env", and "sh-session" resolve deterministically (and in O(1)) instead of
 	// falling into Chroma's case-sensitive filename glob scan.
-	if alias, ok := lexerAliases[strings.ToLower(lexer)]; ok {
+	if alias, ok := lexerAliases[lower]; ok {
 		return alias, lexers.Get(alias) != nil
 	}
 
 	if lexers.Get(lexer) != nil {
 		return lexer, true
+	}
+
+	// Retry lowercased for case-sensitive extension fallbacks like "YML" or "CMD".
+	if lower != lexer && lexers.Get(lower) != nil {
+		return lower, true
 	}
 
 	return lexer, false
@@ -3455,7 +3478,7 @@ func resolveChromaLexer(lexer string) (string, bool) {
 func isASCIIGridTableLexer(lexer string) bool {
 	lexer = normalizeLexer(lexer)
 
-	switch lexer {
+	switch strings.ToLower(lexer) {
 	case "", "text", "txt", "plain", "plaintext", "no-highlight",
 		"console", "bash-session", "shell-session", "sh-session", "shellsession", "terminal",
 		"shell", "sh", "bash", "zsh", "ksh", "fish",
