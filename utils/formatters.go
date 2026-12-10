@@ -13,6 +13,7 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/alecthomas/chroma/v2/lexers"
 	"github.com/alecthomas/chroma/v2/quick"
 )
 
@@ -526,7 +527,7 @@ func FormatFullCodeBlock(text, lexer, indent string, opts ProcessMessageOpts, yi
 		yield(prefix + "\x16" + lexer + "\x16")
 	}
 
-	if opts.Unicode && !opts.DisableMarkdown && isASCIIGridTableLexer(lexer) {
+	if opts.Unicode && !opts.DisableMarkdown && (strings.Contains(text, "+-") || strings.Contains(text, "+=")) && isASCIIGridTableLexer(lexer) {
 		if emitASCIIGridTables(text, prefix, func(seg string) {
 			highlightAndEmitCodeBlock(seg, lexer, prefix, opts, yield)
 		}, yield) {
@@ -3373,12 +3374,11 @@ func formatTable(header []string, aligns []tableAlign, body [][]string, prefix s
 }
 
 func isASCIIGridTableLexer(lexer string) bool {
-	lower := strings.ToLower(lexer)
-	switch lower {
-	case "", "text", "txt", "plain", "console", "shell", "sh", "zsh":
+	switch strings.ToLower(lexer) {
+	case "", "text", "txt", "plain", "console", "shell", "sh", "bash", "zsh":
 		return true
 	default:
-		return strings.HasPrefix(lower, "bash")
+		return lexers.Get(lexer) == nil
 	}
 }
 

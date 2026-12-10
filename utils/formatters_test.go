@@ -1008,7 +1008,7 @@ func TestASCIIGridTablesInCodeBlocks(t *testing.T) {
 			},
 		},
 		{
-			name: "bash-prefixed info string still formats ASCII grid table",
+			name: "unrecognized chroma lexer info string still formats ASCII grid table",
 			opts: unicodeOpts,
 			input: "```bashopenstack port list\n" +
 				"+----+--------+\n" +
@@ -1027,15 +1027,15 @@ func TestASCIIGridTablesInCodeBlocks(t *testing.T) {
 			},
 		},
 		{
-			name: "non-bash prefixed info string requires exact match",
+			name: "recognized non-table chroma lexer leaves ASCII grid table unchanged",
 			opts: unicodeOpts,
-			input: "```shellcheck\n" +
+			input: "```python\n" +
 				"+---+---+\n" +
 				"| a | b |\n" +
 				"+---+---+\n" +
 				"```",
 			wantLines: []string{
-				"🮇 \x16shellcheck\x16",
+				"🮇 \x16python\x16",
 				"🮇 +---+---+",
 				"🮇 | a | b |",
 				"🮇 +---+---+",
