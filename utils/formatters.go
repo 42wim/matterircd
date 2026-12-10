@@ -3429,6 +3429,8 @@ var getDelimiterChromaLexers = sync.OnceValue(func() map[string]struct{} {
 })
 
 func normalizeLexer(info string) string {
+	const metaDelims = " \t\r\n{:,"
+
 	info = strings.TrimSpace(info)
 	if info == "" {
 		return ""
@@ -3440,13 +3442,30 @@ func normalizeLexer(info string) string {
 		info = info[len("lang-"):]
 	}
 
-	if idx := strings.IndexAny(info, " \t\r\n{:,"); idx >= 0 {
-		if _, ok := getDelimiterChromaLexers()[strings.ToLower(info)]; !ok {
-			info = info[:idx]
+	idx := strings.IndexAny(info, metaDelims)
+	if idx < 0 {
+		return info
+	}
+
+	delimiterLexers := getDelimiterChromaLexers()
+	if _, ok := delimiterLexers[strings.ToLower(info)]; ok {
+		return info
+	}
+
+	// Preserve the longest registered multiword/delimiter Chroma name
+	// followed by a metadata delimiter (e.g. "Go Template{1,3}",
+	// `Common Lisp title="example.lisp"`).
+	for i := len(info) - 1; i > idx; i-- {
+		if strings.IndexByte(metaDelims, info[i]) < 0 {
+			continue
+		}
+
+		if _, ok := delimiterLexers[strings.ToLower(info[:i])]; ok {
+			return info[:i]
 		}
 	}
 
-	return info
+	return info[:idx]
 }
 
 func resolveChromaLexer(lexer string) (string, bool) {

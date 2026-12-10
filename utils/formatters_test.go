@@ -1925,6 +1925,13 @@ func TestNormalizeLexer(t *testing.T) {
 		{input: "  Common Lisp  ", want: "Common Lisp"},
 		{input: "1S:Enterprise", want: "1S:Enterprise"},
 
+		// Multiword/delimiter Chroma names composed with trailing metadata
+		{input: "Go Template{1,3}", want: "Go Template"},
+		{input: `Common Lisp title="example.lisp"`, want: "Common Lisp"},
+		{input: `Protocol Buffer Text Format title="msg.textproto"`, want: "Protocol Buffer Text Format"},
+		{input: "1S:Enterprise{1,3}", want: "1S:Enterprise"},
+		{input: "language-Go Template{1,3}", want: "Go Template"},
+
 		// Case-sensitive filenames preserved
 		{input: "Rakefile", want: "Rakefile"},
 		{input: "CMakeLists.txt", want: "CMakeLists.txt"},
@@ -2053,7 +2060,9 @@ func TestIsASCIIGridTableLexer(t *testing.T) {
 	wantFalse := []string{
 		"yaml", "yml", "YML", "json", "diff", "patch", "go", "python",
 		// Multiword Chroma names and case-sensitive filenames
-		"Common Lisp", "1S:Enterprise", "Rakefile", "CMakeLists.txt", `CMakeLists.txt title="root"`,
+		"Common Lisp", `Common Lisp title="example.lisp"`, "Go Template{1,3}",
+		`Protocol Buffer Text Format title="msg.textproto"`, "1S:Enterprise", "1S:Enterprise{1,3}",
+		"Rakefile", "CMakeLists.txt", `CMakeLists.txt title="root"`,
 		// Non-table aliased tags
 		"less", "jsonc", "json5", "env", "dotenv", "conf",
 		"objective_c", "delphi", "pascal", "mustache",
@@ -2115,6 +2124,8 @@ func TestCodeBlockNonTableAliasedTagsHighlightWithoutTableConversion(t *testing.
 		{tag: "less", code: "@color: #fff;\n+---+---+\n| a | b |\n+---+---+"},
 		{tag: "env", code: "FOO=\"bar\"\n+---+---+\n| a | b |\n+---+---+"},
 		{tag: "Common Lisp", code: "(defun hello () \"hi\")\n+---+---+\n| a | b |\n+---+---+"},
+		{tag: `Common Lisp title="example.lisp"`, code: "(defun hello () \"hi\")\n+---+---+\n| a | b |\n+---+---+"},
+		{tag: "Go Template{1,3}", code: "{{ .Name }}\n+---+---+\n| a | b |\n+---+---+"},
 		{tag: "Rakefile", code: "task :default do\n+---+---+\n| a | b |\n+---+---+"},
 		{tag: "CMakeLists.txt", code: "cmake_minimum_required(VERSION 3.20)\n+---+---+\n| a | b |\n+---+---+"},
 	}
