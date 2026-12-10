@@ -1007,6 +1007,40 @@ func TestASCIIGridTablesInCodeBlocks(t *testing.T) {
 				"🮇 └────┴────┘",
 			},
 		},
+		{
+			name: "bash-prefixed info string still formats ASCII grid table",
+			opts: unicodeOpts,
+			input: "```bashopenstack port list\n" +
+				"+----+--------+\n" +
+				"| ID | Status |\n" +
+				"+----+--------+\n" +
+				"| 1  | ACTIVE |\n" +
+				"+----+--------+\n" +
+				"```",
+			wantLines: []string{
+				"🮇 \x16bashopenstack port list\x16",
+				"🮇 ┌────┬────────┐",
+				"🮇 │ \x02ID\x02 │ \x02Status\x02 │",
+				"🮇 ├────┼────────┤",
+				"🮇 │ 1  │ ACTIVE │",
+				"🮇 └────┴────────┘",
+			},
+		},
+		{
+			name: "non-bash prefixed info string requires exact match",
+			opts: unicodeOpts,
+			input: "```shellcheck\n" +
+				"+---+---+\n" +
+				"| a | b |\n" +
+				"+---+---+\n" +
+				"```",
+			wantLines: []string{
+				"🮇 \x16shellcheck\x16",
+				"🮇 +---+---+",
+				"🮇 | a | b |",
+				"🮇 +---+---+",
+			},
+		},
 	}
 
 	for _, tc := range tests {

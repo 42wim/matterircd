@@ -3373,11 +3373,12 @@ func formatTable(header []string, aligns []tableAlign, body [][]string, prefix s
 }
 
 func isASCIIGridTableLexer(lexer string) bool {
-	switch strings.ToLower(lexer) {
-	case "", "text", "txt", "plain", "console", "shell", "sh", "bash", "zsh":
+	lower := strings.ToLower(lexer)
+	switch lower {
+	case "", "text", "txt", "plain", "console", "shell", "sh", "zsh":
 		return true
 	default:
-		return false
+		return strings.HasPrefix(lower, "bash")
 	}
 }
 
