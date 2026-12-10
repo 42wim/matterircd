@@ -3,6 +3,7 @@ package utils
 import (
 	"bytes"
 	"fmt"
+	"maps"
 	"math"
 	neturl "net/url"
 	"slices"
@@ -620,17 +621,19 @@ func FormatMarkdownAndEmoji(msg string, disableMarkdown bool, disableEmoji bool,
 // FormatMarkdownAndEmojiWithOpts applies Markdown formatting and Emoji alias
 // replacement using ProcessMessageOpts (including custom link styling).
 func FormatMarkdownAndEmojiWithOpts(msg string, opts ProcessMessageOpts) string {
-	return formatMarkdownAndEmoji(
-		msg,
-		opts.DisableMarkdown,
-		opts.DisableEmoji,
-		opts.BlockquoteChar,
-		opts.InlineCodeChar,
-		opts.LinkText,
-		opts.LinkURL,
-		opts.CustomEmoji,
-		opts.Unicode,
-	)
+	return formatMarkdownAndEmojiWithList(msg, opts, true, false)
+}
+
+func formatMarkdownAndEmojiWithList(msg string, opts ProcessMessageOpts, allowUnorderedList, inDiffBlock bool) string {
+	if !opts.DisableMarkdown {
+		msg = markdown2ircWithList(msg, opts.BlockquoteChar, opts.InlineCodeChar, opts.LinkText, opts.LinkURL, opts.Unicode, allowUnorderedList, inDiffBlock)
+	}
+
+	if !opts.DisableEmoji {
+		msg = EmojiReplaceAliases(msg, opts.CustomEmoji)
+	}
+
+	return msg
 }
 
 func formatMarkdownAndEmoji(msg string, disableMarkdown, disableEmoji bool, blockQuoteChar, inlineCode, linkText, linkURL string, customEmoji map[string]string, enableUnicode bool) string {
@@ -954,6 +957,8 @@ func ProcessMessageText(text string, opts ProcessMessageOpts, yield func(line st
 		lexer             string
 		currentIndent     string // Tracks leading whitespace for nested blocks
 		tbl               tableParser
+		listTracker       unorderedListTracker
+		remainingText     string
 	)
 
 	emitLine := func(l string) {
@@ -962,17 +967,26 @@ func ProcessMessageText(text string, opts ProcessMessageOpts, yield func(line st
 		hasContent = true
 		lastBlockWasCode = false
 
-		yield(FormatMarkdownAndEmojiWithOpts(l, opts))
+		var allowList, inDiff bool
+		if !opts.DisableMarkdown {
+			allowList, inDiff = listTracker.checkLine(l, remainingText, opts.BlockquoteChar)
+		}
+
+		yield(formatMarkdownAndEmojiWithList(l, opts, allowList, inDiff))
 	}
 
 	flushTable := func() {
+		rawHeaderLine := tbl.rawHeaderLine
 		if tbl.flush(opts, emitLine, yield) {
 			hasContent = true
 			lastBlockWasCode = false
+
+			listTracker.onEmbeddedBlock(rawHeaderLine, opts.BlockquoteChar)
 		}
 	}
 
 	for text != "" {
+		remainingText = text
 		line, rest, _ := strings.Cut(text, "\n")
 		text = rest
 
@@ -1008,6 +1022,7 @@ func ProcessMessageText(text string, opts ProcessMessageOpts, yield func(line st
 		// Bypass Markdown/Emoji parsing for lines originating from message attachments
 		if inAttachment || wasInAttachment {
 			flushTable()
+			listTracker.reset()
 
 			if trimmed == "" {
 				emptyLines++
@@ -1093,6 +1108,8 @@ func ProcessMessageText(text string, opts ProcessMessageOpts, yield func(line st
 			continue
 		}
 
+		remainingText = text
+
 		formattedQuotePrefix := ""
 		fenceTrimmed := trimmed
 
@@ -1122,6 +1139,8 @@ func ProcessMessageText(text string, opts ProcessMessageOpts, yield func(line st
 			codeBlockMarker = marker
 			lexer = fenceLexer
 
+			listTracker.onEmbeddedBlock(line, opts.BlockquoteChar)
+
 			// Logic for back-to-back code blocks
 			if lastBlockWasCode && opts.CodeBlockSeparator != "" {
 				yield(currentIndent + opts.CodeBlockSeparator)
@@ -1141,12 +1160,16 @@ func ProcessMessageText(text string, opts ProcessMessageOpts, yield func(line st
 		if trimmed == "" {
 			// Buffer empty lines
 			emptyLines++
+
+			listTracker.onBlankLine(line)
 		} else if !tbl.tryStart(line, opts) {
 			emitLine(line)
 		}
 	}
 
 	// Flush remaining state if EOF reached
+	remainingText = ""
+
 	flushTable()
 
 	if inCodeBlock {
@@ -2271,23 +2294,23 @@ func isHorizontalRule(line string) bool {
 	return count >= 3
 }
 
-// parseHeading parses a CommonMark ATX heading (# through ###### followed by space/tab).
+// parseHeading parses an ATX heading (# through ###### at column 0, followed by space/tab).
+// Leading spaces are rejected so indented comments (e.g. Terraform/YAML/shell) are not misparsed.
 func parseHeading(line string) (int, string, bool) {
-	rest, ok := trimLeadingSpacesMax3(line)
-	if !ok || rest[0] != '#' {
+	if line == "" || line[0] != '#' {
 		return 0, "", false
 	}
 
 	hashes := 0
-	for hashes < len(rest) && rest[hashes] == '#' {
+	for hashes < len(line) && line[hashes] == '#' {
 		hashes++
 	}
 
-	if hashes > 6 || hashes >= len(rest) || (rest[hashes] != ' ' && rest[hashes] != '\t') {
+	if hashes > 6 || hashes >= len(line) || (line[hashes] != ' ' && line[hashes] != '\t') {
 		return 0, "", false
 	}
 
-	content := strings.TrimSpace(rest[hashes:])
+	content := strings.TrimSpace(line[hashes:])
 	if content == "" {
 		return 0, "", false
 	}
@@ -2481,6 +2504,10 @@ func Markdown2irc(msg string, blockQuoteChar string, inlineCode string, useUnico
 }
 
 func markdown2irc(msg, blockQuoteChar, inlineCode, linkText, linkURL string, enableUnicode bool) string {
+	return markdown2ircWithList(msg, blockQuoteChar, inlineCode, linkText, linkURL, enableUnicode, true, false)
+}
+
+func markdown2ircWithList(msg, blockQuoteChar, inlineCode, linkText, linkURL string, enableUnicode, allowUnorderedList, inDiffBlock bool) string {
 	if msg == "" {
 		return msg
 	}
@@ -2498,7 +2525,7 @@ func markdown2irc(msg, blockQuoteChar, inlineCode, linkText, linkURL string, ena
 	blockBody, actionSuffix := splitTrailingActionSuffix(content)
 
 	// Horizontal rule (must precede unordered list since "* * *" and "- - -" match both)
-	if isHorizontalRule(blockBody) {
+	if !inDiffBlock && isHorizontalRule(blockBody) {
 		hr := horizontalRuleLineASCII
 		if enableUnicode {
 			hr = horizontalRuleLine
@@ -2521,10 +2548,12 @@ func markdown2irc(msg, blockQuoteChar, inlineCode, linkText, linkURL string, ena
 	}
 
 	// Unordered list (-, *, +)
-	if listPrefix, itemText, ok := parseUnorderedList(content, enableUnicode); ok {
-		formatted := formatInlineMarkdown(itemText, inlineCode, linkText, linkURL, false)
+	if allowUnorderedList {
+		if listPrefix, itemText, ok := parseUnorderedList(content, enableUnicode); ok {
+			formatted := formatInlineMarkdown(itemText, inlineCode, linkText, linkURL, false)
 
-		return quotePrefix + listPrefix + formatted
+			return quotePrefix + listPrefix + formatted
+		}
 	}
 
 	formatted := formatInlineMarkdown(content, inlineCode, linkText, linkURL, false)
@@ -2539,15 +2568,435 @@ func markdown2irc(msg, blockQuoteChar, inlineCode, linkText, linkURL string, ena
 	return quotePrefix + formatted
 }
 
+const (
+	diffBitPlus uint8 = 1 << iota
+	diffBitMinus
+	diffBitTilde
+)
+
+type diffSignals struct {
+	plusMask      uint64
+	minusMask     uint64
+	tildeMask     uint64
+	deep          map[int]uint8
+	hasDeepDiff   bool
+	hasMinusHdr   bool
+	hasDiffHeader bool
+}
+
+func (s *diffSignals) clone() diffSignals {
+	cp := *s
+	if len(s.deep) > 0 {
+		cp.deep = maps.Clone(s.deep)
+	}
+
+	return cp
+}
+
+func diffMarkerKind(marker byte) uint8 {
+	switch marker {
+	case '~':
+		return diffBitTilde
+	case '+':
+		return diffBitPlus
+	case '-':
+		return diffBitMinus
+	}
+
+	return 0
+}
+
+func (s *diffSignals) recordDeep(indentWidth int, kind uint8) {
+	if s.deep == nil {
+		s.deep = make(map[int]uint8)
+	}
+
+	flags := s.deep[indentWidth] | kind
+	s.deep[indentWidth] = flags
+
+	if flags&(diffBitPlus|diffBitMinus) == (diffBitPlus|diffBitMinus) ||
+		flags&(diffBitPlus|diffBitTilde) == (diffBitPlus|diffBitTilde) ||
+		flags&(diffBitMinus|diffBitTilde) == (diffBitMinus|diffBitTilde) {
+		s.hasDeepDiff = true
+	}
+}
+
+func (s *diffSignals) record(content string, indentWidth int, hasTab bool, marker byte) {
+	if indentWidth == 0 && !hasTab {
+		switch {
+		case strings.HasPrefix(content, "@@ "):
+			s.hasDiffHeader = true
+		case strings.HasPrefix(content, "--- "):
+			s.hasMinusHdr = true
+		case strings.HasPrefix(content, "+++ ") && s.hasMinusHdr:
+			s.hasDiffHeader = true
+		}
+	}
+
+	kind := diffMarkerKind(marker)
+	if kind == 0 {
+		return
+	}
+
+	if indentWidth >= 64 {
+		s.recordDeep(indentWidth, kind)
+
+		return
+	}
+
+	bit := uint64(1) << indentWidth
+
+	switch kind {
+	case diffBitTilde:
+		s.tildeMask |= bit
+	case diffBitPlus:
+		s.plusMask |= bit
+	case diffBitMinus:
+		s.minusMask |= bit
+	}
+}
+
+func (s *diffSignals) isDiff() bool {
+	return s.hasDiffHeader ||
+		s.hasDeepDiff ||
+		(s.plusMask&s.minusMask) != 0 ||
+		(s.plusMask&s.tildeMask) != 0 ||
+		(s.minusMask&s.tildeMask) != 0
+}
+
+type unorderedListTracker struct {
+	inList         bool
+	minIndent      int
+	quoteKey       string
+	hasQuote       bool
+	outerInList    bool
+	outerMinIndent int
+	signals        diffSignals
+	inDiffBlock    bool
+	diffChecked    bool
+}
+
+func (t *unorderedListTracker) reset() {
+	*t = unorderedListTracker{}
+}
+
+func (t *unorderedListTracker) resetDiff() {
+	t.signals = diffSignals{}
+	t.inDiffBlock = false
+	t.diffChecked = false
+}
+
+func (t *unorderedListTracker) onBlankLine(rawLine string) {
+	if t.signals.hasDiffHeader && strings.HasPrefix(rawLine, " ") {
+		return
+	}
+
+	t.resetDiff()
+}
+
+func normalizeQuoteKey(prefix string) string {
+	return strings.Trim(prefix, " \t")
+}
+
+func measureLeadingIndent(line string) (int, bool) {
+	i, indentWidth := 0, 0
+	hasTab := false
+
+	for i < len(line) && (line[i] == ' ' || line[i] == '\t') {
+		if line[i] == '\t' {
+			hasTab = true
+			indentWidth += 2
+		} else {
+			indentWidth++
+		}
+
+		i++
+	}
+
+	return indentWidth, hasTab
+}
+
+func (t *unorderedListTracker) onEmbeddedBlock(line, blockQuoteChar string) {
+	quotePrefix, content, hasQuote, _ := parseMarkdownQuotePrefix(line, blockQuoteChar)
+	if !hasQuote {
+		content = line
+	}
+
+	indentWidth, hasTab := measureLeadingIndent(content)
+
+	if t.inList && hasQuote == t.hasQuote && normalizeQuoteKey(quotePrefix) == t.quoteKey && (hasTab || indentWidth > t.minIndent) {
+		t.resetDiff()
+
+		return
+	}
+
+	if !t.hasQuote && t.inList && hasQuote {
+		lineIndent, lineHasTab := measureLeadingIndent(line)
+		if lineHasTab || lineIndent > t.minIndent {
+			t.resetDiff()
+
+			return
+		}
+	}
+
+	t.reset()
+}
+
+func isOrderedListItem(trimmed string) bool {
+	digits := 0
+	for digits < len(trimmed) && digits < 9 && trimmed[digits] >= '0' && trimmed[digits] <= '9' {
+		digits++
+	}
+
+	if digits == 0 || digits+1 >= len(trimmed) {
+		return false
+	}
+
+	if trimmed[digits] != '.' && trimmed[digits] != ')' {
+		return false
+	}
+
+	if trimmed[digits+1] != ' ' && trimmed[digits+1] != '\t' {
+		return false
+	}
+
+	return strings.TrimLeft(trimmed[digits+1:], " \t") != ""
+}
+
+func scanLeadingMarker(line string) (int, bool, byte, bool, bool) {
+	i, indentWidth := 0, 0
+	hasTab := false
+
+	for i < len(line) && (line[i] == ' ' || line[i] == '\t') {
+		if line[i] == '\t' {
+			hasTab = true
+			indentWidth += 2
+		} else {
+			indentWidth++
+		}
+
+		i++
+	}
+
+	if i >= len(line) {
+		return indentWidth, hasTab, 0, false, false
+	}
+
+	if isOrderedListItem(line[i:]) {
+		return indentWidth, hasTab, 0, false, true
+	}
+
+	if i+1 >= len(line) || (line[i+1] != ' ' && line[i+1] != '\t') {
+		return indentWidth, hasTab, 0, false, false
+	}
+
+	if strings.TrimLeft(line[i+1:], " \t") == "" {
+		return indentWidth, hasTab, 0, false, false
+	}
+
+	marker := line[i]
+	if marker != '-' && marker != '*' && marker != '+' {
+		return indentWidth, hasTab, marker, false, false
+	}
+
+	blockBody, _ := splitTrailingActionSuffix(line)
+
+	return indentWidth, hasTab, marker, !isHorizontalRule(blockBody), false
+}
+
+//nolint:gocyclo
+func (t *unorderedListTracker) scanBlockForDiff(content string, indentWidth int, hasTab bool, marker byte, remaining, blockQuoteChar string) bool {
+	signals := t.signals.clone()
+
+	signals.record(content, indentWidth, hasTab, marker)
+
+	if signals.isDiff() {
+		return true
+	}
+
+	for remaining != "" {
+		var nextLine string
+
+		nextLine, remaining, _ = strings.Cut(remaining, "\n")
+		nextLine = strings.TrimSuffix(nextLine, "\r")
+
+		if strings.Contains(nextLine, AttachmentMarkerStart) || strings.Contains(nextLine, AttachmentMarkerEnd) {
+			break
+		}
+
+		if strings.TrimSpace(nextLine) == "" {
+			if !t.hasQuote && signals.hasDiffHeader && strings.HasPrefix(nextLine, " ") {
+				continue
+			}
+
+			break
+		}
+
+		nextQP, nextContent, nextHasQuote, _ := parseMarkdownQuotePrefix(nextLine, blockQuoteChar)
+		if !nextHasQuote {
+			nextContent = nextLine
+		}
+
+		if nextHasQuote != t.hasQuote || normalizeQuoteKey(nextQP) != t.quoteKey {
+			break
+		}
+
+		if strings.TrimSpace(nextContent) == "" {
+			if signals.hasDiffHeader && strings.HasPrefix(nextContent, " ") {
+				continue
+			}
+
+			break
+		}
+
+		if _, _, ok := parseCodeFenceOpen(strings.TrimSpace(nextContent)); ok {
+			break
+		}
+
+		nextIndent, nextHasTab, nextMarker, _, _ := scanLeadingMarker(nextContent)
+
+		signals.record(nextContent, nextIndent, nextHasTab, nextMarker)
+
+		if signals.isDiff() {
+			return true
+		}
+	}
+
+	return false
+}
+
+func (t *unorderedListTracker) recordActiveList(indentWidth int, hasTab bool) {
+	if !t.inList {
+		t.inList = true
+		t.minIndent = indentWidth
+
+		return
+	}
+
+	if !hasTab && indentWidth < t.minIndent {
+		t.minIndent = indentWidth
+	}
+}
+
+func (t *unorderedListTracker) syncQuoteContext(line, quotePrefix string, hasQuote bool) {
+	quoteKey := normalizeQuoteKey(quotePrefix)
+	if hasQuote == t.hasQuote && quoteKey == t.quoteKey {
+		return
+	}
+
+	outerInList := t.outerInList
+	outerMinIndent := t.outerMinIndent
+
+	if !t.hasQuote && hasQuote && t.inList {
+		lineIndent, lineHasTab := measureLeadingIndent(line)
+		if lineHasTab || lineIndent > t.minIndent {
+			outerInList = true
+			outerMinIndent = t.minIndent
+		} else {
+			outerInList = false
+			outerMinIndent = 0
+		}
+	} else if t.hasQuote && hasQuote && outerInList {
+		lineIndent, lineHasTab := measureLeadingIndent(line)
+		if !lineHasTab && lineIndent <= outerMinIndent {
+			outerInList = false
+			outerMinIndent = 0
+		}
+	}
+
+	*t = unorderedListTracker{
+		quoteKey:       quoteKey,
+		hasQuote:       hasQuote,
+		outerInList:    outerInList,
+		outerMinIndent: outerMinIndent,
+	}
+
+	if !hasQuote && outerInList {
+		t.inList = true
+		t.minIndent = outerMinIndent
+		t.outerInList = false
+		t.outerMinIndent = 0
+	}
+}
+
+func (t *unorderedListTracker) ensureDiffChecked(content string, indentWidth int, hasTab bool, marker byte, remaining, blockQuoteChar string) bool {
+	if !t.diffChecked {
+		t.inDiffBlock = t.scanBlockForDiff(content, indentWidth, hasTab, marker, remaining, blockQuoteChar)
+		t.diffChecked = true
+	}
+
+	return t.inDiffBlock
+}
+
+func (t *unorderedListTracker) consumeNonListLine(content string, indentWidth int, hasTab bool, marker byte, isOrdered bool) {
+	if isOrdered && (t.inList || (!hasTab && indentWidth == 0)) {
+		t.recordActiveList(indentWidth, hasTab)
+
+		return
+	}
+
+	t.signals.record(content, indentWidth, hasTab, marker)
+
+	if t.inList && !hasTab && indentWidth <= t.minIndent {
+		t.inList = false
+	}
+}
+
+func (t *unorderedListTracker) checkLine(line, remaining, blockQuoteChar string) (bool, bool) {
+	quotePrefix, content, hasQuote, _ := parseMarkdownQuotePrefix(line, blockQuoteChar)
+	if !hasQuote {
+		content = line
+	}
+
+	t.syncQuoteContext(line, quotePrefix, hasQuote)
+
+	if strings.TrimSpace(content) == "" {
+		t.onBlankLine(content)
+
+		return false, false
+	}
+
+	indentWidth, hasTab, marker, isList, isOrdered := scanLeadingMarker(content)
+
+	if !isList {
+		inDiff := t.inDiffBlock || t.signals.hasDiffHeader
+		if !inDiff {
+			blockBody, _ := splitTrailingActionSuffix(content)
+			if isHorizontalRule(blockBody) {
+				inDiff = t.ensureDiffChecked(content, indentWidth, hasTab, marker, remaining, blockQuoteChar)
+			}
+		}
+
+		t.consumeNonListLine(content, indentWidth, hasTab, marker, isOrdered)
+
+		return false, inDiff
+	}
+
+	// Require top-level list items to start at column 0; indented items are only
+	// treated as bullets when nested inside an active list.
+	if !t.inList && (hasTab || indentWidth > 0) {
+		return false, t.inDiffBlock
+	}
+
+	if t.ensureDiffChecked(content, indentWidth, hasTab, marker, remaining, blockQuoteChar) {
+		return false, true
+	}
+
+	t.recordActiveList(indentWidth, hasTab)
+
+	return true, false
+}
+
 type tableParser struct {
-	hasPending  bool
-	pendingLine string
-	active      bool
-	header      []string
-	aligns      []tableAlign
-	body        [][]string
-	prefix      string
-	quoted      bool
+	hasPending    bool
+	pendingLine   string
+	rawHeaderLine string
+	active        bool
+	header        []string
+	aligns        []tableAlign
+	body          [][]string
+	prefix        string
+	quoted        bool
 }
 
 func (p *tableParser) flush(opts ProcessMessageOpts, emitLine func(string), yield func(string)) bool {
@@ -2589,6 +3038,7 @@ func (p *tableParser) tryStart(line string, opts ProcessMessageOpts) bool {
 
 	p.hasPending = true
 	p.pendingLine = line
+	p.rawHeaderLine = line
 	p.header = cells
 	p.prefix = prefix
 	p.quoted = quoted
@@ -3096,6 +3546,23 @@ func writeASCIIGridTitledSegment(b *strings.Builder, seg string) {
 	writeASCIIGridFill(b, seg[trail:])
 }
 
+func isASCIIGridBorderFill(b byte) bool {
+	return b == '-' || b == '='
+}
+
+func isASCIIGridJunction(body string, pos int) bool {
+	if pos == 0 || pos == len(body)-1 {
+		return true
+	}
+
+	prev, next := body[pos-1], body[pos+1]
+	prevFill, nextFill := isASCIIGridBorderFill(prev), isASCIIGridBorderFill(next)
+
+	return (prevFill || nextFill) &&
+		(prevFill || prev == ' ') &&
+		(nextFill || next == ' ')
+}
+
 func matchASCIIGridTitledBorder(indent, line string, cols []int) (string, []int, bool) {
 	trimmed := strings.TrimRight(line, " \t\r")
 	if !strings.HasPrefix(trimmed, indent) {
@@ -3108,23 +3575,29 @@ func matchASCIIGridTitledBorder(indent, line string, cols []int) (string, []int,
 	}
 
 	seps := make([]int, 0, len(cols))
-	col, ci := 0, 0
+	seps = append(seps, 0)
+	col, ci, segStart := 1, 1, 1
 
-	for byteIdx, r := range body {
+	for segStart < len(body) {
+		rel := strings.IndexByte(body[segStart:], '+')
+		if rel < 0 {
+			break
+		}
+
+		pos := segStart + rel
+		col += StringWidth(body[segStart:pos])
+
 		for ci < len(cols) && cols[ci] < col {
 			ci++
 		}
 
-		if ci < len(cols) && col == cols[ci] && r == '+' {
-			seps = append(seps, byteIdx)
+		if ci < len(cols) && col == cols[ci] && isASCIIGridJunction(body, pos) {
+			seps = append(seps, pos)
 			ci++
 		}
 
-		if r < 0x80 {
-			col++
-		} else {
-			col += StringWidth(string(r))
-		}
+		col++
+		segStart = pos + 1
 	}
 
 	if col-1 != cols[len(cols)-1] || seps[len(seps)-1] != len(body)-1 {

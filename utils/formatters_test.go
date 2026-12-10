@@ -2,6 +2,7 @@ package utils
 
 import (
 	"slices"
+	"strings"
 	"testing"
 	"time"
 )
@@ -300,7 +301,8 @@ func TestMarkdown2ircHeadings(t *testing.T) {
 		{name: "seven hashes not heading", input: "####### Not a heading", unicode: true, want: "####### Not a heading"},
 		{name: "hashtag not heading", input: "#channel", unicode: true, want: "#channel"},
 		{name: "empty heading ignored", input: "#   ", unicode: true, want: "#   "},
-		{name: "up to 3 leading spaces", input: "   ## Indented", unicode: true, want: "━━ \x02Indented\x02 ━━"},
+		{name: "2 leading spaces not heading", input: "  # module.foo will be created", unicode: true, want: "  # module.foo will be created"},
+		{name: "3 leading spaces not heading", input: "   ## Indented", unicode: true, want: "   ## Indented"},
 		{name: "4 leading spaces not heading", input: "    # Code indent", unicode: true, want: "    # Code indent"},
 		{name: "closing hashes stripped", input: "## Title ##", unicode: true, want: "━━ \x02Title\x02 ━━"},
 		{name: "non-space trailing hash kept", input: "## C#", unicode: true, want: "━━ \x02C#\x02 ━━"},
@@ -951,6 +953,60 @@ func TestASCIIGridTablesInCodeBlocks(t *testing.T) {
 				"🮇 └─────┴─────┘",
 			},
 		},
+		{
+			name: "titled top border preserves literal plus signs aligned with column boundaries",
+			opts: unicodeOpts,
+			input: "```\n" +
+				"+ C++ --------+\n" +
+				"| k| val      |\n" +
+				"+--+----------+\n" +
+				"| 1| ok       |\n" +
+				"+--+----------+\n" +
+				"```",
+			wantLines: []string{
+				"🮇 ┌ C++ ────────┐",
+				"🮇 │ \x02k\x02│ \x02val\x02      │",
+				"🮇 ├──┼──────────┤",
+				"🮇 │ 1│ ok       │",
+				"🮇 └──┴──────────┘",
+			},
+		},
+		{
+			name: "titled top border preserves space-padded plus inside title while converting border junction",
+			opts: unicodeOpts,
+			input: "```\n" +
+				"+ A + B ---+---+\n" +
+				"| x | y    | z |\n" +
+				"+---+------+---+\n" +
+				"| 1 | 2    | 3 |\n" +
+				"+---+------+---+\n" +
+				"```",
+			wantLines: []string{
+				"🮇 ┌ A + B ───┬───┐",
+				"🮇 │ \x02x\x02 │ \x02y\x02    │ \x02z\x02 │",
+				"🮇 ├───┼──────┼───┤",
+				"🮇 │ 1 │ 2    │ 3 │",
+				"🮇 └───┴──────┴───┘",
+			},
+		},
+		{
+			name: "titled top border measures multi-rune emoji sequences as complete substrings",
+			opts: unicodeOpts,
+			input: "```\n" +
+				"+-- 🇺🇸 ---+\n" +
+				"| a  | b  |\n" +
+				"+----+----+\n" +
+				"| 1  | 2  |\n" +
+				"+----+----+\n" +
+				"```",
+			wantLines: []string{
+				"🮇 ┌── 🇺🇸 ───┐",
+				"🮇 │ \x02a\x02  │ \x02b\x02  │",
+				"🮇 ├────┼────┤",
+				"🮇 │ 1  │ 2  │",
+				"🮇 └────┴────┘",
+			},
+		},
 	}
 
 	for _, tc := range tests {
@@ -1212,6 +1268,591 @@ func TestRestoreTokensNestedEmphasisAndReset(t *testing.T) {
 
 			if got := FormatMarkdownAndEmojiWithOpts(tc.input, opts); got != tc.want {
 				t.Errorf("FormatMarkdownAndEmojiWithOpts(%q) = %q, want %q", tc.input, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestProcessMessageTextListsAndDiffs(t *testing.T) {
+	t.Parallel()
+
+	unicodeOpts := ProcessMessageOpts{
+		DisableEmoji:   true,
+		Unicode:        true,
+		BlockquoteChar: "🮇 ",
+	}
+
+	tests := []struct {
+		name  string
+		input string
+		opts  ProcessMessageOpts
+		want  []string
+	}{
+		{
+			name: "terraform outputs diff with 6-space indent preserves +/-",
+			input: strings.Join([]string{
+				"Changes to Outputs:",
+				"  ~ member_emails   = [",
+				`      - "a@domain.com",`,
+				`      - "b@domain.com",`,
+				`      + "c@domain.com",`,
+				`        "d@domain.com",`,
+				`      + "e@domain.com",`,
+				"    ]",
+			}, "\n"),
+			opts: unicodeOpts,
+			want: []string{
+				"Changes to Outputs:",
+				"  ~ member_emails   = [",
+				`      - "a@domain.com",`,
+				`      - "b@domain.com",`,
+				`      + "c@domain.com",`,
+				`        "d@domain.com",`,
+				`      + "e@domain.com",`,
+				"    ]",
+			},
+		},
+		{
+			name: "terraform outputs additions only with 6-space indent preserves +",
+			input: strings.Join([]string{
+				"Changes to Outputs:",
+				"  ~ member_emails   = [",
+				`      + "a@domain.com",`,
+				`      + "b@domain.com",`,
+				"    ]",
+			}, "\n"),
+			opts: unicodeOpts,
+			want: []string{
+				"Changes to Outputs:",
+				"  ~ member_emails   = [",
+				`      + "a@domain.com",`,
+				`      + "b@domain.com",`,
+				"    ]",
+			},
+		},
+		{
+			name: "terraform resource actions legend at 2-space indent preserves +/-",
+			input: strings.Join([]string{
+				"Resource actions are indicated with the following symbols:",
+				"  + create",
+				"  - destroy",
+				"  ~ update in-place",
+			}, "\n"),
+			opts: unicodeOpts,
+			want: []string{
+				"Resource actions are indicated with the following symbols:",
+				"  + create",
+				"  - destroy",
+				"  ~ update in-place",
+			},
+		},
+		{
+			name: "terraform tilde before plus at 2-space indent preserves +",
+			input: strings.Join([]string{
+				"Changes to Outputs:",
+				`  ~ changed = "a" -> "b"`,
+				`  + added   = "c"`,
+			}, "\n"),
+			opts: unicodeOpts,
+			want: []string{
+				"Changes to Outputs:",
+				`  ~ changed = "a" -> "b"`,
+				`  + added   = "c"`,
+			},
+		},
+		{
+			name: "unified diff with headers preserves deletions",
+			input: strings.Join([]string{
+				"--- a/file.go",
+				"+++ b/file.go",
+				"@@ -1,3 +1,2 @@",
+				" func main() {",
+				"-  old()",
+				" }",
+			}, "\n"),
+			opts: unicodeOpts,
+			want: []string{
+				"--- a/file.go",
+				"+++ b/file.go",
+				"@@ -1,3 +1,2 @@",
+				" func main() {",
+				"-  old()",
+				" }",
+			},
+		},
+		{
+			name: "inline diff at indent 0 preserves +/-",
+			input: strings.Join([]string{
+				"- old_value",
+				"+ new_value",
+			}, "\n"),
+			opts: unicodeOpts,
+			want: []string{
+				"- old_value",
+				"+ new_value",
+			},
+		},
+		{
+			name: "diff lines with pipe preserve +/- after table flush",
+			input: strings.Join([]string{
+				"- a | b",
+				"+ c | d",
+			}, "\n"),
+			opts: unicodeOpts,
+			want: []string{
+				"- a | b",
+				"+ c | d",
+			},
+		},
+		{
+			name: "quoted diff preserves +/-",
+			input: strings.Join([]string{
+				"> - old_value",
+				"> + new_value",
+			}, "\n"),
+			opts: unicodeOpts,
+			want: []string{
+				"🮇 - old_value",
+				"🮇 + new_value",
+			},
+		},
+		{
+			name: "terraform create-only plan preserves 2-space + and # comments",
+			input: strings.Join([]string{
+				"Terraform used the selected providers to generate the following execution",
+				"plan. Resource actions are indicated with the following symbols:",
+				"  + create",
+				"",
+				"Terraform will perform the following actions:",
+				"",
+				`  # module.foo.openstack_networking_router_route_v2.return_route["prod"] will be created`,
+				`  + resource "openstack_networking_router_route_v2" "return_route" {`,
+				`      + destination_cidr = "10.152.251.0/24"`,
+				"      + id               = (known after apply)",
+				"    }",
+			}, "\n"),
+			opts: ProcessMessageOpts{
+				DisableEmoji:     true,
+				Unicode:          true,
+				PreserveNewLines: "max-one",
+			},
+			want: []string{
+				"Terraform used the selected providers to generate the following execution",
+				"plan. Resource actions are indicated with the following symbols:",
+				"  + create",
+				"",
+				"Terraform will perform the following actions:",
+				"",
+				`  # module.foo.openstack_networking_router_route_v2.return_route["prod"] will be created`,
+				`  + resource "openstack_networking_router_route_v2" "return_route" {`,
+				`      + destination_cidr = "10.152.251.0/24"`,
+				"      + id               = (known after apply)",
+				"    }",
+			},
+		},
+		{
+			name: "terraform update-in-place plan preserves 2-space # comment and ~ block",
+			input: strings.Join([]string{
+				"  # module.model_default.juju_model.service_model will be updated in-place",
+				`  ~ resource "juju_model" "service_model" {`,
+				"      ~ config        = {",
+				"        }",
+				"    }",
+			}, "\n"),
+			opts: unicodeOpts,
+			want: []string{
+				"  # module.model_default.juju_model.service_model will be updated in-place",
+				`  ~ resource "juju_model" "service_model" {`,
+				"      ~ config        = {",
+				"        }",
+				"    }",
+			},
+		},
+		{
+			name: "standalone indented dash is not a list",
+			input: strings.Join([]string{
+				"  - indented 2 spaces",
+				"    - indented code",
+				"\t- tabbed code",
+			}, "\n"),
+			opts: unicodeOpts,
+			want: []string{
+				"  - indented 2 spaces",
+				"    - indented code",
+				"\t- tabbed code",
+			},
+		},
+		{
+			name: "nested markdown list 0/2/4/6 spaces still formats bullets",
+			input: strings.Join([]string{
+				"- level 0",
+				"  - level 1",
+				"    - level 2",
+				"      - level 3",
+			}, "\n"),
+			opts: unicodeOpts,
+			want: []string{
+				"• level 0",
+				"  ◦ level 1",
+				"    ▪ level 2",
+				"      • level 3",
+			},
+		},
+		{
+			name: "nested markdown list with tabs and continuation line still formats bullets",
+			input: strings.Join([]string{
+				"- top",
+				"  continuation",
+				"\t- tabbed child",
+			}, "\n"),
+			opts: unicodeOpts,
+			want: []string{
+				"• top",
+				"  continuation",
+				"\t◦ tabbed child",
+			},
+		},
+		{
+			name: "nested markdown list mixing dash at 0 and plus at 2 still formats bullets",
+			input: strings.Join([]string{
+				"- parent",
+				"  + child",
+			}, "\n"),
+			opts: unicodeOpts,
+			want: []string{
+				"• parent",
+				"  ◦ child",
+			},
+		},
+		{
+			name: "quoted nested list still formats bullets",
+			input: strings.Join([]string{
+				"> - parent",
+				">   - child",
+				">     - grandchild",
+			}, "\n"),
+			opts: unicodeOpts,
+			want: []string{
+				"🮇 • parent",
+				"🮇   ◦ child",
+				"🮇     ▪ grandchild",
+			},
+		},
+		{
+			name: "markdown list followed by blank line and diff block",
+			input: strings.Join([]string{
+				"Summary:",
+				"- updated config",
+				"- restarted service",
+				"",
+				"  - old_setting",
+				"  + new_setting",
+			}, "\n"),
+			opts: ProcessMessageOpts{
+				DisableEmoji:     true,
+				Unicode:          true,
+				PreserveNewLines: "max-one",
+			},
+			want: []string{
+				"Summary:",
+				"• updated config",
+				"• restarted service",
+				"",
+				"  - old_setting",
+				"  + new_setting",
+			},
+		},
+		{
+			name: "nested list preserved across blank line",
+			input: strings.Join([]string{
+				"- parent",
+				"",
+				"  - child",
+			}, "\n"),
+			opts: ProcessMessageOpts{
+				DisableEmoji:     true,
+				Unicode:          true,
+				PreserveNewLines: "max-one",
+			},
+			want: []string{
+				"• parent",
+				"",
+				"  ◦ child",
+			},
+		},
+		{
+			name: "unified diff preserves deletions across space-prefixed blank line",
+			input: strings.Join([]string{
+				"@@ -1,4 +1,3 @@",
+				" before",
+				" ",
+				"- old",
+				" after",
+			}, "\n"),
+			opts: ProcessMessageOpts{
+				DisableEmoji:     true,
+				Unicode:          true,
+				PreserveNewLines: "max-one",
+			},
+			want: []string{
+				"@@ -1,4 +1,3 @@",
+				" before",
+				"",
+				"- old",
+				" after",
+			},
+		},
+		{
+			name: "deeply indented (16+ spaces) and tab-indented diff markers preserved",
+			input: strings.Join([]string{
+				"- changes",
+				"                - old",
+				"                + new",
+			}, "\n"),
+			opts: unicodeOpts,
+			want: []string{
+				"- changes",
+				"                - old",
+				"                + new",
+			},
+		},
+		{
+			name: "tab-indented diff markers under list item preserved",
+			input: strings.Join([]string{
+				"- changes",
+				"\t- old",
+				"\t+ new",
+			}, "\n"),
+			opts: unicodeOpts,
+			want: []string{
+				"- changes",
+				"\t- old",
+				"\t+ new",
+			},
+		},
+		{
+			name: "very deeply indented (64+ spaces) diff markers preserved",
+			input: strings.Join([]string{
+				"- changes",
+				strings.Repeat(" ", 64) + "- old",
+				strings.Repeat(" ", 64) + "+ new",
+			}, "\n"),
+			opts: unicodeOpts,
+			want: []string{
+				"- changes",
+				strings.Repeat(" ", 64) + "- old",
+				strings.Repeat(" ", 64) + "+ new",
+			},
+		},
+		{
+			name: "quoted blank line separates list items from lookahead",
+			input: strings.Join([]string{
+				"> - first",
+				">",
+				"> + second",
+			}, "\n"),
+			opts: unicodeOpts,
+			want: []string{
+				"🮇 • first",
+				"🮇 ",
+				"🮇 • second",
+			},
+		},
+		{
+			name: "pre-replaced quote prefix matches raw quote prefix for diff detection",
+			input: strings.Join([]string{
+				"🮇 - old",
+				"> + new",
+			}, "\n"),
+			opts: ProcessMessageOpts{
+				DisableEmoji:   true,
+				Unicode:        true,
+				BlockquoteChar: "🮇",
+			},
+			want: []string{
+				"🮇 - old",
+				"🮇+ new",
+			},
+		},
+		{
+			name: "unordered sublist nested under ordered list item",
+			input: strings.Join([]string{
+				"1. parent",
+				"   - child",
+				"     - grandchild",
+			}, "\n"),
+			opts: unicodeOpts,
+			want: []string{
+				"1. parent",
+				"   ◦ child",
+				"     ▪ grandchild",
+			},
+		},
+		{
+			name: "unordered sublist nested under ordered list item across blank line",
+			input: strings.Join([]string{
+				"1) parent",
+				"",
+				"  - child",
+			}, "\n"),
+			opts: ProcessMessageOpts{
+				DisableEmoji:     true,
+				Unicode:          true,
+				PreserveNewLines: "max-one",
+			},
+			want: []string{
+				"1) parent",
+				"",
+				"  ◦ child",
+			},
+		},
+		{
+			name: "unified diff preserves deletion resembling horizontal rule",
+			input: strings.Join([]string{
+				"@@ -1 +1 @@",
+				"- ---",
+				"+ replacement",
+			}, "\n"),
+			opts: unicodeOpts,
+			want: []string{
+				"@@ -1 +1 @@",
+				"- ---",
+				"+ replacement",
+			},
+		},
+		{
+			name: "unified diff preserves adjacent-dash deletion resembling horizontal rule",
+			input: strings.Join([]string{
+				"@@ -1 +1 @@",
+				"---",
+				"+ replacement",
+			}, "\n"),
+			opts: unicodeOpts,
+			want: []string{
+				"@@ -1 +1 @@",
+				"---",
+				"+ replacement",
+			},
+		},
+		{
+			name: "inline diff preserves deletion resembling horizontal rule",
+			input: strings.Join([]string{
+				"- ---",
+				"+ replacement",
+			}, "\n"),
+			opts: unicodeOpts,
+			want: []string{
+				"- ---",
+				"+ replacement",
+			},
+		},
+		{
+			name: "nested table inside list preserves parent list context",
+			input: strings.Join([]string{
+				"- parent",
+				"  | A | B |",
+				"  | --- | --- |",
+				"  - child",
+			}, "\n"),
+			opts: unicodeOpts,
+			want: []string{
+				"• parent",
+				"  ┌───┬───┐",
+				"  │ \x02A\x02 │ \x02B\x02 │",
+				"  └───┴───┘",
+				"  ◦ child",
+			},
+		},
+		{
+			name: "nested code fence inside list preserves parent list context",
+			input: strings.Join([]string{
+				"- parent",
+				"  ```",
+				"  code",
+				"  ```",
+				"  - child",
+			}, "\n"),
+			opts: ProcessMessageOpts{
+				DisableEmoji:    true,
+				Unicode:         true,
+				CodeBlockPrefix: "🮇 ",
+			},
+			want: []string{
+				"• parent",
+				"  🮇 code",
+				"  ◦ child",
+			},
+		},
+		{
+			name: "quote context key trims leading indentation for raw > quotes",
+			input: strings.Join([]string{
+				"> - old",
+				" > + new",
+			}, "\n"),
+			opts: ProcessMessageOpts{
+				DisableEmoji: true,
+				Unicode:      true,
+			},
+			want: []string{
+				"> - old",
+				" > + new",
+			},
+		},
+		{
+			name: "nested blockquote inside list restores outer list context",
+			input: strings.Join([]string{
+				"- parent",
+				"",
+				"  > details",
+				"",
+				"  - child",
+			}, "\n"),
+			opts: ProcessMessageOpts{
+				DisableEmoji:     true,
+				Unicode:          true,
+				BlockquoteChar:   "🮇 ",
+				PreserveNewLines: "max-one",
+			},
+			want: []string{
+				"• parent",
+				"",
+				"🮇 details",
+				"",
+				"  ◦ child",
+			},
+		},
+		{
+			name: "top-level blockquote exits outer list context",
+			input: strings.Join([]string{
+				"- parent",
+				"",
+				"> top-level quote",
+				"",
+				"  - not a child",
+			}, "\n"),
+			opts: ProcessMessageOpts{
+				DisableEmoji:     true,
+				Unicode:          true,
+				BlockquoteChar:   "🮇 ",
+				PreserveNewLines: "max-one",
+			},
+			want: []string{
+				"• parent",
+				"",
+				"🮇 top-level quote",
+				"",
+				"  - not a child",
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			got := collectProcessedLines(tc.input, tc.opts)
+			if !slices.Equal(got, tc.want) {
+				t.Errorf("ProcessMessageText() =\n%q\nwant:\n%q", got, tc.want)
 			}
 		})
 	}
