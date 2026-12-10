@@ -5,6 +5,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/alecthomas/chroma/v2/lexers"
 )
 
 func collectProcessedLines(text string, opts ProcessMessageOpts) []string {
@@ -1887,6 +1889,356 @@ func TestProcessMessageTextListsAndDiffs(t *testing.T) {
 			got := collectProcessedLines(tc.input, tc.opts)
 			if !slices.Equal(got, tc.want) {
 				t.Errorf("ProcessMessageText() =\n%q\nwant:\n%q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestNormalizeLexer(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		input string
+		want  string
+	}{
+		// Empty and whitespace
+		{input: "", want: ""},
+		{input: "   \t  ", want: ""},
+
+		// Metadata stripping
+		{input: `go title="main.go"`, want: "go"},
+		{input: `sh linenums hl_lines="1 2"`, want: "sh"},
+		{input: "go{1,3-5}", want: "go"},
+		{input: "yaml:config.yml", want: "yaml"},
+		{input: "rust,no_run", want: "rust"},
+		{input: "{.go}", want: ""},
+
+		// Prefix stripping and case preservation
+		{input: "language-bash", want: "bash"},
+		{input: "LANG-SQL", want: "SQL"},
+		{input: "  PostgreSQL  ", want: "PostgreSQL"},
+		{input: `language-go title="main.go"`, want: "go"},
+		{input: "language-Rakefile", want: "Rakefile"},
+
+		// Exact registered Chroma names with spaces or delimiters preserved
+		{input: "Common Lisp", want: "Common Lisp"},
+		{input: "  Common Lisp  ", want: "Common Lisp"},
+		{input: "1S:Enterprise", want: "1S:Enterprise"},
+
+		// Multiword/delimiter Chroma names composed with trailing metadata
+		{input: "Go Template{1,3}", want: "Go Template"},
+		{input: `Common Lisp title="example.lisp"`, want: "Common Lisp"},
+		{input: `Protocol Buffer Text Format title="msg.textproto"`, want: "Protocol Buffer Text Format"},
+		{input: "1S:Enterprise{1,3}", want: "1S:Enterprise"},
+		{input: "language-Go Template{1,3}", want: "Go Template"},
+
+		// Case-sensitive filenames preserved
+		{input: "Rakefile", want: "Rakefile"},
+		{input: "CMakeLists.txt", want: "CMakeLists.txt"},
+		{input: `CMakeLists.txt title="root"`, want: "CMakeLists.txt"},
+
+		// Punctuation preserved
+		{input: "c++", want: "c++"},
+		{input: "c#", want: "c#"},
+		{input: "vb.net", want: "vb.net"},
+		{input: "pl/pgsql", want: "pl/pgsql"},
+		{input: "yaml+jinja", want: "yaml+jinja"},
+		{input: ".bashrc", want: ".bashrc"},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.input, func(t *testing.T) {
+			t.Parallel()
+
+			if got := normalizeLexer(tc.input); got != tc.want {
+				t.Errorf("normalizeLexer(%q) = %q, want %q", tc.input, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestResolveChromaLexer(t *testing.T) {
+	t.Parallel()
+
+	for key, wantTarget := range lexerAliases {
+		t.Run("alias/"+key, func(t *testing.T) {
+			t.Parallel()
+
+			if lexers.Get(wantTarget) == nil {
+				t.Fatalf("expected Chroma lexer target %q for alias %q to exist", wantTarget, key)
+			}
+
+			got, ok := resolveChromaLexer(key)
+			if got != wantTarget || !ok {
+				t.Errorf("resolveChromaLexer(%q) = (%q, %v), want (%q, true)", key, got, ok, wantTarget)
+			}
+		})
+	}
+
+	tests := []struct {
+		name           string
+		input          string
+		want           string
+		wantOK         bool
+		wantChromaName string
+	}{
+		// Native Chroma lexers, multiword names, and filename/extension fallbacks
+		{name: "native/go", input: "go", want: "go", wantOK: true, wantChromaName: "Go"},
+		{name: "native/golang", input: "golang", want: "golang", wantOK: true, wantChromaName: "Go"},
+		{name: "native/dockerfile", input: "dockerfile", want: "dockerfile", wantOK: true, wantChromaName: "Docker"},
+		{name: "native/yml", input: "yml", want: "yml", wantOK: true, wantChromaName: "YAML"},
+		{name: "native/YML", input: "YML", want: "yml", wantOK: true, wantChromaName: "YAML"},
+		{name: "native/cmd", input: "cmd", want: "cmd", wantOK: true, wantChromaName: "Batchfile"},
+		{name: "native/CMD", input: "CMD", want: "cmd", wantOK: true, wantChromaName: "Batchfile"},
+		{name: "multiword/Common Lisp", input: "Common Lisp", want: "Common Lisp", wantOK: true, wantChromaName: "Common Lisp"},
+		{name: "delimiter/1S:Enterprise", input: "1S:Enterprise", want: "1S:Enterprise", wantOK: true, wantChromaName: "OnesEnterprise"},
+		{name: "filename/Rakefile", input: "Rakefile", want: "Rakefile", wantOK: true, wantChromaName: "Ruby"},
+		{name: "filename/CMakeLists.txt", input: "CMakeLists.txt", want: "CMakeLists.txt", wantOK: true, wantChromaName: "CMake"},
+
+		// Case-insensitive alias resolution
+		{name: "case/JSONC", input: "JSONC", want: "javascript", wantOK: true},
+		{name: "case/PgSQL", input: "PgSQL", want: "postgresql", wantOK: true},
+		{name: "case/DOS", input: "DOS", want: "bat", wantOK: true},
+
+		// Empty and unknown tags
+		{name: "empty", input: "", want: "", wantOK: false},
+		{name: "unknown/gcode", input: "gcode", want: "gcode", wantOK: false},
+		{name: "unknown/nohighlight", input: "nohighlight", want: "nohighlight", wantOK: false},
+		{name: "unknown/none", input: "none", want: "none", wantOK: false},
+		{name: "unknown/notalanguage", input: "notalanguage", want: "notalanguage", wantOK: false},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			got, ok := resolveChromaLexer(tc.input)
+			if got != tc.want || ok != tc.wantOK {
+				t.Errorf("resolveChromaLexer(%q) = (%q, %v), want (%q, %v)", tc.input, got, ok, tc.want, tc.wantOK)
+			}
+
+			if tc.wantChromaName != "" {
+				l := lexers.Get(got)
+				if l == nil || l.Config().Name != tc.wantChromaName {
+					t.Errorf("lexers.Get(%q) = %v, want Chroma lexer %q", got, l, tc.wantChromaName)
+				}
+			}
+		})
+	}
+}
+
+func TestIsASCIIGridTableLexer(t *testing.T) {
+	t.Parallel()
+
+	wantTrue := []string{
+		// Plaintext
+		"", "text", "txt", "plain", "plaintext", "no-highlight",
+		// Terminal / shell sessions
+		"console", "bash-session", "shell-session", "sh-session", "shellsession", "terminal",
+		// Unix shells
+		"shell", "sh", "bash", "zsh", "ksh", "fish",
+		// Windows batch / PowerShell
+		"dos", "bat", "batch", "cmd", "powershell", "posh", "pwsh", "ps1",
+		// SQL dialects
+		"sql", "mysql", "mariadb", "pgsql", "postgres", "postgresql", "plpgsql", "tsql", "t-sql", "sqlite", "sqlite3",
+		// Metadata, prefixes, and mixed case
+		"language-bash", `sql title="out"`, "PostgreSQL", "DOS", "LANG-SQL", "bash{1,2}", "sh:script.sh",
+		// Unknown tags fall through as table-eligible
+		"gcode", "nohighlight", "none",
+	}
+
+	for _, lexer := range wantTrue {
+		t.Run("true/"+lexer, func(t *testing.T) {
+			t.Parallel()
+
+			if !isASCIIGridTableLexer(lexer) {
+				t.Errorf("isASCIIGridTableLexer(%q) = false, want true", lexer)
+			}
+		})
+	}
+
+	wantFalse := []string{
+		"yaml", "yml", "YML", "json", "diff", "patch", "go", "python",
+		// Multiword Chroma names and case-sensitive filenames
+		"Common Lisp", `Common Lisp title="example.lisp"`, "Go Template{1,3}",
+		`Protocol Buffer Text Format title="msg.textproto"`, "1S:Enterprise", "1S:Enterprise{1,3}",
+		"Rakefile", "CMakeLists.txt", `CMakeLists.txt title="root"`,
+		// Non-table aliased tags
+		"less", "jsonc", "json5", "env", "dotenv", "conf",
+		"objective_c", "delphi", "pascal", "mustache",
+		"coffescript", "dlang", "gnumake", "vbscript", "visualbasic",
+	}
+
+	for _, lexer := range wantFalse {
+		t.Run("false/"+lexer, func(t *testing.T) {
+			t.Parallel()
+
+			if isASCIIGridTableLexer(lexer) {
+				t.Errorf("isASCIIGridTableLexer(%q) = true, want false", lexer)
+			}
+		})
+	}
+}
+
+func TestCodeBlockFenceMetadataPreservesHeaderAndHighlights(t *testing.T) {
+	t.Parallel()
+
+	opts := ProcessMessageOpts{
+		DisableEmoji:       true,
+		Unicode:            true,
+		CodeBlockPrefix:    "🮇 ",
+		SyntaxHighlighting: "terminal256:pygments",
+	}
+
+	input := "```go title=\"main.go\"\nfunc main() {}\n```"
+	got := collectProcessedLines(input, opts)
+
+	if len(got) != 2 {
+		t.Fatalf("got %d lines: %q, want 2", len(got), got)
+	}
+
+	if wantHeader := "🮇 \x16go title=\"main.go\"\x16"; got[0] != wantHeader {
+		t.Errorf("header = %q, want %q", got[0], wantHeader)
+	}
+
+	if !strings.Contains(got[1], "\x1b[") {
+		t.Errorf("expected ANSI syntax highlighting in %q", got[1])
+	}
+}
+
+func TestCodeBlockNonTableAliasedTagsHighlightWithoutTableConversion(t *testing.T) {
+	t.Parallel()
+
+	opts := ProcessMessageOpts{
+		DisableEmoji:       true,
+		Unicode:            true,
+		CodeBlockPrefix:    "🮇 ",
+		SyntaxHighlighting: "terminal256:pygments",
+	}
+
+	cases := []struct {
+		tag  string
+		code string
+	}{
+		{tag: "jsonc", code: "// comment\n+---+---+\n| a | b |\n+---+---+"},
+		{tag: "less", code: "@color: #fff;\n+---+---+\n| a | b |\n+---+---+"},
+		{tag: "env", code: "FOO=\"bar\"\n+---+---+\n| a | b |\n+---+---+"},
+		{tag: "Common Lisp", code: "(defun hello () \"hi\")\n+---+---+\n| a | b |\n+---+---+"},
+		{tag: `Common Lisp title="example.lisp"`, code: "(defun hello () \"hi\")\n+---+---+\n| a | b |\n+---+---+"},
+		{tag: "Go Template{1,3}", code: "{{ .Name }}\n+---+---+\n| a | b |\n+---+---+"},
+		{tag: "Rakefile", code: "task :default do\n+---+---+\n| a | b |\n+---+---+"},
+		{tag: "CMakeLists.txt", code: "cmake_minimum_required(VERSION 3.20)\n+---+---+\n| a | b |\n+---+---+"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.tag, func(t *testing.T) {
+			t.Parallel()
+
+			input := "```" + tc.tag + "\n" + tc.code + "\n```"
+			got := collectProcessedLines(input, opts)
+			joined := strings.Join(got, "\n")
+
+			if got[0] != "🮇 \x16"+tc.tag+"\x16" {
+				t.Errorf("header = %q, want %q", got[0], "🮇 \x16"+tc.tag+"\x16")
+			}
+
+			if !strings.Contains(got[1], "\x1b[") {
+				t.Errorf("expected ANSI syntax highlighting for %q in %q", tc.tag, got[1])
+			}
+
+			if strings.Contains(joined, "┌") {
+				t.Errorf("expected %q code block not to convert ASCII grid table, got:\n%q", tc.tag, got)
+			}
+		})
+	}
+}
+
+func TestCodeBlockTableEligibleAliasedTagsAndMetadata(t *testing.T) {
+	t.Parallel()
+
+	opts := ProcessMessageOpts{
+		DisableEmoji:       true,
+		Unicode:            true,
+		CodeBlockPrefix:    "🮇 ",
+		SyntaxHighlighting: "terminal256:pygments",
+	}
+
+	wantTable := []string{
+		"🮇 ┌────┬───────┐",
+		"🮇 │ \x02id\x02 │ \x02name\x02  │",
+		"🮇 ├────┼───────┤",
+		"🮇 │ 1  │ alice │",
+		"🮇 └────┴───────┘",
+	}
+
+	cases := []struct {
+		tag     string
+		preLine string
+	}{
+		{tag: "pgsql", preLine: "SELECT 1;"},
+		{tag: "sqlite", preLine: "SELECT 1;"},
+		{tag: "dos", preLine: "echo hello"},
+		{tag: "shellsession", preLine: "$ echo hello"},
+		{tag: `sql title="users"`, preLine: "SELECT * FROM users;"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.tag, func(t *testing.T) {
+			t.Parallel()
+
+			input := "```" + tc.tag + "\n" +
+				tc.preLine + "\n" +
+				"+----+-------+\n" +
+				"| id | name  |\n" +
+				"+----+-------+\n" +
+				"| 1  | alice |\n" +
+				"+----+-------+\n" +
+				"```"
+
+			got := collectProcessedLines(input, opts)
+			if len(got) != 7 {
+				t.Fatalf("got %d lines: %q, want 7", len(got), got)
+			}
+
+			if got[0] != "🮇 \x16"+tc.tag+"\x16" {
+				t.Errorf("header = %q, want %q", got[0], "🮇 \x16"+tc.tag+"\x16")
+			}
+
+			if !strings.Contains(got[1], "\x1b[") {
+				t.Errorf("expected ANSI syntax highlighting on surrounding line for %q, got %q", tc.tag, got[1])
+			}
+
+			if !slices.Equal(got[2:], wantTable) {
+				t.Errorf("table lines =\n%q\nwant:\n%q", got[2:], wantTable)
+			}
+		})
+	}
+}
+
+func TestCodeBlockYAMLAndJSONDoNotConvertASCIITables(t *testing.T) {
+	t.Parallel()
+
+	opts := ProcessMessageOpts{
+		DisableEmoji:    true,
+		Unicode:         true,
+		CodeBlockPrefix: "🮇 ",
+	}
+
+	for _, tag := range []string{"yaml", "json"} {
+		t.Run(tag, func(t *testing.T) {
+			t.Parallel()
+
+			input := "```" + tag + "\n+---+---+\n| a | b |\n+---+---+\n```"
+			want := []string{
+				"🮇 \x16" + tag + "\x16",
+				"🮇 +---+---+",
+				"🮇 | a | b |",
+				"🮇 +---+---+",
+			}
+
+			got := collectProcessedLines(input, opts)
+			if !slices.Equal(got, want) {
+				t.Errorf("got:\n%q\nwant:\n%q", got, want)
 			}
 		})
 	}

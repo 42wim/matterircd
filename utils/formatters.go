@@ -527,17 +527,20 @@ func FormatFullCodeBlock(text, lexer, indent string, opts ProcessMessageOpts, yi
 		yield(prefix + "\x16" + lexer + "\x16")
 	}
 
-	if opts.Unicode && !opts.DisableMarkdown && (strings.Contains(text, "+-") || strings.Contains(text, "+=")) && isASCIIGridTableLexer(lexer) {
+	normLexer := normalizeLexer(lexer)
+
+	if opts.Unicode && !opts.DisableMarkdown && (strings.Contains(text, "+-") || strings.Contains(text, "+=")) && isASCIIGridTableLexer(normLexer) {
 		if emitASCIIGridTables(text, prefix, func(seg string) {
-			highlightAndEmitCodeBlock(seg, lexer, prefix, opts, yield)
+			highlightAndEmitCodeBlock(seg, normLexer, prefix, opts, yield)
 		}, yield) {
 			return
 		}
 	}
 
-	highlightAndEmitCodeBlock(text, lexer, prefix, opts, yield)
+	highlightAndEmitCodeBlock(text, normLexer, prefix, opts, yield)
 }
 
+//nolint:funlen
 func highlightAndEmitCodeBlock(text, lexer, prefix string, opts ProcessMessageOpts, yield func(string)) {
 	if opts.SyntaxHighlighting == "" || lexer == "" {
 		emitLines(text, prefix, yield)
@@ -567,6 +570,8 @@ func highlightAndEmitCodeBlock(text, lexer, prefix string, opts ProcessMessageOp
 			chromaBufPool.Put(buf)
 		}
 	}()
+
+	lexer, _ = resolveChromaLexer(lexer)
 
 	err := quick.Highlight(buf, text, lexer, formatter, style)
 	if err == nil { //nolint:nestif
@@ -3373,12 +3378,136 @@ func formatTable(header []string, aligns []tableAlign, body [][]string, prefix s
 	yield(buildTableBorder(prefix, colWidths, box.botLeft, box.horiz, box.botMid, box.botRight))
 }
 
+// lexerAliases maps code fence language tags used by Mattermost, Microsoft Teams,
+// highlight.js (Matrix / Rocket.Chat), and common Markdown conventions to their
+// corresponding Chroma v2 lexer names. Tags with no close Chroma lexer (e.g.
+// gcode, nohighlight, none) are intentionally omitted so they fall through as unknown.
+//
+//nolint:goconst
+var lexerAliases = map[string]string{
+	// Mattermost tags missing from Chroma v2
+	"coffescript": "coffeescript",
+	"delphi":      "objectpascal",
+	"dlang":       "d",
+	"gnumake":     "make",
+	"less":        "scss",
+	"mustache":    "handlebars",
+	"objective_c": "objective-c",
+	"pascal":      "objectpascal",
+	"pgsql":       "postgresql",
+	"vbscript":    "vbnet",
+	"visualbasic": "vbnet",
+
+	// Teams, highlight.js (Matrix / Rocket.Chat), and common Markdown fence tags
+	"conf":         "ini",
+	"dos":          "bat",
+	"dotenv":       "bash",
+	"env":          "bash",
+	"json5":        "javascript",
+	"jsonc":        "javascript",
+	"sh-session":   "bash-session",
+	"shellsession": "bash-session",
+	"sqlite":       "sql",
+	"sqlite3":      "sql",
+	"terminal":     "bash-session",
+}
+
+// getDelimiterChromaLexers caches lowercased registered Chroma lexer names and
+// aliases that contain metadata delimiters (e.g. "common lisp", "go template",
+// "1s:enterprise") so normalizeLexer can preserve exact registered names in
+// O(1) without triggering Chroma's filename glob scan on fence metadata.
+var getDelimiterChromaLexers = sync.OnceValue(func() map[string]struct{} {
+	m := make(map[string]struct{})
+
+	for _, name := range lexers.Names(true) {
+		if strings.ContainsAny(name, " \t\r\n{:,") {
+			m[strings.ToLower(name)] = struct{}{}
+		}
+	}
+
+	return m
+})
+
+func normalizeLexer(info string) string {
+	const metaDelims = " \t\r\n{:,"
+
+	info = strings.TrimSpace(info)
+	if info == "" {
+		return ""
+	}
+
+	if len(info) >= len("language-") && strings.EqualFold(info[:len("language-")], "language-") {
+		info = info[len("language-"):]
+	} else if len(info) >= len("lang-") && strings.EqualFold(info[:len("lang-")], "lang-") {
+		info = info[len("lang-"):]
+	}
+
+	idx := strings.IndexAny(info, metaDelims)
+	if idx < 0 {
+		return info
+	}
+
+	delimiterLexers := getDelimiterChromaLexers()
+	if _, ok := delimiterLexers[strings.ToLower(info)]; ok {
+		return info
+	}
+
+	// Preserve the longest registered multiword/delimiter Chroma name
+	// followed by a metadata delimiter (e.g. "Go Template{1,3}",
+	// `Common Lisp title="example.lisp"`).
+	for i := len(info) - 1; i > idx; i-- {
+		if strings.IndexByte(metaDelims, info[i]) < 0 {
+			continue
+		}
+
+		if _, ok := delimiterLexers[strings.ToLower(info[:i])]; ok {
+			return info[:i]
+		}
+	}
+
+	return info[:idx]
+}
+
+func resolveChromaLexer(lexer string) (string, bool) {
+	if lexer == "" {
+		return "", false
+	}
+
+	lower := strings.ToLower(lexer)
+
+	// Check explicit aliases before lexers.Get so tags like "jsonc", "json5",
+	// "env", and "sh-session" resolve deterministically (and in O(1)) instead of
+	// falling into Chroma's case-sensitive filename glob scan.
+	if alias, ok := lexerAliases[lower]; ok {
+		return alias, lexers.Get(alias) != nil
+	}
+
+	if lexers.Get(lexer) != nil {
+		return lexer, true
+	}
+
+	// Retry lowercased for case-sensitive extension fallbacks like "YML" or "CMD".
+	if lower != lexer && lexers.Get(lower) != nil {
+		return lower, true
+	}
+
+	return lexer, false
+}
+
 func isASCIIGridTableLexer(lexer string) bool {
+	lexer = normalizeLexer(lexer)
+
 	switch strings.ToLower(lexer) {
-	case "", "text", "txt", "plain", "console", "shell", "sh", "bash", "zsh":
+	case "", "text", "txt", "plain", "plaintext", "no-highlight",
+		"console", "bash-session", "shell-session", "sh-session", "shellsession", "terminal",
+		"shell", "sh", "bash", "zsh", "ksh", "fish",
+		"dos", "bat", "batch", "cmd", "powershell", "posh", "pwsh", "ps1",
+		"sql", "mysql", "mariadb", "pgsql", "postgres", "postgresql", "plpgsql", "tsql", "t-sql", "sqlite", "sqlite3":
 		return true
 	default:
-		return lexers.Get(lexer) == nil
+		_, ok := resolveChromaLexer(lexer)
+
+		return !ok
 	}
 }
 
