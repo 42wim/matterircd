@@ -527,17 +527,20 @@ func FormatFullCodeBlock(text, lexer, indent string, opts ProcessMessageOpts, yi
 		yield(prefix + "\x16" + lexer + "\x16")
 	}
 
-	if opts.Unicode && !opts.DisableMarkdown && (strings.Contains(text, "+-") || strings.Contains(text, "+=")) && isASCIIGridTableLexer(lexer) {
+	normLexer := normalizeLexer(lexer)
+
+	if opts.Unicode && !opts.DisableMarkdown && (strings.Contains(text, "+-") || strings.Contains(text, "+=")) && isASCIIGridTableLexer(normLexer) {
 		if emitASCIIGridTables(text, prefix, func(seg string) {
-			highlightAndEmitCodeBlock(seg, lexer, prefix, opts, yield)
+			highlightAndEmitCodeBlock(seg, normLexer, prefix, opts, yield)
 		}, yield) {
 			return
 		}
 	}
 
-	highlightAndEmitCodeBlock(text, lexer, prefix, opts, yield)
+	highlightAndEmitCodeBlock(text, normLexer, prefix, opts, yield)
 }
 
+//nolint:funlen
 func highlightAndEmitCodeBlock(text, lexer, prefix string, opts ProcessMessageOpts, yield func(string)) {
 	if opts.SyntaxHighlighting == "" || lexer == "" {
 		emitLines(text, prefix, yield)
@@ -567,6 +570,8 @@ func highlightAndEmitCodeBlock(text, lexer, prefix string, opts ProcessMessageOp
 			chromaBufPool.Put(buf)
 		}
 	}()
+
+	lexer, _ = resolveChromaLexer(lexer)
 
 	err := quick.Highlight(buf, text, lexer, formatter, style)
 	if err == nil { //nolint:nestif
@@ -3373,12 +3378,94 @@ func formatTable(header []string, aligns []tableAlign, body [][]string, prefix s
 	yield(buildTableBorder(prefix, colWidths, box.botLeft, box.horiz, box.botMid, box.botRight))
 }
 
+// lexerAliases maps code fence language tags used by Mattermost, Microsoft Teams,
+// highlight.js (Matrix / Rocket.Chat), and common Markdown conventions to their
+// corresponding Chroma v2 lexer names. Tags with no close Chroma lexer (e.g.
+// gcode, nohighlight, none) are intentionally omitted so they fall through as unknown.
+//
+//nolint:goconst
+var lexerAliases = map[string]string{
+	// Mattermost tags missing from Chroma v2
+	"coffescript": "coffeescript",
+	"delphi":      "objectpascal",
+	"dlang":       "d",
+	"gnumake":     "make",
+	"less":        "scss",
+	"mustache":    "handlebars",
+	"objective_c": "objective-c",
+	"pascal":      "objectpascal",
+	"pgsql":       "postgresql",
+	"vbscript":    "vbnet",
+	"visualbasic": "vbnet",
+
+	// Teams, highlight.js (Matrix / Rocket.Chat), and common Markdown fence tags
+	"conf":         "ini",
+	"dos":          "bat",
+	"dotenv":       "bash",
+	"env":          "bash",
+	"json5":        "javascript",
+	"jsonc":        "javascript",
+	"sh-session":   "bash-session",
+	"shellsession": "bash-session",
+	"sqlite":       "sql",
+	"sqlite3":      "sql",
+	"terminal":     "bash-session",
+}
+
+func normalizeLexer(info string) string {
+	info = strings.TrimSpace(info)
+	if info == "" {
+		return ""
+	}
+
+	if idx := strings.IndexAny(info, " \t\r\n{:,"); idx >= 0 {
+		info = info[:idx]
+	}
+
+	info = strings.ToLower(info)
+
+	if rest, ok := strings.CutPrefix(info, "language-"); ok {
+		info = rest
+	} else if rest, ok := strings.CutPrefix(info, "lang-"); ok {
+		info = rest
+	}
+
+	return info
+}
+
+func resolveChromaLexer(lexer string) (string, bool) {
+	if lexer == "" {
+		return "", false
+	}
+
+	// Check explicit aliases before lexers.Get so tags like "jsonc", "json5",
+	// "env", and "sh-session" resolve deterministically (and in O(1)) instead of
+	// falling into Chroma's case-sensitive filename glob scan.
+	if alias, ok := lexerAliases[strings.ToLower(lexer)]; ok {
+		return alias, lexers.Get(alias) != nil
+	}
+
+	if lexers.Get(lexer) != nil {
+		return lexer, true
+	}
+
+	return lexer, false
+}
+
 func isASCIIGridTableLexer(lexer string) bool {
-	switch strings.ToLower(lexer) {
-	case "", "text", "txt", "plain", "console", "shell", "sh", "bash", "zsh":
+	lexer = normalizeLexer(lexer)
+
+	switch lexer {
+	case "", "text", "txt", "plain", "plaintext", "no-highlight",
+		"console", "bash-session", "shell-session", "sh-session", "shellsession", "terminal",
+		"shell", "sh", "bash", "zsh", "ksh", "fish",
+		"dos", "bat", "batch", "cmd", "powershell", "posh", "pwsh", "ps1",
+		"sql", "mysql", "mariadb", "pgsql", "postgres", "postgresql", "plpgsql", "tsql", "t-sql", "sqlite", "sqlite3":
 		return true
 	default:
-		return lexers.Get(lexer) == nil
+		_, ok := resolveChromaLexer(lexer)
+
+		return !ok
 	}
 }
 
