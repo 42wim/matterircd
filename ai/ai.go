@@ -111,6 +111,7 @@ func parseChatUsage(u *chatUsage) Usage {
 }
 
 const (
+	AIAIMLAPIProvider    = "aimlapi"
 	AIAnthropicProvider  = "anthropic"
 	AIClaudeProvider     = "claude"
 	AICopilotProvider    = "copilot"
@@ -140,6 +141,7 @@ const (
 	thinkingMed    = "med"
 	thinkingHigh   = "high"
 
+	DefaultAIMLAPIModel    = "google/gemini-4-hydrogen"
 	DefaultClaudeModel     = "claude-sonnet-5"
 	DefaultCopilotModel    = "gpt-6-luna"
 	DefaultDeepSeekModel   = "deepseek-chat"
@@ -151,6 +153,7 @@ const (
 	DefaultOpenRouterModel = "google/gemini-4-hydrogen"
 	DefaultXAIModel        = "grok-2"
 
+	DefaultAIMLAPIBaseURL    = "https://api.aimlapi.com/v1"
 	DefaultClaudeBaseURL     = "https://api.anthropic.com/v1"
 	DefaultDeepSeekBaseURL   = "https://api.deepseek.com"
 	DefaultGeminiBaseURL     = "https://generativelanguage.googleapis.com/v1beta"
@@ -186,6 +189,8 @@ func GetModel(provider, fallbackModel string, models map[string]string) string {
 	}
 
 	switch p {
+	case AIAIMLAPIProvider:
+		return DefaultAIMLAPIModel
 	case AIClaudeProvider, AIAnthropicProvider:
 		return DefaultClaudeModel
 	case AICopilotProvider, AIGitHubProvider:

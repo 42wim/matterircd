@@ -28,6 +28,7 @@ type AIConfig struct {
 	Enabled            bool
 	Provider           string            // "gemini" (default), "copilot", or "openai"
 	Token              string            // Default token for configured Provider
+	AIMLAPIToken       string            // API key for AI/ML API
 	ClaudeToken        string            // API key for Anthropic Claude
 	CopilotToken       string            // GitHub token for Copilot
 	DeepSeekToken      string            // API key for DeepSeek
@@ -519,6 +520,7 @@ func (c *Config) getFirstInt(keys ...string) int {
 //nolint:funlen
 func (c *Config) buildRuntimeCfg() *RuntimeConfig {
 	aiURL := c.getFirstString("ai.URL", "ai.BaseURL", "ai.base_url")
+	aimlapiToken := c.getFirstString("ai.AIMLAPIToken", "ai.aimlapi_token")
 	claudeToken := c.getFirstString("ai.ClaudeToken", "ai.claude_token", "ai.AnthropicToken", "ai.anthropic_token")
 	copilotToken := c.getFirstString("ai.CopilotToken", "ai.copilot_token")
 	deepseekToken := c.getFirstString("ai.DeepSeekToken", "ai.deepseek_token")
@@ -534,6 +536,7 @@ func (c *Config) buildRuntimeCfg() *RuntimeConfig {
 		Enabled:            c.v.GetBool("ai.Enabled"),
 		Provider:           c.v.GetString("ai.Provider"),
 		Token:              c.v.GetString("ai.Token"),
+		AIMLAPIToken:       aimlapiToken,
 		ClaudeToken:        claudeToken,
 		CopilotToken:       copilotToken,
 		DeepSeekToken:      deepseekToken,

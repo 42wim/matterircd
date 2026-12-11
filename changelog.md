@@ -18,6 +18,7 @@
 - general: Add `IncludeConfig` support, `~/` path expansion, and CamelCase `[ai]` config keys (#1181)
 - general: Enable Matrix E2EE across all release targets in goreleaser and drop the `matterircd-e2ee` split (#979, #1109)
 - general: Make AI features optional via the `noai` build tag (#1121)
+- general: Add AI/ML API as a provider for EXPERIMENTAL AI summarizing of posts/threads/channels
 
 ## Enhancement
 

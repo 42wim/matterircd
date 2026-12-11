@@ -92,10 +92,10 @@ gops = false
 ###################################
 
 # *** EXPERIMENTAL ***
-# Supported providers: "gemini" (alias "google"), "claude" (alias "anthropic"),
-# "copilot" (alias "github"), "deepseek", "hetzner", "muse" (alias "meta"),
-# "openai", "openrouter", "xai" (alias "grok"), and local OpenAI-compatible
-# servers ("ollama", "local", "vllm").
+# Supported providers: "gemini" (alias "google"), "aimlapi", "claude" (alias
+# "anthropic"), "copilot" (alias "github"), "deepseek", "hetzner", "muse"
+# (alias "meta"), "openai", "openrouter", "xai" (alias "grok"), and local
+# OpenAI-compatible servers ("ollama", "local", "vllm").
 
 # *** WARNING: Extra care should be taken on AI assistance service and model selection. ***
 # *** WARNING: Information fed through may be used to train these models depending on provider terms. ***
@@ -118,6 +118,7 @@ gops = false
 # Default token for the configured provider:
 #Token = "ghu_..." # GitHub token for Copilot, or API key for the configured provider
 # Or specify provider-scoped tokens to safely switch between providers on IRC without leaking keys:
+#AIMLAPIToken = "..."
 #ClaudeToken = "sk-..."     # alias: AnthropicToken
 #CopilotToken = "ghu_..."
 #DeepSeekToken = "sk-..."
@@ -138,6 +139,7 @@ gops = false
 
 # Or configure provider-specific endpoints to prevent endpoint bleed (shown with built-in defaults):
 #[ai.URLs]
+#aimlapi = "https://api.aimlapi.com/v1"
 #claude = "https://api.anthropic.com/v1"
 #deepseek = "https://api.deepseek.com"
 #gemini = "https://generativelanguage.googleapis.com/v1beta"
@@ -153,6 +155,7 @@ gops = false
 
 # Provider-specific models (shown with built-in defaults):
 #[ai.Models]
+#aimlapi = "google/gemini-4-hydrogen" # see https://api.aimlapi.com/v1/models
 #claude = "claude-sonnet-5"
 #copilot = "gpt-6-luna"      # or "gpt-6.1-sol"
 #deepseek = "deepseek-chat"

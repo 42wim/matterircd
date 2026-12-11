@@ -30,6 +30,12 @@ func (c *AIConfig) GetBaseURL(provider string) string {
 	cfgP := strings.ToLower(strings.TrimSpace(c.Provider))
 
 	switch p {
+	case ai.AIAIMLAPIProvider:
+		if cfgP == ai.AIAIMLAPIProvider && c.URL != "" {
+			return strings.TrimRight(c.URL, "/")
+		}
+
+		return ai.DefaultAIMLAPIBaseURL
 	case ai.AIClaudeProvider, ai.AIAnthropicProvider:
 		if (cfgP == ai.AIClaudeProvider || cfgP == ai.AIAnthropicProvider) && c.URL != "" {
 			return strings.TrimRight(c.URL, "/")
@@ -97,6 +103,14 @@ func (c *AIConfig) GetToken(provider string) string {
 	p := strings.ToLower(strings.TrimSpace(provider))
 
 	switch p {
+	case ai.AIAIMLAPIProvider:
+		if c.AIMLAPIToken != "" {
+			return c.AIMLAPIToken
+		}
+
+		if strings.EqualFold(c.Provider, ai.AIAIMLAPIProvider) {
+			return c.Token
+		}
 	case ai.AIClaudeProvider, ai.AIAnthropicProvider:
 		if c.ClaudeToken != "" {
 			return c.ClaudeToken

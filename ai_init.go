@@ -19,7 +19,8 @@ func setAILogger(l *logrus.Entry) {
 }
 
 func requiresOpenAIToken(baseURL string) bool {
-	return strings.Contains(baseURL, "api.deepseek.com") ||
+	return strings.Contains(baseURL, "api.aimlapi.com") ||
+		strings.Contains(baseURL, "api.deepseek.com") ||
 		strings.Contains(baseURL, "api.meta.ai") ||
 		strings.Contains(baseURL, "api.openai.com") ||
 		strings.Contains(baseURL, "api.x.ai") ||
@@ -92,7 +93,7 @@ func initAI(l *logrus.Entry, aiCfg config.AIConfig) {
 		}
 
 		l.Infof("AI summarization enabled (default provider: %s, model: %s, url: %s)", provider, model, client.BaseURL())
-	case ai.AIOpenAIProvider, ai.AIDeepSeekProvider, ai.AIXAIProvider, ai.AIGrokProvider, ai.AIMuseProvider, ai.AIMetaProvider, ai.AIHetznerProvider, ai.AIOllamaProvider, ai.AILocalProvider, ai.AIvLLMProvider:
+	case ai.AIOpenAIProvider, ai.AIAIMLAPIProvider, ai.AIDeepSeekProvider, ai.AIXAIProvider, ai.AIGrokProvider, ai.AIMuseProvider, ai.AIMetaProvider, ai.AIHetznerProvider, ai.AIOllamaProvider, ai.AILocalProvider, ai.AIvLLMProvider:
 		baseURL := aiCfg.GetBaseURL(provider)
 		if baseURL == "" {
 			l.Warnf("AI summarization enabled for %s, but url is missing", provider)
