@@ -115,6 +115,7 @@ type GlobalConfig struct {
 	AwayCooldown       time.Duration
 	SyncAwayStatus     bool
 	ShortenThreadID    int
+	HideThreadIDPrefix bool
 	ThreadContextColor string
 }
 
@@ -138,6 +139,7 @@ type BridgeConfig struct {
 	ThreadContext      string
 	ThreadContextColor string
 	ShortenThreadID    int
+	HideThreadIDPrefix bool
 	ReplyPrefix        string
 	ShowContextMulti   bool
 
@@ -357,6 +359,11 @@ func (c *Config) buildBridgeConfig(section string) BridgeConfig {
 		threadContextColor = c.v.GetString(section + ".ThreadContextColor")
 	}
 
+	hideThreadIDPrefix := c.v.GetBool("HideThreadIDPrefix")
+	if c.v.IsSet(section + ".HideThreadIDPrefix") {
+		hideThreadIDPrefix = c.v.GetBool(section + ".HideThreadIDPrefix")
+	}
+
 	return BridgeConfig{
 		Disable:  c.v.GetBool(section + ".Disable"),
 		Restrict: append([]string(nil), c.v.GetStringSlice(section+".Restrict")...),
@@ -377,6 +384,7 @@ func (c *Config) buildBridgeConfig(section string) BridgeConfig {
 		ThreadContext:      c.v.GetString(section + ".ThreadContext"),
 		ThreadContextColor: threadContextColor,
 		ShortenThreadID:    shortenThreadID,
+		HideThreadIDPrefix: hideThreadIDPrefix,
 		ReplyPrefix:        c.v.GetString(section + ".ReplyPrefix"),
 
 		QuoteThreaded: c.v.GetBool(section + ".QuoteThreaded"),
@@ -629,6 +637,7 @@ func (c *Config) buildRuntimeCfg() *RuntimeConfig {
 			AwayCooldown:       c.v.GetDuration("AwayCooldown"),
 			SyncAwayStatus:     c.v.GetBool("SyncAwayStatus"),
 			ShortenThreadID:    c.v.GetInt("ShortenThreadID"),
+			HideThreadIDPrefix: c.v.GetBool("HideThreadIDPrefix"),
 			ThreadContextColor: c.v.GetString("ThreadContextColor"),
 		},
 

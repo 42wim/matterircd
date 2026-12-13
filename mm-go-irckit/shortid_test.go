@@ -257,3 +257,44 @@ func TestShortIDDeliveredTrackingAndBoltDBPersistence(t *testing.T) {
 		t.Fatalf("prune test failed: %v", err)
 	}
 }
+
+func TestPrefixContextHideThreadIDPrefix(t *testing.T) {
+	parentID := "t3rotutjppy9jrehxaeaohkj7c"
+	childID := "gegpd9ijq7nb3xs4tugaubptgh"
+
+	brHidden := &replayTestBridge{protocol: serviceMattermost}
+	uHidden, _ := newTestUserBridge(t, `
+ShortenThreadID = 5
+HideThreadIDPrefix = true
+
+[mattermost]
+ThreadContext = "mattermost+post"
+Unicode = true
+`, brHidden)
+
+	if got := uHidden.prefixContextFor(brHidden, "ch1", parentID, "", "posted"); got != "[t3rot]" {
+		t.Fatalf("expected [t3rot], got %q", got)
+	}
+
+	if got := uHidden.prefixContextFor(brHidden, "ch1", childID, parentID, "posted"); got != "[->t3rot,gegpd]" {
+		t.Fatalf("expected [->t3rot,gegpd], got %q", got)
+	}
+
+	brShown := &replayTestBridge{protocol: serviceMattermost}
+	uShown, _ := newTestUserBridge(t, `
+ShortenThreadID = 5
+HideThreadIDPrefix = true
+
+[mattermost]
+ThreadContext = "mattermost+post"
+HideThreadIDPrefix = false
+`, brShown)
+
+	if got := uShown.prefixContextFor(brShown, "ch1", parentID, "", "posted"); got != "[@@t3rot]" {
+		t.Fatalf("expected [@@t3rot], got %q", got)
+	}
+
+	if got := uShown.prefixContextFor(brShown, "ch1", childID, parentID, "posted"); got != "[->@@t3rot,@@gegpd]" {
+		t.Fatalf("expected [->@@t3rot,@@gegpd], got %q", got)
+	}
+}

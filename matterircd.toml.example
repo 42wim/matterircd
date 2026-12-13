@@ -87,6 +87,10 @@ gops = false
 # Valid options: "off", "dark", "light", "auto", or "on" (alias for "auto").
 # Can be overridden per bridge section. (default "off")
 #ThreadContextColor = "off"
+# Hide the "@@" prefix inside displayed thread context tags (e.g. [↪t3rotu…] instead of [↪@@t3rotu…]).
+# Can be overridden per bridge section. Note: keep false if using matterircd_complete.pl (which
+# relies on "@@" to detect thread tags and has its own hide-prefix setting). (default false)
+#HideThreadIDPrefix = false
 
 # Optional path (or array of paths) to additional TOML file(s) to merge into the config.
 # Can be used at the top level or inside any section (e.g. [ai], [matrix], [mastodon]) to keep tokens/keys
@@ -303,6 +307,8 @@ gops = false
 #ThreadContextColor = "off"
 # Per-bridge override for the global ShortenThreadID setting (0 = full IDs, e.g. 5 = shorten to 5+ chars).
 #ShortenThreadID = 0
+# Per-bridge override for the global HideThreadIDPrefix setting (default false).
+#HideThreadIDPrefix = false
 # Override the reply prefix glyph shown inside thread context tags (default "", uses "->" or "↪" when Unicode = true)
 #ReplyPrefix = ""
 # Show Context for multi-line messages and only show it at the end. (default false)
