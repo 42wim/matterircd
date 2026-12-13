@@ -3856,6 +3856,30 @@ func TestReplayGateHeldDrainPreservesLiveCursorAndAutoView(t *testing.T) {
 	assert.Equal(t, seededTS, ts)
 	assert.True(t, u.isReplayCursorProtected(chFailed))
 	assert.Zero(t, br.viewedCount(chFailed))
+
+	// Case 4: Held self-add followed by triggering self-remove must not auto-view the left room.
+	const chLeft = "ch-held-add-then-remove"
+
+	gen = u.markPendingReplay([]*bridge.ChannelInfo{{ID: chLeft, Name: chLeft}})
+	u.handleLiveEvent(context.Background(), &bridge.Event{
+		Data: &bridge.ChannelAddEvent{
+			ChannelID: chLeft,
+			CreateAt:  6000,
+			Added:     []*bridge.UserInfo{{User: testBridgeUser, Nick: testBridgeUser, Me: true}},
+		},
+	})
+	assert.False(t, u.finishPendingReplay(gen, chLeft, false, 0, nil))
+
+	u.handleLiveEvent(context.Background(), &bridge.Event{
+		Data: &bridge.ChannelRemoveEvent{
+			ChannelID: chLeft,
+			CreateAt:  6100,
+			Removed:   []*bridge.UserInfo{{User: testBridgeUser, Nick: testBridgeUser, Me: true}},
+		},
+	})
+
+	time.Sleep(15 * time.Millisecond)
+	assert.Zero(t, br.viewedCount(chLeft))
 }
 
 func TestHandleChannelAddEventReResolvesChannelAfterUnlinkedSync(t *testing.T) {
