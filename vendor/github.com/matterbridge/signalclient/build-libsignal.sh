@@ -109,11 +109,11 @@ case "$CMD" in
 			export CARGO_PROFILE_RELEASE_LTO=fat
 			export CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1
 			export CARGO_PROFILE_RELEASE_DEBUG=0
-			RUSTFLAGS="${RUSTFLAGS--C target-cpu=native}"
 			if [ "$LIBC" = "musl" ]; then
-				RUSTFLAGS="-Ctarget-feature=-crt-static $RUSTFLAGS"
+				RUSTFLAGS="-Ctarget-feature=-crt-static${RUSTFLAGS:+ $RUSTFLAGS}" RUSTC_WRAPPER="" cargo build -p libsignal-ffi --release >&2
+			else
+				RUSTC_WRAPPER="" cargo build -p libsignal-ffi --release >&2
 			fi
-			RUSTFLAGS="$RUSTFLAGS" RUSTC_WRAPPER="" cargo build -p libsignal-ffi --release >&2
 		)
 
 		mkdir -p "$CACHE_DIR"
