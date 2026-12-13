@@ -1685,11 +1685,12 @@ func (u *User) handleChannelCreateEvent(event *bridge.ChannelCreateEvent) {
 		u.Srv.ChannelWithName(event.ChannelID, name)
 	}
 
-	u.restoreDeferredAutoView(event.ChannelID)
-
 	logger.Debugf("ACTION_CHANNEL_CREATED syncing channel %s (%s)", name, event.ChannelID)
 
-	_ = u.syncChannel(event.ChannelID, name)
+	err := u.syncChannel(event.ChannelID, name)
+	if err == nil && u.hasJoinedChannel(event.ChannelID) {
+		u.restoreDeferredAutoView(event.ChannelID)
+	}
 }
 
 func (u *User) handleChannelDeleteEvent(event *bridge.ChannelDeleteEvent) {

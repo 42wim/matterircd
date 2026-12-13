@@ -452,7 +452,11 @@ func (u *User) clearChannelReplayGate(channelID string) {
 	u.pendingReplayMu.Unlock()
 
 	if deferDelete {
-		u.afterOutboundFlushForSession(u.writeSessionGen.Load(), func(_ error) {
+		u.afterOutboundFlushForSession(u.writeSessionGen.Load(), func(err error) {
+			if err != nil {
+				return
+			}
+
 			u.deleteIdleReplayGateIfUnchanged(channelID, gen, failRev)
 		})
 	}
