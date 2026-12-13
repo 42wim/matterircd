@@ -137,8 +137,9 @@ type UserBridge struct {
 	repliedThreads map[string][]string
 	repliedDirty   bool
 
-	shortIDMu sync.Mutex
-	shortIDs  map[string]*channelShortIDs
+	shortIDMu       sync.Mutex
+	shortIDs        map[string]*channelShortIDs
+	shortIDInFlight map[string]map[string]int64
 }
 
 type savedSinceSnapshot struct {

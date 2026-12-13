@@ -71,6 +71,58 @@ func TestShortenThreadIDAndAutoExtend(t *testing.T) {
 	if resolvedWithDollar != mx1 {
 		t.Fatalf("expected %q, got %q", mx1, resolvedWithDollar)
 	}
+
+	// ShortenThreadID = 1 clamps to shortIDMinPrefix (2) so displayed IDs stay resolvable.
+	if got := u.shortenThreadID("ch1", "xyz9876543210abcdefghijklm", 1, false); got != "xy" {
+		t.Fatalf("expected clamped 2-char prefix xy, got %q", got)
+	}
+}
+
+func TestShortIDEvictedDirtyStillSearchableAndRepliedClearAmbiguous(t *testing.T) {
+	br := &replayTestBridge{protocol: serviceMattermost}
+	u, _ := newTestUserBridge(t, "", br)
+
+	oldID := "abc11111111111111111111111"
+	newID := "abc22222222222222222222222"
+
+	u.recordSeenID("ch1", oldID, true)
+	// Simulate eviction from ch.entries while still pending in ch.dirty.
+	u.shortIDMu.Lock()
+	delete(u.shortIDs["ch1"].entries, oldID)
+	u.shortIDMu.Unlock()
+
+	u.recordSeenID("ch1", newID, true)
+
+	if got := u.shortenThreadID("ch1", newID, 3, false); got != "abc2" {
+		t.Fatalf("expected collision with pending dirty ID to auto-extend to abc2, got %q", got)
+	}
+
+	_, err := u.resolveShortID("ch1", "abc")
+	if !isAmbiguousPostIDErr(err) {
+		t.Fatalf("expected AmbiguousPostIDError against pending dirty ID, got %v", err)
+	}
+
+	// REPLIED CLEAR must propagate ambiguity without deleting any tracked threads.
+	u.repliedMu.Lock()
+	u.repliedThreads["ch1"] = []string{oldID, newID}
+	u.repliedMu.Unlock()
+
+	removed, err := u.removeRepliedThreads("ch1", []string{"abc"})
+	if !isAmbiguousPostIDErr(err) {
+		t.Fatalf("expected AmbiguousPostIDError from removeRepliedThreads, got %v", err)
+	}
+
+	if removed != 0 {
+		t.Fatalf("expected 0 removed on ambiguity, got %d", removed)
+	}
+
+	u.repliedMu.Lock()
+	remaining := len(u.repliedThreads["ch1"])
+	u.repliedMu.Unlock()
+
+	if remaining != 2 {
+		t.Fatalf("expected both replied threads preserved after ambiguity error, got %d", remaining)
+	}
 }
 
 func TestResolveShortIDUniqueAndAmbiguous(t *testing.T) {

@@ -990,12 +990,9 @@ func CmdPrivMsg(s Server, u *User, msg *irc.Message) error {
 
 			u.touchActivity()
 			u.setMsgLast(toUser.User, msgID, "")
+			u.recordSentIDs(toUser.User, msgID, "", true)
 			u.saveLastViewedAt(u.br.GetChannelID(u.ctx, toUser.User, ""))
 			u.maybePushDMTopicForUser(toUser.User, toUser.Nick)
-
-			if u.br.BridgeConfig().PrefixContext || u.br.BridgeConfig().SuffixContext {
-				u.prefixContext(toUser.User, msgID, "", "posted_self")
-			}
 
 		default:
 			if msg.Trailing == resolvedTrailing {
