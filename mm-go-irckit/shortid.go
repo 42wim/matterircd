@@ -97,7 +97,44 @@ func (u *User) recordSeenID(channelID, fullID string, delivered bool) {
 			delete(ch.entries, oldID)
 		}
 
-		ch.order = slices.Clone(ch.order[evict:])
+		clear(ch.order[:evict])
+		ch.order = ch.order[evict:]
+	}
+
+	if len(ch.dirty) > shortIDDBLimit {
+		trimDirtyShortIDs(ch.dirty, shortIDDBLimit)
+	}
+}
+
+func trimDirtyShortIDs(dirty map[string]int64, limit int) {
+	if len(dirty) <= limit {
+		return
+	}
+
+	type kv struct {
+		id     string
+		seenAt int64
+	}
+
+	all := make([]kv, 0, len(dirty))
+	for id, ts := range dirty {
+		all = append(all, kv{id: id, seenAt: ts})
+	}
+
+	slices.SortFunc(all, func(a, b kv) int {
+		if a.seenAt < b.seenAt {
+			return -1
+		}
+
+		if a.seenAt > b.seenAt {
+			return 1
+		}
+
+		return strings.Compare(a.id, b.id)
+	})
+
+	for _, item := range all[:len(all)-limit] {
+		delete(dirty, item.id)
 	}
 }
 
@@ -490,6 +527,10 @@ func (u *User) finishShortIDFlush(pending map[string]map[string]int64, requeue b
 				ch.dirty[id] = seenAt
 			}
 		}
+
+		if len(ch.dirty) > shortIDDBLimit {
+			trimDirtyShortIDs(ch.dirty, shortIDDBLimit)
+		}
 	}
 }
 
@@ -522,8 +563,6 @@ func (u *User) flushShortIDs() {
 			return err2
 		}
 
-		var tsBuf [8]byte
-
 		for chID, entries := range pending {
 			chBucket, err2 := root.CreateBucketIfNotExists([]byte(chID))
 			if err2 != nil {
@@ -531,9 +570,10 @@ func (u *User) flushShortIDs() {
 			}
 
 			for id, seenAt := range entries {
-				binary.LittleEndian.PutUint64(tsBuf[:], uint64(max(seenAt, 0)))
+				tsBuf := make([]byte, 8)
+				binary.LittleEndian.PutUint64(tsBuf, uint64(max(seenAt, 0)))
 
-				err2 = chBucket.Put([]byte(id), tsBuf[:])
+				err2 = chBucket.Put([]byte(id), tsBuf)
 				if err2 != nil {
 					return err2
 				}
@@ -555,16 +595,12 @@ func (u *User) flushShortIDs() {
 }
 
 func pruneSeenChannelBucket(b *bolt.Bucket, limit int) {
-	if b.Stats().KeyN <= limit {
-		return
-	}
-
 	type kv struct {
 		key    []byte
 		seenAt uint64
 	}
 
-	all := make([]kv, 0, b.Stats().KeyN)
+	all := make([]kv, 0, max(b.Stats().KeyN, 0))
 
 	c := b.Cursor()
 	for k, v := c.First(); k != nil; k, v = c.Next() {
@@ -600,7 +636,6 @@ func pruneSeenChannelBucket(b *bolt.Bucket, limit int) {
 func (u *User) clearChannelShortIDs(channelID string) {
 	u.shortIDMu.Lock()
 	delete(u.shortIDs, channelID)
-	delete(u.shortIDInFlight, channelID)
 	u.shortIDMu.Unlock()
 }
 

@@ -1095,30 +1095,30 @@ func (u *User) postIDResolver() bridge.PostIDResolver {
 	return resolver
 }
 
-func resolveBridgePostID(u *User, channelID, rawID string) string {
+func resolveBridgePostID(u *User, channelID, rawID string) (string, error) {
 	if u == nil {
-		return ""
+		return "", nil
 	}
 
 	resolved, err := u.resolveShortID(channelID, rawID)
 	if err != nil {
-		return ""
+		return "", err
 	}
 
 	if resolved != "" {
-		return resolved
+		return resolved, nil
 	}
 
 	br := u.currentBridge()
 	if br == nil {
-		return ""
+		return "", nil
 	}
 
 	if resolver, ok := br.(bridge.PostIDResolver); ok {
-		return resolver.ResolvePostID(channelID, rawID)
+		return resolver.ResolvePostID(channelID, rawID), nil
 	}
 
-	return br.NormalizePostID(rawID)
+	return br.NormalizePostID(rawID), nil
 }
 
 func splitFirstToken(s string) (string, string) {
@@ -2063,15 +2063,15 @@ func getTargetChannelID(s Server, u *User, channelName string) string {
 	return toUser.User
 }
 
-func resolveThreadTarget(s Server, u *User, channelName, threadID string) string {
+func resolveThreadTarget(s Server, u *User, channelName, threadID string) (string, error) {
 	cleanID := strings.TrimPrefix(threadID, "@@")
 	if cleanID == "" {
-		return channelName
+		return channelName, nil
 	}
 
 	br := u.currentBridge()
 	if br == nil {
-		return ""
+		return "", nil
 	}
 
 	targetChannelID := ""
@@ -2079,29 +2079,33 @@ func resolveThreadTarget(s Server, u *User, channelName, threadID string) string
 		targetChannelID = getTargetChannelID(s, u, channelName)
 	}
 
-	postID := resolveBridgePostID(u, targetChannelID, cleanID)
+	postID, err := resolveBridgePostID(u, targetChannelID, cleanID)
+	if err != nil {
+		return "", err
+	}
+
 	if postID == "" {
-		return ""
+		return "", nil
 	}
 
 	if channelName == "" {
-		return "@@" + postID
+		return "@@" + postID, nil
 	}
 
 	postChannelID := br.GetPostChannelID(u.ctx, postID)
 	if targetChannelID != "" && postChannelID == targetChannelID {
-		return "@@" + postID
+		return "@@" + postID, nil
 	}
 
 	if postChannelID == "" {
 		logger.Tracef("resolveThreadTarget: channel of post %s unknown (not cached?), cannot verify it belongs to channel %s (%s)", threadID, channelName, targetChannelID)
 
-		return ""
+		return "", nil
 	}
 
 	logger.Tracef("resolveThreadTarget: post %s is in channel %s, not channel %s (%s)", threadID, postChannelID, channelName, targetChannelID)
 
-	return ""
+	return "", nil
 }
 
 func CmdTagMsg(s Server, u *User, msg *irc.Message) error {
@@ -2111,10 +2115,17 @@ func CmdTagMsg(s Server, u *User, msg *irc.Message) error {
 
 	target := msg.Params[0]
 
-	if len(msg.Params) > 1 {
+	switch {
+	case len(msg.Params) > 1:
 		channelName := target
 
-		target = resolveThreadTarget(s, u, channelName, msg.Params[1])
+		resolved, err := resolveThreadTarget(s, u, channelName, msg.Params[1])
+		if err != nil {
+			sendDeliveryError(s, u, channelName, err.Error())
+			return nil
+		}
+
+		target = resolved
 		if target == "" && u.br != nil && u.br.Protocol() == serviceMatrix {
 			// Matrix typing is room-scoped; falling back to the channel would show phantom typing in the main room.
 			return nil
@@ -2124,8 +2135,14 @@ func CmdTagMsg(s Server, u *User, msg *irc.Message) error {
 			// Unresolvable thread root (e.g. evicted from a cache): typing is still valid for the channel.
 			target = channelName
 		}
-	} else if strings.HasPrefix(target, "@@") {
-		target = resolveThreadTarget(s, u, "", target)
+	case strings.HasPrefix(target, "@@"):
+		resolved, err := resolveThreadTarget(s, u, "", target)
+		if err != nil {
+			sendDeliveryError(s, u, u.Nick, err.Error())
+			return nil
+		}
+
+		target = resolved
 	}
 
 	if target == "" {

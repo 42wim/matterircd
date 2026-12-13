@@ -223,4 +223,37 @@ func TestShortIDDeliveredTrackingAndBoltDBPersistence(t *testing.T) {
 	if got != parentID {
 		t.Fatalf("expected %q from BoltDB, got %q", parentID, got)
 	}
+
+	// Verify distinct per-ID timestamps and pruning on newly inserted BoltDB keys.
+	err = db.Update(func(tx *bolt.Tx) error {
+		b, err2 := tx.CreateBucketIfNotExists([]byte("prune_test"))
+		if err2 != nil {
+			return err2
+		}
+
+		for i, id := range []string{"id1", "id2", "id3", "id4"} {
+			buf := make([]byte, 8)
+			buf[0] = byte(i + 1)
+
+			err2 = b.Put([]byte(id), buf)
+			if err2 != nil {
+				return err2
+			}
+		}
+
+		pruneSeenChannelBucket(b, 2)
+
+		if b.Get([]byte("id1")) != nil || b.Get([]byte("id2")) != nil {
+			t.Fatal("expected oldest keys id1 and id2 to be pruned")
+		}
+
+		if b.Get([]byte("id3")) == nil || b.Get([]byte("id4")) == nil {
+			t.Fatal("expected newest keys id3 and id4 to be retained")
+		}
+
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("prune test failed: %v", err)
+	}
 }
