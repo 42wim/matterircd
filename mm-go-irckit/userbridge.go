@@ -580,6 +580,8 @@ func (u *User) dispatchEvent(event *bridge.Event) (dispatchStatus, int64) {
 		u.handleUserUpdateEvent(e)
 	case *bridge.UsersLoadedEvent:
 		u.syncUsersChannel()
+	case *bridge.ReconnectEvent:
+		u.notifyOwnStatus(u.sessionContext())
 	case *bridge.StatusChangeEvent:
 		u.handleStatusChangeEvent(e)
 	case *bridge.ReactionAddEvent, *bridge.ReactionRemoveEvent:
@@ -4137,6 +4139,7 @@ func (u *User) loginTo(protocol string) error {
 	}
 
 	u.syncInitialSelfStatus(br)
+	u.notifyOwnStatus(u.sessionContext())
 
 	info := br.GetMe()
 	u.Me = true
@@ -5551,6 +5554,33 @@ func (u *User) handleBridgeReconnect() {
 	protoName := u.protocolServerName()
 
 	u.sendServerNotice(fmt.Sprintf("Reconnected to %s", protoName))
+	u.notifyOwnStatus(u.sessionContext())
+}
+
+func (u *User) notifyOwnStatus(ctx context.Context) {
+	br := u.currentBridge()
+	if br == nil {
+		return
+	}
+
+	me := br.GetMe()
+	if me == nil || me.User == "" {
+		return
+	}
+
+	if ctx == nil {
+		return
+	}
+
+	callCtx, cancel := context.WithTimeout(ctx, antiIdleCallTimeout)
+	defer cancel()
+
+	status, err := br.StatusUser(callCtx, me.User)
+	if err != nil || status == "" {
+		return
+	}
+
+	u.sendServerNotice("Remote status: "+status, br.Protocol())
 }
 
 func (u *User) migrateGlobalLastEvent(tx *bolt.Tx) {

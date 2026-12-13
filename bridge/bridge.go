@@ -354,6 +354,8 @@ type TypingEvent struct {
 
 type LogoutEvent struct{}
 
+type ReconnectEvent struct{}
+
 type File struct {
 	Name string
 	Size int64

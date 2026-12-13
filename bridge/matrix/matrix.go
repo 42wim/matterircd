@@ -417,7 +417,18 @@ func (m *Matrix) OnReconnect(downtime time.Duration) {
 
 // OnReconnectInfo implements matrixclient.ReconnectInfoHandler.
 func (m *Matrix) OnReconnectInfo(info matrixclient.ReconnectInfo) {
-	if !m.ready.Load() || m.ctx.Err() != nil || m.onConnect == nil {
+	if !m.ready.Load() || m.ctx.Err() != nil {
+		return
+	}
+
+	if m.eventChan != nil {
+		m.sendEvent(&bridge.Event{
+			Type: "reconnect",
+			Data: &bridge.ReconnectEvent{},
+		})
+	}
+
+	if m.onConnect == nil {
 		return
 	}
 

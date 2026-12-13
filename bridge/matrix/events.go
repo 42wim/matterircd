@@ -917,7 +917,12 @@ func (m *Matrix) resolveUserID(name string) (id.UserID, bool) {
 	}
 
 	isIdent := strings.HasPrefix(name, "~")
-	_, myHomeserver, _ := m.mc.UserID().Parse()
+	myID := m.mc.UserID()
+	myLocalpart, myHomeserver, myErr := myID.Parse()
+
+	if isIdent && myErr == nil && matchUserIdent(myLocalpart, myHomeserver, myID, name) {
+		return myID, true
+	}
 
 	userID, found := m.mc.FindUser(func(userID id.UserID, displayName string) bool {
 		localpart, homeserver, err := userID.Parse()
