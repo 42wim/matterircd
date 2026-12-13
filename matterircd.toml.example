@@ -83,6 +83,10 @@ gops = false
 # when shortened and re-added transparently on input. Can be overridden per bridge section.
 # Set to 0 to display full IDs. (default 0)
 #ShortenThreadID = 0
+# Deterministically colorize thread context tags using the IRC 99-color palette.
+# Valid options: "off", "dark", "light", "auto", or "on" (alias for "auto").
+# Can be overridden per bridge section. (default "off")
+#ThreadContextColor = "off"
 
 # Optional path (or array of paths) to additional TOML file(s) to merge into the config.
 # Can be used at the top level or inside any section (e.g. [ai], [matrix], [mastodon]) to keep tokens/keys
@@ -295,8 +299,7 @@ gops = false
 # If either PrefixContext or SuffixContext is enabled, native bridge message/thread IDs (@@<id>) are used.
 # Set to "mattermost+post" (or "+post") to also show the message post ID in addition to the parent thread ID (default "")
 #ThreadContext = "mattermost"
-# Deterministically colorize thread context tags using the IRC 99-color palette.
-# Valid options: "off", "dark", "light", "auto", or "on" (alias for "auto") (default "off")
+# Per-bridge override for the global ThreadContextColor setting ("off", "dark", "light", "auto", or "on").
 #ThreadContextColor = "off"
 # Per-bridge override for the global ShortenThreadID setting (0 = full IDs, e.g. 5 = shorten to 5+ chars).
 #ShortenThreadID = 0
