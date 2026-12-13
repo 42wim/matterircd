@@ -3952,11 +3952,13 @@ func TestClearChannelStateClearsIdleReplayGate(t *testing.T) {
 	assert.False(t, hasIdleGate)
 	assert.False(t, hasIdleReady)
 
-	// Active pending replay retains its gate entry but clears latched failure state.
+	// Active pending replay retains its gate entry, failure protection, and dedup state.
 	_ = u.markPendingReplay([]*bridge.ChannelInfo{{ID: chPending, Name: chPending}})
 	u.pendingReplayMu.Lock()
 	u.replayGates[chPending].replayFailed = true
 	u.replayGates[chPending].failedSince = 1000
+	u.replayGates[chPending].dedup = &replayDedupState{}
+	u.replayGates[chPending].dedup.record("p-dedup", nil)
 	u.pendingReplayMu.Unlock()
 
 	u.clearChannelState(chPending)
@@ -3966,6 +3968,7 @@ func TestClearChannelStateClearsIdleReplayGate(t *testing.T) {
 	u.pendingReplayMu.Unlock()
 
 	assert.NotNil(t, pendingGate)
-	assert.False(t, pendingGate.replayFailed)
-	assert.Zero(t, pendingGate.failedSince)
+	assert.True(t, pendingGate.replayFailed)
+	assert.Equal(t, int64(1000), pendingGate.failedSince)
+	assert.False(t, pendingGate.dedup.empty())
 }

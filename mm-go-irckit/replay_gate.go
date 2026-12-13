@@ -386,29 +386,15 @@ func (u *User) clearChannelReplayGate(channelID string) {
 	u.pendingReplayMu.Lock()
 	defer u.pendingReplayMu.Unlock()
 
-	gate := u.replayGates[channelID]
-	if gate == nil {
-		return
-	}
-
-	gate.replayFailed = false
-	gate.failedSince = 0
-	gate.deferredLastViewedTS = 0
-	gate.deferredAutoView = false
-
 	if u.pendingReplay[channelID] > 0 {
 		return
 	}
 
-	if !gate.drainingHeld && len(gate.held) == 0 {
+	gate := u.replayGates[channelID]
+	if gate == nil || (!gate.drainingHeld && len(gate.held) == 0) {
 		delete(u.replayGates, channelID)
 		delete(u.replayReady, channelID)
-
-		return
 	}
-
-	gate.dedup = nil
-	gate.dedupUntil = time.Time{}
 }
 
 func (u *User) latchReplayFailureLocked(gate *replayGate, failedSince int64) {
