@@ -16,11 +16,11 @@ export GOPROXY=direct
 .PHONY: build build-noai build-signal clean docker libsignal lint lint-signal profiling release updatedeps
 
 build:
-	CGO_ENABLED=$(or $(CGO_ENABLED),0) go build -tags goolm -ldflags="-X main.githash=$(GITHASH)"
+	CGO_ENABLED=$(or $(CGO_ENABLED),0) go build -tags goolm -ldflags="-s -w -X main.githash=$(GITHASH)"
 	@echo $(GITHASH)
 
 build-noai:
-	CGO_ENABLED=$(or $(CGO_ENABLED),0) go build -tags "goolm noai" -ldflags="-X main.githash=$(GITHASH)"
+	CGO_ENABLED=$(or $(CGO_ENABLED),0) go build -tags "goolm noai" -ldflags="-s -w -X main.githash=$(GITHASH)"
 	@echo $(GITHASH)
 
 libsignal:
@@ -28,7 +28,7 @@ libsignal:
 
 build-signal:
 	LIBRARY_PATH="$$(sh vendor/github.com/matterbridge/signalclient/build-libsignal.sh path)" \
-		CGO_ENABLED=1 go build -tags "goolm,signal" -ldflags="-X main.githash=$(GITHASH)"
+		CGO_ENABLED=1 go build -tags "goolm,signal" -ldflags="-s -w -X main.githash=$(GITHASH)"
 	@echo $(GITHASH)
 
 lint-signal:
