@@ -600,6 +600,7 @@ func (u *User) finishHeldDrain(channelID string, gen uint64, completed, drainFai
 	var (
 		deferredTS       int64
 		deferredAutoView bool
+		autoViewCanceled bool
 	)
 
 	u.pendingReplayMu.Lock()
@@ -620,6 +621,7 @@ func (u *User) finishHeldDrain(channelID string, gen uint64, completed, drainFai
 		if completed && !gate.replayFailed {
 			deferredTS = gate.deferredLastViewedTS
 			deferredAutoView = gate.deferredAutoView && !gate.deferredAutoViewCanceled
+			autoViewCanceled = gate.deferredAutoViewCanceled
 		}
 
 		gate.deferredLastViewedTS = 0
@@ -638,11 +640,11 @@ func (u *User) finishHeldDrain(channelID string, gen uint64, completed, drainFai
 		return
 	}
 
-	u.applyPostDrainCursor(channelID, postDrain, deferredTS, deferredAutoView)
+	u.applyPostDrainCursor(channelID, postDrain, deferredTS, deferredAutoView, autoViewCanceled)
 }
 
-func (u *User) applyPostDrainCursor(channelID string, postDrain *replayPostDrain, deferredTS int64, deferredAutoView bool) {
-	if deferredAutoView || (postDrain != nil && postDrain.updateLastViewed) {
+func (u *User) applyPostDrainCursor(channelID string, postDrain *replayPostDrain, deferredTS int64, deferredAutoView, autoViewCanceled bool) {
+	if !autoViewCanceled && (deferredAutoView || (postDrain != nil && postDrain.updateLastViewed)) {
 		u.updateLastViewed(channelID)
 	}
 
