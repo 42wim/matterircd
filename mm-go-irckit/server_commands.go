@@ -698,8 +698,6 @@ func isValidThreadID(id string) bool {
 	}
 
 	switch len(id) {
-	case 3:
-		return isAllInAlphabet(id, "0123456789abcdef")
 	case 11:
 		return isAllInAlphabet(id, "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_-")
 	case 16:
@@ -715,7 +713,7 @@ func isValidThreadID(id string) bool {
 
 // isBareThreadID checks if a message consists solely of an unadorned thread ID
 // without any message body, preventing accidental sends from creating root posts.
-// Supports !! (history), 3-hex IDs, 26-char Mattermost IDs, and Matrix ($) IDs.
+// Supports !! / !$ (history) and native bridge post/thread IDs.
 func isBareThreadID(msg string) bool {
 	if !strings.HasPrefix(msg, "@@") {
 		return false
@@ -1067,7 +1065,7 @@ func awayNotice(s Server, u *User, br bridge.Bridger, toUser *User) {
 }
 
 const (
-	modifyIDPattern = `!!|\$[0-9A-Za-z\-_\.\+\/]{43}|[0-9a-v]{34,80}|[0-9a-z]{26}|[0-9A-Za-z]{17}|[0-9a-v]{16}|[0-9A-Za-z_-]{11}|[0-9a-f]{3}`
+	modifyIDPattern = `!!|\$[0-9A-Za-z\-_\.\+\/]{43}|[0-9a-v]{34,80}|[0-9a-z]{26}|[0-9A-Za-z]{17}|[0-9a-v]{16}|[0-9A-Za-z_-]{11}`
 	quoteIDPattern  = `!\$|` + modifyIDPattern
 )
 
@@ -1122,7 +1120,7 @@ func splitFirstToken(s string) (string, string) {
 }
 
 func resolvePostIDToken(resolver bridge.PostIDResolver, channelID, tok string) string {
-	if tok == "" || tok == "!!" || tok == "!$" || (len(tok) == 3 && isAllInAlphabet(tok, "0123456789abcdef")) {
+	if tok == "" || tok == "!!" || tok == "!$" {
 		return ""
 	}
 
@@ -1153,7 +1151,7 @@ func resolveModifyPostIDRef(resolver bridge.PostIDResolver, channelID, text stri
 		}
 
 		tok := rest[:i]
-		if tok == "!!" || (len(tok) == 3 && isAllInAlphabet(tok, "0123456789abcdef")) {
+		if tok == "!!" {
 			return text
 		}
 
@@ -1283,21 +1281,6 @@ func parseReactionToMsg(s Server, u *User, msg *irc.Message, channelID string) b
 		}
 	}
 
-	// matterircd style prefix/suffix contexts (e.g. 001 and fa2).
-	if len(msgID) == 3 {
-		id, err := strconv.ParseInt(msgID, 16, 0)
-		if err != nil {
-			logger.Errorf("couldn't parseint %s: %s", msgID, err)
-		}
-
-		u.msgMapIndexMutex.RLock()
-		defer u.msgMapIndexMutex.RUnlock()
-
-		if _, ok := u.msgMapIndex[channelID][int(id)]; ok {
-			msgID = u.msgMapIndex[channelID][int(id)]
-		}
-	}
-
 	if action == "-" {
 		err := u.br.RemoveReaction(u.ctx, msgID, emoji)
 		if err != nil {
@@ -1403,18 +1386,6 @@ func parseModifyMsg(s Server, u *User, msg *irc.Message, channelID string) bool 
 		}
 
 		u.msgLastMutex.RUnlock()
-	// matterircd message/thread ID (e.g. '004' and 'a12')
-	case len(matches[1]) == 5:
-		id, err := strconv.ParseInt(strings.ReplaceAll(matches[1], "/", ""), 16, 0)
-		if err == nil {
-			u.msgMapIndexMutex.RLock()
-
-			if postID, ok := u.msgMapIndex[channelID][int(id)]; ok {
-				msgID = postID
-			}
-
-			u.msgMapIndexMutex.RUnlock()
-		}
 	// Native bridge message/thread ID matching the active bridge.
 	default:
 		candidate := matches[1][1 : len(matches[1])-1]
@@ -1487,19 +1458,6 @@ func parseThreadID(u *User, msg *irc.Message, channelID string) (string, string)
 		}
 
 		return "", ""
-	case len(matches[1]) == 3:
-		id, err := strconv.ParseInt(matches[1], 16, 0)
-		if err != nil {
-			logger.Errorf("couldn't parseint %s: %s", matches[1], err)
-			return "", ""
-		}
-
-		u.msgMapIndexMutex.RLock()
-		defer u.msgMapIndexMutex.RUnlock()
-
-		if _, ok := u.msgMapIndex[channelID][int(id)]; ok {
-			return u.msgMapIndex[channelID][int(id)], matches[2]
-		}
 	case len(matches[1]) == 11, len(matches[1]) == 16, len(matches[1]) == 17, len(matches[1]) == 26:
 		return matches[1], matches[2]
 	// Matrix's Event ID format:
@@ -1512,8 +1470,6 @@ func parseThreadID(u *User, msg *irc.Message, channelID string) (string, string)
 		logger.Errorf("parseThreadID: could not parse reply ID %q", matches[1])
 		return "", ""
 	}
-
-	return "", ""
 }
 
 func threadMsgChannelUser(s Server, u *User, msg *irc.Message, channelID string, toUser bool) bool {
@@ -1612,22 +1568,10 @@ func parseQuoteLimit(countStr, unitStr string) quoteLimit {
 }
 
 func resolveQuoteID(u *User, rawID, channelID string, preferThreadRoot bool) string {
-	switch {
-	case rawID == "!!", rawID == "!$":
+	switch rawID {
+	case "!!", "!$":
 		resolved, _ := u.resolveHistoryPostID(channelID, rawID, preferThreadRoot)
 		return resolved
-	case len(rawID) == 3:
-		id, err := strconv.ParseInt(rawID, 16, 0)
-		if err != nil {
-			logger.Errorf("couldn't parseint %s: %s", rawID, err)
-
-			return ""
-		}
-
-		u.msgMapIndexMutex.RLock()
-		defer u.msgMapIndexMutex.RUnlock()
-
-		return u.msgMapIndex[channelID][int(id)]
 	default:
 		return rawID
 	}
@@ -2042,32 +1986,6 @@ func CmdQuit(s Server, u *User, msg *irc.Message) error {
 	return nil
 }
 
-func resolveDMThread(u *User, toUser *User, hexID string) (string, string) {
-	var dmChannelID string
-
-	if u.br != nil {
-		dmChannelID = u.br.GetDMChannelID(u.ctx, toUser.User)
-	}
-
-	if dmChannelID != "" {
-		postID := u.getPostIDFromHex(dmChannelID, hexID)
-		if postID != "" {
-			return postID, dmChannelID
-		}
-	}
-
-	postID := u.getPostIDFromHex(toUser.User, hexID)
-	if postID != "" {
-		return postID, toUser.User
-	}
-
-	if dmChannelID != "" {
-		return "", dmChannelID
-	}
-
-	return "", toUser.User
-}
-
 func getTargetChannelID(s Server, u *User, channelName string) string {
 	if ch, ok := s.HasChannel(channelName); ok {
 		return ch.ID()
@@ -2092,27 +2010,6 @@ func resolveThreadTarget(s Server, u *User, channelName, threadID string) string
 	cleanID := strings.TrimPrefix(threadID, "@@")
 	if cleanID == "" {
 		return channelName
-	}
-
-	if len(cleanID) == 3 && isAllInAlphabet(cleanID, "0123456789abcdef") {
-		var channelID, postID string
-
-		if ch, ok := s.HasChannel(channelName); ok {
-			channelID = ch.ID()
-			postID = u.getPostIDFromHex(channelID, cleanID)
-		} else if toUser, ok := s.HasUser(channelName); ok {
-			postID, channelID = resolveDMThread(u, toUser, cleanID)
-		}
-
-		if postID == "" {
-			logger.Tracef("resolveThreadTarget: failed to resolve %s in channel %s (%s)", threadID, channelName, channelID)
-
-			return ""
-		}
-
-		logger.Tracef("resolveThreadTarget: resolved %s in channel %s (%s) to post %s", threadID, channelName, channelID, postID)
-
-		return "@@" + postID
 	}
 
 	br := u.currentBridge()

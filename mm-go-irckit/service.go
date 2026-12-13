@@ -1337,22 +1337,6 @@ func permalinkForChannelID(u, toUser *User, target, channelID, dmUserID, rawArg 
 		return
 	}
 
-	if len(rawID) == 3 && isAllInAlphabet(rawID, "0123456789abcdef") {
-		postID := u.getPostIDFromHex(channelID, rawID)
-		if postID == "" && dmUserID != "" {
-			postID = u.getPostIDFromHex(dmUserID, rawID)
-		}
-
-		if postID == "" {
-			u.MsgUser(toUser, "message ID "+rawID+" not found in "+target)
-			return
-		}
-
-		sendPermalinkReply(u, toUser, channelID, postID, "")
-
-		return
-	}
-
 	var postID string
 	if resolver, ok := u.br.(interface {
 		ResolvePostID(channelID, rawID string) string

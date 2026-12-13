@@ -285,13 +285,8 @@ func (u *User) repliedChannelLabel(channelID string) string {
 	return channelID
 }
 
-func (u *User) resolveRepliedID(channelID, raw string) string {
+func (u *User) resolveRepliedID(_ string, raw string) string {
 	id := strings.TrimPrefix(raw, "@@")
-	if len(id) == 3 {
-		if resolved := u.getPostIDFromHex(channelID, id); resolved != "" {
-			return resolved
-		}
-	}
 
 	if br := u.currentBridge(); br != nil {
 		if norm := br.NormalizePostID(id); norm != "" {

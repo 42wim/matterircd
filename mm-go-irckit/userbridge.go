@@ -101,9 +101,6 @@ type UserBridge struct {
 	msgChanLockMutex sync.Mutex
 	msgChanLocks     map[string]chan struct{}
 
-	msgCounterMutex sync.RWMutex
-	msgCounter      map[string]int
-
 	msgLastMutex sync.RWMutex
 	// msgLast and msgPrev hold the last and the one before last message we sent
 	// per channel as {msgID, threadID}. msgPrev takes over when msgLast gets deleted.
@@ -118,11 +115,6 @@ type UserBridge struct {
 	dmTopicMu sync.RWMutex
 	// dmTopicPushed tracks the last formatted topic pushed via 332 RPL_TOPIC per DM channelID.
 	dmTopicPushed map[string]string
-
-	msgMapMutex      sync.RWMutex
-	msgMap           map[string]map[string]int
-	msgMapIndexMutex sync.RWMutex
-	msgMapIndex      map[string]map[int]string
 
 	requestedChannels atomic.Pointer[map[string]struct{}]
 
@@ -173,9 +165,6 @@ func NewUserBridge(c net.Conn, srv Server, cfg *config.Config, dbs map[string]*b
 	u.msgPrev = make(map[string][2]string)
 	u.msgLastRecv = make(map[string][2]string)
 	u.dmTopicPushed = make(map[string]string)
-	u.msgMap = make(map[string]map[string]int)
-	u.msgMapIndex = make(map[string]map[int]string)
-	u.msgCounter = make(map[string]int)
 	u.updateCounter = make(map[string]time.Time)
 	u.pendingReplay = make(map[string]int)
 	u.savedSinceSnap = make(map[string]savedSinceSnapshot)
@@ -4227,89 +4216,6 @@ func (u *User) logoutFrom(protocol string) error {
 	return nil
 }
 
-func (u *User) getMsgCounterHex(channelID, postID string) string {
-	u.msgMapMutex.Lock()
-	defer u.msgMapMutex.Unlock()
-
-	currentcount := u.getOrCreateMsgCounterLocked(channelID, postID, 0)
-
-	return fmt.Sprintf("%03x", currentcount)
-}
-
-func (u *User) getPostIDFromHex(channelID, hexID string) string {
-	if channelID == "" {
-		return ""
-	}
-
-	val, err := strconv.ParseInt(hexID, 16, 0)
-	if err != nil {
-		return ""
-	}
-
-	u.msgMapIndexMutex.RLock()
-	defer u.msgMapIndexMutex.RUnlock()
-
-	if indexMap, ok := u.msgMapIndex[channelID]; ok {
-		return indexMap[int(val)]
-	}
-
-	return ""
-}
-
-func (u *User) increaseMsgCounter(channelID string, skip int) int {
-	u.msgCounterMutex.Lock()
-	defer u.msgCounterMutex.Unlock()
-
-	u.msgCounter[channelID]++
-
-	// max 4096 entries (0xFFF); set back to 1, 0 is used for absent.
-	if u.msgCounter[channelID] >= 4096 {
-		u.msgCounter[channelID] = 1
-	}
-
-	if skip != 0 && u.msgCounter[channelID] == skip {
-		u.msgCounter[channelID]++
-
-		// max 4096 entries (0xFFF); set back to 1, 0 is used for absent.
-		if u.msgCounter[channelID] >= 4096 {
-			u.msgCounter[channelID] = 1
-		}
-	}
-
-	return u.msgCounter[channelID]
-}
-
-func (u *User) updateMsgMapIndex(channelID string, counter int, messageID string) {
-	u.msgMapIndexMutex.Lock()
-	defer u.msgMapIndexMutex.Unlock()
-
-	var (
-		ok    bool
-		msgID string
-	)
-
-	if _, ok = u.msgMapIndex[channelID]; !ok {
-		u.msgMapIndex[channelID] = make(map[int]string)
-	}
-
-	if msgID, ok = u.msgMapIndex[channelID][counter]; !ok {
-		u.msgMapIndex[channelID][counter] = messageID
-		return
-	}
-
-	// map entry is the same as the one provided so do nothing.
-	if msgID == messageID {
-		return
-	}
-
-	// Remove previous msgID from MsgMap with the same counter.
-	if _, ok = u.msgMap[channelID][msgID]; ok {
-		delete(u.msgMap[channelID], msgID)
-	}
-
-	u.msgMapIndex[channelID][counter] = messageID
-}
-
 func isTableTopBorder(line string) bool {
 	return strings.HasPrefix(line, "┌") || strings.HasPrefix(line, "+-")
 }
@@ -4350,12 +4256,6 @@ func (u *User) formatContextMessageFor(br bridge.Bridger, ts, threadMsgID, msg s
 	return formattedMsg
 }
 
-func isNativeThreadContext(tc string) bool {
-	base := strings.TrimSuffix(tc, "+post")
-
-	return base == serviceMattermost || base == serviceMatrix || base == serviceSlack || base == serviceMsTeams || base == serviceGoogleChat || base == serviceRocketChat || base == serviceSignal || base == serviceWhatsApp
-}
-
 func (u *User) prefixContext(channelID, messageID, parentID, event string) string {
 	return u.prefixContextFor(u.currentBridge(), channelID, messageID, parentID, event)
 }
@@ -4381,48 +4281,15 @@ func (u *User) prefixContextFor(br bridge.Bridger, channelID, messageID, parentI
 	tc := brCfg.ThreadContext
 	colorMode := brCfg.ThreadContextColor
 
-	if isNativeThreadContext(tc) {
-		if parentID == "" {
-			return formatSingleThreadContext(colorMode, "@@", messageID, messageID)
-		}
-
-		if !strings.HasSuffix(tc, "+post") || parentID == messageID {
-			return formatSingleThreadContext(colorMode, prefixChar+"@@", parentID, parentID)
-		}
-
-		return formatDualThreadContext(colorMode, prefixChar, "@@"+parentID, "@@"+messageID, parentID, messageID)
-	}
-
-	u.msgMapMutex.Lock()
-	defer u.msgMapMutex.Unlock()
-
-	var currentcount, parentcount int
-
 	if parentID == "" {
-		currentcount := u.getOrCreateMsgCounterLocked(channelID, messageID, 0)
-
-		return formatSingleThreadContext(colorMode, "", fmt.Sprintf("%03x", currentcount), messageID)
+		return formatSingleThreadContext(colorMode, "@@", messageID, messageID)
 	}
 
-	parentcount = u.getOrCreateMsgCounterLocked(channelID, parentID, 0)
-	currentcount = u.getOrCreateMsgCounterLocked(channelID, messageID, parentcount)
-
-	return formatDualThreadContext(colorMode, prefixChar, fmt.Sprintf("%03x", parentcount), fmt.Sprintf("%03x", currentcount), parentID, messageID)
-}
-
-func (u *User) getOrCreateMsgCounterLocked(channelID, postID string, skip int) int {
-	if _, ok := u.msgMap[channelID]; !ok {
-		u.msgMap[channelID] = make(map[string]int)
+	if !strings.HasSuffix(tc, "+post") || parentID == messageID {
+		return formatSingleThreadContext(colorMode, prefixChar+"@@", parentID, parentID)
 	}
 
-	if _, ok := u.msgMap[channelID][postID]; !ok {
-		u.msgMap[channelID][postID] = u.increaseMsgCounter(channelID, skip)
-	}
-
-	currentcount := u.msgMap[channelID][postID]
-	u.updateMsgMapIndex(channelID, currentcount, postID)
-
-	return currentcount
+	return formatDualThreadContext(colorMode, prefixChar, "@@"+parentID, "@@"+messageID, parentID, messageID)
 }
 
 // currentBridge returns the bridge we're logged in to, nil when we're not.
@@ -4892,16 +4759,6 @@ func (u *User) clearChannelState(channelID string) {
 		return
 	}
 
-	u.msgMapMutex.Lock()
-	delete(u.msgMap, channelID)
-	u.msgMapIndexMutex.Lock()
-	delete(u.msgMapIndex, channelID)
-	u.msgMapIndexMutex.Unlock()
-	u.msgCounterMutex.Lock()
-	delete(u.msgCounter, channelID)
-	u.msgCounterMutex.Unlock()
-	u.msgMapMutex.Unlock()
-
 	u.msgLastMutex.Lock()
 	delete(u.msgLast, channelID)
 	delete(u.msgPrev, channelID)
@@ -4928,16 +4785,6 @@ func (u *User) clearChannelState(channelID string) {
 }
 
 func (u *User) resetSessionState() {
-	u.msgMapMutex.Lock()
-	clear(u.msgMap)
-	u.msgMapIndexMutex.Lock()
-	clear(u.msgMapIndex)
-	u.msgMapIndexMutex.Unlock()
-	u.msgCounterMutex.Lock()
-	clear(u.msgCounter)
-	u.msgCounterMutex.Unlock()
-	u.msgMapMutex.Unlock()
-
 	u.msgLastMutex.Lock()
 	clear(u.msgLast)
 	clear(u.msgPrev)
@@ -5313,10 +5160,6 @@ func (u *User) handleTyping(e *bridge.TypingEvent) {
 
 	parentID := e.ParentID
 	if parentID != "" {
-		if !isNativeThreadContext(u.br.BridgeConfig().ThreadContext) {
-			parentID = u.getMsgCounterHex(e.ChannelID, parentID)
-		}
-
 		rawCommand = "@+typing=active;+draft/thread=" + parentID + " :" + prefix + " TAGMSG"
 	} else {
 		rawCommand = "@+typing=active :" + prefix + " TAGMSG"

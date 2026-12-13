@@ -280,15 +280,14 @@ gops = false
 # If set to true dm/group messages will be joined on startup and not only on talk in the channel. (default false)
 #JoinDM = false
 
-# This will add a number between 000 and fff to each message.
-# This number will be referenced when a message is edited/deleted/threaded/reaction.
+# This will add the native message/thread ID (@@<id>) to each message.
+# This ID can be referenced when a message is edited/deleted/threaded/quoted/reacted to.
 # For more information see prefixcontext.md (default false)
 #PrefixContext = false
 # Same as PrefixContext but with the message context at the end. (default false)
 #SuffixContext = false
-# If either PrefixContext or SuffixContext is enabled, specify which thread ID to use.
-# Set to "mattermost" to use Mattermost's native message/parent thread IDs (@@<id>) instead,
-# or "mattermost+post" to also show the message post ID in addition to the parent thread ID (default "", uses matterircd-generated 3-hex-digit IDs 000-fff)
+# If either PrefixContext or SuffixContext is enabled, native bridge message/thread IDs (@@<id>) are used.
+# Set to "mattermost+post" (or "+post") to also show the message post ID in addition to the parent thread ID (default "")
 #ThreadContext = "mattermost"
 # Deterministically colorize thread context tags using the IRC 99-color palette.
 # Valid options: "off", "dark", "light", "auto", or "on" (alias for "auto") (default "off")

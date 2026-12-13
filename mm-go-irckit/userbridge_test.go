@@ -2863,8 +2863,6 @@ func TestClearChannelStateAndResetSessionState(t *testing.T) {
 	br := &replayTestBridge{protocol: serviceMattermost}
 	u, _ := newTestUserBridge(t, "", br)
 
-	_ = u.getMsgCounterHex("ch1", "post1")
-	_ = u.getMsgCounterHex("ch2", "post2")
 	u.setMsgLast("ch1", "post1", "root1")
 	u.setMsgLast("ch2", "post2", "root2")
 	u.setMsgLastRecv("ch1", "recv1", "")
@@ -2883,12 +2881,17 @@ func TestClearChannelStateAndResetSessionState(t *testing.T) {
 
 	u.clearChannelState("ch1")
 
-	if u.getPostIDFromHex("ch1", "001") != "" {
-		t.Fatal("expected ch1 msgMapIndex to be cleared")
+	u.msgLastMutex.RLock()
+	_, hasCh1Last := u.msgLast["ch1"]
+	ch2Last := u.msgLast["ch2"]
+	u.msgLastMutex.RUnlock()
+
+	if hasCh1Last {
+		t.Fatal("expected ch1 msgLast to be cleared")
 	}
 
-	if u.getPostIDFromHex("ch2", "001") != "post2" {
-		t.Fatal("expected ch2 msgMapIndex to be preserved")
+	if ch2Last[0] != "post2" {
+		t.Fatal("expected ch2 msgLast to be preserved")
 	}
 
 	u.repliedMu.Lock()
@@ -2902,8 +2905,12 @@ func TestClearChannelStateAndResetSessionState(t *testing.T) {
 
 	u.resetSessionState()
 
-	if u.getPostIDFromHex("ch2", "001") != "" {
-		t.Fatal("expected ch2 msgMapIndex to be cleared after resetSessionState")
+	u.msgLastMutex.RLock()
+	_, hasCh2Last := u.msgLast["ch2"]
+	u.msgLastMutex.RUnlock()
+
+	if hasCh2Last {
+		t.Fatal("expected ch2 msgLast to be cleared after resetSessionState")
 	}
 
 	msgID, threadID, targetID := u.getLastSent()
@@ -2948,7 +2955,7 @@ func TestHandleChannelRemoveEventSelfCleansChannel(t *testing.T) {
 		t.Fatalf("Join ghost failed: %v", err)
 	}
 
-	_ = u.getMsgCounterHex("ch1", "post1")
+	u.setMsgLast("ch1", "post1", "")
 
 	ok := u.handleChannelRemoveEvent(u.writeSessionGen.Load(), &bridge.ChannelRemoveEvent{
 		ChannelID: "ch1",
@@ -2970,8 +2977,12 @@ func TestHandleChannelRemoveEventSelfCleansChannel(t *testing.T) {
 		t.Fatal("expected channel to be unlinked after self-remove")
 	}
 
-	if u.getPostIDFromHex("ch1", "001") != "" {
-		t.Fatal("expected per-channel msgMap state cleared after self-remove")
+	u.msgLastMutex.RLock()
+	_, hasCh1 := u.msgLast["ch1"]
+	u.msgLastMutex.RUnlock()
+
+	if hasCh1 {
+		t.Fatal("expected per-channel msgLast state cleared after self-remove")
 	}
 }
 
@@ -3110,7 +3121,7 @@ func TestCmdPartConcurrentLogoutDoesNotPanic(t *testing.T) {
 		t.Fatalf("Join failed: %v", err)
 	}
 
-	_ = u.getMsgCounterHex("ch1", "post1")
+	u.setMsgLast("ch1", "post1", "")
 
 	err = CmdPart(u.Srv, u, &irc.Message{Command: irc.PART, Params: []string{"#general"}})
 	if err != nil {
@@ -3125,7 +3136,11 @@ func TestCmdPartConcurrentLogoutDoesNotPanic(t *testing.T) {
 		t.Fatal("expected channel to be unlinked after real PART")
 	}
 
-	if u.getPostIDFromHex("ch1", "001") != "" {
+	u.msgLastMutex.RLock()
+	_, hasCh1 := u.msgLast["ch1"]
+	u.msgLastMutex.RUnlock()
+
+	if hasCh1 {
 		t.Fatal("expected channel state to be cleared after real PART")
 	}
 }
