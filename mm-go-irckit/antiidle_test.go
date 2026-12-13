@@ -584,3 +584,66 @@ func TestRunAntiIdleStopsCleanly(t *testing.T) {
 		t.Fatal("runAntiIdle did not exit after context cancellation")
 	}
 }
+
+type errorStatusTestBridge struct {
+	*replayTestBridge
+
+	status string
+	err    error
+}
+
+func (b *errorStatusTestBridge) StatusUser(_ context.Context, _ string) (string, error) {
+	return b.status, b.err
+}
+
+func TestNotifyOwnStatus(t *testing.T) {
+	br := &refreshableTestBridge{
+		replayTestBridge: &replayTestBridge{protocol: serviceMattermost},
+		initialStatus:    statusAway,
+	}
+	u, rc := newRecordingTestUserBridge(t, "", br.replayTestBridge)
+	u.br = br
+
+	u.notifyOwnStatus(t.Context())
+	assert.Contains(t, rc.take(), ":Mattermost NOTICE * :*** Remote status: away")
+
+	// Nil bridge returns silently.
+	u.br = nil
+	u.notifyOwnStatus(t.Context())
+	assert.Empty(t, rc.take())
+
+	// Error or empty status returns silently.
+	u.br = &errorStatusTestBridge{
+		replayTestBridge: &replayTestBridge{protocol: serviceMattermost},
+		err:              errors.New("unsupported"),
+	}
+	u.notifyOwnStatus(t.Context())
+	assert.Empty(t, rc.take())
+
+	u.br = &errorStatusTestBridge{
+		replayTestBridge: &replayTestBridge{protocol: serviceMattermost},
+		status:           "",
+	}
+	u.notifyOwnStatus(t.Context())
+	assert.Empty(t, rc.take())
+}
+
+func TestHandleBridgeReconnectNotifiesOwnStatus(t *testing.T) {
+	br := &refreshableTestBridge{
+		replayTestBridge: &replayTestBridge{protocol: serviceMattermost},
+		initialStatus:    testStatusDnd,
+	}
+	u, rc := newRecordingTestUserBridge(t, "", br.replayTestBridge)
+	u.br = br
+	u.connState.Store(connStateDisconnected)
+
+	u.handleBridgeReconnect()
+
+	out := rc.take()
+	assert.Contains(t, out, ":Mattermost NOTICE * :*** Reconnected to Mattermost")
+	assert.Contains(t, out, ":Mattermost NOTICE * :*** Remote status: dnd")
+
+	// Second call while already connected must not emit duplicate notices.
+	u.handleBridgeReconnect()
+	assert.Empty(t, rc.take())
+}
