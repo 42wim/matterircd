@@ -1337,29 +1337,28 @@ func permalinkForChannelID(u, toUser *User, target, channelID, dmUserID, rawArg 
 		return
 	}
 
-	if len(rawID) == 3 && isAllInAlphabet(rawID, "0123456789abcdef") {
-		postID := u.getPostIDFromHex(channelID, rawID)
-		if postID == "" && dmUserID != "" {
-			postID = u.getPostIDFromHex(dmUserID, rawID)
-		}
-
-		if postID == "" {
-			u.MsgUser(toUser, "message ID "+rawID+" not found in "+target)
-			return
-		}
-
-		sendPermalinkReply(u, toUser, channelID, postID, "")
-
+	postID, ambErr := u.resolveShortID(channelID, rawID)
+	if ambErr != nil {
+		u.MsgUser(toUser, ambErr.Error())
 		return
 	}
 
-	var postID string
-	if resolver, ok := u.br.(interface {
-		ResolvePostID(channelID, rawID string) string
-	}); ok {
-		postID = resolver.ResolvePostID(channelID, rawID)
-	} else {
-		postID = u.br.NormalizePostID(rawID)
+	if postID == "" && dmUserID != "" {
+		postID, ambErr = u.resolveShortID(dmUserID, rawID)
+		if ambErr != nil {
+			u.MsgUser(toUser, ambErr.Error())
+			return
+		}
+	}
+
+	if postID == "" {
+		if resolver, ok := u.br.(interface {
+			ResolvePostID(channelID, rawID string) string
+		}); ok {
+			postID = resolver.ResolvePostID(channelID, rawID)
+		} else {
+			postID = u.br.NormalizePostID(rawID)
+		}
 	}
 
 	if postID == "" {

@@ -776,8 +776,9 @@ func (u *User) resolveTargetChannelID(target string) string {
 
 func (u *User) threadPrefixFor(target, text string) string {
 	if strings.HasPrefix(text, "@@") {
-		if resolver, ok := u.postIDResolver(); ok {
-			text = resolvePostIDRefs(resolver, u.resolveTargetChannelID(target), text)
+		resolved, err := u.resolvePostIDRefs(u.postIDResolver(), u.resolveTargetChannelID(target), text)
+		if err == nil {
+			text = resolved
 		}
 	}
 
@@ -966,9 +967,14 @@ func (u *User) Decode() {
 				// messages to the service bots): they are not text to post, so they must not
 				// get merged with the lines around them or wait for the timer.
 				checkTrailing := msg.Trailing
+				ambiguousRef := false
+
 				if msg.Command == irc.PRIVMSG && len(msg.Params) > 0 && hasPostIDRefPrefix(msg.Trailing) && !u.isActiveServiceBot(msg.Params[0]) {
-					if resolver, ok := u.postIDResolver(); ok {
-						checkTrailing = resolvePostIDRefs(resolver, u.resolveTargetChannelID(msg.Params[0]), msg.Trailing)
+					resolved, err := u.resolvePostIDRefs(u.postIDResolver(), u.resolveTargetChannelID(msg.Params[0]), msg.Trailing)
+					if err == nil {
+						checkTrailing = resolved
+					} else if isAmbiguousPostIDErr(err) {
+						ambiguousRef = true
 					}
 				}
 
@@ -976,6 +982,7 @@ func (u *User) Decode() {
 					len(msg.Params) == 0 ||
 					u.isActiveServiceBot(msg.Params[0]) ||
 					strings.HasPrefix(msg.Trailing, "\x01") ||
+					ambiguousRef ||
 					u.matchesModifyMsg(checkTrailing) ||
 					(strings.HasPrefix(checkTrailing, "@@") && parseReactionToMsgRegExp.MatchString(checkTrailing)) {
 					logger.Trace("flushing buffer because of QUIT, PART, CTCP, message modifications, reactions, service bots or a missing target")
