@@ -79,8 +79,9 @@ gops = false
 #SyncAwayStatus = true
 
 # Shorten displayed native message/thread IDs to at least this many characters (auto-extending
-# when a prefix collides with another seen ID in the channel). Preserves Matrix's leading '$'.
-# Can be overridden per bridge section. Set to 0 to display full IDs. (default 0)
+# when a prefix collides with another seen ID in the channel). Matrix's leading '$' is hidden
+# when shortened and re-added transparently on input. Can be overridden per bridge section.
+# Set to 0 to display full IDs. (default 0)
 #ShortenThreadID = 0
 
 # Optional path (or array of paths) to additional TOML file(s) to merge into the config.

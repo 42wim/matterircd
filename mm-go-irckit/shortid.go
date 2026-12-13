@@ -167,17 +167,19 @@ func (u *User) hasOtherIDWithPrefix(channelID, prefix, excludeID string) bool {
 	return found
 }
 
-// shortenThreadID shortens fullID to at least length characters (excluding a
-// leading '$' on Matrix event IDs), auto-extending until unique among seen IDs
-// for the channel.
+// shortenThreadID shortens fullID to at least length characters, stripping any
+// leading '$' prefix (Matrix) for display and auto-extending until unique
+// among seen IDs for the channel.
 func (u *User) shortenThreadID(channelID, fullID string, length int, unicode bool) string {
 	if length <= 0 || fullID == "" {
 		return fullID
 	}
 
-	n := shortIDPrefixOffset(fullID) + length
+	offset := shortIDPrefixOffset(fullID)
+
+	n := offset + length
 	if n >= len(fullID) {
-		return fullID
+		return fullID[offset:]
 	}
 
 	for n < len(fullID) && u.hasOtherIDWithPrefix(channelID, fullID[:n], fullID) {
@@ -185,14 +187,14 @@ func (u *User) shortenThreadID(channelID, fullID string, length int, unicode boo
 	}
 
 	if n >= len(fullID) {
-		return fullID
+		return fullID[offset:]
 	}
 
 	if unicode {
-		return fullID[:n] + "…"
+		return fullID[offset:n] + "…"
 	}
 
-	return fullID[:n]
+	return fullID[offset:n]
 }
 
 func (u *User) seenChannelBucket(tx *bolt.Tx, proto, channelID string) *bolt.Bucket {
@@ -331,6 +333,10 @@ func (u *User) resolveShortID(channelID, raw string) (string, error) {
 	}
 
 	matches, exact := u.collectShortIDMatches(channelID, clean)
+	if len(matches) == 0 && !strings.HasPrefix(clean, "$") && u.currentProtocol() == serviceMatrix {
+		matches, exact = u.collectShortIDMatches(channelID, "$"+clean)
+	}
+
 	if exact || len(matches) == 1 {
 		return matches[0], nil
 	}
@@ -355,10 +361,21 @@ func (u *User) recordSentIDs(channelID, msgID, parentID string, toUser bool) {
 }
 
 func formatAmbiguousIDError(prefix string, matches []string) string {
+	stripDollar := !strings.HasPrefix(prefix, "$")
+
+	normalized := make([]string, len(matches))
+	for i, m := range matches {
+		if stripDollar {
+			normalized[i] = strings.TrimPrefix(m, "$")
+		} else {
+			normalized[i] = m
+		}
+	}
+
 	displayLen := len(prefix) + 2
 
-	for _, m := range matches {
-		for _, other := range matches {
+	for _, m := range normalized {
+		for _, other := range normalized {
 			if m == other {
 				continue
 			}
@@ -372,8 +389,8 @@ func formatAmbiguousIDError(prefix string, matches []string) string {
 		}
 	}
 
-	formatted := make([]string, len(matches))
-	for i, m := range matches {
+	formatted := make([]string, len(normalized))
+	for i, m := range normalized {
 		if displayLen < len(m) {
 			formatted[i] = m[:displayLen]
 		} else {

@@ -38,17 +38,38 @@ func TestShortenThreadIDAndAutoExtend(t *testing.T) {
 		t.Fatalf("expected auto-extended 6d4ml…, got %q", got)
 	}
 
-	// Matrix leading '$' is preserved outside the requested length.
-	u.recordSeenID("ch1", mx1, true)
+	// Matrix leading '$' is stripped on display and re-added transparently on input.
+	mxBr := &replayTestBridge{protocol: serviceMatrix}
+	mxUser, _ := newTestUserBridge(t, "", mxBr)
 
-	if got := u.shortenThreadID("ch1", mx1, 3, false); got != "$AbC" {
-		t.Fatalf("expected $AbC, got %q", got)
+	mxUser.recordSeenID("ch1", mx1, true)
+
+	if got := mxUser.shortenThreadID("ch1", mx1, 3, false); got != "AbC" {
+		t.Fatalf("expected AbC, got %q", got)
 	}
 
-	u.recordSeenID("ch1", mx2, true)
+	mxUser.recordSeenID("ch1", mx2, true)
 
-	if got := u.shortenThreadID("ch1", mx2, 3, false); got != "$AbCdZ" {
-		t.Fatalf("expected auto-extended $AbCdZ, got %q", got)
+	if got := mxUser.shortenThreadID("ch1", mx2, 3, false); got != "AbCdZ" {
+		t.Fatalf("expected auto-extended AbCdZ, got %q", got)
+	}
+
+	resolved, err := mxUser.resolveShortID("ch1", "AbCdZ")
+	if err != nil {
+		t.Fatalf("unexpected error resolving Matrix short ID without '$': %v", err)
+	}
+
+	if resolved != mx2 {
+		t.Fatalf("expected %q, got %q", mx2, resolved)
+	}
+
+	resolvedWithDollar, err := mxUser.resolveShortID("ch1", "$AbCdE")
+	if err != nil {
+		t.Fatalf("unexpected error resolving Matrix short ID with '$': %v", err)
+	}
+
+	if resolvedWithDollar != mx1 {
+		t.Fatalf("expected %q, got %q", mx1, resolvedWithDollar)
 	}
 }
 
