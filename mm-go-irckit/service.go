@@ -1337,13 +1337,28 @@ func permalinkForChannelID(u, toUser *User, target, channelID, dmUserID, rawArg 
 		return
 	}
 
-	var postID string
-	if resolver, ok := u.br.(interface {
-		ResolvePostID(channelID, rawID string) string
-	}); ok {
-		postID = resolver.ResolvePostID(channelID, rawID)
-	} else {
-		postID = u.br.NormalizePostID(rawID)
+	postID, ambErr := u.resolveShortID(channelID, rawID)
+	if ambErr != nil {
+		u.MsgUser(toUser, ambErr.Error())
+		return
+	}
+
+	if postID == "" && dmUserID != "" {
+		postID, ambErr = u.resolveShortID(dmUserID, rawID)
+		if ambErr != nil {
+			u.MsgUser(toUser, ambErr.Error())
+			return
+		}
+	}
+
+	if postID == "" {
+		if resolver, ok := u.br.(interface {
+			ResolvePostID(channelID, rawID string) string
+		}); ok {
+			postID = resolver.ResolvePostID(channelID, rawID)
+		} else {
+			postID = u.br.NormalizePostID(rawID)
+		}
 	}
 
 	if postID == "" {

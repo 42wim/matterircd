@@ -136,6 +136,9 @@ type UserBridge struct {
 	repliedMu      sync.Mutex
 	repliedThreads map[string][]string
 	repliedDirty   bool
+
+	shortIDMu sync.Mutex
+	shortIDs  map[string]*channelShortIDs
 }
 
 type savedSinceSnapshot struct {
@@ -172,6 +175,7 @@ func NewUserBridge(c net.Conn, srv Server, cfg *config.Config, dbs map[string]*b
 	u.replayReady = make(map[string]struct{})
 	u.replayWakeCh = make(chan struct{}, 1)
 	u.repliedThreads = make(map[string][]string)
+	u.shortIDs = make(map[string]*channelShortIDs)
 	u.eventChan = make(chan *bridge.Event, eventChanBufferSize)
 	u.antiIdleWake = make(chan struct{}, 1)
 
@@ -258,6 +262,7 @@ func (u *User) handleEventChan(ctx context.Context, eventChan <-chan *bridge.Eve
 
 				u.flushLastViewedAt()
 				u.flushRepliedThreads()
+				u.flushShortIDs()
 
 				return
 			}
@@ -274,6 +279,7 @@ func (u *User) handleEventChan(ctx context.Context, eventChan <-chan *bridge.Eve
 			// Periodically flush the timestamp to BoltDB
 			u.saveGlobalLastEventTime(u.lastEventTime.Load())
 			u.flushRepliedThreads()
+			u.flushShortIDs()
 			u.pruneExpiredReplayDedup()
 			u.pruneUpdateCounter()
 
@@ -282,6 +288,7 @@ func (u *User) handleEventChan(ctx context.Context, eventChan <-chan *bridge.Eve
 			u.saveGlobalLastEventTime(u.lastEventTime.Load())
 			u.flushLastViewedAt()
 			u.flushRepliedThreads()
+			u.flushShortIDs()
 
 			return
 		}
@@ -947,13 +954,18 @@ func (u *User) handleDirectMessageEvent(sessionGen uint64, event *bridge.DirectM
 		if event.Sender.Me {
 			prefixUser = event.Receiver.User
 		}
+
+		dmKey := cmp.Or(event.ChannelID, prefixUser)
+		u.recordSeenID(dmKey, event.ParentID, false)
+		u.recordSeenID(dmKey, event.MessageID, isNewPostEvent(event.Event))
+
 		// Block quotes
 		trimmedText := strings.TrimLeft(text, " \t")
 		if !disableMarkdown && strings.HasPrefix(trimmedText, blockQuoteCharDefault) && blockQuoteChar != blockQuoteCharDefault {
 			text = strings.Replace(text, blockQuoteCharDefault, blockQuoteChar, 1)
 		}
 
-		text, prefix, suffix, showContext, maxlen = u.handleMessageThreadContext(prefixUser, event.MessageID, event.ParentID, event.Event, text)
+		text, prefix, suffix, showContext, maxlen = u.handleMessageThreadContext(dmKey, event.MessageID, event.ParentID, event.Event, text)
 	}
 
 	trimmedBlockQuoteDefault := strings.TrimSpace(blockQuoteCharDefault)
@@ -1399,6 +1411,9 @@ func (u *User) handleChannelMessageEvent(sessionGen uint64, event *bridge.Channe
 	} else {
 		u.applyRepliedHighlight(event)
 	}
+
+	u.recordSeenID(event.ChannelID, event.ParentID, false)
+	u.recordSeenID(event.ChannelID, event.MessageID, isNewPostEvent(event.Event))
 
 	disableMarkdown := u.br.FormatterConfig().DisableMarkdown
 	blockQuoteChar, codeBlockPrefix := u.getMarkdownBlockCodePrefix()
@@ -4280,16 +4295,25 @@ func (u *User) prefixContextFor(br bridge.Bridger, channelID, messageID, parentI
 
 	tc := brCfg.ThreadContext
 	colorMode := brCfg.ThreadContextColor
+	shortenLen := brCfg.ShortenThreadID
+	useUnicode := br.FormatterConfig().Unicode
+
+	u.recordSeenID(channelID, parentID, false)
+	u.recordSeenID(channelID, messageID, isNewPostEvent(event))
+
+	shortMsgID := u.shortenThreadID(channelID, messageID, shortenLen, useUnicode)
 
 	if parentID == "" {
-		return formatSingleThreadContext(colorMode, "@@", messageID, messageID)
+		return formatSingleThreadContext(colorMode, "@@", shortMsgID, messageID)
 	}
+
+	shortParentID := u.shortenThreadID(channelID, parentID, shortenLen, useUnicode)
 
 	if !strings.HasSuffix(tc, "+post") || parentID == messageID {
-		return formatSingleThreadContext(colorMode, prefixChar+"@@", parentID, parentID)
+		return formatSingleThreadContext(colorMode, prefixChar+"@@", shortParentID, parentID)
 	}
 
-	return formatDualThreadContext(colorMode, prefixChar, "@@"+parentID, "@@"+messageID, parentID, messageID)
+	return formatDualThreadContext(colorMode, prefixChar, "@@"+shortParentID, "@@"+shortMsgID, parentID, messageID)
 }
 
 // currentBridge returns the bridge we're logged in to, nil when we're not.
@@ -4782,6 +4806,7 @@ func (u *User) clearChannelState(channelID string) {
 
 	u.cancelDeferredAutoView(channelID)
 	u.clearChannelReplayGate(channelID)
+	u.clearChannelShortIDs(channelID)
 }
 
 func (u *User) resetSessionState() {
@@ -4801,6 +4826,7 @@ func (u *User) resetSessionState() {
 	u.dmTopicMu.Unlock()
 
 	u.clearRepliedThreadsCache()
+	u.clearAllShortIDs()
 }
 
 func (u *User) currentLastViewedTarget() (lastViewedTarget, bool) {

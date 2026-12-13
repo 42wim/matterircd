@@ -776,8 +776,9 @@ func (u *User) resolveTargetChannelID(target string) string {
 
 func (u *User) threadPrefixFor(target, text string) string {
 	if strings.HasPrefix(text, "@@") {
-		if resolver, ok := u.postIDResolver(); ok {
-			text = resolvePostIDRefs(resolver, u.resolveTargetChannelID(target), text)
+		resolved, err := u.resolvePostIDRefs(u.postIDResolver(), u.resolveTargetChannelID(target), text)
+		if err == nil {
+			text = resolved
 		}
 	}
 
@@ -967,8 +968,9 @@ func (u *User) Decode() {
 				// get merged with the lines around them or wait for the timer.
 				checkTrailing := msg.Trailing
 				if msg.Command == irc.PRIVMSG && len(msg.Params) > 0 && hasPostIDRefPrefix(msg.Trailing) && !u.isActiveServiceBot(msg.Params[0]) {
-					if resolver, ok := u.postIDResolver(); ok {
-						checkTrailing = resolvePostIDRefs(resolver, u.resolveTargetChannelID(msg.Params[0]), msg.Trailing)
+					resolved, err := u.resolvePostIDRefs(u.postIDResolver(), u.resolveTargetChannelID(msg.Params[0]), msg.Trailing)
+					if err == nil {
+						checkTrailing = resolved
 					}
 				}
 

@@ -1,0 +1,153 @@
+package irckit
+
+import (
+	"path/filepath"
+	"strings"
+	"testing"
+
+	bolt "go.etcd.io/bbolt"
+)
+
+func TestShortenThreadIDAndAutoExtend(t *testing.T) {
+	br := &replayTestBridge{protocol: serviceMattermost}
+	u, _ := newTestUserBridge(t, "", br)
+
+	id1 := "6d4ml89abc1234567890abcdef"
+	id2 := "6d4mx99def1234567890abcdef"
+	mx1 := "$AbCdEfGhIjKlMnOpQrStUvWxYz0123456789abcdef"
+	mx2 := "$AbCdZzGhIjKlMnOpQrStUvWxYz0123456789abcdef"
+
+	u.recordSeenID("ch1", id1, true)
+
+	if got := u.shortenThreadID("ch1", id1, 3, false); got != "6d4" {
+		t.Fatalf("expected 6d4, got %q", got)
+	}
+
+	if got := u.shortenThreadID("ch1", id1, 3, true); got != "6d4…" {
+		t.Fatalf("expected 6d4…, got %q", got)
+	}
+
+	// Recording a colliding ID causes auto-extension to the shortest unique prefix.
+	u.recordSeenID("ch1", id2, true)
+
+	if got := u.shortenThreadID("ch1", id2, 3, false); got != "6d4mx" {
+		t.Fatalf("expected auto-extended 6d4mx, got %q", got)
+	}
+
+	if got := u.shortenThreadID("ch1", id1, 3, true); got != "6d4ml…" {
+		t.Fatalf("expected auto-extended 6d4ml…, got %q", got)
+	}
+
+	// Matrix leading '$' is preserved outside the requested length.
+	u.recordSeenID("ch1", mx1, true)
+
+	if got := u.shortenThreadID("ch1", mx1, 3, false); got != "$AbC" {
+		t.Fatalf("expected $AbC, got %q", got)
+	}
+
+	u.recordSeenID("ch1", mx2, true)
+
+	if got := u.shortenThreadID("ch1", mx2, 3, false); got != "$AbCdZ" {
+		t.Fatalf("expected auto-extended $AbCdZ, got %q", got)
+	}
+}
+
+func TestResolveShortIDUniqueAndAmbiguous(t *testing.T) {
+	br := &replayTestBridge{protocol: serviceMattermost}
+	u, _ := newTestUserBridge(t, "", br)
+
+	id1 := "6d4ml89abc1234567890abcdef"
+	id2 := "6d4mx99def1234567890abcdef"
+
+	u.recordSeenID("ch1", id1, true)
+	u.recordSeenID("ch1", id2, true)
+
+	got, err := u.resolveShortID("ch1", "6d4ml…")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	if got != id1 {
+		t.Fatalf("expected %q, got %q", id1, got)
+	}
+
+	_, err = u.resolveShortID("ch1", "6d4")
+	if !isAmbiguousPostIDErr(err) {
+		t.Fatalf("expected AmbiguousPostIDError, got %v", err)
+	}
+
+	if !strings.Contains(err.Error(), "6d4ml") || !strings.Contains(err.Error(), "6d4mx") {
+		t.Fatalf("expected both colliding candidates in error, got %q", err.Error())
+	}
+
+	rewritten, err := u.resolvePostIDRefs(nil, "ch1", "@@6d4ml hello")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	if rewritten != "@@"+id1+" hello" {
+		t.Fatalf("expected rewritten reply, got %q", rewritten)
+	}
+
+	rewritten, err = u.resolvePostIDRefs(nil, "ch1", "s/6d4mx/fixed")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	if rewritten != "s/"+id2+"/fixed" {
+		t.Fatalf("expected rewritten modify, got %q", rewritten)
+	}
+
+	_, err = u.resolvePostIDRefs(nil, "ch1", "@@6d4 hello")
+	if !isAmbiguousPostIDErr(err) {
+		t.Fatalf("expected ambiguity error from resolvePostIDRefs, got %v", err)
+	}
+}
+
+func TestShortIDDeliveredTrackingAndBoltDBPersistence(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "shortid.db")
+
+	db, err := bolt.Open(dbPath, 0o600, nil)
+	if err != nil {
+		t.Fatalf("bolt.Open: %v", err)
+	}
+	defer db.Close()
+
+	br := &replayTestBridge{protocol: serviceMattermost}
+	u, _ := newTestUserBridge(t, "", br)
+	u.lastViewedDBs = map[string]*bolt.DB{serviceMattermost: db}
+
+	parentID := "parent1234567890abcdefghij"
+	childID := "child9876543210abcdefghijk"
+
+	// Indexing parentID does not mark it delivered until the message itself arrives.
+	u.recordSeenID("ch1", parentID, false)
+	u.recordSeenID("ch1", childID, true)
+
+	if u.hasDeliveredID("ch1", parentID) {
+		t.Fatal("expected parentID not to be marked delivered")
+	}
+
+	if !u.hasDeliveredID("ch1", childID) {
+		t.Fatal("expected childID to be marked delivered")
+	}
+
+	u.recordSeenID("ch1", parentID, true)
+
+	if !u.hasDeliveredID("ch1", parentID) {
+		t.Fatal("expected parentID to be marked delivered after message delivery")
+	}
+
+	// Flush to BoltDB, clear in-memory cache, and verify resolution still works from BoltDB.
+	u.flushShortIDs()
+	u.clearAllShortIDs()
+
+	got, err := u.resolveShortID("ch1", "parent")
+	if err != nil {
+		t.Fatalf("unexpected error resolving from BoltDB: %v", err)
+	}
+
+	if got != parentID {
+		t.Fatalf("expected %q from BoltDB, got %q", parentID, got)
+	}
+}

@@ -1,0 +1,540 @@
+package irckit
+
+import (
+	"bytes"
+	"cmp"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+	"time"
+
+	bolt "go.etcd.io/bbolt"
+)
+
+const (
+	shortIDMemLimit        = 4096
+	shortIDDBLimit         = 8192
+	shortIDMinPrefix       = 2
+	shortIDMaxAmbigMatches = 5
+)
+
+type shortIDEntry struct {
+	seenAt    int64
+	delivered bool
+}
+
+type channelShortIDs struct {
+	entries map[string]shortIDEntry
+	order   []string
+	dirty   map[string]int64
+}
+
+// AmbiguousPostIDError is returned when a shortened post/thread ID matches
+// more than one seen message ID.
+type AmbiguousPostIDError struct {
+	Prefix  string
+	Matches []string
+}
+
+func (e *AmbiguousPostIDError) Error() string {
+	return formatAmbiguousIDError(e.Prefix, e.Matches)
+}
+
+func seenIDsBucketName(proto string) []byte {
+	return []byte("__seen_ids_" + proto + "__")
+}
+
+func shortIDPrefixOffset(id string) int {
+	if strings.HasPrefix(id, "$") {
+		return 1
+	}
+
+	return 0
+}
+
+func (u *User) recordSeenID(channelID, fullID string, delivered bool) {
+	if u == nil || channelID == "" || fullID == "" {
+		return
+	}
+
+	now := time.Now().UnixMilli()
+
+	u.shortIDMu.Lock()
+	defer u.shortIDMu.Unlock()
+
+	if u.shortIDs == nil {
+		u.shortIDs = make(map[string]*channelShortIDs)
+	}
+
+	ch := u.shortIDs[channelID]
+	if ch == nil {
+		ch = &channelShortIDs{
+			entries: make(map[string]shortIDEntry),
+			dirty:   make(map[string]int64),
+		}
+		u.shortIDs[channelID] = ch
+	}
+
+	if existing, ok := ch.entries[fullID]; ok {
+		if delivered && !existing.delivered {
+			existing.delivered = true
+			existing.seenAt = now
+			ch.entries[fullID] = existing
+		}
+
+		return
+	}
+
+	ch.entries[fullID] = shortIDEntry{seenAt: now, delivered: delivered}
+	ch.order = append(ch.order, fullID)
+	ch.dirty[fullID] = now
+
+	if len(ch.order) > shortIDMemLimit {
+		evict := len(ch.order) - shortIDMemLimit
+		for _, oldID := range ch.order[:evict] {
+			delete(ch.entries, oldID)
+		}
+
+		ch.order = slices.Clone(ch.order[evict:])
+	}
+}
+
+func (u *User) hasDeliveredID(channelID, msgID string) bool {
+	if u == nil || channelID == "" || msgID == "" {
+		return false
+	}
+
+	u.shortIDMu.Lock()
+	defer u.shortIDMu.Unlock()
+
+	ch := u.shortIDs[channelID]
+	if ch == nil {
+		return false
+	}
+
+	entry, ok := ch.entries[msgID]
+
+	return ok && entry.delivered
+}
+
+func (u *User) hasOtherIDWithPrefix(channelID, prefix, excludeID string) bool {
+	u.shortIDMu.Lock()
+
+	if ch := u.shortIDs[channelID]; ch != nil {
+		for id := range ch.entries {
+			if id != excludeID && strings.HasPrefix(id, prefix) {
+				u.shortIDMu.Unlock()
+				return true
+			}
+		}
+	}
+
+	u.shortIDMu.Unlock()
+
+	db := u.getDB()
+	if db == nil {
+		return false
+	}
+
+	proto := u.currentProtocol()
+	if proto == "" {
+		return false
+	}
+
+	var found bool
+
+	_ = db.View(func(tx *bolt.Tx) error {
+		b := u.seenChannelBucket(tx, proto, channelID)
+		if b == nil {
+			return nil
+		}
+
+		prefixBytes := []byte(prefix)
+		c := b.Cursor()
+
+		for k, _ := c.Seek(prefixBytes); k != nil && bytes.HasPrefix(k, prefixBytes); k, _ = c.Next() {
+			if string(k) != excludeID {
+				found = true
+				return nil
+			}
+		}
+
+		return nil
+	})
+
+	return found
+}
+
+// shortenThreadID shortens fullID to at least length characters (excluding a
+// leading '$' on Matrix event IDs), auto-extending until unique among seen IDs
+// for the channel.
+func (u *User) shortenThreadID(channelID, fullID string, length int, unicode bool) string {
+	if length <= 0 || fullID == "" {
+		return fullID
+	}
+
+	n := shortIDPrefixOffset(fullID) + length
+	if n >= len(fullID) {
+		return fullID
+	}
+
+	for n < len(fullID) && u.hasOtherIDWithPrefix(channelID, fullID[:n], fullID) {
+		n++
+	}
+
+	if n >= len(fullID) {
+		return fullID
+	}
+
+	if unicode {
+		return fullID[:n] + "…"
+	}
+
+	return fullID[:n]
+}
+
+func (u *User) seenChannelBucket(tx *bolt.Tx, proto, channelID string) *bolt.Bucket {
+	userBucket := tx.Bucket(u.dbBucketName())
+	if userBucket == nil {
+		return nil
+	}
+
+	root := userBucket.Bucket(seenIDsBucketName(proto))
+	if root == nil {
+		return nil
+	}
+
+	return root.Bucket([]byte(channelID))
+}
+
+func (u *User) collectShortIDMatches(channelID, prefix string) ([]string, bool) {
+	seen := make(map[string]struct{}, shortIDMaxAmbigMatches)
+	matches := make([]string, 0, shortIDMaxAmbigMatches)
+
+	addMatch := func(id string) bool {
+		if id == prefix {
+			matches = []string{id}
+			return true
+		}
+
+		if _, dup := seen[id]; dup {
+			return false
+		}
+
+		seen[id] = struct{}{}
+		matches = append(matches, id)
+
+		return len(matches) >= shortIDMaxAmbigMatches
+	}
+
+	u.shortIDMu.Lock()
+
+	for chID, ch := range u.shortIDs {
+		if channelID != "" && chID != channelID {
+			continue
+		}
+
+		if _, exact := ch.entries[prefix]; exact {
+			u.shortIDMu.Unlock()
+			return []string{prefix}, true
+		}
+
+		for id := range ch.entries {
+			if strings.HasPrefix(id, prefix) {
+				if addMatch(id) {
+					u.shortIDMu.Unlock()
+					return matches, len(matches) == 1 && matches[0] == prefix
+				}
+			}
+		}
+	}
+
+	u.shortIDMu.Unlock()
+
+	u.scanShortIDsDB(channelID, prefix, addMatch)
+
+	return matches, len(matches) == 1 && matches[0] == prefix
+}
+
+func (u *User) scanShortIDsDB(channelID, prefix string, addMatch func(string) bool) {
+	db := u.getDB()
+	if db == nil {
+		return
+	}
+
+	proto := u.currentProtocol()
+	if proto == "" {
+		return
+	}
+
+	prefixBytes := []byte(prefix)
+
+	scanBucket := func(b *bolt.Bucket) bool {
+		c := b.Cursor()
+		for k, _ := c.Seek(prefixBytes); k != nil && bytes.HasPrefix(k, prefixBytes); k, _ = c.Next() {
+			if addMatch(string(k)) {
+				return true
+			}
+		}
+
+		return false
+	}
+
+	_ = db.View(func(tx *bolt.Tx) error {
+		userBucket := tx.Bucket(u.dbBucketName())
+		if userBucket == nil {
+			return nil
+		}
+
+		root := userBucket.Bucket(seenIDsBucketName(proto))
+		if root == nil {
+			return nil
+		}
+
+		if channelID != "" {
+			if chBucket := root.Bucket([]byte(channelID)); chBucket != nil {
+				scanBucket(chBucket)
+			}
+
+			return nil
+		}
+
+		c := root.Cursor()
+		for k, v := c.First(); k != nil; k, v = c.Next() {
+			if v != nil {
+				continue
+			}
+
+			if chBucket := root.Bucket(k); chBucket != nil && scanBucket(chBucket) {
+				return nil
+			}
+		}
+
+		return nil
+	})
+}
+
+func (u *User) resolveShortID(channelID, raw string) (string, error) {
+	if u == nil {
+		return "", nil
+	}
+
+	clean := strings.TrimSuffix(strings.TrimSpace(raw), "…")
+	if clean == "" || clean == "!!" || clean == "!$" {
+		return "", nil
+	}
+
+	if len(clean) < shortIDPrefixOffset(clean)+shortIDMinPrefix {
+		return "", nil
+	}
+
+	matches, exact := u.collectShortIDMatches(channelID, clean)
+	if exact || len(matches) == 1 {
+		return matches[0], nil
+	}
+
+	if len(matches) > 1 {
+		slices.Sort(matches)
+
+		return "", &AmbiguousPostIDError{Prefix: clean, Matches: matches}
+	}
+
+	return "", nil
+}
+
+func (u *User) recordSentIDs(channelID, msgID, parentID string, toUser bool) {
+	key := channelID
+	if toUser && u.br != nil {
+		key = cmp.Or(u.br.GetChannelID(u.ctx, channelID, ""), channelID)
+	}
+
+	u.recordSeenID(key, parentID, false)
+	u.recordSeenID(key, msgID, true)
+}
+
+func formatAmbiguousIDError(prefix string, matches []string) string {
+	displayLen := len(prefix) + 2
+
+	for _, m := range matches {
+		for _, other := range matches {
+			if m == other {
+				continue
+			}
+
+			common := 0
+			for common < len(m) && common < len(other) && m[common] == other[common] {
+				common++
+			}
+
+			displayLen = max(displayLen, common+1)
+		}
+	}
+
+	formatted := make([]string, len(matches))
+	for i, m := range matches {
+		if displayLen < len(m) {
+			formatted[i] = m[:displayLen]
+		} else {
+			formatted[i] = m
+		}
+	}
+
+	return fmt.Sprintf("ambiguous ID %q matches: %s (use more characters)", prefix, strings.Join(formatted, ", "))
+}
+
+func (u *User) takeDirtyShortIDs() map[string]map[string]int64 {
+	u.shortIDMu.Lock()
+	defer u.shortIDMu.Unlock()
+
+	var pending map[string]map[string]int64
+
+	for chID, ch := range u.shortIDs {
+		if len(ch.dirty) == 0 {
+			continue
+		}
+
+		if pending == nil {
+			pending = make(map[string]map[string]int64)
+		}
+
+		pending[chID] = ch.dirty
+		ch.dirty = make(map[string]int64)
+	}
+
+	return pending
+}
+
+func (u *User) flushShortIDs() {
+	pending := u.takeDirtyShortIDs()
+	if len(pending) == 0 {
+		return
+	}
+
+	db := u.getDB()
+	if db == nil {
+		return
+	}
+
+	proto := u.currentProtocol()
+	if proto == "" {
+		return
+	}
+
+	err := db.Update(func(tx *bolt.Tx) error {
+		userBucket, err2 := tx.CreateBucketIfNotExists(u.dbBucketName())
+		if err2 != nil {
+			return err2
+		}
+
+		root, err2 := userBucket.CreateBucketIfNotExists(seenIDsBucketName(proto))
+		if err2 != nil {
+			return err2
+		}
+
+		var tsBuf [8]byte
+
+		for chID, entries := range pending {
+			chBucket, err2 := root.CreateBucketIfNotExists([]byte(chID))
+			if err2 != nil {
+				return err2
+			}
+
+			for id, seenAt := range entries {
+				binary.LittleEndian.PutUint64(tsBuf[:], uint64(max(seenAt, 0)))
+
+				err2 = chBucket.Put([]byte(id), tsBuf[:])
+				if err2 != nil {
+					return err2
+				}
+			}
+
+			pruneSeenChannelBucket(chBucket, shortIDDBLimit)
+		}
+
+		return nil
+	})
+	if err != nil {
+		logger.Debugf("short IDs flush failed: %v", err)
+		u.requeueDirtyShortIDs(pending)
+	}
+}
+
+func (u *User) requeueDirtyShortIDs(pending map[string]map[string]int64) {
+	u.shortIDMu.Lock()
+	defer u.shortIDMu.Unlock()
+
+	for chID, entries := range pending {
+		ch := u.shortIDs[chID]
+		if ch == nil {
+			continue
+		}
+
+		for id, seenAt := range entries {
+			if _, exists := ch.dirty[id]; !exists {
+				ch.dirty[id] = seenAt
+			}
+		}
+	}
+}
+
+func pruneSeenChannelBucket(b *bolt.Bucket, limit int) {
+	if b.Stats().KeyN <= limit {
+		return
+	}
+
+	type kv struct {
+		key    []byte
+		seenAt uint64
+	}
+
+	all := make([]kv, 0, b.Stats().KeyN)
+
+	c := b.Cursor()
+	for k, v := c.First(); k != nil; k, v = c.Next() {
+		var ts uint64
+		if len(v) == 8 {
+			ts = binary.LittleEndian.Uint64(v)
+		}
+
+		all = append(all, kv{key: bytes.Clone(k), seenAt: ts})
+	}
+
+	if len(all) <= limit {
+		return
+	}
+
+	slices.SortFunc(all, func(a, b kv) int {
+		if a.seenAt < b.seenAt {
+			return -1
+		}
+
+		if a.seenAt > b.seenAt {
+			return 1
+		}
+
+		return bytes.Compare(a.key, b.key)
+	})
+
+	for _, item := range all[:len(all)-limit] {
+		_ = b.Delete(item.key)
+	}
+}
+
+func (u *User) clearChannelShortIDs(channelID string) {
+	u.shortIDMu.Lock()
+	delete(u.shortIDs, channelID)
+	u.shortIDMu.Unlock()
+}
+
+func (u *User) clearAllShortIDs() {
+	u.shortIDMu.Lock()
+	clear(u.shortIDs)
+	u.shortIDMu.Unlock()
+}
+
+func isAmbiguousPostIDErr(err error) bool {
+	var ambErr *AmbiguousPostIDError
+	return errors.As(err, &ambErr)
+}

@@ -112,8 +112,9 @@ type GlobalConfig struct {
 	DisableSendTyping bool
 	ServerTime        bool
 
-	AwayCooldown   time.Duration
-	SyncAwayStatus bool
+	AwayCooldown    time.Duration
+	SyncAwayStatus  bool
+	ShortenThreadID int
 }
 
 type BridgeConfig struct {
@@ -135,6 +136,7 @@ type BridgeConfig struct {
 	SuffixContext      bool
 	ThreadContext      string
 	ThreadContextColor string
+	ShortenThreadID    int
 	ReplyPrefix        string
 	ShowContextMulti   bool
 
@@ -344,6 +346,11 @@ type MastodonConfig struct {
 }
 
 func (c *Config) buildBridgeConfig(section string) BridgeConfig {
+	shortenThreadID := c.v.GetInt("ShortenThreadID")
+	if c.v.IsSet(section + ".ShortenThreadID") {
+		shortenThreadID = c.v.GetInt(section + ".ShortenThreadID")
+	}
+
 	return BridgeConfig{
 		Disable:  c.v.GetBool(section + ".Disable"),
 		Restrict: append([]string(nil), c.v.GetStringSlice(section+".Restrict")...),
@@ -363,6 +370,7 @@ func (c *Config) buildBridgeConfig(section string) BridgeConfig {
 		ShowContextMulti:   c.v.GetBool(section + ".ShowContextMulti"),
 		ThreadContext:      c.v.GetString(section + ".ThreadContext"),
 		ThreadContextColor: c.v.GetString(section + ".ThreadContextColor"),
+		ShortenThreadID:    shortenThreadID,
 		ReplyPrefix:        c.v.GetString(section + ".ReplyPrefix"),
 
 		QuoteThreaded: c.v.GetBool(section + ".QuoteThreaded"),
@@ -612,8 +620,9 @@ func (c *Config) buildRuntimeCfg() *RuntimeConfig {
 			DisableSendTyping: c.v.GetBool("DisableSendTyping"),
 			ServerTime:        c.v.GetBool("ServerTime"),
 
-			AwayCooldown:   c.v.GetDuration("AwayCooldown"),
-			SyncAwayStatus: c.v.GetBool("SyncAwayStatus"),
+			AwayCooldown:    c.v.GetDuration("AwayCooldown"),
+			SyncAwayStatus:  c.v.GetBool("SyncAwayStatus"),
+			ShortenThreadID: c.v.GetInt("ShortenThreadID"),
 		},
 
 		AI: aiCfg,

@@ -842,11 +842,16 @@ func CmdPrivMsg(s Server, u *User, msg *irc.Message) error {
 	resolvedTrailing := origTrailing
 
 	if hasPostIDRefPrefix(msg.Trailing) {
-		if resolver, ok := u.postIDResolver(); ok {
-			if toUser, isUser := s.HasUser(query); !isUser || !isServiceUser(toUser) {
-				resolvedTrailing = resolvePostIDRefs(resolver, getTargetChannelID(s, u, query), msg.Trailing)
-				msg.Trailing = resolvedTrailing
+		if toUser, isUser := s.HasUser(query); !isUser || !isServiceUser(toUser) {
+			var ambErr error
+
+			resolvedTrailing, ambErr = u.resolvePostIDRefs(u.postIDResolver(), getTargetChannelID(s, u, query), msg.Trailing)
+			if ambErr != nil {
+				sendDeliveryError(s, u, query, ambErr.Error())
+				return nil
 			}
+
+			msg.Trailing = resolvedTrailing
 		}
 	}
 
@@ -910,6 +915,7 @@ func CmdPrivMsg(s Server, u *User, msg *irc.Message) error {
 
 		u.touchActivity()
 		u.setMsgLast(ch.ID(), msgID, "")
+		u.recordSeenID(ch.ID(), msgID, true)
 		u.addRepliedThread(ch.ID(), msgID)
 		u.saveLastViewedAt(ch.ID())
 
@@ -1082,19 +1088,28 @@ func hasPostIDRefPrefix(s string) bool {
 	return strings.HasPrefix(s, "@@") || strings.HasPrefix(s, ">") || strings.HasPrefix(s, "s/")
 }
 
-func (u *User) postIDResolver() (bridge.PostIDResolver, bool) {
+func (u *User) postIDResolver() bridge.PostIDResolver {
 	if u == nil {
-		return nil, false
+		return nil
 	}
 
-	resolver, ok := u.currentBridge().(bridge.PostIDResolver)
+	resolver, _ := u.currentBridge().(bridge.PostIDResolver)
 
-	return resolver, ok
+	return resolver
 }
 
 func resolveBridgePostID(u *User, channelID, rawID string) string {
 	if u == nil {
 		return ""
+	}
+
+	resolved, err := u.resolveShortID(channelID, rawID)
+	if err != nil {
+		return ""
+	}
+
+	if resolved != "" {
+		return resolved
 	}
 
 	br := u.currentBridge()
@@ -1119,20 +1134,37 @@ func splitFirstToken(s string) (string, string) {
 	return s, ""
 }
 
-func resolvePostIDToken(resolver bridge.PostIDResolver, channelID, tok string) string {
+func (u *User) resolvePostIDToken(resolver bridge.PostIDResolver, channelID, tok string) (string, error) {
 	if tok == "" || tok == "!!" || tok == "!$" {
-		return ""
+		return "", nil
+	}
+
+	shortResolved, err := u.resolveShortID(channelID, tok)
+	if err != nil {
+		return "", err
+	}
+
+	if shortResolved != "" {
+		if shortResolved == tok {
+			return "", nil
+		}
+
+		return shortResolved, nil
+	}
+
+	if resolver == nil {
+		return "", nil
 	}
 
 	resolved := resolver.ResolvePostID(channelID, tok)
 	if resolved == "" || resolved == tok {
-		return ""
+		return "", nil
 	}
 
-	return resolved
+	return resolved, nil
 }
 
-func resolveModifyPostIDRef(resolver bridge.PostIDResolver, channelID, text string) string {
+func (u *User) resolveModifyPostIDRef(resolver bridge.PostIDResolver, channelID, text string) (string, error) {
 	rest := text[2:]
 
 	end := len(rest)
@@ -1152,56 +1184,76 @@ func resolveModifyPostIDRef(resolver bridge.PostIDResolver, channelID, text stri
 
 		tok := rest[:i]
 		if tok == "!!" {
-			return text
+			return text, nil
 		}
 
-		resolved := resolver.ResolvePostID(channelID, tok)
+		resolved, err := u.resolveShortID(channelID, tok)
+		if err != nil {
+			return text, err
+		}
+
+		if resolved == "" && resolver != nil {
+			resolved = resolver.ResolvePostID(channelID, tok)
+		}
+
 		if resolved == "" {
 			continue
 		}
 
 		if resolved == tok {
-			return text
+			return text, nil
 		}
 
-		return "s/" + resolved + rest[i:]
+		return "s/" + resolved + rest[i:], nil
 	}
 
-	return text
+	return text, nil
 }
 
-func resolveQuotePostIDRef(resolver bridge.PostIDResolver, channelID, text string) string {
+func (u *User) resolveQuotePostIDRef(resolver bridge.PostIDResolver, channelID, text string) (string, error) {
 	rest := stripQuoteLimitPrefix(text[1:])
 
 	after, ok := strings.CutPrefix(rest, "@@")
 	if !ok {
-		return text
+		return text, nil
 	}
 
 	tok, tail := splitFirstToken(after)
-	if resolved := resolvePostIDToken(resolver, channelID, tok); resolved != "" {
-		return text[:len(text)-len(after)] + resolved + tail
+
+	resolved, err := u.resolvePostIDToken(resolver, channelID, tok)
+	if err != nil {
+		return text, err
 	}
 
-	return text
+	if resolved != "" {
+		return text[:len(text)-len(after)] + resolved + tail, nil
+	}
+
+	return text, nil
 }
 
-// resolvePostIDRefs delegates shorthand/prefix post IDs inside reply, reaction,
-// quote, and edit prefixes to bridges implementing bridge.PostIDResolver so the
-// standard IRC parsers handle them transparently.
-func resolvePostIDRefs(resolver bridge.PostIDResolver, channelID, text string) string {
-	if resolver == nil || text == "" {
-		return text
+// resolvePostIDRefs expands shortened post/thread IDs from the seen-ID index
+// and delegates remaining bridge-specific shorthands to bridge.PostIDResolver
+// so the standard IRC parsers handle them transparently.
+func (u *User) resolvePostIDRefs(resolver bridge.PostIDResolver, channelID, text string) (string, error) {
+	if text == "" {
+		return text, nil
 	}
 
 	switch {
 	case strings.HasPrefix(text, "s/"):
-		return resolveModifyPostIDRef(resolver, channelID, text)
+		return u.resolveModifyPostIDRef(resolver, channelID, text)
 	case strings.HasPrefix(text, ">"):
-		return resolveQuotePostIDRef(resolver, channelID, text)
+		return u.resolveQuotePostIDRef(resolver, channelID, text)
 	case strings.HasPrefix(text, "@@"):
 		tok, tail := splitFirstToken(text[2:])
-		if resolved := resolvePostIDToken(resolver, channelID, tok); resolved != "" {
+
+		resolved, err := u.resolvePostIDToken(resolver, channelID, tok)
+		if err != nil {
+			return text, err
+		}
+
+		if resolved != "" {
 			tok = resolved
 		}
 
@@ -1209,13 +1261,19 @@ func resolvePostIDRefs(resolver bridge.PostIDResolver, channelID, text string) s
 			trimmedTail := strings.TrimLeft(tail, " \t")
 			if strings.HasPrefix(trimmedTail, ">") {
 				wsLen := len(tail) - len(trimmedTail)
-				tail = tail[:wsLen] + resolveQuotePostIDRef(resolver, channelID, trimmedTail)
+
+				resolvedTail, err := u.resolveQuotePostIDRef(resolver, channelID, trimmedTail)
+				if err != nil {
+					return text, err
+				}
+
+				tail = tail[:wsLen] + resolvedTail
 			}
 		}
 
-		return "@@" + tok + tail
+		return "@@" + tok + tail, nil
 	default:
-		return text
+		return text, nil
 	}
 }
 
@@ -1511,6 +1569,7 @@ func threadMsgChannelUser(s Server, u *User, msg *irc.Message, channelID string,
 
 	u.touchActivity()
 	u.setMsgLast(channelID, msgID, threadID)
+	u.recordSentIDs(channelID, msgID, threadID, toUser)
 
 	if !toUser {
 		u.addRepliedThread(channelID, threadID)
@@ -1889,6 +1948,7 @@ func quoteMsgChannelUser(s Server, u *User, msg *irc.Message, channelID string, 
 
 	u.touchActivity()
 	u.setMsgLast(channelID, msgID, threadRootID)
+	u.recordSentIDs(channelID, msgID, threadRootID, toUser)
 
 	if !toUser {
 		u.addRepliedThread(channelID, threadOrMsgID(threadRootID, msgID))
