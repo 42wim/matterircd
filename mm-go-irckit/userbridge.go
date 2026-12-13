@@ -1128,6 +1128,8 @@ func (u *User) handleSelfChannelAdd(ch Channel, channelID string) (Channel, bool
 		return ch, true, 0
 	}
 
+	u.restoreDeferredAutoView(channelID)
+
 	brchannel, err := u.br.GetChannel(u.ctx, channelID)
 	if err != nil || u.isReplayExcluded(brchannel, channelName) {
 		return ch, true, 0
@@ -1253,11 +1255,13 @@ func (u *User) handleChannelInviteEvent(event *bridge.ChannelInviteEvent) {
 }
 
 func (u *User) handleChannelRemoveEvent(sessionGen uint64, event *bridge.ChannelRemoveEvent) bool {
-	hadReplayFailure := u.hasReplayFailure(event.ChannelID)
 	ch := u.Srv.Channel(event.ChannelID)
+	selfRemoved := false
 
 	for _, removed := range event.Removed {
 		if removed.Me {
+			selfRemoved = true
+
 			if ch.HasUser(u) {
 				ch.Part(u, event.Text)
 			}
@@ -1292,7 +1296,7 @@ func (u *User) handleChannelRemoveEvent(sessionGen uint64, event *bridge.Channel
 		}
 	}
 
-	if hadReplayFailure {
+	if selfRemoved {
 		return true
 	}
 

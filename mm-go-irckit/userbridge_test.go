@@ -3895,6 +3895,32 @@ func TestReplayGateHeldDrainPreservesLiveCursorAndAutoView(t *testing.T) {
 	assert.Eventually(t, func() bool {
 		return br.viewedCount(chRouted) == 1
 	}, 200*time.Millisecond, 5*time.Millisecond)
+
+	// Case 6: Held self-remove followed by held self-add restores auto-view eligibility.
+	const chRejoin = "ch-held-remove-then-add"
+
+	_ = u.Srv.Channel(chRejoin).Join(u)
+	gen = u.markPendingReplay([]*bridge.ChannelInfo{{ID: chRejoin, Name: chRejoin}})
+	u.handleLiveEvent(context.Background(), &bridge.Event{
+		Data: &bridge.ChannelRemoveEvent{
+			ChannelID: chRejoin,
+			CreateAt:  7100,
+			Removed:   []*bridge.UserInfo{{User: testBridgeUser, Nick: testBridgeUser, Me: true}},
+		},
+	})
+	u.handleLiveEvent(context.Background(), &bridge.Event{
+		Data: &bridge.ChannelAddEvent{
+			ChannelID: chRejoin,
+			CreateAt:  7200,
+			Added:     []*bridge.UserInfo{{User: testBridgeUser, Nick: testBridgeUser, Me: true}},
+		},
+	})
+	assert.False(t, u.finishPendingReplay(gen, chRejoin, false, 0, nil))
+	u.drainReadyReplayQueues(context.Background())
+
+	assert.Eventually(t, func() bool {
+		return br.viewedCount(chRejoin) == 1
+	}, 200*time.Millisecond, 5*time.Millisecond)
 }
 
 func TestHandleChannelAddEventReResolvesChannelAfterUnlinkedSync(t *testing.T) {

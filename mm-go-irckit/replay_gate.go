@@ -393,6 +393,18 @@ func (u *User) cancelDeferredAutoView(channelID string) {
 	u.pendingReplayMu.Unlock()
 }
 
+func (u *User) restoreDeferredAutoView(channelID string) {
+	if channelID == "" {
+		return
+	}
+
+	u.pendingReplayMu.Lock()
+	if gate := u.replayGates[channelID]; gate != nil && gate.drainingHeld {
+		gate.deferredAutoViewCanceled = false
+	}
+	u.pendingReplayMu.Unlock()
+}
+
 func (u *User) deleteIdleReplayGateIfUnchanged(channelID string, gen, failRev uint64) {
 	u.pendingReplayMu.Lock()
 	defer u.pendingReplayMu.Unlock()
