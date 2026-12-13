@@ -2116,6 +2116,8 @@ func (u *User) joinUsersChannel(ctx context.Context, br bridge.Bridger) {
 			u.sendServerNotice(formatUsersLoadedNotice(br, count, duration))
 		}
 	}
+
+	u.flushPendingInitialStatus(br)
 }
 
 func formatUsersLoadedNotice(br bridge.Bridger, count int, duration time.Duration) string {
@@ -4078,6 +4080,7 @@ func (u *User) loginTo(protocol string) error {
 	now := time.Now()
 	u.loginStart.Store(&now)
 	u.userLoadStart.Store(&now)
+	u.pendingInitialStatus.Store(nil)
 
 	// Reset the event loop and session trackers in case this User struct is recycled.
 	// The new channel and session context have to be in place before the bridge starts:
@@ -4144,7 +4147,7 @@ func (u *User) loginTo(protocol string) error {
 	}
 
 	u.syncInitialSelfStatus(br)
-	u.notifyOwnStatus(u.sessionContext())
+	u.captureInitialOwnStatus(br)
 
 	info := br.GetMe()
 	u.Me = true
@@ -4197,6 +4200,7 @@ func (u *User) logoutFrom(protocol string) error {
 	u.channelsBackfilled.Store(false)
 	u.loginStart.Store(nil)
 	u.userLoadStart.Store(nil)
+	u.pendingInitialStatus.Store(nil)
 
 	// Don't hold eventLoopMutex while logging out: the logout hands an event to the
 	// event loop, and that loop is started while holding the mutex.
@@ -5432,19 +5436,25 @@ func (u *User) handleBridgeReconnect() {
 	u.notifyOwnStatus(u.sessionContext())
 }
 
-func (u *User) notifyOwnStatus(ctx context.Context) {
+type pendingStatusNotice struct {
+	br     bridge.Bridger
+	status string
+	proto  string
+}
+
+func (u *User) fetchOwnStatus(ctx context.Context) (string, string) {
 	br := u.currentBridge()
 	if br == nil {
-		return
+		return "", ""
 	}
 
 	me := br.GetMe()
 	if me == nil || me.User == "" {
-		return
+		return "", ""
 	}
 
 	if ctx == nil {
-		return
+		return "", ""
 	}
 
 	callCtx, cancel := context.WithTimeout(ctx, antiIdleCallTimeout)
@@ -5452,10 +5462,67 @@ func (u *User) notifyOwnStatus(ctx context.Context) {
 
 	status, err := br.StatusUser(callCtx, me.User)
 	if err != nil || status == "" {
+		return "", ""
+	}
+
+	return status, br.Protocol()
+}
+
+func (u *User) notifyOwnStatus(ctx context.Context) {
+	status, proto := u.fetchOwnStatus(ctx)
+	if status == "" {
 		return
 	}
 
-	u.sendServerNotice("Remote status: "+status, br.Protocol())
+	u.sendServerNotice(formatRemoteStatusNotice(status), proto)
+}
+
+func (u *User) captureInitialOwnStatus(br bridge.Bridger) {
+	status, proto := u.fetchOwnStatus(u.sessionContext())
+	if status == "" {
+		return
+	}
+
+	u.pendingInitialStatus.Store(&pendingStatusNotice{br: br, status: status, proto: proto})
+
+	if u.initialSyncDone.Load() {
+		u.flushPendingInitialStatus(br)
+	}
+}
+
+func (u *User) flushPendingInitialStatus(br bridge.Bridger) {
+	pending := u.pendingInitialStatus.Swap(nil)
+	if pending == nil || pending.br != br {
+		return
+	}
+
+	u.sendServerNotice(formatRemoteStatusNotice(pending.status), pending.proto)
+}
+
+func formatRemoteStatusNotice(status string) string {
+	var color string
+
+	switch {
+	case classifySelfStatus(status) == selfStatusOnline:
+		color = "\x0303"
+	case baseStatus(status) == statusAway || baseStatus(status) == "ooo" || baseStatus(status) == "berightback":
+		color = "\x0353"
+	case baseStatus(status) == "dnd" || baseStatus(status) == "busy":
+		color = "\x0304"
+	case baseStatus(status) == statusOffline || baseStatus(status) == "inactive":
+		color = "\x0314"
+	}
+
+	if color == "" {
+		return "Remote status: " + status
+	}
+
+	trimmed := strings.TrimSpace(status)
+	if idx := strings.IndexAny(trimmed, ": "); idx >= 0 {
+		return "Remote status: \x02" + color + trimmed[:idx] + "\x03\x02" + trimmed[idx:]
+	}
+
+	return "Remote status: \x02" + color + trimmed + "\x03\x02"
 }
 
 func (u *User) migrateGlobalLastEvent(tx *bolt.Tx) {

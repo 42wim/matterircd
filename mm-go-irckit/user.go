@@ -85,23 +85,24 @@ type User struct {
 
 	// writeStateMu guards writeCh, writeStop, writeDone, and writeCtxDone without ever
 	// being held across channel sends, so Close can stop writeLoop even when writeCh is full.
-	writeStateMu       sync.Mutex
-	writeCh            chan outboundWrite
-	writeStop          chan struct{}
-	writeDone          chan struct{}
-	writeCtxDone       <-chan struct{}
-	writeStopOnce      sync.Once
-	writeStopped       atomic.Bool
-	writeSessionGen    atomic.Uint64
-	writeCallbackMu    sync.Mutex
-	writeEnqueueLimit  time.Duration
-	writeFullSince     atomic.Pointer[time.Time]
-	lastWriteErr       atomic.Pointer[error]
-	loginReady         atomic.Bool
-	initialSyncDone    atomic.Bool
-	channelsBackfilled atomic.Bool
-	loginStart         atomic.Pointer[time.Time]
-	userLoadStart      atomic.Pointer[time.Time]
+	writeStateMu         sync.Mutex
+	writeCh              chan outboundWrite
+	writeStop            chan struct{}
+	writeDone            chan struct{}
+	writeCtxDone         <-chan struct{}
+	writeStopOnce        sync.Once
+	writeStopped         atomic.Bool
+	writeSessionGen      atomic.Uint64
+	writeCallbackMu      sync.Mutex
+	writeEnqueueLimit    time.Duration
+	writeFullSince       atomic.Pointer[time.Time]
+	lastWriteErr         atomic.Pointer[error]
+	loginReady           atomic.Bool
+	initialSyncDone      atomic.Bool
+	channelsBackfilled   atomic.Bool
+	loginStart           atomic.Pointer[time.Time]
+	userLoadStart        atomic.Pointer[time.Time]
+	pendingInitialStatus atomic.Pointer[pendingStatusNotice]
 }
 
 func (u *User) ID() string {

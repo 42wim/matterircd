@@ -605,7 +605,7 @@ func TestNotifyOwnStatus(t *testing.T) {
 	u.br = br
 
 	u.notifyOwnStatus(t.Context())
-	assert.Contains(t, rc.take(), ":Mattermost NOTICE * :*** Remote status: away")
+	assert.Contains(t, rc.take(), ":Mattermost NOTICE * :*** Remote status: \x02\x0353away\x03\x02")
 
 	// Nil bridge returns silently.
 	u.br = nil
@@ -641,7 +641,7 @@ func TestHandleBridgeReconnectNotifiesOwnStatus(t *testing.T) {
 
 	out := rc.take()
 	assert.Contains(t, out, ":Mattermost NOTICE * :*** Reconnected to Mattermost")
-	assert.Contains(t, out, ":Mattermost NOTICE * :*** Remote status: dnd")
+	assert.Contains(t, out, ":Mattermost NOTICE * :*** Remote status: \x02\x0304dnd\x03\x02")
 
 	// Second call while already connected must not emit duplicate notices.
 	u.handleBridgeReconnect()
@@ -649,5 +649,60 @@ func TestHandleBridgeReconnectNotifiesOwnStatus(t *testing.T) {
 
 	// Bridge ReconnectEvent notifies own status even when connState stayed connected (e.g. Matrix).
 	u.dispatchEvent(&bridge.Event{Type: "reconnect", Data: &bridge.ReconnectEvent{}})
-	assert.Contains(t, rc.take(), ":Mattermost NOTICE * :*** Remote status: dnd")
+	assert.Contains(t, rc.take(), ":Mattermost NOTICE * :*** Remote status: \x02\x0304dnd\x03\x02")
+}
+
+func TestFormatRemoteStatusNotice(t *testing.T) {
+	assert.Equal(t, "Remote status: \x02\x0303online\x03\x02", formatRemoteStatusNotice("online"))
+	assert.Equal(t, "Remote status: \x02\x0303active\x03\x02", formatRemoteStatusNotice("active"))
+	assert.Equal(t, "Remote status: \x02\x0353away\x03\x02 (Last online 11 hr. ago, local time: 07:02)", formatRemoteStatusNotice("away (Last online 11 hr. ago, local time: 07:02)"))
+	assert.Equal(t, "Remote status: \x02\x0353ooo\x03\x02", formatRemoteStatusNotice("ooo"))
+	assert.Equal(t, "Remote status: \x02\x0304dnd\x03\x02: In a meeting", formatRemoteStatusNotice("dnd: In a meeting"))
+	assert.Equal(t, "Remote status: \x02\x0304busy\x03\x02", formatRemoteStatusNotice("busy"))
+	assert.Equal(t, "Remote status: \x02\x0314offline\x03\x02", formatRemoteStatusNotice("offline"))
+	assert.Equal(t, "Remote status: \x02\x0314inactive\x03\x02", formatRemoteStatusNotice("inactive"))
+	assert.Equal(t, "Remote status: unknown", formatRemoteStatusNotice("unknown"))
+}
+
+type usersTestBridge struct {
+	*refreshableTestBridge
+
+	users []*bridge.UserInfo
+}
+
+func (b *usersTestBridge) GetUsers() []*bridge.UserInfo {
+	return b.users
+}
+
+func (b *usersTestBridge) GetUserCount() int {
+	return len(b.users)
+}
+
+func TestFlushPendingInitialStatusAfterUsersLoaded(t *testing.T) {
+	base := &refreshableTestBridge{
+		replayTestBridge: &replayTestBridge{protocol: serviceMattermost},
+		initialStatus:    statusAway,
+	}
+	br := &usersTestBridge{
+		refreshableTestBridge: base,
+		users: []*bridge.UserInfo{
+			{Nick: "alice", User: "u1"},
+		},
+	}
+	u, rc := newRecordingTestUserBridge(t, "", base.replayTestBridge)
+	u.br = br
+	u.pendingInitialStatus.Store(&pendingStatusNotice{br: br, status: "away (local time: 07:02)", proto: serviceMattermost})
+
+	u.joinUsersChannel(t.Context(), br)
+
+	out := rc.take()
+	loadedIdx := strings.Index(out, "loaded 1 users")
+	statusIdx := strings.Index(out, "Remote status: \x02\x0353away\x03\x02 (local time: 07:02)")
+
+	assert.GreaterOrEqual(t, loadedIdx, 0)
+	assert.Greater(t, statusIdx, loadedIdx)
+
+	// Flushing again does not emit a duplicate notice.
+	u.flushPendingInitialStatus(br)
+	assert.Empty(t, rc.take())
 }
