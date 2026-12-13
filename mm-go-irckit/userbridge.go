@@ -927,6 +927,8 @@ func (u *User) applyShowMentions(text string) string {
 
 //nolint:funlen,gocognit,gocyclo
 func (u *User) handleDirectMessageEvent(sessionGen uint64, event *bridge.DirectMessageEvent) bool {
+	u.restoreDeferredAutoView(event.ChannelID)
+
 	event.Text = u.applyShowMentions(event.Text)
 
 	var (
@@ -1682,6 +1684,8 @@ func (u *User) handleChannelCreateEvent(event *bridge.ChannelCreateEvent) {
 		// the room, queued before the next transition, are delivered to.
 		u.Srv.ChannelWithName(event.ChannelID, name)
 	}
+
+	u.restoreDeferredAutoView(event.ChannelID)
 
 	logger.Debugf("ACTION_CHANNEL_CREATED syncing channel %s (%s)", name, event.ChannelID)
 
@@ -4915,6 +4919,7 @@ func (u *User) clearChannelState(channelID string) {
 	}
 	u.repliedMu.Unlock()
 
+	u.cancelDeferredAutoView(channelID)
 	u.clearChannelReplayGate(channelID)
 }
 
