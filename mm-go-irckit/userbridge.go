@@ -4302,19 +4302,24 @@ func (u *User) prefixContextFor(br bridge.Bridger, channelID, messageID, parentI
 	u.recordSeenID(channelID, parentID, false)
 	u.recordSeenID(channelID, messageID, isNewPostEvent(event))
 
+	idPrefix := "@@"
+	if brCfg.HideThreadIDPrefix {
+		idPrefix = ""
+	}
+
 	shortMsgID := u.shortenThreadID(channelID, messageID, shortenLen, useUnicode)
 
 	if parentID == "" {
-		return formatSingleThreadContext(colorMode, "@@", shortMsgID, messageID)
+		return formatSingleThreadContext(colorMode, idPrefix, shortMsgID, messageID)
 	}
 
 	shortParentID := u.shortenThreadID(channelID, parentID, shortenLen, useUnicode)
 
 	if !strings.HasSuffix(tc, "+post") || parentID == messageID {
-		return formatSingleThreadContext(colorMode, prefixChar+"@@", shortParentID, parentID)
+		return formatSingleThreadContext(colorMode, prefixChar+idPrefix, shortParentID, parentID)
 	}
 
-	return formatDualThreadContext(colorMode, prefixChar, "@@"+shortParentID, "@@"+shortMsgID, parentID, messageID)
+	return formatDualThreadContext(colorMode, prefixChar, idPrefix+shortParentID, idPrefix+shortMsgID, parentID, messageID)
 }
 
 // currentBridge returns the bridge we're logged in to, nil when we're not.

@@ -6,6 +6,8 @@ import (
 	"testing"
 
 	bolt "go.etcd.io/bbolt"
+
+	"github.com/42wim/matterircd/config"
 )
 
 func TestShortenThreadIDAndAutoExtend(t *testing.T) {
@@ -255,5 +257,58 @@ func TestShortIDDeliveredTrackingAndBoltDBPersistence(t *testing.T) {
 	})
 	if err != nil {
 		t.Fatalf("prune test failed: %v", err)
+	}
+}
+
+type formatterTestBridge struct {
+	*replayTestBridge
+}
+
+func (b *formatterTestBridge) FormatterConfig() *config.FormatterConfig {
+	if b.cfg != nil {
+		return &b.cfg.Mattermost().Formatter
+	}
+
+	return &config.FormatterConfig{}
+}
+
+func TestPrefixContextHideThreadIDPrefix(t *testing.T) {
+	parentID := "t3rotutjppy9jrehxaeaohkj7c"
+	childID := "gegpd9ijq7nb3xs4tugaubptgh"
+
+	brHidden := &formatterTestBridge{replayTestBridge: &replayTestBridge{protocol: serviceMattermost}}
+	uHidden, _ := newTestUserBridge(t, `
+ShortenThreadID = 5
+HideThreadIDPrefix = true
+
+[mattermost]
+ThreadContext = "mattermost+post"
+Unicode = true
+`, brHidden.replayTestBridge)
+
+	if got := uHidden.prefixContextFor(brHidden, "ch1", parentID, "", "posted"); got != "[t3rot…]" {
+		t.Fatalf("expected [t3rot…], got %q", got)
+	}
+
+	if got := uHidden.prefixContextFor(brHidden, "ch1", childID, parentID, "posted"); got != "[↪t3rot…,gegpd…]" {
+		t.Fatalf("expected [↪t3rot…,gegpd…], got %q", got)
+	}
+
+	brShown := &formatterTestBridge{replayTestBridge: &replayTestBridge{protocol: serviceMattermost}}
+	uShown, _ := newTestUserBridge(t, `
+ShortenThreadID = 5
+HideThreadIDPrefix = true
+
+[mattermost]
+ThreadContext = "mattermost+post"
+HideThreadIDPrefix = false
+`, brShown.replayTestBridge)
+
+	if got := uShown.prefixContextFor(brShown, "ch1", parentID, "", "posted"); got != "[@@t3rot]" {
+		t.Fatalf("expected [@@t3rot], got %q", got)
+	}
+
+	if got := uShown.prefixContextFor(brShown, "ch1", childID, parentID, "posted"); got != "[->@@t3rot,@@gegpd]" {
+		t.Fatalf("expected [->@@t3rot,@@gegpd], got %q", got)
 	}
 }
