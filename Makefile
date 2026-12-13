@@ -24,7 +24,7 @@ build-noai:
 	@echo $(GITHASH)
 
 libsignal:
-	sh vendor/github.com/matterbridge/signalclient/build-libsignal.sh build
+	RUSTFLAGS="$${RUSTFLAGS--C target-cpu=native}" sh vendor/github.com/matterbridge/signalclient/build-libsignal.sh build
 
 build-signal:
 	LIBRARY_PATH="$$(sh vendor/github.com/matterbridge/signalclient/build-libsignal.sh path)" \
