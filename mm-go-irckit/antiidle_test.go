@@ -693,6 +693,11 @@ func TestFlushPendingInitialStatusAfterUsersLoaded(t *testing.T) {
 	u.br = br
 	u.pendingInitialStatus.Store(&pendingStatusNotice{br: br, status: "away (local time: 07:02)", proto: serviceMattermost})
 
+	// A stale bridge must not consume the current bridge's pending status.
+	staleBr := &replayTestBridge{protocol: serviceMattermost}
+	u.flushPendingInitialStatus(staleBr)
+	assert.Empty(t, rc.take())
+
 	u.joinUsersChannel(t.Context(), br)
 
 	out := rc.take()

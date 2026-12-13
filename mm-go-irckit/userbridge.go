@@ -5491,8 +5491,12 @@ func (u *User) captureInitialOwnStatus(br bridge.Bridger) {
 }
 
 func (u *User) flushPendingInitialStatus(br bridge.Bridger) {
-	pending := u.pendingInitialStatus.Swap(nil)
+	pending := u.pendingInitialStatus.Load()
 	if pending == nil || pending.br != br {
+		return
+	}
+
+	if !u.pendingInitialStatus.CompareAndSwap(pending, nil) {
 		return
 	}
 
