@@ -5,11 +5,15 @@ import (
 )
 
 var (
-	logger   *logrus.Entry
+	logger   = logrus.NewEntry(logrus.New())
 	LogLevel string
 )
 
 func SetLogger(l *logrus.Entry) {
+	if l == nil {
+		return
+	}
+
 	logger = l
 }
 
