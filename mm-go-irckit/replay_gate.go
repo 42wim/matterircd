@@ -378,6 +378,18 @@ func (u *User) protectOrDeferReplayCursor(channelID string, ts int64, autoView b
 	return false
 }
 
+func (u *User) cancelDeferredAutoView(channelID string) {
+	if channelID == "" {
+		return
+	}
+
+	u.pendingReplayMu.Lock()
+	if gate := u.replayGates[channelID]; gate != nil && gate.drainingHeld {
+		gate.deferredAutoView = false
+	}
+	u.pendingReplayMu.Unlock()
+}
+
 func (u *User) clearChannelReplayGate(channelID string) {
 	if channelID == "" {
 		return
@@ -579,12 +591,6 @@ func (u *User) finishHeldDrain(channelID string, gen uint64, completed, drainFai
 }
 
 func (u *User) applyPostDrainCursor(channelID string, postDrain *replayPostDrain, deferredTS int64, deferredAutoView bool) {
-	if deferredAutoView {
-		if ch, exists := u.Srv.HasChannel(channelID); exists && !ch.HasUser(u) {
-			deferredAutoView = false
-		}
-	}
-
 	if deferredAutoView || (postDrain != nil && postDrain.updateLastViewed) {
 		u.updateLastViewed(channelID)
 	}

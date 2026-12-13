@@ -1253,6 +1253,7 @@ func (u *User) handleChannelInviteEvent(event *bridge.ChannelInviteEvent) {
 }
 
 func (u *User) handleChannelRemoveEvent(sessionGen uint64, event *bridge.ChannelRemoveEvent) bool {
+	hadReplayFailure := u.hasReplayFailure(event.ChannelID)
 	ch := u.Srv.Channel(event.ChannelID)
 
 	for _, removed := range event.Removed {
@@ -1263,6 +1264,8 @@ func (u *User) handleChannelRemoveEvent(sessionGen uint64, event *bridge.Channel
 
 			if retireIfOnlyGhosts(ch) {
 				u.clearChannelState(event.ChannelID)
+			} else {
+				u.cancelDeferredAutoView(event.ChannelID)
 			}
 
 			continue
@@ -1287,6 +1290,10 @@ func (u *User) handleChannelRemoveEvent(sessionGen uint64, event *bridge.Channel
 				}
 			}
 		}
+	}
+
+	if hadReplayFailure {
+		return true
 	}
 
 	createAt := event.CreateAt

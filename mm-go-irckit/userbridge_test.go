@@ -3880,6 +3880,21 @@ func TestReplayGateHeldDrainPreservesLiveCursorAndAutoView(t *testing.T) {
 
 	time.Sleep(15 * time.Millisecond)
 	assert.Zero(t, br.viewedCount(chLeft))
+
+	// Case 5: Held message routed to &messages (channel exists without u) preserves deferred auto-view.
+	const chRouted = "ch-held-routed-messages"
+
+	_ = u.Srv.Channel(chRouted) // exists in registry without u as a member
+	gen = u.markPendingReplay([]*bridge.ChannelInfo{{ID: chRouted, Name: chRouted}})
+	u.handleLiveEvent(context.Background(), &bridge.Event{
+		Data: &bridge.ChannelMessageEvent{Text: "routed-held", ChannelID: chRouted, MessageID: "pr1", Event: testEventPosted, CreateAt: 7000, Sender: peer},
+	})
+	assert.False(t, u.finishPendingReplay(gen, chRouted, false, 0, nil))
+	u.drainReadyReplayQueues(context.Background())
+
+	assert.Eventually(t, func() bool {
+		return br.viewedCount(chRouted) == 1
+	}, 200*time.Millisecond, 5*time.Millisecond)
 }
 
 func TestHandleChannelAddEventReResolvesChannelAfterUnlinkedSync(t *testing.T) {
@@ -3995,4 +4010,31 @@ func TestClearChannelStateClearsIdleReplayGate(t *testing.T) {
 	assert.True(t, pendingGate.replayFailed)
 	assert.Equal(t, int64(1000), pendingGate.failedSince)
 	assert.False(t, pendingGate.dedup.empty())
+
+	// Self-remove on a channel with an idle failed replay gate clears the gate
+	// without advancing the saved cursor to the removal timestamp.
+	const (
+		chFailedRemove = "ch-gate-failed-remove"
+		seededTS       = int64(500)
+	)
+
+	uRemove, dbRemove := newTestUserBridge(t, "", br)
+	uRemove.saveLastViewedAt(chFailedRemove, seededTS)
+	_ = uRemove.Srv.Channel(chFailedRemove).Join(uRemove)
+
+	genRemove := uRemove.markPendingReplay([]*bridge.ChannelInfo{{ID: chFailedRemove, Name: chFailedRemove}})
+	assert.False(t, uRemove.finishPendingReplay(genRemove, chFailedRemove, true, 1000, nil))
+	assert.True(t, uRemove.isReplayCursorProtected(chFailedRemove))
+
+	ok := uRemove.handleChannelRemoveEvent(uRemove.writeSessionGen.Load(), &bridge.ChannelRemoveEvent{
+		ChannelID: chFailedRemove,
+		CreateAt:  9000,
+		Removed:   []*bridge.UserInfo{{User: testBridgeUser, Nick: testBridgeUser, Me: true}},
+	})
+	assert.True(t, ok)
+	assert.False(t, uRemove.isReplayCursorProtected(chFailedRemove))
+
+	ts, found := readSavedLastViewed(t, dbRemove, uRemove, chFailedRemove)
+	assert.True(t, found)
+	assert.Equal(t, seededTS, ts)
 }
