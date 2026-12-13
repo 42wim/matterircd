@@ -174,16 +174,17 @@ type replayPostDrain struct {
 }
 
 type replayGate struct {
-	held                 []*bridge.Event
-	dedup                *replayDedupState
-	dedupUntil           time.Time
-	drainingHeld         bool
-	replayFailed         bool
-	failedSince          int64
-	failRev              uint64
-	postDrain            *replayPostDrain
-	deferredLastViewedTS int64
-	deferredAutoView     bool
+	held                     []*bridge.Event
+	dedup                    *replayDedupState
+	dedupUntil               time.Time
+	drainingHeld             bool
+	replayFailed             bool
+	failedSince              int64
+	failRev                  uint64
+	postDrain                *replayPostDrain
+	deferredLastViewedTS     int64
+	deferredAutoView         bool
+	deferredAutoViewCanceled bool
 }
 
 type replayBatch struct {
@@ -256,6 +257,7 @@ func (u *User) resetReplayGateLocked(channelID string) {
 		gate.postDrain = nil
 		gate.deferredLastViewedTS = 0
 		gate.deferredAutoView = false
+		gate.deferredAutoViewCanceled = false
 	}
 
 	delete(u.replayReady, channelID)
@@ -368,7 +370,7 @@ func (u *User) protectOrDeferReplayCursor(channelID string, ts int64, autoView b
 			gate.deferredLastViewedTS = max(gate.deferredLastViewedTS, ts)
 		}
 
-		if autoView {
+		if autoView && !gate.deferredAutoViewCanceled {
 			gate.deferredAutoView = true
 		}
 
@@ -386,8 +388,24 @@ func (u *User) cancelDeferredAutoView(channelID string) {
 	u.pendingReplayMu.Lock()
 	if gate := u.replayGates[channelID]; gate != nil && gate.drainingHeld {
 		gate.deferredAutoView = false
+		gate.deferredAutoViewCanceled = true
 	}
 	u.pendingReplayMu.Unlock()
+}
+
+func (u *User) deleteIdleReplayGateIfUnchanged(channelID string, gen, failRev uint64) {
+	u.pendingReplayMu.Lock()
+	defer u.pendingReplayMu.Unlock()
+
+	if gen != u.replayGen || u.pendingReplay[channelID] > 0 {
+		return
+	}
+
+	gate := u.replayGates[channelID]
+	if gate == nil || (!gate.drainingHeld && len(gate.held) == 0 && gate.failRev == failRev) {
+		delete(u.replayGates, channelID)
+		delete(u.replayReady, channelID)
+	}
 }
 
 func (u *User) clearChannelReplayGate(channelID string) {
@@ -395,21 +413,41 @@ func (u *User) clearChannelReplayGate(channelID string) {
 		return
 	}
 
+	var (
+		deferDelete bool
+		gen         uint64
+		failRev     uint64
+	)
+
 	u.pendingReplayMu.Lock()
-	defer u.pendingReplayMu.Unlock()
 
 	gate := u.replayGates[channelID]
 	if gate != nil && gate.drainingHeld {
 		gate.deferredAutoView = false
+		gate.deferredAutoViewCanceled = true
 	}
 
-	if u.pendingReplay[channelID] > 0 {
-		return
+	if u.pendingReplay[channelID] == 0 {
+		if gate == nil || (!gate.drainingHeld && len(gate.held) == 0) {
+			if gate != nil && gate.replayFailed {
+				// Defer deleting an idle failed gate until preceding queued
+				// outbound callbacks have run so they stay cursor-protected.
+				deferDelete = true
+				gen = u.replayGen
+				failRev = gate.failRev
+			} else {
+				delete(u.replayGates, channelID)
+				delete(u.replayReady, channelID)
+			}
+		}
 	}
 
-	if gate == nil || (!gate.drainingHeld && len(gate.held) == 0) {
-		delete(u.replayGates, channelID)
-		delete(u.replayReady, channelID)
+	u.pendingReplayMu.Unlock()
+
+	if deferDelete {
+		u.afterOutboundFlushForSession(u.writeSessionGen.Load(), func(_ error) {
+			u.deleteIdleReplayGateIfUnchanged(channelID, gen, failRev)
+		})
 	}
 }
 
@@ -569,11 +607,12 @@ func (u *User) finishHeldDrain(channelID string, gen uint64, completed, drainFai
 	if gate != nil {
 		if completed && !gate.replayFailed {
 			deferredTS = gate.deferredLastViewedTS
-			deferredAutoView = gate.deferredAutoView
+			deferredAutoView = gate.deferredAutoView && !gate.deferredAutoViewCanceled
 		}
 
 		gate.deferredLastViewedTS = 0
 		gate.deferredAutoView = false
+		gate.deferredAutoViewCanceled = false
 		gate.drainingHeld = len(gate.held) > 0 && u.pendingReplay[channelID] == 0
 
 		if u.canDeleteReplayGateLocked(channelID, gate) {

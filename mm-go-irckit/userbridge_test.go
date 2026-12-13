@@ -4038,3 +4038,105 @@ func TestClearChannelStateClearsIdleReplayGate(t *testing.T) {
 	assert.True(t, found)
 	assert.Equal(t, seededTS, ts)
 }
+
+func TestReplayGateBlockedWriterHeldRemoveAndDeferredFailedGateDelete(t *testing.T) {
+	prevDelay := lastViewedMaxDelay
+	lastViewedMaxDelay = time.Millisecond
+
+	t.Cleanup(func() {
+		lastViewedMaxDelay = prevDelay
+	})
+
+	const (
+		chHeldRemove   = "ch-blocked-held-remove"
+		chQueuedBefore = "ch-blocked-queued-before-remove"
+		seededTS       = int64(500)
+	)
+
+	br := &replayTestBridge{protocol: serviceMattermost}
+	u, _ := newTestUserBridge(t, "", br)
+	peer := &bridge.UserInfo{Nick: "peer", User: "u2"}
+
+	// Case 1: Blocked writer with held message followed by held self-remove must not
+	// re-arm deferredAutoView when the held message's flush callback runs after removal.
+	_ = u.Srv.Channel(chHeldRemove).Join(u)
+
+	bc1 := newBlockingWriteConn()
+	u.Conn = bc1
+	u.startWriteLoopWithSize(16)
+
+	gen := u.markPendingReplay([]*bridge.ChannelInfo{{ID: chHeldRemove, Name: chHeldRemove}})
+	u.handleLiveEvent(context.Background(), &bridge.Event{
+		Data: &bridge.ChannelMessageEvent{Text: "before-remove", ChannelID: chHeldRemove, MessageID: "pm1", Event: testEventPosted, CreateAt: 2000, Sender: peer},
+	})
+	u.handleLiveEvent(context.Background(), &bridge.Event{
+		Data: &bridge.ChannelRemoveEvent{
+			ChannelID: chHeldRemove,
+			CreateAt:  2100,
+			Removed:   []*bridge.UserInfo{{User: testBridgeUser, Nick: testBridgeUser, Me: true}},
+		},
+	})
+	assert.False(t, u.finishPendingReplay(gen, chHeldRemove, false, 0, nil))
+
+	drainDone := make(chan struct{})
+
+	go func() {
+		defer close(drainDone)
+
+		u.drainReadyReplayQueues(context.Background())
+	}()
+
+	// Wait until the held self-remove has been dispatched while the writer is still blocked.
+	assert.Eventually(t, func() bool {
+		_, exists := u.Srv.HasChannel(chHeldRemove)
+		return !exists
+	}, 200*time.Millisecond, 2*time.Millisecond)
+	close(bc1.block)
+	<-drainDone
+
+	time.Sleep(15 * time.Millisecond)
+	assert.Zero(t, br.viewedCount(chHeldRemove))
+
+	// Case 2: Blocked writer with an idle failed replay gate: a live message queued
+	// before self-remove must remain cursor-protected until its callback runs, after
+	// which the idle failed gate is deleted.
+	u2, db2 := newTestUserBridge(t, "", br)
+	u2.saveLastViewedAt(chQueuedBefore, seededTS)
+	_ = u2.Srv.Channel(chQueuedBefore).Join(u2)
+
+	bc2 := newBlockingWriteConn()
+	u2.Conn = bc2
+	u2.startWriteLoopWithSize(16)
+
+	gen2 := u2.markPendingReplay([]*bridge.ChannelInfo{{ID: chQueuedBefore, Name: chQueuedBefore}})
+	assert.False(t, u2.finishPendingReplay(gen2, chQueuedBefore, true, 1000, nil))
+	assert.True(t, u2.isReplayCursorProtected(chQueuedBefore))
+
+	u2.handleLiveEvent(context.Background(), &bridge.Event{
+		Data: &bridge.ChannelMessageEvent{Text: "queued-before-remove", ChannelID: chQueuedBefore, MessageID: "pq1", Event: testEventPosted, CreateAt: 8000, Sender: peer},
+	})
+
+	u2.handleLiveEvent(context.Background(), &bridge.Event{
+		Data: &bridge.ChannelRemoveEvent{
+			ChannelID: chQueuedBefore,
+			CreateAt:  8100,
+			Removed:   []*bridge.UserInfo{{User: testBridgeUser, Nick: testBridgeUser, Me: true}},
+		},
+	})
+
+	// Gate must still protect the cursor while the earlier live-message callback is queued.
+	assert.True(t, u2.isReplayCursorProtected(chQueuedBefore))
+
+	close(bc2.block)
+
+	err := u2.flushOutboundContext(context.Background())
+	if err != nil {
+		t.Fatalf("flushOutboundContext failed: %v", err)
+	}
+
+	assert.False(t, u2.isReplayCursorProtected(chQueuedBefore))
+
+	ts, found := readSavedLastViewed(t, db2, u2, chQueuedBefore)
+	assert.True(t, found)
+	assert.Equal(t, seededTS, ts)
+}
