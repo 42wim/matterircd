@@ -3777,3 +3777,195 @@ func TestHasUserUnicodeSimpleFold(t *testing.T) {
 		t.Fatal("expected setGhostNick not to index a ghost absent from s.users")
 	}
 }
+
+func TestReplayGateHeldDrainPreservesLiveCursorAndAutoView(t *testing.T) {
+	prevDelay := lastViewedMaxDelay
+	lastViewedMaxDelay = time.Millisecond
+
+	t.Cleanup(func() {
+		lastViewedMaxDelay = prevDelay
+	})
+
+	const (
+		chSkipped = "ch-held-skipped"
+		chTrigger = "ch-held-trigger"
+		chFailed  = "ch-held-failed"
+		seededTS  = int64(500)
+	)
+
+	br := &replayTestBridge{protocol: serviceMattermost}
+	u, db := newTestUserBridge(t, "", br)
+	peer := &bridge.UserInfo{Nick: "peer", User: "u2"}
+
+	// Case 1: Skipped channel (postDrain == nil) drains held events via drainReadyReplayQueues.
+	u.saveLastViewedAt(chSkipped, seededTS)
+	_ = u.Srv.Channel(chSkipped).Join(u)
+
+	gen := u.markPendingReplay([]*bridge.ChannelInfo{{ID: chSkipped, Name: chSkipped}})
+	u.handleLiveEvent(context.Background(), &bridge.Event{
+		Data: &bridge.ChannelMessageEvent{Text: "held-1", ChannelID: chSkipped, MessageID: "p1", Event: testEventPosted, CreateAt: 2000, Sender: peer},
+	})
+	u.handleLiveEvent(context.Background(), &bridge.Event{
+		Data: &bridge.ChannelMessageEvent{Text: "held-2", ChannelID: chSkipped, MessageID: "p2", Event: testEventPosted, CreateAt: 3500, Sender: peer},
+	})
+
+	assert.False(t, u.finishPendingReplay(gen, chSkipped, false, 0, nil))
+	u.drainReadyReplayQueues(context.Background())
+
+	ts, ok := readSavedLastViewed(t, db, u, chSkipped)
+	assert.True(t, ok)
+	assert.Equal(t, int64(3500), ts)
+	assert.Eventually(t, func() bool {
+		return br.viewedCount(chSkipped) == 1
+	}, 200*time.Millisecond, 5*time.Millisecond)
+
+	// Case 2: Skipped channel drains held + triggering live event via handleLiveEvent.
+	u.saveLastViewedAt(chTrigger, seededTS)
+	_ = u.Srv.Channel(chTrigger).Join(u)
+
+	gen = u.markPendingReplay([]*bridge.ChannelInfo{{ID: chTrigger, Name: chTrigger}})
+	u.handleLiveEvent(context.Background(), &bridge.Event{
+		Data: &bridge.ChannelMessageEvent{Text: "held-t1", ChannelID: chTrigger, MessageID: "pt1", Event: testEventPosted, CreateAt: 2100, Sender: peer},
+	})
+	assert.False(t, u.finishPendingReplay(gen, chTrigger, false, 0, nil))
+
+	u.handleLiveEvent(context.Background(), &bridge.Event{
+		Data: &bridge.ChannelMessageEvent{Text: "trigger-t2", ChannelID: chTrigger, MessageID: "pt2", Event: testEventPosted, CreateAt: 4200, Sender: peer},
+	})
+
+	ts, ok = readSavedLastViewed(t, db, u, chTrigger)
+	assert.True(t, ok)
+	assert.Equal(t, int64(4200), ts)
+	assert.Eventually(t, func() bool {
+		return br.viewedCount(chTrigger) == 1
+	}, 200*time.Millisecond, 5*time.Millisecond)
+
+	// Case 3: Failed replay keeps cursor protection and drops deferred live cursor/auto-view.
+	u.saveLastViewedAt(chFailed, seededTS)
+	_ = u.Srv.Channel(chFailed).Join(u)
+
+	gen = u.markPendingReplay([]*bridge.ChannelInfo{{ID: chFailed, Name: chFailed}})
+	u.handleLiveEvent(context.Background(), &bridge.Event{
+		Data: &bridge.ChannelMessageEvent{Text: "held-f1", ChannelID: chFailed, MessageID: "pf1", Event: testEventPosted, CreateAt: 5000, Sender: peer},
+	})
+	assert.False(t, u.finishPendingReplay(gen, chFailed, true, 1000, nil))
+	u.drainReadyReplayQueues(context.Background())
+
+	ts, ok = readSavedLastViewed(t, db, u, chFailed)
+	assert.True(t, ok)
+	assert.Equal(t, seededTS, ts)
+	assert.True(t, u.isReplayCursorProtected(chFailed))
+	assert.Zero(t, br.viewedCount(chFailed))
+}
+
+func TestHandleChannelAddEventReResolvesChannelAfterUnlinkedSync(t *testing.T) {
+	prevDelay := lastViewedMaxDelay
+	lastViewedMaxDelay = time.Millisecond
+
+	t.Cleanup(func() {
+		lastViewedMaxDelay = prevDelay
+	})
+
+	const chID = "ch-unlinked-add"
+
+	var (
+		u            *User
+		replayCalled bool
+		retiredOnce  bool
+	)
+
+	br := &replayTestBridge{
+		protocol: serviceMattermost,
+		getChannelUsers: func(_ context.Context, id string) ([]*bridge.UserInfo, error) {
+			if !retiredOnce {
+				retiredOnce = true
+				// Retire the stale channel captured before syncChannel so syncChannel joins a fresh instance.
+				staleCh := u.Srv.Channel(id)
+				retireChannel(staleCh, u, "")
+			}
+
+			return nil, nil
+		},
+		getReplayEvents: func(_ context.Context, id string, _ int64) []*bridge.Event {
+			if id == chID {
+				replayCalled = true
+			}
+
+			return []*bridge.Event{}
+		},
+	}
+
+	u, _ = newTestUserBridge(t, "[mattermost]\nJoinReplayDuration = \"1h\"\n", br)
+
+	// Pre-create the initial channel instance that will be retired during syncChannel.
+	staleCh := u.Srv.Channel(chID)
+
+	peer := &bridge.UserInfo{Nick: "otheruser", User: "u-other"}
+	status, _ := u.handleChannelAddEvent(u.writeSessionGen.Load(), &bridge.ChannelAddEvent{
+		ChannelID: chID,
+		CreateAt:  3000,
+		Added: []*bridge.UserInfo{
+			{User: testBridgeUser, Nick: testBridgeUser, Me: true},
+			peer,
+		},
+	})
+
+	assert.Equal(t, dispatchOK, status)
+	assert.True(t, replayCalled, "expected JoinReplayDuration replay to run after re-resolving live channel")
+
+	liveCh, exists := u.Srv.HasChannel(chID)
+	assert.True(t, exists)
+	assert.NotSame(t, staleCh, liveCh)
+	assert.True(t, liveCh.HasUser(u))
+
+	peerGhost, peerExists := u.Srv.HasUser("otheruser")
+	assert.True(t, peerExists)
+	assert.True(t, liveCh.HasUser(peerGhost), "expected subsequent added user to join live channel")
+
+	assert.Eventually(t, func() bool {
+		return br.viewedCount(chID) == 1
+	}, 200*time.Millisecond, 5*time.Millisecond)
+}
+
+func TestClearChannelStateClearsIdleReplayGate(t *testing.T) {
+	const (
+		chIdle    = "ch-gate-idle"
+		chPending = "ch-gate-pending"
+	)
+
+	br := &replayTestBridge{protocol: serviceMattermost}
+	u, _ := newTestUserBridge(t, "", br)
+
+	// Idle failed gate is removed on channel teardown and cursor protection is cleared.
+	gen := u.markPendingReplay([]*bridge.ChannelInfo{{ID: chIdle, Name: chIdle}})
+	assert.False(t, u.finishPendingReplay(gen, chIdle, true, 1000, nil))
+	assert.True(t, u.isReplayCursorProtected(chIdle))
+
+	u.clearChannelState(chIdle)
+	assert.False(t, u.isReplayCursorProtected(chIdle))
+
+	u.pendingReplayMu.Lock()
+	_, hasIdleGate := u.replayGates[chIdle]
+	_, hasIdleReady := u.replayReady[chIdle]
+	u.pendingReplayMu.Unlock()
+
+	assert.False(t, hasIdleGate)
+	assert.False(t, hasIdleReady)
+
+	// Active pending replay retains its gate entry but clears latched failure state.
+	_ = u.markPendingReplay([]*bridge.ChannelInfo{{ID: chPending, Name: chPending}})
+	u.pendingReplayMu.Lock()
+	u.replayGates[chPending].replayFailed = true
+	u.replayGates[chPending].failedSince = 1000
+	u.pendingReplayMu.Unlock()
+
+	u.clearChannelState(chPending)
+
+	u.pendingReplayMu.Lock()
+	pendingGate := u.replayGates[chPending]
+	u.pendingReplayMu.Unlock()
+
+	assert.NotNil(t, pendingGate)
+	assert.False(t, pendingGate.replayFailed)
+	assert.Zero(t, pendingGate.failedSince)
+}

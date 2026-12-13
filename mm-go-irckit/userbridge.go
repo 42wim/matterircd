@@ -1107,32 +1107,43 @@ func (u *User) handleDirectMessageEvent(sessionGen uint64, event *bridge.DirectM
 	return true
 }
 
-func (u *User) handleSelfChannelAdd(ch Channel, channelID string) (bool, int64) {
+func (u *User) hasJoinedChannel(channelID string) bool {
+	ch, exists := u.Srv.HasChannel(channelID)
+
+	return exists && ch.HasUser(u)
+}
+
+func (u *User) handleSelfChannelAdd(ch Channel, channelID string) (Channel, bool, int64) {
 	wasInChannel := ch.HasUser(u)
 	channelName := u.br.GetChannelName(u.ctx, channelID)
 
 	_ = u.syncChannel(channelID, channelName)
 
-	if wasInChannel || !ch.HasUser(u) {
-		return true, 0
+	liveCh, exists := u.Srv.HasChannel(channelID)
+	if exists {
+		ch = liveCh
+	}
+
+	if wasInChannel || !exists || !liveCh.HasUser(u) {
+		return ch, true, 0
 	}
 
 	brchannel, err := u.br.GetChannel(u.ctx, channelID)
 	if err != nil || u.isReplayExcluded(brchannel, channelName) {
-		return true, 0
+		return ch, true, 0
 	}
 
 	replayDur := u.sharedCfg().JoinReplayDuration
 	if replayDur <= 0 {
-		return true, 0
+		return ch, true, 0
 	}
 
 	since := time.Now().Add(-replayDur).UnixMilli()
 	if !u.replayHistory(brchannel, since, replayDur.String()) {
-		return false, since
+		return ch, false, since
 	}
 
-	return true, 0
+	return ch, true, 0
 }
 
 func (u *User) handleChannelAddEvent(sessionGen uint64, event *bridge.ChannelAddEvent) (dispatchStatus, int64) {
@@ -1142,7 +1153,12 @@ func (u *User) handleChannelAddEvent(sessionGen uint64, event *bridge.ChannelAdd
 
 	for _, added := range event.Added {
 		if added.Me {
-			ok, failedSince := u.handleSelfChannelAdd(ch, event.ChannelID)
+			var (
+				ok          bool
+				failedSince int64
+			)
+
+			ch, ok, failedSince = u.handleSelfChannelAdd(ch, event.ChannelID)
 			if !ok {
 				historyFailed = true
 				historyFailedSince = minPositiveSince(historyFailedSince, failedSince)
@@ -1184,7 +1200,7 @@ func (u *User) handleChannelAddEvent(sessionGen uint64, event *bridge.ChannelAdd
 		}
 
 		// Marking a room we're not in as read would clear unseen history.
-		if u.hasSharedCfg() && !u.sharedCfg().DisableAutoView && ch.HasUser(u) {
+		if u.hasSharedCfg() && !u.sharedCfg().DisableAutoView && u.hasJoinedChannel(event.ChannelID) {
 			u.updateLastViewed(event.ChannelID)
 		}
 
@@ -4684,7 +4700,7 @@ func (u *User) isPendingReplay(channelID string) bool {
 const updateLastViewedDebounce = 5 * time.Second
 
 func (u *User) updateLastViewed(channelID string) {
-	if u.currentBridge() == nil || u.isReplayCursorProtected(channelID) {
+	if u.currentBridge() == nil || u.protectOrDeferReplayCursor(channelID, 0, true) {
 		return
 	}
 
@@ -4883,6 +4899,8 @@ func (u *User) clearChannelState(channelID string) {
 		u.repliedDirty = true
 	}
 	u.repliedMu.Unlock()
+
+	u.clearChannelReplayGate(channelID)
 }
 
 func (u *User) resetSessionState() {
@@ -4928,18 +4946,25 @@ func (u *User) currentLastViewedTarget() (lastViewedTarget, bool) {
 }
 
 func (u *User) saveLastViewedAt(channelID string, ts ...int64) {
-	if channelID == "" || u.isReplayCursorProtected(channelID) {
+	if channelID == "" {
+		return
+	}
+
+	var newTime int64
+
+	if len(ts) > 0 && ts[0] > 0 {
+		newTime = ts[0]
+	} else {
+		newTime = time.Now().UnixMilli()
+	}
+
+	if u.protectOrDeferReplayCursor(channelID, newTime, false) {
 		return
 	}
 
 	target, ok := u.currentLastViewedTarget()
 	if !ok {
 		return
-	}
-
-	newTime := time.Now().UnixMilli()
-	if len(ts) > 0 && ts[0] > 0 {
-		newTime = ts[0]
 	}
 
 	u.lastViewedMu.Lock()
