@@ -100,6 +100,7 @@ type User struct {
 	loginReady           atomic.Bool
 	initialSyncDone      atomic.Bool
 	channelsBackfilled   atomic.Bool
+	usersLoadDone        atomic.Bool
 	loginStart           atomic.Pointer[time.Time]
 	userLoadStart        atomic.Pointer[time.Time]
 	pendingInitialStatus atomic.Pointer[pendingStatusNotice]

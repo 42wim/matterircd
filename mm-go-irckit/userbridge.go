@@ -2117,6 +2117,7 @@ func (u *User) joinUsersChannel(ctx context.Context, br bridge.Bridger) {
 		}
 	}
 
+	u.usersLoadDone.Store(true)
 	u.flushPendingInitialStatus(br)
 }
 
@@ -4076,6 +4077,7 @@ func (u *User) loginTo(protocol string) error {
 	u.loginReady.Store(false)
 	u.initialSyncDone.Store(false)
 	u.channelsBackfilled.Store(false)
+	u.usersLoadDone.Store(false)
 
 	now := time.Now()
 	u.loginStart.Store(&now)
@@ -4198,6 +4200,7 @@ func (u *User) logoutFrom(protocol string) error {
 	u.loginReady.Store(false)
 	u.initialSyncDone.Store(false)
 	u.channelsBackfilled.Store(false)
+	u.usersLoadDone.Store(false)
 	u.loginStart.Store(nil)
 	u.userLoadStart.Store(nil)
 	u.pendingInitialStatus.Store(nil)
@@ -5485,7 +5488,7 @@ func (u *User) captureInitialOwnStatus(br bridge.Bridger) {
 
 	u.pendingInitialStatus.Store(&pendingStatusNotice{br: br, status: status, proto: proto})
 
-	if u.initialSyncDone.Load() {
+	if u.usersLoadDone.Load() {
 		u.flushPendingInitialStatus(br)
 	}
 }

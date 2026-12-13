@@ -691,7 +691,10 @@ func TestFlushPendingInitialStatusAfterUsersLoaded(t *testing.T) {
 	}
 	u, rc := newRecordingTestUserBridge(t, "", base.replayTestBridge)
 	u.br = br
-	u.pendingInitialStatus.Store(&pendingStatusNotice{br: br, status: "away (local time: 07:02)", proto: serviceMattermost})
+	// initialSyncDone alone must not flush before joinUsersChannel runs.
+	u.initialSyncDone.Store(true)
+	u.captureInitialOwnStatus(br)
+	assert.Empty(t, rc.take())
 
 	// A stale bridge must not consume the current bridge's pending status.
 	staleBr := &replayTestBridge{protocol: serviceMattermost}
@@ -702,7 +705,7 @@ func TestFlushPendingInitialStatusAfterUsersLoaded(t *testing.T) {
 
 	out := rc.take()
 	loadedIdx := strings.Index(out, "loaded 1 users")
-	statusIdx := strings.Index(out, "Remote status: \x02\x0353away\x03\x02 (local time: 07:02)")
+	statusIdx := strings.Index(out, "Remote status: \x02\x0353away\x03\x02")
 
 	assert.GreaterOrEqual(t, loadedIdx, 0)
 	assert.Greater(t, statusIdx, loadedIdx)
