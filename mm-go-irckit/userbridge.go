@@ -580,6 +580,8 @@ func (u *User) dispatchEvent(event *bridge.Event) (dispatchStatus, int64) {
 		u.handleUserUpdateEvent(e)
 	case *bridge.UsersLoadedEvent:
 		u.syncUsersChannel()
+	case *bridge.ReconnectEvent:
+		u.notifyOwnStatus(u.sessionContext())
 	case *bridge.StatusChangeEvent:
 		u.handleStatusChangeEvent(e)
 	case *bridge.ReactionAddEvent, *bridge.ReactionRemoveEvent:

@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/42wim/matterircd/bridge"
 	"github.com/42wim/matterircd/config"
 	"github.com/42wim/matterircd/utils"
 
@@ -57,9 +58,25 @@ func TestMatrixOnReconnect(t *testing.T) {
 			}
 
 			called := make(chan struct{}, 1)
-			m := &Matrix{cfg: cfg, ctx: context.Background(), onConnect: func() { called <- struct{}{} }}
+			eventChan := make(chan *bridge.Event, 1)
+			m := &Matrix{cfg: cfg, ctx: context.Background(), eventChan: eventChan, onConnect: func() { called <- struct{}{} }}
 			m.ready.Store(tc.ready)
 			m.OnReconnect(tc.downtime)
+
+			if tc.ready {
+				select {
+				case ev := <-eventChan:
+					assert.IsType(t, &bridge.ReconnectEvent{}, ev.Data)
+				case <-time.After(time.Second):
+					t.Fatal("expected ReconnectEvent to be emitted")
+				}
+			} else {
+				select {
+				case ev := <-eventChan:
+					t.Fatalf("unexpected event %T when not ready", ev.Data)
+				case <-time.After(50 * time.Millisecond):
+				}
+			}
 
 			if tc.wantCall {
 				select {

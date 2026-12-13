@@ -646,4 +646,8 @@ func TestHandleBridgeReconnectNotifiesOwnStatus(t *testing.T) {
 	// Second call while already connected must not emit duplicate notices.
 	u.handleBridgeReconnect()
 	assert.Empty(t, rc.take())
+
+	// Bridge ReconnectEvent notifies own status even when connState stayed connected (e.g. Matrix).
+	u.dispatchEvent(&bridge.Event{Type: "reconnect", Data: &bridge.ReconnectEvent{}})
+	assert.Contains(t, rc.take(), ":Mattermost NOTICE * :*** Remote status: dnd")
 }
