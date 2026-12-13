@@ -1124,11 +1124,15 @@ func (u *User) handleSelfChannelAdd(ch Channel, channelID string) (Channel, bool
 		ch = liveCh
 	}
 
-	if wasInChannel || !exists || !liveCh.HasUser(u) {
+	if !exists || !liveCh.HasUser(u) {
 		return ch, true, 0
 	}
 
 	u.restoreDeferredAutoView(channelID)
+
+	if wasInChannel {
+		return ch, true, 0
+	}
 
 	brchannel, err := u.br.GetChannel(u.ctx, channelID)
 	if err != nil || u.isReplayExcluded(brchannel, channelName) {
@@ -1266,10 +1270,10 @@ func (u *User) handleChannelRemoveEvent(sessionGen uint64, event *bridge.Channel
 				ch.Part(u, event.Text)
 			}
 
+			u.cancelDeferredAutoView(event.ChannelID)
+
 			if retireIfOnlyGhosts(ch) {
 				u.clearChannelState(event.ChannelID)
-			} else {
-				u.cancelDeferredAutoView(event.ChannelID)
 			}
 
 			continue

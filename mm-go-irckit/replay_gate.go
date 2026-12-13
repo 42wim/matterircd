@@ -434,11 +434,6 @@ func (u *User) clearChannelReplayGate(channelID string) {
 	u.pendingReplayMu.Lock()
 
 	gate := u.replayGates[channelID]
-	if gate != nil && gate.drainingHeld {
-		gate.deferredAutoView = false
-		gate.deferredAutoViewCanceled = true
-	}
-
 	if u.pendingReplay[channelID] == 0 {
 		if gate == nil || (!gate.drainingHeld && len(gate.held) == 0) {
 			if gate != nil && gate.replayFailed {
@@ -644,6 +639,12 @@ func (u *User) finishHeldDrain(channelID string, gen uint64, completed, drainFai
 }
 
 func (u *User) applyPostDrainCursor(channelID string, postDrain *replayPostDrain, deferredTS int64, deferredAutoView, autoViewCanceled bool) {
+	if deferredAutoView {
+		if br := u.currentBridge(); br != nil && u.replayHidesHistory(br, channelID) {
+			deferredAutoView = false
+		}
+	}
+
 	if !autoViewCanceled && (deferredAutoView || (postDrain != nil && postDrain.updateLastViewed)) {
 		u.updateLastViewed(channelID)
 	}
