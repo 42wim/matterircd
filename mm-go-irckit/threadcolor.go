@@ -128,10 +128,7 @@ func colorizeLastSentLine(mode, line string) string {
 		return line
 	}
 
-	color := threadContextColor(mode, line[3:closeIdx])
-	if color == "" {
-		return line
-	}
+	rawID := line[3:closeIdx]
 
-	return "\x03" + color + line[:closeIdx+1] + "\x03" + line[closeIdx+1:]
+	return formatSingleThreadContext(mode, "@@", displayPostID(rawID), rawID) + line[closeIdx+1:]
 }

@@ -223,6 +223,8 @@ func TestMatrixEventIDNormalizationAndLastSent(t *testing.T) {
 	v4ID := "$" + v4Body
 	v1Body := "143273582443PhrSn:example.org"
 	v1ID := "$" + v1Body
+	v1IPv6Body := "143273582443PhrSn:[2001:db8::1]:8448"
+	v1IPv6ID := "$" + v1IPv6Body
 	shortBody := "customShortID"
 	shortID := "$" + shortBody
 
@@ -246,9 +248,10 @@ func TestMatrixEventIDNormalizationAndLastSent(t *testing.T) {
 	assert.Equal(t, shortID, m.ResolvePostID(roomID.String(), shortBody))
 	assert.Equal(t, v1ID, m.NormalizePostID(v1Body))
 	assert.Equal(t, v1ID, m.NormalizePostID(v1ID))
+	assert.Equal(t, v1IPv6ID, m.NormalizePostID(v1IPv6Body))
 	assert.Empty(t, m.NormalizePostID("foo:bar"))
 
 	assert.Equal(t, roomID.String(), m.GetPostChannelID(t.Context(), v4Body))
 	assert.Equal(t, roomID.String(), m.GetPostChannelID(t.Context(), v4ID))
-	assert.Equal(t, []string{"[@@" + v4Body + "] #general: hello"}, m.GetLastSentMsgs())
+	assert.Equal(t, []string{"[@@" + v4ID + "] #general: hello"}, m.GetLastSentMsgs())
 }

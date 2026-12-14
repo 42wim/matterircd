@@ -2312,7 +2312,7 @@ func (m *Matrix) GetLastSentMsgs() []string {
 
 	for _, k := range keys {
 		if v, ok := m.msgLastSentCache.Get(k); ok {
-			data = append(data, fmt.Sprintf("[@@%s] %s", strings.TrimPrefix(k, "$"), v))
+			data = append(data, fmt.Sprintf("[@@%s] %s", k, v))
 		}
 	}
 
@@ -2368,24 +2368,18 @@ func isMatrixEventIDBody(s string) bool {
 	return true
 }
 
-func isMatrixServerNameByte(b byte) bool {
-	return (b >= '0' && b <= '9') || (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') ||
-		b == '-' || b == '.' || b == ':' || b == '[' || b == ']'
-}
-
 func isMatrixV1EventIDBody(s string) bool {
 	local, server, ok := strings.Cut(s, ":")
-	if !ok || !isMatrixEventIDBody(local) || server == "" || !strings.ContainsRune(server, '.') {
+	if !ok || !isMatrixEventIDBody(local) {
 		return false
 	}
 
-	for i := range len(server) {
-		if !isMatrixServerNameByte(server[i]) {
-			return false
-		}
+	parsed := id.ParseServerName(server)
+	if parsed == nil {
+		return false
 	}
 
-	return true
+	return parsed.Type != id.ServerNameDNS || strings.ContainsRune(parsed.Host, '.')
 }
 
 func stripEllipsisSuffix(s string) string {

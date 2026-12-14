@@ -1,13 +1,17 @@
 package irckit
 
 import (
+	"context"
+	"errors"
 	"path/filepath"
 	"strings"
 	"testing"
 
 	bolt "go.etcd.io/bbolt"
 
+	"github.com/42wim/matterircd/bridge"
 	"github.com/42wim/matterircd/config"
+	"github.com/sorcix/irc"
 )
 
 func TestShortenThreadIDAndAutoExtend(t *testing.T) {
@@ -360,5 +364,94 @@ ThreadContext = "matrix+post"
 		if got != tc.want {
 			t.Fatalf("resolvePostIDRefs(%q) = %q, want %q", tc.in, got, tc.want)
 		}
+	}
+}
+
+type summarizeTestBridge struct {
+	*replayTestBridge
+
+	lastThreadID string
+}
+
+func (b *summarizeTestBridge) GetPostThread(_ context.Context, postID string) []*bridge.Event {
+	b.lastThreadID = postID
+	return nil
+}
+
+func (b *summarizeTestBridge) GetChannelID(_ context.Context, _, _ string) string {
+	return ""
+}
+
+func (b *summarizeTestBridge) GetChannel(_ context.Context, _ string) (*bridge.ChannelInfo, error) {
+	return nil, errors.New("not found")
+}
+
+func TestMatrixLastSentColorV1ParsersAndSummarize(t *testing.T) {
+	parentBody := "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789abcdef0"
+	parentID := "$" + parentBody
+
+	mxBr := &summarizeTestBridge{replayTestBridge: &replayTestBridge{protocol: serviceMatrix}}
+	u, _ := newTestUserBridge(t, "", mxBr.replayTestBridge)
+	u.br = mxBr
+	u.recordSeenID("ch1", parentID, true)
+
+	// LASTSENT strips '$' for display while hashing the canonical '$'-prefixed ID for color.
+	lastSentLine := "[@@" + parentID + "] #general: hello"
+	if got := colorizeLastSentLine("off", lastSentLine); got != "[@@"+parentBody+"] #general: hello" {
+		t.Fatalf("colorizeLastSentLine(off) = %q", got)
+	}
+
+	wantColoredTag := formatSingleThreadContext("dark", "@@", parentBody, parentID)
+	if got := colorizeLastSentLine("dark", lastSentLine); got != wantColoredTag+" #general: hello" {
+		t.Fatalf("colorizeLastSentLine(dark) = %q, want %q", got, wantColoredTag+" #general: hello")
+	}
+
+	// Action parsers accept canonical Matrix v1/v2 event IDs (DNS and bracketed IPv6).
+	for _, v1ID := range []string{"$143273582443PhrSn:example.org", "$143273582443PhrSn:[2001:db8::1]:8448"} {
+		tid, text := parseThreadID(u, &irc.Message{Trailing: "@@" + v1ID + " reply"}, "ch1")
+		if tid != v1ID || text != "reply" {
+			t.Fatalf("parseThreadID(%q) = (%q, %q)", v1ID, tid, text)
+		}
+
+		if !parseReactionToMsgRegExp.MatchString("@@" + v1ID + " +:thumbsup:") {
+			t.Fatalf("expected reaction parser to accept %q", v1ID)
+		}
+
+		if !parseSelfQuoteMsgRegExp.MatchString("@@" + v1ID + " >@ quoted") {
+			t.Fatalf("expected self-quote parser to accept %q", v1ID)
+		}
+
+		mod := "s/" + v1ID + "/edited"
+		if !parseModifyMsgRegExp.MatchString(mod) || !u.matchesModifyMsg(mod) {
+			t.Fatalf("expected modify parser to accept %q", v1ID)
+		}
+	}
+}
+
+func TestMatrixSummarizeBareShortID(t *testing.T) {
+	parentBody := "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789abcdef0"
+	parentID := "$" + parentBody
+
+	mxBr := &summarizeTestBridge{replayTestBridge: &replayTestBridge{protocol: serviceMatrix}}
+	u, _ := newTestUserBridge(t, "", mxBr.replayTestBridge)
+	u.br = mxBr
+	u.recordSeenID("ch1", parentID, true)
+
+	// SUMMARIZE resolves bare 2-char shortened IDs and reports ambiguity instead of falling through to DM lookup.
+	_, _, err := u.getSummarizeEvents("Ab", summarizeQuery{})
+	if err == nil || !strings.Contains(err.Error(), "thread '@@"+parentBody+"' not found") || mxBr.lastThreadID != parentID {
+		t.Fatalf("expected bare short ID 'Ab' to resolve to %q, got threadID=%q err=%v", parentID, mxBr.lastThreadID, err)
+	}
+
+	u.recordSeenID("ch1", "$AbZzEfGhIjKlMnOpQrStUvWxYz0123456789abcdef", true)
+
+	_, _, err = u.getSummarizeEvents("Ab", summarizeQuery{})
+	if !isAmbiguousPostIDErr(err) {
+		t.Fatalf("expected AmbiguousPostIDError for ambiguous bare short ID, got %v", err)
+	}
+
+	_, _, err = u.getSummarizeEvents("@Ab", summarizeQuery{})
+	if err == nil || !strings.Contains(err.Error(), "user '@Ab' not found") {
+		t.Fatalf("expected explicit '@Ab' to stay a DM lookup, got %v", err)
 	}
 }

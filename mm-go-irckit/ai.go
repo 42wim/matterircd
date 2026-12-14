@@ -68,8 +68,19 @@ func (u *User) getSummarizeEvents(target string, query summarizeQuery) (string, 
 		return u.getSummarizeThreadEvents(postID)
 	}
 
-	if u.isBareSummarizePostID(target) {
-		return u.getSummarizeThreadEvents(target)
+	if !strings.HasPrefix(target, "#") && !strings.HasPrefix(target, "@") {
+		resolved, err := u.resolveShortID("", target)
+		if err != nil {
+			return "", nil, err
+		}
+
+		if resolved != "" {
+			return u.getSummarizeThreadEvents(resolved)
+		}
+
+		if u.isBareSummarizePostID(target) {
+			return u.getSummarizeThreadEvents(target)
+		}
 	}
 
 	// Channel (#...)
