@@ -11,25 +11,34 @@ import (
 
 func TestResolveGeminiThinkingLevel(t *testing.T) {
 	tests := []struct {
-		mode string
-		want string
+		model string
+		mode  string
+		want  string
 	}{
-		{mode: "", want: ""},
-		{mode: "off", want: ""},
-		{mode: "none", want: ""},
-		{mode: "auto", want: ""},
-		{mode: "low", want: "LOW"},
-		{mode: "medium", want: "MEDIUM"},
-		{mode: "med", want: "MEDIUM"},
-		{mode: "high", want: "HIGH"},
-		{mode: "  HiGh ", want: "HIGH"},
-		{mode: "unknown", want: ""},
+		{model: "gemini-4-hydrogen", mode: "", want: ""},
+		{model: "gemini-4-hydrogen", mode: "auto", want: ""},
+		{model: "gemini-4-hydrogen", mode: "off", want: "LOW"},
+		{model: "gemini-4-hydrogen", mode: "none", want: "LOW"},
+		{model: "gemini-4-hydrogen", mode: "low", want: "LOW"},
+		{model: "gemini-4-hydrogen", mode: "medium", want: "MEDIUM"},
+		{model: "gemini-4-hydrogen", mode: "med", want: "MEDIUM"},
+		{model: "gemini-4-hydrogen", mode: "high", want: "HIGH"},
+		{model: "gemini-4-hydrogen", mode: "  HiGh ", want: "HIGH"},
+		{model: "gemini-4-hydrogen", mode: "unknown", want: ""},
+		{model: "models/gemini-3-pro", mode: "off", want: "LOW"},
+		{model: "models/gemini-3-pro", mode: "high", want: "HIGH"},
+		{model: "gemini-2.5-flash", mode: "low", want: ""},
+		{model: "gemini-2.5-flash", mode: "high", want: ""},
+		{model: "gemini-2.5-flash", mode: "off", want: ""},
+		{model: "publishers/google/models/gemini-2.5-pro", mode: "medium", want: ""},
+		{model: "gemini-2.0-flash", mode: "low", want: ""},
+		{model: "custom-model", mode: "medium", want: "MEDIUM"},
 	}
 
 	for _, tt := range tests {
-		got := resolveGeminiThinkingLevel(tt.mode)
+		got := resolveGeminiThinkingLevel(tt.model, tt.mode)
 		if got != tt.want {
-			t.Errorf("resolveGeminiThinkingLevel(%q) = %q, want %q", tt.mode, got, tt.want)
+			t.Errorf("resolveGeminiThinkingLevel(%q, %q) = %q, want %q", tt.model, tt.mode, got, tt.want)
 		}
 	}
 }
@@ -37,17 +46,20 @@ func TestResolveGeminiThinkingLevel(t *testing.T) {
 func TestGeminiSummarizeThinkingLevel(t *testing.T) {
 	tests := []struct {
 		name      string
+		model     string
 		thinking  string
 		wantLevel string
 	}{
-		{name: "empty omits generationConfig", thinking: "", wantLevel: ""},
-		{name: "off omits generationConfig", thinking: "off", wantLevel: ""},
-		{name: "none omits generationConfig", thinking: "none", wantLevel: ""},
-		{name: "auto omits generationConfig", thinking: "auto", wantLevel: ""},
-		{name: "low sets LOW", thinking: "low", wantLevel: "LOW"},
-		{name: "medium sets MEDIUM", thinking: "medium", wantLevel: "MEDIUM"},
-		{name: "med sets MEDIUM", thinking: "med", wantLevel: "MEDIUM"},
-		{name: "high sets HIGH", thinking: "high", wantLevel: "HIGH"},
+		{name: "empty omits generationConfig", model: "gemini-4-hydrogen", thinking: "", wantLevel: ""},
+		{name: "auto omits generationConfig", model: "gemini-4-hydrogen", thinking: "auto", wantLevel: ""},
+		{name: "off sets LOW on gemini 4", model: "gemini-4-hydrogen", thinking: "off", wantLevel: "LOW"},
+		{name: "none sets LOW on gemini 4", model: "gemini-4-hydrogen", thinking: "none", wantLevel: "LOW"},
+		{name: "low sets LOW", model: "gemini-4-hydrogen", thinking: "low", wantLevel: "LOW"},
+		{name: "medium sets MEDIUM", model: "gemini-4-hydrogen", thinking: "medium", wantLevel: "MEDIUM"},
+		{name: "med sets MEDIUM", model: "gemini-4-hydrogen", thinking: "med", wantLevel: "MEDIUM"},
+		{name: "high sets HIGH", model: "gemini-4-hydrogen", thinking: "high", wantLevel: "HIGH"},
+		{name: "gemini 2.5 omits generationConfig for high", model: "gemini-2.5-flash", thinking: "high", wantLevel: ""},
+		{name: "gemini 2.5 omits generationConfig for off", model: "gemini-2.5-flash", thinking: "off", wantLevel: ""},
 	}
 
 	for _, tt := range tests {
@@ -76,7 +88,7 @@ func TestGeminiSummarizeThinkingLevel(t *testing.T) {
 			}))
 			defer srv.Close()
 
-			client, err := NewGeminiAPIKeyClient("test-key", srv.URL, "gemini-4-hydrogen")
+			client, err := NewGeminiAPIKeyClient("test-key", srv.URL, tt.model)
 			if err != nil {
 				t.Fatalf("NewGeminiAPIKeyClient failed: %v", err)
 			}

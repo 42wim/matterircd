@@ -93,9 +93,27 @@ type thinkingConfig struct {
 	ThinkingLevel string `json:"thinkingLevel,omitempty"`
 }
 
-func resolveGeminiThinkingLevel(mode string) string {
+func geminiModelMajorVersion(model string) int {
+	ver, count := parseGeminiVersion(shortGeminiModelName(model))
+	if count == 0 {
+		return 0
+	}
+
+	return ver[0]
+}
+
+func resolveGeminiThinkingLevel(model, mode string) string {
+	// Gemini 1.x/2.x models do not support thinkingLevel; omit thinkingConfig
+	// rather than sending an unsupported field that triggers a 400 error.
+	if major := geminiModelMajorVersion(model); major > 0 && major < 3 {
+		return ""
+	}
+
 	switch strings.ToLower(strings.TrimSpace(mode)) {
-	case thinkingLow:
+	case thinkingOff, thinkingNone, thinkingLow:
+		// Gemini 3+ and 4+ cannot disable thinking completely and reject MINIMAL
+		// on Pro and Gemini 4 models, so off/none maps to the lowest universally
+		// supported level (LOW) instead of falling back to the model default.
 		return "LOW"
 	case thinkingMedium, thinkingMed:
 		return "MEDIUM"
@@ -687,11 +705,15 @@ func (c *GeminiClient) Summarize(ctx context.Context, prompt string, thinking st
 		},
 	}
 
-	if level := resolveGeminiThinkingLevel(thinking); level != "" {
+	if level := resolveGeminiThinkingLevel(c.model, thinking); level != "" {
 		reqBody.GenerationConfig = &generationConfig{
 			ThinkingConfig: &thinkingConfig{
 				ThinkingLevel: level,
 			},
+		}
+	} else if trimmed := strings.TrimSpace(thinking); trimmed != "" && !strings.EqualFold(trimmed, "auto") {
+		if major := geminiModelMajorVersion(c.model); major > 0 && major < 3 {
+			logWarnf("Ignoring thinking mode %q for Gemini model %s: thinkingLevel requires Gemini 3+", trimmed, c.model)
 		}
 	}
 
