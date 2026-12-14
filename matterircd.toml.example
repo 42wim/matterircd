@@ -80,7 +80,7 @@ gops = false
 
 # Shorten displayed native message/thread IDs to at least this many characters (auto-extending
 # when a prefix collides with another seen ID in the channel). Matrix's leading '$' is hidden
-# when shortened and re-added transparently on input. Can be overridden per bridge section.
+# on display and re-added transparently on input. Can be overridden per bridge section.
 # Set to 0 to display full IDs. (default 0)
 #ShortenThreadID = 0
 # Deterministically colorize thread context tags using the IRC 99-color palette.

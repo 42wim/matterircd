@@ -312,3 +312,53 @@ HideThreadIDPrefix = false
 		t.Fatalf("expected [->@@t3rot,@@gegpd], got %q", got)
 	}
 }
+
+func TestMatrixFullIDStripAndRestore(t *testing.T) {
+	parentBody := "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789abcdef0"
+	childBody := "ZyXwVuTsRqPoNmLkJiHgFeDcBa9876543210fedcba1"
+	parentID := "$" + parentBody
+	childID := "$" + childBody
+
+	mxBr := &replayTestBridge{protocol: serviceMatrix}
+	u, _ := newTestUserBridge(t, `
+[matrix]
+ThreadContext = "matrix+post"
+`, mxBr)
+
+	// ShortenThreadID = 0 still strips the leading '$' on display.
+	if got := u.shortenThreadID("ch1", parentID, 0, false); got != parentBody {
+		t.Fatalf("expected %q, got %q", parentBody, got)
+	}
+
+	if got := u.prefixContextFor(mxBr, "ch1", parentID, "", "posted"); got != "[@@"+parentBody+"]" {
+		t.Fatalf("expected [@@%s], got %q", parentBody, got)
+	}
+
+	if got := u.prefixContextFor(mxBr, "ch1", childID, parentID, "posted"); got != "[->@@"+parentBody+",@@"+childBody+"]" {
+		t.Fatalf("expected dual context without '$', got %q", got)
+	}
+
+	// Replying, reacting, quoting, and editing without '$' restore the leading '$'.
+	cases := []struct {
+		in   string
+		want string
+	}{
+		{"@@" + parentBody + " hello", "@@" + parentID + " hello"},
+		{"@@" + parentBody + " +:thumbsup:", "@@" + parentID + " +:thumbsup:"},
+		{">@@" + childBody + " quoted", ">@@" + childID + " quoted"},
+		{"@@" + parentBody + " >@@" + childBody + " cross", "@@" + parentID + " >@@" + childID + " cross"},
+		{"s/" + childBody + "/edited", "s/" + childID + "/edited"},
+		{"@@" + parentID + " still works", "@@" + parentID + " still works"},
+	}
+
+	for _, tc := range cases {
+		got, err := u.resolvePostIDRefs(nil, "ch1", tc.in)
+		if err != nil {
+			t.Fatalf("resolvePostIDRefs(%q) error: %v", tc.in, err)
+		}
+
+		if got != tc.want {
+			t.Fatalf("resolvePostIDRefs(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}

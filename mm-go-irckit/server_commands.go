@@ -1552,12 +1552,12 @@ func threadMsgChannelUser(s Server, u *User, msg *irc.Message, channelID string,
 		var netErr net.Error
 
 		if errors.As(err, &netErr) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
-			sendDeliveryError(s, u, msg.Params[0], "could not reply to thread "+threadID+": "+err.Error())
+			sendDeliveryError(s, u, msg.Params[0], "could not reply to thread "+displayPostID(threadID)+": "+err.Error())
 
 			return true
 		}
 
-		sendDeliveryError(s, u, msg.Params[0], "could not reply to thread "+threadID+" ("+err.Error()+"), sending as regular message")
+		sendDeliveryError(s, u, msg.Params[0], "could not reply to thread "+displayPostID(threadID)+" ("+err.Error()+"), sending as regular message")
 
 		msg.Trailing = text
 
@@ -1938,7 +1938,7 @@ func quoteMsgChannelUser(s Server, u *User, msg *irc.Message, channelID string, 
 	}
 
 	if err != nil {
-		sendDeliveryError(s, u, query, "could not quote post "+pq.postID+": "+err.Error())
+		sendDeliveryError(s, u, query, "could not quote post "+displayPostID(pq.postID)+": "+err.Error())
 
 		return true
 	}

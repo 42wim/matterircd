@@ -877,7 +877,7 @@ func (m *Matrix) msgsToEvents(msgs []*matrixclient.Message, eventType string) []
 
 // roomOf resolves the room of an event ID seen earlier.
 func (m *Matrix) roomOf(eventID string) (id.RoomID, bool) {
-	evID := id.EventID(eventID)
+	evID := ensureEventID(eventID)
 	if roomID, ok := m.msgRoomCache.Get(evID); ok && roomID != "" {
 		return roomID, true
 	}

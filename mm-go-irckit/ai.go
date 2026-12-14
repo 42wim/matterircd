@@ -42,28 +42,34 @@ func (u *User) isBareSummarizePostID(target string) bool {
 	return (hasResolver || proto == serviceSlack || proto == serviceMsTeams || proto == serviceGoogleChat) && u.br.NormalizePostID(target) != ""
 }
 
+func (u *User) getSummarizeThreadEvents(postID string) (string, []*bridge.Event, error) {
+	resolved, err := resolveBridgePostID(u, "", postID)
+	if err != nil {
+		return "", nil, err
+	}
+
+	if resolved != "" {
+		postID = resolved
+	}
+
+	events := u.br.GetPostThread(u.ctx, postID)
+	if len(events) == 0 {
+		return "", nil, fmt.Errorf("thread '@@%s' not found", displayPostID(postID))
+	}
+
+	return "thread " + displayPostID(postID), events, nil
+}
+
 func (u *User) getSummarizeEvents(target string, query summarizeQuery) (string, []*bridge.Event, error) {
 	target = strings.TrimSpace(target)
 
 	// Post / Thread ID (@@<id> or bare post/thread ID)
-	postID, isThread := strings.CutPrefix(target, "@@")
-	isBarePostID := u.isBareSummarizePostID(target)
+	if postID, isThread := strings.CutPrefix(target, "@@"); isThread {
+		return u.getSummarizeThreadEvents(postID)
+	}
 
-	if isThread || isBarePostID {
-		if !isThread {
-			postID = target
-		}
-
-		if normalized := u.br.NormalizePostID(postID); normalized != "" {
-			postID = normalized
-		}
-
-		events := u.br.GetPostThread(u.ctx, postID)
-		if len(events) == 0 {
-			return "", nil, fmt.Errorf("thread '@@%s' not found", postID)
-		}
-
-		return "thread " + postID, events, nil
+	if u.isBareSummarizePostID(target) {
+		return u.getSummarizeThreadEvents(target)
 	}
 
 	// Channel (#...)

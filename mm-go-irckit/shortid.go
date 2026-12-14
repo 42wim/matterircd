@@ -47,11 +47,15 @@ func seenIDsBucketName(proto string) []byte {
 }
 
 func shortIDPrefixOffset(id string) int {
-	if strings.HasPrefix(id, "$") {
+	if len(id) > 1 && id[0] == '$' {
 		return 1
 	}
 
 	return 0
+}
+
+func displayPostID(id string) string {
+	return id[shortIDPrefixOffset(id):]
 }
 
 func (u *User) recordSeenID(channelID, fullID string, delivered bool) {
@@ -223,16 +227,20 @@ func (u *User) hasOtherIDWithPrefix(channelID, prefix, excludeID string) bool {
 	return found
 }
 
-// shortenThreadID shortens fullID to at least length characters, stripping any
-// leading '$' prefix (Matrix) for display and auto-extending until unique
-// among seen IDs for the channel.
+// shortenThreadID strips any leading '$' prefix (Matrix) for display and,
+// when length > 0, shortens fullID to at least length characters while
+// auto-extending until unique among seen IDs for the channel.
 func (u *User) shortenThreadID(channelID, fullID string, length int, unicode bool) string {
-	if length <= 0 || fullID == "" {
-		return fullID
+	if fullID == "" {
+		return ""
+	}
+
+	offset := shortIDPrefixOffset(fullID)
+	if length <= 0 {
+		return fullID[offset:]
 	}
 
 	length = max(length, shortIDMinPrefix)
-	offset := shortIDPrefixOffset(fullID)
 
 	n := offset + length
 	if n >= len(fullID) {

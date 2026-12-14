@@ -214,3 +214,41 @@ func TestStatusUserSelfWithEmptyDirectory(t *testing.T) {
 
 	assert.Equal(t, matrixclient.StatusAway, status)
 }
+
+func TestMatrixEventIDNormalizationAndLastSent(t *testing.T) {
+	msgRoomCache, _ := lru.New[id.EventID, id.RoomID](16)
+	msgLastSentCache, _ := lru.New[string, string](16)
+
+	v4Body := "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789abcdef0"
+	v4ID := "$" + v4Body
+	v1Body := "143273582443PhrSn:example.org"
+	v1ID := "$" + v1Body
+	shortBody := "customShortID"
+	shortID := "$" + shortBody
+
+	roomID := id.RoomID("!room:example.org")
+	msgRoomCache.Add(id.EventID(v4ID), roomID)
+	msgRoomCache.Add(id.EventID(shortID), roomID)
+	msgLastSentCache.Add(v4ID, "#general: hello")
+
+	m := &Matrix{
+		msgRoomCache:     msgRoomCache,
+		msgLastSentCache: msgLastSentCache,
+	}
+
+	assert.Equal(t, id.EventID(""), ensureEventID(""))
+	assert.Equal(t, id.EventID(v4ID), ensureEventID(v4Body))
+	assert.Equal(t, id.EventID(v4ID), ensureEventID(v4ID))
+
+	assert.Equal(t, v4ID, m.ResolvePostID(roomID.String(), v4Body))
+	assert.Equal(t, v4ID, m.ResolvePostID(roomID.String(), v4ID))
+	assert.Equal(t, v4ID, m.ResolvePostID(roomID.String(), "AbCdEf"))
+	assert.Equal(t, shortID, m.ResolvePostID(roomID.String(), shortBody))
+	assert.Equal(t, v1ID, m.NormalizePostID(v1Body))
+	assert.Equal(t, v1ID, m.NormalizePostID(v1ID))
+	assert.Empty(t, m.NormalizePostID("foo:bar"))
+
+	assert.Equal(t, roomID.String(), m.GetPostChannelID(t.Context(), v4Body))
+	assert.Equal(t, roomID.String(), m.GetPostChannelID(t.Context(), v4ID))
+	assert.Equal(t, []string{"[@@" + v4Body + "] #general: hello"}, m.GetLastSentMsgs())
+}

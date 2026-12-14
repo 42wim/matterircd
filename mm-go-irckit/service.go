@@ -1002,7 +1002,14 @@ func details(u *User, toUser *User, args []string, service string) {
 
 	switch {
 	case service == serviceMatrix || service == serviceSlack || service == serviceMsTeams || service == serviceGoogleChat || service == serviceRocketChat || service == serviceSignal || service == serviceWhatsApp:
-		postID = u.br.NormalizePostID(strings.TrimPrefix(postID, "@@"))
+		var ambErr error
+
+		postID, ambErr = resolveBridgePostID(u, "", strings.TrimPrefix(postID, "@@"))
+		if ambErr != nil {
+			u.MsgUser(toUser, ambErr.Error())
+			return
+		}
+
 		postlistURL = ""
 
 		if postID == "" {
@@ -1010,7 +1017,7 @@ func details(u *User, toUser *User, args []string, service string) {
 
 			switch service {
 			case serviceMatrix:
-				u.MsgUser(toUser, "e.g. DETAILS $abc123...")
+				u.MsgUser(toUser, "e.g. DETAILS abc123...")
 			case serviceMsTeams, serviceSignal, serviceWhatsApp:
 				u.MsgUser(toUser, "e.g. DETAILS 0123456789abcdef")
 			case serviceGoogleChat:
@@ -1369,6 +1376,21 @@ func permalinkForChannelID(u, toUser *User, target, channelID, dmUserID, rawArg 
 	sendPermalinkReply(u, toUser, channelID, postID, "")
 }
 
+func permalinkForLastSent(u, toUser *User) {
+	msgID, parentID, targetID := u.getLastSent()
+	if msgID == "" {
+		u.MsgUser(toUser, "no recent message found")
+		return
+	}
+
+	channelID := targetID
+	if dmChanID := u.br.GetDMChannelID(u.ctx, targetID); dmChanID != "" {
+		channelID = dmChanID
+	}
+
+	sendPermalinkReply(u, toUser, channelID, msgID, parentID)
+}
+
 func permalink(u *User, toUser *User, args []string, service string) {
 	if !isChatService(service) {
 		u.MsgUser(toUser, "not implemented")
@@ -1376,19 +1398,7 @@ func permalink(u *User, toUser *User, args []string, service string) {
 	}
 
 	if len(args) == 0 || (len(args) == 1 && strings.TrimPrefix(strings.TrimSpace(args[0]), "@@") == "!!") {
-		msgID, parentID, targetID := u.getLastSent()
-		if msgID == "" {
-			u.MsgUser(toUser, "no recent message found")
-			return
-		}
-
-		channelID := targetID
-		if dmChanID := u.br.GetDMChannelID(u.ctx, targetID); dmChanID != "" {
-			channelID = dmChanID
-		}
-
-		sendPermalinkReply(u, toUser, channelID, msgID, parentID)
-
+		permalinkForLastSent(u, toUser)
 		return
 	}
 
@@ -1421,7 +1431,12 @@ func permalink(u *User, toUser *User, args []string, service string) {
 		return
 	}
 
-	postID := u.br.NormalizePostID(strings.TrimPrefix(strings.TrimSpace(args[0]), "@@"))
+	postID, ambErr := resolveBridgePostID(u, "", strings.TrimPrefix(strings.TrimSpace(args[0]), "@@"))
+	if ambErr != nil {
+		u.MsgUser(toUser, ambErr.Error())
+		return
+	}
+
 	if postID == "" {
 		u.MsgUser(toUser, "invalid post/thread ID: "+args[0])
 		return
@@ -1516,7 +1531,14 @@ func scrollback(u *User, toUser *User, args []string, service string) {
 		dmName := u.br.GetDMChannelName(u.User, scrollbackUser.User)
 		channelID = u.br.GetChannelID(u.ctx, dmName, u.br.GetMe().TeamID)
 	case service == serviceMatrix || service == serviceSlack || service == serviceMsTeams || service == serviceGoogleChat || service == serviceRocketChat || service == serviceSignal || service == serviceWhatsApp:
-		searchPostID = u.br.NormalizePostID(strings.TrimPrefix(search, "@@"))
+		var ambErr error
+
+		searchPostID, ambErr = resolveBridgePostID(u, "", strings.TrimPrefix(search, "@@"))
+		if ambErr != nil {
+			u.MsgUser(toUser, ambErr.Error())
+			return
+		}
+
 		if searchPostID == "" {
 			if service == serviceSlack || service == serviceMsTeams || service == serviceGoogleChat || service == serviceRocketChat || service == serviceSignal || service == serviceWhatsApp {
 				u.MsgUser(toUser, "need SCROLLBACK (#<channel>|<user>|<post/thread ID>) [lines] [server-time]")
