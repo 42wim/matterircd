@@ -90,7 +90,20 @@ type generationConfig struct {
 }
 
 type thinkingConfig struct {
-	ThinkingBudget *int `json:"thinkingBudget,omitempty"`
+	ThinkingLevel string `json:"thinkingLevel,omitempty"`
+}
+
+func resolveGeminiThinkingLevel(mode string) string {
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case thinkingLow:
+		return "LOW"
+	case thinkingMedium, thinkingMed:
+		return "MEDIUM"
+	case thinkingHigh:
+		return "HIGH"
+	default:
+		return ""
+	}
 }
 
 type content struct {
@@ -674,10 +687,10 @@ func (c *GeminiClient) Summarize(ctx context.Context, prompt string, thinking st
 		},
 	}
 
-	if budget := resolveThinkingBudget(thinking); budget != nil {
+	if level := resolveGeminiThinkingLevel(thinking); level != "" {
 		reqBody.GenerationConfig = &generationConfig{
 			ThinkingConfig: &thinkingConfig{
-				ThinkingBudget: budget,
+				ThinkingLevel: level,
 			},
 		}
 	}
