@@ -18,15 +18,39 @@ type ClaudeClient struct {
 }
 
 type claudeRequest struct {
-	Model     string          `json:"model"`
-	MaxTokens int             `json:"max_tokens"`
-	Messages  []chatMessage   `json:"messages"`
-	Thinking  *claudeThinking `json:"thinking,omitempty"`
+	Model        string              `json:"model"`
+	MaxTokens    int                 `json:"max_tokens"`
+	Messages     []chatMessage       `json:"messages"`
+	Thinking     *claudeThinking     `json:"thinking,omitempty"`
+	OutputConfig *claudeOutputConfig `json:"output_config,omitempty"`
 }
 
 type claudeThinking struct {
-	Type         string `json:"type"`
-	BudgetTokens int    `json:"budget_tokens"`
+	Type string `json:"type"`
+}
+
+type claudeOutputConfig struct {
+	Effort string `json:"effort,omitempty"`
+}
+
+const (
+	claudeThinkingAdaptive = "adaptive"
+	claudeThinkingDisabled = "disabled"
+)
+
+func resolveClaudeThinking(mode string) (*claudeThinking, *claudeOutputConfig) {
+	m := strings.ToLower(strings.TrimSpace(mode))
+
+	switch m {
+	case thinkingOff, thinkingNone:
+		return &claudeThinking{Type: claudeThinkingDisabled}, nil
+	case thinkingLow, thinkingMedium, thinkingHigh:
+		return &claudeThinking{Type: claudeThinkingAdaptive}, &claudeOutputConfig{Effort: m}
+	case thinkingMed:
+		return &claudeThinking{Type: claudeThinkingAdaptive}, &claudeOutputConfig{Effort: thinkingMedium}
+	default:
+		return nil, nil
+	}
 }
 
 type claudeUsage struct {
@@ -110,15 +134,13 @@ func (c *ClaudeClient) Summarize(ctx context.Context, prompt string, thinking st
 		},
 	}
 
-	budget := resolveThinkingBudget(thinking)
-	if budget != nil && *budget >= 1024 {
-		reqBody.Thinking = &claudeThinking{
-			Type:         "enabled",
-			BudgetTokens: *budget,
-		}
+	thinkingCfg, outputCfg := resolveClaudeThinking(thinking)
+	if thinkingCfg != nil {
+		reqBody.Thinking = thinkingCfg
+		reqBody.OutputConfig = outputCfg
 
-		if *budget >= maxTokens {
-			reqBody.MaxTokens = *budget + 2048
+		if thinkingCfg.Type == claudeThinkingAdaptive {
+			reqBody.MaxTokens = 16384
 		}
 	}
 
