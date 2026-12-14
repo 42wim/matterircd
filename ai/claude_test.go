@@ -9,26 +9,68 @@ import (
 	"testing"
 )
 
+func TestClaudeSupportsAdaptiveThinking(t *testing.T) {
+	tests := []struct {
+		model string
+		want  bool
+	}{
+		{model: "claude-2", want: false},
+		{model: "claude-2.1", want: false},
+		{model: "claude-instant-1.2", want: false},
+		{model: "claude-3-opus-20240229", want: false},
+		{model: "claude-3-5-sonnet-20241022", want: false},
+		{model: "claude-3.5-sonnet", want: false},
+		{model: "claude-3-7-sonnet-20250219", want: false},
+		{model: "claude-sonnet-4-20250514", want: false},
+		{model: "claude-opus-4-1-20250805", want: false},
+		{model: "claude-sonnet-4-5-20250929", want: false},
+		{model: "claude-haiku-4-5", want: false},
+		{model: "claude-sonnet-4.5", want: false},
+		{model: "anthropic/claude-sonnet-4-5", want: false},
+		{model: "claude-sonnet-4-6", want: true},
+		{model: "claude-opus-4-6-20260205", want: true},
+		{model: "claude-sonnet-4.6", want: true},
+		{model: "claude-opus-4-7", want: true},
+		{model: "claude-sonnet-5", want: true},
+		{model: "claude-opus-5-5", want: true},
+		{model: "claude-sonnet-5-20261001", want: true},
+		{model: "claude-latest", want: true},
+		{model: "custom-model", want: true},
+	}
+
+	for _, tt := range tests {
+		got := claudeSupportsAdaptiveThinking(tt.model)
+		if got != tt.want {
+			t.Errorf("claudeSupportsAdaptiveThinking(%q) = %v, want %v", tt.model, got, tt.want)
+		}
+	}
+}
+
 func TestResolveClaudeThinking(t *testing.T) {
 	tests := []struct {
+		model      string
 		mode       string
 		wantType   string
 		wantEffort string
 	}{
-		{mode: "", wantType: "", wantEffort: ""},
-		{mode: "auto", wantType: "", wantEffort: ""},
-		{mode: "off", wantType: "disabled", wantEffort: ""},
-		{mode: "none", wantType: "disabled", wantEffort: ""},
-		{mode: "low", wantType: "adaptive", wantEffort: "low"},
-		{mode: "medium", wantType: "adaptive", wantEffort: "medium"},
-		{mode: "med", wantType: "adaptive", wantEffort: "medium"},
-		{mode: "high", wantType: "adaptive", wantEffort: "high"},
-		{mode: "  HiGh ", wantType: "adaptive", wantEffort: "high"},
-		{mode: "unknown", wantType: "", wantEffort: ""},
+		{model: "claude-sonnet-5", mode: "", wantType: "", wantEffort: ""},
+		{model: "claude-sonnet-5", mode: "auto", wantType: "", wantEffort: ""},
+		{model: "claude-sonnet-5", mode: "off", wantType: "disabled", wantEffort: ""},
+		{model: "claude-sonnet-5", mode: "none", wantType: "disabled", wantEffort: ""},
+		{model: "claude-sonnet-5", mode: "low", wantType: "adaptive", wantEffort: "low"},
+		{model: "claude-sonnet-5", mode: "medium", wantType: "adaptive", wantEffort: "medium"},
+		{model: "claude-sonnet-5", mode: "med", wantType: "adaptive", wantEffort: "medium"},
+		{model: "claude-sonnet-5", mode: "high", wantType: "adaptive", wantEffort: "high"},
+		{model: "claude-sonnet-5", mode: "  HiGh ", wantType: "adaptive", wantEffort: "high"},
+		{model: "claude-sonnet-5", mode: "unknown", wantType: "", wantEffort: ""},
+		{model: "claude-sonnet-4-6", mode: "high", wantType: "adaptive", wantEffort: "high"},
+		{model: "claude-sonnet-4-5-20250929", mode: "high", wantType: "", wantEffort: ""},
+		{model: "claude-sonnet-4-5-20250929", mode: "off", wantType: "", wantEffort: ""},
+		{model: "claude-3-7-sonnet-20250219", mode: "medium", wantType: "", wantEffort: ""},
 	}
 
 	for _, tt := range tests {
-		thinking, outputCfg := resolveClaudeThinking(tt.mode)
+		thinking, outputCfg := resolveClaudeThinking(tt.model, tt.mode)
 
 		gotType := ""
 		if thinking != nil {
@@ -41,8 +83,8 @@ func TestResolveClaudeThinking(t *testing.T) {
 		}
 
 		if gotType != tt.wantType || gotEffort != tt.wantEffort {
-			t.Errorf("resolveClaudeThinking(%q) = (type=%q, effort=%q), want (type=%q, effort=%q)",
-				tt.mode, gotType, gotEffort, tt.wantType, tt.wantEffort)
+			t.Errorf("resolveClaudeThinking(%q, %q) = (type=%q, effort=%q), want (type=%q, effort=%q)",
+				tt.model, tt.mode, gotType, gotEffort, tt.wantType, tt.wantEffort)
 		}
 	}
 }
@@ -50,19 +92,23 @@ func TestResolveClaudeThinking(t *testing.T) {
 func TestClaudeSummarizeThinking(t *testing.T) {
 	tests := []struct {
 		name          string
+		model         string
 		thinking      string
 		wantType      string
 		wantEffort    string
 		wantMaxTokens float64
 	}{
-		{name: "empty omits thinking", thinking: "", wantType: "", wantEffort: "", wantMaxTokens: 4096},
-		{name: "auto omits thinking", thinking: "auto", wantType: "", wantEffort: "", wantMaxTokens: 4096},
-		{name: "off sets disabled", thinking: "off", wantType: "disabled", wantEffort: "", wantMaxTokens: 4096},
-		{name: "none sets disabled", thinking: "none", wantType: "disabled", wantEffort: "", wantMaxTokens: 4096},
-		{name: "low sets adaptive low", thinking: "low", wantType: "adaptive", wantEffort: "low", wantMaxTokens: 16384},
-		{name: "medium sets adaptive medium", thinking: "medium", wantType: "adaptive", wantEffort: "medium", wantMaxTokens: 16384},
-		{name: "med sets adaptive medium", thinking: "med", wantType: "adaptive", wantEffort: "medium", wantMaxTokens: 16384},
-		{name: "high sets adaptive high", thinking: "high", wantType: "adaptive", wantEffort: "high", wantMaxTokens: 16384},
+		{name: "empty omits thinking", model: "claude-sonnet-5", thinking: "", wantType: "", wantEffort: "", wantMaxTokens: 4096},
+		{name: "auto omits thinking", model: "claude-sonnet-5", thinking: "auto", wantType: "", wantEffort: "", wantMaxTokens: 4096},
+		{name: "off sets disabled", model: "claude-sonnet-5", thinking: "off", wantType: "disabled", wantEffort: "", wantMaxTokens: 4096},
+		{name: "none sets disabled", model: "claude-sonnet-5", thinking: "none", wantType: "disabled", wantEffort: "", wantMaxTokens: 4096},
+		{name: "low sets adaptive low", model: "claude-sonnet-5", thinking: "low", wantType: "adaptive", wantEffort: "low", wantMaxTokens: 16384},
+		{name: "medium sets adaptive medium", model: "claude-sonnet-5", thinking: "medium", wantType: "adaptive", wantEffort: "medium", wantMaxTokens: 16384},
+		{name: "med sets adaptive medium", model: "claude-sonnet-5", thinking: "med", wantType: "adaptive", wantEffort: "medium", wantMaxTokens: 16384},
+		{name: "high sets adaptive high", model: "claude-sonnet-5", thinking: "high", wantType: "adaptive", wantEffort: "high", wantMaxTokens: 16384},
+		{name: "legacy 4.5 omits thinking for high", model: "claude-sonnet-4-5-20250929", thinking: "high", wantType: "", wantEffort: "", wantMaxTokens: 4096},
+		{name: "legacy 4.5 omits thinking for off", model: "claude-sonnet-4-5-20250929", thinking: "off", wantType: "", wantEffort: "", wantMaxTokens: 4096},
+		{name: "legacy 3.7 omits thinking for low", model: "claude-3-7-sonnet-20250219", thinking: "low", wantType: "", wantEffort: "", wantMaxTokens: 4096},
 	}
 
 	for _, tt := range tests {
@@ -91,7 +137,7 @@ func TestClaudeSummarizeThinking(t *testing.T) {
 			}))
 			defer srv.Close()
 
-			client, err := NewClaudeClient("test-token", srv.URL, "claude-sonnet-5")
+			client, err := NewClaudeClient("test-token", srv.URL, tt.model)
 			if err != nil {
 				t.Fatalf("NewClaudeClient failed: %v", err)
 			}
