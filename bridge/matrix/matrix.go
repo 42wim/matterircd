@@ -2374,12 +2374,7 @@ func isMatrixV1EventIDBody(s string) bool {
 		return false
 	}
 
-	parsed := id.ParseServerName(server)
-	if parsed == nil {
-		return false
-	}
-
-	return parsed.Type != id.ServerNameDNS || strings.ContainsRune(parsed.Host, '.')
+	return id.ParseServerName(server) != nil
 }
 
 func stripEllipsisSuffix(s string) string {
