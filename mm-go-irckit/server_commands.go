@@ -1068,7 +1068,7 @@ func awayNotice(s Server, u *User, br bridge.Bridger, toUser *User) {
 }
 
 const (
-	modifyIDPattern = `!!|\$[0-9A-Za-z\-_\.\+\/]{43}|[0-9a-v]{34,80}|[0-9a-z]{26}|[0-9A-Za-z]{17}|[0-9a-v]{16}|[0-9A-Za-z_-]{11}`
+	modifyIDPattern = `!!|\$[0-9A-Za-z\-_\.\+\/]{43}|\$[0-9A-Za-z\-_\.\+\/]+:(?:\[[0-9A-Fa-f:.]{2,45}\]|[0-9A-Za-z.-]+)(?::[0-9]{1,5})?|[0-9a-v]{34,80}|[0-9a-z]{26}|[0-9A-Za-z]{17}|[0-9a-v]{16}|[0-9A-Za-z_-]{11}`
 	quoteIDPattern  = `!\$|` + modifyIDPattern
 )
 
@@ -1515,9 +1515,9 @@ func parseThreadID(u *User, msg *irc.Message, channelID string) (string, string)
 		return "", ""
 	case len(matches[1]) == 11, len(matches[1]) == 16, len(matches[1]) == 17, len(matches[1]) == 26:
 		return matches[1], matches[2]
-	// Matrix's Event ID format:
+	// Matrix's Event ID format (v3/v4 44-char hash or v1/v2 $opaque:server):
 	//   https://spec.matrix.org/latest/appendices/#common-identifier-format
-	case len(matches[1]) == 44:
+	case len(matches[1]) > 1 && matches[1][0] == '$':
 		return matches[1], matches[2]
 	case len(matches[1]) >= 34 && len(matches[1]) <= 80:
 		return matches[1], matches[2]
@@ -1552,12 +1552,12 @@ func threadMsgChannelUser(s Server, u *User, msg *irc.Message, channelID string,
 		var netErr net.Error
 
 		if errors.As(err, &netErr) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
-			sendDeliveryError(s, u, msg.Params[0], "could not reply to thread "+threadID+": "+err.Error())
+			sendDeliveryError(s, u, msg.Params[0], "could not reply to thread "+displayPostID(threadID)+": "+err.Error())
 
 			return true
 		}
 
-		sendDeliveryError(s, u, msg.Params[0], "could not reply to thread "+threadID+" ("+err.Error()+"), sending as regular message")
+		sendDeliveryError(s, u, msg.Params[0], "could not reply to thread "+displayPostID(threadID)+" ("+err.Error()+"), sending as regular message")
 
 		msg.Trailing = text
 
@@ -1938,7 +1938,7 @@ func quoteMsgChannelUser(s Server, u *User, msg *irc.Message, channelID string, 
 	}
 
 	if err != nil {
-		sendDeliveryError(s, u, query, "could not quote post "+pq.postID+": "+err.Error())
+		sendDeliveryError(s, u, query, "could not quote post "+displayPostID(pq.postID)+": "+err.Error())
 
 		return true
 	}

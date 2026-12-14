@@ -938,7 +938,7 @@ func (m *Matrix) MsgUserThread(ctx context.Context, userID, parentID, text strin
 
 	var rootID id.EventID
 	if parentID != "" {
-		rootID = m.resolveThreadRoot(ctx, roomID, id.EventID(parentID))
+		rootID = m.resolveThreadRoot(ctx, roomID, ensureEventID(parentID))
 	}
 
 	text = m.resolveOutboundMentions(text)
@@ -979,12 +979,14 @@ func (m *Matrix) MsgUserQuote(ctx context.Context, userID, threadID, quotedPostI
 
 	roomID := m.mc.DirectRoom(uid)
 
+	quotedID := ensureEventID(quotedPostID)
+
 	var rootID id.EventID
 
 	if threaded {
-		targetID := id.EventID(quotedPostID)
+		targetID := quotedID
 		if threadID != "" {
-			targetID = id.EventID(threadID)
+			targetID = ensureEventID(threadID)
 		}
 
 		rootID = m.resolveThreadRoot(ctx, roomID, targetID)
@@ -994,7 +996,7 @@ func (m *Matrix) MsgUserQuote(ctx context.Context, userID, threadID, quotedPostI
 
 	m.beginSend(text)
 
-	eventID, err := m.mc.SendDirectReply(ctx, uid, rootID, id.EventID(quotedPostID), text)
+	eventID, err := m.mc.SendDirectReply(ctx, uid, rootID, quotedID, text)
 	m.endSend(text, eventID, err)
 
 	if err != nil {
@@ -1096,7 +1098,7 @@ func (m *Matrix) MsgChannelThread(ctx context.Context, channelID, parentID, text
 
 	var rootID id.EventID
 	if parentID != "" {
-		rootID = m.resolveThreadRoot(ctx, roomID, id.EventID(parentID))
+		rootID = m.resolveThreadRoot(ctx, roomID, ensureEventID(parentID))
 	}
 
 	text = m.resolveOutboundMentions(text)
@@ -1127,12 +1129,14 @@ func (m *Matrix) MsgChannelQuote(ctx context.Context, channelID, threadID, quote
 
 	roomID := id.RoomID(channelID)
 
+	quotedID := ensureEventID(quotedPostID)
+
 	var rootID id.EventID
 
 	if threaded {
-		targetID := id.EventID(quotedPostID)
+		targetID := quotedID
 		if threadID != "" {
-			targetID = id.EventID(threadID)
+			targetID = ensureEventID(threadID)
 		}
 
 		rootID = m.resolveThreadRoot(ctx, roomID, targetID)
@@ -1142,7 +1146,7 @@ func (m *Matrix) MsgChannelQuote(ctx context.Context, channelID, threadID, quote
 
 	m.beginSend(text)
 
-	eventID, err := m.mc.SendReply(ctx, roomID, rootID, id.EventID(quotedPostID), text)
+	eventID, err := m.mc.SendReply(ctx, roomID, rootID, quotedID, text)
 	m.endSend(text, eventID, err)
 
 	if err != nil {
@@ -1162,12 +1166,13 @@ func (m *Matrix) MsgChannelQuote(ctx context.Context, channelID, threadID, quote
 }
 
 func (m *Matrix) ModifyPost(ctx context.Context, msgID, text string) error {
-	roomID, ok := m.roomOf(msgID)
+	targetID := ensureEventID(msgID)
+
+	roomID, ok := m.roomOf(targetID.String())
 	if !ok {
 		return errors.New("unknown message " + msgID)
 	}
 
-	targetID := id.EventID(msgID)
 	m.msgParentCache.Remove(targetID)
 
 	if text == "" {
@@ -1869,17 +1874,17 @@ func (m *Matrix) GetPostSizeLimit() int {
 }
 
 func (m *Matrix) GetPost(ctx context.Context, channelID, postID string) (*bridge.QuotedPost, error) {
+	evID := ensureEventID(postID)
+
 	roomID := m.resolveRoomID(channelID)
 	if roomID == "" {
 		var ok bool
 
-		roomID, ok = m.roomOf(postID)
+		roomID, ok = m.roomOf(evID.String())
 		if !ok {
 			return nil, errors.New("unknown post " + postID)
 		}
 	}
-
-	evID := id.EventID(postID)
 
 	resp, body, err := m.fetchEventWithBody(ctx, roomID, evID)
 	if err != nil {
@@ -1896,7 +1901,7 @@ func (m *Matrix) GetPost(ctx context.Context, channelID, postID string) (*bridge
 	}
 
 	return &bridge.QuotedPost{
-		ID:       postID,
+		ID:       evID.String(),
 		ParentID: parentID,
 		Text:     body,
 		Author:   m.GetUser(ctx, resp.Sender.String()),
@@ -1904,12 +1909,12 @@ func (m *Matrix) GetPost(ctx context.Context, channelID, postID string) (*bridge
 }
 
 func (m *Matrix) GetPostThread(ctx context.Context, postID string) []*bridge.Event {
-	roomID, ok := m.roomOf(postID)
+	evID := ensureEventID(postID)
+
+	roomID, ok := m.roomOf(evID.String())
 	if !ok {
 		return []*bridge.Event{}
 	}
-
-	evID := id.EventID(postID)
 
 	rootID := m.resolveThreadRoot(ctx, roomID, evID)
 	if rootID != "" {
@@ -2253,21 +2258,23 @@ func (m *Matrix) reactionKey(emoji string) string {
 }
 
 func (m *Matrix) AddReaction(ctx context.Context, msgID, emoji string) error {
-	roomID, ok := m.roomOf(msgID)
+	evID := ensureEventID(msgID)
+
+	roomID, ok := m.roomOf(evID.String())
 	if !ok {
 		return errors.New("unknown message " + msgID)
 	}
 
 	key := m.reactionKey(emoji)
 
-	reactionID, err := m.mc.React(ctx, roomID, id.EventID(msgID), key)
+	reactionID, err := m.mc.React(ctx, roomID, evID, key)
 	if err != nil {
 		return err
 	}
 
-	m.reactionCache.Add(msgID+"\x00"+key, reactionID)
+	m.reactionCache.Add(evID.String()+"\x00"+key, reactionID)
 	m.reactionMetaCache.Add(reactionID, reactionMeta{
-		parentID: id.EventID(msgID),
+		parentID: evID,
 		key:      key,
 	})
 
@@ -2275,12 +2282,14 @@ func (m *Matrix) AddReaction(ctx context.Context, msgID, emoji string) error {
 }
 
 func (m *Matrix) RemoveReaction(ctx context.Context, msgID, emoji string) error {
-	roomID, ok := m.roomOf(msgID)
+	evID := ensureEventID(msgID)
+
+	roomID, ok := m.roomOf(evID.String())
 	if !ok {
 		return errors.New("unknown message " + msgID)
 	}
 
-	cacheKey := msgID + "\x00" + m.reactionKey(emoji)
+	cacheKey := evID.String() + "\x00" + m.reactionKey(emoji)
 
 	reactionID, ok := m.reactionCache.Get(cacheKey)
 	if !ok {
@@ -2335,6 +2344,14 @@ const (
 	matrixMinPrefixLen   = 4
 )
 
+func ensureEventID(raw string) id.EventID {
+	if raw == "" || strings.HasPrefix(raw, "$") {
+		return id.EventID(raw)
+	}
+
+	return id.EventID("$" + raw)
+}
+
 func isMatrixEventIDBody(s string) bool {
 	if s == "" {
 		return false
@@ -2349,6 +2366,15 @@ func isMatrixEventIDBody(s string) bool {
 	}
 
 	return true
+}
+
+func isMatrixV1EventIDBody(s string) bool {
+	local, server, ok := strings.Cut(s, ":")
+	if !ok || !isMatrixEventIDBody(local) {
+		return false
+	}
+
+	return id.ParseServerName(server) != nil
 }
 
 func stripEllipsisSuffix(s string) string {
@@ -2491,6 +2517,16 @@ func (m *Matrix) ResolvePostID(channelID, rawID string) string {
 
 	if strings.HasPrefix(trimmed, "$") {
 		return m.resolvePrefixedEventID(roomID, trimmed)
+	}
+
+	if m.msgRoomCache != nil {
+		if _, ok := m.msgRoomCache.Peek(id.EventID("$" + trimmed)); ok {
+			return "$" + trimmed
+		}
+	}
+
+	if isMatrixV1EventIDBody(trimmed) {
+		return "$" + trimmed
 	}
 
 	if !isMatrixEventIDBody(trimmed) {

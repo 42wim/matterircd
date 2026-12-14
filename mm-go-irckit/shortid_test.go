@@ -8,6 +8,7 @@ import (
 	bolt "go.etcd.io/bbolt"
 
 	"github.com/42wim/matterircd/config"
+	"github.com/sorcix/irc"
 )
 
 func TestShortenThreadIDAndAutoExtend(t *testing.T) {
@@ -310,5 +311,96 @@ HideThreadIDPrefix = false
 
 	if got := uShown.prefixContextFor(brShown, "ch1", childID, parentID, "posted"); got != "[->@@t3rot,@@gegpd]" {
 		t.Fatalf("expected [->@@t3rot,@@gegpd], got %q", got)
+	}
+}
+
+func TestMatrixFullIDStripAndRestore(t *testing.T) {
+	parentBody := "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789abcdef0"
+	childBody := "ZyXwVuTsRqPoNmLkJiHgFeDcBa9876543210fedcba1"
+	parentID := "$" + parentBody
+	childID := "$" + childBody
+
+	mxBr := &replayTestBridge{protocol: serviceMatrix}
+	u, _ := newTestUserBridge(t, `
+[matrix]
+ThreadContext = "matrix+post"
+`, mxBr)
+
+	// ShortenThreadID = 0 still strips the leading '$' on display.
+	if got := u.shortenThreadID("ch1", parentID, 0, false); got != parentBody {
+		t.Fatalf("expected %q, got %q", parentBody, got)
+	}
+
+	if got := u.prefixContextFor(mxBr, "ch1", parentID, "", "posted"); got != "[@@"+parentBody+"]" {
+		t.Fatalf("expected [@@%s], got %q", parentBody, got)
+	}
+
+	if got := u.prefixContextFor(mxBr, "ch1", childID, parentID, "posted"); got != "[->@@"+parentBody+",@@"+childBody+"]" {
+		t.Fatalf("expected dual context without '$', got %q", got)
+	}
+
+	// Replying, reacting, quoting, and editing without '$' restore the leading '$'.
+	cases := []struct {
+		in   string
+		want string
+	}{
+		{"@@" + parentBody + " hello", "@@" + parentID + " hello"},
+		{"@@" + parentBody + " +:thumbsup:", "@@" + parentID + " +:thumbsup:"},
+		{">@@" + childBody + " quoted", ">@@" + childID + " quoted"},
+		{"@@" + parentBody + " >@@" + childBody + " cross", "@@" + parentID + " >@@" + childID + " cross"},
+		{"s/" + childBody + "/edited", "s/" + childID + "/edited"},
+		{"@@" + parentID + " still works", "@@" + parentID + " still works"},
+	}
+
+	for _, tc := range cases {
+		got, err := u.resolvePostIDRefs(nil, "ch1", tc.in)
+		if err != nil {
+			t.Fatalf("resolvePostIDRefs(%q) error: %v", tc.in, err)
+		}
+
+		if got != tc.want {
+			t.Fatalf("resolvePostIDRefs(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}
+
+func TestMatrixLastSentColorAndV1Parsers(t *testing.T) {
+	parentBody := "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789abcdef0"
+	parentID := "$" + parentBody
+
+	mxBr := &replayTestBridge{protocol: serviceMatrix}
+	u, _ := newTestUserBridge(t, "", mxBr)
+	u.recordSeenID("ch1", parentID, true)
+
+	// LASTSENT strips '$' for display while hashing the canonical '$'-prefixed ID for color.
+	lastSentLine := "[@@" + parentID + "] #general: hello"
+	if got := colorizeLastSentLine("off", lastSentLine); got != "[@@"+parentBody+"] #general: hello" {
+		t.Fatalf("colorizeLastSentLine(off) = %q", got)
+	}
+
+	wantColoredTag := formatSingleThreadContext("dark", "@@", parentBody, parentID)
+	if got := colorizeLastSentLine("dark", lastSentLine); got != wantColoredTag+" #general: hello" {
+		t.Fatalf("colorizeLastSentLine(dark) = %q, want %q", got, wantColoredTag+" #general: hello")
+	}
+
+	// Action parsers accept canonical Matrix v1/v2 event IDs (DNS and bracketed IPv6).
+	for _, v1ID := range []string{"$143273582443PhrSn:example.org", "$143273582443PhrSn:[2001:db8::1]:8448"} {
+		tid, text := parseThreadID(u, &irc.Message{Trailing: "@@" + v1ID + " reply"}, "ch1")
+		if tid != v1ID || text != "reply" {
+			t.Fatalf("parseThreadID(%q) = (%q, %q)", v1ID, tid, text)
+		}
+
+		if !parseReactionToMsgRegExp.MatchString("@@" + v1ID + " +:thumbsup:") {
+			t.Fatalf("expected reaction parser to accept %q", v1ID)
+		}
+
+		if !parseSelfQuoteMsgRegExp.MatchString("@@" + v1ID + " >@ quoted") {
+			t.Fatalf("expected self-quote parser to accept %q", v1ID)
+		}
+
+		mod := "s/" + v1ID + "/edited"
+		if !parseModifyMsgRegExp.MatchString(mod) || !u.matchesModifyMsg(mod) {
+			t.Fatalf("expected modify parser to accept %q", v1ID)
+		}
 	}
 }

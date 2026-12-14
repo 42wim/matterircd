@@ -346,7 +346,7 @@ func (u *User) repliedList(toUser *User, filterChannelID string) {
 	for _, e := range entries {
 		formatted := make([]string, len(e.ids))
 		for i, id := range e.ids {
-			formatted[i] = formatSingleThreadContext(colorMode, "@@", id, id)
+			formatted[i] = formatSingleThreadContext(colorMode, "@@", displayPostID(id), id)
 		}
 
 		u.MsgUser(toUser, fmt.Sprintf("%s (%d): %s", e.label, len(e.ids), strings.Join(formatted, " ")))
