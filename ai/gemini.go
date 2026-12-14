@@ -110,10 +110,7 @@ func resolveGeminiThinkingLevel(model, mode string) string {
 	}
 
 	switch strings.ToLower(strings.TrimSpace(mode)) {
-	case thinkingOff, thinkingNone, thinkingLow:
-		// Gemini 3+ and 4+ cannot disable thinking completely and reject MINIMAL
-		// on Pro and Gemini 4 models, so off/none maps to the lowest universally
-		// supported level (LOW) instead of falling back to the model default.
+	case thinkingLow:
 		return "LOW"
 	case thinkingMedium, thinkingMed:
 		return "MEDIUM"
