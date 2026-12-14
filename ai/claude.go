@@ -18,15 +18,114 @@ type ClaudeClient struct {
 }
 
 type claudeRequest struct {
-	Model     string          `json:"model"`
-	MaxTokens int             `json:"max_tokens"`
-	Messages  []chatMessage   `json:"messages"`
-	Thinking  *claudeThinking `json:"thinking,omitempty"`
+	Model        string              `json:"model"`
+	MaxTokens    int                 `json:"max_tokens"`
+	Messages     []chatMessage       `json:"messages"`
+	Thinking     *claudeThinking     `json:"thinking,omitempty"`
+	OutputConfig *claudeOutputConfig `json:"output_config,omitempty"`
 }
 
 type claudeThinking struct {
-	Type         string `json:"type"`
-	BudgetTokens int    `json:"budget_tokens"`
+	Type string `json:"type"`
+}
+
+type claudeOutputConfig struct {
+	Effort string `json:"effort,omitempty"`
+}
+
+const (
+	claudeThinkingAdaptive = "adaptive"
+	claudeThinkingDisabled = "disabled"
+)
+
+func parseSmallPositiveInt(s string) (int, bool) {
+	if len(s) == 0 || len(s) > 2 {
+		return 0, false
+	}
+
+	val := 0
+
+	for i := range len(s) {
+		if !isASCIIDigit(s[i]) {
+			return 0, false
+		}
+
+		val = val*10 + int(s[i]-'0')
+	}
+
+	return val, true
+}
+
+func parseClaudeVersion(model string) (int, int, bool) {
+	if idx := strings.LastIndexByte(model, '/'); idx >= 0 {
+		model = model[idx+1:]
+	}
+
+	rest, ok := strings.CutPrefix(strings.ToLower(strings.TrimSpace(model)), "claude-")
+	if !ok || rest == "" {
+		return 0, 0, false
+	}
+
+	parts := strings.Split(rest, "-")
+	for i, part := range parts {
+		if majStr, minStr, hasDot := strings.Cut(part, "."); hasDot {
+			maj, majOK := parseSmallPositiveInt(majStr)
+			minVal, minOK := parseSmallPositiveInt(minStr)
+
+			if majOK && minOK {
+				return maj, minVal, true
+			}
+
+			continue
+		}
+
+		maj, majOK := parseSmallPositiveInt(part)
+		if !majOK {
+			continue
+		}
+
+		minVal := 0
+
+		if i+1 < len(parts) {
+			if nextMin, nextOK := parseSmallPositiveInt(parts[i+1]); nextOK {
+				minVal = nextMin
+			}
+		}
+
+		return maj, minVal, true
+	}
+
+	return 0, 0, false
+}
+
+func claudeSupportsAdaptiveThinking(model string) bool {
+	major, minor, ok := parseClaudeVersion(model)
+	if !ok {
+		return true
+	}
+
+	return major > 4 || (major == 4 && minor >= 6)
+}
+
+func resolveClaudeThinking(model, mode string) (*claudeThinking, *claudeOutputConfig) {
+	// Claude models prior to 4.6 do not support adaptive thinking or output_config.effort;
+	// omit thinking fields rather than sending an unsupported schema that triggers a 400 error.
+	if !claudeSupportsAdaptiveThinking(model) {
+		return nil, nil
+	}
+
+	m := strings.ToLower(strings.TrimSpace(mode))
+
+	switch m {
+	case thinkingOff, thinkingNone:
+		return &claudeThinking{Type: claudeThinkingDisabled}, nil
+	case thinkingLow, thinkingMedium, thinkingHigh:
+		return &claudeThinking{Type: claudeThinkingAdaptive}, &claudeOutputConfig{Effort: m}
+	case thinkingMed:
+		return &claudeThinking{Type: claudeThinkingAdaptive}, &claudeOutputConfig{Effort: thinkingMedium}
+	default:
+		return nil, nil
+	}
 }
 
 type claudeUsage struct {
@@ -110,15 +209,17 @@ func (c *ClaudeClient) Summarize(ctx context.Context, prompt string, thinking st
 		},
 	}
 
-	budget := resolveThinkingBudget(thinking)
-	if budget != nil && *budget >= 1024 {
-		reqBody.Thinking = &claudeThinking{
-			Type:         "enabled",
-			BudgetTokens: *budget,
-		}
+	thinkingCfg, outputCfg := resolveClaudeThinking(c.model, thinking)
+	if thinkingCfg != nil {
+		reqBody.Thinking = thinkingCfg
+		reqBody.OutputConfig = outputCfg
 
-		if *budget >= maxTokens {
-			reqBody.MaxTokens = *budget + 2048
+		if thinkingCfg.Type == claudeThinkingAdaptive {
+			reqBody.MaxTokens = 16384
+		}
+	} else if trimmed := strings.TrimSpace(thinking); trimmed != "" && !strings.EqualFold(trimmed, "auto") {
+		if !claudeSupportsAdaptiveThinking(c.model) {
+			logWarnf("Ignoring thinking mode %q for Claude model %s: adaptive thinking requires Claude 4.6+", trimmed, c.model)
 		}
 	}
 
