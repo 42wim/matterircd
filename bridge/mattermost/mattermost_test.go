@@ -661,9 +661,9 @@ func TestStripMarkdownLinks(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			got, changed := stripMarkdownLinks(tc.input)
-			assert.Equal(t, tc.want, got)
-			assert.Equal(t, tc.wantChanged, changed)
+			got := stripMarkdownLinks(tc.input)
+			assert.Equal(t, tc.want, got.text)
+			assert.Equal(t, tc.wantChanged, got.changed)
 		})
 	}
 }
@@ -786,5 +786,59 @@ func TestParseMessageAttachmentsMarkdownLinkDedup(t *testing.T) {
 		assert.Contains(t, out, "summary")
 		assert.Contains(t, out, subject+" (32 lines)")
 		assert.Contains(t, out, url)
+	})
+
+	t.Run("does not match author_link against undisplayed fallback line", func(t *testing.T) {
+		var sb strings.Builder
+
+		attachments := []*model.MessageAttachment{
+			{
+				Fallback:   "[" + subject + "](https://old.example) (32 lines)\nhttps://new.example",
+				AuthorName: subject + " (32 lines)",
+				AuthorLink: "https://new.example",
+			},
+		}
+
+		m.parseMessageAttachments(&sb, attachments, true, "", "")
+
+		out := sb.String()
+		assert.Contains(t, out, "(https://new.example)", "expected author block preserved when URL only appears on undisplayed fallback line, got:\n%s", out)
+	})
+
+	t.Run("preserves text block when only link-stripped fallback matches", func(t *testing.T) {
+		var sb strings.Builder
+
+		textURL := "https://example.com/details"
+		attachments := []*model.MessageAttachment{
+			{
+				Fallback: "[https://example.com](https://other.example)/details",
+				Text:     textURL,
+			},
+		}
+
+		m.parseMessageAttachments(&sb, attachments, true, "", "")
+
+		out := sb.String()
+		assert.Contains(t, out, textURL, "expected text block preserved when URL is absent from raw fallback, got:\n%s", out)
+	})
+
+	t.Run("does not deduplicate prefix-related author_link or title_link", func(t *testing.T) {
+		var sb strings.Builder
+
+		attachments := []*model.MessageAttachment{
+			{
+				Fallback:   "[Fix build](https://example.com/pr/12) (32 lines)",
+				AuthorName: "Fix build (32 lines)",
+				AuthorLink: "https://example.com/pr/1",
+				Title:      "Fix build (32 lines)",
+				TitleLink:  "https://example.com/pr/1",
+			},
+		}
+
+		m.parseMessageAttachments(&sb, attachments, true, "", "")
+
+		out := sb.String()
+		assert.Contains(t, out, "(https://example.com/pr/1)", "expected author block preserved for prefix-related URL, got:\n%s", out)
+		assert.Contains(t, out, "(\x1dhttps://example.com/pr/1\x1d)", "expected title block preserved for prefix-related URL, got:\n%s", out)
 	})
 }
