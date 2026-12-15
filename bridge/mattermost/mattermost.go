@@ -3226,6 +3226,90 @@ func parseMatterpollToMsg(attachments []*model.MessageAttachment, unicode bool) 
 	return strings.TrimRight(msg.String(), "\n")
 }
 
+func findMatchingDelimiter(s string, start int, openCh, closeCh byte) int {
+	depth := 1
+
+	for i := start; i < len(s); i++ {
+		switch s[i] {
+		case openCh:
+			depth++
+		case closeCh:
+			depth--
+			if depth == 0 {
+				return i
+			}
+		}
+	}
+
+	return -1
+}
+
+// stripMarkdownLinks replaces Markdown links [text](url) and ![alt](url) with
+// their visible text so substring deduplication still matches when a link
+// splits a phrase (e.g. "[subject](url) (32 lines)" vs "subject (32 lines)").
+func stripMarkdownLinks(s string) (string, bool) {
+	if !strings.Contains(s, "](") {
+		return s, false
+	}
+
+	var b strings.Builder
+
+	written, i := 0, 0
+
+	for i < len(s) {
+		relOpen := strings.IndexByte(s[i:], '[')
+		if relOpen == -1 {
+			break
+		}
+
+		openBracket := i + relOpen
+		closeBracket := findMatchingDelimiter(s, openBracket+1, '[', ']')
+
+		if closeBracket == -1 || closeBracket+1 >= len(s) || s[closeBracket+1] != '(' {
+			i = openBracket + 1
+
+			continue
+		}
+
+		closeParen := findMatchingDelimiter(s, closeBracket+2, '(', ')')
+		if closeParen == -1 {
+			i = openBracket + 1
+
+			continue
+		}
+
+		linkText := s[openBracket+1 : closeBracket]
+		if linkText == "" || closeParen == closeBracket+2 {
+			i = closeParen + 1
+
+			continue
+		}
+
+		matchStart := openBracket
+		if openBracket > written && s[openBracket-1] == '!' {
+			matchStart--
+		}
+
+		if b.Cap() == 0 {
+			b.Grow(len(s))
+		}
+
+		b.WriteString(s[written:matchStart])
+		b.WriteString(linkText)
+
+		written = closeParen + 1
+		i = written
+	}
+
+	if written == 0 {
+		return s, false
+	}
+
+	b.WriteString(s[written:])
+
+	return b.String(), true
+}
+
 const blockQuoteCharDefault = utils.BlockQuoteCharDefault
 
 //nolint:funlen,gocognit,gocyclo
@@ -3345,13 +3429,47 @@ func (m *Mattermost) parseMessageAttachments(b *strings.Builder, attachments []*
 			}
 		}
 
-		// Zero-allocation closure to check both rootMsg and the fallback text we just printed
+		var (
+			plainRootMsg, plainFallback              string
+			plainRootComputed, plainFallbackComputed bool
+			plainRootChanged, plainFallbackChanged   bool
+		)
+
+		// Check both rootMsg and the fallback text we just printed, falling back
+		// to link-stripped text so Markdown links like "[subject](url) (32 lines)"
+		// still deduplicate against "subject (32 lines)".
 		isDup := func(s string) bool {
 			if s == "" {
 				return false
 			}
 
-			return strings.Contains(rootMsg, s) || (printedFallback != "" && strings.Contains(printedFallback, s))
+			if strings.Contains(rootMsg, s) || (printedFallback != "" && strings.Contains(printedFallback, s)) {
+				return true
+			}
+
+			if rootMsg != "" {
+				if !plainRootComputed {
+					plainRootMsg, plainRootChanged = stripMarkdownLinks(rootMsg)
+					plainRootComputed = true
+				}
+
+				if plainRootChanged && strings.Contains(plainRootMsg, s) {
+					return true
+				}
+			}
+
+			if printedFallback != "" {
+				if !plainFallbackComputed {
+					plainFallback, plainFallbackChanged = stripMarkdownLinks(printedFallback)
+					plainFallbackComputed = true
+				}
+
+				if plainFallbackChanged && strings.Contains(plainFallback, s) {
+					return true
+				}
+			}
+
+			return false
 		}
 
 		// Deduplicate Author block
