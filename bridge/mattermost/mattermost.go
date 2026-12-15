@@ -3226,6 +3226,106 @@ func parseMatterpollToMsg(attachments []*model.MessageAttachment, unicode bool) 
 	return strings.TrimRight(msg.String(), "\n")
 }
 
+type mdLinkParen struct {
+	pos          int
+	openBracket  int
+	closeBracket int
+	isLink       bool
+}
+
+type strippedMarkdown struct {
+	text    string
+	urls    []string
+	changed bool
+}
+
+func appendStrippedMarkdownLink(b *strings.Builder, urls *[]string, s string, written int, p mdLinkParen, closeParen int) int {
+	if !p.isLink || p.openBracket < written {
+		return written
+	}
+
+	linkText := s[p.openBracket+1 : p.closeBracket]
+	if linkText == "" || closeParen <= p.pos+1 {
+		return written
+	}
+
+	matchStart := p.openBracket
+	if p.openBracket > written && s[p.openBracket-1] == '!' {
+		matchStart--
+	}
+
+	if b.Cap() == 0 {
+		b.Grow(len(s))
+	}
+
+	b.WriteString(s[written:matchStart])
+	b.WriteString(linkText)
+
+	*urls = append(*urls, s[p.pos+1:closeParen])
+
+	return closeParen + 1
+}
+
+// stripMarkdownLinks replaces Markdown links [text](url) and ![alt](url) with
+// their visible text in a single linear pass and records each stripped link
+// target URL so substring deduplication can match labels split by links while
+// requiring exact URL matches.
+func stripMarkdownLinks(s string) strippedMarkdown {
+	if !strings.Contains(s, "](") {
+		return strippedMarkdown{text: s}
+	}
+
+	var (
+		b          strings.Builder
+		urls       []string
+		bracketBuf [16]int
+		parenBuf   [16]mdLinkParen
+	)
+
+	brackets := bracketBuf[:0]
+	parens := parenBuf[:0]
+	written := 0
+
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '[':
+			brackets = append(brackets, i)
+		case ']':
+			if len(brackets) == 0 {
+				continue
+			}
+
+			openBracket := brackets[len(brackets)-1]
+			brackets = brackets[:len(brackets)-1]
+
+			if openBracket >= written && i+1 < len(s) && s[i+1] == '(' {
+				parens = append(parens, mdLinkParen{pos: i + 1, openBracket: openBracket, closeBracket: i, isLink: true})
+				i++
+			}
+		case '(':
+			if len(parens) > 0 {
+				parens = append(parens, mdLinkParen{pos: i})
+			}
+		case ')':
+			if len(parens) == 0 {
+				continue
+			}
+
+			p := parens[len(parens)-1]
+			parens = parens[:len(parens)-1]
+			written = appendStrippedMarkdownLink(&b, &urls, s, written, p, i)
+		}
+	}
+
+	if written == 0 {
+		return strippedMarkdown{text: s}
+	}
+
+	b.WriteString(s[written:])
+
+	return strippedMarkdown{text: b.String(), urls: urls, changed: true}
+}
+
 const blockQuoteCharDefault = utils.BlockQuoteCharDefault
 
 //nolint:funlen,gocognit,gocyclo
@@ -3276,6 +3376,11 @@ func (m *Mattermost) parseMessageAttachments(b *strings.Builder, attachments []*
 			codeBlockPrefix = strings.Replace(codeBlockPrefix, "▎", "▏", 1)
 		}
 	}
+
+	var (
+		plainRoot         strippedMarkdown
+		plainRootComputed bool
+	)
 
 	for _, attachment := range attachments {
 		newPrefix := additionalPrefix + "\x02" + prefixChar + "\x0f" + spaceChar
@@ -3340,13 +3445,18 @@ func (m *Mattermost) parseMessageAttachments(b *strings.Builder, attachments []*
 				b.WriteString(outFallback)
 				b.WriteByte('\n')
 
-				// Mark that we printed the fallback so we can deduplicate against it!
-				printedFallback = attFallbackStr
+				// Mark that we printed the fallback so we can deduplicate against
+				// the displayed fallback line only.
+				printedFallback = fallbackText
 			}
 		}
 
-		// Zero-allocation closure to check both rootMsg and the fallback text we just printed
-		isDup := func(s string) bool {
+		var (
+			plainFallback         strippedMarkdown
+			plainFallbackComputed bool
+		)
+
+		isRawDup := func(s string) bool {
 			if s == "" {
 				return false
 			}
@@ -3354,10 +3464,53 @@ func (m *Mattermost) parseMessageAttachments(b *strings.Builder, attachments []*
 			return strings.Contains(rootMsg, s) || (printedFallback != "" && strings.Contains(printedFallback, s))
 		}
 
+		// Check both rootMsg and the displayed fallback line, falling back to
+		// link-stripped text so Markdown links like "[subject](url) (32 lines)"
+		// still deduplicate against "subject (32 lines)". When matching only via
+		// link-stripped text, require an exact Markdown link target match so
+		// prefix-related or unrelated URLs are not suppressed.
+		isLabeledLinkDup := func(label, link string) bool {
+			if label == "" {
+				return false
+			}
+
+			if isRawDup(label) && (link == "" || isRawDup(link)) {
+				return true
+			}
+
+			matchesStripped := func(sm strippedMarkdown) bool {
+				return sm.changed &&
+					strings.Contains(sm.text, label) &&
+					(link == "" || slices.Contains(sm.urls, link))
+			}
+
+			if rootMsg != "" {
+				if !plainRootComputed {
+					plainRoot = stripMarkdownLinks(rootMsg)
+					plainRootComputed = true
+				}
+
+				if matchesStripped(plainRoot) {
+					return true
+				}
+			}
+
+			if printedFallback != "" {
+				if !plainFallbackComputed {
+					plainFallback = stripMarkdownLinks(printedFallback)
+					plainFallbackComputed = true
+				}
+
+				if matchesStripped(plainFallback) {
+					return true
+				}
+			}
+
+			return false
+		}
+
 		// Deduplicate Author block
-		isAuthorDup := attachment.AuthorName != "" &&
-			isDup(attachment.AuthorName) &&
-			(attachment.AuthorLink == "" || isDup(attachment.AuthorLink))
+		isAuthorDup := isLabeledLinkDup(attachment.AuthorName, attachment.AuthorLink)
 
 		if attachment.AuthorName != "" && !isAuthorDup {
 			b.WriteString(newPrefix)
@@ -3380,9 +3533,7 @@ func (m *Mattermost) parseMessageAttachments(b *strings.Builder, attachments []*
 		}
 
 		// Deduplicate Title block
-		isTitleDup := attachment.Title != "" &&
-			isDup(attachment.Title) &&
-			(attachment.TitleLink == "" || isDup(attachment.TitleLink))
+		isTitleDup := isLabeledLinkDup(attachment.Title, attachment.TitleLink)
 
 		if attachment.Title != "" && !isTitleDup {
 			b.WriteString(newPrefix)
@@ -3412,7 +3563,7 @@ func (m *Mattermost) parseMessageAttachments(b *strings.Builder, attachments []*
 		}
 
 		// Deduplicate Text block
-		isTextDup := attTextStr != "" && isDup(attTextStr)
+		isTextDup := attTextStr != "" && isRawDup(attTextStr)
 		opts := utils.ProcessMessageOpts{
 			DisableEmoji:       disableEmoji,
 			CustomEmoji:        customEmoji,
