@@ -3226,79 +3226,91 @@ func parseMatterpollToMsg(attachments []*model.MessageAttachment, unicode bool) 
 	return strings.TrimRight(msg.String(), "\n")
 }
 
-func findMatchingDelimiter(s string, start int, openCh, closeCh byte) int {
-	depth := 1
+type mdLinkParen struct {
+	pos          int
+	openBracket  int
+	closeBracket int
+	isLink       bool
+}
 
-	for i := start; i < len(s); i++ {
-		switch s[i] {
-		case openCh:
-			depth++
-		case closeCh:
-			depth--
-			if depth == 0 {
-				return i
-			}
-		}
+func appendStrippedMarkdownLink(b *strings.Builder, s string, written int, p mdLinkParen, closeParen int) int {
+	if !p.isLink || p.openBracket < written {
+		return written
 	}
 
-	return -1
+	linkText := s[p.openBracket+1 : p.closeBracket]
+	if linkText == "" || closeParen <= p.pos+1 {
+		return written
+	}
+
+	matchStart := p.openBracket
+	if p.openBracket > written && s[p.openBracket-1] == '!' {
+		matchStart--
+	}
+
+	if b.Cap() == 0 {
+		b.Grow(len(s))
+	}
+
+	b.WriteString(s[written:matchStart])
+	b.WriteString(linkText)
+
+	return closeParen + 1
 }
 
 // stripMarkdownLinks replaces Markdown links [text](url) and ![alt](url) with
-// their visible text so substring deduplication still matches when a link
-// splits a phrase (e.g. "[subject](url) (32 lines)" vs "subject (32 lines)").
+// their visible text in a single linear pass so substring deduplication still
+// matches when a link splits a phrase (e.g. "[subject](url) (32 lines)" vs
+// "subject (32 lines)").
 func stripMarkdownLinks(s string) (string, bool) {
 	if !strings.Contains(s, "](") {
 		return s, false
 	}
 
-	var b strings.Builder
+	var (
+		b          strings.Builder
+		bracketBuf [16]int
+		parenBuf   [16]mdLinkParen
+	)
 
-	written, i := 0, 0
+	brackets := bracketBuf[:0]
+	parens := parenBuf[:0]
+	written := 0
 
-	for i < len(s) {
-		relOpen := strings.IndexByte(s[i:], '[')
-		if relOpen == -1 {
-			break
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '[':
+			brackets = append(brackets, i)
+		case ']':
+			if len(brackets) == 0 {
+				continue
+			}
+
+			openBracket := brackets[len(brackets)-1]
+			brackets = brackets[:len(brackets)-1]
+
+			if openBracket >= written && i+1 < len(s) && s[i+1] == '(' {
+				parens = append(parens, mdLinkParen{
+					pos:          i + 1,
+					openBracket:  openBracket,
+					closeBracket: i,
+					isLink:       true,
+				})
+				i++
+			}
+		case '(':
+			if len(parens) > 0 {
+				parens = append(parens, mdLinkParen{pos: i})
+			}
+		case ')':
+			if len(parens) == 0 {
+				continue
+			}
+
+			p := parens[len(parens)-1]
+			parens = parens[:len(parens)-1]
+			written = appendStrippedMarkdownLink(&b, s, written, p, i)
 		}
-
-		openBracket := i + relOpen
-		closeBracket := findMatchingDelimiter(s, openBracket+1, '[', ']')
-
-		if closeBracket == -1 || closeBracket+1 >= len(s) || s[closeBracket+1] != '(' {
-			i = openBracket + 1
-
-			continue
-		}
-
-		closeParen := findMatchingDelimiter(s, closeBracket+2, '(', ')')
-		if closeParen == -1 {
-			i = openBracket + 1
-
-			continue
-		}
-
-		linkText := s[openBracket+1 : closeBracket]
-		if linkText == "" || closeParen == closeBracket+2 {
-			i = closeParen + 1
-
-			continue
-		}
-
-		matchStart := openBracket
-		if openBracket > written && s[openBracket-1] == '!' {
-			matchStart--
-		}
-
-		if b.Cap() == 0 {
-			b.Grow(len(s))
-		}
-
-		b.WriteString(s[written:matchStart])
-		b.WriteString(linkText)
-
-		written = closeParen + 1
-		i = written
 	}
 
 	if written == 0 {
@@ -3360,6 +3372,12 @@ func (m *Mattermost) parseMessageAttachments(b *strings.Builder, attachments []*
 			codeBlockPrefix = strings.Replace(codeBlockPrefix, "▎", "▏", 1)
 		}
 	}
+
+	var (
+		plainRootMsg      string
+		plainRootComputed bool
+		plainRootChanged  bool
+	)
 
 	for _, attachment := range attachments {
 		newPrefix := additionalPrefix + "\x02" + prefixChar + "\x0f" + spaceChar
@@ -3430,21 +3448,30 @@ func (m *Mattermost) parseMessageAttachments(b *strings.Builder, attachments []*
 		}
 
 		var (
-			plainRootMsg, plainFallback              string
-			plainRootComputed, plainFallbackComputed bool
-			plainRootChanged, plainFallbackChanged   bool
+			plainFallback         string
+			plainFallbackComputed bool
+			plainFallbackChanged  bool
 		)
 
-		// Check both rootMsg and the fallback text we just printed, falling back
-		// to link-stripped text so Markdown links like "[subject](url) (32 lines)"
-		// still deduplicate against "subject (32 lines)".
-		isDup := func(s string) bool {
+		isRawDup := func(s string) bool {
 			if s == "" {
 				return false
 			}
 
-			if strings.Contains(rootMsg, s) || (printedFallback != "" && strings.Contains(printedFallback, s)) {
+			return strings.Contains(rootMsg, s) || (printedFallback != "" && strings.Contains(printedFallback, s))
+		}
+
+		// Check both rootMsg and the fallback text we just printed, falling back
+		// to link-stripped text so Markdown links like "[subject](url) (32 lines)"
+		// still deduplicate against "subject (32 lines)". Only the displayed
+		// fallback line (fallbackText) is normalized so hidden lines are ignored.
+		isDup := func(s string) bool {
+			if isRawDup(s) {
 				return true
+			}
+
+			if s == "" {
+				return false
 			}
 
 			if rootMsg != "" {
@@ -3458,9 +3485,9 @@ func (m *Mattermost) parseMessageAttachments(b *strings.Builder, attachments []*
 				}
 			}
 
-			if printedFallback != "" {
+			if printedFallback != "" && fallbackText != "" {
 				if !plainFallbackComputed {
-					plainFallback, plainFallbackChanged = stripMarkdownLinks(printedFallback)
+					plainFallback, plainFallbackChanged = stripMarkdownLinks(fallbackText)
 					plainFallbackComputed = true
 				}
 
@@ -3475,7 +3502,7 @@ func (m *Mattermost) parseMessageAttachments(b *strings.Builder, attachments []*
 		// Deduplicate Author block
 		isAuthorDup := attachment.AuthorName != "" &&
 			isDup(attachment.AuthorName) &&
-			(attachment.AuthorLink == "" || isDup(attachment.AuthorLink))
+			(attachment.AuthorLink == "" || isRawDup(attachment.AuthorLink))
 
 		if attachment.AuthorName != "" && !isAuthorDup {
 			b.WriteString(newPrefix)
@@ -3500,7 +3527,7 @@ func (m *Mattermost) parseMessageAttachments(b *strings.Builder, attachments []*
 		// Deduplicate Title block
 		isTitleDup := attachment.Title != "" &&
 			isDup(attachment.Title) &&
-			(attachment.TitleLink == "" || isDup(attachment.TitleLink))
+			(attachment.TitleLink == "" || isRawDup(attachment.TitleLink))
 
 		if attachment.Title != "" && !isTitleDup {
 			b.WriteString(newPrefix)

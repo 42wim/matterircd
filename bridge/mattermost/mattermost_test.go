@@ -645,6 +645,18 @@ func TestStripMarkdownLinks(t *testing.T) {
 			want:        "[](https://example.com) [text]()",
 			wantChanged: false,
 		},
+		{
+			name:        "many unmatched openers recover trailing link linearly",
+			input:       strings.Repeat("[", 4096) + "[subject](https://example.com) (32 lines)",
+			want:        strings.Repeat("[", 4096) + "subject (32 lines)",
+			wantChanged: true,
+		},
+		{
+			name:        "unmatched link paren recovers trailing link linearly",
+			input:       strings.Repeat("[a](", 1024) + "[subject](https://example.com) (32 lines)",
+			want:        strings.Repeat("[a](", 1024) + "subject (32 lines)",
+			wantChanged: true,
+		},
 	}
 
 	for _, tc := range tests {
@@ -737,5 +749,42 @@ func TestParseMessageAttachmentsMarkdownLinkDedup(t *testing.T) {
 		out := sb.String()
 		assert.NotContains(t, out, subject)
 		assert.Contains(t, out, "attachment body")
+	})
+
+	t.Run("preserves author when author_link matches only stripped fallback text", func(t *testing.T) {
+		var sb strings.Builder
+
+		linkURL := "https://example.com/details"
+		attachments := []*model.MessageAttachment{
+			{
+				Fallback:   "[https://example.com](https://other.example)/details",
+				AuthorName: linkURL,
+				AuthorLink: linkURL,
+			},
+		}
+
+		m.parseMessageAttachments(&sb, attachments, true, "", "")
+
+		out := sb.String()
+		assert.Contains(t, out, "("+linkURL+")", "expected author link preserved when absent from raw fallback, got:\n%s", out)
+	})
+
+	t.Run("does not deduplicate author against undisplayed fallback lines", func(t *testing.T) {
+		var sb strings.Builder
+
+		attachments := []*model.MessageAttachment{
+			{
+				Fallback:   "summary\n[" + subject + "](" + url + ") (32 lines)",
+				AuthorName: subject + " (32 lines)",
+				AuthorLink: url,
+			},
+		}
+
+		m.parseMessageAttachments(&sb, attachments, true, "", "")
+
+		out := sb.String()
+		assert.Contains(t, out, "summary")
+		assert.Contains(t, out, subject+" (32 lines)")
+		assert.Contains(t, out, url)
 	})
 }
