@@ -877,7 +877,7 @@ func (m *Matrix) msgsToEvents(msgs []*matrixclient.Message, eventType string) []
 
 // roomOf resolves the room of an event ID seen earlier.
 func (m *Matrix) roomOf(eventID string) (id.RoomID, bool) {
-	evID := id.EventID(eventID)
+	evID := ensureEventID(eventID)
 	if roomID, ok := m.msgRoomCache.Get(evID); ok && roomID != "" {
 		return roomID, true
 	}
@@ -917,7 +917,12 @@ func (m *Matrix) resolveUserID(name string) (id.UserID, bool) {
 	}
 
 	isIdent := strings.HasPrefix(name, "~")
-	_, myHomeserver, _ := m.mc.UserID().Parse()
+	myID := m.mc.UserID()
+	myLocalpart, myHomeserver, myErr := myID.Parse()
+
+	if isIdent && myErr == nil && matchUserIdent(myLocalpart, myHomeserver, myID, name) {
+		return myID, true
+	}
 
 	userID, found := m.mc.FindUser(func(userID id.UserID, displayName string) bool {
 		localpart, homeserver, err := userID.Parse()

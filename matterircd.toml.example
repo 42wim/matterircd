@@ -78,6 +78,20 @@ gops = false
 # Set to false to keep IRC away state strictly controlled by IRC /away commands. (default true)
 #SyncAwayStatus = true
 
+# Shorten displayed native message/thread IDs to at least this many characters (auto-extending
+# when a prefix collides with another seen ID in the channel). Matrix's leading '$' is hidden
+# on display and re-added transparently on input. Can be overridden per bridge section.
+# Set to 0 to display full IDs. (default 0)
+#ShortenThreadID = 0
+# Deterministically colorize thread context tags using the IRC 99-color palette.
+# Valid options: "off", "dark", "light", "auto", or "on" (alias for "auto").
+# Can be overridden per bridge section. (default "off")
+#ThreadContextColor = "off"
+# Hide the "@@" prefix inside displayed thread context tags (e.g. [↪t3rotu…] instead of [↪@@t3rotu…]).
+# Can be overridden per bridge section. Note: keep false if using matterircd_complete.pl (which
+# relies on "@@" to detect thread tags and has its own hide-prefix setting). (default false)
+#HideThreadIDPrefix = false
+
 # Optional path (or array of paths) to additional TOML file(s) to merge into the config.
 # Can be used at the top level or inside any section (e.g. [ai], [matrix], [mastodon]) to keep tokens/keys
 # in separate 0600 files (snake_case alias: include_config). Relative paths are resolved against the main
@@ -283,19 +297,21 @@ gops = false
 # If set to true dm/group messages will be joined on startup and not only on talk in the channel. (default false)
 #JoinDM = false
 
-# This will add a number between 000 and fff to each message.
-# This number will be referenced when a message is edited/deleted/threaded/reaction.
+# This will add the native message/thread ID (@@<id>) to each message.
+# This ID can be referenced when a message is edited/deleted/threaded/quoted/reacted to.
 # For more information see prefixcontext.md (default false)
 #PrefixContext = false
 # Same as PrefixContext but with the message context at the end. (default false)
 #SuffixContext = false
-# If either PrefixContext or SuffixContext is enabled, specify which thread ID to use.
-# Set to "mattermost" to use Mattermost's native message/parent thread IDs (@@<id>) instead,
-# or "mattermost+post" to also show the message post ID in addition to the parent thread ID (default "", uses matterircd-generated 3-hex-digit IDs 000-fff)
+# If either PrefixContext or SuffixContext is enabled, native bridge message/thread IDs (@@<id>) are used.
+# Set to "mattermost+post" (or "+post") to also show the message post ID in addition to the parent thread ID (default "")
 #ThreadContext = "mattermost"
-# Deterministically colorize thread context tags using the IRC 99-color palette.
-# Valid options: "off", "dark", "light", "auto", or "on" (alias for "auto") (default "off")
+# Per-bridge override for the global ThreadContextColor setting ("off", "dark", "light", "auto", or "on").
 #ThreadContextColor = "off"
+# Per-bridge override for the global ShortenThreadID setting (0 = full IDs, e.g. 5 = shorten to 5+ chars).
+#ShortenThreadID = 0
+# Per-bridge override for the global HideThreadIDPrefix setting (default false).
+#HideThreadIDPrefix = false
 # Override the reply prefix glyph shown inside thread context tags (default "", uses "->" or "↪" when Unicode = true)
 #ReplyPrefix = ""
 # Show Context for multi-line messages and only show it at the end. (default false)

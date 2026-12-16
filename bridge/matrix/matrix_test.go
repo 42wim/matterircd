@@ -2,16 +2,22 @@ package matrix
 
 import (
 	"context"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"testing"
 	"time"
 
+	"github.com/42wim/matterircd/bridge"
 	"github.com/42wim/matterircd/config"
 	"github.com/42wim/matterircd/utils"
 
 	"maunium.net/go/mautrix/event"
+	"maunium.net/go/mautrix/id"
 
+	lru "github.com/hashicorp/golang-lru/v2"
+	"github.com/matterbridge/matrixclient"
 	"github.com/spf13/pflag"
 	"github.com/stretchr/testify/assert"
 )
@@ -57,9 +63,25 @@ func TestMatrixOnReconnect(t *testing.T) {
 			}
 
 			called := make(chan struct{}, 1)
-			m := &Matrix{cfg: cfg, ctx: context.Background(), onConnect: func() { called <- struct{}{} }}
+			eventChan := make(chan *bridge.Event, 1)
+			m := &Matrix{cfg: cfg, ctx: context.Background(), eventChan: eventChan, onConnect: func() { called <- struct{}{} }}
 			m.ready.Store(tc.ready)
 			m.OnReconnect(tc.downtime)
+
+			if tc.ready {
+				select {
+				case ev := <-eventChan:
+					assert.IsType(t, &bridge.ReconnectEvent{}, ev.Data)
+				case <-time.After(time.Second):
+					t.Fatal("expected ReconnectEvent to be emitted")
+				}
+			} else {
+				select {
+				case ev := <-eventChan:
+					t.Fatalf("unexpected event %T when not ready", ev.Data)
+				case <-time.After(50 * time.Millisecond):
+				}
+			}
 
 			if tc.wantCall {
 				select {
@@ -136,4 +158,103 @@ func TestMatrixDirectoryURL(t *testing.T) {
 	assert.Equal(t, "https://directory.mydomain.local/people/hloeung", mNoProvider.directoryURL("ubuntu.com", "ubuntu.com", "hloeung", "hloeung"))
 	assert.Empty(t, mNoProvider.directoryURL("matrix.org", "ubuntu.com", "hloeung[matrix.org]", "hloeung"))
 	assert.Empty(t, mNoProvider.directoryURL("ubuntu.com", "", "hloeung", "hloeung"))
+}
+
+func TestStatusUserSelfWithEmptyDirectory(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+
+		switch r.URL.Path {
+		case "/_matrix/client/v3/account/whoami":
+			_, _ = w.Write([]byte(`{"user_id":"@alice:example.org","device_id":"DEV1"}`))
+		case "/_matrix/client/v3/presence/@alice:example.org/status":
+			_, _ = w.Write([]byte(`{"presence":"unavailable"}`))
+		case "/_matrix/client/v3/sync":
+			<-r.Context().Done()
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	mc, err := matrixclient.New(ctx, matrixclient.Credentials{
+		Server: srv.URL,
+		Token:  "test-token",
+	}, nil)
+	if err != nil {
+		t.Fatalf("matrixclient.New failed: %v", err)
+	}
+
+	defer mc.Logout()
+
+	userInfoCache, _ := lru.New[id.UserID, cachedUser](16)
+	resolveCache, _ := lru.New[string, id.UserID](16)
+	m := &Matrix{
+		mc:               mc,
+		cfg:              loadTestConfig(t, ""),
+		ctx:              ctx,
+		userInfoCache:    userInfoCache,
+		userResolveCache: resolveCache,
+	}
+
+	me := m.GetMe()
+	assert.Equal(t, "~alice/example.org", me.User)
+
+	uid, ok := m.resolveUserID(me.User)
+	assert.True(t, ok)
+	assert.Equal(t, id.UserID("@alice:example.org"), uid)
+
+	status, err := m.StatusUser(t.Context(), me.User)
+	if err != nil {
+		t.Fatalf("StatusUser failed: %v", err)
+	}
+
+	assert.Equal(t, matrixclient.StatusAway, status)
+}
+
+func TestMatrixEventIDNormalizationAndLastSent(t *testing.T) {
+	msgRoomCache, _ := lru.New[id.EventID, id.RoomID](16)
+	msgLastSentCache, _ := lru.New[string, string](16)
+
+	v4Body := "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789abcdef0"
+	v4ID := "$" + v4Body
+	v1Body := "143273582443PhrSn:example.org"
+	v1ID := "$" + v1Body
+	v1LocalhostBody := "143273582443PhrSn:localhost"
+	v1LocalhostID := "$" + v1LocalhostBody
+	v1IPv6Body := "143273582443PhrSn:[2001:db8::1]:8448"
+	v1IPv6ID := "$" + v1IPv6Body
+	shortBody := "customShortID"
+	shortID := "$" + shortBody
+
+	roomID := id.RoomID("!room:example.org")
+	msgRoomCache.Add(id.EventID(v4ID), roomID)
+	msgRoomCache.Add(id.EventID(shortID), roomID)
+	msgLastSentCache.Add(v4ID, "#general: hello")
+
+	m := &Matrix{
+		msgRoomCache:     msgRoomCache,
+		msgLastSentCache: msgLastSentCache,
+	}
+
+	assert.Equal(t, id.EventID(""), ensureEventID(""))
+	assert.Equal(t, id.EventID(v4ID), ensureEventID(v4Body))
+	assert.Equal(t, id.EventID(v4ID), ensureEventID(v4ID))
+
+	assert.Equal(t, v4ID, m.ResolvePostID(roomID.String(), v4Body))
+	assert.Equal(t, v4ID, m.ResolvePostID(roomID.String(), v4ID))
+	assert.Equal(t, v4ID, m.ResolvePostID(roomID.String(), "AbCdEf"))
+	assert.Equal(t, shortID, m.ResolvePostID(roomID.String(), shortBody))
+	assert.Equal(t, v1ID, m.NormalizePostID(v1Body))
+	assert.Equal(t, v1ID, m.NormalizePostID(v1ID))
+	assert.Equal(t, v1LocalhostID, m.NormalizePostID(v1LocalhostBody))
+	assert.Equal(t, v1IPv6ID, m.NormalizePostID(v1IPv6Body))
+	assert.Empty(t, m.NormalizePostID("foo:bar:baz"))
+
+	assert.Equal(t, roomID.String(), m.GetPostChannelID(t.Context(), v4Body))
+	assert.Equal(t, roomID.String(), m.GetPostChannelID(t.Context(), v4ID))
+	assert.Equal(t, []string{"[@@" + v4ID + "] #general: hello"}, m.GetLastSentMsgs())
 }

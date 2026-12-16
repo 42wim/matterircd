@@ -965,13 +965,23 @@ func ProcessMessageText(text string, opts ProcessMessageOpts, yield func(line st
 		tbl               tableParser
 		listTracker       unorderedListTracker
 		remainingText     string
+		lastQuotePrefix   string
 	)
 
 	emitLine := func(l string) {
-		flushEmptyLines(emptyLines, opts.PreserveNewLines, hasContent, yield)
+		curQuotePrefix := ""
+
+		if !opts.DisableMarkdown {
+			if qp, _, hasQuote, _ := parseMarkdownQuotePrefix(l, opts.BlockquoteChar); hasQuote {
+				curQuotePrefix = strings.TrimRightFunc(qp, unicode.IsSpace)
+			}
+		}
+
+		flushEmptyLines(emptyLines, opts.PreserveNewLines, hasContent, emptyLineQuotePrefix(lastQuotePrefix, curQuotePrefix, opts.BlockquoteChar), yield)
 		emptyLines = 0
 		hasContent = true
 		lastBlockWasCode = false
+		lastQuotePrefix = curQuotePrefix
 
 		var allowList, inDiff bool
 		if !opts.DisableMarkdown {
@@ -983,9 +993,18 @@ func ProcessMessageText(text string, opts ProcessMessageOpts, yield func(line st
 
 	flushTable := func() {
 		rawHeaderLine := tbl.rawHeaderLine
+		tableQuoted := tbl.quoted
+		tablePrefix := tbl.prefix
+
 		if tbl.flush(opts, emitLine, yield) {
 			hasContent = true
 			lastBlockWasCode = false
+
+			if tableQuoted {
+				lastQuotePrefix = strings.TrimRightFunc(tablePrefix, unicode.IsSpace)
+			} else {
+				lastQuotePrefix = ""
+			}
 
 			listTracker.onEmbeddedBlock(rawHeaderLine, opts.BlockquoteChar)
 		}
@@ -1033,10 +1052,11 @@ func ProcessMessageText(text string, opts ProcessMessageOpts, yield func(line st
 			if trimmed == "" {
 				emptyLines++
 			} else {
-				flushEmptyLines(emptyLines, opts.PreserveNewLines, hasContent, yield)
+				flushEmptyLines(emptyLines, opts.PreserveNewLines, hasContent, "", yield)
 				emptyLines = 0
 				hasContent = true
 				lastBlockWasCode = false
+				lastQuotePrefix = ""
 
 				yield(line)
 			}
@@ -1076,10 +1096,17 @@ func ProcessMessageText(text string, opts ProcessMessageOpts, yield func(line st
 					codeBuilder.WriteString(contentBefore)
 				}
 
+				wasQuotedCodeBlock := inQuotedCodeBlock
 				inCodeBlock = false
 				inQuotedCodeBlock = false
 				lastBlockWasCode = true
 				hasContent = true
+
+				if wasQuotedCodeBlock {
+					lastQuotePrefix = strings.TrimRightFunc(currentIndent, unicode.IsSpace)
+				} else {
+					lastQuotePrefix = ""
+				}
 
 				FormatFullCodeBlock(codeBuilder.String(), lexer, currentIndent, opts, yield)
 				codeBuilder.Reset() // Frees builder state for next block
@@ -1087,6 +1114,7 @@ func ProcessMessageText(text string, opts ProcessMessageOpts, yield func(line st
 				trailing := strings.TrimSpace(line[closeEnd:])
 				if trailing != "" {
 					lastBlockWasCode = false
+					lastQuotePrefix = ""
 					trailing = FormatMarkdownAndEmojiWithOpts(trailing, opts)
 
 					yield(trailing)
@@ -1108,7 +1136,12 @@ func ProcessMessageText(text string, opts ProcessMessageOpts, yield func(line st
 		}
 
 		if tbl.consume(line, trimmed, opts, emitLine, flushTable, func() {
-			flushEmptyLines(emptyLines, opts.PreserveNewLines, hasContent, yield)
+			curQuotePrefix := ""
+			if tbl.quoted {
+				curQuotePrefix = strings.TrimRightFunc(tbl.prefix, unicode.IsSpace)
+			}
+
+			flushEmptyLines(emptyLines, opts.PreserveNewLines, hasContent, emptyLineQuotePrefix(lastQuotePrefix, curQuotePrefix, opts.BlockquoteChar), yield)
 			emptyLines = 0
 		}) {
 			continue
@@ -1151,8 +1184,13 @@ func ProcessMessageText(text string, opts ProcessMessageOpts, yield func(line st
 			if lastBlockWasCode && opts.CodeBlockSeparator != "" {
 				yield(currentIndent + opts.CodeBlockSeparator)
 			} else if !lastBlockWasCode {
+				curQuotePrefix := ""
+				if inQuotedCodeBlock {
+					curQuotePrefix = strings.TrimRightFunc(formattedQuotePrefix, unicode.IsSpace)
+				}
+
 				// Flush empty lines if they weren't between code blocks
-				flushEmptyLines(emptyLines, opts.PreserveNewLines, hasContent, yield)
+				flushEmptyLines(emptyLines, opts.PreserveNewLines, hasContent, emptyLineQuotePrefix(lastQuotePrefix, curQuotePrefix, opts.BlockquoteChar), yield)
 			}
 
 			// Reset slice length without freeing memory
@@ -4127,7 +4165,74 @@ checkBar:
 	return s[idx:end], end
 }
 
-func flushEmptyLines(count int, mode string, hasContent bool, yield func(line string)) {
+func quotePrefixDepth(prefix, blockQuoteChar string) int {
+	marker := strings.TrimSpace(blockQuoteChar)
+	if marker == "" {
+		marker = BlockQuoteCharDefault
+	}
+
+	depth := 0
+	rest := prefix
+
+	for {
+		rest = strings.TrimLeftFunc(rest, unicode.IsSpace)
+		if rest == "" {
+			return depth
+		}
+
+		if strings.HasPrefix(rest, marker) {
+			depth++
+			rest = rest[len(marker):]
+
+			continue
+		}
+
+		if marker != BlockQuoteCharDefault && strings.HasPrefix(rest, BlockQuoteCharDefault) {
+			depth++
+			rest = rest[len(BlockQuoteCharDefault):]
+
+			continue
+		}
+
+		return 0
+	}
+}
+
+func emptyLineQuotePrefix(prevQuotePrefix, curQuotePrefix, blockQuoteChar string) string {
+	if prevQuotePrefix == "" || curQuotePrefix == "" {
+		return ""
+	}
+
+	if curQuotePrefix == prevQuotePrefix {
+		return prevQuotePrefix
+	}
+
+	prevDepth := quotePrefixDepth(prevQuotePrefix, blockQuoteChar)
+	curDepth := quotePrefixDepth(curQuotePrefix, blockQuoteChar)
+
+	if prevDepth == 0 || curDepth == 0 {
+		return ""
+	}
+
+	if prevDepth < curDepth {
+		return prevQuotePrefix
+	}
+
+	if curDepth < prevDepth {
+		return curQuotePrefix
+	}
+
+	prevIndent := len(prevQuotePrefix) - len(strings.TrimLeftFunc(prevQuotePrefix, unicode.IsSpace))
+	curIndent := len(curQuotePrefix) - len(strings.TrimLeftFunc(curQuotePrefix, unicode.IsSpace))
+
+	if curIndent < prevIndent {
+		return curQuotePrefix
+	}
+
+	return prevQuotePrefix
+}
+
+func flushEmptyLines(count int, mode string, hasContent bool, emptyLine string, yield func(line string)) {
 	if count == 0 {
 		return
 	}
@@ -4138,12 +4243,12 @@ func flushEmptyLines(count int, mode string, hasContent bool, yield func(line st
 
 	case "max-one":
 		if hasContent {
-			yield("")
+			yield(emptyLine)
 		}
 
 	default: // "all"
 		for range count {
-			yield("")
+			yield(emptyLine)
 		}
 	}
 }

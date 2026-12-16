@@ -285,21 +285,25 @@ func (u *User) repliedChannelLabel(channelID string) string {
 	return channelID
 }
 
-func (u *User) resolveRepliedID(channelID, raw string) string {
+func (u *User) resolveRepliedID(channelID, raw string) (string, error) {
 	id := strings.TrimPrefix(raw, "@@")
-	if len(id) == 3 {
-		if resolved := u.getPostIDFromHex(channelID, id); resolved != "" {
-			return resolved
-		}
+
+	resolved, err := u.resolveShortID(channelID, id)
+	if err != nil {
+		return "", err
+	}
+
+	if resolved != "" {
+		return resolved, nil
 	}
 
 	if br := u.currentBridge(); br != nil {
 		if norm := br.NormalizePostID(id); norm != "" {
-			return norm
+			return norm, nil
 		}
 	}
 
-	return id
+	return id, nil
 }
 
 func (u *User) repliedList(toUser *User, filterChannelID string) {
@@ -342,7 +346,7 @@ func (u *User) repliedList(toUser *User, filterChannelID string) {
 	for _, e := range entries {
 		formatted := make([]string, len(e.ids))
 		for i, id := range e.ids {
-			formatted[i] = formatSingleThreadContext(colorMode, "@@", id, id)
+			formatted[i] = formatSingleThreadContext(colorMode, "@@", displayPostID(id), id)
 		}
 
 		u.MsgUser(toUser, fmt.Sprintf("%s (%d): %s", e.label, len(e.ids), strings.Join(formatted, " ")))
@@ -384,34 +388,75 @@ func (u *User) repliedClear(toUser *User, args []string) {
 		rawIDs = args
 	}
 
-	removed := u.removeRepliedThreads(targetChID, rawIDs)
+	removed, err := u.removeRepliedThreads(targetChID, rawIDs)
+	if err != nil {
+		u.MsgUser(toUser, err.Error())
+		return
+	}
+
 	u.MsgUser(toUser, fmt.Sprintf("cleared %d replied thread(s)", removed))
 }
 
-func (u *User) removeRepliedThreads(targetChID string, rawIDs []string) int {
+func (u *User) resolveRepliedTargets(targetChID string, rawIDs []string) (map[string][]string, error) {
 	u.repliedMu.Lock()
-	defer u.repliedMu.Unlock()
 
+	chIDs := make([]string, 0, len(u.repliedThreads))
+	for chID := range u.repliedThreads {
+		if targetChID == "" || chID == targetChID {
+			chIDs = append(chIDs, chID)
+		}
+	}
+
+	u.repliedMu.Unlock()
+
+	resolvedByChannel := make(map[string][]string, len(chIDs))
+
+	for _, chID := range chIDs {
+		targets := make([]string, len(rawIDs))
+
+		for i, r := range rawIDs {
+			resolved, err := u.resolveRepliedID(chID, r)
+			if err != nil {
+				return nil, err
+			}
+
+			targets[i] = resolved
+		}
+
+		resolvedByChannel[chID] = targets
+	}
+
+	return resolvedByChannel, nil
+}
+
+func (u *User) removeRepliedThreads(targetChID string, rawIDs []string) (int, error) {
 	if targetChID != "" && len(rawIDs) == 0 {
+		u.repliedMu.Lock()
+		defer u.repliedMu.Unlock()
+
 		n := len(u.repliedThreads[targetChID])
 		if n > 0 {
 			delete(u.repliedThreads, targetChID)
 			u.repliedDirty = true
 		}
 
-		return n
+		return n, nil
 	}
+
+	resolvedByChannel, err := u.resolveRepliedTargets(targetChID, rawIDs)
+	if err != nil {
+		return 0, err
+	}
+
+	u.repliedMu.Lock()
+	defer u.repliedMu.Unlock()
 
 	removed := 0
 
-	for chID, ids := range u.repliedThreads {
-		if targetChID != "" && chID != targetChID {
+	for chID, targets := range resolvedByChannel {
+		ids, ok := u.repliedThreads[chID]
+		if !ok {
 			continue
-		}
-
-		targets := make([]string, len(rawIDs))
-		for i, r := range rawIDs {
-			targets[i] = u.resolveRepliedID(chID, r)
 		}
 
 		kept := make([]string, 0, len(ids))
@@ -434,7 +479,7 @@ func (u *User) removeRepliedThreads(targetChID string, rawIDs []string) int {
 		u.repliedDirty = true
 	}
 
-	return removed
+	return removed, nil
 }
 
 func repliedCmd(u *User, toUser *User, args []string, _ string) {

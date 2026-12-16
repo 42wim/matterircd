@@ -21,12 +21,13 @@
 
 - **NEVER** run `git commit`, `git push`, `git tag`, or any command that modifies Git history or remote repositories (including `git commit --amend`, `git rebase`, or `git push --force`).
 - **Read-only Git & GitHub CLI commands are allowed:** `git status`, `git diff`, `git log`, `git show`, and `gh pr view` (or read-only `gh api` queries) for PRs against `42wim/matterircd` and `matterbridge/*` repositories (e.g., `googlechatclient`, `matrixclient`, `matterclient`, `msteamsclient`, `rocketchatclient`, `slackclient`, and any other supported chat protocol clients). Always use `gh pr view` or `gh api` for fetching GitHub PR details and review comments rather than `curl` or Python scripts.
-- **When a task is complete:** Leave all edits in the working tree (unstaged), run `git status` to verify the changed files, and provide a concise summary of the changes plus a suggested commit message and PR title & description for the human to review and commit.
+- **When a task is complete:** Leave all edits in the working tree (unstaged), run `git status` to verify the changed files, and provide a concise summary of the changes plus a suggested commit message for the human to review and commit. Include a suggested GitHub PR title & description only on the first change in a conversation or when explicitly requested (do not repeat it on subsequent follow-up changes).
 - **Commit message format:** Provide a detailed commit message with a concise `<scope>: <imperative summary>` subject line (≤72 chars) followed by a blank line and a wrapped body (~72 chars) explaining the motivation/problem, key changes (using bullet points when multiple distinct changes are included), important design trade-offs or edge cases, and tests added. Keep the PR title a concise, simplified one-line summary.
 - **PR description format:** Provide GitHub PR descriptions in Markdown with the following sections:
-  - `## Summary`: concise overview plus a numbered list of changes with bolded titles and affected file names in backticks (e.g., `1. **Short title (`file.go`):** what changed and why.`).
+  - `## Summary`: concise overview (referencing the originating/related GitHub PR number(s), e.g. `#123`, when fixing a regression or following up on an earlier change so GitHub links them) followed by a `### Changes` subsection with a numbered list of changes using bolded titles and affected file names in backticks (e.g., ``1. **Short title (`file.go`):** what changed and why.``).
   - `## Risks & Potential Regressions`: risk level (e.g., Very Low / Low / Medium / High) and concrete potential fallout, edge cases, or behavioral changes reviewers should watch for.
   - `## Verification`: bulleted list of tests, linters (`golangci-lint`, `go test -race`), and checks run.
+  - `## Notes for Reviewers`: related upstream client PRs (e.g., `matterclient`, `matrixclient`), config/compatibility notes, follow-up work, or anything else reviewers should know.
 - **Naming:** Always refer to the `mm-go-irckit` package/directory as `mm-go-irckit`, not `irckit` (including in commit messages, PR titles/descriptions, summaries, and review comments).
 
 ## Workspace & File Access Rules (Strict)
@@ -34,6 +35,7 @@
 - **Restrict file access to this repository:** Only read, inspect, or modify artifacts, files, and data within the checked-out source code directory. Do **not** access files outside the repository unless explicitly approved by the user, except for temporary storage of artifacts, files, and data fetched from remote sources (e.g., scratch/artifact directories).
 - **Use vendored dependencies, not `~/go/pkg`:** Do **not** inspect or read from `~/go/pkg` (such as `~/go/pkg/mod/github.com/matterbridge/matterclient` or other cached Go modules). Always inspect and use the vendored sources under `vendor/*` instead.
 - **Preserve locally patched vendor files:** `vendor/github.com/alecthomas/chroma/v2/formatters/mirc.go` and `vendor/github.com/sorcix/irc/message.go` carry required local changes because their upstream repositories are archived/read-only and cannot accept PRs. After running `go mod vendor`, always restore both files (e.g., `git checkout -- vendor/github.com/alecthomas/chroma/v2/formatters/mirc.go vendor/github.com/sorcix/irc/message.go`) so those local changes are not lost.
+- **Avoid doomed sandbox commands:** If you already know a command will fail due to sandbox restrictions (e.g., network access, external paths, or restricted binaries), do not run it just to confirm the failure—request permission upfront (or ask the user to run it) to avoid wasted tool loops and token usage.
 
 ## Idioms, Networking & Performance
 

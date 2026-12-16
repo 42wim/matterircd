@@ -113,8 +113,11 @@ type GlobalConfig struct {
 	DisableSendTyping bool
 	ServerTime        bool
 
-	AwayCooldown   time.Duration
-	SyncAwayStatus bool
+	AwayCooldown       time.Duration
+	SyncAwayStatus     bool
+	ShortenThreadID    int
+	HideThreadIDPrefix bool
+	ThreadContextColor string
 }
 
 type BridgeConfig struct {
@@ -136,6 +139,8 @@ type BridgeConfig struct {
 	SuffixContext      bool
 	ThreadContext      string
 	ThreadContextColor string
+	ShortenThreadID    int
+	HideThreadIDPrefix bool
 	ReplyPrefix        string
 	ShowContextMulti   bool
 
@@ -345,6 +350,21 @@ type MastodonConfig struct {
 }
 
 func (c *Config) buildBridgeConfig(section string) BridgeConfig {
+	shortenThreadID := c.v.GetInt("ShortenThreadID")
+	if c.v.IsSet(section + ".ShortenThreadID") {
+		shortenThreadID = c.v.GetInt(section + ".ShortenThreadID")
+	}
+
+	threadContextColor := c.v.GetString("ThreadContextColor")
+	if c.v.IsSet(section + ".ThreadContextColor") {
+		threadContextColor = c.v.GetString(section + ".ThreadContextColor")
+	}
+
+	hideThreadIDPrefix := c.v.GetBool("HideThreadIDPrefix")
+	if c.v.IsSet(section + ".HideThreadIDPrefix") {
+		hideThreadIDPrefix = c.v.GetBool(section + ".HideThreadIDPrefix")
+	}
+
 	return BridgeConfig{
 		Disable:  c.v.GetBool(section + ".Disable"),
 		Restrict: append([]string(nil), c.v.GetStringSlice(section+".Restrict")...),
@@ -363,7 +383,9 @@ func (c *Config) buildBridgeConfig(section string) BridgeConfig {
 		SuffixContext:      c.v.GetBool(section + ".SuffixContext"),
 		ShowContextMulti:   c.v.GetBool(section + ".ShowContextMulti"),
 		ThreadContext:      c.v.GetString(section + ".ThreadContext"),
-		ThreadContextColor: c.v.GetString(section + ".ThreadContextColor"),
+		ThreadContextColor: threadContextColor,
+		ShortenThreadID:    shortenThreadID,
+		HideThreadIDPrefix: hideThreadIDPrefix,
 		ReplyPrefix:        c.v.GetString(section + ".ReplyPrefix"),
 
 		QuoteThreaded: c.v.GetBool(section + ".QuoteThreaded"),
@@ -615,8 +637,11 @@ func (c *Config) buildRuntimeCfg() *RuntimeConfig {
 			DisableSendTyping: c.v.GetBool("DisableSendTyping"),
 			ServerTime:        c.v.GetBool("ServerTime"),
 
-			AwayCooldown:   c.v.GetDuration("AwayCooldown"),
-			SyncAwayStatus: c.v.GetBool("SyncAwayStatus"),
+			AwayCooldown:       c.v.GetDuration("AwayCooldown"),
+			SyncAwayStatus:     c.v.GetBool("SyncAwayStatus"),
+			ShortenThreadID:    c.v.GetInt("ShortenThreadID"),
+			HideThreadIDPrefix: c.v.GetBool("HideThreadIDPrefix"),
+			ThreadContextColor: c.v.GetString("ThreadContextColor"),
 		},
 
 		AI: aiCfg,
@@ -790,6 +815,7 @@ func setDefaults(v *viper.Viper) {
 	v.SetDefault("ServerTime", false)
 	v.SetDefault("AwayCooldown", "20m")
 	v.SetDefault("SyncAwayStatus", true)
+	v.SetDefault("ThreadContextColor", "off")
 
 	v.SetDefault("matrix.ReplaceColonChar", "[]")
 	v.SetDefault("msteams.AccountType", "auto")
@@ -813,7 +839,6 @@ func setDefaults(v *viper.Viper) {
 
 	allSections := append([]string{"mastodon"}, sharedSections...)
 	for _, section := range allSections {
-		v.SetDefault(section+".ThreadContextColor", "off")
 		v.SetDefault(section+".HighlightRepliedThreads", "off")
 		v.SetDefault(section+".RepliedThreadsCacheSize", 100)
 		v.SetDefault(section+".QuoteThreaded", section != "googlechat")

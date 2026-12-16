@@ -584,3 +584,133 @@ func TestRunAntiIdleStopsCleanly(t *testing.T) {
 		t.Fatal("runAntiIdle did not exit after context cancellation")
 	}
 }
+
+type errorStatusTestBridge struct {
+	*replayTestBridge
+
+	status string
+	err    error
+}
+
+func (b *errorStatusTestBridge) StatusUser(_ context.Context, _ string) (string, error) {
+	return b.status, b.err
+}
+
+func TestNotifyOwnStatus(t *testing.T) {
+	br := &refreshableTestBridge{
+		replayTestBridge: &replayTestBridge{protocol: serviceMattermost},
+		initialStatus:    statusAway,
+	}
+	u, rc := newRecordingTestUserBridge(t, "", br.replayTestBridge)
+	u.br = br
+
+	u.notifyOwnStatus(t.Context())
+	assert.Contains(t, rc.take(), ":Mattermost NOTICE * :*** Remote status: \x02\x0353away\x03\x02")
+
+	// Nil bridge returns silently.
+	u.br = nil
+	u.notifyOwnStatus(t.Context())
+	assert.Empty(t, rc.take())
+
+	// Error or empty status returns silently.
+	u.br = &errorStatusTestBridge{
+		replayTestBridge: &replayTestBridge{protocol: serviceMattermost},
+		err:              errors.New("unsupported"),
+	}
+	u.notifyOwnStatus(t.Context())
+	assert.Empty(t, rc.take())
+
+	u.br = &errorStatusTestBridge{
+		replayTestBridge: &replayTestBridge{protocol: serviceMattermost},
+		status:           "",
+	}
+	u.notifyOwnStatus(t.Context())
+	assert.Empty(t, rc.take())
+}
+
+func TestHandleBridgeReconnectNotifiesOwnStatus(t *testing.T) {
+	br := &refreshableTestBridge{
+		replayTestBridge: &replayTestBridge{protocol: serviceMattermost},
+		initialStatus:    testStatusDnd,
+	}
+	u, rc := newRecordingTestUserBridge(t, "", br.replayTestBridge)
+	u.br = br
+	u.connState.Store(connStateDisconnected)
+
+	u.handleBridgeReconnect()
+
+	out := rc.take()
+	assert.Contains(t, out, ":Mattermost NOTICE * :*** Reconnected to Mattermost")
+	assert.Contains(t, out, ":Mattermost NOTICE * :*** Remote status: \x02\x0304dnd\x03\x02")
+
+	// Second call while already connected must not emit duplicate notices.
+	u.handleBridgeReconnect()
+	assert.Empty(t, rc.take())
+
+	// Bridge ReconnectEvent notifies own status even when connState stayed connected (e.g. Matrix).
+	u.dispatchEvent(&bridge.Event{Type: "reconnect", Data: &bridge.ReconnectEvent{}})
+	assert.Contains(t, rc.take(), ":Mattermost NOTICE * :*** Remote status: \x02\x0304dnd\x03\x02")
+}
+
+func TestFormatRemoteStatusNotice(t *testing.T) {
+	assert.Equal(t, "Remote status: \x02\x0303online\x03\x02", formatRemoteStatusNotice("online"))
+	assert.Equal(t, "Remote status: \x02\x0303active\x03\x02", formatRemoteStatusNotice("active"))
+	assert.Equal(t, "Remote status: \x02\x0353away\x03\x02 (Last online 11 hr. ago, local time: 07:02)", formatRemoteStatusNotice("away (Last online 11 hr. ago, local time: 07:02)"))
+	assert.Equal(t, "Remote status: \x02\x0353ooo\x03\x02", formatRemoteStatusNotice("ooo"))
+	assert.Equal(t, "Remote status: \x02\x0304dnd\x03\x02: In a meeting", formatRemoteStatusNotice("dnd: In a meeting"))
+	assert.Equal(t, "Remote status: \x02\x0304busy\x03\x02", formatRemoteStatusNotice("busy"))
+	assert.Equal(t, "Remote status: \x02\x0314offline\x03\x02", formatRemoteStatusNotice("offline"))
+	assert.Equal(t, "Remote status: \x02\x0314inactive\x03\x02", formatRemoteStatusNotice("inactive"))
+	assert.Equal(t, "Remote status: unknown", formatRemoteStatusNotice("unknown"))
+}
+
+type usersTestBridge struct {
+	*refreshableTestBridge
+
+	users []*bridge.UserInfo
+}
+
+func (b *usersTestBridge) GetUsers() []*bridge.UserInfo {
+	return b.users
+}
+
+func (b *usersTestBridge) GetUserCount() int {
+	return len(b.users)
+}
+
+func TestFlushPendingInitialStatusAfterUsersLoaded(t *testing.T) {
+	base := &refreshableTestBridge{
+		replayTestBridge: &replayTestBridge{protocol: serviceMattermost},
+		initialStatus:    statusAway,
+	}
+	br := &usersTestBridge{
+		refreshableTestBridge: base,
+		users: []*bridge.UserInfo{
+			{Nick: "alice", User: "u1"},
+		},
+	}
+	u, rc := newRecordingTestUserBridge(t, "", base.replayTestBridge)
+	u.br = br
+	// initialSyncDone alone must not flush before joinUsersChannel runs.
+	u.initialSyncDone.Store(true)
+	u.captureInitialOwnStatus(br)
+	assert.Empty(t, rc.take())
+
+	// A stale bridge must not consume the current bridge's pending status.
+	staleBr := &replayTestBridge{protocol: serviceMattermost}
+	u.flushPendingInitialStatus(staleBr)
+	assert.Empty(t, rc.take())
+
+	u.joinUsersChannel(t.Context(), br)
+
+	out := rc.take()
+	loadedIdx := strings.Index(out, "loaded 1 users")
+	statusIdx := strings.Index(out, "Remote status: \x02\x0353away\x03\x02")
+
+	assert.GreaterOrEqual(t, loadedIdx, 0)
+	assert.Greater(t, statusIdx, loadedIdx)
+
+	// Flushing again does not emit a duplicate notice.
+	u.flushPendingInitialStatus(br)
+	assert.Empty(t, rc.take())
+}

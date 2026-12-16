@@ -214,29 +214,6 @@ func GetModel(provider, fallbackModel string, models map[string]string) string {
 	}
 }
 
-func resolveThinkingBudget(mode string) *int {
-	switch strings.ToLower(strings.TrimSpace(mode)) {
-	case thinkingOff, thinkingNone:
-		b := 0
-
-		return &b
-	case thinkingLow:
-		b := 1024
-
-		return &b
-	case thinkingMedium, thinkingMed:
-		b := 4096
-
-		return &b
-	case thinkingHigh:
-		b := 16384
-
-		return &b
-	default:
-		return nil
-	}
-}
-
 var logger *logrus.Entry
 
 // SetLogger sets the logger for the ai package.

@@ -8,9 +8,11 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
+	"strings"
 	"time"
 
 	"go.mau.fi/mautrix-signal/pkg/libsignalgo"
+	"go.mau.fi/mautrix-signal/pkg/signalmeow"
 	"go.mau.fi/mautrix-signal/pkg/signalmeow/protobuf/signalpb"
 	"go.mau.fi/mautrix-signal/pkg/signalmeow/types"
 
@@ -308,12 +310,56 @@ func (c *Client) sendGroupContent(ctx context.Context, groupID string, ts uint64
 			return err
 		}
 
-		if res != nil {
-			return res.FailureError()
+		if res != nil && len(res.FailedToSendTo) > 0 {
+			failed := c.formatFailedRecipients(res.FailedToSendTo)
+			if len(res.SuccessfullySentTo) == 0 {
+				c.logger.Debugf("SendGroupMessage(%s) failed for all %d recipients: %s",
+					groupID, len(res.FailedToSendTo), failed)
+
+				return res.FailureError()
+			}
+
+			c.logger.Debugf("SendGroupMessage(%s) partially failed (%d/%d recipients): %s",
+				groupID, len(res.FailedToSendTo), len(res.SuccessfullySentTo)+len(res.FailedToSendTo), failed)
 		}
 
 		return nil
 	})
+}
+
+func (c *Client) formatFailedRecipients(failures []signalmeow.FailedSendResult) string {
+	parts := make([]string, 0, len(failures))
+	for _, f := range failures {
+		id := f.Recipient.String()
+		label := id
+
+		if c.Users != nil {
+			if u := c.GetUser(f.Recipient.UUID.String()); u != nil {
+				if name := userDisplayLabel(u); name != "" {
+					label = fmt.Sprintf("%s (%s)", name, id)
+				}
+			}
+		}
+
+		parts = append(parts, fmt.Sprintf("%s: %v", label, f.Error))
+	}
+
+	return strings.Join(parts, "; ")
+}
+
+func userDisplayLabel(u *User) string {
+	switch {
+	case u.ContactName != "":
+		return u.ContactName
+	case u.ProfileName != "":
+		return u.ProfileName
+	case u.Username != "":
+		return u.Username
+	case u.PhoneNumber != "":
+		return u.PhoneNumber
+	default:
+		return ""
+	}
 }
 
 func buildDataMessage(text string, ts uint64, opts SendOptions) *signalpb.DataMessage {
