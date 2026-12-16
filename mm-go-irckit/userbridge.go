@@ -66,6 +66,49 @@ const (
 	statusOffline = "offline"
 )
 
+type ctxMutex struct {
+	once sync.Once
+	ch   chan struct{}
+}
+
+func (m *ctxMutex) sem() chan struct{} {
+	m.once.Do(func() {
+		m.ch = make(chan struct{}, 1)
+	})
+
+	return m.ch
+}
+
+func (m *ctxMutex) Lock() {
+	m.sem() <- struct{}{}
+}
+
+func (m *ctxMutex) TryLock() bool {
+	select {
+	case m.sem() <- struct{}{}:
+		return true
+	default:
+		return false
+	}
+}
+
+func (m *ctxMutex) LockContext(ctx context.Context) bool {
+	if ctx.Err() != nil {
+		return false
+	}
+
+	select {
+	case m.sem() <- struct{}{}:
+		return true
+	case <-ctx.Done():
+		return false
+	}
+}
+
+func (m *ctxMutex) Unlock() {
+	<-m.sem()
+}
+
 type UserBridge struct {
 	Srv          Server
 	Credentials  bridge.Credentials
@@ -74,7 +117,7 @@ type UserBridge struct {
 	eventChan    chan *bridge.Event
 	away         atomic.Bool
 	selfStatus   atomic.Int32
-	statusMu     sync.Mutex
+	statusMu     ctxMutex
 	lastActivity atomic.Int64
 	antiIdleWake chan struct{}
 	quitting     atomic.Bool
@@ -5528,16 +5571,9 @@ func (u *User) fetchOwnStatus(ctx context.Context) (string, string, bool) {
 	return status, br.Protocol(), false
 }
 
-func (u *User) ensureOnlineOnConnect(ctx context.Context, br bridge.Bridger, status string) (string, bool) {
-	// ReconnectEvent runs on the bridge event loop; avoid blocking incoming
-	// events if /AWAY or anti-idle already holds statusMu across a slow call.
-	if !u.statusMu.TryLock() {
-		return status, true
-	}
-	defer u.statusMu.Unlock()
-
-	if u.away.Load() || u.quitting.Load() || ctx.Err() != nil {
-		return status, false
+func (u *User) setOnlineLocked(ctx context.Context, br bridge.Bridger, status string) string {
+	if u.away.Load() || u.quitting.Load() || ctx.Err() != nil || u.currentBridge() != br {
+		return status
 	}
 
 	err := br.SetStatus(ctx, statusOnline)
@@ -5546,15 +5582,26 @@ func (u *User) ensureOnlineOnConnect(ctx context.Context, br bridge.Bridger, sta
 			logger.Debugf("failed to set online status on connect: %v", err)
 		}
 
-		return status, false
+		return status
 	}
 
 	u.setSelfStatus(statusOnline)
 
-	return onlineStatusFromStatus(status), false
+	return onlineStatusFromStatus(status)
 }
 
-func (u *User) scheduleOwnStatusRetry(br bridge.Bridger) {
+func (u *User) ensureOnlineOnConnect(ctx context.Context, br bridge.Bridger, status string) (string, bool) {
+	// ReconnectEvent runs on the bridge event loop; avoid blocking incoming
+	// events if /AWAY or anti-idle already holds statusMu across a slow call.
+	if !u.statusMu.TryLock() {
+		return status, true
+	}
+	defer u.statusMu.Unlock()
+
+	return u.setOnlineLocked(ctx, br, status), false
+}
+
+func (u *User) scheduleOwnStatusRetry(br bridge.Bridger, initial bool) {
 	if br == nil || !u.statusRetryPending.CompareAndSwap(false, true) {
 		return
 	}
@@ -5562,15 +5609,17 @@ func (u *User) scheduleOwnStatusRetry(br bridge.Bridger) {
 	started := u.startSyncTask(br, func(ctx context.Context) {
 		defer u.statusRetryPending.Store(false)
 
-		u.retryOwnStatusAfterLock(ctx, br)
+		u.retryOwnStatusAfterLock(ctx, br, initial)
 	})
 	if !started {
 		u.statusRetryPending.Store(false)
 	}
 }
 
-func (u *User) retryOwnStatusAfterLock(ctx context.Context, br bridge.Bridger) {
-	u.statusMu.Lock()
+func (u *User) retryOwnStatusAfterLock(ctx context.Context, br bridge.Bridger, initial bool) {
+	if !u.statusMu.LockContext(ctx) {
+		return
+	}
 
 	if ctx.Err() != nil || u.quitting.Load() || u.currentBridge() != br {
 		u.statusMu.Unlock()
@@ -5595,24 +5644,23 @@ func (u *User) retryOwnStatusAfterLock(ctx context.Context, br bridge.Bridger) {
 		return
 	}
 
-	if u.shouldSetOnlineOnConnect(br, status) && !u.away.Load() {
-		err = br.SetStatus(callCtx, statusOnline)
-		if err != nil {
-			if callCtx.Err() == nil {
-				logger.Debugf("failed to set online status on connect retry: %v", err)
-			}
-		} else {
-			u.setSelfStatus(statusOnline)
-
-			status = onlineStatusFromStatus(status)
-		}
+	if u.shouldSetOnlineOnConnect(br, status) {
+		status = u.setOnlineLocked(callCtx, br, status)
 	}
 
 	u.statusMu.Unlock()
 
-	if ctx.Err() == nil && !u.quitting.Load() && u.currentBridge() == br {
-		u.sendServerNotice(formatRemoteStatusNotice(status), br.Protocol())
+	if ctx.Err() != nil || u.quitting.Load() || u.currentBridge() != br {
+		return
 	}
+
+	if initial {
+		u.storeInitialOwnStatus(br, status, br.Protocol())
+
+		return
+	}
+
+	u.sendServerNotice(formatRemoteStatusNotice(status), br.Protocol())
 }
 
 func onlineStatusFromStatus(status string) string {
@@ -5638,7 +5686,7 @@ func (u *User) notifyOwnStatus(ctx context.Context) {
 	status, proto, busy := u.fetchOwnStatus(ctx)
 	if busy {
 		//nolint:contextcheck // Detached session-scoped retry uses u.sessionCtx via startSyncTask.
-		u.scheduleOwnStatusRetry(u.currentBridge())
+		u.scheduleOwnStatusRetry(u.currentBridge(), false)
 
 		return
 	}
@@ -5650,17 +5698,27 @@ func (u *User) notifyOwnStatus(ctx context.Context) {
 	u.sendServerNotice(formatRemoteStatusNotice(status), proto)
 }
 
-func (u *User) captureInitialOwnStatus(br bridge.Bridger) {
-	status, proto, _ := u.fetchOwnStatus(u.sessionContext())
-	if status == "" {
-		return
-	}
-
+func (u *User) storeInitialOwnStatus(br bridge.Bridger, status, proto string) {
 	u.pendingInitialStatus.Store(&pendingStatusNotice{br: br, status: status, proto: proto})
 
 	if u.usersLoadDone.Load() {
 		u.flushPendingInitialStatus(br)
 	}
+}
+
+func (u *User) captureInitialOwnStatus(br bridge.Bridger) {
+	status, proto, busy := u.fetchOwnStatus(u.sessionContext())
+	if busy {
+		u.scheduleOwnStatusRetry(br, true)
+
+		return
+	}
+
+	if status == "" {
+		return
+	}
+
+	u.storeInitialOwnStatus(br, status, proto)
 }
 
 func (u *User) flushPendingInitialStatus(br bridge.Bridger) {

@@ -721,6 +721,7 @@ type connectPresenceTestBridge struct {
 
 	mu         sync.Mutex
 	status     string
+	onStatus   func()
 	setErr     error
 	setOnline  bool
 	setCalls   int
@@ -729,9 +730,15 @@ type connectPresenceTestBridge struct {
 
 func (b *connectPresenceTestBridge) StatusUser(_ context.Context, _ string) (string, error) {
 	b.mu.Lock()
-	defer b.mu.Unlock()
+	status := b.status
+	cb := b.onStatus
+	b.mu.Unlock()
 
-	return b.status, nil
+	if cb != nil {
+		cb()
+	}
+
+	return status, nil
 }
 
 func (b *connectPresenceTestBridge) SetStatus(_ context.Context, status string) error {
@@ -937,6 +944,104 @@ func TestConnectPresenceSetterOfflineToOnline(t *testing.T) {
 
 		calls, _ := br.calls()
 		assert.Equal(t, 0, calls)
+	})
+
+	t.Run("retry exits promptly on session cancel while statusMu is held", func(t *testing.T) {
+		br := &connectPresenceTestBridge{
+			replayTestBridge: &replayTestBridge{protocol: serviceMatrix},
+			status:           statusOffline,
+			setOnline:        true,
+		}
+		u, _ := newRecordingTestUserBridge(t, "", br.replayTestBridge)
+		u.br = br
+
+		u.statusMu.Lock()
+		defer u.statusMu.Unlock()
+
+		u.notifyOwnStatus(t.Context())
+		assert.True(t, u.statusRetryPending.Load())
+
+		done := make(chan struct{})
+
+		go func() {
+			defer close(done)
+
+			u.stopSyncWorkers()
+		}()
+
+		select {
+		case <-done:
+		case <-time.After(time.Second):
+			t.Fatal("stopSyncWorkers blocked waiting on statusMu")
+		}
+
+		assert.False(t, u.statusRetryPending.Load())
+
+		calls, _ := br.calls()
+		assert.Equal(t, 0, calls)
+	})
+
+	t.Run("retry rechecks quitting after StatusUser before SetStatus", func(t *testing.T) {
+		var u *User
+
+		br := &connectPresenceTestBridge{
+			replayTestBridge: &replayTestBridge{protocol: serviceMatrix},
+			status:           statusOffline,
+			setOnline:        true,
+		}
+		u, rc := newRecordingTestUserBridge(t, "", br.replayTestBridge)
+		u.br = br
+
+		defer u.stopSyncWorkers()
+
+		u.statusMu.Lock()
+		u.notifyOwnStatus(t.Context())
+
+		br.mu.Lock()
+		br.onStatus = func() {
+			u.quitting.Store(true)
+		}
+		br.mu.Unlock()
+
+		u.statusMu.Unlock()
+
+		assert.Eventually(t, func() bool {
+			return !u.statusRetryPending.Load()
+		}, time.Second, 5*time.Millisecond)
+
+		calls, _ := br.calls()
+		assert.Equal(t, 0, calls)
+		assert.Empty(t, rc.take())
+	})
+
+	t.Run("captureInitialOwnStatus retries on contention and defers notice until users loaded", func(t *testing.T) {
+		br := &connectPresenceTestBridge{
+			replayTestBridge: &replayTestBridge{protocol: serviceMatrix},
+			status:           statusOffline,
+			setOnline:        true,
+		}
+		u, rc := newRecordingTestUserBridge(t, "", br.replayTestBridge)
+		u.br = br
+
+		defer u.stopSyncWorkers()
+
+		u.statusMu.Lock()
+		u.captureInitialOwnStatus(br)
+		assert.True(t, u.statusRetryPending.Load())
+		u.statusMu.Unlock()
+
+		assert.Eventually(t, func() bool {
+			c, last := br.calls()
+
+			return c == 1 && last == statusOnline && u.pendingInitialStatus.Load() != nil
+		}, time.Second, 5*time.Millisecond)
+
+		// Must remain buffered until users finish loading.
+		assert.Empty(t, rc.take())
+
+		u.usersLoadDone.Store(true)
+		u.flushPendingInitialStatus(br)
+		assert.Contains(t, rc.take(), ":[matrix] NOTICE * :*** Remote status: \x02\x0303online\x03\x02")
 	})
 
 	t.Run("keeps offline status when SetStatus returns error", func(t *testing.T) {
