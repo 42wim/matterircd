@@ -5502,6 +5502,10 @@ func (u *User) fetchOwnStatus(ctx context.Context) (string, string) {
 		base := baseStatus(status)
 		syncAway := u.cfg != nil && u.cfg.Current().SyncAwayStatus
 
+		// Transition offline to online on connect/reconnect. When SyncAwayStatus
+		// is disabled, also recover from remote "away" (e.g. Matrix "unavailable",
+		// which has no manual flag and is typically an automatic idle state) even
+		// if AntiIdle is off; local IRC /AWAY is still checked in ensureOnlineOnConnect.
 		if base == statusOffline || (base == statusAway && !syncAway) {
 			status = u.ensureOnlineOnConnect(callCtx, br, status)
 		}
