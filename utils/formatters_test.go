@@ -2243,3 +2243,228 @@ func TestCodeBlockYAMLAndJSONDoNotConvertASCIITables(t *testing.T) {
 		})
 	}
 }
+
+func TestProcessMessageTextBlockquoteEmptyLines(t *testing.T) {
+	t.Parallel()
+
+	const colorBQ = "\x0310🮇\x0f\u00a0"
+
+	tests := []struct {
+		name  string
+		input string
+		opts  ProcessMessageOpts
+		want  []string
+	}{
+		{
+			name: "preserve all with colored blockquote and surrounding prose",
+			input: strings.Join([]string{
+				"Intro line",
+				"",
+				"> Hi folks,",
+				"",
+				"> Second paragraph",
+				"",
+				"> Third paragraph",
+				"",
+				"Outro line",
+			}, "\n"),
+			opts: ProcessMessageOpts{
+				DisableEmoji:     true,
+				Unicode:          true,
+				BlockquoteChar:   colorBQ,
+				PreserveNewLines: "all",
+			},
+			want: []string{
+				"Intro line",
+				"",
+				colorBQ + "Hi folks,",
+				"\x0310🮇\x0f",
+				colorBQ + "Second paragraph",
+				"\x0310🮇\x0f",
+				colorBQ + "Third paragraph",
+				"",
+				"Outro line",
+			},
+		},
+		{
+			name:  "preserve all keeps multiple blank lines inside blockquote",
+			input: "> First\n\n\n> Second",
+			opts: ProcessMessageOpts{
+				DisableEmoji:     true,
+				Unicode:          true,
+				BlockquoteChar:   "🮇 ",
+				PreserveNewLines: "all",
+			},
+			want: []string{
+				"🮇 First",
+				"🮇",
+				"🮇",
+				"🮇 Second",
+			},
+		},
+		{
+			name:  "preserve max-one collapses multiple blank lines inside blockquote",
+			input: "> First\n\n\n> Second",
+			opts: ProcessMessageOpts{
+				DisableEmoji:     true,
+				Unicode:          true,
+				BlockquoteChar:   "🮇 ",
+				PreserveNewLines: "max-one",
+			},
+			want: []string{
+				"🮇 First",
+				"🮇",
+				"🮇 Second",
+			},
+		},
+		{
+			name:  "preserve none omits blank lines inside blockquote",
+			input: "> First\n\n> Second",
+			opts: ProcessMessageOpts{
+				DisableEmoji:     true,
+				Unicode:          true,
+				BlockquoteChar:   colorBQ,
+				PreserveNewLines: "none",
+			},
+			want: []string{
+				colorBQ + "First",
+				colorBQ + "Second",
+			},
+		},
+		{
+			name:  "preserve zero omits blank lines inside blockquote",
+			input: "> First\n\n> Second",
+			opts: ProcessMessageOpts{
+				DisableEmoji:     true,
+				Unicode:          true,
+				BlockquoteChar:   colorBQ,
+				PreserveNewLines: "zero",
+			},
+			want: []string{
+				colorBQ + "First",
+				colorBQ + "Second",
+			},
+		},
+		{
+			name:  "disable markdown leaves blank lines plain",
+			input: "> First\n\n> Second",
+			opts: ProcessMessageOpts{
+				DisableEmoji:     true,
+				DisableMarkdown:  true,
+				BlockquoteChar:   colorBQ,
+				PreserveNewLines: "all",
+			},
+			want: []string{
+				"> First",
+				"",
+				"> Second",
+			},
+		},
+		{
+			name:  "default blockquote char preserves marker on blank line",
+			input: "> First\n\n> Second",
+			opts: ProcessMessageOpts{
+				DisableEmoji:     true,
+				PreserveNewLines: "all",
+			},
+			want: []string{
+				"> First",
+				">",
+				"> Second",
+			},
+		},
+		{
+			name: "nested blockquotes use common outer quote level",
+			input: strings.Join([]string{
+				"> outer 1",
+				"",
+				"> > inner 1",
+				"",
+				"> > inner 2",
+				"",
+				"> outer 2",
+			}, "\n"),
+			opts: ProcessMessageOpts{
+				DisableEmoji:     true,
+				Unicode:          true,
+				BlockquoteChar:   "🮇 ",
+				PreserveNewLines: "all",
+			},
+			want: []string{
+				"🮇 outer 1",
+				"🮇",
+				"🮇 🮇 inner 1",
+				"🮇 🮇",
+				"🮇 🮇 inner 2",
+				"🮇",
+				"🮇 outer 2",
+			},
+		},
+		{
+			name: "quoted code block preserves quote bar on surrounding blank lines",
+			input: strings.Join([]string{
+				"> Before",
+				"",
+				"> ```",
+				"> code",
+				"> ```",
+				"",
+				"> After",
+			}, "\n"),
+			opts: ProcessMessageOpts{
+				DisableEmoji:     true,
+				Unicode:          true,
+				BlockquoteChar:   "🮇 ",
+				CodeBlockPrefix:  "|",
+				PreserveNewLines: "all",
+			},
+			want: []string{
+				"🮇 Before",
+				"🮇",
+				"🮇 |code",
+				"🮇",
+				"🮇 After",
+			},
+		},
+		{
+			name: "quoted table preserves quote bar on surrounding blank lines",
+			input: strings.Join([]string{
+				"> Before",
+				"",
+				"> | A | B |",
+				"> |---|---|",
+				"> | 1 | 2 |",
+				"",
+				"> After",
+			}, "\n"),
+			opts: ProcessMessageOpts{
+				DisableEmoji:     true,
+				Unicode:          false,
+				BlockquoteChar:   "🮇 ",
+				PreserveNewLines: "all",
+			},
+			want: []string{
+				"🮇 Before",
+				"🮇",
+				"🮇 +---+---+",
+				"🮇 | \x02A\x02 | \x02B\x02 |",
+				"🮇 +---+---+",
+				"🮇 | 1 | 2 |",
+				"🮇 +---+---+",
+				"🮇",
+				"🮇 After",
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			got := collectProcessedLines(tc.input, tc.opts)
+			if !slices.Equal(got, tc.want) {
+				t.Errorf("ProcessMessageText() =\n%q\nwant:\n%q", got, tc.want)
+			}
+		})
+	}
+}
