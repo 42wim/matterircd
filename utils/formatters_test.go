@@ -2374,6 +2374,69 @@ func TestProcessMessageTextBlockquoteEmptyLines(t *testing.T) {
 			},
 		},
 		{
+			name: "equivalent nested default blockquote spellings preserve depth",
+			input: strings.Join([]string{
+				"> > First",
+				"",
+				">> Second",
+				"",
+				"> > Third",
+			}, "\n"),
+			opts: ProcessMessageOpts{
+				DisableEmoji:     true,
+				PreserveNewLines: "all",
+			},
+			want: []string{
+				"> > First",
+				"> >",
+				">> Second",
+				">>",
+				"> > Third",
+			},
+		},
+		{
+			name: "different leading indentation preserves blockquote continuity",
+			input: strings.Join([]string{
+				"  > First",
+				"",
+				"> Second",
+				"",
+				"  > Third",
+			}, "\n"),
+			opts: ProcessMessageOpts{
+				DisableEmoji:     true,
+				PreserveNewLines: "all",
+			},
+			want: []string{
+				"  > First",
+				">",
+				"> Second",
+				">",
+				"  > Third",
+			},
+		},
+		{
+			name: "mixed nested default blockquote depths and spacing use shallower depth",
+			input: strings.Join([]string{
+				"> > > Deep",
+				"",
+				">> Mid",
+				"",
+				"> > > Deep again",
+			}, "\n"),
+			opts: ProcessMessageOpts{
+				DisableEmoji:     true,
+				PreserveNewLines: "all",
+			},
+			want: []string{
+				"> > > Deep",
+				">>",
+				">> Mid",
+				">>",
+				"> > > Deep again",
+			},
+		},
+		{
 			name: "nested blockquotes use common outer quote level",
 			input: strings.Join([]string{
 				"> outer 1",

@@ -977,7 +977,7 @@ func ProcessMessageText(text string, opts ProcessMessageOpts, yield func(line st
 			}
 		}
 
-		flushEmptyLines(emptyLines, opts.PreserveNewLines, hasContent, emptyLineQuotePrefix(lastQuotePrefix, curQuotePrefix), yield)
+		flushEmptyLines(emptyLines, opts.PreserveNewLines, hasContent, emptyLineQuotePrefix(lastQuotePrefix, curQuotePrefix, opts.BlockquoteChar), yield)
 		emptyLines = 0
 		hasContent = true
 		lastBlockWasCode = false
@@ -1141,7 +1141,7 @@ func ProcessMessageText(text string, opts ProcessMessageOpts, yield func(line st
 				curQuotePrefix = strings.TrimRightFunc(tbl.prefix, unicode.IsSpace)
 			}
 
-			flushEmptyLines(emptyLines, opts.PreserveNewLines, hasContent, emptyLineQuotePrefix(lastQuotePrefix, curQuotePrefix), yield)
+			flushEmptyLines(emptyLines, opts.PreserveNewLines, hasContent, emptyLineQuotePrefix(lastQuotePrefix, curQuotePrefix, opts.BlockquoteChar), yield)
 			emptyLines = 0
 		}) {
 			continue
@@ -1190,7 +1190,7 @@ func ProcessMessageText(text string, opts ProcessMessageOpts, yield func(line st
 				}
 
 				// Flush empty lines if they weren't between code blocks
-				flushEmptyLines(emptyLines, opts.PreserveNewLines, hasContent, emptyLineQuotePrefix(lastQuotePrefix, curQuotePrefix), yield)
+				flushEmptyLines(emptyLines, opts.PreserveNewLines, hasContent, emptyLineQuotePrefix(lastQuotePrefix, curQuotePrefix, opts.BlockquoteChar), yield)
 			}
 
 			// Reset slice length without freeing memory
@@ -4165,20 +4165,71 @@ checkBar:
 	return s[idx:end], end
 }
 
-func emptyLineQuotePrefix(prevQuotePrefix, curQuotePrefix string) string {
+func quotePrefixDepth(prefix, blockQuoteChar string) int {
+	marker := strings.TrimSpace(blockQuoteChar)
+	if marker == "" {
+		marker = BlockQuoteCharDefault
+	}
+
+	depth := 0
+	rest := prefix
+
+	for {
+		rest = strings.TrimLeftFunc(rest, unicode.IsSpace)
+		if rest == "" {
+			return depth
+		}
+
+		if strings.HasPrefix(rest, marker) {
+			depth++
+			rest = rest[len(marker):]
+
+			continue
+		}
+
+		if marker != BlockQuoteCharDefault && strings.HasPrefix(rest, BlockQuoteCharDefault) {
+			depth++
+			rest = rest[len(BlockQuoteCharDefault):]
+
+			continue
+		}
+
+		return 0
+	}
+}
+
+func emptyLineQuotePrefix(prevQuotePrefix, curQuotePrefix, blockQuoteChar string) string {
 	if prevQuotePrefix == "" || curQuotePrefix == "" {
 		return ""
 	}
 
-	if curQuotePrefix == prevQuotePrefix || strings.HasPrefix(curQuotePrefix, prevQuotePrefix) {
+	if curQuotePrefix == prevQuotePrefix {
 		return prevQuotePrefix
 	}
 
-	if strings.HasPrefix(prevQuotePrefix, curQuotePrefix) {
+	prevDepth := quotePrefixDepth(prevQuotePrefix, blockQuoteChar)
+	curDepth := quotePrefixDepth(curQuotePrefix, blockQuoteChar)
+
+	if prevDepth == 0 || curDepth == 0 {
+		return ""
+	}
+
+	if prevDepth < curDepth {
+		return prevQuotePrefix
+	}
+
+	if curDepth < prevDepth {
 		return curQuotePrefix
 	}
 
-	return ""
+	prevIndent := len(prevQuotePrefix) - len(strings.TrimLeftFunc(prevQuotePrefix, unicode.IsSpace))
+	curIndent := len(curQuotePrefix) - len(strings.TrimLeftFunc(curQuotePrefix, unicode.IsSpace))
+
+	if curIndent < prevIndent {
+		return curQuotePrefix
+	}
+
+	return prevQuotePrefix
 }
 
 func flushEmptyLines(count int, mode string, hasContent bool, emptyLine string, yield func(line string)) {
