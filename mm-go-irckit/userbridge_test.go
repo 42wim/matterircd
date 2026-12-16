@@ -4207,12 +4207,13 @@ func TestReplayGateBlockedWriterHeldRemoveAndDeferredFailedGateDelete(t *testing
 
 func TestFormatChannelDescAndWorkerDMLogging(t *testing.T) {
 	const (
-		dmConvID      = "0Z3xbgAAAAE"
-		selfDMConvID  = "0SelfDMAAAAE"
-		unknownDMID   = "0UnknownAAAE"
-		emptyDMID     = "0EmptyDMAAAE"
-		dmUserID      = "104123456789"
-		unknownUserID = "104999999999"
+		dmConvID          = "0Z3xbgAAAAE"
+		selfDMConvID      = "0SelfDMAAAAE"
+		unknownDMID       = "0UnknownAAAE"
+		emptyUserInfoDMID = "0EmptyInfoAE"
+		emptyDMID         = "0EmptyDMAAAE"
+		dmUserID          = "104123456789"
+		unknownUserID     = "104999999999"
 	)
 
 	var dmUserCalls int
@@ -4220,7 +4221,7 @@ func TestFormatChannelDescAndWorkerDMLogging(t *testing.T) {
 	br := &replayTestBridge{
 		protocol: serviceGoogleChat,
 		isDMChannelName: func(name string) bool {
-			return name == dmConvID || name == selfDMConvID || name == unknownDMID || name == emptyDMID
+			return name == dmConvID || name == selfDMConvID || name == unknownDMID || name == emptyUserInfoDMID || name == emptyDMID
 		},
 		getDMUser: func(_ context.Context, name string) *bridge.UserInfo {
 			dmUserCalls++
@@ -4230,12 +4231,14 @@ func TestFormatChannelDescAndWorkerDMLogging(t *testing.T) {
 				return &bridge.UserInfo{Nick: "alice", User: dmUserID}
 			case selfDMConvID:
 				return &bridge.UserInfo{Nick: "other", User: testBridgeUser, Me: true}
+			case emptyUserInfoDMID:
+				return &bridge.UserInfo{}
 			default:
 				return nil
 			}
 		},
 		getDMOtherUserID: func(name, _ string) (string, bool) {
-			if name == unknownDMID {
+			if name == unknownDMID || name == emptyUserInfoDMID {
 				return unknownUserID, true
 			}
 
@@ -4250,6 +4253,7 @@ func TestFormatChannelDescAndWorkerDMLogging(t *testing.T) {
 	assert.Equal(t, "DM with alice (104123456789)", u.formatChannelDesc(ctx, br, &bridge.ChannelInfo{ID: dmConvID, Name: dmConvID, DM: true}))
 	assert.Equal(t, "DM with "+testBridgeUser+" ("+testBridgeUser+")", u.formatChannelDesc(ctx, br, &bridge.ChannelInfo{ID: selfDMConvID, Name: selfDMConvID, DM: true}))
 	assert.Equal(t, "DM with UNKNOWN ("+unknownUserID+")", u.formatChannelDesc(ctx, br, &bridge.ChannelInfo{ID: unknownDMID, Name: unknownDMID, DM: true}))
+	assert.Equal(t, "DM with UNKNOWN ("+unknownUserID+")", u.formatChannelDesc(ctx, br, &bridge.ChannelInfo{ID: emptyUserInfoDMID, Name: emptyUserInfoDMID, DM: true}))
 	assert.Equal(t, "DM ("+emptyDMID+")", u.formatChannelDesc(ctx, br, &bridge.ChannelInfo{ID: emptyDMID, Name: emptyDMID, DM: true}))
 	assert.Equal(t, "GM with alice, bob (gm-hash)", u.formatChannelDesc(ctx, br, &bridge.ChannelInfo{ID: "gm-id", Name: "gm-hash", DisplayName: "alice, bob", DM: true}))
 	assert.Equal(t, "haw-test", u.formatChannelDesc(ctx, br, &bridge.ChannelInfo{ID: "space-id", Name: "haw-test", DisplayName: "Haw Test", TeamID: testBridgeTeam}))

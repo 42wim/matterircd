@@ -2701,9 +2701,11 @@ func (u *User) formatDMChannelDesc(ctx context.Context, br bridge.Bridger, chann
 			nick = u.Nick
 		}
 
-		id := cmp.Or(mUser.User, channelName)
+		if nick != "" {
+			id := cmp.Or(mUser.User, channelName)
 
-		return fmt.Sprintf("DM with %s (%s)", nick, id)
+			return fmt.Sprintf("DM with %s (%s)", nick, id)
+		}
 	}
 
 	if otherUserID, ok := br.GetDMOtherUserID(channelName, u.User); ok {
