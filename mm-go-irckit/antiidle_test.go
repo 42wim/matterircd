@@ -722,6 +722,7 @@ type connectPresenceTestBridge struct {
 	mu         sync.Mutex
 	status     string
 	onStatus   func()
+	onSet      func()
 	setErr     error
 	setOnline  bool
 	setCalls   int
@@ -745,8 +746,13 @@ func (b *connectPresenceTestBridge) SetStatus(_ context.Context, status string) 
 	b.mu.Lock()
 	b.setCalls++
 	b.lastStatus = status
+	cb := b.onSet
 	err := b.setErr
 	b.mu.Unlock()
+
+	if cb != nil {
+		cb()
+	}
 
 	return err
 }
@@ -1042,6 +1048,40 @@ func TestConnectPresenceSetterOfflineToOnline(t *testing.T) {
 		u.usersLoadDone.Store(true)
 		u.flushPendingInitialStatus(br)
 		assert.Contains(t, rc.take(), ":[matrix] NOTICE * :*** Remote status: \x02\x0303online\x03\x02")
+	})
+
+	t.Run("status event received during in-flight SetStatus is not overwritten", func(t *testing.T) {
+		var u *User
+
+		br := &connectPresenceTestBridge{
+			replayTestBridge: &replayTestBridge{protocol: serviceMatrix},
+			status:           statusOffline,
+			setOnline:        true,
+		}
+		u, _ = newRecordingTestUserBridge(t, "", br.replayTestBridge)
+		u.br = br
+
+		defer u.stopSyncWorkers()
+
+		br.mu.Lock()
+		br.onSet = func() {
+			u.handleSelfStatusChangeEvent(&bridge.StatusChangeEvent{
+				UserID: br.GetMe().User,
+				Status: statusOffline,
+			})
+		}
+		br.mu.Unlock()
+
+		u.statusMu.Lock()
+		u.notifyOwnStatus(t.Context())
+		u.statusMu.Unlock()
+
+		assert.Eventually(t, func() bool {
+			return !u.statusRetryPending.Load()
+		}, time.Second, 5*time.Millisecond)
+
+		assert.Equal(t, selfStatusNonOnline, u.getSelfStatus())
+		assert.True(t, u.shouldSkipAntiIdle())
 	})
 
 	t.Run("keeps offline status when SetStatus returns error", func(t *testing.T) {

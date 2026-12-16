@@ -116,7 +116,7 @@ type UserBridge struct {
 	inprogress   atomic.Bool
 	eventChan    chan *bridge.Event
 	away         atomic.Bool
-	selfStatus   atomic.Int32
+	selfStatus   atomic.Uint64
 	statusMu     ctxMutex
 	lastActivity atomic.Int64
 	antiIdleWake chan struct{}
@@ -5576,6 +5576,8 @@ func (u *User) setOnlineLocked(ctx context.Context, br bridge.Bridger, status st
 		return status
 	}
 
+	token := u.selfStatusToken()
+
 	err := br.SetStatus(ctx, statusOnline)
 	if err != nil {
 		if ctx.Err() == nil {
@@ -5585,7 +5587,9 @@ func (u *User) setOnlineLocked(ctx context.Context, br bridge.Bridger, status st
 		return status
 	}
 
-	u.setSelfStatus(statusOnline)
+	// Preserve any StatusChangeEvent (e.g. offline/dnd) received while SetStatus
+	// was in flight so an optimistic write cannot re-enable anti-idle over it.
+	u.setSelfStatusIfUnchanged(token, statusOnline)
 
 	return onlineStatusFromStatus(status)
 }

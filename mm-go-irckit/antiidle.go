@@ -17,12 +17,17 @@ const (
 
 var antiIdleWakeCooldown = minAntiIdleInterval
 
-type selfStatusKind int32
+type selfStatusKind uint8
 
 const (
 	selfStatusUnknown selfStatusKind = iota
 	selfStatusOnline
 	selfStatusNonOnline
+)
+
+const (
+	selfStatusKindBits = 2
+	selfStatusKindMask = (1 << selfStatusKindBits) - 1
 )
 
 // baseStatus extracts the lowercase status token before any custom message or
@@ -48,11 +53,30 @@ func classifySelfStatus(raw string) selfStatusKind {
 }
 
 func (u *User) setSelfStatus(status string) {
-	u.selfStatus.Store(int32(classifySelfStatus(status)))
+	kind := uint64(classifySelfStatus(status))
+
+	for {
+		cur := u.selfStatus.Load()
+		next := ((cur>>selfStatusKindBits)+1)<<selfStatusKindBits | kind
+
+		if u.selfStatus.CompareAndSwap(cur, next) {
+			return
+		}
+	}
+}
+
+func (u *User) selfStatusToken() uint64 {
+	return u.selfStatus.Load()
+}
+
+func (u *User) setSelfStatusIfUnchanged(token uint64, status string) bool {
+	next := ((token>>selfStatusKindBits)+1)<<selfStatusKindBits | uint64(classifySelfStatus(status))
+
+	return u.selfStatus.CompareAndSwap(token, next)
 }
 
 func (u *User) getSelfStatus() selfStatusKind {
-	return selfStatusKind(u.selfStatus.Load())
+	return selfStatusKind(u.selfStatus.Load() & selfStatusKindMask)
 }
 
 func (u *User) touchActivity() {
