@@ -2289,35 +2289,12 @@ func (u *User) addUsersToChannels() {
 				threshold = time.Now().Add(-dmThresh)
 			}
 
-			formatChannelDesc := func() string {
-				if mUser := syncBr.GetDMUser(syncCtx, brchannel.Name); mUser != nil {
-					nick := u.sanitizeNick(mUser.Nick)
-					if mUser.Me {
-						nick = u.Nick
-					}
-
-					return fmt.Sprintf("DM with %s (%s)", nick, mUser.User)
-				}
-
-				if syncBr.IsDMChannelName(brchannel.Name) {
-					if otherUserID, ok := syncBr.GetDMOtherUserID(brchannel.Name, u.User); ok {
-						return fmt.Sprintf("DM with UNKNOWN (%s)", otherUserID)
-					}
-				}
-
-				if brchannel.DisplayName != "" {
-					return fmt.Sprintf("GM with %s (%s)", brchannel.DisplayName, brchannel.Name)
-				}
-
-				return brchannel.Name
-			}
-
 			// If the channel has been dormant since before our threshold, safely skip it
 			if lastPost.Before(threshold) {
 				if logger.Logger.IsLevelEnabled(logrus.TraceLevel) {
-					logger.Tracef("Skipping dormant %s (LastPost: %v, Threshold: %v)", formatChannelDesc(), lastPost, threshold)
-				} else {
-					logger.Debugf("Skipping dormant %s (LastPost: %v)", formatChannelDesc(), lastPost)
+					logger.Tracef("Skipping dormant %s (LastPost: %v, Threshold: %v)", u.formatChannelDesc(syncCtx, syncBr, brchannel), lastPost, threshold)
+				} else if logger.Logger.IsLevelEnabled(logrus.DebugLevel) {
+					logger.Debugf("Skipping dormant %s (LastPost: %v)", u.formatChannelDesc(syncCtx, syncBr, brchannel), lastPost)
 				}
 
 				stats.skippedDormant.Add(1)
@@ -2326,9 +2303,9 @@ func (u *User) addUsersToChannels() {
 			}
 
 			if logger.Logger.IsLevelEnabled(logrus.TraceLevel) {
-				logger.Tracef("SmartJoin: Joining %s due to recent offline activity (LastPost: %v, Threshold: %v)", formatChannelDesc(), lastPost, threshold)
-			} else {
-				logger.Debugf("SmartJoin: Joining %s due to recent offline activity (LastPost: %v)", formatChannelDesc(), lastPost)
+				logger.Tracef("SmartJoin: Joining %s due to recent offline activity (LastPost: %v, Threshold: %v)", u.formatChannelDesc(syncCtx, syncBr, brchannel), lastPost, threshold)
+			} else if logger.Logger.IsLevelEnabled(logrus.DebugLevel) {
+				logger.Debugf("SmartJoin: Joining %s due to recent offline activity (LastPost: %v)", u.formatChannelDesc(syncCtx, syncBr, brchannel), lastPost)
 			}
 		}
 
@@ -2701,6 +2678,43 @@ func (u *User) isAnyDMChannel(br bridge.Bridger, brchannel *bridge.ChannelInfo) 
 	return brchannel.DM || (br != nil && br.Protocol() == serviceMattermost && brchannel.TeamID == "")
 }
 
+func (u *User) formatChannelDesc(ctx context.Context, br bridge.Bridger, brchannel *bridge.ChannelInfo) string {
+	if brchannel == nil {
+		return ""
+	}
+
+	if br != nil && br.IsDMChannelName(brchannel.Name) {
+		return u.formatDMChannelDesc(ctx, br, brchannel.Name)
+	}
+
+	if u.isAnyDMChannel(br, brchannel) && brchannel.DisplayName != "" {
+		return fmt.Sprintf("GM with %s (%s)", brchannel.DisplayName, brchannel.Name)
+	}
+
+	return brchannel.Name
+}
+
+func (u *User) formatDMChannelDesc(ctx context.Context, br bridge.Bridger, channelName string) string {
+	if mUser := br.GetDMUser(ctx, channelName); mUser != nil {
+		nick := u.sanitizeNick(mUser.Nick)
+		if mUser.Me {
+			nick = u.Nick
+		}
+
+		if nick != "" {
+			id := cmp.Or(mUser.User, channelName)
+
+			return fmt.Sprintf("DM with %s (%s)", nick, id)
+		}
+	}
+
+	if otherUserID, ok := br.GetDMOtherUserID(channelName, u.User); ok {
+		return fmt.Sprintf("DM with UNKNOWN (%s)", otherUserID)
+	}
+
+	return fmt.Sprintf("DM (%s)", channelName)
+}
+
 type replayResult struct {
 	messages          int
 	directMentions    int
@@ -2998,7 +3012,9 @@ func (u *User) addUserToChannelWorkerWithMode(ctx context.Context, br bridge.Bri
 				return
 			}
 
-			logger.Debugf("addUserToChannelWorker %s (using %s)", brchannel.Name, strategy)
+			if logger.Logger.IsLevelEnabled(logrus.DebugLevel) {
+				logger.Debugf("addUserToChannelWorker %s (using %s)", u.formatChannelDesc(ctx, br, brchannel), strategy)
+			}
 
 			// Interruptible throttle wait
 			select {
@@ -3106,10 +3122,18 @@ func (u *User) addUserToChannelWorkerWithMode(ctx context.Context, br bridge.Bri
 				}
 			}
 
+			logChannelName := func() string {
+				if isDM || isGM {
+					return u.formatChannelDesc(ctx, br, brchannel)
+				}
+
+				return channelName
+			}
+
 			// Replay Window Cap (Applies to ALL channels)
 			if replayCutoff > 0 && since > 0 && since < replayCutoff {
 				logger.Infof("Capping replay history for %s to %s (original since: %s)",
-					channelName,
+					logChannelName(),
 					replayDuration,
 					time.UnixMilli(since).Format("2006-01-02"),
 				)
@@ -3180,7 +3204,10 @@ func (u *User) addUserToChannelWorkerWithMode(ctx context.Context, br bridge.Bri
 			recoverySince := int64(0)
 
 			if u.isReplayExcludedFor(br, brchannel, channelName) {
-				logger.Debugf("Skipping history replay for excluded channel %s (%s)", channelName, brchannel.ID)
+				if logger.Logger.IsLevelEnabled(logrus.DebugLevel) {
+					logger.Debugf("Skipping history replay for excluded channel %s (%s)", logChannelName(), brchannel.ID)
+				}
+
 				stats.addSkippedReplay()
 
 				err := u.flushOutboundContext(ctx)
@@ -3192,7 +3219,7 @@ func (u *User) addUserToChannelWorkerWithMode(ctx context.Context, br bridge.Bri
 			} else {
 				res, ok := u.replaySyncHistoryWithGen(ctx, br, brchannel, since, sinceStr, isReconnect, replayGen)
 				if !ok {
-					logger.Warnf("Replay of %s failed, keeping its saved position for the next startup", channelName)
+					logger.Warnf("Replay of %s failed, keeping its saved position for the next startup", logChannelName())
 					u.finishPendingReplay(replayGen, brchannel.ID, true, since, nil)
 
 					continue
@@ -3287,9 +3314,12 @@ func (u *User) replayHistoryEvents(ctx context.Context, br bridge.Bridger, brcha
 		return replayResult{}, true
 	}
 
-	channame := brchannel.Name
-	if !brchannel.DM {
-		channame = "#" + brchannel.Name
+	formatReplayChannel := func() string {
+		if u.isAnyDMChannel(br, brchannel) {
+			return u.formatChannelDesc(ctx, br, brchannel)
+		}
+
+		return "#" + brchannel.Name
 	}
 
 	// Post everything to the channel we haven't seen yet
@@ -3314,7 +3344,7 @@ func (u *User) replayHistoryEvents(ctx context.Context, br bridge.Bridger, brcha
 	if len(events) == 0 {
 		// If the channel is not from the primary team id, we can't get posts
 		if events == nil && brchannel.TeamID == br.GetMe().TeamID {
-			logger.Errorf("something wrong with GetReplayEvents for %s for channel %s (%s)", u.Nick, channame, brchannel.ID)
+			logger.Errorf("something wrong with GetReplayEvents for %s for channel %s (%s)", u.Nick, formatReplayChannel(), brchannel.ID)
 		}
 
 		// nil signals a failed history fetch (as opposed to an empty slice for no new messages).
@@ -3445,7 +3475,7 @@ func (u *User) replayHistoryEvents(ctx context.Context, br bridge.Bridger, brcha
 				return res, false
 			}
 
-			logger.Infof("Replaying msgs for %s (%s) since %s (%s)", channame, brchannel.ID, dateStr, logSince)
+			logger.Infof("Replaying msgs for %s (%s) since %s (%s)", formatReplayChannel(), brchannel.ID, dateStr, logSince)
 
 			showReplayHdr = false
 		}
