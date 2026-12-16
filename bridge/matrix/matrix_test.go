@@ -262,7 +262,7 @@ func TestMatrixEventIDNormalizationAndLastSent(t *testing.T) {
 	assert.Equal(t, []string{"[@@" + v4ID + "] #general: hello"}, m.GetLastSentMsgs())
 }
 
-func TestMatrixSetStatusPreservesCustomStatusAndOnlineOnConnect(t *testing.T) {
+func TestMatrixSetStatusOmitsStatusMsgAndOnlineOnConnect(t *testing.T) {
 	var (
 		mu       sync.Mutex
 		putBody  []byte
@@ -350,16 +350,13 @@ func TestMatrixSetStatusPreservesCustomStatusAndOnlineOnConnect(t *testing.T) {
 
 	assert.Equal(t, 1, gotCount)
 
-	var req struct {
-		Presence  string `json:"presence"`
-		StatusMsg string `json:"status_msg"`
-	}
+	var req map[string]any
 
 	err = json.Unmarshal(gotBody, &req)
 	if err != nil {
 		t.Fatalf("unmarshal presence PUT body: %v", err)
 	}
 
-	assert.Equal(t, "online", req.Presence)
-	assert.Equal(t, "In a meeting", req.StatusMsg)
+	assert.Equal(t, "online", req["presence"])
+	assert.NotContains(t, req, "status_msg")
 }

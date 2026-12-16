@@ -1327,7 +1327,7 @@ func (m *Matrix) Kick(ctx context.Context, channelID, username string) error {
 }
 
 func (m *Matrix) SetStatus(ctx context.Context, status string) error {
-	return m.mc.SetStatus(ctx, status, m.mc.GetUserCustomStatus(m.mc.UserID()))
+	return m.mc.SetStatus(ctx, status, "")
 }
 
 // SetOnlineOnConnect implements bridge.ConnectPresenceSetter.
