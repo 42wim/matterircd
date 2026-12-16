@@ -866,6 +866,24 @@ func TestConnectPresenceSetterOfflineToOnline(t *testing.T) {
 		assert.Contains(t, rc.take(), ":[matrix] NOTICE * :*** Remote status: \x02\x0314offline\x03\x02")
 	})
 
+	t.Run("skips online update without blocking when statusMu is held", func(t *testing.T) {
+		br := &connectPresenceTestBridge{
+			replayTestBridge: &replayTestBridge{protocol: serviceMatrix},
+			status:           statusOffline,
+			setOnline:        true,
+		}
+		u, rc := newRecordingTestUserBridge(t, "", br.replayTestBridge)
+		u.br = br
+
+		u.statusMu.Lock()
+		defer u.statusMu.Unlock()
+
+		u.notifyOwnStatus(t.Context())
+
+		assert.Equal(t, 0, br.setCalls)
+		assert.Contains(t, rc.take(), ":[matrix] NOTICE * :*** Remote status: \x02\x0314offline\x03\x02")
+	})
+
 	t.Run("keeps offline status when SetStatus returns error", func(t *testing.T) {
 		br := &connectPresenceTestBridge{
 			replayTestBridge: &replayTestBridge{protocol: serviceMatrix},

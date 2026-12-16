@@ -5515,7 +5515,11 @@ func (u *User) fetchOwnStatus(ctx context.Context) (string, string) {
 }
 
 func (u *User) ensureOnlineOnConnect(ctx context.Context, br bridge.Bridger, status string) string {
-	u.statusMu.Lock()
+	// ReconnectEvent runs on the bridge event loop; avoid blocking incoming
+	// events if /AWAY or anti-idle already holds statusMu across a slow call.
+	if !u.statusMu.TryLock() {
+		return status
+	}
 	defer u.statusMu.Unlock()
 
 	if u.away.Load() || u.quitting.Load() || ctx.Err() != nil {
