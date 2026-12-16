@@ -50,12 +50,15 @@ func (nopNetConn) SetWriteDeadline(time.Time) error { return nil }
 type replayTestBridge struct {
 	bridge.Bridger
 
-	protocol        string
-	cfg             *config.Config
-	me              *bridge.UserInfo
-	channels        []*bridge.ChannelInfo
-	getChannelUsers func(ctx context.Context, channelID string) ([]*bridge.UserInfo, error)
-	getReplayEvents func(ctx context.Context, channelID string, since int64) []*bridge.Event
+	protocol         string
+	cfg              *config.Config
+	me               *bridge.UserInfo
+	channels         []*bridge.ChannelInfo
+	getChannelUsers  func(ctx context.Context, channelID string) ([]*bridge.UserInfo, error)
+	getReplayEvents  func(ctx context.Context, channelID string, since int64) []*bridge.Event
+	isDMChannelName  func(channelName string) bool
+	getDMUser        func(ctx context.Context, channelName string) *bridge.UserInfo
+	getDMOtherUserID func(channelName, myUserID string) (string, bool)
 
 	mu          sync.Mutex
 	viewedCalls []string
@@ -143,8 +146,28 @@ func (b *replayTestBridge) IsChannelMember(_ string) bool {
 	return true
 }
 
-func (b *replayTestBridge) IsDMChannelName(_ string) bool {
+func (b *replayTestBridge) IsDMChannelName(channelName string) bool {
+	if b.isDMChannelName != nil {
+		return b.isDMChannelName(channelName)
+	}
+
 	return false
+}
+
+func (b *replayTestBridge) GetDMUser(ctx context.Context, channelName string) *bridge.UserInfo {
+	if b.getDMUser != nil {
+		return b.getDMUser(ctx, channelName)
+	}
+
+	return nil
+}
+
+func (b *replayTestBridge) GetDMOtherUserID(channelName, myUserID string) (string, bool) {
+	if b.getDMOtherUserID != nil {
+		return b.getDMOtherUserID(channelName, myUserID)
+	}
+
+	return "", false
 }
 
 func (b *replayTestBridge) Topic(_ context.Context, _ string) string {
@@ -4180,4 +4203,89 @@ func TestReplayGateBlockedWriterHeldRemoveAndDeferredFailedGateDelete(t *testing
 	ts, found := readSavedLastViewed(t, db2, u2, chQueuedBefore)
 	assert.True(t, found)
 	assert.Equal(t, seededTS, ts)
+}
+
+func TestFormatChannelDescAndWorkerDMLogging(t *testing.T) {
+	const (
+		dmConvID      = "0Z3xbgAAAAE"
+		selfDMConvID  = "0SelfDMAAAAE"
+		unknownDMID   = "0UnknownAAAE"
+		emptyDMID     = "0EmptyDMAAAE"
+		dmUserID      = "104123456789"
+		unknownUserID = "104999999999"
+	)
+
+	var dmUserCalls int
+
+	br := &replayTestBridge{
+		protocol: serviceGoogleChat,
+		isDMChannelName: func(name string) bool {
+			return name == dmConvID || name == selfDMConvID || name == unknownDMID || name == emptyDMID
+		},
+		getDMUser: func(_ context.Context, name string) *bridge.UserInfo {
+			dmUserCalls++
+
+			switch name {
+			case dmConvID:
+				return &bridge.UserInfo{Nick: "alice", User: dmUserID}
+			case selfDMConvID:
+				return &bridge.UserInfo{Nick: "other", User: testBridgeUser, Me: true}
+			default:
+				return nil
+			}
+		},
+		getDMOtherUserID: func(name, _ string) (string, bool) {
+			if name == unknownDMID {
+				return unknownUserID, true
+			}
+
+			return "", false
+		},
+	}
+
+	u, _ := newTestUserBridge(t, "", br)
+
+	ctx := context.Background()
+
+	assert.Equal(t, "DM with alice (104123456789)", u.formatChannelDesc(ctx, br, &bridge.ChannelInfo{ID: dmConvID, Name: dmConvID, DM: true}))
+	assert.Equal(t, "DM with "+testBridgeUser+" ("+testBridgeUser+")", u.formatChannelDesc(ctx, br, &bridge.ChannelInfo{ID: selfDMConvID, Name: selfDMConvID, DM: true}))
+	assert.Equal(t, "DM with UNKNOWN ("+unknownUserID+")", u.formatChannelDesc(ctx, br, &bridge.ChannelInfo{ID: unknownDMID, Name: unknownDMID, DM: true}))
+	assert.Equal(t, "DM ("+emptyDMID+")", u.formatChannelDesc(ctx, br, &bridge.ChannelInfo{ID: emptyDMID, Name: emptyDMID, DM: true}))
+	assert.Equal(t, "GM with alice, bob (gm-hash)", u.formatChannelDesc(ctx, br, &bridge.ChannelInfo{ID: "gm-id", Name: "gm-hash", DisplayName: "alice, bob", DM: true}))
+	assert.Equal(t, "haw-test", u.formatChannelDesc(ctx, br, &bridge.ChannelInfo{ID: "space-id", Name: "haw-test", DisplayName: "Haw Test", TeamID: testBridgeTeam}))
+
+	// Verify addUserToChannelWorker logs the resolved DM description at Debug level.
+	var buf bytes.Buffer
+
+	debugLog := logrus.New()
+	debugLog.SetLevel(logrus.DebugLevel)
+	debugLog.SetOutput(&buf)
+
+	chQueue := make(chan *bridge.ChannelInfo, 1)
+	chQueue <- &bridge.ChannelInfo{ID: dmConvID, Name: dmConvID, DM: true}
+
+	close(chQueue)
+
+	throttle := time.NewTicker(time.Millisecond)
+	defer throttle.Stop()
+
+	u.addUserToChannelWorker(chQueue, throttle, logrus.NewEntry(debugLog))
+
+	assert.Contains(t, buf.String(), "addUserToChannelWorker DM with alice (104123456789)")
+	assert.NotContains(t, buf.String(), "addUserToChannelWorker "+dmConvID)
+
+	// Verify GetDMUser is not called by the debug log statement when Debug level is disabled.
+	dmUserCalls = 0
+
+	infoLog := logrus.New()
+	infoLog.SetLevel(logrus.InfoLevel)
+	infoLog.SetOutput(io.Discard)
+
+	chQueue2 := make(chan *bridge.ChannelInfo, 1)
+	chQueue2 <- &bridge.ChannelInfo{ID: dmConvID, Name: dmConvID, DM: true}
+
+	close(chQueue2)
+
+	u.addUserToChannelWorker(chQueue2, throttle, logrus.NewEntry(infoLog))
+	assert.Zero(t, dmUserCalls)
 }
