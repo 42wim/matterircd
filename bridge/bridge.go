@@ -388,3 +388,12 @@ type SharedConfigurer interface {
 type ActivityRefresher interface {
 	RefreshActivity(ctx context.Context) error
 }
+
+// ConnectPresenceSetter is optionally implemented by bridges whose transport
+// does not automatically mark the user online on connect/reconnect (e.g.
+// Matrix, which polls /sync with set_presence=offline). When implemented,
+// mm-go-irckit calls SetStatus(ctx, "online") on connect and reconnect if the
+// IRC user is not locally away and the remote status is "offline".
+type ConnectPresenceSetter interface {
+	SetOnlineOnConnect() bool
+}

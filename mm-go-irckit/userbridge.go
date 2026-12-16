@@ -5498,7 +5498,50 @@ func (u *User) fetchOwnStatus(ctx context.Context) (string, string) {
 		return "", ""
 	}
 
+	if setter, ok := br.(bridge.ConnectPresenceSetter); ok && setter.SetOnlineOnConnect() && baseStatus(status) == statusOffline {
+		status = u.ensureOnlineOnConnect(callCtx, br, status)
+	}
+
 	return status, br.Protocol()
+}
+
+func (u *User) ensureOnlineOnConnect(ctx context.Context, br bridge.Bridger, status string) string {
+	u.statusMu.Lock()
+	defer u.statusMu.Unlock()
+
+	if u.away.Load() || u.quitting.Load() || ctx.Err() != nil {
+		return status
+	}
+
+	err := br.SetStatus(ctx, statusOnline)
+	if err != nil {
+		if ctx.Err() == nil {
+			logger.Debugf("failed to set online status on connect: %v", err)
+		}
+
+		return status
+	}
+
+	u.setSelfStatus(statusOnline)
+
+	return onlineStatusFromOffline(status)
+}
+
+func onlineStatusFromOffline(status string) string {
+	trimmed := strings.TrimSpace(status)
+	if strings.HasPrefix(strings.ToLower(trimmed), statusOffline+" (") {
+		if idx := strings.Index(trimmed, "): "); idx >= 0 {
+			return statusOnline + trimmed[idx+1:]
+		}
+
+		return statusOnline
+	}
+
+	if idx := strings.Index(trimmed, ": "); idx >= 0 {
+		return statusOnline + trimmed[idx:]
+	}
+
+	return statusOnline
 }
 
 func (u *User) notifyOwnStatus(ctx context.Context) {
