@@ -1327,7 +1327,10 @@ func (m *Matrix) Kick(ctx context.Context, channelID, username string) error {
 }
 
 func (m *Matrix) SetStatus(ctx context.Context, status string) error {
-	return m.mc.SetStatus(ctx, status, "")
+	// PUT /presence/{userId}/status replaces the presence state wholesale on
+	// Synapse, so omitting status_msg clears it; forward the cached message to
+	// preserve any custom status.
+	return m.mc.SetStatus(ctx, status, m.mc.GetUserCustomStatus(m.mc.UserID()))
 }
 
 // SetOnlineOnConnect implements bridge.ConnectPresenceSetter.

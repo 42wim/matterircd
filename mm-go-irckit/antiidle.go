@@ -70,6 +70,21 @@ func (u *User) wakeAntiIdle() {
 	}
 }
 
+// recoversRemoteAway reports whether remote "away" with SyncAwayStatus=false
+// should be treated as an automatic idle state rather than a manual away:
+// ActivityRefresher bridges preserve manual away server-side, and
+// ConnectPresenceSetter bridges (e.g. Matrix) use "unavailable" as an
+// automatic idle presence without a manual away flag.
+func recoversRemoteAway(br bridge.Bridger) bool {
+	if _, ok := br.(bridge.ActivityRefresher); ok {
+		return true
+	}
+
+	setter, ok := br.(bridge.ConnectPresenceSetter)
+
+	return ok && setter.SetOnlineOnConnect()
+}
+
 func (u *User) syncInitialSelfStatus(br bridge.Bridger) {
 	u.away.Store(false)
 	u.setSelfStatus("")
@@ -85,10 +100,9 @@ func (u *User) syncInitialSelfStatus(br bridge.Bridger) {
 
 	// Do not lock out anti-idle on initial "offline" at login time (presence may
 	// not have propagated yet), or on remote "away" when SyncAwayStatus is off
-	// and the bridge implements ActivityRefresher (non-manual heartbeat that
-	// preserves manual away while recovering from automatic away).
-	_, refreshes := br.(bridge.ActivityRefresher)
-	if base != "" && base != statusOffline && (syncAway || !refreshes || base != statusAway) {
+	// and the bridge recovers from automatic idle away.
+	recovers := recoversRemoteAway(br)
+	if base != "" && base != statusOffline && (syncAway || !recovers || base != statusAway) {
 		u.setSelfStatus(base)
 	}
 

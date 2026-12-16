@@ -262,7 +262,7 @@ func TestMatrixEventIDNormalizationAndLastSent(t *testing.T) {
 	assert.Equal(t, []string{"[@@" + v4ID + "] #general: hello"}, m.GetLastSentMsgs())
 }
 
-func TestMatrixSetStatusOmitsStatusMsgAndOnlineOnConnect(t *testing.T) {
+func TestMatrixSetStatusPreservesCustomStatusAndOnlineOnConnect(t *testing.T) {
 	var (
 		mu       sync.Mutex
 		putBody  []byte
@@ -358,5 +358,5 @@ func TestMatrixSetStatusOmitsStatusMsgAndOnlineOnConnect(t *testing.T) {
 	}
 
 	assert.Equal(t, "online", req["presence"])
-	assert.NotContains(t, req, "status_msg")
+	assert.Equal(t, "In a meeting", req["status_msg"])
 }

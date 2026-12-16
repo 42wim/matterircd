@@ -1802,21 +1802,21 @@ func (u *User) handleSelfStatusChangeEvent(event *bridge.StatusChangeEvent) {
 	status := baseStatus(event.Status)
 	syncAway := u.cfg.Current().SyncAwayStatus
 
-	// When SyncAwayStatus is disabled on an ActivityRefresher bridge, do not
-	// record remote "away" as non-online so automatic server idle timeouts do
-	// not lock out anti-idle (RefreshActivity preserves manual away on the
-	// server). Resetting to unknown clears any prior dnd/offline suppression.
-	// Non-ActivityRefresher bridges still record "away" so SetStatus("online")
-	// does not override a manually set away status.
-	_, refreshes := u.br.(bridge.ActivityRefresher)
-	if syncAway || !refreshes || status != statusAway {
+	// When SyncAwayStatus is disabled on a bridge that recovers from automatic
+	// idle away (ActivityRefresher or ConnectPresenceSetter), do not record
+	// remote "away" as non-online so automatic server/client idle timeouts do
+	// not lock out anti-idle. Resetting to unknown clears any prior
+	// dnd/offline suppression. Other bridges still record "away" so
+	// SetStatus("online") does not override a manually set away status.
+	recovers := recoversRemoteAway(u.br)
+	if syncAway || !recovers || status != statusAway {
 		u.setSelfStatus(status)
 	} else {
 		u.setSelfStatus("")
 	}
 
 	if !syncAway {
-		u.handleSelfStatusNoSync(event.UserID, status, refreshes)
+		u.handleSelfStatusNoSync(event.UserID, status, recovers)
 
 		return
 	}
@@ -5498,8 +5498,13 @@ func (u *User) fetchOwnStatus(ctx context.Context) (string, string) {
 		return "", ""
 	}
 
-	if setter, ok := br.(bridge.ConnectPresenceSetter); ok && setter.SetOnlineOnConnect() && baseStatus(status) == statusOffline {
-		status = u.ensureOnlineOnConnect(callCtx, br, status)
+	if setter, ok := br.(bridge.ConnectPresenceSetter); ok && setter.SetOnlineOnConnect() {
+		base := baseStatus(status)
+		syncAway := u.cfg != nil && u.cfg.Current().SyncAwayStatus
+
+		if base == statusOffline || (base == statusAway && !syncAway) {
+			status = u.ensureOnlineOnConnect(callCtx, br, status)
+		}
 	}
 
 	return status, br.Protocol()
@@ -5524,12 +5529,14 @@ func (u *User) ensureOnlineOnConnect(ctx context.Context, br bridge.Bridger, sta
 
 	u.setSelfStatus(statusOnline)
 
-	return onlineStatusFromOffline(status)
+	return onlineStatusFromStatus(status)
 }
 
-func onlineStatusFromOffline(status string) string {
+func onlineStatusFromStatus(status string) string {
 	trimmed := strings.TrimSpace(status)
-	if strings.HasPrefix(strings.ToLower(trimmed), statusOffline+" (") {
+	base := baseStatus(trimmed)
+
+	if strings.HasPrefix(strings.ToLower(trimmed), base+" (") {
 		if idx := strings.Index(trimmed, "): "); idx >= 0 {
 			return statusOnline + trimmed[idx+1:]
 		}

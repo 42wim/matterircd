@@ -775,19 +775,79 @@ func TestConnectPresenceSetterOfflineToOnline(t *testing.T) {
 		assert.Contains(t, rc.take(), ":[matrix] NOTICE * :*** Remote status: \x02\x0303online\x03\x02: Working")
 	})
 
-	t.Run("preserves remote away status without overriding", func(t *testing.T) {
+	t.Run("preserves remote away status when SyncAwayStatus is true", func(t *testing.T) {
 		br := &connectPresenceTestBridge{
 			replayTestBridge: &replayTestBridge{protocol: serviceMatrix},
 			status:           statusAway,
 			setOnline:        true,
 		}
-		u, rc := newRecordingTestUserBridge(t, "", br.replayTestBridge)
+		u, rc := newRecordingTestUserBridge(t, "SyncAwayStatus = true\n", br.replayTestBridge)
 		u.br = br
 
 		u.notifyOwnStatus(t.Context())
 
 		assert.Equal(t, 0, br.setCalls)
 		assert.Contains(t, rc.take(), ":[matrix] NOTICE * :*** Remote status: \x02\x0353away\x03\x02")
+	})
+
+	t.Run("sets online on remote away when SyncAwayStatus is false", func(t *testing.T) {
+		br := &connectPresenceTestBridge{
+			replayTestBridge: &replayTestBridge{protocol: serviceMatrix},
+			status:           "away (Last online 1 hr. ago): Working",
+			setOnline:        true,
+		}
+		u, rc := newRecordingTestUserBridge(t, "SyncAwayStatus = false\n", br.replayTestBridge)
+		u.br = br
+
+		u.notifyOwnStatus(t.Context())
+
+		assert.Equal(t, 1, br.setCalls)
+		assert.Equal(t, statusOnline, br.lastStatus)
+		assert.Equal(t, selfStatusOnline, u.getSelfStatus())
+		assert.Contains(t, rc.take(), ":[matrix] NOTICE * :*** Remote status: \x02\x0303online\x03\x02: Working")
+	})
+
+	t.Run("skips online update on remote away when locally IRC away", func(t *testing.T) {
+		br := &connectPresenceTestBridge{
+			replayTestBridge: &replayTestBridge{protocol: serviceMatrix},
+			status:           statusAway,
+			setOnline:        true,
+		}
+		u, rc := newRecordingTestUserBridge(t, "SyncAwayStatus = false\n", br.replayTestBridge)
+		u.br = br
+		u.away.Store(true)
+
+		u.notifyOwnStatus(t.Context())
+
+		assert.Equal(t, 0, br.setCalls)
+		assert.Contains(t, rc.take(), ":[matrix] NOTICE * :*** Remote status: \x02\x0353away\x03\x02")
+	})
+
+	t.Run("remote away with SyncAwayStatus=false does not lock out anti-idle and wakes it", func(t *testing.T) {
+		br := &connectPresenceTestBridge{
+			replayTestBridge: &replayTestBridge{protocol: serviceMatrix},
+			status:           statusAway,
+			setOnline:        true,
+		}
+		u, _ := newRecordingTestUserBridge(t, "SyncAwayStatus = false\n[matrix]\nAntiIdle = true\nAntiIdleInterval = 180\n", br.replayTestBridge)
+		u.br = br
+
+		u.syncInitialSelfStatus(br)
+		assert.False(t, u.away.Load())
+		assert.False(t, u.shouldSkipAntiIdle())
+
+		u.handleSelfStatusChangeEvent(&bridge.StatusChangeEvent{
+			UserID: br.GetMe().User,
+			Status: statusAway,
+		})
+		assert.False(t, u.away.Load())
+		assert.False(t, u.shouldSkipAntiIdle())
+
+		select {
+		case <-u.antiIdleWake:
+		default:
+			t.Fatal("expected anti-idle wake on remote away with SyncAwayStatus=false")
+		}
 	})
 
 	t.Run("skips online update when locally IRC away on reconnect", func(t *testing.T) {
@@ -838,9 +898,13 @@ func TestConnectPresenceSetterOfflineToOnline(t *testing.T) {
 	})
 }
 
-func TestOnlineStatusFromOffline(t *testing.T) {
-	assert.Equal(t, "online", onlineStatusFromOffline("offline"))
-	assert.Equal(t, "online", onlineStatusFromOffline("offline (Last online 3 hr. ago)"))
-	assert.Equal(t, "online: Working", onlineStatusFromOffline("offline: Working"))
-	assert.Equal(t, "online: Working", onlineStatusFromOffline("offline (Last online 3 hr. ago, local time: 06:10): Working"))
+func TestOnlineStatusFromStatus(t *testing.T) {
+	assert.Equal(t, "online", onlineStatusFromStatus("offline"))
+	assert.Equal(t, "online", onlineStatusFromStatus("offline (Last online 3 hr. ago)"))
+	assert.Equal(t, "online: Working", onlineStatusFromStatus("offline: Working"))
+	assert.Equal(t, "online: Working", onlineStatusFromStatus("offline (Last online 3 hr. ago, local time: 06:10): Working"))
+	assert.Equal(t, "online", onlineStatusFromStatus("away"))
+	assert.Equal(t, "online", onlineStatusFromStatus("away (Last online 1 hr. ago)"))
+	assert.Equal(t, "online: Working", onlineStatusFromStatus("away: Working"))
+	assert.Equal(t, "online: Working", onlineStatusFromStatus("away (Last online 1 hr. ago, local time: 06:10): Working"))
 }

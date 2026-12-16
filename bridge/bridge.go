@@ -391,9 +391,12 @@ type ActivityRefresher interface {
 
 // ConnectPresenceSetter is optionally implemented by bridges whose transport
 // does not automatically mark the user online on connect/reconnect (e.g.
-// Matrix, which polls /sync with set_presence=offline). When implemented,
-// mm-go-irckit calls SetStatus(ctx, "online") on connect and reconnect if the
-// IRC user is not locally away and the remote status is "offline".
+// Matrix, which polls /sync with set_presence=offline and uses "unavailable"
+// as an automatic idle state). When implemented, mm-go-irckit calls
+// SetStatus(ctx, "online") on connect and reconnect if the IRC user is not
+// locally away and the remote status is "offline" (or "away" when
+// SyncAwayStatus is disabled), and lets anti-idle recover from remote "away"
+// when SyncAwayStatus is disabled.
 type ConnectPresenceSetter interface {
 	SetOnlineOnConnect() bool
 }
