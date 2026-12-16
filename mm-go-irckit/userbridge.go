@@ -80,6 +80,8 @@ type UserBridge struct {
 	quitting     atomic.Bool
 	connState    atomic.Int32
 
+	statusRetryPending atomic.Bool
+
 	eventLoopMutex   sync.Mutex
 	eventLoopStarted bool
 	eventLoopStop    context.CancelFunc
@@ -5475,19 +5477,35 @@ type pendingStatusNotice struct {
 	proto  string
 }
 
-func (u *User) fetchOwnStatus(ctx context.Context) (string, string) {
+func (u *User) shouldSetOnlineOnConnect(br bridge.Bridger, status string) bool {
+	setter, ok := br.(bridge.ConnectPresenceSetter)
+	if !ok || !setter.SetOnlineOnConnect() {
+		return false
+	}
+
+	base := baseStatus(status)
+	syncAway := u.cfg != nil && u.cfg.Current().SyncAwayStatus
+
+	// Transition offline to online on connect/reconnect. When SyncAwayStatus
+	// is disabled, also recover from remote "away" (e.g. Matrix "unavailable",
+	// which has no manual flag and is typically an automatic idle state) even
+	// if AntiIdle is off; local IRC /AWAY is still checked under statusMu.
+	return base == statusOffline || (base == statusAway && !syncAway)
+}
+
+func (u *User) fetchOwnStatus(ctx context.Context) (string, string, bool) {
 	br := u.currentBridge()
 	if br == nil {
-		return "", ""
+		return "", "", false
 	}
 
 	me := br.GetMe()
 	if me == nil || me.User == "" {
-		return "", ""
+		return "", "", false
 	}
 
 	if ctx == nil {
-		return "", ""
+		return "", "", false
 	}
 
 	callCtx, cancel := context.WithTimeout(ctx, antiIdleCallTimeout)
@@ -5495,35 +5513,31 @@ func (u *User) fetchOwnStatus(ctx context.Context) (string, string) {
 
 	status, err := br.StatusUser(callCtx, me.User)
 	if err != nil || status == "" {
-		return "", ""
+		return "", "", false
 	}
 
-	if setter, ok := br.(bridge.ConnectPresenceSetter); ok && setter.SetOnlineOnConnect() {
-		base := baseStatus(status)
-		syncAway := u.cfg != nil && u.cfg.Current().SyncAwayStatus
+	if u.shouldSetOnlineOnConnect(br, status) {
+		var busy bool
 
-		// Transition offline to online on connect/reconnect. When SyncAwayStatus
-		// is disabled, also recover from remote "away" (e.g. Matrix "unavailable",
-		// which has no manual flag and is typically an automatic idle state) even
-		// if AntiIdle is off; local IRC /AWAY is still checked in ensureOnlineOnConnect.
-		if base == statusOffline || (base == statusAway && !syncAway) {
-			status = u.ensureOnlineOnConnect(callCtx, br, status)
+		status, busy = u.ensureOnlineOnConnect(callCtx, br, status)
+		if busy {
+			return "", "", true
 		}
 	}
 
-	return status, br.Protocol()
+	return status, br.Protocol(), false
 }
 
-func (u *User) ensureOnlineOnConnect(ctx context.Context, br bridge.Bridger, status string) string {
+func (u *User) ensureOnlineOnConnect(ctx context.Context, br bridge.Bridger, status string) (string, bool) {
 	// ReconnectEvent runs on the bridge event loop; avoid blocking incoming
 	// events if /AWAY or anti-idle already holds statusMu across a slow call.
 	if !u.statusMu.TryLock() {
-		return status
+		return status, true
 	}
 	defer u.statusMu.Unlock()
 
 	if u.away.Load() || u.quitting.Load() || ctx.Err() != nil {
-		return status
+		return status, false
 	}
 
 	err := br.SetStatus(ctx, statusOnline)
@@ -5532,12 +5546,73 @@ func (u *User) ensureOnlineOnConnect(ctx context.Context, br bridge.Bridger, sta
 			logger.Debugf("failed to set online status on connect: %v", err)
 		}
 
-		return status
+		return status, false
 	}
 
 	u.setSelfStatus(statusOnline)
 
-	return onlineStatusFromStatus(status)
+	return onlineStatusFromStatus(status), false
+}
+
+func (u *User) scheduleOwnStatusRetry(br bridge.Bridger) {
+	if br == nil || !u.statusRetryPending.CompareAndSwap(false, true) {
+		return
+	}
+
+	started := u.startSyncTask(br, func(ctx context.Context) {
+		defer u.statusRetryPending.Store(false)
+
+		u.retryOwnStatusAfterLock(ctx, br)
+	})
+	if !started {
+		u.statusRetryPending.Store(false)
+	}
+}
+
+func (u *User) retryOwnStatusAfterLock(ctx context.Context, br bridge.Bridger) {
+	u.statusMu.Lock()
+
+	if ctx.Err() != nil || u.quitting.Load() || u.currentBridge() != br {
+		u.statusMu.Unlock()
+
+		return
+	}
+
+	me := br.GetMe()
+	if me == nil || me.User == "" {
+		u.statusMu.Unlock()
+
+		return
+	}
+
+	callCtx, cancel := context.WithTimeout(ctx, antiIdleCallTimeout)
+	defer cancel()
+
+	status, err := br.StatusUser(callCtx, me.User)
+	if err != nil || status == "" {
+		u.statusMu.Unlock()
+
+		return
+	}
+
+	if u.shouldSetOnlineOnConnect(br, status) && !u.away.Load() {
+		err = br.SetStatus(callCtx, statusOnline)
+		if err != nil {
+			if callCtx.Err() == nil {
+				logger.Debugf("failed to set online status on connect retry: %v", err)
+			}
+		} else {
+			u.setSelfStatus(statusOnline)
+
+			status = onlineStatusFromStatus(status)
+		}
+	}
+
+	u.statusMu.Unlock()
+
+	if ctx.Err() == nil && !u.quitting.Load() && u.currentBridge() == br {
+		u.sendServerNotice(formatRemoteStatusNotice(status), br.Protocol())
+	}
 }
 
 func onlineStatusFromStatus(status string) string {
@@ -5560,7 +5635,14 @@ func onlineStatusFromStatus(status string) string {
 }
 
 func (u *User) notifyOwnStatus(ctx context.Context) {
-	status, proto := u.fetchOwnStatus(ctx)
+	status, proto, busy := u.fetchOwnStatus(ctx)
+	if busy {
+		//nolint:contextcheck // Detached session-scoped retry uses u.sessionCtx via startSyncTask.
+		u.scheduleOwnStatusRetry(u.currentBridge())
+
+		return
+	}
+
 	if status == "" {
 		return
 	}
@@ -5569,7 +5651,7 @@ func (u *User) notifyOwnStatus(ctx context.Context) {
 }
 
 func (u *User) captureInitialOwnStatus(br bridge.Bridger) {
-	status, proto := u.fetchOwnStatus(u.sessionContext())
+	status, proto, _ := u.fetchOwnStatus(u.sessionContext())
 	if status == "" {
 		return
 	}
