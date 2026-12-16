@@ -35,6 +35,7 @@
 - **Restrict file access to this repository:** Only read, inspect, or modify artifacts, files, and data within the checked-out source code directory. Do **not** access files outside the repository unless explicitly approved by the user, except for temporary storage of artifacts, files, and data fetched from remote sources (e.g., scratch/artifact directories).
 - **Use vendored dependencies, not `~/go/pkg`:** Do **not** inspect or read from `~/go/pkg` (such as `~/go/pkg/mod/github.com/matterbridge/matterclient` or other cached Go modules). Always inspect and use the vendored sources under `vendor/*` instead.
 - **Preserve locally patched vendor files:** `vendor/github.com/alecthomas/chroma/v2/formatters/mirc.go` and `vendor/github.com/sorcix/irc/message.go` carry required local changes because their upstream repositories are archived/read-only and cannot accept PRs. After running `go mod vendor`, always restore both files (e.g., `git checkout -- vendor/github.com/alecthomas/chroma/v2/formatters/mirc.go vendor/github.com/sorcix/irc/message.go`) so those local changes are not lost.
+- **Avoid doomed sandbox commands:** If you already know a command will fail due to sandbox restrictions (e.g., network access, external paths, or restricted binaries), do not run it just to confirm the failure—request permission upfront (or ask the user to run it) to avoid wasted tool loops and token usage.
 
 ## Idioms, Networking & Performance
 
