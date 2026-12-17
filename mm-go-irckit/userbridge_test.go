@@ -1345,6 +1345,132 @@ func TestHandleEventChanFlushesLastViewedOnTickerAndCancel(t *testing.T) {
 	assert.Equal(t, int64(8000), ts)
 }
 
+func TestHandleEventChanOnDemandLastViewedRetryAndRearm(t *testing.T) {
+	prevInterval := lastViewedFlushInterval
+	lastViewedFlushInterval = 20 * time.Millisecond
+
+	t.Cleanup(func() {
+		lastViewedFlushInterval = prevInterval
+	})
+
+	br := &replayTestBridge{protocol: serviceMattermost}
+	u, db := newTestUserBridge(t, "", br)
+
+	const (
+		chPreStart = "ch-prestart"
+		chRetry    = "ch-retry"
+		chRearm    = "ch-rearm"
+	)
+
+	var (
+		failOnceMu sync.Mutex
+		failRetry  = true
+		attempts   atomic.Int32
+	)
+
+	u.writeLastViewedBatchHook = func(target lastViewedTarget, pending map[string]int64) error {
+		failOnceMu.Lock()
+
+		shouldFail := failRetry && pending[chRetry] > 0
+		if shouldFail {
+			failRetry = false
+		}
+		failOnceMu.Unlock()
+
+		if shouldFail {
+			attempts.Add(1)
+
+			return errors.New("transient bolt failure")
+		}
+
+		return writeLastViewedBatch(target, pending)
+	}
+
+	// Queue an entry before handleEventChan starts to ensure startup arms the timer.
+	u.saveLastViewedAt(chPreStart, 1111)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	evCh := make(chan *bridge.Event, 4)
+	done := make(chan struct{})
+
+	go func() {
+		defer close(done)
+
+		u.handleEventChan(ctx, evCh)
+	}()
+
+	t.Cleanup(func() {
+		cancel()
+		<-done
+	})
+
+	assert.Eventually(t, func() bool {
+		ts, ok := readSavedLastViewedRaw(t, db, u, chPreStart)
+		return ok && ts == 1111
+	}, time.Second, 10*time.Millisecond)
+
+	// A failed flush requeues pending entries and re-arms the on-demand timer to retry.
+	u.saveLastViewedAt(chRetry, 2222)
+
+	assert.Eventually(t, func() bool {
+		ts, ok := readSavedLastViewedRaw(t, db, u, chRetry)
+		return attempts.Load() == 1 && ok && ts == 2222
+	}, time.Second, 10*time.Millisecond)
+
+	// A new save after going idle re-arms the timer and flushes.
+	u.saveLastViewedAt(chRearm, 3333)
+
+	assert.Eventually(t, func() bool {
+		ts, ok := readSavedLastViewedRaw(t, db, u, chRearm)
+		return ok && ts == 3333
+	}, time.Second, 10*time.Millisecond)
+}
+
+func TestSaveGlobalLastEventTimeSkipsUnchanged(t *testing.T) {
+	br := &replayTestBridge{protocol: serviceMattermost}
+	u, db := newTestUserBridge(t, "", br)
+
+	writes := func() int64 {
+		stats := db.Stats()
+
+		return stats.TxStats.GetWrite()
+	}
+
+	w0 := writes()
+
+	u.saveGlobalLastEventTime(1000)
+
+	w1 := writes()
+	assert.Greater(t, w1, w0, "initial save should write to BoltDB")
+
+	// Unchanged or lower timestamps must not trigger another BoltDB write transaction.
+	u.saveGlobalLastEventTime(1000)
+	u.saveGlobalLastEventTime(900)
+	assert.Equal(t, w1, writes(), "unchanged or older timestamp should skip BoltDB write")
+
+	// Advancing the timestamp must write to BoltDB.
+	u.saveGlobalLastEventTime(2000)
+
+	w2 := writes()
+	assert.Greater(t, w2, w1, "newer timestamp should write to BoltDB")
+	assert.Equal(t, int64(2000), u.getGlobalLastEventTime())
+
+	// Loading an already-persisted primary timestamp on a fresh session should not cause a redundant write.
+	u.resetSavedGlobalLastEvent()
+	assert.Equal(t, int64(2000), u.getGlobalLastEventTime())
+
+	u.saveGlobalLastEventTime(2000)
+	assert.Equal(t, w2, writes(), "timestamp loaded from primary key should skip redundant write")
+
+	// Switching protocol on the same User must write to the new protocol key.
+	u.br = &replayTestBridge{protocol: serviceSlack}
+	u.saveGlobalLastEventTime(2000)
+
+	w3 := writes()
+	assert.Greater(t, w3, w2, "protocol switch should persist to new protocol key")
+	assert.Equal(t, int64(2000), u.getGlobalLastEventTime())
+}
+
 func TestReplayCursorWaitsForInFlightFlush(t *testing.T) {
 	br := &replayTestBridge{protocol: serviceMattermost}
 	u, db := newTestUserBridge(t, "", br)
