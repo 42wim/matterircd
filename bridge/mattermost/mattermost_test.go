@@ -965,27 +965,30 @@ func TestCreateUserBotRolesAndUserDetails(t *testing.T) {
 	}
 	m.mc.UpdateUser(regUser)
 
-	// createUser should not eagerly populate WHOIS-only Directory, Position, or Photo.
+	// createUser should not eagerly populate WHOIS-only Email, Directory, Position, or Photo.
 	regular := m.createUser(regUser)
 	assert.Equal(t, "system_user", regular.Roles)
+	assert.Empty(t, regular.Email)
 	assert.Empty(t, regular.Directory)
 	assert.Empty(t, regular.Position)
 	assert.Empty(t, regular.Photo)
 
-	// UserDetails resolves Directory, Position, and Photo on demand for WHOIS.
+	// UserDetails resolves Email, Directory, Position, and Photo on demand for WHOIS.
 	details := m.UserDetails(context.Background(), regID)
+	assert.Equal(t, "jane+dev@example.com", details.Email)
 	assert.Equal(t, "https://dir.example/people/jdoe?q=Jane+Doe&e=jane%2Bdev%40example.com", details.Directory)
 	assert.Equal(t, "Staff Engineer", details.Position)
 	assert.Equal(t, "https://mm.example/api/v4/users/"+regID+"/image", details.Photo)
 
-	botByFlagUser := &model.User{Id: botID, Username: "bot1", IsBot: true, Position: "Bot", Roles: "system_user"}
+	botByFlagUser := &model.User{Id: botID, Username: "bot1", IsBot: true, Email: "bot@example.com", Position: "Bot", Roles: "system_user"}
 	m.mc.UpdateUser(botByFlagUser)
 
 	botByFlag := m.createUser(botByFlagUser)
 	assert.Equal(t, "system_user bot", botByFlag.Roles)
 
-	// Bots keep Photo in UserDetails, but omit Directory and Position.
+	// Bots keep Photo in UserDetails, but omit Email, Directory, and Position.
 	botDetails := m.UserDetails(context.Background(), botID)
+	assert.Empty(t, botDetails.Email)
 	assert.Empty(t, botDetails.Directory)
 	assert.Empty(t, botDetails.Position)
 	assert.Equal(t, "https://mm.example/api/v4/users/"+botID+"/image", botDetails.Photo)

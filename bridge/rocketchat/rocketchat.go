@@ -1322,11 +1322,6 @@ func (r *RocketChat) toBridgeUser(u *rocketchatclient.User) *bridge.UserInfo {
 		}
 	}
 
-	email := ""
-	if len(u.Emails) > 0 {
-		email = u.Emails[0].Address
-	}
-
 	return &bridge.UserInfo{
 		Nick:        nick,
 		User:        u.ID,
@@ -1338,7 +1333,6 @@ func (r *RocketChat) toBridgeUser(u *rocketchatclient.User) *bridge.UserInfo {
 		Me:          u.ID == meID,
 		Username:    u.Username,
 		FirstName:   u.Name,
-		Email:       email,
 		MentionKeys: mentionKeysForUser(u, nick, u.ID == meID),
 	}
 }
@@ -1679,13 +1673,22 @@ func (r *RocketChat) UserDetails(ctx context.Context, userID string) bridge.User
 		return bridge.UserDetails{}
 	}
 
-	u, ok := r.rc.User(userID)
-	if !ok {
-		var err error
+	var u *rocketchatclient.User
+	if userID == r.rc.UserID() {
+		u = r.rc.Me()
+	}
 
-		u, err = r.rc.GetUserInfo(ctx, userID, "")
-		if err != nil || u == nil {
-			return bridge.UserDetails{}
+	if u == nil {
+		var ok bool
+
+		u, ok = r.rc.User(userID)
+		if !ok {
+			var err error
+
+			u, err = r.rc.GetUserInfo(ctx, userID, "")
+			if err != nil || u == nil {
+				return bridge.UserDetails{}
+			}
 		}
 	}
 
@@ -1709,6 +1712,7 @@ func (r *RocketChat) UserDetails(ctx context.Context, userID string) bridge.User
 			email = u.Emails[0].Address
 		}
 
+		details.Email = email
 		details.Directory = utils.ExpandDirectoryURL(rcCfg.Bridge.DirectoryURL, nick, u.Username, email)
 	}
 

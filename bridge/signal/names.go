@@ -144,7 +144,6 @@ func (s *Signal) userToBridgeInfo(u *signalclient.User) *bridge.UserInfo {
 		Real:        formatUserRealName(u, display),
 		DisplayName: display,
 		Username:    firstNonEmpty(u.Username, u.PhoneNumber, u.ACI),
-		Phone:       u.PhoneNumber,
 		Host:        protocolName,
 		Me:          u.Me,
 		Ghost:       !u.Me,

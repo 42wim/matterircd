@@ -267,11 +267,12 @@ func TestRocketChatUserInfoRolesDirectoryAndDM(t *testing.T) {
 	}
 
 	assert.Equal(t, []string{testUserMeNick, testUserMeName, testUserMeID}, me.MentionKeys)
-	assert.Equal(t, "haw@example.com", me.Email)
+	assert.Empty(t, me.Email)
 	assert.Empty(t, me.Photo)
 	assert.Empty(t, me.Directory)
 
 	meDetails := rc.UserDetails(t.Context(), testUserMeID)
+	assert.Equal(t, "haw@example.com", meDetails.Email)
 	assert.Equal(t, baseURL+"/avatar/"+testUserMeNick, meDetails.Photo)
 	assert.Equal(t, "https://dir.example.com/u/hloeung?nick=hloeung", meDetails.Directory)
 

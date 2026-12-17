@@ -1083,6 +1083,7 @@ func (m *MSTeams) UserDetails(ctx context.Context, userID string) bridge.UserDet
 	}
 
 	if !u.IsBot {
+		details.Email = u.Email
 		isMe := m.isOwnMRI(u.MRI)
 		acctType := m.mc.TokenState().AccountType
 		isExternal := u.IsExternal || (!isMe && ((acctType == msteamsclient.AccountPersonal && strings.HasPrefix(u.MRI, "8:orgid:")) || (acctType != msteamsclient.AccountPersonal && strings.HasPrefix(u.MRI, "8:live:"))))
@@ -1580,7 +1581,6 @@ func (m *MSTeams) userToUserInfo(u *msteamsclient.User) *bridge.UserInfo {
 		TeamID:      u.TenantID,
 		FirstName:   u.GivenName,
 		LastName:    u.Surname,
-		Email:       u.Email,
 		MentionKeys: mentionKeysForUser(nick, realName, u, isMe),
 	}
 }

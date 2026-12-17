@@ -702,6 +702,7 @@ func (s *Slack) UserDetails(_ context.Context, userID string) bridge.UserDetails
 	}
 
 	if !isSlackBotUser(slackuser) {
+		details.Email = slackuser.Profile.Email
 		details.Directory = slackDirectoryURL(slackuser, nick, teamID, teamDomain, rc)
 		details.Position = slackuser.Profile.Title
 	}
@@ -2890,7 +2891,6 @@ func buildSlackUserInfo(slackuser *slack.User, nick, teamID string, me bool) *br
 		Username:    cmp.Or(slackuser.Name, slackuser.Profile.RealName, slackuser.RealName),
 		FirstName:   slackuser.Profile.FirstName,
 		LastName:    slackuser.Profile.LastName,
-		Email:       slackuser.Profile.Email,
 		TeamID:      teamID,
 		MentionKeys: mentionKeys,
 	}

@@ -1618,6 +1618,7 @@ func (m *Mattermost) UserDetails(ctx context.Context, userID string) bridge.User
 	}
 
 	if !isMattermostBot(mmuser) {
+		details.Email = mmuser.Email
 		details.Position = mmuser.Position
 		details.Directory = utils.ExpandDirectoryURL(
 			rc.Mattermost.Bridge.DirectoryURL,
@@ -1755,7 +1756,6 @@ func (m *Mattermost) createUser(mmuser *model.User) *bridge.UserInfo {
 		Username:    mmuser.Username,
 		FirstName:   mmuser.FirstName,
 		LastName:    mmuser.LastName,
-		Email:       mmuser.Email,
 		MentionKeys: mentionKeys,
 	}
 

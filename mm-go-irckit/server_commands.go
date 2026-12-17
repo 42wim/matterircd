@@ -2443,21 +2443,31 @@ func CmdWhois(s Server, u *User, msg *irc.Message) error {
 		isBot := strings.Contains(other.Roles, "bot") || (otherUser != nil && strings.Contains(otherUser.Roles, "bot"))
 
 		if !isBot {
-			if otherUser != nil && otherUser.Email != "" {
+			email := details.Email
+			if email == "" && otherUser != nil {
+				email = otherUser.Email
+			}
+
+			if email != "" {
 				r = append(r, &irc.Message{
 					Prefix:   s.Prefix(),
 					Params:   []string{u.Nick, other.Nick},
 					Command:  RPL_WHOISSPECIAL,
-					Trailing: "email: " + sanitizeIRCTrailing(otherUser.Email),
+					Trailing: "email: " + sanitizeIRCTrailing(email),
 				})
 			}
 
-			if otherUser != nil && otherUser.Phone != "" {
+			phone := details.Phone
+			if phone == "" && otherUser != nil {
+				phone = otherUser.Phone
+			}
+
+			if phone != "" {
 				r = append(r, &irc.Message{
 					Prefix:   s.Prefix(),
 					Params:   []string{u.Nick, other.Nick},
 					Command:  RPL_WHOISSPECIAL,
-					Trailing: "phone: " + sanitizeIRCTrailing(otherUser.Phone),
+					Trailing: "phone: " + sanitizeIRCTrailing(phone),
 				})
 			}
 

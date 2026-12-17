@@ -125,7 +125,7 @@ func TestBuildSlackUserInfo(t *testing.T) {
 	info := buildSlackUserInfo(u, "jane", "T1", false)
 	assert.Equal(t, "U123", info.User)
 	assert.Equal(t, "bot", info.Roles)
-	assert.Equal(t, "jane@example.com", info.Email)
+	assert.Empty(t, info.Email)
 	assert.Empty(t, info.Directory)
 	assert.Empty(t, info.Position)
 	assert.Empty(t, info.Photo)

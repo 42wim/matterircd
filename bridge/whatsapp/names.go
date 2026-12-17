@@ -155,7 +155,6 @@ func (w *WhatsApp) userToBridgeInfo(u *whatsappclient.User) *bridge.UserInfo {
 		Real:        formatUserRealName(u, display),
 		DisplayName: display,
 		Username:    firstNonEmpty(u.PhoneNumber, u.JID),
-		Phone:       u.PhoneNumber,
 		Host:        protocolName,
 		Me:          u.Me,
 		Ghost:       !u.Me,

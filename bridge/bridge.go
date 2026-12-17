@@ -160,6 +160,8 @@ type UserInfo struct {
 
 // UserDetails holds on-demand WHOIS metadata resolved only when queried.
 type UserDetails struct {
+	Email     string
+	Phone     string
 	Directory string
 	Position  string
 	Photo     string

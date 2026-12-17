@@ -1095,6 +1095,7 @@ func (g *GoogleChat) UserDetails(ctx context.Context, userID string) bridge.User
 	}
 
 	if !u.IsBot {
+		details.Email = u.Email
 		details.Directory = utils.ExpandDirectoryURL(
 			g.cfg.GoogleChat().Bridge.DirectoryURL,
 			g.nickForUserID(u.ID),
@@ -1667,7 +1668,6 @@ func (g *GoogleChat) userToUserInfo(u *googlechatclient.User) *bridge.UserInfo {
 		TeamID:      u.OrganizationID,
 		FirstName:   u.FirstName,
 		LastName:    u.LastName,
-		Email:       u.Email,
 		MentionKeys: mentionKeysForUser(nick, realName, u, isMe),
 	}
 }

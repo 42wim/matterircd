@@ -1032,23 +1032,22 @@ func TestCmdWhoisUserDetailer(t *testing.T) {
 		replayTestBridge: &replayTestBridge{protocol: "mattermost"},
 		users: map[string]*bridge.UserInfo{
 			"U_ALICE": {
-				Nick:  "alice",
-				User:  "U_ALICE",
-				Real:  "Alice Smith",
-				Email: "alice@example.com",
-				Phone: "+15551234",
+				Nick: "alice",
+				User: "U_ALICE",
+				Real: "Alice Smith",
 			},
 			"U_BOT": {
 				Nick:  "helperbot",
 				User:  "U_BOT",
 				Real:  "Helper Bot",
 				Roles: "system_user bot",
-				Email: "bot@example.com",
 			},
 			"U_FALLBACK": {
 				Nick:      "bob",
 				User:      "U_FALLBACK",
 				Real:      "Bob Fallback",
+				Email:     "bob@example.com",
+				Phone:     "+15559999",
 				Directory: "https://dir.example/people/bob",
 				Position:  "Engineer",
 				Photo:     "https://img.example/bob.png",
@@ -1056,12 +1055,16 @@ func TestCmdWhoisUserDetailer(t *testing.T) {
 		},
 		details: map[string]bridge.UserDetails{
 			"U_ALICE": {
+				Email:     "alice@example.com",
+				Phone:     "+15551234",
 				Directory: "https://dir.example/people/alice",
 				Position:  "Staff Engineer",
 				Photo:     "https://img.example/alice.png",
 				Secure:    true,
 			},
 			"U_BOT": {
+				Email:     "bot@example.com",
+				Phone:     "+15550000",
 				Directory: "https://dir.example/people/bot",
 				Position:  "Automated",
 				Photo:     "https://img.example/bot.png",
@@ -1102,6 +1105,7 @@ func TestCmdWhoisUserDetailer(t *testing.T) {
 
 	whoisBot := rc.take()
 	assert.NotContains(t, whoisBot, ":email: ")
+	assert.NotContains(t, whoisBot, ":phone: ")
 	assert.NotContains(t, whoisBot, ":directory: ")
 	assert.NotContains(t, whoisBot, ":position: ")
 	assert.Contains(t, whoisBot, ":photo: https://img.example/bot.png")
@@ -1114,6 +1118,8 @@ func TestCmdWhoisUserDetailer(t *testing.T) {
 	}
 
 	whoisBob := rc.take()
+	assert.Contains(t, whoisBob, ":email: bob@example.com")
+	assert.Contains(t, whoisBob, ":phone: +15559999")
 	assert.Contains(t, whoisBob, ":directory: https://dir.example/people/bob")
 	assert.Contains(t, whoisBob, ":position: Engineer")
 	assert.Contains(t, whoisBob, ":photo: https://img.example/bob.png")
