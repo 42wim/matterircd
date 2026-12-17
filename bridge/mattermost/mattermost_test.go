@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -841,4 +842,248 @@ func TestParseMessageAttachmentsMarkdownLinkDedup(t *testing.T) {
 		assert.Contains(t, out, "(https://example.com/pr/1)", "expected author block preserved for prefix-related URL, got:\n%s", out)
 		assert.Contains(t, out, "(\x1dhttps://example.com/pr/1\x1d)", "expected title block preserved for prefix-related URL, got:\n%s", out)
 	})
+}
+
+func TestHandleStatusChangeEvent(t *testing.T) {
+	m := newTestMattermost(t)
+	m.eventChan = make(chan *bridge.Event, 4)
+
+	ev := model.NewWebSocketEvent(model.WebsocketEventStatusChange, "", "", "", nil, "")
+	ev.Add("user_id", "u-1")
+	ev.Add("status", "online")
+
+	m.handleStatusChangeEvent(ev)
+
+	got := <-m.eventChan
+	sc, ok := got.Data.(*bridge.StatusChangeEvent)
+	assert.True(t, ok)
+	assert.Equal(t, "u-1", sc.UserID)
+	assert.Equal(t, "online", sc.Status)
+
+	// Falls back to broadcast UserId when data["user_id"] is absent.
+	evBroadcast := model.NewWebSocketEvent(model.WebsocketEventStatusChange, "", "", "u-2", nil, "")
+	evBroadcast.Add("status", "away")
+
+	m.handleStatusChangeEvent(evBroadcast)
+
+	got = <-m.eventChan
+	sc, ok = got.Data.(*bridge.StatusChangeEvent)
+	assert.True(t, ok)
+	assert.Equal(t, "u-2", sc.UserID)
+	assert.Equal(t, "away", sc.Status)
+
+	// Ignores events with no user_id.
+	evEmpty := model.NewWebSocketEvent(model.WebsocketEventStatusChange, "", "", "", nil, "")
+	evEmpty.Add("status", "offline")
+
+	m.handleStatusChangeEvent(evEmpty)
+	assert.Empty(t, m.eventChan)
+}
+
+func TestHandleWsActionUserUpdated(t *testing.T) {
+	m := newTestMattermost(t)
+	m.mc = matterclient.New("", "", "", "", "")
+	m.mc.User = &model.User{Id: "me-id", Username: "testuser", Nickname: "testuser"}
+	m.eventChan = make(chan *bridge.Event, 4)
+
+	// Fast path: decoded *model.User payload avoids mapstructure.Decode and redundant m.mc.UpdateUser.
+	user := &model.User{
+		Id:        "u-fast",
+		Username:  "alice",
+		FirstName: "Alice",
+		LastName:  "Smith",
+		IsBot:     true,
+	}
+
+	evPtr := model.NewWebSocketEvent(model.WebsocketEventUserUpdated, "", "", "", nil, "")
+	evPtr.Add("user", user)
+
+	m.handleWsActionUserUpdated(evPtr, logger)
+
+	got := <-m.eventChan
+	ue, ok := got.Data.(*bridge.UserUpdateEvent)
+	assert.True(t, ok)
+	assert.Equal(t, "u-fast", ue.User.User)
+	assert.Equal(t, "alice", ue.User.Nick)
+	assert.Contains(t, ue.User.Roles, "bot")
+	assert.Nil(t, m.mc.GetUsers()["u-fast"])
+
+	// Nil *model.User is safely ignored.
+	evNil := model.NewWebSocketEvent(model.WebsocketEventUserUpdated, "", "", "", nil, "")
+	evNil.Add("user", (*model.User)(nil))
+
+	m.handleWsActionUserUpdated(evNil, logger)
+	assert.Empty(t, m.eventChan)
+
+	// Fallback path: map[string]any still decodes via Decode and updates cache.
+	evMap := model.NewWebSocketEvent(model.WebsocketEventUserUpdated, "", "", "", nil, "")
+	evMap.Add("user", map[string]any{
+		"id":       "u-map",
+		"username": "bob",
+	})
+
+	m.handleWsActionUserUpdated(evMap, logger)
+
+	got = <-m.eventChan
+	ue, ok = got.Data.(*bridge.UserUpdateEvent)
+	assert.True(t, ok)
+	assert.Equal(t, "u-map", ue.User.User)
+	assert.Equal(t, "bob", ue.User.Nick)
+	assert.NotNil(t, m.mc.GetUsers()["u-map"])
+}
+
+func TestCreateUserBotRolesAndDirectoryURL(t *testing.T) {
+	cfgPath := filepath.Join(t.TempDir(), "matterircd.toml")
+
+	err := os.WriteFile(cfgPath, []byte("[mattermost]\nDirectoryURL = \"https://dir.example/people/{username}?q={firstname}+{lastname}&e={email}\"\n"), 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := config.Load(cfgPath, pflag.NewFlagSet("test", pflag.ContinueOnError))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	m := newTestMattermost(t)
+	m.cfg = cfg
+
+	regular := m.createUser(&model.User{
+		Id:        "u-reg",
+		Username:  "jdoe",
+		FirstName: "Jane",
+		LastName:  "Doe",
+		Email:     "jane+dev@example.com",
+		Roles:     "system_user",
+	})
+	assert.Equal(t, "system_user", regular.Roles)
+	assert.Equal(t, "https://dir.example/people/jdoe?q=Jane+Doe&e=jane%2Bdev%40example.com", regular.Directory)
+
+	botByFlag := m.createUser(&model.User{Id: "u-bot1", Username: "bot1", IsBot: true, Roles: "system_user"})
+	assert.Equal(t, "system_user bot", botByFlag.Roles)
+
+	botByAuth := m.createUser(&model.User{Id: "u-bot2", Username: "bot2", AuthService: "bot", Roles: "system_user"})
+	assert.Equal(t, "system_user bot", botByAuth.Roles)
+
+	botByRole := m.createUser(&model.User{Id: "u-bot3", Username: "bot3", Roles: "system_bot"})
+	assert.Equal(t, "system_bot bot", botByRole.Roles)
+}
+
+func TestHandleTypingEventSkipsWhenDisabled(t *testing.T) {
+	m := newTestMattermost(t)
+	m.eventChan = make(chan *bridge.Event, 4)
+
+	ev := model.NewWebSocketEvent(model.WebsocketEventTyping, "", "ch-1", "u-1", nil, "")
+	ev.Add("user_id", "u-1")
+
+	m.handleTypingEvent(context.Background(), ev, logger)
+	assert.Empty(t, m.eventChan)
+}
+
+func TestFormatMessagePlainAndEdited(t *testing.T) {
+	m := newTestMattermost(t)
+
+	plain := &model.Post{Id: "p1", Message: "hello world\r\n"}
+	assert.Equal(t, "hello world", m.formatMessage(context.Background(), plain, string(model.WebsocketEventPosted), logger))
+
+	edited := &model.Post{
+		Id:       "p2",
+		Message:  "fixed typo\n",
+		EditAt:   1000,
+		UpdateAt: 2000,
+	}
+	assert.Equal(t, "fixed typo \x1d(edited)\x1d", m.formatMessage(context.Background(), edited, string(model.WebsocketEventPostEdited), logger))
+
+	action := &model.Post{Id: "p3", Type: "me", Message: "waves\n"}
+	assert.Equal(t, "\x01ACTION waves\x01", m.formatMessage(context.Background(), action, string(model.WebsocketEventPosted), logger))
+}
+
+func BenchmarkCreateUserWithDirectoryURL(b *testing.B) {
+	cfgPath := filepath.Join(b.TempDir(), "matterircd.toml")
+
+	err := os.WriteFile(cfgPath, []byte("[mattermost]\nDirectoryURL = \"https://dir.example/people/{username}?q={email}\"\n"), 0o600)
+	if err != nil {
+		b.Fatal(err)
+	}
+
+	cfg, err := config.Load(cfgPath, pflag.NewFlagSet("bench", pflag.ContinueOnError))
+	if err != nil {
+		b.Fatal(err)
+	}
+
+	m := &Mattermost{
+		mc: &matterclient.Client{
+			User:  &model.User{Id: "me-id", Username: "me"},
+			Users: &matterclient.UsersCache{},
+		},
+		cfg: cfg,
+	}
+	u := &model.User{
+		Id:        "u-1234567890",
+		Username:  "jdoe",
+		FirstName: "Jane",
+		LastName:  "Doe",
+		Email:     "jane@example.com",
+		Roles:     "system_user",
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+
+	for b.Loop() {
+		_ = m.createUser(u)
+	}
+}
+
+func BenchmarkFormatMessagePlain(b *testing.B) {
+	cfgPath := filepath.Join(b.TempDir(), "matterircd.toml")
+
+	cfg, err := config.Load(cfgPath, pflag.NewFlagSet("bench", pflag.ContinueOnError))
+	if err != nil {
+		b.Fatal(err)
+	}
+
+	m := &Mattermost{
+		mc: &matterclient.Client{
+			User:  &model.User{Id: "me-id", Username: "me"},
+			Users: &matterclient.UsersCache{},
+		},
+		cfg: cfg,
+	}
+	post := &model.Post{Id: "p1", Message: "Hey team, the release build is green."}
+	logEntry := logrus.NewEntry(logrus.New())
+	ctx := context.Background()
+
+	b.ReportAllocs()
+	b.ResetTimer()
+
+	for b.Loop() {
+		_ = m.formatMessage(ctx, post, string(model.WebsocketEventPosted), logEntry)
+	}
+}
+
+func BenchmarkHandleStatusChangeEvent(b *testing.B) {
+	cfgPath := filepath.Join(b.TempDir(), "matterircd.toml")
+
+	cfg, err := config.Load(cfgPath, pflag.NewFlagSet("bench", pflag.ContinueOnError))
+	if err != nil {
+		b.Fatal(err)
+	}
+
+	m := &Mattermost{
+		mc:        &matterclient.Client{User: &model.User{Id: "me-id"}},
+		cfg:       cfg,
+		eventChan: make(chan *bridge.Event, 1),
+	}
+	ev := model.NewWebSocketEvent(model.WebsocketEventStatusChange, "", "", "", nil, "")
+	ev.Add("user_id", "u-1")
+	ev.Add("status", "online")
+
+	b.ReportAllocs()
+	b.ResetTimer()
+
+	for b.Loop() {
+		m.handleStatusChangeEvent(ev)
+		<-m.eventChan
+	}
 }

@@ -8,6 +8,7 @@ CGO_ENABLED ?= 1
 endif
 endif
 
+MATTERIRCD_BIN ?= ./matterircd
 MATTERIRCD_PROFILING_URL ?= http://localhost:6060/debug/pprof
 MATTERIRCD_PROFILING_CPU_SECONDS ?= 60
 MATTERIRCD_PROFILING_TRACE_SECONDS ?= 10
@@ -73,6 +74,11 @@ profiling:
 profiling-capture: CAPTURE_DIR := $(or $(MATTERIRCD_PROFILING_DIR),/tmp/matterircd-pprof-$(shell date +%Y%m%d-%H%M%S))
 profiling-capture:
 	@mkdir -p "$(CAPTURE_DIR)"
+	@if [ -x "$(MATTERIRCD_BIN)" ]; then \
+		"$(MATTERIRCD_BIN)" --version | tee "$(CAPTURE_DIR)/version.txt"; \
+	else \
+		echo "warning: $(MATTERIRCD_BIN) not found; skipping version capture" >&2; \
+	fi
 	@echo "Capturing profiles from $(MATTERIRCD_PROFILING_URL) into $(CAPTURE_DIR)..."
 	@curl -fs "$(MATTERIRCD_PROFILING_URL)/heap" > "$(CAPTURE_DIR)/heap1.pb.gz"
 	@echo "  - CPU profile ($(MATTERIRCD_PROFILING_CPU_SECONDS)s)..."
