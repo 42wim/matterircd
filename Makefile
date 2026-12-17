@@ -9,11 +9,13 @@ endif
 endif
 
 MATTERIRCD_PROFILING_URL ?= http://localhost:6060/debug/pprof
+MATTERIRCD_PROFILING_CPU_SECONDS ?= 60
+MATTERIRCD_PROFILING_TRACE_SECONDS ?= 10
 
 # Direct bypassing caches to ensure we don't get stale or out-of-date versions
 export GOPROXY=direct
 
-.PHONY: build build-noai build-signal clean docker libsignal lint lint-signal profiling release updatedeps
+.PHONY: build build-noai build-signal clean docker libsignal lint lint-signal profiling profiling-capture release updatedeps
 
 build:
 	CGO_ENABLED=$(or $(CGO_ENABLED),0) go build -tags goolm -ldflags="-s -w -X main.githash=$(GITHASH)"
@@ -67,6 +69,21 @@ profiling:
 	@echo
 	@go tool pprof -inuse_space -top -cum -unit kb "$(TMP_HEAP_FILE)" | grep -v '^[[:space:]]*0[[:space:]]*' | grep -Ev '(^(File: |Build ID: |Time: )|(%[[:space:]]+5[0-4][0-9](\.[0-9][0-9])?kB ))' | head -n 24
 	@rm -f "$(TMP_HEAP_FILE)"
+
+profiling-capture: CAPTURE_DIR := $(or $(MATTERIRCD_PROFILING_DIR),/tmp/matterircd-pprof-$(shell date +%Y%m%d-%H%M%S))
+profiling-capture:
+	@mkdir -p "$(CAPTURE_DIR)"
+	@echo "Capturing profiles from $(MATTERIRCD_PROFILING_URL) into $(CAPTURE_DIR)..."
+	@curl -fs "$(MATTERIRCD_PROFILING_URL)/heap" > "$(CAPTURE_DIR)/heap1.pb.gz"
+	@echo "  - CPU profile ($(MATTERIRCD_PROFILING_CPU_SECONDS)s)..."
+	@curl -fs "$(MATTERIRCD_PROFILING_URL)/profile?seconds=$(MATTERIRCD_PROFILING_CPU_SECONDS)" > "$(CAPTURE_DIR)/cpu.pb.gz"
+	@curl -fs "$(MATTERIRCD_PROFILING_URL)/heap" > "$(CAPTURE_DIR)/heap2.pb.gz"
+	@echo "  - Execution trace ($(MATTERIRCD_PROFILING_TRACE_SECONDS)s)..."
+	@curl -fs "$(MATTERIRCD_PROFILING_URL)/trace?seconds=$(MATTERIRCD_PROFILING_TRACE_SECONDS)" > "$(CAPTURE_DIR)/trace.out"
+	@curl -fs "$(MATTERIRCD_PROFILING_URL)/mutex" > "$(CAPTURE_DIR)/mutex.pb.gz"
+	@curl -fs "$(MATTERIRCD_PROFILING_URL)/block" > "$(CAPTURE_DIR)/block.pb.gz"
+	@curl -fs "$(MATTERIRCD_PROFILING_URL)/goroutine?debug=1" > "$(CAPTURE_DIR)/goroutines.txt"
+	@echo "Done: $(CAPTURE_DIR)"
 
 release: PARALLELISM := $(shell OMP_THREAD_LIMIT=8 nproc 2>/dev/null || echo 1)
 release:
