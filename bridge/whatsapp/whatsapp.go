@@ -621,12 +621,14 @@ func (w *WhatsApp) GetUser(_ context.Context, userID string) *bridge.UserInfo {
 }
 
 // UserDetails implements bridge.UserDetailer for WHOIS profile photo URLs.
-func (w *WhatsApp) UserDetails(ctx context.Context, userID string) (string, bool) {
+func (w *WhatsApp) UserDetails(ctx context.Context, userID string) bridge.UserDetails {
 	if w.wc == nil || userID == "" {
-		return "", false
+		return bridge.UserDetails{}
 	}
 
-	return w.wc.GetUserAvatarURL(ctx, userID), false
+	return bridge.UserDetails{
+		Photo: w.wc.GetUserAvatarURL(ctx, userID),
+	}
 }
 
 func (w *WhatsApp) GetUserByUsername(ctx context.Context, username string) *bridge.UserInfo {

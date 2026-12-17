@@ -122,13 +122,14 @@ func TestBuildSlackUserInfo(t *testing.T) {
 		},
 	}
 
-	info := buildSlackUserInfo(u, "jane", "T1", "https://dir.example/people/jane", false)
+	info := buildSlackUserInfo(u, "jane", "T1", false)
 	assert.Equal(t, "U123", info.User)
 	assert.Equal(t, "bot", info.Roles)
 	assert.Equal(t, "jane@example.com", info.Email)
-	assert.Equal(t, "https://dir.example/people/jane", info.Directory)
-	assert.Equal(t, "Staff Engineer", info.Position)
-	assert.Equal(t, "https://example.com/512.png", info.Photo)
+	assert.Empty(t, info.Directory)
+	assert.Empty(t, info.Position)
+	assert.Empty(t, info.Photo)
+	assert.Equal(t, "https://example.com/512.png", slackUserPhoto(u))
 }
 
 func TestSlackClientCountsAndLookups(t *testing.T) {
@@ -476,7 +477,7 @@ func TestSlackParityFeatures(t *testing.T) {
 		assert.Equal(t, "DanaUpdated", merged.Profile.DisplayName)
 	}
 
-	selfInfo := buildSlackUserInfo(merged, "DanaUpdated", "T1", "", true)
+	selfInfo := buildSlackUserInfo(merged, "DanaUpdated", "T1", true)
 	assert.Equal(t, "dana", selfInfo.Username)
 	assert.Contains(t, selfInfo.MentionKeys, "DanaUpdated")
 	assert.Contains(t, selfInfo.MentionKeys, "U1")
@@ -840,8 +841,8 @@ func TestSlackDirectoryURL(t *testing.T) {
 	assert.Empty(t, slackDirectoryURL(botUser, "mybot", "T1", "myorg", rc))
 	assert.Empty(t, slackDirectoryURL(slackbotUser, "slackbot", "T1", "myorg", rc))
 
-	assert.Equal(t, "bot", buildSlackUserInfo(slackbotUser, "slackbot", "T1", "", false).Roles)
-	assert.Equal(t, "bot", buildSlackUserInfo(botUser, "mybot", "T1", "", false).Roles)
+	assert.Equal(t, "bot", buildSlackUserInfo(slackbotUser, "slackbot", "T1", false).Roles)
+	assert.Equal(t, "bot", buildSlackUserInfo(botUser, "mybot", "T1", false).Roles)
 
 	// With DefaultWorkspace set by domain (or domain.slack.com) or team ID.
 	rc.Slack.DefaultWorkspace = "myorg"

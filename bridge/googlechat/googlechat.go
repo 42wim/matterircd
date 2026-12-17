@@ -1074,6 +1074,40 @@ func (g *GoogleChat) GetUser(ctx context.Context, userID string) *bridge.UserInf
 	return g.resolveUserInfo(ctx, userID, "")
 }
 
+// UserDetails implements bridge.UserDetailer for on-demand WHOIS details.
+func (g *GoogleChat) UserDetails(ctx context.Context, userID string) bridge.UserDetails {
+	if userID == "" || g.gc == nil {
+		return bridge.UserDetails{}
+	}
+
+	u := g.gc.GetUser(userID)
+	if u == nil {
+		resolved, _ := g.gc.ResolveUsers(ctx, []string{userID})
+		u = resolved[userID]
+	}
+
+	if u == nil {
+		return bridge.UserDetails{}
+	}
+
+	details := bridge.UserDetails{
+		Photo: u.AvatarURL,
+	}
+
+	if !u.IsBot {
+		details.Directory = utils.ExpandDirectoryURL(
+			g.cfg.GoogleChat().Bridge.DirectoryURL,
+			g.nickForUserID(u.ID),
+			u.Email,
+			u.Email,
+			u.FirstName,
+			u.LastName,
+		)
+	}
+
+	return details
+}
+
 func (g *GoogleChat) GetUserChannels(_ context.Context, userID string) ([]string, error) {
 	convs := g.gc.GetChannels()
 	out := make([]string, 0)
@@ -1615,18 +1649,6 @@ func (g *GoogleChat) userToUserInfo(u *googlechatclient.User) *bridge.UserInfo {
 
 	isMe := g.isOwnUserID(u.ID)
 
-	dirURL := ""
-	if !u.IsBot {
-		dirURL = utils.ExpandDirectoryURL(
-			g.cfg.GoogleChat().Bridge.DirectoryURL,
-			nick,
-			u.Email,
-			u.Email,
-			u.FirstName,
-			u.LastName,
-		)
-	}
-
 	roles := ""
 	if u.IsBot {
 		roles = "bot"
@@ -1646,8 +1668,6 @@ func (g *GoogleChat) userToUserInfo(u *googlechatclient.User) *bridge.UserInfo {
 		FirstName:   u.FirstName,
 		LastName:    u.LastName,
 		Email:       u.Email,
-		Directory:   dirURL,
-		Photo:       u.AvatarURL,
 		MentionKeys: mentionKeysForUser(nick, realName, u, isMe),
 	}
 }

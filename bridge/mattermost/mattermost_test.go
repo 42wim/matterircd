@@ -932,7 +932,7 @@ func TestHandleWsActionUserUpdated(t *testing.T) {
 	assert.NotNil(t, m.mc.GetUsers()["u-map"])
 }
 
-func TestCreateUserBotRolesAndDirectoryURL(t *testing.T) {
+func TestCreateUserBotRolesAndUserDetails(t *testing.T) {
 	cfgPath := filepath.Join(t.TempDir(), "matterircd.toml")
 
 	err := os.WriteFile(cfgPath, []byte("[mattermost]\nDirectoryURL = \"https://dir.example/people/{username}?q={firstname}+{lastname}&e={email}\"\n"), 0o600)
@@ -946,27 +946,58 @@ func TestCreateUserBotRolesAndDirectoryURL(t *testing.T) {
 	}
 
 	m := newTestMattermost(t)
+	m.mc = matterclient.New("", "", "", "", "")
+	m.mc.Client = model.NewAPIv4Client("https://mm.example")
+	m.mc.User = &model.User{Id: "me-id", Username: "testuser", Nickname: "testuser"}
 	m.cfg = cfg
 
-	regular := m.createUser(&model.User{
-		Id:        "u-reg",
+	regID := "abcdefghijklmnopqrstuvwxyz"
+	botID := "zyxwvutsrqponmlkjihgfedcba"
+
+	regUser := &model.User{
+		Id:        regID,
 		Username:  "jdoe",
 		FirstName: "Jane",
 		LastName:  "Doe",
 		Email:     "jane+dev@example.com",
+		Position:  "Staff Engineer",
 		Roles:     "system_user",
-	})
-	assert.Equal(t, "system_user", regular.Roles)
-	assert.Equal(t, "https://dir.example/people/jdoe?q=Jane+Doe&e=jane%2Bdev%40example.com", regular.Directory)
+	}
+	m.mc.UpdateUser(regUser)
 
-	botByFlag := m.createUser(&model.User{Id: "u-bot1", Username: "bot1", IsBot: true, Roles: "system_user"})
+	// createUser should not eagerly populate WHOIS-only Directory, Position, or Photo.
+	regular := m.createUser(regUser)
+	assert.Equal(t, "system_user", regular.Roles)
+	assert.Empty(t, regular.Directory)
+	assert.Empty(t, regular.Position)
+	assert.Empty(t, regular.Photo)
+
+	// UserDetails resolves Directory, Position, and Photo on demand for WHOIS.
+	details := m.UserDetails(context.Background(), regID)
+	assert.Equal(t, "https://dir.example/people/jdoe?q=Jane+Doe&e=jane%2Bdev%40example.com", details.Directory)
+	assert.Equal(t, "Staff Engineer", details.Position)
+	assert.Equal(t, "https://mm.example/api/v4/users/"+regID+"/image", details.Photo)
+
+	botByFlagUser := &model.User{Id: botID, Username: "bot1", IsBot: true, Position: "Bot", Roles: "system_user"}
+	m.mc.UpdateUser(botByFlagUser)
+
+	botByFlag := m.createUser(botByFlagUser)
 	assert.Equal(t, "system_user bot", botByFlag.Roles)
+
+	// Bots keep Photo in UserDetails, but omit Directory and Position.
+	botDetails := m.UserDetails(context.Background(), botID)
+	assert.Empty(t, botDetails.Directory)
+	assert.Empty(t, botDetails.Position)
+	assert.Equal(t, "https://mm.example/api/v4/users/"+botID+"/image", botDetails.Photo)
 
 	botByAuth := m.createUser(&model.User{Id: "u-bot2", Username: "bot2", AuthService: "bot", Roles: "system_user"})
 	assert.Equal(t, "system_user bot", botByAuth.Roles)
 
 	botByRole := m.createUser(&model.User{Id: "u-bot3", Username: "bot3", Roles: "system_bot"})
 	assert.Equal(t, "system_bot bot", botByRole.Roles)
+
+	// Invalid user IDs safely return empty details.
+	assert.Equal(t, bridge.UserDetails{}, m.UserDetails(context.Background(), "not-a-valid-id"))
 }
 
 func TestHandleTypingEventSkipsWhenDisabled(t *testing.T) {

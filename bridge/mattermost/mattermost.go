@@ -1594,6 +1594,48 @@ func (m *Mattermost) GetChannelCount() int {
 	return m.mc.GetChannelCount()
 }
 
+// UserDetails implements bridge.UserDetailer for on-demand WHOIS details.
+func (m *Mattermost) UserDetails(ctx context.Context, userID string) bridge.UserDetails {
+	if !model.IsValidId(userID) || m.mc == nil {
+		return bridge.UserDetails{}
+	}
+
+	mmuser := m.mc.GetUser(ctx, userID)
+	if mmuser == nil {
+		return bridge.UserDetails{}
+	}
+
+	rc := m.cfg.Current()
+
+	nick := mmuser.Username
+	if rc.Mattermost.PreferNickname && isValidNick(mmuser.Nickname) {
+		nick = mmuser.Nickname
+	}
+
+	var details bridge.UserDetails
+	if m.mc.Client != nil && m.mc.Client.URL != "" && mmuser.Id != "" {
+		details.Photo = m.mc.Client.URL + "/api/v4/users/" + mmuser.Id + "/image"
+	}
+
+	if !isMattermostBot(mmuser) {
+		details.Position = mmuser.Position
+		details.Directory = utils.ExpandDirectoryURL(
+			rc.Mattermost.Bridge.DirectoryURL,
+			nick,
+			mmuser.Username,
+			mmuser.Email,
+			mmuser.FirstName,
+			mmuser.LastName,
+		)
+	}
+
+	return details
+}
+
+func isMattermostBot(mmuser *model.User) bool {
+	return mmuser.IsBot || mmuser.AuthService == "bot" || strings.Contains(mmuser.Roles, "bot")
+}
+
 func (m *Mattermost) GetUser(ctx context.Context, userID string) *bridge.UserInfo {
 	if !model.IsValidId(userID) {
 		return &bridge.UserInfo{}
@@ -1697,23 +1739,9 @@ func (m *Mattermost) createUser(mmuser *model.User) *bridge.UserInfo {
 	}
 
 	roles := mmuser.Roles
-	if mmuser.IsBot || mmuser.AuthService == "bot" || strings.Contains(mmuser.Roles, "bot") {
+	if isMattermostBot(mmuser) {
 		roles += " bot"
 	}
-
-	photoURL := ""
-	if m.mc != nil && m.mc.Client != nil && m.mc.Client.URL != "" && mmuser.Id != "" {
-		photoURL = m.mc.Client.URL + "/api/v4/users/" + mmuser.Id + "/image"
-	}
-
-	directoryURL := utils.ExpandDirectoryURL(
-		rc.Mattermost.Bridge.DirectoryURL,
-		nick,
-		mmuser.Username,
-		mmuser.Email,
-		mmuser.FirstName,
-		mmuser.LastName,
-	)
 
 	info := &bridge.UserInfo{
 		Nick:        nick,
@@ -1728,9 +1756,6 @@ func (m *Mattermost) createUser(mmuser *model.User) *bridge.UserInfo {
 		FirstName:   mmuser.FirstName,
 		LastName:    mmuser.LastName,
 		Email:       mmuser.Email,
-		Directory:   directoryURL,
-		Position:    mmuser.Position,
-		Photo:       photoURL,
 		MentionKeys: mentionKeys,
 	}
 

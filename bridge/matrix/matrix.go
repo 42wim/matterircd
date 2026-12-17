@@ -167,7 +167,6 @@ type Matrix struct {
 type cachedUser struct {
 	info        bridge.UserInfo
 	displayName string
-	dirTmpl     string
 	isBot       bool
 }
 
@@ -1528,16 +1527,31 @@ func (m *Matrix) GetUserByUsername(ctx context.Context, username string) *bridge
 	return m.createUser(userID)
 }
 
-// UserDetails returns the avatar URL and whether the user is verified, for WHOIS.
-func (m *Matrix) UserDetails(ctx context.Context, userID string) (string, bool) {
+// UserDetails returns on-demand WHOIS details (directory URL, avatar URL, and verification status).
+func (m *Matrix) UserDetails(ctx context.Context, userID string) bridge.UserDetails {
 	uid, ok := m.resolveUserID(userID)
 	if !ok {
-		return "", false
+		return bridge.UserDetails{}
+	}
+
+	var directory string
+
+	if !m.mc.IsBot(uid) {
+		localpart, homeserver, err := uid.Parse()
+		if err == nil {
+			_, myHomeserver, _ := m.mc.UserID().Parse()
+			nick := m.userNick(localpart, homeserver, uid, myHomeserver)
+			directory = m.directoryURL(homeserver, myHomeserver, nick, localpart)
+		}
 	}
 
 	secure, err := m.mc.UserVerified(ctx, uid)
 
-	return m.mc.GetUserAvatarURL(ctx, uid), err == nil && secure
+	return bridge.UserDetails{
+		Directory: directory,
+		Photo:     m.mc.GetUserAvatarURL(ctx, uid),
+		Secure:    err == nil && secure,
+	}
 }
 
 // hostWithoutPort drops the port from a server name, as an IRC host can't contain ':'.
@@ -1666,12 +1680,10 @@ func (m *Matrix) createUser(userID id.UserID) *bridge.UserInfo {
 	}
 
 	displayName := m.mc.DisplayName(userID)
-	dirTmpl := m.cfg.Matrix().Bridge.DirectoryURL
 	isBot := m.mc.IsBot(userID)
 
 	if cached, ok := m.userInfoCache.Get(userID); ok &&
 		cached.displayName == displayName &&
-		cached.dirTmpl == dirTmpl &&
 		cached.isBot == isBot {
 		info := cached.info
 
@@ -1693,14 +1705,13 @@ func (m *Matrix) createUser(userID id.UserID) *bridge.UserInfo {
 	ident := userIdent(localpart, homeserver, userID)
 
 	info := bridge.UserInfo{
-		Nick:      nick,
-		User:      ident,
-		Real:      realName,
-		Host:      hostWithoutPort(homeserver),
-		Ghost:     true,
-		Me:        userID == m.mc.UserID(),
-		Username:  nick,
-		Directory: m.directoryURL(homeserver, myHomeserver, nick, localpart),
+		Nick:     nick,
+		User:     ident,
+		Real:     realName,
+		Host:     hostWithoutPort(homeserver),
+		Ghost:    true,
+		Me:       userID == m.mc.UserID(),
+		Username: nick,
 	}
 
 	if isBot {
@@ -1714,7 +1725,6 @@ func (m *Matrix) createUser(userID id.UserID) *bridge.UserInfo {
 	m.userInfoCache.Add(userID, cachedUser{
 		info:        info,
 		displayName: displayName,
-		dirTmpl:     dirTmpl,
 		isBot:       isBot,
 	})
 	m.cacheNick(nick, userID)
@@ -1736,26 +1746,7 @@ func (m *Matrix) directoryURL(homeserver, myHomeserver, nick, username string) s
 		return ""
 	}
 
-	pathPart, queryPart, hasQuery := strings.Cut(tmpl, "?")
-	directoryURL := expandDirectoryPart(pathPart, nick, username, url.PathEscape)
-
-	if hasQuery {
-		directoryURL += "?" + expandDirectoryPart(queryPart, nick, username, url.QueryEscape)
-	}
-
-	return directoryURL
-}
-
-func expandDirectoryPart(part, nick, username string, escape func(string) string) string {
-	if strings.Contains(part, "{username}") {
-		part = strings.ReplaceAll(part, "{username}", escape(username))
-	}
-
-	if strings.Contains(part, "{nick}") {
-		part = strings.ReplaceAll(part, "{nick}", escape(nick))
-	}
-
-	return part
+	return utils.ExpandDirectoryURL(tmpl, nick, username)
 }
 
 // roomMentionRegexp matches the Matrix @room mention along with Mattermost's @channel, @all and @here.

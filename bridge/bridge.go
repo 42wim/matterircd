@@ -158,10 +158,18 @@ type UserInfo struct {
 	MentionKeys []string
 }
 
+// UserDetails holds on-demand WHOIS metadata resolved only when queried.
+type UserDetails struct {
+	Directory string
+	Position  string
+	Photo     string
+	Secure    bool
+}
+
 // UserDetailer is optionally implemented by bridges providing extra WHOIS details
-// that are too costly to fetch on every user lookup.
+// that are only needed when queried, avoiding per-user allocations during sync.
 type UserDetailer interface {
-	UserDetails(ctx context.Context, userID string) (photo string, secure bool)
+	UserDetails(ctx context.Context, userID string) UserDetails
 }
 
 // ChannelRolePrefixer is optionally implemented by bridges reporting per-channel

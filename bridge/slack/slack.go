@@ -681,6 +681,34 @@ func (s *Slack) GetUser(ctx context.Context, userID string) *bridge.UserInfo {
 	return s.createUser(s.sc.GetUser(userID))
 }
 
+// UserDetails implements bridge.UserDetailer for on-demand WHOIS details.
+func (s *Slack) UserDetails(_ context.Context, userID string) bridge.UserDetails {
+	if s.sc == nil || userID == "" {
+		return bridge.UserDetails{}
+	}
+
+	slackuser := s.sc.GetUser(userID)
+	if slackuser == nil {
+		return bridge.UserDetails{}
+	}
+
+	rc := s.cfg.Current()
+	nick := s.resolveSlackNick(slackuser, rc)
+	teamID := s.sc.TeamID()
+	teamDomain := s.sc.TeamDomain()
+
+	details := bridge.UserDetails{
+		Photo: slackUserPhoto(slackuser),
+	}
+
+	if !isSlackBotUser(slackuser) {
+		details.Directory = slackDirectoryURL(slackuser, nick, teamID, teamDomain, rc)
+		details.Position = slackuser.Profile.Title
+	}
+
+	return details
+}
+
 func isPublicSlackChannel(ch slack.Channel) bool {
 	return !ch.IsPrivate && !ch.IsGroup && !ch.IsIM && !ch.IsMpIM
 }
@@ -2823,13 +2851,12 @@ func isSlackBotUser(slackuser *slack.User) bool {
 	return slackuser != nil && (slackuser.ID == slackbotUserID || slackuser.IsBot || slackuser.IsAppUser || slackuser.IsWorkflowBot)
 }
 
-func buildSlackUserInfo(slackuser *slack.User, nick, teamID, directoryURL string, me bool) *bridge.UserInfo {
-	roles := ""
-	if isSlackBotUser(slackuser) {
-		roles = "bot"
+func slackUserPhoto(slackuser *slack.User) string {
+	if slackuser == nil {
+		return ""
 	}
 
-	photo := cmp.Or(
+	return cmp.Or(
 		slackuser.Profile.ImageOriginal,
 		slackuser.Profile.Image512,
 		slackuser.Profile.Image192,
@@ -2838,6 +2865,13 @@ func buildSlackUserInfo(slackuser *slack.User, nick, teamID, directoryURL string
 		slackuser.Profile.Image32,
 		slackuser.Profile.Image24,
 	)
+}
+
+func buildSlackUserInfo(slackuser *slack.User, nick, teamID string, me bool) *bridge.UserInfo {
+	roles := ""
+	if isSlackBotUser(slackuser) {
+		roles = "bot"
+	}
 
 	var mentionKeys []string
 	if me {
@@ -2857,9 +2891,6 @@ func buildSlackUserInfo(slackuser *slack.User, nick, teamID, directoryURL string
 		FirstName:   slackuser.Profile.FirstName,
 		LastName:    slackuser.Profile.LastName,
 		Email:       slackuser.Profile.Email,
-		Directory:   directoryURL,
-		Position:    slackuser.Profile.Title,
-		Photo:       photo,
 		TeamID:      teamID,
 		MentionKeys: mentionKeys,
 	}
@@ -2920,9 +2951,7 @@ func (s *Slack) createUser(slackuser *slack.User) *bridge.UserInfo {
 		teamDomain = s.sc.TeamDomain()
 	}
 
-	directoryURL := slackDirectoryURL(slackuser, nick, teamID, teamDomain, rc)
-
-	info := buildSlackUserInfo(slackuser, nick, teamID, directoryURL, me)
+	info := buildSlackUserInfo(slackuser, nick, teamID, me)
 	if teamDomain != "" {
 		info.Host = teamDomain + ".slack.com"
 	}

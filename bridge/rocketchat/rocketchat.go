@@ -1311,12 +1311,14 @@ func (r *RocketChat) toBridgeUser(u *rocketchatclient.User) *bridge.UserInfo {
 	realName := cmp.Or(u.Name, nick)
 	meID := r.rc.UserID()
 
+	const botRole = "bot"
+
 	roles := strings.Join(u.Roles, ",")
-	if u.Type == "bot" && !slices.Contains(u.Roles, "bot") {
+	if u.Type == botRole && !slices.Contains(u.Roles, botRole) {
 		if roles == "" {
-			roles = "bot"
+			roles = botRole
 		} else {
-			roles += ",bot"
+			roles += "," + botRole
 		}
 	}
 
@@ -1337,8 +1339,6 @@ func (r *RocketChat) toBridgeUser(u *rocketchatclient.User) *bridge.UserInfo {
 		Username:    u.Username,
 		FirstName:   u.Name,
 		Email:       email,
-		Directory:   expandDirectoryURL(rcCfg.Bridge.DirectoryURL, nick, u.Username, email),
-		Photo:       r.userPhotoURL(u.Username),
 		MentionKeys: mentionKeysForUser(u, nick, u.ID == meID),
 	}
 }
@@ -1364,32 +1364,6 @@ func (r *RocketChat) userPhotoURL(username string) string {
 	}
 
 	return base + "/avatar/" + url.PathEscape(username)
-}
-
-func expandDirectoryURL(tmpl, nick, username, email string) string {
-	if tmpl == "" {
-		return ""
-	}
-
-	pathPart, queryPart, hasQuery := strings.Cut(tmpl, "?")
-
-	pathReplacer := strings.NewReplacer(
-		"{nick}", url.PathEscape(nick),
-		"{username}", url.PathEscape(username),
-		"{email}", url.PathEscape(email),
-	)
-	out := pathReplacer.Replace(pathPart)
-
-	if hasQuery {
-		queryReplacer := strings.NewReplacer(
-			"{nick}", url.QueryEscape(nick),
-			"{username}", url.QueryEscape(username),
-			"{email}", url.QueryEscape(email),
-		)
-		out += "?" + queryReplacer.Replace(queryPart)
-	}
-
-	return out
 }
 
 func isValidNick(s string) bool {
@@ -1697,6 +1671,48 @@ func (r *RocketChat) GetUser(ctx context.Context, userID string) *bridge.UserInf
 	}
 
 	return r.toBridgeUser(u)
+}
+
+// UserDetails implements bridge.UserDetailer for on-demand WHOIS details.
+func (r *RocketChat) UserDetails(ctx context.Context, userID string) bridge.UserDetails {
+	if userID == "" || r.rc == nil {
+		return bridge.UserDetails{}
+	}
+
+	u, ok := r.rc.User(userID)
+	if !ok {
+		var err error
+
+		u, err = r.rc.GetUserInfo(ctx, userID, "")
+		if err != nil || u == nil {
+			return bridge.UserDetails{}
+		}
+	}
+
+	rcCfg := r.cfg.RocketChat()
+
+	nick := cmp.Or(u.Username, u.ID)
+	if rcCfg.PreferNickname && isValidNick(u.Name) {
+		nick = u.Name
+	}
+
+	details := bridge.UserDetails{
+		Photo: r.userPhotoURL(u.Username),
+	}
+
+	const botRole = "bot"
+
+	isBot := u.Type == botRole || slices.Contains(u.Roles, botRole)
+	if !isBot {
+		email := ""
+		if len(u.Emails) > 0 {
+			email = u.Emails[0].Address
+		}
+
+		details.Directory = utils.ExpandDirectoryURL(rcCfg.Bridge.DirectoryURL, nick, u.Username, email)
+	}
+
+	return details
 }
 
 func (r *RocketChat) GetUserByUsername(ctx context.Context, username string) *bridge.UserInfo {

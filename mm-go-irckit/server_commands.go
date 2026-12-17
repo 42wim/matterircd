@@ -2427,13 +2427,23 @@ func CmdWhois(s Server, u *User, msg *irc.Message) error {
 			})
 		}
 
-		var otherUser *bridge.UserInfo
+		var (
+			otherUser *bridge.UserInfo
+			details   bridge.UserDetails
+		)
+
 		if br != nil && !isLocalService {
 			otherUser = br.GetUser(u.ctx, other.User)
+
+			if detailer, ok := br.(bridge.UserDetailer); ok {
+				details = detailer.UserDetails(u.ctx, other.User)
+			}
 		}
 
-		if otherUser != nil && !strings.Contains(otherUser.Roles, "bot") {
-			if otherUser.Email != "" {
+		isBot := strings.Contains(other.Roles, "bot") || (otherUser != nil && strings.Contains(otherUser.Roles, "bot"))
+
+		if !isBot {
+			if otherUser != nil && otherUser.Email != "" {
 				r = append(r, &irc.Message{
 					Prefix:   s.Prefix(),
 					Params:   []string{u.Nick, other.Nick},
@@ -2442,7 +2452,7 @@ func CmdWhois(s Server, u *User, msg *irc.Message) error {
 				})
 			}
 
-			if otherUser.Phone != "" {
+			if otherUser != nil && otherUser.Phone != "" {
 				r = append(r, &irc.Message{
 					Prefix:   s.Prefix(),
 					Params:   []string{u.Nick, other.Nick},
@@ -2451,57 +2461,59 @@ func CmdWhois(s Server, u *User, msg *irc.Message) error {
 				})
 			}
 
-			if otherUser.Directory != "" {
+			directory := details.Directory
+			if directory == "" && otherUser != nil {
+				directory = otherUser.Directory
+			}
+
+			if directory != "" {
 				r = append(r, &irc.Message{
 					Prefix:   s.Prefix(),
 					Params:   []string{u.Nick, other.Nick},
 					Command:  RPL_WHOISSPECIAL,
-					Trailing: "directory: " + sanitizeIRCTrailing(otherUser.Directory),
+					Trailing: "directory: " + sanitizeIRCTrailing(directory),
 				})
 			}
 
-			if otherUser.Position != "" {
+			position := details.Position
+			if position == "" && otherUser != nil {
+				position = otherUser.Position
+			}
+
+			if position != "" {
 				r = append(r, &irc.Message{
 					Prefix:   s.Prefix(),
 					Params:   []string{u.Nick, other.Nick},
 					Command:  RPL_WHOISSPECIAL,
-					Trailing: "position: " + sanitizeIRCTrailing(otherUser.Position),
+					Trailing: "position: " + sanitizeIRCTrailing(position),
 				})
 			}
 		}
 
-		if otherUser != nil && otherUser.Photo != "" {
+		photo := details.Photo
+		if photo == "" && otherUser != nil {
+			photo = otherUser.Photo
+		}
+
+		if photo != "" {
 			r = append(r, &irc.Message{
 				Prefix:   s.Prefix(),
 				Params:   []string{u.Nick, other.Nick},
 				Command:  RPL_WHOISSPECIAL,
-				Trailing: "photo: " + sanitizeIRCTrailing(otherUser.Photo),
+				Trailing: "photo: " + sanitizeIRCTrailing(photo),
+			})
+		}
+
+		if details.Secure {
+			r = append(r, &irc.Message{
+				Prefix:   s.Prefix(),
+				Params:   []string{u.Nick, other.Nick},
+				Command:  RPL_WHOISSPECIAL,
+				Trailing: "secure: verified",
 			})
 		}
 
 		if br != nil && !isLocalService {
-			if detailer, ok := br.(bridge.UserDetailer); ok {
-				photo, secure := detailer.UserDetails(u.ctx, other.User)
-
-				if photo != "" {
-					r = append(r, &irc.Message{
-						Prefix:   s.Prefix(),
-						Params:   []string{u.Nick, other.Nick},
-						Command:  RPL_WHOISSPECIAL,
-						Trailing: "photo: " + sanitizeIRCTrailing(photo),
-					})
-				}
-
-				if secure {
-					r = append(r, &irc.Message{
-						Prefix:   s.Prefix(),
-						Params:   []string{u.Nick, other.Nick},
-						Command:  RPL_WHOISSPECIAL,
-						Trailing: "secure: verified",
-					})
-				}
-			}
-
 			status, _ := br.StatusUser(u.ctx, other.User)
 
 			if status != "" {
@@ -2530,7 +2542,7 @@ func CmdWhois(s Server, u *User, msg *irc.Message) error {
 				Command:  irc.RPL_WHOISOPERATOR,
 				Trailing: "is a Network Service",
 			})
-		} else if strings.Contains(other.Roles, "bot") || (otherUser != nil && strings.Contains(otherUser.Roles, "bot")) {
+		} else if isBot {
 			protocol := "Mattermost"
 
 			if br != nil {
