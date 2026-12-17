@@ -280,6 +280,14 @@ func setupLogReloadHook(cfg *config.Config) {
 	cfg.RegisterReloadHook(setLogLevels)
 }
 
+const (
+	// Sample blocking events averaging 1 per millisecond and 1% of contended
+	// mutexes so leaving Profiling enabled stays low-overhead while still
+	// capturing real stalls and lock contention.
+	blockProfileRateNs   = int(time.Millisecond)
+	mutexProfileFraction = 100
+)
+
 //nolint:funlen
 func setupProfilingReloadHook(cfg *config.Config) {
 	var (
@@ -314,8 +322,8 @@ func setupProfilingReloadHook(cfg *config.Config) {
 
 			if profServer == nil {
 				logger.Infof("enabling profiling: starting HTTP server: %s", bindAddr)
-				runtime.SetBlockProfileRate(1)
-				runtime.SetMutexProfileFraction(10)
+				runtime.SetBlockProfileRate(blockProfileRateNs)
+				runtime.SetMutexProfileFraction(mutexProfileFraction)
 
 				h := http.DefaultServeMux
 				handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
