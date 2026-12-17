@@ -1012,6 +1012,119 @@ func TestServiceNickCollisionAndWhois(t *testing.T) {
 	assert.NotEmpty(t, br.whoisCalls)
 }
 
+type whoisDetailerTestBridge struct {
+	*replayTestBridge
+
+	users   map[string]*bridge.UserInfo
+	details map[string]bridge.UserDetails
+}
+
+func (b *whoisDetailerTestBridge) GetUser(_ context.Context, userID string) *bridge.UserInfo {
+	return b.users[userID]
+}
+
+func (b *whoisDetailerTestBridge) UserDetails(_ context.Context, userID string) bridge.UserDetails {
+	return b.details[userID]
+}
+
+func TestCmdWhoisUserDetailer(t *testing.T) {
+	br := &whoisDetailerTestBridge{
+		replayTestBridge: &replayTestBridge{protocol: "mattermost"},
+		users: map[string]*bridge.UserInfo{
+			"U_ALICE": {
+				Nick: "alice",
+				User: "U_ALICE",
+				Real: "Alice Smith",
+			},
+			"U_BOT": {
+				Nick:  "helperbot",
+				User:  "U_BOT",
+				Real:  "Helper Bot",
+				Roles: "system_user bot",
+			},
+			"U_FALLBACK": {
+				Nick:      "bob",
+				User:      "U_FALLBACK",
+				Real:      "Bob Fallback",
+				Email:     "bob@example.com",
+				Phone:     "+15559999",
+				Directory: "https://dir.example/people/bob",
+				Position:  "Engineer",
+				Photo:     "https://img.example/bob.png",
+			},
+		},
+		details: map[string]bridge.UserDetails{
+			"U_ALICE": {
+				Email:     "alice@example.com",
+				Phone:     "+15551234",
+				Directory: "https://dir.example/people/alice",
+				Position:  "Staff Engineer",
+				Photo:     "https://img.example/alice.png",
+				Secure:    true,
+			},
+			"U_BOT": {
+				Email:     "bot@example.com",
+				Phone:     "+15550000",
+				Directory: "https://dir.example/people/bot",
+				Position:  "Automated",
+				Photo:     "https://img.example/bot.png",
+			},
+		},
+	}
+
+	u, rc := newRecordingTestUserBridge(t, "", br.replayTestBridge)
+	u.br = br
+
+	created := u.CreateUsersFromInfo([]*bridge.UserInfo{
+		br.users["U_ALICE"],
+		br.users["U_BOT"],
+		br.users["U_FALLBACK"],
+	})
+	u.Srv.BatchAdd(created)
+
+	// Regular user resolves email, phone, and on-demand directory/position/photo/secure.
+	err := CmdWhois(u.Srv, u, &irc.Message{Command: irc.WHOIS, Params: []string{"alice"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	whoisAlice := rc.take()
+	assert.Contains(t, whoisAlice, ":email: alice@example.com")
+	assert.Contains(t, whoisAlice, ":phone: +15551234")
+	assert.Contains(t, whoisAlice, ":directory: https://dir.example/people/alice")
+	assert.Contains(t, whoisAlice, ":position: Staff Engineer")
+	assert.Contains(t, whoisAlice, ":photo: https://img.example/alice.png")
+	assert.Equal(t, 1, strings.Count(whoisAlice, ":photo: "))
+	assert.Contains(t, whoisAlice, ":secure: verified")
+
+	// Bot suppresses email/directory/position while retaining photo and RPL_WHOISBOT.
+	err = CmdWhois(u.Srv, u, &irc.Message{Command: irc.WHOIS, Params: []string{"helperbot"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	whoisBot := rc.take()
+	assert.NotContains(t, whoisBot, ":email: ")
+	assert.NotContains(t, whoisBot, ":phone: ")
+	assert.NotContains(t, whoisBot, ":directory: ")
+	assert.NotContains(t, whoisBot, ":position: ")
+	assert.Contains(t, whoisBot, ":photo: https://img.example/bot.png")
+	assert.Contains(t, whoisBot, " 335 ")
+
+	// Empty UserDetails fields fall back to UserInfo fields for backward compatibility.
+	err = CmdWhois(u.Srv, u, &irc.Message{Command: irc.WHOIS, Params: []string{"bob"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	whoisBob := rc.take()
+	assert.Contains(t, whoisBob, ":email: bob@example.com")
+	assert.Contains(t, whoisBob, ":phone: +15559999")
+	assert.Contains(t, whoisBob, ":directory: https://dir.example/people/bob")
+	assert.Contains(t, whoisBob, ":position: Engineer")
+	assert.Contains(t, whoisBob, ":photo: https://img.example/bob.png")
+}
+
 type partialUsersTestBridge struct {
 	*replayTestBridge
 

@@ -649,13 +649,21 @@ func (s *Signal) GetUser(_ context.Context, userID string) *bridge.UserInfo {
 	return s.userToBridgeInfo(u)
 }
 
-// UserDetails implements bridge.UserDetailer for WHOIS verification status.
-func (s *Signal) UserDetails(ctx context.Context, userID string) (string, bool) {
+// UserDetails implements bridge.UserDetailer for WHOIS verification status and phone number.
+func (s *Signal) UserDetails(ctx context.Context, userID string) bridge.UserDetails {
 	if s.sc == nil || userID == "" {
-		return "", false
+		return bridge.UserDetails{}
 	}
 
-	return "", s.sc.UserVerified(ctx, userID)
+	details := bridge.UserDetails{
+		Secure: s.sc.UserVerified(ctx, userID),
+	}
+
+	if u := s.sc.GetUser(userID); u != nil {
+		details.Phone = u.PhoneNumber
+	}
+
+	return details
 }
 
 func (s *Signal) GetUserByUsername(ctx context.Context, username string) *bridge.UserInfo {

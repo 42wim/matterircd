@@ -1062,6 +1062,56 @@ func (m *MSTeams) GetUser(ctx context.Context, userID string) *bridge.UserInfo {
 	return m.resolveUserInfo(ctx, userID, "")
 }
 
+// UserDetails implements bridge.UserDetailer for on-demand WHOIS details.
+func (m *MSTeams) UserDetails(ctx context.Context, userID string) bridge.UserDetails {
+	if userID == "" || m.mc == nil {
+		return bridge.UserDetails{}
+	}
+
+	u := m.mc.GetUser(userID)
+	if u == nil {
+		resolved, _ := m.mc.ResolveUsers(ctx, []string{userID})
+		u = resolved[userID]
+	}
+
+	if u == nil {
+		return bridge.UserDetails{}
+	}
+
+	details := bridge.UserDetails{
+		Photo: m.mc.GetUserAvatarURL(u.MRI),
+	}
+
+	if !u.IsBot {
+		details.Email = u.Email
+		isMe := m.isOwnMRI(u.MRI)
+		acctType := m.mc.TokenState().AccountType
+		isExternal := u.IsExternal || (!isMe && ((acctType == msteamsclient.AccountPersonal && strings.HasPrefix(u.MRI, "8:orgid:")) || (acctType != msteamsclient.AccountPersonal && strings.HasPrefix(u.MRI, "8:live:"))))
+
+		if !isExternal {
+			details.Directory = utils.ExpandDirectoryURL(
+				m.cfg.MSTeams().Bridge.DirectoryURL,
+				m.nickForMRI(u.MRI),
+				u.Email,
+				u.Email,
+				u.GivenName,
+				u.Surname,
+			)
+		}
+
+		position := u.JobTitle
+		if u.Location != "" && position != "" {
+			position += " (" + u.Location + ")"
+		} else if u.Location != "" {
+			position = u.Location
+		}
+
+		details.Position = position
+	}
+
+	return details
+}
+
 func (m *MSTeams) GetUserChannels(_ context.Context, userID string) ([]string, error) {
 	convs := m.mc.GetChannels()
 	out := make([]string, 0)
@@ -1512,31 +1562,10 @@ func (m *MSTeams) userToUserInfo(u *msteamsclient.User) *bridge.UserInfo {
 	}
 
 	isMe := m.isOwnMRI(u.MRI)
-	acctType := m.mc.TokenState().AccountType
-	isExternal := u.IsExternal || (!isMe && ((acctType == msteamsclient.AccountPersonal && strings.HasPrefix(u.MRI, "8:orgid:")) || (acctType != msteamsclient.AccountPersonal && strings.HasPrefix(u.MRI, "8:live:"))))
-
-	dirURL := ""
-	if !isExternal && !u.IsBot {
-		dirURL = utils.ExpandDirectoryURL(
-			m.cfg.MSTeams().Bridge.DirectoryURL,
-			nick,
-			u.Email,
-			u.Email,
-			u.GivenName,
-			u.Surname,
-		)
-	}
 
 	roles := ""
 	if u.IsBot {
 		roles = "bot"
-	}
-
-	position := u.JobTitle
-	if u.Location != "" && position != "" {
-		position += " (" + u.Location + ")"
-	} else if u.Location != "" {
-		position = u.Location
 	}
 
 	return &bridge.UserInfo{
@@ -1552,10 +1581,6 @@ func (m *MSTeams) userToUserInfo(u *msteamsclient.User) *bridge.UserInfo {
 		TeamID:      u.TenantID,
 		FirstName:   u.GivenName,
 		LastName:    u.Surname,
-		Email:       u.Email,
-		Directory:   dirURL,
-		Position:    position,
-		Photo:       m.mc.GetUserAvatarURL(u.MRI),
 		MentionKeys: mentionKeysForUser(nick, realName, u, isMe),
 	}
 }

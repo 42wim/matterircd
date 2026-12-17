@@ -267,9 +267,14 @@ func TestRocketChatUserInfoRolesDirectoryAndDM(t *testing.T) {
 	}
 
 	assert.Equal(t, []string{testUserMeNick, testUserMeName, testUserMeID}, me.MentionKeys)
-	assert.Equal(t, "haw@example.com", me.Email)
-	assert.Equal(t, baseURL+"/avatar/"+testUserMeNick, me.Photo)
-	assert.Equal(t, "https://dir.example.com/u/hloeung?nick=hloeung", me.Directory)
+	assert.Empty(t, me.Email)
+	assert.Empty(t, me.Photo)
+	assert.Empty(t, me.Directory)
+
+	meDetails := rc.UserDetails(t.Context(), testUserMeID)
+	assert.Equal(t, "haw@example.com", meDetails.Email)
+	assert.Equal(t, baseURL+"/avatar/"+testUserMeNick, meDetails.Photo)
+	assert.Equal(t, "https://dir.example.com/u/hloeung?nick=hloeung", meDetails.Directory)
 
 	alice := rc.GetUser(t.Context(), testUserAliceID)
 	if !assert.NotNil(t, alice) {
@@ -278,7 +283,11 @@ func TestRocketChatUserInfoRolesDirectoryAndDM(t *testing.T) {
 
 	assert.Equal(t, "AliceDev", alice.Nick)
 	assert.Contains(t, alice.Roles, "bot")
-	assert.Equal(t, baseURL+"/avatar/"+testUserAlice, alice.Photo)
+	assert.Empty(t, alice.Photo)
+
+	aliceDetails := rc.UserDetails(t.Context(), testUserAliceID)
+	assert.Equal(t, baseURL+"/avatar/"+testUserAlice, aliceDetails.Photo)
+	assert.Empty(t, aliceDetails.Directory)
 
 	members, err := rc.GetChannelUsers(t.Context(), testGenRoomID)
 	if err != nil {
