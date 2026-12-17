@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"math/rand"
 	"net/http"
-	"net/url"
 	"regexp"
 	"slices"
 	"sort"
@@ -29,7 +28,10 @@ import (
 	"github.com/sirupsen/logrus"
 )
 
-const systemUser = "system"
+const (
+	systemUser               = "system"
+	postTypeCustomMatterpoll = "custom_matterpoll"
+)
 
 type Mattermost struct {
 	mc          *matterclient.Client
@@ -975,7 +977,7 @@ func (m *Mattermost) handleWsMessage(ctx context.Context, quitChan chan struct{}
 			case model.WebsocketEventUserUpdated:
 				m.handleWsActionUserUpdated(message.Raw, logger)
 			case model.WebsocketEventStatusChange:
-				m.handleStatusChangeEvent(message.Raw, logger)
+				m.handleStatusChangeEvent(message.Raw)
 			case model.WebsocketEventReactionAdded, model.WebsocketEventReactionRemoved:
 				m.handleReactionEvent(ctx, message.Raw, logger)
 			case model.WebsocketEventLeaveTeam:
@@ -1627,6 +1629,14 @@ func (m *Mattermost) GetUserCount() int {
 	return m.mc.GetUserCount()
 }
 
+func (m *Mattermost) myUserID() string {
+	if m.mc == nil || m.mc.User == nil {
+		return ""
+	}
+
+	return m.mc.User.Id
+}
+
 func (m *Mattermost) GetMe() *bridge.UserInfo {
 	return m.createUser(m.mc.User)
 }
@@ -1687,7 +1697,7 @@ func (m *Mattermost) createUser(mmuser *model.User) *bridge.UserInfo {
 	}
 
 	roles := mmuser.Roles
-	if m.mc.IsBot(mmuser.Id) {
+	if mmuser.IsBot || mmuser.AuthService == "bot" || strings.Contains(mmuser.Roles, "bot") {
 		roles += " bot"
 	}
 
@@ -1696,31 +1706,14 @@ func (m *Mattermost) createUser(mmuser *model.User) *bridge.UserInfo {
 		photoURL = m.mc.Client.URL + "/api/v4/users/" + mmuser.Id + "/image"
 	}
 
-	directoryURL := ""
-
-	if tmpl := rc.Mattermost.Bridge.DirectoryURL; tmpl != "" {
-		pathPart, queryPart, hasQuery := strings.Cut(tmpl, "?")
-
-		pathReplacer := strings.NewReplacer(
-			"{nick}", url.PathEscape(nick),
-			"{username}", url.PathEscape(mmuser.Username),
-			"{email}", url.PathEscape(mmuser.Email),
-			"{firstname}", url.PathEscape(mmuser.FirstName),
-			"{lastname}", url.PathEscape(mmuser.LastName),
-		)
-		directoryURL = pathReplacer.Replace(pathPart)
-
-		if hasQuery {
-			queryReplacer := strings.NewReplacer(
-				"{nick}", url.QueryEscape(nick),
-				"{username}", url.QueryEscape(mmuser.Username),
-				"{email}", url.QueryEscape(mmuser.Email),
-				"{firstname}", url.QueryEscape(mmuser.FirstName),
-				"{lastname}", url.QueryEscape(mmuser.LastName),
-			)
-			directoryURL += "?" + queryReplacer.Replace(queryPart)
-		}
-	}
+	directoryURL := utils.ExpandDirectoryURL(
+		rc.Mattermost.Bridge.DirectoryURL,
+		nick,
+		mmuser.Username,
+		mmuser.Email,
+		mmuser.FirstName,
+		mmuser.LastName,
+	)
 
 	info := &bridge.UserInfo{
 		Nick:        nick,
@@ -1815,7 +1808,27 @@ func mattermostBlockquoteChar(fc config.FormatterConfig, useUnicode bool) string
 
 //nolint:funcorder,funlen
 func (m *Mattermost) wsActionPostSkip(ctx context.Context, data *model.Post, rmsg *model.WebSocketEvent, logger *logrus.Entry) bool {
+	myID := m.myUserID()
+	if myID == "" || data.UserId != myID {
+		return false
+	}
+
+	extraProps := data.GetProps()
+	if tag, ok := extraProps["matterircd_"+myID]; !ok || tag != m.instanceTag {
+		return false
+	}
+
+	if data.Type == model.PostTypeLeaveChannel || data.Type == model.PostTypeJoinChannel {
+		logger.Tracef("our own join/leave message. not relaying %#v", data.Message)
+		return true
+	}
+
 	rc := m.cfg.Current()
+
+	// Show own edited / deleted
+	if !rc.Mattermost.DisableShowOwnModified && (rmsg.EventType() == model.WebsocketEventPostEdited || rmsg.EventType() == model.WebsocketEventPostDeleted) {
+		return false
+	}
 
 	customEmoji := rc.Mattermost.Formatter.CustomEmoji
 	disableEmoji := rc.Mattermost.Formatter.DisableEmoji
@@ -1825,25 +1838,6 @@ func (m *Mattermost) wsActionPostSkip(ctx context.Context, data *model.Post, rms
 	inlineCode := rc.Mattermost.Formatter.MarkdownInlineCode
 
 	shortenMsgLen := rc.Mattermost.ShortenRepliesTo
-
-	if data.UserId != m.GetMe().User {
-		return false
-	}
-
-	extraProps := data.GetProps()
-	if tag, ok := extraProps["matterircd_"+m.GetMe().User]; !ok || tag != m.instanceTag {
-		return false
-	}
-
-	if data.Type == model.PostTypeLeaveChannel || data.Type == model.PostTypeJoinChannel {
-		logger.Tracef("our own join/leave message. not relaying %#v", data.Message)
-		return true
-	}
-
-	// Show own edited / deleted
-	if !rc.Mattermost.DisableShowOwnModified && (rmsg.EventType() == model.WebsocketEventPostEdited || rmsg.EventType() == model.WebsocketEventPostDeleted) {
-		return false
-	}
 
 	channel := m.GetChannelName(ctx, data.ChannelId)
 
@@ -2057,11 +2051,12 @@ func (m *Mattermost) handleWsActionPost(ctx context.Context, rmsg *model.WebSock
 
 	rc := m.cfg.Current()
 
-	// create new "ghost" user
-	ghost := m.GetUser(ctx, data.UserId)
-	// our own message, set our IRC self as user, not our mattermost self
-	if data.UserId == m.GetMe().User {
+	// create new "ghost" user (use our own UserInfo for our own messages)
+	var ghost *bridge.UserInfo
+	if myID := m.myUserID(); myID != "" && data.UserId == myID {
 		ghost = m.GetMe()
+	} else {
+		ghost = m.GetUser(ctx, data.UserId)
 	}
 
 	if ghost == nil {
@@ -2478,20 +2473,34 @@ func (m *Mattermost) handleWsActionUserRemoved(ctx context.Context, rmsg *model.
 func (m *Mattermost) handleWsActionUserUpdated(rmsg *model.WebSocketEvent, logger *logrus.Entry) {
 	logger.Trace("in handleWsActionUserUpdated")
 
-	var info model.User
+	var info *model.User
 
-	err := Decode(rmsg.GetData()["user"], &info)
-	if err != nil {
-		logger.Error("decode", err)
-		return
+	switch u := rmsg.GetData()["user"].(type) {
+	case *model.User:
+		if u == nil {
+			return
+		}
+
+		// matterclient.maintainUsersCache already updated the user cache for
+		// decoded *model.User WebSocket payloads before delivering this event.
+		info = u
+	default:
+		var decoded model.User
+
+		err := Decode(u, &decoded)
+		if err != nil {
+			logger.Error("decode", err)
+			return
+		}
+
+		m.mc.UpdateUser(&decoded)
+		info = &decoded
 	}
-
-	m.mc.UpdateUser(&info)
 
 	event := &bridge.Event{
 		Type: "user_updated",
 		Data: &bridge.UserUpdateEvent{
-			User: m.createUser(&info),
+			User: m.createUser(info),
 		},
 	}
 
@@ -2553,21 +2562,24 @@ func (m *Mattermost) handleWsActionChannelDeleted(rmsg *model.WebSocketEvent, lo
 	m.sendEvent(event)
 }
 
-func (m *Mattermost) handleStatusChangeEvent(rmsg *model.WebSocketEvent, logger *logrus.Entry) {
-	var info model.Status
+func (m *Mattermost) handleStatusChangeEvent(rmsg *model.WebSocketEvent) {
+	data := rmsg.GetData()
+	userID, _ := data["user_id"].(string)
+	status, _ := data["status"].(string)
 
-	err := Decode(rmsg.GetData(), &info)
-	if err != nil {
-		logger.Error("decode", err)
+	if userID == "" {
+		userID = broadcastOf(rmsg).UserId
+	}
 
+	if userID == "" {
 		return
 	}
 
 	event := &bridge.Event{
 		Type: "status_change",
 		Data: &bridge.StatusChangeEvent{
-			UserID: info.UserId,
-			Status: info.Status,
+			UserID: userID,
+			Status: status,
 		},
 	}
 
@@ -2589,16 +2601,17 @@ func (m *Mattermost) handleReactionEvent(ctx context.Context, rmsg *model.WebSoc
 		return
 	}
 
-	userID := m.GetUser(ctx, reaction.UserId)
-	sender := userID
-	receiver := m.GetMe()
 	rc := m.cfg.Current()
 
 	// Don't show our own reaction messages unless mattermost.showownreactions is enabled.
-	if userID.Me && !rc.Mattermost.ShowOwnReactions {
+	if myID := m.myUserID(); myID != "" && reaction.UserId == myID && !rc.Mattermost.ShowOwnReactions {
 		logger.Tracef("Not showing own reaction: %s: %s", rmsg.EventType(), reaction.EmojiName)
 		return
 	}
+
+	userID := m.GetUser(ctx, reaction.UserId)
+	sender := userID
+	receiver := m.GetMe()
 
 	var event *bridge.Event
 
@@ -2961,6 +2974,10 @@ func (m *Mattermost) handleConfigChangedEvent(rmsg *model.WebSocketEvent, logger
 }
 
 func (m *Mattermost) handleTypingEvent(ctx context.Context, rmsg *model.WebSocketEvent, logger *logrus.Entry) {
+	if !m.cfg.Current().EnableTyping {
+		return
+	}
+
 	logger.Trace("in handleTypingEvent")
 	// Extract the user ID from the event data or broadcast info
 	typingUserID, ok := rmsg.GetData()["user_id"].(string)
@@ -3044,7 +3061,6 @@ func (m *Mattermost) formatMessage(ctx context.Context, data *model.Post, eventT
 	useUnicode := rc.Mattermost.Formatter.Unicode
 
 	var sbSuffix strings.Builder
-	sbSuffix.Grow(rc.Mattermost.ShortenRepliesTo + 32)
 
 	if !rc.Mattermost.HideReplies && data.RootId != "" {
 		cachedRoot, err := m.getCachedPostInfo(ctx, data.RootId, rc.Mattermost.ShortenRepliesTo, "@", useUnicode, logger)
@@ -3074,6 +3090,17 @@ func (m *Mattermost) formatMessage(ctx context.Context, data *model.Post, eventT
 		sbSuffix.WriteString(utils.FormatActionSuffix(utils.SuffixDeleted, useUnicode))
 	}
 
+	attachments := data.Attachments()
+	// We can't use data.GetPreviewPost() due to a bug so use our own
+	previewText, previewUserID, previewChannelID, replyCount, lastReplyAt, previewAttachments := extractPreviewData(data.Metadata)
+	hasPreview := previewText != "" || len(previewAttachments) > 0
+
+	// Fast path for plain text posts with no suffix, attachments, special type, or preview.
+	if sbSuffix.Len() == 0 && len(attachments) == 0 && !hasPreview &&
+		data.Type != "me" && data.Type != "slack_attachment" && data.Type != postTypeCustomMatterpoll {
+		return strings.TrimRight(data.Message, "\r\n")
+	}
+
 	msg := data.Message
 	// Manually slice off trailing newlines
 	for len(msg) > 0 && msg[len(msg)-1] == '\n' {
@@ -3082,8 +3109,6 @@ func (m *Mattermost) formatMessage(ctx context.Context, data *model.Post, eventT
 
 	var sbMsg strings.Builder
 	sbMsg.Grow(len(msg) + sbSuffix.Len() + 64)
-
-	attachments := data.Attachments()
 
 	switch {
 	case data.Type == "me":
@@ -3107,7 +3132,7 @@ func (m *Mattermost) formatMessage(ctx context.Context, data *model.Post, eventT
 		useFallback := len(msg) == 0
 		// https://docs.slack.dev/tools/node-slack-sdk/reference/web-api/interfaces/MessageAttachment/
 		m.parseMessageAttachments(&sbMsg, attachments, useFallback, msg, "")
-	case data.Type == "custom_matterpoll":
+	case data.Type == postTypeCustomMatterpoll:
 		pollMsg := parseMatterpollToMsg(attachments, useUnicode)
 
 		sbMsg.WriteString(msg)
@@ -3121,31 +3146,35 @@ func (m *Mattermost) formatMessage(ctx context.Context, data *model.Post, eventT
 		// https://developers.mattermost.com/integrate/reference/message-attachments/
 		m.parseMessageAttachments(&sbMsg, attachments, useFallback, msg, "")
 	default:
-		sbMsg.WriteString(msg)
+		sbMsg.WriteString(strings.TrimRight(msg, "\r\n"))
 	}
 
 	// Attachments and raw messages often leave trailing newlines in the builder.
 	// Strip them here so suffixes (like thread replies) stay on the same line.
 	finalBody := sbMsg.String()
-	for len(finalBody) > 0 && (finalBody[len(finalBody)-1] == '\n' || finalBody[len(finalBody)-1] == '\r') {
-		finalBody = finalBody[:len(finalBody)-1]
+	trimmedBody := strings.TrimRight(finalBody, "\r\n")
+	hasSuffix := sbSuffix.Len() > 0 && data.Type != "me"
+	hasAttachEnd := len(attachments) > 0 && data.Type != postTypeCustomMatterpoll
+
+	if !hasSuffix && !hasAttachEnd && !hasPreview {
+		return trimmedBody
 	}
 
-	// Reset the builder and write the cleaned string back
-	sbMsg.Reset()
-	sbMsg.WriteString(finalBody)
+	if len(trimmedBody) != len(finalBody) {
+		sbMsg.Reset()
+		sbMsg.Grow(len(trimmedBody) + sbSuffix.Len() + 32)
+		sbMsg.WriteString(trimmedBody)
+	}
 
-	if sbSuffix.Len() > 0 && data.Type != "me" {
+	if hasSuffix {
 		sbMsg.WriteString(sbSuffix.String())
 	}
 
-	if len(attachments) > 0 && data.Type != "custom_matterpoll" {
+	if hasAttachEnd {
 		sbMsg.WriteString(utils.AttachmentMarkerEnd)
 	}
 
-	// We can't use data.GetPreviewPost() due to a bug so use our own
-	previewText, previewUserID, previewChannelID, replyCount, lastReplyAt, previewAttachments := extractPreviewData(data.Metadata)
-	if previewText != "" || len(previewAttachments) > 0 {
+	if hasPreview {
 		nick := previewUserID
 		if user := m.GetUser(ctx, previewUserID); user != nil {
 			nick = user.Nick
