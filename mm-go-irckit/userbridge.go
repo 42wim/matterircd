@@ -135,12 +135,15 @@ type UserBridge struct {
 	sessionWg       *sync.WaitGroup
 	sessionStopping bool
 
-	lastEventTime atomic.Int64
-	lastViewedDBs map[string]*bolt.DB
+	lastEventTime        atomic.Int64
+	lastSavedEventMu     sync.Mutex
+	lastSavedGlobalEvent savedGlobalEvent
+	lastViewedDBs        map[string]*bolt.DB
 
 	lastViewedFlushMu        sync.RWMutex
 	lastViewedMu             sync.Mutex
 	pendingLastViewed        map[lastViewedTarget]map[string]int64
+	lastViewedWakeCh         chan struct{}
 	writeLastViewedBatchHook func(target lastViewedTarget, pending map[string]int64) error
 
 	msgChanLockMutex sync.Mutex
@@ -192,6 +195,13 @@ type savedSinceSnapshot struct {
 	inDB  bool
 }
 
+type savedGlobalEvent struct {
+	db        *bolt.DB
+	bucket    string
+	proto     string
+	timestamp int64
+}
+
 type lastViewedTarget struct {
 	db     *bolt.DB
 	bucket string
@@ -220,6 +230,7 @@ func NewUserBridge(c net.Conn, srv Server, cfg *config.Config, dbs map[string]*b
 	u.replayGates = make(map[string]*replayGate)
 	u.replayReady = make(map[string]struct{})
 	u.replayWakeCh = make(chan struct{}, 1)
+	u.lastViewedWakeCh = make(chan struct{}, 1)
 	u.repliedThreads = make(map[string][]string)
 	u.shortIDs = make(map[string]*channelShortIDs)
 	u.eventChan = make(chan *bridge.Event, eventChanBufferSize)
@@ -275,13 +286,32 @@ func (u *User) shouldShedEvent(eventChan <-chan *bridge.Event, event *bridge.Eve
 	return false
 }
 
+func (u *User) armLastViewedTimerIfPending(timer **time.Timer, cur <-chan time.Time) <-chan time.Time {
+	if cur != nil || !u.hasPendingLastViewed() {
+		return cur
+	}
+
+	return armTimer(timer, lastViewedFlushInterval)
+}
+
+//nolint:funlen
 func (u *User) handleEventChan(ctx context.Context, eventChan <-chan *bridge.Event) {
 	// Flush to disk every 2 minutes to prevent I/O bottlenecks
 	flushTicker := time.NewTicker(2 * time.Minute)
 	defer flushTicker.Stop()
 
-	lastViewedTicker := time.NewTicker(lastViewedFlushInterval)
-	defer lastViewedTicker.Stop()
+	var (
+		lastViewedTimer *time.Timer
+		lastViewedC     <-chan time.Time
+	)
+
+	defer func() {
+		if lastViewedTimer != nil {
+			lastViewedTimer.Stop()
+		}
+	}()
+
+	lastViewedC = u.armLastViewedTimerIfPending(&lastViewedTimer, lastViewedC)
 
 	for {
 		select {
@@ -318,7 +348,12 @@ func (u *User) handleEventChan(ctx context.Context, eventChan <-chan *bridge.Eve
 		case <-u.replayWakeCh:
 			u.drainReadyReplayQueues(ctx)
 
-		case <-lastViewedTicker.C:
+		case <-u.lastViewedWakeCh:
+			lastViewedC = u.armLastViewedTimerIfPending(&lastViewedTimer, lastViewedC)
+
+		case <-lastViewedC:
+			lastViewedC = nil
+
 			u.flushLastViewedAt()
 
 		case <-flushTicker.C:
@@ -4231,6 +4266,7 @@ func (u *User) loginTo(protocol string) error {
 	u.User = info.User
 	u.MentionKeys = info.MentionKeys
 	u.lastEventTime.Store(0)
+	u.resetSavedGlobalLastEvent()
 
 	db := u.getDB(protocol)
 	if db != nil {
@@ -4953,6 +4989,7 @@ func (u *User) saveLastViewedAt(channelID string, ts ...int64) {
 	}
 
 	u.lastViewedMu.Lock()
+	wasEmpty := len(u.pendingLastViewed) == 0
 
 	if u.pendingLastViewed == nil {
 		u.pendingLastViewed = make(map[lastViewedTarget]map[string]int64)
@@ -4966,6 +5003,29 @@ func (u *User) saveLastViewedAt(channelID string, ts ...int64) {
 
 	batch[channelID] = max(batch[channelID], newTime)
 	u.lastViewedMu.Unlock()
+
+	if wasEmpty {
+		u.wakeLastViewedFlush()
+	}
+}
+
+func (u *User) hasPendingLastViewed() bool {
+	u.lastViewedMu.Lock()
+	hasPending := len(u.pendingLastViewed) > 0
+	u.lastViewedMu.Unlock()
+
+	return hasPending
+}
+
+func (u *User) wakeLastViewedFlush() {
+	if u.lastViewedWakeCh == nil {
+		return
+	}
+
+	select {
+	case u.lastViewedWakeCh <- struct{}{}:
+	default:
+	}
 }
 
 func (u *User) getPendingLastViewed(target lastViewedTarget, channelID string) (int64, bool) {
@@ -5049,6 +5109,7 @@ func writeLastViewedBatch(target lastViewedTarget, pending map[string]int64) err
 
 func (u *User) requeuePendingLastViewed(target lastViewedTarget, pending map[string]int64) {
 	u.lastViewedMu.Lock()
+	wasEmpty := len(u.pendingLastViewed) == 0
 
 	if u.pendingLastViewed == nil {
 		u.pendingLastViewed = make(map[lastViewedTarget]map[string]int64)
@@ -5065,6 +5126,32 @@ func (u *User) requeuePendingLastViewed(target lastViewedTarget, pending map[str
 	}
 
 	u.lastViewedMu.Unlock()
+
+	if wasEmpty && len(pending) > 0 {
+		u.wakeLastViewedFlush()
+	}
+}
+
+func (u *User) resetSavedGlobalLastEvent() {
+	u.lastSavedEventMu.Lock()
+	u.lastSavedGlobalEvent = savedGlobalEvent{}
+	u.lastSavedEventMu.Unlock()
+}
+
+func (u *User) recordSavedGlobalLastEvent(db *bolt.DB, bucket, proto string, timestamp int64) {
+	u.lastSavedEventMu.Lock()
+	if u.lastSavedGlobalEvent.db != db ||
+		u.lastSavedGlobalEvent.bucket != bucket ||
+		u.lastSavedGlobalEvent.proto != proto ||
+		timestamp > u.lastSavedGlobalEvent.timestamp {
+		u.lastSavedGlobalEvent = savedGlobalEvent{
+			db:        db,
+			bucket:    bucket,
+			proto:     proto,
+			timestamp: timestamp,
+		}
+	}
+	u.lastSavedEventMu.Unlock()
 }
 
 func (u *User) saveGlobalLastEventTime(timestamp int64) {
@@ -5078,10 +5165,23 @@ func (u *User) saveGlobalLastEventTime(timestamp int64) {
 	}
 
 	proto := u.currentProtocol()
+	bucket := u.dbBucketName()
+	bucketKey := string(bucket)
+
+	u.lastSavedEventMu.Lock()
+	defer u.lastSavedEventMu.Unlock()
+
+	if u.lastSavedGlobalEvent.db == db &&
+		u.lastSavedGlobalEvent.bucket == bucketKey &&
+		u.lastSavedGlobalEvent.proto == proto &&
+		timestamp <= u.lastSavedGlobalEvent.timestamp {
+		return
+	}
+
 	protoKey := []byte("__global_last_event_" + proto + "__")
 
-	_ = db.Update(func(tx *bolt.Tx) error {
-		b, err := tx.CreateBucketIfNotExists(u.dbBucketName())
+	err := db.Update(func(tx *bolt.Tx) error {
+		b, err := tx.CreateBucketIfNotExists(bucket)
 		if err != nil {
 			return err
 		}
@@ -5094,10 +5194,25 @@ func (u *User) saveGlobalLastEventTime(timestamp int64) {
 
 		return b.Put(protoKey, buf)
 	})
+	if err != nil {
+		logger.Debugf("global last event time flush failed: %v", err)
+
+		return
+	}
+
+	u.lastSavedGlobalEvent = savedGlobalEvent{
+		db:        db,
+		bucket:    bucketKey,
+		proto:     proto,
+		timestamp: timestamp,
+	}
 }
 
 func (u *User) getGlobalLastEventTime() int64 {
-	var timestamp int64
+	var (
+		timestamp   int64
+		fromPrimary bool
+	)
 
 	db := u.getDB()
 	if db == nil {
@@ -5105,15 +5220,18 @@ func (u *User) getGlobalLastEventTime() int64 {
 	}
 
 	proto := u.currentProtocol()
+	bucket := u.dbBucketName()
 	protoKey := []byte("__global_last_event_" + proto + "__")
 
 	_ = db.View(func(tx *bolt.Tx) error {
 		var v []byte
 
-		b := tx.Bucket(u.dbBucketName())
+		b := tx.Bucket(bucket)
 		if b != nil {
 			v = b.Get(protoKey)
-			if v == nil && proto == serviceMattermost {
+			if v != nil {
+				fromPrimary = true
+			} else if proto == serviceMattermost {
 				v = b.Get([]byte("__global_last_event__"))
 			}
 		}
@@ -5139,6 +5257,10 @@ func (u *User) getGlobalLastEventTime() int64 {
 
 		return nil
 	})
+
+	if fromPrimary && timestamp > 0 {
+		u.recordSavedGlobalLastEvent(db, string(bucket), proto, timestamp)
+	}
 
 	return timestamp
 }
