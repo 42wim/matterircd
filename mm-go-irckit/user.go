@@ -38,11 +38,7 @@ func NewUser(c Conn) *User {
 
 // NewUserNet creates a *User from a net.Conn connection.
 func NewUserNet(c net.Conn) *User {
-	return NewUser(&conn{
-		Conn:    c,
-		Encoder: irc.NewEncoder(c),
-		Decoder: irc.NewDecoder(c),
-	})
+	return NewUser(newConn(c))
 }
 
 const defaultCloseMsg = "Closed."
@@ -217,6 +213,8 @@ const (
 	writeQueueSize       = 4096
 	writeCloseDrainLimit = 250 * time.Millisecond
 	writeEnqueueTimeout  = 30 * time.Second
+	writeBatchFlushLimit = 64
+	inlineParamsCap      = 3
 )
 
 var decodeDrainTimeout = time.Second
@@ -227,8 +225,12 @@ var (
 )
 
 type outboundWrite struct {
-	msg     irc.Message
-	onFlush func(error)
+	msg       irc.Message
+	prefix    irc.Prefix
+	hasPrefix bool
+	paramsBuf [inlineParamsCap]string
+	paramsLen uint8
+	onFlush   func(error)
 }
 
 func (u *User) startWriteLoop() {
@@ -299,16 +301,23 @@ func (u *User) writeQueue() (chan outboundWrite, <-chan struct{}, <-chan struct{
 func (u *User) writeLoop(ch <-chan outboundWrite, stop <-chan struct{}, done chan<- struct{}) {
 	defer close(done)
 
-	var batchErr error
+	bf, _ := u.Conn.(bufferedFlusher)
+
+	var (
+		batchErr  error
+		dirty     bool
+		batchMsgs int
+		cur       outboundWrite
+	)
 
 	for {
 		select {
-		case item := <-ch:
+		case cur = <-ch:
 			if len(ch) <= cap(ch)/2 {
 				u.writeFullSince.Store(nil)
 			}
 
-			batchErr = u.processOutboundWrite(item, batchErr)
+			batchErr = u.processOutboundWrite(&cur, batchErr, bf, &dirty, &batchMsgs)
 		case <-stop:
 			if batchErr == nil {
 				if errPtr := u.lastWriteErr.Load(); errPtr != nil {
@@ -316,16 +325,70 @@ func (u *User) writeLoop(ch <-chan outboundWrite, stop <-chan struct{}, done cha
 				}
 			}
 
-			u.drainWriteQueue(ch, batchErr)
+			u.drainWriteQueue(ch, batchErr, bf, &dirty, &batchMsgs, &cur)
 
 			return
+		}
+
+		// Coalesce additional already-queued items into the write buffer and
+		// flush immediately once the queue empties or the batch limit is reached.
+		for dirty {
+			if batchMsgs >= writeBatchFlushLimit {
+				batchErr = u.flushBuffered(bf, batchErr, &dirty, &batchMsgs)
+				break
+			}
+
+			select {
+			case cur = <-ch:
+				if len(ch) <= cap(ch)/2 {
+					u.writeFullSince.Store(nil)
+				}
+
+				batchErr = u.processOutboundWrite(&cur, batchErr, bf, &dirty, &batchMsgs)
+			default:
+				batchErr = u.flushBuffered(bf, batchErr, &dirty, &batchMsgs)
+			}
 		}
 	}
 }
 
-func (u *User) processOutboundWrite(item outboundWrite, batchErr error) error {
+func materializeOutboundMsg(item *outboundWrite) *irc.Message {
+	if item.hasPrefix {
+		item.msg.Prefix = &item.prefix
+	}
+
+	if item.paramsLen > 0 {
+		item.msg.Params = item.paramsBuf[:item.paramsLen]
+	}
+
+	return &item.msg
+}
+
+func (u *User) flushBuffered(bf bufferedFlusher, batchErr error, dirty *bool, batchMsgs *int) error {
+	*dirty = false
+	*batchMsgs = 0
+
+	if batchErr != nil || bf == nil {
+		return batchErr
+	}
+
+	err := bf.Flush()
+	if err != nil {
+		u.recordWriteErr(err)
+		return err
+	}
+
+	return nil
+}
+
+func (u *User) processOutboundWrite(item *outboundWrite, batchErr error, bf bufferedFlusher, dirty *bool, batchMsgs *int) error {
 	if item.onFlush != nil {
+		if *dirty {
+			batchErr = u.flushBuffered(bf, batchErr, dirty, batchMsgs)
+		}
+
 		item.onFlush(batchErr)
+
 		return batchErr
 	}
 
@@ -333,40 +396,63 @@ func (u *User) processOutboundWrite(item outboundWrite, batchErr error) error {
 		return batchErr
 	}
 
-	return u.writeDirect(&item.msg)
+	msg := materializeOutboundMsg(item)
+
+	if bf == nil {
+		return u.writeDirectSanitized(msg)
+	}
+
+	if !*dirty {
+		u.setWriteDeadline()
+	}
+
+	logOutboundMessage(msg)
+
+	err := bf.EncodeBuffered(msg)
+	if err != nil {
+		u.recordWriteErr(err)
+
+		*dirty = false
+		*batchMsgs = 0
+
+		return err
+	}
+
+	*dirty = true
+	*batchMsgs++
+
+	return nil
 }
 
-func (u *User) drainWriteQueue(ch <-chan outboundWrite, batchErr error) {
+func (u *User) drainWriteQueue(ch <-chan outboundWrite, batchErr error, bf bufferedFlusher, dirty *bool, batchMsgs *int, cur *outboundWrite) {
 	for {
 		select {
-		case item := <-ch:
-			if item.onFlush != nil {
-				item.onFlush(batchErr)
-				continue
-			}
-
-			if batchErr != nil {
-				continue
-			}
-
-			err := u.writeDirect(&item.msg)
-			if err != nil {
-				batchErr = err
-				continue
-			}
+		case *cur = <-ch:
+			batchErr = u.processOutboundWrite(cur, batchErr, bf, dirty, batchMsgs)
 		default:
+			if *dirty {
+				_ = u.flushBuffered(bf, batchErr, dirty, batchMsgs)
+			}
+
 			return
 		}
 	}
 }
 
-func (u *User) writeDirect(msg *irc.Message) error {
-	err := u.encodeLocked(msg)
+func (u *User) recordWriteErr(err error) {
 	if err != nil && u.lastWriteErr.CompareAndSwap(nil, &err) {
 		// Close the underlying Conn (not User.Close, which waits for writeLoop)
 		// so the read loop observes EOF/closed and triggers disconnect cleanup.
 		_ = u.Conn.Close()
 	}
+}
+
+func (u *User) writeDirectSanitized(msg *irc.Message) error {
+	u.setWriteDeadline()
+	logOutboundMessage(msg)
+
+	err := u.Conn.Encode(msg)
+	u.recordWriteErr(err)
 
 	return err
 }
@@ -405,12 +491,19 @@ func (u *User) prepareOutboundMessage(item *outboundWrite) error {
 	}
 
 	if item.msg.Prefix != nil {
-		prefixCopy := *item.msg.Prefix
-		item.msg.Prefix = &prefixCopy
+		item.prefix = *item.msg.Prefix
+		item.hasPrefix = true
+		item.msg.Prefix = nil
 	}
 
-	if len(item.msg.Params) > 0 {
-		item.msg.Params = append([]string(nil), item.msg.Params...)
+	if n := len(item.msg.Params); n > 0 {
+		if n <= inlineParamsCap {
+			copy(item.paramsBuf[:], item.msg.Params)
+			item.paramsLen = uint8(n)
+			item.msg.Params = nil
+		} else {
+			item.msg.Params = append([]string(nil), item.msg.Params...)
+		}
 	}
 
 	item.msg.Trailing = sanitizeIRCTrailing(strings.TrimRight(item.msg.Trailing, " \t\r\n"))
@@ -654,26 +747,70 @@ func (u *User) Encode(msgs ...*irc.Message) error {
 	defer u.writeMu.Unlock()
 
 	ch, stop, ctxDone := u.writeQueue()
+	if ch != nil {
+		for _, msg := range msgs {
+			if msg == nil {
+				continue
+			}
+
+			err := u.enqueueLocked(ch, stop, ctxDone, outboundWrite{msg: *msg})
+			if err != nil {
+				return err
+			}
+		}
+
+		return nil
+	}
+
+	if bf, ok := u.Conn.(bufferedFlusher); ok {
+		return u.encodeSyncBuffered(bf, msgs)
+	}
 
 	for _, msg := range msgs {
 		if msg == nil {
 			continue
 		}
 
-		var err error
-		if ch != nil {
-			err = u.enqueueLocked(ch, stop, ctxDone, outboundWrite{msg: *msg})
-		} else {
-			u.encodeMsg = *msg
-			err = u.encodeLocked(&u.encodeMsg)
-		}
+		u.encodeMsg = *msg
 
+		err := u.encodeLocked(&u.encodeMsg)
 		if err != nil {
 			return err
 		}
 	}
 
 	return nil
+}
+
+func (u *User) encodeSyncBuffered(bf bufferedFlusher, msgs []*irc.Message) error {
+	wrote := false
+
+	for _, msg := range msgs {
+		if msg == nil {
+			continue
+		}
+
+		if !wrote {
+			u.setWriteDeadline()
+
+			wrote = true
+		}
+
+		u.encodeMsg = *msg
+		u.encodeMsg.Trailing = sanitizeIRCTrailing(strings.TrimRight(u.encodeMsg.Trailing, " \t\r\n"))
+		logOutboundMessage(&u.encodeMsg)
+
+		err := bf.EncodeBuffered(&u.encodeMsg)
+		if err != nil {
+			return err
+		}
+	}
+
+	if !wrote {
+		return nil
+	}
+
+	return bf.Flush()
 }
 
 // encodeLines writes all newline-delimited lines of text using base as the template
@@ -689,6 +826,14 @@ func (u *User) encodeLines(base irc.Message, text string, isAction bool) error {
 
 	ch, stop, ctxDone := u.writeQueue()
 
+	var bf bufferedFlusher
+	if ch == nil {
+		bf, _ = u.Conn.(bufferedFlusher)
+		if bf != nil {
+			u.setWriteDeadline()
+		}
+	}
+
 	for {
 		line, rest, found := strings.Cut(text, "\n")
 
@@ -701,9 +846,16 @@ func (u *User) encodeLines(base irc.Message, text string, isAction bool) error {
 		base.Trailing = line
 
 		var err error
-		if ch != nil {
+
+		switch {
+		case ch != nil:
 			err = u.enqueueLocked(ch, stop, ctxDone, outboundWrite{msg: base})
-		} else {
+		case bf != nil:
+			u.encodeMsg = base
+			u.encodeMsg.Trailing = sanitizeIRCTrailing(strings.TrimRight(u.encodeMsg.Trailing, " \t\r\n"))
+			logOutboundMessage(&u.encodeMsg)
+			err = bf.EncodeBuffered(&u.encodeMsg)
+		default:
 			u.encodeMsg = base
 			err = u.encodeLocked(&u.encodeMsg)
 		}
@@ -713,6 +865,10 @@ func (u *User) encodeLines(base irc.Message, text string, isAction bool) error {
 		}
 
 		if !found {
+			if bf != nil {
+				return bf.Flush()
+			}
+
 			return nil
 		}
 
@@ -720,35 +876,43 @@ func (u *User) encodeLines(base irc.Message, text string, isAction bool) error {
 	}
 }
 
-func (u *User) encodeLocked(msg *irc.Message) error {
-	msg.Trailing = sanitizeIRCTrailing(strings.TrimRight(msg.Trailing, " \t\r\n"))
-
+func (u *User) setWriteDeadline() {
 	err := u.SetWriteDeadline(time.Now().Add(writeTimeout))
 	if err != nil {
 		logger.Warnf("failed to set write deadline for %s: %v", u.Nick, err)
 	}
+}
 
+func logOutboundMessage(msg *irc.Message) {
 	// msg.String() and isSensitiveServiceMsg() allocate, skip them when nobody reads the log.
-	if logger.Logger.IsLevelEnabled(logrus.DebugLevel) {
-		if isSensitiveServiceMsg(msg) {
-			logger.Debugf("-> %s %s %s", msg.Command, msg.Name, "[credentials redacted]")
+	if !logger.Logger.IsLevelEnabled(logrus.DebugLevel) {
+		return
+	}
 
-			return u.Conn.Encode(msg)
-		}
+	if isSensitiveServiceMsg(msg) {
+		logger.Debugf("-> %s %s %s", msg.Command, msg.Name, "[credentials redacted]")
+		return
+	}
 
-		switch msg.Command {
-		case irc.PONG, irc.TOPIC:
+	switch msg.Command {
+	case irc.PONG, irc.TOPIC:
+		logger.Tracef("-> %q", msg.String())
+	case irc.RPL_ENDOFBANLIST, irc.RPL_NAMREPLY, irc.RPL_WHOREPLY:
+		logger.Tracef("-> %q", msg.String())
+	default:
+		if strings.Contains(strings.ToLower(msg.Command), "+typing=") {
 			logger.Tracef("-> %q", msg.String())
-		case irc.RPL_ENDOFBANLIST, irc.RPL_NAMREPLY, irc.RPL_WHOREPLY:
-			logger.Tracef("-> %q", msg.String())
-		default:
-			if strings.Contains(strings.ToLower(msg.Command), "+typing=") {
-				logger.Tracef("-> %q", msg.String())
-			} else {
-				logger.Debugf("-> %q", msg.String())
-			}
+		} else {
+			logger.Debugf("-> %q", msg.String())
 		}
 	}
+}
+
+func (u *User) encodeLocked(msg *irc.Message) error {
+	msg.Trailing = sanitizeIRCTrailing(strings.TrimRight(msg.Trailing, " \t\r\n"))
+
+	u.setWriteDeadline()
+	logOutboundMessage(msg)
 
 	return u.Conn.Encode(msg)
 }

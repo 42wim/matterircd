@@ -1,11 +1,18 @@
 package irckit
 
 import (
+	"bufio"
 	"net"
 	"strings"
 	"time"
 
 	"github.com/sorcix/irc"
+)
+
+const (
+	// ircMaxLineLength matches sorcix/irc's maxLength (bytes before "\r\n").
+	ircMaxLineLength = 16384
+	ircWriteBufSize  = 16 * 1024
 )
 
 // Conn abstracts the encoding/decoding and sending/receiving when speaking IRC.
@@ -21,10 +28,133 @@ type Conn interface {
 	SetWriteDeadline(t time.Time) error
 }
 
+// bufferedFlusher is optionally implemented by Conn implementations that buffer
+// outbound wire bytes and flush bursts to the underlying connection.
+type bufferedFlusher interface {
+	EncodeBuffered(m *irc.Message) error
+	Flush() error
+}
+
 type conn struct {
 	net.Conn
-	*irc.Encoder
 	*irc.Decoder
+
+	bw *bufio.Writer
+}
+
+func newConn(c net.Conn) *conn {
+	return &conn{
+		Conn:    c,
+		Decoder: irc.NewDecoder(c),
+		bw:      bufio.NewWriterSize(c, ircWriteBufSize),
+	}
+}
+
+// Encode formats m directly into the connection write buffer and flushes it in
+// a single underlying write, avoiding per-message bytes.Buffer allocations and
+// split CRLF writes.
+func (c *conn) Encode(m *irc.Message) error {
+	err := c.EncodeBuffered(m)
+	if err != nil {
+		return err
+	}
+
+	return c.Flush()
+}
+
+// EncodeBuffered formats m into the connection write buffer without flushing.
+// Callers must invoke Flush to ensure bytes are written to the network.
+func (c *conn) EncodeBuffered(m *irc.Message) error {
+	if m == nil {
+		return nil
+	}
+
+	if c.bw == nil {
+		c.bw = bufio.NewWriterSize(c.Conn, ircWriteBufSize)
+	}
+
+	return writeIRCMessage(c.bw, m)
+}
+
+// Flush writes any buffered bytes to the underlying net.Conn.
+func (c *conn) Flush() error {
+	if c.bw == nil {
+		return nil
+	}
+
+	return c.bw.Flush()
+}
+
+type ircLineWriter struct {
+	bw  *bufio.Writer
+	rem int
+	err error
+}
+
+func (w *ircLineWriter) writeByte(b byte) {
+	if w.err != nil || w.rem <= 0 {
+		return
+	}
+
+	w.err = w.bw.WriteByte(b)
+	w.rem--
+}
+
+func (w *ircLineWriter) writeString(s string) {
+	if w.err != nil || w.rem <= 0 || len(s) == 0 {
+		return
+	}
+
+	if len(s) > w.rem {
+		s = s[:w.rem]
+	}
+
+	_, w.err = w.bw.WriteString(s)
+	w.rem -= len(s)
+}
+
+// writeIRCMessage writes m in exact sorcix/irc wire format (truncated at
+// ircMaxLineLength bytes before "\r\n") directly into bw with zero allocations.
+func writeIRCMessage(bw *bufio.Writer, m *irc.Message) error {
+	w := ircLineWriter{bw: bw, rem: ircMaxLineLength}
+
+	if p := m.Prefix; p != nil {
+		w.writeByte(':')
+		w.writeString(p.Name)
+
+		if len(p.User) > 0 {
+			w.writeByte('!')
+			w.writeString(p.User)
+		}
+
+		if len(p.Host) > 0 {
+			w.writeByte('@')
+			w.writeString(p.Host)
+		}
+
+		w.writeByte(' ')
+	}
+
+	w.writeString(m.Command)
+
+	for _, param := range m.Params {
+		w.writeByte(' ')
+		w.writeString(param)
+	}
+
+	if len(m.Trailing) > 0 || m.EmptyTrailing {
+		w.writeByte(' ')
+		w.writeByte(':')
+		w.writeString(m.Trailing)
+	}
+
+	if w.err != nil {
+		return w.err
+	}
+
+	_, err := bw.WriteString("\r\n")
+
+	return err
 }
 
 // resolveHost will convert an IP to a Hostname, but fall back to IP on error.
