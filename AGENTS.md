@@ -50,6 +50,22 @@
 - Comments: Document only intent, invariants, protocol quirks, and non-obvious constraints. Do not restate obvious code.
 - Consistency: Match the existing package conventions for naming, options, error handling, and method signatures.
 
+## Performance & Profiling Workflow
+
+For performance or profiling-driven changes, ground every claim in measured before-and-after numbers and verify there are no behavioral or resource regressions:
+
+1. **Capture a baseline before editing:**
+   - Run `matterircd` with `-profile` under a representative workload, wait until startup and history replay settle into steady state, and run `make profiling-capture MATTERIRCD_PROFILING_DIR=~/tmp/pprof-<baseline>` (this saves `version.txt`, `cpu.pb.gz`, `heap1.pb.gz`, `heap2.pb.gz`, `trace.out`, `mutex.pb.gz`, `block.pb.gz`, and `goroutines.txt`). When iterating sequentially on the same base commit and workload, the previous merged fix's post-change capture may be reused as the next baseline.
+   - For hot-path micro-optimizations (parsers, formatters, event decoders), also capture baseline benchmarks with `go test -run='^$' -bench=<Pattern> -benchmem -count=5 ./<pkg>`.
+2. **Capture post-change profiles and compare facts & numbers:**
+   - Rebuild and restart `matterircd` under the same workload and steady-state point, then run `make profiling-capture MATTERIRCD_PROFILING_DIR=~/tmp/pprof-<change>`.
+   - Compare before vs after using `go tool pprof` (`-top`, `-diff_base`, `-alloc_space`, `-inuse_space`, `-sample_index=contentions`/`delay`), `go tool trace`, `goroutines.txt`, `version.txt`, and `-benchmem` output. Report concrete measured deltas in the PR's `## Performance / Profiling Results` section and distinguish deterministic metrics (allocations, lock contentions, timer wakeups) from noisy metrics (e.g., network RTT).
+3. **Verify minimal to zero regression before finalizing:**
+   - **Behavior & fallback tests:** Add unit tests covering both the new fast path and every fallback or edge case (nil/empty inputs, config toggles, special post/event types, and protocol invariants such as `mm-go-irckit` side effects on hidden events).
+   - **Concurrency & static checks:** Run `go test -race ./...` and `golangci-lint run` on all affected packages, confirming zero race warnings and zero lint issues.
+   - **Profile sanity check:** Confirm the post-change capture shows no unexpected growth in `goroutines.txt`, steady-state `inuse_space`, or new lock/block contention hotspots.
+   - **Compatibility:** Preserve public APIs, IRC/chat protocol fidelity, and cross-bridge consistency (`bridge/mattermost` as reference).
+
 ## Bridge Consistency (Mattermost as Reference)
 
 - `bridge/mattermost` is the reference bridge. `bridge/matrix` and `bridge/slack` should follow it for structure, behaviour, logging, and config options as closely as possible.
