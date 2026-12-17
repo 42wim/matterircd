@@ -17,12 +17,17 @@ const (
 
 var antiIdleWakeCooldown = minAntiIdleInterval
 
-type selfStatusKind int32
+type selfStatusKind uint8
 
 const (
 	selfStatusUnknown selfStatusKind = iota
 	selfStatusOnline
 	selfStatusNonOnline
+)
+
+const (
+	selfStatusKindBits = 2
+	selfStatusKindMask = (1 << selfStatusKindBits) - 1
 )
 
 // baseStatus extracts the lowercase status token before any custom message or
@@ -48,11 +53,30 @@ func classifySelfStatus(raw string) selfStatusKind {
 }
 
 func (u *User) setSelfStatus(status string) {
-	u.selfStatus.Store(int32(classifySelfStatus(status)))
+	kind := uint64(classifySelfStatus(status))
+
+	for {
+		cur := u.selfStatus.Load()
+		next := ((cur>>selfStatusKindBits)+1)<<selfStatusKindBits | kind
+
+		if u.selfStatus.CompareAndSwap(cur, next) {
+			return
+		}
+	}
+}
+
+func (u *User) selfStatusToken() uint64 {
+	return u.selfStatus.Load()
+}
+
+func (u *User) setSelfStatusIfUnchanged(token uint64, status string) bool {
+	next := ((token>>selfStatusKindBits)+1)<<selfStatusKindBits | uint64(classifySelfStatus(status))
+
+	return u.selfStatus.CompareAndSwap(token, next)
 }
 
 func (u *User) getSelfStatus() selfStatusKind {
-	return selfStatusKind(u.selfStatus.Load())
+	return selfStatusKind(u.selfStatus.Load() & selfStatusKindMask)
 }
 
 func (u *User) touchActivity() {
@@ -70,6 +94,21 @@ func (u *User) wakeAntiIdle() {
 	}
 }
 
+// recoversRemoteAway reports whether remote "away" with SyncAwayStatus=false
+// should be treated as an automatic idle state rather than a manual away:
+// ActivityRefresher bridges preserve manual away server-side, and
+// ConnectPresenceSetter bridges (e.g. Matrix) use "unavailable" as an
+// automatic idle presence without a manual away flag.
+func recoversRemoteAway(br bridge.Bridger) bool {
+	if _, ok := br.(bridge.ActivityRefresher); ok {
+		return true
+	}
+
+	setter, ok := br.(bridge.ConnectPresenceSetter)
+
+	return ok && setter.SetOnlineOnConnect()
+}
+
 func (u *User) syncInitialSelfStatus(br bridge.Bridger) {
 	u.away.Store(false)
 	u.setSelfStatus("")
@@ -85,10 +124,9 @@ func (u *User) syncInitialSelfStatus(br bridge.Bridger) {
 
 	// Do not lock out anti-idle on initial "offline" at login time (presence may
 	// not have propagated yet), or on remote "away" when SyncAwayStatus is off
-	// and the bridge implements ActivityRefresher (non-manual heartbeat that
-	// preserves manual away while recovering from automatic away).
-	_, refreshes := br.(bridge.ActivityRefresher)
-	if base != "" && base != statusOffline && (syncAway || !refreshes || base != statusAway) {
+	// and the bridge recovers from automatic idle away.
+	recovers := recoversRemoteAway(br)
+	if base != "" && base != statusOffline && (syncAway || !recovers || base != statusAway) {
 		u.setSelfStatus(base)
 	}
 

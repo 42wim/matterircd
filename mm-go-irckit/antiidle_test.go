@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -713,4 +714,415 @@ func TestFlushPendingInitialStatusAfterUsersLoaded(t *testing.T) {
 	// Flushing again does not emit a duplicate notice.
 	u.flushPendingInitialStatus(br)
 	assert.Empty(t, rc.take())
+}
+
+type connectPresenceTestBridge struct {
+	*replayTestBridge
+
+	mu         sync.Mutex
+	status     string
+	onStatus   func()
+	onSet      func()
+	setErr     error
+	setOnline  bool
+	setCalls   int
+	lastStatus string
+}
+
+func (b *connectPresenceTestBridge) StatusUser(_ context.Context, _ string) (string, error) {
+	b.mu.Lock()
+	status := b.status
+	cb := b.onStatus
+	b.mu.Unlock()
+
+	if cb != nil {
+		cb()
+	}
+
+	return status, nil
+}
+
+func (b *connectPresenceTestBridge) SetStatus(_ context.Context, status string) error {
+	b.mu.Lock()
+	b.setCalls++
+	b.lastStatus = status
+	cb := b.onSet
+	err := b.setErr
+	b.mu.Unlock()
+
+	if cb != nil {
+		cb()
+	}
+
+	return err
+}
+
+func (b *connectPresenceTestBridge) calls() (int, string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	return b.setCalls, b.lastStatus
+}
+
+func (b *connectPresenceTestBridge) SetOnlineOnConnect() bool {
+	return b.setOnline
+}
+
+func TestConnectPresenceSetterOfflineToOnline(t *testing.T) {
+	t.Run("connect sets online when offline and not away", func(t *testing.T) {
+		br := &connectPresenceTestBridge{
+			replayTestBridge: &replayTestBridge{protocol: serviceMatrix},
+			status:           statusOffline,
+			setOnline:        true,
+		}
+		u, rc := newRecordingTestUserBridge(t, "", br.replayTestBridge)
+		u.br = br
+		u.usersLoadDone.Store(true)
+
+		u.captureInitialOwnStatus(br)
+
+		assert.Equal(t, 1, br.setCalls)
+		assert.Equal(t, statusOnline, br.lastStatus)
+		assert.Equal(t, selfStatusOnline, u.getSelfStatus())
+		assert.Contains(t, rc.take(), ":[matrix] NOTICE * :*** Remote status: \x02\x0303online\x03\x02")
+	})
+
+	t.Run("reconnect preserves custom status when transitioning offline to online", func(t *testing.T) {
+		br := &connectPresenceTestBridge{
+			replayTestBridge: &replayTestBridge{protocol: serviceMatrix},
+			status:           "offline (Last online 2 hr. ago, local time: 06:10): Working",
+			setOnline:        true,
+		}
+		u, rc := newRecordingTestUserBridge(t, "", br.replayTestBridge)
+		u.br = br
+
+		u.dispatchEvent(&bridge.Event{Type: "reconnect", Data: &bridge.ReconnectEvent{}})
+
+		assert.Equal(t, 1, br.setCalls)
+		assert.Equal(t, statusOnline, br.lastStatus)
+		assert.Contains(t, rc.take(), ":[matrix] NOTICE * :*** Remote status: \x02\x0303online\x03\x02: Working")
+	})
+
+	t.Run("preserves remote away status when SyncAwayStatus is true", func(t *testing.T) {
+		br := &connectPresenceTestBridge{
+			replayTestBridge: &replayTestBridge{protocol: serviceMatrix},
+			status:           statusAway,
+			setOnline:        true,
+		}
+		u, rc := newRecordingTestUserBridge(t, "SyncAwayStatus = true\n", br.replayTestBridge)
+		u.br = br
+
+		u.notifyOwnStatus(t.Context())
+
+		assert.Equal(t, 0, br.setCalls)
+		assert.Contains(t, rc.take(), ":[matrix] NOTICE * :*** Remote status: \x02\x0353away\x03\x02")
+	})
+
+	t.Run("sets online on remote away when SyncAwayStatus is false", func(t *testing.T) {
+		br := &connectPresenceTestBridge{
+			replayTestBridge: &replayTestBridge{protocol: serviceMatrix},
+			status:           "away (Last online 1 hr. ago): Working",
+			setOnline:        true,
+		}
+		u, rc := newRecordingTestUserBridge(t, "SyncAwayStatus = false\n", br.replayTestBridge)
+		u.br = br
+
+		u.notifyOwnStatus(t.Context())
+
+		assert.Equal(t, 1, br.setCalls)
+		assert.Equal(t, statusOnline, br.lastStatus)
+		assert.Equal(t, selfStatusOnline, u.getSelfStatus())
+		assert.Contains(t, rc.take(), ":[matrix] NOTICE * :*** Remote status: \x02\x0303online\x03\x02: Working")
+	})
+
+	t.Run("skips online update on remote away when locally IRC away", func(t *testing.T) {
+		br := &connectPresenceTestBridge{
+			replayTestBridge: &replayTestBridge{protocol: serviceMatrix},
+			status:           statusAway,
+			setOnline:        true,
+		}
+		u, rc := newRecordingTestUserBridge(t, "SyncAwayStatus = false\n", br.replayTestBridge)
+		u.br = br
+		u.away.Store(true)
+
+		u.notifyOwnStatus(t.Context())
+
+		assert.Equal(t, 0, br.setCalls)
+		assert.Contains(t, rc.take(), ":[matrix] NOTICE * :*** Remote status: \x02\x0353away\x03\x02")
+	})
+
+	t.Run("remote away with SyncAwayStatus=false does not lock out anti-idle and wakes it", func(t *testing.T) {
+		br := &connectPresenceTestBridge{
+			replayTestBridge: &replayTestBridge{protocol: serviceMatrix},
+			status:           statusAway,
+			setOnline:        true,
+		}
+		u, _ := newRecordingTestUserBridge(t, "SyncAwayStatus = false\n[matrix]\nAntiIdle = true\nAntiIdleInterval = 180\n", br.replayTestBridge)
+		u.br = br
+
+		u.syncInitialSelfStatus(br)
+		assert.False(t, u.away.Load())
+		assert.False(t, u.shouldSkipAntiIdle())
+
+		u.handleSelfStatusChangeEvent(&bridge.StatusChangeEvent{
+			UserID: br.GetMe().User,
+			Status: statusAway,
+		})
+		assert.False(t, u.away.Load())
+		assert.False(t, u.shouldSkipAntiIdle())
+
+		select {
+		case <-u.antiIdleWake:
+		default:
+			t.Fatal("expected anti-idle wake on remote away with SyncAwayStatus=false")
+		}
+	})
+
+	t.Run("skips online update when locally IRC away on reconnect", func(t *testing.T) {
+		br := &connectPresenceTestBridge{
+			replayTestBridge: &replayTestBridge{protocol: serviceMatrix},
+			status:           statusOffline,
+			setOnline:        true,
+		}
+		u, rc := newRecordingTestUserBridge(t, "", br.replayTestBridge)
+		u.br = br
+		u.away.Store(true)
+
+		u.notifyOwnStatus(t.Context())
+
+		assert.Equal(t, 0, br.setCalls)
+		assert.Contains(t, rc.take(), ":[matrix] NOTICE * :*** Remote status: \x02\x0314offline\x03\x02")
+	})
+
+	t.Run("retries asynchronously without blocking when statusMu is held", func(t *testing.T) {
+		br := &connectPresenceTestBridge{
+			replayTestBridge: &replayTestBridge{protocol: serviceMatrix},
+			status:           statusOffline,
+			setOnline:        true,
+		}
+		u, rc := newRecordingTestUserBridge(t, "", br.replayTestBridge)
+		u.br = br
+
+		defer u.stopSyncWorkers()
+
+		u.statusMu.Lock()
+
+		// Overlapping reconnect notices must neither block nor emit stale offline.
+		u.notifyOwnStatus(t.Context())
+		u.notifyOwnStatus(t.Context())
+
+		calls, _ := br.calls()
+		assert.Equal(t, 0, calls)
+		assert.Empty(t, rc.take())
+
+		u.statusMu.Unlock()
+
+		assert.Eventually(t, func() bool {
+			c, last := br.calls()
+
+			return c == 1 && last == statusOnline
+		}, time.Second, 5*time.Millisecond)
+
+		assert.Eventually(t, func() bool {
+			return strings.Contains(rc.take(), ":[matrix] NOTICE * :*** Remote status: \x02\x0303online\x03\x02")
+		}, time.Second, 5*time.Millisecond)
+	})
+
+	t.Run("retry respects local IRC away set while statusMu was held", func(t *testing.T) {
+		br := &connectPresenceTestBridge{
+			replayTestBridge: &replayTestBridge{protocol: serviceMatrix},
+			status:           statusOffline,
+			setOnline:        true,
+		}
+		u, rc := newRecordingTestUserBridge(t, "", br.replayTestBridge)
+		u.br = br
+
+		defer u.stopSyncWorkers()
+
+		u.statusMu.Lock()
+		u.notifyOwnStatus(t.Context())
+		u.away.Store(true)
+		u.statusMu.Unlock()
+
+		assert.Eventually(t, func() bool {
+			return strings.Contains(rc.take(), ":[matrix] NOTICE * :*** Remote status: \x02\x0314offline\x03\x02")
+		}, time.Second, 5*time.Millisecond)
+
+		calls, _ := br.calls()
+		assert.Equal(t, 0, calls)
+	})
+
+	t.Run("retry exits promptly on session cancel while statusMu is held", func(t *testing.T) {
+		br := &connectPresenceTestBridge{
+			replayTestBridge: &replayTestBridge{protocol: serviceMatrix},
+			status:           statusOffline,
+			setOnline:        true,
+		}
+		u, _ := newRecordingTestUserBridge(t, "", br.replayTestBridge)
+		u.br = br
+
+		u.statusMu.Lock()
+		defer u.statusMu.Unlock()
+
+		u.notifyOwnStatus(t.Context())
+		assert.True(t, u.statusRetryPending.Load())
+
+		done := make(chan struct{})
+
+		go func() {
+			defer close(done)
+
+			u.stopSyncWorkers()
+		}()
+
+		select {
+		case <-done:
+		case <-time.After(time.Second):
+			t.Fatal("stopSyncWorkers blocked waiting on statusMu")
+		}
+
+		assert.False(t, u.statusRetryPending.Load())
+
+		calls, _ := br.calls()
+		assert.Equal(t, 0, calls)
+	})
+
+	t.Run("retry rechecks quitting after StatusUser before SetStatus", func(t *testing.T) {
+		var u *User
+
+		br := &connectPresenceTestBridge{
+			replayTestBridge: &replayTestBridge{protocol: serviceMatrix},
+			status:           statusOffline,
+			setOnline:        true,
+		}
+		u, rc := newRecordingTestUserBridge(t, "", br.replayTestBridge)
+		u.br = br
+
+		defer u.stopSyncWorkers()
+
+		u.statusMu.Lock()
+		u.notifyOwnStatus(t.Context())
+
+		br.mu.Lock()
+		br.onStatus = func() {
+			u.quitting.Store(true)
+		}
+		br.mu.Unlock()
+
+		u.statusMu.Unlock()
+
+		assert.Eventually(t, func() bool {
+			return !u.statusRetryPending.Load()
+		}, time.Second, 5*time.Millisecond)
+
+		calls, _ := br.calls()
+		assert.Equal(t, 0, calls)
+		assert.Empty(t, rc.take())
+	})
+
+	t.Run("captureInitialOwnStatus retries on contention and defers notice until users loaded", func(t *testing.T) {
+		br := &connectPresenceTestBridge{
+			replayTestBridge: &replayTestBridge{protocol: serviceMatrix},
+			status:           statusOffline,
+			setOnline:        true,
+		}
+		u, rc := newRecordingTestUserBridge(t, "", br.replayTestBridge)
+		u.br = br
+
+		defer u.stopSyncWorkers()
+
+		u.statusMu.Lock()
+		u.captureInitialOwnStatus(br)
+		assert.True(t, u.statusRetryPending.Load())
+		u.statusMu.Unlock()
+
+		assert.Eventually(t, func() bool {
+			c, last := br.calls()
+
+			return c == 1 && last == statusOnline && u.pendingInitialStatus.Load() != nil
+		}, time.Second, 5*time.Millisecond)
+
+		// Must remain buffered until users finish loading.
+		assert.Empty(t, rc.take())
+
+		u.usersLoadDone.Store(true)
+		u.flushPendingInitialStatus(br)
+		assert.Contains(t, rc.take(), ":[matrix] NOTICE * :*** Remote status: \x02\x0303online\x03\x02")
+	})
+
+	t.Run("status event received during in-flight SetStatus is not overwritten", func(t *testing.T) {
+		var u *User
+
+		br := &connectPresenceTestBridge{
+			replayTestBridge: &replayTestBridge{protocol: serviceMatrix},
+			status:           statusOffline,
+			setOnline:        true,
+		}
+		u, _ = newRecordingTestUserBridge(t, "", br.replayTestBridge)
+		u.br = br
+
+		defer u.stopSyncWorkers()
+
+		br.mu.Lock()
+		br.onSet = func() {
+			u.handleSelfStatusChangeEvent(&bridge.StatusChangeEvent{
+				UserID: br.GetMe().User,
+				Status: statusOffline,
+			})
+		}
+		br.mu.Unlock()
+
+		u.statusMu.Lock()
+		u.notifyOwnStatus(t.Context())
+		u.statusMu.Unlock()
+
+		assert.Eventually(t, func() bool {
+			return !u.statusRetryPending.Load()
+		}, time.Second, 5*time.Millisecond)
+
+		assert.Equal(t, selfStatusNonOnline, u.getSelfStatus())
+		assert.True(t, u.shouldSkipAntiIdle())
+	})
+
+	t.Run("keeps offline status when SetStatus returns error", func(t *testing.T) {
+		br := &connectPresenceTestBridge{
+			replayTestBridge: &replayTestBridge{protocol: serviceMatrix},
+			status:           statusOffline,
+			setOnline:        true,
+			setErr:           errors.New("presence disabled"),
+		}
+		u, rc := newRecordingTestUserBridge(t, "", br.replayTestBridge)
+		u.br = br
+
+		u.notifyOwnStatus(t.Context())
+
+		assert.Equal(t, 1, br.setCalls)
+		assert.Contains(t, rc.take(), ":[matrix] NOTICE * :*** Remote status: \x02\x0314offline\x03\x02")
+	})
+
+	t.Run("does not set online when bridge opts out", func(t *testing.T) {
+		br := &connectPresenceTestBridge{
+			replayTestBridge: &replayTestBridge{protocol: serviceMattermost},
+			status:           statusOffline,
+			setOnline:        false,
+		}
+		u, rc := newRecordingTestUserBridge(t, "", br.replayTestBridge)
+		u.br = br
+
+		u.notifyOwnStatus(t.Context())
+
+		assert.Equal(t, 0, br.setCalls)
+		assert.Contains(t, rc.take(), ":Mattermost NOTICE * :*** Remote status: \x02\x0314offline\x03\x02")
+	})
+}
+
+func TestOnlineStatusFromStatus(t *testing.T) {
+	assert.Equal(t, "online", onlineStatusFromStatus("offline"))
+	assert.Equal(t, "online", onlineStatusFromStatus("offline (Last online 3 hr. ago)"))
+	assert.Equal(t, "online: Working", onlineStatusFromStatus("offline: Working"))
+	assert.Equal(t, "online: Working", onlineStatusFromStatus("offline (Last online 3 hr. ago, local time: 06:10): Working"))
+	assert.Equal(t, "online", onlineStatusFromStatus("away"))
+	assert.Equal(t, "online", onlineStatusFromStatus("away (Last online 1 hr. ago)"))
+	assert.Equal(t, "online: Working", onlineStatusFromStatus("away: Working"))
+	assert.Equal(t, "online: Working", onlineStatusFromStatus("away (Last online 1 hr. ago, local time: 06:10): Working"))
 }

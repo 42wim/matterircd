@@ -2,10 +2,13 @@ package matrix
 
 import (
 	"context"
+	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -257,4 +260,103 @@ func TestMatrixEventIDNormalizationAndLastSent(t *testing.T) {
 	assert.Equal(t, roomID.String(), m.GetPostChannelID(t.Context(), v4Body))
 	assert.Equal(t, roomID.String(), m.GetPostChannelID(t.Context(), v4ID))
 	assert.Equal(t, []string{"[@@" + v4ID + "] #general: hello"}, m.GetLastSentMsgs())
+}
+
+func TestMatrixSetStatusPreservesCustomStatusAndOnlineOnConnect(t *testing.T) {
+	var (
+		mu       sync.Mutex
+		putBody  []byte
+		putCount int
+	)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+
+		switch r.URL.Path {
+		case "/_matrix/client/v3/account/whoami":
+			_, _ = w.Write([]byte(`{"user_id":"@alice:example.org","device_id":"DEV1"}`))
+		case "/_matrix/client/v3/presence/@alice:example.org/status":
+			if r.Method == http.MethodGet {
+				_, _ = w.Write([]byte(`{"presence":"offline","status_msg":"In a meeting"}`))
+
+				return
+			}
+
+			if r.Method == http.MethodPut {
+				body, _ := io.ReadAll(r.Body)
+
+				mu.Lock()
+				putBody = body
+				putCount++
+				mu.Unlock()
+
+				_, _ = w.Write([]byte(`{}`))
+
+				return
+			}
+		case "/_matrix/client/v3/sync":
+			<-r.Context().Done()
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	mc, err := matrixclient.New(ctx, matrixclient.Credentials{
+		Server: srv.URL,
+		Token:  "test-token",
+	}, nil)
+	if err != nil {
+		t.Fatalf("matrixclient.New failed: %v", err)
+	}
+
+	defer mc.Logout()
+
+	userInfoCache, _ := lru.New[id.UserID, cachedUser](16)
+	resolveCache, _ := lru.New[string, id.UserID](16)
+	m := &Matrix{
+		mc:               mc,
+		cfg:              loadTestConfig(t, ""),
+		ctx:              ctx,
+		userInfoCache:    userInfoCache,
+		userResolveCache: resolveCache,
+	}
+
+	var setter bridge.ConnectPresenceSetter = m
+	assert.True(t, setter.SetOnlineOnConnect())
+
+	me := m.GetMe()
+
+	status, err := m.StatusUser(t.Context(), me.User)
+	if err != nil {
+		t.Fatalf("StatusUser failed: %v", err)
+	}
+
+	assert.Equal(t, "offline: In a meeting", status)
+
+	err = m.SetStatus(t.Context(), matrixclient.StatusOnline)
+	if err != nil {
+		t.Fatalf("SetStatus failed: %v", err)
+	}
+
+	mu.Lock()
+	gotCount := putCount
+
+	gotBody := append([]byte(nil), putBody...)
+	mu.Unlock()
+
+	assert.Equal(t, 1, gotCount)
+
+	var req map[string]any
+
+	err = json.Unmarshal(gotBody, &req)
+	if err != nil {
+		t.Fatalf("unmarshal presence PUT body: %v", err)
+	}
+
+	assert.Equal(t, "online", req["presence"])
+	assert.Equal(t, "In a meeting", req["status_msg"])
 }

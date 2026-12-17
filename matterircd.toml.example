@@ -75,7 +75,11 @@ gops = false
 #AwayCooldown = "20m"
 
 # Sync remote away/online status changes from the chat backend to IRC (RPL_NOWAWAY / RPL_UNAWAY).
-# Set to false to keep IRC away state strictly controlled by IRC /away commands. (default true)
+# Set to false to keep IRC away state strictly controlled by IRC /away commands.
+# Note: on Matrix (which has no manual-away flag on presence), setting this to false also treats
+# remote "unavailable" as an automatic idle state, so connect/reconnect and AntiIdle can reset
+# a remote away status (including one set manually in another client) back to online unless you
+# are locally /away in IRC. (default true)
 #SyncAwayStatus = true
 
 # Shorten displayed native message/thread IDs to at least this many characters (auto-extending
