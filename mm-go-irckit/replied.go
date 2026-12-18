@@ -47,7 +47,19 @@ func (u *User) repliedHighlightTag() string {
 		return ""
 	}
 
-	mode := strings.TrimSpace(u.sharedCfg().HighlightRepliedThreads)
+	raw := u.sharedCfg().HighlightRepliedThreads
+	switch raw {
+	case "", repliedModeOff, repliedModeFalse:
+		return ""
+	case threadColorModeOn, repliedModeTrue, repliedModeNick:
+		if u.Nick == "" {
+			return ""
+		}
+
+		return "@" + u.Nick
+	}
+
+	mode := strings.TrimSpace(raw)
 	switch strings.ToLower(mode) {
 	case "", repliedModeOff, repliedModeFalse:
 		return ""

@@ -596,22 +596,10 @@ func (u *User) dispatchEvent(event *bridge.Event) (dispatchStatus, int64) {
 		if !u.handleChannelMessageEvent(sessionGen, e) {
 			return dispatchWriteFailed, 0
 		}
-
-		u.afterOutboundFlushForSession(sessionGen, func(err error) {
-			if err == nil {
-				u.updateLastEventTime(e.CreateAt)
-			}
-		})
 	case *bridge.DirectMessageEvent:
 		if !u.handleDirectMessageEvent(sessionGen, e) {
 			return dispatchWriteFailed, 0
 		}
-
-		u.afterOutboundFlushForSession(sessionGen, func(err error) {
-			if err == nil {
-				u.updateLastEventTime(e.CreateAt)
-			}
-		})
 	case *bridge.ChannelTopicEvent:
 		if !u.handleChannelTopicEvent(sessionGen, e) {
 			return dispatchWriteFailed, 0
@@ -625,22 +613,10 @@ func (u *User) dispatchEvent(event *bridge.Event) (dispatchStatus, int64) {
 		if status != dispatchOK {
 			return status, failedSince
 		}
-
-		u.afterOutboundFlushForSession(sessionGen, func(err error) {
-			if err == nil {
-				u.updateLastEventTime(e.CreateAt)
-			}
-		})
 	case *bridge.ChannelRemoveEvent:
 		if !u.handleChannelRemoveEvent(sessionGen, e) {
 			return dispatchWriteFailed, 0
 		}
-
-		u.afterOutboundFlushForSession(sessionGen, func(err error) {
-			if err == nil {
-				u.updateLastEventTime(e.CreateAt)
-			}
-		})
 	case *bridge.ChannelInviteEvent:
 		u.handleChannelInviteEvent(e)
 	case *bridge.ChannelCreateEvent:
@@ -867,6 +843,18 @@ func (u *User) saveLastViewedAfterFlush(sessionGen uint64, channelID string) {
 	u.afterOutboundFlushForSession(sessionGen, func(err error) {
 		if err == nil {
 			u.saveLastViewedAt(channelID, ts)
+		}
+	})
+}
+
+func (u *User) updateLastEventTimeAfterFlush(sessionGen uint64, createAt int64) {
+	if createAt <= 0 {
+		return
+	}
+
+	u.afterOutboundFlushForSession(sessionGen, func(err error) {
+		if err == nil {
+			u.updateLastEventTime(createAt)
 		}
 	})
 }
@@ -1184,6 +1172,7 @@ func (u *User) handleDirectMessageEvent(sessionGen uint64, event *bridge.DirectM
 		}
 
 		u.saveLastViewedAt(event.ChannelID, createAt)
+		u.updateLastEventTime(event.CreateAt)
 	})
 
 	return true
@@ -1234,6 +1223,7 @@ func (u *User) handleSelfChannelAdd(ch Channel, channelID string) (Channel, bool
 	return ch, true, 0
 }
 
+//nolint:funlen
 func (u *User) handleChannelAddEvent(sessionGen uint64, event *bridge.ChannelAddEvent) (dispatchStatus, int64) {
 	ch := u.Srv.Channel(event.ChannelID)
 	historyFailed := false
@@ -1293,6 +1283,7 @@ func (u *User) handleChannelAddEvent(sessionGen uint64, event *bridge.ChannelAdd
 		}
 
 		u.saveLastViewedAt(event.ChannelID, createAt)
+		u.updateLastEventTime(event.CreateAt)
 	})
 
 	return dispatchOK, 0
@@ -1383,6 +1374,8 @@ func (u *User) handleChannelRemoveEvent(sessionGen uint64, event *bridge.Channel
 	}
 
 	if selfRemoved {
+		u.updateLastEventTimeAfterFlush(sessionGen, event.CreateAt)
+
 		return true
 	}
 
@@ -1394,6 +1387,7 @@ func (u *User) handleChannelRemoveEvent(sessionGen uint64, event *bridge.Channel
 	u.afterOutboundFlushForSession(sessionGen, func(err error) {
 		if err == nil {
 			u.saveLastViewedAt(event.ChannelID, createAt)
+			u.updateLastEventTime(event.CreateAt)
 		}
 	})
 
@@ -1467,6 +1461,8 @@ func (u *User) handleChannelMessageEvent(sessionGen uint64, event *bridge.Channe
 
 	if event.ChannelType != "D" && ch.ID() == "&messages" { //nolint:goconst
 		if u.br.BridgeConfig().ShowOnlyJoined {
+			u.updateLastEventTimeAfterFlush(sessionGen, event.CreateAt)
+
 			return true
 		}
 
@@ -1477,8 +1473,13 @@ func (u *User) handleChannelMessageEvent(sessionGen uint64, event *bridge.Channe
 
 	if event.Event == eventChannelPurpose {
 		err := spoofChannelMessage(ch, systemUser, "\x1d"+nick+" "+event.Text+"\x1d")
+		if err != nil {
+			return false
+		}
 
-		return err == nil
+		u.updateLastEventTimeAfterFlush(sessionGen, event.CreateAt)
+
+		return true
 	}
 
 	event.Text = u.applyShowMentions(event.Text)
@@ -1669,6 +1670,7 @@ func (u *User) handleChannelMessageEvent(sessionGen uint64, event *bridge.Channe
 		}
 
 		u.saveLastViewedAt(event.ChannelID, createAt)
+		u.updateLastEventTime(event.CreateAt)
 	})
 
 	return true
@@ -2015,6 +2017,11 @@ func (u *User) CreateUserFromInfo(info *bridge.UserInfo) *User {
 func (u *User) CreateUsersFromInfo(info []*bridge.UserInfo) []*User {
 	users := make([]*User, 0, len(info))
 
+	var (
+		newGhosts   []*User
+		createdByID map[string]*User
+	)
+
 	for _, userinfo := range info {
 		if userinfo.Me || (u.User != "" && userinfo.User == u.User) {
 			continue
@@ -2032,6 +2039,12 @@ func (u *User) CreateUsersFromInfo(info []*bridge.UserInfo) []*User {
 			continue
 		}
 
+		idKey := strings.ToLower(userinfo.User)
+		if ghost, ok := createdByID[idKey]; ok {
+			users = append(users, ghost)
+			continue
+		}
+
 		ghost := NewUser(nil)
 		ghost.UserInfo = userinfo
 
@@ -2041,9 +2054,17 @@ func (u *User) CreateUsersFromInfo(info []*bridge.UserInfo) []*User {
 
 		ghost.Nick = u.sanitizeUserNick(ghost.UserInfo)
 
-		u.Srv.Add(ghost)
+		if createdByID == nil {
+			createdByID = make(map[string]*User, len(info)-len(users))
+		}
 
+		createdByID[idKey] = ghost
+		newGhosts = append(newGhosts, ghost)
 		users = append(users, ghost)
+	}
+
+	if len(newGhosts) > 0 {
+		u.Srv.BatchAdd(newGhosts)
 	}
 
 	return users
@@ -2133,7 +2154,6 @@ func (u *User) syncUsersChannel() {
 
 	users := u.CreateUsersFromInfo(br.GetUsers())
 	if len(users) > 0 {
-		u.Srv.BatchAdd(users)
 		u.addUsersToChannel(users, "&users", "&users")
 	}
 
@@ -2170,7 +2190,6 @@ func (u *User) joinUsersChannel(ctx context.Context, br bridge.Bridger) {
 
 	users := u.CreateUsersFromInfo(br.GetUsers())
 	if len(users) > 0 {
-		u.Srv.BatchAdd(users)
 		u.addUsersToChannel(users, "&users", "&users")
 	}
 
@@ -2243,7 +2262,6 @@ func (u *User) backfillJoinedChannelUsers(ctx context.Context, br bridge.Bridger
 
 		batchUsers := u.CreateUsersFromInfo(members)
 		if len(batchUsers) > 0 {
-			u.Srv.BatchAdd(batchUsers)
 			u.addUsersToChannel(batchUsers, "&users", "&users")
 			u.addUsersToChannel(batchUsers, ch.String(), id)
 		}
@@ -2325,7 +2343,6 @@ func (u *User) addUsersToChannels() {
 	// initial channel synchronization, history replay, and any async user prefetch complete.
 	users := u.CreateUsersFromInfo(syncBr.GetUsers())
 	if len(users) > 0 {
-		srv.BatchAdd(users)
 		u.addUsersToChannel(users, "&users", "&users")
 	}
 
@@ -3786,7 +3803,6 @@ func (u *User) syncChannelFor(ctx context.Context, br bridge.Bridger, id string,
 
 	// create and join the users
 	batchUsers := u.CreateUsersFromInfo(users)
-	srv.BatchAdd(batchUsers)
 	u.addUsersToChannel(batchUsers, "&users", "&users")
 	u.addUsersToChannel(batchUsers, name, id)
 

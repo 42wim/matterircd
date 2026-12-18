@@ -91,6 +91,7 @@ type channel struct {
 	nameParams [1]string
 	server     Server
 	id         string
+	normID     string
 	service    string
 	private    bool
 
@@ -108,12 +109,21 @@ func NewChannel(server Server, channelID string, name string, service string, mo
 		created:    time.Now(),
 		server:     server,
 		id:         channelID,
+		normID:     normalizeChannelID(channelID, service),
 		name:       name,
 		nameParams: [1]string{name},
 		service:    service,
 		private:    modes["p"],
 		usersIdx:   make(map[string]*User),
 	}
+}
+
+func normalizeChannelID(channelID, service string) string {
+	if service == serviceMatrix || service == serviceSlack || service == serviceMsTeams || service == serviceGoogleChat || service == serviceRocketChat || service == serviceSignal || service == serviceWhatsApp {
+		return channelID
+	}
+
+	return ID(channelID)
 }
 
 func (ch *channel) GetTopic() string {
@@ -142,11 +152,7 @@ func (ch *channel) Created() time.Time {
 
 // ID returns a normalized unique identifier for the channel.
 func (ch *channel) ID() string {
-	if ch.service == serviceMatrix || ch.service == serviceSlack || ch.service == serviceMsTeams || ch.service == serviceGoogleChat || ch.service == serviceRocketChat || ch.service == serviceSignal || ch.service == serviceWhatsApp {
-		return ch.id
-	}
-
-	return ID(ch.id)
+	return ch.normID
 }
 
 func (ch *channel) Message(from *User, text string) {
@@ -508,7 +514,6 @@ func setChannelTopic(ch Channel, from Prefixer, text string) error {
 //nolint:funlen
 func (ch *channel) SendNamesResponse(u *User) error {
 	names := ch.Names()
-	sort.Strings(names)
 
 	prefix := ch.Prefix()
 	if len(names) == 0 {
