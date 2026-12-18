@@ -59,7 +59,8 @@ func TestFormatSlackUserStatus(t *testing.T) {
 
 func TestSlackClientStatusHelpers(t *testing.T) {
 	sc := slackclient.New(slackclient.Credentials{})
-	future := int(time.Now().Add(time.Hour).Unix())
+	now := time.Date(time.Now().UTC().Year()+1, 12, 18, 2, 0, 0, 0, time.UTC) // 13:00 AEDT
+	future := int(now.Add(4 * time.Hour).Unix())                              // 17:00 AEDT, 06:00 UTC
 	past := int(time.Now().Add(-time.Hour).Unix())
 
 	sc.UpdateUser(slack.User{
@@ -81,17 +82,38 @@ func TestSlackClientStatusHelpers(t *testing.T) {
 			StatusExpiration: past,
 		},
 	})
+	sc.UpdateUser(slack.User{
+		ID: "U_ME",
+		TZ: "Australia/Sydney",
+	})
 	sc.UpdatePresence("U1", "active")
 	sc.UpdatePresence("U2", "away")
 
-	assert.Contains(t, sc.GetUserCustomStatus("U1"), ":coffee: Coffee break (Until ")
-	assert.Empty(t, sc.GetUserCustomStatus("U2"))
+	assert.True(t, sc.HasUserCustomStatus("U1"))
+	assert.False(t, sc.HasUserCustomStatus("U2"))
 
-	assert.Equal(t, time.Now().UTC().Format("15:04"), sc.GetUserLocalTime("U1"))
-	assert.Equal(t, time.Now().In(time.FixedZone("AEST", 10*3600)).Format("15:04"), sc.GetUserLocalTime("U2"))
+	cs, ok := sc.GetUserRawCustomStatus("U1")
+	assert.True(t, ok)
+	assert.Equal(t, ":coffee:", cs.Emoji)
+	assert.Equal(t, "Coffee break", cs.Text)
+	assert.Equal(t, int64(future), cs.ExpiresAt.Unix())
+
+	_, ok = sc.GetUserRawCustomStatus("U2")
+	assert.False(t, ok)
+
+	u1Loc := slackTimezoneLocation(sc.GetUserTimezone("U1"))
+	u2Loc := slackTimezoneLocation(sc.GetUserTimezone("U2"))
+
+	assert.Equal(t, now.UTC().Format("15:04"), utils.FormatLocalTimeInLocation(u1Loc, now))
+	assert.Equal(t, now.In(time.FixedZone("AEST", 10*3600)).Format("15:04"), utils.FormatLocalTimeInLocation(u2Loc, now))
+
+	// Bridge formatting uses the logged-in user's timezone via utils.FormatCustomStatusWithLocations.
+	meLoc := slackTimezoneLocation(sc.GetUserTimezone("U_ME"))
+	formatted := utils.FormatCustomStatusWithLocations(cs.Emoji+" "+cs.Text, cs.ExpiresAt, meLoc, u1Loc, now)
+	assert.Equal(t, ":coffee: Coffee break (Until Today at 17:00, local time: 06:00)", formatted)
 
 	statuses := sc.GetStatuses()
-	assert.Contains(t, statuses["U1"], "online: :coffee: Coffee break (Until ")
+	assert.Equal(t, "online", statuses["U1"])
 	assert.Equal(t, "away", statuses["U2"])
 
 	up, err := sc.GetUserPresence(context.Background(), "U1")

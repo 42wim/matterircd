@@ -110,6 +110,13 @@ func FormatLocalTimeInLocation(loc *time.Location, now time.Time) string {
 // local expiry time when userLoc differs from viewerLoc.
 // Returns "" if baseText is empty or expiresAt is non-zero and not after now.
 func FormatCustomStatus(baseText string, expiresAt time.Time, viewerTZ string, userLoc *time.Location, now time.Time) string {
+	return FormatCustomStatusWithLocations(baseText, expiresAt, ResolveViewerLocation(viewerTZ), userLoc, now)
+}
+
+// FormatCustomStatusWithLocations is FormatCustomStatus accepting a pre-resolved
+// viewerLoc (defaulting to time.Local when nil), useful for bridges that also
+// support fixed UTC offset fallbacks (e.g., Slack TZOffset).
+func FormatCustomStatusWithLocations(baseText string, expiresAt time.Time, viewerLoc, userLoc *time.Location, now time.Time) string {
 	baseText = strings.TrimSpace(baseText)
 	if baseText == "" {
 		return ""
@@ -123,7 +130,10 @@ func FormatCustomStatus(baseText string, expiresAt time.Time, viewerTZ string, u
 		return ""
 	}
 
-	viewerLoc := ResolveViewerLocation(viewerTZ)
+	if viewerLoc == nil {
+		viewerLoc = time.Local
+	}
+
 	nowViewer := now.In(viewerLoc)
 	expViewer := expiresAt.In(viewerLoc)
 	timeStr := expViewer.Format("15:04")

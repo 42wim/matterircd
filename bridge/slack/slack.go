@@ -347,7 +347,47 @@ const (
 )
 
 func (s *Slack) HasCustomStatus(userID string) bool {
-	return s.sc.GetUserCustomStatus(userID) != ""
+	return s.sc.HasUserCustomStatus(userID)
+}
+
+func slackTimezoneLocation(tz slackclient.UserTimezone) *time.Location {
+	if tz.TZ != "" {
+		if loc, ok := utils.LoadLocation(tz.TZ); ok {
+			return loc
+		}
+	}
+
+	if tz.TZOffset != 0 || tz.TZLabel != "" {
+		return time.FixedZone(tz.TZLabel, tz.TZOffset)
+	}
+
+	return nil
+}
+
+func (s *Slack) formatCustomStatus(userID string, userLoc *time.Location, now time.Time) string {
+	cs, ok := s.sc.GetUserRawCustomStatus(userID)
+	if !ok {
+		return ""
+	}
+
+	var base string
+
+	switch {
+	case cs.Emoji != "" && cs.Text != "":
+		base = cs.Emoji + " " + cs.Text
+	case cs.Emoji != "":
+		base = cs.Emoji
+	default:
+		base = cs.Text
+	}
+
+	if cs.ExpiresAt.IsZero() {
+		return base
+	}
+
+	viewerLoc := slackTimezoneLocation(s.sc.GetSelfTimezone())
+
+	return utils.FormatCustomStatusWithLocations(base, cs.ExpiresAt, viewerLoc, userLoc, now)
 }
 
 func (s *Slack) IsOnline(status string) bool {
@@ -427,8 +467,10 @@ func (s *Slack) StatusUser(ctx context.Context, userID string) (string, error) {
 		}
 	}
 
-	localTime := s.sc.GetUserLocalTime(userID)
-	custom := s.sc.GetUserCustomStatus(userID)
+	now := time.Now()
+	userLoc := slackTimezoneLocation(s.sc.GetUserTimezone(userID))
+	localTime := utils.FormatLocalTimeInLocation(userLoc, now)
+	custom := s.formatCustomStatus(userID, userLoc, now)
 
 	return formatSlackUserStatus(prefix, localTime, custom, int64(up.LastActivity)), nil
 }
