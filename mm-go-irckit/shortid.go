@@ -18,6 +18,9 @@ const (
 	shortIDDBLimit         = 8192
 	shortIDMinPrefix       = 2
 	shortIDMaxAmbigMatches = 5
+	// shortIDBloomWords is 256 * 64 = 16,384 bits (2 KB) per DB-backed channel.
+	shortIDBloomWords = 256
+	shortIDBloomMask  = shortIDBloomWords*64 - 1
 )
 
 type shortIDEntry struct {
@@ -26,9 +29,138 @@ type shortIDEntry struct {
 }
 
 type channelShortIDs struct {
-	entries map[string]shortIDEntry
-	order   []string
-	dirty   map[string]int64
+	entries   map[string]shortIDEntry
+	order     []string
+	orderHead int
+	dirty     map[string]int64
+	byPrefix  map[string][]string
+
+	dbGen         uint64
+	dbBloomLoaded bool
+	dbEmpty       bool
+	dbBloomLen    int
+	dbBloom       *[shortIDBloomWords]uint64
+}
+
+func shortIDPrefixKey(s string) string {
+	end := shortIDPrefixOffset(s) + shortIDMinPrefix
+	if len(s) < end {
+		return s
+	}
+
+	return s[:end]
+}
+
+func (ch *channelShortIDs) addToPrefixIndex(id string) {
+	if ch.byPrefix == nil {
+		ch.byPrefix = make(map[string][]string)
+	}
+
+	key := shortIDPrefixKey(id)
+	bucket := ch.byPrefix[key]
+
+	if slices.Contains(bucket, id) {
+		return
+	}
+
+	ch.byPrefix[key] = append(bucket, id)
+}
+
+func (ch *channelShortIDs) removeFromPrefixIndex(id string) {
+	if ch.byPrefix == nil {
+		return
+	}
+
+	key := shortIDPrefixKey(id)
+
+	bucket, ok := ch.byPrefix[key]
+	if !ok {
+		return
+	}
+
+	idx := slices.Index(bucket, id)
+	if idx < 0 {
+		return
+	}
+
+	last := len(bucket) - 1
+	bucket[idx] = bucket[last]
+	bucket[last] = ""
+	bucket = bucket[:last]
+
+	if len(bucket) == 0 {
+		delete(ch.byPrefix, key)
+	} else {
+		ch.byPrefix[key] = bucket
+	}
+}
+
+func bloomHashes(s string) (uint64, uint64) {
+	const (
+		fnvOffset = 14695981039346656037
+		fnvPrime  = 1099511628211
+		mixOffset = 0x9e3779b97f4a7c15
+		mixPrime  = 0xbf58476d1ce4e5b9
+	)
+
+	var (
+		h1 uint64 = fnvOffset
+		h2 uint64 = mixOffset
+	)
+
+	for i := range len(s) {
+		b := uint64(s[i])
+		h1 = (h1 ^ b) * fnvPrime
+		h2 = (h2 ^ b) * mixPrime
+	}
+
+	h1 ^= h1 >> 33
+	h2 ^= h2 >> 29
+
+	return h1 & shortIDBloomMask, h2 & shortIDBloomMask
+}
+
+func bloomHashesBytes(bs []byte) (uint64, uint64) {
+	const (
+		fnvOffset = 14695981039346656037
+		fnvPrime  = 1099511628211
+		mixOffset = 0x9e3779b97f4a7c15
+		mixPrime  = 0xbf58476d1ce4e5b9
+	)
+
+	var (
+		h1 uint64 = fnvOffset
+		h2 uint64 = mixOffset
+	)
+
+	for _, c := range bs {
+		b := uint64(c)
+		h1 = (h1 ^ b) * fnvPrime
+		h2 = (h2 ^ b) * mixPrime
+	}
+
+	h1 ^= h1 >> 33
+	h2 ^= h2 >> 29
+
+	return h1 & shortIDBloomMask, h2 & shortIDBloomMask
+}
+
+func bloomAddString(bloom *[shortIDBloomWords]uint64, s string) {
+	b1, b2 := bloomHashes(s)
+	bloom[b1>>6] |= 1 << (b1 & 63)
+	bloom[b2>>6] |= 1 << (b2 & 63)
+}
+
+func bloomAddBytes(bloom *[shortIDBloomWords]uint64, bs []byte) {
+	b1, b2 := bloomHashesBytes(bs)
+	bloom[b1>>6] |= 1 << (b1 & 63)
+	bloom[b2>>6] |= 1 << (b2 & 63)
+}
+
+func bloomMayContain(bloom *[shortIDBloomWords]uint64, s string) bool {
+	b1, b2 := bloomHashes(s)
+
+	return bloom[b1>>6]&(1<<(b1&63)) != 0 && bloom[b2>>6]&(1<<(b2&63)) != 0
 }
 
 // AmbiguousPostIDError is returned when a shortened post/thread ID matches
@@ -75,8 +207,9 @@ func (u *User) recordSeenID(channelID, fullID string, delivered bool) {
 	ch := u.shortIDs[channelID]
 	if ch == nil {
 		ch = &channelShortIDs{
-			entries: make(map[string]shortIDEntry),
-			dirty:   make(map[string]int64),
+			entries:  make(map[string]shortIDEntry),
+			dirty:    make(map[string]int64),
+			byPrefix: make(map[string][]string),
 		}
 		u.shortIDs[channelID] = ch
 	}
@@ -92,25 +225,30 @@ func (u *User) recordSeenID(channelID, fullID string, delivered bool) {
 	}
 
 	ch.entries[fullID] = shortIDEntry{seenAt: now, delivered: delivered}
-	ch.order = append(ch.order, fullID)
 	ch.dirty[fullID] = now
+	ch.addToPrefixIndex(fullID)
 
-	if len(ch.order) > shortIDMemLimit {
-		evict := len(ch.order) - shortIDMemLimit
-		for _, oldID := range ch.order[:evict] {
-			delete(ch.entries, oldID)
+	if len(ch.order) < shortIDMemLimit {
+		ch.order = append(ch.order, fullID)
+	} else {
+		oldID := ch.order[ch.orderHead]
+		ch.order[ch.orderHead] = fullID
+		ch.orderHead = (ch.orderHead + 1) % shortIDMemLimit
+
+		delete(ch.entries, oldID)
+
+		if _, stillDirty := ch.dirty[oldID]; !stillDirty {
+			ch.removeFromPrefixIndex(oldID)
 		}
-
-		clear(ch.order[:evict])
-		ch.order = ch.order[evict:]
 	}
 
 	if len(ch.dirty) > shortIDDBLimit {
-		trimDirtyShortIDs(ch.dirty, shortIDDBLimit)
+		trimDirtyShortIDs(ch, shortIDDBLimit)
 	}
 }
 
-func trimDirtyShortIDs(dirty map[string]int64, limit int) {
+func trimDirtyShortIDs(ch *channelShortIDs, limit int) {
+	dirty := ch.dirty
 	if len(dirty) <= limit {
 		return
 	}
@@ -139,6 +277,10 @@ func trimDirtyShortIDs(dirty map[string]int64, limit int) {
 
 	for _, item := range all[:len(all)-limit] {
 		delete(dirty, item.id)
+
+		if _, inMem := ch.entries[item.id]; !inMem {
+			ch.removeFromPrefixIndex(item.id)
+		}
 	}
 }
 
@@ -160,19 +302,39 @@ func (u *User) hasDeliveredID(channelID, msgID string) bool {
 	return ok && entry.delivered
 }
 
-func (u *User) hasOtherIDInMemoryLocked(channelID, prefix, excludeID string) bool {
-	if ch := u.shortIDs[channelID]; ch != nil {
-		for id := range ch.entries {
+func channelHasOtherID(ch *channelShortIDs, prefix, excludeID string) bool {
+	if ch == nil {
+		return false
+	}
+
+	if ch.byPrefix != nil && len(prefix) >= shortIDPrefixOffset(prefix)+shortIDMinPrefix {
+		for _, id := range ch.byPrefix[shortIDPrefixKey(prefix)] {
 			if id != excludeID && strings.HasPrefix(id, prefix) {
 				return true
 			}
 		}
 
-		for id := range ch.dirty {
-			if id != excludeID && strings.HasPrefix(id, prefix) {
-				return true
-			}
+		return false
+	}
+
+	for id := range ch.entries {
+		if id != excludeID && strings.HasPrefix(id, prefix) {
+			return true
 		}
+	}
+
+	for id := range ch.dirty {
+		if id != excludeID && strings.HasPrefix(id, prefix) {
+			return true
+		}
+	}
+
+	return false
+}
+
+func (u *User) hasOtherIDInMemoryLocked(channelID, prefix, excludeID string) bool {
+	if channelHasOtherID(u.shortIDs[channelID], prefix, excludeID) {
+		return true
 	}
 
 	for id := range u.shortIDInFlight[channelID] {
@@ -184,13 +346,47 @@ func (u *User) hasOtherIDInMemoryLocked(channelID, prefix, excludeID string) boo
 	return false
 }
 
+func checkDBBloomLocked(ch *channelShortIDs, prefix string) (bool, bool) {
+	if ch == nil {
+		return false, false
+	}
+
+	if !ch.dbBloomLoaded {
+		return false, true
+	}
+
+	if ch.dbEmpty {
+		return true, false
+	}
+
+	if ch.dbBloom == nil || len(prefix) < ch.dbBloomLen {
+		return false, true
+	}
+
+	return !bloomMayContain(ch.dbBloom, prefix[:ch.dbBloomLen]), false
+}
+
 func (u *User) hasOtherIDWithPrefix(channelID, prefix, excludeID string) bool {
 	u.shortIDMu.Lock()
-	foundMem := u.hasOtherIDInMemoryLocked(channelID, prefix, excludeID)
+
+	if u.hasOtherIDInMemoryLocked(channelID, prefix, excludeID) {
+		u.shortIDMu.Unlock()
+
+		return true
+	}
+
+	ch := u.shortIDs[channelID]
+	definitiveMiss, needBuildBloom := checkDBBloomLocked(ch, prefix)
+
+	var gen uint64
+	if ch != nil {
+		gen = ch.dbGen
+	}
+
 	u.shortIDMu.Unlock()
 
-	if foundMem {
-		return true
+	if definitiveMiss {
+		return false
 	}
 
 	db := u.getDB()
@@ -203,7 +399,18 @@ func (u *User) hasOtherIDWithPrefix(channelID, prefix, excludeID string) bool {
 		return false
 	}
 
+	if needBuildBloom {
+		return u.loadDBBloomAndCheck(db, proto, channelID, prefix, excludeID, ch, gen)
+	}
+
+	return u.hasOtherIDInDB(db, proto, channelID, prefix, excludeID)
+}
+
+func (u *User) hasOtherIDInDB(db *bolt.DB, proto, channelID, prefix, excludeID string) bool {
 	var found bool
+
+	prefixBytes := []byte(prefix)
+	excludeBytes := []byte(excludeID)
 
 	_ = db.View(func(tx *bolt.Tx) error {
 		b := u.seenChannelBucket(tx, proto, channelID)
@@ -211,11 +418,9 @@ func (u *User) hasOtherIDWithPrefix(channelID, prefix, excludeID string) bool {
 			return nil
 		}
 
-		prefixBytes := []byte(prefix)
 		c := b.Cursor()
-
 		for k, _ := c.Seek(prefixBytes); k != nil && bytes.HasPrefix(k, prefixBytes); k, _ = c.Next() {
-			if string(k) != excludeID {
+			if !bytes.Equal(k, excludeBytes) {
 				found = true
 				return nil
 			}
@@ -223,6 +428,61 @@ func (u *User) hasOtherIDWithPrefix(channelID, prefix, excludeID string) bool {
 
 		return nil
 	})
+
+	return found
+}
+
+func (u *User) loadDBBloomAndCheck(db *bolt.DB, proto, channelID, prefix, excludeID string, ch *channelShortIDs, gen uint64) bool {
+	var (
+		found        bool
+		empty        bool
+		bloom        *[shortIDBloomWords]uint64
+		bloomLen     = len(prefix)
+		prefixBytes  = []byte(prefix)
+		excludeBytes = []byte(excludeID)
+	)
+
+	err := db.View(func(tx *bolt.Tx) error {
+		b := u.seenChannelBucket(tx, proto, channelID)
+		if b == nil {
+			empty = true
+			return nil
+		}
+
+		c := b.Cursor()
+		k, _ := c.First()
+
+		if k == nil {
+			empty = true
+			return nil
+		}
+
+		bloom = new([shortIDBloomWords]uint64)
+
+		for ; k != nil; k, _ = c.Next() {
+			if len(k) >= bloomLen {
+				bloomAddBytes(bloom, k[:bloomLen])
+			}
+
+			if !found && bytes.HasPrefix(k, prefixBytes) && !bytes.Equal(k, excludeBytes) {
+				found = true
+			}
+		}
+
+		return nil
+	})
+	if err != nil {
+		return found
+	}
+
+	u.shortIDMu.Lock()
+	if u.shortIDs[channelID] == ch && ch.dbGen == gen {
+		ch.dbBloomLoaded = true
+		ch.dbEmpty = empty
+		ch.dbBloom = bloom
+		ch.dbBloomLen = bloomLen
+	}
+	u.shortIDMu.Unlock()
 
 	return found
 }
@@ -290,22 +550,48 @@ func scanIDMap[V any](m map[string]V, prefix string, addMatch func(string) bool)
 	return false
 }
 
-func (u *User) scanShortIDsMemoryLocked(channelID, prefix string, addMatch func(string) bool) bool {
-	for chID, ch := range u.shortIDs {
-		if channelID != "" && chID != channelID {
-			continue
+func scanChannelShortIDs(ch *channelShortIDs, prefix string, addMatch func(string) bool) bool {
+	if _, exact := ch.entries[prefix]; exact {
+		return addMatch(prefix)
+	}
+
+	if _, exact := ch.dirty[prefix]; exact {
+		return addMatch(prefix)
+	}
+
+	if ch.byPrefix != nil && len(prefix) >= shortIDPrefixOffset(prefix)+shortIDMinPrefix {
+		for _, id := range ch.byPrefix[shortIDPrefixKey(prefix)] {
+			if strings.HasPrefix(id, prefix) && addMatch(id) {
+				return true
+			}
 		}
 
-		if scanIDMap(ch.entries, prefix, addMatch) || scanIDMap(ch.dirty, prefix, addMatch) {
+		return false
+	}
+
+	return scanIDMap(ch.entries, prefix, addMatch) || scanIDMap(ch.dirty, prefix, addMatch)
+}
+
+func (u *User) scanShortIDsMemoryLocked(channelID, prefix string, addMatch func(string) bool) bool {
+	if channelID != "" {
+		if ch := u.shortIDs[channelID]; ch != nil && scanChannelShortIDs(ch, prefix, addMatch) {
+			return true
+		}
+
+		if inFlight := u.shortIDInFlight[channelID]; len(inFlight) > 0 && scanIDMap(inFlight, prefix, addMatch) {
+			return true
+		}
+
+		return false
+	}
+
+	for _, ch := range u.shortIDs {
+		if scanChannelShortIDs(ch, prefix, addMatch) {
 			return true
 		}
 	}
 
-	for chID, inFlight := range u.shortIDInFlight {
-		if channelID != "" && chID != channelID {
-			continue
-		}
-
+	for _, inFlight := range u.shortIDInFlight {
 		if scanIDMap(inFlight, prefix, addMatch) {
 			return true
 		}
@@ -505,6 +791,12 @@ func (u *User) takeDirtyShortIDs() map[string]map[string]int64 {
 
 		pending[chID] = ch.dirty
 		ch.dirty = make(map[string]int64)
+
+		for id := range pending[chID] {
+			if _, inMem := ch.entries[id]; !inMem {
+				ch.removeFromPrefixIndex(id)
+			}
+		}
 	}
 
 	if len(pending) > 0 {
@@ -514,15 +806,52 @@ func (u *User) takeDirtyShortIDs() map[string]map[string]int64 {
 	return pending
 }
 
+func recordFlushedBloomLocked(ch *channelShortIDs, entries map[string]int64) {
+	ch.dbGen++
+
+	if !ch.dbBloomLoaded {
+		return
+	}
+
+	if ch.dbEmpty {
+		ch.dbBloomLoaded = false
+		ch.dbEmpty = false
+
+		return
+	}
+
+	if ch.dbBloom == nil || ch.dbBloomLen <= 0 {
+		return
+	}
+
+	for id := range entries {
+		if len(id) >= ch.dbBloomLen {
+			bloomAddString(ch.dbBloom, id[:ch.dbBloomLen])
+		}
+	}
+}
+
+func requeuePendingLocked(ch *channelShortIDs, entries map[string]int64) {
+	for id, seenAt := range entries {
+		if _, exists := ch.dirty[id]; !exists {
+			ch.dirty[id] = seenAt
+		}
+
+		if _, inMem := ch.entries[id]; !inMem {
+			ch.addToPrefixIndex(id)
+		}
+	}
+
+	if len(ch.dirty) > shortIDDBLimit {
+		trimDirtyShortIDs(ch, shortIDDBLimit)
+	}
+}
+
 func (u *User) finishShortIDFlush(pending map[string]map[string]int64, requeue bool) {
 	u.shortIDMu.Lock()
 	defer u.shortIDMu.Unlock()
 
 	u.shortIDInFlight = nil
-
-	if !requeue {
-		return
-	}
 
 	for chID, entries := range pending {
 		ch := u.shortIDs[chID]
@@ -530,16 +859,31 @@ func (u *User) finishShortIDFlush(pending map[string]map[string]int64, requeue b
 			continue
 		}
 
-		for id, seenAt := range entries {
-			if _, exists := ch.dirty[id]; !exists {
-				ch.dirty[id] = seenAt
-			}
-		}
-
-		if len(ch.dirty) > shortIDDBLimit {
-			trimDirtyShortIDs(ch.dirty, shortIDDBLimit)
+		if requeue {
+			requeuePendingLocked(ch, entries)
+		} else {
+			recordFlushedBloomLocked(ch, entries)
 		}
 	}
+}
+
+func putChannelShortIDs(chBucket *bolt.Bucket, entries map[string]int64) error {
+	tsSlab := make([]byte, len(entries)*8)
+	idx := 0
+
+	for id, seenAt := range entries {
+		tsBuf := tsSlab[idx*8 : (idx+1)*8]
+		binary.LittleEndian.PutUint64(tsBuf, uint64(max(seenAt, 0)))
+
+		idx++
+
+		err := chBucket.Put([]byte(id), tsBuf)
+		if err != nil {
+			return err
+		}
+	}
+
+	return nil
 }
 
 func (u *User) flushShortIDs() {
@@ -577,14 +921,9 @@ func (u *User) flushShortIDs() {
 				return err2
 			}
 
-			for id, seenAt := range entries {
-				tsBuf := make([]byte, 8)
-				binary.LittleEndian.PutUint64(tsBuf, uint64(max(seenAt, 0)))
-
-				err2 = chBucket.Put([]byte(id), tsBuf)
-				if err2 != nil {
-					return err2
-				}
+			err2 = putChannelShortIDs(chBucket, entries)
+			if err2 != nil {
+				return err2
 			}
 
 			pruneSeenChannelBucket(chBucket, shortIDDBLimit)
@@ -603,14 +942,24 @@ func (u *User) flushShortIDs() {
 }
 
 func pruneSeenChannelBucket(b *bolt.Bucket, limit int) {
+	count := 0
+
+	c := b.Cursor()
+	for k, _ := c.First(); k != nil; k, _ = c.Next() {
+		count++
+	}
+
+	if count <= limit {
+		return
+	}
+
 	type kv struct {
 		key    []byte
 		seenAt uint64
 	}
 
-	all := make([]kv, 0, max(b.Stats().KeyN, 0))
+	all := make([]kv, 0, count)
 
-	c := b.Cursor()
 	for k, v := c.First(); k != nil; k, v = c.Next() {
 		var ts uint64
 		if len(v) == 8 {
@@ -618,10 +967,6 @@ func pruneSeenChannelBucket(b *bolt.Bucket, limit int) {
 		}
 
 		all = append(all, kv{key: bytes.Clone(k), seenAt: ts})
-	}
-
-	if len(all) <= limit {
-		return
 	}
 
 	slices.SortFunc(all, func(a, b kv) int {

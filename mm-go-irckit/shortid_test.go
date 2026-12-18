@@ -1,12 +1,14 @@
 package irckit
 
 import (
+	"fmt"
 	"path/filepath"
 	"strings"
 	"testing"
 
 	bolt "go.etcd.io/bbolt"
 
+	"github.com/42wim/matterircd/bridge"
 	"github.com/42wim/matterircd/config"
 	"github.com/sorcix/irc"
 )
@@ -402,5 +404,185 @@ func TestMatrixLastSentColorAndV1Parsers(t *testing.T) {
 		if !parseModifyMsgRegExp.MatchString(mod) || !u.matchesModifyMsg(mod) {
 			t.Fatalf("expected modify parser to accept %q", v1ID)
 		}
+	}
+}
+
+func TestShortIDRingEvictionAndDBBloomCollision(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "shortid_bloom.db")
+
+	db, err := bolt.Open(dbPath, 0o600, nil)
+	if err != nil {
+		t.Fatalf("bolt.Open: %v", err)
+	}
+	defer db.Close()
+
+	br := &replayTestBridge{protocol: serviceMattermost}
+	u, _ := newTestUserBridge(t, "", br)
+	u.lastViewedDBs = map[string]*bolt.DB{serviceMattermost: db}
+
+	// Insert beyond shortIDMemLimit to exercise ring-buffer wraparound eviction.
+	const extra = 50
+	for i := range shortIDMemLimit + extra {
+		u.recordSeenID("ch1", makeBenchPostID(i), true)
+	}
+
+	u.flushShortIDs()
+
+	u.shortIDMu.Lock()
+	ch := u.shortIDs["ch1"]
+	memCount := len(ch.entries)
+	orderLen := len(ch.order)
+	_, oldestInMem := ch.entries[makeBenchPostID(0)]
+	_, newestInMem := ch.entries[makeBenchPostID(shortIDMemLimit+extra-1)]
+	u.shortIDMu.Unlock()
+
+	if memCount != shortIDMemLimit || orderLen != shortIDMemLimit {
+		t.Fatalf("expected ring-capped %d entries and order, got entries=%d order=%d", shortIDMemLimit, memCount, orderLen)
+	}
+
+	if oldestInMem || !newestInMem {
+		t.Fatalf("expected oldest evicted (%v) and newest retained (%v)", oldestInMem, newestInMem)
+	}
+
+	// Colliding with an ID that was evicted from memory but persisted in BoltDB must still auto-extend.
+	evictedID := makeBenchPostID(0)
+	collidingID := evictedID[:6] + "zzzzzzzzzzzzzzzzzzzz"
+
+	// First warm Bloom at length 5 with a non-colliding ID.
+	if got := u.shortenThreadID("ch1", "z9q8w7e6r5t4y3u2i1o0p12345", 5, false); got != "z9q8w" {
+		t.Fatalf("expected non-colliding z9q8w, got %q", got)
+	}
+
+	// Colliding ID against BoltDB-only evictedID must auto-extend past 6 chars.
+	if got := u.shortenThreadID("ch1", collidingID, 5, false); got != collidingID[:7] {
+		t.Fatalf("expected DB collision auto-extend to %q, got %q", collidingID[:7], got)
+	}
+
+	// Shorter requested length (< dbBloomLen) must rebuild Bloom safely and still detect collisions.
+	if got := u.shortenThreadID("ch1", collidingID, 3, false); got != collidingID[:7] {
+		t.Fatalf("expected shorter-length DB collision auto-extend to %q, got %q", collidingID[:7], got)
+	}
+
+	// Flushing a new ID must update the loaded Bloom so it collides even after memory eviction.
+	freshDBID := "qqqqq111111111111111111111"
+	u.recordSeenID("ch1", freshDBID, true)
+	u.flushShortIDs()
+
+	u.shortIDMu.Lock()
+	delete(u.shortIDs["ch1"].entries, freshDBID)
+	u.shortIDs["ch1"].removeFromPrefixIndex(freshDBID)
+	u.shortIDMu.Unlock()
+
+	if got := u.shortenThreadID("ch1", "qqqqq222222222222222222222", 5, false); got != "qqqqq2" {
+		t.Fatalf("expected flushed ID to collide via updated Bloom (qqqqq2), got %q", got)
+	}
+}
+
+func makeBenchPostID(i int) string {
+	// Spreads prefixes across base36 chars like real Mattermost/Slack post IDs.
+	const alphabet = "abcdefghijklmnopqrstuvwxyz0123456789"
+
+	a := alphabet[i%len(alphabet)]
+	b := alphabet[(i/len(alphabet))%len(alphabet)]
+	c := alphabet[(i/(len(alphabet)*len(alphabet)))%len(alphabet)]
+
+	return fmt.Sprintf("%c%c%c%023d", a, b, c, i)
+}
+
+func BenchmarkShortenThreadIDMem4096(b *testing.B) {
+	br := &replayTestBridge{protocol: serviceMattermost}
+	u := &User{UserInfo: &bridge.UserInfo{Nick: "bench"}}
+	u.br = br
+
+	for i := range shortIDMemLimit {
+		u.recordSeenID("ch1", makeBenchPostID(i), true)
+	}
+
+	target := makeBenchPostID(1234)
+
+	b.ReportAllocs()
+	b.ResetTimer()
+
+	for b.Loop() {
+		_ = u.shortenThreadID("ch1", target, 5, false)
+	}
+}
+
+func BenchmarkShortenThreadIDWithBoltDB(b *testing.B) {
+	dbPath := filepath.Join(b.TempDir(), "shortid_bench.db")
+
+	db, err := bolt.Open(dbPath, 0o600, nil)
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer db.Close()
+
+	br := &replayTestBridge{protocol: serviceMattermost}
+	u := &User{UserInfo: &bridge.UserInfo{Nick: "bench"}}
+	u.br = br
+	u.lastViewedDBs = map[string]*bolt.DB{serviceMattermost: db}
+
+	for i := range 2000 {
+		u.recordSeenID("ch1", makeBenchPostID(i), true)
+	}
+
+	u.flushShortIDs()
+
+	// New live post ID not yet in DB (the common incoming-message case).
+	liveID := "z9q8w7e6r5t4y3u2i1o0p12345"
+
+	b.ReportAllocs()
+	b.ResetTimer()
+
+	for b.Loop() {
+		_ = u.shortenThreadID("ch1", liveID, 5, false)
+	}
+}
+
+func BenchmarkPruneSeenChannelBucketUnderLimit(b *testing.B) {
+	dbPath := filepath.Join(b.TempDir(), "prune_bench.db")
+
+	db, err := bolt.Open(dbPath, 0o600, nil)
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer db.Close()
+
+	err = db.Update(func(tx *bolt.Tx) error {
+		bkt, err2 := tx.CreateBucketIfNotExists([]byte("ch1"))
+		if err2 != nil {
+			return err2
+		}
+
+		for i := range 2000 {
+			buf := make([]byte, 8)
+			buf[0] = byte(i)
+
+			err2 = bkt.Put([]byte(makeBenchPostID(i)), buf)
+			if err2 != nil {
+				return err2
+			}
+		}
+
+		return nil
+	})
+	if err != nil {
+		b.Fatal(err)
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+
+	err = db.Update(func(tx *bolt.Tx) error {
+		bkt := tx.Bucket([]byte("ch1"))
+
+		for b.Loop() {
+			pruneSeenChannelBucket(bkt, shortIDDBLimit)
+		}
+
+		return nil
+	})
+	if err != nil {
+		b.Fatal(err)
 	}
 }
