@@ -450,25 +450,71 @@ func (m *Client) getGroupChannelName(channelID string) string {
 	return strings.Join(nicks, "-")
 }
 
-func (m *Client) GetChannelName(ctx context.Context, channelID string) string {
-	if ch := m.GetChannel(ctx, channelID); ch != nil {
-		myID := m.currentUserID()
-
-		m.Users.mu.RLock()
+// GetChannelNameAndTeam resolves a channel's normalised name and team ID ("G"
+// for group channels, "" for direct channels) in a single cache lookup,
+// triggering background name healing when the resolved name is still incomplete.
+func (m *Client) GetChannelNameAndTeam(ctx context.Context, channelID string) (string, string, bool) {
+	m.Users.mu.RLock()
+	ch, exists := m.Users.channelData[channelID]
+	if exists && ch != nil && ch.Type != model.ChannelTypeDirect {
 		name := m.getNormalisedName(ch)
-		unresolved := m.channelNameUnresolvedLocked(ch, name, myID)
-		channelID := ch.Id
+		unresolved := m.channelNameUnresolvedLocked(ch, name, "")
+		chID := ch.Id
+		chType := ch.Type
+		teamID := ch.TeamId
 
 		m.Users.mu.RUnlock()
 
 		if unresolved {
-			m.healChannelName(ctx, channelID)
+			m.healChannelName(ctx, chID)
 		}
 
-		return name
+		if chType == model.ChannelTypeGroup {
+			return name, "G", true
+		}
+
+		return name, teamID, true
+	}
+	m.Users.mu.RUnlock()
+
+	if !exists || ch == nil {
+		ch = m.GetChannel(ctx, channelID)
+		if ch == nil {
+			return "", "", false
+		}
 	}
 
-	return ""
+	var myID string
+	if ch.Type == model.ChannelTypeDirect {
+		myID = m.currentUserID()
+	}
+
+	m.Users.mu.RLock()
+	name := m.getNormalisedName(ch)
+	unresolved := m.channelNameUnresolvedLocked(ch, name, myID)
+	chID := ch.Id
+	chType := ch.Type
+	teamID := ch.TeamId
+
+	m.Users.mu.RUnlock()
+
+	if unresolved {
+		m.healChannelName(ctx, chID)
+	}
+
+	switch chType {
+	case model.ChannelTypeGroup:
+		return name, "G", true
+	case model.ChannelTypeDirect:
+		return name, "", true
+	default:
+		return name, teamID, true
+	}
+}
+
+func (m *Client) GetChannelName(ctx context.Context, channelID string) string {
+	name, _, _ := m.GetChannelNameAndTeam(ctx, channelID)
+	return name
 }
 
 const (
