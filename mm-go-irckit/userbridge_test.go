@@ -854,11 +854,7 @@ func newRecordingTestUserBridge(t *testing.T, tomlContent string, br *replayTest
 	u, _ := newTestUserBridge(t, tomlContent, br)
 
 	rc := &recordNetConn{}
-	u.Conn = &conn{
-		Conn:    rc,
-		Encoder: irc.NewEncoder(rc),
-		Decoder: irc.NewDecoder(rc),
-	}
+	u.Conn = newConn(rc)
 
 	return u, rc
 }
@@ -3597,11 +3593,7 @@ func TestHandshakePostWelcomeLoopRespectsHandshakeTimeout(t *testing.T) {
 		_ = serverConn.Close()
 	})
 
-	u.Conn = &conn{
-		Conn:    serverConn,
-		Encoder: irc.NewEncoder(serverConn),
-		Decoder: irc.NewDecoder(serverConn),
-	}
+	u.Conn = newConn(serverConn)
 
 	stopClient := make(chan struct{})
 	defer close(stopClient)

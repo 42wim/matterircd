@@ -209,11 +209,7 @@ type lastViewedTarget struct {
 }
 
 func NewUserBridge(c net.Conn, srv Server, cfg *config.Config, dbs map[string]*bolt.DB) *User {
-	u := NewUser(&conn{
-		Conn:    c,
-		Encoder: irc.NewEncoder(c),
-		Decoder: irc.NewDecoder(c),
-	})
+	u := NewUser(newConn(c))
 
 	u.Srv = srv
 	u.cfg = cfg
