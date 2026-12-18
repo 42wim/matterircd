@@ -103,3 +103,124 @@ func BenchmarkWrapMessage(b *testing.B) {
 		_ = WrapMessage(msg, 80)
 	}
 }
+
+func BenchmarkFormatFullCodeBlockMirc100(b *testing.B) {
+	opts := ProcessMessageOpts{
+		CodeBlockPrefix:    "| ",
+		SyntaxHighlighting: "mirc100:monokai",
+		Unicode:            true,
+	}
+	code := "package main\n\nimport \"fmt\"\n\nfunc main() {\n\tfor i := range 10 {\n\t\tfmt.Printf(\"item %d\\n\", i)\n\t}\n}\n"
+
+	b.ReportAllocs()
+	b.ResetTimer()
+
+	for b.Loop() {
+		FormatFullCodeBlock(code, "go", "", opts, func(_ string) {})
+	}
+}
+
+func BenchmarkFormatFullCodeBlockTerminal256(b *testing.B) {
+	opts := ProcessMessageOpts{
+		CodeBlockPrefix:    "| ",
+		SyntaxHighlighting: "terminal256:pygments",
+		Unicode:            true,
+	}
+	code := "package main\n\nimport \"fmt\"\n\nfunc main() {\n\tfor i := range 10 {\n\t\tfmt.Printf(\"item %d\\n\", i)\n\t}\n}\n"
+
+	b.ReportAllocs()
+	b.ResetTimer()
+
+	for b.Loop() {
+		FormatFullCodeBlock(code, "go", "", opts, func(_ string) {})
+	}
+}
+
+func BenchmarkFormatFullCodeBlockUnknownLexer(b *testing.B) {
+	opts := ProcessMessageOpts{
+		CodeBlockPrefix:    "| ",
+		SyntaxHighlighting: "mirc100:monokai",
+		Unicode:            true,
+	}
+	code := "2026-12-18 18:00:00 INFO worker started\n2026-12-18 18:00:01 INFO ready\n"
+
+	b.ReportAllocs()
+	b.ResetTimer()
+
+	for b.Loop() {
+		FormatFullCodeBlock(code, "unknownlogtag", "", opts, func(_ string) {})
+	}
+}
+
+func BenchmarkEmojiReplaceAliasesURLAndTimestamp(b *testing.B) {
+	msg := "Check https://github.com/42wim/matterircd/pull/1267 at 12:30:00 — status: ok"
+
+	b.ReportAllocs()
+	b.ResetTimer()
+
+	for b.Loop() {
+		_ = EmojiReplaceAliases(msg, nil)
+	}
+}
+
+func BenchmarkProcessMessageTextTable(b *testing.B) {
+	opts := ProcessMessageOpts{
+		BlockquoteChar: "> ",
+		LinkText:       testLinkColor,
+		Unicode:        true,
+	}
+	msg := "| Service | Status | Latency |\n| --- | :---: | ---: |\n| api | **ok** | 12ms |\n| worker | `busy` | 45ms |\n| db | ok | 3ms |"
+
+	b.ReportAllocs()
+	b.ResetTimer()
+
+	for b.Loop() {
+		ProcessMessageText(msg, opts, func(_ string) {})
+	}
+}
+
+func BenchmarkStringWidthASCII(b *testing.B) {
+	s := "Regular ASCII table cell value with 48 chars!"
+
+	b.ReportAllocs()
+	b.ResetTimer()
+
+	for b.Loop() {
+		_ = StringWidth(s)
+	}
+}
+
+func BenchmarkSanitizeDefaultMentionsPlain(b *testing.B) {
+	s := "Hey alice, can you review PR #1267 when you have a moment?"
+
+	b.ReportAllocs()
+	b.ResetTimer()
+
+	for b.Loop() {
+		_ = SanitizeDefaultMentions(s, true)
+	}
+}
+
+func BenchmarkFormatAndShortenSummaryLong(b *testing.B) {
+	opts := SummaryOpts{
+		MaxLength:      50,
+		BlockquoteChar: "> ",
+		LinkText:       testLinkColor,
+		Unicode:        true,
+	}
+	msg := "First summary line with **bold** and :tada:\n" +
+		"Second line with [link](https://example.com) and `code`\n" +
+		"Third line with *italic* and more text\n" +
+		"Fourth line with ~~strike~~ and :rocket:\n" +
+		"Fifth line with **bold** and more content\n" +
+		"Sixth line with `more code` and :smile:\n" +
+		"Seventh line with [another](https://example.org) link\n" +
+		"Eighth line with trailing text that will never appear in summary"
+
+	b.ReportAllocs()
+	b.ResetTimer()
+
+	for b.Loop() {
+		_ = FormatAndShortenSummary(msg, opts)
+	}
+}

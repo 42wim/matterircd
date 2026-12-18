@@ -45,8 +45,13 @@ var defaultAliases = map[string]string{
 	"shipit":                        "chipmunk",
 }
 
-// GetEmojiMap initializes and returns the immutable alias-to-Unicode map once using Go 1.21+ sync.OnceValue.
-var GetEmojiMap = sync.OnceValue(func() map[string]string {
+type emojiIndex struct {
+	aliasMap   map[string]string
+	validBytes [256]bool
+	maxLen     int
+}
+
+var getEmojiIndex = sync.OnceValue(func() *emojiIndex {
 	data := emoji.Gemoji()
 	aliasMap := make(map[string]string, (len(data)*6)+len(defaultAliases))
 
@@ -181,77 +186,108 @@ var GetEmojiMap = sync.OnceValue(func() map[string]string {
 		}
 	}
 
-	return aliasMap
+	idx := &emojiIndex{aliasMap: aliasMap}
+
+	for key := range aliasMap {
+		if len(key) > idx.maxLen {
+			idx.maxLen = len(key)
+		}
+
+		for i := range len(key) {
+			idx.validBytes[key[i]] = true
+		}
+	}
+
+	return idx
 })
+
+// GetEmojiMap initializes and returns the immutable alias-to-Unicode map once using Go 1.21+ sync.OnceValue.
+var GetEmojiMap = func() map[string]string {
+	return getEmojiIndex().aliasMap
+}
+
+func isValidEmojiCandidate(inner string, idx *emojiIndex, hasCustom bool) bool {
+	checkBuiltIn := !hasCustom && len(inner) <= idx.maxLen
+	if !hasCustom && !checkBuiltIn {
+		return false
+	}
+
+	for i := range len(inner) {
+		ch := inner[i]
+		if ch <= ' ' || (checkBuiltIn && !idx.validBytes[ch]) {
+			return false
+		}
+	}
+
+	return true
+}
 
 // EmojiReplaceAliases scans the input and replaces :alias: tokens with Unicode emojis.
 //
 //nolint:funlen
 func EmojiReplaceAliases(s string, customAliases map[string]string) string {
-	if strings.IndexByte(s, ':') < 0 {
+	firstColon := strings.IndexByte(s, ':')
+	if firstColon < 0 || strings.IndexByte(s[firstColon+1:], ':') < 0 {
 		return s
 	}
 
-	emojiMap := GetEmojiMap()
+	idx := getEmojiIndex()
+	emojiMap := idx.aliasMap
+	hasCustom := len(customAliases) > 0
 
 	var (
 		b           strings.Builder
 		initialized bool
 		lastWrite   int
-		start       = -1
 	)
 
-	for i := range len(s) {
-		ch := s[i]
+	start := firstColon
 
-		// Emojis never span across spaces or control characters
-		if ch <= ' ' {
-			start = -1
+	for start >= 0 && start+1 < len(s) {
+		nextOff := strings.IndexByte(s[start+1:], ':')
+		if nextOff < 0 {
+			break
+		}
+
+		next := start + 1 + nextOff
+
+		// Empty pair "::" or invalid inner token — treat current colon as new start
+		if nextOff == 0 || !isValidEmojiCandidate(s[start+1:next], idx, hasCustom) {
+			start = next
 
 			continue
 		}
 
-		// Handle normal characters outside of colons
-		if ch != ':' {
-			continue
-		}
+		inner := s[start+1 : next]
 
-		// We found a colon, mark it as the start of a potential emoji
-		if start == -1 {
-			start = i
-
-			continue
-		}
-
-		// Empty pair "::" — treat current index as a new candidate start
-		if i == start+1 {
-			start = i
-
-			continue
-		}
-
-		// We found a second colon, test the substring
-		inner := s[start+1 : i]
-
-		if emojiStr, ok := lookupEmoji(inner, emojiMap, customAliases); ok {
-			if !initialized {
-				b.Grow(len(s))
-
-				initialized = true
-			}
-
-			// Write the text between the last write and the start of this emoji
-			b.WriteString(s[lastWrite:start])
-			// Write the actual emoji
-			b.WriteString(emojiStr)
-
-			lastWrite = i + 1
-			start = -1 // Reset for the next emoji
-		} else {
+		emojiStr, ok := lookupEmoji(inner, emojiMap, customAliases)
+		if !ok {
 			// Not a valid emoji (e.g., a timestamp "12:30:00").
 			// Treat this current colon as the new start in case it opens an emoji.
-			start = i
+			start = next
+
+			continue
 		}
+
+		if !initialized {
+			b.Grow(len(s))
+
+			initialized = true
+		}
+
+		// Write the text between the last write and the start of this emoji
+		b.WriteString(s[lastWrite:start])
+		// Write the actual emoji
+		b.WriteString(emojiStr)
+
+		lastWrite = next + 1
+
+		nextStart := strings.IndexByte(s[lastWrite:], ':')
+		if nextStart < 0 {
+			break
+		}
+
+		start = lastWrite + nextStart
 	}
 
 	// If we never found a valid emoji, return the original string with zero allocations.
