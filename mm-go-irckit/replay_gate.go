@@ -211,9 +211,10 @@ func (u *User) resetReplayState() {
 
 	u.replayGen++
 
+	u.dispatchingCh = ""
+
 	if u.dispatchDone != nil {
 		close(u.dispatchDone)
-		u.dispatchingCh = ""
 		u.dispatchDone = nil
 	}
 
@@ -268,11 +269,11 @@ func (u *User) resetReplayGateLocked(channelID string) {
 func (u *User) beginChannelDispatchLocked(channelID string) uint64 {
 	if u.dispatchDone != nil {
 		close(u.dispatchDone)
+		u.dispatchDone = nil
 	}
 
 	u.dispatchToken++
 	u.dispatchingCh = channelID
-	u.dispatchDone = make(chan struct{})
 
 	return u.dispatchToken
 }
@@ -331,7 +332,11 @@ func (u *User) waitChannelDispatchIdle(ctx context.Context, channelID string) bo
 
 	u.pendingReplayMu.Lock()
 
-	for u.dispatchingCh == channelID && u.dispatchDone != nil {
+	for u.dispatchingCh == channelID {
+		if u.dispatchDone == nil {
+			u.dispatchDone = make(chan struct{})
+		}
+
 		done := u.dispatchDone
 		u.pendingReplayMu.Unlock()
 
@@ -482,7 +487,7 @@ func (u *User) clearChannelReplayGate(channelID string) {
 		return
 	}
 
-	if u.dispatchingCh == channelID && u.dispatchDone != nil {
+	if u.dispatchingCh == channelID {
 		// Wait for the active channel dispatch to finish queuing its
 		// outbound callbacks before scheduling the cleanup barrier.
 		gate.pendingIdleDelete = true

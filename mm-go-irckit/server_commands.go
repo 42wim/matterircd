@@ -554,8 +554,8 @@ func CmdNames(s Server, u *User, msg *irc.Message) error {
 
 		srv.RLock()
 		joined := make([]*channel, 0, len(srv.channels))
+		seen := make(map[string]struct{}, len(srv.channels))
 
-	ChannelLoop:
 		for _, intfCh := range srv.channels {
 			ch, ok := intfCh.(*channel)
 			if !ok {
@@ -566,11 +566,11 @@ func CmdNames(s Server, u *User, msg *irc.Message) error {
 				continue
 			}
 
-			for _, existing := range joined {
-				if existing.name == ch.name {
-					continue ChannelLoop
-				}
+			if _, dup := seen[ch.name]; dup {
+				continue
 			}
+
+			seen[ch.name] = struct{}{}
 
 			joined = append(joined, ch)
 		}
@@ -770,25 +770,33 @@ func isBareQuoteRef(msg string) bool {
 		return false
 	}
 
-	if after, ok := strings.CutPrefix(trimmed, "@@"); ok {
-		fields := strings.Fields(after)
-		if len(fields) != 2 || !isValidThreadID(fields[0]) {
-			return false
-		}
+	after, ok := strings.CutPrefix(trimmed, "@@")
+	if !ok {
+		return false
+	}
 
-		qTok, hasGT := strings.CutPrefix(fields[1], ">")
-		if !hasGT {
-			return false
-		}
+	first, rest := splitFirstToken(after)
+	if rest == "" || !isValidThreadID(first) {
+		return false
+	}
 
-		rest := stripQuoteLimitPrefix(qTok)
-		if rest == "@" {
-			return true
-		}
+	second := strings.TrimLeft(rest, " \t\r\n")
+	if second == "" || strings.ContainsAny(second, " \t\r\n") {
+		return false
+	}
 
-		if id, hasAt := strings.CutPrefix(rest, "@@"); hasAt {
-			return isValidThreadID(id)
-		}
+	qTok, hasGT := strings.CutPrefix(second, ">")
+	if !hasGT {
+		return false
+	}
+
+	qRest := stripQuoteLimitPrefix(qTok)
+	if qRest == "@" {
+		return true
+	}
+
+	if id, hasAt := strings.CutPrefix(qRest, "@@"); hasAt {
+		return isValidThreadID(id)
 	}
 
 	return false
@@ -876,29 +884,31 @@ func CmdPrivMsg(s Server, u *User, msg *irc.Message) error {
 
 	// are we sending to a channel
 	if ch, exists := s.HasChannel(query); exists { //nolint:nestif
-		if ch.ID() == "&messages" || ch.ID() == "&users" {
+		chID := ch.ID()
+		if chID == "&messages" || chID == "&users" {
 			return nil
 		}
 
 		// no messages when we're not logged in (anymore)
-		if u.currentBridge() == nil {
+		br := u.currentBridge()
+		if br == nil {
 			logger.Tracef("bridge was nil, ignored message")
 			return nil
 		}
 
-		if parseReactionToMsg(s, u, msg, ch.ID()) {
+		if parseReactionToMsg(s, u, msg, chID) {
 			return nil
 		}
 
-		if parseModifyMsg(s, u, msg, ch.ID()) {
+		if parseModifyMsg(s, u, msg, chID) {
 			return nil
 		}
 
-		if quoteMsgChannel(s, u, msg, ch.ID()) {
+		if quoteMsgChannel(s, u, msg, chID) {
 			return nil
 		}
 
-		if threadMsgChannel(s, u, msg, ch.ID()) {
+		if threadMsgChannel(s, u, msg, chID) {
 			return nil
 		}
 
@@ -906,7 +916,7 @@ func CmdPrivMsg(s Server, u *User, msg *irc.Message) error {
 			msg.Trailing = origTrailing
 		}
 
-		msgID, err2 := u.br.MsgChannel(u.ctx, ch.ID(), msg.Trailing)
+		msgID, err2 := br.MsgChannel(u.ctx, chID, msg.Trailing)
 		if err2 != nil {
 			sendDeliveryError(s, u, query, "msg \""+shortenMsg(u, msg.Trailing)+"\" could not be sent: "+err2.Error())
 
@@ -914,13 +924,13 @@ func CmdPrivMsg(s Server, u *User, msg *irc.Message) error {
 		}
 
 		u.touchActivity()
-		u.setMsgLast(ch.ID(), msgID, "")
-		u.recordSeenID(ch.ID(), msgID, true)
-		u.addRepliedThread(ch.ID(), msgID)
-		u.saveLastViewedAt(ch.ID())
+		u.setMsgLast(chID, msgID, "")
+		u.recordSeenID(chID, msgID, true)
+		u.addRepliedThread(chID, msgID)
+		u.saveLastViewedAt(chID)
 
-		if u.br.BridgeConfig().PrefixContext || u.br.BridgeConfig().SuffixContext {
-			u.prefixContext(ch.ID(), msgID, "", "posted_self")
+		if br.BridgeConfig().PrefixContext || br.BridgeConfig().SuffixContext {
+			u.prefixContext(chID, msgID, "", "posted_self")
 		}
 
 		return nil
@@ -1307,6 +1317,10 @@ func (u *User) resolveHistoryPostID(channelID, rawID string, preferThreadRoot bo
 }
 
 func parseReactionToMsg(s Server, u *User, msg *irc.Message, channelID string) bool {
+	if !strings.HasPrefix(msg.Trailing, "@@") {
+		return false
+	}
+
 	query := msg.Params[0]
 
 	matches := parseReactionToMsgRegExp.FindStringSubmatch(msg.Trailing)
@@ -1407,6 +1421,10 @@ func isModifyFallthroughErr(br bridge.Bridger, msgID, text string, err error) bo
 
 //nolint:funlen,gocyclo
 func parseModifyMsg(s Server, u *User, msg *irc.Message, channelID string) bool {
+	if !strings.HasPrefix(msg.Trailing, "s/") {
+		return false
+	}
+
 	query := msg.Params[0]
 
 	matches := parseModifyMsgRegExp.FindStringSubmatch(msg.Trailing)
@@ -1493,6 +1511,10 @@ func parseModifyMsg(s Server, u *User, msg *irc.Message, channelID string) bool 
 }
 
 func parseThreadID(u *User, msg *irc.Message, channelID string) (string, string) {
+	if !strings.HasPrefix(msg.Trailing, "@@") {
+		return "", ""
+	}
+
 	matches := parseThreadIDRegExp.FindStringSubmatch(msg.Trailing)
 	if len(matches) == 0 {
 		return "", ""
@@ -2181,26 +2203,22 @@ func CmdTopic(s Server, u *User, msg *irc.Message) error {
 
 			ch.Topic(u, u.formatTopic(newTopic))
 		} else {
-			r := make([]*irc.Message, 0, ch.Len()+1)
-
 			t := ch.GetTopic()
 			if t == "" {
-				r = append(r, &irc.Message{
+				return u.Encode(&irc.Message{
 					Prefix:   s.Prefix(),
 					Params:   []string{u.Nick, channelname},
 					Command:  irc.RPL_NOTOPIC,
 					Trailing: "No topic is set",
 				})
-			} else {
-				r = append(r, &irc.Message{
-					Prefix:   s.Prefix(),
-					Params:   []string{u.Nick, channelname},
-					Command:  irc.RPL_TOPIC,
-					Trailing: t,
-				})
 			}
 
-			return u.Encode(r...)
+			return u.Encode(&irc.Message{
+				Prefix:   s.Prefix(),
+				Params:   []string{u.Nick, channelname},
+				Command:  irc.RPL_TOPIC,
+				Trailing: t,
+			})
 		}
 
 		return nil

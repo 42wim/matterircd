@@ -205,3 +205,44 @@ func BenchmarkServerHasUserManyGhosts(b *testing.B) {
 		}
 	}
 }
+
+func BenchmarkBeginEndChannelDispatch(b *testing.B) {
+	_, _, u := newBenchServerAndChannel(b, 10)
+
+	b.ReportAllocs()
+	b.ResetTimer()
+
+	for b.Loop() {
+		u.pendingReplayMu.Lock()
+		tok := u.beginChannelDispatchLocked("ch-bench")
+		u.pendingReplayMu.Unlock()
+
+		u.endChannelDispatch(tok)
+	}
+}
+
+func BenchmarkIsBareQuoteRefReply(b *testing.B) {
+	msg := "@@abcdefghijklmnopqrstuvwxyz Hey everyone, looks good to merge once CI is green and tests pass."
+
+	b.ReportAllocs()
+	b.ResetTimer()
+
+	for b.Loop() {
+		if isBareQuoteRef(msg) {
+			b.Fatal("expected non-bare quote ref")
+		}
+	}
+}
+
+func BenchmarkChannelID(b *testing.B) {
+	_, ch, _ := newBenchServerAndChannel(b, 10)
+
+	b.ReportAllocs()
+	b.ResetTimer()
+
+	for b.Loop() {
+		if ch.ID() == "" {
+			b.Fatal("expected non-empty channel ID")
+		}
+	}
+}
