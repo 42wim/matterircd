@@ -13,8 +13,10 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/alecthomas/chroma/v2"
+	"github.com/alecthomas/chroma/v2/formatters"
 	"github.com/alecthomas/chroma/v2/lexers"
-	"github.com/alecthomas/chroma/v2/quick"
+	"github.com/alecthomas/chroma/v2/styles"
 )
 
 // IRCColor represents a pre-parsed IRC color for fast distance calculations.
@@ -407,7 +409,7 @@ func FormatAndShortenSummary(text string, opts SummaryOpts) string {
 // newlines into spaces so block-level constructs (e.g. headings) do not bleed
 // across lines, while rendering fenced code blocks as inline code.
 //
-//nolint:funlen
+//nolint:funlen,gocognit,gocyclo
 func formatSummaryText(text string, opts SummaryOpts) string {
 	if !strings.ContainsRune(text, '\n') {
 		return formatMarkdownAndEmoji(
@@ -441,10 +443,23 @@ func formatSummaryText(text string, opts SummaryOpts) string {
 		codeEnd    string
 	)
 
-	b.Grow(len(text) + 32)
+	earlyLimit := 0
+	if opts.MaxLength > 0 && opts.UncountedPrefix == "" {
+		earlyLimit = opts.MaxLength
+	}
+
+	if earlyLimit > 0 {
+		b.Grow(min(len(text)+32, earlyLimit+64))
+	} else {
+		b.Grow(len(text) + 32)
+	}
 
 	first := true
 	writePart := func(part string) {
+		if !opts.DisableEmoji {
+			part = EmojiReplaceAliases(part, opts.CustomEmoji)
+		}
+
 		if !first {
 			b.WriteByte(' ')
 		}
@@ -475,6 +490,12 @@ func formatSummaryText(text string, opts SummaryOpts) string {
 
 				flushCode()
 
+				if earlyLimit > 0 && b.Len() >= earlyLimit && text != "" {
+					b.WriteByte(' ')
+
+					break
+				}
+
 				continue
 			}
 
@@ -499,18 +520,19 @@ func formatSummaryText(text string, opts SummaryOpts) string {
 		}
 
 		writePart(markdown2irc(line, opts.BlockquoteChar, opts.InlineCodeChar, opts.LinkText, opts.LinkURL, opts.Unicode))
+
+		if earlyLimit > 0 && b.Len() >= earlyLimit && text != "" {
+			b.WriteByte(' ')
+
+			break
+		}
 	}
 
 	if inCode {
 		flushCode()
 	}
 
-	res := b.String()
-	if !opts.DisableEmoji {
-		res = EmojiReplaceAliases(res, opts.CustomEmoji)
-	}
-
-	return res
+	return b.String()
 }
 
 // FormatFullCodeBlock handles syntax highlighting entirely in-memory and yields lines
@@ -529,20 +551,258 @@ func FormatFullCodeBlock(text, lexer, indent string, opts ProcessMessageOpts, yi
 
 	normLexer := normalizeLexer(lexer)
 
-	if opts.Unicode && !opts.DisableMarkdown && (strings.Contains(text, "+-") || strings.Contains(text, "+=")) && isASCIIGridTableLexer(normLexer) {
+	var (
+		chromaLexer chroma.Lexer
+		hasLexer    bool
+		lexerLoaded bool
+	)
+
+	loadLexer := func() (chroma.Lexer, bool) {
+		if !lexerLoaded {
+			_, chromaLexer, hasLexer = lookupChromaLexer(normLexer)
+			lexerLoaded = true
+		}
+
+		return chromaLexer, hasLexer
+	}
+
+	if opts.Unicode && !opts.DisableMarkdown && (strings.Contains(text, "+-") || strings.Contains(text, "+=")) && isASCIIGridTableLexerWithLookup(normLexer, loadLexer) {
 		if emitASCIIGridTables(text, prefix, func(seg string) {
-			highlightAndEmitCodeBlock(seg, normLexer, prefix, opts, yield)
+			l, ok := loadLexer()
+			highlightAndEmitCodeBlock(seg, l, ok, prefix, opts, yield)
 		}, yield) {
 			return
 		}
 	}
 
-	highlightAndEmitCodeBlock(text, normLexer, prefix, opts, yield)
+	l, ok := loadLexer()
+	highlightAndEmitCodeBlock(text, l, ok, prefix, opts, yield)
 }
 
-//nolint:funlen
-func highlightAndEmitCodeBlock(text, lexer, prefix string, opts ProcessMessageOpts, yield func(string)) {
-	if opts.SyntaxHighlighting == "" || lexer == "" {
+type chromaThemeCacheKey struct {
+	formatter string
+	style     string
+}
+
+const (
+	maxChromaThemeCache = 64
+	chromaFormatterTTY  = "terminal"
+)
+
+var (
+	chromaThemeMu    sync.RWMutex
+	chromaThemeCache = make(map[chromaThemeCacheKey]map[chroma.TokenType]string)
+)
+
+func isTerminalChromaFormatter(name string) bool {
+	switch name {
+	case chromaFormatterTTY, "terminal8", "terminal16", "terminal256", "terminal16m":
+		return true
+	default:
+		return false
+	}
+}
+
+func styleTypesWithDefaults(s *chroma.Style) []chroma.TokenType {
+	types := s.Types()
+
+	var hasText, hasBG bool
+
+	for _, tt := range types {
+		switch tt {
+		case chroma.Text:
+			hasText = true
+		case chroma.Background:
+			hasBG = true
+		}
+	}
+
+	if !hasText {
+		types = append(types, chroma.Text)
+	}
+
+	if !hasBG {
+		types = append(types, chroma.Background)
+	}
+
+	return types
+}
+
+func getTerminalChromaTheme(formatterName, styleName string, f chroma.Formatter, s *chroma.Style) map[chroma.TokenType]string {
+	key := chromaThemeCacheKey{formatter: formatterName, style: styleName}
+
+	chromaThemeMu.RLock()
+
+	cached := chromaThemeCache[key]
+
+	chromaThemeMu.RUnlock()
+
+	if cached != nil {
+		return cached
+	}
+
+	types := styleTypesWithDefaults(s)
+
+	probeTokens := make([]chroma.Token, len(types))
+	for i, tt := range types {
+		probeTokens[i] = chroma.Token{Type: tt, Value: "\x00"}
+	}
+
+	var tmp bytes.Buffer
+
+	err := f.Format(&tmp, s, chroma.Literator(probeTokens...))
+	if err != nil {
+		return nil
+	}
+
+	parts := strings.Split(tmp.String(), "\x00")
+	if len(parts) != len(types)+1 {
+		return nil
+	}
+
+	theme := make(map[chroma.TokenType]string, len(types))
+	for i, tt := range types {
+		seg := parts[i]
+		if i > 0 {
+			seg = strings.TrimPrefix(seg, "\x1b[0m")
+		}
+
+		theme[tt] = seg
+	}
+
+	chromaThemeMu.Lock()
+
+	if len(chromaThemeCache) < maxChromaThemeCache {
+		chromaThemeCache[key] = theme
+	}
+
+	chromaThemeMu.Unlock()
+
+	return theme
+}
+
+func lookupChromaThemeColor(theme map[chroma.TokenType]string, tt chroma.TokenType) string {
+	if clr, ok := theme[tt]; ok {
+		return clr
+	}
+
+	if clr, ok := theme[tt.SubCategory()]; ok {
+		return clr
+	}
+
+	if clr, ok := theme[tt.Category()]; ok {
+		return clr
+	}
+
+	if clr, ok := theme[chroma.Text]; ok {
+		return clr
+	}
+
+	return theme[chroma.Background]
+}
+
+func writeChromaToken(buf *bytes.Buffer, formatting, text, resetSeq string) {
+	if formatting == "" {
+		buf.WriteString(text)
+
+		return
+	}
+
+	start := 0
+	for start < len(text) {
+		nlOff := strings.IndexByte(text[start:], '\n')
+		if nlOff < 0 {
+			buf.WriteString(formatting)
+			buf.WriteString(text[start:])
+			buf.WriteString(resetSeq)
+
+			return
+		}
+
+		nlPos := start + nlOff
+		lineEnd := nlPos
+
+		if lineEnd > start && text[lineEnd-1] == '\r' {
+			lineEnd--
+		}
+
+		buf.WriteString(formatting)
+		buf.WriteString(text[start:lineEnd])
+		buf.WriteString(resetSeq)
+		buf.WriteString(text[lineEnd : nlPos+1])
+		start = nlPos + 1
+	}
+}
+
+func formatTerminalChroma(buf *bytes.Buffer, theme map[chroma.TokenType]string, it chroma.Iterator) {
+	for token := it(); token != chroma.EOF; token = it() {
+		clr := lookupChromaThemeColor(theme, token.Type)
+		writeChromaToken(buf, clr, token.Value, "\x1b[0m")
+	}
+}
+
+func highlightChromaIntoBuffer(buf *bytes.Buffer, text string, l chroma.Lexer, formatter, style string) error {
+	f := formatters.Get(formatter)
+	if f == nil {
+		f = formatters.Fallback
+	}
+
+	s := styles.Get(style)
+	if s == nil {
+		s = styles.Fallback
+	}
+
+	it, err := l.Tokenise(nil, text)
+	if err != nil {
+		return err
+	}
+
+	if isTerminalChromaFormatter(formatter) {
+		if theme := getTerminalChromaTheme(formatter, s.Name, f, s); theme != nil {
+			formatTerminalChroma(buf, theme, it)
+
+			return nil
+		}
+	}
+
+	return f.Format(buf, s, it)
+}
+
+func trimHighlightedTrailingNewline(buf *bytes.Buffer, formatter string) {
+	bs := buf.Bytes()
+
+	// Determine which reset sequence to look for based on the formatter
+	resetSeq := "\x1b[0m" // Default for terminal* formatters
+	if strings.HasPrefix(formatter, "mirc") {
+		resetSeq = "\x0f"
+	}
+
+	hasReset := bytes.HasSuffix(bs, []byte(resetSeq))
+
+	end := len(bs)
+	if hasReset {
+		end -= len(resetSeq)
+	}
+
+	// Work around https://github.com/alecthomas/chroma/issues/716
+	// Safely strip the trailing newline without touching the linePrefix
+	if end > 0 && bs[end-1] == '\n' {
+		end--
+		// Also safely handle \r\n just in case
+		if end > 0 && bs[end-1] == '\r' {
+			end--
+		}
+	}
+
+	buf.Truncate(end)
+
+	if hasReset {
+		buf.WriteString(resetSeq)
+	}
+}
+
+func highlightAndEmitCodeBlock(text string, l chroma.Lexer, hasLexer bool, prefix string, opts ProcessMessageOpts, yield func(string)) {
+	if opts.SyntaxHighlighting == "" || !hasLexer || l == nil || l == lexers.Fallback || l.Config().Name == "plaintext" {
 		emitLines(text, prefix, yield)
 
 		return
@@ -555,8 +815,8 @@ func highlightAndEmitCodeBlock(text, lexer, prefix string, opts ProcessMessageOp
 	}
 
 	bufInter := chromaBufPool.Get()
-	buf, ok := bufInter.(*bytes.Buffer)
 
+	buf, ok := bufInter.(*bytes.Buffer)
 	if !ok {
 		// Fallback just in case the pool returns something unexpected
 		buf = bytes.NewBuffer(make([]byte, 0, 1024))
@@ -571,48 +831,16 @@ func highlightAndEmitCodeBlock(text, lexer, prefix string, opts ProcessMessageOp
 		}
 	}()
 
-	lexer, _ = resolveChromaLexer(lexer)
-
-	err := quick.Highlight(buf, text, lexer, formatter, style)
-	if err == nil { //nolint:nestif
-		bs := buf.Bytes()
-
-		// Determine which reset sequence to look for based on the formatter
-		resetSeq := "\x1b[0m" // Default for terminal* formatters
-		if strings.HasPrefix(formatter, "mirc") {
-			resetSeq = "\x0f"
-		}
-
-		hasReset := bytes.HasSuffix(bs, []byte(resetSeq))
-
-		end := len(bs)
-		if hasReset {
-			end -= len(resetSeq)
-		}
-
-		// Work around https://github.com/alecthomas/chroma/issues/716
-		// Safely strip the trailing newline without touching the linePrefix
-		if end > 0 && bs[end-1] == '\n' {
-			end--
-			// Also safely handle \r\n just in case
-			if end > 0 && bs[end-1] == '\r' {
-				end--
-			}
-		}
-
-		buf.Truncate(end)
-
-		if hasReset {
-			buf.WriteString(resetSeq)
-		}
-
-		emitLines(buf.String(), prefix, yield)
+	err := highlightChromaIntoBuffer(buf, text, l, formatter, style)
+	if err != nil {
+		// Fallback
+		emitLines(text, prefix, yield)
 
 		return
 	}
 
-	// Fallback
-	emitLines(text, prefix, yield)
+	trimHighlightedTrailingNewline(buf, formatter)
+	emitLinesBytes(buf.Bytes(), prefix, yield)
 }
 
 // FormatMarkdownAndEmoji applies Markdown formatting and Emoji alias replacement.
@@ -669,11 +897,68 @@ func ircEmphasisMarkdown(c byte) (string, bool) {
 	}
 }
 
+var (
+	ircControlByte = [256]bool{
+		'\x02': true, '\x03': true, '\x04': true, '\x0f': true,
+		'\x11': true, '\x16': true, '\x1d': true, '\x1e': true, '\x1f': true,
+	}
+	ircEmphasisByte = [256]bool{
+		'\x02': true, '\x0f': true, '\x11': true, '\x16': true,
+		'\x1d': true, '\x1e': true,
+	}
+	inlineMarkdownByte = [256]bool{
+		'*': true, '_': true, '`': true, '~': true, '[': true, '\\': true,
+	}
+)
+
+func hasIRCControl(s string) bool {
+	for i := range len(s) {
+		b := s[i]
+		if b < 0x20 && ircControlByte[b] {
+			return true
+		}
+	}
+
+	return false
+}
+
+func hasIRCEmphasis(s string, includeUnderline bool) bool {
+	for i := range len(s) {
+		b := s[i]
+		if b < 0x20 && (ircEmphasisByte[b] || (includeUnderline && b == '\x1f')) {
+			return true
+		}
+	}
+
+	return false
+}
+
+func hasCodeOrEscape(s string) bool {
+	for i := range len(s) {
+		switch s[i] {
+		case '`', '\\', '\x00':
+			return true
+		}
+	}
+
+	return false
+}
+
+func hasInlineMarkdownTrigger(s string) bool {
+	for i := range len(s) {
+		if inlineMarkdownByte[s[i]] {
+			return true
+		}
+	}
+
+	return false
+}
+
 // Irc2Markdown converts IRC formatting back to Markdown, handling links and text styles.
 //
 //nolint:funlen,gocyclo,gocognit
 func Irc2Markdown(msg string) string {
-	if !strings.ContainsAny(msg, "\x02\x1d\x1e\x11\x1f\x03\x04\x0f\x16") {
+	if !hasIRCControl(msg) {
 		return msg
 	}
 
@@ -691,10 +976,10 @@ func Irc2Markdown(msg string) string {
 		msg = reverseLinks(msg)
 
 		// Fast path exit if only colors/links were present and stripped
-		if !strings.ContainsAny(msg, "\x02\x1d\x11\x0f\x1f\x1e\x16") {
+		if !hasIRCEmphasis(msg, true) {
 			return msg
 		}
-	} else if !strings.ContainsAny(msg, "\x02\x1d\x11\x0f\x1e\x16") {
+	} else if !hasIRCEmphasis(msg, false) {
 		// Colors only: single-pass strip.
 		return stripIRCFormatting(msg)
 	}
@@ -1010,6 +1295,8 @@ func ProcessMessageText(text string, opts ProcessMessageOpts, yield func(line st
 		}
 	}
 
+	hasAttachmentMarkers := strings.IndexByte(text, '\x00') >= 0
+
 	for text != "" {
 		remainingText = text
 		line, rest, _ := strings.Cut(text, "\n")
@@ -1019,7 +1306,7 @@ func ProcessMessageText(text string, opts ProcessMessageOpts, yield func(line st
 		line = strings.TrimSuffix(line, "\r")
 		trimmed := strings.TrimSpace(line)
 
-		if strings.Contains(line, AttachmentMarkerStart) {
+		if hasAttachmentMarkers && strings.Contains(line, AttachmentMarkerStart) {
 			flushTable()
 
 			line = strings.ReplaceAll(line, AttachmentMarkerStart, "")
@@ -1034,7 +1321,7 @@ func ProcessMessageText(text string, opts ProcessMessageOpts, yield func(line st
 
 		wasInAttachment := inAttachment
 
-		if strings.Contains(line, AttachmentMarkerEnd) {
+		if hasAttachmentMarkers && strings.Contains(line, AttachmentMarkerEnd) {
 			line = strings.ReplaceAll(line, AttachmentMarkerEnd, "")
 			inAttachment = false
 			trimmed = strings.TrimSpace(line)
@@ -1152,7 +1439,7 @@ func ProcessMessageText(text string, opts ProcessMessageOpts, yield func(line st
 		formattedQuotePrefix := ""
 		fenceTrimmed := trimmed
 
-		if !opts.DisableMarkdown {
+		if !opts.DisableMarkdown && (strings.IndexByte(trimmed, '`') >= 0 || strings.IndexByte(trimmed, '~') >= 0) {
 			if qp, qrest, ok := splitQuotePrefix(line, opts.BlockquoteChar, opts.InlineCodeChar); ok {
 				formattedQuotePrefix = qp
 				fenceTrimmed = strings.TrimSpace(qrest)
@@ -1206,7 +1493,7 @@ func ProcessMessageText(text string, opts ProcessMessageOpts, yield func(line st
 			emptyLines++
 
 			listTracker.onBlankLine(line)
-		} else if !tbl.tryStart(line, opts) {
+		} else if text == "" || !tbl.tryStart(line, opts) {
 			emitLine(line)
 		}
 	}
@@ -1367,6 +1654,34 @@ func emitLines(text, prefix string, yield func(string)) {
 	}
 }
 
+func emitLinesBytes(bs []byte, prefix string, yield func(string)) {
+	for len(bs) > 0 {
+		var line []byte
+
+		if idx := bytes.IndexByte(bs, '\n'); idx >= 0 {
+			line = bs[:idx]
+			bs = bs[idx+1:]
+		} else {
+			line = bs
+			bs = nil
+		}
+
+		if len(line) > 0 && line[len(line)-1] == '\r' {
+			line = line[:len(line)-1]
+		}
+
+		if prefix == "" {
+			yield(string(line))
+		} else {
+			var b strings.Builder
+			b.Grow(len(prefix) + len(line))
+			b.WriteString(prefix)
+			b.Write(line)
+			yield(b.String())
+		}
+	}
+}
+
 // isWordChar mimics ASCII \w (letters, digits, and underscores)
 func isWordChar(c byte) bool {
 	return (c >= 'a' && c <= 'z') ||
@@ -1441,8 +1756,7 @@ func replacePattern(s string, delim string, ircStart, ircEnd string, checkWordBo
 
 		closeIdx := strings.Index(s[searchStart:], delim)
 		if closeIdx == -1 {
-			i = absoluteIdx + 1
-			continue
+			break
 		}
 
 		absoluteCloseIdx := searchStart + closeIdx
@@ -1614,7 +1928,7 @@ func parseCodeSpan(msg string, i int) (string, int, bool) {
 // tokenizeCodeAndEscapes replaces inline code spans (`...`), backslash-escaped
 // ASCII punctuation (\*), and literal NUL bytes with indexed placeholders.
 func tokenizeCodeAndEscapes(msg, inlineCode string, tokens []mdToken) (string, []mdToken) {
-	if !strings.ContainsAny(msg, "`\\\x00") {
+	if !hasCodeOrEscape(msg) {
 		return msg, tokens
 	}
 
@@ -1962,7 +2276,7 @@ func replaceLinksAndImages(msg string, tokens []mdToken, linkTextOpen, linkURLOp
 
 		closeBracket := openBracket + 1 + closeOff
 
-		if inner := strings.IndexByte(msg[openBracket+1:closeBracket], '['); inner >= 0 {
+		if inner := strings.LastIndexByte(msg[openBracket+1:closeBracket], '['); inner >= 0 {
 			i = openBracket + 1 + inner
 
 			continue
@@ -2250,7 +2564,7 @@ func formatInlineMarkdown(msg, inlineCode, linkText, linkURL string, bold bool) 
 		return msg
 	}
 
-	if !bold && !strings.ContainsAny(msg, "*_`~[\\") {
+	if !bold && !hasInlineMarkdownTrigger(msg) {
 		return msg
 	}
 
@@ -2258,7 +2572,7 @@ func formatInlineMarkdown(msg, inlineCode, linkText, linkURL string, bold bool) 
 
 	work, tokens := tokenizeCodeAndEscapes(msg, inlineCode, tokenBuf[:0])
 
-	if strings.IndexByte(work, '[') >= 0 {
+	if strings.Contains(work, "](") {
 		work, tokens = replaceLinksAndImages(work, tokens, linkText, linkURL)
 	}
 
@@ -2557,7 +2871,7 @@ func markdown2ircWithList(msg, blockQuoteChar, inlineCode, linkText, linkURL str
 	}
 
 	trimmedStart := strings.TrimLeft(msg, " \t")
-	if !hasMarkdownBlockTrigger(trimmedStart, blockQuoteChar) && !strings.ContainsAny(msg, "*_`~[\\") {
+	if !hasMarkdownBlockTrigger(trimmedStart, blockQuoteChar) && !hasInlineMarkdownTrigger(msg) {
 		return msg
 	}
 
@@ -3292,15 +3606,42 @@ func parseTableDelimiterRow(line string, expectedCols int) ([]tableAlign, bool) 
 }
 
 func ircDisplayWidth(s string) int {
-	if strings.ContainsRune(s, '\x03') {
-		s = stripIrcColors(s)
+	hasColor := strings.IndexByte(s, '\x03') >= 0
+	hasHex := strings.IndexByte(s, '\x04') >= 0
+
+	if !hasColor && !hasHex {
+		return StringWidth(s)
 	}
 
-	if strings.ContainsRune(s, '\x04') {
-		s = stripHexColors(s)
+	width := 0
+	start := 0
+
+	for i := 0; i < len(s); {
+		switch s[i] {
+		case '\x03':
+			if i > start {
+				width += StringWidth(s[start:i])
+			}
+
+			i = skipIRCColorDigits(s, i+1)
+			start = i
+		case '\x04':
+			if i > start {
+				width += StringWidth(s[start:i])
+			}
+
+			i = skipIRCHexDigits(s, i+1)
+			start = i
+		default:
+			i++
+		}
 	}
 
-	return StringWidth(s)
+	if start < len(s) {
+		width += StringWidth(s[start:])
+	}
+
+	return width
 }
 
 func formatTableRowCells(row []string, numCols int, colWidths []int, opts ProcessMessageOpts, bold bool) ([]string, []int) {
@@ -3325,8 +3666,59 @@ func formatTableRowCells(row []string, numCols int, colWidths []int, opts Proces
 	return fmtCells, widths
 }
 
+const (
+	repeatSpaces32 = "                                "
+	repeatDash32   = "--------------------------------"
+	repeatEq32     = "================================"
+	repeatBoxH32   = "────────────────────────────────"
+	repeatBoxEq32  = "════════════════════════════════"
+)
+
+func writeRepeat(b *strings.Builder, s string, count int) {
+	if count <= 0 {
+		return
+	}
+
+	var chunk string
+
+	switch s {
+	case " ":
+		chunk = repeatSpaces32
+	case "-":
+		chunk = repeatDash32
+	case "=":
+		chunk = repeatEq32
+	case "─":
+		chunk = repeatBoxH32
+	case "═":
+		chunk = repeatBoxEq32
+	}
+
+	if chunk != "" {
+		unit := len(s)
+
+		for count > 0 {
+			n := min(count, 32)
+			b.WriteString(chunk[:n*unit])
+			count -= n
+		}
+
+		return
+	}
+
+	for range count {
+		b.WriteString(s)
+	}
+}
+
 func buildTableBorder(prefix string, colWidths []int, left, horiz, mid, right string) string {
+	totalCols := 0
+	for _, w := range colWidths {
+		totalCols += w + 2
+	}
+
 	var b strings.Builder
+	b.Grow(len(prefix) + len(left) + len(right) + max(0, len(colWidths)-1)*len(mid) + totalCols*len(horiz))
 	b.WriteString(prefix)
 	b.WriteString(left)
 
@@ -3335,7 +3727,7 @@ func buildTableBorder(prefix string, colWidths []int, left, horiz, mid, right st
 			b.WriteString(mid)
 		}
 
-		b.WriteString(strings.Repeat(horiz, w+2))
+		writeRepeat(&b, horiz, w+2)
 	}
 
 	b.WriteString(right)
@@ -3344,7 +3736,13 @@ func buildTableBorder(prefix string, colWidths []int, left, horiz, mid, right st
 }
 
 func buildTableRow(prefix string, cells []string, widths, colWidths []int, aligns []tableAlign, vert string) string {
+	est := len(prefix) + (len(cells)+1)*len(vert)
+	for c, cell := range cells {
+		est += len(cell) + 2 + max(0, colWidths[c]-widths[c])
+	}
+
 	var b strings.Builder
+	b.Grow(est)
 	b.WriteString(prefix)
 	b.WriteString(vert)
 
@@ -3361,9 +3759,9 @@ func buildTableRow(prefix string, cells []string, widths, colWidths []int, align
 		}
 
 		b.WriteByte(' ')
-		b.WriteString(strings.Repeat(" ", leftPad))
+		writeRepeat(&b, " ", leftPad)
 		b.WriteString(cell)
-		b.WriteString(strings.Repeat(" ", rightPad))
+		writeRepeat(&b, " ", rightPad)
 		b.WriteByte(' ')
 		b.WriteString(vert)
 	}
@@ -3506,36 +3904,146 @@ func normalizeLexer(info string) string {
 	return info[:idx]
 }
 
-func resolveChromaLexer(lexer string) (string, bool) {
-	if lexer == "" {
-		return "", false
+type chromaLexerIndex struct {
+	byName  map[string]chroma.Lexer
+	byAlias map[string]chroma.Lexer
+}
+
+type chromaFallbackEntry struct {
+	name  string
+	lexer chroma.Lexer
+	ok    bool
+}
+
+const maxChromaFallbackCache = 512
+
+var (
+	getChromaLexerIndex = sync.OnceValue(func() *chromaLexerIndex {
+		reg := lexers.GlobalLexerRegistry.Lexers
+		idx := &chromaLexerIndex{
+			byName:  make(map[string]chroma.Lexer, len(reg)*2),
+			byAlias: make(map[string]chroma.Lexer, len(reg)*4),
+		}
+
+		for _, l := range reg {
+			cfg := l.Config()
+			coalesced := chroma.Coalesce(l)
+
+			idx.byName[cfg.Name] = coalesced
+			idx.byName[strings.ToLower(cfg.Name)] = coalesced
+
+			for _, alias := range cfg.Aliases {
+				idx.byAlias[alias] = coalesced
+				idx.byAlias[strings.ToLower(alias)] = coalesced
+			}
+		}
+
+		return idx
+	})
+
+	chromaFallbackMu    sync.RWMutex
+	chromaFallbackCache = make(map[string]chromaFallbackEntry)
+)
+
+func (idx *chromaLexerIndex) lookupDirect(name, lower string) chroma.Lexer {
+	if l := idx.byName[name]; l != nil {
+		return l
 	}
 
+	if l := idx.byAlias[name]; l != nil {
+		return l
+	}
+
+	if lower != name {
+		if l := idx.byName[lower]; l != nil {
+			return l
+		}
+
+		if l := idx.byAlias[lower]; l != nil {
+			return l
+		}
+	}
+
+	return nil
+}
+
+func lookupChromaLexer(lexer string) (string, chroma.Lexer, bool) {
+	if lexer == "" {
+		return "", nil, false
+	}
+
+	idx := getChromaLexerIndex()
 	lower := strings.ToLower(lexer)
 
 	// Check explicit aliases before lexers.Get so tags like "jsonc", "json5",
 	// "env", and "sh-session" resolve deterministically (and in O(1)) instead of
 	// falling into Chroma's case-sensitive filename glob scan.
 	if alias, ok := lexerAliases[lower]; ok {
-		return alias, lexers.Get(alias) != nil
+		if l := idx.lookupDirect(alias, strings.ToLower(alias)); l != nil {
+			return alias, l, true
+		}
+
+		if l := lexers.Get(alias); l != nil {
+			return alias, chroma.Coalesce(l), true
+		}
+
+		return alias, nil, false
 	}
 
-	if lexers.Get(lexer) != nil {
-		return lexer, true
+	if l := idx.lookupDirect(lexer, lower); l != nil {
+		return lexer, l, true
 	}
 
-	// Retry lowercased for case-sensitive extension fallbacks like "YML" or "CMD".
-	if lower != lexer && lexers.Get(lower) != nil {
-		return lower, true
+	chromaFallbackMu.RLock()
+
+	cached, exists := chromaFallbackCache[lexer]
+
+	chromaFallbackMu.RUnlock()
+
+	if exists {
+		return cached.name, cached.lexer, cached.ok
 	}
 
-	return lexer, false
+	entry := chromaFallbackEntry{name: lexer}
+	if l := lexers.Get(lexer); l != nil {
+		entry.lexer = chroma.Coalesce(l)
+		entry.ok = true
+	} else if lower != lexer {
+		// Retry lowercased for case-sensitive extension fallbacks like "YML" or "CMD".
+		if l := lexers.Get(lower); l != nil {
+			entry.name = lower
+			entry.lexer = chroma.Coalesce(l)
+			entry.ok = true
+		}
+	}
+
+	chromaFallbackMu.Lock()
+	if len(chromaFallbackCache) < maxChromaFallbackCache {
+		chromaFallbackCache[lexer] = entry
+	}
+	chromaFallbackMu.Unlock()
+
+	return entry.name, entry.lexer, entry.ok
+}
+
+func resolveChromaLexer(lexer string) (string, bool) {
+	name, _, ok := lookupChromaLexer(lexer)
+
+	return name, ok
 }
 
 func isASCIIGridTableLexer(lexer string) bool {
 	lexer = normalizeLexer(lexer)
 
-	switch strings.ToLower(lexer) {
+	return isASCIIGridTableLexerWithLookup(lexer, func() (chroma.Lexer, bool) {
+		_, l, ok := lookupChromaLexer(lexer)
+
+		return l, ok
+	})
+}
+
+func isASCIIGridTableLexerWithLookup(normLexer string, loadLexer func() (chroma.Lexer, bool)) bool {
+	switch strings.ToLower(normLexer) {
 	case "", "text", "txt", "plain", "plaintext", "no-highlight",
 		"console", "bash-session", "shell-session", "sh-session", "shellsession", "terminal",
 		"shell", "sh", "bash", "zsh", "ksh", "fish",
@@ -3543,7 +4051,7 @@ func isASCIIGridTableLexer(lexer string) bool {
 		"sql", "mysql", "mariadb", "pgsql", "postgres", "postgresql", "plpgsql", "tsql", "t-sql", "sqlite", "sqlite3":
 		return true
 	default:
-		_, ok := resolveChromaLexer(lexer)
+		_, ok := loadLexer()
 
 		return !ok
 	}
@@ -3640,7 +4148,7 @@ func renderASCIIGridBorder(prefix, indent string, cols []int, left, horiz, mid, 
 			b.WriteString(mid)
 		}
 
-		b.WriteString(strings.Repeat(horiz, cols[i]-cols[i-1]-1))
+		writeRepeat(&b, horiz, cols[i]-cols[i-1]-1)
 	}
 
 	b.WriteString(right)
@@ -4253,18 +4761,30 @@ func flushEmptyLines(count int, mode string, hasContent bool, emptyLine string, 
 	}
 }
 
+func matchMentionWord(text string, start int, word string) int {
+	if strings.HasPrefix(text[start:], word) && checkWordBoundaryEnd(text, start+len(word)) {
+		return len(word)
+	}
+
+	return 0
+}
+
 func matchDefaultMention(text string, start int) int {
-	switch {
-	case strings.HasPrefix(text[start:], "channel") && checkWordBoundaryEnd(text, start+7):
-		return 7
-	case strings.HasPrefix(text[start:], "everyone") && checkWordBoundaryEnd(text, start+8):
-		return 8
-	case strings.HasPrefix(text[start:], "here") && checkWordBoundaryEnd(text, start+4):
-		return 4
-	case strings.HasPrefix(text[start:], "all") && checkWordBoundaryEnd(text, start+3):
-		return 3
-	case strings.HasPrefix(text[start:], "room") && checkWordBoundaryEnd(text, start+4):
-		return 4
+	if start >= len(text) {
+		return 0
+	}
+
+	switch text[start] {
+	case 'c':
+		return matchMentionWord(text, start, "channel")
+	case 'e':
+		return matchMentionWord(text, start, "everyone")
+	case 'h':
+		return matchMentionWord(text, start, "here")
+	case 'a':
+		return matchMentionWord(text, start, "all")
+	case 'r':
+		return matchMentionWord(text, start, "room")
 	default:
 		return 0
 	}
@@ -4274,7 +4794,8 @@ func matchDefaultMention(text string, start int) int {
 // unwanted highlights in IRC clients. When useUnicode is enabled, it inserts a
 // Zero-Width Non-Joiner (ZWNJ) after the '@'. When disabled, it inserts a hyphen.
 func SanitizeDefaultMentions(text string, useUnicode bool) string {
-	if !strings.Contains(text, "@channel") && !strings.Contains(text, "@all") && !strings.Contains(text, "@here") && !strings.Contains(text, "@room") && !strings.Contains(text, "@everyone") {
+	firstAt := strings.IndexByte(text, '@')
+	if firstAt < 0 {
 		return text
 	}
 
@@ -4288,12 +4809,13 @@ func SanitizeDefaultMentions(text string, useUnicode bool) string {
 		last int
 	)
 
-	for i := 0; i < len(text); {
-		if text[i] != '@' {
-			i++
-
-			continue
+	for i := firstAt; i < len(text); {
+		off := strings.IndexByte(text[i:], '@')
+		if off < 0 {
+			break
 		}
+
+		i += off
 
 		matchedLen := matchDefaultMention(text, i+1)
 		if matchedLen == 0 {
@@ -4323,12 +4845,31 @@ func SanitizeDefaultMentions(text string, useUnicode bool) string {
 	return sb.String()
 }
 
+func isPrintableASCII(s string) bool {
+	for i := range len(s) {
+		b := s[i]
+		if b < 0x20 || b >= 0x7f {
+			return false
+		}
+	}
+
+	return true
+}
+
+func isSimplePrintableASCIIRune(r rune) bool {
+	return r >= 0x20 && r < 0x7f && r != '#' && r != '*' && (r < '0' || r > '9')
+}
+
 // StringWidth returns the visual cell width of a string in a monospace terminal,
 // accounting for East Asian wide characters, combining marks, format characters,
 // regional indicator pairs (flags), and emoji sequences.
 //
 //nolint:funlen
 func StringWidth(s string) int {
+	if isPrintableASCII(s) {
+		return len(s)
+	}
+
 	width := 0
 	inZWJ := false
 	inRI := false
@@ -4337,6 +4878,17 @@ func StringWidth(s string) int {
 	prevWideFallback := false
 
 	for _, r := range s {
+		if isSimplePrintableASCIIRune(r) {
+			width++
+			inZWJ = false
+			inRI = false
+			prevWasEmoji = false
+			prevEmojiNarrow = false
+			prevWideFallback = false
+
+			continue
+		}
+
 		if r == '\u200d' {
 			if prevWasEmoji {
 				inZWJ = true

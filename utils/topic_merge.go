@@ -46,10 +46,12 @@ func getTopicMergeScratch() *topicMergeScratch {
 }
 
 const (
-	maxTopicDiffCells = 1_000_000
-	stackSpanCap      = 256
-	stackTokenCap     = 256
-	stackDPCap        = 1024
+	maxTopicDiffCells   = 1_000_000
+	stackSpanCap        = 256
+	stackTokenCap       = 256
+	stackDPCap          = 1024
+	maxPooledTopicSpans = 2048
+	maxPooledTopicDP    = 16 * 1024
 )
 
 // FormatTopic formats a raw channel topic/header for IRC display,
@@ -91,6 +93,10 @@ func MergeTopicEdit(rawOld, newIRC string, opts ProcessMessageOpts) string {
 
 	scratch := getTopicMergeScratch()
 	defer func() {
+		if cap(scratch.dp) > maxPooledTopicDP || cap(scratch.spans) > maxPooledTopicSpans || cap(scratch.offsets) > maxPooledTopicSpans {
+			return
+		}
+
 		clear(scratch.spans)
 		scratch.spans = scratch.spans[:0]
 		topicMergeScratchPool.Put(scratch)
@@ -134,9 +140,8 @@ func alignTopicSpans(rawOld, ircOld string, opts ProcessMessageOpts, spans []top
 		if !opts.DisableEmoji && rawOld[i] == ':' {
 			if end := findEmojiAliasEnd(rawOld, i); end > i {
 				rawAlias := rawOld[i:end]
-				rendered := EmojiReplaceAliases(rawAlias, opts.CustomEmoji)
 
-				if rendered != rawAlias && strings.HasPrefix(ircOld[j:], rendered) {
+				if rendered, ok := EmojiFromAlias(rawAlias, opts.CustomEmoji); ok && strings.HasPrefix(ircOld[j:], rendered) {
 					spans = append(spans, topicSpan{raw: rawAlias, irc: ircOld[j : j+len(rendered)], linkAnchor: -1})
 					i = end
 					j += len(rendered)
