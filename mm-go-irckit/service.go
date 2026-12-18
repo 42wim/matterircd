@@ -930,14 +930,14 @@ func replay(u *User, toUser *User, args []string, service string) {
 		return
 	}
 
-	if !u.br.IsDMChannelName(brchannel.Name) && !u.Srv.Channel(brchannel.ID).HasUser(u) {
+	if !u.br.IsDMChannelName(brchannel.Name) && !u.hasJoinedChannel(brchannel.ID) {
 		if !u.br.IsChannelMember(brchannel.ID) {
 			u.MsgUser(toUser, "not a member of "+channelName)
 			return
 		}
 
 		err = u.syncChannel(brchannel.ID, "#"+channelName)
-		if err != nil || !u.Srv.Channel(brchannel.ID).HasUser(u) {
+		if err != nil || !u.hasJoinedChannel(brchannel.ID) {
 			u.MsgUser(toUser, "failed to join "+channelName)
 			return
 		}
@@ -1624,12 +1624,13 @@ func dispatchHistoricalEvent(u *User, toUser *User, event *bridge.Event, searchC
 	}
 
 	channelName := getChannelTargetName(u, channelID)
-	scrollbackUser, _ := u.Srv.HasUser(searchCtx)
 
-	u.capsMu.RLock()
-	defer u.capsMu.RUnlock()
+	var scrollbackUser *User
+	if searchCtx != "" {
+		scrollbackUser, _ = u.Srv.HasUser(searchCtx)
+	}
 
-	hasServerTime := reqServerTime && u.cfg.Current().ServerTime && u.Caps != nil && u.Caps["server-time"]
+	hasServerTime := reqServerTime && u.HasCapability("server-time")
 
 	var timeTag, tsStr string
 
@@ -1639,36 +1640,31 @@ func dispatchHistoricalEvent(u *User, toUser *User, event *bridge.Event, searchC
 		tsStr = time.UnixMilli(createAt).Format("2006-01-02 15:04")
 	}
 
-	customEmoji := u.br.FormatterConfig().CustomEmoji
-	disableEmoji := u.br.FormatterConfig().DisableEmoji
-	disableMarkdown := u.br.FormatterConfig().DisableMarkdown
-	inlineCode := u.br.FormatterConfig().MarkdownInlineCode
+	fc := u.br.FormatterConfig()
+	brCfg := u.br.BridgeConfig()
 	blockQuoteChar, codeBlockPrefix := u.getMarkdownBlockCodePrefix()
-	syntaxHighlighting := u.br.FormatterConfig().SyntaxHighlighting
-	codeBlockSeparator := u.br.FormatterConfig().CodeBlockSeparator
-	preserveNewLines := u.br.FormatterConfig().PreserveNewLines
 
 	opts := utils.ProcessMessageOpts{
-		DisableEmoji:       disableEmoji,
-		CustomEmoji:        customEmoji,
-		DisableMarkdown:    disableMarkdown,
-		SyntaxHighlighting: syntaxHighlighting,
+		DisableEmoji:       fc.DisableEmoji,
+		CustomEmoji:        fc.CustomEmoji,
+		DisableMarkdown:    fc.DisableMarkdown,
+		SyntaxHighlighting: fc.SyntaxHighlighting,
 		CodeBlockPrefix:    codeBlockPrefix,
-		CodeBlockSeparator: codeBlockSeparator,
+		CodeBlockSeparator: fc.CodeBlockSeparator,
 		BlockquoteChar:     blockQuoteChar,
-		InlineCodeChar:     inlineCode,
-		LinkText:           u.br.FormatterConfig().MarkdownLinkText,
-		LinkURL:            u.br.FormatterConfig().MarkdownLinkURL,
-		Unicode:            u.br.FormatterConfig().Unicode,
-		PreserveNewLines:   preserveNewLines,
+		InlineCodeChar:     fc.MarkdownInlineCode,
+		LinkText:           fc.MarkdownLinkText,
+		LinkURL:            fc.MarkdownLinkURL,
+		Unicode:            fc.Unicode,
+		PreserveNewLines:   fc.PreserveNewLines,
 	}
 
 	textToProcess := utils.WrapMessage(text, u.maxLineLength())
 
 	lines := collectProcessedLines(textToProcess, opts)
 
-	suffixOnly := !u.br.BridgeConfig().PrefixContext && u.br.BridgeConfig().SuffixContext
-	showMulti := u.br.BridgeConfig().ShowContextMulti
+	suffixOnly := !brCfg.PrefixContext && brCfg.SuffixContext
+	showMulti := brCfg.ShowContextMulti
 
 	for i, line := range lines {
 		if nick == systemUser && line != "" {
@@ -1694,7 +1690,7 @@ func dispatchHistoricalEvent(u *User, toUser *User, event *bridge.Event, searchC
 		if !showContext {
 			currMsgID = ""
 			currParentID = ""
-		} else if i == 0 && !showMulti && u.br.BridgeConfig().PrefixContext && nick != systemUser && isTableTopBorder(line) && (currMsgID != "" || currParentID != "") {
+		} else if i == 0 && !showMulti && brCfg.PrefixContext && nick != systemUser && isTableTopBorder(line) && (currMsgID != "" || currParentID != "") {
 			formatScrollbackMsg(u, channelID, channelName, scrollbackUser, nick, tsStr, timeTag, currMsgID, currParentID, "")
 			currMsgID = ""
 			currParentID = ""
@@ -1984,16 +1980,20 @@ func (u *User) handleServiceBot(service string, toUser *User, msg string) {
 //nolint:gocyclo,funlen
 func parseCommandString(line string) ([]string, error) {
 	args := []string{}
-	buf := ""
 
-	var escaped, doubleQuoted, singleQuoted bool
-
-	got := false
+	var (
+		buf          strings.Builder
+		escaped      bool
+		doubleQuoted bool
+		singleQuoted bool
+		got          bool
+	)
 
 	for _, r := range line {
 		// If the string is escaped
 		if escaped {
-			buf += string(r)
+			buf.WriteRune(r)
+
 			escaped = false
 
 			continue
@@ -2002,7 +2002,7 @@ func parseCommandString(line string) ([]string, error) {
 		// If "\"
 		if r == '\\' {
 			if singleQuoted {
-				buf += string(r)
+				buf.WriteRune(r)
 			} else {
 				escaped = true
 			}
@@ -2013,10 +2013,11 @@ func parseCommandString(line string) ([]string, error) {
 		// If it is whitespace
 		if unicode.IsSpace(r) {
 			if singleQuoted || doubleQuoted {
-				buf += string(r)
+				buf.WriteRune(r)
 			} else if got {
-				args = append(args, buf)
-				buf = ""
+				args = append(args, buf.String())
+				buf.Reset()
+
 				got = false
 			}
 
@@ -2037,11 +2038,12 @@ func parseCommandString(line string) ([]string, error) {
 		}
 
 		got = true
-		buf += string(r)
+
+		buf.WriteRune(r)
 	}
 
 	if got {
-		args = append(args, buf)
+		args = append(args, buf.String())
 	}
 
 	if escaped || singleQuoted || doubleQuoted {

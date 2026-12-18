@@ -1493,9 +1493,13 @@ func (u *User) handleChannelMessageEvent(sessionGen uint64, event *bridge.Channe
 	u.recordSeenID(event.ChannelID, event.ParentID, false)
 	u.recordSeenID(event.ChannelID, event.MessageID, isNewPostEvent(event.Event))
 
-	disableMarkdown := u.br.FormatterConfig().DisableMarkdown
+	br := u.br
+	fc := br.FormatterConfig()
+	brCfg := br.BridgeConfig()
+
+	disableMarkdown := fc.DisableMarkdown
 	blockQuoteChar, codeBlockPrefix := u.getMarkdownBlockCodePrefix()
-	inlineCode := u.br.FormatterConfig().MarkdownInlineCode
+	inlineCode := fc.MarkdownInlineCode
 
 	text := event.Text
 	prefix := ""
@@ -1525,13 +1529,13 @@ func (u *User) handleChannelMessageEvent(sessionGen uint64, event *bridge.Channe
 	trimmedPrefix := strings.TrimSpace(prefix)
 	trimmedSuffix := strings.TrimSpace(suffix)
 
-	customEmoji := u.br.FormatterConfig().CustomEmoji
-	disableEmoji := u.br.FormatterConfig().DisableEmoji
-	prefixContext := u.br.BridgeConfig().PrefixContext
-	showContextMulti := u.br.BridgeConfig().ShowContextMulti
-	syntaxHighlighting := u.br.FormatterConfig().SyntaxHighlighting
-	codeBlockSeparator := u.br.FormatterConfig().CodeBlockSeparator
-	preserveNewLines := u.br.FormatterConfig().PreserveNewLines
+	customEmoji := fc.CustomEmoji
+	disableEmoji := fc.DisableEmoji
+	prefixContext := brCfg.PrefixContext
+	showContextMulti := brCfg.ShowContextMulti
+	syntaxHighlighting := fc.SyntaxHighlighting
+	codeBlockSeparator := fc.CodeBlockSeparator
+	preserveNewLines := fc.PreserveNewLines
 	hardLineSplit := u.cfg.Current().HardLineSplit
 
 	cmd := irc.PRIVMSG
@@ -1571,8 +1575,6 @@ func (u *User) handleChannelMessageEvent(sessionGen uint64, event *bridge.Channe
 	// Strip trailing newlines/spaces from the entire message block first
 	text = strings.TrimRight(text, " \t\r\n")
 
-	fc := u.br.FormatterConfig()
-
 	opts := utils.ProcessMessageOpts{
 		DisableEmoji:       disableEmoji,
 		CustomEmoji:        customEmoji,
@@ -1590,28 +1592,23 @@ func (u *User) handleChannelMessageEvent(sessionGen uint64, event *bridge.Channe
 
 	timeTag := formatLiveTimeTag(event.CreateAt, event.Event)
 
-	var sendErr error
+	var lineBuf [8]string
+
+	outLines := lineBuf[:0]
 
 	emitLine := func(line string) {
-		if sendErr != nil {
-			return
-		}
-
 		if showContext || addPrefix {
 			splitTablePrefix := !showContext && addPrefix && prefix != "" && isTableTopBorder(line)
 			addPrefix = false
 
 			if splitTablePrefix {
-				sendErr = spoofChannelWithPrefixTime(ch, senderPrefix, strings.TrimRight(prefix, " \t")+suffix, cmd, timeTag, len(prefix)+len(suffix))
-				if sendErr != nil {
-					return
-				}
+				outLines = append(outLines, strings.TrimRight(prefix, " \t")+suffix)
 			} else {
 				line = prefix + line + suffix
 			}
 		}
 
-		sendErr = spoofChannelWithPrefixTime(ch, senderPrefix, line, cmd, timeTag, len(line))
+		outLines = append(outLines, line)
 	}
 
 	var (
@@ -1651,6 +1648,7 @@ func (u *User) handleChannelMessageEvent(sessionGen uint64, event *bridge.Channe
 		}
 	}
 
+	sendErr := spoofChannelLinesWithPrefixTime(ch, senderPrefix, outLines, cmd, timeTag)
 	if sendErr != nil {
 		return false
 	}
@@ -3575,9 +3573,16 @@ func (u *User) replayHistoryEvents(ctx context.Context, br bridge.Bridger, brcha
 
 		brCfg := br.BridgeConfig()
 
+		hasContext := brCfg.PrefixContext || brCfg.SuffixContext
+
+		var replayContext string
+		if hasContext && nick != systemUser {
+			replayContext = u.prefixContextFor(br, brchannel.ID, msgID, parentID, "replay")
+		}
+
 		wrapLimit := u.maxLineLength()
-		if (brCfg.PrefixContext || brCfg.SuffixContext) && nick != systemUser {
-			wrapLimit -= len(u.prefixContextFor(br, brchannel.ID, msgID, parentID, "replay")) + 1
+		if replayContext != "" {
+			wrapLimit -= len(replayContext) + 1
 		}
 
 		if tsStr != "" {
@@ -3605,12 +3610,12 @@ func (u *User) replayHistoryEvents(ctx context.Context, br bridge.Bridger, brcha
 			var replayMsg string
 
 			switch {
-			case (brCfg.PrefixContext || brCfg.SuffixContext) && nick != systemUser:
+			case hasContext && nick != systemUser:
 				var threadMsgID string
 
 				showContext := showMulti || (!suffixOnly && i == 0) || (suffixOnly && len(files) == 0 && i == len(lines)-1)
 				if showContext {
-					threadMsgID = u.prefixContextFor(br, brchannel.ID, msgID, parentID, "replay")
+					threadMsgID = replayContext
 				}
 
 				if i == 0 && !showMulti && brCfg.PrefixContext && threadMsgID != "" && isTableTopBorder(line) {
@@ -3640,15 +3645,23 @@ func (u *User) replayHistoryEvents(ctx context.Context, br bridge.Bridger, brcha
 			}
 		}
 
+		fileContext := replayContext
+		fileContextReady := hasContext && nick != systemUser
+
 		for i, f := range files {
 			fileMsg := formatFileDownloadMessage(f)
 
-			if brCfg.PrefixContext || brCfg.SuffixContext {
+			if hasContext {
 				var threadMsgID string
 
 				showContext := showMulti || (!suffixOnly && len(lines) == 0 && i == 0) || (suffixOnly && i == len(files)-1)
 				if showContext {
-					threadMsgID = u.prefixContextFor(br, brchannel.ID, msgID, parentID, "replay_file")
+					if !fileContextReady {
+						fileContext = u.prefixContextFor(br, brchannel.ID, msgID, parentID, "replay_file")
+						fileContextReady = true
+					}
+
+					threadMsgID = fileContext
 				}
 
 				fileMsg = u.formatContextMessageFor(br, tsStr, threadMsgID, fileMsg)

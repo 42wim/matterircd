@@ -964,6 +964,108 @@ func spoofChannelMessage(ch Channel, from string, text string, maxlen ...int) er
 	return nil
 }
 
+func (ch *channel) resolveServerTimeBatch(users []*User, userSTBuf *[4]bool, prefix *irc.Prefix, cmd, timeTag string) ([]bool, irc.Message, bool) {
+	if timeTag == "" {
+		return nil, irc.Message{}, false
+	}
+
+	var userST []bool
+	if len(users) <= len(userSTBuf) {
+		userST = userSTBuf[:len(users)]
+	} else {
+		userST = make([]bool, len(users))
+	}
+
+	hasTimeMsg := false
+
+	for i, to := range users {
+		if to.HasCapability("server-time") {
+			userST[i] = true
+			hasTimeMsg = true
+		}
+	}
+
+	if !hasTimeMsg {
+		return nil, irc.Message{}, false
+	}
+
+	return userST, irc.Message{
+		Command:       buildServerTimeCommand(timeTag, prefix, cmd),
+		Params:        ch.nameParams[:],
+		EmptyTrailing: true,
+	}, true
+}
+
+func (ch *channel) spoofLinesWithPrefixTime(prefix *irc.Prefix, lines []string, cmd string, timeTag string) error {
+	if len(lines) == 0 {
+		return nil
+	}
+
+	var userBuf [4]*User
+
+	users := ch.appendRealUsers(userBuf[:0])
+	if len(users) == 0 {
+		return nil
+	}
+
+	maxLineLen := ch.server.MaxLineLength()
+	hardSplit := ch.server.HardLineSplit()
+
+	var wireBudget int
+	if hardSplit {
+		wireBudget = wireTextBudget(prefix, cmd, ch.name, maxLineLen)
+	}
+
+	msg := irc.Message{Prefix: prefix, Command: cmd, Params: ch.nameParams[:], EmptyTrailing: true}
+
+	var userSTBuf [4]bool
+
+	userST, timeMsg, hasTimeMsg := ch.resolveServerTimeBatch(users, &userSTBuf, prefix, cmd, timeTag)
+
+	for _, text := range lines {
+		limit := len(text)
+		isAction := false
+
+		if hardSplit {
+			limit = max(min(limit, wireBudget), 1)
+			isAction = strings.HasPrefix(text, "\x01ACTION ") && strings.HasSuffix(text, "\x01")
+
+			if isAction {
+				text = text[8 : len(text)-1]
+				limit = max(limit-len("\x01ACTION \x01"), 1)
+			}
+		}
+
+		text = utils.WrapMessage(text, limit, hardSplit)
+
+		for i, to := range users {
+			base := msg
+			if hasTimeMsg && userST[i] {
+				base = timeMsg
+			}
+
+			err := to.encodeLines(base, text, isAction)
+			if err != nil {
+				return err
+			}
+		}
+	}
+
+	return nil
+}
+
+func spoofChannelLinesWithPrefixTime(ch Channel, prefix *irc.Prefix, lines []string, cmd string, timeTag string) error {
+	if c, ok := ch.(*channel); ok {
+		return c.spoofLinesWithPrefixTime(prefix, lines, cmd, timeTag)
+	}
+
+	for _, line := range lines {
+		ch.SpoofWithPrefixTime(prefix, line, cmd, timeTag, len(line))
+	}
+
+	return nil
+}
+
 func spoofChannelWithPrefixTime(ch Channel, prefix *irc.Prefix, text string, cmd string, timeTag string, maxlen ...int) error {
 	if c, ok := ch.(*channel); ok {
 		return c.spoofWithPrefixTime(prefix, text, cmd, timeTag, maxlen...)
