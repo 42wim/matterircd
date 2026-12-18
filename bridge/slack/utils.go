@@ -6,6 +6,21 @@ import (
 )
 
 func sanitizeSlackNick(name string) string {
+	hasSpace := false
+
+	for i := range len(name) {
+		b := name[i]
+		if b <= ' ' || b >= 0x7f {
+			hasSpace = true
+
+			break
+		}
+	}
+
+	if !hasSpace {
+		return name
+	}
+
 	return strings.Join(strings.Fields(name), ".")
 }
 
@@ -18,8 +33,10 @@ func (s *Slack) formatSlackToken(inner string) string {
 	case '@':
 		id, _, _ := strings.Cut(inner[1:], "|")
 
-		if u := s.createUser(s.sc.GetUser(id)); u != nil && u.Nick != "" {
-			return "@" + u.Nick
+		if su := s.sc.GetUser(id); su != nil {
+			if nick := s.resolveSlackNick(su, s.cfg.Current()); nick != "" {
+				return "@" + nick
+			}
 		}
 
 		return "@" + s.sc.UserName(id)

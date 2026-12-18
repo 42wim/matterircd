@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"golang.org/x/net/html"
 
@@ -23,21 +24,30 @@ import (
 type Mastodon struct {
 	sync.RWMutex
 
-	mc          *mastodon.Client
-	connected   bool
-	credentials bridge.Credentials
-	eventChan   chan *bridge.Event
-	eventChanIn chan mastodon.Event
-	onConnect   func()
+	mc                   *mastodon.Client
+	connected            atomic.Bool
+	credentials          bridge.Credentials
+	eventChan            chan *bridge.Event
+	eventChanIn          chan mastodon.Event
+	onConnect            func()
+	ctx                  context.Context //nolint:containedctx
+	cancel               context.CancelFunc
+	logoutOnce           sync.Once
+	unregisterReloadHook func()
+	serverHost           string
 
 	cfg *config.Config
 }
 
 func New(cfg *config.Config, cred bridge.Credentials, eventChan chan *bridge.Event, onConnect func()) (bridge.Bridger, error) {
+	ctx, cancel := context.WithCancel(context.Background())
+
 	m := &Mastodon{
 		credentials: cred,
 		eventChan:   eventChan,
 		onConnect:   onConnect,
+		ctx:         ctx,
+		cancel:      cancel,
 		cfg:         cfg,
 	}
 
@@ -55,6 +65,8 @@ func New(cfg *config.Config, cred bridge.Credentials, eventChan chan *bridge.Eve
 
 	mc, err := m.loginToMastodon()
 	if err != nil {
+		cancel()
+
 		return nil, err
 	}
 
@@ -74,7 +86,7 @@ func New(cfg *config.Config, cred bridge.Credentials, eventChan chan *bridge.Eve
 	setBridgeLogLevels(rc)
 
 	// Register hook to update live on reloads
-	cfg.RegisterReloadHook(func(newRC *config.RuntimeConfig) {
+	m.unregisterReloadHook = cfg.RegisterReloadHook(func(newRC *config.RuntimeConfig) {
 		setBridgeLogLevels(newRC)
 	})
 
@@ -83,7 +95,7 @@ func New(cfg *config.Config, cred bridge.Credentials, eventChan chan *bridge.Eve
 	go m.handleMastodon()
 	go m.onConnect()
 
-	m.connected = true
+	m.connected.Store(true)
 
 	return m, nil
 }
@@ -114,6 +126,18 @@ func (m *Mastodon) UpdateChannels(ctx context.Context) error {
 }
 
 func (m *Mastodon) Logout(ctx context.Context) error {
+	m.logoutOnce.Do(func() {
+		m.connected.Store(false)
+
+		if m.unregisterReloadHook != nil {
+			m.unregisterReloadHook()
+		}
+
+		if m.cancel != nil {
+			m.cancel()
+		}
+	})
+
 	return nil
 }
 
@@ -311,8 +335,18 @@ func (m *Mastodon) loginToMastodon() (*mastodon.Client, error) {
 		}
 	}
 
-	// events, err := mc.StreamingPublic(context.Background(), false)
-	events, err := mc.StreamingUser(context.Background())
+	u, parseErr := url.Parse(rc.Mastodon.DefaultServer)
+	if parseErr == nil {
+		m.serverHost = u.Hostname()
+	}
+
+	streamCtx := m.ctx
+	if streamCtx == nil {
+		streamCtx = context.Background()
+	}
+
+	// events, err := mc.StreamingPublic(streamCtx, false)
+	events, err := mc.StreamingUser(streamCtx)
 	if err != nil {
 		return nil, err
 	}
@@ -323,17 +357,33 @@ func (m *Mastodon) loginToMastodon() (*mastodon.Client, error) {
 }
 
 func (m *Mastodon) handleMastodon() {
-	for event := range m.eventChanIn {
-		logger.Tracef("handleMastodon %s", spew.Sdump(event))
+	var ctxDone <-chan struct{}
+	if m.ctx != nil {
+		ctxDone = m.ctx.Done()
+	}
 
-		switch event := event.(type) {
-		case *mastodon.UpdateEvent:
-			m.handleMastodonUpdate(event)
-		case *mastodon.NotificationEvent:
-			m.handleMastodonNotification(event)
-			/*				case *mastodon.DeleteEvent:
-							m.handleMastodonDelete(event)
-			*/
+	for {
+		select {
+		case <-ctxDone:
+			return
+		case event, ok := <-m.eventChanIn:
+			if !ok {
+				return
+			}
+
+			if logger.IsLevelEnabled(logger.TraceLevel) {
+				logger.Tracef("handleMastodon %s", spew.Sdump(event))
+			}
+
+			switch event := event.(type) {
+			case *mastodon.UpdateEvent:
+				m.handleMastodonUpdate(event)
+			case *mastodon.NotificationEvent:
+				m.handleMastodonNotification(event)
+				/*				case *mastodon.DeleteEvent:
+								m.handleMastodonDelete(event)
+				*/
+			}
 		}
 	}
 }
@@ -363,8 +413,6 @@ func stripHTMLTags(s string) string {
 }
 
 func (m *Mastodon) sendPublicMessage(ghost *bridge.UserInfo, msg, channelID string) {
-	msg = stripHTMLTags(msg)
-
 	event := &bridge.Event{
 		Type: "channel_message",
 		Data: &bridge.ChannelMessageEvent{
@@ -374,7 +422,16 @@ func (m *Mastodon) sendPublicMessage(ghost *bridge.UserInfo, msg, channelID stri
 		},
 	}
 
-	m.eventChan <- event
+	if m.ctx == nil {
+		m.eventChan <- event
+
+		return
+	}
+
+	select {
+	case m.eventChan <- event:
+	case <-m.ctx.Done():
+	}
 }
 
 func (m *Mastodon) handleMastodonNotification(event *mastodon.NotificationEvent) {
@@ -382,7 +439,9 @@ func (m *Mastodon) handleMastodonNotification(event *mastodon.NotificationEvent)
 		return
 	}
 
-	logger.Tracef("handleMastodonNotification %s", spew.Sdump(event))
+	if logger.IsLevelEnabled(logger.TraceLevel) {
+		logger.Tracef("handleMastodonNotification %s", spew.Sdump(event))
+	}
 }
 
 func (m *Mastodon) handleMastodonUpdate(event *mastodon.UpdateEvent) {
@@ -390,31 +449,29 @@ func (m *Mastodon) handleMastodonUpdate(event *mastodon.UpdateEvent) {
 		return
 	}
 
-	logger.Tracef("handleMastodonUpdate %s", spew.Sdump(event))
-
-	s := event.Status
-
-	msghandled := false
-	ghost := m.createUser(&s.Account)
-	spoofUsername := ghost.Nick
-
-	msgs := []string{}
-
-	if s.Content != "" {
-		msgs = append(msgs, strings.Split(s.Content, "\n")...)
-		msghandled = true
+	if logger.IsLevelEnabled(logger.TraceLevel) {
+		logger.Tracef("handleMastodonUpdate %s", spew.Sdump(event))
 	}
 
-	channelID := "mastodon"
+	s := event.Status
+	if s.Content == "" {
+		return
+	}
 
-	for _, msg := range msgs {
-		// still no text, ignore this message
-		if !msghandled {
-			msg = fmt.Sprintf("Empty: %#v", msg)
+	ghost := m.createUser(&s.Account)
+	content := stripHTMLTags(s.Content)
+
+	const channelID = "mastodon"
+
+	for {
+		line, rest, found := strings.Cut(content, "\n")
+		m.sendPublicMessage(ghost, line, channelID)
+
+		if !found {
+			break
 		}
 
-		ghost.Nick = spoofUsername
-		m.sendPublicMessage(ghost, msg, channelID)
+		content = rest
 	}
 }
 
@@ -423,18 +480,23 @@ func (m *Mastodon) createUser(muser *mastodon.Account) *bridge.UserInfo {
 		return &bridge.UserInfo{}
 	}
 
-	host := "unknown"
+	host := m.serverHost
 	username := muser.Username
 
-	u, err := url.Parse(m.mc.Config.Server)
-	if err == nil {
-		host = u.Hostname()
+	if host == "" {
+		host = "unknown"
+
+		if m.mc != nil {
+			u, err := url.Parse(m.mc.Config.Server)
+			if err == nil {
+				host = u.Hostname()
+			}
+		}
 	}
 
-	sp := strings.Split(muser.Acct, "@")
-	if len(sp) == 2 {
-		username = strings.TrimSpace(sp[0])
-		host = strings.TrimSpace(sp[1])
+	if left, right, ok := strings.Cut(muser.Acct, "@"); ok && !strings.Contains(right, "@") {
+		username = strings.TrimSpace(left)
+		host = strings.TrimSpace(right)
 	}
 
 	roles := ""
@@ -462,7 +524,7 @@ func (m *Mastodon) createUser(muser *mastodon.Account) *bridge.UserInfo {
 }
 
 func (m *Mastodon) Connected() bool {
-	return m.connected
+	return m.connected.Load()
 }
 
 func (m *Mastodon) MsgUserThread(ctx context.Context, username, parentID, text string) (string, error) {

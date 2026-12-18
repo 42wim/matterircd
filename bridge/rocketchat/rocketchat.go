@@ -83,6 +83,7 @@ type RocketChat struct {
 
 	logoutOnce           sync.Once
 	unregisterReloadHook func()
+	host                 string
 }
 
 type roomSnapshot struct {
@@ -114,7 +115,7 @@ func New(ctx context.Context, cfg *config.Config, cred bridge.Credentials, event
 	r.msgRoomCache, _ = lru.New[string, string](msgRoomCacheSize)
 	r.msgTextCache, _ = lru.New[string, string](msgTextCacheSize)
 	r.msgAuthorCache, _ = lru.New[string, rocketchatclient.UserRef](msgTextCacheSize)
-	r.msgParentCache, _ = lru.New[string, string](200)
+	r.msgParentCache, _ = lru.New[string, string](msgRoomCacheSize)
 	r.msgLastSentCache, _ = lru.New[string, string](10)
 	r.replayedMsgCache, _ = lru.New[string, struct{}](msgRoomCacheSize)
 	r.roomMeta = make(map[string]roomSnapshot)
@@ -144,6 +145,7 @@ func New(ctx context.Context, cfg *config.Config, cred bridge.Credentials, event
 	}
 
 	r.rc = rc
+	r.host = parseServerHost(rc.BaseURL())
 
 	setLogLevels := makeLogLevelSetter(rc)
 	setLogLevels(cfg.Current())
@@ -400,6 +402,9 @@ func (r *RocketChat) OnReaction(ev *rocketchatclient.ReactionEvent) {
 	}
 
 	rcCfg := r.cfg.RocketChat()
+	if !rcCfg.ShowOwnReactions && ev.UserID != "" && ev.UserID == r.rc.UserID() {
+		return
+	}
 
 	sender := r.reactionSender(ev)
 	if sender == nil || (sender.Me && !rcCfg.ShowOwnReactions) {
@@ -409,7 +414,7 @@ func (r *RocketChat) OnReaction(ev *rocketchatclient.ReactionEvent) {
 	r.msgRoomCache.Add(ev.MessageID, ev.RoomID)
 
 	var text string
-	if !rcCfg.HideReplies {
+	if !rcCfg.HideReplies && !rcCfg.HideReactions {
 		text = r.withParentPrefix(ev.MessageID, "")
 	}
 
@@ -644,6 +649,10 @@ func (r *RocketChat) OnPresence(userID, status string) {
 // OnTyping implements rocketchatclient.TypingHandler.
 func (r *RocketChat) OnTyping(roomID, username string) {
 	if !r.ready.Load() || roomID == "" || username == "" {
+		return
+	}
+
+	if r.cfg != nil && !r.cfg.Current().EnableTyping {
 		return
 	}
 
@@ -1337,8 +1346,7 @@ func (r *RocketChat) toBridgeUser(u *rocketchatclient.User) *bridge.UserInfo {
 	}
 }
 
-func (r *RocketChat) serverHost() string {
-	base := r.rc.BaseURL()
+func parseServerHost(base string) string {
 	if base == "" {
 		return ""
 	}
@@ -1349,6 +1357,18 @@ func (r *RocketChat) serverHost() string {
 	}
 
 	return u.Host
+}
+
+func (r *RocketChat) serverHost() string {
+	if r.host != "" {
+		return r.host
+	}
+
+	if r.rc == nil {
+		return ""
+	}
+
+	return parseServerHost(r.rc.BaseURL())
 }
 
 func (r *RocketChat) userPhotoURL(username string) string {
@@ -1532,23 +1552,36 @@ func (r *RocketChat) toChannelInfo(room *rocketchatclient.Room) *bridge.ChannelI
 	}
 }
 
-func (r *RocketChat) dmPeer(room *rocketchatclient.Room) *bridge.UserInfo {
+func (r *RocketChat) dmPeerID(room *rocketchatclient.Room) (string, bool) {
 	if !r.isOneToOneDM(room) {
-		return nil
+		return "", false
 	}
 
 	meID := r.rc.UserID()
 	if len(room.UIDs) == 1 && room.UIDs[0] == meID {
-		return r.GetMe()
+		return meID, true
 	}
 
 	for _, uid := range room.UIDs {
 		if uid != meID {
-			return r.GetUser(r.ctx, uid)
+			return uid, true
 		}
 	}
 
-	return nil
+	return "", false
+}
+
+func (r *RocketChat) dmPeer(room *rocketchatclient.Room) *bridge.UserInfo {
+	peerID, ok := r.dmPeerID(room)
+	if !ok {
+		return nil
+	}
+
+	if peerID == r.rc.UserID() {
+		return r.GetMe()
+	}
+
+	return r.GetUser(r.ctx, peerID)
 }
 
 func (r *RocketChat) Protocol() string {
@@ -2002,12 +2035,12 @@ func (r *RocketChat) GetDMUserIDs(channelName string) (string, string, bool) {
 		return "", "", false
 	}
 
-	peer := r.dmPeer(room)
-	if peer == nil {
+	peerID, ok := r.dmPeerID(room)
+	if !ok {
 		return "", "", false
 	}
 
-	return r.rc.UserID(), peer.User, true
+	return r.rc.UserID(), peerID, true
 }
 
 func (r *RocketChat) GetDMOtherUserID(channelName, myUserID string) (string, bool) {
@@ -2016,12 +2049,7 @@ func (r *RocketChat) GetDMOtherUserID(channelName, myUserID string) (string, boo
 		return "", false
 	}
 
-	peer := r.dmPeer(room)
-	if peer == nil {
-		return "", false
-	}
-
-	return peer.User, true
+	return r.dmPeerID(room)
 }
 
 func (r *RocketChat) IsDMChannelName(channelName string) bool {
