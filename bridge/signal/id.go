@@ -26,25 +26,24 @@ type msgMeta struct {
 	isGroup   bool
 }
 
-func xorMask(dst, mask []byte) {
-	for i := range dst {
-		dst[i] ^= mask[i]
-	}
-}
+func xorFeistelRound(dst []byte, round byte, in []byte) {
+	var buf [2 + signalIDPayloadSz]byte
 
-func feistelMask(round byte, in []byte, n int) []byte {
-	out := make([]byte, 0, n+sha256.Size)
-	buf := make([]byte, 2+len(in))
 	buf[0] = round
-	copy(buf[2:], in)
+	n := copy(buf[2:], in)
+	inBuf := buf[:2+n]
 
-	for ctr := byte(0); len(out) < n; ctr++ {
-		buf[1] = ctr
-		sum := sha256.Sum256(buf)
-		out = append(out, sum[:]...)
+	for off, ctr := 0, byte(0); off < len(dst); ctr++ {
+		inBuf[1] = ctr
+		sum := sha256.Sum256(inBuf)
+		copied := min(len(dst)-off, len(sum))
+
+		for i := range copied {
+			dst[off+i] ^= sum[i]
+		}
+
+		off += copied
 	}
-
-	return out[:n]
 }
 
 // mixSignalPayload applies (or reverses) a deterministic 4-round Feistel mix so
@@ -58,27 +57,46 @@ func mixSignalPayload(data []byte, forward bool) {
 	b := data[signalIDFeistelHead:]
 
 	if forward {
-		xorMask(b, feistelMask(1, h, len(b)))
-		xorMask(h, feistelMask(2, b, signalIDFeistelHead))
-		xorMask(b, feistelMask(3, h, len(b)))
-		xorMask(h, feistelMask(4, b, signalIDFeistelHead))
+		xorFeistelRound(b, 1, h)
+		xorFeistelRound(h, 2, b)
+		xorFeistelRound(b, 3, h)
+		xorFeistelRound(h, 4, b)
 
 		return
 	}
 
-	xorMask(h, feistelMask(4, b, signalIDFeistelHead))
-	xorMask(b, feistelMask(3, h, len(b)))
-	xorMask(h, feistelMask(2, b, signalIDFeistelHead))
-	xorMask(b, feistelMask(1, h, len(b)))
+	xorFeistelRound(h, 4, b)
+	xorFeistelRound(b, 3, h)
+	xorFeistelRound(h, 2, b)
+	xorFeistelRound(b, 1, h)
 }
 
 func msgFingerprint(convID, authorACI string) [4]byte {
-	key := convID
+	var sum [sha256.Size]byte
+
+	need := len(convID)
 	if authorACI != "" {
-		key = convID + "\x00" + authorACI
+		need += 1 + len(authorACI)
 	}
 
-	sum := sha256.Sum256([]byte(key))
+	if need <= 128 {
+		var buf [128]byte
+
+		n := copy(buf[:], convID)
+		if authorACI != "" {
+			buf[n] = 0
+			n += 1 + copy(buf[n+1:], authorACI)
+		}
+
+		sum = sha256.Sum256(buf[:n])
+	} else {
+		key := convID
+		if authorACI != "" {
+			key = convID + "\x00" + authorACI
+		}
+
+		sum = sha256.Sum256([]byte(key))
+	}
 
 	var out [4]byte
 	copy(out[:], sum[:4])
@@ -112,17 +130,30 @@ func encodeSignalID(convID, authorACI string, ts uint64) string {
 func decodeSignalID(encoded string) (uint64, [4]byte, bool) {
 	var zero [4]byte
 
-	s := strings.ToLower(strings.TrimSpace(encoded))
+	s := strings.TrimSpace(encoded)
 	if len(s) != signalIDEncodedLn {
 		return 0, zero, false
 	}
 
-	raw, err := signalIDEncoding.DecodeString(s)
-	if err != nil || len(raw) != signalIDPayloadSz {
+	var lower [signalIDEncodedLn]byte
+
+	for i := range signalIDEncodedLn {
+		c := s[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+
+		lower[i] = c
+	}
+
+	var raw [signalIDPayloadSz]byte
+
+	n, err := signalIDEncoding.Decode(raw[:], lower[:])
+	if err != nil || n != signalIDPayloadSz {
 		return 0, zero, false
 	}
 
-	mixSignalPayload(raw, false)
+	mixSignalPayload(raw[:], false)
 
 	var be8 [8]byte
 	copy(be8[2:], raw[:6])

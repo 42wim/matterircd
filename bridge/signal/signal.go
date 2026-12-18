@@ -61,6 +61,7 @@ type Signal struct {
 	idByChan       map[string]string
 	nickByACI      map[string]string
 	aciByNick      map[string]string
+	groupAdmins    map[string]map[string]struct{}
 	groupSnapshots map[string]*signalclient.Group
 
 	cfg *config.Config
@@ -542,6 +543,10 @@ func (s *Signal) resolvePostMeta(convID, rawPostID string) (msgMeta, bool) {
 		isGroup:   isGroup,
 	}
 
+	if s.msgMetaCache != nil {
+		s.msgMetaCache.Add(clean, meta)
+	}
+
 	return meta, true
 }
 
@@ -835,7 +840,42 @@ func (s *Signal) GetChannelUsers(ctx context.Context, channelID string) ([]*brid
 	return out, nil
 }
 
+func (s *Signal) cachedGroupAdmin(channelID, userID string) (bool, bool) {
+	s.namesMu.RLock()
+	defer s.namesMu.RUnlock()
+
+	admins, cached := s.groupAdmins[channelID]
+	if !cached {
+		return false, false
+	}
+
+	_, isAdmin := admins[userID]
+
+	return isAdmin, true
+}
+
+func (s *Signal) cachedChannelMember(channelID string) (bool, bool) {
+	s.namesMu.RLock()
+	defer s.namesMu.RUnlock()
+
+	if s.chanByID == nil {
+		return false, false
+	}
+
+	_, ok := s.chanByID[channelID]
+
+	return ok, true
+}
+
 func (s *Signal) ChannelUserPrefix(channelID, userID string) string {
+	if isAdmin, cached := s.cachedGroupAdmin(channelID, userID); cached {
+		if isAdmin {
+			return "@"
+		}
+
+		return ""
+	}
+
 	if s.sc == nil {
 		return ""
 	}
@@ -853,6 +893,10 @@ func (s *Signal) ChannelUserPrefix(channelID, userID string) string {
 }
 
 func (s *Signal) IsChannelMember(channelID string) bool {
+	if ok, cached := s.cachedChannelMember(channelID); cached {
+		return ok
+	}
+
 	if s.sc == nil {
 		return false
 	}

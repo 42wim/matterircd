@@ -174,7 +174,6 @@ func (g *GoogleChat) handlePostDeleted(msg *googlechatclient.Message) {
 	}
 }
 
-//nolint:funlen
 func (g *GoogleChat) handleReaction(msg *googlechatclient.Message, added bool) {
 	rc := g.cfg.Current()
 
@@ -182,11 +181,12 @@ func (g *GoogleChat) handleReaction(msg *googlechatclient.Message, added bool) {
 		return
 	}
 
-	if !rc.GoogleChat.ShowOwnReactions && g.isOwnUserID(msg.Reaction.UserID) {
+	r := msg.Reaction
+	isOwn := g.isOwnUserID(r.UserID)
+
+	if !rc.GoogleChat.ShowOwnReactions && isOwn {
 		return
 	}
-
-	r := msg.Reaction
 
 	sender := g.resolveUserInfo(g.ctx, r.UserID, "")
 	if sender == nil {
@@ -203,21 +203,7 @@ func (g *GoogleChat) handleReaction(msg *googlechatclient.Message, added bool) {
 		g.rememberMessageMeta(r.RootMessageID, r.ConversationID, r.RootMessageID, isDM)
 	}
 
-	parentUser, parentText := g.reactionParentContext(encodedMsgID, msg.Post, rc.GoogleChat.ShortenRepliesTo)
-
-	replySuffix := ""
-
-	if !rc.GoogleChat.HideReplies && parentText != "" {
-		if rc.GoogleChat.DisableDefaultMentions {
-			parentText = utils.SanitizeDefaultMentions(parentText, rc.GoogleChat.Formatter.Unicode)
-		}
-
-		if parentUser != nil && parentUser.Nick != "" {
-			replySuffix = " (re @" + parentUser.Nick + ": " + parentText + ")"
-		} else {
-			replySuffix = " (re: " + parentText + ")"
-		}
-	}
+	parentUser, replySuffix := g.buildReactionReplySuffix(encodedMsgID, msg.Post, isOwn, rc)
 
 	evData := &bridge.ReactionAddEvent{
 		Receiver:    g.dmReceiverFor(r.ConversationID, sender),
@@ -239,6 +225,27 @@ func (g *GoogleChat) handleReaction(msg *googlechatclient.Message, added bool) {
 
 	rem := bridge.ReactionRemoveEvent(*evData)
 	g.sendEvent(&bridge.Event{Type: "reaction_remove", Data: &rem})
+}
+
+func (g *GoogleChat) buildReactionReplySuffix(encodedMsgID string, post *googlechatclient.ChatMessage, isOwn bool, rc *config.RuntimeConfig) (*bridge.UserInfo, string) {
+	if rc.GoogleChat.HideReactions && (!isOwn || !rc.GoogleChat.ShowOwnReactions) {
+		return nil, ""
+	}
+
+	parentUser, parentText := g.reactionParentContext(encodedMsgID, post, rc.GoogleChat.ShortenRepliesTo)
+	if rc.GoogleChat.HideReplies || parentText == "" {
+		return parentUser, ""
+	}
+
+	if rc.GoogleChat.DisableDefaultMentions {
+		parentText = utils.SanitizeDefaultMentions(parentText, rc.GoogleChat.Formatter.Unicode)
+	}
+
+	if parentUser != nil && parentUser.Nick != "" {
+		return parentUser, " (re @" + parentUser.Nick + ": " + parentText + ")"
+	}
+
+	return parentUser, " (re: " + parentText + ")"
 }
 
 func (g *GoogleChat) reactionParentContext(encodedMsgID string, post *googlechatclient.ChatMessage, shorten int) (*bridge.UserInfo, string) {
@@ -295,8 +302,6 @@ func (g *GoogleChat) handleTopicChange(msg *googlechatclient.Message) {
 	if msg.Channel == "" {
 		return
 	}
-
-	g.rebuildNames()
 
 	g.sendEvent(&bridge.Event{
 		Type: "channel_topic",
@@ -455,7 +460,7 @@ func (g *GoogleChat) chatMessageToEvent(ctx context.Context, post *googlechatcli
 		g.cachePostContext(encodedID, parentID, sender, post.ContentText, rc.GoogleChat.ShortenRepliesTo)
 	}
 
-	return g.buildMessageBridgeEvent(post, sender, files, text, encodedID, parentID, eventKind)
+	return g.buildMessageBridgeEvent(post, sender, files, text, encodedID, parentID, eventKind, isDM)
 }
 
 func (g *GoogleChat) systemMessageToEvent(
@@ -480,7 +485,7 @@ func (g *GoogleChat) systemMessageToEvent(
 		return nil
 	}
 
-	return g.buildMessageBridgeEvent(post, sender, nil, text, "", "", eventKind)
+	return g.buildMessageBridgeEvent(post, sender, nil, text, "", "", eventKind, isDM)
 }
 
 func (g *GoogleChat) buildMessageBridgeEvent(
@@ -488,8 +493,9 @@ func (g *GoogleChat) buildMessageBridgeEvent(
 	sender *bridge.UserInfo,
 	files []*bridge.File,
 	text, encodedID, parentID, eventKind string,
+	isDM bool,
 ) *bridge.Event {
-	if g.isDMConversation(post.ConversationID) {
+	if isDM {
 		return &bridge.Event{
 			Type: "direct_message",
 			Data: &bridge.DirectMessageEvent{
@@ -533,6 +539,10 @@ func hasGoogleChatBroadcastMention(mentions []googlechatclient.Mention, text str
 		if m.All {
 			return true
 		}
+	}
+
+	if strings.IndexByte(text, '@') < 0 {
+		return false
 	}
 
 	return googleChatBroadcastMentionRegexp.MatchString(text)

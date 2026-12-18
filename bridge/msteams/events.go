@@ -166,7 +166,6 @@ func (m *MSTeams) handlePostDeleted(msg *msteamsclient.Message) {
 	}
 }
 
-//nolint:funlen
 func (m *MSTeams) handleReaction(msg *msteamsclient.Message, added bool) {
 	rc := m.cfg.Current()
 
@@ -174,11 +173,12 @@ func (m *MSTeams) handleReaction(msg *msteamsclient.Message, added bool) {
 		return
 	}
 
-	if !rc.MSTeams.ShowOwnReactions && m.isOwnMRI(msg.Reaction.UserMRI) {
+	r := msg.Reaction
+	isOwn := m.isOwnMRI(r.UserMRI)
+
+	if !rc.MSTeams.ShowOwnReactions && isOwn {
 		return
 	}
-
-	r := msg.Reaction
 
 	sender := m.resolveUserInfo(m.ctx, r.UserMRI, "")
 	if sender == nil {
@@ -194,21 +194,7 @@ func (m *MSTeams) handleReaction(msg *msteamsclient.Message, added bool) {
 		m.rememberMessageConv(parentID, r.ConversationID)
 	}
 
-	parentUser, parentText := m.reactionParentContext(encodedMsgID, msg.Post, rc.MSTeams.ShortenRepliesTo)
-
-	replySuffix := ""
-
-	if !rc.MSTeams.HideReplies && parentText != "" {
-		if rc.MSTeams.DisableDefaultMentions {
-			parentText = utils.SanitizeDefaultMentions(parentText, rc.MSTeams.Formatter.Unicode)
-		}
-
-		if parentUser != nil && parentUser.Nick != "" {
-			replySuffix = " (re @" + parentUser.Nick + ": " + parentText + ")"
-		} else {
-			replySuffix = " (re: " + parentText + ")"
-		}
-	}
+	parentUser, replySuffix := m.buildReactionReplySuffix(encodedMsgID, msg.Post, isOwn, rc)
 
 	evData := &bridge.ReactionAddEvent{
 		Receiver:    m.dmReceiverFor(r.ConversationID, sender),
@@ -230,6 +216,27 @@ func (m *MSTeams) handleReaction(msg *msteamsclient.Message, added bool) {
 
 	rem := bridge.ReactionRemoveEvent(*evData)
 	m.sendEvent(&bridge.Event{Type: "reaction_remove", Data: &rem})
+}
+
+func (m *MSTeams) buildReactionReplySuffix(encodedMsgID string, post *msteamsclient.ChatMessage, isOwn bool, rc *config.RuntimeConfig) (*bridge.UserInfo, string) {
+	if rc.MSTeams.HideReactions && (!isOwn || !rc.MSTeams.ShowOwnReactions) {
+		return nil, ""
+	}
+
+	parentUser, parentText := m.reactionParentContext(encodedMsgID, post, rc.MSTeams.ShortenRepliesTo)
+	if rc.MSTeams.HideReplies || parentText == "" {
+		return parentUser, ""
+	}
+
+	if rc.MSTeams.DisableDefaultMentions {
+		parentText = utils.SanitizeDefaultMentions(parentText, rc.MSTeams.Formatter.Unicode)
+	}
+
+	if parentUser != nil && parentUser.Nick != "" {
+		return parentUser, " (re @" + parentUser.Nick + ": " + parentText + ")"
+	}
+
+	return parentUser, " (re: " + parentText + ")"
 }
 
 func (m *MSTeams) reactionParentContext(encodedMsgID string, post *msteamsclient.ChatMessage, shorten int) (*bridge.UserInfo, string) {
@@ -445,6 +452,10 @@ func hasMSTeamsBroadcastMention(mentions []msteamsclient.Mention, text string) b
 		if strings.EqualFold(m.Type, "everyone") {
 			return true
 		}
+	}
+
+	if strings.IndexByte(text, '@') < 0 {
+		return false
 	}
 
 	return msTeamsBroadcastMentionRegexp.MatchString(text)

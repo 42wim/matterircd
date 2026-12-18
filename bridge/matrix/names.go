@@ -73,6 +73,7 @@ func (m *Matrix) assignRoomNames(rooms []matrixclient.RoomInfo) map[id.RoomID]st
 	present := make(map[id.RoomID]struct{}, len(rooms))
 	names := make(map[id.RoomID]string, len(rooms))
 	used := make(map[string]struct{}, len(rooms))
+	roomIDByName := make(map[string]id.RoomID, len(rooms))
 
 	for _, room := range rooms {
 		present[room.ID] = struct{}{}
@@ -80,7 +81,9 @@ func (m *Matrix) assignRoomNames(rooms []matrixclient.RoomInfo) map[id.RoomID]st
 		kept, ok := m.roomNames[room.ID]
 		if ok && kept.base == strings.TrimPrefix(room.Name, "#") {
 			names[room.ID] = kept.name
-			used[strings.ToLower(kept.name)] = struct{}{}
+			lower := strings.ToLower(kept.name)
+			used[lower] = struct{}{}
+			roomIDByName[lower] = room.ID
 		}
 	}
 
@@ -97,11 +100,15 @@ func (m *Matrix) assignRoomNames(rooms []matrixclient.RoomInfo) map[id.RoomID]st
 
 		base := strings.TrimPrefix(room.Name, "#")
 		name := freeRoomName(base, room.ID, used)
+		lower := strings.ToLower(name)
 
-		used[strings.ToLower(name)] = struct{}{}
+		used[lower] = struct{}{}
+		roomIDByName[lower] = room.ID
 		names[room.ID] = name
 		m.roomNames[room.ID] = roomName{base: base, name: name}
 	}
+
+	m.roomIDByName = roomIDByName
 
 	return names
 }

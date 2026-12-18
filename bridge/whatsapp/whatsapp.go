@@ -50,6 +50,7 @@ type WhatsApp struct {
 	idByChan       map[string]string
 	nickByJID      map[string]string
 	jidByNick      map[string]string
+	groupAdmins    map[string]map[string]struct{}
 	groupSnapshots map[string]*whatsappclient.Group
 
 	cfg *config.Config
@@ -806,8 +807,43 @@ func (w *WhatsApp) GetChannelUsers(ctx context.Context, channelID string) ([]*br
 	return out, nil
 }
 
+func (w *WhatsApp) cachedGroupAdmin(channelID, userID string) (bool, bool) {
+	w.namesMu.RLock()
+	defer w.namesMu.RUnlock()
+
+	admins, cached := w.groupAdmins[channelID]
+	if !cached {
+		return false, false
+	}
+
+	_, isAdmin := admins[userID]
+
+	return isAdmin, true
+}
+
+func (w *WhatsApp) cachedChannelMember(channelID string) (bool, bool) {
+	w.namesMu.RLock()
+	defer w.namesMu.RUnlock()
+
+	if w.chanByID == nil {
+		return false, false
+	}
+
+	_, ok := w.chanByID[channelID]
+
+	return ok, true
+}
+
 // ChannelUserPrefix implements bridge.ChannelRolePrefixer, returning "@" for group admins.
 func (w *WhatsApp) ChannelUserPrefix(channelID, userID string) string {
+	if isAdmin, cached := w.cachedGroupAdmin(channelID, userID); cached {
+		if isAdmin {
+			return "@"
+		}
+
+		return ""
+	}
+
 	if w.wc == nil {
 		return ""
 	}
@@ -825,6 +861,10 @@ func (w *WhatsApp) ChannelUserPrefix(channelID, userID string) string {
 }
 
 func (w *WhatsApp) IsChannelMember(channelID string) bool {
+	if ok, cached := w.cachedChannelMember(channelID); cached {
+		return ok
+	}
+
 	if w.wc == nil {
 		return false
 	}
