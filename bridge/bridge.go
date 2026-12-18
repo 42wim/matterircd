@@ -188,6 +188,20 @@ type AsyncUserLoader interface {
 	UsersReady() bool
 }
 
+// ChannelUserIDsGetter is optionally implemented by bridges that can return
+// member user IDs for a channel without allocating bridge.UserInfo structs
+// for users already known to the IRC server.
+type ChannelUserIDsGetter interface {
+	GetChannelUserIDs(ctx context.Context, channelID string) ([]string, error)
+}
+
+// UserIDsGetter is optionally implemented by bridges that can return cached
+// user IDs without allocating bridge.UserInfo structs for users already
+// known to the IRC server.
+type UserIDsGetter interface {
+	GetUserIDs() []string
+}
+
 // QuotedPost holds the raw text and author metadata of a post being quoted in a reply.
 type QuotedPost struct {
 	ID       string

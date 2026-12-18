@@ -319,3 +319,107 @@ func BenchmarkChannelSpoofMultilineServerTime(b *testing.B) {
 		_ = spoofChannelLinesWithPrefixTime(ch, prefix, lines, irc.PRIVMSG, timeTag)
 	}
 }
+
+type benchLegacyChannelUsersBridge struct {
+	replayTestBridge
+
+	memberIDs []string
+}
+
+func (b *benchLegacyChannelUsersBridge) GetChannelUsers(_ context.Context, _ string) ([]*bridge.UserInfo, error) {
+	users := make([]*bridge.UserInfo, 0, len(b.memberIDs))
+	for _, id := range b.memberIDs {
+		users = append(users, &bridge.UserInfo{
+			User:     id,
+			Nick:     id,
+			Username: id,
+			Host:     benchHost,
+			Real:     "First Last",
+			Roles:    "system_user",
+		})
+	}
+
+	return users, nil
+}
+
+type benchUserIDsChannelBridge struct {
+	replayTestBridge
+
+	memberIDs []string
+}
+
+func (b *benchUserIDsChannelBridge) GetChannelUserIDs(_ context.Context, _ string) ([]string, error) {
+	return b.memberIDs, nil
+}
+
+func setupSyncChannelBench(b *testing.B, numGhosts int, useIDs bool) (*User, bridge.Bridger) {
+	b.Helper()
+
+	srv, _, realUser := newBenchServerAndChannel(b, 0)
+
+	memberIDs := make([]string, numGhosts)
+	ghosts := make([]*User, numGhosts)
+
+	for i := range numGhosts {
+		id := fmt.Sprintf("u%025d", i)
+		memberIDs[i] = id
+		ghosts[i] = &User{
+			UserInfo: &bridge.UserInfo{
+				User:  id,
+				Nick:  fmt.Sprintf("user%03d", i),
+				Host:  benchHost,
+				Ghost: true,
+			},
+			channels: map[Channel]struct{}{},
+		}
+	}
+
+	srv.BatchAdd(ghosts)
+
+	var br bridge.Bridger
+	if useIDs {
+		br = &benchUserIDsChannelBridge{
+			replayTestBridge: replayTestBridge{protocol: serviceMattermost, cfg: realUser.cfg},
+			memberIDs:        memberIDs,
+		}
+	} else {
+		br = &benchLegacyChannelUsersBridge{
+			replayTestBridge: replayTestBridge{protocol: serviceMattermost, cfg: realUser.cfg},
+			memberIDs:        memberIDs,
+		}
+	}
+
+	realUser.br = br
+
+	return realUser, br
+}
+
+func BenchmarkSyncChannelForKnownGhosts500Legacy(b *testing.B) {
+	u, br := setupSyncChannelBench(b, 500, false)
+	ctx := context.Background()
+
+	b.ReportAllocs()
+	b.ResetTimer()
+
+	for b.Loop() {
+		err := u.syncChannelFor(ctx, br, "ch-bench", "#bench")
+		if err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkSyncChannelForKnownGhosts500UserIDs(b *testing.B) {
+	u, br := setupSyncChannelBench(b, 500, true)
+	ctx := context.Background()
+
+	b.ReportAllocs()
+	b.ResetTimer()
+
+	for b.Loop() {
+		err := u.syncChannelFor(ctx, br, "ch-bench", "#bench")
+		if err != nil {
+			b.Fatal(err)
+		}
+	}
+}

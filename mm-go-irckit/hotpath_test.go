@@ -2,8 +2,10 @@ package irckit
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -486,4 +488,183 @@ func TestReplayDoesNotCreatePhantomChannel(t *testing.T) {
 
 	_, exists := u.Srv.HasChannel("ch-unjoined")
 	assert.False(t, exists)
+}
+
+type userIDsTestBridge struct {
+	*replayTestBridge
+
+	channelIDs      map[string][]string
+	allIDs          []string
+	userInfos       map[string]*bridge.UserInfo
+	getChannelCalls atomic.Int32
+	getUsersCalls   atomic.Int32
+	userCallsMu     sync.Mutex
+	userCallCounts  map[string]int32
+	onGetChannelIDs func()
+}
+
+func (b *userIDsTestBridge) GetChannelUsers(_ context.Context, _ string) ([]*bridge.UserInfo, error) {
+	b.getChannelCalls.Add(1)
+
+	return nil, nil
+}
+
+func (b *userIDsTestBridge) GetUsers() []*bridge.UserInfo {
+	b.getUsersCalls.Add(1)
+
+	return nil
+}
+
+func (b *userIDsTestBridge) GetChannelUserIDs(_ context.Context, channelID string) ([]string, error) {
+	if b.onGetChannelIDs != nil {
+		b.onGetChannelIDs()
+	}
+
+	return b.channelIDs[channelID], nil
+}
+
+func (b *userIDsTestBridge) GetUserIDs() []string {
+	return b.allIDs
+}
+
+func (b *userIDsTestBridge) GetUser(_ context.Context, userID string) *bridge.UserInfo {
+	b.userCallsMu.Lock()
+	if b.userCallCounts == nil {
+		b.userCallCounts = make(map[string]int32)
+	}
+
+	b.userCallCounts[userID]++
+	b.userCallsMu.Unlock()
+
+	return b.userInfos[userID]
+}
+
+func (b *userIDsTestBridge) userCalls(userID string) int32 {
+	b.userCallsMu.Lock()
+	defer b.userCallsMu.Unlock()
+
+	return b.userCallCounts[userID]
+}
+
+func TestResolveChannelUsersFastPathAndFallback(t *testing.T) {
+	t.Run("fast_path_reuses_known_ghosts_and_dedups_missing", func(t *testing.T) {
+		br := &userIDsTestBridge{
+			replayTestBridge: &replayTestBridge{protocol: serviceMattermost},
+			channelIDs: map[string][]string{
+				"ch-1": {"me-id", "u-known", "u-new", "u-new", "u-empty", ""},
+			},
+			allIDs: []string{"me-id", "u-known", "u-new", "u-extra"},
+			userInfos: map[string]*bridge.UserInfo{
+				"u-known": {User: "u-known", Nick: "known", Host: "chat.local"},
+				"u-new":   {User: "u-new", Nick: "newbie", Host: "chat.local"},
+				"u-extra": {User: "u-extra", Nick: "extra", Host: "chat.local"},
+				"u-empty": {},
+			},
+		}
+
+		u, _ := newTestUserBridge(t, "", br.replayTestBridge)
+		u.User = "me-id"
+		u.br = br
+
+		// Pre-register u-known in server before sync.
+		existingGhost := NewUser(nil)
+		existingGhost.UserInfo = &bridge.UserInfo{
+			User:  "u-known",
+			Nick:  "known",
+			Host:  "chat.local",
+			Ghost: true,
+		}
+		u.Srv.Add(existingGhost)
+
+		err := u.syncChannelFor(t.Context(), br, "ch-1", "#general")
+		if err != nil {
+			t.Fatalf("syncChannelFor failed: %v", err)
+		}
+
+		assert.Equal(t, int32(0), br.getChannelCalls.Load())
+		assert.Equal(t, int32(0), br.userCalls("me-id"))
+		assert.Equal(t, int32(0), br.userCalls("u-known"))
+		assert.Equal(t, int32(1), br.userCalls("u-new"))
+		assert.Equal(t, int32(1), br.userCalls("u-empty"))
+
+		ch := u.Srv.Channel("ch-1")
+		usersCh := u.Srv.Channel("&users")
+
+		assert.True(t, ch.HasUser(existingGhost))
+		assert.True(t, usersCh.HasUser(existingGhost))
+		assert.False(t, usersCh.HasUser(u))
+
+		newGhost, ok := u.Srv.HasUserID("u-new")
+		assert.True(t, ok)
+		assert.True(t, ch.HasUser(newGhost))
+		assert.True(t, usersCh.HasUser(newGhost))
+
+		// Backfill on an already-synced channel allocates zero new UserInfo lookups.
+		u.backfillJoinedChannelUsers(t.Context(), br)
+		assert.Equal(t, int32(0), br.getChannelCalls.Load())
+		assert.Equal(t, int32(0), br.userCalls("u-known"))
+		assert.Equal(t, int32(1), br.userCalls("u-new"))
+
+		// resolveAllUsers uses GetUserIDs and only fetches u-extra.
+		resolved := u.resolveAllUsers(t.Context(), br)
+		assert.Len(t, resolved, 3)
+		assert.Equal(t, int32(0), br.getUsersCalls.Load())
+		assert.Equal(t, int32(0), br.userCalls("u-known"))
+		assert.Equal(t, int32(1), br.userCalls("u-new"))
+		assert.Equal(t, int32(1), br.userCalls("u-extra"))
+	})
+
+	t.Run("fast_path_respects_cancel", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+
+		br := &userIDsTestBridge{
+			replayTestBridge: &replayTestBridge{protocol: serviceMattermost},
+			channelIDs: map[string][]string{
+				"ch-cancel": {"u-never"},
+			},
+			userInfos: map[string]*bridge.UserInfo{
+				"u-never": {User: "u-never", Nick: "never", Host: "chat.local"},
+			},
+			onGetChannelIDs: cancel,
+		}
+
+		u, _ := newTestUserBridge(t, "", br.replayTestBridge)
+		u.br = br
+
+		err := u.syncChannelFor(ctx, br, "ch-cancel", "#cancel")
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled, got %v", err)
+		}
+
+		assert.Equal(t, int32(0), br.userCalls("u-never"))
+
+		_, exists := u.Srv.HasUserID("u-never")
+		assert.False(t, exists)
+	})
+
+	t.Run("fallback_to_get_channel_users", func(t *testing.T) {
+		br := &replayTestBridge{
+			protocol: serviceMattermost,
+			getChannelUsers: func(_ context.Context, channelID string) ([]*bridge.UserInfo, error) {
+				if channelID == "ch-legacy" {
+					return []*bridge.UserInfo{
+						{User: "u-leg", Nick: "legacy", Host: "chat.local"},
+					}, nil
+				}
+
+				return nil, nil
+			},
+		}
+
+		u, _ := newTestUserBridge(t, "", br)
+
+		err := u.syncChannelFor(t.Context(), br, "ch-legacy", "#legacy")
+		if err != nil {
+			t.Fatalf("syncChannelFor fallback failed: %v", err)
+		}
+
+		ghost, ok := u.Srv.HasUserID("u-leg")
+		assert.True(t, ok)
+		assert.True(t, u.Srv.Channel("ch-legacy").HasUser(ghost))
+	})
 }

@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -560,5 +561,320 @@ func BenchmarkHandleWsActionPost(b *testing.B) {
 	for b.Loop() {
 		m.handleWsActionPost(ctx, ev, post, nil, entry)
 		<-m.eventChan
+	}
+}
+
+var (
+	_ bridge.ChannelUserIDsGetter = (*Mattermost)(nil)
+	_ bridge.UserIDsGetter        = (*Mattermost)(nil)
+)
+
+type testWireUser struct {
+	ID        string `json:"id"`
+	Username  string `json:"username"`
+	Nickname  string `json:"nickname,omitempty"`
+	Email     string `json:"email,omitempty"`
+	FirstName string `json:"first_name,omitempty"`
+	LastName  string `json:"last_name,omitempty"`
+	Roles     string `json:"roles,omitempty"`
+}
+
+func TestLoginSeedsSelfUserCache(t *testing.T) {
+	tests := []struct {
+		name string
+		pass string
+	}{
+		{name: "token_login", pass: "token=secret-token"},
+		{name: "password_login", pass: "secret-pass"},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var selfUserGETCalls atomic.Int32
+
+			selfUser := testWireUser{
+				ID:       testMeID,
+				Username: "me",
+				Nickname: "me",
+				Email:    "me@example.com",
+			}
+
+			handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				w.Header().Set("X-Version-Id", "9.0.0.0")
+
+				switch {
+				case r.URL.Path == "/api/v4/users/logout":
+					_, _ = w.Write([]byte(`{"status":"OK"}`))
+				case r.URL.Path == "/api/v4/users/me" || r.URL.Path == "/api/v4/users/login":
+					w.Header().Set("Token", "session-token")
+
+					encErr := json.NewEncoder(w).Encode(selfUser)
+					if encErr != nil {
+						http.Error(w, encErr.Error(), http.StatusInternalServerError)
+					}
+				case r.URL.Path == "/api/v4/users/"+testMeID:
+					selfUserGETCalls.Add(1)
+
+					encErr := json.NewEncoder(w).Encode(selfUser)
+					if encErr != nil {
+						http.Error(w, encErr.Error(), http.StatusInternalServerError)
+					}
+				case r.URL.Path == "/api/v4/users/"+testMeID+"/teams":
+					_ = json.NewEncoder(w).Encode([]*model.Team{{Id: "team-main", Name: "mainteam"}})
+				case strings.HasPrefix(r.URL.Path, "/api/v4/users/"+testMeID+"/teams/"):
+					_, _ = w.Write([]byte(`[]`))
+				case r.URL.Path == "/api/v4/users":
+					_, _ = w.Write([]byte(`[]`))
+				default:
+					_, _ = w.Write([]byte(`[]`))
+				}
+			})
+
+			srv, _ := startMockMMServer(t, handler)
+
+			mc := matterclient.New("me", tc.pass, "mainteam", strings.TrimPrefix(srv.URL, "http://"), "")
+			mc.NoTLS = true
+			mc.AsyncUserPrefetch = true
+			mc.LazyPublicChannels = true
+			mc.Ctx = context.Background()
+
+			t.Cleanup(func() {
+				_ = mc.Logout(context.Background())
+			})
+
+			err := mc.Login(t.Context())
+			if err != nil {
+				t.Fatalf("Login failed: %v", err)
+			}
+
+			got := mc.GetUser(t.Context(), testMeID)
+			if got == nil {
+				t.Fatal("expected cached self user after login")
+			}
+
+			assert.Equal(t, testMeID, got.Id)
+			assert.Equal(t, "me", got.Username)
+			assert.Equal(t, int32(0), selfUserGETCalls.Load())
+		})
+	}
+}
+
+func TestGetChannelUserIDsAndGetUserIDs(t *testing.T) {
+	var (
+		channelUsersCalls atomic.Int32
+		singleUserCalls   atomic.Int32
+	)
+
+	channelMembers := []testWireUser{
+		{ID: testAliceID, Username: "alice", FirstName: "Alice", LastName: "Smith"},
+		{ID: testBobID, Username: "bob", FirstName: "Bob", LastName: "Jones"},
+		{ID: testCarolID, Username: "carol", FirstName: "Carol", LastName: "Lee"},
+	}
+
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+
+		switch {
+		case r.URL.Path == "/api/v4/users" && r.URL.Query().Get("in_channel") == "ch-ids":
+			channelUsersCalls.Add(1)
+
+			encErr := json.NewEncoder(w).Encode(channelMembers)
+			if encErr != nil {
+				http.Error(w, encErr.Error(), http.StatusInternalServerError)
+			}
+		case strings.HasPrefix(r.URL.Path, "/api/v4/users/"):
+			singleUserCalls.Add(1)
+			w.WriteHeader(http.StatusInternalServerError)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	})
+
+	srv := httptest.NewServer(handler)
+	t.Cleanup(srv.Close)
+
+	mc := matterclient.New("me", "pass", "mainteam", strings.TrimPrefix(srv.URL, "http://"), "")
+	mc.Client = model.NewAPIv4Client(srv.URL)
+	mc.User = &model.User{Id: testMeID, Username: "me"}
+	mc.UpdateUser(mc.User)
+
+	cfgPath := filepath.Join(t.TempDir(), "matterircd.toml")
+
+	cfg, err := config.Load(cfgPath, pflag.NewFlagSet("test", pflag.ContinueOnError))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	m := &Mattermost{mc: mc, cfg: cfg}
+	ctx := t.Context()
+
+	// Cache miss populates both channel and user caches.
+	ids, err := m.GetChannelUserIDs(ctx, "ch-ids")
+	if err != nil {
+		t.Fatalf("GetChannelUserIDs miss failed: %v", err)
+	}
+
+	sort.Strings(ids)
+	assert.Equal(t, []string{testAliceID, testBobID, testCarolID}, ids)
+	assert.Equal(t, int32(1), channelUsersCalls.Load())
+
+	// Cache hit returns the same member IDs without any HTTP request.
+	idsCached, err := m.GetChannelUserIDs(ctx, "ch-ids")
+	if err != nil {
+		t.Fatalf("GetChannelUserIDs hit failed: %v", err)
+	}
+
+	sort.Strings(idsCached)
+	assert.Equal(t, []string{testAliceID, testBobID, testCarolID}, idsCached)
+	assert.Equal(t, int32(1), channelUsersCalls.Load())
+
+	// Every returned member ID resolves locally via GetUser with zero HTTP calls.
+	for _, uid := range idsCached {
+		info := m.GetUser(ctx, uid)
+		assert.Equal(t, uid, info.User)
+	}
+
+	assert.Equal(t, int32(0), singleUserCalls.Load())
+
+	// GetUserIDs returns all cached user IDs (self + channel members).
+	allIDs := m.GetUserIDs()
+	sort.Strings(allIDs)
+	assert.Equal(t, []string{testAliceID, testBobID, testCarolID, testMeID}, allIDs)
+}
+
+func newBenchMattermostWith500ChannelUsers(b *testing.B) (*Mattermost, func()) {
+	b.Helper()
+
+	const n = 500
+
+	members := make([]testWireUser, n)
+	for i := range n {
+		id := fmt.Sprintf("u%025d", i)
+		members[i] = testWireUser{
+			ID:        id,
+			Username:  fmt.Sprintf("user%03d", i),
+			FirstName: "First",
+			LastName:  "Last",
+			Roles:     "system_user",
+		}
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v4/users" && r.URL.Query().Get("in_channel") == "ch-500" {
+			var start int
+
+			switch r.URL.Query().Get("page") {
+			case "0":
+				start = 0
+			case "1":
+				start = 200
+			case "2":
+				start = 400
+			default:
+				start = n
+			}
+
+			end := min(start+200, n)
+
+			w.Header().Set("Content-Type", "application/json")
+
+			encErr := json.NewEncoder(w).Encode(members[start:end])
+			if encErr != nil {
+				http.Error(w, encErr.Error(), http.StatusInternalServerError)
+			}
+
+			return
+		}
+
+		w.WriteHeader(http.StatusNotFound)
+	}))
+
+	cfgPath := filepath.Join(b.TempDir(), "matterircd.toml")
+
+	cfg, err := config.Load(cfgPath, pflag.NewFlagSet("bench", pflag.ContinueOnError))
+	if err != nil {
+		b.Fatal(err)
+	}
+
+	mc := matterclient.New("me", "pass", "mainteam", strings.TrimPrefix(srv.URL, "http://"), "")
+	mc.Client = model.NewAPIv4Client(srv.URL)
+	mc.User = &model.User{Id: testMeID, Username: "me"}
+	mc.UpdateUser(mc.User)
+
+	ctx := context.Background()
+
+	_, err = mc.GetChannelUsers(ctx, "ch-500")
+	if err != nil {
+		srv.Close()
+		b.Fatal(err)
+	}
+
+	m := &Mattermost{mc: mc, cfg: cfg}
+
+	return m, srv.Close
+}
+
+func BenchmarkGetChannelUsersCached500(b *testing.B) {
+	m, cleanup := newBenchMattermostWith500ChannelUsers(b)
+	defer cleanup()
+
+	ctx := context.Background()
+
+	b.ReportAllocs()
+	b.ResetTimer()
+
+	for b.Loop() {
+		users, err := m.GetChannelUsers(ctx, "ch-500")
+		if err != nil || len(users) != 500 {
+			b.Fatalf("unexpected result: len=%d err=%v", len(users), err)
+		}
+	}
+}
+
+func BenchmarkGetChannelUserIDsCached500(b *testing.B) {
+	m, cleanup := newBenchMattermostWith500ChannelUsers(b)
+	defer cleanup()
+
+	ctx := context.Background()
+
+	b.ReportAllocs()
+	b.ResetTimer()
+
+	for b.Loop() {
+		ids, err := m.GetChannelUserIDs(ctx, "ch-500")
+		if err != nil || len(ids) != 500 {
+			b.Fatalf("unexpected result: len=%d err=%v", len(ids), err)
+		}
+	}
+}
+
+func BenchmarkGetUsersCached500(b *testing.B) {
+	m, cleanup := newBenchMattermostWith500ChannelUsers(b)
+	defer cleanup()
+
+	b.ReportAllocs()
+	b.ResetTimer()
+
+	for b.Loop() {
+		users := m.GetUsers()
+		if len(users) != 501 {
+			b.Fatalf("unexpected len: %d", len(users))
+		}
+	}
+}
+
+func BenchmarkGetUserIDsCached500(b *testing.B) {
+	m, cleanup := newBenchMattermostWith500ChannelUsers(b)
+	defer cleanup()
+
+	b.ReportAllocs()
+	b.ResetTimer()
+
+	for b.Loop() {
+		ids := m.GetUserIDs()
+		if len(ids) != 501 {
+			b.Fatalf("unexpected len: %d", len(ids))
+		}
 	}
 }

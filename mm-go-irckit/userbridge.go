@@ -2068,6 +2068,108 @@ func (u *User) CreateUsersFromInfo(info []*bridge.UserInfo) []*User {
 	return users
 }
 
+func (u *User) resolveUsersByIDs(ctx context.Context, br bridge.Bridger, ids []string) []*User {
+	if len(ids) == 0 {
+		return nil
+	}
+
+	users := make([]*User, 0, len(ids))
+
+	var missingIDs []string
+
+	for _, uid := range ids {
+		if uid == "" || (u.User != "" && uid == u.User) {
+			continue
+		}
+
+		if ghost, ok := u.Srv.HasUserID(uid); ok {
+			if ghost != u {
+				users = append(users, ghost)
+			}
+
+			continue
+		}
+
+		missingIDs = append(missingIDs, uid)
+	}
+
+	if len(missingIDs) == 0 {
+		return users
+	}
+
+	return append(users, u.resolveMissingUserIDs(ctx, br, missingIDs)...)
+}
+
+func (u *User) resolveMissingUserIDs(ctx context.Context, br bridge.Bridger, missingIDs []string) []*User {
+	missingInfos := make([]*bridge.UserInfo, 0, len(missingIDs))
+	seen := make(map[string]struct{}, len(missingIDs))
+
+	for _, uid := range missingIDs {
+		if (ctx != nil && ctx.Err() != nil) || u.currentBridge() != br {
+			return nil
+		}
+
+		idKey := strings.ToLower(uid)
+		if _, dup := seen[idKey]; dup {
+			continue
+		}
+
+		seen[idKey] = struct{}{}
+
+		info := br.GetUser(ctx, uid)
+		if info == nil || info.User == "" {
+			continue
+		}
+
+		missingInfos = append(missingInfos, info)
+	}
+
+	if len(missingInfos) == 0 {
+		return nil
+	}
+
+	return u.CreateUsersFromInfo(missingInfos)
+}
+
+func (u *User) resolveAllUsers(ctx context.Context, br bridge.Bridger) []*User {
+	if getter, ok := br.(bridge.UserIDsGetter); ok {
+		return u.resolveUsersByIDs(ctx, br, getter.GetUserIDs())
+	}
+
+	return u.CreateUsersFromInfo(br.GetUsers())
+}
+
+func (u *User) resolveChannelUsers(ctx context.Context, br bridge.Bridger, channelID string) ([]*User, error) {
+	if getter, ok := br.(bridge.ChannelUserIDsGetter); ok {
+		ids, err := getter.GetChannelUserIDs(ctx, channelID)
+		if err != nil {
+			return nil, err
+		}
+
+		if ctx.Err() != nil || u.currentBridge() != br {
+			return nil, context.Canceled
+		}
+
+		batchUsers := u.resolveUsersByIDs(ctx, br, ids)
+		if ctx.Err() != nil || u.currentBridge() != br {
+			return nil, context.Canceled
+		}
+
+		return batchUsers, nil
+	}
+
+	members, err := br.GetChannelUsers(ctx, channelID)
+	if err != nil {
+		return nil, err
+	}
+
+	if ctx.Err() != nil || u.currentBridge() != br {
+		return nil, context.Canceled
+	}
+
+	return u.CreateUsersFromInfo(members), nil
+}
+
 func (u *User) updateUserFromInfo(info *bridge.UserInfo) *User {
 	if info.Me || (u.User != "" && info.User == u.User) {
 		if len(info.MentionKeys) > 0 {
@@ -2150,7 +2252,7 @@ func (u *User) syncUsersChannel() {
 		return
 	}
 
-	users := u.CreateUsersFromInfo(br.GetUsers())
+	users := u.resolveAllUsers(ctx, br)
 	if len(users) > 0 {
 		u.addUsersToChannel(users, "&users", "&users")
 	}
@@ -2186,7 +2288,7 @@ func (u *User) joinUsersChannel(ctx context.Context, br bridge.Bridger) {
 		return
 	}
 
-	users := u.CreateUsersFromInfo(br.GetUsers())
+	users := u.resolveAllUsers(ctx, br)
 	if len(users) > 0 {
 		u.addUsersToChannel(users, "&users", "&users")
 	}
@@ -2249,16 +2351,15 @@ func (u *User) backfillJoinedChannelUsers(ctx context.Context, br bridge.Bridger
 			continue
 		}
 
-		members, err := br.GetChannelUsers(ctx, id)
-		if err != nil || len(members) == 0 {
+		batchUsers, err := u.resolveChannelUsers(ctx, br, id)
+		if err != nil {
+			if ctx.Err() != nil || u.currentBridge() != br {
+				return
+			}
+
 			continue
 		}
 
-		if ctx.Err() != nil || u.currentBridge() != br {
-			return
-		}
-
-		batchUsers := u.CreateUsersFromInfo(members)
 		if len(batchUsers) > 0 {
 			u.addUsersToChannel(batchUsers, "&users", "&users")
 			u.addUsersToChannel(batchUsers, ch.String(), id)
@@ -2339,7 +2440,7 @@ func (u *User) addUsersToChannels() {
 	logger.Trace("in addUsersToChannels")
 	// Pre-populate already cached users silently; joining &users is deferred until
 	// initial channel synchronization, history replay, and any async user prefetch complete.
-	users := u.CreateUsersFromInfo(syncBr.GetUsers())
+	users := u.resolveAllUsers(syncCtx, syncBr)
 	if len(users) > 0 {
 		u.addUsersToChannel(users, "&users", "&users")
 	}
@@ -3801,21 +3902,20 @@ func (u *User) syncChannelFor(ctx context.Context, br bridge.Bridger, id string,
 		return context.Canceled
 	}
 
-	users, err := br.GetChannelUsers(ctx, id)
+	batchUsers, err := u.resolveChannelUsers(ctx, br, id)
 	if err != nil {
+		if ctx.Err() != nil || u.currentBridge() != br {
+			return context.Canceled
+		}
+
 		logger.Error(err)
 
 		return err
 	}
 
-	if ctx.Err() != nil || u.currentBridge() != br {
-		return context.Canceled
-	}
-
 	srv := u.Srv
 
 	// create and join the users
-	batchUsers := u.CreateUsersFromInfo(users)
 	u.addUsersToChannel(batchUsers, "&users", "&users")
 	u.addUsersToChannel(batchUsers, name, id)
 

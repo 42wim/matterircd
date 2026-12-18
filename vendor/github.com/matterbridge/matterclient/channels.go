@@ -455,6 +455,7 @@ func (m *Client) getGroupChannelName(channelID string) string {
 // triggering background name healing when the resolved name is still incomplete.
 func (m *Client) GetChannelNameAndTeam(ctx context.Context, channelID string) (string, string, bool) {
 	m.Users.mu.RLock()
+
 	ch, exists := m.Users.channelData[channelID]
 	if exists && ch != nil && ch.Type != model.ChannelTypeDirect {
 		name := m.getNormalisedName(ch)
@@ -475,6 +476,7 @@ func (m *Client) GetChannelNameAndTeam(ctx context.Context, channelID string) (s
 
 		return name, teamID, true
 	}
+
 	m.Users.mu.RUnlock()
 
 	if !exists || ch == nil {
@@ -879,6 +881,41 @@ func (m *Client) GetChannelUsers(ctx context.Context, channelID string) ([]*mode
 	m.Users.mu.Unlock()
 
 	return allUsers, nil
+}
+
+// GetChannelUserIDs returns the member user IDs for channelID, populating the
+// channel and user caches via GetChannelUsers on a cache miss.
+func (m *Client) GetChannelUserIDs(ctx context.Context, channelID string) ([]string, error) {
+	m.Users.mu.RLock()
+
+	if userIDs, exists := m.Users.channels[channelID]; exists {
+		ids := make([]string, 0, len(userIDs))
+		for uid := range userIDs {
+			if _, ok := m.Users.users[uid]; ok {
+				ids = append(ids, uid)
+			}
+		}
+
+		m.Users.mu.RUnlock()
+
+		return ids, nil
+	}
+
+	m.Users.mu.RUnlock()
+
+	users, err := m.GetChannelUsers(ctx, channelID)
+	if err != nil {
+		return nil, err
+	}
+
+	ids := make([]string, 0, len(users))
+	for _, user := range users {
+		if user != nil && user.Id != "" {
+			ids = append(ids, user.Id)
+		}
+	}
+
+	return ids, nil
 }
 
 func (m *Client) GetLastViewedAt(ctx context.Context, channelID string) int64 {

@@ -1114,7 +1114,10 @@ func (m *Client) doLogin(ctx context.Context, firstConnection bool, b *backoff.B
 
 		// Success condition
 		if err == nil && user != nil {
+			m.Lock()
 			m.User = user
+			m.Unlock()
+			m.UpdateUser(user)
 
 			return nil
 		}

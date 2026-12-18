@@ -1479,6 +1479,10 @@ func (m *Mattermost) GetChannelUsers(ctx context.Context, channelID string) ([]*
 	return users, nil
 }
 
+func (m *Mattermost) GetChannelUserIDs(ctx context.Context, channelID string) ([]string, error) {
+	return m.mc.GetChannelUserIDs(ctx, channelID)
+}
+
 func (m *Mattermost) GetDMChannelID(ctx context.Context, userID string) string {
 	if channelID, ok := m.dmChannelCache.Get(userID); ok {
 		return channelID
@@ -1529,6 +1533,10 @@ func (m *Mattermost) GetUsers() []*bridge.UserInfo {
 	}
 
 	return users
+}
+
+func (m *Mattermost) GetUserIDs() []string {
+	return m.mc.GetUserIDs()
 }
 
 func (m *Mattermost) GetChannels() []*bridge.ChannelInfo {
