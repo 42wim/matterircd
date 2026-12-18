@@ -99,12 +99,10 @@ type UsersCache struct {
 
 	channelLastViewedAt map[string]int64
 
-	customStatuses        map[string]string
-	customStatusExpiresAt map[string]int64
-	lastUserActivity      map[string]int64
-	statusLastUpdated     map[string]int64
-	statusRESTFetched     map[string]int64
-	statusVerified        map[string]statusVerification
+	lastUserActivity  map[string]int64
+	statusLastUpdated map[string]int64
+	statusRESTFetched map[string]int64
+	statusVerified    map[string]statusVerification
 
 	timezones map[string]map[string]string
 
@@ -316,10 +314,8 @@ func New(login string, pass string, team string, server string, mfatoken string)
 
 			channelLastViewedAt: make(map[string]int64, 1000),
 
-			customStatuses:        make(map[string]string),
-			customStatusExpiresAt: make(map[string]int64, 1000),
-			lastUserActivity:      make(map[string]int64, 1000),
-			statusLastUpdated:     make(map[string]int64, 1000),
+			lastUserActivity:  make(map[string]int64, 1000),
+			statusLastUpdated: make(map[string]int64, 1000),
 		},
 		lruCache:  cache,
 		postCache: postCache,
@@ -2694,12 +2690,16 @@ func (m *Client) maintainUsersCache(ctx context.Context, event *model.WebSocketE
 			teamID = event.GetBroadcast().TeamId
 		}
 
-		var u *model.User
+		var (
+			u              *model.User
+			alreadyUpdated bool
+		)
 
 		if userVal, ok := event.GetData()["user"]; ok { //nolint:nestif
 			switch v := userVal.(type) {
 			case *model.User:
 				u = m.UpdateUser(v)
+				alreadyUpdated = true
 			case string:
 				if v != "" {
 					var summary UserSummary
@@ -2707,6 +2707,7 @@ func (m *Client) maintainUsersCache(ctx context.Context, event *model.WebSocketE
 					err := json.Unmarshal([]byte(v), &summary)
 					if err == nil {
 						u = m.UpdateUserSummary(&summary)
+						alreadyUpdated = true
 					}
 				}
 			case map[string]any:
@@ -2717,6 +2718,7 @@ func (m *Client) maintainUsersCache(ctx context.Context, event *model.WebSocketE
 					err = json.Unmarshal(b, &summary)
 					if err == nil {
 						u = m.UpdateUserSummary(&summary)
+						alreadyUpdated = true
 					}
 				}
 			}
@@ -2728,7 +2730,7 @@ func (m *Client) maintainUsersCache(ctx context.Context, event *model.WebSocketE
 			if u == nil {
 				go func() {
 					if fetched := m.GetUser(ctx, userID); fetched != nil && fetched.Id != "" {
-						m.applyUserCacheUpdate(eventType, teamID, channelID, fetched)
+						m.applyUserCacheUpdate(eventType, teamID, channelID, fetched, true)
 					}
 				}()
 
@@ -2740,7 +2742,7 @@ func (m *Client) maintainUsersCache(ctx context.Context, event *model.WebSocketE
 			break
 		}
 
-		m.applyUserCacheUpdate(eventType, teamID, channelID, u)
+		m.applyUserCacheUpdate(eventType, teamID, channelID, u, alreadyUpdated)
 
 	case model.WebsocketEventLeaveTeam:
 		userID, _ := event.GetData()["user_id"].(string)
@@ -3021,7 +3023,7 @@ func broadcastChannelID(event *model.WebSocketEvent) string {
 	return ""
 }
 
-func (m *Client) applyUserCacheUpdate(eventType model.WebsocketEventType, teamID, channelID string, u *model.User) {
+func (m *Client) applyUserCacheUpdate(eventType model.WebsocketEventType, teamID, channelID string, u *model.User, alreadyUpdated bool) {
 	if eventType == model.WebsocketEventUserAdded {
 		if channelID != "" {
 			m.UpdateChannelUsersCache(channelID, u)
@@ -3031,25 +3033,19 @@ func (m *Client) applyUserCacheUpdate(eventType model.WebsocketEventType, teamID
 		// Handles NewUser, UserUpdated, and AddedToTeam
 		if teamID != "" {
 			m.UpdateTeamUsersCache(teamID, u)
-		} else if eventType == model.WebsocketEventUserUpdated {
+		} else if eventType == model.WebsocketEventUserUpdated && !alreadyUpdated {
 			m.UpdateUser(u)
 		}
 	}
 
-	// Custom Status processing (UserUpdated only)
-	if eventType == model.WebsocketEventUserUpdated {
-		m.Users.mu.RLock()
-		_, tracked := m.Users.customStatuses[u.Id]
-		m.Users.mu.RUnlock()
-
-		if tracked {
-			var tzLoc *time.Location
-			if m.User != nil {
-				tzLoc = m.User.GetTimezoneLocation()
-			}
-
-			m.Users.SetUserCustomStatus(u.Id, u.Props["customStatus"], tzLoc)
+	// If a UserUpdated payload explicitly carried nil Props, drop stale cached Props
+	// so cleared custom statuses do not linger.
+	if eventType == model.WebsocketEventUserUpdated && u.Props == nil {
+		m.Users.mu.Lock()
+		if cached := m.Users.users[u.Id]; cached != nil && cached.Props != nil {
+			cached.Props = nil
 		}
+		m.Users.mu.Unlock()
 	}
 }
 

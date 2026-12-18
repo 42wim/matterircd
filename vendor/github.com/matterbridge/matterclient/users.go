@@ -70,8 +70,6 @@ func (m *Client) getStatus(ctx context.Context, userID string, force bool) strin
 	lastActive := m.Users.lastUserActivity[userID]
 	status, ok := m.Users.statuses[userID]
 	lastFetched := m.Users.statusLastUpdated[userID]
-	customStatus, tracked := m.Users.customStatuses[userID]
-	customExpiresAt := m.Users.customStatusExpiresAt[userID]
 	m.Users.mu.RUnlock()
 
 	if force {
@@ -80,22 +78,6 @@ func (m *Client) getStatus(ctx context.Context, userID string, force bool) strin
 
 		ctx, cancel = context.WithTimeout(ctx, inactiveFetchTimeout)
 		defer cancel()
-	}
-
-	if customStatus != "" && customExpiresAt > 0 && time.Now().Unix() >= customExpiresAt {
-		m.Users.mu.Lock()
-
-		customStatus = m.Users.customStatuses[userID]
-		customExpiresAt = m.Users.customStatusExpiresAt[userID]
-
-		if customStatus != "" && customExpiresAt > 0 && time.Now().Unix() >= customExpiresAt {
-			m.Users.customStatuses[userID] = ""
-			delete(m.Users.customStatusExpiresAt, userID)
-
-			customStatus = ""
-		}
-
-		m.Users.mu.Unlock()
 	}
 
 	userName := m.GetCachedUserName(userID)
@@ -229,22 +211,6 @@ func (m *Client) getStatus(ctx context.Context, userID string, force bool) strin
 	// Downgrade zombie online sessions with no activity for > offlineThreshold to offline (bots exempt)
 	if !m.IsBot(userID) && status == model.StatusOnline && lastActive > 0 && time.Since(time.Unix(lastActive, 0)) > offlineThreshold {
 		status = model.StatusOffline
-	}
-
-	if !tracked {
-		m.Users.mu.Lock()
-
-		customStatus = m.syncUserCustomStatusLocked(userID)
-
-		m.Users.mu.Unlock()
-	}
-
-	if customStatus != "" {
-		if status != "" {
-			return status + ": " + customStatus
-		}
-
-		return customStatus
 	}
 
 	return status
@@ -534,36 +500,57 @@ func (m *Client) GetUserCount() int {
 	return n
 }
 
-// GetUserCustomStatus returns the active custom status string for a user, or empty if expired or unset.
-func (m *Client) GetUserCustomStatus(userID string) string {
-	return m.Users.GetUserCustomStatus(userID)
+func hasCustomStatusJSON(rawJSON string) bool {
+	return rawJSON != "" && rawJSON != "{}" && rawJSON != "null"
 }
 
-func (c *UsersCache) GetUserCustomStatus(userID string) string {
-	c.mu.RLock()
-	customStatus := c.customStatuses[userID]
-	customExpiresAt := c.customStatusExpiresAt[userID]
-	c.mu.RUnlock()
+// GetUserRawCustomStatus parses and returns the active raw custom status and
+// optional UTC expiry instant for userID from the cached user's Props.
+// Returns (CustomStatus{}, time.Time{}, false) when unset, invalid, or expired.
+// No timezone loading or display formatting is performed.
+func (m *Client) GetUserRawCustomStatus(userID string) (CustomStatus, time.Time, bool) {
+	m.Users.mu.RLock()
 
-	if customStatus != "" && customExpiresAt > 0 && time.Now().Unix() >= customExpiresAt {
-		c.mu.Lock()
-
-		customStatus = c.customStatuses[userID]
-		customExpiresAt = c.customStatusExpiresAt[userID]
-
-		if customStatus != "" && customExpiresAt > 0 && time.Now().Unix() >= customExpiresAt {
-			c.customStatuses[userID] = ""
-			delete(c.customStatusExpiresAt, userID)
-
-			c.mu.Unlock()
-
-			return ""
-		}
-
-		c.mu.Unlock()
+	var rawJSON string
+	if u := m.Users.users[userID]; u != nil && u.Props != nil {
+		rawJSON = u.Props["customStatus"]
 	}
 
-	return customStatus
+	m.Users.mu.RUnlock()
+
+	if !hasCustomStatusJSON(rawJSON) {
+		return CustomStatus{}, time.Time{}, false
+	}
+
+	var status CustomStatus
+
+	err := json.Unmarshal([]byte(rawJSON), &status)
+	if err != nil {
+		return CustomStatus{}, time.Time{}, false
+	}
+
+	if status.Emoji == "" && status.Text == "" {
+		return CustomStatus{}, time.Time{}, false
+	}
+
+	if status.Duration == "dont_clear" || status.ExpiresAt == "" || status.ExpiresAt == "0001-01-01T00:00:00Z" {
+		return status, time.Time{}, true
+	}
+
+	expiry, parseErr := time.Parse(time.RFC3339, status.ExpiresAt)
+	if parseErr != nil || !expiry.After(time.Now()) {
+		return CustomStatus{}, time.Time{}, false
+	}
+
+	return status, expiry, true
+}
+
+// HasUserCustomStatus reports whether userID currently has an active, unexpired
+// custom status without performing timezone lookups or display formatting.
+func (m *Client) HasUserCustomStatus(userID string) bool {
+	_, _, ok := m.GetUserRawCustomStatus(userID)
+
+	return ok
 }
 
 // markStatusVerifiedLocked stamps the user only if the cached last activity equals the positive
@@ -620,33 +607,58 @@ func (m *Client) GetUserLastActivity(userID string) int64 {
 	return m.Users.lastUserActivity[userID]
 }
 
-// GetUserLocalTime returns the formatted local time string for a user if configured.
-func (m *Client) GetUserLocalTime(userID string) string {
-	var tz string
+func preferredTimezone(tz map[string]string) string {
+	if len(tz) == 0 {
+		return ""
+	}
 
+	if tz["useAutomaticTimezone"] == "true" && tz["automaticTimezone"] != "" {
+		return tz["automaticTimezone"]
+	}
+
+	return tz["manualTimezone"]
+}
+
+// GetUserTimezone returns the preferred raw IANA timezone name for userID from
+// the users cache, or "" if unset.
+func (m *Client) GetUserTimezone(userID string) string {
 	m.Users.mu.RLock()
 
-	userID = m.Users.userIDKey(userID)
-
-	if user := m.Users.users[userID]; user != nil && len(user.Timezone) > 0 {
-		tz = user.Timezone["manualTimezone"]
-		if user.Timezone["useAutomaticTimezone"] == "true" && user.Timezone["automaticTimezone"] != "" {
-			tz = user.Timezone["automaticTimezone"]
-		}
+	var tz string
+	if user := m.Users.users[userID]; user != nil {
+		tz = preferredTimezone(user.Timezone)
 	}
 
 	m.Users.mu.RUnlock()
 
-	if tz == "" {
-		return ""
+	return tz
+}
+
+// GetSelfTimezone returns the preferred raw IANA timezone name for the
+// logged-in user, checking the users cache first so live user_updated changes
+// take effect immediately.
+func (m *Client) GetSelfTimezone() string {
+	m.RLock()
+
+	var (
+		selfID string
+		selfTZ string
+	)
+
+	if m.User != nil {
+		selfID = m.User.Id
+		selfTZ = preferredTimezone(m.User.Timezone)
 	}
 
-	loc, err := time.LoadLocation(tz)
-	if err != nil {
-		return ""
+	m.RUnlock()
+
+	if selfID != "" {
+		if cachedTZ := m.GetUserTimezone(selfID); cachedTZ != "" {
+			return cachedTZ
+		}
 	}
 
-	return time.Now().In(loc).Format("15:04")
+	return selfTZ
 }
 
 func (m *Client) GetUserName(ctx context.Context, userID string) string {
@@ -719,156 +731,6 @@ func (m *Client) SearchUsers(ctx context.Context, search *model.UserSearch) ([]*
 
 		return nil, err
 	}
-}
-
-// SetUserCustomStatus parses and sets the custom status for a user.
-func (c *UsersCache) SetUserCustomStatus(userID string, rawJSON string, tzLoc ...*time.Location) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
-	c.setUserCustomStatusLocked(userID, rawJSON, tzLoc...)
-}
-
-// setUserCustomStatusLocked parses and sets the custom status for a user.
-// The users cache must be locked.
-//
-//nolint:funlen,gocyclo
-func (c *UsersCache) setUserCustomStatusLocked(userID string, rawJSON string, tzLoc ...*time.Location) {
-	userID = c.userIDKey(userID)
-
-	if c.customStatuses == nil {
-		c.customStatuses = make(map[string]string)
-	}
-
-	if c.customStatusExpiresAt == nil {
-		c.customStatusExpiresAt = make(map[string]int64, 1000)
-	}
-
-	if rawJSON == "" || rawJSON == "{}" || rawJSON == "null" {
-		c.customStatuses[userID] = ""
-		delete(c.customStatusExpiresAt, userID)
-
-		return
-	}
-
-	var status CustomStatus
-
-	err := json.Unmarshal([]byte(rawJSON), &status)
-	if err != nil {
-		c.customStatuses[userID] = ""
-		delete(c.customStatusExpiresAt, userID)
-
-		return
-	}
-
-	var formattedStatus string
-
-	switch {
-	case status.Emoji != "" && status.Text != "":
-		formattedStatus = ":" + status.Emoji + ": " + status.Text
-	case status.Emoji != "":
-		formattedStatus = ":" + status.Emoji + ":"
-	default:
-		formattedStatus = status.Text
-	}
-
-	if formattedStatus == "" {
-		c.customStatuses[userID] = ""
-		delete(c.customStatusExpiresAt, userID)
-
-		return
-	}
-
-	if status.Duration == "dont_clear" || status.ExpiresAt == "" || status.ExpiresAt == "0001-01-01T00:00:00Z" {
-		delete(c.customStatusExpiresAt, userID)
-		c.customStatuses[userID] = formattedStatus
-
-		return
-	}
-
-	expiry, parseErr := time.Parse(time.RFC3339, status.ExpiresAt)
-	if parseErr != nil {
-		c.customStatuses[userID] = ""
-		delete(c.customStatusExpiresAt, userID)
-
-		return
-	}
-
-	location := time.Local
-	if len(tzLoc) > 0 && tzLoc[0] != nil {
-		location = tzLoc[0]
-	}
-
-	now := time.Now().In(location)
-	expLocal := expiry.In(location)
-
-	if !expLocal.After(now) {
-		c.customStatuses[userID] = ""
-		delete(c.customStatusExpiresAt, userID)
-
-		return
-	}
-
-	timeStr := expLocal.Format("15:04")
-	nowDate := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, location)
-	expDate := time.Date(expLocal.Year(), expLocal.Month(), expLocal.Day(), 0, 0, 0, 0, location)
-	daysDiff := int(expDate.Sub(nowDate).Hours() / 24)
-
-	var dateStr string
-
-	switch daysDiff {
-	case 0:
-		dateStr = "Today at " + timeStr
-	case 1:
-		dateStr = "Tomorrow at " + timeStr
-	default:
-		dateStr = expLocal.Format("Mon, 02 Jan 15:04")
-	}
-
-	var userLoc *time.Location
-
-	if targetUser := c.users[userID]; targetUser != nil && len(targetUser.Timezone) > 0 {
-		if targetUser.Timezone["automaticTimezone"] != "" || targetUser.Timezone["manualTimezone"] != "" {
-			userLoc = targetUser.GetTimezoneLocation()
-		}
-	}
-
-	if userLoc != nil {
-		userTimeStr := expiry.In(userLoc).Format("15:04")
-
-		if userTimeStr != timeStr {
-			dateStr += ", local time: " + userTimeStr
-		}
-	}
-
-	c.customStatusExpiresAt[userID] = expiry.Unix()
-	c.customStatuses[userID] = formattedStatus + " (Until " + dateStr + ")"
-}
-
-// syncUserCustomStatusLocked reads the cached user's props and updates custom status if uninitialized.
-// The users cache must be locked.
-func (m *Client) syncUserCustomStatusLocked(userID string) string {
-	customStatus, tracked := m.Users.customStatuses[userID]
-
-	if tracked {
-		return customStatus
-	}
-
-	var rawJSON string
-
-	if u := m.Users.users[userID]; u != nil && u.Props != nil {
-		rawJSON = u.Props["customStatus"]
-	}
-
-	var tzLoc *time.Location
-
-	if m.User != nil {
-		tzLoc = m.User.GetTimezoneLocation()
-	}
-
-	m.Users.setUserCustomStatusLocked(userID, rawJSON, tzLoc)
-
-	return m.Users.customStatuses[userID]
 }
 
 func (m *Client) SetUserStatus(userID string, rawStatus string, batchLock bool, lastActivityAt ...int64) string {
@@ -976,19 +838,59 @@ func (m *Client) UpdateUsers(ctx context.Context) error {
 	return nil
 }
 
+// userUpdateBatchSize bounds how many decoded users updateUsersFromJSON applies
+// per UsersCache write-lock acquisition while keeping JSON/network I/O lock-free.
+const userUpdateBatchSize = 64
+
 // updateUsersFromJSON caches the users in the JSON array r as they are decoded, instead of decoding the whole page
 // into a slice first, and returns the number of users in the array. fn, if not nil, is called with every cached user.
 func (m *Client) updateUsersFromJSON(r io.Reader, fn func(*model.User)) (int, error) {
-	return decodeJSONArray(r, func(u *userSummaryJSON) {
+	batch := make([]userSummaryJSON, 0, userUpdateBatchSize)
+
+	var out []*model.User
+	if fn != nil {
+		out = make([]*model.User, 0, userUpdateBatchSize)
+	}
+
+	flush := func() {
+		if len(batch) == 0 {
+			return
+		}
+
 		m.Users.mu.Lock()
-		u.UserSummary.Timezone = m.Users.timezoneFromJSON(u.Timezone)
-		cachedUser := m.UpdateUserSummary(&u.UserSummary, true)
+		for i := range batch {
+			batch[i].UserSummary.Timezone = m.Users.timezoneFromJSON(batch[i].Timezone)
+
+			cachedUser := m.UpdateUserSummary(&batch[i].UserSummary, true)
+			if fn != nil {
+				out = append(out, cachedUser)
+			}
+		}
 		m.Users.mu.Unlock()
 
+		clear(batch)
+		batch = batch[:0]
+
 		if fn != nil {
-			fn(cachedUser)
+			for _, cachedUser := range out {
+				fn(cachedUser)
+			}
+
+			clear(out)
+			out = out[:0]
+		}
+	}
+
+	count, err := decodeJSONArray(r, func(u *userSummaryJSON) {
+		batch = append(batch, *u)
+		if len(batch) >= userUpdateBatchSize {
+			flush()
 		}
 	})
+
+	flush()
+
+	return count, err
 }
 
 func (m *Client) UpdateUserNick(ctx context.Context, nick string) error {
@@ -1249,7 +1151,7 @@ func (c *UsersCache) userIDKey(userID string) string {
 	return userID
 }
 
-//nolint:funlen,gocognit,gocyclo
+//nolint:funlen,gocyclo
 func (m *Client) updateUserLocked(id string, updateAt int64, deleteAt int64, username, email, firstName, lastName, nickname, position, roles string, props map[string]string, timezone map[string]string, isBot bool, lastActivityAt ...int64) *model.User {
 	switch roles {
 	case "system_user":
@@ -1294,16 +1196,6 @@ func (m *Client) updateUserLocked(id string, updateAt int64, deleteAt int64, use
 				m.logActivityChange(id, m.Users.lastUserActivity[id], actSec, "user load (new user)")
 				m.Users.lastUserActivity[id] = actSec
 			}
-		}
-
-		if props != nil && props["customStatus"] != "" {
-			var tzLoc *time.Location
-
-			if m.User != nil {
-				tzLoc = m.User.GetTimezoneLocation()
-			}
-
-			m.Users.setUserCustomStatusLocked(id, props["customStatus"], tzLoc)
 		}
 
 		return cachedUser
@@ -1370,14 +1262,6 @@ func (m *Client) updateUserLocked(id string, updateAt int64, deleteAt int64, use
 
 	if props != nil {
 		cachedUser.Props = props
-
-		var tzLoc *time.Location
-
-		if m.User != nil {
-			tzLoc = m.User.GetTimezoneLocation()
-		}
-
-		m.Users.setUserCustomStatusLocked(id, props["customStatus"], tzLoc)
 	}
 
 	return cachedUser

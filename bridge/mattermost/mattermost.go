@@ -1274,7 +1274,32 @@ func (m *Mattermost) SetTopic(ctx context.Context, channelID, text string) error
 
 // HasCustomStatus returns true if the user currently has an active custom status in memory.
 func (m *Mattermost) HasCustomStatus(userID string) bool {
-	return m.mc.GetUserCustomStatus(userID) != ""
+	return m.mc.HasUserCustomStatus(userID)
+}
+
+func (m *Mattermost) formatCustomStatus(userID, userTZ string, now time.Time) string {
+	cs, expiresAt, ok := m.mc.GetUserRawCustomStatus(userID)
+	if !ok {
+		return ""
+	}
+
+	var base string
+
+	switch {
+	case cs.Emoji != "" && cs.Text != "":
+		base = ":" + cs.Emoji + ": " + cs.Text
+	case cs.Emoji != "":
+		base = ":" + cs.Emoji + ":"
+	default:
+		base = cs.Text
+	}
+
+	var userLoc *time.Location
+	if !expiresAt.IsZero() && userTZ != "" {
+		userLoc, _ = utils.LoadLocation(userTZ)
+	}
+
+	return utils.FormatCustomStatus(base, expiresAt, m.mc.GetSelfTimezone(), userLoc, now)
 }
 
 func (m *Mattermost) IsOnline(status string) bool {
@@ -1289,7 +1314,7 @@ func (m *Mattermost) IsOnline(status string) bool {
 	return strings.HasPrefix(status, model.StatusOnline+" (") && !strings.Contains(status, "): ")
 }
 
-//nolint:gocyclo
+//nolint:funlen,gocyclo
 func (m *Mattermost) StatusUser(ctx context.Context, userID string) (string, error) {
 	if !model.IsValidId(userID) {
 		return "", nil
@@ -1302,8 +1327,11 @@ func (m *Mattermost) StatusUser(ctx context.Context, userID string) (string, err
 		return status, nil
 	}
 
-	localTime := m.mc.GetUserLocalTime(userID)
-	prefix, custom, hasCustom := strings.Cut(status, ": ")
+	now := time.Now()
+	userTZ := m.mc.GetUserTimezone(userID)
+	localTime := utils.FormatLocalTime(userTZ, now)
+	custom := m.formatCustomStatus(userID, userTZ, now)
+	hasCustom := custom != ""
 
 	// The two reads aren't atomic: if the verification changed in between, a concurrent
 	// refresh replaced the activity, so treat the pair as unverified.
@@ -1312,8 +1340,8 @@ func (m *Mattermost) StatusUser(ctx context.Context, userID string) (string, err
 
 	// If the refresh above failed, the cached value may be arbitrarily old, so omit
 	// it rather than show a misleading "Last online".
-	if prefix != model.StatusOnline && lastActivity > 0 {
-		if verified == 0 || verified != m.mc.StatusVerifiedAt(userID) || time.Now().Unix()-verified > 5*60 {
+	if status != model.StatusOnline && lastActivity > 0 {
+		if verified == 0 || verified != m.mc.StatusVerifiedAt(userID) || now.Unix()-verified > 5*60 {
 			logger.Debugf("StatusUser: User: %s (%s) omitting unverified lastOnline (%d, verified %d)", userName, userID, lastActivity, verified)
 
 			lastActivity = 0
@@ -1323,8 +1351,8 @@ func (m *Mattermost) StatusUser(ctx context.Context, userID string) (string, err
 	var lastOnline string
 
 	if lastActivity > 0 {
-		diff := max(0, time.Now().Unix()-lastActivity)
-		if prefix == model.StatusOnline {
+		diff := max(0, now.Unix()-lastActivity)
+		if status == model.StatusOnline {
 			lastOnline = utils.FormatLastOnline(lastActivity, true)
 		} else if diff >= 20*60 {
 			lastOnline = utils.FormatLastOnline(lastActivity)
@@ -1344,14 +1372,14 @@ func (m *Mattermost) StatusUser(ctx context.Context, userID string) (string, err
 		details = fmt.Sprintf("local time: %s", localTime)
 	default:
 		if hasCustom {
-			return fmt.Sprintf("%s: %s", prefix, custom), nil
+			return fmt.Sprintf("%s: %s", status, custom), nil
 		}
 
 		return status, nil
 	}
 
 	if hasCustom {
-		return fmt.Sprintf("%s (%s): %s", prefix, details, custom), nil
+		return fmt.Sprintf("%s (%s): %s", status, details, custom), nil
 	}
 
 	return fmt.Sprintf("%s (%s)", status, details), nil
