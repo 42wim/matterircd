@@ -715,6 +715,19 @@ func (m *Client) GetUsers() map[string]*model.User {
 	return users
 }
 
+// GetUserIDs returns the IDs of all cached users.
+func (m *Client) GetUserIDs() []string {
+	m.Users.mu.RLock()
+	defer m.Users.mu.RUnlock()
+
+	ids := make([]string, 0, len(m.Users.users))
+	for id := range m.Users.users {
+		ids = append(ids, id)
+	}
+
+	return ids
+}
+
 // IsBot reports whether the cached user is a bot account safely under the cache lock.
 func (m *Client) IsBot(userID string, batchLock ...bool) bool {
 	hasBatchLock := len(batchLock) > 0 && batchLock[0]
