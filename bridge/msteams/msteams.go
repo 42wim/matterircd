@@ -859,6 +859,20 @@ func (m *MSTeams) IsOnline(status string) bool {
 	return strings.HasPrefix(status, "online (") && !strings.Contains(status, "): ")
 }
 
+func (m *MSTeams) formatStatusNote(userID, userTZ string, now time.Time) string {
+	note, expiresAt, ok := m.mc.GetStatusNoteWithExpiry(userID)
+	if !ok {
+		return ""
+	}
+
+	var userLoc *time.Location
+	if !expiresAt.IsZero() && userTZ != "" {
+		userLoc, _ = utils.LoadLocation(userTZ)
+	}
+
+	return utils.FormatCustomStatus(note, expiresAt, m.mc.GetSelfTimezone(), userLoc, now)
+}
+
 func (m *MSTeams) StatusUser(ctx context.Context, userID string) (string, error) {
 	p := m.mc.GetPresenceFresh(ctx, userID)
 	if p == nil {
@@ -866,12 +880,14 @@ func (m *MSTeams) StatusUser(ctx context.Context, userID string) (string, error)
 	}
 
 	status := msteamsclient.MapAvailabilityToStatus(p.Availability)
-	localTime := m.mc.GetUserLocalTime(userID)
+	now := time.Now()
+	userTZ := m.mc.GetUserTimezone(userID)
+	localTime := utils.FormatLocalTime(userTZ, now)
 
 	var lastOnline string
 
 	if p.LastActiveAt > 0 {
-		diff := max(0, time.Now().Unix()-p.LastActiveAt)
+		diff := max(0, now.Unix()-p.LastActiveAt)
 		if status == "online" {
 			lastOnline = utils.FormatLastOnline(p.LastActiveAt, true)
 		} else if diff >= 20*60 {
@@ -879,7 +895,7 @@ func (m *MSTeams) StatusUser(ctx context.Context, userID string) (string, error)
 		}
 	}
 
-	return formatStatusWithDetails(status, lastOnline, localTime, m.mc.FormatStatusNote(userID)), nil
+	return formatStatusWithDetails(status, lastOnline, localTime, m.formatStatusNote(userID, userTZ, now)), nil
 }
 
 func formatStatusWithDetails(status, lastOnline, localTime, note string) string {

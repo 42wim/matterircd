@@ -682,76 +682,38 @@ func (c *Client) GetStatusNote(mri string) string {
 	return p.StatusNote
 }
 
-// FormatStatusNote returns the active custom status note for mri, appending
-// " (Until ...)" when an expiry timestamp is set (matching matterclient).
-func (c *Client) FormatStatusNote(mri string) string {
+// GetStatusNoteWithExpiry returns the active (non-expired) cached custom status
+// note and optional UTC expiry instant for mri without performing timezone
+// lookups or display formatting.
+func (c *Client) GetStatusNoteWithExpiry(mri string) (string, time.Time, bool) {
 	c.Users.mu.RLock()
 
 	p, ok := c.Users.presences[mri]
 	if !ok || p.StatusNote == "" {
 		c.Users.mu.RUnlock()
 
-		return ""
+		return "", time.Time{}, false
 	}
 
 	note := p.StatusNote
 	expUnix := p.StatusNoteExpiresAt
 
-	tz := ""
-	if u, hasUser := c.Users.users[mri]; hasUser {
-		tz = strings.TrimSpace(u.TimeZone)
-	}
-
 	c.Users.mu.RUnlock()
 
 	if expUnix == 0 {
-		return note
+		return note, time.Time{}, true
 	}
 
-	now := time.Now()
-	if now.Unix() >= expUnix {
-		return ""
+	if time.Now().Unix() >= expUnix {
+		return "", time.Time{}, false
 	}
 
-	return note + " (Until " + formatStatusExpiry(now, time.Unix(expUnix, 0), tz) + ")"
+	return note, time.Unix(expUnix, 0).UTC(), true
 }
 
-func formatStatusExpiry(now, expiry time.Time, userTZ string) string {
-	loc := now.Location()
-	expLocal := expiry.In(loc)
-	timeStr := expLocal.Format("15:04")
-
-	nowDate := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, loc)
-	expDate := time.Date(expLocal.Year(), expLocal.Month(), expLocal.Day(), 0, 0, 0, 0, loc)
-	daysDiff := int(expDate.Sub(nowDate).Hours() / 24)
-
-	var dateStr string
-
-	switch daysDiff {
-	case 0:
-		dateStr = "Today at " + timeStr
-	case 1:
-		dateStr = "Tomorrow at " + timeStr
-	default:
-		dateStr = expLocal.Format("Mon, 02 Jan 15:04")
-	}
-
-	if userTZ != "" {
-		userLoc, err := time.LoadLocation(userTZ)
-		if err == nil {
-			userTimeStr := expiry.In(userLoc).Format("15:04")
-			if userTimeStr != timeStr {
-				dateStr += ", local time: " + userTimeStr
-			}
-		}
-	}
-
-	return dateStr
-}
-
-// GetUserLocalTime returns the formatted local time (e.g. "15:04 AEDT") for
-// mri if their profile carries a valid IANA TimeZone, or "" otherwise.
-func (c *Client) GetUserLocalTime(mri string) string {
+// GetUserTimezone returns the raw IANA timezone name for mri from the cached
+// user profile, or "" if unset.
+func (c *Client) GetUserTimezone(mri string) string {
 	c.Users.mu.RLock()
 
 	tz := ""
@@ -761,16 +723,22 @@ func (c *Client) GetUserLocalTime(mri string) string {
 
 	c.Users.mu.RUnlock()
 
-	if tz == "" {
+	return tz
+}
+
+// GetSelfTimezone returns the raw IANA timezone name for the authenticated user,
+// checking the cached user map first and falling back to Me().
+func (c *Client) GetSelfTimezone() string {
+	me := c.Me()
+	if me == nil {
 		return ""
 	}
 
-	loc, err := time.LoadLocation(tz)
-	if err != nil {
-		return ""
+	if tz := c.GetUserTimezone(me.MRI); tz != "" {
+		return tz
 	}
 
-	return time.Now().In(loc).Format("15:04 MST")
+	return strings.TrimSpace(me.TimeZone)
 }
 
 // GetStatus returns the cached canonical status ("online", "away", "dnd", "offline") for mri.

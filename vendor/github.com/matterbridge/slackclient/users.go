@@ -798,89 +798,50 @@ func (c *Client) GetUserPresence(ctx context.Context, userID string) (*slack.Use
 	return up, nil
 }
 
-func userTimezoneLocation(user *slack.User) *time.Location {
-	if user == nil {
-		return nil
-	}
-
-	if user.TZ != "" {
-		loc, err := time.LoadLocation(user.TZ)
-		if err == nil {
-			return loc
-		}
-	}
-
-	if user.TZOffset != 0 || user.TZLabel != "" {
-		return time.FixedZone(user.TZLabel, user.TZOffset)
-	}
-
-	return nil
+// CustomStatus holds the raw, unexpired custom status fields for a Slack user.
+type CustomStatus struct {
+	Emoji     string
+	Text      string
+	ExpiresAt time.Time
 }
 
-func formatStatusExpiration(expUnix int64, userLoc *time.Location) string {
-	expiry := time.Unix(expUnix, 0)
-	now := time.Now().In(time.Local)
-	expLocal := expiry.In(time.Local)
-
-	timeStr := expLocal.Format("15:04")
-	nowDate := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.Local)
-	expDate := time.Date(expLocal.Year(), expLocal.Month(), expLocal.Day(), 0, 0, 0, 0, time.Local)
-	daysDiff := int(expDate.Sub(nowDate).Hours() / 24)
-
-	var dateStr string
-
-	switch daysDiff {
-	case 0:
-		dateStr = "Today at " + timeStr
-	case 1:
-		dateStr = "Tomorrow at " + timeStr
-	default:
-		dateStr = expLocal.Format("Mon, 02 Jan 15:04")
-	}
-
-	if userLoc != nil {
-		userTimeStr := expiry.In(userLoc).Format("15:04")
-		if userTimeStr != timeStr {
-			dateStr += ", local time: " + userTimeStr
-		}
-	}
-
-	return dateStr
+// UserTimezone holds the raw timezone metadata from a Slack user profile.
+type UserTimezone struct {
+	TZ       string
+	TZLabel  string
+	TZOffset int
 }
 
-func formatCustomStatus(user slack.User) string {
+func rawCustomStatusFromUser(user slack.User, nowUnix int64) (CustomStatus, bool) {
 	profile := user.Profile
-	if profile.StatusExpiration > 0 && time.Now().Unix() >= int64(profile.StatusExpiration) {
-		return ""
+	if profile.StatusExpiration > 0 && nowUnix >= int64(profile.StatusExpiration) {
+		return CustomStatus{}, false
 	}
 
 	emoji := strings.TrimSpace(profile.StatusEmoji)
 	text := strings.TrimSpace(profile.StatusText)
 
-	var formatted string
-
-	switch {
-	case emoji != "" && text != "":
-		formatted = emoji + " " + text
-	case emoji != "":
-		formatted = emoji
-	case text != "":
-		formatted = text
-	default:
-		return ""
+	if emoji == "" && text == "" {
+		return CustomStatus{}, false
 	}
 
+	var expiresAt time.Time
 	if profile.StatusExpiration > 0 {
-		dateStr := formatStatusExpiration(int64(profile.StatusExpiration), userTimezoneLocation(&user))
-		formatted += " (Until " + dateStr + ")"
+		expiresAt = time.Unix(int64(profile.StatusExpiration), 0).UTC()
 	}
 
-	return formatted
+	return CustomStatus{
+		Emoji:     emoji,
+		Text:      text,
+		ExpiresAt: expiresAt,
+	}, true
 }
 
-func (c *Client) GetUserCustomStatus(userID string) string {
+// GetUserRawCustomStatus returns the active raw custom status for userID without
+// performing timezone lookups or display formatting.
+func (c *Client) GetUserRawCustomStatus(userID string) (CustomStatus, bool) {
 	if userID == "" {
-		return ""
+		return CustomStatus{}, false
 	}
 
 	c.RLock()
@@ -895,22 +856,53 @@ func (c *Client) GetUserCustomStatus(userID string) string {
 	}
 
 	if !ok {
-		return ""
+		return CustomStatus{}, false
 	}
 
-	return formatCustomStatus(user)
+	return rawCustomStatusFromUser(user, time.Now().Unix())
 }
 
-func (c *Client) GetUserLocalTime(userID string) string {
+// HasUserCustomStatus reports whether userID currently has an active cached
+// custom status without triggering REST calls, timezone lookups, or formatting.
+func (c *Client) HasUserCustomStatus(userID string) bool {
 	if userID == "" {
-		return ""
+		return false
 	}
 
-	if loc := userTimezoneLocation(c.GetUser(userID)); loc != nil {
-		return time.Now().In(loc).Format("15:04")
+	c.RLock()
+	user, ok := c.users[userID]
+	c.RUnlock()
+
+	if !ok {
+		return false
 	}
 
-	return ""
+	_, active := rawCustomStatusFromUser(user, time.Now().Unix())
+
+	return active
+}
+
+// GetUserTimezone returns the raw timezone metadata for userID.
+func (c *Client) GetUserTimezone(userID string) UserTimezone {
+	if userID == "" {
+		return UserTimezone{}
+	}
+
+	u := c.GetUser(userID)
+	if u == nil {
+		return UserTimezone{}
+	}
+
+	return UserTimezone{
+		TZ:       u.TZ,
+		TZLabel:  u.TZLabel,
+		TZOffset: u.TZOffset,
+	}
+}
+
+// GetSelfTimezone returns the raw timezone metadata for the logged-in user.
+func (c *Client) GetSelfTimezone() UserTimezone {
+	return c.GetUserTimezone(c.UserID())
 }
 
 func normalizePresence(presence string) string {
@@ -938,15 +930,8 @@ func (c *Client) GetStatuses() map[string]string {
 			prefix = normalizePresence(u.Presence)
 		}
 
-		custom := formatCustomStatus(u)
-
-		switch {
-		case prefix != "" && custom != "":
-			statuses[id] = prefix + ": " + custom
-		case prefix != "":
+		if prefix != "" {
 			statuses[id] = prefix
-		case custom != "":
-			statuses[id] = "online: " + custom
 		}
 	}
 
