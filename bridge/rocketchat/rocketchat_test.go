@@ -466,7 +466,7 @@ func TestRocketChatReplayAndSearch(t *testing.T) {
 }
 
 func TestRocketChatStatusNickInviteAndTyping(t *testing.T) {
-	rc, evCh, _ := newTestBridge(t, "", historySearchHandler(t))
+	rc, evCh, _ := newTestBridge(t, "EnableTyping = true\n", historySearchHandler(t))
 
 	err := rc.SetStatus(t.Context(), "away")
 	if err != nil {
@@ -546,5 +546,53 @@ func TestRocketChatDMReceiverRouting(t *testing.T) {
 		assert.Equal(t, "D", rx.ChannelType)
 		assert.Equal(t, testUserAliceID, rx.Sender.User)
 		assert.Equal(t, testUserMeID, rx.Receiver.User)
+	}
+}
+
+func TestRocketChatTypingGatedAndHiddenReactionSkipsParentLookup(t *testing.T) {
+	rc, evCh, _ := newTestBridge(t, "[rocketchat]\nHideReactions = true\n", historySearchHandler(t))
+
+	// Typing is dropped when EnableTyping is false (default).
+	rc.OnTyping(testDMRoomID, testUserAlice)
+	assert.Empty(t, evCh)
+
+	// Cached host matches parsed server host.
+	assert.NotEmpty(t, rc.host)
+	assert.Equal(t, rc.host, rc.serverHost())
+
+	// Direct DM peer ID lookups resolve from room.UIDs.
+	meID, peerID, ok := rc.GetDMUserIDs(testDMRoomID)
+	assert.True(t, ok)
+	assert.Equal(t, testUserMeID, meID)
+	assert.Equal(t, testUserAliceID, peerID)
+
+	otherID, ok := rc.GetDMOtherUserID(testDMRoomID, testUserMeID)
+	assert.True(t, ok)
+	assert.Equal(t, testUserAliceID, otherID)
+
+	// Own reaction is dropped early when ShowOwnReactions is false.
+	rc.OnReaction(&rocketchatclient.ReactionEvent{
+		RoomID:    testGenRoomID,
+		MessageID: "msg99999999999999",
+		UserID:    testUserMeID,
+		Emoji:     ":+1:",
+		Added:     true,
+	})
+	assert.Empty(t, evCh)
+
+	// Peer reaction with HideReactions = true still emits event (preserving mm-go-irckit side effects)
+	// with empty parent Message summary (skipping parent REST fetch).
+	rc.OnReaction(&rocketchatclient.ReactionEvent{
+		RoomID:    testDMRoomID,
+		MessageID: "msg99999999999999",
+		UserID:    testUserAliceID,
+		Emoji:     ":+1:",
+		Added:     true,
+	})
+
+	rxEv := <-evCh
+	if rx, ok := rxEv.Data.(*bridge.ReactionAddEvent); assert.True(t, ok) {
+		assert.Empty(t, rx.Message)
+		assert.Equal(t, testUserAliceID, rx.Sender.User)
 	}
 }

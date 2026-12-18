@@ -30,6 +30,7 @@ const (
 	slackLastSentSummaryLen  = 90
 
 	slackbotUserID        = "USLACKBOT"
+	subTypeBotMessage     = "bot_message"
 	subTypeMessageChanged = "message_changed"
 	subTypeMessageDeleted = "message_deleted"
 	subTypePinAdded       = "pin_added"
@@ -1055,7 +1056,7 @@ func (s *Slack) msgAuthorGhost(ctx context.Context, m *slack.Msg) *bridge.UserIn
 	}
 
 	switch {
-	case m.User == slackbotUserID || (m.SubType == "bot_message" && m.BotID == "B01" && m.Username == ""):
+	case m.User == slackbotUserID || (m.SubType == subTypeBotMessage && m.BotID == "B01" && m.Username == ""):
 		return &bridge.UserInfo{Nick: systemUser}
 	case m.User != "":
 		return s.GetUser(ctx, m.User)
@@ -1479,7 +1480,10 @@ func (s *Slack) handleSlack(ctx context.Context) {
 				return
 			}
 
-			logger.Tracef("handleSlack %s", spew.Sdump(msg))
+			if logger.Logger.IsLevelEnabled(logrus.TraceLevel) {
+				logger.Tracef("handleSlack %s", spew.Sdump(msg))
+			}
+
 			s.handleSlackEvent(ctx, msg)
 		}
 	}
@@ -1725,6 +1729,10 @@ func (s *Slack) handleSlackConnectionEvent(data any) {
 }
 
 func (s *Slack) handleSlackTyping(ev *slack.UserTypingEvent) {
+	if s.cfg != nil && !s.cfg.Current().EnableTyping {
+		return
+	}
+
 	if ev == nil || ev.User == "" || ev.Channel == "" || ev.User == s.sc.UserID() {
 		return
 	}
@@ -1930,8 +1938,38 @@ func (s *Slack) cachedParentID(channelID, ts string) string {
 	return ""
 }
 
+func (s *Slack) reactionFlags() (bool, bool) {
+	if s.cfg == nil {
+		return false, false
+	}
+
+	rc := s.cfg.Current()
+
+	return rc.Slack.HideReactions, rc.Slack.ShowOwnReactions
+}
+
+func (s *Slack) resolveReactionContext(ctx context.Context, channelID, ts string, hideReactions, needSelfParent bool) (string, string) {
+	parentID := s.cachedParentID(channelID, ts)
+	if !hideReactions || needSelfParent {
+		if cp, ok := s.getCachedPost(ctx, channelID, ts); ok && cp.rootTS != "" && cp.rootTS != ts {
+			parentID = encodeSlackID(channelID, cp.rootTS)
+		}
+	}
+
+	if hideReactions {
+		return parentID, ""
+	}
+
+	return parentID, s.formatReplySuffix(ctx, channelID, ts)
+}
+
 func (s *Slack) handleSlackReaction(ctx context.Context, userID, channelID, ts, reaction string, added bool) {
 	if channelID == "" || ts == "" {
+		return
+	}
+
+	hideReactions, showOwnReactions := s.reactionFlags()
+	if userID != "" && userID == s.sc.UserID() && !showOwnReactions {
 		return
 	}
 
@@ -1946,18 +1984,13 @@ func (s *Slack) handleSlackReaction(ctx context.Context, userID, channelID, ts, 
 	}
 
 	ghost := s.createUser(suser)
-	if ghost.Me && s.cfg != nil && !s.cfg.Current().Slack.ShowOwnReactions {
+	if ghost.Me && !showOwnReactions {
 		return
 	}
 
 	msgID := encodeSlackID(channelID, ts)
-	parentID := s.cachedParentID(channelID, ts)
+	parentID, replyMsg := s.resolveReactionContext(ctx, channelID, ts, hideReactions, ghost.Me && added)
 
-	if cp, ok := s.getCachedPost(ctx, channelID, ts); ok && cp.rootTS != "" && cp.rootTS != ts {
-		parentID = encodeSlackID(channelID, cp.rootTS)
-	}
-
-	replyMsg := s.formatReplySuffix(ctx, channelID, ts)
 	channelType := ""
 	receiver := ghost
 
@@ -2405,6 +2438,10 @@ func formatSlackMsgOpts(m *slack.Msg, shortFieldMaxLen int, omitFieldTitles bool
 		return "", false
 	}
 
+	if m.Text != "" && len(m.Attachments) == 0 {
+		return m.Text, true
+	}
+
 	var msgs []string
 
 	msghandled := false
@@ -2457,6 +2494,14 @@ func formatDeletedSlackMsg(rc *config.RuntimeConfig, origMsg, replySuffix string
 	return utils.AppendMessageSuffix(summary+replySuffix, slackActionSuffix(unicode, subTypeMessageDeleted))
 }
 
+func (s *Slack) cachedMessageUser(rmsg *slack.MessageEvent, userID string) *slack.User {
+	if userID == "" || rmsg.SubType == subTypeBotMessage || rmsg.SubType == subTypeMessageDeleted {
+		return nil
+	}
+
+	return s.sc.GetUser(userID)
+}
+
 func (s *Slack) resolveSlackPostGhost(rmsg *slack.MessageEvent) (*bridge.UserInfo, bool) {
 	isDM := strings.HasPrefix(rmsg.Channel, "D")
 	userID := rmsg.User
@@ -2465,17 +2510,24 @@ func (s *Slack) resolveSlackPostGhost(rmsg *slack.MessageEvent) (*bridge.UserInf
 		userID = rmsg.SubMessage.User
 	}
 
-	isSlackbot := userID == slackbotUserID || (rmsg.SubType == "bot_message" && rmsg.BotID == "B01" && rmsg.Username == "")
+	isSlackbot := userID == slackbotUserID || (rmsg.SubType == subTypeBotMessage && rmsg.BotID == "B01" && rmsg.Username == "")
 
 	if !isDM && isSlackbot {
 		return &bridge.UserInfo{Nick: systemUser}, true
 	}
 
-	// TODO: cache userinfo
+	if cached := s.cachedMessageUser(rmsg, userID); cached != nil {
+		return s.createUser(cached), true
+	}
+
 	suser, err := s.sc.GetUserFromMessage(rmsg)
 	if err != nil {
 		logger.Errorf("couldn't find user in message %#v: %s", spew.Sdump(rmsg), err)
 		return nil, false
+	}
+
+	if rmsg.SubType != subTypeBotMessage && suser != nil && suser.ID != "" {
+		s.sc.UpdateUser(*suser)
 	}
 
 	return s.createUser(suser), true

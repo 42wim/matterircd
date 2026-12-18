@@ -33,7 +33,7 @@ func parseStandardSlackTS(ts string) (uint64, bool) {
 	}
 
 	sec, err := strconv.ParseUint(secStr, 10, 64)
-	if err != nil || strconv.FormatUint(sec, 10) != secStr {
+	if err != nil || (len(secStr) > 1 && secStr[0] == '0') {
 		return 0, false
 	}
 
@@ -49,25 +49,31 @@ func parseStandardSlackTS(ts string) (uint64, bool) {
 	return sec*microsPerSec + usec, true
 }
 
-func xorMask(dst, mask []byte) {
-	for i := range dst {
-		dst[i] ^= mask[i]
-	}
-}
+func xorFeistelMask(dst []byte, round byte, in []byte) {
+	var stackBuf [128]byte
 
-func feistelMask(round byte, in []byte, n int) []byte {
-	out := make([]byte, 0, n+sha256.Size)
-	buf := make([]byte, 2+len(in))
+	var buf []byte
+	if 2+len(in) <= len(stackBuf) {
+		buf = stackBuf[:2+len(in)]
+	} else {
+		buf = make([]byte, 2+len(in))
+	}
+
 	buf[0] = round
 	copy(buf[2:], in)
 
-	for ctr := byte(0); len(out) < n; ctr++ {
+	offset := 0
+	for ctr := byte(0); offset < len(dst); ctr++ {
 		buf[1] = ctr
 		sum := sha256.Sum256(buf)
-		out = append(out, sum[:]...)
-	}
 
-	return out[:n]
+		chunk := min(len(sum), len(dst)-offset)
+		for i := range chunk {
+			dst[offset+i] ^= sum[i]
+		}
+
+		offset += chunk
+	}
 }
 
 // mixSlackPayload applies (or reverses) a deterministic 4-round Feistel mix so
@@ -81,18 +87,26 @@ func mixSlackPayload(data []byte, forward bool) {
 	b := data[slackIDFeistelHead:]
 
 	if forward {
-		xorMask(b, feistelMask(1, h, len(b)))
-		xorMask(h, feistelMask(2, b, slackIDFeistelHead))
-		xorMask(b, feistelMask(3, h, len(b)))
-		xorMask(h, feistelMask(4, b, slackIDFeistelHead))
+		xorFeistelMask(b, 1, h)
+		xorFeistelMask(h, 2, b)
+		xorFeistelMask(b, 3, h)
+		xorFeistelMask(h, 4, b)
 
 		return
 	}
 
-	xorMask(h, feistelMask(4, b, slackIDFeistelHead))
-	xorMask(b, feistelMask(3, h, len(b)))
-	xorMask(h, feistelMask(2, b, slackIDFeistelHead))
-	xorMask(b, feistelMask(1, h, len(b)))
+	xorFeistelMask(h, 4, b)
+	xorFeistelMask(b, 3, h)
+	xorFeistelMask(h, 2, b)
+	xorFeistelMask(b, 1, h)
+}
+
+func allocSlackPayload(stackBuf *[64]byte, n int) []byte {
+	if n <= len(stackBuf) {
+		return stackBuf[:n]
+	}
+
+	return make([]byte, n)
 }
 
 // encodeSlackID reversibly encodes a Slack (channelID, ts) pair into a
@@ -102,11 +116,13 @@ func encodeSlackID(channelID, ts string) string {
 		return ""
 	}
 
-	var payload []byte
+	var (
+		payloadBuf [64]byte
+		payload    []byte
+	)
 
 	if totalUsec, ok := parseStandardSlackTS(ts); ok {
-		payloadLen := max(10+len(channelID), slackIDMinPayload)
-		payload = make([]byte, payloadLen)
+		payload = allocSlackPayload(&payloadBuf, max(10+len(channelID), slackIDMinPayload))
 		payload[0] = slackIDVerCompact
 		binary.BigEndian.PutUint64(payload[1:9], totalUsec)
 		payload[9] = byte(len(channelID)) //nolint:gosec // length checked <= 255
@@ -116,8 +132,7 @@ func encodeSlackID(channelID, ts string) string {
 			return ""
 		}
 
-		payloadLen := max(3+len(channelID)+len(ts), slackIDMinPayload)
-		payload = make([]byte, payloadLen)
+		payload = allocSlackPayload(&payloadBuf, max(3+len(channelID)+len(ts), slackIDMinPayload))
 		payload[0] = slackIDVerRaw
 		payload[1] = byte(len(channelID)) //nolint:gosec // length checked <= 255
 		payload[2] = byte(len(ts))        //nolint:gosec // length checked <= 255
@@ -127,12 +142,15 @@ func encodeSlackID(channelID, ts string) string {
 
 	mixSlackPayload(payload, true)
 
-	encoded := slackIDEncoding.EncodeToString(payload)
-	if len(encoded) > slackIDMaxLen {
+	encLen := slackIDEncoding.EncodedLen(len(payload))
+	if encLen > slackIDMaxLen {
 		return ""
 	}
 
-	return encoded
+	var encBuf [slackIDMaxLen]byte
+	slackIDEncoding.Encode(encBuf[:encLen], payload)
+
+	return string(encBuf[:encLen])
 }
 
 func isAllZero(data []byte) bool {
@@ -153,9 +171,18 @@ func decodeCompactSlackID(raw []byte) (string, string, bool) {
 
 	totalUsec := binary.BigEndian.Uint64(raw[1:9])
 	channelID := string(raw[10 : 10+chLen])
-	ts := fmt.Sprintf("%d.%06d", totalUsec/microsPerSec, totalUsec%microsPerSec)
 
-	return channelID, ts, true
+	var tsBuf [32]byte
+
+	b := strconv.AppendUint(tsBuf[:0], totalUsec/microsPerSec, 10)
+	b = append(b, '.')
+
+	usec := totalUsec % microsPerSec
+	for div := uint64(100_000); div >= 1; div /= 10 {
+		b = append(b, byte('0'+(usec/div)%10))
+	}
+
+	return channelID, string(b), true
 }
 
 func decodeRawSlackID(raw []byte) (string, string, bool) {
@@ -193,11 +220,19 @@ func decodeSlackIDCore(postID string) (string, string, bool) {
 		return "", "", false
 	}
 
-	raw, err := slackIDEncoding.DecodeString(postID)
-	if err != nil || len(raw) < slackIDMinPayload {
+	var (
+		srcBuf [slackIDMaxLen]byte
+		rawBuf [64]byte
+	)
+
+	copy(srcBuf[:], postID)
+
+	n, err := slackIDEncoding.Decode(rawBuf[:], srcBuf[:len(postID)])
+	if err != nil || n < slackIDMinPayload {
 		return "", "", false
 	}
 
+	raw := rawBuf[:n]
 	mixSlackPayload(raw, false)
 
 	switch raw[0] {
@@ -241,6 +276,10 @@ func isASCIIDigits(s string) bool {
 }
 
 func parseSlackArchiveURL(rawURL string) (string, string, bool) {
+	if !strings.Contains(rawURL, "/archives/") {
+		return "", "", false
+	}
+
 	u, err := url.Parse(strings.TrimSpace(rawURL))
 	if err != nil || u.Scheme != "https" && u.Scheme != "http" {
 		return "", "", false
