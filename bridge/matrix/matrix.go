@@ -98,9 +98,10 @@ type Matrix struct {
 	nameResolveTried sync.Map
 	nameBudget       nameBudget
 
-	// roomNamesMu guards roomNames, the channel names given to rooms, see assignRoomNames.
-	roomNamesMu sync.Mutex
-	roomNames   map[id.RoomID]roomName
+	// roomNamesMu guards roomNames and roomIDByName, the channel names given to rooms, see assignRoomNames.
+	roomNamesMu  sync.Mutex
+	roomNames    map[id.RoomID]roomName
+	roomIDByName map[string]id.RoomID
 
 	// roomUpdateMu guards the renames waiting for roomUpdateLoop, see queueRoomUpdate.
 	roomUpdateMu     sync.Mutex
@@ -822,13 +823,12 @@ func (m *Matrix) Invite(ctx context.Context, channelID, username string) error {
 }
 
 func (m *Matrix) IsChannelMember(channelID string) bool {
-	for _, r := range m.mc.Rooms() {
-		if r.ID.String() == channelID {
-			return true
-		}
+	roomID := id.RoomID(channelID)
+	if _, ok := m.mc.Room(roomID); ok {
+		return true
 	}
 
-	return m.mc.IsDirect(id.RoomID(channelID))
+	return m.mc.IsDirect(roomID)
 }
 
 func (m *Matrix) Join(ctx context.Context, channelName string) (string, string, error) {
@@ -875,6 +875,7 @@ func (m *Matrix) Join(ctx context.Context, channelName string) (string, string, 
 func (m *Matrix) List(ctx context.Context) (map[string]string, error) {
 	all, names := m.roomsWithNames()
 	rooms := make(map[string]string, len(all))
+	teamNames := make(map[id.RoomID]string)
 
 	for _, room := range all {
 		if room.IsDirect {
@@ -884,8 +885,15 @@ func (m *Matrix) List(ctx context.Context) (map[string]string, error) {
 		roomName := names[room.ID]
 
 		name := "#" + roomName
+
 		if teams := m.mc.RoomTeams(room.ID); len(teams) > 0 {
-			name = m.GetTeamName(ctx, teams[0].String()) + "/" + roomName
+			teamName, ok := teamNames[teams[0]]
+			if !ok {
+				teamName = m.GetTeamName(ctx, teams[0].String())
+				teamNames[teams[0]] = teamName
+			}
+
+			name = teamName + "/" + roomName
 		}
 
 		rooms[name] = strings.ReplaceAll(m.mc.Topic(room.ID), "\n", " | ")
@@ -965,7 +973,7 @@ func (m *Matrix) MsgUserThread(ctx context.Context, userID, parentID, text strin
 		}
 	}
 
-	return m.recordSent(ctx, "", eventID, rootID.String(), text), nil
+	return m.recordSentWithRoom(ctx, "", roomID, eventID, rootID.String(), text), nil
 }
 
 func (m *Matrix) MsgUserQuote(ctx context.Context, userID, threadID, quotedPostID string, threaded bool, text string) (string, string, error) {
@@ -1016,7 +1024,7 @@ func (m *Matrix) MsgUserQuote(ctx context.Context, userID, threadID, quotedPostI
 		}
 	}
 
-	return m.recordSent(ctx, "", eventID, rootID.String(), text), rootID.String(), nil
+	return m.recordSentWithRoom(ctx, "", roomID, eventID, rootID.String(), text), rootID.String(), nil
 }
 
 func (m *Matrix) beginSend(text string) {
@@ -1054,6 +1062,10 @@ func (m *Matrix) isSentEcho(eventID id.EventID, text string) bool {
 }
 
 func (m *Matrix) recordSent(ctx context.Context, channelID string, eventID id.EventID, parentID, text string) string {
+	return m.recordSentWithRoom(ctx, channelID, id.RoomID(channelID), eventID, parentID, text)
+}
+
+func (m *Matrix) recordSentWithRoom(ctx context.Context, channelID string, roomID id.RoomID, eventID id.EventID, parentID, text string) string {
 	name := channelID
 	if channelID != "" {
 		name = m.GetChannelName(ctx, channelID)
@@ -1067,7 +1079,6 @@ func (m *Matrix) recordSent(ctx context.Context, channelID string, eventID id.Ev
 		return eventID.String()
 	}
 
-	roomID := id.RoomID(channelID)
 	if roomID == "" {
 		roomID, _ = m.roomOf(parentID)
 	}
@@ -1424,8 +1435,11 @@ func (m *Matrix) GetChannels() []*bridge.ChannelInfo {
 // channelInfo builds the channel for a room, RoomTeams being the costly part.
 func (m *Matrix) channelInfo(room matrixclient.RoomInfo, name string) *bridge.ChannelInfo {
 	teamID := ""
-	if teams := m.mc.RoomTeams(room.ID); len(teams) > 0 && !room.IsDirect {
-		teamID = teams[0].String()
+
+	if !room.IsDirect {
+		if teams := m.mc.RoomTeams(room.ID); len(teams) > 0 {
+			teamID = teams[0].String()
+		}
 	}
 
 	// IsDMChannelName and GetDMUser need the raw room ID of a one-to-one DM.
@@ -1621,13 +1635,76 @@ func validNickSep(sep string) bool {
 	return sep != ""
 }
 
+// "[]\\~" fold to "{}|^" under IRC's rfc1459 case mapping, so all of them are escaped.
+var nickReservedASCII = func() [128]bool {
+	var t [128]bool
+
+	for _, b := range []byte("^!+%@&#$:'\"?*, []\\{}|~") {
+		t[b] = true
+	}
+
+	return t
+}()
+
+func isASCIISep(sep string) bool {
+	for i := range len(sep) {
+		if sep[i] >= 0x80 {
+			return false
+		}
+	}
+
+	return true
+}
+
+func escapeNickPartASCII(part, sep string) string {
+	const hexDigits = "0123456789abcdef"
+
+	firstEsc := -1
+
+	for i := range len(part) {
+		c := part[i]
+		if c < 128 && (nickReservedASCII[c] || strings.IndexByte(sep, c) >= 0) {
+			firstEsc = i
+
+			break
+		}
+	}
+
+	if firstEsc < 0 {
+		return part
+	}
+
+	var b strings.Builder
+
+	b.Grow(len(part) + 6)
+	b.WriteString(part[:firstEsc])
+
+	for i := firstEsc; i < len(part); i++ {
+		c := part[i]
+		if c < 128 && (nickReservedASCII[c] || strings.IndexByte(sep, c) >= 0) {
+			b.WriteByte('^')
+			b.WriteByte(hexDigits[c>>4])
+			b.WriteByte(hexDigits[c&0x0f])
+
+			continue
+		}
+
+		b.WriteByte(c)
+	}
+
+	return b.String()
+}
+
 // escapeNickPart percent-style escapes ('^' plus two hex digits) the escape marker, every
 // character of the separator, every character sanitizeNick would later turn into '-' and the
 // rfc1459 case-mapped characters (all ASCII, so always two digits). Otherwise distinct users could share a nick, e.g.
 // alice+bob and alice-bob. '^' isn't a legal localpart character, and unlike '~' it
 // doesn't mark an ident in resolveUserID. Used for both the localpart and homeserver.
 func escapeNickPart(part, sep string) string {
-	// "[]\\~" fold to "{}|^" under IRC's rfc1459 case mapping, so all of them are escaped.
+	if isASCIISep(sep) {
+		return escapeNickPartASCII(part, sep)
+	}
+
 	const reserved = "^!+%@&#$:'\"?*, []\\{}|~"
 
 	if !strings.ContainsAny(part, reserved+sep) {
@@ -1636,8 +1713,10 @@ func escapeNickPart(part, sep string) string {
 
 	var b strings.Builder
 
+	b.Grow(len(part) + 6)
+
 	for _, r := range part {
-		if strings.ContainsRune(reserved, r) || strings.ContainsRune(sep, r) {
+		if (r < 128 && nickReservedASCII[r]) || strings.ContainsRune(sep, r) {
 			fmt.Fprintf(&b, "^%02x", r)
 
 			continue
@@ -2120,8 +2199,44 @@ func (m *Matrix) SearchUsers(ctx context.Context, query string) ([]*bridge.UserI
 	return users, nil
 }
 
+func (m *Matrix) cachedChannelIDByName(name string) string {
+	if m.mc == nil {
+		return ""
+	}
+
+	if strings.HasPrefix(name, "!") {
+		if _, ok := m.mc.Room(id.RoomID(name)); ok {
+			return name
+		}
+
+		return ""
+	}
+
+	m.roomNamesMu.Lock()
+	cachedID, hasID := m.roomIDByName[strings.ToLower(name)]
+	rn, hasRN := m.roomNames[cachedID]
+	m.roomNamesMu.Unlock()
+
+	if !hasID || !hasRN || rn.name != name {
+		return ""
+	}
+
+	room, ok := m.mc.Room(cachedID)
+	if !ok || (room.IsDirect && len(m.mc.DirectUsers(cachedID)) == 1) {
+		return ""
+	}
+
+	return cachedID.String()
+}
+
 func (m *Matrix) GetChannelID(ctx context.Context, name, teamID string) string {
 	name = strings.TrimPrefix(name, "#")
+
+	if teamID == "" || strings.HasPrefix(name, "!") {
+		if cachedID := m.cachedChannelIDByName(name); cachedID != "" {
+			return cachedID
+		}
+	}
 
 	for _, channel := range m.GetChannels() {
 		if channel.ID != name && channel.Name != name {

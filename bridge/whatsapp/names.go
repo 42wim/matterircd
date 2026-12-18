@@ -77,6 +77,7 @@ func (w *WhatsApp) rebuildChannelNamesLocked(groups []*whatsappclient.Group) []s
 	prevByID := w.chanByID
 	chanByID := make(map[string]string, len(groups))
 	idByChan := make(map[string]string, len(groups))
+	groupAdmins := make(map[string]map[string]struct{}, len(groups))
 
 	var renamed []string
 
@@ -94,6 +95,17 @@ func (w *WhatsApp) rebuildChannelNamesLocked(groups []*whatsappclient.Group) []s
 		chanByID[g.ID] = name
 		idByChan[strings.ToLower(name)] = g.ID
 
+		if len(g.Admins) > 0 {
+			admins := make(map[string]struct{}, len(g.Admins))
+			for _, a := range g.Admins {
+				admins[a] = struct{}{}
+			}
+
+			groupAdmins[g.ID] = admins
+		} else {
+			groupAdmins[g.ID] = nil
+		}
+
 		if prev, hadPrev := prevByID[g.ID]; hadPrev && prev != name {
 			renamed = append(renamed, g.ID)
 		}
@@ -101,6 +113,7 @@ func (w *WhatsApp) rebuildChannelNamesLocked(groups []*whatsappclient.Group) []s
 
 	w.chanByID = chanByID
 	w.idByChan = idByChan
+	w.groupAdmins = groupAdmins
 
 	return renamed
 }

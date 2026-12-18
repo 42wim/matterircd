@@ -104,6 +104,11 @@ func (w *WhatsApp) formatOutboundMessage(text, convID string, isGroup bool) (str
 		return "", nil
 	}
 
+	hasMention := isGroup && w.wc != nil && strings.IndexByte(text, '@') >= 0
+	if !hasMention && (w.FormatterConfig().DisableMarkdown || !strings.ContainsAny(text, "*_~`")) {
+		return text, nil
+	}
+
 	masked, spans := maskProtectedSpans(text)
 	if !w.FormatterConfig().DisableMarkdown {
 		masked = convertMarkdownToWhatsAppMasked(masked)
@@ -111,7 +116,7 @@ func (w *WhatsApp) formatOutboundMessage(text, convID string, isGroup bool) (str
 
 	var mentions []string
 
-	if isGroup && w.wc != nil {
+	if hasMention && strings.IndexByte(masked, '@') >= 0 {
 		if g := w.wc.GetGroup(convID); g != nil && len(g.Members) > 0 {
 			memberSet := make(map[string]struct{}, len(g.Members))
 			for _, m := range g.Members {

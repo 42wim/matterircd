@@ -21,25 +21,24 @@ const (
 
 var teamsIDEncoding = base32.NewEncoding(teamsIDAlphabet).WithPadding(base32.NoPadding)
 
-func xorMask(dst, mask []byte) {
-	for i := range dst {
-		dst[i] ^= mask[i]
-	}
-}
+func xorFeistelRound(dst []byte, round byte, in []byte) {
+	var buf [2 + teamsIDPayloadSz]byte
 
-func feistelMask(round byte, in []byte, n int) []byte {
-	out := make([]byte, 0, n+sha256.Size)
-	buf := make([]byte, 2+len(in))
 	buf[0] = round
-	copy(buf[2:], in)
+	n := copy(buf[2:], in)
+	inBuf := buf[:2+n]
 
-	for ctr := byte(0); len(out) < n; ctr++ {
-		buf[1] = ctr
-		sum := sha256.Sum256(buf)
-		out = append(out, sum[:]...)
+	for off, ctr := 0, byte(0); off < len(dst); ctr++ {
+		inBuf[1] = ctr
+		sum := sha256.Sum256(inBuf)
+		copied := min(len(dst)-off, len(sum))
+
+		for i := range copied {
+			dst[off+i] ^= sum[i]
+		}
+
+		off += copied
 	}
-
-	return out[:n]
 }
 
 // mixTeamsPayload applies (or reverses) a deterministic 4-round Feistel mix so
@@ -53,22 +52,31 @@ func mixTeamsPayload(data []byte, forward bool) {
 	b := data[teamsIDFeistelHead:]
 
 	if forward {
-		xorMask(b, feistelMask(1, h, len(b)))
-		xorMask(h, feistelMask(2, b, teamsIDFeistelHead))
-		xorMask(b, feistelMask(3, h, len(b)))
-		xorMask(h, feistelMask(4, b, teamsIDFeistelHead))
+		xorFeistelRound(b, 1, h)
+		xorFeistelRound(h, 2, b)
+		xorFeistelRound(b, 3, h)
+		xorFeistelRound(h, 4, b)
 
 		return
 	}
 
-	xorMask(h, feistelMask(4, b, teamsIDFeistelHead))
-	xorMask(b, feistelMask(3, h, len(b)))
-	xorMask(h, feistelMask(2, b, teamsIDFeistelHead))
-	xorMask(b, feistelMask(1, h, len(b)))
+	xorFeistelRound(h, 4, b)
+	xorFeistelRound(b, 3, h)
+	xorFeistelRound(h, 2, b)
+	xorFeistelRound(b, 1, h)
 }
 
 func convFingerprint(convID string) [4]byte {
-	sum := sha256.Sum256([]byte(convID))
+	var sum [sha256.Size]byte
+
+	if len(convID) <= 128 {
+		var buf [128]byte
+
+		n := copy(buf[:], convID)
+		sum = sha256.Sum256(buf[:n])
+	} else {
+		sum = sha256.Sum256([]byte(convID))
+	}
 
 	var out [4]byte
 	copy(out[:], sum[:4])
@@ -109,17 +117,30 @@ func encodeTeamsID(convID, msgID string) string {
 func decodeTeamsID(encoded string) (string, [4]byte, bool) {
 	var zero [4]byte
 
-	s := strings.ToLower(strings.TrimSpace(encoded))
+	s := strings.TrimSpace(encoded)
 	if len(s) != teamsIDEncodedLn {
 		return "", zero, false
 	}
 
-	raw, err := teamsIDEncoding.DecodeString(s)
-	if err != nil || len(raw) != teamsIDPayloadSz {
+	var lower [teamsIDEncodedLn]byte
+
+	for i := range teamsIDEncodedLn {
+		c := s[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+
+		lower[i] = c
+	}
+
+	var raw [teamsIDPayloadSz]byte
+
+	n, err := teamsIDEncoding.Decode(raw[:], lower[:])
+	if err != nil || n != teamsIDPayloadSz {
 		return "", zero, false
 	}
 
-	mixTeamsPayload(raw, false)
+	mixTeamsPayload(raw[:], false)
 
 	var be8 [8]byte
 	copy(be8[2:], raw[:6])

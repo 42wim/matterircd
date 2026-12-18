@@ -7,6 +7,7 @@ import (
 	"strings"
 	"unicode"
 	"unicode/utf16"
+	"unicode/utf8"
 
 	"github.com/42wim/matterircd/utils"
 	"github.com/matterbridge/signalclient"
@@ -119,6 +120,36 @@ func collectStyleBounds(styles []signalclient.TextStyle, maxLen int) (map[int][]
 	return opens, closes
 }
 
+func writeStyledNewline(out *strings.Builder, active []string) {
+	for _, d := range slices.Backward(active) {
+		out.WriteString(d)
+	}
+
+	out.WriteByte('\n')
+
+	for _, d := range active {
+		out.WriteString(d)
+	}
+}
+
+func applyStyleBoundsAt(out *strings.Builder, active []string, pos int, opens, closes map[int][]string) []string {
+	if len(closes) > 0 {
+		for _, d := range closes[pos] {
+			out.WriteString(d)
+			active = popStyleDelim(active, d)
+		}
+	}
+
+	if len(opens) > 0 {
+		for _, d := range opens[pos] {
+			out.WriteString(d)
+			active = append(active, d)
+		}
+	}
+
+	return active
+}
+
 func renderFormattedUTF16(units []uint16, mentions []utf16Mention, opens, closes map[int][]string) string {
 	var (
 		out    strings.Builder
@@ -126,15 +157,13 @@ func renderFormattedUTF16(units []uint16, mentions []utf16Mention, opens, closes
 		mi     int
 	)
 
-	for pos := 0; pos < len(units); {
-		for _, d := range closes[pos] {
-			out.WriteString(d)
-			active = popStyleDelim(active, d)
-		}
+	out.Grow(len(units) + len(opens)*4 + len(closes)*4)
 
-		for _, d := range opens[pos] {
-			out.WriteString(d)
-			active = append(active, d)
+	hasBounds := len(opens) > 0 || len(closes) > 0
+
+	for pos := 0; pos < len(units); {
+		if hasBounds {
+			active = applyStyleBoundsAt(&out, active, pos, opens, closes)
 		}
 
 		for mi < len(mentions) && mentions[mi].start < pos {
@@ -159,15 +188,7 @@ func renderFormattedUTF16(units []uint16, mentions []utf16Mention, opens, closes
 		}
 
 		if r == '\n' && len(active) > 0 {
-			for _, d := range slices.Backward(active) {
-				out.WriteString(d)
-			}
-
-			out.WriteRune('\n')
-
-			for _, d := range active {
-				out.WriteString(d)
-			}
+			writeStyledNewline(&out, active)
 
 			continue
 		}
@@ -175,8 +196,10 @@ func renderFormattedUTF16(units []uint16, mentions []utf16Mention, opens, closes
 		out.WriteRune(r)
 	}
 
-	for _, d := range closes[len(units)] {
-		out.WriteString(d)
+	if len(closes) > 0 {
+		for _, d := range closes[len(units)] {
+			out.WriteString(d)
+		}
 	}
 
 	return out.String()
@@ -426,11 +449,11 @@ func runeUTF16Len(r rune) uint32 {
 }
 
 func decodeUTF8Rune(s string) (rune, int) {
-	for _, r := range s {
-		return r, len(string(r))
+	if s == "" {
+		return 0, 0
 	}
 
-	return 0, 0
+	return utf8.DecodeRuneInString(s)
 }
 
 // buildOutboundMentionsWithStyles replaces @nick tokens matching known group

@@ -99,7 +99,9 @@ func (h *historyStore) add(convID string, entry historyEntry) {
 
 	ch.entries = append(ch.entries, entry)
 	if len(ch.entries) > h.maxPerConv {
-		ch.entries = ch.entries[len(ch.entries)-h.maxPerConv:]
+		evict := len(ch.entries) - h.maxPerConv
+		clear(ch.entries[:evict])
+		ch.entries = ch.entries[evict:]
 	}
 }
 
@@ -385,6 +387,8 @@ func pruneExpired(entries []historyEntry, now time.Time) []historyEntry {
 			n++
 		}
 	}
+
+	clear(entries[n:])
 
 	return entries[:n]
 }

@@ -20,9 +20,17 @@ func (m *Matrix) cacheNick(nick string, userID id.UserID) {
 // Remote, escaped (^hh), and capped (^h...) nicks are resolved both with and
 // without a leading '@'. Plain same-homeserver nicks require a leading '@'.
 // Fenced code blocks, inline code, URLs, emails, and room mentions are skipped.
+func hasSepAffixes(s, sepPrefix, sepSuffix string) bool {
+	if sepPrefix == "" || !strings.Contains(s, sepPrefix) {
+		return false
+	}
+
+	return sepSuffix == "" || strings.Contains(s, sepSuffix)
+}
+
 func (m *Matrix) resolveOutboundMentions(text string) string {
-	sepPrefix, _ := nickAffixes(m.nickSep)
-	if !strings.ContainsAny(text, "@^") && (sepPrefix == "" || !strings.Contains(text, sepPrefix)) {
+	sepPrefix, sepSuffix := nickAffixes(m.nickSep)
+	if !strings.ContainsAny(text, "@^") && !hasSepAffixes(text, sepPrefix, sepSuffix) {
 		return text
 	}
 
@@ -47,7 +55,7 @@ func (m *Matrix) resolveOutboundMentions(text string) string {
 		if strings.HasPrefix(trimmed, "```") && (inFence || !strings.Contains(trimmed[3:], "`")) {
 			inFence = !inFence
 		} else if !inFence {
-			if resolved, changed := m.resolveMentionsInLine(line, sepPrefix); changed {
+			if resolved, changed := m.resolveMentionsInLine(line, sepPrefix, sepSuffix); changed {
 				if b.Len() == 0 {
 					b.Grow(len(text) + 32)
 				}
@@ -71,8 +79,8 @@ func (m *Matrix) resolveOutboundMentions(text string) string {
 	return b.String()
 }
 
-func (m *Matrix) resolveMentionsInLine(line, sepPrefix string) (string, bool) {
-	if !strings.ContainsAny(line, "@^") && (sepPrefix == "" || !strings.Contains(line, sepPrefix)) {
+func (m *Matrix) resolveMentionsInLine(line, sepPrefix, sepSuffix string) (string, bool) {
+	if !strings.ContainsAny(line, "@^") && !hasSepAffixes(line, sepPrefix, sepSuffix) {
 		return line, false
 	}
 
@@ -94,7 +102,7 @@ func (m *Matrix) resolveMentionsInLine(line, sepPrefix string) (string, bool) {
 			continue
 		}
 
-		if mxid, tokEnd, ok := m.matchMentionAt(line, i, sepPrefix); ok {
+		if mxid, tokEnd, ok := m.matchMentionAt(line, i, sepPrefix, sepSuffix); ok {
 			if b.Len() == 0 {
 				b.Grow(len(line) + 32)
 			}
@@ -141,7 +149,7 @@ func skipCodeOrURL(line string, i int) (int, bool) {
 	return i, false
 }
 
-func (m *Matrix) matchMentionAt(line string, start int, sepPrefix string) (string, int, bool) {
+func (m *Matrix) matchMentionAt(line string, start int, sepPrefix, sepSuffix string) (string, int, bool) {
 	hasAt := line[start] == '@'
 	bodyStart := start
 
@@ -158,7 +166,7 @@ func (m *Matrix) matchMentionAt(line string, start int, sepPrefix string) (strin
 	}
 
 	for cand := line[bodyStart:end]; cand != ""; cand = cand[:len(cand)-1] {
-		if uid, ok := m.lookupMentionNick(cand, hasAt, sepPrefix); ok {
+		if uid, ok := m.lookupMentionNick(cand, hasAt, sepPrefix, sepSuffix); ok {
 			tokEnd := bodyStart + len(cand)
 			if mxid := uid.String(); line[start:tokEnd] != mxid {
 				return mxid, tokEnd, true
@@ -175,7 +183,7 @@ func (m *Matrix) matchMentionAt(line string, start int, sepPrefix string) (strin
 	return "", 0, false
 }
 
-func (m *Matrix) lookupMentionNick(cand string, hasAt bool, sepPrefix string) (id.UserID, bool) {
+func (m *Matrix) lookupMentionNick(cand string, hasAt bool, sepPrefix, sepSuffix string) (id.UserID, bool) {
 	if hasAt {
 		switch strings.ToLower(cand) {
 		case "room", "channel", "all", "here", "everyone":
@@ -185,7 +193,7 @@ func (m *Matrix) lookupMentionNick(cand string, hasAt bool, sepPrefix string) (i
 		if m.nickSep != ":" && strings.ContainsRune(cand, ':') {
 			return "", false
 		}
-	} else if (sepPrefix == "" || !strings.Contains(cand, sepPrefix)) && !strings.ContainsRune(cand, '^') {
+	} else if !hasSepAffixes(cand, sepPrefix, sepSuffix) && !strings.ContainsRune(cand, '^') {
 		return "", false
 	}
 
