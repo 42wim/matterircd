@@ -349,3 +349,141 @@ func TestDispatchEventUpdatesLastEventTimeSingleBarrier(t *testing.T) {
 		return u.lastEventTime.Load() == 1700000003000
 	}, time.Second, time.Millisecond)
 }
+
+func TestServerPrefixCached(t *testing.T) {
+	srv := NewServer("cached.local")
+	p1 := srv.Prefix()
+	p2 := srv.Prefix()
+
+	assert.Same(t, p1, p2)
+	assert.Equal(t, "cached.local", p1.Name)
+}
+
+func TestSpoofLinesWithPrefixTimeAndServerTime(t *testing.T) {
+	br := &replayTestBridge{protocol: serviceMattermost}
+	u, rc := newRecordingTestUserBridge(t, "ServerTime = true\n", br)
+
+	u.capsMu.Lock()
+	if u.Caps == nil {
+		u.Caps = make(map[string]bool)
+	}
+
+	u.Caps["server-time"] = true
+	u.capsMu.Unlock()
+
+	ch := u.Srv.Channel("ch-batch")
+
+	err := ch.Join(u)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	rc.take()
+
+	prefix := &irc.Prefix{Name: "alice", User: "u_alice", Host: "chat.local"}
+	timeTag := "@time=2026-12-18T00:00:00.000Z"
+
+	err = spoofChannelLinesWithPrefixTime(ch, prefix, []string{"line 1", "line 2", "line 3"}, irc.PRIVMSG, timeTag)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	out := rc.take()
+	chName := ch.String()
+	assert.Contains(t, out, "@time=2026-12-18T00:00:00.000Z :alice!u_alice@chat.local PRIVMSG "+chName+" :line 1")
+	assert.Contains(t, out, "@time=2026-12-18T00:00:00.000Z :alice!u_alice@chat.local PRIVMSG "+chName+" :line 2")
+	assert.Contains(t, out, "@time=2026-12-18T00:00:00.000Z :alice!u_alice@chat.local PRIVMSG "+chName+" :line 3")
+}
+
+func TestParseCommandStringAndSanitizeIRCTrailing(t *testing.T) {
+	args, err := parseCommandString(`login host team "quoted \"val\"" 'single\keep'`)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	assert.Equal(t, []string{"login", "host", "team", `quoted "val"`, `single\keep`}, args)
+
+	_, err = parseCommandString(`login "unterminated`)
+	if err == nil {
+		t.Fatal("expected error for unterminated quote")
+	}
+
+	_, err = parseCommandString(`login trailing\`)
+	if err == nil {
+		t.Fatal("expected error for trailing escape")
+	}
+
+	assert.Equal(t, "plain message", sanitizeIRCTrailing("plain message"))
+	assert.Equal(t, "a b c d", sanitizeIRCTrailing("a\rb\nc\x00d"))
+}
+
+type listTestBridge struct {
+	*replayTestBridge
+
+	listed map[string]string
+}
+
+func (b *listTestBridge) List(_ context.Context) (map[string]string, error) {
+	return b.listed, nil
+}
+
+func TestCmdListSlabPreallocation(t *testing.T) {
+	br := &listTestBridge{
+		replayTestBridge: &replayTestBridge{protocol: serviceMattermost},
+		listed: map[string]string{
+			"#zeta":  "last\nline",
+			"#alpha": "first topic",
+		},
+	}
+
+	u, rc := newRecordingTestUserBridge(t, "", br.replayTestBridge)
+	u.br = br
+
+	err := CmdList(u.Srv, u, &irc.Message{Command: irc.LIST})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	out := rc.take()
+	assert.Contains(t, out, " 321 ")
+	assert.Contains(t, out, " 322 "+u.Nick+" #alpha 0 :first topic")
+	assert.Contains(t, out, " 322 "+u.Nick+" #zeta 0 :last line")
+	assert.Contains(t, out, " 323 ")
+	assert.Less(t, strings.Index(out, "#alpha"), strings.Index(out, "#zeta"))
+}
+
+type nonMemberTestBridge struct {
+	*replayTestBridge
+}
+
+func (b *nonMemberTestBridge) IsChannelMember(_ string) bool {
+	return false
+}
+
+func (b *nonMemberTestBridge) GetChannelID(_ context.Context, _, _ string) string {
+	return "ch-unjoined"
+}
+
+func TestReplayDoesNotCreatePhantomChannel(t *testing.T) {
+	br := &nonMemberTestBridge{
+		replayTestBridge: &replayTestBridge{protocol: serviceMattermost},
+	}
+
+	u, rc := newRecordingTestUserBridge(t, "", br.replayTestBridge)
+	u.br = br
+
+	svc, _ := u.Srv.HasUser(serviceMattermost)
+	if svc == nil {
+		svc = u
+	}
+
+	replayArgs := make([]string, 0, 2)
+	replayArgs = append(replayArgs, "#secret")
+	replay(u, svc, replayArgs, serviceMattermost)
+
+	out := rc.take()
+	assert.Contains(t, out, "not a member of secret")
+
+	_, exists := u.Srv.HasChannel("ch-unjoined")
+	assert.False(t, exists)
+}

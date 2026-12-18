@@ -246,3 +246,76 @@ func BenchmarkChannelID(b *testing.B) {
 		}
 	}
 }
+
+func BenchmarkServerPrefix(b *testing.B) {
+	srv := NewServer(benchHost)
+
+	b.ReportAllocs()
+	b.ResetTimer()
+
+	for b.Loop() {
+		if srv.Prefix() == nil {
+			b.Fatal("expected prefix")
+		}
+	}
+}
+
+func BenchmarkParseCommandStringLong(b *testing.B) {
+	line := `login mattermost.example.com teamname alice "very-long-session-cookie-value-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"`
+
+	b.ReportAllocs()
+	b.ResetTimer()
+
+	for b.Loop() {
+		args, err := parseCommandString(line)
+		if err != nil || len(args) != 5 {
+			b.Fatal("unexpected parse result")
+		}
+	}
+}
+
+func BenchmarkSanitizeIRCTrailingPlain(b *testing.B) {
+	s := "Regular IRC trailing message without CR, LF, or NUL bytes."
+
+	b.ReportAllocs()
+	b.ResetTimer()
+
+	for b.Loop() {
+		if sanitizeIRCTrailing(s) == "" {
+			b.Fatal("empty")
+		}
+	}
+}
+
+func BenchmarkChannelSpoofMultilineServerTime(b *testing.B) {
+	_, ch, realUser := newBenchServerAndChannel(b, 100)
+	realUser.cfg.Current().ServerTime = true
+
+	realUser.capsMu.Lock()
+	if realUser.Caps == nil {
+		realUser.Caps = make(map[string]bool)
+	}
+
+	realUser.Caps["server-time"] = true
+	realUser.capsMu.Unlock()
+
+	prefix := &irc.Prefix{Name: benchSender, User: benchSender, Host: benchHost}
+	timeTag := "@time=2026-12-03T00:00:00.000Z"
+	lines := []string{
+		"| package main",
+		"| import \"fmt\"",
+		"| func main() {",
+		"|     for i := range 10 {",
+		"|         fmt.Println(i)",
+		"|     }",
+		"| }",
+		"| // done",
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+
+	for b.Loop() {
+		_ = spoofChannelLinesWithPrefixTime(ch, prefix, lines, irc.PRIVMSG, timeTag)
+	}
+}

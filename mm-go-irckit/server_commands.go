@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -313,6 +314,55 @@ func CmdJoin(s Server, u *User, msg *irc.Message) error {
 	return nil
 }
 
+func buildListMessages(prefix *irc.Prefix, myNick string, info map[string]string) ([]*irc.Message, int) {
+	channelNames := make([]string, 0, len(info))
+	for name := range info {
+		channelNames = append(channelNames, name)
+	}
+
+	sort.Strings(channelNames)
+
+	numCh := len(channelNames)
+	r := make([]*irc.Message, numCh+2)
+	messages := make([]irc.Message, numCh+2)
+	paramsBacking := make([]string, numCh*3)
+
+	messages[0] = irc.Message{
+		Prefix:   prefix,
+		Command:  irc.RPL_LISTSTART,
+		Params:   []string{myNick},
+		Trailing: "Channel Users Topic",
+	}
+	r[0] = &messages[0]
+
+	for i, channelName := range channelNames {
+		pIdx := i * 3
+		params := paramsBacking[pIdx : pIdx+3 : pIdx+3]
+		params[0] = myNick
+		params[1] = channelName
+		params[2] = "0"
+
+		messages[i+1] = irc.Message{
+			Prefix:        prefix,
+			Command:       irc.RPL_LIST,
+			Params:        params,
+			Trailing:      sanitizeIRCTrailing(info[channelName]),
+			EmptyTrailing: true,
+		}
+		r[i+1] = &messages[i+1]
+	}
+
+	messages[numCh+1] = irc.Message{
+		Prefix:   prefix,
+		Params:   []string{myNick},
+		Command:  irc.RPL_LISTEND, //nolint:misspell
+		Trailing: "End of /LIST",
+	}
+	r[numCh+1] = &messages[numCh+1]
+
+	return r, numCh
+}
+
 // CmdList is a handler for the /LIST command.
 func CmdList(s Server, u *User, msg *irc.Message) error {
 	ellipsis := quoteASCIIEllipsis
@@ -324,50 +374,19 @@ func CmdList(s Server, u *User, msg *irc.Message) error {
 
 	start := time.Now()
 
-	r := []*irc.Message{}
-	r = append(r, &irc.Message{
-		Prefix:   s.Prefix(),
-		Command:  irc.RPL_LISTSTART,
-		Params:   []string{u.Nick},
-		Trailing: "Channel Users Topic",
-	})
-
 	info, err := u.br.List(u.ctx)
 	if err != nil {
 		return err
 	}
 
-	channelNames := make([]string, 0, len(info))
-	for name := range info {
-		channelNames = append(channelNames, name)
-	}
-
-	sort.Strings(channelNames)
-
-	for _, channelName := range channelNames {
-		topic := info[channelName]
-		r = append(r, &irc.Message{
-			Prefix:        s.Prefix(),
-			Command:       irc.RPL_LIST,
-			Params:        []string{u.Nick, channelName, "0"},
-			Trailing:      sanitizeIRCTrailing(topic),
-			EmptyTrailing: true,
-		})
-	}
-
-	r = append(r, &irc.Message{
-		Prefix:   s.Prefix(),
-		Params:   []string{u.Nick},
-		Command:  irc.RPL_LISTEND, //nolint:misspell
-		Trailing: "End of /LIST",
-	})
+	r, numCh := buildListMessages(s.Prefix(), u.Nick, info)
 
 	err = u.Encode(r...)
 	if err != nil {
 		return err
 	}
 
-	u.sendServerNotice(fmt.Sprintf("listed %d channels (took %s)", len(channelNames), time.Since(start).Round(time.Millisecond)))
+	u.sendServerNotice(fmt.Sprintf("listed %d channels (took %s)", numCh, time.Since(start).Round(time.Millisecond)))
 
 	return nil
 }
@@ -2275,8 +2294,8 @@ func CmdWho(s Server, u *User, msg *irc.Message) error {
 
 	users := ch.Users()
 
-	sort.Slice(users, func(i, j int) bool {
-		return users[i].Nick < users[j].Nick
+	slices.SortFunc(users, func(a, b *User) int {
+		return cmp.Compare(a.Nick, b.Nick)
 	})
 
 	numUsers := len(users)
@@ -2335,7 +2354,7 @@ const (
 )
 
 func sanitizeIRCTrailing(s string) string {
-	if !strings.ContainsAny(s, "\r\n\x00") {
+	if strings.IndexByte(s, '\n') < 0 && strings.IndexByte(s, '\r') < 0 && strings.IndexByte(s, '\x00') < 0 {
 		return s
 	}
 
@@ -2353,8 +2372,7 @@ func sanitizeIRCTrailing(s string) string {
 //nolint:funlen,gocognit,gocyclo
 func CmdWhois(s Server, u *User, msg *irc.Message) error {
 	who := msg.Params[0]
-	if _, ok := s.HasUser(msg.Params[0]); ok { //nolint:nestif
-		other, _ := s.HasUser(who)
+	if other, ok := s.HasUser(who); ok { //nolint:nestif
 		br := u.currentBridge()
 		isLocalService := other.Conn == nil && other.Host == serviceName
 
@@ -2367,10 +2385,11 @@ func CmdWhois(s Server, u *User, msg *irc.Message) error {
 			Trailing: sanitizeIRCTrailing(other.Real),
 		})
 
-		seen := make(map[string]struct{})
-		uChannels := make([]string, 0, len(u.channels))
+		joinedChs := u.Channels()
+		seen := make(map[string]struct{}, len(joinedChs))
+		uChannels := make([]string, 0, len(joinedChs))
 
-		for _, ch := range u.Channels() {
+		for _, ch := range joinedChs {
 			if ch.HasUser(other) {
 				chStr := ch.String()
 				cleanName := strings.TrimPrefix(chStr, "#")

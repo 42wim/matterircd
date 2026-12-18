@@ -147,6 +147,7 @@ func (c ServerConfig) Server() Server {
 
 	srv := &server{
 		config:      c,
+		prefix:      irc.Prefix{Name: c.Name},
 		users:       map[string]*User{},
 		usersByNick: map[string][]*User{},
 		channels:    map[string]Channel{},
@@ -166,6 +167,7 @@ type server struct {
 	sync.RWMutex
 
 	config   ServerConfig
+	prefix   irc.Prefix
 	created  time.Time
 	commands Commands
 
@@ -234,7 +236,7 @@ func (s *server) Close() error {
 
 // Prefix returns the server's command prefix string.
 func (s *server) Prefix() *irc.Prefix {
-	return &irc.Prefix{Name: s.config.Name}
+	return &s.prefix
 }
 
 // HasUser returns whether a given user is in the server.
