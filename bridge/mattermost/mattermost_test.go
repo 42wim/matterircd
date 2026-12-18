@@ -1003,6 +1003,42 @@ func TestCreateUserBotRolesAndUserDetails(t *testing.T) {
 	assert.Equal(t, bridge.UserDetails{}, m.UserDetails(context.Background(), "not-a-valid-id"))
 }
 
+func TestMattermostOnDemandCustomStatusUsesSelfTimezone(t *testing.T) {
+	m := newTestMattermost(t)
+	m.mc = matterclient.New("", "", "", "", "")
+	m.mc.User = &model.User{
+		Id:       "me-id",
+		Username: "me",
+		Timezone: model.StringMap{
+			"useAutomaticTimezone": "true",
+			"automaticTimezone":    "Australia/Sydney",
+		},
+	}
+
+	// Pick a December timestamp at least a year in the future so GetUserRawCustomStatus's
+	// UTC expiry check always treats it as active while DST offsets stay deterministic.
+	now := time.Date(time.Now().UTC().Year()+1, 12, 18, 2, 0, 0, 0, time.UTC) // 13:00 AEDT
+	expFuture := now.Add(4 * time.Hour)                                       // 17:00 AEDT, 01:00 EST
+
+	m.mc.UpdateUser(&model.User{
+		Id:       "u-remote",
+		Username: "alice",
+		Timezone: model.StringMap{
+			"useAutomaticTimezone": "true",
+			"automaticTimezone":    "America/New_York",
+		},
+		Props: model.StringMap{
+			"customStatus": `{"emoji":"palm_tree","text":"Lunch","duration":"today","expires_at":"` + expFuture.Format(time.RFC3339) + `"}`,
+		},
+	})
+
+	assert.Equal(
+		t,
+		":palm_tree: Lunch (Until Today at 17:00, local time: 01:00)",
+		m.formatCustomStatus("u-remote", m.mc.GetUserTimezone("u-remote"), now),
+	)
+}
+
 func TestHandleTypingEventSkipsWhenDisabled(t *testing.T) {
 	m := newTestMattermost(t)
 	m.eventChan = make(chan *bridge.Event, 4)
