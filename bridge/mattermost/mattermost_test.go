@@ -320,9 +320,9 @@ func TestDispatchWsMessagesOrdersSameChannelPostsWithoutStarvingOtherChannels(t 
 
 	// Run item2, itemBad, and itemOther sequentially on the same goroutine before item1 finishes:
 	// item2 must park without blocking the worker, and itemOther must emit immediately.
-	m.handleWsActionPost(ctx, item2.msg.Raw, item2.turn, logger)
-	m.handleWsActionPost(ctx, itemBad.msg.Raw, itemBad.turn, logger)
-	m.handleWsActionPost(ctx, itemOther.msg.Raw, itemOther.turn, logger)
+	m.handleWsActionPost(ctx, item2.msg.Raw, item2.msg.Post, item2.turn, logger)
+	m.handleWsActionPost(ctx, itemBad.msg.Raw, itemBad.msg.Post, itemBad.turn, logger)
+	m.handleWsActionPost(ctx, itemOther.msg.Raw, itemOther.msg.Post, itemOther.turn, logger)
 
 	select {
 	case ev := <-m.eventChan:
@@ -337,7 +337,7 @@ func TestDispatchWsMessagesOrdersSameChannelPostsWithoutStarvingOtherChannels(t 
 	case <-time.After(25 * time.Millisecond):
 	}
 
-	m.handleWsActionPost(ctx, item1.msg.Raw, item1.turn, logger)
+	m.handleWsActionPost(ctx, item1.msg.Raw, item1.msg.Post, item1.turn, logger)
 
 	cancel()
 	close(quitChan)

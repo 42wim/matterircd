@@ -1,6 +1,7 @@
 package mattermost
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -9,7 +10,6 @@ import (
 	"net/http"
 	"regexp"
 	"slices"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -734,28 +734,28 @@ func (m *Mattermost) SendTyping(ctx context.Context, channelName string) {
 		return
 	}
 
+	isChannel := strings.HasPrefix(channelName, "#")
+	lookupName := strings.TrimPrefix(channelName, "#")
+
 	teamID := ""
 
-	sp := strings.Split(channelName, "/")
-	if len(sp) > 1 {
-		team, _ := m.mc.GetTeamByName(ctx, sp[0])
+	if teamName, chName, ok := strings.Cut(lookupName, "/"); ok {
+		team := m.mc.GetCachedTeamByName(teamName)
 		if team == nil {
 			return
 		}
 
 		teamID = team.Id
-		channelName = sp[1]
+		lookupName = chName
 	}
 
-	isChannel := strings.HasPrefix(channelName, "#")
-
-	if teamID == "" {
+	if teamID == "" && m.mc.Team != nil {
 		teamID = m.mc.Team.ID
 	}
 
-	channelID := m.mc.GetCachedChannelID(strings.TrimPrefix(channelName, "#"), teamID)
+	channelID := m.mc.GetCachedChannelID(lookupName, teamID)
 	if channelID == "" && !isChannel {
-		channelID = m.mc.GetCachedDirectChannelID(channelName)
+		channelID = m.mc.GetCachedDirectChannelID(lookupName)
 	}
 
 	if channelID == "" {
@@ -882,7 +882,16 @@ func (m *Mattermost) dispatchWsMessages(ctx context.Context, quitChan <-chan str
 			var turn *channelTurn
 
 			if isOrderedPostEvent(message.Raw.EventType()) {
-				if channelID := postEventChannelID(message.Raw); channelID != "" {
+				channelID := ""
+				if message.Post != nil {
+					channelID = message.Post.ChannelId
+				}
+
+				if channelID == "" {
+					channelID = postEventChannelID(message.Raw)
+				}
+
+				if channelID != "" {
 					turn = m.channelOrder.acquire(channelID, m.done, m.sendEventContext)
 				}
 			}
@@ -916,7 +925,18 @@ func (m *Mattermost) handleWsMessage(ctx context.Context, quitChan chan struct{}
 			message := item.msg
 			eventType := message.Raw.EventType()
 
-			if logger.Logger.IsLevelEnabled(logrus.DebugLevel) { //nolint:nestif
+			logLevel := logrus.DebugLevel
+
+			switch eventType {
+			case model.WebsocketEventTyping,
+				model.WebsocketEventUserUpdated,
+				model.WebsocketEventMultipleChannelsViewed,
+				model.WebsocketEventPreferencesChanged,
+				model.WebsocketEventSidebarCategoryUpdated:
+				logLevel = logrus.TraceLevel
+			}
+
+			if logger.Logger.IsLevelEnabled(logLevel) { //nolint:nestif
 				userInfo := ""
 				data := message.Raw.GetData()
 
@@ -935,14 +955,9 @@ func (m *Mattermost) handleWsMessage(ctx context.Context, quitChan chan struct{}
 					userInfo = " [UserID: " + userID + "]"
 				}
 
-				switch eventType {
-				case model.WebsocketEventTyping, model.WebsocketEventUserUpdated:
+				if logLevel == logrus.TraceLevel {
 					logger.Tracef("WsRecvr%s: %#v", userInfo, message.Raw)
-				case model.WebsocketEventMultipleChannelsViewed:
-					logger.Tracef("WsRecvr%s: %#v", userInfo, message.Raw)
-				case model.WebsocketEventPreferencesChanged, model.WebsocketEventSidebarCategoryUpdated:
-					logger.Tracef("WsRecvr%s: %#v", userInfo, message.Raw)
-				default:
+				} else {
 					logger.Debugf("WsRcvr%s: %#v", userInfo, message.Raw)
 				}
 
@@ -954,14 +969,11 @@ func (m *Mattermost) handleWsMessage(ctx context.Context, quitChan chan struct{}
 			switch eventType {
 			case model.WebsocketEventConfigChanged:
 				m.handleConfigChangedEvent(message.Raw, logger)
-			case model.WebsocketEventPosted:
-				m.handleWsActionPost(ctx, message.Raw, item.turn, logger)
-			case model.WebsocketEventPostEdited:
-				m.handleWsActionPost(ctx, message.Raw, item.turn, logger)
-			case model.WebsocketEventPostDeleted:
-				m.handleWsActionPost(ctx, message.Raw, item.turn, logger)
-			case model.WebsocketEventEphemeralMessage:
-				m.handleWsActionPost(ctx, message.Raw, item.turn, logger)
+			case model.WebsocketEventPosted,
+				model.WebsocketEventPostEdited,
+				model.WebsocketEventPostDeleted,
+				model.WebsocketEventEphemeralMessage:
+				m.handleWsActionPost(ctx, message.Raw, message.Post, item.turn, logger)
 			case model.WebsocketEventUserRemoved:
 				m.handleWsActionUserRemoved(ctx, message.Raw, logger)
 			case model.WebsocketEventUserAdded:
@@ -1001,9 +1013,8 @@ func (m *Mattermost) IsChannelMember(channelID string) bool {
 func (m *Mattermost) Join(ctx context.Context, channelName string) (string, string, error) {
 	teamID := ""
 
-	sp := strings.Split(channelName, "/")
-	if len(sp) > 1 {
-		team, err := m.mc.GetTeamByName(ctx, sp[0])
+	if teamName, chName, ok := strings.Cut(channelName, "/"); ok {
+		team, err := m.mc.GetTeamByName(ctx, teamName)
 		if team == nil {
 			if err != nil {
 				return "", "", fmt.Errorf("team not found: %v", err)
@@ -1013,7 +1024,7 @@ func (m *Mattermost) Join(ctx context.Context, channelName string) (string, stri
 		}
 
 		teamID = team.Id
-		channelName = sp[1]
+		channelName = chName
 	}
 
 	if teamID == "" {
@@ -1415,25 +1426,21 @@ func (m *Mattermost) Nick(ctx context.Context, name string) error {
 	return m.mc.UpdateUserNick(ctx, name)
 }
 
-//nolint:gocyclo
 func (m *Mattermost) GetChannelName(ctx context.Context, channelID string) string {
-	var name string
-
 	if channelID == "" || strings.HasPrefix(channelID, "&") || strings.HasPrefix(channelID, "#") || channelID == m.mc.User.Nickname || channelID == m.mc.User.Username {
 		return channelID
 	}
 
 	rc := m.cfg.Current()
 
-	channelName := m.mc.GetChannelName(ctx, channelID)
+	channelName, teamID, found := m.mc.GetChannelNameAndTeam(ctx, channelID)
+	if !found {
+		logger.Warnf("Could not resolve missing channel name for %s", channelID)
+		return channelID
+	}
 
 	if channelName == "" {
-		channel := m.mc.GetChannel(ctx, channelID)
-		if channel == nil {
-			logger.Warnf("Could not resolve missing channel name for %s", channelID)
-		} else {
-			channelName = m.mc.GetChannelName(ctx, channelID)
-		}
+		return channelID
 	}
 
 	// return DM channels immediately
@@ -1441,26 +1448,21 @@ func (m *Mattermost) GetChannelName(ctx context.Context, channelID string) strin
 		return channelName
 	}
 
-	teamID := m.mc.GetTeamFromChannel(ctx, channelID)
-	teamName := m.mc.GetTeamName(ctx, teamID)
-
-	if channelName != "" {
-		if (teamName != "" && teamID != m.mc.Team.ID) || rc.Mattermost.PrefixMainTeam {
-			name = "#" + teamName + "/" + channelName
-		}
-
-		if teamID == m.mc.Team.ID && !rc.Mattermost.PrefixMainTeam {
-			name = "#" + channelName
-		}
-
-		if teamID == "G" {
-			name = "#" + channelName
-		}
-	} else {
-		name = channelID
+	mainTeamID := ""
+	if m.mc.Team != nil {
+		mainTeamID = m.mc.Team.ID
 	}
 
-	return name
+	if teamID == "G" || (teamID == mainTeamID && !rc.Mattermost.PrefixMainTeam) {
+		return "#" + channelName
+	}
+
+	teamName := m.mc.GetTeamName(ctx, teamID)
+	if teamName != "" || rc.Mattermost.PrefixMainTeam {
+		return "#" + teamName + "/" + channelName
+	}
+
+	return ""
 }
 
 func (m *Mattermost) GetChannelUsers(ctx context.Context, channelID string) ([]*bridge.UserInfo, error) {
@@ -2073,24 +2075,44 @@ func (m *Mattermost) commitEvents(ctx context.Context, turn *channelTurn, events
 	}
 }
 
+func decodeWsPost(rmsg *model.WebSocketEvent, predecoded *model.Post, logger *logrus.Entry) (*model.Post, bool) {
+	if predecoded != nil {
+		return predecoded, true
+	}
+
+	wsData := rmsg.GetData()
+	switch post := wsData["post"].(type) {
+	case *model.Post:
+		if post == nil {
+			return nil, false
+		}
+
+		return post, true
+	case string:
+		var data model.Post
+
+		err := json.Unmarshal([]byte(post), &data)
+		if err != nil {
+			logger.Errorf("failed to unmarshal postData: %v", err)
+			return nil, false
+		}
+
+		return &data, true
+	default:
+		return nil, false
+	}
+}
+
 //nolint:funlen,gocognit,gocyclo,cyclop
-func (m *Mattermost) handleWsActionPost(ctx context.Context, rmsg *model.WebSocketEvent, turn *channelTurn, logger *logrus.Entry) {
+func (m *Mattermost) handleWsActionPost(ctx context.Context, rmsg *model.WebSocketEvent, predecoded *model.Post, turn *channelTurn, logger *logrus.Entry) {
 	defer turn.cancel()
 
 	logger.Trace("in handleWsActionPost")
 
 	wsData := rmsg.GetData()
 
-	postData, ok := wsData["post"].(string)
+	data, ok := decodeWsPost(rmsg, predecoded, logger)
 	if !ok {
-		return
-	}
-
-	var data model.Post
-
-	err := json.Unmarshal([]byte(postData), &data)
-	if err != nil {
-		logger.Errorf("failed to unmarshal postData: %v", err)
 		return
 	}
 
@@ -2098,7 +2120,7 @@ func (m *Mattermost) handleWsActionPost(ctx context.Context, rmsg *model.WebSock
 
 	logger.Tracef("receiving userid %s", data.UserId)
 
-	if m.wsActionPostSkip(ctx, &data, rmsg, logger) {
+	if m.wsActionPostSkip(ctx, data, rmsg, logger) {
 		return
 	}
 
@@ -2187,7 +2209,7 @@ func (m *Mattermost) handleWsActionPost(ctx context.Context, rmsg *model.WebSock
 			}
 		}
 
-		if ev := m.buildJoinLeaveEvent(ctx, &data, extraProps, logger); ev != nil {
+		if ev := m.buildJoinLeaveEvent(ctx, data, extraProps, logger); ev != nil {
 			m.commitEvents(ctx, turn, ev)
 		}
 
@@ -2275,7 +2297,7 @@ func (m *Mattermost) handleWsActionPost(ctx context.Context, rmsg *model.WebSock
 		m.msgParentCache.Remove(data.Id)
 	}
 
-	formattedMsg := m.formatMessage(ctx, &data, string(eventType), logger)
+	formattedMsg := m.formatMessage(ctx, data, string(eventType), logger)
 
 	var msgEvent *bridge.Event
 
@@ -2334,13 +2356,13 @@ func (m *Mattermost) handleWsActionPost(ctx context.Context, rmsg *model.WebSock
 
 	var fileEvent *bridge.Event
 	if len(data.FileIds) > 0 {
-		fileEvent = m.buildFileEvent(ctx, channelType, ghost, &data, rmsg, logger)
+		fileEvent = m.buildFileEvent(ctx, channelType, ghost, data, rmsg, logger)
 	}
 
 	m.commitEvents(ctx, turn, msgEvent, fileEvent)
 
 	logger.Debugf("user %s sent %#v", ghost.Nick, formattedMsg)
-	logger.Tracef("%#v", data) //nolint:govet
+	logger.Tracef("%#v", data)
 }
 
 func (m *Mattermost) buildFileEvent(ctx context.Context, channelType string, ghost *bridge.UserInfo, data *model.Post, rmsg *model.WebSocketEvent, logger *logrus.Entry) *bridge.Event {
@@ -4156,6 +4178,69 @@ func (m *Mattermost) parsePreviewPost(b *strings.Builder, user string, channel s
 	}
 }
 
+type postChannelMeta struct {
+	name       string
+	isDM       bool
+	dmResolved bool
+	dmUser     *bridge.UserInfo
+}
+
+type postBatchCache struct {
+	lastChannelID   string
+	lastChannelMeta postChannelMeta
+	extraChannels   map[string]*postChannelMeta
+	users           map[string]*bridge.UserInfo
+}
+
+func (c *postBatchCache) channel(ctx context.Context, m *Mattermost, channelID string) *postChannelMeta {
+	if c.lastChannelID != "" && c.lastChannelID == channelID {
+		return &c.lastChannelMeta
+	}
+
+	if c.extraChannels != nil {
+		if meta, ok := c.extraChannels[channelID]; ok {
+			return meta
+		}
+	}
+
+	name := m.GetChannelName(ctx, channelID)
+	meta := postChannelMeta{
+		name: name,
+		isDM: m.mc.IsDMChannelName(name),
+	}
+
+	if c.lastChannelID == "" {
+		c.lastChannelID = channelID
+		c.lastChannelMeta = meta
+
+		return &c.lastChannelMeta
+	}
+
+	if c.extraChannels == nil {
+		c.extraChannels = make(map[string]*postChannelMeta)
+	}
+
+	stored := &meta
+	c.extraChannels[channelID] = stored
+
+	return stored
+}
+
+func (c *postBatchCache) user(ctx context.Context, m *Mattermost, userID string) *bridge.UserInfo {
+	if c.users == nil {
+		return m.GetUser(ctx, userID)
+	}
+
+	if u, ok := c.users[userID]; ok {
+		return u
+	}
+
+	u := m.GetUser(ctx, userID)
+	c.users[userID] = u
+
+	return u
+}
+
 //nolint:gocyclo
 func (m *Mattermost) postListToEvents(ctx context.Context, postlist any, eventType string, since int64) []*bridge.Event {
 	if postlist == nil {
@@ -4171,17 +4256,29 @@ func (m *Mattermost) postListToEvents(ctx context.Context, postlist any, eventTy
 
 	// Enforce strict newest-first sorting before the backwards loop processes it.
 	// This fixes the Mattermost API quirk where thread root posts are placed at index 0.
-	sort.SliceStable(mmPostList.Order, func(i, j int) bool {
-		pI := mmPostList.Posts[mmPostList.Order[i]]
+	slices.SortStableFunc(mmPostList.Order, func(a, b string) int {
+		pA := mmPostList.Posts[a]
+		pB := mmPostList.Posts[b]
 
-		pJ := mmPostList.Posts[mmPostList.Order[j]]
-		if pI == nil || pJ == nil {
-			return pI != nil
+		if pA == nil || pB == nil {
+			switch {
+			case pA != nil:
+				return -1
+			case pB != nil:
+				return 1
+			default:
+				return 0
+			}
 		}
 
 		// Sort descending (newest first) so the backwards loop below prints oldest first
-		return pI.CreateAt > pJ.CreateAt
+		return cmp.Compare(pB.CreateAt, pA.CreateAt)
 	})
+
+	var cache postBatchCache
+	if len(mmPostList.Order) > 1 {
+		cache.users = make(map[string]*bridge.UserInfo, min(len(mmPostList.Order), 16))
+	}
 
 	// traverse the order in reverse
 	for _, v := range slices.Backward(mmPostList.Order) {
@@ -4203,7 +4300,7 @@ func (m *Mattermost) postListToEvents(ctx context.Context, postlist any, eventTy
 			continue
 		}
 
-		if ev := m.postToEvent(ctx, p, eventType); ev != nil {
+		if ev := m.postToEvent(ctx, p, eventType, &cache); ev != nil {
 			events = append(events, ev)
 		}
 	}
@@ -4212,23 +4309,26 @@ func (m *Mattermost) postListToEvents(ctx context.Context, postlist any, eventTy
 }
 
 //nolint:funlen
-func (m *Mattermost) postToEvent(ctx context.Context, p *model.Post, eventType string) *bridge.Event {
-	channelName := m.GetChannelName(ctx, p.ChannelId)
-	isDM := m.mc.IsDMChannelName(channelName)
+func (m *Mattermost) postToEvent(ctx context.Context, p *model.Post, eventType string, cache *postBatchCache) *bridge.Event {
+	chMeta := cache.channel(ctx, m, p.ChannelId)
+	channelName := chMeta.name
+	isDM := chMeta.isDM
 
 	props := p.GetProps()
 	botname, override := props["override_username"].(string)
 
-	user := m.GetUser(ctx, p.UserId)
+	var user *bridge.UserInfo
 	if override && botname != "" && validIRCNickRegExp.MatchString(botname) {
 		user = m.createBotUser(botname)
+	} else {
+		user = cache.user(ctx, m, p.UserId)
 	}
 
 	switch p.Type {
 	case model.PostTypeAddToTeam, model.PostTypeJoinChannel, model.PostTypeAddToChannel:
 		targetUser := user
 		if addedUserID, ok := props["addedUserId"].(string); ok {
-			targetUser = m.GetUser(ctx, addedUserID)
+			targetUser = cache.user(ctx, m, addedUserID)
 		}
 
 		return &bridge.Event{
@@ -4244,7 +4344,7 @@ func (m *Mattermost) postToEvent(ctx context.Context, p *model.Post, eventType s
 	case model.PostTypeRemoveFromTeam, model.PostTypeLeaveChannel, model.PostTypeRemoveFromChannel:
 		targetUser := user
 		if removedUserID, ok := props["removedUserId"].(string); ok {
-			targetUser = m.GetUser(ctx, removedUserID)
+			targetUser = cache.user(ctx, m, removedUserID)
 		}
 
 		return &bridge.Event{
@@ -4288,7 +4388,12 @@ func (m *Mattermost) postToEvent(ctx context.Context, p *model.Post, eventType s
 		}
 
 		if isDM {
-			receiver := m.GetDMUser(ctx, channelName)
+			if !chMeta.dmResolved {
+				chMeta.dmUser = m.GetDMUser(ctx, channelName)
+				chMeta.dmResolved = true
+			}
+
+			receiver := chMeta.dmUser
 			if receiver == nil {
 				logger.Errorf("dm: couldn't resolve the other user of %q", channelName)
 				return nil

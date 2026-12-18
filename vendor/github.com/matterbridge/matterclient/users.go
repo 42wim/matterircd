@@ -316,7 +316,34 @@ func (m *Client) GetStatuses(ctx context.Context) map[string]string {
 	return statuses
 }
 
+// GetCachedTeamByName returns a joined team matching name from the local cache
+// without issuing a REST request.
+func (m *Client) GetCachedTeamByName(name string) *model.Team {
+	if name == "" {
+		return nil
+	}
+
+	m.RLock()
+	defer m.RUnlock()
+
+	if m.Team != nil && m.Team.Team != nil && strings.EqualFold(m.Team.Team.Name, name) {
+		return m.Team.Team
+	}
+
+	for _, t := range m.OtherTeams {
+		if t != nil && t.Team != nil && strings.EqualFold(t.Team.Name, name) {
+			return t.Team
+		}
+	}
+
+	return nil
+}
+
 func (m *Client) GetTeamByName(ctx context.Context, name string) (*model.Team, error) {
+	if team := m.GetCachedTeamByName(name); team != nil {
+		return team, nil
+	}
+
 	retryCount := 0
 	for {
 		m.apiLogger.Warnf("GetTeamByName: TeamName: %s #%d", name, retryCount)
@@ -348,8 +375,16 @@ func (m *Client) GetTeamName(ctx context.Context, teamID string) string {
 	m.RLock()
 	defer m.RUnlock()
 
+	if t, ok := m.OtherTeams[teamID]; ok && t != nil && t.Team != nil {
+		return t.Team.Name
+	}
+
+	if m.Team != nil && m.Team.ID == teamID && m.Team.Team != nil {
+		return m.Team.Team.Name
+	}
+
 	for _, t := range m.OtherTeams {
-		if t.ID == teamID {
+		if t != nil && t.ID == teamID && t.Team != nil {
 			return t.Team.Name
 		}
 	}

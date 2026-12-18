@@ -15,7 +15,6 @@ github.com/alecthomas/chroma/v2/formatters
 github.com/alecthomas/chroma/v2/formatters/html
 github.com/alecthomas/chroma/v2/formatters/svg
 github.com/alecthomas/chroma/v2/lexers
-github.com/alecthomas/chroma/v2/quick
 github.com/alecthomas/chroma/v2/styles
 # github.com/beeper/argo-go v1.1.2
 ## explicit; go 1.23.0
@@ -140,7 +139,7 @@ github.com/matterbridge/logrus-prefixed-formatter
 ## explicit; go 1.26.0
 github.com/matterbridge/matrixclient
 github.com/matterbridge/matrixclient/e2ee
-# github.com/matterbridge/matterclient v0.0.0-20261218053059-8051dd47a2e1
+# github.com/matterbridge/matterclient v0.0.0-20261218083436-7fd0a13ad631
 ## explicit; go 1.26.2
 github.com/matterbridge/matterclient
 # github.com/matterbridge/msteamsclient v0.0.0-20261218061738-1b4a6e943ed9

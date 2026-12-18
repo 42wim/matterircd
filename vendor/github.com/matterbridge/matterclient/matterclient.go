@@ -1824,7 +1824,12 @@ func (m *Client) WsReceiver(ctx context.Context) {
 
 			eventType := event.EventType()
 
-			if m.rootLogger.IsLevelEnabled(logrus.DebugLevel) { //nolint:nestif
+			logLevel := logrus.DebugLevel
+			if eventType == model.WebsocketEventTyping {
+				logLevel = logrus.TraceLevel
+			}
+
+			if m.rootLogger.IsLevelEnabled(logLevel) { //nolint:nestif
 				userInfo := ""
 				data := event.GetData()
 
@@ -1866,7 +1871,7 @@ func (m *Client) WsReceiver(ctx context.Context) {
 
 			// Synchronously update local caches before handing msg downstream so consumers
 			// see fresh user/channel/post/status state immediately; REST fallbacks stay async.
-			m.maintainUsersCache(ctx, event)
+			m.maintainUsersCache(ctx, msg)
 
 			select {
 			case m.MessageChan <- msg:
@@ -2678,8 +2683,35 @@ func (m *Client) antiIdle(ctx context.Context, channelID string, interval int) {
 	}
 }
 
+func decodeWsEventPost(event *model.WebSocketEvent, existing *model.Post) *model.Post {
+	if existing != nil {
+		return existing
+	}
+
+	if postPtr, ok := event.GetData()["post"].(*model.Post); ok {
+		return postPtr
+	}
+
+	if postStr, ok := event.GetData()["post"].(string); ok && postStr != "" {
+		post := &model.Post{}
+
+		err := json.Unmarshal([]byte(postStr), post)
+		if err == nil {
+			return post
+		}
+	}
+
+	return nil
+}
+
 //nolint:gocognit,gocyclo,funlen
-func (m *Client) maintainUsersCache(ctx context.Context, event *model.WebSocketEvent) {
+func (m *Client) maintainUsersCache(ctx context.Context, msg *Message) {
+	if msg == nil || msg.Raw == nil {
+		return
+	}
+
+	event := msg.Raw
+
 	switch event.EventType() {
 	case model.WebsocketEventNewUser, model.WebsocketEventUserUpdated, model.WebsocketEventUserAdded, model.WebsocketEventAddedToTeam:
 		eventType := event.EventType()
@@ -2765,22 +2797,21 @@ func (m *Client) maintainUsersCache(ctx context.Context, event *model.WebSocketE
 		}
 
 	case model.WebsocketEventPosted:
-		channelID := broadcastChannelID(event)
-		if channelID == "" {
+		post := decodeWsEventPost(event, msg.Post)
+		if post == nil || post.Id == "" {
 			break
 		}
 
-		var post *model.Post
-
-		if postPtr, ok := event.GetData()["post"].(*model.Post); ok {
-			post = postPtr
-		} else if postStr, ok := event.GetData()["post"].(string); ok && postStr != "" {
-			// Fallback path: Driver left it as a JSON string
-			post = &model.Post{}
-			_ = json.Unmarshal([]byte(postStr), post)
+		if msg.Post == nil {
+			msg.Post = post
 		}
 
-		if post == nil || post.Id == "" {
+		channelID := broadcastChannelID(event)
+		if channelID == "" {
+			channelID = post.ChannelId
+		}
+
+		if channelID == "" {
 			break
 		}
 
@@ -2828,13 +2859,9 @@ func (m *Client) maintainUsersCache(ctx context.Context, event *model.WebSocketE
 		m.Users.RecordUserActivity(post.UserId)
 
 	case model.WebsocketEventPostEdited:
-		var post *model.Post
-
-		if postPtr, ok := event.GetData()["post"].(*model.Post); ok {
-			post = postPtr
-		} else if postStr, ok := event.GetData()["post"].(string); ok && postStr != "" {
-			post = &model.Post{}
-			_ = json.Unmarshal([]byte(postStr), post)
+		post := decodeWsEventPost(event, msg.Post)
+		if post != nil && post.Id != "" && msg.Post == nil {
+			msg.Post = post
 		}
 
 		if post != nil && post.Id != "" && m.postCache != nil && !strings.HasPrefix(post.Type, model.PostSystemMessagePrefix) {
@@ -2846,17 +2873,14 @@ func (m *Client) maintainUsersCache(ctx context.Context, event *model.WebSocketE
 		}
 
 	case model.WebsocketEventPostDeleted:
-		var (
-			post   *model.Post
-			postID string
-		)
+		var postID string
 
-		if postPtr, ok := event.GetData()["post"].(*model.Post); ok {
-			post = postPtr
-			postID = postPtr.Id
-		} else if postStr, ok := event.GetData()["post"].(string); ok && postStr != "" {
-			post = &model.Post{}
-			_ = json.Unmarshal([]byte(postStr), post)
+		post := decodeWsEventPost(event, msg.Post)
+		if post != nil && post.Id != "" {
+			if msg.Post == nil {
+				msg.Post = post
+			}
+
 			postID = post.Id
 		} else if id, ok := event.GetData()["post_id"].(string); ok {
 			postID = id
