@@ -143,7 +143,7 @@ github.com/matterbridge/matrixclient/e2ee
 # github.com/matterbridge/matterclient v0.0.0-20261218053059-8051dd47a2e1
 ## explicit; go 1.26.2
 github.com/matterbridge/matterclient
-# github.com/matterbridge/msteamsclient v0.0.0-20261207081059-ca2ff1874dd8
+# github.com/matterbridge/msteamsclient v0.0.0-20261218061738-1b4a6e943ed9
 ## explicit; go 1.26.2
 github.com/matterbridge/msteamsclient
 # github.com/matterbridge/rocketchatclient v0.0.0-20261207081102-d1c4c0cae235
@@ -152,7 +152,7 @@ github.com/matterbridge/rocketchatclient
 # github.com/matterbridge/signalclient v0.0.0-20261216091401-366ca0fa636a
 ## explicit; go 1.26.0
 github.com/matterbridge/signalclient
-# github.com/matterbridge/slackclient v0.0.0-20261207081112-4c8d3a3e6f20
+# github.com/matterbridge/slackclient v0.0.0-20261218061733-fa1ccd317809
 ## explicit; go 1.26.2
 github.com/matterbridge/slackclient
 # github.com/matterbridge/whatsappclient v0.0.0-20261207081118-97aea80d453c
