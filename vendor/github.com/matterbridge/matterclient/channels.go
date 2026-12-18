@@ -455,6 +455,7 @@ func (m *Client) getGroupChannelName(channelID string) string {
 // triggering background name healing when the resolved name is still incomplete.
 func (m *Client) GetChannelNameAndTeam(ctx context.Context, channelID string) (string, string, bool) {
 	m.Users.mu.RLock()
+
 	ch, exists := m.Users.channelData[channelID]
 	if exists && ch != nil && ch.Type != model.ChannelTypeDirect {
 		name := m.getNormalisedName(ch)
@@ -475,6 +476,7 @@ func (m *Client) GetChannelNameAndTeam(ctx context.Context, channelID string) (s
 
 		return name, teamID, true
 	}
+
 	m.Users.mu.RUnlock()
 
 	if !exists || ch == nil {
