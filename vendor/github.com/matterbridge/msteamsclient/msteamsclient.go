@@ -219,12 +219,12 @@ func (c *Client) SetLogLevel(level string) {
 
 // Connected reports whether the client currently has an active session.
 func (c *Client) Connected() bool {
-	return c.connected.Load()
+	return c.connected.Load() && !c.sessionExpired.Load()
 }
 
 // WsConnected reports whether the real-time Trouter WebSocket is currently open.
 func (c *Client) WsConnected() bool {
-	return c.wsConnected.Load()
+	return c.wsConnected.Load() && !c.sessionExpired.Load()
 }
 
 // Reconnect closes the active Trouter WebSocket so the supervisor immediately
@@ -297,7 +297,19 @@ func (c *Client) Login(ctx context.Context) error {
 
 	err = c.UpdateChannels(loginCtx)
 	if err != nil {
+		if errors.Is(err, ErrAuthExpired) || c.sessionExpired.Load() {
+			cancel()
+
+			return err
+		}
+
 		c.logger.Warnf("Initial channel sync failed: %v", err)
+	}
+
+	if loginCtx.Err() != nil {
+		cancel()
+
+		return loginCtx.Err()
 	}
 
 	c.connected.Store(true)
@@ -393,6 +405,12 @@ func (c *Client) doJSON(ctx context.Context, method, rawURL string, kind authKin
 
 func (c *Client) shouldRetryHTTP(ctx context.Context, method, rawURL string, kind authKind, scope string, attempt, status int, retryAfter time.Duration, reqErr error) (bool, error) {
 	if reqErr != nil {
+		if errors.Is(reqErr, ErrAuthExpired) {
+			c.handleSessionExpired(reqErr)
+
+			return false, reqErr
+		}
+
 		if ctx.Err() != nil || attempt >= maxHTTPRetries {
 			return false, reqErr
 		}

@@ -451,6 +451,24 @@ func (c *Client) HandleRatelimit(ctx context.Context, name string, resp *http.Re
 	return err
 }
 
+func isAuthRedirect(status int, header http.Header) bool {
+	if status < http.StatusMultipleChoices || status >= http.StatusBadRequest || header == nil {
+		return false
+	}
+
+	return strings.Contains(strings.ToLower(header.Get("Location")), "accounts.google.com")
+}
+
+func isAuthHTTPResponse(resp *http.Response) bool {
+	if resp == nil {
+		return false
+	}
+
+	return resp.StatusCode == http.StatusUnauthorized ||
+		resp.StatusCode == http.StatusForbidden ||
+		isAuthRedirect(resp.StatusCode, resp.Header)
+}
+
 // HandleRetry decides whether a failed API call should be retried, sleeping
 // before returning true (mirroring matterclient.HandleRetry).
 func (c *Client) HandleRetry(ctx context.Context, name string, err error, current, maxLimit int, resp *http.Response) (bool, error) {
@@ -484,7 +502,7 @@ func (c *Client) HandleRetry(ctx context.Context, name string, err error, curren
 
 		return true, nil
 
-	case resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden:
+	case isAuthHTTPResponse(resp):
 		return c.handleUnauthorizedRetry(ctx, name, current, resp.StatusCode)
 
 	case resp.StatusCode >= http.StatusInternalServerError:
@@ -530,7 +548,7 @@ func (c *Client) doProto(ctx context.Context, endpoint string, reqBytes []byte) 
 
 	for attempt := 0; ; attempt++ {
 		respBytes, status, header, err := c.doProtoOnce(ctx, rawURL, reqBytes)
-		if err == nil && status > 0 && status < http.StatusBadRequest {
+		if err == nil && status >= http.StatusOK && status < http.StatusMultipleChoices {
 			return respBytes, nil
 		}
 
