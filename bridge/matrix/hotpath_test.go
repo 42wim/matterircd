@@ -1,7 +1,15 @@
 package matrix
 
 import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"maunium.net/go/mautrix/id"
 
@@ -94,4 +102,392 @@ func BenchmarkResolveOutboundMentionsCodeSnippet(b *testing.B) {
 	for b.Loop() {
 		_ = m.resolveOutboundMentions(line)
 	}
+}
+
+type readyNotifyHandler struct {
+	readyCh chan struct{}
+	once    sync.Once
+}
+
+func (h *readyNotifyHandler) Ready() {
+	h.once.Do(func() {
+		close(h.readyCh)
+	})
+}
+
+func (h *readyNotifyHandler) OnMessage(*matrixclient.Message)   {}
+func (h *readyNotifyHandler) OnReaction(*matrixclient.Reaction) {}
+
+func TestStatusUserCachesProfileTZNotFoundAndDeduplicatesConcurrent(t *testing.T) {
+	var (
+		aliceTZCalls atomic.Int32
+		bobTZCalls   atomic.Int32
+		carolTZCalls atomic.Int32
+	)
+
+	bobGate := make(chan struct{})
+	bobEntered := make(chan struct{}, 4)
+	carolGate := make(chan struct{})
+	carolEntered := make(chan struct{}, 2)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+
+		switch r.URL.Path {
+		case "/_matrix/client/v3/account/whoami":
+			_, _ = w.Write([]byte(`{"user_id":"@alice:example.org","device_id":"DEV1"}`))
+		case "/_matrix/client/v3/presence/@alice:example.org/status":
+			_, _ = w.Write([]byte(`{"presence":"unavailable"}`))
+		case "/_matrix/client/v3/profile/@alice:example.org/m.tz":
+			aliceTZCalls.Add(1)
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"errcode":"M_NOT_FOUND","error":"Profile field not found"}`))
+		case "/_matrix/client/v3/profile/@bob:example.org/m.tz":
+			bobTZCalls.Add(1)
+
+			bobEntered <- struct{}{}
+
+			<-bobGate
+
+			_, _ = w.Write([]byte(`{"m.tz":"UTC"}`))
+		case "/_matrix/client/v3/profile/@carol:example.org/m.tz":
+			call := carolTZCalls.Add(1)
+			if call == 1 {
+				carolEntered <- struct{}{}
+
+				select {
+				case <-r.Context().Done():
+					return
+				case <-carolGate:
+				}
+			}
+
+			_, _ = w.Write([]byte(`{"m.tz":"UTC"}`))
+		case "/_matrix/client/v3/sync":
+			<-r.Context().Done()
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	mc, err := matrixclient.New(ctx, matrixclient.Credentials{
+		Server: srv.URL,
+		Token:  "test-token",
+	}, nil)
+	if err != nil {
+		t.Fatalf("matrixclient.New failed: %v", err)
+	}
+
+	defer mc.Logout()
+
+	userInfoCache, _ := lru.New[id.UserID, cachedUser](16)
+	resolveCache, _ := lru.New[string, id.UserID](16)
+	m := &Matrix{
+		mc:               mc,
+		cfg:              loadTestConfig(t, ""),
+		ctx:              ctx,
+		userInfoCache:    userInfoCache,
+		userResolveCache: resolveCache,
+	}
+
+	me := m.GetMe()
+
+	// Back-to-back StatusUser calls before initial /sync (c.users empty) must
+	// cache the 404 m.tz lookup instead of firing a duplicate HTTP request.
+	status1, err := m.StatusUser(t.Context(), me.User)
+	if err != nil {
+		t.Fatalf("first StatusUser failed: %v", err)
+	}
+
+	status2, err := m.StatusUser(t.Context(), me.User)
+	if err != nil {
+		t.Fatalf("second StatusUser failed: %v", err)
+	}
+
+	assert.Equal(t, matrixclient.StatusAway, status1)
+	assert.Equal(t, matrixclient.StatusAway, status2)
+	assert.Equal(t, int32(1), aliceTZCalls.Load())
+
+	// Concurrent callers for the same uncached user share a single in-flight fetch.
+	assertConcurrentTZDedup(t, mc, "@bob:example.org", bobEntered, bobGate, &bobTZCalls)
+
+	// A caller-canceled request must not poison the cache for subsequent callers.
+	assertCanceledTZDoesNotPoisonCache(t, mc, "@carol:example.org", carolEntered, carolGate, &carolTZCalls)
+}
+
+func assertConcurrentTZDedup(t *testing.T, mc *matrixclient.Client, userID id.UserID, entered <-chan struct{}, gate chan struct{}, calls *atomic.Int32) {
+	t.Helper()
+
+	const workers = 4
+
+	results := make([]string, workers)
+
+	var wg sync.WaitGroup
+
+	for i := range workers {
+		wg.Go(func() {
+			results[i] = mc.GetUserLocalTime(t.Context(), userID)
+		})
+	}
+
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for %s m.tz request", userID)
+	}
+
+	close(gate)
+	wg.Wait()
+
+	assert.Equal(t, int32(1), calls.Load())
+
+	for i, got := range results {
+		assert.NotEmpty(t, got, "worker %d should receive formatted local time", i)
+	}
+}
+
+func assertCanceledTZDoesNotPoisonCache(t *testing.T, mc *matrixclient.Client, userID id.UserID, entered <-chan struct{}, gate chan struct{}, calls *atomic.Int32) {
+	t.Helper()
+
+	cancelCtx, cancelCall := context.WithCancel(t.Context())
+	doneCancel := make(chan string, 1)
+
+	go func() {
+		doneCancel <- mc.GetUserLocalTime(cancelCtx, userID)
+	}()
+
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for %s m.tz request", userID)
+	}
+
+	cancelCall()
+
+	assert.Empty(t, <-doneCancel)
+	close(gate)
+
+	assert.NotEmpty(t, mc.GetUserLocalTime(t.Context(), userID))
+	assert.Equal(t, int32(2), calls.Load())
+}
+
+func TestGetSyncReplayEventsSkipsEmptyInitialBackfill(t *testing.T) {
+	const since int64 = 2000
+
+	var (
+		mu             sync.Mutex
+		messagesCalled = make(map[string]int)
+		syncCount      atomic.Int32
+	)
+
+	syncPayload := map[string]any{
+		"next_batch": "s1",
+		"rooms": map[string]any{
+			"join": map[string]any{
+				"!quiet-msg:example.org": map[string]any{
+					"timeline": map[string]any{
+						"limited":    true,
+						"prev_batch": "pb1",
+						"events": []map[string]any{
+							{
+								"type":             "m.room.message",
+								"event_id":         "$old1",
+								"sender":           "@bob:example.org",
+								"origin_server_ts": 1000,
+								"content":          map[string]any{"msgtype": "m.text", "body": "old"},
+							},
+						},
+					},
+				},
+				"!quiet-unbounded:example.org": map[string]any{
+					"timeline": map[string]any{
+						"limited": false,
+						"events":  []map[string]any{},
+					},
+				},
+				"!quiet-nonmsg-old:example.org": map[string]any{
+					"timeline": map[string]any{
+						"limited":    true,
+						"prev_batch": "pb3",
+						"events": []map[string]any{
+							{
+								"type":             "m.room.member",
+								"event_id":         "$mem1",
+								"sender":           "@bob:example.org",
+								"state_key":        "@bob:example.org",
+								"origin_server_ts": 1500,
+								"content":          map[string]any{"membership": "join"},
+							},
+						},
+					},
+				},
+				"!active-msg:example.org": map[string]any{
+					"timeline": map[string]any{
+						"limited": false,
+						"events": []map[string]any{
+							{
+								"type":             "m.room.message",
+								"event_id":         "$new1",
+								"sender":           "@bob:example.org",
+								"origin_server_ts": 3000,
+								"content":          map[string]any{"msgtype": "m.text", "body": "fresh"},
+							},
+						},
+					},
+				},
+				"!limited-nonmsg-new:example.org": map[string]any{
+					"timeline": map[string]any{
+						"limited":    true,
+						"prev_batch": "pb5",
+						"events": []map[string]any{
+							{
+								"type":             "m.room.member",
+								"event_id":         "$mem2",
+								"sender":           "@bob:example.org",
+								"state_key":        "@bob:example.org",
+								"origin_server_ts": 3000,
+								"content":          map[string]any{"membership": "join"},
+							},
+						},
+					},
+				},
+				"!limited-empty:example.org": map[string]any{
+					"timeline": map[string]any{
+						"limited":    true,
+						"prev_batch": "pb6",
+						"events":     []map[string]any{},
+					},
+				},
+			},
+		},
+	}
+
+	syncJSON, err := json.Marshal(syncPayload)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+
+		switch {
+		case r.URL.Path == "/_matrix/client/v3/account/whoami":
+			_, _ = w.Write([]byte(`{"user_id":"@alice:example.org","device_id":"DEV1"}`))
+		case strings.HasPrefix(r.URL.Path, "/_matrix/client/v3/user/") && strings.HasSuffix(r.URL.Path, "/filter"):
+			_, _ = w.Write([]byte(`{"filter_id":"f1"}`))
+		case r.URL.Path == "/_matrix/client/v3/sync":
+			if syncCount.Add(1) == 1 {
+				_, _ = w.Write(syncJSON)
+
+				return
+			}
+
+			<-r.Context().Done()
+		case strings.HasPrefix(r.URL.Path, "/_matrix/client/v3/rooms/") && strings.HasSuffix(r.URL.Path, "/messages"):
+			roomID := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/_matrix/client/v3/rooms/"), "/messages")
+
+			mu.Lock()
+			messagesCalled[roomID]++
+			mu.Unlock()
+
+			if roomID == "!active-msg:example.org" {
+				_, _ = w.Write([]byte(`{"chunk":[{"type":"m.room.message","event_id":"$new1","sender":"@bob:example.org","origin_server_ts":3000,"content":{"msgtype":"m.text","body":"fresh"}}]}`))
+
+				return
+			}
+
+			_, _ = w.Write([]byte(`{"chunk":[]}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	h := &readyNotifyHandler{readyCh: make(chan struct{})}
+
+	mc, err := matrixclient.New(ctx, matrixclient.Credentials{
+		Server: srv.URL,
+		Token:  "test-token",
+	}, h)
+	if err != nil {
+		t.Fatalf("matrixclient.New failed: %v", err)
+	}
+
+	defer mc.Logout()
+
+	select {
+	case <-h.readyCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for initial sync Ready")
+	}
+
+	userInfoCache, _ := lru.New[id.UserID, cachedUser](16)
+	resolveCache, _ := lru.New[string, id.UserID](16)
+	msgRoomCache, _ := lru.New[id.EventID, id.RoomID](16)
+	msgTextCache, _ := lru.New[id.EventID, string](16)
+	msgParentCache, _ := lru.New[id.EventID, string](16)
+	nickCache, _ := lru.New[string, id.UserID](16)
+	m := &Matrix{
+		mc:               mc,
+		cfg:              loadTestConfig(t, ""),
+		ctx:              ctx,
+		userInfoCache:    userInfoCache,
+		userResolveCache: resolveCache,
+		msgRoomCache:     msgRoomCache,
+		msgTextCache:     msgTextCache,
+		msgParentCache:   msgParentCache,
+		nickCache:        nickCache,
+	}
+
+	// Rooms proven empty since cutoff skip /messages and return a non-nil empty slice.
+	for _, skippedRoom := range []string{
+		"!quiet-msg:example.org",
+		"!quiet-unbounded:example.org",
+		"!quiet-nonmsg-old:example.org",
+	} {
+		evs := m.GetSyncReplayEvents(t.Context(), skippedRoom, since, false)
+		assert.NotNil(t, evs, "skipped room %s must return non-nil slice", skippedRoom)
+		assert.Empty(t, evs)
+	}
+
+	// Room with a newer message must fetch /messages and return the event.
+	activeEvs := m.GetSyncReplayEvents(t.Context(), "!active-msg:example.org", since, false)
+	assert.Len(t, activeEvs, 1)
+
+	// Truncated rooms without proving all older messages are <= since must still fetch.
+	for _, conservativeRoom := range []string{
+		"!limited-nonmsg-new:example.org",
+		"!limited-empty:example.org",
+	} {
+		evs := m.GetSyncReplayEvents(t.Context(), conservativeRoom, since, false)
+		assert.NotNil(t, evs)
+		assert.Empty(t, evs)
+	}
+
+	// Invalid/unknown inputs never falsely skip.
+	assert.False(t, mc.InitialSyncHasNoMessagesSince("!quiet-msg:example.org", 0))
+	assert.False(t, mc.InitialSyncHasNoMessagesSince("!unknown:example.org", since))
+
+	mu.Lock()
+	assert.Equal(t, 0, messagesCalled["!quiet-msg:example.org"])
+	assert.Equal(t, 0, messagesCalled["!quiet-unbounded:example.org"])
+	assert.Equal(t, 0, messagesCalled["!quiet-nonmsg-old:example.org"])
+	assert.Equal(t, 1, messagesCalled["!active-msg:example.org"])
+	assert.Equal(t, 1, messagesCalled["!limited-nonmsg-new:example.org"])
+	assert.Equal(t, 1, messagesCalled["!limited-empty:example.org"])
+	mu.Unlock()
+
+	// Explicit manual GetReplayEvents must still query /messages (not use initial-sync skip).
+	_ = m.GetReplayEvents(t.Context(), "!quiet-msg:example.org", since)
+
+	mu.Lock()
+	assert.Equal(t, 1, messagesCalled["!quiet-msg:example.org"])
+	mu.Unlock()
 }

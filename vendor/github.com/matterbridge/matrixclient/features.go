@@ -519,24 +519,111 @@ func (c *Client) GetUserAvatarURL(ctx context.Context, userID id.UserID) string 
 	return c.PublicLink(uri.CUString())
 }
 
+type tzCacheEntry struct {
+	loc       *time.Location
+	fetchedAt int64 // unix seconds of the last m.tz lookup, even when unset
+}
+
+func formatLocalTime(loc *time.Location) string {
+	if loc == nil {
+		return ""
+	}
+
+	return time.Now().In(loc).Format("15:04")
+}
+
+func (c *Client) cachedTimezoneLocked(userID id.UserID) (*time.Location, bool) {
+	entry, ok := c.tzCache[userID]
+	if !ok || entry.fetchedAt <= 0 || time.Since(time.Unix(entry.fetchedAt, 0)) > timezoneTTL {
+		return nil, false
+	}
+
+	return entry.loc, true
+}
+
+func (c *Client) storeTimezone(userID id.UserID, loc *time.Location) {
+	now := time.Now().Unix()
+
+	c.Lock()
+	defer c.Unlock()
+
+	if c.tzCache == nil {
+		c.tzCache = make(map[id.UserID]tzCacheEntry)
+	}
+
+	key := c.userIDKeyLocked(userID)
+	if _, exists := c.tzCache[key]; !exists && len(c.tzCache) >= maxTZCacheEntries {
+		cutoff := now - int64(timezoneTTL/time.Second)
+
+		for uid, entry := range c.tzCache {
+			if entry.fetchedAt < cutoff {
+				delete(c.tzCache, uid)
+			}
+		}
+
+		if len(c.tzCache) >= maxTZCacheEntries {
+			return
+		}
+	}
+
+	c.tzCache[key] = tzCacheEntry{loc: loc, fetchedAt: now}
+}
+
+func (c *Client) acquireTimezoneFetch(ctx context.Context, userID id.UserID) (*time.Location, bool, chan struct{}) {
+	for {
+		c.Lock()
+
+		if loc, hit := c.cachedTimezoneLocked(userID); hit {
+			c.Unlock()
+
+			return loc, true, nil
+		}
+
+		if waitCh, busy := c.tzInFlight[userID]; busy {
+			c.Unlock()
+
+			select {
+			case <-waitCh:
+				continue
+			case <-ctx.Done():
+				return nil, true, nil
+			}
+		}
+
+		if c.tzInFlight == nil {
+			c.tzInFlight = make(map[id.UserID]chan struct{})
+		}
+
+		doneCh := make(chan struct{})
+		c.tzInFlight[userID] = doneCh
+		c.Unlock()
+
+		return nil, false, doneCh
+	}
+}
+
 // GetUserLocalTime returns the current time of a user formatted as HH:MM in
 // their timezone (profile field m.tz), or "" if unknown.
 func (c *Client) GetUserLocalTime(ctx context.Context, userID id.UserID) string {
 	c.RLock()
+	loc, hit := c.cachedTimezoneLocked(userID)
+	c.RUnlock()
 
-	if u, ok := c.users[userID]; ok && u.tzFetchedAt > 0 && time.Since(time.Unix(u.tzFetchedAt, 0)) <= timezoneTTL {
-		loc := u.tz
-
-		c.RUnlock()
-
-		if loc == nil {
-			return ""
-		}
-
-		return time.Now().In(loc).Format("15:04")
+	if hit {
+		return formatLocalTime(loc)
 	}
 
-	c.RUnlock()
+	loc, done, doneCh := c.acquireTimezoneFetch(ctx, userID)
+	if done {
+		return formatLocalTime(loc)
+	}
+
+	defer func() {
+		c.Lock()
+		delete(c.tzInFlight, userID)
+		c.Unlock()
+		close(doneCh)
+	}()
 
 	fetchCtx, cancel := context.WithTimeout(ctx, inactiveFetchTimeout)
 	defer cancel()
@@ -548,23 +635,17 @@ func (c *Client) GetUserLocalTime(ctx context.Context, userID id.UserID) string 
 
 	err := c.mc.GetProfileField(fetchCtx, userID, "m.tz", &p)
 
-	var loc *time.Location
+	if ctx.Err() != nil {
+		return ""
+	}
+
 	if err == nil && p.TZ != "" {
 		loc = c.loadTimezone(p.TZ)
 	}
 
-	c.Lock()
-	if u, ok := c.users[userID]; ok {
-		u.tz = loc
-		u.tzFetchedAt = time.Now().Unix()
-	}
-	c.Unlock()
+	c.storeTimezone(userID, loc)
 
-	if loc == nil {
-		return ""
-	}
-
-	return time.Now().In(loc).Format("15:04")
+	return formatLocalTime(loc)
 }
 
 func (c *Client) loadTimezone(tz string) *time.Location {
@@ -578,13 +659,19 @@ func (c *Client) loadTimezone(tz string) *time.Location {
 
 	loaded, err := time.LoadLocation(tz)
 	if err != nil {
-		return nil
+		loaded = nil
 	}
 
 	c.Lock()
+
+	if c.timezones == nil {
+		c.timezones = make(map[string]*time.Location)
+	}
+
 	if len(c.timezones) < maxSharedTimezones {
 		c.timezones[tz] = loaded
 	}
+
 	c.Unlock()
 
 	return loaded
