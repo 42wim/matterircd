@@ -589,11 +589,9 @@ func (m *MSTeams) resolveUnnamedDMPeers(ctx context.Context, convs []*msteamscli
 			continue
 		}
 
-		msgs, err := m.mc.GetMessages(ctx, conv.ID, dmPeerResolveMsgLimit)
+		msgs, complete, err := m.mc.GetMessagesWithStatus(ctx, conv.ID, dmPeerResolveMsgLimit)
 		if err == nil {
-			// GetMessages drops non-chat items and swallows page 2+ errors, so
-			// len(msgs) < limit does not prove history reached the beginning.
-			m.storePrefetchedMessages(conv.ID, msgs, false)
+			m.storePrefetchedMessages(conv.ID, msgs, complete)
 		}
 	}
 }

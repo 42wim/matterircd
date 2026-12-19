@@ -148,7 +148,7 @@ func TestSlackIDRoundTripAndPlainHelpers(t *testing.T) {
 	assert.Equal(t, "1700000000.123456", archTS)
 }
 
-func startMockSlackServer(t *testing.T, apiHandler http.HandlerFunc) *httptest.Server {
+func startMockSlackServer(t *testing.T, apiHandler http.HandlerFunc) {
 	t.Helper()
 
 	upgrader := websocket.Upgrader{
@@ -212,8 +212,6 @@ func startMockSlackServer(t *testing.T, apiHandler http.HandlerFunc) *httptest.S
 
 		srv.Close()
 	})
-
-	return srv
 }
 
 type rewriteHostTransport struct {
@@ -357,5 +355,88 @@ func TestSlackCombinedUsersConversationsAndEmptySyncReplaySkip(t *testing.T) {
 
 	mu.Lock()
 	assert.Equal(t, []string{"public_channel,private_channel,mpim,im", "public_channel,private_channel,mpim"}, convTypeCalls)
+	mu.Unlock()
+}
+
+func TestSlackTransientUsersConversationsErrorSkipsFallbackAndCounts(t *testing.T) {
+	var (
+		mu            sync.Mutex
+		failTransient bool
+		convCalls     []string
+		countsCalls   int
+	)
+
+	startMockSlackServer(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+
+		err := r.ParseForm()
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+
+			return
+		}
+
+		switch r.URL.Path {
+		case "/users.conversations":
+			mu.Lock()
+
+			convCalls = append(convCalls, r.FormValue("types"))
+			shouldFail := failTransient
+			mu.Unlock()
+
+			if shouldFail {
+				_, _ = w.Write([]byte(`{"ok":false,"error":"internal_error"}`))
+
+				return
+			}
+
+			_, _ = w.Write([]byte(`{"ok":true,"channels":[{"id":"C_ONE","name":"one","is_channel":true,"is_member":true},{"id":"D_ALICE","is_im":true,"user":"U_ALICE","is_open":true}]}`))
+		case "/client.counts":
+			mu.Lock()
+			countsCalls++
+			mu.Unlock()
+
+			_, _ = w.Write([]byte(`{"ok":true,"channels":[{"id":"C_ONE","latest":"1700000000.000000"}],"ims":[{"id":"D_ALICE","latest":"1700000000.000000"}]}`))
+		default:
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		}
+	})
+
+	sc := slackclient.New(slackclient.Credentials{Token: "mock-token"}) //nolint:gosec // mock token in test
+	sc.LazyPublicChannels = true
+
+	err := sc.Login()
+	if err != nil {
+		t.Fatalf("slackclient Login failed: %v", err)
+	}
+
+	t.Cleanup(func() {
+		_ = sc.Logout()
+	})
+
+	initial, err := sc.GetConversations()
+	if err != nil {
+		t.Fatalf("initial GetConversations failed: %v", err)
+	}
+
+	assert.Len(t, initial, 2)
+
+	mu.Lock()
+	failTransient = true
+	convCalls = nil
+	countsCalls = 0
+	mu.Unlock()
+
+	// Transient non-scope failure must not retry without im and must skip client.counts.
+	snapshot, err := sc.RefreshConversations()
+	if err == nil {
+		t.Fatal("expected RefreshConversations error on transient failure")
+	}
+
+	assert.Len(t, snapshot, 2)
+
+	mu.Lock()
+	assert.Equal(t, []string{"public_channel,private_channel,mpim,im"}, convCalls)
+	assert.Equal(t, 0, countsCalls)
 	mu.Unlock()
 }
