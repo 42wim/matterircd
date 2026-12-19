@@ -159,7 +159,9 @@ func (u *User) shouldSkipAntiIdle() bool {
 }
 
 func (u *User) antiIdleStep(ctx context.Context, br bridge.Bridger, interval time.Duration, force bool) time.Duration {
-	u.statusMu.Lock()
+	if !u.statusMu.LockContext(ctx) {
+		return interval
+	}
 	defer u.statusMu.Unlock()
 
 	if ctx.Err() != nil || u.shouldSkipAntiIdle() {

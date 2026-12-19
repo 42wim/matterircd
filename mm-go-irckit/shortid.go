@@ -898,8 +898,11 @@ func (u *User) resolveShortID(channelID, raw string) (string, error) {
 
 func (u *User) recordSentIDs(channelID, msgID, parentID string, toUser bool) {
 	key := channelID
-	if toUser && u.br != nil {
-		key = cmp.Or(u.br.GetDMChannelID(u.ctx, channelID), u.br.GetChannelID(u.ctx, channelID, ""), channelID)
+
+	if toUser {
+		if br := u.currentBridge(); br != nil {
+			key = cmp.Or(br.GetDMChannelID(u.ctx, channelID), br.GetChannelID(u.ctx, channelID, ""), channelID)
+		}
 	}
 
 	u.recordSeenID(key, parentID, false)

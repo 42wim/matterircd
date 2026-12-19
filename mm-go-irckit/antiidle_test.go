@@ -1126,3 +1126,55 @@ func TestOnlineStatusFromStatus(t *testing.T) {
 	assert.Equal(t, "online: Working", onlineStatusFromStatus("away: Working"))
 	assert.Equal(t, "online: Working", onlineStatusFromStatus("away (Last online 1 hr. ago, local time: 06:10): Working"))
 }
+
+func TestAntiIdleStepExitsOnContextCancelWhileStatusMuHeld(t *testing.T) {
+	br := &replayTestBridge{protocol: serviceMatrix}
+	u, _ := newTestUserBridge(t, "", br)
+
+	u.statusMu.Lock()
+	defer u.statusMu.Unlock()
+
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	done := make(chan time.Duration, 1)
+
+	go func() {
+		done <- u.antiIdleStep(ctx, br, time.Minute, true)
+	}()
+
+	select {
+	case got := <-done:
+		assert.Equal(t, time.Minute, got)
+	case <-time.After(time.Second):
+		t.Fatal("antiIdleStep blocked on statusMu after context cancellation")
+	}
+
+	br.mu.Lock()
+	statusCalls := len(br.statusCalls)
+	br.mu.Unlock()
+	assert.Zero(t, statusCalls)
+}
+
+func TestCmdAwayNilBridgeDoesNotPanic(t *testing.T) {
+	br := &replayTestBridge{protocol: serviceMattermost}
+	u, _ := newTestUserBridge(t, "", br)
+
+	u.eventLoopMutex.Lock()
+	u.br = nil
+	u.eventLoopMutex.Unlock()
+
+	err := CmdAway(u.Srv, u, &irc.Message{Command: irc.AWAY, Trailing: "brb"})
+	if err != nil {
+		t.Fatalf("CmdAway(away) returned error: %v", err)
+	}
+
+	assert.True(t, u.away.Load())
+
+	err = CmdAway(u.Srv, u, &irc.Message{Command: irc.AWAY})
+	if err != nil {
+		t.Fatalf("CmdAway(unaway) returned error: %v", err)
+	}
+
+	assert.False(t, u.away.Load())
+}

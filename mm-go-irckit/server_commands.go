@@ -47,7 +47,8 @@ func DefaultCommands() Commands {
 }
 
 func CmdAway(s Server, u *User, msg *irc.Message) error {
-	if u.br != nil && u.br.BridgeConfig().DisableAway {
+	br := u.currentBridge()
+	if br != nil && br.BridgeConfig().DisableAway {
 		if msg.Trailing == "" {
 			return s.EncodeMessage(u, irc.RPL_UNAWAY, []string{u.Nick}, "You are no longer marked as being away")
 		}
@@ -62,7 +63,10 @@ func CmdAway(s Server, u *User, msg *irc.Message) error {
 		u.setSelfStatus(statusOnline)
 		u.touchActivity()
 
-		_ = u.br.SetStatus(u.ctx, statusOnline)
+		if br != nil {
+			_ = br.SetStatus(u.sessionContext(), statusOnline)
+		}
+
 		u.statusMu.Unlock()
 
 		return s.EncodeMessage(u, irc.RPL_UNAWAY, []string{u.Nick}, "You are no longer marked as being away")
@@ -71,7 +75,10 @@ func CmdAway(s Server, u *User, msg *irc.Message) error {
 	u.away.Store(true)
 	u.setSelfStatus(statusAway)
 
-	_ = u.br.SetStatus(u.ctx, statusAway)
+	if br != nil {
+		_ = br.SetStatus(u.sessionContext(), statusAway)
+	}
+
 	u.statusMu.Unlock()
 
 	return s.EncodeMessage(u, irc.RPL_NOWAWAY, []string{u.Nick}, "You have been marked as being away")
@@ -969,8 +976,9 @@ func CmdPrivMsg(s Server, u *User, msg *irc.Message) error {
 		case toUser.Ghost, toUser.Me:
 			logger.Tracef("sending message %s to user %s", msg.Trailing, toUser.User)
 			// no messages when we're not logged in
-			if u.br == nil {
-				logger.Tracef("u.br was nil, ignored message")
+			br := u.currentBridge()
+			if br == nil {
+				logger.Tracef("bridge was nil, ignored message")
 				return nil
 			}
 
@@ -993,7 +1001,7 @@ func CmdPrivMsg(s Server, u *User, msg *irc.Message) error {
 					defer toUser.awayLookupBusy.Store(false)
 
 					awayNotice(s, u, br, toUser)
-				}(u.br)
+				}(br)
 			}
 
 			if quoteMsgUser(s, u, msg, toUser.User) {
@@ -1010,7 +1018,7 @@ func CmdPrivMsg(s Server, u *User, msg *irc.Message) error {
 				msg.Trailing = origTrailing
 			}
 
-			msgID, err2 := u.br.MsgUser(u.ctx, toUser.User, msg.Trailing)
+			msgID, err2 := br.MsgUser(u.ctx, toUser.User, msg.Trailing)
 			if err2 != nil {
 				sendDeliveryError(s, u, query, "msg \""+shortenMsg(u, msg.Trailing)+"\" could not be sent: "+err2.Error())
 
@@ -1020,7 +1028,7 @@ func CmdPrivMsg(s Server, u *User, msg *irc.Message) error {
 			u.touchActivity()
 			u.setMsgLast(toUser.User, msgID, "")
 			u.recordSentIDs(toUser.User, msgID, "", true)
-			u.saveLastViewedAt(u.br.GetChannelID(u.ctx, toUser.User, ""))
+			u.saveLastViewedAt(br.GetChannelID(u.ctx, toUser.User, ""))
 			u.maybePushDMTopicForUser(toUser.User, toUser.Nick)
 
 		default:
@@ -1192,6 +1200,9 @@ func (u *User) resolvePostIDToken(resolver bridge.PostIDResolver, channelID, tok
 
 func (u *User) resolveModifyPostIDRef(resolver bridge.PostIDResolver, channelID, text string) (string, error) {
 	rest := text[2:]
+	if strings.HasPrefix(rest, "/") || strings.HasPrefix(rest, "!!/") {
+		return text, nil
+	}
 
 	end := len(rest)
 	for i := range len(rest) {
@@ -1209,9 +1220,6 @@ func (u *User) resolveModifyPostIDRef(resolver bridge.PostIDResolver, channelID,
 		}
 
 		tok := rest[:i]
-		if tok == "!!" {
-			return text, nil
-		}
 
 		resolved, err := u.resolveShortID(channelID, tok)
 		if err != nil {
@@ -2094,8 +2102,8 @@ func getTargetChannelID(s Server, u *User, channelName string) string {
 		return ""
 	}
 
-	if u.br != nil {
-		dmChannelID := u.br.GetDMChannelID(u.ctx, toUser.User)
+	if br := u.currentBridge(); br != nil {
+		dmChannelID := br.GetDMChannelID(u.ctx, toUser.User)
 		if dmChannelID != "" {
 			return dmChannelID
 		}
@@ -2167,12 +2175,12 @@ func CmdTagMsg(s Server, u *User, msg *irc.Message) error {
 		}
 
 		target = resolved
-		if target == "" && u.br != nil && u.br.Protocol() == serviceMatrix {
-			// Matrix typing is room-scoped; falling back to the channel would show phantom typing in the main room.
-			return nil
-		}
-
 		if target == "" {
+			if br := u.currentBridge(); br != nil && br.Protocol() == serviceMatrix {
+				// Matrix typing is room-scoped; falling back to the channel would show phantom typing in the main room.
+				return nil
+			}
+
 			// Unresolvable thread root (e.g. evicted from a cache): typing is still valid for the channel.
 			target = channelName
 		}
@@ -2190,8 +2198,8 @@ func CmdTagMsg(s Server, u *User, msg *irc.Message) error {
 		return nil
 	}
 
-	if u.br != nil {
-		u.br.SendTyping(u.ctx, target)
+	if br := u.currentBridge(); br != nil {
+		br.SendTyping(u.ctx, target)
 	}
 
 	return nil
@@ -2202,7 +2210,9 @@ func CmdTagMsg(s Server, u *User, msg *irc.Message) error {
 //nolint:funlen,gocyclo
 func CmdTopic(s Server, u *User, msg *irc.Message) error {
 	channelname := msg.Params[0]
-	if channelname == "" || u.br == nil {
+
+	br := u.currentBridge()
+	if channelname == "" || br == nil {
 		return nil
 	}
 
@@ -2212,10 +2222,10 @@ func CmdTopic(s Server, u *User, msg *irc.Message) error {
 
 	if ch, exists := s.HasChannel(channelname); exists { //nolint:nestif
 		if msg.Trailing != "" || msg.EmptyTrailing {
-			rawOld := u.br.Topic(u.ctx, ch.ID())
+			rawOld := br.Topic(u.ctx, ch.ID())
 			newTopic := u.mergeTopicEdit(rawOld, msg.Trailing)
 
-			err := u.br.SetTopic(u.ctx, ch.ID(), newTopic)
+			err := br.SetTopic(u.ctx, ch.ID(), newTopic)
 			if err != nil {
 				return s.EncodeMessage(u, irc.ERR_CHANOPRIVSNEEDED, []string{nickOrStar(u), channelname}, err.Error())
 			}
@@ -2244,16 +2254,16 @@ func CmdTopic(s Server, u *User, msg *irc.Message) error {
 	}
 
 	if toUser, exists := s.HasUser(channelname); exists { //nolint:nestif
-		dmChannelID := u.br.GetDMChannelID(u.ctx, toUser.User)
+		dmChannelID := br.GetDMChannelID(u.ctx, toUser.User)
 		if dmChannelID == "" {
 			return s.EncodeMessage(u, irc.ERR_NOSUCHNICK, []string{nickOrStar(u), channelname}, "No such nick/channel")
 		}
 
 		if msg.Trailing != "" || msg.EmptyTrailing {
-			rawOld := u.br.Topic(u.ctx, dmChannelID)
+			rawOld := br.Topic(u.ctx, dmChannelID)
 			newTopic := u.mergeTopicEdit(rawOld, msg.Trailing)
 
-			err := u.br.SetTopic(u.ctx, dmChannelID, newTopic)
+			err := br.SetTopic(u.ctx, dmChannelID, newTopic)
 			if err != nil {
 				return s.EncodeMessage(u, irc.ERR_CHANOPRIVSNEEDED, []string{nickOrStar(u), channelname}, err.Error())
 			}
@@ -2263,7 +2273,7 @@ func CmdTopic(s Server, u *User, msg *irc.Message) error {
 			return nil
 		}
 
-		t := u.formatTopic(u.br.Topic(u.ctx, dmChannelID))
+		t := u.formatTopic(br.Topic(u.ctx, dmChannelID))
 		u.recordDMTopic(dmChannelID, t)
 
 		if t == "" {
@@ -2660,9 +2670,9 @@ func parseCTCP(s Server, u *User, target string, text string) bool {
 
 		start := time.Now()
 
-		if u.br != nil {
-			pingCtx, cancel := context.WithTimeout(u.ctx, 3*time.Second)
-			_ = u.br.Ping(pingCtx)
+		if br := u.currentBridge(); br != nil {
+			pingCtx, cancel := context.WithTimeout(u.sessionContext(), 3*time.Second)
+			_ = br.Ping(pingCtx)
 
 			cancel()
 		}

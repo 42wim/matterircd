@@ -837,3 +837,39 @@ func TestResolveShortIDRespectsMinPrefix(t *testing.T) {
 		t.Fatalf("ShortenThreadID=1: 2-char prefix = (%q, %v), want full ID", got, err)
 	}
 }
+
+type colonCapturingResolver struct {
+	calls int
+}
+
+func (r *colonCapturingResolver) ResolvePostID(_, rawID string) string {
+	r.calls++
+
+	if strings.Contains(rawID, ":") {
+		return "$" + rawID
+	}
+
+	return ""
+}
+
+func TestResolveModifyPostIDRefSkipsLastMessageShorthands(t *testing.T) {
+	br := &replayTestBridge{protocol: serviceMatrix}
+	u, _ := newTestUserBridge(t, "ShortenThreadID = 5\n", br)
+
+	resolver := &colonCapturingResolver{}
+
+	for _, msg := range []string{"s//", "s//note:a/b", "s/!!/", "s/!!/note:a/b"} {
+		got, err := u.resolvePostIDRefs(resolver, "ch1", msg)
+		if err != nil {
+			t.Fatalf("resolvePostIDRefs(%q) unexpected error: %v", msg, err)
+		}
+
+		if got != msg {
+			t.Fatalf("resolvePostIDRefs(%q) = %q, want unchanged", msg, got)
+		}
+	}
+
+	if resolver.calls != 0 {
+		t.Fatalf("expected resolver not to be called for s// and s/!!/, got %d calls", resolver.calls)
+	}
+}

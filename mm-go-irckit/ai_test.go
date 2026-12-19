@@ -147,3 +147,17 @@ func TestSummarizePrefersDMOverShortID(t *testing.T) {
 		t.Fatalf("expected exact full post ID to resolve as thread, got threadID=%q err=%v", br.lastThreadID, err)
 	}
 }
+
+func TestGetSummarizeEventsNilBridgeReturnsError(t *testing.T) {
+	br := &replayTestBridge{protocol: serviceMattermost}
+	u, _ := newTestUserBridge(t, "", br)
+
+	u.eventLoopMutex.Lock()
+	u.br = nil
+	u.eventLoopMutex.Unlock()
+
+	_, _, err := u.getSummarizeEvents("#general", summarizeQuery{})
+	if err == nil || !strings.Contains(err.Error(), "not logged in") {
+		t.Fatalf("expected not logged in error, got %v", err)
+	}
+}
