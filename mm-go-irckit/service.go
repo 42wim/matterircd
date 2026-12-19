@@ -977,9 +977,29 @@ type postURLFormatter interface {
 	PostURL(ctx context.Context, postID string, events []*bridge.Event) string
 }
 
+func resolveServicePostID(u *User, service, raw string) (string, string, error) {
+	postlistURL := ""
+
+	if service == serviceMattermost {
+		proto := "https"
+		if u.cfg.Mattermost().Insecure {
+			proto = "http"
+		}
+
+		postlistURL = proto + "://" + u.Credentials.Server + "/" + u.Credentials.Team + "/pl/"
+		if u.Credentials.Server != "" && strings.HasPrefix(strings.ToLower(raw), strings.ToLower(postlistURL)) {
+			raw = raw[len(postlistURL):]
+		}
+	}
+
+	postID, err := resolveBridgePostID(u, "", strings.TrimPrefix(raw, "@@"))
+
+	return postID, postlistURL, err
+}
+
 //nolint:funlen,gocyclo
 func details(u *User, toUser *User, args []string, service string) {
-	if service != serviceMattermost && service != serviceMatrix && service != serviceSlack && service != serviceMsTeams && service != serviceGoogleChat && service != serviceRocketChat && service != serviceSignal && service != serviceWhatsApp {
+	if !isChatService(service) {
 		u.MsgUser(toUser, "not implemented")
 		return
 	}
@@ -991,54 +1011,34 @@ func details(u *User, toUser *User, args []string, service string) {
 		return
 	}
 
-	postID := args[0]
-
-	proto := "https"
-	if u.cfg.Mattermost().Insecure {
-		proto = "http"
+	postID, postlistURL, ambErr := resolveServicePostID(u, service, args[0])
+	if ambErr != nil {
+		u.MsgUser(toUser, ambErr.Error())
+		return
 	}
 
-	postlistURL := proto + "://" + u.Credentials.Server + "/" + u.Credentials.Team + "/pl/"
-
-	switch {
-	case service == serviceMatrix || service == serviceSlack || service == serviceMsTeams || service == serviceGoogleChat || service == serviceRocketChat || service == serviceSignal || service == serviceWhatsApp:
-		var ambErr error
-
-		postID, ambErr = resolveBridgePostID(u, "", strings.TrimPrefix(postID, "@@"))
-		if ambErr != nil {
-			u.MsgUser(toUser, ambErr.Error())
-			return
-		}
-
-		postlistURL = ""
-
-		if postID == "" {
-			u.MsgUser(toUser, "need DETAILS <event ID>")
-
-			switch service {
-			case serviceMatrix:
-				u.MsgUser(toUser, "e.g. DETAILS abc123...")
-			case serviceMsTeams, serviceSignal, serviceWhatsApp:
-				u.MsgUser(toUser, "e.g. DETAILS 0123456789abcdef")
-			case serviceGoogleChat:
-				u.MsgUser(toUser, "e.g. DETAILS AbC123_-xYz")
-			case serviceRocketChat:
-				u.MsgUser(toUser, "e.g. DETAILS f6TRc4aouCzgCxKFb")
-			default:
-				u.MsgUser(toUser, "e.g. DETAILS 0123456789abcdefghijklmnopqrstuv...")
-			}
+	if postID == "" {
+		if service == serviceMattermost {
+			u.MsgUser(toUser, "need DETAILS <post/thread ID>")
+			u.MsgUser(toUser, "e.g. DETAILS zhqrffbxupgepj1yquxaftfk4a")
 
 			return
 		}
-	case len(postID) == 26:
-		// Do nothing
-	case strings.HasPrefix(postID, "@@"):
-		postID = strings.TrimPrefix(postID, "@@")
-	case strings.HasPrefix(strings.ToLower(postID), postlistURL):
-		postID = strings.TrimPrefix(postID, postlistURL)
-	default:
-		u.MsgUser(toUser, "need DETAILS <post/thread ID>")
-		u.MsgUser(toUser, "e.g. DETAILS zhqrffbxupgepj1yquxaftfk4a")
+
+		u.MsgUser(toUser, "need DETAILS <event ID>")
+
+		switch service {
+		case serviceMatrix:
+			u.MsgUser(toUser, "e.g. DETAILS abc123...")
+		case serviceMsTeams, serviceSignal, serviceWhatsApp:
+			u.MsgUser(toUser, "e.g. DETAILS 0123456789abcdef")
+		case serviceGoogleChat:
+			u.MsgUser(toUser, "e.g. DETAILS AbC123_-xYz")
+		case serviceRocketChat:
+			u.MsgUser(toUser, "e.g. DETAILS f6TRc4aouCzgCxKFb")
+		default:
+			u.MsgUser(toUser, "e.g. DETAILS 0123456789abcdefghijklmnopqrstuv...")
+		}
 
 		return
 	}
@@ -1499,7 +1499,7 @@ func parseScrollbackArgs(args []string) (string, int, bool, bool) {
 
 //nolint:funlen,gocyclo,cyclop
 func scrollback(u *User, toUser *User, args []string, service string) {
-	if service != serviceMattermost && service != serviceMatrix && service != serviceSlack && service != serviceMsTeams && service != serviceGoogleChat && service != serviceRocketChat && service != serviceSignal && service != serviceWhatsApp {
+	if !isChatService(service) {
 		u.MsgUser(toUser, "not implemented")
 		return
 	}
@@ -1516,13 +1516,6 @@ func scrollback(u *User, toUser *User, args []string, service string) {
 
 	scrollbackUser, exists := u.Srv.HasUser(search)
 
-	proto := "https"
-	if u.cfg.Mattermost().Insecure {
-		proto = "http"
-	}
-
-	postlistURL := proto + "://" + u.Credentials.Server + "/" + u.Credentials.Team + "/pl/"
-
 	switch {
 	case strings.HasPrefix(search, "#"):
 		channelName := strings.ReplaceAll(search, "#", "")
@@ -1530,35 +1523,28 @@ func scrollback(u *User, toUser *User, args []string, service string) {
 	case exists && (scrollbackUser.Ghost || scrollbackUser == u):
 		dmName := u.br.GetDMChannelName(u.User, scrollbackUser.User)
 		channelID = u.br.GetChannelID(u.ctx, dmName, u.br.GetMe().TeamID)
-	case service == serviceMatrix || service == serviceSlack || service == serviceMsTeams || service == serviceGoogleChat || service == serviceRocketChat || service == serviceSignal || service == serviceWhatsApp:
+	default:
 		var ambErr error
 
-		searchPostID, ambErr = resolveBridgePostID(u, "", strings.TrimPrefix(search, "@@"))
+		searchPostID, _, ambErr = resolveServicePostID(u, service, search)
 		if ambErr != nil {
 			u.MsgUser(toUser, ambErr.Error())
 			return
 		}
 
 		if searchPostID == "" {
-			if service == serviceSlack || service == serviceMsTeams || service == serviceGoogleChat || service == serviceRocketChat || service == serviceSignal || service == serviceWhatsApp {
-				u.MsgUser(toUser, "need SCROLLBACK (#<channel>|<user>|<post/thread ID>) [lines] [server-time]")
-			} else {
+			if service == serviceMatrix {
 				u.MsgUser(toUser, "need SCROLLBACK (#<room>|<user>|<event ID>) [lines] [server-time]")
+			} else {
+				u.MsgUser(toUser, "need SCROLLBACK (#<channel>|<user>|<post/thread ID>) [lines] [server-time]")
+
+				if service == serviceMattermost {
+					u.MsgUser(toUser, "e.g. SCROLLBACK #bugs 10 (show last 10 lines from #bugs)")
+				}
 			}
 
 			return
 		}
-	case len(search) == 26:
-		searchPostID = search
-	case strings.HasPrefix(search, "@@"):
-		searchPostID = strings.TrimPrefix(search, "@@")
-	case strings.HasPrefix(strings.ToLower(search), postlistURL):
-		searchPostID = strings.TrimPrefix(search, postlistURL)
-	default:
-		u.MsgUser(toUser, "need SCROLLBACK (#<channel>|<user>|<post/thread ID>) [lines] [server-time]")
-		u.MsgUser(toUser, "e.g. SCROLLBACK #bugs 10 (show last 10 lines from #bugs)")
-
-		return
 	}
 
 	var events []*bridge.Event
