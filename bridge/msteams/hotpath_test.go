@@ -3,6 +3,7 @@ package msteams
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -480,4 +481,99 @@ func TestMSTeamsBuildReactionReplySuffixSkipsWhenHidden(t *testing.T) {
 	parentUser, suffix := m.buildReactionReplySuffix("msg-1", &msteamsclient.ChatMessage{ContentText: "hello"}, rc)
 	assert.Nil(t, parentUser)
 	assert.Empty(t, suffix)
+}
+
+func TestMSTeamsClientAuthExpiredHandling(t *testing.T) {
+	t.Run("Login returns ErrAuthExpired when UpdateChannels hits 401 without refresh token", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusUnauthorized)
+		}))
+		t.Cleanup(srv.Close)
+
+		mc := msteamsclient.New(msteamsclient.Credentials{
+			AccountType:    msteamsclient.AccountPersonal,
+			ChatServiceURL: srv.URL,
+			TokenState: &msteamsclient.TokenState{ //nolint:gosec // mock token in test
+				AccountType:      msteamsclient.AccountPersonal,
+				SkypeToken:       "mock-token",
+				SkypeTokenExpiry: time.Now().Add(time.Hour),
+				UserMRI:          "8:live:me",
+				DisplayName:      "Me",
+				Endpoints: msteamsclient.RegionEndpoints{
+					ChatService: srv.URL,
+					Substrate:   srv.URL,
+				},
+			},
+		})
+		mc.DisableTrouter = true
+
+		err := mc.Login(t.Context())
+		if !errors.Is(err, msteamsclient.ErrAuthExpired) {
+			t.Fatalf("expected ErrAuthExpired from Login, got %v", err)
+		}
+
+		assert.False(t, mc.Connected())
+		assert.False(t, mc.WsConnected())
+	})
+
+	t.Run("shouldRetryHTTP triggers handleSessionExpired without retrying on ErrAuthExpired reqErr", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if strings.Contains(r.URL.Path, "/conversations") {
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`{"conversations":[]}`))
+
+				return
+			}
+
+			w.WriteHeader(http.StatusOK)
+		}))
+		t.Cleanup(srv.Close)
+
+		mc := msteamsclient.New(msteamsclient.Credentials{
+			AccountType:    msteamsclient.AccountPersonal,
+			ChatServiceURL: srv.URL,
+			TokenState: &msteamsclient.TokenState{ //nolint:gosec // mock token in test
+				AccountType:      msteamsclient.AccountPersonal,
+				SkypeToken:       "mock-token",
+				SkypeTokenExpiry: time.Now().Add(time.Hour),
+				UserMRI:          "8:live:me",
+				DisplayName:      "Me",
+				Endpoints: msteamsclient.RegionEndpoints{
+					ChatService: srv.URL,
+					Substrate:   srv.URL,
+				},
+			},
+		})
+		mc.DisableTrouter = true
+
+		var disconnectErr error
+
+		mc.OnWsDisconnect = func(err error) {
+			disconnectErr = err
+		}
+
+		err := mc.Login(t.Context())
+		if err != nil {
+			t.Fatalf("Login failed: %v", err)
+		}
+
+		assert.True(t, mc.Connected())
+
+		start := time.Now()
+		_, err = mc.SearchMessages(t.Context(), "hello", 5)
+
+		if !errors.Is(err, msteamsclient.ErrAuthExpired) {
+			t.Fatalf("expected ErrAuthExpired from SearchMessages, got %v", err)
+		}
+
+		// Must fail immediately instead of retrying 6 times with 15s total backoff.
+		assert.Less(t, time.Since(start), 2*time.Second)
+
+		if !errors.Is(disconnectErr, msteamsclient.ErrAuthExpired) {
+			t.Fatalf("expected OnWsDisconnect ErrAuthExpired, got %v", disconnectErr)
+		}
+
+		assert.False(t, mc.Connected())
+		assert.False(t, mc.WsConnected())
+	})
 }
