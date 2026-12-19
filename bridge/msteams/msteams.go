@@ -591,7 +591,9 @@ func (m *MSTeams) resolveUnnamedDMPeers(ctx context.Context, convs []*msteamscli
 
 		msgs, err := m.mc.GetMessages(ctx, conv.ID, dmPeerResolveMsgLimit)
 		if err == nil {
-			m.storePrefetchedMessages(conv.ID, msgs, len(msgs) < dmPeerResolveMsgLimit)
+			// GetMessages drops non-chat items and swallows page 2+ errors, so
+			// len(msgs) < limit does not prove history reached the beginning.
+			m.storePrefetchedMessages(conv.ID, msgs, false)
 		}
 	}
 }
@@ -1406,7 +1408,7 @@ func (m *MSTeams) replayPrefetchedMessages(ctx context.Context, channelID string
 		return []*bridge.Event{}, true
 	}
 
-	if !entry.complete && entry.msgs[0].CreateAt > since {
+	if !entry.complete && (entry.msgs[0].CreateAt <= 0 || entry.msgs[0].CreateAt > since) {
 		return nil, false
 	}
 

@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -877,4 +878,40 @@ func BenchmarkGetUserIDsCached500(b *testing.B) {
 			b.Fatalf("unexpected len: %d", len(ids))
 		}
 	}
+}
+
+func TestMyUserIDAndMainTeamIDConcurrent(t *testing.T) {
+	mc := &matterclient.Client{
+		User: &model.User{Id: "u1"},
+		Team: &matterclient.Team{ID: "t1"},
+	}
+	m := &Mattermost{mc: mc}
+
+	assert.Equal(t, "u1", m.myUserID())
+	assert.Equal(t, "t1", m.mainTeamID())
+
+	var wg sync.WaitGroup
+
+	wg.Go(func() {
+		for i := range 200 {
+			mc.Lock()
+			if i%2 == 0 {
+				mc.User = &model.User{Id: "u2"}
+				mc.Team = &matterclient.Team{ID: "t2"}
+			} else {
+				mc.User = nil
+				mc.Team = nil
+			}
+			mc.Unlock()
+		}
+	})
+
+	wg.Go(func() {
+		for range 200 {
+			_ = m.myUserID()
+			_ = m.mainTeamID()
+		}
+	})
+
+	wg.Wait()
 }

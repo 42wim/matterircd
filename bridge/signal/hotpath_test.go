@@ -45,7 +45,15 @@ func TestEncodeDecodeSignalIDRoundTrip(t *testing.T) {
 }
 
 func TestSignalCachedGroupAdminsAndChannelMember(t *testing.T) {
-	s := &Signal{}
+	s := &Signal{
+		chanByID: make(map[string]string),
+	}
+
+	// Pre-init empty chanByID with nil groupAdmins must report a cache miss.
+	member, cached := s.cachedChannelMember("grp1")
+	assert.False(t, member)
+	assert.False(t, cached)
+
 	groups := []*signalclient.Group{
 		{
 			ID:      "grp1",

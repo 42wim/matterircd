@@ -568,11 +568,23 @@ func FormatFullCodeBlock(text, lexer, indent string, opts ProcessMessageOpts, yi
 
 	if opts.Unicode && !opts.DisableMarkdown && (strings.Contains(text, "+-") || strings.Contains(text, "+=")) && isASCIIGridTableLexerWithLookup(normLexer, loadLexer) {
 		if emitASCIIGridTables(text, prefix, func(seg string) {
+			if opts.SyntaxHighlighting == "" {
+				emitLines(seg, prefix, yield)
+
+				return
+			}
+
 			l, ok := loadLexer()
 			highlightAndEmitCodeBlock(seg, l, ok, prefix, opts, yield)
 		}, yield) {
 			return
 		}
+	}
+
+	if opts.SyntaxHighlighting == "" {
+		emitLines(text, prefix, yield)
+
+		return
 	}
 
 	l, ok := loadLexer()

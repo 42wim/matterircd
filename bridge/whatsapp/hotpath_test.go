@@ -11,7 +11,15 @@ import (
 )
 
 func TestWhatsAppCachedGroupAdminsAndChannelMember(t *testing.T) {
-	w := &WhatsApp{}
+	w := &WhatsApp{
+		chanByID: make(map[string]string),
+	}
+
+	// Pre-init empty chanByID with nil groupAdmins must report a cache miss.
+	member, cached := w.cachedChannelMember("g1@g.us")
+	assert.False(t, member)
+	assert.False(t, cached)
+
 	groups := []*whatsappclient.Group{
 		{
 			ID:      "g1@g.us",

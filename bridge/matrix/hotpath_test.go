@@ -491,3 +491,90 @@ func TestGetSyncReplayEventsSkipsEmptyInitialBackfill(t *testing.T) {
 	assert.Equal(t, 1, messagesCalled["!quiet-msg:example.org"])
 	mu.Unlock()
 }
+
+func TestCachedChannelIDByNameDetectsRoomRename(t *testing.T) {
+	const roomID = id.RoomID("!renamed:example.org")
+
+	var (
+		syncCount atomic.Int32
+		h         readyNotifyHandler
+	)
+
+	h.readyCh = make(chan struct{})
+
+	renamedCh := make(chan struct{}, 1)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+
+		switch {
+		case r.URL.Path == "/_matrix/client/v3/account/whoami":
+			_, _ = w.Write([]byte(`{"user_id":"@alice:example.org","device_id":"DEV1"}`))
+		case strings.HasPrefix(r.URL.Path, "/_matrix/client/v3/user/") && strings.HasSuffix(r.URL.Path, "/filter"):
+			_, _ = w.Write([]byte(`{"filter_id":"f1"}`))
+		case r.URL.Path == "/_matrix/client/v3/sync":
+			switch syncCount.Add(1) {
+			case 1:
+				_, _ = w.Write([]byte(`{
+					"next_batch":"s1",
+					"rooms":{"join":{"!renamed:example.org":{"state":{"events":[{"type":"m.room.name","state_key":"","sender":"@alice:example.org","origin_server_ts":1000,"content":{"name":"general"}}]},"timeline":{"events":[]}}}}
+				}`))
+			case 2:
+				_, _ = w.Write([]byte(`{
+					"next_batch":"s2",
+					"rooms":{"join":{"!renamed:example.org":{"state":{"events":[{"type":"m.room.name","state_key":"","sender":"@alice:example.org","origin_server_ts":2000,"content":{"name":"random"}}]},"timeline":{"events":[]}}}}
+				}`))
+
+				select {
+				case renamedCh <- struct{}{}:
+				default:
+				}
+			default:
+				<-r.Context().Done()
+			}
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	mc, err := matrixclient.New(ctx, matrixclient.Credentials{
+		Server: srv.URL,
+		Token:  "test-token",
+	}, &h)
+	if err != nil {
+		t.Fatalf("matrixclient.New failed: %v", err)
+	}
+
+	defer mc.Logout()
+
+	select {
+	case <-h.readyCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for initial sync Ready")
+	}
+
+	m := &Matrix{mc: mc}
+
+	rooms := []matrixclient.RoomInfo{{ID: roomID, Name: "#general"}}
+	_ = m.assignRoomNames(rooms)
+
+	assert.Equal(t, roomID.String(), m.cachedChannelIDByName("general"))
+
+	select {
+	case <-renamedCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for rename sync")
+	}
+
+	assert.Eventually(t, func() bool {
+		room, ok := mc.Room(roomID)
+		return ok && strings.TrimPrefix(room.Name, "#") == "random"
+	}, 2*time.Second, 10*time.Millisecond)
+
+	// Stale cached entry must miss once room.Name diverges from rn.base.
+	assert.Empty(t, m.cachedChannelIDByName("general"))
+}

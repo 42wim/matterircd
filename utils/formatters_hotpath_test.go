@@ -200,3 +200,28 @@ func TestStringWidthAndIrcDisplayWidthFastPaths(t *testing.T) {
 		t.Errorf("ircDisplayWidth(colored) = %d, want 11", got)
 	}
 }
+
+func TestFormatFullCodeBlockDisabledHighlightingSkipsChroma(t *testing.T) {
+	const unknownLexer = "zz_no_such_lexer_highlighting_disabled_test"
+
+	var lines []string
+
+	FormatFullCodeBlock("line1\nline2", unknownLexer, "> ", ProcessMessageOpts{}, func(line string) {
+		lines = append(lines, line)
+	})
+
+	want := []string{"> \x16" + unknownLexer + "\x16", "> line1", "> line2"}
+	if !slices.Equal(lines, want) {
+		t.Fatalf("FormatFullCodeBlock() = %v, want %v", lines, want)
+	}
+
+	chromaFallbackMu.RLock()
+
+	_, cached := chromaFallbackCache[unknownLexer]
+
+	chromaFallbackMu.RUnlock()
+
+	if cached {
+		t.Fatalf("expected disabled syntax highlighting not to query/cache lexer %q", unknownLexer)
+	}
+}

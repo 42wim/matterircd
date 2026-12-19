@@ -858,7 +858,7 @@ func (s *Signal) cachedChannelMember(channelID string) (bool, bool) {
 	s.namesMu.RLock()
 	defer s.namesMu.RUnlock()
 
-	if s.chanByID == nil {
+	if s.groupAdmins == nil {
 		return false, false
 	}
 

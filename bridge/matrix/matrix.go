@@ -2226,7 +2226,7 @@ func (m *Matrix) cachedChannelIDByName(name string) string {
 	}
 
 	room, ok := m.mc.Room(cachedID)
-	if !ok || (room.IsDirect && len(m.mc.DirectUsers(cachedID)) == 1) {
+	if !ok || rn.base != strings.TrimPrefix(room.Name, "#") || (room.IsDirect && len(m.mc.DirectUsers(cachedID)) == 1) {
 		return ""
 	}
 

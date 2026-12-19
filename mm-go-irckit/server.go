@@ -1181,7 +1181,7 @@ func (s *server) sweep(u *User) {
 
 				// EXPLICITLY release the context to prevent the Go runtime
 				// from leaking the struct in the heap!
-				if ghost.cancel != nil {
+				if ghost.userSession != nil && ghost.cancel != nil {
 					ghost.cancel()
 				}
 			}

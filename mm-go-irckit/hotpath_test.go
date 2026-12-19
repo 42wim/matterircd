@@ -1057,3 +1057,33 @@ func TestSharedDefaultCommandsAndCopyOnWrite(t *testing.T) {
 
 	assert.False(t, overrideCalled)
 }
+
+func TestSweepOrphanedGhostUserDoesNotPanic(t *testing.T) {
+	srv, ok := NewServer("test.local").(*server)
+	if !ok {
+		t.Fatal("expected *server")
+	}
+
+	ghost := NewUser(nil)
+	ghost.UserInfo = &bridge.UserInfo{
+		Nick:  "orphan",
+		User:  "orphan-id",
+		Host:  serviceMattermost,
+		Ghost: true,
+	}
+
+	assert.Nil(t, ghost.userSession)
+
+	srv.Lock()
+	srv.users[ghost.User] = ghost
+	srv.indexUserNickLocked(ghost)
+	srv.Unlock()
+
+	srv.sweep(nil)
+
+	srv.RLock()
+	_, exists := srv.users[ghost.User]
+	srv.RUnlock()
+
+	assert.False(t, exists)
+}
