@@ -392,7 +392,7 @@ func (c *Client) currentCSessionID() string {
 }
 
 func (c *Client) handleWebChannelHTTPStatus(ctx context.Context, prefix string, resp *http.Response, includeBody bool) error {
-	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+	if isAuthHTTPResponse(resp) {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 
 		refreshErr := c.handleUnauthorized(ctx)
@@ -403,7 +403,7 @@ func (c *Client) handleWebChannelHTTPStatus(ctx context.Context, prefix string, 
 		return fmt.Errorf("%sHTTP %d (refreshed XSRF, retrying)", prefix, resp.StatusCode)
 	}
 
-	if resp.StatusCode >= http.StatusBadRequest {
+	if resp.StatusCode >= http.StatusMultipleChoices {
 		if includeBody {
 			body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 
