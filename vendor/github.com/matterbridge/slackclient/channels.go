@@ -469,6 +469,7 @@ func (c *Client) refreshConversations(ctx context.Context) ([]slack.Channel, err
 }
 
 func (c *Client) refreshAllConversations(ctx context.Context) ([]slack.Channel, error) {
+	//nolint:goconst
 	channels, err := c.fetchConversationPages(ctx, []string{convTypePublicChannel, "private_channel", "mpim"})
 	if err != nil {
 		c.logger.Error("GetConversations", err)
