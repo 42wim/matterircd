@@ -122,6 +122,7 @@ type User struct {
 	StatusText   string      `json:"statusText,omitempty"`
 	Type         string      `json:"type,omitempty"`
 	Active       bool        `json:"active"`
+	HasActive    bool        `json:"-"`
 	Roles        []string    `json:"roles,omitempty"`
 	UTCOffset    float64     `json:"utcOffset,omitempty"`
 	HasUTCOffset bool        `json:"-"`
@@ -129,13 +130,14 @@ type User struct {
 }
 
 // UnmarshalJSON decodes a Rocket.Chat user while distinguishing an explicit
-// utcOffset of 0 (UTC+0) from an omitted or null utcOffset field.
+// utcOffset of 0 (UTC+0) or active=false from omitted or null fields.
 func (u *User) UnmarshalJSON(data []byte) error {
 	type userAlias User
 
 	var aux struct {
 		userAlias
 
+		Active    *bool    `json:"active"`
 		UTCOffset *float64 `json:"utcOffset"`
 	}
 
@@ -145,6 +147,11 @@ func (u *User) UnmarshalJSON(data []byte) error {
 	}
 
 	*u = User(aux.userAlias)
+	if aux.Active != nil {
+		u.Active = *aux.Active
+		u.HasActive = true
+	}
+
 	if aux.UTCOffset != nil {
 		u.UTCOffset = *aux.UTCOffset
 		u.HasUTCOffset = true

@@ -688,7 +688,19 @@ func (m *Client) GetSelfTimezone() string {
 	m.RUnlock()
 
 	if selfID != "" {
-		if cachedTZ := m.GetUserTimezone(selfID); cachedTZ != "" {
+		m.Users.mu.RLock()
+
+		user := m.Users.users[selfID]
+		hasCachedTZ := user != nil && user.Timezone != nil
+
+		var cachedTZ string
+		if hasCachedTZ {
+			cachedTZ = preferredTimezone(user.Timezone)
+		}
+
+		m.Users.mu.RUnlock()
+
+		if hasCachedTZ {
 			return cachedTZ
 		}
 	}

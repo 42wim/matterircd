@@ -155,10 +155,32 @@ func (sc *stateCache) upsertUsers(users []User) {
 	}
 }
 
+func (sc *stateCache) upsertActiveUsers(users []User) {
+	if len(users) == 0 {
+		return
+	}
+
+	sc.mu.Lock()
+	defer sc.mu.Unlock()
+
+	for i := range users {
+		if users[i].ID == "" || (users[i].HasActive && !users[i].Active) {
+			continue
+		}
+
+		sc.upsertUserLocked(cloneUser(&users[i]))
+	}
+}
+
 func (sc *stateCache) upsertUserLocked(cp *User) {
 	if prev, ok := sc.usersByID[cp.ID]; ok {
 		if prev.Username != "" && prev.Username != cp.Username {
 			delete(sc.usersByName, prev.Username)
+		}
+
+		if !cp.HasActive && prev.HasActive {
+			cp.Active = prev.Active
+			cp.HasActive = true
 		}
 
 		if !cp.HasUTCOffset && prev.HasUTCOffset {
