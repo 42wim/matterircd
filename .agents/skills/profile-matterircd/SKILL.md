@@ -119,12 +119,13 @@ sizes (`reflect.TypeFor[T]().Size()`) where relevant.
   - actual live goroutine counts in `goroutines.txt`
   - deterministic `reflect.TypeFor[T]().Size()` and `go test -bench -benchmem`
 - **GC-cycle lag on `/debug/pprof/heap`:** Go publishes heap `alloc_space` and
-  `inuse_space` records into `mprof` only when a GC cycle completes. Without
-  `?gc=1`, `heap1.pb.gz` taken immediately after login can lag behind startup
-  allocations; if Go's 2-minute `forcegc` fires during the 60s CPU capture,
-  `heap1 -> heap2` can show deferred startup allocations even with zero live
-  traffic. Cross-check timestamps in the debug log (or capture `/heap?gc=1`
-  before `cpu.pb.gz` and after `cpu.pb.gz`) before calling a delta an idle leak.
+  `inuse_space` records into `mprof` only when a GC cycle completes.
+  `make profiling` and `make profiling-capture` pass `?gc=1` to flush `mprof`
+  cleanly before `heap1` and `heap2`, but manual/remote captures taken without
+  `?gc=1` can lag behind startup allocations — if Go's 2-minute `forcegc` fires
+  during a 60s CPU capture, `heap1 -> heap2` can show deferred startup
+  allocations even with zero live traffic. Cross-check timestamps in the debug
+  log before calling a delta an idle leak.
 - **Deterministic vs. noisy metrics:** Always separate deterministic deltas
   (struct size, `B/op`, `allocs/op`, HTTP API call counts, eliminated duplicate
   endpoints, mutex contentions, goroutine counts) from noisy network/workload

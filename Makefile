@@ -65,7 +65,7 @@ profiling:
 	@curl -fs "$(MATTERIRCD_PROFILING_URL)/goroutine?debug=2"  | grep -c '^goroutine'
 	@echo
 
-	@curl -fs "$(MATTERIRCD_PROFILING_URL)/heap" > "$(TMP_HEAP_FILE)"
+	@curl -fs "$(MATTERIRCD_PROFILING_URL)/heap?gc=1" > "$(TMP_HEAP_FILE)"
 	@go tool pprof -alloc_space -top -cum -unit mb "$(TMP_HEAP_FILE)" | grep -v '^[[:space:]]*0[[:space:]]*' | head -n 24
 	@echo
 	@go tool pprof -inuse_space -top -cum -unit kb "$(TMP_HEAP_FILE)" | grep -v '^[[:space:]]*0[[:space:]]*' | grep -Ev '(^(File: |Build ID: |Time: )|(%[[:space:]]+5[0-4][0-9](\.[0-9][0-9])?kB ))' | head -n 24
@@ -80,10 +80,10 @@ profiling-capture:
 		echo "warning: $(MATTERIRCD_BIN) not found; skipping version capture" >&2; \
 	fi
 	@echo "Capturing profiles from $(MATTERIRCD_PROFILING_URL) into $(CAPTURE_DIR)..."
-	@curl -fs "$(MATTERIRCD_PROFILING_URL)/heap" > "$(CAPTURE_DIR)/heap1.pb.gz"
+	@curl -fs "$(MATTERIRCD_PROFILING_URL)/heap?gc=1" > "$(CAPTURE_DIR)/heap1.pb.gz"
 	@echo "  - CPU profile ($(MATTERIRCD_PROFILING_CPU_SECONDS)s)..."
 	@curl -fs "$(MATTERIRCD_PROFILING_URL)/profile?seconds=$(MATTERIRCD_PROFILING_CPU_SECONDS)" > "$(CAPTURE_DIR)/cpu.pb.gz"
-	@curl -fs "$(MATTERIRCD_PROFILING_URL)/heap" > "$(CAPTURE_DIR)/heap2.pb.gz"
+	@curl -fs "$(MATTERIRCD_PROFILING_URL)/heap?gc=1" > "$(CAPTURE_DIR)/heap2.pb.gz"
 	@echo "  - Execution trace ($(MATTERIRCD_PROFILING_TRACE_SECONDS)s)..."
 	@curl -fs "$(MATTERIRCD_PROFILING_URL)/trace?seconds=$(MATTERIRCD_PROFILING_TRACE_SECONDS)" > "$(CAPTURE_DIR)/trace.out"
 	@curl -fs "$(MATTERIRCD_PROFILING_URL)/mutex" > "$(CAPTURE_DIR)/mutex.pb.gz"
