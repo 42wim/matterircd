@@ -6,6 +6,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
+	"strings"
 	"time"
 
 	"go.mau.fi/mautrix-signal/pkg/libsignalgo"
@@ -104,15 +106,9 @@ func (c *Client) SyncGroups(ctx context.Context) {
 	}
 
 	for _, gid := range groupIDs {
-		grp, _, fetchErr := sm.RetrieveGroupByID(ctx, gid, 0)
+		_, fetchErr := c.FetchGroup(ctx, string(gid))
 		if fetchErr != nil {
-			c.logger.Debugf("RetrieveGroupByID(%s) failed: %v", gid, fetchErr)
-
-			continue
-		}
-
-		if g := signalGroupToModel(grp); g != nil {
-			c.CacheGroup(g)
+			c.logger.Debugf("FetchGroup(%s) failed: %v", gid, fetchErr)
 		}
 	}
 }
@@ -152,11 +148,13 @@ func (c *Client) RefreshGroups(ctx context.Context) {
 	}
 
 	for _, id := range groupIDs {
-		sm.GroupCache.Delete(types.GroupIdentifier(id))
-
 		updated, err := c.FetchGroup(ctx, id)
 		if err != nil {
-			c.logger.Debugf("RefreshGroups FetchGroup(%s) failed: %v", id, err)
+			if isGroupForbiddenOrNotFound(err) {
+				c.handleGroupRemoved(id, "")
+			} else {
+				c.logger.Debugf("RefreshGroups FetchGroup(%s) failed: %v", id, err)
+			}
 
 			continue
 		}
@@ -242,7 +240,8 @@ func signalGroupToModel(grp *signalmeow.Group) *Group {
 	}
 }
 
-// FetchGroup fetches and caches a Signal group by ID.
+// FetchGroup fetches and caches a Signal group by ID, bypassing signalmeow's
+// in-memory group cache so remote Groups v2 revisions are always retrieved.
 func (c *Client) FetchGroup(ctx context.Context, groupID string) (*Group, error) {
 	c.RLock()
 	sm := c.sm
@@ -252,12 +251,15 @@ func (c *Client) FetchGroup(ctx context.Context, groupID string) (*Group, error)
 		return nil, ErrNotLinked
 	}
 
+	gid := types.GroupIdentifier(groupID)
+	sm.GroupCache.Delete(gid)
+
 	var grp *signalmeow.Group
 
 	err := c.retryAPICall(ctx, "RetrieveGroupByID", func() error {
 		var fetchErr error
 
-		grp, _, fetchErr = sm.RetrieveGroupByID(ctx, types.GroupIdentifier(groupID), 0)
+		grp, _, fetchErr = sm.RetrieveGroupByID(ctx, gid, 0)
 
 		return fetchErr
 	})
@@ -267,10 +269,59 @@ func (c *Client) FetchGroup(ctx context.Context, groupID string) (*Group, error)
 
 	g := signalGroupToModel(grp)
 	if g != nil {
-		c.CacheGroup(g)
+		me := c.Me()
+		if me != nil && me.ACI != "" && !slices.Contains(g.Members, me.ACI) {
+			c.RemoveGroup(g.ID)
+		} else {
+			c.CacheGroup(g)
+		}
 	}
 
 	return g, nil
+}
+
+func isGroupForbiddenOrNotFound(err error) bool {
+	if err == nil {
+		return false
+	}
+
+	if errors.Is(err, signalmeow.AuthorizationFailedError) ||
+		errors.Is(err, signalmeow.NotFoundError) ||
+		errors.Is(err, signalmeow.ErrGroupMasterKeyNotFound) {
+		return true
+	}
+
+	msg := err.Error()
+
+	return strings.Contains(msg, "unexpected response status: 403") ||
+		strings.Contains(msg, "unexpected response status: 404")
+}
+
+func (c *Client) handleGroupRemoved(groupID, actorACI string) {
+	prev := c.GetGroup(groupID)
+	if prev == nil {
+		return
+	}
+
+	c.RemoveGroup(groupID)
+
+	me := c.Me()
+	if me != nil && me.ACI != "" {
+		prev.Members = slices.DeleteFunc(prev.Members, func(aci string) bool {
+			return aci == me.ACI
+		})
+		prev.Admins = slices.DeleteFunc(prev.Admins, func(aci string) bool {
+			return aci == me.ACI
+		})
+	}
+
+	c.emit(&Message{
+		Type:    EventGroupUpdate,
+		Group:   prev,
+		ConvID:  groupID,
+		IsGroup: true,
+		UserID:  actorACI,
+	})
 }
 
 // RemoveGroup deletes a group from the local cache.

@@ -148,7 +148,7 @@ github.com/matterbridge/msteamsclient
 # github.com/matterbridge/rocketchatclient v0.0.0-20261219222930-f49050cecfb5
 ## explicit; go 1.26.2
 github.com/matterbridge/rocketchatclient
-# github.com/matterbridge/signalclient v0.0.0-20261216091401-366ca0fa636a
+# github.com/matterbridge/signalclient v0.0.0-20261219230518-8cf44cde1e92
 ## explicit; go 1.26.0
 github.com/matterbridge/signalclient
 # github.com/matterbridge/slackclient v0.0.0-20261219093108-49ae020db342

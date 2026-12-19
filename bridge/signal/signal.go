@@ -177,7 +177,7 @@ func New(
 	})
 	sc.ForceSyncOnReconnect = rc.Signal.ForceSyncOnReconnect
 	sc.OnConnect = func() {
-		if rc.Signal.ForceSyncOnReconnect {
+		if s.cfg.Current().Signal.ForceSyncOnReconnect {
 			sc.SyncContacts(s.ctx)
 			sc.SyncGroups(s.ctx)
 			s.rebuildNames()
@@ -207,15 +207,17 @@ func New(
 	setBridgeLogLevels(rc)
 	s.unregisterReloadHook = cfg.RegisterReloadHook(setBridgeLogLevels)
 
+	s.sc = sc
+
 	err := sc.Login(bridgeCtx)
 	if err != nil {
+		s.sc = nil
 		s.unregisterReloadHook()
 		bridgeCancel()
 
 		return nil, nil, err
 	}
 
-	s.sc = sc
 	s.connected.Store(true)
 	s.snapshotAllGroups()
 	s.rebuildNames()
@@ -1452,9 +1454,26 @@ func (s *Signal) resolveTypingTarget(ctx context.Context, target string) string 
 		return ""
 	}
 
-	if strings.HasPrefix(clean, "@@") {
+	switch {
+	case strings.HasPrefix(clean, "@@"):
 		return s.GetPostChannelID(ctx, clean)
-	}
+	case strings.HasPrefix(clean, "#"):
+		return s.GetChannelID(ctx, clean, "")
+	default:
+		if s.sc != nil && s.sc.GetGroup(clean) != nil {
+			return clean
+		}
 
-	return s.GetChannelID(ctx, clean, "")
+		if aci := s.aciByIRCNick(clean); aci != "" {
+			return aci
+		}
+
+		if s.sc != nil {
+			if u := s.sc.GetUser(clean); u != nil && u.ACI != "" {
+				return u.ACI
+			}
+		}
+
+		return ""
+	}
 }

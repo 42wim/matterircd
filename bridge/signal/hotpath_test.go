@@ -3,13 +3,20 @@
 package signal
 
 import (
+	"context"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 	"unicode/utf16"
+	"unicode/utf8"
 
 	"github.com/42wim/matterircd/bridge"
+	"github.com/42wim/matterircd/config"
+	lru "github.com/hashicorp/golang-lru/v2"
 	"github.com/matterbridge/signalclient"
+	"github.com/spf13/pflag"
 	"github.com/stretchr/testify/assert"
 )
 
@@ -124,6 +131,101 @@ func TestSignalDecodeUTF8RuneAndRenderFormattedUTF16(t *testing.T) {
 
 	assert.Equal(t, "Hello **world**", renderFormattedUTF16(units, nil, opens, closes))
 	assert.Equal(t, "Hello world", renderFormattedUTF16(units, nil, nil, nil))
+}
+
+func TestDeduplicateNameTruncatesUTF8OnRuneBoundary(t *testing.T) {
+	// 30 CJK characters = 90 bytes (> 64-byte channel max and > 48-byte nick max).
+	longCJK := strings.Repeat("漢", 30)
+	used := make(map[string]string)
+
+	first := deduplicateName(longCJK, "id-1", used, maxIRCChannelNameLen)
+	assert.True(t, utf8.ValidString(first))
+	assert.LessOrEqual(t, len(first), maxIRCChannelNameLen)
+	assert.Equal(t, strings.Repeat("漢", 21), first)
+
+	used[strings.ToLower(first)] = "id-1"
+
+	second := deduplicateName(longCJK, "id-2", used, maxIRCChannelNameLen)
+	assert.True(t, utf8.ValidString(second))
+	assert.LessOrEqual(t, len(second), maxIRCChannelNameLen)
+	assert.True(t, strings.HasPrefix(second, strings.Repeat("漢", 19)+"-"))
+}
+
+func TestResolveTypingTargetDoesNotLeakDMToGroup(t *testing.T) {
+	s := &Signal{
+		nickByACI: map[string]string{"aci-alice": "alice"},
+		aciByNick: map[string]string{"alice": "aci-alice"},
+		chanByID:  map[string]string{"grp-alice": "alice"},
+		idByChan:  map[string]string{"alice": "grp-alice"},
+	}
+
+	ctx := context.Background()
+
+	// Bare IRC nick must resolve to DM ACI, never to a group with the same name.
+	assert.Equal(t, "aci-alice", s.resolveTypingTarget(ctx, "alice"))
+	// Explicit #channel target must resolve to the group ID.
+	assert.Equal(t, "grp-alice", s.resolveTypingTarget(ctx, "#alice"))
+	// Unknown bare nick must not fall back to the group.
+	assert.Empty(t, s.resolveTypingTarget(ctx, "unknown"))
+}
+
+func TestEmitChatPostClonesHistoryEvent(t *testing.T) {
+	cfgPath := filepath.Join(t.TempDir(), "matterircd.toml")
+
+	err := os.WriteFile(cfgPath, []byte("[signal]\n"), 0o600)
+	if err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	cfg, err := config.Load(cfgPath, pflag.NewFlagSet("test", pflag.ContinueOnError))
+	if err != nil {
+		t.Fatalf("load config: %v", err)
+	}
+
+	sc := signalclient.New(signalclient.Credentials{})
+	sc.CacheUser(&signalclient.User{ACI: "aci-alice", ProfileName: "Alice"})
+
+	metaCache, err := lru.New[string, msgMeta](16)
+	if err != nil {
+		t.Fatalf("create meta cache: %v", err)
+	}
+
+	evChan := make(chan *bridge.Event, 1)
+	s := &Signal{
+		ctx:          context.Background(),
+		done:         make(chan struct{}),
+		cfg:          cfg,
+		sc:           sc,
+		eventChan:    evChan,
+		history:      newHistoryStore(10),
+		msgMetaCache: metaCache,
+		nickByACI:    map[string]string{"aci-alice": "alice"},
+		aciByNick:    map[string]string{"alice": "aci-alice"},
+	}
+
+	post := &signalclient.ChatMessage{
+		Timestamp: 1712345678901,
+		ConvID:    "grp-1",
+		IsGroup:   true,
+		SenderACI: "aci-alice",
+		Text:      "hello world",
+	}
+
+	s.emitChatPost(post, "posted")
+
+	emitted := <-evChan
+	emittedData, ok := emitted.Data.(*bridge.ChannelMessageEvent)
+	assert.True(t, ok)
+
+	// Simulate mm-go-irckit mutating event.Text in-place (e.g. ShowMentions).
+	emittedData.Text = "[mention] " + emittedData.Text
+
+	recent := s.history.getRecent("grp-1", 10)
+	assert.Len(t, recent, 1)
+
+	storedData, ok := recent[0].Data.(*bridge.ChannelMessageEvent)
+	assert.True(t, ok)
+	assert.Equal(t, "hello world", storedData.Text)
 }
 
 func BenchmarkEncodeDecodeSignalID(b *testing.B) {
