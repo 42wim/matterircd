@@ -470,3 +470,14 @@ func TestMSTeamsPrefetchCompleteShortDMReusedWhenNewerThanSince(t *testing.T) {
 	assert.Equal(t, 1, msgCalls)
 	mu.Unlock()
 }
+
+func TestMSTeamsBuildReactionReplySuffixSkipsWhenHidden(t *testing.T) {
+	m := &MSTeams{}
+	rc := &config.RuntimeConfig{}
+	rc.MSTeams.HideReactions = true
+	rc.MSTeams.ShowOwnReactions = true
+
+	parentUser, suffix := m.buildReactionReplySuffix("msg-1", &msteamsclient.ChatMessage{ContentText: "hello"}, rc)
+	assert.Nil(t, parentUser)
+	assert.Empty(t, suffix)
+}

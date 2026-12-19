@@ -3,6 +3,7 @@ package googlechat
 import (
 	"testing"
 
+	"github.com/42wim/matterircd/config"
 	"github.com/matterbridge/googlechatclient"
 	"github.com/stretchr/testify/assert"
 )
@@ -13,6 +14,17 @@ func TestHasGoogleChatBroadcastMention(t *testing.T) {
 	assert.True(t, hasGoogleChatBroadcastMention(nil, "ping @all for standup"))
 	assert.True(t, hasGoogleChatBroadcastMention(nil, "@HERE deploy starting"))
 	assert.True(t, hasGoogleChatBroadcastMention([]googlechatclient.Mention{{All: true}}, "no at-sign"))
+}
+
+func TestGoogleChatBuildReactionReplySuffixSkipsWhenHidden(t *testing.T) {
+	g := &GoogleChat{}
+	rc := &config.RuntimeConfig{}
+	rc.GoogleChat.HideReactions = true
+	rc.GoogleChat.ShowOwnReactions = true
+
+	parentUser, suffix := g.buildReactionReplySuffix("msg-1", &googlechatclient.ChatMessage{ContentText: "hello"}, rc)
+	assert.Nil(t, parentUser)
+	assert.Empty(t, suffix)
 }
 
 func BenchmarkHasGoogleChatBroadcastMentionPlain(b *testing.B) {

@@ -2472,8 +2472,10 @@ func CmdWhois(s Server, u *User, msg *irc.Message) error {
 		if br != nil && !isLocalService {
 			otherUser = br.GetUser(u.ctx, other.User)
 
-			if detailer, ok := br.(bridge.UserDetailer); ok {
-				details = detailer.UserDetails(u.ctx, other.User)
+			if otherUser != nil && otherUser.User != "" {
+				if detailer, ok := br.(bridge.UserDetailer); ok {
+					details = detailer.UserDetails(u.ctx, other.User)
+				}
 			}
 		}
 

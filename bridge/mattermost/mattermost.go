@@ -2404,7 +2404,8 @@ func (m *Mattermost) handleWsActionPost(ctx context.Context, rmsg *model.WebSock
 	m.commitEvents(ctx, turn, msgEvent, fileEvent)
 
 	logger.Debugf("user %s sent %#v", ghost.Nick, formattedMsg)
-	logger.Tracef("%#v", data)
+	logger.Tracef("post id=%s channel=%s user=%s type=%s root=%s create_at=%d update_at=%d",
+		data.Id, data.ChannelId, data.UserId, data.Type, data.RootId, data.CreateAt, data.UpdateAt)
 }
 
 func (m *Mattermost) buildFileEvent(ctx context.Context, channelType string, ghost *bridge.UserInfo, data *model.Post, rmsg *model.WebSocketEvent, logger *logrus.Entry) *bridge.Event {
@@ -2688,7 +2689,7 @@ func (m *Mattermost) handleStatusChangeEvent(rmsg *model.WebSocketEvent) {
 		userID = broadcastOf(rmsg).UserId
 	}
 
-	if userID == "" {
+	if userID == "" || status == "" {
 		return
 	}
 

@@ -79,14 +79,29 @@ func TestFormatLocalTimeAndCustomStatus(t *testing.T) {
 		t.Fatalf("expected empty local time for invalid tz, got %q", got)
 	}
 
-	// No expiry returns base text unchanged without timezone lookups.
-	if got := FormatCustomStatus(":coffee: Break", time.Time{}, "Australia/Sydney", nil, now); got != ":coffee: Break" {
+	// Empty, no-expiry, and expired statuses return early without calling LoadLocation.
+	const uncachedInvalidTZ = "Invalid/Skip_Lookup_CustomStatus_Test"
+
+	if got := FormatCustomStatus("   ", now.Add(time.Hour), uncachedInvalidTZ, nil, now); got != "" {
+		t.Fatalf("expected empty string for blank status, got %q", got)
+	}
+
+	if got := FormatCustomStatus(":coffee: Break", time.Time{}, uncachedInvalidTZ, nil, now); got != ":coffee: Break" {
 		t.Fatalf("unexpected no-expiry status: %q", got)
 	}
 
-	// Expired status returns empty string.
-	if got := FormatCustomStatus(":coffee: Break", now.Add(-time.Minute), "Australia/Sydney", nil, now); got != "" {
+	if got := FormatCustomStatus(":coffee: Break", now.Add(-time.Minute), uncachedInvalidTZ, nil, now); got != "" {
 		t.Fatalf("expected empty string for expired status, got %q", got)
+	}
+
+	tzCacheMu.RLock()
+
+	_, lookedUp := invalidTZCache[uncachedInvalidTZ]
+
+	tzCacheMu.RUnlock()
+
+	if lookedUp {
+		t.Fatalf("expected FormatCustomStatus not to resolve %q for empty/no-expiry/expired status", uncachedInvalidTZ)
 	}
 
 	// Today in viewer TZ (Australia/Sydney) with different user TZ (America/New_York).

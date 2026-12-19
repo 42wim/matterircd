@@ -317,14 +317,23 @@ func threadTSFromPermalink(rawURL string) string {
 	return u.Query().Get("thread_ts")
 }
 
-func slackTSMillis(ts string) int64 {
+func slackTSMillisOK(ts string) (int64, bool) {
 	if totalUsec, ok := parseStandardSlackTS(ts); ok {
-		return int64(totalUsec / 1000) //nolint:gosec // bounded timestamp value
+		return int64(totalUsec / 1000), true //nolint:gosec // bounded timestamp value
 	}
 
 	var sec, usec int64
 
-	_, _ = fmt.Sscanf(ts, "%d.%d", &sec, &usec)
+	n, err := fmt.Sscanf(ts, "%d.%d", &sec, &usec)
+	if err != nil || n != 2 || sec < 0 || usec < 0 {
+		return 0, false
+	}
 
-	return sec*1000 + usec/1000
+	return sec*1000 + usec/1000, true
+}
+
+func slackTSMillis(ts string) int64 {
+	ms, _ := slackTSMillisOK(ts)
+
+	return ms
 }

@@ -522,8 +522,10 @@ func (s *Signal) resolvePostMeta(convID, rawPostID string) (msgMeta, bool) {
 		return msgMeta{}, false
 	}
 
-	if meta, ok := s.msgMetaCache.Get(clean); ok {
-		return meta, true
+	if s.msgMetaCache != nil {
+		if meta, ok := s.msgMetaCache.Get(clean); ok {
+			return meta, true
+		}
 	}
 
 	ts, fp, ok := decodeSignalID(clean)

@@ -440,3 +440,68 @@ func TestSlackTransientUsersConversationsErrorSkipsFallbackAndCounts(t *testing.
 	assert.Equal(t, 0, countsCalls)
 	mu.Unlock()
 }
+
+func TestSlackTSMillisOKAndMalformedLatestTSDoesNotSkipReplay(t *testing.T) {
+	ms, ok := slackTSMillisOK("1700000000.000000")
+	assert.True(t, ok)
+	assert.Equal(t, int64(1700000000000), ms)
+
+	ms, ok = slackTSMillisOK("0000000000.000000")
+	assert.True(t, ok)
+	assert.Equal(t, int64(0), ms)
+
+	for _, bad := range []string{"", "invalid", "abc.def", "1700000000", "-1.000000"} {
+		got, valid := slackTSMillisOK(bad)
+		assert.False(t, valid, "expected %q to fail parsing", bad)
+		assert.Equal(t, int64(0), got)
+	}
+
+	var (
+		mu           sync.Mutex
+		historyCalls int
+	)
+
+	startMockSlackServer(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+
+		switch r.URL.Path {
+		case "/users.conversations":
+			_, _ = w.Write([]byte(`{"ok":true,"channels":[{"id":"C_BADTS","name":"badts","is_channel":true,"is_member":true}]}`))
+		case "/client.counts":
+			_, _ = w.Write([]byte(`{"ok":true,"channels":[{"id":"C_BADTS","latest":"not-a-timestamp"}]}`))
+		case "/conversations.history":
+			mu.Lock()
+			historyCalls++
+			mu.Unlock()
+
+			_, _ = w.Write([]byte(`{"ok":true,"messages":[]}`))
+		default:
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		}
+	})
+
+	sc := slackclient.New(slackclient.Credentials{Token: "mock-token"}) //nolint:gosec // mock token in test
+	sc.LazyPublicChannels = true
+
+	err := sc.Login()
+	if err != nil {
+		t.Fatalf("slackclient Login failed: %v", err)
+	}
+
+	t.Cleanup(func() {
+		_ = sc.Logout()
+	})
+
+	s := &Slack{
+		cfg:        loadTestSlackConfig(t, ""),
+		sc:         sc,
+		userByNick: make(map[string]string),
+	}
+
+	_ = s.GetChannels()
+	_ = s.GetSyncReplayEvents(t.Context(), "C_BADTS", 1700002000000, false)
+
+	mu.Lock()
+	assert.Equal(t, 1, historyCalls)
+	mu.Unlock()
+}

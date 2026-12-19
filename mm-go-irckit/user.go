@@ -368,6 +368,9 @@ func (u *User) writeLoop(ch <-chan outboundWrite, stop <-chan struct{}, done cha
 				batchErr = u.flushBuffered(bf, batchErr, &dirty, &batchMsgs)
 			}
 		}
+
+		// Release references to the last message and onFlush closure while idle.
+		cur = outboundWrite{}
 	}
 }
 
