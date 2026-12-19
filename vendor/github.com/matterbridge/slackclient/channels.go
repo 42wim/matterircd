@@ -469,6 +469,7 @@ func (c *Client) refreshConversations(ctx context.Context) ([]slack.Channel, err
 }
 
 func (c *Client) refreshAllConversations(ctx context.Context) ([]slack.Channel, error) {
+	//nolint:goconst
 	channels, err := c.fetchConversationPages(ctx, []string{convTypePublicChannel, "private_channel", "mpim"})
 	if err != nil {
 		c.logger.Error("GetConversations", err)
@@ -560,9 +561,28 @@ func (c *Client) logChannelsSummary(channels []slack.Channel, includePublic bool
 }
 
 func (c *Client) refreshJoinedConversations(ctx context.Context) ([]slack.Channel, error) {
-	channels, err := c.fetchJoinedConversationPages(ctx, []string{convTypePublicChannel, "private_channel", "mpim"})
+	reconcileNonIM := true
+	reconcileIM := true
+
+	channels, err := c.fetchJoinedConversationPages(ctx, []string{convTypePublicChannel, "private_channel", "mpim", "im"})
 	if err != nil {
-		c.logger.Error("GetConversationsForUser", err)
+		reconcileIM = false
+
+		if ctx.Err() != nil {
+			reconcileNonIM = false
+		}
+	}
+
+	if err != nil && ctx.Err() == nil {
+		// Fall back to non-IM types so tokens lacking im:read still load channels.
+		c.logger.Debugf("GetConversationsForUser(all): %s; retrying without im", err)
+
+		channels, err = c.fetchJoinedConversationPages(ctx, []string{convTypePublicChannel, "private_channel", "mpim"})
+		if err != nil {
+			reconcileNonIM = false
+
+			c.logger.Error("GetConversationsForUser", err)
+		}
 	}
 
 	// users.conversations omits is_member on some responses; every non-IM
@@ -573,17 +593,9 @@ func (c *Client) refreshJoinedConversations(ctx context.Context) ([]slack.Channe
 		}
 	}
 
-	// Fetch 1-on-1 DMs separately so tokens lacking im:read still load channels.
-	ims, imErr := c.fetchJoinedConversationPages(ctx, []string{"im"})
-	if imErr != nil {
-		c.logger.Debugf("GetConversationsForUser(im): %s", imErr)
-	} else {
-		channels = append(channels, ims...)
-	}
-
 	c.enrichConversationLatest(ctx, channels)
 
-	snapshot := c.applyJoinedConversations(channels, err == nil, imErr == nil)
+	snapshot := c.applyJoinedConversations(channels, reconcileNonIM, reconcileIM)
 	c.logChannelsSummary(channels, false)
 
 	return snapshot, nil
@@ -768,6 +780,23 @@ func (c *Client) GetChannels() []slack.Channel {
 	}
 
 	return channels
+}
+
+// GetChannelLatestTS returns the cached latest message timestamp for channelID
+// (populated from client.counts or conversation metadata), or ("", false) when
+// no latest timestamp is known.
+func (c *Client) GetChannelLatestTS(channelID string) (string, bool) {
+	upperID := strings.ToUpper(channelID)
+
+	c.RLock()
+	ch, ok := c.channelData[upperID]
+	c.RUnlock()
+
+	if !ok || ch.Latest == nil || ch.Latest.Timestamp == "" {
+		return "", false
+	}
+
+	return ch.Latest.Timestamp, true
 }
 
 func (c *Client) LeaveChannel(channelID string) error {

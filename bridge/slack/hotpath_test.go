@@ -2,12 +2,20 @@ package slack
 
 import (
 	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
 	"testing"
 
 	"github.com/42wim/matterircd/bridge"
 	"github.com/42wim/matterircd/config"
+	"github.com/gorilla/websocket"
 	"github.com/matterbridge/slackclient"
 	"github.com/slack-go/slack"
 	"github.com/spf13/pflag"
@@ -138,4 +146,216 @@ func TestSlackIDRoundTripAndPlainHelpers(t *testing.T) {
 	assert.True(t, ok)
 	assert.Equal(t, "C0123456789", archCh)
 	assert.Equal(t, "1700000000.123456", archTS)
+}
+
+func startMockSlackServer(t *testing.T, apiHandler http.HandlerFunc) *httptest.Server {
+	t.Helper()
+
+	upgrader := websocket.Upgrader{
+		CheckOrigin: func(*http.Request) bool { return true },
+	}
+
+	var srv *httptest.Server
+
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/ws":
+			conn, err := upgrader.Upgrade(w, r, nil)
+			if err != nil {
+				return
+			}
+			defer conn.Close()
+
+			_ = conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"hello"}`))
+
+			for {
+				_, _, readErr := conn.ReadMessage()
+				if readErr != nil {
+					return
+				}
+			}
+		case "/rtm.connect":
+			wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/ws"
+
+			w.Header().Set("Content-Type", "application/json")
+
+			encErr := json.NewEncoder(w).Encode(map[string]any{
+				"ok":   true,
+				"url":  wsURL,
+				"self": map[string]any{"id": "U_ME", "name": "me"},
+				"team": map[string]any{"id": "T_TEST", "name": "TestTeam"},
+			})
+			if encErr != nil {
+				http.Error(w, encErr.Error(), http.StatusInternalServerError)
+			}
+		case "/users.list":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"ok":true,"members":[{"id":"U_ME","name":"me"},{"id":"U_ALICE","name":"alice"}]}`))
+		default:
+			apiHandler(w, r)
+		}
+	}))
+
+	targetURL, err := url.Parse(srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	prevTransport := http.DefaultTransport
+	http.DefaultTransport = &rewriteHostTransport{
+		base:   prevTransport,
+		target: targetURL,
+	}
+
+	t.Cleanup(func() {
+		http.DefaultTransport = prevTransport
+
+		srv.Close()
+	})
+
+	return srv
+}
+
+type rewriteHostTransport struct {
+	base   http.RoundTripper
+	target *url.URL
+}
+
+func (rt *rewriteHostTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	cloned := req.Clone(req.Context())
+	cloned.URL.Scheme = rt.target.Scheme
+	cloned.URL.Host = rt.target.Host
+	cloned.URL.Path = strings.TrimPrefix(cloned.URL.Path, "/api")
+	cloned.Host = rt.target.Host
+
+	return rt.base.RoundTrip(cloned)
+}
+
+func TestSlackCombinedUsersConversationsAndEmptySyncReplaySkip(t *testing.T) {
+	const sinceMS int64 = 1700002000000
+
+	var (
+		mu             sync.Mutex
+		convTypeCalls  []string
+		historyCalls   = make(map[string]int)
+		rejectIMInConv bool
+	)
+
+	startMockSlackServer(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+
+		err := r.ParseForm()
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+
+			return
+		}
+
+		switch r.URL.Path {
+		case "/users.conversations":
+			typesParam := r.FormValue("types")
+
+			mu.Lock()
+
+			convTypeCalls = append(convTypeCalls, typesParam)
+			rejectIM := rejectIMInConv
+			mu.Unlock()
+
+			if rejectIM && slices.Contains(strings.Split(typesParam, ","), "im") {
+				_, _ = w.Write([]byte(`{"ok":false,"error":"missing_scope"}`))
+
+				return
+			}
+
+			_, _ = w.Write([]byte(`{"ok":true,"channels":[{"id":"C_QUIET","name":"quiet","is_channel":true,"is_member":true},{"id":"C_EMPTY","name":"empty","is_channel":true,"is_member":true},{"id":"C_ACTIVE","name":"active","is_channel":true,"is_member":true},{"id":"C_UNKNOWN","name":"unknown","is_channel":true,"is_member":true},{"id":"D_ALICE","is_im":true,"user":"U_ALICE","is_open":true}]}`))
+		case "/client.counts":
+			_, _ = w.Write([]byte(`{"ok":true,"channels":[{"id":"C_QUIET","latest":"1700000000.000000"},{"id":"C_EMPTY","latest":"0000000000.000000"},{"id":"C_ACTIVE","latest":"1700005000.000000"}],"ims":[{"id":"D_ALICE","latest":"1700001000.000000"}]}`))
+		case "/conversations.history":
+			chID := r.FormValue("channel")
+
+			mu.Lock()
+			historyCalls[chID]++
+			mu.Unlock()
+
+			if chID == "C_ACTIVE" {
+				_, _ = w.Write([]byte(`{"ok":true,"messages":[{"type":"message","user":"U_ALICE","text":"fresh","ts":"1700005000.000000"}]}`))
+
+				return
+			}
+
+			_, _ = w.Write([]byte(`{"ok":true,"messages":[]}`))
+		default:
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		}
+	})
+
+	sc := slackclient.New(slackclient.Credentials{Token: "mock-token"}) //nolint:gosec // mock token in test
+	sc.LazyPublicChannels = true
+
+	err := sc.Login()
+	if err != nil {
+		t.Fatalf("slackclient Login failed: %v", err)
+	}
+
+	t.Cleanup(func() {
+		_ = sc.Logout()
+	})
+
+	s := &Slack{
+		cfg:        loadTestSlackConfig(t, ""),
+		sc:         sc,
+		userByNick: make(map[string]string),
+	}
+
+	chs := s.GetChannels()
+	assert.Len(t, chs, 5)
+
+	// Single combined users.conversations request covering channels, mpim, and im.
+	mu.Lock()
+	assert.Equal(t, []string{"public_channel,private_channel,mpim,im"}, convTypeCalls)
+	mu.Unlock()
+
+	// Quiet channels and quiet DM skip conversations.history on initial sync.
+	for _, quietID := range []string{"C_QUIET", "C_EMPTY", "D_ALICE"} {
+		evs := s.GetSyncReplayEvents(t.Context(), quietID, sinceMS, false)
+		assert.NotNil(t, evs)
+		assert.Empty(t, evs)
+	}
+
+	// Active channel and channel without known latest timestamp fetch history.
+	activeEvs := s.GetSyncReplayEvents(t.Context(), "C_ACTIVE", sinceMS, false)
+	assert.Len(t, activeEvs, 1)
+
+	unknownEvs := s.GetSyncReplayEvents(t.Context(), "C_UNKNOWN", sinceMS, false)
+	assert.NotNil(t, unknownEvs)
+	assert.Empty(t, unknownEvs)
+
+	mu.Lock()
+	assert.Equal(t, 0, historyCalls["C_QUIET"])
+	assert.Equal(t, 0, historyCalls["C_EMPTY"])
+	assert.Equal(t, 0, historyCalls["D_ALICE"])
+	assert.Equal(t, 1, historyCalls["C_ACTIVE"])
+	assert.Equal(t, 1, historyCalls["C_UNKNOWN"])
+	mu.Unlock()
+
+	// Reconnect and explicit manual GetReplayEvents must still query conversations.history.
+	_ = s.GetSyncReplayEvents(t.Context(), "C_QUIET", sinceMS, true)
+	_ = s.GetReplayEvents(t.Context(), "C_QUIET", sinceMS)
+
+	mu.Lock()
+	assert.Equal(t, 2, historyCalls["C_QUIET"])
+
+	rejectIMInConv = true
+	convTypeCalls = nil
+	mu.Unlock()
+
+	// Fallback when token lacks im:read retries without im and still loads channels.
+	sc.InvalidateChannels()
+
+	fallbackChs := s.GetChannels()
+	assert.NotEmpty(t, fallbackChs)
+
+	mu.Lock()
+	assert.Equal(t, []string{"public_channel,private_channel,mpim,im", "public_channel,private_channel,mpim"}, convTypeCalls)
+	mu.Unlock()
 }

@@ -1041,6 +1041,7 @@ func (c *Client) UsersPartial() (bool, int) {
 	return c.usersPartial.Load(), int(c.usersTotal.Load())
 }
 
+//nolint:funlen
 func (c *Client) prefetchUsers(ctx context.Context) {
 	defer c.wg.Done()
 	defer c.notifyUsersLoaded(ctx)
@@ -1049,7 +1050,14 @@ func (c *Client) prefetchUsers(ctx context.Context) {
 		return
 	}
 
-	firstResp, filtered, err := c.fetchFirstUsersPage(ctx)
+	// Probe with count=1 (without deprecated query/fields parameters that
+	// modern Rocket.Chat servers reject with HTTP 400) so oversized public
+	// servers bail immediately instead of serializing a full 100-user page.
+	probeCtx, probeCancel := context.WithTimeout(ctx, userPageTimeout)
+	firstResp, err := c.listUsers(probeCtx, 0, 1)
+
+	probeCancel()
+
 	if err != nil {
 		c.usersPartial.Store(true)
 
@@ -1076,18 +1084,16 @@ func (c *Client) prefetchUsers(ctx context.Context) {
 		return
 	}
 
-	if loaded == 0 ||
-		(firstResp.Total > 0 && loaded >= firstResp.Total) ||
-		(firstResp.Total == 0 && loaded < userListPageLimit) {
+	if loaded == 0 || (firstResp.Total > 0 && loaded >= firstResp.Total) {
 		c.logger.Infof("found %d users", loaded)
 
 		return
 	}
 
 	if firstResp.Total > 0 {
-		loaded, err = c.prefetchUsersConcurrent(ctx, loaded, firstResp.Total, filtered)
+		loaded, err = c.prefetchUsersConcurrent(ctx, loaded, userListPageLimit, firstResp.Total)
 	} else {
-		loaded, err = c.prefetchUsersSequential(ctx, loaded, filtered)
+		loaded, err = c.prefetchUsersSequential(ctx, loaded)
 	}
 
 	if err != nil {
@@ -1103,34 +1109,9 @@ func (c *Client) prefetchUsers(ctx context.Context) {
 	c.logger.Infof("found %d users", loaded)
 }
 
-func (c *Client) fetchFirstUsersPage(ctx context.Context) (*UsersListResponse, bool, error) {
-	pageCtx, cancel := context.WithTimeout(ctx, userPageTimeout)
-	resp, err := c.listUsers(pageCtx, 0, userListPageLimit, true)
-
-	cancel()
-
-	if err == nil {
-		return resp, true, nil
-	}
-
-	var apiErr *APIError
-	if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusBadRequest {
-		return nil, false, err
-	}
-
-	// Some Rocket.Chat deployments disallow query/fields parameters on users.list;
-	// fall back to an unfiltered request.
-	fallbackCtx, fallbackCancel := context.WithTimeout(ctx, userPageTimeout)
-	resp, err = c.listUsers(fallbackCtx, 0, userListPageLimit, false)
-
-	fallbackCancel()
-
-	return resp, false, err
-}
-
-func (c *Client) prefetchUsersConcurrent(ctx context.Context, pageSize, total int, filtered bool) (int, error) {
-	offsets := make([]int, 0, (total-pageSize+pageSize-1)/pageSize)
-	for offset := pageSize; offset < total; offset += pageSize {
+func (c *Client) prefetchUsersConcurrent(ctx context.Context, startOffset, pageSize, total int) (int, error) {
+	offsets := make([]int, 0, (total-startOffset+pageSize-1)/pageSize)
+	for offset := startOffset; offset < total; offset += pageSize {
 		offsets = append(offsets, offset)
 	}
 
@@ -1147,7 +1128,7 @@ func (c *Client) prefetchUsersConcurrent(ctx context.Context, pageSize, total in
 	var (
 		wg       sync.WaitGroup
 		mu       sync.Mutex
-		loaded   = pageSize
+		loaded   = startOffset
 		firstErr error
 	)
 
@@ -1160,7 +1141,7 @@ func (c *Client) prefetchUsersConcurrent(ctx context.Context, pageSize, total in
 				}
 
 				pageCtx, pageCancel := context.WithTimeout(fetchCtx, userPageTimeout)
-				resp, err := c.listUsers(pageCtx, offset, pageSize, filtered)
+				resp, err := c.listUsers(pageCtx, offset, pageSize)
 
 				pageCancel()
 
@@ -1190,14 +1171,14 @@ func (c *Client) prefetchUsersConcurrent(ctx context.Context, pageSize, total in
 	return loaded, firstErr
 }
 
-func (c *Client) prefetchUsersSequential(ctx context.Context, loaded int, filtered bool) (int, error) {
+func (c *Client) prefetchUsersSequential(ctx context.Context, loaded int) (int, error) {
 	for loaded < maxUserPrefetch {
 		if ctx.Err() != nil {
 			return loaded, ctx.Err()
 		}
 
 		pageCtx, cancel := context.WithTimeout(ctx, userPageTimeout)
-		usersResp, err := c.listUsers(pageCtx, loaded, userListPageLimit, filtered)
+		usersResp, err := c.listUsers(pageCtx, loaded, userListPageLimit)
 
 		cancel()
 
