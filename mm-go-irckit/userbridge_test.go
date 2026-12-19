@@ -4541,3 +4541,89 @@ func TestFormatChannelDescAndWorkerDMLogging(t *testing.T) {
 	u.addUserToChannelWorker(chQueue2, throttle, logrus.NewEntry(infoLog))
 	assert.Zero(t, dmUserCalls)
 }
+
+func TestLogoutAndFailedBridgeSwitchResetLastSyncAndRestoreServices(t *testing.T) {
+	br := &replayTestBridge{protocol: serviceMattermost}
+	u, _ := newTestUserBridge(t, "", br)
+
+	u.eventLoopMutex.Lock()
+	u.lastSync = time.Now()
+	u.eventLoopMutex.Unlock()
+
+	err := u.logoutFrom(serviceMattermost)
+	if err != nil {
+		t.Fatalf("logoutFrom failed: %v", err)
+	}
+
+	u.eventLoopMutex.Lock()
+	clearedAfterLogout := u.lastSync.IsZero()
+	u.eventLoopMutex.Unlock()
+	assert.True(t, clearedAfterLogout)
+
+	// Simulate an active Mattermost session whose inactive login services were pruned,
+	// then a failed bridge switch in loginTo.
+	u.eventLoopMutex.Lock()
+	u.br = br
+	u.lastSync = time.Now()
+	u.eventLoopMutex.Unlock()
+	u.pruneInactiveServices(serviceMattermost)
+
+	_, hasMatrixBefore := u.Srv.HasUser(serviceMatrix)
+	assert.False(t, hasMatrixBefore)
+
+	err = u.loginTo("unknown-protocol")
+	if err == nil {
+		t.Fatal("expected loginTo with unknown protocol to fail")
+	}
+
+	assert.Nil(t, u.currentBridge())
+
+	u.eventLoopMutex.Lock()
+	clearedAfterSwitch := u.lastSync.IsZero()
+	u.eventLoopMutex.Unlock()
+	assert.True(t, clearedAfterSwitch)
+
+	_, hasMatrixAfter := u.Srv.HasUser(serviceMatrix)
+	assert.True(t, hasMatrixAfter)
+}
+
+func TestCurrentLastViewedTargetRequiresActiveBridge(t *testing.T) {
+	br := &replayTestBridge{protocol: serviceMatrix}
+	u, defaultDB := newTestUserBridge(t, "", br)
+
+	matrixDBPath := filepath.Join(t.TempDir(), "matrix.db")
+
+	matrixDB, err := bolt.Open(matrixDBPath, 0o600, &bolt.Options{Timeout: time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Cleanup(func() {
+		_ = matrixDB.Close()
+	})
+
+	u.lastViewedDBs = map[string]*bolt.DB{
+		"default":     defaultDB,
+		serviceMatrix: matrixDB,
+	}
+
+	target, ok := u.currentLastViewedTarget()
+	assert.True(t, ok)
+	assert.Equal(t, matrixDB, target.db)
+	assert.Equal(t, serviceMatrix+":"+u.User, target.bucket)
+
+	// When u.br is nil (e.g. after logout), currentLastViewedTarget must refuse
+	// rather than falling back to the default Mattermost DB and legacy bucket.
+	u.eventLoopMutex.Lock()
+	u.br = nil
+	u.eventLoopMutex.Unlock()
+
+	_, ok = u.currentLastViewedTarget()
+	assert.False(t, ok)
+
+	u.saveLastViewedAt("room1", 12345)
+	u.flushLastViewedAt()
+
+	_, foundInDefault := readSavedLastViewedRaw(t, defaultDB, u, "room1")
+	assert.False(t, foundInDefault)
+}

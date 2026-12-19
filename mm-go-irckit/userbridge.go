@@ -4354,35 +4354,49 @@ func (u *User) isServiceDisabled(protocol string) bool {
 	}
 }
 
+func (u *User) teardownPreviousBridge() bool {
+	prevBr := u.currentBridge()
+	if prevBr == nil {
+		return false
+	}
+
+	_ = prevBr.Logout(u.ctx)
+
+	u.stopSyncWorkers()
+	u.stopEventLoop()
+	u.finishOutboundSession()
+	u.flushLastViewedAt()
+	u.saveGlobalLastEventTime(u.lastEventTime.Load())
+	u.resetReplayState()
+	u.resetSessionState()
+
+	u.eventLoopMutex.Lock()
+	if u.br == prevBr {
+		u.br = nil
+	}
+	u.eventLoopMutex.Unlock()
+
+	for _, ch := range u.Channels() {
+		ch.Part(u, "")
+	}
+
+	if srv, ok := u.Srv.(*server); ok {
+		srv.sweep(nil)
+	}
+
+	return true
+}
+
 //nolint:funlen
 func (u *User) loginTo(protocol string) error {
 	if u.isServiceDisabled(protocol) {
 		return fmt.Errorf("%s support is disabled", protocol)
 	}
 
-	if prevBr := u.currentBridge(); prevBr != nil {
-		_ = prevBr.Logout(u.ctx)
-
-		u.stopSyncWorkers()
-		u.stopEventLoop()
-		u.finishOutboundSession()
-		u.flushLastViewedAt()
-		u.saveGlobalLastEventTime(u.lastEventTime.Load())
-		u.resetReplayState()
-		u.resetSessionState()
-
-		u.eventLoopMutex.Lock()
-		if u.br == prevBr {
-			u.br = nil
-		}
-		u.eventLoopMutex.Unlock()
-
-		for _, ch := range u.Channels() {
-			ch.Part(u, "")
-		}
-
-		if srv, ok := u.Srv.(*server); ok {
-			srv.sweep(nil)
+	hadPrev := u.teardownPreviousBridge()
+	restoreServices := func() {
+		if hadPrev && u.ctx.Err() == nil {
+			u.createLoginServices()
 		}
 	}
 
@@ -4402,6 +4416,7 @@ func (u *User) loginTo(protocol string) error {
 	// it calls addUsersToChannels, which hands the channel to the event loop and sync workers.
 	u.eventLoopMutex.Lock()
 	u.eventLoopStarted = false
+	u.lastSync = time.Time{}
 	u.beginBridgeSessionLocked()
 	u.eventChan = make(chan *bridge.Event, eventChanBufferSize)
 	eventChan := u.eventChan
@@ -4414,6 +4429,8 @@ func (u *User) loginTo(protocol string) error {
 		u.eventLoopMutex.Lock()
 		u.br = nil
 		u.eventLoopMutex.Unlock()
+
+		restoreServices()
 
 		return err
 	}
@@ -4429,6 +4446,8 @@ func (u *User) loginTo(protocol string) error {
 		if br != nil {
 			_ = br.Logout(u.ctx)
 		}
+
+		restoreServices()
 
 		return errors.New("login aborted: user disconnected")
 	}
@@ -4457,7 +4476,11 @@ func (u *User) loginTo(protocol string) error {
 		if u.br == br {
 			u.br = nil
 		}
+
+		u.lastSync = time.Time{}
 		u.eventLoopMutex.Unlock()
+
+		restoreServices()
 
 		return err
 	}
@@ -4544,6 +4567,10 @@ func (u *User) logoutFrom(protocol string) error {
 			defer u.awaySendMu.Unlock()
 		}()
 	}
+
+	u.eventLoopMutex.Lock()
+	u.lastSync = time.Time{}
+	u.eventLoopMutex.Unlock()
 
 	u.clearLoginReady()
 
@@ -4999,18 +5026,26 @@ func (u *User) pruneUpdateCounter() {
 	u.updateCounterMutex.Unlock()
 }
 
-func (u *User) dbBucketName() []byte {
-	if br := u.currentBridge(); br != nil && br.Protocol() != "" {
+func (u *User) dbBucketNameFor(proto string) []byte {
+	if proto != "" {
 		user := u.User
 		// The IRC user of Matrix accounts has the homeserver, the bucket doesn't to
 		// keep the replay cursors saved before that.
-		if br.Protocol() == serviceMatrix {
+		if proto == serviceMatrix {
 			if i := strings.LastIndexByte(user, '/'); i >= 0 {
 				user = user[:i]
 			}
 		}
 
-		return []byte(br.Protocol() + ":" + user)
+		return []byte(proto + ":" + user)
+	}
+
+	return []byte(u.User)
+}
+
+func (u *User) dbBucketName() []byte {
+	if br := u.currentBridge(); br != nil && br.Protocol() != "" {
+		return u.dbBucketNameFor(br.Protocol())
 	}
 
 	return []byte(u.User)
@@ -5170,14 +5205,21 @@ func (u *User) resetSessionState() {
 }
 
 func (u *User) currentLastViewedTarget() (lastViewedTarget, bool) {
-	db := u.getDB()
+	br := u.currentBridge()
+	if br == nil {
+		return lastViewedTarget{}, false
+	}
+
+	proto := br.Protocol()
+
+	db := u.getDB(proto)
 	if db == nil {
 		return lastViewedTarget{}, false
 	}
 
 	return lastViewedTarget{
 		db:     db,
-		bucket: string(u.dbBucketName()),
+		bucket: string(u.dbBucketNameFor(proto)),
 		legacy: u.User,
 	}, true
 }

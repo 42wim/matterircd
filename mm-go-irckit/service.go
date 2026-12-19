@@ -30,12 +30,10 @@ type Command struct {
 }
 
 func logout(u *User, toUser *User, args []string, service string) {
-	if u.inprogress.Load() {
+	if !u.inprogress.CompareAndSwap(false, true) {
 		u.MsgUser(toUser, "login or logout in progress. Please wait")
 		return
 	}
-
-	u.inprogress.Store(true)
 	defer u.inprogress.Store(false)
 
 	br := u.currentBridge()
@@ -53,7 +51,7 @@ const helpArg = "help"
 // matrixReadyTimeout bounds the wait for the initial sync before reporting the verification state.
 const matrixReadyTimeout = 2 * time.Minute
 
-//nolint:funlen,gocyclo
+//nolint:gocyclo
 func loginMatrix(u *User, toUser *User, args []string) {
 	wMsg := "Matrix support is very much EXPERIMENTAL and a work in progress. Use at your own risk."
 	u.respondService(toUser, "WARNING: "+wMsg, serviceMatrix)
@@ -86,14 +84,7 @@ func loginMatrix(u *User, toUser *User, args []string) {
 		u.respondService(toUser, "login or logout in progress. Please wait", serviceMatrix)
 		return
 	}
-
-	handedOff := false
-
-	defer func() {
-		if !handedOff {
-			u.inprogress.Store(false)
-		}
-	}()
+	defer u.inprogress.Store(false)
 
 	if br := u.currentBridge(); br != nil && br.Connected() {
 		u.respondService(toUser, "already logged in to matrix. Please log out first", serviceMatrix)
@@ -111,17 +102,12 @@ func loginMatrix(u *User, toUser *User, args []string) {
 	u.finishLogin(toUser, serviceMatrix)
 
 	br := u.currentBridge()
-	handedOff = true
 
-	go func() {
-		defer u.inprogress.Store(false)
-
-		finishMatrixPostLogin(u, toUser, br)
-	}()
+	go finishMatrixPostLogin(u, toUser, br)
 }
 
 func finishMatrixPostLogin(u *User, toUser *User, br bridge.Bridger) {
-	if br == nil || u.currentBridge() != br || u.ctx.Err() != nil {
+	if br == nil || u.currentBridge() != br || u.sessionContext().Err() != nil {
 		return
 	}
 
@@ -186,12 +172,14 @@ func waitMatrixInitialSync(u *User, toUser *User, br bridge.Bridger) (bool, bool
 
 	u.respondService(toUser, fmt.Sprintf("starting initial Matrix sync%s (this could be a while)%s", ellipsis, ellipsis), serviceMatrix)
 
-	waitCtx, cancel := context.WithTimeout(u.ctx, matrixReadyTimeout)
+	sessionCtx := u.sessionContext()
+
+	waitCtx, cancel := context.WithTimeout(sessionCtx, matrixReadyTimeout)
 	ready := w.WaitReady(waitCtx)
 
 	cancel()
 
-	if !ready && u.ctx.Err() != nil {
+	if !ready && sessionCtx.Err() != nil {
 		return false, false
 	}
 
@@ -709,10 +697,13 @@ func login(u *User, toUser *User, args []string, service string) {
 	}
 
 	if service == serviceMastodon {
-		u.inprogress.Store(true)
+		if !u.inprogress.CompareAndSwap(false, true) {
+			u.respondService(toUser, "login or logout in progress. Please wait", service)
+			return
+		}
 		defer u.inprogress.Store(false)
 
-		if u.br != nil && u.br.Connected() {
+		if br := u.currentBridge(); br != nil && br.Connected() {
 			u.respondService(toUser, "already logged in to mastodon. Please log out first", service)
 
 			return
@@ -732,32 +723,29 @@ func login(u *User, toUser *User, args []string, service string) {
 	}
 
 	if service == serviceSlack { //nolint:nestif
-		var err error
-
 		if len(args) != 1 && len(args) != 3 && len(args) != 4 {
 			u.respondService(toUser, "need LOGIN <team> <login> <pass> [mfatoken] or LOGIN <token>", service)
 			return
 		}
 
-		if len(args) == 1 {
-			u.Credentials.Token = args[len(args)-1]
-		}
+		var cred bridge.Credentials
 
-		if u.Credentials.Token == helpArg {
-			u.respondService(toUser, "need LOGIN <team> <login> <pass> [mfatoken] or LOGIN <token>", service)
-			return
-		}
+		switch len(args) {
+		case 1:
+			if args[0] == helpArg {
+				u.respondService(toUser, "need LOGIN <team> <login> <pass> [mfatoken] or LOGIN <token>", service)
+				return
+			}
 
-		if len(args) == 3 {
-			u.Credentials = bridge.Credentials{
+			cred = bridge.Credentials{Token: args[0]}
+		case 3:
+			cred = bridge.Credentials{
 				Team:  args[0],
 				Login: args[1],
 				Pass:  args[2],
 			}
-		}
-
-		if len(args) == 4 {
-			u.Credentials = bridge.Credentials{
+		case 4:
+			cred = bridge.Credentials{
 				Team:     args[0],
 				Login:    args[1],
 				Pass:     args[2],
@@ -765,16 +753,21 @@ func login(u *User, toUser *User, args []string, service string) {
 			}
 		}
 
-		if u.br != nil && u.br.Connected() {
+		if !u.inprogress.CompareAndSwap(false, true) {
+			u.respondService(toUser, "login or logout in progress. Please wait", service)
+			return
+		}
+		defer u.inprogress.Store(false)
+
+		if br := u.currentBridge(); br != nil && br.Connected() {
 			u.respondService(toUser, "already logged in to slack. Please log out first", service)
 
 			return
 		}
 
-		u.inprogress.Store(true)
-		defer u.inprogress.Store(false)
+		u.Credentials = cred
 
-		err = u.loginTo(serviceSlack)
+		err := u.loginTo(serviceSlack)
 		if err != nil {
 			u.respondService(toUser, err.Error(), service)
 			return
@@ -867,14 +860,17 @@ func login(u *User, toUser *User, args []string, service string) {
 		return
 	}
 
-	if u.br != nil && u.br.Connected() {
+	if !u.inprogress.CompareAndSwap(false, true) {
+		u.respondService(toUser, "login or logout in progress. Please wait", service)
+		return
+	}
+	defer u.inprogress.Store(false)
+
+	if br := u.currentBridge(); br != nil && br.Connected() {
 		u.respondService(toUser, "already logged in to mattermost. Please log out first", service)
 
 		return
 	}
-
-	u.inprogress.Store(true)
-	defer u.inprogress.Store(false)
 
 	u.Credentials = cred
 
