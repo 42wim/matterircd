@@ -3,6 +3,7 @@ package matrix
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -255,6 +256,12 @@ func TestMatrixEventIDNormalizationAndLastSent(t *testing.T) {
 	assert.Equal(t, v1ID, m.NormalizePostID(v1ID))
 	assert.Equal(t, v1LocalhostID, m.NormalizePostID(v1LocalhostBody))
 	assert.Equal(t, v1IPv6ID, m.NormalizePostID(v1IPv6Body))
+	assert.Equal(t, "$143273582443PhrSn:synapse:8448", m.NormalizePostID("143273582443PhrSn:synapse:8448"))
+	assert.Equal(t, "$143273582443PhrSn:192.0.2.1", m.NormalizePostID("143273582443PhrSn:192.0.2.1"))
+	assert.Empty(t, m.NormalizePostID("foo:bar"))
+	assert.Empty(t, m.NormalizePostID("AbCd/dir:src"))
+	assert.Empty(t, m.NormalizePostID("AbCd/dir:example.org"))
+	assert.Empty(t, m.NormalizePostID("/note:example.org"))
 	assert.Empty(t, m.NormalizePostID("foo:bar:baz"))
 
 	assert.Equal(t, roomID.String(), m.GetPostChannelID(t.Context(), v4Body))
@@ -359,4 +366,36 @@ func TestMatrixSetStatusPreservesCustomStatusAndOnlineOnConnect(t *testing.T) {
 
 	assert.Equal(t, "online", req["presence"])
 	assert.Equal(t, "In a meeting", req["status_msg"])
+}
+
+func TestMatrixDisconnectHandlerAuthExpiredCancelsContext(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	m := &Matrix{
+		ctx:     ctx,
+		cancel:  cancel,
+		readyCh: make(chan struct{}),
+	}
+	m.connected.Store(true)
+
+	var gotErr error
+
+	handler := m.disconnectHandler([]func(error){func(err error) {
+		gotErr = err
+	}})
+
+	handler(matrixclient.ErrAuthExpired)
+
+	assert.True(t, m.authExpired.Load())
+	assert.False(t, m.connected.Load())
+	assert.False(t, m.WaitReady(t.Context()))
+
+	if !errors.Is(m.ctx.Err(), context.Canceled) {
+		t.Fatalf("expected m.ctx canceled, got %v", m.ctx.Err())
+	}
+
+	if !errors.Is(gotErr, bridge.ErrAuthExpired) {
+		t.Fatalf("expected wrapped bridge.ErrAuthExpired, got %v", gotErr)
+	}
 }

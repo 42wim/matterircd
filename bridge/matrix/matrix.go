@@ -362,6 +362,10 @@ func (m *Matrix) disconnectHandler(onWsDisconnect []func(error)) func(error) {
 			m.authExpired.Store(true)
 			m.connected.Store(false)
 
+			if m.cancel != nil {
+				m.cancel()
+			}
+
 			err = bridge.WrapAuthExpired(err)
 		}
 
@@ -2488,11 +2492,23 @@ func isMatrixEventIDBody(s string) bool {
 
 func isMatrixV1EventIDBody(s string) bool {
 	local, server, ok := strings.Cut(s, ":")
-	if !ok || !isMatrixEventIDBody(local) {
+	if !ok || strings.ContainsRune(local, '/') || !isMatrixEventIDBody(local) {
 		return false
 	}
 
-	return id.ParseServerName(server) != nil
+	parsed := id.ParseServerName(server)
+	if parsed == nil {
+		return false
+	}
+
+	if parsed.Type == id.ServerNameDNS &&
+		!strings.ContainsRune(parsed.Host, '.') &&
+		parsed.Port == 0 &&
+		!strings.EqualFold(parsed.Host, "localhost") {
+		return false
+	}
+
+	return true
 }
 
 func stripEllipsisSuffix(s string) string {
