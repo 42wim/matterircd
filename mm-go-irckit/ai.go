@@ -3,6 +3,7 @@
 package irckit
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"strconv"
@@ -32,17 +33,18 @@ func (u *User) isBareSummarizePostID(target string) bool {
 		return true
 	}
 
-	if u.br == nil {
+	br := u.currentBridge()
+	if br == nil {
 		return false
 	}
 
-	proto := u.br.Protocol()
-	_, hasResolver := u.br.(bridge.PostIDResolver)
+	proto := br.Protocol()
+	_, hasResolver := br.(bridge.PostIDResolver)
 
-	return (hasResolver || proto == serviceSlack || proto == serviceMsTeams || proto == serviceGoogleChat) && u.br.NormalizePostID(target) != ""
+	return (hasResolver || proto == serviceSlack || proto == serviceMsTeams || proto == serviceGoogleChat) && br.NormalizePostID(target) != ""
 }
 
-func (u *User) getSummarizeThreadEvents(postID string) (string, []*bridge.Event, error) {
+func (u *User) getSummarizeThreadEvents(ctx context.Context, br bridge.Bridger, postID string) (string, []*bridge.Event, error) {
 	resolved, err := resolveBridgePostID(u, "", postID)
 	if err != nil {
 		return "", nil, err
@@ -52,7 +54,7 @@ func (u *User) getSummarizeThreadEvents(postID string) (string, []*bridge.Event,
 		postID = resolved
 	}
 
-	events := u.br.GetPostThread(u.ctx, postID)
+	events := br.GetPostThread(ctx, postID)
 	if len(events) == 0 {
 		return "", nil, fmt.Errorf("thread '@@%s' not found", displayPostID(postID))
 	}
@@ -60,27 +62,27 @@ func (u *User) getSummarizeThreadEvents(postID string) (string, []*bridge.Event,
 	return "thread " + displayPostID(postID), events, nil
 }
 
-func (u *User) getSummarizeChannelEvents(channelID string, query summarizeQuery) []*bridge.Event {
+func (u *User) getSummarizeChannelEvents(ctx context.Context, br bridge.Bridger, channelID string, query summarizeQuery) []*bridge.Event {
 	if query.Since > 0 {
-		return u.br.GetPostsSince(u.ctx, channelID, query.Since)
+		return br.GetPostsSince(ctx, channelID, query.Since)
 	}
 
-	return u.br.GetPosts(u.ctx, channelID, query.Count)
+	return br.GetPosts(ctx, channelID, query.Count)
 }
 
-func (u *User) resolveBareSummarizePostID(target string) (string, []*bridge.Event, bool, error) {
+func (u *User) resolveBareSummarizePostID(ctx context.Context, br bridge.Bridger, target string) (string, []*bridge.Event, bool, error) {
 	resolved, err := u.resolveShortID("", target)
 	if err != nil {
 		return "", nil, true, err
 	}
 
 	if resolved != "" {
-		label, events, threadErr := u.getSummarizeThreadEvents(resolved)
+		label, events, threadErr := u.getSummarizeThreadEvents(ctx, br, resolved)
 		return label, events, true, threadErr
 	}
 
 	if u.isBareSummarizePostID(target) {
-		label, events, threadErr := u.getSummarizeThreadEvents(target)
+		label, events, threadErr := u.getSummarizeThreadEvents(ctx, br, target)
 		return label, events, true, threadErr
 	}
 
@@ -88,50 +90,56 @@ func (u *User) resolveBareSummarizePostID(target string) (string, []*bridge.Even
 }
 
 func (u *User) getSummarizeEvents(target string, query summarizeQuery) (string, []*bridge.Event, error) {
+	br := u.currentBridge()
+	if br == nil {
+		return "", nil, errors.New("not logged in")
+	}
+
+	ctx := u.sessionContext()
 	target = strings.TrimSpace(target)
 
 	// Post / Thread ID (@@<id>)
 	if postID, isThread := strings.CutPrefix(target, "@@"); isThread {
-		return u.getSummarizeThreadEvents(postID)
+		return u.getSummarizeThreadEvents(ctx, br, postID)
 	}
 
 	// Channel (#...)
 	if channelName, ok := strings.CutPrefix(target, "#"); ok {
-		teamID := u.br.GetMe().TeamID
-		channelID := u.br.GetChannelID(u.ctx, channelName, teamID)
+		teamID := br.GetMe().TeamID
+		channelID := br.GetChannelID(ctx, channelName, teamID)
 
-		brchannel, err := u.br.GetChannel(u.ctx, channelID)
+		brchannel, err := br.GetChannel(ctx, channelID)
 		if err != nil {
 			return "", nil, fmt.Errorf("channel '#%s' not found", channelName)
 		}
 
-		return "#" + channelName, u.getSummarizeChannelEvents(brchannel.ID, query), nil
+		return "#" + channelName, u.getSummarizeChannelEvents(ctx, br, brchannel.ID, query), nil
 	}
 
 	explicitDM := strings.HasPrefix(target, "@")
 	if !explicitDM {
 		if strings.HasPrefix(target, "$") || strings.HasSuffix(target, "…") {
-			return u.getSummarizeThreadEvents(target)
+			return u.getSummarizeThreadEvents(ctx, br, target)
 		}
 
 		if exactID := u.lookupExactShortID("", target); exactID != "" {
-			return u.getSummarizeThreadEvents(exactID)
+			return u.getSummarizeThreadEvents(ctx, br, exactID)
 		}
 	}
 
 	// Direct Message (user or @user)
 	userName := strings.TrimPrefix(target, "@")
 
-	channelID := u.br.GetChannelID(u.ctx, userName, "")
+	channelID := br.GetChannelID(ctx, userName, "")
 	if channelID != "" {
-		brchannel, err := u.br.GetChannel(u.ctx, channelID)
+		brchannel, err := br.GetChannel(ctx, channelID)
 		if err == nil {
-			return "@" + userName, u.getSummarizeChannelEvents(brchannel.ID, query), nil
+			return "@" + userName, u.getSummarizeChannelEvents(ctx, br, brchannel.ID, query), nil
 		}
 	}
 
 	if !explicitDM {
-		label, events, matched, err := u.resolveBareSummarizePostID(target)
+		label, events, matched, err := u.resolveBareSummarizePostID(ctx, br, target)
 		if matched {
 			return label, events, err
 		}
@@ -446,6 +454,14 @@ func summarize(u *User, toUser *User, args []string, service string) {
 		}
 	}
 
+	br := u.currentBridge()
+	if br == nil {
+		u.MsgUser(toUser, "Not logged in.")
+		return
+	}
+
+	sessionCtx := u.sessionContext()
+
 	contextLabel, events, err := u.getSummarizeEvents(args[0], query)
 	if err != nil {
 		u.MsgUser(toUser, err.Error())
@@ -460,11 +476,13 @@ func summarize(u *User, toUser *User, args []string, service string) {
 	}
 
 	if geminiClient, ok := aiClient.(*ai.GeminiClient); ok {
-		model = geminiClient.ResolveModel(u.ctx, model)
+		model = geminiClient.ResolveModel(sessionCtx, model)
 	}
 
+	fmtCfg := br.FormatterConfig()
+
 	ellipsis := "..."
-	if u.br.FormatterConfig().Unicode {
+	if fmtCfg.Unicode {
 		ellipsis = "…"
 	}
 
@@ -542,7 +560,7 @@ func summarize(u *User, toUser *User, args []string, service string) {
 
 	startTime := time.Now()
 
-	summaryResult, err := aiClient.Summarize(u.ctx, prompt, query.Thinking)
+	summaryResult, err := aiClient.Summarize(sessionCtx, prompt, query.Thinking)
 	if err != nil {
 		logger.Warnf("AI summarization failed for %s requested by %s: %v", contextLabel, u.Nick, err)
 		u.MsgUser(toUser, fmt.Sprintf("Summarization failed: %v", err))
@@ -557,26 +575,20 @@ func summarize(u *User, toUser *User, args []string, service string) {
 
 	u.MsgUser(toUser, "=== \x02\x1d"+heading+"\x1d\x02 ===")
 
-	disableEmoji := u.br.FormatterConfig().DisableEmoji
-	disableMarkdown := u.br.FormatterConfig().DisableMarkdown
-	inlineCode := u.br.FormatterConfig().MarkdownInlineCode
-	blockQuoteChar, codeBlockPrefix := u.getMarkdownBlockCodePrefix()
-	syntaxHighlighting := u.br.FormatterConfig().SyntaxHighlighting
-	codeBlockSeparator := u.br.FormatterConfig().CodeBlockSeparator
-	preserveNewLines := u.br.FormatterConfig().PreserveNewLines
+	blockQuoteChar, codeBlockPrefix := u.getMarkdownBlockCodePrefixFor(br)
 
 	opts := utils.ProcessMessageOpts{
-		DisableMarkdown:    disableMarkdown,
-		DisableEmoji:       disableEmoji,
-		SyntaxHighlighting: syntaxHighlighting,
+		DisableMarkdown:    fmtCfg.DisableMarkdown,
+		DisableEmoji:       fmtCfg.DisableEmoji,
+		SyntaxHighlighting: fmtCfg.SyntaxHighlighting,
 		CodeBlockPrefix:    codeBlockPrefix,
-		CodeBlockSeparator: codeBlockSeparator,
+		CodeBlockSeparator: fmtCfg.CodeBlockSeparator,
 		BlockquoteChar:     blockQuoteChar,
-		InlineCodeChar:     inlineCode,
-		LinkText:           u.br.FormatterConfig().MarkdownLinkText,
-		LinkURL:            u.br.FormatterConfig().MarkdownLinkURL,
-		Unicode:            u.br.FormatterConfig().Unicode,
-		PreserveNewLines:   preserveNewLines,
+		InlineCodeChar:     fmtCfg.MarkdownInlineCode,
+		LinkText:           fmtCfg.MarkdownLinkText,
+		LinkURL:            fmtCfg.MarkdownLinkURL,
+		Unicode:            fmtCfg.Unicode,
+		PreserveNewLines:   fmtCfg.PreserveNewLines,
 	}
 
 	utils.ProcessMessageText(summaryResult.Content, opts, func(line string) {
