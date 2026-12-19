@@ -634,6 +634,7 @@ func (c *Client) GetUserLocalTime(ctx context.Context, userID id.UserID) string 
 	}
 
 	err := c.mc.GetProfileField(fetchCtx, userID, "m.tz", &p)
+
 	if ctx.Err() != nil {
 		return ""
 	}
