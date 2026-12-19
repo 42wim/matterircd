@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/42wim/matterircd/bridge"
 	"github.com/matterbridge/signalclient"
@@ -237,9 +238,7 @@ func sanitizeIRCName(raw string) string {
 }
 
 func deduplicateName(base, uniqueID string, used map[string]string, maxLen int) string {
-	if len(base) > maxLen {
-		base = base[:maxLen]
-	}
+	base = truncateUTF8Bytes(base, maxLen)
 
 	if existing, taken := used[strings.ToLower(base)]; !taken || existing == uniqueID {
 		return base
@@ -247,12 +246,32 @@ func deduplicateName(base, uniqueID string, used map[string]string, maxLen int) 
 
 	suffix := "-" + shortHash(uniqueID)
 	trim := max(maxLen-len(suffix), 1)
-
-	if len(base) > trim {
-		base = base[:trim]
-	}
+	base = truncateUTF8Bytes(base, trim)
 
 	return base + suffix
+}
+
+func truncateUTF8Bytes(s string, maxBytes int) string {
+	if maxBytes <= 0 {
+		return ""
+	}
+
+	if len(s) <= maxBytes {
+		return s
+	}
+
+	end := 0
+
+	for i, r := range s {
+		next := i + utf8.RuneLen(r)
+		if next > maxBytes {
+			break
+		}
+
+		end = next
+	}
+
+	return s[:end]
 }
 
 func shortHash(s string) string {

@@ -182,16 +182,18 @@ func (c *Client) Login(ctx context.Context) error {
 		return ErrNotLinked
 	}
 
-	err = verifyDevicePassword(ctx, rawDB, device.ACI.String(), c.cred.Password)
+	lock, err := acquireSessionLock(c.cred.StatePath, device.ACI.String())
 	if err != nil {
 		_ = rawDB.Close()
 
 		return err
 	}
 
-	lock, err := acquireSessionLock(c.cred.StatePath, device.ACI.String())
+	err = verifyDevicePassword(ctx, rawDB, device.ACI.String(), c.cred.Password)
 	if err != nil {
 		_ = rawDB.Close()
+
+		lock.Release()
 
 		return err
 	}
@@ -223,6 +225,16 @@ func (c *Client) Login(ctx context.Context) error {
 
 	statusChan, err := sm.StartReceiveLoops(loginCtx)
 	if err != nil {
+		c.Lock()
+		c.Ctx = nil
+		c.loginCancel = nil
+		c.lock = nil
+		c.rawDB = nil
+		c.container = nil
+		c.sm = nil
+		c.User = nil
+		c.Unlock()
+
 		cancel()
 
 		_ = rawDB.Close()
@@ -250,12 +262,14 @@ func (c *Client) Logout(_ context.Context) error {
 	c.connected.Store(false)
 
 	c.Lock()
+	c.Ctx = nil
 	cancel := c.loginCancel
 	c.loginCancel = nil
 	sm := c.sm
 	c.sm = nil
 	rawDB := c.rawDB
 	c.rawDB = nil
+	c.container = nil
 	lock := c.lock
 	c.lock = nil
 	c.Unlock()
@@ -284,10 +298,10 @@ func (c *Client) Logout(_ context.Context) error {
 // Ping verifies that the Signal WebSocket session is connected.
 func (c *Client) Ping(_ context.Context) error {
 	c.RLock()
-	sm := c.sm
+	connected := c.connected.Load() && c.sm != nil
 	c.RUnlock()
 
-	if sm == nil || !sm.IsConnected() {
+	if !connected {
 		return errors.New("signalclient: not connected")
 	}
 
@@ -339,12 +353,12 @@ func restrictStateFilePerms(statePath string) error {
 		}
 	}
 
-	f, err := os.OpenFile(statePath, os.O_CREATE|os.O_RDWR, 0o600)
-	if err != nil {
+	f, err := os.OpenFile(statePath, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o600)
+	if err == nil {
+		_ = f.Close()
+	} else if !errors.Is(err, os.ErrExist) {
 		return fmt.Errorf("signalclient: create state file: %w", err)
 	}
-
-	_ = f.Close()
 
 	err = os.Chmod(statePath, 0o600)
 	if err != nil {
@@ -358,10 +372,9 @@ func restrictSQLiteSidecarPerms(statePath string) error {
 	for _, suffix := range []string{"-wal", "-shm"} {
 		sidecar := statePath + suffix
 
-		f, err := os.OpenFile(sidecar, os.O_CREATE|os.O_RDWR, 0o600)
-		if err == nil {
-			_ = f.Close()
-			_ = os.Chmod(sidecar, 0o600)
+		err := os.Chmod(sidecar, 0o600)
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("signalclient: chmod sqlite sidecar %s: %w", suffix, err)
 		}
 	}
 
@@ -432,15 +445,15 @@ func (c *Client) watchConnectionStatus(ctx context.Context, statusChan chan sign
 				c.connected.Store(true)
 				c.emit(&Message{Type: EventConnected})
 
-				if c.OnConnect != nil {
-					c.OnConnect()
+				if cb := c.OnConnect; cb != nil {
+					go cb()
 				}
 			case signalmeow.SignalConnectionEventDisconnected:
 				c.connected.Store(false)
 				c.emit(&Message{Type: EventDisconnected, Err: status.Err})
 
-				if c.OnDisconnect != nil {
-					c.OnDisconnect(status.Err)
+				if cb := c.OnDisconnect; cb != nil {
+					go cb(status.Err)
 				}
 			case signalmeow.SignalConnectionEventLoggedOut:
 				c.connected.Store(false)
@@ -452,8 +465,8 @@ func (c *Client) watchConnectionStatus(ctx context.Context, statusChan chan sign
 
 				c.emit(&Message{Type: EventLoggedOut, Err: err})
 
-				if c.OnDisconnect != nil {
-					c.OnDisconnect(err)
+				if cb := c.OnDisconnect; cb != nil {
+					go cb(err)
 				}
 			}
 		}

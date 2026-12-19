@@ -21,6 +21,7 @@ var (
 type sessionLock struct {
 	cleanPath string
 	lockFile  *os.File
+	once      sync.Once
 }
 
 func acquireSessionLock(statePath, accountKey string) (*sessionLock, error) {
@@ -97,13 +98,15 @@ func (l *sessionLock) Release() {
 		return
 	}
 
-	if l.lockFile != nil {
-		_ = syscall.Flock(int(l.lockFile.Fd()), syscall.LOCK_UN)
-		_ = l.lockFile.Close()
-		l.lockFile = nil
-	}
+	l.once.Do(func() {
+		if l.lockFile != nil {
+			_ = syscall.Flock(int(l.lockFile.Fd()), syscall.LOCK_UN)
+			_ = l.lockFile.Close()
+			l.lockFile = nil
+		}
 
-	releaseInProcessLock(l.cleanPath)
+		releaseInProcessLock(l.cleanPath)
+	})
 }
 
 func releaseInProcessLock(absPath string) {

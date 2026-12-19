@@ -5,7 +5,9 @@ package signalclient
 import (
 	"context"
 	"encoding/base64"
+	"strings"
 
+	"go.mau.fi/mautrix-signal/pkg/libsignalgo"
 	"go.mau.fi/mautrix-signal/pkg/signalmeow/events"
 	"go.mau.fi/mautrix-signal/pkg/signalmeow/protobuf/signalpb"
 
@@ -18,11 +20,18 @@ func (c *Client) handleSignalEvent(evt events.SignalEvent) bool {
 		c.handleChatEvent(e)
 	case *events.ContactList:
 		me := c.Me()
+		updated := false
+
 		for _, r := range e.Contacts {
 			if u := recipientToUser(r, me); u != nil {
 				c.CacheUser(u)
-				c.emit(&Message{Type: EventContactUpdate, User: u})
+
+				updated = true
 			}
+		}
+
+		if updated {
+			c.emit(&Message{Type: EventContactUpdate})
 		}
 	case *events.ACIFound:
 		if u := c.GetUser(e.PNI.UUID.String()); u != nil {
@@ -112,14 +121,15 @@ func (c *Client) handleDeleteForMe(e *events.DeleteForMe) {
 
 func (c *Client) resolveDeleteForMeAuthor(m *signalpb.AddressableMessage, ownACI string) string {
 	if a := m.GetAuthorServiceId(); a != "" {
-		return a
+		return c.normalizeServiceID(a)
 	}
 
-	if b := m.GetAuthorServiceIdBinary(); len(b) == 16 {
-		u, err := uuid.FromBytes(b)
-		if err == nil {
-			return u.String()
+	if id, isPNI := parseServiceIDBinary(m.GetAuthorServiceIdBinary()); id != "" {
+		if isPNI {
+			return c.resolvePNIToConvID(id)
 		}
+
+		return id
 	}
 
 	if phone := m.GetAuthorE164(); phone != "" {
@@ -141,14 +151,15 @@ func (c *Client) resolveDeleteForMeConv(conv *signalpb.ConversationIdentifier) (
 	}
 
 	if sid := conv.GetThreadServiceId(); sid != "" {
-		return sid, false
+		return c.normalizeServiceID(sid), false
 	}
 
-	if b := conv.GetThreadServiceIdBinary(); len(b) == 16 {
-		u, err := uuid.FromBytes(b)
-		if err == nil {
-			return u.String(), false
+	if id, isPNI := parseServiceIDBinary(conv.GetThreadServiceIdBinary()); id != "" {
+		if isPNI {
+			return c.resolvePNIToConvID(id), false
 		}
+
+		return id, false
 	}
 
 	if phone := conv.GetThreadE164(); phone != "" {
@@ -167,11 +178,10 @@ func (c *Client) handleChatEvent(e *events.ChatEvent) {
 
 	senderACI := e.Info.Sender.String()
 	convID := e.Info.ChatID
-	isGroup := false
+	isGroup := chatEventIsGroup(e)
 
-	_, parseErr := uuid.Parse(convID)
-	if parseErr != nil && convID != "" {
-		isGroup = true
+	if !isGroup {
+		convID = c.normalizeServiceID(convID)
 	}
 
 	me := c.Me()
@@ -208,7 +218,6 @@ func (c *Client) handleChatEvent(e *events.ChatEvent) {
 	}
 }
 
-//nolint:funlen
 func (c *Client) handleDataMessage(dm *signalpb.DataMessage, convID, senderACI string, isGroup, isSelfNote bool) {
 	if dm == nil {
 		return
@@ -251,23 +260,7 @@ func (c *Client) handleDataMessage(dm *signalpb.DataMessage, convID, senderACI s
 	}
 
 	if gv2 := dm.GetGroupV2(); isGroup && gv2 != nil && len(gv2.GetGroupChange()) > 0 {
-		ctx := c.Ctx
-		if ctx == nil {
-			ctx = context.Background()
-		}
-
-		updated, fetchErr := c.FetchGroup(ctx, convID)
-		if fetchErr != nil {
-			c.logger.Debugf("FetchGroup(%s) on GroupChange failed: %v", convID, fetchErr)
-		} else if updated != nil {
-			c.emit(&Message{
-				Type:    EventGroupUpdate,
-				Group:   updated,
-				ConvID:  convID,
-				IsGroup: true,
-				UserID:  senderACI,
-			})
-		}
+		c.handleGroupChange(convID, senderACI)
 	}
 
 	post := dataMessageToChatMessage(dm, convID, senderACI, isGroup, isSelfNote)
@@ -277,6 +270,37 @@ func (c *Client) handleDataMessage(dm *signalpb.DataMessage, convID, senderACI s
 
 	c.CacheMessage(post)
 	c.emit(&Message{Type: EventPosted, Post: post, ConvID: convID, IsGroup: isGroup})
+}
+
+func (c *Client) handleGroupChange(convID, senderACI string) {
+	c.RLock()
+	ctx := c.Ctx
+	c.RUnlock()
+
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	updated, fetchErr := c.FetchGroup(ctx, convID)
+	if fetchErr != nil {
+		if isGroupForbiddenOrNotFound(fetchErr) {
+			c.handleGroupRemoved(convID, senderACI)
+		} else {
+			c.logger.Debugf("FetchGroup(%s) on GroupChange failed: %v", convID, fetchErr)
+		}
+
+		return
+	}
+
+	if updated != nil {
+		c.emit(&Message{
+			Type:    EventGroupUpdate,
+			Group:   updated,
+			ConvID:  convID,
+			IsGroup: true,
+			UserID:  senderACI,
+		})
+	}
 }
 
 //nolint:funlen
@@ -345,16 +369,66 @@ func dataMessageToChatMessage(dm *signalpb.DataMessage, convID, senderACI string
 	return post
 }
 
+func chatEventIsGroup(e *events.ChatEvent) bool {
+	switch content := e.Event.(type) {
+	case *signalpb.DataMessage:
+		return content.GetGroupV2() != nil
+	case *signalpb.EditMessage:
+		dm := content.GetDataMessage()
+
+		return dm != nil && dm.GetGroupV2() != nil
+	case *signalpb.TypingMessage:
+		return len(content.GetGroupId()) > 0
+	default:
+		return false
+	}
+}
+
+func (c *Client) normalizeServiceID(sid string) string {
+	if len(sid) > 4 && strings.EqualFold(sid[:4], "PNI:") {
+		return c.resolvePNIToConvID(sid[4:])
+	}
+
+	return sid
+}
+
+func (c *Client) resolvePNIToConvID(pni string) string {
+	if u := c.GetUser(pni); u != nil && u.ACI != "" {
+		return u.ACI
+	}
+
+	return pni
+}
+
+func parseServiceIDBinary(b []byte) (string, bool) {
+	switch len(b) {
+	case libsignalgo.ServiceIDUUIDLength:
+		parsed, err := uuid.FromBytes(b)
+		if err == nil {
+			return parsed.String(), false
+		}
+	case libsignalgo.ServiceIDFixedBytesLength:
+		sidType := libsignalgo.ServiceIDType(b[0])
+		if sidType != libsignalgo.ServiceIDTypeACI && sidType != libsignalgo.ServiceIDTypePNI {
+			return "", false
+		}
+
+		parsed, err := uuid.FromBytes(b[1:])
+		if err == nil {
+			return parsed.String(), sidType == libsignalgo.ServiceIDTypePNI
+		}
+	}
+
+	return "", false
+}
+
 func resolveACI(aciStr string, aciBin []byte) string {
 	if aciStr != "" {
 		return aciStr
 	}
 
-	if len(aciBin) == 16 {
-		parsed, err := uuid.FromBytes(aciBin)
-		if err == nil {
-			return parsed.String()
-		}
+	if id, _ := parseServiceIDBinary(aciBin); id != "" {
+		return id
 	}
 
 	return ""

@@ -493,7 +493,7 @@ func (s *Signal) emitChatPost(post *signalclient.ChatMessage, eventType string) 
 	}
 
 	s.recordHistory(post.ConvID, eventType, historyEntry{
-		event:     ev,
+		event:     cloneBridgeEvent(ev),
 		msgID:     msgID,
 		parentID:  parentID,
 		text:      text,
