@@ -575,3 +575,52 @@ func TestCachedChannelIDByNameDetectsRoomRename(t *testing.T) {
 	// Stale cached entry must miss once room.Name diverges from rn.base.
 	assert.Empty(t, m.cachedChannelIDByName("general"))
 }
+
+func TestGetUserLocalTimeTransientErrorNotNegativeCached(t *testing.T) {
+	var tzCalls atomic.Int32
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+
+		switch r.URL.Path {
+		case "/_matrix/client/v3/account/whoami":
+			_, _ = w.Write([]byte(`{"user_id":"@alice:example.org","device_id":"DEV1"}`))
+		case "/_matrix/client/v3/profile/@dave:example.org/m.tz":
+			if tzCalls.Add(1) == 1 {
+				w.WriteHeader(http.StatusInternalServerError)
+				_, _ = w.Write([]byte(`{"errcode":"M_UNKNOWN","error":"temporary error"}`))
+
+				return
+			}
+
+			_, _ = w.Write([]byte(`{"m.tz":"UTC"}`))
+		case "/_matrix/client/v3/sync":
+			<-r.Context().Done()
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	mc, err := matrixclient.New(ctx, matrixclient.Credentials{
+		Server: srv.URL,
+		Token:  "test-token",
+	}, nil)
+	if err != nil {
+		t.Fatalf("matrixclient.New failed: %v", err)
+	}
+
+	defer mc.Logout()
+
+	// Transient 500 must not poison tzCache; the next lookup must retry and succeed.
+	assert.Empty(t, mc.GetUserLocalTime(t.Context(), "@dave:example.org"))
+	assert.NotEmpty(t, mc.GetUserLocalTime(t.Context(), "@dave:example.org"))
+	assert.Equal(t, int32(2), tzCalls.Load())
+
+	// Subsequent call hits the positive cache without another HTTP request.
+	assert.NotEmpty(t, mc.GetUserLocalTime(t.Context(), "@dave:example.org"))
+	assert.Equal(t, int32(2), tzCalls.Load())
+}

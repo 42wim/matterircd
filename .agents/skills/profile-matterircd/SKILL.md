@@ -46,7 +46,8 @@ and live multi-bridge memory/goroutine/CPU footprint.
    `make build-signal` or `make build`).
 
 2. **Launch `matterircd` as a background daemon** with `--debug` logging
-   redirected into the scratch directory:
+   redirected into the scratch directory (requires `profiling = true` in
+   `matterircd.toml`, bound via `--profilingbind`, default `127.0.0.1:6060`):
    ```bash
    mkdir -p <scratch_dir>
    exec ./matterircd --conf matterircd.toml --debug > <scratch_dir>/matterircd.log 2>&1

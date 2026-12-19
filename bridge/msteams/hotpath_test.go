@@ -378,3 +378,95 @@ func TestMSTeamsPrefetchIncompleteOrZeroCreateAtFallsBack(t *testing.T) {
 	assert.False(t, ok)
 	assert.Nil(t, reused)
 }
+
+func TestMSTeamsPrefetchCompleteShortDMReusedWhenNewerThanSince(t *testing.T) {
+	const (
+		myMRI    = "8:live:me"
+		peerMRI  = "8:live:peer"
+		dmConvID = "19:dm-short-complete@thread.v2"
+		sinceMS  = int64(1700001000000)
+	)
+
+	var (
+		mu       sync.Mutex
+		msgCalls int
+	)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+
+		switch {
+		case r.URL.Path == "/v1/threads/"+dmConvID:
+			_, _ = w.Write([]byte(`{"members":[{"id":"` + myMRI + `"},{"id":"` + peerMRI + `"}]}`))
+		case strings.HasSuffix(r.URL.Path, "/messages"):
+			mu.Lock()
+			msgCalls++
+			mu.Unlock()
+
+			// No backwardLink and < limit: GetMessagesWithStatus reports complete == true.
+			encErr := json.NewEncoder(w).Encode(map[string]any{
+				"messages": []map[string]any{
+					{
+						"id":            "1700002200000",
+						"messagetype":   "Text",
+						"from":          "https://x/users/" + peerMRI,
+						"imdisplayname": "Peer User",
+						"composetime":   "2023-11-14T22:50:00.000Z",
+						"content":       "only message",
+					},
+				},
+			})
+			if encErr != nil {
+				http.Error(w, encErr.Error(), http.StatusInternalServerError)
+			}
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	mc := msteamsclient.New(msteamsclient.Credentials{
+		AccountType:    msteamsclient.AccountPersonal,
+		ChatServiceURL: srv.URL,
+		TokenState: &msteamsclient.TokenState{ //nolint:gosec // mock token in test
+			AccountType:      msteamsclient.AccountPersonal,
+			SkypeToken:       "mock-token",
+			SkypeTokenExpiry: time.Now().Add(time.Hour),
+			UserMRI:          myMRI,
+			DisplayName:      "Me",
+		},
+	})
+
+	ctx := context.Background()
+
+	err := mc.Authenticate(ctx)
+	if err != nil {
+		t.Fatalf("Authenticate failed: %v", err)
+	}
+
+	msgParentCache, _ := lru.New[string, CachedPost](16)
+	msgLastSentCache, _ := lru.New[string, string](16)
+	msgConvCache, _ := lru.New[string, string](16)
+	m := &MSTeams{
+		mc:               mc,
+		cfg:              loadTestMSTeamsConfig(t),
+		msgParentCache:   msgParentCache,
+		msgLastSentCache: msgLastSentCache,
+		msgConvCache:     msgConvCache,
+		chanByID:         make(map[string]string),
+		idByChan:         make(map[string]string),
+		nickByMRI:        make(map[string]string),
+		mriByNick:        make(map[string]string),
+	}
+
+	m.resolveUnnamedDMPeers(ctx, []*msteamsclient.Conversation{{ID: dmConvID, Type: msteamsclient.ConversationDM, LastPostAt: 1700002200000}})
+
+	// Because GetMessagesWithStatus reported complete == true, GetSyncReplayEvents
+	// reuses the prefetch with 0 extra HTTP calls even though CreateAt > sinceMS.
+	evs := m.GetSyncReplayEvents(ctx, dmConvID, sinceMS, false)
+	assert.Len(t, evs, 1)
+
+	mu.Lock()
+	assert.Equal(t, 1, msgCalls)
+	mu.Unlock()
+}

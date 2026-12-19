@@ -18,6 +18,7 @@ import (
 
 	"github.com/42wim/matterircd/bridge"
 	"github.com/42wim/matterircd/config"
+	"github.com/gorilla/websocket"
 	"github.com/matterbridge/matterclient"
 	"github.com/mattermost/mattermost/server/public/model"
 	"github.com/sirupsen/logrus"
@@ -923,4 +924,178 @@ func TestMyUserIDAndMainTeamIDConcurrent(t *testing.T) {
 	})
 
 	wg.Wait()
+}
+
+func TestMatterclientClearedSelfTZAndChannelNameAndTeamConcurrent(t *testing.T) {
+	dmName := testMeID + "__" + testPeerID
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+
+		switch r.URL.Path {
+		case "/api/v4/channels/ch-dm":
+			_ = json.NewEncoder(w).Encode(&model.Channel{Id: "ch-dm", Name: dmName, Type: model.ChannelTypeDirect})
+		case "/api/v4/users/me/teams/team-main/channels":
+			_ = json.NewEncoder(w).Encode([]*model.Channel{{Id: "ch-dm", Name: dmName, Type: model.ChannelTypeDirect}})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	mc := matterclient.New("me", "pass", "mainteam", strings.TrimPrefix(srv.URL, "http://"), "")
+	mc.NoTLS = true
+	mc.Client = model.NewAPIv4Client(srv.URL)
+	mc.User = &model.User{
+		Id:       testMeID,
+		Username: "me",
+		Timezone: model.StringMap{"useAutomaticTimezone": "false", "manualTimezone": "Australia/Sydney"},
+	}
+	mc.Team = &matterclient.Team{ID: "team-main", Team: &model.Team{Id: "team-main", Name: "mainteam"}}
+
+	mc.UpdateUser(mc.User)
+	mc.UpdateUser(&model.User{Id: testPeerID, Username: "peer", Nickname: "peer"})
+
+	// Initial self timezone resolves from login user, then clearing cached Timezone returns "".
+	assert.Equal(t, "Australia/Sydney", mc.GetSelfTimezone())
+
+	mc.UpdateUser(&model.User{
+		Id:       testMeID,
+		Username: "me",
+		Timezone: model.StringMap{"useAutomaticTimezone": "false", "manualTimezone": ""},
+	})
+	assert.Empty(t, mc.GetSelfTimezone())
+
+	ctx := t.Context()
+	if ch := mc.GetChannel(ctx, "ch-dm"); ch == nil {
+		t.Fatal("failed to warm ch-dm cache")
+	}
+
+	// Concurrent GetChannelNameAndTeam and UpdateChannels must be race-free on DM channels.
+	var wg sync.WaitGroup
+
+	wg.Go(func() {
+		for range 50 {
+			_ = mc.UpdateChannels(ctx)
+		}
+	})
+
+	wg.Go(func() {
+		for range 100 {
+			name, teamID, found := mc.GetChannelNameAndTeam(ctx, "ch-dm")
+			assert.True(t, found)
+			assert.Equal(t, dmName, name)
+			assert.Empty(t, teamID)
+		}
+	})
+
+	wg.Wait()
+}
+
+func TestMatterclientWsUserUpdatedClearsStaleProps(t *testing.T) {
+	pushCh := make(chan string, 4)
+	upgrader := websocket.Upgrader{
+		CheckOrigin: func(*http.Request) bool { return true },
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+
+		for {
+			select {
+			case payload := <-pushCh:
+				writeErr := conn.WriteMessage(websocket.TextMessage, []byte(payload))
+				if writeErr != nil {
+					return
+				}
+			case <-r.Context().Done():
+				return
+			}
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	wsClient, err := model.NewWebSocketClient4("ws"+strings.TrimPrefix(srv.URL, "http"), "test-token")
+	if err != nil {
+		t.Fatalf("NewWebSocketClient4 failed: %v", err)
+	}
+
+	wsClient.Listen()
+
+	mc := matterclient.New("me", "pass", "mainteam", strings.TrimPrefix(srv.URL, "http://"), "")
+	mc.NoTLS = true
+	mc.Client = model.NewAPIv4Client(srv.URL)
+	mc.WsClient = wsClient
+	mc.WsConnected = true
+	mc.User = &model.User{Id: testMeID, Username: "me"}
+	mc.UpdateUser(&model.User{
+		Id:       testAliceID,
+		Username: "alice",
+		UpdateAt: 1000,
+		Props:    model.StringMap{"customStatus": `{"emoji":"coffee","text":"Break"}`},
+	})
+
+	cs, _, hasCS := mc.GetUserRawCustomStatus(testAliceID)
+	assert.True(t, hasCS)
+	assert.Equal(t, "Break", cs.Text)
+
+	wsCtx, wsCancel := context.WithCancel(t.Context())
+	done := make(chan struct{})
+
+	go func() {
+		defer close(done)
+
+		mc.WsReceiver(wsCtx)
+	}()
+
+	t.Cleanup(func() {
+		wsCancel()
+
+		_ = wsClient.Conn.Close()
+		wsClient.Close()
+
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+		}
+	})
+
+	// Omitted "props" on user_updated must clear stale cached Props.
+	pushCh <- `{"event":"user_updated","data":{"user":{"id":"` + testAliceID + `","username":"alice","update_at":2000}},"broadcast":{},"seq":1}`
+
+	select {
+	case <-mc.MessageChan:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for first user_updated event")
+	}
+
+	_, _, hasCS = mc.GetUserRawCustomStatus(testAliceID)
+	assert.False(t, hasCS)
+
+	// Re-seed Props and verify explicit "props": null clears them as well.
+	mc.UpdateUser(&model.User{
+		Id:       testAliceID,
+		Username: "alice",
+		UpdateAt: 2500,
+		Props:    model.StringMap{"customStatus": `{"emoji":"palm_tree","text":"OOO"}`},
+	})
+
+	cs, _, hasCS = mc.GetUserRawCustomStatus(testAliceID)
+	assert.True(t, hasCS)
+	assert.Equal(t, "OOO", cs.Text)
+
+	pushCh <- `{"event":"user_updated","data":{"user":{"id":"` + testAliceID + `","username":"alice","update_at":3000,"props":null}},"broadcast":{},"seq":2}`
+
+	select {
+	case <-mc.MessageChan:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for second user_updated event")
+	}
+
+	_, _, hasCS = mc.GetUserRawCustomStatus(testAliceID)
+	assert.False(t, hasCS)
 }

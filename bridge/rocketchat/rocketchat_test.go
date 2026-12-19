@@ -742,3 +742,51 @@ func TestRocketChatUsersListProbeCountOneAndPagination(t *testing.T) {
 		assert.Equal(t, "bob", bob.Nick)
 	})
 }
+
+func TestRocketChatUsersListFiltersInactiveUsers(t *testing.T) {
+	allUsers := []map[string]any{
+		{testFieldID: testUserMeID, testFieldUsername: testUserMeNick, testFieldName: testUserMeName, testFieldActive: true},
+		{testFieldID: "uInactive", testFieldUsername: "deactivated", testFieldName: "Deactivated", testFieldActive: false},
+		{testFieldID: "uOmitted", testFieldUsername: "omitted", testFieldName: "Omitted"},
+	}
+
+	var (
+		mu    sync.Mutex
+		calls []string
+	)
+
+	rc := newTestBridgeWithUsersList(t, func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		offset, _ := strconv.Atoi(q.Get("offset"))
+		count, _ := strconv.Atoi(q.Get("count"))
+
+		mu.Lock()
+
+		calls = append(calls, q.Get("offset")+":"+q.Get("count"))
+		mu.Unlock()
+
+		end := min(offset+count, len(allUsers))
+		page := allUsers[min(offset, len(allUsers)):end]
+
+		writeJSON(t, w, map[string]any{
+			testFieldSuccess: true,
+			"total":          len(allUsers),
+			"users":          page,
+		})
+	})
+
+	mu.Lock()
+	assert.Equal(t, []string{"0:1", "1:100"}, calls)
+	mu.Unlock()
+
+	users := rc.GetUsers()
+	byID := make(map[string]string, len(users))
+
+	for _, u := range users {
+		byID[u.User] = u.Nick
+	}
+
+	assert.Equal(t, testUserMeNick, byID[testUserMeID])
+	assert.Equal(t, "omitted", byID["uOmitted"])
+	assert.NotContains(t, byID, "uInactive")
+}
