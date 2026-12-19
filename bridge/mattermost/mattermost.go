@@ -1427,7 +1427,7 @@ func (m *Mattermost) Nick(ctx context.Context, name string) error {
 }
 
 func (m *Mattermost) GetChannelName(ctx context.Context, channelID string) string {
-	if channelID == "" || strings.HasPrefix(channelID, "&") || strings.HasPrefix(channelID, "#") || channelID == m.mc.User.Nickname || channelID == m.mc.User.Username {
+	if channelID == "" || strings.HasPrefix(channelID, "&") || strings.HasPrefix(channelID, "#") || m.isOwnUserName(channelID) {
 		return channelID
 	}
 
@@ -1720,6 +1720,21 @@ func (m *Mattermost) myUserID() string {
 	}
 
 	return m.mc.User.Id
+}
+
+func (m *Mattermost) isOwnUserName(name string) bool {
+	if m.mc == nil {
+		return false
+	}
+
+	m.mc.RLock()
+	defer m.mc.RUnlock()
+
+	if m.mc.User == nil {
+		return false
+	}
+
+	return name == m.mc.User.Nickname || name == m.mc.User.Username
 }
 
 func (m *Mattermost) mainTeamID() string {

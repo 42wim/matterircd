@@ -502,7 +502,7 @@ func TestCachedChannelIDByNameDetectsRoomRename(t *testing.T) {
 
 	h.readyCh = make(chan struct{})
 
-	renamedCh := make(chan struct{}, 1)
+	allowRename := make(chan struct{})
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -520,15 +520,16 @@ func TestCachedChannelIDByNameDetectsRoomRename(t *testing.T) {
 					"rooms":{"join":{"!renamed:example.org":{"state":{"events":[{"type":"m.room.name","state_key":"","sender":"@alice:example.org","origin_server_ts":1000,"content":{"name":"general"}}]},"timeline":{"events":[]}}}}
 				}`))
 			case 2:
+				select {
+				case <-allowRename:
+				case <-r.Context().Done():
+					return
+				}
+
 				_, _ = w.Write([]byte(`{
 					"next_batch":"s2",
 					"rooms":{"join":{"!renamed:example.org":{"state":{"events":[{"type":"m.room.name","state_key":"","sender":"@alice:example.org","origin_server_ts":2000,"content":{"name":"random"}}]},"timeline":{"events":[]}}}}
 				}`))
-
-				select {
-				case renamedCh <- struct{}{}:
-				default:
-				}
 			default:
 				<-r.Context().Done()
 			}
@@ -564,11 +565,7 @@ func TestCachedChannelIDByNameDetectsRoomRename(t *testing.T) {
 
 	assert.Equal(t, roomID.String(), m.cachedChannelIDByName("general"))
 
-	select {
-	case <-renamedCh:
-	case <-time.After(2 * time.Second):
-		t.Fatal("timed out waiting for rename sync")
-	}
+	close(allowRename)
 
 	assert.Eventually(t, func() bool {
 		room, ok := mc.Room(roomID)

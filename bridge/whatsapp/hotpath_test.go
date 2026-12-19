@@ -20,6 +20,15 @@ func TestWhatsAppCachedGroupAdminsAndChannelMember(t *testing.T) {
 	assert.False(t, member)
 	assert.False(t, cached)
 
+	// After an empty rebuild, groupAdmins is non-nil so misses are authoritative.
+	w.namesMu.Lock()
+	w.rebuildChannelNamesLocked(nil)
+	w.namesMu.Unlock()
+
+	member, cached = w.cachedChannelMember("g1@g.us")
+	assert.False(t, member)
+	assert.True(t, cached)
+
 	groups := []*whatsappclient.Group{
 		{
 			ID:      "g1@g.us",

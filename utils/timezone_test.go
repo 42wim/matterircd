@@ -144,6 +144,15 @@ func TestFormatCustomStatusDSTSpringForward(t *testing.T) {
 	if gotTwoDays != "OOO (Until Tue, 06 Oct 09:00)" {
 		t.Fatalf("unexpected spring-forward +2 day status: %q", gotTwoDays)
 	}
+
+	// 2026-04-05 is a 25-hour DST fall-back day in Australia/Sydney (03:00 AEDT -> 02:00 AEST).
+	nowFall := time.Date(2026, 4, 5, 10, 0, 0, 0, sydLoc)
+	expFallTomorrow := time.Date(2026, 4, 6, 9, 0, 0, 0, sydLoc)
+
+	gotFallTomorrow := FormatCustomStatusWithLocations("OOO", expFallTomorrow, sydLoc, sydLoc, nowFall)
+	if gotFallTomorrow != "OOO (Until Tomorrow at 09:00)" {
+		t.Fatalf("unexpected fall-back tomorrow status: %q", gotFallTomorrow)
+	}
 }
 
 func BenchmarkLoadLocationHit(b *testing.B) {

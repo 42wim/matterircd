@@ -224,4 +224,29 @@ func TestFormatFullCodeBlockDisabledHighlightingSkipsChroma(t *testing.T) {
 	if cached {
 		t.Fatalf("expected disabled syntax highlighting not to query/cache lexer %q", unknownLexer)
 	}
+
+	// Delimiter-containing fence tags also skip normalizeLexer/Chroma when highlighting is off.
+	const delimLexer = "zz_no_such_delim_lexer title=demo"
+
+	lines = nil
+
+	FormatFullCodeBlock("a\nb", delimLexer, "", ProcessMessageOpts{}, func(line string) {
+		lines = append(lines, line)
+	})
+
+	if !slices.Equal(lines, []string{"\x16" + delimLexer + "\x16", "a", "b"}) {
+		t.Fatalf("FormatFullCodeBlock(delim) = %v", lines)
+	}
+
+	// ASCII grid-table rendering still works with Unicode enabled and highlighting disabled.
+	tableInput := "intro\n+---+---+\n| a | b |\n+---+---+\noutro"
+	lines = nil
+
+	FormatFullCodeBlock(tableInput, "text", "", ProcessMessageOpts{Unicode: true}, func(line string) {
+		lines = append(lines, line)
+	})
+
+	if len(lines) < 5 || lines[1] != "intro" || lines[len(lines)-1] != "outro" || !strings.Contains(lines[2], "┌") {
+		t.Fatalf("unexpected grid-table output with highlighting disabled: %v", lines)
+	}
 }

@@ -54,6 +54,15 @@ func TestSignalCachedGroupAdminsAndChannelMember(t *testing.T) {
 	assert.False(t, member)
 	assert.False(t, cached)
 
+	// After an empty rebuild, groupAdmins is non-nil so misses are authoritative.
+	s.namesMu.Lock()
+	s.rebuildChannelNamesLocked(nil)
+	s.namesMu.Unlock()
+
+	member, cached = s.cachedChannelMember("grp1")
+	assert.False(t, member)
+	assert.True(t, cached)
+
 	groups := []*signalclient.Group{
 		{
 			ID:      "grp1",

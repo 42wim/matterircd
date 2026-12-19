@@ -549,6 +549,13 @@ func FormatFullCodeBlock(text, lexer, indent string, opts ProcessMessageOpts, yi
 		yield(prefix + "\x16" + lexer + "\x16")
 	}
 
+	mayHaveGridTable := opts.Unicode && !opts.DisableMarkdown && (strings.Contains(text, "+-") || strings.Contains(text, "+="))
+	if opts.SyntaxHighlighting == "" && !mayHaveGridTable {
+		emitLines(text, prefix, yield)
+
+		return
+	}
+
 	normLexer := normalizeLexer(lexer)
 
 	var (
@@ -566,7 +573,7 @@ func FormatFullCodeBlock(text, lexer, indent string, opts ProcessMessageOpts, yi
 		return chromaLexer, hasLexer
 	}
 
-	if opts.Unicode && !opts.DisableMarkdown && (strings.Contains(text, "+-") || strings.Contains(text, "+=")) && isASCIIGridTableLexerWithLookup(normLexer, loadLexer) {
+	if mayHaveGridTable && isASCIIGridTableLexerWithLookup(normLexer, loadLexer) {
 		if emitASCIIGridTables(text, prefix, func(seg string) {
 			if opts.SyntaxHighlighting == "" {
 				emitLines(seg, prefix, yield)

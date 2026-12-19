@@ -881,14 +881,22 @@ func BenchmarkGetUserIDsCached500(b *testing.B) {
 }
 
 func TestMyUserIDAndMainTeamIDConcurrent(t *testing.T) {
+	nilBridge := &Mattermost{}
+	assert.Empty(t, nilBridge.myUserID())
+	assert.Empty(t, nilBridge.mainTeamID())
+	assert.False(t, nilBridge.isOwnUserName("alice"))
+
 	mc := &matterclient.Client{
-		User: &model.User{Id: "u1"},
+		User: &model.User{Id: "u1", Username: "alice", Nickname: "ali"},
 		Team: &matterclient.Team{ID: "t1"},
 	}
 	m := &Mattermost{mc: mc}
 
 	assert.Equal(t, "u1", m.myUserID())
 	assert.Equal(t, "t1", m.mainTeamID())
+	assert.True(t, m.isOwnUserName("alice"))
+	assert.True(t, m.isOwnUserName("ali"))
+	assert.False(t, m.isOwnUserName("bob"))
 
 	var wg sync.WaitGroup
 
@@ -896,7 +904,7 @@ func TestMyUserIDAndMainTeamIDConcurrent(t *testing.T) {
 		for i := range 200 {
 			mc.Lock()
 			if i%2 == 0 {
-				mc.User = &model.User{Id: "u2"}
+				mc.User = &model.User{Id: "u2", Username: "alice", Nickname: "ali"}
 				mc.Team = &matterclient.Team{ID: "t2"}
 			} else {
 				mc.User = nil
@@ -910,6 +918,7 @@ func TestMyUserIDAndMainTeamIDConcurrent(t *testing.T) {
 		for range 200 {
 			_ = m.myUserID()
 			_ = m.mainTeamID()
+			_ = m.isOwnUserName("alice")
 		}
 	})
 
