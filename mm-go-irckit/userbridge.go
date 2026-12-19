@@ -2367,24 +2367,82 @@ func (u *User) backfillJoinedChannelUsers(ctx context.Context, br bridge.Bridger
 	}
 }
 
-//nolint:funlen,gocognit,gocyclo
-func (u *User) addUsersToChannels() {
-	if !sleepContext(u.sessionContext(), time.Millisecond*500) {
-		return
+func (u *User) resetLoginReady() {
+	u.eventLoopMutex.Lock()
+	u.loginReady.Store(false)
+
+	if u.loginReadyCh != nil {
+		close(u.loginReadyCh)
 	}
 
-	// wait until the bridge is ready and login OK has been sent
-	for u.currentBridge() == nil || !u.loginReady.Load() {
-		logger.Debug("bridge not ready yet, sleeping")
+	u.loginReadyCh = make(chan struct{})
+	u.eventLoopMutex.Unlock()
+}
 
-		// don't wait forever for a user that is gone
-		if !sleepContext(u.sessionContext(), time.Millisecond*500) {
-			return
+func (u *User) markLoginReady() {
+	u.eventLoopMutex.Lock()
+	u.loginReady.Store(true)
+
+	if u.loginReadyCh != nil {
+		close(u.loginReadyCh)
+		u.loginReadyCh = nil
+	}
+
+	u.eventLoopMutex.Unlock()
+}
+
+func (u *User) waitForLoginReady() (bridge.Bridger, bool) {
+	ctx := u.sessionContext()
+
+	for {
+		if ctx != nil && ctx.Err() != nil {
+			return nil, false
+		}
+
+		u.eventLoopMutex.Lock()
+		br := u.br
+
+		ready := u.loginReady.Load()
+		if br != nil && ready {
+			u.eventLoopMutex.Unlock()
+
+			return br, true
+		}
+
+		if u.sessionStopping {
+			u.eventLoopMutex.Unlock()
+
+			return nil, false
+		}
+
+		if u.loginReadyCh == nil {
+			u.loginReadyCh = make(chan struct{})
+		}
+
+		readyCh := u.loginReadyCh
+		u.eventLoopMutex.Unlock()
+
+		logger.Debug("bridge not ready yet, waiting for login")
+
+		if ctx == nil {
+			<-readyCh
+
+			continue
+		}
+
+		select {
+		case <-readyCh:
+		case <-ctx.Done():
+			return nil, false
 		}
 	}
+}
 
-	syncBr := u.currentBridge()
-	if syncBr == nil {
+//nolint:funlen,gocognit,gocyclo
+func (u *User) addUsersToChannels() {
+	// Wait until the bridge is published and login OK has been sent.
+	syncBr, ok := u.waitForLoginReady()
+	if !ok || syncBr == nil {
 		return
 	}
 
@@ -4309,7 +4367,7 @@ func (u *User) loginTo(protocol string) error {
 	}
 
 	u.connState.Store(connStateConnected)
-	u.loginReady.Store(false)
+	u.resetLoginReady()
 	u.initialSyncDone.Store(false)
 	u.channelsBackfilled.Store(false)
 	u.usersLoadDone.Store(false)
@@ -4361,7 +4419,7 @@ func (u *User) loginTo(protocol string) error {
 	// abandons the new bridge, it will never be used. Same order as logoutFrom: addUsersToChannels
 	// may have started the event loop already, it has to be done before the bridge is dropped.
 	abort := func(err error) error {
-		u.loginReady.Store(false)
+		u.resetLoginReady()
 		u.initialSyncDone.Store(false)
 		u.channelsBackfilled.Store(false)
 		_ = br.Logout(u.ctx)
@@ -4425,7 +4483,7 @@ func (u *User) finishLogin(toUser *User, service string) {
 	}
 
 	u.respondService(toUser, msg, service)
-	u.loginReady.Store(true)
+	u.markLoginReady()
 }
 
 //nolint:unparam
@@ -4433,7 +4491,7 @@ func (u *User) logoutFrom(protocol string) error {
 	logger.Debug("logging out from", protocol)
 
 	u.away.Store(false)
-	u.loginReady.Store(false)
+	u.resetLoginReady()
 	u.initialSyncDone.Store(false)
 	u.channelsBackfilled.Store(false)
 	u.usersLoadDone.Store(false)
@@ -4567,6 +4625,10 @@ func (u *User) prefixContextFor(br bridge.Bridger, channelID, messageID, parentI
 
 // currentBridge returns the bridge we're logged in to, nil when we're not.
 func (u *User) currentBridge() bridge.Bridger {
+	if u == nil || u.UserBridge == nil {
+		return nil
+	}
+
 	u.eventLoopMutex.Lock()
 	defer u.eventLoopMutex.Unlock()
 
@@ -4643,6 +4705,12 @@ func (u *User) stopSyncWorkers() {
 	cancel := u.sessionCancel
 	wg := u.sessionWg
 	u.sessionStopping = true
+
+	if u.loginReadyCh != nil {
+		close(u.loginReadyCh)
+		u.loginReadyCh = nil
+	}
+
 	u.eventLoopMutex.Unlock()
 
 	if cancel != nil {
@@ -5430,7 +5498,7 @@ func (u *User) handleBannerChangeEvent(e *bridge.BannerChangeEvent) {
 }
 
 func (u *User) maxLineLength() int {
-	if u == nil || u.cfg == nil {
+	if u == nil || u.userSession == nil || u.cfg == nil {
 		return defaultMaxLineLength
 	}
 

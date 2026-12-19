@@ -3,6 +3,7 @@ package irckit
 import (
 	"cmp"
 	"errors"
+	"maps"
 
 	"github.com/sorcix/irc"
 )
@@ -65,4 +66,29 @@ func (cmds commands) Run(s Server, u *User, msg *irc.Message) error {
 	}
 
 	return cmd.Call(s, u, msg)
+}
+
+// defaultCommands wraps a shared immutable base command map and clones it on
+// first Add so callers can customize a registry without mutating the shared
+// defaults or allocating a map per server on the read-only path.
+type defaultCommands struct {
+	base   commands
+	custom commands
+}
+
+func (d *defaultCommands) Add(h Handler) {
+	if d.custom == nil {
+		d.custom = make(commands, len(d.base)+1)
+		maps.Copy(d.custom, d.base)
+	}
+
+	d.custom.Add(h)
+}
+
+func (d *defaultCommands) Run(s Server, u *User, msg *irc.Message) error {
+	if d.custom != nil {
+		return d.custom.Run(s, u, msg)
+	}
+
+	return d.base.Run(s, u, msg)
 }

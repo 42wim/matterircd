@@ -25,12 +25,15 @@ func NewUser(c Conn) *User {
 
 	if c != nil {
 		ctx, cancel := context.WithCancel(context.Background())
-		u.ctx = ctx
-		u.cancel = cancel
 		u.UserInfo = &bridge.UserInfo{
 			Host: "*",
 		}
-		u.DecodeCh = make(chan *irc.Message)
+		u.UserBridge = &UserBridge{}
+		u.userSession = &userSession{
+			DecodeCh: make(chan *irc.Message),
+			ctx:      ctx,
+			cancel:   cancel,
+		}
 	}
 
 	return u
@@ -48,12 +51,23 @@ type User struct {
 
 	sync.RWMutex
 	*bridge.UserInfo
-	UserBridge
-
-	BufferedMsg *irc.Message
-	DecodeCh    chan *irc.Message
+	*UserBridge
+	*userSession
 
 	channels map[Channel]struct{}
+
+	awayNotifyMu    sync.Mutex
+	awayNotifiedAt  int64
+	awayNotifiedGen uint64
+	awayLookupBusy  atomic.Bool
+}
+
+// userSession holds connection- and login-only state for connected IRC clients.
+// Ghost users created via NewUser(nil) leave both *UserBridge and *userSession
+// nil so each ghost only allocates the minimal User metadata struct.
+type userSession struct {
+	BufferedMsg *irc.Message
+	DecodeCh    chan *irc.Message
 
 	cfg *config.Config
 
@@ -67,11 +81,7 @@ type User struct {
 	capsMu sync.RWMutex
 	Caps   map[string]bool
 
-	awayNotifyMu    sync.Mutex
-	awayNotifiedAt  int64
-	awayNotifiedGen uint64
-	awayLookupBusy  atomic.Bool
-	awaySendMu      sync.Mutex
+	awaySendMu sync.Mutex
 	// writeMu is a strict leaf lock serializing IRC wire writes (and outbound queue
 	// batches) for this user so multi-line and multi-message batches cannot interleave.
 	writeMu sync.Mutex
@@ -94,6 +104,7 @@ type User struct {
 	writeFullSince       atomic.Pointer[time.Time]
 	lastWriteErr         atomic.Pointer[error]
 	loginReady           atomic.Bool
+	loginReadyCh         chan struct{} // guarded by eventLoopMutex; closed when loginReady flips true or session stops
 	initialSyncDone      atomic.Bool
 	channelsBackfilled   atomic.Bool
 	usersLoadDone        atomic.Bool
@@ -210,7 +221,7 @@ func (u *User) VisibleTo() []*User {
 
 const (
 	writeTimeout         = 10 * time.Second
-	writeQueueSize       = 4096
+	writeQueueSize       = 1024
 	writeCloseDrainLimit = 250 * time.Millisecond
 	writeEnqueueTimeout  = 30 * time.Second
 	writeBatchFlushLimit = 64
@@ -238,7 +249,7 @@ func (u *User) startWriteLoop() {
 }
 
 func (u *User) startWriteLoopWithSize(queueSize int) {
-	if u == nil || u.Ghost || u.Conn == nil || queueSize <= 0 {
+	if u == nil || u.Ghost || u.Conn == nil || u.userSession == nil || queueSize <= 0 {
 		return
 	}
 
@@ -271,6 +282,10 @@ func (u *User) startWriteLoopWithSize(queueSize int) {
 }
 
 func (u *User) stopWriteLoop() (chan struct{}, bool) {
+	if u == nil || u.userSession == nil {
+		return nil, false
+	}
+
 	u.writeStateMu.Lock()
 	stop := u.writeStop
 	done := u.writeDone
@@ -289,6 +304,10 @@ func (u *User) stopWriteLoop() (chan struct{}, bool) {
 }
 
 func (u *User) writeQueue() (chan outboundWrite, <-chan struct{}, <-chan struct{}) {
+	if u == nil || u.userSession == nil {
+		return nil, nil, nil
+	}
+
 	u.writeStateMu.Lock()
 	ch := u.writeCh
 	stop := u.writeStop
@@ -575,7 +594,7 @@ func (u *User) enqueueLockedWithCancel(ch chan outboundWrite, stop, ctxDone, can
 // If any preceding write in the batch failed or the writer stops before reaching
 // the barrier, fn receives a non-nil error (or is not called with nil).
 func (u *User) afterOutboundFlush(fn func(error)) {
-	if u == nil {
+	if u == nil || u.userSession == nil {
 		if fn != nil {
 			fn(nil)
 		}
@@ -591,7 +610,7 @@ func (u *User) afterOutboundFlushForSession(gen uint64, fn func(error)) {
 		return
 	}
 
-	if u == nil || u.Ghost || u.Conn == nil {
+	if u == nil || u.Ghost || u.Conn == nil || u.userSession == nil {
 		fn(nil)
 		return
 	}
@@ -641,7 +660,7 @@ func (u *User) afterOutboundFlushForSession(gen uint64, fn func(error)) {
 // writeCloseDrainLimit and then invalidates any remaining callbacks from the
 // ending bridge session so they cannot race with teardown or a later relogin.
 func (u *User) finishOutboundSession() {
-	if u == nil || u.Ghost || u.Conn == nil {
+	if u == nil || u.Ghost || u.Conn == nil || u.userSession == nil {
 		return
 	}
 
@@ -705,7 +724,7 @@ func (u *User) flushOutboundContext(ctx context.Context) error {
 }
 
 func (u *User) flushOutboundWithCancel(callerDone <-chan struct{}) error {
-	if u == nil || u.Ghost || u.Conn == nil {
+	if u == nil || u.Ghost || u.Conn == nil || u.userSession == nil {
 		return nil
 	}
 
@@ -739,7 +758,7 @@ func (u *User) flushOutboundWithCancel(callerDone <-chan struct{}) error {
 
 // Encode and send each msg until an error occurs, then returns.
 func (u *User) Encode(msgs ...*irc.Message) error {
-	if u == nil || u.Ghost || u.Conn == nil {
+	if u == nil || u.Ghost || u.Conn == nil || u.userSession == nil {
 		return nil
 	}
 
@@ -817,7 +836,7 @@ func (u *User) encodeSyncBuffered(bf bufferedFlusher, msgs []*irc.Message) error
 // message under a single writeMu acquisition so concurrent writers cannot interleave
 // lines mid-message.
 func (u *User) encodeLines(base irc.Message, text string, isAction bool) error {
-	if u == nil || u.Ghost || u.Conn == nil {
+	if u == nil || u.Ghost || u.Conn == nil || u.userSession == nil {
 		return nil
 	}
 
@@ -1431,6 +1450,10 @@ func incomingLogLine(msg *irc.Message) string {
 }
 
 func (u *User) HasCapability(capability string) bool {
+	if u == nil || u.userSession == nil {
+		return false
+	}
+
 	if capability == "server-time" && (u.cfg == nil || !u.cfg.Current().ServerTime) {
 		return false
 	}
