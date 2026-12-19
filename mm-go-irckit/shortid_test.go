@@ -491,7 +491,7 @@ func makeBenchPostID(i int) string {
 
 func BenchmarkShortenThreadIDMem4096(b *testing.B) {
 	br := &replayTestBridge{protocol: serviceMattermost}
-	u := &User{UserInfo: &bridge.UserInfo{Nick: "bench"}}
+	u := &User{UserInfo: &bridge.UserInfo{Nick: "bench"}, UserBridge: &UserBridge{}}
 	u.br = br
 
 	for i := range shortIDMemLimit {
@@ -518,7 +518,7 @@ func BenchmarkShortenThreadIDWithBoltDB(b *testing.B) {
 	defer db.Close()
 
 	br := &replayTestBridge{protocol: serviceMattermost}
-	u := &User{UserInfo: &bridge.UserInfo{Nick: "bench"}}
+	u := &User{UserInfo: &bridge.UserInfo{Nick: "bench"}, UserBridge: &UserBridge{}}
 	u.br = br
 	u.lastViewedDBs = map[string]*bolt.DB{serviceMattermost: db}
 

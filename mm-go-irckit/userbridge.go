@@ -4625,6 +4625,10 @@ func (u *User) prefixContextFor(br bridge.Bridger, channelID, messageID, parentI
 
 // currentBridge returns the bridge we're logged in to, nil when we're not.
 func (u *User) currentBridge() bridge.Bridger {
+	if u == nil || u.UserBridge == nil {
+		return nil
+	}
+
 	u.eventLoopMutex.Lock()
 	defer u.eventLoopMutex.Unlock()
 
@@ -5494,7 +5498,7 @@ func (u *User) handleBannerChangeEvent(e *bridge.BannerChangeEvent) {
 }
 
 func (u *User) maxLineLength() int {
-	if u == nil || u.cfg == nil {
+	if u == nil || u.userSession == nil || u.cfg == nil {
 		return defaultMaxLineLength
 	}
 

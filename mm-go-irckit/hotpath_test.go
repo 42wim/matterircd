@@ -3,6 +3,7 @@ package irckit
 import (
 	"context"
 	"errors"
+	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -825,4 +826,234 @@ func TestAddUsersToChannelsLoginReadySignal(t *testing.T) {
 		assert.True(t, ok)
 		assert.Equal(t, br, gotBr)
 	})
+}
+
+func BenchmarkNewGhostUsers1000(b *testing.B) {
+	b.ReportAllocs()
+
+	for b.Loop() {
+		ghosts := make([]*User, 1000)
+		for i := range ghosts {
+			ghosts[i] = NewUser(nil)
+		}
+
+		_ = ghosts
+	}
+}
+
+func BenchmarkDefaultCommands(b *testing.B) {
+	b.ReportAllocs()
+
+	for b.Loop() {
+		_ = DefaultCommands()
+	}
+}
+
+func BenchmarkServerNew(b *testing.B) {
+	prev := activeClients.Load()
+
+	b.Cleanup(func() {
+		activeClients.Store(prev)
+	})
+
+	b.ReportAllocs()
+
+	for b.Loop() {
+		_ = ServerConfig{Name: "bench"}.Server()
+	}
+}
+
+func TestGhostUserSlimLayoutAndNilGuards(t *testing.T) {
+	userSize := reflect.TypeFor[User]().Size()
+	if userSize > 160 {
+		t.Fatalf("expected slim User struct <= 160 bytes, got %d bytes", userSize)
+	}
+
+	t.Logf("User=%d B, UserBridge=%d B, userSession=%d B, outboundWrite=%d B, writeQueueSize=%d, queueBuf=%d B",
+		userSize,
+		reflect.TypeFor[UserBridge]().Size(),
+		reflect.TypeFor[userSession]().Size(),
+		reflect.TypeFor[outboundWrite]().Size(),
+		writeQueueSize,
+		uintptr(writeQueueSize)*reflect.TypeFor[outboundWrite]().Size(),
+	)
+
+	ghost := NewUser(nil)
+	assert.Nil(t, ghost.UserBridge)
+	assert.Nil(t, ghost.userSession)
+
+	ghost.UserInfo = &bridge.UserInfo{Nick: "ghost", User: "u-ghost", Ghost: true}
+
+	assert.Nil(t, ghost.currentBridge())
+	assert.Equal(t, defaultMaxLineLength, ghost.maxLineLength())
+	assert.False(t, ghost.HasCapability("server-time"))
+	assert.False(t, ghost.HasCapability("message-tags"))
+
+	ghost.startWriteLoop()
+	ch, _, _ := ghost.writeQueue()
+	assert.Nil(t, ch)
+
+	err := ghost.Encode(&irc.Message{Command: irc.PRIVMSG, Params: []string{"#test"}, Trailing: "hi"})
+	if err != nil {
+		t.Fatalf("ghost Encode failed: %v", err)
+	}
+
+	err = ghost.encodeLines(irc.Message{Command: irc.PRIVMSG, Params: []string{"#test"}}, "line1\nline2", false)
+	if err != nil {
+		t.Fatalf("ghost encodeLines failed: %v", err)
+	}
+
+	flushed := false
+
+	ghost.afterOutboundFlush(func(cbErr error) {
+		flushed = cbErr == nil
+	})
+	assert.True(t, flushed)
+
+	ghost.finishOutboundSession()
+
+	err = ghost.flushOutbound()
+	if err != nil {
+		t.Fatalf("ghost flushOutbound failed: %v", err)
+	}
+
+	// Away cooldown tracking must still work on ghost users.
+	notify, now, gen := ghost.ShouldNotifyAway(60)
+	assert.True(t, notify)
+	ghost.MarkAwayNotified(now, gen)
+
+	notifyAgain, _, _ := ghost.ShouldNotifyAway(60)
+	assert.False(t, notifyAgain)
+
+	ghost.ResetAwayNotified()
+
+	notifyAfterReset, _, _ := ghost.ShouldNotifyAway(60)
+	assert.True(t, notifyAfterReset)
+
+	err = ghost.Close()
+	if err != nil {
+		t.Fatalf("ghost Close failed: %v", err)
+	}
+
+	// Zero-value &User{} must also safely handle nil session/bridge guards.
+	bare := &User{}
+	assert.Nil(t, bare.currentBridge())
+	assert.Equal(t, defaultMaxLineLength, bare.maxLineLength())
+	assert.False(t, bare.HasCapability("server-time"))
+
+	srv, ok := NewServer("test.local").(*server)
+	if !ok {
+		t.Fatal("expected *server")
+	}
+
+	srv.u = bare
+	assert.True(t, srv.HardLineSplit())
+
+	// Connected users allocate both UserBridge and userSession.
+	realUser := NewUserNet(nopNetConn{})
+	assert.NotNil(t, realUser.UserBridge)
+	assert.NotNil(t, realUser.userSession)
+	assert.NotNil(t, realUser.DecodeCh)
+	assert.NotNil(t, realUser.ctx)
+
+	realUser.startWriteLoop()
+
+	writeCh, _, _ := realUser.writeQueue()
+	if writeCh == nil {
+		t.Fatal("expected writeCh after startWriteLoop")
+	}
+
+	assert.Equal(t, 1024, cap(writeCh))
+	assert.Equal(t, 1024, writeQueueSize)
+
+	err = realUser.Close()
+	if err != nil {
+		t.Fatalf("realUser Close failed: %v", err)
+	}
+}
+
+func TestSharedDefaultCommandsAndCopyOnWrite(t *testing.T) {
+	prev := activeClients.Load()
+
+	t.Cleanup(func() {
+		activeClients.Store(prev)
+	})
+
+	s1, ok := ServerConfig{Name: "s1"}.Server().(*server)
+	if !ok {
+		t.Fatal("expected *server")
+	}
+
+	s2, ok := ServerConfig{Name: "s2"}.Server().(*server)
+	if !ok {
+		t.Fatal("expected *server")
+	}
+
+	// Both servers share the immutable default map directly.
+	c1, ok := s1.commands.(commands)
+	assert.True(t, ok)
+
+	c2, ok := s2.commands.(commands)
+	assert.True(t, ok)
+	assert.Len(t, c1, len(sharedDefaultCommands))
+	assert.Len(t, c2, len(sharedDefaultCommands))
+
+	cmds1 := DefaultCommands()
+	cmds2 := DefaultCommands()
+
+	customCalled := false
+	overrideCalled := false
+
+	cmds1.Add(Handler{
+		Command: "XCUSTOM",
+		Call: func(_ Server, _ *User, _ *irc.Message) error {
+			customCalled = true
+			return nil
+		},
+	})
+	cmds1.Add(Handler{
+		Command: irc.PING,
+		Call: func(_ Server, _ *User, _ *irc.Message) error {
+			overrideCalled = true
+			return nil
+		},
+	})
+
+	u := NewUserNet(nopNetConn{})
+
+	t.Cleanup(func() {
+		_ = u.Close()
+	})
+
+	err := cmds1.Run(s1, u, &irc.Message{Command: "XCUSTOM"})
+	if err != nil {
+		t.Fatalf("cmds1 XCUSTOM failed: %v", err)
+	}
+
+	assert.True(t, customCalled)
+
+	err = cmds1.Run(s1, u, &irc.Message{Command: irc.PING})
+	if err != nil {
+		t.Fatalf("cmds1 PING override failed: %v", err)
+	}
+
+	assert.True(t, overrideCalled)
+
+	// Shared defaults and sibling DefaultCommands() instances must remain untouched.
+	err = cmds2.Run(s2, u, &irc.Message{Command: "XCUSTOM"})
+	if !errors.Is(err, ErrUnknownCommand) {
+		t.Fatalf("expected ErrUnknownCommand on sibling cmds2, got %v", err)
+	}
+
+	_, leaked := sharedDefaultCommands["XCUSTOM"]
+	assert.False(t, leaked)
+
+	overrideCalled = false
+
+	err = cmds2.Run(s2, u, &irc.Message{Command: irc.PING, Params: []string{"token"}})
+	if err != nil {
+		t.Fatalf("cmds2 built-in PING failed: %v", err)
+	}
+
+	assert.False(t, overrideCalled)
 }

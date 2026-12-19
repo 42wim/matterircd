@@ -19,31 +19,31 @@ import (
 	"github.com/sorcix/irc"
 )
 
+var sharedDefaultCommands = commands{
+	irc.AWAY:    {Command: irc.AWAY, Call: CmdAway, LoggedIn: true},
+	irc.CAP:     {Command: irc.CAP, Call: CmdCap},
+	irc.ISON:    {Command: irc.ISON, Call: CmdIson},
+	irc.INVITE:  {Command: irc.INVITE, Call: CmdInvite, LoggedIn: true, MinParams: 2},
+	irc.JOIN:    {Command: irc.JOIN, Call: CmdJoin, MinParams: 1, LoggedIn: true},
+	irc.KICK:    {Command: irc.KICK, Call: CmdKick, MinParams: 2, LoggedIn: true},
+	irc.LIST:    {Command: irc.LIST, Call: CmdList, LoggedIn: true},
+	irc.LUSERS:  {Command: irc.LUSERS, Call: CmdLusers},
+	irc.MODE:    {Command: irc.MODE, Call: CmdMode, MinParams: 1, LoggedIn: true},
+	irc.MOTD:    {Command: irc.MOTD, Call: CmdMotd},
+	irc.NAMES:   {Command: irc.NAMES, Call: CmdNames, MinParams: 0, LoggedIn: true},
+	irc.NICK:    {Command: irc.NICK, Call: CmdNick, MinParams: 1},
+	irc.PART:    {Command: irc.PART, Call: CmdPart, MinParams: 1, LoggedIn: true},
+	irc.PING:    {Command: irc.PING, Call: CmdPing},
+	irc.PRIVMSG: {Command: irc.PRIVMSG, Call: CmdPrivMsg, MinParams: 1},
+	irc.QUIT:    {Command: irc.QUIT, Call: CmdQuit},
+	"TAGMSG":    {Command: "TAGMSG", Call: CmdTagMsg, MinParams: 1, LoggedIn: true}, //nolint:goconst
+	irc.TOPIC:   {Command: irc.TOPIC, Call: CmdTopic, MinParams: 1, LoggedIn: true},
+	irc.WHO:     {Command: irc.WHO, Call: CmdWho, MinParams: 1, LoggedIn: true},
+	irc.WHOIS:   {Command: irc.WHOIS, Call: CmdWhois, MinParams: 1, LoggedIn: true},
+}
+
 func DefaultCommands() Commands {
-	cmds := commands{}
-
-	cmds.Add(Handler{Command: irc.AWAY, Call: CmdAway, LoggedIn: true})
-	cmds.Add(Handler{Command: irc.CAP, Call: CmdCap})
-	cmds.Add(Handler{Command: irc.ISON, Call: CmdIson})
-	cmds.Add(Handler{Command: irc.INVITE, Call: CmdInvite, LoggedIn: true, MinParams: 2})
-	cmds.Add(Handler{Command: irc.JOIN, Call: CmdJoin, MinParams: 1, LoggedIn: true})
-	cmds.Add(Handler{Command: irc.KICK, Call: CmdKick, MinParams: 2, LoggedIn: true})
-	cmds.Add(Handler{Command: irc.LIST, Call: CmdList, LoggedIn: true})
-	cmds.Add(Handler{Command: irc.LUSERS, Call: CmdLusers})
-	cmds.Add(Handler{Command: irc.MODE, Call: CmdMode, MinParams: 1, LoggedIn: true})
-	cmds.Add(Handler{Command: irc.MOTD, Call: CmdMotd})
-	cmds.Add(Handler{Command: irc.NAMES, Call: CmdNames, MinParams: 0, LoggedIn: true})
-	cmds.Add(Handler{Command: irc.NICK, Call: CmdNick, MinParams: 1})
-	cmds.Add(Handler{Command: irc.PART, Call: CmdPart, MinParams: 1, LoggedIn: true})
-	cmds.Add(Handler{Command: irc.PING, Call: CmdPing})
-	cmds.Add(Handler{Command: irc.PRIVMSG, Call: CmdPrivMsg, MinParams: 1})
-	cmds.Add(Handler{Command: irc.QUIT, Call: CmdQuit})
-	cmds.Add(Handler{Command: "TAGMSG", Call: CmdTagMsg, MinParams: 1, LoggedIn: true}) //nolint:goconst
-	cmds.Add(Handler{Command: irc.TOPIC, Call: CmdTopic, MinParams: 1, LoggedIn: true})
-	cmds.Add(Handler{Command: irc.WHO, Call: CmdWho, MinParams: 1, LoggedIn: true})
-	cmds.Add(Handler{Command: irc.WHOIS, Call: CmdWhois, MinParams: 1, LoggedIn: true})
-
-	return &cmds
+	return &defaultCommands{base: sharedDefaultCommands}
 }
 
 func CmdAway(s Server, u *User, msg *irc.Message) error {

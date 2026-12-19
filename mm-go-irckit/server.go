@@ -130,7 +130,7 @@ func (c ServerConfig) Server() Server {
 	}
 
 	if c.Commands == nil {
-		c.Commands = DefaultCommands()
+		c.Commands = sharedDefaultCommands
 	}
 
 	if c.Version == "" {
@@ -195,7 +195,7 @@ func (s *server) HardLineSplit() bool {
 	u := s.u
 	s.RUnlock()
 
-	if u == nil || u.cfg == nil {
+	if u == nil || u.userSession == nil || u.cfg == nil {
 		return true
 	}
 

@@ -3056,7 +3056,7 @@ func TestHandleChannelUpdateEventEvictsGhosts(t *testing.T) {
 }
 
 func TestReleaseMsgChanLocksDeletesIdleAndPreservesReplaced(t *testing.T) {
-	u := &User{}
+	u := &User{UserBridge: &UserBridge{}}
 	u.msgChanLocks = make(map[string]chan struct{})
 
 	_, first := u.getMsgChanLocks("ch1", "ch2")
@@ -3095,7 +3095,7 @@ func TestReleaseMsgChanLocksDeletesIdleAndPreservesReplaced(t *testing.T) {
 }
 
 func TestPruneUpdateCounter(t *testing.T) {
-	u := &User{}
+	u := &User{UserBridge: &UserBridge{}}
 	u.updateCounter = map[string]time.Time{
 		"expired": time.Now().Add(-updateLastViewedDebounce - time.Second),
 		"fresh":   time.Now(),
