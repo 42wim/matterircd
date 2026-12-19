@@ -1136,3 +1136,89 @@ func TestJoinUsersChannelStopsOnCanceledCtxAndClearLoginReady(t *testing.T) {
 	u.eventLoopMutex.Unlock()
 	assert.False(t, u.loginReady.Load())
 }
+
+func TestServerLogoutKeepsConnectedUserAndSweepsChannelsAndGhosts(t *testing.T) {
+	br := &replayTestBridge{protocol: serviceMattermost}
+	u, _ := newTestUserBridge(t, "", br)
+
+	srv, ok := u.Srv.(*server)
+	if !ok {
+		t.Fatal("expected *server")
+	}
+
+	assert.True(t, srv.Add(u))
+
+	srv.Lock()
+	srv.u = u
+	srv.Unlock()
+
+	_, hasBotBefore := srv.HasUser(serviceMattermost)
+	assert.True(t, hasBotBefore)
+
+	ghost := NewUser(nil)
+	ghost.UserInfo = &bridge.UserInfo{
+		Nick:  "orphan",
+		User:  "orphan-id",
+		Host:  serviceMattermost,
+		Ghost: true,
+	}
+	assert.True(t, srv.Add(ghost))
+
+	ch := srv.Channel("ch1")
+
+	err := ch.Join(u)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	err = ch.Join(ghost)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	srv.Logout(u)
+
+	assert.Empty(t, u.Channels())
+	assert.Zero(t, srv.ChannelCount())
+
+	_, hasGhost := srv.HasUser(ghost.Nick)
+	assert.False(t, hasGhost)
+
+	_, hasBot := srv.HasUser(serviceMattermost)
+	assert.True(t, hasBot)
+
+	gotSelf, hasSelf := srv.HasUser(u.Nick)
+	assert.True(t, hasSelf)
+	assert.Same(t, u, gotSelf)
+
+	gotSelfByID, hasSelfByID := srv.HasUserID(u.User)
+	assert.True(t, hasSelfByID)
+	assert.Same(t, u, gotSelfByID)
+
+	srv.RLock()
+	activeUser := srv.u
+	srv.RUnlock()
+	assert.Same(t, u, activeUser)
+
+	// Re-logging in to a new bridge still resolves channels via srv.u.
+	nextBr := &replayTestBridge{protocol: serviceMatrix, cfg: br.cfg}
+
+	u.eventLoopMutex.Lock()
+	u.br = nextBr
+	u.eventLoopMutex.Unlock()
+
+	reloggedCh := srv.Channel("ch2")
+	assert.Equal(t, "#ch2", reloggedCh.String())
+	assert.Equal(t, serviceMatrix, reloggedCh.Service())
+
+	// Full Quit (TCP disconnect) still removes the user and clears srv.u.
+	srv.Quit(u, "bye")
+
+	_, hasSelfAfterQuit := srv.HasUser(u.Nick)
+	assert.False(t, hasSelfAfterQuit)
+
+	srv.RLock()
+	activeUserAfterQuit := srv.u
+	srv.RUnlock()
+	assert.Nil(t, activeUserAfterQuit)
+}

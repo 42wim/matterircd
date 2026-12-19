@@ -297,6 +297,37 @@ func TestWaitMatrixInitialSync(t *testing.T) {
 		assert.False(t, ok)
 		assert.NotContains(t, rc.take(), "initial Matrix sync timed out")
 	})
+
+	t.Run("session canceled", func(t *testing.T) {
+		base := &replayTestBridge{protocol: serviceMatrix}
+		u, rc := newRecordingTestUserBridge(t, "", base)
+		br := &matrixWaitReadyTestBridge{replayTestBridge: base, ready: false}
+		u.br = br
+
+		u.eventLoopMutex.Lock()
+		u.beginBridgeSessionLocked()
+		sessionCancel := u.sessionCancel
+		u.eventLoopMutex.Unlock()
+
+		sessionCancel()
+
+		ready, ok := waitMatrixInitialSync(u, u, br)
+		assert.False(t, ready)
+		assert.False(t, ok)
+		assert.NotContains(t, rc.take(), "initial Matrix sync timed out")
+	})
+}
+
+func TestLogoutRespectsInProgressCAS(t *testing.T) {
+	base := &replayTestBridge{protocol: serviceMattermost}
+	u, rc := newRecordingTestUserBridge(t, "", base)
+	u.inprogress.Store(true)
+
+	logout(u, u, nil, serviceMattermost)
+
+	assert.True(t, u.inprogress.Load())
+	assert.NotNil(t, u.currentBridge())
+	assert.Contains(t, rc.take(), "login or logout in progress. Please wait")
 }
 
 type matrixPostLoginTestBridge struct {

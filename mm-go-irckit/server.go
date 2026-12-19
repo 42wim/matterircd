@@ -1082,7 +1082,7 @@ func (s *server) Logout(user *User) {
 		ch.Part(user, "")
 	}
 
-	s.sweep(user)
+	s.sweep(nil)
 }
 
 // sweep cleans up empty channels, orphaned ghosts, and the global server registry.
