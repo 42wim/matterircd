@@ -94,6 +94,7 @@ type User struct {
 	writeFullSince       atomic.Pointer[time.Time]
 	lastWriteErr         atomic.Pointer[error]
 	loginReady           atomic.Bool
+	loginReadyCh         chan struct{} // guarded by eventLoopMutex; closed when loginReady flips true or session stops
 	initialSyncDone      atomic.Bool
 	channelsBackfilled   atomic.Bool
 	usersLoadDone        atomic.Bool

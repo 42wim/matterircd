@@ -668,3 +668,161 @@ func TestResolveChannelUsersFastPathAndFallback(t *testing.T) {
 		assert.True(t, u.Srv.Channel("ch-legacy").HasUser(ghost))
 	})
 }
+
+func TestAddUsersToChannelsLoginReadySignal(t *testing.T) {
+	t.Run("wakes_immediately_after_finishLogin_and_preserves_notice_order", func(t *testing.T) {
+		syncStarted := make(chan struct{}, 1)
+		br := &replayTestBridge{
+			protocol: serviceMattermost,
+			channels: []*bridge.ChannelInfo{{
+				ID:         "ch-ready",
+				Name:       "ready",
+				TeamID:     testBridgeTeam,
+				LastPostAt: time.Now().UnixMilli(),
+			}},
+			getChannelUsers: func(_ context.Context, _ string) ([]*bridge.UserInfo, error) {
+				select {
+				case syncStarted <- struct{}{}:
+				default:
+				}
+
+				return nil, nil
+			},
+		}
+
+		u, rc := newRecordingTestUserBridge(t, "", br)
+		t.Cleanup(u.stopSyncWorkers)
+
+		u.resetLoginReady()
+
+		u.eventLoopMutex.Lock()
+		u.br = nil
+		u.beginBridgeSessionLocked()
+		u.eventLoopMutex.Unlock()
+
+		done := make(chan struct{})
+
+		go func() {
+			defer close(done)
+
+			u.addUsersToChannels()
+		}()
+
+		// Must remain blocked before finishLogin signals loginReadyCh.
+		select {
+		case <-syncStarted:
+			t.Fatal("channel sync started before finishLogin")
+		case <-time.After(30 * time.Millisecond):
+		}
+
+		u.eventLoopMutex.Lock()
+		u.br = br
+		u.eventLoopMutex.Unlock()
+
+		start := time.Now()
+
+		u.finishLogin(u, serviceMattermost)
+
+		select {
+		case <-syncStarted:
+			assert.Less(t, time.Since(start), 250*time.Millisecond)
+		case <-time.After(time.Second):
+			t.Fatal("timed out waiting for addUsersToChannels wakeup after finishLogin")
+		}
+
+		select {
+		case <-done:
+		case <-time.After(time.Second):
+			t.Fatal("addUsersToChannels did not return")
+		}
+
+		var combined strings.Builder
+
+		assert.Eventually(t, func() bool {
+			combined.WriteString(rc.take())
+			out := combined.String()
+			loginIdx := strings.Index(out, "login OK")
+			syncIdx := strings.Index(out, "starting channel synchronization")
+
+			return loginIdx >= 0 && syncIdx > loginIdx
+		}, time.Second, 5*time.Millisecond)
+	})
+
+	t.Run("starts_without_500ms_sleep_when_already_ready", func(t *testing.T) {
+		syncStarted := make(chan struct{}, 1)
+		br := &replayTestBridge{
+			protocol: serviceMattermost,
+			channels: []*bridge.ChannelInfo{{
+				ID:         "ch-fast",
+				Name:       "fast",
+				TeamID:     testBridgeTeam,
+				LastPostAt: time.Now().UnixMilli(),
+			}},
+			getChannelUsers: func(_ context.Context, _ string) ([]*bridge.UserInfo, error) {
+				select {
+				case syncStarted <- struct{}{}:
+				default:
+				}
+
+				return nil, nil
+			},
+		}
+
+		u, _ := newTestUserBridge(t, "", br)
+		t.Cleanup(u.stopSyncWorkers)
+
+		start := time.Now()
+
+		go u.addUsersToChannels()
+
+		select {
+		case <-syncStarted:
+			assert.Less(t, time.Since(start), 250*time.Millisecond)
+		case <-time.After(time.Second):
+			t.Fatal("timed out waiting for immediate channel sync")
+		}
+	})
+
+	t.Run("unblocks_on_stopSyncWorkers_and_supports_repeated_login_cycles", func(t *testing.T) {
+		br := &replayTestBridge{protocol: serviceMattermost}
+		u, _ := newTestUserBridge(t, "", br)
+
+		u.resetLoginReady()
+
+		u.eventLoopMutex.Lock()
+		u.br = nil
+		u.beginBridgeSessionLocked()
+		u.eventLoopMutex.Unlock()
+
+		exited := make(chan struct{})
+
+		go func() {
+			defer close(exited)
+
+			u.addUsersToChannels()
+		}()
+
+		u.stopSyncWorkers()
+
+		select {
+		case <-exited:
+		case <-time.After(time.Second):
+			t.Fatal("addUsersToChannels did not exit on stopSyncWorkers")
+		}
+
+		// Idempotent markLoginReady and recycled resetLoginReady cycle must not panic.
+		u.resetLoginReady()
+
+		u.eventLoopMutex.Lock()
+		u.br = br
+		u.beginBridgeSessionLocked()
+		u.eventLoopMutex.Unlock()
+
+		u.markLoginReady()
+		u.markLoginReady()
+
+		gotBr, ok := u.waitForLoginReady()
+		assert.True(t, ok)
+		assert.Equal(t, br, gotBr)
+	})
+}
