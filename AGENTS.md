@@ -55,7 +55,7 @@
 For performance or profiling-driven changes, ground every claim in measured before-and-after numbers and verify there are no behavioral or resource regressions:
 
 1. **Capture a baseline before editing:**
-   - Run `matterircd` with `-profile` under a representative workload, wait until startup and history replay settle into steady state, and run `make profiling-capture MATTERIRCD_PROFILING_DIR=~/tmp/pprof-<baseline>` (this saves `version.txt`, `cpu.pb.gz`, `heap1.pb.gz`, `heap2.pb.gz`, `trace.out`, `mutex.pb.gz`, `block.pb.gz`, and `goroutines.txt`). When iterating sequentially on the same base commit and workload, the previous merged fix's post-change capture may be reused as the next baseline.
+   - Run `matterircd` with `profiling = true` in `matterircd.toml` (bound via `--profilingbind`, default `127.0.0.1:6060`) under a representative workload, wait until startup and history replay settle into steady state, and run `make profiling-capture MATTERIRCD_PROFILING_DIR=~/tmp/pprof-<baseline>` (this saves `version.txt`, `cpu.pb.gz`, `heap1.pb.gz`, `heap2.pb.gz`, `trace.out`, `mutex.pb.gz`, `block.pb.gz`, and `goroutines.txt`). When iterating sequentially on the same base commit and workload, the previous merged fix's post-change capture may be reused as the next baseline.
    - For hot-path micro-optimizations (parsers, formatters, event decoders), also capture baseline benchmarks with `go test -run='^$' -bench=<Pattern> -benchmem -count=5 ./<pkg>`.
 2. **Capture post-change profiles and compare facts & numbers:**
    - Rebuild and restart `matterircd` under the same workload and steady-state point, then run `make profiling-capture MATTERIRCD_PROFILING_DIR=~/tmp/pprof-<change>`.
