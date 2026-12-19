@@ -129,6 +129,45 @@ func (c *Client) GetMessages(ctx context.Context, roomID id.RoomID, limit int) (
 	return msgs, nil
 }
 
+// InitialSyncHasNoMessagesSince reports whether the initial /sync timeline for
+// roomID already proves there are no message events newer than since (unix
+// milliseconds), allowing startup replay to skip GET /rooms/{id}/messages.
+func (c *Client) InitialSyncHasNoMessagesSince(roomID id.RoomID, since int64) bool {
+	if since <= 0 {
+		return false
+	}
+
+	c.RLock()
+	ch, ok := c.channels[roomID]
+	c.RUnlock()
+
+	if !ok {
+		return false
+	}
+
+	ch.RLock()
+	seen := ch.initialSyncSeen
+	limited := ch.initialSyncLimited
+	hasMsg := ch.initialSyncHasMsg
+	maxMsgTS := ch.initialSyncMaxMsgTS
+	maxEventTS := ch.initialSyncMaxEventTS
+	ch.RUnlock()
+
+	if !seen {
+		return false
+	}
+
+	if hasMsg {
+		return maxMsgTS <= since
+	}
+
+	if !limited {
+		return true
+	}
+
+	return maxEventTS > 0 && maxEventTS <= since
+}
+
 // GetMessagesSince returns the messages of a room newer than since (unix
 // milliseconds), oldest first. At most historyMaxPages pages are fetched.
 func (c *Client) GetMessagesSince(ctx context.Context, roomID id.RoomID, since int64) ([]*Message, error) {

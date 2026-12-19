@@ -319,12 +319,18 @@ const (
 // noteTimeline records the sync timeline position of the messages in res before
 // they are dispatched. Encrypted messages with a late room key are delivered
 // out of order, so their position can only be taken from the sync response.
-func (c *Client) noteTimeline(res *mautrix.RespSync) {
+func (c *Client) noteTimeline(res *mautrix.RespSync, initial bool) {
 	c.Lock()
 	defer c.Unlock()
 
+	recordInitial := initial && !c.synced.Load()
+
 	for roomID, room := range res.Rooms.Join {
 		if room != nil { //nolint:nestif
+			if recordInitial {
+				c.recordInitialTimelineLocked(roomID, room.Timeline)
+			}
+
 			c.noteTimelineLocked(roomID, room.Timeline.Events)
 
 			// An omitted field keeps the heroes, an empty array clears them.
@@ -359,6 +365,42 @@ func (c *Client) noteTimeline(res *mautrix.RespSync) {
 			c.noteTimelineLocked(roomID, room.Timeline.Events)
 		}
 	}
+}
+
+func (c *Client) recordInitialTimelineLocked(roomID id.RoomID, timeline mautrix.SyncTimeline) {
+	ch := c.channelLocked(roomID)
+
+	var (
+		hasMsg     bool
+		maxMsgTS   int64
+		maxEventTS int64
+	)
+
+	for _, ev := range timeline.Events {
+		if ev == nil {
+			continue
+		}
+
+		if ev.Timestamp > maxEventTS {
+			maxEventTS = ev.Timestamp
+		}
+
+		if ev.Timestamp > 0 && (ev.Type == event.EventMessage || (c.crypto != nil && ev.Type == event.EventEncrypted)) {
+			hasMsg = true
+
+			if ev.Timestamp > maxMsgTS {
+				maxMsgTS = ev.Timestamp
+			}
+		}
+	}
+
+	ch.Lock()
+	ch.initialSyncSeen = true
+	ch.initialSyncLimited = timeline.Limited
+	ch.initialSyncHasMsg = hasMsg
+	ch.initialSyncMaxMsgTS = maxMsgTS
+	ch.initialSyncMaxEventTS = maxEventTS
+	ch.Unlock()
 }
 
 func (c *Client) shouldTrackTimeline(ev *event.Event, live bool) bool {

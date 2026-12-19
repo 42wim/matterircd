@@ -60,6 +60,8 @@ type Client struct {
 	presence        map[id.UserID]Presence
 	presenceFetched map[id.UserID]int64
 	timezones       map[string]*time.Location
+	tzCache         map[id.UserID]tzCacheEntry
+	tzInFlight      map[id.UserID]chan struct{}
 	spaces          map[id.RoomID]*space
 	eventCache      *lru.Cache[id.EventID, *event.Event]
 
@@ -134,6 +136,8 @@ func New(ctx context.Context, cred Credentials, h Handler, opts ...Option) (*Cli
 		presence:        make(map[id.UserID]Presence),
 		presenceFetched: make(map[id.UserID]int64),
 		timezones:       make(map[string]*time.Location),
+		tzCache:         make(map[id.UserID]tzCacheEntry),
+		tzInFlight:      make(map[id.UserID]chan struct{}),
 		spaces:          make(map[id.RoomID]*space),
 		eventCache:      eventCache,
 
@@ -513,7 +517,7 @@ type readySyncer struct {
 	synced       func() (bool, time.Duration)
 	reconnected  func(ReconnectInfo)
 	named        func(*mautrix.RespSync)
-	track        func(*mautrix.RespSync)
+	track        func(*mautrix.RespSync, bool)
 	summary      func(*mautrix.RespSync)
 	decrypted    func(*event.Event)
 	failed       func(err error, wait time.Duration)
@@ -531,7 +535,7 @@ func (r *readySyncer) ProcessResponse(ctx context.Context, res *mautrix.RespSync
 
 	r.begin()
 	r.summary(res)
-	r.track(res)
+	r.track(res, since == "")
 
 	prepDuration := time.Since(start)
 	syncerStart := time.Now()

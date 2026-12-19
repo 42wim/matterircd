@@ -28,6 +28,7 @@ const (
 	freshStatusMinInterval = 30 * time.Second
 	timezoneTTL            = 5 * time.Minute
 	maxSharedTimezones     = 1024
+	maxTZCacheEntries      = 4096
 
 	pingSkipWindow = 30 * time.Second // /sync long polls return at least this often
 

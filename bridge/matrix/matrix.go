@@ -2052,6 +2052,10 @@ func (m *Matrix) GetSyncReplayEvents(ctx context.Context, channelID string, sinc
 	roomID := id.RoomID(channelID)
 
 	if !reconnect {
+		if m.mc.InitialSyncHasNoMessagesSince(roomID, since) {
+			return []*bridge.Event{}
+		}
+
 		msgs, err := m.mc.GetMessagesSince(ctx, roomID, since)
 		if err != nil {
 			logger.Errorf("matrix: fetching messages of %s: %s", m.roomLabel(roomID), err)

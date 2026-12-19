@@ -35,9 +35,6 @@ type User struct {
 
 	Bot   bool // see Client.IsBot
 	human bool
-
-	tz          *time.Location
-	tzFetchedAt int64 // unix seconds of the last m.tz lookup, even when unset
 }
 
 // Channel is a Matrix room.
@@ -83,6 +80,12 @@ type Channel struct {
 
 	LastActivity int64      // timestamp in milliseconds of the newest message seen, 0 if none
 	LastEventID  id.EventID // newest message event seen, set during the initial sync as well
+
+	initialSyncSeen       bool  // room was present in the initial /sync response
+	initialSyncLimited    bool  // room.Timeline.Limited from the initial /sync response
+	initialSyncHasMsg     bool  // initial /sync timeline contained a timestamped message/encrypted event
+	initialSyncMaxMsgTS   int64 // newest message/encrypted timestamp in initial /sync timeline
+	initialSyncMaxEventTS int64 // newest timeline event timestamp in initial /sync timeline
 
 	// DeliveredEventID is the newest message event whose handler call has returned, see
 	// Client.LastDeliveredEventID. It trails LastEventID by the events being delivered.
