@@ -28,9 +28,9 @@ fi
 
 if [ -f "$CAPTURE_DIR/heap1.pb.gz" ] && [ -f "$CAPTURE_DIR/heap2.pb.gz" ]; then
 	echo "=== HEAP1 vs HEAP2 INUSE TOTALS ==="
-	go tool pprof -top -inuse_space -nodecount=3 "$CAPTURE_DIR/heap1.pb.gz" | head -n 8
+	go tool pprof -top -inuse_space -nodecount=3 "$CAPTURE_DIR/heap1.pb.gz" | sed -n '1,8p'
 	echo "---"
-	go tool pprof -top -inuse_space -nodecount=3 "$CAPTURE_DIR/heap2.pb.gz" | head -n 8
+	go tool pprof -top -inuse_space -nodecount=3 "$CAPTURE_DIR/heap2.pb.gz" | sed -n '1,8p'
 
 	echo "=== HEAP2 INUSE_SPACE (flat, top 20) ==="
 	go tool pprof -top -inuse_space -nodecount=20 "$CAPTURE_DIR/heap2.pb.gz"
@@ -53,12 +53,16 @@ if [ -f "$CAPTURE_DIR/block.pb.gz" ]; then
 fi
 
 if [ -n "$BASELINE_DIR" ]; then
-	if [ -f "$BASELINE_DIR/heap2.pb.gz" ] && [ -f "$CAPTURE_DIR/heap2.pb.gz" ]; then
-		echo "=== BASELINE -> CAPTURE INUSE_SPACE DIFF (top 20) ==="
-		go tool pprof -top -inuse_space -diff_base "$BASELINE_DIR/heap2.pb.gz" -nodecount=20 "$CAPTURE_DIR/heap2.pb.gz"
-	fi
-	if [ -f "$BASELINE_DIR/cpu.pb.gz" ] && [ -f "$CAPTURE_DIR/cpu.pb.gz" ]; then
-		echo "=== BASELINE -> CAPTURE CPU DIFF (top 15) ==="
-		go tool pprof -top -diff_base "$BASELINE_DIR/cpu.pb.gz" -nodecount=15 "$CAPTURE_DIR/cpu.pb.gz"
+	if [ ! -d "$BASELINE_DIR" ]; then
+		echo "warning: baseline directory not found: $BASELINE_DIR" >&2
+	else
+		if [ -f "$BASELINE_DIR/heap2.pb.gz" ] && [ -f "$CAPTURE_DIR/heap2.pb.gz" ]; then
+			echo "=== BASELINE -> CAPTURE INUSE_SPACE DIFF (top 20) ==="
+			go tool pprof -top -inuse_space -diff_base "$BASELINE_DIR/heap2.pb.gz" -nodecount=20 "$CAPTURE_DIR/heap2.pb.gz"
+		fi
+		if [ -f "$BASELINE_DIR/cpu.pb.gz" ] && [ -f "$CAPTURE_DIR/cpu.pb.gz" ]; then
+			echo "=== BASELINE -> CAPTURE CPU DIFF (top 15) ==="
+			go tool pprof -top -diff_base "$BASELINE_DIR/cpu.pb.gz" -nodecount=15 "$CAPTURE_DIR/cpu.pb.gz"
+		fi
 	fi
 fi

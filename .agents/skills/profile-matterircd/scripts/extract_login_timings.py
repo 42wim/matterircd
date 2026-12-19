@@ -16,7 +16,7 @@ MILESTONE_PATTERNS = [
     r"NOTICE \* :\*\*\* initial .* sync completed",
     r"NOTICE \* :\*\*\* starting channel synchronization",
     r"NOTICE \* :\*\*\* channel synchronization completed",
-    r"NOTICE \* :\*\*\* loaded \d+ users",
+    r"NOTICE \* :\*\*\* loaded \d+(?: of \d+)? users",
     r"NOTICE \* :\*\*\* Remote status:",
     r"bridge not ready yet",
     r"initial sync processed in ",
@@ -36,6 +36,7 @@ def normalize_api_call(msg: str) -> str:
     # Normalize IDs/query tokens while preserving dotted RPC names like users.conversations.
     msg = re.sub(r"\?[^: ]+", "?...", msg)
     msg = re.sub(r"/@[^/ ]+(?=/|: | |$)", "/<mxid>", msg)
+    msg = re.sub(r"/![^/ ]+(?=/|: | |$)", "/<room-id>", msg)
     msg = re.sub(r"/19:[^/ :]+(?=/|:| |$)", "/<thread-id>", msg)
     msg = re.sub(r"/(?=[0-9a-zA-Z_-]*\d)[0-9a-zA-Z_-]{16,}(?=/|:| |$)", "/<id>", msg)
     # Strip trailing timing "(123ms)" or "(1.23s)" and sequence "#0"
@@ -56,16 +57,22 @@ def main() -> int:
     connections = 0
     last_ts = ""
 
-    print("=== LOGIN & SYNC MILESTONES ===")
-    with open(log_path, encoding="utf-8", errors="replace") as f:
-        for line_no, raw in enumerate(f, 1):
-            ts_match = TS_RE.search(raw)
-            if ts_match:
-                last_ts = ts_match.group(1)
+    try:
+        log_file = open(log_path, encoding="utf-8", errors="replace")
+    except OSError as exc:
+        print(f"error: cannot open {log_path}: {exc}", file=sys.stderr)
+        return 1
 
+    print("=== LOGIN & SYNC MILESTONES ===")
+    with log_file as f:
+        for line_no, raw in enumerate(f, 1):
             # Never inspect or print PRIVMSG lines.
             if "PRIVMSG" in raw:
                 continue
+
+            ts_match = TS_RE.search(raw)
+            if ts_match:
+                last_ts = ts_match.group(1)
 
             if "New connection:" in raw:
                 connections += 1
@@ -86,7 +93,7 @@ def main() -> int:
                     msg = msg_match.group(1) if msg_match else raw.strip()
                     print(f"{line_no:5d} [{ts}] {msg[:200]}")
 
-    print(f"\n=== SUMMARY ===")
+    print("\n=== SUMMARY ===")
     print(f"Connections seen: {connections}")
     print(f"Last log timestamp: {last_ts}")
 
