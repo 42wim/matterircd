@@ -549,7 +549,7 @@ func (c *Client) runLoop() {
 		}
 
 		if isAuthError(err) { //nolint:nestif
-			if c.isTokenLogin() {
+			if c.isTokenLogin() || c.cred.TwoFactorCode != "" {
 				c.handleSessionExpired(fmt.Errorf("%w: %w", ErrAuthExpired, err))
 
 				return
@@ -559,7 +559,7 @@ func (c *Client) runLoop() {
 			if authErr != nil {
 				c.logger.Warnf("re-authentication failed: %s", authErr)
 
-				if isAuthError(authErr) || strings.Contains(strings.ToLower(authErr.Error()), "unauthorized") {
+				if isTerminalReauthError(authErr) {
 					c.handleSessionExpired(fmt.Errorf("%w: %w", ErrAuthExpired, authErr))
 
 					return
@@ -588,9 +588,24 @@ func (c *Client) isTokenLogin() bool {
 	return tokenLogin
 }
 
+var authErrorSubstrings = []string{
+	"expired",
+	"invalid token",
+	"not-authorized",
+	"logged out",
+	"please login again",
+	"please log in again",
+	"deactivated",
+}
+
 func isAuthError(err error) bool {
 	if err == nil {
 		return false
+	}
+
+	var apiErr *APIError
+	if errors.As(err, &apiErr) && (apiErr.StatusCode == http.StatusUnauthorized || apiErr.StatusCode == http.StatusForbidden) {
+		return true
 	}
 
 	msg := strings.ToLower(err.Error())
@@ -598,7 +613,29 @@ func isAuthError(err error) bool {
 		return false
 	}
 
-	return strings.Contains(msg, "expired") || strings.Contains(msg, "invalid token") || strings.Contains(msg, "not-authorized")
+	for _, sub := range authErrorSubstrings {
+		if strings.Contains(msg, sub) {
+			return true
+		}
+	}
+
+	return false
+}
+
+func isTerminalReauthError(err error) bool {
+	if isAuthError(err) {
+		return true
+	}
+
+	if err == nil {
+		return false
+	}
+
+	msg := strings.ToLower(err.Error())
+
+	return strings.Contains(msg, "unauthorized") ||
+		strings.Contains(msg, "totp") ||
+		strings.Contains(msg, "2fa")
 }
 
 func addJitter(base time.Duration) time.Duration {
