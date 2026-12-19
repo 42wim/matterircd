@@ -64,11 +64,26 @@ type MSTeams struct {
 
 	cfg *config.Config
 
+	prefetchMu     sync.Mutex
+	prefetchedMsgs map[string]prefetchedConvMsgs
+
 	//nolint:containedctx // Tied to bridge lifecycle, matching bridge/mattermost and bridge/matrix.
 	ctx    context.Context
 	cancel context.CancelFunc
 
 	lastTypingSent sync.Map
+}
+
+const (
+	dmPeerResolveMsgLimit = 20
+	prefetchedMsgsTTL     = 2 * time.Minute
+	maxPrefetchedConvs    = 64
+)
+
+type prefetchedConvMsgs struct {
+	msgs      []*msteamsclient.ChatMessage
+	complete  bool
+	fetchedAt time.Time
 }
 
 var (
@@ -430,6 +445,10 @@ func (m *MSTeams) Logout(ctx context.Context) error {
 			err = m.mc.Logout(ctx)
 		}
 
+		m.prefetchMu.Lock()
+		m.prefetchedMsgs = nil
+		m.prefetchMu.Unlock()
+
 		m.sendLogoutEvent(ctx)
 	})
 
@@ -570,8 +589,57 @@ func (m *MSTeams) resolveUnnamedDMPeers(ctx context.Context, convs []*msteamscli
 			continue
 		}
 
-		_, _ = m.mc.GetMessages(ctx, conv.ID, 20)
+		msgs, err := m.mc.GetMessages(ctx, conv.ID, dmPeerResolveMsgLimit)
+		if err == nil {
+			m.storePrefetchedMessages(conv.ID, msgs, len(msgs) < dmPeerResolveMsgLimit)
+		}
 	}
+}
+
+func (m *MSTeams) storePrefetchedMessages(convID string, msgs []*msteamsclient.ChatMessage, complete bool) {
+	now := time.Now()
+
+	m.prefetchMu.Lock()
+	defer m.prefetchMu.Unlock()
+
+	if m.prefetchedMsgs == nil {
+		m.prefetchedMsgs = make(map[string]prefetchedConvMsgs)
+	}
+
+	if _, exists := m.prefetchedMsgs[convID]; !exists && len(m.prefetchedMsgs) >= maxPrefetchedConvs {
+		for id, entry := range m.prefetchedMsgs {
+			if now.Sub(entry.fetchedAt) > prefetchedMsgsTTL {
+				delete(m.prefetchedMsgs, id)
+			}
+		}
+
+		if len(m.prefetchedMsgs) >= maxPrefetchedConvs {
+			return
+		}
+	}
+
+	m.prefetchedMsgs[convID] = prefetchedConvMsgs{
+		msgs:      msgs,
+		complete:  complete,
+		fetchedAt: now,
+	}
+}
+
+func (m *MSTeams) takePrefetchedMessages(convID string) (prefetchedConvMsgs, bool) {
+	m.prefetchMu.Lock()
+	entry, ok := m.prefetchedMsgs[convID]
+
+	if ok {
+		delete(m.prefetchedMsgs, convID)
+	}
+
+	m.prefetchMu.Unlock()
+
+	if !ok || time.Since(entry.fetchedAt) > prefetchedMsgsTTL {
+		return prefetchedConvMsgs{}, false
+	}
+
+	return entry, true
 }
 
 func (m *MSTeams) hasUnnamedPeer(members []string, myMRI string) bool {
@@ -1306,6 +1374,50 @@ func (m *MSTeams) GetPosts(ctx context.Context, channelID string, limit int) []*
 
 func (m *MSTeams) GetReplayEvents(ctx context.Context, channelID string, since int64) []*bridge.Event {
 	return m.GetPostsSince(ctx, channelID, since)
+}
+
+// GetSyncReplayEvents returns history for startup or reconnect channel sync.
+// On initial startup (!reconnect), reuses recent messages already fetched by
+// resolveUnnamedDMPeers when they cover past since, and skips /messages for
+// quiet conversations whose LastPostAt is already <= since.
+func (m *MSTeams) GetSyncReplayEvents(ctx context.Context, channelID string, since int64, reconnect bool) []*bridge.Event {
+	if !reconnect && since > 0 {
+		if events, ok := m.replayPrefetchedMessages(ctx, channelID, since); ok {
+			return events
+		}
+
+		if m.mc != nil {
+			if conv := m.mc.GetChannel(channelID); conv != nil && conv.LastPostAt > 0 && conv.LastPostAt <= since {
+				return []*bridge.Event{}
+			}
+		}
+	}
+
+	return m.GetPostsSince(ctx, channelID, since)
+}
+
+func (m *MSTeams) replayPrefetchedMessages(ctx context.Context, channelID string, since int64) ([]*bridge.Event, bool) {
+	entry, ok := m.takePrefetchedMessages(channelID)
+	if !ok {
+		return nil, false
+	}
+
+	if len(entry.msgs) == 0 {
+		return []*bridge.Event{}, true
+	}
+
+	if !entry.complete && entry.msgs[0].CreateAt > since {
+		return nil, false
+	}
+
+	filtered := make([]*msteamsclient.ChatMessage, 0, len(entry.msgs))
+	for _, msg := range entry.msgs {
+		if msg.CreateAt > since {
+			filtered = append(filtered, msg)
+		}
+	}
+
+	return m.chatMessagesToEvents(ctx, filtered, "replay"), true
 }
 
 func (m *MSTeams) GetPostChannelID(_ context.Context, postID string) string {

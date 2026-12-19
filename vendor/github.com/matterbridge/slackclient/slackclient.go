@@ -201,23 +201,31 @@ func (c *Client) resetSessionCachesLocked() {
 }
 
 func (c *Client) waitForInfo() error {
-	c.info = c.rtm.GetInfo()
-	for count := 0; c.info == nil; count++ {
-		if count == 20 {
+	timer := time.NewTimer(10 * time.Second)
+	defer timer.Stop()
+
+	for {
+		select {
+		case msg, ok := <-c.rtm.IncomingEvents:
+			if !ok {
+				return errors.New("couldn't connect in 10 seconds. Check your credentials")
+			}
+
+			switch ev := msg.Data.(type) {
+			case *slack.ConnectedEvent:
+				c.info = ev.Info
+				if c.info != nil && c.info.Team != nil {
+					c.logger.Infof("found our team %s (id: %s)", c.info.Team.Name, c.info.Team.ID)
+				}
+
+				return nil
+			case *slack.InvalidAuthEvent:
+				return ErrAuthExpired
+			}
+		case <-timer.C:
 			return errors.New("couldn't connect in 10 seconds. Check your credentials")
 		}
-
-		time.Sleep(time.Millisecond * 500)
-		c.logger.Debug("still waiting for sinfo")
-
-		c.info = c.rtm.GetInfo()
 	}
-
-	if c.info != nil && c.info.Team != nil {
-		c.logger.Infof("found our team %s (id: %s)", c.info.Team.Name, c.info.Team.ID)
-	}
-
-	return nil
 }
 
 func (c *Client) Disconnect() error {

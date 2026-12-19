@@ -27,8 +27,6 @@ const (
 	// which has 600k+ users and ~4.5s per 100-user page).
 	maxUserPrefetch     = 10000
 	userPrefetchWorkers = 4
-	userListActiveQuery = `{"active":true}`
-	userListFields      = `{"username":1,"name":1,"emails":1,"status":1,"statusConnection":1,"statusText":1,"type":1,"active":1,"roles":1,"utcOffset":1,"lastLogin":1}`
 	maxRoomMemberPages  = 5
 	roomMemberTimeout   = 15 * time.Second
 	defaultHistoryCount = 20
@@ -271,18 +269,13 @@ func (c *Client) GetRooms(ctx context.Context, updatedSince *time.Time) (*RoomsR
 
 // ListUsers fetches a page of workspace users using the server's default projection.
 func (c *Client) ListUsers(ctx context.Context, offset, count int) (*UsersListResponse, error) {
-	return c.listUsers(ctx, offset, count, false)
+	return c.listUsers(ctx, offset, count)
 }
 
-func (c *Client) listUsers(ctx context.Context, offset, count int, filtered bool) (*UsersListResponse, error) {
+func (c *Client) listUsers(ctx context.Context, offset, count int) (*UsersListResponse, error) {
 	query := url.Values{}
 	query.Set("offset", strconv.Itoa(offset))
 	query.Set("count", strconv.Itoa(count))
-
-	if filtered {
-		query.Set("query", userListActiveQuery)
-		query.Set("fields", userListFields)
-	}
 
 	var resp UsersListResponse
 

@@ -3254,6 +3254,19 @@ func (s *Slack) GetReplayEvents(ctx context.Context, channelID string, since int
 	return s.GetPostsSince(ctx, channelID, since)
 }
 
+// GetSyncReplayEvents returns history for startup or reconnect channel sync.
+// On initial startup (!reconnect), when client.counts or conversation metadata
+// already reports a latest message timestamp <= since, skip conversations.history.
+func (s *Slack) GetSyncReplayEvents(ctx context.Context, channelID string, since int64, reconnect bool) []*bridge.Event {
+	if !reconnect && since > 0 && s.sc != nil {
+		if latestTS, ok := s.sc.GetChannelLatestTS(channelID); ok && slackTSMillis(latestTS) <= since {
+			return []*bridge.Event{}
+		}
+	}
+
+	return s.GetPostsSince(ctx, channelID, since)
+}
+
 func (s *Slack) Ping(ctx context.Context, proto ...string) error {
 	if s.sc == nil {
 		return errors.New("client not initialized")

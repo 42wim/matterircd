@@ -1,10 +1,21 @@
 package msteams
 
 import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
+	"github.com/42wim/matterircd/config"
+	lru "github.com/hashicorp/golang-lru/v2"
 	"github.com/matterbridge/msteamsclient"
+	"github.com/spf13/pflag"
 	"github.com/stretchr/testify/assert"
 )
 
@@ -66,4 +77,171 @@ func BenchmarkHasMSTeamsBroadcastMentionPlain(b *testing.B) {
 	for b.Loop() {
 		_ = hasMSTeamsBroadcastMention(nil, text)
 	}
+}
+
+func loadTestMSTeamsConfig(t *testing.T) *config.Config {
+	t.Helper()
+
+	cfgPath := filepath.Join(t.TempDir(), "matterircd.toml")
+
+	err := os.WriteFile(cfgPath, nil, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := config.Load(cfgPath, pflag.NewFlagSet("test", pflag.ContinueOnError))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	return cfg
+}
+
+func TestMSTeamsGetSyncReplayEventsReusesPrefetchAndSkipsQuiet(t *testing.T) {
+	const (
+		myMRI       = "8:live:me"
+		peerMRI     = "8:live:peer"
+		dmPrefetch  = "19:dm-prefetch@thread.v2"
+		quietConv   = "19:quiet-conv@thread.v2"
+		activeConv  = "19:active-conv@thread.v2"
+		unknownConv = "48:notes"
+		sinceMS     = int64(1700002000000)
+	)
+
+	var (
+		mu       sync.Mutex
+		msgCalls = make(map[string]int)
+	)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+
+		switch {
+		case r.URL.Path == "/v1/users/ME/conversations":
+			encErr := json.NewEncoder(w).Encode(map[string]any{
+				"conversations": []map[string]any{
+					{
+						"id":          dmPrefetch,
+						"properties":  map[string]any{"oneOnOne": "true"},
+						"lastMessage": map[string]any{"composetime": "2023-11-14T22:50:00.000Z"},
+					},
+					{
+						"id":          quietConv,
+						"properties":  map[string]any{"oneOnOne": "true"},
+						"lastMessage": map[string]any{"composetime": "2023-11-14T22:00:00.000Z"},
+					},
+					{
+						"id":          activeConv,
+						"properties":  map[string]any{"oneOnOne": "true"},
+						"lastMessage": map[string]any{"composetime": "2023-11-14T23:00:00.000Z"},
+					},
+					{
+						"id": unknownConv,
+					},
+				},
+			})
+			if encErr != nil {
+				http.Error(w, encErr.Error(), http.StatusInternalServerError)
+			}
+		case r.URL.Path == "/v1/threads/"+dmPrefetch:
+			_, _ = w.Write([]byte(`{"members":[{"id":"` + myMRI + `"},{"id":"` + peerMRI + `"}]}`))
+		case strings.HasPrefix(r.URL.Path, "/v1/users/ME/conversations/") && strings.HasSuffix(r.URL.Path, "/messages"):
+			convID := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/v1/users/ME/conversations/"), "/messages")
+
+			mu.Lock()
+			msgCalls[convID]++
+			mu.Unlock()
+
+			switch convID {
+			case dmPrefetch:
+				_, _ = w.Write([]byte(`{"messages":[{"id":"1700003000000","messagetype":"Text","from":"https://x/users/` + peerMRI + `","imdisplayname":"Peer User","composetime":"2023-11-14T22:50:00.000Z","content":"hello after since"},{"id":"1700001000000","messagetype":"Text","from":"https://x/users/` + peerMRI + `","imdisplayname":"Peer User","composetime":"2023-11-14T22:16:40.000Z","content":"old before since"}]}`))
+			case activeConv:
+				_, _ = w.Write([]byte(`{"messages":[{"id":"1700003600000","messagetype":"Text","from":"https://x/users/` + peerMRI + `","imdisplayname":"Peer User","composetime":"2023-11-14T23:00:00.000Z","content":"active msg"}]}`))
+			default:
+				_, _ = w.Write([]byte(`{"messages":[]}`))
+			}
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	mc := msteamsclient.New(msteamsclient.Credentials{
+		AccountType:    msteamsclient.AccountPersonal,
+		ChatServiceURL: srv.URL,
+		TokenState: &msteamsclient.TokenState{ //nolint:gosec // mock token in test
+			AccountType:      msteamsclient.AccountPersonal,
+			SkypeToken:       "mock-token",
+			SkypeTokenExpiry: time.Now().Add(time.Hour),
+			UserMRI:          myMRI,
+			DisplayName:      "Me",
+		},
+	})
+
+	ctx := context.Background()
+
+	err := mc.Authenticate(ctx)
+	if err != nil {
+		t.Fatalf("Authenticate failed: %v", err)
+	}
+
+	err = mc.UpdateChannels(ctx)
+	if err != nil {
+		t.Fatalf("UpdateChannels failed: %v", err)
+	}
+
+	msgParentCache, _ := lru.New[string, CachedPost](16)
+	msgLastSentCache, _ := lru.New[string, string](16)
+	msgConvCache, _ := lru.New[string, string](16)
+	m := &MSTeams{
+		mc:               mc,
+		cfg:              loadTestMSTeamsConfig(t),
+		msgParentCache:   msgParentCache,
+		msgLastSentCache: msgLastSentCache,
+		msgConvCache:     msgConvCache,
+		chanByID:         make(map[string]string),
+		idByChan:         make(map[string]string),
+		nickByMRI:        make(map[string]string),
+		mriByNick:        make(map[string]string),
+	}
+
+	// Simulate login DM peer resolution (fetches /messages once for dmPrefetch).
+	m.resolveUnnamedDMPeers(ctx, []*msteamsclient.Conversation{mc.GetChannel(dmPrefetch)})
+
+	mu.Lock()
+	assert.Equal(t, 1, msgCalls[dmPrefetch])
+	mu.Unlock()
+
+	// Startup sync reuses the prefetched messages (0 extra HTTP calls) and filters > since.
+	dmEvents := m.GetSyncReplayEvents(ctx, dmPrefetch, sinceMS, false)
+	assert.Len(t, dmEvents, 1)
+
+	// Quiet conversation with LastPostAt <= since skips /messages on initial sync.
+	quietEvents := m.GetSyncReplayEvents(ctx, quietConv, sinceMS, false)
+	assert.NotNil(t, quietEvents)
+	assert.Empty(t, quietEvents)
+
+	// Active conversation and unknown-LastPostAt conversation fetch /messages.
+	activeEvents := m.GetSyncReplayEvents(ctx, activeConv, sinceMS, false)
+	assert.Len(t, activeEvents, 1)
+
+	unknownEvents := m.GetSyncReplayEvents(ctx, unknownConv, sinceMS, false)
+	assert.NotNil(t, unknownEvents)
+	assert.Empty(t, unknownEvents)
+
+	mu.Lock()
+	assert.Equal(t, 1, msgCalls[dmPrefetch])
+	assert.Equal(t, 0, msgCalls[quietConv])
+	assert.Equal(t, 1, msgCalls[activeConv])
+	assert.Equal(t, 1, msgCalls[unknownConv])
+	mu.Unlock()
+
+	// Reconnect and explicit manual GetReplayEvents still hit /messages.
+	_ = m.GetSyncReplayEvents(ctx, quietConv, sinceMS, true)
+	_ = m.GetReplayEvents(ctx, dmPrefetch, sinceMS)
+
+	mu.Lock()
+	assert.Equal(t, 1, msgCalls[quietConv])
+	assert.Equal(t, 2, msgCalls[dmPrefetch])
+	mu.Unlock()
 }

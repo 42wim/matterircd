@@ -7,7 +7,9 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -595,4 +597,148 @@ func TestRocketChatTypingGatedAndHiddenReactionSkipsParentLookup(t *testing.T) {
 		assert.Empty(t, rx.Message)
 		assert.Equal(t, testUserAliceID, rx.Sender.User)
 	}
+}
+
+func newTestBridgeWithUsersList(t *testing.T, usersHandler http.HandlerFunc) *RocketChat {
+	t.Helper()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/websocket" {
+			serveMockDDP(w, r)
+
+			return
+		}
+
+		if r.URL.Path == "/api/v1/users.list" {
+			usersHandler(w, r)
+
+			return
+		}
+
+		if writeHydrateResponse(t, w, r.URL.Path) {
+			return
+		}
+
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	t.Cleanup(srv.Close)
+
+	cfg := loadTestConfig(t, "")
+	evCh := make(chan *bridge.Event, 64)
+	ready := make(chan struct{})
+
+	ctx, cancel := context.WithCancel(t.Context())
+	t.Cleanup(cancel)
+
+	br, _, err := New(ctx, cfg, bridge.Credentials{Server: srv.URL, Token: testUserMeID + ":secretToken"}, evCh, func() {
+		close(ready)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	rc, ok := br.(*RocketChat)
+	if !ok {
+		t.Fatalf("expected *RocketChat, got %T", br)
+	}
+
+	select {
+	case <-ready:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for RocketChat Ready callback")
+	}
+
+	waitTestUsersLoaded(t, rc, evCh)
+
+	t.Cleanup(func() {
+		_ = rc.Logout(t.Context())
+	})
+
+	return rc
+}
+
+func TestRocketChatUsersListProbeCountOneAndPagination(t *testing.T) {
+	t.Run("oversized_server_bails_after_count1_probe", func(t *testing.T) {
+		var (
+			mu    sync.Mutex
+			calls []string
+		)
+
+		rc := newTestBridgeWithUsersList(t, func(w http.ResponseWriter, r *http.Request) {
+			q := r.URL.Query()
+
+			assert.Empty(t, q.Get("query"))
+			assert.Empty(t, q.Get("fields"))
+
+			mu.Lock()
+
+			calls = append(calls, q.Get("offset")+":"+q.Get("count"))
+			mu.Unlock()
+
+			writeJSON(t, w, map[string]any{
+				testFieldSuccess: true,
+				"total":          621448,
+				"users": []map[string]any{
+					{testFieldID: testUserMeID, testFieldUsername: testUserMeNick, testFieldName: testUserMeName, testFieldActive: true},
+				},
+			})
+		})
+
+		partial, total := rc.UsersPartial()
+		assert.True(t, partial)
+		assert.Equal(t, 621448, total)
+
+		mu.Lock()
+		assert.Equal(t, []string{"0:1"}, calls)
+		mu.Unlock()
+	})
+
+	t.Run("normal_server_paginates_after_count1_probe", func(t *testing.T) {
+		allUsers := []map[string]any{
+			{testFieldID: testUserMeID, testFieldUsername: testUserMeNick, testFieldName: testUserMeName, testFieldActive: true},
+			{testFieldID: testUserAliceID, testFieldUsername: testUserAlice, testFieldName: "Alice", testFieldActive: true},
+			{testFieldID: "uBob", testFieldUsername: "bob", testFieldName: "Bob", testFieldActive: true},
+		}
+
+		var (
+			mu    sync.Mutex
+			calls []string
+		)
+
+		rc := newTestBridgeWithUsersList(t, func(w http.ResponseWriter, r *http.Request) {
+			q := r.URL.Query()
+
+			assert.Empty(t, q.Get("query"))
+			assert.Empty(t, q.Get("fields"))
+
+			offset, _ := strconv.Atoi(q.Get("offset"))
+			count, _ := strconv.Atoi(q.Get("count"))
+
+			mu.Lock()
+
+			calls = append(calls, q.Get("offset")+":"+q.Get("count"))
+			mu.Unlock()
+
+			end := min(offset+count, len(allUsers))
+			page := allUsers[min(offset, len(allUsers)):end]
+
+			writeJSON(t, w, map[string]any{
+				testFieldSuccess: true,
+				"total":          len(allUsers),
+				"users":          page,
+			})
+		})
+
+		partial, total := rc.UsersPartial()
+		assert.False(t, partial)
+		assert.Equal(t, 3, total)
+
+		mu.Lock()
+		assert.Equal(t, []string{"0:1", "1:100"}, calls)
+		mu.Unlock()
+
+		bob := rc.GetUser(t.Context(), "uBob")
+		assert.NotNil(t, bob)
+		assert.Equal(t, "bob", bob.Nick)
+	})
 }
