@@ -749,8 +749,8 @@ func (m *Mattermost) SendTyping(ctx context.Context, channelName string) {
 		lookupName = chName
 	}
 
-	if teamID == "" && m.mc.Team != nil {
-		teamID = m.mc.Team.ID
+	if teamID == "" {
+		teamID = m.mainTeamID()
 	}
 
 	channelID := m.mc.GetCachedChannelID(lookupName, teamID)
@@ -1427,7 +1427,7 @@ func (m *Mattermost) Nick(ctx context.Context, name string) error {
 }
 
 func (m *Mattermost) GetChannelName(ctx context.Context, channelID string) string {
-	if channelID == "" || strings.HasPrefix(channelID, "&") || strings.HasPrefix(channelID, "#") || channelID == m.mc.User.Nickname || channelID == m.mc.User.Username {
+	if channelID == "" || strings.HasPrefix(channelID, "&") || strings.HasPrefix(channelID, "#") || m.isOwnUserName(channelID) {
 		return channelID
 	}
 
@@ -1448,10 +1448,7 @@ func (m *Mattermost) GetChannelName(ctx context.Context, channelID string) strin
 		return channelName
 	}
 
-	mainTeamID := ""
-	if m.mc.Team != nil {
-		mainTeamID = m.mc.Team.ID
-	}
+	mainTeamID := m.mainTeamID()
 
 	if teamID == "G" || (teamID == mainTeamID && !rc.Mattermost.PrefixMainTeam) {
 		return "#" + channelName
@@ -1711,11 +1708,48 @@ func (m *Mattermost) GetUserCount() int {
 }
 
 func (m *Mattermost) myUserID() string {
-	if m.mc == nil || m.mc.User == nil {
+	if m.mc == nil {
+		return ""
+	}
+
+	m.mc.RLock()
+	defer m.mc.RUnlock()
+
+	if m.mc.User == nil {
 		return ""
 	}
 
 	return m.mc.User.Id
+}
+
+func (m *Mattermost) isOwnUserName(name string) bool {
+	if m.mc == nil {
+		return false
+	}
+
+	m.mc.RLock()
+	defer m.mc.RUnlock()
+
+	if m.mc.User == nil {
+		return false
+	}
+
+	return name == m.mc.User.Nickname || name == m.mc.User.Username
+}
+
+func (m *Mattermost) mainTeamID() string {
+	if m.mc == nil {
+		return ""
+	}
+
+	m.mc.RLock()
+	defer m.mc.RUnlock()
+
+	if m.mc.Team == nil {
+		return ""
+	}
+
+	return m.mc.Team.ID
 }
 
 func (m *Mattermost) GetMe() *bridge.UserInfo {

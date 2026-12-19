@@ -560,6 +560,33 @@ func (c *Client) logChannelsSummary(channels []slack.Channel, includePublic bool
 	}
 }
 
+func isMissingIMScopeError(err error) bool {
+	slackErr, ok := errors.AsType[slack.SlackErrorResponse](err)
+	if !ok {
+		return false
+	}
+
+	switch slackErr.Err {
+	case "missing_scope", "invalid_arguments", "invalid_types", "unknown_type":
+		return true
+	default:
+		return false
+	}
+}
+
+func (c *Client) cachedChannelsSnapshot() []slack.Channel {
+	c.RLock()
+
+	snapshot := make([]slack.Channel, 0, len(c.channelData))
+	for _, ch := range c.channelData {
+		snapshot = append(snapshot, ch)
+	}
+
+	c.RUnlock()
+
+	return snapshot
+}
+
 func (c *Client) refreshJoinedConversations(ctx context.Context) ([]slack.Channel, error) {
 	reconcileNonIM := true
 	reconcileIM := true
@@ -568,21 +595,24 @@ func (c *Client) refreshJoinedConversations(ctx context.Context) ([]slack.Channe
 	if err != nil {
 		reconcileIM = false
 
-		if ctx.Err() != nil {
-			reconcileNonIM = false
+		if ctx.Err() == nil && isMissingIMScopeError(err) {
+			// Fall back to non-IM types so tokens lacking im:read still load channels.
+			c.logger.Debugf("GetConversationsForUser(all): %s; retrying without im", err)
+
+			channels, err = c.fetchJoinedConversationPages(ctx, []string{convTypePublicChannel, "private_channel", "mpim"})
 		}
-	}
 
-	if err != nil && ctx.Err() == nil {
-		// Fall back to non-IM types so tokens lacking im:read still load channels.
-		c.logger.Debugf("GetConversationsForUser(all): %s; retrying without im", err)
-
-		channels, err = c.fetchJoinedConversationPages(ctx, []string{convTypePublicChannel, "private_channel", "mpim"})
 		if err != nil {
 			reconcileNonIM = false
 
-			c.logger.Error("GetConversationsForUser", err)
+			if ctx.Err() == nil {
+				c.logger.Error("GetConversationsForUser", err)
+			}
 		}
+	}
+
+	if ctx.Err() != nil || (!reconcileNonIM && !reconcileIM && len(channels) == 0) {
+		return c.cachedChannelsSnapshot(), err
 	}
 
 	// users.conversations omits is_member on some responses; every non-IM
@@ -598,7 +628,7 @@ func (c *Client) refreshJoinedConversations(ctx context.Context) ([]slack.Channe
 	snapshot := c.applyJoinedConversations(channels, reconcileNonIM, reconcileIM)
 	c.logChannelsSummary(channels, false)
 
-	return snapshot, nil
+	return snapshot, err
 }
 
 func (c *Client) applyJoinedConversations(channels []slack.Channel, reconcileNonIM, reconcileIM bool) []slack.Channel {

@@ -138,9 +138,9 @@ func FormatCustomStatusWithLocations(baseText string, expiresAt time.Time, viewe
 	expViewer := expiresAt.In(viewerLoc)
 	timeStr := expViewer.Format("15:04")
 
-	nowDate := time.Date(nowViewer.Year(), nowViewer.Month(), nowViewer.Day(), 0, 0, 0, 0, viewerLoc)
-	expDate := time.Date(expViewer.Year(), expViewer.Month(), expViewer.Day(), 0, 0, 0, 0, viewerLoc)
-	daysDiff := int(expDate.Sub(nowDate).Hours() / 24)
+	nowDate := time.Date(nowViewer.Year(), nowViewer.Month(), nowViewer.Day(), 0, 0, 0, 0, time.UTC)
+	expDate := time.Date(expViewer.Year(), expViewer.Month(), expViewer.Day(), 0, 0, 0, 0, time.UTC)
+	daysDiff := int(expDate.Sub(nowDate) / (24 * time.Hour))
 
 	var dateStr string
 

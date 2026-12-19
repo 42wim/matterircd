@@ -2,6 +2,7 @@ package matrixclient
 
 import (
 	"context"
+	"errors"
 	"slices"
 	"time"
 
@@ -639,13 +640,21 @@ func (c *Client) GetUserLocalTime(ctx context.Context, userID id.UserID) string 
 		return ""
 	}
 
-	if err == nil && p.TZ != "" {
-		loc = c.loadTimezone(p.TZ)
+	if err == nil {
+		if p.TZ != "" {
+			loc = c.loadTimezone(p.TZ)
+		}
+
+		c.storeTimezone(userID, loc)
+
+		return formatLocalTime(loc)
 	}
 
-	c.storeTimezone(userID, loc)
+	if errors.Is(err, mautrix.MNotFound) {
+		c.storeTimezone(userID, nil)
+	}
 
-	return formatLocalTime(loc)
+	return ""
 }
 
 func (c *Client) loadTimezone(tz string) *time.Location {

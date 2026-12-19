@@ -389,9 +389,19 @@ func (c *Client) RemoveReaction(ctx context.Context, conversationID, messageID, 
 // GetMessages fetches up to limit recent messages in conversationID, returned
 // in chronological (oldest-first) order.
 func (c *Client) GetMessages(ctx context.Context, conversationID string, limit int) ([]*ChatMessage, error) {
+	msgs, _, err := c.GetMessagesWithStatus(ctx, conversationID, limit)
+
+	return msgs, err
+}
+
+// GetMessagesWithStatus fetches up to limit recent messages in conversationID
+// in chronological (oldest-first) order and reports complete == true only when
+// pagination reached the beginning of the conversation without hitting limit or
+// swallowing a subsequent-page error.
+func (c *Client) GetMessagesWithStatus(ctx context.Context, conversationID string, limit int) ([]*ChatMessage, bool, error) {
 	ep := c.Endpoints()
 	if ep.ChatService == "" {
-		return nil, errors.New("msteamsclient: not authenticated")
+		return nil, false, errors.New("msteamsclient: not authenticated")
 	}
 
 	if limit <= 0 {
@@ -406,7 +416,10 @@ func (c *Client) GetMessages(ctx context.Context, conversationID string, limit i
 		pageSize,
 	)
 
-	var collected []*ChatMessage
+	var (
+		collected []*ChatMessage
+		complete  bool
+	)
 
 	for len(collected) < limit && nextURL != "" {
 		var resp rawMessagesResponse
@@ -417,16 +430,26 @@ func (c *Client) GetMessages(ctx context.Context, conversationID string, limit i
 				break
 			}
 
-			return nil, fmt.Errorf("msteamsclient: get messages for %s: %w", conversationID, err)
+			return nil, false, fmt.Errorf("msteamsclient: get messages for %s: %w", conversationID, err)
 		}
 
 		if len(resp.Messages) == 0 {
+			complete = true
+
 			break
 		}
 
-		collected = c.appendParsedMessages(collected, resp.Messages, conversationID, limit)
+		var hitLimit bool
 
-		if resp.Metadata.BackwardLink == "" || resp.Metadata.BackwardLink == nextURL {
+		collected, hitLimit = c.appendParsedMessages(collected, resp.Messages, conversationID, limit)
+
+		if !hitLimit && (resp.Metadata.BackwardLink == "" || resp.Metadata.BackwardLink == nextURL) {
+			complete = true
+
+			break
+		}
+
+		if hitLimit || resp.Metadata.BackwardLink == "" || resp.Metadata.BackwardLink == nextURL {
 			break
 		}
 
@@ -435,23 +458,24 @@ func (c *Client) GetMessages(ctx context.Context, conversationID string, limit i
 
 	sortMessagesChronologically(collected)
 
-	return collected, nil
+	return collected, complete, nil
 }
 
-func (c *Client) appendParsedMessages(dst []*ChatMessage, raw []rawChatMessage, fallbackConvID string, limit int) []*ChatMessage {
+func (c *Client) appendParsedMessages(dst []*ChatMessage, raw []rawChatMessage, fallbackConvID string, limit int) ([]*ChatMessage, bool) {
 	for i := range raw {
 		msg := c.parseRawChatMessage(&raw[i], fallbackConvID)
 		if msg == nil {
 			continue
 		}
 
-		dst = append(dst, msg)
 		if len(dst) >= limit {
-			break
+			return dst, true
 		}
+
+		dst = append(dst, msg)
 	}
 
-	return dst
+	return dst, false
 }
 
 func sortMessagesChronologically(msgs []*ChatMessage) {

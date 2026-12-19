@@ -825,7 +825,7 @@ func (w *WhatsApp) cachedChannelMember(channelID string) (bool, bool) {
 	w.namesMu.RLock()
 	defer w.namesMu.RUnlock()
 
-	if w.chanByID == nil {
+	if w.groupAdmins == nil {
 		return false, false
 	}
 

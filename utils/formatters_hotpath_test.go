@@ -200,3 +200,53 @@ func TestStringWidthAndIrcDisplayWidthFastPaths(t *testing.T) {
 		t.Errorf("ircDisplayWidth(colored) = %d, want 11", got)
 	}
 }
+
+func TestFormatFullCodeBlockDisabledHighlightingSkipsChroma(t *testing.T) {
+	const unknownLexer = "zz_no_such_lexer_highlighting_disabled_test"
+
+	var lines []string
+
+	FormatFullCodeBlock("line1\nline2", unknownLexer, "> ", ProcessMessageOpts{}, func(line string) {
+		lines = append(lines, line)
+	})
+
+	want := []string{"> \x16" + unknownLexer + "\x16", "> line1", "> line2"}
+	if !slices.Equal(lines, want) {
+		t.Fatalf("FormatFullCodeBlock() = %v, want %v", lines, want)
+	}
+
+	chromaFallbackMu.RLock()
+
+	_, cached := chromaFallbackCache[unknownLexer]
+
+	chromaFallbackMu.RUnlock()
+
+	if cached {
+		t.Fatalf("expected disabled syntax highlighting not to query/cache lexer %q", unknownLexer)
+	}
+
+	// Delimiter-containing fence tags also skip normalizeLexer/Chroma when highlighting is off.
+	const delimLexer = "zz_no_such_delim_lexer title=demo"
+
+	lines = nil
+
+	FormatFullCodeBlock("a\nb", delimLexer, "", ProcessMessageOpts{}, func(line string) {
+		lines = append(lines, line)
+	})
+
+	if !slices.Equal(lines, []string{"\x16" + delimLexer + "\x16", "a", "b"}) {
+		t.Fatalf("FormatFullCodeBlock(delim) = %v", lines)
+	}
+
+	// ASCII grid-table rendering still works with Unicode enabled and highlighting disabled.
+	tableInput := "intro\n+---+---+\n| a | b |\n+---+---+\noutro"
+	lines = nil
+
+	FormatFullCodeBlock(tableInput, "text", "", ProcessMessageOpts{Unicode: true}, func(line string) {
+		lines = append(lines, line)
+	})
+
+	if len(lines) < 5 || lines[1] != "intro" || lines[len(lines)-1] != "outro" || !strings.Contains(lines[2], "┌") {
+		t.Fatalf("unexpected grid-table output with highlighting disabled: %v", lines)
+	}
+}

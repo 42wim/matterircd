@@ -124,6 +124,37 @@ func TestFormatLocalTimeAndCustomStatus(t *testing.T) {
 	}
 }
 
+func TestFormatCustomStatusDSTSpringForward(t *testing.T) {
+	sydLoc, ok := LoadLocation("Australia/Sydney")
+	if !ok {
+		t.Fatal("expected Australia/Sydney location")
+	}
+
+	// 2026-10-04 is a 23-hour DST spring-forward day in Australia/Sydney (02:00 AEST -> 03:00 AEDT).
+	now := time.Date(2026, 10, 4, 10, 0, 0, 0, sydLoc)
+	expTomorrow := time.Date(2026, 10, 5, 9, 0, 0, 0, sydLoc)
+	expTwoDays := time.Date(2026, 10, 6, 9, 0, 0, 0, sydLoc)
+
+	gotTomorrow := FormatCustomStatusWithLocations("OOO", expTomorrow, sydLoc, sydLoc, now)
+	if gotTomorrow != "OOO (Until Tomorrow at 09:00)" {
+		t.Fatalf("unexpected spring-forward tomorrow status: %q", gotTomorrow)
+	}
+
+	gotTwoDays := FormatCustomStatusWithLocations("OOO", expTwoDays, sydLoc, sydLoc, now)
+	if gotTwoDays != "OOO (Until Tue, 06 Oct 09:00)" {
+		t.Fatalf("unexpected spring-forward +2 day status: %q", gotTwoDays)
+	}
+
+	// 2026-04-05 is a 25-hour DST fall-back day in Australia/Sydney (03:00 AEDT -> 02:00 AEST).
+	nowFall := time.Date(2026, 4, 5, 10, 0, 0, 0, sydLoc)
+	expFallTomorrow := time.Date(2026, 4, 6, 9, 0, 0, 0, sydLoc)
+
+	gotFallTomorrow := FormatCustomStatusWithLocations("OOO", expFallTomorrow, sydLoc, sydLoc, nowFall)
+	if gotFallTomorrow != "OOO (Until Tomorrow at 09:00)" {
+		t.Fatalf("unexpected fall-back tomorrow status: %q", gotFallTomorrow)
+	}
+}
+
 func BenchmarkLoadLocationHit(b *testing.B) {
 	_, _ = LoadLocation("Australia/Sydney")
 

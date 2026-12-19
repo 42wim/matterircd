@@ -1072,7 +1072,7 @@ func (c *Client) prefetchUsers(ctx context.Context) {
 		c.usersTotal.Store(int64(firstResp.Total))
 	}
 
-	c.cache.upsertUsers(firstResp.Users)
+	c.cache.upsertActiveUsers(firstResp.Users)
 
 	loaded := len(firstResp.Users)
 
@@ -1157,7 +1157,7 @@ func (c *Client) prefetchUsersConcurrent(ctx context.Context, startOffset, pageS
 					return
 				}
 
-				c.cache.upsertUsers(resp.Users)
+				c.cache.upsertActiveUsers(resp.Users)
 
 				mu.Lock()
 				loaded += len(resp.Users)
@@ -1186,7 +1186,7 @@ func (c *Client) prefetchUsersSequential(ctx context.Context, loaded int) (int, 
 			return loaded, err
 		}
 
-		c.cache.upsertUsers(usersResp.Users)
+		c.cache.upsertActiveUsers(usersResp.Users)
 		loaded += len(usersResp.Users)
 
 		if len(usersResp.Users) == 0 || len(usersResp.Users) < userListPageLimit {
