@@ -71,6 +71,10 @@ func (b *replayTestBridge) Protocol() string {
 }
 
 func (b *replayTestBridge) BridgeConfig() *config.BridgeConfig {
+	if b.cfg == nil {
+		return &config.BridgeConfig{}
+	}
+
 	if b.protocol == serviceMatrix {
 		return &b.cfg.Current().Matrix.Bridge
 	}

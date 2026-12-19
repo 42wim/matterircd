@@ -60,27 +60,39 @@ func (u *User) getSummarizeThreadEvents(postID string) (string, []*bridge.Event,
 	return "thread " + displayPostID(postID), events, nil
 }
 
+func (u *User) getSummarizeChannelEvents(channelID string, query summarizeQuery) []*bridge.Event {
+	if query.Since > 0 {
+		return u.br.GetPostsSince(u.ctx, channelID, query.Since)
+	}
+
+	return u.br.GetPosts(u.ctx, channelID, query.Count)
+}
+
+func (u *User) resolveBareSummarizePostID(target string) (string, []*bridge.Event, bool, error) {
+	resolved, err := u.resolveShortID("", target)
+	if err != nil {
+		return "", nil, true, err
+	}
+
+	if resolved != "" {
+		label, events, threadErr := u.getSummarizeThreadEvents(resolved)
+		return label, events, true, threadErr
+	}
+
+	if u.isBareSummarizePostID(target) {
+		label, events, threadErr := u.getSummarizeThreadEvents(target)
+		return label, events, true, threadErr
+	}
+
+	return "", nil, false, nil
+}
+
 func (u *User) getSummarizeEvents(target string, query summarizeQuery) (string, []*bridge.Event, error) {
 	target = strings.TrimSpace(target)
 
-	// Post / Thread ID (@@<id> or bare post/thread ID)
+	// Post / Thread ID (@@<id>)
 	if postID, isThread := strings.CutPrefix(target, "@@"); isThread {
 		return u.getSummarizeThreadEvents(postID)
-	}
-
-	if !strings.HasPrefix(target, "#") && !strings.HasPrefix(target, "@") {
-		resolved, err := u.resolveShortID("", target)
-		if err != nil {
-			return "", nil, err
-		}
-
-		if resolved != "" {
-			return u.getSummarizeThreadEvents(resolved)
-		}
-
-		if u.isBareSummarizePostID(target) {
-			return u.getSummarizeThreadEvents(target)
-		}
 	}
 
 	// Channel (#...)
@@ -93,34 +105,39 @@ func (u *User) getSummarizeEvents(target string, query summarizeQuery) (string, 
 			return "", nil, fmt.Errorf("channel '#%s' not found", channelName)
 		}
 
-		var events []*bridge.Event
-		if query.Since > 0 {
-			events = u.br.GetPostsSince(u.ctx, brchannel.ID, query.Since)
-		} else {
-			events = u.br.GetPosts(u.ctx, brchannel.ID, query.Count)
+		return "#" + channelName, u.getSummarizeChannelEvents(brchannel.ID, query), nil
+	}
+
+	explicitDM := strings.HasPrefix(target, "@")
+	if !explicitDM {
+		if strings.HasPrefix(target, "$") || strings.HasSuffix(target, "…") {
+			return u.getSummarizeThreadEvents(target)
 		}
 
-		return "#" + channelName, events, nil
+		if exactID := u.lookupExactShortID("", target); exactID != "" {
+			return u.getSummarizeThreadEvents(exactID)
+		}
 	}
 
 	// Direct Message (user or @user)
 	userName := strings.TrimPrefix(target, "@")
 
 	channelID := u.br.GetChannelID(u.ctx, userName, "")
-
-	brchannel, err := u.br.GetChannel(u.ctx, channelID)
-	if err != nil {
-		return "", nil, fmt.Errorf("user '@%s' not found", userName)
+	if channelID != "" {
+		brchannel, err := u.br.GetChannel(u.ctx, channelID)
+		if err == nil {
+			return "@" + userName, u.getSummarizeChannelEvents(brchannel.ID, query), nil
+		}
 	}
 
-	var events []*bridge.Event
-	if query.Since > 0 {
-		events = u.br.GetPostsSince(u.ctx, brchannel.ID, query.Since)
-	} else {
-		events = u.br.GetPosts(u.ctx, brchannel.ID, query.Count)
+	if !explicitDM {
+		label, events, matched, err := u.resolveBareSummarizePostID(target)
+		if matched {
+			return label, events, err
+		}
 	}
 
-	return "@" + userName, events, nil
+	return "", nil, fmt.Errorf("user '@%s' not found", userName)
 }
 
 func parseSummarizeAIProvider(arg string) (string, bool) {
