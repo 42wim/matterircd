@@ -72,23 +72,24 @@ profiling:
 	@rm -f "$(TMP_HEAP_FILE)"
 
 profiling-capture: CAPTURE_DIR := $(or $(MATTERIRCD_PROFILING_DIR),/tmp/matterircd-pprof-$(shell date +%Y%m%d-%H%M%S))
+profiling-capture: PROFILING_URL := $(patsubst %/,%,$(MATTERIRCD_PROFILING_URL))
 profiling-capture:
 	@mkdir -p "$(CAPTURE_DIR)"
 	@if [ -x "$(MATTERIRCD_BIN)" ]; then \
-		"$(MATTERIRCD_BIN)" --version | tee "$(CAPTURE_DIR)/version.txt"; \
+		version_out="$$("$(MATTERIRCD_BIN)" --version)" && printf '%s\n' "$$version_out" | tee "$(CAPTURE_DIR)/version.txt"; \
 	else \
 		echo "warning: $(MATTERIRCD_BIN) not found; skipping version capture" >&2; \
 	fi
-	@echo "Capturing profiles from $(MATTERIRCD_PROFILING_URL) into $(CAPTURE_DIR)..."
-	@curl -fs "$(MATTERIRCD_PROFILING_URL)/heap?gc=1" > "$(CAPTURE_DIR)/heap1.pb.gz"
+	@echo "Capturing profiles from $(PROFILING_URL) into $(CAPTURE_DIR)..."
+	@curl -fs -o "$(CAPTURE_DIR)/heap1.pb.gz" "$(PROFILING_URL)/heap?gc=1"
 	@echo "  - CPU profile ($(MATTERIRCD_PROFILING_CPU_SECONDS)s)..."
-	@curl -fs "$(MATTERIRCD_PROFILING_URL)/profile?seconds=$(MATTERIRCD_PROFILING_CPU_SECONDS)" > "$(CAPTURE_DIR)/cpu.pb.gz"
-	@curl -fs "$(MATTERIRCD_PROFILING_URL)/heap?gc=1" > "$(CAPTURE_DIR)/heap2.pb.gz"
+	@curl -fs -o "$(CAPTURE_DIR)/cpu.pb.gz" "$(PROFILING_URL)/profile?seconds=$(MATTERIRCD_PROFILING_CPU_SECONDS)"
+	@curl -fs -o "$(CAPTURE_DIR)/heap2.pb.gz" "$(PROFILING_URL)/heap?gc=1"
 	@echo "  - Execution trace ($(MATTERIRCD_PROFILING_TRACE_SECONDS)s)..."
-	@curl -fs "$(MATTERIRCD_PROFILING_URL)/trace?seconds=$(MATTERIRCD_PROFILING_TRACE_SECONDS)" > "$(CAPTURE_DIR)/trace.out"
-	@curl -fs "$(MATTERIRCD_PROFILING_URL)/mutex" > "$(CAPTURE_DIR)/mutex.pb.gz"
-	@curl -fs "$(MATTERIRCD_PROFILING_URL)/block" > "$(CAPTURE_DIR)/block.pb.gz"
-	@curl -fs "$(MATTERIRCD_PROFILING_URL)/goroutine?debug=1" > "$(CAPTURE_DIR)/goroutines.txt"
+	@curl -fs -o "$(CAPTURE_DIR)/trace.out" "$(PROFILING_URL)/trace?seconds=$(MATTERIRCD_PROFILING_TRACE_SECONDS)"
+	@curl -fs -o "$(CAPTURE_DIR)/mutex.pb.gz" "$(PROFILING_URL)/mutex"
+	@curl -fs -o "$(CAPTURE_DIR)/block.pb.gz" "$(PROFILING_URL)/block"
+	@curl -fs -o "$(CAPTURE_DIR)/goroutines.txt" "$(PROFILING_URL)/goroutine?debug=1"
 	@echo "Done: $(CAPTURE_DIR)"
 
 release: PARALLELISM := $(shell OMP_THREAD_LIMIT=8 nproc 2>/dev/null || echo 1)
@@ -113,7 +114,7 @@ updatedeps:
 		github.com/matterbridge/whatsappclient@master
 	go mod tidy && go mod vendor
 	# https://github.com/alecthomas/chroma/pull/1344
-	git checkout -q vendor/github.com/alecthomas/chroma/v2/formatters/mirc.go vendor/github.com/alecthomas/chroma/v2/quick/quick.go
+	git checkout -q vendor/github.com/alecthomas/chroma/v2/formatters/mirc.go
 	# github.com/sorcix deprecated, restore our own local changes
 	@rm -f vendor/github.com/sorcix/irc/message.go
 	git checkout -q vendor/github.com/sorcix/irc/message.go
