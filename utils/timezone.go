@@ -110,6 +110,19 @@ func FormatLocalTimeInLocation(loc *time.Location, now time.Time) string {
 // local expiry time when userLoc differs from viewerLoc.
 // Returns "" if baseText is empty or expiresAt is non-zero and not after now.
 func FormatCustomStatus(baseText string, expiresAt time.Time, viewerTZ string, userLoc *time.Location, now time.Time) string {
+	baseText = strings.TrimSpace(baseText)
+	if baseText == "" {
+		return ""
+	}
+
+	if expiresAt.IsZero() {
+		return baseText
+	}
+
+	if !expiresAt.After(now) {
+		return ""
+	}
+
 	return FormatCustomStatusWithLocations(baseText, expiresAt, ResolveViewerLocation(viewerTZ), userLoc, now)
 }
 

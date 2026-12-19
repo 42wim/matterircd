@@ -1087,3 +1087,52 @@ func TestSweepOrphanedGhostUserDoesNotPanic(t *testing.T) {
 
 	assert.False(t, exists)
 }
+
+type cancelOnGetUsersBridge struct {
+	*replayTestBridge
+
+	cancel context.CancelFunc
+}
+
+func (b *cancelOnGetUsersBridge) GetUsers() []*bridge.UserInfo {
+	b.cancel()
+
+	return []*bridge.UserInfo{{Nick: "alice", User: "u-alice", Host: serviceMattermost, Ghost: true}}
+}
+
+func TestJoinUsersChannelStopsOnCanceledCtxAndClearLoginReady(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	br := &cancelOnGetUsersBridge{
+		replayTestBridge: &replayTestBridge{protocol: serviceMattermost},
+		cancel:           cancel,
+	}
+
+	u, _ := newTestUserBridge(t, "", br.replayTestBridge)
+	u.br = br
+
+	u.joinUsersChannel(ctx, br)
+
+	assert.False(t, u.usersLoadDone.Load())
+	assert.False(t, u.Srv.Channel("&users").HasUser(u))
+
+	u.resetLoginReady()
+	u.eventLoopMutex.Lock()
+	ch := u.loginReadyCh
+	u.eventLoopMutex.Unlock()
+	assert.NotNil(t, ch)
+
+	u.clearLoginReady()
+
+	select {
+	case <-ch:
+	default:
+		t.Fatal("expected clearLoginReady to close existing loginReadyCh")
+	}
+
+	u.eventLoopMutex.Lock()
+	assert.Nil(t, u.loginReadyCh)
+	u.eventLoopMutex.Unlock()
+	assert.False(t, u.loginReady.Load())
+}

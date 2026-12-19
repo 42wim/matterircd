@@ -87,6 +87,10 @@ func TestSignalCachedGroupAdminsAndChannelMember(t *testing.T) {
 	assert.True(t, s.IsChannelMember("grp1"))
 	assert.True(t, s.IsChannelMember("grp2"))
 	assert.False(t, s.IsChannelMember("unknown"))
+
+	// Nil msgMetaCache must not panic in resolvePostMeta.
+	_, ok := s.resolvePostMeta("grp1", "bad-id")
+	assert.False(t, ok)
 }
 
 func TestSignalHistoryPruneClearsExpiredPointers(t *testing.T) {

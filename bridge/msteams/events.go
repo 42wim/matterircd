@@ -194,7 +194,7 @@ func (m *MSTeams) handleReaction(msg *msteamsclient.Message, added bool) {
 		m.rememberMessageConv(parentID, r.ConversationID)
 	}
 
-	parentUser, replySuffix := m.buildReactionReplySuffix(encodedMsgID, msg.Post, isOwn, rc)
+	parentUser, replySuffix := m.buildReactionReplySuffix(encodedMsgID, msg.Post, rc)
 
 	evData := &bridge.ReactionAddEvent{
 		Receiver:    m.dmReceiverFor(r.ConversationID, sender),
@@ -218,8 +218,8 @@ func (m *MSTeams) handleReaction(msg *msteamsclient.Message, added bool) {
 	m.sendEvent(&bridge.Event{Type: "reaction_remove", Data: &rem})
 }
 
-func (m *MSTeams) buildReactionReplySuffix(encodedMsgID string, post *msteamsclient.ChatMessage, isOwn bool, rc *config.RuntimeConfig) (*bridge.UserInfo, string) {
-	if rc.MSTeams.HideReactions && (!isOwn || !rc.MSTeams.ShowOwnReactions) {
+func (m *MSTeams) buildReactionReplySuffix(encodedMsgID string, post *msteamsclient.ChatMessage, rc *config.RuntimeConfig) (*bridge.UserInfo, string) {
+	if rc.MSTeams.HideReactions {
 		return nil, ""
 	}
 

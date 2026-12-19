@@ -1119,6 +1119,19 @@ func TestCmdWhoisUserDetailer(t *testing.T) {
 	assert.Contains(t, whoisBob, ":directory: https://dir.example/people/bob")
 	assert.Contains(t, whoisBob, ":position: Engineer")
 	assert.Contains(t, whoisBob, ":photo: https://img.example/bob.png")
+
+	// Missing/failed GetUser skips UserDetails to avoid duplicate retry loops.
+	ghostMissing := u.CreateUsersFromInfo([]*bridge.UserInfo{{Nick: "ghost", User: "U_MISSING", Real: "Ghost"}})
+	u.Srv.BatchAdd(ghostMissing)
+
+	br.details["U_MISSING"] = bridge.UserDetails{Email: "should-not-appear@example.com"}
+
+	err = CmdWhois(u.Srv, u, &irc.Message{Command: irc.WHOIS, Params: []string{"ghost"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	assert.NotContains(t, rc.take(), "should-not-appear@example.com")
 }
 
 type partialUsersTestBridge struct {

@@ -586,3 +586,99 @@ func BenchmarkPruneSeenChannelBucketUnderLimit(b *testing.B) {
 		b.Fatal(err)
 	}
 }
+
+func TestShortIDPruneReturnsDeletedAndInvalidatesBloom(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "bloom_prune.db")
+
+	db, err := bolt.Open(dbPath, 0o600, nil)
+	if err != nil {
+		t.Fatalf("bolt.Open: %v", err)
+	}
+	defer db.Close()
+
+	var (
+		underPruned bool
+		overPruned  bool
+	)
+
+	err = db.Update(func(tx *bolt.Tx) error {
+		bkt, err2 := tx.CreateBucketIfNotExists([]byte("ch1"))
+		if err2 != nil {
+			return err2
+		}
+
+		for i := range 5 {
+			buf := make([]byte, 8)
+			buf[0] = byte(i)
+
+			err2 = bkt.Put([]byte(makeBenchPostID(i)), buf)
+			if err2 != nil {
+				return err2
+			}
+		}
+
+		underPruned = pruneSeenChannelBucket(bkt, 5)
+		overPruned = pruneSeenChannelBucket(bkt, 3)
+
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("db.Update: %v", err)
+	}
+
+	if underPruned {
+		t.Fatal("expected pruneSeenChannelBucket to return false at limit")
+	}
+
+	if !overPruned {
+		t.Fatal("expected pruneSeenChannelBucket to return true when deleting excess keys")
+	}
+
+	ch := &channelShortIDs{
+		dbBloomLoaded: true,
+		dbBloomLen:    4,
+		dbBloom:       new([shortIDBloomWords]uint64),
+	}
+
+	recordFlushedBloomLocked(ch, map[string]int64{"cd123": 1}, true)
+
+	if ch.dbBloomLoaded || ch.dbBloom != nil {
+		t.Fatal("expected pruned flush to invalidate cached Bloom filter")
+	}
+}
+
+func TestShortIDBloomUpwardRebuildNoThrash(t *testing.T) {
+	ch := &channelShortIDs{
+		dbBloomLoaded: true,
+		dbBloomLen:    2,
+		dbBloom:       new([shortIDBloomWords]uint64),
+	}
+	bloomAddString(ch.dbBloom, "ab")
+
+	// Interleaved short lookups reset the upward-rebuild streak (no thrashing).
+	for range shortIDBloomRebuildStreak - 1 {
+		_, needBuild := checkDBBloomLocked(ch, "abcde")
+		if needBuild {
+			t.Fatal("unexpected early upward rebuild")
+		}
+	}
+
+	_, needBuild := checkDBBloomLocked(ch, "ab")
+	if needBuild || ch.dbBloomLongerHits != 0 {
+		t.Fatalf("expected short lookup to reset streak, got needBuild=%v streak=%d", needBuild, ch.dbBloomLongerHits)
+	}
+
+	// Consecutive longer lookups trigger upward rebuild from short dbBloomLen.
+	rebuilt := false
+
+	for range shortIDBloomRebuildStreak {
+		_, needBuild = checkDBBloomLocked(ch, "abcde")
+		if needBuild {
+			rebuilt = true
+		}
+	}
+
+	if !rebuilt {
+		t.Fatal("expected consecutive longer lookups to trigger Bloom rebuild")
+	}
+}

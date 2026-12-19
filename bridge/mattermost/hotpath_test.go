@@ -1099,3 +1099,68 @@ func TestMatterclientWsUserUpdatedClearsStaleProps(t *testing.T) {
 	_, _, hasCS = mc.GetUserRawCustomStatus(testAliceID)
 	assert.False(t, hasCS)
 }
+
+func TestHandleStatusChangeEventIgnoresEmptyStatus(t *testing.T) {
+	m := &Mattermost{
+		eventChan: make(chan *bridge.Event, 4),
+		done:      make(chan struct{}),
+	}
+
+	emptyStatus := model.NewWebSocketEvent(model.WebsocketEventStatusChange, "", "", testAliceID, nil, "")
+	emptyStatus.Add("user_id", testAliceID)
+	emptyStatus.Add("status", "")
+	m.handleStatusChangeEvent(emptyStatus)
+
+	assert.Empty(t, m.eventChan)
+
+	validStatus := model.NewWebSocketEvent(model.WebsocketEventStatusChange, "", "", testAliceID, nil, "")
+	validStatus.Add("user_id", testAliceID)
+	validStatus.Add("status", "away")
+	m.handleStatusChangeEvent(validStatus)
+
+	assert.Len(t, m.eventChan, 1)
+}
+
+func TestHandleWsActionPostTraceLevelConcurrentPropsAccess(t *testing.T) {
+	m, cleanup := newBenchMattermostWithCache(t)
+	defer cleanup()
+
+	l := logrus.New()
+	l.SetOutput(io.Discard)
+	l.SetLevel(logrus.TraceLevel)
+	entry := logrus.NewEntry(l)
+
+	post := &model.Post{
+		Id:        "trace-post-1",
+		ChannelId: "ch-main",
+		UserId:    testAliceID,
+		CreateAt:  1700000000000,
+		Message:   "hello trace",
+		Props:     model.StringInterface{"k": "v"},
+	}
+
+	ev := model.NewWebSocketEvent(model.WebsocketEventPosted, "team-main", "ch-main", "", nil, "")
+	ev.Add("channel_type", "O")
+
+	var wg sync.WaitGroup
+
+	wg.Go(func() {
+		for range 100 {
+			_ = post.GetProps()
+			_ = post.Attachments()
+		}
+	})
+
+	wg.Go(func() {
+		for range 100 {
+			m.handleWsActionPost(context.Background(), ev, post, nil, entry)
+
+			select {
+			case <-m.eventChan:
+			default:
+			}
+		}
+	})
+
+	wg.Wait()
+}

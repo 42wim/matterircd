@@ -2253,6 +2253,10 @@ func (u *User) syncUsersChannel() {
 	}
 
 	users := u.resolveAllUsers(ctx, br)
+	if u.currentBridge() != br || ctx.Err() != nil {
+		return
+	}
+
 	if len(users) > 0 {
 		u.addUsersToChannel(users, "&users", "&users")
 	}
@@ -2289,6 +2293,10 @@ func (u *User) joinUsersChannel(ctx context.Context, br bridge.Bridger) {
 	}
 
 	users := u.resolveAllUsers(ctx, br)
+	if u.currentBridge() != br || ctx.Err() != nil {
+		return
+	}
+
 	if len(users) > 0 {
 		u.addUsersToChannel(users, "&users", "&users")
 	}
@@ -2376,6 +2384,18 @@ func (u *User) resetLoginReady() {
 	}
 
 	u.loginReadyCh = make(chan struct{})
+	u.eventLoopMutex.Unlock()
+}
+
+func (u *User) clearLoginReady() {
+	u.eventLoopMutex.Lock()
+	u.loginReady.Store(false)
+
+	if u.loginReadyCh != nil {
+		close(u.loginReadyCh)
+		u.loginReadyCh = nil
+	}
+
 	u.eventLoopMutex.Unlock()
 }
 
@@ -4419,12 +4439,13 @@ func (u *User) loginTo(protocol string) error {
 	// abandons the new bridge, it will never be used. Same order as logoutFrom: addUsersToChannels
 	// may have started the event loop already, it has to be done before the bridge is dropped.
 	abort := func(err error) error {
-		u.resetLoginReady()
+		u.loginReady.Store(false)
 		u.initialSyncDone.Store(false)
 		u.channelsBackfilled.Store(false)
 		_ = br.Logout(u.ctx)
 
 		u.stopSyncWorkers()
+		u.clearLoginReady()
 		u.stopEventLoop()
 		u.finishOutboundSession()
 		u.flushLastViewedAt()
@@ -4491,7 +4512,7 @@ func (u *User) logoutFrom(protocol string) error {
 	logger.Debug("logging out from", protocol)
 
 	u.away.Store(false)
-	u.resetLoginReady()
+	u.loginReady.Store(false)
 	u.initialSyncDone.Store(false)
 	u.channelsBackfilled.Store(false)
 	u.usersLoadDone.Store(false)
@@ -4523,6 +4544,8 @@ func (u *User) logoutFrom(protocol string) error {
 			defer u.awaySendMu.Unlock()
 		}()
 	}
+
+	u.clearLoginReady()
 
 	u.resetReplayState()
 	u.resetSessionState()

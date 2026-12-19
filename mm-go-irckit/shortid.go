@@ -18,9 +18,14 @@ const (
 	shortIDDBLimit         = 8192
 	shortIDMinPrefix       = 2
 	shortIDMaxAmbigMatches = 5
-	// shortIDBloomWords is 256 * 64 = 16,384 bits (2 KB) per DB-backed channel.
-	shortIDBloomWords = 256
-	shortIDBloomMask  = shortIDBloomWords*64 - 1
+	// shortIDBloomWords is 1024 * 64 = 65,536 bits (8 KB) per DB-backed channel.
+	// With k = 4 probes (Kirsch-Mitzenmacher double hashing), false-positive rate
+	// stays ~2.4% even at the full shortIDDBLimit (8,192 keys).
+	shortIDBloomWords         = 1024
+	shortIDBloomMask          = shortIDBloomWords*64 - 1
+	shortIDBloomHashes        = 4
+	shortIDBloomMinRebuildLen = 4
+	shortIDBloomRebuildStreak = 4
 )
 
 type shortIDEntry struct {
@@ -35,11 +40,12 @@ type channelShortIDs struct {
 	dirty     map[string]int64
 	byPrefix  map[string][]string
 
-	dbGen         uint64
-	dbBloomLoaded bool
-	dbEmpty       bool
-	dbBloomLen    int
-	dbBloom       *[shortIDBloomWords]uint64
+	dbGen             uint64
+	dbBloomLoaded     bool
+	dbEmpty           bool
+	dbBloomLen        int
+	dbBloomLongerHits uint8
+	dbBloom           *[shortIDBloomWords]uint64
 }
 
 func shortIDPrefixKey(s string) string {
@@ -117,7 +123,7 @@ func bloomHashes(s string) (uint64, uint64) {
 	h1 ^= h1 >> 33
 	h2 ^= h2 >> 29
 
-	return h1 & shortIDBloomMask, h2 & shortIDBloomMask
+	return h1, h2 | 1
 }
 
 func bloomHashesBytes(bs []byte) (uint64, uint64) {
@@ -142,25 +148,36 @@ func bloomHashesBytes(bs []byte) (uint64, uint64) {
 	h1 ^= h1 >> 33
 	h2 ^= h2 >> 29
 
-	return h1 & shortIDBloomMask, h2 & shortIDBloomMask
+	return h1, h2 | 1
+}
+
+func bloomAdd(bloom *[shortIDBloomWords]uint64, h1, h2 uint64) {
+	for i := range uint64(shortIDBloomHashes) {
+		bit := (h1 + i*h2) & shortIDBloomMask
+		bloom[bit>>6] |= 1 << (bit & 63)
+	}
 }
 
 func bloomAddString(bloom *[shortIDBloomWords]uint64, s string) {
-	b1, b2 := bloomHashes(s)
-	bloom[b1>>6] |= 1 << (b1 & 63)
-	bloom[b2>>6] |= 1 << (b2 & 63)
+	h1, h2 := bloomHashes(s)
+	bloomAdd(bloom, h1, h2)
 }
 
 func bloomAddBytes(bloom *[shortIDBloomWords]uint64, bs []byte) {
-	b1, b2 := bloomHashesBytes(bs)
-	bloom[b1>>6] |= 1 << (b1 & 63)
-	bloom[b2>>6] |= 1 << (b2 & 63)
+	h1, h2 := bloomHashesBytes(bs)
+	bloomAdd(bloom, h1, h2)
 }
 
 func bloomMayContain(bloom *[shortIDBloomWords]uint64, s string) bool {
-	b1, b2 := bloomHashes(s)
+	h1, h2 := bloomHashes(s)
+	for i := range uint64(shortIDBloomHashes) {
+		bit := (h1 + i*h2) & shortIDBloomMask
+		if bloom[bit>>6]&(1<<(bit&63)) == 0 {
+			return false
+		}
+	}
 
-	return bloom[b1>>6]&(1<<(b1&63)) != 0 && bloom[b2>>6]&(1<<(b2&63)) != 0
+	return true
 }
 
 // AmbiguousPostIDError is returned when a shortened post/thread ID matches
@@ -360,7 +377,22 @@ func checkDBBloomLocked(ch *channelShortIDs, prefix string) (bool, bool) {
 	}
 
 	if ch.dbBloom == nil || len(prefix) < ch.dbBloomLen {
+		ch.dbBloomLongerHits = 0
+
 		return false, true
+	}
+
+	// Avoid permanently latching dbBloomLen down to a very short prefix (e.g. 2-3 chars)
+	// if subsequent lookups consistently use longer prefixes.
+	if len(prefix) > ch.dbBloomLen && ch.dbBloomLen < shortIDBloomMinRebuildLen {
+		ch.dbBloomLongerHits++
+		if ch.dbBloomLongerHits >= shortIDBloomRebuildStreak {
+			ch.dbBloomLongerHits = 0
+
+			return false, true
+		}
+	} else {
+		ch.dbBloomLongerHits = 0
 	}
 
 	return !bloomMayContain(ch.dbBloom, prefix[:ch.dbBloomLen]), false
@@ -481,6 +513,7 @@ func (u *User) loadDBBloomAndCheck(db *bolt.DB, proto, channelID, prefix, exclud
 		ch.dbEmpty = empty
 		ch.dbBloom = bloom
 		ch.dbBloomLen = bloomLen
+		ch.dbBloomLongerHits = 0
 	}
 	u.shortIDMu.Unlock()
 
@@ -806,16 +839,18 @@ func (u *User) takeDirtyShortIDs() map[string]map[string]int64 {
 	return pending
 }
 
-func recordFlushedBloomLocked(ch *channelShortIDs, entries map[string]int64) {
+func recordFlushedBloomLocked(ch *channelShortIDs, entries map[string]int64, pruned bool) {
 	ch.dbGen++
 
 	if !ch.dbBloomLoaded {
 		return
 	}
 
-	if ch.dbEmpty {
+	if ch.dbEmpty || pruned {
 		ch.dbBloomLoaded = false
 		ch.dbEmpty = false
+		ch.dbBloom = nil
+		ch.dbBloomLongerHits = 0
 
 		return
 	}
@@ -847,7 +882,7 @@ func requeuePendingLocked(ch *channelShortIDs, entries map[string]int64) {
 	}
 }
 
-func (u *User) finishShortIDFlush(pending map[string]map[string]int64, requeue bool) {
+func (u *User) finishShortIDFlush(pending map[string]map[string]int64, pruned map[string]struct{}, requeue bool) {
 	u.shortIDMu.Lock()
 	defer u.shortIDMu.Unlock()
 
@@ -862,7 +897,8 @@ func (u *User) finishShortIDFlush(pending map[string]map[string]int64, requeue b
 		if requeue {
 			requeuePendingLocked(ch, entries)
 		} else {
-			recordFlushedBloomLocked(ch, entries)
+			_, wasPruned := pruned[chID]
+			recordFlushedBloomLocked(ch, entries, wasPruned)
 		}
 	}
 }
@@ -894,15 +930,17 @@ func (u *User) flushShortIDs() {
 
 	db := u.getDB()
 	if db == nil {
-		u.finishShortIDFlush(pending, false)
+		u.finishShortIDFlush(pending, nil, false)
 		return
 	}
 
 	proto := u.currentProtocol()
 	if proto == "" {
-		u.finishShortIDFlush(pending, false)
+		u.finishShortIDFlush(pending, nil, false)
 		return
 	}
+
+	var pruned map[string]struct{}
 
 	err := db.Update(func(tx *bolt.Tx) error {
 		userBucket, err2 := tx.CreateBucketIfNotExists(u.dbBucketName())
@@ -926,22 +964,28 @@ func (u *User) flushShortIDs() {
 				return err2
 			}
 
-			pruneSeenChannelBucket(chBucket, shortIDDBLimit)
+			if pruneSeenChannelBucket(chBucket, shortIDDBLimit) {
+				if pruned == nil {
+					pruned = make(map[string]struct{})
+				}
+
+				pruned[chID] = struct{}{}
+			}
 		}
 
 		return nil
 	})
 	if err != nil {
 		logger.Debugf("short IDs flush failed: %v", err)
-		u.finishShortIDFlush(pending, true)
+		u.finishShortIDFlush(pending, nil, true)
 
 		return
 	}
 
-	u.finishShortIDFlush(pending, false)
+	u.finishShortIDFlush(pending, pruned, false)
 }
 
-func pruneSeenChannelBucket(b *bolt.Bucket, limit int) {
+func pruneSeenChannelBucket(b *bolt.Bucket, limit int) bool {
 	count := 0
 
 	c := b.Cursor()
@@ -950,7 +994,7 @@ func pruneSeenChannelBucket(b *bolt.Bucket, limit int) {
 	}
 
 	if count <= limit {
-		return
+		return false
 	}
 
 	type kv struct {
@@ -984,6 +1028,8 @@ func pruneSeenChannelBucket(b *bolt.Bucket, limit int) {
 	for _, item := range all[:len(all)-limit] {
 		_ = b.Delete(item.key)
 	}
+
+	return true
 }
 
 func (u *User) clearChannelShortIDs(channelID string) {

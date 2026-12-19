@@ -3259,8 +3259,10 @@ func (s *Slack) GetReplayEvents(ctx context.Context, channelID string, since int
 // already reports a latest message timestamp <= since, skip conversations.history.
 func (s *Slack) GetSyncReplayEvents(ctx context.Context, channelID string, since int64, reconnect bool) []*bridge.Event {
 	if !reconnect && since > 0 && s.sc != nil {
-		if latestTS, ok := s.sc.GetChannelLatestTS(channelID); ok && slackTSMillis(latestTS) <= since {
-			return []*bridge.Event{}
+		if latestTS, ok := s.sc.GetChannelLatestTS(channelID); ok {
+			if latestMS, valid := slackTSMillisOK(latestTS); valid && latestMS <= since {
+				return []*bridge.Event{}
+			}
 		}
 	}
 

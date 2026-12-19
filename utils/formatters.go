@@ -821,7 +821,7 @@ func trimHighlightedTrailingNewline(buf *bytes.Buffer, formatter string) {
 }
 
 func highlightAndEmitCodeBlock(text string, l chroma.Lexer, hasLexer bool, prefix string, opts ProcessMessageOpts, yield func(string)) {
-	if opts.SyntaxHighlighting == "" || !hasLexer || l == nil || l == lexers.Fallback || l.Config().Name == "plaintext" {
+	if opts.SyntaxHighlighting == "" || !hasLexer || l == nil || l.Config().Name == lexers.Fallback.Config().Name || l.Config().Name == "plaintext" {
 		emitLines(text, prefix, yield)
 
 		return

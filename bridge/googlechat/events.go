@@ -203,7 +203,7 @@ func (g *GoogleChat) handleReaction(msg *googlechatclient.Message, added bool) {
 		g.rememberMessageMeta(r.RootMessageID, r.ConversationID, r.RootMessageID, isDM)
 	}
 
-	parentUser, replySuffix := g.buildReactionReplySuffix(encodedMsgID, msg.Post, isOwn, rc)
+	parentUser, replySuffix := g.buildReactionReplySuffix(encodedMsgID, msg.Post, rc)
 
 	evData := &bridge.ReactionAddEvent{
 		Receiver:    g.dmReceiverFor(r.ConversationID, sender),
@@ -227,8 +227,8 @@ func (g *GoogleChat) handleReaction(msg *googlechatclient.Message, added bool) {
 	g.sendEvent(&bridge.Event{Type: "reaction_remove", Data: &rem})
 }
 
-func (g *GoogleChat) buildReactionReplySuffix(encodedMsgID string, post *googlechatclient.ChatMessage, isOwn bool, rc *config.RuntimeConfig) (*bridge.UserInfo, string) {
-	if rc.GoogleChat.HideReactions && (!isOwn || !rc.GoogleChat.ShowOwnReactions) {
+func (g *GoogleChat) buildReactionReplySuffix(encodedMsgID string, post *googlechatclient.ChatMessage, rc *config.RuntimeConfig) (*bridge.UserInfo, string) {
+	if rc.GoogleChat.HideReactions {
 		return nil, ""
 	}
 

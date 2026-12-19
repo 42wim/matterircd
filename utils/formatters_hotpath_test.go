@@ -6,7 +6,9 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/alecthomas/chroma/v2"
 	"github.com/alecthomas/chroma/v2/formatters"
+	"github.com/alecthomas/chroma/v2/lexers"
 	"github.com/alecthomas/chroma/v2/styles"
 )
 
@@ -248,5 +250,18 @@ func TestFormatFullCodeBlockDisabledHighlightingSkipsChroma(t *testing.T) {
 
 	if len(lines) < 5 || lines[1] != "intro" || lines[len(lines)-1] != "outro" || !strings.Contains(lines[2], "┌") {
 		t.Fatalf("unexpected grid-table output with highlighting disabled: %v", lines)
+	}
+
+	// Coalesced Fallback lexer must emit lines unhighlighted.
+	lines = nil
+
+	highlightAndEmitCodeBlock("plain1\nplain2", chroma.Coalesce(lexers.Fallback), true, "> ", ProcessMessageOpts{
+		SyntaxHighlighting: "terminal256",
+	}, func(line string) {
+		lines = append(lines, line)
+	})
+
+	if !slices.Equal(lines, []string{"> plain1", "> plain2"}) {
+		t.Fatalf("highlightAndEmitCodeBlock(coalesced Fallback) = %v", lines)
 	}
 }
