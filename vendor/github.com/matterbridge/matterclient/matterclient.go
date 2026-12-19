@@ -339,16 +339,20 @@ func New(login string, pass string, team string, server string, mfatoken string)
 
 // Login tries to connect the client with the loging details with which it was initialized.
 //
-//nolint:funlen,gocyclo
+//nolint:funlen,gocyclo,gocognit
 func (m *Client) Login(ctx context.Context) error {
-	m.sessionExpired.Store(false)
-
 	// check if this is a first connect or a reconnection
 	// A retained websocket means a reconnect, even when an in-place redial left WsConnected false.
 	firstConnection := true
 
 	if ws, _ := m.wsSnapshot(); ws != nil {
 		firstConnection = false
+	}
+
+	if firstConnection {
+		m.sessionExpired.Store(false)
+	} else if m.sessionExpired.Load() {
+		return ErrAuthExpired
 	}
 
 	if !firstConnection {
@@ -517,9 +521,13 @@ func (m *Client) Reconnect(ctx context.Context) {
 	m.reconnectLogout(sessionCtx)
 
 	for {
-		// Check if the actual IRC user disconnected
+		// Check if the actual IRC user disconnected or session expired during teardown/backoff.
 		if sessionCtx.Err() != nil {
 			m.logger.Errorf("reconnect aborted: %v", sessionCtx.Err())
+			return
+		}
+
+		if m.sessionExpired.Load() {
 			return
 		}
 
@@ -1077,6 +1085,10 @@ func (m *Client) initUserChannels(ctx context.Context, firstConnection bool) err
 	return nil
 }
 
+func isAuthFailureResponse(resp *model.Response) bool {
+	return resp != nil && (resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden)
+}
+
 //nolint:funlen
 func (m *Client) doLogin(ctx context.Context, firstConnection bool, b *backoff.Backoff) error {
 	// b is kept for signature compatibility.
@@ -1127,13 +1139,18 @@ func (m *Client) doLogin(ctx context.Context, firstConnection bool, b *backoff.B
 			m.logger.Debug(err)
 		}
 
+		// Construct an error if user is somehow nil but the HTTP request didn't fail
+		if err == nil {
+			err = errors.New("login succeeded but returned a nil user")
+		}
+
 		if firstConnection {
 			return err
 		}
 
-		// Construct an error if user is somehow nil but the HTTP request didn't fail
-		if err == nil && user == nil {
-			err = errors.New("login succeeded but returned a nil user")
+		// Don't retry invalid credentials or forbidden accounts on reconnect.
+		if isAuthFailureResponse(resp) {
+			return fmt.Errorf("%w: %w", ErrAuthExpired, err)
 		}
 
 		// Let HandleRetry dictate if we should loop.
@@ -1958,8 +1975,11 @@ func drainChannel[T any](ch <-chan T) {
 func (m *Client) reconnectLogout(ctx context.Context) {
 	err := m.Logout(ctx)
 
-	// Always reset WsQuit so the subsequent Login() doesn't instantly abort
-	m.setWsQuit(false)
+	// Always reset WsQuit so the subsequent Login() doesn't instantly abort,
+	// unless the session expired concurrently during teardown.
+	if !m.sessionExpired.Load() {
+		m.setWsQuit(false)
+	}
 
 	if err != nil {
 		m.logger.Debugf("reconnectLogout encountered error during teardown: %v", err)
@@ -2115,7 +2135,7 @@ func (m *Client) reauthSession(ctx context.Context) error {
 		lastErr = err
 
 		// Don't retry invalid credentials or forbidden accounts.
-		if resp != nil && (resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden) {
+		if isAuthFailureResponse(resp) {
 			return fmt.Errorf("%w: %w", ErrAuthExpired, lastErr)
 		}
 

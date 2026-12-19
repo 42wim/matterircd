@@ -3,6 +3,7 @@ package mattermost
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -1163,4 +1164,109 @@ func TestHandleWsActionPostTraceLevelConcurrentPropsAccess(t *testing.T) {
 	})
 
 	wg.Wait()
+}
+
+func newTestAuthFailureServer(t *testing.T, statusCode int, loginHits *atomic.Int32) *httptest.Server {
+	t.Helper()
+
+	upgrader := websocket.Upgrader{}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v4/websocket" {
+			conn, upErr := upgrader.Upgrade(w, r, nil)
+			if upErr != nil {
+				return
+			}
+			defer conn.Close()
+
+			for {
+				_, _, readErr := conn.ReadMessage()
+				if readErr != nil {
+					return
+				}
+			}
+		}
+
+		if r.URL.Path == "/api/v4/users/me" {
+			loginHits.Add(1)
+			w.WriteHeader(statusCode)
+			_, _ = w.Write([]byte(`{"id":"api.context.session_expired.app_error","message":"Invalid or expired session","status_code":401}`))
+
+			return
+		}
+
+		w.Header().Set("X-Version-Id", "9.0.0.0")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"status":"OK"}`))
+	}))
+	t.Cleanup(srv.Close)
+
+	return srv
+}
+
+func TestMatterclientReconnectAuthFailureWrapsErrAuthExpired(t *testing.T) {
+	for _, statusCode := range []int{http.StatusUnauthorized, http.StatusForbidden} {
+		t.Run(http.StatusText(statusCode), func(t *testing.T) {
+			var loginHits atomic.Int32
+
+			srv := newTestAuthFailureServer(t, statusCode, &loginHits)
+
+			wsClient, err := model.NewWebSocketClient4("ws"+strings.TrimPrefix(srv.URL, "http"), "test-token")
+			if err != nil {
+				t.Fatalf("NewWebSocketClient4 failed: %v", err)
+			}
+
+			wsClient.Listen()
+
+			mc := matterclient.New("me", "token=revoked-pat", "mainteam", strings.TrimPrefix(srv.URL, "http://"), "")
+			mc.NoTLS = true
+			mc.Ctx = t.Context()
+			mc.Client = model.NewAPIv4Client(srv.URL)
+			// Non-nil WsClient signals a reconnect (!firstConnection).
+			mc.WsClient = wsClient
+
+			authExpiredCh := make(chan error, 1)
+			mc.OnWsDisconnect = func(err error) {
+				if errors.Is(err, matterclient.ErrAuthExpired) {
+					select {
+					case authExpiredCh <- err:
+					default:
+					}
+				}
+			}
+
+			done := make(chan struct{})
+
+			go func() {
+				defer close(done)
+
+				mc.Reconnect(t.Context())
+			}()
+
+			select {
+			case <-done:
+			case <-time.After(3 * time.Second):
+				t.Fatal("Reconnect did not stop on auth failure")
+			}
+
+			select {
+			case err = <-authExpiredCh:
+				if !errors.Is(err, matterclient.ErrAuthExpired) {
+					t.Fatalf("expected ErrAuthExpired from OnWsDisconnect, got %v", err)
+				}
+			case <-time.After(time.Second):
+				t.Fatal("expected OnWsDisconnect to receive ErrAuthExpired")
+			}
+
+			assert.Equal(t, int32(1), loginHits.Load())
+
+			// Subsequent reconnect Login on the expired client must stay failed without hitting the server.
+			err = mc.Login(t.Context())
+			if !errors.Is(err, matterclient.ErrAuthExpired) {
+				t.Fatalf("expected ErrAuthExpired from subsequent reconnect Login, got %v", err)
+			}
+
+			assert.Equal(t, int32(1), loginHits.Load())
+		})
+	}
 }
