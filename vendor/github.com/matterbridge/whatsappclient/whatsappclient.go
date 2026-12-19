@@ -71,9 +71,10 @@ type Client struct {
 	connectReady chan error
 	teardownDone chan struct{}
 
-	connected       atomic.Bool
-	enablePresence  atomic.Bool
-	presencePending atomic.Bool
+	connected        atomic.Bool
+	initialConnected atomic.Bool
+	enablePresence   atomic.Bool
+	presencePending  atomic.Bool
 
 	wa        *whatsmeow.Client
 	handlerID uint32
@@ -205,6 +206,7 @@ func (c *Client) Login(ctx context.Context) error {
 		return context.Canceled
 	}
 
+	c.initialConnected.Store(false)
 	c.Ctx = loginCtx
 	c.loginCancel = cancel
 	c.lock = lock
@@ -364,6 +366,7 @@ func (c *Client) takeSessionResourcesLocked() sessionResources {
 	}
 
 	c.connected.Store(false)
+	c.initialConnected.Store(false)
 	c.loginCancel = nil
 	c.stopCleanup = nil
 	c.Ctx = nil
@@ -420,7 +423,12 @@ func (c *Client) releaseSessionResources(res sessionResources) {
 func (c *Client) teardownSession(expectedWA *whatsmeow.Client, expectedHandlerID uint32) {
 	c.Lock()
 	if c.wa != expectedWA {
+		inFlight := c.teardownDone
 		c.Unlock()
+
+		if inFlight != nil {
+			<-inFlight
+		}
 
 		return
 	}
@@ -445,6 +453,17 @@ func (c *Client) teardownSession(expectedWA *whatsmeow.Client, expectedHandlerID
 
 	res.readyCh = nil
 	c.releaseSessionResources(res)
+}
+
+func (c *Client) teardownCurrentSessionAsync() {
+	c.RLock()
+	wa := c.wa
+	handlerID := c.handlerID
+	c.RUnlock()
+
+	if wa != nil {
+		go c.teardownSession(wa, handlerID)
+	}
 }
 
 // Logout disconnects whatsmeow, closes the SQLite store, and releases the session lock.
@@ -535,12 +554,12 @@ func restrictStateFilePerms(statePath string) error {
 		}
 	}
 
-	f, err := os.OpenFile(statePath, os.O_CREATE|os.O_RDWR, 0o600)
-	if err != nil {
+	f, err := os.OpenFile(statePath, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o600)
+	if err == nil {
+		_ = f.Close()
+	} else if !errors.Is(err, os.ErrExist) {
 		return fmt.Errorf("whatsappclient: create state file: %w", err)
 	}
-
-	_ = f.Close()
 
 	err = restrictFilePerms(statePath)
 	if err != nil {
@@ -554,12 +573,14 @@ func restrictSQLiteSidecarPerms(statePath string) error {
 	for _, suffix := range []string{"-wal", "-shm"} {
 		sidecar := statePath + suffix
 
-		f, err := os.OpenFile(sidecar, os.O_CREATE|os.O_RDWR, 0o600)
-		if err != nil {
-			return fmt.Errorf("whatsappclient: open sqlite sidecar %s: %w", suffix, err)
+		_, err := os.Stat(sidecar)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
 		}
 
-		_ = f.Close()
+		if err != nil {
+			return fmt.Errorf("whatsappclient: stat sqlite sidecar %s: %w", suffix, err)
+		}
 
 		err = restrictFilePerms(sidecar)
 		if err != nil {

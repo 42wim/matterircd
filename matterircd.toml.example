@@ -897,8 +897,6 @@ gops = false
 
 # Bridge behavior (PartFake = true is recommended so /part closes channels locally without leaving WhatsApp groups)
 #PartFake = true
-# Enable bidirectional typing indicators (also controls WhatsApp online presence announcement; default false)
-#EnableTyping = false
 #JoinDM = false
 #JoinOnly = []
 #JoinExclude = []

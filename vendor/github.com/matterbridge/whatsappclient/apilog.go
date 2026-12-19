@@ -58,18 +58,40 @@ func (w *waLogrusAdapter) format(msg string, args ...any) string {
 }
 
 func (w *waLogrusAdapter) Errorf(msg string, args ...any) {
+	if !w.entry.Logger.IsLevelEnabled(logrus.ErrorLevel) {
+		return
+	}
+
 	w.entry.Error(w.format(msg, args...))
 }
 
 func (w *waLogrusAdapter) Warnf(msg string, args ...any) {
+	if !w.entry.Logger.IsLevelEnabled(logrus.WarnLevel) {
+		return
+	}
+
 	w.entry.Warn(w.format(msg, args...))
 }
 
 func (w *waLogrusAdapter) Infof(msg string, args ...any) {
+	if !w.entry.Logger.IsLevelEnabled(logrus.InfoLevel) {
+		return
+	}
+
 	w.entry.Info(w.format(msg, args...))
 }
 
 func (w *waLogrusAdapter) Debugf(msg string, args ...any) {
+	if !w.entry.Logger.IsLevelEnabled(logrus.DebugLevel) {
+		return
+	}
+
+	if strings.HasSuffix(w.module, "/QRChannel") && strings.HasPrefix(msg, "Emitting QR code") {
+		w.entry.Debug(w.format("Emitting QR code [redacted]"))
+
+		return
+	}
+
 	w.entry.Debug(w.format(msg, args...))
 }
 

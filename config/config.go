@@ -1074,6 +1074,7 @@ func (c *Config) applyIncludeConfigs() error {
 		sectionGoogleChat,
 		sectionRocketChat,
 		sectionSignal,
+		sectionWhatsApp,
 		sectionMastodon,
 	}
 

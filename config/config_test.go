@@ -28,6 +28,9 @@ func TestIncludeConfigSectionsAndReload(t *testing.T) {
 	mxInc := filepath.Join(dir, "matrix-e2ee.toml")
 	writeTestFile(t, mxInc, "EncryptionDir = \"/var/lib/matterircd/matrix\"\nEncryptionPickleKey = \"super-secret-key\"\n")
 
+	waInc := filepath.Join(dir, "whatsapp-local.toml")
+	writeTestFile(t, waInc, "DefaultAccount = \"+15551234567\"\nDeviceName = \"custom-ircd\"\n")
+
 	mainCfg := filepath.Join(dir, "matterircd.toml")
 	mainContent := `[ai]
 enabled = true
@@ -37,6 +40,9 @@ include_config = ` + strconv.Quote(aiInc) + `
 [matrix]
 DefaultProvider = "ubuntu.com"
 IncludeConfig = "matrix-e2ee.toml"
+
+[whatsapp]
+IncludeConfig = "whatsapp-local.toml"
 `
 	writeTestFile(t, mainCfg, mainContent)
 
@@ -55,6 +61,9 @@ IncludeConfig = "matrix-e2ee.toml"
 	assert.Equal(t, "ubuntu.com", rc.Matrix.DefaultProvider)
 	assert.Equal(t, "/var/lib/matterircd/matrix", rc.Matrix.EncryptionDir)
 	assert.Equal(t, "super-secret-key", rc.Matrix.EncryptionPickleKey)
+
+	assert.Equal(t, "+15551234567", rc.WhatsApp.DefaultAccount)
+	assert.Equal(t, "custom-ircd", rc.WhatsApp.DeviceName)
 
 	// Update included file and verify Reload picks up the change.
 	writeTestFile(t, aiInc, "token = \"ghu_rotated\"\n")
