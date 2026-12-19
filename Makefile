@@ -113,7 +113,7 @@ updatedeps:
 		github.com/matterbridge/whatsappclient@master
 	go mod tidy && go mod vendor
 	# https://github.com/alecthomas/chroma/pull/1344
-	git checkout -q vendor/github.com/alecthomas/chroma/v2/formatters/mirc.go
+	git checkout -q vendor/github.com/alecthomas/chroma/v2/formatters/mirc.go vendor/github.com/alecthomas/chroma/v2/quick/quick.go
 	# github.com/sorcix deprecated, restore our own local changes
 	@rm -f vendor/github.com/sorcix/irc/message.go
 	git checkout -q vendor/github.com/sorcix/irc/message.go
