@@ -724,18 +724,158 @@ func (u *User) scanShortIDsDB(channelID, prefix string, addMatch func(string) bo
 	})
 }
 
+func channelHasExactID(ch *channelShortIDs, id string) bool {
+	if ch == nil {
+		return false
+	}
+
+	if _, ok := ch.entries[id]; ok {
+		return true
+	}
+
+	_, ok := ch.dirty[id]
+
+	return ok
+}
+
+func (u *User) hasExactShortIDMemoryLocked(channelID, id string) bool {
+	if channelID != "" {
+		if channelHasExactID(u.shortIDs[channelID], id) {
+			return true
+		}
+
+		_, ok := u.shortIDInFlight[channelID][id]
+
+		return ok
+	}
+
+	for _, ch := range u.shortIDs {
+		if channelHasExactID(ch, id) {
+			return true
+		}
+	}
+
+	for _, inFlight := range u.shortIDInFlight {
+		if _, ok := inFlight[id]; ok {
+			return true
+		}
+	}
+
+	return false
+}
+
+func (u *User) hasExactShortIDDB(channelID, id string) bool {
+	db := u.getDB()
+	if db == nil {
+		return false
+	}
+
+	proto := u.currentProtocol()
+	if proto == "" {
+		return false
+	}
+
+	key := []byte(id)
+	found := false
+
+	_ = db.View(func(tx *bolt.Tx) error {
+		userBucket := tx.Bucket(u.dbBucketName())
+		if userBucket == nil {
+			return nil
+		}
+
+		root := userBucket.Bucket(seenIDsBucketName(proto))
+		if root == nil {
+			return nil
+		}
+
+		if channelID != "" {
+			if chBucket := root.Bucket([]byte(channelID)); chBucket != nil && chBucket.Get(key) != nil {
+				found = true
+			}
+
+			return nil
+		}
+
+		c := root.Cursor()
+		for k, v := c.First(); k != nil; k, v = c.Next() {
+			if v != nil {
+				continue
+			}
+
+			if chBucket := root.Bucket(k); chBucket != nil && chBucket.Get(key) != nil {
+				found = true
+				return nil
+			}
+		}
+
+		return nil
+	})
+
+	return found
+}
+
+func (u *User) hasExactShortID(channelID, id string) bool {
+	u.shortIDMu.Lock()
+	found := u.hasExactShortIDMemoryLocked(channelID, id)
+	u.shortIDMu.Unlock()
+
+	if found {
+		return true
+	}
+
+	return u.hasExactShortIDDB(channelID, id)
+}
+
+func (u *User) lookupExactShortID(channelID, clean string) string {
+	if u == nil || clean == "" {
+		return ""
+	}
+
+	if u.hasExactShortID(channelID, clean) {
+		return clean
+	}
+
+	if !strings.HasPrefix(clean, "$") && u.currentProtocol() == serviceMatrix && u.hasExactShortID(channelID, "$"+clean) {
+		return "$" + clean
+	}
+
+	return ""
+}
+
+func (u *User) shortIDResolveMinPrefix(hasEllipsis bool) int {
+	if hasEllipsis {
+		return shortIDMinPrefix
+	}
+
+	br := u.currentBridge()
+	if br == nil {
+		return 0
+	}
+
+	brCfg := br.BridgeConfig()
+	if brCfg == nil || brCfg.ShortenThreadID <= 0 {
+		return 0
+	}
+
+	return max(brCfg.ShortenThreadID, shortIDMinPrefix)
+}
+
 func (u *User) resolveShortID(channelID, raw string) (string, error) {
 	if u == nil {
 		return "", nil
 	}
 
-	clean := strings.TrimSuffix(strings.TrimSpace(raw), "…")
+	trimmed := strings.TrimSpace(raw)
+	clean, hasEllipsis := strings.CutSuffix(trimmed, "…")
+
 	if clean == "" || clean == "!!" || clean == "!$" {
 		return "", nil
 	}
 
-	if len(clean) < shortIDPrefixOffset(clean)+shortIDMinPrefix {
-		return "", nil
+	minPrefix := u.shortIDResolveMinPrefix(hasEllipsis)
+	if minPrefix == 0 || len(clean) < shortIDPrefixOffset(clean)+minPrefix {
+		return u.lookupExactShortID(channelID, clean), nil
 	}
 
 	matches, exact := u.collectShortIDMatches(channelID, clean)

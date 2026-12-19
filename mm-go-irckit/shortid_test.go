@@ -45,7 +45,7 @@ func TestShortenThreadIDAndAutoExtend(t *testing.T) {
 
 	// Matrix leading '$' is stripped on display and re-added transparently on input.
 	mxBr := &replayTestBridge{protocol: serviceMatrix}
-	mxUser, _ := newTestUserBridge(t, "", mxBr)
+	mxUser, _ := newTestUserBridge(t, "ShortenThreadID = 3\n", mxBr)
 
 	mxUser.recordSeenID("ch1", mx1, true)
 
@@ -85,7 +85,7 @@ func TestShortenThreadIDAndAutoExtend(t *testing.T) {
 
 func TestShortIDEvictedDirtyStillSearchableAndRepliedClearAmbiguous(t *testing.T) {
 	br := &replayTestBridge{protocol: serviceMattermost}
-	u, _ := newTestUserBridge(t, "", br)
+	u, _ := newTestUserBridge(t, "ShortenThreadID = 3\n", br)
 
 	oldID := "abc11111111111111111111111"
 	newID := "abc22222222222222222222222"
@@ -132,7 +132,7 @@ func TestShortIDEvictedDirtyStillSearchableAndRepliedClearAmbiguous(t *testing.T
 
 func TestResolveShortIDUniqueAndAmbiguous(t *testing.T) {
 	br := &replayTestBridge{protocol: serviceMattermost}
-	u, _ := newTestUserBridge(t, "", br)
+	u, _ := newTestUserBridge(t, "ShortenThreadID = 3\n", br)
 
 	id1 := "6d4ml89abc1234567890abcdef"
 	id2 := "6d4mx99def1234567890abcdef"
@@ -192,7 +192,7 @@ func TestShortIDDeliveredTrackingAndBoltDBPersistence(t *testing.T) {
 	defer db.Close()
 
 	br := &replayTestBridge{protocol: serviceMattermost}
-	u, _ := newTestUserBridge(t, "", br)
+	u, _ := newTestUserBridge(t, "ShortenThreadID = 5\n", br)
 	u.lastViewedDBs = map[string]*bolt.DB{serviceMattermost: db}
 
 	parentID := "parent1234567890abcdefghij"
@@ -417,7 +417,7 @@ func TestShortIDRingEvictionAndDBBloomCollision(t *testing.T) {
 	defer db.Close()
 
 	br := &replayTestBridge{protocol: serviceMattermost}
-	u, _ := newTestUserBridge(t, "", br)
+	u, _ := newTestUserBridge(t, "ShortenThreadID = 5\n", br)
 	u.lastViewedDBs = map[string]*bolt.DB{serviceMattermost: db}
 
 	// Insert beyond shortIDMemLimit to exercise ring-buffer wraparound eviction.
@@ -680,5 +680,160 @@ func TestShortIDBloomUpwardRebuildNoThrash(t *testing.T) {
 
 	if !rebuilt {
 		t.Fatal("expected consecutive longer lookups to trigger Bloom rebuild")
+	}
+}
+
+func TestResolveShortIDDisabledExactAndEllipsis(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "shortid_gate.db")
+
+	db, err := bolt.Open(dbPath, 0o600, nil)
+	if err != nil {
+		t.Fatalf("bolt.Open: %v", err)
+	}
+	defer db.Close()
+
+	itID1 := "it111111111111111111111111"
+	itID2 := "it222222222222222222222222"
+	fooID := "foo11111111111111111111111"
+	testID := "test1111111111111111111111"
+
+	// Default ShortenThreadID = 0: sed-style s/old/new/ never prefix-matches or errors,
+	// while exact IDs (in memory or BoltDB) and explicit '…' short IDs still resolve.
+	brDisabled := &replayTestBridge{protocol: serviceMattermost}
+	uDisabled, _ := newTestUserBridge(t, "", brDisabled)
+	uDisabled.lastViewedDBs = map[string]*bolt.DB{serviceMattermost: db}
+
+	uDisabled.recordSeenID("ch1", itID1, true)
+	uDisabled.recordSeenID("ch1", itID2, true)
+	uDisabled.recordSeenID("ch1", fooID, true)
+	uDisabled.recordSeenID("ch1", testID, true)
+
+	for _, msg := range []string{"s/it/is/", "s/foo/bar/", "s/foo/", "s/test/best/"} {
+		got, resolveErr := uDisabled.resolvePostIDRefs(nil, "ch1", msg)
+		if resolveErr != nil {
+			t.Fatalf("ShortenThreadID=0: resolvePostIDRefs(%q) unexpected error: %v", msg, resolveErr)
+		}
+
+		if got != msg {
+			t.Fatalf("ShortenThreadID=0: resolvePostIDRefs(%q) = %q, want unchanged", msg, got)
+		}
+	}
+
+	got, err := uDisabled.resolveShortID("ch1", fooID)
+	if err != nil || got != fooID {
+		t.Fatalf("ShortenThreadID=0: exact ID in memory = (%q, %v), want (%q, nil)", got, err, fooID)
+	}
+
+	uDisabled.flushShortIDs()
+	uDisabled.clearAllShortIDs()
+
+	got, err = uDisabled.resolveShortID("ch1", fooID)
+	if err != nil || got != fooID {
+		t.Fatalf("ShortenThreadID=0: exact ID in BoltDB = (%q, %v), want (%q, nil)", got, err, fooID)
+	}
+
+	got, err = uDisabled.resolveShortID("ch1", "foo…")
+	if err != nil || got != fooID {
+		t.Fatalf("ShortenThreadID=0: explicit ellipsis short ID = (%q, %v), want (%q, nil)", got, err, fooID)
+	}
+
+	_, err = uDisabled.resolveShortID("ch1", "it…")
+	if !isAmbiguousPostIDErr(err) {
+		t.Fatalf("ShortenThreadID=0: expected AmbiguousPostIDError for explicit 'it…', got %v", err)
+	}
+}
+
+func TestResolveShortIDDisabledMatrixExact(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "shortid_gate_matrix.db")
+
+	db, err := bolt.Open(dbPath, 0o600, nil)
+	if err != nil {
+		t.Fatalf("bolt.Open: %v", err)
+	}
+	defer db.Close()
+
+	// Matrix with ShortenThreadID = 0 restores '$' for exact full IDs (memory and BoltDB)
+	// without matching short prefixes.
+	mxBody := "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789abcdef0"
+	mxID := "$" + mxBody
+
+	mxBr := &replayTestBridge{protocol: serviceMatrix}
+	mxUser, _ := newTestUserBridge(t, "", mxBr)
+	mxUser.lastViewedDBs = map[string]*bolt.DB{serviceMatrix: db}
+	mxUser.recordSeenID("ch1", mxID, true)
+
+	got, err := mxUser.resolveShortID("ch1", "AbCd")
+	if err != nil || got != "" {
+		t.Fatalf("Matrix ShortenThreadID=0: short prefix = (%q, %v), want (\"\", nil)", got, err)
+	}
+
+	mxUser.flushShortIDs()
+	mxUser.clearAllShortIDs()
+
+	got, err = mxUser.resolveShortID("ch1", mxBody)
+	if err != nil || got != mxID {
+		t.Fatalf("Matrix ShortenThreadID=0: exact '$'-less ID from BoltDB = (%q, %v), want (%q, nil)", got, err, mxID)
+	}
+}
+
+func TestResolveShortIDRespectsMinPrefix(t *testing.T) {
+	// ShortenThreadID = 5: tokens shorter than 5 chars never prefix-match or error,
+	// while 5+ char prefixes resolve and report ambiguity as expected.
+	brFive := &replayTestBridge{protocol: serviceMattermost}
+	uFive, _ := newTestUserBridge(t, "ShortenThreadID = 5\n", brFive)
+
+	id1 := "6d4ml89abc1234567890abcdef"
+	id2 := "6d4mx99def1234567890abcdef"
+	id3 := "6d4m189abc1234567890abcdef"
+	id4 := "6d4m199def1234567890abcdef"
+
+	uFive.recordSeenID("ch1", "it111111111111111111111111", true)
+	uFive.recordSeenID("ch1", "it222222222222222222222222", true)
+	uFive.recordSeenID("ch1", "foo11111111111111111111111", true)
+	uFive.recordSeenID("ch1", "test1111111111111111111111", true)
+	uFive.recordSeenID("ch1", id1, true)
+	uFive.recordSeenID("ch1", id2, true)
+	uFive.recordSeenID("ch1", id3, true)
+	uFive.recordSeenID("ch1", id4, true)
+
+	for _, msg := range []string{"s/it/is/", "s/foo/bar/", "s/test/best/"} {
+		got, resolveErr := uFive.resolvePostIDRefs(nil, "ch1", msg)
+		if resolveErr != nil {
+			t.Fatalf("ShortenThreadID=5: resolvePostIDRefs(%q) unexpected error: %v", msg, resolveErr)
+		}
+
+		if got != msg {
+			t.Fatalf("ShortenThreadID=5: resolvePostIDRefs(%q) = %q, want unchanged", msg, got)
+		}
+	}
+
+	got, err := uFive.resolvePostIDRefs(nil, "ch1", "@@6d4ml hello")
+	if err != nil || got != "@@"+id1+" hello" {
+		t.Fatalf("ShortenThreadID=5: 5-char reply = (%q, %v), want %q", got, err, "@@"+id1+" hello")
+	}
+
+	got, err = uFive.resolvePostIDRefs(nil, "ch1", "s/6d4mx/fixed")
+	if err != nil || got != "s/"+id2+"/fixed" {
+		t.Fatalf("ShortenThreadID=5: 5-char modify = (%q, %v), want %q", got, err, "s/"+id2+"/fixed")
+	}
+
+	_, err = uFive.resolveShortID("ch1", "6d4m1")
+	if !isAmbiguousPostIDErr(err) {
+		t.Fatalf("ShortenThreadID=5: expected AmbiguousPostIDError for 5-char collision, got %v", err)
+	}
+
+	// ShortenThreadID = 1 clamps minimum prefix to shortIDMinPrefix (2), matching shortenThreadID.
+	brOne := &replayTestBridge{protocol: serviceMattermost}
+	uOne, _ := newTestUserBridge(t, "ShortenThreadID = 1\n", brOne)
+	uOne.recordSeenID("ch1", "xyz9876543210abcdefghijklm", true)
+
+	got, err = uOne.resolveShortID("ch1", "x")
+	if err != nil || got != "" {
+		t.Fatalf("ShortenThreadID=1: 1-char prefix = (%q, %v), want (\"\", nil)", got, err)
+	}
+
+	got, err = uOne.resolveShortID("ch1", "xy")
+	if err != nil || got != "xyz9876543210abcdefghijklm" {
+		t.Fatalf("ShortenThreadID=1: 2-char prefix = (%q, %v), want full ID", got, err)
 	}
 }

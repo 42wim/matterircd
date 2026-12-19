@@ -14,6 +14,8 @@ import (
 type summarizeTestBridge struct {
 	*replayTestBridge
 
+	dmChannels   map[string]*bridge.ChannelInfo
+	channelPosts map[string][]*bridge.Event
 	lastThreadID string
 }
 
@@ -22,12 +24,30 @@ func (b *summarizeTestBridge) GetPostThread(_ context.Context, postID string) []
 	return nil
 }
 
-func (b *summarizeTestBridge) GetChannelID(_ context.Context, _, _ string) string {
+func (b *summarizeTestBridge) GetChannelID(_ context.Context, name, _ string) string {
+	if ch, ok := b.dmChannels[name]; ok {
+		return ch.ID
+	}
+
 	return ""
 }
 
-func (b *summarizeTestBridge) GetChannel(_ context.Context, _ string) (*bridge.ChannelInfo, error) {
+func (b *summarizeTestBridge) GetChannel(_ context.Context, channelID string) (*bridge.ChannelInfo, error) {
+	for _, ch := range b.dmChannels {
+		if ch.ID == channelID {
+			return ch, nil
+		}
+	}
+
 	return nil, errors.New("not found")
+}
+
+func (b *summarizeTestBridge) GetPosts(_ context.Context, channelID string, _ int) []*bridge.Event {
+	return b.channelPosts[channelID]
+}
+
+func (b *summarizeTestBridge) GetPostsSince(_ context.Context, channelID string, _ int64) []*bridge.Event {
+	return b.channelPosts[channelID]
 }
 
 func TestMatrixSummarizeBareShortID(t *testing.T) {
@@ -35,11 +55,12 @@ func TestMatrixSummarizeBareShortID(t *testing.T) {
 	parentID := "$" + parentBody
 
 	mxBr := &summarizeTestBridge{replayTestBridge: &replayTestBridge{protocol: serviceMatrix}}
-	u, _ := newTestUserBridge(t, "", mxBr.replayTestBridge)
+	u, _ := newTestUserBridge(t, "ShortenThreadID = 2\n", mxBr.replayTestBridge)
 	u.br = mxBr
 	u.recordSeenID("ch1", parentID, true)
 
-	// SUMMARIZE resolves bare 2-char shortened IDs and reports ambiguity instead of falling through to DM lookup.
+	// SUMMARIZE resolves bare 2-char shortened IDs when ShortenThreadID is enabled
+	// and reports ambiguity instead of falling through to DM lookup.
 	_, _, err := u.getSummarizeEvents("Ab", summarizeQuery{})
 	if err == nil || !strings.Contains(err.Error(), "thread '@@"+parentBody+"' not found") || mxBr.lastThreadID != parentID {
 		t.Fatalf("expected bare short ID 'Ab' to resolve to %q, got threadID=%q err=%v", parentID, mxBr.lastThreadID, err)
@@ -55,5 +76,74 @@ func TestMatrixSummarizeBareShortID(t *testing.T) {
 	_, _, err = u.getSummarizeEvents("@Ab", summarizeQuery{})
 	if err == nil || !strings.Contains(err.Error(), "user '@Ab' not found") {
 		t.Fatalf("expected explicit '@Ab' to stay a DM lookup, got %v", err)
+	}
+
+	// With ShortenThreadID = 0, bare short prefixes do not resolve as post IDs,
+	// while full '$'-less Matrix IDs and explicit '…' short IDs still do.
+	mxBrDisabled := &summarizeTestBridge{replayTestBridge: &replayTestBridge{protocol: serviceMatrix}}
+	uDisabled, _ := newTestUserBridge(t, "", mxBrDisabled.replayTestBridge)
+	uDisabled.br = mxBrDisabled
+	uDisabled.recordSeenID("ch1", parentID, true)
+
+	_, _, err = uDisabled.getSummarizeEvents("Ab", summarizeQuery{})
+	if err == nil || !strings.Contains(err.Error(), "user '@Ab' not found") {
+		t.Fatalf("ShortenThreadID=0: expected bare 'Ab' not to match short ID, got %v", err)
+	}
+
+	_, _, err = uDisabled.getSummarizeEvents(parentBody, summarizeQuery{})
+	if err == nil || !strings.Contains(err.Error(), "thread '@@"+parentBody+"' not found") || mxBrDisabled.lastThreadID != parentID {
+		t.Fatalf("ShortenThreadID=0: expected full '$'-less ID to resolve to %q, got threadID=%q err=%v", parentID, mxBrDisabled.lastThreadID, err)
+	}
+
+	mxBrDisabled.lastThreadID = ""
+
+	_, _, err = uDisabled.getSummarizeEvents("Ab…", summarizeQuery{})
+	if err == nil || !strings.Contains(err.Error(), "thread '@@"+parentBody+"' not found") || mxBrDisabled.lastThreadID != parentID {
+		t.Fatalf("ShortenThreadID=0: expected explicit 'Ab…' to resolve to %q, got threadID=%q err=%v", parentID, mxBrDisabled.lastThreadID, err)
+	}
+}
+
+func TestSummarizePrefersDMOverShortID(t *testing.T) {
+	dmEv := &bridge.Event{Data: &bridge.DirectMessageEvent{Text: "hello from bob"}}
+
+	br := &summarizeTestBridge{
+		replayTestBridge: &replayTestBridge{protocol: serviceMattermost},
+		dmChannels: map[string]*bridge.ChannelInfo{
+			"bob": {ID: "dm-bob", Name: "bob"},
+		},
+		channelPosts: map[string][]*bridge.Event{
+			"dm-bob": {dmEv},
+		},
+	}
+
+	u, _ := newTestUserBridge(t, "ShortenThreadID = 3\n", br.replayTestBridge)
+	u.br = br
+
+	// Seen post IDs in other channels sharing the prefix "bob" must not hijack SUMMARIZE bob.
+	bobPost1 := "bob11111111111111111111111"
+	bobPost2 := "bob22222222222222222222222"
+
+	u.recordSeenID("ch1", bobPost1, true)
+	u.recordSeenID("ch2", bobPost2, true)
+
+	label, events, err := u.getSummarizeEvents("bob", summarizeQuery{Count: 10})
+	if err != nil {
+		t.Fatalf("SUMMARIZE bob returned unexpected error: %v", err)
+	}
+
+	if label != "@bob" || len(events) != 1 || events[0] != dmEv {
+		t.Fatalf("SUMMARIZE bob = (%q, %v), want DM @bob", label, events)
+	}
+
+	// Explicit @@bob still resolves as a thread ID (and reports ambiguity here).
+	_, _, err = u.getSummarizeEvents("@@bob", summarizeQuery{})
+	if !isAmbiguousPostIDErr(err) {
+		t.Fatalf("expected AmbiguousPostIDError for explicit '@@bob', got %v", err)
+	}
+
+	// Exact seen full post ID still resolves as a thread.
+	_, _, err = u.getSummarizeEvents(bobPost1, summarizeQuery{})
+	if err == nil || !strings.Contains(err.Error(), "thread '@@"+bobPost1+"' not found") || br.lastThreadID != bobPost1 {
+		t.Fatalf("expected exact full post ID to resolve as thread, got threadID=%q err=%v", br.lastThreadID, err)
 	}
 }

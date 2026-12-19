@@ -404,3 +404,92 @@ func TestFinishMatrixPostLogin(t *testing.T) {
 		})
 	}
 }
+
+type mattermostPostLookupBridge struct {
+	*replayTestBridge
+
+	lastThreadID string
+}
+
+func (b *mattermostPostLookupBridge) NormalizePostID(msgID string) string {
+	if len(msgID) == 26 {
+		return msgID
+	}
+
+	return ""
+}
+
+func (b *mattermostPostLookupBridge) GetPostThread(_ context.Context, postID string) []*bridge.Event {
+	b.lastThreadID = postID
+	return nil
+}
+
+func TestMattermostDetailsAndScrollbackShortIDs(t *testing.T) {
+	base := &replayTestBridge{protocol: serviceMattermost}
+	u, rc := newRecordingTestUserBridge(t, "ShortenThreadID = 5\n", base)
+	u.Credentials = bridge.Credentials{Server: "mm.example.com", Team: "myteam"}
+
+	br := &mattermostPostLookupBridge{replayTestBridge: base}
+	u.br = br
+
+	uniqueID := "6d4ml89abc1234567890abcdef"
+	ambig1 := "6d4m189abc1234567890abcdef"
+	ambig2 := "6d4m199def1234567890abcdef"
+	unseenFull := "zhqrffbxupgepj1yquxaftfk4a"
+
+	u.recordSeenID("ch1", uniqueID, true)
+	u.recordSeenID("ch1", ambig1, true)
+	u.recordSeenID("ch1", ambig2, true)
+
+	commands := []struct {
+		name        string
+		run         func(arg string)
+		emptyOutput string
+		usageOutput string
+	}{
+		{
+			name:        "details",
+			run:         func(arg string) { details(u, u, []string{arg}, serviceMattermost) },
+			emptyOutput: "post not found",
+			usageOutput: "need DETAILS <post/thread ID>",
+		},
+		{
+			name:        "scrollback",
+			run:         func(arg string) { scrollback(u, u, []string{arg}, serviceMattermost) },
+			emptyOutput: "no results",
+			usageOutput: "need SCROLLBACK (#<channel>|<user>|<post/thread ID>)",
+		},
+	}
+
+	for _, cmd := range commands {
+		t.Run(cmd.name, func(t *testing.T) {
+			for _, arg := range []string{"6d4ml", "@@6d4ml", "6d4ml…"} {
+				br.lastThreadID = ""
+
+				cmd.run(arg)
+				assert.Equal(t, uniqueID, br.lastThreadID, arg)
+				assert.Contains(t, rc.take(), cmd.emptyOutput)
+			}
+
+			for _, arg := range []string{unseenFull, "https://mm.example.com/myteam/pl/" + unseenFull} {
+				br.lastThreadID = ""
+
+				cmd.run(arg)
+				assert.Equal(t, unseenFull, br.lastThreadID, arg)
+				assert.Contains(t, rc.take(), cmd.emptyOutput)
+			}
+
+			br.lastThreadID = ""
+
+			cmd.run("6d4m1")
+			assert.Empty(t, br.lastThreadID)
+			assert.Contains(t, rc.take(), "ambiguous ID")
+
+			br.lastThreadID = ""
+
+			cmd.run("invalid")
+			assert.Empty(t, br.lastThreadID)
+			assert.Contains(t, rc.take(), cmd.usageOutput)
+		})
+	}
+}
