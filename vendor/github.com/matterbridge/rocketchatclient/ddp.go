@@ -1041,6 +1041,7 @@ func (c *Client) UsersPartial() (bool, int) {
 	return c.usersPartial.Load(), int(c.usersTotal.Load())
 }
 
+//nolint:funlen
 func (c *Client) prefetchUsers(ctx context.Context) {
 	defer c.wg.Done()
 	defer c.notifyUsersLoaded(ctx)
