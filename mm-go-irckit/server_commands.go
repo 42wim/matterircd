@@ -201,9 +201,14 @@ func CmdInvite(s Server, u *User, msg *irc.Message) error {
 	}
 
 	if ch, exists := s.HasChannel(channel); exists {
+		br := u.currentBridge()
+		if br == nil {
+			return nil
+		}
+
 		logger.Tracef("inviting %s to %s", other.User, ch.ID())
 
-		err := u.br.Invite(u.ctx, ch.ID(), other.User)
+		err := br.Invite(u.ctx, ch.ID(), other.User)
 		if err != nil {
 			return err
 		}
@@ -246,7 +251,12 @@ func CmdKick(s Server, u *User, msg *irc.Message) error {
 	}
 
 	if ch, exists := s.HasChannel(channel); exists {
-		err := u.br.Kick(u.ctx, ch.ID(), other.User)
+		br := u.currentBridge()
+		if br == nil {
+			return nil
+		}
+
+		err := br.Kick(u.ctx, ch.ID(), other.User)
 		if err != nil {
 			return err
 		}
@@ -372,8 +382,13 @@ func buildListMessages(prefix *irc.Prefix, myNick string, info map[string]string
 
 // CmdList is a handler for the /LIST command.
 func CmdList(s Server, u *User, msg *irc.Message) error {
+	br := u.currentBridge()
+	if br == nil {
+		return nil
+	}
+
 	ellipsis := quoteASCIIEllipsis
-	if u.br.FormatterConfig().Unicode {
+	if br.FormatterConfig().Unicode {
 		ellipsis = "…"
 	}
 
@@ -381,7 +396,7 @@ func CmdList(s Server, u *User, msg *irc.Message) error {
 
 	start := time.Now()
 
-	info, err := u.br.List(u.ctx)
+	info, err := br.List(u.ctx)
 	if err != nil {
 		return err
 	}
@@ -402,9 +417,9 @@ func CmdList(s Server, u *User, msg *irc.Message) error {
 func CmdLusers(s Server, u *User, msg *irc.Message) error {
 	var userCount, channelCount int
 
-	if u.br != nil {
-		userCount = u.br.GetUserCount()
-		channelCount = u.br.GetChannelCount()
+	if br := u.currentBridge(); br != nil {
+		userCount = br.GetUserCount()
+		channelCount = br.GetChannelCount()
 	} else {
 		userCount = s.UserCount()
 	}
@@ -509,9 +524,9 @@ func CmdMode(s Server, u *User, msg *irc.Message) error {
 func CmdMotd(s Server, u *User, _ *irc.Message) error {
 	var userCount, channelCount int
 
-	if u.br != nil {
-		userCount = u.br.GetUserCount()
-		channelCount = u.br.GetChannelCount()
+	if br := u.currentBridge(); br != nil {
+		userCount = br.GetUserCount()
+		channelCount = br.GetChannelCount()
 	} else {
 		userCount = s.UserCount()
 	}
@@ -640,12 +655,13 @@ func CmdNames(s Server, u *User, msg *irc.Message) error {
 
 // CmdNick is a handler for the /NICK command.
 func CmdNick(s Server, u *User, msg *irc.Message) error {
-	if u.br == nil {
+	br := u.currentBridge()
+	if br == nil {
 		s.RenameUser(u, msg.Params[0])
 		return nil
 	}
 	// only update mattermost nick if we're logged in
-	err := u.br.Nick(u.ctx, msg.Params[0])
+	err := br.Nick(u.ctx, msg.Params[0])
 	if err != nil {
 		_ = s.EncodeMessage(u, irc.ERR_ERRONEUSNICKNAME, []string{nickOrStar(u), msg.Params[0]}, "Erroneous nickname")
 		return err
@@ -1377,8 +1393,13 @@ func parseReactionToMsg(s Server, u *User, msg *irc.Message, channelID string) b
 		}
 	}
 
+	br := u.currentBridge()
+	if br == nil {
+		return false
+	}
+
 	if action == "-" {
-		err := u.br.RemoveReaction(u.ctx, msgID, emoji)
+		err := br.RemoveReaction(u.ctx, msgID, emoji)
 		if err != nil {
 			sendDeliveryError(s, u, query, "reaction: "+emoji+" could not be removed: "+err.Error())
 		}
@@ -1386,7 +1407,7 @@ func parseReactionToMsg(s Server, u *User, msg *irc.Message, channelID string) b
 		return true
 	}
 
-	err := u.br.AddReaction(u.ctx, msgID, emoji)
+	err := br.AddReaction(u.ctx, msgID, emoji)
 	if err != nil {
 		sendDeliveryError(s, u, query, "reaction: "+emoji+" could not be added: "+err.Error())
 	} else if strings.HasPrefix(query, "#") {
@@ -1469,6 +1490,11 @@ func parseModifyMsg(s Server, u *User, msg *irc.Message, channelID string) bool 
 		text = matches[2]
 	}
 
+	br := u.currentBridge()
+	if br == nil {
+		return false
+	}
+
 	msgID := ""
 	// s// and s/!!/ refer to the last message we sent (or the one before it
 	// when the last one got deleted), they can never be a
@@ -1489,7 +1515,7 @@ func parseModifyMsg(s Server, u *User, msg *irc.Message, channelID string) bool 
 	// Native bridge message/thread ID matching the active bridge.
 	default:
 		candidate := matches[1][1 : len(matches[1])-1]
-		if matchesBridgePostID(u.br, candidate) {
+		if matchesBridgePostID(br, candidate) {
 			msgID = candidate
 		}
 	}
@@ -1508,10 +1534,10 @@ func parseModifyMsg(s Server, u *User, msg *irc.Message, channelID string) bool 
 		return false
 	}
 
-	err := u.br.ModifyPost(u.ctx, msgID, text)
+	err := br.ModifyPost(u.ctx, msgID, text)
 	if err != nil {
 		// probably a wrong id, just put it through as normally
-		if !useLast && isModifyFallthroughErr(u.br, msgID, text, err) {
+		if !useLast && isModifyFallthroughErr(br, msgID, text, err) {
 			logger.Trace("parseModifyMsg triggered permissions or unknown ID error")
 			return false
 		}
@@ -1587,14 +1613,19 @@ func threadMsgChannelUser(s Server, u *User, msg *irc.Message, channelID string,
 		return false
 	}
 
+	br := u.currentBridge()
+	if br == nil {
+		return false
+	}
+
 	var (
 		msgID string
 		err   error
 	)
 	if toUser {
-		msgID, err = u.br.MsgUserThread(u.ctx, channelID, threadID, text)
+		msgID, err = br.MsgUserThread(u.ctx, channelID, threadID, text)
 	} else {
-		msgID, err = u.br.MsgChannelThread(u.ctx, channelID, threadID, text)
+		msgID, err = br.MsgChannelThread(u.ctx, channelID, threadID, text)
 	}
 
 	if err != nil {
@@ -1621,11 +1652,11 @@ func threadMsgChannelUser(s Server, u *User, msg *irc.Message, channelID string,
 		u.addRepliedThread(channelID, threadID)
 		u.saveLastViewedAt(channelID)
 	} else {
-		u.saveLastViewedAt(u.br.GetChannelID(u.ctx, channelID, ""))
+		u.saveLastViewedAt(br.GetChannelID(u.ctx, channelID, ""))
 		u.maybePushDMTopicForUser(channelID, msg.Params[0])
 	}
 
-	if u.br.BridgeConfig().PrefixContext || u.br.BridgeConfig().SuffixContext {
+	if br.BridgeConfig().PrefixContext || br.BridgeConfig().SuffixContext {
 		u.prefixContext(channelID, msgID, threadID, "posted_self")
 	}
 
@@ -1948,6 +1979,7 @@ func formatQuotedMessage(post *bridge.QuotedPost, replyText, quoteAuthor, protoc
 	return quotedBlock + "\n\n" + replyText
 }
 
+//nolint:funlen
 func quoteMsgChannelUser(s Server, u *User, msg *irc.Message, channelID string, toUser bool) bool {
 	pq, matched := parseQuoteMsg(u, msg, channelID)
 	if !matched {
@@ -1967,7 +1999,12 @@ func quoteMsgChannelUser(s Server, u *User, msg *irc.Message, channelID string, 
 		return true
 	}
 
-	brCfg := u.br.BridgeConfig()
+	br := u.currentBridge()
+	if br == nil {
+		return false
+	}
+
+	brCfg := br.BridgeConfig()
 	threaded := pq.forceThreaded || (!pq.forceUnthreaded && brCfg.QuoteThreaded)
 
 	var (
@@ -1976,14 +2013,14 @@ func quoteMsgChannelUser(s Server, u *User, msg *irc.Message, channelID string, 
 		err          error
 	)
 
-	if qs, ok := u.br.(bridge.QuoteSender); ok {
+	if qs, ok := br.(bridge.QuoteSender); ok {
 		if toUser {
 			msgID, threadRootID, err = qs.MsgUserQuote(u.ctx, channelID, pq.threadID, pq.postID, threaded, pq.text)
 		} else {
 			msgID, threadRootID, err = qs.MsgChannelQuote(u.ctx, channelID, pq.threadID, pq.postID, threaded, pq.text)
 		}
 	} else {
-		msgID, threadRootID, err = sendMarkdownQuote(u, channelID, pq, threaded, toUser)
+		msgID, threadRootID, err = sendMarkdownQuote(u, br, channelID, pq, threaded, toUser)
 	}
 
 	if err != nil {
@@ -2000,7 +2037,7 @@ func quoteMsgChannelUser(s Server, u *User, msg *irc.Message, channelID string, 
 		u.addRepliedThread(channelID, threadOrMsgID(threadRootID, msgID))
 		u.saveLastViewedAt(channelID)
 	} else {
-		u.saveLastViewedAt(u.br.GetChannelID(u.ctx, channelID, ""))
+		u.saveLastViewedAt(br.GetChannelID(u.ctx, channelID, ""))
 		u.maybePushDMTopicForUser(channelID, msg.Params[0])
 	}
 
@@ -2011,15 +2048,15 @@ func quoteMsgChannelUser(s Server, u *User, msg *irc.Message, channelID string, 
 	return true
 }
 
-func sendMarkdownQuote(u *User, channelID string, pq parsedQuote, threaded, toUser bool) (string, string, error) {
-	pg, ok := u.br.(bridge.PostGetter)
+func sendMarkdownQuote(u *User, br bridge.Bridger, channelID string, pq parsedQuote, threaded, toUser bool) (string, string, error) {
+	pg, ok := br.(bridge.PostGetter)
 	if !ok {
 		return "", "", errors.New("quoting is not supported on this bridge")
 	}
 
 	lookupChannelID := channelID
 	if toUser {
-		lookupChannelID = u.br.GetDMChannelID(u.ctx, channelID)
+		lookupChannelID = br.GetDMChannelID(u.ctx, channelID)
 	}
 
 	quotedPost, err := pg.GetPost(u.ctx, lookupChannelID, pq.postID)
@@ -2034,11 +2071,11 @@ func sendMarkdownQuote(u *User, channelID string, pq parsedQuote, threaded, toUs
 	formatted := formatQuotedMessage(
 		quotedPost,
 		pq.text,
-		u.br.BridgeConfig().QuoteAuthor,
-		u.br.Protocol(),
-		u.br.GetPostSizeLimit(),
+		br.BridgeConfig().QuoteAuthor,
+		br.Protocol(),
+		br.GetPostSizeLimit(),
 		pq.limit,
-		u.br.FormatterConfig().Unicode,
+		br.FormatterConfig().Unicode,
 	)
 
 	threadRootID := ""
@@ -2058,13 +2095,13 @@ func sendMarkdownQuote(u *User, channelID string, pq parsedQuote, threaded, toUs
 
 	switch {
 	case toUser && threadRootID != "":
-		msgID, err = u.br.MsgUserThread(u.ctx, channelID, threadRootID, formatted)
+		msgID, err = br.MsgUserThread(u.ctx, channelID, threadRootID, formatted)
 	case toUser:
-		msgID, err = u.br.MsgUser(u.ctx, channelID, formatted)
+		msgID, err = br.MsgUser(u.ctx, channelID, formatted)
 	case threadRootID != "":
-		msgID, err = u.br.MsgChannelThread(u.ctx, channelID, threadRootID, formatted)
+		msgID, err = br.MsgChannelThread(u.ctx, channelID, threadRootID, formatted)
 	default:
-		msgID, err = u.br.MsgChannel(u.ctx, channelID, formatted)
+		msgID, err = br.MsgChannel(u.ctx, channelID, formatted)
 	}
 
 	return msgID, threadRootID, err
@@ -2291,6 +2328,8 @@ func CmdTopic(s Server, u *User, msg *irc.Message) error {
 }
 
 // CmdWho is a handler for the /WHO command.
+//
+//nolint:funlen
 func CmdWho(s Server, u *User, msg *irc.Message) error {
 	// TODO: Use opFilter
 	// := len(msg.Params) >= 2 && msg.Params[1] == "o"
@@ -2314,14 +2353,19 @@ func CmdWho(s Server, u *User, msg *irc.Message) error {
 	messages := make([]irc.Message, numUsers+1)
 	paramsBacking := make([]string, numUsers*7)
 
-	statuses, _ := u.br.StatusUsers(u.ctx)
+	br := u.currentBridge()
+
+	var statuses map[string]string
+	if br != nil {
+		statuses, _ = br.StatusUsers(u.ctx)
+	}
 
 	prefix := s.Prefix()
 	myNick := u.Nick
 
 	for i, other := range users {
 		status := "H"
-		if !u.br.IsOnline(statuses[other.User]) {
+		if br != nil && !br.IsOnline(statuses[other.User]) {
 			status = "G"
 		}
 

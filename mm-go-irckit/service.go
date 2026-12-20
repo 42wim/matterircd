@@ -897,8 +897,13 @@ func replay(u *User, toUser *User, args []string, service string) {
 		return
 	}
 
+	br := u.currentBridge()
+	if br == nil {
+		return
+	}
+
 	channelName := strings.TrimPrefix(args[0], "#")
-	channelTeamID := u.br.GetMe().TeamID
+	channelTeamID := br.GetMe().TeamID
 
 	var (
 		since    int64
@@ -906,28 +911,30 @@ func replay(u *User, toUser *User, args []string, service string) {
 	)
 
 	// Parse optional duration argument
-	if len(args) == 2 {
-		d, err := time.ParseDuration(args[1])
+	if len(args) >= 2 {
+		durArg := args[1]
+
+		d, err := time.ParseDuration(durArg)
 		if err == nil {
 			// Bridges use Unix milliseconds
 			since = time.Now().Add(-d).UnixMilli()
-			logSince = fmt.Sprintf("user requested: %s", args[1])
+			logSince = fmt.Sprintf("user requested: %s", durArg)
 		} else {
 			u.MsgUser(toUser, "invalid duration format. e.g. 24h, 30m")
 			return
 		}
 	}
 
-	channelID := resolveReplayChannelID(u, args[0], channelName, channelTeamID)
+	channelID := resolveReplayChannelID(u, br, args[0], channelName, channelTeamID)
 
-	brchannel, err := u.br.GetChannel(u.ctx, channelID)
+	brchannel, err := br.GetChannel(u.ctx, channelID)
 	if err != nil {
 		u.MsgUser(toUser, channelName+" not found")
 		return
 	}
 
-	if !u.br.IsDMChannelName(brchannel.Name) && !u.hasJoinedChannel(brchannel.ID) {
-		if !u.br.IsChannelMember(brchannel.ID) {
+	if !br.IsDMChannelName(brchannel.Name) && !u.hasJoinedChannel(brchannel.ID) {
+		if !br.IsChannelMember(brchannel.ID) {
 			u.MsgUser(toUser, "not a member of "+channelName)
 			return
 		}
@@ -954,16 +961,16 @@ func replay(u *User, toUser *User, args []string, service string) {
 	u.replayHistory(brchannel, since, logSince)
 }
 
-func resolveReplayChannelID(u *User, rawTarget, channelName, teamID string) string {
-	channelID := u.br.GetChannelID(u.ctx, channelName, teamID)
+func resolveReplayChannelID(u *User, br bridge.Bridger, rawTarget, channelName, teamID string) string {
+	channelID := br.GetChannelID(u.ctx, channelName, teamID)
 	if channelID != "" || strings.HasPrefix(rawTarget, "#") {
 		return channelID
 	}
 
 	if replayUser, exists := u.Srv.HasUser(channelName); exists && (replayUser.Ghost || replayUser == u) {
-		dmName := u.br.GetDMChannelName(u.User, replayUser.User)
+		dmName := br.GetDMChannelName(u.User, replayUser.User)
 
-		return u.br.GetChannelID(u.ctx, dmName, teamID)
+		return br.GetChannelID(u.ctx, dmName, teamID)
 	}
 
 	return ""
@@ -1039,14 +1046,19 @@ func details(u *User, toUser *User, args []string, service string) {
 		return
 	}
 
-	events := u.br.GetPostThread(u.ctx, postID)
+	br := u.currentBridge()
+	if br == nil {
+		return
+	}
+
+	events := br.GetPostThread(u.ctx, postID)
 	if len(events) == 0 {
 		u.MsgUser(toUser, "post not found")
 		return
 	}
 
 	header := postlistURL + postID
-	if formatter, ok := u.br.(postURLFormatter); ok {
+	if formatter, ok := br.(postURLFormatter); ok {
 		if postURL := formatter.PostURL(u.ctx, postID, events); postURL != "" {
 			header = postURL
 		}
@@ -1055,28 +1067,22 @@ func details(u *User, toUser *User, args []string, service string) {
 	prefix := "\x0312|\x0f "
 	u.MsgUser(toUser, prefix+header)
 
-	customEmoji := u.br.FormatterConfig().CustomEmoji
-	disableEmoji := u.br.FormatterConfig().DisableEmoji
-	disableMarkdown := u.br.FormatterConfig().DisableMarkdown
-	inlineCode := u.br.FormatterConfig().MarkdownInlineCode
+	fc := br.FormatterConfig()
 	blockQuoteChar, codeBlockPrefix := u.getMarkdownBlockCodePrefix()
-	syntaxHighlighting := u.br.FormatterConfig().SyntaxHighlighting
-	codeBlockSeparator := u.br.FormatterConfig().CodeBlockSeparator
-	preserveNewLines := u.br.FormatterConfig().PreserveNewLines
 
 	opts := utils.ProcessMessageOpts{
-		DisableEmoji:       disableEmoji,
-		CustomEmoji:        customEmoji,
-		DisableMarkdown:    disableMarkdown,
-		SyntaxHighlighting: syntaxHighlighting,
+		DisableEmoji:       fc.DisableEmoji,
+		CustomEmoji:        fc.CustomEmoji,
+		DisableMarkdown:    fc.DisableMarkdown,
+		SyntaxHighlighting: fc.SyntaxHighlighting,
 		CodeBlockPrefix:    codeBlockPrefix,
-		CodeBlockSeparator: codeBlockSeparator,
+		CodeBlockSeparator: fc.CodeBlockSeparator,
 		BlockquoteChar:     blockQuoteChar,
-		InlineCodeChar:     inlineCode,
-		LinkText:           u.br.FormatterConfig().MarkdownLinkText,
-		LinkURL:            u.br.FormatterConfig().MarkdownLinkURL,
-		Unicode:            u.br.FormatterConfig().Unicode,
-		PreserveNewLines:   preserveNewLines,
+		InlineCodeChar:     fc.MarkdownInlineCode,
+		LinkText:           fc.MarkdownLinkText,
+		LinkURL:            fc.MarkdownLinkURL,
+		Unicode:            fc.Unicode,
+		PreserveNewLines:   fc.PreserveNewLines,
 	}
 
 	for _, event := range events {
@@ -1087,9 +1093,9 @@ func details(u *User, toUser *User, args []string, service string) {
 
 		switch e := event.Data.(type) {
 		case *bridge.ChannelMessageEvent:
-			createAt, text, nick, channel = e.CreateAt, e.Text, u.sanitizeUserNick(e.Sender), u.br.GetChannelName(u.ctx, e.ChannelID)
+			createAt, text, nick, channel = e.CreateAt, e.Text, u.sanitizeUserNick(e.Sender), br.GetChannelName(u.ctx, e.ChannelID)
 		case *bridge.DirectMessageEvent:
-			createAt, text, nick, channel = e.CreateAt, e.Text, u.sanitizeUserNick(e.Sender), u.br.GetChannelName(u.ctx, e.ChannelID)
+			createAt, text, nick, channel = e.CreateAt, e.Text, u.sanitizeUserNick(e.Sender), br.GetChannelName(u.ctx, e.ChannelID)
 		default:
 			continue
 		}
@@ -1137,9 +1143,14 @@ func search(u *User, toUser *User, args []string, service string) {
 		return
 	}
 
+	br := u.currentBridge()
+	if br == nil {
+		return
+	}
+
 	searchStr := strings.Join(args, " ")
 
-	events := u.br.SearchPosts(u.ctx, searchStr)
+	events := br.SearchPosts(u.ctx, searchStr)
 	if len(events) == 0 {
 		u.MsgUser(toUser, "no results")
 		return
@@ -1163,7 +1174,7 @@ func search(u *User, toUser *User, args []string, service string) {
 	}
 
 	for _, event := range events {
-		dispatchHistoricalEvent(u, toUser, event, searchStr, searchRegexes, false)
+		dispatchHistoricalEvent(u, br, toUser, event, searchStr, searchRegexes, false)
 	}
 }
 
@@ -1173,7 +1184,12 @@ func searchUsers(u *User, toUser *User, args []string, service string) {
 		return
 	}
 
-	users, err := u.br.SearchUsers(u.ctx, strings.Join(args, " "))
+	br := u.currentBridge()
+	if br == nil {
+		return
+	}
+
+	users, err := br.SearchUsers(u.ctx, strings.Join(args, " "))
 	if err != nil {
 		u.MsgUser(toUser, fmt.Sprint("Error", err.Error()))
 		return
@@ -1184,11 +1200,11 @@ func searchUsers(u *User, toUser *User, args []string, service string) {
 	}
 }
 
-func getChannelTargetName(u *User, channelID string) string {
-	channelName := u.br.GetChannelName(u.ctx, channelID)
+func getChannelTargetName(u *User, br bridge.Bridger, channelID string) string {
+	channelName := br.GetChannelName(u.ctx, channelID)
 
-	if u.br.IsDMChannelName(channelName) {
-		if dmUser := u.br.GetDMUser(u.ctx, channelName); dmUser != nil && dmUser.Nick != "" {
+	if br.IsDMChannelName(channelName) {
+		if dmUser := br.GetDMUser(u.ctx, channelName); dmUser != nil && dmUser.Nick != "" {
 			return u.sanitizeNick(dmUser.Nick)
 		}
 	}
@@ -1204,38 +1220,38 @@ func part(u *User, toUser *User, args []string, service string) {
 		return
 	}
 
-	channelName := strings.TrimPrefix(args[0], "#")
-
-	channelTeamID := u.br.GetMe().TeamID
-	if len(args) == 2 {
-		channelTeamID = args[1]
+	br := u.currentBridge()
+	if br == nil {
+		return
 	}
 
-	channelID := u.br.GetChannelID(u.ctx, channelName, channelTeamID)
+	channelName := strings.TrimPrefix(args[0], "#")
+	channelTeamID := br.GetMe().TeamID
+	channelID := br.GetChannelID(u.ctx, channelName, channelTeamID)
 
-	err := u.br.Part(u.ctx, channelID)
+	err := br.Part(u.ctx, channelID)
 	if err != nil {
 		u.MsgUser(toUser, fmt.Sprintf("could not part/leave %s", args[0]))
 	}
 }
 
-func resolvePermalinkChannel(u *User, arg string) (string, string, bool) {
+func resolvePermalinkChannel(u *User, br bridge.Bridger, arg string) (string, string, bool) {
 	if strings.HasPrefix(arg, "#") {
 		if ch, ok := u.Srv.HasChannel(arg); ok {
 			return ch.ID(), "", true
 		}
 
-		channelID := u.br.GetChannelID(u.ctx, strings.TrimPrefix(arg, "#"), u.br.GetMe().TeamID)
+		channelID := br.GetChannelID(u.ctx, strings.TrimPrefix(arg, "#"), br.GetMe().TeamID)
 
 		return channelID, "", channelID != ""
 	}
 
 	nick := strings.TrimPrefix(arg, "@")
 	if dmUser, exists := u.Srv.HasUser(nick); exists && (dmUser.Ghost || dmUser == u) && !isServiceUser(dmUser) {
-		dmChannelID := u.br.GetDMChannelID(u.ctx, dmUser.User)
+		dmChannelID := br.GetDMChannelID(u.ctx, dmUser.User)
 		if dmChannelID == "" {
-			dmName := u.br.GetDMChannelName(u.User, dmUser.User)
-			dmChannelID = u.br.GetChannelID(u.ctx, dmName, u.br.GetMe().TeamID)
+			dmName := br.GetDMChannelName(u.User, dmUser.User)
+			dmChannelID = br.GetChannelID(u.ctx, dmName, br.GetMe().TeamID)
 		}
 
 		return dmChannelID, dmUser.User, dmChannelID != ""
@@ -1244,8 +1260,8 @@ func resolvePermalinkChannel(u *User, arg string) (string, string, bool) {
 	return "", "", false
 }
 
-func formatPermalinkURL(u *User, channelID, postID, parentID string) string {
-	formatter, ok := u.br.(postURLFormatter)
+func formatPermalinkURL(u *User, br bridge.Bridger, channelID, postID, parentID string) string {
+	formatter, ok := br.(postURLFormatter)
 	if !ok || postID == "" {
 		return ""
 	}
@@ -1260,10 +1276,10 @@ func formatPermalinkURL(u *User, channelID, postID, parentID string) string {
 	return formatter.PostURL(u.ctx, postID, hintEvents)
 }
 
-func sendPermalinkReply(u, toUser *User, channelID, msgID, parentID string) {
+func sendPermalinkReply(u, toUser *User, br bridge.Bridger, channelID, msgID, parentID string) {
 	if parentID != "" && parentID != msgID {
-		threadURL := formatPermalinkURL(u, channelID, parentID, "")
-		msgURL := formatPermalinkURL(u, channelID, msgID, parentID)
+		threadURL := formatPermalinkURL(u, br, channelID, parentID, "")
+		msgURL := formatPermalinkURL(u, br, channelID, msgID, parentID)
 
 		if threadURL != "" && msgURL != "" && threadURL != msgURL {
 			u.MsgUser(toUser, "Thread: "+threadURL)
@@ -1289,7 +1305,7 @@ func sendPermalinkReply(u, toUser *User, channelID, msgID, parentID string) {
 		return
 	}
 
-	if msgURL := formatPermalinkURL(u, channelID, msgID, ""); msgURL != "" {
+	if msgURL := formatPermalinkURL(u, br, channelID, msgID, ""); msgURL != "" {
 		u.MsgUser(toUser, msgURL)
 
 		return
@@ -1298,17 +1314,17 @@ func sendPermalinkReply(u, toUser *User, channelID, msgID, parentID string) {
 	u.MsgUser(toUser, "permalink not found")
 }
 
-func permalinkForChannelLatest(u, toUser *User, target, channelID string) {
-	for _, event := range slices.Backward(u.br.GetPosts(u.ctx, channelID, 1)) {
+func permalinkForChannelLatest(u, toUser *User, br bridge.Bridger, target, channelID string) {
+	for _, event := range slices.Backward(br.GetPosts(u.ctx, channelID, 1)) {
 		switch e := event.Data.(type) {
 		case *bridge.ChannelMessageEvent:
 			if e.MessageID != "" {
-				sendPermalinkReply(u, toUser, channelID, e.MessageID, e.ParentID)
+				sendPermalinkReply(u, toUser, br, channelID, e.MessageID, e.ParentID)
 				return
 			}
 		case *bridge.DirectMessageEvent:
 			if e.MessageID != "" {
-				sendPermalinkReply(u, toUser, channelID, e.MessageID, e.ParentID)
+				sendPermalinkReply(u, toUser, br, channelID, e.MessageID, e.ParentID)
 				return
 			}
 		}
@@ -1317,7 +1333,7 @@ func permalinkForChannelLatest(u, toUser *User, target, channelID string) {
 	u.MsgUser(toUser, "no messages found for "+target)
 }
 
-func permalinkForChannelID(u, toUser *User, target, channelID, dmUserID, rawArg string) {
+func permalinkForChannelID(u, toUser *User, br bridge.Bridger, target, channelID, dmUserID, rawArg string) {
 	rawID := strings.TrimPrefix(strings.TrimSpace(rawArg), "@@")
 
 	if rawID == "!!" {
@@ -1335,7 +1351,7 @@ func permalinkForChannelID(u, toUser *User, target, channelID, dmUserID, rawArg 
 			return
 		}
 
-		sendPermalinkReply(u, toUser, channelID, last[0], last[1])
+		sendPermalinkReply(u, toUser, br, channelID, last[0], last[1])
 
 		return
 	}
@@ -1355,12 +1371,12 @@ func permalinkForChannelID(u, toUser *User, target, channelID, dmUserID, rawArg 
 	}
 
 	if postID == "" {
-		if resolver, ok := u.br.(interface {
+		if resolver, ok := br.(interface {
 			ResolvePostID(channelID, rawID string) string
 		}); ok {
 			postID = resolver.ResolvePostID(channelID, rawID)
 		} else {
-			postID = u.br.NormalizePostID(rawID)
+			postID = br.NormalizePostID(rawID)
 		}
 	}
 
@@ -1369,10 +1385,10 @@ func permalinkForChannelID(u, toUser *User, target, channelID, dmUserID, rawArg 
 		return
 	}
 
-	sendPermalinkReply(u, toUser, channelID, postID, "")
+	sendPermalinkReply(u, toUser, br, channelID, postID, "")
 }
 
-func permalinkForLastSent(u, toUser *User) {
+func permalinkForLastSent(u, toUser *User, br bridge.Bridger) {
 	msgID, parentID, targetID := u.getLastSent()
 	if msgID == "" {
 		u.MsgUser(toUser, "no recent message found")
@@ -1380,11 +1396,11 @@ func permalinkForLastSent(u, toUser *User) {
 	}
 
 	channelID := targetID
-	if dmChanID := u.br.GetDMChannelID(u.ctx, targetID); dmChanID != "" {
+	if dmChanID := br.GetDMChannelID(u.ctx, targetID); dmChanID != "" {
 		channelID = dmChanID
 	}
 
-	sendPermalinkReply(u, toUser, channelID, msgID, parentID)
+	sendPermalinkReply(u, toUser, br, channelID, msgID, parentID)
 }
 
 func permalink(u *User, toUser *User, args []string, service string) {
@@ -1393,8 +1409,13 @@ func permalink(u *User, toUser *User, args []string, service string) {
 		return
 	}
 
+	br := u.currentBridge()
+	if br == nil {
+		return
+	}
+
 	if len(args) == 0 || (len(args) == 1 && strings.TrimPrefix(strings.TrimSpace(args[0]), "@@") == "!!") {
-		permalinkForLastSent(u, toUser)
+		permalinkForLastSent(u, toUser, br)
 		return
 	}
 
@@ -1406,19 +1427,19 @@ func permalink(u *User, toUser *User, args []string, service string) {
 	}
 
 	if len(args) == 2 {
-		channelID, dmUserID, ok := resolvePermalinkChannel(u, args[0])
+		channelID, dmUserID, ok := resolvePermalinkChannel(u, br, args[0])
 		if !ok {
 			u.MsgUser(toUser, args[0]+" not found")
 			return
 		}
 
-		permalinkForChannelID(u, toUser, args[0], channelID, dmUserID, args[1])
+		permalinkForChannelID(u, toUser, br, args[0], channelID, dmUserID, args[1])
 
 		return
 	}
 
-	if channelID, _, ok := resolvePermalinkChannel(u, args[0]); ok {
-		permalinkForChannelLatest(u, toUser, args[0], channelID)
+	if channelID, _, ok := resolvePermalinkChannel(u, br, args[0]); ok {
+		permalinkForChannelLatest(u, toUser, br, args[0], channelID)
 		return
 	}
 
@@ -1438,16 +1459,21 @@ func permalink(u *User, toUser *User, args []string, service string) {
 		return
 	}
 
-	sendPermalinkReply(u, toUser, "", postID, "")
+	sendPermalinkReply(u, toUser, br, "", postID, "")
 }
 
 func ping(u *User, toUser *User, args []string, service string) {
+	br := u.currentBridge()
+	if br == nil {
+		return
+	}
+
 	pingCtx, cancel := context.WithTimeout(u.ctx, 5*time.Second)
 	defer cancel()
 
 	start := time.Now()
 
-	err := u.br.Ping(pingCtx, "http")
+	err := br.Ping(pingCtx, "http")
 	if err != nil {
 		u.MsgUser(toUser, fmt.Sprintf("HTTP REST PING failed: %v", err))
 
@@ -1508,6 +1534,11 @@ func scrollback(u *User, toUser *User, args []string, service string) {
 		return
 	}
 
+	br := u.currentBridge()
+	if br == nil {
+		return
+	}
+
 	var channelID, searchPostID string
 
 	scrollbackUser, exists := u.Srv.HasUser(search)
@@ -1515,10 +1546,10 @@ func scrollback(u *User, toUser *User, args []string, service string) {
 	switch {
 	case strings.HasPrefix(search, "#"):
 		channelName := strings.ReplaceAll(search, "#", "")
-		channelID = u.br.GetChannelID(u.ctx, channelName, u.br.GetMe().TeamID)
+		channelID = br.GetChannelID(u.ctx, channelName, br.GetMe().TeamID)
 	case exists && (scrollbackUser.Ghost || scrollbackUser == u):
-		dmName := u.br.GetDMChannelName(u.User, scrollbackUser.User)
-		channelID = u.br.GetChannelID(u.ctx, dmName, u.br.GetMe().TeamID)
+		dmName := br.GetDMChannelName(u.User, scrollbackUser.User)
+		channelID = br.GetChannelID(u.ctx, dmName, br.GetMe().TeamID)
 	default:
 		var ambErr error
 
@@ -1545,14 +1576,14 @@ func scrollback(u *User, toUser *User, args []string, service string) {
 
 	var events []*bridge.Event
 	if searchPostID != "" {
-		events = u.br.GetPostThread(u.ctx, searchPostID)
+		events = br.GetPostThread(u.ctx, searchPostID)
 	} else {
 		fetchLimit := limit
 		if fetchLimit == 0 {
 			fetchLimit = defaultScrollbackLimit
 		}
 
-		events = u.br.GetPosts(u.ctx, channelID, fetchLimit)
+		events = br.GetPosts(u.ctx, channelID, fetchLimit)
 	}
 
 	if len(events) == 0 {
@@ -1565,7 +1596,7 @@ func scrollback(u *User, toUser *User, args []string, service string) {
 	}
 
 	for _, event := range events {
-		dispatchHistoricalEvent(u, toUser, event, search, nil, reqServerTime)
+		dispatchHistoricalEvent(u, br, toUser, event, search, nil, reqServerTime)
 	}
 
 	if !u.sharedCfg().CollapseScrollback {
@@ -1576,7 +1607,7 @@ func scrollback(u *User, toUser *User, args []string, service string) {
 // Unified dispatcher for handling formatted search and scrollback payloads
 //
 //nolint:funlen,gocognit,gocyclo,unparam
-func dispatchHistoricalEvent(u *User, toUser *User, event *bridge.Event, searchCtx string, searchRegexes []*regexp.Regexp, reqServerTime bool) {
+func dispatchHistoricalEvent(u *User, br bridge.Bridger, toUser *User, event *bridge.Event, searchCtx string, searchRegexes []*regexp.Regexp, reqServerTime bool) {
 	var (
 		createAt                               int64
 		text, nick, msgID, parentID, channelID string
@@ -1605,7 +1636,7 @@ func dispatchHistoricalEvent(u *User, toUser *User, event *bridge.Event, searchC
 		return
 	}
 
-	channelName := getChannelTargetName(u, channelID)
+	channelName := getChannelTargetName(u, br, channelID)
 
 	var scrollbackUser *User
 	if searchCtx != "" {
@@ -1622,8 +1653,8 @@ func dispatchHistoricalEvent(u *User, toUser *User, event *bridge.Event, searchC
 		tsStr = time.UnixMilli(createAt).Format("2006-01-02 15:04")
 	}
 
-	fc := u.br.FormatterConfig()
-	brCfg := u.br.BridgeConfig()
+	fc := br.FormatterConfig()
+	brCfg := br.BridgeConfig()
 	blockQuoteChar, codeBlockPrefix := u.getMarkdownBlockCodePrefix()
 
 	opts := utils.ProcessMessageOpts{
@@ -1673,7 +1704,7 @@ func dispatchHistoricalEvent(u *User, toUser *User, event *bridge.Event, searchC
 			currMsgID = ""
 			currParentID = ""
 		} else if i == 0 && !showMulti && brCfg.PrefixContext && nick != systemUser && isTableTopBorder(line) && (currMsgID != "" || currParentID != "") {
-			formatScrollbackMsg(u, channelID, channelName, scrollbackUser, nick, tsStr, timeTag, currMsgID, currParentID, "")
+			formatScrollbackMsg(u, br, channelID, channelName, scrollbackUser, nick, tsStr, timeTag, currMsgID, currParentID, "")
 			currMsgID = ""
 			currParentID = ""
 		}
@@ -1682,7 +1713,7 @@ func dispatchHistoricalEvent(u *User, toUser *User, event *bridge.Event, searchC
 			line = "\x01ACTION " + line + "\x01"
 		}
 
-		formatScrollbackMsg(u, channelID, channelName, scrollbackUser, nick, tsStr, timeTag, currMsgID, currParentID, line)
+		formatScrollbackMsg(u, br, channelID, channelName, scrollbackUser, nick, tsStr, timeTag, currMsgID, currParentID, line)
 	}
 
 	for i, f := range files {
@@ -1696,11 +1727,11 @@ func dispatchHistoricalEvent(u *User, toUser *User, event *bridge.Event, searchC
 			currParentID = ""
 		}
 
-		formatScrollbackMsg(u, channelID, channelName, scrollbackUser, nick, tsStr, timeTag, currMsgID, currParentID, fileMsg)
+		formatScrollbackMsg(u, br, channelID, channelName, scrollbackUser, nick, tsStr, timeTag, currMsgID, currParentID, fileMsg)
 	}
 }
 
-func formatScrollbackMsg(u *User, channelID string, channel string, user *User, nick string, tsStr, timeTag string, msgID, parentID, msgText string) {
+func formatScrollbackMsg(u *User, br bridge.Bridger, channelID string, channel string, user *User, nick string, tsStr, timeTag string, msgID, parentID, msgText string) {
 	// Safely unwrap CTCP actions
 	isAction := strings.HasPrefix(msgText, "\x01ACTION ") && strings.HasSuffix(msgText, "\x01")
 	if isAction {
@@ -1744,7 +1775,7 @@ func formatScrollbackMsg(u *User, channelID string, channel string, user *User, 
 	var msg string
 
 	switch {
-	case (u.br.BridgeConfig().PrefixContext || u.br.BridgeConfig().SuffixContext) && nick != systemUser:
+	case (br.BridgeConfig().PrefixContext || br.BridgeConfig().SuffixContext) && nick != systemUser:
 		threadMsgID := u.prefixContext(channelID, msgID, parentID, "scrollback")
 		msg = u.formatContextMessage(tsStr, threadMsgID, msgText)
 	case tsStr != "":
@@ -1822,19 +1853,24 @@ func updatelastviewed(u *User, toUser *User, args []string, service string) {
 		return
 	}
 
+	br := u.currentBridge()
+	if br == nil {
+		return
+	}
+
 	if strings.Contains(args[0], "#") {
 		args[0] = strings.ReplaceAll(args[0], "#", "")
 
-		channelID := u.br.GetChannelID(u.ctx, args[0], u.br.GetMe().TeamID)
+		channelID := br.GetChannelID(u.ctx, args[0], br.GetMe().TeamID)
 		if channelID == "" {
 			u.MsgUser(toUser, "channel does not exist")
 			return
 		}
 
-		u.br.UpdateLastViewed(u.ctx, channelID)
+		br.UpdateLastViewed(u.ctx, channelID)
 		u.MsgUser(toUser, fmt.Sprintf("set viewed for %s", args[0]))
 	} else if updateUser, exists := u.Srv.HasUser(args[0]); exists && updateUser.Ghost {
-		err := u.br.UpdateLastViewedUser(u.ctx, updateUser.User)
+		err := br.UpdateLastViewedUser(u.ctx, updateUser.User)
 		if err != nil {
 			u.MsgUser(toUser, fmt.Sprintf("updatelastviewed for %#v failed: %s", updateUser.User, err))
 			return
@@ -2036,9 +2072,14 @@ func parseCommandString(line string) ([]string, error) {
 }
 
 func lastsent(u *User, toUser *User, args []string, service string) {
-	colorMode := u.br.BridgeConfig().ThreadContextColor
+	br := u.currentBridge()
+	if br == nil {
+		return
+	}
 
-	for _, line := range u.br.GetLastSentMsgs() {
+	colorMode := br.BridgeConfig().ThreadContextColor
+
+	for _, line := range br.GetLastSentMsgs() {
 		u.MsgUser(toUser, colorizeLastSentLine(colorMode, line))
 	}
 }
@@ -2072,6 +2113,11 @@ func channelHeader(u *User, toUser *User, args []string, service string) {
 		args = args[2:]
 	}
 
+	br := u.currentBridge()
+	if br == nil {
+		return
+	}
+
 	var channelID, channelName, dmNick string
 
 	DMUser, exists := u.Srv.HasUser(channel)
@@ -2079,11 +2125,11 @@ func channelHeader(u *User, toUser *User, args []string, service string) {
 	switch {
 	case strings.HasPrefix(channel, "#"):
 		channelName = strings.ReplaceAll(channel, "#", "")
-		channelID = u.br.GetChannelID(u.ctx, channelName, u.br.GetMe().TeamID)
+		channelID = br.GetChannelID(u.ctx, channelName, br.GetMe().TeamID)
 	case exists && DMUser.Ghost:
 		dmNick = DMUser.Nick
-		channelName = u.br.GetDMChannelName(u.User, DMUser.User)
-		channelID = u.br.GetChannelID(u.ctx, channelName, u.br.GetMe().TeamID)
+		channelName = br.GetDMChannelName(u.User, DMUser.User)
+		channelID = br.GetChannelID(u.ctx, channelName, br.GetMe().TeamID)
 	default:
 		showHelp()
 		return
@@ -2096,13 +2142,13 @@ func channelHeader(u *User, toUser *User, args []string, service string) {
 
 	switch cmd {
 	case "get":
-		currentHeader := u.br.Topic(u.ctx, channelID)
+		currentHeader := br.Topic(u.ctx, channelID)
 		u.MsgUser(toUser, channel+"'s channel header is: "+currentHeader)
 
 	case "set":
 		newHeader := strings.Join(args, " ")
 
-		err := u.br.SetTopic(u.ctx, channelID, newHeader)
+		err := br.SetTopic(u.ctx, channelID, newHeader)
 		if err != nil {
 			u.MsgUser(toUser, "failed to set header: "+err.Error())
 		} else {
@@ -2139,7 +2185,7 @@ func channelHeader(u *User, toUser *User, args []string, service string) {
 			return
 		}
 
-		currentHeader := u.br.Topic(u.ctx, channelID)
+		currentHeader := br.Topic(u.ctx, channelID)
 		newHeader := re.ReplaceAllString(currentHeader, replaceStr)
 
 		if newHeader == currentHeader {
@@ -2147,7 +2193,7 @@ func channelHeader(u *User, toUser *User, args []string, service string) {
 			return
 		}
 
-		err = u.br.SetTopic(u.ctx, channelID, newHeader)
+		err = br.SetTopic(u.ctx, channelID, newHeader)
 		if err != nil {
 			u.MsgUser(toUser, "failed to update header: "+err.Error())
 		} else {
@@ -2179,6 +2225,11 @@ func channelCmd(u *User, toUser *User, args []string, service string) {
 	cmd := strings.ToLower(args[0])
 	channelStr := args[1]
 
+	br := u.currentBridge()
+	if br == nil {
+		return
+	}
+
 	// Strip the '#' for API calls
 	channelName := strings.TrimPrefix(channelStr, "#")
 
@@ -2189,7 +2240,7 @@ func channelCmd(u *User, toUser *User, args []string, service string) {
 			channelType = args[2]
 		}
 
-		info, err := u.br.CreateChannel(u.ctx, channelName, channelType)
+		info, err := br.CreateChannel(u.ctx, channelName, channelType)
 		if err != nil {
 			u.MsgUser(toUser, "failed to create channel: "+err.Error())
 			return
@@ -2205,14 +2256,14 @@ func channelCmd(u *User, toUser *User, args []string, service string) {
 
 	case "info":
 		// Try to resolve it as a channel name first
-		channelID := u.br.GetChannelID(u.ctx, channelName, u.br.GetMe().TeamID)
+		channelID := br.GetChannelID(u.ctx, channelName, br.GetMe().TeamID)
 
 		// If that fails, assume the input is directly an ID
 		if channelID == "" {
 			channelID = channelName
 		}
 
-		info, err := u.br.GetChannel(u.ctx, channelID)
+		info, err := br.GetChannel(u.ctx, channelID)
 		if err != nil {
 			u.MsgUser(toUser, "failed to get channel info: "+err.Error())
 			return

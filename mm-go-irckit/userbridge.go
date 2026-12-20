@@ -5417,13 +5417,19 @@ func (u *User) saveGlobalLastEventTime(timestamp int64) {
 		return
 	}
 
-	db := u.getDB()
+	br := u.currentBridge()
+	if br == nil {
+		return
+	}
+
+	proto := br.Protocol()
+
+	db := u.getDB(proto)
 	if db == nil {
 		return
 	}
 
-	proto := u.currentProtocol()
-	bucket := u.dbBucketName()
+	bucket := u.dbBucketNameFor(proto)
 	bucketKey := string(bucket)
 
 	u.lastSavedEventMu.Lock()
@@ -5472,13 +5478,19 @@ func (u *User) getGlobalLastEventTime() int64 {
 		fromPrimary bool
 	)
 
-	db := u.getDB()
+	br := u.currentBridge()
+	if br == nil {
+		return 0
+	}
+
+	proto := br.Protocol()
+
+	db := u.getDB(proto)
 	if db == nil {
 		return 0
 	}
 
-	proto := u.currentProtocol()
-	bucket := u.dbBucketName()
+	bucket := u.dbBucketNameFor(proto)
 	protoKey := []byte("__global_last_event_" + proto + "__")
 
 	_ = db.View(func(tx *bolt.Tx) error {

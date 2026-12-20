@@ -148,7 +148,7 @@ func (s *Signal) handleGroupUpdate(msg *signalclient.Message) {
 			s.namesMu.Unlock()
 
 			evictRenamed := s.rebuildNames()
-			s.emitRenamedChannels(evictRenamed, g.ID)
+			s.emitRenamedChannels(mergeUniqueStrings(renamed, evictRenamed), g.ID)
 
 			return
 		}
@@ -181,6 +181,27 @@ func (s *Signal) handleGroupUpdate(msg *signalclient.Message) {
 	}
 
 	s.emitRenamedChannels(renamed, skipID)
+}
+
+func mergeUniqueStrings(a, b []string) []string {
+	out := make([]string, 0, len(a)+len(b))
+	seen := make(map[string]struct{}, len(a)+len(b))
+
+	for _, s := range a {
+		if _, ok := seen[s]; !ok {
+			seen[s] = struct{}{}
+			out = append(out, s)
+		}
+	}
+
+	for _, s := range b {
+		if _, ok := seen[s]; !ok {
+			seen[s] = struct{}{}
+			out = append(out, s)
+		}
+	}
+
+	return out
 }
 
 func (s *Signal) emitGroupMembershipDiff(groupID string, actor *bridge.UserInfo, oldMembers, newMembers []string) {
