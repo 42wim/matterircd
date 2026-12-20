@@ -566,11 +566,15 @@ func TestBoltDBGlobalEventAndRepliedSkipWhenBridgeNil(t *testing.T) {
 	u.br = nil
 	u.User = "alice"
 	u.addRepliedThread("ch1", "root1")
+	u.recordSeenID("ch1", "abcdef1234567890", true)
 
 	u.saveGlobalLastEventTime(1712345678901)
 	u.flushRepliedThreads()
+	u.flushShortIDs()
 
 	assert.Equal(t, int64(0), u.getGlobalLastEventTime())
+	assert.False(t, u.hasExactShortIDDB("ch1", "abcdef1234567890"))
+	assert.False(t, u.hasOtherIDWithPrefix("ch1", "abcd", "abcdef1234567890"))
 
 	// Confirm neither legacy nor mattermost buckets were created/written while u.br == nil.
 	err := db.View(func(tx *bolt.Tx) error {
@@ -580,4 +584,27 @@ func TestBoltDBGlobalEventAndRepliedSkipWhenBridgeNil(t *testing.T) {
 		return nil
 	})
 	assert.NoError(t, err)
+}
+
+func TestDispatchEventSafeWhenBridgeNil(t *testing.T) {
+	u, _ := newTestUserBridge(t, "", &replayTestBridge{})
+	u.br = nil
+
+	sender := &bridge.UserInfo{Nick: "bob", User: "bob-id"}
+	events := []*bridge.Event{
+		{Type: "channel_message", Data: &bridge.ChannelMessageEvent{ChannelID: "ch1", Sender: sender, Text: "hi"}},
+		{Type: "direct_message", Data: &bridge.DirectMessageEvent{ChannelID: "dm1", Sender: sender, Receiver: sender, Text: "hi"}},
+		{Type: "file_event", Data: &bridge.FileEvent{ChannelID: "ch1", Sender: sender}},
+		{Type: "channel_invite", Data: &bridge.ChannelInviteEvent{ChannelID: "ch1", Inviter: sender}},
+		{Type: "channel_create", Data: &bridge.ChannelCreateEvent{ChannelID: "ch1"}},
+		{Type: "channel_delete", Data: &bridge.ChannelDeleteEvent{ChannelID: "ch1"}},
+		{Type: "status_change", Data: &bridge.StatusChangeEvent{UserID: "bob-id", Status: statusOnline}},
+		{Type: "reaction_add", Data: &bridge.ReactionAddEvent{ChannelID: "ch1", Sender: sender, Reaction: "thumbsup"}},
+		{Type: "typing", Data: &bridge.TypingEvent{ChannelID: "ch1", Sender: sender}},
+	}
+
+	for _, ev := range events {
+		status, _ := u.dispatchEvent(ev)
+		assert.Equal(t, dispatchOK, status, ev.Type)
+	}
 }

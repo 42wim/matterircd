@@ -1944,7 +1944,7 @@ func (u *User) handleServiceBot(service string, toUser *User, msg string) {
 
 	// The generic bot can't tell which bridge to login to.
 	if protocol == "" {
-		u.MsgUser(toUser, "You're not logged in. Use /msg <mattermost|slack|matrix|msteams|googlechat|rocketchat|mastodon> login")
+		u.MsgUser(toUser, "You're not logged in. Use /msg <mattermost|slack|matrix|msteams|googlechat|rocketchat|signal|whatsapp|mastodon> login")
 		return
 	}
 

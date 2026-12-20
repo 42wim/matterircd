@@ -421,31 +421,45 @@ func (u *User) hasOtherIDWithPrefix(channelID, prefix, excludeID string) bool {
 		return false
 	}
 
-	db := u.getDB()
-	if db == nil {
-		return false
-	}
-
-	proto := u.currentProtocol()
-	if proto == "" {
+	db, proto, bucket, ok := u.currentShortIDTarget()
+	if !ok {
 		return false
 	}
 
 	if needBuildBloom {
-		return u.loadDBBloomAndCheck(db, proto, channelID, prefix, excludeID, ch, gen)
+		return u.loadDBBloomAndCheck(db, proto, bucket, channelID, prefix, excludeID, ch, gen)
 	}
 
-	return u.hasOtherIDInDB(db, proto, channelID, prefix, excludeID)
+	return u.hasOtherIDInDB(db, proto, bucket, channelID, prefix, excludeID)
 }
 
-func (u *User) hasOtherIDInDB(db *bolt.DB, proto, channelID, prefix, excludeID string) bool {
+func (u *User) currentShortIDTarget() (*bolt.DB, string, []byte, bool) {
+	br := u.currentBridge()
+	if br == nil {
+		return nil, "", nil, false
+	}
+
+	proto := br.Protocol()
+	if proto == "" {
+		return nil, "", nil, false
+	}
+
+	db := u.getDB(proto)
+	if db == nil {
+		return nil, "", nil, false
+	}
+
+	return db, proto, u.dbBucketNameFor(proto), true
+}
+
+func (u *User) hasOtherIDInDB(db *bolt.DB, proto string, bucket []byte, channelID, prefix, excludeID string) bool {
 	var found bool
 
 	prefixBytes := []byte(prefix)
 	excludeBytes := []byte(excludeID)
 
 	_ = db.View(func(tx *bolt.Tx) error {
-		b := u.seenChannelBucket(tx, proto, channelID)
+		b := seenChannelBucket(tx, bucket, proto, channelID)
 		if b == nil {
 			return nil
 		}
@@ -464,7 +478,7 @@ func (u *User) hasOtherIDInDB(db *bolt.DB, proto, channelID, prefix, excludeID s
 	return found
 }
 
-func (u *User) loadDBBloomAndCheck(db *bolt.DB, proto, channelID, prefix, excludeID string, ch *channelShortIDs, gen uint64) bool {
+func (u *User) loadDBBloomAndCheck(db *bolt.DB, proto string, bucket []byte, channelID, prefix, excludeID string, ch *channelShortIDs, gen uint64) bool {
 	var (
 		found        bool
 		empty        bool
@@ -475,7 +489,7 @@ func (u *User) loadDBBloomAndCheck(db *bolt.DB, proto, channelID, prefix, exclud
 	)
 
 	err := db.View(func(tx *bolt.Tx) error {
-		b := u.seenChannelBucket(tx, proto, channelID)
+		b := seenChannelBucket(tx, bucket, proto, channelID)
 		if b == nil {
 			empty = true
 			return nil
@@ -555,8 +569,8 @@ func (u *User) shortenThreadID(channelID, fullID string, length int, unicode boo
 	return fullID[offset:n]
 }
 
-func (u *User) seenChannelBucket(tx *bolt.Tx, proto, channelID string) *bolt.Bucket {
-	userBucket := tx.Bucket(u.dbBucketName())
+func seenChannelBucket(tx *bolt.Tx, bucket []byte, proto, channelID string) *bolt.Bucket {
+	userBucket := tx.Bucket(bucket)
 	if userBucket == nil {
 		return nil
 	}
@@ -667,13 +681,8 @@ func (u *User) collectShortIDMatches(channelID, prefix string) ([]string, bool) 
 }
 
 func (u *User) scanShortIDsDB(channelID, prefix string, addMatch func(string) bool) {
-	db := u.getDB()
-	if db == nil {
-		return
-	}
-
-	proto := u.currentProtocol()
-	if proto == "" {
+	db, proto, bucket, ok := u.currentShortIDTarget()
+	if !ok {
 		return
 	}
 
@@ -691,7 +700,7 @@ func (u *User) scanShortIDsDB(channelID, prefix string, addMatch func(string) bo
 	}
 
 	_ = db.View(func(tx *bolt.Tx) error {
-		userBucket := tx.Bucket(u.dbBucketName())
+		userBucket := tx.Bucket(bucket)
 		if userBucket == nil {
 			return nil
 		}
@@ -765,13 +774,8 @@ func (u *User) hasExactShortIDMemoryLocked(channelID, id string) bool {
 }
 
 func (u *User) hasExactShortIDDB(channelID, id string) bool {
-	db := u.getDB()
-	if db == nil {
-		return false
-	}
-
-	proto := u.currentProtocol()
-	if proto == "" {
+	db, proto, bucket, ok := u.currentShortIDTarget()
+	if !ok {
 		return false
 	}
 
@@ -779,7 +783,7 @@ func (u *User) hasExactShortIDDB(channelID, id string) bool {
 	found := false
 
 	_ = db.View(func(tx *bolt.Tx) error {
-		userBucket := tx.Bucket(u.dbBucketName())
+		userBucket := tx.Bucket(bucket)
 		if userBucket == nil {
 			return nil
 		}
@@ -1071,14 +1075,8 @@ func (u *User) flushShortIDs() {
 		return
 	}
 
-	db := u.getDB()
-	if db == nil {
-		u.finishShortIDFlush(pending, nil, false)
-		return
-	}
-
-	proto := u.currentProtocol()
-	if proto == "" {
+	db, proto, bucket, ok := u.currentShortIDTarget()
+	if !ok {
 		u.finishShortIDFlush(pending, nil, false)
 		return
 	}
@@ -1086,7 +1084,7 @@ func (u *User) flushShortIDs() {
 	var pruned map[string]struct{}
 
 	err := db.Update(func(tx *bolt.Tx) error {
-		userBucket, err2 := tx.CreateBucketIfNotExists(u.dbBucketName())
+		userBucket, err2 := tx.CreateBucketIfNotExists(bucket)
 		if err2 != nil {
 			return err2
 		}
