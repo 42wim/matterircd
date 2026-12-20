@@ -3,6 +3,7 @@ package slack
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -574,4 +575,99 @@ func TestSlackSelfDMBotEditAndDisconnectedGuards(t *testing.T) {
 
 	sc.MarkAuthExpired()
 	assert.False(t, sc.Connected())
+}
+
+func TestSlackFormatQuotedPostPreservesAttachmentSpaces(t *testing.T) {
+	s := &Slack{
+		cfg: loadTestSlackConfig(t, ""),
+	}
+
+	// Fallback-only attachment must preserve spaces rather than applying sanitizeSlackNick dots.
+	fallbackOnly := &slack.Msg{
+		Attachments: []slack.Attachment{
+			{Fallback: "Build failed on master branch"},
+		},
+	}
+	assert.Equal(t, "Build failed on master branch", s.formatQuotedPostText(fallbackOnly))
+
+	// Text attachment must also preserve spaces and formatting cleanly.
+	withText := &slack.Msg{
+		Attachments: []slack.Attachment{
+			{Text: "Deployment finished for prod cluster"},
+		},
+	}
+	assert.Equal(t, "Deployment finished for prod cluster", s.formatQuotedPostText(withText))
+}
+
+func TestSlackResolveNickEvictsStaleRenameEntry(t *testing.T) {
+	cfg := loadTestSlackConfig(t, "")
+	rc := cfg.Current()
+
+	s := &Slack{
+		cfg:        cfg,
+		userByNick: make(map[string]string),
+		nickByUser: make(map[string]string),
+	}
+
+	u1 := &slack.User{ID: "U1", Name: "alice"}
+	assert.Equal(t, "alice", s.resolveSlackNick(u1, rc))
+
+	// U1 renames to alicia; old "alice" mapping must be released.
+	u1Renamed := &slack.User{ID: "U1", Name: "alicia"}
+	assert.Equal(t, "alicia", s.resolveSlackNick(u1Renamed, rc))
+
+	// U2 claiming "alice" must NOT collide with U1's stale nick.
+	u2 := &slack.User{ID: "U2", Name: "alice"}
+	assert.Equal(t, "alice", s.resolveSlackNick(u2, rc))
+
+	s.RLock()
+	assert.Equal(t, "U2", s.userByNick["alice"])
+	assert.Equal(t, "U1", s.userByNick["alicia"])
+	s.RUnlock()
+}
+
+func TestSlackResolveBotEditsAppPostsAndTypingCacheBound(t *testing.T) {
+	cfg := loadTestSlackConfig(t, "")
+	sc := slackclient.New(slackclient.Credentials{Token: "xoxb-test"})
+	s := &Slack{
+		cfg:        cfg,
+		sc:         sc,
+		userByNick: make(map[string]string),
+		nickByUser: make(map[string]string),
+	}
+
+	// Bot edit via message_changed resolves ghost without polluting slackclient user cache.
+	ghost, ok := s.resolveSlackPostGhost(&slack.MessageEvent{
+		Msg: slack.Msg{Channel: "C1", SubType: subTypeMessageChanged},
+		SubMessage: &slack.Msg{
+			SubType:  subTypeBotMessage,
+			BotID:    "B_DEPLOY",
+			Username: "deploy-bot",
+		},
+	})
+	assert.True(t, ok)
+	assert.Equal(t, "deploy-bot", ghost.Nick)
+	assert.Nil(t, sc.GetUser("B_DEPLOY"))
+
+	// Modern Slack app message with BotProfile (empty User/Username) resolves app name.
+	appGhost := s.msgAuthorGhost(t.Context(), &slack.Msg{
+		BotProfile: &slack.BotProfile{ID: "B_APP", Name: "PagerDuty"},
+	})
+	assert.Equal(t, "PagerDuty", appGhost.Nick)
+	assert.Equal(t, "B_APP", appGhost.User)
+
+	// allowSendTyping debounces within 4s and stays bounded by slackTypingCacheSize.
+	assert.True(t, s.allowSendTyping("#general", 100))
+	assert.False(t, s.allowSendTyping("#general", 103))
+	assert.True(t, s.allowSendTyping("#general", 104))
+
+	for i := range slackTypingCacheSize + 100 {
+		_ = s.allowSendTyping(fmt.Sprintf("#chan-%d", i), 200)
+	}
+
+	s.typingMu.Lock()
+	cacheLen := s.lastTypingSent.Len()
+	s.typingMu.Unlock()
+
+	assert.Equal(t, slackTypingCacheSize, cacheLen)
 }

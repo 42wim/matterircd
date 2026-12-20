@@ -4622,7 +4622,7 @@ func (u *User) serviceForPass(pass []string) string {
 func (u *User) openBridge(protocol string, eventChan chan *bridge.Event, onSynced func(), onWsError func(error)) (bridge.Bridger, error) {
 	switch protocol {
 	case serviceMastodon:
-		return mastodon.New(u.cfg, u.Credentials, eventChan, onSynced)
+		return mastodon.New(u.cfg, u.Credentials, eventChan, onSynced, onWsError)
 	case serviceMatrix:
 		br, _, err := matrix.New(u.ctx, u.cfg, u.Credentials, eventChan, onSynced, onWsError)
 
