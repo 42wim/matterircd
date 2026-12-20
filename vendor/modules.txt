@@ -129,32 +129,32 @@ github.com/jpillora/backoff
 # github.com/kenshaw/emoji v0.6.2
 ## explicit; go 1.22
 github.com/kenshaw/emoji
-# github.com/matterbridge/googlechatclient v0.0.0-20261220095235-71d08340fa1f
+# github.com/matterbridge/googlechatclient v0.0.0-20261220201834-7665b1f67ed8
 ## explicit; go 1.26.2
 github.com/matterbridge/googlechatclient
 # github.com/matterbridge/logrus-prefixed-formatter v0.5.3-0.20200523233437-d971309a77ba
 ## explicit
 github.com/matterbridge/logrus-prefixed-formatter
-# github.com/matterbridge/matrixclient v0.0.0-20261219093730-b4c745c9ba9e
+# github.com/matterbridge/matrixclient v0.0.0-20261220202650-5259f2c3c7b7
 ## explicit; go 1.26.0
 github.com/matterbridge/matrixclient
 github.com/matterbridge/matrixclient/e2ee
-# github.com/matterbridge/matterclient v0.0.0-20261219214543-9abff6f0accf
+# github.com/matterbridge/matterclient v0.0.0-20261220202237-4f5f09849442
 ## explicit; go 1.26.2
 github.com/matterbridge/matterclient
-# github.com/matterbridge/msteamsclient v0.0.0-20261220094807-09b443c95796
+# github.com/matterbridge/msteamsclient v0.0.0-20261220201740-b21f5afb7450
 ## explicit; go 1.26.2
 github.com/matterbridge/msteamsclient
-# github.com/matterbridge/rocketchatclient v0.0.0-20261219222930-f49050cecfb5
+# github.com/matterbridge/rocketchatclient v0.0.0-20261220201632-52c773f8b5f9
 ## explicit; go 1.26.2
 github.com/matterbridge/rocketchatclient
-# github.com/matterbridge/signalclient v0.0.0-20261220095113-cbf5e8239a8b
+# github.com/matterbridge/signalclient v0.0.0-20261220201932-bc68bdc00d0a
 ## explicit; go 1.26.0
 github.com/matterbridge/signalclient
-# github.com/matterbridge/slackclient v0.0.0-20261219093108-49ae020db342
+# github.com/matterbridge/slackclient v0.0.0-20261220202141-d00418d1f0d1
 ## explicit; go 1.26.2
 github.com/matterbridge/slackclient
-# github.com/matterbridge/whatsappclient v0.0.0-20261220095007-f3685841130b
+# github.com/matterbridge/whatsappclient v0.0.0-20261220202420-8df04f688981
 ## explicit; go 1.26.0
 github.com/matterbridge/whatsappclient
 # github.com/mattermost/go-i18n v1.11.1-0.20211013152124-5c415071e404

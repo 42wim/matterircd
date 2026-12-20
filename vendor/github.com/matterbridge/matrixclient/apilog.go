@@ -101,16 +101,21 @@ type apiLogTransport struct {
 	authToken     *atomic.Pointer[string]
 }
 
-func newAPILogTransport(next http.RoundTripper, logger *logrus.Entry, syncDuration *atomic.Int64, authToken *atomic.Pointer[string]) http.RoundTripper {
+func newAPILogTransport(next http.RoundTripper, logger *logrus.Entry, syncDuration *atomic.Int64, authToken ...*atomic.Pointer[string]) http.RoundTripper {
 	if next == nil {
 		next = http.DefaultTransport
+	}
+
+	var tok *atomic.Pointer[string]
+	if len(authToken) > 0 {
+		tok = authToken[0]
 	}
 
 	return &apiLogTransport{
 		next:         next,
 		logger:       logger,
 		syncDuration: syncDuration,
-		authToken:    authToken,
+		authToken:    tok,
 	}
 }
 
