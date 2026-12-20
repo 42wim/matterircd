@@ -463,15 +463,47 @@ func (r *RocketChat) emitReaction(ev *rocketchatclient.ReactionEvent, sender, re
 	})
 }
 
+const handlerCallTimeout = 10 * time.Second
+
+func (r *RocketChat) getUserBounded(userID string) *bridge.UserInfo {
+	if userID == "" {
+		return nil
+	}
+
+	if u, ok := r.rc.User(userID); ok {
+		return r.toBridgeUser(u)
+	}
+
+	ctx, cancel := context.WithTimeout(r.ctx, handlerCallTimeout)
+	defer cancel()
+
+	return r.GetUser(ctx, userID)
+}
+
+func (r *RocketChat) getUserByUsernameBounded(username string) *bridge.UserInfo {
+	if username == "" {
+		return nil
+	}
+
+	if u, ok := r.rc.UserByUsername(username); ok {
+		return r.toBridgeUser(u)
+	}
+
+	ctx, cancel := context.WithTimeout(r.ctx, handlerCallTimeout)
+	defer cancel()
+
+	return r.GetUserByUsername(ctx, username)
+}
+
 func (r *RocketChat) reactionSender(ev *rocketchatclient.ReactionEvent) *bridge.UserInfo {
 	if ev.UserID != "" {
-		if u := r.GetUser(r.ctx, ev.UserID); u != nil {
+		if u := r.getUserBounded(ev.UserID); u != nil {
 			return u
 		}
 	}
 
 	if ev.Username != "" {
-		if u := r.GetUserByUsername(r.ctx, ev.Username); u != nil {
+		if u := r.getUserByUsernameBounded(ev.Username); u != nil {
 			return u
 		}
 	}
@@ -568,7 +600,7 @@ func (r *RocketChat) OnMember(ev *rocketchatclient.MemberEvent) {
 
 	var actor *bridge.UserInfo
 	if ev.Sender != "" {
-		actor = r.GetUser(r.ctx, ev.Sender)
+		actor = r.getUserBounded(ev.Sender)
 	}
 
 	if actor == nil {
@@ -603,13 +635,13 @@ func (r *RocketChat) memberTargetUser(ev *rocketchatclient.MemberEvent) *bridge.
 	}
 
 	if ev.UserID != "" {
-		if u := r.GetUser(r.ctx, ev.UserID); u != nil {
+		if u := r.getUserBounded(ev.UserID); u != nil {
 			return u
 		}
 	}
 
 	if ev.Username != "" {
-		if u := r.GetUserByUsername(r.ctx, ev.Username); u != nil {
+		if u := r.getUserByUsernameBounded(ev.Username); u != nil {
 			return u
 		}
 	}
@@ -1221,7 +1253,10 @@ func (r *RocketChat) withParentPrefix(parentID, text string) string {
 		return strings.TrimRight(text, "\n") + cached
 	}
 
-	parentMsg, err := r.rc.ResolveMessage(r.ctx, parentID)
+	ctx, cancel := context.WithTimeout(r.ctx, handlerCallTimeout)
+	defer cancel()
+
+	parentMsg, err := r.rc.ResolveMessage(ctx, parentID)
 	if err != nil || parentMsg == nil {
 		return text
 	}
@@ -1286,7 +1321,7 @@ func (r *RocketChat) sendEvent(ev *bridge.Event) {
 
 func (r *RocketChat) senderInfo(ref rocketchatclient.UserRef) *bridge.UserInfo {
 	if ref.ID != "" {
-		if u := r.GetUser(r.ctx, ref.ID); u != nil {
+		if u := r.getUserBounded(ref.ID); u != nil {
 			return u
 		}
 	}
@@ -1435,6 +1470,44 @@ func (r *RocketChat) ChannelUserPrefix(channelID, userID string) string {
 	return ""
 }
 
+func extractDMPeerFromRoomID(roomID, meID string) (string, bool) {
+	if meID == "" || len(roomID) != 2*len(meID) {
+		return "", false
+	}
+
+	if peer, ok := strings.CutPrefix(roomID, meID); ok {
+		return peer, true
+	}
+
+	if peer, ok := strings.CutSuffix(roomID, meID); ok {
+		return peer, true
+	}
+
+	return "", false
+}
+
+func isSelfDMRoom(room *rocketchatclient.Room, meID string) bool {
+	if room == nil || meID == "" {
+		return false
+	}
+
+	if len(room.UIDs) == 1 && room.UIDs[0] == meID {
+		return true
+	}
+
+	if len(room.UIDs) == 2 && room.UIDs[0] == meID && room.UIDs[1] == meID {
+		return true
+	}
+
+	if len(room.UIDs) == 0 {
+		peer, ok := extractDMPeerFromRoomID(room.ID, meID)
+
+		return ok && peer == meID
+	}
+
+	return false
+}
+
 func (r *RocketChat) isOneToOneDM(room *rocketchatclient.Room) bool {
 	if room == nil || room.Type != rocketchatclient.RoomTypeDirect {
 		return false
@@ -1444,7 +1517,21 @@ func (r *RocketChat) isOneToOneDM(room *rocketchatclient.Room) bool {
 		return true
 	}
 
-	return len(room.UIDs) == 1 && room.UIDs[0] == r.rc.UserID()
+	meID := r.rc.UserID()
+	if len(room.UIDs) == 1 {
+		return room.UIDs[0] == meID
+	}
+
+	if len(room.UIDs) > 2 || room.UsersCount > 2 || len(room.Usernames) > 2 {
+		return false
+	}
+
+	// subscriptions-changed can arrive before rooms-changed, leaving UIDs empty.
+	if _, ok := extractDMPeerFromRoomID(room.ID, meID); ok {
+		return true
+	}
+
+	return room.UsersCount == 0 && len(room.Usernames) == 0 && room.Name != "" && !strings.Contains(room.Name, ",")
 }
 
 func (r *RocketChat) channelType(room *rocketchatclient.Room) string {
@@ -1558,7 +1645,7 @@ func (r *RocketChat) dmPeerID(room *rocketchatclient.Room) (string, bool) {
 	}
 
 	meID := r.rc.UserID()
-	if len(room.UIDs) == 1 && room.UIDs[0] == meID {
+	if isSelfDMRoom(room, meID) {
 		return meID, true
 	}
 
@@ -1566,6 +1653,10 @@ func (r *RocketChat) dmPeerID(room *rocketchatclient.Room) (string, bool) {
 		if uid != meID {
 			return uid, true
 		}
+	}
+
+	if len(room.UIDs) == 0 {
+		return extractDMPeerFromRoomID(room.ID, meID)
 	}
 
 	return "", false
@@ -1581,7 +1672,7 @@ func (r *RocketChat) dmPeer(room *rocketchatclient.Room) *bridge.UserInfo {
 		return r.GetMe()
 	}
 
-	return r.GetUser(r.ctx, peerID)
+	return r.getUserBounded(peerID)
 }
 
 func (r *RocketChat) Protocol() string {
@@ -1997,12 +2088,22 @@ func (r *RocketChat) GetDMChannelID(ctx context.Context, userID string) string {
 			continue
 		}
 
-		if userID == meID && len(room.UIDs) == 1 && room.UIDs[0] == meID {
-			return room.ID
+		if userID == meID {
+			if isSelfDMRoom(room, meID) {
+				return room.ID
+			}
+
+			continue
 		}
 
 		if slices.Contains(room.UIDs, userID) && slices.Contains(room.UIDs, meID) {
 			return room.ID
+		}
+
+		if len(room.UIDs) == 0 {
+			if peerID, ok := extractDMPeerFromRoomID(room.ID, meID); ok && peerID == userID {
+				return room.ID
+			}
 		}
 	}
 
@@ -2026,7 +2127,7 @@ func (r *RocketChat) GetDMUser(ctx context.Context, channelName string) *bridge.
 		return nil
 	}
 
-	return r.dmPeer(room)
+	return r.dmPeer(room) //nolint:contextcheck // Uses bounded bridge context for user lookup.
 }
 
 func (r *RocketChat) GetDMUserIDs(channelName string) (string, string, bool) {
@@ -2354,7 +2455,7 @@ func (r *RocketChat) GetPosts(ctx context.Context, channelID string, limit int) 
 		return []*bridge.Event{}
 	}
 
-	return r.msgsToEvents(msgs, "scrollback", 0)
+	return r.msgsToEvents(msgs, "scrollback", 0) //nolint:contextcheck // Uses bounded bridge context inside event conversion.
 }
 
 func (r *RocketChat) GetPostChannelID(ctx context.Context, postID string) string {
@@ -2427,7 +2528,7 @@ func (r *RocketChat) GetPostThread(ctx context.Context, postID string) []*bridge
 		return []*bridge.Event{}
 	}
 
-	return r.msgsToEvents(msgs, "details", 0)
+	return r.msgsToEvents(msgs, "details", 0) //nolint:contextcheck // Uses bounded bridge context inside event conversion.
 }
 
 func (r *RocketChat) GetReplayEvents(ctx context.Context, channelID string, since int64) []*bridge.Event {
@@ -2470,7 +2571,7 @@ func (r *RocketChat) historySince(ctx context.Context, channelID string, since i
 		return nil
 	}
 
-	return r.msgsToEvents(msgs, eventType, since)
+	return r.msgsToEvents(msgs, eventType, since) //nolint:contextcheck // Uses bounded bridge context inside event conversion.
 }
 
 func (r *RocketChat) SearchPosts(ctx context.Context, search string) []*bridge.Event {
@@ -2501,7 +2602,7 @@ func (r *RocketChat) SearchPosts(ctx context.Context, search string) []*bridge.E
 		return cmp.Compare(a.ID, b.ID)
 	})
 
-	return r.msgsToEvents(all, "search", 0)
+	return r.msgsToEvents(all, "search", 0) //nolint:contextcheck // Uses bounded bridge context inside event conversion.
 }
 
 // searchScopedChannel handles optional "#channel <query>" searches because Rocket.Chat chat.search requires a roomId.
@@ -2529,7 +2630,7 @@ func (r *RocketChat) searchScopedChannel(ctx context.Context, query string) ([]*
 		return []*bridge.Event{}, true
 	}
 
-	return r.msgsToEvents(msgs, "search", 0), true
+	return r.msgsToEvents(msgs, "search", 0), true //nolint:contextcheck // Uses bounded bridge context inside event conversion.
 }
 
 func (r *RocketChat) collectSearchMatches(ctx context.Context, roomIDs []string, query string) []rocketchatclient.Message {
@@ -2704,9 +2805,10 @@ func (r *RocketChat) Invite(ctx context.Context, channelID, username string) err
 }
 
 func (r *RocketChat) Join(ctx context.Context, channelName string) (string, string, error) {
-	channelID := r.GetChannelID(ctx, channelName, "")
+	cleanName := strings.TrimPrefix(channelName, "#")
+	channelID := r.GetChannelID(ctx, "#"+cleanName, "")
 
-	room, err := r.rc.JoinChannel(ctx, channelID, channelName)
+	room, err := r.rc.JoinChannel(ctx, channelID, cleanName)
 	if err != nil {
 		return "", "", err
 	}
@@ -2864,7 +2966,7 @@ func (r *RocketChat) recordSent(ctx context.Context, channelID, msgID, parentID,
 	}
 
 	if !r.cfg.RocketChat().HideReplies {
-		summary = r.withParentPrefix(parentID, summary)
+		summary = r.withParentPrefix(parentID, summary) //nolint:contextcheck // Uses bounded bridge context inside reaction formatting.
 	}
 
 	r.msgLastSentCache.Add(parentID, name+": "+summary)

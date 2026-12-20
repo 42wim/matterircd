@@ -3,10 +3,13 @@
 package matrix
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
+	"crypto/tls"
 	"encoding/hex"
 	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
 	"time"
@@ -25,31 +28,79 @@ func storeHash(s string) string {
 	return hex.EncodeToString(sum[:8])
 }
 
-// storeName names the key database of an account by hash to keep the path safe.
-// Token logins use the stable user and device the token belongs to, as the
-// token itself changes when replaced.
-func (m *Matrix) storeName(cred bridge.Credentials) (string, error) {
-	if cred.Token == "" {
-		return storeHash(cred.Login + "@" + cred.Server), nil
+func resolveE2EEDBPath(dir, primaryKey, legacyKey string) string {
+	primaryPath := filepath.Join(dir, storeHash(primaryKey)+".db")
+	if legacyKey != "" && legacyKey != primaryKey {
+		legacyPath := filepath.Join(dir, storeHash(legacyKey)+".db")
+
+		_, err := os.Stat(legacyPath)
+		if err == nil {
+			_, primaryErr := os.Stat(primaryPath)
+			if os.IsNotExist(primaryErr) {
+				return legacyPath
+			}
+		}
 	}
 
-	mc, err := mautrix.NewClient(cred.Server, "", cred.Token)
-	if err != nil {
-		return "", fmt.Errorf("matrix: cannot look up token owner: %w", err)
-	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-
-	resp, err := mc.Whoami(ctx)
-	if err != nil {
-		return "", fmt.Errorf("matrix: cannot look up token owner: %w", err)
-	}
-
-	return storeHash(resp.UserID.String() + "/" + resp.DeviceID.String() + "@" + cred.Server), nil
+	return primaryPath
 }
 
-func (m *Matrix) encryptionOptions(cred bridge.Credentials) ([]matrixclient.Option, error) {
+func ensureSecureE2EEDBFile(dbPath string) {
+	f, err := os.OpenFile(dbPath, os.O_CREATE|os.O_RDWR, 0o600)
+	if err == nil {
+		_ = f.Close()
+	}
+
+	err = os.Chmod(dbPath, 0o600)
+	if err != nil {
+		logger.Warnf("matrix: failed to tighten permissions on %s: %s", dbPath, err)
+	}
+}
+
+// storeKeys derives the primary (and optional legacy) key-database identifiers
+// for an account. Token logins use the stable user and device the token belongs
+// to, as the token itself changes when replaced.
+func (m *Matrix) storeKeys(ctx context.Context, cred bridge.Credentials, normalizedServer string, skipTLSVerify bool) (string, string, error) {
+	if cred.Token == "" {
+		primary := cred.Login + "@" + normalizedServer
+		legacy := cred.Login + "@" + cred.Server
+
+		return primary, legacy, nil
+	}
+
+	mc, err := mautrix.NewClient(normalizedServer, "", cred.Token)
+	if err != nil {
+		return "", "", fmt.Errorf("matrix: cannot look up token owner: %w", err)
+	}
+
+	if skipTLSVerify {
+		var transport *http.Transport
+		if dt, ok := http.DefaultTransport.(*http.Transport); ok {
+			transport = dt.Clone()
+		} else {
+			transport = &http.Transport{}
+		}
+
+		transport.TLSClientConfig = &tls.Config{
+			InsecureSkipVerify: true, //nolint:gosec // Explicitly configured via SkipTLSVerify.
+		}
+		mc.Client = &http.Client{Transport: transport}
+	}
+
+	whoamiCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+
+	resp, err := mc.Whoami(whoamiCtx)
+	if err != nil {
+		return "", "", fmt.Errorf("matrix: cannot look up token owner: %w", err)
+	}
+
+	prefix := resp.UserID.String() + "/" + resp.DeviceID.String() + "@"
+
+	return prefix + normalizedServer, prefix + cred.Server, nil
+}
+
+func (m *Matrix) encryptionOptions(ctx context.Context, cred bridge.Credentials) ([]matrixclient.Option, error) {
 	mxCfg := m.cfg.Matrix()
 	if mxCfg.EncryptionDir == "" || mxCfg.EncryptionPickleKey == "" {
 		logger.Info("matrix: end-to-end encryption NOT ENABLED - EncryptionDir and EncryptionPickleKey must both be set")
@@ -64,12 +115,21 @@ func (m *Matrix) encryptionOptions(cred bridge.Credentials) ([]matrixclient.Opti
 		return nil, nil
 	}
 
-	name, err := m.storeName(cred)
+	chmodErr := os.Chmod(mxCfg.EncryptionDir, 0o700)
+	if chmodErr != nil {
+		logger.Warnf("matrix: failed to tighten permissions on %s: %s", mxCfg.EncryptionDir, chmodErr)
+	}
+
+	server := cmp.Or(cred.Server, mxCfg.DefaultServer)
+	normalizedServer := normalizeMatrixServer(server, mxCfg.Insecure)
+
+	primaryKey, legacyKey, err := m.storeKeys(ctx, cred, normalizedServer, mxCfg.SkipTLSVerify)
 	if err != nil {
 		return nil, err
 	}
 
-	dbPath := filepath.Join(mxCfg.EncryptionDir, name+".db")
+	dbPath := resolveE2EEDBPath(mxCfg.EncryptionDir, primaryKey, legacyKey)
+	ensureSecureE2EEDBFile(dbPath)
 
 	return []matrixclient.Option{e2ee.Factory(e2ee.Config{
 		DBPath:    dbPath,

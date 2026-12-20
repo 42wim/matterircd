@@ -1,10 +1,16 @@
 package googlechat
 
 import (
+	"fmt"
+	"os"
+	"path/filepath"
 	"testing"
 
+	"github.com/42wim/matterircd/bridge"
 	"github.com/42wim/matterircd/config"
+	lru "github.com/hashicorp/golang-lru/v2"
 	"github.com/matterbridge/googlechatclient"
+	"github.com/spf13/pflag"
 	"github.com/stretchr/testify/assert"
 )
 
@@ -25,6 +31,111 @@ func TestGoogleChatBuildReactionReplySuffixSkipsWhenHidden(t *testing.T) {
 	parentUser, suffix := g.buildReactionReplySuffix("msg-1", &googlechatclient.ChatMessage{ContentText: "hello"}, rc)
 	assert.Nil(t, parentUser)
 	assert.Empty(t, suffix)
+}
+
+func TestGoogleChatRewriteIncomingMentions(t *testing.T) {
+	g := &GoogleChat{
+		nickByID: map[string]string{
+			"u1": "Al_Smith",
+			"u2": "alice",
+			"u3": "alice_j",
+		},
+	}
+
+	// Duplicate mentions and nick-prefixed DisplayName must not double-rewrite.
+	got := g.rewriteIncomingMentions("hey @Al and @Al!", []googlechatclient.Mention{
+		{UserID: "u1", DisplayName: "Al"},
+		{UserID: "u1", DisplayName: "Al"},
+	})
+	assert.Equal(t, "hey @Al_Smith and @Al_Smith!", got)
+
+	// Must not corrupt substrings inside other words or already-longer @handles.
+	got = g.rewriteIncomingMentions("Also @Alice and Al saw it", []googlechatclient.Mention{
+		{UserID: "u1", DisplayName: "Al"},
+	})
+	assert.Equal(t, "Also @Alice and @Al_Smith saw it", got)
+
+	// Longest DisplayName matches first when one name prefixes another.
+	got = g.rewriteIncomingMentions("Hi @Alice Jones and @Alice!", []googlechatclient.Mention{
+		{UserID: "u2", DisplayName: "Alice"},
+		{UserID: "u3", DisplayName: "Alice Jones"},
+	})
+	assert.Equal(t, "Hi @alice_j and @alice!", got)
+}
+
+func TestGoogleChatAllowTypingSendBounded(t *testing.T) {
+	g := &GoogleChat{}
+
+	assert.True(t, g.allowTypingSend("@@p1", 1000))
+	assert.False(t, g.allowTypingSend("@@p1", 2000))
+	assert.True(t, g.allowTypingSend("@@p1", 5000))
+
+	for i := range 500 {
+		assert.True(t, g.allowTypingSend(fmt.Sprintf("@@post-%d", i), int64(10000+i)))
+	}
+
+	g.lastTypingMu.Lock()
+	size := len(g.lastTypingSent)
+	g.lastTypingMu.Unlock()
+
+	assert.LessOrEqual(t, size, 256)
+}
+
+func TestGoogleChatHandlePostDeletedDoesNotMutateSharedPost(t *testing.T) {
+	parentCache, _ := lru.New[string, CachedPost](16)
+	metaCache, _ := lru.New[string, msgMeta](16)
+	evCh := make(chan *bridge.Event, 4)
+
+	cfgPath := filepath.Join(t.TempDir(), "matterircd.toml")
+
+	err := os.WriteFile(cfgPath, nil, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := config.Load(cfgPath, pflag.NewFlagSet("test", pflag.ContinueOnError))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	gc := googlechatclient.New(googlechatclient.Credentials{})
+	_ = gc.Logout(t.Context())
+
+	g := &GoogleChat{
+		gc:             gc,
+		cfg:            cfg,
+		ctx:            t.Context(),
+		eventChan:      evCh,
+		msgParentCache: parentCache,
+		msgMetaCache:   metaCache,
+		nickByID:       map[string]string{"u1": "alice"},
+	}
+
+	encodedID := encodeGoogleChatID("raw-post-1")
+	parentCache.Add(encodedID, CachedPost{ReplyMsg: "cached gchat body"})
+
+	sharedPost := &googlechatclient.ChatMessage{
+		ID:             "raw-post-1",
+		ConversationID: "space/AAA",
+		FromID:         "u1",
+		DisplayName:    "Alice",
+		ContentText:    "",
+	}
+
+	g.handlePostDeleted(&googlechatclient.Message{Post: sharedPost})
+	assert.Empty(t, sharedPost.ContentText)
+
+	select {
+	case ev := <-evCh:
+		cm, ok := ev.Data.(*bridge.ChannelMessageEvent)
+		if !ok {
+			t.Fatalf("expected ChannelMessageEvent, got %T", ev.Data)
+		}
+
+		assert.Contains(t, cm.Text, "cached gchat body")
+	default:
+		t.Fatal("expected post_deleted event")
+	}
 }
 
 func BenchmarkHasGoogleChatBroadcastMentionPlain(b *testing.B) {

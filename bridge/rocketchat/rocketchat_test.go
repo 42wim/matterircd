@@ -790,3 +790,124 @@ func TestRocketChatUsersListFiltersInactiveUsers(t *testing.T) {
 	assert.Equal(t, "omitted", byID["uOmitted"])
 	assert.NotContains(t, byID, "uInactive")
 }
+
+func TestRocketChatSelfDMAndSyntheticDMClassification(t *testing.T) {
+	rc := newTestBridgeWithUsersList(t, func(w http.ResponseWriter, _ *http.Request) {
+		writeJSON(t, w, map[string]any{
+			testFieldSuccess: true,
+			"total":          2,
+			"users": []map[string]any{
+				{testFieldID: testUserMeID, testFieldUsername: testUserMeNick, testFieldName: testUserMeName, testFieldActive: true},
+				{testFieldID: testUserAliceID, testFieldUsername: testUserAlice, testFieldName: "Alice", testFieldActive: true},
+			},
+		})
+	})
+
+	// B1: With only a 1:1 DM with Alice cached, GetDMChannelID for self must NOT return Alice's DM.
+	assert.Equal(t, testDMRoomID, rc.GetDMChannelID(t.Context(), testUserAliceID))
+	assert.Empty(t, rc.GetDMChannelID(t.Context(), testUserMeID))
+
+	// Self-DM helper checks for both [me] and [me, me] representations.
+	assert.True(t, isSelfDMRoom(&rocketchatclient.Room{ID: "self1", Type: rocketchatclient.RoomTypeDirect, UIDs: []string{testUserMeID}}, testUserMeID))
+	assert.True(t, isSelfDMRoom(&rocketchatclient.Room{ID: "self2", Type: rocketchatclient.RoomTypeDirect, UIDs: []string{testUserMeID, testUserMeID}}, testUserMeID))
+	assert.False(t, isSelfDMRoom(&rocketchatclient.Room{ID: testDMRoomID, Type: rocketchatclient.RoomTypeDirect, UIDs: []string{testUserMeID, testUserAliceID}}, testUserMeID))
+
+	peerID, ok := rc.dmPeerID(&rocketchatclient.Room{ID: "self2", Type: rocketchatclient.RoomTypeDirect, UIDs: []string{testUserMeID, testUserMeID}})
+	assert.True(t, ok)
+	assert.Equal(t, testUserMeID, peerID)
+
+	// Synthetic DM room from subscriptions-changed arriving before rooms-changed (UIDs empty).
+	syntheticDM := &rocketchatclient.Room{
+		ID:   testUserMeID + "uBb",
+		Type: rocketchatclient.RoomTypeDirect,
+		Name: "bob",
+	}
+	assert.True(t, rc.isOneToOneDM(syntheticDM))
+
+	peerID, ok = rc.dmPeerID(syntheticDM)
+	assert.True(t, ok)
+	assert.Equal(t, "uBb", peerID)
+
+	groupDM := &rocketchatclient.Room{
+		ID:         "GROUPDM1234567890",
+		Type:       rocketchatclient.RoomTypeDirect,
+		Name:       "alice, bob",
+		UsersCount: 3,
+	}
+	assert.False(t, rc.isOneToOneDM(groupDM))
+}
+
+func TestRocketChatJoinDoesNotMatchDMUser(t *testing.T) {
+	var (
+		mu             sync.Mutex
+		usersInfoCalls int
+		joinBody       map[string]any
+	)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/websocket":
+			serveMockDDP(w, r)
+		case "/api/v1/me":
+			writeJSON(t, w, map[string]any{testFieldSuccess: true, testFieldID: testUserMeID, testFieldUsername: testUserMeNick, testFieldName: testUserMeName})
+		case "/api/v1/subscriptions.get":
+			writeJSON(t, w, map[string]any{testFieldSuccess: true, "update": []map[string]any{
+				{testFieldRID: testDMRoomID, "t": "d", testFieldName: testUserAlice, "open": true},
+			}})
+		case "/api/v1/rooms.get":
+			writeJSON(t, w, map[string]any{testFieldSuccess: true, "update": []map[string]any{
+				{testFieldID: testDMRoomID, "t": "d", "uids": []string{testUserMeID, testUserAliceID}},
+			}})
+		case "/api/v1/users.list":
+			writeJSON(t, w, map[string]any{testFieldSuccess: true, "total": 1, "users": []map[string]any{
+				{testFieldID: testUserMeID, testFieldUsername: testUserMeNick, testFieldName: testUserMeName, testFieldActive: true},
+			}})
+		case "/api/v1/users.info":
+			mu.Lock()
+			usersInfoCalls++
+			mu.Unlock()
+			writeJSON(t, w, map[string]any{testFieldSuccess: false})
+		case "/api/v1/channels.info":
+			writeJSON(t, w, map[string]any{testFieldSuccess: true, "channel": map[string]any{testFieldID: "CHAN_ALICE", testFieldName: testUserAlice, "t": "c"}})
+		case "/api/v1/channels.join":
+			_ = json.NewDecoder(r.Body).Decode(&joinBody)
+
+			writeJSON(t, w, map[string]any{testFieldSuccess: true, "channel": map[string]any{testFieldID: "CHAN_ALICE", testFieldName: testUserAlice, "t": "c", "topic": "channel topic"}})
+		default:
+			writeJSON(t, w, map[string]any{testFieldSuccess: true})
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	cfg := loadTestConfig(t, "")
+	evCh := make(chan *bridge.Event, 64)
+
+	br, _, err := New(t.Context(), cfg, bridge.Credentials{
+		Server: srv.URL,
+		Login:  testUserMeID,
+		Token:  testUserMeID + ":tok",
+	}, evCh, nil, nil)
+	if err != nil {
+		t.Fatalf("New failed: %v", err)
+	}
+
+	rc, ok := br.(*RocketChat)
+	if !ok {
+		t.Fatalf("expected *RocketChat, got %T", br)
+	}
+
+	t.Cleanup(func() { _ = rc.Logout(t.Context()) })
+
+	roomID, topic, err := rc.Join(t.Context(), testUserAlice)
+	if err != nil {
+		t.Fatalf("Join failed: %v", err)
+	}
+
+	assert.Equal(t, "CHAN_ALICE", roomID)
+	assert.Equal(t, "channel topic", topic)
+
+	mu.Lock()
+	assert.Equal(t, 0, usersInfoCalls)
+	assert.Equal(t, "CHAN_ALICE", joinBody["roomId"])
+	mu.Unlock()
+}
