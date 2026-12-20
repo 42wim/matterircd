@@ -86,8 +86,11 @@ type Client struct {
 
 	lastSync       atomic.Int64 // unix nanoseconds of the last processed sync response
 	syncDuration   atomic.Int64 // duration in nanoseconds of the last /sync HTTP request
+	authToken      atomic.Pointer[string]
 	forceRelogin   atomic.Bool
 	sessionExpired atomic.Bool
+	wg             sync.WaitGroup
+	closeOnce      sync.Once
 
 	nameResolved func(roomID id.RoomID, name string) // see WithRoomNameResolved
 	onDisconnect func(err error)                     // see WithOnDisconnect
@@ -166,7 +169,7 @@ func New(ctx context.Context, cred Credentials, h Handler, opts ...Option) (*Cli
 	// so explicit SetStatus calls (e.g. away) are not immediately overwritten.
 	mc.SyncPresence = event.PresenceOffline
 
-	mc.Client.Transport = newAPILogTransport(newTransport(&o), c.apiLogger, &c.syncDuration)
+	mc.Client.Transport = newAPILogTransport(newTransport(&o), c.apiLogger, &c.syncDuration, &c.authToken)
 	// Start retries at 1s (doubling per attempt) for calls that opt into mautrix retries.
 	mc.DefaultHTTPBackoff = time.Second
 
@@ -222,8 +225,8 @@ func New(ctx context.Context, cred Credentials, h Handler, opts ...Option) (*Cli
 
 	c.connected.Store(true)
 
-	go c.syncLoop()
-	go c.maintainPresence()
+	c.wg.Go(c.syncLoop)
+	c.wg.Go(c.maintainPresence)
 
 	return c, nil
 }
@@ -650,14 +653,17 @@ func (r *readySyncer) Dispatch(ctx context.Context, ev *event.Event) {
 	r.DefaultSyncer.Dispatch(ctx, ev)
 }
 
-// Logout stops syncing.
+// Logout stops syncing and waits for background loops to exit before closing the E2EE store.
 func (c *Client) Logout() {
 	c.connected.Store(false)
 	c.cancel()
 	c.stopHoldbacks()
+	c.wg.Wait()
 
 	if c.crypto != nil {
-		_ = c.crypto.Close()
+		c.closeOnce.Do(func() {
+			_ = c.crypto.Close()
+		})
 	}
 }
 

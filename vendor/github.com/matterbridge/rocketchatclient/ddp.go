@@ -70,15 +70,23 @@ func (e *ddpError) String() string {
 		return ""
 	}
 
-	if e.Reason != "" {
-		return e.Reason
+	detail := e.Reason
+	if detail == "" {
+		detail = e.Message
 	}
 
-	if e.Message != "" {
-		return e.Message
+	if e.Error != nil {
+		code := fmt.Sprintf("%v", e.Error)
+		if detail != "" && !strings.Contains(detail, code) {
+			return code + ": " + detail
+		}
+
+		if detail == "" {
+			return code
+		}
 	}
 
-	return fmt.Sprintf("%v", e.Error)
+	return detail
 }
 
 type ddpMethodResult struct {
@@ -555,7 +563,7 @@ func (c *Client) runLoop() {
 				return
 			}
 
-			authErr := c.authenticate(c.ctx)
+			authErr := c.reauthenticatePassword(c.ctx, "")
 			if authErr != nil {
 				c.logger.Warnf("re-authentication failed: %s", authErr)
 
@@ -592,10 +600,13 @@ var authErrorSubstrings = []string{
 	"expired",
 	"invalid token",
 	"not-authorized",
+	"unauthorized",
 	"logged out",
 	"please login again",
 	"please log in again",
 	"deactivated",
+	"401:",
+	"403:",
 }
 
 func isAuthError(err error) bool {
@@ -939,7 +950,9 @@ func (c *Client) emitReadyOrReconnect(ctx context.Context, conn *ddpConn, wasRea
 		select {
 		case c.eventCh <- ddpEvent{kind: ddpEventReady}:
 		case <-conn.closed:
+			c.ready.Store(false)
 		case <-ctx.Done():
+			c.ready.Store(false)
 		}
 
 		return
@@ -1437,6 +1450,7 @@ func (c *Client) setActiveConn(conn *ddpConn) {
 	c.activeConn = conn
 	clear(c.roomDeleteSubs)
 	clear(c.roomTypingSubs)
+	clear(c.roomSubInFlight)
 	c.connMu.Unlock()
 }
 
@@ -1446,32 +1460,59 @@ func (c *Client) clearActiveConn(conn *ddpConn) {
 		c.activeConn = nil
 		clear(c.roomDeleteSubs)
 		clear(c.roomTypingSubs)
+		clear(c.roomSubInFlight)
 	}
 
 	c.connMu.Unlock()
 }
 
 func (c *Client) subscribeInitialRooms(ctx context.Context) {
+	const initialSubWorkers = 8
+
 	subs := c.Subscriptions()
-	count := 0
+	roomIDs := make([]string, 0, min(len(subs), maxInitialRoomSubs))
 
 	for _, sub := range subs {
 		if !sub.Open || sub.RoomID == "" {
 			continue
 		}
 
-		err := c.SubscribeRoom(ctx, sub.RoomID)
-		if err != nil {
-			c.logger.Debugf("subscribe deleteMessage for room %s: %s", sub.RoomID, err)
-
-			continue
-		}
-
-		count++
-		if count >= maxInitialRoomSubs {
+		roomIDs = append(roomIDs, sub.RoomID)
+		if len(roomIDs) >= maxInitialRoomSubs {
 			break
 		}
 	}
+
+	if len(roomIDs) == 0 {
+		return
+	}
+
+	jobs := make(chan string, len(roomIDs))
+	for _, id := range roomIDs {
+		jobs <- id
+	}
+
+	close(jobs)
+
+	var wg sync.WaitGroup
+
+	workers := min(initialSubWorkers, len(roomIDs))
+	for range workers {
+		wg.Go(func() {
+			for roomID := range jobs {
+				if ctx.Err() != nil {
+					return
+				}
+
+				err := c.SubscribeRoom(ctx, roomID)
+				if err != nil {
+					c.logger.Debugf("subscribe deleteMessage for room %s: %s", roomID, err)
+				}
+			}
+		})
+	}
+
+	wg.Wait()
 }
 
 // SubscribeRoom subscribes to per-room notifications (such as deleteMessage) for roomID.
@@ -1480,25 +1521,58 @@ func (c *Client) SubscribeRoom(ctx context.Context, roomID string) error {
 		return nil
 	}
 
-	c.connMu.Lock()
-	conn := c.activeConn
-	_, exists := c.roomDeleteSubs[roomID]
-	c.connMu.Unlock()
-
-	if conn == nil || exists {
+	conn, ok := c.beginRoomSubscribe(roomID)
+	if !ok {
 		return nil
 	}
+
+	defer c.endRoomSubscribe(conn, roomID)
 
 	subID, err := conn.subscribe(ctx, streamNotifyRoom, roomID+"/deleteMessage", false)
 	if err != nil {
 		return err
 	}
 
+	if !c.storeRoomDeleteSub(ctx, conn, roomID, subID) {
+		return nil
+	}
+
+	c.subscribeRoomTyping(ctx, conn, roomID)
+
+	return nil
+}
+
+func (c *Client) beginRoomSubscribe(roomID string) (*ddpConn, bool) {
+	c.connMu.Lock()
+	defer c.connMu.Unlock()
+
+	conn := c.activeConn
+	_, exists := c.roomDeleteSubs[roomID]
+	_, inFlight := c.roomSubInFlight[roomID]
+
+	if conn == nil || exists || inFlight {
+		return nil, false
+	}
+
+	c.roomSubInFlight[roomID] = struct{}{}
+
+	return conn, true
+}
+
+func (c *Client) endRoomSubscribe(conn *ddpConn, roomID string) {
+	c.connMu.Lock()
+	if c.activeConn == conn {
+		delete(c.roomSubInFlight, roomID)
+	}
+	c.connMu.Unlock()
+}
+
+func (c *Client) storeRoomDeleteSub(ctx context.Context, conn *ddpConn, roomID, subID string) bool {
 	c.connMu.Lock()
 	if c.activeConn != conn {
 		c.connMu.Unlock()
 
-		return nil
+		return false
 	}
 
 	if _, dup := c.roomDeleteSubs[roomID]; dup {
@@ -1506,29 +1580,33 @@ func (c *Client) SubscribeRoom(ctx context.Context, roomID string) error {
 
 		_ = conn.unsubscribe(ctx, subID)
 
-		return nil
+		return false
 	}
 
 	c.roomDeleteSubs[roomID] = subID
 	c.connMu.Unlock()
 
-	typingSubID, typingErr := conn.subscribe(ctx, streamNotifyRoom, roomID+"/typing", false)
-	if typingErr == nil && typingSubID != "" {
-		c.connMu.Lock()
-		if c.activeConn == conn {
-			if _, dup := c.roomTypingSubs[roomID]; !dup {
-				c.roomTypingSubs[roomID] = typingSubID
-				typingSubID = ""
-			}
-		}
-		c.connMu.Unlock()
+	return true
+}
 
-		if typingSubID != "" {
-			_ = conn.unsubscribe(ctx, typingSubID)
-		}
+func (c *Client) subscribeRoomTyping(ctx context.Context, conn *ddpConn, roomID string) {
+	typingSubID, typingErr := conn.subscribe(ctx, streamNotifyRoom, roomID+"/typing", false)
+	if typingErr != nil || typingSubID == "" {
+		return
 	}
 
-	return nil
+	c.connMu.Lock()
+	if c.activeConn == conn {
+		if _, dup := c.roomTypingSubs[roomID]; !dup {
+			c.roomTypingSubs[roomID] = typingSubID
+			typingSubID = ""
+		}
+	}
+	c.connMu.Unlock()
+
+	if typingSubID != "" {
+		_ = conn.unsubscribe(ctx, typingSubID)
+	}
 }
 
 // UnsubscribeRoom removes the per-room deleteMessage and typing subscriptions for roomID.
@@ -1588,23 +1666,24 @@ func (c *Client) SendTyping(ctx context.Context, roomID string) error {
 }
 
 func (c *Client) ensureRoomSubscribed(roomID string) {
-	if roomID == "" {
+	if roomID == "" || c.ctx.Err() != nil {
 		return
 	}
 
 	c.connMu.Lock()
 	conn := c.activeConn
 	_, exists := c.roomDeleteSubs[roomID]
+	_, inFlight := c.roomSubInFlight[roomID]
 	c.connMu.Unlock()
 
-	if conn == nil || exists {
+	if conn == nil || exists || inFlight {
 		return
 	}
 
 	// Subscribe asynchronously so eventLoop never blocks waiting on readLoop for "ready".
-	go func() {
+	c.wg.Go(func() {
 		_ = c.SubscribeRoom(c.ctx, roomID)
-	}()
+	})
 }
 
 func (c *Client) handleNotifyUser(fields *ddpFields, emit bool) {
@@ -1802,12 +1881,13 @@ func (c *Client) handleNotifyLogged(fields *ddpFields, emit bool) {
 			return
 		}
 
-		if len(tuple) >= 4 {
+		hasStatusText := len(tuple) >= 4
+		if hasStatusText {
 			_ = json.Unmarshal(tuple[3], &statusText)
 		}
 
 		status := mapStatusCode(statusCode)
-		_, changed := c.cache.updateUserPresence(userID, username, status, statusText)
+		_, changed := c.cache.updateUserPresence(userID, username, status, statusText, hasStatusText)
 
 		if emit && changed && c.handler != nil {
 			c.handler.OnPresence(userID, status)

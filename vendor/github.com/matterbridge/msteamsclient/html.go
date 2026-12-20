@@ -6,6 +6,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"golang.org/x/net/html"
 )
@@ -720,24 +721,60 @@ func TextToHTML(text string) string {
 		return fmt.Sprintf("\x00CODEBLOCK%d\x00", idx)
 	})
 
-	escaped := stdhtml.EscapeString(replaced)
-
-	escaped = mdInlineCode.ReplaceAllString(escaped, "<code>$1</code>")
+	escaped, inlinePlaceholders := replaceInlineCode(stdhtml.EscapeString(replaced))
 	escaped = mdBoldRE.ReplaceAllString(escaped, "<b>$1</b>")
 	escaped = mdStrikeRE.ReplaceAllString(escaped, "<s>$1</s>")
-	escaped = mdItalicRE.ReplaceAllStringFunc(escaped, func(match string) string {
+	escaped = replaceMarkdownItalics(escaped)
+	escaped = strings.ReplaceAll(escaped, "\r\n", "\n")
+	escaped = strings.ReplaceAll(escaped, "\n", "<br/>")
+
+	for i, inline := range inlinePlaceholders {
+		escaped = strings.ReplaceAll(escaped, fmt.Sprintf("\x00INLINECODE%d\x00", i), inline)
+	}
+
+	for i, block := range placeholders {
+		escaped = strings.ReplaceAll(escaped, fmt.Sprintf("\x00CODEBLOCK%d\x00", i), block)
+	}
+
+	return "<p>" + escaped + "</p>"
+}
+
+func replaceInlineCode(escaped string) (string, []string) {
+	var placeholders []string
+
+	out := mdInlineCode.ReplaceAllStringFunc(escaped, func(match string) string {
+		sub := mdInlineCode.FindStringSubmatch(match)
+
+		code := ""
+		if len(sub) > 1 {
+			code = sub[1]
+		}
+
+		idx := len(placeholders)
+		placeholders = append(placeholders, "<code>"+code+"</code>")
+
+		return fmt.Sprintf("\x00INLINECODE%d\x00", idx)
+	})
+
+	return out, placeholders
+}
+
+func replaceMarkdownItalics(escaped string) string {
+	return mdItalicRE.ReplaceAllStringFunc(escaped, func(match string) string {
 		prefix := ""
 		suffix := ""
 		inner := match
 
 		if !strings.HasPrefix(inner, "*") {
-			prefix = inner[:1]
-			inner = inner[1:]
+			_, sz := utf8.DecodeRuneInString(inner)
+			prefix = inner[:sz]
+			inner = inner[sz:]
 		}
 
 		if !strings.HasSuffix(inner, "*") {
-			suffix = inner[len(inner)-1:]
-			inner = inner[:len(inner)-1]
+			_, sz := utf8.DecodeLastRuneInString(inner)
+			suffix = inner[len(inner)-sz:]
+			inner = inner[:len(inner)-sz]
 		}
 
 		inner = strings.TrimPrefix(inner, "*")
@@ -745,15 +782,6 @@ func TextToHTML(text string) string {
 
 		return prefix + "<i>" + inner + "</i>" + suffix
 	})
-
-	escaped = strings.ReplaceAll(escaped, "\r\n", "\n")
-	escaped = strings.ReplaceAll(escaped, "\n", "<br/>")
-
-	for i, block := range placeholders {
-		escaped = strings.ReplaceAll(escaped, fmt.Sprintf("\x00CODEBLOCK%d\x00", i), block)
-	}
-
-	return "<p>" + escaped + "</p>"
 }
 
 // WrapReplyQuoteHTML prepends a Teams chat reply blockquote referencing parentID.

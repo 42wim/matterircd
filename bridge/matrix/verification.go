@@ -42,6 +42,13 @@ func (m *Matrix) OnVerification(v *matrixclient.Verification) {
 }
 
 func (m *Matrix) verificationLoop() {
+	// Wait until ready is set, as sendEventCtx drops notices before that.
+	select {
+	case <-m.readyCh:
+	case <-m.ctx.Done():
+		return
+	}
+
 	for {
 		select {
 		case <-m.ctx.Done():

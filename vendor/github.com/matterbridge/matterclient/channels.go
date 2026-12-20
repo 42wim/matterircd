@@ -1486,14 +1486,22 @@ func internChannelType(t string) model.ChannelType {
 // cacheChannelLocked adds the channel to the channels of the team in the cache, or brings the cached channel up to date
 // if there already is one, and returns it. The users cache has to be locked.
 func (c *UsersCache) cacheChannelLocked(teamID string, ch *ChannelSummary) *model.Channel {
+	chType := internChannelType(ch.Type)
+
+	// Direct and Group DM channels are teamless in Mattermost; never stamp a team ID onto them.
+	effectiveTeamID := teamID
+	if chType == model.ChannelTypeDirect || chType == model.ChannelTypeGroup {
+		effectiveTeamID = ""
+	}
+
 	cached, exists := c.channelData[ch.Id]
 	if !exists {
 		cached = &model.Channel{
 			Id:          ch.Id,
 			UpdateAt:    ch.UpdateAt,
 			DeleteAt:    ch.DeleteAt,
-			TeamId:      teamID,
-			Type:        internChannelType(ch.Type),
+			TeamId:      effectiveTeamID,
+			Type:        chType,
 			DisplayName: ch.DisplayName,
 			Name:        ch.Name,
 			Header:      ch.Header,
@@ -1506,48 +1514,86 @@ func (c *UsersCache) cacheChannelLocked(teamID string, ch *ChannelSummary) *mode
 		return cached
 	}
 
-	if cached.DisplayName != ch.DisplayName {
-		cached.DisplayName = ch.DisplayName
+	updated := *cached
+	if !applyChannelSummaryChanges(&updated, ch, chType, effectiveTeamID) {
+		return cached
 	}
 
-	if cached.Name != ch.Name {
-		cached.Name = ch.Name
+	c.channelData[ch.Id] = &updated
+
+	return &updated
+}
+
+func applyChannelSummaryChanges(updated *model.Channel, ch *ChannelSummary, chType model.ChannelType, effectiveTeamID string) bool {
+	changed := false
+
+	if updated.TeamId != effectiveTeamID && (chType == model.ChannelTypeDirect || chType == model.ChannelTypeGroup) {
+		updated.TeamId = effectiveTeamID
+		changed = true
 	}
 
-	if cached.Header != ch.Header {
-		cached.Header = ch.Header
+	if updated.DisplayName != ch.DisplayName {
+		updated.DisplayName = ch.DisplayName
+		changed = true
 	}
 
-	if cached.Purpose != ch.Purpose {
-		cached.Purpose = ch.Purpose
+	if updated.Name != ch.Name {
+		updated.Name = ch.Name
+		changed = true
 	}
 
-	if cached.UpdateAt < ch.UpdateAt {
-		cached.UpdateAt = ch.UpdateAt
+	if updated.Header != ch.Header {
+		updated.Header = ch.Header
+		changed = true
 	}
 
-	if cached.DeleteAt != ch.DeleteAt {
-		cached.DeleteAt = ch.DeleteAt
+	if updated.Purpose != ch.Purpose {
+		updated.Purpose = ch.Purpose
+		changed = true
 	}
 
-	if cached.LastPostAt < ch.LastPostAt {
-		cached.LastPostAt = ch.LastPostAt
+	if updated.UpdateAt < ch.UpdateAt {
+		updated.UpdateAt = ch.UpdateAt
+		changed = true
 	}
 
-	if newType := internChannelType(ch.Type); cached.Type != newType {
-		cached.Type = newType
+	if updated.DeleteAt != ch.DeleteAt {
+		updated.DeleteAt = ch.DeleteAt
+		changed = true
 	}
 
-	return cached
+	if updated.LastPostAt < ch.LastPostAt {
+		updated.LastPostAt = ch.LastPostAt
+		changed = true
+	}
+
+	if updated.Type != chType {
+		updated.Type = chType
+		changed = true
+	}
+
+	return changed
 }
 
 func (m *Client) UpdateChannels(ctx context.Context) error {
-	if m.Team == nil {
+	m.RLock()
+	primaryTeam := m.Team
+
+	otherTeamIDs := make([]string, 0, len(m.OtherTeams))
+	for _, t := range m.OtherTeams {
+		if t != nil && (primaryTeam == nil || t.ID != primaryTeam.ID) {
+			otherTeamIDs = append(otherTeamIDs, t.ID)
+		}
+	}
+
+	m.RUnlock()
+
+	if primaryTeam == nil {
 		m.logger.Errorf("cannot update channels: primary team is nil")
 		return errors.New("cannot update channels: primary team is nil")
 	}
 
-	err := m.UpdateChannelsTeam(ctx, m.Team.ID)
+	err := m.UpdateChannelsTeam(ctx, primaryTeam.ID)
 	if err != nil {
 		return err
 	}
@@ -1558,18 +1604,13 @@ func (m *Client) UpdateChannels(ctx context.Context) error {
 		firstErr error
 	)
 
-	for _, t := range m.OtherTeams {
-		// We've already populated users/channels for team in the above.
-		if t.ID == m.Team.ID {
-			continue
-		}
-
+	for _, teamID := range otherTeamIDs {
 		wg.Add(1)
 
-		go func(teamID string) {
+		go func(tID string) {
 			defer wg.Done()
 
-			err := m.UpdateChannelsTeam(ctx, teamID)
+			err := m.UpdateChannelsTeam(ctx, tID)
 			if err != nil {
 				errMu.Lock()
 				if firstErr == nil {
@@ -1577,7 +1618,7 @@ func (m *Client) UpdateChannels(ctx context.Context) error {
 				}
 				errMu.Unlock()
 			}
-		}(t.ID)
+		}(teamID)
 	}
 
 	wg.Wait()

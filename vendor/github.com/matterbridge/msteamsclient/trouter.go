@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	stdhtml "html"
 	"io"
 	"net/http"
 	"net/url"
@@ -172,7 +173,7 @@ func (c *Client) runTrouterSession(ctx context.Context, reconnecting bool) error
 	c.wsReconnectMu.Unlock()
 
 	defer func() {
-		c.closeActiveWS()
+		c.closeWS(sess.wsConn)
 	}()
 
 	sessionCtx, sessionCancel := context.WithCancel(ctx)
@@ -180,12 +181,17 @@ func (c *Client) runTrouterSession(ctx context.Context, reconnecting bool) error
 
 	c.notifyWsConnected(sessionCtx, sess.wsConn, reconnecting)
 
-	go c.trouterKeepaliveLoop(sessionCtx, sess)
+	c.wg.Go(func() {
+		c.trouterKeepaliveLoop(sessionCtx, sess)
+	})
 
 	readErr := c.readTrouterLoop(sessionCtx, sess)
 
 	c.wsConnected.Store(false)
-	c.notifyWsDisconnected(readErr)
+
+	if ctx.Err() == nil && c.connected.Load() && !c.sessionExpired.Load() {
+		c.notifyWsDisconnected(readErr)
+	}
 
 	return readErr
 }
@@ -525,7 +531,7 @@ func (c *Client) trouterKeepaliveLoop(ctx context.Context, sess *trouterSession)
 		case <-hbTicker.C:
 			if time.Now().After(sess.expiresAt) {
 				c.logger.Debug("Trouter session TTL approaching expiry; reconnecting")
-				c.closeActiveWS()
+				c.closeWS(sess.wsConn)
 
 				return
 			}
@@ -536,7 +542,7 @@ func (c *Client) trouterKeepaliveLoop(ctx context.Context, sess *trouterSession)
 			err := c.writeWSFrame(sess.wsConn, pingFrame)
 			if err != nil {
 				c.logger.Debugf("Trouter heartbeat write failed: %v", err)
-				c.closeActiveWS()
+				c.closeWS(sess.wsConn)
 
 				return
 			}
@@ -888,6 +894,8 @@ func (c *Client) dispatchChatMessageEvent(resourceType string, raw *rawChatMessa
 
 			return
 		}
+
+		return
 	}
 
 	c.emitChatEvent(EventPosted, teamID, msg, ts)
@@ -973,12 +981,14 @@ func hasReactionUser(users []ReactionUser, mri string) bool {
 }
 
 func (c *Client) handleTopicActivity(convID, fromMRI, content string) {
-	topic := extractXMLTagValue(content, "value")
+	topic := stdhtml.UnescapeString(extractXMLTagValue(content, "value"))
 
 	c.Users.mu.Lock()
 	if conv, ok := c.Users.conversations[convID]; ok {
 		conv.Topic = topic
-		conv.DisplayName = topic
+		if conv.Type != ConversationChannel {
+			conv.DisplayName = topic
+		}
 	}
 	c.Users.mu.Unlock()
 
@@ -1064,7 +1074,9 @@ func (c *Client) handleTrouterConversationUpdate(resource json.RawMessage) {
 	if conv, ok := c.Users.conversations[upd.ID]; ok {
 		if upd.ThreadProperties.Topic != "" {
 			conv.Topic = upd.ThreadProperties.Topic
-			conv.DisplayName = upd.ThreadProperties.Topic
+			if conv.Type != ConversationChannel {
+				conv.DisplayName = upd.ThreadProperties.Topic
+			}
 		}
 
 		if horizon := parseConsumptionHorizon(upd.Properties.ConsumptionHorizon); horizon > 0 {
@@ -1181,8 +1193,19 @@ func (c *Client) writeWSFrame(conn *websocket.Conn, frame string) error {
 }
 
 func (c *Client) closeActiveWS() {
+	c.closeWS(nil)
+}
+
+func (c *Client) closeWS(target *websocket.Conn) {
 	c.wsMu.Lock()
 	conn := c.wsConn
+
+	if target != nil && conn != target {
+		c.wsMu.Unlock()
+
+		return
+	}
+
 	c.wsConn = nil
 	c.wsConnected.Store(false)
 	c.wsMu.Unlock()
@@ -1213,10 +1236,10 @@ func (c *Client) notifyWsConnected(sessionCtx context.Context, conn *websocket.C
 		return
 	}
 
+	// Do not track user-supplied callbacks in c.wg so Logout() cannot deadlock
+	// if OnWsConnect waits on caller session teardown.
 	if c.OnWsConnect != nil {
-		c.wg.Go(func() {
-			c.OnWsConnect()
-		})
+		go c.OnWsConnect()
 	}
 }
 
@@ -1266,7 +1289,7 @@ func (c *Client) resyncAfterReconnect(sessionCtx context.Context, conn *websocke
 	}
 
 	if c.OnWsConnect != nil {
-		c.OnWsConnect()
+		go c.OnWsConnect()
 	}
 }
 

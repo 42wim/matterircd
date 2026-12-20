@@ -7,6 +7,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -78,7 +79,8 @@ type Client struct {
 	loginCancel context.CancelFunc
 	wg          sync.WaitGroup
 
-	connected atomic.Bool
+	connected      atomic.Bool
+	sessionExpired atomic.Bool
 
 	sm        *signalmeow.Client
 	container *store.Container
@@ -223,8 +225,13 @@ func (c *Client) Login(ctx context.Context) error {
 
 	c.CacheUser(me)
 
+	c.sessionExpired.Store(false)
+	c.wg.Add(1)
+
 	statusChan, err := sm.StartReceiveLoops(loginCtx)
 	if err != nil {
+		c.wg.Done()
+
 		c.Lock()
 		c.Ctx = nil
 		c.loginCancel = nil
@@ -244,11 +251,13 @@ func (c *Client) Login(ctx context.Context) error {
 		return fmt.Errorf("signalclient: start receive loops: %w", err)
 	}
 
-	c.connected.Store(true)
-
-	c.wg.Add(1)
-
 	go c.watchConnectionStatus(loginCtx, statusChan)
+
+	if c.sessionExpired.Load() || loginCtx.Err() != nil {
+		return ErrAuthExpired
+	}
+
+	c.connected.Store(true)
 
 	// Hydrate contacts and groups from local store + storage service.
 	c.SyncContacts(loginCtx)
@@ -308,13 +317,32 @@ func (c *Client) Ping(_ context.Context) error {
 	return nil
 }
 
+func sqliteDSN(statePath string) string {
+	absPath, err := filepath.Abs(statePath)
+	if err == nil {
+		statePath = absPath
+	}
+
+	return (&url.URL{
+		Scheme:   "file",
+		OmitHost: true,
+		Path:     filepath.ToSlash(statePath),
+		RawQuery: url.Values{
+			"_foreign_keys": {"on"},
+			"_busy_timeout": {"5000"},
+			"_journal_mode": {"WAL"},
+			"_txlock":       {"immediate"},
+		}.Encode(),
+	}).String()
+}
+
 func (c *Client) openStore(ctx context.Context, statePath string) (*sql.DB, *store.Container, error) {
 	err := restrictStateFilePerms(statePath)
 	if err != nil {
 		return nil, nil, err
 	}
 
-	dsn := fmt.Sprintf("file:%s?_foreign_keys=on&_busy_timeout=5000&_journal_mode=WAL", statePath)
+	dsn := sqliteDSN(statePath)
 
 	rawDB, err := sql.Open("sqlite3", dsn)
 	if err != nil {
@@ -449,14 +477,18 @@ func (c *Client) watchConnectionStatus(ctx context.Context, statusChan chan sign
 				return
 			}
 
-			c.handleConnectionStatus(status)
+			c.handleConnectionStatus(ctx, status)
 		}
 	}
 }
 
-func (c *Client) handleConnectionStatus(status signalmeow.SignalConnectionStatus) {
+func (c *Client) handleConnectionStatus(ctx context.Context, status signalmeow.SignalConnectionStatus) {
 	switch status.Event {
 	case signalmeow.SignalConnectionEventConnected:
+		if ctx.Err() != nil || c.sessionExpired.Load() {
+			return
+		}
+
 		c.connected.Store(true)
 		c.emit(&Message{Type: EventConnected})
 
@@ -473,19 +505,37 @@ func (c *Client) handleConnectionStatus(status signalmeow.SignalConnectionStatus
 			go cb(status.Err)
 		}
 	case signalmeow.SignalConnectionEventLoggedOut:
-		c.connected.Store(false)
-
-		err := ErrAuthExpired
-		if status.Err != nil {
-			err = fmt.Errorf("%w: %w", ErrAuthExpired, status.Err)
-		}
-
-		c.emit(&Message{Type: EventLoggedOut, Err: err})
-
-		if cb := c.OnDisconnect; cb != nil {
-			go cb(err)
-		}
+		//nolint:contextcheck // LoggedOut teardown runs asynchronously outside the canceled session context.
+		c.handleSessionLoggedOut(status.Err)
 	}
+}
+
+func (c *Client) handleSessionLoggedOut(cause error) {
+	if !c.sessionExpired.CompareAndSwap(false, true) {
+		return
+	}
+
+	c.connected.Store(false)
+
+	err := ErrAuthExpired
+	if cause != nil && !errors.Is(cause, ErrAuthExpired) {
+		err = fmt.Errorf("%w: %w", ErrAuthExpired, cause)
+	} else if cause != nil {
+		err = cause
+	}
+
+	c.emit(&Message{Type: EventLoggedOut, Err: err})
+
+	if cb := c.OnDisconnect; cb != nil {
+		go cb(err)
+	}
+
+	// Tear down asynchronously outside watchConnectionStatus / signalmeow
+	// callbacks so Logout()'s c.wg.Wait() cannot deadlock and rawDB +
+	// sessionLock are released for immediate /msg signal link re-linking.
+	go func() {
+		_ = c.Logout(context.Background())
+	}()
 }
 
 func (c *Client) emit(msg *Message) {

@@ -517,10 +517,10 @@ func (c *Client) GetThreadMessages(ctx context.Context, conversationID, rootMess
 		limit = defaultMessagesLimit
 	}
 
-	if IsTeamsChannel(conversationID) {
-		threadConv := conversationID + ";messageid=" + rootMessageID
+	rootMessageID = c.cachedThreadRootID(rootMessageID)
 
-		return c.GetMessages(ctx, threadConv, limit)
+	if IsTeamsChannel(conversationID) {
+		return c.getChannelThreadMessages(ctx, conversationID, rootMessageID, limit)
 	}
 
 	msgs, err := c.GetMessages(ctx, conversationID, max(limit, 100))
@@ -528,6 +528,49 @@ func (c *Client) GetThreadMessages(ctx context.Context, conversationID, rootMess
 		return nil, err
 	}
 
+	out := filterThreadMessages(msgs, rootMessageID)
+	if len(out) <= 1 {
+		if resolvedRoot := findThreadRootInMessages(msgs, rootMessageID); resolvedRoot != "" {
+			return filterThreadMessages(msgs, resolvedRoot), nil
+		}
+	}
+
+	return out, nil
+}
+
+func (c *Client) cachedThreadRootID(messageID string) string {
+	if cached, ok := c.postCache.Get(messageID); ok && cached != nil && cached.RootMessageID != "" {
+		return cached.RootMessageID
+	}
+
+	return messageID
+}
+
+func (c *Client) getChannelThreadMessages(ctx context.Context, conversationID, rootMessageID string, limit int) ([]*ChatMessage, error) {
+	msgs, err := c.GetMessages(ctx, conversationID+";messageid="+rootMessageID, limit)
+	if err == nil && len(msgs) > 0 {
+		return msgs, nil
+	}
+
+	resolved, getErr := c.GetMessage(ctx, conversationID, rootMessageID)
+	if getErr == nil && resolved != nil && resolved.RootMessageID != "" && resolved.RootMessageID != rootMessageID {
+		return c.GetMessages(ctx, conversationID+";messageid="+resolved.RootMessageID, limit)
+	}
+
+	return msgs, err
+}
+
+func findThreadRootInMessages(msgs []*ChatMessage, messageID string) string {
+	for _, msg := range msgs {
+		if msg.ID == messageID && msg.RootMessageID != "" && msg.RootMessageID != messageID {
+			return msg.RootMessageID
+		}
+	}
+
+	return ""
+}
+
+func filterThreadMessages(msgs []*ChatMessage, rootMessageID string) []*ChatMessage {
 	out := make([]*ChatMessage, 0)
 
 	for _, msg := range msgs {
@@ -536,7 +579,7 @@ func (c *Client) GetThreadMessages(ctx context.Context, conversationID, rootMess
 		}
 	}
 
-	return out, nil
+	return out
 }
 
 // GetMessage returns a single message by ID, checking postCache first.
@@ -797,7 +840,8 @@ func (c *Client) cacheParsedMessage(msg *ChatMessage) {
 		return
 	}
 
-	c.postCache.Add(msg.ID, msg)
+	cp := *msg
+	c.postCache.Add(msg.ID, &cp)
 
 	if len(msg.Emotions) > 0 {
 		c.emotionCache.Add(msg.ID, msg.Emotions)
@@ -1103,9 +1147,23 @@ func sanitizeAttachmentURL(raw string) string {
 
 func firstLineSnippet(text string, maxLen int) string {
 	line, _, _ := strings.Cut(strings.TrimSpace(text), "\n")
-	if len(line) > maxLen {
-		return line[:maxLen] + "..."
+	if maxLen <= 0 || len(line) <= maxLen {
+		return line
 	}
 
-	return line
+	cut := 0
+
+	for i := range line {
+		if i > maxLen {
+			break
+		}
+
+		cut = i
+	}
+
+	if cut == 0 {
+		return line
+	}
+
+	return line[:cut] + "..."
 }

@@ -318,12 +318,26 @@ func (c *Client) SendTyping(ctx context.Context, convID, topicID string) error {
 	key := convID + "\x00" + topicID
 	now := time.Now()
 
+	const maxTypingCacheSize = 256
+
 	c.typingLock.Lock()
 
 	if last, ok := c.lastTypingSent[key]; ok && now.Sub(last) < typingDebounce {
 		c.typingLock.Unlock()
 
 		return nil
+	}
+
+	if len(c.lastTypingSent) >= maxTypingCacheSize {
+		for k, ts := range c.lastTypingSent {
+			if now.Sub(ts) >= typingDebounce {
+				delete(c.lastTypingSent, k)
+			}
+		}
+
+		if len(c.lastTypingSent) >= maxTypingCacheSize {
+			clear(c.lastTypingSent)
+		}
 	}
 
 	c.lastTypingSent[key] = now

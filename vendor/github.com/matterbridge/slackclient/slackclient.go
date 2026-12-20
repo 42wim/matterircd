@@ -72,6 +72,7 @@ type Client struct {
 	sentCh               chan struct{}
 	pongCh               chan struct{}
 	connected            atomic.Bool
+	wsConnected          atomic.Bool
 	usersLoaded          atomic.Bool
 	initUsersMu          sync.Mutex
 	initUsersDone        chan struct{}
@@ -149,11 +150,7 @@ func (c *Client) Login() error {
 		}
 	}
 
-	hc := &httpClient{
-		cookie:    cookie,
-		logger:    c.logger,
-		apiLogger: c.apiLogger,
-	}
+	hc := newHTTPClient(cookie, c.logger, c.apiLogger)
 
 	opts := []slack.Option{
 		slack.OptionDebug(true),
@@ -167,25 +164,45 @@ func (c *Client) Login() error {
 		rtmOpts = append(rtmOpts, slack.RTMOptionDialer(newCookieDialer(cookie)))
 	}
 
+	sc := slack.New(token, opts...)
+	rtm := sc.NewRTM(rtmOpts...)
+
 	c.Lock()
 	c.token = token
 	c.httpClient = hc
-	c.sc = slack.New(token, opts...)
-	c.rtm = c.sc.NewRTM(rtmOpts...)
+	c.sc = sc
+	c.rtm = rtm
 	c.resetSessionCachesLocked()
 	c.Unlock()
 	c.resetUserPrefetch()
 
-	go c.rtm.ManageConnection()
+	go rtm.ManageConnection()
 
-	err = c.waitForInfo()
+	err = c.waitForInfo(rtm)
 	if err != nil {
+		c.cleanupFailedLogin(rtm)
+
 		return err
 	}
 
 	c.connected.Store(true)
+	c.wsConnected.Store(true)
 
 	return nil
+}
+
+func (c *Client) cleanupFailedLogin(rtm *slack.RTM) {
+	_ = disconnectRTM(rtm)
+
+	c.Lock()
+	if c.rtm == rtm {
+		c.sc = nil
+		c.rtm = nil
+		c.token = ""
+		c.httpClient = nil
+		c.info = nil
+	}
+	c.Unlock()
 }
 
 func (c *Client) resetSessionCachesLocked() {
@@ -200,22 +217,25 @@ func (c *Client) resetSessionCachesLocked() {
 	c.userChannels = make(map[string]userChannelsEntry)
 }
 
-func (c *Client) waitForInfo() error {
+func (c *Client) waitForInfo(rtm *slack.RTM) error {
 	timer := time.NewTimer(10 * time.Second)
 	defer timer.Stop()
 
 	for {
 		select {
-		case msg, ok := <-c.rtm.IncomingEvents:
+		case msg, ok := <-rtm.IncomingEvents:
 			if !ok {
 				return errors.New("couldn't connect in 10 seconds. Check your credentials")
 			}
 
 			switch ev := msg.Data.(type) {
 			case *slack.ConnectedEvent:
+				c.Lock()
 				c.info = ev.Info
-				if c.info != nil && c.info.Team != nil {
-					c.logger.Infof("found our team %s (id: %s)", c.info.Team.Name, c.info.Team.ID)
+				c.Unlock()
+
+				if ev.Info != nil && ev.Info.Team != nil {
+					c.logger.Infof("found our team %s (id: %s)", ev.Info.Team.Name, ev.Info.Team.ID)
 				}
 
 				return nil
@@ -228,30 +248,107 @@ func (c *Client) waitForInfo() error {
 	}
 }
 
-func (c *Client) Disconnect() error {
-	if c.rtm == nil {
+var errNotConnected = errors.New("slackclient: not connected")
+
+func (c *Client) apiClient() *slack.Client {
+	c.RLock()
+	sc := c.sc
+	c.RUnlock()
+
+	return sc
+}
+
+func (c *Client) rtmClient() *slack.RTM {
+	c.RLock()
+	rtm := c.rtm
+	c.RUnlock()
+
+	return rtm
+}
+
+func (c *Client) rtmInfo() *slack.Info {
+	c.RLock()
+	info := c.info
+	c.RUnlock()
+
+	return info
+}
+
+const disconnectTimeout = 5 * time.Second
+
+func disconnectRTM(rtm *slack.RTM) error {
+	if rtm == nil {
 		return nil
 	}
 
-	return c.rtm.Disconnect()
+	done := make(chan error, 1)
+	stopDrain := make(chan struct{})
+
+	// Drain IncomingEvents while Disconnect() signals killChannel, because
+	// slack-go's handleEvents blocks unconditionally on IncomingEvents <-
+	// and never reads killChannel while the 50-event buffer is full.
+	go func() {
+		for {
+			select {
+			case <-stopDrain:
+				return
+			case _, ok := <-rtm.IncomingEvents:
+				if !ok {
+					return
+				}
+			}
+		}
+	}()
+
+	go func() {
+		err := rtm.Disconnect()
+
+		close(stopDrain)
+
+		done <- err
+	}()
+
+	timer := time.NewTimer(disconnectTimeout)
+	defer timer.Stop()
+
+	select {
+	case err := <-done:
+		return err
+	case <-timer.C:
+		return errors.New("slackclient: rtm disconnect timed out")
+	}
+}
+
+func (c *Client) Disconnect() error {
+	c.wsConnected.Store(false)
+
+	rtm := c.rtmClient()
+	if rtm == nil {
+		return nil
+	}
+
+	return disconnectRTM(rtm)
 }
 
 func (c *Client) Logout() error {
 	c.logger.Debug("calling logout from slack")
 
+	c.wsConnected.Store(false)
+	c.connected.Store(false)
+
 	err := c.Disconnect()
 	if err != nil {
 		c.logger.Debug("logoutfrom slack", err)
-		return err
 	}
 
-	c.connected.Store(false)
 	c.resetUserPrefetch()
 
 	c.Lock()
 	c.sc = nil
+	c.rtm = nil
 	c.token = ""
 	c.httpClient = nil
+	c.info = nil
 	c.channelsFetchedAt = 0
 	c.publicChannelsSynced = false
 	c.initialChannelsLogged.Store(false)
@@ -260,6 +357,10 @@ func (c *Client) Logout() error {
 	c.broadcastSentLocked()
 	c.Unlock()
 
+	if err != nil {
+		return err
+	}
+
 	c.logger.Info("logout succeeded")
 
 	return nil
@@ -267,6 +368,18 @@ func (c *Client) Logout() error {
 
 func (c *Client) Connected() bool {
 	return c.connected.Load()
+}
+
+// SetWSConnected updates live RTM WebSocket readiness so SendTyping and WsPing
+// fail fast while disconnected or reconnecting instead of filling outgoingMessages.
+func (c *Client) SetWSConnected(connected bool) {
+	c.wsConnected.Store(connected)
+}
+
+// MarkAuthExpired marks the session and WebSocket disconnected after InvalidAuthEvent.
+func (c *Client) MarkAuthExpired() {
+	c.wsConnected.Store(false)
+	c.connected.Store(false)
 }
 
 func (c *Client) NotifyPong() {
@@ -281,17 +394,19 @@ func (c *Client) NotifyPong() {
 }
 
 func (c *Client) HttpPing(ctx context.Context) error {
-	if c.sc == nil || !c.connected.Load() {
-		return errors.New("slackclient: not connected")
+	sc := c.apiClient()
+	if sc == nil || !c.connected.Load() {
+		return errNotConnected
 	}
 
-	_, err := c.sc.AuthTestContext(ctx)
+	_, err := sc.AuthTestContext(ctx)
 
 	return err
 }
 
 func (c *Client) WsPing(ctx context.Context) error {
-	if c.rtm == nil || !c.connected.Load() || c.rtm.GetInfo() == nil {
+	rtm := c.rtmClient()
+	if rtm == nil || !c.connected.Load() || !c.wsConnected.Load() {
 		return errors.New("slackclient: websocket not connected")
 	}
 
@@ -302,7 +417,7 @@ func (c *Client) WsPing(ctx context.Context) error {
 		}
 	}
 
-	c.rtm.SendMessage(&slack.OutgoingMessage{Type: "ping"})
+	rtm.SendMessage(&slack.OutgoingMessage{Type: "ping"})
 
 	if c.pongCh == nil {
 		return nil
@@ -321,7 +436,12 @@ func (c *Client) Ping(ctx context.Context) error {
 }
 
 func (c *Client) IncomingEvents() <-chan slack.RTMEvent {
-	return c.rtm.IncomingEvents
+	rtm := c.rtmClient()
+	if rtm == nil {
+		return nil
+	}
+
+	return rtm.IncomingEvents
 }
 
 // SetLogLevel sets the log level of slackclient.
@@ -367,7 +487,9 @@ func (c *Client) getSlackToken() (string, error) {
 		Token string `json:"token"`
 	}
 
-	resp, err := http.PostForm("https://slack.com/api/auth.findTeam", url.Values{"domain": {c.cred.Team}})
+	client := &http.Client{Timeout: defaultHTTPTimeout}
+
+	resp, err := client.PostForm("https://slack.com/api/auth.findTeam", url.Values{"domain": {c.cred.Team}})
 	if err != nil {
 		return "", err
 	}
@@ -386,6 +508,10 @@ func (c *Client) getSlackToken() (string, error) {
 		return "", err
 	}
 
+	if !findTeamResponse.Ok {
+		return "", errors.New(findTeamResponse.Error)
+	}
+
 	if findTeamResponse.SSO {
 		return "", errors.New("SSO teams not yet supported")
 	}
@@ -399,7 +525,7 @@ func (c *Client) getSlackToken() (string, error) {
 		signinValues.Set("pin", c.cred.MFAToken)
 	}
 
-	resp, err = http.PostForm("https://slack.com/api/auth.signin", signinValues)
+	resp, err = client.PostForm("https://slack.com/api/auth.signin", signinValues)
 	if err != nil {
 		return "", err
 	}
@@ -452,6 +578,19 @@ func passwordToTokenAndCookie(p string) (string, string, error) {
 		return parts[0], parts[1], nil
 	default:
 		return "", "", fmt.Errorf("failed to parse password into token and cookie, got %d components, want 1 or 2", len(parts))
+	}
+}
+
+const defaultHTTPTimeout = 30 * time.Second
+
+func newHTTPClient(cookie string, logger, apiLogger *logrus.Entry) *httpClient {
+	return &httpClient{
+		c: http.Client{
+			Timeout: defaultHTTPTimeout,
+		},
+		cookie:    cookie,
+		logger:    logger,
+		apiLogger: apiLogger,
 	}
 }
 

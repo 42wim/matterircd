@@ -650,6 +650,7 @@ func (c *Client) GetMessage(ctx context.Context, msgID string) (*Message, error)
 	}
 
 	c.cache.cacheMessage(resp.Message)
+	c.cache.seedSeenMessage(resp.Message)
 
 	return resp.Message, nil
 }
@@ -1376,6 +1377,7 @@ func (c *Client) collectUniqueMessages(dst *[]Message, seen map[string]struct{},
 		}
 
 		c.cache.cacheMessage(m)
+		c.cache.seedSeenMessage(m)
 		c.seedMessageUsers(m)
 
 		if ts := m.Timestamp.Time; !ts.IsZero() && (minTS.IsZero() || ts.Before(minTS)) {
@@ -1421,8 +1423,10 @@ func (c *Client) doJSON(ctx context.Context, method, endpoint string, query url.
 		target += "?" + query.Encode()
 	}
 
+	reauthed := false
+
 	for attempt := range maxAPIRetries {
-		retryWait, err := c.doJSONAttempt(ctx, method, endpoint, target, bodyBytes, out, authenticated, attempt)
+		retryWait, err := c.doJSONAttempt(ctx, method, endpoint, target, bodyBytes, out, authenticated, attempt, &reauthed)
 		if err == nil {
 			return nil
 		}
@@ -1468,11 +1472,13 @@ func (c *Client) buildJSONRequest(ctx context.Context, method, target string, bo
 	return req, nil
 }
 
-func (c *Client) doJSONAttempt(ctx context.Context, method, endpoint, target string, bodyBytes []byte, out any, authenticated bool, attempt int) (time.Duration, error) {
+func (c *Client) doJSONAttempt(ctx context.Context, method, endpoint, target string, bodyBytes []byte, out any, authenticated bool, attempt int, reauthed *bool) (time.Duration, error) {
 	req, err := c.buildJSONRequest(ctx, method, target, bodyBytes, authenticated)
 	if err != nil {
 		return 0, err
 	}
+
+	usedToken := req.Header.Get("X-Auth-Token")
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
@@ -1490,10 +1496,10 @@ func (c *Client) doJSONAttempt(ctx context.Context, method, endpoint, target str
 		return 0, readErr
 	}
 
-	return c.handleJSONResponse(method, endpoint, resp, respBytes, out, attempt)
+	return c.handleJSONResponse(ctx, method, endpoint, resp, respBytes, out, authenticated, usedToken, attempt, reauthed)
 }
 
-func (c *Client) handleJSONResponse(method, endpoint string, resp *http.Response, respBytes []byte, out any, attempt int) (time.Duration, error) {
+func (c *Client) handleJSONResponse(ctx context.Context, method, endpoint string, resp *http.Response, respBytes []byte, out any, authenticated bool, usedToken string, attempt int, reauthed *bool) (time.Duration, error) {
 	if resp.StatusCode == http.StatusTooManyRequests && attempt+1 < maxAPIRetries {
 		wait := rateLimitWait(resp.Header)
 		c.logger.Warnf("%s %s rate-limited (429), retrying in %s", method, endpoint, wait.Round(time.Millisecond))
@@ -1506,7 +1512,7 @@ func (c *Client) handleJSONResponse(method, endpoint string, resp *http.Response
 	}
 
 	if resp.StatusCode >= http.StatusBadRequest {
-		return 0, parseAPIError(resp.StatusCode, respBytes)
+		return c.handleRESTError(ctx, endpoint, resp.StatusCode, respBytes, authenticated, usedToken, reauthed)
 	}
 
 	if out == nil || hasEnvelopeErrorHint(respBytes) {
@@ -1524,6 +1530,78 @@ func (c *Client) handleJSONResponse(method, endpoint string, resp *http.Response
 	}
 
 	return 0, nil
+}
+
+func (c *Client) handleRESTError(ctx context.Context, endpoint string, statusCode int, respBytes []byte, authenticated bool, usedToken string, reauthed *bool) (time.Duration, error) {
+	apiErr := parseAPIError(statusCode, respBytes)
+	if !authenticated || statusCode != http.StatusUnauthorized || !c.ready.Load() || c.ctx.Err() != nil || endpoint == "/api/v1/logout" {
+		return 0, apiErr
+	}
+
+	return c.handleRESTUnauthorized(ctx, apiErr, usedToken, reauthed)
+}
+
+func (c *Client) handleRESTUnauthorized(ctx context.Context, apiErr error, usedToken string, reauthed *bool) (time.Duration, error) {
+	if c.isTokenLogin() || c.cred.TwoFactorCode != "" {
+		wrapped := fmt.Errorf("%w: %w", ErrAuthExpired, apiErr)
+		c.handleSessionExpired(wrapped)
+
+		return 0, wrapped
+	}
+
+	if reauthed != nil && !*reauthed && ctx.Err() == nil && c.ctx.Err() == nil {
+		*reauthed = true
+
+		authErr := c.reauthenticatePassword(ctx, usedToken)
+		if authErr == nil {
+			return time.Millisecond, apiErr
+		}
+
+		if isTerminalReauthError(authErr) {
+			wrapped := fmt.Errorf("%w: %w", ErrAuthExpired, authErr)
+			c.handleSessionExpired(wrapped)
+
+			return 0, wrapped
+		}
+	}
+
+	return 0, apiErr
+}
+
+func (c *Client) reauthenticatePassword(ctx context.Context, staleToken string) error {
+	c.reauthMu.Lock()
+	defer c.reauthMu.Unlock()
+
+	if c.ctx.Err() != nil {
+		return c.ctx.Err()
+	}
+
+	_, curToken := c.authCredentials()
+	if staleToken != "" && curToken != "" && curToken != staleToken {
+		return nil
+	}
+
+	data, err := c.loginPassword(ctx, c.cred.Login, c.cred.Pass, c.cred.TwoFactorCode)
+	if err != nil {
+		return err
+	}
+
+	c.authMu.Lock()
+	c.userID = data.UserID
+	c.authToken = data.AuthToken
+	c.tokenLogin = false
+
+	if data.Me != nil {
+		c.me = data.Me
+	}
+
+	c.authMu.Unlock()
+
+	if data.Me != nil {
+		c.cache.upsertUser(data.Me)
+	}
+
+	return nil
 }
 
 var (

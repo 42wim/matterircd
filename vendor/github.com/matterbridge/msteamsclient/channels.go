@@ -797,7 +797,9 @@ func (c *Client) updateThreadMembersCache(conversationID string, members, admins
 		conv.Members = slices.Clone(members)
 		if conv.Topic == "" && topic != "" {
 			conv.Topic = topic
-			conv.DisplayName = topic
+			if conv.Type != ConversationChannel {
+				conv.DisplayName = topic
+			}
 		}
 
 		reclassifyConversation(conv)
@@ -925,9 +927,12 @@ func (c *Client) createThread(ctx context.Context, memberMRIs []string, topic st
 	c.Users.conversations[conv.ID] = conv
 	c.Users.joinedChannels[conv.ID] = struct{}{}
 	c.setMembersLocked(conv.ID, memberMRIs)
+
+	cp := *conv
+	cp.Members = slices.Clone(conv.Members)
 	c.Users.mu.Unlock()
 
-	return conv, nil
+	return &cp, nil
 }
 
 func (c *Client) conversationIDSet() map[string]struct{} {
@@ -954,6 +959,8 @@ func (c *Client) findCreatedConversation(existing map[string]struct{}, topic str
 		}
 
 		cp := *conv
+		cp.Members = slices.Clone(conv.Members)
+
 		if topic != "" && strings.EqualFold(conv.Topic, topic) {
 			return &cp
 		}
@@ -1084,7 +1091,9 @@ func (c *Client) SetChannelTopic(ctx context.Context, conversationID, topic stri
 	c.Users.mu.Lock()
 	if conv, ok := c.Users.conversations[conversationID]; ok {
 		conv.Topic = topic
-		conv.DisplayName = topic
+		if conv.Type != ConversationChannel {
+			conv.DisplayName = topic
+		}
 	}
 	c.Users.mu.Unlock()
 

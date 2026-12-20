@@ -118,7 +118,7 @@ func (c *Client) DownloadURL(mxc id.ContentURIString) string {
 		return ""
 	}
 
-	return c.mc.BuildURL(mautrix.MediaURLPath{"v1", "media", "download", uri.Homeserver, uri.FileID})
+	return c.mc.BuildURL(mautrix.ClientURLPath{"v1", "media", "download", uri.Homeserver, uri.FileID})
 }
 
 // PublicLink returns an unauthenticated download URL for an mxc:// URI, usable

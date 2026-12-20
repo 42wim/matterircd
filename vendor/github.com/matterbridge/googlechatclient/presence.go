@@ -223,7 +223,7 @@ func (c *Client) doAssistiveFeaturesOnce(ctx context.Context, apiKey string, req
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return nil, 0, nil, err
+		return nil, 0, nil, sanitizeRequestError(err)
 	}
 
 	defer resp.Body.Close()

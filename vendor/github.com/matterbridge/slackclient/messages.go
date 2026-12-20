@@ -39,7 +39,12 @@ func (c *Client) OpenDMChannel(ctx context.Context, userID string) (string, erro
 		return chID, nil
 	}
 
-	dchannel, _, _, err := c.sc.OpenConversationContext(ctx, &slack.OpenConversationParameters{
+	sc := c.apiClient()
+	if sc == nil {
+		return "", errNotConnected
+	}
+
+	dchannel, _, _, err := sc.OpenConversationContext(ctx, &slack.OpenConversationParameters{
 		Users: []string{userID},
 	})
 	if err != nil {
@@ -96,6 +101,11 @@ func (c *Client) broadcastSentLocked() {
 }
 
 func (c *Client) PostMessageThread(ctx context.Context, channelID, threadTS, text string) (string, error) {
+	sc := c.apiClient()
+	if sc == nil {
+		return "", errNotConnected
+	}
+
 	chID := strings.ToUpper(channelID)
 	opts := c.createSlackMsgOption(text, threadTS)
 
@@ -107,7 +117,7 @@ func (c *Client) PostMessageThread(ctx context.Context, channelID, threadTS, tex
 	c.sending[chID]++
 	c.Unlock()
 
-	_, msgID, err := c.sc.PostMessageContext(ctx, chID, opts...)
+	_, msgID, err := sc.PostMessageContext(ctx, chID, opts...)
 
 	c.Lock()
 
@@ -132,6 +142,11 @@ func (c *Client) PostMessageThread(ctx context.Context, channelID, threadTS, tex
 }
 
 func (c *Client) GetConversationReplies(ctx context.Context, channelID, ts string) ([]slack.Message, error) {
+	sc := c.apiClient()
+	if sc == nil {
+		return nil, errNotConnected
+	}
+
 	chID := strings.ToUpper(channelID)
 
 	var (
@@ -139,8 +154,8 @@ func (c *Client) GetConversationReplies(ctx context.Context, channelID, ts strin
 		cursor string
 	)
 
-	for {
-		msgs, hasMore, nextCursor, err := c.sc.GetConversationRepliesContext(ctx, &slack.GetConversationRepliesParameters{
+	for range maxPaginationPages {
+		msgs, hasMore, nextCursor, err := sc.GetConversationRepliesContext(ctx, &slack.GetConversationRepliesParameters{
 			ChannelID: chID,
 			Timestamp: ts,
 			Cursor:    cursor,
@@ -152,7 +167,7 @@ func (c *Client) GetConversationReplies(ctx context.Context, channelID, ts strin
 
 		all = append(all, msgs...)
 
-		if !hasMore || nextCursor == "" {
+		if !hasMore || nextCursor == "" || nextCursor == cursor {
 			break
 		}
 
@@ -163,16 +178,31 @@ func (c *Client) GetConversationReplies(ctx context.Context, channelID, ts strin
 }
 
 func (c *Client) AddReaction(ctx context.Context, channelID, ts, emoji string) error {
-	return c.sc.AddReactionContext(ctx, strings.Trim(emoji, ":"), slack.NewRefToMessage(strings.ToUpper(channelID), ts))
+	sc := c.apiClient()
+	if sc == nil {
+		return errNotConnected
+	}
+
+	return sc.AddReactionContext(ctx, strings.Trim(emoji, ":"), slack.NewRefToMessage(strings.ToUpper(channelID), ts))
 }
 
 func (c *Client) RemoveReaction(ctx context.Context, channelID, ts, emoji string) error {
-	return c.sc.RemoveReactionContext(ctx, strings.Trim(emoji, ":"), slack.NewRefToMessage(strings.ToUpper(channelID), ts))
+	sc := c.apiClient()
+	if sc == nil {
+		return errNotConnected
+	}
+
+	return sc.RemoveReactionContext(ctx, strings.Trim(emoji, ":"), slack.NewRefToMessage(strings.ToUpper(channelID), ts))
 }
 
 func (c *Client) UpdateMessage(ctx context.Context, channelID, ts, text string) error {
+	sc := c.apiClient()
+	if sc == nil {
+		return errNotConnected
+	}
+
 	//nolint:dogsled
-	_, _, _, err := c.sc.UpdateMessageContext(ctx, strings.ToUpper(channelID), ts,
+	_, _, _, err := sc.UpdateMessageContext(ctx, strings.ToUpper(channelID), ts,
 		slack.MsgOptionText(text, false),
 		slack.MsgOptionParse(true),
 	)
@@ -181,12 +211,23 @@ func (c *Client) UpdateMessage(ctx context.Context, channelID, ts, text string) 
 }
 
 func (c *Client) DeleteMessage(ctx context.Context, channelID, ts string) error {
-	_, _, err := c.sc.DeleteMessageContext(ctx, strings.ToUpper(channelID), ts)
+	sc := c.apiClient()
+	if sc == nil {
+		return errNotConnected
+	}
+
+	_, _, err := sc.DeleteMessageContext(ctx, strings.ToUpper(channelID), ts)
+
 	return err
 }
 
 func (c *Client) GetPermalink(ctx context.Context, channelID, ts string) (string, error) {
-	return c.sc.GetPermalinkContext(ctx, &slack.PermalinkParameters{
+	sc := c.apiClient()
+	if sc == nil {
+		return "", errNotConnected
+	}
+
+	return sc.GetPermalinkContext(ctx, &slack.PermalinkParameters{
 		Channel: strings.ToUpper(channelID),
 		Ts:      ts,
 	})
@@ -196,7 +237,8 @@ func (c *Client) GetPermalink(ctx context.Context, channelID, ts string) (string
 // post sent via PostMessageThread. If a send in the same channel is still in
 // flight, it waits briefly for the API response so fast RTM echoes aren't missed.
 func (c *Client) IsOwnMessageEcho(userID, channelID, timestamp string) bool {
-	if c.info == nil || c.info.User == nil || userID == "" || userID != c.info.User.ID || timestamp == "" {
+	info := c.rtmInfo()
+	if info == nil || info.User == nil || userID == "" || userID != info.User.ID || timestamp == "" {
 		return false
 	}
 
@@ -253,17 +295,22 @@ func (c *Client) waitOwnEcho(chID, timestamp string) bool {
 }
 
 func (c *Client) GetConversationHistory(ctx context.Context, channelID, oldest string, limit int) ([]slack.Message, error) {
+	sc := c.apiClient()
+	if sc == nil {
+		return nil, errNotConnected
+	}
+
 	var all []slack.Message
 
 	cursor := ""
 
-	for {
+	for range maxPaginationPages {
 		pageLimit := 100
 		if limit > 0 && limit-len(all) < pageLimit {
 			pageLimit = limit - len(all)
 		}
 
-		resp, err := c.sc.GetConversationHistoryContext(ctx, &slack.GetConversationHistoryParameters{
+		resp, err := sc.GetConversationHistoryContext(ctx, &slack.GetConversationHistoryParameters{
 			ChannelID: channelID,
 			Oldest:    oldest,
 			Limit:     pageLimit,
@@ -275,11 +322,12 @@ func (c *Client) GetConversationHistory(ctx context.Context, channelID, oldest s
 
 		all = append(all, resp.Messages...)
 
-		if !resp.HasMore || resp.ResponseMetaData.NextCursor == "" || (limit > 0 && len(all) >= limit) {
+		nextCursor := resp.ResponseMetaData.NextCursor
+		if !resp.HasMore || nextCursor == "" || nextCursor == cursor || (limit > 0 && len(all) >= limit) {
 			break
 		}
 
-		cursor = resp.ResponseMetaData.NextCursor
+		cursor = nextCursor
 	}
 
 	slices.Reverse(all)
@@ -288,11 +336,16 @@ func (c *Client) GetConversationHistory(ctx context.Context, channelID, oldest s
 }
 
 func (c *Client) SearchMessages(ctx context.Context, query string, count int) ([]slack.SearchMessage, error) {
+	sc := c.apiClient()
+	if sc == nil {
+		return nil, errNotConnected
+	}
+
 	if count <= 0 {
 		count = 100
 	}
 
-	res, err := c.sc.SearchMessagesContext(ctx, query, slack.SearchParameters{
+	res, err := sc.SearchMessagesContext(ctx, query, slack.SearchParameters{
 		Sort:          "timestamp",
 		SortDirection: "desc",
 		Count:         count,
@@ -308,19 +361,21 @@ func (c *Client) SearchMessages(ctx context.Context, query string, count int) ([
 }
 
 func (c *Client) SendTyping(channelID string) {
-	if c.rtm == nil || channelID == "" {
+	rtm := c.rtmClient()
+	if rtm == nil || channelID == "" || !c.connected.Load() || !c.wsConnected.Load() {
 		return
 	}
 
-	c.rtm.SendMessage(c.rtm.NewTypingMessage(strings.ToUpper(channelID)))
+	rtm.SendMessage(rtm.NewTypingMessage(strings.ToUpper(channelID)))
 }
 
 func (c *Client) GetFileInfo(ctx context.Context, fileID string) (*slack.File, error) {
-	if c.sc == nil || fileID == "" {
+	sc := c.apiClient()
+	if sc == nil || fileID == "" {
 		return nil, errors.New("slackclient: file info unavailable")
 	}
 
-	file, _, _, err := c.sc.GetFileInfoContext(ctx, fileID, 0, 0)
+	file, _, _, err := sc.GetFileInfoContext(ctx, fileID, 0, 0)
 	if err != nil {
 		return nil, err
 	}

@@ -788,7 +788,13 @@ func (m *Mattermost) loginToMattermost(ctx context.Context, onWsConnect func(), 
 		mc.CacheClearCutoff = 15 * time.Minute
 	}
 
-	mc.Ctx = ctx
+	// Bind mc.Ctx and worker lifecycle to a bridge-scoped context so Logout()
+	// immediately stops any in-flight reconnect loops as well as workers.
+	wsCtx, wsCancel := context.WithCancel(ctx)
+	m.wsCtx = wsCtx
+	m.wsCancel = wsCancel
+	mc.Ctx = wsCtx
+	mc.OnChannelNameResolved = m.onChannelNameResolved
 	mc.OnWsConnect = onWsConnect
 	mc.OnWsDisconnect = func(err error) {
 		if errors.Is(err, matterclient.ErrAuthExpired) {
@@ -825,22 +831,20 @@ func (m *Mattermost) loginToMattermost(ctx context.Context, onWsConnect func(), 
 
 	logger.Infof("login as %s (team: %s) on %s", m.credentials.Login, m.credentials.Team, m.credentials.Server)
 
-	err := mc.Login(ctx)
+	err := mc.Login(wsCtx)
 	if err != nil {
+		wsCancel()
 		logger.Error("login failed: ", err)
+
 		return nil, err
 	}
 
 	logger.Info("login succeeded")
 
 	m.mc = mc
-	mc.OnChannelNameResolved = m.onChannelNameResolved
 
 	quitChan := make(chan struct{})
 	m.quitChan = append(m.quitChan, quitChan)
-
-	// The workers end with Logout, or when the context of the login is canceled.
-	m.wsCtx, m.wsCancel = context.WithCancel(ctx)
 
 	workChan := make(chan wsWorkItem)
 

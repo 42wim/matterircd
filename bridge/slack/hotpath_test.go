@@ -505,3 +505,73 @@ func TestSlackTSMillisOKAndMalformedLatestTSDoesNotSkipReplay(t *testing.T) {
 	assert.Equal(t, 1, historyCalls)
 	mu.Unlock()
 }
+
+func TestSlackSelfDMBotEditAndDisconnectedGuards(t *testing.T) {
+	startMockSlackServer(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+
+		switch r.URL.Path {
+		case "/users.conversations":
+			_, _ = w.Write([]byte(`{"ok":true,"channels":[{"id":"D_SELF","is_im":true,"user":"U_ME","is_open":true}]}`))
+		case "/client.counts":
+			_, _ = w.Write([]byte(`{"ok":true,"ims":[{"id":"D_SELF","latest":"1700000000.000000"}]}`))
+		default:
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		}
+	})
+
+	sc := slackclient.New(slackclient.Credentials{Token: "mock-token"}) //nolint:gosec // mock token in test
+	sc.LazyPublicChannels = true
+
+	err := sc.Login()
+	if err != nil {
+		t.Fatalf("slackclient Login failed: %v", err)
+	}
+
+	t.Cleanup(func() {
+		_ = sc.Logout()
+	})
+
+	_, err = sc.GetConversations()
+	if err != nil {
+		t.Fatalf("GetConversations failed: %v", err)
+	}
+
+	// Self-DM must resolve to selfID from cache without falling through to REST.
+	otherID, ok := sc.GetDMOtherUserID("D_SELF", "U_ME")
+	assert.True(t, ok)
+	assert.Equal(t, "U_ME", otherID)
+
+	// Bot message edits (message_changed with SubMessage) and modern app posts
+	// with empty User and non-empty BotID must resolve without panicking or erroring.
+	botEdit, err := sc.GetUserFromMessage(&slack.MessageEvent{
+		Msg: slack.Msg{SubType: "message_changed"},
+		SubMessage: &slack.Msg{
+			SubType:  "bot_message",
+			BotID:    "B_CI",
+			Username: "ci-bot",
+		},
+	})
+	if err != nil {
+		t.Fatalf("GetUserFromMessage bot edit failed: %v", err)
+	}
+
+	assert.True(t, botEdit.IsBot)
+	assert.Equal(t, "ci-bot", botEdit.Name)
+
+	// Nil SubMessage on message_changed must not panic.
+	_, _ = sc.GetUserFromMessage(&slack.MessageEvent{
+		Msg: slack.Msg{SubType: "message_changed"},
+	})
+
+	// Disconnected WebSocket must fail WsPing fast instead of blocking on outgoingMessages.
+	sc.SetWSConnected(false)
+
+	err = sc.WsPing(t.Context())
+	if err == nil {
+		t.Fatal("expected WsPing error when WebSocket is disconnected")
+	}
+
+	sc.MarkAuthExpired()
+	assert.False(t, sc.Connected())
+}

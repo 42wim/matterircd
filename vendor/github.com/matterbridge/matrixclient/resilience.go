@@ -125,7 +125,7 @@ func (c *Client) handleSessionExpired(err error) {
 	c.stopHoldbacks()
 
 	if c.onDisconnect != nil {
-		c.onDisconnect(err)
+		go c.onDisconnect(err)
 	}
 }
 
@@ -134,9 +134,17 @@ func (c *Client) relogin(ctx context.Context) error {
 		return ErrAuthExpired
 	}
 
+	req := loginReq(c.cred, c.mc.DeviceID)
+	req.StoreCredentials = false
+
 	for attempt := 0; ; attempt++ {
-		_, err := c.mc.Login(ctx, loginReq(c.cred, c.mc.DeviceID))
+		resp, err := c.mc.Login(ctx, req)
 		if err == nil {
+			if resp != nil && resp.AccessToken != "" {
+				tok := resp.AccessToken
+				c.authToken.Store(&tok)
+			}
+
 			return nil
 		}
 

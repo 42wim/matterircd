@@ -286,10 +286,33 @@ func (c *Client) loadInitialTokenState() {
 	c.authMu.Lock()
 	defer c.authMu.Unlock()
 
-	if c.cred.TokenState != nil {
-		c.tokenState = *c.cred.TokenState
+	c.applySavedTokenStateLocked()
+	c.applyCredentialOverridesLocked()
+	c.normalizeInitialEndpointsLocked()
+	c.syncUserFromStateLocked()
+}
+
+func (c *Client) applySavedTokenStateLocked() {
+	if c.cred.TokenState == nil {
+		return
 	}
 
+	c.tokenState = *c.cred.TokenState
+
+	accountMismatch := c.cred.AccountType != "" &&
+		c.cred.AccountType != AccountAuto &&
+		c.tokenState.AccountType != "" &&
+		c.tokenState.AccountType != c.cred.AccountType
+	tenantMismatch := c.cred.TenantID != "" &&
+		c.tokenState.TenantID != "" &&
+		!strings.EqualFold(c.tokenState.TenantID, c.cred.TenantID)
+
+	if accountMismatch || tenantMismatch {
+		c.tokenState = TokenState{}
+	}
+}
+
+func (c *Client) applyCredentialOverridesLocked() {
 	if c.cred.AccountType != "" && c.cred.AccountType != AccountAuto {
 		c.tokenState.AccountType = c.cred.AccountType
 	} else if c.tokenState.AccountType == "" {
@@ -306,10 +329,24 @@ func (c *Client) loadInitialTokenState() {
 
 	if c.cred.RefreshToken != "" {
 		c.tokenState.RefreshToken = strings.TrimSpace(c.cred.RefreshToken)
+		if c.cred.SkypeToken == "" {
+			c.tokenState.SkypeToken = ""
+			c.tokenState.SkypeTokenExpiry = time.Time{}
+		}
 	}
 
 	if c.cred.SkypeToken != "" {
-		c.tokenState.SkypeToken = stripSkypeTokenPrefix(c.cred.SkypeToken)
+		overrideToken := stripSkypeTokenPrefix(c.cred.SkypeToken)
+		if overrideToken != c.tokenState.SkypeToken {
+			c.tokenState.SkypeToken = overrideToken
+			c.tokenState.SkypeTokenExpiry = time.Time{}
+			c.tokenState.Endpoints = RegionEndpoints{}
+			c.tokenState.UserMRI = ""
+		}
+
+		if c.cred.RefreshToken == "" {
+			c.tokenState.RefreshToken = ""
+		}
 	}
 
 	if c.cred.Region != "" {
@@ -319,7 +356,9 @@ func (c *Client) loadInitialTokenState() {
 	if c.cred.ChatServiceURL != "" {
 		c.tokenState.Endpoints.ChatService = strings.TrimRight(c.cred.ChatServiceURL, "/")
 	}
+}
 
+func (c *Client) normalizeInitialEndpointsLocked() {
 	switch c.tokenState.AccountType {
 	case AccountPersonal:
 		if strings.HasPrefix(c.tokenState.Endpoints.ChatService, "https://teams.live.com/api/chatsvc/") {
@@ -332,8 +371,6 @@ func (c *Client) loadInitialTokenState() {
 	case AccountWork:
 		c.migrateWorkEndpointsLocked()
 	}
-
-	c.syncUserFromStateLocked()
 }
 
 func (c *Client) migrateWorkEndpointsLocked() {

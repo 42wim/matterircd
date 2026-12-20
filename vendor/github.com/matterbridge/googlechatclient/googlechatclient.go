@@ -12,6 +12,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"sync"
@@ -415,6 +416,38 @@ func (c *Client) IsAborted(ctx context.Context) bool {
 	return ctx != nil && ctx.Err() != nil
 }
 
+func sanitizeRequestError(err error) error {
+	if err == nil {
+		return nil
+	}
+
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) && urlErr.URL != "" {
+		sanitized := *urlErr
+		sanitized.URL = sanitizeURLString(urlErr.URL)
+
+		return &sanitized
+	}
+
+	return err
+}
+
+func sanitizeURLString(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil {
+		if base, _, ok := strings.Cut(raw, "?"); ok {
+			return base
+		}
+
+		return raw
+	}
+
+	u.RawQuery = ""
+	u.Fragment = ""
+
+	return u.String()
+}
+
 // HandleRatelimit sleeps for the duration requested by an HTTP 429 response,
 // checking Retry-After first and falling back to X-RateLimit-Reset (mirroring matterclient).
 func (c *Client) HandleRatelimit(ctx context.Context, name string, resp *http.Response) error {
@@ -593,7 +626,7 @@ func (c *Client) doProtoOnce(ctx context.Context, targetURL string, reqBytes []b
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return nil, 0, nil, err
+		return nil, 0, nil, sanitizeRequestError(err)
 	}
 
 	defer resp.Body.Close()

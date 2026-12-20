@@ -17,7 +17,13 @@ import (
 )
 
 func (c *Client) Invite(channelID, username string) error {
-	_, err := c.sc.InviteUsersToConversation(strings.ToUpper(channelID), username)
+	sc := c.apiClient()
+	if sc == nil {
+		return errNotConnected
+	}
+
+	_, err := sc.InviteUsersToConversation(strings.ToUpper(channelID), username)
+
 	return err
 }
 
@@ -50,11 +56,12 @@ func (c *Client) IsChannelMember(channelID string) bool {
 		return member
 	}
 
-	if c.sc == nil {
+	sc := c.apiClient()
+	if sc == nil {
 		return false
 	}
 
-	info, err := c.sc.GetConversationInfo(&slack.GetConversationInfoInput{
+	info, err := sc.GetConversationInfo(&slack.GetConversationInfoInput{
 		ChannelID: channelID,
 	})
 	if err != nil || info == nil {
@@ -150,7 +157,8 @@ func (c *Client) JoinChannel(ctx context.Context, channelName string) (string, s
 		return existing.ID, existing.Topic.Value, nil
 	}
 
-	if c.sc == nil {
+	sc := c.apiClient()
+	if sc == nil {
 		if hasExisting {
 			c.SetChannelJoined(existing.ID, true)
 			return existing.ID, existing.Topic.Value, nil
@@ -159,7 +167,7 @@ func (c *Client) JoinChannel(ctx context.Context, channelName string) (string, s
 		return "", "", errors.New("cannot join channel (+i): slackclient not connected")
 	}
 
-	mychan, _, _, err := c.sc.JoinConversationContext(ctx, channelID)
+	mychan, _, _, err := sc.JoinConversationContext(ctx, channelID)
 	if err != nil {
 		return "", "", fmt.Errorf("cannot join channel (+i): %w", err)
 	}
@@ -171,7 +179,11 @@ func (c *Client) JoinChannel(ctx context.Context, channelName string) (string, s
 }
 
 func (c *Client) GetConversations() ([]slack.Channel, error) {
-	return c.getConversations(context.Background())
+	return c.GetConversationsContext(context.Background())
+}
+
+func (c *Client) GetConversationsContext(ctx context.Context) ([]slack.Channel, error) {
+	return c.getConversations(ctx)
 }
 
 func (c *Client) getConversations(ctx context.Context) ([]slack.Channel, error) {
@@ -179,8 +191,10 @@ func (c *Client) getConversations(ctx context.Context) ([]slack.Channel, error) 
 
 	c.RLock()
 
+	sc := c.sc
 	fresh := c.channelsFetchedAt > 0 && now-c.channelsFetchedAt < int64(channelsCacheTTL.Seconds())
-	if (fresh || c.sc == nil) && len(c.channelData) > 0 {
+
+	if (fresh || sc == nil) && len(c.channelData) > 0 {
 		channels := make([]slack.Channel, 0, len(c.channelData))
 		for _, ch := range c.channelData {
 			channels = append(channels, ch)
@@ -193,7 +207,7 @@ func (c *Client) getConversations(ctx context.Context) ([]slack.Channel, error) 
 
 	c.RUnlock()
 
-	if c.sc == nil {
+	if sc == nil {
 		return nil, nil
 	}
 
@@ -337,6 +351,11 @@ func (c *Client) enrichConversationLatest(parentCtx context.Context, channels []
 
 	// Fallback for non-cookie tokens where client.counts is unavailable: hydrate
 	// open IMs via conversations.info so offline DMs still carry Latest timestamps.
+	sc := c.apiClient()
+	if sc == nil {
+		return
+	}
+
 	fetched := 0
 
 	for i := range channels {
@@ -349,7 +368,7 @@ func (c *Client) enrichConversationLatest(parentCtx context.Context, channels []
 			continue
 		}
 
-		info, err := c.sc.GetConversationInfoContext(ctx, &slack.GetConversationInfoInput{
+		info, err := sc.GetConversationInfoContext(ctx, &slack.GetConversationInfoInput{
 			ChannelID: ch.ID,
 		})
 		if err != nil {
@@ -372,25 +391,33 @@ func (c *Client) enrichConversationLatest(parentCtx context.Context, channels []
 	}
 }
 
-func (c *Client) fetchConversationPages(ctx context.Context, types []string) ([]slack.Channel, error) {
-	var channels []slack.Channel
+const (
+	maxPaginationPages    = 500
+	maxRateLimitRetries   = 10
+	minRateLimitRetryWait = time.Second
+)
 
-	params := slack.GetConversationsParameters{
-		Cursor:          "",
-		ExcludeArchived: true,
-		Limit:           conversationPageLimit,
-		Types:           types,
-	}
+func (c *Client) paginateConversations(
+	ctx context.Context,
+	fetch func(ctx context.Context, cursor string) ([]slack.Channel, string, error),
+) ([]slack.Channel, error) {
+	var (
+		channels    []slack.Channel
+		cursor      string
+		rateRetries int
+	)
 
-	for {
+	for range maxPaginationPages {
 		if ctx.Err() != nil {
 			return channels, ctx.Err()
 		}
 
-		conversations, nextCursor, err := c.sc.GetConversationsContext(ctx, &params)
+		conversations, nextCursor, err := fetch(ctx, cursor)
 		if err != nil {
-			if rlErr, ok := errors.AsType[*slack.RateLimitedError](err); ok {
-				if !sleepContext(ctx, rlErr.RetryAfter) {
+			if rlErr, ok := errors.AsType[*slack.RateLimitedError](err); ok && rateRetries < maxRateLimitRetries {
+				rateRetries++
+
+				if !sleepContext(ctx, max(rlErr.RetryAfter, minRateLimitRetryWait)) {
 					return channels, ctx.Err()
 				}
 
@@ -400,64 +427,62 @@ func (c *Client) fetchConversationPages(ctx context.Context, types []string) ([]
 			return channels, err
 		}
 
-		params.Cursor = nextCursor
+		rateRetries = 0
 
 		channels = append(channels, conversations...)
 
-		if nextCursor == "" {
+		if nextCursor == "" || nextCursor == cursor {
 			break
 		}
+
+		cursor = nextCursor
 	}
 
 	return channels, nil
+}
+
+func (c *Client) fetchConversationPages(ctx context.Context, types []string) ([]slack.Channel, error) {
+	sc := c.apiClient()
+	if sc == nil {
+		return nil, errNotConnected
+	}
+
+	return c.paginateConversations(ctx, func(ctx context.Context, cursor string) ([]slack.Channel, string, error) {
+		return sc.GetConversationsContext(ctx, &slack.GetConversationsParameters{
+			Cursor:          cursor,
+			ExcludeArchived: true,
+			Limit:           conversationPageLimit,
+			Types:           types,
+		})
+	})
 }
 
 func (c *Client) fetchJoinedConversationPages(ctx context.Context, types []string) ([]slack.Channel, error) {
-	var channels []slack.Channel
-
-	params := slack.GetConversationsForUserParameters{
-		Cursor:          "",
-		ExcludeArchived: true,
-		Limit:           conversationPageLimit,
-		Types:           types,
+	sc := c.apiClient()
+	if sc == nil {
+		return nil, errNotConnected
 	}
 
-	for {
-		if ctx.Err() != nil {
-			return channels, ctx.Err()
-		}
-
-		conversations, nextCursor, err := c.sc.GetConversationsForUserContext(ctx, &params)
-		if err != nil {
-			if rlErr, ok := errors.AsType[*slack.RateLimitedError](err); ok {
-				if !sleepContext(ctx, rlErr.RetryAfter) {
-					return channels, ctx.Err()
-				}
-
-				continue
-			}
-
-			return channels, err
-		}
-
-		params.Cursor = nextCursor
-
-		channels = append(channels, conversations...)
-
-		if nextCursor == "" {
-			break
-		}
-	}
-
-	return channels, nil
+	return c.paginateConversations(ctx, func(ctx context.Context, cursor string) ([]slack.Channel, string, error) {
+		return sc.GetConversationsForUserContext(ctx, &slack.GetConversationsForUserParameters{
+			Cursor:          cursor,
+			ExcludeArchived: true,
+			Limit:           conversationPageLimit,
+			Types:           types,
+		})
+	})
 }
 
 func (c *Client) RefreshConversations() ([]slack.Channel, error) {
-	return c.refreshConversations(context.Background())
+	return c.RefreshConversationsContext(context.Background())
+}
+
+func (c *Client) RefreshConversationsContext(ctx context.Context) ([]slack.Channel, error) {
+	return c.refreshConversations(ctx)
 }
 
 func (c *Client) refreshConversations(ctx context.Context) ([]slack.Channel, error) {
-	if c.sc == nil {
+	if c.apiClient() == nil {
 		return nil, nil
 	}
 
@@ -798,9 +823,13 @@ func (c *Client) mergePublicChannels(channels []slack.Channel) {
 }
 
 func (c *Client) GetChannels() []slack.Channel {
+	return c.GetChannelsContext(context.Background())
+}
+
+func (c *Client) GetChannelsContext(ctx context.Context) []slack.Channel {
 	var channels []slack.Channel
 
-	conversations, _ := c.GetConversations()
+	conversations, _ := c.GetConversationsContext(ctx)
 	for _, mmchannel := range conversations {
 		if !isActiveConversation(mmchannel) {
 			continue
@@ -830,9 +859,14 @@ func (c *Client) GetChannelLatestTS(channelID string) (string, bool) {
 }
 
 func (c *Client) LeaveChannel(channelID string) error {
+	sc := c.apiClient()
+	if sc == nil {
+		return errNotConnected
+	}
+
 	upperID := strings.ToUpper(channelID)
 
-	_, err := c.sc.LeaveConversation(upperID)
+	_, err := sc.LeaveConversation(upperID)
 	if err == nil {
 		c.SetChannelJoined(upperID, false)
 	}
@@ -841,7 +875,12 @@ func (c *Client) LeaveChannel(channelID string) error {
 }
 
 func (c *Client) Kick(channelID, username string) error {
-	return c.sc.KickUserFromConversation(strings.ToUpper(channelID), username)
+	sc := c.apiClient()
+	if sc == nil {
+		return errNotConnected
+	}
+
+	return sc.KickUserFromConversation(strings.ToUpper(channelID), username)
 }
 
 func (c *Client) Topic(channelID string) string {
@@ -857,11 +896,12 @@ func (c *Client) Topic(channelID string) string {
 		return ch.Topic.Value
 	}
 
-	if c.sc == nil {
+	sc := c.apiClient()
+	if sc == nil {
 		return ""
 	}
 
-	info, err := c.sc.GetConversationInfo(&slack.GetConversationInfoInput{
+	info, err := sc.GetConversationInfo(&slack.GetConversationInfoInput{
 		ChannelID: upperID,
 	})
 	if err != nil {
@@ -893,9 +933,14 @@ func (c *Client) UpdateTopic(channelID, text string) {
 }
 
 func (c *Client) SetTopic(channelID, text string) error {
+	sc := c.apiClient()
+	if sc == nil {
+		return errNotConnected
+	}
+
 	upperID := strings.ToUpper(channelID)
 
-	_, err := c.sc.SetTopicOfConversation(upperID, text)
+	_, err := sc.SetTopicOfConversation(upperID, text)
 	if err == nil {
 		c.UpdateTopic(upperID, text)
 	}
@@ -922,11 +967,12 @@ func (c *Client) GetChannelName(channelID string) string {
 
 	c.RUnlock()
 
-	if strings.HasPrefix(strings.ToUpper(channelID), "D") || c.sc == nil {
+	sc := c.apiClient()
+	if strings.HasPrefix(strings.ToUpper(channelID), "D") || sc == nil {
 		return channelID
 	}
 
-	info, err := c.sc.GetConversationInfo(&slack.GetConversationInfoInput{
+	info, err := sc.GetConversationInfo(&slack.GetConversationInfoInput{
 		ChannelID: channelID,
 	})
 	if err != nil || info == nil {
@@ -943,7 +989,12 @@ func (c *Client) GetChannelName(channelID string) string {
 }
 
 func (c *Client) CreateChannel(ctx context.Context, name string, isPrivate bool) (*slack.Channel, error) {
-	ch, err := c.sc.CreateConversationContext(ctx, slack.CreateConversationParams{
+	sc := c.apiClient()
+	if sc == nil {
+		return nil, errNotConnected
+	}
+
+	ch, err := sc.CreateConversationContext(ctx, slack.CreateConversationParams{
 		ChannelName: name,
 		IsPrivate:   isPrivate,
 	})
@@ -1147,20 +1198,27 @@ func (c *Client) GetChannelID(ctx context.Context, name string) string {
 }
 
 func (c *Client) GetConversationInfo(ctx context.Context, channelID string) (*slack.Channel, error) {
-	return c.sc.GetConversationInfoContext(ctx, &slack.GetConversationInfoInput{
+	sc := c.apiClient()
+	if sc == nil {
+		return nil, errNotConnected
+	}
+
+	return sc.GetConversationInfoContext(ctx, &slack.GetConversationInfoInput{
 		ChannelID: channelID,
 	})
 }
 
 func (c *Client) MarkConversation(ctx context.Context, channelID, ts string) error {
-	return c.sc.MarkConversationContext(ctx, channelID, ts)
+	sc := c.apiClient()
+	if sc == nil {
+		return errNotConnected
+	}
+
+	return sc.MarkConversationContext(ctx, channelID, ts)
 }
 
-func (c *Client) resolveChannelUsers(members []string) []*slack.User {
-	selfID := ""
-	if c.info != nil && c.info.User != nil {
-		selfID = c.info.User.ID
-	}
+func (c *Client) resolveChannelUsersContext(ctx context.Context, members []string) []*slack.User {
+	selfID := c.UserID()
 
 	users, missing := c.cachedChannelUsers(members, selfID)
 	if len(missing) == 0 {
@@ -1168,8 +1226,8 @@ func (c *Client) resolveChannelUsers(members []string) []*slack.User {
 	}
 
 	if c.isCookieSession() {
-		ctx, cancel := context.WithTimeout(context.Background(), edgeUsersTimeout)
-		c.fetchEdgeUsersInfo(ctx, missing)
+		edgeCtx, cancel := context.WithTimeout(ctx, edgeUsersTimeout)
+		c.fetchEdgeUsersInfo(edgeCtx, missing)
 		cancel()
 
 		users, missing = c.cachedChannelUsers(members, selfID)
@@ -1182,6 +1240,10 @@ func (c *Client) resolveChannelUsers(members []string) []*slack.User {
 	}
 
 	for _, uid := range missing {
+		if ctx.Err() != nil {
+			break
+		}
+
 		if u := c.GetUser(uid); u != nil {
 			users = append(users, u)
 		}
@@ -1214,7 +1276,12 @@ func (c *Client) cachedChannelUsers(members []string, selfID string) ([]*slack.U
 	return users, missing
 }
 
-func (c *Client) fetchChannelMembers(channelID string) ([]string, error) {
+func (c *Client) fetchChannelMembersContext(ctx context.Context, channelID string) ([]string, error) {
+	sc := c.apiClient()
+	if sc == nil {
+		return nil, errNotConnected
+	}
+
 	const limit = 100
 
 	params := slack.GetUsersInConversationParameters{
@@ -1225,19 +1292,21 @@ func (c *Client) fetchChannelMembers(channelID string) ([]string, error) {
 
 	var allMembers []string
 
-	for {
-		members, nextCursor, err := c.sc.GetUsersInConversation(&params)
+	for range maxPaginationPages {
+		prevCursor := params.Cursor
+
+		members, nextCursor, err := sc.GetUsersInConversationContext(ctx, &params)
 		if err != nil {
 			return nil, err
 		}
 
-		params.Cursor = nextCursor
-
 		allMembers = append(allMembers, members...)
 
-		if nextCursor == "" {
+		if nextCursor == "" || nextCursor == prevCursor {
 			break
 		}
+
+		params.Cursor = nextCursor
 	}
 
 	c.Lock()
@@ -1251,6 +1320,10 @@ func (c *Client) fetchChannelMembers(channelID string) ([]string, error) {
 }
 
 func (c *Client) GetChannelUsers(channelID string) ([]*slack.User, error) {
+	return c.GetChannelUsersContext(context.Background(), channelID)
+}
+
+func (c *Client) GetChannelUsersContext(ctx context.Context, channelID string) ([]*slack.User, error) {
 	if channelID == "" {
 		return nil, nil
 	}
@@ -1262,16 +1335,18 @@ func (c *Client) GetChannelUsers(channelID string) ([]*slack.User, error) {
 	_, hasChannel := c.channelData[channelID]
 	c.RUnlock()
 
-	if hasMembers && ((entry.fetchedAt > 0 && now-entry.fetchedAt < int64(channelMembersCacheTTL.Seconds())) || c.sc == nil) {
-		return c.resolveChannelUsers(entry.members), nil
+	sc := c.apiClient()
+
+	if hasMembers && ((entry.fetchedAt > 0 && now-entry.fetchedAt < int64(channelMembersCacheTTL.Seconds())) || sc == nil) {
+		return c.resolveChannelUsersContext(ctx, entry.members), nil
 	}
 
-	if c.sc == nil {
+	if sc == nil {
 		return nil, nil
 	}
 
 	if !hasChannel {
-		info, err := c.sc.GetConversationInfo(&slack.GetConversationInfoInput{
+		info, err := sc.GetConversationInfoContext(ctx, &slack.GetConversationInfoInput{
 			ChannelID: channelID,
 		})
 		if err != nil {
@@ -1285,20 +1360,21 @@ func (c *Client) GetChannelUsers(channelID string) ([]*slack.User, error) {
 		c.cacheChannel(*info)
 	}
 
-	allMembers, err := c.fetchChannelMembers(channelID)
+	allMembers, err := c.fetchChannelMembersContext(ctx, channelID)
 	if err != nil {
 		return nil, err
 	}
 
-	return c.resolveChannelUsers(allMembers), nil
+	return c.resolveChannelUsersContext(ctx, allMembers), nil
 }
 
 func (c *Client) GetUsersInConversation(channelID string) ([]string, error) {
-	if c.sc == nil {
-		return nil, errors.New("slackclient: not connected")
+	sc := c.apiClient()
+	if sc == nil {
+		return nil, errNotConnected
 	}
 
-	members, _, err := c.sc.GetUsersInConversation(&slack.GetUsersInConversationParameters{
+	members, _, err := sc.GetUsersInConversation(&slack.GetUsersInConversationParameters{
 		ChannelID: channelID,
 	})
 
@@ -1309,6 +1385,18 @@ func (c *Client) cachedDMOtherUserID(upperID, selfID string) (string, bool) {
 	c.RLock()
 	defer c.RUnlock()
 
+	if uid, ok := c.cachedDMOtherPeerLocked(upperID, selfID); ok {
+		return uid, true
+	}
+
+	if selfID != "" && c.isCachedSelfDMLocked(upperID, selfID) {
+		return selfID, true
+	}
+
+	return "", false
+}
+
+func (c *Client) cachedDMOtherPeerLocked(upperID, selfID string) (string, bool) {
 	if ch, ok := c.channelData[upperID]; ok && ch.User != "" && ch.User != selfID {
 		return ch.User, true
 	}
@@ -1328,6 +1416,22 @@ func (c *Client) cachedDMOtherUserID(upperID, selfID string) (string, bool) {
 	}
 
 	return "", false
+}
+
+func (c *Client) isCachedSelfDMLocked(upperID, selfID string) bool {
+	if ch, ok := c.channelData[upperID]; ok && ch.User == selfID {
+		return true
+	}
+
+	if dmChID, ok := c.dmChannels[selfID]; ok && strings.EqualFold(dmChID, upperID) {
+		return true
+	}
+
+	if entry, ok := c.channelMembers[upperID]; ok && len(entry.members) == 1 && entry.members[0] == selfID {
+		return true
+	}
+
+	return false
 }
 
 func (c *Client) CacheDMChannel(userID, channelID string) {
@@ -1355,17 +1459,18 @@ func (c *Client) GetDMOtherUserID(channelID, myUserID string) (string, bool) {
 		return uid, true
 	}
 
-	if c.sc == nil {
+	sc := c.apiClient()
+	if sc == nil {
 		return "", false
 	}
 
-	info, err := c.sc.GetConversationInfo(&slack.GetConversationInfoInput{
+	info, err := sc.GetConversationInfo(&slack.GetConversationInfoInput{
 		ChannelID: upperID,
 	})
 	if err == nil && info != nil {
 		c.cacheChannel(*info)
 
-		if info.User != "" && info.User != selfID {
+		if info.User != "" {
 			c.CacheDMChannel(info.User, upperID)
 			return info.User, true
 		}
@@ -1381,6 +1486,11 @@ func (c *Client) GetDMOtherUserID(channelID, myUserID string) (string, bool) {
 			c.CacheDMChannel(m, upperID)
 			return m, true
 		}
+	}
+
+	if len(members) == 1 && members[0] != "" && members[0] == selfID {
+		c.CacheDMChannel(selfID, upperID)
+		return selfID, true
 	}
 
 	return "", false
@@ -1508,6 +1618,11 @@ func (c *Client) InvalidateUserChannels(userID string) {
 }
 
 func (c *Client) fetchUserPublicChannels(ctx context.Context, userID string) ([]slack.Channel, []string, error) {
+	sc := c.apiClient()
+	if sc == nil {
+		return nil, nil, errNotConnected
+	}
+
 	params := slack.GetConversationsForUserParameters{
 		UserID:          userID,
 		Types:           []string{convTypePublicChannel},
@@ -1520,8 +1635,10 @@ func (c *Client) fetchUserPublicChannels(ctx context.Context, userID string) ([]
 		chMeta []slack.Channel
 	)
 
-	for {
-		channels, nextCursor, err := c.sc.GetConversationsForUserContext(ctx, &params)
+	for range maxPaginationPages {
+		prevCursor := params.Cursor
+
+		channels, nextCursor, err := sc.GetConversationsForUserContext(ctx, &params)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -1534,7 +1651,7 @@ func (c *Client) fetchUserPublicChannels(ctx context.Context, userID string) ([]
 
 		chMeta = append(chMeta, channels...)
 
-		if nextCursor == "" {
+		if nextCursor == "" || nextCursor == prevCursor {
 			break
 		}
 
@@ -1559,7 +1676,7 @@ func (c *Client) GetUserChannels(ctx context.Context, userID string) ([]string, 
 		return slices.Clone(entry.channels), nil
 	}
 
-	if c.sc == nil {
+	if c.apiClient() == nil {
 		if ok {
 			return slices.Clone(entry.channels), nil
 		}
