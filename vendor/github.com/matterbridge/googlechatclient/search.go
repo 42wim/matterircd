@@ -120,7 +120,7 @@ func (c *Client) doBatchExecute(ctx context.Context, rpcID, sourcePath, fReq str
 
 	for attempt := 0; ; attempt++ {
 		respBytes, status, header, err := c.doBatchExecuteOnce(ctx, rpcID, sourcePath, fReq)
-		if err == nil && status > 0 && status < http.StatusBadRequest {
+		if err == nil && status >= http.StatusOK && status < http.StatusMultipleChoices {
 			return respBytes, nil
 		}
 

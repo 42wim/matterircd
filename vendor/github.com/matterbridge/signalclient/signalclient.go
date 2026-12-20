@@ -437,38 +437,53 @@ func (c *Client) watchConnectionStatus(ctx context.Context, statusChan chan sign
 			return
 		case status, ok := <-statusChan:
 			if !ok {
+				if ctx.Err() == nil && c.connected.Swap(false) {
+					err := errors.New("signalclient: connection status stream closed")
+					c.emit(&Message{Type: EventDisconnected, Err: err})
+
+					if cb := c.OnDisconnect; cb != nil {
+						go cb(err)
+					}
+				}
+
 				return
 			}
 
-			switch status.Event {
-			case signalmeow.SignalConnectionEventConnected:
-				c.connected.Store(true)
-				c.emit(&Message{Type: EventConnected})
+			c.handleConnectionStatus(status)
+		}
+	}
+}
 
-				if cb := c.OnConnect; cb != nil {
-					go cb()
-				}
-			case signalmeow.SignalConnectionEventDisconnected:
-				c.connected.Store(false)
-				c.emit(&Message{Type: EventDisconnected, Err: status.Err})
+func (c *Client) handleConnectionStatus(status signalmeow.SignalConnectionStatus) {
+	switch status.Event {
+	case signalmeow.SignalConnectionEventConnected:
+		c.connected.Store(true)
+		c.emit(&Message{Type: EventConnected})
 
-				if cb := c.OnDisconnect; cb != nil {
-					go cb(status.Err)
-				}
-			case signalmeow.SignalConnectionEventLoggedOut:
-				c.connected.Store(false)
+		if cb := c.OnConnect; cb != nil {
+			go cb()
+		}
+	case signalmeow.SignalConnectionEventDisconnected,
+		signalmeow.SignalConnectionEventError,
+		signalmeow.SignalConnectionEventFatalError:
+		c.connected.Store(false)
+		c.emit(&Message{Type: EventDisconnected, Err: status.Err})
 
-				err := ErrAuthExpired
-				if status.Err != nil {
-					err = fmt.Errorf("%w: %w", ErrAuthExpired, status.Err)
-				}
+		if cb := c.OnDisconnect; cb != nil {
+			go cb(status.Err)
+		}
+	case signalmeow.SignalConnectionEventLoggedOut:
+		c.connected.Store(false)
 
-				c.emit(&Message{Type: EventLoggedOut, Err: err})
+		err := ErrAuthExpired
+		if status.Err != nil {
+			err = fmt.Errorf("%w: %w", ErrAuthExpired, status.Err)
+		}
 
-				if cb := c.OnDisconnect; cb != nil {
-					go cb(err)
-				}
-			}
+		c.emit(&Message{Type: EventLoggedOut, Err: err})
+
+		if cb := c.OnDisconnect; cb != nil {
+			go cb(err)
 		}
 	}
 }
