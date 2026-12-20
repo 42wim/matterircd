@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"testing"
 
+	bolt "go.etcd.io/bbolt"
+
 	"github.com/42wim/matterircd/bridge"
 	"github.com/sorcix/irc"
 	"github.com/stretchr/testify/assert"
@@ -523,4 +525,59 @@ func TestMattermostDetailsAndScrollbackShortIDs(t *testing.T) {
 			assert.Contains(t, rc.take(), cmd.usageOutput)
 		})
 	}
+}
+
+func TestServiceAndServerCommandsSafeWhenBridgeNil(t *testing.T) {
+	u, _ := newTestUserBridge(t, "", &replayTestBridge{})
+	u.br = nil
+
+	srv := u.Srv
+	ch := srv.Channel("ch1")
+	assert.NoError(t, ch.Join(u))
+
+	// Server commands with nil u.br must not panic.
+	assert.NoError(t, CmdList(srv, u, &irc.Message{Command: irc.LIST}))
+	assert.NoError(t, CmdWho(srv, u, &irc.Message{Command: irc.WHO, Params: []string{ch.String()}}))
+	assert.NoError(t, CmdInvite(srv, u, &irc.Message{Command: irc.INVITE, Params: []string{u.Nick, ch.String()}}))
+	assert.NoError(t, CmdKick(srv, u, &irc.Message{Command: irc.KICK, Params: []string{ch.String(), u.Nick}}))
+	assert.NoError(t, CmdLusers(srv, u, &irc.Message{Command: irc.LUSERS}))
+	assert.NoError(t, CmdMotd(srv, u, &irc.Message{Command: irc.MOTD}))
+	assert.NoError(t, CmdNick(srv, u, &irc.Message{Command: irc.NICK, Params: []string{"newme"}}))
+
+	// Logged-in service commands with nil u.br must return cleanly without panicking.
+	replay(u, u, []string{"#general"}, serviceMattermost)
+	details(u, u, []string{"12345678901234567890123456"}, serviceMattermost)
+	search(u, u, []string{"hello"}, serviceMattermost)
+	searchUsers(u, u, []string{"alice"}, serviceMattermost)
+	part(u, u, []string{"#general"}, serviceMattermost)
+	permalink(u, u, []string{"#general"}, serviceMattermost)
+	ping(u, u, nil, serviceMattermost)
+	scrollback(u, u, []string{"#general"}, serviceMattermost)
+	updatelastviewed(u, u, []string{"#general"}, serviceMattermost)
+	lastsent(u, u, nil, serviceMattermost)
+	channelHeader(u, u, []string{"get", "#general"}, serviceMattermost)
+	channelCmd(u, u, []string{"info", "#general"}, serviceMattermost)
+	repliedCmd(u, u, []string{"#general"}, serviceMattermost)
+	repliedCmd(u, u, []string{"clear", "#general"}, serviceMattermost)
+}
+
+func TestBoltDBGlobalEventAndRepliedSkipWhenBridgeNil(t *testing.T) {
+	u, db := newTestUserBridge(t, "", &replayTestBridge{})
+	u.br = nil
+	u.User = "alice"
+	u.addRepliedThread("ch1", "root1")
+
+	u.saveGlobalLastEventTime(1712345678901)
+	u.flushRepliedThreads()
+
+	assert.Equal(t, int64(0), u.getGlobalLastEventTime())
+
+	// Confirm neither legacy nor mattermost buckets were created/written while u.br == nil.
+	err := db.View(func(tx *bolt.Tx) error {
+		assert.Nil(t, tx.Bucket([]byte("alice")))
+		assert.Nil(t, tx.Bucket([]byte("mattermost:alice")))
+
+		return nil
+	})
+	assert.NoError(t, err)
 }

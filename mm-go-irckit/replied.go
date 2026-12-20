@@ -118,7 +118,7 @@ func (u *User) isRepliedThread(channelID, threadID string) bool {
 }
 
 func (u *User) formatHighlightSuffix(tag string) string {
-	if u.br != nil && u.br.FormatterConfig().Unicode {
+	if br := u.currentBridge(); br != nil && br.FormatterConfig().Unicode {
 		return " (\U0001F514 " + tag + ")"
 	}
 
@@ -126,7 +126,7 @@ func (u *User) formatHighlightSuffix(tag string) string {
 }
 
 func (u *User) formatMentionSuffix(nick string) string {
-	if u.br != nil && u.br.FormatterConfig().Unicode {
+	if br := u.currentBridge(); br != nil && br.FormatterConfig().Unicode {
 		return " (\U0001F514 " + nick + ")"
 	}
 
@@ -246,15 +246,22 @@ func (u *User) flushRepliedThreads() {
 	u.repliedDirty = false
 	u.repliedMu.Unlock()
 
-	db := u.getDB()
+	br := u.currentBridge()
+	if br == nil {
+		return
+	}
+
+	proto := br.Protocol()
+	if proto == "" {
+		return
+	}
+
+	db := u.getDB(proto)
 	if db == nil {
 		return
 	}
 
-	proto := u.currentProtocol()
-	if proto == "" {
-		return
-	}
+	bucket := u.dbBucketNameFor(proto)
 
 	data, err := json.Marshal(snap)
 	if err != nil {
@@ -263,7 +270,7 @@ func (u *User) flushRepliedThreads() {
 	}
 
 	err = db.Update(func(tx *bolt.Tx) error {
-		b, err2 := tx.CreateBucketIfNotExists(u.dbBucketName())
+		b, err2 := tx.CreateBucketIfNotExists(bucket)
 		if err2 != nil {
 			return err2
 		}
@@ -353,7 +360,10 @@ func (u *User) repliedList(toUser *User, filterChannelID string) {
 		return strings.Compare(a.label, b.label)
 	})
 
-	colorMode := u.br.BridgeConfig().ThreadContextColor
+	colorMode := ""
+	if br := u.currentBridge(); br != nil {
+		colorMode = br.BridgeConfig().ThreadContextColor
+	}
 
 	for _, e := range entries {
 		formatted := make([]string, len(e.ids))
@@ -389,7 +399,12 @@ func (u *User) repliedClear(toUser *User, args []string) {
 	)
 
 	if chName, ok := strings.CutPrefix(args[0], "#"); ok {
-		targetChID = u.br.GetChannelID(u.ctx, chName, u.br.GetMe().TeamID)
+		br := u.currentBridge()
+		if br == nil {
+			return
+		}
+
+		targetChID = br.GetChannelID(u.ctx, chName, br.GetMe().TeamID)
 		if targetChID == "" {
 			u.MsgUser(toUser, args[0]+" not found")
 			return
@@ -512,18 +527,23 @@ func repliedCmd(u *User, toUser *User, args []string, _ string) {
 		return
 	}
 
-	if len(args) == 1 {
-		if chName, ok := strings.CutPrefix(args[0], "#"); ok {
-			channelID := u.br.GetChannelID(u.ctx, chName, u.br.GetMe().TeamID)
-			if channelID == "" {
-				u.MsgUser(toUser, args[0]+" not found")
-				return
-			}
-
-			u.repliedList(toUser, channelID)
-
+	if len(args) == 1 && strings.HasPrefix(args[0], "#") {
+		br := u.currentBridge()
+		if br == nil {
 			return
 		}
+
+		chName := strings.TrimPrefix(args[0], "#")
+
+		channelID := br.GetChannelID(u.ctx, chName, br.GetMe().TeamID)
+		if channelID == "" {
+			u.MsgUser(toUser, args[0]+" not found")
+			return
+		}
+
+		u.repliedList(toUser, channelID)
+
+		return
 	}
 
 	u.MsgUser(toUser, "usage: REPLIED [#channel] | REPLIED CLEAR [* | #channel [id...] | <id...>]")

@@ -964,7 +964,8 @@ func (s *Signal) Part(ctx context.Context, channelID string) error {
 	delete(s.groupSnapshots, channelID)
 	s.namesMu.Unlock()
 
-	s.rebuildNames()
+	renamed := s.rebuildNames()
+	s.emitRenamedChannels(renamed, channelID)
 
 	return nil
 }

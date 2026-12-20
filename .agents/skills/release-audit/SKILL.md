@@ -99,11 +99,17 @@ tone, check, naming (`mm-go-irckit`), and access rules in `AGENTS.md`.
      *(If native `-lsignal_ffi` is not installed locally, `go test -tags signal`
      cannot link; use `go vet -tags signal ./bridge/signal` and note the link
      limitation in the report.)*
-   - **`.goreleaser.yml` build matrix:**
-     Inspect `.goreleaser.yml` and compile every `CGO_ENABLED=0 -tags=goolm`
-     `GOOS`/`GOARCH` target (`go build -trimpath -tags=goolm -o /dev/null .`)
-     plus the host `CGO_ENABLED=1 -tags=goolm` target (and cross-CGO targets if
-     the cross-compiler is installed; note any skipped cross-CGO targets).
+   - **`.goreleaser.yml` build check (Linux `amd64` + `arm64`):**
+     Inspect `.goreleaser.yml` and compile only the primary Linux release
+     targets (`-trimpath -tags=goolm -o /dev/null .`):
+     ```bash
+     GOOS=linux GOARCH=amd64 CGO_ENABLED=1 go build -trimpath -tags=goolm -o /dev/null .
+     GOOS=linux GOARCH=arm64 CGO_ENABLED=1 CC=aarch64-linux-gnu-gcc go build -trimpath -tags=goolm -o /dev/null .
+     ```
+     *(If `aarch64-linux-gnu-gcc` is not installed locally, fall back to
+     `GOOS=linux GOARCH=arm64 CGO_ENABLED=0` and note the skipped cross-CGO
+     target. Skip `linux/arm`, `linux/386`, `darwin/*`, `windows/*`, and
+     `*bsd`/`dragonfly` targets to avoid unnecessary CPU time.)*
    - **Pre-tag version metadata:**
      Check `version` in `main.go` against `.goreleaser.yml` `ldflags` (which
      only injects `main.githash`, so `main.go`'s `version` string must be

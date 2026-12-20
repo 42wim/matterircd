@@ -228,6 +228,82 @@ func TestEmitChatPostClonesHistoryEvent(t *testing.T) {
 	assert.Equal(t, "hello world", storedData.Text)
 }
 
+func TestHandleGroupUpdateSelfRemovalEmitsRenamedDuplicateGroup(t *testing.T) {
+	sc := signalclient.New(signalclient.Credentials{})
+	sc.User = &signalclient.User{ACI: "aci-me", Me: true}
+	sc.CacheUser(sc.User)
+	sc.CacheUser(&signalclient.User{ACI: "aci-other", ProfileName: "Other"})
+
+	grpA := &signalclient.Group{
+		ID:      "grp-a",
+		Title:   "Family",
+		Members: []string{"aci-me", "aci-other"},
+	}
+	grpB := &signalclient.Group{
+		ID:      "grp-b",
+		Title:   "Family",
+		Members: []string{"aci-me", "aci-other"},
+	}
+
+	sc.CacheGroup(grpA)
+	sc.CacheGroup(grpB)
+
+	evChan := make(chan *bridge.Event, 8)
+	s := &Signal{
+		ctx:            context.Background(),
+		done:           make(chan struct{}),
+		sc:             sc,
+		eventChan:      evChan,
+		chanByID:       make(map[string]string),
+		idByChan:       make(map[string]string),
+		nickByACI:      make(map[string]string),
+		aciByNick:      make(map[string]string),
+		groupSnapshots: make(map[string]*signalclient.Group),
+	}
+
+	s.snapshotAllGroups()
+	s.rebuildNames()
+
+	assert.Equal(t, "family", s.channelNameByID("grp-a"))
+	assert.True(t, strings.HasPrefix(s.channelNameByID("grp-b"), "family-"))
+
+	// Mirror signalclient's FetchGroup/handleGroupRemoved: remove grp-a before emitting EventGroupUpdate.
+	sc.RemoveGroup("grp-a")
+
+	s.handleGroupUpdate(&signalclient.Message{
+		Type:    signalclient.EventGroupUpdate,
+		ConvID:  "grp-a",
+		IsGroup: true,
+		UserID:  "aci-other",
+		Group: &signalclient.Group{
+			ID:      "grp-a",
+			Title:   "Family",
+			Members: []string{"aci-other"},
+		},
+	})
+
+	assert.Equal(t, "family", s.channelNameByID("grp-b"))
+
+	var sawRemove, sawRenameB bool
+
+	for len(evChan) > 0 {
+		ev := <-evChan
+		switch ev.Type {
+		case "channel_remove":
+			if d, ok := ev.Data.(*bridge.ChannelRemoveEvent); ok && d.ChannelID == "grp-a" {
+				sawRemove = true
+			}
+		case "channel_update":
+			if d, ok := ev.Data.(*bridge.ChannelUpdateEvent); ok && d.ChannelID == "grp-b" && d.Name == "family" {
+				sawRenameB = true
+			}
+		}
+	}
+
+	assert.True(t, sawRemove)
+	assert.True(t, sawRenameB)
+}
+
 func BenchmarkEncodeDecodeSignalID(b *testing.B) {
 	const (
 		convID    = "group-id-base64-example"
