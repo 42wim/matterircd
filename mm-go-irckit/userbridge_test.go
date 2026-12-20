@@ -505,7 +505,7 @@ func TestAddUserToChannelWorkerPendingReplaySkipsAndFailure(t *testing.T) {
 		getChannelUsers: func(_ context.Context, channelID string) ([]*bridge.UserInfo, error) {
 			if channelID == chReplayFail {
 				u.saveLastViewedAt(chReplayFail, liveTS)
-				u.updateLastViewed(chReplayFail)
+				u.updateLastViewed(chReplayFail) //nolint:contextcheck
 			}
 
 			return nil, nil

@@ -189,10 +189,12 @@ func (u *User) loadRepliedThreads(protocol string) {
 		return
 	}
 
+	bucket := u.dbBucketNameFor(protocol)
+
 	var raw []byte
 
 	_ = db.View(func(tx *bolt.Tx) error {
-		b := tx.Bucket(u.dbBucketName())
+		b := tx.Bucket(bucket)
 		if b != nil {
 			if v := b.Get(repliedThreadsKey(protocol)); len(v) > 0 {
 				raw = bytes.Clone(v)
