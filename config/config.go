@@ -1131,35 +1131,115 @@ func validate(runtimeCfg *RuntimeConfig) error {
 }
 
 func (c *Config) watch() {
-	if runtime.GOOS == "illumos" {
+	if runtime.GOOS == "illumos" || c.cfgFile == "" {
 		return
 	}
+
+	watcher, err := fsnotify.NewWatcher()
+	if err != nil {
+		if logger != nil {
+			logger.WithError(err).Error("config watcher init failed")
+		}
+
+		return
+	}
+
+	configFile := filepath.Clean(c.cfgFile)
+	configDir := filepath.Dir(configFile)
+
+	realConfigFile, err := filepath.EvalSymlinks(configFile)
+	if err != nil {
+		realConfigFile = configFile
+	} else {
+		realConfigFile = filepath.Clean(realConfigFile)
+	}
+
+	err = watcher.Add(configDir)
+	if err != nil {
+		_ = watcher.Close()
+
+		if logger != nil {
+			logger.WithError(err).Error("config watcher failed to watch directory")
+		}
+
+		return
+	}
+
+	if realDir := filepath.Dir(realConfigFile); realDir != configDir {
+		_ = watcher.Add(realDir)
+	}
+
+	go c.runWatchLoop(watcher, configFile, realConfigFile)
+}
+
+func shouldReloadForWatchEvent(event fsnotify.Event, configFile string, realConfigFile *string) bool {
+	const writeOrCreateMask = fsnotify.Write | fsnotify.Create | fsnotify.Rename
+
+	eventFile := filepath.Clean(event.Name)
+
+	currentReal, err := filepath.EvalSymlinks(configFile)
+	if err == nil {
+		currentReal = filepath.Clean(currentReal)
+	} else {
+		currentReal = *realConfigFile
+	}
+
+	symlinkMoved := currentReal != *realConfigFile
+	if symlinkMoved {
+		*realConfigFile = currentReal
+	}
+
+	if symlinkMoved {
+		return true
+	}
+
+	return (eventFile == configFile || eventFile == *realConfigFile) && event.Op&writeOrCreateMask != 0
+}
+
+func (c *Config) runWatchLoop(watcher *fsnotify.Watcher, configFile, realConfigFile string) {
+	defer watcher.Close()
 
 	var (
 		mu    sync.Mutex
 		timer *time.Timer
 	)
 
-	// reload config on file changes
-	c.v.OnConfigChange(func(_ fsnotify.Event) {
+	scheduleReload := func() {
 		mu.Lock()
 		defer mu.Unlock()
 
-		// If a timer is already running, stop it (debounce)
 		if timer != nil {
 			timer.Stop()
 		}
 
-		// Wait 500ms after the last filesystem event before reloading
 		timer = time.AfterFunc(500*time.Millisecond, func() {
 			err := c.Reload()
 			if err != nil && logger != nil {
 				logger.WithError(err).Error("config reload failed")
 			}
 		})
-	})
+	}
 
-	c.v.WatchConfig()
+	for {
+		select {
+		case event, ok := <-watcher.Events:
+			if !ok {
+				return
+			}
+
+			if shouldReloadForWatchEvent(event, configFile, &realConfigFile) {
+				scheduleReload()
+			}
+		case err, ok := <-watcher.Errors:
+			if !ok {
+				return
+			}
+
+			if logger != nil {
+				logger.WithError(err).Error("config watcher error")
+			}
+		}
+	}
 }
 
 func parseCustomEmoji(slice []string) map[string]string {

@@ -4,7 +4,9 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/spf13/pflag"
 	"github.com/stretchr/testify/assert"
@@ -129,4 +131,40 @@ func TestExpandHomePath(t *testing.T) {
 	assert.Equal(t, filepath.Join(home, ".local", "matterircd", "sa.json"), rc.AI.ServiceAccountFile)
 	assert.Equal(t, filepath.Join(home, ".local", "share", "matterircd", "matrix"), rc.Matrix.EncryptionDir)
 	assert.Equal(t, "~otheruser/file.toml", expandHomePath("~otheruser/file.toml"))
+}
+
+func TestWatchReloadPreservesIncludeConfigUnderConcurrency(t *testing.T) {
+	dir := t.TempDir()
+	mainCfg := filepath.Join(dir, "matterircd.toml")
+	secretCfg := filepath.Join(dir, "ai-secrets.toml")
+
+	writeTestFile(t, secretCfg, "Token = \"keep-me\"\n")
+	writeTestFile(t, mainCfg, "debug = false\n\n[ai]\nIncludeConfig = \"ai-secrets.toml\"\n")
+
+	cfg, err := Load(mainCfg, pflag.NewFlagSet("test", pflag.ContinueOnError))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	assert.Equal(t, "keep-me", cfg.Current().AI.Token)
+
+	// Trigger filesystem watcher events while concurrently calling Reload().
+	writeTestFile(t, mainCfg, "debug = true\n\n[ai]\nIncludeConfig = \"ai-secrets.toml\"\n")
+
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Go(func() {
+			for range 10 {
+				_ = cfg.Reload()
+			}
+		})
+	}
+
+	wg.Wait()
+
+	assert.Eventually(t, func() bool {
+		rc := cfg.Current()
+
+		return rc.Debug && rc.AI.Token == "keep-me"
+	}, 2*time.Second, 25*time.Millisecond)
 }

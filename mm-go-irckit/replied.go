@@ -11,6 +11,7 @@ import (
 	bolt "go.etcd.io/bbolt"
 
 	"github.com/42wim/matterircd/bridge"
+	"github.com/42wim/matterircd/utils"
 )
 
 const (
@@ -180,7 +181,7 @@ func (u *User) applyRepliedHighlight(event *bridge.ChannelMessageEvent) {
 		return
 	}
 
-	event.Text += u.formatHighlightSuffix(tag)
+	event.Text = utils.AppendMessageSuffix(event.Text, u.formatHighlightSuffix(tag))
 }
 
 func (u *User) loadRepliedThreads(protocol string) {
@@ -367,13 +368,44 @@ func (u *User) repliedList(toUser *User, filterChannelID string) {
 		colorMode = br.BridgeConfig().ThreadContextColor
 	}
 
+	maxLen := u.maxLineLength()
+	if maxLen <= 0 {
+		maxLen = 400
+	}
+
 	for _, e := range entries {
-		formatted := make([]string, len(e.ids))
-		for i, id := range e.ids {
-			formatted[i] = formatSingleThreadContext(colorMode, "@@", displayPostID(id), id)
+		u.emitRepliedChannelLines(toUser, e.label, e.ids, colorMode, maxLen)
+	}
+}
+
+func (u *User) emitRepliedChannelLines(toUser *User, label string, ids []string, colorMode string, maxLen int) {
+	var line strings.Builder
+
+	fmt.Fprintf(&line, "%s (%d): ", label, len(ids))
+
+	count := 0
+
+	for _, id := range ids {
+		tok := formatSingleThreadContext(colorMode, "@@", displayPostID(id), id)
+		if count > 0 && line.Len()+1+len(tok) > maxLen {
+			u.MsgUser(toUser, line.String())
+			line.Reset()
+			line.WriteString("  ")
+
+			count = 0
 		}
 
-		u.MsgUser(toUser, fmt.Sprintf("%s (%d): %s", e.label, len(e.ids), strings.Join(formatted, " ")))
+		if count > 0 {
+			line.WriteByte(' ')
+		}
+
+		line.WriteString(tok)
+
+		count++
+	}
+
+	if count > 0 {
+		u.MsgUser(toUser, line.String())
 	}
 }
 

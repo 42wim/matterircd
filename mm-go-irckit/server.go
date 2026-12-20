@@ -620,6 +620,8 @@ func (s *server) Quit(u *User, message string) {
 		u.finishOutboundSession()
 		u.flushLastViewedAt()
 		u.saveGlobalLastEventTime(u.lastEventTime.Load())
+		u.flushRepliedThreads()
+		u.flushShortIDs()
 
 		u.eventLoopMutex.Lock()
 		if u.br == br {

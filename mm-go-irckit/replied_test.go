@@ -1,6 +1,8 @@
 package irckit
 
 import (
+	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/42wim/matterircd/bridge"
@@ -198,6 +200,17 @@ func TestApplyRepliedHighlight(t *testing.T) {
 			},
 			want: "hey @" + u.Nick + " updated \x1d(edited)\x1d",
 		},
+		{
+			name: "CTCP ACTION keeps closing delimiter at end",
+			event: &bridge.ChannelMessageEvent{
+				ChannelID: "ch1",
+				MessageID: "reply2",
+				ParentID:  "root1",
+				Sender:    other,
+				Text:      "\x01ACTION waves\x01",
+			},
+			want: "\x01ACTION waves (re @replied)\x01",
+		},
 	}
 
 	for _, tc := range tests {
@@ -208,5 +221,46 @@ func TestApplyRepliedHighlight(t *testing.T) {
 				t.Fatalf("got %q, want %q", tc.event.Text, tc.want)
 			}
 		})
+	}
+}
+
+func TestApplyShowMentionsPreservesCTCPAction(t *testing.T) {
+	u, _ := newTestUserBridge(t, "[mattermost]\nShowMentions = true\n", &replayTestBridge{protocol: serviceMattermost})
+	u.Nick = "alice"
+	u.MentionKeys = []string{"deploy"}
+
+	got := u.applyShowMentions("\x01ACTION kicks off deploy\x01")
+
+	want := "\x01ACTION kicks off deploy (@alice)\x01"
+	if got != want {
+		t.Fatalf("got %q, want %q", got, want)
+	}
+}
+
+func TestRepliedListWrapsLongLines(t *testing.T) {
+	u, rc := newRecordingTestUserBridge(t, "[mattermost]\nHighlightRepliedThreads = \"on\"\n", &replayTestBridge{protocol: serviceMattermost})
+
+	for i := range 40 {
+		u.addRepliedThread("ch1", fmt.Sprintf("1234567890123456789012%04d", i))
+	}
+
+	serviceBot, ok := u.Srv.HasUser(serviceMattermost)
+	if !ok {
+		t.Fatal("expected mattermost service bot")
+	}
+
+	u.repliedList(serviceBot, "")
+
+	raw := rc.take()
+
+	lines := strings.Split(strings.TrimSpace(raw), "\r\n")
+	if len(lines) < 3 {
+		t.Fatalf("expected wrapped output across multiple IRC lines, got %d line(s): %q", len(lines), raw)
+	}
+
+	for _, line := range lines {
+		if len(line) > 510 {
+			t.Fatalf("IRC line exceeds 510 bytes (%d): %q", len(line), line)
+		}
 	}
 }

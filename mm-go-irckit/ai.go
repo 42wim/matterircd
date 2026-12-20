@@ -591,7 +591,9 @@ func summarize(u *User, toUser *User, args []string, service string) {
 		PreserveNewLines:   fmtCfg.PreserveNewLines,
 	}
 
-	utils.ProcessMessageText(summaryResult.Content, opts, func(line string) {
+	summaryText := utils.WrapMessage(summaryResult.Content, u.maxLineLength())
+
+	utils.ProcessMessageText(summaryText, opts, func(line string) {
 		trimmed := strings.TrimRight(line, " \r\t")
 		if trimmed != "" {
 			u.MsgUser(toUser, trimmed)

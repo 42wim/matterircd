@@ -381,7 +381,13 @@ func TestPrivMsgLocalAndNonPostDoNotTouchActivity(t *testing.T) {
 		assert.Zero(t, u.lastActivity.Load(), "target %s (%q) should not touch activity", tc.target, tc.trailing)
 	}
 
-	assert.Eventually(t, func() bool { return rc.take() != "" }, time.Second, 5*time.Millisecond)
+	var out strings.Builder
+
+	assert.Eventually(t, func() bool {
+		out.WriteString(rc.take())
+
+		return strings.Count(out.String(), "<command> help for more info") >= 2
+	}, time.Second, 5*time.Millisecond)
 
 	// Failed send must not touch activity.
 	br.msgErr = errors.New("network error")

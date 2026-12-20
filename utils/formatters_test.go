@@ -530,6 +530,41 @@ func TestMarkdownLinkFormatting(t *testing.T) {
 			inlineCode: "\x02\x030,14",
 			want:       "\x1f\x0314\x02\x030,14repo\x11\x0f\u00a0\x0314(\x03\x0314https://example.com\x03\x0314)\x03 next",
 		},
+		{
+			name:     "mIRC color reset before numeric URL inserts bold guard",
+			input:    "[router](192.168.1.1)",
+			linkText: "\x0312",
+			linkURL:  "",
+			want:     "\x0312router\x03\u00a0\x0312(\x03\x02\x02192.168.1.1\x0312)\x03",
+		},
+		{
+			name:     "hex color reset before numeric/hex URL inserts bold guard",
+			input:    "[router](192.168.1.1)",
+			linkText: "\x04112233",
+			linkURL:  "",
+			want:     "\x04112233router\x04\u00a0\x04112233(\x04\x02\x02192.168.1.1\x04112233)\x04",
+		},
+		{
+			name:     "mIRC color reset before trailing digits inserts bold guard",
+			input:    "[v1](https://example.com)123",
+			linkText: "\x0312",
+			linkURL:  "",
+			want:     "\x0312v1\x03\u00a0\x0312(\x03https://example.com\x0312)\x03\x02\x02123",
+		},
+		{
+			name:     "hex color reset before trailing hex chars inserts bold guard",
+			input:    "[v1](https://example.com)abcdef",
+			linkText: "\x04112233",
+			linkURL:  "",
+			want:     "\x04112233v1\x04\u00a0\x04112233(\x04https://example.com\x04112233)\x04\x02\x02abcdef",
+		},
+		{
+			name:     "URL-only mIRC color reset before trailing digits inserts bold guard",
+			input:    "[v1](https://example.com)123",
+			linkText: "",
+			linkURL:  "\x0314",
+			want:     "v1\u00a0\x0314(https://example.com)\x03\x02\x02123",
+		},
 	}
 
 	for _, tc := range tests {

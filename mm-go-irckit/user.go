@@ -1100,11 +1100,14 @@ func (u *User) Decode() {
 
 			// Redact sensitive information for logging
 			logMsg := bufferedMsg
-			if bufferedMsg.Command == irc.PRIVMSG && strings.HasPrefix(bufferedMsg.Trailing, "login") {
-				// Create a shallow copy so we don't mutate the actual message sent to the channel
-				redactedMsg := *bufferedMsg
-				redactedMsg.Trailing = "login [redacted]"
-				logMsg = &redactedMsg
+			if bufferedMsg.Command == irc.PRIVMSG {
+				fields := strings.Fields(bufferedMsg.Trailing)
+				if len(fields) > 0 && strings.EqualFold(fields[0], "login") {
+					// Create a shallow copy so we don't mutate the actual message sent to the channel
+					redactedMsg := *bufferedMsg
+					redactedMsg.Trailing = "login [redacted]"
+					logMsg = &redactedMsg
+				}
 			}
 
 			logger.Tracef("flushing buffer: %#v", logMsg)
@@ -1396,6 +1399,8 @@ var loginServices = [...]string{
 
 // isServiceBot tells if nick is one of the service bots (the ones to login to and to send commands to).
 func isServiceBot(nick string) bool {
+	nick = strings.ToLower(nick)
+
 	return nick == serviceSlack || nick == serviceMattermost || nick == serviceMastodon || nick == serviceMatrix || nick == serviceMsTeams || nick == serviceGoogleChat || nick == serviceRocketChat || nick == serviceSignal || nick == serviceWhatsApp || nick == serviceAlias
 }
 
@@ -1408,6 +1413,7 @@ func isServiceUser(target *User) bool {
 // whether the bot is reachable in the user's current login state. The generic bot handles the
 // logged in bridge's protocol, which is empty when not logged in.
 func (u *User) resolveService(nick string) (bridge.Bridger, string, bool) {
+	nick = strings.ToLower(nick)
 	br := u.currentBridge()
 
 	if nick == serviceAlias {
@@ -1441,8 +1447,8 @@ func incomingLogLine(msg *irc.Message) string {
 	switch {
 	case msg.Command == irc.PRIVMSG && len(msg.Params) > 0 && isServiceBot(msg.Params[0]):
 		// Don't log sensitive information
-		trail := strings.Split(msg.Trailing, " ")
-		if (msg.Trailing != "" && trail[0] == loginCommand) || (len(msg.Params) > 1 && msg.Params[1] == loginCommand) {
+		trail := strings.Fields(msg.Trailing)
+		if (len(trail) > 0 && strings.EqualFold(trail[0], loginCommand)) || (len(msg.Params) > 1 && strings.EqualFold(msg.Params[1], loginCommand)) {
 			dmsg = "<- PRIVMSG " + msg.Params[0] + " :" + loginCommand + " [redacted]"
 		}
 	case msg.Command == irc.PASS:

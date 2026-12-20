@@ -608,3 +608,67 @@ func TestDispatchEventSafeWhenBridgeNil(t *testing.T) {
 		assert.Equal(t, dispatchOK, status, ev.Type)
 	}
 }
+
+func TestServiceBotCaseInsensitiveRoutingAndRedaction(t *testing.T) {
+	assert.True(t, isServiceBot("Slack"))
+	assert.True(t, isServiceBot("MATTERMOST"))
+	assert.True(t, isServiceBot("SERVICE"))
+
+	u, _ := newTestUserBridge(t, "", &replayTestBridge{protocol: serviceMattermost})
+
+	_, proto, ok := u.resolveService("Mattermost")
+	assert.True(t, ok)
+	assert.Equal(t, serviceMattermost, proto)
+
+	_, proto, ok = u.resolveService("SERVICE")
+	assert.True(t, ok)
+	assert.Equal(t, serviceMattermost, proto)
+
+	_, _, ok = u.resolveService("Slack")
+	assert.False(t, ok)
+
+	u.br = nil
+	_, proto, ok = u.resolveService("Slack")
+	assert.True(t, ok)
+	assert.Equal(t, serviceSlack, proto)
+
+	for _, msg := range []*irc.Message{
+		{Command: irc.PRIVMSG, Params: []string{"mattermost"}, Trailing: "LOGIN user supersecret"},
+		{Command: irc.PRIVMSG, Params: []string{"Slack"}, Trailing: "login xoxp-secret"},
+		{Command: irc.PRIVMSG, Params: []string{"Matrix"}, Trailing: "  LOGIN server user pass"},
+		{Command: irc.PRIVMSG, Params: []string{"SERVICE"}, Trailing: "LOGIN token"},
+		{Command: irc.PRIVMSG, Params: []string{"Slack", "LOGIN"}, Trailing: "xoxp-secret"},
+	} {
+		got := incomingLogLine(msg)
+		assert.Contains(t, got, "[redacted]", "expected redaction for %v", msg)
+		assert.NotContains(t, got, "secret")
+		assert.NotContains(t, got, "pass")
+	}
+}
+
+func TestTeardownFlushesRepliedThreadsAndShortIDs(t *testing.T) {
+	u, db := newTestUserBridge(t, "[mattermost]\nHighlightRepliedThreads = \"on\"\n", &replayTestBridge{protocol: serviceMattermost})
+	u.User = "alice"
+	u.addRepliedThread("ch1", "root-teardown")
+	u.recordSeenID("ch1", "abcdef1234567890", true)
+
+	assert.True(t, u.teardownPreviousBridge())
+
+	// Verify both repliedThreads and shortIDs reached BoltDB before resetSessionState wiped memory.
+	err := db.View(func(tx *bolt.Tx) error {
+		b := tx.Bucket([]byte("mattermost:alice"))
+		if b == nil {
+			t.Fatal("expected mattermost:alice bucket to be populated on teardown")
+		}
+
+		assert.NotEmpty(t, b.Get(repliedThreadsKey(serviceMattermost)))
+
+		seenRoot := b.Bucket(seenIDsBucketName(serviceMattermost))
+		if seenRoot == nil || seenRoot.Bucket([]byte("ch1")) == nil {
+			t.Fatal("expected shortIDs bucket for ch1 to be populated on teardown")
+		}
+
+		return nil
+	})
+	assert.NoError(t, err)
+}

@@ -216,6 +216,20 @@ func TestMergeTopicEdit(t *testing.T) {
 			opts:   ProcessMessageOpts{},
 			want:   "[abc](https://example.com)",
 		},
+		{
+			name:   "replacing prefix and emptying link label with empty MarkdownLinkText retains opening bracket",
+			rawOld: "hello [docs](https://example.com)",
+			newIRC: "hi \u00a0(https://example.com)",
+			opts:   ProcessMessageOpts{},
+			want:   "hi [](https://example.com)",
+		},
+		{
+			name:   "colored link with numeric URL and trailing digits merges cleanly",
+			rawOld: "Ping [router](192.168.1.1)123 now",
+			newIRC: strings.Replace(FormatTopic("Ping [router](192.168.1.1)123 now", ProcessMessageOpts{LinkText: testLinkColor}), "now", "later", 1),
+			opts:   ProcessMessageOpts{LinkText: testLinkColor},
+			want:   "Ping [router](192.168.1.1)123 later",
+		},
 	}
 
 	for _, tc := range tests {
@@ -227,6 +241,35 @@ func TestMergeTopicEdit(t *testing.T) {
 				t.Errorf("MergeTopicEdit()\n got: %q\nwant: %q", got, tc.want)
 			}
 		})
+	}
+}
+
+func TestBuildMergedTopicZeroWidthLinkOpenerOrder(t *testing.T) {
+	t.Parallel()
+
+	rawOld := "See [oldlabel](https://example.com)"
+	opts := ProcessMessageOpts{}
+	ircOld := FormatTopic(rawOld, opts)
+	spans := alignTopicSpans(rawOld, ircOld, opts, nil)
+
+	// prefSpans = 4 ("See "), suffSpans = 13 ("](" and rest); midSpans contains "[" and "oldlabel".
+	got := buildMergedTopic(spans, 4, 13, "newlabel", nil)
+
+	want := "See [newlabel](https://example.com)"
+	if got != want {
+		t.Fatalf("buildMergedTopic() = %q, want %q", got, want)
+	}
+}
+
+func TestResyncTopicStringsBoundedWindow(t *testing.T) {
+	t.Parallel()
+
+	rawOld := strings.Repeat("-", 2000) + "\n" + strings.Repeat("a", 50000)
+	ircOld := FormatTopic(rawOld, ProcessMessageOpts{})
+
+	got := MergeTopicEdit(rawOld, ircOld, ProcessMessageOpts{})
+	if got != rawOld {
+		t.Fatalf("unchanged MergeTopicEdit returned len=%d, want len=%d", len(got), len(rawOld))
 	}
 }
 
