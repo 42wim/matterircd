@@ -52,9 +52,13 @@ type AIConfig struct {
 type Config struct {
 	current atomic.Pointer[RuntimeConfig]
 
-	v        *viper.Viper
-	cfgFile  string
-	reloadMu sync.Mutex
+	v         *viper.Viper
+	cfgFile   string
+	reloadMu  sync.Mutex
+	reloadGen atomic.Uint64
+
+	hookRunMu       sync.Mutex
+	lastNotifiedGen uint64
 
 	reloadHooks    []reloadHook
 	nextReloadHook uint64
@@ -956,6 +960,10 @@ func (c *Config) Reload() error {
 	}
 
 	err = c.publishRuntimeConfig()
+	if err == nil {
+		c.reloadGen.Add(1)
+	}
+
 	c.reloadMu.Unlock()
 
 	if err != nil {
@@ -967,8 +975,19 @@ func (c *Config) Reload() error {
 		logger.Info("configuration reloaded")
 	}
 
-	// Successfully reloaded, trigger all registered hooks safely.
-	// Run them from a snapshot without holding the lock: a hook is allowed to
+	// Serialize hook delivery and skip stale generations so concurrent reloads
+	// can never invoke hooks out of order with an older RuntimeConfig.
+	c.hookRunMu.Lock()
+	defer c.hookRunMu.Unlock()
+
+	curGen := c.reloadGen.Load()
+	if curGen <= c.lastNotifiedGen {
+		return nil
+	}
+
+	c.lastNotifiedGen = curGen
+
+	// Run hooks from a snapshot without holding hooksMu: a hook is allowed to
 	// (un)register hooks itself.
 	c.hooksMu.RLock()
 	hooks := c.reloadHooks
@@ -1172,7 +1191,7 @@ func (c *Config) watch() {
 	go c.runWatchLoop(watcher, configFile, realConfigFile)
 }
 
-func shouldReloadForWatchEvent(event fsnotify.Event, configFile string, realConfigFile *string) bool {
+func shouldReloadForWatchEvent(event fsnotify.Event, configFile string, realConfigFile *string) (bool, string, string) {
 	const writeOrCreateMask = fsnotify.Write | fsnotify.Create | fsnotify.Rename
 
 	eventFile := filepath.Clean(event.Name)
@@ -1184,20 +1203,35 @@ func shouldReloadForWatchEvent(event fsnotify.Event, configFile string, realConf
 		currentReal = *realConfigFile
 	}
 
-	symlinkMoved := currentReal != *realConfigFile
-	if symlinkMoved {
+	if currentReal != *realConfigFile {
+		oldRealDir := filepath.Dir(*realConfigFile)
+		newRealDir := filepath.Dir(currentReal)
 		*realConfigFile = currentReal
+
+		return true, oldRealDir, newRealDir
 	}
 
-	if symlinkMoved {
-		return true
+	return (eventFile == configFile || eventFile == *realConfigFile) && event.Op&writeOrCreateMask != 0, "", ""
+}
+
+func updateWatchedSymlinkDir(watcher *fsnotify.Watcher, configDir, oldRealDir, newRealDir string) {
+	if newRealDir == "" || newRealDir == oldRealDir {
+		return
 	}
 
-	return (eventFile == configFile || eventFile == *realConfigFile) && event.Op&writeOrCreateMask != 0
+	if oldRealDir != "" && oldRealDir != configDir {
+		_ = watcher.Remove(oldRealDir)
+	}
+
+	if newRealDir != configDir {
+		_ = watcher.Add(newRealDir)
+	}
 }
 
 func (c *Config) runWatchLoop(watcher *fsnotify.Watcher, configFile, realConfigFile string) {
 	defer watcher.Close()
+
+	configDir := filepath.Dir(configFile)
 
 	var (
 		mu    sync.Mutex
@@ -1227,7 +1261,10 @@ func (c *Config) runWatchLoop(watcher *fsnotify.Watcher, configFile, realConfigF
 				return
 			}
 
-			if shouldReloadForWatchEvent(event, configFile, &realConfigFile) {
+			reload, oldRealDir, newRealDir := shouldReloadForWatchEvent(event, configFile, &realConfigFile)
+			updateWatchedSymlinkDir(watcher, configDir, oldRealDir, newRealDir)
+
+			if reload {
 				scheduleReload()
 			}
 		case err, ok := <-watcher.Errors:

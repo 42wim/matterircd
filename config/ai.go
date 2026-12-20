@@ -110,8 +110,7 @@ func (c *AIConfig) GetToken(provider string) string {
 			return c.CopilotToken
 		}
 
-		cfgP := strings.ToLower(c.Provider)
-		if cfgP == "" || (cfgP == ai.AIGeminiProvider && c.ServiceAccountFile != "") || cfgP == ai.AICopilotProvider || cfgP == ai.AIGitHubProvider {
+		if strings.EqualFold(c.Provider, ai.AICopilotProvider) || strings.EqualFold(c.Provider, ai.AIGitHubProvider) {
 			return c.Token
 		}
 	case ai.AIDeepSeekProvider:
@@ -127,7 +126,7 @@ func (c *AIConfig) GetToken(provider string) string {
 			return c.GeminiToken
 		}
 
-		if strings.EqualFold(c.Provider, ai.AIGeminiProvider) || strings.EqualFold(c.Provider, ai.AIGoogleProvider) {
+		if c.Provider == "" || strings.EqualFold(c.Provider, ai.AIGeminiProvider) || strings.EqualFold(c.Provider, ai.AIGoogleProvider) {
 			return c.Token
 		}
 	case ai.AIHetznerProvider:

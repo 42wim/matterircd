@@ -70,7 +70,7 @@ func (c *OpenAIClient) Summarize(ctx context.Context, prompt string, _ string) (
 		headerContentType: contentTypeJSON,
 	}
 	if c.token != "" {
-		headers["Authorization"] = "Bearer " + c.token
+		headers[headerAuthorization] = "Bearer " + c.token
 	}
 
 	resp, err := doPostWithRetry(ctx, c.httpClient, "openai", url, headers, rawJSON)
@@ -88,9 +88,9 @@ func (c *OpenAIClient) Summarize(ctx context.Context, prompt string, _ string) (
 
 		var errMsg string
 
-		err = json.NewDecoder(resp.Body).Decode(&errResp)
+		err = decodeJSONBody(resp.Body, maxAIErrorBytes, &errResp)
 		if err == nil && errResp.Error != nil && errResp.Error.Message != "" {
-			errMsg = strings.Join(strings.Fields(errResp.Error.Message), " ")
+			errMsg = sanitizeAIErrorText(errResp.Error.Message)
 		}
 
 		if errMsg != "" {
@@ -102,13 +102,13 @@ func (c *OpenAIClient) Summarize(ctx context.Context, prompt string, _ string) (
 
 	var chatResp chatResponse
 
-	err = json.NewDecoder(resp.Body).Decode(&chatResp)
+	err = decodeJSONBody(resp.Body, maxAIResponseBytes, &chatResp)
 	if err != nil {
 		return nil, fmt.Errorf("failed to decode response: %w", err)
 	}
 
 	if chatResp.Error != nil {
-		errMsg := strings.Join(strings.Fields(chatResp.Error.Message), " ")
+		errMsg := sanitizeAIErrorText(chatResp.Error.Message)
 
 		return nil, fmt.Errorf("OpenAI error: %s", errMsg)
 	}

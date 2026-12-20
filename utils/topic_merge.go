@@ -116,6 +116,9 @@ func MergeTopicEdit(rawOld, newIRC string, opts ProcessMessageOpts) string {
 func alignTopicSpans(rawOld, ircOld string, opts ProcessMessageOpts, spans []topicSpan) []topicSpan {
 	i := 0
 	j := 0
+	lastCloseBracket := strings.LastIndexByte(rawOld, ']')
+	nextCloseBracket := -1
+	pm := newParenMatcher(rawOld)
 
 	for i < len(rawOld) && j < len(ircOld) {
 		// 1. Newlines flattened to spaces.
@@ -152,13 +155,17 @@ func alignTopicSpans(rawOld, ircOld string, opts ProcessMessageOpts, spans []top
 		}
 
 		// 4. Markdown links [text](url) and images ![alt](url).
-		if !opts.DisableMarkdown && (rawOld[i] == '[' || (rawOld[i] == '!' && i+1 < len(rawOld) && rawOld[i+1] == '[')) {
-			if nextSpans, rawConsumed, ircConsumed, ok := matchMarkdownLinkSpans(rawOld[i:], ircOld[j:], opts, spans); ok {
-				spans = nextSpans
-				i += rawConsumed
-				j += ircConsumed
+		if !opts.DisableMarkdown && i < lastCloseBracket && i < pm.lastClose && isMarkdownLinkStart(rawOld, i) {
+			nextCloseBracket = advanceNextCloseBracket(rawOld, i, nextCloseBracket)
 
-				continue
+			if nextCloseBracket < len(rawOld) {
+				if nextSpans, rawConsumed, ircConsumed, ok := matchMarkdownLinkSpans(rawOld[i:], ircOld[j:], i, nextCloseBracket-i, &pm, opts, spans); ok {
+					spans = nextSpans
+					i += rawConsumed
+					j += ircConsumed
+
+					continue
+				}
 			}
 		}
 
@@ -304,12 +311,33 @@ func consumePrefixes(s string, pos int, prefixes ...string) (int, bool) {
 	return pos, true
 }
 
+func isMarkdownLinkStart(s string, i int) bool {
+	return s[i] == '[' || (s[i] == '!' && i+1 < len(s) && s[i+1] == '[')
+}
+
+func advanceNextCloseBracket(rawOld string, i, nextCloseBracket int) int {
+	openBracket := i
+	if rawOld[i] == '!' {
+		openBracket = i + 1
+	}
+
+	if nextCloseBracket > openBracket {
+		return nextCloseBracket
+	}
+
+	if off := strings.IndexByte(rawOld[openBracket+1:], ']'); off >= 0 {
+		return openBracket + 1 + off
+	}
+
+	return len(rawOld)
+}
+
 // matchMarkdownLinkSpans aligns a markdown link [label](url) or image
 // ![alt](url) at the start of raw against irc by mirroring writeLinkOrImage
 // directly against irc with zero intermediate string allocations.
 //
 //nolint:funlen,gocyclo,gocognit
-func matchMarkdownLinkSpans(raw, irc string, opts ProcessMessageOpts, out []topicSpan) ([]topicSpan, int, int, bool) {
+func matchMarkdownLinkSpans(raw, irc string, rawOffset, closeBracket int, pm *parenMatcher, opts ProcessMessageOpts, out []topicSpan) ([]topicSpan, int, int, bool) {
 	isImage := strings.HasPrefix(raw, "![")
 
 	openBracket := 0
@@ -317,20 +345,16 @@ func matchMarkdownLinkSpans(raw, irc string, opts ProcessMessageOpts, out []topi
 		openBracket = 1
 	}
 
-	closeBracket := strings.IndexByte(raw[openBracket+1:], ']')
-	if closeBracket == -1 {
+	if closeBracket <= openBracket || closeBracket+1 >= len(raw) || raw[closeBracket+1] != '(' {
 		return out, 0, 0, false
 	}
 
-	closeBracket += openBracket + 1
-	if closeBracket+1 >= len(raw) || raw[closeBracket+1] != '(' {
+	closeParenAbs := pm.match(rawOffset + closeBracket + 1)
+	if closeParenAbs == -1 {
 		return out, 0, 0, false
 	}
 
-	closeParen := findMatchingParen(raw, closeBracket+2)
-	if closeParen == -1 {
-		return out, 0, 0, false
-	}
+	closeParen := closeParenAbs - rawOffset
 
 	rawConsumed := closeParen + 1
 	labelRaw := raw[openBracket+1 : closeBracket]

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/42wim/matterircd/bridge"
 )
@@ -159,5 +160,107 @@ func TestGetSummarizeEventsNilBridgeReturnsError(t *testing.T) {
 	_, _, err := u.getSummarizeEvents("#general", summarizeQuery{})
 	if err == nil || !strings.Contains(err.Error(), "not logged in") {
 		t.Fatalf("expected not logged in error, got %v", err)
+	}
+}
+
+func TestParseSummarizeLimitRejectsInvalidModelsAndCapsDuration(t *testing.T) {
+	for _, bad := range []string{"../../evil", "gemini-4?x=1", "gemini-4#frag", "/leading", "trailing/", "a//b"} {
+		_, err := parseSummarizeLimit([]string{"gemini", bad}, 30, 100)
+		if err == nil {
+			t.Errorf("expected parseSummarizeLimit to reject model %q", bad)
+		}
+	}
+
+	before := time.Now()
+
+	q, err := parseSummarizeLimit([]string{"99999h"}, 30, 50)
+	if err != nil {
+		t.Fatalf("unexpected error for large duration: %v", err)
+	}
+
+	minExpectedSince := before.Add(-maxSummarizeDuration - time.Minute).UnixMilli()
+	if q.Since < minExpectedSince {
+		t.Fatalf("expected duration to be clamped to %s, got since=%d (< %d)", maxSummarizeDuration, q.Since, minExpectedSince)
+	}
+
+	if q.MaxCount != 50 {
+		t.Fatalf("expected MaxCount=50, got %d", q.MaxCount)
+	}
+
+	// Verify GetPostsSince results are capped to MaxCount.
+	events := make([]*bridge.Event, 120)
+	for i := range events {
+		events[i] = &bridge.Event{Data: &bridge.ChannelMessageEvent{Text: "msg"}}
+	}
+
+	br := &summarizeTestBridge{
+		replayTestBridge: &replayTestBridge{protocol: serviceMattermost},
+		dmChannels: map[string]*bridge.ChannelInfo{
+			"#busy": {ID: "ch-busy", Name: "busy"},
+		},
+		channelPosts: map[string][]*bridge.Event{
+			"ch-busy": events,
+		},
+	}
+
+	u, _ := newTestUserBridge(t, "", br.replayTestBridge)
+	u.br = br
+
+	_, gotEvents, err := u.getSummarizeEvents("#busy", q)
+	if err != nil {
+		t.Fatalf("getSummarizeEvents failed: %v", err)
+	}
+
+	if len(gotEvents) != 50 {
+		t.Fatalf("expected duration query events to be capped at 50, got %d", len(gotEvents))
+	}
+}
+
+func TestGetSummarizeEventsTargetRouting(t *testing.T) {
+	pubCh := &bridge.ChannelInfo{ID: "ch-general", Name: "general", DM: false}
+	dmCh := &bridge.ChannelInfo{ID: "dm-alice", Name: "dm__alice", DM: true}
+
+	br := &summarizeTestBridge{
+		replayTestBridge: &replayTestBridge{
+			protocol: serviceMattermost,
+			isDMChannelName: func(name string) bool {
+				return strings.HasPrefix(name, "dm__")
+			},
+		},
+		dmChannels: map[string]*bridge.ChannelInfo{
+			"general":  pubCh,
+			"#general": pubCh,
+			"alice":    dmCh,
+		},
+		channelPosts: map[string][]*bridge.Event{
+			"ch-general": {{Data: &bridge.ChannelMessageEvent{Text: "pub"}}},
+			"dm-alice":   {{Data: &bridge.DirectMessageEvent{Text: "dm"}}},
+		},
+	}
+
+	u, _ := newTestUserBridge(t, "", br.replayTestBridge)
+	u.br = br
+
+	// #alice preserves '#' so GetChannelID skips DM fallback and returns channel not found.
+	_, _, err := u.getSummarizeEvents("#alice", summarizeQuery{Count: 10})
+	if err == nil || !strings.Contains(err.Error(), "channel '#alice' not found") {
+		t.Fatalf("expected #alice to fail as channel not found, got %v", err)
+	}
+
+	// @general must not resolve to non-DM public channel #general.
+	_, _, err = u.getSummarizeEvents("@general", summarizeQuery{Count: 10})
+	if err == nil || !strings.Contains(err.Error(), "user '@general' not found") {
+		t.Fatalf("expected @general to fail as user not found, got %v", err)
+	}
+
+	// Valid #general and @alice still succeed.
+	label, evs, err := u.getSummarizeEvents("#general", summarizeQuery{Count: 10})
+	if err != nil || label != "#general" || len(evs) != 1 {
+		t.Fatalf("expected #general to succeed, got label=%q len=%d err=%v", label, len(evs), err)
+	}
+
+	label, evs, err = u.getSummarizeEvents("@alice", summarizeQuery{Count: 10})
+	if err != nil || label != "@alice" || len(evs) != 1 {
+		t.Fatalf("expected @alice to succeed, got label=%q len=%d err=%v", label, len(evs), err)
 	}
 }
