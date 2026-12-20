@@ -154,6 +154,9 @@ gops = false
 # Fallback base URL for the configured provider or local engines (alias: BaseURL; default "")
 #URL = "http://localhost:11434/v1"
 
+# Fallback model if not specified in [ai.Models] (default "", uses the provider's built-in default below)
+#Model = ""
+
 # Or configure provider-specific endpoints to prevent endpoint bleed (shown with built-in defaults):
 #[ai.URLs]
 #claude = "https://api.anthropic.com/v1"
@@ -165,9 +168,6 @@ gops = false
 #openrouter = "https://openrouter.ai/api/v1"
 #xai = "https://api.x.ai/v1"
 #ollama = "http://localhost:11434/v1" # no built-in default; must be set for ollama/local/vllm
-
-# Fallback model if not specified in [ai.Models] (default "", uses the provider's built-in default below)
-#Model = ""
 
 # Provider-specific models (shown with built-in defaults):
 #[ai.Models]
@@ -248,6 +248,8 @@ gops = false
 # channel. This prevents Mattermost from clearing mobile app notifications
 # instantly. (default false)
 #DisableAutoView = false
+# Do not propagate IRC /AWAY or /AWAY (unaway) to remote bridge status (default false)
+#DisableAway = false
 # Periodically refresh online presence when not away/offline and
 # idle on IRC (applies to all bridges). On Mattermost defaults to !DisableAutoView;
 # on other bridges defaults to false.
@@ -355,6 +357,8 @@ gops = false
 #CodeBlockSeparator = ""
 # Enable IRC 24-bit hex colors (\x04RRGGBB) for attachment bars and formatting (default false)
 #EnableIRCHexColors = false
+# Preserve incoming HTML/rich-text font colors as IRC colors (mIRC \x03NN or \x04RRGGBB when EnableIRCHexColors = true; default false)
+#EnableFontColors = false
 
 # Path to file to store last viewed information. This is useful for replaying only
 # the messages missed. (default "")
@@ -472,6 +476,7 @@ gops = false
 #JoinReplayDuration = "15m"
 #HeavySyncThreshold = "15m"
 #DisableAutoView = false
+#DisableAway = false
 #AntiIdle = false
 #AntiIdleInterval = 180
 #CollapseScrollback = false
@@ -563,6 +568,7 @@ gops = false
 #RepliedThreadsCacheSize = 100
 #DisableDefaultMentions = false  # also covers @room, @channel, @all and @here
 #DisableAutoView = false
+#DisableAway = false
 #AntiIdle = false
 #AntiIdleInterval = 180
 #ReplayStrategy = "hybrid"
@@ -656,6 +662,7 @@ gops = false
 #JoinExclude = ["#general"]
 #JoinInclude = ["#engineering-.*"]
 #DisableAutoView = false
+#DisableAway = false
 #AntiIdle = false
 #AntiIdleInterval = 180
 #ReplayStrategy = "hybrid"
@@ -743,6 +750,7 @@ gops = false
 #JoinExclude = ["#general"]
 #JoinInclude = ["#engineering-.*"]
 #DisableAutoView = false
+#DisableAway = false
 #AntiIdle = false
 #AntiIdleInterval = 180
 #ReplayStrategy = "hybrid"
@@ -816,6 +824,7 @@ gops = false
 #JoinExclude = ["#off-topic"]
 #JoinInclude = ["#general"]
 #DisableAutoView = false
+#DisableAway = false
 #AntiIdle = false
 #AntiIdleInterval = 180
 #ReplayStrategy = "hybrid"
@@ -863,6 +872,7 @@ gops = false
 #DisableShowOwnModified = false
 #ThreadContext = "signal+post"
 #DisableAutoView = false
+#DisableAway = false
 #AntiIdle = false
 #DisableAway = false
 #ReplayStrategy = "hybrid"
@@ -905,6 +915,7 @@ gops = false
 #DisableShowOwnModified = false
 #ThreadContext = "whatsapp+post"
 #DisableAutoView = false
+#DisableAway = false
 #AntiIdle = false
 #DisableAway = false
 #ReplayStrategy = "hybrid"

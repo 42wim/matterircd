@@ -317,7 +317,10 @@ func (u *User) handleEventChanFor(ctx context.Context, br bridge.Bridger, eventC
 		select {
 		case event, ok := <-eventChan:
 			if !ok {
+				u.saveGlobalLastEventTime(u.lastEventTime.Load())
 				u.flushLastViewedAt()
+				u.flushRepliedThreads()
+				u.flushShortIDs()
 
 				return
 			}
@@ -1002,7 +1005,7 @@ func (u *User) applyShowMentions(text string) string {
 		}
 
 		if strings.Contains(text, m) {
-			return text + u.formatMentionSuffix(u.Nick)
+			return utils.AppendMessageSuffix(text, u.formatMentionSuffix(u.Nick))
 		}
 	}
 
@@ -2281,6 +2284,7 @@ func (u *User) updateUserFromInfo(info *bridge.UserInfo) *User {
 
 	ghost := NewUser(nil)
 	ghost.UserInfo = info
+	ghost.Nick = u.sanitizeUserNick(info)
 
 	u.Srv.Add(ghost)
 
@@ -3759,7 +3763,7 @@ func (u *User) replayHistoryEvents(ctx context.Context, br bridge.Bridger, brcha
 			createAt, text, nick, msgID, parentID, files = e.CreateAt, e.Text, u.sanitizeUserNick(e.Sender), e.MessageID, e.ParentID, e.Files
 			isSelfOrSystem = e.Sender == nil || e.Sender.Me || nick == systemUser
 
-			if e.Sender.Me {
+			if e.Sender != nil && e.Sender.Me {
 				nick = u.Nick
 				if isSync && e.ChannelType != "D" && e.Event != eventPostDeleted && e.Event != eventReaction {
 					u.addRepliedThread(brchannel.ID, threadOrMsgID(e.ParentID, e.MessageID))
@@ -3771,7 +3775,7 @@ func (u *User) replayHistoryEvents(ctx context.Context, br bridge.Bridger, brcha
 			createAt, text, nick, msgID, parentID, files = e.CreateAt, e.Text, u.sanitizeUserNick(e.Sender), e.MessageID, e.ParentID, e.Files
 			isSelfOrSystem = e.Sender == nil || e.Sender.Me || nick == systemUser
 
-			if e.Sender.Me {
+			if e.Sender != nil && e.Sender.Me {
 				nick = u.Nick
 			} else if isTrackableReceivedMsg(e.Sender, e.MessageID, e.Event) {
 				u.setMsgLastRecv(e.Sender.User, e.MessageID, e.ParentID)
@@ -4445,6 +4449,8 @@ func (u *User) teardownPreviousBridge() bool {
 	u.finishOutboundSession()
 	u.flushLastViewedAt()
 	u.saveGlobalLastEventTime(u.lastEventTime.Load())
+	u.flushRepliedThreads()
+	u.flushShortIDs()
 	u.resetReplayState()
 	u.resetSessionState()
 
@@ -4547,6 +4553,8 @@ func (u *User) loginTo(protocol string) error {
 		u.finishOutboundSession()
 		u.flushLastViewedAt()
 		u.saveGlobalLastEventTime(u.lastEventTime.Load())
+		u.flushRepliedThreads()
+		u.flushShortIDs()
 		u.resetReplayState()
 		u.resetSessionState()
 
@@ -4634,6 +4642,8 @@ func (u *User) logoutFrom(protocol string) error {
 		u.finishOutboundSession()
 		u.flushLastViewedAt()
 		u.saveGlobalLastEventTime(u.lastEventTime.Load())
+		u.flushRepliedThreads()
+		u.flushShortIDs()
 
 		u.eventLoopMutex.Lock()
 		if u.br == br {
@@ -5290,6 +5300,11 @@ func (u *User) resetSessionState() {
 
 	u.clearRepliedThreadsCache()
 	u.clearAllShortIDs()
+
+	select {
+	case <-u.antiIdleWake:
+	default:
+	}
 }
 
 func (u *User) currentLastViewedTarget() (lastViewedTarget, bool) {

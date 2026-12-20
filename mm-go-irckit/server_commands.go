@@ -50,6 +50,8 @@ func CmdAway(s Server, u *User, msg *irc.Message) error {
 	br := u.currentBridge()
 	if br != nil && br.BridgeConfig().DisableAway {
 		if msg.Trailing == "" {
+			u.away.Store(false)
+
 			return s.EncodeMessage(u, irc.RPL_UNAWAY, []string{u.Nick}, "You are no longer marked as being away")
 		}
 
@@ -982,13 +984,15 @@ func CmdPrivMsg(s Server, u *User, msg *irc.Message) error {
 	if toUser, exists := s.HasUser(query); exists { //nolint:nestif
 		switch {
 		case isServiceUser(toUser):
-			if _, _, ok := u.resolveService(query); !ok {
+			if _, _, ok := u.resolveService(toUser.Nick); !ok {
 				return s.EncodeMessage(u, irc.ERR_NOSUCHNICK, []string{u.Nick, query}, "No such nick/channel")
 			}
 
-			go u.handleServiceBot(query, toUser, msg.Trailing)
+			go u.handleServiceBot(toUser.Nick, toUser, msg.Trailing)
 
 			msg.Trailing = "<redacted>"
+		case toUser.Conn == nil && toUser.Host == serviceName && isReservedServiceNick(toUser.Nick):
+			return nil
 		case toUser.Ghost, toUser.Me:
 			logger.Tracef("sending message %s to user %s", msg.Trailing, toUser.User)
 			// no messages when we're not logged in
@@ -1359,6 +1363,20 @@ func (u *User) resolveHistoryPostID(channelID, rawID string, preferThreadRoot bo
 	}
 }
 
+func (u *User) resolveReactionTarget(channelID, token string) (string, string, bool) {
+	resolved, ok := u.resolveHistoryPostID(channelID, token, false)
+	if !ok {
+		return token, token, false
+	}
+
+	repliedID := resolved
+	if rootID, rootOK := u.resolveHistoryPostID(channelID, token, true); rootOK && rootID != "" {
+		repliedID = rootID
+	}
+
+	return resolved, repliedID, true
+}
+
 func parseReactionToMsg(s Server, u *User, msg *irc.Message, channelID string) bool {
 	if !strings.HasPrefix(msg.Trailing, "@@") {
 		return false
@@ -1374,10 +1392,15 @@ func parseReactionToMsg(s Server, u *User, msg *irc.Message, channelID string) b
 	msgID := matches[1]
 	action := matches[2]
 	emoji := matches[3]
+	repliedID := msgID
 
 	if msgID == "!!" || msgID == "!$" {
-		resolved, ok := u.resolveHistoryPostID(channelID, msgID, false)
-		if !ok && msgID == "!$" {
+		origToken := msgID
+
+		var ok bool
+
+		msgID, repliedID, ok = u.resolveReactionTarget(channelID, origToken)
+		if !ok && origToken == "!$" {
 			verb := "added"
 			if action == "-" {
 				verb = "removed"
@@ -1386,10 +1409,6 @@ func parseReactionToMsg(s Server, u *User, msg *irc.Message, channelID string) b
 			sendDeliveryError(s, u, query, "reaction: "+emoji+" could not be "+verb+": no previous received message found")
 
 			return true
-		}
-
-		if ok {
-			msgID = resolved
 		}
 	}
 
@@ -1411,7 +1430,7 @@ func parseReactionToMsg(s Server, u *User, msg *irc.Message, channelID string) b
 	if err != nil {
 		sendDeliveryError(s, u, query, "reaction: "+emoji+" could not be added: "+err.Error())
 	} else if strings.HasPrefix(query, "#") {
-		u.addRepliedThread(channelID, msgID)
+		u.addRepliedThread(channelID, repliedID)
 	}
 
 	return true

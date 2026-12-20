@@ -245,20 +245,50 @@ func consumePrefix(s string, pos int, prefix string) (int, bool) {
 	return pos + len(prefix), true
 }
 
-func consumeLinkSep(irc string, pos int, lf linkFormat) (int, bool) {
+func consumeLinkSep(irc string, pos int, lf linkFormat, firstURLByte byte) (int, bool) {
 	if lf.parenOpen != "" {
-		return consumePrefixes(irc, pos, lf.parenOpen, "(", lf.parenClose, lf.urlOpen)
+		pos, ok := consumePrefixes(irc, pos, lf.parenOpen, "(", lf.parenClose)
+		if !ok {
+			return pos, false
+		}
+
+		if lf.urlOpen == "" && needsColorResetGuard(lf.parenClose, firstURLByte) {
+			pos, ok = consumePrefix(irc, pos, "\x02\x02")
+			if !ok {
+				return pos, false
+			}
+		}
+
+		return consumePrefix(irc, pos, lf.urlOpen)
 	}
 
 	return consumePrefixes(irc, pos, lf.urlOpen, "(")
 }
 
-func consumeLinkClose(irc string, pos int, lf linkFormat) (int, bool) {
+func consumeLinkClose(irc string, pos int, lf linkFormat, nextRawByte byte) (int, bool) {
 	if lf.parenOpen != "" {
-		return consumePrefixes(irc, pos, lf.urlClose, lf.parenOpen, ")", lf.parenClose)
+		pos, ok := consumePrefixes(irc, pos, lf.urlClose, lf.parenOpen, ")", lf.parenClose)
+		if !ok {
+			return pos, false
+		}
+
+		if needsColorResetGuard(lf.parenClose, nextRawByte) {
+			return consumePrefix(irc, pos, "\x02\x02")
+		}
+
+		return pos, true
 	}
 
-	return consumePrefixes(irc, pos, ")", lf.urlClose)
+	pos, ok := consumePrefixes(irc, pos, ")", lf.urlClose)
+	if !ok {
+		return pos, false
+	}
+
+	if needsColorResetGuard(lf.urlClose, nextRawByte) {
+		return consumePrefix(irc, pos, "\x02\x02")
+	}
+
+	return pos, true
 }
 
 func consumePrefixes(s string, pos int, prefixes ...string) (int, bool) {
@@ -377,7 +407,12 @@ func matchMarkdownLinkSpans(raw, irc string, opts ProcessMessageOpts, out []topi
 	}
 
 	// Mirror writeLinkOrImage's parenOpen branch exactly.
-	if pos, ok = consumeLinkSep(irc, pos, lf); !ok {
+	var firstURLByte byte
+	if len(urlRaw) > 0 {
+		firstURLByte = urlRaw[0]
+	}
+
+	if pos, ok = consumeLinkSep(irc, pos, lf, firstURLByte); !ok {
 		return out, 0, 0, false
 	}
 
@@ -389,7 +424,12 @@ func matchMarkdownLinkSpans(raw, irc string, opts ProcessMessageOpts, out []topi
 
 	closeStart := pos
 
-	if pos, ok = consumeLinkClose(irc, pos, lf); !ok {
+	var nextRawByte byte
+	if rawConsumed < len(raw) {
+		nextRawByte = raw[rawConsumed]
+	}
+
+	if pos, ok = consumeLinkClose(irc, pos, lf, nextRawByte); !ok {
 		return out, 0, 0, false
 	}
 
@@ -470,7 +510,9 @@ func resyncTopicStrings(rawOld, ircOld string, i, j int) (int, int) {
 		}
 
 		ch := rawOld[ni : ni+sz]
-		if idx := strings.Index(ircOld[j:], ch); idx >= 0 && idx < 64 {
+		windowEnd := min(j+63+sz, len(ircOld))
+
+		if idx := strings.Index(ircOld[j:windowEnd], ch); idx >= 0 {
 			// If idx == 0, include the matching character so the span has non-empty irc.
 			if idx == 0 {
 				return ni + sz, j + sz
@@ -791,6 +833,13 @@ func diffAndMergeTopic(scratch *topicMergeScratch, newIRC string) string {
 		flushUnmatched(offsets[j])
 	}
 
+	for ; i < n; i++ {
+		sp := midSpans[i]
+		if sp.irc == "" && sp.linkAnchor >= 0 && spanMatched(sp.linkAnchor) {
+			b.WriteString(sp.raw)
+		}
+	}
+
 	for k := suffSpans; k < totalSpans; k++ {
 		sp := spans[k]
 		if sp.linkAnchor >= 0 && !spanMatched(sp.linkAnchor) {
@@ -841,8 +890,6 @@ func buildMergedTopic(spans []topicSpan, prefSpans, suffSpans int, midIRC string
 		b.WriteString(sp.raw)
 	}
 
-	writeStrippedIRC(&b, midIRC)
-
 	// Preserve any zero-width opening delimiters in the deleted middle whose
 	// paired link structure survived in the suffix.
 	for k := prefSpans; k < suffSpans; k++ {
@@ -851,6 +898,8 @@ func buildMergedTopic(spans []topicSpan, prefSpans, suffSpans int, midIRC string
 			b.WriteString(sp.raw)
 		}
 	}
+
+	writeStrippedIRC(&b, midIRC)
 
 	for k := suffSpans; k < totalSpans; k++ {
 		sp := spans[k]

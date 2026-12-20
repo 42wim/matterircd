@@ -2202,7 +2202,30 @@ func ircLinkParenFormat(open string) string {
 	return b.String()
 }
 
-func writeLinkOrImage(b *strings.Builder, linkText string, urlID int, isImage bool, lf linkFormat) {
+func byteAt(s string, i int) byte {
+	if i < 0 || i >= len(s) {
+		return 0
+	}
+
+	return s[i]
+}
+
+func needsColorResetGuard(closeCode string, nextByte byte) bool {
+	if closeCode == "" || nextByte == 0 {
+		return false
+	}
+
+	switch closeCode[len(closeCode)-1] {
+	case '\x03':
+		return nextByte >= '0' && nextByte <= '9'
+	case '\x04':
+		return isHexDigit(nextByte)
+	default:
+		return false
+	}
+}
+
+func writeLinkOrImage(b *strings.Builder, linkText string, urlID int, firstURLByte, nextByte byte, isImage bool, lf linkFormat) {
 	b.WriteString(lf.textOpen)
 
 	switch {
@@ -2223,6 +2246,11 @@ func writeLinkOrImage(b *strings.Builder, linkText string, urlID int, isImage bo
 		b.WriteString(lf.parenOpen)
 		b.WriteByte('(')
 		b.WriteString(lf.parenClose)
+
+		if lf.urlOpen == "" && needsColorResetGuard(lf.parenClose, firstURLByte) {
+			b.WriteString("\x02\x02")
+		}
+
 		b.WriteString(lf.urlOpen)
 		b.WriteByte('\x00')
 		b.WriteString(strconv.Itoa(urlID))
@@ -2232,6 +2260,10 @@ func writeLinkOrImage(b *strings.Builder, linkText string, urlID int, isImage bo
 		b.WriteByte(')')
 		b.WriteString(lf.parenClose)
 
+		if needsColorResetGuard(lf.parenClose, nextByte) {
+			b.WriteString("\x02\x02")
+		}
+
 		return
 	}
 
@@ -2240,6 +2272,10 @@ func writeLinkOrImage(b *strings.Builder, linkText string, urlID int, isImage bo
 	b.WriteString(strconv.Itoa(urlID))
 	b.WriteString("\x00)")
 	b.WriteString(lf.urlClose)
+
+	if needsColorResetGuard(lf.urlClose, nextByte) {
+		b.WriteString("\x02\x02")
+	}
 }
 
 func isRedundantLinkLabel(label, url string) bool {
@@ -2344,7 +2380,7 @@ func replaceLinksAndImages(msg string, tokens []mdToken, linkTextOpen, linkURLOp
 			b.WriteString(strconv.Itoa(urlID))
 			b.WriteByte('\x00')
 		} else {
-			writeLinkOrImage(&b, linkText, urlID, isImage, lf)
+			writeLinkOrImage(&b, linkText, urlID, byteAt(resolvedURL, 0), byteAt(msg, closeParen+1), isImage, lf)
 		}
 
 		start = closeParen + 1
