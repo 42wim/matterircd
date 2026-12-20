@@ -3,6 +3,8 @@ package ai
 import (
 	"bytes"
 	"context"
+	"encoding/json"
+	"io"
 	"net/http"
 	"strconv"
 	"strings"
@@ -129,9 +131,10 @@ const (
 	AIvLLMProvider       = "vllm"
 	AIXAIProvider        = "xai"
 
-	roleUser          = "user"
-	headerContentType = "Content-Type"
-	contentTypeJSON   = "application/json"
+	roleUser            = "user"
+	headerAuthorization = "Authorization"
+	headerContentType   = "Content-Type"
+	contentTypeJSON     = "application/json"
 
 	thinkingOff    = "off"
 	thinkingNone   = "none"
@@ -222,7 +225,19 @@ func logWarnf(format string, args ...any) {
 	}
 }
 
-const defaultMaxRetries = 3
+const (
+	defaultMaxRetries  = 3
+	maxAIResponseBytes = 10 << 20
+	maxAIErrorBytes    = 64 << 10
+)
+
+func decodeJSONBody(r io.Reader, limit int64, dst any) error {
+	return json.NewDecoder(io.LimitReader(r, limit)).Decode(dst)
+}
+
+func sanitizeAIErrorText(s string) string {
+	return strings.Join(strings.Fields(s), " ")
+}
 
 func sleepWithContext(ctx context.Context, d time.Duration) (bool, error) {
 	select {

@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"flag"
 	"fmt"
 	"log"
@@ -107,8 +108,13 @@ func main() {
 
 	// Setup live-reloading subsystems
 	setupLogReloadHook(cfg)
-	setupProfilingReloadHook(cfg)
-	setupGopsReloadHook(cfg)
+
+	stopProfiling := setupProfilingReloadHook(cfg)
+	defer stopProfiling()
+
+	stopGops := setupGopsReloadHook(cfg)
+	defer stopGops()
+
 	setupDBReloadHook(cfg)
 	setupSignalHandling(cfg)
 
@@ -172,29 +178,46 @@ func main() {
 
 	initAI(logger, cfg.Current().AI)
 
+	stopCh := make(chan struct{})
+
+	var acceptWg sync.WaitGroup
+
 	// Start serving connections asynchronously
 	if tlsSocket != nil {
 		logger.Infof("Listening on %s (TLS)", rc.TLSBind)
 
-		go func() {
-			defer tlsSocket.Close()
-
-			start(tlsSocket)
-		}()
+		acceptWg.Go(func() {
+			start(tlsSocket, stopCh)
+		})
 	}
 
 	// Backwards compatible
 	if stdSocket != nil {
 		logger.Infof("Listening on %s", rc.Bind)
 
-		go func() {
-			defer stdSocket.Close()
-
-			start(stdSocket)
-		}()
+		acceptWg.Go(func() {
+			start(stdSocket, stopCh)
+		})
 	}
 
-	select {}
+	sigChan := make(chan os.Signal, 1)
+	signal.Notify(sigChan, syscall.SIGINT, syscall.SIGTERM)
+
+	sig := <-sigChan
+	signal.Stop(sigChan)
+	logger.Infof("received %s signal, shutting down...", sig)
+
+	close(stopCh)
+
+	if tlsSocket != nil {
+		_ = tlsSocket.Close()
+	}
+
+	if stdSocket != nil {
+		_ = stdSocket.Close()
+	}
+
+	acceptWg.Wait()
 }
 
 func resolveProtoDBFiles(rc *config.RuntimeConfig, defaultFile string) map[string]string {
@@ -288,12 +311,68 @@ const (
 	mutexProfileFraction = 100
 )
 
-//nolint:funlen
-func setupProfilingReloadHook(cfg *config.Config) {
+func shutdownProfilingServer(srv *http.Server) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	err := srv.Shutdown(ctx)
+	if err != nil {
+		logger.WithError(err).Error("profiling: Failed to gracefully shutdown server")
+	}
+}
+
+func startProfilingServer(bindAddr string) *http.Server {
+	ln, err := net.Listen("tcp", bindAddr)
+	if err != nil {
+		logger.WithError(err).Errorf("profiling: Failed to bind HTTP server on %s", bindAddr)
+
+		return nil
+	}
+
+	logger.Infof("enabling profiling: starting HTTP server: %s", bindAddr)
+	runtime.SetBlockProfileRate(blockProfileRateNs)
+	runtime.SetMutexProfileFraction(mutexProfileFraction)
+
+	h := http.DefaultServeMux
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Del("Content-Encoding")
+		h.ServeHTTP(w, r)
+	})
+
+	srv := &http.Server{
+		Addr:              bindAddr,
+		Handler:           handler,
+		ReadHeaderTimeout: 3 * time.Second,
+	}
+
+	go func(srv *http.Server, ln net.Listener) {
+		err := srv.Serve(ln)
+		if err != nil && !errors.Is(err, http.ErrServerClosed) {
+			logger.WithError(err).Error("profiling: HTTP server exited unexpectedly")
+		}
+	}(srv, ln)
+
+	return srv
+}
+
+func setupProfilingReloadHook(cfg *config.Config) func() {
 	var (
 		profServer *http.Server
 		profMu     sync.Mutex
 	)
+
+	stopServerLocked := func() {
+		if profServer == nil {
+			return
+		}
+
+		logger.Infof("disabling profiling: shutting down HTTP server: %s", profServer.Addr)
+		runtime.SetBlockProfileRate(0)
+		runtime.SetMutexProfileFraction(0)
+		shutdownProfilingServer(profServer)
+
+		profServer = nil
+	}
 
 	setProfiling := func(rc *config.RuntimeConfig) {
 		profMu.Lock()
@@ -305,67 +384,36 @@ func setupProfilingReloadHook(cfg *config.Config) {
 			bindAddr = "127.0.0.1:6060"
 		}
 
-		if rc.Profiling { //nolint:nestif
-			if profServer != nil && profServer.Addr != bindAddr {
-				logger.Infof("profiling bind address changed, restarting server...")
+		if !rc.Profiling {
+			stopServerLocked()
 
-				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-				defer cancel()
+			return
+		}
 
-				err := profServer.Shutdown(ctx)
-				if err != nil {
-					logger.WithError(err).Error("profiling: Failed to gracefully shutdown old server")
-				}
-
-				profServer = nil
-			}
-
-			if profServer == nil {
-				logger.Infof("enabling profiling: starting HTTP server: %s", bindAddr)
-				runtime.SetBlockProfileRate(blockProfileRateNs)
-				runtime.SetMutexProfileFraction(mutexProfileFraction)
-
-				h := http.DefaultServeMux
-				handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-					w.Header().Del("Content-Encoding")
-					h.ServeHTTP(w, r)
-				})
-
-				profServer = &http.Server{
-					Addr:              bindAddr,
-					Handler:           handler,
-					ReadHeaderTimeout: 3 * time.Second,
-				}
-
-				go func() {
-					err := profServer.ListenAndServe()
-					if err != nil && err != http.ErrServerClosed {
-						logger.WithError(err).Error("profiling: Failed to start HTTP server")
-					}
-				}()
-			}
-		} else if profServer != nil {
-			logger.Infof("disabling profiling: shutting down HTTP server: %s", profServer.Addr)
-			runtime.SetBlockProfileRate(0)
-			runtime.SetMutexProfileFraction(0)
-
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
-
-			err := profServer.Shutdown(ctx)
-			if err != nil {
-				logger.WithError(err).Error("profiling: Failed to gracefully shutdown")
-			}
+		if profServer != nil && profServer.Addr != bindAddr {
+			logger.Infof("profiling bind address changed, restarting server...")
+			shutdownProfilingServer(profServer)
 
 			profServer = nil
+		}
+
+		if profServer == nil {
+			profServer = startProfilingServer(bindAddr)
 		}
 	}
 
 	setProfiling(cfg.Current())
 	cfg.RegisterReloadHook(setProfiling)
+
+	return func() {
+		profMu.Lock()
+		defer profMu.Unlock()
+
+		stopServerLocked()
+	}
 }
 
-func setupGopsReloadHook(cfg *config.Config) {
+func setupGopsReloadHook(cfg *config.Config) func() {
 	var (
 		gopsRunning bool
 		gopsMu      sync.Mutex
@@ -386,18 +434,27 @@ func setupGopsReloadHook(cfg *config.Config) {
 					gopsRunning = true
 				}
 			}
-		} else {
-			if gopsRunning {
-				logger.Info("disabling gops agent")
-				agent.Close()
+		} else if gopsRunning {
+			logger.Info("disabling gops agent")
+			agent.Close()
 
-				gopsRunning = false
-			}
+			gopsRunning = false
 		}
 	}
 
 	setGops(cfg.Current())
 	cfg.RegisterReloadHook(setGops)
+
+	return func() {
+		gopsMu.Lock()
+		defer gopsMu.Unlock()
+
+		if gopsRunning {
+			agent.Close()
+
+			gopsRunning = false
+		}
+	}
 }
 
 func setupSignalHandling(cfg *config.Config) {
@@ -446,7 +503,7 @@ func tlsbind() net.Listener {
 	return listenerTLS
 }
 
-func start(socket net.Listener) {
+func start(socket net.Listener, stopCh <-chan struct{}) {
 	fullVersion := version
 	if githash != "" {
 		fullVersion = version + " (" + githash + ")"
@@ -455,26 +512,57 @@ func start(socket net.Listener) {
 	_, enabled, _ := buildFeatureInfo()
 	features := strings.Join(enabled, ", ")
 
+	var backoff time.Duration
+
 	for {
 		conn, err := socket.Accept()
 		if err != nil {
-			logger.Errorf("Failed to accept connection: %v", err)
-			return
+			if errors.Is(err, net.ErrClosed) {
+				return
+			}
+
+			select {
+			case <-stopCh:
+				return
+			default:
+			}
+
+			if backoff == 0 {
+				backoff = 5 * time.Millisecond
+			} else {
+				backoff = min(backoff*2, time.Second)
+			}
+
+			logger.Errorf("Failed to accept connection: %v; retrying in %s", err, backoff)
+
+			timer := time.NewTimer(backoff)
+
+			select {
+			case <-stopCh:
+				timer.Stop()
+
+				return
+			case <-timer.C:
+			}
+
+			continue
 		}
 
-		go func() {
+		backoff = 0
+
+		go func(conn net.Conn) {
 			newsrv := irckit.ServerConfig{Name: project, Version: fullVersion, Features: features}.Server()
 
 			logger.Infof("New connection: %s", conn.RemoteAddr())
 
 			user := irckit.NewUserBridge(conn, newsrv, cfg, LastViewedSaveDBs)
 
-			err = newsrv.Connect(user)
+			err := newsrv.Connect(user)
 			if err != nil {
 				logger.Errorf("Failed to join: %v", err)
 				return
 			}
-		}()
+		}(conn)
 	}
 }
 

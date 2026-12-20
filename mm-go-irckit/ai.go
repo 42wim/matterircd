@@ -15,9 +15,12 @@ import (
 	"github.com/42wim/matterircd/utils"
 )
 
+const maxSummarizeDuration = 30 * 24 * time.Hour
+
 type summarizeQuery struct {
-	Count int
-	Since int64
+	Count    int
+	MaxCount int
+	Since    int64
 
 	Provider string
 	Model    string
@@ -64,7 +67,12 @@ func (u *User) getSummarizeThreadEvents(ctx context.Context, br bridge.Bridger, 
 
 func (u *User) getSummarizeChannelEvents(ctx context.Context, br bridge.Bridger, channelID string, query summarizeQuery) []*bridge.Event {
 	if query.Since > 0 {
-		return br.GetPostsSince(ctx, channelID, query.Since)
+		events := br.GetPostsSince(ctx, channelID, query.Since)
+		if query.MaxCount > 0 && len(events) > query.MaxCount {
+			events = events[len(events)-query.MaxCount:]
+		}
+
+		return events
 	}
 
 	return br.GetPosts(ctx, channelID, query.Count)
@@ -89,6 +97,79 @@ func (u *User) resolveBareSummarizePostID(ctx context.Context, br bridge.Bridger
 	return "", nil, false, nil
 }
 
+func (u *User) resolveKnownUserDMChannel(ctx context.Context, br bridge.Bridger, userName string) (*bridge.ChannelInfo, bool) {
+	dmUser, exists := u.Srv.HasUser(userName)
+	if !exists || (!dmUser.Ghost && dmUser != u) || isServiceUser(dmUser) {
+		return nil, false
+	}
+
+	dmUserID := dmUser.getUser()
+
+	dmChannelID := br.GetDMChannelID(ctx, dmUserID)
+	if dmChannelID == "" {
+		var teamID string
+		if me := br.GetMe(); me != nil {
+			teamID = me.TeamID
+		}
+
+		dmName := br.GetDMChannelName(u.getUser(), dmUserID)
+		dmChannelID = br.GetChannelID(ctx, dmName, teamID)
+	}
+
+	if dmChannelID == "" {
+		return nil, false
+	}
+
+	brchannel, err := br.GetChannel(ctx, dmChannelID)
+	if err != nil || brchannel == nil {
+		return nil, false
+	}
+
+	return brchannel, true
+}
+
+func (u *User) resolveSummarizeDMChannel(ctx context.Context, br bridge.Bridger, userName string, explicitDM bool) (*bridge.ChannelInfo, bool) {
+	if brchannel, ok := u.resolveKnownUserDMChannel(ctx, br, userName); ok {
+		return brchannel, true
+	}
+
+	channelID := br.GetChannelID(ctx, userName, "")
+	if channelID == "" {
+		return nil, false
+	}
+
+	brchannel, err := br.GetChannel(ctx, channelID)
+	if err != nil || brchannel == nil {
+		return nil, false
+	}
+
+	if explicitDM && !brchannel.DM && !br.IsDMChannelName(brchannel.Name) {
+		return nil, false
+	}
+
+	return brchannel, true
+}
+
+func (u *User) resolveSummarizeChannelTarget(ctx context.Context, br bridge.Bridger, target, channelName string, query summarizeQuery) (string, []*bridge.Event, error) {
+	var teamID string
+	if me := br.GetMe(); me != nil {
+		teamID = me.TeamID
+	}
+
+	// Preserve the leading '#' so bridges skip DM user fallbacks.
+	channelID := br.GetChannelID(ctx, target, teamID)
+	if channelID == "" {
+		return "", nil, fmt.Errorf("channel '#%s' not found", channelName)
+	}
+
+	brchannel, err := br.GetChannel(ctx, channelID)
+	if err != nil || brchannel == nil || br.IsDMChannelName(brchannel.Name) {
+		return "", nil, fmt.Errorf("channel '#%s' not found", channelName)
+	}
+
+	return "#" + channelName, u.getSummarizeChannelEvents(ctx, br, brchannel.ID, query), nil
+}
+
 func (u *User) getSummarizeEvents(target string, query summarizeQuery) (string, []*bridge.Event, error) {
 	br := u.currentBridge()
 	if br == nil {
@@ -105,15 +186,7 @@ func (u *User) getSummarizeEvents(target string, query summarizeQuery) (string, 
 
 	// Channel (#...)
 	if channelName, ok := strings.CutPrefix(target, "#"); ok {
-		teamID := br.GetMe().TeamID
-		channelID := br.GetChannelID(ctx, channelName, teamID)
-
-		brchannel, err := br.GetChannel(ctx, channelID)
-		if err != nil {
-			return "", nil, fmt.Errorf("channel '#%s' not found", channelName)
-		}
-
-		return "#" + channelName, u.getSummarizeChannelEvents(ctx, br, brchannel.ID, query), nil
+		return u.resolveSummarizeChannelTarget(ctx, br, target, channelName, query)
 	}
 
 	explicitDM := strings.HasPrefix(target, "@")
@@ -130,12 +203,8 @@ func (u *User) getSummarizeEvents(target string, query summarizeQuery) (string, 
 	// Direct Message (user or @user)
 	userName := strings.TrimPrefix(target, "@")
 
-	channelID := br.GetChannelID(ctx, userName, "")
-	if channelID != "" {
-		brchannel, err := br.GetChannel(ctx, channelID)
-		if err == nil {
-			return "@" + userName, u.getSummarizeChannelEvents(ctx, br, brchannel.ID, query), nil
-		}
+	if brchannel, ok := u.resolveSummarizeDMChannel(ctx, br, userName, explicitDM); ok {
+		return "@" + userName, u.getSummarizeChannelEvents(ctx, br, brchannel.ID, query), nil
 	}
 
 	if !explicitDM {
@@ -211,6 +280,25 @@ func inferSummarizeAIProviderFromModel(model string) (string, bool) {
 	}
 }
 
+func isValidSummarizeModelByte(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+		c == '.' || c == '_' || c == '-' || c == '/' || c == ':'
+}
+
+func isValidSummarizeModel(model string) bool {
+	if model == "" || len(model) > 128 || strings.HasPrefix(model, "/") || strings.HasSuffix(model, "/") || strings.Contains(model, "//") || strings.Contains(model, "..") {
+		return false
+	}
+
+	for i := range len(model) {
+		if !isValidSummarizeModelByte(model[i]) {
+			return false
+		}
+	}
+
+	return true
+}
+
 //nolint:funlen,gocyclo,gocognit
 func parseSummarizeLimit(extraArgs []string, defaultLimit, maxLimit int) (summarizeQuery, error) {
 	if maxLimit == 0 {
@@ -221,7 +309,7 @@ func parseSummarizeLimit(extraArgs []string, defaultLimit, maxLimit int) (summar
 		defaultLimit = 30
 	}
 
-	query := summarizeQuery{Count: defaultLimit}
+	query := summarizeQuery{Count: defaultLimit, MaxCount: maxLimit}
 	hasLimit := false
 
 	for _, arg := range extraArgs {
@@ -261,6 +349,10 @@ func parseSummarizeLimit(extraArgs []string, defaultLimit, maxLimit int) (summar
 				return summarizeQuery{}, errors.New("duration must be positive")
 			}
 
+			if d > maxSummarizeDuration {
+				d = maxSummarizeDuration
+			}
+
 			query.Since = time.Now().Add(-d).UnixMilli()
 			query.Count = 0
 			hasLimit = true
@@ -287,6 +379,10 @@ func parseSummarizeLimit(extraArgs []string, defaultLimit, maxLimit int) (summar
 			hasLimit = true
 
 			continue
+		}
+
+		if !isValidSummarizeModel(arg) {
+			return summarizeQuery{}, errors.New(invalidSummarizeOptionMsg)
 		}
 
 		if query.Model != "" {
@@ -551,7 +647,7 @@ func summarize(u *User, toUser *User, args []string, service string) {
 
 		region := cfg.Location
 		if region == "" {
-			region = "us"
+			region = "global"
 		}
 
 		logger.Infof(

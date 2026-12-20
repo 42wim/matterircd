@@ -1110,38 +1110,35 @@ func reverseLinks(msg string) string {
 
 		absCloseIdx := absIdx + 1 + closeIdx
 
-		parenStartOffset := strings.IndexByte(msg[absCloseIdx+1:], '(')
-		if parenStartOffset == -1 {
-			i = absCloseIdx + 1
+		// Only spaces or non-breaking spaces (\u00a0) are allowed between \x1f and '('.
+		pos := absCloseIdx + 1
+		for pos < len(msg) {
+			if msg[pos] == ' ' {
+				pos++
 
-			continue
-		}
-
-		absParenStart := absCloseIdx + 1 + parenStartOffset
-
-		// Verify only spaces or non-breaking spaces (\u00a0) exist between \x1f and (
-		between := msg[absCloseIdx+1 : absParenStart]
-		isSpace := true
-
-		for _, r := range between {
-			if r != ' ' && r != '\u00a0' {
-				isSpace = false
-
-				break
+				continue
 			}
+
+			if pos+1 < len(msg) && msg[pos] == 0xc2 && msg[pos+1] == 0xa0 {
+				pos += 2
+
+				continue
+			}
+
+			break
 		}
 
-		if !isSpace {
+		if pos >= len(msg) || msg[pos] != '(' {
 			i = absCloseIdx + 1
 
 			continue
 		}
+
+		absParenStart := pos
 
 		parenEndOffset := strings.IndexByte(msg[absParenStart+1:], ')')
 		if parenEndOffset == -1 {
-			i = absParenStart + 1
-
-			continue
+			break
 		}
 
 		absParenEnd := absParenStart + 1 + parenEndOffset
@@ -2027,6 +2024,67 @@ func findMatchingParen(s string, start int) int {
 	return -1
 }
 
+// parenMatcher resolves matching closing ')' positions in O(N) amortized time.
+// Normal inputs use the zero-allocation linear scan; on the first unmatched '('
+// scan it builds a single O(N) index so subsequent lookups are O(1).
+type parenMatcher struct {
+	s          string
+	lastClose  int
+	indexed    bool
+	closeOfPos map[int]int
+}
+
+func newParenMatcher(s string) parenMatcher {
+	return parenMatcher{
+		s:         s,
+		lastClose: strings.LastIndexByte(s, ')'),
+	}
+}
+
+func (pm *parenMatcher) match(openIdx int) int {
+	start := openIdx + 1
+	if start > pm.lastClose {
+		return -1
+	}
+
+	if pm.indexed {
+		if closeIdx, ok := pm.closeOfPos[openIdx]; ok {
+			return closeIdx
+		}
+
+		return -1
+	}
+
+	closeIdx := findMatchingParen(pm.s, start)
+	if closeIdx != -1 {
+		return closeIdx
+	}
+
+	pm.buildIndex()
+
+	return -1
+}
+
+func (pm *parenMatcher) buildIndex() {
+	pm.indexed = true
+	pm.closeOfPos = make(map[int]int)
+
+	var stack []int
+
+	for i := range len(pm.s) {
+		switch pm.s[i] {
+		case '(':
+			stack = append(stack, i)
+		case ')':
+			if n := len(stack); n > 0 {
+				openIdx := stack[n-1]
+				stack = stack[:n-1]
+				pm.closeOfPos[openIdx] = i
+			}
+		}
+	}
+}
+
 const defaultLinkText = "\x1f"
 
 func isHexDigit(c byte) bool {
@@ -2315,14 +2373,19 @@ func replaceLinksAndImages(msg string, tokens []mdToken, linkTextOpen, linkURLOp
 		parenClose: ircFormatClose(parenOpen),
 	}
 	start, i := 0, 0
+	lastCloseBracket := strings.LastIndexByte(msg, ']')
+	pm := newParenMatcher(msg)
 
-	for i < len(msg) {
+	for i < len(msg) && i < lastCloseBracket && i < pm.lastClose {
 		idx := strings.IndexByte(msg[i:], '[')
 		if idx == -1 {
 			break
 		}
 
 		openBracket := i + idx
+		if openBracket >= lastCloseBracket || openBracket >= pm.lastClose {
+			break
+		}
 
 		closeOff := strings.IndexByte(msg[openBracket+1:], ']')
 		if closeOff == -1 {
@@ -2343,7 +2406,7 @@ func replaceLinksAndImages(msg string, tokens []mdToken, linkTextOpen, linkURLOp
 			continue
 		}
 
-		closeParen := findMatchingParen(msg, closeBracket+2)
+		closeParen := pm.match(closeBracket + 1)
 		if closeParen == -1 {
 			i = closeBracket + 2
 
@@ -3400,16 +3463,32 @@ func (t *unorderedListTracker) checkLine(line, remaining, blockQuoteChar string)
 	return true, false
 }
 
+const (
+	maxTableCols     = 64
+	maxTableRows     = 500
+	maxTableRowWidth = 4096
+)
+
 type tableParser struct {
 	hasPending    bool
 	pendingLine   string
 	rawHeaderLine string
+	rawLines      []string
 	active        bool
 	header        []string
 	aligns        []tableAlign
 	body          [][]string
 	prefix        string
 	quoted        bool
+}
+
+func (p *tableParser) flushRaw(emitLine func(string)) {
+	rawLines := p.rawLines
+	*p = tableParser{}
+
+	for _, rawLine := range rawLines {
+		emitLine(rawLine)
+	}
 }
 
 func (p *tableParser) flush(opts ProcessMessageOpts, emitLine func(string), yield func(string)) bool {
@@ -3426,10 +3505,16 @@ func (p *tableParser) flush(opts ProcessMessageOpts, emitLine func(string), yiel
 		return false
 	}
 
-	header, aligns, body, prefix := p.header, p.aligns, p.body, p.prefix
+	header, aligns, body, prefix, rawLines := p.header, p.aligns, p.body, p.prefix, p.rawLines
 	*p = tableParser{}
 
-	formatTable(header, aligns, body, prefix, opts, yield)
+	if !formatTable(header, aligns, body, prefix, opts, yield) {
+		for _, rawLine := range rawLines {
+			emitLine(rawLine)
+		}
+
+		return false
+	}
 
 	return true
 }
@@ -3445,16 +3530,42 @@ func (p *tableParser) tryStart(line string, opts ProcessMessageOpts) bool {
 	}
 
 	cells, ok := splitTableRow(content)
-	if !ok {
+	if !ok || len(cells) > maxTableCols {
 		return false
 	}
 
 	p.hasPending = true
 	p.pendingLine = line
 	p.rawHeaderLine = line
+	p.rawLines = []string{line}
 	p.header = cells
 	p.prefix = prefix
 	p.quoted = quoted
+
+	return true
+}
+
+func (p *tableParser) consumeBodyRow(line, rowPart, suffix string, emitLine func(string), flushTable func()) bool {
+	cells, ok := splitTableRow(rowPart)
+	if !ok {
+		flushTable()
+
+		return false
+	}
+
+	if len(cells) > maxTableCols || len(p.body) >= maxTableRows {
+		p.flushRaw(emitLine)
+
+		return false
+	}
+
+	p.body = append(p.body, cells)
+	p.rawLines = append(p.rawLines, line)
+
+	if suffix != "" {
+		flushTable()
+		emitLine(suffix)
+	}
 
 	return true
 }
@@ -3493,6 +3604,7 @@ func (p *tableParser) consume(line, trimmed string, opts ProcessMessageOpts, emi
 		p.pendingLine = ""
 		p.active = true
 		p.aligns = aligns
+		p.rawLines = append(p.rawLines, line)
 
 		if suffix != "" {
 			flushTable()
@@ -3503,16 +3615,7 @@ func (p *tableParser) consume(line, trimmed string, opts ProcessMessageOpts, emi
 	}
 
 	if !isNonTableBlock(tContent) {
-		if cells, ok := splitTableRow(rowPart); ok {
-			p.body = append(p.body, cells)
-
-			if suffix != "" {
-				flushTable()
-				emitLine(suffix)
-			}
-
-			return true
-		}
+		return p.consumeBodyRow(line, rowPart, suffix, emitLine, flushTable)
 	}
 
 	flushTable()
@@ -3826,10 +3929,16 @@ func buildTableRow(prefix string, cells []string, widths, colWidths []int, align
 
 // formatTable renders a GFM table using Unicode box-drawing characters (or ASCII when
 // opts.Unicode is false) and visual-width-aware column padding/alignment.
-func formatTable(header []string, aligns []tableAlign, body [][]string, prefix string, opts ProcessMessageOpts, yield func(string)) {
+// It returns false without yielding when the table exceeds safety bounds so callers
+// can fall back to emitting raw lines without large padding allocations.
+func formatTable(header []string, aligns []tableAlign, body [][]string, prefix string, opts ProcessMessageOpts, yield func(string)) bool {
 	numCols := len(header)
 	for _, row := range body {
 		numCols = max(numCols, len(row))
+	}
+
+	if numCols == 0 || numCols > maxTableCols || len(body) > maxTableRows {
+		return false
 	}
 
 	for len(aligns) < numCols {
@@ -3850,6 +3959,14 @@ func formatTable(header []string, aligns []tableAlign, body [][]string, prefix s
 		fmtBody[r], bodyWidths[r] = formatTableRowCells(row, numCols, colWidths, opts, false)
 	}
 
+	totalWidth := 1
+	for _, w := range colWidths {
+		totalWidth += w + 3
+		if totalWidth > maxTableRowWidth {
+			return false
+		}
+	}
+
 	box := &tableBoxASCII
 	if opts.Unicode {
 		box = &tableBoxUnicode
@@ -3867,6 +3984,8 @@ func formatTable(header []string, aligns []tableAlign, body [][]string, prefix s
 	}
 
 	yield(buildTableBorder(prefix, colWidths, box.botLeft, box.horiz, box.botMid, box.botRight))
+
+	return true
 }
 
 // lexerAliases maps code fence language tags used by Mattermost, Microsoft Teams,
@@ -3903,20 +4022,28 @@ var lexerAliases = map[string]string{
 	"terminal":     "bash-session",
 }
 
+type delimiterLexerIndex struct {
+	names  map[string]struct{}
+	maxLen int
+}
+
 // getDelimiterChromaLexers caches lowercased registered Chroma lexer names and
 // aliases that contain metadata delimiters (e.g. "common lisp", "go template",
 // "1s:enterprise") so normalizeLexer can preserve exact registered names in
 // O(1) without triggering Chroma's filename glob scan on fence metadata.
-var getDelimiterChromaLexers = sync.OnceValue(func() map[string]struct{} {
+var getDelimiterChromaLexers = sync.OnceValue(func() delimiterLexerIndex {
 	m := make(map[string]struct{})
+	maxLen := 0
 
 	for _, name := range lexers.Names(true) {
 		if strings.ContainsAny(name, " \t\r\n{:,") {
-			m[strings.ToLower(name)] = struct{}{}
+			lower := strings.ToLower(name)
+			m[lower] = struct{}{}
+			maxLen = max(maxLen, len(lower))
 		}
 	}
 
-	return m
+	return delimiterLexerIndex{names: m, maxLen: maxLen}
 })
 
 func normalizeLexer(info string) string {
@@ -3939,19 +4066,22 @@ func normalizeLexer(info string) string {
 	}
 
 	delimiterLexers := getDelimiterChromaLexers()
-	if _, ok := delimiterLexers[strings.ToLower(info)]; ok {
-		return info
+	if len(info) <= delimiterLexers.maxLen {
+		if _, ok := delimiterLexers.names[strings.ToLower(info)]; ok {
+			return info
+		}
 	}
 
 	// Preserve the longest registered multiword/delimiter Chroma name
 	// followed by a metadata delimiter (e.g. "Go Template{1,3}",
-	// `Common Lisp title="example.lisp"`).
-	for i := len(info) - 1; i > idx; i-- {
+	// `Common Lisp title="example.lisp"`), bounded by maxLen so long
+	// fence info lines stay O(1).
+	for i := min(len(info)-1, delimiterLexers.maxLen); i > idx; i-- {
 		if strings.IndexByte(metaDelims, info[i]) < 0 {
 			continue
 		}
 
-		if _, ok := delimiterLexers[strings.ToLower(info[:i])]; ok {
+		if _, ok := delimiterLexers.names[strings.ToLower(info[:i])]; ok {
 			return info[:i]
 		}
 	}
@@ -4413,21 +4543,25 @@ func emitASCIIGridTables(text, prefix string, emitPlain, yield func(string)) boo
 			}
 		}
 
+		end := i + 1
+
 		for j := i + 1; j < len(lines); j++ {
 			if bIndent, bCols, bFill, ok := parseASCIIGridBorder(lines[j]); ok && bIndent == indent && slices.Equal(bCols, cols) {
 				rows = append(rows, gridRow{isBorder: true, fill: bFill})
 				lastBorder = j
 				hasData = seenData
+				end = j + 1
 			} else if body, seps, ok := matchASCIIGridRow(lines[j], indent, cols); ok {
 				rows = append(rows, gridRow{body: body, seps: seps})
 				seenData = true
+				end = j + 1
 			} else {
 				break
 			}
 		}
 
 		if lastBorder <= start || !hasData {
-			i++
+			i = end
 
 			continue
 		}

@@ -67,7 +67,7 @@ func (c *CopilotClient) Summarize(ctx context.Context, prompt string, _ string) 
 	url := "https://api.githubcopilot.com/chat/completions"
 
 	headers := map[string]string{
-		"Authorization":          "Bearer " + sessionToken,
+		headerAuthorization:      "Bearer " + sessionToken,
 		headerContentType:        contentTypeJSON,
 		"Editor-Version":         "vscode/1.98.0",
 		"Editor-Plugin-Version":  "copilot-chat/0.24.0",
@@ -89,9 +89,9 @@ func (c *CopilotClient) Summarize(ctx context.Context, prompt string, _ string) 
 
 		var errMsg string
 
-		err = json.NewDecoder(resp.Body).Decode(&errResp)
+		err = decodeJSONBody(resp.Body, maxAIErrorBytes, &errResp)
 		if err == nil && errResp.Error != nil && errResp.Error.Message != "" {
-			errMsg = strings.Join(strings.Fields(errResp.Error.Message), " ")
+			errMsg = sanitizeAIErrorText(errResp.Error.Message)
 		}
 
 		if errMsg != "" {
@@ -103,13 +103,13 @@ func (c *CopilotClient) Summarize(ctx context.Context, prompt string, _ string) 
 
 	var chatResp chatResponse
 
-	err = json.NewDecoder(resp.Body).Decode(&chatResp)
+	err = decodeJSONBody(resp.Body, maxAIResponseBytes, &chatResp)
 	if err != nil {
 		return nil, fmt.Errorf("failed to decode response: %w", err)
 	}
 
 	if chatResp.Error != nil {
-		errMsg := strings.Join(strings.Fields(chatResp.Error.Message), " ")
+		errMsg := sanitizeAIErrorText(chatResp.Error.Message)
 
 		return nil, fmt.Errorf("copilot error: %s", errMsg)
 	}
@@ -147,7 +147,7 @@ func (c *CopilotClient) getGitHubSessionToken(ctx context.Context) (string, erro
 
 	var tokenResp copilotTokenResponse
 
-	err = json.NewDecoder(resp.Body).Decode(&tokenResp)
+	err = decodeJSONBody(resp.Body, maxAIErrorBytes, &tokenResp)
 	if err != nil {
 		return "", fmt.Errorf("failed to decode Copilot token: %w", err)
 	}

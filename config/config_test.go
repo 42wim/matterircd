@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/fsnotify/fsnotify"
 	"github.com/spf13/pflag"
 	"github.com/stretchr/testify/assert"
 )
@@ -167,4 +168,115 @@ func TestWatchReloadPreservesIncludeConfigUnderConcurrency(t *testing.T) {
 
 		return rc.Debug && rc.AI.Token == "keep-me"
 	}, 2*time.Second, 25*time.Millisecond)
+}
+
+func TestConfigReloadHookOrderingMonotonic(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "matterircd.toml")
+
+	writeTestFile(t, cfgPath, "MaxLineLength = 100\n")
+
+	cfg, err := Load(cfgPath, pflag.NewFlagSet("test", pflag.ContinueOnError))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var (
+		mu       sync.Mutex
+		observed []int
+	)
+
+	unreg := cfg.RegisterReloadHook(func(rc *RuntimeConfig) {
+		mu.Lock()
+
+		observed = append(observed, rc.MaxLineLength)
+
+		mu.Unlock()
+	})
+	defer unreg()
+
+	for n := 101; n <= 110; n++ {
+		writeTestFile(t, cfgPath, "MaxLineLength = "+strconv.Itoa(n)+"\n")
+
+		var wg sync.WaitGroup
+
+		for range 3 {
+			wg.Go(func() {
+				_ = cfg.Reload()
+			})
+		}
+
+		wg.Wait()
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+
+	assert.NotEmpty(t, observed)
+
+	for i := 1; i < len(observed); i++ {
+		assert.GreaterOrEqual(t, observed[i], observed[i-1], "reload hooks must never observe an older config after a newer one")
+	}
+
+	assert.Equal(t, 110, observed[len(observed)-1])
+}
+
+func TestShouldReloadForWatchEventTracksSymlinkDirChange(t *testing.T) {
+	base := t.TempDir()
+	dirA := filepath.Join(base, "v1")
+	dirB := filepath.Join(base, "v2")
+
+	err := os.MkdirAll(dirA, 0o755)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	err = os.MkdirAll(dirB, 0o755)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	fileA := filepath.Join(dirA, "matterircd.toml")
+	fileB := filepath.Join(dirB, "matterircd.toml")
+
+	writeTestFile(t, fileA, "debug = false\n")
+	writeTestFile(t, fileB, "debug = true\n")
+
+	linkPath := filepath.Join(base, "matterircd.toml")
+
+	err = os.Symlink(fileA, linkPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	realFile, err := filepath.EvalSymlinks(linkPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	realFile = filepath.Clean(realFile)
+
+	// Flip symlink from v1 to v2 atomically via temp link rename.
+	tmpLink := filepath.Join(base, "matterircd.toml.tmp")
+
+	err = os.Symlink(fileB, tmpLink)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	err = os.Rename(tmpLink, linkPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	reload, oldDir, newDir := shouldReloadForWatchEvent(
+		fsnotify.Event{Name: linkPath, Op: fsnotify.Create},
+		linkPath,
+		&realFile,
+	)
+
+	assert.True(t, reload)
+	assert.Equal(t, dirA, oldDir)
+	assert.Equal(t, dirB, newDir)
+	assert.Equal(t, fileB, realFile)
 }
