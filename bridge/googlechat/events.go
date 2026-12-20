@@ -4,7 +4,10 @@ import (
 	"context"
 	"errors"
 	"regexp"
+	"slices"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/42wim/matterircd/bridge"
 	"github.com/42wim/matterircd/config"
@@ -142,6 +145,8 @@ func (g *GoogleChat) handlePostEdited(msg *googlechatclient.Message) {
 		return
 	}
 
+	g.ensureConversationSynced(g.ctx, post.ConversationID)
+
 	ev := g.chatMessageToEvent(g.ctx, post, "post_edited")
 	if ev != nil {
 		g.sendEvent(ev)
@@ -159,10 +164,14 @@ func (g *GoogleChat) handlePostDeleted(msg *googlechatclient.Message) {
 		return
 	}
 
+	g.ensureConversationSynced(g.ctx, post.ConversationID)
+
 	encodedID := encodeGoogleChatID(post.ID)
 	if post.ContentText == "" {
 		if cached, ok := g.msgParentCache.Get(encodedID); ok && cached.ReplyMsg != "" {
-			post.ContentText = cached.ReplyMsg
+			cp := *post
+			cp.ContentText = cached.ReplyMsg
+			post = &cp
 		}
 	}
 
@@ -187,6 +196,8 @@ func (g *GoogleChat) handleReaction(msg *googlechatclient.Message, added bool) {
 	if !rc.GoogleChat.ShowOwnReactions && isOwn {
 		return
 	}
+
+	g.ensureConversationSynced(g.ctx, r.ConversationID)
 
 	sender := g.resolveUserInfo(g.ctx, r.UserID, "")
 	if sender == nil {
@@ -633,17 +644,74 @@ func (g *GoogleChat) formatIncomingText(
 	return text
 }
 
-func (g *GoogleChat) rewriteIncomingMentions(text string, mentions []googlechatclient.Mention) string {
-	if text == "" || len(mentions) == 0 {
-		return text
+type mentionReplacement struct {
+	name string
+	repl string
+}
+
+func isMentionWordRune(r rune) bool {
+	return unicode.IsLetter(r) || unicode.IsDigit(r) || r == '_'
+}
+
+func hasMentionWordBoundaryBefore(text string, idx int, allowAt bool) bool {
+	if idx <= 0 {
+		return true
 	}
 
-	for _, mention := range mentions {
-		if mention.All {
-			continue
+	r, _ := utf8.DecodeLastRuneInString(text[:idx])
+	if !allowAt && r == '@' {
+		return false
+	}
+
+	return !isMentionWordRune(r)
+}
+
+func hasMentionWordBoundaryAfter(text string, end int) bool {
+	if end >= len(text) {
+		return true
+	}
+
+	r, _ := utf8.DecodeRuneInString(text[end:])
+
+	return !isMentionWordRune(r)
+}
+
+func matchMentionAt(text string, i int, rules []mentionReplacement) (int, string, bool) {
+	if text[i] == '@' {
+		if !hasMentionWordBoundaryBefore(text, i, true) {
+			return 0, "", false
 		}
 
-		if mention.UserID == "" {
+		for _, rule := range rules {
+			end := i + 1 + len(rule.name)
+			if end <= len(text) && text[i+1:end] == rule.name && hasMentionWordBoundaryAfter(text, end) {
+				return 1 + len(rule.name), rule.repl, true
+			}
+		}
+
+		return 0, "", false
+	}
+
+	if !hasMentionWordBoundaryBefore(text, i, false) {
+		return 0, "", false
+	}
+
+	for _, rule := range rules {
+		end := i + len(rule.name)
+		if end <= len(text) && text[i:end] == rule.name && hasMentionWordBoundaryAfter(text, end) {
+			return len(rule.name), rule.repl, true
+		}
+	}
+
+	return 0, "", false
+}
+
+func (g *GoogleChat) collectMentionRules(mentions []googlechatclient.Mention) []mentionReplacement {
+	rules := make([]mentionReplacement, 0, len(mentions))
+	seen := make(map[string]struct{}, len(mentions))
+
+	for _, mention := range mentions {
+		if mention.All || mention.UserID == "" {
 			continue
 		}
 
@@ -658,20 +726,67 @@ func (g *GoogleChat) rewriteIncomingMentions(text string, mentions []googlechatc
 			continue
 		}
 
+		if _, dup := seen[name]; dup {
+			continue
+		}
+
 		nick := g.nickForUserID(mention.UserID)
 		if nick == "" {
 			continue
 		}
 
-		repl := "@" + nick
-		if strings.Contains(text, "@"+name) {
-			text = strings.ReplaceAll(text, "@"+name, repl)
-		} else {
-			text = strings.ReplaceAll(text, name, repl)
-		}
+		seen[name] = struct{}{}
+		rules = append(rules, mentionReplacement{name: name, repl: "@" + nick})
 	}
 
-	return text
+	slices.SortFunc(rules, func(a, b mentionReplacement) int {
+		return len(b.name) - len(a.name)
+	})
+
+	return rules
+}
+
+func (g *GoogleChat) rewriteIncomingMentions(text string, mentions []googlechatclient.Mention) string {
+	if text == "" || len(mentions) == 0 {
+		return text
+	}
+
+	rules := g.collectMentionRules(mentions)
+	if len(rules) == 0 {
+		return text
+	}
+
+	var b strings.Builder
+
+	last := 0
+
+	for i := 0; i < len(text); {
+		matchedLen, repl, ok := matchMentionAt(text, i, rules)
+		if ok {
+			if last == 0 {
+				b.Grow(len(text) + 16)
+			}
+
+			b.WriteString(text[last:i])
+			b.WriteString(repl)
+
+			i += matchedLen
+			last = i
+
+			continue
+		}
+
+		_, size := utf8.DecodeRuneInString(text[i:])
+		i += size
+	}
+
+	if last == 0 {
+		return text
+	}
+
+	b.WriteString(text[last:])
+
+	return b.String()
 }
 
 func (g *GoogleChat) appendForwardedPreview(
@@ -1027,13 +1142,15 @@ func (g *GoogleChat) bridgeChannelType(convID string) string {
 }
 
 func (g *GoogleChat) ensureConversationSynced(ctx context.Context, convID string) {
-	if convID == "" || g.gc.GetChannel(convID) != nil {
+	if convID == "" || g.gc.GetChannel(convID) != nil || g.gc.IsAborted(ctx) {
 		return
 	}
 
 	_, err := g.gc.SyncConversation(ctx, convID)
 	if err != nil {
-		logger.Debugf("ensureConversationSynced(%s) failed: %v", convID, err)
+		if logger != nil {
+			logger.Debugf("ensureConversationSynced(%s) failed: %v", convID, err)
+		}
 
 		return
 	}

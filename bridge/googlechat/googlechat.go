@@ -83,7 +83,8 @@ type GoogleChat struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 
-	lastTypingSent sync.Map
+	lastTypingMu   sync.Mutex
+	lastTypingSent map[string]int64
 }
 
 var (
@@ -1456,26 +1457,47 @@ func (g *GoogleChat) IsChannelMember(channelID string) bool {
 	return g.gc.IsChannelMember(channelID, me.ID)
 }
 
+func (g *GoogleChat) allowTypingSend(channelName string, now int64) bool {
+	const (
+		typingDebounceMs   = 4000
+		maxTypingCacheSize = 256
+	)
+
+	g.lastTypingMu.Lock()
+	defer g.lastTypingMu.Unlock()
+
+	if g.lastTypingSent == nil {
+		g.lastTypingSent = make(map[string]int64)
+	}
+
+	if last, ok := g.lastTypingSent[channelName]; ok && now-last < typingDebounceMs {
+		return false
+	}
+
+	if len(g.lastTypingSent) >= maxTypingCacheSize {
+		for k, ts := range g.lastTypingSent {
+			if now-ts >= typingDebounceMs {
+				delete(g.lastTypingSent, k)
+			}
+		}
+
+		if len(g.lastTypingSent) >= maxTypingCacheSize {
+			clear(g.lastTypingSent)
+		}
+	}
+
+	g.lastTypingSent[channelName] = now
+
+	return true
+}
+
 func (g *GoogleChat) SendTyping(ctx context.Context, channelName string) {
 	rc := g.cfg.Current()
 	if !rc.EnableTyping || rc.DisableSendTyping || strings.HasPrefix(channelName, "&") {
 		return
 	}
 
-	lastVal, ok := g.lastTypingSent.Load(channelName)
-	if !ok {
-		lastVal, _ = g.lastTypingSent.LoadOrStore(channelName, new(atomic.Int64))
-	}
-
-	lastPtr, ok := lastVal.(*atomic.Int64)
-	if !ok {
-		return
-	}
-
-	now := time.Now().UnixMilli()
-	last := lastPtr.Load()
-
-	if now-last < 4000 || !lastPtr.CompareAndSwap(last, now) {
+	if !g.allowTypingSend(channelName, time.Now().UnixMilli()) {
 		return
 	}
 

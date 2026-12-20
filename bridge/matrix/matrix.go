@@ -267,7 +267,7 @@ func New(ctx context.Context, cfg *config.Config, cred bridge.Credentials, event
 		return nil, nil, errors.New("matrix: login with an access token needs a server, use LOGIN <server> <token>")
 	}
 
-	opts, err := m.encryptionOptions(cred)
+	opts, err := m.encryptionOptions(ctx, cred)
 	if err != nil {
 		cancel()
 

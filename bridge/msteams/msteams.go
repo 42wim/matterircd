@@ -262,6 +262,8 @@ func buildClientCredentials(rc *config.RuntimeConfig, cred bridge.Credentials) m
 		}
 	}
 
+	clearMismatchedTokenState(&clientCred)
+
 	// Credentials.Login selects the explicit token mode ("refresh" or "token") when set.
 	switch strings.ToLower(strings.TrimSpace(cred.Login)) {
 	case "refresh":
@@ -277,10 +279,30 @@ func buildClientCredentials(rc *config.RuntimeConfig, cred bridge.Credentials) m
 			} else {
 				clientCred.RefreshToken = tok
 			}
+
+			clientCred.TokenState = nil
 		}
 	}
 
 	return clientCred
+}
+
+func clearMismatchedTokenState(clientCred *msteamsclient.Credentials) {
+	if clientCred.TokenState == nil {
+		return
+	}
+
+	accountMismatch := clientCred.AccountType != "" &&
+		clientCred.AccountType != msteamsclient.AccountAuto &&
+		clientCred.TokenState.AccountType != "" &&
+		clientCred.TokenState.AccountType != clientCred.AccountType
+	tenantMismatch := clientCred.TenantID != "" &&
+		clientCred.TokenState.TenantID != "" &&
+		!strings.EqualFold(clientCred.TokenState.TenantID, clientCred.TenantID)
+
+	if accountMismatch || tenantMismatch {
+		clientCred.TokenState = nil
+	}
 }
 
 func parseAccountType(raw string) msteamsclient.AccountType {
@@ -764,11 +786,26 @@ func (m *MSTeams) MsgChannel(ctx context.Context, channelID, text string) (strin
 	return encoded, nil
 }
 
+func (m *MSTeams) resolveRootMessageID(ctx context.Context, convID, rawID string) string {
+	if convID == "" || rawID == "" {
+		return rawID
+	}
+
+	rootMsg, err := m.mc.GetMessage(ctx, convID, rawID)
+	if err == nil && rootMsg != nil && rootMsg.RootMessageID != "" {
+		return rootMsg.RootMessageID
+	}
+
+	return rawID
+}
+
 func (m *MSTeams) MsgChannelThread(ctx context.Context, channelID, parentID, text string) (string, error) {
 	rawParentID := parentID
-	if _, decodedID, ok := m.resolvePostID(parentID); ok {
+	if decodedID, ok := m.resolveRawIDInChannel(channelID, parentID); ok {
 		rawParentID = decodedID
 	}
+
+	rawParentID = m.resolveRootMessageID(ctx, channelID, rawParentID)
 
 	sendText := msteamsActionText(text)
 
@@ -1471,7 +1508,9 @@ func (m *MSTeams) GetPostThread(ctx context.Context, postID string) []*bridge.Ev
 		return nil
 	}
 
-	msgs, err := m.mc.GetThreadMessages(ctx, convID, rawMsgID, defaultScrollback)
+	rootID := m.resolveRootMessageID(ctx, convID, rawMsgID)
+
+	msgs, err := m.mc.GetThreadMessages(ctx, convID, rootID, defaultScrollback)
 	if err != nil {
 		logger.Debugf("GetPostThread(%s) failed: %v", postID, err)
 

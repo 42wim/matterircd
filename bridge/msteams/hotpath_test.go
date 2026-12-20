@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/42wim/matterircd/bridge"
 	"github.com/42wim/matterircd/config"
 	lru "github.com/hashicorp/golang-lru/v2"
 	"github.com/matterbridge/msteamsclient"
@@ -691,4 +692,226 @@ func TestMSTeamsClientAuthExpiredHandling(t *testing.T) {
 		assert.False(t, mc.Connected())
 		assert.False(t, mc.WsConnected())
 	})
+}
+
+func TestMSTeamsBuildClientCredentialsClearsStaleTokenState(t *testing.T) {
+	tokenFile := filepath.Join(t.TempDir(), "tokens.json")
+
+	saved := &msteamsclient.TokenState{ //nolint:gosec // test fixture
+		AccountType:  msteamsclient.AccountWork,
+		TenantID:     "tenant-a",
+		RefreshToken: "stale-refresh",
+		SkypeToken:   "stale-skype",
+	}
+
+	raw, err := json.Marshal(saved) //nolint:gosec // test fixture
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	err = os.WriteFile(tokenFile, raw, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	rc := &config.RuntimeConfig{}
+	rc.MSTeams.TokenSaveFile = tokenFile
+	rc.MSTeams.AccountType = "auto"
+
+	// Same account/no token override preserves saved TokenState.
+	got := buildClientCredentials(rc, bridge.Credentials{})
+	assert.NotNil(t, got.TokenState)
+
+	// Switching AccountType clears stale TokenState.
+	got = buildClientCredentials(rc, bridge.Credentials{Server: "personal"})
+	assert.Nil(t, got.TokenState)
+	assert.Equal(t, msteamsclient.AccountPersonal, got.AccountType)
+
+	// Switching TenantID clears stale TokenState.
+	got = buildClientCredentials(rc, bridge.Credentials{Server: "tenant-b"})
+	assert.Nil(t, got.TokenState)
+	assert.Equal(t, "tenant-b", got.TenantID)
+
+	// Passing an explicit token via default Login clears stale TokenState.
+	got = buildClientCredentials(rc, bridge.Credentials{Token: "eyJfresh-skype-token"}) //nolint:gosec // test fixture
+	assert.Nil(t, got.TokenState)
+	assert.Equal(t, "eyJfresh-skype-token", got.SkypeToken)
+}
+
+func TestMSTeamsHandlePostDeletedDoesNotMutateSharedPost(t *testing.T) {
+	parentCache, _ := lru.New[string, CachedPost](16)
+	convCache, _ := lru.New[string, string](16)
+	evCh := make(chan *bridge.Event, 4)
+
+	cfgPath := filepath.Join(t.TempDir(), "matterircd.toml")
+
+	err := os.WriteFile(cfgPath, nil, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := config.Load(cfgPath, pflag.NewFlagSet("test", pflag.ContinueOnError))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	mc := msteamsclient.New(msteamsclient.Credentials{AccountType: msteamsclient.AccountWork})
+	m := &MSTeams{
+		mc:             mc,
+		cfg:            cfg,
+		ctx:            t.Context(),
+		eventChan:      evCh,
+		msgParentCache: parentCache,
+		msgConvCache:   convCache,
+	}
+
+	convID := "19:alice_bob@unq.gbl.spaces"
+	assert.Equal(t, channelTypeDirect, m.bridgeChannelType(convID))
+
+	encodedID := encodeTeamsID(convID, "1700000001")
+	parentCache.Add(encodedID, CachedPost{ReplyMsg: "cached deleted body"})
+
+	sharedPost := &msteamsclient.ChatMessage{
+		ID:             "1700000001",
+		ConversationID: convID,
+		FromMRI:        "8:orgid:alice",
+		DisplayName:    "Alice",
+		ContentText:    "",
+	}
+
+	m.handlePostDeleted(&msteamsclient.Message{Post: sharedPost})
+
+	// Shared pointer must remain unmodified.
+	assert.Empty(t, sharedPost.ContentText)
+
+	select {
+	case ev := <-evCh:
+		dm, ok := ev.Data.(*bridge.DirectMessageEvent)
+		if !ok {
+			t.Fatalf("expected DirectMessageEvent for uncached @unq.gbl.spaces DM, got %T", ev.Data)
+		}
+
+		assert.Contains(t, dm.Text, "cached deleted body")
+	default:
+		t.Fatal("expected post_deleted event")
+	}
+}
+
+func TestMSTeamsThreadMethodsUnwrapReplyIDToRoot(t *testing.T) {
+	const (
+		convID   = "19:teamchan@thread.tacv2"
+		rootID   = "1700000000100"
+		replyID  = "1700000000200"
+		newMsgID = "1700000000300"
+	)
+
+	var (
+		mu              sync.Mutex
+		postedRootPaths []string
+		getThreadPaths  []string
+	)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/messages/"+replyID):
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":             replyID,
+				"content":        "a reply",
+				"messagetype":    "RichText/Html",
+				"conversationid": convID + ";messageid=" + rootID,
+			})
+		case r.Method == http.MethodPost && strings.Contains(r.URL.Path, "/messages"):
+			mu.Lock()
+
+			postedRootPaths = append(postedRootPaths, r.URL.Path)
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"OriginalArrivalTime": 1700000000300})
+		case r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/messages"):
+			mu.Lock()
+
+			getThreadPaths = append(getThreadPaths, r.URL.Path)
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"messages": []map[string]any{
+					{"id": rootID, "content": "root msg", "messagetype": "Text", "from": "8:orgid:alice", "imdisplayname": "Alice"},
+					{"id": replyID, "content": "reply msg", "messagetype": "Text", "from": "8:orgid:bob", "imdisplayname": "Bob", "conversationid": convID + ";messageid=" + rootID},
+				},
+			})
+		default:
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"conversations":[]}`))
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	mc := msteamsclient.New(msteamsclient.Credentials{
+		AccountType:    msteamsclient.AccountWork,
+		ChatServiceURL: srv.URL,
+		TokenState: &msteamsclient.TokenState{ //nolint:gosec // mock token in test
+			AccountType:      msteamsclient.AccountWork,
+			SkypeToken:       "mock-token",
+			SkypeTokenExpiry: time.Now().Add(time.Hour),
+			UserMRI:          "8:orgid:me",
+			DisplayName:      "Me",
+			Endpoints:        msteamsclient.RegionEndpoints{ChatService: srv.URL},
+		},
+	})
+	mc.DisableTrouter = true
+
+	err := mc.Login(t.Context())
+	if err != nil {
+		t.Fatalf("Login failed: %v", err)
+	}
+
+	cfgPath := filepath.Join(t.TempDir(), "matterircd.toml")
+
+	err = os.WriteFile(cfgPath, nil, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := config.Load(cfgPath, pflag.NewFlagSet("test", pflag.ContinueOnError))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	convCache, _ := lru.New[string, string](16)
+	parentCache, _ := lru.New[string, CachedPost](16)
+	lastSentCache, _ := lru.New[string, string](16)
+
+	m := &MSTeams{
+		mc:               mc,
+		cfg:              cfg,
+		ctx:              t.Context(),
+		msgConvCache:     convCache,
+		msgParentCache:   parentCache,
+		msgLastSentCache: lastSentCache,
+		nickByMRI:        make(map[string]string),
+		mriByNick:        make(map[string]string),
+		chanByID:         make(map[string]string),
+		idByChan:         make(map[string]string),
+	}
+
+	encodedReply := encodeTeamsID(convID, replyID)
+	m.rememberMessageConv(encodedReply, convID)
+
+	gotID, err := m.MsgChannelThread(t.Context(), convID, encodedReply, "follow-up")
+	if err != nil {
+		t.Fatalf("MsgChannelThread failed: %v", err)
+	}
+
+	assert.Equal(t, encodeTeamsID(convID, newMsgID), gotID)
+
+	events := m.GetPostThread(t.Context(), encodedReply)
+	assert.Len(t, events, 2)
+
+	mu.Lock()
+	assert.NotEmpty(t, postedRootPaths)
+	assert.Contains(t, postedRootPaths[0], ";messageid="+rootID)
+	assert.NotEmpty(t, getThreadPaths)
+	assert.Contains(t, getThreadPaths[0], ";messageid="+rootID)
+	mu.Unlock()
 }

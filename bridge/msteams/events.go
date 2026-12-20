@@ -134,6 +134,8 @@ func (m *MSTeams) handlePostEdited(msg *msteamsclient.Message) {
 		return
 	}
 
+	m.ensureConversationSynced(m.ctx, post.ConversationID)
+
 	ev := m.chatMessageToEvent(m.ctx, post, "post_edited")
 	if ev != nil {
 		m.sendEvent(ev)
@@ -151,10 +153,14 @@ func (m *MSTeams) handlePostDeleted(msg *msteamsclient.Message) {
 		return
 	}
 
+	m.ensureConversationSynced(m.ctx, post.ConversationID)
+
 	encodedID := encodeTeamsID(post.ConversationID, post.ID)
 	if post.ContentText == "" {
 		if cached, ok := m.msgParentCache.Get(encodedID); ok && cached.ReplyMsg != "" {
-			post.ContentText = cached.ReplyMsg
+			cp := *post
+			cp.ContentText = cached.ReplyMsg
+			post = &cp
 		}
 	}
 
@@ -179,6 +185,8 @@ func (m *MSTeams) handleReaction(msg *msteamsclient.Message, added bool) {
 	if !rc.MSTeams.ShowOwnReactions && isOwn {
 		return
 	}
+
+	m.ensureConversationSynced(m.ctx, r.ConversationID)
 
 	sender := m.resolveUserInfo(m.ctx, r.UserMRI, "")
 	if sender == nil {
@@ -255,6 +263,8 @@ func (m *MSTeams) handleTyping(msg *msteamsclient.Message) {
 	if !m.cfg.Current().EnableTyping || msg.Channel == "" || m.isOwnMRI(msg.UserID) {
 		return
 	}
+
+	m.ensureConversationSynced(m.ctx, msg.Channel)
 
 	sender := m.resolveUserInfo(m.ctx, msg.UserID, msg.Username)
 	if sender == nil {
@@ -680,6 +690,10 @@ func ircEmojiToTeamsEmotion(emoji string, customEmoji map[string]string) string 
 func (m *MSTeams) bridgeChannelType(convID string) string {
 	conv := m.mc.GetChannel(convID)
 	if conv == nil {
+		if m.isDMConversation(convID) {
+			return channelTypeDirect
+		}
+
 		return channelTypePublic
 	}
 
@@ -694,12 +708,12 @@ func (m *MSTeams) bridgeChannelType(convID string) string {
 }
 
 func (m *MSTeams) ensureConversationSynced(ctx context.Context, convID string) {
-	if convID == "" || m.isDMConversation(convID) || m.mc.GetChannel(convID) != nil {
+	if convID == "" || m.mc.GetChannel(convID) != nil {
 		return
 	}
 
 	err := m.UpdateChannels(ctx)
-	if err != nil {
+	if err != nil && logger != nil {
 		logger.Debugf("ensureConversationSynced(%s) failed: %v", convID, err)
 	}
 }
