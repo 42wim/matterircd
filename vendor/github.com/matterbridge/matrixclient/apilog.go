@@ -98,9 +98,10 @@ type apiLogTransport struct {
 	initialSynced atomic.Bool
 	syncFailed    atomic.Bool
 	syncDuration  *atomic.Int64
+	authToken     *atomic.Pointer[string]
 }
 
-func newAPILogTransport(next http.RoundTripper, logger *logrus.Entry, syncDuration *atomic.Int64) http.RoundTripper {
+func newAPILogTransport(next http.RoundTripper, logger *logrus.Entry, syncDuration *atomic.Int64, authToken *atomic.Pointer[string]) http.RoundTripper {
 	if next == nil {
 		next = http.DefaultTransport
 	}
@@ -109,11 +110,19 @@ func newAPILogTransport(next http.RoundTripper, logger *logrus.Entry, syncDurati
 		next:         next,
 		logger:       logger,
 		syncDuration: syncDuration,
+		authToken:    authToken,
 	}
 }
 
 //nolint:funlen,gocyclo
 func (t *apiLogTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if t.authToken != nil && req.Header.Get("Authorization") != "" && !strings.HasSuffix(req.URL.Path, "/login") {
+		if tok := t.authToken.Load(); tok != nil && *tok != "" {
+			req = req.Clone(req.Context())
+			req.Header.Set("Authorization", "Bearer "+*tok)
+		}
+	}
+
 	start := time.Now()
 
 	resp, err := t.next.RoundTrip(req)

@@ -112,8 +112,10 @@ type Matrix struct {
 	// unregisterReloadHook removes the hook that New registered on the config.
 	unregisterReloadHook func()
 
-	ctx    context.Context //nolint:containedctx
-	cancel context.CancelFunc
+	ctx        context.Context //nolint:containedctx
+	cancel     context.CancelFunc
+	wg         sync.WaitGroup
+	logoutOnce sync.Once
 
 	// initDone is closed once New published mc, as matrixclient.New starts syncing
 	// before it returns and Ready may be called by then.
@@ -304,12 +306,11 @@ func New(ctx context.Context, cfg *config.Config, cred bridge.Credentials, event
 
 	var loopCtx context.Context
 
-	loopCtx, m.roomUpdateCancel = context.WithCancel(ctx)
+	loopCtx, m.roomUpdateCancel = context.WithCancel(bridgeCtx)
 
-	go m.roomUpdateLoop(loopCtx)
-	// The handlers use the bridge context, which also ends the loop.
-	//nolint:contextcheck
-	go m.eventLoop()
+	m.wg.Go(func() { m.roomUpdateLoop(loopCtx) })
+	m.wg.Go(m.eventLoop)
+	m.wg.Go(m.verificationLoop)
 
 	setLogLevels := func(rc *config.RuntimeConfig) {
 		switch {
@@ -389,9 +390,6 @@ func (m *Matrix) Ready() {
 
 	m.ready.Store(true)
 	close(m.readyCh)
-
-	// Started after ready is set, as sendEventCtx drops notices before that.
-	go m.verificationLoop()
 
 	// Invitations of the initial sync are not delivered to OnInvite. The snapshot
 	// is taken here on the sync goroutine ahead of later syncs and enqueued
@@ -917,18 +915,28 @@ func (m *Matrix) UpdateChannels(ctx context.Context) error {
 }
 
 func (m *Matrix) Logout(ctx context.Context) error {
-	m.connected.Store(false)
+	m.logoutOnce.Do(func() {
+		m.connected.Store(false)
 
-	if m.unregisterReloadHook != nil {
-		m.unregisterReloadHook()
-	}
+		if m.unregisterReloadHook != nil {
+			m.unregisterReloadHook()
+		}
 
-	m.userResolveCache.Purge()
-	m.userInfoCache.Purge()
-	m.nickCache.Purge()
-	m.mc.Logout()
-	m.roomUpdateCancel()
-	m.cancel()
+		// Cancel bridge contexts before mc.Logout() so matrixclient callbacks
+		// blocked in enqueueEvent / sendEvent / Ready unblock immediately and
+		// mc.Logout()'s c.wg.Wait() cannot deadlock.
+		m.roomUpdateCancel()
+		m.cancel()
+
+		// Wait for bridge loops to exit before mc.Logout() closes the E2EE store.
+		m.wg.Wait()
+
+		m.mc.Logout()
+
+		m.userResolveCache.Purge()
+		m.userInfoCache.Purge()
+		m.nickCache.Purge()
+	})
 
 	return nil
 }

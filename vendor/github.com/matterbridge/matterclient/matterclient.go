@@ -157,7 +157,9 @@ type Client struct {
 	OnWsDisconnect    func(err error)
 	AsyncUserPrefetch bool
 	OnUsersLoaded     func()
-	reconnectBusy     bool
+	reconnectBusy     atomic.Bool
+	loggedOut         atomic.Bool
+	authToken         atomic.Pointer[string]
 	Timeout           int
 
 	// wsReconnectMu serializes in-place websocket replacement between WsReceiver and checkConnection.
@@ -339,7 +341,7 @@ func New(login string, pass string, team string, server string, mfatoken string)
 
 // Login tries to connect the client with the loging details with which it was initialized.
 //
-//nolint:funlen,gocyclo,gocognit
+//nolint:funlen,gocyclo
 func (m *Client) Login(ctx context.Context) error {
 	// check if this is a first connect or a reconnection
 	// A retained websocket means a reconnect, even when an in-place redial left WsConnected false.
@@ -349,10 +351,14 @@ func (m *Client) Login(ctx context.Context) error {
 		firstConnection = false
 	}
 
-	if firstConnection {
+	switch {
+	case firstConnection:
 		m.sessionExpired.Store(false)
-	} else if m.sessionExpired.Load() {
+		m.loggedOut.Store(false)
+	case m.sessionExpired.Load():
 		return ErrAuthExpired
+	case m.loggedOut.Load():
+		return errors.New("login aborted: logged out")
 	}
 
 	if !firstConnection {
@@ -492,24 +498,37 @@ func (m *Client) Login(ctx context.Context) error {
 	return nil
 }
 
+func (m *Client) reconnectAborted(sessionCtx context.Context) bool {
+	if sessionCtx.Err() != nil {
+		m.logger.Errorf("reconnect aborted: %v", sessionCtx.Err())
+
+		return true
+	}
+
+	return m.sessionExpired.Load() || m.loggedOut.Load()
+}
+
 //nolint:contextcheck
 func (m *Client) Reconnect(ctx context.Context) {
-	if m.reconnectBusy {
+	if m.sessionExpired.Load() || m.loggedOut.Load() {
 		return
 	}
 
-	if m.sessionExpired.Load() {
+	if !m.reconnectBusy.CompareAndSwap(false, true) {
 		return
 	}
 
-	m.reconnectBusy = true
-	defer func() { m.reconnectBusy = false }()
+	defer m.reconnectBusy.Store(false)
 
 	// Use the persistent parent session context, not the worker's local context!
 	// The worker's local context gets murdered by m.reconnectLogout.
 	sessionCtx := m.Ctx
 	if sessionCtx == nil {
 		sessionCtx = context.Background()
+	}
+
+	if m.reconnectAborted(sessionCtx) {
+		return
 	}
 
 	m.logger.Info("reconnect: logout")
@@ -521,38 +540,33 @@ func (m *Client) Reconnect(ctx context.Context) {
 	m.reconnectLogout(sessionCtx)
 
 	for {
-		// Check if the actual IRC user disconnected or session expired during teardown/backoff.
-		if sessionCtx.Err() != nil {
-			m.logger.Errorf("reconnect aborted: %v", sessionCtx.Err())
-			return
-		}
-
-		if m.sessionExpired.Load() {
+		// Check if the actual IRC user disconnected, logged out, or session expired during teardown/backoff.
+		if m.reconnectAborted(sessionCtx) {
 			return
 		}
 
 		m.logger.Info("reconnect: login")
 
 		err := m.Login(sessionCtx)
-		if err != nil {
-			if errors.Is(err, ErrAuthExpired) || m.sessionExpired.Load() {
-				m.handleSessionExpired(err)
-
-				return
-			}
-
-			m.logger.Errorf("reconnect: login failed: %s, retrying in 10 seconds", err)
-
-			select {
-			case <-sessionCtx.Done():
-				m.logger.Errorf("reconnect aborted during backoff: %v", sessionCtx.Err())
-				return
-			case <-time.After(time.Second * 10):
-				continue
-			}
+		if err == nil {
+			break
 		}
 
-		break
+		if errors.Is(err, ErrAuthExpired) || m.sessionExpired.Load() {
+			m.handleSessionExpired(err)
+
+			return
+		}
+
+		m.logger.Errorf("reconnect: login failed: %s, retrying in 10 seconds", err)
+
+		select {
+		case <-sessionCtx.Done():
+			m.logger.Errorf("reconnect aborted during backoff: %v", sessionCtx.Err())
+
+			return
+		case <-time.After(time.Second * 10):
+		}
 	}
 
 	m.logger.Info("reconnect successful")
@@ -588,11 +602,19 @@ func (e *timedError) Temporary() bool {
 }
 
 type timedTransport struct {
-	base   http.RoundTripper
-	logger *logrus.Entry
+	base      http.RoundTripper
+	logger    *logrus.Entry
+	authToken *atomic.Pointer[string]
 }
 
 func (t *timedTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if t.authToken != nil && req.Header.Get(model.HeaderAuth) != "" && !strings.HasSuffix(req.URL.Path, "/users/login") {
+		if tok := t.authToken.Load(); tok != nil && *tok != "" {
+			req = req.Clone(req.Context())
+			req.Header.Set(model.HeaderAuth, model.HeaderBearer+" "+*tok)
+		}
+	}
+
 	start := time.Now()
 
 	resp, err := t.base.RoundTrip(req)
@@ -618,16 +640,17 @@ func (t *timedTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	return resp, nil
 }
 
-func (m *Client) initClient(ctx context.Context, b *backoff.Backoff) error {
+func (m *Client) newAPIv4Client(withAuthOverride bool) *model.Client4 {
 	uriScheme := schemeHTTPS
 	if m.NoTLS {
 		uriScheme = schemeHTTP
 	}
-	// login to mattermost
-	m.Client = model.NewAPIv4Client(uriScheme + m.Server)
 
-	if m.Timeout == 0 {
-		m.Timeout = 10
+	client := model.NewAPIv4Client(uriScheme + m.Server)
+
+	timeout := m.Timeout
+	if timeout == 0 {
+		timeout = 10
 	}
 
 	// Create the base transport with existing tuning
@@ -639,13 +662,13 @@ func (m *Client) initClient(ctx context.Context, b *backoff.Backoff) error {
 
 		// https://github.com/golang/go/issues/39299
 		DialContext: (&net.Dialer{
-			Timeout:   time.Second * time.Duration(m.Timeout),
+			Timeout:   time.Second * time.Duration(timeout),
 			KeepAlive: 30 * time.Second,
 		}).DialContext,
 		ForceAttemptHTTP2:     true,
 		MaxIdleConns:          100,
 		IdleConnTimeout:       90 * time.Second,
-		TLSHandshakeTimeout:   time.Second * time.Duration(m.Timeout),
+		TLSHandshakeTimeout:   time.Second * time.Duration(timeout),
 		ExpectContinueTimeout: 1 * time.Second,
 
 		// Additional tuning
@@ -654,19 +677,64 @@ func (m *Client) initClient(ctx context.Context, b *backoff.Backoff) error {
 		DisableCompression: true,
 	}
 
-	m.Client.HTTPClient.Transport = &timedTransport{
-		base:   baseTransport,
-		logger: m.apiLogger,
+	var authOverride *atomic.Pointer[string]
+	if withAuthOverride {
+		authOverride = &m.authToken
 	}
-	m.Client.HTTPClient.Timeout = time.Second * time.Duration(m.Timeout)
+
+	client.HTTPClient.Transport = &timedTransport{
+		base:      baseTransport,
+		logger:    m.apiLogger,
+		authToken: authOverride,
+	}
+	client.HTTPClient.Timeout = time.Second * time.Duration(timeout)
 
 	if m.UserAgent != "" {
-		m.Client.HTTPHeader = map[string]string{
+		client.HTTPHeader = map[string]string{
 			"User-Agent": m.UserAgent,
 		}
 	}
 
-	m.Client.HTTPClient.Timeout = time.Second * time.Duration(m.Timeout)
+	return client
+}
+
+func (m *Client) currentAuthToken() string {
+	if tok := m.authToken.Load(); tok != nil && *tok != "" {
+		return *tok
+	}
+
+	m.RLock()
+	client := m.Client
+	m.RUnlock()
+
+	if client != nil {
+		return client.AuthToken
+	}
+
+	return ""
+}
+
+func (m *Client) storeAuthToken(token string) {
+	if token == "" {
+		return
+	}
+
+	tok := token
+	m.authToken.Store(&tok)
+}
+
+func (m *Client) initClient(ctx context.Context, b *backoff.Backoff) error {
+	if m.Timeout == 0 {
+		m.Timeout = 10
+	}
+
+	// Only create m.Client on initial login so concurrent HTTP/WS callers never
+	// race against m.Client pointer reassignment during reconnects.
+	m.Lock()
+	if m.Client == nil {
+		m.Client = m.newAPIv4Client(true)
+	}
+	m.Unlock()
 
 	// handle MMAUTHTOKEN and personal token
 	err := m.handleLoginToken()
@@ -1039,6 +1107,11 @@ func (m *Client) initUserChannels(ctx context.Context, firstConnection bool) err
 
 	m.RLock()
 
+	primaryTeamID := ""
+	if m.Team != nil {
+		primaryTeamID = m.Team.ID
+	}
+
 	teams := make([]*Team, 0, len(m.OtherTeams))
 	for _, t := range m.OtherTeams {
 		teams = append(teams, t)
@@ -1058,7 +1131,8 @@ func (m *Client) initUserChannels(ctx context.Context, firstConnection bool) err
 		var joinedChannels, directMessages, publicCount int
 
 		for id, ch := range m.Users.channelData {
-			if ch.TeamId != t.ID {
+			isTeamlessDM := ch.TeamId == "" && (ch.Type == model.ChannelTypeDirect || ch.Type == model.ChannelTypeGroup)
+			if ch.TeamId != t.ID && (!isTeamlessDM || t.ID != primaryTeamID) {
 				continue
 			}
 
@@ -1089,20 +1163,41 @@ func isAuthFailureResponse(resp *model.Response) bool {
 	return resp != nil && (resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden)
 }
 
-//nolint:funlen
+func (m *Client) attemptLogin(ctx context.Context, firstConnection bool) (*model.User, *model.Response, string, error) {
+	// On reconnect, authenticate through an ephemeral Client4 so concurrent
+	// callers never race with m.Client.AuthToken / AuthType mutations.
+	loginClient := m.Client
+	if !firstConnection {
+		loginClient = m.newAPIv4Client(false)
+	}
+
+	var (
+		user *model.User
+		resp *model.Response
+		err  error
+	)
+
+	switch {
+	case m.Token != "":
+		user, resp, err = m.doLoginTokenWithClient(ctx, loginClient)
+	case m.MFAToken != "":
+		m.apiLogger.Info("doLogin: LoginWithMFA")
+		user, resp, err = loginClient.LoginWithMFA(ctx, m.Credentials.Login, m.Pass, m.MFAToken)
+	default:
+		m.apiLogger.Info("doLogin: Login")
+		user, resp, err = loginClient.Login(ctx, m.Credentials.Login, m.Pass)
+	}
+
+	return user, resp, loginClient.AuthToken, err
+}
+
 func (m *Client) doLogin(ctx context.Context, firstConnection bool, b *backoff.Backoff) error {
 	// b is kept for signature compatibility.
 	if b != nil {
 		defer b.Reset()
 	}
 
-	var (
-		logmsg = "trying login"
-		err    error
-		resp   *model.Response
-		user   *model.User
-	)
-
+	logmsg := "trying login"
 	retryCount := 0
 
 	for {
@@ -1112,20 +1207,10 @@ func (m *Client) doLogin(ctx context.Context, firstConnection bool, b *backoff.B
 
 		m.logger.Debugf("%s %s %s %s #%d", logmsg, m.Credentials.Team, m.Credentials.Login, m.Server, retryCount)
 
-		// Attempt the appropriate login method
-		switch {
-		case m.Token != "":
-			user, resp, err = m.doLoginToken(ctx)
-		case m.MFAToken != "":
-			m.apiLogger.Info("doLogin: LoginWithMFA")
-			user, resp, err = m.Client.LoginWithMFA(ctx, m.Credentials.Login, m.Pass, m.MFAToken)
-		default:
-			m.apiLogger.Info("doLogin: Login")
-			user, resp, err = m.Client.Login(ctx, m.Credentials.Login, m.Pass)
-		}
-
-		// Success condition
+		user, resp, token, err := m.attemptLogin(ctx, firstConnection)
 		if err == nil && user != nil {
+			m.storeAuthToken(token)
+
 			m.Lock()
 			m.User = user
 			m.Unlock()
@@ -1169,7 +1254,7 @@ func (m *Client) doLogin(ctx context.Context, firstConnection bool, b *backoff.B
 	}
 }
 
-func (m *Client) doLoginToken(ctx context.Context) (*model.User, *model.Response, error) {
+func (m *Client) doLoginTokenWithClient(ctx context.Context, client *model.Client4) (*model.User, *model.Response, error) {
 	var (
 		resp   *model.Response
 		logmsg = "trying login"
@@ -1177,25 +1262,25 @@ func (m *Client) doLoginToken(ctx context.Context) (*model.User, *model.Response
 		err    error
 	)
 
-	m.Client.AuthType = model.HeaderBearer
-	m.Client.AuthToken = m.Token
+	client.AuthType = model.HeaderBearer
+	client.AuthToken = m.Token
 
 	if m.CookieToken {
 		m.logger.Debugf("%s with cookie (MMAUTH) token", logmsg)
-		m.Client.HTTPClient.Jar = m.createCookieJar(m.Token)
+		client.HTTPClient.Jar = m.createCookieJar(m.Token)
 	} else {
 		m.logger.Debugf("%s with personal token", logmsg)
 	}
 
 	m.apiLogger.Info("doLoginToken: GetMe")
 
-	user, resp, err = m.Client.GetMe(ctx, "")
+	user, resp, err = client.GetMe(ctx, "")
 	if err != nil {
 		return user, resp, err
 	}
 
 	if user == nil {
-		m.logger.Errorf("LOGIN TOKEN: %s is invalid", m.Pass)
+		m.logger.Error("LOGIN TOKEN: invalid token")
 
 		return user, resp, errors.New("invalid token")
 	}
@@ -1242,7 +1327,7 @@ func (m *Client) dialWs(wsurl string) (*model.WebSocketClient, error) {
 		HandshakeTimeout: 45 * time.Second,
 	}
 
-	return model.NewWebSocketClientWithDialer(wsDialer, wsurl, m.Client.AuthToken)
+	return model.NewWebSocketClientWithDialer(wsDialer, wsurl, m.currentAuthToken())
 }
 
 func (m *Client) wsSnapshot() (*model.WebSocketClient, bool) {
@@ -1309,6 +1394,14 @@ func (m *Client) sessionContext() context.Context {
 
 func (m *Client) wsSendContext() (context.Context, context.CancelFunc) {
 	return context.WithTimeout(m.sessionContext(), wsSendTimeout)
+}
+
+func (m *Client) isWsQuit() bool {
+	m.wsMu.RLock()
+	quit := m.WsQuit
+	m.wsMu.RUnlock()
+
+	return quit
 }
 
 func (m *Client) setWsQuit(quit bool) {
@@ -1625,7 +1718,7 @@ func (m *Client) wsConnect(ctx context.Context) error {
 	// + model.API_URL_SUFFIX_V4
 	// + "/websocket"
 	header := http.Header{}
-	header.Set(model.HeaderAuth, "BEARER "+m.Client.AuthToken)
+	header.Set(model.HeaderAuth, "BEARER "+m.currentAuthToken())
 
 	m.logger.Tracef("WsClient: making connection: %s", wsurl)
 
@@ -1635,6 +1728,10 @@ func (m *Client) wsConnect(ctx context.Context) error {
 		if ctx.Err() != nil {
 			m.logger.Errorf("wsConnect aborted: %v", ctx.Err())
 			return fmt.Errorf("wsConnect aborted: %w", ctx.Err())
+		}
+
+		if m.isWsQuit() || m.loggedOut.Load() {
+			return errors.New("wsConnect aborted: logged out")
 		}
 
 		ws, err := m.dialWs(wsurl)
@@ -1684,11 +1781,6 @@ func (m *Client) doCheckAlive(ctx context.Context) (err error) {
 			err = fmt.Errorf("websocket ping panic (connection closed): %v", r)
 		}
 	}()
-
-	ws, _ := m.wsSnapshot()
-	if ws != nil && ws.ListenError != nil {
-		return fmt.Errorf("websocket listen error: %w", ws.ListenError)
-	}
 
 	connectedUnix := m.connectedAt.Load()
 	uptime := time.Since(time.Unix(connectedUnix, 0)).Round(time.Second)
@@ -1793,7 +1885,7 @@ func (m *Client) checkConnection(ctx context.Context) {
 				ws, _ := m.wsSnapshot()
 
 				if m.doCheckAlive(ctx) != nil {
-					if m.OnWsDisconnect != nil {
+					if m.OnWsDisconnect != nil && m.isCurrentWs(ws) && !m.isWsQuit() && !m.loggedOut.Load() && ctx.Err() == nil {
 						go m.OnWsDisconnect(errors.New("connection alive check failed"))
 					}
 
@@ -1816,9 +1908,6 @@ func (m *Client) checkConnection(ctx context.Context) {
 func (m *Client) WsReceiver(ctx context.Context) {
 	m.logger.Debug("starting WsReceiver")
 
-	ticker := time.NewTicker(time.Second * 10)
-	defer ticker.Stop()
-
 	for {
 		// Snapshot: recoverWs may swap m.WsClient, and the select must not mix channels of two clients.
 		ws, _ := m.wsSnapshot()
@@ -1826,8 +1915,16 @@ func (m *Client) WsReceiver(ctx context.Context) {
 		select {
 		case event := <-ws.EventChannel:
 			if event == nil {
-				if m.OnWsDisconnect != nil {
-					go m.OnWsDisconnect(errors.New("websocket closed"))
+				// The reader sets ListenError before closing EventChannel, so
+				// reading ws.ListenError here is race-free.
+				discErr := errors.New("websocket closed")
+				if ws.ListenError != nil {
+					discErr = ws.ListenError
+					m.logger.Errorf("%#v", ws.ListenError)
+				}
+
+				if m.OnWsDisconnect != nil && m.isCurrentWs(ws) && !m.isWsQuit() && !m.loggedOut.Load() && ctx.Err() == nil {
+					go m.OnWsDisconnect(discErr)
 				}
 
 				// The reader closes its channels when the connection dies.
@@ -1930,7 +2027,7 @@ func (m *Client) WsReceiver(ctx context.Context) {
 		case <-ws.PingTimeoutChannel:
 			m.logger.Error("got a ping timeout")
 
-			if m.OnWsDisconnect != nil {
+			if m.OnWsDisconnect != nil && m.isCurrentWs(ws) && !m.isWsQuit() && !m.loggedOut.Load() && ctx.Err() == nil {
 				go m.OnWsDisconnect(errors.New("websocket ping timeout"))
 			}
 
@@ -1939,20 +2036,6 @@ func (m *Client) WsReceiver(ctx context.Context) {
 			}
 
 			return
-		case <-ticker.C:
-			if ws.ListenError != nil {
-				m.logger.Errorf("%#v", ws.ListenError)
-
-				if m.OnWsDisconnect != nil {
-					go m.OnWsDisconnect(ws.ListenError)
-				}
-
-				if m.recoverWs(ctx, ws) {
-					continue
-				}
-
-				return
-			}
 		case <-ctx.Done():
 			m.logger.Debugf("wsReceiver: ctx.Done() triggered")
 
@@ -1973,11 +2056,11 @@ func drainChannel[T any](ch <-chan T) {
 
 // reconnectLogout disconnects the client from the chat server for an internal reconnect.
 func (m *Client) reconnectLogout(ctx context.Context) {
-	err := m.Logout(ctx)
+	err := m.logoutInternal(ctx)
 
 	// Always reset WsQuit so the subsequent Login() doesn't instantly abort,
-	// unless the session expired concurrently during teardown.
-	if !m.sessionExpired.Load() {
+	// unless the session expired or an external Logout() ran concurrently.
+	if !m.sessionExpired.Load() && !m.loggedOut.Load() {
 		m.setWsQuit(false)
 	}
 
@@ -1990,6 +2073,12 @@ func (m *Client) reconnectLogout(ctx context.Context) {
 
 // Logout disconnects the client from the chat server.
 func (m *Client) Logout(ctx context.Context) error {
+	m.loggedOut.Store(true)
+
+	return m.logoutInternal(ctx)
+}
+
+func (m *Client) logoutInternal(ctx context.Context) error {
 	m.logger.Debug("logout running loginCancel to exit goroutines")
 
 	m.Lock()
@@ -2005,7 +2094,13 @@ func (m *Client) Logout(ctx context.Context) error {
 	m.wsMu.Lock()
 	m.WsQuit = true
 	ws := m.WsClient
+	resyncCancel := m.resyncCancel
+	m.resyncCancel = nil
 	m.wsMu.Unlock()
+
+	if resyncCancel != nil {
+		resyncCancel()
+	}
 
 	// close the websocket
 	if ws != nil {
@@ -2025,15 +2120,22 @@ func (m *Client) Logout(ctx context.Context) error {
 		return nil
 	}
 
-	// actually log out
+	// actually log out via an ephemeral Client4 so m.Client.AuthToken is not mutated concurrently.
 	m.logger.Debug("running m.Client.Logout")
 
 	m.apiLogger.Info("Logout")
 
-	_, err := m.Client.Logout(ctx)
-	if err != nil {
-		// Ignore context/network errors on teardown so reconnects can proceed
-		m.logger.Debugf("HTTP logout failed (ignored): %v", err)
+	tok := m.currentAuthToken()
+	if tok != "" {
+		logoutClient := m.newAPIv4Client(false)
+		logoutClient.AuthType = model.HeaderBearer
+		logoutClient.AuthToken = tok
+
+		_, err := logoutClient.Logout(ctx)
+		if err != nil {
+			// Ignore context/network errors on teardown so reconnects can proceed
+			m.logger.Debugf("HTTP logout failed (ignored): %v", err)
+		}
 	}
 
 	m.logger.Debug("exiting Logout()")
@@ -2112,29 +2214,13 @@ func (m *Client) reauthSession(ctx context.Context) error {
 			return errors.New("re-login aborted")
 		}
 
-		m.apiLogger.Info("reauthSession: Login")
-
-		user, resp, err := m.Client.Login(ctx, m.Credentials.Login, m.Pass)
-		if err == nil && user != nil {
-			m.Lock()
-			m.User = user
-			m.Unlock()
-
-			m.lastReauth = time.Now()
-			m.logger.Info("HTTP session re-login successful")
-			//nolint:contextcheck // reconnect uses the long-lived login context
-			m.alignWsSessionToken(m.Client.AuthToken)
-
-			return nil
-		}
-
+		resp, err := m.reauthAttempt(ctx)
 		if err == nil {
-			err = errors.New("login succeeded but returned a nil user")
+			return nil
 		}
 
 		lastErr = err
 
-		// Don't retry invalid credentials or forbidden accounts.
 		if isAuthFailureResponse(resp) {
 			return fmt.Errorf("%w: %w", ErrAuthExpired, lastErr)
 		}
@@ -2154,6 +2240,34 @@ func (m *Client) reauthSession(ctx context.Context) error {
 	}
 
 	return lastErr
+}
+
+func (m *Client) reauthAttempt(ctx context.Context) (*model.Response, error) {
+	m.apiLogger.Info("reauthSession: Login")
+
+	loginClient := m.newAPIv4Client(false)
+
+	user, resp, err := loginClient.Login(ctx, m.Credentials.Login, m.Pass)
+	if err != nil {
+		return resp, err
+	}
+
+	if user == nil {
+		return resp, errors.New("login succeeded but returned a nil user")
+	}
+
+	m.storeAuthToken(loginClient.AuthToken)
+
+	m.Lock()
+	m.User = user
+	m.Unlock()
+
+	m.lastReauth = time.Now()
+	m.logger.Info("HTTP session re-login successful")
+	//nolint:contextcheck // reconnect uses the long-lived login context
+	m.alignWsSessionToken(loginClient.AuthToken)
+
+	return resp, nil
 }
 
 // alignWsSessionToken reconnects the WebSocket in-place when HTTP re-login
@@ -2329,7 +2443,7 @@ func (m *Client) RemoveUserFromTeamChannelsCache(teamID, userID string) []string
 	if m.Users.channels != nil {
 		for channelID, userMap := range m.Users.channels {
 			ch, exists := m.Users.channelData[channelID]
-			if !exists || ch == nil || ch.TeamId != teamID {
+			if !exists || ch == nil || ch.TeamId != teamID || ch.Type == model.ChannelTypeDirect || ch.Type == model.ChannelTypeGroup {
 				continue
 			}
 
@@ -2344,7 +2458,7 @@ func (m *Client) RemoveUserFromTeamChannelsCache(teamID, userID string) []string
 	if isCurrentUser && m.Users.joinedChannels != nil {
 		for chID := range m.Users.joinedChannels {
 			ch, exists := m.Users.channelData[chID]
-			if !exists || ch == nil || ch.TeamId != teamID {
+			if !exists || ch == nil || ch.TeamId != teamID || ch.Type == model.ChannelTypeDirect || ch.Type == model.ChannelTypeGroup {
 				continue
 			}
 
@@ -2854,13 +2968,12 @@ func (m *Client) maintainUsersCache(ctx context.Context, msg *Message) {
 			m.postCache.Add(post.Id, post)
 		}
 
-		// Update the LastPostAt in our channelData cache
+		// Update the LastPostAt in our channelData cache (copy-on-write so readers are race-free)
 		m.Users.mu.Lock()
-		if ch, ok := m.Users.channelData[channelID]; ok {
-			// Only update if the new post is newer (handles out-of-order websocket events)
-			if post.CreateAt > ch.LastPostAt {
-				ch.LastPostAt = post.CreateAt
-			}
+		if ch, ok := m.Users.channelData[channelID]; ok && ch != nil && post.CreateAt > ch.LastPostAt {
+			updated := *ch
+			updated.LastPostAt = post.CreateAt
+			m.Users.channelData[channelID] = &updated
 		}
 		m.Users.mu.Unlock()
 
@@ -2980,13 +3093,16 @@ func (m *Client) maintainUsersCache(ctx context.Context, msg *Message) {
 			// Mattermost soft-deletes channels. We keep the channel and users in our
 			// local cache to gracefully handle history, references, or restorations.
 			m.Users.mu.Lock()
-			if ch, ok := m.Users.channelData[channelID]; ok {
+			if ch, ok := m.Users.channelData[channelID]; ok && ch != nil {
+				updated := *ch
 				if deleteAt, ok := event.GetData()["delete_at"].(float64); ok && deleteAt > 0 {
-					ch.DeleteAt = int64(deleteAt)
+					updated.DeleteAt = int64(deleteAt)
 				} else {
 					// Fallback if payload is missing the timestamp
-					ch.DeleteAt = time.Now().UnixNano() / int64(time.Millisecond)
+					updated.DeleteAt = time.Now().UnixNano() / int64(time.Millisecond)
 				}
+
+				m.Users.channelData[channelID] = &updated
 			}
 			m.Users.mu.Unlock()
 
@@ -3114,7 +3230,9 @@ func (m *Client) applyUserCacheUpdateWithProps(eventType model.WebsocketEventTyp
 		m.Users.mu.Lock()
 		if cached := m.Users.users[u.Id]; cached != nil && cached.Props != nil &&
 			(incomingUpdateAt == 0 || incomingUpdateAt >= cached.UpdateAt) {
-			cached.Props = nil
+			updated := *cached
+			updated.Props = nil
+			m.Users.users[u.Id] = &updated
 		}
 		m.Users.mu.Unlock()
 	}

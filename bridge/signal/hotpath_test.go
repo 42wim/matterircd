@@ -4,6 +4,7 @@ package signal
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -302,6 +303,19 @@ func TestHandleGroupUpdateSelfRemovalEmitsRenamedDuplicateGroup(t *testing.T) {
 
 	assert.True(t, sawRemove)
 	assert.True(t, sawRenameB)
+}
+
+func TestSignalRelativeStateSaveFileOpensSQLite(t *testing.T) {
+	t.Chdir(t.TempDir())
+
+	sc := signalclient.New(signalclient.Credentials{
+		StatePath: defaultStateSaveFile,
+	})
+
+	err := sc.Login(t.Context())
+	if !errors.Is(err, signalclient.ErrNotLinked) {
+		t.Fatalf("expected ErrNotLinked for fresh relative SQLite store %q, got: %v", defaultStateSaveFile, err)
+	}
 }
 
 func BenchmarkEncodeDecodeSignalID(b *testing.B) {

@@ -260,7 +260,6 @@ func (m *Client) GetPost(ctx context.Context, postID string) (*model.Post, error
 	}
 }
 
-//nolint:funlen
 func (m *Client) GetPosts(ctx context.Context, channelID string, limit int) *model.PostList {
 	const batchSize = mattermostPerPageMax
 
@@ -278,14 +277,14 @@ func (m *Client) GetPosts(ctx context.Context, channelID string, limit int) *mod
 	retryCount := 0
 	fetched := 0
 
+	// Keep per_page constant across pages so Mattermost's page*per_page offset
+	// does not shift backward on the final partial page and duplicate/drop posts.
+	perPage := min(limit, batchSize)
+
 	for fetched < limit {
-		// Figure out how many posts to fetch in this batch.
-		// It will be 200, unless we are close to the limit.
-		currentBatchSize := min(limit-fetched, batchSize)
+		m.apiLogger.Warnf("GetPosts: Channel: %s (%s), Page: %d, PerPage: %d #%d", channelName, channelID, idx, perPage, retryCount)
 
-		m.apiLogger.Warnf("GetPosts: Channel: %s (%s), Page: %d, PerPage: %d #%d", channelName, channelID, idx, currentBatchSize, retryCount)
-
-		res, resp, err := m.Client.GetPostsForChannel(ctx, channelID, idx, currentBatchSize, "", false, false)
+		res, resp, err := m.Client.GetPostsForChannel(ctx, channelID, idx, perPage, "", false, false)
 		if err != nil {
 			shouldRetry, hErr := m.HandleRetry(ctx, "GetPostsForChannel", err, retryCount, 10, resp)
 			if hErr == nil && shouldRetry {
@@ -304,21 +303,13 @@ func (m *Client) GetPosts(ctx context.Context, channelID string, limit int) *mod
 
 		retryCount = 0
 
-		if res != nil {
-			finalPostList.Order = append(finalPostList.Order, res.Order...)
-			for postID, post := range res.Posts {
-				finalPostList.Posts[postID] = post
-				if m.postCache != nil && !strings.HasPrefix(post.Type, model.PostSystemMessagePrefix) {
-					m.postCache.Add(postID, post)
-				}
-			}
+		if res == nil {
+			break
+		}
 
-			fetched += len(res.Order)
+		fetched += m.appendPostPage(finalPostList, res, limit-fetched)
 
-			if len(res.Order) < currentBatchSize {
-				break
-			}
-		} else {
+		if len(res.Order) < perPage {
 			break
 		}
 
@@ -326,6 +317,29 @@ func (m *Client) GetPosts(ctx context.Context, channelID string, limit int) *mod
 	}
 
 	return finalPostList
+}
+
+func (m *Client) appendPostPage(finalPostList, res *model.PostList, remaining int) int {
+	order := res.Order
+	if len(order) > remaining {
+		order = order[:remaining]
+	}
+
+	finalPostList.Order = append(finalPostList.Order, order...)
+
+	for _, postID := range order {
+		post, exists := res.Posts[postID]
+		if !exists || post == nil {
+			continue
+		}
+
+		finalPostList.Posts[postID] = post
+		if m.postCache != nil && !strings.HasPrefix(post.Type, model.PostSystemMessagePrefix) {
+			m.postCache.Add(postID, post)
+		}
+	}
+
+	return len(order)
 }
 
 func (m *Client) GetPostThread(ctx context.Context, postID string) *model.PostList {
@@ -365,18 +379,23 @@ func (m *Client) GetPostThread(ctx context.Context, postID string) *model.PostLi
 	}
 }
 
-func (m *Client) GetPostsSince(ctx context.Context, channelID string, time int64) *model.PostList {
+func (m *Client) channelHasNoNewPosts(channelID string, since int64) bool {
 	m.Users.mu.RLock()
 	ch, ok := m.Users.channelData[channelID]
 	m.Users.mu.RUnlock()
 
-	if ok && ch != nil {
-		// If channel is archived, or hasn't had new posts, bail early!
-		if ch.DeleteAt > 0 || (ch.LastPostAt > 0 && ch.LastPostAt <= time) {
-			return &model.PostList{
-				Order: []string{},
-				Posts: make(map[string]*model.Post),
-			}
+	if !ok || ch == nil {
+		return false
+	}
+
+	return ch.DeleteAt > 0 || (ch.LastPostAt > 0 && ch.LastPostAt <= since)
+}
+
+func (m *Client) GetPostsSince(ctx context.Context, channelID string, time int64) *model.PostList {
+	if m.channelHasNoNewPosts(channelID, time) {
+		return &model.PostList{
+			Order: []string{},
+			Posts: make(map[string]*model.Post),
 		}
 	}
 
@@ -547,11 +566,16 @@ func (m *Client) PostMessageWithFiles(ctx context.Context, channelID string, tex
 }
 
 func (m *Client) SearchPosts(ctx context.Context, query string) *model.PostList {
+	teamID := m.GetTeamID()
+	if teamID == "" {
+		return nil
+	}
+
 	retryCount := 0
 	for {
 		m.apiLogger.Warnf("SearchPosts: query: %s #%d", query, retryCount)
 
-		res, resp, err := m.Client.SearchPosts(ctx, m.Team.ID, query, false)
+		res, resp, err := m.Client.SearchPosts(ctx, teamID, query, false)
 		if err == nil {
 			if res == nil || m.postCache == nil {
 				return res

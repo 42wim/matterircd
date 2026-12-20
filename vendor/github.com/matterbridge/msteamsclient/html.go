@@ -721,11 +721,28 @@ func TextToHTML(text string) string {
 		return fmt.Sprintf("\x00CODEBLOCK%d\x00", idx)
 	})
 
-	escaped := stdhtml.EscapeString(replaced)
+	escaped, inlinePlaceholders := replaceInlineCode(stdhtml.EscapeString(replaced))
+	escaped = mdBoldRE.ReplaceAllString(escaped, "<b>$1</b>")
+	escaped = mdStrikeRE.ReplaceAllString(escaped, "<s>$1</s>")
+	escaped = replaceMarkdownItalics(escaped)
+	escaped = strings.ReplaceAll(escaped, "\r\n", "\n")
+	escaped = strings.ReplaceAll(escaped, "\n", "<br/>")
 
-	var inlinePlaceholders []string
+	for i, inline := range inlinePlaceholders {
+		escaped = strings.ReplaceAll(escaped, fmt.Sprintf("\x00INLINECODE%d\x00", i), inline)
+	}
 
-	escaped = mdInlineCode.ReplaceAllStringFunc(escaped, func(match string) string {
+	for i, block := range placeholders {
+		escaped = strings.ReplaceAll(escaped, fmt.Sprintf("\x00CODEBLOCK%d\x00", i), block)
+	}
+
+	return "<p>" + escaped + "</p>"
+}
+
+func replaceInlineCode(escaped string) (string, []string) {
+	var placeholders []string
+
+	out := mdInlineCode.ReplaceAllStringFunc(escaped, func(match string) string {
 		sub := mdInlineCode.FindStringSubmatch(match)
 
 		code := ""
@@ -733,14 +750,17 @@ func TextToHTML(text string) string {
 			code = sub[1]
 		}
 
-		idx := len(inlinePlaceholders)
-		inlinePlaceholders = append(inlinePlaceholders, "<code>"+code+"</code>")
+		idx := len(placeholders)
+		placeholders = append(placeholders, "<code>"+code+"</code>")
 
 		return fmt.Sprintf("\x00INLINECODE%d\x00", idx)
 	})
-	escaped = mdBoldRE.ReplaceAllString(escaped, "<b>$1</b>")
-	escaped = mdStrikeRE.ReplaceAllString(escaped, "<s>$1</s>")
-	escaped = mdItalicRE.ReplaceAllStringFunc(escaped, func(match string) string {
+
+	return out, placeholders
+}
+
+func replaceMarkdownItalics(escaped string) string {
+	return mdItalicRE.ReplaceAllStringFunc(escaped, func(match string) string {
 		prefix := ""
 		suffix := ""
 		inner := match
@@ -762,19 +782,6 @@ func TextToHTML(text string) string {
 
 		return prefix + "<i>" + inner + "</i>" + suffix
 	})
-
-	escaped = strings.ReplaceAll(escaped, "\r\n", "\n")
-	escaped = strings.ReplaceAll(escaped, "\n", "<br/>")
-
-	for i, inline := range inlinePlaceholders {
-		escaped = strings.ReplaceAll(escaped, fmt.Sprintf("\x00INLINECODE%d\x00", i), inline)
-	}
-
-	for i, block := range placeholders {
-		escaped = strings.ReplaceAll(escaped, fmt.Sprintf("\x00CODEBLOCK%d\x00", i), block)
-	}
-
-	return "<p>" + escaped + "</p>"
 }
 
 // WrapReplyQuoteHTML prepends a Teams chat reply blockquote referencing parentID.

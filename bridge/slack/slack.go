@@ -137,8 +137,6 @@ func New(cfg *config.Config, cred bridge.Credentials, eventChan chan *bridge.Eve
 		configureBridgeLogging(ourlog, sc, newRC)
 	})
 
-	s.sc = sc
-
 	return s, nil
 }
 
@@ -244,7 +242,7 @@ func (s *Slack) List(ctx context.Context) (map[string]string, error) {
 
 	channelinfo := make(map[string]string)
 
-	conversations, _ := s.sc.GetConversations()
+	conversations, _ := s.sc.GetConversationsContext(ctx)
 	for _, channel := range conversations {
 		if channel.IsIM || channel.IsMpIM || channel.IsArchived || channel.Name == "" {
 			continue
@@ -261,7 +259,7 @@ func (s *Slack) Part(ctx context.Context, channelID string) error {
 }
 
 func (s *Slack) UpdateChannels(ctx context.Context) error {
-	_, err := s.sc.RefreshConversations()
+	_, err := s.sc.RefreshConversationsContext(ctx)
 	return err
 }
 
@@ -521,7 +519,7 @@ func (s *Slack) GetChannelName(ctx context.Context, channelID string) string {
 }
 
 func (s *Slack) GetChannelUsers(ctx context.Context, channelID string) ([]*bridge.UserInfo, error) {
-	susers, err := s.sc.GetChannelUsers(channelID)
+	susers, err := s.sc.GetChannelUsersContext(ctx, channelID)
 	if err != nil {
 		return nil, err
 	}
@@ -698,7 +696,7 @@ func (s *Slack) GetChannel(ctx context.Context, channelID string) (*bridge.Chann
 	}
 
 	teamID := s.sc.TeamID()
-	rawChannels := s.sc.GetChannels()
+	rawChannels := s.sc.GetChannelsContext(ctx)
 
 	for i := range rawChannels {
 		if rawChannels[i].ID == channelID {
@@ -763,7 +761,7 @@ func (s *Slack) GetUserChannels(ctx context.Context, userID string) ([]string, e
 	}
 
 	if userID == s.sc.UserID() {
-		chs := s.sc.GetChannels()
+		chs := s.sc.GetChannelsContext(ctx)
 		names := make([]string, 0, len(chs))
 
 		for _, ch := range chs {
@@ -820,7 +818,7 @@ func (s *Slack) GetUserByUsername(ctx context.Context, username string) *bridge.
 		}
 	}
 
-	u := s.sc.GetUserByUsername(username)
+	u := s.sc.GetUserByUsernameContext(ctx, username)
 	if u == nil {
 		return nil
 	}
@@ -986,7 +984,7 @@ func (s *Slack) GetFilesInfo(ctx context.Context, fileIDs []string) []*bridge.Fi
 }
 
 func (s *Slack) SearchUsers(ctx context.Context, query string) ([]*bridge.UserInfo, error) {
-	susers := s.sc.SearchUsers(query)
+	susers := s.sc.SearchUsersContext(ctx, query)
 	users := make([]*bridge.UserInfo, 0, len(susers))
 
 	for i := range susers {
@@ -1462,10 +1460,10 @@ func (s *Slack) loginToSlack() (*slackclient.Client, error) {
 	// workspaces finish before onConnect while large ones do not stall login.
 	sc.StartUserPrefetch(wsCtx, slackUserPrefetchWait, s.onUsersLoaded)
 
+	s.connected.Store(true)
+
 	go s.handleSlack(wsCtx)
 	go s.onConnect()
-
-	s.connected.Store(true)
 
 	return s.sc, nil
 }
@@ -1536,6 +1534,10 @@ func (s *Slack) handleSlackConnected() {
 		return
 	}
 
+	if s.sc != nil {
+		s.sc.SetWSConnected(true)
+	}
+
 	if !s.wasDisconnected.CompareAndSwap(true, false) {
 		return
 	}
@@ -1583,6 +1585,10 @@ func (s *Slack) handleSlackDisconnected(ev *slack.DisconnectedEvent) {
 		logger.Debugf("disconnected event received (intentional=%v, cause=%v)", ev.Intentional, ev.Cause)
 	}
 
+	if s.sc != nil {
+		s.sc.SetWSConnected(false)
+	}
+
 	if !ev.Intentional {
 		if s.wasDisconnected.CompareAndSwap(false, true) {
 			s.disconnectedAt.Store(time.Now().Unix())
@@ -1601,6 +1607,10 @@ func (s *Slack) handleSlackInvalidAuth() {
 
 	s.authExpired.Store(true)
 	s.connected.Store(false)
+
+	if s.sc != nil {
+		s.sc.MarkAuthExpired()
+	}
 
 	if s.onWsError != nil {
 		s.onWsError(bridge.WrapAuthExpired(slackclient.ErrAuthExpired))
@@ -3354,6 +3364,10 @@ func (s *Slack) NormalizePostID(msgID string) string {
 }
 
 func (s *Slack) SendTyping(ctx context.Context, channelName string) {
+	if !s.Connected() || s.sc == nil {
+		return
+	}
+
 	rc := s.cfg.Current()
 	if !rc.EnableTyping || rc.DisableSendTyping || strings.HasPrefix(channelName, "&") {
 		return

@@ -5,7 +5,6 @@ package e2ee
 import (
 	"database/sql"
 	"net/url"
-	"path/filepath"
 
 	_ "github.com/ncruces/go-sqlite3/driver"
 	"go.mau.fi/util/dbutil"
@@ -14,19 +13,15 @@ import (
 )
 
 func newCryptoHelper(mc *mautrix.Client, cfg Config) (*cryptohelper.CryptoHelper, error) {
-	dsn := (&url.URL{
-		Scheme: "file",
-		Path:   filepath.ToSlash(cfg.DBPath),
-		RawQuery: url.Values{
-			"_txlock": {"immediate"},
-			"_pragma": {
-				"busy_timeout(5000)",
-				"foreign_keys(ON)",
-				"journal_mode(WAL)",
-				"synchronous(NORMAL)",
-			},
-		}.Encode(),
-	}).String()
+	dsn := sqliteDSN(cfg.DBPath, url.Values{
+		"_txlock": {"immediate"},
+		"_pragma": {
+			"busy_timeout(5000)",
+			"foreign_keys(ON)",
+			"journal_mode(WAL)",
+			"synchronous(NORMAL)",
+		},
+	})
 
 	rawDB, err := sql.Open("sqlite3", dsn)
 	if err != nil {

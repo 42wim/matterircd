@@ -30,6 +30,7 @@ type Client struct {
 	cancel context.CancelFunc
 
 	authMu     sync.RWMutex
+	reauthMu   sync.Mutex
 	userID     string
 	authToken  string
 	me         *User
@@ -157,6 +158,7 @@ func newLoggers() (*logrus.Logger, *logrus.Logger) {
 // Logout stops the DDP loop, terminates background goroutines, and revokes password-created sessions.
 func (c *Client) Logout() {
 	c.connected.Store(false)
+	c.ready.Store(false)
 
 	c.authMu.RLock()
 	tokenLogin := c.tokenLogin

@@ -563,7 +563,7 @@ func (c *Client) runLoop() {
 				return
 			}
 
-			authErr := c.authenticate(c.ctx)
+			authErr := c.reauthenticatePassword(c.ctx, "")
 			if authErr != nil {
 				c.logger.Warnf("re-authentication failed: %s", authErr)
 
@@ -1521,38 +1521,58 @@ func (c *Client) SubscribeRoom(ctx context.Context, roomID string) error {
 		return nil
 	}
 
-	c.connMu.Lock()
-	conn := c.activeConn
-	_, exists := c.roomDeleteSubs[roomID]
-	_, inFlight := c.roomSubInFlight[roomID]
-
-	if conn == nil || exists || inFlight {
-		c.connMu.Unlock()
-
+	conn, ok := c.beginRoomSubscribe(roomID)
+	if !ok {
 		return nil
 	}
 
-	c.roomSubInFlight[roomID] = struct{}{}
-	c.connMu.Unlock()
-
-	defer func() {
-		c.connMu.Lock()
-		if c.activeConn == conn {
-			delete(c.roomSubInFlight, roomID)
-		}
-		c.connMu.Unlock()
-	}()
+	defer c.endRoomSubscribe(conn, roomID)
 
 	subID, err := conn.subscribe(ctx, streamNotifyRoom, roomID+"/deleteMessage", false)
 	if err != nil {
 		return err
 	}
 
+	if !c.storeRoomDeleteSub(ctx, conn, roomID, subID) {
+		return nil
+	}
+
+	c.subscribeRoomTyping(ctx, conn, roomID)
+
+	return nil
+}
+
+func (c *Client) beginRoomSubscribe(roomID string) (*ddpConn, bool) {
+	c.connMu.Lock()
+	defer c.connMu.Unlock()
+
+	conn := c.activeConn
+	_, exists := c.roomDeleteSubs[roomID]
+	_, inFlight := c.roomSubInFlight[roomID]
+
+	if conn == nil || exists || inFlight {
+		return nil, false
+	}
+
+	c.roomSubInFlight[roomID] = struct{}{}
+
+	return conn, true
+}
+
+func (c *Client) endRoomSubscribe(conn *ddpConn, roomID string) {
+	c.connMu.Lock()
+	if c.activeConn == conn {
+		delete(c.roomSubInFlight, roomID)
+	}
+	c.connMu.Unlock()
+}
+
+func (c *Client) storeRoomDeleteSub(ctx context.Context, conn *ddpConn, roomID, subID string) bool {
 	c.connMu.Lock()
 	if c.activeConn != conn {
 		c.connMu.Unlock()
 
-		return nil
+		return false
 	}
 
 	if _, dup := c.roomDeleteSubs[roomID]; dup {
@@ -1560,29 +1580,33 @@ func (c *Client) SubscribeRoom(ctx context.Context, roomID string) error {
 
 		_ = conn.unsubscribe(ctx, subID)
 
-		return nil
+		return false
 	}
 
 	c.roomDeleteSubs[roomID] = subID
 	c.connMu.Unlock()
 
-	typingSubID, typingErr := conn.subscribe(ctx, streamNotifyRoom, roomID+"/typing", false)
-	if typingErr == nil && typingSubID != "" {
-		c.connMu.Lock()
-		if c.activeConn == conn {
-			if _, dup := c.roomTypingSubs[roomID]; !dup {
-				c.roomTypingSubs[roomID] = typingSubID
-				typingSubID = ""
-			}
-		}
-		c.connMu.Unlock()
+	return true
+}
 
-		if typingSubID != "" {
-			_ = conn.unsubscribe(ctx, typingSubID)
-		}
+func (c *Client) subscribeRoomTyping(ctx context.Context, conn *ddpConn, roomID string) {
+	typingSubID, typingErr := conn.subscribe(ctx, streamNotifyRoom, roomID+"/typing", false)
+	if typingErr != nil || typingSubID == "" {
+		return
 	}
 
-	return nil
+	c.connMu.Lock()
+	if c.activeConn == conn {
+		if _, dup := c.roomTypingSubs[roomID]; !dup {
+			c.roomTypingSubs[roomID] = typingSubID
+			typingSubID = ""
+		}
+	}
+	c.connMu.Unlock()
+
+	if typingSubID != "" {
+		_ = conn.unsubscribe(ctx, typingSubID)
+	}
 }
 
 // UnsubscribeRoom removes the per-room deleteMessage and typing subscriptions for roomID.

@@ -927,10 +927,10 @@ func (c *Client) createThread(ctx context.Context, memberMRIs []string, topic st
 	c.Users.conversations[conv.ID] = conv
 	c.Users.joinedChannels[conv.ID] = struct{}{}
 	c.setMembersLocked(conv.ID, memberMRIs)
-	c.Users.mu.Unlock()
 
 	cp := *conv
 	cp.Members = slices.Clone(conv.Members)
+	c.Users.mu.Unlock()
 
 	return &cp, nil
 }

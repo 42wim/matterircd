@@ -517,22 +517,10 @@ func (c *Client) GetThreadMessages(ctx context.Context, conversationID, rootMess
 		limit = defaultMessagesLimit
 	}
 
-	if cached, ok := c.postCache.Get(rootMessageID); ok && cached != nil && cached.RootMessageID != "" {
-		rootMessageID = cached.RootMessageID
-	}
+	rootMessageID = c.cachedThreadRootID(rootMessageID)
 
 	if IsTeamsChannel(conversationID) {
-		msgs, err := c.GetMessages(ctx, conversationID+";messageid="+rootMessageID, limit)
-		if err == nil && len(msgs) > 0 {
-			return msgs, nil
-		}
-
-		resolved, getErr := c.GetMessage(ctx, conversationID, rootMessageID)
-		if getErr == nil && resolved != nil && resolved.RootMessageID != "" && resolved.RootMessageID != rootMessageID {
-			return c.GetMessages(ctx, conversationID+";messageid="+resolved.RootMessageID, limit)
-		}
-
-		return msgs, err
+		return c.getChannelThreadMessages(ctx, conversationID, rootMessageID, limit)
 	}
 
 	msgs, err := c.GetMessages(ctx, conversationID, max(limit, 100))
@@ -542,14 +530,44 @@ func (c *Client) GetThreadMessages(ctx context.Context, conversationID, rootMess
 
 	out := filterThreadMessages(msgs, rootMessageID)
 	if len(out) <= 1 {
-		for _, msg := range msgs {
-			if msg.ID == rootMessageID && msg.RootMessageID != "" && msg.RootMessageID != rootMessageID {
-				return filterThreadMessages(msgs, msg.RootMessageID), nil
-			}
+		if resolvedRoot := findThreadRootInMessages(msgs, rootMessageID); resolvedRoot != "" {
+			return filterThreadMessages(msgs, resolvedRoot), nil
 		}
 	}
 
 	return out, nil
+}
+
+func (c *Client) cachedThreadRootID(messageID string) string {
+	if cached, ok := c.postCache.Get(messageID); ok && cached != nil && cached.RootMessageID != "" {
+		return cached.RootMessageID
+	}
+
+	return messageID
+}
+
+func (c *Client) getChannelThreadMessages(ctx context.Context, conversationID, rootMessageID string, limit int) ([]*ChatMessage, error) {
+	msgs, err := c.GetMessages(ctx, conversationID+";messageid="+rootMessageID, limit)
+	if err == nil && len(msgs) > 0 {
+		return msgs, nil
+	}
+
+	resolved, getErr := c.GetMessage(ctx, conversationID, rootMessageID)
+	if getErr == nil && resolved != nil && resolved.RootMessageID != "" && resolved.RootMessageID != rootMessageID {
+		return c.GetMessages(ctx, conversationID+";messageid="+resolved.RootMessageID, limit)
+	}
+
+	return msgs, err
+}
+
+func findThreadRootInMessages(msgs []*ChatMessage, messageID string) string {
+	for _, msg := range msgs {
+		if msg.ID == messageID && msg.RootMessageID != "" && msg.RootMessageID != messageID {
+			return msg.RootMessageID
+		}
+	}
+
+	return ""
 }
 
 func filterThreadMessages(msgs []*ChatMessage, rootMessageID string) []*ChatMessage {

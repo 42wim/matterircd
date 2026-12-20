@@ -154,7 +154,7 @@ func (c *Client) GetConversationReplies(ctx context.Context, channelID, ts strin
 		cursor string
 	)
 
-	for {
+	for range maxPaginationPages {
 		msgs, hasMore, nextCursor, err := sc.GetConversationRepliesContext(ctx, &slack.GetConversationRepliesParameters{
 			ChannelID: chID,
 			Timestamp: ts,
@@ -167,7 +167,7 @@ func (c *Client) GetConversationReplies(ctx context.Context, channelID, ts strin
 
 		all = append(all, msgs...)
 
-		if !hasMore || nextCursor == "" {
+		if !hasMore || nextCursor == "" || nextCursor == cursor {
 			break
 		}
 
@@ -237,7 +237,8 @@ func (c *Client) GetPermalink(ctx context.Context, channelID, ts string) (string
 // post sent via PostMessageThread. If a send in the same channel is still in
 // flight, it waits briefly for the API response so fast RTM echoes aren't missed.
 func (c *Client) IsOwnMessageEcho(userID, channelID, timestamp string) bool {
-	if c.info == nil || c.info.User == nil || userID == "" || userID != c.info.User.ID || timestamp == "" {
+	info := c.rtmInfo()
+	if info == nil || info.User == nil || userID == "" || userID != info.User.ID || timestamp == "" {
 		return false
 	}
 
@@ -303,7 +304,7 @@ func (c *Client) GetConversationHistory(ctx context.Context, channelID, oldest s
 
 	cursor := ""
 
-	for {
+	for range maxPaginationPages {
 		pageLimit := 100
 		if limit > 0 && limit-len(all) < pageLimit {
 			pageLimit = limit - len(all)
@@ -321,11 +322,12 @@ func (c *Client) GetConversationHistory(ctx context.Context, channelID, oldest s
 
 		all = append(all, resp.Messages...)
 
-		if !resp.HasMore || resp.ResponseMetaData.NextCursor == "" || (limit > 0 && len(all) >= limit) {
+		nextCursor := resp.ResponseMetaData.NextCursor
+		if !resp.HasMore || nextCursor == "" || nextCursor == cursor || (limit > 0 && len(all) >= limit) {
 			break
 		}
 
-		cursor = resp.ResponseMetaData.NextCursor
+		cursor = nextCursor
 	}
 
 	slices.Reverse(all)
@@ -360,7 +362,7 @@ func (c *Client) SearchMessages(ctx context.Context, query string, count int) ([
 
 func (c *Client) SendTyping(channelID string) {
 	rtm := c.rtmClient()
-	if rtm == nil || channelID == "" {
+	if rtm == nil || channelID == "" || !c.connected.Load() || !c.wsConnected.Load() {
 		return
 	}
 

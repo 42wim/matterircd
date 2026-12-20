@@ -86,6 +86,7 @@ type Client struct {
 
 	lastSync       atomic.Int64 // unix nanoseconds of the last processed sync response
 	syncDuration   atomic.Int64 // duration in nanoseconds of the last /sync HTTP request
+	authToken      atomic.Pointer[string]
 	forceRelogin   atomic.Bool
 	sessionExpired atomic.Bool
 	wg             sync.WaitGroup
@@ -168,7 +169,7 @@ func New(ctx context.Context, cred Credentials, h Handler, opts ...Option) (*Cli
 	// so explicit SetStatus calls (e.g. away) are not immediately overwritten.
 	mc.SyncPresence = event.PresenceOffline
 
-	mc.Client.Transport = newAPILogTransport(newTransport(&o), c.apiLogger, &c.syncDuration)
+	mc.Client.Transport = newAPILogTransport(newTransport(&o), c.apiLogger, &c.syncDuration, &c.authToken)
 	// Start retries at 1s (doubling per attempt) for calls that opt into mautrix retries.
 	mc.DefaultHTTPBackoff = time.Second
 

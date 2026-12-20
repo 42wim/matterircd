@@ -367,6 +367,13 @@ func (m *Client) GetTeamByName(ctx context.Context, name string) (*model.Team, e
 }
 
 func (m *Client) GetTeamID() string {
+	m.RLock()
+	defer m.RUnlock()
+
+	if m.Team == nil {
+		return ""
+	}
+
 	return m.Team.ID
 }
 
@@ -494,7 +501,8 @@ func (m *Client) GetUserByUsername(ctx context.Context, username string) *model.
 }
 
 func (m *Client) GetUserChannels(ctx context.Context, userID string) ([]*model.Channel, error) {
-	if m.Team == nil || userID == "" {
+	teamID := m.GetTeamID()
+	if teamID == "" || userID == "" {
 		return nil, nil
 	}
 
@@ -504,7 +512,7 @@ func (m *Client) GetUserChannels(ctx context.Context, userID string) ([]*model.C
 	for {
 		m.apiLogger.Warnf("GetUserChannels: GetChannelsForTeamForUser: User: %s (%s) #%d", userName, userID, retryCount)
 
-		channels, resp, err := m.Client.GetChannelsForTeamForUser(ctx, m.Team.ID, userID, false, "")
+		channels, resp, err := m.Client.GetChannelsForTeamForUser(ctx, teamID, userID, false, "")
 		if err == nil {
 			return channels, nil
 		}
@@ -717,11 +725,10 @@ func (m *Client) GetUserName(ctx context.Context, userID string) string {
 }
 
 func (m *Client) GetUsers() map[string]*model.User {
-	users := make(map[string]*model.User, len(m.Users.users))
-
 	m.Users.mu.RLock()
 	defer m.Users.mu.RUnlock()
 
+	users := make(map[string]*model.User, len(m.Users.users))
 	maps.Copy(users, m.Users.users)
 
 	return users
@@ -1211,7 +1218,7 @@ func (c *UsersCache) userIDKey(userID string) string {
 	return userID
 }
 
-//nolint:funlen,gocyclo
+//nolint:funlen
 func (m *Client) updateUserLocked(id string, updateAt int64, deleteAt int64, username, email, firstName, lastName, nickname, position, roles string, props map[string]string, timezone map[string]string, isBot bool, lastActivityAt ...int64) *model.User {
 	switch roles {
 	case "system_user":
@@ -1261,12 +1268,6 @@ func (m *Client) updateUserLocked(id string, updateAt int64, deleteAt int64, use
 		return cachedUser
 	}
 
-	if isBot != cachedUser.IsBot {
-		cachedUser.IsBot = isBot
-	}
-
-	cachedUser.LastActivityAt = max(cachedUser.LastActivityAt, rawActivity)
-
 	if rawActivity > 0 {
 		actSec := rawActivity / 1000
 
@@ -1280,51 +1281,65 @@ func (m *Client) updateUserLocked(id string, updateAt int64, deleteAt int64, use
 		}
 	}
 
-	if updateAt > 0 && cachedUser.UpdateAt != updateAt {
-		cachedUser.UpdateAt = updateAt
+	updated := *cachedUser
+	if !applyUserFieldUpdates(&updated, updateAt, deleteAt, username, email, firstName, lastName, nickname, position, roles, props, timezone, isBot, rawActivity) {
+		return cachedUser
 	}
 
-	if deleteAt >= 0 && cachedUser.DeleteAt != deleteAt {
-		cachedUser.DeleteAt = deleteAt
+	m.Users.users[id] = &updated
+
+	return &updated
+}
+
+func setStringField(dst *string, val string, changed *bool) {
+	if *dst != val {
+		*dst = val
+		*changed = true
+	}
+}
+
+func applyUserFieldUpdates(updated *model.User, updateAt, deleteAt int64, username, email, firstName, lastName, nickname, position, roles string, props, timezone map[string]string, isBot bool, rawActivity int64) bool {
+	changed := false
+
+	if isBot != updated.IsBot {
+		updated.IsBot = isBot
+		changed = true
 	}
 
-	if cachedUser.Username != username {
-		cachedUser.Username = username
+	if rawActivity > updated.LastActivityAt {
+		updated.LastActivityAt = rawActivity
+		changed = true
 	}
 
-	if cachedUser.Email != email {
-		cachedUser.Email = email
+	if updateAt > 0 && updated.UpdateAt != updateAt {
+		updated.UpdateAt = updateAt
+		changed = true
 	}
 
-	if cachedUser.FirstName != firstName {
-		cachedUser.FirstName = firstName
+	if deleteAt >= 0 && updated.DeleteAt != deleteAt {
+		updated.DeleteAt = deleteAt
+		changed = true
 	}
 
-	if cachedUser.LastName != lastName {
-		cachedUser.LastName = lastName
-	}
-
-	if cachedUser.Nickname != nickname {
-		cachedUser.Nickname = nickname
-	}
-
-	if cachedUser.Position != position {
-		cachedUser.Position = position
-	}
-
-	if cachedUser.Roles != roles {
-		cachedUser.Roles = roles
-	}
+	setStringField(&updated.Username, username, &changed)
+	setStringField(&updated.Email, email, &changed)
+	setStringField(&updated.FirstName, firstName, &changed)
+	setStringField(&updated.LastName, lastName, &changed)
+	setStringField(&updated.Nickname, nickname, &changed)
+	setStringField(&updated.Position, position, &changed)
+	setStringField(&updated.Roles, roles, &changed)
 
 	if timezone != nil {
-		cachedUser.Timezone = timezone
+		updated.Timezone = timezone
+		changed = true
 	}
 
 	if props != nil {
-		cachedUser.Props = props
+		updated.Props = props
+		changed = true
 	}
 
-	return cachedUser
+	return changed
 }
 
 // WsGetStatuses requests all user statuses over the WebSocket.

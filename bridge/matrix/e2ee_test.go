@@ -121,4 +121,48 @@ func TestMatrixE2EEDefaultServerInsecureSkipTLSAndPerms(t *testing.T) {
 		reused := resolveE2EEDBPath(encDir, "alice@matrix.org", "alice@")
 		assert.Equal(t, legacyPath, reused)
 	})
+
+	t.Run("relative E2EE DB path opens SQLite and Logout does not deadlock", func(t *testing.T) {
+		t.Chdir(t.TempDir())
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+
+			switch r.URL.Path {
+			case "/_matrix/client/v3/account/whoami":
+				_ = json.NewEncoder(w).Encode(map[string]string{
+					"user_id":   "@alice:example.com",
+					"device_id": "DEVREL",
+				})
+			case "/_matrix/client/v3/keys/upload":
+				_, _ = w.Write([]byte(`{"one_time_key_counts":{"signed_curve25519":50}}`))
+			case "/_matrix/client/v3/keys/query":
+				_, _ = w.Write([]byte(`{"device_keys":{}}`))
+			case "/_matrix/client/v3/sync":
+				<-r.Context().Done()
+			default:
+				_, _ = w.Write([]byte(`{}`))
+			}
+		}))
+		t.Cleanup(srv.Close)
+
+		tomlCfg := "[matrix]\n" +
+			"EncryptionDir = \"rel-e2ee\"\n" +
+			"EncryptionPickleKey = \"test-pickle-key\"\n"
+		cfg := loadTestConfig(t, tomlCfg)
+
+		br, mc, err := New(t.Context(), cfg, bridge.Credentials{
+			Server: srv.URL,
+			Token:  "test-secret-token",
+		}, make(chan *bridge.Event, 1), func() {})
+		if err != nil {
+			t.Fatalf("matrix.New with relative EncryptionDir failed: %v", err)
+		}
+
+		assert.True(t, mc.Encrypted())
+		assert.Equal(t, srv.URL+"/_matrix/client/v1/media/download/example.com/abc", mc.DownloadURL("mxc://example.com/abc"))
+
+		err = br.Logout(t.Context())
+		assert.NoError(t, err)
+	})
 }

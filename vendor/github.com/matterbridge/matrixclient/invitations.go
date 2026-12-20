@@ -163,12 +163,54 @@ func (c *Client) recordDirect(ctx context.Context, userID id.UserID, roomID id.R
 
 		return
 	}
+	c.Unlock()
 
-	direct := maps.Clone(c.directData)
+	// Fetch fresh server m.direct so a DM created before initial sync completes
+	// (or concurrently with another Matrix client) never wipes existing rooms.
+	var direct map[id.UserID][]id.RoomID
+
+	err := c.mc.GetAccountData(ctx, event.AccountDataDirectChats.Type, &direct)
+	if err != nil {
+		if !errors.Is(err, mautrix.MNotFound) {
+			c.logger.Errorf("failed to fetch m.direct before persisting %s, it is retried later: %s", roomID, err)
+
+			return
+		}
+
+		direct = nil
+	}
 
 	if direct == nil {
 		direct = make(map[id.UserID][]id.RoomID)
 	}
+
+	unwritten := c.mergePendingDirect(direct)
+	if len(unwritten) == 0 {
+		return
+	}
+
+	err = c.mc.SetAccountData(ctx, event.AccountDataDirectChats.Type, direct)
+	if err != nil {
+		c.logger.Errorf("failed to persist m.direct for %s, it is retried later: %s", roomID, err)
+
+		return
+	}
+
+	c.Lock()
+	c.directData = maps.Clone(direct)
+
+	for pendingRoom, user := range unwritten {
+		if p, ok := c.pendingDirect[pendingRoom]; ok && p.user == user {
+			p.written = true
+			c.pendingDirect[pendingRoom] = p
+		}
+	}
+	c.Unlock()
+}
+
+func (c *Client) mergePendingDirect(direct map[id.UserID][]id.RoomID) map[id.RoomID]id.UserID {
+	c.Lock()
+	defer c.Unlock()
 
 	unwritten := make(map[id.RoomID]id.UserID, len(c.pendingDirect))
 
@@ -185,27 +227,8 @@ func (c *Client) recordDirect(ctx context.Context, userID id.UserID, roomID id.R
 			unwritten[pendingRoom] = p.user
 		}
 	}
-	c.Unlock()
 
-	if len(unwritten) == 0 {
-		return
-	}
-
-	err := c.mc.SetAccountData(ctx, event.AccountDataDirectChats.Type, direct)
-	if err != nil {
-		c.logger.Errorf("failed to persist m.direct for %s, it is retried later: %s", roomID, err)
-
-		return
-	}
-
-	c.Lock()
-	for pendingRoom, user := range unwritten {
-		if p, ok := c.pendingDirect[pendingRoom]; ok && p.user == user {
-			p.written = true
-			c.pendingDirect[pendingRoom] = p
-		}
-	}
-	c.Unlock()
+	return unwritten
 }
 
 // clearDirectWriting marks roomID's queued write as finished, so a failed one can be queued again.

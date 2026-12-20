@@ -405,49 +405,12 @@ func (c *Client) doJSON(ctx context.Context, method, rawURL string, kind authKin
 
 func (c *Client) shouldRetryHTTP(ctx context.Context, method, rawURL string, kind authKind, scope string, attempt, status int, retryAfter time.Duration, reqErr error) (bool, error) {
 	if reqErr != nil {
-		if errors.Is(reqErr, ErrAuthExpired) {
-			if kind == authBearerScope {
-				return false, fmt.Errorf("msteamsclient: optional scope %q unavailable: %s", scope, reqErr.Error())
-			}
-
-			c.handleSessionExpired(reqErr)
-
-			return false, reqErr
-		}
-
-		if errors.Is(reqErr, errNoRefreshToken) {
-			return false, reqErr
-		}
-
-		if ctx.Err() != nil || attempt >= maxHTTPRetries {
-			return false, reqErr
-		}
-
-		backoff := time.Duration(attempt+1) * time.Second
-		c.logger.Warnf("Network error on %s %s (%v), backing off: %s (attempt %d/%d)",
-			method, sanitizeURLForErr(rawURL), reqErr, backoff, attempt+1, maxHTTPRetries)
-
-		return true, sleepContext(ctx, backoff)
+		return c.handleRequestError(ctx, method, rawURL, kind, scope, attempt, reqErr)
 	}
 
 	switch {
 	case status == http.StatusUnauthorized && attempt == 0:
-		refreshErr := c.handleUnauthorized(ctx, kind, scope)
-		if refreshErr != nil {
-			if errors.Is(refreshErr, ErrAuthExpired) {
-				if kind == authBearerScope {
-					return false, fmt.Errorf("msteamsclient: optional scope %q unavailable: %s", scope, refreshErr.Error())
-				}
-
-				c.handleSessionExpired(refreshErr)
-
-				return false, refreshErr
-			}
-
-			return false, fmt.Errorf("msteamsclient: HTTP 401 unauthorized (refresh failed: %w)", refreshErr)
-		}
-
-		return true, nil
+		return c.handleHTTPUnauthorized(ctx, kind, scope)
 	case status == http.StatusTooManyRequests && attempt < maxHTTPRetries:
 		c.logger.Warnf("Rate limited (429) on %s %s, waiting %s (attempt %d/%d)",
 			method, sanitizeURLForErr(rawURL), retryAfter, attempt+1, maxHTTPRetries)
@@ -462,6 +425,45 @@ func (c *Client) shouldRetryHTTP(ctx context.Context, method, rawURL string, kin
 	default:
 		return false, nil
 	}
+}
+
+func (c *Client) handleRequestError(ctx context.Context, method, rawURL string, kind authKind, scope string, attempt int, reqErr error) (bool, error) {
+	if errors.Is(reqErr, ErrAuthExpired) {
+		return false, c.handleAuthExpiredError(kind, scope, reqErr)
+	}
+
+	if errors.Is(reqErr, errNoRefreshToken) || ctx.Err() != nil || attempt >= maxHTTPRetries {
+		return false, reqErr
+	}
+
+	backoff := time.Duration(attempt+1) * time.Second
+	c.logger.Warnf("Network error on %s %s (%v), backing off: %s (attempt %d/%d)",
+		method, sanitizeURLForErr(rawURL), reqErr, backoff, attempt+1, maxHTTPRetries)
+
+	return true, sleepContext(ctx, backoff)
+}
+
+func (c *Client) handleHTTPUnauthorized(ctx context.Context, kind authKind, scope string) (bool, error) {
+	refreshErr := c.handleUnauthorized(ctx, kind, scope)
+	if refreshErr == nil {
+		return true, nil
+	}
+
+	if errors.Is(refreshErr, ErrAuthExpired) {
+		return false, c.handleAuthExpiredError(kind, scope, refreshErr)
+	}
+
+	return false, fmt.Errorf("msteamsclient: HTTP 401 unauthorized (refresh failed: %w)", refreshErr)
+}
+
+func (c *Client) handleAuthExpiredError(kind authKind, scope string, err error) error {
+	if kind == authBearerScope {
+		return fmt.Errorf("msteamsclient: optional scope %q unavailable: %s", scope, err.Error())
+	}
+
+	c.handleSessionExpired(err)
+
+	return err
 }
 
 func (c *Client) doRawOnce(ctx context.Context, method, rawURL string, kind authKind, scope string, bodyBytes []byte) ([]byte, int, time.Duration, error) {

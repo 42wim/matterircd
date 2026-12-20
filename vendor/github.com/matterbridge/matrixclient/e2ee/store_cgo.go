@@ -4,7 +4,6 @@ package e2ee
 
 import (
 	"net/url"
-	"path/filepath"
 
 	"go.mau.fi/util/dbutil"
 	"maunium.net/go/mautrix"
@@ -12,14 +11,10 @@ import (
 )
 
 func newCryptoHelper(mc *mautrix.Client, cfg Config) (*cryptohelper.CryptoHelper, error) {
-	dsn := (&url.URL{
-		Scheme: "file",
-		Path:   filepath.ToSlash(cfg.DBPath),
-		RawQuery: url.Values{
-			"_txlock":       {"immediate"},
-			"_busy_timeout": {"5000"},
-		}.Encode(),
-	}).String()
+	dsn := sqliteDSN(cfg.DBPath, url.Values{
+		"_txlock":       {"immediate"},
+		"_busy_timeout": {"5000"},
+	})
 
 	db, err := dbutil.NewWithDialect(dsn, "sqlite3-fk-wal")
 	if err != nil {

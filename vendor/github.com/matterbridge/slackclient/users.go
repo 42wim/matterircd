@@ -75,17 +75,25 @@ func (c *Client) InitUsersContext(ctx context.Context) {
 func (c *Client) paginateUsers(ctx context.Context, sc *slack.Client) int {
 	p := sc.GetUsersPaginated(slack.GetUsersOptionLimit(userListPageLimit))
 	loaded := 0
+	rateRetries := 0
 
-	for {
+	for range maxPaginationPages {
 		if ctx.Err() != nil {
 			return loaded
 		}
 
+		prevCursor := p.Cursor
+
 		nextPage, err := p.Next(ctx)
 		if err == nil {
+			rateRetries = 0
 			p = nextPage
 			c.upsertUsers(p.Users)
 			loaded += len(p.Users)
+
+			if prevCursor != "" && p.Cursor == prevCursor {
+				return loaded
+			}
 
 			continue
 		}
@@ -94,8 +102,10 @@ func (c *Client) paginateUsers(ctx context.Context, sc *slack.Client) int {
 			return loaded
 		}
 
-		if rlErr, ok := errors.AsType[*slack.RateLimitedError](err); ok {
-			if !sleepContext(ctx, rlErr.RetryAfter) {
+		if rlErr, ok := errors.AsType[*slack.RateLimitedError](err); ok && rateRetries < maxRateLimitRetries {
+			rateRetries++
+
+			if !sleepContext(ctx, max(rlErr.RetryAfter, minRateLimitRetryWait)) {
 				return loaded
 			}
 
@@ -108,6 +118,8 @@ func (c *Client) paginateUsers(ctx context.Context, sc *slack.Client) int {
 
 		return loaded
 	}
+
+	return loaded
 }
 
 // StartUserPrefetch starts paginated users.list prefetching in the background,
@@ -409,11 +421,12 @@ func (c *Client) GetUserInfo(userID string) (*slack.User, error) {
 }
 
 func (c *Client) GetMe() *slack.User {
-	if c.info == nil || c.info.User == nil {
+	info := c.rtmInfo()
+	if info == nil || info.User == nil {
 		return nil
 	}
 
-	myID := c.info.User.ID
+	myID := info.User.ID
 
 	c.RLock()
 	u, ok := c.users[myID]
@@ -441,45 +454,22 @@ func (c *Client) GetMe() *slack.User {
 }
 
 func (c *Client) GetUserFromMessage(rmsg *slack.MessageEvent) (*slack.User, error) {
-	usr := rmsg.User
-	if rmsg.SubType == "message_changed" {
-		usr = rmsg.SubMessage.User
+	if rmsg == nil {
+		return nil, errors.New("slackclient: nil message event")
 	}
 
+	effective := &rmsg.Msg
+	if rmsg.SubType == "message_changed" && rmsg.SubMessage != nil {
+		effective = rmsg.SubMessage
+	}
+
+	usr := effective.User
 	if rmsg.SubType == "message_deleted" {
 		usr = "USLACKBOT"
 	}
 
-	if rmsg.SubType == "bot_message" {
-		suser := &slack.User{
-			ID:     rmsg.BotID,
-			TeamID: c.info.Team.ID,
-			Profile: slack.UserProfile{
-				FirstName: "bot", //nolint:goconst
-				LastName:  "bot",
-				RealName:  "bot",
-			},
-			Name: rmsg.Username,
-		}
-
-		if rmsg.Username == "" {
-			rtm := c.rtmClient()
-			if rtm == nil {
-				suser.Profile.DisplayName = "bot"
-				suser.Name = "bot"
-			} else {
-				bot, err := rtm.GetBotInfo(slack.GetBotInfoParameters{Bot: rmsg.BotID})
-				if err != nil {
-					suser.Profile.DisplayName = "bot"
-					suser.Name = "bot"
-				} else {
-					suser.Profile.DisplayName = bot.Name
-					suser.Name = bot.Name
-				}
-			}
-		}
-
-		return suser, nil
+	if effective.SubType == "bot_message" || (usr == "" && (effective.BotID != "" || effective.Username != "" || effective.BotProfile != nil)) {
+		return c.botUserFromMsg(effective), nil
 	}
 
 	rtm := c.rtmClient()
@@ -487,12 +477,42 @@ func (c *Client) GetUserFromMessage(rmsg *slack.MessageEvent) (*slack.User, erro
 		return nil, errNotConnected
 	}
 
-	suser, err := rtm.GetUserInfo(usr)
-	if err != nil {
-		return nil, err
+	return rtm.GetUserInfo(usr)
+}
+
+func (c *Client) botUserFromMsg(msg *slack.Msg) *slack.User {
+	teamID := c.TeamID()
+
+	name := msg.Username
+	if name == "" && msg.BotProfile != nil {
+		name = msg.BotProfile.Name
 	}
 
-	return suser, nil
+	if name == "" && msg.BotID != "" {
+		if rtm := c.rtmClient(); rtm != nil {
+			bot, err := rtm.GetBotInfo(slack.GetBotInfoParameters{Bot: msg.BotID})
+			if err == nil && bot != nil && bot.Name != "" {
+				name = bot.Name
+			}
+		}
+	}
+
+	if name == "" {
+		name = "bot" //nolint:goconst
+	}
+
+	return &slack.User{
+		ID:     msg.BotID,
+		TeamID: teamID,
+		IsBot:  true,
+		Profile: slack.UserProfile{
+			FirstName:   "bot",
+			LastName:    "bot",
+			RealName:    "bot",
+			DisplayName: name,
+		},
+		Name: name,
+	}
 }
 
 func (c *Client) UserName(id string) string {
@@ -512,8 +532,9 @@ func (c *Client) UserName(id string) string {
 		return us.Name
 	}
 
-	if c.info != nil && c.info.User != nil && id == c.info.User.ID {
-		return c.info.User.Name
+	info := c.rtmInfo()
+	if info != nil && info.User != nil && id == info.User.ID {
+		return info.User.Name
 	}
 
 	return ""
@@ -536,52 +557,61 @@ func (c *Client) SetStatus(status string) error {
 }
 
 func (c *Client) UserID() string {
-	if c.info == nil || c.info.User == nil {
+	info := c.rtmInfo()
+	if info == nil || info.User == nil {
 		return ""
 	}
 
-	return c.info.User.ID
+	return info.User.ID
 }
 
 func (c *Client) CurrentUserName() string {
-	if c.info == nil || c.info.User == nil {
+	info := c.rtmInfo()
+	if info == nil || info.User == nil {
 		return ""
 	}
 
-	return c.info.User.Name
+	return info.User.Name
 }
 
 func (c *Client) TeamID() string {
-	if c.info == nil || c.info.Team == nil {
+	info := c.rtmInfo()
+	if info == nil || info.Team == nil {
 		return ""
 	}
 
-	return c.info.Team.ID
+	return info.Team.ID
 }
 
 func (c *Client) TeamName() string {
-	if c.info == nil || c.info.Team == nil {
+	info := c.rtmInfo()
+	if info == nil || info.Team == nil {
 		return ""
 	}
 
-	return c.info.Team.Name
+	return info.Team.Name
 }
 
 func (c *Client) TeamDomain() string {
-	if c.info == nil || c.info.Team == nil {
+	info := c.rtmInfo()
+	if info == nil || info.Team == nil {
 		return ""
 	}
 
-	return c.info.Team.Domain
+	return info.Team.Domain
 }
 
 func (c *Client) SearchUsers(query string) []slack.User {
+	return c.SearchUsersContext(context.Background(), query)
+}
+
+func (c *Client) SearchUsersContext(ctx context.Context, query string) []slack.User {
 	c.RLock()
 	empty := len(c.users) == 0
 	c.RUnlock()
 
 	if empty && !c.usersLoaded.Load() && !c.isUserPrefetchRunning() {
-		c.InitUsers()
+		c.InitUsersContext(ctx)
 	}
 
 	q := strings.ToLower(strings.TrimSpace(query))
@@ -627,6 +657,10 @@ func matchesSlackUsername(u slack.User, username string) bool {
 }
 
 func (c *Client) GetUserByUsername(username string) *slack.User {
+	return c.GetUserByUsernameContext(context.Background(), username)
+}
+
+func (c *Client) GetUserByUsernameContext(ctx context.Context, username string) *slack.User {
 	if username == "" {
 		return nil
 	}
@@ -636,7 +670,7 @@ func (c *Client) GetUserByUsername(username string) *slack.User {
 	c.RUnlock()
 
 	if empty && c.apiClient() != nil && !c.usersLoaded.Load() && !c.isUserPrefetchRunning() {
-		c.InitUsers()
+		c.InitUsersContext(ctx)
 	}
 
 	c.RLock()
@@ -653,11 +687,12 @@ func (c *Client) GetUserByUsername(username string) *slack.User {
 }
 
 func (c *Client) updateSelfDisplayName(name string) {
-	if c.info == nil || c.info.User == nil || c.info.User.ID == "" {
+	info := c.rtmInfo()
+	if info == nil || info.User == nil || info.User.ID == "" {
 		return
 	}
 
-	myID := c.info.User.ID
+	myID := info.User.ID
 
 	c.Lock()
 	defer c.Unlock()
@@ -666,7 +701,7 @@ func (c *Client) updateSelfDisplayName(name string) {
 	if !ok {
 		u = slack.User{
 			ID:   myID,
-			Name: c.info.User.Name,
+			Name: info.User.Name,
 		}
 	}
 

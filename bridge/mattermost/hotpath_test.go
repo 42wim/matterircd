@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1269,4 +1270,103 @@ func TestMatterclientReconnectAuthFailureWrapsErrAuthExpired(t *testing.T) {
 			assert.Equal(t, int32(1), loginHits.Load())
 		})
 	}
+}
+
+func TestMattermostGetPostsPaginationOver200AndConcurrentUserCache(t *testing.T) {
+	const (
+		chID       = "ch-paginated"
+		totalPosts = 250
+	)
+
+	var perPages []string
+
+	var mu sync.Mutex
+
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/v4/channels/"+chID+"/posts" {
+			w.WriteHeader(http.StatusNotFound)
+
+			return
+		}
+
+		q := r.URL.Query()
+		page, _ := strconv.Atoi(q.Get("page"))
+		perPage, _ := strconv.Atoi(q.Get("per_page"))
+
+		mu.Lock()
+
+		perPages = append(perPages, q.Get("per_page"))
+		mu.Unlock()
+
+		start := page * perPage
+		end := min(start+perPage, totalPosts)
+
+		pl := &model.PostList{
+			Order: make([]string, 0, max(0, end-start)),
+			Posts: make(map[string]*model.Post, max(0, end-start)),
+		}
+
+		for i := start; i < end; i++ {
+			id := fmt.Sprintf("p-%03d", i)
+			pl.Order = append(pl.Order, id)
+			pl.Posts[id] = &model.Post{
+				Id:        id,
+				ChannelId: chID,
+				CreateAt:  int64(10000 - i),
+				Message:   "msg " + id,
+			}
+		}
+
+		w.Header().Set("Content-Type", "application/json")
+
+		err := json.NewEncoder(w).Encode(pl)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+		}
+	})
+
+	m, _ := newConnectedMattermost(t, handler)
+	pl := m.mc.GetPosts(t.Context(), chID, totalPosts)
+
+	if pl == nil {
+		t.Fatal("expected non-nil PostList")
+	}
+
+	assert.Len(t, pl.Order, totalPosts)
+	assert.Len(t, pl.Posts, totalPosts)
+
+	mu.Lock()
+	assert.Equal(t, []string{"200", "200"}, perPages)
+	mu.Unlock()
+
+	// Concurrent GetUsers and UpdateUser must remain race-free and copy-on-write.
+	initial := &model.User{Id: testAliceID, Username: "alice", Nickname: "old"}
+	m.mc.UpdateUser(initial)
+	snapBefore := m.mc.GetUsers()[testAliceID]
+
+	var wg sync.WaitGroup
+
+	wg.Go(func() {
+		for i := range 100 {
+			m.mc.UpdateUser(&model.User{
+				Id:       testAliceID,
+				Username: "alice",
+				Nickname: fmt.Sprintf("nick-%d", i),
+			})
+		}
+	})
+
+	wg.Go(func() {
+		for range 100 {
+			users := m.mc.GetUsers()
+			if u := users[testAliceID]; u != nil {
+				_ = u.Nickname
+			}
+		}
+	})
+
+	wg.Wait()
+
+	// Original snapshot pointer must not have been mutated in place.
+	assert.Equal(t, "old", snapBefore.Nickname)
 }

@@ -225,8 +225,13 @@ func (c *Client) Login(ctx context.Context) error {
 
 	c.CacheUser(me)
 
+	c.sessionExpired.Store(false)
+	c.wg.Add(1)
+
 	statusChan, err := sm.StartReceiveLoops(loginCtx)
 	if err != nil {
+		c.wg.Done()
+
 		c.Lock()
 		c.Ctx = nil
 		c.loginCancel = nil
@@ -246,12 +251,13 @@ func (c *Client) Login(ctx context.Context) error {
 		return fmt.Errorf("signalclient: start receive loops: %w", err)
 	}
 
-	c.sessionExpired.Store(false)
-	c.connected.Store(true)
-
-	c.wg.Add(1)
-
 	go c.watchConnectionStatus(loginCtx, statusChan)
+
+	if c.sessionExpired.Load() || loginCtx.Err() != nil {
+		return ErrAuthExpired
+	}
+
+	c.connected.Store(true)
 
 	// Hydrate contacts and groups from local store + storage service.
 	c.SyncContacts(loginCtx)
@@ -311,15 +317,16 @@ func (c *Client) Ping(_ context.Context) error {
 	return nil
 }
 
-func (c *Client) openStore(ctx context.Context, statePath string) (*sql.DB, *store.Container, error) {
-	err := restrictStateFilePerms(statePath)
-	if err != nil {
-		return nil, nil, err
+func sqliteDSN(statePath string) string {
+	absPath, err := filepath.Abs(statePath)
+	if err == nil {
+		statePath = absPath
 	}
 
-	dsn := (&url.URL{
-		Scheme: "file",
-		Path:   filepath.ToSlash(statePath),
+	return (&url.URL{
+		Scheme:   "file",
+		OmitHost: true,
+		Path:     filepath.ToSlash(statePath),
 		RawQuery: url.Values{
 			"_foreign_keys": {"on"},
 			"_busy_timeout": {"5000"},
@@ -327,6 +334,15 @@ func (c *Client) openStore(ctx context.Context, statePath string) (*sql.DB, *sto
 			"_txlock":       {"immediate"},
 		}.Encode(),
 	}).String()
+}
+
+func (c *Client) openStore(ctx context.Context, statePath string) (*sql.DB, *store.Container, error) {
+	err := restrictStateFilePerms(statePath)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	dsn := sqliteDSN(statePath)
 
 	rawDB, err := sql.Open("sqlite3", dsn)
 	if err != nil {
@@ -461,15 +477,18 @@ func (c *Client) watchConnectionStatus(ctx context.Context, statusChan chan sign
 				return
 			}
 
-			c.handleConnectionStatus(status)
+			c.handleConnectionStatus(ctx, status)
 		}
 	}
 }
 
-func (c *Client) handleConnectionStatus(status signalmeow.SignalConnectionStatus) {
+func (c *Client) handleConnectionStatus(ctx context.Context, status signalmeow.SignalConnectionStatus) {
 	switch status.Event {
 	case signalmeow.SignalConnectionEventConnected:
-		c.sessionExpired.Store(false)
+		if ctx.Err() != nil || c.sessionExpired.Load() {
+			return
+		}
+
 		c.connected.Store(true)
 		c.emit(&Message{Type: EventConnected})
 
@@ -486,6 +505,7 @@ func (c *Client) handleConnectionStatus(status signalmeow.SignalConnectionStatus
 			go cb(status.Err)
 		}
 	case signalmeow.SignalConnectionEventLoggedOut:
+		//nolint:contextcheck // LoggedOut teardown runs asynchronously outside the canceled session context.
 		c.handleSessionLoggedOut(status.Err)
 	}
 }
