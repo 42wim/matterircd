@@ -119,7 +119,15 @@ func (u *User) syncInitialSelfStatus(br bridge.Bridger) {
 		return
 	}
 
-	status, _ := br.StatusUser(u.ctx, br.GetMe().User)
+	me := br.GetMe()
+	if me == nil || me.User == "" {
+		return
+	}
+
+	callCtx, cancel := context.WithTimeout(u.ctx, antiIdleCallTimeout)
+	defer cancel()
+
+	status, _ := br.StatusUser(callCtx, me.User)
 	base := baseStatus(status)
 
 	// Do not lock out anti-idle on initial "offline" at login time (presence may
@@ -133,7 +141,7 @@ func (u *User) syncInitialSelfStatus(br bridge.Bridger) {
 	if syncAway && base == statusAway {
 		u.away.Store(true)
 
-		_ = u.Srv.EncodeMessage(u, irc.RPL_NOWAWAY, []string{u.Nick}, "You have been marked as being away")
+		_ = u.Srv.EncodeMessage(u, irc.RPL_NOWAWAY, []string{u.getNick()}, "You have been marked as being away")
 	}
 }
 

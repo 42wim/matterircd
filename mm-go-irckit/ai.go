@@ -527,22 +527,24 @@ func summarize(u *User, toUser *User, args []string, service string) {
 		thinking = "none"
 	}
 
+	nick := u.getNick()
+
 	switch strings.ToLower(provider) {
 	case ai.AIClaudeProvider, ai.AIAnthropicProvider:
 		baseURL := cfg.GetBaseURL(provider)
 
-		logger.Infof("AI summarization for %s requested by %s (provider: %s, model: %s, thinking: %s, url: %s)", contextLabel, u.Nick, provider, model, thinking, baseURL)
+		logger.Infof("AI summarization for %s requested by %s (provider: %s, model: %s, thinking: %s, url: %s)", contextLabel, nick, provider, model, thinking, baseURL)
 	case ai.AICopilotProvider, ai.AIGitHubProvider:
-		logger.Infof("AI summarization for %s requested by %s (provider: %s, model: %s, thinking: %s)", contextLabel, u.Nick, provider, model, thinking)
+		logger.Infof("AI summarization for %s requested by %s (provider: %s, model: %s, thinking: %s)", contextLabel, nick, provider, model, thinking)
 	case ai.AIOpenAIProvider, ai.AIOpenRouterProvider, ai.AIDeepSeekProvider, ai.AIXAIProvider, ai.AIGrokProvider, ai.AIMuseProvider, ai.AIMetaProvider, ai.AIHetznerProvider, ai.AIOllamaProvider, ai.AILocalProvider, ai.AIvLLMProvider:
 		baseURL := cfg.GetBaseURL(provider)
 
-		logger.Infof("AI summarization for %s requested by %s (provider: %s, model: %s, thinking: %s, url: %s)", contextLabel, u.Nick, provider, model, thinking, baseURL)
+		logger.Infof("AI summarization for %s requested by %s (provider: %s, model: %s, thinking: %s, url: %s)", contextLabel, nick, provider, model, thinking, baseURL)
 	default:
 		if cfg.ServiceAccountFile == "" {
 			baseURL := cfg.GetBaseURL(provider)
 
-			logger.Infof("AI summarization for %s requested by %s (provider: %s, model: %s, thinking: %s, url: %s)", contextLabel, u.Nick, provider, model, thinking, baseURL)
+			logger.Infof("AI summarization for %s requested by %s (provider: %s, model: %s, thinking: %s, url: %s)", contextLabel, nick, provider, model, thinking, baseURL)
 
 			break
 		}
@@ -554,7 +556,7 @@ func summarize(u *User, toUser *User, args []string, service string) {
 
 		logger.Infof(
 			"AI summarization for %s requested by %s (provider: %s, model: %s, thinking: %s, project: %s, region: %s)",
-			contextLabel, u.Nick, provider, model, thinking, project, region,
+			contextLabel, nick, provider, model, thinking, project, region,
 		)
 	}
 
@@ -562,7 +564,7 @@ func summarize(u *User, toUser *User, args []string, service string) {
 
 	summaryResult, err := aiClient.Summarize(sessionCtx, prompt, query.Thinking)
 	if err != nil {
-		logger.Warnf("AI summarization failed for %s requested by %s: %v", contextLabel, u.Nick, err)
+		logger.Warnf("AI summarization failed for %s requested by %s: %v", contextLabel, nick, err)
 		u.MsgUser(toUser, fmt.Sprintf("Summarization failed: %v", err))
 
 		return
@@ -604,7 +606,7 @@ func summarize(u *User, toUser *User, args []string, service string) {
 
 	stats := formatSummarizeStats(len(events), transcript.Len(), model, summaryResult, duration)
 	u.MsgUser(toUser, stats)
-	logger.Infof("AI summarization completed for %s requested by %s %s", contextLabel, u.Nick, stats)
+	logger.Infof("AI summarization completed for %s requested by %s %s", contextLabel, nick, stats)
 }
 
 func formatSummarizeStats(postCount, contentBytes int, requestedModel string, result *ai.SummaryResult, duration time.Duration) string {

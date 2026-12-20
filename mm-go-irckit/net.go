@@ -100,7 +100,11 @@ func (w *ircLineWriter) writeByte(b byte) {
 	w.rem--
 }
 
-func (w *ircLineWriter) writeString(s string) {
+func isDisallowedIRCByte(b byte, disallowSpace bool) bool {
+	return b == '\r' || b == '\n' || b == 0 || (disallowSpace && b == ' ')
+}
+
+func (w *ircLineWriter) writeString(s string, disallowSpace bool) {
 	if w.err != nil || w.rem <= 0 || len(s) == 0 {
 		return
 	}
@@ -109,8 +113,40 @@ func (w *ircLineWriter) writeString(s string) {
 		s = s[:w.rem]
 	}
 
-	_, w.err = w.bw.WriteString(s)
-	w.rem -= len(s)
+	repl := byte(' ')
+	if disallowSpace {
+		repl = '_'
+	}
+
+	start := 0
+
+	for i := range len(s) {
+		if !isDisallowedIRCByte(s[i], disallowSpace) {
+			continue
+		}
+
+		if i > start {
+			_, w.err = w.bw.WriteString(s[start:i])
+			w.rem -= i - start
+
+			if w.err != nil || w.rem <= 0 {
+				return
+			}
+		}
+
+		w.writeByte(repl)
+
+		if w.err != nil || w.rem <= 0 {
+			return
+		}
+
+		start = i + 1
+	}
+
+	if start < len(s) {
+		_, w.err = w.bw.WriteString(s[start:])
+		w.rem -= len(s) - start
+	}
 }
 
 // writeIRCMessage writes m in exact sorcix/irc wire format (truncated at
@@ -120,32 +156,32 @@ func writeIRCMessage(bw *bufio.Writer, m *irc.Message) error {
 
 	if p := m.Prefix; p != nil {
 		w.writeByte(':')
-		w.writeString(p.Name)
+		w.writeString(p.Name, true)
 
 		if len(p.User) > 0 {
 			w.writeByte('!')
-			w.writeString(p.User)
+			w.writeString(p.User, true)
 		}
 
 		if len(p.Host) > 0 {
 			w.writeByte('@')
-			w.writeString(p.Host)
+			w.writeString(p.Host, true)
 		}
 
 		w.writeByte(' ')
 	}
 
-	w.writeString(m.Command)
+	w.writeString(m.Command, false)
 
 	for _, param := range m.Params {
 		w.writeByte(' ')
-		w.writeString(param)
+		w.writeString(param, false)
 	}
 
 	if len(m.Trailing) > 0 || m.EmptyTrailing {
 		w.writeByte(' ')
 		w.writeByte(':')
-		w.writeString(m.Trailing)
+		w.writeString(m.Trailing, false)
 	}
 
 	if w.err != nil {

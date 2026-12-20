@@ -246,7 +246,7 @@ func (s *server) HasUser(nick string) (*User, bool) {
 
 	// Service bots are keyed by their nick. Check that first as the index below may
 	// also contain a remote user with the same nick.
-	if u, ok := s.users[strings.ToLower(nick)]; ok && u.Nick == nick {
+	if u, ok := s.users[strings.ToLower(nick)]; ok && u.getNick() == nick {
 		return u, true
 	}
 
@@ -256,11 +256,12 @@ func (s *server) HasUser(nick string) (*User, bool) {
 	)
 
 	for _, u := range s.usersByNick[canonicalFoldKey(nick)] {
-		if u.Nick == nick {
+		uNick := u.getNick()
+		if uNick == nick {
 			return u, true
 		}
 
-		if strings.EqualFold(u.Nick, nick) {
+		if strings.EqualFold(uNick, nick) {
 			if foldMatch != nil && foldMatch != u {
 				foldAmbiguous = true
 			} else {
@@ -329,7 +330,12 @@ func canonicalSimpleFoldRune(r rune) rune {
 }
 
 func (s *server) indexUserNickLocked(u *User) {
-	if u == nil || u.Nick == "" {
+	if u == nil {
+		return
+	}
+
+	nick := u.getNick()
+	if nick == "" {
 		return
 	}
 
@@ -337,7 +343,7 @@ func (s *server) indexUserNickLocked(u *User) {
 		s.usersByNick = make(map[string][]*User)
 	}
 
-	key := canonicalFoldKey(u.Nick)
+	key := canonicalFoldKey(nick)
 	s.usersByNick[key] = append(s.usersByNick[key], u)
 }
 
@@ -371,8 +377,8 @@ func (s *server) unindexUserNickLocked(u *User, nick string) {
 
 func (s *server) updateGhostNick(u *User, newNick string) {
 	s.Lock()
-	s.unindexUserNickLocked(u, u.Nick)
-	u.Nick = newNick
+	s.unindexUserNickLocked(u, u.getNick())
+	u.setNick(newNick)
 
 	if s.users[u.ID()] == u {
 		s.indexUserNickLocked(u)
@@ -388,7 +394,62 @@ func setGhostNick(srv Server, ghost *User, newNick string) {
 		return
 	}
 
-	ghost.Nick = newNick
+	ghost.setNick(newNick)
+}
+
+func (s *server) removeUserKeyLocked(u *User, oldID string) bool {
+	if oldID != "" && s.users[oldID] == u {
+		delete(s.users, oldID)
+
+		return true
+	}
+
+	found := false
+
+	for id, existing := range s.users {
+		if existing == u {
+			delete(s.users, id)
+
+			found = true
+		}
+	}
+
+	return found
+}
+
+func (s *server) rekeyUser(u *User, oldID string) {
+	if u == nil {
+		return
+	}
+
+	newID := u.ID()
+	if oldID == newID || newID == "" {
+		return
+	}
+
+	s.Lock()
+	defer s.Unlock()
+
+	if !s.removeUserKeyLocked(u, oldID) {
+		return
+	}
+
+	existing, exists := s.users[newID]
+	canReplace := !exists || existing == u || (existing.Conn == nil && existing.getHost() != serviceName)
+
+	if canReplace {
+		if exists && existing != u {
+			s.unindexUserNickLocked(existing, existing.getNick())
+		}
+
+		s.users[newID] = u
+
+		return
+	}
+
+	if oldID != "" {
+		s.users[oldID] = u
+	}
 }
 
 func (s *server) HasUserID(userID string) (*User, bool) {
@@ -399,25 +460,54 @@ func (s *server) HasUserID(userID string) (*User, bool) {
 	return u, exists
 }
 
-// Rename will attempt to rename the given user's Nick if it's available.
-func (s *server) RenameUser(u *User, newNick string) bool {
-	if len(newNick) > s.config.MaxNickLen {
-		newNick = newNick[:s.config.MaxNickLen]
+func truncateNick(nick string, maxBytes int) string {
+	if maxBytes <= 0 || len(nick) <= maxBytes {
+		return nick
 	}
 
+	n := 0
+
+	for i := range nick {
+		if i > maxBytes {
+			break
+		}
+
+		n = i
+	}
+
+	return nick[:n]
+}
+
+func isValidClientNick(nick string) bool {
+	return nick != "" && !strings.ContainsAny(nick, " \t\r\n\x00")
+}
+
+// Rename will attempt to rename the given user's Nick if it's available.
+func (s *server) RenameUser(u *User, newNick string) bool {
+	if !isValidClientNick(newNick) {
+		_ = s.EncodeMessage(u, irc.ERR_ERRONEUSNICKNAME, []string{nickOrStar(u), newNick}, "Erroneous nickname")
+
+		return false
+	}
+
+	rawNick := newNick
+	newNick = truncateNick(newNick, s.config.MaxNickLen)
+
 	s.Lock()
-	if _, exists := s.users[ID(newNick)]; exists {
+	if isReservedServiceNick(rawNick) || isReservedServiceNick(newNick) || s.isNickTakenLocked(u, newNick) {
 		s.Unlock()
 		_ = s.EncodeMessage(u, irc.ERR_NICKNAMEINUSE, []string{nickOrStar(u), newNick}, "Nickname is already in use")
 
 		return false
 	}
 
-	delete(s.users, u.ID())
+	id := u.ID()
 	oldPrefix := u.Prefix()
-	s.unindexUserNickLocked(u, u.Nick)
-	u.Nick = newNick
-	s.users[u.ID()] = u
+
+	delete(s.users, id)
+	s.unindexUserNickLocked(u, oldPrefix.Name)
+	u.setNick(newNick)
+	s.users[id] = u
 	s.indexUserNickLocked(u)
 	s.Unlock()
 
@@ -513,7 +603,7 @@ func (s *server) ChannelWithName(channelID, nameOverride string) Channel {
 
 	if err != nil {
 		// don't error on our special channels
-		if channelID != "" && !strings.HasPrefix(channelID, "&") && u != nil && channelID != u.Nick && channelID != u.Username {
+		if channelID != "" && !strings.HasPrefix(channelID, "&") && u != nil && channelID != u.getNick() && channelID != u.getUsername() {
 			logger.Errorf("didn't find channel %s (%s): %s", channelID, name, err)
 		}
 
@@ -653,34 +743,36 @@ func (s *server) Len() int {
 }
 
 func (s *server) welcome(u *User) error {
+	nick := u.getNick()
+
 	err := u.Encode(
 		&irc.Message{
 			Prefix:   s.Prefix(),
 			Command:  irc.RPL_WELCOME,
-			Params:   []string{u.Nick},
+			Params:   []string{nick},
 			Trailing: fmt.Sprintf("Welcome! %s", u.Prefix()),
 		},
 		&irc.Message{
 			Prefix:   s.Prefix(),
 			Command:  irc.RPL_YOURHOST,
-			Params:   []string{u.Nick},
+			Params:   []string{nick},
 			Trailing: fmt.Sprintf("Your host is %s, running version %s", s.config.Name, s.config.Version),
 		},
 		&irc.Message{
 			Prefix:   s.Prefix(),
 			Command:  irc.RPL_CREATED,
-			Params:   []string{u.Nick},
+			Params:   []string{nick},
 			Trailing: fmt.Sprintf("This server was created %s", s.created.Format(time.UnixDate)),
 		},
 		&irc.Message{
 			Prefix:  s.Prefix(),
 			Command: irc.RPL_MYINFO,
-			Params:  []string{u.Nick, s.config.Name, s.config.Version, "o", "o"},
+			Params:  []string{nick, s.config.Name, s.config.Version, "o", "o"},
 		},
 		&irc.Message{
 			Prefix:   s.Prefix(),
 			Command:  irc.RPL_ISUPPORT,
-			Params:   []string{u.Nick, "CHANMODES=b,k,l,ips", "PREFIX=(ov)@+", "NETWORK=matterircd"},
+			Params:   []string{nick, "CHANMODES=b,k,l,ips", "PREFIX=(ov)@+", "NETWORK=matterircd"},
 			Trailing: "are supported by this server",
 		},
 	)
@@ -726,6 +818,22 @@ func parseThreadTag(tagStr string) string {
 	return ""
 }
 
+func isActiveTypingTag(tagStr string) bool {
+	tagStr = strings.TrimPrefix(tagStr, "@")
+
+	for len(tagStr) > 0 {
+		tag, rest, _ := strings.Cut(tagStr, ";")
+		tagStr = rest
+
+		key, val, found := strings.Cut(tag, "=")
+		if found && (strings.EqualFold(key, "+typing") || strings.EqualFold(key, "+draft/typing")) {
+			return strings.EqualFold(val, "active")
+		}
+	}
+
+	return false
+}
+
 const minSlackTokenLen = 20
 
 func isSlackToken(pass string) bool {
@@ -749,7 +857,12 @@ func isSlackToken(pass string) bool {
 
 //nolint:funlen,gocognit,gocyclo
 func (s *server) handle(u *User) {
-	var partMsg string
+	var (
+		partMsg string
+		cmdWg   sync.WaitGroup
+	)
+
+	defer cmdWg.Wait()
 	defer s.Quit(u, partMsg)
 
 	for msg := range u.DecodeCh {
@@ -758,8 +871,11 @@ func (s *server) handle(u *User) {
 			continue
 		}
 
+		var rawTags string
+
 		if strings.HasPrefix(msg.Command, "@") && len(msg.Params) > 0 {
-			threadID := parseThreadTag(msg.Command)
+			rawTags = msg.Command
+			threadID := parseThreadTag(rawTags)
 
 			msg.Command = strings.ToUpper(msg.Params[0])
 			msg.Params = msg.Params[1:]
@@ -767,6 +883,10 @@ func (s *server) handle(u *User) {
 			if threadID != "" && msg.Command == "TAGMSG" && len(msg.Params) == 1 { //nolint:goconst
 				msg.Params = append(msg.Params, threadID)
 			}
+		}
+
+		if msg.Command == "TAGMSG" && !isActiveTypingTag(rawTags) {
+			continue
 		}
 
 		var (
@@ -783,7 +903,7 @@ func (s *server) handle(u *User) {
 				if ch, ok := s.HasChannel(msg.Params[0]); ok {
 					target = ch.ID()
 				} else if toUser, ok := s.HasUser(msg.Params[0]); ok {
-					target = toUser.User
+					target = toUser.getUser()
 				}
 
 				if target != "" {
@@ -809,7 +929,11 @@ func (s *server) handle(u *User) {
 			}
 		}
 
+		cmdWg.Add(1)
+
 		go func(msg *irc.Message, prevs []<-chan struct{}, next chan struct{}, lockTargets []string) {
+			defer cmdWg.Done()
+
 			if next != nil {
 				defer func() {
 					close(next)
@@ -822,21 +946,23 @@ func (s *server) handle(u *User) {
 			}
 
 			err := s.commands.Run(s, u, msg)
+			logMsg := redactIncomingMsg(msg)
+
 			switch msg.Command {
 			case irc.PING, irc.MODE, "TAGMSG":
-				logger.Tracef("Executed %#v %#v", msg, err)
+				logger.Tracef("Executed %#v %#v", logMsg, err)
 			case irc.WHO, irc.WHOIS:
-				logger.Tracef("Executed %#v %#v", msg, err)
+				logger.Tracef("Executed %#v %#v", logMsg, err)
 			default:
-				logger.Debugf("Executed %#v %#v", msg, err)
+				logger.Debugf("Executed %#v %#v", logMsg, err)
 			}
 
 			if err == ErrUnknownCommand {
 				// TODO: Emit event?
 			} else if err != nil {
-				errMsg := fmt.Sprintf("%s: %#v", err.Error(), msg)
+				errMsg := fmt.Sprintf("%s: %#v", err.Error(), logMsg)
 				logger.Errorf("handler error for %s: %s", u.ID(), errMsg)
-				s.EncodeMessage(u, irc.PRIVMSG, []string{u.Nick}, errMsg) //nolint:errcheck
+				s.EncodeMessage(u, irc.PRIVMSG, []string{u.getNick()}, errMsg) //nolint:errcheck
 			}
 		}(msg, prevs, next, lockTargets)
 	}
@@ -867,13 +993,64 @@ func (s *server) Add(u *User) bool {
 	return s.add(u)
 }
 
+func (s *server) isNickTakenLocked(self *User, nick string) bool {
+	if existing, exists := s.users[ID(nick)]; exists && existing != self {
+		return true
+	}
+
+	for _, existing := range s.usersByNick[canonicalFoldKey(nick)] {
+		if existing != self && strings.EqualFold(existing.getNick(), nick) {
+			return true
+		}
+	}
+
+	return false
+}
+
+func (s *server) canRenameUser(u *User, newNick string) (bool, string) {
+	if !isValidClientNick(newNick) {
+		return false, irc.ERR_ERRONEUSNICKNAME
+	}
+
+	rawNick := newNick
+	newNick = truncateNick(newNick, s.config.MaxNickLen)
+
+	s.RLock()
+	taken := isReservedServiceNick(rawNick) || isReservedServiceNick(newNick) || s.isNickTakenLocked(u, newNick)
+	s.RUnlock()
+
+	if taken {
+		return false, irc.ERR_NICKNAMEINUSE
+	}
+
+	return true, ""
+}
+
 func (s *server) add(u *User) bool {
 	s.Lock()
 	defer s.Unlock()
 
-	id := u.ID()
-	if _, exists := s.users[id]; exists {
+	nick := u.getNick()
+	if u.Conn != nil && (isReservedServiceNick(nick) || s.isNickTakenLocked(u, nick)) {
 		return false
+	}
+
+	id := u.ID()
+	if existing, exists := s.users[id]; exists {
+		if u.Conn == nil || existing.Conn != nil || existing.getHost() != serviceName {
+			return false
+		}
+
+		// Disambiguate client handshake USER that matches a local service bot
+		// (e.g. USER slack) instead of colliding with the service bot key.
+		u.infoMu.Lock()
+		u.User = "~" + u.User
+		u.infoMu.Unlock()
+
+		id = u.ID()
+		if _, exists2 := s.users[id]; exists2 {
+			return false
+		}
 	}
 
 	s.users[id] = u
@@ -887,8 +1064,8 @@ func (s *server) removeService(nick string) {
 	defer s.Unlock()
 
 	id := strings.ToLower(nick)
-	if usr, ok := s.users[id]; ok && usr.Conn == nil && usr.Host == serviceName {
-		s.unindexUserNickLocked(usr, usr.Nick)
+	if usr, ok := s.users[id]; ok && usr.Conn == nil && usr.getHost() == serviceName {
+		s.unindexUserNickLocked(usr, usr.getNick())
 		delete(s.users, id)
 	}
 }
@@ -941,10 +1118,25 @@ outerloop:
 
 			switch msg.Command {
 			case irc.NICK:
-				u.Nick = msg.Params[0]
+				if !isValidClientNick(msg.Params[0]) {
+					_ = s.EncodeMessage(u, irc.ERR_ERRONEUSNICKNAME, []string{nickOrStar(u), msg.Params[0]}, "Erroneous nickname")
+					continue
+				}
+
+				u.setNick(msg.Params[0])
 			case irc.USER:
-				u.User = msg.Params[0]
+				cleanUser := strings.Map(func(r rune) rune {
+					if r == '\r' || r == '\n' || r == 0 || r == ' ' || r == '\t' {
+						return -1
+					}
+
+					return r
+				}, msg.Params[0])
+
+				u.infoMu.Lock()
+				u.User = cleanUser
 				u.Real = msg.Trailing
+				u.infoMu.Unlock()
 			case irc.PASS:
 				u.Pass = msg.Params
 				// A sole trailing PASS (":a b c") arrives as one param, split it like LOGIN args.
@@ -971,18 +1163,16 @@ outerloop:
 				continue
 			}
 
-			if u.Nick == "" || u.User == "" {
+			if u.getNick() == "" || u.getUser() == "" {
 				// Wait for both to be set before proceeding
 				continue
 			}
 
-			if len(u.Nick) > s.config.MaxNickLen {
-				u.Nick = u.Nick[:s.config.MaxNickLen]
-			}
+			u.setNick(truncateNick(u.getNick(), s.config.MaxNickLen))
 
 			ok = s.add(u)
 			if !ok {
-				_ = s.EncodeMessage(u, irc.ERR_NICKNAMEINUSE, []string{nickOrStar(u), u.Nick}, "Nickname is already in use")
+				_ = s.EncodeMessage(u, irc.ERR_NICKNAMEINUSE, []string{nickOrStar(u), u.getNick()}, "Nickname is already in use")
 				continue
 			}
 
@@ -1008,7 +1198,7 @@ outerloop:
 					}
 
 					if postMsg == nil {
-						break postWelcomeLoop
+						return ErrHandshakeFailed
 					}
 
 					if postMsg.Command == irc.JOIN && len(postMsg.Params) > 0 {
@@ -1032,11 +1222,19 @@ outerloop:
 					// Route any non-JOIN message received during the wait window
 					_ = s.commands.Run(s, u, postMsg)
 
+					if u.quitting.Load() || (u.ctx != nil && u.ctx.Err() != nil) {
+						return ErrHandshakeFailed
+					}
+
 				case <-drainTimer.C:
 					break postWelcomeLoop
 				case <-handshakeTimer.C:
 					return ErrHandshakeFailed
 				}
+			}
+
+			if u.quitting.Load() || (u.ctx != nil && u.ctx.Err() != nil) {
+				return ErrHandshakeFailed
 			}
 
 			if u.Pass != nil {
@@ -1116,7 +1314,7 @@ func (s *server) sweep(u *User) {
 		s.Lock()
 		for id, userPtr := range s.users {
 			if userPtr == u {
-				s.unindexUserNickLocked(userPtr, userPtr.Nick)
+				s.unindexUserNickLocked(userPtr, userPtr.getNick())
 				delete(s.users, id)
 			}
 		}
@@ -1140,7 +1338,7 @@ func (s *server) sweep(u *User) {
 	seen := make(map[Channel]struct{}, len(s.channels)/2+1)
 	markActive := func(usr *User) {
 		// Deterministic check: No TCP connection + not the service bot = Ghost
-		if usr.Conn == nil && usr.Host != serviceName {
+		if usr.Conn == nil && usr.getHost() != serviceName {
 			activeGhosts[usr] = struct{}{}
 		}
 	}
@@ -1166,7 +1364,7 @@ func (s *server) sweep(u *User) {
 	var orphaned []string
 
 	for id, ghost := range s.users {
-		if ghost.Conn == nil && ghost.Host != serviceName {
+		if ghost.Conn == nil && ghost.getHost() != serviceName {
 			if _, isActive := activeGhosts[ghost]; !isActive {
 				orphaned = append(orphaned, id)
 			}
@@ -1179,7 +1377,7 @@ func (s *server) sweep(u *User) {
 		s.Lock()
 		for _, id := range orphaned {
 			if ghost, ok := s.users[id]; ok {
-				s.unindexUserNickLocked(ghost, ghost.Nick)
+				s.unindexUserNickLocked(ghost, ghost.getNick())
 
 				// EXPLICITLY release the context to prevent the Go runtime
 				// from leaking the struct in the heap!
