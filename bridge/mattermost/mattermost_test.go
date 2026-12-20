@@ -1068,6 +1068,106 @@ func TestFormatMessagePlainAndEdited(t *testing.T) {
 	assert.Equal(t, "\x01ACTION waves\x01", m.formatMessage(context.Background(), action, string(model.WebsocketEventPosted), logger))
 }
 
+func TestHandleWsActionChannelUpdatedPreservesTeamPrefix(t *testing.T) {
+	newClientWithTeams := func() *matterclient.Client {
+		mc := matterclient.New("", "", "", "", "")
+		mc.Team = &matterclient.Team{
+			ID:   "team-main",
+			Team: &model.Team{Id: "team-main", Name: "core"},
+		}
+		mc.OtherTeams = map[string]*matterclient.Team{
+			"team-main": mc.Team,
+			"team-sec": {
+				ID:   "team-sec",
+				Team: &model.Team{Id: "team-sec", Name: "ops"},
+			},
+		}
+
+		return mc
+	}
+
+	makeUpdatedEvent := func(ch *model.Channel) *model.WebSocketEvent {
+		raw, err := json.Marshal(ch)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		ev := model.NewWebSocketEvent(model.WebsocketEventChannelUpdated, ch.TeamId, ch.Id, "", nil, "")
+		ev.Add("channel", string(raw))
+
+		return ev
+	}
+
+	t.Run("secondary team keeps team prefix and main team stays unprefixed by default", func(t *testing.T) {
+		m := newTestMattermost(t)
+		m.mc = newClientWithTeams()
+		m.eventChan = make(chan *bridge.Event, 4)
+
+		m.handleWsActionChannelUpdated(context.Background(), makeUpdatedEvent(&model.Channel{
+			Id:          "ch-sec",
+			TeamId:      "team-sec",
+			Type:        model.ChannelTypeOpen,
+			Name:        "alerts",
+			DisplayName: "Alerts",
+			Header:      "Updated topic",
+		}), logger)
+
+		m.handleWsActionChannelUpdated(context.Background(), makeUpdatedEvent(&model.Channel{
+			Id:          "ch-main",
+			TeamId:      "team-main",
+			Type:        model.ChannelTypeOpen,
+			Name:        "general",
+			DisplayName: "General",
+		}), logger)
+
+		assert.Len(t, m.eventChan, 2)
+
+		evSec := <-m.eventChan
+		updSec, ok := evSec.Data.(*bridge.ChannelUpdateEvent)
+		assert.True(t, ok)
+		assert.Equal(t, "ops/alerts", updSec.Name)
+
+		evMain := <-m.eventChan
+		updMain, ok := evMain.Data.(*bridge.ChannelUpdateEvent)
+		assert.True(t, ok)
+		assert.Equal(t, "general", updMain.Name)
+	})
+
+	t.Run("PrefixMainTeam prefixes main team channel updates", func(t *testing.T) {
+		cfgPath := filepath.Join(t.TempDir(), "matterircd.toml")
+
+		err := os.WriteFile(cfgPath, []byte("[mattermost]\nPrefixMainTeam = true\n"), 0o600)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		cfg, err := config.Load(cfgPath, pflag.NewFlagSet("test", pflag.ContinueOnError))
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		m := newTestMattermost(t)
+		m.cfg = cfg
+		m.mc = newClientWithTeams()
+		m.eventChan = make(chan *bridge.Event, 2)
+
+		m.handleWsActionChannelUpdated(context.Background(), makeUpdatedEvent(&model.Channel{
+			Id:          "ch-main",
+			TeamId:      "team-main",
+			Type:        model.ChannelTypeOpen,
+			Name:        "general",
+			DisplayName: "General",
+		}), logger)
+
+		assert.Len(t, m.eventChan, 1)
+
+		ev := <-m.eventChan
+		upd, ok := ev.Data.(*bridge.ChannelUpdateEvent)
+		assert.True(t, ok)
+		assert.Equal(t, "core/general", upd.Name)
+	})
+}
+
 func BenchmarkCreateUserWithDirectoryURL(b *testing.B) {
 	cfgPath := filepath.Join(b.TempDir(), "matterircd.toml")
 

@@ -523,17 +523,17 @@ type queuedEvent struct {
 func (m *Matrix) handleEvent(q *queuedEvent) {
 	switch e := q.ev.(type) {
 	case *matrixclient.Message:
-		m.handleMessage(e, q.echo, q.peer)
+		m.handleMessage(e, q.echo, q.direct, q.peer)
 	case *matrixclient.Edit:
-		m.handleEdit(e, q.peer)
+		m.handleEdit(e, q.direct, q.peer)
 	case *matrixclient.Reaction:
-		m.handleReaction(e, q.peer)
+		m.handleReaction(e, q.direct, q.peer)
 	case *matrixclient.Redaction:
-		m.handleRedaction(e, q.peer)
+		m.handleRedaction(e, q.direct, q.peer)
 	case *matrixclient.PinChange:
 		m.handlePin(e, q.direct, q.peer)
 	case *matrixclient.Typing:
-		m.handleTyping(e)
+		m.handleTyping(e, q.direct)
 	case *matrixclient.PresenceChange:
 		m.handlePresenceChange(e)
 	case *matrixclient.TopicChange:
@@ -545,6 +545,12 @@ func (m *Matrix) handleEvent(q *queuedEvent) {
 	case *roomUpdate:
 		m.sendRoomUpdate(m.ctx, e)
 	}
+}
+
+// isOneToOneDM reports whether roomID is a 1:1 direct room (exactly one other peer).
+// Multi-user rooms marked in m.direct (Group DMs) route as IRC channels.
+func (m *Matrix) isOneToOneDM(roomID id.RoomID) bool {
+	return m.mc.IsDirect(roomID) && len(m.mc.DirectUsers(roomID)) == 1
 }
 
 // snapshot captures the room state of ev at sync time.
@@ -567,6 +573,10 @@ func (m *Matrix) snapshot(ev any) *queuedEvent {
 		roomID, q.direct = e.RoomID, m.mc.IsDirect(e.RoomID)
 	case *matrixclient.TopicChange:
 		roomID, q.direct = e.RoomID, m.mc.IsDirect(e.RoomID)
+	case *matrixclient.Typing:
+		q.direct = e.Direct && m.isOneToOneDM(e.RoomID)
+
+		return q
 	default:
 		return q
 	}
@@ -576,6 +586,8 @@ func (m *Matrix) snapshot(ev any) *queuedEvent {
 	if q.direct {
 		if users := m.mc.DirectUsers(roomID); len(users) == 1 {
 			q.peer = users[0]
+		} else {
+			q.direct = false
 		}
 	}
 
@@ -679,7 +691,7 @@ func (m *Matrix) OnMessage(msg *matrixclient.Message) {
 	m.enqueueEvent(msg)
 }
 
-func (m *Matrix) handleMessage(msg *matrixclient.Message, echo bool, peer id.UserID) {
+func (m *Matrix) handleMessage(msg *matrixclient.Message, echo, direct bool, peer id.UserID) {
 	ghost := m.createUser(msg.Sender)
 	if ghost == nil {
 		return
@@ -709,7 +721,7 @@ func (m *Matrix) handleMessage(msg *matrixclient.Message, echo bool, peer id.Use
 
 	file := m.fileFromMessage(msg)
 	if file != nil {
-		m.sendFile(ghost, msg, file, peer)
+		m.sendFile(ghost, msg, file, direct, peer)
 
 		if !hasCaption(msg) {
 			return
@@ -726,16 +738,16 @@ func (m *Matrix) handleMessage(msg *matrixclient.Message, echo bool, peer id.Use
 		text = message
 	}
 
-	m.sendText(ghost, msg.RoomID, msg.Direct, peer, msg.EventID, msg.ParentID, text, "", m.messageType(text), msg.Timestamp)
+	m.sendText(ghost, msg.RoomID, direct, peer, msg.EventID, msg.ParentID, text, "", m.messageType(text), msg.Timestamp)
 }
 
-func (m *Matrix) sendFile(ghost *bridge.UserInfo, msg *matrixclient.Message, file *bridge.File, peer id.UserID) {
+func (m *Matrix) sendFile(ghost *bridge.UserInfo, msg *matrixclient.Message, file *bridge.File, direct bool, peer id.UserID) {
 	channelType := ""
-	if msg.Direct {
+	if direct {
 		channelType = "D"
 	}
 
-	receiver := m.dmReceiver(ghost, msg.Direct, peer)
+	receiver := m.dmReceiver(ghost, direct, peer)
 	if receiver == nil {
 		return
 	}
@@ -760,7 +772,7 @@ func (m *Matrix) OnReaction(r *matrixclient.Reaction) {
 	m.enqueueEvent(r)
 }
 
-func (m *Matrix) handleReaction(r *matrixclient.Reaction, peer id.UserID) {
+func (m *Matrix) handleReaction(r *matrixclient.Reaction, direct bool, peer id.UserID) {
 	m.msgRoomCache.Add(r.ParentID, r.RoomID)
 
 	ghost := m.createUser(r.Sender)
@@ -785,11 +797,11 @@ func (m *Matrix) handleReaction(r *matrixclient.Reaction, peer id.UserID) {
 	}
 
 	channelType := ""
-	if r.Direct {
+	if direct {
 		channelType = "D"
 	}
 
-	receiver := m.dmReceiver(ghost, r.Direct, peer)
+	receiver := m.dmReceiver(ghost, direct, peer)
 	if receiver == nil {
 		return
 	}
@@ -837,7 +849,7 @@ func (m *Matrix) Join(ctx context.Context, channelName string) (string, string, 
 	// "space/room" joins a room of a space we know of.
 	if spaceName, name, ok := strings.Cut(channelName, "/"); ok && !strings.HasPrefix(channelName, "#") {
 		if spaceID := m.mc.TeamByName(spaceName); spaceID != "" {
-			channelID := m.GetChannelID(ctx, name, spaceID.String())
+			channelID := m.GetChannelID(ctx, "#"+name, spaceID.String())
 			if channelID == "" {
 				return "", "", errors.New("room " + name + " not found in " + spaceName)
 			}
@@ -850,7 +862,8 @@ func (m *Matrix) Join(ctx context.Context, channelName string) (string, string, 
 	target := channelName
 	if !strings.HasPrefix(target, "!") && !strings.HasPrefix(target, "#") { //nolint:nestif
 		// A listed name can contain a colon (a homeserver with a port), so known rooms come first.
-		if channelID := m.GetChannelID(ctx, target, ""); channelID != "" {
+		// Prefix with '#' so GetChannelID skips the 1:1 DM peer fallback.
+		if channelID := m.GetChannelID(ctx, "#"+target, ""); channelID != "" {
 			target = channelID
 		} else {
 			// Clients rejoin saved names that still carry the default provider. Keep it
@@ -880,7 +893,7 @@ func (m *Matrix) List(ctx context.Context) (map[string]string, error) {
 	teamNames := make(map[id.RoomID]string)
 
 	for _, room := range all {
-		if room.IsDirect {
+		if m.isOneToOneDM(room.ID) {
 			continue
 		}
 
@@ -1092,7 +1105,7 @@ func (m *Matrix) recordSentWithRoom(ctx context.Context, channelID string, roomI
 	}
 
 	if roomID == "" {
-		roomID, _ = m.roomOf(parentID)
+		roomID, _ = m.roomOf(ctx, parentID)
 	}
 
 	if !m.cfg.Matrix().HideReplies && roomID != "" {
@@ -1190,7 +1203,7 @@ func (m *Matrix) MsgChannelQuote(ctx context.Context, channelID, threadID, quote
 func (m *Matrix) ModifyPost(ctx context.Context, msgID, text string) error {
 	targetID := ensureEventID(msgID)
 
-	roomID, ok := m.roomOf(targetID.String())
+	roomID, ok := m.roomOf(ctx, targetID.String())
 	if !ok {
 		return errors.New("unknown message " + msgID)
 	}
@@ -1446,16 +1459,17 @@ func (m *Matrix) GetChannels() []*bridge.ChannelInfo {
 
 // channelInfo builds the channel for a room, RoomTeams being the costly part.
 func (m *Matrix) channelInfo(room matrixclient.RoomInfo, name string) *bridge.ChannelInfo {
+	isDM := room.IsDirect && len(m.mc.DirectUsers(room.ID)) == 1
 	teamID := ""
 
-	if !room.IsDirect {
+	if !isDM {
 		if teams := m.mc.RoomTeams(room.ID); len(teams) > 0 {
 			teamID = teams[0].String()
 		}
 	}
 
 	// IsDMChannelName and GetDMUser need the raw room ID of a one-to-one DM.
-	if room.IsDirect && len(m.mc.DirectUsers(room.ID)) == 1 {
+	if isDM {
 		name = room.ID.String()
 	}
 
@@ -1463,7 +1477,7 @@ func (m *Matrix) channelInfo(room matrixclient.RoomInfo, name string) *bridge.Ch
 		Name:       name,
 		ID:         room.ID.String(),
 		TeamID:     teamID,
-		DM:         room.IsDirect,
+		DM:         isDM,
 		Private:    false,
 		LastPostAt: room.LastActivity,
 	}
@@ -1523,7 +1537,7 @@ func (m *Matrix) GetUserChannels(ctx context.Context, userID string) ([]string, 
 	rooms, names := m.roomsWithNames()
 
 	for _, room := range rooms {
-		if room.IsDirect {
+		if m.isOneToOneDM(room.ID) {
 			continue
 		}
 
@@ -1948,7 +1962,7 @@ func (m *Matrix) GetPosts(ctx context.Context, channelID string, limit int) []*b
 }
 
 func (m *Matrix) GetPostChannelID(ctx context.Context, postID string) string {
-	roomID, ok := m.roomOf(postID)
+	roomID, ok := m.roomOf(ctx, postID)
 	if !ok {
 		return ""
 	}
@@ -1970,7 +1984,7 @@ func (m *Matrix) GetPost(ctx context.Context, channelID, postID string) (*bridge
 	if roomID == "" {
 		var ok bool
 
-		roomID, ok = m.roomOf(evID.String())
+		roomID, ok = m.roomOf(ctx, evID.String())
 		if !ok {
 			return nil, errors.New("unknown post " + postID)
 		}
@@ -2001,7 +2015,7 @@ func (m *Matrix) GetPost(ctx context.Context, channelID, postID string) (*bridge
 func (m *Matrix) GetPostThread(ctx context.Context, postID string) []*bridge.Event {
 	evID := ensureEventID(postID)
 
-	roomID, ok := m.roomOf(evID.String())
+	roomID, ok := m.roomOf(ctx, evID.String())
 	if !ok {
 		return []*bridge.Event{}
 	}
@@ -2022,7 +2036,7 @@ func (m *Matrix) GetPostThread(ctx context.Context, postID string) []*bridge.Eve
 }
 
 // PostURL returns a matrix.to permalink for DETAILS and PERMALINK output.
-func (m *Matrix) PostURL(_ context.Context, postID string, events []*bridge.Event) string {
+func (m *Matrix) PostURL(ctx context.Context, postID string, events []*bridge.Event) string {
 	postID = m.NormalizePostID(postID)
 	if postID == "" {
 		return ""
@@ -2040,7 +2054,7 @@ func (m *Matrix) PostURL(_ context.Context, postID string, events []*bridge.Even
 	}
 
 	if roomID == "" {
-		if r, ok := m.roomOf(postID); ok {
+		if r, ok := m.roomOf(ctx, postID); ok {
 			roomID = r.String()
 		}
 	}
@@ -2245,16 +2259,28 @@ func (m *Matrix) cachedChannelIDByName(name string) string {
 	return cachedID.String()
 }
 
-func (m *Matrix) GetChannelID(ctx context.Context, name, teamID string) string {
-	name = strings.TrimPrefix(name, "#")
+func (m *Matrix) findSpaceChannelID(name, teamID string, isChannel bool) string {
+	rooms, _ := m.roomsWithNames()
 
-	if teamID == "" || strings.HasPrefix(name, "!") {
-		if cachedID := m.cachedChannelIDByName(name); cachedID != "" {
-			return cachedID
+	for _, room := range rooms {
+		if isChannel && m.isOneToOneDM(room.ID) {
+			continue
+		}
+
+		if strings.TrimPrefix(room.Name, "#") == name && m.inTeam(room.ID.String(), teamID) {
+			return room.ID.String()
 		}
 	}
 
+	return ""
+}
+
+func (m *Matrix) findChannelIDInList(name, teamID string, isChannel bool) string {
 	for _, channel := range m.GetChannels() {
+		if isChannel && channel.DM {
+			continue
+		}
+
 		if channel.ID != name && channel.Name != name {
 			continue
 		}
@@ -2264,20 +2290,35 @@ func (m *Matrix) GetChannelID(ctx context.Context, name, teamID string) string {
 		}
 	}
 
-	// A room of the space named by its own name, even if its channel name got a suffix.
-	if teamID != "" {
-		rooms, _ := m.roomsWithNames()
+	return ""
+}
 
-		for _, room := range rooms {
-			if strings.TrimPrefix(room.Name, "#") == name && m.inTeam(room.ID.String(), teamID) {
-				return room.ID.String()
-			}
+func (m *Matrix) GetChannelID(ctx context.Context, name, teamID string) string {
+	isChannel := strings.HasPrefix(name, "#")
+	name = strings.TrimPrefix(name, "#")
+
+	if teamID == "" || strings.HasPrefix(name, "!") {
+		if cachedID := m.cachedChannelIDByName(name); cachedID != "" {
+			return cachedID
 		}
 	}
 
-	// A user resolves to the direct room with them.
-	if roomID := m.dmRoom(name); roomID != "" {
-		return roomID.String()
+	if channelID := m.findChannelIDInList(name, teamID, isChannel); channelID != "" {
+		return channelID
+	}
+
+	// A room of the space named by its own name, even if its channel name got a suffix.
+	if teamID != "" {
+		if roomID := m.findSpaceChannelID(name, teamID, isChannel); roomID != "" {
+			return roomID
+		}
+	}
+
+	// A user resolves to the direct room with them unless '#' explicitly forced channel lookup.
+	if !isChannel {
+		if roomID := m.dmRoom(name); roomID != "" {
+			return roomID.String()
+		}
 	}
 
 	return ""
@@ -2333,7 +2374,7 @@ func (m *Matrix) GetDMOtherUserID(channelName, myUserID string) (string, bool) {
 }
 
 func (m *Matrix) IsDMChannelName(channelName string) bool {
-	return m.mc.IsDirect(id.RoomID(channelName))
+	return m.isOneToOneDM(id.RoomID(channelName))
 }
 
 // EncryptionEnabled reports whether this session can use encrypted rooms.
@@ -2390,7 +2431,7 @@ func (m *Matrix) reactionKey(emoji string) string {
 func (m *Matrix) AddReaction(ctx context.Context, msgID, emoji string) error {
 	evID := ensureEventID(msgID)
 
-	roomID, ok := m.roomOf(evID.String())
+	roomID, ok := m.roomOf(ctx, evID.String())
 	if !ok {
 		return errors.New("unknown message " + msgID)
 	}
@@ -2414,7 +2455,7 @@ func (m *Matrix) AddReaction(ctx context.Context, msgID, emoji string) error {
 func (m *Matrix) RemoveReaction(ctx context.Context, msgID, emoji string) error {
 	evID := ensureEventID(msgID)
 
-	roomID, ok := m.roomOf(evID.String())
+	roomID, ok := m.roomOf(ctx, evID.String())
 	if !ok {
 		return errors.New("unknown message " + msgID)
 	}
@@ -2765,7 +2806,7 @@ func (m *Matrix) resolveThreadRoot(ctx context.Context, roomID id.RoomID, eventI
 
 		targetRoom := roomID
 		if targetRoom == "" {
-			if r, ok := m.roomOf(curr.String()); ok {
+			if r, ok := m.roomOf(ctx, curr.String()); ok {
 				targetRoom = r
 			}
 		}

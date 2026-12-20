@@ -1,6 +1,7 @@
 package matrix
 
 import (
+	"cmp"
 	"context"
 	"slices"
 	"strings"
@@ -112,7 +113,7 @@ func (m *Matrix) OnEdit(e *matrixclient.Edit) {
 	m.enqueueEvent(e)
 }
 
-func (m *Matrix) handleEdit(e *matrixclient.Edit, peer id.UserID) {
+func (m *Matrix) handleEdit(e *matrixclient.Edit, direct bool, peer id.UserID) {
 	ghost := m.createUser(e.Sender)
 	if ghost == nil {
 		return
@@ -153,7 +154,7 @@ func (m *Matrix) handleEdit(e *matrixclient.Edit, peer id.UserID) {
 
 	text = utils.AppendMessageSuffix(text, m.formatSuffix(utils.SuffixEdited))
 
-	m.sendText(ghost, e.RoomID, e.Direct, peer, e.TargetID, parentID, text, "post_edited", m.messageType(e.Text), e.Timestamp)
+	m.sendText(ghost, e.RoomID, direct, peer, e.TargetID, parentID, text, "post_edited", m.messageType(e.Text), e.Timestamp)
 }
 
 // OnRedaction implements matrixclient.RedactionHandler.
@@ -162,9 +163,9 @@ func (m *Matrix) OnRedaction(r *matrixclient.Redaction) {
 }
 
 //nolint:funlen,gocyclo
-func (m *Matrix) handleRedaction(r *matrixclient.Redaction, peer id.UserID) {
+func (m *Matrix) handleRedaction(r *matrixclient.Redaction, direct bool, peer id.UserID) {
 	if meta, ok := m.reactionMetaCache.Get(r.TargetID); ok {
-		m.handleReactionRemove(r, peer, meta)
+		m.handleReactionRemove(r, direct, peer, meta)
 
 		return
 	}
@@ -236,12 +237,16 @@ func (m *Matrix) handleRedaction(r *matrixclient.Redaction, peer id.UserID) {
 
 	m.msgParentCache.Remove(r.TargetID)
 
-	m.sendText(ghost, r.RoomID, r.Direct, peer, r.TargetID, parentID, summary, "post_deleted", m.messageType(text), 0)
+	m.sendText(ghost, r.RoomID, direct, peer, r.TargetID, parentID, summary, "post_deleted", m.messageType(text), 0)
 }
 
-func (m *Matrix) handleReactionRemove(r *matrixclient.Redaction, peer id.UserID, meta reactionMeta) {
+func (m *Matrix) handleReactionRemove(r *matrixclient.Redaction, direct bool, peer id.UserID, meta reactionMeta) {
 	m.reactionMetaCache.Remove(r.TargetID)
-	m.reactionCache.Remove(meta.parentID.String() + "\x00" + meta.key)
+
+	cacheKey := meta.parentID.String() + "\x00" + meta.key
+	if cachedID, ok := m.reactionCache.Get(cacheKey); ok && cachedID == r.TargetID {
+		m.reactionCache.Remove(cacheKey)
+	}
 
 	ghost := m.createUser(r.Sender)
 	if ghost == nil {
@@ -265,11 +270,11 @@ func (m *Matrix) handleReactionRemove(r *matrixclient.Redaction, peer id.UserID,
 	}
 
 	channelType := ""
-	if r.Direct {
+	if direct {
 		channelType = "D"
 	}
 
-	receiver := m.dmReceiver(ghost, r.Direct, peer)
+	receiver := m.dmReceiver(ghost, direct, peer)
 	if receiver == nil {
 		return
 	}
@@ -417,9 +422,9 @@ func (m *Matrix) OnPresence(p *matrixclient.PresenceChange) {
 	m.enqueueEvent(p)
 }
 
-func (m *Matrix) handleTyping(t *matrixclient.Typing) {
+func (m *Matrix) handleTyping(t *matrixclient.Typing, direct bool) {
 	channelType := ""
-	if t.Direct {
+	if direct {
 		channelType = "D"
 	}
 
@@ -662,8 +667,8 @@ func (m *Matrix) OnMember(c *matrixclient.MemberChange) {
 	}
 
 	// Decided here, as the room may have turned into a channel or a DM by the time the
-	// event is handled.
-	if m.mc.IsDirect(c.RoomID) {
+	// event is handled. Multi-user Group DMs keep channel member join/leave events.
+	if m.isOneToOneDM(c.RoomID) {
 		return
 	}
 
@@ -797,7 +802,7 @@ func (m *Matrix) msgToEvent(msg *matrixclient.Message, eventType string) *bridge
 		}
 	}
 
-	if msg.Direct {
+	if msg.Direct && m.isOneToOneDM(msg.RoomID) {
 		d := &bridge.DirectMessageEvent{
 			Text:      text,
 			ChannelID: msg.RoomID.String(),
@@ -875,9 +880,18 @@ func (m *Matrix) msgsToEvents(msgs []*matrixclient.Message, eventType string) []
 	return events
 }
 
+const (
+	roomOfLookupTimeout = 5 * time.Second
+	maxRoomOfScanRooms  = 25
+)
+
 // roomOf resolves the room of an event ID seen earlier.
-func (m *Matrix) roomOf(eventID string) (id.RoomID, bool) {
+func (m *Matrix) roomOf(ctx context.Context, eventID string) (id.RoomID, bool) {
 	evID := ensureEventID(eventID)
+	if evID == "" {
+		return "", false
+	}
+
 	if roomID, ok := m.msgRoomCache.Get(evID); ok && roomID != "" {
 		return roomID, true
 	}
@@ -892,8 +906,30 @@ func (m *Matrix) roomOf(eventID string) (id.RoomID, bool) {
 		return ev.RoomID, true
 	}
 
-	for _, r := range m.mc.Rooms() {
-		ev, err := m.mc.Event(m.ctx, r.ID, evID)
+	rooms := m.mc.Rooms()
+	if len(rooms) == 0 {
+		return "", false
+	}
+
+	// Search most recently active rooms first and cap the fallback REST scan so
+	// unknown event IDs cannot trigger unbounded sequential requests.
+	slices.SortFunc(rooms, func(a, b matrixclient.RoomInfo) int {
+		return cmp.Compare(b.LastActivity, a.LastActivity)
+	})
+
+	if len(rooms) > maxRoomOfScanRooms {
+		rooms = rooms[:maxRoomOfScanRooms]
+	}
+
+	lookupCtx, cancel := context.WithTimeout(ctx, roomOfLookupTimeout)
+	defer cancel()
+
+	for _, r := range rooms {
+		if lookupCtx.Err() != nil {
+			return "", false
+		}
+
+		ev, err := m.mc.Event(lookupCtx, r.ID, evID)
 		if err == nil && ev != nil {
 			m.msgRoomCache.Add(evID, r.ID)
 

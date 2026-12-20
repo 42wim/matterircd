@@ -4,12 +4,15 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -398,4 +401,368 @@ func TestMatrixDisconnectHandlerAuthExpiredCancelsContext(t *testing.T) {
 	if !errors.Is(gotErr, bridge.ErrAuthExpired) {
 		t.Fatalf("expected wrapped bridge.ErrAuthExpired, got %v", gotErr)
 	}
+}
+
+type testSyncReadyHandler struct {
+	ready chan struct{}
+	once  sync.Once
+}
+
+func (h *testSyncReadyHandler) OnMessage(*matrixclient.Message) {}
+func (h *testSyncReadyHandler) OnReaction(*matrixclient.Reaction) {
+}
+
+func (h *testSyncReadyHandler) Ready() {
+	h.once.Do(func() { close(h.ready) })
+}
+
+func newTestMatrixWithSync(t *testing.T, syncPayload map[string]any, onExtraRequest func(http.ResponseWriter, *http.Request) bool) (*Matrix, func()) {
+	t.Helper()
+
+	var synced atomic.Bool
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+
+		if onExtraRequest != nil && onExtraRequest(w, r) {
+			return
+		}
+
+		switch {
+		case r.URL.Path == "/_matrix/client/v3/account/whoami":
+			_, _ = w.Write([]byte(`{"user_id":"@alice:example.org","device_id":"DEV1"}`))
+		case strings.HasPrefix(r.URL.Path, "/_matrix/client/v3/user/") && strings.HasSuffix(r.URL.Path, "/filter"):
+			_, _ = w.Write([]byte(`{"filter_id":"f1"}`))
+		case r.URL.Path == "/_matrix/client/v3/sync":
+			if synced.CompareAndSwap(false, true) {
+				raw, err := json.Marshal(syncPayload)
+				if err != nil {
+					http.Error(w, err.Error(), http.StatusInternalServerError)
+
+					return
+				}
+
+				_, _ = w.Write(raw)
+
+				return
+			}
+
+			<-r.Context().Done()
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+
+	ctx, cancel := context.WithCancel(t.Context())
+	h := &testSyncReadyHandler{ready: make(chan struct{})}
+
+	mc, err := matrixclient.New(ctx, matrixclient.Credentials{
+		Server: srv.URL,
+		Token:  "test-token",
+	}, h)
+	if err != nil {
+		cancel()
+		srv.Close()
+		t.Fatalf("matrixclient.New failed: %v", err)
+	}
+
+	select {
+	case <-h.ready:
+	case <-time.After(3 * time.Second):
+		mc.Logout()
+		cancel()
+		srv.Close()
+		t.Fatal("timed out waiting for initial matrix sync")
+	}
+
+	userInfoCache, _ := lru.New[id.UserID, cachedUser](32)
+	resolveCache, _ := lru.New[string, id.UserID](32)
+	msgRoomCache, _ := lru.New[id.EventID, id.RoomID](32)
+	msgTextCache, _ := lru.New[id.EventID, string](32)
+	msgThreadRootCache, _ := lru.New[id.EventID, id.EventID](32)
+	msgParentCache, _ := lru.New[id.EventID, string](32)
+	reactionCache, _ := lru.New[string, id.EventID](32)
+	reactionMetaCache, _ := lru.New[id.EventID, reactionMeta](32)
+	sentCache, _ := lru.New[id.EventID, struct{}](32)
+
+	m := &Matrix{
+		mc:                 mc,
+		cfg:                loadTestConfig(t, ""),
+		ctx:                ctx,
+		cancel:             cancel,
+		eventChan:          make(chan *bridge.Event, 16),
+		defaultProvider:    "example.org",
+		userInfoCache:      userInfoCache,
+		userResolveCache:   resolveCache,
+		msgRoomCache:       msgRoomCache,
+		msgTextCache:       msgTextCache,
+		msgThreadRootCache: msgThreadRootCache,
+		msgParentCache:     msgParentCache,
+		reactionCache:      reactionCache,
+		reactionMetaCache:  reactionMetaCache,
+		sentCache:          sentCache,
+	}
+	m.ready.Store(true)
+
+	cleanup := func() {
+		mc.Logout()
+		cancel()
+		srv.Close()
+	}
+
+	return m, cleanup
+}
+
+func TestMatrixGroupDMRoutesAsChannelAndPreservesOwnMessages(t *testing.T) {
+	syncPayload := map[string]any{
+		"next_batch": "s1",
+		"account_data": map[string]any{
+			"events": []map[string]any{
+				{
+					"type": "m.direct",
+					"content": map[string]any{
+						"@bob:example.org":   []string{"!dm1:example.org", "!gdm:example.org"},
+						"@carol:example.org": []string{"!gdm:example.org"},
+					},
+				},
+			},
+		},
+		"rooms": map[string]any{
+			"join": map[string]any{
+				"!dm1:example.org": map[string]any{
+					"state": map[string]any{
+						"events": []map[string]any{
+							{
+								"type":      "m.room.member",
+								"state_key": "@bob:example.org",
+								"sender":    "@bob:example.org",
+								"content":   map[string]any{"membership": "join", "displayname": "Bob"},
+							},
+						},
+					},
+				},
+				"!gdm:example.org": map[string]any{
+					"state": map[string]any{
+						"events": []map[string]any{
+							{
+								"type":      "m.room.name",
+								"state_key": "",
+								"sender":    "@alice:example.org",
+								"content":   map[string]any{"name": "group-chat"},
+							},
+							{
+								"type":      "m.room.member",
+								"state_key": "@bob:example.org",
+								"sender":    "@bob:example.org",
+								"content":   map[string]any{"membership": "join", "displayname": "Bob"},
+							},
+							{
+								"type":      "m.room.member",
+								"state_key": "@carol:example.org",
+								"sender":    "@carol:example.org",
+								"content":   map[string]any{"membership": "join", "displayname": "Carol"},
+							},
+						},
+					},
+				},
+			},
+		},
+	}
+
+	m, cleanup := newTestMatrixWithSync(t, syncPayload, nil)
+	defer cleanup()
+
+	assert.True(t, m.IsDMChannelName("!dm1:example.org"))
+	assert.False(t, m.IsDMChannelName("!gdm:example.org"))
+
+	chGDM, err := m.GetChannel(t.Context(), "!gdm:example.org")
+	if err != nil {
+		t.Fatalf("GetChannel(!gdm) failed: %v", err)
+	}
+
+	assert.False(t, chGDM.DM)
+	assert.Equal(t, "#group-chat", m.GetChannelName(t.Context(), "!gdm:example.org"))
+
+	// Own message sent from another client in a Group DM must route as a channel message, not be dropped.
+	ownMsg := &matrixclient.Message{
+		RoomID:    "!gdm:example.org",
+		EventID:   "$own1",
+		Sender:    "@alice:example.org",
+		Text:      "hello group from phone",
+		Direct:    true,
+		Timestamp: 1000,
+	}
+
+	qOwn := m.snapshot(ownMsg)
+	assert.False(t, qOwn.direct)
+	m.handleEvent(qOwn)
+
+	// Peer message in Group DM also routes as a channel message, not a 1:1 PRIVMSG.
+	peerMsg := &matrixclient.Message{
+		RoomID:    "!gdm:example.org",
+		EventID:   "$peer1",
+		Sender:    "@bob:example.org",
+		Text:      "hi everyone",
+		Direct:    true,
+		Timestamp: 1001,
+	}
+
+	qPeer := m.snapshot(peerMsg)
+	assert.False(t, qPeer.direct)
+	m.handleEvent(qPeer)
+
+	if len(m.eventChan) != 2 {
+		t.Fatalf("expected 2 channel_message events, got %d", len(m.eventChan))
+	}
+
+	ev1 := <-m.eventChan
+	cm1, ok := ev1.Data.(*bridge.ChannelMessageEvent)
+	assert.True(t, ok)
+	assert.Equal(t, "channel_message", ev1.Type)
+	assert.Equal(t, "!gdm:example.org", cm1.ChannelID)
+	assert.Equal(t, "hello group from phone", cm1.Text)
+
+	ev2 := <-m.eventChan
+	cm2, ok := ev2.Data.(*bridge.ChannelMessageEvent)
+	assert.True(t, ok)
+	assert.Equal(t, "channel_message", ev2.Type)
+	assert.Equal(t, "hi everyone", cm2.Text)
+
+	// Replay/scrollback conversion matches live routing for Group DM vs 1:1 DM.
+	replayGDM := m.msgToEvent(ownMsg, "replay")
+	assert.NotNil(t, replayGDM)
+	assert.Equal(t, "channel_message", replayGDM.Type)
+
+	replay1to1 := m.msgToEvent(&matrixclient.Message{
+		RoomID:    "!dm1:example.org",
+		EventID:   "$dmown1",
+		Sender:    "@alice:example.org",
+		Text:      "private note",
+		Direct:    true,
+		Timestamp: 1002,
+	}, "replay")
+	assert.NotNil(t, replay1to1)
+	assert.Equal(t, "direct_message", replay1to1.Type)
+}
+
+func TestMatrixJoinDoesNotCollideWithOneToOneDM(t *testing.T) {
+	var (
+		mu         sync.Mutex
+		joinedPath string
+	)
+
+	syncPayload := map[string]any{
+		"next_batch": "s1",
+		"account_data": map[string]any{
+			"events": []map[string]any{
+				{
+					"type": "m.direct",
+					"content": map[string]any{
+						"@bob:example.org": []string{"!dm-bob:example.org"},
+					},
+				},
+			},
+		},
+		"rooms": map[string]any{
+			"join": map[string]any{
+				"!dm-bob:example.org": map[string]any{
+					"state": map[string]any{
+						"events": []map[string]any{
+							{
+								"type":      "m.room.member",
+								"state_key": "@bob:example.org",
+								"content":   map[string]any{"membership": "join", "displayname": "Bob"},
+							},
+						},
+					},
+				},
+			},
+		},
+	}
+
+	m, cleanup := newTestMatrixWithSync(t, syncPayload, func(w http.ResponseWriter, r *http.Request) bool {
+		if r.Method == http.MethodPost && strings.HasPrefix(r.URL.Path, "/_matrix/client/v3/join/") {
+			mu.Lock()
+			joinedPath = r.URL.EscapedPath()
+			mu.Unlock()
+
+			_, _ = w.Write([]byte(`{"room_id":"!public-bob:example.org"}`))
+
+			return true
+		}
+
+		return false
+	})
+	defer cleanup()
+
+	// Explicit '#' lookup suppresses DM fallback, while bare user lookup keeps DM resolution.
+	assert.Empty(t, m.GetChannelID(t.Context(), "#bob", ""))
+	assert.Equal(t, "!dm-bob:example.org", m.GetChannelID(t.Context(), "bob", ""))
+
+	roomID, _, err := m.Join(t.Context(), "bob")
+	if err != nil {
+		t.Fatalf("Join(bob) failed: %v", err)
+	}
+
+	assert.Equal(t, "!public-bob:example.org", roomID)
+
+	mu.Lock()
+	gotJoinPath := joinedPath
+	mu.Unlock()
+
+	assert.Equal(t, "/_matrix/client/v3/join/%23bob", gotJoinPath)
+}
+
+func TestMatrixRoomOfRespectsContextAndCapsScan(t *testing.T) {
+	var eventLookups atomic.Int32
+
+	joinRooms := make(map[string]any, 40)
+
+	for i := range 40 {
+		roomID := fmt.Sprintf("!room%02d:example.org", i)
+		joinRooms[roomID] = map[string]any{
+			"state": map[string]any{"events": []map[string]any{}},
+			"timeline": map[string]any{
+				"events": []map[string]any{
+					{
+						"type":             "m.room.message",
+						"event_id":         fmt.Sprintf("$seed%02d", i),
+						"sender":           "@bob:example.org",
+						"origin_server_ts": int64(1000 + i),
+						"content":          map[string]any{"msgtype": "m.text", "body": "hi"},
+					},
+				},
+			},
+		}
+	}
+
+	syncPayload := map[string]any{
+		"next_batch": "s1",
+		"rooms":      map[string]any{"join": joinRooms},
+	}
+
+	m, cleanup := newTestMatrixWithSync(t, syncPayload, func(w http.ResponseWriter, r *http.Request) bool {
+		if strings.Contains(r.URL.Path, "/event/") {
+			eventLookups.Add(1)
+			http.NotFound(w, r)
+
+			return true
+		}
+
+		return false
+	})
+	defer cleanup()
+
+	// Pre-canceled context makes zero REST lookups.
+	canceledCtx, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	_, ok := m.roomOf(canceledCtx, "$missing-canceled")
+	assert.False(t, ok)
+	assert.Equal(t, int32(0), eventLookups.Load())
+
+	// Missing event with 40 rooms caps fallback REST scan at maxRoomOfScanRooms.
+	_, ok = m.roomOf(t.Context(), "$missing-many-rooms")
+	assert.False(t, ok)
+	assert.Equal(t, int32(maxRoomOfScanRooms), eventLookups.Load())
 }

@@ -461,7 +461,54 @@ func (m *Mattermost) GetReplayEvents(ctx context.Context, channelID string, sinc
 	return m.postListToEvents(ctx, m.mc.GetPostsSince(ctx, channelID, since), "replay", since)
 }
 
-//nolint:funlen
+func newInstanceTag() string {
+	charset := []byte("abcdefghijklmnopqrstuvwxyz")
+	b := make([]byte, 8)
+
+	r := rand.New(rand.NewSource(time.Now().UnixNano())) //nolint:gosec
+	for i := range b {
+		b[i] = charset[r.Intn(len(charset))]
+	}
+
+	return string(b)
+}
+
+func applyMattermostLogLevels(ourlog *logrus.Logger, mc *matterclient.Client, rc *config.RuntimeConfig) {
+	switch {
+	case rc.Trace:
+		ourlog.SetLevel(logrus.TraceLevel)
+	case rc.Debug:
+		ourlog.SetLevel(logrus.DebugLevel)
+	default:
+		ourlog.SetLevel(logrus.InfoLevel)
+	}
+
+	if mc == nil {
+		return
+	}
+
+	// Configure matterclient base logger
+	mc.SetLogLevel("info")
+
+	if rc.Mattermost.ClientLogLevel != "" {
+		logger.Infof("enabling matterclient logging: level: %s", rc.Mattermost.ClientLogLevel)
+		mc.SetLogLevel(strings.ToLower(rc.Mattermost.ClientLogLevel))
+	}
+
+	// Configure matterclient API logger
+	mc.SetLogAPICalls("error")
+
+	if rc.Profiling {
+		if rc.Trace {
+			logger.Infof("enabling matterclient API logging: level: trace")
+			mc.SetLogAPICalls("trace")
+		} else if rc.Debug {
+			logger.Infof("enabling matterclient API logging: level: warn")
+			mc.SetLogAPICalls("warn")
+		}
+	}
+}
+
 func New(ctx context.Context, cfg *config.Config, cred bridge.Credentials, eventChan chan *bridge.Event, onWsConnect func(), onWsDisconnect func(error)) (bridge.Bridger, *matterclient.Client, error) {
 	rc := cfg.Current()
 
@@ -479,13 +526,7 @@ func New(ctx context.Context, cfg *config.Config, cred bridge.Credentials, event
 	})
 
 	ourlog := logger.Logger
-	if rc.Debug {
-		ourlog.SetLevel(logrus.DebugLevel)
-	}
-
-	if rc.Trace {
-		ourlog.SetLevel(logrus.TraceLevel)
-	}
+	applyMattermostLogLevels(ourlog, nil, rc)
 
 	if !rc.Mattermost.IgnoreServerVersion {
 		ver := getServerVersion(ctx, cfg, cred)
@@ -499,70 +540,24 @@ func New(ctx context.Context, cfg *config.Config, cred bridge.Credentials, event
 		eventChan:   eventChan,
 		cfg:         cfg,
 		done:        make(chan struct{}),
+		// Generate before loginToMattermost so workers reading instanceTag never race.
+		instanceTag: newInstanceTag(),
 	}
 
 	m.dmChannelCache, _ = lru.New[string, string](128)
 	m.msgParentCache, _ = lru.New[string, CachedPost](128)
 	m.msgLastSentCache, _ = lru.New[string, string](128)
 
-	mc, err := m.loginToMattermost(ctx, onWsConnect, onWsDisconnect)
+	mc, err := m.loginToMattermost(ctx, ourlog, onWsConnect, onWsDisconnect)
 	if err != nil {
 		return nil, nil, err
 	}
 
-	// Helper closure to set bridge levels
-	setBridgeLogLevels := func(rc *config.RuntimeConfig) {
-		switch {
-		case rc.Trace:
-			ourlog.SetLevel(logrus.TraceLevel)
-		case rc.Debug:
-			ourlog.SetLevel(logrus.DebugLevel)
-		default:
-			ourlog.SetLevel(logrus.InfoLevel)
-		}
-
-		// Configure matterclient base logger
-		mc.SetLogLevel("info")
-
-		if rc.Mattermost.ClientLogLevel != "" {
-			logger.Infof("enabling matterclient logging: level: %s", rc.Mattermost.ClientLogLevel)
-			mc.SetLogLevel(strings.ToLower(rc.Mattermost.ClientLogLevel))
-		}
-
-		// Configure matterclient API logger
-		mc.SetLogAPICalls("error")
-
-		if rc.Profiling {
-			if rc.Trace {
-				logger.Infof("enabling matterclient API logging: level: trace")
-				mc.SetLogAPICalls("trace")
-			} else if rc.Debug {
-				logger.Infof("enabling matterclient API logging: level: warn")
-				mc.SetLogAPICalls("warn")
-			}
-		}
-	}
-
-	// Set initial log level
-	setBridgeLogLevels(rc)
-
 	// Register hook to update live on reloads. The hook keeps this client alive for as
 	// long as it is registered, so Logout has to remove it again.
-	m.unregisterReloadHook = cfg.RegisterReloadHook(setBridgeLogLevels)
-
-	m.mc = mc
-	m.connected.Store(true)
-
-	// Create a unique matterircd instance tag so we don't relay messages sent from it.
-	charset := []byte("abcdefghijklmnopqrstuvwxyz")
-	b := make([]byte, 8)
-
-	r := rand.New(rand.NewSource(time.Now().UnixNano())) //nolint:gosec
-	for i := range b {
-		b[i] = charset[r.Intn(len(charset))]
-	}
-
-	m.instanceTag = string(b)
+	m.unregisterReloadHook = cfg.RegisterReloadHook(func(newRC *config.RuntimeConfig) {
+		applyMattermostLogLevels(ourlog, mc, newRC)
+	})
 
 	return m, mc, nil
 }
@@ -768,7 +763,7 @@ func (m *Mattermost) SendTyping(ctx context.Context, channelName string) {
 }
 
 //nolint:funlen
-func (m *Mattermost) loginToMattermost(ctx context.Context, onWsConnect func(), onWsDisconnect func(error)) (*matterclient.Client, error) {
+func (m *Mattermost) loginToMattermost(ctx context.Context, ourlog *logrus.Logger, onWsConnect func(), onWsDisconnect func(error)) (*matterclient.Client, error) {
 	rc := m.cfg.Current()
 
 	matterclient.Matterircd = true
@@ -788,14 +783,23 @@ func (m *Mattermost) loginToMattermost(ctx context.Context, onWsConnect func(), 
 		mc.CacheClearCutoff = 15 * time.Minute
 	}
 
-	// Bind mc.Ctx and worker lifecycle to a bridge-scoped context so Logout()
-	// immediately stops any in-flight reconnect loops as well as workers.
+	// Bind m.mc, m.wsCtx, and mc.Ctx before registering callbacks or starting Login()
+	// so callbacks (OnChannelNameResolved, OnWsConnect) and workers never race on them.
 	wsCtx, wsCancel := context.WithCancel(ctx)
 	m.wsCtx = wsCtx
 	m.wsCancel = wsCancel
+	m.mc = mc
 	mc.Ctx = wsCtx
 	mc.OnChannelNameResolved = m.onChannelNameResolved
-	mc.OnWsConnect = onWsConnect
+	mc.OnWsConnect = func() {
+		if !m.authExpired.Load() {
+			m.connected.Store(true)
+		}
+
+		if onWsConnect != nil {
+			onWsConnect()
+		}
+	}
 	mc.OnWsDisconnect = func(err error) {
 		if errors.Is(err, matterclient.ErrAuthExpired) {
 			m.authExpired.Store(true)
@@ -817,15 +821,7 @@ func (m *Mattermost) loginToMattermost(ctx context.Context, onWsConnect func(), 
 		mc.Timeout = 10
 	}
 
-	if rc.Debug {
-		mc.SetLogLevel("debug")
-		mc.SetLogAPICalls("warn")
-	}
-
-	if rc.Trace {
-		mc.SetLogLevel("trace")
-		mc.SetLogAPICalls("trace")
-	}
+	applyMattermostLogLevels(ourlog, mc, rc)
 
 	mc.SkipTLSVerify = rc.Mattermost.SkipTLSVerify
 
@@ -841,7 +837,7 @@ func (m *Mattermost) loginToMattermost(ctx context.Context, onWsConnect func(), 
 
 	logger.Info("login succeeded")
 
-	m.mc = mc
+	m.connected.Store(true)
 
 	quitChan := make(chan struct{})
 	m.quitChan = append(m.quitChan, quitChan)
@@ -989,7 +985,7 @@ func (m *Mattermost) handleWsMessage(ctx context.Context, quitChan chan struct{}
 			case model.WebsocketEventChannelRestored:
 				m.handleWsActionChannelCreated(message.Raw, logger)
 			case model.WebsocketEventChannelUpdated:
-				m.handleWsActionChannelUpdated(message.Raw, logger)
+				m.handleWsActionChannelUpdated(ctx, message.Raw, logger)
 			case model.WebsocketEventUserUpdated:
 				m.handleWsActionUserUpdated(message.Raw, logger)
 			case model.WebsocketEventStatusChange:
@@ -1430,12 +1426,34 @@ func (m *Mattermost) Nick(ctx context.Context, name string) error {
 	return m.mc.UpdateUserNick(ctx, name)
 }
 
+func (m *Mattermost) formatIRCChannelName(ctx context.Context, channelName, teamID string) string {
+	if channelName == "" {
+		return ""
+	}
+
+	rc := m.cfg.Current()
+	mainTeamID := m.mainTeamID()
+
+	if teamID == "G" || (teamID == mainTeamID && !rc.Mattermost.PrefixMainTeam) {
+		return "#" + channelName
+	}
+
+	if m.mc == nil {
+		return ""
+	}
+
+	teamName := m.mc.GetTeamName(ctx, teamID)
+	if teamName != "" || rc.Mattermost.PrefixMainTeam {
+		return "#" + teamName + "/" + channelName
+	}
+
+	return ""
+}
+
 func (m *Mattermost) GetChannelName(ctx context.Context, channelID string) string {
 	if channelID == "" || strings.HasPrefix(channelID, "&") || strings.HasPrefix(channelID, "#") || m.isOwnUserName(channelID) {
 		return channelID
 	}
-
-	rc := m.cfg.Current()
 
 	channelName, teamID, found := m.mc.GetChannelNameAndTeam(ctx, channelID)
 	if !found {
@@ -1452,18 +1470,7 @@ func (m *Mattermost) GetChannelName(ctx context.Context, channelID string) strin
 		return channelName
 	}
 
-	mainTeamID := m.mainTeamID()
-
-	if teamID == "G" || (teamID == mainTeamID && !rc.Mattermost.PrefixMainTeam) {
-		return "#" + channelName
-	}
-
-	teamName := m.mc.GetTeamName(ctx, teamID)
-	if teamName != "" || rc.Mattermost.PrefixMainTeam {
-		return "#" + teamName + "/" + channelName
-	}
-
-	return ""
+	return m.formatIRCChannelName(ctx, channelName, teamID)
 }
 
 func (m *Mattermost) GetChannelUsers(ctx context.Context, channelID string) ([]*bridge.UserInfo, error) {
@@ -2991,7 +2998,7 @@ func Decode(input any, output any) error {
 	return decoder.Decode(input)
 }
 
-func (m *Mattermost) handleWsActionChannelUpdated(rmsg *model.WebSocketEvent, logger *logrus.Entry) {
+func (m *Mattermost) handleWsActionChannelUpdated(ctx context.Context, rmsg *model.WebSocketEvent, logger *logrus.Entry) {
 	logger.Trace("in handleWsActionChannelUpdated")
 
 	channelStr, ok := rmsg.GetData()["channel"].(string)
@@ -3013,11 +3020,21 @@ func (m *Mattermost) handleWsActionChannelUpdated(rmsg *model.WebSocketEvent, lo
 		return
 	}
 
+	teamID := updatedChannel.TeamId
+	if teamID == "" && m.mc != nil {
+		_, teamID, _ = m.mc.GetChannelNameAndTeam(ctx, updatedChannel.Id)
+	}
+
+	ircName := m.formatIRCChannelName(ctx, updatedChannel.Name, teamID)
+	if !strings.HasPrefix(ircName, "#") {
+		return
+	}
+
 	m.sendEvent(&bridge.Event{
 		Type: "channel_update",
 		Data: &bridge.ChannelUpdateEvent{
 			ChannelID:   updatedChannel.Id,
-			Name:        updatedChannel.Name,
+			Name:        strings.TrimPrefix(ircName, "#"),
 			DisplayName: updatedChannel.DisplayName,
 		},
 	})
@@ -3026,13 +3043,20 @@ func (m *Mattermost) handleWsActionChannelUpdated(rmsg *model.WebSocketEvent, lo
 // onChannelNameResolved is the matterclient callback for a channel name healed
 // in the background, which must not block, so the event is sent from its own goroutine.
 func (m *Mattermost) onChannelNameResolved(channelID, _ string) {
+	mc := m.mc
+	wsCtx := m.wsCtx
+
+	if mc == nil || wsCtx == nil || wsCtx.Err() != nil {
+		return
+	}
+
 	go func() {
-		channel := m.mc.GetChannel(m.wsCtx, channelID)
+		channel := mc.GetChannel(wsCtx, channelID)
 		if channel == nil || channel.Type == model.ChannelTypeDirect || channel.Type == model.ChannelTypeGroup {
 			return
 		}
 
-		name := m.GetChannelName(m.wsCtx, channelID)
+		name := m.GetChannelName(wsCtx, channelID)
 		if !strings.HasPrefix(name, "#") {
 			return
 		}

@@ -27,6 +27,7 @@ const (
 	slackThreadRootCacheSize = 4096
 	slackParentCacheSize     = 2048
 	slackLastSentCacheSize   = 128
+	slackTypingCacheSize     = 512
 	slackLastSentSummaryLen  = 90
 
 	slackbotUserID        = "USLACKBOT"
@@ -65,10 +66,12 @@ type Slack struct {
 	logoutOnce           sync.Once
 	wsCancel             context.CancelFunc
 	userByNick           map[string]string
+	nickByUser           map[string]string
 	msgThreadRootCache   *lru.Cache[string, string]
 	msgParentCache       *lru.Cache[string, slackCachedPost]
 	msgLastSentCache     *lru.Cache[string, string]
-	lastTypingSent       sync.Map
+	typingMu             sync.Mutex
+	lastTypingSent       *lru.Cache[string, int64]
 
 	cfg *config.Config
 }
@@ -95,6 +98,7 @@ func New(cfg *config.Config, cred bridge.Credentials, eventChan chan *bridge.Eve
 	threadRootCache, _ := lru.New[string, string](slackThreadRootCacheSize)
 	parentCache, _ := lru.New[string, slackCachedPost](slackParentCacheSize)
 	lastSentCache, _ := lru.New[string, string](slackLastSentCacheSize)
+	typingCache, _ := lru.New[string, int64](slackTypingCacheSize)
 
 	var wsErrFn func(error)
 	if len(onWsError) > 0 {
@@ -108,9 +112,11 @@ func New(cfg *config.Config, cred bridge.Credentials, eventChan chan *bridge.Eve
 		onConnect:          onConnect,
 		onWsError:          wsErrFn,
 		userByNick:         make(map[string]string),
+		nickByUser:         make(map[string]string),
 		msgThreadRootCache: threadRootCache,
 		msgParentCache:     parentCache,
 		msgLastSentCache:   lastSentCache,
+		lastTypingSent:     typingCache,
 		cfg:                cfg,
 	}
 
@@ -125,12 +131,10 @@ func New(cfg *config.Config, cred bridge.Credentials, eventChan chan *bridge.Eve
 		ourlog.SetLevel(logrus.TraceLevel)
 	}
 
-	sc, err := s.loginToSlack()
+	sc, err := s.loginToSlack(ourlog)
 	if err != nil {
 		return nil, err
 	}
-	// Set initial log level
-	configureBridgeLogging(ourlog, sc, rc)
 
 	// Register hook to update live on reloads
 	s.unregisterReloadHook = cfg.RegisterReloadHook(func(newRC *config.RuntimeConfig) {
@@ -285,18 +289,25 @@ func (s *Slack) logout(ctx context.Context) error {
 		s.unregisterReloadHook()
 	}
 
+	var err error
+	if s.sc != nil {
+		err = s.sc.Logout()
+	}
+
 	if s.wsCancel != nil {
 		s.wsCancel()
 	}
 
 	s.Lock()
 	clear(s.userByNick)
+	clear(s.nickByUser)
 	s.Unlock()
 
-	var err error
-	if s.sc != nil {
-		err = s.sc.Logout()
+	s.typingMu.Lock()
+	if s.lastTypingSent != nil {
+		s.lastTypingSent.Purge()
 	}
+	s.typingMu.Unlock()
 
 	// The event loop may never have started, or it ended already when the user disconnected
 	// (ctx is canceled then), so don't wait for it forever.
@@ -1053,14 +1064,27 @@ func (s *Slack) msgAuthorGhost(ctx context.Context, m *slack.Msg) *bridge.UserIn
 		return &bridge.UserInfo{Nick: systemUser}
 	}
 
+	botName := m.Username
+	botID := m.BotID
+
+	if m.BotProfile != nil {
+		if botName == "" {
+			botName = m.BotProfile.Name
+		}
+
+		if botID == "" {
+			botID = m.BotProfile.ID
+		}
+	}
+
 	switch {
-	case m.User == slackbotUserID || (m.SubType == subTypeBotMessage && m.BotID == "B01" && m.Username == ""):
+	case m.User == slackbotUserID || (m.SubType == subTypeBotMessage && m.BotID == "B01" && botName == ""):
 		return &bridge.UserInfo{Nick: systemUser}
 	case m.User != "":
 		return s.GetUser(ctx, m.User)
-	case m.BotID != "" || m.Username != "":
-		nick := firstNonEmpty(m.Username, "bot")
-		return &bridge.UserInfo{Nick: nick, User: m.BotID, Ghost: true}
+	case botID != "" || botName != "":
+		nick := firstNonEmpty(botName, "bot")
+		return &bridge.UserInfo{Nick: nick, User: botID, Ghost: true}
 	default:
 		return &bridge.UserInfo{Nick: systemUser}
 	}
@@ -1282,6 +1306,69 @@ func (s *Slack) slackMsgToEvent(ctx context.Context, channelID string, m slack.M
 	}
 }
 
+func (s *Slack) formatQuotedPostText(m *slack.Msg) string {
+	text := s.cleanupMessage(m.Text)
+	if text != "" {
+		return text
+	}
+
+	if len(m.Attachments) > 0 {
+		fallback := cmp.Or(strings.TrimSpace(m.Attachments[0].Fallback), strings.TrimSpace(m.Attachments[0].Text))
+		if fallback != "" {
+			return s.cleanupMessage(fallback)
+		}
+	}
+
+	shortFieldMaxLen, omitFieldTitles := s.attachmentFormattingOpts()
+	if rawText, ok := formatSlackMsgOpts(m, shortFieldMaxLen, omitFieldTitles); ok {
+		return s.cleanupMessage(rawText)
+	}
+
+	return ""
+}
+
+func (s *Slack) findQuotedPost(ctx context.Context, channelID, postID, ts string, msgs []slack.Message) *bridge.QuotedPost {
+	for i := range msgs {
+		m := &msgs[i]
+		if m.Timestamp != ts {
+			continue
+		}
+
+		rootTS := ts
+		parentID := ""
+
+		if m.ThreadTimestamp != "" && m.ThreadTimestamp != ts {
+			rootTS = m.ThreadTimestamp
+			parentID = encodeSlackID(channelID, m.ThreadTimestamp)
+		}
+
+		text := s.formatQuotedPostText(&m.Msg)
+		author := s.msgAuthorGhost(ctx, &m.Msg)
+		s.cachePost(channelID, ts, rootTS, author, text)
+
+		return &bridge.QuotedPost{
+			ID:       postID,
+			ParentID: parentID,
+			Text:     text,
+			Author:   author,
+		}
+	}
+
+	return nil
+}
+
+func (s *Slack) cachedThreadRootTS(channelID, ts string) string {
+	if s.msgThreadRootCache == nil {
+		return ts
+	}
+
+	if rootTS, ok := s.msgThreadRootCache.Get(encodeSlackID(channelID, ts)); ok && rootTS != "" {
+		return rootTS
+	}
+
+	return ts
+}
+
 func (s *Slack) GetPost(ctx context.Context, _, postID string) (*bridge.QuotedPost, error) {
 	channelID, ts, ok := decodeSlackID(postID)
 	if !ok {
@@ -1302,35 +1389,35 @@ func (s *Slack) GetPost(ctx context.Context, _, postID string) (*bridge.QuotedPo
 		}, nil
 	}
 
-	rootTS := s.resolveThreadRoot(ctx, channelID, ts)
+	if s.sc == nil {
+		return nil, errors.New("slack client not initialized")
+	}
 
-	msgs, err := s.sc.GetConversationReplies(ctx, channelID, rootTS)
+	lookupTS := s.cachedThreadRootTS(channelID, ts)
+
+	msgs, err := s.sc.GetConversationReplies(ctx, channelID, lookupTS)
 	if err != nil {
 		return nil, err
 	}
 
-	for i := range msgs {
-		m := &msgs[i]
-		if m.Timestamp != ts {
-			continue
-		}
+	if quoted := s.findQuotedPost(ctx, channelID, postID, ts, msgs); quoted != nil {
+		return quoted, nil
+	}
 
-		parentID := ""
-		if m.ThreadTimestamp != "" && m.ThreadTimestamp != ts {
-			parentID = encodeSlackID(channelID, m.ThreadTimestamp)
-		}
+	if lookupTS != ts || len(msgs) == 0 || msgs[0].ThreadTimestamp == "" || msgs[0].ThreadTimestamp == ts {
+		return nil, errors.New("post not found: " + postID)
+	}
 
-		text := s.cleanupMessage(m.Text)
-		if text == "" && len(m.Attachments) > 0 {
-			text = firstNonEmpty(m.Attachments[0].Fallback, m.Attachments[0].Text)
-		}
+	rootTS := msgs[0].ThreadTimestamp
+	s.cacheThreadRoot(channelID, ts, rootTS)
 
-		return &bridge.QuotedPost{
-			ID:       postID,
-			ParentID: parentID,
-			Text:     text,
-			Author:   s.msgAuthorGhost(ctx, &m.Msg),
-		}, nil
+	msgs, err = s.sc.GetConversationReplies(ctx, channelID, rootTS)
+	if err != nil {
+		return nil, err
+	}
+
+	if quoted := s.findQuotedPost(ctx, channelID, postID, ts, msgs); quoted != nil {
+		return quoted, nil
 	}
 
 	return nil, errors.New("post not found: " + postID)
@@ -1419,7 +1506,7 @@ func (s *Slack) allowedLogin() error {
 	return nil
 }
 
-func (s *Slack) loginToSlack() (*slackclient.Client, error) {
+func (s *Slack) loginToSlack(ourlog *logrus.Logger) (*slackclient.Client, error) {
 	rc := s.cfg.Current()
 
 	sc := slackclient.New(slackclient.Credentials{
@@ -1431,15 +1518,9 @@ func (s *Slack) loginToSlack() (*slackclient.Client, error) {
 	})
 	sc.LazyPublicChannels = true
 
-	if rc.Debug {
-		sc.SetLogLevel("debug")
-		sc.SetLogAPICalls("warn")
-	}
-
-	if rc.Trace {
-		sc.SetLogLevel("trace")
-		sc.SetLogAPICalls("trace")
-	}
+	// Configure logging before Login() and launching handleSlack so log level
+	// writes never race with concurrent client goroutines.
+	configureBridgeLogging(ourlog, sc, rc)
 
 	err := sc.Login()
 	if err != nil {
@@ -2504,29 +2585,38 @@ func formatDeletedSlackMsg(rc *config.RuntimeConfig, origMsg, replySuffix string
 	return utils.AppendMessageSuffix(summary+replySuffix, slackActionSuffix(unicode, subTypeMessageDeleted))
 }
 
-func (s *Slack) cachedMessageUser(rmsg *slack.MessageEvent, userID string) *slack.User {
-	if userID == "" || rmsg.SubType == subTypeBotMessage || rmsg.SubType == subTypeMessageDeleted {
+func (s *Slack) cachedMessageUser(rmsg *slack.MessageEvent, userID string, isBot bool) *slack.User {
+	if userID == "" || isBot || rmsg.SubType == subTypeMessageDeleted {
 		return nil
 	}
 
 	return s.sc.GetUser(userID)
 }
 
-func (s *Slack) resolveSlackPostGhost(rmsg *slack.MessageEvent) (*bridge.UserInfo, bool) {
-	isDM := strings.HasPrefix(rmsg.Channel, "D")
-	userID := rmsg.User
-
+func classifySlackMessageAuthor(rmsg *slack.MessageEvent) (string, bool, bool) {
+	effective := &rmsg.Msg
 	if rmsg.SubType == subTypeMessageChanged && rmsg.SubMessage != nil {
-		userID = rmsg.SubMessage.User
+		effective = rmsg.SubMessage
 	}
 
-	isSlackbot := userID == slackbotUserID || (rmsg.SubType == subTypeBotMessage && rmsg.BotID == "B01" && rmsg.Username == "")
+	userID := effective.User
+	isBot := effective.SubType == subTypeBotMessage ||
+		(userID == "" && (effective.BotID != "" || effective.Username != "" || effective.BotProfile != nil))
+	isSlackbot := userID == slackbotUserID ||
+		(effective.SubType == subTypeBotMessage && effective.BotID == "B01" && effective.Username == "")
+
+	return userID, isBot, isSlackbot
+}
+
+func (s *Slack) resolveSlackPostGhost(rmsg *slack.MessageEvent) (*bridge.UserInfo, bool) {
+	isDM := strings.HasPrefix(rmsg.Channel, "D")
+	userID, isBot, isSlackbot := classifySlackMessageAuthor(rmsg)
 
 	if !isDM && isSlackbot {
 		return &bridge.UserInfo{Nick: systemUser}, true
 	}
 
-	if cached := s.cachedMessageUser(rmsg, userID); cached != nil {
+	if cached := s.cachedMessageUser(rmsg, userID, isBot); cached != nil {
 		return s.createUser(cached), true
 	}
 
@@ -2536,7 +2626,7 @@ func (s *Slack) resolveSlackPostGhost(rmsg *slack.MessageEvent) (*bridge.UserInf
 		return nil, false
 	}
 
-	if rmsg.SubType != subTypeBotMessage && suser != nil && suser.ID != "" {
+	if !isBot && suser != nil && suser.ID != "" {
 		s.sc.UpdateUser(*suser)
 	}
 
@@ -2874,6 +2964,45 @@ func firstNonEmpty(values ...string) string {
 	return ""
 }
 
+func (s *Slack) claimSlackNick(userID, nick string) string {
+	lower := strings.ToLower(nick)
+
+	s.RLock()
+	owner, taken := s.userByNick[lower]
+	s.RUnlock()
+
+	if taken && owner == userID {
+		return nick
+	}
+
+	s.Lock()
+	defer s.Unlock()
+
+	if s.userByNick == nil {
+		s.userByNick = make(map[string]string)
+	}
+
+	if s.nickByUser == nil {
+		s.nickByUser = make(map[string]string)
+	}
+
+	if owner, taken = s.userByNick[lower]; taken && owner != userID {
+		nick += "-" + strings.ToLower(userID)
+		lower = strings.ToLower(nick)
+	}
+
+	if oldLower, ok := s.nickByUser[userID]; ok && oldLower != lower {
+		if s.userByNick[oldLower] == userID {
+			delete(s.userByNick, oldLower)
+		}
+	}
+
+	s.userByNick[lower] = userID
+	s.nickByUser[userID] = lower
+
+	return nick
+}
+
 func (s *Slack) resolveSlackNick(slackuser *slack.User, rc *config.RuntimeConfig) string {
 	realName := slackuser.RealName
 	if realName == "" {
@@ -2904,27 +3033,7 @@ func (s *Slack) resolveSlackNick(slackuser *slack.User, rc *config.RuntimeConfig
 		nick += "-" + strings.ToLower(slackuser.ID)
 	}
 
-	lower := strings.ToLower(nick)
-
-	s.RLock()
-	owner, taken := s.userByNick[lower]
-	s.RUnlock()
-
-	if taken && owner == slackuser.ID {
-		return nick
-	}
-
-	s.Lock()
-	defer s.Unlock()
-
-	if owner, taken = s.userByNick[lower]; taken && owner != slackuser.ID {
-		nick += "-" + strings.ToLower(slackuser.ID)
-		lower = strings.ToLower(nick)
-	}
-
-	s.userByNick[lower] = slackuser.ID
-
-	return nick
+	return s.claimSlackNick(slackuser.ID, nick)
 }
 
 func slackMentionKeys(slackuser *slack.User, nick string) []string {
@@ -3363,6 +3472,25 @@ func (s *Slack) NormalizePostID(msgID string) string {
 	return ""
 }
 
+func (s *Slack) allowSendTyping(target string, now int64) bool {
+	const typingDebounceSec = 4
+
+	s.typingMu.Lock()
+	defer s.typingMu.Unlock()
+
+	if s.lastTypingSent == nil {
+		s.lastTypingSent, _ = lru.New[string, int64](slackTypingCacheSize)
+	}
+
+	if last, ok := s.lastTypingSent.Get(target); ok && now-last < typingDebounceSec {
+		return false
+	}
+
+	s.lastTypingSent.Add(target, now)
+
+	return true
+}
+
 func (s *Slack) SendTyping(ctx context.Context, channelName string) {
 	if !s.Connected() || s.sc == nil {
 		return
@@ -3373,22 +3501,7 @@ func (s *Slack) SendTyping(ctx context.Context, channelName string) {
 		return
 	}
 
-	const typingDebounceSec = 4
-
-	lastVal, ok := s.lastTypingSent.Load(channelName)
-	if !ok {
-		lastVal, _ = s.lastTypingSent.LoadOrStore(channelName, new(atomic.Int64))
-	}
-
-	lastPtr, ok := lastVal.(*atomic.Int64)
-	if !ok {
-		return
-	}
-
-	now := time.Now().Unix()
-	last := lastPtr.Load()
-
-	if now-last < typingDebounceSec || !lastPtr.CompareAndSwap(last, now) {
+	if !s.allowSendTyping(channelName, time.Now().Unix()) {
 		return
 	}
 

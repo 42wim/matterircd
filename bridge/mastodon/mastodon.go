@@ -1,6 +1,7 @@
 package mastodon
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"crypto/tls"
@@ -11,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"golang.org/x/net/html"
 
@@ -21,31 +23,61 @@ import (
 	logger "github.com/sirupsen/logrus"
 )
 
+const (
+	mastodonVerifyTimeout      = 30 * time.Second
+	mastodonInitialBackoff     = time.Second
+	mastodonMaxBackoff         = 60 * time.Second
+	mastodonStreamDrainTimeout = 30 * time.Second
+)
+
 type Mastodon struct {
 	sync.RWMutex
 
 	mc                   *mastodon.Client
+	me                   *mastodon.Account
 	connected            atomic.Bool
 	credentials          bridge.Credentials
 	eventChan            chan *bridge.Event
 	eventChanIn          chan mastodon.Event
 	onConnect            func()
+	onWsError            func(error)
 	ctx                  context.Context //nolint:containedctx
 	cancel               context.CancelFunc
 	logoutOnce           sync.Once
+	drainOnce            sync.Once
 	unregisterReloadHook func()
 	serverHost           string
+	initialBackoff       time.Duration
+	maxBackoff           time.Duration
+	drainTimeout         time.Duration
 
 	cfg *config.Config
 }
 
-func New(cfg *config.Config, cred bridge.Credentials, eventChan chan *bridge.Event, onConnect func()) (bridge.Bridger, error) {
+func applyMastodonLogLevel(rc *config.RuntimeConfig) {
+	switch {
+	case rc.Trace:
+		logger.SetLevel(logger.TraceLevel)
+	case rc.Debug:
+		logger.SetLevel(logger.DebugLevel)
+	default:
+		logger.SetLevel(logger.InfoLevel)
+	}
+}
+
+func New(cfg *config.Config, cred bridge.Credentials, eventChan chan *bridge.Event, onConnect func(), onWsError ...func(error)) (bridge.Bridger, error) {
 	ctx, cancel := context.WithCancel(context.Background())
+
+	var wsErrCb func(error)
+	if len(onWsError) > 0 {
+		wsErrCb = onWsError[0]
+	}
 
 	m := &Mastodon{
 		credentials: cred,
 		eventChan:   eventChan,
 		onConnect:   onConnect,
+		onWsError:   wsErrCb,
 		ctx:         ctx,
 		cancel:      cancel,
 		cfg:         cfg,
@@ -54,14 +86,7 @@ func New(cfg *config.Config, cred bridge.Credentials, eventChan chan *bridge.Eve
 	rc := cfg.Current()
 
 	logger.SetFormatter(&logger.TextFormatter{FullTimestamp: true})
-
-	if rc.Debug {
-		logger.SetLevel(logger.DebugLevel)
-	}
-
-	if rc.Trace {
-		logger.SetLevel(logger.TraceLevel)
-	}
+	applyMastodonLogLevel(rc)
 
 	mc, err := m.loginToMastodon()
 	if err != nil {
@@ -70,32 +95,17 @@ func New(cfg *config.Config, cred bridge.Credentials, eventChan chan *bridge.Eve
 		return nil, err
 	}
 
-	// Helper closure to set bridge levels
-	setBridgeLogLevels := func(rc *config.RuntimeConfig) {
-		switch {
-		case rc.Trace:
-			logger.SetLevel(logger.TraceLevel)
-		case rc.Debug:
-			logger.SetLevel(logger.DebugLevel)
-		default:
-			logger.SetLevel(logger.InfoLevel)
-		}
-	}
-
-	// Set initial log level
-	setBridgeLogLevels(rc)
-
 	// Register hook to update live on reloads
-	m.unregisterReloadHook = cfg.RegisterReloadHook(func(newRC *config.RuntimeConfig) {
-		setBridgeLogLevels(newRC)
-	})
+	m.unregisterReloadHook = cfg.RegisterReloadHook(applyMastodonLogLevel)
 
 	m.mc = mc
+	m.connected.Store(true)
 
 	go m.handleMastodon()
-	go m.onConnect()
 
-	m.connected.Store(true)
+	if m.onConnect != nil {
+		go m.onConnect()
+	}
 
 	return m, nil
 }
@@ -136,6 +146,8 @@ func (m *Mastodon) Logout(ctx context.Context) error {
 		if m.cancel != nil {
 			m.cancel()
 		}
+
+		m.drainEventChanIn()
 	})
 
 	return nil
@@ -263,6 +275,18 @@ func (m *Mastodon) GetUserCount() int {
 }
 
 func (m *Mastodon) GetMe() *bridge.UserInfo {
+	m.RLock()
+	me := m.me
+	m.RUnlock()
+
+	if me != nil && me.Username != "" {
+		info := m.createUser(me)
+		info.Ghost = false
+		info.Me = true
+
+		return info
+	}
+
 	return &bridge.UserInfo{Nick: "me", Username: "me", Me: true, User: "me"}
 }
 
@@ -345,6 +369,22 @@ func (m *Mastodon) loginToMastodon() (*mastodon.Client, error) {
 		streamCtx = context.Background()
 	}
 
+	verifyCtx, verifyCancel := context.WithTimeout(streamCtx, mastodonVerifyTimeout)
+	defer verifyCancel()
+
+	account, err := mc.GetAccountCurrentUser(verifyCtx)
+	if err != nil {
+		if isMastodonAuthError(err) {
+			return nil, bridge.WrapAuthExpired(err)
+		}
+
+		return nil, fmt.Errorf("mastodon credential verification failed: %w", err)
+	}
+
+	m.Lock()
+	m.me = account
+	m.Unlock()
+
 	// events, err := mc.StreamingPublic(streamCtx, false)
 	events, err := mc.StreamingUser(streamCtx)
 	if err != nil {
@@ -356,11 +396,98 @@ func (m *Mastodon) loginToMastodon() (*mastodon.Client, error) {
 	return mc, nil
 }
 
+func isMastodonAuthError(err error) bool {
+	if err == nil {
+		return false
+	}
+
+	if errors.Is(err, bridge.ErrAuthExpired) {
+		return true
+	}
+
+	if apiErr, ok := errors.AsType[*mastodon.APIError](err); ok {
+		return apiErr.StatusCode == http.StatusUnauthorized || apiErr.StatusCode == http.StatusForbidden
+	}
+
+	return false
+}
+
+func (m *Mastodon) notifyWsError(err error) {
+	if m.onWsError != nil {
+		m.onWsError(err)
+	}
+}
+
+func (m *Mastodon) drainEventChanIn() {
+	ch := m.eventChanIn
+	if ch == nil {
+		return
+	}
+
+	m.drainOnce.Do(func() {
+		timeout := m.drainTimeout
+		if timeout <= 0 {
+			timeout = mastodonStreamDrainTimeout
+		}
+
+		go func() {
+			timer := time.NewTimer(timeout)
+			defer timer.Stop()
+
+			for {
+				select {
+				case _, ok := <-ch:
+					if !ok {
+						return
+					}
+				case <-timer.C:
+					return
+				}
+			}
+		}()
+	})
+}
+
+func (m *Mastodon) streamBackoffBounds() (time.Duration, time.Duration) {
+	baseBackoff := m.initialBackoff
+	if baseBackoff <= 0 {
+		baseBackoff = mastodonInitialBackoff
+	}
+
+	maxBackoff := m.maxBackoff
+	if maxBackoff <= 0 {
+		maxBackoff = mastodonMaxBackoff
+	}
+
+	return baseBackoff, maxBackoff
+}
+
+func (m *Mastodon) dispatchMastodonEvent(event mastodon.Event) {
+	if !m.connected.Swap(true) && m.onConnect != nil {
+		go m.onConnect()
+	}
+
+	switch event := event.(type) {
+	case *mastodon.UpdateEvent:
+		m.handleMastodonUpdate(event)
+	case *mastodon.NotificationEvent:
+		m.handleMastodonNotification(event)
+		/*				case *mastodon.DeleteEvent:
+						m.handleMastodonDelete(event)
+		*/
+	}
+}
+
 func (m *Mastodon) handleMastodon() {
+	defer m.drainEventChanIn()
+
 	var ctxDone <-chan struct{}
 	if m.ctx != nil {
 		ctxDone = m.ctx.Done()
 	}
+
+	baseBackoff, maxBackoff := m.streamBackoffBounds()
+	backoff := baseBackoff
 
 	for {
 		select {
@@ -371,20 +498,71 @@ func (m *Mastodon) handleMastodon() {
 				return
 			}
 
+			if m.ctx != nil && m.ctx.Err() != nil {
+				return
+			}
+
 			if logger.IsLevelEnabled(logger.TraceLevel) {
 				logger.Tracef("handleMastodon %s", spew.Sdump(event))
 			}
 
-			switch event := event.(type) {
-			case *mastodon.UpdateEvent:
-				m.handleMastodonUpdate(event)
-			case *mastodon.NotificationEvent:
-				m.handleMastodonNotification(event)
-				/*				case *mastodon.DeleteEvent:
-								m.handleMastodonDelete(event)
-				*/
+			if errEv, isErr := event.(*mastodon.ErrorEvent); isErr {
+				stop, nextBackoff := m.handleStreamError(errEv.Err, ctxDone, backoff, maxBackoff)
+				if stop {
+					return
+				}
+
+				backoff = nextBackoff
+
+				continue
 			}
+
+			backoff = baseBackoff
+
+			m.dispatchMastodonEvent(event)
 		}
+	}
+}
+
+func (m *Mastodon) handleStreamError(err error, ctxDone <-chan struct{}, backoff, maxBackoff time.Duration) (bool, time.Duration) {
+	if isMastodonAuthError(err) {
+		logger.Errorf("mastodon stream authentication error: %v", err)
+		m.connected.Store(false)
+		m.notifyWsError(bridge.WrapAuthExpired(err))
+
+		if m.cancel != nil {
+			m.cancel()
+		}
+
+		return true, backoff
+	}
+
+	logger.Warnf("mastodon stream error (retrying in %s): %v", backoff, err)
+
+	if m.connected.Swap(false) {
+		m.notifyWsError(err)
+	}
+
+	timer := time.NewTimer(backoff)
+	defer timer.Stop()
+
+	select {
+	case <-ctxDone:
+		return true, backoff
+	case <-timer.C:
+	}
+
+	nextBackoff := min(backoff*2, maxBackoff)
+
+	return false, nextBackoff
+}
+
+func isBlockBreakTag(tagName []byte) bool {
+	switch string(tagName) {
+	case "p", "div", "li", "blockquote":
+		return true
+	default:
+		return false
 	}
 }
 
@@ -393,7 +571,11 @@ func stripHTMLTags(s string) string {
 		return s
 	}
 
-	var b strings.Builder
+	var (
+		b         strings.Builder
+		needBreak bool
+	)
+
 	b.Grow(len(s))
 
 	z := html.NewTokenizer(strings.NewReader(s))
@@ -404,8 +586,35 @@ func stripHTMLTags(s string) string {
 			break
 		}
 
-		if tt == html.TextToken {
-			b.Write(z.Text())
+		switch tt {
+		case html.TextToken:
+			text := z.Text()
+			if needBreak {
+				text = bytes.TrimLeft(text, "\r\n")
+				if len(text) == 0 {
+					continue
+				}
+
+				if b.Len() > 0 {
+					b.WriteByte('\n')
+				}
+
+				needBreak = false
+			}
+
+			b.Write(text)
+		case html.StartTagToken, html.SelfClosingTagToken:
+			tagName, _ := z.TagName()
+			if string(tagName) == "br" {
+				b.WriteByte('\n')
+
+				needBreak = false
+			}
+		case html.EndTagToken:
+			tagName, _ := z.TagName()
+			if isBlockBreakTag(tagName) && b.Len() > 0 {
+				needBreak = true
+			}
 		}
 	}
 
@@ -444,6 +653,62 @@ func (m *Mastodon) handleMastodonNotification(event *mastodon.NotificationEvent)
 	}
 }
 
+func formatMastodonStatus(s *mastodon.Status) []string {
+	if s == nil {
+		return nil
+	}
+
+	var boostPrefix string
+
+	target := s
+	if s.Reblog != nil {
+		target = s.Reblog
+
+		acct := cmp.Or(target.Account.Acct, target.Account.Username)
+		if acct != "" {
+			boostPrefix = fmt.Sprintf("RT @%s: ", acct)
+		} else {
+			boostPrefix = "RT: "
+		}
+	}
+
+	var lines []string
+
+	if spoiler := strings.TrimSpace(strings.Join(strings.Fields(target.SpoilerText), " ")); spoiler != "" {
+		lines = append(lines, fmt.Sprintf("[CW: %s]", spoiler))
+	}
+
+	if body := strings.TrimSpace(stripHTMLTags(target.Content)); body != "" {
+		for line := range strings.SplitSeq(body, "\n") {
+			lines = append(lines, line)
+		}
+	}
+
+	for _, att := range target.MediaAttachments {
+		mediaURL := cmp.Or(att.URL, att.RemoteURL, att.PreviewURL, att.TextURL)
+		if mediaURL == "" {
+			continue
+		}
+
+		mediaType := cmp.Or(att.Type, "media")
+		if desc := strings.TrimSpace(strings.Join(strings.Fields(att.Description), " ")); desc != "" {
+			lines = append(lines, fmt.Sprintf("[%s: %s] %s", mediaType, desc, mediaURL))
+		} else {
+			lines = append(lines, fmt.Sprintf("[%s] %s", mediaType, mediaURL))
+		}
+	}
+
+	if len(lines) == 0 {
+		return nil
+	}
+
+	if boostPrefix != "" {
+		lines[0] = boostPrefix + lines[0]
+	}
+
+	return lines
+}
+
 func (m *Mastodon) handleMastodonUpdate(event *mastodon.UpdateEvent) {
 	if event.Status == nil {
 		return
@@ -453,25 +718,17 @@ func (m *Mastodon) handleMastodonUpdate(event *mastodon.UpdateEvent) {
 		logger.Tracef("handleMastodonUpdate %s", spew.Sdump(event))
 	}
 
-	s := event.Status
-	if s.Content == "" {
+	lines := formatMastodonStatus(event.Status)
+	if len(lines) == 0 {
 		return
 	}
 
-	ghost := m.createUser(&s.Account)
-	content := stripHTMLTags(s.Content)
+	ghost := m.createUser(&event.Status.Account)
 
 	const channelID = "mastodon"
 
-	for {
-		line, rest, found := strings.Cut(content, "\n")
+	for _, line := range lines {
 		m.sendPublicMessage(ghost, line, channelID)
-
-		if !found {
-			break
-		}
-
-		content = rest
 	}
 }
 

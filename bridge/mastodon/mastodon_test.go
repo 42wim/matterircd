@@ -2,11 +2,20 @@ package mastodon
 
 import (
 	"context"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/42wim/matterircd/bridge"
+	"github.com/42wim/matterircd/config"
 	"github.com/mattn/go-mastodon"
+	"github.com/spf13/pflag"
 	"github.com/stretchr/testify/assert"
 )
 
@@ -105,4 +114,267 @@ func TestMastodonHandleUpdateAndCreateUser(t *testing.T) {
 	localUser := m.createUser(&mastodon.Account{Username: "bob", Acct: "bob"})
 	assert.Equal(t, "bob", localUser.Nick)
 	assert.Equal(t, "mastodon.example", localUser.Host)
+}
+
+func TestMastodonLogoutDrainsUnbufferedStreamSender(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	evIn := make(chan mastodon.Event)
+	producerDone := make(chan struct{})
+
+	// Simulate go-mastodon's streaming goroutine blocking on q <- &ErrorEvent{err}
+	// after ctx cancellation before closing resp.Body and q.
+	go func() {
+		defer close(producerDone)
+		defer close(evIn)
+
+		<-ctx.Done()
+
+		evIn <- &mastodon.ErrorEvent{Err: ctx.Err()}
+	}()
+
+	m := &Mastodon{
+		ctx:          ctx,
+		cancel:       cancel,
+		eventChan:    make(chan *bridge.Event, 4),
+		eventChanIn:  evIn,
+		drainTimeout: 2 * time.Second,
+	}
+	m.connected.Store(true)
+
+	loopDone := make(chan struct{})
+
+	go func() {
+		defer close(loopDone)
+
+		m.handleMastodon()
+	}()
+
+	err := m.Logout(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	select {
+	case <-loopDone:
+	case <-time.After(time.Second):
+		t.Fatal("handleMastodon did not exit after Logout")
+	}
+
+	select {
+	case <-producerDone:
+	case <-time.After(time.Second):
+		t.Fatal("streaming producer goroutine remained blocked on unbuffered eventChanIn")
+	}
+}
+
+func TestMastodonHandleStreamErrorAuthExpiredAndBackoff(t *testing.T) {
+	t.Run("auth expired cancels stream and wraps ErrAuthExpired", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		evIn := make(chan mastodon.Event, 2)
+		errCh := make(chan error, 1)
+
+		m := &Mastodon{
+			ctx:            ctx,
+			cancel:         cancel,
+			eventChan:      make(chan *bridge.Event, 4),
+			eventChanIn:    evIn,
+			initialBackoff: 5 * time.Millisecond,
+			maxBackoff:     20 * time.Millisecond,
+			onWsError: func(err error) {
+				errCh <- err
+			},
+		}
+		m.connected.Store(true)
+
+		done := make(chan struct{})
+
+		go func() {
+			defer close(done)
+
+			m.handleMastodon()
+		}()
+
+		evIn <- &mastodon.ErrorEvent{Err: &mastodon.APIError{StatusCode: http.StatusUnauthorized, Message: "invalid token"}}
+
+		close(evIn)
+
+		select {
+		case gotErr := <-errCh:
+			if !errors.Is(gotErr, bridge.ErrAuthExpired) {
+				t.Fatalf("expected ErrAuthExpired, got %v", gotErr)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("expected auth expired callback")
+		}
+
+		select {
+		case <-done:
+		case <-time.After(time.Second):
+			t.Fatal("handleMastodon did not stop on auth expiry")
+		}
+
+		assert.False(t, m.Connected())
+		assert.Error(t, ctx.Err())
+	})
+
+	t.Run("transient error backs off and notifies reconnect on next event", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		evIn := make(chan mastodon.Event)
+		wsErrs := make(chan error, 4)
+
+		var reconnects atomic.Int32
+
+		m := &Mastodon{
+			ctx:            ctx,
+			cancel:         cancel,
+			eventChan:      make(chan *bridge.Event, 4),
+			eventChanIn:    evIn,
+			initialBackoff: 20 * time.Millisecond,
+			maxBackoff:     40 * time.Millisecond,
+			onConnect: func() {
+				reconnects.Add(1)
+			},
+			onWsError: func(err error) {
+				wsErrs <- err
+			},
+		}
+		m.connected.Store(true)
+
+		done := make(chan struct{})
+
+		go func() {
+			defer close(done)
+
+			m.handleMastodon()
+		}()
+
+		start := time.Now()
+
+		evIn <- &mastodon.ErrorEvent{Err: errors.New("temporary EOF")}
+
+		evIn <- &mastodon.ErrorEvent{Err: errors.New("temporary EOF 2")}
+
+		assert.GreaterOrEqual(t, time.Since(start), 15*time.Millisecond)
+		assert.False(t, m.Connected())
+		assert.Len(t, wsErrs, 1)
+
+		evIn <- &mastodon.UpdateEvent{
+			Status: &mastodon.Status{
+				Account: mastodon.Account{Username: "alice", Acct: "alice"},
+				Content: "<p>back online</p>",
+			},
+		}
+
+		close(evIn)
+
+		select {
+		case <-done:
+		case <-time.After(time.Second):
+			t.Fatal("handleMastodon did not exit after channel close")
+		}
+
+		assert.True(t, m.Connected())
+		assert.Eventually(t, func() bool {
+			return reconnects.Load() == 1
+		}, time.Second, 5*time.Millisecond)
+	})
+}
+
+func TestMastodonLoginVerifiesCredentials(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v1/accounts/verify_credentials" {
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte(`{"error":"The access token is invalid"}`))
+
+			return
+		}
+
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+
+	cfgPath := filepath.Join(t.TempDir(), "matterircd.toml")
+	cfgContent := fmt.Sprintf("[mastodon]\nDefaultServer = %q\nAccessToken = \"bad-token\"\n", srv.URL)
+
+	err := os.WriteFile(cfgPath, []byte(cfgContent), 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := config.Load(cfgPath, pflag.NewFlagSet("test", pflag.ContinueOnError))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	_, err = New(cfg, bridge.Credentials{}, make(chan *bridge.Event, 4), nil)
+	assert.ErrorIs(t, err, bridge.ErrAuthExpired)
+}
+
+func TestMastodonStatusFormattingBoostMediaCWAndHTML(t *testing.T) {
+	assert.Equal(t, "First\nSecond", stripHTMLTags("<p>First</p><p>Second</p>"))
+	assert.Equal(t, "Line 1\nLine 2", stripHTMLTags("<p>Line 1<br/>Line 2</p>"))
+
+	evCh := make(chan *bridge.Event, 8)
+	m := &Mastodon{
+		eventChan:  evCh,
+		serverHost: "mastodon.example",
+	}
+
+	// Boost with CW, multi-paragraph body, and media attachment.
+	m.handleMastodonUpdate(&mastodon.UpdateEvent{
+		Status: &mastodon.Status{
+			Account: mastodon.Account{Username: "booster", Acct: "booster"},
+			Content: "",
+			Reblog: &mastodon.Status{
+				Account:     mastodon.Account{Username: "bob", Acct: "bob@remote.example"},
+				SpoilerText: "food pic",
+				Content:     "<p>First</p><p>Second</p>",
+				MediaAttachments: []mastodon.Attachment{
+					{
+						Type:        "image",
+						URL:         "https://cdn.example/ramen.jpg",
+						Description: "Bowl of\nramen",
+					},
+				},
+			},
+		},
+	})
+
+	var got []string
+
+	for len(evCh) > 0 {
+		ev := <-evCh
+		cm, ok := ev.Data.(*bridge.ChannelMessageEvent)
+		assert.True(t, ok)
+		assert.Equal(t, "booster", cm.Sender.Nick)
+		got = append(got, cm.Text)
+	}
+
+	assert.Equal(t, []string{
+		"RT @bob@remote.example: [CW: food pic]",
+		"First",
+		"Second",
+		"[image: Bowl of ramen] https://cdn.example/ramen.jpg",
+	}, got)
+
+	// Media-only post with empty Content still emits attachment URL.
+	m.handleMastodonUpdate(&mastodon.UpdateEvent{
+		Status: &mastodon.Status{
+			Account: mastodon.Account{Username: "alice", Acct: "alice"},
+			Content: "",
+			MediaAttachments: []mastodon.Attachment{
+				{Type: "video", RemoteURL: "https://cdn.example/clip.mp4"},
+			},
+		},
+	})
+
+	assert.Len(t, evCh, 1)
+	ev := <-evCh
+	cm, ok := ev.Data.(*bridge.ChannelMessageEvent)
+	assert.True(t, ok)
+	assert.Equal(t, "[video] https://cdn.example/clip.mp4", cm.Text)
 }
