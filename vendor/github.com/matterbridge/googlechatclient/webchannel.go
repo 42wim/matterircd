@@ -242,10 +242,12 @@ func (c *Client) runWebChannelSession(ctx context.Context, reconnecting bool) er
 
 	keepaliveErrCh := make(chan error, 1)
 
-	go c.runWebChannelKeepalive(sessionCtx, cancel, sess, keepaliveErrCh)
+	c.wg.Go(func() {
+		c.runWebChannelKeepalive(sessionCtx, cancel, sess, keepaliveErrCh)
+	})
 
 	streamErr := c.streamWebChannelLoop(sessionCtx, sess, keepaliveErrCh)
-	c.markStreamDisconnected(streamErr)
+	c.markStreamDisconnected(ctx, streamErr)
 
 	return streamErr
 }
@@ -365,6 +367,8 @@ func (c *Client) notifyDisconnected(err error) {
 		return
 	}
 
+	err = sanitizeRequestError(err)
+
 	c.emitMessage(&Message{
 		Type:      EventDisconnected,
 		Timestamp: time.Now(),
@@ -376,8 +380,12 @@ func (c *Client) notifyDisconnected(err error) {
 	}
 }
 
-func (c *Client) markStreamDisconnected(err error) {
+func (c *Client) markStreamDisconnected(ctx context.Context, err error) {
 	if !c.wsConnected.Swap(false) {
+		return
+	}
+
+	if c.aborted.Load() || c.sessionExpired.Load() || (ctx != nil && ctx.Err() != nil) {
 		return
 	}
 
@@ -429,7 +437,7 @@ func (c *Client) registerWebChannel(ctx context.Context) error {
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return err
+		return sanitizeRequestError(err)
 	}
 
 	defer resp.Body.Close()
@@ -465,7 +473,7 @@ func (c *Client) initWebChannelSID(ctx context.Context) (string, error) {
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return "", err
+		return "", sanitizeRequestError(err)
 	}
 
 	defer resp.Body.Close()
@@ -644,7 +652,7 @@ func (c *Client) sendStreamEvent(ctx context.Context, sess *webChannelSession, k
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return err
+		return sanitizeRequestError(err)
 	}
 
 	defer resp.Body.Close()
@@ -715,6 +723,10 @@ func (c *Client) runWebChannelKeepalive(ctx context.Context, cancel context.Canc
 }
 
 func (c *Client) streamWebChannelLoop(ctx context.Context, sess *webChannelSession, keepaliveErrCh <-chan error) error {
+	const maxFastEmptyPolls = 3
+
+	fastEmptyPolls := 0
+
 	for {
 		select {
 		case <-ctx.Done():
@@ -724,7 +736,9 @@ func (c *Client) streamWebChannelLoop(ctx context.Context, sess *webChannelSessi
 		default:
 		}
 
-		err := c.readWebChannelLongPoll(ctx, sess)
+		pollStart := time.Now()
+
+		hadFrames, err := c.readWebChannelLongPoll(ctx, sess)
 		if err != nil {
 			select {
 			case kErr := <-keepaliveErrCh:
@@ -732,6 +746,15 @@ func (c *Client) streamWebChannelLoop(ctx context.Context, sess *webChannelSessi
 			default:
 				return err
 			}
+		}
+
+		if !hadFrames && time.Since(pollStart) < time.Second {
+			fastEmptyPolls++
+			if fastEmptyPolls >= maxFastEmptyPolls {
+				return errors.New("webchannel long-poll returned repeated empty responses")
+			}
+		} else {
+			fastEmptyPolls = 0
 		}
 	}
 }
@@ -770,7 +793,7 @@ func (c *Client) logWebChannelPollSummary(duration time.Duration, aid int64, sta
 	)
 }
 
-func (c *Client) readWebChannelLongPoll(ctx context.Context, sess *webChannelSession) error {
+func (c *Client) readWebChannelLongPoll(ctx context.Context, sess *webChannelSession) (bool, error) {
 	params := url.Values{}
 	params.Set("VER", webChannelVersion)
 	params.Set("RID", "rpc")
@@ -788,7 +811,7 @@ func (c *Client) readWebChannelLongPoll(ctx context.Context, sess *webChannelSes
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, http.NoBody)
 	if err != nil {
-		return err
+		return false, err
 	}
 
 	c.applyAuthHeaders(req)
@@ -797,7 +820,7 @@ func (c *Client) readWebChannelLongPoll(ctx context.Context, sess *webChannelSes
 
 	resp, err := c.streamClient.Do(req)
 	if err != nil {
-		return err
+		return false, sanitizeRequestError(err)
 	}
 
 	defer resp.Body.Close()
@@ -806,28 +829,37 @@ func (c *Client) readWebChannelLongPoll(ctx context.Context, sess *webChannelSes
 
 	err = c.handleWebChannelHTTPStatus(ctx, "long-poll ", resp, true)
 	if err != nil {
-		return err
+		return false, err
 	}
 
 	var stats webChannelPollStats
 
-	err = c.consumeWebChannelChunks(ctx, sess, resp.Body, &stats)
+	hadFrames, err := c.consumeWebChannelChunks(ctx, sess, resp.Body, &stats)
 	c.logWebChannelPollSummary(time.Since(pollStart), sess.aid.Load(), &stats)
 
-	return err
+	if err != nil {
+		return hadFrames, err
+	}
+
+	if stats.stop > 0 {
+		return hadFrames, errors.New("webchannel control stop received")
+	}
+
+	return hadFrames, nil
 }
 
-func (c *Client) consumeWebChannelChunks(ctx context.Context, sess *webChannelSession, r io.Reader, stats *webChannelPollStats) error {
+func (c *Client) consumeWebChannelChunks(ctx context.Context, sess *webChannelSession, r io.Reader, stats *webChannelPollStats) (bool, error) {
 	reader := bufio.NewReaderSize(r, 64*1024)
+	hadFrames := false
 
 	for ctx.Err() == nil {
 		line, err := reader.ReadString('\n')
 		if err != nil {
 			if errors.Is(err, io.EOF) {
-				return nil
+				return hadFrames, nil
 			}
 
-			return err
+			return hadFrames, err
 		}
 
 		trimmed := strings.TrimSpace(line)
@@ -839,6 +871,9 @@ func (c *Client) consumeWebChannelChunks(ctx context.Context, sess *webChannelSe
 		if parseErr != nil || chunkLen <= 0 || chunkLen > maxWebChannelChunkSize {
 			// Some Google WebChannel responses emit raw JSON without a length prefix.
 			if strings.HasPrefix(trimmed, "[") {
+				hadFrames = true
+
+				c.lastWsActivity.Store(time.Now().UnixNano())
 				c.processWebChannelChunk(sess, []byte(trimmed), stats)
 			}
 
@@ -850,17 +885,19 @@ func (c *Client) consumeWebChannelChunks(ctx context.Context, sess *webChannelSe
 		_, readErr := io.ReadFull(reader, buf)
 		if readErr != nil {
 			if errors.Is(readErr, io.EOF) || errors.Is(readErr, io.ErrUnexpectedEOF) {
-				return nil
+				return hadFrames, nil
 			}
 
-			return readErr
+			return hadFrames, readErr
 		}
+
+		hadFrames = true
 
 		c.lastWsActivity.Store(time.Now().UnixNano())
 		c.processWebChannelChunk(sess, buf, stats)
 	}
 
-	return ctx.Err()
+	return hadFrames, ctx.Err()
 }
 
 func (c *Client) processWebChannelChunk(sess *webChannelSession, raw []byte, stats *webChannelPollStats) {
@@ -1698,7 +1735,7 @@ func (c *Client) handleReadStateBody(ev *protoEvent, body *protoEventBody) {
 func (c *Client) runPollFallback(ctx context.Context) {
 	c.markStreamConnected(ctx, nil, false)
 
-	defer c.markStreamDisconnected(ctx.Err())
+	defer c.markStreamDisconnected(ctx, ctx.Err())
 
 	lastSeen := make(map[string]time.Time)
 	start := time.Now()

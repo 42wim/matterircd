@@ -650,6 +650,7 @@ func (c *Client) GetMessage(ctx context.Context, msgID string) (*Message, error)
 	}
 
 	c.cache.cacheMessage(resp.Message)
+	c.cache.seedSeenMessage(resp.Message)
 
 	return resp.Message, nil
 }
@@ -1376,6 +1377,7 @@ func (c *Client) collectUniqueMessages(dst *[]Message, seen map[string]struct{},
 		}
 
 		c.cache.cacheMessage(m)
+		c.cache.seedSeenMessage(m)
 		c.seedMessageUsers(m)
 
 		if ts := m.Timestamp.Time; !ts.IsZero() && (minTS.IsZero() || ts.Before(minTS)) {
@@ -1490,10 +1492,10 @@ func (c *Client) doJSONAttempt(ctx context.Context, method, endpoint, target str
 		return 0, readErr
 	}
 
-	return c.handleJSONResponse(method, endpoint, resp, respBytes, out, attempt)
+	return c.handleJSONResponse(ctx, method, endpoint, resp, respBytes, out, authenticated, attempt)
 }
 
-func (c *Client) handleJSONResponse(method, endpoint string, resp *http.Response, respBytes []byte, out any, attempt int) (time.Duration, error) {
+func (c *Client) handleJSONResponse(ctx context.Context, method, endpoint string, resp *http.Response, respBytes []byte, out any, authenticated bool, attempt int) (time.Duration, error) {
 	if resp.StatusCode == http.StatusTooManyRequests && attempt+1 < maxAPIRetries {
 		wait := rateLimitWait(resp.Header)
 		c.logger.Warnf("%s %s rate-limited (429), retrying in %s", method, endpoint, wait.Round(time.Millisecond))
@@ -1506,7 +1508,7 @@ func (c *Client) handleJSONResponse(method, endpoint string, resp *http.Response
 	}
 
 	if resp.StatusCode >= http.StatusBadRequest {
-		return 0, parseAPIError(resp.StatusCode, respBytes)
+		return c.handleRESTError(ctx, endpoint, resp.StatusCode, respBytes, authenticated, attempt)
 	}
 
 	if out == nil || hasEnvelopeErrorHint(respBytes) {
@@ -1524,6 +1526,40 @@ func (c *Client) handleJSONResponse(method, endpoint string, resp *http.Response
 	}
 
 	return 0, nil
+}
+
+func (c *Client) handleRESTError(ctx context.Context, endpoint string, statusCode int, respBytes []byte, authenticated bool, attempt int) (time.Duration, error) {
+	apiErr := parseAPIError(statusCode, respBytes)
+	if !authenticated || statusCode != http.StatusUnauthorized || !c.ready.Load() || endpoint == "/api/v1/logout" {
+		return 0, apiErr
+	}
+
+	return c.handleRESTUnauthorized(ctx, apiErr, attempt)
+}
+
+func (c *Client) handleRESTUnauthorized(ctx context.Context, apiErr error, attempt int) (time.Duration, error) {
+	if c.isTokenLogin() || c.cred.TwoFactorCode != "" {
+		wrapped := fmt.Errorf("%w: %w", ErrAuthExpired, apiErr)
+		c.handleSessionExpired(wrapped)
+
+		return 0, wrapped
+	}
+
+	if attempt == 0 && ctx.Err() == nil {
+		authErr := c.authenticate(ctx)
+		if authErr == nil {
+			return time.Millisecond, apiErr
+		}
+
+		if isTerminalReauthError(authErr) {
+			wrapped := fmt.Errorf("%w: %w", ErrAuthExpired, authErr)
+			c.handleSessionExpired(wrapped)
+
+			return 0, wrapped
+		}
+	}
+
+	return 0, apiErr
 }
 
 var (

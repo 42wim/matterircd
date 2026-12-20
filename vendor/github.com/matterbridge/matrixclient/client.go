@@ -88,6 +88,8 @@ type Client struct {
 	syncDuration   atomic.Int64 // duration in nanoseconds of the last /sync HTTP request
 	forceRelogin   atomic.Bool
 	sessionExpired atomic.Bool
+	wg             sync.WaitGroup
+	closeOnce      sync.Once
 
 	nameResolved func(roomID id.RoomID, name string) // see WithRoomNameResolved
 	onDisconnect func(err error)                     // see WithOnDisconnect
@@ -222,8 +224,8 @@ func New(ctx context.Context, cred Credentials, h Handler, opts ...Option) (*Cli
 
 	c.connected.Store(true)
 
-	go c.syncLoop()
-	go c.maintainPresence()
+	c.wg.Go(c.syncLoop)
+	c.wg.Go(c.maintainPresence)
 
 	return c, nil
 }
@@ -650,14 +652,17 @@ func (r *readySyncer) Dispatch(ctx context.Context, ev *event.Event) {
 	r.DefaultSyncer.Dispatch(ctx, ev)
 }
 
-// Logout stops syncing.
+// Logout stops syncing and waits for background loops to exit before closing the E2EE store.
 func (c *Client) Logout() {
 	c.connected.Store(false)
 	c.cancel()
 	c.stopHoldbacks()
+	c.wg.Wait()
 
 	if c.crypto != nil {
-		_ = c.crypto.Close()
+		c.closeOnce.Do(func() {
+			_ = c.crypto.Close()
+		})
 	}
 }
 

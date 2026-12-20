@@ -69,8 +69,7 @@ func (c *Client) handleSignalEvent(evt events.SignalEvent) bool {
 	case *events.DeleteForMe:
 		c.handleDeleteForMe(e)
 	case *events.LoggedOut:
-		c.connected.Store(false)
-		c.emit(&Message{Type: EventLoggedOut, Err: e.Error})
+		c.handleSessionLoggedOut(e.Error)
 	}
 
 	return true

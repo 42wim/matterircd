@@ -52,10 +52,11 @@ type Client struct {
 	wg               sync.WaitGroup
 	userPrefetchOnce sync.Once
 
-	connMu         sync.Mutex
-	activeConn     *ddpConn
-	roomDeleteSubs map[string]string
-	roomTypingSubs map[string]string
+	connMu          sync.Mutex
+	activeConn      *ddpConn
+	roomDeleteSubs  map[string]string
+	roomTypingSubs  map[string]string
+	roomSubInFlight map[string]struct{}
 
 	sessionExpired atomic.Bool
 }
@@ -96,21 +97,22 @@ func New(ctx context.Context, cred Credentials, h Handler, opts ...Option) (*Cli
 	clientCtx, cancel := context.WithCancel(ctx)
 
 	c := &Client{
-		cred:           cred,
-		opts:           o,
-		httpURL:        httpURL,
-		wsURL:          wsURL,
-		handler:        h,
-		ctx:            clientCtx,
-		cancel:         cancel,
-		rootLogger:     rootLogger,
-		logger:         rootLogger.WithFields(logrus.Fields{"prefix": "rocketchatclient"}),
-		rootAPILogger:  rootAPILogger,
-		apiLogger:      rootAPILogger.WithFields(logrus.Fields{"prefix": "rocketchatclient: API"}),
-		cache:          cache,
-		eventCh:        make(chan ddpEvent, eventQueueSize),
-		roomDeleteSubs: make(map[string]string),
-		roomTypingSubs: make(map[string]string),
+		cred:            cred,
+		opts:            o,
+		httpURL:         httpURL,
+		wsURL:           wsURL,
+		handler:         h,
+		ctx:             clientCtx,
+		cancel:          cancel,
+		rootLogger:      rootLogger,
+		logger:          rootLogger.WithFields(logrus.Fields{"prefix": "rocketchatclient"}),
+		rootAPILogger:   rootAPILogger,
+		apiLogger:       rootAPILogger.WithFields(logrus.Fields{"prefix": "rocketchatclient: API"}),
+		cache:           cache,
+		eventCh:         make(chan ddpEvent, eventQueueSize),
+		roomDeleteSubs:  make(map[string]string),
+		roomTypingSubs:  make(map[string]string),
+		roomSubInFlight: make(map[string]struct{}),
 	}
 
 	c.httpClient = &http.Client{
@@ -161,15 +163,15 @@ func (c *Client) Logout() {
 	hasAuth := c.userID != "" && c.authToken != ""
 	c.authMu.RUnlock()
 
+	c.cancel()
+	c.wg.Wait()
+
 	if !tokenLogin && hasAuth {
 		logoutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		_ = c.logoutREST(logoutCtx)
 
 		cancel()
 	}
-
-	c.cancel()
-	c.wg.Wait()
 }
 
 // BaseURL returns the normalized HTTP base URL of the connected Rocket.Chat server.

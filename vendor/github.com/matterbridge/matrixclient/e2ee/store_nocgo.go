@@ -33,6 +33,8 @@ func newCryptoHelper(mc *mautrix.Client, cfg Config) (*cryptohelper.CryptoHelper
 		return nil, err
 	}
 
+	rawDB.SetMaxOpenConns(1)
+
 	db, err := dbutil.NewWithDB(rawDB, "sqlite3")
 	if err != nil {
 		_ = rawDB.Close()

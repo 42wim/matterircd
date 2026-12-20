@@ -232,17 +232,25 @@ func (c *Client) GetPresence(ctx context.Context, userID string) (*Presence, err
 		return nil, errors.New("googlechatclient: empty user ID")
 	}
 
-	c.Users.mu.RLock()
-	cached := c.Users.presences[userID]
-	c.Users.mu.RUnlock()
-
-	if cached != nil && time.Since(time.UnixMilli(cached.UpdatedAt)) < presenceCacheTTL {
-		cp := *cached
-
-		return &cp, nil
+	if p := c.cachedPresence(userID, presenceCacheTTL); p != nil {
+		return p, nil
 	}
 
 	return c.GetPresenceFresh(ctx, userID)
+}
+
+func (c *Client) cachedPresence(userID string, ttl time.Duration) *Presence {
+	c.Users.mu.RLock()
+	defer c.Users.mu.RUnlock()
+
+	cached := c.Users.presences[userID]
+	if cached == nil || time.Since(time.UnixMilli(cached.UpdatedAt)) >= ttl {
+		return nil
+	}
+
+	cp := *cached
+
+	return &cp
 }
 
 // GetPresenceFresh queries get_user_presence directly unless the user's cached
@@ -252,14 +260,8 @@ func (c *Client) GetPresenceFresh(ctx context.Context, userID string) (*Presence
 		return nil, errors.New("googlechatclient: empty user ID")
 	}
 
-	c.Users.mu.RLock()
-	cached := c.Users.presences[userID]
-	c.Users.mu.RUnlock()
-
-	if cached != nil && time.Since(time.UnixMilli(cached.UpdatedAt)) < freshStatusMinInterval {
-		cp := *cached
-
-		return &cp, nil
+	if p := c.cachedPresence(userID, freshStatusMinInterval); p != nil {
+		return p, nil
 	}
 
 	if userID == c.selfUserID() {

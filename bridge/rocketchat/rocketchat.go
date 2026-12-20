@@ -1698,7 +1698,7 @@ func (r *RocketChat) Logout(ctx context.Context) error {
 		r.cancel()
 
 		if r.rc != nil {
-			r.rc.Logout()
+			r.rc.Logout() //nolint:contextcheck // rocketchatclient.Logout manages its own teardown timeout.
 		}
 
 		r.purgeCaches()

@@ -269,34 +269,19 @@ func (sc *stateCache) seedUserRef(ref UserRef) {
 	sc.usersByName[u.Username] = u
 }
 
-func (sc *stateCache) updateUserPresence(userID, username, status, statusText string) (string, bool) {
+func (sc *stateCache) updateUserPresence(userID, username, status, statusText string, hasStatusText bool) (string, bool) {
+	if userID == "" {
+		return "", false
+	}
+
 	sc.mu.Lock()
 	defer sc.mu.Unlock()
 
+	// Ignore unknown users from the global stream-notify-logged firehose so large
+	// servers do not grow usersByID/usersByName/lastActivity unboundedly.
 	u, ok := sc.usersByID[userID]
 	if !ok {
-		if userID == "" {
-			return "", false
-		}
-
-		u = &User{
-			ID:         userID,
-			Username:   username,
-			Status:     status,
-			StatusText: statusText,
-			Active:     true,
-		}
-		sc.usersByID[userID] = u
-
-		if username != "" {
-			sc.usersByName[username] = u
-		}
-
-		if status == StatusOnline {
-			sc.recordActivityLocked(userID, time.Now().UnixMilli())
-		}
-
-		return "", true
+		return "", false
 	}
 
 	prev := u.Status
@@ -306,7 +291,7 @@ func (sc *stateCache) updateUserPresence(userID, username, status, statusText st
 		sc.recordActivityLocked(userID, time.Now().UnixMilli())
 	}
 
-	if statusText != "" {
+	if hasStatusText {
 		u.StatusText = statusText
 	}
 
@@ -332,18 +317,6 @@ func (sc *stateCache) updateUserName(userID, name, username string) {
 
 	u, ok := sc.usersByID[userID]
 	if !ok {
-		u = &User{
-			ID:       userID,
-			Name:     name,
-			Username: username,
-			Active:   true,
-		}
-		sc.usersByID[userID] = u
-
-		if username != "" {
-			sc.usersByName[username] = u
-		}
-
 		return
 	}
 
@@ -817,6 +790,22 @@ func (sc *stateCache) cachedMessage(id string) (*Message, bool) {
 	cp := *msg
 
 	return &cp, true
+}
+
+// seedSeenMessage records a message fetched via REST history/GetMessage if not
+// already tracked, so subsequent reactions/edits on pre-login messages diff
+// against the known state instead of emitting duplicate OnMessage events.
+func (sc *stateCache) seedSeenMessage(msg *Message) {
+	if msg == nil || msg.ID == "" {
+		return
+	}
+
+	if _, seen := sc.seenMsgs.Get(msg.ID); seen {
+		return
+	}
+
+	sc.recordSeenMessage(msg)
+	sc.seedReactions(msg.ID, msg.Reactions)
 }
 
 func (sc *stateCache) recordSeenMessage(msg *Message) (seenMessageMeta, bool) {

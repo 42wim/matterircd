@@ -406,6 +406,10 @@ func (c *Client) doJSON(ctx context.Context, method, rawURL string, kind authKin
 func (c *Client) shouldRetryHTTP(ctx context.Context, method, rawURL string, kind authKind, scope string, attempt, status int, retryAfter time.Duration, reqErr error) (bool, error) {
 	if reqErr != nil {
 		if errors.Is(reqErr, ErrAuthExpired) {
+			if kind == authBearerScope {
+				return false, fmt.Errorf("msteamsclient: optional scope %q unavailable: %s", scope, reqErr.Error())
+			}
+
 			c.handleSessionExpired(reqErr)
 
 			return false, reqErr
@@ -431,6 +435,10 @@ func (c *Client) shouldRetryHTTP(ctx context.Context, method, rawURL string, kin
 		refreshErr := c.handleUnauthorized(ctx, kind, scope)
 		if refreshErr != nil {
 			if errors.Is(refreshErr, ErrAuthExpired) {
+				if kind == authBearerScope {
+					return false, fmt.Errorf("msteamsclient: optional scope %q unavailable: %s", scope, refreshErr.Error())
+				}
+
 				c.handleSessionExpired(refreshErr)
 
 				return false, refreshErr

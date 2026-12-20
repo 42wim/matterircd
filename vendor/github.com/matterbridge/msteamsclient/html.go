@@ -6,6 +6,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"golang.org/x/net/html"
 )
@@ -722,7 +723,21 @@ func TextToHTML(text string) string {
 
 	escaped := stdhtml.EscapeString(replaced)
 
-	escaped = mdInlineCode.ReplaceAllString(escaped, "<code>$1</code>")
+	var inlinePlaceholders []string
+
+	escaped = mdInlineCode.ReplaceAllStringFunc(escaped, func(match string) string {
+		sub := mdInlineCode.FindStringSubmatch(match)
+
+		code := ""
+		if len(sub) > 1 {
+			code = sub[1]
+		}
+
+		idx := len(inlinePlaceholders)
+		inlinePlaceholders = append(inlinePlaceholders, "<code>"+code+"</code>")
+
+		return fmt.Sprintf("\x00INLINECODE%d\x00", idx)
+	})
 	escaped = mdBoldRE.ReplaceAllString(escaped, "<b>$1</b>")
 	escaped = mdStrikeRE.ReplaceAllString(escaped, "<s>$1</s>")
 	escaped = mdItalicRE.ReplaceAllStringFunc(escaped, func(match string) string {
@@ -731,13 +746,15 @@ func TextToHTML(text string) string {
 		inner := match
 
 		if !strings.HasPrefix(inner, "*") {
-			prefix = inner[:1]
-			inner = inner[1:]
+			_, sz := utf8.DecodeRuneInString(inner)
+			prefix = inner[:sz]
+			inner = inner[sz:]
 		}
 
 		if !strings.HasSuffix(inner, "*") {
-			suffix = inner[len(inner)-1:]
-			inner = inner[:len(inner)-1]
+			_, sz := utf8.DecodeLastRuneInString(inner)
+			suffix = inner[len(inner)-sz:]
+			inner = inner[:len(inner)-sz]
 		}
 
 		inner = strings.TrimPrefix(inner, "*")
@@ -748,6 +765,10 @@ func TextToHTML(text string) string {
 
 	escaped = strings.ReplaceAll(escaped, "\r\n", "\n")
 	escaped = strings.ReplaceAll(escaped, "\n", "<br/>")
+
+	for i, inline := range inlinePlaceholders {
+		escaped = strings.ReplaceAll(escaped, fmt.Sprintf("\x00INLINECODE%d\x00", i), inline)
+	}
 
 	for i, block := range placeholders {
 		escaped = strings.ReplaceAll(escaped, fmt.Sprintf("\x00CODEBLOCK%d\x00", i), block)

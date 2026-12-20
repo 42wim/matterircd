@@ -380,13 +380,14 @@ func (c *Client) GetUser(userID string) *slack.User {
 
 	c.RUnlock()
 
-	if c.sc == nil {
+	sc := c.apiClient()
+	if sc == nil {
 		return nil
 	}
 
 	c.logger.Debugf("user %s not in cache, asking slack", userID)
 
-	user, err := c.sc.GetUserInfo(userID)
+	user, err := sc.GetUserInfo(userID)
 	if err != nil {
 		return nil
 	}
@@ -399,7 +400,12 @@ func (c *Client) GetUser(userID string) *slack.User {
 }
 
 func (c *Client) GetUserInfo(userID string) (*slack.User, error) {
-	return c.rtm.GetUserInfo(userID)
+	rtm := c.rtmClient()
+	if rtm == nil {
+		return nil, errNotConnected
+	}
+
+	return rtm.GetUserInfo(userID)
 }
 
 func (c *Client) GetMe() *slack.User {
@@ -417,11 +423,12 @@ func (c *Client) GetMe() *slack.User {
 		return &u
 	}
 
-	if c.sc == nil {
+	sc := c.apiClient()
+	if sc == nil {
 		return nil
 	}
 
-	me, err := c.sc.GetUserInfo(myID)
+	me, err := sc.GetUserInfo(myID)
 	if err != nil || me == nil {
 		return nil
 	}
@@ -456,20 +463,31 @@ func (c *Client) GetUserFromMessage(rmsg *slack.MessageEvent) (*slack.User, erro
 		}
 
 		if rmsg.Username == "" {
-			bot, err := c.rtm.GetBotInfo(slack.GetBotInfoParameters{Bot: rmsg.BotID})
-			if err != nil {
+			rtm := c.rtmClient()
+			if rtm == nil {
 				suser.Profile.DisplayName = "bot"
 				suser.Name = "bot"
 			} else {
-				suser.Profile.DisplayName = bot.Name
-				suser.Name = bot.Name
+				bot, err := rtm.GetBotInfo(slack.GetBotInfoParameters{Bot: rmsg.BotID})
+				if err != nil {
+					suser.Profile.DisplayName = "bot"
+					suser.Name = "bot"
+				} else {
+					suser.Profile.DisplayName = bot.Name
+					suser.Name = bot.Name
+				}
 			}
 		}
 
 		return suser, nil
 	}
 
-	suser, err := c.rtm.GetUserInfo(usr)
+	rtm := c.rtmClient()
+	if rtm == nil {
+		return nil, errNotConnected
+	}
+
+	suser, err := rtm.GetUserInfo(usr)
 	if err != nil {
 		return nil, err
 	}
@@ -502,11 +520,16 @@ func (c *Client) UserName(id string) string {
 }
 
 func (c *Client) SetStatus(status string) error {
+	sc := c.apiClient()
+	if sc == nil {
+		return errNotConnected
+	}
+
 	switch status {
 	case "online":
-		return c.sc.SetUserPresence("auto")
+		return sc.SetUserPresence("auto")
 	case presenceAway:
-		return c.sc.SetUserPresence(presenceAway)
+		return sc.SetUserPresence(presenceAway)
 	}
 
 	return nil
@@ -612,7 +635,7 @@ func (c *Client) GetUserByUsername(username string) *slack.User {
 	empty := len(c.users) == 0
 	c.RUnlock()
 
-	if empty && c.sc != nil && !c.usersLoaded.Load() && !c.isUserPrefetchRunning() {
+	if empty && c.apiClient() != nil && !c.usersLoaded.Load() && !c.isUserPrefetchRunning() {
 		c.InitUsers()
 	}
 
@@ -653,11 +676,12 @@ func (c *Client) updateSelfDisplayName(name string) {
 }
 
 func (c *Client) SetNick(ctx context.Context, name string) error {
-	if c.sc == nil {
-		return errors.New("slackclient: not connected")
+	sc := c.apiClient()
+	if sc == nil {
+		return errNotConnected
 	}
 
-	err := c.sc.SetUserProfileContext(ctx, "", &slack.UserProfile{
+	err := sc.SetUserProfileContext(ctx, "", &slack.UserProfile{
 		DisplayName: name,
 	})
 	if err != nil {
@@ -766,7 +790,8 @@ func (c *Client) GetUserPresence(ctx context.Context, userID string) (*slack.Use
 		return &p, nil
 	}
 
-	if c.sc == nil {
+	sc := c.apiClient()
+	if sc == nil {
 		if ok {
 			return staleFilteredPresence(entry, now), nil
 		}
@@ -774,7 +799,7 @@ func (c *Client) GetUserPresence(ctx context.Context, userID string) (*slack.Use
 		return nil, errNoPresence
 	}
 
-	up, err := c.sc.GetUserPresenceContext(ctx, userID)
+	up, err := sc.GetUserPresenceContext(ctx, userID)
 	if err != nil {
 		if ok {
 			return staleFilteredPresence(entry, now), nil

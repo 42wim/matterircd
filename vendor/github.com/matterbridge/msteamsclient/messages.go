@@ -517,10 +517,22 @@ func (c *Client) GetThreadMessages(ctx context.Context, conversationID, rootMess
 		limit = defaultMessagesLimit
 	}
 
-	if IsTeamsChannel(conversationID) {
-		threadConv := conversationID + ";messageid=" + rootMessageID
+	if cached, ok := c.postCache.Get(rootMessageID); ok && cached != nil && cached.RootMessageID != "" {
+		rootMessageID = cached.RootMessageID
+	}
 
-		return c.GetMessages(ctx, threadConv, limit)
+	if IsTeamsChannel(conversationID) {
+		msgs, err := c.GetMessages(ctx, conversationID+";messageid="+rootMessageID, limit)
+		if err == nil && len(msgs) > 0 {
+			return msgs, nil
+		}
+
+		resolved, getErr := c.GetMessage(ctx, conversationID, rootMessageID)
+		if getErr == nil && resolved != nil && resolved.RootMessageID != "" && resolved.RootMessageID != rootMessageID {
+			return c.GetMessages(ctx, conversationID+";messageid="+resolved.RootMessageID, limit)
+		}
+
+		return msgs, err
 	}
 
 	msgs, err := c.GetMessages(ctx, conversationID, max(limit, 100))
@@ -528,6 +540,19 @@ func (c *Client) GetThreadMessages(ctx context.Context, conversationID, rootMess
 		return nil, err
 	}
 
+	out := filterThreadMessages(msgs, rootMessageID)
+	if len(out) <= 1 {
+		for _, msg := range msgs {
+			if msg.ID == rootMessageID && msg.RootMessageID != "" && msg.RootMessageID != rootMessageID {
+				return filterThreadMessages(msgs, msg.RootMessageID), nil
+			}
+		}
+	}
+
+	return out, nil
+}
+
+func filterThreadMessages(msgs []*ChatMessage, rootMessageID string) []*ChatMessage {
 	out := make([]*ChatMessage, 0)
 
 	for _, msg := range msgs {
@@ -536,7 +561,7 @@ func (c *Client) GetThreadMessages(ctx context.Context, conversationID, rootMess
 		}
 	}
 
-	return out, nil
+	return out
 }
 
 // GetMessage returns a single message by ID, checking postCache first.
@@ -797,7 +822,8 @@ func (c *Client) cacheParsedMessage(msg *ChatMessage) {
 		return
 	}
 
-	c.postCache.Add(msg.ID, msg)
+	cp := *msg
+	c.postCache.Add(msg.ID, &cp)
 
 	if len(msg.Emotions) > 0 {
 		c.emotionCache.Add(msg.ID, msg.Emotions)
@@ -1103,9 +1129,23 @@ func sanitizeAttachmentURL(raw string) string {
 
 func firstLineSnippet(text string, maxLen int) string {
 	line, _, _ := strings.Cut(strings.TrimSpace(text), "\n")
-	if len(line) > maxLen {
-		return line[:maxLen] + "..."
+	if maxLen <= 0 || len(line) <= maxLen {
+		return line
 	}
 
-	return line
+	cut := 0
+
+	for i := range line {
+		if i > maxLen {
+			break
+		}
+
+		cut = i
+	}
+
+	if cut == 0 {
+		return line
+	}
+
+	return line[:cut] + "..."
 }

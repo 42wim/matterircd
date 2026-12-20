@@ -288,6 +288,18 @@ func (c *Client) loadInitialTokenState() {
 
 	if c.cred.TokenState != nil {
 		c.tokenState = *c.cred.TokenState
+
+		accountMismatch := c.cred.AccountType != "" &&
+			c.cred.AccountType != AccountAuto &&
+			c.tokenState.AccountType != "" &&
+			c.tokenState.AccountType != c.cred.AccountType
+		tenantMismatch := c.cred.TenantID != "" &&
+			c.tokenState.TenantID != "" &&
+			!strings.EqualFold(c.tokenState.TenantID, c.cred.TenantID)
+
+		if accountMismatch || tenantMismatch {
+			c.tokenState = TokenState{}
+		}
 	}
 
 	if c.cred.AccountType != "" && c.cred.AccountType != AccountAuto {
@@ -306,10 +318,17 @@ func (c *Client) loadInitialTokenState() {
 
 	if c.cred.RefreshToken != "" {
 		c.tokenState.RefreshToken = strings.TrimSpace(c.cred.RefreshToken)
+		if c.cred.SkypeToken == "" {
+			c.tokenState.SkypeToken = ""
+			c.tokenState.SkypeTokenExpiry = time.Time{}
+		}
 	}
 
 	if c.cred.SkypeToken != "" {
 		c.tokenState.SkypeToken = stripSkypeTokenPrefix(c.cred.SkypeToken)
+		if c.cred.RefreshToken == "" {
+			c.tokenState.RefreshToken = ""
+		}
 	}
 
 	if c.cred.Region != "" {

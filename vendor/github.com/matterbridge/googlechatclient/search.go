@@ -200,7 +200,7 @@ func (c *Client) doBatchExecuteOnce(ctx context.Context, rpcID, sourcePath, fReq
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return nil, 0, nil, err
+		return nil, 0, nil, sanitizeRequestError(err)
 	}
 
 	defer resp.Body.Close()

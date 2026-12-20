@@ -228,12 +228,31 @@ func (c *Client) waitForInfo() error {
 	}
 }
 
+var errNotConnected = errors.New("slackclient: not connected")
+
+func (c *Client) apiClient() *slack.Client {
+	c.RLock()
+	sc := c.sc
+	c.RUnlock()
+
+	return sc
+}
+
+func (c *Client) rtmClient() *slack.RTM {
+	c.RLock()
+	rtm := c.rtm
+	c.RUnlock()
+
+	return rtm
+}
+
 func (c *Client) Disconnect() error {
-	if c.rtm == nil {
+	rtm := c.rtmClient()
+	if rtm == nil {
 		return nil
 	}
 
-	return c.rtm.Disconnect()
+	return rtm.Disconnect()
 }
 
 func (c *Client) Logout() error {
@@ -242,7 +261,6 @@ func (c *Client) Logout() error {
 	err := c.Disconnect()
 	if err != nil {
 		c.logger.Debug("logoutfrom slack", err)
-		return err
 	}
 
 	c.connected.Store(false)
@@ -250,6 +268,7 @@ func (c *Client) Logout() error {
 
 	c.Lock()
 	c.sc = nil
+	c.rtm = nil
 	c.token = ""
 	c.httpClient = nil
 	c.channelsFetchedAt = 0
@@ -259,6 +278,10 @@ func (c *Client) Logout() error {
 	c.sending = nil
 	c.broadcastSentLocked()
 	c.Unlock()
+
+	if err != nil {
+		return err
+	}
 
 	c.logger.Info("logout succeeded")
 
@@ -281,17 +304,19 @@ func (c *Client) NotifyPong() {
 }
 
 func (c *Client) HttpPing(ctx context.Context) error {
-	if c.sc == nil || !c.connected.Load() {
-		return errors.New("slackclient: not connected")
+	sc := c.apiClient()
+	if sc == nil || !c.connected.Load() {
+		return errNotConnected
 	}
 
-	_, err := c.sc.AuthTestContext(ctx)
+	_, err := sc.AuthTestContext(ctx)
 
 	return err
 }
 
 func (c *Client) WsPing(ctx context.Context) error {
-	if c.rtm == nil || !c.connected.Load() || c.rtm.GetInfo() == nil {
+	rtm := c.rtmClient()
+	if rtm == nil || !c.connected.Load() || rtm.GetInfo() == nil {
 		return errors.New("slackclient: websocket not connected")
 	}
 
@@ -302,7 +327,7 @@ func (c *Client) WsPing(ctx context.Context) error {
 		}
 	}
 
-	c.rtm.SendMessage(&slack.OutgoingMessage{Type: "ping"})
+	rtm.SendMessage(&slack.OutgoingMessage{Type: "ping"})
 
 	if c.pongCh == nil {
 		return nil
@@ -321,7 +346,12 @@ func (c *Client) Ping(ctx context.Context) error {
 }
 
 func (c *Client) IncomingEvents() <-chan slack.RTMEvent {
-	return c.rtm.IncomingEvents
+	rtm := c.rtmClient()
+	if rtm == nil {
+		return nil
+	}
+
+	return rtm.IncomingEvents
 }
 
 // SetLogLevel sets the log level of slackclient.

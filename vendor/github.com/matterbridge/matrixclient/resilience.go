@@ -125,7 +125,7 @@ func (c *Client) handleSessionExpired(err error) {
 	c.stopHoldbacks()
 
 	if c.onDisconnect != nil {
-		c.onDisconnect(err)
+		go c.onDisconnect(err)
 	}
 }
 
