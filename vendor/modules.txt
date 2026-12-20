@@ -129,7 +129,7 @@ github.com/jpillora/backoff
 # github.com/kenshaw/emoji v0.6.2
 ## explicit; go 1.22
 github.com/kenshaw/emoji
-# github.com/matterbridge/googlechatclient v0.0.0-20261219223305-0a70723231fd
+# github.com/matterbridge/googlechatclient v0.0.0-20261220095235-71d08340fa1f
 ## explicit; go 1.26.2
 github.com/matterbridge/googlechatclient
 # github.com/matterbridge/logrus-prefixed-formatter v0.5.3-0.20200523233437-d971309a77ba
@@ -142,19 +142,19 @@ github.com/matterbridge/matrixclient/e2ee
 # github.com/matterbridge/matterclient v0.0.0-20261219214543-9abff6f0accf
 ## explicit; go 1.26.2
 github.com/matterbridge/matterclient
-# github.com/matterbridge/msteamsclient v0.0.0-20261219220400-f9801d369c8e
+# github.com/matterbridge/msteamsclient v0.0.0-20261220094807-09b443c95796
 ## explicit; go 1.26.2
 github.com/matterbridge/msteamsclient
 # github.com/matterbridge/rocketchatclient v0.0.0-20261219222930-f49050cecfb5
 ## explicit; go 1.26.2
 github.com/matterbridge/rocketchatclient
-# github.com/matterbridge/signalclient v0.0.0-20261219230518-8cf44cde1e92
+# github.com/matterbridge/signalclient v0.0.0-20261220095113-cbf5e8239a8b
 ## explicit; go 1.26.0
 github.com/matterbridge/signalclient
 # github.com/matterbridge/slackclient v0.0.0-20261219093108-49ae020db342
 ## explicit; go 1.26.2
 github.com/matterbridge/slackclient
-# github.com/matterbridge/whatsappclient v0.0.0-20261219232001-d2108f3c9cf8
+# github.com/matterbridge/whatsappclient v0.0.0-20261220095007-f3685841130b
 ## explicit; go 1.26.0
 github.com/matterbridge/whatsappclient
 # github.com/mattermost/go-i18n v1.11.1-0.20211013152124-5c415071e404

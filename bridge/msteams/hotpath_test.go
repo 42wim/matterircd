@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -516,7 +517,7 @@ func TestMSTeamsClientAuthExpiredHandling(t *testing.T) {
 		assert.False(t, mc.WsConnected())
 	})
 
-	t.Run("shouldRetryHTTP triggers handleSessionExpired without retrying on ErrAuthExpired reqErr", func(t *testing.T) {
+	t.Run("skypetoken-only SearchMessages fails fast without expiring active session", func(t *testing.T) {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if strings.Contains(r.URL.Path, "/conversations") {
 				w.WriteHeader(http.StatusOK)
@@ -560,10 +561,124 @@ func TestMSTeamsClientAuthExpiredHandling(t *testing.T) {
 		assert.True(t, mc.Connected())
 
 		start := time.Now()
+
 		_, err = mc.SearchMessages(t.Context(), "hello", 5)
+		if err == nil {
+			t.Fatal("expected error from SearchMessages without refresh token")
+		}
+
+		if errors.Is(err, msteamsclient.ErrAuthExpired) {
+			t.Fatalf("expected non-ErrAuthExpired error from SearchMessages, got %v", err)
+		}
+
+		// Must fail immediately without retrying 6 times with 15s total backoff.
+		assert.Less(t, time.Since(start), 2*time.Second)
+
+		if disconnectErr != nil {
+			t.Fatalf("expected no OnWsDisconnect callback, got %v", disconnectErr)
+		}
+
+		assert.True(t, mc.Connected())
+	})
+
+	t.Run("skypetoken-only work Login ignores optional authSkypeAndBearer 401", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if strings.Contains(r.URL.Path, "/conversations") {
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`{"conversations":[]}`))
+
+				return
+			}
+
+			// Simulate optional CSA/profile endpoints rejecting missing Bearer token with 401.
+			w.WriteHeader(http.StatusUnauthorized)
+		}))
+		t.Cleanup(srv.Close)
+
+		mc := msteamsclient.New(msteamsclient.Credentials{
+			AccountType:    msteamsclient.AccountWork,
+			ChatServiceURL: srv.URL,
+			TokenState: &msteamsclient.TokenState{ //nolint:gosec // mock token in test
+				AccountType:      msteamsclient.AccountWork,
+				SkypeToken:       "mock-token",
+				SkypeTokenExpiry: time.Now().Add(time.Hour),
+				UserMRI:          "8:orgid:me",
+				DisplayName:      "Me",
+				Endpoints: msteamsclient.RegionEndpoints{
+					ChatService: srv.URL,
+					ChatsvcAgg:  srv.URL,
+				},
+			},
+		})
+		mc.DisableTrouter = true
+
+		var disconnectErr error
+
+		mc.OnWsDisconnect = func(err error) {
+			disconnectErr = err
+		}
+
+		err := mc.Login(t.Context())
+		if err != nil {
+			t.Fatalf("Login failed on optional CSA 401: %v", err)
+		}
+
+		if disconnectErr != nil {
+			t.Fatalf("expected no OnWsDisconnect callback, got %v", disconnectErr)
+		}
+
+		assert.True(t, mc.Connected())
+	})
+
+	t.Run("shouldRetryHTTP triggers handleSessionExpired without retrying on skypetoken 401", func(t *testing.T) {
+		var convCalls atomic.Int32
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if convCalls.Add(1) == 1 {
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`{"conversations":[]}`))
+
+				return
+			}
+
+			w.WriteHeader(http.StatusUnauthorized)
+		}))
+		t.Cleanup(srv.Close)
+
+		mc := msteamsclient.New(msteamsclient.Credentials{
+			AccountType:    msteamsclient.AccountPersonal,
+			ChatServiceURL: srv.URL,
+			TokenState: &msteamsclient.TokenState{ //nolint:gosec // mock token in test
+				AccountType:      msteamsclient.AccountPersonal,
+				SkypeToken:       "mock-token",
+				SkypeTokenExpiry: time.Now().Add(time.Hour),
+				UserMRI:          "8:live:me",
+				DisplayName:      "Me",
+				Endpoints: msteamsclient.RegionEndpoints{
+					ChatService: srv.URL,
+				},
+			},
+		})
+		mc.DisableTrouter = true
+
+		var disconnectErr error
+
+		mc.OnWsDisconnect = func(err error) {
+			disconnectErr = err
+		}
+
+		err := mc.Login(t.Context())
+		if err != nil {
+			t.Fatalf("Login failed: %v", err)
+		}
+
+		assert.True(t, mc.Connected())
+
+		start := time.Now()
+		err = mc.UpdateChannels(t.Context())
 
 		if !errors.Is(err, msteamsclient.ErrAuthExpired) {
-			t.Fatalf("expected ErrAuthExpired from SearchMessages, got %v", err)
+			t.Fatalf("expected ErrAuthExpired from UpdateChannels, got %v", err)
 		}
 
 		// Must fail immediately instead of retrying 6 times with 15s total backoff.

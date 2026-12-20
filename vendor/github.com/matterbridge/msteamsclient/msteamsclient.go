@@ -411,6 +411,10 @@ func (c *Client) shouldRetryHTTP(ctx context.Context, method, rawURL string, kin
 			return false, reqErr
 		}
 
+		if errors.Is(reqErr, errNoRefreshToken) {
+			return false, reqErr
+		}
+
 		if ctx.Err() != nil || attempt >= maxHTTPRetries {
 			return false, reqErr
 		}
@@ -627,6 +631,10 @@ func (c *Client) handleUnauthorized(ctx context.Context, kind authKind, scope st
 			c.authMu.Lock()
 			delete(c.scopeTokens, scope)
 			c.authMu.Unlock()
+
+			if c.currentRefreshToken() == "" {
+				return fmt.Errorf("%w to acquire scope %q", errNoRefreshToken, scope)
+			}
 		}
 
 		_, err := c.ForceRefreshSkypeToken(ctx)

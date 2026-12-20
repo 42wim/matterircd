@@ -191,9 +191,16 @@ func (c *Client) linkInternal(ctx context.Context, phoneNumber, deviceName strin
 				// complete cleanly before disconnecting and finalizing the SQLite account row.
 				waitErr := waitForPostPairConnect(ctx, connectedCh)
 				if waitErr != nil {
-					return nil, "", waitErr
+					linkCancel()
+					wa.RemoveEventHandler(handlerID)
+					wa.Disconnect()
+
+					delErr := container.DeleteDevice(context.WithoutCancel(ctx), device)
+
+					return nil, "", errors.Join(waitErr, delErr)
 				}
 
+				linkCancel()
 				wa.RemoveEventHandler(handlerID)
 				wa.Disconnect()
 

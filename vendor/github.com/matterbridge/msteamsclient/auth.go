@@ -13,6 +13,9 @@ import (
 	"time"
 )
 
+var errNoRefreshToken = errors.New("msteamsclient: no refresh token available")
+
+// DefaultPublicClientID and related OAuth2 constants.
 const (
 	// DefaultPublicClientID is the Microsoft Teams public client ID supporting
 	// OAuth2 device-code and refresh-token flows for Work/School (Entra ID) accounts.
@@ -266,7 +269,7 @@ func (c *Client) AccessToken(ctx context.Context, scope string) (string, error) 
 	}
 
 	if refresh == "" {
-		return "", fmt.Errorf("%w: no refresh token available to acquire scope %q", ErrAuthExpired, scope)
+		return "", fmt.Errorf("%w to acquire scope %q", errNoRefreshToken, scope)
 	}
 
 	resp, err := c.exchangeRefreshToken(ctx, refresh, scope)
