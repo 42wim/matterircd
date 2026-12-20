@@ -656,7 +656,7 @@ func parseRocketChatCreds(defaultServer string, args []string) (bridge.Credentia
 //nolint:funlen,gocognit,gocyclo
 func login(u *User, toUser *User, args []string, service string) {
 	if u.inprogress.Load() {
-		u.MsgUser(toUser, "login or logout in progress. Please wait")
+		u.respondService(toUser, "login or logout in progress. Please wait", service)
 		return
 	}
 
@@ -968,7 +968,7 @@ func resolveReplayChannelID(u *User, br bridge.Bridger, rawTarget, channelName, 
 	}
 
 	if replayUser, exists := u.Srv.HasUser(channelName); exists && (replayUser.Ghost || replayUser == u) {
-		dmName := br.GetDMChannelName(u.User, replayUser.User)
+		dmName := br.GetDMChannelName(u.getUser(), replayUser.getUser())
 
 		return br.GetChannelID(u.ctx, dmName, teamID)
 	}
@@ -1248,13 +1248,15 @@ func resolvePermalinkChannel(u *User, br bridge.Bridger, arg string) (string, st
 
 	nick := strings.TrimPrefix(arg, "@")
 	if dmUser, exists := u.Srv.HasUser(nick); exists && (dmUser.Ghost || dmUser == u) && !isServiceUser(dmUser) {
-		dmChannelID := br.GetDMChannelID(u.ctx, dmUser.User)
+		dmUserID := dmUser.getUser()
+
+		dmChannelID := br.GetDMChannelID(u.ctx, dmUserID)
 		if dmChannelID == "" {
-			dmName := br.GetDMChannelName(u.User, dmUser.User)
+			dmName := br.GetDMChannelName(u.getUser(), dmUserID)
 			dmChannelID = br.GetChannelID(u.ctx, dmName, br.GetMe().TeamID)
 		}
 
-		return dmChannelID, dmUser.User, dmChannelID != ""
+		return dmChannelID, dmUserID, dmChannelID != ""
 	}
 
 	return "", "", false
@@ -1548,7 +1550,7 @@ func scrollback(u *User, toUser *User, args []string, service string) {
 		channelName := strings.ReplaceAll(search, "#", "")
 		channelID = br.GetChannelID(u.ctx, channelName, br.GetMe().TeamID)
 	case exists && (scrollbackUser.Ghost || scrollbackUser == u):
-		dmName := br.GetDMChannelName(u.User, scrollbackUser.User)
+		dmName := br.GetDMChannelName(u.getUser(), scrollbackUser.getUser())
 		channelID = br.GetChannelID(u.ctx, dmName, br.GetMe().TeamID)
 	default:
 		var ambErr error
@@ -1618,15 +1620,15 @@ func dispatchHistoricalEvent(u *User, br bridge.Bridger, toUser *User, event *br
 	case *bridge.ChannelMessageEvent:
 		createAt, text, nick, msgID, parentID, files, channelID = e.CreateAt, e.Text, u.sanitizeUserNick(e.Sender), e.MessageID, e.ParentID, e.Files, e.ChannelID
 
-		if e.Sender.Me {
-			nick = u.Nick
+		if e.Sender != nil && e.Sender.Me {
+			nick = u.getNick()
 		}
 	case *bridge.DirectMessageEvent:
 		createAt, text, nick, msgID, parentID, files, channelID = e.CreateAt, e.Text, u.sanitizeUserNick(e.Sender), e.MessageID, e.ParentID, e.Files, e.ChannelID
 
 		// The IRC nick can differ from the account's, own messages must route as ours.
-		if e.Sender.Me {
-			nick = u.Nick
+		if e.Sender != nil && e.Sender.Me {
+			nick = u.getNick()
 		}
 	case *bridge.ChannelAddEvent:
 		createAt, text, nick, channelID = e.CreateAt, e.Text, systemUser, e.ChannelID
@@ -1765,10 +1767,11 @@ func formatScrollbackMsg(u *User, br bridge.Bridger, channelID string, channel s
 		// Direct Message routing:
 		// Outbound (we spoke): target is the other person's nick -> routes to their query window
 		// Inbound (they spoke): target is our nick -> routes to their query window
-		if nick == u.Nick && otherNick != "" {
+		myNick := u.getNick()
+		if nick == myNick && otherNick != "" {
 			target = otherNick
 		} else {
-			target = u.Nick
+			target = myNick
 		}
 	}
 
@@ -1800,7 +1803,7 @@ func (u *User) sendScrollback(target, from, msg, timeTag string) {
 	}
 
 	var prefix *irc.Prefix
-	if from == u.Nick {
+	if from == u.getNick() {
 		prefix = u.Prefix()
 	} else if usr, ok := u.Srv.HasUser(from); ok {
 		prefix = usr.Prefix()
@@ -1870,9 +1873,11 @@ func updatelastviewed(u *User, toUser *User, args []string, service string) {
 		br.UpdateLastViewed(u.ctx, channelID)
 		u.MsgUser(toUser, fmt.Sprintf("set viewed for %s", args[0]))
 	} else if updateUser, exists := u.Srv.HasUser(args[0]); exists && updateUser.Ghost {
-		err := br.UpdateLastViewedUser(u.ctx, updateUser.User)
+		updateUserID := updateUser.getUser()
+
+		err := br.UpdateLastViewedUser(u.ctx, updateUserID)
 		if err != nil {
-			u.MsgUser(toUser, fmt.Sprintf("updatelastviewed for %#v failed: %s", updateUser.User, err))
+			u.MsgUser(toUser, fmt.Sprintf("updatelastviewed for %#v failed: %s", updateUserID, err))
 			return
 		}
 
@@ -1938,7 +1943,7 @@ func (u *User) handleServiceBot(service string, toUser *User, msg string) {
 	// func (u *User) handleMMServiceBot(toUser *User, msg string) {
 	br, protocol, reachable := u.resolveService(service)
 	if !reachable {
-		_ = u.Srv.EncodeMessage(u, irc.ERR_NOSUCHNICK, []string{u.Nick, service}, "No such nick/channel")
+		_ = u.Srv.EncodeMessage(u, irc.ERR_NOSUCHNICK, []string{u.getNick(), service}, "No such nick/channel")
 		return
 	}
 
@@ -1950,7 +1955,12 @@ func (u *User) handleServiceBot(service string, toUser *User, msg string) {
 
 	commands, err := parseCommandString(msg)
 	if err != nil {
-		u.MsgUser(toUser, fmt.Sprintf("\"%s\" is improperly formatted", msg))
+		if isSensitiveServiceTrailing(msg) {
+			u.MsgUser(toUser, "login command is improperly formatted (check quotes/escapes)")
+		} else {
+			u.MsgUser(toUser, fmt.Sprintf("\"%s\" is improperly formatted", msg))
+		}
+
 		return
 	}
 
@@ -2127,8 +2137,8 @@ func channelHeader(u *User, toUser *User, args []string, service string) {
 		channelName = strings.ReplaceAll(channel, "#", "")
 		channelID = br.GetChannelID(u.ctx, channelName, br.GetMe().TeamID)
 	case exists && DMUser.Ghost:
-		dmNick = DMUser.Nick
-		channelName = br.GetDMChannelName(u.User, DMUser.User)
+		dmNick = DMUser.getNick()
+		channelName = br.GetDMChannelName(u.getUser(), DMUser.getUser())
 		channelID = br.GetChannelID(u.ctx, channelName, br.GetMe().TeamID)
 	default:
 		showHelp()

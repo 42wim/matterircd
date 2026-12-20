@@ -6,6 +6,7 @@ import (
 	"io"
 	"net"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -54,6 +55,7 @@ type User struct {
 	*UserBridge
 	*userSession
 
+	infoMu   sync.RWMutex
 	channels map[Channel]struct{}
 
 	awayNotifyMu    sync.Mutex
@@ -113,12 +115,188 @@ type userSession struct {
 	pendingInitialStatus atomic.Pointer[pendingStatusNotice]
 }
 
+func (u *User) getNick() string {
+	if u == nil {
+		return ""
+	}
+
+	u.infoMu.RLock()
+	defer u.infoMu.RUnlock()
+
+	if u.UserInfo == nil {
+		return ""
+	}
+
+	return u.Nick
+}
+
+func (u *User) getUser() string {
+	if u == nil {
+		return ""
+	}
+
+	u.infoMu.RLock()
+	defer u.infoMu.RUnlock()
+
+	if u.UserInfo == nil {
+		return ""
+	}
+
+	return u.User
+}
+
+func (u *User) getHost() string {
+	if u == nil {
+		return ""
+	}
+
+	u.infoMu.RLock()
+	defer u.infoMu.RUnlock()
+
+	if u.UserInfo == nil {
+		return ""
+	}
+
+	return u.Host
+}
+
+func (u *User) getReal() string {
+	if u == nil {
+		return ""
+	}
+
+	u.infoMu.RLock()
+	defer u.infoMu.RUnlock()
+
+	if u.UserInfo == nil {
+		return ""
+	}
+
+	return u.Real
+}
+
+func (u *User) getUsername() string {
+	if u == nil {
+		return ""
+	}
+
+	u.infoMu.RLock()
+	defer u.infoMu.RUnlock()
+
+	if u.UserInfo == nil {
+		return ""
+	}
+
+	return u.Username
+}
+
+func (u *User) getRoles() string {
+	if u == nil {
+		return ""
+	}
+
+	u.infoMu.RLock()
+	defer u.infoMu.RUnlock()
+
+	if u.UserInfo == nil {
+		return ""
+	}
+
+	return u.Roles
+}
+
+func (u *User) getMentionKeys() []string {
+	if u == nil {
+		return nil
+	}
+
+	u.infoMu.RLock()
+	defer u.infoMu.RUnlock()
+
+	if u.UserInfo == nil {
+		return nil
+	}
+
+	return u.MentionKeys
+}
+
+func (u *User) setNick(nick string) {
+	if u == nil {
+		return
+	}
+
+	u.infoMu.Lock()
+	defer u.infoMu.Unlock()
+
+	if u.UserInfo != nil {
+		u.Nick = nick
+	}
+}
+
+func (u *User) setIdentity(user string, mentionKeys []string) string {
+	if u == nil {
+		return ""
+	}
+
+	u.infoMu.Lock()
+	defer u.infoMu.Unlock()
+
+	if u.UserInfo == nil {
+		return ""
+	}
+
+	oldID := strings.ToLower(u.User)
+	u.Me = true
+	u.User = user
+	u.MentionKeys = slices.Clone(mentionKeys)
+
+	return oldID
+}
+
+func (u *User) setMentionKeys(mentionKeys []string) {
+	if u == nil {
+		return
+	}
+
+	u.infoMu.Lock()
+	defer u.infoMu.Unlock()
+
+	if u.UserInfo != nil {
+		u.MentionKeys = slices.Clone(mentionKeys)
+	}
+}
+
+func (u *User) setUsernameAndRoles(username, roles string) {
+	if u == nil {
+		return
+	}
+
+	u.infoMu.Lock()
+	defer u.infoMu.Unlock()
+
+	if u.UserInfo != nil {
+		u.Username = username
+		u.Roles = roles
+	}
+}
+
 func (u *User) ID() string {
 	// return strings.ToLower(u.Nick)
-	return strings.ToLower(u.User)
+	return strings.ToLower(u.getUser())
 }
 
 func (u *User) Prefix() *irc.Prefix {
+	if u == nil {
+		return &irc.Prefix{}
+	}
+
+	u.infoMu.RLock()
+	defer u.infoMu.RUnlock()
+
+	if u.UserInfo == nil {
+		return &irc.Prefix{}
+	}
+
 	return &irc.Prefix{
 		Name: u.Nick,
 		User: u.User,
@@ -901,7 +1079,7 @@ func (u *User) encodeLines(base irc.Message, text string, isAction bool) error {
 func (u *User) setWriteDeadline() {
 	err := u.SetWriteDeadline(time.Now().Add(writeTimeout))
 	if err != nil {
-		logger.Warnf("failed to set write deadline for %s: %v", u.Nick, err)
+		logger.Warnf("failed to set write deadline for %s: %v", u.getNick(), err)
 	}
 }
 
@@ -1070,7 +1248,7 @@ func (u *User) Decode() {
 			case <-drainC:
 				drainTimedOut = true
 
-				logger.Warnf("timed out flushing decode buffer for %s", u.Nick)
+				logger.Warnf("timed out flushing decode buffer for %s", u.getNick())
 
 				return false
 			}
@@ -1099,11 +1277,10 @@ func (u *User) Decode() {
 			bufferedMsg.Trailing = strings.TrimSpace(bufferedMsg.Trailing)
 
 			// Redact sensitive information for logging
-			logMsg := bufferedMsg
-			if bufferedMsg.Command == irc.PRIVMSG {
-				fields := strings.Fields(bufferedMsg.Trailing)
-				if len(fields) > 0 && strings.EqualFold(fields[0], "login") {
-					// Create a shallow copy so we don't mutate the actual message sent to the channel
+			logMsg := redactIncomingMsg(bufferedMsg)
+			if logMsg == bufferedMsg {
+				cmd, _ := unwrapIncomingCommand(bufferedMsg)
+				if cmd == irc.PRIVMSG && isSensitiveServiceTrailing(bufferedMsg.Trailing) {
 					redactedMsg := *bufferedMsg
 					redactedMsg.Trailing = "login [redacted]"
 					logMsg = &redactedMsg
@@ -1145,7 +1322,7 @@ func (u *User) Decode() {
 						bufferedMsg = nil
 					}
 
-					logger.Tracef("decode buffer goroutine exiting for %s", u.Nick)
+					logger.Tracef("decode buffer goroutine exiting for %s", u.getNick())
 
 					return
 				}
@@ -1278,7 +1455,7 @@ func (u *User) Decode() {
 		case <-ctxDone:
 			return false
 		case <-enqueueTimer.C:
-			logger.Warnf("timed out enqueueing decode buffer for %s", u.Nick)
+			logger.Warnf("timed out enqueueing decode buffer for %s", u.getNick())
 
 			return false
 		}
@@ -1406,7 +1583,7 @@ func isServiceBot(nick string) bool {
 
 // isServiceUser reports whether target is one of the local bridge service bots, not a remote user with the same nick.
 func isServiceUser(target *User) bool {
-	return target != nil && target.Conn == nil && target.Host == serviceName && isServiceBot(target.Nick)
+	return target != nil && target.Conn == nil && target.getHost() == serviceName && isServiceBot(target.getNick())
 }
 
 // resolveService maps a service bot nick to the active bridge and protocol it handles, and reports
@@ -1438,24 +1615,80 @@ func (u *User) isActiveServiceBot(nick string) bool {
 	return ok
 }
 
-// incomingLogLine describes a message from the client for the log, without the credentials in it.
-func incomingLogLine(msg *irc.Message) string {
-	const loginCommand = "login"
-
-	dmsg := "<- " + msg.String()
-
-	switch {
-	case msg.Command == irc.PRIVMSG && len(msg.Params) > 0 && isServiceBot(msg.Params[0]):
-		// Don't log sensitive information
-		trail := strings.Fields(msg.Trailing)
-		if (len(trail) > 0 && strings.EqualFold(trail[0], loginCommand)) || (len(msg.Params) > 1 && strings.EqualFold(msg.Params[1], loginCommand)) {
-			dmsg = "<- PRIVMSG " + msg.Params[0] + " :" + loginCommand + " [redacted]"
-		}
-	case msg.Command == irc.PASS:
-		dmsg = "<- PASS [redacted]"
+func unwrapIncomingCommand(msg *irc.Message) (string, []string) {
+	if msg == nil {
+		return "", nil
 	}
 
-	return dmsg
+	if strings.HasPrefix(msg.Command, "@") && len(msg.Params) > 0 {
+		return strings.ToUpper(msg.Params[0]), msg.Params[1:]
+	}
+
+	return strings.ToUpper(msg.Command), msg.Params
+}
+
+func isLoginToken(s string) bool {
+	trimmed := strings.Trim(strings.TrimSpace(s), `"'`)
+
+	return strings.EqualFold(trimmed, "login")
+}
+
+func isSensitiveServiceTrailing(trailing string) bool {
+	fields := strings.Fields(trailing)
+
+	return len(fields) > 0 && isLoginToken(fields[0])
+}
+
+func isSensitiveIncomingMsg(msg *irc.Message) bool {
+	cmd, params := unwrapIncomingCommand(msg)
+
+	switch {
+	case cmd == irc.PASS:
+		return true
+	case cmd == irc.PRIVMSG && len(params) > 0 && isServiceBot(params[0]):
+		return isSensitiveServiceTrailing(msg.Trailing) || (len(params) > 1 && isLoginToken(params[1]))
+	default:
+		return false
+	}
+}
+
+func redactIncomingMsg(msg *irc.Message) *irc.Message {
+	if !isSensitiveIncomingMsg(msg) {
+		return msg
+	}
+
+	cmd, params := unwrapIncomingCommand(msg)
+	redacted := *msg
+
+	if cmd == irc.PASS {
+		redacted.Params = []string{"<redacted>"}
+		redacted.Trailing = ""
+
+		return &redacted
+	}
+
+	if len(params) > 0 {
+		redacted.Params = []string{params[0]}
+	}
+
+	redacted.Trailing = "login [redacted]"
+
+	return &redacted
+}
+
+// incomingLogLine describes a message from the client for the log, without the credentials in it.
+func incomingLogLine(msg *irc.Message) string {
+	cmd, params := unwrapIncomingCommand(msg)
+
+	switch {
+	case cmd == irc.PRIVMSG && len(params) > 0 && isServiceBot(params[0]) &&
+		(isSensitiveServiceTrailing(msg.Trailing) || (len(params) > 1 && isLoginToken(params[1]))):
+		return "<- PRIVMSG " + params[0] + " :login [redacted]"
+	case cmd == irc.PASS:
+		return "<- PASS [redacted]"
+	default:
+		return "<- " + msg.String()
+	}
 }
 
 func (u *User) HasCapability(capability string) bool {

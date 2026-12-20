@@ -446,7 +446,7 @@ func (ch *channel) Invite(from Prefixer, u *User) error {
 	return u.Encode(&irc.Message{
 		Prefix:  from.Prefix(),
 		Command: irc.INVITE,
-		Params:  []string{u.Nick, ch.name},
+		Params:  []string{u.getNick(), ch.name},
 	})
 	// TODO: Save state that the user is invited?
 }
@@ -514,12 +514,13 @@ func setChannelTopic(ch Channel, from Prefixer, text string) error {
 //nolint:funlen
 func (ch *channel) SendNamesResponse(u *User) error {
 	names := ch.Names()
+	nick := u.getNick()
 
 	prefix := ch.Prefix()
 	if len(names) == 0 {
 		end := &irc.Message{
 			Prefix:   prefix,
-			Params:   []string{u.Nick, ch.name},
+			Params:   []string{nick, ch.name},
 			Command:  irc.RPL_ENDOFNAMES,
 			Trailing: "End of /NAMES list.",
 		}
@@ -535,9 +536,9 @@ func (ch *channel) SendNamesResponse(u *User) error {
 		chanType = "*"
 	}
 
-	sharedNamReplyParams := []string{u.Nick, chanType, ch.name}
+	sharedNamReplyParams := []string{nick, chanType, ch.name}
 	maxLineLen := ch.server.MaxLineLength()
-	maxTrailingLen := max(min(maxLineLen, wireTextBudget(prefix, irc.RPL_NAMREPLY, u.Nick+" "+chanType+" "+ch.name, maxLineLen)), 1)
+	maxTrailingLen := max(min(maxLineLen, wireTextBudget(prefix, irc.RPL_NAMREPLY, nick+" "+chanType+" "+ch.name, maxLineLen)), 1)
 
 	var line strings.Builder
 	line.Grow(min(maxTrailingLen, 512))
@@ -571,7 +572,7 @@ func (ch *channel) SendNamesResponse(u *User) error {
 
 	messages = append(messages, irc.Message{
 		Prefix:   prefix,
-		Params:   []string{u.Nick, ch.name},
+		Params:   []string{nick, ch.name},
 		Command:  irc.RPL_ENDOFNAMES,
 		Trailing: "End of /NAMES list.",
 	})
@@ -784,12 +785,12 @@ func (ch *channel) Names() []string {
 	for _, u := range users {
 		prefix := ""
 		if rolePrefixer != nil {
-			prefix = rolePrefixer.ChannelUserPrefix(chID, u.User)
-		} else if strings.Contains(u.Roles, "system_admin") {
+			prefix = rolePrefixer.ChannelUserPrefix(chID, u.getUser())
+		} else if strings.Contains(u.getRoles(), "system_admin") {
 			prefix = "@"
 		}
 
-		names = append(names, prefix+u.Nick)
+		names = append(names, prefix+u.getNick())
 	}
 
 	// TODO: Append in sorted order?

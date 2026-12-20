@@ -13,7 +13,7 @@ func nickOrStar(u *User) string {
 		return "*"
 	}
 
-	return cmp.Or(u.Nick, "*")
+	return cmp.Or(u.getNick(), "*")
 }
 
 // ErrUnknownCommand The error returned when an invalid command is issued.

@@ -28,8 +28,12 @@ const (
 )
 
 func (u *User) repliedThreadCacheSize() int {
-	if u.hasSharedCfg() && u.sharedCfg().RepliedThreadsCacheSize > 0 {
-		return u.sharedCfg().RepliedThreadsCacheSize
+	return u.repliedThreadCacheSizeFor(u.currentBridge())
+}
+
+func (u *User) repliedThreadCacheSizeFor(br bridge.Bridger) int {
+	if u.hasSharedCfgFor(br) && u.sharedCfgFor(br).RepliedThreadsCacheSize > 0 {
+		return u.sharedCfgFor(br).RepliedThreadsCacheSize
 	}
 
 	return defaultRepliedThreadCacheSize
@@ -48,16 +52,18 @@ func (u *User) repliedHighlightTag() string {
 		return ""
 	}
 
+	nick := u.getNick()
+
 	raw := u.sharedCfg().HighlightRepliedThreads
 	switch raw {
 	case "", repliedModeOff, repliedModeFalse:
 		return ""
 	case threadColorModeOn, repliedModeTrue, repliedModeNick:
-		if u.Nick == "" {
+		if nick == "" {
 			return ""
 		}
 
-		return "@" + u.Nick
+		return "@" + nick
 	}
 
 	mode := strings.TrimSpace(raw)
@@ -65,11 +71,11 @@ func (u *User) repliedHighlightTag() string {
 	case "", repliedModeOff, repliedModeFalse:
 		return ""
 	case threadColorModeOn, repliedModeTrue, repliedModeNick:
-		if u.Nick == "" {
+		if nick == "" {
 			return ""
 		}
 
-		return "@" + u.Nick
+		return "@" + nick
 	default:
 		return mode
 	}
@@ -139,11 +145,12 @@ func (u *User) textAlreadyHighlights(text, tag string) bool {
 		return true
 	}
 
-	if u.Nick != "" && (strings.Contains(text, "@"+u.Nick) || strings.Contains(text, u.formatMentionSuffix(u.Nick))) {
+	nick := u.getNick()
+	if nick != "" && (strings.Contains(text, "@"+nick) || strings.Contains(text, u.formatMentionSuffix(nick))) {
 		return true
 	}
 
-	for _, m := range u.MentionKeys {
+	for _, m := range u.getMentionKeys() {
 		if m != "" && strings.Contains(text, m) {
 			return true
 		}
@@ -184,7 +191,7 @@ func (u *User) applyRepliedHighlight(event *bridge.ChannelMessageEvent) {
 	event.Text = utils.AppendMessageSuffix(event.Text, u.formatHighlightSuffix(tag))
 }
 
-func (u *User) loadRepliedThreads(protocol string) {
+func (u *User) loadRepliedThreadsFor(br bridge.Bridger, protocol string) {
 	db := u.getDB(protocol)
 	if db == nil {
 		return
@@ -217,7 +224,7 @@ func (u *User) loadRepliedThreads(protocol string) {
 		return
 	}
 
-	maxSize := u.repliedThreadCacheSize()
+	maxSize := u.repliedThreadCacheSizeFor(br)
 
 	for chID, ids := range loaded {
 		if len(ids) > maxSize {
