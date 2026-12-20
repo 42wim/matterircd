@@ -7,12 +7,16 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"time"
 
 	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/store"
 	"go.mau.fi/whatsmeow/store/sqlstore"
 	"go.mau.fi/whatsmeow/types"
+	"go.mau.fi/whatsmeow/types/events"
 )
+
+const postPairConnectTimeout = 15 * time.Second
 
 var devicePropsMu sync.Mutex
 
@@ -95,6 +99,7 @@ func (c *Client) linkInternal(ctx context.Context, phoneNumber, deviceName strin
 	device := container.NewDevice()
 	wa := whatsmeow.NewClient(device, newWALogger(c.apiLogger, "whatsmeow"))
 	wa.BackgroundEventCtx = linkCtx
+	wa.EnableAutoReconnect = false
 	wa.PrePairCallback = func(jid types.JID, _, _ string) bool {
 		linkLockMu.Lock()
 		if linkClosed || ctx.Err() != nil {
@@ -127,8 +132,19 @@ func (c *Client) linkInternal(ctx context.Context, phoneNumber, deviceName strin
 		return true
 	}
 
+	connectedCh := make(chan struct{}, 1)
+	handlerID := wa.AddEventHandler(func(rawEvt any) {
+		if _, ok := rawEvt.(*events.Connected); ok {
+			select {
+			case connectedCh <- struct{}{}:
+			default:
+			}
+		}
+	})
+
 	qrChan, err := wa.GetQRChannel(linkCtx)
 	if err != nil {
+		wa.RemoveEventHandler(handlerID)
 		devicePropsMu.Unlock()
 		linkCancel()
 
@@ -139,12 +155,14 @@ func (c *Client) linkInternal(ctx context.Context, phoneNumber, deviceName strin
 	devicePropsMu.Unlock()
 
 	if err != nil {
+		wa.RemoveEventHandler(handlerID)
 		linkCancel()
 
 		return nil, "", fmt.Errorf("whatsappclient: connect for pairing: %w", err)
 	}
 
 	defer wa.Disconnect()
+	defer wa.RemoveEventHandler(handlerID)
 	defer linkCancel()
 
 	pairCodeSent := false
@@ -168,6 +186,16 @@ func (c *Client) linkInternal(ctx context.Context, phoneNumber, deviceName strin
 				if device.ID == nil {
 					return nil, "", errors.New("whatsappclient: pairing succeeded without device JID")
 				}
+
+				// Allow whatsmeow's post-pairing 515 reconnect and initial prekey upload to
+				// complete cleanly before disconnecting and finalizing the SQLite account row.
+				waitErr := waitForPostPairConnect(ctx, connectedCh)
+				if waitErr != nil {
+					return nil, "", waitErr
+				}
+
+				wa.RemoveEventHandler(handlerID)
+				wa.Disconnect()
 
 				u := deviceToUser(device)
 
@@ -195,6 +223,20 @@ func (c *Client) linkInternal(ctx context.Context, phoneNumber, deviceName strin
 				}
 			}
 		}
+	}
+}
+
+func waitForPostPairConnect(ctx context.Context, connectedCh <-chan struct{}) error {
+	timer := time.NewTimer(postPairConnectTimeout)
+	defer timer.Stop()
+
+	select {
+	case <-connectedCh:
+		return nil
+	case <-timer.C:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
 	}
 }
 

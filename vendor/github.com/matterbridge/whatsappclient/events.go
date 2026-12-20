@@ -46,6 +46,7 @@ func (c *Client) handleConnectionEvent(rawEvt any) bool {
 	switch evt := rawEvt.(type) {
 	case *events.Connected:
 		c.connected.Store(true)
+		c.initialConnected.Store(true)
 		c.signalConnectReady(nil)
 
 		if c.enablePresence.Load() {
@@ -64,23 +65,28 @@ func (c *Client) handleConnectionEvent(rawEvt any) bool {
 
 		return true
 	case *events.StreamReplaced:
-		c.notifyDisconnect(EventDisconnected, errors.New("whatsappclient: stream replaced by another connection"), true)
+		c.notifyDisconnect(EventDisconnected, fmt.Errorf("%w: stream replaced by another connection", ErrAuthExpired), true)
+		c.teardownCurrentSessionAsync()
 
 		return true
 	case *events.LoggedOut:
 		c.notifyDisconnect(EventLoggedOut, ErrAuthExpired, true)
+		c.teardownCurrentSessionAsync()
 
 		return true
 	case *events.ClientOutdated:
 		c.notifyDisconnect(EventClientOutdated, ErrClientOutdated, true)
+		c.teardownCurrentSessionAsync()
 
 		return true
 	case *events.TemporaryBan:
-		c.notifyDisconnect(EventDisconnected, fmt.Errorf("whatsappclient: temporarily banned (%s)", evt.String()), true)
+		c.notifyDisconnect(EventDisconnected, fmt.Errorf("%w: temporarily banned (%s)", ErrAuthExpired, evt.String()), true)
+		c.teardownCurrentSessionAsync()
 
 		return true
 	case *events.ConnectFailure:
-		c.notifyDisconnect(EventDisconnected, fmt.Errorf("whatsappclient: connect failure (%s)", evt.Reason.String()), true)
+		c.notifyDisconnect(EventDisconnected, fmt.Errorf("%w: connect failure (%s)", ErrAuthExpired, evt.Reason.String()), true)
+		c.teardownCurrentSessionAsync()
 
 		return true
 	default:
@@ -134,8 +140,10 @@ func (c *Client) notifyDisconnect(evType EventType, err error, signalReady bool)
 
 	c.emit(&Message{Type: evType, Err: err})
 
-	if cb := c.OnDisconnect; cb != nil {
-		go cb(err)
+	if c.initialConnected.Load() {
+		if cb := c.OnDisconnect; cb != nil {
+			go cb(err)
+		}
 	}
 }
 

@@ -23,6 +23,8 @@ func sqliteDSN(statePath string) string {
 			"_foreign_keys": {"on"},
 			"_busy_timeout": {"5000"},
 			"_journal_mode": {"WAL"},
+			"_synchronous":  {"normal"},
+			"_txlock":       {"immediate"},
 		}.Encode(),
 	}).String()
 }

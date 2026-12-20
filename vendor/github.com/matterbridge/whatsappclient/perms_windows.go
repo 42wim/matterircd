@@ -10,9 +10,16 @@ import (
 )
 
 func restrictDirPerms(dir string) error {
+	_, statErr := os.Stat(dir)
+	existed := statErr == nil
+
 	err := os.MkdirAll(dir, 0o700)
 	if err != nil {
 		return fmt.Errorf("whatsappclient: create state directory: %w", err)
+	}
+
+	if existed {
+		return nil
 	}
 
 	return applyOwnerOnlyACL(dir, windows.SUB_CONTAINERS_AND_OBJECTS_INHERIT)
