@@ -935,17 +935,17 @@ gops = false
 # Go to https://yourmastodonserver/settings/applications/new
 # Use matterircd as application name (default read/write/follow scopes are ok)
 # Click on submit
-# After submitting it'll show you the Client Key (we call it clientID),
-# the client secret and your access token
+# After submitting it'll show you the Client Key (we call it ClientID),
+# the Client Secret and your Access Token
 #
 # Fill those in below with your server (all default "")
-# Connect to matterircd and /msg mastodon login
+# Connect to matterircd and /msg mastodon login (or use IRC PASS "mastodon")
 #
 #Disable = false
 #DefaultServer = "https://mastodon.social" # legacy alias: server
 #SkipTLSVerify = false
-#clientID = "clientidstring"
-#clientSecret = "clientsecretstring"
-#accessToken = "accesstokenstring"
-# Optional path to a separate 0600 TOML file containing [mastodon] secrets (e.g. clientSecret, accessToken) (default "")
-#IncludeConfig = "/etc/matterircd/mastodon-secrets.toml"
+#ClientID = "clientidstring"
+#ClientSecret = "clientsecretstring"
+#AccessToken = "accesstokenstring"
+# Optional path to a separate 0600 TOML file containing [mastodon] secrets (e.g. ClientID, ClientSecret, AccessToken) (default "")
+#IncludeConfig = "~/.local/share/matterircd/mastodon.toml"

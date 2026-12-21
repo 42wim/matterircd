@@ -408,7 +408,23 @@ Settings are in the `[whatsapp]` section in [matterircd.toml.example](https://gi
 Configure your mastodon settings  
 See the `[mastodon]` section in [matterircd.toml.example](https://github.com/42wim/matterircd/blob/master/matterircd.toml.example)
 
-Login
+Example `matterircd.toml`:
+
+```toml
+[mastodon]
+DefaultServer = "https://hachyderm.io"
+IncludeConfig = "~/.local/share/matterircd/mastodon.toml"
+```
+
+And in `~/.local/share/matterircd/mastodon.toml` (mode `0600`):
+
+```toml
+ClientID = "<REDACTED>"
+ClientSecret = "<REDACTED>"
+AccessToken = "<REDACTED>"
+```
+
+Login (or set IRC server password to `mastodon` for auto-login):
 
 ```
 /msg mastodon login
