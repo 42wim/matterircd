@@ -1,3 +1,57 @@
+# v0.37.0
+
+## New features
+
+- signal: Add EXPERIMENTAL support for Signal bridge (`-tags signal` opt-in build) (#1210, #1211)
+  - Support QR-code secondary-device linking (`/msg signal link`), per-account password protection, `PASS signal` auto-login, DMs, and Note-to-Self (#1211, #1220)
+  - Support quotes, edits, deletes, reactions, mentions, outbound Markdown-to-TextStyles formatting, and edit/delete echo (#1212, #1222, #1230)
+  - Support Groups v2 management, dynamic state sync, in-memory history, typing indicators, richer WHOIS metadata (`UserDetailer`), and API logging with HTTP 429/5xx retries (#1213, #1214, #1215, #1217, #1218, #1219, #1221, #1223, #1256)
+- whatsapp: Add EXPERIMENTAL support for WhatsApp bridge (#1224)
+  - Support QR-code linking, `PASS whatsapp` auto-login, quotes, edits, deletes, reactions, mentions, formatting, and edit/delete echo (#1224, #1226, #1230)
+  - Support group management, admin prefixes, dynamic state sync, full-sync contact hydration, in-memory history, bidirectional typing indicators, WHOIS profile photos, and documentation (#1227, #1228, #1229, #1233, #1306)
+- general: Replace legacy 3-hex message/thread counters with server-side `ShortenThreadID` using a BoltDB prefix index (#1243)
+- general: Add `HideThreadIDPrefix` option to omit `@@` in displayed thread/post context tags (#1244)
+- general: Unify terminal `ErrAuthExpired` handling across bridges and surface auth expiry as a SERVER NOTICE (#1207, #1216, #1287, #1289)
+
+## Enhancement
+
+- general: Optimize incoming and outgoing message hot paths, reduce allocations and lock contention, and cache Chroma lexers/themes across core and bridges (#1195, #1235, #1261, #1267, #1268, #1269, #1270, #1271, #1272)
+- general: Resolve WHOIS metadata (`UserDetails`), user timezones, and custom statuses on demand, and add WHOIS profile photo URLs for WhatsApp, Microsoft Teams, and Mastodon (#1233, #1262, #1264, #1265)
+- general: Trim redundant login and startup sync API calls across Mattermost, Matrix, Rocket.Chat, Slack, and Microsoft Teams (#1273, #1274, #1275)
+- general: Optimize `ShortenThreadID` prefix lookups with an in-memory prefix index, BoltDB Bloom filter, and reduced pruning (#1266)
+- general: Coalesce BoltDB `saveLastViewedAt` writes, eliminate idle timer wakeups, and skip unchanged event-time writes (#1200, #1259)
+- general: Refactor bridge registration and shared abstractions to simplify adding new chat bridges (#1209)
+- general: Update AI thinking configuration — migrate Claude from `budget_tokens` to adaptive thinking and effort, and replace Gemini `thinkingBudget` with `thinkingLevel` (#1248, #1249)
+- general: Improve Markdown and ASCII grid table formatting (titled top borders, unrecognized code-block lexers, Chroma v2 lexer aliases, column-0 headings/lists, diff markers, and blank-line blockquote prefixes) (#1237, #1238, #1239, #1240, #1254)
+- general: Update dependencies and security bumps (Go 1.26.10, `mautrix` v0.33.0, `bbolt`, `asn1-ber`), strip symbols/DWARF in `Makefile`, and enable `-trimpath` in goreleaser (#1199, #1208, #1245)
+- general: Reduce block and mutex profile sampling overhead when profiling is enabled and harden `profiling-capture` (#1260, #1277, #1282)
+- irc: Add async outbound IRC `writeLoop` with bounded queue, buffered zero-allocation write coalescing, atomic multi-line writes, and wedged-client disconnect (#1202, #1205, #1206, #1263)
+- irc: Gate live events during history replay, deduplicate replayed post IDs, and serialize channel `PART` and `TOPIC` with `joinMu` (#1203, #1204)
+- irc: Improve IRC protocol fidelity, numeric replies (`RPL_UMODEIS`, `RPL_LIST`, `CAP`), wire sanitization, and O(1) `HasUser` lookups (#1232, #1235)
+- irc: Remove 500ms channel-sync login sleep and slim per-connection and ghost `User` memory (#1276)
+- irc: Emit own remote status NOTICE on connect and reconnect, deferred after user load and colorized (#1242, #1246)
+- irc: Highlight edited and deleted posts when `HighlightRepliedThreads` is enabled (#1236)
+- irc: Display resolved DM/GM names in sync and replay logs (#1255)
+- mastodon: Support `PASS mastodon` auto-login and update Mastodon config examples to PascalCase keys (#1307)
+- matrix: Strip and transparently restore Matrix `$` event ID prefix across display and input commands (#1251)
+- matrix: Mark Matrix users online on connect/reconnect and recover from idle unavailable state (#1258)
+- mattermost: Enforce per-channel commit ordering in `handleWsActionPost` (#1201)
+- msteams: Use `msteamsclient` `GetMessagesWithStatus` for message retrieval (#1280)
+
+## Bugfix
+
+- general: Fix config reload races, AI prompt injection, Markdown/topic formatter DoS paths, and cache/DST edge cases (#1279, #1281, #1295, #1299, #1303)
+- general: Update vendored `matterbridge/*` clients with pre-release audit fixes and regression tests (#1289, #1293, #1297, #1301, #1305)
+- irc: Fix long-lived session memory leaks, locking races, teardown hygiene, and login/logout/bridge-switch lifecycle bugs (#1231, #1284, #1285, #1292, #1294)
+- irc: Fix replay gate cursor staging, teardown, and channel add handling (#1241)
+- irc: Fix panics, credential leaks, ghost split-brain/sweep races, replay cursor bugs, CTCP ACTION framing, and wire protocol edge cases (#1279, #1298, #1302, #1303)
+- irc: Fix short-ID prefix gating, `SUMMARIZE` DM lookup priority, Mattermost `DETAILS`/`SCROLLBACK` shortened post IDs, and `s//` modify parsing (#1283, #1285)
+- irc: Initialize default logger and ignore nil in `SetLogger` (#1247)
+- googlechat, mastodon, matrix, msteams, rocketchat, slack: Fix Rocket.Chat self-DM leak, Mastodon/Slack streaming and routing bugs, and Matrix/Teams/Google Chat audit issues (#1296, #1300)
+- mattermost: Deduplicate attachment fields split by Markdown links and fix streaming, routing, and race bugs (#1253, #1300, #1304)
+- signal: Fix `SendTyping` target resolution (skip Note-to-Self), concurrency/UTF-8 bugs, dropped group renames, and audit issues (#1225, #1290, #1292, #1304)
+- whatsapp: Fix WhatsApp `IncludeConfig`, example config, and audit race/quote issues (#1291, #1304)
+
 # v0.36.0
 
 ## New features
@@ -774,7 +828,7 @@ This release couldn't exist without the following contributors:
 # v0.20.0
 
 The refactor edition.
-Be sure to look into the new [prefixcontext.md](https://github.com/42wim/matterircd/blob/master/prefixcontext.md) option for mattermost.
+Be sure to look into the new [PREFIXCONTEXT.md](https://github.com/42wim/matterircd/blob/master/PREFIXCONTEXT.md) option for mattermost.
 
 Thanks a lot to @cjwatson, @muesli, @hloeung, @vmiklos and @guilhermepiccoli for contributing and testing this release!
 
@@ -796,7 +850,7 @@ Thanks a lot to @cjwatson, @muesli, @hloeung, @vmiklos and @guilhermepiccoli for
 - general: New option `trace` to give even more output as `debug`. See matterircd.toml.example.
 - general: New option `gops` to activate [gops](https://github.com/google/gops) for debugging.
 - general: Allow binding to a Unix socket #276.
-- mattermost: Add prefixcontext option which supports edits/deletes/reactions/threads (see matterircd.toml.example) and ([prefixcontext.md](https://github.com/42wim/matterircd/blob/master/prefixcontext.md))
+- mattermost: Add prefixcontext option which supports edits/deletes/reactions/threads (see matterircd.toml.example) and ([PREFIXCONTEXT.md](https://github.com/42wim/matterircd/blob/master/PREFIXCONTEXT.md))
 - mattermost: Add option to use Nickname instead of Username #273 (See matterircd.toml.example).
 - mattermost: Add option to disable showing replies/parent posts #283 (See matterircd.toml.example).
 - mattermost: `JoinDM` option to enable groups/dm joining on startup.

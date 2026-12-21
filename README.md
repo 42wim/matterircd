@@ -62,7 +62,7 @@ Master branch of matterircd should always work against latest STABLE mattermost 
 - gitlab auth hack by using mmtoken cookie (see <https://github.com/42wim/matterircd/issues/29>)
 - mattermost personal token support
 - support multiline pasting
-- prefixcontext option for mattermost (see <https://github.com/42wim/matterircd/blob/master/prefixcontext.md>)
+- prefixcontext option (see <https://github.com/42wim/matterircd/blob/master/PREFIXCONTEXT.md>)
   - threading support
   - reactions support
 - ....

@@ -302,7 +302,7 @@ gops = false
 
 # This will add the native message/thread ID (@@<id>) to each message.
 # This ID can be referenced when a message is edited/deleted/threaded/quoted/reacted to.
-# For more information see prefixcontext.md (default false)
+# For more information see PREFIXCONTEXT.md (default false)
 #PrefixContext = false
 # Same as PrefixContext but with the message context at the end. (default false)
 #SuffixContext = false
@@ -320,7 +320,7 @@ gops = false
 # Show Context for multi-line messages and only show it at the end. (default false)
 #ShowContextMulti = false
 # Quote in reply settings (@@<id> >@ msg, @@<thread> >@@<id> msg, and >@@<id> msg,
-# with optional length limits like >5l@@<id>, >6w@@<id>, >10c@@<id>). See prefixcontext.md.
+# with optional length limits like >5l@@<id>, >6w@@<id>, >10c@@<id>). See PREFIXCONTEXT.md.
 # Whether `@@<id> >@ msg` posts inside the original message's thread (default true)
 #QuoteThreaded = true
 # Author attribution in Markdown quotes (Mattermost/Slack): "displayname", "nick", or "off" (disabled) (default "displayname")
