@@ -295,10 +295,10 @@ func (c *Client) markStreamConnected(sessionCtx context.Context, sess *webChanne
 		return
 	}
 
+	// Do not track user-supplied callbacks in c.wg so Logout() cannot deadlock
+	// if OnWsConnect waits on caller session teardown.
 	if c.OnWsConnect != nil {
-		c.wg.Go(func() {
-			c.OnWsConnect()
-		})
+		go c.OnWsConnect()
 	}
 }
 
@@ -356,7 +356,7 @@ func (c *Client) resyncAfterReconnect(sessionCtx context.Context, sess *webChann
 	}
 
 	if c.OnWsConnect != nil {
-		c.OnWsConnect()
+		go c.OnWsConnect()
 	}
 }
 

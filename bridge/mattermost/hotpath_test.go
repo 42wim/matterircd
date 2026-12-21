@@ -1370,3 +1370,168 @@ func TestMattermostGetPostsPaginationOver200AndConcurrentUserCache(t *testing.T)
 	// Original snapshot pointer must not have been mutated in place.
 	assert.Equal(t, "old", snapBefore.Nickname)
 }
+
+func checkTestBearerAuth(w http.ResponseWriter, r *http.Request, expectedToken *atomic.Pointer[string]) bool {
+	want := ""
+	if p := expectedToken.Load(); p != nil {
+		want = model.HeaderBearer + " " + *p
+	}
+
+	if r.Header.Get(model.HeaderAuth) != want {
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = w.Write([]byte(`{"id":"api.context.session_expired.app_error","status_code":401}`))
+
+		return false
+	}
+
+	return true
+}
+
+func newTestMatterclientReconnectServer(t *testing.T, expectedToken *atomic.Pointer[string], logoutAuthSeen, logoutCookieSeen *atomic.Int32) *httptest.Server {
+	t.Helper()
+
+	upgrader := websocket.Upgrader{}
+	loginCount := atomic.Int32{}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Version-Id", "9.0.0.0")
+		w.Header().Set("Content-Type", "application/json")
+
+		switch r.URL.Path {
+		case "/api/v4/websocket":
+			conn, upErr := upgrader.Upgrade(w, r, nil)
+			if upErr != nil {
+				return
+			}
+			defer conn.Close()
+
+			for {
+				_, _, readErr := conn.ReadMessage()
+				if readErr != nil {
+					return
+				}
+			}
+		case "/api/v4/users/logout":
+			if r.Header.Get(model.HeaderAuth) != "" {
+				logoutAuthSeen.Add(1)
+			}
+
+			_, cookieErr := r.Cookie(model.SessionCookieToken)
+			if cookieErr == nil {
+				logoutCookieSeen.Add(1)
+			}
+
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"status":"OK"}`))
+		case "/api/v4/users/login":
+			n := loginCount.Add(1)
+			tok := fmt.Sprintf("tok-%d", n)
+			expectedToken.Store(&tok)
+			w.Header().Set(model.HeaderToken, tok)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"id":"u1","username":"alice"}`))
+		case "/api/v4/users/me":
+			if !checkTestBearerAuth(w, r, expectedToken) {
+				return
+			}
+
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"id":"u1","username":"alice"}`))
+		case "/api/v4/users/u1/teams":
+			if !checkTestBearerAuth(w, r, expectedToken) {
+				return
+			}
+
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`[{"id":"t1","name":"mainteam","display_name":"Main"}]`))
+		case "/api/v4/users/u1/teams/t1/channels", "/api/v4/teams/t1/channels":
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`[]`))
+		default:
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`[]`))
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	return srv
+}
+
+func TestMatterclientReconnectPreservesAuthAndUnauthenticatedServerAlive(t *testing.T) {
+	t.Run("password full reconnect keeps m.Client authenticated after serverAlive", func(t *testing.T) {
+		var (
+			expectedToken    atomic.Pointer[string]
+			logoutAuthSeen   atomic.Int32
+			logoutCookieSeen atomic.Int32
+		)
+
+		srv := newTestMatterclientReconnectServer(t, &expectedToken, &logoutAuthSeen, &logoutCookieSeen)
+
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+
+		mc := matterclient.New("alice", "secret", "mainteam", strings.TrimPrefix(srv.URL, "http://"), "")
+		mc.NoTLS = true
+		mc.Ctx = ctx
+		mc.LazyPublicChannels = true
+		mc.AsyncUserPrefetch = true
+
+		err := mc.Login(ctx)
+		if err != nil {
+			t.Fatalf("initial Login failed: %v", err)
+		}
+
+		// Simulate a full reconnect: mc.Client and mc.WsClient are already non-nil.
+		err = mc.Login(ctx)
+		if err != nil {
+			t.Fatalf("reconnect Login failed: %v", err)
+		}
+
+		assert.Equal(t, int32(0), logoutAuthSeen.Load())
+		assert.Equal(t, int32(0), logoutCookieSeen.Load())
+
+		gotTok := expectedToken.Load()
+		if gotTok == nil || *gotTok != "tok-2" {
+			t.Fatalf("expected reconnect to issue tok-2, got %v", gotTok)
+		}
+
+		_ = mc.Logout(context.Background())
+	})
+
+	t.Run("MMAUTHTOKEN reconnect never sends auth or cookie to serverAlive logout probe", func(t *testing.T) {
+		var (
+			expectedToken    atomic.Pointer[string]
+			logoutAuthSeen   atomic.Int32
+			logoutCookieSeen atomic.Int32
+		)
+
+		cookieTok := "browser-session-tok"
+		expectedToken.Store(&cookieTok)
+
+		srv := newTestMatterclientReconnectServer(t, &expectedToken, &logoutAuthSeen, &logoutCookieSeen)
+
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+
+		mc := matterclient.New("alice", "MMAUTHTOKEN="+cookieTok, "mainteam", strings.TrimPrefix(srv.URL, "http://"), "")
+		mc.NoTLS = true
+		mc.Ctx = ctx
+		mc.LazyPublicChannels = true
+		mc.AsyncUserPrefetch = true
+
+		err := mc.Login(ctx)
+		if err != nil {
+			t.Fatalf("initial MMAUTHTOKEN Login failed: %v", err)
+		}
+
+		err = mc.Login(ctx)
+		if err != nil {
+			t.Fatalf("reconnect MMAUTHTOKEN Login failed: %v", err)
+		}
+
+		assert.Equal(t, int32(0), logoutAuthSeen.Load())
+		assert.Equal(t, int32(0), logoutCookieSeen.Load())
+
+		_ = mc.Logout(context.Background())
+	})
+}
