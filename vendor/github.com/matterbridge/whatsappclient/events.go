@@ -37,6 +37,10 @@ func (c *Client) handleWhatsAppEvent(rawEvt any) {
 		if c.presencePending.Load() && c.enablePresence.Load() {
 			c.announcePresenceAsync()
 		}
+
+		if c.fullSyncContactsDirty.Swap(false) {
+			c.emit(&Message{Type: EventContactUpdate})
+		}
 	case *events.HistorySync:
 		c.handleHistorySyncEvent(evt)
 	}
@@ -523,7 +527,7 @@ func (c *Client) handleIncomingRevoke(
 	targetID := key.GetID()
 	cacheKey := chatJID.String() + ":" + targetID
 
-	if !c.isAuthorizedRevoke(ctx, chatJID, senderJID, key.GetFromMe(), evt.Info.IsGroup, cacheKey) {
+	if !c.isAuthorizedRevoke(ctx, chatJID, senderJID, evt.Info.IsFromMe, key.GetFromMe(), evt.Info.IsGroup, cacheKey) {
 		return
 	}
 
@@ -576,8 +580,12 @@ func (c *Client) matchesCachedAuthor(ctx context.Context, cacheKey string, sende
 	return !canon.IsEmpty() && canon.String() == senderJID.String()
 }
 
-func (c *Client) isAuthorizedRevoke(ctx context.Context, chatJID, senderJID types.JID, keyFromMe, isGroup bool, cacheKey string) bool {
+func (c *Client) isAuthorizedRevoke(ctx context.Context, chatJID, senderJID types.JID, evtFromMe, keyFromMe, isGroup bool, cacheKey string) bool {
 	if keyFromMe {
+		if evtFromMe {
+			return true
+		}
+
 		if !c.matchesCachedAuthor(ctx, cacheKey, senderJID) {
 			c.logger.Debugf("ignoring WhatsApp own-message revoke for %s from unverified/non-author %s", cacheKey, senderJID.String())
 
@@ -940,7 +948,9 @@ func (c *Client) handleContactEvent(evt *events.Contact) {
 		ContactName: name,
 	})
 
-	if !evt.FromFullSync {
+	if evt.FromFullSync {
+		c.fullSyncContactsDirty.Store(true)
+	} else {
 		c.emit(&Message{
 			Type:   EventContactUpdate,
 			UserID: canon.String(),
@@ -976,6 +986,7 @@ func (c *Client) handleJoinedGroupEvent(evt *events.JoinedGroup) {
 	})
 }
 
+//nolint:funlen
 func (c *Client) handleGroupInfoEvent(evt *events.GroupInfo) {
 	if evt == nil || evt.JID.IsEmpty() {
 		return
@@ -1014,22 +1025,23 @@ func (c *Client) handleGroupInfoEvent(evt *events.GroupInfo) {
 		// apply the available event deltas to the cached snapshot.
 		if prev := c.Users.GetGroup(groupID); prev != nil {
 			g = c.applyGroupInfoDelta(ctx, prev, evt)
-			if me := c.Me(); me != nil && c.jidListContainsMe(ctx, evt.Leave, me) {
-				isMe := func(id string) bool {
-					return id == me.JID || (me.LID != "" && id == me.LID)
-				}
-				g.Members = slices.DeleteFunc(g.Members, isMe)
-				g.Admins = slices.DeleteFunc(g.Admins, isMe)
-
-				c.Users.DeleteGroup(groupID)
-			} else {
-				c.Users.SetGroup(g)
-			}
 		}
 	}
 
 	if g == nil {
 		return
+	}
+
+	if me := c.Me(); me != nil && (c.jidListContainsMe(ctx, evt.Leave, me) || !slices.Contains(g.Members, me.JID)) {
+		isMe := func(id string) bool {
+			return id == me.JID || (me.LID != "" && id == me.LID)
+		}
+		g.Members = slices.DeleteFunc(g.Members, isMe)
+		g.Admins = slices.DeleteFunc(g.Admins, isMe)
+
+		c.Users.DeleteGroup(groupID)
+	} else {
+		c.Users.SetGroup(g)
 	}
 
 	c.emit(&Message{

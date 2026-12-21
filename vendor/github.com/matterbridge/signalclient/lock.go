@@ -8,7 +8,6 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
-	"syscall"
 )
 
 // activeStateLocks prevents two goroutines in the same process from opening the
@@ -24,10 +23,29 @@ type sessionLock struct {
 	once      sync.Once
 }
 
-func acquireSessionLock(statePath, accountKey string) (*sessionLock, error) {
+func resolveCanonicalStatePath(statePath string) (string, error) {
 	absPath, err := filepath.Abs(statePath)
 	if err != nil {
-		return nil, fmt.Errorf("signalclient: resolve state path: %w", err)
+		return "", fmt.Errorf("signalclient: resolve state path: %w", err)
+	}
+
+	resolved, err := filepath.EvalSymlinks(absPath)
+	if err == nil {
+		return resolved, nil
+	}
+
+	dirResolved, dirErr := filepath.EvalSymlinks(filepath.Dir(absPath))
+	if dirErr == nil {
+		return filepath.Join(dirResolved, filepath.Base(absPath)), nil
+	}
+
+	return absPath, nil
+}
+
+func acquireSessionLock(statePath, accountKey string) (*sessionLock, error) {
+	absPath, err := resolveCanonicalStatePath(statePath)
+	if err != nil {
+		return nil, err
 	}
 
 	lockKey := absPath + ":" + accountKey
@@ -61,7 +79,7 @@ func acquireSessionLock(statePath, accountKey string) (*sessionLock, error) {
 		return nil, fmt.Errorf("signalclient: open lock file: %w", err)
 	}
 
-	err = syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+	err = flockExclusiveNonBlocking(f)
 	if err != nil {
 		_ = f.Close()
 
@@ -100,7 +118,7 @@ func (l *sessionLock) Release() {
 
 	l.once.Do(func() {
 		if l.lockFile != nil {
-			_ = syscall.Flock(int(l.lockFile.Fd()), syscall.LOCK_UN)
+			_ = flockUnlock(l.lockFile)
 			_ = l.lockFile.Close()
 			l.lockFile = nil
 		}

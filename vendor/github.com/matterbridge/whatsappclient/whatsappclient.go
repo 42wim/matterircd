@@ -71,10 +71,11 @@ type Client struct {
 	connectReady chan error
 	teardownDone chan struct{}
 
-	connected        atomic.Bool
-	initialConnected atomic.Bool
-	enablePresence   atomic.Bool
-	presencePending  atomic.Bool
+	connected             atomic.Bool
+	initialConnected      atomic.Bool
+	enablePresence        atomic.Bool
+	presencePending       atomic.Bool
+	fullSyncContactsDirty atomic.Bool
 
 	wa        *whatsmeow.Client
 	handlerID uint32
@@ -583,7 +584,7 @@ func restrictSQLiteSidecarPerms(statePath string) error {
 		}
 
 		err = restrictFilePerms(sidecar)
-		if err != nil {
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
 	}

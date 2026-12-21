@@ -19,12 +19,30 @@ import (
 	"github.com/google/uuid"
 )
 
+type cachedChatMessage struct {
+	post      *ChatMessage
+	expiresAt time.Time
+}
+
 func sentCacheKey(convID string, ts uint64) string {
 	return convID + ":" + strconv.FormatUint(ts, 10)
 }
 
 func msgCacheKey(convID, authorACI string, ts uint64) string {
 	return convID + ":" + authorACI + ":" + strconv.FormatUint(ts, 10)
+}
+
+func (c *Client) nextTimestamp() uint64 {
+	now := uint64(max(time.Now().UnixMilli(), 1))
+
+	for {
+		prev := c.lastSentTS.Load()
+		next := max(now, prev+1)
+
+		if c.lastSentTS.CompareAndSwap(prev, next) {
+			return next
+		}
+	}
 }
 
 // IsOwnMessageEcho reports whether (convID, timestamp) was sent by this client session.
@@ -44,7 +62,53 @@ func (c *Client) CacheMessage(post *ChatMessage) {
 	}
 
 	cp := *post
-	c.msgCache.Add(msgCacheKey(post.ConvID, post.SenderACI, post.Timestamp), &cp)
+
+	var expiresAt time.Time
+	if post.ExpiresInSeconds > 0 {
+		expiresAt = time.Now().Add(time.Duration(post.ExpiresInSeconds) * time.Second)
+	}
+
+	c.msgCache.Add(msgCacheKey(post.ConvID, post.SenderACI, post.Timestamp), cachedChatMessage{
+		post:      &cp,
+		expiresAt: expiresAt,
+	})
+}
+
+func (c *Client) updateCachedMessage(convID, authorACI string, ts uint64, text string, mentions []Mention, styles []TextStyle) {
+	if c.msgCache == nil || convID == "" || ts == 0 {
+		return
+	}
+
+	key := msgCacheKey(convID, authorACI, ts)
+
+	entry, ok := c.msgCache.Get(key)
+	if !ok || entry.post == nil {
+		return
+	}
+
+	if !entry.expiresAt.IsZero() && !time.Now().Before(entry.expiresAt) {
+		c.msgCache.Remove(key)
+
+		return
+	}
+
+	cp := *entry.post
+	cp.Text = text
+	cp.Mentions = mentions
+	cp.TextStyles = styles
+
+	c.msgCache.Add(key, cachedChatMessage{
+		post:      &cp,
+		expiresAt: entry.expiresAt,
+	})
+}
+
+func (c *Client) evictCachedMessage(convID, authorACI string, ts uint64) {
+	if c.msgCache == nil || convID == "" || ts == 0 {
+		return
+	}
+
+	c.msgCache.Remove(msgCacheKey(convID, authorACI, ts))
 }
 
 // GetCachedMessage returns a copy of a cached message by (convID, authorACI, timestamp), or nil.
@@ -53,12 +117,20 @@ func (c *Client) GetCachedMessage(convID, authorACI string, ts uint64) *ChatMess
 		return nil
 	}
 
-	post, ok := c.msgCache.Get(msgCacheKey(convID, authorACI, ts))
-	if !ok || post == nil {
+	key := msgCacheKey(convID, authorACI, ts)
+
+	entry, ok := c.msgCache.Get(key)
+	if !ok || entry.post == nil {
 		return nil
 	}
 
-	cp := *post
+	if !entry.expiresAt.IsZero() && !time.Now().Before(entry.expiresAt) {
+		c.msgCache.Remove(key)
+
+		return nil
+	}
+
+	cp := *entry.post
 
 	return &cp
 }
@@ -70,7 +142,7 @@ func (c *Client) SendDirectMessage(ctx context.Context, peerACI, text string) (u
 
 // SendDirectMessageWithOptions sends a Signal DM with optional quote and mentions.
 func (c *Client) SendDirectMessageWithOptions(ctx context.Context, peerACI, text string, opts SendOptions) (uint64, error) {
-	ts := uint64(time.Now().UnixMilli())
+	ts := c.nextTimestamp()
 	dm := buildDataMessage(text, ts, opts)
 
 	err := c.sendDirectContent(ctx, peerACI, ts, &signalpb.Content{
@@ -92,7 +164,7 @@ func (c *Client) SendGroupMessage(ctx context.Context, groupID, text string) (ui
 
 // SendGroupMessageWithOptions sends a Signal group message with optional quote and mentions.
 func (c *Client) SendGroupMessageWithOptions(ctx context.Context, groupID, text string, opts SendOptions) (uint64, error) {
-	ts := uint64(time.Now().UnixMilli())
+	ts := c.nextTimestamp()
 	dm := buildDataMessage(text, ts, opts)
 
 	err := c.sendGroupContent(ctx, groupID, ts, &signalpb.Content{
@@ -114,7 +186,7 @@ func (c *Client) EditMessage(ctx context.Context, convID string, isGroup bool, t
 
 // EditMessageWithOptions edits a previously sent Signal message with optional mentions and text styles.
 func (c *Client) EditMessageWithOptions(ctx context.Context, convID string, isGroup bool, targetTS uint64, newText string, opts SendOptions) (uint64, error) {
-	ts := uint64(time.Now().UnixMilli())
+	ts := c.nextTimestamp()
 	dm := buildDataMessage(newText, ts, SendOptions{
 		Mentions:   opts.Mentions,
 		TextStyles: opts.TextStyles,
@@ -144,19 +216,14 @@ func (c *Client) EditMessageWithOptions(ctx context.Context, convID string, isGr
 		ownACI = me.ACI
 	}
 
-	if cached := c.GetCachedMessage(convID, ownACI, targetTS); cached != nil {
-		cached.Text = newText
-		cached.Mentions = opts.Mentions
-		cached.TextStyles = opts.TextStyles
-		c.CacheMessage(cached)
-	}
+	c.updateCachedMessage(convID, ownACI, targetTS, newText, opts.Mentions, opts.TextStyles)
 
 	return ts, nil
 }
 
 // DeleteMessage remotely deletes a previously sent Signal message (DeleteForEveryone).
 func (c *Client) DeleteMessage(ctx context.Context, convID string, isGroup bool, targetTS uint64) error {
-	ts := uint64(time.Now().UnixMilli())
+	ts := c.nextTimestamp()
 	content := &signalpb.Content{
 		Content: &signalpb.Content_DataMessage{
 			DataMessage: &signalpb.DataMessage{
@@ -168,16 +235,30 @@ func (c *Client) DeleteMessage(ctx context.Context, convID string, isGroup bool,
 		},
 	}
 
+	var err error
 	if isGroup {
-		return c.sendGroupContent(ctx, convID, ts, content)
+		err = c.sendGroupContent(ctx, convID, ts, content)
+	} else {
+		err = c.sendDirectContent(ctx, convID, ts, content)
 	}
 
-	return c.sendDirectContent(ctx, convID, ts, content)
+	if err != nil {
+		return err
+	}
+
+	ownACI := ""
+	if me := c.Me(); me != nil {
+		ownACI = me.ACI
+	}
+
+	c.evictCachedMessage(convID, ownACI, targetTS)
+
+	return nil
 }
 
 // SendReaction adds or removes an emoji reaction on a Signal message.
 func (c *Client) SendReaction(ctx context.Context, convID string, isGroup bool, targetAuthorACI string, targetTS uint64, emoji string, remove bool) error {
-	ts := uint64(time.Now().UnixMilli())
+	ts := c.nextTimestamp()
 
 	reaction := &signalpb.DataMessage_Reaction{
 		Emoji:               new(emoji),
@@ -212,7 +293,7 @@ func (c *Client) SendReaction(ctx context.Context, convID string, isGroup bool, 
 
 // SendTyping sends a Signal typing indicator (started or stopped) to a DM or group.
 func (c *Client) SendTyping(ctx context.Context, convID string, isGroup, started bool) error {
-	ts := uint64(time.Now().UnixMilli())
+	ts := c.nextTimestamp()
 	action := signalpb.TypingMessage_STOPPED
 
 	if started {

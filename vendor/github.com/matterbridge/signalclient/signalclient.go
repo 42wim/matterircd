@@ -82,6 +82,7 @@ type Client struct {
 
 	connected      atomic.Bool
 	sessionExpired atomic.Bool
+	lastSentTS     atomic.Uint64
 
 	sm        *signalmeow.Client
 	container *store.Container
@@ -89,7 +90,7 @@ type Client struct {
 	lock      *sessionLock
 
 	sentCache *lru.Cache[string, struct{}]
-	msgCache  *lru.Cache[string, *ChatMessage]
+	msgCache  *lru.Cache[string, cachedChatMessage]
 
 	logger        *logrus.Entry
 	rootLogger    *logrus.Logger
@@ -104,7 +105,7 @@ func New(cred Credentials) *Client {
 	apiLogger := rootAPILogger.WithFields(logrus.Fields{"prefix": "signalclient: API"})
 
 	sentCache, _ := lru.New[string, struct{}](sentCacheSize)
-	msgCache, _ := lru.New[string, *ChatMessage](msgCacheSize)
+	msgCache, _ := lru.New[string, cachedChatMessage](msgCacheSize)
 
 	return &Client{
 		cred:          cred,

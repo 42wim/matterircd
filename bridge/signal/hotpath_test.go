@@ -422,6 +422,15 @@ func TestSignalQuoteCrossConvGuardMentionsAndDisableShowOwnModified(t *testing.T
 	s.dispatchClientMessage(&signalclient.Message{Type: signalclient.EventDisconnected})
 	assert.False(t, s.connected.Load())
 	assert.True(t, s.reconnectRefreshGroups.Load())
+
+	// signalclient CacheMessage respects disappearing TTL and caches non-expiring posts.
+	sc.CacheMessage(&signalclient.ChatMessage{
+		ConvID:    "grp-public",
+		SenderACI: "aci-alice",
+		Timestamp: 1712345680000,
+		Text:      "kept",
+	})
+	assert.NotNil(t, sc.GetCachedMessage("grp-public", "aci-alice", 1712345680000))
 }
 
 func BenchmarkEncodeDecodeSignalID(b *testing.B) {

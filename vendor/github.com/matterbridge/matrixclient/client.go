@@ -472,6 +472,12 @@ func (c *Client) syncLoop() {
 			err := c.relogin(c.ctx)
 			if err != nil {
 				c.apiLogger.Errorf("reconnect: %s", err)
+
+				if errors.Is(err, ErrAuthExpired) {
+					c.handleSessionExpired(err)
+
+					return
+				}
 			}
 		}
 
