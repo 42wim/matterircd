@@ -803,6 +803,7 @@ func (m *Client) serverAlive(ctx context.Context, b *backoff.Backoff) error {
 
 		// bogus call to get the serverversion
 		m.apiLogger.Infof("serverAlive: Logout check #%d", retryCount)
+
 		resp, err := probeClient.Logout(traceCtx)
 
 		// Success condition: No error, and we have a server version
