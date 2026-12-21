@@ -405,12 +405,18 @@ func FormatAndShortenSummary(text string, opts SummaryOpts) string {
 	return b.String()
 }
 
+var summaryCRReplacer = strings.NewReplacer("\r\n", "\n", "\r", "\n")
+
 // formatSummaryText formats multi-line summary text per line before collapsing
 // newlines into spaces so block-level constructs (e.g. headings) do not bleed
 // across lines, while rendering fenced code blocks as inline code.
 //
 //nolint:funlen,gocognit,gocyclo
 func formatSummaryText(text string, opts SummaryOpts) string {
+	if strings.IndexByte(text, '\r') >= 0 {
+		text = summaryCRReplacer.Replace(text)
+	}
+
 	if !strings.ContainsRune(text, '\n') {
 		return formatMarkdownAndEmoji(
 			text,

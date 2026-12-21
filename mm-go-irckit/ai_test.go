@@ -219,6 +219,7 @@ func TestParseSummarizeLimitRejectsInvalidModelsAndCapsDuration(t *testing.T) {
 func TestGetSummarizeEventsTargetRouting(t *testing.T) {
 	pubCh := &bridge.ChannelInfo{ID: "ch-general", Name: "general", DM: false}
 	dmCh := &bridge.ChannelInfo{ID: "dm-alice", Name: "dm__alice", DM: true}
+	noteDM := &bridge.ChannelInfo{ID: "dm-self", Name: "note-to-self", DM: true}
 
 	br := &summarizeTestBridge{
 		replayTestBridge: &replayTestBridge{
@@ -228,9 +229,10 @@ func TestGetSummarizeEventsTargetRouting(t *testing.T) {
 			},
 		},
 		dmChannels: map[string]*bridge.ChannelInfo{
-			"general":  pubCh,
-			"#general": pubCh,
-			"alice":    dmCh,
+			"general":       pubCh,
+			"#general":      pubCh,
+			"alice":         dmCh,
+			"#note-to-self": noteDM,
 		},
 		channelPosts: map[string][]*bridge.Event{
 			"ch-general": {{Data: &bridge.ChannelMessageEvent{Text: "pub"}}},
@@ -245,6 +247,12 @@ func TestGetSummarizeEventsTargetRouting(t *testing.T) {
 	_, _, err := u.getSummarizeEvents("#alice", summarizeQuery{Count: 10})
 	if err == nil || !strings.Contains(err.Error(), "channel '#alice' not found") {
 		t.Fatalf("expected #alice to fail as channel not found, got %v", err)
+	}
+
+	// #note-to-self with DM=true (even when IsDMChannelName is false) must be rejected as a channel target.
+	_, _, err = u.getSummarizeEvents("#note-to-self", summarizeQuery{Count: 10})
+	if err == nil || !strings.Contains(err.Error(), "channel '#note-to-self' not found") {
+		t.Fatalf("expected #note-to-self DM to fail as channel not found, got %v", err)
 	}
 
 	// @general must not resolve to non-DM public channel #general.

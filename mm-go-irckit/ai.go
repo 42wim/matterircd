@@ -163,7 +163,7 @@ func (u *User) resolveSummarizeChannelTarget(ctx context.Context, br bridge.Brid
 	}
 
 	brchannel, err := br.GetChannel(ctx, channelID)
-	if err != nil || brchannel == nil || br.IsDMChannelName(brchannel.Name) {
+	if err != nil || brchannel == nil || brchannel.DM || br.IsDMChannelName(brchannel.Name) {
 		return "", nil, fmt.Errorf("channel '#%s' not found", channelName)
 	}
 

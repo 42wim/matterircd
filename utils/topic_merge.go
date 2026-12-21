@@ -360,6 +360,10 @@ func matchMarkdownLinkSpans(raw, irc string, rawOffset, closeBracket int, pm *pa
 	labelRaw := raw[openBracket+1 : closeBracket]
 	urlRaw := raw[closeBracket+2 : closeParen]
 
+	if urlRaw == "" || (!isImage && labelRaw == "") || strings.IndexByte(labelRaw, '[') >= 0 {
+		return out, 0, 0, false
+	}
+
 	// Handle redundant links [url](url) rendered directly as url without parens.
 	if !isImage && isRedundantLinkLabel(labelRaw, urlRaw) {
 		if strings.HasPrefix(irc, urlRaw) {

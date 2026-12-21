@@ -20,10 +20,8 @@ func (c *AIConfig) GetBaseURL(provider string) string {
 			return strings.TrimRight(u, "/")
 		}
 
-		if p == ai.AIClaudeProvider && c.URLs[ai.AIAnthropicProvider] != "" {
-			return strings.TrimRight(c.URLs[ai.AIAnthropicProvider], "/")
-		} else if p == ai.AIAnthropicProvider && c.URLs[ai.AIClaudeProvider] != "" {
-			return strings.TrimRight(c.URLs[ai.AIClaudeProvider], "/")
+		if alias := ai.ProviderAlias(p); alias != "" && c.URLs[alias] != "" {
+			return strings.TrimRight(c.URLs[alias], "/")
 		}
 	}
 
@@ -73,7 +71,7 @@ func (c *AIConfig) GetBaseURL(provider string) string {
 
 		return ai.DefaultOpenRouterBaseURL
 	case ai.AIOllamaProvider, ai.AILocalProvider, ai.AIvLLMProvider:
-		if (cfgP == p || cfgP == ai.AILocalProvider || cfgP == ai.AIOllamaProvider || cfgP == ai.AIvLLMProvider || cfgP == "" || cfgP == ai.AIGeminiProvider) && c.URL != "" {
+		if (cfgP == p || cfgP == ai.AILocalProvider || cfgP == ai.AIOllamaProvider || cfgP == ai.AIvLLMProvider || cfgP == "") && c.URL != "" {
 			return strings.TrimRight(c.URL, "/")
 		}
 
@@ -90,7 +88,7 @@ func (c *AIConfig) GetBaseURL(provider string) string {
 }
 
 // GetToken resolves the token for the requested provider, ensuring credentials
-// do not cross provider or endpoint boundaries while preserving the legacy Copilot token fallback.
+// do not cross provider or endpoint boundaries.
 //
 //nolint:funlen,gocyclo,gocognit
 func (c *AIConfig) GetToken(provider string) string {

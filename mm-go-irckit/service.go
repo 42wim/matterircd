@@ -91,7 +91,7 @@ func loginMatrix(u *User, toUser *User, args []string) {
 		return
 	}
 
-	u.Credentials = cred
+	u.setCredentials(cred)
 
 	err := u.loginTo(serviceMatrix)
 	if err != nil {
@@ -103,16 +103,18 @@ func loginMatrix(u *User, toUser *User, args []string) {
 
 	br := u.currentBridge()
 
-	go finishMatrixPostLogin(u, toUser, br)
+	u.startSyncTask(br, func(ctx context.Context) {
+		finishMatrixPostLogin(ctx, u, toUser, br)
+	})
 }
 
-func finishMatrixPostLogin(u *User, toUser *User, br bridge.Bridger) {
-	if br == nil || u.currentBridge() != br || u.sessionContext().Err() != nil {
+func finishMatrixPostLogin(ctx context.Context, u *User, toUser *User, br bridge.Bridger) {
+	if br == nil || u.currentBridge() != br || ctx.Err() != nil {
 		return
 	}
 
-	ready, ok := waitMatrixInitialSync(u, toUser, br)
-	if !ok || u.currentBridge() != br {
+	ready, ok := waitMatrixInitialSync(ctx, u, toUser, br)
+	if !ok || u.currentBridge() != br || ctx.Err() != nil {
 		return
 	}
 
@@ -125,12 +127,20 @@ func finishMatrixPostLogin(u *User, toUser *User, br bridge.Bridger) {
 		return
 	}
 
+	reportMatrixEncryptionState(ctx, u, toUser, br, ready)
+}
+
+func reportMatrixEncryptionState(ctx context.Context, u *User, toUser *User, br bridge.Bridger, ready bool) {
 	state := "this session is unverified"
 
 	if !ready {
 		state = "could not determine if this session is verified yet"
 	} else if v, ok := br.(interface{ DeviceVerified() (bool, error) }); ok {
 		verified, err := v.DeviceVerified()
+
+		if ctx.Err() != nil || u.currentBridge() != br {
+			return
+		}
 
 		switch {
 		case err != nil:
@@ -155,7 +165,7 @@ func finishMatrixPostLogin(u *User, toUser *User, br bridge.Bridger) {
 	}
 }
 
-func waitMatrixInitialSync(u *User, toUser *User, br bridge.Bridger) (bool, bool) {
+func waitMatrixInitialSync(ctx context.Context, u *User, toUser *User, br bridge.Bridger) (bool, bool) {
 	w, ok := br.(interface {
 		WaitReady(ctx context.Context) bool
 	})
@@ -172,14 +182,12 @@ func waitMatrixInitialSync(u *User, toUser *User, br bridge.Bridger) (bool, bool
 
 	u.respondService(toUser, fmt.Sprintf("starting initial Matrix sync%s (this could be a while)%s", ellipsis, ellipsis), serviceMatrix)
 
-	sessionCtx := u.sessionContext()
-
-	waitCtx, cancel := context.WithTimeout(sessionCtx, matrixReadyTimeout)
+	waitCtx, cancel := context.WithTimeout(ctx, matrixReadyTimeout)
 	ready := w.WaitReady(waitCtx)
 
 	cancel()
 
-	if !ready && sessionCtx.Err() != nil {
+	if !ready && ctx.Err() != nil {
 		return false, false
 	}
 
@@ -450,7 +458,7 @@ func loginExperimentalService(u *User, toUser *User, service, displayName, usage
 		return
 	}
 
-	u.Credentials = cred
+	u.setCredentials(cred)
 
 	err := u.loginTo(service)
 	if err != nil {
@@ -582,7 +590,7 @@ func loginRocketChat(u *User, toUser *User, args []string) {
 		return
 	}
 
-	u.Credentials = cred
+	u.setCredentials(cred)
 
 	err := u.loginTo(serviceRocketChat)
 	if err != nil {
@@ -765,7 +773,7 @@ func login(u *User, toUser *User, args []string, service string) {
 			return
 		}
 
-		u.Credentials = cred
+		u.setCredentials(cred)
 
 		err := u.loginTo(serviceSlack)
 		if err != nil {
@@ -872,7 +880,7 @@ func login(u *User, toUser *User, args []string, service string) {
 		return
 	}
 
-	u.Credentials = cred
+	u.setCredentials(cred)
 
 	err := u.loginTo(serviceMattermost)
 	if err != nil {
@@ -984,13 +992,15 @@ func resolveServicePostID(u *User, service, raw string) (string, string, error) 
 	postlistURL := ""
 
 	if service == serviceMattermost {
+		cred := u.getCredentials()
 		proto := "https"
+
 		if u.cfg.Mattermost().Insecure {
 			proto = "http"
 		}
 
-		postlistURL = proto + "://" + u.Credentials.Server + "/" + u.Credentials.Team + "/pl/"
-		if u.Credentials.Server != "" && strings.HasPrefix(strings.ToLower(raw), strings.ToLower(postlistURL)) {
+		postlistURL = proto + "://" + cred.Server + "/" + cred.Team + "/pl/"
+		if cred.Server != "" && strings.HasPrefix(strings.ToLower(raw), strings.ToLower(postlistURL)) {
 			raw = raw[len(postlistURL):]
 		}
 	}
@@ -1840,7 +1850,7 @@ func (u *User) sendScrollback(target, from, msg, timeTag string) {
 		msgPrefix := prefix
 
 		if timeTag != "" {
-			cmd = timeTag + " :" + prefix.String() + " PRIVMSG"
+			cmd = buildServerTimeCommand(timeTag, prefix, irc.PRIVMSG)
 			msgPrefix = nil
 		}
 

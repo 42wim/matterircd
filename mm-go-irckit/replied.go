@@ -439,13 +439,18 @@ func (u *User) repliedClear(toUser *User, args []string) {
 		rawIDs     []string
 	)
 
-	if chName, ok := strings.CutPrefix(args[0], "#"); ok {
+	if strings.HasPrefix(args[0], "#") {
 		br := u.currentBridge()
 		if br == nil {
 			return
 		}
 
-		targetChID = br.GetChannelID(u.ctx, chName, br.GetMe().TeamID)
+		var teamID string
+		if me := br.GetMe(); me != nil {
+			teamID = me.TeamID
+		}
+
+		targetChID = br.GetChannelID(u.ctx, args[0], teamID)
 		if targetChID == "" {
 			u.MsgUser(toUser, args[0]+" not found")
 			return
@@ -574,9 +579,12 @@ func repliedCmd(u *User, toUser *User, args []string, _ string) {
 			return
 		}
 
-		chName := strings.TrimPrefix(args[0], "#")
+		var teamID string
+		if me := br.GetMe(); me != nil {
+			teamID = me.TeamID
+		}
 
-		channelID := br.GetChannelID(u.ctx, chName, br.GetMe().TeamID)
+		channelID := br.GetChannelID(u.ctx, args[0], teamID)
 		if channelID == "" {
 			u.MsgUser(toUser, args[0]+" not found")
 			return

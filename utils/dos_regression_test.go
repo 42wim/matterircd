@@ -64,7 +64,22 @@ func TestReverseLinksAndMarkdownLinksUnbalancedLinearTime(t *testing.T) {
 	mergedNested := MergeTopicEdit(in6, in6+"!", ProcessMessageOpts{})
 	assert.True(t, strings.HasSuffix(mergedNested, "!"))
 
+	in7 := strings.Repeat("[", 5_000) + "*a*]()"
+	irc7 := FormatTopic(in7, ProcessMessageOpts{})
+	mergedEmptyLink := MergeTopicEdit(in7, irc7+"!", ProcessMessageOpts{})
+	assert.Equal(t, in7+"!", mergedEmptyLink)
+
+	// Nested outer bracket around a real Markdown link with LinkText == "" must preserve the outer '['.
+	rawBracketedLink := "[[text](https://example.com)]"
+	assert.Equal(t, "[edited]", MergeTopicEdit(rawBracketedLink, "[edited]", ProcessMessageOpts{}))
+
 	assert.Less(t, time.Since(start), 2*time.Second, "link/paren scanners must stay O(N) on adversarial inputs")
+}
+
+func TestFormatAndShortenSummaryStripsCarriageReturns(t *testing.T) {
+	assert.Equal(t, "one two", FormatAndShortenSummary("one\r\ntwo", SummaryOpts{DisableMarkdown: true}))
+	assert.Equal(t, "one two", FormatAndShortenSummary("one\rtwo", SummaryOpts{DisableMarkdown: true}))
+	assert.Equal(t, "one two", FormatAndShortenSummary("one\rtwo", SummaryOpts{}))
 }
 
 func TestFormatTableBoundsFallback(t *testing.T) {
