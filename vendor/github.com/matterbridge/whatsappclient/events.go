@@ -986,6 +986,7 @@ func (c *Client) handleJoinedGroupEvent(evt *events.JoinedGroup) {
 	})
 }
 
+//nolint:funlen
 func (c *Client) handleGroupInfoEvent(evt *events.GroupInfo) {
 	if evt == nil || evt.JID.IsEmpty() {
 		return
