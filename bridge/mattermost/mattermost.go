@@ -1028,7 +1028,7 @@ func (m *Mattermost) Join(ctx context.Context, channelName string) (string, stri
 	}
 
 	if teamID == "" {
-		teamID = m.mc.Team.ID
+		teamID = m.mainTeamID()
 	}
 
 	channelID := m.mc.GetChannelID(ctx, channelName, teamID)
@@ -1055,27 +1055,42 @@ func (m *Mattermost) List(ctx context.Context) (map[string]string, error) {
 	}
 
 	channelinfo := make(map[string]string)
+	mainTeamID := m.mainTeamID()
 
 	for _, channel := range append(m.mc.GetChannels(), m.mc.GetMoreChannels()...) {
 		// FIXME: This needs to be broken up into multiple messages to fit <510 chars
-		if m.mc.IsDMChannelName(channel.Name) {
+		if channel.Type == model.ChannelTypeDirect || m.mc.IsDMChannelName(channel.Name) {
 			continue
 		}
 
-		channelName := "#" + channel.Name
-		// prefix channels outside of our team with team name
-		if channel.TeamId != m.mc.Team.ID {
-			channelName = m.mc.GetTeamName(ctx, channel.TeamId) + "/" + channel.Name
-		}
-
+		channelName := m.listChannelName(ctx, channel, mainTeamID)
 		channelinfo[channelName] = strings.ReplaceAll(channel.Header, "\n", " | ")
 	}
 
 	return channelinfo, nil
 }
 
+func (m *Mattermost) listChannelName(ctx context.Context, channel *model.Channel, mainTeamID string) string {
+	if channel.Type == model.ChannelTypeGroup {
+		if name := m.GetChannelName(ctx, channel.Id); strings.HasPrefix(name, "#") {
+			return name
+		}
+
+		return "#" + channel.Name
+	}
+
+	// prefix channels outside of our team with team name
+	if channel.TeamId != "" && channel.TeamId != mainTeamID {
+		if teamName := m.mc.GetTeamName(ctx, channel.TeamId); teamName != "" {
+			return teamName + "/" + channel.Name
+		}
+	}
+
+	return "#" + channel.Name
+}
+
 func (m *Mattermost) Part(ctx context.Context, channelID string) error {
-	return m.mc.RemoveUserFromChannel(ctx, channelID, m.mc.User.Id)
+	return m.mc.RemoveUserFromChannel(ctx, channelID, m.myUserID())
 }
 
 func (m *Mattermost) UpdateChannels(ctx context.Context) error {
@@ -1199,8 +1214,10 @@ func (m *Mattermost) MsgChannel(ctx context.Context, channelID, text string) (st
 }
 
 func (m *Mattermost) MsgChannelThread(ctx context.Context, channelID, parentID, text string) (string, error) {
+	myID := m.myUserID()
+
 	props := map[string]any{
-		"matterircd_" + m.mc.User.Id: m.instanceTag,
+		"matterircd_" + myID: m.instanceTag,
 	}
 
 	msgType := ""
@@ -1212,7 +1229,7 @@ func (m *Mattermost) MsgChannelThread(ctx context.Context, channelID, parentID, 
 	}
 
 	post := &model.Post{
-		UserId:    m.mc.User.Id,
+		UserId:    myID,
 		ChannelId: channelID,
 		Message:   text,
 		RootId:    parentID,
@@ -1244,7 +1261,7 @@ func (m *Mattermost) ModifyPost(ctx context.Context, msgID, text string) error {
 func (m *Mattermost) AddReaction(ctx context.Context, msgID, emoji string) error {
 	logger.Debugf("adding reaction %#v, %#v", msgID, emoji)
 	reaction := &model.Reaction{
-		UserId:    m.mc.User.Id,
+		UserId:    m.myUserID(),
 		PostId:    msgID,
 		EmojiName: emoji,
 		CreateAt:  0,
@@ -1258,7 +1275,7 @@ func (m *Mattermost) AddReaction(ctx context.Context, msgID, emoji string) error
 func (m *Mattermost) RemoveReaction(ctx context.Context, msgID, emoji string) error {
 	logger.Debugf("removing reaction %#v, %#v", msgID, emoji)
 	reaction := &model.Reaction{
-		UserId:    m.mc.User.Id,
+		UserId:    m.myUserID(),
 		PostId:    msgID,
 		EmojiName: emoji,
 		CreateAt:  0,
@@ -1409,7 +1426,7 @@ func (m *Mattermost) Kick(ctx context.Context, channelID, username string) error
 }
 
 func (m *Mattermost) SetStatus(ctx context.Context, status string) error {
-	return m.mc.UpdateStatus(ctx, m.mc.User.Id, status)
+	return m.mc.UpdateStatus(ctx, m.myUserID(), status)
 }
 
 // RefreshActivity implements bridge.ActivityRefresher.
@@ -1496,7 +1513,7 @@ func (m *Mattermost) GetDMChannelID(ctx context.Context, userID string) string {
 		return channelID
 	}
 
-	dmName := m.mc.GetDMChannelName(m.mc.User.Id, userID)
+	dmName := m.mc.GetDMChannelName(m.myUserID(), userID)
 
 	channelID := m.GetChannelID(ctx, dmName, "")
 	if channelID != "" {
@@ -1515,7 +1532,7 @@ func (m *Mattermost) GetDMUser(ctx context.Context, channelName string) *bridge.
 		return nil
 	}
 
-	otherUserID, ok := m.mc.GetDMOtherUserID(channelName, m.mc.User.Id)
+	otherUserID, ok := m.mc.GetDMOtherUserID(channelName, m.myUserID())
 	if !ok {
 		logger.Errorf("not a DM message, incorrect channelName: %s", channelName)
 		return nil
@@ -1606,12 +1623,12 @@ func (m *Mattermost) CreateChannel(ctx context.Context, channelName string, chan
 }
 
 func (m *Mattermost) GetChannel(ctx context.Context, channelID string) (*bridge.ChannelInfo, error) {
-	if channelID == "" || strings.HasPrefix(channelID, "&") || channelID == m.mc.User.Nickname || channelID == m.mc.User.Username {
+	if channelID == "" || strings.HasPrefix(channelID, "&") || m.isOwnUserName(channelID) {
 		return nil, errors.New("invalid channel id")
 	}
 
 	if strings.HasPrefix(channelID, "#") {
-		chID := m.GetChannelID(ctx, channelID, m.GetMe().TeamID)
+		chID := m.GetChannelID(ctx, channelID, m.mainTeamID())
 		if chID == "" {
 			return nil, errors.New("channel not found")
 		}
@@ -1763,8 +1780,21 @@ func (m *Mattermost) mainTeamID() string {
 	return m.mc.Team.ID
 }
 
+func (m *Mattermost) selfAndTeam() (*model.User, *matterclient.Team) {
+	if m.mc == nil {
+		return nil, nil
+	}
+
+	m.mc.RLock()
+	defer m.mc.RUnlock()
+
+	return m.mc.User, m.mc.Team
+}
+
 func (m *Mattermost) GetMe() *bridge.UserInfo {
-	return m.createUser(m.mc.User)
+	self, _ := m.selfAndTeam()
+
+	return m.createUser(self)
 }
 
 func (m *Mattermost) GetUserByUsername(ctx context.Context, username string) *bridge.UserInfo {
@@ -1791,10 +1821,11 @@ func (m *Mattermost) createUser(mmuser *model.User) *bridge.UserInfo {
 	me := false
 	teamID := ""
 
-	if m.mc.User != nil {
-		me = mmuser.Id == m.mc.User.Id
-		if me && m.mc.Team != nil {
-			teamID = m.mc.Team.ID
+	self, team := m.selfAndTeam()
+	if self != nil {
+		me = mmuser.Id == self.Id
+		if me && team != nil {
+			teamID = team.ID
 		}
 	}
 
@@ -1816,8 +1847,8 @@ func (m *Mattermost) createUser(mmuser *model.User) *bridge.UserInfo {
 	// We only care about mentions for ourselves
 	var mentionKeys []string
 
-	if me && m.mc.User != nil && m.mc.User.NotifyProps != nil {
-		if keys := m.mc.User.NotifyProps["mention_keys"]; keys != "" {
+	if me && self != nil && self.NotifyProps != nil {
+		if keys := self.NotifyProps["mention_keys"]; keys != "" {
 			mentionKeys = strings.Split(keys, ",")
 		}
 	}
@@ -2959,7 +2990,7 @@ func (m *Mattermost) GetChannelID(ctx context.Context, channelName, teamID strin
 
 	if user != nil && user.User != "" {
 		targetID := user.User
-		myID := m.mc.User.Id
+		myID := m.myUserID()
 		dmName := m.mc.GetDMChannelName(myID, targetID)
 
 		return m.mc.GetChannelID(ctx, dmName, teamID)
@@ -3191,7 +3222,7 @@ func (m *Mattermost) getDMChannelID(ctx context.Context, userID string) (string,
 		return channelID, nil
 	}
 
-	dchannel, err := m.mc.CreateDirectChannel(ctx, m.mc.User.Id, userID)
+	dchannel, err := m.mc.CreateDirectChannel(ctx, m.myUserID(), userID)
 	if err != nil {
 		return "", err
 	}

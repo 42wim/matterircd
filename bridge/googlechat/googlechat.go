@@ -186,6 +186,10 @@ func (g *GoogleChat) buildClient(
 	gc.PollFallback = rc.GoogleChat.PollFallback
 	gc.OnAuthPrompt = onAuthPrompt
 	gc.OnWsConnect = func() {
+		if g.ctx.Err() != nil || g.authExpired.Load() {
+			return
+		}
+
 		g.rebuildNames()
 
 		if onWsConnect != nil {

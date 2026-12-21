@@ -212,7 +212,7 @@ func TestEmitChatPostClonesHistoryEvent(t *testing.T) {
 		Text:      "hello world",
 	}
 
-	s.emitChatPost(post, "posted")
+	s.emitChatPost(post, "posted", false)
 
 	emitted := <-evChan
 	emittedData, ok := emitted.Data.(*bridge.ChannelMessageEvent)
@@ -316,6 +316,112 @@ func TestSignalRelativeStateSaveFileOpensSQLite(t *testing.T) {
 	if !errors.Is(err, signalclient.ErrNotLinked) {
 		t.Fatalf("expected ErrNotLinked for fresh relative SQLite store %q, got: %v", defaultStateSaveFile, err)
 	}
+}
+
+func TestSignalQuoteCrossConvGuardMentionsAndDisableShowOwnModified(t *testing.T) {
+	initLogger(&config.RuntimeConfig{})
+
+	cfgPath := filepath.Join(t.TempDir(), "matterircd.toml")
+
+	err := os.WriteFile(cfgPath, []byte("[signal]\nDisableShowOwnModified = true\n"), 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := config.Load(cfgPath, pflag.NewFlagSet("test", pflag.ContinueOnError))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	metaCache, _ := lru.New[string, msgMeta](16)
+	ctx, cancel := context.WithCancel(t.Context())
+	t.Cleanup(cancel)
+
+	sc := signalclient.New(signalclient.Credentials{})
+	sc.User = &signalclient.User{ACI: "aci-me"}
+
+	s := &Signal{
+		sc:           sc,
+		cfg:          cfg,
+		ctx:          ctx,
+		cancel:       cancel,
+		done:         make(chan struct{}),
+		eventChan:    make(chan *bridge.Event, 8),
+		msgMetaCache: metaCache,
+		history:      newHistoryStore(20),
+		aciByNick:    map[string]string{"alice": "aci-alice"},
+		nickByACI:    map[string]string{"aci-alice": "alice"},
+	}
+
+	// Cross-conversation quote & GetPost must be rejected.
+	postID := encodeSignalID("dm-secret", "aci-alice", 1712345678901)
+	metaCache.Add(postID, msgMeta{
+		convID:    "dm-secret",
+		authorACI: "aci-alice",
+		timestamp: 1712345678901,
+	})
+
+	_, err = s.buildQuote("grp-public", postID)
+	if err == nil || !strings.Contains(err.Error(), "does not belong to this conversation") {
+		t.Fatalf("expected cross-conversation quote error, got %v", err)
+	}
+
+	q, err := s.buildQuote("dm-secret", postID)
+	if err != nil {
+		t.Fatalf("same-conversation buildQuote failed: %v", err)
+	}
+
+	assert.Equal(t, uint64(1712345678901), q.Timestamp)
+
+	_, err = s.GetPost(ctx, "grp-public", postID)
+	if err == nil || !strings.Contains(err.Error(), "does not belong to this conversation") {
+		t.Fatalf("expected cross-conversation GetPost error, got %v", err)
+	}
+
+	// Outbound mention matching must not swallow trailing sentence punctuation.
+	aci, nextIdx, ok := s.matchMentionAt([]rune("Thanks @alice."), 7, map[string]struct{}{"aci-alice": {}})
+	assert.True(t, ok)
+	assert.Equal(t, "aci-alice", aci)
+	assert.Equal(t, 13, nextIdx)
+
+	// DisableShowOwnModified must still update local history on own remote edits/deletes.
+	orig := &signalclient.ChatMessage{
+		ConvID:    "grp-public",
+		SenderACI: "aci-me",
+		Timestamp: 1712345679000,
+		IsGroup:   true,
+		Text:      "before",
+	}
+	s.emitChatPost(orig, "posted", false)
+	<-s.eventChan
+
+	s.handlePostEdited(&signalclient.Message{
+		Post: &signalclient.ChatMessage{
+			ConvID:          "grp-public",
+			SenderACI:       "aci-me",
+			Timestamp:       1712345679500,
+			TargetTimestamp: 1712345679000,
+			IsGroup:         true,
+			Text:            "after",
+		},
+	})
+	assert.Empty(t, s.eventChan)
+
+	evs := s.history.getRecent("grp-public", 10)
+	assert.Len(t, evs, 1)
+
+	stored, ok := evs[0].Data.(*bridge.ChannelMessageEvent)
+	assert.True(t, ok)
+	assert.Contains(t, stored.Text, "after")
+
+	// Initial EventConnected does not trigger RefreshGroups; EventDisconnected clears connected.
+	s.dispatchClientMessage(&signalclient.Message{Type: signalclient.EventConnected})
+	assert.True(t, s.connected.Load())
+	assert.False(t, s.reconnectRefreshGroups.Load())
+
+	s.dispatchClientMessage(&signalclient.Message{Type: signalclient.EventDisconnected})
+	assert.False(t, s.connected.Load())
+	assert.True(t, s.reconnectRefreshGroups.Load())
 }
 
 func BenchmarkEncodeDecodeSignalID(b *testing.B) {

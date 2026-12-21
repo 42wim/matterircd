@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -914,4 +915,36 @@ func TestMSTeamsThreadMethodsUnwrapReplyIDToRoot(t *testing.T) {
 	assert.NotEmpty(t, getThreadPaths)
 	assert.Contains(t, getThreadPaths[0], ";messageid="+rootID)
 	mu.Unlock()
+}
+
+func TestMSTeamsTypingCacheBoundedAndConnectedShutdownGuard(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+
+	m := &MSTeams{
+		ctx: ctx,
+	}
+
+	baseNow := int64(1_700_000_000_000)
+
+	// Debounce within 4s window and bound map size at 256 entries.
+	assert.True(t, m.allowTypingSend("#ch-0", baseNow))
+	assert.False(t, m.allowTypingSend("#ch-0", baseNow+1000))
+	assert.True(t, m.allowTypingSend("#ch-0", baseNow+4000))
+
+	for i := range 300 {
+		assert.True(t, m.allowTypingSend(fmt.Sprintf("#ch-%d", i+1), baseNow+5000))
+	}
+
+	m.lastTypingMu.Lock()
+	assert.LessOrEqual(t, len(m.lastTypingSent), 256)
+	m.lastTypingMu.Unlock()
+
+	// EventConnected must not flip connected true after ctx cancellation.
+	m.dispatchClientMessage(&msteamsclient.Message{Type: msteamsclient.EventConnected})
+	assert.True(t, m.connected.Load())
+
+	cancel()
+	m.connected.Store(false)
+	m.dispatchClientMessage(&msteamsclient.Message{Type: msteamsclient.EventConnected})
+	assert.False(t, m.connected.Load())
 }

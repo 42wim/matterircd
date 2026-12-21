@@ -37,12 +37,15 @@ func Enabled() bool {
 }
 
 type Signal struct {
-	sc             *signalclient.Client
-	credentials    bridge.Credentials
-	eventChan      chan *bridge.Event
-	connected      atomic.Bool
-	authExpired    atomic.Bool
-	onWsDisconnect func(error)
+	sc                     *signalclient.Client
+	credentials            bridge.Credentials
+	eventChan              chan *bridge.Event
+	connected              atomic.Bool
+	authExpired            atomic.Bool
+	initialLoginDone       atomic.Bool
+	reconnectSyncNeeded    atomic.Bool
+	reconnectRefreshGroups atomic.Bool
+	onWsDisconnect         func(error)
 
 	done       chan struct{}
 	logoutOnce sync.Once
@@ -177,7 +180,11 @@ func New(
 	})
 	sc.ForceSyncOnReconnect = rc.Signal.ForceSyncOnReconnect
 	sc.OnConnect = func() {
-		if s.cfg.Current().Signal.ForceSyncOnReconnect {
+		if s.ctx.Err() != nil || s.authExpired.Load() {
+			return
+		}
+
+		if s.initialLoginDone.Load() && s.reconnectSyncNeeded.Swap(false) && s.cfg.Current().Signal.ForceSyncOnReconnect {
 			sc.SyncContacts(s.ctx)
 			sc.SyncGroups(s.ctx)
 			s.rebuildNames()
@@ -194,6 +201,9 @@ func New(
 			return
 		}
 
+		s.connected.Store(false)
+		s.reconnectSyncNeeded.Store(true)
+
 		if onWsDisconnect != nil {
 			onWsDisconnect(err)
 		}
@@ -207,20 +217,19 @@ func New(
 	setBridgeLogLevels(rc)
 	s.unregisterReloadHook = cfg.RegisterReloadHook(setBridgeLogLevels)
 
-	s.sc = sc
-
 	err := sc.Login(bridgeCtx)
 	if err != nil {
-		s.sc = nil
 		s.unregisterReloadHook()
 		bridgeCancel()
 
 		return nil, nil, err
 	}
 
+	s.sc = sc
 	s.connected.Store(true)
 	s.snapshotAllGroups()
 	s.rebuildNames()
+	s.initialLoginDone.Store(true)
 
 	go s.handleSignal()
 
@@ -498,6 +507,10 @@ func (s *Signal) buildQuote(convID, rawPostID string) (*signalclient.Quote, erro
 	meta, ok := s.resolvePostMeta(convID, rawPostID)
 	if !ok || meta.timestamp == 0 {
 		return nil, fmt.Errorf("signal: unknown quoted message ID %q", rawPostID)
+	}
+
+	if convID != "" && meta.convID != "" && meta.convID != convID {
+		return nil, fmt.Errorf("signal: quoted message %q does not belong to this conversation", rawPostID)
 	}
 
 	q := &signalclient.Quote{
@@ -927,6 +940,9 @@ func (s *Signal) GetUserChannels(_ context.Context, userID string) ([]string, er
 
 func (s *Signal) List(_ context.Context) (map[string]string, error) {
 	out := make(map[string]string)
+	if s.sc == nil {
+		return out, nil
+	}
 
 	for _, g := range s.sc.GetGroups() {
 		out["#"+s.channelNameByID(g.ID)] = g.Description
@@ -1257,6 +1273,10 @@ func (s *Signal) GetPost(ctx context.Context, channelID, postID string) (*bridge
 	meta, ok := s.resolvePostMeta(channelID, postID)
 	if !ok {
 		return nil, fmt.Errorf("signal: message %q not found", postID)
+	}
+
+	if channelID != "" && meta.convID != "" && meta.convID != channelID {
+		return nil, fmt.Errorf("signal: message %q does not belong to this conversation", postID)
 	}
 
 	qp := &bridge.QuotedPost{

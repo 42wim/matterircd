@@ -26,12 +26,15 @@ const (
 )
 
 type WhatsApp struct {
-	wc             *whatsappclient.Client
-	credentials    bridge.Credentials
-	eventChan      chan *bridge.Event
-	onWsDisconnect func(error)
-	connected      atomic.Bool
-	authExpired    atomic.Bool
+	wc                     *whatsappclient.Client
+	credentials            bridge.Credentials
+	eventChan              chan *bridge.Event
+	onWsDisconnect         func(error)
+	connected              atomic.Bool
+	authExpired            atomic.Bool
+	initialLoginDone       atomic.Bool
+	reconnectSyncNeeded    atomic.Bool
+	reconnectRefreshGroups atomic.Bool
 
 	done       chan struct{}
 	logoutOnce sync.Once
@@ -194,7 +197,11 @@ func New(
 	})
 	wc.SetEnablePresence(rc.EnableTyping)
 	wc.OnConnect = func() {
-		if w.cfg.Current().WhatsApp.ForceSyncOnReconnect {
+		if w.ctx.Err() != nil || w.authExpired.Load() {
+			return
+		}
+
+		if w.initialLoginDone.Load() && w.reconnectSyncNeeded.Swap(false) && w.cfg.Current().WhatsApp.ForceSyncOnReconnect {
 			wc.SyncContacts(w.ctx)
 		}
 
@@ -208,6 +215,9 @@ func New(
 
 			return
 		}
+
+		w.connected.Store(false)
+		w.reconnectSyncNeeded.Store(true)
 
 		if onWsDisconnect != nil {
 			onWsDisconnect(err)
@@ -250,6 +260,7 @@ func New(
 	w.connected.Store(true)
 	w.snapshotAllGroups()
 	w.rebuildNames()
+	w.initialLoginDone.Store(true)
 
 	go w.handleWhatsApp()
 
@@ -413,7 +424,7 @@ func (w *WhatsApp) sendDM(ctx context.Context, userID, quotePostID, text string)
 	opts := whatsappclient.SendOptions{}
 
 	if quotePostID != "" {
-		quote, err := w.buildQuote(quotePostID)
+		quote, err := w.buildQuote(targetJID, quotePostID)
 		if err != nil {
 			return "", err
 		}
@@ -444,7 +455,7 @@ func (w *WhatsApp) sendGroup(ctx context.Context, channelID, quotePostID, text s
 	}
 
 	if quotePostID != "" {
-		quote, err := w.buildQuote(quotePostID)
+		quote, err := w.buildQuote(channelID, quotePostID)
 		if err != nil {
 			return "", err
 		}
@@ -542,10 +553,14 @@ func (w *WhatsApp) recordSentMessage(post *whatsappclient.ChatMessage, fallbackC
 	return id
 }
 
-func (w *WhatsApp) buildQuote(rawPostID string) (*whatsappclient.Quote, error) {
+func (w *WhatsApp) buildQuote(convID, rawPostID string) (*whatsappclient.Quote, error) {
 	meta, ok := w.resolvePostMeta(rawPostID)
 	if !ok || meta.waMsgID == "" {
 		return nil, fmt.Errorf("whatsapp: unknown quoted message ID %q", rawPostID)
+	}
+
+	if convID != "" && meta.convID != "" && meta.convID != convID {
+		return nil, fmt.Errorf("whatsapp: quoted message %q does not belong to this conversation", rawPostID)
 	}
 
 	q := &whatsappclient.Quote{
@@ -891,6 +906,9 @@ func (w *WhatsApp) GetUserChannels(_ context.Context, userID string) ([]string, 
 
 func (w *WhatsApp) List(_ context.Context) (map[string]string, error) {
 	out := make(map[string]string)
+	if w.wc == nil {
+		return out, nil
+	}
 
 	for _, g := range w.wc.GetGroups() {
 		out["#"+w.channelNameByID(g.ID)] = g.Description
@@ -1214,10 +1232,14 @@ func (w *WhatsApp) updateLocalHistory(meta msgMeta, text, eventType string) {
 	}
 }
 
-func (w *WhatsApp) GetPost(ctx context.Context, _, postID string) (*bridge.QuotedPost, error) {
+func (w *WhatsApp) GetPost(ctx context.Context, channelID, postID string) (*bridge.QuotedPost, error) {
 	meta, ok := w.resolvePostMeta(postID)
 	if !ok {
 		return nil, fmt.Errorf("whatsapp: message %q not found", postID)
+	}
+
+	if channelID != "" && meta.convID != "" && meta.convID != channelID {
+		return nil, fmt.Errorf("whatsapp: message %q does not belong to this conversation", postID)
 	}
 
 	qp := &bridge.QuotedPost{

@@ -563,7 +563,7 @@ func TestCachedChannelIDByNameDetectsRoomRename(t *testing.T) {
 	rooms := []matrixclient.RoomInfo{{ID: roomID, Name: "#general"}}
 	_ = m.assignRoomNames(rooms)
 
-	assert.Equal(t, roomID.String(), m.cachedChannelIDByName("general"))
+	assert.Equal(t, roomID.String(), m.cachedChannelIDByName("general", true))
 
 	close(allowRename)
 
@@ -573,7 +573,7 @@ func TestCachedChannelIDByNameDetectsRoomRename(t *testing.T) {
 	}, 2*time.Second, 10*time.Millisecond)
 
 	// Stale cached entry must miss once room.Name diverges from rn.base.
-	assert.Empty(t, m.cachedChannelIDByName("general"))
+	assert.Empty(t, m.cachedChannelIDByName("general", true))
 }
 
 func TestGetUserLocalTimeTransientErrorNotNegativeCached(t *testing.T) {

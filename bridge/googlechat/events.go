@@ -76,15 +76,23 @@ func (g *GoogleChat) dispatchClientMessage(msg *googlechatclient.Message) {
 	case googlechatclient.EventPresenceChange:
 		g.handlePresenceChange(msg)
 	case googlechatclient.EventConnected:
-		g.connected.Store(!g.authExpired.Load())
+		g.handleConnected()
 	case googlechatclient.EventDisconnected:
-		if errors.Is(msg.Err, googlechatclient.ErrAuthExpired) {
-			g.authExpired.Store(true)
-			g.connected.Store(false)
-		}
-
-		logger.Debugf("WebChannel disconnected: %v", msg.Err)
+		g.handleDisconnected(msg.Err)
 	}
+}
+
+func (g *GoogleChat) handleConnected() {
+	g.connected.Store(g.ctx.Err() == nil && !g.authExpired.Load())
+}
+
+func (g *GoogleChat) handleDisconnected(err error) {
+	if errors.Is(err, googlechatclient.ErrAuthExpired) {
+		g.authExpired.Store(true)
+		g.connected.Store(false)
+	}
+
+	logger.Debugf("WebChannel disconnected: %v", err)
 }
 
 func (g *GoogleChat) sendEvent(ev *bridge.Event) {
