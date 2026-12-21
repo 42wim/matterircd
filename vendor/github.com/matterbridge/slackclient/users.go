@@ -483,14 +483,19 @@ func (c *Client) GetUserFromMessage(rmsg *slack.MessageEvent) (*slack.User, erro
 func (c *Client) botUserFromMsg(msg *slack.Msg) *slack.User {
 	teamID := c.TeamID()
 
+	botID := msg.BotID
+	if botID == "" && msg.BotProfile != nil {
+		botID = msg.BotProfile.ID
+	}
+
 	name := msg.Username
 	if name == "" && msg.BotProfile != nil {
 		name = msg.BotProfile.Name
 	}
 
-	if name == "" && msg.BotID != "" {
+	if name == "" && botID != "" {
 		if rtm := c.rtmClient(); rtm != nil {
-			bot, err := rtm.GetBotInfo(slack.GetBotInfoParameters{Bot: msg.BotID})
+			bot, err := rtm.GetBotInfo(slack.GetBotInfoParameters{Bot: botID})
 			if err == nil && bot != nil && bot.Name != "" {
 				name = bot.Name
 			}
@@ -502,7 +507,7 @@ func (c *Client) botUserFromMsg(msg *slack.Msg) *slack.User {
 	}
 
 	return &slack.User{
-		ID:     msg.BotID,
+		ID:     botID,
 		TeamID: teamID,
 		IsBot:  true,
 		Profile: slack.UserProfile{

@@ -161,6 +161,14 @@ func (c *Client) linkInternal(ctx context.Context, phoneNumber, deviceName strin
 		return nil, "", fmt.Errorf("whatsappclient: connect for pairing: %w", err)
 	}
 
+	finalized := false
+	deviceDeleted := false
+
+	defer func() {
+		if !finalized && !deviceDeleted && device.ID != nil {
+			_ = container.DeleteDevice(context.WithoutCancel(ctx), device)
+		}
+	}()
 	defer wa.Disconnect()
 	defer wa.RemoveEventHandler(handlerID)
 	defer linkCancel()
@@ -196,6 +204,7 @@ func (c *Client) linkInternal(ctx context.Context, phoneNumber, deviceName strin
 					wa.Disconnect()
 
 					delErr := container.DeleteDevice(context.WithoutCancel(ctx), device)
+					deviceDeleted = true
 
 					return nil, "", errors.Join(waitErr, delErr)
 				}
@@ -209,9 +218,12 @@ func (c *Client) linkInternal(ctx context.Context, phoneNumber, deviceName strin
 				finalizeErr := finalizeLinkedAccount(ctx, rawDB, container, u.JID, device.ID.String(), password)
 				if finalizeErr != nil {
 					delErr := container.DeleteDevice(context.WithoutCancel(ctx), device)
+					deviceDeleted = true
 
 					return nil, "", errors.Join(finalizeErr, delErr)
 				}
+
+				finalized = true
 
 				return u, password, nil
 			case whatsmeow.QRChannelTimeout.Event:

@@ -337,6 +337,10 @@ func (c *Client) Logout(_ context.Context) error {
 	c.closeActiveWS()
 	c.wg.Wait()
 
+	c.typingLock.Lock()
+	clear(c.lastTypingSent)
+	c.typingLock.Unlock()
+
 	return nil
 }
 

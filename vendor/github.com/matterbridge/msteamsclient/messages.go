@@ -665,6 +665,8 @@ func (c *Client) SendTyping(ctx context.Context, conversationID string) error {
 		return errors.New("msteamsclient: not authenticated")
 	}
 
+	const maxTypingCacheSize = 256
+
 	now := time.Now()
 
 	c.typingLock.Lock()
@@ -672,6 +674,18 @@ func (c *Client) SendTyping(ctx context.Context, conversationID string) error {
 		c.typingLock.Unlock()
 
 		return nil
+	}
+
+	if len(c.lastTypingSent) >= maxTypingCacheSize {
+		for k, ts := range c.lastTypingSent {
+			if now.Sub(ts) >= typingDebounceWindow {
+				delete(c.lastTypingSent, k)
+			}
+		}
+
+		if len(c.lastTypingSent) >= maxTypingCacheSize {
+			clear(c.lastTypingSent)
+		}
 	}
 
 	c.lastTypingSent[conversationID] = now

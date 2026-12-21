@@ -20,8 +20,8 @@ var ErrSessionLocked = errors.New("signalclient: state database is already locke
 // ErrInvalidPassword is returned when the supplied password does not match the linked device's stored password.
 var ErrInvalidPassword = errors.New("signalclient: invalid password")
 
-// ErrPasswordNotSet is returned when a linked device has no password stored (re-link with LINK <password>).
-var ErrPasswordNotSet = errors.New("signalclient: no password set for linked device (re-link with LINK <password>)")
+// ErrPasswordNotSet is returned when a linked device has no password stored (re-link with LINK [device_name]).
+var ErrPasswordNotSet = errors.New("signalclient: no password set for linked device (re-link with LINK [device_name])")
 
 // ErrAuthExpired indicates that the linked Signal session was logged out or unlinked and requires re-linking.
 var ErrAuthExpired = errors.New("signalclient: session logged out or device unlinked")

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"time"
 
 	"go.mau.fi/mautrix-signal/pkg/signalmeow"
 	"go.mau.fi/mautrix-signal/pkg/signalmeow/store"
@@ -106,6 +107,8 @@ func (c *Client) Link(ctx context.Context, deviceName string) (*User, string, er
 	for {
 		select {
 		case <-ctx.Done():
+			drainProvisioningChan(respChan)
+
 			return nil, "", ctx.Err()
 		case resp, ok := <-respChan:
 			if !ok {
@@ -146,6 +149,24 @@ func (c *Client) Link(ctx context.Context, deviceName string) (*User, string, er
 
 				return u, password, nil
 			}
+		}
+	}
+}
+
+const provisioningDrainTimeout = 5 * time.Second
+
+func drainProvisioningChan(respChan <-chan signalmeow.ProvisioningResponse) {
+	timer := time.NewTimer(provisioningDrainTimeout)
+	defer timer.Stop()
+
+	for {
+		select {
+		case _, ok := <-respChan:
+			if !ok {
+				return
+			}
+		case <-timer.C:
+			return
 		}
 	}
 }

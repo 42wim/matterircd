@@ -203,6 +203,10 @@ func (c *Client) DeleteMessage(ctx context.Context, convID string, isGroup bool,
 		return fmt.Errorf("whatsappclient: DeleteMessage: %w", err)
 	}
 
+	cacheKey := targetJID.String() + ":" + targetMsgID
+	c.msgCache.Remove(cacheKey)
+	c.authorCache.Remove(cacheKey)
+
 	return nil
 }
 

@@ -649,10 +649,21 @@ func TestSlackResolveBotEditsAppPostsAndTypingCacheBound(t *testing.T) {
 	assert.Equal(t, "deploy-bot", ghost.Nick)
 	assert.Nil(t, sc.GetUser("B_DEPLOY"))
 
-	// Modern Slack app message with BotProfile (empty User/Username) resolves app name.
-	appGhost := s.msgAuthorGhost(t.Context(), &slack.Msg{
+	// Modern Slack app message with BotProfile (empty User/Username/BotID) resolves app name and ID.
+	appMsg := &slack.Msg{
 		BotProfile: &slack.BotProfile{ID: "B_APP", Name: "PagerDuty"},
-	})
+	}
+
+	botUser, err := sc.GetUserFromMessage(&slack.MessageEvent{Msg: *appMsg})
+	if err != nil {
+		t.Fatalf("GetUserFromMessage returned unexpected error: %v", err)
+	}
+
+	assert.NotNil(t, botUser)
+	assert.Equal(t, "B_APP", botUser.ID)
+	assert.Equal(t, "PagerDuty", botUser.Name)
+
+	appGhost := s.msgAuthorGhost(t.Context(), appMsg)
 	assert.Equal(t, "PagerDuty", appGhost.Nick)
 	assert.Equal(t, "B_APP", appGhost.User)
 

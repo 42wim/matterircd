@@ -113,6 +113,7 @@ func (c *Client) handleDeleteForMe(e *events.DeleteForMe) {
 				SenderACI:       c.resolveDeleteForMeAuthor(m, ownACI),
 			}
 
+			c.evictCachedMessage(convID, post.SenderACI, post.TargetTimestamp)
 			c.emit(&Message{Type: EventPostDeleted, Post: post, ConvID: convID, IsGroup: isGroup})
 		}
 	}
@@ -183,6 +184,14 @@ func (c *Client) handleChatEvent(e *events.ChatEvent) {
 		convID = c.normalizeServiceID(convID)
 	}
 
+	if senderACI != "" && c.GetUser(senderACI) == nil {
+		c.CacheUser(&User{ACI: senderACI})
+	}
+
+	if !isGroup && convID != "" && convID != senderACI && c.GetUser(convID) == nil {
+		c.CacheUser(&User{ACI: convID})
+	}
+
 	me := c.Me()
 	isSelfNote := !isGroup && me != nil && convID == me.ACI
 
@@ -197,12 +206,7 @@ func (c *Client) handleChatEvent(e *events.ChatEvent) {
 		post := dataMessageToChatMessage(content.GetDataMessage(), convID, senderACI, isGroup, isSelfNote)
 		post.TargetTimestamp = content.GetTargetSentTimestamp()
 
-		if cached := c.GetCachedMessage(convID, senderACI, post.TargetTimestamp); cached != nil {
-			cached.Text = post.Text
-			cached.Mentions = post.Mentions
-			cached.TextStyles = post.TextStyles
-			c.CacheMessage(cached)
-		}
+		c.updateCachedMessage(convID, senderACI, post.TargetTimestamp, post.Text, post.Mentions, post.TextStyles)
 
 		c.emit(&Message{Type: EventPostEdited, Post: post, ConvID: convID, IsGroup: isGroup})
 	case *signalpb.TypingMessage:
@@ -231,6 +235,8 @@ func (c *Client) handleDataMessage(dm *signalpb.DataMessage, convID, senderACI s
 			IsSelfNote:      isSelfNote,
 			SenderACI:       senderACI,
 		}
+
+		c.evictCachedMessage(convID, senderACI, post.TargetTimestamp)
 		c.emit(&Message{Type: EventPostDeleted, Post: post, ConvID: convID, IsGroup: isGroup})
 
 		return
