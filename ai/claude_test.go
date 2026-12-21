@@ -3,9 +3,11 @@ package ai
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 )
 
@@ -209,5 +211,102 @@ func assertClaudeThinkingField(t *testing.T, captured map[string]any, wantType s
 
 	if gotType := thinkingMap["type"]; gotType != wantType {
 		t.Fatalf("thinking.type = %v, want %q", gotType, wantType)
+	}
+}
+
+type trackingCloseBody struct {
+	io.ReadCloser
+
+	closed *atomic.Bool
+}
+
+func (b *trackingCloseBody) Close() error {
+	b.closed.Store(true)
+
+	return b.ReadCloser.Close()
+}
+
+type wrappingTransport struct {
+	base   http.RoundTripper
+	closed *atomic.Bool
+}
+
+func (wt *wrappingTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	resp, err := wt.base.RoundTrip(req)
+	if resp != nil && resp.Body != nil {
+		resp.Body = &trackingCloseBody{ReadCloser: resp.Body, closed: wt.closed}
+	}
+
+	return resp, err
+}
+
+func TestGetModelAliasesOpenRouterModelSanitizeAndRedirectBodyClose(t *testing.T) {
+	models := map[string]string{
+		AIAnthropicProvider: "claude-custom",
+		AIGitHubProvider:    "copilot-custom",
+		AIGoogleProvider:    "gemini-custom",
+		AIMetaProvider:      "muse-custom",
+		AIGrokProvider:      "grok-custom",
+	}
+
+	for provider, want := range map[string]string{
+		AIClaudeProvider:  "claude-custom",
+		AICopilotProvider: "copilot-custom",
+		AIGeminiProvider:  "gemini-custom",
+		AIMuseProvider:    "muse-custom",
+		AIXAIProvider:     "grok-custom",
+	} {
+		if got := GetModel(provider, "", models); got != want {
+			t.Errorf("GetModel(%q) = %q, want %q", provider, got, want)
+		}
+	}
+
+	// OpenRouter Summarize must strip CR/LF from returned model name.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/redirect" {
+			http.Redirect(w, r, "/target", http.StatusFound)
+			return
+		}
+
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"model":"vendor/model\r\nPRIVMSG #evil :injected","choices":[{"message":{"content":"clean summary"}}]}`))
+	}))
+	defer srv.Close()
+
+	orClient, err := NewOpenRouterClient("test-token", srv.URL, "vendor/model")
+	if err != nil {
+		t.Fatalf("NewOpenRouterClient: %v", err)
+	}
+
+	res, err := orClient.Summarize(context.Background(), "prompt", "")
+	if err != nil {
+		t.Fatalf("OpenRouter Summarize: %v", err)
+	}
+
+	if res.Model != "vendor/model PRIVMSG #evil :injected" {
+		t.Fatalf("unsanitized OpenRouter Model = %q", res.Model)
+	}
+
+	// doPostWithRetry must close resp.Body when CheckRedirect causes client.Do to return both resp and err.
+	var closed atomic.Bool
+
+	hc := &http.Client{
+		Transport: &wrappingTransport{base: http.DefaultTransport, closed: &closed},
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return errors.New("redirect blocked")
+		},
+	}
+
+	redirectResp, err := doPostWithRetry(context.Background(), hc, "test", srv.URL+"/redirect", nil, []byte("{}"))
+	if redirectResp != nil {
+		_ = redirectResp.Body.Close()
+	}
+
+	if err == nil {
+		t.Fatal("expected error from CheckRedirect")
+	}
+
+	if !closed.Load() {
+		t.Fatal("expected doPostWithRetry to close resp.Body when client.Do returns both resp and err")
 	}
 }

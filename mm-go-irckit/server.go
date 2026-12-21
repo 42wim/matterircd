@@ -995,8 +995,12 @@ func (s *server) handle(u *User) {
 }
 
 func (s *server) BatchAdd(users []*User) {
+	s.batchAddOrGet(users)
+}
+
+func (s *server) batchAddOrGet(users []*User) map[*User]*User {
 	if len(users) == 0 {
-		return
+		return nil
 	}
 
 	s.Lock()
@@ -1006,13 +1010,46 @@ func (s *server) BatchAdd(users []*User) {
 		s.users = make(map[string]*User, len(users))
 	}
 
+	var replaced map[*User]*User
+
 	for _, u := range users {
 		id := u.ID()
-		if _, exists := s.users[id]; !exists {
-			s.users[id] = u
-			s.indexUserNickLocked(u)
+		if existing, exists := s.users[id]; exists {
+			if existing != u {
+				if replaced == nil {
+					replaced = make(map[*User]*User)
+				}
+
+				replaced[u] = existing
+			}
+
+			continue
 		}
+
+		s.users[id] = u
+		s.indexUserNickLocked(u)
 	}
+
+	return replaced
+}
+
+func (s *server) addOrGetGhost(u *User) *User {
+	s.Lock()
+	defer s.Unlock()
+
+	if s.users == nil {
+		s.users = make(map[string]*User, 1)
+	}
+
+	id := u.ID()
+	if existing, exists := s.users[id]; exists {
+		return existing
+	}
+
+	s.users[id] = u
+	s.indexUserNickLocked(u)
+
+	return u
 }
 
 func (s *server) Add(u *User) bool {
@@ -1387,12 +1424,17 @@ func (s *server) sweep(u *User) {
 		}
 	}
 
-	var orphaned []string
+	type orphanedGhost struct {
+		id  string
+		ptr *User
+	}
+
+	var orphaned []orphanedGhost
 
 	for id, ghost := range s.users {
 		if ghost.Conn == nil && ghost.getHost() != serviceName {
 			if _, isActive := activeGhosts[ghost]; !isActive {
-				orphaned = append(orphaned, id)
+				orphaned = append(orphaned, orphanedGhost{id: id, ptr: ghost})
 			}
 		}
 	}
@@ -1401,18 +1443,21 @@ func (s *server) sweep(u *User) {
 
 	if len(orphaned) > 0 {
 		s.Lock()
-		for _, id := range orphaned {
-			if ghost, ok := s.users[id]; ok {
-				s.unindexUserNickLocked(ghost, ghost.getNick())
-
-				// EXPLICITLY release the context to prevent the Go runtime
-				// from leaking the struct in the heap!
-				if ghost.userSession != nil && ghost.cancel != nil {
-					ghost.cancel()
-				}
+		for _, entry := range orphaned {
+			ghost, ok := s.users[entry.id]
+			if !ok || ghost != entry.ptr || ghost.Conn != nil || ghost.getHost() == serviceName {
+				continue
 			}
 
-			delete(s.users, id)
+			s.unindexUserNickLocked(ghost, ghost.getNick())
+
+			// EXPLICITLY release the context to prevent the Go runtime
+			// from leaking the struct in the heap!
+			if ghost.userSession != nil && ghost.cancel != nil {
+				ghost.cancel()
+			}
+
+			delete(s.users, entry.id)
 		}
 		s.Unlock()
 	}

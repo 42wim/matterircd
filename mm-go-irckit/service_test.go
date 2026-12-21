@@ -277,7 +277,7 @@ func TestWaitMatrixInitialSync(t *testing.T) {
 			br := &matrixWaitReadyTestBridge{replayTestBridge: base, ready: tc.ready}
 			u.br = br
 
-			ready, ok := waitMatrixInitialSync(u, u, br)
+			ready, ok := waitMatrixInitialSync(u.sessionContext(), u, u, br)
 			assert.Equal(t, tc.ready, ready)
 			assert.True(t, ok)
 
@@ -294,7 +294,7 @@ func TestWaitMatrixInitialSync(t *testing.T) {
 		u.br = br
 		u.cancel()
 
-		ready, ok := waitMatrixInitialSync(u, u, br)
+		ready, ok := waitMatrixInitialSync(u.sessionContext(), u, u, br)
 		assert.False(t, ready)
 		assert.False(t, ok)
 		assert.NotContains(t, rc.take(), "initial Matrix sync timed out")
@@ -313,7 +313,7 @@ func TestWaitMatrixInitialSync(t *testing.T) {
 
 		sessionCancel()
 
-		ready, ok := waitMatrixInitialSync(u, u, br)
+		ready, ok := waitMatrixInitialSync(u.sessionContext(), u, u, br)
 		assert.False(t, ready)
 		assert.False(t, ok)
 		assert.NotContains(t, rc.take(), "initial Matrix sync timed out")
@@ -423,7 +423,7 @@ func TestFinishMatrixPostLogin(t *testing.T) {
 			}
 			u.br = br
 
-			finishMatrixPostLogin(u, u, br)
+			finishMatrixPostLogin(u.sessionContext(), u, u, br)
 
 			out := rc.take()
 			assert.Contains(t, out, tc.want)

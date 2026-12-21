@@ -1070,6 +1070,9 @@ func putChannelShortIDs(chBucket *bolt.Bucket, entries map[string]int64) error {
 }
 
 func (u *User) flushShortIDs() {
+	u.shortIDFlushMu.Lock()
+	defer u.shortIDFlushMu.Unlock()
+
 	pending := u.takeDirtyShortIDs()
 	if len(pending) == 0 {
 		return

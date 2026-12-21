@@ -166,6 +166,34 @@ const (
 	AnthropicAPIVersion = "2023-06-01"
 )
 
+// ProviderAlias returns the alternate configuration key alias for provider, or "".
+func ProviderAlias(provider string) string {
+	switch strings.ToLower(strings.TrimSpace(provider)) {
+	case AIClaudeProvider:
+		return AIAnthropicProvider
+	case AIAnthropicProvider:
+		return AIClaudeProvider
+	case AICopilotProvider:
+		return AIGitHubProvider
+	case AIGitHubProvider:
+		return AICopilotProvider
+	case AIGeminiProvider:
+		return AIGoogleProvider
+	case AIGoogleProvider:
+		return AIGeminiProvider
+	case AIMuseProvider:
+		return AIMetaProvider
+	case AIMetaProvider:
+		return AIMuseProvider
+	case AIXAIProvider:
+		return AIGrokProvider
+	case AIGrokProvider:
+		return AIXAIProvider
+	default:
+		return ""
+	}
+}
+
 // GetModel resolves the AI model to use based on provider, fallback model, and the models map.
 //
 //nolint:gocyclo
@@ -177,10 +205,8 @@ func GetModel(provider, fallbackModel string, models map[string]string) string {
 			return m
 		}
 
-		if p == AIClaudeProvider && models[AIAnthropicProvider] != "" {
-			return models[AIAnthropicProvider]
-		} else if p == AIAnthropicProvider && models[AIClaudeProvider] != "" {
-			return models[AIClaudeProvider]
+		if alias := ProviderAlias(p); alias != "" && models[alias] != "" {
+			return models[alias]
 		}
 	}
 
@@ -362,6 +388,10 @@ func doPostWithRetry(ctx context.Context, client *http.Client, name, url string,
 		}
 
 		if err != nil {
+			if resp != nil && resp.Body != nil {
+				_ = resp.Body.Close()
+			}
+
 			return nil, err
 		}
 

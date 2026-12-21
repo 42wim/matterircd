@@ -186,6 +186,7 @@ type UserBridge struct {
 	repliedThreads map[string][]string
 	repliedDirty   bool
 
+	shortIDFlushMu  sync.Mutex
 	shortIDMu       sync.Mutex
 	shortIDs        map[string]*channelShortIDs
 	shortIDInFlight map[string]map[string]int64
@@ -2266,14 +2267,17 @@ func (u *User) CreateUsersFromInfo(info []*bridge.UserInfo) []*User {
 		userinfo.Ghost = true
 
 		if ghost, ok := u.Srv.HasUserID(userinfo.User); ok {
-			// Do not overwrite existing ghost.UserInfo!
-			// Existing ghosts are already functional. Overwriting them
-			// risks injecting pointers from temporary connections.
-			users = append(users, ghost)
+			if ghost != u {
+				// Do not overwrite existing ghost.UserInfo!
+				// Existing ghosts are already functional. Overwriting them
+				// risks injecting pointers from temporary connections.
+				users = append(users, ghost)
+			}
+
 			continue
 		}
 
-		idKey := strings.ToLower(userinfo.User)
+		idKey := ID(userinfo.User)
 		if ghost, ok := createdByID[idKey]; ok {
 			users = append(users, ghost)
 			continue
@@ -2298,10 +2302,41 @@ func (u *User) CreateUsersFromInfo(info []*bridge.UserInfo) []*User {
 	}
 
 	if len(newGhosts) > 0 {
-		u.Srv.BatchAdd(newGhosts)
+		users = u.commitBatchGhosts(users, newGhosts)
 	}
 
 	return users
+}
+
+func (u *User) commitBatchGhosts(users, newGhosts []*User) []*User {
+	srv, ok := u.Srv.(*server)
+	if !ok {
+		u.Srv.BatchAdd(newGhosts)
+
+		return users
+	}
+
+	replaced := srv.batchAddOrGet(newGhosts)
+	if len(replaced) == 0 {
+		return users
+	}
+
+	dst := 0
+
+	for _, usr := range users {
+		if canonical, wasReplaced := replaced[usr]; wasReplaced {
+			usr = canonical
+		}
+
+		if usr == u {
+			continue
+		}
+
+		users[dst] = usr
+		dst++
+	}
+
+	return users[:dst]
 }
 
 func (u *User) resolveUsersByIDs(ctx context.Context, br bridge.Bridger, ids []string) []*User {
@@ -2408,6 +2443,38 @@ func (u *User) resolveChannelUsers(ctx context.Context, br bridge.Bridger, chann
 	return u.CreateUsersFromInfo(members), nil
 }
 
+func (u *User) applyGhostUpdate(ghost *User, info *bridge.UserInfo) *User {
+	if ghost == u {
+		if len(info.MentionKeys) > 0 {
+			u.setMentionKeys(info.MentionKeys)
+		}
+
+		return u
+	}
+
+	if ghost.getHost() == serviceName {
+		return ghost
+	}
+
+	newNick := u.sanitizeUserNick(info)
+	if ghost.getNick() != newNick {
+		changeMsg := &irc.Message{
+			Prefix:  ghost.Prefix(),
+			Command: irc.NICK,
+			Params:  []string{newNick},
+		}
+		_ = u.Encode(changeMsg)
+
+		if ghost.UserInfo != nil {
+			setGhostNick(u.Srv, ghost, newNick)
+			ghost.setUsernameAndRoles(info.Username, info.Roles)
+		}
+	}
+
+	// Do not overwrite existing ghost.UserInfo
+	return ghost
+}
+
 func (u *User) updateUserFromInfo(info *bridge.UserInfo) *User {
 	if info == nil {
 		return nil
@@ -2425,31 +2492,21 @@ func (u *User) updateUserFromInfo(info *bridge.UserInfo) *User {
 	info.Ghost = true
 
 	if ghost, ok := u.Srv.HasUserID(info.User); ok {
-		if ghost.getHost() == serviceName {
-			return ghost
-		}
-
-		newNick := u.sanitizeUserNick(info)
-		if ghost.getNick() != newNick {
-			changeMsg := &irc.Message{
-				Prefix:  ghost.Prefix(),
-				Command: irc.NICK,
-				Params:  []string{newNick},
-			}
-			_ = u.Encode(changeMsg)
-
-			if ghost.UserInfo != nil {
-				setGhostNick(u.Srv, ghost, newNick)
-				ghost.setUsernameAndRoles(info.Username, info.Roles)
-			}
-		}
-		// Do not overwrite existing ghost.UserInfo
-		return ghost
+		return u.applyGhostUpdate(ghost, info)
 	}
 
 	ghost := NewUser(nil)
 	ghost.UserInfo = info
 	ghost.Nick = u.sanitizeUserNick(info)
+
+	if srv, ok := u.Srv.(*server); ok {
+		canonical := srv.addOrGetGhost(ghost)
+		if canonical != ghost {
+			return u.applyGhostUpdate(canonical, info)
+		}
+
+		return canonical
+	}
 
 	u.Srv.Add(ghost)
 
@@ -2478,6 +2535,10 @@ func (u *User) createUserFromInfo(info *bridge.UserInfo) *User {
 
 	if info.Host != serviceName {
 		ghost.Nick = u.sanitizeUserNick(info)
+	}
+
+	if srv, ok := u.Srv.(*server); ok {
+		return srv.addOrGetGhost(ghost)
 	}
 
 	u.Srv.Add(ghost)
@@ -3122,7 +3183,7 @@ func (u *User) createSpoof(br bridge.Bridger, mmchannel *bridge.ChannelInfo) fun
 			msgPrefix := prefix
 
 			if timeTag != "" {
-				cmd = timeTag + " :" + prefix.String() + " " + cmd
+				cmd = buildServerTimeCommand(timeTag, prefix, cmd)
 				msgPrefix = nil
 			}
 
@@ -4309,7 +4370,7 @@ func (u *User) msgSpoofUserTime(sender *User, rcvuser, text, timeTag string, max
 
 	if timeTag != "" && u.HasCapability("server-time") {
 		msg.Prefix = nil
-		msg.Command = timeTag + " :" + prefix.String() + " " + irc.PRIVMSG
+		msg.Command = buildServerTimeCommand(timeTag, &prefix, irc.PRIVMSG)
 	}
 
 	if hardLineSplit {
@@ -4632,18 +4693,34 @@ func (u *User) serviceForPass(pass []string) string {
 	return ""
 }
 
+func (u *User) setCredentials(cred bridge.Credentials) {
+	u.eventLoopMutex.Lock()
+	u.Credentials = cred
+	u.eventLoopMutex.Unlock()
+}
+
+func (u *User) getCredentials() bridge.Credentials {
+	u.eventLoopMutex.Lock()
+	cred := u.Credentials
+	u.eventLoopMutex.Unlock()
+
+	return cred
+}
+
 func (u *User) openBridge(protocol string, eventChan chan *bridge.Event, onSynced func(), onWsError func(error)) (bridge.Bridger, error) {
+	cred := u.getCredentials()
+
 	switch protocol {
 	case serviceMastodon:
-		return mastodon.New(u.cfg, u.Credentials, eventChan, onSynced, onWsError)
+		return mastodon.New(u.cfg, cred, eventChan, onSynced, onWsError)
 	case serviceMatrix:
-		br, _, err := matrix.New(u.ctx, u.cfg, u.Credentials, eventChan, onSynced, onWsError)
+		br, _, err := matrix.New(u.ctx, u.cfg, cred, eventChan, onSynced, onWsError)
 
 		return br, err
 	case serviceSlack:
-		return slack.New(u.cfg, u.Credentials, eventChan, onSynced, onWsError)
+		return slack.New(u.cfg, cred, eventChan, onSynced, onWsError)
 	case serviceMattermost:
-		br, _, err := mattermost.New(u.ctx, u.cfg, u.Credentials, eventChan, onSynced, onWsError)
+		br, _, err := mattermost.New(u.ctx, u.cfg, cred, eventChan, onSynced, onWsError)
 
 		return br, err
 	case serviceMsTeams:
@@ -4655,7 +4732,7 @@ func (u *User) openBridge(protocol string, eventChan chan *bridge.Event, onSynce
 			)
 		}
 
-		br, _, err := msteams.New(u.ctx, u.cfg, u.Credentials, eventChan, onSynced, onWsError, onAuthPrompt)
+		br, _, err := msteams.New(u.ctx, u.cfg, cred, eventChan, onSynced, onWsError, onAuthPrompt)
 
 		return br, err
 	case serviceGoogleChat:
@@ -4663,19 +4740,19 @@ func (u *User) openBridge(protocol string, eventChan chan *bridge.Event, onSynce
 			u.sendServerNotice(prompt.Message, serviceGoogleChat)
 		}
 
-		br, _, err := googlechat.New(u.ctx, u.cfg, u.Credentials, eventChan, onSynced, onWsError, onAuthPrompt)
+		br, _, err := googlechat.New(u.ctx, u.cfg, cred, eventChan, onSynced, onWsError, onAuthPrompt)
 
 		return br, err
 	case serviceRocketChat:
-		br, _, err := rocketchat.New(u.ctx, u.cfg, u.Credentials, eventChan, onSynced, onWsError)
+		br, _, err := rocketchat.New(u.ctx, u.cfg, cred, eventChan, onSynced, onWsError)
 
 		return br, err
 	case serviceSignal:
-		br, _, err := signal.New(u.ctx, u.cfg, u.Credentials, eventChan, onSynced, onWsError)
+		br, _, err := signal.New(u.ctx, u.cfg, cred, eventChan, onSynced, onWsError)
 
 		return br, err
 	case serviceWhatsApp:
-		br, _, err := whatsapp.New(u.ctx, u.cfg, u.Credentials, eventChan, onSynced, onWsError)
+		br, _, err := whatsapp.New(u.ctx, u.cfg, cred, eventChan, onSynced, onWsError)
 
 		return br, err
 	default:
@@ -4720,6 +4797,8 @@ func (u *User) teardownPreviousBridge() bool {
 		return false
 	}
 
+	u.away.Store(false)
+
 	_ = prevBr.Logout(u.ctx)
 
 	u.stopSyncWorkers()
@@ -4739,6 +4818,12 @@ func (u *User) teardownPreviousBridge() bool {
 		u.br = nil
 	}
 	u.eventLoopMutex.Unlock()
+
+	// Wait for an away notice already past its bridge check; later ones see u.br == nil.
+	func() {
+		u.awaySendMu.Lock()
+		defer u.awaySendMu.Unlock()
+	}()
 
 	for _, ch := range u.Channels() {
 		ch.Part(u, "")
@@ -6046,23 +6131,23 @@ func (u *User) handleMessageThreadContext(brCfg *config.BridgeConfig, channelID,
 
 	newText := text
 	switch {
-	case brCfg.PrefixContext && strings.HasPrefix(text, "\x01"):
-		prefix = u.prefixContext(channelID, messageID, parentID, event) + " "
-		newText = strings.Replace(text, "\x01ACTION ", "\x01ACTION "+prefix, 1)
 	case brCfg.PrefixContext && brCfg.ShowContextMulti:
 		prefix = u.prefixContext(channelID, messageID, parentID, event) + " "
 		showContext = true
 		maxlen -= len(prefix)
+	case brCfg.PrefixContext && strings.HasPrefix(text, "\x01"):
+		prefix = u.prefixContext(channelID, messageID, parentID, event) + " "
+		newText = strings.Replace(text, "\x01ACTION ", "\x01ACTION "+prefix, 1)
 	case brCfg.PrefixContext:
 		prefix = u.prefixContext(channelID, messageID, parentID, event) + " "
 		newText = prefix + text
-	case brCfg.SuffixContext && strings.HasSuffix(text, "\x01"):
-		suffix = " " + u.prefixContext(channelID, messageID, parentID, event)
-		newText = text[:len(text)-1] + suffix + "\x01"
 	case brCfg.SuffixContext && brCfg.ShowContextMulti:
 		suffix = " " + u.prefixContext(channelID, messageID, parentID, event)
 		showContext = true
 		maxlen -= len(suffix)
+	case brCfg.SuffixContext && strings.HasSuffix(text, "\x01"):
+		suffix = " " + u.prefixContext(channelID, messageID, parentID, event)
+		newText = text[:len(text)-1] + suffix + "\x01"
 	case brCfg.SuffixContext:
 		suffix = " " + u.prefixContext(channelID, messageID, parentID, event)
 		newText = strings.TrimRight(text, "\n") + suffix

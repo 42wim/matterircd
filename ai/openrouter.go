@@ -151,7 +151,7 @@ func (c *OpenRouterClient) Summarize(ctx context.Context, prompt string, thinkin
 		if content != "" {
 			return &SummaryResult{
 				Content: content,
-				Model:   strings.TrimSpace(chatResp.Model),
+				Model:   sanitizeAIErrorText(chatResp.Model),
 				Usage:   parseChatUsage(chatResp.Usage),
 			}, nil
 		}

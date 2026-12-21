@@ -1177,3 +1177,234 @@ func TestChannelAndScrollbackMultilineCTCPActionFraming(t *testing.T) {
 		}
 	})
 }
+
+func TestCTCPActionShowContextMulti(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		tomlCfg string
+		check   func(t *testing.T, line string)
+	}{
+		{
+			name:    "prefix",
+			tomlCfg: "[mattermost]\nPrefixContext = true\nShowContextMulti = true\n",
+			check: func(t *testing.T, line string) {
+				t.Helper()
+				assert.True(t, strings.HasPrefix(line, "\x01ACTION ["), "expected prefix inside ACTION: %q", line)
+				assert.Contains(t, line, "act-multi")
+				assert.True(t, strings.HasSuffix(line, "\x01"), "expected closing CTCP delimiter: %q", line)
+			},
+		},
+		{
+			name:    "suffix",
+			tomlCfg: "[mattermost]\nSuffixContext = true\nShowContextMulti = true\n",
+			check: func(t *testing.T, line string) {
+				t.Helper()
+				assert.True(t, strings.HasPrefix(line, "\x01ACTION "), "expected ACTION prefix: %q", line)
+				assert.Contains(t, line, "act-multi")
+				assert.True(t, strings.HasSuffix(line, "]\x01"), "expected suffix before closing CTCP delimiter: %q", line)
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			br := &replayTestBridge{protocol: serviceMattermost}
+			u, _ := newTestUserBridge(t, tc.tomlCfg, br)
+			rec := &captureAuditConn{}
+			u.Conn = rec
+
+			ch := u.Srv.Channel("ch-multi-act")
+			_ = ch.Join(u)
+
+			bob := &bridge.UserInfo{User: "u-bob", Nick: "bob", Host: "mm.local"}
+			ev := &bridge.ChannelMessageEvent{
+				ChannelID: "ch-multi-act",
+				Sender:    bob,
+				Text:      "\x01ACTION multi one\nmulti two\x01",
+				MessageID: "act-multi",
+				Event:     "posted",
+			}
+
+			assert.True(t, u.handleChannelMessageEvent(br, 0, ev))
+
+			var got []string
+
+			for _, m := range rec.snapshot() {
+				if m.Command == irc.PRIVMSG && len(m.Params) > 0 && m.Params[0] == ch.String() {
+					got = append(got, m.Trailing)
+				}
+			}
+
+			assert.Len(t, got, 2)
+
+			for _, line := range got {
+				tc.check(t, line)
+			}
+		})
+	}
+}
+
+func TestConcurrentGhostCreationReturnsCanonicalPointer(t *testing.T) {
+	br := &replayTestBridge{protocol: serviceMattermost}
+	u, _ := newTestUserBridge(t, "", br)
+
+	const workers = 16
+
+	results := make([]*User, workers)
+	start := make(chan struct{})
+
+	var wg sync.WaitGroup
+
+	for i := range workers {
+		wg.Add(1)
+
+		go func(idx int) {
+			defer wg.Done()
+
+			<-start
+
+			switch idx % 3 {
+			case 0:
+				batch := u.CreateUsersFromInfo([]*bridge.UserInfo{
+					{User: "u-shared", Nick: "alice", Host: "mm.local"},
+				})
+				if len(batch) == 1 {
+					results[idx] = batch[0]
+				}
+			case 1:
+				results[idx] = u.createUserFromInfo(&bridge.UserInfo{
+					User: "u-shared",
+					Nick: "alice",
+					Host: "mm.local",
+				})
+			default:
+				results[idx] = u.updateUserFromInfo(&bridge.UserInfo{
+					User: "u-shared",
+					Nick: "alice",
+					Host: "mm.local",
+				})
+			}
+		}(i)
+	}
+
+	close(start)
+	wg.Wait()
+
+	canonical, ok := u.Srv.HasUserID("u-shared")
+	assert.True(t, ok)
+	assert.NotNil(t, canonical)
+
+	for i, got := range results {
+		assert.Same(t, canonical, got, "worker %d returned non-canonical ghost pointer", i)
+	}
+}
+
+func TestBuildServerTimeCommandSanitizesPrefixAndLogLevelRace(t *testing.T) {
+	cmd := buildServerTimeCommand("@time=2026-12-21T00:00:00.000Z", &irc.Prefix{
+		Name: "bad nick\r\n",
+		User: "bad user\x00",
+		Host: "bad host",
+	}, irc.PRIVMSG)
+
+	assert.Equal(t, "@time=2026-12-21T00:00:00.000Z :bad_nick__!bad_user_@bad_host PRIVMSG", cmd)
+	assert.Equal(t, "@time=2026-12-21T00:00:00.000Z PRIVMSG", buildServerTimeCommand("@time=2026-12-21T00:00:00.000Z", nil, irc.PRIVMSG))
+
+	origLevel := LogLevel
+
+	t.Cleanup(func() { SetLogLevel(origLevel) })
+
+	var wg sync.WaitGroup
+
+	for i := range 8 {
+		wg.Add(1)
+
+		go func(idx int) {
+			defer wg.Done()
+
+			for range 50 {
+				if idx%2 == 0 {
+					SetLogLevel("debug")
+				} else {
+					SetLogLevel("info")
+				}
+
+				_ = IsDebugLevel()
+			}
+		}(i)
+	}
+
+	wg.Wait()
+}
+
+type nilMeChannelBridge struct {
+	*replayTestBridge
+
+	lastLookup string
+}
+
+func (b *nilMeChannelBridge) GetMe() *bridge.UserInfo {
+	return nil
+}
+
+func (b *nilMeChannelBridge) GetChannelID(_ context.Context, name, _ string) string {
+	b.lastLookup = name
+	if name == "#general" {
+		return "ch-general"
+	}
+
+	return ""
+}
+
+func (b *nilMeChannelBridge) NormalizePostID(id string) string {
+	return id
+}
+
+func (b *nilMeChannelBridge) Logout(_ context.Context) error {
+	return nil
+}
+
+func TestRepliedNilGetMeCredsRaceAndTeardownResetsAway(t *testing.T) {
+	br := &nilMeChannelBridge{
+		replayTestBridge: &replayTestBridge{protocol: serviceMattermost},
+	}
+	u, _ := newTestUserBridge(t, "", br.replayTestBridge)
+	rec := &captureAuditConn{}
+	u.Conn = rec
+	u.eventLoopMutex.Lock()
+	u.br = br
+	u.eventLoopMutex.Unlock()
+
+	svcBot := NewUser(nil)
+	svcBot.UserInfo = &bridge.UserInfo{Nick: serviceMattermost, User: serviceMattermost, Host: serviceName, Ghost: true}
+
+	// Must not panic when br.GetMe() returns nil and must preserve '#' for GetChannelID.
+	repliedCmd(u, svcBot, []string{"#general"}, serviceMattermost)
+	assert.Equal(t, "#general", br.lastLookup)
+
+	br.lastLookup = ""
+
+	repliedCmd(u, svcBot, []string{"clear", "#general"}, serviceMattermost)
+	assert.Equal(t, "#general", br.lastLookup)
+
+	// Concurrent setCredentials and resolveServicePostID must be race-free.
+	var wg sync.WaitGroup
+
+	for range 4 {
+		wg.Go(func() {
+			for range 50 {
+				u.setCredentials(bridge.Credentials{Server: "mm.example.com", Team: "ops"})
+			}
+		})
+
+		wg.Go(func() {
+			for range 50 {
+				_, _, _ = resolveServicePostID(u, serviceMattermost, "https://mm.example.com/ops/pl/12345678901234567890123456")
+			}
+		})
+	}
+
+	wg.Wait()
+
+	// teardownPreviousBridge must reset u.away matching logoutFrom.
+	u.away.Store(true)
+	assert.True(t, u.teardownPreviousBridge())
+	assert.False(t, u.away.Load())
+}

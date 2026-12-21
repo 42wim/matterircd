@@ -918,22 +918,48 @@ func (ch *channel) spoofWithPrefixTime(prefix *irc.Prefix, text string, cmd stri
 	return nil
 }
 
+func writeSanitizedPrefixToken(b *strings.Builder, s string) {
+	start := 0
+
+	for i := range len(s) {
+		if !isDisallowedIRCByte(s[i], true) {
+			continue
+		}
+
+		if i > start {
+			b.WriteString(s[start:i])
+		}
+
+		b.WriteByte('_')
+
+		start = i + 1
+	}
+
+	if start < len(s) {
+		b.WriteString(s[start:])
+	}
+}
+
 func buildServerTimeCommand(timeTag string, prefix *irc.Prefix, cmd string) string {
+	if prefix == nil {
+		return timeTag + " " + cmd
+	}
+
 	var b strings.Builder
 
 	b.Grow(len(timeTag) + 2 + prefix.Len() + 1 + len(cmd))
 	b.WriteString(timeTag)
 	b.WriteString(" :")
-	b.WriteString(prefix.Name)
+	writeSanitizedPrefixToken(&b, prefix.Name)
 
 	if len(prefix.User) > 0 {
 		b.WriteByte('!')
-		b.WriteString(prefix.User)
+		writeSanitizedPrefixToken(&b, prefix.User)
 	}
 
 	if len(prefix.Host) > 0 {
 		b.WriteByte('@')
-		b.WriteString(prefix.Host)
+		writeSanitizedPrefixToken(&b, prefix.Host)
 	}
 
 	b.WriteByte(' ')
