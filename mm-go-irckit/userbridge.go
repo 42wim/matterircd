@@ -3107,7 +3107,7 @@ func (u *User) addUsersToChannelsFor(bridgeGen uint64) {
 }
 
 //nolint:funlen,gocognit,gocyclo
-func (u *User) createSpoof(br bridge.Bridger, mmchannel *bridge.ChannelInfo) func(nick, msg, timeTag string, ircCmd ...string) error {
+func (u *User) createSpoof(ctx context.Context, br bridge.Bridger, mmchannel *bridge.ChannelInfo) (func(nick, msg, timeTag string, ircCmd ...string) error, string) {
 	isDM := br != nil && br.IsDMChannelName(mmchannel.Name)
 
 	var (
@@ -3117,8 +3117,10 @@ func (u *User) createSpoof(br bridge.Bridger, mmchannel *bridge.ChannelInfo) fun
 
 	// Resolve the other participant's IRC nick for DMs
 	if isDM {
-		dmUser := br.GetDMUser(u.ctx, mmchannel.Name)
-		if dmUser != nil && dmUser.Me {
+		uUser := u.getUser()
+
+		dmUser := br.GetDMUser(ctx, mmchannel.Name)
+		if dmUser != nil && (dmUser.Me || (uUser != "" && dmUser.User == uUser)) {
 			otherNick = u.getNick()
 		} else if dmUser != nil {
 			otherNick = u.sanitizeNick(dmUser.Nick)
@@ -3200,7 +3202,69 @@ func (u *User) createSpoof(br bridge.Bridger, mmchannel *bridge.ChannelInfo) fun
 		}
 
 		return nil
+	}, otherNick
+}
+
+func (u *User) nonSystemNick(info *bridge.UserInfo) string {
+	nick := u.sanitizeUserNick(info)
+	if nick == systemUser {
+		return ""
 	}
+
+	return nick
+}
+
+func (u *User) dmEventPeerNick(event *bridge.Event) string {
+	if event == nil {
+		return ""
+	}
+
+	switch e := event.Data.(type) {
+	case *bridge.DirectMessageEvent:
+		if e.Sender == nil {
+			return ""
+		}
+
+		if !e.Sender.Me {
+			return u.nonSystemNick(e.Sender)
+		}
+
+		if e.Receiver == nil {
+			return ""
+		}
+
+		uUser := u.getUser()
+		if e.Receiver.Me || (uUser != "" && e.Receiver.User == uUser) {
+			return u.getNick()
+		}
+
+		return u.nonSystemNick(e.Receiver)
+	case *bridge.ChannelMessageEvent:
+		if e.Sender == nil || e.Sender.Me {
+			return ""
+		}
+
+		return u.nonSystemNick(e.Sender)
+	}
+
+	return ""
+}
+
+func (u *User) replayHeaderTargetAndText(isDM bool, dmPeer string, event *bridge.Event, fallbackNick, dateStr, logSince string) (string, string) {
+	if !isDM {
+		return "matterircd", "\x1d\x02Replaying msgs since " + dateStr + "\x02 (" + logSince + ")\x1d"
+	}
+
+	peer := dmPeer
+	if peer == "" {
+		peer = u.dmEventPeerNick(event)
+	}
+
+	if peer != "" {
+		return peer, "\x1d\x02Replaying msgs with " + peer + " since " + dateStr + "\x02 (" + logSince + ")\x1d"
+	}
+
+	return fallbackNick, "\x1d\x02Replaying msgs since " + dateStr + "\x02 (" + logSince + ")\x1d"
 }
 
 const (
@@ -4010,10 +4074,12 @@ func (u *User) replayHistoryEvents(ctx context.Context, br bridge.Bridger, brcha
 		return replayResult{}, true
 	}
 
+	isDM := br.IsDMChannelName(brchannel.Name)
+
 	// Create the spoof helper after fetching replay events so any federated/external
 	// DM peer whose display name was learned from the fetched messages resolves to
 	// their real nick instead of a pre-fetch fallback (e.g. user-<hash>).
-	spoof := u.createSpoof(br, brchannel)
+	spoof, dmPeer := u.createSpoof(ctx, br, brchannel)
 
 	showReplayHdr := true
 
@@ -4119,14 +4185,9 @@ func (u *User) replayHistoryEvents(ctx context.Context, br bridge.Bridger, brcha
 		// Print the replay header on the very first valid event we process
 		if showReplayHdr && (text != "" || len(files) > 0) {
 			dateStr := time.UnixMilli(createAt).Format("2006-01-02 15:04:05")
+			target, hdr := u.replayHeaderTargetAndText(isDM, dmPeer, event, nick, dateStr, logSince)
 
-			target := "matterircd"
-
-			if br.IsDMChannelName(brchannel.Name) {
-				target = nick
-			}
-
-			err := spoof(target, "\x1d\x02Replaying msgs since "+dateStr+"\x02 ("+logSince+")\x1d", "", irc.NOTICE)
+			err := spoof(target, hdr, "", irc.NOTICE)
 			if err != nil {
 				return res, false
 			}
@@ -4271,7 +4332,7 @@ func (u *User) replayHistoryEvents(ctx context.Context, br bridge.Bridger, brcha
 		}
 	}
 
-	if !showReplayHdr && br.IsDMChannelName(brchannel.Name) {
+	if !showReplayHdr && isDM {
 		if dmNick, isDM := u.resolveDMTopicTarget(brchannel.ID, ""); isDM && dmNick != "" {
 			u.maybePushDMTopic(brchannel.ID, dmNick)
 		}
