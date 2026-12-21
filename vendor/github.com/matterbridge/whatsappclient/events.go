@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"go.mau.fi/whatsmeow"
+	"go.mau.fi/whatsmeow/appstate"
 	"go.mau.fi/whatsmeow/proto/waE2E"
 	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
@@ -34,15 +35,26 @@ func (c *Client) handleWhatsAppEvent(rawEvt any) {
 	case *events.DeleteForMe:
 		c.handleDeleteForMeEvent(evt)
 	case *events.AppStateSyncComplete:
-		if c.presencePending.Load() && c.enablePresence.Load() {
-			c.announcePresenceAsync()
-		}
-
-		if c.fullSyncContactsDirty.Swap(false) {
-			c.emit(&Message{Type: EventContactUpdate})
-		}
+		c.handleAppStateSyncComplete(evt)
 	case *events.HistorySync:
 		c.handleHistorySyncEvent(evt)
+	}
+}
+
+func (c *Client) handleAppStateSyncComplete(evt *events.AppStateSyncComplete) {
+	if c.presencePending.Load() && c.enablePresence.Load() {
+		c.announcePresenceAsync()
+	}
+
+	dirty := c.fullSyncContactsDirty.Swap(false)
+	if evt != nil && evt.Name == appstate.WAPatchCriticalUnblockLow {
+		c.SyncContacts(c.eventCtx())
+
+		dirty = true
+	}
+
+	if dirty {
+		c.emit(&Message{Type: EventContactUpdate})
 	}
 }
 
