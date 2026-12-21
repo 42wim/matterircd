@@ -1292,7 +1292,7 @@ func ProcessMessageText(text string, opts ProcessMessageOpts, yield func(line st
 		yield(formatMarkdownAndEmojiWithList(l, opts, allowList, inDiff))
 	}
 
-	flushTable := func() {
+	flushTable := func() bool {
 		rawHeaderLine := tbl.rawHeaderLine
 		tableQuoted := tbl.quoted
 		tablePrefix := tbl.prefix
@@ -1308,7 +1308,11 @@ func ProcessMessageText(text string, opts ProcessMessageOpts, yield func(line st
 			}
 
 			listTracker.onEmbeddedBlock(rawHeaderLine, opts.BlockquoteChar)
+
+			return true
 		}
+
+		return false
 	}
 
 	hasAttachmentMarkers := strings.IndexByte(text, '\x00') >= 0
@@ -2026,10 +2030,12 @@ func findMatchingParen(s string, start int) int {
 
 // parenMatcher resolves matching closing ')' positions in O(N) amortized time.
 // Normal inputs use the zero-allocation linear scan; on the first unmatched '('
-// scan it builds a single O(N) index so subsequent lookups are O(1).
+// or once cumulative scanning exceeds len(s), it builds a single O(N) index so
+// subsequent lookups are O(1).
 type parenMatcher struct {
 	s          string
 	lastClose  int
+	scanned    int
 	indexed    bool
 	closeOfPos map[int]int
 }
@@ -2057,6 +2063,11 @@ func (pm *parenMatcher) match(openIdx int) int {
 
 	closeIdx := findMatchingParen(pm.s, start)
 	if closeIdx != -1 {
+		pm.scanned += closeIdx - start + 1
+		if pm.scanned > len(pm.s) {
+			pm.buildIndex()
+		}
+
 		return closeIdx
 	}
 
@@ -3545,7 +3556,7 @@ func (p *tableParser) tryStart(line string, opts ProcessMessageOpts) bool {
 	return true
 }
 
-func (p *tableParser) consumeBodyRow(line, rowPart, suffix string, emitLine func(string), flushTable func()) bool {
+func (p *tableParser) consumeBodyRow(line, rowPart, suffix string, emitLine func(string), flushTable func() bool) bool {
 	cells, ok := splitTableRow(rowPart)
 	if !ok {
 		flushTable()
@@ -3563,14 +3574,15 @@ func (p *tableParser) consumeBodyRow(line, rowPart, suffix string, emitLine func
 	p.rawLines = append(p.rawLines, line)
 
 	if suffix != "" {
-		flushTable()
-		emitLine(suffix)
+		if flushTable() {
+			emitLine(suffix)
+		}
 	}
 
 	return true
 }
 
-func (p *tableParser) consume(line, trimmed string, opts ProcessMessageOpts, emitLine func(string), flushTable, flushEmpty func()) bool {
+func (p *tableParser) consume(line, trimmed string, opts ProcessMessageOpts, emitLine func(string), flushTable func() bool, flushEmpty func()) bool {
 	if !p.hasPending && !p.active {
 		return false
 	}
@@ -3607,8 +3619,9 @@ func (p *tableParser) consume(line, trimmed string, opts ProcessMessageOpts, emi
 		p.rawLines = append(p.rawLines, line)
 
 		if suffix != "" {
-			flushTable()
-			emitLine(suffix)
+			if flushTable() {
+				emitLine(suffix)
+			}
 		}
 
 		return true

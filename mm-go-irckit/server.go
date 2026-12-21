@@ -397,24 +397,45 @@ func setGhostNick(srv Server, ghost *User, newNick string) {
 	ghost.setNick(newNick)
 }
 
-func (s *server) removeUserKeyLocked(u *User, oldID string) bool {
+func (s *server) removeUserKeyLocked(u *User, oldID string) (string, bool) {
 	if oldID != "" && s.users[oldID] == u {
 		delete(s.users, oldID)
 
-		return true
+		return oldID, true
 	}
 
-	found := false
+	var (
+		actualKey string
+		found     bool
+	)
 
 	for id, existing := range s.users {
 		if existing == u {
+			if !found {
+				actualKey = id
+			}
+
 			delete(s.users, id)
 
 			found = true
 		}
 	}
 
-	return found
+	return actualKey, found
+}
+
+func (s *server) hasUserPointerLocked(u *User, id string) bool {
+	if id != "" && s.users[id] == u {
+		return true
+	}
+
+	for _, existing := range s.users {
+		if existing == u {
+			return true
+		}
+	}
+
+	return false
 }
 
 func (s *server) rekeyUser(u *User, oldID string) {
@@ -430,7 +451,8 @@ func (s *server) rekeyUser(u *User, oldID string) {
 	s.Lock()
 	defer s.Unlock()
 
-	if !s.removeUserKeyLocked(u, oldID) {
+	actualOldID, removed := s.removeUserKeyLocked(u, oldID)
+	if !removed {
 		return
 	}
 
@@ -447,8 +469,8 @@ func (s *server) rekeyUser(u *User, oldID string) {
 		return
 	}
 
-	if oldID != "" {
-		s.users[oldID] = u
+	if actualOldID != "" {
+		s.users[actualOldID] = u
 	}
 }
 
@@ -502,12 +524,16 @@ func (s *server) RenameUser(u *User, newNick string) bool {
 	}
 
 	id := u.ID()
+	if !s.hasUserPointerLocked(u, id) {
+		s.Unlock()
+
+		return false
+	}
+
 	oldPrefix := u.Prefix()
 
-	delete(s.users, id)
 	s.unindexUserNickLocked(u, oldPrefix.Name)
 	u.setNick(newNick)
-	s.users[id] = u
 	s.indexUserNickLocked(u)
 	s.Unlock()
 

@@ -60,6 +60,10 @@ func TestReverseLinksAndMarkdownLinksUnbalancedLinearTime(t *testing.T) {
 	mergedBrackets := MergeTopicEdit(in5, in5+"!", ProcessMessageOpts{})
 	assert.True(t, strings.HasSuffix(mergedBrackets, "!"))
 
+	in6 := strings.Repeat("[](", 3_000) + strings.Repeat(")", 3_000)
+	mergedNested := MergeTopicEdit(in6, in6+"!", ProcessMessageOpts{})
+	assert.True(t, strings.HasSuffix(mergedNested, "!"))
+
 	assert.Less(t, time.Since(start), 2*time.Second, "link/paren scanners must stay O(N) on adversarial inputs")
 }
 
@@ -94,4 +98,23 @@ func TestFormatTableBoundsFallback(t *testing.T) {
 	for _, line := range wideRowLines {
 		assert.False(t, strings.HasPrefix(line, "┌"), "oversized width table should fall back to raw text")
 	}
+
+	// Oversized table raw fallback with trailing suffix must not emit the suffix twice.
+	wideEdited := "| a | b |\n| - | - |\n| " + hugeCell + " | y | \x1d(edited)\x1d"
+
+	var editedLines []string
+
+	ProcessMessageText(wideEdited, ProcessMessageOpts{Unicode: true}, func(line string) {
+		editedLines = append(editedLines, line)
+	})
+
+	editedCount := 0
+
+	for _, line := range editedLines {
+		if strings.Contains(line, "(edited)") {
+			editedCount++
+		}
+	}
+
+	assert.Equal(t, 1, editedCount, "oversized table raw fallback must not duplicate trailing suffix")
 }

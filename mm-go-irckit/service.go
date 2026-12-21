@@ -1674,7 +1674,17 @@ func dispatchHistoricalEvent(u *User, br bridge.Bridger, toUser *User, event *br
 		PreserveNewLines:   fc.PreserveNewLines,
 	}
 
-	textToProcess := utils.WrapMessage(text, u.maxLineLength())
+	isAction := strings.HasPrefix(text, "\x01ACTION ") && strings.HasSuffix(text, "\x01")
+	wrapLen := u.maxLineLength()
+
+	if isAction {
+		text = text[8 : len(text)-1]
+		if wrapLen > len("\x01ACTION \x01") {
+			wrapLen -= len("\x01ACTION \x01")
+		}
+	}
+
+	textToProcess := utils.WrapMessage(text, wrapLen)
 
 	lines := collectProcessedLines(textToProcess, opts)
 
@@ -1682,13 +1692,14 @@ func dispatchHistoricalEvent(u *User, br bridge.Bridger, toUser *User, event *br
 	showMulti := brCfg.ShowContextMulti
 
 	for i, line := range lines {
-		if nick == systemUser && line != "" {
+		if nick == systemUser && !isAction && line != "" {
 			line = "\x1d" + line + "\x1d"
 		}
 
-		// Safely unwrap CTCP actions
-		isAction := strings.HasPrefix(line, "\x01ACTION ") && strings.HasSuffix(line, "\x01")
-		if isAction {
+		// Also handle single-line CTCP actions if any line retained the envelope.
+		lineAction := isAction
+		if !lineAction && strings.HasPrefix(line, "\x01ACTION ") && strings.HasSuffix(line, "\x01") {
+			lineAction = true
 			line = line[8 : len(line)-1]
 		}
 
@@ -1711,7 +1722,7 @@ func dispatchHistoricalEvent(u *User, br bridge.Bridger, toUser *User, event *br
 			currParentID = ""
 		}
 
-		if isAction {
+		if lineAction {
 			line = "\x01ACTION " + line + "\x01"
 		}
 
@@ -1747,7 +1758,7 @@ func formatScrollbackMsg(u *User, br bridge.Bridger, channelID string, channel s
 	)
 
 	if user != nil {
-		otherNick = u.sanitizeNick(user.Nick)
+		otherNick = u.sanitizeNick(user.getNick())
 	}
 
 	switch {

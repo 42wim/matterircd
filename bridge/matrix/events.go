@@ -921,6 +921,10 @@ func (m *Matrix) roomOf(ctx context.Context, eventID string) (id.RoomID, bool) {
 		rooms = rooms[:maxRoomOfScanRooms]
 	}
 
+	if ctx == nil {
+		return "", false
+	}
+
 	lookupCtx, cancel := context.WithTimeout(ctx, roomOfLookupTimeout)
 	defer cancel()
 

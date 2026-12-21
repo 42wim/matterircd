@@ -392,9 +392,7 @@ func setupProfilingReloadHook(cfg *config.Config) func() {
 
 		if profServer != nil && profServer.Addr != bindAddr {
 			logger.Infof("profiling bind address changed, restarting server...")
-			shutdownProfilingServer(profServer)
-
-			profServer = nil
+			stopServerLocked()
 		}
 
 		if profServer == nil {
@@ -403,9 +401,11 @@ func setupProfilingReloadHook(cfg *config.Config) func() {
 	}
 
 	setProfiling(cfg.Current())
-	cfg.RegisterReloadHook(setProfiling)
+	unregister := cfg.RegisterReloadHook(setProfiling)
 
 	return func() {
+		unregister()
+
 		profMu.Lock()
 		defer profMu.Unlock()
 
@@ -443,9 +443,11 @@ func setupGopsReloadHook(cfg *config.Config) func() {
 	}
 
 	setGops(cfg.Current())
-	cfg.RegisterReloadHook(setGops)
+	unregister := cfg.RegisterReloadHook(setGops)
 
 	return func() {
+		unregister()
+
 		gopsMu.Lock()
 		defer gopsMu.Unlock()
 
