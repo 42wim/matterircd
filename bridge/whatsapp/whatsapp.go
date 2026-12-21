@@ -194,7 +194,7 @@ func New(
 	})
 	wc.SetEnablePresence(rc.EnableTyping)
 	wc.OnConnect = func() {
-		if rc.WhatsApp.ForceSyncOnReconnect {
+		if w.cfg.Current().WhatsApp.ForceSyncOnReconnect {
 			wc.SyncContacts(w.ctx)
 		}
 

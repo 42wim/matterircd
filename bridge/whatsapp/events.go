@@ -54,8 +54,10 @@ func (w *WhatsApp) dispatchClientMessage(msg *whatsappclient.Message) {
 	case whatsappclient.EventGroupUpdate:
 		w.handleGroupUpdate(msg)
 	case whatsappclient.EventConnected:
-		w.connected.Store(true)
-		go w.wc.RefreshGroups(w.ctx)
+		if !w.authExpired.Load() {
+			w.connected.Store(true)
+			go w.wc.RefreshGroups(w.ctx)
+		}
 	case whatsappclient.EventDisconnected:
 		logger.Debugf("WhatsApp disconnected: %v", msg.Err)
 	case whatsappclient.EventLoggedOut:

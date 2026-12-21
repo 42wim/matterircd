@@ -856,18 +856,17 @@ func (ch *channel) spoofWithPrefixTime(prefix *irc.Prefix, text string, cmd stri
 	}
 
 	hardSplit := ch.server.HardLineSplit()
-	isAction := false
 
 	if hardSplit {
 		// At least one byte per line, as WrapMessage doesn't wrap at zero or below.
 		limit = max(min(limit, wireTextBudget(prefix, cmd, ch.name, maxLineLen)), 1)
+	}
 
-		// A CTCP ACTION must keep its envelope on every fragment.
-		isAction = strings.HasPrefix(text, "\x01ACTION ") && strings.HasSuffix(text, "\x01")
-		if isAction {
-			text = text[8 : len(text)-1]
-			limit = max(limit-len("\x01ACTION \x01"), 1)
-		}
+	// A CTCP ACTION must keep its envelope on every fragment regardless of HardLineSplit.
+	isAction := strings.HasPrefix(text, "\x01ACTION ") && strings.HasSuffix(text, "\x01")
+	if isAction {
+		text = text[8 : len(text)-1]
+		limit = max(limit-len("\x01ACTION \x01"), 1)
 	}
 
 	var userBuf [4]*User
@@ -1024,17 +1023,20 @@ func (ch *channel) spoofLinesWithPrefixTime(prefix *irc.Prefix, lines []string, 
 	userST, timeMsg, hasTimeMsg := ch.resolveServerTimeBatch(users, &userSTBuf, prefix, cmd, timeTag)
 
 	for _, text := range lines {
+		isAction := strings.HasPrefix(text, "\x01ACTION ") && strings.HasSuffix(text, "\x01")
+		if isAction {
+			text = text[8 : len(text)-1]
+		}
+
 		limit := len(text)
-		isAction := false
 
 		if hardSplit {
-			limit = max(min(limit, wireBudget), 1)
-			isAction = strings.HasPrefix(text, "\x01ACTION ") && strings.HasSuffix(text, "\x01")
-
+			budget := wireBudget
 			if isAction {
-				text = text[8 : len(text)-1]
-				limit = max(limit-len("\x01ACTION \x01"), 1)
+				budget -= len("\x01ACTION \x01")
 			}
+
+			limit = max(min(limit, budget), 1)
 		}
 
 		text = utils.WrapMessage(text, limit, hardSplit)

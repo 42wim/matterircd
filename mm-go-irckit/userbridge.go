@@ -1686,9 +1686,14 @@ func (u *User) handleChannelMessageEvent(br bridge.Bridger, sessionGen uint64, e
 		maxlen = max(min(maxlen, wireTextBudget(senderPrefix, cmd, ch.String(), u.maxLineLength())-len(prefix)-len(suffix)), 1)
 	}
 
-	// Keep a CTCP ACTION whole here, SpoofWithPrefix splits it keeping the envelope.
-	if strings.HasPrefix(text, "\x01ACTION ") && strings.HasSuffix(text, "\x01") {
-		maxlen = len(text)
+	// Unwrap CTCP ACTION before wrapping/markdown splitting so multi-line and
+	// wrapped /me messages preserve the CTCP envelope on every emitted line.
+	isAction := strings.HasPrefix(text, "\x01ACTION ") && strings.HasSuffix(text, "\x01")
+	if isAction {
+		text = text[8 : len(text)-1]
+		if maxlen > len("\x01ACTION \x01") {
+			maxlen -= len("\x01ACTION \x01")
+		}
 	}
 
 	text = utils.WrapMessage(text, maxlen, hardLineSplit)
@@ -1743,6 +1748,10 @@ func (u *User) handleChannelMessageEvent(br bridge.Bridger, sessionGen uint64, e
 			} else {
 				line = prefix + line + suffix
 			}
+		}
+
+		if isAction {
+			line = "\x01ACTION " + line + "\x01"
 		}
 
 		outLines = append(outLines, line)
@@ -2416,6 +2425,10 @@ func (u *User) updateUserFromInfo(info *bridge.UserInfo) *User {
 	info.Ghost = true
 
 	if ghost, ok := u.Srv.HasUserID(info.User); ok {
+		if ghost.getHost() == serviceName {
+			return ghost
+		}
+
 		newNick := u.sanitizeUserNick(info)
 		if ghost.getNick() != newNick {
 			changeMsg := &irc.Message{

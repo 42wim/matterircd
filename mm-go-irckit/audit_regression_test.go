@@ -1036,3 +1036,144 @@ func TestGlobalLastEventTimeMonotonicAndShortValueGuard(t *testing.T) {
 
 	assert.Equal(t, newer, u.getGlobalLastEventTime())
 }
+
+func TestRekeyAndRenameUserPreserveServiceBotsAndDepartedUsers(t *testing.T) {
+	srv, ok := ServerConfig{Name: "test.irc"}.Server().(*server)
+	if !ok {
+		t.Fatal("expected *server")
+	}
+
+	slackSvc := &User{UserInfo: &bridge.UserInfo{Nick: serviceSlack, User: serviceSlack, Host: serviceName}}
+	matrixSvc := &User{UserInfo: &bridge.UserInfo{Nick: serviceMatrix, User: serviceMatrix, Host: serviceName}}
+
+	srv.Add(slackSvc)
+	srv.Add(matrixSvc)
+
+	rec := &captureAuditConn{}
+	u := NewUser(rec)
+	u.UserInfo = &bridge.UserInfo{Nick: "alice", User: "alice", Host: "client"}
+	srv.Add(u)
+
+	// Bridge 1 identity collides with slack service bot: rekeyUser must keep slackSvc intact.
+	oldID := u.setIdentity(serviceSlack, nil)
+	srv.rekeyUser(u, oldID)
+
+	gotSlack, ok := srv.HasUserID(serviceSlack)
+	assert.True(t, ok)
+	assert.Same(t, slackSvc, gotSlack)
+
+	// /NICK after a rekey collision must NOT overwrite slackSvc in s.users.
+	assert.True(t, srv.RenameUser(u, "alice2"))
+
+	gotSlack, ok = srv.HasUserID(serviceSlack)
+	assert.True(t, ok)
+	assert.Same(t, slackSvc, gotSlack)
+
+	// Bridge 2 identity collides with matrix service bot: restoring u must use its actual
+	// key ("alice"), NOT oldID ("slack"), keeping both service bots intact.
+	oldID2 := u.setIdentity(serviceMatrix, nil)
+	srv.rekeyUser(u, oldID2)
+
+	gotSlack, ok = srv.HasUserID(serviceSlack)
+	assert.True(t, ok)
+	assert.Same(t, slackSvc, gotSlack)
+
+	gotMatrix, ok := srv.HasUserID(serviceMatrix)
+	assert.True(t, ok)
+	assert.Same(t, matrixSvc, gotMatrix)
+
+	// Once removed, RenameUser must fail and must not resurrect the departed user.
+	srv.Quit(u, "bye")
+	assert.False(t, srv.RenameUser(u, "ghosted"))
+
+	_, resurrected := srv.HasUser("ghosted")
+	assert.False(t, resurrected)
+}
+
+func TestChannelAndScrollbackMultilineCTCPActionFraming(t *testing.T) {
+	for _, hardSplit := range []bool{false, true} {
+		name := "HardLineSplit=false"
+		if hardSplit {
+			name = "HardLineSplit=true"
+		}
+
+		t.Run(name, func(t *testing.T) {
+			br := &replayTestBridge{protocol: serviceMattermost}
+
+			tomlCfg := "HardLineSplit = false\n"
+			if hardSplit {
+				tomlCfg = "HardLineSplit = true\n"
+			}
+
+			u, _ := newTestUserBridge(t, tomlCfg, br)
+			rec := &captureAuditConn{}
+			u.Conn = rec
+
+			ch := u.Srv.Channel("ch-action")
+			_ = ch.Join(u)
+
+			bob := &bridge.UserInfo{User: "u-bob", Nick: "bob", Host: "mm.local"}
+			ev := &bridge.ChannelMessageEvent{
+				ChannelID: "ch-action",
+				Sender:    bob,
+				Text:      "\x01ACTION first action line\nsecond action line\x01",
+				MessageID: "act-1",
+			}
+
+			assert.True(t, u.handleChannelMessageEvent(br, 0, ev))
+
+			var got []string
+
+			for _, m := range rec.snapshot() {
+				if m.Command == irc.PRIVMSG && len(m.Params) > 0 && m.Params[0] == ch.String() {
+					got = append(got, m.Trailing)
+				}
+			}
+
+			assert.Len(t, got, 2)
+
+			for _, line := range got {
+				assert.True(t, strings.HasPrefix(line, "\x01ACTION "), "missing ACTION prefix: %q", line)
+				assert.True(t, strings.HasSuffix(line, "\x01"), "missing CTCP terminator: %q", line)
+			}
+		})
+	}
+
+	t.Run("scrollback multiline action preserves CTCP envelope per line", func(t *testing.T) {
+		br := &replayTestBridge{protocol: serviceMattermost}
+		u, _ := newTestUserBridge(t, "[mattermost]\nCollapseScrollback = true\n", br)
+		rec := &captureAuditConn{}
+		u.Conn = rec
+
+		bobUser := NewUser(nil)
+		bobUser.UserInfo = &bridge.UserInfo{User: "u-bob", Nick: "bob", Host: "mm.local", Ghost: true}
+		u.Srv.Add(bobUser)
+
+		bob := &bridge.UserInfo{User: "u-bob", Nick: "bob", Host: "mm.local"}
+		dispatchHistoricalEvent(u, br, nil, &bridge.Event{
+			Type: "direct_message",
+			Data: &bridge.DirectMessageEvent{
+				ChannelID: "dm-bob",
+				Sender:    bob,
+				Receiver:  u.UserInfo,
+				Text:      "\x01ACTION scroll line one\nscroll line two\x01",
+				MessageID: "sb-1",
+			},
+		}, "bob", nil, false)
+
+		var got []string
+
+		for _, m := range rec.snapshot() {
+			if m.Command == irc.PRIVMSG && strings.Contains(m.Trailing, "scroll line") {
+				got = append(got, m.Trailing)
+			}
+		}
+
+		assert.Len(t, got, 2)
+
+		for _, line := range got {
+			assert.True(t, strings.HasPrefix(line, "\x01ACTION "), "missing ACTION prefix on scrollback: %q", line)
+			assert.True(t, strings.HasSuffix(line, "\x01"), "missing CTCP terminator on scrollback: %q", line)
+		}
+	})
+}

@@ -792,7 +792,7 @@ func (m *Mattermost) loginToMattermost(ctx context.Context, ourlog *logrus.Logge
 	mc.Ctx = wsCtx
 	mc.OnChannelNameResolved = m.onChannelNameResolved
 	mc.OnWsConnect = func() {
-		if !m.authExpired.Load() {
+		if wsCtx.Err() == nil && !m.authExpired.Load() {
 			m.connected.Store(true)
 		}
 
@@ -1443,7 +1443,7 @@ func (m *Mattermost) formatIRCChannelName(ctx context.Context, channelName, team
 	}
 
 	teamName := m.mc.GetTeamName(ctx, teamID)
-	if teamName != "" || rc.Mattermost.PrefixMainTeam {
+	if teamName != "" {
 		return "#" + teamName + "/" + channelName
 	}
 
