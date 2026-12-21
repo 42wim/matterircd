@@ -608,7 +608,7 @@ type timedTransport struct {
 }
 
 func (t *timedTransport) RoundTrip(req *http.Request) (*http.Response, error) {
-	if t.authToken != nil && req.Header.Get(model.HeaderAuth) != "" && !strings.HasSuffix(req.URL.Path, "/users/login") {
+	if t.authToken != nil && !strings.HasSuffix(req.URL.Path, "/users/login") && !strings.HasSuffix(req.URL.Path, "/users/logout") {
 		if tok := t.authToken.Load(); tok != nil && *tok != "" {
 			req = req.Clone(req.Context())
 			req.Header.Set(model.HeaderAuth, model.HeaderBearer+" "+*tok)
@@ -789,6 +789,11 @@ func (m *Client) serverAlive(ctx context.Context, b *backoff.Backoff) error {
 	}
 	traceCtx := httptrace.WithClientTrace(ctx, trace)
 
+	// Probe with an unauthenticated ephemeral client so reconnects neither
+	// clear m.Client.AuthToken nor revoke an active MMAUTHTOKEN session.
+	probeClient := m.newAPIv4Client(false)
+	defer probeClient.HTTPClient.CloseIdleConnections()
+
 	retryCount := 0
 
 	for {
@@ -798,7 +803,7 @@ func (m *Client) serverAlive(ctx context.Context, b *backoff.Backoff) error {
 
 		// bogus call to get the serverversion
 		m.apiLogger.Infof("serverAlive: Logout check #%d", retryCount)
-		resp, err := m.Client.Logout(traceCtx)
+		resp, err := probeClient.Logout(traceCtx)
 
 		// Success condition: No error, and we have a server version
 		if err == nil && resp != nil && resp.ServerVersion != "" {
@@ -1169,6 +1174,7 @@ func (m *Client) attemptLogin(ctx context.Context, firstConnection bool) (*model
 	loginClient := m.Client
 	if !firstConnection {
 		loginClient = m.newAPIv4Client(false)
+		defer loginClient.HTTPClient.CloseIdleConnections()
 	}
 
 	var (
@@ -2128,6 +2134,8 @@ func (m *Client) logoutInternal(ctx context.Context) error {
 	tok := m.currentAuthToken()
 	if tok != "" {
 		logoutClient := m.newAPIv4Client(false)
+		defer logoutClient.HTTPClient.CloseIdleConnections()
+
 		logoutClient.AuthType = model.HeaderBearer
 		logoutClient.AuthToken = tok
 
@@ -2246,6 +2254,7 @@ func (m *Client) reauthAttempt(ctx context.Context) (*model.Response, error) {
 	m.apiLogger.Info("reauthSession: Login")
 
 	loginClient := m.newAPIv4Client(false)
+	defer loginClient.HTTPClient.CloseIdleConnections()
 
 	user, resp, err := loginClient.Login(ctx, m.Credentials.Login, m.Pass)
 	if err != nil {
@@ -2511,6 +2520,8 @@ func (m *Client) syncActiveContextStatuses(ctx context.Context) {
 		return
 	}
 
+	myID := m.currentUserID()
+
 	m.Users.mu.RLock()
 
 	totalUsers := len(m.Users.users)
@@ -2578,11 +2589,6 @@ func (m *Client) syncActiveContextStatuses(ctx context.Context) {
 	}
 
 	// Always collect DM partners
-	myID := ""
-	if m.User != nil {
-		myID = m.User.Id
-	}
-
 	for _, ch := range m.Users.channelData {
 		if ch.Type != model.ChannelTypeDirect {
 			continue
@@ -3269,12 +3275,13 @@ func (m *Client) sleepWithContext(ctx context.Context, d time.Duration) (bool, e
 func (m *Client) syncJoinedChannelsCache(event *model.WebSocketEvent) {
 	switch event.EventType() {
 	case model.WebsocketEventUserAdded, model.WebsocketEventUserRemoved:
-		if m.User == nil {
+		myID := m.currentUserID()
+		if myID == "" {
 			break
 		}
 
 		userID, ok := event.GetData()["user_id"].(string)
-		if !ok || userID != m.User.Id {
+		if !ok || userID != myID {
 			break
 		}
 

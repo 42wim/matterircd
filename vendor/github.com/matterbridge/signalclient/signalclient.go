@@ -78,6 +78,7 @@ type Client struct {
 	Ctx         context.Context
 	loginCancel context.CancelFunc
 	wg          sync.WaitGroup
+	logoutMu    sync.Mutex
 
 	connected      atomic.Bool
 	sessionExpired atomic.Bool
@@ -253,22 +254,54 @@ func (c *Client) Login(ctx context.Context) error {
 
 	go c.watchConnectionStatus(loginCtx, statusChan)
 
-	if c.sessionExpired.Load() || loginCtx.Err() != nil {
-		return ErrAuthExpired
+	return c.finishLogin(ctx, loginCtx)
+}
+
+func (c *Client) finishLogin(ctx, loginCtx context.Context) error {
+	err := c.loginAbortErr(loginCtx)
+	if err != nil {
+		_ = c.Logout(ctx)
+
+		return err
 	}
 
 	c.connected.Store(true)
+
+	err = c.loginAbortErr(loginCtx)
+	if err != nil {
+		_ = c.Logout(ctx)
+
+		return err
+	}
 
 	// Hydrate contacts and groups from local store + storage service.
 	c.SyncContacts(loginCtx)
 	c.SyncGroups(loginCtx)
 
+	err = c.loginAbortErr(loginCtx)
+	if err != nil {
+		_ = c.Logout(ctx)
+
+		return err
+	}
+
 	return nil
+}
+
+func (c *Client) loginAbortErr(loginCtx context.Context) error {
+	if c.sessionExpired.Load() {
+		return ErrAuthExpired
+	}
+
+	return loginCtx.Err()
 }
 
 // Logout stops signalmeow receive loops, closes the SQLite store, and releases the session lock.
 func (c *Client) Logout(_ context.Context) error {
 	c.connected.Store(false)
+
+	c.logoutMu.Lock()
+	defer c.logoutMu.Unlock()
 
 	c.Lock()
 	c.Ctx = nil

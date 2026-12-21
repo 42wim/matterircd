@@ -146,6 +146,11 @@ func (m *Client) GetCachedChannelID(channelName, teamID string) string {
 
 // GetCachedDirectChannelID returns the channel ID for a DM with the given username from cache.
 func (m *Client) GetCachedDirectChannelID(username string) string {
+	myID := m.currentUserID()
+	if myID == "" {
+		return ""
+	}
+
 	m.Users.mu.RLock()
 	defer m.Users.mu.RUnlock()
 
@@ -162,7 +167,7 @@ func (m *Client) GetCachedDirectChannelID(username string) string {
 		return ""
 	}
 
-	dmName := m.GetDMChannelName(m.User.Id, targetUser.Id)
+	dmName := m.GetDMChannelName(myID, targetUser.Id)
 	for _, ch := range m.Users.channelData {
 		if ch.Type == model.ChannelTypeDirect && ch.Name == dmName {
 			return ch.Id
@@ -525,6 +530,8 @@ const (
 	nameHealMaxDelay     = 5 * time.Minute
 	nameHealMaxAttempts  = 12
 )
+
+var errUserProfileNotLoaded = errors.New("current user profile is not loaded")
 
 // currentUserID returns the current user's ID under the client lock, which guards m.User.
 // It must not be called with the users cache lock held.
@@ -1047,9 +1054,14 @@ func (m *Client) JoinChannel(ctx context.Context, channelID string) error {
 		return nil
 	}
 
+	userID := m.currentUserID()
+	if userID == "" {
+		return errUserProfileNotLoaded
+	}
+
 	m.logger.Debugf("Joining %s (%s)", channelName, channelID)
 
-	_, err := m.AddChannelMember(ctx, channelID, m.User.Id)
+	_, err := m.AddChannelMember(ctx, channelID, userID)
 	if err == nil {
 		m.Users.mu.Lock()
 		m.Users.markJoinedLocked(channelID)
@@ -1161,6 +1173,11 @@ func (m *Client) UpdateChannelsTeam(ctx context.Context, teamID string) error {
 	deltas, stopWatching := m.Users.watchMembership()
 	defer stopWatching()
 
+	userID := m.currentUserID()
+	if userID == "" {
+		return errUserProfileNotLoaded
+	}
+
 	retryCount := 0
 
 	for {
@@ -1170,7 +1187,7 @@ func (m *Client) UpdateChannelsTeam(ctx context.Context, teamID string) error {
 
 		joinedSummaries = joinedSummaries[:0]
 
-		query := "/users/" + m.User.Id + "/teams/" + teamID + "/channels"
+		query := "/users/" + userID + "/teams/" + teamID + "/channels"
 		m.apiLogger.Warnf("UpdateChannelsTeam: DoAPIGet: query %s #%d", query, retryCount)
 
 		resp, err := m.Client.DoAPIGet(ctx, query, "")
@@ -1688,8 +1705,13 @@ func (m *Client) UpdateLastViewed(ctx context.Context, channelID string) error {
 		return nil
 	}
 
+	userID := m.currentUserID()
+	if userID == "" {
+		return errUserProfileNotLoaded
+	}
+
 	channelName := m.GetCachedChannelName(channelID)
-	userName := m.GetCachedUserName(m.User.Id)
+	userName := m.GetCachedUserName(userID)
 
 	m.logger.Debugf("posting lastview %s %#v", channelName, channelID)
 
@@ -1697,9 +1719,9 @@ func (m *Client) UpdateLastViewed(ctx context.Context, channelID string) error {
 
 	retryCount := 0
 	for {
-		m.apiLogger.Infof("UpdateLastViewed: Channel: %s (%s), User: %s (%s) #%d", channelName, channelID, userName, m.User.Id, retryCount)
+		m.apiLogger.Infof("UpdateLastViewed: Channel: %s (%s), User: %s (%s) #%d", channelName, channelID, userName, userID, retryCount)
 
-		_, resp, err := m.Client.ViewChannel(ctx, m.User.Id, view)
+		_, resp, err := m.Client.ViewChannel(ctx, userID, view)
 		if err == nil {
 			m.Users.mu.Lock()
 			m.Users.channelLastViewedAt[channelID] = time.Now().UnixMilli()

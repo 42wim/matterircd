@@ -15,8 +15,10 @@ import (
 
 //nolint:gocyclo
 func (m *Client) CreatePost(ctx context.Context, post *model.Post) (*model.Post, error) {
-	if post.UserId == "" && m.User != nil {
-		post.UserId = m.User.Id
+	if post.UserId == "" {
+		if userID := m.currentUserID(); userID != "" {
+			post.UserId = userID
+		}
 	}
 
 	if post.PendingPostId == "" {
@@ -608,7 +610,12 @@ func (m *Client) SendDirectMessage(ctx context.Context, toUserID string, msg str
 func (m *Client) SendDirectMessageProps(ctx context.Context, toUserID string, msg string, rootID string, props map[string]any) error {
 	m.logger.Debugf("SendDirectMessage to %s, msg %s", toUserID, msg)
 
-	dchannel, err := m.CreateDirectChannel(ctx, m.User.Id, toUserID)
+	userID := m.currentUserID()
+	if userID == "" {
+		return errUserProfileNotLoaded
+	}
+
+	dchannel, err := m.CreateDirectChannel(ctx, userID, toUserID)
 	if err != nil {
 		m.logger.Errorf("CreateDirectChannel to %s failed: %v", toUserID, err)
 		return err
