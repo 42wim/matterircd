@@ -688,7 +688,7 @@ func (r *RocketChat) OnTyping(roomID, username string) {
 		return
 	}
 
-	sender := r.GetUserByUsername(r.ctx, username)
+	sender := r.getUserByUsernameBounded(username)
 	if sender == nil || sender.Me {
 		return
 	}
@@ -720,7 +720,7 @@ func (r *RocketChat) OnInvite(inv *rocketchatclient.Invitation) {
 
 	var inviter *bridge.UserInfo
 	if inv.Sender != "" {
-		inviter = r.GetUserByUsername(r.ctx, inv.Sender)
+		inviter = r.getUserByUsernameBounded(inv.Sender)
 		if inviter == nil {
 			inviter = &bridge.UserInfo{
 				Nick:     inv.Sender,

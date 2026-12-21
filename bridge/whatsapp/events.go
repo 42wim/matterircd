@@ -54,12 +54,9 @@ func (w *WhatsApp) dispatchClientMessage(msg *whatsappclient.Message) {
 	case whatsappclient.EventGroupUpdate:
 		w.handleGroupUpdate(msg)
 	case whatsappclient.EventConnected:
-		if !w.authExpired.Load() {
-			w.connected.Store(true)
-			go w.wc.RefreshGroups(w.ctx)
-		}
+		w.handleConnected()
 	case whatsappclient.EventDisconnected:
-		logger.Debugf("WhatsApp disconnected: %v", msg.Err)
+		w.handleDisconnected(msg.Err)
 	case whatsappclient.EventLoggedOut:
 		w.handleAuthExpired(msg.Err)
 	case whatsappclient.EventClientOutdated:
@@ -69,6 +66,26 @@ func (w *WhatsApp) dispatchClientMessage(msg *whatsappclient.Message) {
 		})
 		w.handleAuthExpired(msg.Err)
 	}
+}
+
+func (w *WhatsApp) handleConnected() {
+	if w.ctx.Err() != nil || w.authExpired.Load() {
+		return
+	}
+
+	w.connected.Store(true)
+
+	if w.reconnectRefreshGroups.Swap(false) && w.wc != nil {
+		go w.wc.RefreshGroups(w.ctx)
+	}
+}
+
+func (w *WhatsApp) handleDisconnected(err error) {
+	w.connected.Store(false)
+	w.reconnectSyncNeeded.Store(true)
+	w.reconnectRefreshGroups.Store(true)
+
+	logger.Debugf("WhatsApp disconnected: %v", err)
 }
 
 func (w *WhatsApp) sendEvent(ev *bridge.Event) {
@@ -179,6 +196,8 @@ func (w *WhatsApp) evictGroupIfRemoved(g *whatsappclient.Group, prevRenamed []st
 	if me == nil || me.JID == "" || slices.Contains(g.Members, me.JID) {
 		return false
 	}
+
+	w.wc.RemoveGroup(g.ID)
 
 	w.namesMu.Lock()
 	delete(w.groupSnapshots, g.ID)

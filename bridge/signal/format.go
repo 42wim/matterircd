@@ -562,20 +562,24 @@ func (s *Signal) matchMentionAt(runes []rune, i int, memberSet map[string]struct
 		j++
 	}
 
-	if j == i+1 {
-		return "", 0, false
+	// Try the full token first, then trim trailing '.' or '_' punctuation
+	// (e.g. "@alice." or "_@alice_") so punctuation/formatting remains in the body.
+	for end := j; end > i+1; end-- {
+		if end < j && runes[end] != '.' && runes[end] != '_' {
+			break
+		}
+
+		aci := s.aciByIRCNick(string(runes[i+1 : end]))
+		if aci == "" {
+			continue
+		}
+
+		if _, ok := memberSet[aci]; ok {
+			return aci, end, true
+		}
 	}
 
-	aci := s.aciByIRCNick(string(runes[i+1 : j]))
-	if aci == "" {
-		return "", 0, false
-	}
-
-	if _, ok := memberSet[aci]; !ok {
-		return "", 0, false
-	}
-
-	return aci, j, true
+	return "", 0, false
 }
 
 func isMentionWordRune(r rune) bool {

@@ -33,7 +33,6 @@ tone, check, naming (`mm-go-irckit`), and access rules in `AGENTS.md`.
 - Default (no arguments): latest release tag (`git describe --tags --abbrev=0`)
   through `HEAD`
 - Explicit baseline tag or range: `v0.36.0` or `v0.36.0...master`
-- Optional target release version (e.g., `v0.37.0`) for pre-tag version checks
 
 ## Workflow
 
@@ -110,15 +109,13 @@ tone, check, naming (`mm-go-irckit`), and access rules in `AGENTS.md`.
      `GOOS=linux GOARCH=arm64 CGO_ENABLED=0` and note the skipped cross-CGO
      target. Skip `linux/arm`, `linux/386`, `darwin/*`, `windows/*`, and
      `*bsd`/`dragonfly` targets to avoid unnecessary CPU time.)*
-   - **Pre-tag version metadata:**
-     Check `version` in `main.go` against `.goreleaser.yml` `ldflags` (which
-     only injects `main.githash`, so `main.go`'s `version` string must be
-     bumped from `X.Y.Z-dev` to `X.Y.Z` before tagging).
 
 5. **Present the audit report:**
    - Lead with a clear release-readiness verdict (**Ready** or **Not Ready**
-     with Blocker/Major counts) and a **Pre-Tag Checklist** (`main.go` version
-     bump, vendor patch check, build/test matrix summary).
+     with Blocker/Major counts) and a **Pre-Tag Checklist** (vendor patch
+     check, build/test matrix summary). Do **not** include or suggest a
+     `main.go` version bump; version bumping is performed manually by the
+     maintainer as part of the release process.
    - List findings strictly by severity:
      - **Blockers (B1, B2, ...)** — must fix before tagging
      - **Majors (#1, #2, ...)** — split cleanly into **`matterircd` core /
@@ -132,5 +129,5 @@ tone, check, naming (`mm-go-irckit`), and access rules in `AGENTS.md`.
      - Concise fix direction
    - Close with a **Recommended Fix Order** (grouping closely related items
      into clean PRs: `mm-go-irckit` fixes -> bridge & config fixes -> upstream
-     `matterbridge/*` client PRs + `make updatedeps` -> version bump) and ask
-     which item or group to start on.
+     `matterbridge/*` client PRs + `make updatedeps`) and ask which item or
+     group to start on.

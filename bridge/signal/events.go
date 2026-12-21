@@ -59,12 +59,9 @@ func (s *Signal) dispatchClientMessage(msg *signalclient.Message) {
 	case signalclient.EventGroupUpdate:
 		s.handleGroupUpdate(msg)
 	case signalclient.EventConnected:
-		if !s.authExpired.Load() {
-			s.connected.Store(true)
-			go s.sc.RefreshGroups(s.ctx)
-		}
+		s.handleConnected()
 	case signalclient.EventDisconnected:
-		logger.Debugf("Signal disconnected: %v", msg.Err)
+		s.handleDisconnected(msg.Err)
 	case signalclient.EventLoggedOut:
 		s.handleAuthExpired(msg.Err)
 
@@ -80,6 +77,26 @@ func (s *Signal) dispatchClientMessage(msg *signalclient.Message) {
 			Data: &bridge.BannerChangeEvent{Text: fmt.Sprintf("Signal safety number changed for %s", s.nickByUserACI(msg.UserID))},
 		})
 	}
+}
+
+func (s *Signal) handleConnected() {
+	if s.ctx.Err() != nil || s.authExpired.Load() {
+		return
+	}
+
+	s.connected.Store(true)
+
+	if s.reconnectRefreshGroups.Swap(false) && s.sc != nil {
+		go s.sc.RefreshGroups(s.ctx)
+	}
+}
+
+func (s *Signal) handleDisconnected(err error) {
+	s.connected.Store(false)
+	s.reconnectSyncNeeded.Store(true)
+	s.reconnectRefreshGroups.Store(true)
+
+	logger.Debugf("Signal disconnected: %v", err)
 }
 
 func (s *Signal) sendEvent(ev *bridge.Event) {
@@ -317,7 +334,7 @@ func (s *Signal) handlePosted(msg *signalclient.Message) {
 		return
 	}
 
-	s.emitChatPost(post, "posted")
+	s.emitChatPost(post, "posted", false)
 }
 
 func (s *Signal) handlePostEdited(msg *signalclient.Message) {
@@ -326,13 +343,7 @@ func (s *Signal) handlePostEdited(msg *signalclient.Message) {
 		return
 	}
 
-	if s.cfg.Signal().DisableShowOwnModified {
-		if me := s.sc.Me(); me != nil && post.SenderACI == me.ACI {
-			return
-		}
-	}
-
-	s.emitChatPost(post, eventPostEdited)
+	s.emitChatPost(post, eventPostEdited, s.isOwnModifiedSuppressed(post.SenderACI))
 }
 
 func (s *Signal) handleReaction(msg *signalclient.Message, added bool) {
@@ -401,14 +412,19 @@ func (s *Signal) handlePostDeleted(msg *signalclient.Message) {
 		return
 	}
 
-	if s.cfg.Signal().DisableShowOwnModified && s.sc != nil {
-		if me := s.sc.Me(); me != nil && post.SenderACI == me.ACI {
-			return
-		}
+	suppressLive := s.isOwnModifiedSuppressed(post.SenderACI)
+	post.Text = "(message deleted)"
+	s.emitChatPost(post, eventPostDeleted, suppressLive)
+}
+
+func (s *Signal) isOwnModifiedSuppressed(senderACI string) bool {
+	if !s.cfg.Signal().DisableShowOwnModified || s.sc == nil {
+		return false
 	}
 
-	post.Text = "(message deleted)"
-	s.emitChatPost(post, eventPostDeleted)
+	me := s.sc.Me()
+
+	return me != nil && senderACI == me.ACI
 }
 
 func (s *Signal) appendActionSuffix(text, eventType string) string {
@@ -424,8 +440,8 @@ func (s *Signal) appendActionSuffix(text, eventType string) string {
 	}
 }
 
-//nolint:funlen
-func (s *Signal) emitChatPost(post *signalclient.ChatMessage, eventType string) {
+//nolint:funlen,gocyclo
+func (s *Signal) emitChatPost(post *signalclient.ChatMessage, eventType string, suppressLive bool) {
 	sender := s.GetUser(s.ctx, post.SenderACI)
 	if sender == nil {
 		return
@@ -524,7 +540,9 @@ func (s *Signal) emitChatPost(post *signalclient.ChatMessage, eventType string) 
 		expiresAt: expiresAt,
 	})
 
-	s.sendEvent(ev)
+	if !suppressLive {
+		s.sendEvent(ev)
+	}
 }
 
 func (s *Signal) recordHistory(convID, eventType string, entry historyEntry) {

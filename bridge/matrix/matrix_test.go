@@ -574,6 +574,11 @@ func TestMatrixGroupDMRoutesAsChannelAndPreservesOwnMessages(t *testing.T) {
 
 	assert.True(t, m.IsDMChannelName("!dm1:example.org"))
 	assert.False(t, m.IsDMChannelName("!gdm:example.org"))
+	assert.Empty(t, m.cachedChannelIDByName("!dm1:example.org", true))
+	assert.Equal(t, "!dm1:example.org", m.cachedChannelIDByName("!dm1:example.org", false))
+	assert.Equal(t, "!gdm:example.org", m.cachedChannelIDByName("!gdm:example.org", true))
+	assert.Empty(t, m.GetChannelID(t.Context(), "#!dm1:example.org", ""))
+	assert.Equal(t, "!dm1:example.org", m.GetChannelID(t.Context(), "!dm1:example.org", ""))
 
 	chGDM, err := m.GetChannel(t.Context(), "!gdm:example.org")
 	if err != nil {

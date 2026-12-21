@@ -2229,13 +2229,14 @@ func (m *Matrix) SearchUsers(ctx context.Context, query string) ([]*bridge.UserI
 	return users, nil
 }
 
-func (m *Matrix) cachedChannelIDByName(name string) string {
+func (m *Matrix) cachedChannelIDByName(name string, isChannel bool) string {
 	if m.mc == nil {
 		return ""
 	}
 
 	if strings.HasPrefix(name, "!") {
-		if _, ok := m.mc.Room(id.RoomID(name)); ok {
+		roomID := id.RoomID(name)
+		if _, ok := m.mc.Room(roomID); ok && (!isChannel || !m.isOneToOneDM(roomID)) {
 			return name
 		}
 
@@ -2298,7 +2299,7 @@ func (m *Matrix) GetChannelID(ctx context.Context, name, teamID string) string {
 	name = strings.TrimPrefix(name, "#")
 
 	if teamID == "" || strings.HasPrefix(name, "!") {
-		if cachedID := m.cachedChannelIDByName(name); cachedID != "" {
+		if cachedID := m.cachedChannelIDByName(name, isChannel); cachedID != "" {
 			return cachedID
 		}
 	}

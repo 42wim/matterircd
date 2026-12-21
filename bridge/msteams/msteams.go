@@ -71,7 +71,8 @@ type MSTeams struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 
-	lastTypingSent sync.Map
+	lastTypingMu   sync.Mutex
+	lastTypingSent map[string]int64
 }
 
 const (
@@ -184,6 +185,10 @@ func (m *MSTeams) buildClient(
 	mc.OnAuthPrompt = onAuthPrompt
 	mc.FormatFontColor = m.formatFontColor
 	mc.OnWsConnect = func() {
+		if m.ctx.Err() != nil || m.authExpired.Load() {
+			return
+		}
+
 		m.resolveConversationMembers(m.ctx)
 		m.rebuildNames()
 
@@ -470,6 +475,10 @@ func (m *MSTeams) Logout(ctx context.Context) error {
 		m.prefetchMu.Lock()
 		m.prefetchedMsgs = nil
 		m.prefetchMu.Unlock()
+
+		m.lastTypingMu.Lock()
+		m.lastTypingSent = nil
+		m.lastTypingMu.Unlock()
 
 		m.sendLogoutEvent(ctx)
 	})
@@ -1539,26 +1548,47 @@ func (m *MSTeams) IsChannelMember(channelID string) bool {
 	return m.mc.IsChannelMember(channelID)
 }
 
+func (m *MSTeams) allowTypingSend(channelName string, now int64) bool {
+	const (
+		typingDebounceMs   = 4000
+		maxTypingCacheSize = 256
+	)
+
+	m.lastTypingMu.Lock()
+	defer m.lastTypingMu.Unlock()
+
+	if m.lastTypingSent == nil {
+		m.lastTypingSent = make(map[string]int64)
+	}
+
+	if last, ok := m.lastTypingSent[channelName]; ok && now-last < typingDebounceMs {
+		return false
+	}
+
+	if len(m.lastTypingSent) >= maxTypingCacheSize {
+		for k, ts := range m.lastTypingSent {
+			if now-ts >= typingDebounceMs {
+				delete(m.lastTypingSent, k)
+			}
+		}
+
+		if len(m.lastTypingSent) >= maxTypingCacheSize {
+			clear(m.lastTypingSent)
+		}
+	}
+
+	m.lastTypingSent[channelName] = now
+
+	return true
+}
+
 func (m *MSTeams) SendTyping(ctx context.Context, channelName string) {
 	rc := m.cfg.Current()
 	if !rc.EnableTyping || rc.DisableSendTyping || strings.HasPrefix(channelName, "&") {
 		return
 	}
 
-	lastVal, ok := m.lastTypingSent.Load(channelName)
-	if !ok {
-		lastVal, _ = m.lastTypingSent.LoadOrStore(channelName, new(atomic.Int64))
-	}
-
-	lastPtr, ok := lastVal.(*atomic.Int64)
-	if !ok {
-		return
-	}
-
-	now := time.Now().Unix()
-	last := lastPtr.Load()
-
-	if now-last < 4 || !lastPtr.CompareAndSwap(last, now) {
+	if !m.allowTypingSend(channelName, time.Now().UnixMilli()) {
 		return
 	}
 

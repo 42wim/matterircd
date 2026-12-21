@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -1256,4 +1258,114 @@ func BenchmarkHandleStatusChangeEvent(b *testing.B) {
 		m.handleStatusChangeEvent(ev)
 		<-m.eventChan
 	}
+}
+
+func TestMattermostSelfAndTeamReadRaceAndListGroupDM(t *testing.T) {
+	cfgPath := filepath.Join(t.TempDir(), "matterircd.toml")
+
+	cfg, err := config.Load(cfgPath, pflag.NewFlagSet("test", pflag.ContinueOnError))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	mainTeam := &matterclient.Team{
+		ID:   "team-main",
+		Team: &model.Team{Id: "team-main", Name: "main"},
+	}
+	otherTeam := &matterclient.Team{
+		ID:   "team-other",
+		Team: &model.Team{Id: "team-other", Name: "other"},
+	}
+
+	groupCh := &model.Channel{
+		Id:          "ch-group-1",
+		Type:        model.ChannelTypeGroup,
+		TeamId:      "",
+		Name:        "0123456789abcdef0123456789abcdef01234567",
+		DisplayName: "alice, bob",
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+
+		if r.URL.Path == "/api/v4/channels/ch-group-1" {
+			_ = json.NewEncoder(w).Encode(groupCh)
+			return
+		}
+
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	t.Cleanup(srv.Close)
+
+	mc := matterclient.New("", "", "", "", "")
+	mc.Client = model.NewAPIv4Client(srv.URL)
+	mc.User = &model.User{Id: "u-me", Username: "me", Nickname: "MeNick"}
+	mc.Team = mainTeam
+	mc.OtherTeams = map[string]*matterclient.Team{
+		"team-main":  mainTeam,
+		"team-other": otherTeam,
+	}
+
+	m := &Mattermost{
+		mc:  mc,
+		cfg: cfg,
+	}
+
+	// Concurrent reads via GetMe / createUser / GetChannel must not race with mc.Lock() writes.
+	var wg sync.WaitGroup
+
+	wg.Go(func() {
+		for i := range 100 {
+			mc.Lock()
+			mc.User = &model.User{
+				Id:          "u-me",
+				Username:    "me",
+				Nickname:    fmt.Sprintf("nick%d", i),
+				NotifyProps: map[string]string{"mention_keys": "deploy"},
+			}
+			mc.Team = mainTeam
+			mc.Unlock()
+		}
+	})
+
+	wg.Go(func() {
+		other := &model.User{Id: "u-other", Username: "bob"}
+
+		for range 100 {
+			me := m.GetMe()
+			assert.Equal(t, "u-me", me.User)
+
+			_ = m.createUser(other)
+			_, _ = m.GetChannel(context.Background(), "me")
+		}
+	})
+
+	wg.Wait()
+
+	// listChannelName must format teamless Group DMs cleanly instead of "/<hash>".
+	mainCh := &model.Channel{
+		Id:     "ch-main-1",
+		Type:   model.ChannelTypeOpen,
+		TeamId: "team-main",
+		Name:   "town-square",
+	}
+	otherCh := &model.Channel{
+		Id:     "ch-other-1",
+		Type:   model.ChannelTypeOpen,
+		TeamId: "team-other",
+		Name:   "ops",
+	}
+	orphanCh := &model.Channel{
+		Id:     "ch-orphan-1",
+		Type:   model.ChannelTypeOpen,
+		TeamId: "",
+		Name:   "orphan",
+	}
+
+	groupListName := m.listChannelName(context.Background(), groupCh, "team-main")
+	assert.True(t, strings.HasPrefix(groupListName, "#"), "group DM name must start with '#': %q", groupListName)
+	assert.False(t, strings.HasPrefix(groupListName, "/"), "group DM name must not start with '/': %q", groupListName)
+	assert.Equal(t, "#town-square", m.listChannelName(context.Background(), mainCh, "team-main"))
+	assert.Equal(t, "other/ops", m.listChannelName(context.Background(), otherCh, "team-main"))
+	assert.Equal(t, "#orphan", m.listChannelName(context.Background(), orphanCh, "team-main"))
 }

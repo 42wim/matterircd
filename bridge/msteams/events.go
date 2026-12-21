@@ -71,15 +71,23 @@ func (m *MSTeams) dispatchClientMessage(msg *msteamsclient.Message) {
 	case msteamsclient.EventPresenceChange:
 		m.handlePresenceChange(msg)
 	case msteamsclient.EventConnected:
-		m.connected.Store(!m.authExpired.Load())
+		m.handleConnected()
 	case msteamsclient.EventDisconnected:
-		if errors.Is(msg.Err, msteamsclient.ErrAuthExpired) {
-			m.authExpired.Store(true)
-			m.connected.Store(false)
-		}
-
-		logger.Debugf("Trouter disconnected: %v", msg.Err)
+		m.handleDisconnected(msg.Err)
 	}
+}
+
+func (m *MSTeams) handleConnected() {
+	m.connected.Store(m.ctx.Err() == nil && !m.authExpired.Load())
+}
+
+func (m *MSTeams) handleDisconnected(err error) {
+	if errors.Is(err, msteamsclient.ErrAuthExpired) {
+		m.authExpired.Store(true)
+		m.connected.Store(false)
+	}
+
+	logger.Debugf("Trouter disconnected: %v", err)
 }
 
 func (m *MSTeams) sendEvent(ev *bridge.Event) {

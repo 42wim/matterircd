@@ -1,6 +1,7 @@
 package googlechat
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -147,4 +148,20 @@ func BenchmarkHasGoogleChatBroadcastMentionPlain(b *testing.B) {
 	for b.Loop() {
 		_ = hasGoogleChatBroadcastMention(nil, text)
 	}
+}
+
+func TestGoogleChatEventConnectedRespectsCanceledContext(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+
+	g := &GoogleChat{
+		ctx: ctx,
+	}
+
+	g.dispatchClientMessage(&googlechatclient.Message{Type: googlechatclient.EventConnected})
+	assert.True(t, g.connected.Load())
+
+	cancel()
+	g.connected.Store(false)
+	g.dispatchClientMessage(&googlechatclient.Message{Type: googlechatclient.EventConnected})
+	assert.False(t, g.connected.Load())
 }
