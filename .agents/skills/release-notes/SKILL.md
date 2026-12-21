@@ -1,16 +1,16 @@
 ---
 name: release-notes
 description: >-
-  Update changelog.md and main.go version for a new matterircd release and
+  Update CHANGELOG.md and main.go version for a new matterircd release and
   generate matching GitHub Markdown release notes with the compare link footer.
   Use this skill when the user invokes /release-notes (for example,
-  "/release-notes v0.37.0") or asks to update changelog.md or draft release
+  "/release-notes v0.37.0") or asks to update CHANGELOG.md or draft release
   notes in preparation for a release.
 ---
 
 # Release Changelog & Notes
 
-Update `changelog.md` for an upcoming `42wim/matterircd` release and produce
+Update `CHANGELOG.md` for an upcoming `42wim/matterircd` release and produce
 ready-to-paste GitHub Markdown release notes matching the repository's release
 history. Follow all Git, naming (`mm-go-irckit`), and file-access rules in
 `AGENTS.md`.
@@ -18,16 +18,16 @@ history. Follow all Git, naming (`mm-go-irckit`), and file-access rules in
 ## Guardrails
 
 - **No Git history mutations:** Never run `git commit`, `git push`, or
-  `git tag`. Leave `changelog.md` and `main.go` unstaged in the working tree.
+  `git tag`. Leave `CHANGELOG.md` and `main.go` unstaged in the working tree.
 - **Minimal diff:** Prepend only the new version section at the top of
-  `changelog.md`; never reformat or alter earlier release sections.
+  `CHANGELOG.md`; never reformat or alter earlier release sections.
 - **Ground every entry in verified PRs/commits:** Never guess PR numbers or
   describe changes without verifying the commit messages or PR metadata first.
 
 ## Supported Inputs
 
 - Target release version (e.g., `v0.37.0` or `0.37.0`, normalized to `vX.Y.Z`).
-  If omitted, ask the user for the target version before editing `changelog.md`.
+  If omitted, ask the user for the target version before editing `CHANGELOG.md`.
 - Optional baseline tag (defaults to latest tag from
   `git describe --tags --abbrev=0`).
 
@@ -36,7 +36,7 @@ history. Follow all Git, naming (`mm-go-irckit`), and file-access rules in
 1. **Inspect current state and conventions:**
    - Resolve the previous release tag (`git describe --tags --abbrev=0`) and
      check branch state (`git status -sb`).
-   - Read the top section of `changelog.md` and inspect the previous GitHub
+   - Read the top section of `CHANGELOG.md` and inspect the previous GitHub
      release (`gh release view <prev-tag> --repo 42wim/matterircd --json name,body`)
      to mirror exact headings, style, and formatting.
 
@@ -57,8 +57,8 @@ history. Follow all Git, naming (`mm-go-irckit`), and file-access rules in
      post-release version bumps and agent-instruction-only `AGENTS.md`/`.agents/`
      edits). Verify that every user-facing PR in range is represented.
 
-3. **Draft entries following `changelog.md` conventions:**
-   - Version heading in `changelog.md`: `# vX.Y.Z`
+3. **Draft entries following `CHANGELOG.md` conventions:**
+   - Version heading in `CHANGELOG.md`: `# vX.Y.Z`
    - Exact section headings (note singular `Enhancement` and `Bugfix`):
      - `## New features`
      - `## Enhancement`
@@ -82,24 +82,24 @@ history. Follow all Git, naming (`mm-go-irckit`), and file-access rules in
        (never `irckit`); use `irc:` as the changelog scope for user-facing IRC
        behavior.
 
-4. **Update `changelog.md` and `main.go`:**
-   - Prepend the new `# vX.Y.Z` section at the top of `changelog.md`, separated
+4. **Update `CHANGELOG.md` and `main.go`:**
+   - Prepend the new `# vX.Y.Z` section at the top of `CHANGELOG.md`, separated
      from `# <prev-tag>` by a single blank line.
    - Update `version` in `main.go` by dropping `-dev` to match the target
      release version without the leading `v` (e.g., `version = "0.37.0-dev"` →
      `version = "0.37.0"`).
 
 5. **Verify and present release notes:**
-   - Run `git status` and `git diff changelog.md main.go` to verify:
-     - Only the new section was added to `changelog.md` (earlier entries
+   - Run `git status` and `git diff CHANGELOG.md main.go` to verify:
+     - Only the new section was added to `CHANGELOG.md` (earlier entries
        untouched) and only `version` changed in `main.go`.
      - Every cited `#NNNN` matches a real merged PR in this release range.
      - No unescaped `@user` mentions appear outside backticks.
    - In the final reply, provide:
-     1. A brief summary of the `changelog.md` update.
+     1. A brief summary of the `CHANGELOG.md` update.
      2. Ready-to-paste GitHub Markdown release notes in a fenced `markdown`
         code block, with suggested title `matterircd vX.Y.Z` and body matching
-        the new `changelog.md` section **without** the leading `# vX.Y.Z`
+        the new `CHANGELOG.md` section **without** the leading `# vX.Y.Z`
         heading, ending with:
         ```markdown
         **Full Changelog**: https://github.com/42wim/matterircd/compare/<prev-tag>...vX.Y.Z
