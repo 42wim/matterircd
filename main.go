@@ -34,7 +34,7 @@ import (
 
 var (
 	project = "matterircd"
-	version = "0.37.0"
+	version = "0.38.0-dev"
 	githash string
 	logger  *logrus.Entry
 	cfg     *config.Config
