@@ -10,6 +10,7 @@ on:
       - 'vendor/**'
       - '.golangci.yaml'
       - '.github/workflows/development.yml'
+      - '.github/workflows/docker.yml'
       - 'Dockerfile'
   pull_request:
 jobs:
