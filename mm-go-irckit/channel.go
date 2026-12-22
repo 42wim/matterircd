@@ -666,9 +666,10 @@ func (ch *channel) Join(u *User) error {
 	}
 
 	ch.usersIdx[u.ID()] = u
-	if !u.Ghost {
-		ch.realUsersList = append(ch.realUsersList, u)
-	}
+
+	var userBuf [4]*User
+
+	existingReal := append(userBuf[:0], ch.realUsersList...)
 
 	ch.mu.Unlock()
 	u.Lock()
@@ -693,15 +694,28 @@ func (ch *channel) Join(u *User) error {
 	}
 
 	// only send join messages to real users
-	var userBuf [4]*User
-
-	for _, to := range ch.appendRealUsers(userBuf[:0]) {
+	for _, to := range existingReal {
 		to.Encode(msg) //nolint:errcheck
 	}
 
+	if u.Ghost {
+		_ = ch.SendNamesResponse(u)
+		return nil
+	}
+
+	u.Encode(msg) //nolint:errcheck
 	_ = ch.SendNamesResponse(u)
+	ch.publishRealUser(u)
 
 	return nil
+}
+
+func (ch *channel) publishRealUser(u *User) {
+	ch.mu.Lock()
+	if !ch.unlinked.Load() && ch.usersIdx[u.ID()] == u {
+		ch.realUsersList = append(ch.realUsersList, u)
+	}
+	ch.mu.Unlock()
 }
 
 func (ch *channel) HasUser(u *User) bool {

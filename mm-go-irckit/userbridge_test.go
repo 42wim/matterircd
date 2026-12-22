@@ -1897,6 +1897,176 @@ func TestChannelJoinPartTopicSerializedByJoinMu(t *testing.T) {
 	}
 }
 
+type joinOrderCaptureConn struct {
+	mu     sync.Mutex
+	msgs   []*irc.Message
+	onJoin func()
+}
+
+func (c *joinOrderCaptureConn) Close() error                       { return nil }
+func (c *joinOrderCaptureConn) Decode() (*irc.Message, error)      { return nil, io.EOF }
+func (c *joinOrderCaptureConn) ResolveHost() string                { return testResolveHost }
+func (c *joinOrderCaptureConn) SetWriteDeadline(_ time.Time) error { return nil }
+func (c *joinOrderCaptureConn) Encode(msg *irc.Message) error {
+	cp := *msg
+
+	c.mu.Lock()
+	c.msgs = append(c.msgs, &cp)
+	hook := c.onJoin
+	c.mu.Unlock()
+
+	if msg.Command == irc.JOIN && hook != nil {
+		hook()
+	}
+
+	return nil
+}
+
+func TestChannelJoinDefersRealUsersVisibilityUntilAfterNames(t *testing.T) {
+	br := &replayTestBridge{protocol: serviceMattermost}
+	u, _ := newTestUserBridge(t, "", br)
+
+	otherCapture := &joinOrderCaptureConn{}
+	other := NewUser(otherCapture)
+	other.UserInfo = &bridge.UserInfo{Nick: "otherreal", User: "u-otherreal", Host: testResolveHost}
+
+	ch := u.Srv.Channel("#join-vis")
+
+	err := ch.Join(other)
+	if err != nil {
+		t.Fatalf("other join failed: %v", err)
+	}
+
+	otherCapture.mu.Lock()
+	otherCapture.msgs = nil
+	otherCapture.mu.Unlock()
+
+	sender := &User{
+		UserInfo: &bridge.UserInfo{Nick: "peer", User: "u-peer", Host: testResolveHost, Ghost: true},
+	}
+
+	uCapture := &joinOrderCaptureConn{}
+	u.Conn = uCapture
+
+	// Attempt a concurrent broadcast the instant u's JOIN is encoded (before SendNamesResponse).
+	// Because u is not yet in realUsersList, this PRIVMSG must not interleave before RPL_ENDOFNAMES.
+	uCapture.onJoin = func() {
+		done := make(chan struct{})
+
+		go func() {
+			defer close(done)
+
+			ch.Message(sender, "mid-join-msg")
+		}()
+
+		<-done
+	}
+
+	err = ch.Join(u)
+	if err != nil {
+		t.Fatalf("user join failed: %v", err)
+	}
+
+	uCapture.mu.Lock()
+	uCapture.onJoin = nil
+	uCapture.mu.Unlock()
+
+	// Subsequent broadcast after Join completes must reach u.
+	ch.Message(sender, "after-join-msg")
+
+	uCapture.mu.Lock()
+	msgs := append([]*irc.Message(nil), uCapture.msgs...)
+	uCapture.mu.Unlock()
+
+	var (
+		joinCount int
+		sawSelfIn bool
+		endIdx    = -1
+		privIdx   = -1
+	)
+
+	for i, m := range msgs {
+		switch m.Command {
+		case irc.JOIN:
+			joinCount++
+		case irc.RPL_NAMREPLY:
+			if strings.Contains(m.Trailing, u.getNick()) {
+				sawSelfIn = true
+			}
+		case irc.RPL_ENDOFNAMES:
+			endIdx = i
+		case irc.PRIVMSG:
+			assert.Equal(t, "after-join-msg", m.Trailing)
+
+			privIdx = i
+		}
+	}
+
+	assert.Equal(t, 1, joinCount, "joining user must receive its own JOIN exactly once")
+	assert.True(t, sawSelfIn, "RPL_NAMREPLY must include joining user")
+	assert.Positive(t, endIdx)
+	assert.Greater(t, privIdx, endIdx, "PRIVMSG must only arrive after RPL_ENDOFNAMES")
+
+	// Existing real user must receive u's JOIN exactly once (and both broadcasts).
+	otherCapture.mu.Lock()
+	otherMsgs := append([]*irc.Message(nil), otherCapture.msgs...)
+	otherCapture.mu.Unlock()
+
+	otherJoins := 0
+
+	for _, m := range otherMsgs {
+		if m.Command == irc.JOIN {
+			otherJoins++
+		}
+	}
+
+	assert.Equal(t, 1, otherJoins)
+}
+
+func TestChannelJoinConcurrentBroadcastOrder(t *testing.T) {
+	br := &replayTestBridge{protocol: serviceMattermost}
+	u, _ := newTestUserBridge(t, "", br)
+
+	sender := &User{
+		UserInfo: &bridge.UserInfo{Nick: "peer", User: "u-peer", Host: testResolveHost, Ghost: true},
+	}
+
+	stressCapture := &cmdCaptureConn{}
+	u.Conn = stressCapture
+
+	chStress := u.Srv.Channel("#join-vis-stress")
+
+	var wg sync.WaitGroup
+
+	wg.Go(func() {
+		for range 50 {
+			_ = chStress.Join(u)
+			chStress.Part(u, "")
+		}
+	})
+
+	wg.Go(func() {
+		for range 200 {
+			chStress.Message(sender, "concurrent-msg")
+		}
+	})
+
+	wg.Wait()
+
+	inJoinSequence := false
+
+	for _, cmd := range stressCapture.cmds {
+		switch cmd {
+		case irc.JOIN:
+			inJoinSequence = true
+		case irc.RPL_ENDOFNAMES:
+			inJoinSequence = false
+		case irc.PRIVMSG:
+			assert.False(t, inJoinSequence, "received PRIVMSG mid-JOIN before RPL_ENDOFNAMES")
+		}
+	}
+}
+
 type syncLineCaptureConn struct {
 	mu    sync.Mutex
 	lines []string
