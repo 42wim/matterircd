@@ -4627,3 +4627,100 @@ func TestCurrentLastViewedTargetRequiresActiveBridge(t *testing.T) {
 	_, foundInDefault := readSavedLastViewedRaw(t, defaultDB, u, "room1")
 	assert.False(t, foundInDefault)
 }
+
+func TestReplayHeaderDMAndChannel(t *testing.T) {
+	const (
+		dmConvID      = "0Z3xbgAAAAE"
+		selfDMConvID  = "0SelfDMAAAAE"
+		noUserDMID    = "0NoUserAAAAE"
+		chanID        = "ch-general"
+		peerID        = "112171574395691634424"
+		peerNick      = "lisadiep3"
+		eventCreateAt = int64(1797881819061)
+	)
+
+	dateStr := time.UnixMilli(eventCreateAt).Format("2006-01-02 15:04:05")
+	expectedHdr := "\x1d\x02Replaying msgs since " + dateStr + "\x02 (stored)\x1d"
+	me := &bridge.UserInfo{User: testBridgeUser, Nick: testBridgeUser, Me: true}
+	peer := &bridge.UserInfo{User: peerID, Nick: peerNick, Host: "localhost"}
+
+	var replayEvents []*bridge.Event
+
+	br := &replayTestBridge{
+		protocol: serviceGoogleChat,
+		isDMChannelName: func(name string) bool {
+			return name == dmConvID || name == selfDMConvID || name == noUserDMID
+		},
+		getDMUser: func(_ context.Context, name string) *bridge.UserInfo {
+			switch name {
+			case dmConvID:
+				return peer
+			case selfDMConvID:
+				return me
+			default:
+				return nil
+			}
+		},
+		getReplayEvents: func(_ context.Context, _ string, _ int64) []*bridge.Event {
+			return replayEvents
+		},
+	}
+
+	u, rc := newRecordingTestUserBridge(t, "", br)
+	ctx := context.Background()
+
+	u.createUserFromInfo(peer)
+	rc.take()
+
+	// Self-first DM: header NOTICE must come from the DM peer to us.
+	replayEvents = []*bridge.Event{{
+		Type: "direct_message",
+		Data: &bridge.DirectMessageEvent{ChannelID: dmConvID, Sender: me, Receiver: peer, CreateAt: eventCreateAt, Text: "here"},
+	}}
+	_, ok := u.replayHistoryEvents(ctx, br, &bridge.ChannelInfo{ID: dmConvID, Name: dmConvID, DM: true}, 1, "stored", false, false, 0)
+	assert.True(t, ok)
+
+	got := rc.take()
+	assert.Contains(t, got, ":"+peerNick+"!"+peerID+"@localhost NOTICE "+testBridgeUser+" :"+expectedHdr)
+	assert.Contains(t, got, "PRIVMSG "+peerNick+" :")
+
+	// Peer-first DM.
+	replayEvents = []*bridge.Event{{
+		Type: "direct_message",
+		Data: &bridge.DirectMessageEvent{ChannelID: dmConvID, Sender: peer, Receiver: me, CreateAt: eventCreateAt, Text: "hello"},
+	}}
+	_, ok = u.replayHistoryEvents(ctx, br, &bridge.ChannelInfo{ID: dmConvID, Name: dmConvID, DM: true}, 1, "stored", false, false, 0)
+	assert.True(t, ok)
+	assert.Contains(t, rc.take(), ":"+peerNick+"!"+peerID+"@localhost NOTICE "+testBridgeUser+" :"+expectedHdr)
+
+	// Self-DM (Note to Self).
+	replayEvents = []*bridge.Event{{
+		Type: "direct_message",
+		Data: &bridge.DirectMessageEvent{ChannelID: selfDMConvID, Sender: me, Receiver: me, CreateAt: eventCreateAt, Text: "note"},
+	}}
+	_, ok = u.replayHistoryEvents(ctx, br, &bridge.ChannelInfo{ID: selfDMConvID, Name: selfDMConvID, DM: true}, 1, "stored", false, false, 0)
+	assert.True(t, ok)
+	assert.Contains(t, rc.take(), ":"+u.Prefix().String()+" NOTICE "+testBridgeUser+" :"+expectedHdr)
+
+	// DM when GetDMUser returns nil falls back to the first event's sender nick.
+	replayEvents = []*bridge.Event{{
+		Type: "direct_message",
+		Data: &bridge.DirectMessageEvent{ChannelID: noUserDMID, Sender: peer, Receiver: me, CreateAt: eventCreateAt, Text: "inbound"},
+	}}
+	_, ok = u.replayHistoryEvents(ctx, br, &bridge.ChannelInfo{ID: noUserDMID, Name: noUserDMID, DM: true}, 1, "stored", false, false, 0)
+	assert.True(t, ok)
+	assert.Contains(t, rc.take(), ":"+peerNick+"!"+peerID+"@localhost NOTICE "+testBridgeUser+" :"+expectedHdr)
+
+	// Regular channel replay header remains unchanged.
+	ch := u.Srv.Channel(chanID)
+	ch.Join(u) //nolint:errcheck
+	rc.take()
+
+	replayEvents = []*bridge.Event{{
+		Type: "channel_message",
+		Data: &bridge.ChannelMessageEvent{ChannelID: chanID, Sender: peer, CreateAt: eventCreateAt, Text: "channel msg"},
+	}}
+	_, ok = u.replayHistoryEvents(ctx, br, &bridge.ChannelInfo{ID: chanID, Name: "general"}, 1, "stored", false, false, 0)
+	assert.True(t, ok)
+	assert.Contains(t, rc.take(), ":matterircd!matterircd@service NOTICE "+ch.String()+" :"+expectedHdr)
+}

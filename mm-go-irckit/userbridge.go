@@ -3107,7 +3107,7 @@ func (u *User) addUsersToChannelsFor(bridgeGen uint64) {
 }
 
 //nolint:funlen,gocognit,gocyclo
-func (u *User) createSpoof(br bridge.Bridger, mmchannel *bridge.ChannelInfo) func(nick, msg, timeTag string, ircCmd ...string) error {
+func (u *User) createSpoof(br bridge.Bridger, mmchannel *bridge.ChannelInfo) (func(nick, msg, timeTag string, ircCmd ...string) error, string) {
 	isDM := br != nil && br.IsDMChannelName(mmchannel.Name)
 
 	var (
@@ -3200,7 +3200,7 @@ func (u *User) createSpoof(br bridge.Bridger, mmchannel *bridge.ChannelInfo) fun
 		}
 
 		return nil
-	}
+	}, otherNick
 }
 
 const (
@@ -4013,7 +4013,7 @@ func (u *User) replayHistoryEvents(ctx context.Context, br bridge.Bridger, brcha
 	// Create the spoof helper after fetching replay events so any federated/external
 	// DM peer whose display name was learned from the fetched messages resolves to
 	// their real nick instead of a pre-fetch fallback (e.g. user-<hash>).
-	spoof := u.createSpoof(br, brchannel)
+	spoof, dmPeer := u.createSpoof(br, brchannel)
 
 	showReplayHdr := true
 
@@ -4123,7 +4123,7 @@ func (u *User) replayHistoryEvents(ctx context.Context, br bridge.Bridger, brcha
 			target := "matterircd"
 
 			if br.IsDMChannelName(brchannel.Name) {
-				target = nick
+				target = cmp.Or(dmPeer, nick)
 			}
 
 			err := spoof(target, "\x1d\x02Replaying msgs since "+dateStr+"\x02 ("+logSince+")\x1d", "", irc.NOTICE)
