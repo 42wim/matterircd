@@ -22,17 +22,18 @@ import (
 )
 
 const (
-	protocolName         = "rocketchat"
-	defaultPostSizeLimit = 5000
-	lastSentSummaryLen   = 90
-	msgRoomCacheSize     = 2000
-	msgTextCacheSize     = 2000
-	msgTextMaxBytes      = 1024
-	maxHistoryFetchLimit = 200
-	defaultSearchCount   = 20
-	maxSearchRooms       = 25
-	searchTimeout        = 15 * time.Second
-	typingSendTimeout    = 3 * time.Second
+	protocolName              = "rocketchat"
+	defaultPostSizeLimit      = 5000
+	lastSentSummaryLen        = 90
+	msgRoomCacheSize          = 2000
+	msgTextCacheSize          = 2000
+	msgTextMaxBytes           = 1024
+	maxHistoryFetchLimit      = 200
+	defaultSearchCount        = 20
+	maxSearchRooms            = 25
+	searchTimeout             = 15 * time.Second
+	typingSendTimeout         = 3 * time.Second
+	defaultHeavySyncThreshold = 15 * time.Minute
 )
 
 // roomMentionRegexp matches Rocket.Chat's @all and @here along with Mattermost/Matrix @channel and @room.
@@ -112,17 +113,14 @@ func New(ctx context.Context, cfg *config.Config, cred bridge.Credentials, event
 		readyCh:   make(chan struct{}),
 	}
 
-	r.msgRoomCache, _ = lru.New[string, string](msgRoomCacheSize)
-	r.msgTextCache, _ = lru.New[string, string](msgTextCacheSize)
-	r.msgAuthorCache, _ = lru.New[string, rocketchatclient.UserRef](msgTextCacheSize)
-	r.msgParentCache, _ = lru.New[string, string](msgRoomCacheSize)
-	r.msgLastSentCache, _ = lru.New[string, string](10)
-	r.replayedMsgCache, _ = lru.New[string, struct{}](msgRoomCacheSize)
-	r.roomMeta = make(map[string]roomSnapshot)
+	r.initCaches()
 
 	defer close(r.initDone)
 
-	opts := []rocketchatclient.Option{rocketchatclient.WithOnDisconnect(r.disconnectHandler(onWsDisconnect))}
+	opts := []rocketchatclient.Option{
+		rocketchatclient.WithOnDisconnect(r.disconnectHandler(onWsDisconnect)),
+		rocketchatclient.WithReconnectMessageSyncLimit(reconnectSyncLimit(rcCfg)),
+	}
 	if config.UserAgent != "" {
 		opts = append(opts, rocketchatclient.WithUserAgent(config.UserAgent))
 	}
@@ -155,6 +153,16 @@ func New(ctx context.Context, cfg *config.Config, cred bridge.Credentials, event
 	return r, rc, nil
 }
 
+func (r *RocketChat) initCaches() {
+	r.msgRoomCache, _ = lru.New[string, string](msgRoomCacheSize)
+	r.msgTextCache, _ = lru.New[string, string](msgTextCacheSize)
+	r.msgAuthorCache, _ = lru.New[string, rocketchatclient.UserRef](msgTextCacheSize)
+	r.msgParentCache, _ = lru.New[string, string](msgRoomCacheSize)
+	r.msgLastSentCache, _ = lru.New[string, string](10)
+	r.replayedMsgCache, _ = lru.New[string, struct{}](msgRoomCacheSize)
+	r.roomMeta = make(map[string]roomSnapshot)
+}
+
 func (r *RocketChat) disconnectHandler(onWsDisconnect []func(error)) func(error) {
 	var onDisconnect func(error)
 	if len(onWsDisconnect) > 0 {
@@ -173,6 +181,22 @@ func (r *RocketChat) disconnectHandler(onWsDisconnect []func(error)) func(error)
 			onDisconnect(err)
 		}
 	}
+}
+
+func reconnectSyncLimit(rcCfg *config.RocketChatConfig) time.Duration {
+	if rcCfg == nil {
+		return defaultHeavySyncThreshold
+	}
+
+	if rcCfg.ForceSyncOnReconnect {
+		return -1
+	}
+
+	if rcCfg.HeavySyncThreshold > 0 {
+		return rcCfg.HeavySyncThreshold
+	}
+
+	return defaultHeavySyncThreshold
 }
 
 func makeLogLevelSetter(rc *rocketchatclient.Client) func(*config.RuntimeConfig) {
@@ -202,6 +226,8 @@ func makeLogLevelSetter(rc *rocketchatclient.Client) func(*config.RuntimeConfig)
 				rc.SetLogAPICalls("warn")
 			}
 		}
+
+		rc.SetReconnectMessageSyncLimit(reconnectSyncLimit(&runtimeCfg.RocketChat))
 	}
 }
 
@@ -264,21 +290,42 @@ func (r *RocketChat) OnUsersLoaded() {
 
 // OnReconnect implements rocketchatclient.ReconnectHandler.
 func (r *RocketChat) OnReconnect(downtime time.Duration) {
-	if !r.ready.Load() || r.ctx.Err() != nil || r.onConnect == nil {
+	if !r.ready.Load() || r.ctx.Err() != nil {
 		return
+	}
+
+	if r.eventChan != nil {
+		r.sendEvent(&bridge.Event{
+			Type: "reconnect",
+			Data: &bridge.ReconnectEvent{},
+		})
 	}
 
 	rcCfg := r.cfg.RocketChat()
 
 	thresh := rcCfg.HeavySyncThreshold
 	if thresh <= 0 {
-		thresh = 15 * time.Minute
+		thresh = defaultHeavySyncThreshold
 	}
 
-	needRefresh := rcCfg.ForceSyncOnReconnect || downtime >= thresh
+	if !rcCfg.ForceSyncOnReconnect && downtime < thresh {
+		if r.rc != nil {
+			r.seedRoomMeta()
+		}
+
+		return
+	}
+
+	if r.onConnect == nil {
+		if r.rc != nil {
+			r.seedRoomMeta()
+		}
+
+		return
+	}
 
 	go func() {
-		if needRefresh {
+		if r.rc != nil {
 			err := r.rc.RefreshRoomsAndSubs(r.ctx)
 			if err != nil {
 				logger.Debugf("rocketchat reconnect room refresh failed: %v", err)
@@ -287,9 +334,9 @@ func (r *RocketChat) OnReconnect(downtime time.Duration) {
 			if r.ctx.Err() != nil {
 				return
 			}
-		}
 
-		r.seedRoomMeta()
+			r.seedRoomMeta()
+		}
 
 		logger.Infof("rocketchat sync recovered after %s, triggering channel synchronization", downtime.Round(time.Second))
 

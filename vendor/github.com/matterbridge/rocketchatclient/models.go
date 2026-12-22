@@ -285,6 +285,7 @@ type Message struct {
 	EditedBy    *UserRef               `json:"editedBy"`
 	ThreadID    string                 `json:"tmid"`
 	ThreadShow  bool                   `json:"tshow"`
+	ThreadCount int                    `json:"tcount,omitempty"`
 	Type        string                 `json:"t"`
 	File        *File                  `json:"file"`
 	Files       []File                 `json:"files"`
