@@ -1040,6 +1040,20 @@ func (u *User) handleDirectMessageEvent(br bridge.Bridger, sessionGen uint64, ev
 		return true
 	}
 
+	prefixUser := event.Sender.User
+	if event.Sender.Me && event.Receiver != nil {
+		prefixUser = event.Receiver.User
+	}
+
+	dmKey := cmp.Or(event.ChannelID, prefixUser)
+	isNewPost := isNewPostEvent(event.Event)
+
+	if isNewPost && event.MessageID != "" && u.hasDeliveredID(dmKey, event.MessageID) {
+		logger.Debugf("Skipping duplicate direct message %s in %s", event.MessageID, dmKey)
+
+		return true
+	}
+
 	u.restoreDeferredAutoView(event.ChannelID)
 
 	event.Text = u.applyShowMentions(event.Text)
@@ -1068,14 +1082,8 @@ func (u *User) handleDirectMessageEvent(br bridge.Bridger, sessionGen uint64, ev
 			u.setMsgLastRecv(event.Sender.User, event.MessageID, event.ParentID)
 		}
 
-		prefixUser := event.Sender.User
-		if event.Sender.Me && event.Receiver != nil {
-			prefixUser = event.Receiver.User
-		}
-
-		dmKey := cmp.Or(event.ChannelID, prefixUser)
 		u.recordSeenID(dmKey, event.ParentID, false)
-		u.recordSeenID(dmKey, event.MessageID, isNewPostEvent(event.Event))
+		u.recordSeenID(dmKey, event.MessageID, false)
 
 		// Block quotes
 		trimmedText := strings.TrimLeft(text, " \t")
@@ -1214,6 +1222,10 @@ func (u *User) handleDirectMessageEvent(br bridge.Bridger, sessionGen uint64, ev
 
 	if sendErr != nil {
 		return false
+	}
+
+	if isNewPost && event.MessageID != "" && (hasEmitted || len(pendingEmpty) > 0) {
+		u.recordSeenID(dmKey, event.MessageID, true)
 	}
 
 	if (hasEmitted || len(pendingEmpty) > 0) && event.Event != eventDMTopic {
@@ -1570,6 +1582,13 @@ func (u *User) handleChannelMessageEvent(br bridge.Bridger, sessionGen uint64, e
 		return true
 	}
 
+	isNewPost := isNewPostEvent(event.Event)
+	if isNewPost && event.MessageID != "" && u.hasDeliveredID(event.ChannelID, event.MessageID) {
+		logger.Debugf("Skipping duplicate channel message %s in %s", event.MessageID, event.ChannelID)
+
+		return true
+	}
+
 	/*
 		CHANNEL_OPEN                   = "O"
 		CHANNEL_PRIVATE                = "P"
@@ -1631,7 +1650,7 @@ func (u *User) handleChannelMessageEvent(br bridge.Bridger, sessionGen uint64, e
 	}
 
 	u.recordSeenID(event.ChannelID, event.ParentID, false)
-	u.recordSeenID(event.ChannelID, event.MessageID, isNewPostEvent(event.Event))
+	u.recordSeenID(event.ChannelID, event.MessageID, false)
 
 	fc := br.FormatterConfig()
 
@@ -1800,6 +1819,10 @@ func (u *User) handleChannelMessageEvent(br bridge.Bridger, sessionGen uint64, e
 		return false
 	}
 
+	if isNewPost && event.MessageID != "" && len(outLines) > 0 {
+		u.recordSeenID(event.ChannelID, event.MessageID, true)
+	}
+
 	createAt := event.CreateAt
 	if createAt <= 0 {
 		createAt = time.Now().UnixMilli()
@@ -1865,13 +1888,28 @@ func (u *User) handleFileEvent(br bridge.Bridger, sessionGen uint64, event *brid
 	}
 
 	u.recordSeenID(seenKey, event.ParentID, false)
-	u.recordSeenID(seenKey, event.MessageID, true)
+	u.recordSeenID(seenKey, event.MessageID, false)
 
 	timeTag := formatLiveTimeTag(event.CreateAt, "")
 	delivered := false
 
+	var sentFileBuf [4]*bridge.File
+
+	sentFiles := sentFileBuf[:0]
+	defer func() {
+		if event.MessageID != "" && len(sentFiles) > 0 {
+			u.recordDeliveredFiles(seenKey, event.MessageID, sentFiles)
+		}
+	}()
+
 	for _, f := range event.Files {
 		if f == nil {
+			continue
+		}
+
+		if event.MessageID != "" && u.hasDeliveredFile(seenKey, event.MessageID, f) {
+			logger.Debugf("Skipping duplicate file %q for message %s in %s", cmp.Or(f.Name, f.URL), event.MessageID, seenKey)
+
 			continue
 		}
 
@@ -1916,6 +1954,10 @@ func (u *User) handleFileEvent(br bridge.Bridger, sessionGen uint64, event *brid
 		}
 
 		delivered = true
+
+		if event.MessageID != "" {
+			sentFiles = append(sentFiles, f)
+		}
 	}
 
 	if !delivered {
@@ -4264,6 +4306,14 @@ func (u *User) replayHistoryEvents(ctx context.Context, br bridge.Bridger, brcha
 
 		if isSync && msgID != "" {
 			u.recordReplayedID(replayGen, brchannel.ID, msgID, files)
+
+			if len(lines) > 0 {
+				u.recordSeenID(brchannel.ID, msgID, true)
+			}
+
+			if len(files) > 0 {
+				u.recordDeliveredFiles(brchannel.ID, msgID, files)
+			}
 		}
 
 		res.messages++
@@ -5161,7 +5211,7 @@ func (u *User) prefixContextFor(br bridge.Bridger, channelID, messageID, parentI
 	useUnicode := br.FormatterConfig().Unicode
 
 	u.recordSeenID(channelID, parentID, false)
-	u.recordSeenID(channelID, messageID, isNewPostEvent(event))
+	u.recordSeenID(channelID, messageID, false)
 
 	idPrefix := "@@"
 	if brCfg.HideThreadIDPrefix {

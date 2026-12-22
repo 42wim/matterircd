@@ -1,10 +1,15 @@
 package irckit
 
 import (
+	"context"
+	"errors"
 	"fmt"
+	"io"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	bolt "go.etcd.io/bbolt"
 
@@ -871,5 +876,494 @@ func TestResolveModifyPostIDRefSkipsLastMessageShorthands(t *testing.T) {
 
 	if resolver.calls != 0 {
 		t.Fatalf("expected resolver not to be called for s// and s/!!/, got %d calls", resolver.calls)
+	}
+}
+
+type failAfterNConn struct {
+	mu        sync.Mutex
+	failAfter int
+	lines     []string
+}
+
+func (c *failAfterNConn) Close() error                       { return nil }
+func (c *failAfterNConn) Decode() (*irc.Message, error)      { return nil, io.EOF }
+func (c *failAfterNConn) ResolveHost() string                { return testResolveHost }
+func (c *failAfterNConn) SetWriteDeadline(_ time.Time) error { return nil }
+func (c *failAfterNConn) Encode(msg *irc.Message) error {
+	if msg.Command != irc.PRIVMSG {
+		return nil
+	}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if c.failAfter >= 0 && len(c.lines) >= c.failAfter {
+		return errors.New("simulated write failure")
+	}
+
+	c.lines = append(c.lines, msg.Trailing)
+
+	return nil
+}
+
+func TestLiveMessageDedupDM(t *testing.T) {
+	br := &replayTestBridge{protocol: serviceGoogleChat}
+	u, _ := newTestUserBridge(t, "", br)
+
+	conn := &syncLineCaptureConn{}
+	u.Conn = conn
+
+	me := &bridge.UserInfo{Nick: "hloeung", User: "u-me", Me: true}
+	peer := &bridge.UserInfo{Nick: "lisadiep3", User: "u-peer"}
+
+	// Duplicate live DM (e.g. own message sent from Google Chat app delivered twice).
+	dm1 := &bridge.DirectMessageEvent{
+		ChannelID: "dm-1",
+		Sender:    me,
+		Receiver:  peer,
+		MessageID: "iuE7-pyMCdY",
+		Event:     "posted",
+		Text:      "ok, she's trying now",
+	}
+	dmDup := *dm1
+	dmDupEmptyEvent := *dm1
+	dmDupEmptyEvent.Event = ""
+
+	if !u.handleDirectMessageEvent(br, 0, dm1) {
+		t.Fatal("first DM delivery failed")
+	}
+
+	if !u.handleDirectMessageEvent(br, 0, &dmDup) {
+		t.Fatal("duplicate DM handling returned false")
+	}
+
+	if !u.handleDirectMessageEvent(br, 0, &dmDupEmptyEvent) {
+		t.Fatal("duplicate DM with empty event returned false")
+	}
+
+	// Edits, deletes, unfurls, reactions, and dm_topic with the same MessageID must pass through.
+	for _, evKind := range []string{eventPostEdited, eventPostDeleted, "post_unfurl", eventReaction, eventDMTopic} {
+		followUp := *dm1
+		followUp.Event = evKind
+		followUp.Text = "followup-" + evKind
+
+		if !u.handleDirectMessageEvent(br, 0, &followUp) {
+			t.Fatalf("DM follow-up %s failed", evKind)
+		}
+	}
+
+	err := u.flushOutboundContext(context.Background())
+	if err != nil {
+		t.Fatalf("flushOutboundContext: %v", err)
+	}
+
+	got := strings.Join(conn.snapshot(), "\n")
+
+	if count := strings.Count(got, "ok, she's trying now"); count != 1 {
+		t.Fatalf("expected DM message once, got %d in:\n%s", count, got)
+	}
+
+	for _, evKind := range []string{eventPostEdited, eventPostDeleted, "post_unfurl", eventReaction, eventDMTopic} {
+		if !strings.Contains(got, "followup-"+evKind) {
+			t.Fatalf("expected DM follow-up %s to be delivered, got:\n%s", evKind, got)
+		}
+	}
+}
+
+func TestLiveMessageDedupChannel(t *testing.T) {
+	br := &replayTestBridge{protocol: serviceGoogleChat}
+	u, _ := newTestUserBridge(t, "", br)
+
+	conn := &syncLineCaptureConn{}
+	u.Conn = conn
+
+	ch := u.Srv.Channel("ch-live")
+	_ = ch.Join(u)
+
+	peer := &bridge.UserInfo{Nick: "lisadiep3", User: "u-peer"}
+
+	// Duplicate live channel message is suppressed; non-new events and empty MessageID pass through.
+	chMsg := &bridge.ChannelMessageEvent{
+		ChannelID: "ch-live",
+		Sender:    peer,
+		MessageID: "ch-msg-1",
+		Event:     "posted",
+		Text:      "hello channel",
+	}
+	chMsgDup := *chMsg
+
+	if !u.handleChannelMessageEvent(br, 0, chMsg) {
+		t.Fatal("first channel message delivery failed")
+	}
+
+	if !u.handleChannelMessageEvent(br, 0, &chMsgDup) {
+		t.Fatal("duplicate channel message returned false")
+	}
+
+	chEdit := *chMsg
+	chEdit.Event = eventPostEdited
+	chEdit.Text = "hello channel (edited)"
+
+	if !u.handleChannelMessageEvent(br, 0, &chEdit) {
+		t.Fatal("channel edit failed")
+	}
+
+	// Empty MessageID (e.g. system messages or Mastodon) must never be deduplicated.
+	sys1 := &bridge.ChannelMessageEvent{ChannelID: "ch-live", Sender: peer, Event: "posted", Text: "no-id-1"}
+	sys2 := &bridge.ChannelMessageEvent{ChannelID: "ch-live", Sender: peer, Event: "posted", Text: "no-id-2"}
+
+	if !u.handleChannelMessageEvent(br, 0, sys1) || !u.handleChannelMessageEvent(br, 0, sys2) {
+		t.Fatal("empty MessageID messages failed")
+	}
+
+	err := u.flushOutboundContext(context.Background())
+	if err != nil {
+		t.Fatalf("flushOutboundContext: %v", err)
+	}
+
+	got := strings.Join(conn.snapshot(), "\n")
+
+	if count := strings.Count(got, "hello channel\n"); count != 1 {
+		t.Fatalf("expected original channel message once, got %d in:\n%s", count, got)
+	}
+
+	if !strings.Contains(got, "hello channel (edited)") {
+		t.Fatalf("expected channel edit to be delivered, got:\n%s", got)
+	}
+
+	if !strings.Contains(got, "no-id-1") || !strings.Contains(got, "no-id-2") {
+		t.Fatalf("expected empty-ID messages to be delivered, got:\n%s", got)
+	}
+}
+
+func TestLiveMessageDedupParentBeforeChildAndWriteFailure(t *testing.T) {
+	br := &replayTestBridge{protocol: serviceGoogleChat}
+	u, _ := newTestUserBridge(t, "", br)
+
+	conn := &syncLineCaptureConn{}
+	u.Conn = conn
+
+	ch := u.Srv.Channel("ch-order")
+	_ = ch.Join(u)
+
+	peer := &bridge.UserInfo{Nick: "alice", User: "u-alice"}
+
+	// Reply arrives referencing parentID before parent itself is delivered.
+	reply := &bridge.ChannelMessageEvent{
+		ChannelID: "ch-order",
+		Sender:    peer,
+		MessageID: "child-1",
+		ParentID:  "parent-1",
+		Event:     "posted",
+		Text:      "reply text",
+	}
+
+	if !u.handleChannelMessageEvent(br, 0, reply) {
+		t.Fatal("reply failed")
+	}
+
+	// Parent message arrives later: must NOT be suppressed just because it was indexed as ParentID.
+	parent := &bridge.ChannelMessageEvent{
+		ChannelID: "ch-order",
+		Sender:    peer,
+		MessageID: "parent-1",
+		Event:     "posted",
+		Text:      "parent text",
+	}
+	parentDup := *parent
+
+	if !u.handleChannelMessageEvent(br, 0, parent) {
+		t.Fatal("parent delivery failed")
+	}
+
+	if !u.handleChannelMessageEvent(br, 0, &parentDup) {
+		t.Fatal("duplicate parent handling returned false")
+	}
+
+	// Write failure must NOT mark a message as delivered, so a subsequent retry delivers it.
+	u.Conn = &failingEncodeConn{err: errors.New("broken pipe")}
+
+	retryMsg := &bridge.ChannelMessageEvent{
+		ChannelID: "ch-order",
+		Sender:    peer,
+		MessageID: "retry-1",
+		Event:     "posted",
+		Text:      "retry text",
+	}
+
+	if u.handleChannelMessageEvent(br, 0, retryMsg) {
+		t.Fatal("expected write failure to return false")
+	}
+
+	if u.hasDeliveredID("ch-order", "retry-1") {
+		t.Fatal("failed write must not mark message delivered")
+	}
+
+	u.Conn = conn
+
+	if !u.handleChannelMessageEvent(br, 0, retryMsg) {
+		t.Fatal("retry delivery failed")
+	}
+
+	if !u.hasDeliveredID("ch-order", "retry-1") {
+		t.Fatal("successful retry must mark message delivered")
+	}
+
+	err := u.flushOutboundContext(context.Background())
+	if err != nil {
+		t.Fatalf("flushOutboundContext: %v", err)
+	}
+
+	lines := conn.snapshot()
+	got := strings.Join(lines, "\n")
+
+	if count := strings.Count(got, "parent text"); count != 1 {
+		t.Fatalf("expected parent text once, got %d in:\n%s", count, got)
+	}
+
+	if count := strings.Count(got, "retry text"); count != 1 {
+		t.Fatalf("expected retry text once, got %d in:\n%s", count, got)
+	}
+}
+
+func TestLiveFileDedupMatrixCaptionsAndEdits(t *testing.T) {
+	br := &replayTestBridge{protocol: serviceMatrix}
+	u, _ := newTestUserBridge(t, "", br)
+
+	conn := &syncLineCaptureConn{}
+	u.Conn = conn
+
+	ch := u.Srv.Channel("ch-files")
+	_ = ch.Join(u)
+
+	peer := &bridge.UserInfo{Nick: "bob", User: "u-bob"}
+	file1 := &bridge.File{Name: "photo.jpg", URL: "https://example.com/1", Size: 2048}
+	file2 := &bridge.File{Name: "extra.pdf", URL: "https://example.com/2", Size: 4096}
+
+	// Matrix emits FileEvent BEFORE caption ChannelMessageEvent with the same MessageID.
+	fe := &bridge.FileEvent{
+		ChannelID: "ch-files",
+		Sender:    peer,
+		MessageID: "$evt-cap-1",
+		Files:     []*bridge.File{file1},
+	}
+
+	if !u.handleFileEvent(br, 0, fe) {
+		t.Fatal("initial FileEvent failed")
+	}
+
+	if u.hasDeliveredID("ch-files", "$evt-cap-1") {
+		t.Fatal("FileEvent must not mark text MessageID delivered")
+	}
+
+	caption := &bridge.ChannelMessageEvent{
+		ChannelID: "ch-files",
+		Sender:    peer,
+		MessageID: "$evt-cap-1",
+		Event:     "posted",
+		Text:      "photo caption",
+	}
+
+	if !u.handleChannelMessageEvent(br, 0, caption) {
+		t.Fatal("caption message after FileEvent failed")
+	}
+
+	// Duplicate FileEvent + duplicate caption must both be suppressed.
+	if !u.handleFileEvent(br, 0, fe) {
+		t.Fatal("duplicate FileEvent returned false")
+	}
+
+	captionDup := *caption
+	if !u.handleChannelMessageEvent(br, 0, &captionDup) {
+		t.Fatal("duplicate caption returned false")
+	}
+
+	// Edited post adding file2 alongside file1: file1 is skipped, file2 is delivered.
+	feEdited := &bridge.FileEvent{
+		ChannelID: "ch-files",
+		Sender:    peer,
+		MessageID: "$evt-cap-1",
+		Files:     []*bridge.File{file1, file2},
+	}
+
+	if !u.handleFileEvent(br, 0, feEdited) {
+		t.Fatal("edited FileEvent with new attachment failed")
+	}
+
+	err := u.flushOutboundContext(context.Background())
+	if err != nil {
+		t.Fatalf("flushOutboundContext: %v", err)
+	}
+
+	got := strings.Join(conn.snapshot(), "\n")
+
+	if count := strings.Count(got, "https://example.com/1"); count != 1 {
+		t.Fatalf("expected file1 once, got %d in:\n%s", count, got)
+	}
+
+	if count := strings.Count(got, "photo caption"); count != 1 {
+		t.Fatalf("expected caption once, got %d in:\n%s", count, got)
+	}
+
+	if count := strings.Count(got, "https://example.com/2"); count != 1 {
+		t.Fatalf("expected file2 once, got %d in:\n%s", count, got)
+	}
+}
+
+func TestLiveFileDedupPartialWriteFailure(t *testing.T) {
+	br := &replayTestBridge{protocol: serviceMatrix}
+	u, _ := newTestUserBridge(t, "", br)
+
+	ch := u.Srv.Channel("ch-files")
+	_ = ch.Join(u)
+
+	peer := &bridge.UserInfo{Nick: "bob", User: "u-bob"}
+	fileA := &bridge.File{Name: "a.txt", URL: "https://example.com/a", Size: 1024}
+	fileB := &bridge.File{Name: "b.txt", URL: "https://example.com/b", Size: 1024}
+
+	// Partial write failure in a multi-file FileEvent records fileA but not fileB.
+	u.Conn = &failAfterNConn{failAfter: 1}
+
+	fePartial := &bridge.FileEvent{
+		ChannelID: "ch-files",
+		Sender:    peer,
+		MessageID: "$evt-partial",
+		Files:     []*bridge.File{fileA, fileB},
+	}
+
+	if u.handleFileEvent(br, 0, fePartial) {
+		t.Fatal("expected partial write failure to return false")
+	}
+
+	if !u.hasDeliveredFile("ch-files", "$evt-partial", fileA) {
+		t.Fatal("expected fileA to be recorded after succeeding")
+	}
+
+	if u.hasDeliveredFile("ch-files", "$evt-partial", fileB) {
+		t.Fatal("expected fileB not to be recorded after write failure")
+	}
+
+	// Retrying fePartial with a working conn delivers only fileB.
+	conn := &syncLineCaptureConn{}
+	u.Conn = conn
+
+	if !u.handleFileEvent(br, 0, fePartial) {
+		t.Fatal("retry of partial FileEvent failed")
+	}
+
+	err := u.flushOutboundContext(context.Background())
+	if err != nil {
+		t.Fatalf("flushOutboundContext: %v", err)
+	}
+
+	got := strings.Join(conn.snapshot(), "\n")
+
+	if count := strings.Count(got, "https://example.com/a"); count != 0 {
+		t.Fatalf("expected fileA not to be resent on retry, got %d in:\n%s", count, got)
+	}
+
+	if count := strings.Count(got, "https://example.com/b"); count != 1 {
+		t.Fatalf("expected fileB once on retry, got %d in:\n%s", count, got)
+	}
+}
+
+func TestSyncReplayMarksDeliveredForLateLiveDedupAndBoundsFileRing(t *testing.T) {
+	file1 := &bridge.File{Name: "doc.pdf", URL: "https://example.com/doc", Size: 2048}
+	peer := &bridge.UserInfo{Nick: "carol", User: "u-carol"}
+
+	br := &replayTestBridge{
+		protocol: serviceGoogleChat,
+		getReplayEvents: func(_ context.Context, _ string, _ int64) []*bridge.Event {
+			return []*bridge.Event{{
+				Data: &bridge.ChannelMessageEvent{
+					ChannelID: "ch-sync",
+					Sender:    peer,
+					MessageID: "replayed-1",
+					Event:     "replay",
+					Text:      "replayed text",
+					Files:     []*bridge.File{file1},
+					CreateAt:  1000,
+				},
+			}}
+		},
+	}
+
+	u, _ := newTestUserBridge(t, "", br)
+
+	conn := &syncLineCaptureConn{}
+	u.Conn = conn
+
+	ch := u.Srv.Channel("ch-sync")
+	_ = ch.Join(u)
+
+	_, ok := u.replayHistoryEvents(
+		context.Background(),
+		br,
+		&bridge.ChannelInfo{ID: "ch-sync", Name: "sync"},
+		500,
+		"test",
+		true,
+		true,
+		u.currentReplayGen(),
+	)
+	if !ok {
+		t.Fatal("replayHistoryEvents failed")
+	}
+
+	// Late live duplicate arriving without replayDedupState must still be suppressed.
+	if !u.handleChannelMessageEvent(br, 0, &bridge.ChannelMessageEvent{
+		ChannelID: "ch-sync",
+		Sender:    peer,
+		MessageID: "replayed-1",
+		Event:     "posted",
+		Text:      "replayed text",
+	}) {
+		t.Fatal("late duplicate message returned false")
+	}
+
+	if !u.handleFileEvent(br, 0, &bridge.FileEvent{
+		ChannelID: "ch-sync",
+		Sender:    peer,
+		MessageID: "replayed-1",
+		Files:     []*bridge.File{file1},
+	}) {
+		t.Fatal("late duplicate FileEvent returned false")
+	}
+
+	err := u.flushOutboundContext(context.Background())
+	if err != nil {
+		t.Fatalf("flushOutboundContext: %v", err)
+	}
+
+	got := strings.Join(conn.snapshot(), "\n")
+	if count := strings.Count(got, "replayed text"); count != 1 {
+		t.Fatalf("expected replayed text once, got %d in:\n%s", count, got)
+	}
+
+	if count := strings.Count(got, "https://example.com/doc"); count != 1 {
+		t.Fatalf("expected replayed file once, got %d in:\n%s", count, got)
+	}
+
+	// Verify deliveredFiles ring stays bounded at shortIDFileDedupLimit.
+	for i := range shortIDFileDedupLimit + 5 {
+		f := &bridge.File{Name: fmt.Sprintf("f-%d.txt", i), URL: fmt.Sprintf("https://example.com/%d", i)}
+		u.recordDeliveredFiles("ch-ring", fmt.Sprintf("m-%d", i), []*bridge.File{f})
+	}
+
+	u.shortIDMu.Lock()
+	ringLen := len(u.shortIDs["ch-ring"].deliveredFiles)
+	u.shortIDMu.Unlock()
+
+	if ringLen != shortIDFileDedupLimit {
+		t.Fatalf("expected deliveredFiles bounded at %d, got %d", shortIDFileDedupLimit, ringLen)
+	}
+
+	if u.hasDeliveredFile("ch-ring", "m-0", &bridge.File{URL: "https://example.com/0"}) {
+		t.Fatal("expected oldest delivered file to be evicted")
+	}
+
+	lastIdx := shortIDFileDedupLimit + 4
+	if !u.hasDeliveredFile("ch-ring", fmt.Sprintf("m-%d", lastIdx), &bridge.File{URL: fmt.Sprintf("https://example.com/%d", lastIdx)}) {
+		t.Fatal("expected newest delivered file to be retained")
 	}
 }

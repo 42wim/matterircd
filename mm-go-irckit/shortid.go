@@ -11,11 +11,14 @@ import (
 	"time"
 
 	bolt "go.etcd.io/bbolt"
+
+	"github.com/42wim/matterircd/bridge"
 )
 
 const (
 	shortIDMemLimit        = 4096
 	shortIDDBLimit         = 8192
+	shortIDFileDedupLimit  = 2048
 	shortIDMinPrefix       = 2
 	shortIDMaxAmbigMatches = 5
 	// shortIDBloomWords is 1024 * 64 = 65,536 bits (8 KB) per DB-backed channel.
@@ -39,6 +42,10 @@ type channelShortIDs struct {
 	orderHead int
 	dirty     map[string]int64
 	byPrefix  map[string][]string
+
+	deliveredFiles     map[string]struct{}
+	deliveredFileOrder []string
+	deliveredFileHead  int
 
 	dbGen             uint64
 	dbBloomLoaded     bool
@@ -317,6 +324,61 @@ func (u *User) hasDeliveredID(channelID, msgID string) bool {
 	entry, ok := ch.entries[msgID]
 
 	return ok && entry.delivered
+}
+
+func (u *User) hasDeliveredFile(channelID, msgID string, f *bridge.File) bool {
+	if u == nil || channelID == "" || msgID == "" || f == nil {
+		return false
+	}
+
+	key := replayFileKey(msgID, f)
+
+	u.shortIDMu.Lock()
+	defer u.shortIDMu.Unlock()
+
+	ch := u.shortIDs[channelID]
+	if ch == nil || len(ch.deliveredFiles) == 0 {
+		return false
+	}
+
+	_, ok := ch.deliveredFiles[key]
+
+	return ok
+}
+
+func (u *User) recordDeliveredFiles(channelID, msgID string, files []*bridge.File) {
+	if u == nil || channelID == "" || msgID == "" || len(files) == 0 {
+		return
+	}
+
+	u.shortIDMu.Lock()
+	defer u.shortIDMu.Unlock()
+
+	if u.shortIDs == nil {
+		u.shortIDs = make(map[string]*channelShortIDs)
+	}
+
+	ch := u.shortIDs[channelID]
+	if ch == nil {
+		ch = &channelShortIDs{
+			entries:  make(map[string]shortIDEntry),
+			dirty:    make(map[string]int64),
+			byPrefix: make(map[string][]string),
+		}
+		u.shortIDs[channelID] = ch
+	}
+
+	if ch.deliveredFiles == nil {
+		ch.deliveredFiles = make(map[string]struct{})
+	}
+
+	for _, f := range files {
+		if f == nil {
+			continue
+		}
+
+		recordBoundedID(ch.deliveredFiles, &ch.deliveredFileOrder, &ch.deliveredFileHead, replayFileKey(msgID, f), shortIDFileDedupLimit)
+	}
 }
 
 func channelHasOtherID(ch *channelShortIDs, prefix, excludeID string) bool {
