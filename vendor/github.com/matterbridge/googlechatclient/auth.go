@@ -429,8 +429,10 @@ func extractGoogleAPIKeys(wiz map[string]any, htmlBody string) []string {
 
 		if cand := htmlBody[start:end]; isGoogleAPIKey(cand) {
 			if _, dup := seen[cand]; !dup {
-				seen[cand] = struct{}{}
-				keys = append(keys, cand)
+				// Detach the key from htmlBody so retaining c.apiKeys does not pin the full /mole/world HTML page.
+				cloned := strings.Clone(cand)
+				seen[cloned] = struct{}{}
+				keys = append(keys, cloned)
 			}
 		}
 
