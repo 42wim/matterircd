@@ -19,8 +19,10 @@ history. Follow all Git, naming (`mm-go-irckit`), and file-access rules in
 
 - **No Git history mutations:** Never run `git commit`, `git push`, or
   `git tag`. Leave `CHANGELOG.md` and `main.go` unstaged in the working tree.
-- **Minimal diff:** Prepend only the new version section at the top of
-  `CHANGELOG.md`; never reformat or alter earlier release sections.
+- **Minimal diff & single section per release:** Add or update only the target
+  `# vX.Y.Z` section at the top of `CHANGELOG.md`; never create duplicate
+  sections for the same release version and never reformat or alter earlier
+  release sections.
 - **Ground every entry in verified PRs/commits:** Never guess PR numbers or
   describe changes without verifying the commit messages or PR metadata first.
 
@@ -83,16 +85,20 @@ history. Follow all Git, naming (`mm-go-irckit`), and file-access rules in
        behavior.
 
 4. **Update `CHANGELOG.md` and `main.go`:**
-   - Prepend the new `# vX.Y.Z` section at the top of `CHANGELOG.md`, separated
-     from `# <prev-tag>` by a single blank line.
+   - Check whether `CHANGELOG.md` already contains a `# vX.Y.Z` section at the
+     top (for example, when re-running `/release-notes` on an in-progress
+     release branch). If it does, replace/update that existing `# vX.Y.Z`
+     section in place; otherwise prepend the new `# vX.Y.Z` section at the top
+     of `CHANGELOG.md`, separated from `# <prev-tag>` by a single blank line.
    - Update `version` in `main.go` by dropping `-dev` to match the target
      release version without the leading `v` (e.g., `version = "0.37.0-dev"` →
-     `version = "0.37.0"`).
+     `version = "0.37.0"`) if not already updated.
 
 5. **Verify and present release notes:**
    - Run `git status` and `git diff CHANGELOG.md main.go` to verify:
-     - Only the new section was added to `CHANGELOG.md` (earlier entries
-       untouched) and only `version` changed in `main.go`.
+     - Only the target `# vX.Y.Z` section was added or updated in
+       `CHANGELOG.md` (earlier entries untouched), only one `# vX.Y.Z` heading
+       exists in `CHANGELOG.md`, and only `version` changed in `main.go`.
      - Every cited `#NNNN` matches a real merged PR in this release range.
      - No unescaped `@user` mentions appear outside backticks.
    - In the final reply, provide:
