@@ -2131,7 +2131,14 @@ func (u *User) handleSelfStatusChangeEventFor(br bridge.Bridger, event *bridge.S
 	}
 
 	if !syncAway {
-		u.handleSelfStatusNoSync(br, event.UserID, status, recovers)
+		// Only wake anti-idle immediately for ActivityRefresher bridges
+		// (e.g. Mattermost). On ConnectPresenceSetter bridges (e.g. Matrix),
+		// another idle client polling /sync?set_presence=unavailable every
+		// ~30s would otherwise ping-pong with reactive wakes and spam notices;
+		// leaving selfStatus unknown above lets periodic AntiIdle refresh on
+		// its normal schedule instead.
+		_, refreshes := br.(bridge.ActivityRefresher)
+		u.handleSelfStatusNoSync(br, event.UserID, status, refreshes)
 
 		return
 	}

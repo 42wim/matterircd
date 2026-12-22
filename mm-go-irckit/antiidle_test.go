@@ -857,13 +857,13 @@ func TestConnectPresenceSetterOfflineToOnline(t *testing.T) {
 		assert.Contains(t, rc.take(), ":[matrix] NOTICE * :*** Remote status: \x02\x0353away\x03\x02")
 	})
 
-	t.Run("remote away with SyncAwayStatus=false does not lock out anti-idle and wakes it", func(t *testing.T) {
+	t.Run("remote away with SyncAwayStatus=false does not lock out anti-idle or reactively wake it", func(t *testing.T) {
 		br := &connectPresenceTestBridge{
 			replayTestBridge: &replayTestBridge{protocol: serviceMatrix},
 			status:           statusAway,
 			setOnline:        true,
 		}
-		u, _ := newRecordingTestUserBridge(t, "SyncAwayStatus = false\n[matrix]\nAntiIdle = true\nAntiIdleInterval = 180\n", br.replayTestBridge)
+		u, rc := newRecordingTestUserBridge(t, "SyncAwayStatus = false\n[matrix]\nAntiIdle = true\nAntiIdleInterval = 180\n", br.replayTestBridge)
 		u.br = br
 
 		u.syncInitialSelfStatus(br)
@@ -879,9 +879,17 @@ func TestConnectPresenceSetterOfflineToOnline(t *testing.T) {
 
 		select {
 		case <-u.antiIdleWake:
+			t.Fatal("did not expect reactive anti-idle wake for ConnectPresenceSetter bridge")
 		default:
-			t.Fatal("expected anti-idle wake on remote away with SyncAwayStatus=false")
 		}
+
+		// Periodic anti-idle still refreshes presence on its normal schedule without emitting a reactive notice.
+		u.antiIdleStep(t.Context(), br, 180*time.Second, false)
+
+		calls, lastStatus := br.calls()
+		assert.Equal(t, 1, calls)
+		assert.Equal(t, statusOnline, lastStatus)
+		assert.Empty(t, rc.take())
 	})
 
 	t.Run("skips online update when locally IRC away on reconnect", func(t *testing.T) {
