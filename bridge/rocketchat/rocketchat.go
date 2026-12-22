@@ -1454,16 +1454,15 @@ func mentionKeysForUser(u *rocketchatclient.User, nick string, me bool) []string
 
 // ChannelUserPrefix implements bridge.ChannelRolePrefixer for Rocket.Chat NAMES modes.
 func (r *RocketChat) ChannelUserPrefix(channelID, userID string) string {
-	roles := r.rc.RoomUserRoles(channelID, userID)
-	if slices.Contains(roles, "owner") {
+	if r.rc.RoomUserHasRole(channelID, userID, "owner") {
 		return "@"
 	}
 
-	if slices.Contains(roles, "moderator") {
+	if r.rc.RoomUserHasRole(channelID, userID, "moderator") {
 		return "+"
 	}
 
-	if u, ok := r.rc.User(userID); ok && slices.Contains(u.Roles, "admin") {
+	if r.rc.UserHasRole(userID, "admin") {
 		return "@"
 	}
 
@@ -1861,7 +1860,7 @@ func (r *RocketChat) GetUserByUsername(ctx context.Context, username string) *br
 }
 
 func (r *RocketChat) GetUserCount() int {
-	return len(r.rc.Users())
+	return r.rc.UserCount()
 }
 
 func (r *RocketChat) SearchUsers(ctx context.Context, query string) ([]*bridge.UserInfo, error) {

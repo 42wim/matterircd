@@ -613,6 +613,29 @@ func (sc *stateCache) users() []*User {
 	return out
 }
 
+func (sc *stateCache) userCount() int {
+	sc.mu.RLock()
+	defer sc.mu.RUnlock()
+
+	return len(sc.usersByID)
+}
+
+func (sc *stateCache) userHasRole(id, role string) bool {
+	if id == "" || role == "" {
+		return false
+	}
+
+	sc.mu.RLock()
+	defer sc.mu.RUnlock()
+
+	u, ok := sc.usersByID[id]
+	if !ok || u == nil {
+		return false
+	}
+
+	return slices.Contains(u.Roles, role)
+}
+
 func (sc *stateCache) room(id string) (*Room, bool) {
 	sc.mu.RLock()
 	defer sc.mu.RUnlock()
@@ -700,6 +723,28 @@ func (sc *stateCache) roomUserRoles(roomID, userID string) []string {
 	}
 
 	return nil
+}
+
+func (sc *stateCache) roomUserHasRole(roomID, userID, role string) bool {
+	if roomID == "" || userID == "" || role == "" {
+		return false
+	}
+
+	sc.mu.RLock()
+	defer sc.mu.RUnlock()
+
+	if byUser, ok := sc.roomRoles[roomID]; ok {
+		if roles, exists := byUser[userID]; exists {
+			return slices.Contains(roles, role)
+		}
+	}
+
+	// Fallback to the self subscription roles if roomRoles wasn't fetched separately.
+	if sub, ok := sc.subsByRoomID[roomID]; ok && sub.User != nil && sub.User.ID == userID && len(sub.Roles) > 0 {
+		return slices.Contains(sub.Roles, role)
+	}
+
+	return false
 }
 
 func (sc *stateCache) updateRoomTopic(roomID, topic string) (*Room, bool) {

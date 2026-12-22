@@ -9,12 +9,12 @@ require (
 	github.com/gorilla/websocket v1.5.3
 	github.com/hashicorp/golang-lru/v2 v2.0.7
 	github.com/kenshaw/emoji v0.6.2
-	github.com/matterbridge/googlechatclient v0.0.0-20261221031741-213aed0fa02c
+	github.com/matterbridge/googlechatclient v0.0.0-20261222074147-63df8fc0c544
 	github.com/matterbridge/logrus-prefixed-formatter v0.5.3-0.20200523233437-d971309a77ba
 	github.com/matterbridge/matrixclient v0.0.0-20261221053111-421bc09faea6
 	github.com/matterbridge/matterclient v0.0.0-20261221032000-076ba3760ee1
 	github.com/matterbridge/msteamsclient v0.0.0-20261221053513-215e99ae0129
-	github.com/matterbridge/rocketchatclient v0.0.0-20261220201632-52c773f8b5f9
+	github.com/matterbridge/rocketchatclient v0.0.0-20261222074236-aa1049fa6483
 	github.com/matterbridge/signalclient v0.0.0-20261221052839-75c60cbe6ed1
 	github.com/matterbridge/slackclient v0.0.0-20261221053326-1f81ecc1e97e
 	github.com/matterbridge/whatsappclient v0.0.0-20261221060955-74c9f71f06c3

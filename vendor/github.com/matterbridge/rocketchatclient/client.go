@@ -238,6 +238,16 @@ func (c *Client) Users() []*User {
 	return c.cache.users()
 }
 
+// UserCount returns the number of cached users without cloning them.
+func (c *Client) UserCount() int {
+	return c.cache.userCount()
+}
+
+// UserHasRole reports whether the cached user with id has the given global role.
+func (c *Client) UserHasRole(id, role string) bool {
+	return c.cache.userHasRole(id, role)
+}
+
 // GetUserLastActivity returns the last observed activity timestamp for userID
 // in Unix milliseconds, or 0 if unknown.
 func (c *Client) GetUserLastActivity(userID string) int64 {
@@ -286,6 +296,11 @@ func (c *Client) Invitations() []Invitation {
 // RoomUserRoles returns cached per-room roles (such as "owner" or "moderator") for userID.
 func (c *Client) RoomUserRoles(roomID, userID string) []string {
 	return c.cache.roomUserRoles(roomID, userID)
+}
+
+// RoomUserHasRole reports whether userID holds the given cached per-room role in roomID.
+func (c *Client) RoomUserHasRole(roomID, userID, role string) bool {
+	return c.cache.roomUserHasRole(roomID, userID, role)
 }
 
 // CachedMessage returns a cached message by ID without making a REST call.

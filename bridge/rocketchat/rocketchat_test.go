@@ -911,3 +911,169 @@ func TestRocketChatJoinDoesNotMatchDMUser(t *testing.T) {
 	assert.Equal(t, "CHAN_ALICE", joinBody["roomId"])
 	mu.Unlock()
 }
+
+func TestRocketChatChannelUserPrefixAndUserCount(t *testing.T) {
+	rc, _, _ := newTestBridge(t, "", func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/channels.members":
+			writeJSON(t, w, map[string]any{
+				testFieldSuccess: true,
+				"total":          3,
+				"members": []map[string]any{
+					{testFieldID: testUserMeID, testFieldUsername: testUserMeNick, testFieldName: "Haw", testFieldRoles: []string{"admin"}},
+					{testFieldID: testUserAliceID, testFieldUsername: testUserAlice, testFieldName: "AliceDev", "type": "bot"},
+					{testFieldID: "uOwner", testFieldUsername: "owner", testFieldName: "Room Owner"},
+					{testFieldID: "uRegular", testFieldUsername: "regular", testFieldName: "Regular User"},
+				},
+			})
+		case "/api/v1/channels.roles":
+			writeJSON(t, w, map[string]any{
+				testFieldSuccess: true,
+				testFieldRoles: []map[string]any{
+					{testFieldID: "rr1", testFieldRID: testGenRoomID, "u": map[string]any{testFieldID: "uOwner", testFieldUsername: "owner"}, testFieldRoles: []string{"owner"}},
+					{testFieldID: "rr2", testFieldRID: testGenRoomID, "u": map[string]any{testFieldID: testUserAliceID, testFieldUsername: testUserAlice}, testFieldRoles: []string{"moderator"}},
+				},
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	})
+
+	_, err := rc.GetChannelUsers(t.Context(), testGenRoomID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	assert.Equal(t, "@", rc.ChannelUserPrefix(testGenRoomID, "uOwner"))
+	assert.Equal(t, "+", rc.ChannelUserPrefix(testGenRoomID, testUserAliceID))
+	assert.Equal(t, "@", rc.ChannelUserPrefix(testGenRoomID, testUserMeID))
+	assert.Empty(t, rc.ChannelUserPrefix(testGenRoomID, "uRegular"))
+	assert.Empty(t, rc.ChannelUserPrefix(testGenRoomID, "uMissing"))
+	assert.Empty(t, rc.ChannelUserPrefix("", "uOwner"))
+	assert.Empty(t, rc.ChannelUserPrefix(testGenRoomID, ""))
+
+	assert.Equal(t, len(rc.rc.Users()), rc.GetUserCount())
+	assert.Equal(t, 4, rc.GetUserCount())
+}
+
+func newBenchRocketChatBridge(b *testing.B, numUsers int) *RocketChat {
+	b.Helper()
+
+	users := make([]map[string]any, 0, numUsers)
+	users = append(users, map[string]any{
+		testFieldID:       testUserMeID,
+		testFieldUsername: testUserMeNick,
+		testFieldName:     testUserMeName,
+		testFieldActive:   true,
+		testFieldRoles:    []string{"admin"},
+	})
+
+	for i := 1; i < numUsers; i++ {
+		id := "u" + strconv.Itoa(i)
+		users = append(users, map[string]any{
+			testFieldID:       id,
+			testFieldUsername: "user" + strconv.Itoa(i),
+			testFieldName:     "User " + strconv.Itoa(i),
+			testFieldActive:   true,
+			testFieldRoles:    []string{"user"},
+		})
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/websocket" {
+			serveMockDDP(w, r)
+
+			return
+		}
+
+		w.Header().Set("Content-Type", "application/json")
+
+		var payload any
+
+		switch r.URL.Path {
+		case "/api/v1/me":
+			payload = map[string]any{testFieldID: testUserMeID, testFieldUsername: testUserMeNick, testFieldName: testUserMeName, testFieldActive: true, testFieldSuccess: true}
+		case "/api/v1/subscriptions.get":
+			payload = map[string]any{testFieldSuccess: true, "update": []map[string]any{{testFieldID: "sub1", testFieldRID: testGenRoomID, testFieldName: "general", "t": "c", "open": true}}}
+		case "/api/v1/rooms.get":
+			payload = map[string]any{testFieldSuccess: true, "update": []map[string]any{{testFieldID: testGenRoomID, "t": "c", testFieldName: "general"}}}
+		case "/api/v1/users.list":
+			payload = map[string]any{testFieldSuccess: true, "total": len(users), "users": users}
+		case "/api/v1/channels.roles":
+			payload = map[string]any{
+				testFieldSuccess: true,
+				testFieldRoles: []map[string]any{
+					{testFieldID: "rr1", testFieldRID: testGenRoomID, "u": map[string]any{testFieldID: "u1", testFieldUsername: "user1"}, testFieldRoles: []string{"moderator"}},
+				},
+			}
+		case "/api/v1/channels.members":
+			payload = map[string]any{testFieldSuccess: true, "total": len(users), "members": users}
+		default:
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+
+		_ = json.NewEncoder(w).Encode(payload)
+	}))
+	b.Cleanup(srv.Close)
+
+	cfgPath := filepath.Join(b.TempDir(), "matterircd.toml")
+
+	err := os.WriteFile(cfgPath, []byte(""), 0o600)
+	if err != nil {
+		b.Fatal(err)
+	}
+
+	cfg, err := config.Load(cfgPath, pflag.NewFlagSet("bench", pflag.ContinueOnError))
+	if err != nil {
+		b.Fatal(err)
+	}
+
+	evCh := make(chan *bridge.Event, 64)
+	ready := make(chan struct{})
+
+	br, _, err := New(b.Context(), cfg, bridge.Credentials{Server: srv.URL, Token: testUserMeID + ":secretToken"}, evCh, func() {
+		close(ready)
+	})
+	if err != nil {
+		b.Fatal(err)
+	}
+
+	rc, ok := br.(*RocketChat)
+	if !ok {
+		b.Fatalf("expected *RocketChat, got %T", br)
+	}
+
+	b.Cleanup(func() { _ = rc.Logout(b.Context()) })
+
+	<-ready
+
+	_, err = rc.GetChannelUsers(b.Context(), testGenRoomID)
+	if err != nil {
+		b.Fatal(err)
+	}
+
+	return rc
+}
+
+func BenchmarkRocketChatChannelUserPrefix(b *testing.B) {
+	rc := newBenchRocketChatBridge(b, 100)
+
+	b.ReportAllocs()
+	b.ResetTimer()
+
+	for b.Loop() {
+		_ = rc.ChannelUserPrefix(testGenRoomID, "u2")
+	}
+}
+
+func BenchmarkRocketChatGetUserCount(b *testing.B) {
+	rc := newBenchRocketChatBridge(b, 100)
+
+	b.ReportAllocs()
+	b.ResetTimer()
+
+	for b.Loop() {
+		_ = rc.GetUserCount()
+	}
+}
