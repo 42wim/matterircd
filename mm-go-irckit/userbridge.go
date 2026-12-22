@@ -3107,7 +3107,7 @@ func (u *User) addUsersToChannelsFor(bridgeGen uint64) {
 }
 
 //nolint:funlen,gocognit,gocyclo
-func (u *User) createSpoof(ctx context.Context, br bridge.Bridger, mmchannel *bridge.ChannelInfo) (func(nick, msg, timeTag string, ircCmd ...string) error, string) {
+func (u *User) createSpoof(br bridge.Bridger, mmchannel *bridge.ChannelInfo) (func(nick, msg, timeTag string, ircCmd ...string) error, string) {
 	isDM := br != nil && br.IsDMChannelName(mmchannel.Name)
 
 	var (
@@ -3117,10 +3117,8 @@ func (u *User) createSpoof(ctx context.Context, br bridge.Bridger, mmchannel *br
 
 	// Resolve the other participant's IRC nick for DMs
 	if isDM {
-		uUser := u.getUser()
-
-		dmUser := br.GetDMUser(ctx, mmchannel.Name)
-		if dmUser != nil && (dmUser.Me || (uUser != "" && dmUser.User == uUser)) {
+		dmUser := br.GetDMUser(u.ctx, mmchannel.Name)
+		if dmUser != nil && dmUser.Me {
 			otherNick = u.getNick()
 		} else if dmUser != nil {
 			otherNick = u.sanitizeNick(dmUser.Nick)
@@ -3203,67 +3201,6 @@ func (u *User) createSpoof(ctx context.Context, br bridge.Bridger, mmchannel *br
 
 		return nil
 	}, otherNick
-}
-
-func (u *User) nonSystemNick(info *bridge.UserInfo) string {
-	nick := u.sanitizeUserNick(info)
-	if nick == systemUser {
-		return ""
-	}
-
-	return nick
-}
-
-func (u *User) dmEventPeerNick(event *bridge.Event) string {
-	if event == nil {
-		return ""
-	}
-
-	switch e := event.Data.(type) {
-	case *bridge.DirectMessageEvent:
-		if e.Sender == nil {
-			return ""
-		}
-
-		if !e.Sender.Me {
-			return u.nonSystemNick(e.Sender)
-		}
-
-		if e.Receiver == nil {
-			return ""
-		}
-
-		uUser := u.getUser()
-		if e.Receiver.Me || (uUser != "" && e.Receiver.User == uUser) {
-			return u.getNick()
-		}
-
-		return u.nonSystemNick(e.Receiver)
-	case *bridge.ChannelMessageEvent:
-		if e.Sender == nil || e.Sender.Me {
-			return ""
-		}
-
-		return u.nonSystemNick(e.Sender)
-	}
-
-	return ""
-}
-
-func (u *User) replayHeaderSender(isDM bool, dmPeer string, event *bridge.Event, fallbackNick string) string {
-	if !isDM {
-		return "matterircd"
-	}
-
-	if dmPeer != "" {
-		return dmPeer
-	}
-
-	if peer := u.dmEventPeerNick(event); peer != "" {
-		return peer
-	}
-
-	return fallbackNick
 }
 
 const (
@@ -4073,12 +4010,10 @@ func (u *User) replayHistoryEvents(ctx context.Context, br bridge.Bridger, brcha
 		return replayResult{}, true
 	}
 
-	isDM := br.IsDMChannelName(brchannel.Name)
-
 	// Create the spoof helper after fetching replay events so any federated/external
 	// DM peer whose display name was learned from the fetched messages resolves to
 	// their real nick instead of a pre-fetch fallback (e.g. user-<hash>).
-	spoof, dmPeer := u.createSpoof(ctx, br, brchannel)
+	spoof, dmPeer := u.createSpoof(br, brchannel)
 
 	showReplayHdr := true
 
@@ -4184,9 +4119,14 @@ func (u *User) replayHistoryEvents(ctx context.Context, br bridge.Bridger, brcha
 		// Print the replay header on the very first valid event we process
 		if showReplayHdr && (text != "" || len(files) > 0) {
 			dateStr := time.UnixMilli(createAt).Format("2006-01-02 15:04:05")
-			sender := u.replayHeaderSender(isDM, dmPeer, event, nick)
 
-			err := spoof(sender, "\x1d\x02Replaying msgs since "+dateStr+"\x02 ("+logSince+")\x1d", "", irc.NOTICE)
+			target := "matterircd"
+
+			if br.IsDMChannelName(brchannel.Name) {
+				target = cmp.Or(dmPeer, nick)
+			}
+
+			err := spoof(target, "\x1d\x02Replaying msgs since "+dateStr+"\x02 ("+logSince+")\x1d", "", irc.NOTICE)
 			if err != nil {
 				return res, false
 			}
@@ -4331,7 +4271,7 @@ func (u *User) replayHistoryEvents(ctx context.Context, br bridge.Bridger, brcha
 		}
 	}
 
-	if !showReplayHdr && isDM {
+	if !showReplayHdr && br.IsDMChannelName(brchannel.Name) {
 		if dmNick, isDM := u.resolveDMTopicTarget(brchannel.ID, ""); isDM && dmNick != "" {
 			u.maybePushDMTopic(brchannel.ID, dmNick)
 		}

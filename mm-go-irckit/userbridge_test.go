@@ -4633,26 +4633,23 @@ func TestReplayHeaderDMAndChannel(t *testing.T) {
 		dmConvID      = "0Z3xbgAAAAE"
 		selfDMConvID  = "0SelfDMAAAAE"
 		noUserDMID    = "0NoUserAAAAE"
-		noPeerDMID    = "0NoPeerAAAAE"
 		chanID        = "ch-general"
 		peerID        = "112171574395691634424"
 		peerNick      = "lisadiep3"
-		fallbackNick  = "alice"
-		fallbackID    = "u-alice"
 		eventCreateAt = int64(1797881819061)
 	)
 
 	dateStr := time.UnixMilli(eventCreateAt).Format("2006-01-02 15:04:05")
+	expectedHdr := "\x1d\x02Replaying msgs since " + dateStr + "\x02 (stored)\x1d"
 	me := &bridge.UserInfo{User: testBridgeUser, Nick: testBridgeUser, Me: true}
 	peer := &bridge.UserInfo{User: peerID, Nick: peerNick, Host: "localhost"}
-	fallbackPeer := &bridge.UserInfo{User: fallbackID, Nick: fallbackNick}
 
 	var replayEvents []*bridge.Event
 
 	br := &replayTestBridge{
 		protocol: serviceGoogleChat,
 		isDMChannelName: func(name string) bool {
-			return name == dmConvID || name == selfDMConvID || name == noUserDMID || name == noPeerDMID
+			return name == dmConvID || name == selfDMConvID || name == noUserDMID
 		},
 		getDMUser: func(_ context.Context, name string) *bridge.UserInfo {
 			switch name {
@@ -4672,158 +4669,58 @@ func TestReplayHeaderDMAndChannel(t *testing.T) {
 	u, rc := newRecordingTestUserBridge(t, "", br)
 	ctx := context.Background()
 
-	// Pre-register the peer ghost user so prefix resolution matches live sessions.
 	u.createUserFromInfo(peer)
 	rc.take()
 
-	// 1. DM whose first replayed message is from self: header NOTICE must still
-	// come from the DM peer to us rather than from our own nick.
+	// Self-first DM: header NOTICE must come from the DM peer to us.
 	replayEvents = []*bridge.Event{{
 		Type: "direct_message",
-		Data: &bridge.DirectMessageEvent{
-			ChannelID: dmConvID,
-			Sender:    me,
-			Receiver:  peer,
-			CreateAt:  eventCreateAt,
-			Text:      "here",
-		},
+		Data: &bridge.DirectMessageEvent{ChannelID: dmConvID, Sender: me, Receiver: peer, CreateAt: eventCreateAt, Text: "here"},
 	}}
-
 	_, ok := u.replayHistoryEvents(ctx, br, &bridge.ChannelInfo{ID: dmConvID, Name: dmConvID, DM: true}, 1, "stored", false, false, 0)
 	assert.True(t, ok)
 
 	got := rc.take()
-	assert.Contains(t, got, ":"+peerNick+"!"+peerID+"@localhost NOTICE "+testBridgeUser+" :\x1d\x02Replaying msgs since "+dateStr+"\x02 (stored)\x1d")
+	assert.Contains(t, got, ":"+peerNick+"!"+peerID+"@localhost NOTICE "+testBridgeUser+" :"+expectedHdr)
 	assert.Contains(t, got, "PRIVMSG "+peerNick+" :")
 
-	// 2. DM whose first replayed message is from the peer.
+	// Peer-first DM.
 	replayEvents = []*bridge.Event{{
 		Type: "direct_message",
-		Data: &bridge.DirectMessageEvent{
-			ChannelID: dmConvID,
-			Sender:    peer,
-			Receiver:  me,
-			CreateAt:  eventCreateAt,
-			Text:      "hello",
-		},
+		Data: &bridge.DirectMessageEvent{ChannelID: dmConvID, Sender: peer, Receiver: me, CreateAt: eventCreateAt, Text: "hello"},
 	}}
-
 	_, ok = u.replayHistoryEvents(ctx, br, &bridge.ChannelInfo{ID: dmConvID, Name: dmConvID, DM: true}, 1, "stored", false, false, 0)
 	assert.True(t, ok)
+	assert.Contains(t, rc.take(), ":"+peerNick+"!"+peerID+"@localhost NOTICE "+testBridgeUser+" :"+expectedHdr)
 
-	got = rc.take()
-	assert.Contains(t, got, ":"+peerNick+"!"+peerID+"@localhost NOTICE "+testBridgeUser+" :\x1d\x02Replaying msgs since "+dateStr+"\x02 (stored)\x1d")
-	assert.Contains(t, got, "PRIVMSG "+testBridgeUser+" :")
-
-	// 3. Self-DM (Note to Self).
+	// Self-DM (Note to Self).
 	replayEvents = []*bridge.Event{{
 		Type: "direct_message",
-		Data: &bridge.DirectMessageEvent{
-			ChannelID: selfDMConvID,
-			Sender:    me,
-			Receiver:  me,
-			CreateAt:  eventCreateAt,
-			Text:      "note",
-		},
+		Data: &bridge.DirectMessageEvent{ChannelID: selfDMConvID, Sender: me, Receiver: me, CreateAt: eventCreateAt, Text: "note"},
 	}}
-
 	_, ok = u.replayHistoryEvents(ctx, br, &bridge.ChannelInfo{ID: selfDMConvID, Name: selfDMConvID, DM: true}, 1, "stored", false, false, 0)
 	assert.True(t, ok)
+	assert.Contains(t, rc.take(), ":"+u.Prefix().String()+" NOTICE "+testBridgeUser+" :"+expectedHdr)
 
-	got = rc.take()
-	assert.Contains(t, got, ":"+u.Prefix().String()+" NOTICE "+testBridgeUser+" :\x1d\x02Replaying msgs since "+dateStr+"\x02 (stored)\x1d")
-
-	// 4. DM where GetDMUser returns nil, falling back to event receiver (self-sent)
-	// and event sender (peer-sent).
+	// DM when GetDMUser returns nil falls back to the first event's sender nick.
 	replayEvents = []*bridge.Event{{
 		Type: "direct_message",
-		Data: &bridge.DirectMessageEvent{
-			ChannelID: noUserDMID,
-			Sender:    me,
-			Receiver:  fallbackPeer,
-			CreateAt:  eventCreateAt,
-			Text:      "outbound",
-		},
+		Data: &bridge.DirectMessageEvent{ChannelID: noUserDMID, Sender: peer, Receiver: me, CreateAt: eventCreateAt, Text: "inbound"},
 	}}
-
 	_, ok = u.replayHistoryEvents(ctx, br, &bridge.ChannelInfo{ID: noUserDMID, Name: noUserDMID, DM: true}, 1, "stored", false, false, 0)
 	assert.True(t, ok)
+	assert.Contains(t, rc.take(), ":"+peerNick+"!"+peerID+"@localhost NOTICE "+testBridgeUser+" :"+expectedHdr)
 
-	got = rc.take()
-	assert.Contains(t, got, ":"+fallbackNick+"!"+fallbackNick+"@"+u.Srv.Name()+" NOTICE "+testBridgeUser+" :\x1d\x02Replaying msgs since "+dateStr+"\x02 (stored)\x1d")
-
-	replayEvents = []*bridge.Event{{
-		Type: "direct_message",
-		Data: &bridge.DirectMessageEvent{
-			ChannelID: noUserDMID,
-			Sender:    fallbackPeer,
-			Receiver:  me,
-			CreateAt:  eventCreateAt,
-			Text:      "inbound",
-		},
-	}}
-
-	_, ok = u.replayHistoryEvents(ctx, br, &bridge.ChannelInfo{ID: noUserDMID, Name: noUserDMID, DM: true}, 1, "stored", false, false, 0)
-	assert.True(t, ok)
-
-	got = rc.take()
-	assert.Contains(t, got, ":"+fallbackNick+"!"+fallbackNick+"@"+u.Srv.Name()+" NOTICE "+testBridgeUser+" :\x1d\x02Replaying msgs since "+dateStr+"\x02 (stored)\x1d")
-
-	// 5. DM with neither GetDMUser nor a resolvable event peer falls back to the event sender.
-	replayEvents = []*bridge.Event{{
-		Type: "direct_message",
-		Data: &bridge.DirectMessageEvent{
-			ChannelID: noPeerDMID,
-			Sender:    me,
-			CreateAt:  eventCreateAt,
-			Text:      "orphan",
-		},
-	}}
-
-	_, ok = u.replayHistoryEvents(ctx, br, &bridge.ChannelInfo{ID: noPeerDMID, Name: noPeerDMID, DM: true}, 1, "stored", false, false, 0)
-	assert.True(t, ok)
-
-	got = rc.take()
-	assert.Contains(t, got, ":"+u.Prefix().String()+" NOTICE "+testBridgeUser+" :\x1d\x02Replaying msgs since "+dateStr+"\x02 (stored)\x1d")
-
-	// Unnamed non-self sender must not fall through to Receiver (me).
-	replayEvents = []*bridge.Event{{
-		Type: "direct_message",
-		Data: &bridge.DirectMessageEvent{
-			ChannelID: noPeerDMID,
-			Sender:    &bridge.UserInfo{User: "u-anon"},
-			Receiver:  me,
-			CreateAt:  eventCreateAt,
-			Text:      "anonymous",
-		},
-	}}
-
-	_, ok = u.replayHistoryEvents(ctx, br, &bridge.ChannelInfo{ID: noPeerDMID, Name: noPeerDMID, DM: true}, 1, "stored", false, false, 0)
-	assert.True(t, ok)
-
-	got = rc.take()
-	assert.NotContains(t, got, ":"+u.Prefix().String()+" NOTICE ")
-	assert.Contains(t, got, "NOTICE "+testBridgeUser+" :\x1d\x02Replaying msgs since "+dateStr+"\x02 (stored)\x1d")
-
-	// 6. Regular channel replay header remains unchanged.
+	// Regular channel replay header remains unchanged.
 	ch := u.Srv.Channel(chanID)
 	ch.Join(u) //nolint:errcheck
 	rc.take()
 
 	replayEvents = []*bridge.Event{{
 		Type: "channel_message",
-		Data: &bridge.ChannelMessageEvent{
-			ChannelID: chanID,
-			Sender:    peer,
-			CreateAt:  eventCreateAt,
-			Text:      "channel msg",
-		},
+		Data: &bridge.ChannelMessageEvent{ChannelID: chanID, Sender: peer, CreateAt: eventCreateAt, Text: "channel msg"},
 	}}
-
 	_, ok = u.replayHistoryEvents(ctx, br, &bridge.ChannelInfo{ID: chanID, Name: "general"}, 1, "stored", false, false, 0)
 	assert.True(t, ok)
-
-	got = rc.take()
-	assert.Contains(t, got, ":matterircd!matterircd@service NOTICE "+ch.String()+" :\x1d\x02Replaying msgs since "+dateStr+"\x02 (stored)\x1d")
-	assert.NotContains(t, got, "Replaying msgs with ")
+	assert.Contains(t, rc.take(), ":matterircd!matterircd@service NOTICE "+ch.String()+" :"+expectedHdr)
 }
