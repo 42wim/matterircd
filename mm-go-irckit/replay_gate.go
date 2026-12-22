@@ -171,12 +171,18 @@ type replayPostDrain struct {
 	saveLastViewed   bool
 	recoverySince    int64
 	failRev          uint64
+	trimStaleHeld    bool
+	staleEpoch       uint64
 }
 
 type replayGate struct {
 	held                     []*bridge.Event
+	staleHeld                int
+	staleEpoch               uint64
 	dedup                    *replayDedupState
 	dedupUntil               time.Time
+	replaying                bool
+	replayDone               chan struct{}
 	drainingHeld             bool
 	replayFailed             bool
 	failedSince              int64
@@ -216,6 +222,13 @@ func (u *User) resetReplayState() {
 	if u.dispatchDone != nil {
 		close(u.dispatchDone)
 		u.dispatchDone = nil
+	}
+
+	for _, gate := range u.replayGates {
+		if gate != nil && gate.replayDone != nil {
+			close(gate.replayDone)
+			gate.replayDone = nil
+		}
 	}
 
 	clear(u.pendingReplay)
@@ -261,9 +274,24 @@ func (u *User) resetReplayGateLocked(channelID string) {
 		gate.deferredAutoView = false
 		gate.deferredAutoViewCanceled = false
 		gate.pendingIdleDelete = false
+
+		if u.dispatchingCh != channelID {
+			gate.drainingHeld = false
+		}
+
+		u.markStaleHeldLocked(gate)
 	}
 
 	delete(u.replayReady, channelID)
+}
+
+func (u *User) markStaleHeldLocked(gate *replayGate) {
+	if gate == nil || len(gate.held) == 0 {
+		return
+	}
+
+	gate.staleHeld = max(gate.staleHeld, len(gate.held))
+	gate.staleEpoch++
 }
 
 func (u *User) beginChannelDispatchLocked(channelID string) uint64 {
@@ -352,6 +380,86 @@ func (u *User) waitChannelDispatchIdle(ctx context.Context, channelID string) bo
 	u.pendingReplayMu.Unlock()
 
 	return ctx == nil || ctx.Err() == nil
+}
+
+func (u *User) beginChannelReplay(ctx context.Context, gen uint64, channelID string) (uint64, bool) {
+	if channelID == "" {
+		return 0, true
+	}
+
+	var ctxDone <-chan struct{}
+	if ctx != nil {
+		ctxDone = ctx.Done()
+	}
+
+	u.pendingReplayMu.Lock()
+
+	for gen == u.replayGen {
+		gate := u.replayGates[channelID]
+		if gate == nil || !gate.replaying {
+			break
+		}
+
+		if gate.replayDone == nil {
+			gate.replayDone = make(chan struct{})
+		}
+
+		done := gate.replayDone
+		u.pendingReplayMu.Unlock()
+
+		select {
+		case <-done:
+		case <-ctxDone:
+			return 0, false
+		}
+
+		u.pendingReplayMu.Lock()
+	}
+
+	if gen != u.replayGen || (ctx != nil && ctx.Err() != nil) {
+		u.pendingReplayMu.Unlock()
+
+		return 0, false
+	}
+
+	gate := u.ensureReplayGateLocked(channelID)
+	gate.replaying = true
+	staleEpoch := gate.staleEpoch
+	u.pendingReplayMu.Unlock()
+
+	return staleEpoch, true
+}
+
+func (u *User) endChannelReplay(gen uint64, channelID string) {
+	if channelID == "" {
+		return
+	}
+
+	u.pendingReplayMu.Lock()
+
+	if gen != u.replayGen {
+		u.pendingReplayMu.Unlock()
+
+		return
+	}
+
+	var done chan struct{}
+
+	if gate := u.replayGates[channelID]; gate != nil {
+		gate.replaying = false
+		done = gate.replayDone
+		gate.replayDone = nil
+
+		if u.canDeleteReplayGateLocked(channelID, gate) {
+			delete(u.replayGates, channelID)
+		}
+	}
+
+	u.pendingReplayMu.Unlock()
+
+	if done != nil {
+		close(done)
+	}
 }
 
 func (u *User) isReplayCursorProtected(channelID string) bool {
@@ -443,7 +551,7 @@ func (u *User) deleteIdleReplayGateIfUnchanged(channelID string, gen, failRev ui
 	}
 
 	gate := u.replayGates[channelID]
-	if gate == nil || (!gate.drainingHeld && len(gate.held) == 0 && gate.failRev == failRev) {
+	if gate == nil || (!gate.replaying && !gate.drainingHeld && len(gate.held) == 0 && gate.failRev == failRev) {
 		delete(u.replayGates, channelID)
 		delete(u.replayReady, channelID)
 	}
@@ -473,7 +581,7 @@ func (u *User) clearChannelReplayGate(channelID string) {
 	}
 
 	gate := u.replayGates[channelID]
-	if gate != nil && (gate.drainingHeld || len(gate.held) > 0) {
+	if gate != nil && (gate.replaying || gate.drainingHeld || len(gate.held) > 0) {
 		u.pendingReplayMu.Unlock()
 
 		return
@@ -541,6 +649,21 @@ func (u *User) applyReplayOutcomeLocked(gate *replayGate, replayFailed bool, fai
 	}
 }
 
+func trimStaleHeldLocked(gate *replayGate, replayFailed bool, postDrain *replayPostDrain) {
+	if replayFailed || gate.replayFailed || postDrain == nil || !postDrain.trimStaleHeld || gate.staleHeld <= 0 || postDrain.staleEpoch != gate.staleEpoch {
+		return
+	}
+
+	drop := min(gate.staleHeld, len(gate.held))
+	clear(gate.held[:drop])
+	gate.held = gate.held[drop:]
+	gate.staleHeld = 0
+
+	if len(gate.held) == 0 {
+		gate.held = nil
+	}
+}
+
 func (u *User) releaseReplayGateLocked(channelID string, replayFailed bool, failedSince int64, postDrain *replayPostDrain) (bool, bool) {
 	gate := u.replayGates[channelID]
 	if gate == nil {
@@ -556,6 +679,8 @@ func (u *User) releaseReplayGateLocked(channelID string, replayFailed bool, fail
 	if !gate.dedup.empty() {
 		gate.dedupUntil = time.Now().Add(replayDedupTTL)
 	}
+
+	trimStaleHeldLocked(gate, replayFailed, postDrain)
 
 	if len(gate.held) > 0 {
 		gate.drainingHeld = true
@@ -574,7 +699,7 @@ func (u *User) releaseReplayGateLocked(channelID string, replayFailed bool, fail
 
 	saveNow := !replayFailed && !gate.replayFailed && !gate.drainingHeld && postDrain != nil
 
-	if gate.dedup.empty() && !gate.replayFailed && !gate.drainingHeld {
+	if u.canDeleteReplayGateLocked(channelID, gate) {
 		delete(u.replayGates, channelID)
 	}
 
@@ -631,7 +756,7 @@ func (u *User) finishPendingReplay(gen uint64, channelID string, replayFailed bo
 }
 
 func (u *User) canDeleteReplayGateLocked(channelID string, gate *replayGate) bool {
-	if u.pendingReplay[channelID] > 0 || len(gate.held) > 0 || gate.drainingHeld || gate.replayFailed {
+	if u.pendingReplay[channelID] > 0 || len(gate.held) > 0 || gate.drainingHeld || gate.replayFailed || gate.replaying {
 		return false
 	}
 
@@ -842,7 +967,7 @@ func (u *User) popReadyReplayQueue() (replayBatch, bool) {
 
 		gate := u.replayGates[channelID]
 		if gate == nil || len(gate.held) == 0 {
-			if gate != nil && !gate.replayFailed && gate.dedup.empty() {
+			if gate != nil && !gate.replayFailed && !gate.replaying && gate.dedup.empty() {
 				delete(u.replayGates, channelID)
 			}
 
@@ -874,6 +999,7 @@ func (u *User) takeReplayBatchLocked(channelID string) replayBatch {
 
 	batch.held = gate.held
 	gate.held = nil
+	gate.staleHeld = 0
 	batch.postDrain = gate.postDrain
 	gate.postDrain = nil
 
@@ -892,7 +1018,7 @@ func (u *User) takeReplayBatchLocked(channelID string) replayBatch {
 		gate.dedup = nil
 	}
 
-	if !gate.drainingHeld && !gate.replayFailed && (gate.dedup.empty() || expired) {
+	if !gate.replaying && !gate.drainingHeld && !gate.replayFailed && (gate.dedup.empty() || expired) {
 		delete(u.replayGates, channelID)
 	}
 
@@ -906,7 +1032,7 @@ func (u *User) pruneExpiredReplayDedup() {
 	defer u.pendingReplayMu.Unlock()
 
 	for channelID, gate := range u.replayGates {
-		if u.pendingReplay[channelID] > 0 || len(gate.held) > 0 || gate.drainingHeld {
+		if u.pendingReplay[channelID] > 0 || len(gate.held) > 0 || gate.drainingHeld || gate.replaying {
 			continue
 		}
 
