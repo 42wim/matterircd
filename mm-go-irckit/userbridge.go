@@ -3840,112 +3840,145 @@ func (u *User) addUserToChannelWorkerWithMode(ctx context.Context, br bridge.Bri
 				sinceStr = "replay-cutoff"
 			}
 
-			if !u.waitChannelDispatchIdle(ctx, brchannel.ID) {
-				u.finishPendingReplay(replayGen, brchannel.ID, false, 0, nil)
-
+			if !u.syncAndReplayChannel(ctx, br, brchannel, channelName, logChannelName, since, sinceStr, isDM, isReconnect, stats, replayGen, logger) {
 				return
-			}
-
-			var syncErr error
-
-			success := true
-			if !isDM {
-				// Give the bridge up to 3 attempts to fetch the heavy nicklist
-				success = false
-
-				for attempts := 1; attempts <= 3; attempts++ {
-					syncErr = u.syncChannelFor(ctx, br, brchannel.ID, "#"+channelName)
-					if syncErr == nil {
-						success = true
-
-						break
-					}
-
-					// Fast exit on disconnect / shutdown / logout
-					if errors.Is(syncErr, context.Canceled) || ctx.Err() != nil || u.currentBridge() != br {
-						u.finishPendingReplay(replayGen, brchannel.ID, false, 0, nil)
-
-						return
-					}
-
-					logger.Warnf("Failed to sync channel %s (attempt %d/3): %v", channelName, attempts, syncErr)
-
-					// Wait 5 seconds before retrying, but abort if the session is shutting down
-					select {
-					case <-ctx.Done():
-						u.finishPendingReplay(replayGen, brchannel.ID, false, 0, nil)
-
-						return
-					case <-time.After(time.Second * 5):
-					}
-				}
-			}
-
-			// If it failed all 3 attempts, abort!
-			// Do NOT replay history invisibly, and do NOT update the BoltDB.
-			if !success {
-				logger.Errorf("Giving up on syncing %s. Skipping replay to PRESERVE history for next startup.", channelName)
-				u.sendServerNotice(fmt.Sprintf("replay failed for %s, use REPLAY service", channelName))
-				u.finishPendingReplay(replayGen, brchannel.ID, true, since, nil)
-
-				continue
-			}
-
-			// If mayJoin rejected joining the channel, abort replay so messages aren't spoofed into an empty buffer
-			if !isDM && !u.Srv.Channel(brchannel.ID).HasUser(u) {
-				stats.addSkippedExclude()
-				u.finishPendingReplay(replayGen, brchannel.ID, false, 0, nil)
-
-				continue
-			}
-
-			_, startFailRev, _ := u.replayFailureState(brchannel.ID)
-			recoverySince := int64(0)
-
-			if u.isReplayExcludedFor(br, brchannel, channelName) {
-				if logger.Logger.IsLevelEnabled(logrus.DebugLevel) {
-					logger.Debugf("Skipping history replay for excluded channel %s (%s)", logChannelName(), brchannel.ID)
-				}
-
-				stats.addSkippedReplay()
-
-				err := u.flushOutboundContext(ctx)
-				if err != nil {
-					u.finishPendingReplay(replayGen, brchannel.ID, true, since, nil)
-
-					continue
-				}
-			} else {
-				res, ok := u.replaySyncHistoryWithGen(ctx, br, brchannel, since, sinceStr, isReconnect, replayGen)
-				if !ok {
-					logger.Warnf("Replay of %s failed, keeping its saved position for the next startup", logChannelName())
-					u.finishPendingReplay(replayGen, brchannel.ID, true, since, nil)
-
-					continue
-				}
-
-				recoverySince = since
-
-				stats.addSynced(u.isAnyDMChannel(br, brchannel), res)
-			}
-
-			shouldAutoView := u.hasSharedCfgFor(br) && !u.sharedCfgFor(br).DisableAutoView && !u.replayHidesHistory(br, brchannel.ID)
-			postDrain := &replayPostDrain{
-				updateLastViewed: shouldAutoView,
-				saveLastViewed:   true,
-				recoverySince:    recoverySince,
-				failRev:          startFailRev,
-			}
-
-			if u.finishPendingReplay(replayGen, brchannel.ID, false, 0, postDrain) {
-				if shouldAutoView {
-					u.updateLastViewed(brchannel.ID) //nolint:contextcheck
-				}
-
-				u.saveLastViewedAt(brchannel.ID)
 			}
 		}
 	}
+}
+
+//nolint:funlen,cyclop,gocognit,gocyclo
+func (u *User) syncAndReplayChannel(
+	ctx context.Context,
+	br bridge.Bridger,
+	brchannel *bridge.ChannelInfo,
+	channelName string,
+	logChannelName func() string,
+	since int64,
+	sinceStr string,
+	isDM, isReconnect bool,
+	stats *syncStats,
+	replayGen uint64,
+	logger *logrus.Entry,
+) bool {
+	if !u.waitChannelDispatchIdle(ctx, brchannel.ID) {
+		u.finishPendingReplay(replayGen, brchannel.ID, false, 0, nil)
+
+		return false
+	}
+
+	startStaleEpoch, ok := u.beginChannelReplay(ctx, replayGen, brchannel.ID)
+	if !ok {
+		u.finishPendingReplay(replayGen, brchannel.ID, false, 0, nil)
+
+		return false
+	}
+
+	defer u.endChannelReplay(replayGen, brchannel.ID)
+
+	var syncErr error
+
+	success := true
+	if !isDM {
+		// Give the bridge up to 3 attempts to fetch the heavy nicklist
+		success = false
+
+		for attempts := 1; attempts <= 3; attempts++ {
+			syncErr = u.syncChannelFor(ctx, br, brchannel.ID, "#"+channelName)
+			if syncErr == nil {
+				success = true
+
+				break
+			}
+
+			// Fast exit on disconnect / shutdown / logout
+			if errors.Is(syncErr, context.Canceled) || ctx.Err() != nil || u.currentBridge() != br {
+				u.finishPendingReplay(replayGen, brchannel.ID, false, 0, nil)
+
+				return false
+			}
+
+			logger.Warnf("Failed to sync channel %s (attempt %d/3): %v", channelName, attempts, syncErr)
+
+			// Wait 5 seconds before retrying, but abort if the session is shutting down
+			select {
+			case <-ctx.Done():
+				u.finishPendingReplay(replayGen, brchannel.ID, false, 0, nil)
+
+				return false
+			case <-time.After(time.Second * 5):
+			}
+		}
+	}
+
+	// If it failed all 3 attempts, abort!
+	// Do NOT replay history invisibly, and do NOT update the BoltDB.
+	if !success {
+		logger.Errorf("Giving up on syncing %s. Skipping replay to PRESERVE history for next startup.", channelName)
+		u.sendServerNotice(fmt.Sprintf("replay failed for %s, use REPLAY service", channelName))
+		u.finishPendingReplay(replayGen, brchannel.ID, true, since, nil)
+
+		return true
+	}
+
+	// If mayJoin rejected joining the channel, abort replay so messages aren't spoofed into an empty buffer
+	if !isDM && !u.Srv.Channel(brchannel.ID).HasUser(u) {
+		stats.addSkippedExclude()
+		u.finishPendingReplay(replayGen, brchannel.ID, false, 0, nil)
+
+		return true
+	}
+
+	_, startFailRev, _ := u.replayFailureState(brchannel.ID)
+	recoverySince := int64(0)
+
+	if u.isReplayExcludedFor(br, brchannel, channelName) {
+		if logger.Logger.IsLevelEnabled(logrus.DebugLevel) {
+			logger.Debugf("Skipping history replay for excluded channel %s (%s)", logChannelName(), brchannel.ID)
+		}
+
+		stats.addSkippedReplay()
+
+		err := u.flushOutboundContext(ctx)
+		if err != nil {
+			u.finishPendingReplay(replayGen, brchannel.ID, true, since, nil)
+
+			return true
+		}
+	} else {
+		res, replayOK := u.replaySyncHistoryWithGen(ctx, br, brchannel, since, sinceStr, isReconnect, replayGen)
+		if !replayOK {
+			logger.Warnf("Replay of %s failed, keeping its saved position for the next startup", logChannelName())
+			u.finishPendingReplay(replayGen, brchannel.ID, true, since, nil)
+
+			return true
+		}
+
+		recoverySince = since
+
+		stats.addSynced(u.isAnyDMChannel(br, brchannel), res)
+	}
+
+	hidesHistory := u.replayHidesHistory(br, brchannel.ID)
+	shouldAutoView := u.hasSharedCfgFor(br) && !u.sharedCfgFor(br).DisableAutoView && !hidesHistory
+	postDrain := &replayPostDrain{
+		updateLastViewed: shouldAutoView,
+		saveLastViewed:   true,
+		recoverySince:    recoverySince,
+		failRev:          startFailRev,
+		trimStaleHeld:    recoverySince > 0 && !hidesHistory,
+		staleEpoch:       startStaleEpoch,
+	}
+
+	if u.finishPendingReplay(replayGen, brchannel.ID, false, 0, postDrain) {
+		if shouldAutoView {
+			u.updateLastViewed(brchannel.ID) //nolint:contextcheck
+		}
+
+		u.saveLastViewedAt(brchannel.ID)
+	}
+
+	return true
 }
 
 // replayHidesHistory reports whether the bridge can't replay the channel's history in full.
@@ -5412,6 +5445,8 @@ func (u *User) markPendingReplay(channels []*bridge.ChannelInfo) uint64 {
 
 		if prevCount == 0 {
 			u.resetReplayGateLocked(ch.ID)
+		} else {
+			u.markStaleHeldLocked(u.replayGates[ch.ID])
 		}
 
 		if _, ok := u.savedSinceSnap[ch.ID]; !ok {

@@ -4724,3 +4724,304 @@ func TestReplayHeaderDMAndChannel(t *testing.T) {
 	assert.True(t, ok)
 	assert.Contains(t, rc.take(), ":matterircd!matterircd@service NOTICE "+ch.String()+" :"+expectedHdr)
 }
+
+func TestReplayGateSerializesConcurrentChannelWorkers(t *testing.T) {
+	prevDelay := lastViewedMaxDelay
+	lastViewedMaxDelay = time.Millisecond
+
+	t.Cleanup(func() {
+		lastViewedMaxDelay = prevDelay
+	})
+
+	const chID = "ch-serialize-workers"
+
+	var (
+		inFlight    atomic.Int32
+		maxInFlight atomic.Int32
+		calls       atomic.Int32
+	)
+
+	firstEntered := make(chan struct{})
+	releaseFirst := make(chan struct{})
+
+	br := &replayTestBridge{
+		protocol: serviceMattermost,
+		getReplayEvents: func(_ context.Context, _ string, _ int64) []*bridge.Event {
+			cur := inFlight.Add(1)
+			defer inFlight.Add(-1)
+
+			for {
+				prev := maxInFlight.Load()
+				if cur <= prev || maxInFlight.CompareAndSwap(prev, cur) {
+					break
+				}
+			}
+
+			if calls.Add(1) == 1 {
+				close(firstEntered)
+				<-releaseFirst
+			}
+
+			return []*bridge.Event{}
+		},
+	}
+
+	u, _ := newTestUserBridge(t, "", br)
+	u.saveLastViewedAt(chID, 1000)
+
+	chInfo := &bridge.ChannelInfo{ID: chID, Name: chID}
+	gen1 := u.markPendingReplay([]*bridge.ChannelInfo{chInfo})
+	gen2 := u.markPendingReplay([]*bridge.ChannelInfo{chInfo})
+
+	ch1 := make(chan *bridge.ChannelInfo, 1)
+	ch1 <- chInfo
+
+	close(ch1)
+
+	ch2 := make(chan *bridge.ChannelInfo, 1)
+	ch2 <- chInfo
+
+	close(ch2)
+
+	throttle1 := time.NewTicker(time.Millisecond)
+	defer throttle1.Stop()
+
+	throttle2 := time.NewTicker(time.Millisecond)
+	defer throttle2.Stop()
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+
+	go func() {
+		defer wg.Done()
+
+		u.addUserToChannelWorkerWithMode(u.sessionContext(), br, ch1, throttle1, logrus.NewEntry(logrus.New()), false, nil, gen1)
+	}()
+
+	<-firstEntered
+
+	go func() {
+		defer wg.Done()
+
+		u.addUserToChannelWorkerWithMode(u.sessionContext(), br, ch2, throttle2, logrus.NewEntry(logrus.New()), true, nil, gen2)
+	}()
+
+	// Wait until worker 2 has registered its replayDone waiter on the active gate.
+	assert.Eventually(t, func() bool {
+		u.pendingReplayMu.Lock()
+		defer u.pendingReplayMu.Unlock()
+
+		gate := u.replayGates[chID]
+
+		return gate != nil && gate.replaying && gate.replayDone != nil
+	}, 200*time.Millisecond, 2*time.Millisecond)
+
+	// Pruning and channel teardown must not remove the gate while replaying is active.
+	u.pruneExpiredReplayDedup()
+	u.clearChannelReplayGate(chID)
+
+	u.pendingReplayMu.Lock()
+	activeGate := u.replayGates[chID]
+	u.pendingReplayMu.Unlock()
+
+	assert.NotNil(t, activeGate)
+	assert.Equal(t, int32(1), calls.Load())
+
+	close(releaseFirst)
+	wg.Wait()
+
+	assert.Equal(t, int32(2), calls.Load())
+	assert.Equal(t, int32(1), maxInFlight.Load())
+	assert.False(t, u.isReplayCursorProtected(chID))
+
+	u.pendingReplayMu.Lock()
+	_, stillPresent := u.replayGates[chID]
+	u.pendingReplayMu.Unlock()
+
+	assert.False(t, stillPresent)
+
+	// beginChannelReplay unblocks on context cancellation.
+	const chCancel = "ch-serialize-cancel"
+
+	cancelGen := u.currentReplayGen()
+	_, ok := u.beginChannelReplay(context.Background(), cancelGen, chCancel)
+	assert.True(t, ok)
+
+	ctxCancel, cancel := context.WithCancel(context.Background())
+	waitDone := make(chan bool, 1)
+
+	go func() {
+		_, acquired := u.beginChannelReplay(ctxCancel, cancelGen, chCancel)
+		waitDone <- acquired
+	}()
+
+	assert.Eventually(t, func() bool {
+		u.pendingReplayMu.Lock()
+		defer u.pendingReplayMu.Unlock()
+
+		gate := u.replayGates[chCancel]
+
+		return gate != nil && gate.replayDone != nil
+	}, 200*time.Millisecond, 2*time.Millisecond)
+
+	cancel()
+	assert.False(t, <-waitDone)
+	u.endChannelReplay(cancelGen, chCancel)
+
+	// resetReplayState unblocks waiting workers immediately on logout/relogin.
+	const chReset = "ch-serialize-reset"
+
+	resetGen := u.currentReplayGen()
+	_, ok = u.beginChannelReplay(context.Background(), resetGen, chReset)
+	assert.True(t, ok)
+
+	resetWaitDone := make(chan bool, 1)
+
+	go func() {
+		_, acquired := u.beginChannelReplay(context.Background(), resetGen, chReset)
+		resetWaitDone <- acquired
+	}()
+
+	assert.Eventually(t, func() bool {
+		u.pendingReplayMu.Lock()
+		defer u.pendingReplayMu.Unlock()
+
+		gate := u.replayGates[chReset]
+
+		return gate != nil && gate.replayDone != nil
+	}, 200*time.Millisecond, 2*time.Millisecond)
+
+	u.resetReplayState()
+	assert.False(t, <-resetWaitDone)
+}
+
+func TestReplayGateTrimsStaleHeldOnSupersedingReplay(t *testing.T) {
+	br := &replayTestBridge{protocol: serviceMattermost}
+	u, _ := newTestUserBridge(t, "", br)
+	peer := &bridge.UserInfo{Nick: "peer", User: "u2"}
+
+	// Case 1: Undrained held events from Sync 1 are trimmed when Sync 2 succeeds
+	// with no new held events, falling through to saveNow without wedging drainingHeld.
+	const chTrimAll = "ch-stale-trim-all"
+
+	chAllInfo := &bridge.ChannelInfo{ID: chTrimAll, Name: chTrimAll}
+	gen := u.markPendingReplay([]*bridge.ChannelInfo{chAllInfo})
+	u.handleLiveEvent(context.Background(), &bridge.Event{
+		Data: &bridge.ChannelMessageEvent{Text: "stale-edit", ChannelID: chTrimAll, MessageID: "p1", Event: "post_edited", CreateAt: 1000, Sender: peer},
+	})
+	assert.False(t, u.finishPendingReplay(gen, chTrimAll, false, 0, &replayPostDrain{saveLastViewed: true, recoverySince: 900, trimStaleHeld: true}))
+
+	// Sync 2 starts before handleEventChan drains Sync 1's held batch.
+	gen = u.markPendingReplay([]*bridge.ChannelInfo{chAllInfo})
+	epoch, ok := u.beginChannelReplay(context.Background(), gen, chTrimAll)
+	assert.True(t, ok)
+
+	saveNow := u.finishPendingReplay(gen, chTrimAll, false, 0, &replayPostDrain{
+		saveLastViewed: true,
+		recoverySince:  900,
+		trimStaleHeld:  true,
+		staleEpoch:     epoch,
+	})
+	u.endChannelReplay(gen, chTrimAll)
+
+	assert.True(t, saveNow)
+	assert.False(t, u.isReplayCursorProtected(chTrimAll))
+
+	_, hasReady := u.popReadyReplayQueue()
+	assert.False(t, hasReady)
+
+	// Case 2: Partial trim drops only the pre-Sync-2 prefix and delivers fresh events.
+	const chPartial = "ch-stale-trim-partial"
+
+	capture := &syncLineCaptureConn{}
+	u.Conn = capture
+	_ = u.Srv.Channel(chPartial).Join(u)
+
+	chPartialInfo := &bridge.ChannelInfo{ID: chPartial, Name: chPartial}
+	gen = u.markPendingReplay([]*bridge.ChannelInfo{chPartialInfo})
+	u.handleLiveEvent(context.Background(), &bridge.Event{
+		Data: &bridge.ChannelMessageEvent{Text: "stale-pre-sync2", ChannelID: chPartial, MessageID: "ps1", Event: "post_edited", CreateAt: 1000, Sender: peer},
+	})
+	assert.False(t, u.finishPendingReplay(gen, chPartial, false, 0, &replayPostDrain{saveLastViewed: true, recoverySince: 900, trimStaleHeld: true}))
+
+	gen = u.markPendingReplay([]*bridge.ChannelInfo{chPartialInfo})
+	epoch, ok = u.beginChannelReplay(context.Background(), gen, chPartial)
+	assert.True(t, ok)
+
+	u.handleLiveEvent(context.Background(), &bridge.Event{
+		Data: &bridge.ChannelMessageEvent{Text: "fresh-during-sync2", ChannelID: chPartial, MessageID: "pf1", Event: testEventPosted, CreateAt: 2000, Sender: peer},
+	})
+
+	saveNow = u.finishPendingReplay(gen, chPartial, false, 0, &replayPostDrain{
+		saveLastViewed: true,
+		recoverySince:  900,
+		trimStaleHeld:  true,
+		staleEpoch:     epoch,
+	})
+	u.endChannelReplay(gen, chPartial)
+
+	assert.False(t, saveNow)
+	u.drainReadyReplayQueues(context.Background())
+	assert.Equal(t, []string{"fresh-during-sync2"}, capture.snapshot())
+
+	// Case 3: Skipped / non-replaying Sync 2 (trimStaleHeld == false) keeps held events.
+	const chNoTrim = "ch-stale-no-trim"
+
+	captureNoTrim := &syncLineCaptureConn{}
+	u.Conn = captureNoTrim
+	_ = u.Srv.Channel(chNoTrim).Join(u)
+
+	chNoTrimInfo := &bridge.ChannelInfo{ID: chNoTrim, Name: chNoTrim}
+	gen = u.markPendingReplay([]*bridge.ChannelInfo{chNoTrimInfo})
+	u.handleLiveEvent(context.Background(), &bridge.Event{
+		Data: &bridge.ChannelMessageEvent{Text: "kept-on-skip", ChannelID: chNoTrim, MessageID: "pk1", Event: testEventPosted, CreateAt: 3000, Sender: peer},
+	})
+	assert.False(t, u.finishPendingReplay(gen, chNoTrim, false, 0, nil))
+
+	gen = u.markPendingReplay([]*bridge.ChannelInfo{chNoTrimInfo})
+	epoch, ok = u.beginChannelReplay(context.Background(), gen, chNoTrim)
+	assert.True(t, ok)
+
+	assert.False(t, u.finishPendingReplay(gen, chNoTrim, false, 0, &replayPostDrain{
+		saveLastViewed: true,
+		trimStaleHeld:  false,
+		staleEpoch:     epoch,
+	}))
+	u.endChannelReplay(gen, chNoTrim)
+
+	u.drainReadyReplayQueues(context.Background())
+	assert.Equal(t, []string{"kept-on-skip"}, captureNoTrim.snapshot())
+
+	// Case 4: Stale epoch mismatch (Sync 2 overlaps Sync 1 and then skips) does not
+	// let Sync 1 trim events that arrived during Sync 1.
+	const chEpoch = "ch-stale-epoch-mismatch"
+
+	captureEpoch := &syncLineCaptureConn{}
+	u.Conn = captureEpoch
+	_ = u.Srv.Channel(chEpoch).Join(u)
+
+	chEpochInfo := &bridge.ChannelInfo{ID: chEpoch, Name: chEpoch}
+	gen = u.markPendingReplay([]*bridge.ChannelInfo{chEpochInfo})
+	sync1Epoch, ok := u.beginChannelReplay(context.Background(), gen, chEpoch)
+	assert.True(t, ok)
+
+	u.handleLiveEvent(context.Background(), &bridge.Event{
+		Data: &bridge.ChannelMessageEvent{Text: "arrived-during-sync1", ChannelID: chEpoch, MessageID: "pe1", Event: testEventPosted, CreateAt: 4000, Sender: peer},
+	})
+
+	// Sync 2 overlaps (bumping staleEpoch) and then skips without replaying.
+	gen2 := u.markPendingReplay([]*bridge.ChannelInfo{chEpochInfo})
+	assert.False(t, u.finishPendingReplay(gen2, chEpoch, false, 0, nil))
+
+	// Sync 1 completes with its older sync1Epoch; held event must NOT be trimmed.
+	assert.False(t, u.finishPendingReplay(gen, chEpoch, false, 0, &replayPostDrain{
+		saveLastViewed: true,
+		recoverySince:  900,
+		trimStaleHeld:  true,
+		staleEpoch:     sync1Epoch,
+	}))
+	u.endChannelReplay(gen, chEpoch)
+
+	u.drainReadyReplayQueues(context.Background())
+	assert.Equal(t, []string{"arrived-during-sync1"}, captureEpoch.snapshot())
+}
