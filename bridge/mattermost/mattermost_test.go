@@ -797,7 +797,7 @@ func TestWsWorkerPoolStalledChannelBurstDoesNotStarveOtherChannels(t *testing.T)
 
 		q := m.channelOrder.channels[stalledCh]
 
-		return q != nil && q.activeWorkers == maxWorkersPerChannel && q.backlogLenLocked() > 0
+		return q != nil && q.activeWorkers == maxWorkersPerChannel && len(q.backlog) > 0
 	}, 2*time.Second, 5*time.Millisecond)
 
 	// Unrelated healthyCh must still be processed immediately by the remaining 8 free workers.

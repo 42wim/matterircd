@@ -88,34 +88,30 @@ type channelQueue struct {
 	spaceCh       chan struct{}
 	activeWorkers int
 	backlog       []wsWorkItem
-	backlogHead   int
 	backlogSpace  chan struct{}
 }
 
-func (q *channelQueue) backlogLenLocked() int {
-	return len(q.backlog) - q.backlogHead
+func (q *channelQueue) isIdleLocked() bool {
+	return q.head == nil && !q.draining && q.activeWorkers == 0 && len(q.backlog) == 0
 }
 
-func (q *channelQueue) popBacklogLocked() wsWorkItem {
-	item := q.backlog[q.backlogHead]
-	q.backlog[q.backlogHead] = wsWorkItem{}
-	q.backlogHead++
+func (q *channelQueue) signalBacklogSpaceLocked() {
+	if q.backlogSpace != nil {
+		close(q.backlogSpace)
+		q.backlogSpace = nil
+	}
+}
 
-	if q.backlogHead >= len(q.backlog) {
-		q.backlog = q.backlog[:0]
-		q.backlogHead = 0
-	} else if q.backlogHead >= maxChannelWorkBacklog/2 {
-		n := copy(q.backlog, q.backlog[q.backlogHead:])
-		clear(q.backlog[n:])
-		q.backlog = q.backlog[:n]
-		q.backlogHead = 0
+func (q *channelQueue) drainBacklogLocked(dst []wsWorkItem) []wsWorkItem {
+	if len(q.backlog) > 0 {
+		dst = append(dst, q.backlog...)
+		clear(q.backlog)
+		q.backlog = nil
 	}
 
-	return item
-}
+	q.signalBacklogSpaceLocked()
 
-func (q *channelQueue) isIdleLocked() bool {
-	return q.head == nil && !q.draining && q.activeWorkers == 0 && q.backlogLenLocked() == 0
+	return dst
 }
 
 type channelTurn struct {
@@ -206,7 +202,7 @@ func (o *channelOrderer) enqueueWork(
 
 	for {
 		q := o.channels[channelID]
-		if q == nil || q.activeWorkers < maxWorkersPerChannel || q.backlogLenLocked() < maxChannelWorkBacklog {
+		if q == nil || q.activeWorkers < maxWorkersPerChannel || len(q.backlog) < maxChannelWorkBacklog {
 			break
 		}
 
@@ -252,41 +248,19 @@ func (o *channelOrderer) enqueueWork(
 	return wsWorkItem{}, false, true
 }
 
-func isChannelClosed(ch <-chan struct{}) bool {
-	if ch == nil {
-		return false
-	}
-
-	select {
-	case <-ch:
-		return true
-	default:
-		return false
-	}
-}
-
-func (q *channelQueue) drainBacklogLocked(dst []wsWorkItem) []wsWorkItem {
-	if q.backlogLenLocked() > 0 {
-		dst = append(dst, q.backlog[q.backlogHead:]...)
-		clear(q.backlog)
-		q.backlog = nil
-		q.backlogHead = 0
-	}
-
-	if q.backlogSpace != nil {
-		close(q.backlogSpace)
-		q.backlogSpace = nil
-	}
-
-	return dst
-}
-
 func (o *channelOrderer) nextChannelWork(ctx context.Context, quitChan <-chan struct{}, channelID string) (wsWorkItem, bool) {
 	if channelID == "" {
 		return wsWorkItem{}, false
 	}
 
-	shuttingDown := (ctx != nil && ctx.Err() != nil) || isChannelClosed(quitChan)
+	shuttingDown := ctx != nil && ctx.Err() != nil
+	if !shuttingDown && quitChan != nil {
+		select {
+		case <-quitChan:
+			shuttingDown = true
+		default:
+		}
+	}
 
 	o.mu.Lock()
 
@@ -297,32 +271,16 @@ func (o *channelOrderer) nextChannelWork(ctx context.Context, quitChan <-chan st
 		return wsWorkItem{}, false
 	}
 
-	if shuttingDown {
-		if q.activeWorkers > 0 {
-			q.activeWorkers--
+	if !shuttingDown && len(q.backlog) > 0 {
+		next := q.backlog[0]
+		q.backlog[0] = wsWorkItem{}
+		q.backlog = q.backlog[1:]
+
+		if len(q.backlog) == 0 {
+			q.backlog = nil
 		}
 
-		canceled := q.drainBacklogLocked(nil)
-		if q.isIdleLocked() {
-			delete(o.channels, channelID)
-		}
-
-		o.mu.Unlock()
-
-		for _, item := range canceled {
-			item.turn.cancel()
-		}
-
-		return wsWorkItem{}, false
-	}
-
-	if q.backlogLenLocked() > 0 {
-		next := q.popBacklogLocked()
-		if q.backlogSpace != nil {
-			close(q.backlogSpace)
-			q.backlogSpace = nil
-		}
-
+		q.signalBacklogSpaceLocked()
 		o.mu.Unlock()
 
 		return next, true
@@ -332,11 +290,20 @@ func (o *channelOrderer) nextChannelWork(ctx context.Context, quitChan <-chan st
 		q.activeWorkers--
 	}
 
+	var canceled []wsWorkItem
+	if shuttingDown {
+		canceled = q.drainBacklogLocked(nil)
+	}
+
 	if q.isIdleLocked() {
 		delete(o.channels, channelID)
 	}
 
 	o.mu.Unlock()
+
+	for _, item := range canceled {
+		item.turn.cancel()
+	}
 
 	return wsWorkItem{}, false
 }
@@ -588,78 +555,49 @@ func wsEventChannelID(rmsg *model.WebSocketEvent) string {
 		return chID
 	}
 
-	if chID := wsDataPostChannelID(wsData["post"]); chID != "" {
-		return chID
+	for _, key := range [3]string{"post", "reaction", "channel"} {
+		if chID := wsDataChannelID(key, wsData[key]); chID != "" {
+			return chID
+		}
 	}
 
-	if chID := wsDataReactionChannelID(wsData["reaction"]); chID != "" {
-		return chID
-	}
-
-	return wsDataChannelObjID(wsData["channel"])
+	return ""
 }
 
-func wsDataPostChannelID(raw any) string {
-	switch post := raw.(type) {
+func wsDataChannelID(key string, raw any) string {
+	switch v := raw.(type) {
 	case *model.Post:
-		if post != nil {
-			return post.ChannelId
+		if v != nil {
+			return v.ChannelId
 		}
-	case string:
-		if post != "" {
-			var partial struct {
-				ChannelID string `json:"channel_id"`
-			}
-
-			err := json.Unmarshal([]byte(post), &partial)
-			if err == nil {
-				return partial.ChannelID
-			}
-		}
-	}
-
-	return ""
-}
-
-func wsDataReactionChannelID(raw any) string {
-	switch reaction := raw.(type) {
 	case *model.Reaction:
-		if reaction != nil {
-			return reaction.ChannelId
+		if v != nil {
+			return v.ChannelId
 		}
-	case string:
-		if reaction != "" {
-			var partial struct {
-				ChannelID string `json:"channel_id"`
-			}
-
-			err := json.Unmarshal([]byte(reaction), &partial)
-			if err == nil {
-				return partial.ChannelID
-			}
-		}
-	}
-
-	return ""
-}
-
-func wsDataChannelObjID(raw any) string {
-	switch ch := raw.(type) {
 	case *model.Channel:
-		if ch != nil {
-			return ch.Id
+		if v != nil {
+			return v.Id
 		}
 	case string:
-		if ch != "" {
-			var partial struct {
-				ID string `json:"id"`
-			}
-
-			err := json.Unmarshal([]byte(ch), &partial)
-			if err == nil {
-				return partial.ID
-			}
+		if v == "" {
+			return ""
 		}
+
+		var partial struct {
+			ID        string `json:"id"`
+			ChannelID string `json:"channel_id"`
+		}
+
+		err := json.Unmarshal([]byte(v), &partial)
+		if err != nil {
+			return ""
+		}
+
+		if key == "channel" {
+			return partial.ID
+		}
+
+		return partial.ChannelID
 	}
 
 	return ""
