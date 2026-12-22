@@ -80,7 +80,7 @@ jobs:
           needs.changes.result == 'failure'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: ${{ steps.go.outputs.GOCACHE }}
+          path: ~/.cache/go-build
           key: go-build-lint-${{ runner.os }}-${{ steps.go.outputs.go-version }}-${{ hashFiles('go.sum') }}
           restore-keys: |
             go-build-lint-${{ runner.os }}-${{ steps.go.outputs.go-version }}-
@@ -120,7 +120,7 @@ jobs:
     - name: Cache Go build
       uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
-        path: ${{ steps.go.outputs.GOCACHE }}
+        path: ~/.cache/go-build
         key: go-build-test-${{ runner.os }}-${{ steps.go.outputs.go-version }}-${{ hashFiles('go.sum') }}
         restore-keys: |
           go-build-test-${{ runner.os }}-${{ steps.go.outputs.go-version }}-
