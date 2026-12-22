@@ -4677,7 +4677,7 @@ func TestReplayHeaderDMAndChannel(t *testing.T) {
 	rc.take()
 
 	// 1. DM whose first replayed message is from self: header NOTICE must still
-	// come from the DM peer to us and identify the peer in the message text.
+	// come from the DM peer to us rather than from our own nick.
 	replayEvents = []*bridge.Event{{
 		Type: "direct_message",
 		Data: &bridge.DirectMessageEvent{
@@ -4693,7 +4693,7 @@ func TestReplayHeaderDMAndChannel(t *testing.T) {
 	assert.True(t, ok)
 
 	got := rc.take()
-	assert.Contains(t, got, ":"+peerNick+"!"+peerID+"@localhost NOTICE "+testBridgeUser+" :\x1d\x02Replaying msgs with "+peerNick+" since "+dateStr+"\x02 (stored)\x1d")
+	assert.Contains(t, got, ":"+peerNick+"!"+peerID+"@localhost NOTICE "+testBridgeUser+" :\x1d\x02Replaying msgs since "+dateStr+"\x02 (stored)\x1d")
 	assert.Contains(t, got, "PRIVMSG "+peerNick+" :")
 
 	// 2. DM whose first replayed message is from the peer.
@@ -4712,7 +4712,7 @@ func TestReplayHeaderDMAndChannel(t *testing.T) {
 	assert.True(t, ok)
 
 	got = rc.take()
-	assert.Contains(t, got, ":"+peerNick+"!"+peerID+"@localhost NOTICE "+testBridgeUser+" :\x1d\x02Replaying msgs with "+peerNick+" since "+dateStr+"\x02 (stored)\x1d")
+	assert.Contains(t, got, ":"+peerNick+"!"+peerID+"@localhost NOTICE "+testBridgeUser+" :\x1d\x02Replaying msgs since "+dateStr+"\x02 (stored)\x1d")
 	assert.Contains(t, got, "PRIVMSG "+testBridgeUser+" :")
 
 	// 3. Self-DM (Note to Self).
@@ -4731,7 +4731,7 @@ func TestReplayHeaderDMAndChannel(t *testing.T) {
 	assert.True(t, ok)
 
 	got = rc.take()
-	assert.Contains(t, got, ":"+u.Prefix().String()+" NOTICE "+testBridgeUser+" :\x1d\x02Replaying msgs with "+testBridgeUser+" since "+dateStr+"\x02 (stored)\x1d")
+	assert.Contains(t, got, ":"+u.Prefix().String()+" NOTICE "+testBridgeUser+" :\x1d\x02Replaying msgs since "+dateStr+"\x02 (stored)\x1d")
 
 	// 4. DM where GetDMUser returns nil, falling back to event receiver (self-sent)
 	// and event sender (peer-sent).
@@ -4750,7 +4750,7 @@ func TestReplayHeaderDMAndChannel(t *testing.T) {
 	assert.True(t, ok)
 
 	got = rc.take()
-	assert.Contains(t, got, ":"+fallbackNick+"!"+fallbackNick+"@"+u.Srv.Name()+" NOTICE "+testBridgeUser+" :\x1d\x02Replaying msgs with "+fallbackNick+" since "+dateStr+"\x02 (stored)\x1d")
+	assert.Contains(t, got, ":"+fallbackNick+"!"+fallbackNick+"@"+u.Srv.Name()+" NOTICE "+testBridgeUser+" :\x1d\x02Replaying msgs since "+dateStr+"\x02 (stored)\x1d")
 
 	replayEvents = []*bridge.Event{{
 		Type: "direct_message",
@@ -4767,9 +4767,9 @@ func TestReplayHeaderDMAndChannel(t *testing.T) {
 	assert.True(t, ok)
 
 	got = rc.take()
-	assert.Contains(t, got, ":"+fallbackNick+"!"+fallbackNick+"@"+u.Srv.Name()+" NOTICE "+testBridgeUser+" :\x1d\x02Replaying msgs with "+fallbackNick+" since "+dateStr+"\x02 (stored)\x1d")
+	assert.Contains(t, got, ":"+fallbackNick+"!"+fallbackNick+"@"+u.Srv.Name()+" NOTICE "+testBridgeUser+" :\x1d\x02Replaying msgs since "+dateStr+"\x02 (stored)\x1d")
 
-	// 5. DM with neither GetDMUser nor a resolvable event peer falls back without "with ".
+	// 5. DM with neither GetDMUser nor a resolvable event peer falls back to the event sender.
 	replayEvents = []*bridge.Event{{
 		Type: "direct_message",
 		Data: &bridge.DirectMessageEvent{
@@ -4784,8 +4784,7 @@ func TestReplayHeaderDMAndChannel(t *testing.T) {
 	assert.True(t, ok)
 
 	got = rc.take()
-	assert.Contains(t, got, "NOTICE "+testBridgeUser+" :\x1d\x02Replaying msgs since "+dateStr+"\x02 (stored)\x1d")
-	assert.NotContains(t, got, "Replaying msgs with ")
+	assert.Contains(t, got, ":"+u.Prefix().String()+" NOTICE "+testBridgeUser+" :\x1d\x02Replaying msgs since "+dateStr+"\x02 (stored)\x1d")
 
 	// Unnamed non-self sender must not fall through to Receiver (me).
 	replayEvents = []*bridge.Event{{
@@ -4803,8 +4802,8 @@ func TestReplayHeaderDMAndChannel(t *testing.T) {
 	assert.True(t, ok)
 
 	got = rc.take()
+	assert.NotContains(t, got, ":"+u.Prefix().String()+" NOTICE ")
 	assert.Contains(t, got, "NOTICE "+testBridgeUser+" :\x1d\x02Replaying msgs since "+dateStr+"\x02 (stored)\x1d")
-	assert.NotContains(t, got, "Replaying msgs with ")
 
 	// 6. Regular channel replay header remains unchanged.
 	ch := u.Srv.Channel(chanID)

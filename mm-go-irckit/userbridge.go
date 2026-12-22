@@ -3250,21 +3250,20 @@ func (u *User) dmEventPeerNick(event *bridge.Event) string {
 	return ""
 }
 
-func (u *User) replayHeaderTargetAndText(isDM bool, dmPeer string, event *bridge.Event, fallbackNick, dateStr, logSince string) (string, string) {
+func (u *User) replayHeaderSender(isDM bool, dmPeer string, event *bridge.Event, fallbackNick string) string {
 	if !isDM {
-		return "matterircd", "\x1d\x02Replaying msgs since " + dateStr + "\x02 (" + logSince + ")\x1d"
+		return "matterircd"
 	}
 
-	peer := dmPeer
-	if peer == "" {
-		peer = u.dmEventPeerNick(event)
+	if dmPeer != "" {
+		return dmPeer
 	}
 
-	if peer != "" {
-		return peer, "\x1d\x02Replaying msgs with " + peer + " since " + dateStr + "\x02 (" + logSince + ")\x1d"
+	if peer := u.dmEventPeerNick(event); peer != "" {
+		return peer
 	}
 
-	return fallbackNick, "\x1d\x02Replaying msgs since " + dateStr + "\x02 (" + logSince + ")\x1d"
+	return fallbackNick
 }
 
 const (
@@ -4185,9 +4184,9 @@ func (u *User) replayHistoryEvents(ctx context.Context, br bridge.Bridger, brcha
 		// Print the replay header on the very first valid event we process
 		if showReplayHdr && (text != "" || len(files) > 0) {
 			dateStr := time.UnixMilli(createAt).Format("2006-01-02 15:04:05")
-			target, hdr := u.replayHeaderTargetAndText(isDM, dmPeer, event, nick, dateStr, logSince)
+			sender := u.replayHeaderSender(isDM, dmPeer, event, nick)
 
-			err := spoof(target, hdr, "", irc.NOTICE)
+			err := spoof(sender, "\x1d\x02Replaying msgs since "+dateStr+"\x02 ("+logSince+")\x1d", "", irc.NOTICE)
 			if err != nil {
 				return res, false
 			}
