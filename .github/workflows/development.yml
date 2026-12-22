@@ -18,6 +18,7 @@ jobs:
     runs-on: ubuntu-26.04
     outputs:
       go: ${{ steps.filter.outputs.go }}
+      lint: ${{ steps.filter.outputs.lint }}
     steps:
       - name: Check changed files
         id: filter
@@ -26,35 +27,69 @@ jobs:
         run: |
           if [ "${{ github.event_name }}" != "pull_request" ]; then
             echo "go=true" >> "$GITHUB_OUTPUT"
+            echo "lint=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
           files=$(gh api --paginate "repos/${{ github.repository }}/pulls/${{ github.event.pull_request.number }}/files" --jq '.[] | .filename, (.previous_filename // empty)')
-          count=$(printf '%s\n' "$files" | grep -c . || true)
-          if [ "$count" -ge 3000 ] || printf '%s\n' "$files" | grep -Eq '(\.go$|^go\.(mod|sum)$|^vendor/|^\.github/workflows/development\.yml$)'; then
+          count=$(grep -c . <<< "$files" || true)
+          if [ "$count" -ge 3000 ] || grep -Eq '(\.go$|^go\.(mod|sum)$|^vendor/|^\.github/workflows/development\.yml$)' <<< "$files"; then
             echo "go=true" >> "$GITHUB_OUTPUT"
+            echo "lint=true" >> "$GITHUB_OUTPUT"
+          elif grep -Eq '^\.golangci\.yaml$' <<< "$files"; then
+            echo "go=false" >> "$GITHUB_OUTPUT"
+            echo "lint=true" >> "$GITHUB_OUTPUT"
           else
             echo "go=false" >> "$GITHUB_OUTPUT"
+            echo "lint=false" >> "$GITHUB_OUTPUT"
           fi
 
   lint:
     name: golangci-lint
+    needs: changes
+    if: "!cancelled()"
     runs-on: ubuntu-26.04
     steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
-        with:
-          # Fetch full history so the linter can accurately diff the PR base
-          fetch-depth: 0
+      - name: Skip golangci-lint
+        if: >-
+          github.event_name == 'pull_request' &&
+          needs.changes.outputs.lint == 'false'
+        run: echo "No Go, dependency, or linter config changes; skipping golangci-lint."
 
-      # Run on Pull Requests (diffs against the target branch)
-      - name: Run golangci-lint (PR)
-        if: github.event_name == 'pull_request'
-        uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
-        with:
-          version: v2.15.0
+      - name: Checkout code
+        if: >-
+          github.event_name == 'push' ||
+          needs.changes.outputs.lint == 'true' ||
+          needs.changes.result == 'failure'
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
 
-      # Run on Pushes (standard run)
-      - name: Run golangci-lint (Push)
-        if: github.event_name == 'push'
+      - name: Install Go
+        id: go
+        if: >-
+          github.event_name == 'push' ||
+          needs.changes.outputs.lint == 'true' ||
+          needs.changes.result == 'failure'
+        uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c # v6.4.0
+        with:
+          go-version: '1.27'
+          cache: false
+
+      - name: Cache Go build
+        if: >-
+          github.event_name == 'push' ||
+          needs.changes.outputs.lint == 'true' ||
+          needs.changes.result == 'failure'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/go-build
+          key: go-build-lint-${{ runner.os }}-${{ steps.go.outputs.go-version }}-${{ hashFiles('go.sum') }}
+          restore-keys: |
+            go-build-lint-${{ runner.os }}-${{ steps.go.outputs.go-version }}-
+
+      - name: Run golangci-lint
+        if: >-
+          github.event_name == 'push' ||
+          needs.changes.outputs.lint == 'true' ||
+          needs.changes.result == 'failure'
         uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
         with:
           version: v2.15.0
@@ -77,9 +112,18 @@ jobs:
       with:
           fetch-depth: 0
     - name: Install Go
+      id: go
       uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c # v6.4.0
       with:
         go-version: ${{ matrix.go-version }}
+        cache: false
+    - name: Cache Go build
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ~/.cache/go-build
+        key: go-build-test-${{ runner.os }}-${{ steps.go.outputs.go-version }}-${{ hashFiles('go.sum') }}
+        restore-keys: |
+          go-build-test-${{ runner.os }}-${{ steps.go.outputs.go-version }}-
     - name: Downgrade go.mod for Go ${{ matrix.go-version }}
       # GOTOOLCHAIN=local prevents Go from auto-downloading
       env:
@@ -92,23 +136,32 @@ jobs:
       run: |
         mkdir -p output/{win,lin,arm,mac}
         VERSION=$(git describe --tags)
-        CGO_ENABLED=1 GOOS=linux GOARCH=amd64 go build -mod=vendor -trimpath -tags=goolm -ldflags "-s -w -X main.githash=$(git log --pretty=format:'%h' -n 1)" -o output/lin/matterircd-$VERSION-linux-amd64
-        CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -mod=vendor -trimpath -tags=goolm -ldflags "-s -w -X main.githash=$(git log --pretty=format:'%h' -n 1)" -o output/win/matterircd-$VERSION-windows-amd64.exe
-        CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go build -mod=vendor -trimpath -tags=goolm -ldflags "-s -w -X main.githash=$(git log --pretty=format:'%h' -n 1)" -o output/mac/matterircd-$VERSION-darwin-amd64
+        GITHASH=$(git log --pretty=format:'%h' -n 1)
+        CGO_ENABLED=1 GOOS=linux GOARCH=amd64 go build -mod=vendor -trimpath -tags=goolm -ldflags "-s -w -X main.githash=$GITHASH" -o output/lin/matterircd-$VERSION-linux-amd64 &
+        p1=$!
+        CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -mod=vendor -trimpath -tags=goolm -ldflags "-s -w -X main.githash=$GITHASH" -o output/win/matterircd-$VERSION-windows-amd64.exe &
+        p2=$!
+        CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go build -mod=vendor -trimpath -tags=goolm -ldflags "-s -w -X main.githash=$GITHASH" -o output/mac/matterircd-$VERSION-darwin-amd64 &
+        p3=$!
+        fail=0
+        wait "$p1" || fail=1
+        wait "$p2" || fail=1
+        wait "$p3" || fail=1
+        exit "$fail"
     - name: Upload linux 64-bit
-      if: startsWith(matrix.go-version,'1.26')
+      if: github.event_name == 'push' && startsWith(matrix.go-version,'1.26')
       uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
       with:
         name: matterircd-linux-64bit
         path: output/lin
     - name: Upload windows 64-bit
-      if: startsWith(matrix.go-version,'1.26')
+      if: github.event_name == 'push' && startsWith(matrix.go-version,'1.26')
       uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
       with:
         name: matterircd-windows-64bit
         path: output/win
     - name: Upload darwin 64-bit
-      if: startsWith(matrix.go-version,'1.26')
+      if: github.event_name == 'push' && startsWith(matrix.go-version,'1.26')
       uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
       with:
         name: matterircd-darwin-64bit
