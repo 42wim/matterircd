@@ -19,18 +19,19 @@ import (
 )
 
 const (
-	ddpHandshakeTimeout  = 15 * time.Second
-	ddpMethodTimeout     = 15 * time.Second
-	ddpPingInterval      = 30 * time.Second
-	ddpReadTimeout       = 75 * time.Second
-	ddpWriteTimeout      = 10 * time.Second
-	maxReconnectBackoff  = time.Minute
-	eventQueueSize       = 2048
-	maxInitialRoomSubs   = 100
-	userPageTimeout      = 30 * time.Second
-	parentFetchTimeout   = 3 * time.Second
-	reconnectSyncOverlap = 5 * time.Second
-	reconnectSyncTimeout = 30 * time.Second
+	ddpHandshakeTimeout        = 15 * time.Second
+	ddpMethodTimeout           = 15 * time.Second
+	ddpPingInterval            = 30 * time.Second
+	ddpReadTimeout             = 75 * time.Second
+	ddpWriteTimeout            = 10 * time.Second
+	maxReconnectBackoff        = time.Minute
+	eventQueueSize             = 2048
+	maxInitialRoomSubs         = 100
+	userPageTimeout            = 30 * time.Second
+	parentFetchTimeout         = 3 * time.Second
+	reconnectSyncOverlap       = 5 * time.Second
+	reconnectSyncTimeout       = 30 * time.Second
+	memberCacheInvalidateAfter = 15 * time.Minute
 
 	ddpFieldMsg        = "msg"
 	streamRoomMessages = "stream-room-messages"
@@ -116,6 +117,7 @@ type ddpEvent struct {
 	collection string
 	fields     *ddpFields
 	msg        *Message
+	syncSince  time.Time
 	roomID     string
 	msgID      string
 	room       *Room
@@ -128,6 +130,7 @@ type ddpConn struct {
 	pongCh    chan []byte
 	closed    chan struct{}
 	closeOnce sync.Once
+	synced    atomic.Bool
 	wg        sync.WaitGroup
 
 	waitersMu     sync.Mutex
@@ -420,8 +423,15 @@ func (c *Client) readLoop(ctx context.Context, conn *ddpConn) {
 func (c *Client) handleDDPFrame(ctx context.Context, conn *ddpConn, env *ddpEnvelope) {
 	switch env.Msg {
 	case "ping":
+		if conn.synced.Load() {
+			c.lastSync.Store(time.Now().UnixNano())
+		}
+
 		conn.sendPong(env.ID)
 	case "pong":
+		if conn.synced.Load() {
+			c.lastSync.Store(time.Now().UnixNano())
+		}
 	case "connected":
 		conn.signalConnected(nil)
 	case "failed":
@@ -744,14 +754,40 @@ func (c *Client) finishSessionSync(connCtx context.Context, conn *ddpConn, wasRe
 	prevSyncNS := c.lastSync.Load()
 	prevDisconnect := c.lastDisconnect.Swap(0)
 
+	var downtime time.Duration
+	if prevDisconnect > 0 {
+		downtime = time.Since(time.Unix(0, prevDisconnect))
+	}
+
 	if wasReady && prevSyncNS > 0 {
-		c.syncAfterReconnect(connCtx, conn, time.Unix(0, prevSyncNS))
+		c.syncAfterReconnect(connCtx, conn, time.Unix(0, prevSyncNS), downtime)
+	}
+
+	select {
+	case <-conn.closed:
+		if prevDisconnect > 0 {
+			c.lastDisconnect.CompareAndSwap(0, prevDisconnect)
+		}
+
+		endReconnectSync()
+
+		return
+	case <-connCtx.Done():
+		if prevDisconnect > 0 {
+			c.lastDisconnect.CompareAndSwap(0, prevDisconnect)
+		}
+
+		endReconnectSync()
+
+		return
+	default:
 	}
 
 	c.lastSync.Store(time.Now().UnixNano())
+	conn.synced.Store(true)
 	endReconnectSync()
 
-	c.emitReadyOrReconnect(connCtx, conn, wasReady, prevDisconnect)
+	c.emitReadyOrReconnect(connCtx, conn, wasReady, downtime)
 }
 
 func (c *Client) prepareReconnectSync(connCtx context.Context, wasReady bool) func() {
@@ -777,8 +813,13 @@ func (c *Client) enqueueSyncMarker(ctx context.Context, kind ddpEventKind) {
 	}
 }
 
-func (c *Client) syncAfterReconnect(ctx context.Context, conn *ddpConn, prevSync time.Time) {
-	c.cache.invalidateRoomMembers()
+func (c *Client) syncAfterReconnect(ctx context.Context, conn *ddpConn, prevSync time.Time, downtime time.Duration) {
+	limit := time.Duration(c.reconnectMessageSyncLimit.Load())
+	skipMsgSync := limit < 0 || (limit > 0 && downtime >= limit)
+
+	if skipMsgSync || downtime >= memberCacheInvalidateAfter {
+		c.cache.invalidateRoomMembers()
+	}
 
 	since := prevSync.Add(-reconnectSyncOverlap)
 
@@ -799,7 +840,9 @@ func (c *Client) syncAfterReconnect(ctx context.Context, conn *ddpConn, prevSync
 		c.logger.Warnf("reconnect rooms.get: %s", err)
 	}
 
-	c.syncOpenRoomsMessages(syncCtx, conn, since)
+	if !skipMsgSync {
+		c.syncOpenRoomsMessages(syncCtx, conn, since)
+	}
 }
 
 func (c *Client) applyReconnectSubscriptions(ctx context.Context, conn *ddpConn, resp *SubscriptionsResponse) {
@@ -898,8 +941,9 @@ func (c *Client) syncOpenRoomsMessages(ctx context.Context, conn *ddpConn, since
 		for i := range syncResp.Result.Updated {
 			m := syncResp.Result.Updated[i]
 			c.enqueueEvent(ctx, conn, ddpEvent{
-				kind: ddpEventSyncedMsg,
-				msg:  &m,
+				kind:      ddpEventSyncedMsg,
+				msg:       &m,
+				syncSince: since,
 			})
 		}
 
@@ -935,7 +979,14 @@ func (c *Client) waitConnectionClose(ctx context.Context, conn *ddpConn) (bool, 
 	select {
 	case <-conn.closed:
 		c.connected.Store(false)
-		c.lastDisconnect.Store(time.Now().UnixNano())
+
+		disconnectNS := time.Now().UnixNano()
+		if aliveNS := c.lastSync.Load(); aliveNS > 0 && disconnectNS-aliveNS > int64(ddpReadTimeout) {
+			// Wall clock jumped past the read deadline (e.g. system sleep/suspend).
+			disconnectNS = aliveNS
+		}
+
+		c.lastDisconnect.CompareAndSwap(0, disconnectNS)
 
 		return true, errors.New("connection closed")
 	case <-ctx.Done():
@@ -945,7 +996,7 @@ func (c *Client) waitConnectionClose(ctx context.Context, conn *ddpConn) (bool, 
 	}
 }
 
-func (c *Client) emitReadyOrReconnect(ctx context.Context, conn *ddpConn, wasReady bool, prevDisconnect int64) {
+func (c *Client) emitReadyOrReconnect(ctx context.Context, conn *ddpConn, wasReady bool, downtime time.Duration) {
 	if c.ready.CompareAndSwap(false, true) {
 		select {
 		case c.eventCh <- ddpEvent{kind: ddpEventReady}:
@@ -960,11 +1011,6 @@ func (c *Client) emitReadyOrReconnect(ctx context.Context, conn *ddpConn, wasRea
 
 	if !wasReady {
 		return
-	}
-
-	var downtime time.Duration
-	if prevDisconnect > 0 {
-		downtime = time.Since(time.Unix(0, prevDisconnect))
 	}
 
 	select {
@@ -1377,7 +1423,7 @@ func (c *Client) dispatchLiveEvent(ctx context.Context, ev *ddpEvent) {
 		}
 	case ddpEventSyncedMsg:
 		if ev.msg != nil {
-			c.processIncomingMessage(ctx, ev.msg)
+			c.processSyncedMessage(ctx, ev.msg, ev.syncSince)
 		}
 	case ddpEventSyncedDelete:
 		c.processDeletedMessage(ev.roomID, ev.msgID)
@@ -1925,6 +1971,45 @@ func (c *Client) handleStreamRoomMessage(ctx context.Context, fields *ddpFields,
 	c.processIncomingMessage(ctx, &msg)
 }
 
+func (c *Client) processSyncedMessage(ctx context.Context, msg *Message, since time.Time) {
+	if c.handler == nil || msg == nil || msg.ID == "" {
+		return
+	}
+
+	isOld := !since.IsZero() && !msg.Timestamp.Time.IsZero() && msg.Timestamp.Time.Before(since)
+	if !isOld {
+		c.processIncomingMessage(ctx, msg)
+
+		return
+	}
+
+	if msg.Type != "" && msg.Type != "me" {
+		return
+	}
+
+	c.seedMessageUsers(msg)
+	c.recordMessageActivity(msg)
+
+	prevMeta, seen := c.cache.recordSeenMessage(msg)
+	c.cache.cacheMessage(msg)
+
+	if seen {
+		c.handleSeenMessageUpdate(ctx, msg, prevMeta)
+
+		return
+	}
+
+	c.cache.seedReactions(msg.ID, msg.Reactions)
+
+	editedSince := msg.EditedAt != nil && !msg.EditedAt.Time.IsZero() && !msg.EditedAt.Time.Before(since)
+	if !editedSince || c.cache.consumeSent("edit:"+msg.ID+"\x00"+msg.Text) {
+		return
+	}
+
+	c.prefetchThreadParent(ctx, msg.ThreadID)
+	c.handler.OnEdit(msg)
+}
+
 func (c *Client) processIncomingMessage(ctx context.Context, msg *Message) {
 	if c.handler == nil || msg == nil || msg.ID == "" {
 		return
@@ -1942,20 +2027,25 @@ func (c *Client) processIncomingMessage(ctx context.Context, msg *Message) {
 	prevMeta, seen := c.cache.recordSeenMessage(msg)
 	c.cache.cacheMessage(msg)
 
+	if !seen {
+		isEdit := msg.EditedAt != nil && !msg.EditedAt.Time.IsZero()
+		c.handleUnseenStreamMessage(ctx, msg, isEdit)
+
+		return
+	}
+
+	c.handleSeenMessageUpdate(ctx, msg, prevMeta)
+}
+
+func (c *Client) handleSeenMessageUpdate(ctx context.Context, msg *Message, prevMeta seenMessageMeta) {
+	c.emitReactionEvents(c.cache.diffReactions(msg.RoomID, msg.ID, msg.Reactions))
+
 	isEdit := msg.EditedAt != nil && !msg.EditedAt.Time.IsZero()
 
 	var editTS int64
 	if isEdit {
 		editTS = msg.EditedAt.Time.UnixNano()
 	}
-
-	if !seen {
-		c.handleUnseenStreamMessage(ctx, msg, isEdit)
-
-		return
-	}
-
-	c.emitReactionEvents(c.cache.diffReactions(msg.RoomID, msg.ID, msg.Reactions))
 
 	if !isEdit || (editTS == prevMeta.editedAt && msg.Text == prevMeta.text) {
 		return
@@ -2080,6 +2170,10 @@ func (c *Client) handleUnseenStreamMessage(ctx context.Context, msg *Message, is
 	c.cache.seedReactions(msg.ID, msg.Reactions)
 
 	if !isEdit {
+		if msg.ThreadCount > 0 {
+			return
+		}
+
 		if c.cache.consumeSent("send:" + msg.ID) {
 			return
 		}

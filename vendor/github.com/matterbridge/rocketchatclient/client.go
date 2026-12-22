@@ -36,12 +36,13 @@ type Client struct {
 	me         *User
 	tokenLogin bool
 
-	connected      atomic.Bool
-	ready          atomic.Bool
-	usersPartial   atomic.Bool
-	usersTotal     atomic.Int64
-	lastSync       atomic.Int64
-	lastDisconnect atomic.Int64
+	connected                 atomic.Bool
+	ready                     atomic.Bool
+	usersPartial              atomic.Bool
+	usersTotal                atomic.Int64
+	lastSync                  atomic.Int64
+	lastDisconnect            atomic.Int64
+	reconnectMessageSyncLimit atomic.Int64
 
 	logger        *logrus.Entry
 	rootLogger    *logrus.Logger
@@ -115,6 +116,7 @@ func New(ctx context.Context, cred Credentials, h Handler, opts ...Option) (*Cli
 		roomTypingSubs:  make(map[string]string),
 		roomSubInFlight: make(map[string]struct{}),
 	}
+	c.reconnectMessageSyncLimit.Store(int64(o.reconnectMessageSyncLimit))
 
 	c.httpClient = &http.Client{
 		Timeout:   defaultHTTPClientTimeout,
@@ -210,6 +212,12 @@ func (c *Client) SetLogLevel(level string) {
 // SetLogAPICalls sets the log level of Rocket.Chat REST API call logging.
 func (c *Client) SetLogAPICalls(level string) {
 	setLevel(c.rootAPILogger, level)
+}
+
+// SetReconnectMessageSyncLimit updates the downtime threshold above which
+// reconnect recovery skips GET /api/v1/chat.syncMessages (see WithReconnectMessageSyncLimit).
+func (c *Client) SetReconnectMessageSyncLimit(d time.Duration) {
+	c.reconnectMessageSyncLimit.Store(int64(d))
 }
 
 func setLevel(l *logrus.Logger, level string) {

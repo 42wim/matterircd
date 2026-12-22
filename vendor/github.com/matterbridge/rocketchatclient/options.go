@@ -14,14 +14,15 @@ const (
 type Option func(*options)
 
 type options struct {
-	skipTLSVerify   bool
-	noTLS           bool
-	timeout         time.Duration
-	userAgent       string
-	sentLRUSize     int
-	msgLRUSize      int
-	reactionLRUSize int
-	onDisconnect    func(err error)
+	skipTLSVerify             bool
+	noTLS                     bool
+	timeout                   time.Duration
+	userAgent                 string
+	sentLRUSize               int
+	msgLRUSize                int
+	reactionLRUSize           int
+	reconnectMessageSyncLimit time.Duration
+	onDisconnect              func(err error)
 }
 
 func defaultOptions() options {
@@ -78,4 +79,14 @@ func WithLRUSizes(sentIDs, messages, reactions int) Option {
 // to a terminal authentication error (ErrAuthExpired).
 func WithOnDisconnect(f func(err error)) Option {
 	return func(o *options) { o.onDisconnect = f }
+}
+
+// WithReconnectMessageSyncLimit controls when reconnect recovery fetches missed
+// messages via GET /api/v1/chat.syncMessages.
+//   - d == 0 (default): always sync missed messages on reconnect.
+//   - d > 0: sync missed messages only when downtime is shorter than d; longer
+//     outages leave history replay to the Handler's ReconnectHandler.
+//   - d < 0: never call chat.syncMessages on reconnect.
+func WithReconnectMessageSyncLimit(d time.Duration) Option {
+	return func(o *options) { o.reconnectMessageSyncLimit = d }
 }

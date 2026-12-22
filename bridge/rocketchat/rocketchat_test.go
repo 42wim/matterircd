@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1075,5 +1076,489 @@ func BenchmarkRocketChatGetUserCount(b *testing.B) {
 
 	for b.Loop() {
 		_ = rc.GetUserCount()
+	}
+}
+
+func TestRocketChatOnReconnect(t *testing.T) {
+	tests := []struct {
+		name     string
+		toml     string
+		ready    bool
+		downtime time.Duration
+		wantCall bool
+	}{
+		{name: "skips when not ready", ready: false, downtime: 30 * time.Minute},
+		{name: "skips brief disconnect below default 15m", ready: true, downtime: 10 * time.Second},
+		{name: "triggers at default 15m threshold", ready: true, downtime: 15 * time.Minute, wantCall: true},
+		{name: "skips below 5m HeavySyncThreshold", toml: "[rocketchat]\nHeavySyncThreshold = \"5m\"\n", ready: true, downtime: 4 * time.Minute},
+		{name: "triggers at 5m HeavySyncThreshold", toml: "[rocketchat]\nHeavySyncThreshold = \"5m\"\n", ready: true, downtime: 5 * time.Minute, wantCall: true},
+		{name: "triggers on brief disconnect with ForceSyncOnReconnect", toml: "[rocketchat]\nForceSyncOnReconnect = true\n", ready: true, downtime: 10 * time.Second, wantCall: true},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := loadTestConfig(t, tc.toml)
+
+			called := make(chan struct{}, 1)
+			eventChan := make(chan *bridge.Event, 1)
+			r := &RocketChat{
+				cfg:       cfg,
+				ctx:       t.Context(),
+				eventChan: eventChan,
+				onConnect: func() { called <- struct{}{} },
+			}
+			r.ready.Store(tc.ready)
+			r.OnReconnect(tc.downtime)
+
+			if tc.ready {
+				select {
+				case ev := <-eventChan:
+					assert.IsType(t, &bridge.ReconnectEvent{}, ev.Data)
+				case <-time.After(time.Second):
+					t.Fatal("expected ReconnectEvent to be emitted")
+				}
+			} else {
+				select {
+				case ev := <-eventChan:
+					t.Fatalf("unexpected event %T when not ready", ev.Data)
+				case <-time.After(50 * time.Millisecond):
+				}
+			}
+
+			if tc.wantCall {
+				select {
+				case <-called:
+				case <-time.After(time.Second):
+					t.Fatal("expected onConnect to be called")
+				}
+
+				return
+			}
+
+			select {
+			case <-called:
+				t.Fatal("onConnect should not be called")
+			case <-time.After(50 * time.Millisecond):
+			}
+		})
+	}
+}
+
+type testDDPConn struct {
+	conn *websocket.Conn
+	mu   sync.Mutex
+}
+
+func (c *testDDPConn) writeJSON(v any) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	return c.conn.WriteJSON(v)
+}
+
+func (c *testDDPConn) close() error {
+	return c.conn.Close()
+}
+
+func serveControllableDDP(w http.ResponseWriter, r *http.Request, onConn func(conn *testDDPConn)) {
+	upgrader := websocket.Upgrader{}
+
+	ws, err := upgrader.Upgrade(w, r, nil)
+	if err != nil {
+		return
+	}
+	defer ws.Close()
+
+	conn := &testDDPConn{conn: ws}
+
+	if onConn != nil {
+		onConn(conn)
+	}
+
+	for {
+		_, raw, readErr := ws.ReadMessage()
+		if readErr != nil {
+			return
+		}
+
+		var frame struct {
+			Msg  string   `json:"msg"`
+			ID   string   `json:"id"`
+			Subs []string `json:"subs"`
+		}
+
+		if json.Unmarshal(raw, &frame) != nil {
+			continue
+		}
+
+		switch frame.Msg {
+		case "connect":
+			_ = conn.writeJSON(map[string]any{testFieldMsg: "connected", "session": "s1"})
+		case "method":
+			_ = conn.writeJSON(map[string]any{testFieldMsg: "result", "id": frame.ID, "result": map[string]any{"id": testUserMeID}})
+		case "sub":
+			_ = conn.writeJSON(map[string]any{testFieldMsg: "ready", "subs": []string{frame.ID}})
+		case "ping":
+			_ = conn.writeJSON(map[string]any{testFieldMsg: "pong", "id": frame.ID})
+		}
+	}
+}
+
+func newControllableTestBridge(t *testing.T, tomlContent string, extra http.HandlerFunc) (*RocketChat, chan *bridge.Event, chan struct{}, chan *testDDPConn) {
+	t.Helper()
+
+	connCh := make(chan *testDDPConn, 4)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/websocket" {
+			serveControllableDDP(w, r, func(conn *testDDPConn) {
+				select {
+				case connCh <- conn:
+				default:
+				}
+			})
+
+			return
+		}
+
+		if writeHydrateResponse(t, w, r.URL.Path) {
+			return
+		}
+
+		if extra != nil {
+			extra(w, r)
+
+			return
+		}
+
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	t.Cleanup(srv.Close)
+
+	cfg := loadTestConfig(t, tomlContent)
+	evCh := make(chan *bridge.Event, 64)
+	onConnectCh := make(chan struct{}, 4)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	t.Cleanup(cancel)
+
+	br, _, err := New(ctx, cfg, bridge.Credentials{Server: srv.URL, Token: testUserMeID + ":secretToken"}, evCh, func() {
+		onConnectCh <- struct{}{}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	rc, ok := br.(*RocketChat)
+	if !ok {
+		t.Fatalf("expected *RocketChat, got %T", br)
+	}
+
+	t.Cleanup(func() { _ = rc.Logout(t.Context()) })
+
+	select {
+	case <-onConnectCh:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for initial Ready onConnect")
+	}
+
+	waitTestUsersLoaded(t, rc, evCh)
+
+	return rc, evCh, onConnectCh, connCh
+}
+
+func collectUntilReconnect(t *testing.T, evCh <-chan *bridge.Event) []*bridge.ChannelMessageEvent {
+	t.Helper()
+
+	var (
+		msgEvents []*bridge.ChannelMessageEvent
+		deadline  = time.After(5 * time.Second)
+	)
+
+	for {
+		select {
+		case ev := <-evCh:
+			switch data := ev.Data.(type) {
+			case *bridge.ReconnectEvent:
+				return msgEvents
+			case *bridge.ChannelMessageEvent:
+				msgEvents = append(msgEvents, data)
+			case *bridge.ChannelAddEvent:
+				t.Fatalf("unexpected old system join event replayed: %+v", data)
+			}
+		case <-deadline:
+			t.Fatal("timed out waiting for ReconnectEvent after brief disconnect")
+		}
+	}
+}
+
+func TestRocketChatReconnectSyncSkipsOldUpdatedMessagesAndKeepsMemberCache(t *testing.T) {
+	var (
+		memberCalls atomic.Int32
+		syncCalls   atomic.Int32
+	)
+
+	now := time.Now().UTC()
+	oldTS := now.Add(-30 * 24 * time.Hour).Format(time.RFC3339Nano)
+	oldEditTS := now.Add(-48 * time.Hour).Format(time.RFC3339Nano)
+	nowTS := now.Add(time.Second).Format(time.RFC3339Nano)
+
+	rc, evCh, onConnectCh, connCh := newControllableTestBridge(t, "", func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/channels.members":
+			memberCalls.Add(1)
+			writeJSON(t, w, map[string]any{
+				testFieldSuccess: true,
+				"total":          2,
+				"members": []map[string]any{
+					{testFieldID: testUserMeID, testFieldUsername: testUserMeNick, testFieldName: testUserMeName},
+					{testFieldID: testUserAliceID, testFieldUsername: testUserAlice, testFieldName: "AliceDev"},
+				},
+			})
+		case "/api/v1/channels.roles":
+			writeJSON(t, w, map[string]any{testFieldSuccess: true, testFieldRoles: []map[string]any{}})
+		case "/api/v1/chat.syncMessages":
+			syncCalls.Add(1)
+
+			if r.URL.Query().Get("roomId") != testGenRoomID {
+				writeJSON(t, w, map[string]any{testFieldSuccess: true, "result": map[string]any{"updated": []any{}, "deleted": []any{}}})
+
+				return
+			}
+
+			writeJSON(t, w, map[string]any{
+				testFieldSuccess: true,
+				"result": map[string]any{
+					"updated": []map[string]any{
+						{
+							testFieldID:  "oldRoot1234567890",
+							testFieldRID: testGenRoomID,
+							testFieldMsg: "six week old thread parent",
+							"ts":         oldTS,
+							"_updatedAt": nowTS,
+							"tcount":     1,
+							"u":          map[string]any{testFieldID: testUserAliceID, testFieldUsername: testUserAlice},
+						},
+						{
+							testFieldID:  "oldEdited12345678",
+							testFieldRID: testGenRoomID,
+							testFieldMsg: "edited two days ago then reacted",
+							"ts":         oldTS,
+							"editedAt":   oldEditTS,
+							"_updatedAt": nowTS,
+							"u":          map[string]any{testFieldID: testUserAliceID, testFieldUsername: testUserAlice},
+						},
+						{
+							testFieldID:  "oldSys12345678901",
+							testFieldRID: testGenRoomID,
+							testFieldMsg: testUserAlice,
+							"t":          "uj",
+							"ts":         oldTS,
+							"_updatedAt": nowTS,
+							"u":          map[string]any{testFieldID: testUserAliceID, testFieldUsername: testUserAlice},
+						},
+						{
+							testFieldID:  "oldEditedNow12345",
+							testFieldRID: testGenRoomID,
+							testFieldMsg: "edited while disconnected",
+							"ts":         oldTS,
+							"editedAt":   nowTS,
+							"_updatedAt": nowTS,
+							"u":          map[string]any{testFieldID: testUserAliceID, testFieldUsername: testUserAlice},
+						},
+						{
+							testFieldID:  "newReply123456789",
+							testFieldRID: testGenRoomID,
+							testFieldMsg: "fresh reply in thread",
+							"ts":         nowTS,
+							"_updatedAt": nowTS,
+							"tmid":       "oldRoot1234567890",
+							"u":          map[string]any{testFieldID: testUserAliceID, testFieldUsername: testUserAlice},
+						},
+					},
+					"deleted": []any{},
+				},
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	})
+
+	// Populate roomMembers cache before disconnecting.
+	_, err := rc.GetChannelUsers(t.Context(), testGenRoomID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	assert.Equal(t, int32(1), memberCalls.Load())
+
+	// Force a brief WebSocket drop to trigger reconnect recovery.
+	firstConn := <-connCh
+	_ = firstConn.close()
+
+	msgEvents := collectUntilReconnect(t, evCh)
+
+	assert.GreaterOrEqual(t, syncCalls.Load(), int32(1), "brief reconnect should use chat.syncMessages")
+
+	// Brief reconnect must NOT trigger a second onConnect (channel sync).
+	select {
+	case <-onConnectCh:
+		t.Fatal("brief reconnect below HeavySyncThreshold must not trigger onConnect")
+	case <-time.After(150 * time.Millisecond):
+	}
+
+	if assert.Len(t, msgEvents, 2) {
+		assert.Equal(t, "oldEditedNow12345", msgEvents[0].MessageID)
+		assert.Equal(t, "post_edited", msgEvents[0].Event)
+		assert.Equal(t, "newReply123456789", msgEvents[1].MessageID)
+		assert.Empty(t, msgEvents[1].Event)
+		assert.Equal(t, "oldRoot1234567890", msgEvents[1].ParentID)
+	}
+
+	// The skipped old thread root should still be cached for reply context lookups.
+	cachedRoot, ok := rc.rc.CachedMessage("oldRoot1234567890")
+	assert.True(t, ok)
+
+	if ok {
+		assert.Equal(t, "six week old thread parent", cachedRoot.Text)
+	}
+
+	// Room member cache must remain intact after a brief reconnect.
+	_, err = rc.GetChannelUsers(t.Context(), testGenRoomID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	assert.Equal(t, int32(1), memberCalls.Load())
+}
+
+func TestRocketChatForceSyncOnReconnectSkipsSyncMessagesAndTriggersOnConnect(t *testing.T) {
+	var (
+		memberCalls atomic.Int32
+		syncCalls   atomic.Int32
+	)
+
+	rc, evCh, onConnectCh, connCh := newControllableTestBridge(t, "[rocketchat]\nForceSyncOnReconnect = true\n", func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/channels.members":
+			memberCalls.Add(1)
+			writeJSON(t, w, map[string]any{
+				testFieldSuccess: true,
+				"total":          1,
+				"members": []map[string]any{
+					{testFieldID: testUserMeID, testFieldUsername: testUserMeNick, testFieldName: testUserMeName},
+				},
+			})
+		case "/api/v1/channels.roles":
+			writeJSON(t, w, map[string]any{testFieldSuccess: true, testFieldRoles: []map[string]any{}})
+		case "/api/v1/chat.syncMessages":
+			syncCalls.Add(1)
+			writeJSON(t, w, map[string]any{testFieldSuccess: true, "result": map[string]any{"updated": []any{}, "deleted": []any{}}})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	})
+
+	_, err := rc.GetChannelUsers(t.Context(), testGenRoomID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	assert.Equal(t, int32(1), memberCalls.Load())
+
+	firstConn := <-connCh
+	_ = firstConn.close()
+
+	select {
+	case ev := <-evCh:
+		assert.IsType(t, &bridge.ReconnectEvent{}, ev.Data)
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for ReconnectEvent")
+	}
+
+	select {
+	case <-onConnectCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("expected onConnect on ForceSyncOnReconnect")
+	}
+
+	assert.Equal(t, int32(0), syncCalls.Load(), "ForceSyncOnReconnect must skip chat.syncMessages so history replay handles missed messages")
+
+	// Member cache should have been invalidated for heavy/forced reconnect.
+	_, err = rc.GetChannelUsers(t.Context(), testGenRoomID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	assert.Equal(t, int32(2), memberCalls.Load())
+}
+
+func TestRocketChatLiveStreamSkipsUnseenThreadRootUpdate(t *testing.T) {
+	rc, evCh, _, connCh := newControllableTestBridge(t, "", nil)
+
+	conn := <-connCh
+	nowTS := time.Now().UTC().Format(time.RFC3339Nano)
+
+	// Rocket.Chat broadcasts the updated thread root (tcount > 0) alongside a live thread reply.
+	err := conn.writeJSON(map[string]any{
+		testFieldMsg: "changed",
+		"collection": "stream-room-messages",
+		"fields": map[string]any{
+			"eventName": "__my_messages__",
+			"args": []any{
+				map[string]any{
+					testFieldID:  "preLoginRoot12345",
+					testFieldRID: testGenRoomID,
+					testFieldMsg: "ancient thread root",
+					"ts":         testTS1,
+					"tcount":     2,
+					"u":          map[string]any{testFieldID: testUserAliceID, testFieldUsername: testUserAlice},
+				},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	err = conn.writeJSON(map[string]any{
+		testFieldMsg: "changed",
+		"collection": "stream-room-messages",
+		"fields": map[string]any{
+			"eventName": "__my_messages__",
+			"args": []any{
+				map[string]any{
+					testFieldID:  "liveReply12345678",
+					testFieldRID: testGenRoomID,
+					testFieldMsg: "live reply text",
+					"ts":         nowTS,
+					"tmid":       "preLoginRoot12345",
+					"u":          map[string]any{testFieldID: testUserAliceID, testFieldUsername: testUserAlice},
+				},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	select {
+	case ev := <-evCh:
+		msgEv, ok := ev.Data.(*bridge.ChannelMessageEvent)
+		if !assert.True(t, ok, "expected ChannelMessageEvent, got %T", ev.Data) {
+			return
+		}
+
+		assert.Equal(t, "liveReply12345678", msgEv.MessageID)
+		assert.Equal(t, "preLoginRoot12345", msgEv.ParentID)
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for live thread reply event")
+	}
+
+	cachedRoot, ok := rc.rc.CachedMessage("preLoginRoot12345")
+	assert.True(t, ok)
+
+	if ok {
+		assert.Equal(t, "ancient thread root", cachedRoot.Text)
 	}
 }
