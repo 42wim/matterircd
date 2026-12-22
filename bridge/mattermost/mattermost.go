@@ -69,7 +69,11 @@ type Mattermost struct {
 	channelOrder channelOrderer
 }
 
-const maxPendingChannelTurns = 256
+const (
+	maxPendingChannelTurns = 256
+	maxWorkersPerChannel   = 2
+	maxChannelWorkBacklog  = maxPendingChannelTurns
+)
 
 type channelOrderer struct {
 	mu       sync.Mutex
@@ -77,11 +81,37 @@ type channelOrderer struct {
 }
 
 type channelQueue struct {
-	head       *channelTurn
-	tail       *channelTurn
-	readyCount int
-	draining   bool
-	spaceCh    chan struct{}
+	head          *channelTurn
+	tail          *channelTurn
+	readyCount    int
+	draining      bool
+	spaceCh       chan struct{}
+	activeWorkers int
+	backlog       []wsWorkItem
+	backlogSpace  chan struct{}
+}
+
+func (q *channelQueue) isIdleLocked() bool {
+	return q.head == nil && !q.draining && q.activeWorkers == 0 && len(q.backlog) == 0
+}
+
+func (q *channelQueue) signalBacklogSpaceLocked() {
+	if q.backlogSpace != nil {
+		close(q.backlogSpace)
+		q.backlogSpace = nil
+	}
+}
+
+func (q *channelQueue) drainBacklogLocked(dst []wsWorkItem) []wsWorkItem {
+	if len(q.backlog) > 0 {
+		dst = append(dst, q.backlog...)
+		clear(q.backlog)
+		q.backlog = nil
+	}
+
+	q.signalBacklogSpaceLocked()
+
+	return dst
 }
 
 type channelTurn struct {
@@ -104,13 +134,15 @@ type wsWorkItem struct {
 	turn *channelTurn
 }
 
-func (o *channelOrderer) acquire(channelID string, done <-chan struct{}, emit func(context.Context, *bridge.Event)) *channelTurn {
-	if channelID == "" {
-		return nil
+func (w wsWorkItem) channelID() string {
+	if w.turn == nil {
+		return ""
 	}
 
-	o.mu.Lock()
+	return w.turn.channelID
+}
 
+func (o *channelOrderer) acquireLocked(channelID string, done <-chan struct{}, emit func(context.Context, *bridge.Event)) (*channelQueue, *channelTurn) {
 	if o.channels == nil {
 		o.channels = make(map[string]*channelQueue)
 	}
@@ -138,9 +170,181 @@ func (o *channelOrderer) acquire(channelID string, done <-chan struct{}, emit fu
 
 	q.tail = t
 
+	return q, t
+}
+
+func (o *channelOrderer) acquire(channelID string, done <-chan struct{}, emit func(context.Context, *bridge.Event)) *channelTurn {
+	if channelID == "" {
+		return nil
+	}
+
+	o.mu.Lock()
+	_, t := o.acquireLocked(channelID, done, emit)
 	o.mu.Unlock()
 
 	return t
+}
+
+func (o *channelOrderer) enqueueWork(
+	ctx context.Context,
+	quitChan <-chan struct{},
+	channelID string,
+	msg *matterclient.Message,
+	done <-chan struct{},
+	emit func(context.Context, *bridge.Event),
+) (wsWorkItem, bool, bool) {
+	var ctxDone <-chan struct{}
+	if ctx != nil {
+		ctxDone = ctx.Done()
+	}
+
+	o.mu.Lock()
+
+	for {
+		q := o.channels[channelID]
+		if q == nil || q.activeWorkers < maxWorkersPerChannel || len(q.backlog) < maxChannelWorkBacklog {
+			break
+		}
+
+		if q.backlogSpace == nil {
+			q.backlogSpace = make(chan struct{})
+		}
+
+		spaceCh := q.backlogSpace
+		o.mu.Unlock()
+
+		select {
+		case <-spaceCh:
+		case <-quitChan:
+			return wsWorkItem{}, false, false
+		case <-ctxDone:
+			return wsWorkItem{}, false, false
+		case <-done:
+			return wsWorkItem{}, false, false
+		}
+
+		o.mu.Lock()
+	}
+
+	if ctx != nil && ctx.Err() != nil {
+		o.mu.Unlock()
+
+		return wsWorkItem{}, false, false
+	}
+
+	q, turn := o.acquireLocked(channelID, done, emit)
+	item := wsWorkItem{msg: msg, turn: turn}
+
+	if q.activeWorkers < maxWorkersPerChannel {
+		q.activeWorkers++
+		o.mu.Unlock()
+
+		return item, true, true
+	}
+
+	q.backlog = append(q.backlog, item)
+	o.mu.Unlock()
+
+	return wsWorkItem{}, false, true
+}
+
+func (o *channelOrderer) nextChannelWork(ctx context.Context, quitChan <-chan struct{}, channelID string) (wsWorkItem, bool) {
+	if channelID == "" {
+		return wsWorkItem{}, false
+	}
+
+	shuttingDown := ctx != nil && ctx.Err() != nil
+	if !shuttingDown && quitChan != nil {
+		select {
+		case <-quitChan:
+			shuttingDown = true
+		default:
+		}
+	}
+
+	o.mu.Lock()
+
+	q := o.channels[channelID]
+	if q == nil {
+		o.mu.Unlock()
+
+		return wsWorkItem{}, false
+	}
+
+	if !shuttingDown && len(q.backlog) > 0 {
+		next := q.backlog[0]
+		q.backlog[0] = wsWorkItem{}
+		q.backlog = q.backlog[1:]
+
+		if len(q.backlog) == 0 {
+			q.backlog = nil
+		}
+
+		q.signalBacklogSpaceLocked()
+		o.mu.Unlock()
+
+		return next, true
+	}
+
+	if q.activeWorkers > 0 {
+		q.activeWorkers--
+	}
+
+	var canceled []wsWorkItem
+	if shuttingDown {
+		canceled = q.drainBacklogLocked(nil)
+	}
+
+	if q.isIdleLocked() {
+		delete(o.channels, channelID)
+	}
+
+	o.mu.Unlock()
+
+	for _, item := range canceled {
+		item.turn.cancel()
+	}
+
+	return wsWorkItem{}, false
+}
+
+func (o *channelOrderer) releaseChannelWorker(channelID string) {
+	if channelID == "" {
+		return
+	}
+
+	o.mu.Lock()
+
+	if q := o.channels[channelID]; q != nil {
+		if q.activeWorkers > 0 {
+			q.activeWorkers--
+		}
+
+		if q.isIdleLocked() {
+			delete(o.channels, channelID)
+		}
+	}
+
+	o.mu.Unlock()
+}
+
+func (o *channelOrderer) cancelAllBacklogs() {
+	var canceled []wsWorkItem
+
+	o.mu.Lock()
+
+	for channelID, q := range o.channels {
+		canceled = q.drainBacklogLocked(canceled)
+		if q.isIdleLocked() {
+			delete(o.channels, channelID)
+		}
+	}
+
+	o.mu.Unlock()
+
+	for _, item := range canceled {
+		item.turn.cancel()
+	}
 }
 
 func (t *channelTurn) cancel() {
@@ -308,7 +512,7 @@ func (o *channelOrderer) drainLocked(q *channelQueue, channelID string) {
 
 	q.draining = false
 
-	if q.head == nil && o.channels[channelID] == q {
+	if q.isIdleLocked() && o.channels[channelID] == q {
 		delete(o.channels, channelID)
 	}
 
@@ -337,7 +541,7 @@ func emitTurnEvents(ctx context.Context, done <-chan struct{}, emit func(context
 	}
 }
 
-func postEventChannelID(rmsg *model.WebSocketEvent) string {
+func wsEventChannelID(rmsg *model.WebSocketEvent) string {
 	if rmsg == nil {
 		return ""
 	}
@@ -351,33 +555,69 @@ func postEventChannelID(rmsg *model.WebSocketEvent) string {
 		return chID
 	}
 
-	switch post := wsData["post"].(type) {
-	case *model.Post:
-		if post != nil {
-			return post.ChannelId
-		}
-	case string:
-		if post != "" {
-			var partial struct {
-				ChannelID string `json:"channel_id"`
-			}
-
-			err := json.Unmarshal([]byte(post), &partial)
-			if err == nil {
-				return partial.ChannelID
-			}
+	for _, key := range [3]string{"post", "reaction", "channel"} {
+		if chID := wsDataChannelID(key, wsData[key]); chID != "" {
+			return chID
 		}
 	}
 
 	return ""
 }
 
-func isOrderedPostEvent(eventType model.WebsocketEventType) bool {
+func wsDataChannelID(key string, raw any) string {
+	switch v := raw.(type) {
+	case *model.Post:
+		if v != nil {
+			return v.ChannelId
+		}
+	case *model.Reaction:
+		if v != nil {
+			return v.ChannelId
+		}
+	case *model.Channel:
+		if v != nil {
+			return v.Id
+		}
+	case string:
+		if v == "" {
+			return ""
+		}
+
+		var partial struct {
+			ID        string `json:"id"`
+			ChannelID string `json:"channel_id"`
+		}
+
+		err := json.Unmarshal([]byte(v), &partial)
+		if err != nil {
+			return ""
+		}
+
+		if key == "channel" {
+			return partial.ID
+		}
+
+		return partial.ChannelID
+	}
+
+	return ""
+}
+
+func isOrderedChannelEvent(eventType model.WebsocketEventType) bool {
 	switch eventType {
 	case model.WebsocketEventPosted,
 		model.WebsocketEventPostEdited,
 		model.WebsocketEventPostDeleted,
-		model.WebsocketEventEphemeralMessage:
+		model.WebsocketEventEphemeralMessage,
+		model.WebsocketEventReactionAdded,
+		model.WebsocketEventReactionRemoved,
+		model.WebsocketEventUserAdded,
+		model.WebsocketEventUserRemoved,
+		model.WebsocketEventChannelCreated,
+		model.WebsocketEventGroupAdded,
+		model.WebsocketEventChannelDeleted,
+		model.WebsocketEventChannelRestored,
+		model.WebsocketEventChannelUpdated:
 		return true
 	default:
 		return false
@@ -867,7 +1107,21 @@ func (m *Mattermost) loginToMattermost(ctx context.Context, ourlog *logrus.Logge
 	return mc, nil
 }
 
+func orderedEventChannelID(message *matterclient.Message) string {
+	if !isOrderedChannelEvent(message.Raw.EventType()) {
+		return ""
+	}
+
+	if message.Post != nil && message.Post.ChannelId != "" {
+		return message.Post.ChannelId
+	}
+
+	return wsEventChannelID(message.Raw)
+}
+
 func (m *Mattermost) dispatchWsMessages(ctx context.Context, quitChan <-chan struct{}, workChan chan<- wsWorkItem) {
+	defer m.channelOrder.cancelAllBacklogs()
+
 	for {
 		select {
 		case <-quitChan:
@@ -879,37 +1133,38 @@ func (m *Mattermost) dispatchWsMessages(ctx context.Context, quitChan <-chan str
 				continue
 			}
 
-			var turn *channelTurn
+			item := wsWorkItem{msg: message}
 
-			if isOrderedPostEvent(message.Raw.EventType()) {
-				channelID := ""
-				if message.Post != nil {
-					channelID = message.Post.ChannelId
+			if channelID := orderedEventChannelID(message); channelID != "" {
+				var dispatchNow, ok bool
+
+				item, dispatchNow, ok = m.channelOrder.enqueueWork(ctx, quitChan, channelID, message, m.done, m.sendEventContext)
+				if !ok {
+					return
 				}
 
-				if channelID == "" {
-					channelID = postEventChannelID(message.Raw)
-				}
-
-				if channelID != "" {
-					turn = m.channelOrder.acquire(channelID, m.done, m.sendEventContext)
+				if !dispatchNow {
+					continue
 				}
 			}
 
 			select {
-			case workChan <- wsWorkItem{msg: message, turn: turn}:
+			case workChan <- item:
 			case <-quitChan:
-				turn.cancel()
+				item.turn.cancel()
+				m.channelOrder.releaseChannelWorker(item.channelID())
+
 				return
 			case <-ctx.Done():
-				turn.cancel()
+				item.turn.cancel()
+				m.channelOrder.releaseChannelWorker(item.channelID())
+
 				return
 			}
 		}
 	}
 }
 
-//nolint:cyclop,funlen,gocognit,gocyclo
 func (m *Mattermost) handleWsMessage(ctx context.Context, quitChan chan struct{}, workChan <-chan wsWorkItem, logger *logrus.Entry) {
 	for {
 		logger.Trace("in handleWsMessage")
@@ -922,82 +1177,104 @@ func (m *Mattermost) handleWsMessage(ctx context.Context, quitChan chan struct{}
 			logger.Trace("exiting handleWsMessage, context done")
 			return
 		case item := <-workChan:
-			message := item.msg
-			eventType := message.Raw.EventType()
+			channelID := item.channelID()
 
-			logLevel := logrus.DebugLevel
+			for {
+				m.processWsWorkItem(ctx, item, logger)
 
-			switch eventType {
-			case model.WebsocketEventTyping,
-				model.WebsocketEventUserUpdated,
-				model.WebsocketEventMultipleChannelsViewed,
-				model.WebsocketEventPreferencesChanged,
-				model.WebsocketEventSidebarCategoryUpdated:
-				logLevel = logrus.TraceLevel
-			}
-
-			if logger.Logger.IsLevelEnabled(logLevel) { //nolint:nestif
-				userInfo := ""
-				data := message.Raw.GetData()
-
-				if userPtr, ok := data["user"].(*model.User); ok {
-					if userPtr.Username != "" {
-						userInfo = " [User: " + userPtr.Username + " (ID: " + userPtr.Id + ")]"
-					}
-				} else if userStr, ok := data["user"].(string); ok && userStr != "" {
-					var summary model.User
-
-					_ = json.Unmarshal([]byte(userStr), &summary)
-					if summary.Username != "" {
-						userInfo = " [User: " + summary.Username + " (ID: " + summary.Id + ")]"
-					}
-				} else if userID, ok := data["user_id"].(string); ok && userID != "" {
-					userInfo = " [UserID: " + userID + "]"
+				if channelID == "" {
+					break
 				}
 
-				if logLevel == logrus.TraceLevel {
-					logger.Tracef("WsRecvr%s: %#v", userInfo, message.Raw)
-				} else {
-					logger.Debugf("WsRcvr%s: %#v", userInfo, message.Raw)
-				}
+				var hasMore bool
 
-				if logger.Logger.IsLevelEnabled(logrus.TraceLevel) {
-					logger.Tracef("%s %s", userInfo, spew.Sdump(message))
+				item, hasMore = m.channelOrder.nextChannelWork(ctx, quitChan, channelID)
+				if !hasMore {
+					break
 				}
-			}
-
-			switch eventType {
-			case model.WebsocketEventConfigChanged:
-				m.handleConfigChangedEvent(message.Raw, logger)
-			case model.WebsocketEventPosted,
-				model.WebsocketEventPostEdited,
-				model.WebsocketEventPostDeleted,
-				model.WebsocketEventEphemeralMessage:
-				m.handleWsActionPost(ctx, message.Raw, message.Post, item.turn, logger)
-			case model.WebsocketEventUserRemoved:
-				m.handleWsActionUserRemoved(ctx, message.Raw, logger)
-			case model.WebsocketEventUserAdded:
-				m.handleWsActionUserAdded(ctx, message.Raw, logger)
-			case model.WebsocketEventChannelCreated, model.WebsocketEventGroupAdded:
-				m.handleWsActionChannelCreated(message.Raw, logger)
-			case model.WebsocketEventChannelDeleted:
-				m.handleWsActionChannelDeleted(message.Raw, logger)
-			case model.WebsocketEventChannelRestored:
-				m.handleWsActionChannelCreated(message.Raw, logger)
-			case model.WebsocketEventChannelUpdated:
-				m.handleWsActionChannelUpdated(ctx, message.Raw, logger)
-			case model.WebsocketEventUserUpdated:
-				m.handleWsActionUserUpdated(message.Raw, logger)
-			case model.WebsocketEventStatusChange:
-				m.handleStatusChangeEvent(message.Raw)
-			case model.WebsocketEventReactionAdded, model.WebsocketEventReactionRemoved:
-				m.handleReactionEvent(ctx, message.Raw, logger)
-			case model.WebsocketEventLeaveTeam:
-				m.handleWsActionLeaveTeam(ctx, message.Raw, logger)
-			case model.WebsocketEventTyping:
-				m.handleTypingEvent(ctx, message.Raw, logger)
 			}
 		}
+	}
+}
+
+//nolint:cyclop,funlen,gocyclo
+func (m *Mattermost) processWsWorkItem(ctx context.Context, item wsWorkItem, logger *logrus.Entry) {
+	defer item.turn.cancel()
+
+	message := item.msg
+	eventType := message.Raw.EventType()
+
+	logLevel := logrus.DebugLevel
+
+	switch eventType {
+	case model.WebsocketEventTyping,
+		model.WebsocketEventUserUpdated,
+		model.WebsocketEventMultipleChannelsViewed,
+		model.WebsocketEventPreferencesChanged,
+		model.WebsocketEventSidebarCategoryUpdated:
+		logLevel = logrus.TraceLevel
+	}
+
+	if logger.Logger.IsLevelEnabled(logLevel) { //nolint:nestif
+		userInfo := ""
+		data := message.Raw.GetData()
+
+		if userPtr, ok := data["user"].(*model.User); ok {
+			if userPtr.Username != "" {
+				userInfo = " [User: " + userPtr.Username + " (ID: " + userPtr.Id + ")]"
+			}
+		} else if userStr, ok := data["user"].(string); ok && userStr != "" {
+			var summary model.User
+
+			_ = json.Unmarshal([]byte(userStr), &summary)
+			if summary.Username != "" {
+				userInfo = " [User: " + summary.Username + " (ID: " + summary.Id + ")]"
+			}
+		} else if userID, ok := data["user_id"].(string); ok && userID != "" {
+			userInfo = " [UserID: " + userID + "]"
+		}
+
+		if logLevel == logrus.TraceLevel {
+			logger.Tracef("WsRecvr%s: %#v", userInfo, message.Raw)
+		} else {
+			logger.Debugf("WsRcvr%s: %#v", userInfo, message.Raw)
+		}
+
+		if logger.Logger.IsLevelEnabled(logrus.TraceLevel) {
+			logger.Tracef("%s %s", userInfo, spew.Sdump(message))
+		}
+	}
+
+	switch eventType {
+	case model.WebsocketEventConfigChanged:
+		m.handleConfigChangedEvent(message.Raw, logger)
+	case model.WebsocketEventPosted,
+		model.WebsocketEventPostEdited,
+		model.WebsocketEventPostDeleted,
+		model.WebsocketEventEphemeralMessage:
+		m.handleWsActionPost(ctx, message.Raw, message.Post, item.turn, logger)
+	case model.WebsocketEventUserRemoved:
+		m.handleWsActionUserRemoved(ctx, message.Raw, item.turn, logger)
+	case model.WebsocketEventUserAdded:
+		m.handleWsActionUserAdded(ctx, message.Raw, item.turn, logger)
+	case model.WebsocketEventChannelCreated, model.WebsocketEventGroupAdded:
+		m.handleWsActionChannelCreated(ctx, message.Raw, item.turn, logger)
+	case model.WebsocketEventChannelDeleted:
+		m.handleWsActionChannelDeleted(ctx, message.Raw, item.turn, logger)
+	case model.WebsocketEventChannelRestored:
+		m.handleWsActionChannelCreated(ctx, message.Raw, item.turn, logger)
+	case model.WebsocketEventChannelUpdated:
+		m.handleWsActionChannelUpdated(ctx, message.Raw, item.turn, logger)
+	case model.WebsocketEventUserUpdated:
+		m.handleWsActionUserUpdated(message.Raw, logger)
+	case model.WebsocketEventStatusChange:
+		m.handleStatusChangeEvent(message.Raw)
+	case model.WebsocketEventReactionAdded, model.WebsocketEventReactionRemoved:
+		m.handleReactionEvent(ctx, message.Raw, item.turn, logger)
+	case model.WebsocketEventLeaveTeam:
+		m.handleWsActionLeaveTeam(ctx, message.Raw, logger)
+	case model.WebsocketEventTyping:
+		m.handleTypingEvent(ctx, message.Raw, logger)
 	}
 }
 
@@ -2563,7 +2840,9 @@ func (m *Mattermost) buildJoinLeaveEvent(ctx context.Context, data *model.Post, 
 	return nil
 }
 
-func (m *Mattermost) handleWsActionUserAdded(ctx context.Context, rmsg *model.WebSocketEvent, logger *logrus.Entry) {
+func (m *Mattermost) handleWsActionUserAdded(ctx context.Context, rmsg *model.WebSocketEvent, turn *channelTurn, logger *logrus.Entry) {
+	defer turn.cancel()
+
 	logger.Trace("in handleWsActionUserAdded")
 
 	userID, ok := rmsg.GetData()["user_id"].(string)
@@ -2590,10 +2869,12 @@ func (m *Mattermost) handleWsActionUserAdded(ctx context.Context, rmsg *model.We
 		},
 	}
 
-	m.sendEvent(event)
+	m.commitEvents(ctx, turn, event)
 }
 
-func (m *Mattermost) handleWsActionUserRemoved(ctx context.Context, rmsg *model.WebSocketEvent, logger *logrus.Entry) {
+func (m *Mattermost) handleWsActionUserRemoved(ctx context.Context, rmsg *model.WebSocketEvent, turn *channelTurn, logger *logrus.Entry) {
+	defer turn.cancel()
+
 	wsData := rmsg.GetData()
 
 	userID, ok := wsData["user_id"].(string)
@@ -2627,7 +2908,7 @@ func (m *Mattermost) handleWsActionUserRemoved(ctx context.Context, rmsg *model.
 		},
 	}
 
-	m.sendEvent(event)
+	m.commitEvents(ctx, turn, event)
 }
 
 func (m *Mattermost) handleWsActionUserUpdated(rmsg *model.WebSocketEvent, logger *logrus.Entry) {
@@ -2667,7 +2948,9 @@ func (m *Mattermost) handleWsActionUserUpdated(rmsg *model.WebSocketEvent, logge
 	m.sendEvent(event)
 }
 
-func (m *Mattermost) handleWsActionChannelCreated(rmsg *model.WebSocketEvent, logger *logrus.Entry) {
+func (m *Mattermost) handleWsActionChannelCreated(ctx context.Context, rmsg *model.WebSocketEvent, turn *channelTurn, logger *logrus.Entry) {
+	defer turn.cancel()
+
 	logger.Trace("in handleWsActionChannelCreated")
 
 	channelID, ok := rmsg.GetData()["channel_id"].(string)
@@ -2701,10 +2984,12 @@ func (m *Mattermost) handleWsActionChannelCreated(rmsg *model.WebSocketEvent, lo
 		},
 	}
 
-	m.sendEvent(event)
+	m.commitEvents(ctx, turn, event)
 }
 
-func (m *Mattermost) handleWsActionChannelDeleted(rmsg *model.WebSocketEvent, logger *logrus.Entry) {
+func (m *Mattermost) handleWsActionChannelDeleted(ctx context.Context, rmsg *model.WebSocketEvent, turn *channelTurn, logger *logrus.Entry) {
+	defer turn.cancel()
+
 	logger.Trace("in handleWsActionChannelDeleted")
 
 	channelID, ok := rmsg.GetData()["channel_id"].(string)
@@ -2719,7 +3004,7 @@ func (m *Mattermost) handleWsActionChannelDeleted(rmsg *model.WebSocketEvent, lo
 		},
 	}
 
-	m.sendEvent(event)
+	m.commitEvents(ctx, turn, event)
 }
 
 func (m *Mattermost) handleStatusChangeEvent(rmsg *model.WebSocketEvent) {
@@ -2747,7 +3032,9 @@ func (m *Mattermost) handleStatusChangeEvent(rmsg *model.WebSocketEvent) {
 }
 
 //nolint:funlen
-func (m *Mattermost) handleReactionEvent(ctx context.Context, rmsg *model.WebSocketEvent, logger *logrus.Entry) {
+func (m *Mattermost) handleReactionEvent(ctx context.Context, rmsg *model.WebSocketEvent, turn *channelTurn, logger *logrus.Entry) {
+	defer turn.cancel()
+
 	reactionData, ok := rmsg.GetData()["reaction"].(string)
 	if !ok {
 		return
@@ -2777,7 +3064,7 @@ func (m *Mattermost) handleReactionEvent(ctx context.Context, rmsg *model.WebSoc
 
 	channelType := ""
 
-	channelID := broadcastOf(rmsg).ChannelId
+	channelID := cmp.Or(broadcastOf(rmsg).ChannelId, reaction.ChannelId)
 	if channelID == "" {
 		return
 	}
@@ -2857,7 +3144,7 @@ func (m *Mattermost) handleReactionEvent(ctx context.Context, rmsg *model.WebSoc
 		}
 	}
 
-	m.sendEvent(event)
+	m.commitEvents(ctx, turn, event)
 }
 
 func (m *Mattermost) GetTeamName(ctx context.Context, teamID string) string {
@@ -3029,7 +3316,9 @@ func Decode(input any, output any) error {
 	return decoder.Decode(input)
 }
 
-func (m *Mattermost) handleWsActionChannelUpdated(ctx context.Context, rmsg *model.WebSocketEvent, logger *logrus.Entry) {
+func (m *Mattermost) handleWsActionChannelUpdated(ctx context.Context, rmsg *model.WebSocketEvent, turn *channelTurn, logger *logrus.Entry) {
+	defer turn.cancel()
+
 	logger.Trace("in handleWsActionChannelUpdated")
 
 	channelStr, ok := rmsg.GetData()["channel"].(string)
@@ -3061,7 +3350,7 @@ func (m *Mattermost) handleWsActionChannelUpdated(ctx context.Context, rmsg *mod
 		return
 	}
 
-	m.sendEvent(&bridge.Event{
+	m.commitEvents(ctx, turn, &bridge.Event{
 		Type: "channel_update",
 		Data: &bridge.ChannelUpdateEvent{
 			ChannelID:   updatedChannel.Id,

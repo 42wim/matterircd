@@ -15,6 +15,7 @@ import (
 
 	"github.com/42wim/matterircd/bridge"
 	"github.com/42wim/matterircd/config"
+	lru "github.com/hashicorp/golang-lru/v2"
 	"github.com/matterbridge/matterclient"
 	"github.com/mattermost/mattermost/server/public/model"
 	"github.com/sirupsen/logrus"
@@ -262,13 +263,69 @@ func TestPostEventChannelIDFallback(t *testing.T) {
 	ev := model.NewWebSocketEvent(model.WebsocketEventPosted, "", "", "user1", nil, "")
 	ev.Add("post", string(rawPost))
 
-	assert.Equal(t, testChannelID, postEventChannelID(ev))
+	assert.Equal(t, testChannelID, wsEventChannelID(ev))
 
 	// Explicit broadcast channel_id takes precedence.
 	evWithBroadcast := model.NewWebSocketEvent(model.WebsocketEventPosted, "", "broadcast-ch", "", nil, "")
 	evWithBroadcast.Add("post", string(rawPost))
 
-	assert.Equal(t, "broadcast-ch", postEventChannelID(evWithBroadcast))
+	assert.Equal(t, "broadcast-ch", wsEventChannelID(evWithBroadcast))
+
+	// Reaction JSON payload fallback when broadcast channel_id is empty.
+	rawReaction, err := json.Marshal(&model.Reaction{PostId: "p1", ChannelId: "react-ch", EmojiName: "thumbsup"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	evReact := model.NewWebSocketEvent(model.WebsocketEventReactionAdded, "", "", "", nil, "")
+	evReact.Add("reaction", string(rawReaction))
+	assert.Equal(t, "react-ch", wsEventChannelID(evReact))
+
+	evReactPtr := model.NewWebSocketEvent(model.WebsocketEventReactionRemoved, "", "", "", nil, "")
+	evReactPtr.Add("reaction", &model.Reaction{PostId: "p1", ChannelId: "react-ptr-ch"})
+	assert.Equal(t, "react-ptr-ch", wsEventChannelID(evReactPtr))
+
+	// Channel JSON and pointer fallback for channel_updated / channel_created.
+	rawCh, err := json.Marshal(&model.Channel{Id: "upd-ch", Name: "general"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	evCh := model.NewWebSocketEvent(model.WebsocketEventChannelUpdated, "", "", "", nil, "")
+	evCh.Add("channel", string(rawCh))
+	assert.Equal(t, "upd-ch", wsEventChannelID(evCh))
+
+	evChPtr := model.NewWebSocketEvent(model.WebsocketEventChannelCreated, "", "", "", nil, "")
+	evChPtr.Add("channel", &model.Channel{Id: "ptr-ch"})
+	assert.Equal(t, "ptr-ch", wsEventChannelID(evChPtr))
+
+	// Verify all 13 channel-scoped WS event types are ordered and non-channel events are not.
+	for _, evType := range []model.WebsocketEventType{
+		model.WebsocketEventPosted,
+		model.WebsocketEventPostEdited,
+		model.WebsocketEventPostDeleted,
+		model.WebsocketEventEphemeralMessage,
+		model.WebsocketEventReactionAdded,
+		model.WebsocketEventReactionRemoved,
+		model.WebsocketEventUserAdded,
+		model.WebsocketEventUserRemoved,
+		model.WebsocketEventChannelCreated,
+		model.WebsocketEventGroupAdded,
+		model.WebsocketEventChannelDeleted,
+		model.WebsocketEventChannelRestored,
+		model.WebsocketEventChannelUpdated,
+	} {
+		assert.True(t, isOrderedChannelEvent(evType), "expected %s to be ordered", evType)
+	}
+
+	for _, evType := range []model.WebsocketEventType{
+		model.WebsocketEventTyping,
+		model.WebsocketEventStatusChange,
+		model.WebsocketEventUserUpdated,
+		model.WebsocketEventConfigChanged,
+	} {
+		assert.False(t, isOrderedChannelEvent(evType), "expected %s to be unordered", evType)
+	}
 }
 
 func newTestWsPostMessage(t *testing.T, id, channelID, text string) *matterclient.Message {
@@ -317,14 +374,24 @@ func TestDispatchWsMessagesOrdersSameChannelPostsWithoutStarvingOtherChannels(t 
 
 	item1 := <-workChan
 	itemBad := <-workChan
-	item2 := <-workChan
+	// 3rd message for testChannelID is backlogged while maxWorkersPerChannel (2) are active,
+	// so otherchan is dispatched immediately onto workChan without waiting.
 	itemOther := <-workChan
 
-	// Run item2, itemBad, and itemOther sequentially on the same goroutine before item1 finishes:
-	// item2 must park without blocking the worker, and itemOther must emit immediately.
-	m.handleWsActionPost(ctx, item2.msg.Raw, item2.msg.Post, item2.turn, logger)
+	// Run itemBad (which pops backlogged item2 via nextChannelWork), item2, and itemOther
+	// before item1 finishes: item2 must park without blocking the worker, and itemOther must emit immediately.
 	m.handleWsActionPost(ctx, itemBad.msg.Raw, itemBad.msg.Post, itemBad.turn, logger)
+
+	item2, hasMore := m.channelOrder.nextChannelWork(ctx, quitChan, testChannelID)
+	assert.True(t, hasMore)
+
+	m.handleWsActionPost(ctx, item2.msg.Raw, item2.msg.Post, item2.turn, logger)
+	_, hasMore = m.channelOrder.nextChannelWork(ctx, quitChan, testChannelID)
+	assert.False(t, hasMore)
+
 	m.handleWsActionPost(ctx, itemOther.msg.Raw, itemOther.msg.Post, itemOther.turn, logger)
+	_, hasMore = m.channelOrder.nextChannelWork(ctx, quitChan, "otherchan")
+	assert.False(t, hasMore)
 
 	select {
 	case ev := <-m.eventChan:
@@ -340,6 +407,8 @@ func TestDispatchWsMessagesOrdersSameChannelPostsWithoutStarvingOtherChannels(t 
 	}
 
 	m.handleWsActionPost(ctx, item1.msg.Raw, item1.msg.Post, item1.turn, logger)
+	_, hasMore = m.channelOrder.nextChannelWork(ctx, quitChan, testChannelID)
+	assert.False(t, hasMore)
 
 	cancel()
 	close(quitChan)
@@ -585,6 +654,178 @@ func TestWsWorkerPoolCancelUnderBackpressure(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("10-worker pool did not exit cleanly on cancel under backpressure")
 	}
+}
+
+func TestChannelOrdererOrdersReactionsMembershipAndLifecycleBehindSlowPost(t *testing.T) {
+	const chID = "#ch-ordered-lifecycle"
+
+	m := newTestMattermost(t)
+	m.mc = matterclient.New("", "", "", "", "")
+	m.mc.User = &model.User{Id: "me-id", Username: "testuser", Nickname: "testuser"}
+	m.eventChan = make(chan *bridge.Event, 16)
+	m.done = make(chan struct{})
+	m.mc.MessageChan = make(chan *matterclient.Message, 16)
+
+	m.msgParentCache, _ = lru.New[string, CachedPost](16)
+	m.msgParentCache.Add("p1", CachedPost{
+		ParentUser: &bridge.UserInfo{Nick: "alice", User: "u1"},
+		ReplyMsg:   " (re @alice: hello)",
+	})
+
+	m.mc.UpdateUser(&model.User{Id: "u1", Username: "alice", Nickname: "alice"})
+	m.mc.UpdateUser(&model.User{Id: "u2", Username: "bob", Nickname: "bob"})
+	m.mc.UpdateUser(&model.User{Id: "u3", Username: "carol", Nickname: "carol"})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	quitChan := make(chan struct{})
+	wg := startTestWsWorkerPool(m, ctx, quitChan)
+
+	// Hold a head turn representing a slow REST-fetching post ahead of all follow-up events.
+	headTurn := m.channelOrder.acquire(chID, m.done, m.sendEventContext)
+
+	// 1. Reaction added (with broadcast channel_id).
+	rawReaction, err := json.Marshal(&model.Reaction{
+		UserId:    "u2",
+		PostId:    "p1",
+		EmojiName: "thumbsup",
+		ChannelId: chID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	evReact := model.NewWebSocketEvent(model.WebsocketEventReactionAdded, "", chID, "", nil, "")
+	evReact.Add("reaction", string(rawReaction))
+
+	m.mc.MessageChan <- &matterclient.Message{Raw: evReact}
+
+	// 2. Malformed reaction (must cancel its turn via defer so it does not wedge chID).
+	evBadReact := model.NewWebSocketEvent(model.WebsocketEventReactionAdded, "", chID, "", nil, "")
+	evBadReact.Add("reaction", "{invalid")
+
+	m.mc.MessageChan <- &matterclient.Message{Raw: evBadReact}
+
+	// 3. User added.
+	evAdd := model.NewWebSocketEvent(model.WebsocketEventUserAdded, "", chID, "", nil, "")
+	evAdd.Add("user_id", "u3")
+
+	m.mc.MessageChan <- &matterclient.Message{Raw: evAdd}
+
+	// 4. User removed.
+	evRem := model.NewWebSocketEvent(model.WebsocketEventUserRemoved, "", chID, "", nil, "")
+	evRem.Add("user_id", "u3")
+	evRem.Add("remover_id", "u1")
+	evRem.Add("channel_id", chID)
+
+	m.mc.MessageChan <- &matterclient.Message{Raw: evRem}
+
+	// 5. Channel deleted.
+	evDel := model.NewWebSocketEvent(model.WebsocketEventChannelDeleted, "", chID, "", nil, "")
+	evDel.Add("channel_id", chID)
+
+	m.mc.MessageChan <- &matterclient.Message{Raw: evDel}
+
+	// None of the follow-up events may overtake the stalled head post turn.
+	select {
+	case ev := <-m.eventChan:
+		t.Fatalf("event %q overtook stalled head post turn", ev.Type)
+	case <-time.After(30 * time.Millisecond):
+	}
+
+	// Commit the head post turn and verify all events emit in exact FIFO order.
+	headTurn.commit(ctx, &bridge.Event{
+		Type: "channel_message",
+		Data: &bridge.ChannelMessageEvent{ChannelID: chID, MessageID: "p1", Text: "first"},
+	})
+
+	wantTypes := []string{"channel_message", "reaction_add", "channel_add", "channel_remove", "channel_delete"}
+	gotTypes := make([]string, 0, len(wantTypes))
+
+	for range wantTypes {
+		select {
+		case ev := <-m.eventChan:
+			gotTypes = append(gotTypes, ev.Type)
+		case <-time.After(2 * time.Second):
+			t.Fatalf("timed out waiting for ordered events; got %v", gotTypes)
+		}
+	}
+
+	assert.Equal(t, wantTypes, gotTypes)
+
+	cancel()
+	close(quitChan)
+	close(m.done)
+	wg.Wait()
+
+	m.channelOrder.mu.Lock()
+	assert.Empty(t, m.channelOrder.channels)
+	m.channelOrder.mu.Unlock()
+}
+
+func TestWsWorkerPoolStalledChannelBurstDoesNotStarveOtherChannels(t *testing.T) {
+	const (
+		stalledCh    = "#chanStalled"
+		healthyCh    = "#chanHealthy"
+		stalledCount = maxPendingChannelTurns + 44
+		healthyCount = 20
+	)
+
+	m := newTestMattermost(t)
+	m.eventChan = make(chan *bridge.Event, stalledCount+healthyCount+16)
+	m.done = make(chan struct{})
+	m.mc.MessageChan = make(chan *matterclient.Message, stalledCount+healthyCount+64)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	quitChan := make(chan struct{})
+	wg := startTestWsWorkerPool(m, ctx, quitChan)
+
+	// Stall the head turn on stalledCh so a >256-event burst fills readyCount and spills into backlog.
+	stalledHead := m.channelOrder.acquire(stalledCh, m.done, m.sendEventContext)
+
+	wantStalled := make([]string, 0, stalledCount)
+	for i := range stalledCount {
+		id := fmt.Sprintf("s-%03d", i)
+		wantStalled = append(wantStalled, id)
+
+		m.mc.MessageChan <- newTestWsPostMessage(t, id, stalledCh, id)
+	}
+
+	// Wait until stalledCh has saturated its worker cap and populated its backlog.
+	assert.Eventually(t, func() bool {
+		m.channelOrder.mu.Lock()
+		defer m.channelOrder.mu.Unlock()
+
+		q := m.channelOrder.channels[stalledCh]
+
+		return q != nil && q.activeWorkers == maxWorkersPerChannel && len(q.backlog) > 0
+	}, 2*time.Second, 5*time.Millisecond)
+
+	// Unrelated healthyCh must still be processed immediately by the remaining 8 free workers.
+	wantHealthy := make([]string, 0, healthyCount)
+	for i := range healthyCount {
+		id := fmt.Sprintf("h-%03d", i)
+		wantHealthy = append(wantHealthy, id)
+
+		m.mc.MessageChan <- newTestWsPostMessage(t, id, healthyCh, id)
+	}
+
+	gotHealthy := collectChannelEvents(t, m.eventChan, healthyCount)
+	assert.Equal(t, wantHealthy, gotHealthy[healthyCh])
+
+	// Release stalledCh and verify all 300 posts drain in exact FIFO order.
+	stalledHead.cancel()
+
+	gotStalled := collectChannelEvents(t, m.eventChan, stalledCount)
+	assert.Equal(t, wantStalled, gotStalled[stalledCh])
+
+	cancel()
+	close(quitChan)
+	close(m.done)
+	wg.Wait()
+
+	m.channelOrder.mu.Lock()
+	assert.Empty(t, m.channelOrder.channels)
+	m.channelOrder.mu.Unlock()
 }
 
 func TestStripMarkdownLinks(t *testing.T) {
@@ -1112,7 +1353,7 @@ func TestHandleWsActionChannelUpdatedPreservesTeamPrefix(t *testing.T) {
 			Name:        "alerts",
 			DisplayName: "Alerts",
 			Header:      "Updated topic",
-		}), logger)
+		}), nil, logger)
 
 		m.handleWsActionChannelUpdated(context.Background(), makeUpdatedEvent(&model.Channel{
 			Id:          "ch-main",
@@ -1120,7 +1361,7 @@ func TestHandleWsActionChannelUpdatedPreservesTeamPrefix(t *testing.T) {
 			Type:        model.ChannelTypeOpen,
 			Name:        "general",
 			DisplayName: "General",
-		}), logger)
+		}), nil, logger)
 
 		assert.Len(t, m.eventChan, 2)
 
@@ -1159,7 +1400,7 @@ func TestHandleWsActionChannelUpdatedPreservesTeamPrefix(t *testing.T) {
 			Type:        model.ChannelTypeOpen,
 			Name:        "general",
 			DisplayName: "General",
-		}), logger)
+		}), nil, logger)
 
 		assert.Len(t, m.eventChan, 1)
 
