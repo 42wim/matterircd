@@ -379,9 +379,9 @@ Disable = false
 	assert.True(t, rc.Mattermost.Bridge.QuoteThreaded)
 
 	// Disable inherits from [bridge], overridable with Disable = false.
-	assert.False(t, rc.Mattermost.Bridge.Disable)
-	assert.False(t, rc.Mastodon.Bridge.Disable)
-	assert.True(t, rc.MSTeams.Bridge.Disable)
+	assert.False(t, rc.BridgeDisabled("mattermost"))
+	assert.False(t, rc.BridgeDisabled("mastodon"))
+	assert.True(t, rc.BridgeDisabled("msteams"))
 
 	// Restrict and SkipTLSVerify are strictly protocol-specific and warn if set in [bridge]/[common].
 	assert.Equal(t, []string{"mm.example.com"}, rc.Mattermost.Bridge.Restrict)
@@ -421,7 +421,7 @@ Disable = false
 	assert.Equal(t, map[string]string{"slack": "two"}, rc.Slack.Formatter.CustomEmoji)
 
 	// Live reload removing [matrix] overrides reverts cleanly to [bridge]; explicit [bridge] AntiIdle/QuoteThreaded apply.
-	writeTestFile(t, cfgPath, "[bridge]\nUnicode = true\nShortenThreadID = 5\nAntiIdle = true\nQuoteThreaded = true\n\n[matrix]\n\n[googlechat]\nQuoteThreaded = false\n")
+	writeTestFile(t, cfgPath, "[bridge]\nDisable = true\nUnicode = true\nShortenThreadID = 5\nAntiIdle = true\nQuoteThreaded = true\n\n[matrix]\n\n[googlechat]\nQuoteThreaded = false\n")
 
 	err := cfg.Reload()
 	if err != nil {
@@ -429,6 +429,7 @@ Disable = false
 	}
 
 	rc = cfg.Current()
+	assert.True(t, rc.BridgeDisabled("mastodon"))
 	assert.True(t, rc.Matrix.Formatter.Unicode)
 	assert.Equal(t, 5, rc.Matrix.Bridge.ShortenThreadID)
 	assert.True(t, rc.Slack.AntiIdle)
@@ -475,7 +476,7 @@ func TestDeprecationWarningsAndClientLogLevels(t *testing.T) {
 	cfg, cfgPath := loadTestTOML(t, "[bridge]\nShortenThreadID = 4\nThreadContextColor = \"auto\"\nHideThreadIDPrefix = true\n")
 	assert.Empty(t, logBuf.String())
 
-	writeTestTOML := "ShortenThreadID = 3\nThreadContextColor = \"dark\"\nHideThreadIDPrefix = true\n\n[bridge]\nClientLogLevel = \"warn\"\n\n[mattermost]\nMatterclientLogLevel = \"debug\"\n\n[matrix]\nMatrixclientLogLevel = \"error\"\nClientLogLevel = \"trace\"\n"
+	writeTestTOML := "ShortenThreadID = 3\nThreadContextColor = \"dark\"\nHideThreadIDPrefix = true\n\n[bridge]\nClientLogLevel = \"warn\"\n\n[mattermost]\nClientLogLevel = \"\"\nMatterclientLogLevel = \"debug\"\n\n[matrix]\nMatrixclientLogLevel = \"error\"\nClientLogLevel = \"trace\"\n"
 	writeTestFile(t, cfgPath, writeTestTOML)
 
 	err := cfg.Reload()
@@ -508,7 +509,8 @@ func TestDeprecationWarningsAndClientLogLevels(t *testing.T) {
 		enabled bool
 	}{
 		{RuntimeConfig{}, "", "error", false},
-		{RuntimeConfig{}, "DEBUG", "debug", true},
+		{RuntimeConfig{}, "   ", "error", false},
+		{RuntimeConfig{}, " DEBUG ", "debug", true},
 		{RuntimeConfig{GlobalConfig: GlobalConfig{Profiling: true, Debug: true}}, "", "warn", true},
 		{RuntimeConfig{GlobalConfig: GlobalConfig{Profiling: true, Trace: true}}, "", "trace", true},
 		{RuntimeConfig{GlobalConfig: GlobalConfig{Profiling: true, Trace: true}}, "info", "info", true},

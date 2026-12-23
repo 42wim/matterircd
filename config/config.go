@@ -494,14 +494,23 @@ func (c *Config) resolveAntiIdle(section string, disableAutoView bool) bool {
 }
 
 func (c *Config) resolveClientLogLevel(section string) string {
-	switch {
-	case c.v.IsSet(section + ".ClientLogLevel"):
-		return c.v.GetString(section + ".ClientLogLevel")
-	case legacyClientLogLevelKey(section) != "" && c.v.IsSet(legacyClientLogLevelKey(section)):
-		return c.v.GetString(legacyClientLogLevelKey(section))
-	default:
-		return c.v.GetString(c.key(section, "ClientLogLevel"))
+	if c.v.IsSet(section + ".ClientLogLevel") {
+		if level := strings.TrimSpace(c.v.GetString(section + ".ClientLogLevel")); level != "" {
+			return level
+		}
+
+		if legacyKey := legacyClientLogLevelKey(section); legacyKey != "" && c.v.IsSet(legacyKey) {
+			return strings.TrimSpace(c.v.GetString(legacyKey))
+		}
+
+		return ""
 	}
+
+	if legacyKey := legacyClientLogLevelKey(section); legacyKey != "" && c.v.IsSet(legacyKey) {
+		return strings.TrimSpace(c.v.GetString(legacyKey))
+	}
+
+	return strings.TrimSpace(c.v.GetString(c.key(section, "ClientLogLevel")))
 }
 
 func (c *Config) buildSharedConfig(section string) SharedConfig {
@@ -661,6 +670,7 @@ func (rc *RuntimeConfig) EffectiveLastViewedSaveFile(protocol, defaultFile strin
 // whether non-default API logging was requested (explicitly via
 // ClientAPILogLevel or implicitly via Profiling with Debug/Trace).
 func (rc *RuntimeConfig) ResolveClientAPILogLevel(explicit string) (string, bool) {
+	explicit = strings.TrimSpace(explicit)
 	if explicit != "" {
 		return strings.ToLower(explicit), true
 	}
@@ -696,6 +706,8 @@ func (rc *RuntimeConfig) protoConfigs(protocol string) (*BridgeConfig, *SharedCo
 		return &rc.Signal.Bridge, &rc.Signal.SharedConfig
 	case sectionWhatsApp:
 		return &rc.WhatsApp.Bridge, &rc.WhatsApp.SharedConfig
+	case sectionMastodon:
+		return &rc.Mastodon.Bridge, nil
 	default:
 		return nil, nil
 	}

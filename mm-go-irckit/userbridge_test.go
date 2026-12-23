@@ -5197,9 +5197,19 @@ func TestReplayGateTrimsStaleHeldOnSupersedingReplay(t *testing.T) {
 }
 
 func TestLastViewedSaveFileReloadSendsServerNotice(t *testing.T) {
-	cfgPath := filepath.Join(t.TempDir(), "matterircd.toml")
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "lastsaved-matrix.db")
 
-	err := os.WriteFile(cfgPath, []byte("[bridge]\nLastViewedSaveFile = \"matterircd-lastsaved-{protocol}.db\"\n"), 0o600)
+	db, err := bolt.Open(dbPath, 0o600, &bolt.Options{Timeout: time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	cfgPath := filepath.Join(dir, "matterircd.toml")
+	initialTOML := fmt.Sprintf("[bridge]\nLastViewedSaveFile = %q\n", filepath.Join(dir, "lastsaved-{protocol}.db"))
+
+	err = os.WriteFile(cfgPath, []byte(initialTOML), 0o600)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -5226,18 +5236,36 @@ func TestLastViewedSaveFileReloadSendsServerNotice(t *testing.T) {
 	}
 
 	rc := &recordNetConn{}
-	u := NewUserBridge(rc, ServerConfig{Name: "matterircd"}.Server(), testCfg, nil)
+	u := NewUserBridge(rc, ServerConfig{Name: "matterircd"}.Server(), testCfg, map[string]*bolt.DB{serviceMatrix: db})
+	br := &replayTestBridge{protocol: serviceMatrix}
 
-	unregister := u.registerLastViewedReloadNotice(&replayTestBridge{protocol: serviceMatrix})
-	defer unregister()
+	ctx, cancel := context.WithCancel(context.Background())
+	evCh := make(chan *bridge.Event)
+	done := make(chan struct{})
 
-	reload("")
+	go func() {
+		defer close(done)
+
+		u.handleEventChanFor(ctx, br, evCh)
+	}()
+
+	// Wait until handleEventChanFor has registered its reload hook by triggering a
+	// changed reload and asserting delivery via the session goroutine.
+	assert.Eventually(t, func() bool {
+		reload("[bridge]\nLastViewedSaveFile = \"/tmp/new-{protocol}.db\"\n")
+
+		return strings.Contains(rc.take(), fmt.Sprintf("NOTICE * :*** matrix.LastViewedSaveFile changed from %q to \"/tmp/new-matrix.db\", a matterircd restart is required for it to take effect", dbPath))
+	}, 2*time.Second, 10*time.Millisecond)
+
+	// Reverting back to the open DB path emits no spurious restart notice.
+	reload(initialTOML)
+	time.Sleep(30 * time.Millisecond)
 	assert.Empty(t, rc.take())
 
-	reload("[bridge]\nLastViewedSaveFile = \"/tmp/new-{protocol}.db\"\n")
-	assert.Contains(t, rc.take(), "NOTICE * :*** matrix.LastViewedSaveFile changed from \"matterircd-lastsaved-matrix.db\" to \"/tmp/new-matrix.db\", a matterircd restart is required for it to take effect")
+	// Stopping handleEventChanFor unregisters the hook so later reloads emit nothing.
+	cancel()
+	<-done
 
-	unregister()
-	reload("[matrix]\nLastViewedSaveFile = \"/tmp/another.db\"\n")
+	reload("[matrix]\nLastViewedSaveFile = \"/tmp/after-exit.db\"\n")
 	assert.Empty(t, rc.take())
 }

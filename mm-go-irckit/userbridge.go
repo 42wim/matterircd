@@ -298,33 +298,66 @@ func (u *User) handleEventChan(ctx context.Context, eventChan <-chan *bridge.Eve
 	u.handleEventChanFor(ctx, u.currentBridge(), eventChan)
 }
 
-func (u *User) registerLastViewedReloadNotice(br bridge.Bridger) func() {
+func (u *User) registerLastViewedReloadNotice(br bridge.Bridger) (<-chan string, func()) {
 	if u.cfg == nil || br == nil {
-		return func() {}
+		return nil, func() {}
 	}
 
 	proto := br.Protocol()
 	if proto == "" || proto == serviceMastodon {
-		return func() {}
+		return nil, func() {}
 	}
 
-	var lastDB atomic.Value
+	openPath := ""
+	if db := u.getDB(proto); db != nil {
+		openPath = db.Path()
+	}
 
-	lastDB.Store(u.cfg.Current().EffectiveLastViewedSaveFile(proto, config.DefaultLastViewedSaveFile))
+	if openPath == "" {
+		openPath = u.cfg.Current().EffectiveLastViewedSaveFile(proto, config.DefaultLastViewedSaveFile)
+	}
 
-	return u.cfg.RegisterReloadHook(func(newRC *config.RuntimeConfig) {
+	noticeCh := make(chan string, 1)
+
+	var lastWarned atomic.Value
+
+	lastWarned.Store("")
+
+	unregister := u.cfg.RegisterReloadHook(func(newRC *config.RuntimeConfig) {
 		next := newRC.EffectiveLastViewedSaveFile(proto, config.DefaultLastViewedSaveFile)
-		prev, _ := lastDB.Swap(next).(string)
+		if next == openPath {
+			lastWarned.Store("")
 
-		if prev != next {
-			u.sendServerNotice(fmt.Sprintf("%s.LastViewedSaveFile changed from %q to %q, a matterircd restart is required for it to take effect", proto, prev, next), proto)
+			return
+		}
+
+		if prev, _ := lastWarned.Swap(next).(string); prev == next {
+			return
+		}
+
+		msg := fmt.Sprintf("%s.LastViewedSaveFile changed from %q to %q, a matterircd restart is required for it to take effect", proto, openPath, next)
+
+		select {
+		case noticeCh <- msg:
+		default:
+			select {
+			case <-noticeCh:
+			default:
+			}
+
+			select {
+			case noticeCh <- msg:
+			default:
+			}
 		}
 	})
+
+	return noticeCh, unregister
 }
 
 //nolint:funlen
 func (u *User) handleEventChanFor(ctx context.Context, br bridge.Bridger, eventChan <-chan *bridge.Event) {
-	unregisterDBNotice := u.registerLastViewedReloadNotice(br)
+	dbNoticeCh, unregisterDBNotice := u.registerLastViewedReloadNotice(br)
 	defer unregisterDBNotice()
 
 	// Flush to disk every 2 minutes to prevent I/O bottlenecks
@@ -378,6 +411,9 @@ func (u *User) handleEventChanFor(ctx context.Context, br bridge.Bridger, eventC
 			}
 
 			u.handleLiveEventFor(ctx, br, event)
+
+		case notice := <-dbNoticeCh:
+			u.sendServerNotice(notice, br.Protocol())
 
 		case <-u.replayWakeCh:
 			u.drainReadyReplayQueuesFor(ctx, br)

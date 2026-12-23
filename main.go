@@ -115,7 +115,6 @@ func main() {
 	stopGops := setupGopsReloadHook(cfg)
 	defer stopGops()
 
-	setupDBReloadHook(cfg)
 	setupSignalHandling(cfg)
 
 	irckit.SetLogger(logger)
@@ -146,6 +145,7 @@ func main() {
 	}
 
 	protoFiles := resolveProtoDBFiles(rc, config.DefaultLastViewedSaveFile)
+	setupDBReloadHook(cfg, protoFiles)
 
 	openedDBs := make(map[string]*bolt.DB)
 	protoDBs := make(map[string]*bolt.DB)
@@ -249,29 +249,46 @@ func resolveProtoDBFiles(rc *config.RuntimeConfig, defaultFile string) map[strin
 	return files
 }
 
-func setupDBReloadHook(cfg *config.Config) {
+func setupDBReloadHook(cfg *config.Config, openedFiles map[string]string) {
 	type dbWatcher struct {
-		name string
-		last atomic.Value
+		name        string
+		startupPath string
+		lastWarned  atomic.Value
 	}
 
 	watchers := make([]*dbWatcher, 0, len(dbProtocols))
 	for _, proto := range dbProtocols {
-		watchers = append(watchers, &dbWatcher{name: proto})
-	}
-
-	rc := cfg.Current()
-	for _, w := range watchers {
-		w.last.Store(rc.EffectiveLastViewedSaveFile(w.name, config.DefaultLastViewedSaveFile))
+		w := &dbWatcher{
+			name:        proto,
+			startupPath: openedFiles[proto],
+		}
+		w.lastWarned.Store("")
+		watchers = append(watchers, w)
 	}
 
 	cfg.RegisterReloadHook(func(newRC *config.RuntimeConfig) {
 		for _, w := range watchers {
-			next := newRC.EffectiveLastViewedSaveFile(w.name, config.DefaultLastViewedSaveFile)
-			prev := w.last.Swap(next)
+			if newRC.BridgeDisabled(w.name) {
+				w.lastWarned.Store("")
 
-			if prev != next {
-				logger.Warnf("%s.LastViewedSaveFile changed from %q to %q, a matterircd restart is required for it to take effect", w.name, prev, next)
+				continue
+			}
+
+			next := newRC.EffectiveLastViewedSaveFile(w.name, config.DefaultLastViewedSaveFile)
+			if next == w.startupPath {
+				w.lastWarned.Store("")
+
+				continue
+			}
+
+			if prev, _ := w.lastWarned.Swap(next).(string); prev == next {
+				continue
+			}
+
+			if w.startupPath == "" {
+				logger.Warnf("%s was enabled after startup with LastViewedSaveFile %q, a matterircd restart is required to open its database", w.name, next)
+			} else {
+				logger.Warnf("%s.LastViewedSaveFile changed from %q to %q, a matterircd restart is required for it to take effect", w.name, w.startupPath, next)
 			}
 		}
 	})

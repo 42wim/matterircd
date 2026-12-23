@@ -143,6 +143,7 @@ func TestResolveProtoDBFilesAndReloadWarning(t *testing.T) {
 	prevLogger := logger
 	buf := &bytes.Buffer{}
 	l := logrus.New()
+	l.SetFormatter(&logrus.TextFormatter{DisableQuote: true})
 	l.SetOutput(buf)
 	logger = logrus.NewEntry(l)
 
@@ -161,15 +162,19 @@ func TestResolveProtoDBFilesAndReloadWarning(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	opened := resolveProtoDBFiles(testCfg.Current(), config.DefaultLastViewedSaveFile)
 	assert.Equal(t, map[string]string{
 		"mattermost": "matterircd-lastsaved-mattermost.db",
 		"matrix":     "matterircd-lastsaved-matrix.db",
 		"slack":      "custom-slack.db",
-	}, resolveProtoDBFiles(testCfg.Current(), config.DefaultLastViewedSaveFile))
+	}, opened)
 
-	setupDBReloadHook(testCfg)
+	setupDBReloadHook(testCfg, opened)
 
-	err = os.WriteFile(cfgPath, []byte("[bridge]\nLastViewedSaveFile = \"/tmp/new-{protocol}.db\"\n"), 0o600)
+	// Enabling a protocol disabled at startup (msteams) and changing [bridge].LastViewedSaveFile both warn.
+	reloaded := "[bridge]\nDisable = true\nLastViewedSaveFile = \"/tmp/new-{protocol}.db\"\n\n[mattermost]\nDisable = false\n\n[matrix]\nDisable = false\n\n[msteams]\nDisable = false\n"
+
+	err = os.WriteFile(cfgPath, []byte(reloaded), 0o600)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -180,7 +185,23 @@ func TestResolveProtoDBFilesAndReloadWarning(t *testing.T) {
 	}
 
 	logs := buf.String()
-	assert.Contains(t, logs, "mattermost.LastViewedSaveFile changed")
-	assert.Contains(t, logs, "matrix.LastViewedSaveFile changed")
-	assert.Contains(t, logs, "a matterircd restart is required for it to take effect")
+	assert.Contains(t, logs, "mattermost.LastViewedSaveFile changed from \"matterircd-lastsaved-mattermost.db\" to \"/tmp/new-mattermost.db\"")
+	assert.Contains(t, logs, "matrix.LastViewedSaveFile changed from \"matterircd-lastsaved-matrix.db\" to \"/tmp/new-matrix.db\"")
+	assert.Contains(t, logs, "msteams was enabled after startup with LastViewedSaveFile \"/tmp/new-msteams.db\"")
+	assert.NotContains(t, logs, "whatsapp")
+
+	// Reverting back to startup DB paths does not emit a spurious restart warning.
+	buf.Reset()
+
+	err = os.WriteFile(cfgPath, []byte(initial), 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	err = testCfg.Reload()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	assert.Empty(t, buf.String())
 }
