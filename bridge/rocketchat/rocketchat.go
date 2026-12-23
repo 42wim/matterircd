@@ -3040,12 +3040,18 @@ func (r *RocketChat) Join(ctx context.Context, channelName string) (string, stri
 }
 
 func (r *RocketChat) Part(ctx context.Context, channel string) error {
+	snap, existed := r.removeRoomMeta(channel)
+
 	err := r.rc.LeaveRoom(ctx, channel)
 	if err != nil {
+		if existed {
+			r.roomMetaMu.Lock()
+			r.roomMeta[channel] = snap
+			r.roomMetaMu.Unlock()
+		}
+
 		return err
 	}
-
-	r.removeRoomMeta(channel)
 
 	return nil
 }

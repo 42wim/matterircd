@@ -1916,9 +1916,25 @@ func TestRocketChatPR4bOwnDeleteAttributionAndDisableShowOwnModified(t *testing.
 }
 
 func TestRocketChatPR4bRoomRemoveDeleteEventAndSeedRoomMetaPruning(t *testing.T) {
+	var (
+		failLeave   atomic.Bool
+		onLeaveHook atomic.Value
+	)
+
 	rc, evCh, _ := newTestBridge(t, "", func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/api/v1/channels.leave":
+			if fn, ok := onLeaveHook.Load().(func()); ok && fn != nil {
+				fn()
+			}
+
+			if failLeave.Load() {
+				w.WriteHeader(http.StatusInternalServerError)
+				_, _ = w.Write([]byte(`{"success":false,"error":"leave failed"}`))
+
+				return
+			}
+
 			writeJSON(t, w, map[string]any{testFieldSuccess: true})
 		default:
 			w.WriteHeader(http.StatusNotFound)
@@ -1967,10 +1983,28 @@ func TestRocketChatPR4bRoomRemoveDeleteEventAndSeedRoomMetaPruning(t *testing.T)
 	rc.OnRoomRemove(testDMRoomID)
 	assert.Empty(t, evCh)
 
-	// User-initiated Part removes roomMeta without emitting ChannelDeleteEvent (even if DDP echoes OnRoomRemove).
+	// Failed Part restores roomMeta so a subsequent server-side OnRoomRemove still emits ChannelDeleteEvent.
 	rc.seedRoomMeta()
+	failLeave.Store(true)
 
 	err := rc.Part(t.Context(), testGenRoomID)
+	if err == nil {
+		t.Fatal("expected Part error when /api/v1/channels.leave fails")
+	}
+
+	rc.roomMetaMu.Lock()
+	_, restored := rc.roomMeta[testGenRoomID]
+	rc.roomMetaMu.Unlock()
+	assert.True(t, restored)
+
+	// User-initiated Part removes roomMeta before LeaveRoom so a DDP OnRoomRemove arriving
+	// mid-HTTP does not emit a spurious ChannelDeleteEvent.
+	failLeave.Store(false)
+	onLeaveHook.Store(func() {
+		rc.OnRoomRemove(testGenRoomID)
+	})
+
+	err = rc.Part(t.Context(), testGenRoomID)
 	if err != nil {
 		t.Fatalf("Part failed: %v", err)
 	}
@@ -2058,6 +2092,16 @@ func TestRocketChatPR4bReactionParentContextZeroTimestampAndEmptyMessage(t *test
 	case <-time.After(time.Second):
 		t.Fatal("expected ReactionRemoveEvent")
 	}
+
+	// HideReplies = true still populates ParentID and ParentUser while omitting Message.
+	hideRepliesCfg := *rc.cfg.RocketChat()
+	hideRepliesCfg.HideReplies = true
+
+	pID, pUser, pText := rc.reactionParentContext(t.Context(), replyMsgID, &hideRepliesCfg)
+	assert.Equal(t, rootMsgID, pID)
+	assert.NotNil(t, pUser)
+	assert.Equal(t, testUserAliceID, pUser.User)
+	assert.Empty(t, pText)
 
 	// Zero timestamps must emit CreateAt == 0 (never negative -62135596800000).
 	rc.OnEdit(&rocketchatclient.Message{
