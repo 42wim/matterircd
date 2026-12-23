@@ -769,26 +769,7 @@ func applyMattermostLogLevels(ourlog *logrus.Logger, mc *matterclient.Client, rc
 		return
 	}
 
-	// Configure matterclient base logger
-	mc.SetLogLevel("info")
-
-	if rc.Mattermost.ClientLogLevel != "" {
-		logger.Infof("enabling matterclient logging: level: %s", rc.Mattermost.ClientLogLevel)
-		mc.SetLogLevel(strings.ToLower(rc.Mattermost.ClientLogLevel))
-	}
-
-	// Configure matterclient API logger
-	mc.SetLogAPICalls("error")
-
-	if rc.Profiling {
-		if rc.Trace {
-			logger.Infof("enabling matterclient API logging: level: trace")
-			mc.SetLogAPICalls("trace")
-		} else if rc.Debug {
-			logger.Infof("enabling matterclient API logging: level: warn")
-			mc.SetLogAPICalls("warn")
-		}
-	}
+	bridge.ApplyClientLogLevels(logger, "matterclient", mc, rc, &rc.Mattermost.SharedConfig)
 }
 
 func New(ctx context.Context, cfg *config.Config, cred bridge.Credentials, eventChan chan *bridge.Event, onWsConnect func(), onWsDisconnect func(error)) (bridge.Bridger, *matterclient.Client, error) {

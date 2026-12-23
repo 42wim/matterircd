@@ -331,24 +331,7 @@ func New(ctx context.Context, cfg *config.Config, cred bridge.Credentials, event
 			logger.Logger.SetLevel(logrus.InfoLevel)
 		}
 
-		mc.SetLogLevel("info")
-
-		if rc.Matrix.ClientLogLevel != "" {
-			logger.Infof("enabling matrixclient logging: level: %s", rc.Matrix.ClientLogLevel)
-			mc.SetLogLevel(strings.ToLower(rc.Matrix.ClientLogLevel))
-		}
-
-		mc.SetLogAPICalls("error")
-
-		if rc.Profiling {
-			if rc.Trace {
-				logger.Infof("enabling matrixclient API logging: level: trace")
-				mc.SetLogAPICalls("trace")
-			} else if rc.Debug {
-				logger.Infof("enabling matrixclient API logging: level: warn")
-				mc.SetLogAPICalls("warn")
-			}
-		}
+		bridge.ApplyClientLogLevels(logger, "matrixclient", mc, rc, &rc.Matrix.SharedConfig)
 	}
 
 	setLogLevels(cfg.Current())

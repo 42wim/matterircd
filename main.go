@@ -115,7 +115,6 @@ func main() {
 	stopGops := setupGopsReloadHook(cfg)
 	defer stopGops()
 
-	setupDBReloadHook(cfg)
 	setupSignalHandling(cfg)
 
 	irckit.SetLogger(logger)
@@ -145,7 +144,8 @@ func main() {
 		}
 	}
 
-	protoFiles := resolveProtoDBFiles(rc, project+"-lastsaved.db")
+	protoFiles := resolveProtoDBFiles(rc, config.DefaultLastViewedSaveFile)
+	setupDBReloadHook(cfg, protoFiles)
 
 	openedDBs := make(map[string]*bolt.DB)
 	protoDBs := make(map[string]*bolt.DB)
@@ -166,7 +166,7 @@ func main() {
 		protoDBs[proto] = db
 	}
 
-	protoDBs["default"] = protoDBs["mattermost"]
+	protoDBs["default"] = defaultProtoDB(protoDBs)
 
 	defer func() {
 		for _, db := range openedDBs {
@@ -220,62 +220,75 @@ func main() {
 	acceptWg.Wait()
 }
 
-func resolveProtoDBFiles(rc *config.RuntimeConfig, defaultFile string) map[string]string {
-	mmFile := rc.Mattermost.LastViewedSaveFile
-	if mmFile == "" {
-		mmFile = defaultFile
-	}
-
-	fallback := func(path string) string {
-		if path == "" {
-			return mmFile
-		}
-
-		return path
-	}
-
-	return map[string]string{
-		"mattermost": mmFile,
-		"matrix":     fallback(rc.Matrix.LastViewedSaveFile),
-		"slack":      fallback(rc.Slack.LastViewedSaveFile),
-		"msteams":    fallback(rc.MSTeams.LastViewedSaveFile),
-		"googlechat": fallback(rc.GoogleChat.LastViewedSaveFile),
-		"rocketchat": fallback(rc.RocketChat.LastViewedSaveFile),
-		"signal":     fallback(rc.Signal.LastViewedSaveFile),
-		"whatsapp":   fallback(rc.WhatsApp.LastViewedSaveFile),
-	}
+var dbProtocols = []string{
+	"mattermost", "matrix", "slack", "msteams",
+	"googlechat", "rocketchat", "signal", "whatsapp",
 }
 
-func setupDBReloadHook(cfg *config.Config) {
+func defaultProtoDB(protoDBs map[string]*bolt.DB) *bolt.DB {
+	for _, proto := range dbProtocols {
+		if db, ok := protoDBs[proto]; ok {
+			return db
+		}
+	}
+
+	return nil
+}
+
+func resolveProtoDBFiles(rc *config.RuntimeConfig, defaultFile string) map[string]string {
+	files := make(map[string]string, len(dbProtocols))
+
+	for _, proto := range dbProtocols {
+		if rc.BridgeDisabled(proto) {
+			continue
+		}
+
+		files[proto] = rc.EffectiveLastViewedSaveFile(proto, defaultFile)
+	}
+
+	return files
+}
+
+func setupDBReloadHook(cfg *config.Config, openedFiles map[string]string) {
 	type dbWatcher struct {
-		name string
-		get  func(*config.RuntimeConfig) string
-		last atomic.Value
+		name        string
+		startupPath string
+		lastWarned  atomic.Value
 	}
 
-	watchers := []*dbWatcher{
-		{name: "mattermost", get: func(rc *config.RuntimeConfig) string { return rc.Mattermost.LastViewedSaveFile }},
-		{name: "matrix", get: func(rc *config.RuntimeConfig) string { return rc.Matrix.LastViewedSaveFile }},
-		{name: "slack", get: func(rc *config.RuntimeConfig) string { return rc.Slack.LastViewedSaveFile }},
-		{name: "msteams", get: func(rc *config.RuntimeConfig) string { return rc.MSTeams.LastViewedSaveFile }},
-		{name: "googlechat", get: func(rc *config.RuntimeConfig) string { return rc.GoogleChat.LastViewedSaveFile }},
-		{name: "rocketchat", get: func(rc *config.RuntimeConfig) string { return rc.RocketChat.LastViewedSaveFile }},
-		{name: "signal", get: func(rc *config.RuntimeConfig) string { return rc.Signal.LastViewedSaveFile }},
-		{name: "whatsapp", get: func(rc *config.RuntimeConfig) string { return rc.WhatsApp.LastViewedSaveFile }},
-	}
-
-	rc := cfg.Current()
-	for _, w := range watchers {
-		w.last.Store(w.get(rc))
+	watchers := make([]*dbWatcher, 0, len(dbProtocols))
+	for _, proto := range dbProtocols {
+		w := &dbWatcher{
+			name:        proto,
+			startupPath: openedFiles[proto],
+		}
+		w.lastWarned.Store("")
+		watchers = append(watchers, w)
 	}
 
 	cfg.RegisterReloadHook(func(newRC *config.RuntimeConfig) {
 		for _, w := range watchers {
-			next := w.get(newRC)
-			prev := w.last.Swap(next)
+			if newRC.BridgeDisabled(w.name) {
+				w.lastWarned.Store("")
 
-			if prev != next {
-				logger.Warnf("%s.LastViewedSaveFile changed from %q to %q, a matterircd restart is required for it to take effect", w.name, prev, next)
+				continue
+			}
+
+			next := newRC.EffectiveLastViewedSaveFile(w.name, config.DefaultLastViewedSaveFile)
+			if next == w.startupPath {
+				w.lastWarned.Store("")
+
+				continue
+			}
+
+			if prev, _ := w.lastWarned.Swap(next).(string); prev == next {
+				continue
+			}
+
+			if w.startupPath == "" {
+				logger.Warnf("%s was enabled after startup with LastViewedSaveFile %q, a matterircd restart is required to open its database", w.name, next)
+			} else {
+				logger.Warnf("%s.LastViewedSaveFile changed from %q to %q, a matterircd restart is required for it to take effect", w.name, w.startupPath, next)
 			}
 		}
 	})

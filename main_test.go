@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"errors"
 	"io"
 	"net"
@@ -136,4 +137,71 @@ func TestStartRetriesTransientAcceptErrorAndStopsCleanly(t *testing.T) {
 	}
 
 	assert.Equal(t, 3, ln.count(), "start() should retry transient Accept() errors before exiting on net.ErrClosed")
+}
+
+func TestResolveProtoDBFilesAndReloadWarning(t *testing.T) {
+	prevLogger := logger
+	buf := &bytes.Buffer{}
+	l := logrus.New()
+	l.SetFormatter(&logrus.TextFormatter{DisableQuote: true})
+	l.SetOutput(buf)
+	logger = logrus.NewEntry(l)
+
+	t.Cleanup(func() { logger = prevLogger })
+
+	cfgPath := filepath.Join(t.TempDir(), "matterircd.toml")
+	initial := "[bridge]\nDisable = true\nLastViewedSaveFile = \"matterircd-lastsaved-{protocol}.db\"\n\n[mattermost]\nDisable = false\n\n[matrix]\nDisable = false\n\n[slack]\nDisable = false\nLastViewedSaveFile = \"custom-slack.db\"\n"
+
+	err := os.WriteFile(cfgPath, []byte(initial), 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	testCfg, err := config.Load(cfgPath, pflag.NewFlagSet("test", pflag.ContinueOnError))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	opened := resolveProtoDBFiles(testCfg.Current(), config.DefaultLastViewedSaveFile)
+	assert.Equal(t, map[string]string{
+		"mattermost": "matterircd-lastsaved-mattermost.db",
+		"matrix":     "matterircd-lastsaved-matrix.db",
+		"slack":      "custom-slack.db",
+	}, opened)
+
+	setupDBReloadHook(testCfg, opened)
+
+	// Enabling a protocol disabled at startup (msteams) and changing [bridge].LastViewedSaveFile both warn.
+	reloaded := "[bridge]\nDisable = true\nLastViewedSaveFile = \"/tmp/new-{protocol}.db\"\n\n[mattermost]\nDisable = false\n\n[matrix]\nDisable = false\n\n[msteams]\nDisable = false\n"
+
+	err = os.WriteFile(cfgPath, []byte(reloaded), 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	err = testCfg.Reload()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	logs := buf.String()
+	assert.Contains(t, logs, "mattermost.LastViewedSaveFile changed from \"matterircd-lastsaved-mattermost.db\" to \"/tmp/new-mattermost.db\"")
+	assert.Contains(t, logs, "matrix.LastViewedSaveFile changed from \"matterircd-lastsaved-matrix.db\" to \"/tmp/new-matrix.db\"")
+	assert.Contains(t, logs, "msteams was enabled after startup with LastViewedSaveFile \"/tmp/new-msteams.db\"")
+	assert.NotContains(t, logs, "whatsapp")
+
+	// Reverting back to startup DB paths does not emit a spurious restart warning.
+	buf.Reset()
+
+	err = os.WriteFile(cfgPath, []byte(initial), 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	err = testCfg.Reload()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	assert.Empty(t, buf.String())
 }

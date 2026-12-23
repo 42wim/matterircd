@@ -161,7 +161,7 @@ func New(ctx context.Context, cfg *config.Config, cred bridge.Credentials, event
 }
 
 func (r *RocketChat) buildClientOptions(runtimeCfg *config.RuntimeConfig, onWsDisconnect []func(error)) []rocketchatclient.Option {
-	clientLogLevel, apiLogLevel := resolveClientLogLevels(runtimeCfg)
+	clientLogLevel, apiLogLevel := bridge.ResolveClientLogLevels(logger, "rocketchatclient", runtimeCfg, &runtimeCfg.RocketChat.SharedConfig)
 
 	opts := []rocketchatclient.Option{
 		rocketchatclient.WithOnDisconnect(r.disconnectHandler(onWsDisconnect)),
@@ -240,34 +240,10 @@ func applyBridgeLogLevel(runtimeCfg *config.RuntimeConfig) {
 	}
 }
 
-func resolveClientLogLevels(runtimeCfg *config.RuntimeConfig) (string, string) {
-	clientLevel := "info"
-
-	if runtimeCfg.RocketChat.ClientLogLevel != "" {
-		logger.Infof("enabling rocketchatclient logging: level: %s", runtimeCfg.RocketChat.ClientLogLevel)
-		clientLevel = strings.ToLower(runtimeCfg.RocketChat.ClientLogLevel)
-	}
-
-	apiLevel := "error"
-
-	if runtimeCfg.Profiling {
-		if runtimeCfg.Trace {
-			apiLevel = "trace"
-		} else if runtimeCfg.Debug {
-			apiLevel = "warn"
-		}
-	}
-
-	return clientLevel, apiLevel
-}
-
 func makeLogLevelSetter(rc *rocketchatclient.Client) func(*config.RuntimeConfig) {
 	return func(runtimeCfg *config.RuntimeConfig) {
 		applyBridgeLogLevel(runtimeCfg)
-
-		clientLevel, apiLevel := resolveClientLogLevels(runtimeCfg)
-		rc.SetLogLevel(clientLevel)
-		rc.SetLogAPICalls(apiLevel)
+		bridge.ApplyClientLogLevels(logger, "rocketchatclient", rc, runtimeCfg, &runtimeCfg.RocketChat.SharedConfig)
 		rc.SetReconnectMessageSyncLimit(reconnectSyncLimit(&runtimeCfg.RocketChat))
 	}
 }

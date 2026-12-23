@@ -145,7 +145,7 @@ func New(
 
 	setBridgeLogLevels := func(rc *config.RuntimeConfig) {
 		applyBridgeLogLevel(ourlog, rc)
-		applyClientLogLevels(gc, rc)
+		bridge.ApplyClientLogLevels(logger, "googlechatclient", gc, rc, &rc.GoogleChat.SharedConfig)
 	}
 
 	setBridgeLogLevels(rc)
@@ -309,27 +309,6 @@ func applyBridgeLogLevel(ourlog *logrus.Logger, rc *config.RuntimeConfig) {
 		ourlog.SetLevel(logrus.DebugLevel)
 	default:
 		ourlog.SetLevel(logrus.InfoLevel)
-	}
-}
-
-func applyClientLogLevels(gc *googlechatclient.Client, rc *config.RuntimeConfig) {
-	gc.SetLogLevel("info")
-
-	if rc.GoogleChat.ClientLogLevel != "" {
-		logger.Infof("enabling googlechatclient logging: level: %s", rc.GoogleChat.ClientLogLevel)
-		gc.SetLogLevel(strings.ToLower(rc.GoogleChat.ClientLogLevel))
-	}
-
-	gc.SetLogAPICalls("error")
-
-	if rc.Profiling {
-		if rc.Trace {
-			logger.Infof("enabling googlechatclient API logging: level: trace")
-			gc.SetLogAPICalls("trace")
-		} else if rc.Debug {
-			logger.Infof("enabling googlechatclient API logging: level: warn")
-			gc.SetLogAPICalls("warn")
-		}
 	}
 }
 

@@ -153,7 +153,7 @@ func New(
 
 	setBridgeLogLevels := func(rc *config.RuntimeConfig) {
 		applyBridgeLogLevel(ourlog, rc)
-		applyClientLogLevels(mc, rc)
+		bridge.ApplyClientLogLevels(logger, "msteamsclient", mc, rc, &rc.MSTeams.SharedConfig)
 	}
 
 	setBridgeLogLevels(rc)
@@ -341,27 +341,6 @@ func applyBridgeLogLevel(ourlog *logrus.Logger, rc *config.RuntimeConfig) {
 		ourlog.SetLevel(logrus.DebugLevel)
 	default:
 		ourlog.SetLevel(logrus.InfoLevel)
-	}
-}
-
-func applyClientLogLevels(mc *msteamsclient.Client, rc *config.RuntimeConfig) {
-	mc.SetLogLevel("info")
-
-	if rc.MSTeams.ClientLogLevel != "" {
-		logger.Infof("enabling msteamsclient logging: level: %s", rc.MSTeams.ClientLogLevel)
-		mc.SetLogLevel(strings.ToLower(rc.MSTeams.ClientLogLevel))
-	}
-
-	mc.SetLogAPICalls("error")
-
-	if rc.Profiling {
-		if rc.Trace {
-			logger.Infof("enabling msteamsclient API logging: level: trace")
-			mc.SetLogAPICalls("trace")
-		} else if rc.Debug {
-			logger.Infof("enabling msteamsclient API logging: level: warn")
-			mc.SetLogAPICalls("warn")
-		}
 	}
 }
 

@@ -22,14 +22,14 @@ The examples below assume `ShortenThreadID = 5` for readability. With the defaul
 
 ## configuration options
 
-These options can be configured per bridge in `matterircd.toml` (global defaults are also supported where noted):
+These options can be configured under `[bridge]` (or `[common]`) for all bridges and overridden per protocol section in `matterircd.toml` (top-level `ShortenThreadID`, `HideThreadIDPrefix`, and `ThreadContextColor` are still accepted with a deprecation warning):
 
 - `PrefixContext = true`: Prefix each message with `[@@<id>]` (default `false`).
 - `SuffixContext = true`: Append `[@@<id>]` to the end of each message instead of prefixing it (default `false`).
-- `ThreadContext = "mattermost+post"` (or `"+post"`): On thread replies, display both the parent thread ID and the reply's own post ID (`[->@@<thread_id>,@@<post_id>]`, or `[↪@@<thread_id>,@@<post_id>]` when `Unicode = true`). Without `+post`, replies display only the parent thread ID (`[->@@<thread_id>]`).
-- `ShortenThreadID = 5` *(global or per-bridge)*: Shorten displayed IDs to at least `N` characters (minimum `2`), automatically extending when another seen ID in the channel shares the same prefix. Appends `…` when `Unicode = true` (e.g. `[@@t3rot…]`), or displays the bare prefix when `Unicode = false` (e.g. `[@@t3rot]`). Shortened IDs (with or without `…`) are resolved back to full IDs on input via an in-memory and BoltDB prefix index. Default `0` (full IDs).
-- `HideThreadIDPrefix = true` *(global or per-bridge)*: Omit the leading `@@` inside displayed tags (e.g. `[t3rot]` / `[t3rot…]` instead of `[@@t3rot]` / `[@@t3rot…]`, default `false`).
-- `ThreadContextColor` *(global or per-bridge)*: Deterministically colorize thread context tags using the IRC 99-color palette (`"off"` by default, or `"dark"`, `"light"`, `"auto"` / `"on"`) so replies in the same thread share a consistent color across IRC clients.
+- `ThreadContext = "+post"` (or `"mattermost+post"`, `"matrix+post"`, etc.): On thread replies, display both the parent thread ID and the reply's own post ID (`[->@@<thread_id>,@@<post_id>]`, or `[↪@@<thread_id>,@@<post_id>]` when `Unicode = true`). Without `+post`, replies display only the parent thread ID (`[->@@<thread_id>]`).
+- `ShortenThreadID = 5`: Shorten displayed IDs to at least `N` characters (minimum `2`), automatically extending when another seen ID in the channel shares the same prefix. Appends `…` when `Unicode = true` (e.g. `[@@t3rot…]`), or displays the bare prefix when `Unicode = false` (e.g. `[@@t3rot]`). Shortened IDs (with or without `…`) are resolved back to full IDs on input via an in-memory and BoltDB prefix index. Default `0` (full IDs).
+- `HideThreadIDPrefix = true`: Omit the leading `@@` inside displayed tags (e.g. `[t3rot]` / `[t3rot…]` instead of `[@@t3rot]` / `[@@t3rot…]`, default `false`).
+- `ThreadContextColor`: Deterministically colorize thread context tags using the IRC 99-color palette (`"off"` by default, or `"dark"`, `"light"`, `"auto"` / `"on"`) so replies in the same thread share a consistent color across IRC clients.
 - `ReplyPrefix`: Override the reply prefix glyph shown inside thread context tags (defaults to `"->"`, or `"↪"` when `Unicode = true`).
 - `ShowContextMulti = true`: Show context for multi-line messages only at the end (default `false`).
 

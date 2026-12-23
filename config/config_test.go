@@ -1,14 +1,17 @@
 package config
 
 import (
+	"bytes"
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/fsnotify/fsnotify"
+	"github.com/sirupsen/logrus"
 	"github.com/spf13/pflag"
 	"github.com/stretchr/testify/assert"
 )
@@ -279,4 +282,265 @@ func TestShouldReloadForWatchEventTracksSymlinkDirChange(t *testing.T) {
 	assert.Equal(t, dirA, oldDir)
 	assert.Equal(t, dirB, newDir)
 	assert.Equal(t, fileB, realFile)
+}
+
+func loadTestTOML(t *testing.T, content string) (*Config, string) {
+	t.Helper()
+
+	cfgPath := filepath.Join(t.TempDir(), "matterircd.toml")
+	writeTestFile(t, cfgPath, content)
+
+	cfg, err := Load(cfgPath, pflag.NewFlagSet("test", pflag.ContinueOnError))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	return cfg, cfgPath
+}
+
+func captureConfigLogs(t *testing.T) *bytes.Buffer {
+	t.Helper()
+
+	prev := logger
+	buf := &bytes.Buffer{}
+	l := logrus.New()
+	l.SetOutput(buf)
+	l.SetLevel(logrus.WarnLevel)
+	logger = logrus.NewEntry(l)
+
+	t.Cleanup(func() { logger = prev })
+
+	return buf
+}
+
+func TestBridgeAndCommonSectionInheritanceAndOverrides(t *testing.T) {
+	logBuf := captureConfigLogs(t)
+	cfg, cfgPath := loadTestTOML(t, `[common]
+Unicode = true
+PrefixContext = true
+ShortenThreadID = 6
+ThreadContextColor = "dark"
+HideThreadIDPrefix = true
+ReplyPrefix = ">"
+JoinExclude = ["#common-only"]
+CustomEmoji = ["foo=bar", "baz=qux"]
+ReplayStrategy = "saved"
+MaxReplayDuration = "48h"
+HighlightRepliedThreads = "nick"
+ClientLogLevel = "warn"
+ClientAPILogLevel = "info"
+Restrict = ["ignored-common"]
+SkipTLSVerify = true
+
+[bridge]
+Disable = true
+ShortenThreadID = 5
+ThreadContextColor = "light"
+JoinExclude = ["#bridge-spam", "#noise"]
+CustomEmoji = ["bridge=one"]
+ClientLogLevel = "debug"
+
+[mattermost]
+Disable = false
+Restrict = ["mm.example.com"]
+SkipTLSVerify = true
+
+[matrix]
+Disable = false
+Unicode = false
+ShortenThreadID = 0
+HideThreadIDPrefix = false
+ReplyPrefix = ""
+JoinExclude = []
+CustomEmoji = []
+ClientLogLevel = ""
+ClientAPILogLevel = "trace"
+AntiIdle = true
+
+[googlechat]
+Disable = false
+
+[slack]
+Disable = false
+JoinExclude = ["#slack-only"]
+CustomEmoji = ["slack=two"]
+
+[mastodon]
+Disable = false
+`)
+
+	rc := cfg.Current()
+
+	// Protocol-specific defaults preserved when AntiIdle / QuoteThreaded are unset in [bridge]/[common].
+	assert.True(t, rc.Mattermost.AntiIdle)
+	assert.False(t, rc.Slack.AntiIdle)
+	assert.True(t, rc.Matrix.AntiIdle)
+	assert.False(t, rc.GoogleChat.Bridge.QuoteThreaded)
+	assert.True(t, rc.Mattermost.Bridge.QuoteThreaded)
+
+	// Disable inherits from [bridge], overridable with Disable = false.
+	assert.False(t, rc.BridgeDisabled("mattermost"))
+	assert.False(t, rc.BridgeDisabled("mastodon"))
+	assert.True(t, rc.BridgeDisabled("msteams"))
+
+	// Restrict and SkipTLSVerify are strictly protocol-specific and warn if set in [bridge]/[common].
+	assert.Equal(t, []string{"mm.example.com"}, rc.Mattermost.Bridge.Restrict)
+	assert.True(t, rc.Mattermost.SkipTLSVerify)
+	assert.Empty(t, rc.Matrix.Bridge.Restrict)
+	assert.False(t, rc.Matrix.SkipTLSVerify)
+	assert.Contains(t, logBuf.String(), "common.Restrict is protocol-specific")
+	assert.Contains(t, logBuf.String(), "common.SkipTLSVerify is protocol-specific")
+
+	// [bridge] > [common] precedence (and Mastodon inherits BridgeConfig + FormatterConfig).
+	assert.True(t, rc.Mattermost.Formatter.Unicode)
+	assert.True(t, rc.Mattermost.Bridge.PrefixContext)
+	assert.Equal(t, 5, rc.Mattermost.Bridge.ShortenThreadID)
+	assert.Equal(t, "light", rc.Mattermost.Bridge.ThreadContextColor)
+	assert.True(t, rc.Mattermost.Bridge.HideThreadIDPrefix)
+	assert.Equal(t, ">", rc.Mattermost.Bridge.ReplyPrefix)
+	assert.Equal(t, []string{"#bridge-spam", "#noise"}, rc.Mattermost.Bridge.JoinExclude)
+	assert.Equal(t, map[string]string{"bridge": "one"}, rc.Mattermost.Formatter.CustomEmoji)
+	assert.Equal(t, "saved", rc.Mattermost.ReplayStrategy)
+	assert.Equal(t, 48*time.Hour, rc.Mattermost.MaxReplayDuration)
+	assert.Equal(t, "nick", rc.Mattermost.HighlightRepliedThreads)
+	assert.Equal(t, "debug", rc.Mattermost.ClientLogLevel)
+	assert.Equal(t, "info", rc.Mattermost.ClientAPILogLevel)
+	assert.True(t, rc.Mastodon.Formatter.Unicode)
+	assert.Equal(t, 5, rc.Mastodon.Bridge.ShortenThreadID)
+
+	// Explicit falsy/zero/empty overrides beat [bridge]/[common]; slices & CustomEmoji replace.
+	assert.False(t, rc.Matrix.Formatter.Unicode)
+	assert.Equal(t, 0, rc.Matrix.Bridge.ShortenThreadID)
+	assert.False(t, rc.Matrix.Bridge.HideThreadIDPrefix)
+	assert.Empty(t, rc.Matrix.Bridge.ReplyPrefix)
+	assert.Empty(t, rc.Matrix.Bridge.JoinExclude)
+	assert.Empty(t, rc.Matrix.Formatter.CustomEmoji)
+	assert.Empty(t, rc.Matrix.ClientLogLevel)
+	assert.Equal(t, "trace", rc.Matrix.ClientAPILogLevel)
+	assert.Equal(t, []string{"#slack-only"}, rc.Slack.Bridge.JoinExclude)
+	assert.Equal(t, map[string]string{"slack": "two"}, rc.Slack.Formatter.CustomEmoji)
+
+	// Live reload removing [matrix] overrides reverts cleanly to [bridge]; explicit [bridge] AntiIdle/QuoteThreaded apply.
+	writeTestFile(t, cfgPath, "[bridge]\nDisable = true\nUnicode = true\nShortenThreadID = 5\nAntiIdle = true\nQuoteThreaded = true\n\n[matrix]\n\n[googlechat]\nQuoteThreaded = false\n")
+
+	err := cfg.Reload()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	rc = cfg.Current()
+	assert.True(t, rc.BridgeDisabled("mastodon"))
+	assert.True(t, rc.Matrix.Formatter.Unicode)
+	assert.Equal(t, 5, rc.Matrix.Bridge.ShortenThreadID)
+	assert.True(t, rc.Slack.AntiIdle)
+	assert.True(t, rc.Matrix.Bridge.QuoteThreaded)
+	assert.False(t, rc.GoogleChat.Bridge.QuoteThreaded)
+}
+
+func TestLastViewedSaveFileSubstitutionAndFallback(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+
+	cfg, cfgPath := loadTestTOML(t, "")
+	assert.Equal(t, DefaultLastViewedSaveFile, cfg.Current().EffectiveLastViewedSaveFile("mattermost", DefaultLastViewedSaveFile))
+	assert.Equal(t, DefaultLastViewedSaveFile, cfg.Current().EffectiveLastViewedSaveFile("matrix", DefaultLastViewedSaveFile))
+
+	// Legacy [mattermost].LastViewedSaveFile fallback.
+	writeTestFile(t, cfgPath, "[mattermost]\nLastViewedSaveFile = \"/var/lib/legacy.db\"\n")
+
+	err := cfg.Reload()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	assert.Equal(t, "/var/lib/legacy.db", cfg.Current().EffectiveLastViewedSaveFile("matrix", DefaultLastViewedSaveFile))
+
+	// {protocol} substitution + explicit protocol override + explicit empty override.
+	writeTestFile(t, cfgPath, "[bridge]\nLastViewedSaveFile = \"~/dbs/matterircd-lastsaved-{protocol}.db\"\n\n[slack]\nLastViewedSaveFile = \"/tmp/custom-slack.db\"\n\n[matrix]\nLastViewedSaveFile = \"\"\n")
+
+	err = cfg.Reload()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	rc := cfg.Current()
+	assert.Equal(t, filepath.Join(home, "dbs", "matterircd-lastsaved-mattermost.db"), rc.EffectiveLastViewedSaveFile("mattermost", DefaultLastViewedSaveFile))
+	assert.Equal(t, filepath.Join(home, "dbs", "matterircd-lastsaved-whatsapp.db"), rc.EffectiveLastViewedSaveFile("whatsapp", DefaultLastViewedSaveFile))
+	assert.Equal(t, "/tmp/custom-slack.db", rc.EffectiveLastViewedSaveFile("slack", DefaultLastViewedSaveFile))
+	assert.Equal(t, DefaultLastViewedSaveFile, rc.EffectiveLastViewedSaveFile("matrix", DefaultLastViewedSaveFile))
+}
+
+func TestDeprecationWarningsAndClientLogLevels(t *testing.T) {
+	logBuf := captureConfigLogs(t)
+	cfg, cfgPath := loadTestTOML(t, "[bridge]\nShortenThreadID = 4\nThreadContextColor = \"auto\"\nHideThreadIDPrefix = true\n")
+	assert.Empty(t, logBuf.String())
+
+	writeTestTOML := "ShortenThreadID = 3\nThreadContextColor = \"dark\"\nHideThreadIDPrefix = true\n\n[bridge]\nClientLogLevel = \"warn\"\n\n[mattermost]\nClientLogLevel = \"\"\nMatterclientLogLevel = \"debug\"\n\n[matrix]\nMatrixclientLogLevel = \"error\"\nClientLogLevel = \"trace\"\n"
+	writeTestFile(t, cfgPath, writeTestTOML)
+
+	err := cfg.Reload()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	rc := cfg.Current()
+	assert.Equal(t, 3, rc.Mattermost.Bridge.ShortenThreadID)
+	assert.Equal(t, "dark", rc.Mattermost.Bridge.ThreadContextColor)
+	assert.True(t, rc.Mattermost.Bridge.HideThreadIDPrefix)
+	assert.Equal(t, "debug", rc.Mattermost.ClientLogLevel)
+	assert.Equal(t, "trace", rc.Matrix.ClientLogLevel)
+	assert.Equal(t, "warn", rc.Slack.ClientLogLevel)
+
+	for _, want := range []string{
+		"top-level ShortenThreadID is deprecated",
+		"top-level ThreadContextColor is deprecated",
+		"top-level HideThreadIDPrefix is deprecated",
+		"mattermost.MatterclientLogLevel is deprecated",
+		"matrix.MatrixclientLogLevel is deprecated",
+	} {
+		assert.Equal(t, 1, strings.Count(logBuf.String(), want), want)
+	}
+
+	for _, tc := range []struct {
+		rc      RuntimeConfig
+		val     string
+		want    string
+		enabled bool
+	}{
+		{RuntimeConfig{}, "", "error", false},
+		{RuntimeConfig{}, "   ", "error", false},
+		{RuntimeConfig{}, " DEBUG ", "debug", true},
+		{RuntimeConfig{GlobalConfig: GlobalConfig{Profiling: true, Debug: true}}, "", "warn", true},
+		{RuntimeConfig{GlobalConfig: GlobalConfig{Profiling: true, Trace: true}}, "", "trace", true},
+		{RuntimeConfig{GlobalConfig: GlobalConfig{Profiling: true, Trace: true}}, "info", "info", true},
+	} {
+		level, enabled := tc.rc.ResolveClientAPILogLevel(tc.val)
+		assert.Equal(t, tc.want, level)
+		assert.Equal(t, tc.enabled, enabled)
+	}
+}
+
+func TestBridgeAndCommonIncludeConfigAndEnvVars(t *testing.T) {
+	dir := t.TempDir()
+	writeTestFile(t, filepath.Join(dir, "bridge-defaults.toml"), "Unicode = true\nShortenThreadID = 5\n")
+	writeTestFile(t, filepath.Join(dir, "common-defaults.toml"), "PrefixContext = true\nShortenThreadID = 7\n")
+
+	mainCfg := filepath.Join(dir, "matterircd.toml")
+	writeTestFile(t, mainCfg, "[bridge]\nIncludeConfig = \"bridge-defaults.toml\"\n\n[common]\nIncludeConfig = \"common-defaults.toml\"\n")
+
+	t.Setenv("MATTERIRCD_COMMON_REPLAYSTRATEGY", "server")
+	t.Setenv("MATTERIRCD_MATRIX_UNICODE", "false")
+
+	cfg, err := Load(mainCfg, pflag.NewFlagSet("test", pflag.ContinueOnError))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	rc := cfg.Current()
+	assert.True(t, rc.Mattermost.Formatter.Unicode)
+	assert.False(t, rc.Matrix.Formatter.Unicode)
+	assert.True(t, rc.Mattermost.Bridge.PrefixContext)
+	assert.Equal(t, 5, rc.Mattermost.Bridge.ShortenThreadID)
+	assert.Equal(t, "server", rc.Mattermost.ReplayStrategy)
 }

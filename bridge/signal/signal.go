@@ -130,7 +130,7 @@ func Link(
 		StatePath:  resolveStatePath(rc),
 		DeviceName: name,
 	})
-	applyClientLogLevels(sc, rc)
+	bridge.ApplyClientLogLevels(logger, "signalclient", sc, rc, &rc.Signal.SharedConfig)
 	sc.OnLinkPrompt = onLinkPrompt
 
 	return sc.Link(ctx, name)
@@ -196,7 +196,7 @@ func New(
 
 	setBridgeLogLevels := func(rc *config.RuntimeConfig) {
 		applyBridgeLogLevel(ourlog, rc)
-		applyClientLogLevels(sc, rc)
+		bridge.ApplyClientLogLevels(logger, "signalclient", sc, rc, &rc.Signal.SharedConfig)
 
 		sc.Lock()
 		sc.ForceSyncOnReconnect = rc.Signal.ForceSyncOnReconnect
@@ -249,27 +249,6 @@ func applyBridgeLogLevel(ourlog *logrus.Logger, rc *config.RuntimeConfig) {
 		ourlog.SetLevel(logrus.DebugLevel)
 	default:
 		ourlog.SetLevel(logrus.InfoLevel)
-	}
-}
-
-func applyClientLogLevels(sc *signalclient.Client, rc *config.RuntimeConfig) {
-	sc.SetLogLevel("info")
-
-	if rc.Signal.ClientLogLevel != "" {
-		logger.Infof("enabling signalclient logging: level: %s", rc.Signal.ClientLogLevel)
-		sc.SetLogLevel(strings.ToLower(rc.Signal.ClientLogLevel))
-	}
-
-	sc.SetLogAPICalls("error")
-
-	if rc.Profiling {
-		if rc.Trace {
-			logger.Infof("enabling signalclient API logging: level: trace")
-			sc.SetLogAPICalls("trace")
-		} else if rc.Debug {
-			logger.Infof("enabling signalclient API logging: level: warn")
-			sc.SetLogAPICalls("warn")
-		}
 	}
 }
 

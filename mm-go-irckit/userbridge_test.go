@@ -5195,3 +5195,92 @@ func TestReplayGateTrimsStaleHeldOnSupersedingReplay(t *testing.T) {
 	u.drainReadyReplayQueues(context.Background())
 	assert.Equal(t, []string{"arrived-during-sync1"}, captureEpoch.snapshot())
 }
+
+func TestLastViewedSaveFileReloadSendsServerNotice(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "lastsaved-matrix.db")
+
+	db, err := bolt.Open(dbPath, 0o600, &bolt.Options{Timeout: time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	cfgPath := filepath.Join(dir, "matterircd.toml")
+	initialTOML := fmt.Sprintf("[bridge]\nLastViewedSaveFile = %q\n", filepath.Join(dir, "lastsaved-{protocol}.db"))
+
+	err = os.WriteFile(cfgPath, []byte(initialTOML), 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	testCfg, err := config.Load(cfgPath, pflag.NewFlagSet("test", pflag.ContinueOnError))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	reload := func(content string) {
+		t.Helper()
+
+		if content != "" {
+			writeErr := os.WriteFile(cfgPath, []byte(content), 0o600)
+			if writeErr != nil {
+				t.Fatal(writeErr)
+			}
+		}
+
+		reloadErr := testCfg.Reload()
+		if reloadErr != nil {
+			t.Fatal(reloadErr)
+		}
+	}
+
+	rc := &recordNetConn{}
+	u := NewUserBridge(rc, ServerConfig{Name: "matterircd"}.Server(), testCfg, map[string]*bolt.DB{serviceMatrix: db})
+	br := &replayTestBridge{protocol: serviceMatrix}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	evCh := make(chan *bridge.Event)
+	done := make(chan struct{})
+
+	go func() {
+		defer close(done)
+
+		u.handleEventChanFor(ctx, br, evCh)
+	}()
+
+	// Wait until handleEventChanFor has registered its reload hook by triggering a
+	// changed reload and asserting delivery via the session goroutine.
+	assert.Eventually(t, func() bool {
+		reload("[bridge]\nLastViewedSaveFile = \"/tmp/new-{protocol}.db\"\n")
+
+		return strings.Contains(rc.take(), fmt.Sprintf("NOTICE * :*** matrix.LastViewedSaveFile changed from %q to \"/tmp/new-matrix.db\", a matterircd restart is required for it to take effect", dbPath))
+	}, 2*time.Second, 10*time.Millisecond)
+
+	// Reverting back to the open DB path emits no spurious restart notice.
+	reload(initialTOML)
+	time.Sleep(30 * time.Millisecond)
+	assert.Empty(t, rc.take())
+
+	// Stopping handleEventChanFor unregisters the hook so later reloads emit nothing.
+	cancel()
+	<-done
+
+	reload("[matrix]\nLastViewedSaveFile = \"/tmp/after-exit.db\"\n")
+	assert.Empty(t, rc.take())
+
+	// Back-to-back change then revert before consumption drains the pending notice.
+	reload(initialTOML)
+
+	noticeCh, unregister := u.registerLastViewedReloadNotice(br)
+	defer unregister()
+
+	reload("[bridge]\nLastViewedSaveFile = \"/tmp/transient-{protocol}.db\"\n")
+	reload(initialTOML)
+
+	select {
+	case msg := <-noticeCh:
+		t.Fatalf("expected reverted notice to be drained, got %q", msg)
+	default:
+	}
+}

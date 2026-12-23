@@ -121,7 +121,7 @@ func Link(
 		StatePath:  resolveStatePath(rc),
 		DeviceName: name,
 	})
-	applyClientLogLevels(wc, rc)
+	bridge.ApplyClientLogLevels(logger, "whatsappclient", wc, rc, &rc.WhatsApp.SharedConfig)
 	wc.OnLinkPrompt = onLinkPrompt
 
 	return wc.Link(ctx, name)
@@ -148,7 +148,7 @@ func LinkWithPhone(
 		StatePath:  resolveStatePath(rc),
 		DeviceName: name,
 	})
-	applyClientLogLevels(wc, rc)
+	bridge.ApplyClientLogLevels(logger, "whatsappclient", wc, rc, &rc.WhatsApp.SharedConfig)
 	wc.OnPairCode = onPairCode
 
 	return wc.LinkWithPhone(ctx, phoneNumber, name)
@@ -217,7 +217,7 @@ func New(
 
 	setBridgeLogLevels := func(newRC *config.RuntimeConfig) {
 		applyBridgeLogLevel(ourlog, newRC)
-		applyClientLogLevels(wc, newRC)
+		bridge.ApplyClientLogLevels(logger, "whatsappclient", wc, newRC, &newRC.WhatsApp.SharedConfig)
 
 		if lastEnableTyping.Swap(newRC.EnableTyping) != newRC.EnableTyping {
 			wc.SetEnablePresence(newRC.EnableTyping)
@@ -292,27 +292,6 @@ func applyBridgeLogLevel(ourlog *logrus.Logger, rc *config.RuntimeConfig) {
 		ourlog.SetLevel(logrus.DebugLevel)
 	default:
 		ourlog.SetLevel(logrus.InfoLevel)
-	}
-}
-
-func applyClientLogLevels(wc *whatsappclient.Client, rc *config.RuntimeConfig) {
-	wc.SetLogLevel("info")
-
-	if rc.WhatsApp.ClientLogLevel != "" {
-		logger.Infof("enabling whatsappclient logging: level: %s", rc.WhatsApp.ClientLogLevel)
-		wc.SetLogLevel(strings.ToLower(rc.WhatsApp.ClientLogLevel))
-	}
-
-	wc.SetLogAPICalls("error")
-
-	if rc.Profiling {
-		if rc.Trace {
-			logger.Infof("enabling whatsappclient API logging: level: trace")
-			wc.SetLogAPICalls("trace")
-		} else if rc.Debug {
-			logger.Infof("enabling whatsappclient API logging: level: warn")
-			wc.SetLogAPICalls("warn")
-		}
 	}
 }
 

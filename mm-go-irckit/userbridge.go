@@ -298,8 +298,73 @@ func (u *User) handleEventChan(ctx context.Context, eventChan <-chan *bridge.Eve
 	u.handleEventChanFor(ctx, u.currentBridge(), eventChan)
 }
 
+func (u *User) registerLastViewedReloadNotice(br bridge.Bridger) (<-chan string, func()) {
+	if u.cfg == nil || br == nil {
+		return nil, func() {}
+	}
+
+	proto := br.Protocol()
+	if proto == "" || proto == serviceMastodon {
+		return nil, func() {}
+	}
+
+	openPath := ""
+	if db := u.getDB(proto); db != nil {
+		openPath = db.Path()
+	}
+
+	if openPath == "" {
+		openPath = u.cfg.Current().EffectiveLastViewedSaveFile(proto, config.DefaultLastViewedSaveFile)
+	}
+
+	noticeCh := make(chan string, 1)
+
+	var lastWarned atomic.Value
+
+	lastWarned.Store("")
+
+	unregister := u.cfg.RegisterReloadHook(func(newRC *config.RuntimeConfig) {
+		next := newRC.EffectiveLastViewedSaveFile(proto, config.DefaultLastViewedSaveFile)
+		if next == openPath {
+			lastWarned.Store("")
+
+			select {
+			case <-noticeCh:
+			default:
+			}
+
+			return
+		}
+
+		if prev, _ := lastWarned.Swap(next).(string); prev == next {
+			return
+		}
+
+		msg := fmt.Sprintf("%s.LastViewedSaveFile changed from %q to %q, a matterircd restart is required for it to take effect", proto, openPath, next)
+
+		select {
+		case noticeCh <- msg:
+		default:
+			select {
+			case <-noticeCh:
+			default:
+			}
+
+			select {
+			case noticeCh <- msg:
+			default:
+			}
+		}
+	})
+
+	return noticeCh, unregister
+}
+
 //nolint:funlen
 func (u *User) handleEventChanFor(ctx context.Context, br bridge.Bridger, eventChan <-chan *bridge.Event) {
+	dbNoticeCh, unregisterDBNotice := u.registerLastViewedReloadNotice(br)
+	defer unregisterDBNotice()
+
 	// Flush to disk every 2 minutes to prevent I/O bottlenecks
 	flushTicker := time.NewTicker(2 * time.Minute)
 	defer flushTicker.Stop()
@@ -351,6 +416,9 @@ func (u *User) handleEventChanFor(ctx context.Context, br bridge.Bridger, eventC
 			}
 
 			u.handleLiveEventFor(ctx, br, event)
+
+		case notice := <-dbNoticeCh:
+			u.sendServerNotice(notice, br.Protocol())
 
 		case <-u.replayWakeCh:
 			u.drainReadyReplayQueuesFor(ctx, br)
