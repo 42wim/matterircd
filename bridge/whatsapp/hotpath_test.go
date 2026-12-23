@@ -942,3 +942,143 @@ func TestWhatsAppHistoryChronologicalSortingAndTieBreaking(t *testing.T) {
 	assert.Equal(t, []string{"root", "a", "b", "z"}, extractIDs(h.getThread("root")))
 	assert.Equal(t, []string{"root", "a", "b", "z", "c"}, extractIDs(h.search("msg")))
 }
+
+func TestWhatsAppNewInitialOnWsConnectOnceAndSubsequentReconnect(t *testing.T) {
+	cfgPath := filepath.Join(t.TempDir(), "matterircd.toml")
+
+	err := os.WriteFile(cfgPath, []byte(""), 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := config.Load(cfgPath, pflag.NewFlagSet("test", pflag.ContinueOnError))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("early OnConnect during Login fires onWsConnect once and suppresses duplicate", func(t *testing.T) {
+		var connectCalls atomic.Int32
+
+		connectCh := make(chan struct{}, 4)
+
+		br, wc, loginErr := newWithLogin(
+			t.Context(),
+			cfg,
+			bridge.Credentials{},
+			make(chan *bridge.Event, 8),
+			func() {
+				connectCalls.Add(1)
+
+				connectCh <- struct{}{}
+			},
+			nil,
+			func(wc *whatsappclient.Client, _ context.Context) error {
+				// Simulate WhatsApp firing OnConnect before initialLoginDone is published.
+				wc.OnConnect()
+
+				return nil
+			},
+		)
+		if loginErr != nil {
+			t.Fatalf("newWithLogin failed: %v", loginErr)
+		}
+
+		defer func() {
+			_ = br.Logout(t.Context())
+		}()
+
+		select {
+		case <-connectCh:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for initial onWsConnect")
+		}
+
+		// A duplicate initial OnConnect without an intervening disconnect must not re-fire onWsConnect.
+		wc.OnConnect()
+		assert.Equal(t, int32(1), connectCalls.Load())
+
+		// A real disconnect followed by reconnect must invoke onWsConnect again.
+		wc.OnDisconnect(errors.New("transient disconnect"))
+		wc.OnConnect()
+
+		select {
+		case <-connectCh:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for reconnect onWsConnect")
+		}
+
+		assert.Equal(t, int32(2), connectCalls.Load())
+	})
+
+	t.Run("authExpired during Login does not invoke onWsConnect", func(t *testing.T) {
+		var connectCalls atomic.Int32
+
+		_, _, loginErr := newWithLogin(
+			t.Context(),
+			cfg,
+			bridge.Credentials{},
+			make(chan *bridge.Event, 8),
+			func() { connectCalls.Add(1) },
+			nil,
+			func(wc *whatsappclient.Client, _ context.Context) error {
+				wc.OnConnect()
+				wc.OnDisconnect(whatsappclient.ErrAuthExpired)
+
+				return nil
+			},
+		)
+		if !errors.Is(loginErr, whatsappclient.ErrAuthExpired) {
+			t.Fatalf("expected ErrAuthExpired, got %v", loginErr)
+		}
+
+		assert.Equal(t, int32(0), connectCalls.Load())
+	})
+
+	t.Run("Logout does not deadlock while initial onWsConnect is blocked", func(t *testing.T) {
+		started := make(chan struct{})
+		release := make(chan struct{})
+
+		br, _, loginErr := newWithLogin(
+			t.Context(),
+			cfg,
+			bridge.Credentials{},
+			make(chan *bridge.Event, 8),
+			func() {
+				close(started)
+				<-release
+			},
+			nil,
+			func(wc *whatsappclient.Client, _ context.Context) error {
+				wc.OnConnect()
+
+				return nil
+			},
+		)
+		if loginErr != nil {
+			t.Fatalf("newWithLogin failed: %v", loginErr)
+		}
+
+		select {
+		case <-started:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for initial onWsConnect to start")
+		}
+
+		logoutDone := make(chan struct{})
+
+		go func() {
+			_ = br.Logout(t.Context())
+
+			close(logoutDone)
+		}()
+
+		select {
+		case <-logoutDone:
+		case <-time.After(2 * time.Second):
+			close(release)
+			t.Fatal("Logout deadlocked waiting for blocked onWsConnect")
+		}
+
+		close(release)
+	})
+}

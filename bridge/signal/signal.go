@@ -45,6 +45,7 @@ type Signal struct {
 	authExpired            atomic.Bool
 	authNotified           atomic.Bool
 	initialLoginDone       atomic.Bool
+	initialConnectSent     atomic.Bool
 	reconnectSyncNeeded    atomic.Bool
 	reconnectRefreshGroups atomic.Bool
 	onWsDisconnect         func(error)
@@ -138,8 +139,6 @@ func Link(
 
 // New logs in to Signal using the linked device in StateSaveFile and returns a
 // bridge.Bridger plus the underlying signalclient.Client.
-//
-//nolint:funlen
 func New(
 	ctx context.Context,
 	cfg *config.Config,
@@ -147,6 +146,29 @@ func New(
 	eventChan chan *bridge.Event,
 	onWsConnect func(),
 	onWsDisconnect func(error),
+) (bridge.Bridger, *signalclient.Client, error) {
+	return newWithLogin(
+		ctx,
+		cfg,
+		cred,
+		eventChan,
+		onWsConnect,
+		onWsDisconnect,
+		func(sc *signalclient.Client, loginCtx context.Context) error {
+			return sc.Login(loginCtx)
+		},
+	)
+}
+
+//nolint:funlen
+func newWithLogin(
+	ctx context.Context,
+	cfg *config.Config,
+	cred bridge.Credentials,
+	eventChan chan *bridge.Event,
+	onWsConnect func(),
+	onWsDisconnect func(error),
+	loginFn func(*signalclient.Client, context.Context) error,
 ) (bridge.Bridger, *signalclient.Client, error) {
 	rc := cfg.Current()
 	ourlog := initLogger(rc)
@@ -206,7 +228,7 @@ func New(
 	setBridgeLogLevels(rc)
 	s.unregisterReloadHook = cfg.RegisterReloadHook(setBridgeLogLevels)
 
-	err := sc.Login(bridgeCtx)
+	err := loginFn(sc, bridgeCtx)
 	if err != nil {
 		s.unregisterReloadHook()
 		bridgeCancel()
@@ -237,6 +259,11 @@ func New(
 	}
 
 	s.wg.Go(s.handleSignal)
+
+	if !s.authExpired.Load() && !s.loggedOut.Load() && s.ctx.Err() == nil &&
+		s.initialConnectSent.CompareAndSwap(false, true) && onWsConnect != nil {
+		go onWsConnect()
+	}
 
 	return s, sc, nil
 }
@@ -280,16 +307,33 @@ func (s *Signal) goTracked(fn func()) bool {
 }
 
 func (s *Signal) handleWsConnect(sc *signalclient.Client, onWsConnect func()) {
-	if !s.enterWorker() {
+	if !s.prepareWsConnect(sc) {
 		return
+	}
+
+	if onWsConnect != nil {
+		onWsConnect()
+	}
+}
+
+func (s *Signal) prepareWsConnect(sc *signalclient.Client) bool {
+	if !s.enterWorker() {
+		return false
 	}
 	defer s.wg.Done()
 
 	if s.ctx.Err() != nil || s.authExpired.Load() || !s.initialLoginDone.Load() {
-		return
+		return false
 	}
 
-	if s.reconnectSyncNeeded.Swap(false) && s.cfg != nil && s.cfg.Current().Signal.ForceSyncOnReconnect {
+	isReconnect := s.reconnectSyncNeeded.Swap(false)
+	isInitial := s.initialConnectSent.CompareAndSwap(false, true)
+
+	if !isReconnect && !isInitial {
+		return false
+	}
+
+	if isReconnect && s.cfg != nil && s.cfg.Current().Signal.ForceSyncOnReconnect {
 		if sc != nil {
 			sc.SyncContacts(s.ctx)
 		}
@@ -306,13 +350,7 @@ func (s *Signal) handleWsConnect(sc *signalclient.Client, onWsConnect func()) {
 		}
 	}
 
-	if s.loggedOut.Load() || s.ctx.Err() != nil || s.authExpired.Load() {
-		return
-	}
-
-	if onWsConnect != nil {
-		onWsConnect()
-	}
+	return !s.loggedOut.Load() && s.ctx.Err() == nil && !s.authExpired.Load()
 }
 
 func (s *Signal) handleWsDisconnect(err error, onWsDisconnect func(error)) {
