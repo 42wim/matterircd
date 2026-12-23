@@ -22,7 +22,7 @@
     - [Support/questions](#supportquestions)
     - [FAQ](#faq)
         - [Mattermost login with sso/gitlab](#mattermost-login-with-ssogitlab)
-        - [slack sso login / xoxc tokens](#slack-sso-login--xoxc-tokens)
+        - [Slack sso login / xoxc tokens](#slack-sso-login--xoxc-tokens)
     - [Guides](#guides)
     - [Related](#related)
 
@@ -30,7 +30,7 @@
 
 [![Join the IRC chat at https://web.libera.chat/gamja/?channels=#matterircd](https://img.shields.io/badge/IRC-matterircd-green.svg)](https://web.libera.chat/gamja/?channels=#matterircd)
 
-Minimal IRC server which integrates with [Mattermost](https://www.mattermost.org), [slack](https://www.slack.com), [\[matrix\]](https://matrix.org), [Microsoft Teams](https://teams.cloud.microsoft/), [Google Chat](https://chat.google.com/), [Rocket.Chat](https://rocket.chat/), [Signal](https://signal.org/), [WhatsApp](https://www.whatsapp.com/), and [mastodon](https://mastodon.social/).  
+Minimal IRC server which integrates with [Mattermost](https://www.mattermost.org), [Slack](https://www.slack.com), [\[matrix\]](https://matrix.org), [Microsoft Teams](https://teams.cloud.microsoft/), [Google Chat](https://chat.google.com/), [Rocket.Chat](https://rocket.chat/), [Signal](https://signal.org/), [WhatsApp](https://www.whatsapp.com/), and [mastodon](https://mastodon.social/).  
 Tested on FreeBSD / Linux / Windows
 
 ## Compatibility
@@ -181,7 +181,7 @@ If you still have a legacy Slack token (`xoxp-...`, previously from <https://api
 /msg slack login <token>
 ```
 
-Otherwise, use browser session credentials (`xoxc-` token + `d` cookie — see [slack sso login / xoxc tokens](#slack-sso-login--xoxc-tokens) below, noting the required trailing `;`):
+Otherwise, use browser session credentials (`xoxc-` token + `d` cookie — see [Slack sso login / xoxc tokens](#slack-sso-login--xoxc-tokens) below, noting the required trailing `;`):
 
 ```
 /msg slack login xoxc-XXXX|d=xoxd-XXXX;
@@ -461,7 +461,7 @@ We're also on the `#matterircd` channel on irc.libera.chat
 
 ## FAQ
 
-### can I use matterircd for multiple mattermost or slack servers?
+### can I use matterircd for multiple Mattermost or Slack servers?
 
 Yes, but not in the same connection (would cause problems with channel/user name conflicts).  
 matterircd supports multiple users, so you can configure your IRC client to have multiple networks that all connect to the same matterircd server.

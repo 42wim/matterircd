@@ -295,13 +295,13 @@ func (s *Slack) logout(ctx context.Context) {
 		s.wsCancel()
 	}
 
-	s.wg.Wait()
-
 	if sc := s.sc; sc != nil {
 		go func() {
 			_ = sc.Logout()
 		}()
 	}
+
+	s.wg.Wait()
 
 	s.Lock()
 	clear(s.userByNick)
@@ -2852,6 +2852,22 @@ func (s *Slack) shouldSuppressOwnModified(rmsg *slack.MessageEvent, isUnfurl boo
 		s.cfg.Current().Slack.DisableShowOwnModified
 }
 
+func (s *Slack) preserveChangedParentTS(channelID, msgTS, subThreadTS, parentTS string) string {
+	if subThreadTS != "" {
+		return subThreadTS
+	}
+
+	if parentTS != "" {
+		return parentTS
+	}
+
+	if cp, ok := s.getCachedPostOnly(channelID, msgTS); ok && cp.rootTS != "" && cp.rootTS != msgTS {
+		return cp.rootTS
+	}
+
+	return ""
+}
+
 //nolint:funlen,gocyclo
 func (s *Slack) handleSlackActionPost(ctx context.Context, rmsg *slack.MessageEvent) {
 	logger.Debugf("handleSlackActionPost: receiving msg %#v", rmsg)
@@ -2904,10 +2920,7 @@ func (s *Slack) handleSlackActionPost(ctx context.Context, rmsg *slack.MessageEv
 		}
 
 		msgTS = rmsg.SubMessage.Timestamp
-
-		if rmsg.SubMessage.ThreadTimestamp != "" {
-			parentTS = rmsg.SubMessage.ThreadTimestamp
-		}
+		parentTS = s.preserveChangedParentTS(rmsg.Channel, msgTS, rmsg.SubMessage.ThreadTimestamp, parentTS)
 	}
 
 	ghost, ok := s.resolveSlackPostGhost(rmsg)

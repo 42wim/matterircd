@@ -824,10 +824,26 @@ func TestSlackPR5aUserInfoDedupReactionMissAndUpdateLastViewed(t *testing.T) {
 }
 
 func TestSlackPR5aOwnEditUpdatesParentCacheWhenDisableShowOwnModified(t *testing.T) {
-	cfg := loadTestSlackConfig(t, "[slack]\nDisableShowOwnModified = true\n")
-	sc := slackclient.New(slackclient.Credentials{})
+	startMockSlackServer(t, func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	})
+
+	sc := slackclient.New(slackclient.Credentials{Token: "mock-token"}) //nolint:gosec // mock token in test
+	sc.LazyPublicChannels = true
+
+	err := sc.Login()
+	if err != nil {
+		t.Fatalf("slackclient Login failed: %v", err)
+	}
+
+	t.Cleanup(func() {
+		_ = sc.Logout()
+	})
+
 	sc.UpdateUser(slack.User{ID: "U_ME", Name: "me"})
 
+	cfg := loadTestSlackConfig(t, "[slack]\nDisableShowOwnModified = true\n")
 	parentCache, _ := lru.New[string, slackCachedPost](16)
 	rootCache, _ := lru.New[string, string](16)
 	evCh := make(chan *bridge.Event, 4)
@@ -844,29 +860,7 @@ func TestSlackPR5aOwnEditUpdatesParentCacheWhenDisableShowOwnModified(t *testing
 	}
 
 	me := &bridge.UserInfo{Nick: "me", User: "U_ME", Me: true}
-	s.cachePost("C1", "1700000000.000100", "1700000000.000100", me, "before edit")
-
-	// Mock Me=true by resolving via handleSlackActionPost using a MessageChanged event.
-	// Since sc has no RTM Info, startMockSlackServer is not needed if we use a connected mock.
-	startMockSlackServer(t, func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"ok":true}`))
-	})
-
-	scLive := slackclient.New(slackclient.Credentials{Token: "mock-token"}) //nolint:gosec // mock token in test
-	scLive.LazyPublicChannels = true
-
-	err := scLive.Login()
-	if err != nil {
-		t.Fatalf("slackclient Login failed: %v", err)
-	}
-
-	t.Cleanup(func() {
-		_ = scLive.Logout()
-	})
-
-	scLive.UpdateUser(slack.User{ID: "U_ME", Name: "me"})
-	s.sc = scLive
+	s.cachePost("C1", "1700000000.000100", "1700000000.000050", me, "before edit")
 
 	s.handleSlackActionPost(t.Context(), &slack.MessageEvent{
 		Msg: slack.Msg{
@@ -892,6 +886,7 @@ func TestSlackPR5aOwnEditUpdatesParentCacheWhenDisableShowOwnModified(t *testing
 	cp, ok := s.getCachedPostOnly("C1", "1700000000.000100")
 	assert.True(t, ok)
 	assert.Equal(t, "after edit", cp.message)
+	assert.Equal(t, "1700000000.000050", cp.rootTS)
 }
 
 func TestSlackPR5aLogoutOrderAndRTMConnectionEvents(t *testing.T) {
@@ -994,7 +989,16 @@ func TestSlackPR5aLogoutOrderAndRTMConnectionEvents(t *testing.T) {
 	s.wasDisconnected.Store(true)
 	s.handleSlackConnectionEvent(wsCtx, &slack.ConnectedEvent{})
 	s.handleSlackConnectionEvent(wsCtx, &slack.ConnectionErrorEvent{Attempt: 2, ErrorObj: connErr})
+	s.handleSlackConnectionEvent(wsCtx, &slack.DisconnectedEvent{Cause: connErr})
+	s.handleSlackConnectionEvent(wsCtx, &slack.InvalidAuthEvent{})
 	s.onUsersLoaded()
 	assert.False(t, s.UsersReady())
+	assert.False(t, s.authExpired.Load())
 	assert.Empty(t, connectDone)
+
+	mu.Lock()
+	gotErrs = len(wsErrors)
+	mu.Unlock()
+
+	assert.Equal(t, 1, gotErrs)
 }
