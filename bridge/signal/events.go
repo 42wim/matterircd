@@ -89,7 +89,7 @@ func (s *Signal) handleConnected() {
 	s.connected.Store(true)
 
 	if s.reconnectRefreshGroups.Swap(false) && s.sc != nil {
-		s.wg.Go(func() {
+		s.goTracked(func() {
 			s.sc.RefreshGroups(s.ctx)
 		})
 	}

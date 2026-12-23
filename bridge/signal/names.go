@@ -17,6 +17,7 @@ import (
 const (
 	maxIRCChannelNameLen = 64
 	maxIRCNickLen        = 48
+	maxFallbackNicks     = 4096
 )
 
 func (s *Signal) rebuildNames() []string {
@@ -69,7 +70,15 @@ func (s *Signal) rebuildNicksLocked(users []*signalclient.User) []string {
 		aciByNick[strings.ToLower(nick)] = u.ACI
 		realByACI[u.ACI] = realName
 
-		if prevNick, hadPrev := prevNickByACI[u.ACI]; hadPrev {
+		prevNick, hadPrev := prevNickByACI[u.ACI]
+		if !hadPrev && s.fallbackNicks != nil {
+			prevNick, hadPrev = s.fallbackNicks[u.ACI]
+			if hadPrev {
+				delete(s.fallbackNicks, u.ACI)
+			}
+		}
+
+		if hadPrev {
 			prevReal, hadPrevReal := prevRealByACI[u.ACI]
 			if prevNick != nick || (hadPrevReal && prevReal != realName) {
 				changed = append(changed, u.ACI)
@@ -142,7 +151,28 @@ func (s *Signal) nickByUserACI(aci string) string {
 		return nick
 	}
 
-	return shortACI(aci)
+	fallback := shortACI(aci)
+	s.recordFallbackNick(aci, fallback)
+
+	return fallback
+}
+
+func (s *Signal) recordFallbackNick(aci, fallback string) {
+	if aci == "" || fallback == "" {
+		return
+	}
+
+	s.namesMu.Lock()
+	if s.nickByACI[aci] == "" {
+		if s.fallbackNicks == nil {
+			s.fallbackNicks = make(map[string]string)
+		}
+
+		if _, exists := s.fallbackNicks[aci]; !exists && len(s.fallbackNicks) < maxFallbackNicks {
+			s.fallbackNicks[aci] = fallback
+		}
+	}
+	s.namesMu.Unlock()
 }
 
 func (s *Signal) aciByIRCNick(nick string) string {

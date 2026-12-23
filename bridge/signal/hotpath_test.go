@@ -734,6 +734,257 @@ func TestSignalContactGroupLifecycleAndReplayHidesHistory(t *testing.T) {
 	assert.True(t, hasExisting)
 }
 
+func TestSignalHandleWsConnectDisconnectAndAuthExpiredLifecycle(t *testing.T) {
+	cfgPath := filepath.Join(t.TempDir(), "matterircd.toml")
+
+	err := os.WriteFile(cfgPath, []byte("[signal]\nForceSyncOnReconnect = true\n"), 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := config.Load(cfgPath, pflag.NewFlagSet("test", pflag.ContinueOnError))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	sc := signalclient.New(signalclient.Credentials{})
+	sc.CacheGroup(&signalclient.Group{
+		ID:      "grp-1",
+		Title:   "Updated Title",
+		Members: []string{"aci-me", "aci-bob"},
+	})
+
+	var (
+		connectCalls    int
+		disconnectCalls int
+		lastDisconnErr  error
+	)
+
+	s := &Signal{
+		sc:        sc,
+		cfg:       cfg,
+		ctx:       ctx,
+		cancel:    cancel,
+		done:      make(chan struct{}),
+		eventChan: make(chan *bridge.Event, 8),
+		chanByID:  make(map[string]string),
+		idByChan:  make(map[string]string),
+		nickByACI: make(map[string]string),
+		aciByNick: make(map[string]string),
+		realByACI: make(map[string]string),
+		groupSnapshots: map[string]*signalclient.Group{
+			"grp-1": {
+				ID:      "grp-1",
+				Title:   "Old Title",
+				Members: []string{"aci-me"},
+			},
+		},
+		onWsDisconnect: func(err error) {
+			disconnectCalls++
+			lastDisconnErr = err
+		},
+	}
+
+	// Before initialLoginDone: handleWsConnect is ignored, handleWsDisconnect sets reconnect flags without invoking callback.
+	s.handleWsConnect(sc, func() { connectCalls++ })
+	assert.Equal(t, 0, connectCalls)
+
+	s.handleWsDisconnect(errors.New("transient"), s.onWsDisconnect)
+	assert.Equal(t, 0, disconnectCalls)
+	assert.True(t, s.reconnectSyncNeeded.Load())
+	assert.True(t, s.reconnectRefreshGroups.Load())
+
+	// After initialLoginDone: handleWsConnect fires callback and does NOT clobber pre-disconnect groupSnapshots.
+	s.initialLoginDone.Store(true)
+	s.handleWsConnect(sc, func() { connectCalls++ })
+	assert.Equal(t, 1, connectCalls)
+
+	s.namesMu.RLock()
+	snap := s.groupSnapshots["grp-1"]
+	s.namesMu.RUnlock()
+
+	if snap == nil {
+		t.Fatal("expected pre-disconnect group snapshot to remain intact")
+	}
+
+	assert.Equal(t, "Old Title", snap.Title)
+
+	// Auth expiry before initialLoginDone is latched and delivered exactly once when notifyAuthExpired runs.
+	s.initialLoginDone.Store(false)
+	s.handleAuthExpired(signalclient.ErrAuthExpired)
+	assert.True(t, s.authExpired.Load())
+	assert.Equal(t, 0, disconnectCalls)
+
+	s.initialLoginDone.Store(true)
+	s.notifyAuthExpired(signalclient.ErrAuthExpired)
+	s.handleAuthExpired(signalclient.ErrAuthExpired)
+	assert.Equal(t, 1, disconnectCalls)
+
+	if !errors.Is(lastDisconnErr, bridge.ErrAuthExpired) {
+		t.Fatalf("expected bridge.ErrAuthExpired, got %v", lastDisconnErr)
+	}
+
+	// Active tracked worker blocks Logout until it finishes; workers after Logout are rejected.
+	s.authExpired.Store(false)
+
+	if !s.enterWorker() {
+		t.Fatal("expected enterWorker to succeed before Logout")
+	}
+
+	logoutDone := make(chan struct{})
+
+	go func() {
+		_ = s.Logout(t.Context())
+
+		close(logoutDone)
+	}()
+
+	select {
+	case <-logoutDone:
+		t.Fatal("Logout returned while tracked worker was still active")
+	case <-time.After(30 * time.Millisecond):
+	}
+
+	s.wg.Done()
+
+	select {
+	case <-logoutDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Logout did not return after tracked worker finished")
+	}
+
+	assert.False(t, s.enterWorker())
+}
+
+func TestSignalStubACIPromotedToNamedContactEmitsUserUpdate(t *testing.T) {
+	sc := signalclient.New(signalclient.Credentials{})
+	sc.User = &signalclient.User{ACI: "aci-me", ProfileName: "Me", Me: true}
+	sc.CacheUser(sc.User)
+
+	evChan := make(chan *bridge.Event, 8)
+	s := &Signal{
+		ctx:            t.Context(),
+		done:           make(chan struct{}),
+		sc:             sc,
+		eventChan:      evChan,
+		chanByID:       make(map[string]string),
+		idByChan:       make(map[string]string),
+		nickByACI:      make(map[string]string),
+		aciByNick:      make(map[string]string),
+		realByACI:      make(map[string]string),
+		fallbackNicks:  make(map[string]string),
+		groupSnapshots: make(map[string]*signalclient.Group),
+	}
+	s.rebuildNames()
+
+	// Unknown sender resolved via GetUser falls back to shortACI and records a fallback nick.
+	stubInfo := s.GetUser(t.Context(), "11111111-2222-3333-4444-555555555555")
+	if stubInfo == nil {
+		t.Fatal("expected fallback UserInfo for unknown ACI")
+	}
+
+	assert.Equal(t, shortACI("11111111-2222-3333-4444-555555555555"), stubInfo.Nick)
+
+	// Later contact sync populates both the previously-seen stub ACI and an unrelated new contact.
+	sc.CacheUser(&signalclient.User{ACI: "11111111-2222-3333-4444-555555555555", ContactName: "Charlie"})
+	sc.CacheUser(&signalclient.User{ACI: "22222222-3333-4444-5555-666666666666", ContactName: "Unseen"})
+	s.dispatchClientMessage(&signalclient.Message{Type: signalclient.EventContactUpdate})
+
+	// Only the previously-seen stub ACI emits UserUpdateEvent; the unseen contact does not flood.
+	select {
+	case ev := <-evChan:
+		assert.Equal(t, "user_updated", ev.Type)
+
+		d, ok := ev.Data.(*bridge.UserUpdateEvent)
+		assert.True(t, ok)
+		assert.Equal(t, "11111111-2222-3333-4444-555555555555", d.User.User)
+		assert.Equal(t, "charlie", d.User.Nick)
+	default:
+		t.Fatal("expected user_updated event for promoted stub ACI")
+	}
+
+	assert.Empty(t, evChan)
+}
+
+func TestSignalHandleGroupUpdateNewGroupSelfRemovedEvictsWithoutCreate(t *testing.T) {
+	sc := signalclient.New(signalclient.Credentials{})
+	sc.User = &signalclient.User{ACI: "aci-me", ProfileName: "Me", Me: true}
+	sc.CacheUser(sc.User)
+	sc.CacheUser(&signalclient.User{ACI: "aci-other", ProfileName: "Other"})
+
+	grp := &signalclient.Group{
+		ID:      "grp-removed",
+		Title:   "Removed",
+		Members: []string{"aci-other"},
+	}
+	sc.CacheGroup(grp)
+
+	evChan := make(chan *bridge.Event, 8)
+	s := &Signal{
+		ctx:            t.Context(),
+		done:           make(chan struct{}),
+		sc:             sc,
+		eventChan:      evChan,
+		chanByID:       make(map[string]string),
+		idByChan:       make(map[string]string),
+		nickByACI:      make(map[string]string),
+		aciByNick:      make(map[string]string),
+		realByACI:      make(map[string]string),
+		groupSnapshots: make(map[string]*signalclient.Group),
+	}
+
+	s.handleGroupUpdate(&signalclient.Message{
+		Type:    signalclient.EventGroupUpdate,
+		ConvID:  "grp-removed",
+		IsGroup: true,
+		UserID:  "aci-other",
+		Group:   grp,
+	})
+
+	assert.Nil(t, sc.GetGroup("grp-removed"))
+	assert.Empty(t, evChan)
+
+	s.namesMu.RLock()
+	_, hasSnap := s.groupSnapshots["grp-removed"]
+	s.namesMu.RUnlock()
+
+	assert.False(t, hasSnap)
+}
+
+func TestSignalHistoryUpdateReSortsWhenOriginalCreateAtZero(t *testing.T) {
+	h := newHistoryStore(10)
+	h.add("grp-1", historyEntry{
+		event: &bridge.Event{Type: eventChannelMessage, Data: &bridge.ChannelMessageEvent{MessageID: "a", CreateAt: 0}},
+		msgID: "a",
+	})
+	h.add("grp-1", historyEntry{
+		event:    &bridge.Event{Type: eventChannelMessage, Data: &bridge.ChannelMessageEvent{MessageID: "b", CreateAt: 100}},
+		msgID:    "b",
+		createAt: 100,
+	})
+
+	h.update("grp-1", historyEntry{
+		event:    &bridge.Event{Type: eventChannelMessage, Data: &bridge.ChannelMessageEvent{MessageID: "a", CreateAt: 200}},
+		msgID:    "a",
+		createAt: 200,
+	})
+
+	recent := h.getRecent("grp-1", 10)
+	assert.Len(t, recent, 2)
+
+	first, ok := recent[0].Data.(*bridge.ChannelMessageEvent)
+	assert.True(t, ok)
+
+	second, ok := recent[1].Data.(*bridge.ChannelMessageEvent)
+	assert.True(t, ok)
+
+	assert.Equal(t, "b", first.MessageID)
+	assert.Equal(t, "a", second.MessageID)
+}
+
 func BenchmarkEncodeDecodeSignalID(b *testing.B) {
 	const (
 		convID    = "group-id-base64-example"

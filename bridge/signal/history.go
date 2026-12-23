@@ -93,7 +93,11 @@ func (h *historyStore) add(convID string, entry historyEntry) {
 
 	// Update existing entry in-place on edit/delete so scrollback reflects the latest text,
 	// preserving disappearing-message TTL and parentID when omitted by the update.
-	if updateEntry(ch.entries, entry) {
+	if updated, keyChanged := updateEntry(ch.entries, entry); updated {
+		if keyChanged {
+			slices.SortFunc(ch.entries, compareHistoryEntry)
+		}
+
 		return
 	}
 
@@ -131,7 +135,11 @@ func (h *historyStore) update(convID string, entry historyEntry) {
 	}
 
 	ch.entries = pruneExpired(ch.entries, now)
-	if updateEntry(ch.entries, entry) {
+	if updated, keyChanged := updateEntry(ch.entries, entry); updated {
+		if keyChanged {
+			slices.SortFunc(ch.entries, compareHistoryEntry)
+		}
+
 		ch.updated = now
 	}
 }
@@ -345,9 +353,9 @@ func compareHistoryEntry(a, b historyEntry) int {
 	return strings.Compare(a.msgID, b.msgID)
 }
 
-func updateEntry(entries []historyEntry, entry historyEntry) bool {
+func updateEntry(entries []historyEntry, entry historyEntry) (bool, bool) {
 	if entry.msgID == "" {
-		return false
+		return false, false
 	}
 
 	for i := range entries {
@@ -365,9 +373,13 @@ func updateEntry(entries []historyEntry, entry historyEntry) bool {
 			preserveEventParentID(entry.event, existing.parentID)
 		}
 
+		keyChanged := false
+
 		if existing.createAt > 0 {
 			entry.createAt = existing.createAt
 			preserveEventCreateAt(entry.event, existing.createAt)
+		} else if entry.createAt != existing.createAt {
+			keyChanged = true
 		}
 
 		if existing.timestamp > 0 {
@@ -376,10 +388,10 @@ func updateEntry(entries []historyEntry, entry historyEntry) bool {
 
 		entries[i] = entry
 
-		return true
+		return true, keyChanged
 	}
 
-	return false
+	return false, false
 }
 
 func preserveEventCreateAt(ev *bridge.Event, createAt int64) {
