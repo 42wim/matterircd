@@ -97,7 +97,15 @@ func (h *historyStore) add(convID string, entry historyEntry) {
 		return
 	}
 
-	ch.entries = append(ch.entries, entry)
+	// Keep entries sorted chronologically by (createAt, msgID), with an O(1)
+	// append fast path for in-order deliveries.
+	if len(ch.entries) == 0 || compareHistoryEntry(ch.entries[len(ch.entries)-1], entry) <= 0 {
+		ch.entries = append(ch.entries, entry)
+	} else {
+		idx, _ := slices.BinarySearchFunc(ch.entries, entry, compareHistoryEntry)
+		ch.entries = slices.Insert(ch.entries, idx, entry)
+	}
+
 	if len(ch.entries) > h.maxPerConv {
 		evict := len(ch.entries) - h.maxPerConv
 		clear(ch.entries[:evict])
@@ -214,16 +222,23 @@ func (h *historyStore) getThread(postID string) []*bridge.Event {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 
-	out := make([]*bridge.Event, 0)
+	var matches []historyEntry
 
 	for _, ch := range h.convs {
 		ch.entries = pruneExpired(ch.entries, now)
 
 		for _, e := range ch.entries {
 			if e.msgID == postID || e.parentID == postID {
-				out = append(out, cloneBridgeEvent(e.event))
+				matches = append(matches, e)
 			}
 		}
+	}
+
+	slices.SortFunc(matches, compareHistoryEntry)
+
+	out := make([]*bridge.Event, 0, len(matches))
+	for _, m := range matches {
+		out = append(out, cloneBridgeEvent(m.event))
 	}
 
 	return out
@@ -240,34 +255,19 @@ func (h *historyStore) search(query string) []*bridge.Event {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 
-	type match struct {
-		createAt int64
-		event    *bridge.Event
-	}
-
-	var matches []match
+	var matches []historyEntry
 
 	for _, ch := range h.convs {
 		ch.entries = pruneExpired(ch.entries, now)
 
 		for _, e := range ch.entries {
 			if strings.Contains(strings.ToLower(e.text), q) {
-				matches = append(matches, match{createAt: e.createAt, event: e.event})
+				matches = append(matches, e)
 			}
 		}
 	}
 
-	slices.SortFunc(matches, func(a, b match) int {
-		if a.createAt < b.createAt {
-			return -1
-		}
-
-		if a.createAt > b.createAt {
-			return 1
-		}
-
-		return 0
-	})
+	slices.SortFunc(matches, compareHistoryEntry)
 
 	out := make([]*bridge.Event, 0, len(matches))
 	for _, m := range matches {
@@ -333,6 +333,18 @@ func cloneBridgeEvent(ev *bridge.Event) *bridge.Event {
 	return &cp
 }
 
+func compareHistoryEntry(a, b historyEntry) int {
+	if a.createAt < b.createAt {
+		return -1
+	}
+
+	if a.createAt > b.createAt {
+		return 1
+	}
+
+	return strings.Compare(a.msgID, b.msgID)
+}
+
 func updateEntry(entries []historyEntry, entry historyEntry) bool {
 	if entry.msgID == "" {
 		return false
@@ -353,12 +365,34 @@ func updateEntry(entries []historyEntry, entry historyEntry) bool {
 			preserveEventParentID(entry.event, existing.parentID)
 		}
 
+		if existing.createAt > 0 {
+			entry.createAt = existing.createAt
+			preserveEventCreateAt(entry.event, existing.createAt)
+		}
+
+		if existing.timestamp > 0 {
+			entry.timestamp = existing.timestamp
+		}
+
 		entries[i] = entry
 
 		return true
 	}
 
 	return false
+}
+
+func preserveEventCreateAt(ev *bridge.Event, createAt int64) {
+	if ev == nil || createAt <= 0 {
+		return
+	}
+
+	switch d := ev.Data.(type) {
+	case *bridge.ChannelMessageEvent:
+		d.CreateAt = createAt
+	case *bridge.DirectMessageEvent:
+		d.CreateAt = createAt
+	}
 }
 
 func preserveEventParentID(ev *bridge.Event, parentID string) {

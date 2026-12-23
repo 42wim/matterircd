@@ -20,8 +20,14 @@ const (
 )
 
 func (s *Signal) rebuildNames() []string {
+	renamed, _ := s.rebuildNamesWithDiff()
+
+	return renamed
+}
+
+func (s *Signal) rebuildNamesWithDiff() ([]string, []string) {
 	if s.sc == nil {
-		return nil
+		return nil, nil
 	}
 
 	users := s.sc.GetUsers()
@@ -30,18 +36,24 @@ func (s *Signal) rebuildNames() []string {
 	s.namesMu.Lock()
 	defer s.namesMu.Unlock()
 
-	s.rebuildNicksLocked(users)
+	changedUsers := s.rebuildNicksLocked(users)
+	renamedChans := s.rebuildChannelNamesLocked(groups)
 
-	return s.rebuildChannelNamesLocked(groups)
+	return renamedChans, changedUsers
 }
 
-func (s *Signal) rebuildNicksLocked(users []*signalclient.User) {
+func (s *Signal) rebuildNicksLocked(users []*signalclient.User) []string {
 	slices.SortFunc(users, func(a, b *signalclient.User) int {
 		return strings.Compare(a.ACI, b.ACI)
 	})
 
+	prevNickByACI := s.nickByACI
+	prevRealByACI := s.realByACI
 	nickByACI := make(map[string]string, len(users))
 	aciByNick := make(map[string]string, len(users))
+	realByACI := make(map[string]string, len(users))
+
+	var changed []string
 
 	for _, u := range users {
 		if u == nil || u.ACI == "" {
@@ -50,13 +62,26 @@ func (s *Signal) rebuildNicksLocked(users []*signalclient.User) {
 
 		base := baseNickForUser(u)
 		nick := deduplicateName(base, u.ACI, aciByNick, maxIRCNickLen)
+		display := firstNonEmpty(u.ContactName, u.ProfileName, u.Username, u.PhoneNumber, nick)
+		realName := formatUserRealName(u, display)
 
 		nickByACI[u.ACI] = nick
 		aciByNick[strings.ToLower(nick)] = u.ACI
+		realByACI[u.ACI] = realName
+
+		if prevNick, hadPrev := prevNickByACI[u.ACI]; hadPrev {
+			prevReal, hadPrevReal := prevRealByACI[u.ACI]
+			if prevNick != nick || (hadPrevReal && prevReal != realName) {
+				changed = append(changed, u.ACI)
+			}
+		}
 	}
 
 	s.nickByACI = nickByACI
 	s.aciByNick = aciByNick
+	s.realByACI = realByACI
+
+	return changed
 }
 
 func (s *Signal) rebuildChannelNamesLocked(groups []*signalclient.Group) []string {

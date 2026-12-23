@@ -241,7 +241,7 @@ func loginSignal(u *User, toUser *User, args []string) {
 		ok = true
 	}
 
-	loginExperimentalService(u, toUser, serviceSignal, "Signal", signalLoginUsage, u.cfg.Signal().Bridge.Disable, cred, ok)
+	loginBridgeService(u, toUser, serviceSignal, "Signal", signalLoginUsage, u.cfg.Signal().Bridge.Disable, cred, ok)
 }
 
 func loginWhatsApp(u *User, toUser *User, args []string) {

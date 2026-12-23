@@ -35,8 +35,8 @@ Tested on FreeBSD / Linux / Windows
 
 ## Compatibility
 
-- Matterircd works with Mattermost 10.x, 11.x, Slack, \[matrix\], Google Chat, and mastodon
-- Microsoft Teams (EXPERIMENTAL), Rocket.Chat (EXPERIMENTAL), WhatsApp (EXPERIMENTAL), and opt-in Signal (EXPERIMENTAL) support is also available
+- Matterircd works with Mattermost 10.x, 11.x, Slack, \[matrix\], Google Chat, Signal (opt-in build), and mastodon
+- Microsoft Teams (EXPERIMENTAL), Rocket.Chat (EXPERIMENTAL), and WhatsApp (EXPERIMENTAL) support is also available
 
 Master branch of matterircd should always work against latest STABLE mattermost release.
 
@@ -334,7 +334,7 @@ Settings are in the `[rocketchat]` section in [matterircd.toml.example](https://
 
 ### Signal user commands
 
-(EXPERIMENTAL — opt-in build)
+(opt-in build)
 
 Signal support is disabled in default pure-Go builds. To enable it, build `libsignal_ffi.a` once per pinned `libsignal` version (requires Rust/`cargo`, `protobuf-compiler`, `cmake`, `clang`, `libclang-dev`, `g++`, `zlib1g-dev`) and compile with `-tags signal`:
 

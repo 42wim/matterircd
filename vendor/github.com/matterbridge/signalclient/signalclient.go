@@ -26,10 +26,11 @@ import (
 )
 
 const (
-	defaultDeviceName = "matterircd"
-	messageChanCap    = 100
-	sentCacheSize     = 256
-	msgCacheSize      = 2000
+	defaultDeviceName      = "matterircd"
+	messageChanCap         = 100
+	sentCacheSize          = 256
+	msgCacheSize           = 2000
+	emittedPostedCacheSize = 2000
 )
 
 // Enabled reports whether signalclient was compiled with -tags signal.
@@ -89,8 +90,9 @@ type Client struct {
 	rawDB     *sql.DB
 	lock      *sessionLock
 
-	sentCache *lru.Cache[string, struct{}]
-	msgCache  *lru.Cache[string, cachedChatMessage]
+	sentCache          *lru.Cache[string, struct{}]
+	msgCache           *lru.Cache[string, cachedChatMessage]
+	emittedPostedCache *lru.Cache[string, struct{}]
 
 	logger        *logrus.Entry
 	rootLogger    *logrus.Logger
@@ -106,17 +108,19 @@ func New(cred Credentials) *Client {
 
 	sentCache, _ := lru.New[string, struct{}](sentCacheSize)
 	msgCache, _ := lru.New[string, cachedChatMessage](msgCacheSize)
+	emittedPostedCache, _ := lru.New[string, struct{}](emittedPostedCacheSize)
 
 	return &Client{
-		cred:          cred,
-		Users:         newUsersCache(),
-		MessageChan:   make(chan *Message, messageChanCap),
-		sentCache:     sentCache,
-		msgCache:      msgCache,
-		rootLogger:    rootLogger,
-		logger:        logger,
-		rootAPILogger: rootAPILogger,
-		apiLogger:     apiLogger,
+		cred:               cred,
+		Users:              newUsersCache(),
+		MessageChan:        make(chan *Message, messageChanCap),
+		sentCache:          sentCache,
+		msgCache:           msgCache,
+		emittedPostedCache: emittedPostedCache,
+		rootLogger:         rootLogger,
+		logger:             logger,
+		rootAPILogger:      rootAPILogger,
+		apiLogger:          apiLogger,
 	}
 }
 
