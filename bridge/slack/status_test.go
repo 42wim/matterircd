@@ -444,7 +444,7 @@ func TestSlackFileAttachments(t *testing.T) {
 	assert.Equal(t, "See attached", formatted)
 
 	sender := &bridge.UserInfo{Nick: "sender", Ghost: true}
-	s.emitSlackFileEvent(sender, "C1", "msg1", "parent1", chMsg.Files, 1700000000100)
+	s.emitSlackFileEvent(t.Context(), sender, "C1", "msg1", "parent1", chMsg.Files, 1700000000100)
 
 	second := <-evCh
 	assert.Equal(t, "file_event", second.Type)

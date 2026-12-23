@@ -382,6 +382,10 @@ func (c *Client) GetUsers() []slack.User {
 }
 
 func (c *Client) GetUser(userID string) *slack.User {
+	return c.GetUserContext(context.Background(), userID)
+}
+
+func (c *Client) GetUserContext(ctx context.Context, userID string) *slack.User {
 	c.RLock()
 
 	if user, ok := c.users[userID]; ok {
@@ -399,7 +403,7 @@ func (c *Client) GetUser(userID string) *slack.User {
 
 	c.logger.Debugf("user %s not in cache, asking slack", userID)
 
-	user, err := sc.GetUserInfo(userID)
+	user, err := sc.GetUserInfoContext(ctx, userID)
 	if err != nil {
 		return nil
 	}
@@ -412,15 +416,23 @@ func (c *Client) GetUser(userID string) *slack.User {
 }
 
 func (c *Client) GetUserInfo(userID string) (*slack.User, error) {
+	return c.GetUserInfoContext(context.Background(), userID)
+}
+
+func (c *Client) GetUserInfoContext(ctx context.Context, userID string) (*slack.User, error) {
 	rtm := c.rtmClient()
 	if rtm == nil {
 		return nil, errNotConnected
 	}
 
-	return rtm.GetUserInfo(userID)
+	return rtm.GetUserInfoContext(ctx, userID)
 }
 
 func (c *Client) GetMe() *slack.User {
+	return c.GetMeContext(context.Background())
+}
+
+func (c *Client) GetMeContext(ctx context.Context) *slack.User {
 	info := c.rtmInfo()
 	if info == nil || info.User == nil {
 		return nil
@@ -441,7 +453,7 @@ func (c *Client) GetMe() *slack.User {
 		return nil
 	}
 
-	me, err := sc.GetUserInfo(myID)
+	me, err := sc.GetUserInfoContext(ctx, myID)
 	if err != nil || me == nil {
 		return nil
 	}
@@ -454,6 +466,10 @@ func (c *Client) GetMe() *slack.User {
 }
 
 func (c *Client) GetUserFromMessage(rmsg *slack.MessageEvent) (*slack.User, error) {
+	return c.GetUserFromMessageContext(context.Background(), rmsg)
+}
+
+func (c *Client) GetUserFromMessageContext(ctx context.Context, rmsg *slack.MessageEvent) (*slack.User, error) {
 	if rmsg == nil {
 		return nil, errors.New("slackclient: nil message event")
 	}
@@ -469,7 +485,7 @@ func (c *Client) GetUserFromMessage(rmsg *slack.MessageEvent) (*slack.User, erro
 	}
 
 	if effective.SubType == "bot_message" || (usr == "" && (effective.BotID != "" || effective.Username != "" || effective.BotProfile != nil)) {
-		return c.botUserFromMsg(effective), nil
+		return c.botUserFromMsgContext(ctx, effective), nil
 	}
 
 	rtm := c.rtmClient()
@@ -477,10 +493,10 @@ func (c *Client) GetUserFromMessage(rmsg *slack.MessageEvent) (*slack.User, erro
 		return nil, errNotConnected
 	}
 
-	return rtm.GetUserInfo(usr)
+	return rtm.GetUserInfoContext(ctx, usr)
 }
 
-func (c *Client) botUserFromMsg(msg *slack.Msg) *slack.User {
+func (c *Client) botUserFromMsgContext(ctx context.Context, msg *slack.Msg) *slack.User {
 	teamID := c.TeamID()
 
 	botID := msg.BotID
@@ -495,7 +511,7 @@ func (c *Client) botUserFromMsg(msg *slack.Msg) *slack.User {
 
 	if name == "" && botID != "" {
 		if rtm := c.rtmClient(); rtm != nil {
-			bot, err := rtm.GetBotInfo(slack.GetBotInfoParameters{Bot: botID})
+			bot, err := rtm.GetBotInfoContext(ctx, slack.GetBotInfoParameters{Bot: botID})
 			if err == nil && bot != nil && bot.Name != "" {
 				name = bot.Name
 			}
@@ -546,6 +562,10 @@ func (c *Client) UserName(id string) string {
 }
 
 func (c *Client) SetStatus(status string) error {
+	return c.SetStatusContext(context.Background(), status)
+}
+
+func (c *Client) SetStatusContext(ctx context.Context, status string) error {
 	sc := c.apiClient()
 	if sc == nil {
 		return errNotConnected
@@ -553,9 +573,9 @@ func (c *Client) SetStatus(status string) error {
 
 	switch status {
 	case "online":
-		return sc.SetUserPresence("auto")
+		return sc.SetUserPresenceContext(ctx, "auto")
 	case presenceAway:
-		return sc.SetUserPresence(presenceAway)
+		return sc.SetUserPresenceContext(ctx, presenceAway)
 	}
 
 	return nil
@@ -905,6 +925,12 @@ func rawCustomStatusFromUser(user slack.User, nowUnix int64) (CustomStatus, bool
 // GetUserRawCustomStatus returns the active raw custom status for userID without
 // performing timezone lookups or display formatting.
 func (c *Client) GetUserRawCustomStatus(userID string) (CustomStatus, bool) {
+	return c.GetUserRawCustomStatusContext(context.Background(), userID)
+}
+
+// GetUserRawCustomStatusContext returns the active raw custom status for userID
+// without performing timezone lookups or display formatting, honoring ctx on cache miss.
+func (c *Client) GetUserRawCustomStatusContext(ctx context.Context, userID string) (CustomStatus, bool) {
 	if userID == "" {
 		return CustomStatus{}, false
 	}
@@ -914,7 +940,7 @@ func (c *Client) GetUserRawCustomStatus(userID string) (CustomStatus, bool) {
 	c.RUnlock()
 
 	if !ok {
-		if fetched := c.GetUser(userID); fetched != nil {
+		if fetched := c.GetUserContext(ctx, userID); fetched != nil {
 			user = *fetched
 			ok = true
 		}
@@ -949,11 +975,16 @@ func (c *Client) HasUserCustomStatus(userID string) bool {
 
 // GetUserTimezone returns the raw timezone metadata for userID.
 func (c *Client) GetUserTimezone(userID string) UserTimezone {
+	return c.GetUserTimezoneContext(context.Background(), userID)
+}
+
+// GetUserTimezoneContext returns the raw timezone metadata for userID, honoring ctx on cache miss.
+func (c *Client) GetUserTimezoneContext(ctx context.Context, userID string) UserTimezone {
 	if userID == "" {
 		return UserTimezone{}
 	}
 
-	u := c.GetUser(userID)
+	u := c.GetUserContext(ctx, userID)
 	if u == nil {
 		return UserTimezone{}
 	}
@@ -967,7 +998,12 @@ func (c *Client) GetUserTimezone(userID string) UserTimezone {
 
 // GetSelfTimezone returns the raw timezone metadata for the logged-in user.
 func (c *Client) GetSelfTimezone() UserTimezone {
-	return c.GetUserTimezone(c.UserID())
+	return c.GetSelfTimezoneContext(context.Background())
+}
+
+// GetSelfTimezoneContext returns the raw timezone metadata for the logged-in user, honoring ctx on cache miss.
+func (c *Client) GetSelfTimezoneContext(ctx context.Context) UserTimezone {
+	return c.GetUserTimezoneContext(ctx, c.UserID())
 }
 
 func normalizePresence(presence string) string {

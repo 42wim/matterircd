@@ -3,6 +3,7 @@ package slack
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -51,7 +52,7 @@ func TestResolveSlackPostGhostUsesCachedUser(t *testing.T) {
 	s := &Slack{cfg: cfg, sc: sc, userByNick: make(map[string]string)}
 
 	// Cached user resolves directly without touching RTM/REST GetUserInfo.
-	ghost, ok := s.resolveSlackPostGhost(&slack.MessageEvent{
+	ghost, ok := s.resolveSlackPostGhost(t.Context(), &slack.MessageEvent{
 		Msg: slack.Msg{Channel: "C123", User: "U_ALICE"},
 	})
 	assert.True(t, ok)
@@ -60,7 +61,7 @@ func TestResolveSlackPostGhostUsesCachedUser(t *testing.T) {
 	assert.Equal(t, "U_ALICE", ghost.User)
 
 	// MessageChanged resolves SubMessage.User from cache too.
-	changedGhost, ok := s.resolveSlackPostGhost(&slack.MessageEvent{
+	changedGhost, ok := s.resolveSlackPostGhost(t.Context(), &slack.MessageEvent{
 		Msg:        slack.Msg{Channel: "C123", SubType: subTypeMessageChanged},
 		SubMessage: &slack.Msg{User: "U_ALICE"},
 	})
@@ -639,7 +640,7 @@ func TestSlackResolveBotEditsAppPostsAndTypingCacheBound(t *testing.T) {
 	}
 
 	// Bot edit via message_changed resolves ghost without polluting slackclient user cache.
-	ghost, ok := s.resolveSlackPostGhost(&slack.MessageEvent{
+	ghost, ok := s.resolveSlackPostGhost(t.Context(), &slack.MessageEvent{
 		Msg: slack.Msg{Channel: "C1", SubType: subTypeMessageChanged},
 		SubMessage: &slack.Msg{
 			SubType:  subTypeBotMessage,
@@ -766,11 +767,11 @@ func TestSlackPR5aUserInfoDedupReactionMissAndUpdateLastViewed(t *testing.T) {
 	}
 
 	// Each missing-user lookup must issue at most one users.info HTTP request (not two).
-	_, ok := s.resolveSlackPostGhost(&slack.MessageEvent{Msg: slack.Msg{Channel: "C1", User: "U_MISS1"}})
+	_, ok := s.resolveSlackPostGhost(t.Context(), &slack.MessageEvent{Msg: slack.Msg{Channel: "C1", User: "U_MISS1"}})
 	assert.False(t, ok)
 
 	s.handleSlackReaction(t.Context(), "U_MISS2", "C1", "1700000000.000001", "thumbsup", true)
-	s.handleActionMisc("U_MISS3", "C1", "id1", "", "msg", "post_starred", 1000)
+	s.handleActionMisc(t.Context(), "U_MISS3", "C1", "id1", "", "msg", "post_starred", 1000)
 
 	mu.Lock()
 	gotUserInfoCalls := userInfoCalls
@@ -1001,4 +1002,91 @@ func TestSlackPR5aLogoutOrderAndRTMConnectionEvents(t *testing.T) {
 	mu.Unlock()
 
 	assert.Equal(t, 1, gotErrs)
+}
+
+func TestSlackPR5bNewContextClientTimeoutAndMethodCancellation(t *testing.T) {
+	startMockSlackServer(t, func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-r.Context().Done():
+		case <-time.After(5 * time.Second):
+		}
+
+		w.WriteHeader(http.StatusGatewayTimeout)
+	})
+
+	cfg := loadTestSlackConfig(t, "ClientTimeout = 17\n")
+	evCh := make(chan *bridge.Event, 8)
+
+	connCtx, connCancel := context.WithCancel(t.Context())
+	defer connCancel()
+
+	connected := make(chan struct{}, 1)
+
+	br, err := New(connCtx, cfg, bridge.Credentials{Token: "mock-token"}, evCh, func() { //nolint:gosec // mock token in test
+		connected <- struct{}{}
+	})
+	if err != nil {
+		t.Fatalf("slack.New failed: %v", err)
+	}
+
+	s, ok := br.(*Slack)
+	assert.True(t, ok)
+	assert.Equal(t, 17, s.sc.Timeout)
+
+	select {
+	case <-connected:
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected onConnect callback")
+	}
+
+	canceledCtx, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	err = s.Invite(canceledCtx, "C123", "U123")
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("Invite: expected context.Canceled, got %v", err)
+	}
+
+	err = s.Part(canceledCtx, "C123")
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("Part: expected context.Canceled, got %v", err)
+	}
+
+	err = s.Kick(canceledCtx, "C123", "U123")
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("Kick: expected context.Canceled, got %v", err)
+	}
+
+	err = s.SetTopic(canceledCtx, "C123", "topic")
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("SetTopic: expected context.Canceled, got %v", err)
+	}
+
+	err = s.SetStatus(canceledCtx, "away")
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("SetStatus: expected context.Canceled, got %v", err)
+	}
+
+	assert.Empty(t, s.Topic(canceledCtx, "C_MISSING"))
+	assert.Equal(t, "C_MISSING", s.GetChannelName(canceledCtx, "C_MISSING"))
+	assert.Nil(t, s.GetDMUser(canceledCtx, "D0123456789"))
+	assert.Empty(t, s.GetUser(canceledCtx, "U_MISSING").User)
+	assert.Empty(t, s.UserDetails(canceledCtx, "U_MISSING").Email)
+
+	s.claimSlackNick("U_MISSING", "missing")
+	assert.Nil(t, s.GetUserByUsername(canceledCtx, "missing"))
+
+	// Canceling New's parent ctx cancels wsCtx and lets handleSlack exit cleanly.
+	connCancel()
+
+	err = s.Logout(t.Context())
+	if err != nil {
+		t.Fatalf("Logout failed: %v", err)
+	}
+
+	// New with a pre-canceled ctx fails immediately without hanging.
+	_, err = New(canceledCtx, cfg, bridge.Credentials{Team: "example", Login: "u", Pass: "p"}, evCh, nil)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("New(canceledCtx): expected context.Canceled, got %v", err)
+	}
 }

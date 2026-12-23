@@ -97,7 +97,7 @@ func newLogger() *logrus.Entry {
 	return ourlog.WithFields(logrus.Fields{"prefix": "bridge/slack"})
 }
 
-func New(cfg *config.Config, cred bridge.Credentials, eventChan chan *bridge.Event, onConnect func(), onWsError ...func(error)) (bridge.Bridger, error) {
+func New(ctx context.Context, cfg *config.Config, cred bridge.Credentials, eventChan chan *bridge.Event, onConnect func(), onWsError ...func(error)) (bridge.Bridger, error) {
 	threadRootCache, _ := lru.New[string, string](slackThreadRootCacheSize)
 	parentCache, _ := lru.New[string, slackCachedPost](slackParentCacheSize)
 	lastSentCache, _ := lru.New[string, string](slackLastSentCacheSize)
@@ -134,7 +134,7 @@ func New(cfg *config.Config, cred bridge.Credentials, eventChan chan *bridge.Eve
 		ourlog.SetLevel(logrus.TraceLevel)
 	}
 
-	_, err := s.loginToSlack(ourlog)
+	_, err := s.loginToSlack(ctx, ourlog)
 	if err != nil {
 		return nil, err
 	}
@@ -225,7 +225,7 @@ func (s *Slack) Invite(ctx context.Context, channelID, username string) error {
 		}
 	}
 
-	return s.sc.Invite(channelID, username)
+	return s.sc.InviteContext(ctx, channelID, username)
 }
 
 func (s *Slack) IsChannelMember(channelID string) bool {
@@ -257,7 +257,7 @@ func (s *Slack) List(ctx context.Context) (map[string]string, error) {
 }
 
 func (s *Slack) Part(ctx context.Context, channelID string) error {
-	return s.sc.LeaveChannel(channelID)
+	return s.sc.LeaveChannelContext(ctx, channelID)
 }
 
 func (s *Slack) UpdateChannels(ctx context.Context) error {
@@ -351,11 +351,11 @@ func (s *Slack) MsgChannel(ctx context.Context, channelID, text string) (string,
 }
 
 func (s *Slack) Topic(ctx context.Context, channelID string) string {
-	return s.sc.Topic(channelID)
+	return s.sc.TopicContext(ctx, channelID)
 }
 
 func (s *Slack) SetTopic(ctx context.Context, channelID, text string) error {
-	return s.sc.SetTopic(channelID, text)
+	return s.sc.SetTopicContext(ctx, channelID, text)
 }
 
 const (
@@ -381,8 +381,8 @@ func slackTimezoneLocation(tz slackclient.UserTimezone) *time.Location {
 	return nil
 }
 
-func (s *Slack) formatCustomStatus(userID string, userLoc *time.Location, now time.Time) string {
-	cs, ok := s.sc.GetUserRawCustomStatus(userID)
+func (s *Slack) formatCustomStatus(ctx context.Context, userID string, userLoc *time.Location, now time.Time) string {
+	cs, ok := s.sc.GetUserRawCustomStatusContext(ctx, userID)
 	if !ok {
 		return ""
 	}
@@ -402,7 +402,7 @@ func (s *Slack) formatCustomStatus(userID string, userLoc *time.Location, now ti
 		return base
 	}
 
-	viewerLoc := slackTimezoneLocation(s.sc.GetSelfTimezone())
+	viewerLoc := slackTimezoneLocation(s.sc.GetSelfTimezoneContext(ctx))
 
 	return utils.FormatCustomStatusWithLocations(base, cs.ExpiresAt, viewerLoc, userLoc, now)
 }
@@ -485,9 +485,9 @@ func (s *Slack) StatusUser(ctx context.Context, userID string) (string, error) {
 	}
 
 	now := time.Now()
-	userLoc := slackTimezoneLocation(s.sc.GetUserTimezone(userID))
+	userLoc := slackTimezoneLocation(s.sc.GetUserTimezoneContext(ctx, userID))
 	localTime := utils.FormatLocalTimeInLocation(userLoc, now)
-	custom := s.formatCustomStatus(userID, userLoc, now)
+	custom := s.formatCustomStatus(ctx, userID, userLoc, now)
 
 	return formatSlackUserStatus(prefix, localTime, custom, int64(up.LastActivity)), nil
 }
@@ -507,11 +507,11 @@ func (s *Slack) Kick(ctx context.Context, channelID, username string) error {
 		}
 	}
 
-	return s.sc.Kick(channelID, username)
+	return s.sc.KickContext(ctx, channelID, username)
 }
 
 func (s *Slack) SetStatus(ctx context.Context, status string) error {
-	return s.sc.SetStatus(status)
+	return s.sc.SetStatusContext(ctx, status)
 }
 
 func (s *Slack) Nick(ctx context.Context, name string) error {
@@ -533,7 +533,7 @@ func (s *Slack) Nick(ctx context.Context, name string) error {
 }
 
 func (s *Slack) GetChannelName(ctx context.Context, channelID string) string {
-	return s.sc.GetChannelName(channelID)
+	return s.sc.GetChannelNameContext(ctx, channelID)
 }
 
 func (s *Slack) GetChannelUsers(ctx context.Context, channelID string) ([]*bridge.UserInfo, error) {
@@ -584,17 +584,17 @@ func (s *Slack) GetDMChannelName(userID1 string, userID2 string) string {
 	return userID1
 }
 
-func (s *Slack) resolveDMPeer(channelName string) *bridge.UserInfo {
+func (s *Slack) resolveDMPeer(ctx context.Context, channelName string) *bridge.UserInfo {
 	if !s.IsDMChannelName(channelName) || s.sc == nil {
 		return nil
 	}
 
-	otherUserID, ok := s.GetDMOtherUserID(channelName, s.sc.UserID())
+	otherUserID, ok := s.sc.GetDMOtherUserIDContext(ctx, channelName, s.sc.UserID())
 	if !ok || otherUserID == "" {
 		return nil
 	}
 
-	if u := s.sc.GetUser(otherUserID); u != nil {
+	if u := s.sc.GetUserContext(ctx, otherUserID); u != nil {
 		return s.createUser(u)
 	}
 
@@ -602,7 +602,7 @@ func (s *Slack) resolveDMPeer(channelName string) *bridge.UserInfo {
 }
 
 func (s *Slack) GetDMUser(ctx context.Context, channelName string) *bridge.UserInfo {
-	return s.resolveDMPeer(channelName)
+	return s.resolveDMPeer(ctx, channelName)
 }
 
 func (s *Slack) GetDMUserIDs(channelName string) (string, string, bool) {
@@ -732,16 +732,16 @@ func (s *Slack) GetChannelCount() int {
 }
 
 func (s *Slack) GetUser(ctx context.Context, userID string) *bridge.UserInfo {
-	return s.createUser(s.sc.GetUser(userID))
+	return s.createUser(s.sc.GetUserContext(ctx, userID))
 }
 
 // UserDetails implements bridge.UserDetailer for on-demand WHOIS details.
-func (s *Slack) UserDetails(_ context.Context, userID string) bridge.UserDetails {
+func (s *Slack) UserDetails(ctx context.Context, userID string) bridge.UserDetails {
 	if s.sc == nil || userID == "" {
 		return bridge.UserDetails{}
 	}
 
-	slackuser := s.sc.GetUser(userID)
+	slackuser := s.sc.GetUserContext(ctx, userID)
 	if slackuser == nil {
 		return bridge.UserDetails{}
 	}
@@ -813,7 +813,7 @@ func (s *Slack) lookupUserIDByNick(nick string) string {
 
 func (s *Slack) GetUserByUsername(ctx context.Context, username string) *bridge.UserInfo {
 	if uid := s.lookupUserIDByNick(username); uid != "" {
-		if u := s.sc.GetUser(uid); u != nil {
+		if u := s.sc.GetUserContext(ctx, uid); u != nil {
 			return s.createUser(u)
 		}
 	}
@@ -1275,7 +1275,7 @@ func (s *Slack) slackMsgToEvent(ctx context.Context, channelID string, m slack.M
 				Text:      text,
 				ChannelID: channelID,
 				Sender:    ghost,
-				Receiver:  s.resolveDMReceiver(ghost, channelID),
+				Receiver:  s.resolveDMReceiver(ctx, ghost, channelID),
 				MessageID: msgID,
 				ParentID:  parentID,
 				CreateAt:  createAt,
@@ -1499,7 +1499,7 @@ func (s *Slack) allowedLogin() error {
 	return nil
 }
 
-func (s *Slack) loginToSlack(ourlog *logrus.Logger) (*slackclient.Client, error) {
+func (s *Slack) loginToSlack(ctx context.Context, ourlog *logrus.Logger) (*slackclient.Client, error) {
 	rc := s.cfg.Current()
 
 	sc := slackclient.New(slackclient.Credentials{
@@ -1510,6 +1510,7 @@ func (s *Slack) loginToSlack(ourlog *logrus.Logger) (*slackclient.Client, error)
 		MFAToken: s.credentials.MFAToken,
 	})
 	sc.LazyPublicChannels = true
+	sc.Timeout = rc.ClientTimeout
 
 	// Configure logging before Login() and launching handleSlack so log level
 	// writes never race with concurrent client goroutines.
@@ -1521,7 +1522,7 @@ func (s *Slack) loginToSlack(ourlog *logrus.Logger) (*slackclient.Client, error)
 		configureBridgeLogging(ourlog, sc, newRC)
 	})
 
-	err := sc.Login()
+	err := sc.LoginContext(ctx)
 	if err != nil {
 		s.unregisterReloadHook()
 		s.unregisterReloadHook = nil
@@ -1539,7 +1540,7 @@ func (s *Slack) loginToSlack(ourlog *logrus.Logger) (*slackclient.Client, error)
 		return nil, err
 	}
 
-	wsCtx, wsCancel := context.WithCancel(context.Background())
+	wsCtx, wsCancel := context.WithCancel(ctx)
 	s.wsCancel = wsCancel
 
 	// Prefetch workspace users with a short inline wait budget so small
@@ -2059,22 +2060,22 @@ func (s *Slack) handlePresenceChange(user string, users []string, presence strin
 	}
 }
 
-func (s *Slack) resolveDMReceiver(ghost *bridge.UserInfo, channelID string) *bridge.UserInfo {
+func (s *Slack) resolveDMReceiver(ctx context.Context, ghost *bridge.UserInfo, channelID string) *bridge.UserInfo {
 	receiver := ghost
 	if ghost != nil && ghost.Me {
-		if dmUser := s.resolveDMPeer(channelID); dmUser != nil && dmUser.User != "" {
+		if dmUser := s.resolveDMPeer(ctx, channelID); dmUser != nil && dmUser.User != "" {
 			return dmUser
 		}
 
 		meID := s.sc.UserID()
 
-		members, _ := s.sc.GetUsersInConversation(channelID)
+		members, _ := s.sc.GetUsersInConversationContext(ctx, channelID)
 		for _, member := range members {
 			if member == meID {
 				continue
 			}
 
-			return s.createUser(s.sc.GetUser(member))
+			return s.createUser(s.sc.GetUserContext(ctx, member))
 		}
 	}
 
@@ -2140,7 +2141,7 @@ func (s *Slack) handleSlackReaction(ctx context.Context, userID, channelID, ts, 
 		return
 	}
 
-	suser := s.sc.GetUser(userID)
+	suser := s.sc.GetUserContext(ctx, userID)
 	if suser == nil {
 		return
 	}
@@ -2158,7 +2159,7 @@ func (s *Slack) handleSlackReaction(ctx context.Context, userID, channelID, ts, 
 
 	if strings.HasPrefix(channelID, "D") {
 		channelType = "D"
-		receiver = s.resolveDMReceiver(ghost, channelID)
+		receiver = s.resolveDMReceiver(ctx, ghost, channelID)
 	}
 
 	if added {
@@ -2203,7 +2204,7 @@ func (s *Slack) handleItemMisc(ctx context.Context, userID, channelID string, it
 	parentID, replySuffix := s.resolveItemParent(ctx, channelID, itemMsg)
 	msg := s.cleanupMessage(action+" ("+itemMsg.Text+")") + replySuffix
 
-	s.handleActionMisc(userID, channelID, msgID, parentID, msg, "post_starred", slackTSMillis(itemMsg.Timestamp))
+	s.handleActionMisc(ctx, userID, channelID, msgID, parentID, msg, "post_starred", slackTSMillis(itemMsg.Timestamp))
 }
 
 func formatPinnedSlackMsg(cleanup func(string) string, unicode bool, itemMsg *slack.Message, replySuffix, kind string) string {
@@ -2226,11 +2227,11 @@ func (s *Slack) handleItemPin(ctx context.Context, userID, channelID string, ite
 	parentID, replySuffix := s.resolveItemParent(ctx, channelID, itemMsg)
 	msg := formatPinnedSlackMsg(s.cleanupMessage, s.FormatterConfig().Unicode, itemMsg, replySuffix, kind)
 
-	s.handleActionMisc(userID, channelID, msgID, parentID, msg, "post_edited", slackTSMillis(itemMsg.Timestamp))
+	s.handleActionMisc(ctx, userID, channelID, msgID, parentID, msg, "post_edited", slackTSMillis(itemMsg.Timestamp))
 }
 
-func (s *Slack) handleActionMisc(userID, channelID, msgID, parentID, msg, eventType string, createAt int64) {
-	suser := s.sc.GetUser(userID)
+func (s *Slack) handleActionMisc(ctx context.Context, userID, channelID, msgID, parentID, msg, eventType string, createAt int64) {
+	suser := s.sc.GetUserContext(ctx, userID)
 	if suser == nil {
 		return
 	}
@@ -2240,7 +2241,7 @@ func (s *Slack) handleActionMisc(userID, channelID, msgID, parentID, msg, eventT
 
 	// direct message
 	if strings.HasPrefix(channelID, "D") {
-		receiver := s.resolveDMReceiver(ghost, channelID)
+		receiver := s.resolveDMReceiver(ctx, ghost, channelID)
 		s.sendDirectMessage(ghost, receiver, msg, channelID, msgID, parentID, eventType, createAt)
 
 		return
@@ -2666,7 +2667,7 @@ func classifySlackMessageAuthor(rmsg *slack.MessageEvent) (string, bool, bool) {
 	return userID, isBot, isSlackbot
 }
 
-func (s *Slack) resolveSlackPostGhost(rmsg *slack.MessageEvent) (*bridge.UserInfo, bool) {
+func (s *Slack) resolveSlackPostGhost(ctx context.Context, rmsg *slack.MessageEvent) (*bridge.UserInfo, bool) {
 	isDM := strings.HasPrefix(rmsg.Channel, "D")
 	userID, isBot, isSlackbot := classifySlackMessageAuthor(rmsg)
 
@@ -2675,7 +2676,7 @@ func (s *Slack) resolveSlackPostGhost(rmsg *slack.MessageEvent) (*bridge.UserInf
 	}
 
 	if userID != "" && !isBot && rmsg.SubType != subTypeMessageDeleted {
-		if suser := s.sc.GetUser(userID); suser != nil {
+		if suser := s.sc.GetUserContext(ctx, userID); suser != nil {
 			return s.createUser(suser), true
 		}
 
@@ -2684,7 +2685,7 @@ func (s *Slack) resolveSlackPostGhost(rmsg *slack.MessageEvent) (*bridge.UserInf
 		return nil, false
 	}
 
-	suser, err := s.sc.GetUserFromMessage(rmsg)
+	suser, err := s.sc.GetUserFromMessageContext(ctx, rmsg)
 	if err != nil {
 		logger.Errorf("couldn't find user in message %#v: %s", spew.Sdump(rmsg), err)
 		return nil, false
@@ -2704,7 +2705,7 @@ func (s *Slack) deletedMsgSender(ctx context.Context, rmsg *slack.MessageEvent, 
 	case hasCached && cp.sender != nil:
 		return cp.sender
 	case rmsg.User != "":
-		if ghost, ok := s.resolveSlackPostGhost(rmsg); ok {
+		if ghost, ok := s.resolveSlackPostGhost(ctx, rmsg); ok {
 			return ghost
 		}
 	}
@@ -2782,7 +2783,7 @@ func (s *Slack) handleSlackMessageDeleted(ctx context.Context, rmsg *slack.Messa
 	createAt := slackTSMillis(msgTS)
 
 	if strings.HasPrefix(channelID, "D") {
-		receiver := s.resolveDMReceiver(ghost, channelID)
+		receiver := s.resolveDMReceiver(ctx, ghost, channelID)
 		s.sendDirectMessage(ghost, receiver, msg, channelID, msgID, parentID, "post_deleted", createAt)
 
 		return
@@ -2923,7 +2924,7 @@ func (s *Slack) handleSlackActionPost(ctx context.Context, rmsg *slack.MessageEv
 		parentTS = s.preserveChangedParentTS(rmsg.Channel, msgTS, rmsg.SubMessage.ThreadTimestamp, parentTS)
 	}
 
-	ghost, ok := s.resolveSlackPostGhost(rmsg)
+	ghost, ok := s.resolveSlackPostGhost(ctx, rmsg)
 	if !ok {
 		return
 	}
@@ -2962,7 +2963,7 @@ func (s *Slack) handleSlackActionPost(ctx context.Context, rmsg *slack.MessageEv
 	}
 
 	if len(files) > 0 && rmsg.SubType != subTypeMessageChanged {
-		s.emitSlackFileEvent(ghost, channelID, msgID, parentID, files, slackTSMillis(msgTS))
+		s.emitSlackFileEvent(ctx, ghost, channelID, msgID, parentID, files, slackTSMillis(msgTS))
 	}
 }
 
@@ -2995,7 +2996,7 @@ func (s *Slack) sendSlackActionPostMessage(
 	createAt := slackTSMillis(msgTS)
 
 	if strings.HasPrefix(channelID, "D") {
-		receiver := s.resolveDMReceiver(ghost, channelID)
+		receiver := s.resolveDMReceiver(ctx, ghost, channelID)
 		s.sendDirectMessage(ghost, receiver, msg, channelID, msgID, parentID, eventType, createAt)
 
 		if eventType == "dm_topic" {
@@ -3015,13 +3016,13 @@ func (s *Slack) sendSlackActionPostMessage(
 	s.sendPublicMessage(ghost, msg, channelID, msgID, parentID, eventType, createAt)
 }
 
-func (s *Slack) emitSlackFileEvent(ghost *bridge.UserInfo, channelID, msgID, parentID string, files []*bridge.File, createAt int64) {
+func (s *Slack) emitSlackFileEvent(ctx context.Context, ghost *bridge.UserInfo, channelID, msgID, parentID string, files []*bridge.File, createAt int64) {
 	channelType := ""
 	receiver := ghost
 
 	if strings.HasPrefix(channelID, "D") {
 		channelType = "D"
-		receiver = s.resolveDMReceiver(ghost, channelID)
+		receiver = s.resolveDMReceiver(ctx, ghost, channelID)
 	}
 
 	s.sendEvent(&bridge.Event{

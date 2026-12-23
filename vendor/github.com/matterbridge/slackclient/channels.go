@@ -17,12 +17,16 @@ import (
 )
 
 func (c *Client) Invite(channelID, username string) error {
+	return c.InviteContext(context.Background(), channelID, username)
+}
+
+func (c *Client) InviteContext(ctx context.Context, channelID, username string) error {
 	sc := c.apiClient()
 	if sc == nil {
 		return errNotConnected
 	}
 
-	_, err := sc.InviteUsersToConversation(strings.ToUpper(channelID), username)
+	_, err := sc.InviteUsersToConversationContext(ctx, strings.ToUpper(channelID), username)
 
 	return err
 }
@@ -859,6 +863,10 @@ func (c *Client) GetChannelLatestTS(channelID string) (string, bool) {
 }
 
 func (c *Client) LeaveChannel(channelID string) error {
+	return c.LeaveChannelContext(context.Background(), channelID)
+}
+
+func (c *Client) LeaveChannelContext(ctx context.Context, channelID string) error {
 	sc := c.apiClient()
 	if sc == nil {
 		return errNotConnected
@@ -866,7 +874,7 @@ func (c *Client) LeaveChannel(channelID string) error {
 
 	upperID := strings.ToUpper(channelID)
 
-	_, err := sc.LeaveConversation(upperID)
+	_, err := sc.LeaveConversationContext(ctx, upperID)
 	if err == nil {
 		c.SetChannelJoined(upperID, false)
 	}
@@ -875,15 +883,23 @@ func (c *Client) LeaveChannel(channelID string) error {
 }
 
 func (c *Client) Kick(channelID, username string) error {
+	return c.KickContext(context.Background(), channelID, username)
+}
+
+func (c *Client) KickContext(ctx context.Context, channelID, username string) error {
 	sc := c.apiClient()
 	if sc == nil {
 		return errNotConnected
 	}
 
-	return sc.KickUserFromConversation(strings.ToUpper(channelID), username)
+	return sc.KickUserFromConversationContext(ctx, strings.ToUpper(channelID), username)
 }
 
 func (c *Client) Topic(channelID string) string {
+	return c.TopicContext(context.Background(), channelID)
+}
+
+func (c *Client) TopicContext(ctx context.Context, channelID string) string {
 	upperID := strings.ToUpper(channelID)
 	now := time.Now().Unix()
 
@@ -901,7 +917,7 @@ func (c *Client) Topic(channelID string) string {
 		return ""
 	}
 
-	info, err := sc.GetConversationInfo(&slack.GetConversationInfoInput{
+	info, err := sc.GetConversationInfoContext(ctx, &slack.GetConversationInfoInput{
 		ChannelID: upperID,
 	})
 	if err != nil {
@@ -933,6 +949,10 @@ func (c *Client) UpdateTopic(channelID, text string) {
 }
 
 func (c *Client) SetTopic(channelID, text string) error {
+	return c.SetTopicContext(context.Background(), channelID, text)
+}
+
+func (c *Client) SetTopicContext(ctx context.Context, channelID, text string) error {
 	sc := c.apiClient()
 	if sc == nil {
 		return errNotConnected
@@ -940,7 +960,7 @@ func (c *Client) SetTopic(channelID, text string) error {
 
 	upperID := strings.ToUpper(channelID)
 
-	_, err := sc.SetTopicOfConversation(upperID, text)
+	_, err := sc.SetTopicOfConversationContext(ctx, upperID, text)
 	if err == nil {
 		c.UpdateTopic(upperID, text)
 	}
@@ -949,6 +969,10 @@ func (c *Client) SetTopic(channelID, text string) error {
 }
 
 func (c *Client) GetChannelName(channelID string) string {
+	return c.GetChannelNameContext(context.Background(), channelID)
+}
+
+func (c *Client) GetChannelNameContext(ctx context.Context, channelID string) string {
 	if channelID == "" || strings.HasPrefix(channelID, "&") || strings.HasPrefix(channelID, "#") {
 		return channelID
 	}
@@ -972,7 +996,7 @@ func (c *Client) GetChannelName(channelID string) string {
 		return channelID
 	}
 
-	info, err := sc.GetConversationInfo(&slack.GetConversationInfoInput{
+	info, err := sc.GetConversationInfoContext(ctx, &slack.GetConversationInfoInput{
 		ChannelID: channelID,
 	})
 	if err != nil || info == nil {
@@ -1244,7 +1268,7 @@ func (c *Client) resolveChannelUsersContext(ctx context.Context, members []strin
 			break
 		}
 
-		if u := c.GetUser(uid); u != nil {
+		if u := c.GetUserContext(ctx, uid); u != nil {
 			users = append(users, u)
 		}
 	}
@@ -1369,12 +1393,16 @@ func (c *Client) GetChannelUsersContext(ctx context.Context, channelID string) (
 }
 
 func (c *Client) GetUsersInConversation(channelID string) ([]string, error) {
+	return c.GetUsersInConversationContext(context.Background(), channelID)
+}
+
+func (c *Client) GetUsersInConversationContext(ctx context.Context, channelID string) ([]string, error) {
 	sc := c.apiClient()
 	if sc == nil {
 		return nil, errNotConnected
 	}
 
-	members, _, err := sc.GetUsersInConversation(&slack.GetUsersInConversationParameters{
+	members, _, err := sc.GetUsersInConversationContext(ctx, &slack.GetUsersInConversationParameters{
 		ChannelID: channelID,
 	})
 
@@ -1445,6 +1473,10 @@ func (c *Client) CacheDMChannel(userID, channelID string) {
 }
 
 func (c *Client) GetDMOtherUserID(channelID, myUserID string) (string, bool) {
+	return c.GetDMOtherUserIDContext(context.Background(), channelID, myUserID)
+}
+
+func (c *Client) GetDMOtherUserIDContext(ctx context.Context, channelID, myUserID string) (string, bool) {
 	upperID := strings.ToUpper(strings.TrimSpace(channelID))
 	if !strings.HasPrefix(upperID, "D") {
 		return "", false
@@ -1464,7 +1496,7 @@ func (c *Client) GetDMOtherUserID(channelID, myUserID string) (string, bool) {
 		return "", false
 	}
 
-	info, err := sc.GetConversationInfo(&slack.GetConversationInfoInput{
+	info, err := sc.GetConversationInfoContext(ctx, &slack.GetConversationInfoInput{
 		ChannelID: upperID,
 	})
 	if err == nil && info != nil {
@@ -1476,7 +1508,7 @@ func (c *Client) GetDMOtherUserID(channelID, myUserID string) (string, bool) {
 		}
 	}
 
-	members, err := c.GetUsersInConversation(upperID)
+	members, err := c.GetUsersInConversationContext(ctx, upperID)
 	if err != nil {
 		return "", false
 	}

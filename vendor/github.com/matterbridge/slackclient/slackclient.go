@@ -49,6 +49,7 @@ type Client struct {
 	sync.RWMutex
 
 	LazyPublicChannels bool
+	Timeout            int
 
 	cred                 Credentials
 	token                string
@@ -129,11 +130,23 @@ func New(cred Credentials) *Client {
 // expired or been revoked and cannot be recovered without re-authenticating.
 var ErrAuthExpired = errors.New("slackclient: authentication failed (invalid or revoked token/cookie)")
 
+func (c *Client) httpTimeout() time.Duration {
+	if c.Timeout > 0 {
+		return time.Duration(c.Timeout) * time.Second
+	}
+
+	return defaultHTTPTimeout
+}
+
 func (c *Client) Login() error {
+	return c.LoginContext(context.Background())
+}
+
+func (c *Client) LoginContext(ctx context.Context) error {
 	var err error
 
 	if c.cred.Token == "" {
-		c.cred.Token, err = c.getSlackToken()
+		c.cred.Token, err = c.getSlackTokenContext(ctx)
 		if err != nil {
 			return err
 		}
@@ -150,7 +163,7 @@ func (c *Client) Login() error {
 		}
 	}
 
-	hc := newHTTPClient(cookie, c.logger, c.apiLogger)
+	hc := newHTTPClient(cookie, c.httpTimeout(), c.logger, c.apiLogger)
 
 	opts := []slack.Option{
 		slack.OptionDebug(true),
@@ -178,7 +191,7 @@ func (c *Client) Login() error {
 
 	go rtm.ManageConnection()
 
-	err = c.waitForInfo(rtm)
+	err = c.waitForInfo(ctx, rtm)
 	if err != nil {
 		c.cleanupFailedLogin(rtm)
 
@@ -217,12 +230,14 @@ func (c *Client) resetSessionCachesLocked() {
 	c.userChannels = make(map[string]userChannelsEntry)
 }
 
-func (c *Client) waitForInfo(rtm *slack.RTM) error {
+func (c *Client) waitForInfo(ctx context.Context, rtm *slack.RTM) error {
 	timer := time.NewTimer(10 * time.Second)
 	defer timer.Stop()
 
 	for {
 		select {
+		case <-ctx.Done():
+			return ctx.Err()
 		case msg, ok := <-rtm.IncomingEvents:
 			if !ok {
 				return errors.New("couldn't connect in 10 seconds. Check your credentials")
@@ -472,8 +487,26 @@ func (c *Client) ratelimitCheck(err error) {
 	}
 }
 
+func postFormContext(ctx context.Context, client *http.Client, endpoint string, values url.Values) ([]byte, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, strings.NewReader(values.Encode()))
+	if err != nil {
+		return nil, err
+	}
+
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+
+	defer resp.Body.Close()
+
+	return io.ReadAll(resp.Body)
+}
+
 //nolint:funlen
-func (c *Client) getSlackToken() (string, error) {
+func (c *Client) getSlackTokenContext(ctx context.Context) (string, error) {
 	type findTeamResponseFull struct {
 		slack.SlackResponse
 
@@ -487,16 +520,9 @@ func (c *Client) getSlackToken() (string, error) {
 		Token string `json:"token"`
 	}
 
-	client := &http.Client{Timeout: defaultHTTPTimeout}
+	client := &http.Client{Timeout: c.httpTimeout()}
 
-	resp, err := client.PostForm("https://slack.com/api/auth.findTeam", url.Values{"domain": {c.cred.Team}})
-	if err != nil {
-		return "", err
-	}
-
-	defer resp.Body.Close()
-
-	body, err := io.ReadAll(resp.Body)
+	body, err := postFormContext(ctx, client, "https://slack.com/api/auth.findTeam", url.Values{"domain": {c.cred.Team}})
 	if err != nil {
 		return "", err
 	}
@@ -525,14 +551,7 @@ func (c *Client) getSlackToken() (string, error) {
 		signinValues.Set("pin", c.cred.MFAToken)
 	}
 
-	resp, err = client.PostForm("https://slack.com/api/auth.signin", signinValues)
-	if err != nil {
-		return "", err
-	}
-
-	defer resp.Body.Close()
-
-	body, err = io.ReadAll(resp.Body)
+	body, err = postFormContext(ctx, client, "https://slack.com/api/auth.signin", signinValues)
 	if err != nil {
 		return "", err
 	}
@@ -583,10 +602,14 @@ func passwordToTokenAndCookie(p string) (string, string, error) {
 
 const defaultHTTPTimeout = 30 * time.Second
 
-func newHTTPClient(cookie string, logger, apiLogger *logrus.Entry) *httpClient {
+func newHTTPClient(cookie string, timeout time.Duration, logger, apiLogger *logrus.Entry) *httpClient {
+	if timeout <= 0 {
+		timeout = defaultHTTPTimeout
+	}
+
 	return &httpClient{
 		c: http.Client{
-			Timeout: defaultHTTPTimeout,
+			Timeout: timeout,
 		},
 		cookie:    cookie,
 		logger:    logger,

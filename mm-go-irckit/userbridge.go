@@ -4808,7 +4808,7 @@ func (u *User) openBridge(protocol string, eventChan chan *bridge.Event, onSynce
 
 		return br, err
 	case serviceSlack:
-		return slack.New(u.cfg, cred, eventChan, onSynced, onWsError)
+		return slack.New(u.ctx, u.cfg, cred, eventChan, onSynced, onWsError)
 	case serviceMattermost:
 		br, _, err := mattermost.New(u.ctx, u.cfg, cred, eventChan, onSynced, onWsError)
 
