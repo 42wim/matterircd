@@ -26,18 +26,20 @@ const (
 )
 
 type WhatsApp struct {
-	wc                     *whatsappclient.Client
-	credentials            bridge.Credentials
-	eventChan              chan *bridge.Event
-	onWsDisconnect         func(error)
-	connected              atomic.Bool
-	authExpired            atomic.Bool
-	authNotified           atomic.Bool
-	authExpiredErr         atomic.Pointer[error]
-	loggedOut              atomic.Bool
-	initialLoginDone       atomic.Bool
-	reconnectSyncNeeded    atomic.Bool
-	reconnectRefreshGroups atomic.Bool
+	wc                       *whatsappclient.Client
+	credentials              bridge.Credentials
+	eventChan                chan *bridge.Event
+	onWsDisconnect           func(error)
+	connected                atomic.Bool
+	authExpired              atomic.Bool
+	authNotified             atomic.Bool
+	authExpiredErr           atomic.Pointer[error]
+	loggedOut                atomic.Bool
+	initialLoginDone         atomic.Bool
+	initialClientConnectSeen atomic.Bool
+	initialConnectSent       atomic.Bool
+	reconnectSyncNeeded      atomic.Bool
+	reconnectRefreshGroups   atomic.Bool
 
 	done       chan struct{}
 	logoutOnce sync.Once
@@ -156,8 +158,6 @@ func LinkWithPhone(
 
 // New logs in to WhatsApp using the linked device in StateSaveFile and returns
 // a bridge.Bridger plus the underlying whatsappclient.Client.
-//
-//nolint:funlen
 func New(
 	ctx context.Context,
 	cfg *config.Config,
@@ -165,6 +165,29 @@ func New(
 	eventChan chan *bridge.Event,
 	onWsConnect func(),
 	onWsDisconnect func(error),
+) (bridge.Bridger, *whatsappclient.Client, error) {
+	return newWithLogin(
+		ctx,
+		cfg,
+		cred,
+		eventChan,
+		onWsConnect,
+		onWsDisconnect,
+		func(wc *whatsappclient.Client, loginCtx context.Context) error {
+			return wc.Login(loginCtx)
+		},
+	)
+}
+
+//nolint:funlen
+func newWithLogin(
+	ctx context.Context,
+	cfg *config.Config,
+	cred bridge.Credentials,
+	eventChan chan *bridge.Event,
+	onWsConnect func(),
+	onWsDisconnect func(error),
+	loginFn func(*whatsappclient.Client, context.Context) error,
 ) (bridge.Bridger, *whatsappclient.Client, error) {
 	rc := cfg.Current()
 	ourlog := initLogger(rc)
@@ -238,7 +261,7 @@ func New(
 	setBridgeLogLevels(rc)
 	w.unregisterReloadHook = cfg.RegisterReloadHook(setBridgeLogLevels)
 
-	err := wc.Login(bridgeCtx)
+	err := loginFn(wc, bridgeCtx)
 	if err != nil {
 		w.abortStartup(bridgeCancel)
 
@@ -267,6 +290,11 @@ func New(
 	}
 
 	w.goTracked(w.handleWhatsApp)
+
+	if !w.authExpired.Load() && !w.loggedOut.Load() && w.ctx.Err() == nil &&
+		w.initialConnectSent.CompareAndSwap(false, true) && onWsConnect != nil {
+		go onWsConnect()
+	}
 
 	return w, wc, nil
 }
@@ -323,16 +351,44 @@ func (w *WhatsApp) goTracked(fn func()) bool {
 }
 
 func (w *WhatsApp) handleWsConnect(wc *whatsappclient.Client, onWsConnect func()) {
-	if !w.enterWorker() {
+	if !w.prepareWsConnect(wc) {
 		return
+	}
+
+	if onWsConnect != nil {
+		onWsConnect()
+	}
+}
+
+func (w *WhatsApp) prepareWsConnect(wc *whatsappclient.Client) bool {
+	if !w.enterWorker() {
+		return false
 	}
 	defer w.wg.Done()
 
-	if w.ctx.Err() != nil || w.authExpired.Load() || !w.initialLoginDone.Load() {
-		return
+	if w.ctx.Err() != nil || w.authExpired.Load() {
+		return false
 	}
 
-	if w.reconnectSyncNeeded.Swap(false) && w.cfg != nil && w.cfg.Current().WhatsApp.ForceSyncOnReconnect {
+	if !w.initialLoginDone.Load() {
+		// Record that Login()'s initial OnConnect was already observed so later
+		// silent reconnects (e.g. WhatsApp stream error 515) are not mistaken
+		// for a delayed initial OnConnect.
+		w.initialClientConnectSeen.Store(true)
+
+		return false
+	}
+
+	isReconnect := w.reconnectSyncNeeded.Swap(false)
+	if !isReconnect && w.initialClientConnectSeen.CompareAndSwap(false, true) &&
+		!w.initialConnectSent.CompareAndSwap(false, true) {
+		return false
+	}
+
+	w.initialClientConnectSeen.Store(true)
+	w.initialConnectSent.Store(true)
+
+	if isReconnect && w.cfg != nil && w.cfg.Current().WhatsApp.ForceSyncOnReconnect {
 		if wc != nil {
 			wc.SyncContacts(w.ctx)
 		}
@@ -341,13 +397,7 @@ func (w *WhatsApp) handleWsConnect(wc *whatsappclient.Client, onWsConnect func()
 		w.emitUpdatedUsers(changedUsers)
 	}
 
-	if w.loggedOut.Load() || w.ctx.Err() != nil || w.authExpired.Load() {
-		return
-	}
-
-	if onWsConnect != nil {
-		onWsConnect()
-	}
+	return !w.loggedOut.Load() && w.ctx.Err() == nil && !w.authExpired.Load()
 }
 
 func (w *WhatsApp) handleWsDisconnect(err error, onWsDisconnect func(error)) {

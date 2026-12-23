@@ -37,17 +37,19 @@ func Enabled() bool {
 }
 
 type Signal struct {
-	sc                     *signalclient.Client
-	credentials            bridge.Credentials
-	eventChan              chan *bridge.Event
-	connected              atomic.Bool
-	loggedOut              atomic.Bool
-	authExpired            atomic.Bool
-	authNotified           atomic.Bool
-	initialLoginDone       atomic.Bool
-	reconnectSyncNeeded    atomic.Bool
-	reconnectRefreshGroups atomic.Bool
-	onWsDisconnect         func(error)
+	sc                       *signalclient.Client
+	credentials              bridge.Credentials
+	eventChan                chan *bridge.Event
+	connected                atomic.Bool
+	loggedOut                atomic.Bool
+	authExpired              atomic.Bool
+	authNotified             atomic.Bool
+	initialLoginDone         atomic.Bool
+	initialClientConnectSeen atomic.Bool
+	initialConnectSent       atomic.Bool
+	reconnectSyncNeeded      atomic.Bool
+	reconnectRefreshGroups   atomic.Bool
+	onWsDisconnect           func(error)
 
 	done       chan struct{}
 	logoutOnce sync.Once
@@ -138,8 +140,6 @@ func Link(
 
 // New logs in to Signal using the linked device in StateSaveFile and returns a
 // bridge.Bridger plus the underlying signalclient.Client.
-//
-//nolint:funlen
 func New(
 	ctx context.Context,
 	cfg *config.Config,
@@ -147,6 +147,29 @@ func New(
 	eventChan chan *bridge.Event,
 	onWsConnect func(),
 	onWsDisconnect func(error),
+) (bridge.Bridger, *signalclient.Client, error) {
+	return newWithLogin(
+		ctx,
+		cfg,
+		cred,
+		eventChan,
+		onWsConnect,
+		onWsDisconnect,
+		func(sc *signalclient.Client, loginCtx context.Context) error {
+			return sc.Login(loginCtx)
+		},
+	)
+}
+
+//nolint:funlen
+func newWithLogin(
+	ctx context.Context,
+	cfg *config.Config,
+	cred bridge.Credentials,
+	eventChan chan *bridge.Event,
+	onWsConnect func(),
+	onWsDisconnect func(error),
+	loginFn func(*signalclient.Client, context.Context) error,
 ) (bridge.Bridger, *signalclient.Client, error) {
 	rc := cfg.Current()
 	ourlog := initLogger(rc)
@@ -206,7 +229,7 @@ func New(
 	setBridgeLogLevels(rc)
 	s.unregisterReloadHook = cfg.RegisterReloadHook(setBridgeLogLevels)
 
-	err := sc.Login(bridgeCtx)
+	err := loginFn(sc, bridgeCtx)
 	if err != nil {
 		s.unregisterReloadHook()
 		bridgeCancel()
@@ -237,6 +260,11 @@ func New(
 	}
 
 	s.wg.Go(s.handleSignal)
+
+	if !s.authExpired.Load() && !s.loggedOut.Load() && s.ctx.Err() == nil &&
+		s.initialConnectSent.CompareAndSwap(false, true) && onWsConnect != nil {
+		go onWsConnect()
+	}
 
 	return s, sc, nil
 }
@@ -280,38 +308,63 @@ func (s *Signal) goTracked(fn func()) bool {
 }
 
 func (s *Signal) handleWsConnect(sc *signalclient.Client, onWsConnect func()) {
-	if !s.enterWorker() {
-		return
-	}
-	defer s.wg.Done()
-
-	if s.ctx.Err() != nil || s.authExpired.Load() || !s.initialLoginDone.Load() {
-		return
-	}
-
-	if s.reconnectSyncNeeded.Swap(false) && s.cfg != nil && s.cfg.Current().Signal.ForceSyncOnReconnect {
-		if sc != nil {
-			sc.SyncContacts(s.ctx)
-		}
-
-		renamed, changedUsers := s.rebuildNamesWithDiff()
-		s.emitRenamedChannels(renamed, "")
-		s.emitUpdatedUsers(changedUsers)
-
-		// Reconcile group changes via RefreshGroups -> EventGroupUpdate rather than
-		// overwriting groupSnapshots directly, so offline member/topic/title diffs
-		// and group removals are still emitted to IRC.
-		if sc != nil && s.reconnectRefreshGroups.Swap(false) {
-			sc.RefreshGroups(s.ctx)
-		}
-	}
-
-	if s.loggedOut.Load() || s.ctx.Err() != nil || s.authExpired.Load() {
+	if !s.prepareWsConnect(sc) {
 		return
 	}
 
 	if onWsConnect != nil {
 		onWsConnect()
+	}
+}
+
+func (s *Signal) prepareWsConnect(sc *signalclient.Client) bool {
+	if !s.enterWorker() {
+		return false
+	}
+	defer s.wg.Done()
+
+	if s.ctx.Err() != nil || s.authExpired.Load() {
+		return false
+	}
+
+	if !s.initialLoginDone.Load() {
+		// Record that Login()'s initial OnConnect was already observed so later
+		// silent reconnects are not mistaken for a delayed initial OnConnect.
+		s.initialClientConnectSeen.Store(true)
+
+		return false
+	}
+
+	isReconnect := s.reconnectSyncNeeded.Swap(false)
+	if !isReconnect && s.initialClientConnectSeen.CompareAndSwap(false, true) &&
+		!s.initialConnectSent.CompareAndSwap(false, true) {
+		return false
+	}
+
+	s.initialClientConnectSeen.Store(true)
+	s.initialConnectSent.Store(true)
+
+	if isReconnect && s.cfg != nil && s.cfg.Current().Signal.ForceSyncOnReconnect {
+		s.syncOnReconnect(sc)
+	}
+
+	return !s.loggedOut.Load() && s.ctx.Err() == nil && !s.authExpired.Load()
+}
+
+func (s *Signal) syncOnReconnect(sc *signalclient.Client) {
+	if sc != nil {
+		sc.SyncContacts(s.ctx)
+	}
+
+	renamed, changedUsers := s.rebuildNamesWithDiff()
+	s.emitRenamedChannels(renamed, "")
+	s.emitUpdatedUsers(changedUsers)
+
+	// Reconcile group changes via RefreshGroups -> EventGroupUpdate rather than
+	// overwriting groupSnapshots directly, so offline member/topic/title diffs
+	// and group removals are still emitted to IRC.
+	if sc != nil && s.reconnectRefreshGroups.Swap(false) {
+		sc.RefreshGroups(s.ctx)
 	}
 }
 
