@@ -82,7 +82,7 @@ func (m *MSTeams) dispatchClientMessage(msg *msteamsclient.Message) {
 }
 
 func (m *MSTeams) handleConnected() {
-	m.connected.Store(m.ctx.Err() == nil && !m.authExpired.Load() && !m.loggedOut.Load())
+	m.connected.Store(m.isSessionActive())
 }
 
 func (m *MSTeams) handleDisconnected(err error) {
@@ -576,7 +576,10 @@ func (m *MSTeams) rewriteIncomingMentions(text string, mentions []msteamsclient.
 	if len(mentions) > 1 {
 		ordered = slices.Clone(mentions)
 		slices.SortStableFunc(ordered, func(a, b msteamsclient.Mention) int {
-			return len(strings.TrimSpace(b.DisplayName)) - len(strings.TrimSpace(a.DisplayName))
+			la := len(strings.TrimPrefix(strings.TrimSpace(a.DisplayName), "@"))
+			lb := len(strings.TrimPrefix(strings.TrimSpace(b.DisplayName), "@"))
+
+			return lb - la
 		})
 	}
 
@@ -659,16 +662,30 @@ func replaceMentionToken(text, target, repl string) (string, bool) {
 
 func mentionBoundariesOK(text string, start, end int) bool {
 	if start > 0 {
-		prev, _ := utf8.DecodeLastRuneInString(text[:start])
+		prev, size := utf8.DecodeLastRuneInString(text[:start])
 		if isMentionWordRune(prev) || prev == '@' {
 			return false
+		}
+
+		if (prev == '.' || prev == '-') && start-size > 0 {
+			before, _ := utf8.DecodeLastRuneInString(text[:start-size])
+			if isMentionWordRune(before) {
+				return false
+			}
 		}
 	}
 
 	if end < len(text) {
-		next, _ := utf8.DecodeRuneInString(text[end:])
+		next, size := utf8.DecodeRuneInString(text[end:])
 		if isMentionWordRune(next) {
 			return false
+		}
+
+		if (next == '.' || next == '-') && end+size < len(text) {
+			after, _ := utf8.DecodeRuneInString(text[end+size:])
+			if isMentionWordRune(after) {
+				return false
+			}
 		}
 	}
 

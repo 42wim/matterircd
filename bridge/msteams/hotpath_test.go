@@ -1074,15 +1074,18 @@ func TestMSTeamsPR2ResolveUserInfoNoCachePoisoningAndMRIValidation(t *testing.T)
 		t.Fatalf("Login failed: %v", err)
 	}
 
+	evCh := make(chan *bridge.Event, 4)
 	m := &MSTeams{
 		mc:        mc,
 		cfg:       loadTestMSTeamsConfig(t),
 		ctx:       t.Context(),
+		eventChan: evCh,
 		chanByID:  make(map[string]string),
 		idByChan:  make(map[string]string),
 		nickByMRI: make(map[string]string),
 		mriByNick: make(map[string]string),
 	}
+	m.connected.Store(true)
 
 	// Invalid MRI must not call fetchShortProfile or poison UsersCache.
 	assert.Nil(t, m.GetUser(t.Context(), "not-a-valid-mri"))
@@ -1097,8 +1100,10 @@ func TestMSTeamsPR2ResolveUserInfoNoCachePoisoningAndMRIValidation(t *testing.T)
 
 	assert.Nil(t, mc.GetUser("8:orgid:alice"))
 	assert.Equal(t, int32(1), profileCalls.Load())
+	assert.Empty(t, evCh)
 
-	// Once the server recovers, the next lookup resolves and caches the full user.
+	// Once the server recovers, the next lookup resolves, caches, and emits a
+	// UserUpdateEvent so any existing user-<hash> ghost is renamed.
 	failProfile.Store(false)
 
 	resolved := m.resolveUserInfo(t.Context(), "8:orgid:alice", "")
@@ -1110,6 +1115,18 @@ func TestMSTeamsPR2ResolveUserInfoNoCachePoisoningAndMRIValidation(t *testing.T)
 	assert.Equal(t, "Alice Example", resolved.Real)
 	assert.NotNil(t, mc.GetUser("8:orgid:alice"))
 	assert.Equal(t, int32(2), profileCalls.Load())
+
+	select {
+	case ev := <-evCh:
+		upd, ok := ev.Data.(*bridge.UserUpdateEvent)
+		if !ok {
+			t.Fatalf("expected UserUpdateEvent, got %T", ev.Data)
+		}
+
+		assert.Equal(t, "alice", upd.User.Nick)
+	default:
+		t.Fatal("expected UserUpdateEvent after transient lookup recovery")
+	}
 }
 
 func TestMSTeamsPR2EnsureConversationSyncedCooldownAndSkipRemoval(t *testing.T) {
@@ -1172,6 +1189,20 @@ func TestMSTeamsPR2EnsureConversationSyncedCooldownAndSkipRemoval(t *testing.T) 
 	m.ensureConversationSynced(t.Context(), "19:unknown@thread.tacv2")
 	m.ensureConversationSynced(t.Context(), "19:unknown@thread.tacv2")
 	assert.Equal(t, int32(1), convCalls.Load())
+
+	// allowConvSync re-allows after cooldown and stays bounded at maxConvSyncEntries.
+	base := time.Now().Add(time.Minute)
+	assert.True(t, m.allowConvSync("19:c0@thread.tacv2", base))
+	assert.False(t, m.allowConvSync("19:c0@thread.tacv2", base.Add(convSyncCooldown-time.Second)))
+	assert.True(t, m.allowConvSync("19:c0@thread.tacv2", base.Add(convSyncCooldown)))
+
+	for i := range maxConvSyncEntries + 10 {
+		assert.True(t, m.allowConvSync(fmt.Sprintf("19:cap-%d@thread.tacv2", i), base.Add(2*convSyncCooldown)))
+	}
+
+	m.convSyncMu.Lock()
+	assert.LessOrEqual(t, len(m.convSyncLast), maxConvSyncEntries)
+	m.convSyncMu.Unlock()
 }
 
 func TestMSTeamsPR2ParentPostFallbackAndSafeMentionRewriting(t *testing.T) {
@@ -1280,4 +1311,14 @@ func TestMSTeamsPR2ParentPostFallbackAndSafeMentionRewriting(t *testing.T) {
 
 	got := m.rewriteIncomingMentions("Hi Al Smith and Al, Also ask Bob Guest via email@Al.com or @Alice", mentions)
 	assert.Equal(t, "Hi @al.smith and @al.jones, Also ask @bob.guest via email@Al.com or @Alice", got)
+
+	// Dotted/hyphenated nicks (e.g. @al.smith, al-bot, foo.al) must not be corrupted by a shorter mention,
+	// while trailing sentence punctuation ("al.") must still rewrite cleanly.
+	lowerMentions := []msteamsclient.Mention{
+		{MRI: "8:orgid:al", DisplayName: "al"},
+		{MRI: "8:orgid:alsmith", DisplayName: "Al Smith"},
+	}
+
+	gotLower := m.rewriteIncomingMentions("Hi Al Smith and al. Ping al-bot or foo.al.", lowerMentions)
+	assert.Equal(t, "Hi @al.smith and @al.jones. Ping al-bot or foo.al.", gotLower)
 }

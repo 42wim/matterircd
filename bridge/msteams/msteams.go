@@ -193,14 +193,14 @@ func (m *MSTeams) buildClient(
 	mc.OnAuthPrompt = onAuthPrompt
 	mc.FormatFontColor = m.formatFontColor
 	mc.OnWsConnect = func() {
-		if m.ctx.Err() != nil || m.authExpired.Load() || m.loggedOut.Load() {
+		if !m.isSessionActive() {
 			return
 		}
 
 		m.resolveConversationMembers(m.ctx)
 		m.rebuildNames()
 
-		if onWsConnect != nil {
+		if onWsConnect != nil && m.isSessionActive() {
 			onWsConnect()
 		}
 	}
@@ -455,6 +455,10 @@ func (m *MSTeams) SharedConfig() *config.SharedConfig {
 
 func (m *MSTeams) FormatterConfig() *config.FormatterConfig {
 	return &m.cfg.Current().MSTeams.Formatter
+}
+
+func (m *MSTeams) isSessionActive() bool {
+	return m.ctx.Err() == nil && !m.authExpired.Load() && !m.loggedOut.Load()
 }
 
 func (m *MSTeams) Connected() bool {
@@ -1816,12 +1820,16 @@ func (m *MSTeams) resolveUserInfo(ctx context.Context, mri, fallbackDisplay stri
 	fallbackNick := "user-" + shortHash(mri)
 	hasIdentity := u.DisplayName != "" || u.Email != "" || u.UPN != ""
 
+	rebuilt := false
+
 	if !resolveFailed && hasIdentity && (oldNick == "" || oldNick == fallbackNick) {
 		m.rebuildNames()
+
+		rebuilt = true
 	}
 
 	info := m.userToUserInfo(u)
-	if oldNick != "" && info.Nick != "" && info.Nick != oldNick && m.connected.Load() {
+	if info.Nick != "" && info.Nick != oldNick && (oldNick != "" || (rebuilt && info.Nick != fallbackNick)) && m.connected.Load() {
 		// Non-blocking send: resolveUserInfo is called from Bridger getters on the
 		// eventChan consumer goroutine, so blocking here can self-deadlock during sync.
 		m.trySendEvent(&bridge.Event{
