@@ -433,6 +433,558 @@ func TestSignalQuoteCrossConvGuardMentionsAndDisableShowOwnModified(t *testing.T
 	assert.NotNil(t, sc.GetCachedMessage("grp-public", "aci-alice", 1712345680000))
 }
 
+func TestSignalLogoutEmitsLogoutEventAndWaits(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	evChan := make(chan *bridge.Event, 4)
+	sc := signalclient.New(signalclient.Credentials{})
+	unregistered := false
+
+	s := &Signal{
+		sc:        sc,
+		ctx:       ctx,
+		cancel:    cancel,
+		done:      make(chan struct{}),
+		eventChan: evChan,
+		unregisterReloadHook: func() {
+			unregistered = true
+		},
+	}
+	s.connected.Store(true)
+	s.wg.Go(s.handleSignal)
+
+	err := s.Logout(t.Context())
+	if err != nil {
+		t.Fatalf("Logout returned error: %v", err)
+	}
+
+	assert.True(t, unregistered)
+	assert.True(t, s.loggedOut.Load())
+	assert.False(t, s.connected.Load())
+
+	select {
+	case ev := <-evChan:
+		assert.Equal(t, "logout", ev.Type)
+		_, ok := ev.Data.(*bridge.LogoutEvent)
+		assert.True(t, ok)
+	default:
+		t.Fatal("expected logout event on eventChan")
+	}
+
+	// Second Logout must be a safe no-op.
+	err = s.Logout(t.Context())
+	if err != nil {
+		t.Fatalf("second Logout returned error: %v", err)
+	}
+}
+
+func TestSignalHistoryUpdatePreservesCreateAtAndTimestamp(t *testing.T) {
+	h := newHistoryStore(10)
+
+	origEv := &bridge.Event{
+		Type: eventChannelMessage,
+		Data: &bridge.ChannelMessageEvent{
+			ChannelID: "grp-1",
+			MessageID: "msg-1",
+			Text:      "original",
+			ParentID:  "parent-1",
+			Event:     "posted",
+			CreateAt:  1000,
+		},
+	}
+	h.add("grp-1", historyEntry{
+		event:     origEv,
+		msgID:     "msg-1",
+		parentID:  "parent-1",
+		text:      "original",
+		timestamp: 1000,
+		createAt:  1000,
+	})
+
+	editEv := &bridge.Event{
+		Type: eventChannelMessage,
+		Data: &bridge.ChannelMessageEvent{
+			ChannelID: "grp-1",
+			MessageID: "msg-1",
+			Text:      "edited (edited)",
+			Event:     eventPostEdited,
+			CreateAt:  5000,
+		},
+	}
+	h.update("grp-1", historyEntry{
+		event:     editEv,
+		msgID:     "msg-1",
+		text:      "edited (edited)",
+		timestamp: 5000,
+		createAt:  5000,
+	})
+
+	recent := h.getRecent("grp-1", 10)
+	assert.Len(t, recent, 1)
+
+	stored, ok := recent[0].Data.(*bridge.ChannelMessageEvent)
+	assert.True(t, ok)
+	assert.Equal(t, "edited (edited)", stored.Text)
+	assert.Equal(t, int64(1000), stored.CreateAt)
+	assert.Equal(t, "parent-1", stored.ParentID)
+
+	// Preserving original createAt prevents getSince from replaying edited older messages as new.
+	assert.Empty(t, h.getSince("grp-1", 2000))
+	assert.Len(t, h.getSince("grp-1", 500), 1)
+	assert.Equal(t, uint64(1000), h.convs["grp-1"].entries[0].timestamp)
+}
+
+func TestSignalHistoryChronologicalOrderAndTieBreaking(t *testing.T) {
+	h := newHistoryStore(3)
+
+	addMsg := func(convID, msgID, parentID, text string, ts int64) {
+		h.add(convID, historyEntry{
+			event: &bridge.Event{
+				Type: eventChannelMessage,
+				Data: &bridge.ChannelMessageEvent{
+					ChannelID: convID,
+					MessageID: msgID,
+					ParentID:  parentID,
+					Text:      text,
+					CreateAt:  ts,
+				},
+			},
+			msgID:     msgID,
+			parentID:  parentID,
+			text:      text,
+			timestamp: uint64(ts), //nolint:gosec // Test timestamps are positive.
+			createAt:  ts,
+		})
+	}
+
+	// Insert out of order, including identical timestamps with different msgIDs.
+	addMsg("grp-1", "id-c", "id-root", "needle third", 3000)
+	addMsg("grp-1", "id-b", "id-root", "needle tie-b", 2000)
+	addMsg("grp-1", "id-a", "id-root", "needle tie-a", 2000)
+	// Inserting an older timestamp when at maxPerConv=3 must evict the oldest entry (1000), not newer ones.
+	addMsg("grp-1", "id-old", "id-root", "needle old", 1000)
+
+	recent := h.getRecent("grp-1", 10)
+	assert.Len(t, recent, 3)
+
+	gotIDs := make([]string, 0, len(recent))
+	for _, ev := range recent {
+		d, ok := ev.Data.(*bridge.ChannelMessageEvent)
+		assert.True(t, ok)
+
+		gotIDs = append(gotIDs, d.MessageID)
+	}
+
+	assert.Equal(t, []string{"id-a", "id-b", "id-c"}, gotIDs)
+
+	thread := h.getThread("id-root")
+	assert.Len(t, thread, 3)
+
+	threadIDs := make([]string, 0, len(thread))
+	for _, ev := range thread {
+		d, ok := ev.Data.(*bridge.ChannelMessageEvent)
+		assert.True(t, ok)
+
+		threadIDs = append(threadIDs, d.MessageID)
+	}
+
+	assert.Equal(t, []string{"id-a", "id-b", "id-c"}, threadIDs)
+
+	// Add a matching message in another conv at the same timestamp to verify search tie-breaking across maps.
+	addMsg("grp-2", "id-0", "", "needle tie-0", 2000)
+
+	searchRes := h.search("needle")
+	assert.Len(t, searchRes, 4)
+
+	searchIDs := make([]string, 0, len(searchRes))
+	for _, ev := range searchRes {
+		d, ok := ev.Data.(*bridge.ChannelMessageEvent)
+		assert.True(t, ok)
+
+		searchIDs = append(searchIDs, d.MessageID)
+	}
+
+	assert.Equal(t, []string{"id-0", "id-a", "id-b", "id-c"}, searchIDs)
+}
+
+func TestSignalContactGroupLifecycleAndReplayHidesHistory(t *testing.T) {
+	sc := signalclient.New(signalclient.Credentials{})
+	sc.User = &signalclient.User{ACI: "aci-me", ProfileName: "Me", Me: true}
+	sc.CacheUser(sc.User)
+	sc.CacheUser(&signalclient.User{ACI: "aci-alice", ProfileName: "Alice"})
+	sc.CacheUser(&signalclient.User{ACI: "aci-bob", ProfileName: "Bob"})
+
+	grpExisting := &signalclient.Group{
+		ID:      "grp-existing",
+		Title:   "Existing",
+		Members: []string{"aci-me", "aci-alice"},
+	}
+	sc.CacheGroup(grpExisting)
+
+	evChan := make(chan *bridge.Event, 16)
+	s := &Signal{
+		ctx:            t.Context(),
+		done:           make(chan struct{}),
+		sc:             sc,
+		eventChan:      evChan,
+		chanByID:       make(map[string]string),
+		idByChan:       make(map[string]string),
+		nickByACI:      make(map[string]string),
+		aciByNick:      make(map[string]string),
+		realByACI:      make(map[string]string),
+		groupSnapshots: make(map[string]*signalclient.Group),
+	}
+
+	assert.True(t, s.ReplayHidesHistory("grp-existing"))
+
+	s.snapshotAllGroups()
+	s.rebuildNames()
+
+	// Contact update changing nick/profile emits UserUpdateEvent; no-op update emits nothing.
+	sc.CacheUser(&signalclient.User{ACI: "aci-alice", ContactName: "Alicia"})
+	s.dispatchClientMessage(&signalclient.Message{Type: signalclient.EventContactUpdate})
+
+	select {
+	case ev := <-evChan:
+		assert.Equal(t, "user_updated", ev.Type)
+
+		d, ok := ev.Data.(*bridge.UserUpdateEvent)
+		assert.True(t, ok)
+		assert.Equal(t, "aci-alice", d.User.User)
+		assert.Equal(t, "alicia", d.User.Nick)
+	default:
+		t.Fatal("expected user_updated event")
+	}
+
+	s.dispatchClientMessage(&signalclient.Message{Type: signalclient.EventContactUpdate})
+	assert.Empty(t, evChan)
+
+	// New group where me is a member emits ChannelCreateEvent (and not ChannelAddEvent).
+	grpNew := &signalclient.Group{
+		ID:      "grp-new",
+		Title:   "New Group",
+		Members: []string{"aci-me", "aci-alice"},
+	}
+	sc.CacheGroup(grpNew)
+	s.handleGroupUpdate(&signalclient.Message{
+		Type:    signalclient.EventGroupUpdate,
+		ConvID:  "grp-new",
+		IsGroup: true,
+		UserID:  "aci-alice",
+		Group:   grpNew,
+	})
+
+	select {
+	case ev := <-evChan:
+		assert.Equal(t, "channel_create", ev.Type)
+
+		d, ok := ev.Data.(*bridge.ChannelCreateEvent)
+		assert.True(t, ok)
+		assert.Equal(t, "grp-new", d.ChannelID)
+		assert.Equal(t, "new-group", d.Name)
+	default:
+		t.Fatal("expected channel_create event")
+	}
+
+	assert.Empty(t, evChan)
+
+	// Membership diff on existing group populates CreateAt on both ChannelAddEvent and ChannelRemoveEvent.
+	grpUpdated := &signalclient.Group{
+		ID:      "grp-existing",
+		Title:   "Existing",
+		Members: []string{"aci-me", "aci-bob"},
+	}
+	sc.CacheGroup(grpUpdated)
+	s.handleGroupUpdate(&signalclient.Message{
+		Type:    signalclient.EventGroupUpdate,
+		ConvID:  "grp-existing",
+		IsGroup: true,
+		UserID:  "aci-me",
+		Group:   grpUpdated,
+	})
+
+	var sawAdd, sawRemove bool
+
+	for len(evChan) > 0 {
+		ev := <-evChan
+		switch d := ev.Data.(type) {
+		case *bridge.ChannelAddEvent:
+			assert.Positive(t, d.CreateAt)
+
+			sawAdd = true
+		case *bridge.ChannelRemoveEvent:
+			assert.Positive(t, d.CreateAt)
+
+			sawRemove = true
+		}
+	}
+
+	assert.True(t, sawAdd)
+	assert.True(t, sawRemove)
+
+	// snapshotAllGroups prunes groups no longer present in sc.
+	sc.RemoveGroup("grp-new")
+	s.snapshotAllGroups()
+
+	s.namesMu.RLock()
+	_, hasNew := s.groupSnapshots["grp-new"]
+	_, hasExisting := s.groupSnapshots["grp-existing"]
+	s.namesMu.RUnlock()
+
+	assert.False(t, hasNew)
+	assert.True(t, hasExisting)
+}
+
+func TestSignalHandleWsConnectDisconnectAndAuthExpiredLifecycle(t *testing.T) {
+	cfgPath := filepath.Join(t.TempDir(), "matterircd.toml")
+
+	err := os.WriteFile(cfgPath, []byte("[signal]\nForceSyncOnReconnect = true\n"), 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := config.Load(cfgPath, pflag.NewFlagSet("test", pflag.ContinueOnError))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	sc := signalclient.New(signalclient.Credentials{})
+	sc.CacheGroup(&signalclient.Group{
+		ID:      "grp-1",
+		Title:   "Updated Title",
+		Members: []string{"aci-me", "aci-bob"},
+	})
+
+	var (
+		connectCalls    int
+		disconnectCalls int
+		lastDisconnErr  error
+	)
+
+	s := &Signal{
+		sc:        sc,
+		cfg:       cfg,
+		ctx:       ctx,
+		cancel:    cancel,
+		done:      make(chan struct{}),
+		eventChan: make(chan *bridge.Event, 8),
+		chanByID:  make(map[string]string),
+		idByChan:  make(map[string]string),
+		nickByACI: make(map[string]string),
+		aciByNick: make(map[string]string),
+		realByACI: make(map[string]string),
+		groupSnapshots: map[string]*signalclient.Group{
+			"grp-1": {
+				ID:      "grp-1",
+				Title:   "Old Title",
+				Members: []string{"aci-me"},
+			},
+		},
+		onWsDisconnect: func(err error) {
+			disconnectCalls++
+			lastDisconnErr = err
+		},
+	}
+
+	// Before initialLoginDone: handleWsConnect is ignored, handleWsDisconnect sets reconnect flags without invoking callback.
+	s.handleWsConnect(sc, func() { connectCalls++ })
+	assert.Equal(t, 0, connectCalls)
+
+	s.handleWsDisconnect(errors.New("transient"), s.onWsDisconnect)
+	assert.Equal(t, 0, disconnectCalls)
+	assert.True(t, s.reconnectSyncNeeded.Load())
+	assert.True(t, s.reconnectRefreshGroups.Load())
+
+	// After initialLoginDone: handleWsConnect fires callback and does NOT clobber pre-disconnect groupSnapshots.
+	s.initialLoginDone.Store(true)
+	s.handleWsConnect(sc, func() { connectCalls++ })
+	assert.Equal(t, 1, connectCalls)
+
+	s.namesMu.RLock()
+	snap := s.groupSnapshots["grp-1"]
+	s.namesMu.RUnlock()
+
+	if snap == nil {
+		t.Fatal("expected pre-disconnect group snapshot to remain intact")
+	}
+
+	assert.Equal(t, "Old Title", snap.Title)
+
+	// Auth expiry before initialLoginDone is latched and delivered exactly once when notifyAuthExpired runs.
+	s.initialLoginDone.Store(false)
+	s.handleAuthExpired(signalclient.ErrAuthExpired)
+	assert.True(t, s.authExpired.Load())
+	assert.Equal(t, 0, disconnectCalls)
+
+	s.initialLoginDone.Store(true)
+	s.notifyAuthExpired(signalclient.ErrAuthExpired)
+	s.handleAuthExpired(signalclient.ErrAuthExpired)
+	assert.Equal(t, 1, disconnectCalls)
+
+	if !errors.Is(lastDisconnErr, bridge.ErrAuthExpired) {
+		t.Fatalf("expected bridge.ErrAuthExpired, got %v", lastDisconnErr)
+	}
+
+	// Active tracked worker blocks Logout until it finishes; workers after Logout are rejected.
+	s.authExpired.Store(false)
+
+	if !s.enterWorker() {
+		t.Fatal("expected enterWorker to succeed before Logout")
+	}
+
+	logoutDone := make(chan struct{})
+
+	go func() {
+		_ = s.Logout(t.Context())
+
+		close(logoutDone)
+	}()
+
+	select {
+	case <-logoutDone:
+		t.Fatal("Logout returned while tracked worker was still active")
+	case <-time.After(30 * time.Millisecond):
+	}
+
+	s.wg.Done()
+
+	select {
+	case <-logoutDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Logout did not return after tracked worker finished")
+	}
+
+	assert.False(t, s.enterWorker())
+}
+
+func TestSignalStubACIPromotedToNamedContactEmitsUserUpdate(t *testing.T) {
+	sc := signalclient.New(signalclient.Credentials{})
+	sc.User = &signalclient.User{ACI: "aci-me", ProfileName: "Me", Me: true}
+	sc.CacheUser(sc.User)
+
+	evChan := make(chan *bridge.Event, 8)
+	s := &Signal{
+		ctx:            t.Context(),
+		done:           make(chan struct{}),
+		sc:             sc,
+		eventChan:      evChan,
+		chanByID:       make(map[string]string),
+		idByChan:       make(map[string]string),
+		nickByACI:      make(map[string]string),
+		aciByNick:      make(map[string]string),
+		realByACI:      make(map[string]string),
+		fallbackNicks:  make(map[string]string),
+		groupSnapshots: make(map[string]*signalclient.Group),
+	}
+	s.rebuildNames()
+
+	// Unknown sender resolved via GetUser falls back to shortACI and records a fallback nick.
+	stubInfo := s.GetUser(t.Context(), "11111111-2222-3333-4444-555555555555")
+	if stubInfo == nil {
+		t.Fatal("expected fallback UserInfo for unknown ACI")
+	}
+
+	assert.Equal(t, shortACI("11111111-2222-3333-4444-555555555555"), stubInfo.Nick)
+
+	// Later contact sync populates both the previously-seen stub ACI and an unrelated new contact.
+	sc.CacheUser(&signalclient.User{ACI: "11111111-2222-3333-4444-555555555555", ContactName: "Charlie"})
+	sc.CacheUser(&signalclient.User{ACI: "22222222-3333-4444-5555-666666666666", ContactName: "Unseen"})
+	s.dispatchClientMessage(&signalclient.Message{Type: signalclient.EventContactUpdate})
+
+	// Only the previously-seen stub ACI emits UserUpdateEvent; the unseen contact does not flood.
+	select {
+	case ev := <-evChan:
+		assert.Equal(t, "user_updated", ev.Type)
+
+		d, ok := ev.Data.(*bridge.UserUpdateEvent)
+		assert.True(t, ok)
+		assert.Equal(t, "11111111-2222-3333-4444-555555555555", d.User.User)
+		assert.Equal(t, "charlie", d.User.Nick)
+	default:
+		t.Fatal("expected user_updated event for promoted stub ACI")
+	}
+
+	assert.Empty(t, evChan)
+}
+
+func TestSignalHandleGroupUpdateNewGroupSelfRemovedEvictsWithoutCreate(t *testing.T) {
+	sc := signalclient.New(signalclient.Credentials{})
+	sc.User = &signalclient.User{ACI: "aci-me", ProfileName: "Me", Me: true}
+	sc.CacheUser(sc.User)
+	sc.CacheUser(&signalclient.User{ACI: "aci-other", ProfileName: "Other"})
+
+	grp := &signalclient.Group{
+		ID:      "grp-removed",
+		Title:   "Removed",
+		Members: []string{"aci-other"},
+	}
+	sc.CacheGroup(grp)
+
+	evChan := make(chan *bridge.Event, 8)
+	s := &Signal{
+		ctx:            t.Context(),
+		done:           make(chan struct{}),
+		sc:             sc,
+		eventChan:      evChan,
+		chanByID:       make(map[string]string),
+		idByChan:       make(map[string]string),
+		nickByACI:      make(map[string]string),
+		aciByNick:      make(map[string]string),
+		realByACI:      make(map[string]string),
+		groupSnapshots: make(map[string]*signalclient.Group),
+	}
+
+	s.handleGroupUpdate(&signalclient.Message{
+		Type:    signalclient.EventGroupUpdate,
+		ConvID:  "grp-removed",
+		IsGroup: true,
+		UserID:  "aci-other",
+		Group:   grp,
+	})
+
+	assert.Nil(t, sc.GetGroup("grp-removed"))
+	assert.Empty(t, evChan)
+
+	s.namesMu.RLock()
+	_, hasSnap := s.groupSnapshots["grp-removed"]
+	s.namesMu.RUnlock()
+
+	assert.False(t, hasSnap)
+}
+
+func TestSignalHistoryUpdateReSortsWhenOriginalCreateAtZero(t *testing.T) {
+	h := newHistoryStore(10)
+	h.add("grp-1", historyEntry{
+		event: &bridge.Event{Type: eventChannelMessage, Data: &bridge.ChannelMessageEvent{MessageID: "a", CreateAt: 0}},
+		msgID: "a",
+	})
+	h.add("grp-1", historyEntry{
+		event:    &bridge.Event{Type: eventChannelMessage, Data: &bridge.ChannelMessageEvent{MessageID: "b", CreateAt: 100}},
+		msgID:    "b",
+		createAt: 100,
+	})
+
+	h.update("grp-1", historyEntry{
+		event:    &bridge.Event{Type: eventChannelMessage, Data: &bridge.ChannelMessageEvent{MessageID: "a", CreateAt: 200}},
+		msgID:    "a",
+		createAt: 200,
+	})
+
+	recent := h.getRecent("grp-1", 10)
+	assert.Len(t, recent, 2)
+
+	first, ok := recent[0].Data.(*bridge.ChannelMessageEvent)
+	assert.True(t, ok)
+
+	second, ok := recent[1].Data.(*bridge.ChannelMessageEvent)
+	assert.True(t, ok)
+
+	assert.Equal(t, "b", first.MessageID)
+	assert.Equal(t, "a", second.MessageID)
+}
+
 func BenchmarkEncodeDecodeSignalID(b *testing.B) {
 	const (
 		convID    = "group-id-base64-example"

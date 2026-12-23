@@ -41,7 +41,9 @@ type Signal struct {
 	credentials            bridge.Credentials
 	eventChan              chan *bridge.Event
 	connected              atomic.Bool
+	loggedOut              atomic.Bool
 	authExpired            atomic.Bool
+	authNotified           atomic.Bool
 	initialLoginDone       atomic.Bool
 	reconnectSyncNeeded    atomic.Bool
 	reconnectRefreshGroups atomic.Bool
@@ -49,6 +51,8 @@ type Signal struct {
 
 	done       chan struct{}
 	logoutOnce sync.Once
+	workerMu   sync.Mutex
+	wg         sync.WaitGroup
 
 	unregisterReloadHook func()
 
@@ -64,6 +68,8 @@ type Signal struct {
 	idByChan       map[string]string
 	nickByACI      map[string]string
 	aciByNick      map[string]string
+	realByACI      map[string]string
+	fallbackNicks  map[string]string
 	groupAdmins    map[string]map[string]struct{}
 	groupSnapshots map[string]*signalclient.Group
 
@@ -159,6 +165,8 @@ func New(
 		idByChan:       make(map[string]string),
 		nickByACI:      make(map[string]string),
 		aciByNick:      make(map[string]string),
+		realByACI:      make(map[string]string),
+		fallbackNicks:  make(map[string]string),
 		groupSnapshots: make(map[string]*signalclient.Group),
 		history:        newHistoryStore(rc.Signal.HistoryMaxPerChannel),
 		lastTyping:     make(map[string]time.Time),
@@ -180,38 +188,19 @@ func New(
 	})
 	sc.ForceSyncOnReconnect = rc.Signal.ForceSyncOnReconnect
 	sc.OnConnect = func() {
-		if s.ctx.Err() != nil || s.authExpired.Load() {
-			return
-		}
-
-		if s.initialLoginDone.Load() && s.reconnectSyncNeeded.Swap(false) && s.cfg.Current().Signal.ForceSyncOnReconnect {
-			sc.SyncContacts(s.ctx)
-			sc.SyncGroups(s.ctx)
-			s.rebuildNames()
-		}
-
-		if onWsConnect != nil {
-			onWsConnect()
-		}
+		s.handleWsConnect(sc, onWsConnect)
 	}
 	sc.OnDisconnect = func(err error) {
-		if errors.Is(err, signalclient.ErrAuthExpired) {
-			s.handleAuthExpired(err)
-
-			return
-		}
-
-		s.connected.Store(false)
-		s.reconnectSyncNeeded.Store(true)
-
-		if onWsDisconnect != nil {
-			onWsDisconnect(err)
-		}
+		s.handleWsDisconnect(err, onWsDisconnect)
 	}
 
 	setBridgeLogLevels := func(rc *config.RuntimeConfig) {
 		applyBridgeLogLevel(ourlog, rc)
 		applyClientLogLevels(sc, rc)
+
+		sc.Lock()
+		sc.ForceSyncOnReconnect = rc.Signal.ForceSyncOnReconnect
+		sc.Unlock()
 	}
 
 	setBridgeLogLevels(rc)
@@ -226,12 +215,28 @@ func New(
 	}
 
 	s.sc = sc
-	s.connected.Store(true)
 	s.snapshotAllGroups()
 	s.rebuildNames()
+
+	if s.authExpired.Load() {
+		s.unregisterReloadHook()
+		bridgeCancel()
+
+		_ = sc.Logout(ctx)
+
+		return nil, nil, signalclient.ErrAuthExpired
+	}
+
+	s.connected.Store(sc.Connected())
 	s.initialLoginDone.Store(true)
 
-	go s.handleSignal()
+	// Re-check after publishing initialLoginDone in case handleAuthExpired ran
+	// in the narrow window right before initialLoginDone became true.
+	if s.authExpired.Load() {
+		s.notifyAuthExpired(signalclient.ErrAuthExpired)
+	}
+
+	s.wg.Go(s.handleSignal)
 
 	return s, sc, nil
 }
@@ -268,24 +273,120 @@ func applyClientLogLevels(sc *signalclient.Client, rc *config.RuntimeConfig) {
 	}
 }
 
+func (s *Signal) enterWorker() bool {
+	s.workerMu.Lock()
+	defer s.workerMu.Unlock()
+
+	if s.loggedOut.Load() {
+		return false
+	}
+
+	s.wg.Add(1)
+
+	return true
+}
+
+func (s *Signal) goTracked(fn func()) bool {
+	if !s.enterWorker() {
+		return false
+	}
+
+	go func() {
+		defer s.wg.Done()
+
+		fn()
+	}()
+
+	return true
+}
+
+func (s *Signal) handleWsConnect(sc *signalclient.Client, onWsConnect func()) {
+	if !s.enterWorker() {
+		return
+	}
+	defer s.wg.Done()
+
+	if s.ctx.Err() != nil || s.authExpired.Load() || !s.initialLoginDone.Load() {
+		return
+	}
+
+	if s.reconnectSyncNeeded.Swap(false) && s.cfg != nil && s.cfg.Current().Signal.ForceSyncOnReconnect {
+		if sc != nil {
+			sc.SyncContacts(s.ctx)
+		}
+
+		renamed, changedUsers := s.rebuildNamesWithDiff()
+		s.emitRenamedChannels(renamed, "")
+		s.emitUpdatedUsers(changedUsers)
+
+		// Reconcile group changes via RefreshGroups -> EventGroupUpdate rather than
+		// overwriting groupSnapshots directly, so offline member/topic/title diffs
+		// and group removals are still emitted to IRC.
+		if sc != nil && s.reconnectRefreshGroups.Swap(false) {
+			sc.RefreshGroups(s.ctx)
+		}
+	}
+
+	if s.loggedOut.Load() || s.ctx.Err() != nil || s.authExpired.Load() {
+		return
+	}
+
+	if onWsConnect != nil {
+		onWsConnect()
+	}
+}
+
+func (s *Signal) handleWsDisconnect(err error, onWsDisconnect func(error)) {
+	if s.loggedOut.Load() {
+		return
+	}
+
+	if errors.Is(err, signalclient.ErrAuthExpired) {
+		s.handleAuthExpired(err)
+
+		return
+	}
+
+	s.connected.Store(false)
+	s.reconnectSyncNeeded.Store(true)
+	s.reconnectRefreshGroups.Store(true)
+
+	if !s.initialLoginDone.Load() {
+		return
+	}
+
+	if onWsDisconnect != nil {
+		onWsDisconnect(err)
+	}
+}
+
 func (s *Signal) Protocol() string {
 	return protocolName
 }
 
 func (s *Signal) handleAuthExpired(err error) {
-	if !s.authExpired.CompareAndSwap(false, true) {
+	s.authExpired.Store(true)
+	s.connected.Store(false)
+
+	if s.initialLoginDone.Load() {
+		s.notifyAuthExpired(err)
+	}
+}
+
+func (s *Signal) notifyAuthExpired(err error) {
+	if s.loggedOut.Load() || s.onWsDisconnect == nil {
 		return
 	}
 
-	s.connected.Store(false)
+	if !s.authNotified.CompareAndSwap(false, true) {
+		return
+	}
 
 	if err == nil {
 		err = signalclient.ErrAuthExpired
 	}
 
-	if s.onWsDisconnect != nil {
-		s.onWsDisconnect(bridge.WrapAuthExpired(err))
-	}
+	s.onWsDisconnect(bridge.WrapAuthExpired(err))
 }
 
 func (s *Signal) Connected() bool {
@@ -296,14 +397,27 @@ func (s *Signal) Logout(ctx context.Context) error {
 	var err error
 
 	s.logoutOnce.Do(func() {
+		s.workerMu.Lock()
+		s.loggedOut.Store(true)
+		s.workerMu.Unlock()
+
 		s.connected.Store(false)
 
 		if s.unregisterReloadHook != nil {
 			s.unregisterReloadHook()
 		}
 
-		close(s.done)
-		s.cancel()
+		s.sendLogoutEvent(ctx)
+
+		if s.done != nil {
+			close(s.done)
+		}
+
+		if s.cancel != nil {
+			s.cancel()
+		}
+
+		s.wg.Wait()
 
 		if s.sc != nil {
 			err = s.sc.Logout(ctx)
@@ -311,6 +425,21 @@ func (s *Signal) Logout(ctx context.Context) error {
 	})
 
 	return err
+}
+
+func (s *Signal) sendLogoutEvent(ctx context.Context) {
+	if s.eventChan == nil {
+		return
+	}
+
+	timer := time.NewTimer(time.Second)
+	defer timer.Stop()
+
+	select {
+	case s.eventChan <- &bridge.Event{Type: "logout", Data: &bridge.LogoutEvent{}}:
+	case <-ctx.Done():
+	case <-timer.C:
+	}
 }
 
 func (s *Signal) Ping(ctx context.Context, _ ...string) error {
@@ -343,8 +472,12 @@ func (s *Signal) UpdateChannels(ctx context.Context) error {
 	}
 
 	s.sc.SyncContacts(ctx)
-	s.sc.SyncGroups(ctx)
-	s.rebuildNames()
+
+	renamed, changedUsers := s.rebuildNamesWithDiff()
+	s.emitRenamedChannels(renamed, "")
+	s.emitUpdatedUsers(changedUsers)
+
+	s.sc.RefreshGroups(ctx)
 
 	return nil
 }
@@ -659,8 +792,11 @@ func (s *Signal) GetUser(_ context.Context, userID string) *bridge.UserInfo {
 
 	u := s.sc.GetUser(userID)
 	if u == nil {
+		fallback := shortACI(userID)
+		s.recordFallbackNick(userID, fallback)
+
 		return &bridge.UserInfo{
-			Nick:     shortACI(userID),
+			Nick:     fallback,
 			User:     userID,
 			Username: userID,
 			Host:     protocolName,
@@ -1111,8 +1247,8 @@ func (s *Signal) snapshotAllGroups() {
 	}
 
 	groups := s.sc.GetGroups()
+	snapshots := make(map[string]*signalclient.Group, len(groups))
 
-	s.namesMu.Lock()
 	for _, g := range groups {
 		if g == nil || g.ID == "" {
 			continue
@@ -1121,8 +1257,11 @@ func (s *Signal) snapshotAllGroups() {
 		cp := *g
 		cp.Members = append([]string(nil), g.Members...)
 		cp.Admins = append([]string(nil), g.Admins...)
-		s.groupSnapshots[g.ID] = &cp
+		snapshots[g.ID] = &cp
 	}
+
+	s.namesMu.Lock()
+	s.groupSnapshots = snapshots
 	s.namesMu.Unlock()
 }
 
@@ -1206,6 +1345,7 @@ func (s *Signal) ModifyPost(ctx context.Context, msgID, text string) error {
 	return nil
 }
 
+//nolint:funlen
 func (s *Signal) updateLocalHistory(meta msgMeta, text, eventType string) {
 	if meta.convID == "" || meta.timestamp == 0 {
 		return
@@ -1260,6 +1400,7 @@ func (s *Signal) updateLocalHistory(meta msgMeta, text, eventType string) {
 			msgID:     id,
 			text:      text,
 			authorACI: meta.authorACI,
+			timestamp: meta.timestamp,
 			createAt:  now,
 		})
 	}
@@ -1386,6 +1527,12 @@ func (s *Signal) GetPostSizeLimit() int { return defaultPostSizeLimit }
 
 func (s *Signal) GetPostThread(_ context.Context, postID string) []*bridge.Event {
 	return s.history.getThread(s.NormalizePostID(postID))
+}
+
+// ReplayHidesHistory reports true because Signal is end-to-end encrypted with no
+// server-side history API, so in-memory history cannot replay offline messages.
+func (s *Signal) ReplayHidesHistory(_ string) bool {
+	return true
 }
 
 func (s *Signal) GetReplayEvents(_ context.Context, channelID string, since int64) []*bridge.Event {

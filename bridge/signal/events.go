@@ -55,7 +55,9 @@ func (s *Signal) dispatchClientMessage(msg *signalclient.Message) {
 	case signalclient.EventTyping:
 		s.handleTyping(msg)
 	case signalclient.EventContactUpdate:
-		s.rebuildNames()
+		renamed, changedUsers := s.rebuildNamesWithDiff()
+		s.emitRenamedChannels(renamed, "")
+		s.emitUpdatedUsers(changedUsers)
 	case signalclient.EventGroupUpdate:
 		s.handleGroupUpdate(msg)
 	case signalclient.EventConnected:
@@ -80,14 +82,16 @@ func (s *Signal) dispatchClientMessage(msg *signalclient.Message) {
 }
 
 func (s *Signal) handleConnected() {
-	if s.ctx.Err() != nil || s.authExpired.Load() {
+	if s.loggedOut.Load() || s.ctx.Err() != nil || s.authExpired.Load() {
 		return
 	}
 
 	s.connected.Store(true)
 
 	if s.reconnectRefreshGroups.Swap(false) && s.sc != nil {
-		go s.sc.RefreshGroups(s.ctx)
+		s.goTracked(func() {
+			s.sc.RefreshGroups(s.ctx)
+		})
 	}
 }
 
@@ -135,29 +139,35 @@ func (s *Signal) handleTyping(msg *signalclient.Message) {
 	})
 }
 
+//nolint:funlen
 func (s *Signal) handleGroupUpdate(msg *signalclient.Message) {
 	g := msg.Group
 	if g == nil || g.ID == "" {
-		s.rebuildNames()
+		renamed, changedUsers := s.rebuildNamesWithDiff()
+		s.emitRenamedChannels(renamed, "")
+		s.emitUpdatedUsers(changedUsers)
 
 		return
 	}
 
 	prev := s.swapGroupSnapshot(g)
-	renamed := s.rebuildNames()
+	renamed, changedUsers := s.rebuildNamesWithDiff()
 
 	isNew := prev == nil
 	if isNew {
 		prev = &signalclient.Group{}
 	}
 
-	actor := s.GetUser(s.ctx, msg.UserID)
-	s.emitGroupMembershipDiff(g.ID, actor, prev.Members, g.Members)
+	selfRemoved := false
 
-	// If the authenticated account is no longer a member, evict the group from
-	// local caches so GetChannels/IsChannelMember no longer report it.
 	if s.sc != nil {
 		if me := s.sc.Me(); me != nil && me.ACI != "" && !slices.Contains(g.Members, me.ACI) {
+			selfRemoved = true
+		}
+	}
+
+	if isNew {
+		if selfRemoved {
 			s.sc.RemoveGroup(g.ID)
 
 			s.namesMu.Lock()
@@ -166,9 +176,41 @@ func (s *Signal) handleGroupUpdate(msg *signalclient.Message) {
 
 			evictRenamed := s.rebuildNames()
 			s.emitRenamedChannels(mergeUniqueStrings(renamed, evictRenamed), g.ID)
+			s.emitUpdatedUsers(changedUsers)
 
 			return
 		}
+
+		s.sendEvent(&bridge.Event{
+			Type: "channel_create",
+			Data: &bridge.ChannelCreateEvent{
+				ChannelID: g.ID,
+				Name:      s.channelNameByID(g.ID),
+			},
+		})
+		s.emitRenamedChannels(renamed, g.ID)
+		s.emitUpdatedUsers(changedUsers)
+
+		return
+	}
+
+	actor := s.GetUser(s.ctx, msg.UserID)
+	s.emitGroupMembershipDiff(g.ID, actor, prev.Members, g.Members)
+
+	// If the authenticated account is no longer a member, evict the group from
+	// local caches so GetChannels/IsChannelMember no longer report it.
+	if selfRemoved {
+		s.sc.RemoveGroup(g.ID)
+
+		s.namesMu.Lock()
+		delete(s.groupSnapshots, g.ID)
+		s.namesMu.Unlock()
+
+		evictRenamed := s.rebuildNames()
+		s.emitRenamedChannels(mergeUniqueStrings(renamed, evictRenamed), g.ID)
+		s.emitUpdatedUsers(changedUsers)
+
+		return
 	}
 
 	if prev.Description != g.Description {
@@ -184,7 +226,7 @@ func (s *Signal) handleGroupUpdate(msg *signalclient.Message) {
 
 	skipID := ""
 
-	if !isNew && prev.Title != g.Title {
+	if prev.Title != g.Title {
 		s.sendEvent(&bridge.Event{
 			Type: "channel_update",
 			Data: &bridge.ChannelUpdateEvent{
@@ -198,6 +240,7 @@ func (s *Signal) handleGroupUpdate(msg *signalclient.Message) {
 	}
 
 	s.emitRenamedChannels(renamed, skipID)
+	s.emitUpdatedUsers(changedUsers)
 }
 
 func mergeUniqueStrings(a, b []string) []string {
@@ -223,6 +266,7 @@ func mergeUniqueStrings(a, b []string) []string {
 
 func (s *Signal) emitGroupMembershipDiff(groupID string, actor *bridge.UserInfo, oldMembers, newMembers []string) {
 	added, removed := diffGroupMembers(oldMembers, newMembers)
+	now := time.Now().UnixMilli()
 
 	if len(added) > 0 {
 		users := s.resolveUserInfos(added)
@@ -233,6 +277,7 @@ func (s *Signal) emitGroupMembershipDiff(groupID string, actor *bridge.UserInfo,
 					Adder:     actor,
 					Added:     users,
 					ChannelID: groupID,
+					CreateAt:  now,
 				},
 			})
 		}
@@ -247,6 +292,24 @@ func (s *Signal) emitGroupMembershipDiff(groupID string, actor *bridge.UserInfo,
 					Remover:   actor,
 					Removed:   users,
 					ChannelID: groupID,
+					CreateAt:  now,
+				},
+			})
+		}
+	}
+}
+
+func (s *Signal) emitUpdatedUsers(acis []string) {
+	if s.sc == nil {
+		return
+	}
+
+	for _, aci := range acis {
+		if u := s.GetUser(s.ctx, aci); u != nil {
+			s.sendEvent(&bridge.Event{
+				Type: "user_updated",
+				Data: &bridge.UserUpdateEvent{
+					User: u,
 				},
 			})
 		}
@@ -319,13 +382,23 @@ func diffGroupMembers(oldMembers, newMembers []string) ([]string, []string) {
 	return added, removed
 }
 
+func (s *Signal) isOwnMessageEcho(post *signalclient.ChatMessage) bool {
+	if s.sc == nil || post == nil {
+		return false
+	}
+
+	me := s.sc.Me()
+
+	return me != nil && post.SenderACI == me.ACI && s.sc.IsOwnMessageEcho(post.ConvID, post.Timestamp)
+}
+
 func (s *Signal) handlePosted(msg *signalclient.Message) {
 	post := msg.Post
 	if post == nil {
 		return
 	}
 
-	if me := s.sc.Me(); me != nil && post.SenderACI == me.ACI && s.sc.IsOwnMessageEcho(post.ConvID, post.Timestamp) {
+	if s.isOwnMessageEcho(post) {
 		if post.ExpiresInSeconds > 0 {
 			msgID := encodeSignalID(post.ConvID, post.SenderACI, post.Timestamp)
 			s.history.setExpiry(post.ConvID, msgID, time.Now().Add(time.Duration(post.ExpiresInSeconds)*time.Second))
@@ -343,12 +416,20 @@ func (s *Signal) handlePostEdited(msg *signalclient.Message) {
 		return
 	}
 
+	if s.isOwnMessageEcho(post) {
+		return
+	}
+
 	s.emitChatPost(post, eventPostEdited, s.isOwnModifiedSuppressed(post.SenderACI))
 }
 
 func (s *Signal) handleReaction(msg *signalclient.Message, added bool) {
 	post := msg.Post
 	if post == nil {
+		return
+	}
+
+	if s.isOwnMessageEcho(post) {
 		return
 	}
 
@@ -409,6 +490,10 @@ func (s *Signal) emitReactionEvent(convID string, isGroup, isSelfNote bool, send
 func (s *Signal) handlePostDeleted(msg *signalclient.Message) {
 	post := msg.Post
 	if post == nil {
+		return
+	}
+
+	if s.isOwnMessageEcho(post) {
 		return
 	}
 

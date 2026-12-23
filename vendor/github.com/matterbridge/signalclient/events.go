@@ -273,8 +273,24 @@ func (c *Client) handleDataMessage(dm *signalpb.DataMessage, convID, senderACI s
 		return
 	}
 
+	if !c.markPostedEmitted(convID, senderACI, post.Timestamp) {
+		c.logger.Debugf("skipping duplicate Signal posted event (%s, %s, %d)", convID, senderACI, post.Timestamp)
+
+		return
+	}
+
 	c.CacheMessage(post)
 	c.emit(&Message{Type: EventPosted, Post: post, ConvID: convID, IsGroup: isGroup})
+}
+
+func (c *Client) markPostedEmitted(convID, senderACI string, ts uint64) bool {
+	if c.emittedPostedCache == nil || convID == "" || ts == 0 {
+		return true
+	}
+
+	seen, _ := c.emittedPostedCache.ContainsOrAdd(msgCacheKey(convID, senderACI, ts), struct{}{})
+
+	return !seen
 }
 
 func (c *Client) handleGroupChange(convID, senderACI string) {

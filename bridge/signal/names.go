@@ -17,11 +17,18 @@ import (
 const (
 	maxIRCChannelNameLen = 64
 	maxIRCNickLen        = 48
+	maxFallbackNicks     = 4096
 )
 
 func (s *Signal) rebuildNames() []string {
+	renamed, _ := s.rebuildNamesWithDiff()
+
+	return renamed
+}
+
+func (s *Signal) rebuildNamesWithDiff() ([]string, []string) {
 	if s.sc == nil {
-		return nil
+		return nil, nil
 	}
 
 	users := s.sc.GetUsers()
@@ -30,18 +37,24 @@ func (s *Signal) rebuildNames() []string {
 	s.namesMu.Lock()
 	defer s.namesMu.Unlock()
 
-	s.rebuildNicksLocked(users)
+	changedUsers := s.rebuildNicksLocked(users)
+	renamedChans := s.rebuildChannelNamesLocked(groups)
 
-	return s.rebuildChannelNamesLocked(groups)
+	return renamedChans, changedUsers
 }
 
-func (s *Signal) rebuildNicksLocked(users []*signalclient.User) {
+func (s *Signal) rebuildNicksLocked(users []*signalclient.User) []string {
 	slices.SortFunc(users, func(a, b *signalclient.User) int {
 		return strings.Compare(a.ACI, b.ACI)
 	})
 
+	prevNickByACI := s.nickByACI
+	prevRealByACI := s.realByACI
 	nickByACI := make(map[string]string, len(users))
 	aciByNick := make(map[string]string, len(users))
+	realByACI := make(map[string]string, len(users))
+
+	var changed []string
 
 	for _, u := range users {
 		if u == nil || u.ACI == "" {
@@ -50,13 +63,34 @@ func (s *Signal) rebuildNicksLocked(users []*signalclient.User) {
 
 		base := baseNickForUser(u)
 		nick := deduplicateName(base, u.ACI, aciByNick, maxIRCNickLen)
+		display := firstNonEmpty(u.ContactName, u.ProfileName, u.Username, u.PhoneNumber, nick)
+		realName := formatUserRealName(u, display)
 
 		nickByACI[u.ACI] = nick
 		aciByNick[strings.ToLower(nick)] = u.ACI
+		realByACI[u.ACI] = realName
+
+		prevNick, hadPrev := prevNickByACI[u.ACI]
+		if !hadPrev && s.fallbackNicks != nil {
+			prevNick, hadPrev = s.fallbackNicks[u.ACI]
+			if hadPrev {
+				delete(s.fallbackNicks, u.ACI)
+			}
+		}
+
+		if hadPrev {
+			prevReal, hadPrevReal := prevRealByACI[u.ACI]
+			if prevNick != nick || (hadPrevReal && prevReal != realName) {
+				changed = append(changed, u.ACI)
+			}
+		}
 	}
 
 	s.nickByACI = nickByACI
 	s.aciByNick = aciByNick
+	s.realByACI = realByACI
+
+	return changed
 }
 
 func (s *Signal) rebuildChannelNamesLocked(groups []*signalclient.Group) []string {
@@ -117,7 +151,28 @@ func (s *Signal) nickByUserACI(aci string) string {
 		return nick
 	}
 
-	return shortACI(aci)
+	fallback := shortACI(aci)
+	s.recordFallbackNick(aci, fallback)
+
+	return fallback
+}
+
+func (s *Signal) recordFallbackNick(aci, fallback string) {
+	if aci == "" || fallback == "" {
+		return
+	}
+
+	s.namesMu.Lock()
+	if s.nickByACI[aci] == "" {
+		if s.fallbackNicks == nil {
+			s.fallbackNicks = make(map[string]string)
+		}
+
+		if _, exists := s.fallbackNicks[aci]; !exists && len(s.fallbackNicks) < maxFallbackNicks {
+			s.fallbackNicks[aci] = fallback
+		}
+	}
+	s.namesMu.Unlock()
 }
 
 func (s *Signal) aciByIRCNick(nick string) string {

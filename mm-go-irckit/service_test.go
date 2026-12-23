@@ -9,6 +9,7 @@ import (
 	bolt "go.etcd.io/bbolt"
 
 	"github.com/42wim/matterircd/bridge"
+	"github.com/42wim/matterircd/bridge/signal"
 	"github.com/sorcix/irc"
 	"github.com/stretchr/testify/assert"
 )
@@ -694,5 +695,22 @@ func TestLoginMatrixIsNotExperimental(t *testing.T) {
 
 	out := rc.take()
 	assert.Contains(t, out, "need LOGIN")
+	assert.NotContains(t, out, "EXPERIMENTAL")
+}
+
+func TestLoginSignalIsNotExperimental(t *testing.T) {
+	u, rc := newRecordingTestUserBridge(t, "", &replayTestBridge{protocol: serviceSignal})
+	u.br = nil
+
+	svcUser := &User{UserInfo: &bridge.UserInfo{Nick: serviceSignal, User: serviceSignal, Host: serviceName}}
+	loginSignal(u, svcUser, []string{"help"})
+
+	out := rc.take()
+	if signal.Enabled() {
+		assert.Contains(t, out, "usage: LOGIN")
+	} else {
+		assert.Contains(t, out, signal.ErrNotCompiled.Error())
+	}
+
 	assert.NotContains(t, out, "EXPERIMENTAL")
 }

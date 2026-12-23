@@ -21,7 +21,7 @@
     - [FreeBSD](#freebsd)
     - [Support/questions](#supportquestions)
     - [FAQ](#faq)
-        - [mattermost login with sso/gitlab](#mattermost-login-with-ssogitlab)
+        - [Mattermost login with sso/gitlab](#mattermost-login-with-ssogitlab)
         - [slack sso login / xoxc tokens](#slack-sso-login--xoxc-tokens)
     - [Guides](#guides)
     - [Related](#related)
@@ -30,37 +30,37 @@
 
 [![Join the IRC chat at https://web.libera.chat/gamja/?channels=#matterircd](https://img.shields.io/badge/IRC-matterircd-green.svg)](https://web.libera.chat/gamja/?channels=#matterircd)
 
-Minimal IRC server which integrates with [mattermost](https://www.mattermost.org), [slack](https://www.slack.com), [\[matrix\]](https://matrix.org), [Microsoft Teams](https://teams.cloud.microsoft/), [Google Chat](https://chat.google.com/), [Rocket.Chat](https://rocket.chat/), [Signal](https://signal.org/), [WhatsApp](https://www.whatsapp.com/), and [mastodon](https://mastodon.social/).  
+Minimal IRC server which integrates with [Mattermost](https://www.mattermost.org), [slack](https://www.slack.com), [\[matrix\]](https://matrix.org), [Microsoft Teams](https://teams.cloud.microsoft/), [Google Chat](https://chat.google.com/), [Rocket.Chat](https://rocket.chat/), [Signal](https://signal.org/), [WhatsApp](https://www.whatsapp.com/), and [mastodon](https://mastodon.social/).  
 Tested on FreeBSD / Linux / Windows
 
 ## Compatibility
 
-- Matterircd works with Mattermost 10.x, 11.x, Slack, \[matrix\], Google Chat, and mastodon
-- Microsoft Teams (EXPERIMENTAL), Rocket.Chat (EXPERIMENTAL), WhatsApp (EXPERIMENTAL), and opt-in Signal (EXPERIMENTAL) support is also available
+- matterircd works with Mattermost 10.x, 11.x, Slack, \[matrix\], Google Chat, Signal (opt-in build), and mastodon
+- Microsoft Teams (EXPERIMENTAL), Rocket.Chat (EXPERIMENTAL), and WhatsApp (EXPERIMENTAL) support is also available
 
-Master branch of matterircd should always work against latest STABLE mattermost release.
+Master branch of matterircd should always work against latest STABLE Mattermost release.
 
 ## Features
 
 - support direct messages / private channels / edited messages / deleted messages / reactions
-- auto-join/leave to same channels as on mattermost
-- reconnects with backoff on mattermost restarts
+- auto-join/leave to same channels as on Mattermost
+- reconnects with backoff on Mattermost restarts
 - support multiple users
-- support channel/direct message backlog (messages when you're disconnected from IRC/mattermost)
+- support channel/direct message backlog (messages when you're disconnected from IRC/Mattermost)
 - search messages (/msg mattermost search query)
 - scrollback support (/msg mattermost scrollback #channel limit)
 - away support
-- restrict to specified mattermost instances
+- restrict to specified Mattermost instances
 - set default team/server
 - WHOIS, WHO, JOIN, LEAVE, NICK, LIST, ISON, PRIVMSG, MODE, TOPIC, LUSERS, AWAY, KICK, INVITE support
 - support TLS (ssl)
 - support unix sockets
-- support LDAP logins (mattermost enterprise) (use your ldap account/pass to login)
-- &users channel that contains members of all teams (if mattermost is so configured) for easy messaging
+- support LDAP logins (Mattermost Enterprise) (use your ldap account/pass to login)
+- &users channel that contains members of all teams (if Mattermost is so configured) for easy messaging
 - support for including/excluding channels from showing up in irc
-- supports mattermost roles (shows admins with @ status for now)
+- supports Mattermost roles (shows admins with @ status for now)
 - gitlab auth hack by using mmtoken cookie (see <https://github.com/42wim/matterircd/issues/29>)
-- mattermost personal token support
+- Mattermost personal token support
 - support multiline pasting
 - prefixcontext option (see <https://github.com/42wim/matterircd/blob/master/PREFIXCONTEXT.md>)
   - threading support
@@ -334,7 +334,7 @@ Settings are in the `[rocketchat]` section in [matterircd.toml.example](https://
 
 ### Signal user commands
 
-(EXPERIMENTAL — opt-in build)
+(opt-in build)
 
 Signal support is disabled in default pure-Go builds. To enable it, build `libsignal_ffi.a` once per pinned `libsignal` version (requires Rust/`cargo`, `protobuf-compiler`, `cmake`, `clang`, `libclang-dev`, `g++`, `zlib1g-dev`) and compile with `-tags signal`:
 
