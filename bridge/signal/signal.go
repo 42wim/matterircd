@@ -37,18 +37,19 @@ func Enabled() bool {
 }
 
 type Signal struct {
-	sc                     *signalclient.Client
-	credentials            bridge.Credentials
-	eventChan              chan *bridge.Event
-	connected              atomic.Bool
-	loggedOut              atomic.Bool
-	authExpired            atomic.Bool
-	authNotified           atomic.Bool
-	initialLoginDone       atomic.Bool
-	initialConnectSent     atomic.Bool
-	reconnectSyncNeeded    atomic.Bool
-	reconnectRefreshGroups atomic.Bool
-	onWsDisconnect         func(error)
+	sc                       *signalclient.Client
+	credentials              bridge.Credentials
+	eventChan                chan *bridge.Event
+	connected                atomic.Bool
+	loggedOut                atomic.Bool
+	authExpired              atomic.Bool
+	authNotified             atomic.Bool
+	initialLoginDone         atomic.Bool
+	initialClientConnectSeen atomic.Bool
+	initialConnectSent       atomic.Bool
+	reconnectSyncNeeded      atomic.Bool
+	reconnectRefreshGroups   atomic.Bool
+	onWsDisconnect           func(error)
 
 	done       chan struct{}
 	logoutOnce sync.Once
@@ -322,35 +323,49 @@ func (s *Signal) prepareWsConnect(sc *signalclient.Client) bool {
 	}
 	defer s.wg.Done()
 
-	if s.ctx.Err() != nil || s.authExpired.Load() || !s.initialLoginDone.Load() {
+	if s.ctx.Err() != nil || s.authExpired.Load() {
+		return false
+	}
+
+	if !s.initialLoginDone.Load() {
+		// Record that Login()'s initial OnConnect was already observed so later
+		// silent reconnects are not mistaken for a delayed initial OnConnect.
+		s.initialClientConnectSeen.Store(true)
+
 		return false
 	}
 
 	isReconnect := s.reconnectSyncNeeded.Swap(false)
-	isInitial := s.initialConnectSent.CompareAndSwap(false, true)
-
-	if !isReconnect && !isInitial {
+	if !isReconnect && s.initialClientConnectSeen.CompareAndSwap(false, true) &&
+		!s.initialConnectSent.CompareAndSwap(false, true) {
 		return false
 	}
 
+	s.initialClientConnectSeen.Store(true)
+	s.initialConnectSent.Store(true)
+
 	if isReconnect && s.cfg != nil && s.cfg.Current().Signal.ForceSyncOnReconnect {
-		if sc != nil {
-			sc.SyncContacts(s.ctx)
-		}
-
-		renamed, changedUsers := s.rebuildNamesWithDiff()
-		s.emitRenamedChannels(renamed, "")
-		s.emitUpdatedUsers(changedUsers)
-
-		// Reconcile group changes via RefreshGroups -> EventGroupUpdate rather than
-		// overwriting groupSnapshots directly, so offline member/topic/title diffs
-		// and group removals are still emitted to IRC.
-		if sc != nil && s.reconnectRefreshGroups.Swap(false) {
-			sc.RefreshGroups(s.ctx)
-		}
+		s.syncOnReconnect(sc)
 	}
 
 	return !s.loggedOut.Load() && s.ctx.Err() == nil && !s.authExpired.Load()
+}
+
+func (s *Signal) syncOnReconnect(sc *signalclient.Client) {
+	if sc != nil {
+		sc.SyncContacts(s.ctx)
+	}
+
+	renamed, changedUsers := s.rebuildNamesWithDiff()
+	s.emitRenamedChannels(renamed, "")
+	s.emitUpdatedUsers(changedUsers)
+
+	// Reconcile group changes via RefreshGroups -> EventGroupUpdate rather than
+	// overwriting groupSnapshots directly, so offline member/topic/title diffs
+	// and group removals are still emitted to IRC.
+	if sc != nil && s.reconnectRefreshGroups.Swap(false) {
+		sc.RefreshGroups(s.ctx)
+	}
 }
 
 func (s *Signal) handleWsDisconnect(err error, onWsDisconnect func(error)) {

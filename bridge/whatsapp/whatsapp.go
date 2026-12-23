@@ -26,19 +26,20 @@ const (
 )
 
 type WhatsApp struct {
-	wc                     *whatsappclient.Client
-	credentials            bridge.Credentials
-	eventChan              chan *bridge.Event
-	onWsDisconnect         func(error)
-	connected              atomic.Bool
-	authExpired            atomic.Bool
-	authNotified           atomic.Bool
-	authExpiredErr         atomic.Pointer[error]
-	loggedOut              atomic.Bool
-	initialLoginDone       atomic.Bool
-	initialConnectSent     atomic.Bool
-	reconnectSyncNeeded    atomic.Bool
-	reconnectRefreshGroups atomic.Bool
+	wc                       *whatsappclient.Client
+	credentials              bridge.Credentials
+	eventChan                chan *bridge.Event
+	onWsDisconnect           func(error)
+	connected                atomic.Bool
+	authExpired              atomic.Bool
+	authNotified             atomic.Bool
+	authExpiredErr           atomic.Pointer[error]
+	loggedOut                atomic.Bool
+	initialLoginDone         atomic.Bool
+	initialClientConnectSeen atomic.Bool
+	initialConnectSent       atomic.Bool
+	reconnectSyncNeeded      atomic.Bool
+	reconnectRefreshGroups   atomic.Bool
 
 	done       chan struct{}
 	logoutOnce sync.Once
@@ -365,16 +366,27 @@ func (w *WhatsApp) prepareWsConnect(wc *whatsappclient.Client) bool {
 	}
 	defer w.wg.Done()
 
-	if w.ctx.Err() != nil || w.authExpired.Load() || !w.initialLoginDone.Load() {
+	if w.ctx.Err() != nil || w.authExpired.Load() {
+		return false
+	}
+
+	if !w.initialLoginDone.Load() {
+		// Record that Login()'s initial OnConnect was already observed so later
+		// silent reconnects (e.g. WhatsApp stream error 515) are not mistaken
+		// for a delayed initial OnConnect.
+		w.initialClientConnectSeen.Store(true)
+
 		return false
 	}
 
 	isReconnect := w.reconnectSyncNeeded.Swap(false)
-	isInitial := w.initialConnectSent.CompareAndSwap(false, true)
-
-	if !isReconnect && !isInitial {
+	if !isReconnect && w.initialClientConnectSeen.CompareAndSwap(false, true) &&
+		!w.initialConnectSent.CompareAndSwap(false, true) {
 		return false
 	}
+
+	w.initialClientConnectSeen.Store(true)
+	w.initialConnectSent.Store(true)
 
 	if isReconnect && w.cfg != nil && w.cfg.Current().WhatsApp.ForceSyncOnReconnect {
 		if wc != nil {
