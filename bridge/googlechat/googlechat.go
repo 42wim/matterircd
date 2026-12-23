@@ -145,7 +145,7 @@ func New(
 
 	setBridgeLogLevels := func(rc *config.RuntimeConfig) {
 		applyBridgeLogLevel(ourlog, rc)
-		applyClientLogLevels(gc, rc)
+		bridge.ApplyClientLogLevels(logger, "googlechatclient", gc, rc, &rc.GoogleChat.SharedConfig)
 	}
 
 	setBridgeLogLevels(rc)
@@ -310,22 +310,6 @@ func applyBridgeLogLevel(ourlog *logrus.Logger, rc *config.RuntimeConfig) {
 	default:
 		ourlog.SetLevel(logrus.InfoLevel)
 	}
-}
-
-func applyClientLogLevels(gc *googlechatclient.Client, rc *config.RuntimeConfig) {
-	gc.SetLogLevel("info")
-
-	if rc.GoogleChat.ClientLogLevel != "" {
-		logger.Infof("enabling googlechatclient logging: level: %s", rc.GoogleChat.ClientLogLevel)
-		gc.SetLogLevel(strings.ToLower(rc.GoogleChat.ClientLogLevel))
-	}
-
-	apiLogLevel, logAPI := rc.ResolveClientAPILogLevel(rc.GoogleChat.ClientAPILogLevel)
-	if logAPI {
-		logger.Infof("enabling googlechatclient API logging: level: %s", apiLogLevel)
-	}
-
-	gc.SetLogAPICalls(apiLogLevel)
 }
 
 // loadTokenState reads TokenSaveFile, accepting a googlechatclient.TokenState

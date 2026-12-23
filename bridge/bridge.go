@@ -3,9 +3,11 @@ package bridge
 import (
 	"context"
 	"errors"
+	"strings"
 	"time"
 
 	"github.com/42wim/matterircd/config"
+	"github.com/sirupsen/logrus"
 )
 
 // ErrAuthExpired indicates that a bridge's authentication session has expired
@@ -423,4 +425,48 @@ type ActivityRefresher interface {
 // when SyncAwayStatus is disabled.
 type ConnectPresenceSetter interface {
 	SetOnlineOnConnect() bool
+}
+
+// LogLevelSetter is implemented by upstream chat clients that allow updating
+// their base and API call log levels dynamically.
+type LogLevelSetter interface {
+	SetLogLevel(level string)
+	SetLogAPICalls(level string)
+}
+
+// ResolveClientLogLevels resolves the effective base and API call log levels
+// for an upstream bridge client and logs when non-default levels are enabled.
+func ResolveClientLogLevels(log *logrus.Entry, clientName string, rc *config.RuntimeConfig, sc *config.SharedConfig) (string, string) {
+	clientLevel := "info"
+	apiExplicit := ""
+
+	if sc != nil {
+		if sc.ClientLogLevel != "" {
+			if log != nil {
+				log.Infof("enabling %s logging: level: %s", clientName, sc.ClientLogLevel)
+			}
+
+			clientLevel = strings.ToLower(sc.ClientLogLevel)
+		}
+
+		apiExplicit = sc.ClientAPILogLevel
+	}
+
+	apiLevel, logAPI := rc.ResolveClientAPILogLevel(apiExplicit)
+	if logAPI && log != nil {
+		log.Infof("enabling %s API logging: level: %s", clientName, apiLevel)
+	}
+
+	return clientLevel, apiLevel
+}
+
+// ApplyClientLogLevels resolves and applies base and API call log levels to c.
+func ApplyClientLogLevels(log *logrus.Entry, clientName string, c LogLevelSetter, rc *config.RuntimeConfig, sc *config.SharedConfig) {
+	if c == nil {
+		return
+	}
+
+	clientLevel, apiLevel := ResolveClientLogLevels(log, clientName, rc, sc)
+	c.SetLogLevel(clientLevel)
+	c.SetLogAPICalls(apiLevel)
 }

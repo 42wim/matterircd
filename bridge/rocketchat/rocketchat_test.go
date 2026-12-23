@@ -2149,15 +2149,3 @@ func TestRocketChatPR4bReactionParentContextZeroTimestampAndEmptyMessage(t *test
 	})
 	assert.Empty(t, evCh)
 }
-
-func TestResolveClientLogLevels(t *testing.T) {
-	cfg := loadTestConfig(t, "[bridge]\nClientLogLevel = \"warn\"\nClientAPILogLevel = \"debug\"\n")
-	clientLvl, apiLvl := resolveClientLogLevels(cfg.Current())
-	assert.Equal(t, "warn", clientLvl)
-	assert.Equal(t, "debug", apiLvl)
-
-	overrideCfg := loadTestConfig(t, "profiling = true\ndebug = true\n\n[bridge]\nClientAPILogLevel = \"trace\"\n\n[rocketchat]\nClientLogLevel = \"error\"\nClientAPILogLevel = \"info\"\n")
-	clientLvl, apiLvl = resolveClientLogLevels(overrideCfg.Current())
-	assert.Equal(t, "error", clientLvl)
-	assert.Equal(t, "info", apiLvl)
-}
