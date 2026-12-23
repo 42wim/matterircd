@@ -354,12 +354,12 @@ func TestFormatSlackArchiveToken(t *testing.T) {
 	assert.Equal(
 		t,
 		url+" ("+wantID+")",
-		s.cleanupMessage("<"+url+"|"+url+">"),
+		s.cleanupMessage(t.Context(), "<"+url+"|"+url+">"),
 	)
 	assert.Equal(
 		t,
 		"https://example.com/foo",
-		s.cleanupMessage("<https://example.com/foo|https://example.com/foo>"),
+		s.cleanupMessage(t.Context(), "<https://example.com/foo|https://example.com/foo>"),
 	)
 }
 

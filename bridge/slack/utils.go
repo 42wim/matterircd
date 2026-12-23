@@ -1,6 +1,7 @@
 package slack
 
 import (
+	"context"
 	"html"
 	"strings"
 )
@@ -24,7 +25,7 @@ func sanitizeSlackNick(name string) string {
 	return strings.Join(strings.Fields(name), ".")
 }
 
-func (s *Slack) formatSlackToken(inner string) string {
+func (s *Slack) formatSlackToken(ctx context.Context, inner string) string {
 	if inner == "" {
 		return ""
 	}
@@ -33,7 +34,7 @@ func (s *Slack) formatSlackToken(inner string) string {
 	case '@':
 		id, _, _ := strings.Cut(inner[1:], "|")
 
-		if su := s.sc.GetUser(id); su != nil {
+		if su := s.sc.GetUserContext(ctx, id); su != nil {
 			if nick := s.resolveSlackNick(su, s.cfg.Current()); nick != "" {
 				return "@" + nick
 			}
@@ -46,7 +47,7 @@ func (s *Slack) formatSlackToken(inner string) string {
 			return "#" + label
 		}
 
-		return s.sc.GetChannelName(id)
+		return s.sc.GetChannelNameContext(ctx, id)
 	case '!':
 		id, label, hasLabel := strings.Cut(inner[1:], "|")
 		if hasLabel && label != "" {
@@ -64,7 +65,7 @@ func (s *Slack) formatSlackToken(inner string) string {
 	}
 }
 
-func (s *Slack) cleanupMessage(msg string) string {
+func (s *Slack) cleanupMessage(ctx context.Context, msg string) string {
 	if !strings.ContainsRune(msg, '<') {
 		return html.UnescapeString(msg)
 	}
@@ -97,7 +98,7 @@ func (s *Slack) cleanupMessage(msg string) string {
 			continue
 		}
 
-		b.WriteString(s.formatSlackToken(inner))
+		b.WriteString(s.formatSlackToken(ctx, inner))
 
 		i = start + 1 + relEnd + 1
 	}
