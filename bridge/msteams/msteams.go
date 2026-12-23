@@ -44,9 +44,11 @@ type MSTeams struct {
 	eventChan   chan *bridge.Event
 	connected   atomic.Bool
 	authExpired atomic.Bool
+	loggedOut   atomic.Bool
 
 	done        chan struct{}
 	logoutOnce  sync.Once
+	wg          sync.WaitGroup
 	tokenSaveMu sync.Mutex
 
 	unregisterReloadHook func()
@@ -73,12 +75,18 @@ type MSTeams struct {
 
 	lastTypingMu   sync.Mutex
 	lastTypingSent map[string]int64
+
+	convSyncMu   sync.Mutex
+	convSyncLast map[string]time.Time
 }
 
 const (
 	dmPeerResolveMsgLimit = 20
 	prefetchedMsgsTTL     = 2 * time.Minute
 	maxPrefetchedConvs    = 64
+	convSyncCooldown      = 30 * time.Second
+	convSyncTimeout       = 15 * time.Second
+	maxConvSyncEntries    = 256
 )
 
 type prefetchedConvMsgs struct {
@@ -163,7 +171,7 @@ func New(
 	m.resolveConversationMembers(bridgeCtx)
 	m.rebuildNames()
 
-	go m.handleMSTeams()
+	m.wg.Go(m.handleMSTeams)
 
 	return m, mc, nil
 }
@@ -185,18 +193,22 @@ func (m *MSTeams) buildClient(
 	mc.OnAuthPrompt = onAuthPrompt
 	mc.FormatFontColor = m.formatFontColor
 	mc.OnWsConnect = func() {
-		if m.ctx.Err() != nil || m.authExpired.Load() {
+		if !m.isSessionActive() {
 			return
 		}
 
 		m.resolveConversationMembers(m.ctx)
 		m.rebuildNames()
 
-		if onWsConnect != nil {
+		if onWsConnect != nil && m.isSessionActive() {
 			onWsConnect()
 		}
 	}
 	mc.OnWsDisconnect = func(err error) {
+		if m.loggedOut.Load() {
+			return
+		}
+
 		if errors.Is(err, msteamsclient.ErrAuthExpired) {
 			m.authExpired.Store(true)
 			m.connected.Store(false)
@@ -445,8 +457,12 @@ func (m *MSTeams) FormatterConfig() *config.FormatterConfig {
 	return &m.cfg.Current().MSTeams.Formatter
 }
 
+func (m *MSTeams) isSessionActive() bool {
+	return m.ctx.Err() == nil && !m.authExpired.Load() && !m.loggedOut.Load()
+}
+
 func (m *MSTeams) Connected() bool {
-	return m.connected.Load() && !m.authExpired.Load()
+	return m.connected.Load() && !m.authExpired.Load() && !m.loggedOut.Load()
 }
 
 func (m *MSTeams) GetPostSizeLimit() int {
@@ -454,23 +470,35 @@ func (m *MSTeams) GetPostSizeLimit() int {
 }
 
 func (m *MSTeams) Logout(ctx context.Context) error {
-	var err error
-
 	m.logoutOnce.Do(func() {
+		m.loggedOut.Store(true)
 		m.connected.Store(false)
-		close(m.done)
 
 		if m.unregisterReloadHook != nil {
 			m.unregisterReloadHook()
+		}
+
+		m.sendLogoutEvent(ctx)
+
+		if m.done != nil {
+			close(m.done)
 		}
 
 		if m.cancel != nil {
 			m.cancel()
 		}
 
-		if m.mc != nil {
-			err = m.mc.Logout(ctx)
+		if mc := m.mc; mc != nil {
+			logoutCtx, cancel := logoutContext(ctx, mc.Timeout)
+
+			go func() {
+				defer cancel()
+
+				_ = mc.Logout(logoutCtx)
+			}()
 		}
+
+		m.wg.Wait()
 
 		m.prefetchMu.Lock()
 		m.prefetchedMsgs = nil
@@ -480,10 +508,21 @@ func (m *MSTeams) Logout(ctx context.Context) error {
 		m.lastTypingSent = nil
 		m.lastTypingMu.Unlock()
 
-		m.sendLogoutEvent(ctx)
+		m.convSyncMu.Lock()
+		m.convSyncLast = nil
+		m.convSyncMu.Unlock()
 	})
 
-	return err
+	return nil
+}
+
+func logoutContext(ctx context.Context, timeoutSeconds int) (context.Context, context.CancelFunc) {
+	timeout := time.Duration(timeoutSeconds) * time.Second
+	if timeout <= 0 {
+		timeout = 10 * time.Second
+	}
+
+	return context.WithTimeout(context.WithoutCancel(ctx), timeout)
 }
 
 func (m *MSTeams) sendLogoutEvent(ctx context.Context) {
@@ -1188,7 +1227,21 @@ func (m *MSTeams) GetUsers() []*bridge.UserInfo {
 	return out
 }
 
+func isValidUserMRI(mri string) bool {
+	return strings.HasPrefix(mri, "8:") || strings.HasPrefix(mri, "28:")
+}
+
 func (m *MSTeams) GetUser(ctx context.Context, userID string) *bridge.UserInfo {
+	if !isValidUserMRI(userID) {
+		if m.mc != nil {
+			if u := m.mc.GetUser(userID); u != nil {
+				return m.userToUserInfo(u)
+			}
+		}
+
+		return nil
+	}
+
 	return m.resolveUserInfo(ctx, userID, "")
 }
 
@@ -1198,12 +1251,7 @@ func (m *MSTeams) UserDetails(ctx context.Context, userID string) bridge.UserDet
 		return bridge.UserDetails{}
 	}
 
-	u := m.mc.GetUser(userID)
-	if u == nil {
-		resolved, _ := m.mc.ResolveUsers(ctx, []string{userID})
-		u = resolved[userID]
-	}
-
+	u, _ := m.lookupOrResolveUser(ctx, userID)
 	if u == nil {
 		return bridge.UserDetails{}
 	}
@@ -1687,6 +1735,73 @@ func (m *MSTeams) conversationToChannelInfo(conv *msteamsclient.Conversation) *b
 	}
 }
 
+func (m *MSTeams) allowConvSync(convID string, now time.Time) bool {
+	m.convSyncMu.Lock()
+	defer m.convSyncMu.Unlock()
+
+	if m.convSyncLast == nil {
+		m.convSyncLast = make(map[string]time.Time)
+	}
+
+	if last, ok := m.convSyncLast[convID]; ok && now.Sub(last) < convSyncCooldown {
+		return false
+	}
+
+	if len(m.convSyncLast) >= maxConvSyncEntries {
+		for k, ts := range m.convSyncLast {
+			if now.Sub(ts) >= convSyncCooldown {
+				delete(m.convSyncLast, k)
+			}
+		}
+
+		if len(m.convSyncLast) >= maxConvSyncEntries {
+			clear(m.convSyncLast)
+		}
+	}
+
+	m.convSyncLast[convID] = now
+
+	return true
+}
+
+func (m *MSTeams) lookupOrResolveUser(ctx context.Context, mri string) (*msteamsclient.User, bool) {
+	if u := m.mc.GetUser(mri); u != nil {
+		return u, false
+	}
+
+	if !isValidUserMRI(mri) {
+		return nil, false
+	}
+
+	resolved, err := m.mc.ResolveUsers(ctx, []string{mri})
+
+	return resolved[mri], err != nil
+}
+
+func (m *MSTeams) applyFallbackDisplayName(u *msteamsclient.User, mri, fallbackDisplay string, resolveFailed bool) *msteamsclient.User {
+	if u == nil {
+		u = &msteamsclient.User{
+			MRI:         mri,
+			DisplayName: fallbackDisplay,
+		}
+
+		// Only cache a fallback stub when we have a display name and ResolveUsers
+		// succeeded so transient lookup errors or empty IDs do not poison UsersCache.
+		if fallbackDisplay != "" && !resolveFailed {
+			m.mc.CacheUser(u)
+		}
+
+		return u
+	}
+
+	if u.DisplayName == "" && fallbackDisplay != "" {
+		u.DisplayName = fallbackDisplay
+		m.mc.CacheUser(u)
+	}
+
+	return u
+}
+
 func (m *MSTeams) resolveUserInfo(ctx context.Context, mri, fallbackDisplay string) *bridge.UserInfo {
 	if mri == "" {
 		return nil
@@ -1696,22 +1811,8 @@ func (m *MSTeams) resolveUserInfo(ctx context.Context, mri, fallbackDisplay stri
 	oldNick := m.nickByMRI[mri]
 	m.namesMu.RUnlock()
 
-	u := m.mc.GetUser(mri)
-	if u == nil {
-		resolved, _ := m.mc.ResolveUsers(ctx, []string{mri})
-		u = resolved[mri]
-	}
-
-	if u == nil {
-		u = &msteamsclient.User{
-			MRI:         mri,
-			DisplayName: fallbackDisplay,
-		}
-		m.mc.CacheUser(u)
-	} else if u.DisplayName == "" && fallbackDisplay != "" {
-		u.DisplayName = fallbackDisplay
-		m.mc.CacheUser(u)
-	}
+	u, resolveFailed := m.lookupOrResolveUser(ctx, mri)
+	u = m.applyFallbackDisplayName(u, mri, fallbackDisplay, resolveFailed)
 
 	// Rebuild nicks if msteamsclient learned a display name / email (e.g. from a
 	// message's IMDisplayName or a thread roster) after we previously assigned a
@@ -1719,12 +1820,16 @@ func (m *MSTeams) resolveUserInfo(ctx context.Context, mri, fallbackDisplay stri
 	fallbackNick := "user-" + shortHash(mri)
 	hasIdentity := u.DisplayName != "" || u.Email != "" || u.UPN != ""
 
-	if hasIdentity && (oldNick == "" || oldNick == fallbackNick) {
+	rebuilt := false
+
+	if !resolveFailed && hasIdentity && (oldNick == "" || oldNick == fallbackNick) {
 		m.rebuildNames()
+
+		rebuilt = true
 	}
 
 	info := m.userToUserInfo(u)
-	if oldNick != "" && info.Nick != "" && info.Nick != oldNick && m.connected.Load() {
+	if info.Nick != "" && info.Nick != oldNick && (oldNick != "" || (rebuilt && info.Nick != fallbackNick)) && m.connected.Load() {
 		// Non-blocking send: resolveUserInfo is called from Bridger getters on the
 		// eventChan consumer goroutine, so blocking here can self-deadlock during sync.
 		m.trySendEvent(&bridge.Event{

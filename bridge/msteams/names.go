@@ -224,22 +224,24 @@ func (m *MSTeams) nickForMRI(mri string) string {
 		return nick
 	}
 
-	if u := m.mc.GetUser(mri); u != nil {
-		base := baseNickForUser(u)
+	if m.mc != nil {
+		if u := m.mc.GetUser(mri); u != nil {
+			base := baseNickForUser(u)
 
-		m.namesMu.Lock()
-		if existing := m.nickByMRI[mri]; existing != "" {
+			m.namesMu.Lock()
+			if existing := m.nickByMRI[mri]; existing != "" {
+				m.namesMu.Unlock()
+
+				return existing
+			}
+
+			nick = deduplicateName(base, mri, m.mriByNick, maxIRCNickLen)
+			m.nickByMRI[mri] = nick
+			m.mriByNick[strings.ToLower(nick)] = mri
 			m.namesMu.Unlock()
 
-			return existing
+			return nick
 		}
-
-		nick = deduplicateName(base, mri, m.mriByNick, maxIRCNickLen)
-		m.nickByMRI[mri] = nick
-		m.mriByNick[strings.ToLower(nick)] = mri
-		m.namesMu.Unlock()
-
-		return nick
 	}
 
 	return "user-" + shortHash(mri)

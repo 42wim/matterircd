@@ -481,7 +481,7 @@ func TestMSTeamsBuildReactionReplySuffixSkipsWhenHidden(t *testing.T) {
 	rc.MSTeams.HideReactions = true
 	rc.MSTeams.ShowOwnReactions = true
 
-	parentUser, suffix := m.buildReactionReplySuffix("msg-1", &msteamsclient.ChatMessage{ContentText: "hello"}, rc)
+	parentUser, suffix := m.buildReactionReplySuffix(t.Context(), "19:chan@thread.tacv2", "1700000000100", "msg-1", &msteamsclient.ChatMessage{ContentText: "hello"}, rc)
 	assert.Nil(t, parentUser)
 	assert.Empty(t, suffix)
 }
@@ -947,4 +947,378 @@ func TestMSTeamsTypingCacheBoundedAndConnectedShutdownGuard(t *testing.T) {
 	m.connected.Store(false)
 	m.dispatchClientMessage(&msteamsclient.Message{Type: msteamsclient.EventConnected})
 	assert.False(t, m.connected.Load())
+}
+
+func TestMSTeamsPR2LogoutOrderingAndConnectedRaceGuard(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"conversations":[]}`))
+	}))
+	t.Cleanup(srv.Close)
+
+	cfg := loadTestMSTeamsConfig(t)
+	evCh := make(chan *bridge.Event, 4)
+
+	var wsConnectCalls, wsDisconnectCalls atomic.Int32
+
+	ctx, cancel := context.WithCancel(t.Context())
+	m := &MSTeams{
+		cfg:            cfg,
+		eventChan:      evCh,
+		done:           make(chan struct{}),
+		ctx:            ctx,
+		cancel:         cancel,
+		chanByID:       make(map[string]string),
+		idByChan:       make(map[string]string),
+		nickByMRI:      make(map[string]string),
+		mriByNick:      make(map[string]string),
+		lastTypingSent: map[string]int64{"#general": 1},
+		convSyncLast:   map[string]time.Time{"19:c@thread.tacv2": time.Now()},
+		prefetchedMsgs: map[string]prefetchedConvMsgs{"19:c@thread.tacv2": {}},
+	}
+
+	mc := m.buildClient(cfg.Current(), bridge.Credentials{}, func() {
+		wsConnectCalls.Add(1)
+	}, func(error) {
+		wsDisconnectCalls.Add(1)
+	}, nil)
+	m.mc = mc
+	m.connected.Store(true)
+	m.wg.Go(m.handleMSTeams)
+
+	err := m.Logout(t.Context())
+	if err != nil {
+		t.Fatalf("Logout failed: %v", err)
+	}
+
+	assert.False(t, m.Connected())
+
+	select {
+	case ev := <-evCh:
+		assert.Equal(t, "logout", ev.Type)
+	default:
+		t.Fatal("expected logout event to be emitted")
+	}
+
+	// Late EventConnected / WS callbacks must not flip state or fire after Logout.
+	m.handleConnected()
+	assert.False(t, m.Connected())
+
+	mc.OnWsConnect()
+	mc.OnWsDisconnect(errors.New("late disconnect"))
+	assert.Zero(t, wsConnectCalls.Load())
+	assert.Zero(t, wsDisconnectCalls.Load())
+
+	m.convSyncMu.Lock()
+	assert.Nil(t, m.convSyncLast)
+	m.convSyncMu.Unlock()
+}
+
+func TestMSTeamsPR2ResolveUserInfoNoCachePoisoningAndMRIValidation(t *testing.T) {
+	var (
+		profileCalls atomic.Int32
+		failProfile  atomic.Bool
+	)
+
+	failProfile.Store(true)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.URL.Path, "/users/fetchShortProfile") {
+			profileCalls.Add(1)
+
+			if failProfile.Load() {
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte(`{"error":"transient"}`))
+
+				return
+			}
+
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"value": []map[string]any{
+					{
+						"mri":         "8:orgid:alice",
+						"displayName": "Alice Example",
+						"email":       "alice@example.com",
+					},
+				},
+			})
+
+			return
+		}
+
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"conversations":[]}`))
+	}))
+	t.Cleanup(srv.Close)
+
+	mc := msteamsclient.New(msteamsclient.Credentials{
+		AccountType:    msteamsclient.AccountWork,
+		ChatServiceURL: srv.URL,
+		TokenState: &msteamsclient.TokenState{ //nolint:gosec // mock token in test
+			AccountType:      msteamsclient.AccountWork,
+			SkypeToken:       "mock-token",
+			SkypeTokenExpiry: time.Now().Add(time.Hour),
+			UserMRI:          "8:orgid:me",
+			DisplayName:      "Me",
+			Endpoints: msteamsclient.RegionEndpoints{
+				ChatService: srv.URL,
+				MiddleTier:  srv.URL,
+			},
+		},
+	})
+	mc.DisableTrouter = true
+
+	err := mc.Login(t.Context())
+	if err != nil {
+		t.Fatalf("Login failed: %v", err)
+	}
+
+	evCh := make(chan *bridge.Event, 4)
+	m := &MSTeams{
+		mc:        mc,
+		cfg:       loadTestMSTeamsConfig(t),
+		ctx:       t.Context(),
+		eventChan: evCh,
+		chanByID:  make(map[string]string),
+		idByChan:  make(map[string]string),
+		nickByMRI: make(map[string]string),
+		mriByNick: make(map[string]string),
+	}
+	m.connected.Store(true)
+
+	// Invalid MRI must not call fetchShortProfile or poison UsersCache.
+	assert.Nil(t, m.GetUser(t.Context(), "not-a-valid-mri"))
+	assert.Zero(t, profileCalls.Load())
+	assert.Nil(t, mc.GetUser("not-a-valid-mri"))
+
+	// Transient ResolveUsers failure must not cache an empty stub.
+	stub := m.resolveUserInfo(t.Context(), "8:orgid:alice", "")
+	if stub == nil {
+		t.Fatal("expected fallback UserInfo on transient failure")
+	}
+
+	assert.Nil(t, mc.GetUser("8:orgid:alice"))
+	assert.Equal(t, int32(1), profileCalls.Load())
+	assert.Empty(t, evCh)
+
+	// Once the server recovers, the next lookup resolves, caches, and emits a
+	// UserUpdateEvent so any existing user-<hash> ghost is renamed.
+	failProfile.Store(false)
+
+	resolved := m.resolveUserInfo(t.Context(), "8:orgid:alice", "")
+	if resolved == nil {
+		t.Fatal("expected resolved UserInfo after recovery")
+	}
+
+	assert.Equal(t, "alice", resolved.Nick)
+	assert.Equal(t, "Alice Example", resolved.Real)
+	assert.NotNil(t, mc.GetUser("8:orgid:alice"))
+	assert.Equal(t, int32(2), profileCalls.Load())
+
+	select {
+	case ev := <-evCh:
+		upd, ok := ev.Data.(*bridge.UserUpdateEvent)
+		if !ok {
+			t.Fatalf("expected UserUpdateEvent, got %T", ev.Data)
+		}
+
+		assert.Equal(t, "alice", upd.User.Nick)
+	default:
+		t.Fatal("expected UserUpdateEvent after transient lookup recovery")
+	}
+}
+
+func TestMSTeamsPR2EnsureConversationSyncedCooldownAndSkipRemoval(t *testing.T) {
+	var convCalls atomic.Int32
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.URL.Path, "/conversations") {
+			convCalls.Add(1)
+		}
+
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"conversations":[]}`))
+	}))
+	t.Cleanup(srv.Close)
+
+	mc := msteamsclient.New(msteamsclient.Credentials{
+		AccountType:    msteamsclient.AccountWork,
+		ChatServiceURL: srv.URL,
+		TokenState: &msteamsclient.TokenState{ //nolint:gosec // mock token in test
+			AccountType:      msteamsclient.AccountWork,
+			SkypeToken:       "mock-token",
+			SkypeTokenExpiry: time.Now().Add(time.Hour),
+			UserMRI:          "8:orgid:me",
+			DisplayName:      "Me",
+			Endpoints:        msteamsclient.RegionEndpoints{ChatService: srv.URL},
+		},
+	})
+	mc.DisableTrouter = true
+
+	err := mc.Login(t.Context())
+	if err != nil {
+		t.Fatalf("Login failed: %v", err)
+	}
+
+	convCalls.Store(0)
+
+	evCh := make(chan *bridge.Event, 4)
+	m := &MSTeams{
+		mc:        mc,
+		cfg:       loadTestMSTeamsConfig(t),
+		ctx:       t.Context(),
+		done:      make(chan struct{}),
+		eventChan: evCh,
+		chanByID:  make(map[string]string),
+		idByChan:  make(map[string]string),
+		nickByMRI: make(map[string]string),
+		mriByNick: make(map[string]string),
+	}
+
+	// Member removal must not trigger ensureConversationSynced.
+	m.handleMemberChange(&msteamsclient.Message{
+		Channel:   "19:removed@thread.tacv2",
+		UserID:    "8:orgid:me",
+		Members:   []string{"8:orgid:me"},
+		Timestamp: time.Now(),
+	}, false)
+	assert.Zero(t, convCalls.Load())
+
+	// Repeated syncs for an unknown conversation are throttled by cooldown.
+	m.ensureConversationSynced(t.Context(), "19:unknown@thread.tacv2")
+	m.ensureConversationSynced(t.Context(), "19:unknown@thread.tacv2")
+	assert.Equal(t, int32(1), convCalls.Load())
+
+	// allowConvSync re-allows after cooldown and stays bounded at maxConvSyncEntries.
+	base := time.Now().Add(time.Minute)
+	assert.True(t, m.allowConvSync("19:c0@thread.tacv2", base))
+	assert.False(t, m.allowConvSync("19:c0@thread.tacv2", base.Add(convSyncCooldown-time.Second)))
+	assert.True(t, m.allowConvSync("19:c0@thread.tacv2", base.Add(convSyncCooldown)))
+
+	for i := range maxConvSyncEntries + 10 {
+		assert.True(t, m.allowConvSync(fmt.Sprintf("19:cap-%d@thread.tacv2", i), base.Add(2*convSyncCooldown)))
+	}
+
+	m.convSyncMu.Lock()
+	assert.LessOrEqual(t, len(m.convSyncLast), maxConvSyncEntries)
+	m.convSyncMu.Unlock()
+}
+
+func TestMSTeamsPR2ParentPostFallbackAndSafeMentionRewriting(t *testing.T) {
+	const (
+		convID  = "19:chan@thread.tacv2"
+		rootID  = "1700000000100"
+		replyID = "1700000000200"
+	)
+
+	var getMsgCalls atomic.Int32
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/messages/"+rootID) {
+			getMsgCalls.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":                  rootID,
+				"conversationid":      convID,
+				"from":                "8:orgid:alice",
+				"imdisplayname":       "Alice",
+				"messagetype":         "Text",
+				"content":             "original root message",
+				"originalarrivaltime": rootID,
+			})
+
+			return
+		}
+
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"conversations":[]}`))
+	}))
+	t.Cleanup(srv.Close)
+
+	mc := msteamsclient.New(msteamsclient.Credentials{
+		AccountType:    msteamsclient.AccountWork,
+		ChatServiceURL: srv.URL,
+		TokenState: &msteamsclient.TokenState{ //nolint:gosec // mock token in test
+			AccountType:      msteamsclient.AccountWork,
+			SkypeToken:       "mock-token",
+			SkypeTokenExpiry: time.Now().Add(time.Hour),
+			UserMRI:          "8:orgid:me",
+			DisplayName:      "Me",
+			Endpoints:        msteamsclient.RegionEndpoints{ChatService: srv.URL},
+		},
+	})
+	mc.DisableTrouter = true
+
+	err := mc.Login(t.Context())
+	if err != nil {
+		t.Fatalf("Login failed: %v", err)
+	}
+
+	mc.CacheUser(&msteamsclient.User{MRI: "8:orgid:alice", DisplayName: "Alice", Email: "alice@example.com"})
+	mc.CacheUser(&msteamsclient.User{MRI: "8:orgid:al", DisplayName: "Al", Email: "al.jones@example.com"})
+	mc.CacheUser(&msteamsclient.User{MRI: "8:orgid:alsmith", DisplayName: "Al Smith", Email: "al.smith@example.com"})
+
+	parentCache, _ := lru.New[string, CachedPost](16)
+	convCache, _ := lru.New[string, string](16)
+
+	m := &MSTeams{
+		mc:             mc,
+		cfg:            loadTestMSTeamsConfig(t),
+		ctx:            t.Context(),
+		msgParentCache: parentCache,
+		msgConvCache:   convCache,
+		chanByID:       make(map[string]string),
+		idByChan:       make(map[string]string),
+		nickByMRI:      make(map[string]string),
+		mriByNick:      make(map[string]string),
+	}
+	m.rebuildNames()
+
+	// Reply text falls back to m.mc.GetMessage on msgParentCache miss and caches it.
+	encodedRoot := encodeTeamsID(convID, rootID)
+	replyPost := &msteamsclient.ChatMessage{
+		ID:             replyID,
+		ConversationID: convID,
+		RootMessageID:  rootID,
+		FromMRI:        "8:orgid:al",
+		DisplayName:    "Al",
+		ContentText:    "sounds good",
+	}
+
+	formatted := m.formatIncomingText(t.Context(), replyPost, "posted", encodedRoot, m.cfg.Current())
+	assert.Equal(t, "sounds good (re @alice: original root message)", formatted)
+	assert.Equal(t, int32(1), getMsgCalls.Load())
+
+	// Reaction parent context hits the newly populated msgParentCache (or falls back when cleared).
+	parentCache.Purge()
+
+	parentUser, parentText := m.reactionParentContext(t.Context(), convID, rootID, encodedRoot, nil, 0)
+	if parentUser == nil {
+		t.Fatal("expected reactionParentContext fallback to resolve parent user")
+	}
+
+	assert.Equal(t, "alice", parentUser.Nick)
+	assert.Equal(t, "original root message", parentText)
+
+	// Boundary-safe mention rewriting must not corrupt substrings, emails, or longer names,
+	// and uncached 8:/28: MRIs must fall back to displayName rather than @user-<hash>.
+	mentions := []msteamsclient.Mention{
+		{MRI: "8:orgid:al", DisplayName: "Al"},
+		{MRI: "8:orgid:alsmith", DisplayName: "Al Smith"},
+		{MRI: "8:orgid:uncached-guest", DisplayName: "Bob Guest"},
+	}
+
+	got := m.rewriteIncomingMentions("Hi Al Smith and Al, Also ask Bob Guest via email@Al.com or @Alice", mentions)
+	assert.Equal(t, "Hi @al.smith and @al.jones, Also ask @bob.guest via email@Al.com or @Alice", got)
+
+	// Dotted/hyphenated nicks (e.g. @al.smith, al-bot, foo.al) must not be corrupted by a shorter mention,
+	// while trailing sentence punctuation ("al.") must still rewrite cleanly.
+	lowerMentions := []msteamsclient.Mention{
+		{MRI: "8:orgid:al", DisplayName: "al"},
+		{MRI: "8:orgid:alsmith", DisplayName: "Al Smith"},
+	}
+
+	gotLower := m.rewriteIncomingMentions("Hi Al Smith and al. Ping al-bot or foo.al.", lowerMentions)
+	assert.Equal(t, "Hi @al.smith and @al.jones. Ping al-bot or foo.al.", gotLower)
 }

@@ -901,7 +901,22 @@ func (c *Client) dispatchChatMessageEvent(resourceType string, raw *rawChatMessa
 	c.emitChatEvent(EventPosted, teamID, msg, ts)
 }
 
+func (c *Client) markPostedEmitted(msg *ChatMessage) bool {
+	if msg == nil || msg.ID == "" || c.emittedPosted == nil {
+		return true
+	}
+
+	key := msg.ConversationID + "\x00" + msg.ID
+	seen, _ := c.emittedPosted.ContainsOrAdd(key, struct{}{})
+
+	return !seen
+}
+
 func (c *Client) emitChatEvent(evType, teamID string, msg *ChatMessage, ts time.Time) {
+	if evType == EventPosted && !c.markPostedEmitted(msg) {
+		return
+	}
+
 	c.emitMessage(&Message{
 		Type:      evType,
 		Channel:   msg.ConversationID,
@@ -1169,16 +1184,7 @@ func (c *Client) pollConversationsDelta(ctx context.Context) {
 		}
 
 		for _, msg := range msgs {
-			c.emitMessage(&Message{
-				Type:      EventPosted,
-				Channel:   msg.ConversationID,
-				Team:      ch.TeamID,
-				UserID:    msg.FromMRI,
-				Username:  msg.DisplayName,
-				Text:      msg.ContentText,
-				Post:      msg,
-				Timestamp: time.UnixMilli(msg.CreateAt),
-			})
+			c.emitChatEvent(EventPosted, ch.TeamID, msg, time.UnixMilli(msg.CreateAt))
 		}
 	}
 }

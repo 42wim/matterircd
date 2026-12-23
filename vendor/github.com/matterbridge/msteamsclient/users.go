@@ -275,6 +275,8 @@ func (c *Client) ResolveUsers(ctx context.Context, mris []string) (map[string]*U
 	profileURL := ep.MiddleTier + "/users/fetchShortProfile?isMailAddress=false&enableGuest=true&includeIBBarredUsers=true&skypeTeamsInfo=true"
 	scope := c.middleTierScope()
 
+	var firstErr error
+
 	for start := 0; start < len(missing); start += profileBatchSize {
 		end := min(start+profileBatchSize, len(missing))
 		chunk := missing[start:end]
@@ -284,6 +286,10 @@ func (c *Client) ResolveUsers(ctx context.Context, mris []string) (map[string]*U
 		err := c.doJSON(ctx, http.MethodPost, profileURL, authSkypeAndBearer, scope, chunk, &resp)
 		if err != nil {
 			c.logger.Debugf("fetchShortProfile failed for %d users: %v", len(chunk), err)
+
+			if firstErr == nil {
+				firstErr = err
+			}
 
 			continue
 		}
@@ -299,7 +305,7 @@ func (c *Client) ResolveUsers(ctx context.Context, mris []string) (map[string]*U
 		}
 	}
 
-	return result, nil
+	return result, firstErr
 }
 
 func (c *Client) cachedUsersAndMissing(mris []string) (map[string]*User, []string) {

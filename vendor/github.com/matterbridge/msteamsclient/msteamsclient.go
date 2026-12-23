@@ -30,6 +30,7 @@ const (
 	maxHTTPRetries     = 2
 	postCacheSize      = 2000
 	emotionCacheSize   = 2000
+	emittedPostedSize  = 2000
 	sentCacheSize      = 256
 	messageChanCap     = 100
 )
@@ -124,9 +125,10 @@ type Client struct {
 
 	httpClient *http.Client
 
-	postCache    *lru.Cache[string, *ChatMessage]
-	emotionCache *lru.Cache[string, map[string][]ReactionUser]
-	sentCache    *lru.Cache[string, struct{}]
+	postCache     *lru.Cache[string, *ChatMessage]
+	emotionCache  *lru.Cache[string, map[string][]ReactionUser]
+	emittedPosted *lru.Cache[string, struct{}]
+	sentCache     *lru.Cache[string, struct{}]
 
 	typingLock     sync.Mutex
 	lastTypingSent map[string]time.Time
@@ -145,6 +147,7 @@ func New(cred Credentials) *Client {
 
 	postCache, _ := lru.New[string, *ChatMessage](postCacheSize)
 	emotionCache, _ := lru.New[string, map[string][]ReactionUser](emotionCacheSize)
+	emittedPosted, _ := lru.New[string, struct{}](emittedPostedSize)
 	sentCache, _ := lru.New[string, struct{}](sentCacheSize)
 
 	c := &Client{
@@ -155,6 +158,7 @@ func New(cred Credentials) *Client {
 		scopeTokens:    make(map[string]accessTokenEntry),
 		postCache:      postCache,
 		emotionCache:   emotionCache,
+		emittedPosted:  emittedPosted,
 		sentCache:      sentCache,
 		lastTypingSent: make(map[string]time.Time),
 		rootLogger:     rootLogger,
@@ -268,6 +272,10 @@ func (c *Client) Endpoints() RegionEndpoints {
 func (c *Client) Login(ctx context.Context) error {
 	c.initHTTPClient()
 	c.sessionExpired.Store(false)
+
+	if c.emittedPosted != nil {
+		c.emittedPosted.Purge()
+	}
 
 	loginCtx, cancel := context.WithCancel(ctx)
 
