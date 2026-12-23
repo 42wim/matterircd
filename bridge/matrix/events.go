@@ -237,7 +237,7 @@ func (m *Matrix) handleRedaction(r *matrixclient.Redaction, direct bool, peer id
 
 	m.msgParentCache.Remove(r.TargetID)
 
-	m.sendText(ghost, r.RoomID, direct, peer, r.TargetID, parentID, summary, "post_deleted", m.messageType(text), 0)
+	m.sendText(ghost, r.RoomID, direct, peer, r.TargetID, parentID, summary, "post_deleted", m.messageType(text), r.Timestamp)
 }
 
 func (m *Matrix) handleReactionRemove(r *matrixclient.Redaction, direct bool, peer id.UserID, meta reactionMeta) {
@@ -409,7 +409,7 @@ func (m *Matrix) handlePin(p *matrixclient.PinChange, direct bool, peer id.UserI
 	text = utils.AppendMessageSuffix(text, m.formatSuffix(kind))
 
 	m.msgRoomCache.Add(p.EventID, p.RoomID)
-	m.sendText(ghost, p.RoomID, direct, peer, p.EventID, parentID, text, "post_edited", m.messageType(rawText), 0)
+	m.sendText(ghost, p.RoomID, direct, peer, p.EventID, parentID, text, "post_edited", m.messageType(rawText), p.Timestamp)
 }
 
 // OnTyping implements matrixclient.TypingHandler.
@@ -478,6 +478,7 @@ func (m *Matrix) handleTopic(t *matrixclient.TopicChange, direct bool, peer id.U
 				Sender:    ghost,
 				Receiver:  receiver,
 				Event:     "dm_topic",
+				CreateAt:  t.Timestamp,
 			},
 		})
 	}
@@ -663,7 +664,7 @@ func (m *Matrix) sendInvite(invite *matrixclient.Invitation) {
 // OnMember implements matrixclient.MemberHandler.
 func (m *Matrix) OnMember(c *matrixclient.MemberChange) {
 	if c.UserID == m.mc.UserID() && c.Membership != event.MembershipJoin {
-		m.nameResolveTried.Delete(c.RoomID)
+		m.forgetRoom(c.RoomID)
 	}
 
 	// Decided here, as the room may have turned into a channel or a DM by the time the
@@ -790,7 +791,7 @@ func (m *Matrix) msgToEvent(msg *matrixclient.Message, eventType string) *bridge
 	m.msgRoomCache.Add(msg.EventID, msg.RoomID)
 	m.cacheTextIfAbsent(msg.EventID, msg.Text)
 
-	text := applyMatrixFontColors(msg.Text, msg.FormattedBody, m.cfg.Matrix().Formatter)
+	text := m.formatFetchedText(msg)
 
 	var files []*bridge.File
 
@@ -842,6 +843,15 @@ func (m *Matrix) msgToEvent(msg *matrixclient.Message, eventType string) *bridge
 			CreateAt:    msg.Timestamp,
 		},
 	}
+}
+
+func (m *Matrix) formatFetchedText(msg *matrixclient.Message) string {
+	text := applyMatrixFontColors(msg.Text, msg.FormattedBody, m.cfg.Matrix().Formatter)
+	if msg.MsgType == event.MsgEmote && text != "" {
+		return wrapEmoteText(text)
+	}
+
+	return text
 }
 
 func (m *Matrix) dmPeer(roomID id.RoomID) *bridge.UserInfo {

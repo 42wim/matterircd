@@ -8,8 +8,12 @@ import (
 )
 
 func newTextMessageContent(text string) event.MessageEventContent {
+	return newMessageContent(event.MsgText, text)
+}
+
+func newMessageContent(msgType event.MessageType, text string) event.MessageEventContent {
 	content := event.MessageEventContent{
-		MsgType: event.MsgText,
+		MsgType: msgType,
 		Body:    text,
 	}
 
