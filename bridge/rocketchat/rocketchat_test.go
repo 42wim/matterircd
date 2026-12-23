@@ -446,14 +446,25 @@ func TestRocketChatReplayAndSearch(t *testing.T) {
 		assert.Equal(t, "notice", chEv.MessageType)
 	}
 
-	// Live delivery of a message already returned by GetReplayEvents must be suppressed once.
+	// GetReplayEvents must not prematurely suppress live OnMessage delivery
+	// (post-delivery dedup is handled by mm-go-irckit replayGate / shortid and rocketchatclient seenMsgs).
 	rc.OnMessage(&rocketchatclient.Message{
 		ID:     "newReplay12345678",
 		RoomID: testGenRoomID,
 		Text:   "new @all",
 		User:   rocketchatclient.UserRef{ID: testUserAliceID, Username: testUserAlice},
 	})
-	assert.Empty(t, evCh)
+
+	select {
+	case ev := <-evCh:
+		liveEv, ok := ev.Data.(*bridge.ChannelMessageEvent)
+		if assert.True(t, ok) {
+			assert.Equal(t, "newReplay12345678", liveEv.MessageID)
+			assert.Zero(t, liveEv.CreateAt)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("expected live OnMessage not to be prematurely suppressed by GetReplayEvents")
+	}
 
 	err := rc.UpdateLastViewedUser(t.Context(), testUserAliceID)
 	if err != nil {
@@ -1818,4 +1829,323 @@ func TestRocketChatPR4aTeardownReadyReconnectAndTransientDisconnect(t *testing.T
 
 	rc.disconnectHandler([]func(error){func(error) { disconnectCalls.Add(1) }})(context.DeadlineExceeded)
 	assert.Equal(t, discBefore, disconnectCalls.Load())
+}
+
+func TestRocketChatPR4bOwnDeleteAttributionAndDisableShowOwnModified(t *testing.T) {
+	const (
+		sentMsg1 = "sentOwnMsg1234567"
+		sentMsg2 = "sentOwnMsg2345678"
+	)
+
+	var sendSeq atomic.Int32
+
+	handler := func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/chat.sendMessage":
+			id := sentMsg1
+			if sendSeq.Add(1) > 1 {
+				id = sentMsg2
+			}
+
+			writeJSON(t, w, map[string]any{
+				testFieldSuccess: true,
+				"message": map[string]any{
+					testFieldID:  id,
+					testFieldRID: testGenRoomID,
+				},
+			})
+		case "/api/v1/chat.delete":
+			writeJSON(t, w, map[string]any{testFieldSuccess: true})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}
+
+	// With DisableShowOwnModified = false, own delete is attributed to Me with non-zero CreateAt.
+	rcShow, evChShow, _ := newTestBridge(t, "", handler)
+
+	for len(evChShow) > 0 {
+		<-evChShow
+	}
+
+	msgID, err := rcShow.MsgChannel(t.Context(), testGenRoomID, "my own message")
+	if err != nil {
+		t.Fatalf("MsgChannel failed: %v", err)
+	}
+
+	assert.Equal(t, sentMsg1, msgID)
+	rcShow.OnDelete(testGenRoomID, msgID)
+
+	select {
+	case ev := <-evChShow:
+		chEv, ok := ev.Data.(*bridge.ChannelMessageEvent)
+		if !ok {
+			t.Fatalf("expected ChannelMessageEvent, got %T", ev.Data)
+		}
+
+		assert.Equal(t, "post_deleted", chEv.Event)
+		assert.Equal(t, testUserMeID, chEv.Sender.User)
+		assert.True(t, chEv.Sender.Me)
+		assert.Contains(t, chEv.Text, "my own message")
+		assert.Positive(t, chEv.CreateAt)
+	case <-time.After(time.Second):
+		t.Fatal("expected own post_deleted event")
+	}
+
+	// With DisableShowOwnModified = true, own ModifyPost delete + DDP OnDelete echo is suppressed.
+	sendSeq.Store(0)
+
+	rcHide, evChHide, _ := newTestBridge(t, "[rocketchat]\nDisableShowOwnModified = true\n", handler)
+
+	for len(evChHide) > 0 {
+		<-evChHide
+	}
+
+	msgID2, err := rcHide.MsgChannel(t.Context(), testGenRoomID, "suppress my delete")
+	if err != nil {
+		t.Fatalf("MsgChannel failed: %v", err)
+	}
+
+	err = rcHide.ModifyPost(t.Context(), msgID2, "")
+	if err != nil {
+		t.Fatalf("ModifyPost delete failed: %v", err)
+	}
+
+	rcHide.OnDelete(testGenRoomID, msgID2)
+	assert.Empty(t, evChHide)
+}
+
+func TestRocketChatPR4bRoomRemoveDeleteEventAndSeedRoomMetaPruning(t *testing.T) {
+	var (
+		failLeave   atomic.Bool
+		onLeaveHook atomic.Value
+	)
+
+	rc, evCh, _ := newTestBridge(t, "", func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/channels.leave":
+			if fn, ok := onLeaveHook.Load().(func()); ok && fn != nil {
+				fn()
+			}
+
+			if failLeave.Load() {
+				w.WriteHeader(http.StatusInternalServerError)
+				_, _ = w.Write([]byte(`{"success":false,"error":"leave failed"}`))
+
+				return
+			}
+
+			writeJSON(t, w, map[string]any{testFieldSuccess: true})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	})
+
+	for len(evCh) > 0 {
+		<-evCh
+	}
+
+	// seedRoomMeta prunes stale rooms no longer in rc.Rooms().
+	rc.roomMetaMu.Lock()
+	rc.roomMeta["STALE_ROOM_123456"] = roomSnapshot{name: "stale"}
+	rc.roomMetaMu.Unlock()
+
+	rc.seedRoomMeta()
+
+	rc.roomMetaMu.Lock()
+	_, hasStale := rc.roomMeta["STALE_ROOM_123456"]
+	_, hasGen := rc.roomMeta[testGenRoomID]
+	rc.roomMetaMu.Unlock()
+
+	assert.False(t, hasStale)
+	assert.True(t, hasGen)
+
+	// OnRoomRemove on a tracked non-DM channel emits ChannelDeleteEvent once.
+	rc.OnRoomRemove(testGenRoomID)
+
+	select {
+	case ev := <-evCh:
+		delEv, ok := ev.Data.(*bridge.ChannelDeleteEvent)
+		if !ok {
+			t.Fatalf("expected ChannelDeleteEvent, got %T", ev.Data)
+		}
+
+		assert.Equal(t, testGenRoomID, delEv.ChannelID)
+	case <-time.After(time.Second):
+		t.Fatal("expected ChannelDeleteEvent on OnRoomRemove")
+	}
+
+	// Duplicate OnRoomRemove for the same room is a no-op.
+	rc.OnRoomRemove(testGenRoomID)
+	assert.Empty(t, evCh)
+
+	// OnRoomRemove for a 1:1 DM cleans metadata without emitting ChannelDeleteEvent.
+	rc.OnRoomRemove(testDMRoomID)
+	assert.Empty(t, evCh)
+
+	// Failed Part restores roomMeta so a subsequent server-side OnRoomRemove still emits ChannelDeleteEvent.
+	rc.seedRoomMeta()
+	failLeave.Store(true)
+
+	err := rc.Part(t.Context(), testGenRoomID)
+	if err == nil {
+		t.Fatal("expected Part error when /api/v1/channels.leave fails")
+	}
+
+	rc.roomMetaMu.Lock()
+	_, restored := rc.roomMeta[testGenRoomID]
+	rc.roomMetaMu.Unlock()
+	assert.True(t, restored)
+
+	// User-initiated Part removes roomMeta before LeaveRoom so a DDP OnRoomRemove arriving
+	// mid-HTTP does not emit a spurious ChannelDeleteEvent.
+	failLeave.Store(false)
+	onLeaveHook.Store(func() {
+		rc.OnRoomRemove(testGenRoomID)
+	})
+
+	err = rc.Part(t.Context(), testGenRoomID)
+	if err != nil {
+		t.Fatalf("Part failed: %v", err)
+	}
+
+	rc.OnRoomRemove(testGenRoomID)
+	assert.Empty(t, evCh)
+}
+
+func TestRocketChatPR4bReactionParentContextZeroTimestampAndEmptyMessage(t *testing.T) {
+	const (
+		rootMsgID  = "rootThread1234567"
+		replyMsgID = "replyThread123456"
+	)
+
+	rc, evCh, _ := newTestBridge(t, "", func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/chat.getMessage":
+			writeJSON(t, w, map[string]any{
+				testFieldSuccess: true,
+				"message": map[string]any{
+					testFieldID:  replyMsgID,
+					testFieldRID: testGenRoomID,
+					testFieldMsg: "thread reply body",
+					"tmid":       rootMsgID,
+					"u": map[string]any{
+						testFieldID:       testUserAliceID,
+						testFieldUsername: testUserAlice,
+						testFieldName:     "AliceDev",
+					},
+				},
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	})
+
+	for len(evCh) > 0 {
+		<-evCh
+	}
+
+	// OnReaction populates ParentID, ParentUser, and Message on both add and remove.
+	rc.OnReaction(&rocketchatclient.ReactionEvent{
+		RoomID:    testGenRoomID,
+		MessageID: replyMsgID,
+		UserID:    testUserAliceID,
+		Username:  testUserAlice,
+		Emoji:     ":thumbsup:",
+		Added:     true,
+	})
+
+	select {
+	case ev := <-evCh:
+		rx, ok := ev.Data.(*bridge.ReactionAddEvent)
+		if !ok {
+			t.Fatalf("expected ReactionAddEvent, got %T", ev.Data)
+		}
+
+		assert.Equal(t, rootMsgID, rx.ParentID)
+		assert.NotNil(t, rx.ParentUser)
+		assert.Equal(t, testUserAliceID, rx.ParentUser.User)
+		assert.Contains(t, rx.Message, "thread reply body")
+	case <-time.After(time.Second):
+		t.Fatal("expected ReactionAddEvent")
+	}
+
+	rc.OnReaction(&rocketchatclient.ReactionEvent{
+		RoomID:    testGenRoomID,
+		MessageID: replyMsgID,
+		UserID:    testUserAliceID,
+		Username:  testUserAlice,
+		Emoji:     ":thumbsup:",
+		Added:     false,
+	})
+
+	select {
+	case ev := <-evCh:
+		rx, ok := ev.Data.(*bridge.ReactionRemoveEvent)
+		if !ok {
+			t.Fatalf("expected ReactionRemoveEvent, got %T", ev.Data)
+		}
+
+		assert.Equal(t, rootMsgID, rx.ParentID)
+		assert.NotNil(t, rx.ParentUser)
+		assert.Equal(t, testUserAliceID, rx.ParentUser.User)
+	case <-time.After(time.Second):
+		t.Fatal("expected ReactionRemoveEvent")
+	}
+
+	// HideReplies = true still populates ParentID and ParentUser while omitting Message.
+	hideRepliesCfg := *rc.cfg.RocketChat()
+	hideRepliesCfg.HideReplies = true
+
+	pID, pUser, pText := rc.reactionParentContext(t.Context(), replyMsgID, &hideRepliesCfg)
+	assert.Equal(t, rootMsgID, pID)
+	assert.NotNil(t, pUser)
+	assert.Equal(t, testUserAliceID, pUser.User)
+	assert.Empty(t, pText)
+
+	// Zero timestamps must emit CreateAt == 0 (never negative -62135596800000).
+	rc.OnEdit(&rocketchatclient.Message{
+		ID:     "zeroTsEdit1234567",
+		RoomID: testGenRoomID,
+		Text:   "edited without ts",
+		User:   rocketchatclient.UserRef{ID: testUserAliceID, Username: testUserAlice},
+	})
+
+	select {
+	case ev := <-evCh:
+		chEv, ok := ev.Data.(*bridge.ChannelMessageEvent)
+		if !ok {
+			t.Fatalf("expected ChannelMessageEvent, got %T", ev.Data)
+		}
+
+		assert.Zero(t, chEv.CreateAt)
+	case <-time.After(time.Second):
+		t.Fatal("expected post_edited event")
+	}
+
+	histEv := rc.msgToEvent(t.Context(), &rocketchatclient.Message{
+		ID:     "zeroTsHist1234567",
+		RoomID: testGenRoomID,
+		Text:   "hist without ts",
+		User:   rocketchatclient.UserRef{ID: testUserAliceID, Username: testUserAlice},
+	}, "scrollback", 0)
+	if histEv == nil {
+		t.Fatal("expected historical event")
+	}
+
+	histChEv, ok := histEv.Data.(*bridge.ChannelMessageEvent)
+	if !ok {
+		t.Fatalf("expected ChannelMessageEvent, got %T", histEv.Data)
+	}
+
+	assert.Zero(t, histChEv.CreateAt)
+
+	// Live OnMessage with empty text and no files must be dropped (matching msgToEvent).
+	rc.OnMessage(&rocketchatclient.Message{
+		ID:     "emptyLiveMsg12345",
+		RoomID: testGenRoomID,
+		Text:   "",
+		User:   rocketchatclient.UserRef{ID: testUserAliceID, Username: testUserAlice},
+	})
+	assert.Empty(t, evCh)
 }
