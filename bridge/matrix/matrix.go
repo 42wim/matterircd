@@ -751,7 +751,7 @@ func (m *Matrix) handleMessage(msg *matrixclient.Message, echo, direct bool, pee
 		text = message
 	}
 
-	if msg.MsgType == event.MsgEmote {
+	if msg.MsgType == event.MsgEmote && text != "" {
 		text = wrapEmoteText(text)
 	}
 
@@ -759,15 +759,16 @@ func (m *Matrix) handleMessage(msg *matrixclient.Message, echo, direct bool, pee
 }
 
 func wrapEmoteText(text string) string {
-	text = strings.TrimRight(text, "\n")
-
-	if idx := strings.IndexByte(text, '\n'); idx != -1 {
-		return "\x01ACTION " + text[:idx] + "\x01" + text[idx:]
+	trimmed := strings.TrimRight(text, "\n")
+	if trimmed == "" {
+		return ""
 	}
 
-	return "\x01ACTION " + text + "\x01"
+	return "\x01ACTION " + trimmed + "\x01"
 }
 
+// parseCTCPAction unwraps a CTCP ACTION (/me) envelope, tolerating a missing
+// trailing \x01 to match bridge/mattermost and bridge/slack.
 func parseCTCPAction(text string) (string, bool) {
 	after, ok := strings.CutPrefix(text, "\x01ACTION ")
 	if !ok {
@@ -775,6 +776,32 @@ func parseCTCPAction(text string) (string, bool) {
 	}
 
 	return strings.TrimSuffix(after, "\x01"), true
+}
+
+func (m *Matrix) sendTracked(
+	text string,
+	sendPlain func(string) (id.EventID, error),
+	sendEmote func(string) (id.EventID, error),
+) (string, id.EventID, error) {
+	body, isEmote := parseCTCPAction(text)
+	body = m.resolveOutboundMentions(body)
+
+	m.beginSend(body)
+
+	var (
+		eventID id.EventID
+		err     error
+	)
+
+	if isEmote {
+		eventID, err = sendEmote(body)
+	} else {
+		eventID, err = sendPlain(body)
+	}
+
+	m.endSend(body, eventID, err)
+
+	return body, eventID, err
 }
 
 func (m *Matrix) sendFile(ghost *bridge.UserInfo, msg *matrixclient.Message, file *bridge.File, direct bool, peer id.UserID) {
@@ -971,9 +998,15 @@ func (m *Matrix) forgetRoom(roomID id.RoomID) {
 
 func (m *Matrix) Part(ctx context.Context, channelID string) error {
 	roomID := id.RoomID(channelID)
+
+	err := m.mc.Leave(ctx, roomID)
+	if err != nil {
+		return err
+	}
+
 	m.forgetRoom(roomID)
 
-	return m.mc.Leave(ctx, roomID)
+	return nil
 }
 
 func (m *Matrix) UpdateChannels(ctx context.Context) error {
@@ -1066,24 +1099,11 @@ func (m *Matrix) MsgUserThread(ctx context.Context, userID, parentID, text strin
 		rootID = m.resolveThreadRoot(ctx, roomID, ensureEventID(parentID))
 	}
 
-	text, isEmote := parseCTCPAction(text)
-	text = m.resolveOutboundMentions(text)
-
-	m.beginSend(text)
-
-	var (
-		eventID id.EventID
-		err     error
+	text, eventID, err := m.sendTracked(
+		text,
+		func(body string) (id.EventID, error) { return m.mc.SendDirect(ctx, uid, rootID, body) },
+		func(body string) (id.EventID, error) { return m.mc.SendDirectEmote(ctx, uid, rootID, body) },
 	)
-
-	if isEmote {
-		eventID, err = m.mc.SendDirectEmote(ctx, uid, rootID, text)
-	} else {
-		eventID, err = m.mc.SendDirect(ctx, uid, rootID, text)
-	}
-
-	m.endSend(text, eventID, err)
-
 	if err != nil {
 		logger.Error("msguserthread sending message: error ", err)
 
@@ -1128,24 +1148,13 @@ func (m *Matrix) MsgUserQuote(ctx context.Context, userID, threadID, quotedPostI
 		rootID = m.resolveThreadRoot(ctx, roomID, targetID)
 	}
 
-	text, isEmote := parseCTCPAction(text)
-	text = m.resolveOutboundMentions(text)
-
-	m.beginSend(text)
-
-	var (
-		eventID id.EventID
-		err     error
+	text, eventID, err := m.sendTracked(
+		text,
+		func(body string) (id.EventID, error) { return m.mc.SendDirectReply(ctx, uid, rootID, quotedID, body) },
+		func(body string) (id.EventID, error) {
+			return m.mc.SendDirectEmoteReply(ctx, uid, rootID, quotedID, body)
+		},
 	)
-
-	if isEmote {
-		eventID, err = m.mc.SendDirectEmoteReply(ctx, uid, rootID, quotedID, text)
-	} else {
-		eventID, err = m.mc.SendDirectReply(ctx, uid, rootID, quotedID, text)
-	}
-
-	m.endSend(text, eventID, err)
-
 	if err != nil {
 		logger.Error("msguserquote sending message: error ", err)
 
@@ -1259,24 +1268,11 @@ func (m *Matrix) MsgChannelThread(ctx context.Context, channelID, parentID, text
 		rootID = m.resolveThreadRoot(ctx, roomID, ensureEventID(parentID))
 	}
 
-	text, isEmote := parseCTCPAction(text)
-	text = m.resolveOutboundMentions(text)
-
-	m.beginSend(text)
-
-	var (
-		eventID id.EventID
-		err     error
+	text, eventID, err := m.sendTracked(
+		text,
+		func(body string) (id.EventID, error) { return m.mc.Send(ctx, roomID, rootID, body) },
+		func(body string) (id.EventID, error) { return m.mc.SendEmote(ctx, roomID, rootID, body) },
 	)
-
-	if isEmote {
-		eventID, err = m.mc.SendEmote(ctx, roomID, rootID, text)
-	} else {
-		eventID, err = m.mc.Send(ctx, roomID, rootID, text)
-	}
-
-	m.endSend(text, eventID, err)
-
 	if err != nil {
 		return "", err
 	}
@@ -1311,24 +1307,11 @@ func (m *Matrix) MsgChannelQuote(ctx context.Context, channelID, threadID, quote
 		rootID = m.resolveThreadRoot(ctx, roomID, targetID)
 	}
 
-	text, isEmote := parseCTCPAction(text)
-	text = m.resolveOutboundMentions(text)
-
-	m.beginSend(text)
-
-	var (
-		eventID id.EventID
-		err     error
+	text, eventID, err := m.sendTracked(
+		text,
+		func(body string) (id.EventID, error) { return m.mc.SendReply(ctx, roomID, rootID, quotedID, body) },
+		func(body string) (id.EventID, error) { return m.mc.SendEmoteReply(ctx, roomID, rootID, quotedID, body) },
 	)
-
-	if isEmote {
-		eventID, err = m.mc.SendEmoteReply(ctx, roomID, rootID, quotedID, text)
-	} else {
-		eventID, err = m.mc.SendReply(ctx, roomID, rootID, quotedID, text)
-	}
-
-	m.endSend(text, eventID, err)
-
 	if err != nil {
 		return "", "", err
 	}
@@ -2003,7 +1986,12 @@ func (m *Matrix) directoryURL(homeserver, myHomeserver, nick, username string) s
 var roomMentionRegexp = regexp.MustCompile(`@(?:room|channel|all|here)(?:\W|$)`)
 
 // messageType returns "notice" for messages mentioning the whole room, so they don't highlight.
+// CTCP ACTION messages stay PRIVMSG because NOTICE with \x01 is a CTCP reply per RFC.
 func (m *Matrix) messageType(text string) string {
+	if strings.HasPrefix(text, "\x01ACTION ") && strings.HasSuffix(text, "\x01") {
+		return ""
+	}
+
 	if !m.cfg.Matrix().DisableDefaultMentions && roomMentionRegexp.MatchString(text) {
 		return "notice"
 	}

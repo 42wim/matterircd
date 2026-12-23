@@ -844,11 +844,16 @@ func TestMatrixForgetRoomPrunesProgressAndPendingLimited(t *testing.T) {
 
 func TestMatrixEmoteInboundAndOutboundHelpers(t *testing.T) {
 	assert.Equal(t, "\x01ACTION waves\x01", wrapEmoteText("waves"))
-	assert.Equal(t, "\x01ACTION waves\x01\nline2", wrapEmoteText("waves\nline2\n"))
+	assert.Equal(t, "\x01ACTION waves\nline2\x01", wrapEmoteText("waves\nline2\n"))
+	assert.Empty(t, wrapEmoteText("\n\n"))
 
 	body, ok := parseCTCPAction("\x01ACTION waves\x01")
 	assert.True(t, ok)
 	assert.Equal(t, "waves", body)
+
+	body, ok = parseCTCPAction("\x01ACTION \x01")
+	assert.True(t, ok)
+	assert.Empty(t, body)
 
 	body, ok = parseCTCPAction("normal message")
 	assert.False(t, ok)
@@ -951,12 +956,12 @@ func TestMatrixInboundEmoteAndOutboundActionAndLastSentLabel(t *testing.T) {
 	assert.True(t, ok)
 	assert.Equal(t, "\x01ACTION waves hello\x01", cm.Text)
 
-	// Inbound live emote via handleMessage.
+	// Inbound live emote via handleMessage (including @room, which must remain PRIVMSG, not NOTICE).
 	m.handleMessage(&matrixclient.Message{
 		RoomID:    "!room1:example.org",
 		EventID:   "$ev-emote-2",
 		Sender:    "@bob:example.org",
-		Text:      "dances",
+		Text:      "dances for @room",
 		MsgType:   event.MsgEmote,
 		Timestamp: 1700000001000,
 	}, false, false, "")
@@ -965,16 +970,38 @@ func TestMatrixInboundEmoteAndOutboundActionAndLastSentLabel(t *testing.T) {
 	case ev := <-m.eventChan:
 		liveCM, ok := ev.Data.(*bridge.ChannelMessageEvent)
 		assert.True(t, ok)
-		assert.Equal(t, "\x01ACTION dances\x01", liveCM.Text)
+		assert.Equal(t, "\x01ACTION dances for @room\x01", liveCM.Text)
+		assert.Empty(t, liveCM.MessageType)
 	case <-time.After(time.Second):
 		t.Fatal("expected live emote event")
 	}
 
-	// Outbound /me in channel sends m.emote without literal CTCP bytes.
-	_, err := m.MsgChannel(t.Context(), "!room1:example.org", "\x01ACTION nods\x01")
+	// Empty-body live emote must not emit a bogus "\x01ACTION \x01" envelope.
+	m.handleMessage(&matrixclient.Message{
+		RoomID:    "!room1:example.org",
+		EventID:   "$ev-emote-empty",
+		Sender:    "@bob:example.org",
+		Text:      "",
+		MsgType:   event.MsgEmote,
+		Timestamp: 1700000001500,
+	}, false, false, "")
+
+	select {
+	case ev := <-m.eventChan:
+		emptyCM, ok := ev.Data.(*bridge.ChannelMessageEvent)
+		assert.True(t, ok)
+		assert.Empty(t, emptyCM.Text)
+	case <-time.After(time.Second):
+		t.Fatal("expected empty live emote event")
+	}
+
+	// Outbound /me in channel sends m.emote without literal CTCP bytes and suppresses its echo.
+	sentID, err := m.MsgChannel(t.Context(), "!room1:example.org", "\x01ACTION nods\x01")
 	if err != nil {
 		t.Fatalf("MsgChannel emote failed: %v", err)
 	}
+
+	assert.True(t, m.isSentEcho(id.EventID(sentID), "nods"))
 
 	// Outbound /me in DM sends m.emote and records non-empty DM peer label in LASTSENT.
 	_, err = m.MsgUser(t.Context(), "@bob:example.org", "\x01ACTION waves back\x01")
@@ -982,17 +1009,141 @@ func TestMatrixInboundEmoteAndOutboundActionAndLastSentLabel(t *testing.T) {
 		t.Fatalf("MsgUser emote failed: %v", err)
 	}
 
+	// Outbound quoted /me in channel and DM sends m.emote with reply relation.
+	_, _, err = m.MsgChannelQuote(t.Context(), "!room1:example.org", "", "$ev-emote-1", false, "\x01ACTION agrees\x01")
+	if err != nil {
+		t.Fatalf("MsgChannelQuote emote failed: %v", err)
+	}
+
+	_, _, err = m.MsgUserQuote(t.Context(), "@bob:example.org", "", "$ev-emote-1", false, "\x01ACTION cheers\x01")
+	if err != nil {
+		t.Fatalf("MsgUserQuote emote failed: %v", err)
+	}
+
 	mu.Lock()
-	assert.Len(t, sentBody, 2)
+	assert.Len(t, sentBody, 4)
 	assert.Equal(t, string(event.MsgEmote), sentBody[0]["msgtype"])
 	assert.Equal(t, "nods", sentBody[0]["body"])
 	assert.Equal(t, string(event.MsgEmote), sentBody[1]["msgtype"])
 	assert.Equal(t, "waves back", sentBody[1]["body"])
+	assert.Equal(t, string(event.MsgEmote), sentBody[2]["msgtype"])
+	assert.Equal(t, "agrees", sentBody[2]["body"])
+	assert.NotNil(t, sentBody[2]["m.relates_to"])
+	assert.Equal(t, string(event.MsgEmote), sentBody[3]["msgtype"])
+	assert.Equal(t, "cheers", sentBody[3]["body"])
+	assert.NotNil(t, sentBody[3]["m.relates_to"])
 	mu.Unlock()
 
 	lastSent := m.GetLastSentMsgs()
 	assert.NotEmpty(t, lastSent)
 	assert.NotContains(t, lastSent[len(lastSent)-1], "] : ")
+}
+
+func TestMatrixPartPreservesRoomMapsOnLeaveError(t *testing.T) {
+	syncPayload := map[string]any{
+		"next_batch": "s1",
+		"rooms": map[string]any{
+			"join": map[string]any{
+				"!stay:example.org": map[string]any{},
+			},
+		},
+	}
+
+	m, cleanup := newTestMatrixWithSync(t, syncPayload, func(w http.ResponseWriter, r *http.Request) bool {
+		if strings.HasSuffix(r.URL.Path, "/leave") {
+			http.Error(w, `{"errcode":"M_FORBIDDEN","error":"cannot leave"}`, http.StatusForbidden)
+
+			return true
+		}
+
+		return false
+	})
+	defer cleanup()
+
+	roomID := id.RoomID("!stay:example.org")
+	m.roomProgress = map[id.RoomID]*roomProgress{roomID: {pending: 1}}
+	m.pendingLimited = map[id.RoomID]string{roomID: "prev-1"}
+
+	err := m.Part(t.Context(), roomID.String())
+	if err == nil {
+		t.Fatal("expected Part to return leave error")
+	}
+
+	assert.Contains(t, m.roomProgress, roomID)
+	assert.Contains(t, m.pendingLimited, roomID)
+}
+
+func TestMatrixEventHandledRetryTrackedByLogout(t *testing.T) {
+	receiptStarted := make(chan struct{}, 1)
+	releaseReceipt := make(chan struct{})
+
+	syncPayload := map[string]any{
+		"next_batch": "s1",
+		"rooms": map[string]any{
+			"join": map[string]any{
+				"!r1:example.org": map[string]any{
+					"timeline": map[string]any{
+						"events": []map[string]any{
+							{
+								"type":             "m.room.message",
+								"event_id":         "$ev1",
+								"sender":           "@bob:example.org",
+								"origin_server_ts": int64(1700000000000),
+								"content":          map[string]any{"msgtype": "m.text", "body": "hello"},
+							},
+						},
+					},
+				},
+			},
+		},
+	}
+
+	m, cleanup := newTestMatrixWithSync(t, syncPayload, func(w http.ResponseWriter, r *http.Request) bool {
+		if strings.Contains(r.URL.Path, "/read_markers") || strings.Contains(r.URL.Path, "/receipt/") {
+			select {
+			case receiptStarted <- struct{}{}:
+			default:
+			}
+
+			select {
+			case <-releaseReceipt:
+			case <-r.Context().Done():
+			}
+
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{}`))
+
+			return true
+		}
+
+		return false
+	})
+	defer cleanup()
+
+	roomID := id.RoomID("!r1:example.org")
+	m.roomProgress = map[id.RoomID]*roomProgress{
+		roomID: {pending: 1, readWish: true},
+	}
+
+	// Simulate eventLoop draining the last pending event and spawning the tracked retry.
+	m.eventHandled(&queuedEvent{
+		room: roomID,
+		ev:   &matrixclient.Message{RoomID: roomID, EventID: "$ev1"},
+	})
+
+	select {
+	case <-receiptStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected deferred UpdateLastViewed retry to start")
+	}
+
+	// Logout cancels m.ctx and waits on m.wg before returning without racing or hanging.
+	close(releaseReceipt)
+
+	err := m.Logout(t.Context())
+	if err != nil {
+		t.Fatalf("unexpected Logout error: %v", err)
+	}
 }
 
 func TestMatrixNewAppliesUserAgentOption(t *testing.T) {
