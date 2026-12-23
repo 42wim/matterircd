@@ -450,9 +450,11 @@ func (w *WhatsApp) handlePostDeleted(msg *whatsappclient.Message) {
 		return
 	}
 
-	suppressLive := w.isOwnModifiedSuppressed(post.SenderJID)
-	post.Text = "(message deleted)"
-	w.emitChatPost(post, eventPostDeleted, suppressLive)
+	cp := *post
+	cp.Text = "(message deleted)"
+
+	suppressLive := w.isOwnModifiedSuppressed(cp.SenderJID)
+	w.emitChatPost(&cp, eventPostDeleted, suppressLive)
 }
 
 func (w *WhatsApp) isOwnModifiedSuppressed(senderJID string) bool {
@@ -540,12 +542,12 @@ func (w *WhatsApp) emitChatPost(post *whatsappclient.ChatMessage, eventType stri
 		return
 	}
 
-	text := w.composePostText(post)
-	if text == "" {
+	rawText := w.composePostText(post)
+	if rawText == "" {
 		return
 	}
 
-	text = w.appendActionSuffix(text, eventType)
+	text := w.appendActionSuffix(rawText, eventType)
 
 	waID := post.ID
 	if (eventType == eventPostEdited || eventType == eventPostDeleted) && post.TargetID != "" {
@@ -562,16 +564,16 @@ func (w *WhatsApp) emitChatPost(post *whatsappclient.ChatMessage, eventType stri
 		authorJID = post.TargetAuthorJID
 	}
 
-	w.msgMetaCache.Add(msgID, msgMeta{
-		convID:    post.ConvID,
-		waMsgID:   waID,
-		authorJID: authorJID,
-		isGroup:   post.IsGroup,
-	})
+	expiresAt := computeMessageExpiry(post.Timestamp, post.ExpiresInSeconds)
+	w.updatePostCachesForEvent(post, eventType, msgID, waID, authorJID, rawText, expiresAt)
 
-	parentID := ""
+	parentID := w.resolveChatPostParentID(post, eventType, msgID)
+	w.dispatchChatEvent(post, sender, text, msgID, parentID, eventType, suppressLive)
+}
+
+func (w *WhatsApp) resolveChatPostParentID(post *whatsappclient.ChatMessage, eventType, msgID string) string {
 	if post.Quote != nil && post.Quote.ID != "" {
-		parentID = encodeWhatsAppID(post.ConvID, post.Quote.ID)
+		parentID := encodeWhatsAppID(post.ConvID, post.Quote.ID)
 		if parentID != "" && w.msgMetaCache != nil && !w.msgMetaCache.Contains(parentID) {
 			w.msgMetaCache.Add(parentID, msgMeta{
 				convID:    post.ConvID,
@@ -580,9 +582,58 @@ func (w *WhatsApp) emitChatPost(post *whatsappclient.ChatMessage, eventType stri
 				isGroup:   post.IsGroup,
 			})
 		}
+
+		return parentID
 	}
 
-	w.dispatchChatEvent(post, sender, text, msgID, parentID, eventType, suppressLive)
+	if eventType == eventPostEdited || eventType == eventPostDeleted {
+		if existing, ok := w.history.get(post.ConvID, msgID); ok {
+			return existing.parentID
+		}
+	}
+
+	return ""
+}
+
+func (w *WhatsApp) updatePostCachesForEvent(
+	post *whatsappclient.ChatMessage,
+	eventType, msgID, waID, authorJID, text string,
+	expiresAt time.Time,
+) {
+	if eventType == eventPostDeleted {
+		if w.msgMetaCache != nil {
+			w.msgMetaCache.Remove(msgID)
+		}
+
+		if w.msgLastSentCache != nil {
+			w.msgLastSentCache.Remove(msgID)
+		}
+
+		return
+	}
+
+	if w.msgMetaCache != nil {
+		if existing, ok := w.msgMetaCache.Peek(msgID); ok && expiresAt.IsZero() {
+			expiresAt = existing.expiresAt
+		}
+
+		w.msgMetaCache.Add(msgID, msgMeta{
+			convID:    post.ConvID,
+			waMsgID:   waID,
+			authorJID: authorJID,
+			isGroup:   post.IsGroup,
+			expiresAt: expiresAt,
+		})
+	}
+
+	if eventType == eventPostEdited && w.msgLastSentCache != nil {
+		if prev, ok := w.msgLastSentCache.Peek(msgID); ok {
+			w.msgLastSentCache.Add(msgID, lastSentEntry{
+				text:      text,
+				expiresAt: prev.expiresAt,
+			})
+		}
+	}
 }
 
 func (w *WhatsApp) appendActionSuffix(text, eventType string) string {

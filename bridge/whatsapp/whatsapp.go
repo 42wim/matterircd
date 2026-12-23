@@ -46,7 +46,7 @@ type WhatsApp struct {
 
 	unregisterReloadHook func()
 
-	msgLastSentCache *lru.Cache[string, string]
+	msgLastSentCache *lru.Cache[string, lastSentEntry]
 	msgMetaCache     *lru.Cache[string, msgMeta]
 	history          *historyStore
 
@@ -190,7 +190,7 @@ func New(
 		lastTyping:     make(map[string]time.Time),
 	}
 
-	w.msgLastSentCache, _ = lru.New[string, string](128)
+	w.msgLastSentCache, _ = lru.New[string, lastSentEntry](128)
 	w.msgMetaCache, _ = lru.New[string, msgMeta](msgMetaCacheSize)
 
 	account := strings.TrimSpace(cred.Login)
@@ -673,20 +673,26 @@ func (w *WhatsApp) recordSentMessage(post *whatsappclient.ChatMessage, fallbackC
 		id = post.ID
 	}
 
+	createAt := post.Timestamp
+	if createAt == 0 {
+		createAt = time.Now().UnixMilli()
+	}
+
+	expiresAt := computeMessageExpiry(createAt, post.ExpiresInSeconds)
+
 	w.msgMetaCache.Add(id, msgMeta{
 		convID:    convID,
 		waMsgID:   post.ID,
 		authorJID: authorJID,
 		isGroup:   isGroup,
+		expiresAt: expiresAt,
 	})
-	w.msgLastSentCache.Add(id, text)
+	w.msgLastSentCache.Add(id, lastSentEntry{
+		text:      text,
+		expiresAt: expiresAt,
+	})
 
 	if me != nil {
-		createAt := post.Timestamp
-		if createAt == 0 {
-			createAt = time.Now().UnixMilli()
-		}
-
 		var ev *bridge.Event
 		if isGroup {
 			ev = &bridge.Event{
@@ -726,6 +732,7 @@ func (w *WhatsApp) recordSentMessage(post *whatsappclient.ChatMessage, fallbackC
 			text:      text,
 			authorJID: authorJID,
 			createAt:  createAt,
+			expiresAt: expiresAt,
 		})
 	}
 
@@ -747,16 +754,40 @@ func (w *WhatsApp) buildQuote(convID, rawPostID string) (*whatsappclient.Quote, 
 		AuthorJID: meta.authorJID,
 	}
 
-	if w.wc != nil {
-		if cached := w.wc.GetCachedMessage(meta.convID, meta.waMsgID); cached != nil {
-			q.Text = cached.Text
+	if cached := w.getNonExpiredCachedMessage(meta.convID, meta.waMsgID); cached != nil {
+		q.Text = cached.Text
+		if q.AuthorJID == "" {
+			q.AuthorJID = cached.SenderJID
+		}
+	}
+
+	if q.Text == "" {
+		if entry, found := w.history.get(meta.convID, encodeWhatsAppID(meta.convID, meta.waMsgID)); found {
+			q.Text = entry.text
 			if q.AuthorJID == "" {
-				q.AuthorJID = cached.SenderJID
+				q.AuthorJID = entry.authorJID
 			}
 		}
 	}
 
 	return q, nil
+}
+
+func (w *WhatsApp) getNonExpiredCachedMessage(convID, waMsgID string) *whatsappclient.ChatMessage {
+	if w.wc == nil {
+		return nil
+	}
+
+	cached := w.wc.GetCachedMessage(convID, waMsgID)
+	if cached == nil {
+		return nil
+	}
+
+	if exp := computeMessageExpiry(cached.Timestamp, cached.ExpiresInSeconds); !exp.IsZero() && time.Now().After(exp) {
+		return nil
+	}
+
+	return cached
 }
 
 func (w *WhatsApp) resolvePostMeta(rawPostID string) (msgMeta, bool) {
@@ -765,7 +796,18 @@ func (w *WhatsApp) resolvePostMeta(rawPostID string) (msgMeta, bool) {
 		return msgMeta{}, false
 	}
 
-	return w.msgMetaCache.Get(clean)
+	meta, ok := w.msgMetaCache.Get(clean)
+	if !ok {
+		return msgMeta{}, false
+	}
+
+	if !meta.expiresAt.IsZero() && time.Now().After(meta.expiresAt) {
+		w.msgMetaCache.Remove(clean)
+
+		return msgMeta{}, false
+	}
+
+	return meta, true
 }
 
 func (w *WhatsApp) GetMe() *bridge.UserInfo {
@@ -1377,8 +1419,13 @@ func (w *WhatsApp) ModifyPost(ctx context.Context, msgID, text string) error {
 		Mentions: mentions,
 	}
 
-	if cached := w.wc.GetCachedMessage(meta.convID, meta.waMsgID); cached != nil {
+	if cached := w.getNonExpiredCachedMessage(meta.convID, meta.waMsgID); cached != nil {
 		opts.Quote = cached.Quote
+	} else if entry, found := w.history.get(meta.convID, encodeWhatsAppID(meta.convID, meta.waMsgID)); found && entry.parentID != "" {
+		q, qErr := w.buildQuote(meta.convID, entry.parentID)
+		if qErr == nil {
+			opts.Quote = q
+		}
 	}
 
 	_, err := w.wc.EditMessage(ctx, meta.convID, meta.isGroup, meta.waMsgID, body, opts)
@@ -1406,12 +1453,33 @@ func (w *WhatsApp) updateLocalHistory(meta msgMeta, text, eventType string) {
 		id = meta.waMsgID
 	}
 
+	parentID := w.lookupParentID(meta, id)
+	rawText := text
 	text = w.appendActionSuffix(text, eventType)
 	now := time.Now().UnixMilli()
+	ev := w.buildLocalModifiedEvent(meta, me, id, parentID, text, eventType, now)
 
-	var ev *bridge.Event
+	if w.history != nil {
+		w.history.update(meta.convID, historyEntry{
+			event:     cloneBridgeEvent(ev),
+			msgID:     id,
+			parentID:  parentID,
+			text:      text,
+			authorJID: meta.authorJID,
+			createAt:  now,
+		})
+	}
+
+	w.syncLocalModifiedCaches(id, rawText, eventType)
+
+	if !w.cfg.WhatsApp().DisableShowOwnModified {
+		w.sendEvent(ev)
+	}
+}
+
+func (w *WhatsApp) buildLocalModifiedEvent(meta msgMeta, me *bridge.UserInfo, id, parentID, text, eventType string, now int64) *bridge.Event {
 	if meta.isGroup {
-		ev = &bridge.Event{
+		return &bridge.Event{
 			Type: eventChannelMessage,
 			Data: &bridge.ChannelMessageEvent{
 				Text:        text,
@@ -1419,38 +1487,62 @@ func (w *WhatsApp) updateLocalHistory(meta msgMeta, text, eventType string) {
 				Sender:      me,
 				ChannelType: "G",
 				MessageID:   id,
+				ParentID:    parentID,
 				Event:       eventType,
 				CreateAt:    now,
 			},
 		}
-	} else {
-		receiver := w.GetUser(w.ctx, meta.convID)
-		ev = &bridge.Event{
-			Type: eventDirectMessage,
-			Data: &bridge.DirectMessageEvent{
-				Text:      text,
-				ChannelID: meta.convID,
-				Sender:    me,
-				Receiver:  receiver,
-				MessageID: id,
-				Event:     eventType,
-				CreateAt:  now,
-			},
+	}
+
+	receiver := w.GetUser(w.ctx, meta.convID)
+
+	return &bridge.Event{
+		Type: eventDirectMessage,
+		Data: &bridge.DirectMessageEvent{
+			Text:      text,
+			ChannelID: meta.convID,
+			Sender:    me,
+			Receiver:  receiver,
+			MessageID: id,
+			ParentID:  parentID,
+			Event:     eventType,
+			CreateAt:  now,
+		},
+	}
+}
+
+func (w *WhatsApp) lookupParentID(meta msgMeta, id string) string {
+	if existing, found := w.history.get(meta.convID, id); found && existing.parentID != "" {
+		return existing.parentID
+	}
+
+	if cached := w.getNonExpiredCachedMessage(meta.convID, meta.waMsgID); cached != nil && cached.Quote != nil && cached.Quote.ID != "" {
+		return encodeWhatsAppID(meta.convID, cached.Quote.ID)
+	}
+
+	return ""
+}
+
+func (w *WhatsApp) syncLocalModifiedCaches(id, rawText, eventType string) {
+	if eventType == eventPostDeleted {
+		if w.msgMetaCache != nil {
+			w.msgMetaCache.Remove(id)
 		}
+
+		if w.msgLastSentCache != nil {
+			w.msgLastSentCache.Remove(id)
+		}
+
+		return
 	}
 
-	if w.history != nil {
-		w.history.update(meta.convID, historyEntry{
-			event:     cloneBridgeEvent(ev),
-			msgID:     id,
-			text:      text,
-			authorJID: meta.authorJID,
-			createAt:  now,
-		})
-	}
-
-	if !w.cfg.WhatsApp().DisableShowOwnModified {
-		w.sendEvent(ev)
+	if eventType == eventPostEdited && w.msgLastSentCache != nil {
+		if prev, ok := w.msgLastSentCache.Peek(id); ok {
+			w.msgLastSentCache.Add(id, lastSentEntry{
+				text:      rawText,
+				expiresAt: prev.expiresAt,
+			})
+		}
 	}
 }
 
@@ -1468,11 +1560,18 @@ func (w *WhatsApp) GetPost(ctx context.Context, channelID, postID string) (*brid
 		ID: encodeWhatsAppID(meta.convID, meta.waMsgID),
 	}
 
-	if w.wc != nil {
-		if cached := w.wc.GetCachedMessage(meta.convID, meta.waMsgID); cached != nil {
-			qp.Text = w.formatIncomingBody(cached)
-			if cached.SenderJID != "" {
-				qp.Author = w.GetUser(ctx, cached.SenderJID)
+	if cached := w.getNonExpiredCachedMessage(meta.convID, meta.waMsgID); cached != nil {
+		qp.Text = w.formatIncomingBody(cached)
+		if cached.SenderJID != "" {
+			qp.Author = w.GetUser(ctx, cached.SenderJID)
+		}
+	}
+
+	if qp.Text == "" {
+		if entry, found := w.history.get(meta.convID, qp.ID); found {
+			qp.Text = entry.text
+			if qp.Author == nil && entry.authorJID != "" {
+				qp.Author = w.GetUser(ctx, entry.authorJID)
 			}
 		}
 	}
@@ -1624,13 +1723,23 @@ func (w *WhatsApp) GetLastSentMsgs() []string {
 		return nil
 	}
 
+	now := time.Now()
 	keys := w.msgLastSentCache.Keys()
 	out := make([]string, 0, len(keys))
 
 	for _, k := range keys {
-		if v, ok := w.msgLastSentCache.Peek(k); ok {
-			out = append(out, "[@@"+k+"] "+v)
+		v, ok := w.msgLastSentCache.Peek(k)
+		if !ok {
+			continue
 		}
+
+		if !v.expiresAt.IsZero() && now.After(v.expiresAt) {
+			w.msgLastSentCache.Remove(k)
+
+			continue
+		}
+
+		out = append(out, "[@@"+k+"] "+v.text)
 	}
 
 	return out

@@ -36,10 +36,9 @@ type convHistory struct {
 // historyStore is an in-memory bounded ring buffer per WhatsApp conversation
 // with disappearing-message TTL eviction. No message contents are written to disk.
 type historyStore struct {
-	mu            sync.RWMutex
-	maxPerConv    int
-	convs         map[string]*convHistory
-	pendingExpiry map[string]time.Time
+	mu         sync.RWMutex
+	maxPerConv int
+	convs      map[string]*convHistory
 }
 
 func newHistoryStore(maxPerConv int) *historyStore {
@@ -48,9 +47,8 @@ func newHistoryStore(maxPerConv int) *historyStore {
 	}
 
 	return &historyStore{
-		maxPerConv:    maxPerConv,
-		convs:         make(map[string]*convHistory),
-		pendingExpiry: make(map[string]time.Time),
+		maxPerConv: maxPerConv,
+		convs:      make(map[string]*convHistory),
 	}
 }
 
@@ -61,8 +59,33 @@ func (h *historyStore) clear() {
 
 	h.mu.Lock()
 	clear(h.convs)
-	clear(h.pendingExpiry)
 	h.mu.Unlock()
+}
+
+func (h *historyStore) get(convID, msgID string) (historyEntry, bool) {
+	if h == nil || convID == "" || msgID == "" {
+		return historyEntry{}, false
+	}
+
+	now := time.Now()
+
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
+	ch, ok := h.convs[convID]
+	if !ok {
+		return historyEntry{}, false
+	}
+
+	ch.entries = pruneExpired(ch.entries, now)
+
+	for _, e := range ch.entries {
+		if e.msgID == msgID {
+			return e, true
+		}
+	}
+
+	return historyEntry{}, false
 }
 
 func (h *historyStore) add(convID string, entry historyEntry) {
@@ -74,13 +97,6 @@ func (h *historyStore) add(convID string, entry historyEntry) {
 
 	h.mu.Lock()
 	defer h.mu.Unlock()
-
-	if entry.expiresAt.IsZero() && entry.msgID != "" {
-		if exp, ok := h.pendingExpiry[entry.msgID]; ok {
-			entry.expiresAt = exp
-			delete(h.pendingExpiry, entry.msgID)
-		}
-	}
 
 	if entry.isExpired(now) {
 		return
@@ -101,11 +117,23 @@ func (h *historyStore) add(convID string, entry historyEntry) {
 
 	// Update existing entry in-place on edit/delete so scrollback reflects the latest text,
 	// preserving disappearing-message TTL and parentID when omitted by the update.
-	if updateEntry(ch.entries, entry) {
+	if updated, keyChanged := updateEntry(ch.entries, entry); updated {
+		if keyChanged {
+			slices.SortFunc(ch.entries, compareHistoryEntry)
+		}
+
 		return
 	}
 
-	ch.entries = append(ch.entries, entry)
+	// Keep entries sorted chronologically by (createAt, msgID), with an O(1)
+	// append fast path for in-order deliveries.
+	if len(ch.entries) == 0 || compareHistoryEntry(ch.entries[len(ch.entries)-1], entry) <= 0 {
+		ch.entries = append(ch.entries, entry)
+	} else {
+		idx, _ := slices.BinarySearchFunc(ch.entries, entry, compareHistoryEntry)
+		ch.entries = slices.Insert(ch.entries, idx, entry)
+	}
+
 	if len(ch.entries) > h.maxPerConv {
 		evict := len(ch.entries) - h.maxPerConv
 		clear(ch.entries[:evict])
@@ -131,7 +159,11 @@ func (h *historyStore) update(convID string, entry historyEntry) {
 	}
 
 	ch.entries = pruneExpired(ch.entries, now)
-	if updateEntry(ch.entries, entry) {
+	if updated, keyChanged := updateEntry(ch.entries, entry); updated {
+		if keyChanged {
+			slices.SortFunc(ch.entries, compareHistoryEntry)
+		}
+
 		ch.updated = now
 	}
 }
@@ -222,16 +254,23 @@ func (h *historyStore) getThread(postID string) []*bridge.Event {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 
-	out := make([]*bridge.Event, 0)
+	var matches []historyEntry
 
 	for _, ch := range h.convs {
 		ch.entries = pruneExpired(ch.entries, now)
 
 		for _, e := range ch.entries {
 			if e.msgID == postID || e.parentID == postID {
-				out = append(out, cloneBridgeEvent(e.event))
+				matches = append(matches, e)
 			}
 		}
+	}
+
+	slices.SortFunc(matches, compareHistoryEntry)
+
+	out := make([]*bridge.Event, 0, len(matches))
+	for _, m := range matches {
+		out = append(out, cloneBridgeEvent(m.event))
 	}
 
 	return out
@@ -248,34 +287,19 @@ func (h *historyStore) search(query string) []*bridge.Event {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 
-	type match struct {
-		createAt int64
-		event    *bridge.Event
-	}
-
-	var matches []match
+	var matches []historyEntry
 
 	for _, ch := range h.convs {
 		ch.entries = pruneExpired(ch.entries, now)
 
 		for _, e := range ch.entries {
 			if strings.Contains(strings.ToLower(e.text), q) {
-				matches = append(matches, match{createAt: e.createAt, event: e.event})
+				matches = append(matches, e)
 			}
 		}
 	}
 
-	slices.SortFunc(matches, func(a, b match) int {
-		if a.createAt < b.createAt {
-			return -1
-		}
-
-		if a.createAt > b.createAt {
-			return 1
-		}
-
-		return 0
-	})
+	slices.SortFunc(matches, compareHistoryEntry)
 
 	out := make([]*bridge.Event, 0, len(matches))
 	for _, m := range matches {
@@ -323,9 +347,21 @@ func cloneBridgeEvent(ev *bridge.Event) *bridge.Event {
 	return &cp
 }
 
-func updateEntry(entries []historyEntry, entry historyEntry) bool {
+func compareHistoryEntry(a, b historyEntry) int {
+	if a.createAt < b.createAt {
+		return -1
+	}
+
+	if a.createAt > b.createAt {
+		return 1
+	}
+
+	return strings.Compare(a.msgID, b.msgID)
+}
+
+func updateEntry(entries []historyEntry, entry historyEntry) (bool, bool) {
 	if entry.msgID == "" {
-		return false
+		return false, false
 	}
 
 	for i := range entries {
@@ -343,18 +379,21 @@ func updateEntry(entries []historyEntry, entry historyEntry) bool {
 			preserveEventParentID(entry.event, existing.parentID)
 		}
 
+		keyChanged := false
+
 		if existing.createAt > 0 {
 			entry.createAt = existing.createAt
+			preserveEventCreateAt(entry.event, existing.event)
+		} else if entry.createAt != existing.createAt {
+			keyChanged = true
 		}
-
-		preserveEventCreateAt(entry.event, existing.event)
 
 		entries[i] = entry
 
-		return true
+		return true, keyChanged
 	}
 
-	return false
+	return false, false
 }
 
 func preserveEventCreateAt(dst, src *bridge.Event) {
