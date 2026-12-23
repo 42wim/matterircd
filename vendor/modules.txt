@@ -142,7 +142,7 @@ github.com/matterbridge/matrixclient/e2ee
 # github.com/matterbridge/matterclient v0.0.0-20261223031642-a4f1ac3b4bc7
 ## explicit; go 1.26.2
 github.com/matterbridge/matterclient
-# github.com/matterbridge/msteamsclient v0.0.0-20261221053513-215e99ae0129
+# github.com/matterbridge/msteamsclient v0.0.0-20261223040824-41fca45211c7
 ## explicit; go 1.26.2
 github.com/matterbridge/msteamsclient
 # github.com/matterbridge/rocketchatclient v0.0.0-20261222183107-5590d956dc6e
