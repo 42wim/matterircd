@@ -603,7 +603,7 @@ func TestSlackUserProfileAndStatusEvents(t *testing.T) {
 	assert.Equal(t, "status_change", statusEv.Type)
 
 	// GetUserByUsername resolves dot-sanitized DisplayName/RealName and userByNick mappings.
-	s.userByNick["Custom.Nick"] = "U1"
+	s.claimSlackNick("U1", "Custom.Nick")
 
 	byCustom := s.GetUserByUsername(context.Background(), "custom.nick")
 	if assert.NotNil(t, byCustom) {
