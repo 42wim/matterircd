@@ -1325,15 +1325,11 @@ func (c *Client) emitIncomingChatMessage(msg *ChatMessage, prevTopic string, has
 	evType := EventPosted
 	if isEdit || msg.EditAt > 0 {
 		evType = EventPostEdited
-	} else if msg.ID != "" && c.emittedPostedCache != nil {
-		if c.emittedPostedCache.Contains(msg.ID) {
-			return
-		}
-
-		c.emittedPostedCache.Add(msg.ID, struct{}{})
+	} else if c.isEmittedPosted(msg.ID) {
+		return
 	}
 
-	c.emitMessage(&Message{
+	emitted := c.emitMessage(&Message{
 		Type:      evType,
 		Channel:   msg.ConversationID,
 		UserID:    msg.FromID,
@@ -1342,6 +1338,20 @@ func (c *Client) emitIncomingChatMessage(msg *ChatMessage, prevTopic string, has
 		Post:      msg,
 		Timestamp: timeFromMillis(msg.CreateAt),
 	})
+
+	if emitted && evType == EventPosted {
+		c.recordEmittedPosted(msg.ID)
+	}
+}
+
+func (c *Client) isEmittedPosted(msgID string) bool {
+	return msgID != "" && c.emittedPostedCache != nil && c.emittedPostedCache.Contains(msgID)
+}
+
+func (c *Client) recordEmittedPosted(msgID string) {
+	if msgID != "" && c.emittedPostedCache != nil {
+		c.emittedPostedCache.Add(msgID, struct{}{})
+	}
 }
 
 func (c *Client) handleMessageDeletedBody(ev *protoEvent, body *protoEventBody) {
@@ -1811,15 +1821,18 @@ func (c *Client) pollFallbackTick(ctx context.Context, lastSeen map[string]time.
 	}
 }
 
-func (c *Client) emitMessage(msg *Message) {
+func (c *Client) emitMessage(msg *Message) bool {
 	if msg == nil {
-		return
+		return false
 	}
 
 	select {
 	case c.MessageChan <- msg:
+		return true
 	default:
 		c.logger.Warnf("MessageChan full; dropping %s event", msg.Type)
+
+		return false
 	}
 }
 

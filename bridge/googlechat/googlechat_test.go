@@ -85,6 +85,12 @@ func TestGoogleChatLogoutOrderingAndCallbackGuards(t *testing.T) {
 	// Late EventConnected or OnWsConnect/OnWsDisconnect after Logout must be ignored.
 	g.handleConnected()
 	assert.False(t, g.connected.Load())
+	assert.False(t, g.Connected())
+
+	// Even if a concurrent handleConnected flips connected=true after loggedOut=true,
+	// Connected() must still report false.
+	g.connected.Store(true)
+	assert.False(t, g.Connected())
 
 	gc.OnWsConnect()
 	gc.OnWsDisconnect(errors.New("transient disconnect"))
@@ -292,5 +298,79 @@ func TestGoogleChatHasCustomStatusCacheOnlyAndActivityRefresher(t *testing.T) {
 	err := uninit.RefreshActivity(t.Context())
 	if err == nil {
 		t.Fatal("expected error from RefreshActivity when client is nil")
+	}
+}
+
+func TestGoogleChatHandleMemberChangeUsesRebuiltNicks(t *testing.T) {
+	evCh := make(chan *bridge.Event, 4)
+	gc := googlechatclient.New(googlechatclient.Credentials{})
+	_ = gc.Logout(t.Context())
+
+	gc.CacheUser(&googlechatclient.User{ID: "u-200", DisplayName: "Alex"})
+	gc.CacheUser(&googlechatclient.User{ID: "u-100", DisplayName: "Alex"})
+
+	g := &GoogleChat{
+		gc:        gc,
+		ctx:       t.Context(),
+		eventChan: evCh,
+		chanByID:  make(map[string]string),
+		idByChan:  make(map[string]string),
+		nickByID:  map[string]string{"u-200": "alex"},
+		idByNick:  map[string]string{"alex": "u-200"},
+	}
+
+	g.handleMemberChange(&googlechatclient.Message{
+		Channel: "space/AAA",
+		UserID:  "u-200",
+		Members: []string{"u-100"},
+	}, true)
+
+	select {
+	case ev := <-evCh:
+		addEv, ok := ev.Data.(*bridge.ChannelAddEvent)
+		if !ok {
+			t.Fatalf("expected ChannelAddEvent, got %T", ev.Data)
+		}
+
+		if len(addEv.Added) != 1 || addEv.Adder == nil {
+			t.Fatalf("unexpected ChannelAddEvent payload: %+v", addEv)
+		}
+
+		// After deterministic ID-sorted rebuild, "u-100" owns "alex" and "u-200" gets the suffix.
+		assert.Equal(t, g.nickForUserID("u-100"), addEv.Added[0].Nick)
+		assert.Equal(t, g.nickForUserID("u-200"), addEv.Adder.Nick)
+		assert.Equal(t, "alex", addEv.Added[0].Nick)
+		assert.NotEqual(t, "alex", addEv.Adder.Nick)
+	default:
+		t.Fatal("expected channel_add event")
+	}
+}
+
+func TestGoogleChatIRCChannelNameSkipsRebuildForMissingChannel(t *testing.T) {
+	evCh := make(chan *bridge.Event, 4)
+	gc := googlechatclient.New(googlechatclient.Credentials{})
+	_ = gc.Logout(t.Context())
+
+	g := &GoogleChat{
+		gc:        gc,
+		ctx:       t.Context(),
+		eventChan: evCh,
+		chanByID:  map[string]string{"space/existing": "existing"},
+		idByChan:  map[string]string{"existing": "space/existing"},
+		nickByID:  make(map[string]string),
+		idByNick:  make(map[string]string),
+	}
+
+	// Missing channel returns raw ID without invoking rebuildNames (which would clear chanByID).
+	assert.Equal(t, "space/missing", g.ircChannelName("space/missing"))
+	assert.Equal(t, "existing", g.chanByID["space/existing"])
+
+	// handleConversationUpdate on a missing channel emits no event.
+	g.handleConversationUpdate(&googlechatclient.Message{Channel: "space/missing"})
+
+	select {
+	case ev := <-evCh:
+		t.Fatalf("expected no event for missing conversation, got %+v", ev)
+	default:
 	}
 }
