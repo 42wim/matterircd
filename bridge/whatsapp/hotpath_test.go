@@ -226,7 +226,7 @@ func newTestWhatsApp(t *testing.T, tomlCfg ...string) (*WhatsApp, *whatsappclien
 	wc.CacheUser(wc.User)
 
 	metaCache, _ := lru.New[string, msgMeta](64)
-	lastSent, _ := lru.New[string, string](16)
+	lastSent, _ := lru.New[string, lastSentEntry](16)
 
 	w := &WhatsApp{
 		wc:               wc,
@@ -387,7 +387,7 @@ func TestWhatsAppLogoutWaitsForWorkersEmitsEventAndPurgesCaches(t *testing.T) {
 
 	// Seed every in-memory cache so Logout cache purging is verified.
 	w.msgMetaCache.Add("k1", msgMeta{convID: "c1", waMsgID: "m1"})
-	w.msgLastSentCache.Add("m1", "hello")
+	w.msgLastSentCache.Add("m1", lastSentEntry{text: "hello"})
 	w.history.add("c1", historyEntry{
 		event:    &bridge.Event{Type: eventChannelMessage, Data: &bridge.ChannelMessageEvent{ChannelID: "c1", Text: "hi"}},
 		msgID:    "m1",
@@ -702,4 +702,243 @@ func TestWhatsAppPreLoginAuthExpiredClientOutdatedAndPostLogoutSuppression(t *te
 		assert.Equal(t, int32(0), disconnectCalls.Load())
 		assert.Empty(t, drainBridgeEvents(w.eventChan))
 	})
+}
+
+func TestWhatsAppEditDeleteParentIDAndCacheEviction(t *testing.T) {
+	w, wc := newTestWhatsApp(t)
+	w.initialLoginDone.Store(true)
+
+	const convID = "g1@g.us"
+
+	parentID := encodeWhatsAppID(convID, "WA_PARENT")
+	replyPost := &whatsappclient.ChatMessage{
+		ID:        "WA_REPLY",
+		ConvID:    convID,
+		IsGroup:   true,
+		SenderJID: "me@s.whatsapp.net",
+		Timestamp: time.Now().UnixMilli(),
+	}
+
+	replyID := w.recordSentMessage(replyPost, convID, true, "initial reply", parentID)
+	meta, ok := w.resolvePostMeta(replyID)
+	assert.True(t, ok)
+
+	// Local edit must preserve ParentID on emitted live event and update msgLastSentCache.
+	w.updateLocalHistory(meta, "edited reply", eventPostEdited)
+
+	evs := drainBridgeEvents(w.eventChan)
+	if len(evs) != 1 {
+		t.Fatalf("expected 1 live edit event, got %d", len(evs))
+	}
+
+	chEv, ok := evs[0].Data.(*bridge.ChannelMessageEvent)
+	if !ok {
+		t.Fatalf("expected *bridge.ChannelMessageEvent, got %T", evs[0].Data)
+	}
+
+	assert.Equal(t, parentID, chEv.ParentID)
+	assert.Equal(t, []string{"[@@" + replyID + "] edited reply"}, w.GetLastSentMsgs())
+
+	// Local delete must preserve ParentID on emitted live event and evict both caches.
+	w.updateLocalHistory(meta, "(message deleted)", eventPostDeleted)
+
+	evs = drainBridgeEvents(w.eventChan)
+	if len(evs) != 1 {
+		t.Fatalf("expected 1 live delete event, got %d", len(evs))
+	}
+
+	chEv, ok = evs[0].Data.(*bridge.ChannelMessageEvent)
+	if !ok {
+		t.Fatalf("expected *bridge.ChannelMessageEvent, got %T", evs[0].Data)
+	}
+
+	assert.Equal(t, parentID, chEv.ParentID)
+	assert.False(t, w.msgMetaCache.Contains(replyID))
+	assert.Empty(t, w.GetLastSentMsgs())
+
+	// Inbound EventPostDeleted must not mutate caller's ChatMessage, must preserve ParentID,
+	// and must evict (never re-add) deleted message IDs from caches.
+	wc.CacheUser(&whatsappclient.User{JID: "alice@s.whatsapp.net", ContactName: "Alice"})
+
+	origPost := &whatsappclient.ChatMessage{
+		ID:        "WA_INBOUND",
+		ConvID:    convID,
+		IsGroup:   true,
+		SenderJID: "alice@s.whatsapp.net",
+		Text:      "inbound reply",
+		Timestamp: time.Now().UnixMilli(),
+		Quote:     &whatsappclient.Quote{ID: "WA_PARENT", AuthorJID: "me@s.whatsapp.net"},
+	}
+	w.dispatchClientMessage(&whatsappclient.Message{Type: whatsappclient.EventPosted, Post: origPost})
+	_ = drainBridgeEvents(w.eventChan)
+
+	inboundID := encodeWhatsAppID(convID, "WA_INBOUND")
+	assert.True(t, w.msgMetaCache.Contains(inboundID))
+
+	delPost := &whatsappclient.ChatMessage{
+		ID:              "WA_DEL_EVT",
+		TargetID:        "WA_INBOUND",
+		TargetAuthorJID: "alice@s.whatsapp.net",
+		ConvID:          convID,
+		IsGroup:         true,
+		SenderJID:       "alice@s.whatsapp.net",
+		Text:            "original caller text",
+		Timestamp:       time.Now().UnixMilli(),
+	}
+	w.dispatchClientMessage(&whatsappclient.Message{Type: whatsappclient.EventPostDeleted, Post: delPost})
+
+	assert.Equal(t, "original caller text", delPost.Text, "handlePostDeleted must not mutate caller's ChatMessage")
+	assert.False(t, w.msgMetaCache.Contains(inboundID), "handlePostDeleted must evict deleted ID rather than re-caching it")
+
+	evs = drainBridgeEvents(w.eventChan)
+	if len(evs) != 1 {
+		t.Fatalf("expected 1 inbound delete event, got %d", len(evs))
+	}
+
+	chEv, ok = evs[0].Data.(*bridge.ChannelMessageEvent)
+	if !ok {
+		t.Fatalf("expected *bridge.ChannelMessageEvent, got %T", evs[0].Data)
+	}
+
+	assert.Equal(t, parentID, chEv.ParentID)
+}
+
+func TestWhatsAppGetPostBuildQuoteHistoryFallbackAndTTL(t *testing.T) {
+	w, wc := newTestWhatsApp(t)
+	wc.CacheUser(&whatsappclient.User{JID: "alice@s.whatsapp.net", ContactName: "Alice"})
+
+	const convID = "g1@g.us"
+
+	// Message absent from wc.msgCache but present in w.history must still resolve in GetPost and buildQuote.
+	msgID := encodeWhatsAppID(convID, "WA_HIST_ONLY")
+	w.msgMetaCache.Add(msgID, msgMeta{
+		convID:  convID,
+		waMsgID: "WA_HIST_ONLY",
+		isGroup: true,
+	})
+	w.history.add(convID, historyEntry{
+		event: &bridge.Event{
+			Type: eventChannelMessage,
+			Data: &bridge.ChannelMessageEvent{ChannelID: convID, MessageID: msgID, Text: "from history"},
+		},
+		msgID:     msgID,
+		text:      "from history",
+		authorJID: "alice@s.whatsapp.net",
+		createAt:  time.Now().UnixMilli(),
+	})
+
+	qp, err := w.GetPost(w.ctx, convID, msgID)
+	if err != nil {
+		t.Fatalf("GetPost history fallback failed: %v", err)
+	}
+
+	assert.Equal(t, "from history", qp.Text)
+
+	if qp.Author == nil || qp.Author.User != "alice@s.whatsapp.net" {
+		t.Fatalf("expected author alice from history fallback, got %+v", qp.Author)
+	}
+
+	q, err := w.buildQuote(convID, msgID)
+	if err != nil {
+		t.Fatalf("buildQuote history fallback failed: %v", err)
+	}
+
+	assert.Equal(t, "from history", q.Text)
+	assert.Equal(t, "alice@s.whatsapp.net", q.AuthorJID)
+
+	// Expired disappearing message must be evicted from msgLastSentCache and rejected by GetPost/buildQuote.
+	expiredID := w.recordSentMessage(&whatsappclient.ChatMessage{
+		ID:               "WA_EXPIRED",
+		ConvID:           convID,
+		IsGroup:          true,
+		SenderJID:        "me@s.whatsapp.net",
+		Timestamp:        time.Now().Add(-10 * time.Second).UnixMilli(),
+		ExpiresInSeconds: 1,
+	}, convID, true, "secret ephemeral", "")
+
+	assert.Empty(t, w.GetLastSentMsgs())
+	assert.False(t, w.msgLastSentCache.Contains(expiredID))
+
+	_, err = w.GetPost(w.ctx, convID, expiredID)
+	if err == nil {
+		t.Fatal("expected GetPost to reject expired disappearing message")
+	}
+
+	_, err = w.buildQuote(convID, expiredID)
+	if err == nil {
+		t.Fatal("expected buildQuote to reject expired disappearing message")
+	}
+
+	// Non-expired disappearing message remains visible across caches and preserves TTL on edits.
+	liveID := w.recordSentMessage(&whatsappclient.ChatMessage{
+		ID:               "WA_LIVE_TTL",
+		ConvID:           convID,
+		IsGroup:          true,
+		SenderJID:        "me@s.whatsapp.net",
+		Timestamp:        time.Now().UnixMilli(),
+		ExpiresInSeconds: 3600,
+	}, convID, true, "live ephemeral", "")
+
+	assert.Equal(t, []string{"[@@" + liveID + "] live ephemeral"}, w.GetLastSentMsgs())
+
+	qp, err = w.GetPost(w.ctx, convID, liveID)
+	if err != nil {
+		t.Fatalf("GetPost for live disappearing message failed: %v", err)
+	}
+
+	assert.Equal(t, "live ephemeral", qp.Text)
+}
+
+func TestWhatsAppHistoryChronologicalSortingAndTieBreaking(t *testing.T) {
+	h := newHistoryStore(3)
+
+	addMsg := func(convID, msgID, parentID, text string, createAt int64) {
+		h.add(convID, historyEntry{
+			event: &bridge.Event{
+				Type: eventChannelMessage,
+				Data: &bridge.ChannelMessageEvent{
+					ChannelID: convID,
+					MessageID: msgID,
+					ParentID:  parentID,
+					Text:      text,
+					CreateAt:  createAt,
+				},
+			},
+			msgID:    msgID,
+			parentID: parentID,
+			text:     text,
+			createAt: createAt,
+		})
+	}
+
+	// Insert out of order with equal-timestamp tie and exceed maxPerConv=3:
+	// oldest entry (ts=100) must be evicted, keeping (200, "a"), (200, "b"), (300, "c").
+	addMsg("c1", "c", "", "msg c", 300)
+	addMsg("c1", "b", "root", "msg b", 200)
+	addMsg("c1", "old", "", "msg old", 100)
+	addMsg("c1", "a", "root", "msg a", 200)
+
+	extractIDs := func(evs []*bridge.Event) []string {
+		ids := make([]string, 0, len(evs))
+		for _, ev := range evs {
+			d, ok := ev.Data.(*bridge.ChannelMessageEvent)
+			if !ok {
+				t.Fatalf("expected *bridge.ChannelMessageEvent, got %T", ev.Data)
+			}
+
+			ids = append(ids, d.MessageID)
+		}
+
+		return ids
+	}
+
+	assert.Equal(t, []string{"a", "b", "c"}, extractIDs(h.getRecent("c1", 10)))
+	assert.Equal(t, []string{"a", "b", "c"}, extractIDs(h.getSince("c1", 150)))
+
+	// Cross-conversation thread and search results must be deterministically sorted by (createAt, msgID).
+	addMsg("c2", "root", "", "msg root", 150)
+	addMsg("c2", "z", "root", "msg z", 200)
+
+	assert.Equal(t, []string{"root", "a", "b", "z"}, extractIDs(h.getThread("root")))
+	assert.Equal(t, []string{"root", "a", "b", "z", "c"}, extractIDs(h.search("msg")))
 }

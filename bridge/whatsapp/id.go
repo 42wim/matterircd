@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/base32"
 	"strings"
+	"time"
 )
 
 const (
@@ -19,6 +20,12 @@ type msgMeta struct {
 	waMsgID   string
 	authorJID string
 	isGroup   bool
+	expiresAt time.Time
+}
+
+type lastSentEntry struct {
+	text      string
+	expiresAt time.Time
 }
 
 // encodeWhatsAppID hashes a (convID, waMsgID) pair into a deterministic
