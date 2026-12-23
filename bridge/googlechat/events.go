@@ -361,6 +361,7 @@ func (g *GoogleChat) handleMemberChange(msg *googlechatclient.Message, added boo
 	}
 
 	g.batchResolveUsers(g.ctx, msg.UserID, msg.Members)
+	g.rebuildNames()
 
 	actor := g.userInfoFromCache(msg.UserID)
 	users := make([]*bridge.UserInfo, 0, len(msg.Members))
@@ -374,8 +375,6 @@ func (g *GoogleChat) handleMemberChange(msg *googlechatclient.Message, added boo
 	if len(users) == 0 {
 		return
 	}
-
-	g.rebuildNames()
 
 	ts := msg.Timestamp.UnixMilli()
 	if added {
@@ -411,7 +410,7 @@ func (g *GoogleChat) handleConversationUpdate(msg *googlechatclient.Message) {
 	g.rebuildNames()
 
 	conv := g.gc.GetChannel(msg.Channel)
-	if conv == nil {
+	if conv == nil || conv.IsHidden {
 		return
 	}
 

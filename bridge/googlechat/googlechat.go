@@ -435,7 +435,7 @@ func (g *GoogleChat) FormatterConfig() *config.FormatterConfig {
 }
 
 func (g *GoogleChat) Connected() bool {
-	return g.connected.Load() && !g.authExpired.Load()
+	return g.connected.Load() && !g.authExpired.Load() && !g.loggedOut.Load()
 }
 
 func (g *GoogleChat) GetPostSizeLimit() int {

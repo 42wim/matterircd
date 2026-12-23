@@ -134,7 +134,10 @@ func (c *Client) sendMessage(ctx context.Context, convID, text string, quote *Qu
 	msg := c.extractSentMessageFromTopic(topic, convID, localID, bodyText)
 	c.recordSentIDs(msg.ID, localID)
 	c.cachePost(msg)
-	c.touchConversation(convID, msg.CreateAt)
+
+	if c.touchConversation(convID, msg.CreateAt) {
+		c.subscribeGroup(ctx, ref)
+	}
 
 	return cloneChatMessage(msg), nil
 }
@@ -213,7 +216,10 @@ func (c *Client) sendMessageThread(ctx context.Context, convID, topicID, text st
 
 	c.recordSentIDs(msg.ID, localID)
 	c.cachePost(msg)
-	c.touchConversation(convID, msg.CreateAt)
+
+	if c.touchConversation(convID, msg.CreateAt) {
+		c.subscribeGroup(ctx, ref)
+	}
 
 	return cloneChatMessage(msg), nil
 }

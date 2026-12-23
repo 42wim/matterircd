@@ -344,20 +344,26 @@ func applyReadStateToConv(conv *Conversation, rs *protoGroupReadState) {
 	}
 }
 
-func (c *Client) touchConversation(convID string, postAtMs int64) {
+func (c *Client) touchConversation(convID string, postAtMs int64) bool {
 	if convID == "" {
-		return
+		return false
 	}
 
 	c.Users.mu.Lock()
 	defer c.Users.mu.Unlock()
 
 	if conv := c.Users.conversations[convID]; conv != nil {
+		wasHidden := conv.IsHidden
 		conv.IsHidden = false
+
 		if postAtMs > conv.LastPostAt {
 			conv.LastPostAt = postAtMs
 		}
+
+		return wasHidden
 	}
+
+	return false
 }
 
 func classifyConversationType(isDM bool, attrType int32, members []string, myID string) ConversationType {
@@ -701,11 +707,15 @@ func (c *Client) GetDMConversationID(userID string) string {
 			continue
 		}
 
-		if userID == myID && conv.Type == ConversationSelfNote {
-			return conv.ID
+		if userID == myID {
+			if conv.Type == ConversationSelfNote {
+				return conv.ID
+			}
+
+			continue
 		}
 
-		if conv.Type != ConversationDM {
+		if conv.IsHidden || conv.Type != ConversationDM {
 			continue
 		}
 

@@ -136,6 +136,15 @@ func (g *GoogleChat) ircChannelName(convID string) string {
 		return name
 	}
 
+	if g.gc == nil {
+		return convID
+	}
+
+	conv := g.gc.GetChannel(convID)
+	if conv == nil || conv.IsHidden {
+		return convID
+	}
+
 	g.rebuildNames()
 
 	g.namesMu.RLock()
