@@ -15,6 +15,11 @@ func newTransport(o *options) *http.Transport {
 		timeout = defaultDialTimeout
 	}
 
+	respHeaderTimeout := 30 * time.Second
+	if o.httpTimeout > 0 {
+		respHeaderTimeout = o.httpTimeout
+	}
+
 	return &http.Transport{
 		TLSClientConfig: &tls.Config{
 			InsecureSkipVerify: o.skipTLSVerify, //nolint:gosec
@@ -30,7 +35,7 @@ func newTransport(o *options) *http.Transport {
 		IdleConnTimeout:       120 * time.Second,
 		TLSHandshakeTimeout:   timeout,
 		ExpectContinueTimeout: 1 * time.Second,
-		ResponseHeaderTimeout: 30 * time.Second,
+		ResponseHeaderTimeout: respHeaderTimeout,
 		HTTP2: &http.HTTP2Config{
 			SendPingTimeout: 45 * time.Second,
 			PingTimeout:     15 * time.Second,

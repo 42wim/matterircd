@@ -62,13 +62,19 @@ type RocketChat struct {
 	ctx    context.Context //nolint:containedctx
 	cancel context.CancelFunc
 
-	initDone chan struct{}
-	readyCh  chan struct{}
+	initDone  chan struct{}
+	readyOnce sync.Once
 
 	connected   atomic.Bool
 	authExpired atomic.Bool
+	loggedOut   atomic.Bool
 	ready       atomic.Bool
 	usersReady  atomic.Bool
+
+	reconnectMu       sync.Mutex
+	reconnectRunning  bool
+	reconnectPending  bool
+	reconnectDowntime time.Duration
 
 	msgRoomCache     *lru.Cache[string, string]
 	msgTextCache     *lru.Cache[string, string]
@@ -94,7 +100,10 @@ type roomSnapshot struct {
 
 // New authenticates with Rocket.Chat, starts the DDP event loop, and returns a bridge.Bridger.
 func New(ctx context.Context, cfg *config.Config, cred bridge.Credentials, eventChan chan *bridge.Event, onConnect func(), onWsDisconnect ...func(error)) (bridge.Bridger, *rocketchatclient.Client, error) {
-	rcCfg := cfg.RocketChat()
+	runtimeCfg := cfg.Current()
+	applyBridgeLogLevel(runtimeCfg)
+
+	rcCfg := &runtimeCfg.RocketChat
 
 	server := cmp.Or(cred.Server, rcCfg.DefaultServer)
 	if server == "" {
@@ -110,20 +119,13 @@ func New(ctx context.Context, cfg *config.Config, cred bridge.Credentials, event
 		ctx:       bridgeCtx,
 		cancel:    cancel,
 		initDone:  make(chan struct{}),
-		readyCh:   make(chan struct{}),
 	}
 
 	r.initCaches()
 
 	defer close(r.initDone)
 
-	opts := []rocketchatclient.Option{
-		rocketchatclient.WithOnDisconnect(r.disconnectHandler(onWsDisconnect)),
-		rocketchatclient.WithReconnectMessageSyncLimit(reconnectSyncLimit(rcCfg)),
-	}
-	if config.UserAgent != "" {
-		opts = append(opts, rocketchatclient.WithUserAgent(config.UserAgent))
-	}
+	opts := r.buildClientOptions(runtimeCfg, onWsDisconnect)
 
 	rcCred := rocketchatclient.Credentials{
 		Server:        server,
@@ -146,11 +148,30 @@ func New(ctx context.Context, cfg *config.Config, cred bridge.Credentials, event
 	r.host = parseServerHost(rc.BaseURL())
 
 	setLogLevels := makeLogLevelSetter(rc)
-	setLogLevels(cfg.Current())
 	r.unregisterReloadHook = cfg.RegisterReloadHook(setLogLevels)
 	r.connected.Store(true)
 
 	return r, rc, nil
+}
+
+func (r *RocketChat) buildClientOptions(runtimeCfg *config.RuntimeConfig, onWsDisconnect []func(error)) []rocketchatclient.Option {
+	clientLogLevel, apiLogLevel := resolveClientLogLevels(runtimeCfg)
+
+	opts := []rocketchatclient.Option{
+		rocketchatclient.WithOnDisconnect(r.disconnectHandler(onWsDisconnect)),
+		rocketchatclient.WithReconnectMessageSyncLimit(reconnectSyncLimit(&runtimeCfg.RocketChat)),
+		rocketchatclient.WithLogLevel(clientLogLevel),
+		rocketchatclient.WithLogAPICalls(apiLogLevel),
+	}
+	if runtimeCfg.ClientTimeout > 0 {
+		opts = append(opts, rocketchatclient.WithTimeout(time.Duration(runtimeCfg.ClientTimeout)*time.Second))
+	}
+
+	if config.UserAgent != "" {
+		opts = append(opts, rocketchatclient.WithUserAgent(config.UserAgent))
+	}
+
+	return opts
 }
 
 func (r *RocketChat) initCaches() {
@@ -170,6 +191,10 @@ func (r *RocketChat) disconnectHandler(onWsDisconnect []func(error)) func(error)
 	}
 
 	return func(err error) {
+		if r.loggedOut.Load() {
+			return
+		}
+
 		if errors.Is(err, rocketchatclient.ErrAuthExpired) {
 			r.authExpired.Store(true)
 			r.connected.Store(false)
@@ -199,34 +224,45 @@ func reconnectSyncLimit(rcCfg *config.RocketChatConfig) time.Duration {
 	return defaultHeavySyncThreshold
 }
 
+func applyBridgeLogLevel(runtimeCfg *config.RuntimeConfig) {
+	switch {
+	case runtimeCfg.Trace:
+		logger.Logger.SetLevel(logrus.TraceLevel)
+	case runtimeCfg.Debug:
+		logger.Logger.SetLevel(logrus.DebugLevel)
+	default:
+		logger.Logger.SetLevel(logrus.InfoLevel)
+	}
+}
+
+func resolveClientLogLevels(runtimeCfg *config.RuntimeConfig) (string, string) {
+	clientLevel := "info"
+
+	if runtimeCfg.RocketChat.ClientLogLevel != "" {
+		logger.Infof("enabling rocketchatclient logging: level: %s", runtimeCfg.RocketChat.ClientLogLevel)
+		clientLevel = strings.ToLower(runtimeCfg.RocketChat.ClientLogLevel)
+	}
+
+	apiLevel := "error"
+
+	if runtimeCfg.Profiling {
+		if runtimeCfg.Trace {
+			apiLevel = "trace"
+		} else if runtimeCfg.Debug {
+			apiLevel = "warn"
+		}
+	}
+
+	return clientLevel, apiLevel
+}
+
 func makeLogLevelSetter(rc *rocketchatclient.Client) func(*config.RuntimeConfig) {
 	return func(runtimeCfg *config.RuntimeConfig) {
-		switch {
-		case runtimeCfg.Trace:
-			logger.Logger.SetLevel(logrus.TraceLevel)
-		case runtimeCfg.Debug:
-			logger.Logger.SetLevel(logrus.DebugLevel)
-		default:
-			logger.Logger.SetLevel(logrus.InfoLevel)
-		}
+		applyBridgeLogLevel(runtimeCfg)
 
-		rc.SetLogLevel("info")
-
-		if runtimeCfg.RocketChat.ClientLogLevel != "" {
-			logger.Infof("enabling rocketchatclient logging: level: %s", runtimeCfg.RocketChat.ClientLogLevel)
-			rc.SetLogLevel(strings.ToLower(runtimeCfg.RocketChat.ClientLogLevel))
-		}
-
-		rc.SetLogAPICalls("error")
-
-		if runtimeCfg.Profiling {
-			if runtimeCfg.Trace {
-				rc.SetLogAPICalls("trace")
-			} else if runtimeCfg.Debug {
-				rc.SetLogAPICalls("warn")
-			}
-		}
-
+		clientLevel, apiLevel := resolveClientLogLevels(runtimeCfg)
+		rc.SetLogLevel(clientLevel)
+		rc.SetLogAPICalls(apiLevel)
 		rc.SetReconnectMessageSyncLimit(reconnectSyncLimit(&runtimeCfg.RocketChat))
 	}
 }
@@ -239,17 +275,29 @@ func (r *RocketChat) Ready() {
 		return
 	}
 
-	if r.rc == nil {
+	if r.rc == nil || r.loggedOut.Load() || r.ctx.Err() != nil {
 		return
 	}
 
-	r.seedRoomMeta()
-	r.ready.Store(true)
-	close(r.readyCh)
+	r.readyOnce.Do(func() {
+		r.seedRoomMeta()
 
-	if r.onConnect != nil {
-		go r.onConnect()
-	}
+		if r.loggedOut.Load() || r.ctx.Err() != nil {
+			return
+		}
+
+		r.ready.Store(true)
+
+		if r.onConnect != nil {
+			go func() {
+				if r.loggedOut.Load() || r.ctx.Err() != nil {
+					return
+				}
+
+				r.onConnect()
+			}()
+		}
+	})
 }
 
 func (r *RocketChat) seedRoomMeta() {
@@ -281,6 +329,10 @@ func (r *RocketChat) UsersPartial() (bool, int) {
 
 // OnUsersLoaded implements rocketchatclient.UsersLoadedHandler.
 func (r *RocketChat) OnUsersLoaded() {
+	if r.loggedOut.Load() || r.ctx.Err() != nil {
+		return
+	}
+
 	r.usersReady.Store(true)
 	r.sendEvent(&bridge.Event{
 		Type: "users_loaded",
@@ -290,7 +342,7 @@ func (r *RocketChat) OnUsersLoaded() {
 
 // OnReconnect implements rocketchatclient.ReconnectHandler.
 func (r *RocketChat) OnReconnect(downtime time.Duration) {
-	if !r.ready.Load() || r.ctx.Err() != nil {
+	if !r.ready.Load() || r.loggedOut.Load() || r.ctx.Err() != nil {
 		return
 	}
 
@@ -324,14 +376,49 @@ func (r *RocketChat) OnReconnect(downtime time.Duration) {
 		return
 	}
 
-	go func() {
+	r.scheduleHeavyReconnect(downtime)
+}
+
+func (r *RocketChat) scheduleHeavyReconnect(downtime time.Duration) {
+	r.reconnectMu.Lock()
+	r.reconnectDowntime = max(r.reconnectDowntime, downtime)
+
+	if r.reconnectRunning {
+		r.reconnectPending = true
+		r.reconnectMu.Unlock()
+
+		return
+	}
+
+	r.reconnectRunning = true
+	r.reconnectMu.Unlock()
+
+	go r.runHeavyReconnect()
+}
+
+func (r *RocketChat) runHeavyReconnect() {
+	for {
+		r.reconnectMu.Lock()
+		downtime := r.reconnectDowntime
+		r.reconnectDowntime = 0
+		r.reconnectPending = false
+		r.reconnectMu.Unlock()
+
+		if r.loggedOut.Load() || r.ctx.Err() != nil {
+			r.finishHeavyReconnect()
+
+			return
+		}
+
 		if r.rc != nil {
 			err := r.rc.RefreshRoomsAndSubs(r.ctx)
 			if err != nil {
 				logger.Debugf("rocketchat reconnect room refresh failed: %v", err)
 			}
 
-			if r.ctx.Err() != nil {
+			if r.loggedOut.Load() || r.ctx.Err() != nil {
+				r.finishHeavyReconnect()
+
 				return
 			}
 
@@ -341,7 +428,24 @@ func (r *RocketChat) OnReconnect(downtime time.Duration) {
 		logger.Infof("rocketchat sync recovered after %s, triggering channel synchronization", downtime.Round(time.Second))
 
 		r.onConnect()
-	}()
+
+		r.reconnectMu.Lock()
+		if !r.reconnectPending || r.loggedOut.Load() || r.ctx.Err() != nil {
+			r.reconnectRunning = false
+			r.reconnectPending = false
+			r.reconnectMu.Unlock()
+
+			return
+		}
+		r.reconnectMu.Unlock()
+	}
+}
+
+func (r *RocketChat) finishHeavyReconnect() {
+	r.reconnectMu.Lock()
+	r.reconnectRunning = false
+	r.reconnectPending = false
+	r.reconnectMu.Unlock()
 }
 
 // OnMessage implements rocketchatclient.Handler.
@@ -360,9 +464,9 @@ func (r *RocketChat) OnMessage(msg *rocketchatclient.Message) {
 
 	room, ok := r.rc.Room(msg.RoomID)
 	isDM := ok && r.isOneToOneDM(room)
-	text, msgType := r.formatIncomingText(msg, isDM)
+	text, msgType := r.formatIncomingText(r.ctx, msg, isDM)
 	files := r.extractFiles(msg)
-	sender := r.senderInfo(msg.User)
+	sender := r.senderInfo(r.ctx, msg.User)
 	createAt := msg.Timestamp.Time.UnixMilli()
 
 	if text != "" || len(files) == 0 {
@@ -380,7 +484,7 @@ func (r *RocketChat) OnEdit(msg *rocketchatclient.Message) {
 		return
 	}
 
-	sender := r.senderInfo(msg.User)
+	sender := r.senderInfo(r.ctx, msg.User)
 	rcCfg := r.cfg.RocketChat()
 
 	r.msgParentCache.Remove(msg.ID)
@@ -392,7 +496,7 @@ func (r *RocketChat) OnEdit(msg *rocketchatclient.Message) {
 
 	room, ok := r.rc.Room(msg.RoomID)
 	isDM := ok && r.isOneToOneDM(room)
-	text, msgType := r.formatIncomingText(msg, isDM)
+	text, msgType := r.formatIncomingText(r.ctx, msg, isDM)
 
 	text = utils.AppendMessageSuffix(text, utils.FormatActionSuffix(utils.SuffixEdited, rcCfg.Formatter.Unicode))
 
@@ -430,7 +534,7 @@ func (r *RocketChat) OnDelete(roomID, msgID string) {
 
 	var sender *bridge.UserInfo
 	if hasAuthor {
-		sender = r.senderInfo(authorRef)
+		sender = r.senderInfo(r.ctx, authorRef)
 	} else {
 		sender = &bridge.UserInfo{
 			Nick:  protocolName,
@@ -462,7 +566,7 @@ func (r *RocketChat) OnReaction(ev *rocketchatclient.ReactionEvent) {
 
 	var text string
 	if !rcCfg.HideReplies && !rcCfg.HideReactions {
-		text = r.withParentPrefix(ev.MessageID, "")
+		text = r.withParentPrefix(r.ctx, ev.MessageID, "")
 	}
 
 	emoji := strings.Trim(ev.Emoji, ":")
@@ -474,7 +578,7 @@ func (r *RocketChat) OnReaction(ev *rocketchatclient.ReactionEvent) {
 	)
 
 	if ok && r.isOneToOneDM(room) {
-		receiver = r.dmReceiver(room, sender)
+		receiver = r.dmReceiver(r.ctx, room, sender)
 		chType = "D"
 	} else {
 		chType = r.channelType(room)
@@ -513,6 +617,10 @@ func (r *RocketChat) emitReaction(ev *rocketchatclient.ReactionEvent, sender, re
 const handlerCallTimeout = 10 * time.Second
 
 func (r *RocketChat) getUserBounded(userID string) *bridge.UserInfo {
+	return r.getUserBoundedCtx(r.ctx, userID)
+}
+
+func (r *RocketChat) getUserBoundedCtx(ctx context.Context, userID string) *bridge.UserInfo {
 	if userID == "" {
 		return nil
 	}
@@ -521,10 +629,10 @@ func (r *RocketChat) getUserBounded(userID string) *bridge.UserInfo {
 		return r.toBridgeUser(u)
 	}
 
-	ctx, cancel := context.WithTimeout(r.ctx, handlerCallTimeout)
+	callCtx, cancel := context.WithTimeout(ctx, handlerCallTimeout)
 	defer cancel()
 
-	return r.GetUser(ctx, userID)
+	return r.GetUser(callCtx, userID)
 }
 
 func (r *RocketChat) getUserByUsernameBounded(username string) *bridge.UserInfo {
@@ -735,7 +843,12 @@ func (r *RocketChat) OnTyping(roomID, username string) {
 		return
 	}
 
-	sender := r.getUserByUsernameBounded(username)
+	u, ok := r.rc.UserByUsername(username)
+	if !ok {
+		return
+	}
+
+	sender := r.toBridgeUser(u)
 	if sender == nil || sender.Me {
 		return
 	}
@@ -789,10 +902,10 @@ func (r *RocketChat) OnInvite(inv *rocketchatclient.Invitation) {
 	})
 }
 
-func (r *RocketChat) dmReceiver(room *rocketchatclient.Room, sender *bridge.UserInfo) *bridge.UserInfo {
+func (r *RocketChat) dmReceiver(ctx context.Context, room *rocketchatclient.Room, sender *bridge.UserInfo) *bridge.UserInfo {
 	receiver := r.GetMe()
 	if sender != nil && sender.Me {
-		if peer := r.dmPeer(room); peer != nil {
+		if peer := r.dmPeer(ctx, room); peer != nil {
 			receiver = peer
 		}
 	}
@@ -812,7 +925,7 @@ func (r *RocketChat) dispatchText(roomID, msgID, parentID, eventType, msgType, t
 			Data: &bridge.DirectMessageEvent{
 				Text:      text,
 				ChannelID: roomID,
-				Receiver:  r.dmReceiver(room, sender),
+				Receiver:  r.dmReceiver(r.ctx, room, sender),
 				Sender:    sender,
 				MessageID: msgID,
 				Event:     eventType,
@@ -853,7 +966,7 @@ func (r *RocketChat) dispatchFiles(roomID, msgID, parentID string, files []*brid
 		channelType = "D"
 
 		if sender != nil && sender.Me {
-			if peer := r.dmPeer(room); peer != nil {
+			if peer := r.dmPeer(r.ctx, room); peer != nil {
 				receiver = peer
 			}
 		}
@@ -878,7 +991,7 @@ func (r *RocketChat) dispatchFiles(roomID, msgID, parentID string, files []*brid
 	})
 }
 
-func (r *RocketChat) formatIncomingText(msg *rocketchatclient.Message, isDM bool) (string, string) {
+func (r *RocketChat) formatIncomingText(ctx context.Context, msg *rocketchatclient.Message, isDM bool) (string, string) {
 	text := r.rawIncomingText(msg)
 	rcCfg := r.cfg.RocketChat()
 
@@ -887,7 +1000,7 @@ func (r *RocketChat) formatIncomingText(msg *rocketchatclient.Message, isDM bool
 	}
 
 	if !rcCfg.HideReplies && msg.ThreadID != "" {
-		text = r.withParentPrefix(msg.ThreadID, text)
+		text = r.withParentPrefix(ctx, msg.ThreadID, text)
 	}
 
 	if msg.Type == "me" && text != "" {
@@ -1291,7 +1404,7 @@ func (r *RocketChat) shortText(text string) string {
 	return line
 }
 
-func (r *RocketChat) withParentPrefix(parentID, text string) string {
+func (r *RocketChat) withParentPrefix(ctx context.Context, parentID, text string) string {
 	if parentID == "" {
 		return text
 	}
@@ -1300,16 +1413,16 @@ func (r *RocketChat) withParentPrefix(parentID, text string) string {
 		return strings.TrimRight(text, "\n") + cached
 	}
 
-	ctx, cancel := context.WithTimeout(r.ctx, handlerCallTimeout)
+	callCtx, cancel := context.WithTimeout(ctx, handlerCallTimeout)
 	defer cancel()
 
-	parentMsg, err := r.rc.ResolveMessage(ctx, parentID)
+	parentMsg, err := r.rc.ResolveMessage(callCtx, parentID)
 	if err != nil || parentMsg == nil {
 		return text
 	}
 
 	nick := cmp.Or(parentMsg.User.Username, parentMsg.User.ID)
-	if u := r.senderInfo(parentMsg.User); u != nil && u.Nick != "" {
+	if u := r.senderInfo(callCtx, parentMsg.User); u != nil && u.Nick != "" {
 		nick = u.Nick
 	}
 
@@ -1356,7 +1469,7 @@ func (r *RocketChat) formatSummary(msg string, maxLen int, uncounted string) str
 }
 
 func (r *RocketChat) sendEvent(ev *bridge.Event) {
-	if !r.ready.Load() {
+	if !r.ready.Load() || r.loggedOut.Load() {
 		return
 	}
 
@@ -1366,9 +1479,9 @@ func (r *RocketChat) sendEvent(ev *bridge.Event) {
 	}
 }
 
-func (r *RocketChat) senderInfo(ref rocketchatclient.UserRef) *bridge.UserInfo {
+func (r *RocketChat) senderInfo(ctx context.Context, ref rocketchatclient.UserRef) *bridge.UserInfo {
 	if ref.ID != "" {
-		if u := r.getUserBounded(ref.ID); u != nil {
+		if u := r.getUserBoundedCtx(ctx, ref.ID); u != nil {
 			return u
 		}
 	}
@@ -1686,11 +1799,18 @@ func (r *RocketChat) toChannelInfo(room *rocketchatclient.Room) *bridge.ChannelI
 }
 
 func (r *RocketChat) dmPeerID(room *rocketchatclient.Room) (string, bool) {
+	return r.dmPeerIDFor(room, r.rc.UserID())
+}
+
+func (r *RocketChat) dmPeerIDFor(room *rocketchatclient.Room, meID string) (string, bool) {
 	if !r.isOneToOneDM(room) {
 		return "", false
 	}
 
-	meID := r.rc.UserID()
+	if meID == "" {
+		meID = r.rc.UserID()
+	}
+
 	if isSelfDMRoom(room, meID) {
 		return meID, true
 	}
@@ -1708,7 +1828,7 @@ func (r *RocketChat) dmPeerID(room *rocketchatclient.Room) (string, bool) {
 	return "", false
 }
 
-func (r *RocketChat) dmPeer(room *rocketchatclient.Room) *bridge.UserInfo {
+func (r *RocketChat) dmPeer(ctx context.Context, room *rocketchatclient.Room) *bridge.UserInfo {
 	peerID, ok := r.dmPeerID(room)
 	if !ok {
 		return nil
@@ -1718,7 +1838,7 @@ func (r *RocketChat) dmPeer(room *rocketchatclient.Room) *bridge.UserInfo {
 		return r.GetMe()
 	}
 
-	return r.getUserBounded(peerID)
+	return r.getUserBoundedCtx(ctx, peerID)
 }
 
 func (r *RocketChat) Protocol() string {
@@ -1726,11 +1846,12 @@ func (r *RocketChat) Protocol() string {
 }
 
 func (r *RocketChat) Connected() bool {
-	return r.connected.Load() && !r.authExpired.Load() && r.rc != nil && r.rc.Connected()
+	return r.connected.Load() && !r.authExpired.Load() && !r.loggedOut.Load() && r.rc != nil && r.rc.Connected()
 }
 
 func (r *RocketChat) Logout(ctx context.Context) error {
 	r.logoutOnce.Do(func() {
+		r.loggedOut.Store(true)
 		r.connected.Store(false)
 		r.ready.Store(false)
 		r.usersReady.Store(false)
@@ -1740,11 +1861,11 @@ func (r *RocketChat) Logout(ctx context.Context) error {
 		}
 
 		r.sendLogoutEvent(ctx)
-		// Cancel r.ctx before r.rc.Logout() so callbacks blocked on sendEvent or REST unblock cleanly.
+		// Cancel r.ctx so callbacks blocked on sendEvent or REST unblock cleanly.
 		r.cancel()
 
-		if r.rc != nil {
-			r.rc.Logout()
+		if rc := r.rc; rc != nil {
+			go rc.Logout()
 		}
 
 		r.purgeCaches()
@@ -1790,12 +1911,12 @@ func (r *RocketChat) sendLogoutEvent(ctx context.Context) {
 	}
 }
 
-func (r *RocketChat) Ping(ctx context.Context, proto ...string) error {
-	if !r.Connected() {
+func (r *RocketChat) Ping(ctx context.Context, _ ...string) error {
+	if r.rc == nil || !r.Connected() {
 		return errors.New("rocketchat: not connected")
 	}
 
-	return nil
+	return r.rc.Ping(ctx)
 }
 
 func (r *RocketChat) GetMe() *bridge.UserInfo {
@@ -2173,7 +2294,7 @@ func (r *RocketChat) GetDMUser(ctx context.Context, channelName string) *bridge.
 		return nil
 	}
 
-	return r.dmPeer(room) //nolint:contextcheck // Uses bounded bridge context for user lookup.
+	return r.dmPeer(ctx, room)
 }
 
 func (r *RocketChat) GetDMUserIDs(channelName string) (string, string, bool) {
@@ -2196,7 +2317,7 @@ func (r *RocketChat) GetDMOtherUserID(channelName, myUserID string) (string, boo
 		return "", false
 	}
 
-	return r.dmPeerID(room)
+	return r.dmPeerIDFor(room, myUserID)
 }
 
 func (r *RocketChat) IsDMChannelName(channelName string) bool {
@@ -2296,12 +2417,16 @@ func (r *RocketChat) GetPostSizeLimit() int {
 }
 
 func (r *RocketChat) GetLastSentMsgs() []string {
+	if r.msgLastSentCache == nil {
+		return nil
+	}
+
 	keys := r.msgLastSentCache.Keys()
 	out := make([]string, 0, len(keys))
 
 	for _, k := range slices.Backward(keys) {
-		if v, ok := r.msgLastSentCache.Get(k); ok {
-			out = append(out, k+" "+v)
+		if v, ok := r.msgLastSentCache.Peek(k); ok {
+			out = append(out, "[@@"+k+"] "+v)
 		}
 	}
 
@@ -2501,7 +2626,7 @@ func (r *RocketChat) GetPosts(ctx context.Context, channelID string, limit int) 
 		return []*bridge.Event{}
 	}
 
-	return r.msgsToEvents(msgs, "scrollback", 0) //nolint:contextcheck // Uses bounded bridge context inside event conversion.
+	return r.msgsToEvents(ctx, msgs, "scrollback", 0)
 }
 
 func (r *RocketChat) GetPostChannelID(ctx context.Context, postID string) string {
@@ -2574,7 +2699,7 @@ func (r *RocketChat) GetPostThread(ctx context.Context, postID string) []*bridge
 		return []*bridge.Event{}
 	}
 
-	return r.msgsToEvents(msgs, "details", 0) //nolint:contextcheck // Uses bounded bridge context inside event conversion.
+	return r.msgsToEvents(ctx, msgs, "details", 0)
 }
 
 func (r *RocketChat) GetReplayEvents(ctx context.Context, channelID string, since int64) []*bridge.Event {
@@ -2617,7 +2742,7 @@ func (r *RocketChat) historySince(ctx context.Context, channelID string, since i
 		return nil
 	}
 
-	return r.msgsToEvents(msgs, eventType, since) //nolint:contextcheck // Uses bounded bridge context inside event conversion.
+	return r.msgsToEvents(ctx, msgs, eventType, since)
 }
 
 func (r *RocketChat) SearchPosts(ctx context.Context, search string) []*bridge.Event {
@@ -2648,7 +2773,7 @@ func (r *RocketChat) SearchPosts(ctx context.Context, search string) []*bridge.E
 		return cmp.Compare(a.ID, b.ID)
 	})
 
-	return r.msgsToEvents(all, "search", 0) //nolint:contextcheck // Uses bounded bridge context inside event conversion.
+	return r.msgsToEvents(searchCtx, all, "search", 0)
 }
 
 // searchScopedChannel handles optional "#channel <query>" searches because Rocket.Chat chat.search requires a roomId.
@@ -2676,7 +2801,7 @@ func (r *RocketChat) searchScopedChannel(ctx context.Context, query string) ([]*
 		return []*bridge.Event{}, true
 	}
 
-	return r.msgsToEvents(msgs, "search", 0), true //nolint:contextcheck // Uses bounded bridge context inside event conversion.
+	return r.msgsToEvents(ctx, msgs, "search", 0), true
 }
 
 func (r *RocketChat) collectSearchMatches(ctx context.Context, roomIDs []string, query string) []rocketchatclient.Message {
@@ -2744,11 +2869,11 @@ func (r *RocketChat) searchRoomIDs() []string {
 	return roomIDs
 }
 
-func (r *RocketChat) msgsToEvents(msgs []rocketchatclient.Message, eventType string, since int64) []*bridge.Event {
+func (r *RocketChat) msgsToEvents(ctx context.Context, msgs []rocketchatclient.Message, eventType string, since int64) []*bridge.Event {
 	events := make([]*bridge.Event, 0, len(msgs))
 
 	for i := range msgs {
-		if ev := r.msgToEvent(&msgs[i], eventType, since); ev != nil {
+		if ev := r.msgToEvent(ctx, &msgs[i], eventType, since); ev != nil {
 			events = append(events, ev)
 		}
 	}
@@ -2756,7 +2881,7 @@ func (r *RocketChat) msgsToEvents(msgs []rocketchatclient.Message, eventType str
 	return events
 }
 
-func (r *RocketChat) msgToEvent(msg *rocketchatclient.Message, eventType string, since int64) *bridge.Event {
+func (r *RocketChat) msgToEvent(ctx context.Context, msg *rocketchatclient.Message, eventType string, since int64) *bridge.Event {
 	if msg == nil || msg.ID == "" || msg.RoomID == "" {
 		return nil
 	}
@@ -2774,18 +2899,18 @@ func (r *RocketChat) msgToEvent(msg *rocketchatclient.Message, eventType string,
 
 	room, ok := r.rc.Room(msg.RoomID)
 	isDM := ok && r.isOneToOneDM(room)
-	text, msgType := r.formatIncomingText(msg, isDM)
+	text, msgType := r.formatIncomingText(ctx, msg, isDM)
 	files := r.extractFiles(msg)
 
 	if text == "" && len(files) == 0 {
 		return nil
 	}
 
-	return r.buildHistoricalEvent(room, isDM, msg, eventType, msgType, text, files, createAt)
+	return r.buildHistoricalEvent(ctx, room, isDM, msg, eventType, msgType, text, files, createAt)
 }
 
-func (r *RocketChat) buildHistoricalEvent(room *rocketchatclient.Room, isDM bool, msg *rocketchatclient.Message, eventType, msgType, text string, files []*bridge.File, createAt int64) *bridge.Event {
-	sender := r.senderInfo(msg.User)
+func (r *RocketChat) buildHistoricalEvent(ctx context.Context, room *rocketchatclient.Room, isDM bool, msg *rocketchatclient.Message, eventType, msgType, text string, files []*bridge.File, createAt int64) *bridge.Event {
+	sender := r.senderInfo(ctx, msg.User)
 
 	if isDM {
 		return &bridge.Event{
@@ -2793,7 +2918,7 @@ func (r *RocketChat) buildHistoricalEvent(room *rocketchatclient.Room, isDM bool
 			Data: &bridge.DirectMessageEvent{
 				Text:      text,
 				ChannelID: msg.RoomID,
-				Receiver:  r.dmReceiver(room, sender),
+				Receiver:  r.dmReceiver(ctx, room, sender),
 				Sender:    sender,
 				Files:     files,
 				MessageID: msg.ID,
@@ -3012,7 +3137,7 @@ func (r *RocketChat) recordSent(ctx context.Context, channelID, msgID, parentID,
 	}
 
 	if !r.cfg.RocketChat().HideReplies {
-		summary = r.withParentPrefix(parentID, summary) //nolint:contextcheck // Uses bounded bridge context inside reaction formatting.
+		summary = r.withParentPrefix(ctx, parentID, summary)
 	}
 
 	r.msgLastSentCache.Add(parentID, name+": "+summary)
@@ -3063,6 +3188,8 @@ func (r *RocketChat) SetStatus(ctx context.Context, status string) error {
 
 	switch normalized {
 	case rocketchatclient.StatusOnline, rocketchatclient.StatusAway, rocketchatclient.StatusBusy, rocketchatclient.StatusOffline:
+	case "dnd":
+		normalized = rocketchatclient.StatusBusy
 	case "":
 		return errors.New("rocketchat: status is required")
 	default:

@@ -324,7 +324,7 @@ func TestRocketChatMentionsAndRichAttachments(t *testing.T) {
 
 	assert.Empty(t, rc.extractFiles(linkMsg))
 
-	text, msgType := rc.formatIncomingText(linkMsg, false)
+	text, msgType := rc.formatIncomingText(t.Context(), linkMsg, false)
 	assert.Empty(t, msgType)
 	assert.Contains(t, text, "@"+testUserAlice)
 	assert.NotContains(t, text, "@all")
@@ -1561,4 +1561,224 @@ func TestRocketChatLiveStreamSkipsUnseenThreadRootUpdate(t *testing.T) {
 	if ok {
 		assert.Equal(t, "ancient thread root", cachedRoot.Text)
 	}
+}
+
+func TestRocketChatPR4aCacheOnlyTypingAndParityFixes(t *testing.T) {
+	var (
+		userInfoCalls atomic.Int32
+		lastStatus    atomic.Value
+	)
+
+	rc, evCh, _ := newTestBridge(t, "EnableTyping = true\nClientTimeout = 17\n", func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/users.info":
+			userInfoCalls.Add(1)
+			w.WriteHeader(http.StatusNotFound)
+		case "/api/v1/users.setStatus":
+			var body struct {
+				Status string `json:"status"`
+			}
+
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			lastStatus.Store(body.Status)
+			writeJSON(t, w, map[string]any{testFieldSuccess: true})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	})
+
+	// Drain any startup events (e.g. users_loaded).
+	for len(evCh) > 0 {
+		<-evCh
+	}
+
+	// OnTyping for an uncached user must be cache-only (0 users.info HTTP calls).
+	rc.OnTyping(testGenRoomID, "uncached_typer")
+	assert.Zero(t, userInfoCalls.Load())
+	assert.Empty(t, evCh)
+
+	// OnTyping for a cached user emits a typing event.
+	rc.OnTyping(testGenRoomID, testUserAlice)
+
+	select {
+	case ev := <-evCh:
+		typingEv, ok := ev.Data.(*bridge.TypingEvent)
+		if !ok {
+			t.Fatalf("expected TypingEvent, got %T", ev.Data)
+		}
+
+		assert.Equal(t, testGenRoomID, typingEv.ChannelID)
+		assert.Equal(t, testUserAlice, typingEv.Sender.Nick)
+	case <-time.After(time.Second):
+		t.Fatal("expected TypingEvent for cached user")
+	}
+
+	// SetStatus("dnd") maps to Rocket.Chat StatusBusy rather than StatusAway.
+	err := rc.SetStatus(t.Context(), "dnd")
+	if err != nil {
+		t.Fatalf("SetStatus(dnd) failed: %v", err)
+	}
+
+	assert.Equal(t, rocketchatclient.StatusBusy, lastStatus.Load())
+
+	// Ping performs a real authenticated REST probe and respects canceled ctx.
+	err = rc.Ping(t.Context())
+	if err != nil {
+		t.Fatalf("Ping failed: %v", err)
+	}
+
+	canceledCtx, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	err = rc.Ping(canceledCtx)
+	if err == nil {
+		t.Fatal("expected Ping to fail with canceled ctx")
+	}
+
+	// GetLastSentMsgs formats [@@id] and preserves LRU order across repeated calls.
+	rc.msgLastSentCache.Add("msg11111111111111", "#general: first")
+	rc.msgLastSentCache.Add("msg22222222222222", "#general: second")
+
+	wantLastSent := []string{
+		"[@@msg22222222222222] #general: second",
+		"[@@msg11111111111111] #general: first",
+	}
+	assert.Equal(t, wantLastSent, rc.GetLastSentMsgs())
+	assert.Equal(t, wantLastSent, rc.GetLastSentMsgs())
+
+	// GetDMOtherUserID honors the caller-provided myUserID parameter.
+	otherForMe, ok := rc.GetDMOtherUserID(testDMRoomID, testUserMeID)
+	assert.True(t, ok)
+	assert.Equal(t, testUserAliceID, otherForMe)
+
+	otherForAlice, ok := rc.GetDMOtherUserID(testDMRoomID, testUserAliceID)
+	assert.True(t, ok)
+	assert.Equal(t, testUserMeID, otherForAlice)
+
+	// History conversion and GetDMUser respect caller ctx cancellation without stalling.
+	evts := rc.msgsToEvents(canceledCtx, []rocketchatclient.Message{
+		{
+			ID:        "histMsg1234567890",
+			RoomID:    testGenRoomID,
+			Text:      "reply",
+			ThreadID:  "missingParent1234",
+			User:      rocketchatclient.UserRef{ID: "uUncached", Username: "ghost"},
+			Timestamp: rocketchatclient.Timestamp{Time: time.Now()},
+		},
+	}, "replay", 0)
+	assert.Len(t, evts, 1)
+}
+
+func recordMaxConcurrent(inFlight, maxSeen *atomic.Int32) func() {
+	cur := inFlight.Add(1)
+
+	for {
+		prev := maxSeen.Load()
+		if cur <= prev || maxSeen.CompareAndSwap(prev, cur) {
+			break
+		}
+	}
+
+	return func() {
+		inFlight.Add(-1)
+	}
+}
+
+func TestRocketChatPR4aTeardownReadyReconnectAndTransientDisconnect(t *testing.T) {
+	var (
+		inFlightReconnect atomic.Int32
+		maxConcurrent     atomic.Int32
+		reconnectCalls    atomic.Int32
+		disconnectCalls   atomic.Int32
+	)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/websocket":
+			serveMockDDP(w, r)
+		case r.URL.Path == "/api/v1/logout":
+			time.Sleep(2 * time.Second)
+			writeJSON(t, w, map[string]any{testFieldSuccess: true})
+		case writeHydrateResponse(t, w, r.URL.Path):
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	cfg := loadTestConfig(t, "[rocketchat]\nForceSyncOnReconnect = true\n")
+	evCh := make(chan *bridge.Event, 32)
+	onConnectCh := make(chan struct{}, 8)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	t.Cleanup(cancel)
+
+	br, _, err := New(ctx, cfg, bridge.Credentials{Server: srv.URL, Token: testUserMeID + ":secretToken"}, evCh, func() {
+		defer recordMaxConcurrent(&inFlightReconnect, &maxConcurrent)()
+
+		reconnectCalls.Add(1)
+		time.Sleep(20 * time.Millisecond)
+
+		select {
+		case onConnectCh <- struct{}{}:
+		default:
+		}
+	}, func(error) {
+		disconnectCalls.Add(1)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	rc, ok := br.(*RocketChat)
+	if !ok {
+		t.Fatalf("expected *RocketChat, got %T", br)
+	}
+
+	select {
+	case <-onConnectCh:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for initial onConnect")
+	}
+
+	// Calling Ready a second time must not panic or invoke onConnect again.
+	callsBefore := reconnectCalls.Load()
+
+	rc.Ready()
+	time.Sleep(50 * time.Millisecond)
+	assert.Equal(t, callsBefore, reconnectCalls.Load())
+
+	// Rapid overlapping OnReconnect calls must serialize heavy syncs without concurrent overlap.
+	rc.OnReconnect(20 * time.Minute)
+	rc.OnReconnect(25 * time.Minute)
+	rc.OnReconnect(30 * time.Minute)
+
+	select {
+	case <-onConnectCh:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for serialized reconnect onConnect")
+	}
+
+	assert.Equal(t, int32(1), maxConcurrent.Load(), "heavy reconnect onConnect calls must never overlap")
+
+	// Logout returns promptly without blocking on slow server logout and suppresses post-logout callbacks.
+	start := time.Now()
+
+	err = rc.Logout(t.Context())
+	if err != nil {
+		t.Fatalf("Logout failed: %v", err)
+	}
+
+	assert.Less(t, time.Since(start), time.Second, "Logout must not block on synchronous network teardown")
+	assert.False(t, rc.Connected())
+
+	// Late Ready() after Logout must not flip ready back to true.
+	rc.Ready()
+	assert.False(t, rc.ready.Load())
+
+	// Late disconnect callback after Logout must be suppressed.
+	discBefore := disconnectCalls.Load()
+
+	rc.disconnectHandler([]func(error){func(error) { disconnectCalls.Add(1) }})(context.DeadlineExceeded)
+	assert.Equal(t, discBefore, disconnectCalls.Load())
 }
