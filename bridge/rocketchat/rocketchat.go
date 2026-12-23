@@ -248,14 +248,9 @@ func resolveClientLogLevels(runtimeCfg *config.RuntimeConfig) (string, string) {
 		clientLevel = strings.ToLower(runtimeCfg.RocketChat.ClientLogLevel)
 	}
 
-	apiLevel := "error"
-
-	if runtimeCfg.Profiling {
-		if runtimeCfg.Trace {
-			apiLevel = "trace"
-		} else if runtimeCfg.Debug {
-			apiLevel = "warn"
-		}
+	apiLevel, logAPI := runtimeCfg.ResolveClientAPILogLevel(runtimeCfg.RocketChat.ClientAPILogLevel)
+	if logAPI {
+		logger.Infof("enabling rocketchatclient API logging: level: %s", apiLevel)
 	}
 
 	return clientLevel, apiLevel

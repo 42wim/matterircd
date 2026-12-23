@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"errors"
 	"io"
 	"net"
@@ -136,4 +137,83 @@ func TestStartRetriesTransientAcceptErrorAndStopsCleanly(t *testing.T) {
 	}
 
 	assert.Equal(t, 3, ln.count(), "start() should retry transient Accept() errors before exiting on net.ErrClosed")
+}
+
+func TestResolveProtoDBFiles(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "matterircd.toml")
+
+	content := `[bridge]
+Disable = true
+LastViewedSaveFile = "matterircd-lastsaved-{protocol}.db"
+
+[mattermost]
+Disable = false
+
+[matrix]
+Disable = false
+
+[slack]
+Disable = false
+LastViewedSaveFile = "custom-slack.db"
+`
+
+	err := os.WriteFile(cfgPath, []byte(content), 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	testCfg, err := config.Load(cfgPath, pflag.NewFlagSet("test", pflag.ContinueOnError))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	files := resolveProtoDBFiles(testCfg.Current(), config.DefaultLastViewedSaveFile)
+	assert.Equal(t, map[string]string{
+		"mattermost": "matterircd-lastsaved-mattermost.db",
+		"matrix":     "matterircd-lastsaved-matrix.db",
+		"slack":      "custom-slack.db",
+	}, files)
+}
+
+func TestSetupDBReloadHookWarnsOnBridgeLastViewedChange(t *testing.T) {
+	prevLogger := logger
+	buf := &bytes.Buffer{}
+	l := logrus.New()
+	l.SetOutput(buf)
+	logger = logrus.NewEntry(l)
+
+	t.Cleanup(func() {
+		logger = prevLogger
+	})
+
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "matterircd.toml")
+
+	err := os.WriteFile(cfgPath, []byte(""), 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	testCfg, err := config.Load(cfgPath, pflag.NewFlagSet("test", pflag.ContinueOnError))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	setupDBReloadHook(testCfg)
+
+	err = os.WriteFile(cfgPath, []byte("[bridge]\nLastViewedSaveFile = \"matterircd-lastsaved-{protocol}.db\"\n"), 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	err = testCfg.Reload()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	logs := buf.String()
+	assert.Contains(t, logs, "mattermost.LastViewedSaveFile changed")
+	assert.Contains(t, logs, "matrix.LastViewedSaveFile changed")
+	assert.Contains(t, logs, "a matterircd restart is required for it to take effect")
 }

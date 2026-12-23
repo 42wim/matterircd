@@ -5195,3 +5195,63 @@ func TestReplayGateTrimsStaleHeldOnSupersedingReplay(t *testing.T) {
 	u.drainReadyReplayQueues(context.Background())
 	assert.Equal(t, []string{"arrived-during-sync1"}, captureEpoch.snapshot())
 }
+
+func TestLastViewedSaveFileReloadSendsServerNotice(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "matterircd.toml")
+
+	err := os.WriteFile(cfgPath, []byte("[bridge]\nLastViewedSaveFile = \"matterircd-lastsaved-{protocol}.db\"\n"), 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	testCfg, err := config.Load(cfgPath, pflag.NewFlagSet("test", pflag.ContinueOnError))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	rc := &recordNetConn{}
+	srv := ServerConfig{Name: "matterircd"}.Server()
+	u := NewUserBridge(rc, srv, testCfg, nil)
+	br := &replayTestBridge{protocol: serviceMatrix}
+
+	unregister := u.registerLastViewedReloadNotice(br)
+	defer unregister()
+
+	// Unchanged DB path on reload produces no notice.
+	err = testCfg.Reload()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	assert.Empty(t, rc.take())
+
+	// Changing [bridge].LastViewedSaveFile triggers an IRC server NOTICE.
+	err = os.WriteFile(cfgPath, []byte("[bridge]\nLastViewedSaveFile = \"/tmp/new-{protocol}.db\"\n"), 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	err = testCfg.Reload()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	out := rc.take()
+	assert.Contains(t, out, "NOTICE * :*** matrix.LastViewedSaveFile changed from \"matterircd-lastsaved-matrix.db\" to \"/tmp/new-matrix.db\", a matterircd restart is required for it to take effect")
+
+	// After unregistering, further reloads send no notice.
+	unregister()
+
+	err = os.WriteFile(cfgPath, []byte("[matrix]\nLastViewedSaveFile = \"/tmp/another.db\"\n"), 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	err = testCfg.Reload()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	assert.Empty(t, rc.take())
+}

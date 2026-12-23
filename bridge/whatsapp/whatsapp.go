@@ -303,17 +303,12 @@ func applyClientLogLevels(wc *whatsappclient.Client, rc *config.RuntimeConfig) {
 		wc.SetLogLevel(strings.ToLower(rc.WhatsApp.ClientLogLevel))
 	}
 
-	wc.SetLogAPICalls("error")
-
-	if rc.Profiling {
-		if rc.Trace {
-			logger.Infof("enabling whatsappclient API logging: level: trace")
-			wc.SetLogAPICalls("trace")
-		} else if rc.Debug {
-			logger.Infof("enabling whatsappclient API logging: level: warn")
-			wc.SetLogAPICalls("warn")
-		}
+	apiLogLevel, logAPI := rc.ResolveClientAPILogLevel(rc.WhatsApp.ClientAPILogLevel)
+	if logAPI {
+		logger.Infof("enabling whatsappclient API logging: level: %s", apiLogLevel)
 	}
+
+	wc.SetLogAPICalls(apiLogLevel)
 }
 
 func (w *WhatsApp) enterWorker() bool {

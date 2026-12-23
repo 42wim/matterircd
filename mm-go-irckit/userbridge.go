@@ -298,8 +298,35 @@ func (u *User) handleEventChan(ctx context.Context, eventChan <-chan *bridge.Eve
 	u.handleEventChanFor(ctx, u.currentBridge(), eventChan)
 }
 
+func (u *User) registerLastViewedReloadNotice(br bridge.Bridger) func() {
+	if u.cfg == nil || br == nil {
+		return func() {}
+	}
+
+	proto := br.Protocol()
+	if proto == "" || proto == serviceMastodon {
+		return func() {}
+	}
+
+	var lastDB atomic.Value
+
+	lastDB.Store(u.cfg.Current().EffectiveLastViewedSaveFile(proto, config.DefaultLastViewedSaveFile))
+
+	return u.cfg.RegisterReloadHook(func(newRC *config.RuntimeConfig) {
+		next := newRC.EffectiveLastViewedSaveFile(proto, config.DefaultLastViewedSaveFile)
+		prev, _ := lastDB.Swap(next).(string)
+
+		if prev != next {
+			u.sendServerNotice(fmt.Sprintf("%s.LastViewedSaveFile changed from %q to %q, a matterircd restart is required for it to take effect", proto, prev, next), proto)
+		}
+	})
+}
+
 //nolint:funlen
 func (u *User) handleEventChanFor(ctx context.Context, br bridge.Bridger, eventChan <-chan *bridge.Event) {
+	unregisterDBNotice := u.registerLastViewedReloadNotice(br)
+	defer unregisterDBNotice()
+
 	// Flush to disk every 2 minutes to prevent I/O bottlenecks
 	flushTicker := time.NewTicker(2 * time.Minute)
 	defer flushTicker.Stop()

@@ -260,17 +260,12 @@ func applyClientLogLevels(sc *signalclient.Client, rc *config.RuntimeConfig) {
 		sc.SetLogLevel(strings.ToLower(rc.Signal.ClientLogLevel))
 	}
 
-	sc.SetLogAPICalls("error")
-
-	if rc.Profiling {
-		if rc.Trace {
-			logger.Infof("enabling signalclient API logging: level: trace")
-			sc.SetLogAPICalls("trace")
-		} else if rc.Debug {
-			logger.Infof("enabling signalclient API logging: level: warn")
-			sc.SetLogAPICalls("warn")
-		}
+	apiLogLevel, logAPI := rc.ResolveClientAPILogLevel(rc.Signal.ClientAPILogLevel)
+	if logAPI {
+		logger.Infof("enabling signalclient API logging: level: %s", apiLogLevel)
 	}
+
+	sc.SetLogAPICalls(apiLogLevel)
 }
 
 func (s *Signal) enterWorker() bool {

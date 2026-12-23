@@ -352,17 +352,12 @@ func applyClientLogLevels(mc *msteamsclient.Client, rc *config.RuntimeConfig) {
 		mc.SetLogLevel(strings.ToLower(rc.MSTeams.ClientLogLevel))
 	}
 
-	mc.SetLogAPICalls("error")
-
-	if rc.Profiling {
-		if rc.Trace {
-			logger.Infof("enabling msteamsclient API logging: level: trace")
-			mc.SetLogAPICalls("trace")
-		} else if rc.Debug {
-			logger.Infof("enabling msteamsclient API logging: level: warn")
-			mc.SetLogAPICalls("warn")
-		}
+	apiLogLevel, logAPI := rc.ResolveClientAPILogLevel(rc.MSTeams.ClientAPILogLevel)
+	if logAPI {
+		logger.Infof("enabling msteamsclient API logging: level: %s", apiLogLevel)
 	}
+
+	mc.SetLogAPICalls(apiLogLevel)
 }
 
 func loadTokenState(path string) (*msteamsclient.TokenState, error) {

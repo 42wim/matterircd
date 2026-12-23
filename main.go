@@ -42,7 +42,7 @@ var (
 	LastViewedSaveDBs map[string]*bolt.DB
 )
 
-//nolint:funlen,gocyclo
+//nolint:funlen
 func main() {
 	ourlog := logrus.New()
 	ourlog.Formatter = &prefixed.TextFormatter{
@@ -145,34 +145,8 @@ func main() {
 		}
 	}
 
-	protoFiles := resolveProtoDBFiles(rc, project+"-lastsaved.db")
-
-	openedDBs := make(map[string]*bolt.DB)
-	protoDBs := make(map[string]*bolt.DB)
-
-	for proto, filePath := range protoFiles {
-		db, ok := openedDBs[filePath]
-		if !ok {
-			var openErr error
-
-			db, openErr = bolt.Open(filePath, 0o600, &bolt.Options{Timeout: 1 * time.Second})
-			if openErr != nil {
-				logger.Fatalf("Database lock failed for %s (%s): %v", filePath, proto, openErr)
-			}
-
-			openedDBs[filePath] = db
-		}
-
-		protoDBs[proto] = db
-	}
-
-	protoDBs["default"] = protoDBs["mattermost"]
-
-	defer func() {
-		for _, db := range openedDBs {
-			_ = db.Close()
-		}
-	}()
+	protoDBs, closeDBs := openProtoDBs(rc)
+	defer closeDBs()
 
 	LastViewedSaveDBs = protoDBs
 
@@ -220,58 +194,120 @@ func main() {
 	acceptWg.Wait()
 }
 
-func resolveProtoDBFiles(rc *config.RuntimeConfig, defaultFile string) map[string]string {
-	mmFile := rc.Mattermost.LastViewedSaveFile
-	if mmFile == "" {
-		mmFile = defaultFile
+var dbProtocols = []string{
+	"mattermost",
+	"matrix",
+	"slack",
+	"msteams",
+	"googlechat",
+	"rocketchat",
+	"signal",
+	"whatsapp",
+}
+
+func isProtocolDisabled(rc *config.RuntimeConfig, proto string) bool {
+	if rc == nil {
+		return false
 	}
 
-	fallback := func(path string) string {
-		if path == "" {
-			return mmFile
+	switch proto {
+	case "mattermost":
+		return rc.Mattermost.Bridge.Disable
+	case "matrix":
+		return rc.Matrix.Bridge.Disable
+	case "slack":
+		return rc.Slack.Bridge.Disable
+	case "msteams":
+		return rc.MSTeams.Bridge.Disable
+	case "googlechat":
+		return rc.GoogleChat.Bridge.Disable
+	case "rocketchat":
+		return rc.RocketChat.Bridge.Disable
+	case "signal":
+		return rc.Signal.Bridge.Disable
+	case "whatsapp":
+		return rc.WhatsApp.Bridge.Disable
+	default:
+		return false
+	}
+}
+
+func openProtoDBs(rc *config.RuntimeConfig) (map[string]*bolt.DB, func()) {
+	protoFiles := resolveProtoDBFiles(rc, config.DefaultLastViewedSaveFile)
+
+	openedDBs := make(map[string]*bolt.DB)
+	protoDBs := make(map[string]*bolt.DB)
+
+	for proto, filePath := range protoFiles {
+		db, ok := openedDBs[filePath]
+		if !ok {
+			var openErr error
+
+			db, openErr = bolt.Open(filePath, 0o600, &bolt.Options{Timeout: 1 * time.Second})
+			if openErr != nil {
+				logger.Fatalf("Database lock failed for %s (%s): %v", filePath, proto, openErr)
+			}
+
+			openedDBs[filePath] = db
 		}
 
-		return path
+		protoDBs[proto] = db
 	}
 
-	return map[string]string{
-		"mattermost": mmFile,
-		"matrix":     fallback(rc.Matrix.LastViewedSaveFile),
-		"slack":      fallback(rc.Slack.LastViewedSaveFile),
-		"msteams":    fallback(rc.MSTeams.LastViewedSaveFile),
-		"googlechat": fallback(rc.GoogleChat.LastViewedSaveFile),
-		"rocketchat": fallback(rc.RocketChat.LastViewedSaveFile),
-		"signal":     fallback(rc.Signal.LastViewedSaveFile),
-		"whatsapp":   fallback(rc.WhatsApp.LastViewedSaveFile),
+	if db, ok := protoDBs["mattermost"]; ok {
+		protoDBs["default"] = db
+	} else {
+		for _, proto := range dbProtocols {
+			if db, ok := protoDBs[proto]; ok {
+				protoDBs["default"] = db
+
+				break
+			}
+		}
 	}
+
+	cleanup := func() {
+		for _, db := range openedDBs {
+			_ = db.Close()
+		}
+	}
+
+	return protoDBs, cleanup
+}
+
+func resolveProtoDBFiles(rc *config.RuntimeConfig, defaultFile string) map[string]string {
+	files := make(map[string]string, len(dbProtocols))
+
+	for _, proto := range dbProtocols {
+		if isProtocolDisabled(rc, proto) {
+			continue
+		}
+
+		files[proto] = rc.EffectiveLastViewedSaveFile(proto, defaultFile)
+	}
+
+	return files
 }
 
 func setupDBReloadHook(cfg *config.Config) {
 	type dbWatcher struct {
 		name string
-		get  func(*config.RuntimeConfig) string
 		last atomic.Value
 	}
 
-	watchers := []*dbWatcher{
-		{name: "mattermost", get: func(rc *config.RuntimeConfig) string { return rc.Mattermost.LastViewedSaveFile }},
-		{name: "matrix", get: func(rc *config.RuntimeConfig) string { return rc.Matrix.LastViewedSaveFile }},
-		{name: "slack", get: func(rc *config.RuntimeConfig) string { return rc.Slack.LastViewedSaveFile }},
-		{name: "msteams", get: func(rc *config.RuntimeConfig) string { return rc.MSTeams.LastViewedSaveFile }},
-		{name: "googlechat", get: func(rc *config.RuntimeConfig) string { return rc.GoogleChat.LastViewedSaveFile }},
-		{name: "rocketchat", get: func(rc *config.RuntimeConfig) string { return rc.RocketChat.LastViewedSaveFile }},
-		{name: "signal", get: func(rc *config.RuntimeConfig) string { return rc.Signal.LastViewedSaveFile }},
-		{name: "whatsapp", get: func(rc *config.RuntimeConfig) string { return rc.WhatsApp.LastViewedSaveFile }},
+	watchers := make([]*dbWatcher, 0, len(dbProtocols))
+	for _, proto := range dbProtocols {
+		watchers = append(watchers, &dbWatcher{name: proto})
 	}
 
 	rc := cfg.Current()
 	for _, w := range watchers {
-		w.last.Store(w.get(rc))
+		w.last.Store(rc.EffectiveLastViewedSaveFile(w.name, config.DefaultLastViewedSaveFile))
 	}
 
 	cfg.RegisterReloadHook(func(newRC *config.RuntimeConfig) {
 		for _, w := range watchers {
-			next := w.get(newRC)
+			next := newRC.EffectiveLastViewedSaveFile(w.name, config.DefaultLastViewedSaveFile)
 			prev := w.last.Swap(next)
 
 			if prev != next {

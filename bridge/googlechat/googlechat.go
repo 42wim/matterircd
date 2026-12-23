@@ -320,17 +320,12 @@ func applyClientLogLevels(gc *googlechatclient.Client, rc *config.RuntimeConfig)
 		gc.SetLogLevel(strings.ToLower(rc.GoogleChat.ClientLogLevel))
 	}
 
-	gc.SetLogAPICalls("error")
-
-	if rc.Profiling {
-		if rc.Trace {
-			logger.Infof("enabling googlechatclient API logging: level: trace")
-			gc.SetLogAPICalls("trace")
-		} else if rc.Debug {
-			logger.Infof("enabling googlechatclient API logging: level: warn")
-			gc.SetLogAPICalls("warn")
-		}
+	apiLogLevel, logAPI := rc.ResolveClientAPILogLevel(rc.GoogleChat.ClientAPILogLevel)
+	if logAPI {
+		logger.Infof("enabling googlechatclient API logging: level: %s", apiLogLevel)
 	}
+
+	gc.SetLogAPICalls(apiLogLevel)
 }
 
 // loadTokenState reads TokenSaveFile, accepting a googlechatclient.TokenState

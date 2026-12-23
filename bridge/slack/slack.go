@@ -159,17 +159,12 @@ func configureBridgeLogging(ourlog *logrus.Logger, sc *slackclient.Client, rc *c
 		sc.SetLogLevel(strings.ToLower(rc.Slack.ClientLogLevel))
 	}
 
-	sc.SetLogAPICalls("error")
-
-	if rc.Profiling {
-		if rc.Trace {
-			logger.Infof("enabling slackclient API logging: level: trace")
-			sc.SetLogAPICalls("trace")
-		} else if rc.Debug {
-			logger.Infof("enabling slackclient API logging: level: warn")
-			sc.SetLogAPICalls("warn")
-		}
+	apiLogLevel, logAPI := rc.ResolveClientAPILogLevel(rc.Slack.ClientAPILogLevel)
+	if logAPI {
+		logger.Infof("enabling slackclient API logging: level: %s", apiLogLevel)
 	}
+
+	sc.SetLogAPICalls(apiLogLevel)
 }
 
 func isSlackIDWithPrefix(id string, prefixes ...byte) bool {
