@@ -13,10 +13,12 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/42wim/matterircd/bridge"
 	"github.com/42wim/matterircd/config"
 	"github.com/gorilla/websocket"
+	lru "github.com/hashicorp/golang-lru/v2"
 	"github.com/matterbridge/slackclient"
 	"github.com/slack-go/slack"
 	"github.com/spf13/pflag"
@@ -681,4 +683,318 @@ func TestSlackResolveBotEditsAppPostsAndTypingCacheBound(t *testing.T) {
 	s.typingMu.Unlock()
 
 	assert.Equal(t, slackTypingCacheSize, cacheLen)
+}
+
+func TestSlackPR5aUserInfoDedupReactionMissAndUpdateLastViewed(t *testing.T) {
+	var (
+		mu            sync.Mutex
+		userInfoCalls int
+		repliesCalls  int
+		markCalls     int
+		lastMarkedTS  string
+		historyMode   string
+	)
+
+	startMockSlackServer(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+
+		err := r.ParseForm()
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+
+			return
+		}
+
+		switch r.URL.Path {
+		case "/users.info":
+			mu.Lock()
+			userInfoCalls++
+			mu.Unlock()
+
+			_, _ = w.Write([]byte(`{"ok":false,"error":"user_not_found"}`))
+		case "/conversations.replies":
+			mu.Lock()
+			repliesCalls++
+			mu.Unlock()
+
+			_, _ = w.Write([]byte(`{"ok":false,"error":"thread_not_found"}`))
+		case "/conversations.history":
+			mu.Lock()
+			mode := historyMode
+			mu.Unlock()
+
+			switch mode {
+			case "error":
+				_, _ = w.Write([]byte(`{"ok":false,"error":"ratelimited"}`))
+			case "empty":
+				_, _ = w.Write([]byte(`{"ok":true,"messages":[]}`))
+			default:
+				_, _ = w.Write([]byte(`{"ok":true,"messages":[{"type":"message","user":"U_ALICE","text":"hi","ts":"1700009999.000123"}]}`))
+			}
+		case "/conversations.mark":
+			mu.Lock()
+			markCalls++
+			lastMarkedTS = r.FormValue("ts")
+			mu.Unlock()
+
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		default:
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		}
+	})
+
+	sc := slackclient.New(slackclient.Credentials{Token: "mock-token"}) //nolint:gosec // mock token in test
+	sc.LazyPublicChannels = true
+
+	err := sc.Login()
+	if err != nil {
+		t.Fatalf("slackclient Login failed: %v", err)
+	}
+
+	t.Cleanup(func() {
+		_ = sc.Logout()
+	})
+
+	cfg := loadTestSlackConfig(t, "")
+	s := &Slack{
+		cfg:        cfg,
+		sc:         sc,
+		eventChan:  make(chan *bridge.Event, 8),
+		done:       make(chan struct{}),
+		userByNick: make(map[string]string),
+		nickByUser: make(map[string]string),
+	}
+
+	// Each missing-user lookup must issue at most one users.info HTTP request (not two).
+	_, ok := s.resolveSlackPostGhost(&slack.MessageEvent{Msg: slack.Msg{Channel: "C1", User: "U_MISS1"}})
+	assert.False(t, ok)
+
+	s.handleSlackReaction(t.Context(), "U_MISS2", "C1", "1700000000.000001", "thumbsup", true)
+	s.handleActionMisc("U_MISS3", "C1", "id1", "", "msg", "post_starred", 1000)
+
+	mu.Lock()
+	gotUserInfoCalls := userInfoCalls
+	mu.Unlock()
+
+	assert.Equal(t, 3, gotUserInfoCalls)
+
+	// Reaction context miss must issue only one conversations.replies request (not two).
+	_, suffix := s.resolveReactionContext(t.Context(), "C1", "1700000000.000002", false, false)
+	assert.Empty(t, suffix)
+
+	mu.Lock()
+	gotRepliesCalls := repliesCalls
+	mu.Unlock()
+
+	assert.Equal(t, 1, gotRepliesCalls)
+
+	// UpdateLastViewed must not fabricate a cursor on error or empty history.
+	mu.Lock()
+	historyMode = "error"
+	mu.Unlock()
+
+	s.UpdateLastViewed(t.Context(), "C1")
+
+	mu.Lock()
+	historyMode = "empty"
+	mu.Unlock()
+
+	s.UpdateLastViewed(t.Context(), "C1")
+
+	mu.Lock()
+	gotMarkCalls := markCalls
+	mu.Unlock()
+
+	assert.Equal(t, 0, gotMarkCalls)
+
+	// UpdateLastViewed marks the exact latest message timestamp when history succeeds.
+	mu.Lock()
+	historyMode = "ok"
+	mu.Unlock()
+
+	s.UpdateLastViewed(t.Context(), "C1")
+
+	mu.Lock()
+	gotMarkCalls = markCalls
+	gotMarkedTS := lastMarkedTS
+	mu.Unlock()
+
+	assert.Equal(t, 1, gotMarkCalls)
+	assert.Equal(t, "1700009999.000123", gotMarkedTS)
+}
+
+func TestSlackPR5aOwnEditUpdatesParentCacheWhenDisableShowOwnModified(t *testing.T) {
+	cfg := loadTestSlackConfig(t, "[slack]\nDisableShowOwnModified = true\n")
+	sc := slackclient.New(slackclient.Credentials{})
+	sc.UpdateUser(slack.User{ID: "U_ME", Name: "me"})
+
+	parentCache, _ := lru.New[string, slackCachedPost](16)
+	rootCache, _ := lru.New[string, string](16)
+	evCh := make(chan *bridge.Event, 4)
+
+	s := &Slack{
+		cfg:                cfg,
+		sc:                 sc,
+		eventChan:          evCh,
+		done:               make(chan struct{}),
+		userByNick:         make(map[string]string),
+		nickByUser:         make(map[string]string),
+		msgParentCache:     parentCache,
+		msgThreadRootCache: rootCache,
+	}
+
+	me := &bridge.UserInfo{Nick: "me", User: "U_ME", Me: true}
+	s.cachePost("C1", "1700000000.000100", "1700000000.000100", me, "before edit")
+
+	// Mock Me=true by resolving via handleSlackActionPost using a MessageChanged event.
+	// Since sc has no RTM Info, startMockSlackServer is not needed if we use a connected mock.
+	startMockSlackServer(t, func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	})
+
+	scLive := slackclient.New(slackclient.Credentials{Token: "mock-token"}) //nolint:gosec // mock token in test
+	scLive.LazyPublicChannels = true
+
+	err := scLive.Login()
+	if err != nil {
+		t.Fatalf("slackclient Login failed: %v", err)
+	}
+
+	t.Cleanup(func() {
+		_ = scLive.Logout()
+	})
+
+	scLive.UpdateUser(slack.User{ID: "U_ME", Name: "me"})
+	s.sc = scLive
+
+	s.handleSlackActionPost(t.Context(), &slack.MessageEvent{
+		Msg: slack.Msg{
+			Channel:   "C1",
+			SubType:   subTypeMessageChanged,
+			Timestamp: "1700000001.000000",
+		},
+		SubMessage: &slack.Msg{
+			User:      "U_ME",
+			Timestamp: "1700000000.000100",
+			Text:      "after edit",
+			Edited:    &slack.Edited{User: "U_ME", Timestamp: "1700000001.000000"},
+		},
+		PreviousMessage: &slack.Msg{
+			User:      "U_ME",
+			Timestamp: "1700000000.000100",
+			Text:      "before edit",
+		},
+	})
+
+	assert.Empty(t, evCh)
+
+	cp, ok := s.getCachedPostOnly("C1", "1700000000.000100")
+	assert.True(t, ok)
+	assert.Equal(t, "after edit", cp.message)
+}
+
+func TestSlackPR5aLogoutOrderAndRTMConnectionEvents(t *testing.T) {
+	cfg := loadTestSlackConfig(t, "[slack]\nForceSyncOnReconnect = true\n")
+	wsCtx, wsCancel := context.WithCancel(t.Context())
+	evCh := make(chan *bridge.Event, 4)
+
+	var (
+		mu          sync.Mutex
+		wsErrors    []error
+		connectDone = make(chan struct{}, 2)
+	)
+
+	s := &Slack{
+		cfg:        cfg,
+		sc:         slackclient.New(slackclient.Credentials{}),
+		eventChan:  evCh,
+		done:       make(chan struct{}),
+		wsCancel:   wsCancel,
+		userByNick: make(map[string]string),
+		nickByUser: make(map[string]string),
+		onConnect: func() {
+			connectDone <- struct{}{}
+		},
+		onWsError: func(err error) {
+			mu.Lock()
+
+			wsErrors = append(wsErrors, err)
+
+			mu.Unlock()
+		},
+	}
+
+	s.claimSlackNick("U_ALICE", "Alice")
+	assert.Equal(t, "U_ALICE", s.lookupUserIDByNick("ALICE"))
+
+	// ConnectionErrorEvent marks disconnected and invokes onWsError.
+	connErr := fmt.Errorf("dial failed")
+	s.handleSlackConnectionEvent(wsCtx, &slack.ConnectionErrorEvent{Attempt: 1, Backoff: time.Second, ErrorObj: connErr})
+	assert.True(t, s.wasDisconnected.Load())
+	assert.Positive(t, s.disconnectedAt.Load())
+
+	mu.Lock()
+	gotErrs := len(wsErrors)
+	mu.Unlock()
+
+	assert.Equal(t, 1, gotErrs)
+
+	// Other RTM error events are logged safely without panicking.
+	s.handleSlackConnectionEvent(wsCtx, &slack.RTMError{Code: 1, Msg: "err"})
+	s.handleSlackConnectionEvent(wsCtx, &slack.IncomingEventError{ErrorObj: connErr})
+	s.handleSlackConnectionEvent(wsCtx, &slack.UnmarshallingErrorEvent{ErrorObj: connErr})
+	s.handleSlackConnectionEvent(wsCtx, &slack.RateLimitEvent{})
+
+	// Heavy reconnect clears nick maps, triggers user prefetch, and invokes onConnect.
+	s.handleSlackConnectionEvent(wsCtx, &slack.ConnectedEvent{})
+
+	select {
+	case <-connectDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected onConnect after reconnect")
+	}
+
+	select {
+	case ev := <-evCh:
+		assert.Equal(t, "users_loaded", ev.Type)
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected users_loaded after heavy reconnect")
+	}
+
+	assert.Empty(t, s.lookupUserIDByNick("alice"))
+
+	// Tracked worker exits before Logout returns, and LogoutEvent is emitted.
+	workerExited := make(chan struct{})
+
+	s.goTracked(func() {
+		<-wsCtx.Done()
+		close(workerExited)
+	})
+
+	err := s.Logout(t.Context())
+	if err != nil {
+		t.Fatalf("Logout failed: %v", err)
+	}
+
+	select {
+	case <-workerExited:
+	default:
+		t.Fatal("expected Logout to wait for tracked handleSlack worker")
+	}
+
+	select {
+	case ev := <-evCh:
+		assert.Equal(t, "logout", ev.Type)
+	default:
+		t.Fatal("expected logout event on eventChan")
+	}
+
+	// Post-logout callbacks must be suppressed.
+	s.wasDisconnected.Store(true)
+	s.handleSlackConnectionEvent(wsCtx, &slack.ConnectedEvent{})
+	s.handleSlackConnectionEvent(wsCtx, &slack.ConnectionErrorEvent{Attempt: 2, ErrorObj: connErr})
+	s.onUsersLoaded()
+	assert.False(t, s.UsersReady())
+	assert.Empty(t, connectDone)
 }

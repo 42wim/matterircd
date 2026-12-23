@@ -53,6 +53,7 @@ type Slack struct {
 
 	sc                   *slackclient.Client
 	connected            atomic.Bool
+	loggedOut            atomic.Bool
 	authExpired          atomic.Bool
 	usersReady           atomic.Bool
 	credentials          bridge.Credentials
@@ -64,6 +65,8 @@ type Slack struct {
 	disconnectedAt       atomic.Int64
 	unregisterReloadHook func()
 	logoutOnce           sync.Once
+	workerMu             sync.Mutex
+	wg                   sync.WaitGroup
 	wsCancel             context.CancelFunc
 	userByNick           map[string]string
 	nickByUser           map[string]string
@@ -131,15 +134,10 @@ func New(cfg *config.Config, cred bridge.Credentials, eventChan chan *bridge.Eve
 		ourlog.SetLevel(logrus.TraceLevel)
 	}
 
-	sc, err := s.loginToSlack(ourlog)
+	_, err := s.loginToSlack(ourlog)
 	if err != nil {
 		return nil, err
 	}
-
-	// Register hook to update live on reloads
-	s.unregisterReloadHook = cfg.RegisterReloadHook(func(newRC *config.RuntimeConfig) {
-		configureBridgeLogging(ourlog, sc, newRC)
-	})
 
 	return s, nil
 }
@@ -268,34 +266,41 @@ func (s *Slack) UpdateChannels(ctx context.Context) error {
 }
 
 func (s *Slack) Logout(ctx context.Context) error {
-	var logoutErr error
-
 	s.logoutOnce.Do(func() {
-		logoutErr = s.logout(ctx)
+		s.logout(ctx)
 	})
 
-	return logoutErr
+	return nil
 }
 
-func (s *Slack) logout(ctx context.Context) error {
+func (s *Slack) logout(ctx context.Context) {
+	s.workerMu.Lock()
+	s.loggedOut.Store(true)
+	s.workerMu.Unlock()
+
 	s.connected.Store(false)
 	s.usersReady.Store(false)
-
-	if s.done != nil {
-		close(s.done)
-	}
 
 	if s.unregisterReloadHook != nil {
 		s.unregisterReloadHook()
 	}
 
-	var err error
-	if s.sc != nil {
-		err = s.sc.Logout()
+	s.sendLogoutEvent(ctx)
+
+	if s.done != nil {
+		close(s.done)
 	}
 
 	if s.wsCancel != nil {
 		s.wsCancel()
+	}
+
+	s.wg.Wait()
+
+	if sc := s.sc; sc != nil {
+		go func() {
+			_ = sc.Logout()
+		}()
 	}
 
 	s.Lock()
@@ -308,21 +313,23 @@ func (s *Slack) logout(ctx context.Context) error {
 		s.lastTypingSent.Purge()
 	}
 	s.typingMu.Unlock()
+}
 
-	// The event loop may never have started, or it ended already when the user disconnected
-	// (ctx is canceled then), so don't wait for it forever.
+// sendLogoutEvent tells the event loop that we're done. The loop may never have started, or
+// it ended already when the user disconnected (ctx is canceled then), so don't wait for it forever.
+func (s *Slack) sendLogoutEvent(ctx context.Context) {
+	if s.eventChan == nil {
+		return
+	}
+
 	timer := time.NewTimer(time.Second)
 	defer timer.Stop()
 
-	if s.eventChan != nil {
-		select {
-		case s.eventChan <- &bridge.Event{Type: "logout", Data: &bridge.LogoutEvent{}}:
-		case <-ctx.Done():
-		case <-timer.C:
-		}
+	select {
+	case s.eventChan <- &bridge.Event{Type: "logout", Data: &bridge.LogoutEvent{}}:
+	case <-ctx.Done():
+	case <-timer.C:
 	}
-
-	return err
 }
 
 func slackActionText(text string) string {
@@ -591,11 +598,6 @@ func (s *Slack) resolveDMPeer(channelName string) *bridge.UserInfo {
 		return s.createUser(u)
 	}
 
-	u, err := s.sc.GetUserInfo(otherUserID)
-	if err == nil && u != nil {
-		return s.createUser(u)
-	}
-
 	return nil
 }
 
@@ -803,23 +805,10 @@ func (s *Slack) lookupUserIDByNick(nick string) string {
 	lower := strings.ToLower(nick)
 
 	s.RLock()
-	defer s.RUnlock()
+	uid := s.userByNick[lower]
+	s.RUnlock()
 
-	if uid, ok := s.userByNick[lower]; ok {
-		return uid
-	}
-
-	if uid, ok := s.userByNick[nick]; ok {
-		return uid
-	}
-
-	for k, uid := range s.userByNick {
-		if strings.EqualFold(k, nick) {
-			return uid
-		}
-	}
-
-	return ""
+	return uid
 }
 
 func (s *Slack) GetUserByUsername(ctx context.Context, username string) *bridge.UserInfo {
@@ -918,14 +907,18 @@ func (s *Slack) SearchPosts(ctx context.Context, search string) []*bridge.Event 
 }
 
 func (s *Slack) UpdateLastViewed(ctx context.Context, channelID string) {
-	ts := fmt.Sprintf("%d.000000", time.Now().Unix())
-
 	msgs, err := s.sc.GetConversationHistory(ctx, channelID, "", 1)
-	if err == nil && len(msgs) > 0 && msgs[0].Timestamp != "" {
-		ts = msgs[0].Timestamp
+	if err != nil {
+		logger.Debugf("UpdateLastViewed %s: %s", channelID, err)
+
+		return
 	}
 
-	err = s.sc.MarkConversation(ctx, channelID, ts)
+	if len(msgs) == 0 || msgs[0].Timestamp == "" {
+		return
+	}
+
+	err = s.sc.MarkConversation(ctx, channelID, msgs[0].Timestamp)
 	if err != nil {
 		logger.Debugf("UpdateLastViewed %s: %s", channelID, err)
 	}
@@ -1522,8 +1515,17 @@ func (s *Slack) loginToSlack(ourlog *logrus.Logger) (*slackclient.Client, error)
 	// writes never race with concurrent client goroutines.
 	configureBridgeLogging(ourlog, sc, rc)
 
+	// Register reload hook before starting background goroutines so Logout
+	// always observes a valid unregister function.
+	s.unregisterReloadHook = s.cfg.RegisterReloadHook(func(newRC *config.RuntimeConfig) {
+		configureBridgeLogging(ourlog, sc, newRC)
+	})
+
 	err := sc.Login()
 	if err != nil {
+		s.unregisterReloadHook()
+		s.unregisterReloadHook = nil
+
 		return nil, err
 	}
 
@@ -1531,6 +1533,9 @@ func (s *Slack) loginToSlack(ourlog *logrus.Logger) (*slackclient.Client, error)
 
 	err = s.allowedLogin()
 	if err != nil {
+		s.unregisterReloadHook()
+		s.unregisterReloadHook = nil
+
 		return nil, err
 	}
 
@@ -1543,10 +1548,33 @@ func (s *Slack) loginToSlack(ourlog *logrus.Logger) (*slackclient.Client, error)
 
 	s.connected.Store(true)
 
-	go s.handleSlack(wsCtx)
-	go s.onConnect()
+	s.goTracked(func() {
+		s.handleSlack(wsCtx)
+	})
+
+	if s.onConnect != nil {
+		go s.onConnect()
+	}
 
 	return s.sc, nil
+}
+
+func (s *Slack) goTracked(fn func()) {
+	s.workerMu.Lock()
+	if s.loggedOut.Load() {
+		s.workerMu.Unlock()
+
+		return
+	}
+
+	s.wg.Add(1)
+	s.workerMu.Unlock()
+
+	go func() {
+		defer s.wg.Done()
+
+		fn()
+	}()
 }
 
 func (s *Slack) handleSlack(ctx context.Context) {
@@ -1605,13 +1633,13 @@ func (s *Slack) handleSlackEvent(ctx context.Context, msg slack.RTMEvent) {
 		s.sc.NotifyPong()
 	default:
 		if !s.handleSlackItemEvent(ctx, msg.Data) {
-			s.handleSlackLifecycleEvent(msg.Data)
+			s.handleSlackLifecycleEvent(ctx, msg.Data)
 		}
 	}
 }
 
-func (s *Slack) handleSlackConnected() {
-	if s.authExpired.Load() {
+func (s *Slack) handleSlackConnected(ctx context.Context) {
+	if s.loggedOut.Load() || s.authExpired.Load() {
 		return
 	}
 
@@ -1630,10 +1658,17 @@ func (s *Slack) handleSlackConnected() {
 	if discAt := s.disconnectedAt.Swap(0); discAt > 0 && s.sc != nil {
 		if s.shouldInvalidateCachesOnReconnect(discAt) {
 			s.sc.InvalidateCaches()
+
+			s.Lock()
+			clear(s.userByNick)
+			clear(s.nickByUser)
+			s.Unlock()
+
+			s.sc.StartUserPrefetch(ctx, 0, s.onUsersLoaded)
 		}
 	}
 
-	if s.onConnect != nil {
+	if !s.loggedOut.Load() && s.onConnect != nil {
 		go s.onConnect()
 	}
 }
@@ -1662,6 +1697,10 @@ func (s *Slack) shouldInvalidateCachesOnReconnect(discAt int64) bool {
 }
 
 func (s *Slack) handleSlackDisconnected(ev *slack.DisconnectedEvent) {
+	if s.loggedOut.Load() {
+		return
+	}
+
 	if logger != nil {
 		logger.Debugf("disconnected event received (intentional=%v, cause=%v)", ev.Intentional, ev.Cause)
 	}
@@ -1681,7 +1720,33 @@ func (s *Slack) handleSlackDisconnected(ev *slack.DisconnectedEvent) {
 	}
 }
 
+func (s *Slack) handleSlackConnectionError(ev *slack.ConnectionErrorEvent) {
+	if s.loggedOut.Load() || ev == nil {
+		return
+	}
+
+	if logger != nil {
+		logger.Warnf("slack RTM connection error (attempt %d, backoff %s): %v", ev.Attempt, ev.Backoff, ev.ErrorObj)
+	}
+
+	if s.sc != nil {
+		s.sc.SetWSConnected(false)
+	}
+
+	if s.wasDisconnected.CompareAndSwap(false, true) {
+		s.disconnectedAt.Store(time.Now().Unix())
+	}
+
+	if s.onWsError != nil {
+		s.onWsError(ev.ErrorObj)
+	}
+}
+
 func (s *Slack) handleSlackInvalidAuth() {
+	if s.loggedOut.Load() {
+		return
+	}
+
 	if logger != nil {
 		logger.Warn("invalid auth event received — Slack session expired or revoked")
 	}
@@ -1777,7 +1842,7 @@ func (s *Slack) handleSlackItemEvent(ctx context.Context, data any) bool {
 	}
 }
 
-func (s *Slack) handleSlackLifecycleEvent(data any) {
+func (s *Slack) handleSlackLifecycleEvent(ctx context.Context, data any) {
 	switch ev := data.(type) {
 	case *slack.ChannelCreatedEvent:
 		s.emitChannelCreate(ev.Channel.ID, ev.Channel.Name, s.isSelfUserID(ev.Channel.Creator))
@@ -1804,18 +1869,28 @@ func (s *Slack) handleSlackLifecycleEvent(data any) {
 	case *slack.UserTypingEvent:
 		s.handleSlackTyping(ev)
 	default:
-		s.handleSlackConnectionEvent(data)
+		s.handleSlackConnectionEvent(ctx, data)
 	}
 }
 
-func (s *Slack) handleSlackConnectionEvent(data any) {
+func (s *Slack) handleSlackConnectionEvent(ctx context.Context, data any) {
 	switch ev := data.(type) {
 	case *slack.ConnectedEvent:
-		s.handleSlackConnected()
+		s.handleSlackConnected(ctx)
 	case *slack.DisconnectedEvent:
 		s.handleSlackDisconnected(ev)
+	case *slack.ConnectionErrorEvent:
+		s.handleSlackConnectionError(ev)
 	case *slack.InvalidAuthEvent:
 		s.handleSlackInvalidAuth()
+	case *slack.RTMError:
+		logger.Warnf("slack RTM error (code %d): %s", ev.Code, ev.Msg)
+	case *slack.IncomingEventError:
+		logger.Warnf("slack RTM incoming event error: %v", ev.ErrorObj)
+	case *slack.UnmarshallingErrorEvent:
+		logger.Debugf("slack RTM unmarshalling error: %v", ev.ErrorObj)
+	case *slack.RateLimitEvent:
+		logger.Warn("slack RTM rate limit warning")
 	}
 }
 
@@ -1999,13 +2074,7 @@ func (s *Slack) resolveDMReceiver(ghost *bridge.UserInfo, channelID string) *bri
 				continue
 			}
 
-			if cached := s.sc.GetUser(member); cached != nil {
-				return s.createUser(cached)
-			}
-
-			ghostuser, _ := s.sc.GetUserInfo(member)
-
-			return s.createUser(ghostuser)
+			return s.createUser(s.sc.GetUser(member))
 		}
 	}
 
@@ -2041,17 +2110,24 @@ func (s *Slack) reactionFlags() (bool, bool) {
 
 func (s *Slack) resolveReactionContext(ctx context.Context, channelID, ts string, hideReactions, needSelfParent bool) (string, string) {
 	parentID := s.cachedParentID(channelID, ts)
+
+	var (
+		cp slackCachedPost
+		ok bool
+	)
+
 	if !hideReactions || needSelfParent {
-		if cp, ok := s.getCachedPost(ctx, channelID, ts); ok && cp.rootTS != "" && cp.rootTS != ts {
+		cp, ok = s.getCachedPost(ctx, channelID, ts)
+		if ok && cp.rootTS != "" && cp.rootTS != ts {
 			parentID = encodeSlackID(channelID, cp.rootTS)
 		}
 	}
 
-	if hideReactions {
+	if hideReactions || !ok || s.cfg == nil {
 		return parentID, ""
 	}
 
-	return parentID, s.formatReplySuffix(ctx, channelID, ts)
+	return parentID, formatReplySummary(s.cfg.Current(), cp)
 }
 
 func (s *Slack) handleSlackReaction(ctx context.Context, userID, channelID, ts, reaction string, added bool) {
@@ -2066,12 +2142,7 @@ func (s *Slack) handleSlackReaction(ctx context.Context, userID, channelID, ts, 
 
 	suser := s.sc.GetUser(userID)
 	if suser == nil {
-		var err error
-
-		suser, err = s.sc.GetUserInfo(userID)
-		if err != nil {
-			return
-		}
+		return
 	}
 
 	ghost := s.createUser(suser)
@@ -2161,12 +2232,7 @@ func (s *Slack) handleItemPin(ctx context.Context, userID, channelID string, ite
 func (s *Slack) handleActionMisc(userID, channelID, msgID, parentID, msg, eventType string, createAt int64) {
 	suser := s.sc.GetUser(userID)
 	if suser == nil {
-		var err error
-
-		suser, err = s.sc.GetUserInfo(userID)
-		if err != nil {
-			return
-		}
+		return
 	}
 
 	// create new "ghost" user
@@ -2585,14 +2651,6 @@ func formatDeletedSlackMsg(rc *config.RuntimeConfig, origMsg, replySuffix string
 	return utils.AppendMessageSuffix(summary+replySuffix, slackActionSuffix(unicode, subTypeMessageDeleted))
 }
 
-func (s *Slack) cachedMessageUser(rmsg *slack.MessageEvent, userID string, isBot bool) *slack.User {
-	if userID == "" || isBot || rmsg.SubType == subTypeMessageDeleted {
-		return nil
-	}
-
-	return s.sc.GetUser(userID)
-}
-
 func classifySlackMessageAuthor(rmsg *slack.MessageEvent) (string, bool, bool) {
 	effective := &rmsg.Msg
 	if rmsg.SubType == subTypeMessageChanged && rmsg.SubMessage != nil {
@@ -2616,8 +2674,14 @@ func (s *Slack) resolveSlackPostGhost(rmsg *slack.MessageEvent) (*bridge.UserInf
 		return &bridge.UserInfo{Nick: systemUser}, true
 	}
 
-	if cached := s.cachedMessageUser(rmsg, userID, isBot); cached != nil {
-		return s.createUser(cached), true
+	if userID != "" && !isBot && rmsg.SubType != subTypeMessageDeleted {
+		if suser := s.sc.GetUser(userID); suser != nil {
+			return s.createUser(suser), true
+		}
+
+		logger.Errorf("couldn't find user %s in message %#v", userID, spew.Sdump(rmsg))
+
+		return nil, false
 	}
 
 	suser, err := s.sc.GetUserFromMessage(rmsg)
@@ -2780,6 +2844,14 @@ func (s *Slack) handleSlackTopicEvent(rmsg *slack.MessageEvent) bool {
 	return false
 }
 
+func (s *Slack) shouldSuppressOwnModified(rmsg *slack.MessageEvent, isUnfurl bool, ghost *bridge.UserInfo) bool {
+	return rmsg.SubType == subTypeMessageChanged &&
+		!isUnfurl &&
+		ghost.Me &&
+		s.cfg != nil &&
+		s.cfg.Current().Slack.DisableShowOwnModified
+}
+
 //nolint:funlen,gocyclo
 func (s *Slack) handleSlackActionPost(ctx context.Context, rmsg *slack.MessageEvent) {
 	logger.Debugf("handleSlackActionPost: receiving msg %#v", rmsg)
@@ -2844,9 +2916,7 @@ func (s *Slack) handleSlackActionPost(ctx context.Context, rmsg *slack.MessageEv
 	}
 
 	shortFieldMaxLen, omitFieldTitles := s.attachmentFormattingOpts()
-	if rmsg.SubType == subTypeMessageChanged && !isUnfurl && ghost.Me && s.cfg != nil && s.cfg.Current().Slack.DisableShowOwnModified {
-		return
-	}
+	suppressOwnModified := s.shouldSuppressOwnModified(rmsg, isUnfurl, ghost)
 
 	rawText, msghandled := formatSlackActionPostText(rmsg, isUnfurl, shortFieldMaxLen, omitFieldTitles)
 	files := slackFilesToBridgeFiles(rmsg.Files)
@@ -2864,6 +2934,14 @@ func (s *Slack) handleSlackActionPost(ctx context.Context, rmsg *slack.MessageEv
 	if parentTS != "" && parentTS != msgTS {
 		parentID = encodeSlackID(channelID, parentTS)
 		rootTS = parentTS
+	}
+
+	if suppressOwnModified {
+		if msghandled {
+			s.cachePost(channelID, msgTS, rootTS, ghost, s.cleanupMessage(rawText))
+		}
+
+		return
 	}
 
 	if msghandled {
@@ -3182,6 +3260,10 @@ func (s *Slack) UsersReady() bool {
 }
 
 func (s *Slack) onUsersLoaded() {
+	if s.loggedOut.Load() {
+		return
+	}
+
 	s.usersReady.Store(true)
 	s.sendEvent(&bridge.Event{
 		Type: "users_loaded",
