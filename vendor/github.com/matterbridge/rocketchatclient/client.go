@@ -82,6 +82,8 @@ func resolveClientOptions(cred Credentials, opts []Option) options {
 
 // New authenticates with Rocket.Chat, starts the DDP WebSocket loop, hydrates initial
 // state, and invokes Handler.Ready once hydrated.
+//
+//nolint:funlen
 func New(ctx context.Context, cred Credentials, h Handler, opts ...Option) (*Client, error) {
 	o := resolveClientOptions(cred, opts)
 
