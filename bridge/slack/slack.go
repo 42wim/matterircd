@@ -520,7 +520,7 @@ func (s *Slack) Nick(ctx context.Context, name string) error {
 		return err
 	}
 
-	if me := s.GetMe(); me != nil && me.User != "" {
+	if me := s.getMeContext(ctx); me != nil && me.User != "" {
 		s.sendEvent(&bridge.Event{
 			Type: "user_update",
 			Data: &bridge.UserUpdateEvent{
@@ -547,7 +547,7 @@ func (s *Slack) GetChannelUsers(ctx context.Context, channelID string) ([]*bridg
 		users = append(users, s.createUser(suser))
 	}
 
-	users = append(users, s.GetMe())
+	users = append(users, s.getMeContext(ctx))
 
 	return users, nil
 }
@@ -795,6 +795,10 @@ func (s *Slack) GetUserCount() int {
 
 func (s *Slack) GetMe() *bridge.UserInfo {
 	return s.createUser(s.sc.GetMe())
+}
+
+func (s *Slack) getMeContext(ctx context.Context) *bridge.UserInfo {
+	return s.createUser(s.sc.GetMeContext(ctx))
 }
 
 func (s *Slack) lookupUserIDByNick(nick string) string {
@@ -1140,7 +1144,7 @@ func (s *Slack) getCachedPost(ctx context.Context, channelID, ts string) (slackC
 	shortFieldMaxLen, omitFieldTitles := s.attachmentFormattingOpts()
 
 	if rawText, ok := formatSlackMsgOpts(&m.Msg, shortFieldMaxLen, omitFieldTitles); ok {
-		cleanMsg = s.cleanupMessage(rawText)
+		cleanMsg = s.cleanupMessage(ctx, rawText)
 	}
 
 	ghost := s.msgAuthorGhost(ctx, &m.Msg)
@@ -1248,7 +1252,7 @@ func (s *Slack) slackMsgToEvent(ctx context.Context, channelID string, m slack.M
 
 	text := ""
 	if ok {
-		text = s.cleanupMessage(rawText)
+		text = s.cleanupMessage(ctx, rawText)
 	}
 
 	msgID := encodeSlackID(channelID, m.Timestamp)
@@ -1299,8 +1303,8 @@ func (s *Slack) slackMsgToEvent(ctx context.Context, channelID string, m slack.M
 	}
 }
 
-func (s *Slack) formatQuotedPostText(m *slack.Msg) string {
-	text := s.cleanupMessage(m.Text)
+func (s *Slack) formatQuotedPostText(ctx context.Context, m *slack.Msg) string {
+	text := s.cleanupMessage(ctx, m.Text)
 	if text != "" {
 		return text
 	}
@@ -1308,13 +1312,13 @@ func (s *Slack) formatQuotedPostText(m *slack.Msg) string {
 	if len(m.Attachments) > 0 {
 		fallback := cmp.Or(strings.TrimSpace(m.Attachments[0].Fallback), strings.TrimSpace(m.Attachments[0].Text))
 		if fallback != "" {
-			return s.cleanupMessage(fallback)
+			return s.cleanupMessage(ctx, fallback)
 		}
 	}
 
 	shortFieldMaxLen, omitFieldTitles := s.attachmentFormattingOpts()
 	if rawText, ok := formatSlackMsgOpts(m, shortFieldMaxLen, omitFieldTitles); ok {
-		return s.cleanupMessage(rawText)
+		return s.cleanupMessage(ctx, rawText)
 	}
 
 	return ""
@@ -1335,7 +1339,7 @@ func (s *Slack) findQuotedPost(ctx context.Context, channelID, postID, ts string
 			parentID = encodeSlackID(channelID, m.ThreadTimestamp)
 		}
 
-		text := s.formatQuotedPostText(&m.Msg)
+		text := s.formatQuotedPostText(ctx, &m.Msg)
 		author := s.msgAuthorGhost(ctx, &m.Msg)
 		s.cachePost(channelID, ts, rootTS, author, text)
 
@@ -1621,15 +1625,15 @@ func (s *Slack) handleSlackEvent(ctx context.Context, msg slack.RTMEvent) {
 		s.handlePresenceChange(s.sc.UserID(), nil, ev.Presence)
 	case *slack.UserChangeEvent:
 		s.sc.UpdateUser(ev.User)
-		s.emitUserUpdate(ev.User)
+		s.emitUserUpdate(ctx, ev.User)
 	case *slack.UserProfileChangedEvent:
 		s.sc.UpdateUser(ev.User)
-		s.emitUserUpdate(ev.User)
+		s.emitUserUpdate(ctx, ev.User)
 	case *slack.UserStatusChangedEvent:
-		s.handleUserStatusChanged(ev.User)
+		s.handleUserStatusChanged(ctx, ev.User)
 	case *slack.TeamJoinEvent:
 		s.sc.UpdateUser(ev.User)
-		s.emitUserUpdate(ev.User)
+		s.emitUserUpdate(ctx, ev.User)
 	case *slack.LatencyReport:
 		s.sc.NotifyPong()
 	default:
@@ -1764,9 +1768,9 @@ func (s *Slack) handleSlackInvalidAuth() {
 	}
 }
 
-func (s *Slack) handleUserStatusChanged(user slack.User) {
+func (s *Slack) handleUserStatusChanged(ctx context.Context, user slack.User) {
 	s.sc.UpdateUser(user)
-	s.emitUserUpdate(user)
+	s.emitUserUpdate(ctx, user)
 
 	if user.ID != "" && user.ID != s.sc.UserID() && !s.HasCustomStatus(user.ID) && s.eventChan != nil {
 		s.sendEvent(&bridge.Event{
@@ -1779,14 +1783,14 @@ func (s *Slack) handleUserStatusChanged(user slack.User) {
 	}
 }
 
-func (s *Slack) emitUserUpdate(user slack.User) {
+func (s *Slack) emitUserUpdate(ctx context.Context, user slack.User) {
 	if s.eventChan == nil {
 		return
 	}
 
 	target := &user
 	if user.ID != "" && s.sc != nil {
-		if cached := s.sc.GetUser(user.ID); cached != nil {
+		if cached := s.sc.GetUserContext(ctx, user.ID); cached != nil {
 			target = cached
 		}
 	}
@@ -1860,15 +1864,15 @@ func (s *Slack) handleSlackLifecycleEvent(ctx context.Context, data any) {
 	case *slack.GroupArchiveEvent:
 		s.emitChannelDelete(ev.Channel)
 	case *slack.ChannelJoinedEvent:
-		s.emitChannelAdd(ev.Channel.ID, ev.Channel.Name)
+		s.emitChannelAdd(ctx, ev.Channel.ID, ev.Channel.Name)
 	case *slack.GroupJoinedEvent:
-		s.emitChannelAdd(ev.Channel.ID, ev.Channel.Name)
+		s.emitChannelAdd(ctx, ev.Channel.ID, ev.Channel.Name)
 	case *slack.ChannelLeftEvent:
-		s.emitChannelRemove(ev.Channel)
+		s.emitChannelRemove(ctx, ev.Channel)
 	case *slack.GroupLeftEvent:
-		s.emitChannelRemove(ev.Channel)
+		s.emitChannelRemove(ctx, ev.Channel)
 	case *slack.UserTypingEvent:
-		s.handleSlackTyping(ev)
+		s.handleSlackTyping(ctx, ev)
 	default:
 		s.handleSlackConnectionEvent(ctx, data)
 	}
@@ -1895,7 +1899,7 @@ func (s *Slack) handleSlackConnectionEvent(ctx context.Context, data any) {
 	}
 }
 
-func (s *Slack) handleSlackTyping(ev *slack.UserTypingEvent) {
+func (s *Slack) handleSlackTyping(ctx context.Context, ev *slack.UserTypingEvent) {
 	if s.cfg != nil && !s.cfg.Current().EnableTyping {
 		return
 	}
@@ -1904,7 +1908,7 @@ func (s *Slack) handleSlackTyping(ev *slack.UserTypingEvent) {
 		return
 	}
 
-	sender := s.createUser(s.sc.GetUser(ev.User))
+	sender := s.createUser(s.sc.GetUserContext(ctx, ev.User))
 	if sender == nil || sender.User == "" {
 		return
 	}
@@ -1914,7 +1918,7 @@ func (s *Slack) handleSlackTyping(ev *slack.UserTypingEvent) {
 
 	if strings.HasPrefix(ev.Channel, "D") {
 		channelType = "D"
-		receiver = s.GetMe()
+		receiver = s.getMeContext(ctx)
 	}
 
 	s.sendEvent(&bridge.Event{
@@ -1996,7 +2000,7 @@ func (s *Slack) emitChannelDelete(channelID string) {
 	})
 }
 
-func (s *Slack) emitChannelAdd(channelID, name string) {
+func (s *Slack) emitChannelAdd(ctx context.Context, channelID, name string) {
 	if channelID == "" {
 		return
 	}
@@ -2004,7 +2008,7 @@ func (s *Slack) emitChannelAdd(channelID, name string) {
 	s.sc.UpdateChannel(channelID, name)
 	s.sc.SetChannelJoined(channelID, true)
 
-	me := s.GetMe()
+	me := s.getMeContext(ctx)
 
 	s.sendEvent(&bridge.Event{
 		Type: "channel_add",
@@ -2016,14 +2020,14 @@ func (s *Slack) emitChannelAdd(channelID, name string) {
 	})
 }
 
-func (s *Slack) emitChannelRemove(channelID string) {
+func (s *Slack) emitChannelRemove(ctx context.Context, channelID string) {
 	if channelID == "" {
 		return
 	}
 
 	s.sc.SetChannelJoined(channelID, false)
 
-	me := s.GetMe()
+	me := s.getMeContext(ctx)
 
 	s.sendEvent(&bridge.Event{
 		Type: "channel_remove",
@@ -2202,7 +2206,7 @@ func (s *Slack) resolveItemParent(ctx context.Context, channelID string, itemMsg
 func (s *Slack) handleItemMisc(ctx context.Context, userID, channelID string, itemMsg *slack.Message, action string) {
 	msgID := encodeSlackID(channelID, itemMsg.Timestamp)
 	parentID, replySuffix := s.resolveItemParent(ctx, channelID, itemMsg)
-	msg := s.cleanupMessage(action+" ("+itemMsg.Text+")") + replySuffix
+	msg := s.cleanupMessage(ctx, action+" ("+itemMsg.Text+")") + replySuffix
 
 	s.handleActionMisc(ctx, userID, channelID, msgID, parentID, msg, "post_starred", slackTSMillis(itemMsg.Timestamp))
 }
@@ -2225,7 +2229,7 @@ func formatPinnedSlackMsg(cleanup func(string) string, unicode bool, itemMsg *sl
 func (s *Slack) handleItemPin(ctx context.Context, userID, channelID string, itemMsg *slack.Message, kind string) {
 	msgID := encodeSlackID(channelID, itemMsg.Timestamp)
 	parentID, replySuffix := s.resolveItemParent(ctx, channelID, itemMsg)
-	msg := formatPinnedSlackMsg(s.cleanupMessage, s.FormatterConfig().Unicode, itemMsg, replySuffix, kind)
+	msg := formatPinnedSlackMsg(func(m string) string { return s.cleanupMessage(ctx, m) }, s.FormatterConfig().Unicode, itemMsg, replySuffix, kind)
 
 	s.handleActionMisc(ctx, userID, channelID, msgID, parentID, msg, "post_edited", slackTSMillis(itemMsg.Timestamp))
 }
@@ -2713,10 +2717,10 @@ func (s *Slack) deletedMsgSender(ctx context.Context, rmsg *slack.MessageEvent, 
 	return &bridge.UserInfo{Nick: systemUser}
 }
 
-func (s *Slack) deletedMsgOrigText(rmsg *slack.MessageEvent, cp slackCachedPost, hasCached bool) string {
+func (s *Slack) deletedMsgOrigText(ctx context.Context, rmsg *slack.MessageEvent, cp slackCachedPost, hasCached bool) string {
 	if rmsg.PreviousMessage != nil {
 		if rawText, ok := formatSlackMsg(rmsg.PreviousMessage); ok {
-			return s.cleanupMessage(rawText)
+			return s.cleanupMessage(ctx, rawText)
 		}
 	}
 
@@ -2761,7 +2765,7 @@ func (s *Slack) handleSlackMessageDeleted(ctx context.Context, rmsg *slack.Messa
 	}
 
 	ghost := s.deletedMsgSender(ctx, rmsg, cp, hasCached)
-	origMsg := s.deletedMsgOrigText(rmsg, cp, hasCached)
+	origMsg := s.deletedMsgOrigText(ctx, rmsg, cp, hasCached)
 
 	replySuffix := ""
 	if parentID != "" {
@@ -2815,12 +2819,12 @@ func formatSlackActionPostText(rmsg *slack.MessageEvent, isUnfurl bool, shortFie
 	return formatSlackMsgOpts(&rmsg.Msg, shortFieldMaxLen, omitFieldTitles)
 }
 
-func (s *Slack) handleSlackTopicEvent(rmsg *slack.MessageEvent) bool {
+func (s *Slack) handleSlackTopicEvent(ctx context.Context, rmsg *slack.MessageEvent) bool {
 	if rmsg.SubType != eventChannelTopic && rmsg.SubType != eventGroupTopic {
 		return false
 	}
 
-	topic := s.cleanupMessage(rmsg.Topic)
+	topic := s.cleanupMessage(ctx, rmsg.Topic)
 	s.sc.UpdateTopic(rmsg.Channel, topic)
 
 	if !strings.HasPrefix(rmsg.Channel, "D") {
@@ -2888,7 +2892,7 @@ func (s *Slack) handleSlackActionPost(ctx context.Context, rmsg *slack.MessageEv
 		return
 	}
 
-	if s.handleSlackTopicEvent(rmsg) {
+	if s.handleSlackTopicEvent(ctx, rmsg) {
 		return
 	}
 
@@ -2952,7 +2956,7 @@ func (s *Slack) handleSlackActionPost(ctx context.Context, rmsg *slack.MessageEv
 
 	if suppressOwnModified {
 		if msghandled {
-			s.cachePost(channelID, msgTS, rootTS, ghost, s.cleanupMessage(rawText))
+			s.cachePost(channelID, msgTS, rootTS, ghost, s.cleanupMessage(ctx, rawText))
 		}
 
 		return
@@ -2974,7 +2978,7 @@ func (s *Slack) sendSlackActionPostMessage(
 	rawText, channelID, msgTS, rootTS, msgID, parentID, parentTS, eventType string,
 	isUnfurl bool,
 ) {
-	msg := s.cleanupMessage(rawText)
+	msg := s.cleanupMessage(ctx, rawText)
 
 	switch rmsg.SubType {
 	case eventChannelTopic, eventChannelPurpose:
@@ -3003,7 +3007,7 @@ func (s *Slack) sendSlackActionPostMessage(
 			s.sendEvent(&bridge.Event{
 				Type: eventChannelTopic,
 				Data: &bridge.ChannelTopicEvent{
-					Text:      s.cleanupMessage(rmsg.Topic),
+					Text:      s.cleanupMessage(ctx, rmsg.Topic),
 					ChannelID: channelID,
 					UserID:    rmsg.User,
 				},
@@ -3366,7 +3370,7 @@ func (s *Slack) MsgChannelThread(ctx context.Context, channelID, parentID, text 
 		rootTS = threadTS
 	}
 
-	s.cachePost(channelID, ts, rootTS, s.GetMe(), text)
+	s.cachePost(channelID, ts, rootTS, s.getMeContext(ctx), text)
 	s.recordSent(ctx, channelID, msgID, threadTS, resolvedParentID, text)
 
 	return msgID, nil
@@ -3392,7 +3396,7 @@ func (s *Slack) ModifyPost(ctx context.Context, msgID, text string) error {
 	err := s.sc.UpdateMessage(ctx, channelID, ts, text)
 	if err == nil {
 		if cp, ok := s.getCachedPostOnly(channelID, ts); ok {
-			s.cachePost(channelID, ts, cp.rootTS, cp.sender, s.cleanupMessage(text))
+			s.cachePost(channelID, ts, cp.rootTS, cp.sender, s.cleanupMessage(ctx, text))
 		} else {
 			s.evictCachedPost(channelID, ts)
 		}
