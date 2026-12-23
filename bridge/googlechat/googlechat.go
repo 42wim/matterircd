@@ -911,7 +911,7 @@ func (g *GoogleChat) RemoveReaction(ctx context.Context, msgID, emoji string) er
 }
 
 func (g *GoogleChat) HasCustomStatus(userID string) bool {
-	return g.gc.GetStatusNote(g.ctx, userID) != ""
+	return g.gc.GetCachedStatusNote(userID) != ""
 }
 
 func (g *GoogleChat) IsOnline(status string) bool {
@@ -980,6 +980,15 @@ func (g *GoogleChat) StatusUsers(ctx context.Context) (map[string]string, error)
 
 func (g *GoogleChat) SetStatus(ctx context.Context, status string) error {
 	return g.gc.SetPresence(ctx, status)
+}
+
+// RefreshActivity implements bridge.ActivityRefresher.
+func (g *GoogleChat) RefreshActivity(ctx context.Context) error {
+	if g.gc == nil {
+		return errors.New("client not initialized")
+	}
+
+	return g.gc.RefreshActivity(ctx)
 }
 
 func (g *GoogleChat) CreateChannel(ctx context.Context, channelName, _ string) (*bridge.ChannelInfo, error) {

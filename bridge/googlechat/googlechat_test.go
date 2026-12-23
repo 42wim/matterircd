@@ -268,3 +268,29 @@ func TestGoogleChatStatusUserReturnsErrorWithoutDoubleRPC(t *testing.T) {
 		t.Fatal("expected error from StatusUser with canceled context")
 	}
 }
+
+func TestGoogleChatHasCustomStatusCacheOnlyAndActivityRefresher(t *testing.T) {
+	gc := googlechatclient.New(googlechatclient.Credentials{})
+	_ = gc.Logout(t.Context())
+
+	g := &GoogleChat{
+		gc:  gc,
+		ctx: t.Context(),
+	}
+
+	var br bridge.Bridger = g
+
+	_, implementsRefresher := br.(bridge.ActivityRefresher)
+	assert.True(t, implementsRefresher)
+
+	// Uncached user returns false immediately without performing network RPCs on aborted client.
+	assert.False(t, g.HasCustomStatus("u-uncached"))
+	assert.False(t, g.HasCustomStatus(""))
+
+	var uninit GoogleChat
+
+	err := uninit.RefreshActivity(t.Context())
+	if err == nil {
+		t.Fatal("expected error from RefreshActivity when client is nil")
+	}
+}
