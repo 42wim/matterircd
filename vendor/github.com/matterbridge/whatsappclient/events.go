@@ -209,6 +209,10 @@ func (c *Client) handleMessageEvent(evt *events.Message) {
 	c.msgCache.Add(sentKey, post)
 	c.authorCache.Add(sentKey, post.SenderJID)
 
+	if evt.Info.ID != "" && !c.markPostedEmitted(sentKey) {
+		return
+	}
+
 	c.emit(&Message{
 		Type:    EventPosted,
 		Post:    post,
@@ -216,6 +220,18 @@ func (c *Client) handleMessageEvent(evt *events.Message) {
 		UserID:  post.SenderJID,
 		IsGroup: post.IsGroup,
 	})
+}
+
+// markPostedEmitted records key as an emitted EventPosted and reports whether
+// this is the first emission (false for duplicate redelivered stanzas).
+func (c *Client) markPostedEmitted(key string) bool {
+	if key == "" || c.emittedPosted == nil {
+		return true
+	}
+
+	existed, _ := c.emittedPosted.ContainsOrAdd(key, struct{}{})
+
+	return !existed
 }
 
 // isOutboundEcho reports whether evt is a self-echo of a message sent by this

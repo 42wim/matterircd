@@ -54,6 +54,17 @@ func newHistoryStore(maxPerConv int) *historyStore {
 	}
 }
 
+func (h *historyStore) clear() {
+	if h == nil {
+		return
+	}
+
+	h.mu.Lock()
+	clear(h.convs)
+	clear(h.pendingExpiry)
+	h.mu.Unlock()
+}
+
 func (h *historyStore) add(convID string, entry historyEntry) {
 	if h == nil || convID == "" || entry.event == nil {
 		return

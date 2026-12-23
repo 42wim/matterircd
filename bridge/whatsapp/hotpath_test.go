@@ -2,9 +2,13 @@ package whatsapp
 
 import (
 	"context"
+	"errors"
+	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/42wim/matterircd/bridge"
 	"github.com/42wim/matterircd/config"
@@ -195,4 +199,399 @@ func TestWhatsAppQuoteCrossConvGuardReconnectAndNilList(t *testing.T) {
 	assert.True(t, evicted)
 	assert.Nil(t, wc.GetGroup("g-left@g.us"))
 	assert.False(t, w.IsChannelMember("g-left@g.us"))
+}
+
+func newTestWhatsApp(t *testing.T, tomlCfg ...string) (*WhatsApp, *whatsappclient.Client) {
+	t.Helper()
+	initLogger(&config.RuntimeConfig{})
+
+	cfgPath := filepath.Join(t.TempDir(), "matterircd.toml")
+	if len(tomlCfg) > 0 && tomlCfg[0] != "" {
+		err := os.WriteFile(cfgPath, []byte(tomlCfg[0]), 0o600)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	cfg, err := config.Load(cfgPath, pflag.NewFlagSet("test", pflag.ContinueOnError))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+
+	wc := whatsappclient.New(whatsappclient.Credentials{})
+	wc.User = &whatsappclient.User{JID: "me@s.whatsapp.net", ContactName: "Me", Me: true}
+	wc.CacheUser(wc.User)
+
+	metaCache, _ := lru.New[string, msgMeta](64)
+	lastSent, _ := lru.New[string, string](16)
+
+	w := &WhatsApp{
+		wc:               wc,
+		cfg:              cfg,
+		ctx:              ctx,
+		cancel:           cancel,
+		done:             make(chan struct{}),
+		eventChan:        make(chan *bridge.Event, 32),
+		msgMetaCache:     metaCache,
+		msgLastSentCache: lastSent,
+		history:          newHistoryStore(50),
+		lastTyping:       make(map[string]time.Time),
+		chanByID:         make(map[string]string),
+		idByChan:         make(map[string]string),
+		nickByJID:        make(map[string]string),
+		jidByNick:        make(map[string]string),
+		realByJID:        make(map[string]string),
+		fallbackNicks:    make(map[string]string),
+		groupSnapshots:   make(map[string]*whatsappclient.Group),
+	}
+
+	return w, wc
+}
+
+func drainBridgeEvents(ch <-chan *bridge.Event) []*bridge.Event {
+	var out []*bridge.Event
+
+	for {
+		select {
+		case ev := <-ch:
+			out = append(out, ev)
+		default:
+			return out
+		}
+	}
+}
+
+func TestWhatsAppUserUpdateOnContactUpdateAndFallbackPromotion(t *testing.T) {
+	w, wc := newTestWhatsApp(t)
+
+	// Stub lookup for unknown JID records fallback nick; unseen contacts must not flood.
+	stub := w.GetUser(w.ctx, "15550000001@s.whatsapp.net")
+	assert.Equal(t, "wa-15550000001", stub.Nick)
+
+	wc.CacheUser(&whatsappclient.User{JID: "15550000002@s.whatsapp.net", ContactName: "Bob"})
+	w.rebuildNames()
+	w.initialLoginDone.Store(true)
+
+	// Initial rebuild before login completion must not emit user_updated.
+	assert.Empty(t, drainBridgeEvents(w.eventChan))
+
+	// Contact update adds previously-stubbed Alice and unseen Carol.
+	wc.CacheUser(&whatsappclient.User{JID: "15550000001@s.whatsapp.net", ContactName: "Alice"})
+	wc.CacheUser(&whatsappclient.User{JID: "15550000003@s.whatsapp.net", ContactName: "Carol"})
+	w.dispatchClientMessage(&whatsappclient.Message{Type: whatsappclient.EventContactUpdate})
+
+	evs := drainBridgeEvents(w.eventChan)
+	if len(evs) != 1 {
+		t.Fatalf("expected 1 user_updated event for promoted stub only, got %d", len(evs))
+	}
+
+	assert.Equal(t, "user_updated", evs[0].Type)
+
+	upd, ok := evs[0].Data.(*bridge.UserUpdateEvent)
+	if !ok {
+		t.Fatalf("expected *bridge.UserUpdateEvent, got %T", evs[0].Data)
+	}
+
+	assert.Equal(t, "alice", upd.User.Nick)
+	assert.Equal(t, "15550000001@s.whatsapp.net", upd.User.User)
+
+	// No-op contact update emits nothing.
+	w.dispatchClientMessage(&whatsappclient.Message{Type: whatsappclient.EventContactUpdate})
+	assert.Empty(t, drainBridgeEvents(w.eventChan))
+
+	// Changing nick or push name emits user_updated.
+	wc.CacheUser(&whatsappclient.User{JID: "15550000002@s.whatsapp.net", ContactName: "Bobby", PushName: "Robert"})
+	w.dispatchClientMessage(&whatsappclient.Message{Type: whatsappclient.EventContactUpdate})
+
+	evs = drainBridgeEvents(w.eventChan)
+	if len(evs) != 1 {
+		t.Fatalf("expected 1 user_updated event for renamed Bob, got %d", len(evs))
+	}
+
+	upd, ok = evs[0].Data.(*bridge.UserUpdateEvent)
+	if !ok {
+		t.Fatalf("expected *bridge.UserUpdateEvent, got %T", evs[0].Data)
+	}
+
+	assert.Equal(t, "bobby", upd.User.Nick)
+}
+
+func TestWhatsAppReconnectCallbacksGatingAndAuthExpired(t *testing.T) {
+	w, wc := newTestWhatsApp(t, "[whatsapp]\nForceSyncOnReconnect = true\n")
+
+	var (
+		connectCalls    atomic.Int32
+		disconnectCalls atomic.Int32
+		lastDisconnect  atomic.Pointer[error]
+	)
+
+	onConnect := func() { connectCalls.Add(1) }
+	onDisconnect := func(err error) {
+		disconnectCalls.Add(1)
+		lastDisconnect.Store(&err)
+	}
+	w.onWsDisconnect = onDisconnect
+
+	// Before initialLoginDone, connect and transient disconnect callbacks must be suppressed.
+	w.handleWsConnect(wc, onConnect)
+	w.handleWsDisconnect(errors.New("transient"), onDisconnect)
+	assert.Equal(t, int32(0), connectCalls.Load())
+	assert.Equal(t, int32(0), disconnectCalls.Load())
+	assert.True(t, w.reconnectSyncNeeded.Load())
+	assert.True(t, w.reconnectRefreshGroups.Load())
+
+	// Enable login done and seed contact to verify reconnect nick rebuild + callback.
+	wc.CacheUser(&whatsappclient.User{JID: "15550000009@s.whatsapp.net", ContactName: "OldNick"})
+	w.rebuildNames()
+	w.initialLoginDone.Store(true)
+
+	wc.CacheUser(&whatsappclient.User{JID: "15550000009@s.whatsapp.net", ContactName: "NewNick"})
+	w.handleWsConnect(wc, onConnect)
+	assert.Equal(t, int32(1), connectCalls.Load())
+
+	evs := drainBridgeEvents(w.eventChan)
+	if len(evs) != 1 || evs[0].Type != "user_updated" {
+		t.Fatalf("expected user_updated on reconnect sync, got %+v", evs)
+	}
+
+	// Auth expiration notifies once with bridge.IsAuthExpired error.
+	w.handleWsDisconnect(whatsappclient.ErrAuthExpired, onDisconnect)
+	w.handleWsDisconnect(whatsappclient.ErrClientOutdated, onDisconnect)
+	assert.Equal(t, int32(1), disconnectCalls.Load())
+	assert.True(t, w.authExpired.Load())
+
+	gotErr := lastDisconnect.Load()
+	if gotErr == nil || !errors.Is(*gotErr, bridge.ErrAuthExpired) {
+		t.Fatalf("expected wrapped auth expired error, got %v", gotErr)
+	}
+
+	// Once authExpired, OnConnect must not fire.
+	w.handleWsConnect(wc, onConnect)
+	assert.Equal(t, int32(1), connectCalls.Load())
+}
+
+func TestWhatsAppLogoutWaitsForWorkersEmitsEventAndPurgesCaches(t *testing.T) {
+	w, _ := newTestWhatsApp(t)
+	w.connected.Store(true)
+	w.initialLoginDone.Store(true)
+
+	var (
+		reloadUnregistered atomic.Bool
+		workerExited       atomic.Bool
+	)
+
+	w.unregisterReloadHook = func() { reloadUnregistered.Store(true) }
+
+	// Seed every in-memory cache so Logout cache purging is verified.
+	w.msgMetaCache.Add("k1", msgMeta{convID: "c1", waMsgID: "m1"})
+	w.msgLastSentCache.Add("m1", "hello")
+	w.history.add("c1", historyEntry{
+		event:    &bridge.Event{Type: eventChannelMessage, Data: &bridge.ChannelMessageEvent{ChannelID: "c1", Text: "hi"}},
+		msgID:    "m1",
+		text:     "hi",
+		createAt: 1000,
+	})
+	w.namesMu.Lock()
+	w.chanByID["g1@g.us"] = "ops"
+	w.idByChan["ops"] = "g1@g.us"
+	w.nickByJID["u1@s.whatsapp.net"] = "alice"
+	w.jidByNick["alice"] = "u1@s.whatsapp.net"
+	w.realByJID["u1@s.whatsapp.net"] = "Alice"
+	w.fallbackNicks["u2@s.whatsapp.net"] = "wa-u2"
+	w.groupAdmins = map[string]map[string]struct{}{"g1@g.us": {"u1@s.whatsapp.net": {}}}
+	w.groupSnapshots["g1@g.us"] = &whatsappclient.Group{ID: "g1@g.us", Title: "Ops"}
+	w.namesMu.Unlock()
+
+	w.typingMu.Lock()
+	w.lastTyping["c1"] = time.Now()
+	w.typingMu.Unlock()
+
+	started := make(chan struct{})
+	ok := w.goTracked(func() {
+		close(started)
+		<-w.ctx.Done()
+		time.Sleep(15 * time.Millisecond)
+		workerExited.Store(true)
+	})
+	assert.True(t, ok)
+
+	<-started
+
+	err := w.Logout(context.Background())
+	if err != nil {
+		t.Fatalf("Logout returned unexpected error: %v", err)
+	}
+
+	assert.True(t, workerExited.Load(), "Logout must wait for tracked workers before returning")
+	assert.True(t, reloadUnregistered.Load(), "Logout must unregister reload hook")
+	assert.False(t, w.Connected())
+	assert.False(t, w.goTracked(func() {}), "goTracked must reject new work after Logout")
+
+	evs := drainBridgeEvents(w.eventChan)
+	if len(evs) != 1 || evs[0].Type != "logout" {
+		t.Fatalf("expected single logout event, got %+v", evs)
+	}
+
+	assert.Equal(t, 0, w.msgMetaCache.Len())
+	assert.Equal(t, 0, w.msgLastSentCache.Len())
+	assert.Empty(t, w.history.getRecent("c1", 10))
+	assert.Empty(t, w.chanByID)
+	assert.Empty(t, w.idByChan)
+	assert.Empty(t, w.nickByJID)
+	assert.Empty(t, w.jidByNick)
+	assert.Empty(t, w.realByJID)
+	assert.Empty(t, w.fallbackNicks)
+	assert.Empty(t, w.groupAdmins)
+	assert.Empty(t, w.groupSnapshots)
+	assert.Empty(t, w.lastTyping)
+}
+
+func TestWhatsAppUpdateChannelsPrunesSnapshotsAndPartAvoidsDuplicateRemove(t *testing.T) {
+	w, wc := newTestWhatsApp(t)
+	w.initialLoginDone.Store(true)
+
+	g1 := &whatsappclient.Group{ID: "g1@g.us", Title: "Active", Members: []string{"me@s.whatsapp.net", "alice@s.whatsapp.net"}}
+	g2 := &whatsappclient.Group{ID: "g2@g.us", Title: "Stale", Members: []string{"me@s.whatsapp.net"}}
+
+	wc.Users.SetGroup(g1)
+	wc.Users.SetGroup(g2)
+	w.snapshotAllGroups()
+	assert.Len(t, w.groupSnapshots, 2)
+
+	// Removing g2 from client cache and calling UpdateChannels must prune g2 from groupSnapshots.
+	wc.RemoveGroup("g2@g.us")
+
+	err := w.UpdateChannels(w.ctx)
+	if err != nil {
+		t.Fatalf("UpdateChannels failed: %v", err)
+	}
+
+	assert.Len(t, w.groupSnapshots, 1)
+	assert.Contains(t, w.groupSnapshots, "g1@g.us")
+	assert.NotContains(t, w.groupSnapshots, "g2@g.us")
+
+	// When Part fails (LeaveGroup errors because not logged in), groupSnapshots[g1] must be restored.
+	err = w.Part(w.ctx, "g1@g.us")
+	if err == nil {
+		t.Fatal("expected Part to fail when whatsmeow client is not logged in")
+	}
+
+	assert.Contains(t, w.groupSnapshots, "g1@g.us")
+
+	// Simulate Part having removed groupSnapshots[g1] before an EventGroupUpdate with me absent arrives:
+	// handleGroupUpdate must evict g1 without emitting duplicate channel_remove or spurious channel_add.
+	w.namesMu.Lock()
+	delete(w.groupSnapshots, "g1@g.us")
+	w.namesMu.Unlock()
+
+	w.dispatchClientMessage(&whatsappclient.Message{
+		Type:   whatsappclient.EventGroupUpdate,
+		ConvID: "g1@g.us",
+		Group: &whatsappclient.Group{
+			ID:      "g1@g.us",
+			Title:   "Active",
+			Members: []string{"alice@s.whatsapp.net"},
+		},
+	})
+
+	assert.Empty(t, drainBridgeEvents(w.eventChan))
+	assert.Nil(t, wc.GetGroup("g1@g.us"))
+	assert.NotContains(t, w.groupSnapshots, "g1@g.us")
+}
+
+func TestWhatsAppDMChannelDisambiguationAndReplayHidesHistory(t *testing.T) {
+	w, wc := newTestWhatsApp(t)
+
+	alice := &whatsappclient.User{JID: "alice@s.whatsapp.net", ContactName: "Alice"}
+	bob := &whatsappclient.User{JID: "bob@s.whatsapp.net", ContactName: "Bob"}
+
+	wc.CacheUser(alice)
+	wc.CacheUser(bob)
+	wc.Users.SetGroup(&whatsappclient.Group{
+		ID:      "g-alice@g.us",
+		Title:   "Alice",
+		Members: []string{"me@s.whatsapp.net", "alice@s.whatsapp.net"},
+	})
+	w.rebuildNames()
+
+	// Explicit #group never falls through to user DM.
+	assert.Equal(t, "g-alice@g.us", w.GetChannelID(w.ctx, "#alice", ""))
+	assert.Empty(t, w.GetChannelID(w.ctx, "#bob", ""))
+
+	// Raw JIDs (including Note-to-Self) resolve unambiguously to the user/group JID.
+	assert.Equal(t, "g-alice@g.us", w.GetChannelID(w.ctx, "g-alice@g.us", ""))
+	assert.Equal(t, "alice@s.whatsapp.net", w.GetChannelID(w.ctx, "alice@s.whatsapp.net", ""))
+	assert.Equal(t, "me@s.whatsapp.net", w.GetChannelID(w.ctx, "me@s.whatsapp.net", ""))
+
+	// Bare names preserve group lookup (e.g. stripped-# callers) and user nick lookup when no group exists.
+	assert.Equal(t, "g-alice@g.us", w.GetChannelID(w.ctx, "alice", ""))
+	assert.Equal(t, "bob@s.whatsapp.net", w.GetChannelID(w.ctx, "bob", ""))
+
+	// IsDMChannelName disambiguates #channels, group JIDs, user JIDs, Note-to-Self, and bare names.
+	assert.False(t, w.IsDMChannelName("#alice"))
+	assert.False(t, w.IsDMChannelName("#bob"))
+	assert.False(t, w.IsDMChannelName("g-alice@g.us"))
+	assert.False(t, w.IsDMChannelName("alice"))
+	assert.True(t, w.IsDMChannelName("alice@s.whatsapp.net"))
+	assert.True(t, w.IsDMChannelName("me@s.whatsapp.net"))
+	assert.True(t, w.IsDMChannelName("bob"))
+
+	// E2EE WhatsApp has no server-side history API.
+	assert.True(t, w.ReplayHidesHistory("g-alice@g.us"))
+}
+
+func TestWhatsAppMembershipEventCreateAtPopulated(t *testing.T) {
+	w, wc := newTestWhatsApp(t)
+	w.initialLoginDone.Store(true)
+
+	wc.CacheUser(&whatsappclient.User{JID: "alice@s.whatsapp.net", ContactName: "Alice"})
+	wc.CacheUser(&whatsappclient.User{JID: "bob@s.whatsapp.net", ContactName: "Bob"})
+
+	g := &whatsappclient.Group{
+		ID:      "g1@g.us",
+		Title:   "Team",
+		Members: []string{"me@s.whatsapp.net", "alice@s.whatsapp.net"},
+	}
+	wc.Users.SetGroup(g)
+	w.snapshotAllGroups()
+	w.rebuildNames()
+
+	// Add bob, remove alice, and rename title -> ChannelAddEvent (diff), ChannelRemoveEvent (diff),
+	// and rehydrateRenamedChannel ChannelAddEvent must all have CreateAt > 0.
+	updated := &whatsappclient.Group{
+		ID:      "g1@g.us",
+		Title:   "Team Renamed",
+		Members: []string{"me@s.whatsapp.net", "bob@s.whatsapp.net"},
+	}
+	wc.Users.SetGroup(updated)
+
+	w.dispatchClientMessage(&whatsappclient.Message{
+		Type:   whatsappclient.EventGroupUpdate,
+		ConvID: "g1@g.us",
+		UserID: "me@s.whatsapp.net",
+		Group:  updated,
+	})
+
+	evs := drainBridgeEvents(w.eventChan)
+
+	var addCount, removeCount int
+
+	for _, ev := range evs {
+		switch d := ev.Data.(type) {
+		case *bridge.ChannelAddEvent:
+			addCount++
+
+			assert.Positive(t, d.CreateAt)
+		case *bridge.ChannelRemoveEvent:
+			removeCount++
+
+			assert.Positive(t, d.CreateAt)
+		}
+	}
+
+	assert.Equal(t, 2, addCount, "expected membership-diff add + rename rehydration add")
+	assert.Equal(t, 1, removeCount, "expected membership-diff remove")
 }

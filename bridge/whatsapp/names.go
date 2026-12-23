@@ -14,11 +14,12 @@ import (
 const (
 	maxIRCChannelNameLen = 64
 	maxIRCNickLen        = 48
+	maxFallbackNicks     = 4096
 )
 
-func (w *WhatsApp) rebuildNicks() {
+func (w *WhatsApp) rebuildNicks() []string {
 	if w.wc == nil {
-		return
+		return nil
 	}
 
 	users := w.wc.GetUsers()
@@ -26,12 +27,18 @@ func (w *WhatsApp) rebuildNicks() {
 	w.namesMu.Lock()
 	defer w.namesMu.Unlock()
 
-	w.rebuildNicksLocked(users)
+	return w.rebuildNicksLocked(users)
 }
 
 func (w *WhatsApp) rebuildNames() []string {
+	renamed, _ := w.rebuildNamesWithDiff()
+
+	return renamed
+}
+
+func (w *WhatsApp) rebuildNamesWithDiff() ([]string, []string) {
 	if w.wc == nil {
-		return nil
+		return nil, nil
 	}
 
 	users := w.wc.GetUsers()
@@ -40,18 +47,24 @@ func (w *WhatsApp) rebuildNames() []string {
 	w.namesMu.Lock()
 	defer w.namesMu.Unlock()
 
-	w.rebuildNicksLocked(users)
+	changedUsers := w.rebuildNicksLocked(users)
+	renamedChans := w.rebuildChannelNamesLocked(groups)
 
-	return w.rebuildChannelNamesLocked(groups)
+	return renamedChans, changedUsers
 }
 
-func (w *WhatsApp) rebuildNicksLocked(users []*whatsappclient.User) {
+func (w *WhatsApp) rebuildNicksLocked(users []*whatsappclient.User) []string {
 	slices.SortFunc(users, func(a, b *whatsappclient.User) int {
 		return strings.Compare(a.JID, b.JID)
 	})
 
+	prevNickByJID := w.nickByJID
+	prevRealByJID := w.realByJID
 	nickByJID := make(map[string]string, len(users))
 	jidByNick := make(map[string]string, len(users))
+	realByJID := make(map[string]string, len(users))
+
+	var changed []string
 
 	for _, u := range users {
 		if u == nil || u.JID == "" {
@@ -60,13 +73,34 @@ func (w *WhatsApp) rebuildNicksLocked(users []*whatsappclient.User) {
 
 		base := baseNickForUser(u)
 		nick := deduplicateName(base, u.JID, jidByNick, maxIRCNickLen)
+		display := firstNonEmpty(u.ContactName, u.PushName, u.BusinessName, u.PhoneNumber, nick)
+		realName := formatUserRealName(u, display)
 
 		nickByJID[u.JID] = nick
 		jidByNick[strings.ToLower(nick)] = u.JID
+		realByJID[u.JID] = realName
+
+		prevNick, hadPrev := prevNickByJID[u.JID]
+		if !hadPrev && w.fallbackNicks != nil {
+			prevNick, hadPrev = w.fallbackNicks[u.JID]
+			if hadPrev {
+				delete(w.fallbackNicks, u.JID)
+			}
+		}
+
+		if hadPrev {
+			prevReal, hadPrevReal := prevRealByJID[u.JID]
+			if prevNick != nick || (hadPrevReal && prevReal != realName) {
+				changed = append(changed, u.JID)
+			}
+		}
 	}
 
 	w.nickByJID = nickByJID
 	w.jidByNick = jidByNick
+	w.realByJID = realByJID
+
+	return changed
 }
 
 func (w *WhatsApp) rebuildChannelNamesLocked(groups []*whatsappclient.Group) []string {
@@ -127,7 +161,28 @@ func (w *WhatsApp) nickByUserJID(jid string) string {
 		return nick
 	}
 
-	return shortJID(jid)
+	fallback := shortJID(jid)
+	w.recordFallbackNick(jid, fallback)
+
+	return fallback
+}
+
+func (w *WhatsApp) recordFallbackNick(jid, fallback string) {
+	if jid == "" || fallback == "" {
+		return
+	}
+
+	w.namesMu.Lock()
+	if w.nickByJID[jid] == "" {
+		if w.fallbackNicks == nil {
+			w.fallbackNicks = make(map[string]string)
+		}
+
+		if _, exists := w.fallbackNicks[jid]; !exists && len(w.fallbackNicks) < maxFallbackNicks {
+			w.fallbackNicks[jid] = fallback
+		}
+	}
+	w.namesMu.Unlock()
 }
 
 func (w *WhatsApp) jidByIRCNick(nick string) string {

@@ -32,12 +32,16 @@ type WhatsApp struct {
 	onWsDisconnect         func(error)
 	connected              atomic.Bool
 	authExpired            atomic.Bool
+	authNotified           atomic.Bool
+	loggedOut              atomic.Bool
 	initialLoginDone       atomic.Bool
 	reconnectSyncNeeded    atomic.Bool
 	reconnectRefreshGroups atomic.Bool
 
 	done       chan struct{}
 	logoutOnce sync.Once
+	workerMu   sync.Mutex
+	wg         sync.WaitGroup
 
 	unregisterReloadHook func()
 
@@ -53,6 +57,8 @@ type WhatsApp struct {
 	idByChan       map[string]string
 	nickByJID      map[string]string
 	jidByNick      map[string]string
+	realByJID      map[string]string
+	fallbackNicks  map[string]string
 	groupAdmins    map[string]map[string]struct{}
 	groupSnapshots map[string]*whatsappclient.Group
 
@@ -176,6 +182,8 @@ func New(
 		idByChan:       make(map[string]string),
 		nickByJID:      make(map[string]string),
 		jidByNick:      make(map[string]string),
+		realByJID:      make(map[string]string),
+		fallbackNicks:  make(map[string]string),
 		groupSnapshots: make(map[string]*whatsappclient.Group),
 		history:        newHistoryStore(rc.WhatsApp.HistoryMaxPerChannel),
 		lastTyping:     make(map[string]time.Time),
@@ -197,31 +205,10 @@ func New(
 	})
 	wc.SetEnablePresence(rc.EnableTyping)
 	wc.OnConnect = func() {
-		if w.ctx.Err() != nil || w.authExpired.Load() {
-			return
-		}
-
-		if w.initialLoginDone.Load() && w.reconnectSyncNeeded.Swap(false) && w.cfg.Current().WhatsApp.ForceSyncOnReconnect {
-			wc.SyncContacts(w.ctx)
-		}
-
-		if onWsConnect != nil {
-			onWsConnect()
-		}
+		w.handleWsConnect(wc, onWsConnect)
 	}
 	wc.OnDisconnect = func(err error) {
-		if errors.Is(err, whatsappclient.ErrAuthExpired) || errors.Is(err, whatsappclient.ErrClientOutdated) {
-			w.handleAuthExpired(err)
-
-			return
-		}
-
-		w.connected.Store(false)
-		w.reconnectSyncNeeded.Store(true)
-
-		if onWsDisconnect != nil {
-			onWsDisconnect(err)
-		}
+		w.handleWsDisconnect(err, onWsDisconnect)
 	}
 
 	var lastEnableTyping atomic.Bool
@@ -235,12 +222,14 @@ func New(
 			wc.SetEnablePresence(newRC.EnableTyping)
 
 			if wc.Connected() {
-				go func(enable bool) {
+				enable := newRC.EnableTyping
+
+				w.goTracked(func() {
 					err := wc.SendPresence(w.ctx, enable)
 					if err != nil {
 						logger.Debugf("SendPresence(%v) on config reload failed: %v", enable, err)
 					}
-				}(newRC.EnableTyping)
+				})
 			}
 		}
 	}
@@ -262,7 +251,7 @@ func New(
 	w.rebuildNames()
 	w.initialLoginDone.Store(true)
 
-	go w.handleWhatsApp()
+	w.goTracked(w.handleWhatsApp)
 
 	return w, wc, nil
 }
@@ -299,49 +288,196 @@ func applyClientLogLevels(wc *whatsappclient.Client, rc *config.RuntimeConfig) {
 	}
 }
 
+func (w *WhatsApp) enterWorker() bool {
+	w.workerMu.Lock()
+	defer w.workerMu.Unlock()
+
+	if w.loggedOut.Load() {
+		return false
+	}
+
+	w.wg.Add(1)
+
+	return true
+}
+
+func (w *WhatsApp) goTracked(fn func()) bool {
+	if !w.enterWorker() {
+		return false
+	}
+
+	go func() {
+		defer w.wg.Done()
+
+		fn()
+	}()
+
+	return true
+}
+
+func (w *WhatsApp) handleWsConnect(wc *whatsappclient.Client, onWsConnect func()) {
+	if !w.enterWorker() {
+		return
+	}
+	defer w.wg.Done()
+
+	if w.ctx.Err() != nil || w.authExpired.Load() || !w.initialLoginDone.Load() {
+		return
+	}
+
+	if w.reconnectSyncNeeded.Swap(false) && w.cfg != nil && w.cfg.Current().WhatsApp.ForceSyncOnReconnect {
+		if wc != nil {
+			wc.SyncContacts(w.ctx)
+		}
+
+		changedUsers := w.rebuildNicks()
+		w.emitUpdatedUsers(changedUsers)
+	}
+
+	if w.loggedOut.Load() || w.ctx.Err() != nil || w.authExpired.Load() {
+		return
+	}
+
+	if onWsConnect != nil {
+		onWsConnect()
+	}
+}
+
+func (w *WhatsApp) handleWsDisconnect(err error, onWsDisconnect func(error)) {
+	if w.loggedOut.Load() {
+		return
+	}
+
+	if errors.Is(err, whatsappclient.ErrAuthExpired) || errors.Is(err, whatsappclient.ErrClientOutdated) {
+		w.handleAuthExpired(err)
+
+		return
+	}
+
+	w.connected.Store(false)
+	w.reconnectSyncNeeded.Store(true)
+	w.reconnectRefreshGroups.Store(true)
+
+	if !w.initialLoginDone.Load() {
+		return
+	}
+
+	if onWsDisconnect != nil {
+		onWsDisconnect(err)
+	}
+}
+
 func (w *WhatsApp) Protocol() string {
 	return protocolName
 }
 
 func (w *WhatsApp) handleAuthExpired(err error) {
-	if !w.authExpired.CompareAndSwap(false, true) {
+	w.authExpired.Store(true)
+	w.connected.Store(false)
+
+	if w.initialLoginDone.Load() {
+		w.notifyAuthExpired(err)
+	}
+}
+
+func (w *WhatsApp) notifyAuthExpired(err error) {
+	if w.loggedOut.Load() || w.onWsDisconnect == nil {
 		return
 	}
 
-	w.connected.Store(false)
+	if !w.authNotified.CompareAndSwap(false, true) {
+		return
+	}
 
 	if err == nil {
 		err = whatsappclient.ErrAuthExpired
 	}
 
-	if w.onWsDisconnect != nil {
-		w.onWsDisconnect(bridge.WrapAuthExpired(err))
-	}
+	w.onWsDisconnect(bridge.WrapAuthExpired(err))
 }
 
 func (w *WhatsApp) Connected() bool {
-	return w.connected.Load() && !w.authExpired.Load() && w.wc != nil && w.wc.Connected()
+	return !w.loggedOut.Load() && w.connected.Load() && !w.authExpired.Load() && w.wc != nil && w.wc.Connected()
 }
 
 func (w *WhatsApp) Logout(ctx context.Context) error {
 	var err error
 
 	w.logoutOnce.Do(func() {
+		w.workerMu.Lock()
+		w.loggedOut.Store(true)
+		w.workerMu.Unlock()
+
 		w.connected.Store(false)
 
 		if w.unregisterReloadHook != nil {
 			w.unregisterReloadHook()
 		}
 
-		close(w.done)
-		w.cancel()
+		w.sendLogoutEvent(ctx)
+
+		if w.done != nil {
+			close(w.done)
+		}
+
+		if w.cancel != nil {
+			w.cancel()
+		}
+
+		w.wg.Wait()
 
 		if w.wc != nil {
 			err = w.wc.Logout(ctx)
 		}
+
+		w.clearCaches()
 	})
 
 	return err
+}
+
+func (w *WhatsApp) sendLogoutEvent(ctx context.Context) {
+	if w.eventChan == nil {
+		return
+	}
+
+	timer := time.NewTimer(time.Second)
+	defer timer.Stop()
+
+	select {
+	case w.eventChan <- &bridge.Event{Type: "logout", Data: &bridge.LogoutEvent{}}:
+	case <-ctx.Done():
+	case <-timer.C:
+	}
+}
+
+func (w *WhatsApp) clearCaches() {
+	if w.history != nil {
+		w.history.clear()
+	}
+
+	if w.msgMetaCache != nil {
+		w.msgMetaCache.Purge()
+	}
+
+	if w.msgLastSentCache != nil {
+		w.msgLastSentCache.Purge()
+	}
+
+	w.namesMu.Lock()
+	clear(w.chanByID)
+	clear(w.idByChan)
+	clear(w.nickByJID)
+	clear(w.jidByNick)
+	clear(w.realByJID)
+	clear(w.fallbackNicks)
+	clear(w.groupAdmins)
+	clear(w.groupSnapshots)
+	w.namesMu.Unlock()
+
+	w.typingMu.Lock()
+	clear(w.lastTyping)
+	w.typingMu.Unlock()
 }
 
 func (w *WhatsApp) Ping(ctx context.Context, _ ...string) error {
@@ -375,9 +511,11 @@ func (w *WhatsApp) UpdateChannels(ctx context.Context) error {
 
 	w.wc.SyncContacts(ctx)
 	w.wc.SyncGroups(ctx)
+	w.snapshotAllGroups()
 
-	renamed := w.rebuildNames()
+	renamed, changedUsers := w.rebuildNamesWithDiff()
 	w.emitRenamedChannels(renamed, "")
+	w.emitUpdatedUsers(changedUsers)
 
 	return nil
 }
@@ -624,8 +762,11 @@ func (w *WhatsApp) GetUser(_ context.Context, userID string) *bridge.UserInfo {
 
 	u := w.wc.GetUser(userID)
 	if u == nil {
+		fallback := shortJID(userID)
+		w.recordFallbackNick(userID, fallback)
+
 		return &bridge.UserInfo{
-			Nick:     shortJID(userID),
+			Nick:     fallback,
 			User:     userID,
 			Username: userID,
 			Host:     protocolName,
@@ -772,7 +913,26 @@ func (w *WhatsApp) GetChannelName(_ context.Context, channelID string) string {
 }
 
 func (w *WhatsApp) GetChannelID(_ context.Context, name, _ string) string {
-	clean := strings.TrimPrefix(name, "#")
+	if name == "" {
+		return ""
+	}
+
+	if clean, ok := strings.CutPrefix(name, "#"); ok {
+		return w.resolveGroupChannelID(clean)
+	}
+
+	if id := w.resolveDirectChannelID(name); id != "" {
+		return id
+	}
+
+	if id := w.channelIDByName(name); id != "" {
+		return id
+	}
+
+	return w.jidByIRCNick(name)
+}
+
+func (w *WhatsApp) resolveGroupChannelID(clean string) string {
 	if clean == "" {
 		return ""
 	}
@@ -781,22 +941,28 @@ func (w *WhatsApp) GetChannelID(_ context.Context, name, _ string) string {
 		return id
 	}
 
-	if w.wc != nil {
-		if w.wc.GetGroup(clean) != nil {
-			return clean
-		}
-
-		if u := w.wc.GetUser(clean); u != nil && u.JID != "" {
-			return u.JID
-		}
-
-		if me := w.wc.Me(); me != nil && me.JID != "" && clean == me.JID {
-			return me.JID
-		}
+	if w.wc != nil && w.wc.GetGroup(clean) != nil {
+		return clean
 	}
 
-	if jid := w.jidByIRCNick(clean); jid != "" {
-		return jid
+	return ""
+}
+
+func (w *WhatsApp) resolveDirectChannelID(name string) string {
+	if w.wc == nil {
+		return ""
+	}
+
+	if w.wc.GetGroup(name) != nil {
+		return name
+	}
+
+	if u := w.wc.GetUser(name); u != nil && u.JID != "" {
+		return u.JID
+	}
+
+	if me := w.wc.Me(); me != nil && me.JID != "" && name == me.JID {
+		return me.JID
 	}
 
 	return ""
@@ -937,8 +1103,21 @@ func (w *WhatsApp) Part(ctx context.Context, channelID string) error {
 		return errors.New("whatsapp: not connected")
 	}
 
+	w.namesMu.Lock()
+	prevSnap, hadSnap := w.groupSnapshots[channelID]
+	delete(w.groupSnapshots, channelID)
+	w.namesMu.Unlock()
+
 	err := w.wc.LeaveGroup(ctx, channelID)
 	if err != nil {
+		if hadSnap {
+			w.namesMu.Lock()
+			if _, exists := w.groupSnapshots[channelID]; !exists {
+				w.groupSnapshots[channelID] = prevSnap
+			}
+			w.namesMu.Unlock()
+		}
+
 		return err
 	}
 
@@ -949,16 +1128,14 @@ func (w *WhatsApp) Part(ctx context.Context, channelID string) error {
 				Remover:   me,
 				Removed:   []*bridge.UserInfo{me},
 				ChannelID: channelID,
+				CreateAt:  time.Now().UnixMilli(),
 			},
 		})
 	}
 
-	w.namesMu.Lock()
-	delete(w.groupSnapshots, channelID)
-	w.namesMu.Unlock()
-
-	renamed := w.rebuildNames()
+	renamed, changedUsers := w.rebuildNamesWithDiff()
 	w.emitRenamedChannels(renamed, channelID)
+	w.emitUpdatedUsers(changedUsers)
 
 	return nil
 }
@@ -1034,8 +1211,9 @@ func (w *WhatsApp) CreateChannel(ctx context.Context, channelName, _ string) (*b
 
 	w.swapGroupSnapshot(g)
 
-	renamed := w.rebuildNames()
+	renamed, changedUsers := w.rebuildNamesWithDiff()
 	w.emitRenamedChannels(renamed, g.ID)
+	w.emitUpdatedUsers(changedUsers)
 
 	return &bridge.ChannelInfo{
 		ID:      g.ID,
@@ -1069,8 +1247,8 @@ func (w *WhatsApp) snapshotAllGroups() {
 	}
 
 	groups := w.wc.GetGroups()
+	snapshots := make(map[string]*whatsappclient.Group, len(groups))
 
-	w.namesMu.Lock()
 	for _, g := range groups {
 		if g == nil || g.ID == "" {
 			continue
@@ -1079,8 +1257,11 @@ func (w *WhatsApp) snapshotAllGroups() {
 		cp := *g
 		cp.Members = slices.Clone(g.Members)
 		cp.Admins = slices.Clone(g.Admins)
-		w.groupSnapshots[g.ID] = &cp
+		snapshots[g.ID] = &cp
 	}
+
+	w.namesMu.Lock()
+	w.groupSnapshots = snapshots
 	w.namesMu.Unlock()
 }
 
@@ -1335,17 +1516,32 @@ func (w *WhatsApp) GetDMOtherUserID(channelName, myUserID string) (string, bool)
 }
 
 func (w *WhatsApp) IsDMChannelName(channelName string) bool {
-	if w.wc == nil || channelName == "" {
+	if w.wc == nil || channelName == "" || strings.HasPrefix(channelName, "#") {
 		return false
 	}
 
-	clean := strings.TrimPrefix(channelName, "#")
-	if w.wc.GetGroup(clean) != nil || w.channelIDByName(clean) != "" {
+	if w.wc.GetGroup(channelName) != nil {
 		return false
 	}
 
-	return w.wc.GetUser(clean) != nil || w.jidByIRCNick(clean) != ""
+	if w.wc.GetUser(channelName) != nil {
+		return true
+	}
+
+	if me := w.wc.Me(); me != nil && me.JID != "" && channelName == me.JID {
+		return true
+	}
+
+	if w.channelIDByName(channelName) != "" {
+		return false
+	}
+
+	return w.jidByIRCNick(channelName) != ""
 }
+
+// ReplayHidesHistory implements bridge.ReplayHistoryHider because WhatsApp is
+// E2EE with no server-side history API (matching bridge/signal).
+func (w *WhatsApp) ReplayHidesHistory(_ string) bool { return true }
 
 func (w *WhatsApp) GetTeamName(_ context.Context, _ string) string { return "" }
 
