@@ -1,11 +1,13 @@
 package googlechat
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"regexp"
 	"slices"
 	"strings"
+	"time"
 	"unicode"
 	"unicode/utf8"
 
@@ -23,6 +25,8 @@ const (
 	channelTypeDirect = "D"
 	channelTypePublic = "O"
 	channelTypeGroup  = "G"
+
+	eventSyncTimeout = 10 * time.Second
 
 	blockquoteCharNonUnicode = "|"
 	blockquoteCharUnicode    = "▕"
@@ -83,7 +87,7 @@ func (g *GoogleChat) dispatchClientMessage(msg *googlechatclient.Message) {
 }
 
 func (g *GoogleChat) handleConnected() {
-	g.connected.Store(g.ctx.Err() == nil && !g.authExpired.Load())
+	g.connected.Store(!g.loggedOut.Load() && g.ctx.Err() == nil && !g.authExpired.Load())
 }
 
 func (g *GoogleChat) handleDisconnected(err error) {
@@ -110,12 +114,6 @@ func (g *GoogleChat) handlePosted(msg *googlechatclient.Message) {
 
 	// Suppress echoes of messages sent by this IRC session.
 	if g.gc.IsOwnMessageEcho(post.ID, post.ClientMessageID) {
-		return
-	}
-
-	if post.ID != "" && g.replayedMsgCache.Contains(post.ID) {
-		g.replayedMsgCache.Remove(post.ID)
-
 		return
 	}
 
@@ -167,28 +165,47 @@ func (g *GoogleChat) handlePostDeleted(msg *googlechatclient.Message) {
 		return
 	}
 
+	g.ensureConversationSynced(g.ctx, post.ConversationID)
+
+	encodedID := encodeGoogleChatID(post.ID)
+	if cached, ok := g.msgParentCache.Get(encodedID); ok {
+		post = enrichDeletedPost(post, cached)
+	}
+
+	g.msgParentCache.Remove(encodedID)
+
 	rc := g.cfg.Current()
 	if rc.GoogleChat.DisableShowOwnModified && g.isOwnUserID(post.FromID) {
 		return
 	}
 
-	g.ensureConversationSynced(g.ctx, post.ConversationID)
-
-	encodedID := encodeGoogleChatID(post.ID)
-	if post.ContentText == "" {
-		if cached, ok := g.msgParentCache.Get(encodedID); ok && cached.ReplyMsg != "" {
-			cp := *post
-			cp.ContentText = cached.ReplyMsg
-			post = &cp
-		}
-	}
-
-	g.msgParentCache.Remove(encodedID)
-
 	ev := g.chatMessageToEvent(g.ctx, post, "post_deleted")
 	if ev != nil {
 		g.sendEvent(ev)
 	}
+}
+
+func enrichDeletedPost(post *googlechatclient.ChatMessage, cached CachedPost) *googlechatclient.ChatMessage {
+	needText := post.ContentText == "" && cached.ReplyMsg != ""
+	needAuthor := post.FromID == "" && cached.ParentUser != nil && cached.ParentUser.User != ""
+
+	if !needText && !needAuthor {
+		return post
+	}
+
+	cp := *post
+	if needText {
+		cp.ContentText = cached.ReplyMsg
+	}
+
+	if needAuthor {
+		cp.FromID = cached.ParentUser.User
+		if cp.DisplayName == "" {
+			cp.DisplayName = cmp.Or(cached.ParentUser.Real, cached.ParentUser.Nick)
+		}
+	}
+
+	return &cp
 }
 
 func (g *GoogleChat) handleReaction(msg *googlechatclient.Message, added bool) {
@@ -343,11 +360,13 @@ func (g *GoogleChat) handleMemberChange(msg *googlechatclient.Message, added boo
 		return
 	}
 
-	actor := g.resolveUserInfo(g.ctx, msg.UserID, "")
+	g.batchResolveUsers(g.ctx, msg.UserID, msg.Members)
+
+	actor := g.userInfoFromCache(msg.UserID)
 	users := make([]*bridge.UserInfo, 0, len(msg.Members))
 
 	for _, uid := range msg.Members {
-		if info := g.resolveUserInfo(g.ctx, uid, ""); info != nil {
+		if info := g.userInfoFromCache(uid); info != nil {
 			users = append(users, info)
 		}
 	}
@@ -1149,12 +1168,57 @@ func (g *GoogleChat) bridgeChannelType(convID string) string {
 	}
 }
 
+func (g *GoogleChat) batchResolveUsers(ctx context.Context, actorID string, memberIDs []string) {
+	if g.gc == nil || g.gc.IsAborted(ctx) {
+		return
+	}
+
+	missing := make([]string, 0, len(memberIDs)+1)
+
+	if actorID != "" && g.gc.GetUser(actorID) == nil {
+		missing = append(missing, actorID)
+	}
+
+	for _, uid := range memberIDs {
+		if uid != "" && g.gc.GetUser(uid) == nil {
+			missing = append(missing, uid)
+		}
+	}
+
+	if len(missing) == 0 {
+		return
+	}
+
+	resolveCtx, cancel := context.WithTimeout(ctx, eventSyncTimeout)
+	defer cancel()
+
+	_, err := g.gc.ResolveUsers(resolveCtx, missing)
+	if err != nil && logger != nil {
+		logger.Debugf("batchResolveUsers(%d) failed: %v", len(missing), err)
+	}
+}
+
+func (g *GoogleChat) userInfoFromCache(userID string) *bridge.UserInfo {
+	if userID == "" {
+		return nil
+	}
+
+	if u := g.gc.GetUser(userID); u != nil {
+		return g.userToUserInfo(u)
+	}
+
+	return g.userToUserInfo(&googlechatclient.User{ID: userID})
+}
+
 func (g *GoogleChat) ensureConversationSynced(ctx context.Context, convID string) {
 	if convID == "" || g.gc.GetChannel(convID) != nil || g.gc.IsAborted(ctx) {
 		return
 	}
 
-	_, err := g.gc.SyncConversation(ctx, convID)
+	syncCtx, cancel := context.WithTimeout(ctx, eventSyncTimeout)
+	defer cancel()
+
+	_, err := g.gc.SyncConversation(syncCtx, convID)
 	if err != nil {
 		if logger != nil {
 			logger.Debugf("ensureConversationSynced(%s) failed: %v", convID, err)

@@ -1,0 +1,270 @@
+package googlechat
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"testing"
+
+	"github.com/42wim/matterircd/bridge"
+	"github.com/42wim/matterircd/config"
+	lru "github.com/hashicorp/golang-lru/v2"
+	"github.com/matterbridge/googlechatclient"
+	"github.com/spf13/pflag"
+	"github.com/stretchr/testify/assert"
+)
+
+func loadTestGoogleChatConfig(t *testing.T, tomlContent string) *config.Config {
+	t.Helper()
+
+	cfgPath := filepath.Join(t.TempDir(), "matterircd.toml")
+
+	err := os.WriteFile(cfgPath, []byte(tomlContent), 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := config.Load(cfgPath, pflag.NewFlagSet("test", pflag.ContinueOnError))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	return cfg
+}
+
+func TestGoogleChatLogoutOrderingAndCallbackGuards(t *testing.T) {
+	cfg := loadTestGoogleChatConfig(t, "")
+	bridgeCtx, bridgeCancel := context.WithCancel(t.Context())
+	evCh := make(chan *bridge.Event, 4)
+
+	g := &GoogleChat{
+		cfg:       cfg,
+		ctx:       bridgeCtx,
+		cancel:    bridgeCancel,
+		done:      make(chan struct{}),
+		eventChan: evCh,
+		chanByID:  make(map[string]string),
+		idByChan:  make(map[string]string),
+		nickByID:  make(map[string]string),
+		idByNick:  make(map[string]string),
+	}
+	g.connected.Store(true)
+
+	disconnectCalls := 0
+	connectCalls := 0
+
+	gc := g.buildClient(cfg.Current(), bridge.Credentials{}, func() {
+		connectCalls++
+	}, func(_ error) {
+		disconnectCalls++
+	}, nil)
+	g.gc = gc
+
+	err := g.Logout(t.Context())
+	if err != nil {
+		t.Fatalf("unexpected Logout error: %v", err)
+	}
+
+	assert.True(t, g.loggedOut.Load())
+	assert.False(t, g.connected.Load())
+
+	if g.ctx.Err() == nil {
+		t.Fatal("expected bridge context to be canceled after Logout")
+	}
+
+	select {
+	case ev := <-evCh:
+		assert.Equal(t, "logout", ev.Type)
+		_, ok := ev.Data.(*bridge.LogoutEvent)
+		assert.True(t, ok)
+	default:
+		t.Fatal("expected LogoutEvent to be emitted")
+	}
+
+	// Late EventConnected or OnWsConnect/OnWsDisconnect after Logout must be ignored.
+	g.handleConnected()
+	assert.False(t, g.connected.Load())
+
+	gc.OnWsConnect()
+	gc.OnWsDisconnect(errors.New("transient disconnect"))
+	assert.Equal(t, 0, connectCalls)
+	assert.Equal(t, 0, disconnectCalls)
+}
+
+func TestGoogleChatHandlePostDeletedRecoversCachedAuthor(t *testing.T) {
+	parentCache, _ := lru.New[string, CachedPost](16)
+	metaCache, _ := lru.New[string, msgMeta](16)
+	evCh := make(chan *bridge.Event, 4)
+	cfg := loadTestGoogleChatConfig(t, "[googlechat]\nDisableShowOwnModified = true\n")
+
+	gc := googlechatclient.New(googlechatclient.Credentials{})
+	gc.User = &googlechatclient.User{ID: "me-1", DisplayName: "Me"}
+	_ = gc.Logout(t.Context())
+
+	g := &GoogleChat{
+		gc:             gc,
+		cfg:            cfg,
+		ctx:            t.Context(),
+		eventChan:      evCh,
+		msgParentCache: parentCache,
+		msgMetaCache:   metaCache,
+		nickByID:       map[string]string{"u1": "alice", "me-1": "me"},
+	}
+
+	// Case 1: another user's deleted post arrives with empty FromID and empty ContentText.
+	encodedID := encodeGoogleChatID("raw-del-1")
+	parentCache.Add(encodedID, CachedPost{
+		ParentUser: &bridge.UserInfo{User: "u1", Nick: "alice", Real: "Alice"},
+		ReplyMsg:   "recovered text",
+	})
+
+	g.handlePostDeleted(&googlechatclient.Message{
+		Post: &googlechatclient.ChatMessage{
+			ID:             "raw-del-1",
+			ConversationID: "space/AAA",
+		},
+	})
+
+	select {
+	case ev := <-evCh:
+		cm, ok := ev.Data.(*bridge.ChannelMessageEvent)
+		if !ok {
+			t.Fatalf("expected ChannelMessageEvent, got %T", ev.Data)
+		}
+
+		if cm.Sender == nil {
+			t.Fatal("expected non-nil Sender")
+		}
+
+		assert.Equal(t, "u1", cm.Sender.User)
+		assert.Contains(t, cm.Text, "recovered text")
+	default:
+		t.Fatal("expected post_deleted event with recovered author")
+	}
+
+	// Case 2: own deleted post arrives with empty FromID; recovered author triggers DisableShowOwnModified.
+	ownEncoded := encodeGoogleChatID("raw-del-own")
+	parentCache.Add(ownEncoded, CachedPost{
+		ParentUser: &bridge.UserInfo{User: "me-1", Nick: "me", Real: "Me"},
+		ReplyMsg:   "own text",
+	})
+
+	g.handlePostDeleted(&googlechatclient.Message{
+		Post: &googlechatclient.ChatMessage{
+			ID:             "raw-del-own",
+			ConversationID: "space/AAA",
+		},
+	})
+
+	assert.False(t, parentCache.Contains(ownEncoded))
+
+	select {
+	case ev := <-evCh:
+		t.Fatalf("expected own delete to be suppressed by DisableShowOwnModified, got %+v", ev)
+	default:
+	}
+}
+
+func TestGoogleChatResolveUserInfoDoesNotPoisonCacheOnError(t *testing.T) {
+	gc := googlechatclient.New(googlechatclient.Credentials{})
+	_ = gc.Logout(t.Context())
+
+	g := &GoogleChat{
+		gc:       gc,
+		ctx:      t.Context(),
+		nickByID: make(map[string]string),
+		idByNick: make(map[string]string),
+	}
+
+	canceledCtx, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	info := g.resolveUserInfo(canceledCtx, "u-transient", "Fallback Name")
+	if info == nil {
+		t.Fatal("expected fallback UserInfo")
+	}
+
+	assert.Equal(t, "u-transient", info.User)
+	assert.Equal(t, "Fallback Name", info.Real)
+
+	// Because ResolveUsers errored, the client user cache must remain clean so future calls can retry.
+	assert.Nil(t, gc.GetUser("u-transient"))
+}
+
+func TestGoogleChatResolveOrCreateDMChannelIDUsesCachedSelfNote(t *testing.T) {
+	dmCache, _ := lru.New[string, string](16)
+	gc := googlechatclient.New(googlechatclient.Credentials{})
+	gc.User = &googlechatclient.User{ID: "me-1", DisplayName: "Me"}
+	_ = gc.Logout(t.Context())
+
+	dmCache.Add("me-1", "dm/self-note-123")
+
+	g := &GoogleChat{
+		gc:             gc,
+		dmChannelCache: dmCache,
+	}
+
+	convID, err := g.resolveOrCreateDMChannelID(t.Context(), "me-1")
+	if err != nil {
+		t.Fatalf("unexpected resolveOrCreateDMChannelID error: %v", err)
+	}
+
+	assert.Equal(t, "dm/self-note-123", convID)
+}
+
+func TestGoogleChatHiddenChannelsExcludedFromNamesAndCount(t *testing.T) {
+	g := &GoogleChat{
+		chanByID: make(map[string]string),
+		idByChan: make(map[string]string),
+		nickByID: make(map[string]string),
+		idByNick: make(map[string]string),
+	}
+
+	convs := []*googlechatclient.Conversation{
+		{ID: "space/AAA", Type: googlechatclient.ConversationSpace, DisplayName: "General", IsHidden: true},
+		{ID: "space/BBB", Type: googlechatclient.ConversationSpace, DisplayName: "General", IsHidden: false},
+	}
+
+	g.namesMu.Lock()
+	g.rebuildChannelNamesLocked(convs)
+	g.namesMu.Unlock()
+
+	// Hidden Space must not hold the "general" slug or force a hash suffix on the active Space.
+	assert.Equal(t, "general", g.chanByID["space/BBB"])
+	assert.Empty(t, g.chanByID["space/AAA"])
+	assert.Equal(t, "space/BBB", g.idByChan["general"])
+
+	// evictDMChannelCache removes only entries matching the parted conversation.
+	g.dmChannelCache, _ = lru.New[string, string](16)
+	g.dmChannelCache.Add("u1", "dm/111")
+	g.dmChannelCache.Add("u2", "dm/222")
+	g.evictDMChannelCache("dm/111")
+
+	_, hasU1 := g.dmChannelCache.Get("u1")
+	gotU2, hasU2 := g.dmChannelCache.Get("u2")
+
+	assert.False(t, hasU1)
+	assert.True(t, hasU2)
+	assert.Equal(t, "dm/222", gotU2)
+}
+
+func TestGoogleChatStatusUserReturnsErrorWithoutDoubleRPC(t *testing.T) {
+	gc := googlechatclient.New(googlechatclient.Credentials{})
+	_ = gc.Logout(t.Context())
+
+	g := &GoogleChat{
+		gc:  gc,
+		ctx: t.Context(),
+	}
+
+	canceledCtx, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	status, err := g.StatusUser(canceledCtx, "u-1")
+	assert.Empty(t, status)
+
+	if err == nil {
+		t.Fatal("expected error from StatusUser with canceled context")
+	}
+}
