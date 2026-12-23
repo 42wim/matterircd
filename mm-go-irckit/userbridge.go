@@ -5086,7 +5086,7 @@ func (u *User) loginTo(protocol string) error {
 			return
 		}
 
-		u.handleBridgeWsError(err)
+		u.handleBridgeWsErrorFor(protocol, err)
 	}
 
 	br, err := u.openBridge(protocol, eventChan, onSynced, onWsError)
@@ -6546,60 +6546,66 @@ func (u *User) getDB(protocol ...string) *bolt.DB {
 }
 
 func (u *User) handleBridgeWsError(err error) {
+	u.handleBridgeWsErrorFor("", err)
+}
+
+func (u *User) handleBridgeWsErrorFor(protocol string, err error) {
 	if errors.Is(err, bridge.ErrAuthExpired) {
-		u.handleBridgeAuthExpired(err.Error())
+		u.handleBridgeAuthExpired(protocol, err.Error())
 
 		return
 	}
 
 	if err != nil {
-		u.handleBridgeDisconnect(err.Error())
+		u.handleBridgeDisconnect(protocol, err.Error())
+
 		return
 	}
 
-	u.handleBridgeDisconnect("")
+	u.handleBridgeDisconnect(protocol, "")
 }
 
-func (u *User) handleBridgeDisconnect(reason string) {
+func (u *User) handleBridgeDisconnect(protocol, reason string) {
 	if !u.connState.CompareAndSwap(connStateConnected, connStateDisconnected) {
 		return
 	}
 
-	protoName := u.protocolServerName()
+	protoName := u.protocolServerName(protocol)
 
 	detail := ""
 	if reason != "" {
 		detail = " (" + sanitizeIRCTrailing(reason) + ")"
 	}
 
-	u.sendServerNotice(fmt.Sprintf("Disconnected from %s%s, reconnecting...", protoName, detail))
+	u.sendServerNotice(fmt.Sprintf("Disconnected from %s%s, reconnecting...", protoName, detail), protocol)
 }
 
-func (u *User) handleBridgeAuthExpired(reason string) {
+func (u *User) handleBridgeAuthExpired(protocol, reason string) {
 	if u.connState.Swap(connStateAuthExpired) == connStateAuthExpired {
 		return
 	}
 
-	protoName := u.protocolServerName()
+	if protocol == "" {
+		if br := u.currentBridge(); br != nil {
+			protocol = br.Protocol()
+		}
+	}
+
+	protoName := u.protocolServerName(protocol)
 
 	detail := ""
 	if reason != "" {
 		detail = " (" + sanitizeIRCTrailing(reason) + ")"
 	}
 
-	u.sendServerNotice(fmt.Sprintf("\x02\x0304SESSION EXPIRED\x03\x02: Disconnected from %s%s — please re-authenticate", protoName, detail))
+	u.sendServerNotice(fmt.Sprintf("\x02\x0304SESSION EXPIRED\x03\x02: Disconnected from %s%s — please re-authenticate", protoName, detail), protocol)
 
-	if u.Srv == nil {
+	if u.Srv == nil || protocol == "" {
 		return
 	}
 
-	br := u.currentBridge()
-	if br == nil {
-		return
-	}
-
-	if svc, ok := u.Srv.HasUser(br.Protocol()); ok {
-		u.MsgUser(svc, fmt.Sprintf("\x02\x0304Session expired\x03\x02: disconnected from %s%s — please re-authenticate (/msg %s login).", protoName, detail, br.Protocol()))
+	if svc, ok := u.Srv.HasUser(protocol); ok {
+		u.MsgUser(svc, fmt.Sprintf("\x02\x0304Session expired\x03\x02: disconnected from %s%s — please re-authenticate (/msg %s login).", protoName, detail, protocol))
 	}
 }
 

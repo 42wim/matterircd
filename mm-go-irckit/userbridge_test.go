@@ -5286,26 +5286,58 @@ func TestLastViewedSaveFileReloadSendsServerNotice(t *testing.T) {
 }
 
 func TestHandleBridgeAuthExpiredEmitsNoticeAndServicePM(t *testing.T) {
-	br := &replayTestBridge{protocol: serviceGoogleChat}
-	u, rc := newRecordingTestUserBridge(t, "", br)
+	t.Run("active bridge", func(t *testing.T) {
+		br := &replayTestBridge{protocol: serviceGoogleChat}
+		u, rc := newRecordingTestUserBridge(t, "", br)
 
-	svc := &User{UserInfo: &bridge.UserInfo{Nick: serviceGoogleChat, User: serviceGoogleChat, Host: serviceName}}
-	u.Srv.Add(svc)
-	rc.take()
+		svc := &User{UserInfo: &bridge.UserInfo{Nick: serviceGoogleChat, User: serviceGoogleChat, Host: serviceName}}
+		u.Srv.Add(svc)
+		rc.take()
 
-	u.handleBridgeWsError(bridge.WrapAuthExpired(errors.New("cookies expired")))
+		u.handleBridgeWsError(bridge.WrapAuthExpired(errors.New("cookies expired")))
 
-	out := rc.take()
-	assert.Contains(t, out, ":GoogleChat NOTICE * :*** \x02\x0304SESSION EXPIRED\x03\x02: Disconnected from GoogleChat (cookies expired) — please re-authenticate")
-	assert.Contains(t, out, ":googlechat!googlechat@service PRIVMSG "+testBridgeUser+" :\x02\x0304Session expired\x03\x02: disconnected from GoogleChat (cookies expired) — please re-authenticate (/msg googlechat login).")
-	assert.Equal(t, connStateAuthExpired, u.connState.Load())
+		out := rc.take()
+		assert.Contains(t, out, ":GoogleChat NOTICE * :*** \x02\x0304SESSION EXPIRED\x03\x02: Disconnected from GoogleChat (cookies expired) — please re-authenticate")
+		assert.Contains(t, out, ":googlechat!googlechat@service PRIVMSG "+testBridgeUser+" :\x02\x0304Session expired\x03\x02: disconnected from GoogleChat (cookies expired) — please re-authenticate (/msg googlechat login).")
+		assert.Equal(t, connStateAuthExpired, u.connState.Load())
 
-	// Repeated auth-expired callbacks must be suppressed.
-	u.handleBridgeWsError(bridge.WrapAuthExpired(errors.New("cookies expired again")))
-	assert.Empty(t, rc.take())
+		// Repeated auth-expired callbacks must be suppressed.
+		u.handleBridgeWsError(bridge.WrapAuthExpired(errors.New("cookies expired again")))
+		assert.Empty(t, rc.take())
+	})
+
+	t.Run("before bridge is published in loginTo", func(t *testing.T) {
+		u, rc := newRecordingTestUserBridge(t, "", &replayTestBridge{protocol: serviceWhatsApp})
+		u.br = nil
+
+		svc := &User{UserInfo: &bridge.UserInfo{Nick: serviceWhatsApp, User: serviceWhatsApp, Host: serviceName}}
+		u.Srv.Add(svc)
+		rc.take()
+
+		u.handleBridgeWsErrorFor(serviceWhatsApp, bridge.WrapAuthExpired(errors.New("logged out")))
+
+		out := rc.take()
+		assert.Contains(t, out, ":WhatsApp NOTICE * :*** \x02\x0304SESSION EXPIRED\x03\x02: Disconnected from WhatsApp (logged out) — please re-authenticate")
+		assert.Contains(t, out, ":whatsapp!whatsapp@service PRIVMSG "+testBridgeUser+" :\x02\x0304Session expired\x03\x02: disconnected from WhatsApp (logged out) — please re-authenticate (/msg whatsapp login).")
+		assert.Equal(t, connStateAuthExpired, u.connState.Load())
+	})
+
+	t.Run("missing service user still emits server notice", func(t *testing.T) {
+		u, rc := newRecordingTestUserBridge(t, "", &replayTestBridge{protocol: serviceSignal})
+		u.br = nil
+		u.pruneInactiveServices("")
+
+		rc.take()
+
+		u.handleBridgeWsErrorFor(serviceSignal, bridge.WrapAuthExpired(errors.New("device unlinked")))
+
+		out := rc.take()
+		assert.Contains(t, out, ":Signal NOTICE * :*** \x02\x0304SESSION EXPIRED\x03\x02: Disconnected from Signal (device unlinked) — please re-authenticate")
+		assert.NotContains(t, out, "PRIVMSG")
+	})
 }
 
-func TestCmdPrivMsgRejectsChannelAndDMWhenAuthExpired(t *testing.T) {
+func TestCmdPrivMsgAndTagMsgWhenAuthExpired(t *testing.T) {
 	br := &replayTestBridge{protocol: serviceGoogleChat}
 	u, rc := newRecordingTestUserBridge(t, "", br)
 
@@ -5320,21 +5352,32 @@ func TestCmdPrivMsgRejectsChannelAndDMWhenAuthExpired(t *testing.T) {
 	u.handleBridgeWsError(bridge.WrapAuthExpired(errors.New("cookies expired")))
 	rc.take()
 
-	// Channel send while auth-expired returns ERR_CANNOTSENDTOCHAN with re-auth hint.
-	err := CmdPrivMsg(u.Srv, u, &irc.Message{
-		Command:  irc.PRIVMSG,
-		Params:   []string{ch.String()},
-		Trailing: "hello channel",
-	})
-	if err != nil {
-		t.Fatal(err)
+	wantChanErr := " 404 " + testBridgeUser + " " + ch.String() + " :cannot send message: GoogleChat session expired — please re-authenticate (/msg googlechat login)"
+
+	// All channel message forms (plain, reaction, edit, reply, bare ID, quote, /me) are rejected with the auth-expired hint.
+	for _, payload := range []string{
+		"hello channel",
+		"+👍",
+		"s/old/new/",
+		"@@abc123 threaded reply",
+		"@@abc123",
+		">@@abc123 quoted reply",
+		"\x01ACTION waves\x01",
+	} {
+		err := CmdPrivMsg(u.Srv, u, &irc.Message{
+			Command:  irc.PRIVMSG,
+			Params:   []string{ch.String()},
+			Trailing: payload,
+		})
+		if err != nil {
+			t.Fatalf("payload %q: unexpected error: %v", payload, err)
+		}
+
+		assert.Contains(t, rc.take(), wantChanErr, "payload=%q", payload)
 	}
 
-	chanOut := rc.take()
-	assert.Contains(t, chanOut, " 404 "+testBridgeUser+" "+ch.String()+" :cannot send message: GoogleChat session expired — please re-authenticate (/msg googlechat login)")
-
 	// DM send while auth-expired returns service-bot error in the DM window.
-	err = CmdPrivMsg(u.Srv, u, &irc.Message{
+	err := CmdPrivMsg(u.Srv, u, &irc.Message{
 		Command:  irc.PRIVMSG,
 		Params:   []string{"alice"},
 		Trailing: "hello alice",
@@ -5345,4 +5388,32 @@ func TestCmdPrivMsgRejectsChannelAndDMWhenAuthExpired(t *testing.T) {
 
 	dmOut := rc.take()
 	assert.Contains(t, dmOut, ":googlechat!googlechat@service PRIVMSG alice :cannot send message: GoogleChat session expired — please re-authenticate (/msg googlechat login)")
+
+	// TAGMSG typing notifications are ignored silently (must not call br.SendTyping on nil embedded Bridger).
+	err = CmdTagMsg(u.Srv, u, &irc.Message{
+		Command: "TAGMSG",
+		Params:  []string{ch.String()},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	assert.Empty(t, rc.take())
+
+	// Service-bot commands remain unblocked so the user can re-authenticate.
+	err = CmdPrivMsg(u.Srv, u, &irc.Message{
+		Command:  irc.PRIVMSG,
+		Params:   []string{serviceGoogleChat},
+		Trailing: "login help",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	assert.Eventually(t, func() bool {
+		out := rc.take()
+
+		return strings.Contains(out, ":googlechat!googlechat@service PRIVMSG "+testBridgeUser+" :") &&
+			!strings.Contains(out, "cannot send message:")
+	}, 2*time.Second, 10*time.Millisecond)
 }

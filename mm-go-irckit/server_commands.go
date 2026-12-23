@@ -912,6 +912,10 @@ func CmdPrivMsg(s Server, u *User, msg *irc.Message) error {
 		return nil
 	}
 
+	if rejectAuthExpiredSend(s, u, query) {
+		return nil
+	}
+
 	// Convert IRC formatting / emphasis to markdown.
 	msg.Trailing = utils.Irc2Markdown(msg.Trailing)
 
@@ -962,10 +966,6 @@ func CmdPrivMsg(s Server, u *User, msg *irc.Message) error {
 		br := u.currentBridge()
 		if br == nil {
 			logger.Tracef("bridge was nil, ignored message")
-			return nil
-		}
-
-		if sendAuthExpiredError(s, u, br, query) {
 			return nil
 		}
 
@@ -1032,10 +1032,6 @@ func CmdPrivMsg(s Server, u *User, msg *irc.Message) error {
 			br := u.currentBridge()
 			if br == nil {
 				logger.Tracef("bridge was nil, ignored message")
-				return nil
-			}
-
-			if sendAuthExpiredError(s, u, br, query) {
 				return nil
 			}
 
@@ -2253,7 +2249,7 @@ func resolveThreadTarget(s Server, u *User, channelName, threadID string) (strin
 }
 
 func CmdTagMsg(s Server, u *User, msg *irc.Message) error {
-	if len(msg.Params) == 0 {
+	if len(msg.Params) == 0 || u.connState.Load() == connStateAuthExpired {
 		return nil
 	}
 
@@ -2870,12 +2866,36 @@ func parseCTCP(s Server, u *User, target string, text string) bool {
 	}
 }
 
-func sendAuthExpiredError(s Server, u *User, br bridge.Bridger, target string) bool {
+func isBridgeMessageTarget(s Server, target string) bool {
+	if ch, exists := s.HasChannel(target); exists {
+		chID := ch.ID()
+
+		return chID != "&messages" && chID != "&users"
+	}
+
+	if toUser, exists := s.HasUser(target); exists {
+		return !isServiceUser(toUser) && (toUser.Ghost || toUser.Me)
+	}
+
+	return false
+}
+
+func rejectAuthExpiredSend(s Server, u *User, target string) bool {
 	if u.connState.Load() != connStateAuthExpired {
 		return false
 	}
 
-	sendDeliveryError(s, u, target, fmt.Sprintf("cannot send message: %s session expired — please re-authenticate (/msg %s login)", u.protocolServerName(), br.Protocol()))
+	if !isBridgeMessageTarget(s, target) {
+		return false
+	}
+
+	br := u.currentBridge()
+	if br == nil {
+		return false
+	}
+
+	proto := br.Protocol()
+	sendDeliveryError(s, u, target, fmt.Sprintf("cannot send message: %s session expired — please re-authenticate (/msg %s login)", u.protocolServerName(proto), proto))
 
 	return true
 }
