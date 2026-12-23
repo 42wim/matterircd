@@ -4,7 +4,11 @@ import (
 	"context"
 	"errors"
 	"regexp"
+	"slices"
 	"strings"
+	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/42wim/matterircd/bridge"
 	"github.com/42wim/matterircd/config"
@@ -78,7 +82,7 @@ func (m *MSTeams) dispatchClientMessage(msg *msteamsclient.Message) {
 }
 
 func (m *MSTeams) handleConnected() {
-	m.connected.Store(m.ctx.Err() == nil && !m.authExpired.Load())
+	m.connected.Store(m.ctx.Err() == nil && !m.authExpired.Load() && !m.loggedOut.Load())
 }
 
 func (m *MSTeams) handleDisconnected(err error) {
@@ -210,7 +214,7 @@ func (m *MSTeams) handleReaction(msg *msteamsclient.Message, added bool) {
 		m.rememberMessageConv(parentID, r.ConversationID)
 	}
 
-	parentUser, replySuffix := m.buildReactionReplySuffix(encodedMsgID, msg.Post, rc)
+	parentUser, replySuffix := m.buildReactionReplySuffix(m.ctx, r.ConversationID, r.MessageID, encodedMsgID, msg.Post, rc)
 
 	evData := &bridge.ReactionAddEvent{
 		Receiver:    m.dmReceiverFor(r.ConversationID, sender),
@@ -234,12 +238,12 @@ func (m *MSTeams) handleReaction(msg *msteamsclient.Message, added bool) {
 	m.sendEvent(&bridge.Event{Type: "reaction_remove", Data: &rem})
 }
 
-func (m *MSTeams) buildReactionReplySuffix(encodedMsgID string, post *msteamsclient.ChatMessage, rc *config.RuntimeConfig) (*bridge.UserInfo, string) {
+func (m *MSTeams) buildReactionReplySuffix(ctx context.Context, convID, rawMsgID, encodedMsgID string, post *msteamsclient.ChatMessage, rc *config.RuntimeConfig) (*bridge.UserInfo, string) {
 	if rc.MSTeams.HideReactions {
 		return nil, ""
 	}
 
-	parentUser, parentText := m.reactionParentContext(encodedMsgID, post, rc.MSTeams.ShortenRepliesTo)
+	parentUser, parentText := m.reactionParentContext(ctx, convID, rawMsgID, encodedMsgID, post, rc.MSTeams.ShortenRepliesTo)
 	if rc.MSTeams.HideReplies || parentText == "" {
 		return parentUser, ""
 	}
@@ -255,16 +259,72 @@ func (m *MSTeams) buildReactionReplySuffix(encodedMsgID string, post *msteamscli
 	return parentUser, " (re: " + parentText + ")"
 }
 
-func (m *MSTeams) reactionParentContext(encodedMsgID string, post *msteamsclient.ChatMessage, shorten int) (*bridge.UserInfo, string) {
-	if cached, ok := m.msgParentCache.Get(encodedMsgID); ok {
-		return cached.ParentUser, cached.ReplyMsg
+func (m *MSTeams) reactionParentContext(ctx context.Context, convID, rawMsgID, encodedMsgID string, post *msteamsclient.ChatMessage, shorten int) (*bridge.UserInfo, string) {
+	if m.msgParentCache != nil {
+		if cached, ok := m.msgParentCache.Get(encodedMsgID); ok {
+			return cached.ParentUser, cached.ReplyMsg
+		}
 	}
 
-	if post == nil {
-		return nil, ""
+	if post != nil {
+		parentUser := m.resolveUserInfo(ctx, post.FromMRI, post.DisplayName)
+		summary := m.formatSummary(post.ContentText, shorten)
+
+		if post.ContentText != "" {
+			parentRoot := ""
+			if post.RootMessageID != "" {
+				parentRoot = encodeTeamsID(convID, post.RootMessageID)
+			}
+
+			m.cachePostContext(encodedMsgID, parentRoot, parentUser, post.ContentText, shorten)
+		}
+
+		return parentUser, summary
 	}
 
-	return m.resolveUserInfo(m.ctx, post.FromMRI, post.DisplayName), m.formatSummary(post.ContentText, shorten)
+	if parent, ok := m.resolveParentPost(ctx, convID, rawMsgID, encodedMsgID, shorten); ok {
+		return parent.ParentUser, parent.ReplyMsg
+	}
+
+	return nil, ""
+}
+
+func (m *MSTeams) resolveParentPost(ctx context.Context, convID, rawMsgID, encodedID string, shorten int) (CachedPost, bool) {
+	if encodedID != "" && m.msgParentCache != nil {
+		if cached, ok := m.msgParentCache.Get(encodedID); ok {
+			return cached, true
+		}
+	}
+
+	if m.mc == nil || convID == "" || rawMsgID == "" {
+		return CachedPost{}, false
+	}
+
+	parentMsg, err := m.mc.GetMessage(ctx, convID, rawMsgID)
+	if err != nil || parentMsg == nil || parentMsg.ContentText == "" {
+		return CachedPost{}, false
+	}
+
+	parentUser := m.resolveUserInfo(ctx, parentMsg.FromMRI, parentMsg.DisplayName)
+
+	parentRoot := ""
+	if parentMsg.RootMessageID != "" {
+		parentRoot = encodeTeamsID(convID, parentMsg.RootMessageID)
+	}
+
+	m.cachePostContext(encodedID, parentRoot, parentUser, parentMsg.ContentText, shorten)
+
+	if m.msgParentCache != nil {
+		if cached, ok := m.msgParentCache.Get(encodedID); ok {
+			return cached, true
+		}
+	}
+
+	return CachedPost{
+		RootID:     encodedID,
+		ParentUser: parentUser,
+		ReplyMsg:   m.formatSummary(parentMsg.ContentText, shorten),
+	}, true
 }
 
 func (m *MSTeams) handleTyping(msg *msteamsclient.Message) {
@@ -312,7 +372,9 @@ func (m *MSTeams) handleMemberChange(msg *msteamsclient.Message, added bool) {
 		return
 	}
 
-	m.ensureConversationSynced(m.ctx, msg.Channel)
+	if added {
+		m.ensureConversationSynced(m.ctx, msg.Channel)
+	}
 
 	actor := m.resolveUserInfo(m.ctx, msg.UserID, "")
 	users := make([]*bridge.UserInfo, 0, len(msg.Members))
@@ -411,7 +473,7 @@ func (m *MSTeams) chatMessageToEvent(ctx context.Context, post *msteamsclient.Ch
 	}
 
 	rc := m.cfg.Current()
-	text := m.formatIncomingText(post, eventKind, parentID, rc)
+	text := m.formatIncomingText(ctx, post, eventKind, parentID, rc)
 
 	files := attachmentsToBridgeFiles(post.Attachments)
 	if text == "" && len(files) == 0 {
@@ -479,12 +541,13 @@ func hasMSTeamsBroadcastMention(mentions []msteamsclient.Mention, text string) b
 	return msTeamsBroadcastMentionRegexp.MatchString(text)
 }
 
-func (m *MSTeams) formatIncomingText(post *msteamsclient.ChatMessage, eventKind, parentID string, rc *config.RuntimeConfig) string {
+func (m *MSTeams) formatIncomingText(ctx context.Context, post *msteamsclient.ChatMessage, eventKind, parentID string, rc *config.RuntimeConfig) string {
 	text := m.rewriteIncomingMentions(post.ContentText, post.Mentions)
 	useUnicode := rc.MSTeams.Formatter.Unicode
 
 	if parentID != "" && !rc.MSTeams.HideReplies {
-		if parent, ok := m.msgParentCache.Get(parentID); ok && parent.ParentUser != nil && parent.ReplyMsg != "" {
+		parent, ok := m.resolveParentPost(ctx, post.ConversationID, post.RootMessageID, parentID, rc.MSTeams.ShortenRepliesTo)
+		if ok && parent.ParentUser != nil && parent.ReplyMsg != "" {
 			replyMsg := parent.ReplyMsg
 			if rc.MSTeams.DisableDefaultMentions {
 				replyMsg = utils.SanitizeDefaultMentions(replyMsg, useUnicode)
@@ -509,8 +572,16 @@ func (m *MSTeams) rewriteIncomingMentions(text string, mentions []msteamsclient.
 		return text
 	}
 
-	for _, mention := range mentions {
-		name := strings.TrimSpace(mention.DisplayName)
+	ordered := mentions
+	if len(mentions) > 1 {
+		ordered = slices.Clone(mentions)
+		slices.SortStableFunc(ordered, func(a, b msteamsclient.Mention) int {
+			return len(strings.TrimSpace(b.DisplayName)) - len(strings.TrimSpace(a.DisplayName))
+		})
+	}
+
+	for _, mention := range ordered {
+		name := strings.TrimPrefix(strings.TrimSpace(mention.DisplayName), "@")
 		if name == "" {
 			continue
 		}
@@ -520,20 +591,108 @@ func (m *MSTeams) rewriteIncomingMentions(text string, mentions []msteamsclient.
 			continue
 		}
 
-		if strings.Contains(text, "@"+name) {
-			text = strings.ReplaceAll(text, "@"+name, repl)
-		} else {
-			text = strings.ReplaceAll(text, name, repl)
+		if updated, ok := replaceMentionToken(text, "@"+name, repl); ok {
+			text = updated
+		} else if updated, ok := replaceMentionToken(text, name, repl); ok {
+			text = updated
 		}
 	}
 
 	return text
 }
 
+func isMentionWordRune(r rune) bool {
+	return unicode.IsLetter(r) || unicode.IsDigit(r) || r == '_'
+}
+
+func replaceMentionToken(text, target, repl string) (string, bool) {
+	if target == "" || !strings.Contains(text, target) {
+		return text, false
+	}
+
+	var b strings.Builder
+
+	replaced := false
+	searchFrom := 0
+	lastWrite := 0
+
+	for searchFrom <= len(text)-len(target) {
+		rel := strings.Index(text[searchFrom:], target)
+		if rel < 0 {
+			break
+		}
+
+		idx := searchFrom + rel
+		end := idx + len(target)
+
+		if mentionBoundariesOK(text, idx, end) {
+			if target == repl {
+				return text, true
+			}
+
+			if !replaced {
+				b.Grow(len(text))
+			}
+
+			b.WriteString(text[lastWrite:idx])
+			b.WriteString(repl)
+
+			lastWrite = end
+			searchFrom = end
+			replaced = true
+
+			continue
+		}
+
+		_, size := utf8.DecodeRuneInString(text[idx:])
+		searchFrom = idx + max(size, 1)
+	}
+
+	if !replaced {
+		return text, false
+	}
+
+	b.WriteString(text[lastWrite:])
+
+	return b.String(), true
+}
+
+func mentionBoundariesOK(text string, start, end int) bool {
+	if start > 0 {
+		prev, _ := utf8.DecodeLastRuneInString(text[:start])
+		if isMentionWordRune(prev) || prev == '@' {
+			return false
+		}
+	}
+
+	if end < len(text) {
+		next, _ := utf8.DecodeRuneInString(text[end:])
+		if isMentionWordRune(next) {
+			return false
+		}
+	}
+
+	return true
+}
+
 func (m *MSTeams) mentionReplacement(mention msteamsclient.Mention, displayName string) string {
 	switch {
-	case strings.HasPrefix(mention.MRI, "8:") || strings.HasPrefix(mention.MRI, "28:"):
+	case isValidUserMRI(mention.MRI):
 		nick := m.nickForMRI(mention.MRI)
+		fallbackNick := "user-" + shortHash(mention.MRI)
+
+		if nick != "" && nick != fallbackNick {
+			return "@" + nick
+		}
+
+		if clean := strings.TrimPrefix(displayName, "@"); clean != "" {
+			if sanitized := sanitizeIRCNick(clean); sanitized != "" {
+				return "@" + sanitized
+			}
+
+			return "@" + clean
+		}
+
 		if nick == "" {
 			return ""
 		}
@@ -547,7 +706,7 @@ func (m *MSTeams) mentionReplacement(mention msteamsclient.Mention, displayName 
 }
 
 func (m *MSTeams) cachePostContext(encodedID, parentID string, sender *bridge.UserInfo, plainText string, shorten int) {
-	if encodedID == "" || plainText == "" {
+	if encodedID == "" || plainText == "" || m.msgParentCache == nil {
 		return
 	}
 
@@ -716,11 +875,18 @@ func (m *MSTeams) bridgeChannelType(convID string) string {
 }
 
 func (m *MSTeams) ensureConversationSynced(ctx context.Context, convID string) {
-	if convID == "" || m.mc.GetChannel(convID) != nil {
+	if convID == "" || m.mc == nil || m.mc.GetChannel(convID) != nil {
 		return
 	}
 
-	err := m.UpdateChannels(ctx)
+	if !m.allowConvSync(convID, time.Now()) {
+		return
+	}
+
+	syncCtx, cancel := context.WithTimeout(ctx, convSyncTimeout)
+	defer cancel()
+
+	err := m.UpdateChannels(syncCtx)
 	if err != nil && logger != nil {
 		logger.Debugf("ensureConversationSynced(%s) failed: %v", convID, err)
 	}

@@ -17,6 +17,7 @@ import (
 const (
 	defaultMessagesLimit = 50
 	maxMessagesLimit     = 200
+	maxSincePages        = 10
 	typingDebounceWindow = 4 * time.Second
 
 	msgFieldContent     = "content"
@@ -493,22 +494,84 @@ func sortMessagesChronologically(msgs []*ChatMessage) {
 }
 
 // GetMessagesSince returns messages in conversationID created strictly after
-// since (epoch milliseconds), in chronological order. Returns nil on API error
-// so callers do not advance read state past missed history.
+// since (epoch milliseconds), in chronological order. Returns nil on any page
+// API error so callers do not advance read state past missed history.
 func (c *Client) GetMessagesSince(ctx context.Context, conversationID string, since int64) ([]*ChatMessage, error) {
-	msgs, err := c.GetMessages(ctx, conversationID, maxMessagesLimit)
-	if err != nil {
-		return nil, err
+	ep := c.Endpoints()
+	if ep.ChatService == "" {
+		return nil, errors.New("msteamsclient: not authenticated")
 	}
 
-	out := make([]*ChatMessage, 0, len(msgs))
-	for _, msg := range msgs {
-		if msg.CreateAt > since {
-			out = append(out, msg)
+	nextURL := fmt.Sprintf(
+		"%s/v1/users/ME/conversations/%s/messages?pageSize=%d&view=msnp24Equivalent%%7CsupportsMessageProperties",
+		ep.ChatService,
+		url.PathEscape(conversationID),
+		maxMessagesLimit,
+	)
+
+	out := make([]*ChatMessage, 0)
+
+	for pages := 0; pages < maxSincePages && len(out) < maxMessagesLimit && nextURL != ""; pages++ {
+		var resp rawMessagesResponse
+
+		err := c.doJSON(ctx, http.MethodGet, nextURL, authSkypeToken, "", nil, &resp)
+		if err != nil {
+			return nil, fmt.Errorf("msteamsclient: get messages since for %s: %w", conversationID, err)
 		}
+
+		if len(resp.Messages) == 0 {
+			break
+		}
+
+		var reachedSince, hitLimit bool
+
+		out, reachedSince, hitLimit = c.appendMessagesSince(out, resp.Messages, conversationID, since, maxMessagesLimit)
+		if reachedSince || hitLimit || resp.Metadata.BackwardLink == "" || resp.Metadata.BackwardLink == nextURL {
+			break
+		}
+
+		nextURL = resp.Metadata.BackwardLink
 	}
+
+	sortMessagesChronologically(out)
 
 	return out, nil
+}
+
+func (c *Client) appendMessagesSince(dst []*ChatMessage, raw []rawChatMessage, fallbackConvID string, since int64, limit int) ([]*ChatMessage, bool, bool) {
+	reachedSince := false
+
+	for i := range raw {
+		rawTS := parseTeamsTimeMillis(raw[i].OriginalArrivalTime, raw[i].ComposeTime)
+		if rawTS == 0 {
+			rawTS = parseTeamsTimeMillis(raw[i].ID, "")
+		}
+
+		if since > 0 && rawTS > 0 && rawTS <= since {
+			reachedSince = true
+		}
+
+		msg := c.parseRawChatMessage(&raw[i], fallbackConvID)
+		if msg == nil {
+			continue
+		}
+
+		if msg.CreateAt <= since {
+			if msg.CreateAt > 0 {
+				reachedSince = true
+			}
+
+			continue
+		}
+
+		if len(dst) >= limit {
+			return dst, reachedSince, true
+		}
+
+		dst = append(dst, msg)
+	}
+
+	return dst, reachedSince, false
 }
 
 // GetThreadMessages returns the root post and replies for a thread.
