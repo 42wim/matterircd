@@ -79,9 +79,8 @@ type RocketChat struct {
 	msgRoomCache     *lru.Cache[string, string]
 	msgTextCache     *lru.Cache[string, string]
 	msgAuthorCache   *lru.Cache[string, rocketchatclient.UserRef]
-	msgParentCache   *lru.Cache[string, string]
+	msgParentCache   *lru.Cache[string, cachedParent]
 	msgLastSentCache *lru.Cache[string, string]
-	replayedMsgCache *lru.Cache[string, struct{}]
 
 	roomMetaMu sync.Mutex
 	roomMeta   map[string]roomSnapshot
@@ -93,9 +92,16 @@ type RocketChat struct {
 	host                 string
 }
 
+type cachedParent struct {
+	threadID string
+	author   *bridge.UserInfo
+	reply    string
+}
+
 type roomSnapshot struct {
 	name  string
 	topic string
+	isDM  bool
 }
 
 // New authenticates with Rocket.Chat, starts the DDP event loop, and returns a bridge.Bridger.
@@ -178,9 +184,8 @@ func (r *RocketChat) initCaches() {
 	r.msgRoomCache, _ = lru.New[string, string](msgRoomCacheSize)
 	r.msgTextCache, _ = lru.New[string, string](msgTextCacheSize)
 	r.msgAuthorCache, _ = lru.New[string, rocketchatclient.UserRef](msgTextCacheSize)
-	r.msgParentCache, _ = lru.New[string, string](msgRoomCacheSize)
+	r.msgParentCache, _ = lru.New[string, cachedParent](msgRoomCacheSize)
 	r.msgLastSentCache, _ = lru.New[string, string](10)
-	r.replayedMsgCache, _ = lru.New[string, struct{}](msgRoomCacheSize)
 	r.roomMeta = make(map[string]roomSnapshot)
 }
 
@@ -302,15 +307,28 @@ func (r *RocketChat) Ready() {
 
 func (r *RocketChat) seedRoomMeta() {
 	rooms := r.rc.Rooms()
+	next := make(map[string]roomSnapshot, len(rooms))
 
-	r.roomMetaMu.Lock()
 	for _, room := range rooms {
-		r.roomMeta[room.ID] = roomSnapshot{
+		next[room.ID] = roomSnapshot{
 			name:  r.roomName(room),
 			topic: room.Topic,
+			isDM:  r.isOneToOneDM(room),
 		}
 	}
+
+	r.roomMetaMu.Lock()
+	r.roomMeta = next
 	r.roomMetaMu.Unlock()
+}
+
+func (r *RocketChat) removeRoomMeta(roomID string) (roomSnapshot, bool) {
+	r.roomMetaMu.Lock()
+	snap, existed := r.roomMeta[roomID]
+	delete(r.roomMeta, roomID)
+	r.roomMetaMu.Unlock()
+
+	return snap, existed
 }
 
 // UsersReady implements bridge.AsyncUserLoader.
@@ -448,15 +466,17 @@ func (r *RocketChat) finishHeavyReconnect() {
 	r.reconnectMu.Unlock()
 }
 
+func timestampMillis(ts rocketchatclient.Timestamp) int64 {
+	if ts.Time.IsZero() {
+		return 0
+	}
+
+	return ts.Time.UnixMilli()
+}
+
 // OnMessage implements rocketchatclient.Handler.
 func (r *RocketChat) OnMessage(msg *rocketchatclient.Message) {
 	if !r.ready.Load() || msg == nil || msg.RoomID == "" {
-		return
-	}
-
-	if r.replayedMsgCache != nil && msg.ID != "" && r.replayedMsgCache.Contains(msg.ID) {
-		r.replayedMsgCache.Remove(msg.ID)
-
 		return
 	}
 
@@ -466,10 +486,15 @@ func (r *RocketChat) OnMessage(msg *rocketchatclient.Message) {
 	isDM := ok && r.isOneToOneDM(room)
 	text, msgType := r.formatIncomingText(r.ctx, msg, isDM)
 	files := r.extractFiles(msg)
-	sender := r.senderInfo(r.ctx, msg.User)
-	createAt := msg.Timestamp.Time.UnixMilli()
 
-	if text != "" || len(files) == 0 {
+	if text == "" && len(files) == 0 {
+		return
+	}
+
+	sender := r.senderInfo(r.ctx, msg.User)
+	createAt := timestampMillis(msg.Timestamp)
+
+	if text != "" {
 		r.dispatchText(msg.RoomID, msg.ID, msg.ThreadID, "", msgType, text, sender, createAt)
 	}
 
@@ -500,7 +525,7 @@ func (r *RocketChat) OnEdit(msg *rocketchatclient.Message) {
 
 	text = utils.AppendMessageSuffix(text, utils.FormatActionSuffix(utils.SuffixEdited, rcCfg.Formatter.Unicode))
 
-	r.dispatchText(msg.RoomID, msg.ID, msg.ThreadID, "post_edited", msgType, text, sender, msg.Timestamp.Time.UnixMilli())
+	r.dispatchText(msg.RoomID, msg.ID, msg.ThreadID, "post_edited", msgType, text, sender, timestampMillis(msg.Timestamp))
 }
 
 // OnDelete implements rocketchatclient.Handler.
@@ -543,7 +568,7 @@ func (r *RocketChat) OnDelete(roomID, msgID string) {
 		}
 	}
 
-	r.dispatchText(roomID, msgID, "", "post_deleted", "", summary, sender, 0)
+	r.dispatchText(roomID, msgID, "", "post_deleted", "", summary, sender, time.Now().UnixMilli())
 }
 
 // OnReaction implements rocketchatclient.Handler.
@@ -564,11 +589,7 @@ func (r *RocketChat) OnReaction(ev *rocketchatclient.ReactionEvent) {
 
 	r.msgRoomCache.Add(ev.MessageID, ev.RoomID)
 
-	var text string
-	if !rcCfg.HideReplies && !rcCfg.HideReactions {
-		text = r.withParentPrefix(r.ctx, ev.MessageID, "")
-	}
-
+	parentID, parentUser, text := r.reactionParentContext(r.ctx, ev.MessageID, rcCfg)
 	emoji := strings.Trim(ev.Emoji, ":")
 	room, ok := r.rc.Room(ev.RoomID)
 
@@ -584,13 +605,37 @@ func (r *RocketChat) OnReaction(ev *rocketchatclient.ReactionEvent) {
 		chType = r.channelType(room)
 	}
 
-	r.emitReaction(ev, sender, receiver, chType, emoji, text)
+	r.emitReaction(ev, sender, receiver, parentUser, parentID, chType, emoji, text)
 }
 
-func (r *RocketChat) emitReaction(ev *rocketchatclient.ReactionEvent, sender, receiver *bridge.UserInfo, chType, emoji, text string) {
+func (r *RocketChat) reactionParentContext(ctx context.Context, msgID string, rcCfg *config.RocketChatConfig) (string, *bridge.UserInfo, string) {
+	if rcCfg.HideReactions {
+		if cp, ok := r.msgParentCache.Get(msgID); ok {
+			return cp.threadID, cp.author, ""
+		}
+
+		return "", nil, ""
+	}
+
+	cp, ok := r.resolveParentContext(ctx, msgID)
+	if !ok {
+		return "", nil, ""
+	}
+
+	text := ""
+	if !rcCfg.HideReplies {
+		text = cp.reply
+	}
+
+	return cp.threadID, cp.author, text
+}
+
+func (r *RocketChat) emitReaction(ev *rocketchatclient.ReactionEvent, sender, receiver, parentUser *bridge.UserInfo, parentID, chType, emoji, text string) {
 	data := bridge.ReactionAddEvent{
 		ChannelID:   ev.RoomID,
 		MessageID:   ev.MessageID,
+		ParentID:    parentID,
+		ParentUser:  parentUser,
 		Receiver:    receiver,
 		Sender:      sender,
 		Reaction:    emoji,
@@ -693,6 +738,7 @@ func (r *RocketChat) OnRoomChange(room *rocketchatclient.Room) {
 	r.roomMeta[room.ID] = roomSnapshot{
 		name:  newName,
 		topic: room.Topic,
+		isDM:  r.isOneToOneDM(room),
 	}
 	r.roomMetaMu.Unlock()
 
@@ -733,9 +779,17 @@ func (r *RocketChat) OnRoomRemove(roomID string) {
 		return
 	}
 
-	r.roomMetaMu.Lock()
-	delete(r.roomMeta, roomID)
-	r.roomMetaMu.Unlock()
+	snap, existed := r.removeRoomMeta(roomID)
+	if !r.ready.Load() || !existed || snap.isDM {
+		return
+	}
+
+	r.sendEvent(&bridge.Event{
+		Type: "channel_delete",
+		Data: &bridge.ChannelDeleteEvent{
+			ChannelID: roomID,
+		},
+	})
 }
 
 // OnMember implements rocketchatclient.MemberHandler.
@@ -1404,13 +1458,13 @@ func (r *RocketChat) shortText(text string) string {
 	return line
 }
 
-func (r *RocketChat) withParentPrefix(ctx context.Context, parentID, text string) string {
+func (r *RocketChat) resolveParentContext(ctx context.Context, parentID string) (cachedParent, bool) {
 	if parentID == "" {
-		return text
+		return cachedParent{}, false
 	}
 
 	if cached, ok := r.msgParentCache.Get(parentID); ok {
-		return strings.TrimRight(text, "\n") + cached
+		return cached, true
 	}
 
 	callCtx, cancel := context.WithTimeout(ctx, handlerCallTimeout)
@@ -1418,12 +1472,16 @@ func (r *RocketChat) withParentPrefix(ctx context.Context, parentID, text string
 
 	parentMsg, err := r.rc.ResolveMessage(callCtx, parentID)
 	if err != nil || parentMsg == nil {
-		return text
+		return cachedParent{}, false
 	}
 
+	r.cacheMessageMeta(parentMsg)
+
+	author := r.senderInfo(callCtx, parentMsg.User)
+
 	nick := cmp.Or(parentMsg.User.Username, parentMsg.User.ID)
-	if u := r.senderInfo(callCtx, parentMsg.User); u != nil && u.Nick != "" {
-		nick = u.Nick
+	if author != nil && author.Nick != "" {
+		nick = author.Nick
 	}
 
 	rcCfg := r.cfg.RocketChat()
@@ -1433,10 +1491,23 @@ func (r *RocketChat) withParentPrefix(ctx context.Context, parentID, text string
 		summary = utils.SanitizeDefaultMentions(summary, rcCfg.Formatter.Unicode)
 	}
 
-	reply := " (re @" + nick + ": " + summary + ")"
-	r.msgParentCache.Add(parentID, reply)
+	cp := cachedParent{
+		threadID: parentMsg.ThreadID,
+		author:   author,
+		reply:    " (re @" + nick + ": " + summary + ")",
+	}
+	r.msgParentCache.Add(parentID, cp)
 
-	return strings.TrimRight(text, "\n") + reply
+	return cp, true
+}
+
+func (r *RocketChat) withParentPrefix(ctx context.Context, parentID, text string) string {
+	cp, ok := r.resolveParentContext(ctx, parentID)
+	if !ok {
+		return text
+	}
+
+	return strings.TrimRight(text, "\n") + cp.reply
 }
 
 func (r *RocketChat) formatSummary(msg string, maxLen int, uncounted string) string {
@@ -1880,7 +1951,6 @@ func (r *RocketChat) purgeCaches() {
 	purgeLRU(r.msgAuthorCache)
 	purgeLRU(r.msgParentCache)
 	purgeLRU(r.msgLastSentCache)
-	purgeLRU(r.replayedMsgCache)
 
 	r.roomMetaMu.Lock()
 	clear(r.roomMeta)
@@ -2703,25 +2773,7 @@ func (r *RocketChat) GetPostThread(ctx context.Context, postID string) []*bridge
 }
 
 func (r *RocketChat) GetReplayEvents(ctx context.Context, channelID string, since int64) []*bridge.Event {
-	events := r.historySince(ctx, channelID, since, "replay")
-	if r.replayedMsgCache == nil {
-		return events
-	}
-
-	for _, ev := range events {
-		switch e := ev.Data.(type) {
-		case *bridge.ChannelMessageEvent:
-			if e.MessageID != "" {
-				r.replayedMsgCache.Add(e.MessageID, struct{}{})
-			}
-		case *bridge.DirectMessageEvent:
-			if e.MessageID != "" {
-				r.replayedMsgCache.Add(e.MessageID, struct{}{})
-			}
-		}
-	}
-
-	return events
+	return r.historySince(ctx, channelID, since, "replay")
 }
 
 func (r *RocketChat) historySince(ctx context.Context, channelID string, since int64, eventType string) []*bridge.Event {
@@ -2890,7 +2942,7 @@ func (r *RocketChat) msgToEvent(ctx context.Context, msg *rocketchatclient.Messa
 		return nil
 	}
 
-	createAt := msg.Timestamp.Time.UnixMilli()
+	createAt := timestampMillis(msg.Timestamp)
 	if since > 0 && createAt <= since {
 		return nil
 	}
@@ -2993,7 +3045,7 @@ func (r *RocketChat) Part(ctx context.Context, channel string) error {
 		return err
 	}
 
-	r.OnRoomRemove(channel)
+	r.removeRoomMeta(channel)
 
 	return nil
 }
@@ -3123,6 +3175,16 @@ func (r *RocketChat) recordSent(ctx context.Context, channelID, msgID, parentID,
 
 	r.msgRoomCache.Add(msgID, channelID)
 
+	if me := r.rc.Me(); me != nil {
+		r.msgAuthorCache.Add(msgID, rocketchatclient.UserRef{
+			ID:       me.ID,
+			Username: me.Username,
+			Name:     me.Name,
+		})
+	} else if uid := r.rc.UserID(); uid != "" {
+		r.msgAuthorCache.Add(msgID, rocketchatclient.UserRef{ID: uid})
+	}
+
 	if short := r.shortText(text); short != "" {
 		r.msgTextCache.Add(msgID, short)
 	}
@@ -3152,15 +3214,7 @@ func (r *RocketChat) ModifyPost(ctx context.Context, msgID, text string) error {
 	r.msgParentCache.Remove(msgID)
 
 	if text == "" {
-		err := r.rc.DeleteMessage(ctx, roomID, msgID)
-		if err != nil {
-			return err
-		}
-
-		r.msgTextCache.Remove(msgID)
-		r.msgAuthorCache.Remove(msgID)
-
-		return nil
+		return r.rc.DeleteMessage(ctx, roomID, msgID)
 	}
 
 	err := r.rc.UpdateMessage(ctx, roomID, msgID, text)
