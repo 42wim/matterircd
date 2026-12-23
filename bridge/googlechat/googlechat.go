@@ -58,6 +58,7 @@ type GoogleChat struct {
 	eventChan   chan *bridge.Event
 	connected   atomic.Bool
 	authExpired atomic.Bool
+	loggedOut   atomic.Bool
 
 	done       chan struct{}
 	logoutOnce sync.Once
@@ -68,7 +69,6 @@ type GoogleChat struct {
 	msgParentCache   *lru.Cache[string, CachedPost]
 	msgLastSentCache *lru.Cache[string, string]
 	msgMetaCache     *lru.Cache[string, msgMeta]
-	replayedMsgCache *lru.Cache[string, struct{}]
 
 	namesMu     sync.RWMutex
 	chanByID    map[string]string
@@ -139,7 +139,6 @@ func New(
 	g.msgParentCache, _ = lru.New[string, CachedPost](256)
 	g.msgLastSentCache, _ = lru.New[string, string](128)
 	g.msgMetaCache, _ = lru.New[string, msgMeta](msgMetaCacheSize)
-	g.replayedMsgCache, _ = lru.New[string, struct{}](1024)
 
 	gc := g.buildClient(rc, cred, onWsConnect, onWsDisconnect, onAuthPrompt)
 	g.gc = gc
@@ -186,7 +185,7 @@ func (g *GoogleChat) buildClient(
 	gc.PollFallback = rc.GoogleChat.PollFallback
 	gc.OnAuthPrompt = onAuthPrompt
 	gc.OnWsConnect = func() {
-		if g.ctx.Err() != nil || g.authExpired.Load() {
+		if g.loggedOut.Load() || g.ctx.Err() != nil || g.authExpired.Load() {
 			return
 		}
 
@@ -197,6 +196,10 @@ func (g *GoogleChat) buildClient(
 		}
 	}
 	gc.OnWsDisconnect = func(err error) {
+		if g.loggedOut.Load() {
+			return
+		}
+
 		if errors.Is(err, googlechatclient.ErrAuthExpired) {
 			g.authExpired.Store(true)
 			g.connected.Store(false)
@@ -440,28 +443,45 @@ func (g *GoogleChat) GetPostSizeLimit() int {
 }
 
 func (g *GoogleChat) Logout(ctx context.Context) error {
-	var err error
-
 	g.logoutOnce.Do(func() {
+		g.loggedOut.Store(true)
 		g.connected.Store(false)
-		close(g.done)
 
 		if g.unregisterReloadHook != nil {
 			g.unregisterReloadHook()
+		}
+
+		g.sendLogoutEvent(ctx)
+
+		if g.done != nil {
+			close(g.done)
 		}
 
 		if g.cancel != nil {
 			g.cancel()
 		}
 
-		if g.gc != nil {
-			err = g.gc.Logout(ctx)
-		}
+		if gc := g.gc; gc != nil {
+			logoutCtx, cancel := logoutContext(ctx, gc.Timeout)
 
-		g.sendLogoutEvent(ctx)
+			go func() {
+				defer cancel()
+
+				_ = gc.Logout(logoutCtx)
+			}()
+		}
 	})
 
-	return err
+	return nil
+}
+
+func logoutContext(ctx context.Context, timeoutSeconds int) (context.Context, context.CancelFunc) {
+	timeout := time.Duration(timeoutSeconds) * time.Second
+	if timeout <= 0 {
+		timeout = 10 * time.Second
+	}
+
+	return context.WithTimeout(context.WithoutCancel(ctx), timeout)
 }
 
 func (g *GoogleChat) sendLogoutEvent(ctx context.Context) {
@@ -605,7 +625,27 @@ func (g *GoogleChat) Part(ctx context.Context, channel string) error {
 		return nil
 	}
 
-	return g.gc.LeaveChannel(ctx, convID)
+	err := g.gc.LeaveChannel(ctx, convID)
+	if err != nil {
+		return err
+	}
+
+	g.evictDMChannelCache(convID)
+	g.rebuildNames()
+
+	return nil
+}
+
+func (g *GoogleChat) evictDMChannelCache(convID string) {
+	if g.dmChannelCache == nil || convID == "" {
+		return
+	}
+
+	for _, userID := range g.dmChannelCache.Keys() {
+		if cached, ok := g.dmChannelCache.Peek(userID); ok && cached == convID {
+			g.dmChannelCache.Remove(userID)
+		}
+	}
 }
 
 func (g *GoogleChat) SetTopic(ctx context.Context, channelID, text string) error {
@@ -633,7 +673,11 @@ func (g *GoogleChat) Nick(_ context.Context, _ string) error {
 	return errors.New("changing nick is not supported by Google Chat")
 }
 
-func (g *GoogleChat) MsgUser(ctx context.Context, userID, text string) (string, error) {
+func (g *GoogleChat) resolveOrCreateDMChannelID(ctx context.Context, userID string) (string, error) {
+	if convID := g.GetDMChannelID(ctx, userID); convID != "" {
+		return convID, nil
+	}
+
 	conv, err := g.gc.GetOrCreateDM(ctx, []string{userID})
 	if err != nil {
 		return "", err
@@ -641,18 +685,25 @@ func (g *GoogleChat) MsgUser(ctx context.Context, userID, text string) (string, 
 
 	g.dmChannelCache.Add(userID, conv.ID)
 
-	return g.MsgChannel(ctx, conv.ID, text)
+	return conv.ID, nil
+}
+
+func (g *GoogleChat) MsgUser(ctx context.Context, userID, text string) (string, error) {
+	convID, err := g.resolveOrCreateDMChannelID(ctx, userID)
+	if err != nil {
+		return "", err
+	}
+
+	return g.MsgChannel(ctx, convID, text)
 }
 
 func (g *GoogleChat) MsgUserThread(ctx context.Context, userID, parentID, text string) (string, error) {
-	conv, err := g.gc.GetOrCreateDM(ctx, []string{userID})
+	convID, err := g.resolveOrCreateDMChannelID(ctx, userID)
 	if err != nil {
 		return "", err
 	}
 
-	g.dmChannelCache.Add(userID, conv.ID)
-
-	return g.MsgChannelThread(ctx, conv.ID, parentID, text)
+	return g.MsgChannelThread(ctx, convID, parentID, text)
 }
 
 func (g *GoogleChat) MsgChannel(ctx context.Context, channelID, text string) (string, error) {
@@ -695,14 +746,12 @@ func (g *GoogleChat) MsgChannelThread(ctx context.Context, channelID, parentID, 
 }
 
 func (g *GoogleChat) MsgUserQuote(ctx context.Context, userID, threadID, quotedPostID string, threaded bool, text string) (string, string, error) {
-	conv, err := g.gc.GetOrCreateDM(ctx, []string{userID})
+	convID, err := g.resolveOrCreateDMChannelID(ctx, userID)
 	if err != nil {
 		return "", "", err
 	}
 
-	g.dmChannelCache.Add(userID, conv.ID)
-
-	return g.MsgChannelQuote(ctx, conv.ID, threadID, quotedPostID, threaded, text)
+	return g.MsgChannelQuote(ctx, convID, threadID, quotedPostID, threaded, text)
 }
 
 func (g *GoogleChat) resolveQuoteTargetTopic(channelID, threadID, quotedPostID, quotedTopicID string) string {
@@ -862,7 +911,7 @@ func (g *GoogleChat) RemoveReaction(ctx context.Context, msgID, emoji string) er
 }
 
 func (g *GoogleChat) HasCustomStatus(userID string) bool {
-	return g.gc.GetStatusNote(g.ctx, userID) != ""
+	return g.gc.GetCachedStatusNote(userID) != ""
 }
 
 func (g *GoogleChat) IsOnline(status string) bool {
@@ -874,9 +923,13 @@ func (g *GoogleChat) IsOnline(status string) bool {
 }
 
 func (g *GoogleChat) StatusUser(ctx context.Context, userID string) (string, error) {
-	p, _ := g.gc.GetPresenceFresh(ctx, userID)
+	p, err := g.gc.GetPresenceFresh(ctx, userID)
+	if err != nil {
+		return "", err
+	}
+
 	if p == nil {
-		return g.gc.GetStatus(ctx, userID), nil
+		return "offline", nil
 	}
 
 	prefix := googlechatclient.MapAvailabilityToStatus(p)
@@ -929,6 +982,15 @@ func (g *GoogleChat) SetStatus(ctx context.Context, status string) error {
 	return g.gc.SetPresence(ctx, status)
 }
 
+// RefreshActivity implements bridge.ActivityRefresher.
+func (g *GoogleChat) RefreshActivity(ctx context.Context) error {
+	if g.gc == nil {
+		return errors.New("client not initialized")
+	}
+
+	return g.gc.RefreshActivity(ctx)
+}
+
 func (g *GoogleChat) CreateChannel(ctx context.Context, channelName, _ string) (*bridge.ChannelInfo, error) {
 	name := strings.TrimPrefix(channelName, "#")
 
@@ -967,7 +1029,15 @@ func (g *GoogleChat) GetChannel(_ context.Context, channelID string) (*bridge.Ch
 }
 
 func (g *GoogleChat) GetChannelCount() int {
-	return g.gc.GetChannelCount()
+	count := 0
+
+	for _, conv := range g.gc.GetChannels() {
+		if !conv.IsHidden {
+			count++
+		}
+	}
+
+	return count
 }
 
 // UsersPartial implements bridge.PartialUserLoader (Google Chat only caches users from joined conversations).
@@ -1278,12 +1348,6 @@ func (g *GoogleChat) GetPostsSince(ctx context.Context, channelID string, since 
 		logger.Debugf("GetPostsSince(%s) failed: %v", channelID, err)
 
 		return nil
-	}
-
-	for _, msg := range msgs {
-		if msg != nil && msg.ID != "" {
-			g.replayedMsgCache.Add(msg.ID, struct{}{})
-		}
 	}
 
 	return g.chatMessagesToEvents(ctx, msgs, "replay")
@@ -1636,9 +1700,13 @@ func (g *GoogleChat) resolveUserInfo(ctx context.Context, userID, fallbackDispla
 		return nil
 	}
 
+	var resolveErr error
+
 	u := g.gc.GetUser(userID)
 	if u == nil {
-		resolved, _ := g.gc.ResolveUsers(ctx, []string{userID})
+		var resolved map[string]*googlechatclient.User
+
+		resolved, resolveErr = g.gc.ResolveUsers(ctx, []string{userID})
 		u = resolved[userID]
 	}
 
@@ -1647,10 +1715,15 @@ func (g *GoogleChat) resolveUserInfo(ctx context.Context, userID, fallbackDispla
 			ID:          userID,
 			DisplayName: fallbackDisplay,
 		}
-		g.gc.CacheUser(u)
 
-		if fallbackDisplay != "" {
-			g.rebuildNames()
+		// Only cache a fallback stub when ResolveUsers succeeded without error so
+		// transient network/rate-limit failures can retry on subsequent lookups.
+		if resolveErr == nil {
+			g.gc.CacheUser(u)
+
+			if fallbackDisplay != "" {
+				g.rebuildNames()
+			}
 		}
 	} else if u.DisplayName == "" && fallbackDisplay != "" {
 		u.DisplayName = fallbackDisplay

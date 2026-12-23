@@ -577,6 +577,14 @@ func (c *Client) SetPresence(ctx context.Context, status string) error {
 	}
 }
 
+// RefreshActivity refreshes the signed-in user's Google Chat activity state
+// via a non-mutating heartbeat RPC without overriding manual away or DND.
+func (c *Client) RefreshActivity(ctx context.Context) error {
+	_, err := c.doProto(ctx, "heartbeat", encodeHeartbeatRequest(true))
+
+	return err
+}
+
 // SetStatusNote sets or clears the signed-in user's Google Chat custom status.
 func (c *Client) SetStatusNote(ctx context.Context, emoji, message string, expiry time.Time) error {
 	cleanEmoji := strings.TrimSpace(emoji)
@@ -666,6 +674,30 @@ func (c *Client) GetStatusNote(ctx context.Context, userID string) string {
 	}
 
 	return FormatStatusNote(p)
+}
+
+// GetCachedStatusNote returns the active, unexpired custom status note for
+// userID from the in-memory presence cache without performing network RPCs.
+func (c *Client) GetCachedStatusNote(userID string) string {
+	if userID == "" {
+		return ""
+	}
+
+	c.Users.mu.RLock()
+	cached := c.Users.presences[userID]
+
+	var p Presence
+	if cached != nil {
+		p = *cached
+	}
+
+	c.Users.mu.RUnlock()
+
+	if cached == nil {
+		return ""
+	}
+
+	return FormatStatusNote(&p)
 }
 
 // GetUserLastActivity returns the last observed activity timestamp for userID

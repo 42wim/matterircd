@@ -39,6 +39,7 @@ const (
 	postCacheSize               = 2000
 	reactionCacheSize           = 2000
 	sentCacheSize               = 256
+	emittedPostedCacheSize      = 2000
 	messageChanCap              = 100
 )
 
@@ -135,9 +136,10 @@ type Client struct {
 	httpClient      *http.Client
 	streamClient    *http.Client
 
-	postCache     *lru.Cache[string, *ChatMessage]
-	reactionCache *lru.Cache[string, map[string][]ReactionUser]
-	sentCache     *lru.Cache[string, struct{}]
+	postCache          *lru.Cache[string, *ChatMessage]
+	reactionCache      *lru.Cache[string, map[string][]ReactionUser]
+	sentCache          *lru.Cache[string, struct{}]
+	emittedPostedCache *lru.Cache[string, struct{}]
 
 	typingLock     sync.Mutex
 	lastTypingSent map[string]time.Time
@@ -157,20 +159,22 @@ func New(cred Credentials) *Client {
 	postCache, _ := lru.New[string, *ChatMessage](postCacheSize)
 	reactionCache, _ := lru.New[string, map[string][]ReactionUser](reactionCacheSize)
 	sentCache, _ := lru.New[string, struct{}](sentCacheSize)
+	emittedPostedCache, _ := lru.New[string, struct{}](emittedPostedCacheSize)
 
 	c := &Client{
-		cred:           cred,
-		Users:          newUsersCache(),
-		MessageChan:    make(chan *Message, messageChanCap),
-		UserAgent:      defaultUserAgent,
-		postCache:      postCache,
-		reactionCache:  reactionCache,
-		sentCache:      sentCache,
-		lastTypingSent: make(map[string]time.Time),
-		rootLogger:     rootLogger,
-		logger:         logger,
-		rootAPILogger:  rootAPILogger,
-		apiLogger:      apiLogger,
+		cred:               cred,
+		Users:              newUsersCache(),
+		MessageChan:        make(chan *Message, messageChanCap),
+		UserAgent:          defaultUserAgent,
+		postCache:          postCache,
+		reactionCache:      reactionCache,
+		sentCache:          sentCache,
+		emittedPostedCache: emittedPostedCache,
+		lastTypingSent:     make(map[string]time.Time),
+		rootLogger:         rootLogger,
+		logger:             logger,
+		rootAPILogger:      rootAPILogger,
+		apiLogger:          apiLogger,
 	}
 
 	c.initHTTPClients()

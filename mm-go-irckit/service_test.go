@@ -672,3 +672,15 @@ func TestTeardownFlushesRepliedThreadsAndShortIDs(t *testing.T) {
 	})
 	assert.NoError(t, err)
 }
+
+func TestLoginGoogleChatIsNotExperimental(t *testing.T) {
+	u, rc := newRecordingTestUserBridge(t, "", &replayTestBridge{protocol: serviceGoogleChat})
+	u.br = nil
+
+	svcUser := &User{UserInfo: &bridge.UserInfo{Nick: serviceGoogleChat, User: serviceGoogleChat, Host: serviceName}}
+	loginGoogleChat(u, svcUser, []string{"help"})
+
+	out := rc.take()
+	assert.Contains(t, out, "usage: LOGIN")
+	assert.NotContains(t, out, "EXPERIMENTAL")
+}

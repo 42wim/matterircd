@@ -219,7 +219,7 @@ func loginMSTeams(u *User, toUser *User, args []string) {
 
 func loginGoogleChat(u *User, toUser *User, args []string) {
 	cred, ok := parseGoogleChatCreds(args)
-	loginExperimentalService(u, toUser, serviceGoogleChat, "Google Chat", googleChatLoginUsage, u.cfg.GoogleChat().Bridge.Disable, cred, ok)
+	loginBridgeService(u, toUser, serviceGoogleChat, "Google Chat", googleChatLoginUsage, u.cfg.GoogleChat().Bridge.Disable, cred, ok)
 }
 
 func loginSignal(u *User, toUser *User, args []string) {
@@ -427,6 +427,10 @@ func loginExperimentalService(u *User, toUser *User, service, displayName, usage
 	u.respondService(toUser, "WARNING: "+wMsg, service)
 	logger.Warn(wMsg)
 
+	loginBridgeService(u, toUser, service, displayName, usage, disabled, cred, ok)
+}
+
+func loginBridgeService(u *User, toUser *User, service, displayName, usage string, disabled bool, cred bridge.Credentials, ok bool) {
 	if disabled {
 		u.respondService(toUser, displayName+" support is disabled", service)
 

@@ -62,7 +62,7 @@ func (g *GoogleChat) rebuildChannelNamesLocked(convs []*googlechatclient.Convers
 	idByChan := make(map[string]string, len(convs))
 
 	for _, conv := range convs {
-		if conv == nil || conv.ID == "" {
+		if conv == nil || conv.ID == "" || conv.IsHidden {
 			continue
 		}
 

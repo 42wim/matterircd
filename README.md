@@ -30,13 +30,13 @@
 
 [![Join the IRC chat at https://web.libera.chat/gamja/?channels=#matterircd](https://img.shields.io/badge/IRC-matterircd-green.svg)](https://web.libera.chat/gamja/?channels=#matterircd)
 
-Minimal IRC server which integrates with [mattermost](https://www.mattermost.org), [slack](https://www.slack.com), [matrix](https://matrix.org), [Microsoft Teams](https://teams.cloud.microsoft/), [Google Chat](https://chat.google.com/), [Rocket.Chat](https://rocket.chat/), [Signal](https://signal.org/), [WhatsApp](https://www.whatsapp.com/), and Mastodon.  
+Minimal IRC server which integrates with [mattermost](https://www.mattermost.org), [slack](https://www.slack.com), [\[matrix\]](https://matrix.org), [Microsoft Teams](https://teams.cloud.microsoft/), [Google Chat](https://chat.google.com/), [Rocket.Chat](https://rocket.chat/), [Signal](https://signal.org/), [WhatsApp](https://www.whatsapp.com/), and [mastodon](https://mastodon.social/).  
 Tested on FreeBSD / Linux / Windows
 
 ## Compatibility
 
-- Matterircd works with mattermost 10.x, 11.x, slack, matrix, and mastodon
-- Microsoft Teams (EXPERIMENTAL), Google Chat (EXPERIMENTAL), Rocket.Chat (EXPERIMENTAL), WhatsApp (EXPERIMENTAL), and opt-in Signal (EXPERIMENTAL) support is also available
+- Matterircd works with Mattermost 10.x, 11.x, Slack, \[matrix\], Google Chat, and mastodon
+- Microsoft Teams (EXPERIMENTAL), Rocket.Chat (EXPERIMENTAL), WhatsApp (EXPERIMENTAL), and opt-in Signal (EXPERIMENTAL) support is also available
 
 Master branch of matterircd should always work against latest STABLE mattermost release.
 
@@ -267,8 +267,6 @@ To connect automatically without typing `/msg msteams login` every time, pass `m
 Settings are in the `[msteams]` section in [matterircd.toml.example](https://github.com/42wim/matterircd/blob/master/matterircd.toml.example).
 
 ### Google Chat user commands
-
-(EXPERIMENTAL, work in progress)
 
 Supports both Google Workspace (`work`) and personal `@gmail.com` (`personal`) accounts, including modern inline-threaded Spaces, 1:1 DMs, and Group DMs.
 

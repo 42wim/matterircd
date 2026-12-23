@@ -1325,6 +1325,12 @@ func (c *Client) emitIncomingChatMessage(msg *ChatMessage, prevTopic string, has
 	evType := EventPosted
 	if isEdit || msg.EditAt > 0 {
 		evType = EventPostEdited
+	} else if msg.ID != "" && c.emittedPostedCache != nil {
+		if c.emittedPostedCache.Contains(msg.ID) {
+			return
+		}
+
+		c.emittedPostedCache.Add(msg.ID, struct{}{})
 	}
 
 	c.emitMessage(&Message{
