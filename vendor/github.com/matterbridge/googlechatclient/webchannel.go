@@ -1325,7 +1325,7 @@ func (c *Client) emitIncomingChatMessage(msg *ChatMessage, prevTopic string, has
 	evType := EventPosted
 	if isEdit || msg.EditAt > 0 {
 		evType = EventPostEdited
-	} else if msg.ID != "" && c.emittedPostedCache != nil && c.emittedPostedCache.Contains(msg.ID) {
+	} else if c.isEmittedPosted(msg.ID) {
 		return
 	}
 
@@ -1339,8 +1339,18 @@ func (c *Client) emitIncomingChatMessage(msg *ChatMessage, prevTopic string, has
 		Timestamp: timeFromMillis(msg.CreateAt),
 	})
 
-	if emitted && evType == EventPosted && msg.ID != "" && c.emittedPostedCache != nil {
-		c.emittedPostedCache.Add(msg.ID, struct{}{})
+	if emitted && evType == EventPosted {
+		c.recordEmittedPosted(msg.ID)
+	}
+}
+
+func (c *Client) isEmittedPosted(msgID string) bool {
+	return msgID != "" && c.emittedPostedCache != nil && c.emittedPostedCache.Contains(msgID)
+}
+
+func (c *Client) recordEmittedPosted(msgID string) {
+	if msgID != "" && c.emittedPostedCache != nil {
+		c.emittedPostedCache.Add(msgID, struct{}{})
 	}
 }
 
