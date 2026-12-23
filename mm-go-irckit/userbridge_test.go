@@ -5268,4 +5268,19 @@ func TestLastViewedSaveFileReloadSendsServerNotice(t *testing.T) {
 
 	reload("[matrix]\nLastViewedSaveFile = \"/tmp/after-exit.db\"\n")
 	assert.Empty(t, rc.take())
+
+	// Back-to-back change then revert before consumption drains the pending notice.
+	reload(initialTOML)
+
+	noticeCh, unregister := u.registerLastViewedReloadNotice(br)
+	defer unregister()
+
+	reload("[bridge]\nLastViewedSaveFile = \"/tmp/transient-{protocol}.db\"\n")
+	reload(initialTOML)
+
+	select {
+	case msg := <-noticeCh:
+		t.Fatalf("expected reverted notice to be drained, got %q", msg)
+	default:
+	}
 }

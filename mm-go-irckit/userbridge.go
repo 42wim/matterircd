@@ -328,6 +328,11 @@ func (u *User) registerLastViewedReloadNotice(br bridge.Bridger) (<-chan string,
 		if next == openPath {
 			lastWarned.Store("")
 
+			select {
+			case <-noticeCh:
+			default:
+			}
+
 			return
 		}
 
