@@ -88,11 +88,13 @@ type channelQueue struct {
 	spaceCh       chan struct{}
 	activeWorkers int
 	backlog       []wsWorkItem
+	backlogHead   int
+	backlogCount  int
 	backlogSpace  chan struct{}
 }
 
 func (q *channelQueue) isIdleLocked() bool {
-	return q.head == nil && !q.draining && q.activeWorkers == 0 && len(q.backlog) == 0
+	return q.head == nil && !q.draining && q.activeWorkers == 0 && q.backlogCount == 0
 }
 
 func (q *channelQueue) signalBacklogSpaceLocked() {
@@ -102,16 +104,68 @@ func (q *channelQueue) signalBacklogSpaceLocked() {
 	}
 }
 
-func (q *channelQueue) drainBacklogLocked(dst []wsWorkItem) []wsWorkItem {
-	if len(q.backlog) > 0 {
-		dst = append(dst, q.backlog...)
-		clear(q.backlog)
-		q.backlog = nil
+func (q *channelQueue) pushBacklogLocked(item wsWorkItem) {
+	if q.backlogCount == len(q.backlog) {
+		newCap := min(max(len(q.backlog)*2, 16), maxChannelWorkBacklog)
+		grown := make([]wsWorkItem, newCap)
+
+		if q.backlogCount > 0 {
+			n := copy(grown, q.backlog[q.backlogHead:])
+			copy(grown[n:], q.backlog[:q.backlogHead])
+		}
+
+		q.backlog = grown
+		q.backlogHead = 0
 	}
 
+	idx := (q.backlogHead + q.backlogCount) % len(q.backlog)
+	q.backlog[idx] = item
+	q.backlogCount++
+}
+
+func (q *channelQueue) popBacklogLocked() wsWorkItem {
+	item := q.backlog[q.backlogHead]
+	q.backlog[q.backlogHead] = wsWorkItem{}
+	q.backlogCount--
+
+	if q.backlogCount == 0 {
+		q.backlogHead = 0
+		q.backlog = nil
+	} else {
+		q.backlogHead = (q.backlogHead + 1) % len(q.backlog)
+	}
+
+	return item
+}
+
+func (q *channelQueue) drainBacklogLocked(dst []wsWorkItem) []wsWorkItem {
+	for i := range q.backlogCount {
+		idx := (q.backlogHead + i) % len(q.backlog)
+		dst = append(dst, q.backlog[idx])
+		q.backlog[idx] = wsWorkItem{}
+	}
+
+	q.backlog = nil
+	q.backlogHead = 0
+	q.backlogCount = 0
 	q.signalBacklogSpaceLocked()
 
 	return dst
+}
+
+func isShuttingDown(ctx context.Context, quitChan, done <-chan struct{}) bool {
+	if ctx != nil && ctx.Err() != nil {
+		return true
+	}
+
+	select {
+	case <-quitChan:
+		return true
+	case <-done:
+		return true
+	default:
+		return false
+	}
 }
 
 type channelTurn struct {
@@ -202,7 +256,7 @@ func (o *channelOrderer) enqueueWork(
 
 	for {
 		q := o.channels[channelID]
-		if q == nil || q.activeWorkers < maxWorkersPerChannel || len(q.backlog) < maxChannelWorkBacklog {
+		if q == nil || q.activeWorkers < maxWorkersPerChannel || q.backlogCount < maxChannelWorkBacklog {
 			break
 		}
 
@@ -226,7 +280,7 @@ func (o *channelOrderer) enqueueWork(
 		o.mu.Lock()
 	}
 
-	if ctx != nil && ctx.Err() != nil {
+	if isShuttingDown(ctx, quitChan, done) {
 		o.mu.Unlock()
 
 		return wsWorkItem{}, false, false
@@ -242,25 +296,18 @@ func (o *channelOrderer) enqueueWork(
 		return item, true, true
 	}
 
-	q.backlog = append(q.backlog, item)
+	q.pushBacklogLocked(item)
 	o.mu.Unlock()
 
 	return wsWorkItem{}, false, true
 }
 
-func (o *channelOrderer) nextChannelWork(ctx context.Context, quitChan <-chan struct{}, channelID string) (wsWorkItem, bool) {
+func (o *channelOrderer) nextChannelWork(ctx context.Context, quitChan, done <-chan struct{}, channelID string) (wsWorkItem, bool) {
 	if channelID == "" {
 		return wsWorkItem{}, false
 	}
 
-	shuttingDown := ctx != nil && ctx.Err() != nil
-	if !shuttingDown && quitChan != nil {
-		select {
-		case <-quitChan:
-			shuttingDown = true
-		default:
-		}
-	}
+	shuttingDown := isShuttingDown(ctx, quitChan, done)
 
 	o.mu.Lock()
 
@@ -271,15 +318,8 @@ func (o *channelOrderer) nextChannelWork(ctx context.Context, quitChan <-chan st
 		return wsWorkItem{}, false
 	}
 
-	if !shuttingDown && len(q.backlog) > 0 {
-		next := q.backlog[0]
-		q.backlog[0] = wsWorkItem{}
-		q.backlog = q.backlog[1:]
-
-		if len(q.backlog) == 0 {
-			q.backlog = nil
-		}
-
+	if !shuttingDown && q.backlogCount > 0 {
+		next := q.popBacklogLocked()
 		q.signalBacklogSpaceLocked()
 		o.mu.Unlock()
 
@@ -319,6 +359,8 @@ func (o *channelOrderer) releaseChannelWorker(channelID string) {
 		if q.activeWorkers > 0 {
 			q.activeWorkers--
 		}
+
+		q.signalBacklogSpaceLocked()
 
 		if q.isIdleLocked() {
 			delete(o.channels, channelID)
@@ -1188,7 +1230,7 @@ func (m *Mattermost) handleWsMessage(ctx context.Context, quitChan chan struct{}
 
 				var hasMore bool
 
-				item, hasMore = m.channelOrder.nextChannelWork(ctx, quitChan, channelID)
+				item, hasMore = m.channelOrder.nextChannelWork(ctx, quitChan, m.done, channelID)
 				if !hasMore {
 					break
 				}
@@ -3031,20 +3073,36 @@ func (m *Mattermost) handleStatusChangeEvent(rmsg *model.WebSocketEvent) {
 	m.sendEvent(event)
 }
 
+func decodeWsReaction(rmsg *model.WebSocketEvent, logger *logrus.Entry) (model.Reaction, bool) {
+	var reaction model.Reaction
+
+	switch raw := rmsg.GetData()["reaction"].(type) {
+	case *model.Reaction:
+		if raw == nil {
+			return reaction, false
+		}
+
+		return *raw, true
+	case string:
+		err := json.Unmarshal([]byte(raw), &reaction)
+		if err != nil {
+			logger.Errorf("failed to unmarshal reactionData: %v", err)
+
+			return reaction, false
+		}
+
+		return reaction, true
+	default:
+		return reaction, false
+	}
+}
+
 //nolint:funlen
 func (m *Mattermost) handleReactionEvent(ctx context.Context, rmsg *model.WebSocketEvent, turn *channelTurn, logger *logrus.Entry) {
 	defer turn.cancel()
 
-	reactionData, ok := rmsg.GetData()["reaction"].(string)
+	reaction, ok := decodeWsReaction(rmsg, logger)
 	if !ok {
-		return
-	}
-
-	var reaction model.Reaction
-
-	err := json.Unmarshal([]byte(reactionData), &reaction)
-	if err != nil {
-		logger.Errorf("failed to unmarshal reactionData: %v", err)
 		return
 	}
 
@@ -3321,17 +3379,27 @@ func (m *Mattermost) handleWsActionChannelUpdated(ctx context.Context, rmsg *mod
 
 	logger.Trace("in handleWsActionChannelUpdated")
 
-	channelStr, ok := rmsg.GetData()["channel"].(string)
-	if !ok || channelStr == "" {
-		return
-	}
-
 	var updatedChannel model.Channel
 
-	err := json.Unmarshal([]byte(channelStr), &updatedChannel)
-	if err != nil {
-		logger.Errorf("Failed to decode updated channel: %v", err)
+	switch raw := rmsg.GetData()["channel"].(type) {
+	case *model.Channel:
+		if raw == nil {
+			return
+		}
 
+		updatedChannel = *raw
+	case string:
+		if raw == "" {
+			return
+		}
+
+		err := json.Unmarshal([]byte(raw), &updatedChannel)
+		if err != nil {
+			logger.Errorf("Failed to decode updated channel: %v", err)
+
+			return
+		}
+	default:
 		return
 	}
 
