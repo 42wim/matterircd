@@ -116,6 +116,10 @@ func buildSearchBatchExecutePayload(query string) (string, error) {
 }
 
 func (c *Client) doBatchExecute(ctx context.Context, rpcID, sourcePath, fReq string) ([]byte, error) {
+	if c.sessionExpired.Load() {
+		return nil, ErrAuthExpired
+	}
+
 	const opName = "/_/DynamiteWebUi/data/batchexecute"
 
 	for attempt := 0; ; attempt++ {

@@ -965,6 +965,10 @@ func CmdPrivMsg(s Server, u *User, msg *irc.Message) error {
 			return nil
 		}
 
+		if sendAuthExpiredError(s, u, br, query) {
+			return nil
+		}
+
 		if parseReactionToMsg(s, u, msg, chID) {
 			return nil
 		}
@@ -1028,6 +1032,10 @@ func CmdPrivMsg(s Server, u *User, msg *irc.Message) error {
 			br := u.currentBridge()
 			if br == nil {
 				logger.Tracef("bridge was nil, ignored message")
+				return nil
+			}
+
+			if sendAuthExpiredError(s, u, br, query) {
 				return nil
 			}
 
@@ -2860,6 +2868,16 @@ func parseCTCP(s Server, u *User, target string, text string) bool {
 		// Silently drop unhandled queries (CLIENTINFO, DCC, etc.)
 		return true
 	}
+}
+
+func sendAuthExpiredError(s Server, u *User, br bridge.Bridger, target string) bool {
+	if u.connState.Load() != connStateAuthExpired {
+		return false
+	}
+
+	sendDeliveryError(s, u, target, fmt.Sprintf("cannot send message: %s session expired — please re-authenticate (/msg %s login)", u.protocolServerName(), br.Protocol()))
+
+	return true
 }
 
 func sendDeliveryError(s Server, u *User, target, reason string) {

@@ -6587,7 +6587,20 @@ func (u *User) handleBridgeAuthExpired(reason string) {
 		detail = " (" + sanitizeIRCTrailing(reason) + ")"
 	}
 
-	u.sendServerNotice(fmt.Sprintf("Disconnected from %s%s — session expired, please re-authenticate", protoName, detail))
+	u.sendServerNotice(fmt.Sprintf("\x02\x0304SESSION EXPIRED\x03\x02: Disconnected from %s%s — please re-authenticate", protoName, detail))
+
+	if u.Srv == nil {
+		return
+	}
+
+	br := u.currentBridge()
+	if br == nil {
+		return
+	}
+
+	if svc, ok := u.Srv.HasUser(br.Protocol()); ok {
+		u.MsgUser(svc, fmt.Sprintf("\x02\x0304Session expired\x03\x02: disconnected from %s%s — please re-authenticate (/msg %s login).", protoName, detail, br.Protocol()))
+	}
 }
 
 func (u *User) handleBridgeReconnect() {

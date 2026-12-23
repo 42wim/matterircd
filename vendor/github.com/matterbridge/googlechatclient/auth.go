@@ -18,17 +18,21 @@ import (
 )
 
 const (
-	chatOriginURL        = "https://chat.google.com"
-	mailOriginURL        = "https://mail.google.com"
-	rotateCookiesURL     = "https://accounts.google.com/RotateCookies"
-	rotateCookiesBody    = `[0, "-0000000000000000000"]`
-	defaultBrowserUA     = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-	maxAuthHTMLSize      = 8 << 20 // 8 MiB
-	wizGlobalDataStart   = ">window.WIZ_global_data = "
-	wizGlobalDataEnd     = ";</script>"
-	moleWorldHSParam     = `["h_hs",null,null,[1,0],null,null,"gmail.pinto-server_20230730.06_p0",1,null,[15,38,36,35,26,30,41,18,24,11,21,14,6],null,null,"3Mu86PSulM4.en..es5",0,null,null,[0]]`
-	reauthCooldown       = 10 * time.Second
-	cookieRotateInterval = 9 * time.Minute
+	chatOriginURL              = "https://chat.google.com"
+	mailOriginURL              = "https://mail.google.com"
+	accountsOriginURL          = "https://accounts.google.com"
+	rotateCookiesURL           = "https://accounts.google.com/RotateCookies"
+	rotateCookiesBody          = `[0, "-0000000000000000000"]`
+	defaultBrowserUA           = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+	maxAuthHTMLSize            = 8 << 20 // 8 MiB
+	wizGlobalDataStart         = ">window.WIZ_global_data = "
+	wizGlobalDataEnd           = ";</script>"
+	moleWorldHSParam           = `["h_hs",null,null,[1,0],null,null,"gmail.pinto-server_20230730.06_p0",1,null,[15,38,36,35,26,30,41,18,24,11,21,14,6],null,null,"3Mu86PSulM4.en..es5",0,null,null,[0]]`
+	reauthCooldown             = 10 * time.Second
+	cookieRotateInterval       = 9 * time.Minute
+	cookieRotateMinInterval    = 60 * time.Second
+	maxConsecutiveAuthFailures = 2
+	compassCookieName          = "COMPASS"
 )
 
 // ErrAuthExpired indicates that Google Chat session cookies have expired or
@@ -164,7 +168,7 @@ func (c *Client) Authenticate(ctx context.Context) error {
 	if !c.hasCoreCookies() {
 		if c.OnAuthPrompt != nil {
 			c.OnAuthPrompt(AuthPrompt{
-				Message: "Google Chat requires browser session cookies (SID, HSID, SSID, OSID, SAPISID, COMPASS) from chat.google.com in TokenSaveFile or via LOGIN cookie <cookies>.",
+				Message: "Google Chat requires browser session cookies (SID, HSID, SSID, OSID, SAPISID, COMPASS, and __Secure-1PSID/__Secure-3PSID for automatic rotation) from chat.google.com in TokenSaveFile or via LOGIN cookie <cookies>.",
 			})
 		}
 
@@ -224,9 +228,11 @@ func (c *Client) loadInitialTokenState() {
 
 	maps.Copy(c.tokenState.Cookies, c.cred.Cookies)
 
-	if csid := extractCSessionID(c.tokenState.Cookies["COMPASS"]); csid != "" {
+	if csid := extractCSessionID(c.tokenState.Cookies[compassCookieName]); csid != "" {
 		c.tokenState.CSessionID = csid
 	}
+
+	c.lastCookieRotate = time.Time{}
 }
 
 func (c *Client) hasCoreCookies() bool {
@@ -354,6 +360,7 @@ func (c *Client) parseWizGlobalData(htmlBody string) error {
 	c.applyWizTokensLocked(wiz, htmlBody)
 	c.tokenState.UpdatedAt = time.Now().UTC()
 	c.authMu.Unlock()
+	c.consecutiveAuthFailures.Store(0)
 
 	return nil
 }
@@ -543,6 +550,74 @@ func (c *Client) validateAccountType() error {
 	return nil
 }
 
+type rotateCookiesStatusError struct {
+	statusCode int
+}
+
+func (e *rotateCookiesStatusError) Error() string {
+	return fmt.Sprintf("googlechatclient: RotateCookies returned HTTP %d", e.statusCode)
+}
+
+func isTransientRotateError(err error) bool {
+	if err == nil || errors.Is(err, context.Canceled) {
+		return false
+	}
+
+	statusErr, ok := errors.AsType[*rotateCookiesStatusError](err)
+	if ok {
+		return statusErr.statusCode == http.StatusTooManyRequests ||
+			statusErr.statusCode >= http.StatusInternalServerError
+	}
+
+	return true
+}
+
+func (c *Client) recentlyRotatedCookies() bool {
+	c.authMu.RLock()
+	lastRotate := c.lastCookieRotate
+	c.authMu.RUnlock()
+
+	return !lastRotate.IsZero() && time.Since(lastRotate.Round(0)) < cookieRotateMinInterval
+}
+
+func (c *Client) hasPSIDCookies() bool {
+	c.authMu.RLock()
+	defer c.authMu.RUnlock()
+
+	return c.tokenState.Cookies["__Secure-1PSID"] != "" || c.tokenState.Cookies["__Secure-3PSID"] != ""
+}
+
+func (c *Client) rotateCookiesFailureHint(err error) string {
+	statusErr, ok := errors.AsType[*rotateCookiesStatusError](err)
+	if ok && statusErr.statusCode == http.StatusUnauthorized && !c.hasPSIDCookies() {
+		return " (missing __Secure-1PSID/__Secure-3PSID cookies; export full chat.google.com Cookie header for automatic cookie rotation)"
+	}
+
+	return ""
+}
+
+func (c *Client) handleUnauthorizedAuthExpired(rotErr, authErr error) error {
+	if isTransientRotateError(rotErr) {
+		c.reauthMu.Unlock()
+		c.logger.Warnf("Deferring auth expiry because RotateCookies failed transiently (%v); will retry", rotErr)
+
+		return fmt.Errorf("googlechatclient: transient RotateCookies failure during reauth: %w", rotErr)
+	}
+
+	failures := c.consecutiveAuthFailures.Add(1)
+	c.reauthMu.Unlock()
+
+	if failures < maxConsecutiveAuthFailures {
+		c.logger.Warnf("Google Chat auth refresh redirected to sign-in (%d/%d); will retry before expiring session", failures, maxConsecutiveAuthFailures)
+
+		return fmt.Errorf("googlechatclient: auth refresh attempt %d/%d redirected to sign-in", failures, maxConsecutiveAuthFailures)
+	}
+
+	c.handleSessionExpired(authErr)
+
+	return authErr
+}
+
 func (c *Client) handleUnauthorized(ctx context.Context) error {
 	c.reauthMu.Lock()
 
@@ -558,22 +633,27 @@ func (c *Client) handleUnauthorized(ctx context.Context) error {
 		return nil
 	}
 
-	rotErr := c.RotateCookies(ctx)
-	if rotErr != nil {
-		c.logger.Debugf("RotateCookies during reauth failed: %v", rotErr)
+	var rotErr error
+
+	if !c.recentlyRotatedCookies() {
+		rotErr = c.RotateCookies(ctx)
+		if rotErr != nil && ctx.Err() == nil {
+			c.logger.Warnf("RotateCookies during reauth failed: %v%s", rotErr, c.rotateCookiesFailureHint(rotErr))
+		}
 	}
 
 	err := c.refreshXSRFToken(ctx)
 	if err != nil {
-		c.reauthMu.Unlock()
-
 		if errors.Is(err, ErrAuthExpired) {
-			c.handleSessionExpired(err)
+			return c.handleUnauthorizedAuthExpired(rotErr, err)
 		}
+
+		c.reauthMu.Unlock()
 
 		return err
 	}
 
+	c.consecutiveAuthFailures.Store(0)
 	c.lastReauth = time.Now()
 	c.reauthMu.Unlock()
 	c.notifyTokenUpdate(c.TokenState())
@@ -613,7 +693,7 @@ func (c *Client) refreshXSRFWithRecovery(ctx context.Context) error {
 	// while the underlying session cookies are still valid.
 	rotErr := c.RotateCookies(ctx)
 	if rotErr != nil {
-		c.logger.Debugf("RotateCookies during auth recovery failed: %v", rotErr)
+		c.logger.Warnf("RotateCookies during auth recovery failed: %v%s", rotErr, c.rotateCookiesFailureHint(rotErr))
 
 		return err
 	}
@@ -649,7 +729,7 @@ func (c *Client) applyAuthHeaders(req *http.Request) {
 
 func (c *Client) applyCookieAndAuthUserHeaders(req *http.Request) {
 	c.authMu.RLock()
-	cookieHeader := formatCookieHeader(c.tokenState.Cookies, c.tokenState.CSessionID)
+	cookieHeader := formatCookieHeader(c.tokenState.Cookies, c.tokenState.CSessionID, isAccountsHostOnlyCookie)
 	authUser := c.tokenState.AuthUser
 	c.authMu.RUnlock()
 
@@ -662,6 +742,16 @@ func (c *Client) applyCookieAndAuthUserHeaders(req *http.Request) {
 	}
 }
 
+func (c *Client) applyRotateCookieHeader(req *http.Request) {
+	c.authMu.RLock()
+	cookieHeader := formatCookieHeader(c.tokenState.Cookies, "", isChatHostOnlyCookie)
+	c.authMu.RUnlock()
+
+	if cookieHeader != "" {
+		req.Header.Set("Cookie", cookieHeader)
+	}
+}
+
 // RotateCookies calls accounts.google.com/RotateCookies to refresh short-lived
 // session security cookies (__Secure-1PSIDTS / __Secure-3PSIDTS) and persists
 // any updated cookies via OnTokenUpdate.
@@ -671,15 +761,17 @@ func (c *Client) RotateCookies(ctx context.Context) error {
 		return fmt.Errorf("googlechatclient: build RotateCookies request: %w", err)
 	}
 
+	// RotateCookies is called from the same-origin accounts.google.com/RotateCookiesPage
+	// iframe in browsers; sending Origin/Referer from chat.google.com triggers 401/403.
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Origin", chatOriginURL)
-	req.Header.Set("Referer", chatOriginURL+"/")
+	req.Header.Set("Origin", accountsOriginURL)
+	req.Header.Set("Referer", accountsOriginURL+"/")
 	req.Header.Set("User-Agent", defaultBrowserUA)
-	c.applyCookieAndAuthUserHeaders(req)
+	c.applyRotateCookieHeader(req)
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return fmt.Errorf("googlechatclient: RotateCookies: %w", err)
+		return fmt.Errorf("googlechatclient: RotateCookies: %w", sanitizeRequestError(err))
 	}
 
 	defer resp.Body.Close()
@@ -687,9 +779,13 @@ func (c *Client) RotateCookies(ctx context.Context) error {
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<20))
 	c.absorbResponseCookies(resp.Cookies())
 
-	if resp.StatusCode >= http.StatusBadRequest {
-		return fmt.Errorf("googlechatclient: RotateCookies returned HTTP %d", resp.StatusCode)
+	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
+		return &rotateCookiesStatusError{statusCode: resp.StatusCode}
 	}
+
+	c.authMu.Lock()
+	c.lastCookieRotate = time.Now().UTC()
+	c.authMu.Unlock()
 
 	return nil
 }
@@ -704,8 +800,22 @@ func (c *Client) runCookieRotation(ctx context.Context) {
 			return
 		case <-ticker.C:
 			err := c.RotateCookies(ctx)
-			if err != nil && ctx.Err() == nil {
-				c.logger.Debugf("Background RotateCookies failed: %v", err)
+			if err != nil {
+				if ctx.Err() != nil {
+					return
+				}
+
+				if !c.cookieRotateWarned.Swap(true) {
+					c.logger.Warnf("Background RotateCookies failed: %v%s", err, c.rotateCookiesFailureHint(err))
+				} else {
+					c.logger.Debugf("Background RotateCookies failed: %v", err)
+				}
+
+				continue
+			}
+
+			if c.cookieRotateWarned.Swap(false) {
+				c.logger.Info("Background RotateCookies recovered")
 			}
 		}
 	}
@@ -730,12 +840,18 @@ func (c *Client) absorbResponseCookies(cookies []*http.Cookie) {
 			continue
 		}
 
+		// Preserve root-path COMPASS (carrying dynamite=<csessionid>) against
+		// non-root subpath COMPASS cookies.
+		if ck.Name == compassCookieName && ck.Path != "" && ck.Path != "/" && extractCSessionID(ck.Value) == "" {
+			continue
+		}
+
 		if c.tokenState.Cookies[ck.Name] != ck.Value {
 			c.tokenState.Cookies[ck.Name] = ck.Value
 			changed = true
 		}
 
-		if ck.Name == "COMPASS" {
+		if ck.Name == compassCookieName {
 			if csid := extractCSessionID(ck.Value); csid != "" && csid != c.tokenState.CSessionID {
 				c.tokenState.CSessionID = csid
 				changed = true
@@ -764,7 +880,25 @@ func isStaleCookie(ck *http.Cookie, now time.Time) bool {
 	return ck.MaxAge < 0 || strings.EqualFold(ck.Value, "deleted") || (!ck.Expires.IsZero() && ck.Expires.Before(now))
 }
 
-func formatCookieHeader(cookies map[string]string, csessionid string) string {
+func isChatHostOnlyCookie(name string) bool {
+	switch name {
+	case "OSID", "__Secure-OSID", compassCookieName, "OTZ":
+		return true
+	default:
+		return false
+	}
+}
+
+func isAccountsHostOnlyCookie(name string) bool {
+	switch name {
+	case "LSID", "__Host-1PLSID", "__Host-3PLSID", "__Host-GAPS", "ACCOUNT_CHOOSER":
+		return true
+	default:
+		return false
+	}
+}
+
+func formatCookieHeader(cookies map[string]string, csessionid string, skip func(string) bool) string {
 	if len(cookies) == 0 && csessionid == "" {
 		return ""
 	}
@@ -774,11 +908,11 @@ func formatCookieHeader(cookies map[string]string, csessionid string) string {
 	hasCompass := false
 
 	for k, v := range cookies {
-		if k == "" || v == "" {
+		if k == "" || v == "" || (skip != nil && skip(k)) {
 			continue
 		}
 
-		if k == "COMPASS" {
+		if k == compassCookieName {
 			hasCompass = true
 		}
 

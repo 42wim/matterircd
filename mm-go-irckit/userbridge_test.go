@@ -5284,3 +5284,65 @@ func TestLastViewedSaveFileReloadSendsServerNotice(t *testing.T) {
 	default:
 	}
 }
+
+func TestHandleBridgeAuthExpiredEmitsNoticeAndServicePM(t *testing.T) {
+	br := &replayTestBridge{protocol: serviceGoogleChat}
+	u, rc := newRecordingTestUserBridge(t, "", br)
+
+	svc := &User{UserInfo: &bridge.UserInfo{Nick: serviceGoogleChat, User: serviceGoogleChat, Host: serviceName}}
+	u.Srv.Add(svc)
+	rc.take()
+
+	u.handleBridgeWsError(bridge.WrapAuthExpired(errors.New("cookies expired")))
+
+	out := rc.take()
+	assert.Contains(t, out, ":GoogleChat NOTICE * :*** \x02\x0304SESSION EXPIRED\x03\x02: Disconnected from GoogleChat (cookies expired) — please re-authenticate")
+	assert.Contains(t, out, ":googlechat!googlechat@service PRIVMSG "+testBridgeUser+" :\x02\x0304Session expired\x03\x02: disconnected from GoogleChat (cookies expired) — please re-authenticate (/msg googlechat login).")
+	assert.Equal(t, connStateAuthExpired, u.connState.Load())
+
+	// Repeated auth-expired callbacks must be suppressed.
+	u.handleBridgeWsError(bridge.WrapAuthExpired(errors.New("cookies expired again")))
+	assert.Empty(t, rc.take())
+}
+
+func TestCmdPrivMsgRejectsChannelAndDMWhenAuthExpired(t *testing.T) {
+	br := &replayTestBridge{protocol: serviceGoogleChat}
+	u, rc := newRecordingTestUserBridge(t, "", br)
+
+	svc := &User{UserInfo: &bridge.UserInfo{Nick: serviceGoogleChat, User: serviceGoogleChat, Host: serviceName}}
+	u.Srv.Add(svc)
+
+	ch := u.Srv.Channel("space/AAA")
+	ch.Join(u) //nolint:errcheck
+
+	u.createUserFromInfo(&bridge.UserInfo{Nick: "alice", User: "u-alice", Host: "localhost"})
+
+	u.handleBridgeWsError(bridge.WrapAuthExpired(errors.New("cookies expired")))
+	rc.take()
+
+	// Channel send while auth-expired returns ERR_CANNOTSENDTOCHAN with re-auth hint.
+	err := CmdPrivMsg(u.Srv, u, &irc.Message{
+		Command:  irc.PRIVMSG,
+		Params:   []string{ch.String()},
+		Trailing: "hello channel",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	chanOut := rc.take()
+	assert.Contains(t, chanOut, " 404 "+testBridgeUser+" "+ch.String()+" :cannot send message: GoogleChat session expired — please re-authenticate (/msg googlechat login)")
+
+	// DM send while auth-expired returns service-bot error in the DM window.
+	err = CmdPrivMsg(u.Srv, u, &irc.Message{
+		Command:  irc.PRIVMSG,
+		Params:   []string{"alice"},
+		Trailing: "hello alice",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	dmOut := rc.take()
+	assert.Contains(t, dmOut, ":googlechat!googlechat@service PRIVMSG alice :cannot send message: GoogleChat session expired — please re-authenticate (/msg googlechat login)")
+}

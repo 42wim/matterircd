@@ -254,16 +254,21 @@ func (c *Client) runWebChannelSession(ctx context.Context, reconnecting bool) er
 
 func (c *Client) rotateCookiesIfStale(ctx context.Context) {
 	c.authMu.RLock()
-	updatedAt := c.tokenState.UpdatedAt
+
+	lastRotate := c.lastCookieRotate
+	if lastRotate.IsZero() {
+		lastRotate = c.tokenState.UpdatedAt
+	}
+
 	c.authMu.RUnlock()
 
-	if !updatedAt.IsZero() && time.Since(updatedAt.Round(0)) < cookieRotateInterval {
+	if !lastRotate.IsZero() && time.Since(lastRotate.Round(0)) < cookieRotateInterval {
 		return
 	}
 
 	err := c.RotateCookies(ctx)
 	if err != nil && ctx.Err() == nil {
-		c.logger.Debugf("Reconnect RotateCookies failed: %v", err)
+		c.logger.Warnf("Reconnect RotateCookies failed: %v%s", err, c.rotateCookiesFailureHint(err))
 	}
 }
 
@@ -272,6 +277,7 @@ func (c *Client) markStreamConnected(sessionCtx context.Context, sess *webChanne
 		return
 	}
 
+	c.consecutiveAuthFailures.Store(0)
 	c.lastWsActivity.Store(time.Now().UnixNano())
 	c.disconnectNotified.Store(false)
 	c.wsConnected.Store(true)

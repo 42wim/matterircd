@@ -149,6 +149,10 @@ func encodeAssistiveFeaturesRequest(userIDs []string) ([]byte, error) {
 }
 
 func (c *Client) doAssistiveFeatures(ctx context.Context, apiKey string, reqBody []byte) ([]byte, error) {
+	if c.sessionExpired.Load() {
+		return nil, ErrAuthExpired
+	}
+
 	for attempt := 0; ; attempt++ {
 		respBytes, status, header, err := c.doAssistiveFeaturesOnce(ctx, apiKey, reqBody)
 		if err == nil && status >= http.StatusOK && status < http.StatusMultipleChoices {
