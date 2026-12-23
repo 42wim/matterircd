@@ -53,10 +53,6 @@ const matrixReadyTimeout = 2 * time.Minute
 
 //nolint:gocyclo
 func loginMatrix(u *User, toUser *User, args []string) {
-	wMsg := "Matrix support is very much EXPERIMENTAL and a work in progress. Use at your own risk."
-	u.respondService(toUser, "WARNING: "+wMsg, serviceMatrix)
-	logger.Warn(wMsg)
-
 	defaultServer := u.cfg.Matrix().DefaultServer
 
 	var cred bridge.Credentials

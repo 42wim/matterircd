@@ -30,7 +30,7 @@
 
 [![Join the IRC chat at https://web.libera.chat/gamja/?channels=#matterircd](https://img.shields.io/badge/IRC-matterircd-green.svg)](https://web.libera.chat/gamja/?channels=#matterircd)
 
-Minimal IRC server which integrates with [mattermost](https://www.mattermost.org), [slack](https://www.slack.com), [\[matrix\]](https://matrix.org), [Microsoft Teams](https://teams.cloud.microsoft/), [Google Chat](https://chat.google.com/), [Rocket.Chat](https://rocket.chat/), [Signal](https://signal.org/), [WhatsApp](https://www.whatsapp.com/), and [mastodon](https://mastodon.social/).  
+Minimal IRC server which integrates with [Mattermost](https://www.mattermost.org), [Slack](https://www.slack.com), [\[matrix\]](https://matrix.org), [Microsoft Teams](https://teams.cloud.microsoft/), [Google Chat](https://chat.google.com/), [Rocket.Chat](https://rocket.chat/), [Signal](https://signal.org/), [WhatsApp](https://www.whatsapp.com/), and [mastodon](https://mastodon.social/).  
 Tested on FreeBSD / Linux / Windows
 
 ## Compatibility

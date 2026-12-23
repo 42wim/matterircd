@@ -684,3 +684,15 @@ func TestLoginGoogleChatIsNotExperimental(t *testing.T) {
 	assert.Contains(t, out, "usage: LOGIN")
 	assert.NotContains(t, out, "EXPERIMENTAL")
 }
+
+func TestLoginMatrixIsNotExperimental(t *testing.T) {
+	u, rc := newRecordingTestUserBridge(t, "", &replayTestBridge{protocol: serviceMatrix})
+	u.br = nil
+
+	svcUser := &User{UserInfo: &bridge.UserInfo{Nick: serviceMatrix, User: serviceMatrix, Host: serviceName}}
+	loginMatrix(u, svcUser, nil)
+
+	out := rc.take()
+	assert.Contains(t, out, "need LOGIN")
+	assert.NotContains(t, out, "EXPERIMENTAL")
+}

@@ -1086,7 +1086,16 @@ func (c *Client) Join(ctx context.Context, roomIDOrAlias string) (id.RoomID, err
 
 // Send sends a text message, as a thread reply when parentID is set.
 func (c *Client) Send(ctx context.Context, roomID id.RoomID, parentID id.EventID, text string) (id.EventID, error) {
-	content := newTextMessageContent(text)
+	return c.sendWithType(ctx, roomID, parentID, event.MsgText, text)
+}
+
+// SendEmote sends an m.emote (/me action) message, as a thread reply when parentID is set.
+func (c *Client) SendEmote(ctx context.Context, roomID id.RoomID, parentID id.EventID, text string) (id.EventID, error) {
+	return c.sendWithType(ctx, roomID, parentID, event.MsgEmote, text)
+}
+
+func (c *Client) sendWithType(ctx context.Context, roomID id.RoomID, parentID id.EventID, msgType event.MessageType, text string) (id.EventID, error) {
+	content := newMessageContent(msgType, text)
 	if parentID != "" {
 		content.RelatesTo = &event.RelatesTo{Type: event.RelThread, EventID: parentID}
 	}
@@ -1096,7 +1105,16 @@ func (c *Client) Send(ctx context.Context, roomID id.RoomID, parentID id.EventID
 
 // SendReply sends a native Matrix rich reply referencing replyToID, optionally inside threadRootID.
 func (c *Client) SendReply(ctx context.Context, roomID id.RoomID, threadRootID, replyToID id.EventID, text string) (id.EventID, error) {
-	content := newTextMessageContent(text)
+	return c.sendReplyWithType(ctx, roomID, threadRootID, replyToID, event.MsgText, text)
+}
+
+// SendEmoteReply sends a native Matrix rich m.emote reply referencing replyToID, optionally inside threadRootID.
+func (c *Client) SendEmoteReply(ctx context.Context, roomID id.RoomID, threadRootID, replyToID id.EventID, text string) (id.EventID, error) {
+	return c.sendReplyWithType(ctx, roomID, threadRootID, replyToID, event.MsgEmote, text)
+}
+
+func (c *Client) sendReplyWithType(ctx context.Context, roomID id.RoomID, threadRootID, replyToID id.EventID, msgType event.MessageType, text string) (id.EventID, error) {
+	content := newMessageContent(msgType, text)
 
 	switch {
 	case replyToID != "":
@@ -1310,6 +1328,16 @@ func (c *Client) SendDirect(ctx context.Context, userID id.UserID, parentID id.E
 	return c.Send(ctx, roomID, parentID, text)
 }
 
+// SendDirectEmote sends an m.emote (/me action) message to userID, creating the direct room if needed.
+func (c *Client) SendDirectEmote(ctx context.Context, userID id.UserID, parentID id.EventID, text string) (id.EventID, error) {
+	roomID, err := c.ensureDirectRoom(ctx, userID)
+	if err != nil {
+		return "", err
+	}
+
+	return c.SendEmote(ctx, roomID, parentID, text)
+}
+
 // SendDirectReply sends a native Matrix rich reply to userID, creating the direct room if needed.
 func (c *Client) SendDirectReply(ctx context.Context, userID id.UserID, threadRootID, replyToID id.EventID, text string) (id.EventID, error) {
 	roomID, err := c.ensureDirectRoom(ctx, userID)
@@ -1318,6 +1346,16 @@ func (c *Client) SendDirectReply(ctx context.Context, userID id.UserID, threadRo
 	}
 
 	return c.SendReply(ctx, roomID, threadRootID, replyToID, text)
+}
+
+// SendDirectEmoteReply sends a native Matrix rich m.emote reply to userID, creating the direct room if needed.
+func (c *Client) SendDirectEmoteReply(ctx context.Context, userID id.UserID, threadRootID, replyToID id.EventID, text string) (id.EventID, error) {
+	roomID, err := c.ensureDirectRoom(ctx, userID)
+	if err != nil {
+		return "", err
+	}
+
+	return c.SendEmoteReply(ctx, roomID, threadRootID, replyToID, text)
 }
 
 func (c *Client) cacheEvent(ev *event.Event) {

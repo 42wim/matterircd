@@ -746,13 +746,13 @@ func (c *Client) handlePinnedEvents(_ context.Context, ev *event.Event) {
 
 	for _, eventID := range content.Pinned {
 		if !slices.Contains(prev, eventID) {
-			h.OnPin(&PinChange{RoomID: ev.RoomID, EventID: eventID, Sender: ev.Sender, Pinned: true})
+			h.OnPin(&PinChange{RoomID: ev.RoomID, EventID: eventID, Sender: ev.Sender, Pinned: true, Timestamp: ev.Timestamp})
 		}
 	}
 
 	for _, eventID := range prev {
 		if !slices.Contains(content.Pinned, eventID) {
-			h.OnPin(&PinChange{RoomID: ev.RoomID, EventID: eventID, Sender: ev.Sender})
+			h.OnPin(&PinChange{RoomID: ev.RoomID, EventID: eventID, Sender: ev.Sender, Timestamp: ev.Timestamp})
 		}
 	}
 }
@@ -772,6 +772,6 @@ func (c *Client) handleTopic(_ context.Context, ev *event.Event) {
 	c.Unlock()
 
 	if h, ok := c.handler.(TopicHandler); ok && c.synced.Load() {
-		h.OnTopic(&TopicChange{RoomID: ev.RoomID, Sender: ev.Sender, Topic: topic.Topic})
+		h.OnTopic(&TopicChange{RoomID: ev.RoomID, Sender: ev.Sender, Topic: topic.Topic, Timestamp: ev.Timestamp})
 	}
 }

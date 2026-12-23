@@ -16,6 +16,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"maunium.net/go/mautrix/event"
 	"maunium.net/go/mautrix/id"
 
 	"github.com/42wim/matterircd/bridge"
@@ -280,8 +281,16 @@ func New(ctx context.Context, cfg *config.Config, cred bridge.Credentials, event
 		opts = append(opts, matrixclient.WithDefaultProvider(provider))
 	}
 
+	rc := cfg.Current()
+
 	if m.cfg.Matrix().SkipTLSVerify {
 		opts = append(opts, matrixclient.WithSkipTLSVerify(true))
+	}
+
+	opts = append(opts, matrixclient.WithUserAgent(config.UserAgent))
+
+	if rc.ClientTimeout > 0 {
+		opts = append(opts, matrixclient.WithTimeout(time.Duration(rc.ClientTimeout)*time.Second))
 	}
 
 	opts = append(opts, matrixclient.WithRoomNameResolved(m.onRoomNameResolved))
@@ -397,7 +406,9 @@ func (m *Matrix) Ready() {
 	// invites exist) so they cannot race live events or be missed/duplicated.
 	invites := m.mc.Invitations()
 
-	go m.onConnect()
+	if m.onConnect != nil {
+		go m.onConnect()
+	}
 
 	for i := range invites {
 		m.enqueueEvent(&invites[i])
@@ -645,7 +656,9 @@ func (m *Matrix) eventHandled(q *queuedEvent) {
 
 	if retry {
 		// Not on eventLoop, a network call must not delay the next event.
-		go m.UpdateLastViewed(m.ctx, q.room.String())
+		roomStr := q.room.String()
+
+		m.wg.Go(func() { m.UpdateLastViewed(m.ctx, roomStr) })
 	}
 }
 
@@ -738,7 +751,30 @@ func (m *Matrix) handleMessage(msg *matrixclient.Message, echo, direct bool, pee
 		text = message
 	}
 
+	if msg.MsgType == event.MsgEmote {
+		text = wrapEmoteText(text)
+	}
+
 	m.sendText(ghost, msg.RoomID, direct, peer, msg.EventID, msg.ParentID, text, "", m.messageType(text), msg.Timestamp)
+}
+
+func wrapEmoteText(text string) string {
+	text = strings.TrimRight(text, "\n")
+
+	if idx := strings.IndexByte(text, '\n'); idx != -1 {
+		return "\x01ACTION " + text[:idx] + "\x01" + text[idx:]
+	}
+
+	return "\x01ACTION " + text + "\x01"
+}
+
+func parseCTCPAction(text string) (string, bool) {
+	after, ok := strings.CutPrefix(text, "\x01ACTION ")
+	if !ok {
+		return text, false
+	}
+
+	return strings.TrimSuffix(after, "\x01"), true
 }
 
 func (m *Matrix) sendFile(ghost *bridge.UserInfo, msg *matrixclient.Message, file *bridge.File, direct bool, peer id.UserID) {
@@ -917,10 +953,27 @@ func (m *Matrix) List(ctx context.Context) (map[string]string, error) {
 	return rooms, nil
 }
 
-func (m *Matrix) Part(ctx context.Context, channelID string) error {
-	m.nameResolveTried.Delete(id.RoomID(channelID))
+func (m *Matrix) forgetRoom(roomID id.RoomID) {
+	if roomID == "" {
+		return
+	}
 
-	return m.mc.Leave(ctx, id.RoomID(channelID))
+	m.nameResolveTried.Delete(roomID)
+
+	m.roomProgressMu.Lock()
+	delete(m.roomProgress, roomID)
+	m.roomProgressMu.Unlock()
+
+	m.reconnectMu.Lock()
+	delete(m.pendingLimited, roomID)
+	m.reconnectMu.Unlock()
+}
+
+func (m *Matrix) Part(ctx context.Context, channelID string) error {
+	roomID := id.RoomID(channelID)
+	m.forgetRoom(roomID)
+
+	return m.mc.Leave(ctx, roomID)
 }
 
 func (m *Matrix) UpdateChannels(ctx context.Context) error {
@@ -935,23 +988,63 @@ func (m *Matrix) Logout(ctx context.Context) error {
 			m.unregisterReloadHook()
 		}
 
+		m.sendLogoutEvent(ctx)
+
 		// Cancel bridge contexts before mc.Logout() so matrixclient callbacks
 		// blocked in enqueueEvent / sendEvent / Ready unblock immediately and
 		// mc.Logout()'s c.wg.Wait() cannot deadlock.
-		m.roomUpdateCancel()
-		m.cancel()
+		if m.roomUpdateCancel != nil {
+			m.roomUpdateCancel()
+		}
+
+		if m.cancel != nil {
+			m.cancel()
+		}
 
 		// Wait for bridge loops to exit before mc.Logout() closes the E2EE store.
 		m.wg.Wait()
 
-		m.mc.Logout()
+		if m.mc != nil {
+			m.mc.Logout()
+		}
 
-		m.userResolveCache.Purge()
-		m.userInfoCache.Purge()
-		m.nickCache.Purge()
+		m.roomProgressMu.Lock()
+		clear(m.roomProgress)
+		m.roomProgressMu.Unlock()
+
+		m.reconnectMu.Lock()
+		clear(m.pendingLimited)
+		m.reconnectMu.Unlock()
+
+		if m.userResolveCache != nil {
+			m.userResolveCache.Purge()
+		}
+
+		if m.userInfoCache != nil {
+			m.userInfoCache.Purge()
+		}
+
+		if m.nickCache != nil {
+			m.nickCache.Purge()
+		}
 	})
 
 	return nil
+}
+
+func (m *Matrix) sendLogoutEvent(ctx context.Context) {
+	if m.eventChan == nil {
+		return
+	}
+
+	timer := time.NewTimer(time.Second)
+	defer timer.Stop()
+
+	select {
+	case m.eventChan <- &bridge.Event{Type: "logout", Data: &bridge.LogoutEvent{}}:
+	case <-ctx.Done():
+	case <-timer.C:
+	}
 }
 
 func (m *Matrix) MsgUser(ctx context.Context, userID, text string) (string, error) {
@@ -973,11 +1066,22 @@ func (m *Matrix) MsgUserThread(ctx context.Context, userID, parentID, text strin
 		rootID = m.resolveThreadRoot(ctx, roomID, ensureEventID(parentID))
 	}
 
+	text, isEmote := parseCTCPAction(text)
 	text = m.resolveOutboundMentions(text)
 
 	m.beginSend(text)
 
-	eventID, err := m.mc.SendDirect(ctx, uid, rootID, text)
+	var (
+		eventID id.EventID
+		err     error
+	)
+
+	if isEmote {
+		eventID, err = m.mc.SendDirectEmote(ctx, uid, rootID, text)
+	} else {
+		eventID, err = m.mc.SendDirect(ctx, uid, rootID, text)
+	}
+
 	m.endSend(text, eventID, err)
 
 	if err != nil {
@@ -998,7 +1102,7 @@ func (m *Matrix) MsgUserThread(ctx context.Context, userID, parentID, text strin
 		}
 	}
 
-	return m.recordSentWithRoom(ctx, "", roomID, eventID, rootID.String(), text), nil
+	return m.recordSentWithRoom(ctx, m.dmLastSentLabel(uid, userID), roomID, eventID, rootID.String(), text), nil
 }
 
 func (m *Matrix) MsgUserQuote(ctx context.Context, userID, threadID, quotedPostID string, threaded bool, text string) (string, string, error) {
@@ -1024,11 +1128,22 @@ func (m *Matrix) MsgUserQuote(ctx context.Context, userID, threadID, quotedPostI
 		rootID = m.resolveThreadRoot(ctx, roomID, targetID)
 	}
 
+	text, isEmote := parseCTCPAction(text)
 	text = m.resolveOutboundMentions(text)
 
 	m.beginSend(text)
 
-	eventID, err := m.mc.SendDirectReply(ctx, uid, rootID, quotedID, text)
+	var (
+		eventID id.EventID
+		err     error
+	)
+
+	if isEmote {
+		eventID, err = m.mc.SendDirectEmoteReply(ctx, uid, rootID, quotedID, text)
+	} else {
+		eventID, err = m.mc.SendDirectReply(ctx, uid, rootID, quotedID, text)
+	}
+
 	m.endSend(text, eventID, err)
 
 	if err != nil {
@@ -1049,7 +1164,15 @@ func (m *Matrix) MsgUserQuote(ctx context.Context, userID, threadID, quotedPostI
 		}
 	}
 
-	return m.recordSentWithRoom(ctx, "", roomID, eventID, rootID.String(), text), rootID.String(), nil
+	return m.recordSentWithRoom(ctx, m.dmLastSentLabel(uid, userID), roomID, eventID, rootID.String(), text), rootID.String(), nil
+}
+
+func (m *Matrix) dmLastSentLabel(uid id.UserID, fallback string) string {
+	if peer := m.createUser(uid); peer != nil && peer.Nick != "" {
+		return peer.Nick
+	}
+
+	return cmp.Or(fallback, uid.String())
 }
 
 func (m *Matrix) beginSend(text string) {
@@ -1092,7 +1215,7 @@ func (m *Matrix) recordSent(ctx context.Context, channelID string, eventID id.Ev
 
 func (m *Matrix) recordSentWithRoom(ctx context.Context, channelID string, roomID id.RoomID, eventID id.EventID, parentID, text string) string {
 	name := channelID
-	if channelID != "" {
+	if strings.HasPrefix(channelID, "!") {
 		name = m.GetChannelName(ctx, channelID)
 	}
 
@@ -1136,11 +1259,22 @@ func (m *Matrix) MsgChannelThread(ctx context.Context, channelID, parentID, text
 		rootID = m.resolveThreadRoot(ctx, roomID, ensureEventID(parentID))
 	}
 
+	text, isEmote := parseCTCPAction(text)
 	text = m.resolveOutboundMentions(text)
 
 	m.beginSend(text)
 
-	eventID, err := m.mc.Send(ctx, roomID, rootID, text)
+	var (
+		eventID id.EventID
+		err     error
+	)
+
+	if isEmote {
+		eventID, err = m.mc.SendEmote(ctx, roomID, rootID, text)
+	} else {
+		eventID, err = m.mc.Send(ctx, roomID, rootID, text)
+	}
+
 	m.endSend(text, eventID, err)
 
 	if err != nil {
@@ -1177,11 +1311,22 @@ func (m *Matrix) MsgChannelQuote(ctx context.Context, channelID, threadID, quote
 		rootID = m.resolveThreadRoot(ctx, roomID, targetID)
 	}
 
+	text, isEmote := parseCTCPAction(text)
 	text = m.resolveOutboundMentions(text)
 
 	m.beginSend(text)
 
-	eventID, err := m.mc.SendReply(ctx, roomID, rootID, quotedID, text)
+	var (
+		eventID id.EventID
+		err     error
+	)
+
+	if isEmote {
+		eventID, err = m.mc.SendEmoteReply(ctx, roomID, rootID, quotedID, text)
+	} else {
+		eventID, err = m.mc.SendReply(ctx, roomID, rootID, quotedID, text)
+	}
+
 	m.endSend(text, eventID, err)
 
 	if err != nil {

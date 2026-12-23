@@ -506,7 +506,7 @@ gops = false
 #############################
 ##### MATRIX EXAMPLE ########
 #############################
-# EXPERIMENTAL. Connect to matterircd and /msg matrix login <server> <login> <pass> or /msg matrix login <server> <token>
+# Connect to matterircd and /msg matrix login <server> <login> <pass> or /msg matrix login <server> <token>
 [matrix]
 # Disable Matrix support (default false)
 #Disable = false

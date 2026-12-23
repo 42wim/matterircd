@@ -696,6 +696,7 @@ func (c *Client) handleRedaction(ctx context.Context, ev *event.Event) {
 		Direct:     c.IsDirect(ev.RoomID),
 		TargetType: targetType,
 		IsEdit:     isEdit,
+		Timestamp:  ev.Timestamp,
 	})
 }
 

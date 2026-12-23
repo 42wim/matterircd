@@ -170,7 +170,8 @@ type Redaction struct {
 	// IsEdit is true when the redacted event was an edit (m.replace), so the
 	// original message still exists. Best effort: homeservers normally prune the
 	// relation from a redacted event, false does not guarantee it was not an edit.
-	IsEdit bool
+	IsEdit    bool
+	Timestamp int64
 }
 
 // Typing is the full list of users currently typing in a room, excluding ourselves.
@@ -202,17 +203,19 @@ type Invitation struct {
 
 // TopicChange is a room topic change.
 type TopicChange struct {
-	RoomID id.RoomID
-	Sender id.UserID
-	Topic  string
+	RoomID    id.RoomID
+	Sender    id.UserID
+	Topic     string
+	Timestamp int64
 }
 
 // PinChange is a message that was pinned or unpinned in a room.
 type PinChange struct {
-	RoomID  id.RoomID
-	EventID id.EventID
-	Sender  id.UserID
-	Pinned  bool // false when the message was unpinned
+	RoomID    id.RoomID
+	EventID   id.EventID
+	Sender    id.UserID
+	Pinned    bool // false when the message was unpinned
+	Timestamp int64
 }
 
 // Reaction is an incoming reaction to an event. Reactions from ourselves are

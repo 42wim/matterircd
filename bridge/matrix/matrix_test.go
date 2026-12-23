@@ -771,3 +771,344 @@ func TestMatrixRoomOfRespectsContextAndCapsScan(t *testing.T) {
 	assert.False(t, ok)
 	assert.Equal(t, int32(maxRoomOfScanRooms), eventLookups.Load())
 }
+
+func TestMatrixLogoutEmitsLogoutEventAndClearsRoomMaps(t *testing.T) {
+	evCh := make(chan *bridge.Event, 4)
+	ctx, cancel := context.WithCancel(t.Context())
+	_, roomCancel := context.WithCancel(ctx)
+
+	m := &Matrix{
+		ctx:              ctx,
+		cancel:           cancel,
+		roomUpdateCancel: roomCancel,
+		eventChan:        evCh,
+		roomProgress:     map[id.RoomID]*roomProgress{"!r1:example.org": {pending: 1}},
+		pendingLimited:   map[id.RoomID]string{"!r1:example.org": "prev1"},
+	}
+	m.connected.Store(true)
+
+	err := m.Logout(t.Context())
+	if err != nil {
+		t.Fatalf("unexpected Logout error: %v", err)
+	}
+
+	assert.False(t, m.connected.Load())
+
+	select {
+	case ev := <-evCh:
+		assert.Equal(t, "logout", ev.Type)
+		assert.IsType(t, &bridge.LogoutEvent{}, ev.Data)
+	default:
+		t.Fatal("expected LogoutEvent on Logout")
+	}
+
+	assert.Empty(t, m.roomProgress)
+	assert.Empty(t, m.pendingLimited)
+}
+
+func TestMatrixReadyNilOnConnectDoesNotPanic(t *testing.T) {
+	syncPayload := map[string]any{"next_batch": "s1", "rooms": map[string]any{"join": map[string]any{}}}
+
+	m, cleanup := newTestMatrixWithSync(t, syncPayload, nil)
+	defer cleanup()
+
+	initDone := make(chan struct{})
+	close(initDone)
+
+	m.initDone = initDone
+	m.onConnect = nil
+	m.readyCh = make(chan struct{})
+	m.ready.Store(false)
+
+	assert.NotPanics(t, func() {
+		m.Ready()
+	})
+	assert.True(t, m.ready.Load())
+}
+
+func TestMatrixForgetRoomPrunesProgressAndPendingLimited(t *testing.T) {
+	roomID := id.RoomID("!gone:example.org")
+	m := &Matrix{
+		roomProgress:   map[id.RoomID]*roomProgress{roomID: {pending: 2}},
+		pendingLimited: map[id.RoomID]string{roomID: "prev-batch"},
+	}
+	m.nameResolveTried.Store(roomID, time.Now())
+
+	m.forgetRoom(roomID)
+
+	_, hasTried := m.nameResolveTried.Load(roomID)
+	assert.False(t, hasTried)
+	assert.NotContains(t, m.roomProgress, roomID)
+	assert.NotContains(t, m.pendingLimited, roomID)
+}
+
+func TestMatrixEmoteInboundAndOutboundHelpers(t *testing.T) {
+	assert.Equal(t, "\x01ACTION waves\x01", wrapEmoteText("waves"))
+	assert.Equal(t, "\x01ACTION waves\x01\nline2", wrapEmoteText("waves\nline2\n"))
+
+	body, ok := parseCTCPAction("\x01ACTION waves\x01")
+	assert.True(t, ok)
+	assert.Equal(t, "waves", body)
+
+	body, ok = parseCTCPAction("normal message")
+	assert.False(t, ok)
+	assert.Equal(t, "normal message", body)
+}
+
+func TestMatrixInboundEmoteAndOutboundActionAndLastSentLabel(t *testing.T) {
+	var (
+		mu       sync.Mutex
+		sentBody []map[string]any
+	)
+
+	syncPayload := map[string]any{
+		"next_batch": "s1",
+		"account_data": map[string]any{
+			"events": []map[string]any{
+				{
+					"type":    "m.direct",
+					"content": map[string]any{"@bob:example.org": []string{"!dm1:example.org"}},
+				},
+			},
+		},
+		"rooms": map[string]any{
+			"join": map[string]any{
+				"!room1:example.org": map[string]any{
+					"state": map[string]any{
+						"events": []map[string]any{
+							{
+								"type":      "m.room.member",
+								"state_key": "@bob:example.org",
+								"sender":    "@bob:example.org",
+								"content":   map[string]any{"membership": "join", "displayname": "Bob"},
+							},
+						},
+					},
+				},
+				"!dm1:example.org": map[string]any{
+					"state": map[string]any{
+						"events": []map[string]any{
+							{
+								"type":      "m.room.member",
+								"state_key": "@alice:example.org",
+								"sender":    "@alice:example.org",
+								"content":   map[string]any{"membership": "join"},
+							},
+							{
+								"type":      "m.room.member",
+								"state_key": "@bob:example.org",
+								"sender":    "@bob:example.org",
+								"content":   map[string]any{"membership": "join", "displayname": "Bob"},
+							},
+						},
+					},
+				},
+			},
+		},
+	}
+
+	m, cleanup := newTestMatrixWithSync(t, syncPayload, func(w http.ResponseWriter, r *http.Request) bool {
+		if r.Method == http.MethodPut && strings.Contains(r.URL.Path, "/send/m.room.message/") {
+			raw, _ := io.ReadAll(r.Body)
+
+			var payload map[string]any
+
+			_ = json.Unmarshal(raw, &payload)
+
+			mu.Lock()
+
+			sentBody = append(sentBody, payload)
+			mu.Unlock()
+
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"event_id":"$sent-emote"}`))
+
+			return true
+		}
+
+		return false
+	})
+	defer cleanup()
+
+	m.pendingSends = make(map[string]int)
+	m.msgLastSentCache, _ = lru.New[string, string](10)
+	m.nickCache, _ = lru.New[string, id.UserID](32)
+
+	// Inbound emote via msgToEvent (replay/scrollback).
+	replayed := m.msgToEvent(&matrixclient.Message{
+		RoomID:    "!room1:example.org",
+		EventID:   "$ev-emote-1",
+		Sender:    "@bob:example.org",
+		Text:      "waves hello",
+		MsgType:   event.MsgEmote,
+		Timestamp: 1700000000000,
+	}, "replay")
+	if replayed == nil {
+		t.Fatal("expected non-nil replayed emote event")
+	}
+
+	cm, ok := replayed.Data.(*bridge.ChannelMessageEvent)
+	assert.True(t, ok)
+	assert.Equal(t, "\x01ACTION waves hello\x01", cm.Text)
+
+	// Inbound live emote via handleMessage.
+	m.handleMessage(&matrixclient.Message{
+		RoomID:    "!room1:example.org",
+		EventID:   "$ev-emote-2",
+		Sender:    "@bob:example.org",
+		Text:      "dances",
+		MsgType:   event.MsgEmote,
+		Timestamp: 1700000001000,
+	}, false, false, "")
+
+	select {
+	case ev := <-m.eventChan:
+		liveCM, ok := ev.Data.(*bridge.ChannelMessageEvent)
+		assert.True(t, ok)
+		assert.Equal(t, "\x01ACTION dances\x01", liveCM.Text)
+	case <-time.After(time.Second):
+		t.Fatal("expected live emote event")
+	}
+
+	// Outbound /me in channel sends m.emote without literal CTCP bytes.
+	_, err := m.MsgChannel(t.Context(), "!room1:example.org", "\x01ACTION nods\x01")
+	if err != nil {
+		t.Fatalf("MsgChannel emote failed: %v", err)
+	}
+
+	// Outbound /me in DM sends m.emote and records non-empty DM peer label in LASTSENT.
+	_, err = m.MsgUser(t.Context(), "@bob:example.org", "\x01ACTION waves back\x01")
+	if err != nil {
+		t.Fatalf("MsgUser emote failed: %v", err)
+	}
+
+	mu.Lock()
+	assert.Len(t, sentBody, 2)
+	assert.Equal(t, string(event.MsgEmote), sentBody[0]["msgtype"])
+	assert.Equal(t, "nods", sentBody[0]["body"])
+	assert.Equal(t, string(event.MsgEmote), sentBody[1]["msgtype"])
+	assert.Equal(t, "waves back", sentBody[1]["body"])
+	mu.Unlock()
+
+	lastSent := m.GetLastSentMsgs()
+	assert.NotEmpty(t, lastSent)
+	assert.NotContains(t, lastSent[len(lastSent)-1], "] : ")
+}
+
+func TestMatrixNewAppliesUserAgentOption(t *testing.T) {
+	prevUA := config.UserAgent
+	config.UserAgent = "matterircd-test/1.0"
+
+	t.Cleanup(func() { config.UserAgent = prevUA })
+
+	var (
+		mu    sync.Mutex
+		gotUA string
+	)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		if gotUA == "" {
+			gotUA = r.Header.Get("User-Agent")
+		}
+		mu.Unlock()
+
+		w.Header().Set("Content-Type", "application/json")
+
+		switch r.URL.Path {
+		case "/_matrix/client/v3/account/whoami":
+			_, _ = w.Write([]byte(`{"user_id":"@alice:example.org","device_id":"DEV1"}`))
+		case "/_matrix/client/v3/sync":
+			<-r.Context().Done()
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	cfg := loadTestConfig(t, "ClientTimeout = 15\n")
+	evCh := make(chan *bridge.Event, 4)
+
+	br, _, err := New(t.Context(), cfg, bridge.Credentials{
+		Server: srv.URL,
+		Token:  "test-token",
+	}, evCh, nil, nil)
+	if err != nil {
+		t.Fatalf("matrix.New failed: %v", err)
+	}
+
+	defer func() { _ = br.Logout(t.Context()) }()
+
+	mu.Lock()
+	assert.Equal(t, config.UserAgent, gotUA)
+	mu.Unlock()
+}
+
+func TestMatrixEventTimestampsForwarded(t *testing.T) {
+	syncPayload := map[string]any{
+		"next_batch": "s1",
+		"rooms": map[string]any{
+			"join": map[string]any{
+				"!room1:example.org": map[string]any{},
+			},
+		},
+	}
+
+	m, cleanup := newTestMatrixWithSync(t, syncPayload, nil)
+	defer cleanup()
+
+	m.editEventIDs, _ = lru.New[id.EventID, id.EventID](16)
+	m.latestEditIDs, _ = lru.New[id.EventID, id.EventID](16)
+	m.cacheText("$target", "hello world")
+
+	const wantTS int64 = 1700000123456
+
+	m.handleRedaction(&matrixclient.Redaction{
+		RoomID:    "!room1:example.org",
+		TargetID:  "$target",
+		Sender:    "@bob:example.org",
+		Timestamp: wantTS,
+	}, false, "")
+
+	select {
+	case ev := <-m.eventChan:
+		cm, ok := ev.Data.(*bridge.ChannelMessageEvent)
+		assert.True(t, ok)
+		assert.Equal(t, wantTS, cm.CreateAt)
+	case <-time.After(time.Second):
+		t.Fatal("expected post_deleted event")
+	}
+
+	m.handlePin(&matrixclient.PinChange{
+		RoomID:    "!room1:example.org",
+		EventID:   "$target",
+		Sender:    "@bob:example.org",
+		Pinned:    true,
+		Timestamp: wantTS + 1,
+	}, false, "")
+
+	select {
+	case ev := <-m.eventChan:
+		cm, ok := ev.Data.(*bridge.ChannelMessageEvent)
+		assert.True(t, ok)
+		assert.Equal(t, wantTS+1, cm.CreateAt)
+	case <-time.After(time.Second):
+		t.Fatal("expected pin event")
+	}
+
+	m.handleTopic(&matrixclient.TopicChange{
+		RoomID:    "!room1:example.org",
+		Sender:    "@bob:example.org",
+		Topic:     "new dm topic",
+		Timestamp: wantTS + 2,
+	}, true, "@bob:example.org")
+
+	select {
+	case ev := <-m.eventChan:
+		dm, ok := ev.Data.(*bridge.DirectMessageEvent)
+		assert.True(t, ok)
+		assert.Equal(t, wantTS+2, dm.CreateAt)
+	case <-time.After(time.Second):
+		t.Fatal("expected dm_topic event")
+	}
+}
