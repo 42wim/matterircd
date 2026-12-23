@@ -272,7 +272,7 @@ Supports both Google Workspace (`work`) and personal `@gmail.com` (`personal`) a
 
 #### 1. `TokenSaveFile` login (recommended)
 
-Google Chat authenticates using browser session cookies from `https://chat.google.com` (`SID`, `HSID`, `SSID`, `OSID`, `SAPISID`, and optionally `COMPASS`). Because full Google cookie headers often exceed IRC's 512-byte line limit, configure `TokenSaveFile` under `[googlechat]` in `matterircd.toml` and write a `0600` JSON file (or paste a browser DevTools cookie JSON export or raw `Cookie:` header directly):
+Google Chat authenticates using browser session cookies from `https://chat.google.com` (`SID`, `HSID`, `SSID`, `OSID`, `SAPISID`, and optionally `COMPASS`; include `__Secure-1PSID`, `__Secure-3PSID`, `__Secure-1PSIDTS`, and `__Secure-3PSIDTS`—or paste the full `Cookie:` header—for automatic background cookie rotation). Because full Google cookie headers often exceed IRC's 512-byte line limit, configure `TokenSaveFile` under `[googlechat]` in `matterircd.toml` and write a `0600` JSON file (or paste a browser DevTools cookie JSON export or raw `Cookie:` header directly):
 
 ```json
 {

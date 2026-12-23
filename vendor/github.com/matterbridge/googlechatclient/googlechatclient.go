@@ -105,25 +105,28 @@ type Client struct {
 	loginCancel context.CancelFunc
 	wg          sync.WaitGroup
 
-	connected          atomic.Bool
-	aborted            atomic.Bool
-	sessionExpired     atomic.Bool
-	wsConnected        atomic.Bool
-	disconnectNotified atomic.Bool
-	initialSyncLogged  atomic.Bool
-	lastWsActivity     atomic.Int64
-	apiReqSeq          atomic.Int64
+	connected               atomic.Bool
+	aborted                 atomic.Bool
+	sessionExpired          atomic.Bool
+	wsConnected             atomic.Bool
+	disconnectNotified      atomic.Bool
+	initialSyncLogged       atomic.Bool
+	cookieRotateWarned      atomic.Bool
+	consecutiveAuthFailures atomic.Int32
+	lastWsActivity          atomic.Int64
+	apiReqSeq               atomic.Int64
 
 	// Lock ordering: reauthMu -> authMu. Never hold authMu or Client.RWMutex across I/O.
-	reauthMu   sync.Mutex
-	lastReauth time.Time
-	authMu     sync.RWMutex
-	tokenState TokenState
-	boqAT      string
-	boqSID     string
-	boqBL      string
-	apiKey     string
-	apiKeys    []string
+	reauthMu         sync.Mutex
+	lastReauth       time.Time
+	authMu           sync.RWMutex
+	lastCookieRotate time.Time
+	tokenState       TokenState
+	boqAT            string
+	boqSID           string
+	boqBL            string
+	apiKey           string
+	apiKeys          []string
 
 	// streamMu guards the active WebChannel session and HTTP cancel func so
 	// Reconnect/Logout and dynamic group subscriptions operate safely without blocking.
@@ -315,6 +318,8 @@ func (c *Client) Login(ctx context.Context) error {
 	c.aborted.Store(false)
 	c.sessionExpired.Store(false)
 	c.disconnectNotified.Store(false)
+	c.cookieRotateWarned.Store(false)
+	c.consecutiveAuthFailures.Store(0)
 	c.initHTTPClients()
 
 	loginCtx, cancel := context.WithCancel(ctx)
@@ -579,6 +584,10 @@ func (c *Client) handleUnauthorizedRetry(ctx context.Context, name string, curre
 }
 
 func (c *Client) doProto(ctx context.Context, endpoint string, reqBytes []byte) ([]byte, error) {
+	if c.sessionExpired.Load() {
+		return nil, ErrAuthExpired
+	}
+
 	seq := c.apiReqSeq.Add(1)
 	rawURL := fmt.Sprintf("%s/api/%s?c=%d&rt=b&alt=proto", c.chatBaseURL(), endpoint, seq)
 	opName := "/api/" + endpoint
