@@ -1,6 +1,7 @@
 package whatsapp
 
 import (
+	"errors"
 	"slices"
 	"time"
 
@@ -84,6 +85,12 @@ func (w *WhatsApp) handleConnected() {
 }
 
 func (w *WhatsApp) handleDisconnected(err error) {
+	if errors.Is(err, whatsappclient.ErrAuthExpired) || errors.Is(err, whatsappclient.ErrClientOutdated) {
+		w.handleAuthExpired(err)
+
+		return
+	}
+
 	w.connected.Store(false)
 	w.reconnectSyncNeeded.Store(true)
 	w.reconnectRefreshGroups.Store(true)

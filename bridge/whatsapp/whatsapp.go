@@ -33,6 +33,7 @@ type WhatsApp struct {
 	connected              atomic.Bool
 	authExpired            atomic.Bool
 	authNotified           atomic.Bool
+	authExpiredErr         atomic.Pointer[error]
 	loggedOut              atomic.Bool
 	initialLoginDone       atomic.Bool
 	reconnectSyncNeeded    atomic.Bool
@@ -239,21 +240,48 @@ func New(
 
 	err := wc.Login(bridgeCtx)
 	if err != nil {
-		w.unregisterReloadHook()
-		bridgeCancel()
+		w.abortStartup(bridgeCancel)
 
 		return nil, nil, err
 	}
 
 	w.wc = wc
-	w.connected.Store(true)
 	w.snapshotAllGroups()
 	w.rebuildNames()
+
+	if w.authExpired.Load() {
+		w.abortStartup(bridgeCancel)
+
+		_ = wc.Logout(ctx)
+
+		return nil, nil, w.storedAuthExpiredErr()
+	}
+
+	w.connected.Store(wc.Connected())
 	w.initialLoginDone.Store(true)
+
+	// Re-check after publishing initialLoginDone in case handleAuthExpired ran
+	// in the narrow window right before initialLoginDone became true.
+	if w.authExpired.Load() {
+		w.notifyAuthExpired(w.storedAuthExpiredErr())
+	}
 
 	w.goTracked(w.handleWhatsApp)
 
 	return w, wc, nil
+}
+
+func (w *WhatsApp) abortStartup(bridgeCancel context.CancelFunc) {
+	w.workerMu.Lock()
+	w.loggedOut.Store(true)
+	w.workerMu.Unlock()
+
+	if w.unregisterReloadHook != nil {
+		w.unregisterReloadHook()
+	}
+
+	bridgeCancel()
+	w.wg.Wait()
 }
 
 func applyBridgeLogLevel(ourlog *logrus.Logger, rc *config.RuntimeConfig) {
@@ -344,9 +372,10 @@ func (w *WhatsApp) handleWsConnect(wc *whatsappclient.Client, onWsConnect func()
 }
 
 func (w *WhatsApp) handleWsDisconnect(err error, onWsDisconnect func(error)) {
-	if w.loggedOut.Load() {
+	if !w.enterWorker() {
 		return
 	}
+	defer w.wg.Done()
 
 	if errors.Is(err, whatsappclient.ErrAuthExpired) || errors.Is(err, whatsappclient.ErrClientOutdated) {
 		w.handleAuthExpired(err)
@@ -372,12 +401,24 @@ func (w *WhatsApp) Protocol() string {
 }
 
 func (w *WhatsApp) handleAuthExpired(err error) {
+	if err != nil {
+		w.authExpiredErr.CompareAndSwap(nil, &err)
+	}
+
 	w.authExpired.Store(true)
 	w.connected.Store(false)
 
 	if w.initialLoginDone.Load() {
 		w.notifyAuthExpired(err)
 	}
+}
+
+func (w *WhatsApp) storedAuthExpiredErr() error {
+	if p := w.authExpiredErr.Load(); p != nil && *p != nil {
+		return *p
+	}
+
+	return whatsappclient.ErrAuthExpired
 }
 
 func (w *WhatsApp) notifyAuthExpired(err error) {
@@ -510,12 +551,12 @@ func (w *WhatsApp) UpdateChannels(ctx context.Context) error {
 	}
 
 	w.wc.SyncContacts(ctx)
-	w.wc.SyncGroups(ctx)
-	w.snapshotAllGroups()
 
 	renamed, changedUsers := w.rebuildNamesWithDiff()
 	w.emitRenamedChannels(renamed, "")
 	w.emitUpdatedUsers(changedUsers)
+
+	w.wc.RefreshGroups(ctx)
 
 	return nil
 }

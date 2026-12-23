@@ -357,7 +357,7 @@ func TestWhatsAppReconnectCallbacksGatingAndAuthExpired(t *testing.T) {
 		t.Fatalf("expected user_updated on reconnect sync, got %+v", evs)
 	}
 
-	// Auth expiration notifies once with bridge.IsAuthExpired error.
+	// Auth expiration notifies once with bridge.ErrAuthExpired.
 	w.handleWsDisconnect(whatsappclient.ErrAuthExpired, onDisconnect)
 	w.handleWsDisconnect(whatsappclient.ErrClientOutdated, onDisconnect)
 	assert.Equal(t, int32(1), disconnectCalls.Load())
@@ -461,17 +461,21 @@ func TestWhatsAppUpdateChannelsPrunesSnapshotsAndPartAvoidsDuplicateRemove(t *te
 	w.snapshotAllGroups()
 	assert.Len(t, w.groupSnapshots, 2)
 
-	// Removing g2 from client cache and calling UpdateChannels must prune g2 from groupSnapshots.
+	// Removing g2 from client cache and calling snapshotAllGroups must prune g2 from groupSnapshots.
 	wc.RemoveGroup("g2@g.us")
+	w.snapshotAllGroups()
+	assert.Len(t, w.groupSnapshots, 1)
+	assert.Contains(t, w.groupSnapshots, "g1@g.us")
+	assert.NotContains(t, w.groupSnapshots, "g2@g.us")
 
+	// UpdateChannels reconciles via RefreshGroups -> EventGroupUpdate without clobbering groupSnapshots,
+	// so a subsequent removal event still emits channel_remove for g1.
 	err := w.UpdateChannels(w.ctx)
 	if err != nil {
 		t.Fatalf("UpdateChannels failed: %v", err)
 	}
 
-	assert.Len(t, w.groupSnapshots, 1)
 	assert.Contains(t, w.groupSnapshots, "g1@g.us")
-	assert.NotContains(t, w.groupSnapshots, "g2@g.us")
 
 	// When Part fails (LeaveGroup errors because not logged in), groupSnapshots[g1] must be restored.
 	err = w.Part(w.ctx, "g1@g.us")
@@ -594,4 +598,108 @@ func TestWhatsAppMembershipEventCreateAtPopulated(t *testing.T) {
 
 	assert.Equal(t, 2, addCount, "expected membership-diff add + rename rehydration add")
 	assert.Equal(t, 1, removeCount, "expected membership-diff remove")
+}
+
+func TestWhatsAppPreLoginAuthExpiredClientOutdatedAndPostLogoutSuppression(t *testing.T) {
+	t.Run("pre-initialLoginDone auth expiration preserves error and notifies once published", func(t *testing.T) {
+		w, _ := newTestWhatsApp(t)
+
+		var (
+			disconnectCalls atomic.Int32
+			lastErr         atomic.Pointer[error]
+		)
+
+		w.onWsDisconnect = func(err error) {
+			disconnectCalls.Add(1)
+			lastErr.Store(&err)
+		}
+
+		// Fatal disconnect before initialLoginDone stores the cause without calling onWsDisconnect yet.
+		w.dispatchClientMessage(&whatsappclient.Message{
+			Type: whatsappclient.EventDisconnected,
+			Err:  whatsappclient.ErrAuthExpired,
+		})
+		assert.True(t, w.authExpired.Load())
+		assert.Equal(t, int32(0), disconnectCalls.Load())
+
+		if !errors.Is(w.storedAuthExpiredErr(), whatsappclient.ErrAuthExpired) {
+			t.Fatalf("expected stored ErrAuthExpired, got %v", w.storedAuthExpiredErr())
+		}
+
+		// Once New() finishes and re-checks authExpired, notifyAuthExpired surfaces the stored error once.
+		w.initialLoginDone.Store(true)
+		w.notifyAuthExpired(w.storedAuthExpiredErr())
+		w.notifyAuthExpired(w.storedAuthExpiredErr())
+		assert.Equal(t, int32(1), disconnectCalls.Load())
+
+		got := lastErr.Load()
+		if got == nil || !errors.Is(*got, bridge.ErrAuthExpired) || !errors.Is(*got, whatsappclient.ErrAuthExpired) {
+			t.Fatalf("expected wrapped ErrAuthExpired, got %v", got)
+		}
+	})
+
+	t.Run("EventClientOutdated emits banner_change and wrapped ErrClientOutdated", func(t *testing.T) {
+		w, _ := newTestWhatsApp(t)
+		w.initialLoginDone.Store(true)
+
+		var lastErr atomic.Pointer[error]
+
+		w.onWsDisconnect = func(err error) { lastErr.Store(&err) }
+
+		w.dispatchClientMessage(&whatsappclient.Message{
+			Type: whatsappclient.EventClientOutdated,
+			Err:  whatsappclient.ErrClientOutdated,
+		})
+
+		evs := drainBridgeEvents(w.eventChan)
+		if len(evs) != 1 || evs[0].Type != "banner_change" {
+			t.Fatalf("expected single banner_change event, got %+v", evs)
+		}
+
+		got := lastErr.Load()
+		if got == nil || !errors.Is(*got, bridge.ErrAuthExpired) || !errors.Is(*got, whatsappclient.ErrClientOutdated) {
+			t.Fatalf("expected wrapped ErrClientOutdated, got %v", got)
+		}
+	})
+
+	t.Run("ForceSyncOnReconnect false and post-Logout callback suppression", func(t *testing.T) {
+		w, wc := newTestWhatsApp(t)
+		w.initialLoginDone.Store(true)
+		w.reconnectSyncNeeded.Store(true)
+
+		var (
+			connectCalls    atomic.Int32
+			disconnectCalls atomic.Int32
+		)
+
+		onConnect := func() { connectCalls.Add(1) }
+		onDisconnect := func(_ error) { disconnectCalls.Add(1) }
+		w.onWsDisconnect = onDisconnect
+
+		// ForceSyncOnReconnect defaults to false: clears reconnectSyncNeeded and still fires onWsConnect.
+		wc.CacheUser(&whatsappclient.User{JID: "15550000010@s.whatsapp.net", ContactName: "Nick1"})
+		w.rebuildNames()
+		wc.CacheUser(&whatsappclient.User{JID: "15550000010@s.whatsapp.net", ContactName: "Nick2"})
+
+		w.handleWsConnect(wc, onConnect)
+		assert.False(t, w.reconnectSyncNeeded.Load())
+		assert.Equal(t, int32(1), connectCalls.Load())
+		assert.Empty(t, drainBridgeEvents(w.eventChan))
+
+		// After Logout, connect/disconnect callbacks and contact updates must be suppressed.
+		err := w.Logout(context.Background())
+		if err != nil {
+			t.Fatalf("Logout failed: %v", err)
+		}
+
+		_ = drainBridgeEvents(w.eventChan)
+
+		w.handleWsConnect(wc, onConnect)
+		w.handleWsDisconnect(errors.New("late disconnect"), onDisconnect)
+		w.dispatchClientMessage(&whatsappclient.Message{Type: whatsappclient.EventContactUpdate})
+
+		assert.Equal(t, int32(1), connectCalls.Load())
+		assert.Equal(t, int32(0), disconnectCalls.Load())
+		assert.Empty(t, drainBridgeEvents(w.eventChan))
+	})
 }
