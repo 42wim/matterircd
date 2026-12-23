@@ -83,11 +83,11 @@ gops = false
 #SyncAwayStatus = true
 
 # Optional path (or array of paths) to additional TOML file(s) to merge into the config.
-# Can be used at the top level or inside any section (e.g. [ai], [bridge], [common], [matrix], [mastodon])
-# to keep tokens/keys in separate 0600 files (snake_case alias: include_config). Relative paths are resolved
-# against the main config file directory. Keys in included files override the main config (later array entries
-# override earlier ones) and nested tables deep-merge. Live reload watches the main config file; after editing
-# an included file, send SIGHUP or touch the main config file to reload. (default "")
+# Can be used at the top level or inside any section (e.g. [ai], [bridge], [common], [matrix], [mastodon]) to keep tokens/keys
+# in separate 0600 files (snake_case alias: include_config). Relative paths are resolved against the main
+# config file directory. Keys in included files override the main config (later array entries override earlier
+# ones) and nested tables deep-merge. Live reload watches the main config file; after editing an included
+# file, send SIGHUP or touch the main config file to reload. (default "")
 #IncludeConfig = "/etc/matterircd/secrets.toml"
 
 
@@ -169,196 +169,218 @@ gops = false
 #ollama = "llama3.2"         # default for ollama/local/vllm
 
 
-####################################
-##### COMMON BRIDGE DEFAULTS #######
-####################################
-# Settings in [bridge] (alias: [common]) apply to all chat bridges by default and
-# can be overridden in any protocol-specific section ([mattermost], [slack], [matrix],
-# [msteams], [googlechat], [rocketchat], [signal], [whatsapp], [mastodon]).
-# Precedence: [<protocol>] > [bridge] > [common] > built-in default.
+##################################
+##### COMMON BRIDGE DEFAULTS #####
+##################################
+# Common settings shared across all bridges. Either [bridge] or [common] may be used
+# (precedence: [<protocol>] > [bridge] > [common] > built-in default).
 # Explicit falsy/zero/empty values (false, 0, "", []) in a protocol section override
 # inherited values; slice options (including CustomEmoji) replace rather than merge.
-# Note: Restrict and SkipTLSVerify are strictly protocol-specific and ignored here.
+# Restrict and SkipTLSVerify are strictly protocol-specific and ignored here.
 [bridge]
 # Optional path (or array of paths) to additional TOML file(s) to merge into [bridge] (default "")
 #IncludeConfig = ""
 
-# Disable all bridges by default; override with Disable = false in specific protocol sections
-# to allowlist only the bridges you want. (default false)
+# Disable all bridges by default; override with Disable = false in specific protocol sections. (default false)
 #Disable = false
 
-# --- Channel join / part / sync ---
-# An array of channels that only will be joined on IRC. JoinExclude and JoinInclude will not be checked.
-# regexp is supported. If empty, all channels get joined (except those defined in JoinExclude).
-# Messages sent to unjoined channels are sent to &messages (unless ShowOnlyJoined = true). (default [])
+# an array of channels that only will be joined on IRC. JoinExclude and JoinInclude will not be checked.
+# regexp is supported.
+# If it's empty, it means all channels get joined (except those defined in JoinExclude).
+# Messages that get sent to unjoined channels (but you're joined on the backend) will
+# get sent to the &messages channel. (default [])
 #JoinOnly = ["#onlythischannel"]
 
-# An array of channels that won't be joined on IRC. regexp is supported.
-# You can still /JOIN excluded channels manually. (default [])
-#JoinExclude = ["#town-square", "#boringchannel", "#.*marketing.*"]
+# When set, all scrollback messages are shown in &messages rather than individual channels (default false)
+#CollapseScrollback = false
 
-# An array of channels that override JoinExclude. regexp is supported. (default [])
-#JoinInclude = ["#devops", "#myteam-marketing"]
+# an array of channels that won't be joined on IRC.
+# regexp is supported.
+# Messages that get sent to unjoined channels (but you're joined on the backend) will
+# get sent to the &messages channel.
+# You can still /JOIN excluded channels. (default [])
+#JoinExclude = ["#town-square","#boringchannel","#.*marketing.*"]
 
-# Only join direct/group messages when someone talks (default false).
-# If true, DM/group messages are joined on startup rather than only on activity.
-#JoinDM = false
+# an array of channels that will override the settings in JoinExclude.
+# regexp is supported.
+# If it's empty, it means all channels get joined (except those defined in JoinExclude).
+# Messages that get sent to unjoined channels (but you're joined on the backend) will
+# get sent to the &messages channel. (default [])
+#JoinInclude = ["#devops","#myteam-marketing"]
 
 # Show IRC JOIN/PART notifications for channel membership changes where supported (default false)
 #ShowJoinPart = false
 
-# Show only messages for joined channels, so nothing is sent to &messages. (default false)
+# show only messages for channels joined, so nothing in the &messages channel. (default false)
 #ShowOnlyJoined = false
 
-# If true, /PART only removes the channel from IRC without leaving on the remote service
-# (messages for the channel go to &messages). If false, /PART leaves the remote channel. (default false)
+# PartFake: a bool that defines if you do a /LEAVE or /PART on IRC it will also
+# actually leave the channel on the remote service.
+# if false it actually leaves the channel on the remote service
+# if true it removes the channel from irc, but you're still joined remotely, messages
+# of this channel will be sent to &messages channel (default false)
 #PartFake = false
 
-# --- Presence / Away / Anti-idle ---
-# Only mark a conversation as viewed when you reply to it, preventing mobile notifications
-# from being cleared immediately. (default false)
+# Only mark a conversation as viewed when you reply to that conversation or
+# channel. This prevents clearing mobile app notifications instantly. (default false)
 #DisableAutoView = false
-
-# Do not propagate IRC /AWAY or /AWAY (unaway) to remote bridge status. (default false)
+# Do not propagate IRC /AWAY or /AWAY (unaway) to remote bridge status (default false)
 #DisableAway = false
-
 # Periodically refresh online presence when not away/offline and idle on IRC.
 # Unset by default: defaults to !DisableAutoView on Mattermost and false on other bridges.
 #AntiIdle = false
-
 # Anti-idle interval in seconds (0 disables anti-idle; minimum 30). (default 180)
 #AntiIdleInterval = 180
 
-# --- Identity / WHOIS ---
-# Prefer user nickname / display name over username for IRC nicks where supported. (default false)
+# If users set a Nickname, matterircd could either choose that or the Username
+# to display in the IRC client. The option PreferNickname controls that, the
+# default being to show the Username. (default false)
 #PreferNickname = false
 
-# Append a Directory URL to WHOIS for each user. Supported placeholders vary by bridge:
-# {nick}, {username}, {email}, {firstname}, {lastname}. (default "")
+# Add Directory URL (appears in WHOIS for user; default "")
 #DirectoryURL = "https://directory.mydomain.local/people/{nick}"
 
-# --- Replies, reactions & mentions ---
 # Disable showing parent post / replies (default false)
 #HideReplies = false
 # Shorten replies to approximately this length (default 0, disabled)
 #ShortenRepliesTo = 0
+# Enable Unicode glyphs for quotes, code blocks, replies, etc. (default false)
+#Unicode = false
 # Disable showing reactions (default false)
 #HideReactions = false
 # Show own reactions (default false)
 #ShowOwnReactions = false
-# Disable showing own edited or deleted posts (default false)
-#DisableShowOwnModified = false
-
-# Show (mention yournick) after a message matching configured mention keywords (default false)
-#ShowMentions = false
-# Auto-highlight replies in threads you have participated in (posted, replied, or reacted to).
-# Valid options: "off", "on" / "nick" (uses @yournick), or a custom tag (e.g. "@replied"). (default "off")
-#HighlightRepliedThreads = "off"
-# Number of replied threads tracked per session for HighlightRepliedThreads (default 100)
-#RepliedThreadsCacheSize = 100
-# Channel-wide default mentions (@channel, @all, @here, @room) are shown as IRC NOTICEs.
-# Set to true to make them appear as normal PRIVMSGs. (default false)
-#DisableDefaultMentions = false
-
-# --- Threading, context & quoting (see PREFIXCONTEXT.md) ---
-# Prefix each message with its native message/thread ID ([@@<id>]) for editing/deleting/threading/quoting/reacting. (default false)
-#PrefixContext = false
-# Same as PrefixContext, but places the message context at the end. (default false)
-#SuffixContext = false
-# Show context for multi-line messages only at the end. (default false)
-#ShowContextMulti = false
-# Set to "+post" (or "<protocol>+post") to show both the parent thread ID and the reply's own post ID. (default "")
-#ThreadContext = "+post"
-# Shorten displayed native message/thread IDs to at least this many characters (minimum 2; auto-extending
-# on prefix collision). Matrix's leading '$' is hidden on display and re-added on input. 0 = full IDs. (default 0)
-#ShortenThreadID = 0
-# Deterministically colorize thread context tags using the IRC 99-color palette.
-# Valid options: "off", "dark", "light", "auto", or "on" (alias for "auto"). (default "off")
-#ThreadContextColor = "off"
-# Hide the "@@" prefix inside displayed thread context tags (e.g. [↪t3rot…] instead of [↪@@t3rot…]).
-# Keep false if using matterircd_complete.pl (which detects "@@" and has its own hide-prefix setting). (default false)
-#HideThreadIDPrefix = false
-# Override the reply prefix glyph shown inside thread context tags (default "", uses "->" or "↪" when Unicode = true)
-#ReplyPrefix = ""
-# Whether `@@<id> >@ msg` posts inside the original message's thread.
-# Unset by default: defaults to false on Google Chat and true on all other bridges.
-#QuoteThreaded = true
-# Author attribution in Markdown quotes (Mattermost/Slack): "displayname", "nick", or "off" (disabled). (default "displayname")
-#QuoteAuthor = "displayname"
-
-# --- Formatting, emoji & code blocks ---
-# Enable Unicode glyphs for quotes, code blocks, replies, ellipsis, etc. (default false)
-#Unicode = false
-# Disable converting emoji strings/aliases to their Unicode equivalent. (default false)
+# Disable converting emoji strings/aliases to their unicode equivalent. Best with fonts-noto-color-emoji installed. (default false)
 #DisableEmoji = false
-# Custom emoji mappings, "source=destination", e.g. "my-plus-1=+1" or "my-thumbs-up=thumbsup". (default [])
+# Custom emoji mappings, "source=destination", e.g. "my-plus-1=+1" or "my-thumbs-up=thumbsup" (default [])
 #CustomEmoji = []
 
-# Disable formatting of Markdown to IRC (bold, italics, block quotes, etc.) (default false)
+# Disable formatting of text from Markdown to IRC (bold, italics, block quotes, etc.) (default false)
 #DisableMarkdown = false
 # Disable replacing Markdown block quote '>' prefix (default false)
 #DisableMarkdownBlockQuote = false
 # Character used for Markdown block quotes (default "", uses "|" or "🮇" when Unicode = true)
-#MarkdownBlockQuoteChar = ""
+#MarkdownBlockQuoteChar = "|"
 # IRC formatting code(s) for inline code (default "")
 #MarkdownInlineCode = ""
 # IRC formatting codes for Markdown links [text](url). (default '\x1f' for text, "" for URL)
 #MarkdownLinkText = '\x1f'
 #MarkdownLinkURL = ""
-# How to preserve new/empty lines: "all", "max-one", or "none". (default "all")
+
+# Change behaviour on how to preserve new/empty lines ("all", "max-one", or "none") (default "all")
 #PreserveNewLines = "all"
 
-# Enable syntax highlighting for code blocks using chroma v2 (default "", disabled).
-# Format: "<formatter>:<style>", e.g. "terminal256:pygments" (formatters: terminal/terminal8, terminal16, terminal256, terminal16m).
+# Only join direct/group messages when someone talks. This stops cluttering your
+# irc client with lots of windows.
+# If set to true dm/group messages will be joined on startup and not only on talk in the channel. (default false)
+#JoinDM = false
+
+# This will add the native message/thread ID (@@<id>) to each message.
+# This ID can be referenced when a message is edited/deleted/threaded/quoted/reacted to.
+# For more information see PREFIXCONTEXT.md (default false)
+#PrefixContext = false
+# Same as PrefixContext but with the message context at the end. (default false)
+#SuffixContext = false
+# If either PrefixContext or SuffixContext is enabled, native bridge message/thread IDs (@@<id>) are used.
+# Set to "+post" (or "<protocol>+post") to also show the message post ID in addition to the parent thread ID (default "")
+#ThreadContext = "+post"
+# Shorten displayed native message/thread IDs to at least this many characters (auto-extending
+# when a prefix collides with another seen ID in the channel). Matrix's leading '$' is hidden
+# on display and re-added transparently on input. Set to 0 to display full IDs. (default 0)
+#ShortenThreadID = 0
+# Deterministically colorize thread context tags using the IRC 99-color palette.
+# Valid options: "off", "dark", "light", "auto", or "on" (alias for "auto"). (default "off")
+#ThreadContextColor = "off"
+# Hide the "@@" prefix inside displayed thread context tags (e.g. [↪t3rotu…] instead of [↪@@t3rotu…]).
+# Note: keep false if using matterircd_complete.pl (which relies on "@@" to detect thread tags
+# and has its own hide-prefix setting). (default false)
+#HideThreadIDPrefix = false
+# Override the reply prefix glyph shown inside thread context tags (default "", uses "->" or "↪" when Unicode = true)
+#ReplyPrefix = ""
+# Show Context for multi-line messages and only show it at the end. (default false)
+#ShowContextMulti = false
+# Quote in reply settings (@@<id> >@ msg, @@<thread> >@@<id> msg, and >@@<id> msg,
+# with optional length limits like >5l@@<id>, >6w@@<id>, >10c@@<id>). See PREFIXCONTEXT.md.
+# Whether `@@<id> >@ msg` posts inside the original message's thread.
+# Unset by default: defaults to false on Google Chat and true on all other bridges.
+#QuoteThreaded = true
+# Author attribution in Markdown quotes (Mattermost/Slack): "displayname", "nick", or "off" (disabled) (default "displayname")
+#QuoteAuthor = "displayname"
+
+# This will show (mention yournick) after a message if it contains one of the words configured
+# in your "words that trigger mentions" notifications. (default false)
+#ShowMentions = false
+# Auto-highlight replies in threads you have participated in (posted, replied, or reacted to).
+# Valid options: "off", "on" / "nick" (uses @yournick), or a custom tag (e.g. "@replied") (default "off")
+#HighlightRepliedThreads = "off"
+# Number of replied threads tracked per session for HighlightRepliedThreads (default 100)
+#RepliedThreadsCacheSize = 100
+# Channel wide default mentions @channel, @all, @here, and @room are shown as IRC NOTICEs.
+# Set to true to make them appear as normal PRIVMSGs. (default false)
+#DisableDefaultMentions = false
+
+# Disable showing own edited or deleted posts (default false)
+#DisableShowOwnModified = false
+
+# Enable syntax highlighting for code blocks. (default "", disabled)
+# Formatter and Style are passed through to the chroma v2 package.
+#   https://github.com/alecthomas/chroma/blob/master/formatters/tty_indexed.go#L262
+# terminal/terminal8 for 8-colors, terminal16, terminal256, terminal16m (16M true-colour).
+#   https://github.com/alecthomas/chroma/tree/master/styles
+# These are different colour schemes/styles. E.g. pygments, emacs, autumn, etc.
 #SyntaxHighlighting = "terminal256:pygments"
 # Disable prefixing code block lines (default false)
 #DisableCodeBlockPrefix = false
 # Prefix string for code block lines (default "", uses "|" or "🮇" when Unicode = true)
 #CodeBlockPrefix = "\\x1b[1;38;2;0;82;204m|\\x1b[0m "
-# Separator string between consecutive code blocks, e.g. "--". (default "")
+# The string used to separate consecutive code blocks (e.g. "--").
+# If empty, consecutive code blocks will not have a visual separator. (default "")
 #CodeBlockSeparator = ""
 # Enable IRC 24-bit hex colors (\x04RRGGBB) for attachment bars and formatting (default false)
 #EnableIRCHexColors = false
 # Preserve incoming HTML/rich-text font colors as IRC colors (mIRC \x03NN or \x04RRGGBB when EnableIRCHexColors = true; default false)
 #EnableFontColors = false
-# Maximum line length for short fields in Message Attachments (default 100)
-#MessageAttachmentShortFieldMaxLineLength = 100
-# Omit field titles in Message Attachments (default false)
-#MessageAttachmentOmitFieldTitles = false
 
-# --- Replay, scrollback, lazy-join & persistence ---
-# Path to BoltDB file storing last-viewed timestamps and ShortenThreadID prefix indexes.
-# Supports {protocol} substitution (e.g. "matterircd-lastsaved-{protocol}.db") for per-bridge DB files.
-# Built-in default when unset: "matterircd-lastsaved.db" (shared across bridges).
-# Changing this requires a matterircd restart. (default "")
+# Path to file to store last viewed information. This is useful for replaying only
+# the messages missed. Supports {protocol} substitution (e.g. "matterircd-lastsaved-{protocol}.db").
+# Built-in default when unset: "matterircd-lastsaved.db". Changing this requires a restart. (default "")
 #LastViewedSaveFile = "matterircd-lastsaved-{protocol}.db"
-# Strategy for replaying missed messages: "saved", "server", or "hybrid" (picks whichever is latest). (default "hybrid")
+# Strategy to use for replaying messages missed. "saved" uses timestamps saved locally
+# in persistent storage. "server" uses the "LastViewedAt" timestamp recorded server-side.
+# "hybrid" uses both and picks whichever is latest. (default "hybrid")
 #ReplayStrategy = "hybrid"
 # Exclude channels from replaying history on connect. (default [])
-#ReplayExclude = []
-# Show all scrollback messages in &messages rather than individual channels (default false)
-#CollapseScrollback = false
-# Maximum amount of channel history to fetch/replay on startup (default "744h" / 31 days)
+#ReplayExclude = ["some-channel"]
+# Maximum amount of channel history to fetch/replay on startup.
+# Limits the massive scrollback if a channel is very old. (default "744h" / 31 days)
 #MaxReplayDuration = "744h"
-# Duration of message history to replay when added to a channel ("0s" to disable; default "15m")
-#JoinReplayDuration = "15m"
-# Disconnection duration before a reconnect is treated as a "Heavy Sync" (default "15m")
-#HeavySyncThreshold = "15m"
-# Fallback activity window for Smart DM Join when no prior sync timestamp exists (default "24h")
-#DefaultDMOfflineThreshold = "24h"
-# Force a full synchronization of channels/users on reconnect after HeavySyncThreshold (default false)
-#ForceSyncOnReconnect = false
-# Enable EXPERIMENTAL "lazy-join" to only join channels active within LazyJoinDuration (default false)
+# Enable EXPERIMENTAL "lazy-join" to only join channels active within LazyJoinDuration.
+# This helps speed up initial startup and reduces channel clutter in your IRC client. (default false)
 #EnableLazyJoin = false
-# Skip channels without activity within this duration when EnableLazyJoin = true (default "504h" / 21 days)
+# If EnableLazyJoin=true, channels without activity within this duration are skipped. (default "504h" / 21 days)
 #LazyJoinDuration = "504h"
-# Channels that are always joined even when EnableLazyJoin = true (default [])
-#LazyJoinExclude = []
+# Channels that are always joined even when EnableLazyJoin=true. (default [])
+#LazyJoinExclude = ["#some-channel"]
+# If Smart DM Join is active, but the bridge has no record of your last sync,
+# it will join any DM active within this fallback window. (default "24h")
+#DefaultDMOfflineThreshold = "24h"
+# Force a full synchronization of channel users on reconnect if offline for more than HeavySyncThreshold.
+# By default, this is disabled to ensure fast reconnects, relying on dynamic nicklist updates. (default false)
+#ForceSyncOnReconnect = false
+# How long your IRC client must be disconnected before the bridge considers it
+# a "Heavy Sync" and triggers a full nicklist/cache flush on reconnect. (default "15m")
+#HeavySyncThreshold = "15m"
+# Duration of message history to replay when added to a channel (e.g. "15m", "30m", "1h", "0s" to disable; default "15m")
+#JoinReplayDuration = "15m"
 
-# --- Client logging ---
-# Override upstream client log level (e.g. "trace", "debug", "info", "warn", "error"; default "", uses "info")
+# Specify the maximum line length for short fields in Message Attachments. (default 100)
+#MessageAttachmentShortFieldMaxLineLength = 100
+# Omit field titles in Message Attachments. (default false)
+#MessageAttachmentOmitFieldTitles = false
+
+# Override client log level (e.g. "trace", "debug", "info", "warn", "error"; default "", uses "info")
 #ClientLogLevel = ""
-# Override upstream client API call log level (e.g. "trace", "debug", "info", "warn", "error";
+# Override client API call log level (e.g. "trace", "debug", "info", "warn", "error";
 # default "", uses "error", or "trace"/"warn" when profiling = true with trace/debug)
 #ClientAPILogLevel = ""
 
@@ -367,33 +389,30 @@ gops = false
 ##### MATTERMOST EXAMPLE #########
 ##################################
 # All options from [bridge] (or [common]) can be overridden here.
-# Protocol-specific default: AntiIdle defaults to !DisableAutoView when unset in [bridge]/[common].
+# Note: AntiIdle defaults to !DisableAutoView on Mattermost when unset in [bridge]/[common].
 [mattermost]
 # Disable Mattermost support (default false, inherits [bridge])
 #Disable = false
-# Specify default Mattermost server/instance (default "")
+# specify default mattermost server/instance (default "")
 #DefaultServer = "chat.mycompany.com"
-# Specify default Mattermost team (default "")
-#DefaultTeam = "mycompany"
-# Only allow connection to specified Mattermost server/instances (protocol-specific; default [])
-#Restrict = ["chat.mycompany.com"]
-# Use plain HTTP connection to Mattermost (default false)
-#Insecure = false
-# Skip verification of Mattermost certificate chain and hostname (protocol-specific; default false)
-#SkipTLSVerify = false
-# Ignore the Mattermost server version when checking if supported (default false)
-#IgnoreServerVersion = false
-# Add the main team prefix to channel names (#team/channel) (default false)
-#PrefixMainTeam = false
 
-# Optional per-protocol overrides (examples; inherits from [bridge]/[common] when unset):
-#JoinOnly = []
-#JoinExclude = ["#town-square", "#boringchannel", "#.*marketing.*"]
-#JoinInclude = ["#devops", "#myteam-marketing"]
-#DirectoryURL = "https://directory.mydomain.local/people/{nick}"
-#LastViewedSaveFile = "matterircd-lastsaved-mattermost.db"
-#ClientLogLevel = ""
-#ClientAPILogLevel = ""
+# specify default mattermost team (default "")
+#DefaultTeam = "mycompany"
+
+# use http connection to mattermost (default false)
+#Insecure = false
+
+# ignore the Mattermost server version when checking if supported (default false)
+#IgnoreServerVersion = false
+
+# only allow connection to specified mattermost server/instances. (protocol-specific; default [])
+#Restrict = ["chat.mycompany.com"]
+
+# skip verification of mattermost certificate chain and hostname (protocol-specific; default false)
+#SkipTLSVerify = false
+
+# also add the main team prefix to the channel name #team/channel (default false)
+#PrefixMainTeam = false
 
 
 #############################
@@ -403,25 +422,30 @@ gops = false
 [slack]
 # Disable Slack support (default false, inherits [bridge])
 #Disable = false
-# Only allow connection to specific Slack workspaces (e.g. "myslack" for myslack.slack.com) (protocol-specific; default [])
-#Restrict = ["myslack"]
-# Deny specific users from connecting (default [])
+
+# Deny specific users from connecting.
+# As we only connect using tokens, this will first do a connection to see what username the token is from. If this
+# username is in DenyUsers the user will be disconnected. (default [])
 #DenyUsers = ["username"]
+
+# Only allow connection to specific slack workspaces. (e.g. for myslack.slack.com just specify myslack)
+# As we only connect using tokens, this will first do a connection to see what team the token is from. If this
+# team isn't in the Restrict list, the user will be disconnected. (protocol-specific; default [])
+#Restrict = ["myslack"]
+
 # Skip TLS verification (protocol-specific; default false)
 #SkipTLSVerify = false
-# Use Slack DisplayName (falling back to RealName if empty) as IRC nick (default false; see also PreferNickname)
-#UseDisplayName = false
-# Use Slack RealName (with spaces replaced by '.') as IRC nick; useful on Enterprise Slack (default false)
-#UseRealName = false
-# Restrict DirectoryURL to a specific Slack workspace (team domain or team ID); external Slack Connect users are excluded (default "")
-#DefaultWorkspace = "myorg"
 
-# Optional per-protocol overrides (examples; inherits from [bridge]/[common] when unset):
-#JoinExclude = []
-#DirectoryURL = "https://directory.mydomain.local/people/{nick}"  # {nick}, {username}, {email}, {firstname}, {lastname}
-#LastViewedSaveFile = "matterircd-lastsaved-slack.db"
-#ClientLogLevel = ""
-#ClientAPILogLevel = ""
+# Use the Slack DisplayName (falling back to RealName if empty) as the IRC nick. (default false)
+# More info about username/displayname see https://api.slack.com/changelog/2017-09-the-one-about-usernames
+#UseDisplayName = false
+
+# Use the Slack RealName (with spaces replaced by '.') as the IRC nick.
+# Useful on Enterprise Slack where usernames are internal IDs. (default false)
+#UseRealName = false
+
+# Restrict DirectoryURL to a specific Slack workspace (team domain like "myorg" or team ID like "T01234567"); external Slack Connect users are always excluded. (default "")
+#DefaultWorkspace = "myorg"
 
 
 #############################
@@ -441,29 +465,27 @@ gops = false
 # Skip TLS verification (protocol-specific, not recommended; default false)
 #SkipTLSVerify = false
 # Homeserver left out of channel names, so #room/ubuntu.com becomes #room (default "")
-# Fixed for the session: disconnect and reconnect after changing for it to take effect.
+# The value is fixed for the session: after changing it, disconnect and reconnect (an INFO
+# message is logged when a changed value is detected) for it to take effect.
 #DefaultProvider = "ubuntu.com"
 
-# Separates localpart and homeserver in nicks of users on other homeservers, instead of Matrix's ':'.
-# "/" gives hloeung/matrix.org, "|" gives hloeung|matrix.org, and default "[]" gives hloeung[matrix.org].
-# Only punctuation is accepted (not letters, digits, ^.-_, or reserved IRC characters such as '@').
-# Fixed for the session: disconnect and reconnect after changing for it to take effect. (default "[]")
+# Separates localpart and homeserver in nicks of users on other homeservers, instead of
+# Matrix's ':'. "/" gives hloeung/matrix.org, "|" gives hloeung|matrix.org and the
+# default "[]" gives hloeung[matrix.org]. Only punctuation is accepted, not letters, digits or any of ^.-_ and
+# the reserved IRC characters such as '@'; an invalid value logs a warning and uses "[]".
+# ":" gives Matrix's own hloeung:matrix.org, but is not valid in IRC nicks and may break
+# some clients or bouncers; use at your own risk (a warning is logged).
+# The value is fixed for the session: after changing it, disconnect and reconnect (an INFO
+# message is logged when a changed value is detected) for it to take effect. (default "[]")
 #ReplaceColonChar = "[]"
 
 # Encrypted rooms need a build with "go build -tags goolm".
-# Directory for per-user key databases and the key encrypting them (default "").
-# Keep both; losing them makes earlier messages undecryptable.
+# Directory for the per-user key databases and the key encrypting them. (default "")
+# Keep both, losing them makes earlier messages undecryptable.
 #EncryptionDir = "/var/lib/matterircd/matrix"
 #EncryptionPickleKey = "change me"
-# Optional path to a separate 0600 TOML file containing [matrix] secrets (default "")
+# Optional path to a separate 0600 TOML file containing [matrix] secrets (e.g. EncryptionDir, EncryptionPickleKey) (default "")
 #IncludeConfig = "/etc/matterircd/matrix-e2ee.toml"
-
-# Optional per-protocol overrides (examples; inherits from [bridge]/[common] when unset):
-#JoinExclude = []
-#DirectoryURL = "https://directory.mydomain.local/people/{nick}"  # {nick} and {username}; applied to DefaultProvider or own homeserver
-#LastViewedSaveFile = "matterircd-lastsaved-matrix.db"
-#ClientLogLevel = ""
-#ClientAPILogLevel = ""
 
 
 #############################
@@ -479,30 +501,30 @@ gops = false
 [msteams]
 # Disable Microsoft Teams support (default false, inherits [bridge])
 #Disable = false
+
 # Account type: "auto" (default), "work" (Entra ID), or "personal" (MSA / Consumer Teams)
 #AccountType = "auto"
+
 # Optional Entra ID tenant ID / domain (default "", uses "organizations" for work accounts)
 #TenantID = ""
+
 # Optional OAuth2 public client ID override (default "")
 #ClientID = ""
-# Optional path to a 0600 JSON file for persisting rotated refresh tokens (or skypetoken) across restarts (default "")
+
+# Optional path to a 0600 JSON file for persisting rotated refresh tokens (or a browser-extracted skypetoken) across restarts (default "")
 #TokenSaveFile = "matterircd-msteams-tokens.json"
+
 # Restrict logins to specific tenants / account types (protocol-specific; default [])
 #Restrict = ["work", "personal"]
+
 # Skip TLS verification (protocol-specific, not recommended; default false)
 #SkipTLSVerify = false
+
 # Prefix channels of the primary Team with the Team name (#team-channel) (default false)
 #PrefixMainTeam = false
+
 # Fall back to periodic chatsvc polling if Trouter WebSockets repeatedly fail (default false)
 #PollFallback = false
-
-# Optional per-protocol overrides (examples; inherits from [bridge]/[common] when unset):
-#JoinExclude = ["#general"]
-#JoinInclude = ["#engineering-.*"]
-#DirectoryURL = "https://directory.mydomain.local/people/{nick}"  # {nick}, {username}, {email}
-#LastViewedSaveFile = "matterircd-lastsaved-msteams.db"
-#ClientLogLevel = ""
-#ClientAPILogLevel = ""
 
 
 #############################
@@ -515,31 +537,28 @@ gops = false
 # COMPASS) are recommended to be stored in TokenSaveFile (0600 JSON or raw Cookie
 # header) since full Google cookie headers often exceed IRC's 512-byte line limit.
 # All options from [bridge] (or [common]) can be overridden here.
-# Protocol-specific default: QuoteThreaded defaults to false on Google Chat when unset in [bridge]/[common].
+# Note: QuoteThreaded defaults to false on Google Chat when unset in [bridge]/[common].
 [googlechat]
 # Disable Google Chat support (default false, inherits [bridge])
 #Disable = false
+
 # Account type: "auto" (default), "work" (Google Workspace), or "personal" (@gmail.com)
 #AccountType = "auto"
-# Optional Google Multi-Login account index (/u/<n>/ and X-Goog-Authuser header; default 0)
+
+# Optional Google Multi-Login account index (/u/<n>/ and X-Goog-Authuser header, default 0)
 #AuthUser = 0
+
 # Path to a 0600 file holding browser cookies and persisted XSRF/session state across restarts (default "")
 #TokenSaveFile = "matterircd-googlechat-tokens.json"
+
 # Restrict logins to specific account types ("work", "personal") or AuthUser indices (protocol-specific; default [])
 #Restrict = ["work", "personal"]
+
 # Skip TLS verification (protocol-specific, not recommended; default false)
 #SkipTLSVerify = false
+
 # Fall back to periodic polling if WebChannel streaming repeatedly fails (default false)
 #PollFallback = false
-
-# Optional per-protocol overrides (examples; inherits from [bridge]/[common] when unset):
-#QuoteThreaded = false
-#JoinExclude = ["#general"]
-#JoinInclude = ["#engineering-.*"]
-#DirectoryURL = "https://directory.mydomain.local/people/{nick}"  # {nick}, {username}, {email}
-#LastViewedSaveFile = "matterircd-lastsaved-googlechat.db"
-#ClientLogLevel = ""
-#ClientAPILogLevel = ""
 
 
 #############################
@@ -551,54 +570,36 @@ gops = false
 [rocketchat]
 # Disable Rocket.Chat support (default false, inherits [bridge])
 #Disable = false
-# Default Rocket.Chat server URL (allows omitting <server> on LOGIN; default "")
+# Default Rocket.Chat server URL (optional, allows omitting <server> on LOGIN; default "")
 #DefaultServer = "https://open.rocket.chat"
 # Restrict logins to specific Rocket.Chat server(s) (protocol-specific; default [])
 #Restrict = ["https://open.rocket.chat"]
-# Use plain HTTP when DefaultServer or LOGIN <server> has no scheme (default false)
-#Insecure = false
-# Skip TLS verification (protocol-specific, not recommended; default false)
 #SkipTLSVerify = false
-# Show channel topic on join (default false)
+#Insecure = false
 #ShowTopic = false
-
-# Optional per-protocol overrides (examples; inherits from [bridge]/[common] when unset):
-#JoinExclude = ["#off-topic"]
-#JoinInclude = ["#general"]
-#DirectoryURL = "https://directory.mydomain.local/people/{nick}"  # {nick}, {username}, {email}
-#LastViewedSaveFile = "matterircd-lastsaved-rocketchat.db"
-#ClientLogLevel = ""
-#ClientAPILogLevel = ""
 
 
 #############################
 ##### SIGNAL EXAMPLE ########
 #############################
 # Opt-in build required: make libsignal && make build-signal (AGPL-3.0 when built with -tags signal)
-# Connect to matterircd, link once with /msg signal link [device_name] (returns a generated password),
-# then /msg signal login <password> [account]
+# Connect to matterircd, link once with /msg signal link [device_name] (returns a generated password), then /msg signal login <password> [account]
 # All options from [bridge] (or [common]) can be overridden here.
 [signal]
 # Disable Signal support (default false, inherits [bridge])
 #Disable = false
-# Path to the SQLite database storing linked Signal device keys, per-account PBKDF2-SHA256 password hashes,
-# and Double Ratchet sessions (mode 0600, default "matterircd-signal.db")
+# Path to the SQLite database storing linked Signal device keys, per-account PBKDF2-SHA256 password hashes, and Double Ratchet sessions (mode 0600, default "matterircd-signal.db")
 # Note: signalmeow also transiently buffers incoming decrypted events in this SQLite DB/WAL before delivery; keep it restricted to 0600.
 #StateSaveFile = "~/.local/share/matterircd/matterircd-signal.db"
 # Linked device name shown in Signal -> Settings -> Linked Devices (default "matterircd")
 #DeviceName = "matterircd"
 # Default Signal account (E.164 phone number or ACI UUID) when multiple devices exist in StateSaveFile (default "")
 #DefaultAccount = "+15551234567"
-# Maximum number of messages kept in memory per conversation for SCROLLBACK/REPLAY/SEARCH/DETAILS (default 200)
+# Maximum number of messages kept in memory per conversation for SCROLLBACK/REPLAY/SEARCH/DETAILS (default 200; no message contents are written to disk)
 #HistoryMaxPerChannel = 200
 #SendReadReceipts = false # reserved; not yet implemented
-
-# Optional per-protocol overrides (examples; inherits from [bridge]/[common] when unset):
-# PartFake = true is recommended so /part closes channels locally without leaving Signal groups.
+# PartFake = true is recommended so /part closes channels locally without leaving Signal groups
 #PartFake = true
-#LastViewedSaveFile = "matterircd-lastsaved-signal.db"
-#ClientLogLevel = ""
-#ClientAPILogLevel = ""
 
 
 #############################
@@ -612,28 +613,24 @@ gops = false
 [whatsapp]
 # Disable WhatsApp support (default false, inherits [bridge])
 #Disable = false
-# Path to the SQLite database storing linked WhatsApp device keys, per-account PBKDF2-SHA256 password hashes,
-# and Signal sessions (mode 0600, default "matterircd-whatsapp.db")
+# Path to the SQLite database storing linked WhatsApp device keys, per-account PBKDF2-SHA256 password hashes, and Signal sessions (mode 0600, default "matterircd-whatsapp.db")
 #StateSaveFile = "~/.local/share/matterircd/matterircd-whatsapp.db"
 # Linked device name shown in WhatsApp -> Linked Devices (default "matterircd")
 #DeviceName = "matterircd"
 # Default WhatsApp account (E.164 phone number or JID) when multiple devices exist in StateSaveFile (default "")
 #DefaultAccount = "+15551234567"
-# Maximum number of messages kept in memory per conversation for SCROLLBACK/REPLAY/SEARCH/DETAILS (default 200)
+# Maximum number of messages kept in memory per conversation for SCROLLBACK/REPLAY/SEARCH/DETAILS (default 200; no message contents are written to disk)
 #HistoryMaxPerChannel = 200
 #SendReadReceipts = false # reserved; not yet implemented
-
-# Optional per-protocol overrides (examples; inherits from [bridge]/[common] when unset):
-# PartFake = true is recommended so /part closes channels locally without leaving WhatsApp groups.
+# PartFake = true is recommended so /part closes channels locally without leaving WhatsApp groups
 #PartFake = true
-#LastViewedSaveFile = "matterircd-lastsaved-whatsapp.db"
-#ClientLogLevel = ""
-#ClientAPILogLevel = ""
 
 
 #############################
 ##### MASTODON EXAMPLE ######
 #############################
+# All formatting and basic bridge options from [bridge] (or [common]) can be overridden here.
+[mastodon]
 # Go to https://yourmastodonserver/settings/applications/new
 # Use matterircd as application name (default read/write/follow scopes are ok)
 # Click on submit
@@ -642,18 +639,12 @@ gops = false
 #
 # Fill those in below with your server (all default "")
 # Connect to matterircd and /msg mastodon login (or use IRC PASS "mastodon")
-# Formatting and basic bridge options from [bridge] (or [common]) can be overridden here.
-[mastodon]
-# Disable Mastodon support (default false, inherits [bridge])
+#
 #Disable = false
-# Default Mastodon server URL (default "")
 #DefaultServer = "https://mastodon.social"
-# Restrict logins to specific Mastodon server(s) (protocol-specific; default [])
-#Restrict = []
-# Skip TLS verification (protocol-specific, not recommended; default false)
 #SkipTLSVerify = false
 #ClientID = "clientidstring"
 #ClientSecret = "clientsecretstring"
 #AccessToken = "accesstokenstring"
-# Optional path to a separate 0600 TOML file containing [mastodon] secrets (default "")
+# Optional path to a separate 0600 TOML file containing [mastodon] secrets (e.g. ClientID, ClientSecret, AccessToken) (default "")
 #IncludeConfig = "~/.local/share/matterircd/mastodon.toml"

@@ -356,6 +356,94 @@ type MastodonConfig struct {
 	AccessToken  string
 }
 
+func (c *Config) key(section, name string) string {
+	if k := section + "." + name; c.v.IsSet(k) {
+		return k
+	}
+
+	if k := sectionBridge + "." + name; c.v.IsSet(k) {
+		return k
+	}
+
+	return sectionCommon + "." + name
+}
+
+func (c *Config) resolveInheritedKey(section, name string) (string, bool) {
+	if k := section + "." + name; c.v.IsSet(k) {
+		return k, true
+	}
+
+	if k := sectionBridge + "." + name; c.v.IsSet(k) {
+		return k, true
+	}
+
+	if k := sectionCommon + "." + name; c.v.IsSet(k) {
+		return k, true
+	}
+
+	return "", false
+}
+
+func (c *Config) buildBridgeConfig(section string) BridgeConfig {
+	k := func(name string) string { return c.key(section, name) }
+
+	shortenThreadID := 0
+	if key, ok := c.resolveInheritedKey(section, "ShortenThreadID"); ok {
+		shortenThreadID = c.v.GetInt(key)
+	} else if c.v.IsSet("ShortenThreadID") {
+		shortenThreadID = c.v.GetInt("ShortenThreadID")
+	}
+
+	threadContextColor := "off"
+	if key, ok := c.resolveInheritedKey(section, "ThreadContextColor"); ok {
+		threadContextColor = c.v.GetString(key)
+	} else if c.v.IsSet("ThreadContextColor") {
+		threadContextColor = c.v.GetString("ThreadContextColor")
+	}
+
+	hideThreadIDPrefix := false
+	if key, ok := c.resolveInheritedKey(section, "HideThreadIDPrefix"); ok {
+		hideThreadIDPrefix = c.v.GetBool(key)
+	} else if c.v.IsSet("HideThreadIDPrefix") {
+		hideThreadIDPrefix = c.v.GetBool("HideThreadIDPrefix")
+	}
+
+	quoteThreaded := section != sectionGoogleChat
+	if key, ok := c.resolveInheritedKey(section, "QuoteThreaded"); ok {
+		quoteThreaded = c.v.GetBool(key)
+	}
+
+	return BridgeConfig{
+		Disable: c.v.GetBool(k("Disable")),
+		// Restrict is protocol-specific and intentionally not inherited from [bridge]/[common].
+		Restrict: append([]string(nil), c.v.GetStringSlice(section+".Restrict")...),
+
+		JoinOnly:    append([]string(nil), c.v.GetStringSlice(k("JoinOnly"))...),
+		JoinExclude: append([]string(nil), c.v.GetStringSlice(k("JoinExclude"))...),
+		JoinInclude: append([]string(nil), c.v.GetStringSlice(k("JoinInclude"))...),
+		JoinDM:      c.v.GetBool(k("JoinDM")),
+
+		ShowJoinPart:   c.v.GetBool(k("ShowJoinPart")),
+		ShowOnlyJoined: c.v.GetBool(k("ShowOnlyJoined")),
+		PartFake:       c.v.GetBool(k("PartFake")),
+		DisableAway:    c.v.GetBool(k("DisableAway")),
+
+		PrefixContext:      c.v.GetBool(k("PrefixContext")),
+		SuffixContext:      c.v.GetBool(k("SuffixContext")),
+		ShowContextMulti:   c.v.GetBool(k("ShowContextMulti")),
+		ThreadContext:      c.v.GetString(k("ThreadContext")),
+		ThreadContextColor: threadContextColor,
+		ShortenThreadID:    shortenThreadID,
+		HideThreadIDPrefix: hideThreadIDPrefix,
+		ReplyPrefix:        c.v.GetString(k("ReplyPrefix")),
+
+		QuoteThreaded: quoteThreaded,
+		QuoteAuthor:   c.v.GetString(k("QuoteAuthor")),
+
+		DirectoryURL: c.v.GetString(k("DirectoryURL")),
+	}
+}
+
 const (
 	// DefaultLastViewedSaveFile is the built-in BoltDB filename used when
 	// LastViewedSaveFile is unset in configuration.
@@ -372,139 +460,7 @@ const (
 	sectionSignal     = "signal"
 	sectionWhatsApp   = "whatsapp"
 	sectionMastodon   = "mastodon"
-
-	defaultAntiIdleInterval                         = 180
-	defaultReplayStrategy                           = "hybrid"
-	defaultJoinReplayDuration                       = 15 * time.Minute
-	defaultMaxReplayDuration                        = 744 * time.Hour
-	defaultLazyJoinDuration                         = 504 * time.Hour
-	defaultHeavySyncThreshold                       = 15 * time.Minute
-	defaultDMOfflineThreshold                       = 24 * time.Hour
-	defaultMessageAttachmentShortFieldMaxLineLength = 100
-	defaultHighlightRepliedThreads                  = "off"
-	defaultRepliedThreadsCacheSize                  = 100
-	defaultThreadContextColor                       = "off"
-	defaultQuoteAuthor                              = "displayname"
-	defaultMarkdownLinkText                         = "\x1f"
-	defaultPreserveNewLines                         = "all"
 )
-
-func (c *Config) resolveInheritedKey(section, key string) (string, bool) {
-	if k := section + "." + key; c.v.IsSet(k) {
-		return k, true
-	}
-
-	if k := sectionBridge + "." + key; c.v.IsSet(k) {
-		return k, true
-	}
-
-	if k := sectionCommon + "." + key; c.v.IsSet(k) {
-		return k, true
-	}
-
-	return "", false
-}
-
-func (c *Config) getInheritedBool(section, key string, def bool) bool {
-	if k, ok := c.resolveInheritedKey(section, key); ok {
-		return c.v.GetBool(k)
-	}
-
-	return def
-}
-
-func (c *Config) getInheritedInt(section, key string, def int) int {
-	if k, ok := c.resolveInheritedKey(section, key); ok {
-		return c.v.GetInt(k)
-	}
-
-	return def
-}
-
-func (c *Config) getInheritedString(section, key, def string) string {
-	if k, ok := c.resolveInheritedKey(section, key); ok {
-		return c.v.GetString(k)
-	}
-
-	return def
-}
-
-func (c *Config) getInheritedDuration(section, key string, def time.Duration) time.Duration {
-	if k, ok := c.resolveInheritedKey(section, key); ok {
-		return c.v.GetDuration(k)
-	}
-
-	return def
-}
-
-func (c *Config) getInheritedStringSlice(section, key string) []string {
-	if k, ok := c.resolveInheritedKey(section, key); ok {
-		return append([]string(nil), c.v.GetStringSlice(k)...)
-	}
-
-	return nil
-}
-
-func expandProtocolPlaceholder(path, protocol string) string {
-	if path == "" || protocol == "" || !strings.Contains(path, "{protocol}") {
-		return path
-	}
-
-	return strings.ReplaceAll(path, "{protocol}", protocol)
-}
-
-func (c *Config) buildBridgeConfig(section string) BridgeConfig {
-	shortenThreadID := 0
-	if k, ok := c.resolveInheritedKey(section, "ShortenThreadID"); ok {
-		shortenThreadID = c.v.GetInt(k)
-	} else if c.v.IsSet("ShortenThreadID") {
-		shortenThreadID = c.v.GetInt("ShortenThreadID")
-	}
-
-	threadContextColor := defaultThreadContextColor
-	if k, ok := c.resolveInheritedKey(section, "ThreadContextColor"); ok {
-		threadContextColor = c.v.GetString(k)
-	} else if c.v.IsSet("ThreadContextColor") {
-		threadContextColor = c.v.GetString("ThreadContextColor")
-	}
-
-	hideThreadIDPrefix := false
-	if k, ok := c.resolveInheritedKey(section, "HideThreadIDPrefix"); ok {
-		hideThreadIDPrefix = c.v.GetBool(k)
-	} else if c.v.IsSet("HideThreadIDPrefix") {
-		hideThreadIDPrefix = c.v.GetBool("HideThreadIDPrefix")
-	}
-
-	return BridgeConfig{
-		Disable: c.getInheritedBool(section, "Disable", false),
-		// Restrict is protocol-specific and intentionally not inherited from [bridge]/[common].
-		Restrict: append([]string(nil), c.v.GetStringSlice(section+".Restrict")...),
-
-		JoinOnly:    c.getInheritedStringSlice(section, "JoinOnly"),
-		JoinExclude: c.getInheritedStringSlice(section, "JoinExclude"),
-		JoinInclude: c.getInheritedStringSlice(section, "JoinInclude"),
-		JoinDM:      c.getInheritedBool(section, "JoinDM", false),
-
-		ShowJoinPart:   c.getInheritedBool(section, "ShowJoinPart", false),
-		ShowOnlyJoined: c.getInheritedBool(section, "ShowOnlyJoined", false),
-		PartFake:       c.getInheritedBool(section, "PartFake", false),
-		DisableAway:    c.getInheritedBool(section, "DisableAway", false),
-
-		PrefixContext:      c.getInheritedBool(section, "PrefixContext", false),
-		SuffixContext:      c.getInheritedBool(section, "SuffixContext", false),
-		ShowContextMulti:   c.getInheritedBool(section, "ShowContextMulti", false),
-		ThreadContext:      c.getInheritedString(section, "ThreadContext", ""),
-		ThreadContextColor: threadContextColor,
-		ShortenThreadID:    shortenThreadID,
-		HideThreadIDPrefix: hideThreadIDPrefix,
-		ReplyPrefix:        c.getInheritedString(section, "ReplyPrefix", ""),
-
-		QuoteThreaded: c.getInheritedBool(section, "QuoteThreaded", section != sectionGoogleChat),
-		QuoteAuthor:   c.getInheritedString(section, "QuoteAuthor", defaultQuoteAuthor),
-
-		DirectoryURL: c.getInheritedString(section, "DirectoryURL", ""),
-	}
-}
 
 func legacyClientLogLevelKey(section string) string {
 	switch section {
@@ -530,15 +486,11 @@ func legacyClientLogLevelKey(section string) string {
 }
 
 func (c *Config) resolveAntiIdle(section string, disableAutoView bool) bool {
-	if k, ok := c.resolveInheritedKey(section, "AntiIdle"); ok {
-		return c.v.GetBool(k)
+	if key, ok := c.resolveInheritedKey(section, "AntiIdle"); ok {
+		return c.v.GetBool(key)
 	}
 
-	if section == sectionMattermost {
-		return !disableAutoView || c.v.GetBool(section+".ForceAntiIdle")
-	}
-
-	return false
+	return section == sectionMattermost && (!disableAutoView || c.v.GetBool(section+".ForceAntiIdle"))
 }
 
 func (c *Config) resolveClientLogLevel(section string) string {
@@ -548,85 +500,87 @@ func (c *Config) resolveClientLogLevel(section string) string {
 	case legacyClientLogLevelKey(section) != "" && c.v.IsSet(legacyClientLogLevelKey(section)):
 		return c.v.GetString(legacyClientLogLevelKey(section))
 	default:
-		return c.getInheritedString(section, "ClientLogLevel", "")
+		return c.v.GetString(c.key(section, "ClientLogLevel"))
 	}
 }
 
 func (c *Config) buildSharedConfig(section string) SharedConfig {
-	disableAutoView := c.getInheritedBool(section, "DisableAutoView", false)
-	rawLastViewed := c.getInheritedString(section, "LastViewedSaveFile", "")
-	lastViewedSaveFile := expandHomePath(expandProtocolPlaceholder(rawLastViewed, section))
+	k := func(name string) string { return c.key(section, name) }
+	disableAutoView := c.v.GetBool(k("DisableAutoView"))
+	lastViewed := strings.ReplaceAll(c.v.GetString(k("LastViewedSaveFile")), "{protocol}", section)
 
 	return SharedConfig{
-		CollapseScrollback: c.getInheritedBool(section, "CollapseScrollback", false),
+		CollapseScrollback: c.v.GetBool(k("CollapseScrollback")),
 
-		ShowOwnReactions: c.getInheritedBool(section, "ShowOwnReactions", false),
+		ShowOwnReactions: c.v.GetBool(k("ShowOwnReactions")),
 
-		HideReactions: c.getInheritedBool(section, "HideReactions", false),
+		HideReactions: c.v.GetBool(k("HideReactions")),
 
-		DisableShowOwnModified: c.getInheritedBool(section, "DisableShowOwnModified", false),
+		DisableShowOwnModified: c.v.GetBool(k("DisableShowOwnModified")),
 
-		ShowMentions:            c.getInheritedBool(section, "ShowMentions", false),
-		HighlightRepliedThreads: c.getInheritedString(section, "HighlightRepliedThreads", defaultHighlightRepliedThreads),
-		RepliedThreadsCacheSize: c.getInheritedInt(section, "RepliedThreadsCacheSize", defaultRepliedThreadsCacheSize),
+		ShowMentions:            c.v.GetBool(k("ShowMentions")),
+		HighlightRepliedThreads: c.v.GetString(k("HighlightRepliedThreads")),
+		RepliedThreadsCacheSize: c.v.GetInt(k("RepliedThreadsCacheSize")),
 
-		DisableDefaultMentions: c.getInheritedBool(section, "DisableDefaultMentions", false),
+		DisableDefaultMentions: c.v.GetBool(k("DisableDefaultMentions")),
 
 		DisableAutoView:  disableAutoView,
 		AntiIdle:         c.resolveAntiIdle(section, disableAutoView),
-		AntiIdleInterval: c.getInheritedInt(section, "AntiIdleInterval", defaultAntiIdleInterval),
-		ReplayStrategy:   c.getInheritedString(section, "ReplayStrategy", defaultReplayStrategy),
-		EnableLazyJoin:   c.getInheritedBool(section, "EnableLazyJoin", false),
-		LazyJoinExclude:  c.getInheritedStringSlice(section, "LazyJoinExclude"),
-		ReplayExclude:    c.getInheritedStringSlice(section, "ReplayExclude"),
+		AntiIdleInterval: c.v.GetInt(k("AntiIdleInterval")),
+		ReplayStrategy:   c.v.GetString(k("ReplayStrategy")),
+		EnableLazyJoin:   c.v.GetBool(k("EnableLazyJoin")),
+		LazyJoinExclude:  append([]string(nil), c.v.GetStringSlice(k("LazyJoinExclude"))...),
+		ReplayExclude:    append([]string(nil), c.v.GetStringSlice(k("ReplayExclude"))...),
 
-		JoinReplayDuration:        c.getInheritedDuration(section, "JoinReplayDuration", defaultJoinReplayDuration),
-		MaxReplayDuration:         c.getInheritedDuration(section, "MaxReplayDuration", defaultMaxReplayDuration),
-		LazyJoinDuration:          c.getInheritedDuration(section, "LazyJoinDuration", defaultLazyJoinDuration),
-		HeavySyncThreshold:        c.getInheritedDuration(section, "HeavySyncThreshold", defaultHeavySyncThreshold),
-		DefaultDMOfflineThreshold: c.getInheritedDuration(section, "DefaultDMOfflineThreshold", defaultDMOfflineThreshold),
+		JoinReplayDuration:        c.v.GetDuration(k("JoinReplayDuration")),
+		MaxReplayDuration:         c.v.GetDuration(k("MaxReplayDuration")),
+		LazyJoinDuration:          c.v.GetDuration(k("LazyJoinDuration")),
+		HeavySyncThreshold:        c.v.GetDuration(k("HeavySyncThreshold")),
+		DefaultDMOfflineThreshold: c.v.GetDuration(k("DefaultDMOfflineThreshold")),
 
-		HideReplies:      c.getInheritedBool(section, "HideReplies", false),
-		ShortenRepliesTo: c.getInheritedInt(section, "ShortenRepliesTo", 0),
+		HideReplies:      c.v.GetBool(k("HideReplies")),
+		ShortenRepliesTo: c.v.GetInt(k("ShortenRepliesTo")),
 
-		MessageAttachmentShortFieldMaxLineLength: c.getInheritedInt(section, "MessageAttachmentShortFieldMaxLineLength", defaultMessageAttachmentShortFieldMaxLineLength),
-		MessageAttachmentOmitFieldTitles:         c.getInheritedBool(section, "MessageAttachmentOmitFieldTitles", false),
+		MessageAttachmentShortFieldMaxLineLength: c.v.GetInt(k("MessageAttachmentShortFieldMaxLineLength")),
+		MessageAttachmentOmitFieldTitles:         c.v.GetBool(k("MessageAttachmentOmitFieldTitles")),
 
-		LastViewedSaveFile: lastViewedSaveFile,
+		LastViewedSaveFile: expandHomePath(lastViewed),
 		lastViewedSet:      c.v.IsSet(section + ".LastViewedSaveFile"),
-		PreferNickname:     c.getInheritedBool(section, "PreferNickname", false),
+		PreferNickname:     c.v.GetBool(k("PreferNickname")),
 
 		ClientLogLevel:    c.resolveClientLogLevel(section),
-		ClientAPILogLevel: c.getInheritedString(section, "ClientAPILogLevel", ""),
+		ClientAPILogLevel: c.v.GetString(k("ClientAPILogLevel")),
 		// SkipTLSVerify is protocol-specific and intentionally not inherited from [bridge]/[common].
 		SkipTLSVerify:        c.v.GetBool(section + ".SkipTLSVerify"),
-		ForceSyncOnReconnect: c.getInheritedBool(section, "ForceSyncOnReconnect", false),
+		ForceSyncOnReconnect: c.v.GetBool(k("ForceSyncOnReconnect")),
 	}
 }
 
 func (c *Config) buildFormatterConfig(section string) FormatterConfig {
+	k := func(name string) string { return c.key(section, name) }
+
 	return FormatterConfig{
-		DisableEmoji: c.getInheritedBool(section, "DisableEmoji", false),
-		CustomEmoji:  parseCustomEmoji(c.getInheritedStringSlice(section, "CustomEmoji")),
+		DisableEmoji: c.v.GetBool(k("DisableEmoji")),
+		CustomEmoji:  parseCustomEmoji(c.v.GetStringSlice(k("CustomEmoji"))),
 
-		DisableMarkdown:           c.getInheritedBool(section, "DisableMarkdown", false),
-		DisableMarkdownBlockQuote: c.getInheritedBool(section, "DisableMarkdownBlockQuote", false),
-		MarkdownBlockQuoteChar:    unquoteString(c.getInheritedString(section, "MarkdownBlockQuoteChar", "")),
-		MarkdownInlineCode:        unquoteString(c.getInheritedString(section, "MarkdownInlineCode", "")),
-		MarkdownLinkText:          unquoteString(c.getInheritedString(section, "MarkdownLinkText", defaultMarkdownLinkText)),
-		MarkdownLinkURL:           unquoteString(c.getInheritedString(section, "MarkdownLinkURL", "")),
+		DisableMarkdown:           c.v.GetBool(k("DisableMarkdown")),
+		DisableMarkdownBlockQuote: c.v.GetBool(k("DisableMarkdownBlockQuote")),
+		MarkdownBlockQuoteChar:    unquoteString(c.v.GetString(k("MarkdownBlockQuoteChar"))),
+		MarkdownInlineCode:        unquoteString(c.v.GetString(k("MarkdownInlineCode"))),
+		MarkdownLinkText:          unquoteString(c.v.GetString(k("MarkdownLinkText"))),
+		MarkdownLinkURL:           unquoteString(c.v.GetString(k("MarkdownLinkURL"))),
 
-		DisableCodeBlockPrefix: c.getInheritedBool(section, "DisableCodeBlockPrefix", false),
-		CodeBlockPrefix:        unquoteString(c.getInheritedString(section, "CodeBlockPrefix", "")),
-		CodeBlockSeparator:     unquoteString(c.getInheritedString(section, "CodeBlockSeparator", "")),
-		SyntaxHighlighting:     c.getInheritedString(section, "SyntaxHighlighting", ""),
+		DisableCodeBlockPrefix: c.v.GetBool(k("DisableCodeBlockPrefix")),
+		CodeBlockPrefix:        unquoteString(c.v.GetString(k("CodeBlockPrefix"))),
+		CodeBlockSeparator:     unquoteString(c.v.GetString(k("CodeBlockSeparator"))),
+		SyntaxHighlighting:     c.v.GetString(k("SyntaxHighlighting")),
 
-		Unicode: c.getInheritedBool(section, "Unicode", false),
+		Unicode: c.v.GetBool(k("Unicode")),
 
-		EnableIRCHexColors: c.getInheritedBool(section, "EnableIRCHexColors", false),
-		EnableFontColors:   c.getInheritedBool(section, "EnableFontColors", false),
+		EnableIRCHexColors: c.v.GetBool(k("EnableIRCHexColors")),
+		EnableFontColors:   c.v.GetBool(k("EnableFontColors")),
 
-		PreserveNewLines: c.getInheritedString(section, "PreserveNewLines", defaultPreserveNewLines),
+		PreserveNewLines: c.v.GetString(k("PreserveNewLines")),
 	}
 }
 
@@ -642,14 +596,8 @@ func (c *Config) warnConfigOptions() {
 	}
 
 	for _, section := range [...]string{
-		sectionMattermost,
-		sectionSlack,
-		sectionMatrix,
-		sectionMSTeams,
-		sectionGoogleChat,
-		sectionRocketChat,
-		sectionSignal,
-		sectionWhatsApp,
+		sectionMattermost, sectionSlack, sectionMatrix, sectionMSTeams,
+		sectionGoogleChat, sectionRocketChat, sectionSignal, sectionWhatsApp,
 	} {
 		if legacyKey := legacyClientLogLevelKey(section); legacyKey != "" && c.v.IsSet(legacyKey) {
 			logger.Warnf("%s is deprecated and will be removed in a future release; use %s.ClientLogLevel (or [%s]/[%s] ClientLogLevel) instead", legacyKey, section, sectionBridge, sectionCommon)
@@ -665,6 +613,17 @@ func (c *Config) warnConfigOptions() {
 	}
 }
 
+// BridgeDisabled reports whether the given protocol is disabled.
+func (rc *RuntimeConfig) BridgeDisabled(protocol string) bool {
+	if rc == nil {
+		return false
+	}
+
+	bc, _ := rc.protoConfigs(protocol)
+
+	return bc != nil && bc.Disable
+}
+
 // EffectiveLastViewedSaveFile returns the effective BoltDB path for the given
 // protocol, applying [bridge]/[common] inheritance, legacy fallback to
 // [mattermost].LastViewedSaveFile when unset, and defaultFile as the final
@@ -678,7 +637,7 @@ func (rc *RuntimeConfig) EffectiveLastViewedSaveFile(protocol, defaultFile strin
 		return defaultFile
 	}
 
-	sc := rc.sharedConfigFor(protocol)
+	_, sc := rc.protoConfigs(protocol)
 	if sc == nil {
 		return defaultFile
 	}
@@ -719,26 +678,26 @@ func (rc *RuntimeConfig) ResolveClientAPILogLevel(explicit string) (string, bool
 	return "error", false
 }
 
-func (rc *RuntimeConfig) sharedConfigFor(protocol string) *SharedConfig {
+func (rc *RuntimeConfig) protoConfigs(protocol string) (*BridgeConfig, *SharedConfig) {
 	switch protocol {
 	case sectionMattermost:
-		return &rc.Mattermost.SharedConfig
+		return &rc.Mattermost.Bridge, &rc.Mattermost.SharedConfig
 	case sectionSlack:
-		return &rc.Slack.SharedConfig
+		return &rc.Slack.Bridge, &rc.Slack.SharedConfig
 	case sectionMatrix:
-		return &rc.Matrix.SharedConfig
+		return &rc.Matrix.Bridge, &rc.Matrix.SharedConfig
 	case sectionMSTeams:
-		return &rc.MSTeams.SharedConfig
+		return &rc.MSTeams.Bridge, &rc.MSTeams.SharedConfig
 	case sectionGoogleChat:
-		return &rc.GoogleChat.SharedConfig
+		return &rc.GoogleChat.Bridge, &rc.GoogleChat.SharedConfig
 	case sectionRocketChat:
-		return &rc.RocketChat.SharedConfig
+		return &rc.RocketChat.Bridge, &rc.RocketChat.SharedConfig
 	case sectionSignal:
-		return &rc.Signal.SharedConfig
+		return &rc.Signal.Bridge, &rc.Signal.SharedConfig
 	case sectionWhatsApp:
-		return &rc.WhatsApp.SharedConfig
+		return &rc.WhatsApp.Bridge, &rc.WhatsApp.SharedConfig
 	default:
-		return nil
+		return nil, nil
 	}
 }
 
@@ -831,7 +790,7 @@ func (c *Config) buildRuntimeCfg() *RuntimeConfig {
 		mdDefaultServer = c.v.GetString("mastodon.server")
 	}
 
-	globalThreadContextColor := defaultThreadContextColor
+	globalThreadContextColor := "off"
 	if c.v.IsSet("ThreadContextColor") {
 		globalThreadContextColor = c.v.GetString("ThreadContextColor")
 	}
@@ -1051,6 +1010,22 @@ func setDefaults(v *viper.Viper) {
 	v.SetDefault("signal.HistoryMaxPerChannel", 200)
 	v.SetDefault("whatsapp.DeviceName", "matterircd")
 	v.SetDefault("whatsapp.HistoryMaxPerChannel", 200)
+
+	// Shared bridge defaults live under [common] (the lowest inheritance layer)
+	// so per-protocol and [bridge] IsSet checks accurately detect explicit overrides.
+	v.SetDefault(sectionCommon+".AntiIdleInterval", 180)
+	v.SetDefault(sectionCommon+".ReplayStrategy", "hybrid")
+	v.SetDefault(sectionCommon+".JoinReplayDuration", "15m")
+	v.SetDefault(sectionCommon+".MaxReplayDuration", "744h")
+	v.SetDefault(sectionCommon+".LazyJoinDuration", "504h")
+	v.SetDefault(sectionCommon+".HeavySyncThreshold", "15m")
+	v.SetDefault(sectionCommon+".DefaultDMOfflineThreshold", "24h")
+	v.SetDefault(sectionCommon+".MessageAttachmentShortFieldMaxLineLength", 100)
+	v.SetDefault(sectionCommon+".HighlightRepliedThreads", "off")
+	v.SetDefault(sectionCommon+".RepliedThreadsCacheSize", 100)
+	v.SetDefault(sectionCommon+".QuoteAuthor", "displayname")
+	v.SetDefault(sectionCommon+".MarkdownLinkText", "\x1f")
+	v.SetDefault(sectionCommon+".PreserveNewLines", "all")
 }
 
 func Load(cfgfile string, flags *pflag.FlagSet) (*Config, error) {

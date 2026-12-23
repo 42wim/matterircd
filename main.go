@@ -42,7 +42,7 @@ var (
 	LastViewedSaveDBs map[string]*bolt.DB
 )
 
-//nolint:funlen
+//nolint:funlen,gocyclo
 func main() {
 	ourlog := logrus.New()
 	ourlog.Formatter = &prefixed.TextFormatter{
@@ -145,8 +145,34 @@ func main() {
 		}
 	}
 
-	protoDBs, closeDBs := openProtoDBs(rc)
-	defer closeDBs()
+	protoFiles := resolveProtoDBFiles(rc, config.DefaultLastViewedSaveFile)
+
+	openedDBs := make(map[string]*bolt.DB)
+	protoDBs := make(map[string]*bolt.DB)
+
+	for proto, filePath := range protoFiles {
+		db, ok := openedDBs[filePath]
+		if !ok {
+			var openErr error
+
+			db, openErr = bolt.Open(filePath, 0o600, &bolt.Options{Timeout: 1 * time.Second})
+			if openErr != nil {
+				logger.Fatalf("Database lock failed for %s (%s): %v", filePath, proto, openErr)
+			}
+
+			openedDBs[filePath] = db
+		}
+
+		protoDBs[proto] = db
+	}
+
+	protoDBs["default"] = defaultProtoDB(protoDBs)
+
+	defer func() {
+		for _, db := range openedDBs {
+			_ = db.Close()
+		}
+	}()
 
 	LastViewedSaveDBs = protoDBs
 
@@ -195,91 +221,25 @@ func main() {
 }
 
 var dbProtocols = []string{
-	"mattermost",
-	"matrix",
-	"slack",
-	"msteams",
-	"googlechat",
-	"rocketchat",
-	"signal",
-	"whatsapp",
+	"mattermost", "matrix", "slack", "msteams",
+	"googlechat", "rocketchat", "signal", "whatsapp",
 }
 
-func isProtocolDisabled(rc *config.RuntimeConfig, proto string) bool {
-	if rc == nil {
-		return false
-	}
-
-	switch proto {
-	case "mattermost":
-		return rc.Mattermost.Bridge.Disable
-	case "matrix":
-		return rc.Matrix.Bridge.Disable
-	case "slack":
-		return rc.Slack.Bridge.Disable
-	case "msteams":
-		return rc.MSTeams.Bridge.Disable
-	case "googlechat":
-		return rc.GoogleChat.Bridge.Disable
-	case "rocketchat":
-		return rc.RocketChat.Bridge.Disable
-	case "signal":
-		return rc.Signal.Bridge.Disable
-	case "whatsapp":
-		return rc.WhatsApp.Bridge.Disable
-	default:
-		return false
-	}
-}
-
-func openProtoDBs(rc *config.RuntimeConfig) (map[string]*bolt.DB, func()) {
-	protoFiles := resolveProtoDBFiles(rc, config.DefaultLastViewedSaveFile)
-
-	openedDBs := make(map[string]*bolt.DB)
-	protoDBs := make(map[string]*bolt.DB)
-
-	for proto, filePath := range protoFiles {
-		db, ok := openedDBs[filePath]
-		if !ok {
-			var openErr error
-
-			db, openErr = bolt.Open(filePath, 0o600, &bolt.Options{Timeout: 1 * time.Second})
-			if openErr != nil {
-				logger.Fatalf("Database lock failed for %s (%s): %v", filePath, proto, openErr)
-			}
-
-			openedDBs[filePath] = db
-		}
-
-		protoDBs[proto] = db
-	}
-
-	if db, ok := protoDBs["mattermost"]; ok {
-		protoDBs["default"] = db
-	} else {
-		for _, proto := range dbProtocols {
-			if db, ok := protoDBs[proto]; ok {
-				protoDBs["default"] = db
-
-				break
-			}
+func defaultProtoDB(protoDBs map[string]*bolt.DB) *bolt.DB {
+	for _, proto := range dbProtocols {
+		if db, ok := protoDBs[proto]; ok {
+			return db
 		}
 	}
 
-	cleanup := func() {
-		for _, db := range openedDBs {
-			_ = db.Close()
-		}
-	}
-
-	return protoDBs, cleanup
+	return nil
 }
 
 func resolveProtoDBFiles(rc *config.RuntimeConfig, defaultFile string) map[string]string {
 	files := make(map[string]string, len(dbProtocols))
 
 	for _, proto := range dbProtocols {
-		if isProtocolDisabled(rc, proto) {
+		if rc.BridgeDisabled(proto) {
 			continue
 		}
 

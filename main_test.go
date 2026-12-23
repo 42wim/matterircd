@@ -139,58 +139,19 @@ func TestStartRetriesTransientAcceptErrorAndStopsCleanly(t *testing.T) {
 	assert.Equal(t, 3, ln.count(), "start() should retry transient Accept() errors before exiting on net.ErrClosed")
 }
 
-func TestResolveProtoDBFiles(t *testing.T) {
-	dir := t.TempDir()
-	cfgPath := filepath.Join(dir, "matterircd.toml")
-
-	content := `[bridge]
-Disable = true
-LastViewedSaveFile = "matterircd-lastsaved-{protocol}.db"
-
-[mattermost]
-Disable = false
-
-[matrix]
-Disable = false
-
-[slack]
-Disable = false
-LastViewedSaveFile = "custom-slack.db"
-`
-
-	err := os.WriteFile(cfgPath, []byte(content), 0o600)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	testCfg, err := config.Load(cfgPath, pflag.NewFlagSet("test", pflag.ContinueOnError))
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	files := resolveProtoDBFiles(testCfg.Current(), config.DefaultLastViewedSaveFile)
-	assert.Equal(t, map[string]string{
-		"mattermost": "matterircd-lastsaved-mattermost.db",
-		"matrix":     "matterircd-lastsaved-matrix.db",
-		"slack":      "custom-slack.db",
-	}, files)
-}
-
-func TestSetupDBReloadHookWarnsOnBridgeLastViewedChange(t *testing.T) {
+func TestResolveProtoDBFilesAndReloadWarning(t *testing.T) {
 	prevLogger := logger
 	buf := &bytes.Buffer{}
 	l := logrus.New()
 	l.SetOutput(buf)
 	logger = logrus.NewEntry(l)
 
-	t.Cleanup(func() {
-		logger = prevLogger
-	})
+	t.Cleanup(func() { logger = prevLogger })
 
-	dir := t.TempDir()
-	cfgPath := filepath.Join(dir, "matterircd.toml")
+	cfgPath := filepath.Join(t.TempDir(), "matterircd.toml")
+	initial := "[bridge]\nDisable = true\nLastViewedSaveFile = \"matterircd-lastsaved-{protocol}.db\"\n\n[mattermost]\nDisable = false\n\n[matrix]\nDisable = false\n\n[slack]\nDisable = false\nLastViewedSaveFile = \"custom-slack.db\"\n"
 
-	err := os.WriteFile(cfgPath, []byte(""), 0o600)
+	err := os.WriteFile(cfgPath, []byte(initial), 0o600)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -200,9 +161,15 @@ func TestSetupDBReloadHookWarnsOnBridgeLastViewedChange(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	assert.Equal(t, map[string]string{
+		"mattermost": "matterircd-lastsaved-mattermost.db",
+		"matrix":     "matterircd-lastsaved-matrix.db",
+		"slack":      "custom-slack.db",
+	}, resolveProtoDBFiles(testCfg.Current(), config.DefaultLastViewedSaveFile))
+
 	setupDBReloadHook(testCfg)
 
-	err = os.WriteFile(cfgPath, []byte("[bridge]\nLastViewedSaveFile = \"matterircd-lastsaved-{protocol}.db\"\n"), 0o600)
+	err = os.WriteFile(cfgPath, []byte("[bridge]\nLastViewedSaveFile = \"/tmp/new-{protocol}.db\"\n"), 0o600)
 	if err != nil {
 		t.Fatal(err)
 	}
