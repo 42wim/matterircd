@@ -585,6 +585,10 @@ func (c *Client) runLoop() {
 			}
 		} else if err != nil {
 			c.logger.Warnf("ddp session ended: %s; reconnecting in %s", err, backoff.Round(time.Millisecond))
+
+			if wasConnected && c.opts.onDisconnect != nil {
+				c.opts.onDisconnect(err)
+			}
 		}
 
 		wait := addJitter(backoff)

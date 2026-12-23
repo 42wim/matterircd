@@ -82,6 +82,8 @@ func resolveClientOptions(cred Credentials, opts []Option) options {
 
 // New authenticates with Rocket.Chat, starts the DDP WebSocket loop, hydrates initial
 // state, and invokes Handler.Ready once hydrated.
+//
+//nolint:funlen
 func New(ctx context.Context, cred Credentials, h Handler, opts ...Option) (*Client, error) {
 	o := resolveClientOptions(cred, opts)
 
@@ -96,6 +98,14 @@ func New(ctx context.Context, cred Credentials, h Handler, opts ...Option) (*Cli
 	}
 
 	rootLogger, rootAPILogger := newLoggers()
+	if o.logLevel != "" {
+		setLevel(rootLogger, o.logLevel)
+	}
+
+	if o.logAPICalls != "" {
+		setLevel(rootAPILogger, o.logAPICalls)
+	}
+
 	clientCtx, cancel := context.WithCancel(ctx)
 
 	c := &Client{
@@ -118,8 +128,13 @@ func New(ctx context.Context, cred Credentials, h Handler, opts ...Option) (*Cli
 	}
 	c.reconnectMessageSyncLimit.Store(int64(o.reconnectMessageSyncLimit))
 
+	httpTimeout := defaultHTTPClientTimeout
+	if o.httpTimeout > 0 {
+		httpTimeout = o.httpTimeout
+	}
+
 	c.httpClient = &http.Client{
-		Timeout:   defaultHTTPClientTimeout,
+		Timeout:   httpTimeout,
 		Transport: newAPILogTransport(newTransport(&o), c.apiLogger),
 	}
 
