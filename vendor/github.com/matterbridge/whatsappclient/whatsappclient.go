@@ -26,6 +26,7 @@ const (
 	messageChanCap    = 100
 	sentCacheSize     = 256
 	msgCacheSize      = 2000
+	emittedPostedSize = 2000
 	authorCacheSize   = 20000
 )
 
@@ -83,10 +84,11 @@ type Client struct {
 	rawDB     *sql.DB
 	lock      *sessionLock
 
-	sentCache   *lru.Cache[string, struct{}]
-	msgCache    *lru.Cache[string, *ChatMessage]
-	authorCache *lru.Cache[string, string]
-	groupSyncMu sync.Mutex
+	sentCache     *lru.Cache[string, struct{}]
+	emittedPosted *lru.Cache[string, struct{}]
+	msgCache      *lru.Cache[string, *ChatMessage]
+	authorCache   *lru.Cache[string, string]
+	groupSyncMu   sync.Mutex
 
 	logger        *logrus.Entry
 	rootLogger    *logrus.Logger
@@ -101,6 +103,7 @@ func New(cred Credentials) *Client {
 	apiLogger := rootAPILogger.WithFields(logrus.Fields{"prefix": "whatsappclient: API"})
 
 	sentCache, _ := lru.New[string, struct{}](sentCacheSize)
+	emittedPosted, _ := lru.New[string, struct{}](emittedPostedSize)
 	msgCache, _ := lru.New[string, *ChatMessage](msgCacheSize)
 	authorCache, _ := lru.New[string, string](authorCacheSize)
 
@@ -109,6 +112,7 @@ func New(cred Credentials) *Client {
 		Users:         newUsersCache(),
 		MessageChan:   make(chan *Message, messageChanCap),
 		sentCache:     sentCache,
+		emittedPosted: emittedPosted,
 		msgCache:      msgCache,
 		authorCache:   authorCache,
 		rootLogger:    rootLogger,
@@ -208,6 +212,11 @@ func (c *Client) Login(ctx context.Context) error {
 	}
 
 	c.initialConnected.Store(false)
+
+	if c.emittedPosted != nil {
+		c.emittedPosted.Purge()
+	}
+
 	c.Ctx = loginCtx
 	c.loginCancel = cancel
 	c.lock = lock
@@ -368,6 +377,11 @@ func (c *Client) takeSessionResourcesLocked() sessionResources {
 
 	c.connected.Store(false)
 	c.initialConnected.Store(false)
+
+	if c.emittedPosted != nil {
+		c.emittedPosted.Purge()
+	}
+
 	c.loginCancel = nil
 	c.stopCleanup = nil
 	c.Ctx = nil

@@ -1,6 +1,7 @@
 package whatsapp
 
 import (
+	"errors"
 	"slices"
 	"time"
 
@@ -50,7 +51,8 @@ func (w *WhatsApp) dispatchClientMessage(msg *whatsappclient.Message) {
 	case whatsappclient.EventTyping:
 		w.handleTyping(msg)
 	case whatsappclient.EventContactUpdate:
-		w.rebuildNicks()
+		changedUsers := w.rebuildNicks()
+		w.emitUpdatedUsers(changedUsers)
 	case whatsappclient.EventGroupUpdate:
 		w.handleGroupUpdate(msg)
 	case whatsappclient.EventConnected:
@@ -69,18 +71,26 @@ func (w *WhatsApp) dispatchClientMessage(msg *whatsappclient.Message) {
 }
 
 func (w *WhatsApp) handleConnected() {
-	if w.ctx.Err() != nil || w.authExpired.Load() {
+	if w.loggedOut.Load() || w.ctx.Err() != nil || w.authExpired.Load() {
 		return
 	}
 
 	w.connected.Store(true)
 
 	if w.reconnectRefreshGroups.Swap(false) && w.wc != nil {
-		go w.wc.RefreshGroups(w.ctx)
+		w.goTracked(func() {
+			w.wc.RefreshGroups(w.ctx)
+		})
 	}
 }
 
 func (w *WhatsApp) handleDisconnected(err error) {
+	if errors.Is(err, whatsappclient.ErrAuthExpired) || errors.Is(err, whatsappclient.ErrClientOutdated) {
+		w.handleAuthExpired(err)
+
+		return
+	}
+
 	w.connected.Store(false)
 	w.reconnectSyncNeeded.Store(true)
 	w.reconnectRefreshGroups.Store(true)
@@ -89,6 +99,10 @@ func (w *WhatsApp) handleDisconnected(err error) {
 }
 
 func (w *WhatsApp) sendEvent(ev *bridge.Event) {
+	if w.eventChan == nil || w.loggedOut.Load() {
+		return
+	}
+
 	select {
 	case w.eventChan <- ev:
 	case <-w.done:
@@ -131,10 +145,16 @@ func (w *WhatsApp) handleGroupUpdate(msg *whatsappclient.Message) {
 	}
 
 	prev := w.swapGroupSnapshot(g)
-	renamed := w.rebuildNames()
+	renamed, changedUsers := w.rebuildNamesWithDiff()
 
 	isNew := prev == nil
 	if isNew {
+		if w.evictGroupIfRemoved(g, renamed) {
+			w.emitUpdatedUsers(changedUsers)
+
+			return
+		}
+
 		prev = &whatsappclient.Group{}
 	}
 
@@ -152,9 +172,21 @@ func (w *WhatsApp) handleGroupUpdate(msg *whatsappclient.Message) {
 	w.emitGroupMembershipDiff(g.ID, actor, prev.Members, g.Members)
 
 	if w.evictGroupIfRemoved(g, renamed) {
+		w.emitUpdatedUsers(changedUsers)
+
 		return
 	}
 
+	w.emitGroupMetadataUpdates(msg, prev, g, isNew, displacedEmitted, renamed)
+	w.emitUpdatedUsers(changedUsers)
+}
+
+func (w *WhatsApp) emitGroupMetadataUpdates(
+	msg *whatsappclient.Message,
+	prev, g *whatsappclient.Group,
+	isNew, displacedEmitted bool,
+	renamed []string,
+) {
 	if prev.Description != g.Description {
 		w.sendEvent(&bridge.Event{
 			Type: "channel_topic",
@@ -233,6 +265,7 @@ func mergeUniqueStrings(a, b []string) []string {
 
 func (w *WhatsApp) emitGroupMembershipDiff(groupID string, actor *bridge.UserInfo, oldMembers, newMembers []string) {
 	added, removed := diffGroupMembers(oldMembers, newMembers)
+	now := time.Now().UnixMilli()
 
 	if len(added) > 0 {
 		users := w.resolveUserInfos(added)
@@ -243,6 +276,7 @@ func (w *WhatsApp) emitGroupMembershipDiff(groupID string, actor *bridge.UserInf
 					Adder:     actor,
 					Added:     users,
 					ChannelID: groupID,
+					CreateAt:  now,
 				},
 			})
 		}
@@ -257,6 +291,24 @@ func (w *WhatsApp) emitGroupMembershipDiff(groupID string, actor *bridge.UserInf
 					Remover:   actor,
 					Removed:   users,
 					ChannelID: groupID,
+					CreateAt:  now,
+				},
+			})
+		}
+	}
+}
+
+func (w *WhatsApp) emitUpdatedUsers(jids []string) {
+	if w.wc == nil || !w.initialLoginDone.Load() || w.loggedOut.Load() {
+		return
+	}
+
+	for _, jid := range jids {
+		if u := w.GetUser(w.ctx, jid); u != nil {
+			w.sendEvent(&bridge.Event{
+				Type: "user_updated",
+				Data: &bridge.UserUpdateEvent{
+					User: u,
 				},
 			})
 		}
@@ -328,6 +380,7 @@ func (w *WhatsApp) rehydrateRenamedChannel(g *whatsappclient.Group) {
 			Data: &bridge.ChannelAddEvent{
 				Added:     users,
 				ChannelID: g.ID,
+				CreateAt:  time.Now().UnixMilli(),
 			},
 		})
 	}
