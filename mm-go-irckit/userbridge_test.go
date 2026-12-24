@@ -77,11 +77,28 @@ func (b *replayTestBridge) BridgeConfig() *config.BridgeConfig {
 		return &config.BridgeConfig{}
 	}
 
-	if b.protocol == serviceMatrix {
-		return &b.cfg.Current().Matrix.Bridge
-	}
+	rc := b.cfg.Current()
 
-	return &b.cfg.Current().Mattermost.Bridge
+	switch b.protocol {
+	case serviceMatrix:
+		return &rc.Matrix.Bridge
+	case serviceSlack:
+		return &rc.Slack.Bridge
+	case serviceGoogleChat:
+		return &rc.GoogleChat.Bridge
+	case serviceMsTeams:
+		return &rc.MSTeams.Bridge
+	case serviceRocketChat:
+		return &rc.RocketChat.Bridge
+	case serviceSignal:
+		return &rc.Signal.Bridge
+	case serviceWhatsApp:
+		return &rc.WhatsApp.Bridge
+	case serviceMastodon:
+		return &rc.Mastodon.Bridge
+	default:
+		return &rc.Mattermost.Bridge
+	}
 }
 
 func (b *replayTestBridge) FormatterConfig() *config.FormatterConfig {
@@ -6833,5 +6850,113 @@ func TestLogExcludeUsersOutboundAndEvents(t *testing.T) {
 			Type: "channel_message",
 			Data: &bridge.ChannelMessageEvent{Sender: &bridge.UserInfo{Nick: "alice", User: "u-alice"}},
 		}))
+	})
+
+	t.Run("all nine bridges match canonical user IDs and usernames on outbound wire logs", func(t *testing.T) {
+		cases := []struct {
+			protocol string
+			exclude  string
+			sender   bridge.UserInfo
+		}{
+			{
+				protocol: serviceMattermost,
+				exclude:  "is-flux-bot",
+				sender:   bridge.UserInfo{Nick: "FluxBot", Username: "is-flux-bot", User: "55n7z5xprfrj5qza7m1rqj7zpe", Host: "chat.example"},
+			},
+			{
+				protocol: serviceMatrix,
+				exclude:  "@ci-bot:example.org",
+				sender:   bridge.UserInfo{Nick: "ci-bot/example.org", Username: "@ci-bot:example.org", User: "@ci-bot:example.org", Ident: "ci-bot", Host: "example.org"},
+			},
+			{
+				protocol: serviceGoogleChat,
+				exclude:  "users/12345",
+				sender:   bridge.UserInfo{Nick: "GChatBot", Username: "GChatBot", User: "users/12345", Host: "chat.google.com"},
+			},
+			{
+				protocol: serviceSignal,
+				exclude:  "+15559876543",
+				sender:   bridge.UserInfo{Nick: "SignalBot", Username: "+15559876543", User: "aci-uuid-1", Ident: "aci-uuid-1", Host: "signal.org"},
+			},
+			{
+				protocol: serviceMastodon,
+				exclude:  "bot@mastodon.social",
+				sender:   bridge.UserInfo{Nick: "bot/mastodon.social", Username: "bot", User: "bot@mastodon.social", Ident: "bot", Host: "mastodon.social"},
+			},
+			{
+				protocol: serviceWhatsApp,
+				exclude:  "15551234567@s.whatsapp.net",
+				sender:   bridge.UserInfo{Nick: "WhatsAppBot", Username: "+15551234567", User: "15551234567@s.whatsapp.net", Ident: "15551234567", Host: "whatsapp.net"},
+			},
+			{
+				protocol: serviceSlack,
+				exclude:  "deploy-bot",
+				sender:   bridge.UserInfo{Nick: "DeployBot", Username: "deploy-bot", User: "U_DEPLOY", Host: "slack.com"},
+			},
+			{
+				protocol: serviceMsTeams,
+				exclude:  "8:orgid:abc-123",
+				sender:   bridge.UserInfo{Nick: "TeamsBot", Username: "TeamsBot", User: "8:orgid:abc-123", Ident: "abc123", Host: "teams.microsoft.com"},
+			},
+			{
+				protocol: serviceRocketChat,
+				exclude:  "rc-noisy-bot",
+				sender:   bridge.UserInfo{Nick: "RCBot", Username: "rc-noisy-bot", User: "rc-uid-1", Host: "rc.example"},
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.protocol, func(t *testing.T) {
+				br := &replayTestBridge{
+					protocol: tc.protocol,
+					channels: []*bridge.ChannelInfo{{ID: "ch1", Name: "ops"}},
+				}
+				tomlCfg := fmt.Sprintf("[%s]\nLogExcludeUsers = [%q]\n", tc.protocol, tc.exclude)
+				u, rc := newRecordingTestUserBridge(t, tomlCfg, br)
+				u.setBridgeLocked(br)
+
+				ch := u.Srv.Channel("ch1")
+
+				err := ch.Join(u)
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				_ = rc.take()
+
+				var logBuf bytes.Buffer
+
+				l := logrus.New()
+				l.SetOutput(&logBuf)
+				l.SetLevel(logrus.TraceLevel)
+				SetLogger(logrus.NewEntry(l))
+
+				senderCopy := tc.sender
+				ev := &bridge.ChannelMessageEvent{
+					ChannelID:   "ch1",
+					ChannelType: "O",
+					Sender:      &senderCopy,
+					Text:        "noisy message from " + tc.protocol,
+					MessageID:   "msg-1",
+				}
+				u.handleChannelMessageEvent(br, 0, ev)
+
+				assert.Contains(t, rc.take(), "noisy message from "+tc.protocol)
+				assert.Empty(t, logBuf.String())
+
+				// Non-excluded user on the same bridge is still logged.
+				otherEv := &bridge.ChannelMessageEvent{
+					ChannelID:   "ch1",
+					ChannelType: "O",
+					Sender:      &bridge.UserInfo{Nick: "alice", Username: "alice", User: "u-alice", Host: "chat.example"},
+					Text:        "normal message from " + tc.protocol,
+					MessageID:   "msg-2",
+				}
+				u.handleChannelMessageEvent(br, 0, otherEv)
+
+				assert.Contains(t, rc.take(), "normal message from "+tc.protocol)
+				assert.Contains(t, logBuf.String(), "normal message from "+tc.protocol)
+			})
+		}
 	})
 }

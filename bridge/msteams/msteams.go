@@ -1637,7 +1637,9 @@ func (m *MSTeams) SendTyping(ctx context.Context, channelName string) {
 		return
 	}
 
-	logger.Tracef("Sending +typing: %s (%s)", channelName, convID)
+	if strings.HasPrefix(channelName, "#") || !rc.MSTeams.Bridge.IsLogExcludedUser(channelName, convID) {
+		logger.Tracef("Sending +typing: %s (%s)", channelName, convID)
+	}
 
 	_ = m.mc.SendTyping(ctx, convID)
 }

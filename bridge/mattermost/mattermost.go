@@ -1020,7 +1020,9 @@ func (m *Mattermost) SendTyping(ctx context.Context, channelName string) {
 		return
 	}
 
-	logger.Tracef("Sending +typing: %s (%s)", channelName, channelID)
+	if isChannel || !m.isLogExcludedUser(lookupName) {
+		logger.Tracef("Sending +typing: %s (%s)", channelName, channelID)
+	}
 
 	_ = m.mc.WsSendTypingContext(ctx, channelID, "")
 }
@@ -2438,7 +2440,7 @@ func (m *Mattermost) wsActionPostSkip(ctx context.Context, data *model.Post, rms
 	if data.RootId != "" {
 		msgID = data.RootId
 		if !rc.Mattermost.HideReplies {
-			cachedRoot, err := m.getCachedPostInfo(ctx, data.RootId, shortenMsgLen, "@", useUnicode, logger)
+			cachedRoot, err := m.getCachedPostInfo(ctx, data.RootId, shortenMsgLen, "@", useUnicode, m.isLogExcludedUserID(data.UserId), logger)
 			if err == nil {
 				sbSuffix.WriteString(cachedRoot.ReplyMsg)
 			}
@@ -2467,13 +2469,13 @@ func (m *Mattermost) wsActionPostSkip(ctx context.Context, data *model.Post, rms
 	return true
 }
 
-func (m *Mattermost) getCachedPostInfo(ctx context.Context, postID string, newLen int, uncounted string, unicode bool, logger *logrus.Entry) (CachedPost, error) {
+func (m *Mattermost) getCachedPostInfo(ctx context.Context, postID string, newLen int, uncounted string, unicode bool, logExcluded bool, logger *logrus.Entry) (CachedPost, error) {
 	rc := m.cfg.Current()
 
 	// Search and use cached reply if it exists.
 	// None found, so we'll need to create one and save it for future uses.
 	if cp, ok := m.msgParentCache.Get(postID); ok {
-		logger.Tracef("Found saved reply for parent post %s, using:%s", postID, cp.ReplyMsg)
+		traceUnlessExcludedf(logExcluded, logger, "Found saved reply for parent post %s, using:%s", postID, cp.ReplyMsg)
 		return cp, nil
 	}
 
@@ -2523,7 +2525,7 @@ func (m *Mattermost) getCachedPostInfo(ctx context.Context, postID string, newLe
 		ReplyMsg: " (re @" + parentUser.Nick + ": " + parentMessage + ")",
 	}
 
-	logger.Tracef("Created cached post info for %s: %s", postID, cp.ReplyMsg)
+	traceUnlessExcludedf(logExcluded, logger, "Created cached post info for %s: %s", postID, cp.ReplyMsg)
 	m.msgParentCache.Add(postID, cp)
 
 	return cp, nil
@@ -2733,7 +2735,9 @@ func (m *Mattermost) handleWsActionPost(ctx context.Context, rmsg *model.WebSock
 		addedUserID, _ := data.GetProps()["addedUserId"].(string)
 		switch {
 		case data.UserId != myUser && addedUserID != myUser:
-			logger.Tracef("Skipping channel sync because user %s joined/left, not us.", data.UserId)
+			if !postLogExcluded {
+				logger.Tracef("Skipping channel sync because user %s joined/left, not us.", data.UserId)
+			}
 		case data.Type == model.PostTypeLeaveChannel:
 			logger.Tracef("Left channel %s, skipping full channel sync", data.ChannelId)
 		default:
@@ -3300,7 +3304,7 @@ func (m *Mattermost) handleReactionEvent(ctx context.Context, rmsg *model.WebSoc
 
 	parentID := reaction.PostId
 	// Fetch the post being reacted to (hits cache if already seen)
-	cachedPost, err := m.getCachedPostInfo(ctx, reaction.PostId, rc.Mattermost.ShortenRepliesTo, "@", rc.Mattermost.Formatter.Unicode, logger)
+	cachedPost, err := m.getCachedPostInfo(ctx, reaction.PostId, rc.Mattermost.ShortenRepliesTo, "@", rc.Mattermost.Formatter.Unicode, m.isLogExcludedUserID(reaction.UserId), logger)
 	if err == nil {
 		parentUser = cachedPost.ParentUser
 
@@ -3750,7 +3754,10 @@ func (m *Mattermost) formatMessage(ctx context.Context, data *model.Post, eventT
 	var sbSuffix strings.Builder
 
 	if !rc.Mattermost.HideReplies && data.RootId != "" {
-		cachedRoot, err := m.getCachedPostInfo(ctx, data.RootId, rc.Mattermost.ShortenRepliesTo, "@", useUnicode, logger)
+		overrideUsername, _ := data.GetProps()["override_username"].(string)
+		postLogExcluded := m.isLogExcludedUser(overrideUsername) || m.isLogExcludedUserID(data.UserId)
+
+		cachedRoot, err := m.getCachedPostInfo(ctx, data.RootId, rc.Mattermost.ShortenRepliesTo, "@", useUnicode, postLogExcluded, logger)
 		if err != nil {
 			logger.Errorf("Unable to get parent post for %#v", data)
 		} else {

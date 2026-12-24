@@ -1273,10 +1273,10 @@ func (u *User) isLogExcludedOutbound(msg *irc.Message) bool {
 	}
 
 	if baseNick, _, hasChan := strings.Cut(nick, "/#"); hasChan {
-		return brCfg.IsLogExcludedUser(nick, baseNick, user)
+		return brCfg.IsLogExcludedUser(nick, baseNick, user) || u.isLogExcludedAlias(brCfg, nick, baseNick, user)
 	}
 
-	return brCfg.IsLogExcludedUser(nick, user)
+	return brCfg.IsLogExcludedUser(nick, user) || u.isLogExcludedAlias(brCfg, nick, user)
 }
 
 func (u *User) logOutboundMessage(msg *irc.Message) {

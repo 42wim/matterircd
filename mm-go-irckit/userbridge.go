@@ -113,6 +113,11 @@ func (m *ctxMutex) Unlock() {
 	<-m.sem()
 }
 
+type logExcludeAliasCache struct {
+	brCfg   *config.BridgeConfig
+	aliases map[string]struct{}
+}
+
 type UserBridge struct {
 	Srv          Server
 	Credentials  bridge.Credentials
@@ -127,6 +132,9 @@ type UserBridge struct {
 	antiIdleWake chan struct{}
 	quitting     atomic.Bool
 	connState    atomic.Int32
+
+	logExcludeMu      sync.Mutex
+	logExcludeAliases atomic.Pointer[logExcludeAliasCache]
 
 	connMu                 sync.Mutex
 	connectedSince         time.Time
@@ -2639,7 +2647,10 @@ func (u *User) updateUserFromInfo(info *bridge.UserInfo) *User {
 	info.Ghost = true
 
 	if ghost, ok := u.Srv.HasUserID(info.User); ok {
-		return u.applyGhostUpdate(ghost, info)
+		updated := u.applyGhostUpdate(ghost, info)
+		u.trackLogExcludedUser(updated, info)
+
+		return updated
 	}
 
 	ghost := NewUser(nil)
@@ -2649,13 +2660,19 @@ func (u *User) updateUserFromInfo(info *bridge.UserInfo) *User {
 	if srv, ok := u.Srv.(*server); ok {
 		canonical := srv.addOrGetGhost(ghost)
 		if canonical != ghost {
-			return u.applyGhostUpdate(canonical, info)
+			updated := u.applyGhostUpdate(canonical, info)
+			u.trackLogExcludedUser(updated, info)
+
+			return updated
 		}
+
+		u.trackLogExcludedUser(canonical, info)
 
 		return canonical
 	}
 
 	u.Srv.Add(ghost)
+	u.trackLogExcludedUser(ghost, info)
 
 	return ghost
 }
@@ -2667,12 +2684,16 @@ func (u *User) createUserFromInfo(info *bridge.UserInfo) *User {
 
 	uUser := u.getUser()
 	if info.Me || (uUser != "" && info.User == uUser) {
+		u.trackLogExcludedUser(u, info)
+
 		return u
 	}
 
 	info.Ghost = true
 
 	if ghost, ok := u.Srv.HasUserID(info.User); ok {
+		u.trackLogExcludedUser(ghost, info)
+
 		return ghost
 	}
 
@@ -2685,10 +2706,14 @@ func (u *User) createUserFromInfo(info *bridge.UserInfo) *User {
 	}
 
 	if srv, ok := u.Srv.(*server); ok {
-		return srv.addOrGetGhost(ghost)
+		canonical := srv.addOrGetGhost(ghost)
+		u.trackLogExcludedUser(canonical, info)
+
+		return canonical
 	}
 
 	u.Srv.Add(ghost)
+	u.trackLogExcludedUser(ghost, info)
 
 	return ghost
 }
@@ -5404,11 +5429,125 @@ func (u *User) prefixContextFor(br bridge.Bridger, channelID, messageID, parentI
 // currentBridge returns the bridge we're logged in to, nil when we're not.
 func (u *User) setBridgeLocked(br bridge.Bridger) {
 	u.br = br
+	u.logExcludeAliases.Store(nil)
+
 	if br == nil {
 		u.activeBridge.Store(nil)
 	} else {
 		u.activeBridge.Store(&br)
 	}
+}
+
+// trackLogExcludedUser records a user's IRC nick and wire ident when any of its
+// bridge identifiers match LogExcludeUsers so lock-free outbound wire logging
+// also suppresses users excluded by canonical ID (e.g. Matrix MXID, WhatsApp
+// JID, Signal ACI, MS Teams MRI) or Username (e.g. under PreferNickname).
+func (u *User) trackLogExcludedUser(ghost *User, info *bridge.UserInfo) {
+	if u == nil || u.UserBridge == nil || ghost == nil {
+		return
+	}
+
+	br := u.currentBridgeLockFree()
+	if br == nil {
+		return
+	}
+
+	brCfg := br.BridgeConfig()
+	if !brCfg.HasLogExcludeUsers() {
+		return
+	}
+
+	nick := ghost.getNick()
+	ident := ghost.getIdent()
+	matched := isLogExcludedUserInfo(brCfg, info) ||
+		brCfg.IsLogExcludedUser(nick, ghost.getUsername(), ghost.getUser(), ident)
+
+	if !matched {
+		return
+	}
+
+	lowerNick := strings.ToLower(nick)
+	lowerIdent := strings.ToLower(ident)
+
+	if u.hasLogExcludedAliases(brCfg, lowerNick, lowerIdent) {
+		return
+	}
+
+	u.storeLogExcludedAliases(brCfg, lowerNick, lowerIdent)
+}
+
+func (u *User) hasLogExcludedAliases(brCfg *config.BridgeConfig, lowerNick, lowerIdent string) bool {
+	cur := u.logExcludeAliases.Load()
+	if cur == nil || cur.brCfg != brCfg {
+		return false
+	}
+
+	if lowerNick != "" {
+		if _, ok := cur.aliases[lowerNick]; !ok {
+			return false
+		}
+	}
+
+	if lowerIdent != "" {
+		if _, ok := cur.aliases[lowerIdent]; !ok {
+			return false
+		}
+	}
+
+	return true
+}
+
+func (u *User) storeLogExcludedAliases(brCfg *config.BridgeConfig, lowerNick, lowerIdent string) {
+	u.logExcludeMu.Lock()
+	defer u.logExcludeMu.Unlock()
+
+	cur := u.logExcludeAliases.Load()
+
+	var next map[string]struct{}
+	if cur != nil && cur.brCfg == brCfg {
+		next = make(map[string]struct{}, len(cur.aliases)+2)
+		for k := range cur.aliases {
+			next[k] = struct{}{}
+		}
+	} else {
+		next = make(map[string]struct{}, 2)
+	}
+
+	if lowerNick != "" {
+		next[lowerNick] = struct{}{}
+	}
+
+	if lowerIdent != "" {
+		next[lowerIdent] = struct{}{}
+	}
+
+	u.logExcludeAliases.Store(&logExcludeAliasCache{
+		brCfg:   brCfg,
+		aliases: next,
+	})
+}
+
+func (u *User) isLogExcludedAlias(brCfg *config.BridgeConfig, ids ...string) bool {
+	if u == nil || u.UserBridge == nil || brCfg == nil {
+		return false
+	}
+
+	cur := u.logExcludeAliases.Load()
+	if cur == nil || cur.brCfg != brCfg || len(cur.aliases) == 0 {
+		return false
+	}
+
+	for _, id := range ids {
+		if id == "" {
+			continue
+		}
+
+		if _, ok := cur.aliases[strings.ToLower(id)]; ok {
+			return true
+		}
+	}
+
+	return false
 }
 
 func (u *User) currentBridgeLockFree() bridge.Bridger {

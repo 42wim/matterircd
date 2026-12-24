@@ -609,7 +609,7 @@ LogExcludeUsers = ["slack-ci-bot"]
 
 	rc := cfg.Current()
 
-	// [bridge] overrides [common] and applies to all bridges including Mastodon.
+	// [bridge] overrides [common] and applies to all 9 bridges.
 	assert.True(t, rc.Mattermost.Bridge.HasLogExcludeUsers())
 	assert.True(t, rc.Mattermost.Bridge.IsLogExcludedUser("is-flux-bot"))
 	assert.True(t, rc.Mattermost.Bridge.IsLogExcludedUser("IS-FLUX-BOT"))
@@ -617,7 +617,12 @@ LogExcludeUsers = ["slack-ci-bot"]
 	assert.False(t, rc.Mattermost.Bridge.IsLogExcludedUser("is-flux-bot2"))
 	assert.False(t, rc.Mattermost.Bridge.IsLogExcludedUser("flux-bot"))
 	assert.False(t, rc.Mattermost.Bridge.IsLogExcludedUser("common-bot"))
+	assert.True(t, rc.GoogleChat.Bridge.IsLogExcludedUser("is-flux-bot"))
+	assert.True(t, rc.Signal.Bridge.IsLogExcludedUser("is-flux-bot"))
 	assert.True(t, rc.Mastodon.Bridge.IsLogExcludedUser("is-flux-bot"))
+	assert.True(t, rc.WhatsApp.Bridge.IsLogExcludedUser("is-flux-bot"))
+	assert.True(t, rc.MSTeams.Bridge.IsLogExcludedUser("is-flux-bot"))
+	assert.True(t, rc.RocketChat.Bridge.IsLogExcludedUser("is-flux-bot"))
 
 	// Explicit empty override clears inherited list; protocol-specific list replaces it.
 	assert.False(t, rc.Matrix.Bridge.HasLogExcludeUsers())

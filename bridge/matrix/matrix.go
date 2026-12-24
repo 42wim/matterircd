@@ -726,7 +726,7 @@ func (m *Matrix) handleMessage(msg *matrixclient.Message, echo, direct bool, pee
 
 	mxCfg := m.cfg.Matrix()
 	if !mxCfg.HideReplies && msg.ParentID != "" {
-		message, err := m.addParentMsg(m.ctx, msg.RoomID, msg.ParentID, text, mxCfg.ShortenRepliesTo, "@")
+		message, err := m.addParentMsg(m.ctx, msg.RoomID, msg.ParentID, text, mxCfg.ShortenRepliesTo, "@", m.isLogExcludedUserInfo(ghost))
 		if err != nil {
 			logger.Errorf("Unable to get parent post for %s: %s", msg.EventID, err)
 		}
@@ -834,7 +834,7 @@ func (m *Matrix) handleReaction(r *matrixclient.Reaction, direct bool, peer id.U
 
 	mxCfg := m.cfg.Matrix()
 	if !mxCfg.HideReplies {
-		message, err := m.addParentMsg(m.ctx, r.RoomID, r.ParentID, text, mxCfg.ShortenRepliesTo, "@")
+		message, err := m.addParentMsg(m.ctx, r.RoomID, r.ParentID, text, mxCfg.ShortenRepliesTo, "@", m.isLogExcludedUserInfo(ghost))
 		if err != nil {
 			logger.Errorf("Unable to get parent post for %s: %s", r.ParentID, err)
 		} else {
@@ -1068,11 +1068,17 @@ func (m *Matrix) MsgUser(ctx context.Context, userID, text string) (string, erro
 }
 
 func (m *Matrix) MsgUserThread(ctx context.Context, userID, parentID, text string) (string, error) {
-	logger.Debugf("sending message '%s' '%s' '%s'", userID, parentID, text)
-
 	uid, ok := m.resolveUserID(userID)
 	if !ok {
+		if !m.isLogExcludedUser(userID) {
+			logger.Debugf("sending message '%s' '%s' '%s'", userID, parentID, text)
+		}
+
 		return "", errors.New("unknown user " + userID)
+	}
+
+	if !m.isLogExcludedUser(userID, uid.String()) {
+		logger.Debugf("sending message '%s' '%s' '%s'", userID, parentID, text)
 	}
 
 	roomID := m.mc.DirectRoom(uid)
@@ -1109,11 +1115,17 @@ func (m *Matrix) MsgUserThread(ctx context.Context, userID, parentID, text strin
 }
 
 func (m *Matrix) MsgUserQuote(ctx context.Context, userID, threadID, quotedPostID string, threaded bool, text string) (string, string, error) {
-	logger.Debugf("msguserquote: sending quoted reply '%s' '%s' '%s' (threaded=%v) '%s'", userID, threadID, quotedPostID, threaded, text)
-
 	uid, ok := m.resolveUserID(userID)
 	if !ok {
+		if !m.isLogExcludedUser(userID) {
+			logger.Debugf("msguserquote: sending quoted reply '%s' '%s' '%s' (threaded=%v) '%s'", userID, threadID, quotedPostID, threaded, text)
+		}
+
 		return "", "", errors.New("unknown user " + userID)
+	}
+
+	if !m.isLogExcludedUser(userID, uid.String()) {
+		logger.Debugf("msguserquote: sending quoted reply '%s' '%s' '%s' (threaded=%v) '%s'", userID, threadID, quotedPostID, threaded, text)
 	}
 
 	roomID := m.mc.DirectRoom(uid)
@@ -1224,7 +1236,7 @@ func (m *Matrix) recordSentWithRoom(ctx context.Context, channelID string, roomI
 	}
 
 	if !m.cfg.Matrix().HideReplies && roomID != "" {
-		parentMsg, err := m.addParentMsg(ctx, roomID, id.EventID(parentID), summary, m.cfg.Matrix().ShortenRepliesTo, "@")
+		parentMsg, err := m.addParentMsg(ctx, roomID, id.EventID(parentID), summary, m.cfg.Matrix().ShortenRepliesTo, "@", m.isLogExcludedUser(name))
 		if err != nil {
 			logger.Errorf("recordSent: unable to get parent post for %s: %s", parentID, err)
 		} else {
@@ -1983,12 +1995,30 @@ func (m *Matrix) messageType(text string) string {
 	return ""
 }
 
+func (m *Matrix) isLogExcludedUser(ids ...string) bool {
+	if m == nil || m.cfg == nil {
+		return false
+	}
+
+	return m.cfg.Current().Matrix.Bridge.IsLogExcludedUser(ids...)
+}
+
+func (m *Matrix) isLogExcludedUserInfo(info *bridge.UserInfo) bool {
+	if info == nil {
+		return false
+	}
+
+	return m.isLogExcludedUser(info.Nick, info.Username, info.User, info.Ident)
+}
+
 //nolint:unparam
-func (m *Matrix) addParentMsg(ctx context.Context, roomID id.RoomID, parentID id.EventID, msg string, newLen int, uncounted string) (string, error) {
+func (m *Matrix) addParentMsg(ctx context.Context, roomID id.RoomID, parentID id.EventID, msg string, newLen int, uncounted string, logExcluded bool) (string, error) {
 	// Search and use cached reply if it exists.
 	replyMessage, ok := m.msgParentCache.Get(parentID)
 	if ok {
-		logger.Debugf("Found saved reply for parent post %s, using:%s", parentID, replyMessage)
+		if !logExcluded {
+			logger.Debugf("Found saved reply for parent post %s, using:%s", parentID, replyMessage)
+		}
 
 		return strings.TrimRight(msg, "\n") + replyMessage, nil
 	}
@@ -1999,7 +2029,10 @@ func (m *Matrix) addParentMsg(ctx context.Context, roomID id.RoomID, parentID id
 		return msg, err
 	}
 
-	logger.Debugf("Created reply for parent post %s:%s", parentID.String(), replyMessage)
+	if !logExcluded {
+		logger.Debugf("Created reply for parent post %s:%s", parentID.String(), replyMessage)
+	}
+
 	m.msgParentCache.Add(parentID, replyMessage)
 
 	return strings.TrimRight(msg, "\n") + replyMessage, nil

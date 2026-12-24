@@ -1566,7 +1566,9 @@ func (g *GoogleChat) SendTyping(ctx context.Context, channelName string) {
 		return
 	}
 
-	logger.Tracef("Sending +typing: %s (%s)", channelName, convID)
+	if strings.HasPrefix(channelName, "#") || !rc.GoogleChat.Bridge.IsLogExcludedUser(channelName, convID) {
+		logger.Tracef("Sending +typing: %s (%s)", channelName, convID)
+	}
 
 	err := g.gc.SendTyping(ctx, convID, topicID)
 	if err != nil {

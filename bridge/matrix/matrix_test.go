@@ -1,6 +1,7 @@
 package matrix
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -25,6 +26,7 @@ import (
 
 	lru "github.com/hashicorp/golang-lru/v2"
 	"github.com/matterbridge/matrixclient"
+	"github.com/sirupsen/logrus"
 	"github.com/spf13/pflag"
 	"github.com/stretchr/testify/assert"
 )
@@ -1271,4 +1273,65 @@ func TestMatrixPingNilClientGuard(t *testing.T) {
 
 	err := m.Ping(t.Context())
 	assert.Error(t, err)
+}
+
+func TestMatrixLogExcludeUsers(t *testing.T) {
+	cfg := loadTestConfig(t, "[matrix]\nLogExcludeUsers = [\"@ci-bot:example.org\"]\n")
+
+	parentCache, err := lru.New[id.EventID, string](16)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	parentCache.Add("$parent1", " (re @alice: hello)")
+
+	m := &Matrix{
+		cfg:            cfg,
+		msgParentCache: parentCache,
+	}
+
+	prevLogger := logger
+
+	var logBuf bytes.Buffer
+
+	testLog := newLogger()
+	testLog.Logger.SetOutput(&logBuf)
+	testLog.Logger.SetLevel(logrus.DebugLevel)
+	logger = testLog
+
+	t.Cleanup(func() {
+		logger = prevLogger
+	})
+
+	excludedBot := &bridge.UserInfo{
+		Nick:     "ci-bot/example.org",
+		Username: "@ci-bot:example.org",
+		User:     "@ci-bot:example.org",
+		Ident:    "ci-bot",
+	}
+	assert.True(t, m.isLogExcludedUserInfo(excludedBot))
+
+	out, err := m.addParentMsg(t.Context(), "!room1:example.org", "$parent1", "noisy reply", 0, "@", m.isLogExcludedUserInfo(excludedBot))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	assert.Equal(t, "noisy reply (re @alice: hello)", out)
+	assert.Empty(t, logBuf.String())
+
+	normalUser := &bridge.UserInfo{
+		Nick:     "alice",
+		Username: "@alice:example.org",
+		User:     "@alice:example.org",
+		Ident:    "alice",
+	}
+	assert.False(t, m.isLogExcludedUserInfo(normalUser))
+
+	out, err = m.addParentMsg(t.Context(), "!room1:example.org", "$parent1", "hello reply", 0, "@", m.isLogExcludedUserInfo(normalUser))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	assert.Equal(t, "hello reply (re @alice: hello)", out)
+	assert.Contains(t, logBuf.String(), "Found saved reply for parent post $parent1")
 }
