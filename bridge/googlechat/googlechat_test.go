@@ -452,3 +452,56 @@ func TestGoogleChatPingProtocolRouting(t *testing.T) {
 		}
 	}
 }
+
+func TestGoogleChatGetChannelUsersRespectsContextCancelAndTopicSync(t *testing.T) {
+	evCh := make(chan *bridge.Event, 4)
+	cfg := loadTestGoogleChatConfig(t, "")
+
+	gc := googlechatclient.New(googlechatclient.Credentials{})
+	gc.User = &googlechatclient.User{ID: "me-1", DisplayName: "Me"}
+
+	g := &GoogleChat{
+		gc:        gc,
+		cfg:       cfg,
+		ctx:       t.Context(),
+		done:      make(chan struct{}),
+		eventChan: evCh,
+		chanByID:  make(map[string]string),
+		idByChan:  make(map[string]string),
+		nickByID:  make(map[string]string),
+		idByNick:  make(map[string]string),
+	}
+
+	canceledCtx, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	users, err := g.GetChannelUsers(canceledCtx, "space-missing")
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+
+	assert.Nil(t, users)
+
+	// Mark client aborted so ensureConversationSynced short-circuits without network I/O
+	// while verifying handleTopicChange runs ensureConversationSynced and emits channel_topic.
+	_ = gc.Logout(t.Context())
+
+	g.handleTopicChange(&googlechatclient.Message{
+		Channel: "space-topic",
+		UserID:  "u1",
+		Topic:   "updated topic",
+	})
+
+	select {
+	case ev := <-evCh:
+		assert.Equal(t, "channel_topic", ev.Type)
+
+		topicEv, ok := ev.Data.(*bridge.ChannelTopicEvent)
+		if assert.True(t, ok) {
+			assert.Equal(t, "space-topic", topicEv.ChannelID)
+			assert.Equal(t, "updated topic", topicEv.Text)
+		}
+	default:
+		t.Fatal("expected channel_topic event")
+	}
+}

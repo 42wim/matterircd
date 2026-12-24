@@ -26,6 +26,7 @@ const (
 	protoFocusBackground = 2
 	protoInteractive     = 1
 
+	protoMembershipInvited    = 1
 	protoMembershipJoined     = 2
 	protoMembershipNotAMember = 3
 

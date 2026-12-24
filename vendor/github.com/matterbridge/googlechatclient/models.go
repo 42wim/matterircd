@@ -166,17 +166,18 @@ type ReactionEvent struct {
 
 // Conversation represents a Google Chat Space, 1:1 DM, or Group DM.
 type Conversation struct {
-	ID           string
-	IsDMGroup    bool
-	Type         ConversationType
-	DisplayName  string
-	Topic        string
-	Members      []string
-	Admins       []string
-	LastPostAt   int64
-	LastViewedAt int64
-	IsPrivate    bool
-	IsHidden     bool
+	ID              string
+	IsDMGroup       bool
+	Type            ConversationType
+	DisplayName     string
+	Topic           string
+	Members         []string
+	Admins          []string
+	LastPostAt      int64
+	LastViewedAt    int64
+	MembershipState int32
+	IsPrivate       bool
+	IsHidden        bool
 }
 
 // User represents a resolved Google Chat user profile.

@@ -491,6 +491,55 @@ func TestReplayDoesNotCreatePhantomChannel(t *testing.T) {
 	assert.False(t, exists)
 }
 
+type nonMemberCountingBridge struct {
+	*replayTestBridge
+
+	getUsersCalls   atomic.Int32
+	getUserIDsCalls atomic.Int32
+}
+
+func (b *nonMemberCountingBridge) IsChannelMember(_ string) bool {
+	return false
+}
+
+func (b *nonMemberCountingBridge) GetChannelUsers(_ context.Context, _ string) ([]*bridge.UserInfo, error) {
+	b.getUsersCalls.Add(1)
+
+	return nil, nil
+}
+
+func (b *nonMemberCountingBridge) GetChannelUserIDs(_ context.Context, _ string) ([]string, error) {
+	b.getUserIDsCalls.Add(1)
+
+	return nil, nil
+}
+
+func TestUnjoinedIncomingEventsSkipSyncChannelFor(t *testing.T) {
+	br := &nonMemberCountingBridge{
+		replayTestBridge: &replayTestBridge{protocol: serviceMattermost},
+	}
+
+	u, _ := newRecordingTestUserBridge(t, "", br.replayTestBridge)
+	u.br = br
+
+	sender := &bridge.UserInfo{User: "u-alice", Nick: "alice", Host: "chat.local", Ghost: true}
+
+	ch, ghost := u.getMessageChannelUser(br, "ch-unjoined", sender)
+	assert.Equal(t, "&messages", ch.String())
+	assert.NotNil(t, ghost)
+	assert.Zero(t, br.getUsersCalls.Load())
+	assert.Zero(t, br.getUserIDsCalls.Load())
+
+	// Topic events for unjoined channels must also avoid syncing channel rosters.
+	u.handleChannelTopicEvent(u.writeSessionGen.Load(), &bridge.ChannelTopicEvent{
+		ChannelID: "ch-unjoined",
+		UserID:    "u-alice",
+		Text:      "new topic",
+	})
+	assert.Zero(t, br.getUsersCalls.Load())
+	assert.Zero(t, br.getUserIDsCalls.Load())
+}
+
 type userIDsTestBridge struct {
 	*replayTestBridge
 

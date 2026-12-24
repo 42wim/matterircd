@@ -19,44 +19,15 @@ const (
 // UpdateChannels fetches the user's Spaces, 1:1 DMs, and Group DMs via
 // paginated_world and populates the local channel and user caches.
 func (c *Client) UpdateChannels(ctx context.Context) error {
-	var (
-		anchorUsec int64
-		pageToken  string
-		missingIDs []string
-	)
+	prevJoined := c.snapshotJoinedChannels()
 
-	seenMissing := make(map[string]struct{})
-	seenConvs := make(map[string]struct{})
+	seenConvs, missingIDs, completedFullSync, err := c.fetchPaginatedWorld(ctx)
+	if err != nil {
+		return err
+	}
 
-	for range maxWorldPages {
-		reqBytes := encodePaginatedWorldRequest(worldPageSize, anchorUsec, pageToken)
-
-		respBytes, err := c.doProto(ctx, "paginated_world", reqBytes)
-		if err != nil {
-			return fmt.Errorf("googlechatclient: paginated_world: %w", err)
-		}
-
-		resp, err := decodePaginatedWorldResponse(respBytes)
-		if err != nil {
-			return fmt.Errorf("googlechatclient: decode paginated_world: %w", err)
-		}
-
-		for _, item := range resp.Items {
-			conv := c.upsertWorldItem(item)
-			if conv == nil {
-				continue
-			}
-
-			seenConvs[conv.ID] = struct{}{}
-			c.collectMissingUserIDs(conv.Members, seenMissing, &missingIDs)
-		}
-
-		if !resp.HasMore || (resp.NextPageToken == "" && resp.NextAnchorUsec == anchorUsec) {
-			break
-		}
-
-		anchorUsec = resp.NextAnchorUsec
-		pageToken = resp.NextPageToken
+	if completedFullSync {
+		c.reconcileJoinedChannels(prevJoined, seenConvs)
 	}
 
 	c.Users.lastUpdated.Store(time.Now().UnixNano())
@@ -73,6 +44,53 @@ func (c *Client) UpdateChannels(ctx context.Context) error {
 	c.logChannelsSummary()
 
 	return nil
+}
+
+func (c *Client) fetchPaginatedWorld(ctx context.Context) (map[string]struct{}, []string, bool, error) {
+	var (
+		anchorUsec        int64
+		pageToken         string
+		missingIDs        []string
+		completedFullSync bool
+	)
+
+	seenMissing := make(map[string]struct{})
+	seenConvs := make(map[string]struct{})
+
+	for range maxWorldPages {
+		reqBytes := encodePaginatedWorldRequest(worldPageSize, anchorUsec, pageToken)
+
+		respBytes, err := c.doProto(ctx, "paginated_world", reqBytes)
+		if err != nil {
+			return nil, nil, false, fmt.Errorf("googlechatclient: paginated_world: %w", err)
+		}
+
+		resp, err := decodePaginatedWorldResponse(respBytes)
+		if err != nil {
+			return nil, nil, false, fmt.Errorf("googlechatclient: decode paginated_world: %w", err)
+		}
+
+		for _, item := range resp.Items {
+			conv := c.upsertWorldItem(item)
+			if conv == nil {
+				continue
+			}
+
+			seenConvs[conv.ID] = struct{}{}
+			c.collectMissingUserIDs(conv.Members, seenMissing, &missingIDs)
+		}
+
+		if !resp.HasMore || (resp.NextPageToken == "" && resp.NextAnchorUsec == anchorUsec) {
+			completedFullSync = true
+
+			break
+		}
+
+		anchorUsec = resp.NextAnchorUsec
+		pageToken = resp.NextPageToken
+	}
+
+	return seenConvs, missingIDs, completedFullSync, nil
 }
 
 func (c *Client) logChannelsSummary() {
@@ -144,15 +162,67 @@ func (c *Client) syncSpaceMembersIfNeeded(ctx context.Context, convIDs map[strin
 			continue
 		}
 
-		err := c.fetchSpaceMembers(ctx, id)
+		err := c.syncSpaceMembersOnce(ctx, id)
 		if err != nil {
 			c.logger.Debugf("Failed listing members for space %s: %v", id, err)
 		}
 	}
 }
 
-// SyncConversation fetches up-to-date metadata and members for a single Space or DM.
-func (c *Client) SyncConversation(ctx context.Context, convID string) (*Conversation, error) {
+type memberSyncCall struct {
+	done    chan struct{}
+	err     error
+	waiters int
+}
+
+func (c *Client) snapshotJoinedChannels() map[string]struct{} {
+	c.Users.mu.RLock()
+	defer c.Users.mu.RUnlock()
+
+	snap := make(map[string]struct{}, len(c.Users.joinedChannels))
+	for id := range c.Users.joinedChannels {
+		snap[id] = struct{}{}
+	}
+
+	return snap
+}
+
+func (c *Client) reconcileJoinedChannels(prevJoined, seenConvs map[string]struct{}) {
+	if len(prevJoined) == 0 {
+		return
+	}
+
+	c.Users.mu.Lock()
+	defer c.Users.mu.Unlock()
+
+	for id := range prevJoined {
+		if _, ok := seenConvs[id]; ok {
+			continue
+		}
+
+		delete(c.Users.joinedChannels, id)
+		delete(c.Users.membersSynced, id)
+
+		if conv := c.Users.conversations[id]; conv != nil {
+			conv.IsHidden = true
+			if !conv.IsDMGroup {
+				conv.MembershipState = protoMembershipNotAMember
+			}
+		}
+	}
+}
+
+func isConversationSelfJoined(conv *Conversation) bool {
+	if conv == nil || conv.IsHidden {
+		return false
+	}
+
+	return conv.MembershipState != protoMembershipNotAMember && conv.MembershipState != protoMembershipInvited
+}
+
+// SyncConversationMetadata fetches up-to-date metadata and self-membership for
+// a single Space or DM via get_group without paginating the full Space roster.
+func (c *Client) SyncConversationMetadata(ctx context.Context, convID string) (*Conversation, error) {
 	if convID == "" {
 		return nil, errors.New("googlechatclient: empty conversation ID")
 	}
@@ -183,13 +253,137 @@ func (c *Client) SyncConversation(ctx context.Context, convID string) (*Conversa
 		return nil, fmt.Errorf("googlechatclient: get_group(%s) returned empty group", convID)
 	}
 
-	if conv.Type == ConversationSpace {
-		_ = c.fetchSpaceMembers(ctx, conv.ID)
-		conv = c.GetChannel(conv.ID)
+	if isConversationSelfJoined(conv) {
+		c.subscribeGroup(ctx, protoGroupRef{ID: conv.ID, IsDM: conv.IsDMGroup})
 	}
 
-	if conv != nil && !conv.IsHidden {
-		c.subscribeGroup(ctx, protoGroupRef{ID: conv.ID, IsDM: conv.IsDMGroup})
+	return conv, nil
+}
+
+// SyncConversationMembers returns the cached member user IDs for convID,
+// lazily fetching the full Space roster once (deduplicated per conversation)
+// when not yet synced.
+func (c *Client) SyncConversationMembers(ctx context.Context, convID string) ([]string, error) {
+	if convID == "" {
+		return nil, errors.New("googlechatclient: empty conversation ID")
+	}
+
+	if members, ready := c.cachedSyncedMembers(convID); ready {
+		return members, nil
+	}
+
+	conv := c.GetChannel(convID)
+	if conv == nil {
+		var err error
+
+		conv, err = c.SyncConversationMetadata(ctx, convID)
+		if err != nil || conv == nil {
+			return nil, err
+		}
+	}
+
+	if !needsSpaceMemberRoster(conv) || !isConversationSelfJoined(conv) {
+		return slices.Clone(conv.Members), nil
+	}
+
+	err := c.syncSpaceMembersOnce(ctx, conv.ID)
+	if err != nil {
+		return nil, err
+	}
+
+	return c.GetChannelMembers(conv.ID), nil
+}
+
+func (c *Client) cachedSyncedMembers(convID string) ([]string, bool) {
+	c.Users.mu.RLock()
+	defer c.Users.mu.RUnlock()
+
+	conv := c.Users.conversations[convID]
+	if conv == nil {
+		return nil, false
+	}
+
+	if !needsSpaceMemberRoster(conv) {
+		return slices.Clone(conv.Members), true
+	}
+
+	if _, synced := c.Users.membersSynced[convID]; synced {
+		return slices.Clone(conv.Members), true
+	}
+
+	return nil, false
+}
+
+func needsSpaceMemberRoster(conv *Conversation) bool {
+	if conv == nil {
+		return false
+	}
+
+	switch conv.Type {
+	case ConversationDM, ConversationSelfNote:
+		return false
+	case ConversationGroupDM:
+		return len(conv.Members) <= 1
+	default:
+		return true
+	}
+}
+
+func (c *Client) syncSpaceMembersOnce(ctx context.Context, convID string) error {
+	for {
+		c.memberSyncMu.Lock()
+		if c.memberSyncInFlight == nil {
+			c.memberSyncInFlight = make(map[string]*memberSyncCall)
+		}
+
+		if call, inFlight := c.memberSyncInFlight[convID]; inFlight {
+			call.waiters++
+			c.memberSyncMu.Unlock()
+
+			select {
+			case <-call.done:
+				if call.err == nil || ctx.Err() != nil ||
+					(!errors.Is(call.err, context.Canceled) && !errors.Is(call.err, context.DeadlineExceeded)) {
+					return call.err
+				}
+
+				continue
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+
+		call := &memberSyncCall{done: make(chan struct{})}
+		c.memberSyncInFlight[convID] = call
+		c.memberSyncMu.Unlock()
+
+		return c.runSpaceMembersCall(ctx, convID, call)
+	}
+}
+
+func (c *Client) runSpaceMembersCall(ctx context.Context, convID string, call *memberSyncCall) (err error) {
+	defer func() {
+		c.memberSyncMu.Lock()
+		call.err = err
+
+		delete(c.memberSyncInFlight, convID)
+		close(call.done)
+		c.memberSyncMu.Unlock()
+	}()
+
+	return c.fetchSpaceMembers(ctx, convID)
+}
+
+// SyncConversation fetches up-to-date metadata and members for a single Space or DM.
+func (c *Client) SyncConversation(ctx context.Context, convID string) (*Conversation, error) {
+	conv, err := c.SyncConversationMetadata(ctx, convID)
+	if err != nil || conv == nil {
+		return conv, err
+	}
+
+	if conv.Type == ConversationSpace && isConversationSelfJoined(conv) {
+		_ = c.syncSpaceMembersOnce(ctx, conv.ID)
+		conv = c.GetChannel(conv.ID)
 	}
 
 	return conv, nil
@@ -242,20 +436,28 @@ func (c *Client) fetchSpaceMembers(ctx context.Context, convID string) error {
 		pageToken = resp.NextPageToken
 	}
 
-	if len(members) == 0 {
-		return nil
-	}
+	c.storeSyncedSpaceMembers(convID, members, admins)
 
+	return nil
+}
+
+func (c *Client) storeSyncedSpaceMembers(convID string, members, admins []string) {
 	c.Users.mu.Lock()
 	defer c.Users.mu.Unlock()
 
-	if conv := c.Users.conversations[convID]; conv != nil {
-		conv.Members = dedupStrings(members)
-		conv.Admins = dedupStrings(admins)
-		c.storeConversationLocked(conv)
-	}
+	if conv := c.Users.conversations[convID]; conv != nil && isConversationSelfJoined(conv) {
+		if len(members) > 0 {
+			conv.Members = dedupStrings(members)
+			conv.Admins = dedupStrings(admins)
+			c.storeConversationLocked(conv)
+		}
 
-	return nil
+		if c.Users.membersSynced == nil {
+			c.Users.membersSynced = make(map[string]struct{})
+		}
+
+		c.Users.membersSynced[convID] = struct{}{}
+	}
 }
 
 func (c *Client) upsertWorldItem(item *protoWorldItem) *Conversation {
@@ -336,10 +538,14 @@ func applyReadStateToConv(conv *Conversation, rs *protoGroupReadState) {
 		conv.LastPostAt = usecToMillis(rs.LastHeadMsgUsec)
 	}
 
+	if rs.MembershipState != 0 {
+		conv.MembershipState = rs.MembershipState
+	}
+
 	latestUsec := max(rs.LastHeadMsgUsec, conv.LastPostAt*1000)
 	if rs.HideTimeUsec > 0 && rs.HideTimeUsec >= latestUsec {
 		conv.IsHidden = true
-	} else if latestUsec > rs.HideTimeUsec {
+	} else if latestUsec > rs.HideTimeUsec || (rs.MembershipState == protoMembershipJoined && rs.HideTimeUsec == 0) {
 		conv.IsHidden = false
 	}
 }
@@ -353,12 +559,17 @@ func (c *Client) touchConversation(convID string, postAtMs int64) bool {
 	defer c.Users.mu.Unlock()
 
 	if conv := c.Users.conversations[convID]; conv != nil {
-		wasHidden := conv.IsHidden
-		conv.IsHidden = false
-
 		if postAtMs > conv.LastPostAt {
 			conv.LastPostAt = postAtMs
 		}
+
+		if conv.MembershipState == protoMembershipNotAMember || conv.MembershipState == protoMembershipInvited {
+			return false
+		}
+
+		wasHidden := conv.IsHidden
+		conv.IsHidden = false
+		c.Users.joinedChannels[convID] = struct{}{}
 
 		return wasHidden
 	}
@@ -420,16 +631,32 @@ func (c *Client) mergeGetGroupResponse(convID string, ref protoGroupRef, resp *p
 	}
 
 	members, admins := collectGroupRespMembers(g, resp)
+	myID := c.selfUserID()
+	selfState := selfMembershipStateFromResp(resp, myID)
 
 	c.Users.mu.Lock()
 	defer c.Users.mu.Unlock()
 
 	existing := c.Users.conversations[convID]
 
-	conv := buildMergedConversation(convID, ref, g, existing, members, admins, c.selfUserID())
+	conv := buildMergedConversation(convID, ref, g, existing, members, admins, myID, selfState)
 	c.storeConversationLocked(conv)
 
 	return cloneConversation(conv)
+}
+
+func selfMembershipStateFromResp(resp *protoGetGroupResp, myID string) int32 {
+	if resp == nil || myID == "" {
+		return 0
+	}
+
+	for _, m := range resp.Memberships {
+		if m.UserID == myID && m.State != 0 {
+			return m.State
+		}
+	}
+
+	return 0
 }
 
 func collectGroupRespMembers(g *protoGroup, resp *protoGetGroupResp) ([]string, []string) {
@@ -469,6 +696,7 @@ func buildMergedConversation(
 	existing *Conversation,
 	members, admins []string,
 	myID string,
+	selfState int32,
 ) *Conversation {
 	conv := &Conversation{
 		ID:        convID,
@@ -489,31 +717,45 @@ func buildMergedConversation(
 		conv.Admins = admins
 	}
 
-	var attrType int32
+	attrType, hasReadStateMembership, hasReadStateHide := applyProtoGroupFields(conv, g)
 
-	if g != nil {
-		attrType = g.AttrGroupType
-
-		if name := strings.TrimSpace(g.Name); name != "" {
-			conv.DisplayName = name
-		} else if conv.DisplayName == "" && strings.TrimSpace(g.NameGroupName) != "" {
-			conv.DisplayName = strings.TrimSpace(g.NameGroupName)
+	if selfState != 0 && !hasReadStateMembership {
+		conv.MembershipState = selfState
+		if selfState == protoMembershipJoined && !hasReadStateHide {
+			conv.IsHidden = false
 		}
-
-		if desc := strings.TrimSpace(g.Description); desc != "" {
-			conv.Topic = desc
-		}
-
-		if g.SortTimeUsec > 0 {
-			conv.LastPostAt = usecToMillis(g.SortTimeUsec)
-		}
-
-		applyReadStateToConv(conv, g.ReadState)
 	}
 
 	conv.Type = classifyConversationType(conv.IsDMGroup, attrType, conv.Members, myID)
 
 	return conv
+}
+
+func applyProtoGroupFields(conv *Conversation, g *protoGroup) (int32, bool, bool) {
+	if g == nil {
+		return 0, false, false
+	}
+
+	if name := strings.TrimSpace(g.Name); name != "" {
+		conv.DisplayName = name
+	} else if conv.DisplayName == "" && strings.TrimSpace(g.NameGroupName) != "" {
+		conv.DisplayName = strings.TrimSpace(g.NameGroupName)
+	}
+
+	if desc := strings.TrimSpace(g.Description); desc != "" {
+		conv.Topic = desc
+	}
+
+	if g.SortTimeUsec > 0 {
+		conv.LastPostAt = usecToMillis(g.SortTimeUsec)
+	}
+
+	hasReadStateMembership := g.ReadState != nil && g.ReadState.MembershipState != 0
+	hasReadStateHide := g.ReadState != nil && g.ReadState.HideTimeUsec > 0
+
+	applyReadStateToConv(conv, g.ReadState)
+
+	return g.AttrGroupType, hasReadStateMembership, hasReadStateHide
 }
 
 func (c *Client) storeConversationLocked(conv *Conversation) {
@@ -530,8 +772,10 @@ func (c *Client) storeConversationLocked(conv *Conversation) {
 		delete(c.Users.dmGroupIDs, cp.ID)
 	}
 
-	if !cp.IsHidden {
+	if isConversationSelfJoined(cp) {
 		c.Users.joinedChannels[cp.ID] = struct{}{}
+	} else {
+		delete(c.Users.joinedChannels, cp.ID)
 	}
 
 	if cp.LastViewedAt > c.Users.channelLastViewedAt[cp.ID] {
@@ -641,9 +885,24 @@ func (c *Client) GetChannelCount() int {
 }
 
 // IsChannelMember reports whether userID is cached as a member of convID.
+// For the authenticated user, membership is backed directly by joinedChannels
+// so checks stay O(1) and accurate even before full Space rosters are fetched
+// or in Spaces exceeding the list_members pagination cap.
 func (c *Client) IsChannelMember(convID, userID string) bool {
+	if convID == "" || userID == "" {
+		return false
+	}
+
+	isSelf := userID == c.selfUserID()
+
 	c.Users.mu.RLock()
 	defer c.Users.mu.RUnlock()
+
+	if isSelf {
+		_, ok := c.Users.joinedChannels[convID]
+
+		return ok
+	}
 
 	members := c.Users.channelMembers[convID]
 	if members == nil {
@@ -888,11 +1147,31 @@ func (c *Client) LeaveChannel(ctx context.Context, convID string) error {
 		}
 	}
 
+	myID := c.selfUserID()
+
 	c.Users.mu.Lock()
 	delete(c.Users.joinedChannels, convID)
+	delete(c.Users.membersSynced, convID)
 
 	if conv := c.Users.conversations[convID]; conv != nil {
 		conv.IsHidden = true
+		if !ref.IsDM {
+			conv.MembershipState = protoMembershipNotAMember
+			if myID != "" {
+				conv.Members = slices.DeleteFunc(conv.Members, func(s string) bool { return s == myID })
+				conv.Admins = slices.DeleteFunc(conv.Admins, func(s string) bool { return s == myID })
+			}
+		}
+	}
+
+	if !ref.IsDM && myID != "" {
+		if members := c.Users.channelMembers[convID]; members != nil {
+			delete(members, myID)
+		}
+
+		if admins := c.Users.channelAdmins[convID]; admins != nil {
+			delete(admins, myID)
+		}
 	}
 
 	c.Users.mu.Unlock()
@@ -1007,6 +1286,8 @@ func (c *Client) addChannelMemberLocal(convID, userID string, isAdmin bool) {
 		return
 	}
 
+	isSelf := userID == c.selfUserID()
+
 	c.Users.mu.Lock()
 	defer c.Users.mu.Unlock()
 
@@ -1024,6 +1305,10 @@ func (c *Client) addChannelMemberLocal(convID, userID string, isAdmin bool) {
 		c.Users.channelAdmins[convID][userID] = struct{}{}
 	}
 
+	if isSelf {
+		c.Users.joinedChannels[convID] = struct{}{}
+	}
+
 	if conv := c.Users.conversations[convID]; conv != nil {
 		if !slices.Contains(conv.Members, userID) {
 			conv.Members = append(conv.Members, userID)
@@ -1032,6 +1317,11 @@ func (c *Client) addChannelMemberLocal(convID, userID string, isAdmin bool) {
 		if isAdmin && !slices.Contains(conv.Admins, userID) {
 			conv.Admins = append(conv.Admins, userID)
 		}
+
+		if isSelf {
+			conv.IsHidden = false
+			conv.MembershipState = protoMembershipJoined
+		}
 	}
 }
 
@@ -1039,6 +1329,8 @@ func (c *Client) removeChannelMemberLocal(convID, userID string) {
 	if convID == "" || userID == "" {
 		return
 	}
+
+	isSelf := userID == c.selfUserID()
 
 	c.Users.mu.Lock()
 	defer c.Users.mu.Unlock()
@@ -1051,9 +1343,19 @@ func (c *Client) removeChannelMemberLocal(convID, userID string) {
 		delete(admins, userID)
 	}
 
+	if isSelf {
+		delete(c.Users.joinedChannels, convID)
+		delete(c.Users.membersSynced, convID)
+	}
+
 	if conv := c.Users.conversations[convID]; conv != nil {
 		conv.Members = slices.DeleteFunc(conv.Members, func(s string) bool { return s == userID })
 		conv.Admins = slices.DeleteFunc(conv.Admins, func(s string) bool { return s == userID })
+
+		if isSelf {
+			conv.IsHidden = true
+			conv.MembershipState = protoMembershipNotAMember
+		}
 	}
 }
 

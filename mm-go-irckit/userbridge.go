@@ -1024,8 +1024,8 @@ func (u *User) handleChannelTopicEvent(sessionGen uint64, event *bridge.ChannelT
 
 	ch := u.Srv.Channel(event.ChannelID)
 
-	// If we are permitted to be in the channel but haven't synced/joined it yet, do so now
-	if br != nil && !ch.HasUser(u) && u.mayJoinFor(br, event.ChannelID) {
+	// If we are a member and permitted to be in the channel but haven't synced/joined it yet, do so now
+	if br != nil && !ch.HasUser(u) && br.IsChannelMember(event.ChannelID) && u.mayJoinFor(br, event.ChannelID) {
 		_ = u.syncChannelFor(u.sessionContext(), br, event.ChannelID, br.GetChannelName(u.ctx, event.ChannelID))
 	}
 
@@ -1634,8 +1634,8 @@ func (u *User) getMessageChannelUser(br bridge.Bridger, channelID string, sender
 		return ch, ghost
 	}
 
-	// check if we mayjoin this channel
-	if br != nil && u.mayJoinFor(br, channelID) {
+	// check if we are a member and may join this channel
+	if br != nil && br.IsChannelMember(channelID) && u.mayJoinFor(br, channelID) {
 		// otherwise first sync it
 		err := u.syncChannelFor(u.sessionContext(), br, channelID, br.GetChannelName(u.ctx, channelID))
 		if err == nil {
