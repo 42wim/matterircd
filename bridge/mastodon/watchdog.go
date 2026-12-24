@@ -1,0 +1,353 @@
+package mastodon
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/tls"
+	"errors"
+	"io"
+	"math/big"
+	"net"
+	"net/http"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/mattn/go-mastodon"
+	logger "github.com/sirupsen/logrus"
+)
+
+const (
+	mastodonDialTimeout       = 15 * time.Second
+	mastodonKeepAlive         = 30 * time.Second
+	mastodonIdleConnTimeout   = 120 * time.Second
+	mastodonH2SendPingTimeout = 45 * time.Second
+	mastodonH2PingTimeout     = 15 * time.Second
+
+	suspendWatchdogInterval = 30 * time.Second
+	suspendWatchdogDrift    = 15 * time.Second
+)
+
+var errSuspendResume = errors.New("system suspend/resume")
+
+type trackedStreamBody struct {
+	io.ReadCloser
+
+	onEnd func()
+	once  sync.Once
+}
+
+func (b *trackedStreamBody) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	if err != nil {
+		b.once.Do(b.onEnd)
+	}
+
+	return n, err
+}
+
+func (b *trackedStreamBody) Close() error {
+	b.once.Do(b.onEnd)
+
+	return b.ReadCloser.Close()
+}
+
+type mastodonStreamTransport struct {
+	next            http.RoundTripper
+	onStreamConnect func()
+	onStreamEnd     func()
+}
+
+func (t *mastodonStreamTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	resp, err := t.next.RoundTrip(req)
+	if err != nil {
+		return nil, err
+	}
+
+	if resp != nil && resp.StatusCode == http.StatusOK && resp.Body != nil && req.URL != nil && strings.Contains(req.URL.Path, "/api/v1/streaming/") {
+		if t.onStreamEnd != nil {
+			resp.Body = &trackedStreamBody{
+				ReadCloser: resp.Body,
+				onEnd:      t.onStreamEnd,
+			}
+		}
+
+		if t.onStreamConnect != nil {
+			t.onStreamConnect()
+		}
+	}
+
+	return resp, nil
+}
+
+func (t *mastodonStreamTransport) CloseIdleConnections() {
+	type idleCloser interface {
+		CloseIdleConnections()
+	}
+
+	if c, ok := t.next.(idleCloser); ok {
+		c.CloseIdleConnections()
+	}
+}
+
+func newBaseMastodonTransport(skipTLSVerify bool) http.RoundTripper {
+	stdBase, ok := http.DefaultTransport.(*http.Transport)
+	if !ok {
+		// Preserve non-*http.Transport overrides (e.g. test host-rewriting RoundTrippers).
+		return http.DefaultTransport
+	}
+
+	tr := stdBase.Clone()
+	tr.Proxy = http.ProxyFromEnvironment
+	tr.DialContext = (&net.Dialer{
+		Timeout:   mastodonDialTimeout,
+		KeepAlive: mastodonKeepAlive,
+	}).DialContext
+	tr.ForceAttemptHTTP2 = true
+	tr.MaxIdleConns = 100
+	tr.MaxIdleConnsPerHost = 10
+	tr.IdleConnTimeout = mastodonIdleConnTimeout
+	tr.TLSHandshakeTimeout = mastodonDialTimeout
+	tr.ExpectContinueTimeout = time.Second
+	tr.HTTP2 = &http.HTTP2Config{
+		SendPingTimeout: mastodonH2SendPingTimeout,
+		PingTimeout:     mastodonH2PingTimeout,
+	}
+
+	if skipTLSVerify {
+		if tr.TLSClientConfig == nil {
+			tr.TLSClientConfig = &tls.Config{InsecureSkipVerify: true} //nolint:gosec
+		} else {
+			tr.TLSClientConfig = tr.TLSClientConfig.Clone()
+			tr.TLSClientConfig.InsecureSkipVerify = true
+		}
+	}
+
+	return tr
+}
+
+func newMastodonTransport(skipTLSVerify bool, onStreamConnect, onStreamEnd func()) http.RoundTripper {
+	return &mastodonStreamTransport{
+		next:            newBaseMastodonTransport(skipTLSVerify),
+		onStreamConnect: onStreamConnect,
+		onStreamEnd:     onStreamEnd,
+	}
+}
+
+func jitterBackoff(base time.Duration) time.Duration {
+	if base <= 1 {
+		return base
+	}
+
+	jitter, err := rand.Int(rand.Reader, big.NewInt(int64(base/2)+1))
+	if err != nil {
+		return base
+	}
+
+	return base + time.Duration(jitter.Int64())
+}
+
+func (m *Mastodon) openStream(ctx context.Context, mc *mastodon.Client) (chan mastodon.Event, error) {
+	if m.streamOpener != nil {
+		return m.streamOpener(ctx)
+	}
+
+	if mc == nil {
+		return nil, errors.New("mastodon: client not initialized")
+	}
+
+	return mc.StreamingUser(ctx)
+}
+
+func (m *Mastodon) beginStreamAttempt() (context.Context, context.CancelFunc) {
+	parent := m.ctx
+	if parent == nil {
+		parent = context.Background()
+	}
+
+	streamCtx, cancel := context.WithCancel(parent)
+
+	m.streamMu.Lock()
+	m.streamCtx = streamCtx
+	m.streamCancel = cancel
+	m.streamRestarted = false
+	m.streamMu.Unlock()
+
+	return streamCtx, cancel
+}
+
+func (m *Mastodon) endStreamAttempt(cancel context.CancelFunc) bool {
+	m.streamMu.Lock()
+	restarted := m.streamRestarted
+	m.streamCtx = nil
+	m.streamCancel = nil
+	m.streamRestarted = false
+	m.streamMu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
+
+	return restarted
+}
+
+func (m *Mastodon) claimActiveStreamCancel() context.CancelFunc {
+	m.streamMu.Lock()
+	defer m.streamMu.Unlock()
+
+	if m.streamCancel == nil || m.streamRestarted {
+		return nil
+	}
+
+	m.streamRestarted = true
+
+	return m.streamCancel
+}
+
+func (m *Mastodon) isStreamRestarted() bool {
+	m.streamMu.Lock()
+	restarted := m.streamRestarted
+	m.streamMu.Unlock()
+
+	return restarted
+}
+
+func (m *Mastodon) currentStreamState() (chan mastodon.Event, context.CancelFunc, <-chan struct{}) {
+	m.streamMu.Lock()
+	ch := m.eventChanIn
+	cancel := m.streamCancel
+	streamCtx := m.streamCtx
+	m.streamMu.Unlock()
+
+	var streamDone <-chan struct{}
+	if streamCtx != nil {
+		streamDone = streamCtx.Done()
+	}
+
+	return ch, cancel, streamDone
+}
+
+func (m *Mastodon) setEventChanIn(ch chan mastodon.Event) {
+	m.streamMu.Lock()
+	m.eventChanIn = ch
+	m.streamMu.Unlock()
+}
+
+func (m *Mastodon) takeEventChanIn() chan mastodon.Event {
+	m.streamMu.Lock()
+	ch := m.eventChanIn
+	m.eventChanIn = nil
+	m.streamMu.Unlock()
+
+	return ch
+}
+
+func (m *Mastodon) drainStreamChan(ch chan mastodon.Event) {
+	if ch == nil {
+		return
+	}
+
+	timeout := m.drainTimeout
+	if timeout <= 0 {
+		timeout = mastodonStreamDrainTimeout
+	}
+
+	go func() {
+		timer := time.NewTimer(timeout)
+		defer timer.Stop()
+
+		for {
+			select {
+			case _, ok := <-ch:
+				if !ok {
+					return
+				}
+			case <-timer.C:
+				return
+			}
+		}
+	}()
+}
+
+func (m *Mastodon) closeIdleConnections() {
+	if m.mc != nil {
+		m.mc.CloseIdleConnections()
+	}
+}
+
+func (m *Mastodon) onStreamConnected() {
+	m.activeStreams.Add(1)
+
+	if m.streamConnectedCh == nil {
+		return
+	}
+
+	select {
+	case m.streamConnectedCh <- struct{}{}:
+	default:
+	}
+}
+
+func (m *Mastodon) onStreamEnded() {
+	m.activeStreams.Add(-1)
+}
+
+func (m *Mastodon) maybeMarkStreamReconnected() bool {
+	if m.isSessionDone() || m.activeStreams.Load() <= 0 {
+		return false
+	}
+
+	if !m.connected.Swap(true) && m.onConnect != nil {
+		go m.onConnect()
+	}
+
+	return true
+}
+
+func (m *Mastodon) runSuspendWatchdog() {
+	ticker := time.NewTicker(suspendWatchdogInterval)
+	defer ticker.Stop()
+
+	m.runSuspendWatchdogLoop(m.ctx, ticker.C, time.Now, suspendWatchdogInterval+suspendWatchdogDrift)
+}
+
+func (m *Mastodon) runSuspendWatchdogLoop(ctx context.Context, tickCh <-chan time.Time, nowFn func() time.Time, threshold time.Duration) {
+	// Strip monotonic reading via .Round(0) so wall-clock jumps across laptop
+	// suspend/resume are detected immediately on the first tick after wake.
+	prevWall := nowFn().Round(0)
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-tickCh:
+			nowWall := nowFn().Round(0)
+			wallDelta := nowWall.Sub(prevWall)
+			prevWall = nowWall
+
+			if wallDelta <= threshold {
+				continue
+			}
+
+			m.handleSuspendResume(ctx, wallDelta)
+		}
+	}
+}
+
+func (m *Mastodon) handleSuspendResume(ctx context.Context, wallDelta time.Duration) {
+	if ctx != nil && ctx.Err() != nil {
+		return
+	}
+
+	cancel := m.claimActiveStreamCancel()
+	if cancel == nil {
+		return
+	}
+
+	logger.Warnf("Mastodon wall-clock jump detected (%s, system suspend/resume); restarting stream", wallDelta.Round(time.Second))
+
+	// Evict stale pooled sockets before canceling streamCtx so the replacement
+	// SSE stream never reuses a dead pre-sleep idle connection.
+	m.closeIdleConnections()
+	cancel()
+}

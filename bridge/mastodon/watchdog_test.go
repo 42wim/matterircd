@@ -1,0 +1,545 @@
+package mastodon
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"slices"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/42wim/matterircd/bridge"
+	"github.com/42wim/matterircd/config"
+	"github.com/spf13/pflag"
+)
+
+type fakeIdleCloserTransport struct {
+	closed atomic.Int32
+}
+
+func (f *fakeIdleCloserTransport) RoundTrip(*http.Request) (*http.Response, error) {
+	return nil, http.ErrNotSupported
+}
+
+func (f *fakeIdleCloserTransport) CloseIdleConnections() {
+	f.closed.Add(1)
+}
+
+func TestNewMastodonTransport(t *testing.T) {
+	rt, ok := newMastodonTransport(false, nil, nil).(*mastodonStreamTransport)
+	if !ok {
+		t.Fatalf("expected *mastodonStreamTransport, got %T", newMastodonTransport(false, nil, nil))
+	}
+
+	tr, ok := rt.next.(*http.Transport)
+	if !ok {
+		t.Fatalf("expected tuned *http.Transport, got %T", rt.next)
+	}
+
+	if !tr.ForceAttemptHTTP2 || tr.Proxy == nil || tr.DialContext == nil {
+		t.Fatalf("expected HTTP/2, ProxyFromEnvironment, and DialContext configured: %#v", tr)
+	}
+
+	if tr.TLSHandshakeTimeout != mastodonDialTimeout || tr.IdleConnTimeout != mastodonIdleConnTimeout {
+		t.Fatalf("unexpected timeouts: tls=%s idle=%s", tr.TLSHandshakeTimeout, tr.IdleConnTimeout)
+	}
+
+	if tr.HTTP2 == nil || tr.HTTP2.SendPingTimeout != mastodonH2SendPingTimeout || tr.HTTP2.PingTimeout != mastodonH2PingTimeout {
+		t.Fatalf("unexpected HTTP2 config: %#v", tr.HTTP2)
+	}
+
+	if tr.TLSClientConfig != nil && tr.TLSClientConfig.InsecureSkipVerify {
+		t.Fatal("expected InsecureSkipVerify=false when skipTLSVerify=false")
+	}
+}
+
+func TestNewMastodonTransportSkipTLSAndCloseIdle(t *testing.T) {
+	// SkipTLSVerify clones transport and sets InsecureSkipVerify without mutating default transport.
+	skipRT, ok := newMastodonTransport(true, nil, nil).(*mastodonStreamTransport)
+	if !ok {
+		t.Fatal("expected *mastodonStreamTransport for skipTLSVerify")
+	}
+
+	skipTr, ok := skipRT.next.(*http.Transport)
+	if !ok || skipTr.TLSClientConfig == nil || !skipTr.TLSClientConfig.InsecureSkipVerify {
+		t.Fatalf("expected *http.Transport with InsecureSkipVerify=true, got %#v", skipRT.next)
+	}
+
+	// CloseIdleConnections delegates through mastodonStreamTransport.
+	fake := &fakeIdleCloserTransport{}
+	client := &http.Client{
+		Transport: &mastodonStreamTransport{next: fake},
+	}
+	client.CloseIdleConnections()
+
+	if fake.closed.Load() != 1 {
+		t.Fatalf("expected CloseIdleConnections delegated once, got %d", fake.closed.Load())
+	}
+}
+
+func TestNewMastodonTransportPreservesCustomDefaultTransport(t *testing.T) {
+	orig := http.DefaultTransport
+
+	t.Cleanup(func() {
+		http.DefaultTransport = orig
+	})
+
+	custom := &fakeIdleCloserTransport{}
+	http.DefaultTransport = custom
+
+	rt, ok := newMastodonTransport(false, nil, nil).(*mastodonStreamTransport)
+	if !ok {
+		t.Fatal("expected *mastodonStreamTransport")
+	}
+
+	if rt.next != custom {
+		t.Fatalf("expected custom http.DefaultTransport preserved verbatim, got %T", rt.next)
+	}
+}
+
+func TestJitterBackoff(t *testing.T) {
+	for _, edge := range []time.Duration{-time.Second, 0, 1} {
+		if got := jitterBackoff(edge); got != edge {
+			t.Fatalf("jitterBackoff(%v) = %v, want %v", edge, got, edge)
+		}
+	}
+
+	for _, base := range []time.Duration{mastodonInitialBackoff, mastodonMaxBackoff} {
+		maxWait := base + base/2
+		seen := make(map[time.Duration]struct{}, 64)
+
+		for range 64 {
+			got := jitterBackoff(base)
+			if got < base || got > maxWait {
+				t.Fatalf("jitterBackoff(%s) = %s, want within [%s, %s]", base, got, base, maxWait)
+			}
+
+			seen[got] = struct{}{}
+		}
+
+		if len(seen) < 2 {
+			t.Fatalf("expected jittered distribution for base=%s, got %v", base, seen)
+		}
+	}
+}
+
+func TestSuspendWatchdogLoop(t *testing.T) {
+	var (
+		clockMu sync.Mutex
+		now     = time.Date(2026, 12, 24, 18, 0, 0, 0, time.UTC)
+	)
+
+	nowCalled := make(chan struct{}, 16)
+	nowFn := func() time.Time {
+		clockMu.Lock()
+		cur := now
+		clockMu.Unlock()
+
+		nowCalled <- struct{}{}
+
+		return cur
+	}
+	step := func(tickCh chan<- time.Time, d time.Duration) {
+		clockMu.Lock()
+		now = now.Add(d)
+		cur := now
+		clockMu.Unlock()
+
+		tickCh <- cur
+
+		<-nowCalled
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	m := &Mastodon{
+		ctx:    ctx,
+		cancel: cancel,
+	}
+
+	streamCtx1, cancelStream1 := m.beginStreamAttempt()
+	defer cancelStream1()
+
+	tickCh := make(chan time.Time)
+	done := make(chan struct{})
+
+	go func() {
+		defer close(done)
+
+		m.runSuspendWatchdogLoop(ctx, tickCh, nowFn, suspendWatchdogInterval+suspendWatchdogDrift)
+	}()
+
+	// Wait for initial prevWall capture before advancing fake clock.
+	<-nowCalled
+
+	// Normal tick (30s), boundary drift (45s), and backward NTP jump must not cancel stream.
+	step(tickCh, 30*time.Second)
+	step(tickCh, 45*time.Second)
+	step(tickCh, -5*time.Minute)
+	step(tickCh, 30*time.Second)
+
+	if streamCtx1.Err() != nil {
+		t.Fatalf("expected streamCtx1 untouched for normal/backward ticks, got %v", streamCtx1.Err())
+	}
+
+	// Forward jump >45s cancels the active SSE stream context.
+	step(tickCh, 2*time.Minute)
+
+	select {
+	case <-streamCtx1.Done():
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for suspend/resume stream cancel")
+	}
+
+	// Subsequent jump while restart is already in flight is deduplicated.
+	step(tickCh, 2*time.Minute)
+
+	if !m.endStreamAttempt(cancelStream1) {
+		t.Fatal("expected endStreamAttempt to report restarted=true")
+	}
+
+	// Fresh stream attempt can be canceled by a later suspend/resume jump.
+	streamCtx2, cancelStream2 := m.beginStreamAttempt()
+	defer cancelStream2()
+
+	step(tickCh, 2*time.Minute)
+
+	select {
+	case <-streamCtx2.Done():
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for second suspend/resume stream cancel")
+	}
+
+	if !m.endStreamAttempt(cancelStream2) {
+		t.Fatal("expected second endStreamAttempt to report restarted=true")
+	}
+
+	cancel()
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("suspend watchdog did not exit on context cancellation")
+	}
+}
+
+func newMastodonTestConfig(t *testing.T, serverURL string) *config.Config {
+	t.Helper()
+
+	cfgPath := filepath.Join(t.TempDir(), "matterircd.toml")
+	cfgContent := fmt.Sprintf("[mastodon]\nDefaultServer = %q\nAccessToken = \"test-token\"\n", serverURL)
+
+	err := os.WriteFile(cfgPath, []byte(cfgContent), 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := config.Load(cfgPath, pflag.NewFlagSet("test", pflag.ContinueOnError))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	return cfg
+}
+
+func waitMastodonSignal(t *testing.T, ch <-chan struct{}, label string) {
+	t.Helper()
+
+	select {
+	case <-ch:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for %s", label)
+	}
+}
+
+func waitMastodonErr(t *testing.T, ch <-chan error, label string) error {
+	t.Helper()
+
+	select {
+	case err := <-ch:
+		return err
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for %s", label)
+
+		return nil
+	}
+}
+
+func assertNoMastodonErr(t *testing.T, ch <-chan error, label string) {
+	t.Helper()
+
+	select {
+	case extraErr := <-ch:
+		t.Fatalf("unexpected %s: %v", label, extraErr)
+	case <-time.After(50 * time.Millisecond):
+	}
+}
+
+func writeSSE(w http.ResponseWriter, payload string) {
+	_, _ = w.Write([]byte(payload))
+
+	if flusher, ok := w.(http.Flusher); ok {
+		flusher.Flush()
+	}
+}
+
+func newMastodonSSEServer(t *testing.T, onStream func(w http.ResponseWriter, r *http.Request)) *httptest.Server {
+	t.Helper()
+
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/accounts/verify_credentials":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"id":"1","username":"alice","acct":"alice"}`))
+		case "/api/v1/instance":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"uri":"example.org","urls":{}}`))
+		case "/api/v1/streaming/user":
+			onStream(w, r)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+}
+
+func TestMastodonSuspendWatchdogRestartsHungSSEStream(t *testing.T) {
+	var streamCalls atomic.Int32
+
+	stream1Entered := make(chan struct{}, 1)
+	stream1Canceled := make(chan struct{}, 1)
+	stream2Entered := make(chan struct{}, 1)
+
+	srv := newMastodonSSEServer(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+
+		switch streamCalls.Add(1) {
+		case 1:
+			writeSSE(w, ":thump\n\n")
+
+			stream1Entered <- struct{}{}
+
+			<-r.Context().Done()
+
+			stream1Canceled <- struct{}{}
+		case 2:
+			// Send only heartbeat first so recovery is driven by HTTP 200 OK even on a quiet timeline.
+			writeSSE(w, ":thump\n\n")
+
+			stream2Entered <- struct{}{}
+
+			writeSSE(w, "event: update\ndata: {\"account\":{\"username\":\"bob\",\"acct\":\"bob\"},\"content\":\"<p>after wake</p>\"}\n\n")
+
+			<-r.Context().Done()
+		default:
+			<-r.Context().Done()
+		}
+	})
+	defer srv.Close()
+
+	cfg := newMastodonTestConfig(t, srv.URL)
+	eventChan := make(chan *bridge.Event, 8)
+
+	var (
+		connectCount atomic.Int32
+		orderMu      sync.Mutex
+		order        []string
+	)
+
+	record := func(ev string) {
+		orderMu.Lock()
+
+		order = append(order, ev)
+
+		orderMu.Unlock()
+	}
+
+	reconnectedCh := make(chan struct{}, 2)
+	wsErrCh := make(chan error, 4)
+
+	br, err := New(cfg, bridge.Credentials{}, eventChan, func() {
+		if connectCount.Add(1) > 1 {
+			record("reconnect")
+
+			reconnectedCh <- struct{}{}
+		}
+	}, func(err error) {
+		// Brief delay proves handleMastodon waits for onWsError before opening the replacement SSE stream.
+		time.Sleep(25 * time.Millisecond)
+		record("disconnect")
+
+		wsErrCh <- err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	m, ok := br.(*Mastodon)
+	if !ok {
+		t.Fatalf("expected *Mastodon, got %T", br)
+	}
+
+	defer func() {
+		_ = m.Logout(t.Context())
+	}()
+
+	waitMastodonSignal(t, stream1Entered, "initial SSE stream")
+
+	// Simulate wake from 2 minutes of suspend.
+	m.handleSuspendResume(m.ctx, 2*time.Minute)
+
+	waitMastodonSignal(t, stream1Canceled, "hung SSE stream cancel")
+	waitMastodonSignal(t, stream2Entered, "replacement SSE stream")
+	waitMastodonSignal(t, reconnectedCh, "post-wake reconnect callback")
+
+	gotErr := waitMastodonErr(t, wsErrCh, "suspend/resume onWsError")
+	if !errors.Is(gotErr, errSuspendResume) {
+		t.Fatalf("expected errSuspendResume, got %v", gotErr)
+	}
+
+	if !m.Connected() {
+		t.Fatal("expected Connected()=true after replacement stream HTTP 200")
+	}
+
+	orderMu.Lock()
+	gotOrder := slices.Clone(order)
+	orderMu.Unlock()
+
+	if !slices.Equal(gotOrder, []string{"disconnect", "reconnect"}) {
+		t.Fatalf("expected [disconnect reconnect] ordering, got %v", gotOrder)
+	}
+
+	select {
+	case ev := <-eventChan:
+		cm, ok := ev.Data.(*bridge.ChannelMessageEvent)
+		if !ok || cm.Text != "after wake" {
+			t.Fatalf("unexpected post-wake event: %#v", ev.Data)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for post-wake status event")
+	}
+
+	err = m.Logout(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	assertNoMastodonErr(t, wsErrCh, "onWsError after Logout")
+}
+
+func TestMastodonStreamRecoversOnQuietHTTP200(t *testing.T) {
+	var streamCalls atomic.Int32
+
+	srv := newMastodonSSEServer(t, func(w http.ResponseWriter, r *http.Request) {
+		if streamCalls.Add(1) == 1 {
+			w.WriteHeader(http.StatusBadGateway)
+			_, _ = w.Write([]byte(`{"error":"bad gateway"}`))
+
+			return
+		}
+
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		writeSSE(w, ":thump\n\n")
+
+		<-r.Context().Done()
+	})
+	defer srv.Close()
+
+	cfg := newMastodonTestConfig(t, srv.URL)
+
+	var (
+		connectCount atomic.Int32
+		orderMu      sync.Mutex
+		order        []string
+	)
+
+	record := func(ev string) {
+		orderMu.Lock()
+
+		order = append(order, ev)
+
+		orderMu.Unlock()
+	}
+
+	reconnectedCh := make(chan struct{}, 2)
+	wsErrCh := make(chan error, 4)
+
+	br, err := New(cfg, bridge.Credentials{}, make(chan *bridge.Event, 4), func() {
+		if connectCount.Add(1) > 1 {
+			record("reconnect")
+
+			reconnectedCh <- struct{}{}
+		}
+	}, func(err error) {
+		// Delay onWsError while go-mastodon immediately retries HTTP 200 OK to verify
+		// disconnect is never lost or reordered behind reconnect.
+		time.Sleep(25 * time.Millisecond)
+		record("disconnect")
+
+		wsErrCh <- err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	m, ok := br.(*Mastodon)
+	if !ok {
+		t.Fatalf("expected *Mastodon, got %T", br)
+	}
+
+	defer func() {
+		_ = m.Logout(t.Context())
+	}()
+
+	gotErr := waitMastodonErr(t, wsErrCh, "transient 502 onWsError")
+	if gotErr == nil || errors.Is(gotErr, bridge.ErrAuthExpired) {
+		t.Fatalf("expected non-nil transient 502 error, got %v", gotErr)
+	}
+
+	// Quiet SSE stream (heartbeat only, no statuses) still recovers Connected() and triggers onConnect.
+	waitMastodonSignal(t, reconnectedCh, "quiet HTTP 200 reconnect callback")
+
+	if !m.Connected() {
+		t.Fatal("expected Connected()=true after quiet HTTP 200 reconnect")
+	}
+
+	orderMu.Lock()
+	gotOrder := slices.Clone(order)
+	orderMu.Unlock()
+
+	if !slices.Equal(gotOrder, []string{"disconnect", "reconnect"}) {
+		t.Fatalf("expected [disconnect reconnect] ordering, got %v", gotOrder)
+	}
+}
+
+func TestMastodonOnWsErrorLogoutDoesNotDeadlock(t *testing.T) {
+	srv := newMastodonSSEServer(t, func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusBadGateway)
+		_, _ = w.Write([]byte(`{"error":"bad gateway"}`))
+	})
+	defer srv.Close()
+
+	cfg := newMastodonTestConfig(t, srv.URL)
+	bridgeReady := make(chan bridge.Bridger, 1)
+	logoutDone := make(chan struct{})
+
+	br, err := New(cfg, bridge.Credentials{}, make(chan *bridge.Event, 4), nil, func(error) {
+		b := <-bridgeReady
+		_ = b.Logout(t.Context())
+
+		close(logoutDone)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	bridgeReady <- br
+
+	waitMastodonSignal(t, logoutDone, "Logout inside onWsError")
+}
