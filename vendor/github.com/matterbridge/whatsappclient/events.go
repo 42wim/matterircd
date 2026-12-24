@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"time"
 
 	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/appstate"
@@ -61,23 +62,21 @@ func (c *Client) handleAppStateSyncComplete(evt *events.AppStateSyncComplete) {
 func (c *Client) handleConnectionEvent(rawEvt any) bool {
 	switch evt := rawEvt.(type) {
 	case *events.Connected:
-		c.connected.Store(true)
-		c.initialConnected.Store(true)
-		c.signalConnectReady(nil)
-
-		if c.enablePresence.Load() {
-			c.announcePresenceAsync()
-		}
-
-		c.emit(&Message{Type: EventConnected})
-
-		if cb := c.OnConnect; cb != nil {
-			go cb()
-		}
+		c.handleConnectedEvent()
 
 		return true
 	case *events.Disconnected:
+		c.keepAliveResetInFlight.Store(false)
 		c.notifyDisconnect(EventDisconnected, nil, false)
+
+		return true
+	case *events.KeepAliveTimeout:
+		c.handleKeepAliveTimeout(evt)
+
+		return true
+	case *events.KeepAliveRestored:
+		c.keepAliveResetInFlight.Store(false)
+		c.logger.Debug("WhatsApp keepalive restored")
 
 		return true
 	case *events.StreamReplaced:
@@ -108,6 +107,58 @@ func (c *Client) handleConnectionEvent(rawEvt any) bool {
 	default:
 		return false
 	}
+}
+
+func (c *Client) handleConnectedEvent() {
+	c.connectGen.Add(1)
+	c.connected.Store(true)
+	c.initialConnected.Store(true)
+	c.keepAliveResetInFlight.Store(false)
+	c.signalConnectReady(nil)
+
+	if c.enablePresence.Load() {
+		c.announcePresenceAsync()
+	}
+
+	c.emit(&Message{Type: EventConnected})
+
+	if cb := c.OnConnect; cb != nil {
+		go cb()
+	}
+}
+
+func (c *Client) handleKeepAliveTimeout(evt *events.KeepAliveTimeout) {
+	if evt == nil || !c.connected.Load() {
+		return
+	}
+
+	if evt.ErrorCount < keepAliveTimeoutResetThreshold {
+		if !evt.LastSuccess.IsZero() {
+			c.logger.Warnf("WhatsApp keepalive timed out (%d/%d, last success %s ago)",
+				evt.ErrorCount, keepAliveTimeoutResetThreshold, time.Since(evt.LastSuccess).Round(time.Second))
+		} else {
+			c.logger.Warnf("WhatsApp keepalive timed out (%d/%d)", evt.ErrorCount, keepAliveTimeoutResetThreshold)
+		}
+
+		return
+	}
+
+	c.RLock()
+	ctx := c.Ctx
+	c.RUnlock()
+
+	if ctx == nil {
+		return
+	}
+
+	c.triggerConnectionReset(ctx, nil, func() {
+		if !evt.LastSuccess.IsZero() {
+			c.logger.Warnf("WhatsApp keepalive timed out %d consecutive times (last success %s ago); forcing reconnect",
+				evt.ErrorCount, time.Since(evt.LastSuccess).Round(time.Second))
+		} else {
+			c.logger.Warnf("WhatsApp keepalive timed out %d consecutive times; forcing reconnect", evt.ErrorCount)
+		}
+	})
 }
 
 func (c *Client) announcePresenceAsync() {
