@@ -349,8 +349,9 @@ type MastodonConfig struct {
 	Bridge    BridgeConfig
 	Formatter FormatterConfig
 
-	DefaultServer string
-	SkipTLSVerify bool
+	DefaultServer         string
+	SkipTLSVerify         bool
+	DisconnectNoticeGrace time.Duration
 
 	ClientID     string
 	ClientSecret string
@@ -954,8 +955,9 @@ func (c *Config) buildRuntimeCfg() *RuntimeConfig {
 			Bridge:    mdBridge,
 			Formatter: mdFormatter,
 
-			DefaultServer: mdDefaultServer,
-			SkipTLSVerify: c.v.GetBool("mastodon.SkipTLSVerify"),
+			DefaultServer:         mdDefaultServer,
+			SkipTLSVerify:         c.v.GetBool("mastodon.SkipTLSVerify"),
+			DisconnectNoticeGrace: c.v.GetDuration(c.key(sectionMastodon, "DisconnectNoticeGrace")),
 
 			ClientID:     c.v.GetString("mastodon.clientid"),
 			ClientSecret: c.v.GetString("mastodon.clientsecret"),

@@ -18,11 +18,13 @@ import (
 )
 
 const (
-	mastodonDialTimeout       = 15 * time.Second
-	mastodonKeepAlive         = 30 * time.Second
-	mastodonIdleConnTimeout   = 120 * time.Second
-	mastodonH2SendPingTimeout = 45 * time.Second
-	mastodonH2PingTimeout     = 15 * time.Second
+	mastodonDialTimeout        = 5 * time.Second
+	mastodonAPIResponseTimeout = 10 * time.Second
+	mastodonStreamRespTimeout  = 30 * time.Second
+	mastodonKeepAlive          = 30 * time.Second
+	mastodonIdleConnTimeout    = 120 * time.Second
+	mastodonH2SendPingTimeout  = 45 * time.Second
+	mastodonH2PingTimeout      = 15 * time.Second
 
 	suspendWatchdogInterval = 30 * time.Second
 	suspendWatchdogDrift    = 15 * time.Second
@@ -53,18 +55,31 @@ func (b *trackedStreamBody) Close() error {
 }
 
 type mastodonStreamTransport struct {
-	next            http.RoundTripper
+	api             http.RoundTripper
+	stream          http.RoundTripper
+	sharedTransport bool
 	onStreamConnect func()
 	onStreamEnd     func()
 }
 
+func isMastodonStreamingRequest(req *http.Request) bool {
+	return req != nil && req.URL != nil && strings.Contains(req.URL.Path, "/api/v1/streaming/")
+}
+
 func (t *mastodonStreamTransport) RoundTrip(req *http.Request) (*http.Response, error) {
-	resp, err := t.next.RoundTrip(req)
+	streaming := isMastodonStreamingRequest(req)
+
+	rt := t.api
+	if streaming && t.stream != nil {
+		rt = t.stream
+	}
+
+	resp, err := rt.RoundTrip(req)
 	if err != nil {
 		return nil, err
 	}
 
-	if resp != nil && resp.StatusCode == http.StatusOK && resp.Body != nil && req.URL != nil && strings.Contains(req.URL.Path, "/api/v1/streaming/") {
+	if streaming && resp != nil && resp.StatusCode == http.StatusOK && resp.Body != nil {
 		if t.onStreamEnd != nil {
 			resp.Body = &trackedStreamBody{
 				ReadCloser: resp.Body,
@@ -85,18 +100,18 @@ func (t *mastodonStreamTransport) CloseIdleConnections() {
 		CloseIdleConnections()
 	}
 
-	if c, ok := t.next.(idleCloser); ok {
+	if c, ok := t.api.(idleCloser); ok {
 		c.CloseIdleConnections()
+	}
+
+	if !t.sharedTransport {
+		if c, ok := t.stream.(idleCloser); ok {
+			c.CloseIdleConnections()
+		}
 	}
 }
 
-func newBaseMastodonTransport(skipTLSVerify bool) http.RoundTripper {
-	stdBase, ok := http.DefaultTransport.(*http.Transport)
-	if !ok {
-		// Preserve non-*http.Transport overrides (e.g. test host-rewriting RoundTrippers).
-		return http.DefaultTransport
-	}
-
+func newBaseMastodonTransport(stdBase *http.Transport, skipTLSVerify bool, responseHeaderTimeout time.Duration) *http.Transport {
 	tr := stdBase.Clone()
 	tr.Proxy = http.ProxyFromEnvironment
 	tr.DialContext = (&net.Dialer{
@@ -109,6 +124,7 @@ func newBaseMastodonTransport(skipTLSVerify bool) http.RoundTripper {
 	tr.IdleConnTimeout = mastodonIdleConnTimeout
 	tr.TLSHandshakeTimeout = mastodonDialTimeout
 	tr.ExpectContinueTimeout = time.Second
+	tr.ResponseHeaderTimeout = responseHeaderTimeout
 	tr.HTTP2 = &http.HTTP2Config{
 		SendPingTimeout: mastodonH2SendPingTimeout,
 		PingTimeout:     mastodonH2PingTimeout,
@@ -127,8 +143,23 @@ func newBaseMastodonTransport(skipTLSVerify bool) http.RoundTripper {
 }
 
 func newMastodonTransport(skipTLSVerify bool, onStreamConnect, onStreamEnd func()) http.RoundTripper {
+	base := http.DefaultTransport
+
+	stdBase, ok := base.(*http.Transport)
+	if !ok {
+		// Preserve non-*http.Transport overrides (e.g. test host-rewriting RoundTrippers).
+		return &mastodonStreamTransport{
+			api:             base,
+			stream:          base,
+			sharedTransport: true,
+			onStreamConnect: onStreamConnect,
+			onStreamEnd:     onStreamEnd,
+		}
+	}
+
 	return &mastodonStreamTransport{
-		next:            newBaseMastodonTransport(skipTLSVerify),
+		api:             newBaseMastodonTransport(stdBase, skipTLSVerify, mastodonAPIResponseTimeout),
+		stream:          newBaseMastodonTransport(stdBase, skipTLSVerify, mastodonStreamRespTimeout),
 		onStreamConnect: onStreamConnect,
 		onStreamEnd:     onStreamEnd,
 	}

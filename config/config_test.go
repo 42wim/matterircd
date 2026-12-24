@@ -553,6 +553,7 @@ func TestDisconnectNoticeGraceConfig(t *testing.T) {
 	assert.Equal(t, 20*time.Second, rc.Signal.DisconnectNoticeGrace)
 	assert.Equal(t, 20*time.Second, rc.WhatsApp.DisconnectNoticeGrace)
 	assert.Equal(t, 20*time.Second, rc.RocketChat.DisconnectNoticeGrace)
+	assert.Equal(t, 20*time.Second, rc.Mastodon.DisconnectNoticeGrace)
 
 	writeTestFile(t, cfgPath, `[bridge]
 DisconnectNoticeGrace = "30s"
@@ -572,6 +573,22 @@ DisconnectNoticeGrace = "10s"
 	rc = cfg.Current()
 	assert.Equal(t, 30*time.Second, rc.Mattermost.DisconnectNoticeGrace)
 	assert.Equal(t, 30*time.Second, rc.RocketChat.DisconnectNoticeGrace)
+	assert.Equal(t, 30*time.Second, rc.Mastodon.DisconnectNoticeGrace)
 	assert.Equal(t, time.Duration(0), rc.Signal.DisconnectNoticeGrace)
 	assert.Equal(t, 10*time.Second, rc.WhatsApp.DisconnectNoticeGrace)
+
+	writeTestFile(t, cfgPath, `[bridge]
+DisconnectNoticeGrace = "30s"
+
+[mastodon]
+DisconnectNoticeGrace = "12s"
+`)
+
+	err = cfg.Reload()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	rc = cfg.Current()
+	assert.Equal(t, 12*time.Second, rc.Mastodon.DisconnectNoticeGrace)
 }

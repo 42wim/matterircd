@@ -3025,9 +3025,11 @@ func (u *User) addUsersToChannelsFor(bridgeGen uint64) {
 	}
 
 	withinGrace := u.handleBridgeReconnectFromSync() && isReconnect
+	hasChannelSync := syncBr.Protocol() != serviceMastodon
 
-	// Announce if this is initial login OR a long-offline reconnect
-	if isHeavySync && !withinGrace {
+	// Announce if this is initial login OR a long-offline reconnect (skip for Mastodon,
+	// which only joins #mastodon and has no channel list or history replay).
+	if hasChannelSync && isHeavySync && !withinGrace {
 		logger.Info("starting channel synchronization and history replays")
 		u.sendServerNotice(fmt.Sprintf("starting channel synchronization and history replays%s (this could be a while)%s", ellipsis, ellipsis))
 	}
@@ -3227,9 +3229,9 @@ func (u *User) addUsersToChannelsFor(bridgeGen uint64) {
 		u.eventLoopMutex.Unlock()
 
 		// Announce completion on heavy syncs or whenever messages were replayed
-		// (skipping the IRC notice on empty grace-window reconnects).
+		// (skipping the IRC notice on empty grace-window reconnects and on Mastodon).
 		replayedMsgs := stats.replayedMessages.Load()
-		if isHeavySync || replayedMsgs > 0 {
+		if hasChannelSync && (isHeavySync || replayedMsgs > 0) {
 			duration := time.Since(syncStartTime)
 			summary := formatSyncSummary(&stats, duration)
 			logger.Info(summary)
@@ -6721,6 +6723,10 @@ func (u *User) disconnectNoticeGrace(protocol string) time.Duration {
 		if protocol == "" {
 			protocol = br.Protocol()
 		}
+	}
+
+	if protocol == serviceMastodon && u.cfg != nil {
+		return u.cfg.Mastodon().DisconnectNoticeGrace
 	}
 
 	if cfg := u.sharedCfgForProtocol(protocol); cfg != nil {
