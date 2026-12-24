@@ -2496,6 +2496,213 @@ func TestChannelJoinConcurrentBroadcastOrder(t *testing.T) {
 	}
 }
 
+func TestChannelJoinAtomicWithNamesAgainstConcurrentWrite(t *testing.T) {
+	br := &replayTestBridge{protocol: serviceMattermost}
+	u, _ := newTestUserBridge(t, "", br)
+
+	sender := &User{
+		UserInfo: &bridge.UserInfo{Nick: "peer", User: "u-peer", Host: testResolveHost, Ghost: true},
+	}
+
+	uCapture := &joinOrderCaptureConn{}
+	u.Conn = uCapture
+
+	chOther := u.Srv.Channel("#other-concurrent")
+
+	err := chOther.Join(u)
+	if err != nil {
+		t.Fatalf("other join failed: %v", err)
+	}
+
+	uCapture.mu.Lock()
+	uCapture.msgs = nil
+	uCapture.mu.Unlock()
+
+	msgDone := make(chan struct{})
+
+	// Launch a concurrent PRIVMSG to u the instant JOIN hits the wire. Because Join
+	// encodes JOIN + RPL_NAMREPLY + RPL_ENDOFNAMES under one u.writeMu acquisition,
+	// the concurrent PRIVMSG must wait until after RPL_ENDOFNAMES.
+	uCapture.onJoin = func() {
+		started := make(chan struct{})
+
+		go func() {
+			defer close(msgDone)
+
+			close(started)
+			chOther.Message(sender, "concurrent-other-msg")
+		}()
+
+		<-started
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	chTarget := u.Srv.Channel("#join-atomic")
+
+	err = chTarget.Join(u)
+	if err != nil {
+		t.Fatalf("target join failed: %v", err)
+	}
+
+	uCapture.mu.Lock()
+	uCapture.onJoin = nil
+	uCapture.mu.Unlock()
+
+	<-msgDone
+
+	uCapture.mu.Lock()
+	msgs := append([]*irc.Message(nil), uCapture.msgs...)
+	uCapture.mu.Unlock()
+
+	joinIdx := -1
+	endIdx := -1
+	privIdx := -1
+
+	for i, m := range msgs {
+		switch m.Command {
+		case irc.JOIN:
+			joinIdx = i
+		case irc.RPL_ENDOFNAMES:
+			endIdx = i
+		case irc.PRIVMSG:
+			assert.Equal(t, "concurrent-other-msg", m.Trailing)
+
+			privIdx = i
+		}
+	}
+
+	assert.Zero(t, joinIdx, "JOIN must be emitted first")
+	assert.Greater(t, endIdx, joinIdx, "RPL_ENDOFNAMES must follow JOIN")
+	assert.Greater(t, privIdx, endIdx, "concurrent PRIVMSG must not interleave between JOIN and RPL_ENDOFNAMES")
+
+	// Empty-channel sendNamesWithLeading encodes [JOIN, RPL_ENDOFNAMES] together.
+	uCapture.mu.Lock()
+	uCapture.msgs = nil
+	uCapture.mu.Unlock()
+
+	chEmpty, ok := u.Srv.Channel("#empty-leading").(*channel)
+	if !ok {
+		t.Fatal("expected *channel")
+	}
+
+	leadJoin := &irc.Message{Prefix: u.Prefix(), Command: irc.JOIN, Params: []string{"#empty-leading"}}
+
+	err = chEmpty.sendNamesWithLeading(u, leadJoin)
+	if err != nil {
+		t.Fatalf("sendNamesWithLeading on empty channel failed: %v", err)
+	}
+
+	uCapture.mu.Lock()
+	emptyMsgs := append([]*irc.Message(nil), uCapture.msgs...)
+	uCapture.mu.Unlock()
+
+	if assert.Len(t, emptyMsgs, 2) {
+		assert.Equal(t, irc.JOIN, emptyMsgs[0].Command)
+		assert.Equal(t, irc.RPL_ENDOFNAMES, emptyMsgs[1].Command)
+	}
+
+	// Ghost join broadcasts JOIN to existing real users without encoding NAMES to the ghost.
+	ghostCapture := &joinOrderCaptureConn{}
+	ghost := NewUser(ghostCapture)
+	ghost.UserInfo = &bridge.UserInfo{Nick: "ghostpeer", User: "u-ghostpeer", Host: testResolveHost, Ghost: true}
+
+	uCapture.mu.Lock()
+	uCapture.msgs = nil
+	uCapture.mu.Unlock()
+
+	err = chTarget.Join(ghost)
+	if err != nil {
+		t.Fatalf("ghost join failed: %v", err)
+	}
+
+	assert.True(t, chTarget.HasUser(ghost))
+
+	ghostCapture.mu.Lock()
+	assert.Empty(t, ghostCapture.msgs)
+	ghostCapture.mu.Unlock()
+
+	uCapture.mu.Lock()
+	if assert.Len(t, uCapture.msgs, 1) {
+		assert.Equal(t, irc.JOIN, uCapture.msgs[0].Command)
+	}
+	uCapture.mu.Unlock()
+}
+
+func TestChannelJoinAtomicWithNamesAsyncWriteLoop(t *testing.T) {
+	br := &replayTestBridge{protocol: serviceMattermost}
+	u, _ := newTestUserBridge(t, "", br)
+
+	sender := &User{
+		UserInfo: &bridge.UserInfo{Nick: "peer", User: "u-peer", Host: testResolveHost, Ghost: true},
+	}
+
+	uCapture := &joinOrderCaptureConn{}
+	u.Conn = uCapture
+	u.startWriteLoopWithSize(64)
+
+	t.Cleanup(func() {
+		_ = u.Close()
+	})
+
+	chOther := u.Srv.Channel("#other-async")
+
+	err := chOther.Join(u)
+	if err != nil {
+		t.Fatalf("other join failed: %v", err)
+	}
+
+	err = u.flushOutbound()
+	if err != nil {
+		t.Fatalf("flushOutbound failed: %v", err)
+	}
+
+	uCapture.mu.Lock()
+	uCapture.msgs = nil
+	uCapture.mu.Unlock()
+
+	chStress := u.Srv.Channel("#join-async-stress")
+
+	var wg sync.WaitGroup
+
+	wg.Go(func() {
+		for range 50 {
+			_ = chStress.Join(u)
+			chStress.Part(u, "")
+		}
+	})
+
+	wg.Go(func() {
+		for range 200 {
+			chOther.Message(sender, "async-other-msg")
+			chStress.Message(sender, "async-same-msg")
+		}
+	})
+
+	wg.Wait()
+
+	err = u.flushOutbound()
+	if err != nil {
+		t.Fatalf("flushOutbound after stress failed: %v", err)
+	}
+
+	uCapture.mu.Lock()
+	msgs := append([]*irc.Message(nil), uCapture.msgs...)
+	uCapture.mu.Unlock()
+
+	inJoinSequence := false
+
+	for _, m := range msgs {
+		switch m.Command {
+		case irc.JOIN:
+			inJoinSequence = true
+		case irc.RPL_ENDOFNAMES:
+			inJoinSequence = false
+		case irc.PRIVMSG:
+			assert.False(t, inJoinSequence, "received PRIVMSG mid-JOIN before RPL_ENDOFNAMES on async write loop")
+		}
+	}
+}
+
 type syncLineCaptureConn struct {
 	mu    sync.Mutex
 	lines []string
