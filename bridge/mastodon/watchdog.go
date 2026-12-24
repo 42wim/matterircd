@@ -35,13 +35,15 @@ var errSuspendResume = errors.New("system suspend/resume")
 type trackedStreamBody struct {
 	io.ReadCloser
 
-	onEnd func()
-	once  sync.Once
+	onEnd     func()
+	onClose   func()
+	once      sync.Once
+	closeOnce sync.Once
 }
 
 func (b *trackedStreamBody) Read(p []byte) (int, error) {
 	n, err := b.ReadCloser.Read(p)
-	if err != nil {
+	if err != nil && b.onEnd != nil {
 		b.once.Do(b.onEnd)
 	}
 
@@ -49,42 +51,81 @@ func (b *trackedStreamBody) Read(p []byte) (int, error) {
 }
 
 func (b *trackedStreamBody) Close() error {
-	b.once.Do(b.onEnd)
+	if b.onEnd != nil {
+		b.once.Do(b.onEnd)
+	}
 
-	return b.ReadCloser.Close()
+	err := b.ReadCloser.Close()
+
+	if b.onClose != nil {
+		b.closeOnce.Do(b.onClose)
+	}
+
+	return err
 }
 
 type mastodonStreamTransport struct {
+	mu              sync.RWMutex
+	gen             uint64
 	api             http.RoundTripper
 	stream          http.RoundTripper
+	skipTLSVerify   bool
 	sharedTransport bool
 	onStreamConnect func()
 	onStreamEnd     func()
+}
+
+func closeTransportIdle(rt http.RoundTripper) {
+	type idleCloser interface {
+		CloseIdleConnections()
+	}
+
+	if c, ok := rt.(idleCloser); ok {
+		c.CloseIdleConnections()
+	}
 }
 
 func isMastodonStreamingRequest(req *http.Request) bool {
 	return req != nil && req.URL != nil && strings.Contains(req.URL.Path, "/api/v1/streaming/")
 }
 
+func (t *mastodonStreamTransport) closeIfRetired(gen uint64, rt http.RoundTripper) {
+	t.mu.RLock()
+	retired := t.gen != gen && !t.sharedTransport
+	t.mu.RUnlock()
+
+	if retired {
+		closeTransportIdle(rt)
+	}
+}
+
 func (t *mastodonStreamTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	streaming := isMastodonStreamingRequest(req)
+
+	t.mu.RLock()
+	gen := t.gen
 
 	rt := t.api
 	if streaming && t.stream != nil {
 		rt = t.stream
 	}
 
+	t.mu.RUnlock()
+
 	resp, err := rt.RoundTrip(req)
 	if err != nil {
+		t.closeIfRetired(gen, rt)
+
 		return nil, err
 	}
 
 	if streaming && resp != nil && resp.StatusCode == http.StatusOK && resp.Body != nil {
-		if t.onStreamEnd != nil {
-			resp.Body = &trackedStreamBody{
-				ReadCloser: resp.Body,
-				onEnd:      t.onStreamEnd,
-			}
+		resp.Body = &trackedStreamBody{
+			ReadCloser: resp.Body,
+			onEnd:      t.onStreamEnd,
+			onClose: func() {
+				t.closeIfRetired(gen, rt)
+			},
 		}
 
 		if t.onStreamConnect != nil {
@@ -96,19 +137,57 @@ func (t *mastodonStreamTransport) RoundTrip(req *http.Request) (*http.Response, 
 }
 
 func (t *mastodonStreamTransport) CloseIdleConnections() {
-	type idleCloser interface {
-		CloseIdleConnections()
+	t.mu.RLock()
+	api := t.api
+	stream := t.stream
+	shared := t.sharedTransport
+	t.mu.RUnlock()
+
+	closeTransportIdle(api)
+
+	if !shared {
+		closeTransportIdle(stream)
+	}
+}
+
+// ResetConnections replaces the tuned api and stream transports with fresh
+// pools and closes idle sockets on the retired transports. Unlike
+// CloseIdleConnections alone, swapping the transport ensures a post-wake SSE
+// reconnect never multiplexes onto a dead pre-sleep HTTP/2 ClientConn that
+// still had an active stream when reset ran.
+func (t *mastodonStreamTransport) ResetConnections() {
+	t.mu.Lock()
+
+	if t.sharedTransport {
+		api := t.api
+		t.mu.Unlock()
+
+		closeTransportIdle(api)
+
+		return
 	}
 
-	if c, ok := t.api.(idleCloser); ok {
-		c.CloseIdleConnections()
+	stdBase, ok := http.DefaultTransport.(*http.Transport)
+	if !ok {
+		api := t.api
+		stream := t.stream
+		t.mu.Unlock()
+
+		closeTransportIdle(api)
+		closeTransportIdle(stream)
+
+		return
 	}
 
-	if !t.sharedTransport {
-		if c, ok := t.stream.(idleCloser); ok {
-			c.CloseIdleConnections()
-		}
-	}
+	oldAPI := t.api
+	oldStream := t.stream
+	t.api = newBaseMastodonTransport(stdBase, t.skipTLSVerify, mastodonAPIResponseTimeout)
+	t.stream = newBaseMastodonTransport(stdBase, t.skipTLSVerify, mastodonStreamRespTimeout)
+	t.gen++
+	t.mu.Unlock()
+
+	closeTransportIdle(oldAPI)
+	closeTransportIdle(oldStream)
 }
 
 func newBaseMastodonTransport(stdBase *http.Transport, skipTLSVerify bool, responseHeaderTimeout time.Duration) *http.Transport {
@@ -160,6 +239,7 @@ func newMastodonTransport(skipTLSVerify bool, onStreamConnect, onStreamEnd func(
 	return &mastodonStreamTransport{
 		api:             newBaseMastodonTransport(stdBase, skipTLSVerify, mastodonAPIResponseTimeout),
 		stream:          newBaseMastodonTransport(stdBase, skipTLSVerify, mastodonStreamRespTimeout),
+		skipTLSVerify:   skipTLSVerify,
 		onStreamConnect: onStreamConnect,
 		onStreamEnd:     onStreamEnd,
 	}
@@ -300,10 +380,18 @@ func (m *Mastodon) drainStreamChan(ch chan mastodon.Event) {
 	}()
 }
 
-func (m *Mastodon) closeIdleConnections() {
-	if m.mc != nil {
-		m.mc.CloseIdleConnections()
+func (m *Mastodon) resetConnections() {
+	if m.mc == nil {
+		return
 	}
+
+	if rt, ok := m.mc.Transport.(*mastodonStreamTransport); ok {
+		rt.ResetConnections()
+
+		return
+	}
+
+	m.mc.CloseIdleConnections()
 }
 
 func (m *Mastodon) onStreamConnected() {
@@ -377,8 +465,8 @@ func (m *Mastodon) handleSuspendResume(ctx context.Context, wallDelta time.Durat
 
 	logger.Warnf("Mastodon wall-clock jump detected (%s, system suspend/resume); restarting stream", wallDelta.Round(time.Second))
 
-	// Evict stale pooled sockets before canceling streamCtx so the replacement
-	// SSE stream never reuses a dead pre-sleep idle connection.
-	m.closeIdleConnections()
+	// Swap out pre-sleep HTTP/2 pools before canceling streamCtx so the
+	// replacement SSE stream never multiplexes onto a dead active ClientConn.
+	m.resetConnections()
 	cancel()
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -16,13 +17,15 @@ import (
 
 	"github.com/42wim/matterircd/bridge"
 	"github.com/42wim/matterircd/config"
+	"github.com/mattn/go-mastodon"
 	"github.com/spf13/pflag"
 )
 
 type fakeIdleCloserTransport struct {
-	fn     func(*http.Request) (*http.Response, error)
-	calls  atomic.Int32
-	closed atomic.Int32
+	fn      func(*http.Request) (*http.Response, error)
+	onClose func()
+	calls   atomic.Int32
+	closed  atomic.Int32
 }
 
 func (f *fakeIdleCloserTransport) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -37,6 +40,24 @@ func (f *fakeIdleCloserTransport) RoundTrip(req *http.Request) (*http.Response, 
 
 func (f *fakeIdleCloserTransport) CloseIdleConnections() {
 	f.closed.Add(1)
+
+	if f.onClose != nil {
+		f.onClose()
+	}
+}
+
+type trackingStreamBody struct {
+	closed atomic.Bool
+}
+
+func (b *trackingStreamBody) Read([]byte) (int, error) {
+	return 0, io.EOF
+}
+
+func (b *trackingStreamBody) Close() error {
+	b.closed.Store(true)
+
+	return nil
 }
 
 type nonComparableIdleCloserTransport struct {
@@ -235,6 +256,182 @@ func TestMastodonStreamTransportRoutesAPIAndStream(t *testing.T) {
 	if ended.Load() != 1 {
 		t.Fatalf("expected onStreamEnd called once on stream close, got %d", ended.Load())
 	}
+}
+
+func TestMastodonStreamTransportResetConnections(t *testing.T) {
+	rt, ok := newMastodonTransport(true, nil, nil).(*mastodonStreamTransport)
+	if !ok {
+		t.Fatal("expected *mastodonStreamTransport")
+	}
+
+	origAPI := rt.api
+	origStream := rt.stream
+
+	rt.ResetConnections()
+
+	newAPI := assertTunedMastodonHTTPTransportSkipTLS(t, rt.api, mastodonAPIResponseTimeout, true)
+	newStream := assertTunedMastodonHTTPTransportSkipTLS(t, rt.stream, mastodonStreamRespTimeout, true)
+
+	if newAPI == origAPI || newStream == origStream {
+		t.Fatal("expected ResetConnections to swap both api and stream transports")
+	}
+
+	// Closing a stream opened before ResetConnections closes idle sockets on the
+	// retired pool AFTER the underlying body closes, even if Read already errored.
+	body := &trackingStreamBody{}
+
+	var (
+		closedAfterBody atomic.Bool
+		endedCount      atomic.Int32
+	)
+
+	retiredStream := &fakeIdleCloserTransport{
+		fn: func(*http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Body:       body,
+			}, nil
+		},
+		onClose: func() {
+			if body.closed.Load() {
+				closedAfterBody.Store(true)
+			}
+		},
+	}
+	retiredAPI := &fakeIdleCloserTransport{}
+	swapped := &mastodonStreamTransport{
+		api:         retiredAPI,
+		stream:      retiredStream,
+		onStreamEnd: func() { endedCount.Add(1) },
+	}
+
+	streamResp := roundTripTestRequest(t, swapped, "https://mastodon.example/api/v1/streaming/user")
+
+	swapped.ResetConnections()
+
+	if retiredAPI.closed.Load() != 1 || retiredStream.closed.Load() != 1 {
+		t.Fatalf("expected ResetConnections to close retired pools once, got api=%d stream=%d",
+			retiredAPI.closed.Load(), retiredStream.closed.Load())
+	}
+
+	// Simulate Read returning EOF/context.Canceled prior to defer resp.Body.Close().
+	buf := make([]byte, 1)
+
+	_, readErr := streamResp.Body.Read(buf)
+	if !errors.Is(readErr, io.EOF) {
+		t.Fatalf("expected io.EOF from Read, got %v", readErr)
+	}
+
+	if endedCount.Load() != 1 {
+		t.Fatalf("expected onStreamEnd fired on Read error, got %d", endedCount.Load())
+	}
+
+	if retiredStream.closed.Load() != 1 {
+		t.Fatalf("expected retired pool NOT closed before resp.Body.Close(), got %d", retiredStream.closed.Load())
+	}
+
+	err := streamResp.Body.Close()
+	if err != nil {
+		t.Fatalf("close retired stream body: %v", err)
+	}
+
+	if retiredStream.closed.Load() != 2 || !closedAfterBody.Load() {
+		t.Fatalf("expected retired stream pool closed after underlying body close, closed=%d afterBody=%v",
+			retiredStream.closed.Load(), closedAfterBody.Load())
+	}
+}
+
+func TestHandleStreamErrorResetsConnectionsOnlyWhenUnrecovered(t *testing.T) {
+	rt, ok := newMastodonTransport(false, nil, nil).(*mastodonStreamTransport)
+	if !ok {
+		t.Fatal("expected *mastodonStreamTransport")
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	mc := &mastodon.Client{}
+	mc.Transport = rt
+
+	m := &Mastodon{
+		mc:                mc,
+		ctx:               ctx,
+		cancel:            cancel,
+		streamConnectedCh: make(chan struct{}, 1),
+	}
+	m.connected.Store(true)
+
+	// When a replacement stream is already active, handleStreamError skips ResetConnections.
+	m.activeStreams.Store(1)
+
+	origStream := rt.stream
+
+	stop, _ := m.handleStreamError(errors.New("stale error"), ctx.Done(), nil, time.Millisecond, time.Millisecond, time.Second)
+	if stop {
+		t.Fatal("expected handleStreamError not to stop on recovered stream")
+	}
+
+	if rt.stream != origStream {
+		t.Fatal("expected ResetConnections skipped when replacement stream is already active")
+	}
+
+	// When unrecovered, handleStreamError swaps transports before sleeping for backoff.
+	m.activeStreams.Store(0)
+
+	stop, _ = m.handleStreamError(errors.New("timeout awaiting response headers"), ctx.Done(), nil, time.Millisecond, time.Millisecond, time.Second)
+	if stop {
+		t.Fatal("expected handleStreamError not to stop on transient error")
+	}
+
+	if rt.stream == origStream {
+		t.Fatal("expected ResetConnections to swap stream transport on unrecovered stream error")
+	}
+}
+
+func TestMastodonStreamTransportResetConnectionsSharedCustom(t *testing.T) {
+	orig := http.DefaultTransport
+
+	t.Cleanup(func() {
+		http.DefaultTransport = orig
+	})
+
+	custom := &fakeIdleCloserTransport{}
+	http.DefaultTransport = custom
+
+	rt, ok := newMastodonTransport(false, nil, nil).(*mastodonStreamTransport)
+	if !ok {
+		t.Fatal("expected *mastodonStreamTransport")
+	}
+
+	rt.ResetConnections()
+
+	if rt.api != custom || rt.stream != custom {
+		t.Fatal("expected ResetConnections to preserve custom http.DefaultTransport verbatim")
+	}
+
+	if custom.closed.Load() != 1 {
+		t.Fatalf("expected shared custom transport closed once on reset, got %d", custom.closed.Load())
+	}
+}
+
+func assertTunedMastodonHTTPTransportSkipTLS(t *testing.T, rt http.RoundTripper, wantRespTimeout time.Duration, wantSkipTLS bool) *http.Transport {
+	t.Helper()
+
+	tr, ok := rt.(*http.Transport)
+	if !ok {
+		t.Fatalf("expected tuned *http.Transport, got %T", rt)
+	}
+
+	if tr.TLSHandshakeTimeout != mastodonDialTimeout || tr.ResponseHeaderTimeout != wantRespTimeout {
+		t.Fatalf("unexpected timeouts: tls=%s respHeader=%s", tr.TLSHandshakeTimeout, tr.ResponseHeaderTimeout)
+	}
+
+	gotSkipTLS := tr.TLSClientConfig != nil && tr.TLSClientConfig.InsecureSkipVerify
+	if gotSkipTLS != wantSkipTLS {
+		t.Fatalf("InsecureSkipVerify=%v, want %v", gotSkipTLS, wantSkipTLS)
+	}
+
+	return tr
 }
 
 func TestJitterBackoff(t *testing.T) {
