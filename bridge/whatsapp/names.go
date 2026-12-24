@@ -60,9 +60,11 @@ func (w *WhatsApp) rebuildNicksLocked(users []*whatsappclient.User) []string {
 
 	prevNickByJID := w.nickByJID
 	prevRealByJID := w.realByJID
+	prevIdentByJID := w.identByJID
 	nickByJID := make(map[string]string, len(users))
 	jidByNick := make(map[string]string, len(users))
 	realByJID := make(map[string]string, len(users))
+	identByJID := make(map[string]string, len(users))
 
 	var changed []string
 
@@ -75,10 +77,12 @@ func (w *WhatsApp) rebuildNicksLocked(users []*whatsappclient.User) []string {
 		nick := deduplicateName(base, u.JID, jidByNick, maxIRCNickLen)
 		display := firstNonEmpty(u.ContactName, u.PushName, u.BusinessName, u.PhoneNumber, nick)
 		realName := formatUserRealName(u, display)
+		ident := whatsappIdent(u)
 
 		nickByJID[u.JID] = nick
 		jidByNick[strings.ToLower(nick)] = u.JID
 		realByJID[u.JID] = realName
+		identByJID[u.JID] = ident
 
 		prevNick, hadPrev := prevNickByJID[u.JID]
 		if !hadPrev && w.fallbackNicks != nil {
@@ -90,7 +94,9 @@ func (w *WhatsApp) rebuildNicksLocked(users []*whatsappclient.User) []string {
 
 		if hadPrev {
 			prevReal, hadPrevReal := prevRealByJID[u.JID]
-			if prevNick != nick || (hadPrevReal && prevReal != realName) {
+			prevIdent, hadPrevIdent := prevIdentByJID[u.JID]
+
+			if prevNick != nick || (hadPrevReal && prevReal != realName) || (hadPrevIdent && prevIdent != ident) {
 				changed = append(changed, u.JID)
 			}
 		}
@@ -99,6 +105,7 @@ func (w *WhatsApp) rebuildNicksLocked(users []*whatsappclient.User) []string {
 	w.nickByJID = nickByJID
 	w.jidByNick = jidByNick
 	w.realByJID = realByJID
+	w.identByJID = identByJID
 
 	return changed
 }
@@ -213,8 +220,35 @@ func (w *WhatsApp) channelIDByName(name string) string {
 	return id
 }
 
+func isASCIIPhoneDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+
+	for i := range len(s) {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+
+	return true
+}
+
 func jidLocalpart(jid string) string {
 	local, _, _ := strings.Cut(jid, "@")
+	return local
+}
+
+func jidIdentFallback(jid string) string {
+	local, domain, ok := strings.Cut(jid, "@")
+	if local == "" {
+		return ""
+	}
+
+	if ok && strings.EqualFold(domain, "s.whatsapp.net") && isASCIIPhoneDigits(local) {
+		return "+" + local
+	}
+
 	return local
 }
 
@@ -240,7 +274,7 @@ func whatsappIdent(u *whatsappclient.User) string {
 		return lid
 	}
 
-	return firstNonEmpty(u.PhoneNumber, jidLocalpart(u.JID))
+	return firstNonEmpty(u.PhoneNumber, jidIdentFallback(u.JID))
 }
 
 func (w *WhatsApp) userToBridgeInfo(u *whatsappclient.User) *bridge.UserInfo {

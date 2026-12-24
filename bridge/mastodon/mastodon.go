@@ -267,8 +267,12 @@ func (m *Mastodon) GetUser(ctx context.Context, userID string) *bridge.UserInfo 
 	me := m.me
 	m.RUnlock()
 
-	if me != nil && me.Username != "" && strings.EqualFold(userID, me.Username) {
-		info := m.createUser(me)
+	if me == nil || me.Username == "" {
+		return nil
+	}
+
+	info := m.createUser(me)
+	if info.User != "" && strings.EqualFold(userID, info.User) {
 		info.Ghost = false
 		info.Me = true
 
@@ -289,6 +293,7 @@ func (m *Mastodon) GetUserCount() int {
 func (m *Mastodon) GetMe() *bridge.UserInfo {
 	m.RLock()
 	me := m.me
+	serverHost := m.serverHost
 	m.RUnlock()
 
 	if me != nil && me.Username != "" {
@@ -299,7 +304,7 @@ func (m *Mastodon) GetMe() *bridge.UserInfo {
 		return info
 	}
 
-	return &bridge.UserInfo{Nick: "me", Username: "me", Me: true, User: "me", Host: m.serverHost}
+	return &bridge.UserInfo{Nick: "me", Username: "me", Me: true, User: "me", Host: serverHost}
 }
 
 func (m *Mastodon) GetUserByUsername(ctx context.Context, username string) *bridge.UserInfo {
@@ -749,7 +754,10 @@ func (m *Mastodon) createUser(muser *mastodon.Account) *bridge.UserInfo {
 		return &bridge.UserInfo{}
 	}
 
+	m.RLock()
 	host := m.serverHost
+	m.RUnlock()
+
 	username := muser.Username
 
 	if host == "" {
@@ -757,7 +765,7 @@ func (m *Mastodon) createUser(muser *mastodon.Account) *bridge.UserInfo {
 
 		if m.mc != nil {
 			u, err := url.Parse(m.mc.Config.Server)
-			if err == nil {
+			if err == nil && u.Hostname() != "" {
 				host = u.Hostname()
 			}
 		}
@@ -773,9 +781,15 @@ func (m *Mastodon) createUser(muser *mastodon.Account) *bridge.UserInfo {
 		roles = "bot"
 	}
 
+	canonicalUser := username
+	if host != "" {
+		canonicalUser = username + "@" + host
+	}
+
 	info := &bridge.UserInfo{
 		Nick:        strings.ReplaceAll(muser.Acct, "@", "|"),
-		User:        username,
+		User:        canonicalUser,
+		Ident:       username,
 		Real:        host,
 		Host:        host,
 		Roles:       roles,

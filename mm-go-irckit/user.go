@@ -151,13 +151,13 @@ func (u *User) getUser() string {
 	return u.User
 }
 
-func isDisallowedIRCIdentByte(b byte) bool {
-	return b == '\r' || b == '\n' || b == 0 || b == ' ' || b == '@' || b == '!'
+func isDisallowedIRCPrefixFieldByte(b byte) bool {
+	return b <= ' ' || b == 0x7f || b == '@' || b == '!'
 }
 
-func sanitizeIRCIdent(s string) string {
+func sanitizeIRCPrefixField(s string) string {
 	for i := range len(s) {
-		if !isDisallowedIRCIdentByte(s[i]) {
+		if !isDisallowedIRCPrefixFieldByte(s[i]) {
 			continue
 		}
 
@@ -167,7 +167,7 @@ func sanitizeIRCIdent(s string) string {
 		b.WriteString(s[:i])
 
 		for j := i; j < len(s); j++ {
-			if isDisallowedIRCIdentByte(s[j]) {
+			if isDisallowedIRCPrefixFieldByte(s[j]) {
 				b.WriteByte('_')
 			} else {
 				b.WriteByte(s[j])
@@ -192,7 +192,7 @@ func (u *User) getIdent() string {
 		return ""
 	}
 
-	return sanitizeIRCIdent(cmp.Or(u.Ident, u.User))
+	return sanitizeIRCPrefixField(cmp.Or(u.Ident, u.User))
 }
 
 func (u *User) getHost() string {
@@ -207,7 +207,7 @@ func (u *User) getHost() string {
 		return ""
 	}
 
-	return u.Host
+	return sanitizeIRCPrefixField(u.Host)
 }
 
 func (u *User) getReal() string {
@@ -303,7 +303,11 @@ func (u *User) setIdentity(user, ident, host string, mentionKeys []string) strin
 
 	oldID := strings.ToLower(u.User)
 	u.Me = true
-	u.User = user
+
+	if user != "" {
+		u.User = user
+	}
+
 	u.Ident = ident
 
 	if host != "" && host != serviceName {
@@ -405,8 +409,8 @@ func (u *User) Prefix() *irc.Prefix {
 
 	return &irc.Prefix{
 		Name: u.Nick,
-		User: sanitizeIRCIdent(cmp.Or(u.Ident, u.User)),
-		Host: u.Host,
+		User: sanitizeIRCPrefixField(cmp.Or(u.Ident, u.User)),
+		Host: sanitizeIRCPrefixField(u.Host),
 	}
 }
 

@@ -5164,6 +5164,7 @@ func (u *User) loginTo(protocol string) error {
 		u.lastSync = time.Time{}
 		u.eventLoopMutex.Unlock()
 
+		u.restoreClientIdentity()
 		restoreServices()
 
 		return err
@@ -6350,8 +6351,8 @@ func (u *User) handleTyping(br bridge.Bridger, e *bridge.TypingEvent) {
 	// Use the ghost's nick so it matches the (sanitized) nick in the channel's user list.
 	ghost := u.createUserFromInfo(e.Sender)
 	nick := ghost.getNick()
-	user := cmp.Or(ghost.getIdent(), nick)
-	host := cmp.Or(ghost.getHost(), br.Protocol())
+	user := sanitizeIRCPrefixField(cmp.Or(ghost.getIdent(), nick))
+	host := sanitizeIRCPrefixField(cmp.Or(ghost.getHost(), br.Protocol()))
 
 	prefix := nick + "!" + user + "@" + host
 
