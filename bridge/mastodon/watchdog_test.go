@@ -31,23 +31,20 @@ func (f *fakeIdleCloserTransport) CloseIdleConnections() {
 	f.closed.Add(1)
 }
 
-func TestNewMastodonTransport(t *testing.T) {
-	rt, ok := newMastodonTransport(false, nil, nil).(*mastodonStreamTransport)
-	if !ok {
-		t.Fatalf("expected *mastodonStreamTransport, got %T", newMastodonTransport(false, nil, nil))
-	}
+func assertTunedMastodonHTTPTransport(t *testing.T, rt http.RoundTripper, wantRespTimeout time.Duration) *http.Transport {
+	t.Helper()
 
-	tr, ok := rt.next.(*http.Transport)
+	tr, ok := rt.(*http.Transport)
 	if !ok {
-		t.Fatalf("expected tuned *http.Transport, got %T", rt.next)
+		t.Fatalf("expected tuned *http.Transport, got %T", rt)
 	}
 
 	if !tr.ForceAttemptHTTP2 || tr.Proxy == nil || tr.DialContext == nil {
 		t.Fatalf("expected HTTP/2, ProxyFromEnvironment, and DialContext configured: %#v", tr)
 	}
 
-	if tr.TLSHandshakeTimeout != mastodonDialTimeout || tr.IdleConnTimeout != mastodonIdleConnTimeout {
-		t.Fatalf("unexpected timeouts: tls=%s idle=%s", tr.TLSHandshakeTimeout, tr.IdleConnTimeout)
+	if tr.TLSHandshakeTimeout != mastodonDialTimeout || tr.IdleConnTimeout != mastodonIdleConnTimeout || tr.ResponseHeaderTimeout != wantRespTimeout {
+		t.Fatalf("unexpected timeouts: tls=%s idle=%s respHeader=%s", tr.TLSHandshakeTimeout, tr.IdleConnTimeout, tr.ResponseHeaderTimeout)
 	}
 
 	if tr.HTTP2 == nil || tr.HTTP2.SendPingTimeout != mastodonH2SendPingTimeout || tr.HTTP2.PingTimeout != mastodonH2PingTimeout {
@@ -57,29 +54,48 @@ func TestNewMastodonTransport(t *testing.T) {
 	if tr.TLSClientConfig != nil && tr.TLSClientConfig.InsecureSkipVerify {
 		t.Fatal("expected InsecureSkipVerify=false when skipTLSVerify=false")
 	}
+
+	return tr
+}
+
+func TestNewMastodonTransport(t *testing.T) {
+	rt, ok := newMastodonTransport(false, nil, nil).(*mastodonStreamTransport)
+	if !ok {
+		t.Fatalf("expected *mastodonStreamTransport, got %T", newMastodonTransport(false, nil, nil))
+	}
+
+	apiTr := assertTunedMastodonHTTPTransport(t, rt.api, mastodonAPIResponseTimeout)
+	streamTr := assertTunedMastodonHTTPTransport(t, rt.stream, mastodonStreamRespTimeout)
+
+	if apiTr == streamTr {
+		t.Fatal("expected split api and stream transports")
+	}
 }
 
 func TestNewMastodonTransportSkipTLSAndCloseIdle(t *testing.T) {
-	// SkipTLSVerify clones transport and sets InsecureSkipVerify without mutating default transport.
+	// SkipTLSVerify clones both split transports and sets InsecureSkipVerify without mutating default transport.
 	skipRT, ok := newMastodonTransport(true, nil, nil).(*mastodonStreamTransport)
 	if !ok {
 		t.Fatal("expected *mastodonStreamTransport for skipTLSVerify")
 	}
 
-	skipTr, ok := skipRT.next.(*http.Transport)
-	if !ok || skipTr.TLSClientConfig == nil || !skipTr.TLSClientConfig.InsecureSkipVerify {
-		t.Fatalf("expected *http.Transport with InsecureSkipVerify=true, got %#v", skipRT.next)
+	for _, candidate := range []http.RoundTripper{skipRT.api, skipRT.stream} {
+		skipTr, ok := candidate.(*http.Transport)
+		if !ok || skipTr.TLSClientConfig == nil || !skipTr.TLSClientConfig.InsecureSkipVerify {
+			t.Fatalf("expected *http.Transport with InsecureSkipVerify=true, got %#v", candidate)
+		}
 	}
 
-	// CloseIdleConnections delegates through mastodonStreamTransport.
-	fake := &fakeIdleCloserTransport{}
+	// CloseIdleConnections delegates to both split transports.
+	fakeAPI := &fakeIdleCloserTransport{}
+	fakeStream := &fakeIdleCloserTransport{}
 	client := &http.Client{
-		Transport: &mastodonStreamTransport{next: fake},
+		Transport: &mastodonStreamTransport{api: fakeAPI, stream: fakeStream},
 	}
 	client.CloseIdleConnections()
 
-	if fake.closed.Load() != 1 {
-		t.Fatalf("expected CloseIdleConnections delegated once, got %d", fake.closed.Load())
+	if fakeAPI.closed.Load() != 1 || fakeStream.closed.Load() != 1 {
+		t.Fatalf("expected CloseIdleConnections delegated once to both pools, got api=%d stream=%d", fakeAPI.closed.Load(), fakeStream.closed.Load())
 	}
 }
 
@@ -98,8 +114,15 @@ func TestNewMastodonTransportPreservesCustomDefaultTransport(t *testing.T) {
 		t.Fatal("expected *mastodonStreamTransport")
 	}
 
-	if rt.next != custom {
-		t.Fatalf("expected custom http.DefaultTransport preserved verbatim, got %T", rt.next)
+	if rt.api != custom || rt.stream != custom {
+		t.Fatalf("expected custom http.DefaultTransport preserved verbatim, got api=%T stream=%T", rt.api, rt.stream)
+	}
+
+	// Shared custom transport is closed once by CloseIdleConnections.
+	rt.CloseIdleConnections()
+
+	if custom.closed.Load() != 1 {
+		t.Fatalf("expected shared custom transport closed once, got %d", custom.closed.Load())
 	}
 }
 

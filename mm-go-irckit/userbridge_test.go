@@ -6460,4 +6460,24 @@ func TestDisconnectGraceWindowPresenceInitialBlipAndEdgeCases(t *testing.T) {
 		assert.Equal(t, int32(0), statusCalls.Load())
 		assert.Empty(t, rc.take())
 	})
+
+	t.Run("prolonged Mastodon reconnect skips empty channel sync notices", func(t *testing.T) {
+		br := &refreshableTestBridge{
+			replayTestBridge: &replayTestBridge{protocol: serviceMastodon},
+		}
+		u, rc, gen, wg := setupGraceReconnectUser(t, "[mastodon]\nDisconnectNoticeGrace = \"25ms\"\n", br)
+
+		u.handleBridgeWsErrorFor(serviceMastodon, errors.New("system suspend/resume"))
+		assert.Eventually(t, func() bool {
+			return strings.Contains(rc.take(), ":Mastodon NOTICE * :*** Disconnected from Mastodon (system suspend/resume; up 5h23m), reconnecting...")
+		}, 2*time.Second, 5*time.Millisecond)
+
+		u.addUsersToChannelsFor(gen)
+		wg.Wait()
+
+		out := rc.take()
+		assert.Contains(t, out, ":Mastodon NOTICE * :*** Reconnected to Mastodon (was up 5h23m, down ")
+		assert.NotContains(t, out, "starting channel synchronization")
+		assert.NotContains(t, out, "channel synchronization completed")
+	})
 }
