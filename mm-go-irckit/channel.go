@@ -516,6 +516,10 @@ func (ch *channel) SendNamesResponse(u *User) error {
 
 //nolint:funlen
 func (ch *channel) sendNamesWithLeading(u *User, leading *irc.Message) error {
+	if u == nil || u.Ghost {
+		return nil
+	}
+
 	names := ch.Names()
 	nick := u.getNick()
 
@@ -713,7 +717,6 @@ func (ch *channel) Join(u *User) error {
 	}
 
 	if u.Ghost {
-		_ = ch.SendNamesResponse(u)
 		return nil
 	}
 
