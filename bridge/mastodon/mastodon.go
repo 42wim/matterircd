@@ -790,7 +790,7 @@ func (m *Mastodon) createUser(muser *mastodon.Account) *bridge.UserInfo {
 		Nick:        strings.ReplaceAll(muser.Acct, "@", "|"),
 		User:        canonicalUser,
 		Ident:       username,
-		Real:        host,
+		Real:        cmp.Or(strings.TrimSpace(muser.DisplayName), username),
 		Host:        host,
 		Roles:       roles,
 		DisplayName: muser.DisplayName,

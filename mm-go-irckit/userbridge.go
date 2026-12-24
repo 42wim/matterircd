@@ -2566,7 +2566,7 @@ func (u *User) applyGhostUpdate(ghost *User, info *bridge.UserInfo) *User {
 			u.setMentionKeys(info.MentionKeys)
 		}
 
-		u.setIdentAndHost(info.Ident, info.Host)
+		u.updateProfileFromInfo(info)
 
 		return u
 	}
@@ -2590,7 +2590,7 @@ func (u *User) applyGhostUpdate(ghost *User, info *bridge.UserInfo) *User {
 		}
 	}
 
-	ghost.setIdentAndHost(info.Ident, info.Host)
+	ghost.updateProfileFromInfo(info)
 
 	// Do not overwrite existing ghost.UserInfo
 	return ghost
@@ -2607,7 +2607,7 @@ func (u *User) updateUserFromInfo(info *bridge.UserInfo) *User {
 			u.setMentionKeys(info.MentionKeys)
 		}
 
-		u.setIdentAndHost(info.Ident, info.Host)
+		u.updateProfileFromInfo(info)
 
 		return u
 	}
@@ -5015,7 +5015,7 @@ func (u *User) restoreClientIdentity() {
 
 func (u *User) initBridgeIdentity(br bridge.Bridger) {
 	if info := br.GetMe(); info != nil {
-		oldID := u.setIdentity(info.User, info.Ident, info.Host, info.MentionKeys)
+		oldID := u.setIdentity(info)
 		if srv, ok := u.Srv.(*server); ok {
 			srv.rekeyUser(u, oldID)
 		}

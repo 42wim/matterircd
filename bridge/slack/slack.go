@@ -3172,10 +3172,12 @@ func buildSlackUserInfo(slackuser *slack.User, nick, teamID string, me bool) *br
 		mentionKeys = slackMentionKeys(slackuser, nick)
 	}
 
+	fullName := strings.TrimSpace(strings.TrimSpace(slackuser.Profile.FirstName) + " " + strings.TrimSpace(slackuser.Profile.LastName))
+
 	return &bridge.UserInfo{
 		Nick:        nick,
 		User:        slackuser.ID,
-		Real:        cmp.Or(slackuser.RealName, slackuser.Profile.RealName),
+		Real:        cmp.Or(strings.TrimSpace(slackuser.RealName), strings.TrimSpace(slackuser.Profile.RealName), fullName, strings.TrimSpace(slackuser.Profile.DisplayName), nick),
 		Host:        "slack.com",
 		Roles:       roles,
 		DisplayName: slackuser.Profile.DisplayName,
