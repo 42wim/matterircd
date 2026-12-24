@@ -20,6 +20,7 @@ import (
 
 const (
 	protocolName         = "whatsapp"
+	ircHost              = "whatsapp.net"
 	defaultPostSizeLimit = 4096
 	defaultStateSaveFile = "matterircd-whatsapp.db"
 	msgMetaCacheSize     = 4096
@@ -880,8 +881,9 @@ func (w *WhatsApp) GetUser(_ context.Context, userID string) *bridge.UserInfo {
 		return &bridge.UserInfo{
 			Nick:     fallback,
 			User:     userID,
+			Ident:    jidLocalpart(userID),
 			Username: userID,
-			Host:     protocolName,
+			Host:     ircHost,
 			Ghost:    true,
 		}
 	}

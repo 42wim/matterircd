@@ -913,17 +913,17 @@ func TestLiveMessageDedupDM(t *testing.T) {
 	conn := &syncLineCaptureConn{}
 	u.Conn = conn
 
-	me := &bridge.UserInfo{Nick: "hloeung", User: "u-me", Me: true}
-	peer := &bridge.UserInfo{Nick: "lisadiep3", User: "u-peer"}
+	me := &bridge.UserInfo{Nick: "alice", User: "u-me", Me: true}
+	peer := &bridge.UserInfo{Nick: "bob", User: "u-peer"}
 
 	// Duplicate live DM (e.g. own message sent from Google Chat app delivered twice).
 	dm1 := &bridge.DirectMessageEvent{
 		ChannelID: "dm-1",
 		Sender:    me,
 		Receiver:  peer,
-		MessageID: "iuE7-pyMCdY",
+		MessageID: "dm-msg-1",
 		Event:     "posted",
-		Text:      "ok, she's trying now",
+		Text:      "hello there",
 	}
 	dmDup := *dm1
 	dmDupEmptyEvent := *dm1
@@ -959,7 +959,7 @@ func TestLiveMessageDedupDM(t *testing.T) {
 
 	got := strings.Join(conn.snapshot(), "\n")
 
-	if count := strings.Count(got, "ok, she's trying now"); count != 1 {
+	if count := strings.Count(got, "hello there"); count != 1 {
 		t.Fatalf("expected DM message once, got %d in:\n%s", count, got)
 	}
 
@@ -980,7 +980,7 @@ func TestLiveMessageDedupChannel(t *testing.T) {
 	ch := u.Srv.Channel("ch-live")
 	_ = ch.Join(u)
 
-	peer := &bridge.UserInfo{Nick: "lisadiep3", User: "u-peer"}
+	peer := &bridge.UserInfo{Nick: "bob", User: "u-peer"}
 
 	// Duplicate live channel message is suppressed; non-new events and empty MessageID pass through.
 	chMsg := &bridge.ChannelMessageEvent{

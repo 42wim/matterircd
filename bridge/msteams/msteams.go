@@ -1,6 +1,7 @@
 package msteams
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -24,6 +25,8 @@ import (
 
 const (
 	protocolName         = "msteams"
+	ircHostWork          = "teams.microsoft.com"
+	ircHostPersonal      = "teams.live.com"
 	defaultPostSizeLimit = 28000
 	defaultScrollback    = 60
 	maxScrollback        = 1000
@@ -1829,6 +1832,32 @@ func (m *MSTeams) trySendEvent(ev *bridge.Event) {
 	}
 }
 
+func msteamsIdentAndHost(u *msteamsclient.User) (string, string) {
+	if u == nil {
+		return "", ircHostWork
+	}
+
+	if after, ok := strings.CutPrefix(u.MRI, "8:live:"); ok {
+		after = strings.TrimPrefix(after, ".cid.")
+
+		return cmp.Or(after, u.ObjectID, u.MRI), ircHostPersonal
+	}
+
+	if after, ok := strings.CutPrefix(u.MRI, "8:orgid:"); ok {
+		return cmp.Or(u.ObjectID, after, u.MRI), ircHostWork
+	}
+
+	if after, ok := strings.CutPrefix(u.MRI, "28:"); ok {
+		return cmp.Or(after, u.ObjectID, u.MRI), ircHostWork
+	}
+
+	if after, ok := strings.CutPrefix(u.MRI, "8:"); ok {
+		return cmp.Or(u.ObjectID, after, u.MRI), ircHostWork
+	}
+
+	return cmp.Or(u.ObjectID, u.MRI), ircHostWork
+}
+
 func (m *MSTeams) userToUserInfo(u *msteamsclient.User) *bridge.UserInfo {
 	nick := m.nickForMRI(u.MRI)
 
@@ -1837,10 +1866,7 @@ func (m *MSTeams) userToUserInfo(u *msteamsclient.User) *bridge.UserInfo {
 		realName = nick
 	}
 
-	host := "msteams"
-	if _, domain, ok := strings.Cut(u.Email, "@"); ok && domain != "" {
-		host = domain
-	}
+	ident, host := msteamsIdentAndHost(u)
 
 	isMe := m.isOwnMRI(u.MRI)
 
@@ -1852,6 +1878,7 @@ func (m *MSTeams) userToUserInfo(u *msteamsclient.User) *bridge.UserInfo {
 	return &bridge.UserInfo{
 		Nick:        nick,
 		User:        u.MRI,
+		Ident:       ident,
 		Real:        realName,
 		Host:        host,
 		Roles:       roles,

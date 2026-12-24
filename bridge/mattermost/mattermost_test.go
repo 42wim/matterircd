@@ -1156,7 +1156,7 @@ func TestParseMessageAttachmentsMarkdownLinkDedup(t *testing.T) {
 
 	const (
 		subject = "Format attachment fallback subject as Markdown link with trailing line count"
-		url     = "https://code.launchpad.net/~hloeung/canonical-is-reviewbot/+git/canonical-is-reviewbot/+merge/518358"
+		url     = "https://example.com/~testuser/reviewbot/+git/reviewbot/+merge/123456"
 	)
 
 	t.Run("deduplicates author split by markdown link in fallback", func(t *testing.T) {

@@ -1055,7 +1055,7 @@ func TestRekeyAndRenameUserPreserveServiceBotsAndDepartedUsers(t *testing.T) {
 	srv.Add(u)
 
 	// Bridge 1 identity collides with slack service bot: rekeyUser must keep slackSvc intact.
-	oldID := u.setIdentity(serviceSlack, nil)
+	oldID := u.setIdentity(serviceSlack, "", "", nil)
 	srv.rekeyUser(u, oldID)
 
 	gotSlack, ok := srv.HasUserID(serviceSlack)
@@ -1071,7 +1071,7 @@ func TestRekeyAndRenameUserPreserveServiceBotsAndDepartedUsers(t *testing.T) {
 
 	// Bridge 2 identity collides with matrix service bot: restoring u must use its actual
 	// key ("alice"), NOT oldID ("slack"), keeping both service bots intact.
-	oldID2 := u.setIdentity(serviceMatrix, nil)
+	oldID2 := u.setIdentity(serviceMatrix, "", "", nil)
 	srv.rekeyUser(u, oldID2)
 
 	gotSlack, ok = srv.HasUserID(serviceSlack)

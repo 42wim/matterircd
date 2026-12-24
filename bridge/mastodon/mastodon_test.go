@@ -113,7 +113,25 @@ func TestMastodonHandleUpdateAndCreateUser(t *testing.T) {
 	// Local account uses cached serverHost without url.Parse.
 	localUser := m.createUser(&mastodon.Account{Username: "bob", Acct: "bob"})
 	assert.Equal(t, "bob", localUser.Nick)
+	assert.Equal(t, "bob", localUser.User)
 	assert.Equal(t, "mastodon.example", localUser.Host)
+
+	// Self uses username@instance in GetMe and GetUser.
+	m.me = &mastodon.Account{
+		Username: "testuser",
+		Acct:     "testuser",
+		Avatar:   "https://mastodon.example/avatar.png",
+	}
+
+	me := m.GetMe()
+	assert.Equal(t, "testuser", me.User)
+	assert.Equal(t, "mastodon.example", me.Host)
+	assert.Equal(t, "https://mastodon.example/avatar.png", me.Photo)
+
+	gotSelf := m.GetUser(context.Background(), "testuser")
+	assert.NotNil(t, gotSelf)
+	assert.Equal(t, "testuser", gotSelf.User)
+	assert.Equal(t, "mastodon.example", gotSelf.Host)
 }
 
 func TestMastodonLogoutDrainsUnbufferedStreamSender(t *testing.T) {

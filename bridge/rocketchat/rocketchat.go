@@ -1972,6 +1972,7 @@ func (r *RocketChat) GetMe() *bridge.UserInfo {
 
 	return &bridge.UserInfo{
 		User: r.rc.UserID(),
+		Host: r.serverHost(),
 		Me:   true,
 	}
 }

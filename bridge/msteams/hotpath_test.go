@@ -1322,3 +1322,47 @@ func TestMSTeamsPR2ParentPostFallbackAndSafeMentionRewriting(t *testing.T) {
 	gotLower := m.rewriteIncomingMentions("Hi Al Smith and al. Ping al-bot or foo.al.", lowerMentions)
 	assert.Equal(t, "Hi @al.smith and @al.jones. Ping al-bot or foo.al.", gotLower)
 }
+
+func TestMSTeamsUserIdentAndHost(t *testing.T) {
+	mc := msteamsclient.New(msteamsclient.Credentials{})
+	mc.User = &msteamsclient.User{
+		MRI:         "8:live:.cid.0123456789abcdef",
+		DisplayName: "Test User",
+		Email:       "test.user@example.com",
+	}
+
+	m := &MSTeams{
+		mc:        mc,
+		nickByMRI: make(map[string]string),
+		mriByNick: make(map[string]string),
+	}
+
+	me := m.GetMe()
+	assert.Equal(t, "8:live:.cid.0123456789abcdef", me.User)
+	assert.Equal(t, "0123456789abcdef", me.Ident)
+	assert.Equal(t, "teams.live.com", me.Host)
+
+	orgUser := m.userToUserInfo(&msteamsclient.User{
+		MRI:         "8:orgid:11111111-2222-3333-4444-555555555555",
+		DisplayName: "Work User",
+		Email:       "work.user@example.org",
+	})
+	assert.Equal(t, "8:orgid:11111111-2222-3333-4444-555555555555", orgUser.User)
+	assert.Equal(t, "11111111-2222-3333-4444-555555555555", orgUser.Ident)
+	assert.Equal(t, "teams.microsoft.com", orgUser.Host)
+
+	liveLegacy := m.userToUserInfo(&msteamsclient.User{
+		MRI:         "8:live:alice.live",
+		DisplayName: "Alice",
+	})
+	assert.Equal(t, "alice.live", liveLegacy.Ident)
+	assert.Equal(t, "teams.live.com", liveLegacy.Host)
+
+	botUser := m.userToUserInfo(&msteamsclient.User{
+		MRI:         "28:bot-1234",
+		DisplayName: "Helper Bot",
+		IsBot:       true,
+	})
+	assert.Equal(t, "bot-1234", botUser.Ident)
+	assert.Equal(t, "teams.microsoft.com", botUser.Host)
+}

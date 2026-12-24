@@ -1278,3 +1278,46 @@ func TestWhatsAppNewLogoutDoesNotDeadlockWithBlockedReconnectOnWsConnect(t *test
 		t.Fatal("reconnect goroutine did not exit after release")
 	}
 }
+
+func TestWhatsAppUserIdentAndHost(t *testing.T) {
+	w, _ := newTestWhatsApp(t)
+
+	withLID := w.userToBridgeInfo(&whatsappclient.User{
+		JID:         "15550100123@s.whatsapp.net",
+		LID:         "123456789012345@lid",
+		PhoneNumber: "+15550100123",
+		ContactName: "Test User",
+		Me:          true,
+	})
+	assert.Equal(t, "15550100123@s.whatsapp.net", withLID.User)
+	assert.Equal(t, "123456789012345", withLID.Ident)
+	assert.Equal(t, "whatsapp.net", withLID.Host)
+
+	lidOnlyJID := w.userToBridgeInfo(&whatsappclient.User{
+		JID:      "987654321098765@lid",
+		PushName: "Alice",
+	})
+	assert.Equal(t, "987654321098765@lid", lidOnlyJID.User)
+	assert.Equal(t, "987654321098765", lidOnlyJID.Ident)
+	assert.Equal(t, "whatsapp.net", lidOnlyJID.Host)
+
+	phoneFallback := w.userToBridgeInfo(&whatsappclient.User{
+		JID:         "15550100123@s.whatsapp.net",
+		PhoneNumber: "+15550100123",
+		ContactName: "Bob",
+	})
+	assert.Equal(t, "15550100123@s.whatsapp.net", phoneFallback.User)
+	assert.Equal(t, "+15550100123", phoneFallback.Ident)
+	assert.Equal(t, "whatsapp.net", phoneFallback.Host)
+
+	jidFallback := w.userToBridgeInfo(&whatsappclient.User{
+		JID: "15550100199@s.whatsapp.net",
+	})
+	assert.Equal(t, "15550100199", jidFallback.Ident)
+	assert.Equal(t, "whatsapp.net", jidFallback.Host)
+
+	uncached := w.GetUser(t.Context(), "15550100188@s.whatsapp.net")
+	assert.Equal(t, "15550100188@s.whatsapp.net", uncached.User)
+	assert.Equal(t, "15550100188", uncached.Ident)
+	assert.Equal(t, "whatsapp.net", uncached.Host)
+}

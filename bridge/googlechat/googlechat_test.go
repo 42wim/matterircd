@@ -374,3 +374,42 @@ func TestGoogleChatIRCChannelNameSkipsRebuildForMissingChannel(t *testing.T) {
 	default:
 	}
 }
+
+func TestGoogleChatUserIdentAndHost(t *testing.T) {
+	gc := googlechatclient.New(googlechatclient.Credentials{})
+	gc.User = &googlechatclient.User{
+		ID:          "100000000000000000001",
+		DisplayName: "Test User",
+		Email:       "test.user@example.com",
+	}
+	_ = gc.Logout(t.Context())
+
+	g := &GoogleChat{
+		gc:       gc,
+		nickByID: make(map[string]string),
+		idByNick: make(map[string]string),
+	}
+
+	me := g.GetMe()
+	assert.Equal(t, "100000000000000000001", me.User)
+	assert.Empty(t, me.Ident)
+	assert.Equal(t, "chat.google.com", me.Host)
+
+	customDomain := g.userToUserInfo(&googlechatclient.User{
+		ID:          "100000000000000000002",
+		DisplayName: "Other User",
+		Email:       "other.user@example.net",
+	})
+	assert.Equal(t, "100000000000000000002", customDomain.User)
+	assert.Empty(t, customDomain.Ident)
+	assert.Equal(t, "chat.google.com", customDomain.Host)
+
+	noEmail := g.userToUserInfo(&googlechatclient.User{
+		ID:          "999000111",
+		DisplayName: "Bot User",
+		IsBot:       true,
+	})
+	assert.Equal(t, "999000111", noEmail.User)
+	assert.Empty(t, noEmail.Ident)
+	assert.Equal(t, "chat.google.com", noEmail.Host)
+}

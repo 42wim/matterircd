@@ -1100,3 +1100,13 @@ func TestSlackPR5bNewContextClientTimeoutAndMethodCancellation(t *testing.T) {
 		t.Fatalf("New(canceledCtx): expected context.Canceled, got %v", err)
 	}
 }
+
+func TestSlackUserHostFallback(t *testing.T) {
+	info := buildSlackUserInfo(&slack.User{ID: "U0123456789", Name: "testuser"}, "testuser", "T1", true)
+	assert.Equal(t, "U0123456789", info.User)
+	assert.Equal(t, "slack.com", info.Host)
+
+	var s Slack
+
+	assert.Equal(t, "slack.com", s.slackHost())
+}

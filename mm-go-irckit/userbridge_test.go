@@ -1015,8 +1015,9 @@ func TestServiceNickCollisionAndWhois(t *testing.T) {
 type whoisDetailerTestBridge struct {
 	*replayTestBridge
 
-	users   map[string]*bridge.UserInfo
-	details map[string]bridge.UserDetails
+	users    map[string]*bridge.UserInfo
+	details  map[string]bridge.UserDetails
+	statuses map[string]string
 }
 
 func (b *whoisDetailerTestBridge) GetUser(_ context.Context, userID string) *bridge.UserInfo {
@@ -1025,6 +1026,14 @@ func (b *whoisDetailerTestBridge) GetUser(_ context.Context, userID string) *bri
 
 func (b *whoisDetailerTestBridge) UserDetails(_ context.Context, userID string) bridge.UserDetails {
 	return b.details[userID]
+}
+
+func (b *whoisDetailerTestBridge) StatusUsers(_ context.Context) (map[string]string, error) {
+	return b.statuses, nil
+}
+
+func (b *whoisDetailerTestBridge) IsOnline(status string) bool {
+	return status == statusOnline
 }
 
 func TestCmdWhoisUserDetailer(t *testing.T) {
@@ -1136,6 +1145,179 @@ func TestCmdWhoisUserDetailer(t *testing.T) {
 	}
 
 	assert.NotContains(t, rc.take(), "should-not-appear@example.com")
+}
+
+func TestWhoisWhoPrefixIdentAndSelfHostLifecycle(t *testing.T) {
+	const (
+		selfNick   = "testuser"
+		selfMRI    = "8:live:.cid.0123456789abcdef"
+		selfIdent  = "0123456789abcdef"
+		peerNick   = "bob.example"
+		peerMRI    = "8:orgid:11111111-2222-3333-4444-555555555555"
+		peerIdent  = "11111111-2222-3333-4444-555555555555"
+		dirtyJID   = "15550100123@s.whatsapp.net"
+		dirtyIdent = "15550100123_s.whatsapp.net"
+	)
+
+	br := &whoisDetailerTestBridge{
+		replayTestBridge: &replayTestBridge{
+			protocol: "msteams",
+			me: &bridge.UserInfo{
+				Nick:  selfNick,
+				User:  selfMRI,
+				Ident: selfIdent,
+				Host:  "teams.live.com",
+				Real:  "Test User",
+				Me:    true,
+			},
+		},
+		users: map[string]*bridge.UserInfo{
+			selfMRI: {
+				Nick:  selfNick,
+				User:  selfMRI,
+				Ident: selfIdent,
+				Host:  "teams.live.com",
+				Real:  "Test User",
+				Me:    true,
+			},
+			peerMRI: {
+				Nick:  peerNick,
+				User:  peerMRI,
+				Ident: peerIdent,
+				Host:  "teams.microsoft.com",
+				Real:  "Bob Example",
+			},
+			dirtyJID: {
+				Nick: "dirty",
+				User: dirtyJID,
+				Host: "whatsapp.net",
+				Real: "Dirty Fallback",
+			},
+		},
+		details: map[string]bridge.UserDetails{
+			selfMRI: {
+				Email: "test.user@example.com",
+			},
+			peerMRI: {
+				Photo: "https://teams.live.com/photo",
+			},
+		},
+		statuses: map[string]string{
+			selfMRI:  statusOnline,
+			peerMRI:  statusOnline,
+			dirtyJID: "offline",
+		},
+	}
+
+	u, rc := newRecordingTestUserBridge(t, "", br.replayTestBridge)
+	u.br = br
+	u.UserInfo = &bridge.UserInfo{
+		Nick: selfNick,
+		User: "clientuser",
+		Host: "localhost",
+		Real: "Test User",
+	}
+	u.Srv.Add(u)
+	u.initBridgeIdentity(br)
+
+	// Self uses bridge Ident and Host while keeping raw bridge User as internal ID.
+	assert.Equal(t, selfMRI, u.getUser())
+	assert.Equal(t, selfIdent, u.getIdent())
+	assert.Equal(t, "teams.live.com", u.getHost())
+	assert.Equal(t, selfNick+"!"+selfIdent+"@teams.live.com", u.Prefix().String())
+
+	created := u.CreateUsersFromInfo([]*bridge.UserInfo{
+		br.users[peerMRI],
+		br.users[dirtyJID],
+	})
+	u.Srv.BatchAdd(created)
+
+	ch := u.Srv.Channel("ch-1")
+
+	err := ch.Join(u)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, ghost := range created {
+		err = ch.Join(ghost)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	rc.take()
+
+	// WHOIS on self emits clean ident@host while querying bridge with raw User ID.
+	err = CmdWhois(u.Srv, u, &irc.Message{Command: irc.WHOIS, Params: []string{selfNick}})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	whoisSelf := rc.take()
+	assert.Contains(t, whoisSelf, " 311 "+selfNick+" "+selfNick+" "+selfIdent+" teams.live.com * :Test User\r\n")
+	assert.Contains(t, whoisSelf, ":email: test.user@example.com")
+
+	// WHOIS on peer emits clean ident@host while querying bridge with raw MRI.
+	err = CmdWhois(u.Srv, u, &irc.Message{Command: irc.WHOIS, Params: []string{peerNick}})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	whoisPeer := rc.take()
+	assert.Contains(t, whoisPeer, " 311 "+selfNick+" "+peerNick+" "+peerIdent+" teams.microsoft.com * :Bob Example\r\n")
+	assert.Contains(t, whoisPeer, ":photo: https://teams.live.com/photo")
+
+	// Fallback when Ident is unset sanitizes illegal IRC ident characters like '@'.
+	err = CmdWhois(u.Srv, u, &irc.Message{Command: irc.WHOIS, Params: []string{"dirty"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	whoisDirty := rc.take()
+	assert.Contains(t, whoisDirty, " 311 "+selfNick+" dirty "+dirtyIdent+" whatsapp.net * :Dirty Fallback\r\n")
+
+	// WHO emits clean ident@host for both self and peers.
+	err = CmdWho(u.Srv, u, &irc.Message{Command: irc.WHO, Params: []string{ch.String()}})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	whoOut := rc.take()
+	assert.Contains(t, whoOut, " 352 "+selfNick+" "+ch.String()+" "+selfIdent+" teams.live.com * "+selfNick+" H :0 Test User\r\n")
+	assert.Contains(t, whoOut, " 352 "+selfNick+" "+ch.String()+" "+peerIdent+" teams.microsoft.com * "+peerNick+" H :0 Bob Example\r\n")
+	assert.Contains(t, whoOut, " 352 "+selfNick+" "+ch.String()+" "+dirtyIdent+" whatsapp.net * dirty G :0 Dirty Fallback\r\n")
+
+	// Updating a ghost with a resolved Ident/Host refreshes WHOIS/Prefix without renaming.
+	u.updateUserFromInfo(&bridge.UserInfo{
+		Nick:  "dirty",
+		User:  dirtyJID,
+		Ident: "123456789012345",
+		Host:  "whatsapp.net",
+	})
+
+	ghostDirty, ok := u.Srv.HasUserID(dirtyJID)
+	assert.True(t, ok)
+	assert.Equal(t, "123456789012345", ghostDirty.getIdent())
+	assert.Equal(t, "dirty!123456789012345@whatsapp.net", ghostDirty.Prefix().String())
+
+	// DM spoof prefix uses the sender's clean Ident instead of duplicating Nick.
+	err = u.msgSpoofDMTime(br.users[peerMRI], br.me, "hello dm", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	assert.Contains(t, rc.take(), ":"+peerNick+"!"+peerIdent+"@teams.microsoft.com PRIVMSG "+selfNick+" :hello dm\r\n")
+
+	// Service host is never applied to self, and restoreClientIdentity resets to USER@localhost.
+	u.setIdentAndHost(selfIdent, serviceName)
+	assert.Equal(t, "teams.live.com", u.getHost())
+
+	u.restoreClientIdentity()
+	assert.Equal(t, "clientuser", u.getUser())
+	assert.Equal(t, "clientuser", u.getIdent())
+	assert.Equal(t, "localhost", u.getHost())
+	assert.Equal(t, selfNick+"!clientuser@localhost", u.Prefix().String())
 }
 
 type partialUsersTestBridge struct {
@@ -4625,7 +4807,7 @@ func TestReplayGateBlockedWriterHeldRemoveAndDeferredFailedGateDelete(t *testing
 
 func TestFormatChannelDescAndWorkerDMLogging(t *testing.T) {
 	const (
-		dmConvID          = "0Z3xbgAAAAE"
+		dmConvID          = "0TestDMAAAAE"
 		selfDMConvID      = "0SelfDMAAAAE"
 		unknownDMID       = "0UnknownAAAE"
 		emptyUserInfoDMID = "0EmptyInfoAE"
@@ -4800,12 +4982,12 @@ func TestCurrentLastViewedTargetRequiresActiveBridge(t *testing.T) {
 
 func TestReplayHeaderDMAndChannel(t *testing.T) {
 	const (
-		dmConvID      = "0Z3xbgAAAAE"
+		dmConvID      = "dm-peer-1"
 		selfDMConvID  = "0SelfDMAAAAE"
 		noUserDMID    = "0NoUserAAAAE"
 		chanID        = "ch-general"
-		peerID        = "112171574395691634424"
-		peerNick      = "lisadiep3"
+		peerID        = "100000000000000000099"
+		peerNick      = "peer"
 		eventCreateAt = int64(1797881819061)
 	)
 

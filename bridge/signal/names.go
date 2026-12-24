@@ -210,10 +210,11 @@ func (s *Signal) userToBridgeInfo(u *signalclient.User) *bridge.UserInfo {
 	return &bridge.UserInfo{
 		Nick:        nick,
 		User:        u.ACI,
+		Ident:       firstNonEmpty(u.ACI, u.PhoneNumber),
 		Real:        formatUserRealName(u, display),
 		DisplayName: display,
 		Username:    firstNonEmpty(u.Username, u.PhoneNumber, u.ACI),
-		Host:        protocolName,
+		Host:        ircHost,
 		Me:          u.Me,
 		Ghost:       !u.Me,
 	}

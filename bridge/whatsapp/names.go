@@ -213,6 +213,36 @@ func (w *WhatsApp) channelIDByName(name string) string {
 	return id
 }
 
+func jidLocalpart(jid string) string {
+	local, _, _ := strings.Cut(jid, "@")
+	return local
+}
+
+func lidLocalpart(jid string) string {
+	local, domain, ok := strings.Cut(jid, "@")
+	if ok && strings.EqualFold(domain, "lid") {
+		return local
+	}
+
+	return ""
+}
+
+func whatsappIdent(u *whatsappclient.User) string {
+	if u == nil {
+		return ""
+	}
+
+	if lid := jidLocalpart(u.LID); lid != "" {
+		return lid
+	}
+
+	if lid := lidLocalpart(u.JID); lid != "" {
+		return lid
+	}
+
+	return firstNonEmpty(u.PhoneNumber, jidLocalpart(u.JID))
+}
+
 func (w *WhatsApp) userToBridgeInfo(u *whatsappclient.User) *bridge.UserInfo {
 	nick := w.nickByUserJID(u.JID)
 	display := firstNonEmpty(u.ContactName, u.PushName, u.BusinessName, u.PhoneNumber, nick)
@@ -220,10 +250,11 @@ func (w *WhatsApp) userToBridgeInfo(u *whatsappclient.User) *bridge.UserInfo {
 	return &bridge.UserInfo{
 		Nick:        nick,
 		User:        u.JID,
+		Ident:       whatsappIdent(u),
 		Real:        formatUserRealName(u, display),
 		DisplayName: display,
 		Username:    firstNonEmpty(u.PhoneNumber, u.JID),
-		Host:        protocolName,
+		Host:        ircHost,
 		Me:          u.Me,
 		Ghost:       !u.Me,
 	}

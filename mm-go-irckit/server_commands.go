@@ -2419,6 +2419,7 @@ func CmdWho(s Server, u *User, msg *irc.Message) error {
 
 	for i, other := range users {
 		otherUserID := other.getUser()
+		otherIdent := other.getIdent()
 		otherNick := other.getNick()
 		otherHost := other.getHost()
 		otherReal := other.getReal()
@@ -2432,7 +2433,7 @@ func CmdWho(s Server, u *User, msg *irc.Message) error {
 		params := paramsBacking[pIdx : pIdx+7 : pIdx+7]
 		params[0] = myNick
 		params[1] = mask
-		params[2] = otherUserID
+		params[2] = otherIdent
 		params[3] = otherHost
 		params[4] = "*"
 		params[5] = otherNick
@@ -2490,6 +2491,7 @@ func CmdWhois(s Server, u *User, msg *irc.Message) error {
 		myNick := u.getNick()
 		otherNick := other.getNick()
 		otherUserID := other.getUser()
+		otherIdent := other.getIdent()
 		otherHost := other.getHost()
 		otherReal := other.getReal()
 		otherRoles := other.getRoles()
@@ -2499,7 +2501,7 @@ func CmdWhois(s Server, u *User, msg *irc.Message) error {
 
 		r = append(r, &irc.Message{
 			Prefix:   s.Prefix(),
-			Params:   []string{myNick, otherNick, otherUserID, otherHost, "*"},
+			Params:   []string{myNick, otherNick, otherIdent, otherHost, "*"},
 			Command:  irc.RPL_WHOISUSER,
 			Trailing: sanitizeIRCTrailing(otherReal),
 		})

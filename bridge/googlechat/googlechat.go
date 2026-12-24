@@ -25,6 +25,7 @@ import (
 
 const (
 	protocolName         = "googlechat"
+	ircHost              = "chat.google.com"
 	defaultPostSizeLimit = 4096
 	defaultScrollback    = 60
 	maxScrollback        = 200
@@ -1721,11 +1722,6 @@ func (g *GoogleChat) userToUserInfo(u *googlechatclient.User) *bridge.UserInfo {
 		realName = nick
 	}
 
-	host := "googlechat"
-	if _, domain, ok := strings.Cut(u.Email, "@"); ok && domain != "" {
-		host = domain
-	}
-
 	isMe := g.isOwnUserID(u.ID)
 
 	roles := ""
@@ -1737,7 +1733,7 @@ func (g *GoogleChat) userToUserInfo(u *googlechatclient.User) *bridge.UserInfo {
 		Nick:        nick,
 		User:        u.ID,
 		Real:        realName,
-		Host:        host,
+		Host:        ircHost,
 		Roles:       roles,
 		DisplayName: realName,
 		Ghost:       !isMe,

@@ -1679,7 +1679,7 @@ func (u *User) handleChannelMessageEvent(br bridge.Bridger, sessionGen uint64, e
 	case isMe:
 		senderPrefix = u.Prefix()
 	case ghost != nil:
-		senderPrefix = &irc.Prefix{Name: nick, User: ghost.getUser(), Host: ghost.getHost()}
+		senderPrefix = &irc.Prefix{Name: nick, User: ghost.getIdent(), Host: ghost.getHost()}
 	default:
 		senderPrefix = &irc.Prefix{Name: nick, User: nick, Host: u.Srv.Name()}
 	}
@@ -2010,7 +2010,7 @@ func (u *User) handleFileEvent(br bridge.Bridger, sessionGen uint64, event *brid
 			case event.Sender.Me:
 				prefix = u.Prefix()
 			case ghost != nil:
-				prefix = &irc.Prefix{Name: from, User: ghost.getUser(), Host: ghost.getHost()}
+				prefix = &irc.Prefix{Name: from, User: ghost.getIdent(), Host: ghost.getHost()}
 			default:
 				prefix = &irc.Prefix{Name: from, User: from, Host: u.Srv.Name()}
 			}
@@ -2566,6 +2566,8 @@ func (u *User) applyGhostUpdate(ghost *User, info *bridge.UserInfo) *User {
 			u.setMentionKeys(info.MentionKeys)
 		}
 
+		u.setIdentAndHost(info.Ident, info.Host)
+
 		return u
 	}
 
@@ -2588,6 +2590,8 @@ func (u *User) applyGhostUpdate(ghost *User, info *bridge.UserInfo) *User {
 		}
 	}
 
+	ghost.setIdentAndHost(info.Ident, info.Host)
+
 	// Do not overwrite existing ghost.UserInfo
 	return ghost
 }
@@ -2602,6 +2606,8 @@ func (u *User) updateUserFromInfo(info *bridge.UserInfo) *User {
 		if len(info.MentionKeys) > 0 {
 			u.setMentionKeys(info.MentionKeys)
 		}
+
+		u.setIdentAndHost(info.Ident, info.Host)
 
 		return u
 	}
@@ -4515,7 +4521,7 @@ func (u *User) msgSpoofUserTime(sender *User, rcvuser, text, timeTag string, max
 	senderNick := sender.getNick()
 	prefix := irc.Prefix{
 		Name: senderNick,
-		User: senderNick,
+		User: cmp.Or(sender.getIdent(), senderNick),
 		Host: sender.getHost(),
 	}
 
@@ -4991,12 +4997,25 @@ func (u *User) teardownPreviousBridge() bool {
 		srv.sweep(nil)
 	}
 
+	u.restoreClientIdentity()
+
 	return true
+}
+
+func (u *User) restoreClientIdentity() {
+	oldID, changed := u.resetClientIdentity()
+	if !changed {
+		return
+	}
+
+	if srv, ok := u.Srv.(*server); ok {
+		srv.rekeyUser(u, oldID)
+	}
 }
 
 func (u *User) initBridgeIdentity(br bridge.Bridger) {
 	if info := br.GetMe(); info != nil {
-		oldID := u.setIdentity(info.User, info.MentionKeys)
+		oldID := u.setIdentity(info.User, info.Ident, info.Host, info.MentionKeys)
 		if srv, ok := u.Srv.(*server); ok {
 			srv.rekeyUser(u, oldID)
 		}
@@ -5239,6 +5258,7 @@ func (u *User) logoutFrom(protocol string) error {
 	u.resetSessionState()
 
 	u.Srv.Logout(u)
+	u.restoreClientIdentity()
 	u.createLoginServices()
 
 	return nil
@@ -6328,17 +6348,10 @@ func (u *User) handleTyping(br bridge.Bridger, e *bridge.TypingEvent) {
 
 	// Construct the ghost user's IRC prefix safely from the Bridge event
 	// Use the ghost's nick so it matches the (sanitized) nick in the channel's user list.
-	nick := u.createUserFromInfo(e.Sender).getNick()
-	user := e.Sender.User
-
-	if user == "" {
-		user = nick
-	}
-
-	host := e.Sender.Host
-	if host == "" {
-		host = br.Protocol()
-	}
+	ghost := u.createUserFromInfo(e.Sender)
+	nick := ghost.getNick()
+	user := cmp.Or(ghost.getIdent(), nick)
+	host := cmp.Or(ghost.getHost(), br.Protocol())
 
 	prefix := nick + "!" + user + "@" + host
 

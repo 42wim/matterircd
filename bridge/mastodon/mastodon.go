@@ -263,6 +263,18 @@ func (m *Mastodon) GetChannelCount() int {
 }
 
 func (m *Mastodon) GetUser(ctx context.Context, userID string) *bridge.UserInfo {
+	m.RLock()
+	me := m.me
+	m.RUnlock()
+
+	if me != nil && me.Username != "" && strings.EqualFold(userID, me.Username) {
+		info := m.createUser(me)
+		info.Ghost = false
+		info.Me = true
+
+		return info
+	}
+
 	return nil
 }
 
@@ -287,7 +299,7 @@ func (m *Mastodon) GetMe() *bridge.UserInfo {
 		return info
 	}
 
-	return &bridge.UserInfo{Nick: "me", Username: "me", Me: true, User: "me"}
+	return &bridge.UserInfo{Nick: "me", Username: "me", Me: true, User: "me", Host: m.serverHost}
 }
 
 func (m *Mastodon) GetUserByUsername(ctx context.Context, username string) *bridge.UserInfo {

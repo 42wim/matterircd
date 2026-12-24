@@ -23,6 +23,7 @@ import (
 
 const (
 	protocolName         = "signal"
+	ircHost              = "signal.org"
 	defaultPostSizeLimit = 2000
 	defaultStateSaveFile = "matterircd-signal.db"
 	msgMetaCacheSize     = 4096
@@ -831,7 +832,7 @@ func (s *Signal) GetUser(_ context.Context, userID string) *bridge.UserInfo {
 			Nick:     fallback,
 			User:     userID,
 			Username: userID,
-			Host:     protocolName,
+			Host:     ircHost,
 			Ghost:    true,
 		}
 	}

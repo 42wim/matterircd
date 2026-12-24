@@ -1353,3 +1353,33 @@ func BenchmarkRenderFormattedUTF16(b *testing.B) {
 		_ = renderFormattedUTF16(units, nil, opens, closes)
 	}
 }
+
+func TestSignalUserIdentAndHost(t *testing.T) {
+	sc := signalclient.New(signalclient.Credentials{})
+	s := &Signal{
+		sc:            sc,
+		nickByACI:     make(map[string]string),
+		aciByNick:     make(map[string]string),
+		fallbackNicks: make(map[string]string),
+	}
+
+	withACI := s.userToBridgeInfo(&signalclient.User{
+		ACI:         "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+		PhoneNumber: "+15550100123",
+		ProfileName: "Bob Example",
+	})
+	assert.Equal(t, "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee", withACI.User)
+	assert.Equal(t, "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee", withACI.Ident)
+	assert.Equal(t, "signal.org", withACI.Host)
+
+	phoneFallback := s.userToBridgeInfo(&signalclient.User{
+		PhoneNumber: "+15550100123",
+		ProfileName: "Phone Only",
+	})
+	assert.Equal(t, "+15550100123", phoneFallback.Ident)
+	assert.Equal(t, "signal.org", phoneFallback.Host)
+
+	uncached := s.GetUser(t.Context(), "11111111-2222-3333-4444-555555555555")
+	assert.Equal(t, "11111111-2222-3333-4444-555555555555", uncached.User)
+	assert.Equal(t, "signal.org", uncached.Host)
+}

@@ -1064,7 +1064,7 @@ func (s *Slack) msgAuthorGhost(ctx context.Context, m *slack.Msg) *bridge.UserIn
 		return s.GetUser(ctx, m.User)
 	case botID != "" || botName != "":
 		nick := firstNonEmpty(botName, "bot")
-		return &bridge.UserInfo{Nick: nick, User: botID, Ghost: true}
+		return &bridge.UserInfo{Nick: nick, User: botID, Host: s.slackHost(), Ghost: true}
 	default:
 		return &bridge.UserInfo{Nick: systemUser}
 	}
@@ -3175,7 +3175,7 @@ func buildSlackUserInfo(slackuser *slack.User, nick, teamID string, me bool) *br
 		Nick:        nick,
 		User:        slackuser.ID,
 		Real:        cmp.Or(slackuser.RealName, slackuser.Profile.RealName),
-		Host:        "host",
+		Host:        "slack.com",
 		Roles:       roles,
 		DisplayName: slackuser.Profile.DisplayName,
 		Ghost:       true,
@@ -3222,6 +3222,16 @@ func slackDirectoryURL(slackuser *slack.User, nick, teamID, teamDomain string, r
 		slackuser.Profile.FirstName,
 		slackuser.Profile.LastName,
 	)
+}
+
+func (s *Slack) slackHost() string {
+	if s.sc != nil {
+		if teamDomain := s.sc.TeamDomain(); teamDomain != "" {
+			return teamDomain + ".slack.com"
+		}
+	}
+
+	return "slack.com"
 }
 
 func (s *Slack) createUser(slackuser *slack.User) *bridge.UserInfo {

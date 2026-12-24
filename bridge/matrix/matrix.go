@@ -1923,6 +1923,7 @@ func (m *Matrix) createUser(userID id.UserID) *bridge.UserInfo {
 	info := bridge.UserInfo{
 		Nick:     nick,
 		User:     ident,
+		Ident:    capLen(localpart, userID, maxIdentLen),
 		Real:     realName,
 		Host:     hostWithoutPort(homeserver),
 		Ghost:    true,
