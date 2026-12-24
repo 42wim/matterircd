@@ -113,8 +113,8 @@ func TestMastodonHandleUpdateAndCreateUser(t *testing.T) {
 	assert.True(t, ok)
 	assert.Equal(t, "Second line", cm2.Text)
 
-	// Local account uses cached serverHost without url.Parse and falls back to username for Real.
-	localUser := m.createUser(&mastodon.Account{Username: "bob", Acct: "bob"})
+	// Local account uses cached serverHost without url.Parse and falls back to username for blank Real.
+	localUser := m.createUser(&mastodon.Account{Username: "bob", Acct: "bob", DisplayName: "   "})
 	assert.Equal(t, "bob", localUser.Nick)
 	assert.Equal(t, "bob@mastodon.example", localUser.User)
 	assert.Equal(t, "bob", localUser.Ident)

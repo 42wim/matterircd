@@ -414,9 +414,10 @@ func TestGoogleChatUserIdentAndHost(t *testing.T) {
 	assert.Equal(t, "chat.google.com", noEmail.Host)
 
 	firstLastFallback := g.userToUserInfo(&googlechatclient.User{
-		ID:        "100000000000000000003",
-		FirstName: "Jane",
-		LastName:  "Doe",
+		ID:          "100000000000000000003",
+		DisplayName: "   ",
+		FirstName:   " Jane ",
+		LastName:    " Doe ",
 	})
 	assert.Equal(t, "Jane Doe", firstLastFallback.Real)
 	assert.Equal(t, "Jane Doe", firstLastFallback.DisplayName)

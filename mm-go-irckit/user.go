@@ -308,9 +308,8 @@ func (u *User) setIdentity(info *bridge.UserInfo) string {
 
 	if info.User != "" {
 		u.User = info.User
+		u.Ident = info.Ident
 	}
-
-	u.Ident = info.Ident
 
 	if info.Host != "" && info.Host != serviceName {
 		u.Host = info.Host
@@ -385,11 +384,8 @@ func (u *User) updateProfileFromInfo(info *bridge.UserInfo) {
 		u.DisplayName = info.DisplayName
 	}
 
-	if info.FirstName != "" {
+	if info.FirstName != "" || info.LastName != "" {
 		u.FirstName = info.FirstName
-	}
-
-	if info.LastName != "" {
 		u.LastName = info.LastName
 	}
 }

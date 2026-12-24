@@ -1316,6 +1316,22 @@ func TestWhoisWhoPrefixIdentAndSelfHostLifecycle(t *testing.T) {
 
 	assert.Contains(t, rc.take(), " 311 "+selfNick+" dirty 123456789012345 whatsapp.net * :Dirty Resolved\r\n")
 
+	// Clearing LastName via UserUpdateEvent must also clear stale LastName for CTCP USERINFO.
+	u.handleUserUpdateEvent(&bridge.UserUpdateEvent{
+		User: &bridge.UserInfo{
+			Nick:        "dirty",
+			User:        dirtyJID,
+			Ident:       "123456789012345",
+			Host:        "whatsapp.net",
+			Real:        "Dirty",
+			DisplayName: "Dirty",
+			FirstName:   "Dirty",
+			LastName:    "",
+		},
+	})
+	assert.True(t, parseCTCP(u.Srv, u, "dirty", "\x01USERINFO\x01"))
+	assert.Contains(t, rc.take(), "NOTICE "+selfNick+" :\x01USERINFO Dirty\x01\r\n")
+
 	// DM spoof prefix uses the sender's clean Ident instead of duplicating Nick.
 	err = u.msgSpoofDMTime(br.users[peerMRI], br.me, "hello dm", "")
 	if err != nil {
@@ -1383,10 +1399,13 @@ func TestIdentHostSanitizationWirePathsAndAbortRestore(t *testing.T) {
 	u.Srv.Add(u)
 	u.initBridgeIdentity(br)
 
-	// Empty GetMe().User must not overwrite u.User or desync u.ID() from s.users.
+	// Empty GetMe().User must not overwrite u.User/u.Ident or desync u.ID() from s.users,
+	// and empty GetMe().Real must preserve the saved clientReal.
 	u.setIdentity(&bridge.UserInfo{Me: true})
 	assert.Equal(t, "8:live:.cid.0123456789abcdef", u.getUser())
+	assert.Equal(t, "0123456789abcdef", u.getIdent())
 	assert.Equal(t, "localhost", u.getHost())
+	assert.Equal(t, "Test User", u.getReal())
 
 	gotMe, ok := u.Srv.HasUserID("8:live:.cid.0123456789abcdef")
 	assert.True(t, ok)

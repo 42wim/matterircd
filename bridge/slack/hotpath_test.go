@@ -1108,11 +1108,13 @@ func TestSlackUserHostFallback(t *testing.T) {
 	assert.Equal(t, "testuser", info.Real)
 
 	nameFallback := buildSlackUserInfo(&slack.User{
-		ID:   "U0123456790",
-		Name: "jdoe",
+		ID:       "U0123456790",
+		Name:     "jdoe",
+		RealName: "   ",
 		Profile: slack.UserProfile{
-			FirstName: "Jane",
-			LastName:  "Doe",
+			RealName:  " ",
+			FirstName: " Jane ",
+			LastName:  " Doe ",
 		},
 	}, "jdoe", "T1", false)
 	assert.Equal(t, "Jane Doe", nameFallback.Real)

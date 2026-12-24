@@ -1718,8 +1718,8 @@ func (g *GoogleChat) resolveUserInfo(ctx context.Context, userID, fallbackDispla
 func (g *GoogleChat) userToUserInfo(u *googlechatclient.User) *bridge.UserInfo {
 	nick := g.nickForUserID(u.ID)
 
-	fullName := strings.TrimSpace(u.FirstName + " " + u.LastName)
-	realName := cmp.Or(u.DisplayName, fullName, nick)
+	fullName := strings.TrimSpace(strings.TrimSpace(u.FirstName) + " " + strings.TrimSpace(u.LastName))
+	realName := cmp.Or(strings.TrimSpace(u.DisplayName), fullName, nick)
 
 	isMe := g.isOwnUserID(u.ID)
 

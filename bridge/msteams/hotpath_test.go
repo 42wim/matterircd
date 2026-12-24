@@ -1367,9 +1367,10 @@ func TestMSTeamsUserIdentAndHost(t *testing.T) {
 	assert.Equal(t, "teams.microsoft.com", botUser.Host)
 
 	givenSurnameFallback := m.userToUserInfo(&msteamsclient.User{
-		MRI:       "8:orgid:22222222-3333-4444-5555-666666666666",
-		GivenName: "Jane",
-		Surname:   "Doe",
+		MRI:         "8:orgid:22222222-3333-4444-5555-666666666666",
+		DisplayName: "   ",
+		GivenName:   " Jane ",
+		Surname:     " Doe ",
 	})
 	assert.Equal(t, "Jane Doe", givenSurnameFallback.Real)
 	assert.Equal(t, "Jane Doe", givenSurnameFallback.DisplayName)
