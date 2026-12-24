@@ -414,3 +414,79 @@ func TestMastodonStatusFormattingBoostMediaCWAndHTML(t *testing.T) {
 	assert.True(t, ok)
 	assert.Equal(t, "[video] https://cdn.example/clip.mp4", cm.Text)
 }
+
+func TestMastodonPing(t *testing.T) {
+	var fail atomic.Bool
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/v1/accounts/verify_credentials" {
+			http.NotFound(w, r)
+
+			return
+		}
+
+		if fail.Load() {
+			w.WriteHeader(http.StatusUnauthorized)
+
+			return
+		}
+
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"1","username":"alice","acct":"alice"}`))
+	}))
+	defer srv.Close()
+
+	// Nil client fails fast.
+	m := &Mastodon{}
+
+	err := m.Ping(t.Context())
+	if err == nil {
+		t.Fatal("expected error for nil Mastodon client")
+	}
+
+	sessionCtx, sessionCancel := context.WithCancel(t.Context())
+	m.ctx = sessionCtx
+	m.mc = mastodon.NewClient(&mastodon.Config{
+		Server:      srv.URL,
+		AccessToken: "tok",
+	})
+
+	// Active session still probes HTTP REST even while streaming is temporarily reconnecting.
+	err = m.Ping(t.Context())
+	if err != nil {
+		t.Fatalf("Ping during stream reconnect failed: %v", err)
+	}
+
+	// Connected client performs live verify_credentials round-trip.
+	m.connected.Store(true)
+
+	err = m.Ping(t.Context())
+	if err != nil {
+		t.Fatalf("Ping failed: %v", err)
+	}
+
+	fail.Store(true)
+
+	err = m.Ping(t.Context())
+	if err == nil {
+		t.Fatal("expected error on HTTP 401")
+	}
+
+	fail.Store(false)
+
+	canceledCtx, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	err = m.Ping(canceledCtx)
+	if err == nil {
+		t.Fatal("expected error on canceled context")
+	}
+
+	// Logged-out session (canceled m.ctx) fails fast.
+	sessionCancel()
+
+	err = m.Ping(t.Context())
+	if err == nil {
+		t.Fatal("expected error for logged-out Mastodon bridge")
+	}
+}

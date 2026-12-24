@@ -143,7 +143,9 @@ func (c *Client) SyncContacts(ctx context.Context) {
 		return
 	}
 
-	sm.QueueStorageSync(ctx)
+	logCtx := c.withLogCtx(ctx)
+
+	sm.QueueStorageSync(logCtx)
 
 	if sm.Store != nil && sm.Store.RecipientStore != nil {
 		recipients, err := sm.Store.RecipientStore.LoadAllContacts(ctx)

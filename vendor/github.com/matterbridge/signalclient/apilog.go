@@ -42,7 +42,32 @@ type logrusWriter struct {
 	entry *logrus.Entry
 }
 
+func logrusToZerologLevel(l logrus.Level) zerolog.Level {
+	switch l {
+	case logrus.TraceLevel:
+		return zerolog.TraceLevel
+	case logrus.DebugLevel:
+		return zerolog.DebugLevel
+	case logrus.InfoLevel:
+		return zerolog.InfoLevel
+	case logrus.WarnLevel:
+		return zerolog.WarnLevel
+	case logrus.ErrorLevel:
+		return zerolog.ErrorLevel
+	case logrus.FatalLevel:
+		return zerolog.FatalLevel
+	case logrus.PanicLevel:
+		return zerolog.PanicLevel
+	default:
+		return zerolog.ErrorLevel
+	}
+}
+
 func (w logrusWriter) Write(p []byte) (int, error) {
+	if !w.entry.Logger.IsLevelEnabled(logrus.DebugLevel) {
+		return len(p), nil
+	}
+
 	msg := strings.TrimSpace(string(p))
 	if msg != "" {
 		w.entry.Debug(msg)
@@ -52,25 +77,33 @@ func (w logrusWriter) Write(p []byte) (int, error) {
 }
 
 func (w logrusWriter) WriteLevel(level zerolog.Level, p []byte) (int, error) {
+	var target logrus.Level
+
+	switch level {
+	case zerolog.TraceLevel:
+		target = logrus.TraceLevel
+	case zerolog.DebugLevel:
+		target = logrus.DebugLevel
+	case zerolog.InfoLevel:
+		target = logrus.InfoLevel
+	case zerolog.WarnLevel:
+		target = logrus.WarnLevel
+	case zerolog.ErrorLevel, zerolog.FatalLevel, zerolog.PanicLevel:
+		target = logrus.ErrorLevel
+	default:
+		target = logrus.DebugLevel
+	}
+
+	if !w.entry.Logger.IsLevelEnabled(target) {
+		return len(p), nil
+	}
+
 	msg := strings.TrimSpace(string(p))
 	if msg == "" {
 		return len(p), nil
 	}
 
-	switch level {
-	case zerolog.TraceLevel:
-		w.entry.Trace(msg)
-	case zerolog.DebugLevel:
-		w.entry.Debug(msg)
-	case zerolog.InfoLevel:
-		w.entry.Info(msg)
-	case zerolog.WarnLevel:
-		w.entry.Warn(msg)
-	case zerolog.ErrorLevel, zerolog.FatalLevel, zerolog.PanicLevel:
-		w.entry.Error(msg)
-	default:
-		w.entry.Debug(msg)
-	}
+	w.entry.Log(target, msg)
 
 	return len(p), nil
 }
@@ -78,7 +111,24 @@ func (w logrusWriter) WriteLevel(level zerolog.Level, p []byte) (int, error) {
 func newZerologger(apiEntry *logrus.Entry) zerolog.Logger {
 	var w io.Writer = logrusWriter{entry: apiEntry}
 
-	return zerolog.New(w)
+	lvl := zerolog.ErrorLevel
+	if apiEntry != nil && apiEntry.Logger != nil {
+		lvl = logrusToZerologLevel(apiEntry.Logger.GetLevel())
+	}
+
+	return zerolog.New(w).Level(lvl)
+}
+
+func (c *Client) withLogCtx(ctx context.Context) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	if c.apiLogger == nil {
+		return ctx
+	}
+
+	return newZerologger(c.apiLogger).WithContext(ctx)
 }
 
 const (

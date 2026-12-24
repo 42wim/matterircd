@@ -11,13 +11,13 @@ require (
 	github.com/kenshaw/emoji v0.6.2
 	github.com/matterbridge/googlechatclient v0.0.0-20261223183541-0cb87581f740
 	github.com/matterbridge/logrus-prefixed-formatter v0.5.3-0.20200523233437-d971309a77ba
-	github.com/matterbridge/matrixclient v0.0.0-20261223031935-02966cc3aa97
+	github.com/matterbridge/matrixclient v0.0.0-20261224044022-0ed4614dbab7
 	github.com/matterbridge/matterclient v0.0.0-20261223031642-a4f1ac3b4bc7
 	github.com/matterbridge/msteamsclient v0.0.0-20261223040824-41fca45211c7
-	github.com/matterbridge/rocketchatclient v0.0.0-20261223044357-609384c4030c
-	github.com/matterbridge/signalclient v0.0.0-20261223021225-80db547efb76
+	github.com/matterbridge/rocketchatclient v0.0.0-20261224044037-3a24b1ef21ad
+	github.com/matterbridge/signalclient v0.0.0-20261224044054-30140711f9fe
 	github.com/matterbridge/slackclient v0.0.0-20261223030853-e7756761190c
-	github.com/matterbridge/whatsappclient v0.0.0-20261223051834-77b5f2645e21
+	github.com/matterbridge/whatsappclient v0.0.0-20261224044109-a8a74b04df4d
 	github.com/mattermost/mattermost/server/public v0.6.1
 	github.com/mattn/go-mastodon v0.0.13
 	github.com/sirupsen/logrus v1.10.2

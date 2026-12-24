@@ -1265,3 +1265,10 @@ func TestMatrixEventTimestampsForwarded(t *testing.T) {
 		t.Fatal("expected dm_topic event")
 	}
 }
+
+func TestMatrixPingNilClientGuard(t *testing.T) {
+	m := &Matrix{}
+
+	err := m.Ping(t.Context())
+	assert.Error(t, err)
+}

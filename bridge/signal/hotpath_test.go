@@ -1383,3 +1383,34 @@ func TestSignalUserIdentAndHost(t *testing.T) {
 	assert.Equal(t, "11111111-2222-3333-4444-555555555555", uncached.User)
 	assert.Equal(t, "signal.org", uncached.Host)
 }
+
+func TestSignalPingNilAndDisconnected(t *testing.T) {
+	nilBridge := &Signal{}
+
+	err := nilBridge.Ping(t.Context())
+	if err == nil {
+		t.Fatal("expected error for nil Signal client")
+	}
+
+	err = nilBridge.Ping(t.Context(), "http")
+	if err == nil {
+		t.Fatal("expected error for nil Signal client (http)")
+	}
+
+	s := &Signal{sc: signalclient.New(signalclient.Credentials{})}
+
+	err = s.Ping(t.Context())
+	if err == nil {
+		t.Fatal("expected error for disconnected Signal Ping")
+	}
+
+	err = s.Ping(t.Context(), "ws")
+	if err == nil {
+		t.Fatal("expected error for disconnected Signal Ping(ws)")
+	}
+
+	err = s.Ping(t.Context(), "http")
+	if err == nil {
+		t.Fatal("expected error for disconnected Signal Ping(http)")
+	}
+}

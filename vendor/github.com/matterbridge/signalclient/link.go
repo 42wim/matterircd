@@ -102,7 +102,7 @@ func (c *Client) Link(ctx context.Context, deviceName string) (*User, string, er
 
 	lockedStore.DeviceStore = container
 
-	respChan := signalmeow.PerformProvisioning(ctx, lockedStore, deviceName, false)
+	respChan := signalmeow.PerformProvisioning(c.withLogCtx(ctx), lockedStore, deviceName, false)
 
 	for {
 		select {

@@ -1957,12 +1957,26 @@ func (r *RocketChat) sendLogoutEvent(ctx context.Context) {
 	}
 }
 
-func (r *RocketChat) Ping(ctx context.Context, _ ...string) error {
-	if r.rc == nil || !r.Connected() {
+func (r *RocketChat) Ping(ctx context.Context, proto ...string) error {
+	if r.rc == nil || r.loggedOut.Load() || r.authExpired.Load() {
 		return errors.New("rocketchat: not connected")
 	}
 
-	return r.rc.Ping(ctx)
+	protocol := "ws"
+	if len(proto) > 0 && proto[0] != "" {
+		protocol = strings.ToLower(proto[0])
+	}
+
+	switch protocol {
+	case "http", "rest":
+		return r.rc.HttpPing(ctx)
+	default:
+		if !r.Connected() {
+			return errors.New("rocketchat: not connected")
+		}
+
+		return r.rc.WsPing(ctx)
+	}
 }
 
 func (r *RocketChat) GetMe() *bridge.UserInfo {

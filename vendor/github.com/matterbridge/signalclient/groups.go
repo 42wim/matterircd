@@ -256,10 +256,12 @@ func (c *Client) FetchGroup(ctx context.Context, groupID string) (*Group, error)
 
 	var grp *signalmeow.Group
 
+	logCtx := c.withLogCtx(ctx)
+
 	err := c.retryAPICall(ctx, "RetrieveGroupByID", func() error {
 		var fetchErr error
 
-		grp, _, fetchErr = sm.RetrieveGroupByID(ctx, gid, 0)
+		grp, _, fetchErr = sm.RetrieveGroupByID(logCtx, gid, 0)
 
 		return fetchErr
 	})
@@ -361,7 +363,9 @@ func (c *Client) CreateGroup(ctx context.Context, title, description string, mem
 		},
 	}
 
-	ownContact, contactErr := sm.ContactByACI(ctx, ownUUID)
+	logCtx := c.withLogCtx(ctx)
+
+	ownContact, contactErr := sm.ContactByACI(logCtx, ownUUID)
 	if contactErr == nil && ownContact != nil {
 		members[0].ProfileKey = ownContact.Profile.Key
 	}
@@ -381,7 +385,7 @@ func (c *Client) CreateGroup(ctx context.Context, title, description string, mem
 			Role: signalmeow.GroupMember_DEFAULT,
 		}
 
-		contact, mErr := sm.ContactByACI(ctx, parsed)
+		contact, mErr := sm.ContactByACI(logCtx, parsed)
 		if mErr == nil && contact != nil {
 			gm.ProfileKey = contact.Profile.Key
 		}
@@ -389,7 +393,7 @@ func (c *Client) CreateGroup(ctx context.Context, title, description string, mem
 		members = append(members, gm)
 	}
 
-	created, err := sm.CreateGroup(ctx, &signalmeow.Group{
+	created, err := sm.CreateGroup(logCtx, &signalmeow.Group{
 		Title:       title,
 		Description: description,
 		Members:     members,
@@ -443,7 +447,7 @@ func (c *Client) InviteToGroup(ctx context.Context, groupID, memberACI string) e
 
 	var change signalmeow.GroupChange
 
-	contact, contactErr := sm.ContactByACI(ctx, parsed)
+	contact, contactErr := sm.ContactByACI(c.withLogCtx(ctx), parsed)
 	if contactErr == nil && contact != nil && len(contact.Profile.Key) > 0 {
 		change.AddMembers = []*signalmeow.AddMember{
 			{
@@ -511,8 +515,10 @@ func (c *Client) applyGroupChange(ctx context.Context, groupID string, change *s
 		return ErrNotLinked
 	}
 
+	logCtx := c.withLogCtx(ctx)
+
 	err := c.retryAPICall(ctx, "UpdateGroup", func() error {
-		_, updateErr := sm.UpdateGroup(ctx, change, types.GroupIdentifier(groupID))
+		_, updateErr := sm.UpdateGroup(logCtx, change, types.GroupIdentifier(groupID))
 
 		return updateErr
 	})

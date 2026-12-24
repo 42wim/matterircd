@@ -1474,27 +1474,77 @@ func permalink(u *User, toUser *User, args []string, service string) {
 	sendPermalinkReply(u, toUser, br, "", postID, "")
 }
 
+func resolvePingTransport(service string, args []string) (string, string, string) {
+	const (
+		protoHTTP = "http"
+		protoWS   = "ws"
+		labelHTTP = "HTTP REST"
+		labelWS   = "WebSocket"
+	)
+
+	req := ""
+
+	if len(args) > 0 {
+		switch strings.ToLower(strings.TrimSpace(args[0])) {
+		case protoHTTP, "rest":
+			req = protoHTTP
+		case protoWS, "websocket":
+			req = protoWS
+		default:
+			return "", "", "usage: PING [http|ws]"
+		}
+	}
+
+	switch service {
+	case serviceWhatsApp:
+		if req == protoHTTP {
+			return "", "", "HTTP REST PING is not supported on whatsapp; use PING or PING ws"
+		}
+
+		return protoWS, labelWS, ""
+	case serviceMattermost, serviceSlack, serviceRocketChat, serviceSignal:
+		if req == protoWS {
+			return protoWS, labelWS, ""
+		}
+
+		return protoHTTP, labelHTTP, ""
+	default:
+		if req == protoWS {
+			return "", "", fmt.Sprintf("WebSocket PING is not supported on %s; use PING or PING http", service)
+		}
+
+		return protoHTTP, labelHTTP, ""
+	}
+}
+
 func ping(u *User, toUser *User, args []string, service string) {
 	br := u.currentBridge()
 	if br == nil {
 		return
 	}
 
-	pingCtx, cancel := context.WithTimeout(u.ctx, 5*time.Second)
+	proto, label, errMsg := resolvePingTransport(service, args)
+	if errMsg != "" {
+		u.MsgUser(toUser, errMsg)
+
+		return
+	}
+
+	pingCtx, cancel := context.WithTimeout(u.sessionContext(), 5*time.Second)
 	defer cancel()
 
 	start := time.Now()
 
-	err := br.Ping(pingCtx, "http")
+	err := br.Ping(pingCtx, proto)
 	if err != nil {
-		u.MsgUser(toUser, fmt.Sprintf("HTTP REST PING failed: %v", err))
+		u.MsgUser(toUser, fmt.Sprintf("%s PING failed: %v", label, err))
 
 		return
 	}
 
 	duration := time.Since(start).Round(time.Millisecond)
 
-	u.MsgUser(toUser, fmt.Sprintf("PONG (HTTP REST): status=OK, latency=%s", duration))
+	u.MsgUser(toUser, fmt.Sprintf("PONG (%s): status=OK, latency=%s", label, duration))
 }
 
 const defaultScrollbackLimit = 60
@@ -1942,11 +1992,12 @@ var cmds = map[string]Command{
 	"details":          {handler: details, login: true, minParams: 1, maxParams: 1},
 	"header":           {handler: channelHeader, login: true, minParams: 2, maxParams: -1},
 	"lastsent":         {handler: lastsent, login: true, minParams: 0, maxParams: 0},
+	"link":             {handler: linkDevice, login: false, minParams: 0, maxParams: 3},
 	"login":            {handler: login, minParams: 2, maxParams: 5},
 	"logout":           {handler: logout, login: true, minParams: 0, maxParams: 0},
 	"part":             {handler: part, login: true, minParams: 1, maxParams: 1},
 	"permalink":        {handler: permalink, login: true, minParams: 0, maxParams: 2},
-	"ping":             {handler: ping, login: true, minParams: 0, maxParams: 0},
+	"ping":             {handler: ping, login: true, minParams: 0, maxParams: 1},
 	"replay":           {handler: replay, login: true, minParams: 1, maxParams: 2},
 	"replied":          {handler: repliedCmd, login: true, minParams: 0, maxParams: -1},
 	"scrollback":       {handler: scrollback, login: true, minParams: 1, maxParams: 3},
@@ -1957,7 +2008,6 @@ var cmds = map[string]Command{
 	"tldr":             {handler: summarize, login: true, minParams: 1, maxParams: 5},
 	"updatelastviewed": {handler: updatelastviewed, login: true, minParams: 1, maxParams: 1},
 	"verify":           {handler: verify, login: true, minParams: 1, maxParams: 2},
-	"link":             {handler: linkDevice, login: false, minParams: 0, maxParams: 3},
 }
 
 func (u *User) handleServiceBot(service string, toUser *User, msg string) {

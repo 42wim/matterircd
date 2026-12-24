@@ -78,11 +78,12 @@ type Client struct {
 	presencePending       atomic.Bool
 	fullSyncContactsDirty atomic.Bool
 
-	wa        *whatsmeow.Client
-	handlerID uint32
-	container *sqlstore.Container
-	rawDB     *sql.DB
-	lock      *sessionLock
+	wa            *whatsmeow.Client
+	handlerID     uint32
+	container     *sqlstore.Container
+	rawDB         *sql.DB
+	lock          *sessionLock
+	keepAliveFunc func(ctx context.Context) (bool, bool)
 
 	sentCache     *lru.Cache[string, struct{}]
 	emittedPosted *lru.Cache[string, struct{}]
@@ -515,17 +516,62 @@ func (c *Client) Logout(_ context.Context) error {
 	return nil
 }
 
-// Ping verifies that the WhatsApp WebSocket session is connected.
-func (c *Client) Ping(_ context.Context) error {
+// WsPing sends an active WhatsApp WebSocket keepalive IQ ping and blocks until
+// the server responds or ctx expires.
+func (c *Client) WsPing(ctx context.Context) error {
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+
 	c.RLock()
 	wa := c.wa
+	keepAliveFn := c.keepAliveFunc
+	connected := c.connected.Load()
 	c.RUnlock()
 
-	if wa == nil || !wa.IsConnected() {
+	if keepAliveFn == nil {
+		if !connected || wa == nil || !wa.IsConnected() {
+			return errors.New("whatsappclient: not connected")
+		}
+
+		//nolint:staticcheck // whatsmeow only exposes SendKeepAlive via DangerousInternals.
+		keepAliveFn = wa.DangerousInternals().SendKeepAlive
+	} else if !connected {
 		return errors.New("whatsappclient: not connected")
 	}
 
-	return nil
+	start := time.Now()
+
+	isSuccess, _ := keepAliveFn(ctx)
+
+	// whatsmeow's sendKeepAlive returns (true, true) when clearResponseWaiters
+	// unblocks respCh on disconnect or stream:error; re-check live state.
+	if isSuccess && !c.connected.Load() {
+		isSuccess = false
+	}
+
+	if isSuccess && wa != nil && (!wa.IsConnected() || !wa.IsLoggedIn()) {
+		isSuccess = false
+	}
+
+	var err error
+
+	if !isSuccess {
+		if ctx.Err() != nil {
+			err = ctx.Err()
+		} else {
+			err = errors.New("whatsappclient: keepalive ping failed")
+		}
+	}
+
+	c.logAPICall("Ping", 0, start, err)
+
+	return err
+}
+
+// Ping verifies that the WhatsApp WebSocket session is connected and responsive.
+func (c *Client) Ping(ctx context.Context) error {
+	return c.WsPing(ctx)
 }
 
 func (c *Client) openStore(ctx context.Context, statePath string) (*sql.DB, *sqlstore.Container, error) {

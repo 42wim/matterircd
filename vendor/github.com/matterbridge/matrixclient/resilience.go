@@ -30,8 +30,6 @@ const (
 	maxSharedTimezones     = 1024
 	maxTZCacheEntries      = 4096
 
-	pingSkipWindow = 30 * time.Second // /sync long polls return at least this often
-
 	lastViewedDebounce = 3 * time.Second
 	typingDebounce     = 4 * time.Second
 	debounceMapLimit   = 1024
@@ -213,28 +211,21 @@ func (c *Client) Reconnect() {
 	c.mc.StopSync()
 }
 
+// HttpPing checks that the homeserver is reachable and our access token is valid
+// by performing a live /account/whoami request.
+func (c *Client) HttpPing(ctx context.Context) error {
+	if c.mc == nil {
+		return errors.New("matrixclient: client not initialized")
+	}
+
+	_, err := c.mc.Whoami(ctx)
+
+	return err
+}
+
 // Ping checks that the homeserver is reachable and our access token is valid.
-// A recent sync response already proves that, so no request is made then.
 func (c *Client) Ping(ctx context.Context) error {
-	if c.connected.Load() && time.Since(time.Unix(0, c.lastSync.Load())) < pingSkipWindow {
-		return nil
-	}
-
-	for attempt := 0; ; attempt++ {
-		_, err := c.mc.Whoami(ctx)
-		if err == nil {
-			return nil
-		}
-
-		retry, herr := c.HandleRetry(ctx, "Ping", err, attempt, maxAPIRetries)
-		if herr != nil {
-			return herr
-		}
-
-		if !retry {
-			return err
-		}
-	}
+	return c.HttpPing(ctx)
 }
 
 // ServerVersions returns the Matrix spec versions supported by the homeserver.

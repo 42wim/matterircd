@@ -1632,10 +1632,15 @@ func TestRocketChatPR4aCacheOnlyTypingAndParityFixes(t *testing.T) {
 
 	assert.Equal(t, rocketchatclient.StatusBusy, lastStatus.Load())
 
-	// Ping performs a real authenticated REST probe and respects canceled ctx.
+	// Ping performs live DDP WebSocket (default/"ws") and REST ("http") probes and respects canceled ctx.
 	err = rc.Ping(t.Context())
 	if err != nil {
-		t.Fatalf("Ping failed: %v", err)
+		t.Fatalf("Ping(ws default) failed: %v", err)
+	}
+
+	err = rc.Ping(t.Context(), "http")
+	if err != nil {
+		t.Fatalf("Ping(http) failed: %v", err)
 	}
 
 	canceledCtx, cancel := context.WithCancel(t.Context())
@@ -1643,8 +1648,28 @@ func TestRocketChatPR4aCacheOnlyTypingAndParityFixes(t *testing.T) {
 
 	err = rc.Ping(canceledCtx)
 	if err == nil {
-		t.Fatal("expected Ping to fail with canceled ctx")
+		t.Fatal("expected Ping(ws) to fail with canceled ctx")
 	}
+
+	err = rc.Ping(canceledCtx, "http")
+	if err == nil {
+		t.Fatal("expected Ping(http) to fail with canceled ctx")
+	}
+
+	// During a transient WS reconnect, HTTP REST Ping still succeeds while WS Ping fails fast.
+	rc.connected.Store(false)
+
+	err = rc.Ping(t.Context(), "http")
+	if err != nil {
+		t.Fatalf("expected Ping(http) to succeed during transient WS reconnect, got %v", err)
+	}
+
+	err = rc.Ping(t.Context(), "ws")
+	if err == nil {
+		t.Fatal("expected Ping(ws) to fail while WS is disconnected")
+	}
+
+	rc.connected.Store(true)
 
 	// GetLastSentMsgs formats [@@id] and preserves LRU order across repeated calls.
 	rc.msgLastSentCache.Add("msg11111111111111", "#general: first")
