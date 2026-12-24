@@ -1,6 +1,7 @@
 package slack
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -15,12 +16,14 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/42wim/matterircd/bridge"
 	"github.com/42wim/matterircd/config"
 	"github.com/gorilla/websocket"
 	lru "github.com/hashicorp/golang-lru/v2"
 	"github.com/matterbridge/slackclient"
+	"github.com/sirupsen/logrus"
 	"github.com/slack-go/slack"
 	"github.com/spf13/pflag"
 	"github.com/stretchr/testify/assert"
@@ -1171,4 +1174,79 @@ func TestSlackUserDetailsIncludesPhone(t *testing.T) {
 	assert.Empty(t, botDetails.Phone)
 	assert.Empty(t, botDetails.Position)
 	assert.Equal(t, "https://example.com/bot.png", botDetails.Photo)
+}
+
+func TestLogSlackUnmarshallingError(t *testing.T) {
+	t.Parallel()
+
+	var buf bytes.Buffer
+
+	entry := newLogger()
+	entry.Logger.SetOutput(&buf)
+	entry.Logger.SetLevel(logrus.DebugLevel)
+
+	raw := json.RawMessage(`{"type":"clear_megaphone_notification","id":"M123"}`)
+	unmappedErr := slack.NewUnmappedError("RTM Error", "clear_megaphone_notification", raw)
+
+	logSlackUnmarshallingError(entry, &slack.UnmarshallingErrorEvent{ErrorObj: unmappedErr})
+	assert.Contains(t, buf.String(), `slack RTM unmarshalling error: RTM Error: Received unmapped event "clear_megaphone_notification": {"type":"clear_megaphone_notification","id":"M123"}`)
+
+	buf.Reset()
+
+	// Wrapped *slack.UnmappedError still logs the raw payload.
+	wrappedPtrErr := errors.Join(errors.New("rtm decode"), unmappedErr)
+	logSlackUnmarshallingError(entry, &slack.UnmarshallingErrorEvent{ErrorObj: wrappedPtrErr})
+	assert.Contains(t, buf.String(), `RTM Error: Received unmapped event "clear_megaphone_notification": {"type":"clear_megaphone_notification","id":"M123"}`)
+
+	buf.Reset()
+
+	// Value slack.UnmappedError (direct and wrapped) also logs the raw payload.
+	valErr := *unmappedErr
+	logSlackUnmarshallingError(entry, &slack.UnmarshallingErrorEvent{ErrorObj: valErr})
+	assert.Contains(t, buf.String(), `slack RTM unmarshalling error: RTM Error: Received unmapped event "clear_megaphone_notification": {"type":"clear_megaphone_notification","id":"M123"}`)
+
+	buf.Reset()
+
+	wrappedValErr := fmt.Errorf("rtm decode: %w", valErr)
+	logSlackUnmarshallingError(entry, &slack.UnmarshallingErrorEvent{ErrorObj: wrappedValErr})
+	assert.Contains(t, buf.String(), `rtm decode: RTM Error: Received unmapped event "clear_megaphone_notification": {"type":"clear_megaphone_notification","id":"M123"}`)
+
+	buf.Reset()
+
+	// Oversized raw payloads are truncated on a valid UTF-8 boundary.
+	oversized := json.RawMessage(strings.Repeat("a", slackMaxUnmappedRawLogBytes-2) + "📣tail")
+	oversizedErr := slack.NewUnmappedError("RTM Error", "megaphone_notification", oversized)
+	logSlackUnmarshallingError(entry, &slack.UnmarshallingErrorEvent{ErrorObj: oversizedErr})
+
+	gotOversized := buf.String()
+	assert.True(t, utf8.ValidString(gotOversized))
+	assert.Contains(t, gotOversized, "... (truncated 8 bytes)")
+	assert.NotContains(t, gotOversized, "📣")
+
+	buf.Reset()
+
+	emptyRawErr := slack.NewUnmappedError("RTM Error", "user_interaction_changed", nil)
+	logSlackUnmarshallingError(entry, &slack.UnmarshallingErrorEvent{ErrorObj: emptyRawErr})
+	assert.Contains(t, buf.String(), `slack RTM unmarshalling error: RTM Error: Received unmapped event "user_interaction_changed"`)
+	assert.NotContains(t, buf.String(), `"user_interaction_changed": `)
+
+	buf.Reset()
+
+	logSlackUnmarshallingError(entry, &slack.UnmarshallingErrorEvent{ErrorObj: errors.New("bad json")})
+	assert.Contains(t, buf.String(), "slack RTM unmarshalling error: bad json")
+
+	buf.Reset()
+
+	logSlackUnmarshallingError(entry, &slack.UnmarshallingErrorEvent{ErrorObj: nil})
+	assert.Contains(t, buf.String(), "slack RTM unmarshalling error: <nil>")
+
+	buf.Reset()
+
+	logSlackUnmarshallingError(entry, nil)
+	logSlackUnmarshallingError(nil, &slack.UnmarshallingErrorEvent{ErrorObj: unmappedErr})
+	assert.Empty(t, buf.String())
+
+	entry.Logger.SetLevel(logrus.InfoLevel)
+	logSlackUnmarshallingError(entry, &slack.UnmarshallingErrorEvent{ErrorObj: unmappedErr})
+	assert.Empty(t, buf.String())
 }
