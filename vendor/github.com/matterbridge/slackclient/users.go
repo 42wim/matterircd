@@ -420,12 +420,12 @@ func (c *Client) GetUserInfo(userID string) (*slack.User, error) {
 }
 
 func (c *Client) GetUserInfoContext(ctx context.Context, userID string) (*slack.User, error) {
-	rtm := c.rtmClient()
-	if rtm == nil {
+	sc := c.apiClient()
+	if sc == nil {
 		return nil, errNotConnected
 	}
 
-	return rtm.GetUserInfoContext(ctx, userID)
+	return sc.GetUserInfoContext(ctx, userID)
 }
 
 func (c *Client) GetMe() *slack.User {
@@ -488,12 +488,12 @@ func (c *Client) GetUserFromMessageContext(ctx context.Context, rmsg *slack.Mess
 		return c.botUserFromMsgContext(ctx, effective), nil
 	}
 
-	rtm := c.rtmClient()
-	if rtm == nil {
+	sc := c.apiClient()
+	if sc == nil {
 		return nil, errNotConnected
 	}
 
-	return rtm.GetUserInfoContext(ctx, usr)
+	return sc.GetUserInfoContext(ctx, usr)
 }
 
 func (c *Client) botUserFromMsgContext(ctx context.Context, msg *slack.Msg) *slack.User {
@@ -510,8 +510,8 @@ func (c *Client) botUserFromMsgContext(ctx context.Context, msg *slack.Msg) *sla
 	}
 
 	if name == "" && botID != "" {
-		if rtm := c.rtmClient(); rtm != nil {
-			bot, err := rtm.GetBotInfoContext(ctx, slack.GetBotInfoParameters{Bot: botID})
+		if sc := c.apiClient(); sc != nil {
+			bot, err := sc.GetBotInfoContext(ctx, slack.GetBotInfoParameters{Bot: botID})
 			if err == nil && bot != nil && bot.Name != "" {
 				name = bot.Name
 			}
