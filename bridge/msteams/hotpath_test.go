@@ -1375,3 +1375,32 @@ func TestMSTeamsUserIdentAndHost(t *testing.T) {
 	assert.Equal(t, "Jane Doe", givenSurnameFallback.Real)
 	assert.Equal(t, "Jane Doe", givenSurnameFallback.DisplayName)
 }
+
+func TestMSTeamsPingProtocolRouting(t *testing.T) {
+	nilBridge := &MSTeams{}
+
+	err := nilBridge.Ping(t.Context())
+	if err == nil || err.Error() != "client not initialized" {
+		t.Fatalf("expected client not initialized, got %v", err)
+	}
+
+	m := &MSTeams{
+		mc: msteamsclient.New(msteamsclient.Credentials{}),
+	}
+
+	// Default and explicit "ws" route to WsPing (Trouter WebSocket probe).
+	for _, proto := range [][]string{nil, {"WS"}} {
+		err = m.Ping(t.Context(), proto...)
+		if err == nil || !strings.Contains(err.Error(), "websocket not connected") {
+			t.Fatalf("Ping(%v): expected websocket not connected, got %v", proto, err)
+		}
+	}
+
+	// "http" and "rest" route to HttpPing (chatsvc REST probe).
+	for _, proto := range []string{"http", "REST"} {
+		err = m.Ping(t.Context(), proto)
+		if err == nil || !strings.Contains(err.Error(), "not authenticated") {
+			t.Fatalf("Ping(%q): expected not authenticated, got %v", proto, err)
+		}
+	}
+}

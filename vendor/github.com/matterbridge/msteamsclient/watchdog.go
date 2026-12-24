@@ -26,6 +26,8 @@ func (c *Client) claimSuspendWS() *websocket.Conn {
 	c.wsConnected.Store(false)
 	c.wsMu.Unlock()
 
+	c.failWsPingWaiters(errTrouterClosed)
+
 	return conn
 }
 

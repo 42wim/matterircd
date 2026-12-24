@@ -122,6 +122,9 @@ type Client struct {
 	wsConn        *websocket.Conn
 	trouterEPID   string
 	trouterSURL   string
+	wsPingSeq     atomic.Uint64
+	wsPingMu      sync.Mutex
+	wsPingWaiters map[string]chan error
 
 	httpClient *http.Client
 
@@ -161,6 +164,7 @@ func New(cred Credentials) *Client {
 		emittedPosted:  emittedPosted,
 		sentCache:      sentCache,
 		lastTypingSent: make(map[string]time.Time),
+		wsPingWaiters:  make(map[string]chan error),
 		rootLogger:     rootLogger,
 		logger:         logger,
 		rootAPILogger:  rootAPILogger,
@@ -352,8 +356,8 @@ func (c *Client) Logout(_ context.Context) error {
 	return nil
 }
 
-// Ping verifies that the chatsvc backend is reachable with the current token.
-func (c *Client) Ping(ctx context.Context) error {
+// HttpPing verifies that the chatsvc REST backend is reachable with the current token.
+func (c *Client) HttpPing(ctx context.Context) error {
 	ep := c.Endpoints()
 	if ep.ChatService == "" {
 		return errors.New("msteamsclient: not authenticated")
@@ -362,6 +366,11 @@ func (c *Client) Ping(ctx context.Context) error {
 	pingURL := ep.ChatService + "/v1/users/ME/conversations?pageSize=1&view=msnp24Equivalent"
 
 	return c.doJSON(ctx, http.MethodGet, pingURL, authSkypeToken, "", nil, nil)
+}
+
+// Ping verifies that the chatsvc backend is reachable with the current token.
+func (c *Client) Ping(ctx context.Context) error {
+	return c.HttpPing(ctx)
 }
 
 func (c *Client) userAgent() string {
