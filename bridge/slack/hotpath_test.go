@@ -1194,16 +1194,22 @@ func TestLogSlackUnmarshallingError(t *testing.T) {
 	buf.Reset()
 
 	// Wrapped *slack.UnmappedError still logs the raw payload.
-	wrappedErr := fmt.Errorf("rtm decode: %w", unmappedErr)
-	logSlackUnmarshallingError(entry, &slack.UnmarshallingErrorEvent{ErrorObj: wrappedErr})
-	assert.Contains(t, buf.String(), `rtm decode: RTM Error: Received unmapped event "clear_megaphone_notification": {"type":"clear_megaphone_notification","id":"M123"}`)
+	wrappedPtrErr := errors.Join(errors.New("rtm decode"), unmappedErr)
+	logSlackUnmarshallingError(entry, &slack.UnmarshallingErrorEvent{ErrorObj: wrappedPtrErr})
+	assert.Contains(t, buf.String(), `RTM Error: Received unmapped event "clear_megaphone_notification": {"type":"clear_megaphone_notification","id":"M123"}`)
 
 	buf.Reset()
 
-	// Value slack.UnmappedError (non-pointer) also logs the raw payload.
+	// Value slack.UnmappedError (direct and wrapped) also logs the raw payload.
 	valErr := *unmappedErr
 	logSlackUnmarshallingError(entry, &slack.UnmarshallingErrorEvent{ErrorObj: valErr})
 	assert.Contains(t, buf.String(), `slack RTM unmarshalling error: RTM Error: Received unmapped event "clear_megaphone_notification": {"type":"clear_megaphone_notification","id":"M123"}`)
+
+	buf.Reset()
+
+	wrappedValErr := fmt.Errorf("rtm decode: %w", valErr)
+	logSlackUnmarshallingError(entry, &slack.UnmarshallingErrorEvent{ErrorObj: wrappedValErr})
+	assert.Contains(t, buf.String(), `rtm decode: RTM Error: Received unmapped event "clear_megaphone_notification": {"type":"clear_megaphone_notification","id":"M123"}`)
 
 	buf.Reset()
 
