@@ -16,6 +16,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/42wim/matterircd/bridge"
 	"github.com/42wim/matterircd/config"
@@ -1176,45 +1177,70 @@ func TestSlackUserDetailsIncludesPhone(t *testing.T) {
 }
 
 func TestLogSlackUnmarshallingError(t *testing.T) {
-	origOut := logger.Logger.Out
-	origLevel := logger.Logger.GetLevel()
-
-	t.Cleanup(func() {
-		logger.Logger.SetOutput(origOut)
-		logger.Logger.SetLevel(origLevel)
-	})
+	t.Parallel()
 
 	var buf bytes.Buffer
 
-	logger.Logger.SetOutput(&buf)
-	logger.Logger.SetLevel(logrus.DebugLevel)
+	entry := newLogger()
+	entry.Logger.SetOutput(&buf)
+	entry.Logger.SetLevel(logrus.DebugLevel)
 
 	raw := json.RawMessage(`{"type":"clear_megaphone_notification","id":"M123"}`)
 	unmappedErr := slack.NewUnmappedError("RTM Error", "clear_megaphone_notification", raw)
 
-	var s Slack
-
-	s.handleSlackConnectionEvent(t.Context(), &slack.UnmarshallingErrorEvent{ErrorObj: unmappedErr})
+	logSlackUnmarshallingError(entry, &slack.UnmarshallingErrorEvent{ErrorObj: unmappedErr})
 	assert.Contains(t, buf.String(), `slack RTM unmarshalling error: RTM Error: Received unmapped event "clear_megaphone_notification": {"type":"clear_megaphone_notification","id":"M123"}`)
 
 	buf.Reset()
 
+	// Wrapped *slack.UnmappedError still logs the raw payload.
+	wrappedErr := fmt.Errorf("rtm decode: %w", unmappedErr)
+	logSlackUnmarshallingError(entry, &slack.UnmarshallingErrorEvent{ErrorObj: wrappedErr})
+	assert.Contains(t, buf.String(), `rtm decode: RTM Error: Received unmapped event "clear_megaphone_notification": {"type":"clear_megaphone_notification","id":"M123"}`)
+
+	buf.Reset()
+
+	// Value slack.UnmappedError (non-pointer) also logs the raw payload.
+	valErr := *unmappedErr
+	logSlackUnmarshallingError(entry, &slack.UnmarshallingErrorEvent{ErrorObj: valErr})
+	assert.Contains(t, buf.String(), `slack RTM unmarshalling error: RTM Error: Received unmapped event "clear_megaphone_notification": {"type":"clear_megaphone_notification","id":"M123"}`)
+
+	buf.Reset()
+
+	// Oversized raw payloads are truncated on a valid UTF-8 boundary.
+	oversized := json.RawMessage(strings.Repeat("a", slackMaxUnmappedRawLogBytes-2) + "📣tail")
+	oversizedErr := slack.NewUnmappedError("RTM Error", "megaphone_notification", oversized)
+	logSlackUnmarshallingError(entry, &slack.UnmarshallingErrorEvent{ErrorObj: oversizedErr})
+
+	gotOversized := buf.String()
+	assert.True(t, utf8.ValidString(gotOversized))
+	assert.Contains(t, gotOversized, "... (truncated 8 bytes)")
+	assert.NotContains(t, gotOversized, "📣")
+
+	buf.Reset()
+
 	emptyRawErr := slack.NewUnmappedError("RTM Error", "user_interaction_changed", nil)
-	logSlackUnmarshallingError(&slack.UnmarshallingErrorEvent{ErrorObj: emptyRawErr})
+	logSlackUnmarshallingError(entry, &slack.UnmarshallingErrorEvent{ErrorObj: emptyRawErr})
 	assert.Contains(t, buf.String(), `slack RTM unmarshalling error: RTM Error: Received unmapped event "user_interaction_changed"`)
 	assert.NotContains(t, buf.String(), `"user_interaction_changed": `)
 
 	buf.Reset()
 
-	logSlackUnmarshallingError(&slack.UnmarshallingErrorEvent{ErrorObj: errors.New("bad json")})
+	logSlackUnmarshallingError(entry, &slack.UnmarshallingErrorEvent{ErrorObj: errors.New("bad json")})
 	assert.Contains(t, buf.String(), "slack RTM unmarshalling error: bad json")
 
 	buf.Reset()
 
-	logSlackUnmarshallingError(nil)
+	logSlackUnmarshallingError(entry, &slack.UnmarshallingErrorEvent{ErrorObj: nil})
+	assert.Contains(t, buf.String(), "slack RTM unmarshalling error: <nil>")
+
+	buf.Reset()
+
+	logSlackUnmarshallingError(entry, nil)
+	logSlackUnmarshallingError(nil, &slack.UnmarshallingErrorEvent{ErrorObj: unmappedErr})
 	assert.Empty(t, buf.String())
 
-	logger.Logger.SetLevel(logrus.InfoLevel)
-	logSlackUnmarshallingError(&slack.UnmarshallingErrorEvent{ErrorObj: unmappedErr})
+	entry.Logger.SetLevel(logrus.InfoLevel)
+	logSlackUnmarshallingError(entry, &slack.UnmarshallingErrorEvent{ErrorObj: unmappedErr})
 	assert.Empty(t, buf.String())
 }

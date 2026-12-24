@@ -3,6 +3,7 @@ package slack
 import (
 	"cmp"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"regexp"
@@ -11,6 +12,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/42wim/matterircd/bridge"
 	"github.com/42wim/matterircd/config"
@@ -1925,25 +1927,61 @@ func (s *Slack) handleSlackConnectionEvent(ctx context.Context, data any) {
 	case *slack.IncomingEventError:
 		logger.Warnf("slack RTM incoming event error: %v", ev.ErrorObj)
 	case *slack.UnmarshallingErrorEvent:
-		logSlackUnmarshallingError(ev)
+		logSlackUnmarshallingError(logger, ev)
 	case *slack.RateLimitEvent:
 		logger.Warn("slack RTM rate limit warning")
 	}
 }
 
-func logSlackUnmarshallingError(ev *slack.UnmarshallingErrorEvent) {
-	if ev == nil || !logger.Logger.IsLevelEnabled(logrus.DebugLevel) {
+const slackMaxUnmappedRawLogBytes = 4096
+
+func logSlackUnmarshallingError(log *logrus.Entry, ev *slack.UnmarshallingErrorEvent) {
+	if log == nil || log.Logger == nil || ev == nil || !log.Logger.IsLevelEnabled(logrus.DebugLevel) {
 		return
 	}
 
-	unmapped, ok := errors.AsType[*slack.UnmappedError](ev.ErrorObj)
-	if ok && unmapped != nil && len(unmapped.RawEvent) > 0 {
-		logger.Debugf("slack RTM unmarshalling error: %v: %s", ev.ErrorObj, string(unmapped.RawEvent))
+	raw := unmappedRawEvent(ev.ErrorObj)
+	if len(raw) > 0 {
+		if len(raw) > slackMaxUnmappedRawLogBytes {
+			prefix := truncateUTF8Bytes(raw, slackMaxUnmappedRawLogBytes)
+			log.Debugf("slack RTM unmarshalling error: %v: %s... (truncated %d bytes)", ev.ErrorObj, string(prefix), len(raw)-len(prefix))
+
+			return
+		}
+
+		log.Debugf("slack RTM unmarshalling error: %v: %s", ev.ErrorObj, string(raw))
 
 		return
 	}
 
-	logger.Debugf("slack RTM unmarshalling error: %v", ev.ErrorObj)
+	log.Debugf("slack RTM unmarshalling error: %v", ev.ErrorObj)
+}
+
+func unmappedRawEvent(err error) json.RawMessage {
+	unmapped, ok := errors.AsType[*slack.UnmappedError](err)
+	if ok && unmapped != nil {
+		return unmapped.RawEvent
+	}
+
+	unmappedVal, ok := errors.AsType[slack.UnmappedError](err)
+	if ok {
+		return unmappedVal.RawEvent
+	}
+
+	return nil
+}
+
+func truncateUTF8Bytes(b []byte, maxBytes int) []byte {
+	if len(b) <= maxBytes {
+		return b
+	}
+
+	cut := maxBytes
+	for cut > 0 && !utf8.RuneStart(b[cut]) {
+		cut--
+	}
+
+	return b[:cut]
 }
 
 func (s *Slack) handleSlackTyping(ctx context.Context, ev *slack.UserTypingEvent) {
