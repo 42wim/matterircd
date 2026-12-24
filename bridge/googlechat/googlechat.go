@@ -480,12 +480,22 @@ func (g *GoogleChat) sendLogoutEvent(ctx context.Context) {
 	}
 }
 
-func (g *GoogleChat) Ping(ctx context.Context, _ ...string) error {
+func (g *GoogleChat) Ping(ctx context.Context, proto ...string) error {
 	if g.gc == nil {
 		return errors.New("client not initialized")
 	}
 
-	return g.gc.Ping(ctx)
+	protocol := "ws"
+	if len(proto) > 0 && proto[0] != "" {
+		protocol = strings.ToLower(proto[0])
+	}
+
+	switch protocol {
+	case "http", "rest":
+		return g.gc.HttpPing(ctx)
+	default:
+		return g.gc.WsPing(ctx)
+	}
 }
 
 func (g *GoogleChat) NormalizePostID(msgID string) string {

@@ -669,6 +669,49 @@ func (c *Client) sendStreamEvent(ctx context.Context, sess *webChannelSession, k
 	return c.handleWebChannelHTTPStatus(ctx, "", resp, false)
 }
 
+// WsPing verifies liveness of the active WebChannel event stream by sending a
+// non-foreground StreamPingRequest against the current WebChannel SID. When
+// PollFallback is enabled (no WebChannel stream), it falls back to HttpPing.
+func (c *Client) WsPing(ctx context.Context) error {
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+
+	if c.aborted.Load() {
+		return errors.New("googlechatclient: webchannel not connected")
+	}
+
+	if c.sessionExpired.Load() {
+		return ErrAuthExpired
+	}
+
+	if c.PollFallback {
+		if !c.wsConnected.Load() {
+			return errors.New("googlechatclient: poll loop not connected")
+		}
+
+		return c.HttpPing(ctx)
+	}
+
+	sess := c.currentActiveSession()
+	if sess == nil || !c.wsConnected.Load() {
+		return errors.New("googlechatclient: webchannel not connected")
+	}
+
+	start := time.Now()
+
+	err := c.sendStreamEvent(ctx, sess, "ws_ping", encodeStreamPingRequest(false))
+	if err != nil {
+		return err
+	}
+
+	if c.apiLogger != nil {
+		c.apiLogger.Warnf("WsPing (%s)", time.Since(start).Round(time.Millisecond))
+	}
+
+	return nil
+}
+
 func (c *Client) runWebChannelKeepalive(ctx context.Context, cancel context.CancelFunc, sess *webChannelSession, errCh chan<- error) {
 	pingTicker := time.NewTicker(webChannelKeepaliveIntvl)
 	defer pingTicker.Stop()
