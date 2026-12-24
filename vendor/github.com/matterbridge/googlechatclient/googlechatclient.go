@@ -409,11 +409,25 @@ func (c *Client) Logout(_ context.Context) error {
 	return nil
 }
 
-// Ping verifies that the Google Chat backend is reachable with the current session.
-func (c *Client) Ping(ctx context.Context) error {
+// HttpPing verifies that the Google Chat REST/protobuf backend is reachable
+// with the current session.
+func (c *Client) HttpPing(ctx context.Context) error {
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+
+	if c.aborted.Load() {
+		return errors.New("googlechatclient: not connected")
+	}
+
 	_, err := c.doProto(ctx, "get_self_user_status", encodeGetSelfUserStatusRequest())
 
 	return err
+}
+
+// Ping verifies that the Google Chat backend is reachable with the current session.
+func (c *Client) Ping(ctx context.Context) error {
+	return c.HttpPing(ctx)
 }
 
 // IsAborted reports whether Logout has been called or ctx has been canceled.

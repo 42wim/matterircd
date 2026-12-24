@@ -422,3 +422,33 @@ func TestGoogleChatUserIdentAndHost(t *testing.T) {
 	assert.Equal(t, "Jane Doe", firstLastFallback.Real)
 	assert.Equal(t, "Jane Doe", firstLastFallback.DisplayName)
 }
+
+func TestGoogleChatPingProtocolRouting(t *testing.T) {
+	nilBridge := &GoogleChat{}
+
+	err := nilBridge.Ping(t.Context())
+	if err == nil || err.Error() != "client not initialized" {
+		t.Fatalf("expected client not initialized, got %v", err)
+	}
+
+	gc := googlechatclient.New(googlechatclient.Credentials{})
+	_ = gc.Logout(t.Context())
+
+	g := &GoogleChat{gc: gc}
+
+	// Default and explicit "ws" route to WsPing (WebChannel stream ping).
+	for _, proto := range [][]string{nil, {"WS"}} {
+		err = g.Ping(t.Context(), proto...)
+		if err == nil || err.Error() != "googlechatclient: webchannel not connected" {
+			t.Fatalf("Ping(%v): expected webchannel not connected, got %v", proto, err)
+		}
+	}
+
+	// "http" and "rest" route to HttpPing (protobuf REST ping).
+	for _, proto := range []string{"http", "REST"} {
+		err = g.Ping(t.Context(), proto)
+		if err == nil || err.Error() != "googlechatclient: not connected" {
+			t.Fatalf("Ping(%q): expected not connected, got %v", proto, err)
+		}
+	}
+}
