@@ -339,6 +339,8 @@ func (g *GoogleChat) handleTopicChange(msg *googlechatclient.Message) {
 		return
 	}
 
+	g.ensureConversationSynced(g.ctx, msg.Channel)
+
 	g.sendEvent(&bridge.Event{
 		Type: "channel_topic",
 		Data: &bridge.ChannelTopicEvent{
@@ -1217,7 +1219,7 @@ func (g *GoogleChat) ensureConversationSynced(ctx context.Context, convID string
 	syncCtx, cancel := context.WithTimeout(ctx, eventSyncTimeout)
 	defer cancel()
 
-	_, err := g.gc.SyncConversation(syncCtx, convID)
+	_, err := g.gc.SyncConversationMetadata(syncCtx, convID)
 	if err != nil {
 		if logger != nil {
 			logger.Debugf("ensureConversationSynced(%s) failed: %v", convID, err)

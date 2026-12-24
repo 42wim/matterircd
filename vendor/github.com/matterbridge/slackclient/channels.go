@@ -47,34 +47,66 @@ func isActiveConversation(ch slack.Channel) bool {
 	return ch.IsMember || (ch.IsIM && ch.IsOpen && !ch.IsUserDeleted)
 }
 
+func normalizeChannelID(channelID string) string {
+	return strings.ToUpper(strings.TrimSpace(channelID))
+}
+
+// IsChannelMember reports whether the authenticated user is cached as an active
+// member of channelID. Unlike GetConversationInfo, it never performs network I/O.
 func (c *Client) IsChannelMember(channelID string) bool {
-	if channelID == "" {
+	upperID := normalizeChannelID(channelID)
+	if upperID == "" {
 		return false
 	}
 
 	c.RLock()
-	member, ok := c.joinedChannels[channelID]
+	member := c.joinedChannels[upperID]
 	c.RUnlock()
 
-	if ok {
-		return member
-	}
+	return member
+}
 
-	sc := c.apiClient()
-	if sc == nil {
+// HasChannelMembership reports whether membership state for channelID is already
+// cached locally (either joined or explicitly non-member).
+func (c *Client) HasChannelMembership(channelID string) bool {
+	upperID := normalizeChannelID(channelID)
+	if upperID == "" {
 		return false
 	}
 
-	info, err := sc.GetConversationInfo(&slack.GetConversationInfoInput{
-		ChannelID: channelID,
-	})
-	if err != nil || info == nil {
-		return false
+	c.RLock()
+	_, ok := c.joinedChannels[upperID]
+	c.RUnlock()
+
+	return ok
+}
+
+// SetDMChannelOpen records an open 1:1 DM channel in local membership and DM maps
+// without overwriting richer cached metadata (such as Latest) if already present.
+func (c *Client) SetDMChannelOpen(channelID, userID string) {
+	upperID := normalizeChannelID(channelID)
+	if upperID == "" {
+		return
 	}
 
-	c.cacheChannel(*info)
+	c.Lock()
+	if userID != "" {
+		c.dmChannels[userID] = upperID
+	}
 
-	return info.IsMember
+	c.joinedChannels[upperID] = true
+
+	ch := c.channelData[upperID]
+	ch.ID = upperID
+	ch.IsIM = true
+	ch.IsOpen = true
+
+	if userID != "" {
+		ch.User = userID
+	}
+
+	c.channelData[upperID] = ch
+	c.Unlock()
 }
 
 func (c *Client) cacheChannel(ch slack.Channel) {
@@ -1221,15 +1253,39 @@ func (c *Client) GetChannelID(ctx context.Context, name string) string {
 	return ""
 }
 
+func isSlackChannelNotFoundError(err error) bool {
+	slackErr, ok := errors.AsType[slack.SlackErrorResponse](err)
+
+	return ok && slackErr.Err == "channel_not_found"
+}
+
 func (c *Client) GetConversationInfo(ctx context.Context, channelID string) (*slack.Channel, error) {
+	upperID := normalizeChannelID(channelID)
+	if upperID == "" {
+		return nil, errors.New("slackclient: empty channel ID")
+	}
+
 	sc := c.apiClient()
 	if sc == nil {
 		return nil, errNotConnected
 	}
 
-	return sc.GetConversationInfoContext(ctx, &slack.GetConversationInfoInput{
-		ChannelID: channelID,
+	info, err := sc.GetConversationInfoContext(ctx, &slack.GetConversationInfoInput{
+		ChannelID: upperID,
 	})
+	if err != nil {
+		if isSlackChannelNotFoundError(err) {
+			c.SetChannelJoined(upperID, false)
+		}
+
+		return nil, err
+	}
+
+	if info != nil {
+		c.cacheChannel(*info)
+	}
+
+	return info, nil
 }
 
 func (c *Client) MarkConversation(ctx context.Context, channelID, ts string) error {
@@ -1569,16 +1625,21 @@ func (c *Client) RemoveChannel(channelID string) {
 }
 
 func (c *Client) SetChannelJoined(channelID string, joined bool) {
-	if channelID == "" {
+	upperID := normalizeChannelID(channelID)
+	if upperID == "" {
 		return
 	}
 
 	c.Lock()
-	c.joinedChannels[channelID] = joined
+	c.joinedChannels[upperID] = joined
 
-	if ch, ok := c.channelData[channelID]; ok {
+	if ch, ok := c.channelData[upperID]; ok {
 		ch.IsMember = joined
-		c.channelData[channelID] = ch
+		if ch.IsIM {
+			ch.IsOpen = joined
+		}
+
+		c.channelData[upperID] = ch
 	}
 	c.Unlock()
 }

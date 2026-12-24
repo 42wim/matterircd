@@ -54,6 +54,7 @@ type UsersCache struct {
 	channelMembers      map[string]map[string]struct{}
 	channelAdmins       map[string]map[string]struct{}
 	joinedChannels      map[string]struct{}
+	membersSynced       map[string]struct{}
 	channelLastViewedAt map[string]int64
 	presences           map[string]*Presence
 	lastActivity        map[string]int64
@@ -68,6 +69,7 @@ func newUsersCache() *UsersCache {
 		channelMembers:      make(map[string]map[string]struct{}),
 		channelAdmins:       make(map[string]map[string]struct{}),
 		joinedChannels:      make(map[string]struct{}),
+		membersSynced:       make(map[string]struct{}),
 		channelLastViewedAt: make(map[string]int64),
 		presences:           make(map[string]*Presence),
 		lastActivity:        make(map[string]int64),
@@ -146,6 +148,9 @@ type Client struct {
 
 	typingLock     sync.Mutex
 	lastTypingSent map[string]time.Time
+
+	memberSyncMu       sync.Mutex
+	memberSyncInFlight map[string]*memberSyncCall
 
 	logger        *logrus.Entry
 	rootLogger    *logrus.Logger

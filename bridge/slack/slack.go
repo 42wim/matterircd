@@ -1858,8 +1858,50 @@ func (s *Slack) handleSlackLifecycleEvent(ctx context.Context, data any) {
 	case *slack.UserTypingEvent:
 		s.handleSlackTyping(ctx, ev)
 	default:
-		s.handleSlackConnectionEvent(ctx, data)
+		if !s.handleSlackIMLifecycleEvent(data) {
+			s.handleSlackConnectionEvent(ctx, data)
+		}
 	}
+}
+
+func (s *Slack) handleSlackIMLifecycleEvent(data any) bool {
+	if s.sc == nil {
+		return false
+	}
+
+	switch ev := data.(type) {
+	case *slack.IMCreatedEvent:
+		s.sc.SetDMChannelOpen(ev.Channel.ID, ev.User)
+
+		return true
+	case *slack.IMOpenEvent:
+		s.sc.SetDMChannelOpen(ev.Channel, ev.User)
+
+		return true
+	case *slack.IMCloseEvent:
+		s.sc.SetChannelJoined(ev.Channel, false)
+
+		return true
+	case *slack.GroupOpenEvent:
+		s.sc.SetChannelJoined(ev.Channel, true)
+
+		return true
+	default:
+		return false
+	}
+}
+
+const slackEventLookupTimeout = 5 * time.Second
+
+func (s *Slack) ensureChannelMembershipCached(ctx context.Context, channelID string) {
+	if channelID == "" || s.sc == nil || s.sc.HasChannelMembership(channelID) {
+		return
+	}
+
+	lookupCtx, cancel := context.WithTimeout(ctx, slackEventLookupTimeout)
+	defer cancel()
+
+	_, _ = s.sc.GetConversationInfo(lookupCtx, channelID)
 }
 
 func (s *Slack) handleSlackConnectionEvent(ctx context.Context, data any) {
@@ -2150,6 +2192,8 @@ func (s *Slack) handleSlackReaction(ctx context.Context, userID, channelID, ts, 
 		receiver = s.resolveDMReceiver(ctx, ghost, channelID)
 	}
 
+	s.ensureChannelMembershipCached(ctx, channelID)
+
 	if added {
 		s.sendEvent(&bridge.Event{
 			Type: "reaction_add",
@@ -2241,6 +2285,10 @@ func (s *Slack) handleActionMisc(ctx context.Context, userID, channelID, msgID, 
 func (s *Slack) handleMemberLeftChannel(ctx context.Context, rmsg *slack.MemberLeftChannelEvent) {
 	s.sc.RemoveChannelMember(rmsg.Channel, rmsg.User)
 
+	if s.isSelfUserID(rmsg.User) {
+		s.sc.SetChannelJoined(rmsg.Channel, false)
+	}
+
 	event := &bridge.Event{
 		Type: "channel_remove",
 		Data: &bridge.ChannelRemoveEvent{
@@ -2256,6 +2304,10 @@ func (s *Slack) handleMemberLeftChannel(ctx context.Context, rmsg *slack.MemberL
 
 func (s *Slack) handleMemberJoinedChannel(ctx context.Context, rmsg *slack.MemberJoinedChannelEvent) {
 	s.sc.AddChannelMember(rmsg.Channel, rmsg.User)
+
+	if s.isSelfUserID(rmsg.User) {
+		s.sc.SetChannelJoined(rmsg.Channel, true)
+	}
 
 	var adder *bridge.UserInfo
 
@@ -2812,6 +2864,8 @@ func (s *Slack) handleSlackTopicEvent(ctx context.Context, rmsg *slack.MessageEv
 	s.sc.UpdateTopic(rmsg.Channel, topic)
 
 	if !strings.HasPrefix(rmsg.Channel, "D") {
+		s.ensureChannelMembershipCached(ctx, rmsg.Channel)
+
 		s.sendEvent(&bridge.Event{
 			Type: eventChannelTopic,
 			Data: &bridge.ChannelTopicEvent{
@@ -2945,6 +2999,8 @@ func (s *Slack) handleSlackActionPost(ctx context.Context, rmsg *slack.MessageEv
 
 		return
 	}
+
+	s.ensureChannelMembershipCached(ctx, channelID)
 
 	if msghandled {
 		s.sendSlackActionPostMessage(ctx, ghost, rmsg, rawText, channelID, msgTS, rootTS, msgID, parentID, parentTS, eventType, isUnfurl)

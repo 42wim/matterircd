@@ -1094,12 +1094,9 @@ func (g *GoogleChat) UpdateLastViewedUser(ctx context.Context, userID string) er
 }
 
 func (g *GoogleChat) GetChannelUsers(ctx context.Context, channelID string) ([]*bridge.UserInfo, error) {
-	members := g.gc.GetChannelMembers(channelID)
-	if len(members) == 0 {
-		conv, err := g.gc.SyncConversation(ctx, channelID)
-		if err == nil && conv != nil {
-			members = conv.Members
-		}
+	members, err := g.gc.SyncConversationMembers(ctx, channelID)
+	if err != nil {
+		members = g.gc.GetChannelMembers(channelID)
 	}
 
 	if len(members) > 0 {

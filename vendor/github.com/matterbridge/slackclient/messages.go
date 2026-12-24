@@ -33,9 +33,10 @@ func (c *Client) createSlackMsgOption(text, threadTS string) []slack.MsgOption {
 func (c *Client) OpenDMChannel(ctx context.Context, userID string) (string, error) {
 	c.RLock()
 	chID, ok := c.dmChannels[userID]
+	joined, known := c.joinedChannels[chID]
 	c.RUnlock()
 
-	if ok {
+	if ok && (!known || joined) {
 		return chID, nil
 	}
 
@@ -51,9 +52,11 @@ func (c *Client) OpenDMChannel(ctx context.Context, userID string) (string, erro
 		return "", err
 	}
 
-	c.Lock()
-	c.dmChannels[userID] = dchannel.ID
-	c.Unlock()
+	if dchannel == nil || dchannel.ID == "" {
+		return "", errors.New("slackclient: conversations.open returned empty channel")
+	}
+
+	c.SetDMChannelOpen(dchannel.ID, userID)
 
 	return dchannel.ID, nil
 }
