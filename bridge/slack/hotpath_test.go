@@ -1110,3 +1110,43 @@ func TestSlackUserHostFallback(t *testing.T) {
 
 	assert.Equal(t, "slack.com", s.slackHost())
 }
+
+func TestSlackUserDetailsIncludesPhone(t *testing.T) {
+	cfg := loadTestSlackConfig(t, "")
+	sc := slackclient.New(slackclient.Credentials{})
+	sc.UpdateUser(slack.User{
+		ID:   "U0123456789",
+		Name: "alice",
+		Profile: slack.UserProfile{
+			Email:         "alice@example.com",
+			Phone:         "+15550100123",
+			Title:         "Staff Engineer",
+			ImageOriginal: "https://example.com/alice.png",
+		},
+	})
+	sc.UpdateUser(slack.User{
+		ID:    "U_BOT",
+		Name:  "helperbot",
+		IsBot: true,
+		Profile: slack.UserProfile{
+			Email:         "bot@example.com",
+			Phone:         "+15550100999",
+			Title:         "Automated",
+			ImageOriginal: "https://example.com/bot.png",
+		},
+	})
+
+	s := &Slack{cfg: cfg, sc: sc, userByNick: make(map[string]string)}
+
+	userDetails := s.UserDetails(t.Context(), "U0123456789")
+	assert.Equal(t, "alice@example.com", userDetails.Email)
+	assert.Equal(t, "+15550100123", userDetails.Phone)
+	assert.Equal(t, "Staff Engineer", userDetails.Position)
+	assert.Equal(t, "https://example.com/alice.png", userDetails.Photo)
+
+	botDetails := s.UserDetails(t.Context(), "U_BOT")
+	assert.Empty(t, botDetails.Email)
+	assert.Empty(t, botDetails.Phone)
+	assert.Empty(t, botDetails.Position)
+	assert.Equal(t, "https://example.com/bot.png", botDetails.Photo)
+}
