@@ -1217,15 +1217,16 @@ func TestWhoisWhoPrefixIdentAndSelfHostLifecycle(t *testing.T) {
 		Nick: selfNick,
 		User: "clientuser",
 		Host: "localhost",
-		Real: "Test User",
+		Real: "Client Real",
 	}
 	u.Srv.Add(u)
 	u.initBridgeIdentity(br)
 
-	// Self uses bridge Ident and Host while keeping raw bridge User as internal ID.
+	// Self uses bridge Ident, Host, and Real while keeping raw bridge User as internal ID.
 	assert.Equal(t, selfMRI, u.getUser())
 	assert.Equal(t, selfIdent, u.getIdent())
 	assert.Equal(t, "teams.live.com", u.getHost())
+	assert.Equal(t, "Test User", u.getReal())
 	assert.Equal(t, selfNick+"!"+selfIdent+"@teams.live.com", u.Prefix().String())
 
 	created := u.CreateUsersFromInfo([]*bridge.UserInfo{
@@ -1290,18 +1291,30 @@ func TestWhoisWhoPrefixIdentAndSelfHostLifecycle(t *testing.T) {
 	assert.Contains(t, whoOut, " 352 "+selfNick+" "+ch.String()+" "+peerIdent+" teams.microsoft.com * "+peerNick+" H :0 Bob Example\r\n")
 	assert.Contains(t, whoOut, " 352 "+selfNick+" "+ch.String()+" "+dirtyIdent+" whatsapp.net * dirty G :0 Dirty Fallback\r\n")
 
-	// Updating a ghost with a resolved Ident/Host refreshes WHOIS/Prefix without renaming.
+	// Updating a ghost with a resolved Ident/Host/Real refreshes WHOIS/Prefix without renaming.
 	u.updateUserFromInfo(&bridge.UserInfo{
-		Nick:  "dirty",
-		User:  dirtyJID,
-		Ident: "123456789012345",
-		Host:  "whatsapp.net",
+		Nick:        "dirty",
+		User:        dirtyJID,
+		Ident:       "123456789012345",
+		Host:        "whatsapp.net",
+		Real:        "Dirty Resolved",
+		DisplayName: "Dirty Resolved",
+		FirstName:   "Dirty",
+		LastName:    "Resolved",
 	})
 
 	ghostDirty, ok := u.Srv.HasUserID(dirtyJID)
 	assert.True(t, ok)
 	assert.Equal(t, "123456789012345", ghostDirty.getIdent())
+	assert.Equal(t, "Dirty Resolved", ghostDirty.getReal())
 	assert.Equal(t, "dirty!123456789012345@whatsapp.net", ghostDirty.Prefix().String())
+
+	err = CmdWhois(u.Srv, u, &irc.Message{Command: irc.WHOIS, Params: []string{"dirty"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	assert.Contains(t, rc.take(), " 311 "+selfNick+" dirty 123456789012345 whatsapp.net * :Dirty Resolved\r\n")
 
 	// DM spoof prefix uses the sender's clean Ident instead of duplicating Nick.
 	err = u.msgSpoofDMTime(br.users[peerMRI], br.me, "hello dm", "")
@@ -1311,14 +1324,17 @@ func TestWhoisWhoPrefixIdentAndSelfHostLifecycle(t *testing.T) {
 
 	assert.Contains(t, rc.take(), ":"+peerNick+"!"+peerIdent+"@teams.microsoft.com PRIVMSG "+selfNick+" :hello dm\r\n")
 
-	// Service host is never applied to self, and restoreClientIdentity resets to USER@localhost.
-	u.setIdentAndHost(selfIdent, serviceName)
+	// Service host is never applied to self, self Real updates via UserUpdateEvent,
+	// and restoreClientIdentity resets to USER@localhost and original Client Real.
+	u.updateProfileFromInfo(&bridge.UserInfo{Ident: selfIdent, Host: serviceName, Real: "Updated Self"})
 	assert.Equal(t, "teams.live.com", u.getHost())
+	assert.Equal(t, "Updated Self", u.getReal())
 
 	u.restoreClientIdentity()
 	assert.Equal(t, "clientuser", u.getUser())
 	assert.Equal(t, "clientuser", u.getIdent())
 	assert.Equal(t, "localhost", u.getHost())
+	assert.Equal(t, "Client Real", u.getReal())
 	assert.Equal(t, selfNick+"!clientuser@localhost", u.Prefix().String())
 }
 
@@ -1368,7 +1384,7 @@ func TestIdentHostSanitizationWirePathsAndAbortRestore(t *testing.T) {
 	u.initBridgeIdentity(br)
 
 	// Empty GetMe().User must not overwrite u.User or desync u.ID() from s.users.
-	u.setIdentity("", "", "", nil)
+	u.setIdentity(&bridge.UserInfo{Me: true})
 	assert.Equal(t, "8:live:.cid.0123456789abcdef", u.getUser())
 	assert.Equal(t, "localhost", u.getHost())
 

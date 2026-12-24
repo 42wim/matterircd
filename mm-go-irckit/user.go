@@ -115,10 +115,11 @@ type userSession struct {
 	userLoadStart        atomic.Pointer[time.Time]
 	pendingInitialStatus atomic.Pointer[pendingStatusNotice]
 
-	// Original IRC client USER/Host saved before bridge login so logout restores them.
+	// Original IRC client USER/Host/Real saved before bridge login so logout restores them.
 	clientIdentitySaved bool
 	clientUser          string
 	clientHost          string
+	clientReal          string
 }
 
 func (u *User) getNick() string {
@@ -283,8 +284,8 @@ func (u *User) setNick(nick string) {
 	}
 }
 
-func (u *User) setIdentity(user, ident, host string, mentionKeys []string) string {
-	if u == nil {
+func (u *User) setIdentity(info *bridge.UserInfo) string {
+	if u == nil || info == nil {
 		return ""
 	}
 
@@ -298,25 +299,35 @@ func (u *User) setIdentity(user, ident, host string, mentionKeys []string) strin
 	if u.userSession != nil && !u.clientIdentitySaved {
 		u.clientUser = u.User
 		u.clientHost = u.Host
+		u.clientReal = u.Real
 		u.clientIdentitySaved = true
 	}
 
 	oldID := strings.ToLower(u.User)
 	u.Me = true
 
-	if user != "" {
-		u.User = user
+	if info.User != "" {
+		u.User = info.User
 	}
 
-	u.Ident = ident
+	u.Ident = info.Ident
 
-	if host != "" && host != serviceName {
-		u.Host = host
+	if info.Host != "" && info.Host != serviceName {
+		u.Host = info.Host
 	} else if u.userSession != nil && u.clientIdentitySaved {
 		u.Host = u.clientHost
 	}
 
-	u.MentionKeys = slices.Clone(mentionKeys)
+	if info.Real != "" {
+		u.Real = info.Real
+	} else if u.userSession != nil && u.clientIdentitySaved {
+		u.Real = u.clientReal
+	}
+
+	u.DisplayName = info.DisplayName
+	u.FirstName = info.FirstName
+	u.LastName = info.LastName
+	u.MentionKeys = slices.Clone(info.MentionKeys)
 
 	return oldID
 }
@@ -337,13 +348,17 @@ func (u *User) resetClientIdentity() (string, bool) {
 	u.User = u.clientUser
 	u.Ident = ""
 	u.Host = u.clientHost
+	u.Real = u.clientReal
+	u.DisplayName = ""
+	u.FirstName = ""
+	u.LastName = ""
 	u.MentionKeys = nil
 
 	return oldID, true
 }
 
-func (u *User) setIdentAndHost(ident, host string) {
-	if u == nil {
+func (u *User) updateProfileFromInfo(info *bridge.UserInfo) {
+	if u == nil || info == nil {
 		return
 	}
 
@@ -354,12 +369,28 @@ func (u *User) setIdentAndHost(ident, host string) {
 		return
 	}
 
-	if ident != "" {
-		u.Ident = ident
+	if info.Ident != "" {
+		u.Ident = info.Ident
 	}
 
-	if host != "" && host != serviceName {
-		u.Host = host
+	if info.Host != "" && info.Host != serviceName {
+		u.Host = info.Host
+	}
+
+	if info.Real != "" {
+		u.Real = info.Real
+	}
+
+	if info.DisplayName != "" {
+		u.DisplayName = info.DisplayName
+	}
+
+	if info.FirstName != "" {
+		u.FirstName = info.FirstName
+	}
+
+	if info.LastName != "" {
+		u.LastName = info.LastName
 	}
 }
 

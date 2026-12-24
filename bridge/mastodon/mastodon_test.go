@@ -104,6 +104,7 @@ func TestMastodonHandleUpdateAndCreateUser(t *testing.T) {
 	assert.Equal(t, "alice|remote.example", cm1.Sender.Nick)
 	assert.Equal(t, "alice@remote.example", cm1.Sender.User)
 	assert.Equal(t, "alice", cm1.Sender.Ident)
+	assert.Equal(t, "Alice", cm1.Sender.Real)
 	assert.Equal(t, "remote.example", cm1.Sender.Host)
 	assert.Equal(t, "bot", cm1.Sender.Roles)
 
@@ -112,11 +113,12 @@ func TestMastodonHandleUpdateAndCreateUser(t *testing.T) {
 	assert.True(t, ok)
 	assert.Equal(t, "Second line", cm2.Text)
 
-	// Local account uses cached serverHost without url.Parse.
+	// Local account uses cached serverHost without url.Parse and falls back to username for Real.
 	localUser := m.createUser(&mastodon.Account{Username: "bob", Acct: "bob"})
 	assert.Equal(t, "bob", localUser.Nick)
 	assert.Equal(t, "bob@mastodon.example", localUser.User)
 	assert.Equal(t, "bob", localUser.Ident)
+	assert.Equal(t, "bob", localUser.Real)
 	assert.Equal(t, "mastodon.example", localUser.Host)
 
 	// GetMe fallback carries serverHost before m.me is populated.
@@ -124,16 +126,18 @@ func TestMastodonHandleUpdateAndCreateUser(t *testing.T) {
 	assert.Equal(t, "me", fallbackMe.User)
 	assert.Equal(t, "mastodon.example", fallbackMe.Host)
 
-	// Self uses qualified username@instance as canonical User and username as Ident.
+	// Self uses qualified username@instance as canonical User, username as Ident, and DisplayName as Real.
 	m.me = &mastodon.Account{
-		Username: "testuser",
-		Acct:     "testuser",
-		Avatar:   "https://mastodon.example/avatar.png",
+		Username:    "testuser",
+		Acct:        "testuser",
+		DisplayName: "Test User",
+		Avatar:      "https://mastodon.example/avatar.png",
 	}
 
 	me := m.GetMe()
 	assert.Equal(t, "testuser@mastodon.example", me.User)
 	assert.Equal(t, "testuser", me.Ident)
+	assert.Equal(t, "Test User", me.Real)
 	assert.Equal(t, "mastodon.example", me.Host)
 	assert.Equal(t, "https://mastodon.example/avatar.png", me.Photo)
 

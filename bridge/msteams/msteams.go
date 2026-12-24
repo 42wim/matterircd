@@ -1861,10 +1861,8 @@ func msteamsIdentAndHost(u *msteamsclient.User) (string, string) {
 func (m *MSTeams) userToUserInfo(u *msteamsclient.User) *bridge.UserInfo {
 	nick := m.nickForMRI(u.MRI)
 
-	realName := u.DisplayName
-	if realName == "" {
-		realName = nick
-	}
+	fullName := strings.TrimSpace(u.GivenName + " " + u.Surname)
+	realName := cmp.Or(u.DisplayName, fullName, nick)
 
 	ident, host := msteamsIdentAndHost(u)
 
