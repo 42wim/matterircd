@@ -36,6 +36,7 @@ const (
 
 	ddpFieldMsg        = "msg"
 	streamRoomMessages = "stream-room-messages"
+	myMessagesEvent    = "__my_messages__"
 	streamNotifyUser   = "stream-notify-user"
 	streamNotifyLogged = "stream-notify-logged"
 	streamNotifyRoom   = "stream-notify-room"
@@ -1224,7 +1225,7 @@ func (c *Client) subscribeCoreStreams(ctx context.Context, conn *ddpConn) error 
 		name   string
 		params []any
 	}{
-		{name: streamRoomMessages, params: []any{"__my_messages__", false}},
+		{name: streamRoomMessages, params: []any{myMessagesEvent, false}},
 		{name: streamNotifyUser, params: []any{userID + "/rooms-changed", false}},
 		{name: streamNotifyUser, params: []any{userID + "/subscriptions-changed", false}},
 		{name: streamNotifyLogged, params: []any{"user-status", false}},
@@ -2109,6 +2110,27 @@ func (c *Client) handleNotifyLogged(fields *ddpFields, emit bool) {
 	}
 }
 
+type streamRoomMessageMeta struct {
+	RoomParticipant *bool `json:"roomParticipant"`
+}
+
+func (c *Client) isSubscribedStreamMessage(fields *ddpFields, roomID string) bool {
+	if fields == nil || fields.EventName != myMessagesEvent {
+		return true
+	}
+
+	if len(fields.Args) >= 2 && len(fields.Args[1]) > 0 {
+		var meta streamRoomMessageMeta
+
+		err := json.Unmarshal(fields.Args[1], &meta)
+		if err == nil && meta.RoomParticipant != nil {
+			return *meta.RoomParticipant
+		}
+	}
+
+	return c.cache.hasSubscription(roomID)
+}
+
 func (c *Client) handleStreamRoomMessage(ctx context.Context, fields *ddpFields, emit bool) {
 	if !emit || c.handler == nil {
 		return
@@ -2117,7 +2139,15 @@ func (c *Client) handleStreamRoomMessage(ctx context.Context, fields *ddpFields,
 	var msg Message
 
 	err := json.Unmarshal(fields.Args[0], &msg)
-	if err != nil || msg.ID == "" {
+	if err != nil || msg.ID == "" || msg.RoomID == "" {
+		return
+	}
+
+	// Rocket.Chat broadcasts all readable public channels on __my_messages__
+	// (tagging unjoined rooms with roomParticipant: false in args[1]); drop
+	// events for rooms we are not subscribed to before subscribing per-room
+	// streams or forwarding to the handler.
+	if !c.isSubscribedStreamMessage(fields, msg.RoomID) {
 		return
 	}
 

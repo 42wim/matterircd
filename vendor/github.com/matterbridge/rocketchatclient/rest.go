@@ -299,7 +299,7 @@ func (c *Client) listUsers(ctx context.Context, offset, count int) (*UsersListRe
 	return &resp, nil
 }
 
-// CreateDM creates or opens a direct message room with username and updates the room cache.
+// CreateDM creates or opens a direct message room with username and updates the room and subscription caches.
 func (c *Client) CreateDM(ctx context.Context, username string) (*Room, error) {
 	if username == "" {
 		return nil, errors.New("rocketchatclient: username is required")
@@ -326,6 +326,13 @@ func (c *Client) CreateDM(ctx context.Context, username string) (*Room, error) {
 	}
 
 	c.cache.upsertRoom(resp.Room)
+	c.cache.seedSubscription(&Subscription{
+		RoomID: resp.Room.ID,
+		Name:   cmp.Or(resp.Room.Name, username),
+		FName:  resp.Room.FName,
+		Type:   RoomTypeDirect,
+		Open:   true,
+	})
 
 	return cloneRoom(resp.Room), nil
 }
@@ -790,16 +797,13 @@ func (c *Client) JoinChannel(ctx context.Context, roomID, roomName string) (*Roo
 	}
 
 	c.cache.upsertRoom(room)
-
-	if _, subbed := c.cache.subscription(room.ID); !subbed {
-		c.cache.upsertSubscription(&Subscription{
-			RoomID: room.ID,
-			Name:   room.Name,
-			FName:  room.FName,
-			Type:   room.Type,
-			Open:   true,
-		})
-	}
+	c.cache.seedSubscription(&Subscription{
+		RoomID: room.ID,
+		Name:   room.Name,
+		FName:  room.FName,
+		Type:   room.Type,
+		Open:   true,
+	})
 
 	_ = c.SubscribeRoom(ctx, room.ID)
 
