@@ -740,6 +740,7 @@ func (s *Slack) UserDetails(ctx context.Context, userID string) bridge.UserDetai
 
 	if !isSlackBotUser(slackuser) {
 		details.Email = slackuser.Profile.Email
+		details.Phone = slackuser.Profile.Phone
 		details.Directory = slackDirectoryURL(slackuser, nick, teamID, teamDomain, rc)
 		details.Position = slackuser.Profile.Title
 	}
