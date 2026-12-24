@@ -2185,3 +2185,120 @@ func TestRocketChatGetMeFallbackIncludesServerHost(t *testing.T) {
 	assert.True(t, me.Me)
 	assert.Equal(t, "chat.example.org", me.Host)
 }
+
+func TestRocketChatLiveStreamDropsUnjoinedPublicRoomMessages(t *testing.T) {
+	var (
+		infoCalls   atomic.Int32
+		memberCalls atomic.Int32
+	)
+
+	rc, evCh, _, connCh := newControllableTestBridge(t, "", func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/channels.info":
+			infoCalls.Add(1)
+			w.WriteHeader(http.StatusNotFound)
+		case "/api/v1/channels.members":
+			memberCalls.Add(1)
+			w.WriteHeader(http.StatusNotFound)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	})
+
+	conn := <-connCh
+	nowTS := time.Now().UTC().Format(time.RFC3339Nano)
+
+	const unjoinedRoomID = "663472b1b5475c114258da1c"
+
+	// Unjoined public channel edit tagged with roomParticipant: false must be dropped.
+	err := conn.writeJSON(map[string]any{
+		testFieldMsg: "changed",
+		"collection": "stream-room-messages",
+		"fields": map[string]any{
+			"eventName": "__my_messages__",
+			"args": []any{
+				map[string]any{
+					testFieldID:  "bQkRhpytP3ZTMYqPj",
+					testFieldRID: unjoinedRoomID,
+					testFieldMsg: "Hi everyone from an unjoined public channel",
+					"ts":         nowTS,
+					"editedAt":   nowTS,
+					"u":          map[string]any{testFieldID: testUserAliceID, testFieldUsername: testUserAlice},
+				},
+				map[string]any{
+					"roomType":        "c",
+					"roomParticipant": false,
+					"roomName":        "Open-Source-AI-club",
+				},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Unjoined public channel message without args[1] metadata must also be dropped.
+	err = conn.writeJSON(map[string]any{
+		testFieldMsg: "changed",
+		"collection": "stream-room-messages",
+		"fields": map[string]any{
+			"eventName": "__my_messages__",
+			"args": []any{
+				map[string]any{
+					testFieldID:  "unjoinedNoArg2Msg",
+					testFieldRID: unjoinedRoomID,
+					testFieldMsg: "Unjoined message without extraData",
+					"ts":         nowTS,
+					"u":          map[string]any{testFieldID: testUserAliceID, testFieldUsername: testUserAlice},
+				},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Follow with a joined room message as a barrier to confirm the unjoined frames were processed and dropped.
+	err = conn.writeJSON(map[string]any{
+		testFieldMsg: "changed",
+		"collection": "stream-room-messages",
+		"fields": map[string]any{
+			"eventName": "__my_messages__",
+			"args": []any{
+				map[string]any{
+					testFieldID:  "joinedAfterDrop12",
+					testFieldRID: testGenRoomID,
+					testFieldMsg: "hello in joined general",
+					"ts":         nowTS,
+					"u":          map[string]any{testFieldID: testUserAliceID, testFieldUsername: testUserAlice},
+				},
+				map[string]any{
+					"roomType":        "c",
+					"roomParticipant": true,
+					"roomName":        "general",
+				},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	select {
+	case ev := <-evCh:
+		msgEv, ok := ev.Data.(*bridge.ChannelMessageEvent)
+		if !assert.True(t, ok, "expected ChannelMessageEvent, got %T", ev.Data) {
+			return
+		}
+
+		assert.Equal(t, testGenRoomID, msgEv.ChannelID)
+		assert.Equal(t, "joinedAfterDrop12", msgEv.MessageID)
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for joined channel message")
+	}
+
+	assert.Empty(t, evCh)
+	assert.Zero(t, infoCalls.Load())
+	assert.Zero(t, memberCalls.Load())
+	assert.False(t, rc.IsChannelMember(unjoinedRoomID))
+}
