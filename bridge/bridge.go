@@ -140,7 +140,8 @@ type ChannelInfo struct {
 
 type UserInfo struct {
 	Nick        string   // From NICK command
-	User        string   // From USER command
+	User        string   // Canonical bridge user ID (or from USER command pre-login)
+	Ident       string   // Optional IRC wire user/ident override (defaults to User)
 	Real        string   // From USER command
 	Pass        []string // From PASS command
 	Host        string

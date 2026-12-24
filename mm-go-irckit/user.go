@@ -1,6 +1,7 @@
 package irckit
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"io"
@@ -113,6 +114,11 @@ type userSession struct {
 	loginStart           atomic.Pointer[time.Time]
 	userLoadStart        atomic.Pointer[time.Time]
 	pendingInitialStatus atomic.Pointer[pendingStatusNotice]
+
+	// Original IRC client USER/Host saved before bridge login so logout restores them.
+	clientIdentitySaved bool
+	clientUser          string
+	clientHost          string
 }
 
 func (u *User) getNick() string {
@@ -143,6 +149,50 @@ func (u *User) getUser() string {
 	}
 
 	return u.User
+}
+
+func isDisallowedIRCIdentByte(b byte) bool {
+	return b == '\r' || b == '\n' || b == 0 || b == ' ' || b == '@' || b == '!'
+}
+
+func sanitizeIRCIdent(s string) string {
+	for i := range len(s) {
+		if !isDisallowedIRCIdentByte(s[i]) {
+			continue
+		}
+
+		var b strings.Builder
+
+		b.Grow(len(s))
+		b.WriteString(s[:i])
+
+		for j := i; j < len(s); j++ {
+			if isDisallowedIRCIdentByte(s[j]) {
+				b.WriteByte('_')
+			} else {
+				b.WriteByte(s[j])
+			}
+		}
+
+		return b.String()
+	}
+
+	return s
+}
+
+func (u *User) getIdent() string {
+	if u == nil {
+		return ""
+	}
+
+	u.infoMu.RLock()
+	defer u.infoMu.RUnlock()
+
+	if u.UserInfo == nil {
+		return ""
+	}
+
+	return sanitizeIRCIdent(cmp.Or(u.Ident, u.User))
 }
 
 func (u *User) getHost() string {
@@ -233,7 +283,7 @@ func (u *User) setNick(nick string) {
 	}
 }
 
-func (u *User) setIdentity(user string, mentionKeys []string) string {
+func (u *User) setIdentity(user, ident, host string, mentionKeys []string) string {
 	if u == nil {
 		return ""
 	}
@@ -245,12 +295,68 @@ func (u *User) setIdentity(user string, mentionKeys []string) string {
 		return ""
 	}
 
+	if u.userSession != nil && !u.clientIdentitySaved {
+		u.clientUser = u.User
+		u.clientHost = u.Host
+		u.clientIdentitySaved = true
+	}
+
 	oldID := strings.ToLower(u.User)
 	u.Me = true
 	u.User = user
+	u.Ident = ident
+
+	if host != "" && host != serviceName {
+		u.Host = host
+	} else if u.userSession != nil && u.clientIdentitySaved {
+		u.Host = u.clientHost
+	}
+
 	u.MentionKeys = slices.Clone(mentionKeys)
 
 	return oldID
+}
+
+func (u *User) resetClientIdentity() (string, bool) {
+	if u == nil {
+		return "", false
+	}
+
+	u.infoMu.Lock()
+	defer u.infoMu.Unlock()
+
+	if u.UserInfo == nil || u.userSession == nil || !u.clientIdentitySaved {
+		return "", false
+	}
+
+	oldID := strings.ToLower(u.User)
+	u.User = u.clientUser
+	u.Ident = ""
+	u.Host = u.clientHost
+	u.MentionKeys = nil
+
+	return oldID, true
+}
+
+func (u *User) setIdentAndHost(ident, host string) {
+	if u == nil {
+		return
+	}
+
+	u.infoMu.Lock()
+	defer u.infoMu.Unlock()
+
+	if u.UserInfo == nil {
+		return
+	}
+
+	if ident != "" {
+		u.Ident = ident
+	}
+
+	if host != "" && host != serviceName {
+		u.Host = host
+	}
 }
 
 func (u *User) setMentionKeys(mentionKeys []string) {
@@ -299,7 +405,7 @@ func (u *User) Prefix() *irc.Prefix {
 
 	return &irc.Prefix{
 		Name: u.Nick,
-		User: u.User,
+		User: sanitizeIRCIdent(cmp.Or(u.Ident, u.User)),
 		Host: u.Host,
 	}
 }

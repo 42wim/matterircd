@@ -209,6 +209,8 @@ func TestStatusUserSelfWithEmptyDirectory(t *testing.T) {
 
 	me := m.GetMe()
 	assert.Equal(t, "~alice/example.org", me.User)
+	assert.Equal(t, "alice", me.Ident)
+	assert.Equal(t, "example.org", me.Host)
 
 	uid, ok := m.resolveUserID(me.User)
 	assert.True(t, ok)
