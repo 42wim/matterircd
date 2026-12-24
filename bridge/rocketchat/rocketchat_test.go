@@ -2149,3 +2149,14 @@ func TestRocketChatPR4bReactionParentContextZeroTimestampAndEmptyMessage(t *test
 	})
 	assert.Empty(t, evCh)
 }
+
+func TestRocketChatGetMeFallbackIncludesServerHost(t *testing.T) {
+	r := &RocketChat{
+		rc:   &rocketchatclient.Client{},
+		host: "chat.example.org",
+	}
+
+	me := r.GetMe()
+	assert.True(t, me.Me)
+	assert.Equal(t, "chat.example.org", me.Host)
+}

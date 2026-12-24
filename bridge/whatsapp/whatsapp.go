@@ -62,6 +62,7 @@ type WhatsApp struct {
 	nickByJID      map[string]string
 	jidByNick      map[string]string
 	realByJID      map[string]string
+	identByJID     map[string]string
 	fallbackNicks  map[string]string
 	groupAdmins    map[string]map[string]struct{}
 	groupSnapshots map[string]*whatsappclient.Group
@@ -208,6 +209,7 @@ func newWithLogin(
 		nickByJID:      make(map[string]string),
 		jidByNick:      make(map[string]string),
 		realByJID:      make(map[string]string),
+		identByJID:     make(map[string]string),
 		fallbackNicks:  make(map[string]string),
 		groupSnapshots: make(map[string]*whatsappclient.Group),
 		history:        newHistoryStore(rc.WhatsApp.HistoryMaxPerChannel),
@@ -541,6 +543,7 @@ func (w *WhatsApp) clearCaches() {
 	clear(w.nickByJID)
 	clear(w.jidByNick)
 	clear(w.realByJID)
+	clear(w.identByJID)
 	clear(w.fallbackNicks)
 	clear(w.groupAdmins)
 	clear(w.groupSnapshots)
@@ -881,7 +884,7 @@ func (w *WhatsApp) GetUser(_ context.Context, userID string) *bridge.UserInfo {
 		return &bridge.UserInfo{
 			Nick:     fallback,
 			User:     userID,
-			Ident:    jidLocalpart(userID),
+			Ident:    jidIdentFallback(userID),
 			Username: userID,
 			Host:     ircHost,
 			Ghost:    true,

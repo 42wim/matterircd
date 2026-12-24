@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -1318,6 +1320,216 @@ func TestWhoisWhoPrefixIdentAndSelfHostLifecycle(t *testing.T) {
 	assert.Equal(t, "clientuser", u.getIdent())
 	assert.Equal(t, "localhost", u.getHost())
 	assert.Equal(t, selfNick+"!clientuser@localhost", u.Prefix().String())
+}
+
+func TestIdentHostSanitizationWirePathsAndAbortRestore(t *testing.T) {
+	// Control characters, whitespace, '@' and '!' are sanitized while '+' is preserved.
+	assert.Equal(t, "+15550100123", sanitizeIRCPrefixField("+15550100123"))
+	assert.Equal(t, "a_b_c_d_e_f_g", sanitizeIRCPrefixField("a\tb\x01c\x7fd e@f!g"))
+
+	br := &whoisDetailerTestBridge{
+		replayTestBridge: &replayTestBridge{
+			protocol: "msteams",
+			me: &bridge.UserInfo{
+				Nick:  "testuser",
+				User:  "8:live:.cid.0123456789abcdef",
+				Ident: "0123456789abcdef",
+				Host:  "teams.live.com",
+				Real:  "Test User",
+				Me:    true,
+			},
+		},
+		users: map[string]*bridge.UserInfo{
+			"8:orgid:11111111-2222-3333-4444-555555555555": {
+				Nick:  "bob",
+				User:  "8:orgid:11111111-2222-3333-4444-555555555555",
+				Ident: "11111111-2222-3333-4444-555555555555",
+				Host:  "teams.microsoft.com",
+				Real:  "Bob Example",
+			},
+			"": {
+				Nick: "hookbot",
+				User: "",
+				Host: "",
+				Real: "Webhook Bot",
+			},
+		},
+	}
+
+	u, rc := newRecordingTestUserBridge(t, "EnableTyping = true\n", br.replayTestBridge)
+	u.br = br
+	u.UserInfo = &bridge.UserInfo{
+		Nick: "testuser",
+		User: "clientuser",
+		Host: "localhost",
+		Real: "Test User",
+	}
+	u.Srv.Add(u)
+	u.initBridgeIdentity(br)
+
+	// Empty GetMe().User must not overwrite u.User or desync u.ID() from s.users.
+	u.setIdentity("", "", "", nil)
+	assert.Equal(t, "8:live:.cid.0123456789abcdef", u.getUser())
+	assert.Equal(t, "localhost", u.getHost())
+
+	gotMe, ok := u.Srv.HasUserID("8:live:.cid.0123456789abcdef")
+	assert.True(t, ok)
+	assert.Same(t, u, gotMe)
+
+	// Re-apply bridge identity for wire tests.
+	u.initBridgeIdentity(br)
+
+	ch := u.Srv.Channel("ch-wire")
+
+	err := ch.Join(u)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	bobInfo := br.users["8:orgid:11111111-2222-3333-4444-555555555555"]
+	bobGhost := u.createUserFromInfo(bobInfo)
+
+	err = ch.Join(bobGhost)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Ghost with empty User/Ident and empty Host must not emit empty IRC params in WHOIS/WHO.
+	emptyGhost := NewUser(nil)
+	emptyGhost.UserInfo = &bridge.UserInfo{
+		Nick:  "hookbot",
+		User:  "u-hookbot",
+		Host:  "",
+		Real:  "Webhook Bot",
+		Ghost: true,
+	}
+	u.Srv.Add(emptyGhost)
+
+	err = ch.Join(emptyGhost)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	emptyGhost.infoMu.Lock()
+	emptyGhost.User = ""
+	emptyGhost.infoMu.Unlock()
+
+	rc.take()
+
+	err = CmdWhois(u.Srv, u, &irc.Message{Command: irc.WHOIS, Params: []string{"hookbot"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const hookNick = "hookbot"
+
+	assert.Contains(t, rc.take(), " 311 testuser "+hookNick+" "+hookNick+" matterircd * :Webhook Bot\r\n")
+
+	err = CmdWho(u.Srv, u, &irc.Message{Command: irc.WHO, Params: []string{ch.String()}})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	assert.Contains(t, rc.take(), " 352 testuser "+ch.String()+" hookbot matterircd * hookbot G :0 Webhook Bot\r\n")
+
+	// Channel PRIVMSG, file event, and TAGMSG typing all emit clean Ident and sanitized Host.
+	assert.True(t, u.handleChannelMessageEvent(br, 0, &bridge.ChannelMessageEvent{
+		ChannelID: "ch-wire",
+		Sender:    bobInfo,
+		Text:      "hello channel",
+	}))
+	assert.Contains(t, rc.take(), ":bob!11111111-2222-3333-4444-555555555555@teams.microsoft.com PRIVMSG "+ch.String()+" :hello channel\r\n")
+
+	assert.True(t, u.handleFileEvent(br, 0, &bridge.FileEvent{
+		ChannelID: "ch-wire",
+		Sender:    bobInfo,
+		Files:     []*bridge.File{{Name: "report.txt", URL: "https://example.com/report.txt"}},
+	}))
+	assert.Contains(t, rc.take(), ":bob!11111111-2222-3333-4444-555555555555@teams.microsoft.com PRIVMSG "+ch.String()+" :\x1ddownload file - https://example.com/report.txt (report.txt)\x1d\r\n")
+
+	u.capsMu.Lock()
+	u.Caps = map[string]bool{"message-tags": true}
+	u.capsMu.Unlock()
+
+	dirtyHostSender := &bridge.UserInfo{
+		Nick:  "carol",
+		User:  "u-carol",
+		Ident: "carol\tid",
+		Host:  "bad host@example.com",
+	}
+	u.handleTyping(br, &bridge.TypingEvent{
+		ChannelType: "D",
+		Sender:      dirtyHostSender,
+	})
+	assert.Contains(t, rc.take(), "@+typing=active :carol!carol_id@bad_host_example.com TAGMSG testuser\r\n")
+
+	// End-to-end logoutFrom restores clientuser@localhost and rekeys s.users.
+	err = u.logoutFrom("msteams")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	assert.Equal(t, "clientuser", u.getUser())
+	assert.Equal(t, "clientuser", u.getIdent())
+	assert.Equal(t, "localhost", u.getHost())
+
+	gotRestored, ok := u.Srv.HasUserID("clientuser")
+	assert.True(t, ok)
+	assert.Same(t, u, gotRestored)
+
+	// Re-login then teardownPreviousBridge restores clientuser@localhost as well.
+	u.br = br
+	u.initBridgeIdentity(br)
+	assert.Equal(t, "teams.live.com", u.getHost())
+	assert.True(t, u.teardownPreviousBridge())
+	assert.Equal(t, "clientuser", u.getUser())
+	assert.Equal(t, "localhost", u.getHost())
+
+	// loginTo abort after initBridgeIdentity (when initBridgeDB fails) must restore client identity.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/accounts/verify_credentials":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"id":"1","username":"masto_me","acct":"masto_me"}`))
+		case "/api/v1/streaming/user":
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			<-r.Context().Done()
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	abortTOML := fmt.Sprintf("[mastodon]\nDefaultServer = %q\nAccessToken = \"tok\"\n", srv.URL)
+	uAbort, dbAbort := newTestUserBridge(t, abortTOML, &replayTestBridge{protocol: serviceMastodon})
+	uAbort.br = nil
+	uAbort.UserInfo = &bridge.UserInfo{
+		Nick: "testuser",
+		User: "clientuser",
+		Host: "localhost",
+		Real: "Test User",
+	}
+	uAbort.Srv.Add(uAbort)
+
+	// Closing the DB forces initBridgeDB to fail after initBridgeIdentity has run.
+	err = dbAbort.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	err = uAbort.loginTo(serviceMastodon)
+	if err == nil {
+		t.Fatal("expected loginTo with closed DB to fail")
+	}
+
+	assert.Equal(t, "clientuser", uAbort.getUser())
+	assert.Equal(t, "clientuser", uAbort.getIdent())
+	assert.Equal(t, "localhost", uAbort.getHost())
+
+	gotAbort, ok := uAbort.Srv.HasUserID("clientuser")
+	assert.True(t, ok)
+	assert.Same(t, uAbort, gotAbort)
 }
 
 type partialUsersTestBridge struct {

@@ -245,6 +245,7 @@ func newTestWhatsApp(t *testing.T, tomlCfg ...string) (*WhatsApp, *whatsappclien
 		nickByJID:        make(map[string]string),
 		jidByNick:        make(map[string]string),
 		realByJID:        make(map[string]string),
+		identByJID:       make(map[string]string),
 		fallbackNicks:    make(map[string]string),
 		groupSnapshots:   make(map[string]*whatsappclient.Group),
 	}
@@ -401,6 +402,7 @@ func TestWhatsAppLogoutWaitsForWorkersEmitsEventAndPurgesCaches(t *testing.T) {
 	w.nickByJID["u1@s.whatsapp.net"] = "alice"
 	w.jidByNick["alice"] = "u1@s.whatsapp.net"
 	w.realByJID["u1@s.whatsapp.net"] = "Alice"
+	w.identByJID["u1@s.whatsapp.net"] = "12345"
 	w.fallbackNicks["u2@s.whatsapp.net"] = "wa-u2"
 	w.groupAdmins = map[string]map[string]struct{}{"g1@g.us": {"u1@s.whatsapp.net": {}}}
 	w.groupSnapshots["g1@g.us"] = &whatsappclient.Group{ID: "g1@g.us", Title: "Ops"}
@@ -444,6 +446,7 @@ func TestWhatsAppLogoutWaitsForWorkersEmitsEventAndPurgesCaches(t *testing.T) {
 	assert.Empty(t, w.nickByJID)
 	assert.Empty(t, w.jidByNick)
 	assert.Empty(t, w.realByJID)
+	assert.Empty(t, w.identByJID)
 	assert.Empty(t, w.fallbackNicks)
 	assert.Empty(t, w.groupAdmins)
 	assert.Empty(t, w.groupSnapshots)
@@ -1313,11 +1316,35 @@ func TestWhatsAppUserIdentAndHost(t *testing.T) {
 	jidFallback := w.userToBridgeInfo(&whatsappclient.User{
 		JID: "15550100199@s.whatsapp.net",
 	})
-	assert.Equal(t, "15550100199", jidFallback.Ident)
+	assert.Equal(t, "+15550100199", jidFallback.Ident)
 	assert.Equal(t, "whatsapp.net", jidFallback.Host)
 
 	uncached := w.GetUser(t.Context(), "15550100188@s.whatsapp.net")
 	assert.Equal(t, "15550100188@s.whatsapp.net", uncached.User)
-	assert.Equal(t, "15550100188", uncached.Ident)
+	assert.Equal(t, "+15550100188", uncached.Ident)
 	assert.Equal(t, "whatsapp.net", uncached.Host)
+
+	uncachedLID := w.GetUser(t.Context(), "987654321098765@lid")
+	assert.Equal(t, "987654321098765@lid", uncachedLID.User)
+	assert.Equal(t, "987654321098765", uncachedLID.Ident)
+	assert.Equal(t, "whatsapp.net", uncachedLID.Host)
+
+	// Resolving a contact's LID without changing nick or realname still marks the user changed.
+	w.wc.CacheUser(&whatsappclient.User{
+		JID:         "15550100222@s.whatsapp.net",
+		PhoneNumber: "+15550100222",
+		ContactName: "Carol",
+	})
+	w.rebuildNames()
+
+	w.wc.CacheUser(&whatsappclient.User{
+		JID:         "15550100222@s.whatsapp.net",
+		LID:         "555666777888999@lid",
+		PhoneNumber: "+15550100222",
+		ContactName: "Carol",
+	})
+
+	_, changed := w.rebuildNamesWithDiff()
+	assert.Contains(t, changed, "15550100222@s.whatsapp.net")
+	assert.Equal(t, "555666777888999", w.GetUser(t.Context(), "15550100222@s.whatsapp.net").Ident)
 }

@@ -102,6 +102,8 @@ func TestMastodonHandleUpdateAndCreateUser(t *testing.T) {
 	assert.True(t, ok)
 	assert.Equal(t, "Hello world", cm1.Text)
 	assert.Equal(t, "alice|remote.example", cm1.Sender.Nick)
+	assert.Equal(t, "alice@remote.example", cm1.Sender.User)
+	assert.Equal(t, "alice", cm1.Sender.Ident)
 	assert.Equal(t, "remote.example", cm1.Sender.Host)
 	assert.Equal(t, "bot", cm1.Sender.Roles)
 
@@ -113,10 +115,16 @@ func TestMastodonHandleUpdateAndCreateUser(t *testing.T) {
 	// Local account uses cached serverHost without url.Parse.
 	localUser := m.createUser(&mastodon.Account{Username: "bob", Acct: "bob"})
 	assert.Equal(t, "bob", localUser.Nick)
-	assert.Equal(t, "bob", localUser.User)
+	assert.Equal(t, "bob@mastodon.example", localUser.User)
+	assert.Equal(t, "bob", localUser.Ident)
 	assert.Equal(t, "mastodon.example", localUser.Host)
 
-	// Self uses username@instance in GetMe and GetUser.
+	// GetMe fallback carries serverHost before m.me is populated.
+	fallbackMe := m.GetMe()
+	assert.Equal(t, "me", fallbackMe.User)
+	assert.Equal(t, "mastodon.example", fallbackMe.Host)
+
+	// Self uses qualified username@instance as canonical User and username as Ident.
 	m.me = &mastodon.Account{
 		Username: "testuser",
 		Acct:     "testuser",
@@ -124,14 +132,20 @@ func TestMastodonHandleUpdateAndCreateUser(t *testing.T) {
 	}
 
 	me := m.GetMe()
-	assert.Equal(t, "testuser", me.User)
+	assert.Equal(t, "testuser@mastodon.example", me.User)
+	assert.Equal(t, "testuser", me.Ident)
 	assert.Equal(t, "mastodon.example", me.Host)
 	assert.Equal(t, "https://mastodon.example/avatar.png", me.Photo)
 
-	gotSelf := m.GetUser(context.Background(), "testuser")
+	gotSelf := m.GetUser(context.Background(), "testuser@mastodon.example")
 	assert.NotNil(t, gotSelf)
-	assert.Equal(t, "testuser", gotSelf.User)
+	assert.Equal(t, "testuser@mastodon.example", gotSelf.User)
+	assert.Equal(t, "testuser", gotSelf.Ident)
 	assert.Equal(t, "mastodon.example", gotSelf.Host)
+
+	// Federated user sharing the same username must not match self in GetUser.
+	assert.Nil(t, m.GetUser(context.Background(), "testuser@remote.example"))
+	assert.Nil(t, m.GetUser(context.Background(), "testuser"))
 }
 
 func TestMastodonLogoutDrainsUnbufferedStreamSender(t *testing.T) {

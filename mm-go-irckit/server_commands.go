@@ -2419,9 +2419,9 @@ func CmdWho(s Server, u *User, msg *irc.Message) error {
 
 	for i, other := range users {
 		otherUserID := other.getUser()
-		otherIdent := other.getIdent()
 		otherNick := other.getNick()
-		otherHost := other.getHost()
+		otherIdent := cmp.Or(other.getIdent(), otherNick, "*")
+		otherHost := cmp.Or(other.getHost(), s.Name(), "*")
 		otherReal := other.getReal()
 
 		status := "H"
@@ -2491,11 +2491,12 @@ func CmdWhois(s Server, u *User, msg *irc.Message) error {
 		myNick := u.getNick()
 		otherNick := other.getNick()
 		otherUserID := other.getUser()
-		otherIdent := other.getIdent()
-		otherHost := other.getHost()
+		otherIdent := cmp.Or(other.getIdent(), otherNick, "*")
+		rawHost := other.getHost()
+		otherHost := cmp.Or(rawHost, s.Name(), "*")
 		otherReal := other.getReal()
 		otherRoles := other.getRoles()
-		isLocalService := other.Conn == nil && otherHost == serviceName
+		isLocalService := other.Conn == nil && rawHost == serviceName
 
 		var r []*irc.Message
 
