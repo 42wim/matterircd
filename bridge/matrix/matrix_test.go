@@ -1335,3 +1335,56 @@ func TestMatrixLogExcludeUsers(t *testing.T) {
 	assert.Equal(t, "hello reply (re @alice: hello)", out)
 	assert.Contains(t, logBuf.String(), "Found saved reply for parent post $parent1")
 }
+
+func TestMatrixLogExcludeChannels(t *testing.T) {
+	cfg := loadTestConfig(t, "[matrix]\nLogExcludeChannels = [\"#is-flux-notifications\", \"!byid:example.org\"]\n")
+
+	parentCache, err := lru.New[id.EventID, string](16)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	parentCache.Add("$parent1", " (re @alice: hello)")
+
+	m := &Matrix{
+		cfg:            cfg,
+		msgParentCache: parentCache,
+		roomNames: map[id.RoomID]roomName{
+			"!flux:example.org": {name: "is-flux-notifications"},
+			"!ops:example.org":  {name: "ops"},
+		},
+	}
+
+	assert.True(t, m.isLogExcludedRoom("!flux:example.org"))
+	assert.True(t, m.isLogExcludedRoom("!byid:example.org"))
+	assert.False(t, m.isLogExcludedRoom("!ops:example.org"))
+
+	prevLogger := logger
+
+	var logBuf bytes.Buffer
+
+	testLog := newLogger()
+	testLog.Logger.SetOutput(&logBuf)
+	testLog.Logger.SetLevel(logrus.DebugLevel)
+	logger = testLog
+
+	t.Cleanup(func() {
+		logger = prevLogger
+	})
+
+	out, err := m.addParentMsg(t.Context(), "!flux:example.org", "$parent1", "noisy reply", 0, "@", m.isLogExcludedRoom("!flux:example.org"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	assert.Equal(t, "noisy reply (re @alice: hello)", out)
+	assert.Empty(t, logBuf.String())
+
+	out, err = m.addParentMsg(t.Context(), "!ops:example.org", "$parent1", "ops reply", 0, "@", m.isLogExcludedRoom("!ops:example.org"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	assert.Equal(t, "ops reply (re @alice: hello)", out)
+	assert.Contains(t, logBuf.String(), "Found saved reply for parent post $parent1")
+}

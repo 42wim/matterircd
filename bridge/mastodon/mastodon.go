@@ -806,11 +806,19 @@ func (m *Mastodon) isLogExcludedAccount(acct *mastodon.Account) bool {
 	return m.cfg.Current().Mastodon.Bridge.IsLogExcludedUser(string(acct.ID), acct.Username, acct.Acct)
 }
 
+func (m *Mastodon) isLogExcludedChannel(channelID string) bool {
+	if m == nil || m.cfg == nil {
+		return false
+	}
+
+	return m.cfg.Current().Mastodon.Bridge.IsLogExcludedChannel(channelID)
+}
+
 func (m *Mastodon) isLogExcludedEvent(event mastodon.Event) bool {
 	switch ev := event.(type) {
 	case *mastodon.UpdateEvent:
 		if ev.Status != nil {
-			return m.isLogExcludedAccount(&ev.Status.Account)
+			return m.isLogExcludedAccount(&ev.Status.Account) || m.isLogExcludedChannel("mastodon")
 		}
 	case *mastodon.NotificationEvent:
 		if ev.Notification != nil {
@@ -892,7 +900,7 @@ func (m *Mastodon) handleMastodonUpdate(event *mastodon.UpdateEvent) {
 		return
 	}
 
-	if logger.IsLevelEnabled(logger.TraceLevel) && !m.isLogExcludedAccount(&event.Status.Account) {
+	if logger.IsLevelEnabled(logger.TraceLevel) && !m.isLogExcludedAccount(&event.Status.Account) && !m.isLogExcludedChannel("mastodon") {
 		logger.Tracef("handleMastodonUpdate %s", spew.Sdump(event))
 	}
 

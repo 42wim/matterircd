@@ -1964,3 +1964,100 @@ func TestMattermostLogExcludeUsers(t *testing.T) {
 	assert.Contains(t, logBuf.String(), "user alice sent")
 	<-m.eventChan
 }
+
+func TestMattermostLogExcludeChannels(t *testing.T) {
+	cfgPath := filepath.Join(t.TempDir(), "matterircd.toml")
+
+	err := os.WriteFile(cfgPath, []byte("[mattermost]\nLogExcludeChannels = [\"#is-flux-notifications\"]\n"), 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := config.Load(cfgPath, pflag.NewFlagSet("test", pflag.ContinueOnError))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	mc := matterclient.New("", "", "", "", "")
+	mc.User = &model.User{Id: "me-id000000000000000000000", Username: "me"}
+	mc.Team = &matterclient.Team{ID: "team-1", Team: &model.Team{Id: "team-1", Name: "main"}}
+	mc.UpdateUser(&model.User{Id: "11111111111111111111111111", Username: "alice"})
+
+	m := newTestMattermost(t)
+	m.cfg = cfg
+	m.mc = mc
+	m.eventChan = make(chan *bridge.Event, 8)
+
+	var logBuf bytes.Buffer
+
+	testLog := logrus.New()
+	testLog.SetOutput(&logBuf)
+	testLog.SetLevel(logrus.TraceLevel)
+	entry := logrus.NewEntry(testLog)
+
+	// Normal post in excluded channel produces zero debug/trace logs but still delivers the event.
+	noisyPost := &model.Post{
+		Id:        "post-flux-1",
+		ChannelId: "ch-flux",
+		UserId:    "11111111111111111111111111",
+		Message:   "reconcile failed",
+	}
+	noisyRaw := model.NewWebSocketEvent(model.WebsocketEventPosted, "team-1", "ch-flux", "", nil, "")
+	noisyRaw.Add("channel_name", "is-flux-notifications")
+	noisyRaw.Add("channel_type", string(model.ChannelTypeOpen))
+	noisyRaw.Add("post", noisyPost)
+
+	m.processWsWorkItem(t.Context(), wsWorkItem{msg: &matterclient.Message{Raw: noisyRaw, Post: noisyPost}}, entry)
+	assert.Empty(t, logBuf.String())
+
+	got := <-m.eventChan
+	cm, ok := got.Data.(*bridge.ChannelMessageEvent)
+	assert.True(t, ok)
+	assert.Equal(t, "reconcile failed", cm.Text)
+
+	// System header change in the SAME excluded channel MUST still log.
+	headerPost := &model.Post{
+		Id:        "post-flux-hdr",
+		ChannelId: "ch-flux",
+		UserId:    "11111111111111111111111111",
+		Type:      model.PostTypeHeaderChange,
+		Message:   "alice updated the channel header",
+		Props:     model.StringInterface{"new_header": "Flux alerts"},
+	}
+	headerRaw := model.NewWebSocketEvent(model.WebsocketEventPosted, "team-1", "ch-flux", "", nil, "")
+	headerRaw.Add("channel_name", "is-flux-notifications")
+	headerRaw.Add("channel_type", string(model.ChannelTypeOpen))
+	headerRaw.Add("post", headerPost)
+
+	m.processWsWorkItem(t.Context(), wsWorkItem{msg: &matterclient.Message{Raw: headerRaw, Post: headerPost}}, entry)
+	assert.Contains(t, logBuf.String(), "WsRcvr")
+	<-m.eventChan
+
+	// Join event (user_added) in the SAME excluded channel MUST still log.
+	logBuf.Reset()
+
+	joinRaw := model.NewWebSocketEvent(model.WebsocketEventUserAdded, "team-1", "ch-flux", "", nil, "")
+	joinRaw.Add("user_id", "11111111111111111111111111")
+	m.processWsWorkItem(t.Context(), wsWorkItem{msg: &matterclient.Message{Raw: joinRaw}}, entry)
+	assert.Contains(t, logBuf.String(), "WsRcvr")
+	<-m.eventChan
+
+	// Regular post in a non-excluded channel MUST still log.
+	logBuf.Reset()
+
+	otherPost := &model.Post{
+		Id:        "post-ops-1",
+		ChannelId: "ch-ops",
+		UserId:    "11111111111111111111111111",
+		Message:   "hello ops",
+	}
+	otherRaw := model.NewWebSocketEvent(model.WebsocketEventPosted, "team-1", "ch-ops", "", nil, "")
+	otherRaw.Add("channel_name", "ops")
+	otherRaw.Add("channel_type", string(model.ChannelTypeOpen))
+	otherRaw.Add("post", otherPost)
+
+	m.processWsWorkItem(t.Context(), wsWorkItem{msg: &matterclient.Message{Raw: otherRaw, Post: otherPost}}, entry)
+	assert.Contains(t, logBuf.String(), "WsRcvr")
+	assert.Contains(t, logBuf.String(), "user alice sent")
+	<-m.eventChan
+}

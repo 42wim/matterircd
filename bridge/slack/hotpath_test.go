@@ -1301,3 +1301,47 @@ func TestSlackLogExcludeUsers(t *testing.T) {
 	s.handleSlackItemEvent(t.Context(), &slack.StarAddedEvent{User: "U_GOOD"})
 	assert.Contains(t, logBuf.String(), "StarAdded msg")
 }
+
+func TestSlackLogExcludeChannels(t *testing.T) {
+	cfg := loadTestSlackConfig(t, "[slack]\nLogExcludeChannels = [\"#is-flux-notifications\", \"C_BY_ID\"]\n")
+
+	sc := slackclient.New(slackclient.Credentials{})
+	sc.UpdateChannel("C_FLUX", "is-flux-notifications")
+	sc.UpdateChannel("C_OPS", "ops")
+
+	s := &Slack{
+		cfg:        cfg,
+		sc:         sc,
+		nickByUser: make(map[string]string),
+	}
+
+	// Normal messages and reactions in excluded channels are suppressed.
+	assert.True(t, s.isLogExcludedRTMEvent(slack.RTMEvent{
+		Data: &slack.MessageEvent{Msg: slack.Msg{Channel: "C_FLUX", User: "U1", Text: "noise"}},
+	}))
+	assert.True(t, s.isLogExcludedRTMEvent(slack.RTMEvent{
+		Data: &slack.MessageEvent{Msg: slack.Msg{Channel: "C_BY_ID", User: "U1", Text: "noise"}},
+	}))
+	assert.True(t, s.isLogExcludedRTMEvent(slack.RTMEvent{
+		Data: &slack.ReactionAddedEvent{User: "U1", Item: slack.ReactionItem{Channel: "C_FLUX"}},
+	}))
+
+	// Joins, parts, topics, purposes, and system/slackbot messages stay logged.
+	assert.False(t, s.isLogExcludedRTMEvent(slack.RTMEvent{
+		Data: &slack.MemberJoinedChannelEvent{Channel: "C_FLUX", User: "U1"},
+	}))
+	assert.False(t, s.isLogExcludedRTMEvent(slack.RTMEvent{
+		Data: &slack.MessageEvent{Msg: slack.Msg{Channel: "C_FLUX", SubType: eventChannelTopic, Text: "new topic"}},
+	}))
+	assert.False(t, s.isLogExcludedRTMEvent(slack.RTMEvent{
+		Data: &slack.MessageEvent{Msg: slack.Msg{Channel: "C_FLUX", SubType: eventChannelPurpose, Text: "new purpose"}},
+	}))
+	assert.False(t, s.isLogExcludedRTMEvent(slack.RTMEvent{
+		Data: &slack.MessageEvent{Msg: slack.Msg{Channel: "C_FLUX", SubType: "channel_join"}},
+	}))
+
+	// Non-excluded channel stays logged.
+	assert.False(t, s.isLogExcludedRTMEvent(slack.RTMEvent{
+		Data: &slack.MessageEvent{Msg: slack.Msg{Channel: "C_OPS", User: "U1", Text: "hello"}},
+	}))
+}

@@ -391,6 +391,10 @@ gops = false
 # Exclude debug/trace logging for specific noisy users (case-insensitive exact match against
 # nick, username, user ID, or webhook override_username; warnings/errors are still logged). (default [])
 #LogExcludeUsers = ["is-flux-bot"]
+# Exclude debug/trace logging of messages in specific noisy channels (case-insensitive exact match
+# against channel name with or without '#', or channel ID; joins/parts, topic/header changes,
+# system messages, and warnings/errors are still logged). (default [])
+#LogExcludeChannels = ["#is-flux-notifications"]
 
 
 ##################################

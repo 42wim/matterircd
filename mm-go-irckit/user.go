@@ -1220,40 +1220,82 @@ func (u *User) setWriteDeadline() {
 	}
 }
 
-// outboundMessageSender extracts the sender nick and user/ident from an outbound IRC message,
-// handling both standard msg.Prefix and IRCv3 tagged commands ("@tags :nick!user@host CMD").
-func outboundMessageSender(msg *irc.Message) (string, string) {
+// outboundMessageMeta extracts the IRC command word and sender nick/user from an
+// outbound IRC message, handling both standard msg.Prefix and IRCv3 tagged
+// commands ("@tags :nick!user@host CMD" or "@tags CMD").
+func outboundMessageMeta(msg *irc.Message) (string, string, string) {
 	if msg == nil {
-		return "", ""
+		return "", "", ""
 	}
 
 	if msg.Prefix != nil {
-		return msg.Name, msg.User
+		return msg.Command, msg.Name, msg.User
 	}
 
 	if !strings.HasPrefix(msg.Command, "@") {
-		return "", ""
+		return msg.Command, "", ""
 	}
 
 	sp := strings.IndexByte(msg.Command, ' ')
-	if sp < 0 || sp+2 >= len(msg.Command) || msg.Command[sp+1] != ':' {
-		return "", ""
+	if sp < 0 || sp+1 >= len(msg.Command) {
+		return msg.Command, "", ""
 	}
 
-	rawPrefix, _, _ := strings.Cut(msg.Command[sp+2:], " ")
+	rest := msg.Command[sp+1:]
+	if rest[0] != ':' {
+		cmd, _, _ := strings.Cut(rest, " ")
+
+		return cmd, "", ""
+	}
+
+	rawPrefix, afterPrefix, _ := strings.Cut(rest[1:], " ")
+	cmd, _, _ := strings.Cut(afterPrefix, " ")
 	bang := strings.IndexByte(rawPrefix, '!')
 	at := strings.IndexByte(rawPrefix, '@')
 
 	switch {
 	case bang > 0 && at > bang:
-		return rawPrefix[:bang], rawPrefix[bang+1 : at]
+		return cmd, rawPrefix[:bang], rawPrefix[bang+1 : at]
 	case bang > 0:
-		return rawPrefix[:bang], rawPrefix[bang+1:]
+		return cmd, rawPrefix[:bang], rawPrefix[bang+1:]
 	case at > 0:
-		return rawPrefix[:at], ""
+		return cmd, rawPrefix[:at], ""
 	default:
-		return rawPrefix, ""
+		return cmd, rawPrefix, ""
 	}
+}
+
+// outboundMessageSender extracts the sender nick and user/ident from an outbound IRC message.
+func outboundMessageSender(msg *irc.Message) (string, string) {
+	_, nick, user := outboundMessageMeta(msg)
+
+	return nick, user
+}
+
+func (u *User) isLogExcludedOutboundChannel(brCfg *config.BridgeConfig, msg *irc.Message, cmd, baseNick, chanPart string, hasChan bool) bool {
+	if !brCfg.HasLogExcludeChannels() || len(msg.Params) == 0 {
+		return false
+	}
+
+	if cmd != irc.PRIVMSG && cmd != irc.NOTICE {
+		return false
+	}
+
+	// Keep system and server-originated messages (e.g. header/purpose/join/part notices) visible.
+	if baseNick == "" || strings.EqualFold(baseNick, systemUser) || (msg.Prefix != nil && msg.User == "" && msg.Host == "") {
+		return false
+	}
+
+	target := msg.Params[0]
+	if target == "&messages" && hasChan { //nolint:goconst
+		return brCfg.IsLogExcludedChannel(chanPart) || u.isLogExcludedChannelAlias(brCfg, chanPart)
+	}
+
+	if !strings.HasPrefix(target, "#") {
+		return false
+	}
+
+	return brCfg.IsLogExcludedChannel(target) || u.isLogExcludedChannelAlias(brCfg, target)
 }
 
 func (u *User) isLogExcludedOutbound(msg *irc.Message) bool {
@@ -1263,20 +1305,24 @@ func (u *User) isLogExcludedOutbound(msg *irc.Message) bool {
 	}
 
 	brCfg := br.BridgeConfig()
-	if !brCfg.HasLogExcludeUsers() {
+	if !brCfg.HasLogExcludeUsers() && !brCfg.HasLogExcludeChannels() {
 		return false
 	}
 
-	nick, user := outboundMessageSender(msg)
-	if nick == "" && user == "" {
-		return false
+	cmd, nick, user := outboundMessageMeta(msg)
+	baseNick, chanPart, hasChan := strings.Cut(nick, "/#")
+
+	if brCfg.HasLogExcludeUsers() && (nick != "" || user != "") {
+		if hasChan {
+			if brCfg.IsLogExcludedUser(nick, baseNick, user) || u.isLogExcludedAlias(brCfg, nick, baseNick, user) {
+				return true
+			}
+		} else if brCfg.IsLogExcludedUser(nick, user) || u.isLogExcludedAlias(brCfg, nick, user) {
+			return true
+		}
 	}
 
-	if baseNick, _, hasChan := strings.Cut(nick, "/#"); hasChan {
-		return brCfg.IsLogExcludedUser(nick, baseNick, user) || u.isLogExcludedAlias(brCfg, nick, baseNick, user)
-	}
-
-	return brCfg.IsLogExcludedUser(nick, user) || u.isLogExcludedAlias(brCfg, nick, user)
+	return u.isLogExcludedOutboundChannel(brCfg, msg, cmd, baseNick, chanPart, hasChan)
 }
 
 func (u *User) logOutboundMessage(msg *irc.Message) {

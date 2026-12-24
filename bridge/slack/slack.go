@@ -1601,6 +1601,45 @@ func (s *Slack) isLogExcludedUser(userID string, names ...string) bool {
 	return false
 }
 
+func (s *Slack) isLogExcludedChannel(channelID string) bool {
+	if s == nil || s.cfg == nil || channelID == "" || strings.HasPrefix(strings.ToUpper(channelID), "D") {
+		return false
+	}
+
+	brCfg := &s.cfg.Current().Slack.Bridge
+	if !brCfg.HasLogExcludeChannels() {
+		return false
+	}
+
+	if brCfg.IsLogExcludedChannel(channelID) {
+		return true
+	}
+
+	if s.sc == nil {
+		return false
+	}
+
+	for _, entry := range brCfg.LogExcludeChannels {
+		if id := s.sc.GetCachedChannelID(entry); id != "" && strings.EqualFold(id, channelID) {
+			return true
+		}
+	}
+
+	return false
+}
+
+func isSlackSystemMessageSubtype(subType string) bool {
+	switch subType {
+	case "channel_join", "channel_leave", "group_join", "group_leave",
+		eventChannelTopic, eventGroupTopic, eventChannelPurpose, eventGroupPurpose,
+		"channel_name", "group_name", "channel_archive", "group_archive",
+		"channel_unarchive", "group_unarchive":
+		return true
+	default:
+		return false
+	}
+}
+
 func (s *Slack) isLogExcludedMessageEvent(ev *slack.MessageEvent) bool {
 	if ev == nil {
 		return false
@@ -1610,11 +1649,11 @@ func (s *Slack) isLogExcludedMessageEvent(ev *slack.MessageEvent) bool {
 		return true
 	}
 
-	if ev.SubMessage != nil {
-		return s.isLogExcludedUser(ev.SubMessage.User, ev.SubMessage.Username, ev.SubMessage.BotID)
+	if ev.SubMessage != nil && s.isLogExcludedUser(ev.SubMessage.User, ev.SubMessage.Username, ev.SubMessage.BotID) {
+		return true
 	}
 
-	return false
+	return !isSlackSystemMessageSubtype(ev.SubType) && ev.User != slackbotUserID && s.isLogExcludedChannel(ev.Channel)
 }
 
 func rtmEventUserID(data any) string {
@@ -1640,8 +1679,32 @@ func rtmEventUserID(data any) string {
 	}
 }
 
+func rtmEventChannelID(data any) string {
+	switch ev := data.(type) {
+	case *slack.ReactionAddedEvent:
+		return ev.Item.Channel
+	case *slack.ReactionRemovedEvent:
+		return ev.Item.Channel
+	case *slack.StarAddedEvent:
+		return ev.Item.Channel
+	case *slack.StarRemovedEvent:
+		return ev.Item.Channel
+	case *slack.PinAddedEvent:
+		return ev.Item.Channel
+	case *slack.PinRemovedEvent:
+		return ev.Item.Channel
+	default:
+		return ""
+	}
+}
+
 func (s *Slack) isLogExcludedRTMEvent(msg slack.RTMEvent) bool {
-	if s == nil || s.cfg == nil || !s.cfg.Current().Slack.Bridge.HasLogExcludeUsers() {
+	if s == nil || s.cfg == nil {
+		return false
+	}
+
+	brCfg := &s.cfg.Current().Slack.Bridge
+	if !brCfg.HasLogExcludeUsers() && !brCfg.HasLogExcludeChannels() {
 		return false
 	}
 
@@ -1655,12 +1718,12 @@ func (s *Slack) isLogExcludedRTMEvent(msg slack.RTMEvent) bool {
 	case *slack.UserStatusChangedEvent:
 		return s.isLogExcludedUser(ev.User.ID, ev.User.Name, ev.User.Profile.DisplayName)
 	default:
-		return s.isLogExcludedUser(rtmEventUserID(msg.Data))
+		return s.isLogExcludedUser(rtmEventUserID(msg.Data)) || s.isLogExcludedChannel(rtmEventChannelID(msg.Data))
 	}
 }
 
-func (s *Slack) debugUserf(userID, format string, args ...any) {
-	if !s.isLogExcludedUser(userID) {
+func (s *Slack) debugUserChannelf(userID, channelID, format string, args ...any) {
+	if !s.isLogExcludedUser(userID) && !s.isLogExcludedChannel(channelID) {
 		logger.Debugf(format, args...)
 	}
 }
@@ -1697,10 +1760,10 @@ func (s *Slack) handleSlackEvent(ctx context.Context, msg slack.RTMEvent) {
 	case *slack.MemberJoinedChannelEvent:
 		s.handleMemberJoinedChannel(ctx, ev)
 	case *slack.ReactionAddedEvent:
-		s.debugUserf(ev.User, "ReactionAdded msg %#v", ev)
+		s.debugUserChannelf(ev.User, ev.Item.Channel, "ReactionAdded msg %#v", ev)
 		s.handleSlackReaction(ctx, ev.User, ev.Item.Channel, ev.Item.Timestamp, ev.Reaction, true)
 	case *slack.ReactionRemovedEvent:
-		s.debugUserf(ev.User, "ReactionRemoved msg %#v", ev)
+		s.debugUserChannelf(ev.User, ev.Item.Channel, "ReactionRemoved msg %#v", ev)
 		s.handleSlackReaction(ctx, ev.User, ev.Item.Channel, ev.Item.Timestamp, ev.Reaction, false)
 	case *slack.PresenceChangeEvent:
 		s.handlePresenceChange(ev.User, ev.Users, ev.Presence)
@@ -1894,9 +1957,7 @@ func (s *Slack) emitUserUpdate(ctx context.Context, user slack.User) {
 func (s *Slack) handleSlackItemEvent(ctx context.Context, data any) bool {
 	switch ev := data.(type) {
 	case *slack.StarAddedEvent:
-		if !s.isLogExcludedUser(ev.User) {
-			logger.Debugf("StarAdded msg %#v", ev)
-		}
+		s.debugUserChannelf(ev.User, ev.Item.Channel, "StarAdded msg %#v", ev)
 
 		if ev.Item.Message != nil {
 			s.handleItemMisc(ctx, ev.User, ev.Item.Channel, ev.Item.Message, "Message starred")
@@ -1904,9 +1965,7 @@ func (s *Slack) handleSlackItemEvent(ctx context.Context, data any) bool {
 
 		return true
 	case *slack.StarRemovedEvent:
-		if !s.isLogExcludedUser(ev.User) {
-			logger.Debugf("StarRemoved msg %#v", ev)
-		}
+		s.debugUserChannelf(ev.User, ev.Item.Channel, "StarRemoved msg %#v", ev)
 
 		if ev.Item.Message != nil {
 			s.handleItemMisc(ctx, ev.User, ev.Item.Channel, ev.Item.Message, "Message unstarred")
@@ -1914,9 +1973,7 @@ func (s *Slack) handleSlackItemEvent(ctx context.Context, data any) bool {
 
 		return true
 	case *slack.PinAddedEvent:
-		if !s.isLogExcludedUser(ev.User) {
-			logger.Debugf("PinAdded msg %#v", ev)
-		}
+		s.debugUserChannelf(ev.User, ev.Item.Channel, "PinAdded msg %#v", ev)
 
 		if ev.Item.Message != nil {
 			s.handleItemPin(ctx, ev.User, ev.Item.Channel, ev.Item.Message, subTypePinAdded)
@@ -1924,9 +1981,7 @@ func (s *Slack) handleSlackItemEvent(ctx context.Context, data any) bool {
 
 		return true
 	case *slack.PinRemovedEvent:
-		if !s.isLogExcludedUser(ev.User) {
-			logger.Debugf("PinRemoved msg %#v", ev)
-		}
+		s.debugUserChannelf(ev.User, ev.Item.Channel, "PinRemoved msg %#v", ev)
 
 		if ev.Item.Message != nil {
 			s.handleItemPin(ctx, ev.User, ev.Item.Channel, ev.Item.Message, subTypePinRemoved)

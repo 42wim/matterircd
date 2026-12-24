@@ -557,3 +557,56 @@ func TestMastodonLogExcludeUsers(t *testing.T) {
 	assert.Contains(t, logBuf.String(), "handleMastodonUpdate")
 	assert.Len(t, evCh, 1)
 }
+
+func TestMastodonLogExcludeChannels(t *testing.T) {
+	cfgPath := filepath.Join(t.TempDir(), "matterircd.toml")
+
+	err := os.WriteFile(cfgPath, []byte("[mastodon]\nLogExcludeChannels = [\"#mastodon\"]\n"), 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := config.Load(cfgPath, pflag.NewFlagSet("test", pflag.ContinueOnError))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	evCh := make(chan *bridge.Event, 4)
+	m := &Mastodon{
+		cfg:        cfg,
+		eventChan:  evCh,
+		serverHost: "mastodon.example",
+	}
+
+	prevOut := logger.StandardLogger().Out
+	prevLevel := logger.GetLevel()
+
+	var logBuf bytes.Buffer
+
+	logger.SetOutput(&logBuf)
+	logger.SetLevel(logger.TraceLevel)
+	t.Cleanup(func() {
+		logger.SetOutput(prevOut)
+		logger.SetLevel(prevLevel)
+	})
+
+	updateEv := &mastodon.UpdateEvent{
+		Status: &mastodon.Status{
+			Account: mastodon.Account{ID: "1", Username: "alice", Acct: "alice"},
+			Content: "<p>timeline toot</p>",
+		},
+	}
+	assert.True(t, m.isLogExcludedEvent(updateEv))
+	m.handleMastodonUpdate(updateEv)
+	assert.Empty(t, logBuf.String())
+	assert.Len(t, evCh, 1)
+
+	notifEv := &mastodon.NotificationEvent{
+		Notification: &mastodon.Notification{
+			Account: mastodon.Account{ID: "1", Username: "alice", Acct: "alice"},
+		},
+	}
+	assert.False(t, m.isLogExcludedEvent(notifEv))
+	m.handleMastodonNotification(notifEv)
+	assert.Contains(t, logBuf.String(), "handleMastodonNotification")
+}

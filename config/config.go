@@ -155,9 +155,95 @@ type BridgeConfig struct {
 
 	DirectoryURL string
 
-	LogExcludeUsers      []string
-	logExcludeUsersSet   map[string]struct{}
-	logExcludeUsersBuilt bool
+	LogExcludeUsers         []string
+	logExcludeUsersSet      map[string]struct{}
+	logExcludeUsersBuilt    bool
+	LogExcludeChannels      []string
+	logExcludeChannelsSet   map[string]struct{}
+	logExcludeChannelsBuilt bool
+}
+
+func normalizeLogChannelKey(ch string) string {
+	ch = strings.TrimSpace(ch)
+	ch = strings.TrimLeft(ch, "#~")
+
+	return strings.ToLower(ch)
+}
+
+func buildLogExcludeChannelsSet(channels []string) map[string]struct{} {
+	if len(channels) == 0 {
+		return nil
+	}
+
+	set := make(map[string]struct{}, len(channels))
+
+	for _, ch := range channels {
+		if norm := normalizeLogChannelKey(ch); norm != "" {
+			set[norm] = struct{}{}
+		}
+	}
+
+	if len(set) == 0 {
+		return nil
+	}
+
+	return set
+}
+
+// HasLogExcludeChannels reports whether any channels are excluded from message debug/trace logging.
+func (c *BridgeConfig) HasLogExcludeChannels() bool {
+	if c == nil {
+		return false
+	}
+
+	if c.logExcludeChannelsBuilt {
+		return len(c.logExcludeChannelsSet) > 0
+	}
+
+	return len(c.LogExcludeChannels) > 0
+}
+
+// IsLogExcludedChannel reports whether any non-empty channel name or ID matches
+// LogExcludeChannels using case-insensitive exact matching (ignoring leading '#' or '~').
+func (c *BridgeConfig) IsLogExcludedChannel(ids ...string) bool {
+	if c == nil {
+		return false
+	}
+
+	if c.logExcludeChannelsBuilt {
+		if len(c.logExcludeChannelsSet) == 0 {
+			return false
+		}
+
+		for _, id := range ids {
+			if norm := normalizeLogChannelKey(id); norm != "" {
+				if _, ok := c.logExcludeChannelsSet[norm]; ok {
+					return true
+				}
+			}
+		}
+
+		return false
+	}
+
+	if len(c.LogExcludeChannels) == 0 {
+		return false
+	}
+
+	for _, id := range ids {
+		norm := normalizeLogChannelKey(id)
+		if norm == "" {
+			continue
+		}
+
+		for _, entry := range c.LogExcludeChannels {
+			if entryNorm := normalizeLogChannelKey(entry); entryNorm != "" && norm == entryNorm {
+				return true
+			}
+		}
+	}
+
+	return false
 }
 
 func buildLogExcludeUsersSet(users []string) map[string]struct{} {
@@ -468,10 +554,16 @@ func (c *Config) resolveInheritedKey(section, name string) (string, bool) {
 	return "", false
 }
 
-func newLogExcludeUsers(users []string) ([]string, map[string]struct{}) {
-	copied := append([]string(nil), users...)
+func (c *Config) populateLogExcludes(bc *BridgeConfig, section string) {
+	users := append([]string(nil), c.v.GetStringSlice(c.key(section, "LogExcludeUsers"))...)
+	bc.LogExcludeUsers = users
+	bc.logExcludeUsersSet = buildLogExcludeUsersSet(users)
+	bc.logExcludeUsersBuilt = true
 
-	return copied, buildLogExcludeUsersSet(copied)
+	channels := append([]string(nil), c.v.GetStringSlice(c.key(section, "LogExcludeChannels"))...)
+	bc.LogExcludeChannels = channels
+	bc.logExcludeChannelsSet = buildLogExcludeChannelsSet(channels)
+	bc.logExcludeChannelsBuilt = true
 }
 
 func (c *Config) buildBridgeConfig(section string) BridgeConfig {
@@ -532,8 +624,7 @@ func (c *Config) buildBridgeConfig(section string) BridgeConfig {
 
 		DirectoryURL: c.v.GetString(k("DirectoryURL")),
 	}
-	bc.LogExcludeUsers, bc.logExcludeUsersSet = newLogExcludeUsers(c.v.GetStringSlice(k("LogExcludeUsers")))
-	bc.logExcludeUsersBuilt = true
+	c.populateLogExcludes(&bc, section)
 
 	return bc
 }

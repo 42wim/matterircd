@@ -659,3 +659,69 @@ LogExcludeUsers = ["reloaded-bot"]
 	assert.True(t, literal.IsLogExcludedUser("alertbot"))
 	assert.False(t, literal.IsLogExcludedUser("alertbot2"))
 }
+
+func TestLogExcludeChannelsConfig(t *testing.T) {
+	cfg, cfgPath := loadTestTOML(t, `[common]
+LogExcludeChannels = ["#common-noise"]
+
+[bridge]
+LogExcludeChannels = [" #Is-Flux-Notifications ", "!room123:example.org"]
+
+[matrix]
+LogExcludeChannels = []
+
+[slack]
+LogExcludeChannels = ["ci-alerts"]
+`)
+
+	rc := cfg.Current()
+
+	// [bridge] overrides [common] and applies to all 9 bridges.
+	assert.True(t, rc.Mattermost.Bridge.HasLogExcludeChannels())
+	assert.True(t, rc.Mattermost.Bridge.IsLogExcludedChannel("#is-flux-notifications"))
+	assert.True(t, rc.Mattermost.Bridge.IsLogExcludedChannel("is-flux-notifications"))
+	assert.True(t, rc.Mattermost.Bridge.IsLogExcludedChannel("~IS-FLUX-NOTIFICATIONS"))
+	assert.True(t, rc.Mattermost.Bridge.IsLogExcludedChannel("!ROOM123:EXAMPLE.ORG"))
+	assert.False(t, rc.Mattermost.Bridge.IsLogExcludedChannel("#is-flux-notifications-2"))
+	assert.False(t, rc.Mattermost.Bridge.IsLogExcludedChannel("#common-noise"))
+	assert.True(t, rc.GoogleChat.Bridge.IsLogExcludedChannel("#is-flux-notifications"))
+	assert.True(t, rc.Signal.Bridge.IsLogExcludedChannel("#is-flux-notifications"))
+	assert.True(t, rc.Mastodon.Bridge.IsLogExcludedChannel("#is-flux-notifications"))
+	assert.True(t, rc.WhatsApp.Bridge.IsLogExcludedChannel("#is-flux-notifications"))
+	assert.True(t, rc.MSTeams.Bridge.IsLogExcludedChannel("#is-flux-notifications"))
+	assert.True(t, rc.RocketChat.Bridge.IsLogExcludedChannel("#is-flux-notifications"))
+
+	// Explicit empty override clears inherited list; protocol-specific list replaces it.
+	assert.False(t, rc.Matrix.Bridge.HasLogExcludeChannels())
+	assert.False(t, rc.Matrix.Bridge.IsLogExcludedChannel("#is-flux-notifications"))
+	assert.True(t, rc.Slack.Bridge.IsLogExcludedChannel("#ci-alerts"))
+	assert.False(t, rc.Slack.Bridge.IsLogExcludedChannel("#is-flux-notifications"))
+
+	// Whitespace/hash-only entries are ignored cleanly on reload.
+	writeTestFile(t, cfgPath, `[bridge]
+LogExcludeChannels = [" # ", "   "]
+
+[mattermost]
+LogExcludeChannels = ["#reloaded-noise"]
+`)
+
+	err := cfg.Reload()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	rc = cfg.Current()
+	assert.False(t, rc.Slack.Bridge.HasLogExcludeChannels())
+	assert.True(t, rc.Mattermost.Bridge.IsLogExcludedChannel("reloaded-noise"))
+	assert.False(t, rc.Mattermost.Bridge.IsLogExcludedChannel("#is-flux-notifications"))
+
+	// Struct-literal fallback and nil receiver are safe.
+	var nilCfg *BridgeConfig
+	assert.False(t, nilCfg.HasLogExcludeChannels())
+	assert.False(t, nilCfg.IsLogExcludedChannel("#is-flux-notifications"))
+
+	literal := &BridgeConfig{LogExcludeChannels: []string{" #Alert-Feed "}}
+	assert.True(t, literal.HasLogExcludeChannels())
+	assert.True(t, literal.IsLogExcludedChannel("alert-feed"))
+	assert.False(t, literal.IsLogExcludedChannel("alert-feed-2"))
+}

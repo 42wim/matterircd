@@ -144,7 +144,9 @@ func (m *Matrix) handleEdit(e *matrixclient.Edit, direct bool, peer id.UserID) {
 	text := applyMatrixFontColors(e.Text, e.FormattedBody, mxCfg.Formatter)
 
 	if !mxCfg.HideReplies && parentID != "" {
-		message, err := m.addParentMsg(m.ctx, e.RoomID, parentID, text, mxCfg.ShortenRepliesTo, "@", m.isLogExcludedUserInfo(ghost))
+		logExcluded := m.isLogExcludedUserInfo(ghost) || (!direct && m.isLogExcludedRoom(e.RoomID))
+
+		message, err := m.addParentMsg(m.ctx, e.RoomID, parentID, text, mxCfg.ShortenRepliesTo, "@", logExcluded)
 		if err != nil {
 			logger.Errorf("Unable to get parent post for %s: %s", e.TargetID, err)
 		} else {
@@ -225,7 +227,9 @@ func (m *Matrix) handleRedaction(r *matrixclient.Redaction, direct bool, peer id
 	}
 
 	if !mxCfg.HideReplies && parentID != "" {
-		message, err := m.addParentMsg(m.ctx, r.RoomID, parentID, summary, mxCfg.ShortenRepliesTo, "@", m.isLogExcludedUserInfo(ghost))
+		logExcluded := m.isLogExcludedUserInfo(ghost) || (!direct && m.isLogExcludedRoom(r.RoomID))
+
+		message, err := m.addParentMsg(m.ctx, r.RoomID, parentID, summary, mxCfg.ShortenRepliesTo, "@", logExcluded)
 		if err != nil {
 			logger.Errorf("Unable to get parent post for %s: %s", r.TargetID, err)
 		} else {
@@ -261,7 +265,9 @@ func (m *Matrix) handleReactionRemove(r *matrixclient.Redaction, direct bool, pe
 
 	mxCfg := m.cfg.Matrix()
 	if !mxCfg.HideReplies {
-		message, err := m.addParentMsg(m.ctx, r.RoomID, meta.parentID, text, mxCfg.ShortenRepliesTo, "@", m.isLogExcludedUserInfo(ghost))
+		logExcluded := m.isLogExcludedUserInfo(ghost) || (!direct && m.isLogExcludedRoom(r.RoomID))
+
+		message, err := m.addParentMsg(m.ctx, r.RoomID, meta.parentID, text, mxCfg.ShortenRepliesTo, "@", logExcluded)
 		if err != nil {
 			logger.Errorf("Unable to get parent post for %s: %s", meta.parentID, err)
 		} else {

@@ -6960,3 +6960,267 @@ func TestLogExcludeUsersOutboundAndEvents(t *testing.T) {
 		}
 	})
 }
+
+func TestLogExcludeChannelsOutboundAndEvents(t *testing.T) {
+	t.Run("suppresses channel messages while keeping joins parts topics and system messages", func(t *testing.T) {
+		br := &replayTestBridge{
+			protocol: serviceMattermost,
+			channels: []*bridge.ChannelInfo{{ID: "ch-flux", Name: "is-flux-notifications"}},
+		}
+		u, rc := newRecordingTestUserBridge(t, "[mattermost]\nLogExcludeChannels = [\"#is-flux-notifications\"]\n", br)
+		u.setBridgeLocked(br)
+
+		var logBuf bytes.Buffer
+
+		l := logrus.New()
+		l.SetOutput(&logBuf)
+		l.SetLevel(logrus.TraceLevel)
+		SetLogger(logrus.NewEntry(l))
+
+		// User PRIVMSG, NOTICE (@channel), server-time PRIVMSG, and &messages routed msg are suppressed.
+		for _, msg := range []*irc.Message{
+			{
+				Prefix:   &irc.Prefix{Name: "alice", User: "u-alice", Host: "chat.example"},
+				Command:  irc.PRIVMSG,
+				Params:   []string{"#is-flux-notifications"},
+				Trailing: "noisy alert",
+			},
+			{
+				Prefix:   &irc.Prefix{Name: "alice", User: "u-alice", Host: "chat.example"},
+				Command:  irc.NOTICE,
+				Params:   []string{"#is-flux-notifications"},
+				Trailing: "@channel noisy mention",
+			},
+			{
+				Command:  "@time=2026-12-25T00:00:00.000Z :alice!u-alice@chat.example PRIVMSG",
+				Params:   []string{"#IS-FLUX-NOTIFICATIONS"},
+				Trailing: "server-time noisy alert",
+			},
+			{
+				Prefix:   &irc.Prefix{Name: "alice/#is-flux-notifications", User: "alice/#is-flux-notifications", Host: "matterircd"},
+				Command:  irc.PRIVMSG,
+				Params:   []string{"&messages"},
+				Trailing: "unjoined noisy alert",
+			},
+		} {
+			err := u.Encode(msg)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			assert.Contains(t, rc.take(), msg.Trailing)
+		}
+
+		assert.Empty(t, logBuf.String())
+
+		// JOIN, PART, TOPIC, and system messages (e.g. header/purpose changes) in the SAME channel MUST still log.
+		for _, tc := range []struct {
+			name string
+			msg  *irc.Message
+			want string
+		}{
+			{
+				name: "JOIN",
+				msg: &irc.Message{
+					Prefix:  &irc.Prefix{Name: "alice", User: "u-alice", Host: "chat.example"},
+					Command: irc.JOIN,
+					Params:  []string{"#is-flux-notifications"},
+				},
+				want: "JOIN #is-flux-notifications",
+			},
+			{
+				name: "PART",
+				msg: &irc.Message{
+					Prefix:  &irc.Prefix{Name: "alice", User: "u-alice", Host: "chat.example"},
+					Command: irc.PART,
+					Params:  []string{"#is-flux-notifications"},
+				},
+				want: "PART #is-flux-notifications",
+			},
+			{
+				name: "TOPIC",
+				msg: &irc.Message{
+					Prefix:   &irc.Prefix{Name: "alice", User: "u-alice", Host: "chat.example"},
+					Command:  irc.TOPIC,
+					Params:   []string{"#is-flux-notifications"},
+					Trailing: "new channel header",
+				},
+				want: "new channel header",
+			},
+			{
+				name: "system message",
+				msg: &irc.Message{
+					Prefix:   &irc.Prefix{Name: systemUser, User: systemUser, Host: "matterircd"},
+					Command:  irc.PRIVMSG,
+					Params:   []string{"#is-flux-notifications"},
+					Trailing: "alice updated the channel header",
+				},
+				want: "alice updated the channel header",
+			},
+			{
+				name: "system message via &messages",
+				msg: &irc.Message{
+					Prefix:   &irc.Prefix{Name: "system/#is-flux-notifications", User: "system/#is-flux-notifications", Host: "matterircd"},
+					Command:  irc.PRIVMSG,
+					Params:   []string{"&messages"},
+					Trailing: "alice updated the channel purpose",
+				},
+				want: "alice updated the channel purpose",
+			},
+		} {
+			logBuf.Reset()
+
+			err := u.Encode(tc.msg)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			_ = rc.take()
+
+			assert.Contains(t, logBuf.String(), tc.want, tc.name)
+		}
+
+		// eventchan filtering suppresses non-system channel messages but keeps joins/parts/topics/system events.
+		if srv, ok := u.Srv.(*server); ok {
+			srv.u = u
+		}
+
+		brCfg := br.BridgeConfig()
+		ch := u.Srv.ChannelWithName("ch-flux", "#is-flux-notifications")
+		assert.NotNil(t, ch)
+		assert.Equal(t, "#is-flux-notifications", ch.String())
+
+		assert.True(t, u.isLogExcludedBridgeEvent(brCfg, &bridge.Event{
+			Type: "channel_message",
+			Data: &bridge.ChannelMessageEvent{
+				ChannelID:   "ch-flux",
+				ChannelType: "O",
+				Sender:      &bridge.UserInfo{Nick: "alice", User: "u-alice"},
+				Text:        "noisy message",
+			},
+		}))
+		assert.False(t, u.isLogExcludedBridgeEvent(brCfg, &bridge.Event{
+			Type: "channel_message",
+			Data: &bridge.ChannelMessageEvent{
+				ChannelID:   "ch-flux",
+				ChannelType: "O",
+				Sender:      &bridge.UserInfo{Nick: systemUser},
+				Text:        "header changed",
+			},
+		}))
+		assert.False(t, u.isLogExcludedBridgeEvent(brCfg, &bridge.Event{
+			Type: "channel_message",
+			Data: &bridge.ChannelMessageEvent{
+				ChannelID:   "ch-flux",
+				ChannelType: "O",
+				Event:       eventChannelPurpose,
+				Sender:      &bridge.UserInfo{Nick: "alice", User: "u-alice"},
+				Text:        "set purpose",
+			},
+		}))
+		assert.False(t, u.isLogExcludedBridgeEvent(brCfg, &bridge.Event{
+			Type: "channel_add",
+			Data: &bridge.ChannelAddEvent{ChannelID: "ch-flux"},
+		}))
+		assert.False(t, u.isLogExcludedBridgeEvent(brCfg, &bridge.Event{
+			Type: "channel_remove",
+			Data: &bridge.ChannelRemoveEvent{ChannelID: "ch-flux"},
+		}))
+		assert.False(t, u.isLogExcludedBridgeEvent(brCfg, &bridge.Event{
+			Type: "channel_topic",
+			Data: &bridge.ChannelTopicEvent{ChannelID: "ch-flux", Text: "new topic"},
+		}))
+	})
+
+	t.Run("all nine bridges suppress messages when excluded by channel ID or name", func(t *testing.T) {
+		cases := []struct {
+			protocol  string
+			channelID string
+			ircName   string
+			exclude   string
+		}{
+			{protocol: serviceMattermost, channelID: "mm-ch-1", ircName: "#is-flux-notifications", exclude: "#is-flux-notifications"},
+			{protocol: serviceMatrix, channelID: "!flux:example.org", ircName: "#is-flux-notifications", exclude: "!flux:example.org"},
+			{protocol: serviceGoogleChat, channelID: "spaces/AAAA", ircName: "#is-flux-notifications", exclude: "spaces/AAAA"},
+			{protocol: serviceSignal, channelID: "sig-grp-1", ircName: "#is-flux-notifications", exclude: "sig-grp-1"},
+			{protocol: serviceMastodon, channelID: "mastodon", ircName: "#mastodon", exclude: "#mastodon"},
+			{protocol: serviceWhatsApp, channelID: "120363000@g.us", ircName: "#is-flux-notifications", exclude: "120363000@g.us"},
+			{protocol: serviceSlack, channelID: "C012345", ircName: "#is-flux-notifications", exclude: "C012345"},
+			{protocol: serviceMsTeams, channelID: "19:abc@thread.v2", ircName: "#is-flux-notifications", exclude: "19:abc@thread.v2"},
+			{protocol: serviceRocketChat, channelID: "rc-room-1", ircName: "#is-flux-notifications", exclude: "is-flux-notifications"},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.protocol, func(t *testing.T) {
+				br := &replayTestBridge{
+					protocol: tc.protocol,
+					channels: []*bridge.ChannelInfo{{ID: tc.channelID, Name: strings.TrimPrefix(tc.ircName, "#")}},
+				}
+				tomlCfg := fmt.Sprintf("[%s]\nLogExcludeChannels = [%q]\n", tc.protocol, tc.exclude)
+				u, rc := newRecordingTestUserBridge(t, tomlCfg, br)
+				u.setBridgeLocked(br)
+
+				if srv, ok := u.Srv.(*server); ok {
+					srv.u = u
+				}
+
+				ch := u.Srv.ChannelWithName(tc.channelID, tc.ircName)
+				assert.Equal(t, tc.ircName, ch.String())
+
+				err := ch.Join(u)
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				_ = rc.take()
+
+				var logBuf bytes.Buffer
+
+				l := logrus.New()
+				l.SetOutput(&logBuf)
+				l.SetLevel(logrus.TraceLevel)
+				SetLogger(logrus.NewEntry(l))
+
+				// First message from alice: auto-join JOIN still logs (on non-Mastodon bridges),
+				// while the message PRIVMSG itself is delivered and NOT logged.
+				u.handleChannelMessageEvent(br, 0, &bridge.ChannelMessageEvent{
+					ChannelID:   tc.channelID,
+					ChannelType: "O",
+					Sender:      &bridge.UserInfo{Nick: "alice", Username: "alice", User: "u-alice", Host: "chat.example"},
+					Text:        "noisy channel msg 1 on " + tc.protocol,
+					MessageID:   "m1",
+				})
+				assert.Contains(t, rc.take(), "noisy channel msg 1 on "+tc.protocol)
+				assert.NotContains(t, logBuf.String(), "PRIVMSG")
+				assert.NotContains(t, logBuf.String(), "noisy channel msg 1")
+
+				if tc.protocol != serviceMastodon {
+					assert.Contains(t, logBuf.String(), "JOIN "+tc.ircName)
+				}
+
+				// Subsequent message from already-joined alice produces zero debug/trace log output.
+				logBuf.Reset()
+				u.handleChannelMessageEvent(br, 0, &bridge.ChannelMessageEvent{
+					ChannelID:   tc.channelID,
+					ChannelType: "O",
+					Sender:      &bridge.UserInfo{Nick: "alice", Username: "alice", User: "u-alice", Host: "chat.example"},
+					Text:        "noisy channel msg 2 on " + tc.protocol,
+					MessageID:   "m2",
+				})
+				assert.Contains(t, rc.take(), "noisy channel msg 2 on "+tc.protocol)
+				assert.Empty(t, logBuf.String())
+
+				// System message in the same excluded channel: delivered AND logged.
+				u.handleChannelMessageEvent(br, 0, &bridge.ChannelMessageEvent{
+					ChannelID:   tc.channelID,
+					ChannelType: "O",
+					Sender:      &bridge.UserInfo{Nick: systemUser},
+					Text:        "header updated on " + tc.protocol,
+					MessageID:   "m3",
+				})
+				assert.Contains(t, rc.take(), "header updated on "+tc.protocol)
+				assert.Contains(t, logBuf.String(), "header updated on "+tc.protocol)
+			})
+		}
+	})
+}
