@@ -57,6 +57,7 @@ func (b *trackedStreamBody) Close() error {
 type mastodonStreamTransport struct {
 	api             http.RoundTripper
 	stream          http.RoundTripper
+	sharedTransport bool
 	onStreamConnect func()
 	onStreamEnd     func()
 }
@@ -103,20 +104,14 @@ func (t *mastodonStreamTransport) CloseIdleConnections() {
 		c.CloseIdleConnections()
 	}
 
-	if t.stream != t.api {
+	if !t.sharedTransport {
 		if c, ok := t.stream.(idleCloser); ok {
 			c.CloseIdleConnections()
 		}
 	}
 }
 
-func newBaseMastodonTransport(skipTLSVerify bool, responseHeaderTimeout time.Duration) http.RoundTripper {
-	stdBase, ok := http.DefaultTransport.(*http.Transport)
-	if !ok {
-		// Preserve non-*http.Transport overrides (e.g. test host-rewriting RoundTrippers).
-		return http.DefaultTransport
-	}
-
+func newBaseMastodonTransport(stdBase *http.Transport, skipTLSVerify bool, responseHeaderTimeout time.Duration) *http.Transport {
 	tr := stdBase.Clone()
 	tr.Proxy = http.ProxyFromEnvironment
 	tr.DialContext = (&net.Dialer{
@@ -148,9 +143,23 @@ func newBaseMastodonTransport(skipTLSVerify bool, responseHeaderTimeout time.Dur
 }
 
 func newMastodonTransport(skipTLSVerify bool, onStreamConnect, onStreamEnd func()) http.RoundTripper {
+	base := http.DefaultTransport
+
+	stdBase, ok := base.(*http.Transport)
+	if !ok {
+		// Preserve non-*http.Transport overrides (e.g. test host-rewriting RoundTrippers).
+		return &mastodonStreamTransport{
+			api:             base,
+			stream:          base,
+			sharedTransport: true,
+			onStreamConnect: onStreamConnect,
+			onStreamEnd:     onStreamEnd,
+		}
+	}
+
 	return &mastodonStreamTransport{
-		api:             newBaseMastodonTransport(skipTLSVerify, mastodonAPIResponseTimeout),
-		stream:          newBaseMastodonTransport(skipTLSVerify, mastodonStreamRespTimeout),
+		api:             newBaseMastodonTransport(stdBase, skipTLSVerify, mastodonAPIResponseTimeout),
+		stream:          newBaseMastodonTransport(stdBase, skipTLSVerify, mastodonStreamRespTimeout),
 		onStreamConnect: onStreamConnect,
 		onStreamEnd:     onStreamEnd,
 	}

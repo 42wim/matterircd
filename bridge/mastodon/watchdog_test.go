@@ -20,15 +20,37 @@ import (
 )
 
 type fakeIdleCloserTransport struct {
+	fn     func(*http.Request) (*http.Response, error)
+	calls  atomic.Int32
 	closed atomic.Int32
 }
 
-func (f *fakeIdleCloserTransport) RoundTrip(*http.Request) (*http.Response, error) {
+func (f *fakeIdleCloserTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	f.calls.Add(1)
+
+	if f.fn != nil {
+		return f.fn(req)
+	}
+
 	return nil, http.ErrNotSupported
 }
 
 func (f *fakeIdleCloserTransport) CloseIdleConnections() {
 	f.closed.Add(1)
+}
+
+type nonComparableIdleCloserTransport struct {
+	closeFn func()
+}
+
+func (n nonComparableIdleCloserTransport) RoundTrip(*http.Request) (*http.Response, error) {
+	return nil, http.ErrNotSupported
+}
+
+func (n nonComparableIdleCloserTransport) CloseIdleConnections() {
+	if n.closeFn != nil {
+		n.closeFn()
+	}
 }
 
 func assertTunedMastodonHTTPTransport(t *testing.T, rt http.RoundTripper, wantRespTimeout time.Duration) *http.Transport {
@@ -123,6 +145,95 @@ func TestNewMastodonTransportPreservesCustomDefaultTransport(t *testing.T) {
 
 	if custom.closed.Load() != 1 {
 		t.Fatalf("expected shared custom transport closed once, got %d", custom.closed.Load())
+	}
+
+	// Non-comparable value-type custom RoundTripper does not panic in CloseIdleConnections.
+	var nonComparableClosed atomic.Int32
+
+	http.DefaultTransport = nonComparableIdleCloserTransport{
+		closeFn: func() { nonComparableClosed.Add(1) },
+	}
+
+	ncRT, ok := newMastodonTransport(false, nil, nil).(*mastodonStreamTransport)
+	if !ok {
+		t.Fatal("expected *mastodonStreamTransport for non-comparable DefaultTransport")
+	}
+
+	if !ncRT.sharedTransport {
+		t.Fatal("expected sharedTransport=true for custom http.DefaultTransport")
+	}
+
+	ncRT.CloseIdleConnections()
+
+	if nonComparableClosed.Load() != 1 {
+		t.Fatalf("expected non-comparable custom transport closed once, got %d", nonComparableClosed.Load())
+	}
+}
+
+func roundTripTestRequest(t *testing.T, rt http.RoundTripper, rawURL string) *http.Response {
+	t.Helper()
+
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, rawURL, nil)
+	if err != nil {
+		t.Fatalf("build request %s: %v", rawURL, err)
+	}
+
+	resp, err := rt.RoundTrip(req)
+	if err != nil {
+		t.Fatalf("RoundTrip %s failed: %v", rawURL, err)
+	}
+
+	return resp
+}
+
+func TestMastodonStreamTransportRoutesAPIAndStream(t *testing.T) {
+	okResp := func(*http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Body:       http.NoBody,
+		}, nil
+	}
+
+	var (
+		connected atomic.Int32
+		ended     atomic.Int32
+	)
+
+	apiRT := &fakeIdleCloserTransport{fn: okResp}
+	streamRT := &fakeIdleCloserTransport{fn: okResp}
+	rt := &mastodonStreamTransport{
+		api:             apiRT,
+		stream:          streamRT,
+		onStreamConnect: func() { connected.Add(1) },
+		onStreamEnd:     func() { ended.Add(1) },
+	}
+
+	apiResp := roundTripTestRequest(t, rt, "https://mastodon.example/api/v1/instance")
+
+	err := apiResp.Body.Close()
+	if err != nil {
+		t.Fatalf("close api body: %v", err)
+	}
+
+	if apiRT.calls.Load() != 1 || streamRT.calls.Load() != 0 || connected.Load() != 0 || ended.Load() != 0 {
+		t.Fatalf("unexpected api routing: api=%d stream=%d connected=%d ended=%d",
+			apiRT.calls.Load(), streamRT.calls.Load(), connected.Load(), ended.Load())
+	}
+
+	streamResp := roundTripTestRequest(t, rt, "https://streaming.mastodon.example/api/v1/streaming/user")
+
+	if apiRT.calls.Load() != 1 || streamRT.calls.Load() != 1 || connected.Load() != 1 || ended.Load() != 0 {
+		t.Fatalf("unexpected stream routing before close: api=%d stream=%d connected=%d ended=%d",
+			apiRT.calls.Load(), streamRT.calls.Load(), connected.Load(), ended.Load())
+	}
+
+	err = streamResp.Body.Close()
+	if err != nil {
+		t.Fatalf("close stream body: %v", err)
+	}
+
+	if ended.Load() != 1 {
+		t.Fatalf("expected onStreamEnd called once on stream close, got %d", ended.Load())
 	}
 }
 
