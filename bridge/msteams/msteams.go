@@ -522,12 +522,22 @@ func (m *MSTeams) sendLogoutEvent(ctx context.Context) {
 	}
 }
 
-func (m *MSTeams) Ping(ctx context.Context, _ ...string) error {
+func (m *MSTeams) Ping(ctx context.Context, proto ...string) error {
 	if m.mc == nil {
 		return errors.New("client not initialized")
 	}
 
-	return m.mc.Ping(ctx)
+	protocol := "ws"
+	if len(proto) > 0 && proto[0] != "" {
+		protocol = strings.ToLower(proto[0])
+	}
+
+	switch protocol {
+	case "http", "rest":
+		return m.mc.HttpPing(ctx)
+	default:
+		return m.mc.WsPing(ctx)
+	}
 }
 
 func (m *MSTeams) NormalizePostID(msgID string) string {

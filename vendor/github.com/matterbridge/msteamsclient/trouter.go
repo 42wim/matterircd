@@ -25,16 +25,34 @@ import (
 )
 
 const (
-	trouterKeepaliveInterval = 45 * time.Second
-	trouterStableDuration    = 30 * time.Second
-	trouterReadTimeout       = 90 * time.Second
-	trouterWriteTimeout      = 15 * time.Second
-	trouterPollInterval      = 10 * time.Second
-	trouterMaxConsecFailures = 3
-	edgeRegistrarURL         = "https://edge.skype.com/registrar/prod/v2/registrations"
-	workRegistrarURL         = "https://teams.microsoft.com/registrar/prod/V2/registrations"
-	trouterRegistrationTTL   = 86400
+	trouterMinHeartbeatInterval = 15 * time.Second
+	trouterMaxHeartbeatInterval = 30 * time.Second
+	trouterKeepaliveInterval    = 45 * time.Second
+	trouterStableDuration       = 30 * time.Second
+	trouterReadTimeout          = 75 * time.Second
+	trouterWriteTimeout         = 15 * time.Second
+	trouterPollInterval         = 10 * time.Second
+	trouterMaxConsecFailures    = 3
+	edgeRegistrarURL            = "https://edge.skype.com/registrar/prod/v2/registrations"
+	workRegistrarURL            = "https://teams.microsoft.com/registrar/prod/V2/registrations"
+	trouterRegistrationTTL      = 86400
 )
+
+var errTrouterClosed = errors.New("msteamsclient: trouter websocket closed")
+
+func trouterHeartbeatInterval(heartbeatSec int) time.Duration {
+	d := time.Duration(heartbeatSec/2) * time.Second
+
+	return min(max(d, trouterMinHeartbeatInterval), trouterMaxHeartbeatInterval)
+}
+
+func trouterReadDeadline(heartbeatSec int) time.Duration {
+	hb := trouterHeartbeatInterval(heartbeatSec)
+
+	// Allow two missed heartbeat pings plus a 15s grace window so half-open
+	// sockets are detected in <=75s even when Trouter advertises heartbeat=180s.
+	return min(max(hb*2+15*time.Second, 45*time.Second), trouterReadTimeout)
+}
 
 type trouterAllocResponse struct {
 	CCID          string            `json:"ccid"`
@@ -520,12 +538,10 @@ func (c *Client) trouterKeepaliveLoop(ctx context.Context, sess *trouterSession)
 	activeTicker := time.NewTicker(trouterKeepaliveInterval)
 	defer activeTicker.Stop()
 
-	hbInterval := max(time.Duration(sess.heartbeatSec/2)*time.Second, 15*time.Second)
+	hbInterval := trouterHeartbeatInterval(sess.heartbeatSec)
 
 	hbTicker := time.NewTicker(hbInterval)
 	defer hbTicker.Stop()
-
-	pingSeq := 0
 
 	for {
 		select {
@@ -539,7 +555,7 @@ func (c *Client) trouterKeepaliveLoop(ctx context.Context, sess *trouterSession)
 				return
 			}
 
-			pingSeq++
+			pingSeq := c.wsPingSeq.Add(1)
 			pingFrame := fmt.Sprintf(`5:%d+::{"name":"ping"}`, pingSeq)
 
 			err := c.writeWSFrame(sess.wsConn, pingFrame)
@@ -563,7 +579,7 @@ func (c *Client) trouterKeepaliveLoop(ctx context.Context, sess *trouterSession)
 }
 
 func (c *Client) readTrouterLoop(ctx context.Context, sess *trouterSession) error {
-	readTimeout := max(trouterReadTimeout, time.Duration(sess.heartbeatSec*2)*time.Second)
+	readTimeout := trouterReadDeadline(sess.heartbeatSec)
 
 	for {
 		if ctx.Err() != nil {
@@ -639,6 +655,7 @@ func (c *Client) handleSocketIOFrame(sess *trouterSession, frame string) error {
 		return nil
 	case "6":
 		c.logger.Tracef("Trouter ack frame: %s", frame)
+		c.resolveWsPing(data)
 
 		return nil
 	default:
@@ -1219,8 +1236,115 @@ func (c *Client) closeWS(target *websocket.Conn) {
 	c.wsConnected.Store(false)
 	c.wsMu.Unlock()
 
+	c.failWsPingWaiters(errTrouterClosed)
+
 	if conn != nil {
 		_ = conn.Close()
+	}
+}
+
+// WsPing sends a live Socket.IO ping frame over the active Trouter WebSocket
+// and waits for the matching ack frame (or context cancellation / disconnect).
+func (c *Client) WsPing(ctx context.Context) error {
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+
+	c.wsMu.RLock()
+	conn := c.wsConn
+	c.wsMu.RUnlock()
+
+	if conn == nil || !c.wsConnected.Load() || c.sessionExpired.Load() {
+		return errors.New("msteamsclient: websocket not connected")
+	}
+
+	seq := strconv.FormatUint(c.wsPingSeq.Add(1), 10)
+	ch := make(chan error, 1)
+
+	c.wsPingMu.Lock()
+	if c.wsPingWaiters == nil {
+		c.wsPingWaiters = make(map[string]chan error)
+	}
+
+	c.wsPingWaiters[seq] = ch
+	c.wsPingMu.Unlock()
+
+	cleanup := func() {
+		c.wsPingMu.Lock()
+		delete(c.wsPingWaiters, seq)
+		c.wsPingMu.Unlock()
+	}
+
+	// Re-check after registering waiter so a concurrent closeWS/claimSuspendWS
+	// cannot slip between the initial check and waiter registration.
+	if !c.isCurrentWS(conn) {
+		cleanup()
+
+		return errors.New("msteamsclient: websocket not connected")
+	}
+
+	start := time.Now()
+	pingFrame := fmt.Sprintf(`5:%s+::{"name":"ping"}`, seq)
+
+	err := c.writeWSFrame(conn, pingFrame)
+	if err != nil {
+		cleanup()
+
+		return err
+	}
+
+	select {
+	case pingErr := <-ch:
+		if pingErr == nil && c.apiLogger != nil {
+			c.apiLogger.Warnf("WsPing (%s)", time.Since(start).Round(time.Millisecond))
+		}
+
+		return pingErr
+	case <-ctx.Done():
+		cleanup()
+
+		return ctx.Err()
+	}
+}
+
+func (c *Client) resolveWsPing(ackData string) {
+	ackID := ackData
+	if before, _, ok := strings.Cut(ackData, "+"); ok {
+		ackID = before
+	}
+
+	if ackID == "" {
+		return
+	}
+
+	c.wsPingMu.Lock()
+
+	ch, ok := c.wsPingWaiters[ackID]
+	if ok {
+		delete(c.wsPingWaiters, ackID)
+	}
+
+	c.wsPingMu.Unlock()
+
+	if ok {
+		select {
+		case ch <- nil:
+		default:
+		}
+	}
+}
+
+func (c *Client) failWsPingWaiters(err error) {
+	c.wsPingMu.Lock()
+	waiters := c.wsPingWaiters
+	c.wsPingWaiters = make(map[string]chan error)
+	c.wsPingMu.Unlock()
+
+	for _, ch := range waiters {
+		select {
+		case ch <- err:
+		default:
+		}
 	}
 }
 
