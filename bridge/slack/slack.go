@@ -1925,10 +1925,25 @@ func (s *Slack) handleSlackConnectionEvent(ctx context.Context, data any) {
 	case *slack.IncomingEventError:
 		logger.Warnf("slack RTM incoming event error: %v", ev.ErrorObj)
 	case *slack.UnmarshallingErrorEvent:
-		logger.Debugf("slack RTM unmarshalling error: %v", ev.ErrorObj)
+		logSlackUnmarshallingError(ev)
 	case *slack.RateLimitEvent:
 		logger.Warn("slack RTM rate limit warning")
 	}
+}
+
+func logSlackUnmarshallingError(ev *slack.UnmarshallingErrorEvent) {
+	if ev == nil || !logger.Logger.IsLevelEnabled(logrus.DebugLevel) {
+		return
+	}
+
+	unmapped, ok := errors.AsType[*slack.UnmappedError](ev.ErrorObj)
+	if ok && unmapped != nil && len(unmapped.RawEvent) > 0 {
+		logger.Debugf("slack RTM unmarshalling error: %v: %s", ev.ErrorObj, string(unmapped.RawEvent))
+
+		return
+	}
+
+	logger.Debugf("slack RTM unmarshalling error: %v", ev.ErrorObj)
 }
 
 func (s *Slack) handleSlackTyping(ctx context.Context, ev *slack.UserTypingEvent) {

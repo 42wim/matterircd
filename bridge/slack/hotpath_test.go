@@ -1,6 +1,7 @@
 package slack
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -21,6 +22,7 @@ import (
 	"github.com/gorilla/websocket"
 	lru "github.com/hashicorp/golang-lru/v2"
 	"github.com/matterbridge/slackclient"
+	"github.com/sirupsen/logrus"
 	"github.com/slack-go/slack"
 	"github.com/spf13/pflag"
 	"github.com/stretchr/testify/assert"
@@ -1171,4 +1173,48 @@ func TestSlackUserDetailsIncludesPhone(t *testing.T) {
 	assert.Empty(t, botDetails.Phone)
 	assert.Empty(t, botDetails.Position)
 	assert.Equal(t, "https://example.com/bot.png", botDetails.Photo)
+}
+
+func TestLogSlackUnmarshallingError(t *testing.T) {
+	origOut := logger.Logger.Out
+	origLevel := logger.Logger.GetLevel()
+
+	t.Cleanup(func() {
+		logger.Logger.SetOutput(origOut)
+		logger.Logger.SetLevel(origLevel)
+	})
+
+	var buf bytes.Buffer
+
+	logger.Logger.SetOutput(&buf)
+	logger.Logger.SetLevel(logrus.DebugLevel)
+
+	raw := json.RawMessage(`{"type":"clear_megaphone_notification","id":"M123"}`)
+	unmappedErr := slack.NewUnmappedError("RTM Error", "clear_megaphone_notification", raw)
+
+	var s Slack
+
+	s.handleSlackConnectionEvent(t.Context(), &slack.UnmarshallingErrorEvent{ErrorObj: unmappedErr})
+	assert.Contains(t, buf.String(), `slack RTM unmarshalling error: RTM Error: Received unmapped event "clear_megaphone_notification": {"type":"clear_megaphone_notification","id":"M123"}`)
+
+	buf.Reset()
+
+	emptyRawErr := slack.NewUnmappedError("RTM Error", "user_interaction_changed", nil)
+	logSlackUnmarshallingError(&slack.UnmarshallingErrorEvent{ErrorObj: emptyRawErr})
+	assert.Contains(t, buf.String(), `slack RTM unmarshalling error: RTM Error: Received unmapped event "user_interaction_changed"`)
+	assert.NotContains(t, buf.String(), `"user_interaction_changed": `)
+
+	buf.Reset()
+
+	logSlackUnmarshallingError(&slack.UnmarshallingErrorEvent{ErrorObj: errors.New("bad json")})
+	assert.Contains(t, buf.String(), "slack RTM unmarshalling error: bad json")
+
+	buf.Reset()
+
+	logSlackUnmarshallingError(nil)
+	assert.Empty(t, buf.String())
+
+	logger.Logger.SetLevel(logrus.InfoLevel)
+	logSlackUnmarshallingError(&slack.UnmarshallingErrorEvent{ErrorObj: unmappedErr})
+	assert.Empty(t, buf.String())
 }
