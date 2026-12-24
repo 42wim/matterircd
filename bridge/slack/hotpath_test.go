@@ -1250,3 +1250,54 @@ func TestLogSlackUnmarshallingError(t *testing.T) {
 	logSlackUnmarshallingError(entry, &slack.UnmarshallingErrorEvent{ErrorObj: unmappedErr})
 	assert.Empty(t, buf.String())
 }
+
+func TestSlackLogExcludeUsers(t *testing.T) {
+	cfg := loadTestSlackConfig(t, "[slack]\nLogExcludeUsers = [\"is-flux-bot\", \"U_NOISY_ID\"]\n")
+
+	s := &Slack{
+		cfg: cfg,
+		nickByUser: map[string]string{
+			"U_FLUX": "is-flux-bot",
+			"U_GOOD": "alice",
+		},
+	}
+
+	assert.True(t, s.isLogExcludedRTMEvent(slack.RTMEvent{
+		Data: &slack.MessageEvent{Msg: slack.Msg{User: "U_FLUX", Text: "noise"}},
+	}))
+	assert.True(t, s.isLogExcludedRTMEvent(slack.RTMEvent{
+		Data: &slack.MessageEvent{Msg: slack.Msg{Username: "IS-FLUX-BOT", Text: "bot noise"}},
+	}))
+	assert.True(t, s.isLogExcludedRTMEvent(slack.RTMEvent{
+		Data: &slack.MessageEvent{SubMessage: &slack.Msg{User: "U_NOISY_ID"}},
+	}))
+	assert.True(t, s.isLogExcludedRTMEvent(slack.RTMEvent{
+		Data: &slack.ReactionAddedEvent{User: "U_FLUX"},
+	}))
+	assert.True(t, s.isLogExcludedRTMEvent(slack.RTMEvent{
+		Data: &slack.StarAddedEvent{User: "U_NOISY_ID"},
+	}))
+	assert.False(t, s.isLogExcludedRTMEvent(slack.RTMEvent{
+		Data: &slack.MessageEvent{Msg: slack.Msg{User: "U_GOOD", Text: "hello"}},
+	}))
+
+	prevLogger := logger
+
+	var logBuf bytes.Buffer
+
+	testLog := newLogger()
+	testLog.Logger.SetOutput(&logBuf)
+	testLog.Logger.SetLevel(logrus.DebugLevel)
+	logger = testLog
+
+	t.Cleanup(func() {
+		logger = prevLogger
+	})
+
+	// Excluded user's item event logs nothing; non-excluded user logs normally.
+	s.handleSlackItemEvent(t.Context(), &slack.StarAddedEvent{User: "U_FLUX"})
+	assert.Empty(t, logBuf.String())
+
+	s.handleSlackItemEvent(t.Context(), &slack.StarAddedEvent{User: "U_GOOD"})
+	assert.Contains(t, logBuf.String(), "StarAdded msg")
+}

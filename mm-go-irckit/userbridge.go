@@ -117,6 +117,7 @@ type UserBridge struct {
 	Srv          Server
 	Credentials  bridge.Credentials
 	br           bridge.Bridger
+	activeBridge atomic.Pointer[bridge.Bridger]
 	inprogress   atomic.Bool
 	eventChan    chan *bridge.Event
 	away         atomic.Bool
@@ -408,9 +409,7 @@ func (u *User) handleEventChanFor(ctx context.Context, br bridge.Bridger, eventC
 				return
 			}
 
-			if logger.Level.String() == "trace" {
-				logger.Tracef("eventchan %s", spew.Sdump(event))
-			}
+			u.traceBridgeEvent(br, event)
 
 			if u.shouldShedEvent(eventChan, event) {
 				continue
@@ -1131,7 +1130,9 @@ func (u *User) handleDirectMessageEvent(br bridge.Bridger, sessionGen uint64, ev
 	isNewPost := isNewPostEvent(event.Event)
 
 	if isNewPost && event.MessageID != "" && u.hasDeliveredID(dmKey, event.MessageID) {
-		logger.Debugf("Skipping duplicate direct message %s in %s", event.MessageID, dmKey)
+		if !isLogExcludedUserInfo(br.BridgeConfig(), event.Sender) {
+			logger.Debugf("Skipping duplicate direct message %s in %s", event.MessageID, dmKey)
+		}
 
 		return true
 	}
@@ -1624,7 +1625,10 @@ func (u *User) getMessageChannelUser(br bridge.Bridger, channelID string, sender
 	// if it's another user, let them join
 	if ghost != nil && !ghost.Me && !ch.HasUser(ghost) {
 		if br != nil && br.Protocol() != serviceMastodon {
-			logger.Tracef("User %s is not in channel %s. Joining now", ghost.getNick(), ch.String())
+			if !isLogExcludedUserInfo(br.BridgeConfig(), sender) {
+				logger.Tracef("User %s is not in channel %s. Joining now", ghost.getNick(), ch.String())
+			}
+
 			ch.Join(ghost) //nolint:errcheck
 		}
 	}
@@ -1666,7 +1670,9 @@ func (u *User) handleChannelMessageEvent(br bridge.Bridger, sessionGen uint64, e
 
 	isNewPost := isNewPostEvent(event.Event)
 	if isNewPost && event.MessageID != "" && u.hasDeliveredID(event.ChannelID, event.MessageID) {
-		logger.Debugf("Skipping duplicate channel message %s in %s", event.MessageID, event.ChannelID)
+		if !isLogExcludedUserInfo(br.BridgeConfig(), event.Sender) {
+			logger.Debugf("Skipping duplicate channel message %s in %s", event.MessageID, event.ChannelID)
+		}
 
 		return true
 	}
@@ -1678,7 +1684,9 @@ func (u *User) handleChannelMessageEvent(br bridge.Bridger, sessionGen uint64, e
 		CHANNEL_GROUP                  = "G"
 	*/
 	nick := u.sanitizeUserNick(event.Sender)
-	logger.Tracef("in handleChannelMessageEvent from %s", nick)
+	if !isLogExcludedUserInfo(br.BridgeConfig(), event.Sender) {
+		logger.Tracef("in handleChannelMessageEvent from %s", nick)
+	}
 
 	ch, ghost := u.getMessageChannelUser(br, event.ChannelID, event.Sender)
 
@@ -1990,7 +1998,9 @@ func (u *User) handleFileEvent(br bridge.Bridger, sessionGen uint64, event *brid
 		}
 
 		if event.MessageID != "" && u.hasDeliveredFile(seenKey, event.MessageID, f) {
-			logger.Debugf("Skipping duplicate file %q for message %s in %s", cmp.Or(f.Name, f.URL), event.MessageID, seenKey)
+			if !isLogExcludedUserInfo(brCfg, event.Sender) {
+				logger.Debugf("Skipping duplicate file %q for message %s in %s", cmp.Or(f.Name, f.URL), event.MessageID, seenKey)
+			}
 
 			continue
 		}
@@ -2331,7 +2341,7 @@ func (u *User) handleReactionEvent(br bridge.Bridger, sessionGen uint64, event a
 	}
 
 	if u.hasSharedCfg() && u.sharedCfg().HideReactions {
-		logger.Debug("Not showing reaction: " + text + reaction)
+		debugUnlessExcludedUserInfo(br.BridgeConfig(), sender, "Not showing reaction: "+text+reaction)
 
 		if channelType == "D" || u.hasJoinedChannel(channelID) {
 			u.saveLastViewedAfterFlush(sessionGen, channelID)
@@ -5011,7 +5021,7 @@ func (u *User) teardownPreviousBridge() bool {
 
 	u.eventLoopMutex.Lock()
 	if u.br == prevBr {
-		u.br = nil
+		u.setBridgeLocked(nil)
 	}
 	u.eventLoopMutex.Unlock()
 
@@ -5145,7 +5155,7 @@ func (u *User) loginTo(protocol string) error {
 		u.stopSyncWorkers()
 
 		u.eventLoopMutex.Lock()
-		u.br = nil
+		u.setBridgeLocked(nil)
 		u.eventLoopMutex.Unlock()
 
 		restoreServices()
@@ -5190,7 +5200,7 @@ func (u *User) loginTo(protocol string) error {
 
 		u.eventLoopMutex.Lock()
 		if u.br == br {
-			u.br = nil
+			u.setBridgeLocked(nil)
 		}
 
 		u.lastSync = time.Time{}
@@ -5219,7 +5229,7 @@ func (u *User) loginTo(protocol string) error {
 		return abort(errors.New("login aborted: user disconnected"))
 	}
 
-	u.br = br
+	u.setBridgeLocked(br)
 	u.eventLoopMutex.Unlock()
 
 	u.markConnectedSince(time.Now().Round(0))
@@ -5274,7 +5284,7 @@ func (u *User) logoutFrom(protocol string) error {
 
 		u.eventLoopMutex.Lock()
 		if u.br == br {
-			u.br = nil
+			u.setBridgeLocked(nil)
 		}
 		u.eventLoopMutex.Unlock()
 
@@ -5392,6 +5402,102 @@ func (u *User) prefixContextFor(br bridge.Bridger, channelID, messageID, parentI
 }
 
 // currentBridge returns the bridge we're logged in to, nil when we're not.
+func (u *User) setBridgeLocked(br bridge.Bridger) {
+	u.br = br
+	if br == nil {
+		u.activeBridge.Store(nil)
+	} else {
+		u.activeBridge.Store(&br)
+	}
+}
+
+func (u *User) currentBridgeLockFree() bridge.Bridger {
+	if u == nil || u.UserBridge == nil {
+		return nil
+	}
+
+	if ptr := u.activeBridge.Load(); ptr != nil {
+		return *ptr
+	}
+
+	return nil
+}
+
+func (u *User) traceBridgeEvent(br bridge.Bridger, event *bridge.Event) {
+	if logger.Logger.IsLevelEnabled(logrus.TraceLevel) && !u.isLogExcludedBridgeEvent(bridgeConfigOf(br), event) {
+		logger.Tracef("eventchan %s", spew.Sdump(event))
+	}
+}
+
+func debugUnlessExcludedUserInfo(brCfg *config.BridgeConfig, info *bridge.UserInfo, msg string) {
+	if !isLogExcludedUserInfo(brCfg, info) {
+		logger.Debug(msg)
+	}
+}
+
+func bridgeConfigOf(br bridge.Bridger) *config.BridgeConfig {
+	if br == nil {
+		return nil
+	}
+
+	return br.BridgeConfig()
+}
+
+func isLogExcludedUserInfo(brCfg *config.BridgeConfig, info *bridge.UserInfo) bool {
+	if !brCfg.HasLogExcludeUsers() || info == nil {
+		return false
+	}
+
+	return brCfg.IsLogExcludedUser(info.Nick, info.Username, info.User, info.Ident)
+}
+
+func (u *User) isLogExcludedUserID(brCfg *config.BridgeConfig, userID string) bool {
+	if !brCfg.HasLogExcludeUsers() || userID == "" {
+		return false
+	}
+
+	if brCfg.IsLogExcludedUser(userID) {
+		return true
+	}
+
+	if u != nil && u.Srv != nil {
+		if ghost, ok := u.Srv.HasUserID(userID); ok && ghost != nil {
+			return brCfg.IsLogExcludedUser(ghost.getNick(), ghost.getUsername(), ghost.getIdent())
+		}
+	}
+
+	return false
+}
+
+func (u *User) isLogExcludedBridgeEvent(brCfg *config.BridgeConfig, event *bridge.Event) bool {
+	if !brCfg.HasLogExcludeUsers() || event == nil {
+		return false
+	}
+
+	switch e := event.Data.(type) {
+	case *bridge.ChannelMessageEvent:
+		return isLogExcludedUserInfo(brCfg, e.Sender)
+	case *bridge.DirectMessageEvent:
+		return isLogExcludedUserInfo(brCfg, e.Sender)
+	case *bridge.FileEvent:
+		return isLogExcludedUserInfo(brCfg, e.Sender)
+	case *bridge.ReactionAddEvent:
+		return isLogExcludedUserInfo(brCfg, e.Sender)
+	case *bridge.ReactionRemoveEvent:
+		return isLogExcludedUserInfo(brCfg, e.Sender)
+	case *bridge.TypingEvent:
+		return isLogExcludedUserInfo(brCfg, e.Sender)
+	case *bridge.UserUpdateEvent:
+		return isLogExcludedUserInfo(brCfg, e.User)
+	case *bridge.StatusChangeEvent:
+		return u.isLogExcludedUserID(brCfg, e.UserID)
+	case *bridge.ChannelTopicEvent:
+		return u.isLogExcludedUserID(brCfg, e.UserID)
+	default:
+		return false
+	}
+}
+
 func (u *User) currentBridge() bridge.Bridger {
 	if u == nil || u.UserBridge == nil {
 		return nil
@@ -6418,7 +6524,9 @@ func (u *User) handleTyping(br bridge.Bridger, e *bridge.TypingEvent) {
 		rawCommand = "@+typing=active :" + prefix + " TAGMSG"
 	}
 
-	logger.Tracef("Sending +typing %s: %s: %s", target, nick, rawCommand)
+	if !isLogExcludedUserInfo(br.BridgeConfig(), e.Sender) {
+		logger.Tracef("Sending +typing %s: %s: %s", target, nick, rawCommand)
+	}
 
 	msg := &irc.Message{
 		Command: rawCommand,

@@ -638,9 +638,7 @@ func (m *Mastodon) handleMastodon() {
 				continue
 			}
 
-			if logger.IsLevelEnabled(logger.TraceLevel) {
-				logger.Tracef("handleMastodon %s", spew.Sdump(event))
-			}
+			m.traceMastodonEvent(event)
 
 			if errEv, isErr := event.(*mastodon.ErrorEvent); isErr {
 				if !m.handleErrorEvent(s, errEv.Err) {
@@ -794,12 +792,41 @@ func (m *Mastodon) sendPublicMessage(ghost *bridge.UserInfo, msg, channelID stri
 	}
 }
 
+func (m *Mastodon) traceMastodonEvent(event mastodon.Event) {
+	if logger.IsLevelEnabled(logger.TraceLevel) && !m.isLogExcludedEvent(event) {
+		logger.Tracef("handleMastodon %s", spew.Sdump(event))
+	}
+}
+
+func (m *Mastodon) isLogExcludedAccount(acct *mastodon.Account) bool {
+	if m == nil || m.cfg == nil || acct == nil {
+		return false
+	}
+
+	return m.cfg.Current().Mastodon.Bridge.IsLogExcludedUser(string(acct.ID), acct.Username, acct.Acct)
+}
+
+func (m *Mastodon) isLogExcludedEvent(event mastodon.Event) bool {
+	switch ev := event.(type) {
+	case *mastodon.UpdateEvent:
+		if ev.Status != nil {
+			return m.isLogExcludedAccount(&ev.Status.Account)
+		}
+	case *mastodon.NotificationEvent:
+		if ev.Notification != nil {
+			return m.isLogExcludedAccount(&ev.Notification.Account)
+		}
+	}
+
+	return false
+}
+
 func (m *Mastodon) handleMastodonNotification(event *mastodon.NotificationEvent) {
 	if event.Notification == nil {
 		return
 	}
 
-	if logger.IsLevelEnabled(logger.TraceLevel) {
+	if logger.IsLevelEnabled(logger.TraceLevel) && !m.isLogExcludedAccount(&event.Notification.Account) {
 		logger.Tracef("handleMastodonNotification %s", spew.Sdump(event))
 	}
 }
@@ -865,7 +892,7 @@ func (m *Mastodon) handleMastodonUpdate(event *mastodon.UpdateEvent) {
 		return
 	}
 
-	if logger.IsLevelEnabled(logger.TraceLevel) {
+	if logger.IsLevelEnabled(logger.TraceLevel) && !m.isLogExcludedAccount(&event.Status.Account) {
 		logger.Tracef("handleMastodonUpdate %s", spew.Sdump(event))
 	}
 

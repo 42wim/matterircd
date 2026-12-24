@@ -592,3 +592,65 @@ DisconnectNoticeGrace = "12s"
 	rc = cfg.Current()
 	assert.Equal(t, 12*time.Second, rc.Mastodon.DisconnectNoticeGrace)
 }
+
+func TestLogExcludeUsersConfig(t *testing.T) {
+	cfg, cfgPath := loadTestTOML(t, `[common]
+LogExcludeUsers = ["common-bot"]
+
+[bridge]
+LogExcludeUsers = [" Is-Flux-Bot ", "55n7z5xprfrj5qza7m1rqj7zpe"]
+
+[matrix]
+LogExcludeUsers = []
+
+[slack]
+LogExcludeUsers = ["slack-ci-bot"]
+`)
+
+	rc := cfg.Current()
+
+	// [bridge] overrides [common] and applies to all bridges including Mastodon.
+	assert.True(t, rc.Mattermost.Bridge.HasLogExcludeUsers())
+	assert.True(t, rc.Mattermost.Bridge.IsLogExcludedUser("is-flux-bot"))
+	assert.True(t, rc.Mattermost.Bridge.IsLogExcludedUser("IS-FLUX-BOT"))
+	assert.True(t, rc.Mattermost.Bridge.IsLogExcludedUser("", "55N7Z5XPRFRJ5QZA7M1RQJ7ZPE"))
+	assert.False(t, rc.Mattermost.Bridge.IsLogExcludedUser("is-flux-bot2"))
+	assert.False(t, rc.Mattermost.Bridge.IsLogExcludedUser("flux-bot"))
+	assert.False(t, rc.Mattermost.Bridge.IsLogExcludedUser("common-bot"))
+	assert.True(t, rc.Mastodon.Bridge.IsLogExcludedUser("is-flux-bot"))
+
+	// Explicit empty override clears inherited list; protocol-specific list replaces it.
+	assert.False(t, rc.Matrix.Bridge.HasLogExcludeUsers())
+	assert.False(t, rc.Matrix.Bridge.IsLogExcludedUser("is-flux-bot"))
+	assert.True(t, rc.Slack.Bridge.IsLogExcludedUser("SLACK-CI-BOT"))
+	assert.False(t, rc.Slack.Bridge.IsLogExcludedUser("is-flux-bot"))
+
+	// Whitespace-only entries are ignored cleanly on reload.
+	writeTestFile(t, cfgPath, `[bridge]
+LogExcludeUsers = ["   "]
+
+[mattermost]
+LogExcludeUsers = ["reloaded-bot"]
+`)
+
+	err := cfg.Reload()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	rc = cfg.Current()
+	assert.False(t, rc.Slack.Bridge.HasLogExcludeUsers())
+	assert.False(t, rc.Slack.Bridge.IsLogExcludedUser("slack-ci-bot"))
+	assert.True(t, rc.Mattermost.Bridge.IsLogExcludedUser("reloaded-bot"))
+	assert.False(t, rc.Mattermost.Bridge.IsLogExcludedUser("is-flux-bot"))
+
+	// Struct-literal fallback (without buildBridgeConfig) and nil receiver are safe.
+	var nilCfg *BridgeConfig
+	assert.False(t, nilCfg.HasLogExcludeUsers())
+	assert.False(t, nilCfg.IsLogExcludedUser("is-flux-bot"))
+
+	literal := &BridgeConfig{LogExcludeUsers: []string{" AlertBot "}}
+	assert.True(t, literal.HasLogExcludeUsers())
+	assert.True(t, literal.IsLogExcludedUser("alertbot"))
+	assert.False(t, literal.IsLogExcludedUser("alertbot2"))
+}

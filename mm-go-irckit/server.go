@@ -741,7 +741,7 @@ func (s *server) Quit(u *User, message string) {
 
 		u.eventLoopMutex.Lock()
 		if u.br == br {
-			u.br = nil
+			u.setBridgeLocked(nil)
 		}
 		u.eventLoopMutex.Unlock()
 	}

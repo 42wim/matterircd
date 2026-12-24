@@ -743,7 +743,7 @@ func (u *User) processOutboundWrite(item *outboundWrite, batchErr error, bf buff
 		u.setWriteDeadline()
 	}
 
-	logOutboundMessage(msg)
+	u.logOutboundMessage(msg)
 
 	err := bf.EncodeBuffered(msg)
 	if err != nil {
@@ -786,7 +786,7 @@ func (u *User) recordWriteErr(err error) {
 
 func (u *User) writeDirectSanitized(msg *irc.Message) error {
 	u.setWriteDeadline()
-	logOutboundMessage(msg)
+	u.logOutboundMessage(msg)
 
 	err := u.Conn.Encode(msg)
 	u.recordWriteErr(err)
@@ -1135,7 +1135,7 @@ func (u *User) encodeSyncBuffered(bf bufferedFlusher, msgs []*irc.Message) error
 
 		u.encodeMsg = *msg
 		u.encodeMsg.Trailing = sanitizeIRCTrailing(strings.TrimRight(u.encodeMsg.Trailing, " \t\r\n"))
-		logOutboundMessage(&u.encodeMsg)
+		u.logOutboundMessage(&u.encodeMsg)
 
 		err := bf.EncodeBuffered(&u.encodeMsg)
 		if err != nil {
@@ -1190,7 +1190,7 @@ func (u *User) encodeLines(base irc.Message, text string, isAction bool) error {
 		case bf != nil:
 			u.encodeMsg = base
 			u.encodeMsg.Trailing = sanitizeIRCTrailing(strings.TrimRight(u.encodeMsg.Trailing, " \t\r\n"))
-			logOutboundMessage(&u.encodeMsg)
+			u.logOutboundMessage(&u.encodeMsg)
 			err = bf.EncodeBuffered(&u.encodeMsg)
 		default:
 			u.encodeMsg = base
@@ -1220,9 +1220,72 @@ func (u *User) setWriteDeadline() {
 	}
 }
 
-func logOutboundMessage(msg *irc.Message) {
+// outboundMessageSender extracts the sender nick and user/ident from an outbound IRC message,
+// handling both standard msg.Prefix and IRCv3 tagged commands ("@tags :nick!user@host CMD").
+func outboundMessageSender(msg *irc.Message) (string, string) {
+	if msg == nil {
+		return "", ""
+	}
+
+	if msg.Prefix != nil {
+		return msg.Name, msg.User
+	}
+
+	if !strings.HasPrefix(msg.Command, "@") {
+		return "", ""
+	}
+
+	sp := strings.IndexByte(msg.Command, ' ')
+	if sp < 0 || sp+2 >= len(msg.Command) || msg.Command[sp+1] != ':' {
+		return "", ""
+	}
+
+	rawPrefix, _, _ := strings.Cut(msg.Command[sp+2:], " ")
+	bang := strings.IndexByte(rawPrefix, '!')
+	at := strings.IndexByte(rawPrefix, '@')
+
+	switch {
+	case bang > 0 && at > bang:
+		return rawPrefix[:bang], rawPrefix[bang+1 : at]
+	case bang > 0:
+		return rawPrefix[:bang], rawPrefix[bang+1:]
+	case at > 0:
+		return rawPrefix[:at], ""
+	default:
+		return rawPrefix, ""
+	}
+}
+
+func (u *User) isLogExcludedOutbound(msg *irc.Message) bool {
+	br := u.currentBridgeLockFree()
+	if br == nil {
+		return false
+	}
+
+	brCfg := br.BridgeConfig()
+	if !brCfg.HasLogExcludeUsers() {
+		return false
+	}
+
+	nick, user := outboundMessageSender(msg)
+	if nick == "" && user == "" {
+		return false
+	}
+
+	if baseNick, _, hasChan := strings.Cut(nick, "/#"); hasChan {
+		return brCfg.IsLogExcludedUser(nick, baseNick, user)
+	}
+
+	return brCfg.IsLogExcludedUser(nick, user)
+}
+
+func (u *User) logOutboundMessage(msg *irc.Message) {
 	// msg.String() and isSensitiveServiceMsg() allocate, skip them when nobody reads the log.
 	if !logger.Logger.IsLevelEnabled(logrus.DebugLevel) {
+		return
+	}
+
+	if u.isLogExcludedOutbound(msg) {
 		return
 	}
 
@@ -1249,7 +1312,7 @@ func (u *User) encodeLocked(msg *irc.Message) error {
 	msg.Trailing = sanitizeIRCTrailing(strings.TrimRight(msg.Trailing, " \t\r\n"))
 
 	u.setWriteDeadline()
-	logOutboundMessage(msg)
+	u.logOutboundMessage(msg)
 
 	return u.Conn.Encode(msg)
 }

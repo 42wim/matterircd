@@ -388,6 +388,9 @@ gops = false
 # Override client API call log level (e.g. "trace", "debug", "info", "warn", "error";
 # default "", uses "error", or "trace"/"warn" when profiling = true with trace/debug)
 #ClientAPILogLevel = ""
+# Exclude debug/trace logging for specific noisy users (case-insensitive exact match against
+# nick, username, user ID, or webhook override_username; warnings/errors are still logged). (default [])
+#LogExcludeUsers = ["is-flux-bot"]
 
 
 ##################################

@@ -271,7 +271,7 @@ func newTestUserBridge(t *testing.T, tomlContent string, br *replayTestBridge) (
 	u.User = testBridgeUser
 	u.Nick = testBridgeUser
 	u.Me = true
-	u.br = br
+	u.setBridgeLocked(br)
 	u.loginReady.Store(true)
 
 	t.Cleanup(func() {
@@ -6686,5 +6686,152 @@ func TestDisconnectGraceWindowPresenceInitialBlipAndEdgeCases(t *testing.T) {
 		assert.Contains(t, out, ":Mastodon NOTICE * :*** Reconnected to Mastodon (was up 5h23m, down ")
 		assert.NotContains(t, out, "starting channel synchronization")
 		assert.NotContains(t, out, "channel synchronization completed")
+	})
+}
+
+func TestLogExcludeUsersOutboundAndEvents(t *testing.T) {
+	t.Run("outboundMessageSender parses standard and IRCv3 tagged prefixes", func(t *testing.T) {
+		nick, user := outboundMessageSender(&irc.Message{
+			Prefix:  &irc.Prefix{Name: "is-flux-bot", User: "55n7z5xprfrj5qza7m1rqj7zpe", Host: "chat.example"},
+			Command: irc.PRIVMSG,
+		})
+		assert.Equal(t, "is-flux-bot", nick)
+		assert.Equal(t, "55n7z5xprfrj5qza7m1rqj7zpe", user)
+
+		nick, user = outboundMessageSender(&irc.Message{
+			Command: "@time=2026-12-25T00:00:00.000Z :is-flux-bot!55n7z5xprfrj5qza7m1rqj7zpe@chat.example PRIVMSG",
+		})
+		assert.Equal(t, "is-flux-bot", nick)
+		assert.Equal(t, "55n7z5xprfrj5qza7m1rqj7zpe", user)
+
+		nick, user = outboundMessageSender(&irc.Message{
+			Command: "@+typing=active :is-flux-bot!55n7z5xprfrj5qza7m1rqj7zpe@chat.example TAGMSG",
+		})
+		assert.Equal(t, "is-flux-bot", nick)
+		assert.Equal(t, "55n7z5xprfrj5qza7m1rqj7zpe", user)
+
+		nick, user = outboundMessageSender(&irc.Message{
+			Command: "@time=2026-12-25T00:00:00.000Z :bot@chat.example PRIVMSG",
+		})
+		assert.Equal(t, "bot", nick)
+		assert.Empty(t, user)
+
+		nick, user = outboundMessageSender(&irc.Message{
+			Command: "@time=2026-12-25T00:00:00.000Z PRIVMSG",
+		})
+		assert.Empty(t, nick)
+		assert.Empty(t, user)
+	})
+
+	t.Run("suppresses excluded outbound and eventchan logs while keeping delivery", func(t *testing.T) {
+		br := &replayTestBridge{protocol: serviceMattermost}
+		u, rc := newRecordingTestUserBridge(t, "[mattermost]\nLogExcludeUsers = [\"is-flux-bot\", \"bot/matrix.org\"]\n", br)
+		u.setBridgeLocked(br)
+
+		var logBuf bytes.Buffer
+
+		l := logrus.New()
+		l.SetOutput(&logBuf)
+		l.SetLevel(logrus.TraceLevel)
+		SetLogger(logrus.NewEntry(l))
+
+		// Standard channel PRIVMSG from excluded nick is delivered but not logged.
+		err := u.Encode(&irc.Message{
+			Prefix:   &irc.Prefix{Name: "is-flux-bot", User: "55n7z5xprfrj5qza7m1rqj7zpe", Host: "chat.example"},
+			Command:  irc.PRIVMSG,
+			Params:   []string{"#ops"},
+			Trailing: "noisy flux log",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		assert.Contains(t, rc.take(), "noisy flux log")
+		assert.Empty(t, logBuf.String())
+
+		// &messages decorated nick ("is-flux-bot/#ops") and Matrix remote nick ("bot/matrix.org/#room") are suppressed.
+		err = u.Encode(&irc.Message{
+			Prefix:   &irc.Prefix{Name: "is-flux-bot/#ops", User: "is-flux-bot/#ops", Host: "matterircd"},
+			Command:  irc.PRIVMSG,
+			Params:   []string{"&messages"},
+			Trailing: "unjoined noisy log",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		assert.Contains(t, rc.take(), "unjoined noisy log")
+
+		err = u.Encode(&irc.Message{
+			Prefix:   &irc.Prefix{Name: "bot/matrix.org/#room:matrix.org", User: "bot/matrix.org/#room:matrix.org", Host: "matterircd"},
+			Command:  irc.PRIVMSG,
+			Params:   []string{"&messages"},
+			Trailing: "matrix noisy log",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		assert.Contains(t, rc.take(), "matrix noisy log")
+
+		// IRCv3 server-time and +typing TAGMSG from excluded user are suppressed.
+		err = u.Encode(&irc.Message{
+			Command:  "@time=2026-12-25T00:00:00.000Z :IS-FLUX-BOT!55n7z5xprfrj5qza7m1rqj7zpe@chat.example PRIVMSG",
+			Params:   []string{"#ops"},
+			Trailing: "server-time noisy log",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		assert.Contains(t, rc.take(), "server-time noisy log")
+
+		err = u.Encode(&irc.Message{
+			Command: "@+typing=active :is-flux-bot!55n7z5xprfrj5qza7m1rqj7zpe@chat.example TAGMSG",
+			Params:  []string{"#ops"},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		assert.Contains(t, rc.take(), "TAGMSG")
+		assert.Empty(t, logBuf.String())
+
+		// Non-excluded user is logged normally.
+		err = u.Encode(&irc.Message{
+			Prefix:   &irc.Prefix{Name: "alice", User: "u-alice", Host: "chat.example"},
+			Command:  irc.PRIVMSG,
+			Params:   []string{"#ops"},
+			Trailing: "hello from alice",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		assert.Contains(t, rc.take(), "hello from alice")
+		assert.Contains(t, logBuf.String(), "hello from alice")
+
+		// Bridge event helper matches sender info and cached ghost user IDs.
+		brCfg := br.BridgeConfig()
+		botGhost := u.createUserFromInfo(&bridge.UserInfo{
+			Nick:     "is-flux-bot",
+			Username: "is-flux-bot",
+			User:     "55n7z5xprfrj5qza7m1rqj7zpe",
+			Host:     "chat.example",
+		})
+		assert.NotNil(t, botGhost)
+
+		assert.True(t, u.isLogExcludedBridgeEvent(brCfg, &bridge.Event{
+			Type: "channel_message",
+			Data: &bridge.ChannelMessageEvent{Sender: &bridge.UserInfo{Nick: "is-flux-bot", User: "55n7z5xprfrj5qza7m1rqj7zpe"}},
+		}))
+		assert.True(t, u.isLogExcludedBridgeEvent(brCfg, &bridge.Event{
+			Type: "status_change",
+			Data: &bridge.StatusChangeEvent{UserID: "55n7z5xprfrj5qza7m1rqj7zpe", Status: "online"},
+		}))
+		assert.False(t, u.isLogExcludedBridgeEvent(brCfg, &bridge.Event{
+			Type: "channel_message",
+			Data: &bridge.ChannelMessageEvent{Sender: &bridge.UserInfo{Nick: "alice", User: "u-alice"}},
+		}))
 	})
 }

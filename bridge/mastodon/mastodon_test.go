@@ -1,6 +1,7 @@
 package mastodon
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -15,6 +16,7 @@ import (
 	"github.com/42wim/matterircd/bridge"
 	"github.com/42wim/matterircd/config"
 	"github.com/mattn/go-mastodon"
+	logger "github.com/sirupsen/logrus"
 	"github.com/spf13/pflag"
 	"github.com/stretchr/testify/assert"
 )
@@ -489,4 +491,69 @@ func TestMastodonPing(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected error for logged-out Mastodon bridge")
 	}
+}
+
+func TestMastodonLogExcludeUsers(t *testing.T) {
+	cfgPath := filepath.Join(t.TempDir(), "matterircd.toml")
+
+	err := os.WriteFile(cfgPath, []byte("[mastodon]\nLogExcludeUsers = [\"noisy-bot\", \"bot@remote.example\"]\n"), 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := config.Load(cfgPath, pflag.NewFlagSet("test", pflag.ContinueOnError))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	evCh := make(chan *bridge.Event, 4)
+	m := &Mastodon{
+		cfg:        cfg,
+		eventChan:  evCh,
+		serverHost: "mastodon.example",
+	}
+
+	prevOut := logger.StandardLogger().Out
+	prevLevel := logger.GetLevel()
+
+	var logBuf bytes.Buffer
+
+	logger.SetOutput(&logBuf)
+	logger.SetLevel(logger.TraceLevel)
+	t.Cleanup(func() {
+		logger.SetOutput(prevOut)
+		logger.SetLevel(prevLevel)
+	})
+
+	excludedEv := &mastodon.UpdateEvent{
+		Status: &mastodon.Status{
+			Account: mastodon.Account{ID: "99", Username: "noisy-bot", Acct: "noisy-bot"},
+			Content: "<p>noisy toot</p>",
+		},
+	}
+	assert.True(t, m.isLogExcludedEvent(excludedEv))
+	m.handleMastodonUpdate(excludedEv)
+	assert.Empty(t, logBuf.String())
+	assert.Len(t, evCh, 1)
+	<-evCh
+
+	remoteExcluded := &mastodon.NotificationEvent{
+		Notification: &mastodon.Notification{
+			Account: mastodon.Account{ID: "100", Username: "bot", Acct: "bot@remote.example"},
+		},
+	}
+	assert.True(t, m.isLogExcludedEvent(remoteExcluded))
+	m.handleMastodonNotification(remoteExcluded)
+	assert.Empty(t, logBuf.String())
+
+	normalEv := &mastodon.UpdateEvent{
+		Status: &mastodon.Status{
+			Account: mastodon.Account{ID: "101", Username: "alice", Acct: "alice"},
+			Content: "<p>hello mastodon</p>",
+		},
+	}
+	assert.False(t, m.isLogExcludedEvent(normalEv))
+	m.handleMastodonUpdate(normalEv)
+	assert.Contains(t, logBuf.String(), "handleMastodonUpdate")
+	assert.Len(t, evCh, 1)
 }

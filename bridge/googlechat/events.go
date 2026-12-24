@@ -320,7 +320,9 @@ func (g *GoogleChat) handleTyping(msg *googlechatclient.Message) {
 		parentID = encodeGoogleChatID(msg.Topic)
 	}
 
-	logger.Tracef("Received typing from %s in %s (topic=%s)", sender.Nick, msg.Channel, msg.Topic)
+	if !g.cfg.Current().GoogleChat.Bridge.IsLogExcludedUser(sender.Nick, sender.Username, sender.User, sender.Ident, msg.UserID, msg.Username) {
+		logger.Tracef("Received typing from %s in %s (topic=%s)", sender.Nick, msg.Channel, msg.Topic)
+	}
 
 	g.sendEvent(&bridge.Event{
 		Type: "typing",

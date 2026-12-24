@@ -154,6 +154,88 @@ type BridgeConfig struct {
 	QuoteAuthor   string
 
 	DirectoryURL string
+
+	LogExcludeUsers      []string
+	logExcludeUsersSet   map[string]struct{}
+	logExcludeUsersBuilt bool
+}
+
+func buildLogExcludeUsersSet(users []string) map[string]struct{} {
+	if len(users) == 0 {
+		return nil
+	}
+
+	set := make(map[string]struct{}, len(users))
+
+	for _, u := range users {
+		u = strings.ToLower(strings.TrimSpace(u))
+		if u != "" {
+			set[u] = struct{}{}
+		}
+	}
+
+	if len(set) == 0 {
+		return nil
+	}
+
+	return set
+}
+
+// HasLogExcludeUsers reports whether any users are excluded from debug/trace logging.
+func (c *BridgeConfig) HasLogExcludeUsers() bool {
+	if c == nil {
+		return false
+	}
+
+	if c.logExcludeUsersBuilt {
+		return len(c.logExcludeUsersSet) > 0
+	}
+
+	return len(c.LogExcludeUsers) > 0
+}
+
+// IsLogExcludedUser reports whether any non-empty identifier matches LogExcludeUsers
+// using case-insensitive exact matching.
+func (c *BridgeConfig) IsLogExcludedUser(ids ...string) bool {
+	if c == nil {
+		return false
+	}
+
+	if c.logExcludeUsersBuilt {
+		if len(c.logExcludeUsersSet) == 0 {
+			return false
+		}
+
+		for _, id := range ids {
+			if id == "" {
+				continue
+			}
+
+			if _, ok := c.logExcludeUsersSet[strings.ToLower(id)]; ok {
+				return true
+			}
+		}
+
+		return false
+	}
+
+	if len(c.LogExcludeUsers) == 0 {
+		return false
+	}
+
+	for _, id := range ids {
+		if id == "" {
+			continue
+		}
+
+		for _, entry := range c.LogExcludeUsers {
+			if trimmed := strings.TrimSpace(entry); trimmed != "" && strings.EqualFold(id, trimmed) {
+				return true
+			}
+		}
+	}
+
+	return false
 }
 
 type FormatterConfig struct {
@@ -386,6 +468,12 @@ func (c *Config) resolveInheritedKey(section, name string) (string, bool) {
 	return "", false
 }
 
+func newLogExcludeUsers(users []string) ([]string, map[string]struct{}) {
+	copied := append([]string(nil), users...)
+
+	return copied, buildLogExcludeUsersSet(copied)
+}
+
 func (c *Config) buildBridgeConfig(section string) BridgeConfig {
 	k := func(name string) string { return c.key(section, name) }
 
@@ -415,7 +503,7 @@ func (c *Config) buildBridgeConfig(section string) BridgeConfig {
 		quoteThreaded = c.v.GetBool(key)
 	}
 
-	return BridgeConfig{
+	bc := BridgeConfig{
 		Disable: c.v.GetBool(k("Disable")),
 		// Restrict is protocol-specific and intentionally not inherited from [bridge]/[common].
 		Restrict: append([]string(nil), c.v.GetStringSlice(section+".Restrict")...),
@@ -444,6 +532,10 @@ func (c *Config) buildBridgeConfig(section string) BridgeConfig {
 
 		DirectoryURL: c.v.GetString(k("DirectoryURL")),
 	}
+	bc.LogExcludeUsers, bc.logExcludeUsersSet = newLogExcludeUsers(c.v.GetStringSlice(k("LogExcludeUsers")))
+	bc.logExcludeUsersBuilt = true
+
+	return bc
 }
 
 const (
