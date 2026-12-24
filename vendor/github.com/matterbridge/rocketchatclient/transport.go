@@ -59,6 +59,16 @@ func newAPILogTransport(next http.RoundTripper, logger *logrus.Entry) http.Round
 	}
 }
 
+func (t *apiLogTransport) CloseIdleConnections() {
+	type idleCloser interface {
+		CloseIdleConnections()
+	}
+
+	if c, ok := t.next.(idleCloser); ok {
+		c.CloseIdleConnections()
+	}
+}
+
 func (t *apiLogTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	start := time.Now()
 

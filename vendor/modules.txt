@@ -139,13 +139,13 @@ github.com/matterbridge/logrus-prefixed-formatter
 ## explicit; go 1.26.0
 github.com/matterbridge/matrixclient
 github.com/matterbridge/matrixclient/e2ee
-# github.com/matterbridge/matterclient v0.0.0-20261223031642-a4f1ac3b4bc7
+# github.com/matterbridge/matterclient v0.0.0-20261224081847-8156bfc500f6
 ## explicit; go 1.26.2
 github.com/matterbridge/matterclient
-# github.com/matterbridge/msteamsclient v0.0.0-20261223040824-41fca45211c7
+# github.com/matterbridge/msteamsclient v0.0.0-20261224081626-5df8caf51bd4
 ## explicit; go 1.26.2
 github.com/matterbridge/msteamsclient
-# github.com/matterbridge/rocketchatclient v0.0.0-20261224044037-3a24b1ef21ad
+# github.com/matterbridge/rocketchatclient v0.0.0-20261224081359-e01400ae259c
 ## explicit; go 1.26.2
 github.com/matterbridge/rocketchatclient
 # github.com/matterbridge/signalclient v0.0.0-20261224065608-13866aee1336

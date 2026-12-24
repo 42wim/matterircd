@@ -169,6 +169,8 @@ type Client struct {
 	wsSendSem chan struct{}
 	// resyncCancel cancels the resync of the previous in-place reconnect, guarded by wsMu.
 	resyncCancel context.CancelFunc
+	// suspendClosedWs deduplicates suspend/resume closes for the same socket, guarded by wsMu.
+	suspendClosedWs *model.WebSocketClient
 
 	logger     *logrus.Entry
 	rootLogger *logrus.Logger
@@ -474,6 +476,8 @@ func (m *Client) Login(ctx context.Context) error {
 
 	//nolint:contextcheck // Use the long-lived background context (bgCtx) here instead of ctx
 	go m.checkConnection(bgCtx)
+	//nolint:contextcheck // Use the long-lived background context (bgCtx) here instead of ctx
+	go m.runSuspendWatchdog(bgCtx)
 
 	if m.AntiIdle {
 		if m.AntiIdleChan == "" {
@@ -605,6 +609,16 @@ type timedTransport struct {
 	base      http.RoundTripper
 	logger    *logrus.Entry
 	authToken *atomic.Pointer[string]
+}
+
+func (t *timedTransport) CloseIdleConnections() {
+	type idleCloser interface {
+		CloseIdleConnections()
+	}
+
+	if c, ok := t.base.(idleCloser); ok {
+		c.CloseIdleConnections()
+	}
 }
 
 func (t *timedTransport) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -1435,6 +1449,7 @@ func (m *Client) installWs(ctx context.Context, ws *model.WebSocketClient) error
 	m.WsClient = ws
 	m.wsSendSem = make(chan struct{}, 1)
 	m.WsConnected = true
+	m.suspendClosedWs = nil
 
 	return nil
 }
@@ -2101,6 +2116,7 @@ func (m *Client) logoutInternal(ctx context.Context) error {
 	m.wsMu.Lock()
 	m.WsQuit = true
 	ws := m.WsClient
+	m.suspendClosedWs = nil
 	resyncCancel := m.resyncCancel
 	m.resyncCancel = nil
 	m.wsMu.Unlock()

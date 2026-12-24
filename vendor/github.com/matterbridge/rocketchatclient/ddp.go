@@ -126,13 +126,14 @@ type ddpEvent struct {
 }
 
 type ddpConn struct {
-	ws        *websocket.Conn
-	writeCh   chan []byte
-	pongCh    chan []byte
-	closed    chan struct{}
-	closeOnce sync.Once
-	synced    atomic.Bool
-	wg        sync.WaitGroup
+	ws            *websocket.Conn
+	writeCh       chan []byte
+	pongCh        chan []byte
+	closed        chan struct{}
+	closeOnce     sync.Once
+	synced        atomic.Bool
+	suspendClosed atomic.Bool
+	wg            sync.WaitGroup
 
 	waitersMu     sync.Mutex
 	connectedCh   chan struct{}
@@ -159,7 +160,10 @@ func newDDPConn(ws *websocket.Conn) *ddpConn {
 func (d *ddpConn) close() {
 	d.closeOnce.Do(func() {
 		close(d.closed)
-		_ = d.ws.Close()
+
+		if d.ws != nil {
+			_ = d.ws.Close()
+		}
 
 		d.waitersMu.Lock()
 

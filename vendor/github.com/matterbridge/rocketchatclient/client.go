@@ -145,10 +145,11 @@ func New(ctx context.Context, cred Credentials, h Handler, opts ...Option) (*Cli
 		return nil, err
 	}
 
-	c.wg.Add(2)
+	c.wg.Add(3)
 
 	go c.eventLoop(clientCtx)
 	go c.runLoop()
+	go c.runSuspendWatchdog()
 
 	return c, nil
 }

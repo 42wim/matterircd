@@ -90,10 +90,13 @@ type trouterSession struct {
 	useRegistrar bool
 }
 
-// startTrouter spawns the background Trouter v4 supervisor goroutine.
+// startTrouter spawns the background Trouter v4 supervisor and suspend/resume watchdog goroutines.
 func (c *Client) startTrouter(ctx context.Context) {
 	c.wg.Go(func() {
 		c.trouterSupervisor(ctx)
+	})
+	c.wg.Go(func() {
+		c.runSuspendWatchdog(ctx)
 	})
 }
 
