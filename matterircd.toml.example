@@ -370,6 +370,11 @@ gops = false
 # How long your IRC client must be disconnected before the bridge considers it
 # a "Heavy Sync" and triggers a full nicklist/cache flush on reconnect. (default "15m")
 #HeavySyncThreshold = "15m"
+# Grace window before emitting a transient "Disconnected from <Protocol>..." IRC NOTICE.
+# If the bridge reconnects within this window, the disconnect, remote-status, and empty
+# sync notices are suppressed and condensed into a single Reconnected NOTICE.
+# Session expiry notices are always emitted immediately. Set to "0s" to disable. (default "20s")
+#DisconnectNoticeGrace = "20s"
 # Duration of message history to replay when added to a channel (e.g. "15m", "30m", "1h", "0s" to disable; default "15m")
 #JoinReplayDuration = "15m"
 
