@@ -85,18 +85,20 @@ type Client struct {
 	wg          sync.WaitGroup
 	logoutMu    sync.Mutex
 
-	connected      atomic.Bool
-	sessionExpired atomic.Bool
-	lastSentTS     atomic.Uint64
-	wsPingInFlight atomic.Bool
+	connected            atomic.Bool
+	sessionExpired       atomic.Bool
+	lastSentTS           atomic.Uint64
+	wsPingInFlight       atomic.Bool
+	suspendResetInFlight atomic.Bool
 
 	sm        *signalmeow.Client
 	container *store.Container
 	rawDB     *sql.DB
 	lock      *sessionLock
 
-	wsPingFunc  func(ctx context.Context) error
-	httpPingURL string
+	wsPingFunc         func(ctx context.Context) error
+	forceReconnectFunc func()
+	httpPingURL        string
 
 	sentCache          *lru.Cache[string, struct{}]
 	msgCache           *lru.Cache[string, cachedChatMessage]
@@ -110,6 +112,8 @@ type Client struct {
 
 // New creates a new Signal client configured with cred.
 func New(cred Credentials) *Client {
+	configureSignalNetwork()
+
 	rootLogger, rootAPILogger := newLoggers()
 	logger := rootLogger.WithFields(logrus.Fields{"prefix": "signalclient"})
 	apiLogger := rootAPILogger.WithFields(logrus.Fields{"prefix": "signalclient: API"})
@@ -178,6 +182,8 @@ func (c *Client) Me() *User {
 //
 //nolint:funlen
 func (c *Client) Login(ctx context.Context) error {
+	configureSignalNetwork()
+
 	if strings.TrimSpace(c.cred.StatePath) == "" {
 		return errors.New("signalclient: StatePath must be configured")
 	}
@@ -243,11 +249,12 @@ func (c *Client) Login(ctx context.Context) error {
 	c.CacheUser(me)
 
 	c.sessionExpired.Store(false)
-	c.wg.Add(1)
+	c.suspendResetInFlight.Store(false)
+	c.wg.Add(2)
 
 	statusChan, err := sm.StartReceiveLoops(loginCtx)
 	if err != nil {
-		c.wg.Done()
+		c.wg.Add(-2)
 
 		c.Lock()
 		c.Ctx = nil
@@ -269,6 +276,7 @@ func (c *Client) Login(ctx context.Context) error {
 	}
 
 	go c.watchConnectionStatus(loginCtx, statusChan)
+	go c.runSuspendWatchdog(loginCtx, sm)
 
 	return c.finishLogin(ctx, loginCtx)
 }
@@ -315,6 +323,7 @@ func (c *Client) loginAbortErr(loginCtx context.Context) error {
 // Logout stops signalmeow receive loops, closes the SQLite store, and releases the session lock.
 func (c *Client) Logout(_ context.Context) error {
 	c.connected.Store(false)
+	c.suspendResetInFlight.Store(false)
 
 	c.logoutMu.Lock()
 	defer c.logoutMu.Unlock()
@@ -651,6 +660,8 @@ func (c *Client) watchConnectionStatus(ctx context.Context, statusChan chan sign
 		case status, ok := <-statusChan:
 			if !ok {
 				if ctx.Err() == nil && c.connected.Swap(false) {
+					c.suspendResetInFlight.Store(false)
+
 					err := errors.New("signalclient: connection status stream closed")
 					c.emit(&Message{Type: EventDisconnected, Err: err})
 
@@ -675,6 +686,7 @@ func (c *Client) handleConnectionStatus(ctx context.Context, status signalmeow.S
 		}
 
 		c.connected.Store(true)
+		c.suspendResetInFlight.Store(false)
 		c.emit(&Message{Type: EventConnected})
 
 		if cb := c.OnConnect; cb != nil {
@@ -684,6 +696,7 @@ func (c *Client) handleConnectionStatus(ctx context.Context, status signalmeow.S
 		signalmeow.SignalConnectionEventError,
 		signalmeow.SignalConnectionEventFatalError:
 		c.connected.Store(false)
+		c.suspendResetInFlight.Store(false)
 		c.emit(&Message{Type: EventDisconnected, Err: status.Err})
 
 		if cb := c.OnDisconnect; cb != nil {
@@ -701,6 +714,7 @@ func (c *Client) handleSessionLoggedOut(cause error) {
 	}
 
 	c.connected.Store(false)
+	c.suspendResetInFlight.Store(false)
 
 	err := ErrAuthExpired
 	if cause != nil && !errors.Is(cause, ErrAuthExpired) {
