@@ -45,3 +45,11 @@ func (c *Client) Logout(_ context.Context) error {
 func (c *Client) Ping(_ context.Context) error {
 	return ErrNotCompiled
 }
+
+func (c *Client) HttpPing(_ context.Context) error {
+	return ErrNotCompiled
+}
+
+func (c *Client) WsPing(_ context.Context) error {
+	return ErrNotCompiled
+}

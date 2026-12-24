@@ -1474,9 +1474,51 @@ func permalink(u *User, toUser *User, args []string, service string) {
 	sendPermalinkReply(u, toUser, br, "", postID, "")
 }
 
+func resolvePingTransport(service string, args []string) (string, string, bool) {
+	const (
+		protoHTTP = "http"
+		protoWS   = "ws"
+		labelHTTP = "HTTP REST"
+		labelWS   = "WebSocket"
+	)
+
+	req := ""
+
+	if len(args) > 0 {
+		switch strings.ToLower(strings.TrimSpace(args[0])) {
+		case protoHTTP, "rest":
+			req = protoHTTP
+		case protoWS, "websocket":
+			req = protoWS
+		default:
+			return "", "", false
+		}
+	}
+
+	switch service {
+	case serviceWhatsApp:
+		return protoWS, labelWS, true
+	case serviceMattermost, serviceSlack, serviceRocketChat, serviceSignal:
+		if req == protoWS {
+			return protoWS, labelWS, true
+		}
+
+		return protoHTTP, labelHTTP, true
+	default:
+		return protoHTTP, labelHTTP, true
+	}
+}
+
 func ping(u *User, toUser *User, args []string, service string) {
 	br := u.currentBridge()
 	if br == nil {
+		return
+	}
+
+	proto, label, ok := resolvePingTransport(service, args)
+	if !ok {
+		u.MsgUser(toUser, "usage: PING [http|ws]")
+
 		return
 	}
 
@@ -1485,16 +1527,16 @@ func ping(u *User, toUser *User, args []string, service string) {
 
 	start := time.Now()
 
-	err := br.Ping(pingCtx, "http")
+	err := br.Ping(pingCtx, proto)
 	if err != nil {
-		u.MsgUser(toUser, fmt.Sprintf("HTTP REST PING failed: %v", err))
+		u.MsgUser(toUser, fmt.Sprintf("%s PING failed: %v", label, err))
 
 		return
 	}
 
 	duration := time.Since(start).Round(time.Millisecond)
 
-	u.MsgUser(toUser, fmt.Sprintf("PONG (HTTP REST): status=OK, latency=%s", duration))
+	u.MsgUser(toUser, fmt.Sprintf("PONG (%s): status=OK, latency=%s", label, duration))
 }
 
 const defaultScrollbackLimit = 60
@@ -1946,7 +1988,7 @@ var cmds = map[string]Command{
 	"logout":           {handler: logout, login: true, minParams: 0, maxParams: 0},
 	"part":             {handler: part, login: true, minParams: 1, maxParams: 1},
 	"permalink":        {handler: permalink, login: true, minParams: 0, maxParams: 2},
-	"ping":             {handler: ping, login: true, minParams: 0, maxParams: 0},
+	"ping":             {handler: ping, login: true, minParams: 0, maxParams: 1},
 	"replay":           {handler: replay, login: true, minParams: 1, maxParams: 2},
 	"replied":          {handler: repliedCmd, login: true, minParams: 0, maxParams: -1},
 	"scrollback":       {handler: scrollback, login: true, minParams: 1, maxParams: 3},

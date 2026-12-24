@@ -2624,7 +2624,11 @@ func (m *Matrix) FormatterConfig() *config.FormatterConfig {
 	return &m.cfg.Current().Matrix.Formatter
 }
 
-func (m *Matrix) Ping(ctx context.Context, proto ...string) error {
+func (m *Matrix) Ping(ctx context.Context, _ ...string) error {
+	if m.mc == nil {
+		return errors.New("client not initialized")
+	}
+
 	return m.mc.Ping(ctx)
 }
 

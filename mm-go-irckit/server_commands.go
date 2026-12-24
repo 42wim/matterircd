@@ -2784,9 +2784,15 @@ func parseCTCP(s Server, u *User, target string, text string) bool {
 
 		if br := u.currentBridge(); br != nil {
 			pingCtx, cancel := context.WithTimeout(u.sessionContext(), 3*time.Second)
-			_ = br.Ping(pingCtx)
+			err := br.Ping(pingCtx)
 
 			cancel()
+
+			if err != nil {
+				logger.Debugf("CTCP PING failed for %s: %v", br.Protocol(), err)
+
+				return true
+			}
 		}
 
 		if payload == "" {

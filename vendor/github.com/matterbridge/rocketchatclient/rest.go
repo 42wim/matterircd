@@ -227,11 +227,16 @@ func (c *Client) fetchMe(ctx context.Context) (*User, error) {
 	return &user, nil
 }
 
-// Ping verifies that the Rocket.Chat server is reachable and the session is valid.
-func (c *Client) Ping(ctx context.Context) error {
+// HttpPing verifies that the Rocket.Chat REST API is reachable and the session is valid.
+func (c *Client) HttpPing(ctx context.Context) error {
 	_, err := c.fetchMe(ctx)
 
 	return err
+}
+
+// Ping verifies that the Rocket.Chat server is reachable and the session is valid.
+func (c *Client) Ping(ctx context.Context) error {
+	return c.HttpPing(ctx)
 }
 
 func (c *Client) logoutREST(ctx context.Context) error {

@@ -1348,3 +1348,24 @@ func TestWhatsAppUserIdentAndHost(t *testing.T) {
 	assert.Contains(t, changed, "15550100222@s.whatsapp.net")
 	assert.Equal(t, "555666777888999", w.GetUser(t.Context(), "15550100222@s.whatsapp.net").Ident)
 }
+
+func TestWhatsAppPingNilAndDisconnected(t *testing.T) {
+	nilBridge := &WhatsApp{}
+
+	err := nilBridge.Ping(t.Context())
+	if err == nil {
+		t.Fatal("expected error for nil WhatsApp client")
+	}
+
+	w := &WhatsApp{wc: whatsappclient.New(whatsappclient.Credentials{})}
+
+	err = w.Ping(t.Context())
+	if err == nil {
+		t.Fatal("expected error for disconnected WhatsApp Ping")
+	}
+
+	err = w.Ping(t.Context(), "http")
+	if err == nil {
+		t.Fatal("expected error for disconnected WhatsApp Ping(http)")
+	}
+}

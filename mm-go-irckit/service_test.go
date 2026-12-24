@@ -714,3 +714,84 @@ func TestLoginSignalIsNotExperimental(t *testing.T) {
 
 	assert.NotContains(t, out, "EXPERIMENTAL")
 }
+
+type pingTestBridge struct {
+	*replayTestBridge
+
+	lastProto []string
+	pingErr   error
+}
+
+func (b *pingTestBridge) Ping(_ context.Context, proto ...string) error {
+	b.lastProto = append([]string(nil), proto...)
+
+	return b.pingErr
+}
+
+func TestCTCPPingSuccessErrorAndChannelDrop(t *testing.T) {
+	br := &pingTestBridge{replayTestBridge: &replayTestBridge{protocol: serviceRocketChat}}
+	u, rc := newRecordingTestUserBridge(t, "", br.replayTestBridge)
+	u.br = br
+
+	// Successful CTCP PING calls br.Ping with no proto (default WS) and emits NOTICE reply.
+	assert.True(t, parseCTCP(u.Srv, u, "alice", "\x01PING 12345\x01"))
+	assert.Empty(t, br.lastProto)
+	assert.Contains(t, rc.take(), ":alice NOTICE "+u.getNick()+" :\x01PING 12345\x01\r\n")
+
+	// Failed br.Ping consumes the CTCP message without sending a fake PONG reply.
+	br.pingErr = errors.New("websocket not connected")
+
+	assert.True(t, parseCTCP(u.Srv, u, "alice", "\x01PING 67890\x01"))
+	assert.Empty(t, rc.take())
+
+	// Channel CTCP PING is silently dropped without hitting the bridge.
+	br.pingErr = nil
+	br.lastProto = []string{"sentinel"}
+
+	assert.True(t, parseCTCP(u.Srv, u, "#general", "\x01PING 11111\x01"))
+	assert.Equal(t, []string{"sentinel"}, br.lastProto)
+	assert.Empty(t, rc.take())
+}
+
+func TestServicePingTransportsAndErrors(t *testing.T) {
+	br := &pingTestBridge{replayTestBridge: &replayTestBridge{protocol: serviceMattermost}}
+	u, rc := newRecordingTestUserBridge(t, "", br.replayTestBridge)
+	u.br = br
+	svcUser := &User{UserInfo: &bridge.UserInfo{Nick: serviceMattermost, User: serviceMattermost, Host: serviceName}}
+
+	// Default service ping on dual-transport bridges uses HTTP REST.
+	ping(u, svcUser, nil, serviceMattermost)
+	assert.Equal(t, []string{"http"}, br.lastProto)
+	assert.Contains(t, rc.take(), "PONG (HTTP REST): status=OK")
+
+	// Explicit "ws" probes WebSocket on dual-transport bridges.
+	ping(u, svcUser, []string{"ws"}, serviceMattermost)
+	assert.Equal(t, []string{"ws"}, br.lastProto)
+	assert.Contains(t, rc.take(), "PONG (WebSocket): status=OK")
+
+	// WhatsApp is WebSocket-only and reports WebSocket even with no arguments.
+	br.protocol = serviceWhatsApp
+
+	ping(u, svcUser, nil, serviceWhatsApp)
+	assert.Equal(t, []string{"ws"}, br.lastProto)
+	assert.Contains(t, rc.take(), "PONG (WebSocket): status=OK")
+
+	// Matrix is HTTP-only and stays on HTTP REST even if "ws" is requested.
+	br.protocol = serviceMatrix
+
+	ping(u, svcUser, []string{"ws"}, serviceMatrix)
+	assert.Equal(t, []string{"http"}, br.lastProto)
+	assert.Contains(t, rc.take(), "PONG (HTTP REST): status=OK")
+
+	// Errors report the resolved transport label.
+	br.protocol = serviceSignal
+	br.pingErr = errors.New("boom")
+
+	ping(u, svcUser, []string{"ws"}, serviceSignal)
+	assert.Equal(t, []string{"ws"}, br.lastProto)
+	assert.Contains(t, rc.take(), "WebSocket PING failed: boom")
+
+	// Invalid arg / help prints usage.
+	ping(u, svcUser, []string{"help"}, serviceMattermost)
+	assert.Contains(t, rc.take(), "usage: PING [http|ws]")
+}

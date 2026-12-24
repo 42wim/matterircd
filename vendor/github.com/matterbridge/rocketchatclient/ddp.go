@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
+	"github.com/sirupsen/logrus"
 )
 
 const (
@@ -138,6 +139,7 @@ type ddpConn struct {
 	connectErr    error
 	methodWaiters map[string]chan ddpMethodResult
 	subWaiters    map[string]chan error
+	pingWaiters   map[string]chan error
 	nextID        atomic.Uint64
 }
 
@@ -150,6 +152,7 @@ func newDDPConn(ws *websocket.Conn) *ddpConn {
 		connectedCh:   make(chan struct{}),
 		methodWaiters: make(map[string]chan ddpMethodResult),
 		subWaiters:    make(map[string]chan error),
+		pingWaiters:   make(map[string]chan error),
 	}
 }
 
@@ -168,6 +171,12 @@ func (d *ddpConn) close() {
 
 		for id, ch := range d.subWaiters {
 			delete(d.subWaiters, id)
+
+			ch <- errors.New("rocketchatclient: websocket closed")
+		}
+
+		for id, ch := range d.pingWaiters {
+			delete(d.pingWaiters, id)
 
 			ch <- errors.New("rocketchatclient: websocket closed")
 		}
@@ -208,6 +217,104 @@ func (d *ddpConn) sendPong(id string) {
 	case <-d.closed:
 	default:
 	}
+}
+
+func (d *ddpConn) sendPing(ctx context.Context) error {
+	id := "ping-" + strconv.FormatUint(d.nextID.Add(1), 10)
+	ch := make(chan error, 1)
+
+	d.waitersMu.Lock()
+
+	select {
+	case <-d.closed:
+		d.waitersMu.Unlock()
+
+		return errors.New("rocketchatclient: websocket closed")
+	default:
+	}
+
+	d.pingWaiters[id] = ch
+	d.waitersMu.Unlock()
+
+	cleanup := func() {
+		d.waitersMu.Lock()
+		delete(d.pingWaiters, id)
+		d.waitersMu.Unlock()
+	}
+
+	req := map[string]string{
+		ddpFieldMsg: "ping",
+		"id":        id,
+	}
+
+	err := d.sendRaw(ctx, req)
+	if err != nil {
+		cleanup()
+
+		return err
+	}
+
+	select {
+	case pingErr := <-ch:
+		return pingErr
+	case <-d.closed:
+		cleanup()
+
+		return errors.New("rocketchatclient: websocket closed")
+	case <-ctx.Done():
+		cleanup()
+
+		return ctx.Err()
+	}
+}
+
+func (d *ddpConn) resolvePong(id string) {
+	d.waitersMu.Lock()
+
+	if id != "" {
+		if ch, ok := d.pingWaiters[id]; ok {
+			delete(d.pingWaiters, id)
+
+			select {
+			case ch <- nil:
+			default:
+			}
+
+			d.waitersMu.Unlock()
+
+			return
+		}
+	}
+
+	for waitID, ch := range d.pingWaiters {
+		delete(d.pingWaiters, waitID)
+
+		select {
+		case ch <- nil:
+		default:
+		}
+	}
+
+	d.waitersMu.Unlock()
+}
+
+// WsPing sends a DDP WebSocket ping and blocks until a matching pong arrives or ctx ends.
+func (c *Client) WsPing(ctx context.Context) error {
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+
+	c.connMu.Lock()
+	conn := c.activeConn
+	c.connMu.Unlock()
+
+	if conn == nil || !c.Connected() {
+		return errors.New("rocketchatclient: websocket not connected")
+	}
+
+	c.logger.Trace("WsPing: sending ping")
+
+	return conn.sendPing(ctx)
 }
 
 func (d *ddpConn) callMethod(ctx context.Context, method string, params ...any) error {
@@ -325,6 +432,17 @@ func (d *ddpConn) unsubscribe(ctx context.Context, subID string) error {
 	return d.sendRaw(ctx, req)
 }
 
+func (c *Client) writeDDPFrame(conn *ddpConn, data []byte) error {
+	c.logDDPSend(data)
+
+	err := conn.ws.SetWriteDeadline(time.Now().Add(ddpWriteTimeout))
+	if err != nil {
+		return err
+	}
+
+	return conn.ws.WriteMessage(websocket.TextMessage, data)
+}
+
 func (c *Client) writeLoop(ctx context.Context, conn *ddpConn) {
 	defer conn.wg.Done()
 	defer conn.close()
@@ -334,20 +452,11 @@ func (c *Client) writeLoop(ctx context.Context, conn *ddpConn) {
 
 	pingPayload := []byte(`{"msg":"ping"}`)
 
-	writeFrame := func(data []byte) error {
-		err := conn.ws.SetWriteDeadline(time.Now().Add(ddpWriteTimeout))
-		if err != nil {
-			return err
-		}
-
-		return conn.ws.WriteMessage(websocket.TextMessage, data)
-	}
-
 	for {
 		// Prioritize pong responses so heartbeats cannot be delayed behind outbound frames.
 		select {
 		case data := <-conn.pongCh:
-			err := writeFrame(data)
+			err := c.writeDDPFrame(conn, data)
 			if err != nil {
 				c.logger.Warnf("ddp write pong: %s", err)
 
@@ -364,21 +473,21 @@ func (c *Client) writeLoop(ctx context.Context, conn *ddpConn) {
 		case <-conn.closed:
 			return
 		case data := <-conn.pongCh:
-			err := writeFrame(data)
+			err := c.writeDDPFrame(conn, data)
 			if err != nil {
 				c.logger.Warnf("ddp write pong: %s", err)
 
 				return
 			}
 		case data := <-conn.writeCh:
-			err := writeFrame(data)
+			err := c.writeDDPFrame(conn, data)
 			if err != nil {
 				c.logger.Warnf("ddp write: %s", err)
 
 				return
 			}
 		case <-pingTicker.C:
-			err := writeFrame(pingPayload)
+			err := c.writeDDPFrame(conn, pingPayload)
 			if err != nil {
 				c.logger.Warnf("ddp write ping: %s", err)
 
@@ -420,7 +529,46 @@ func (c *Client) readLoop(ctx context.Context, conn *ddpConn) {
 	}
 }
 
+func (c *Client) logDDPSend(data []byte) {
+	if c.logger == nil || !c.logger.Logger.IsLevelEnabled(logrus.TraceLevel) {
+		return
+	}
+
+	var meta struct {
+		Msg    string `json:"msg"`
+		ID     string `json:"id"`
+		Method string `json:"method"`
+		Name   string `json:"name"`
+	}
+
+	err := json.Unmarshal(data, &meta)
+	if err != nil {
+		c.logger.Tracef("ddp send: raw (%d bytes)", len(data))
+
+		return
+	}
+
+	// Only log frame metadata; params may carry resume tokens, passwords, or message text.
+	c.logger.Tracef("ddp send: msg=%s id=%s method=%s name=%s", meta.Msg, meta.ID, meta.Method, meta.Name)
+}
+
+func (c *Client) logDDPRecv(env *ddpEnvelope) {
+	if c.logger == nil || !c.logger.Logger.IsLevelEnabled(logrus.TraceLevel) || env == nil {
+		return
+	}
+
+	eventName := ""
+	if env.Fields != nil {
+		eventName = env.Fields.EventName
+	}
+
+	// Only log frame metadata; result and args may carry tokens or message text.
+	c.logger.Tracef("ddp recv: msg=%s id=%s collection=%s event=%s", env.Msg, env.ID, env.Collection, eventName)
+}
+
 func (c *Client) handleDDPFrame(ctx context.Context, conn *ddpConn, env *ddpEnvelope) {
+	c.logDDPRecv(env)
+
 	switch env.Msg {
 	case "ping":
 		if conn.synced.Load() {
@@ -432,6 +580,8 @@ func (c *Client) handleDDPFrame(ctx context.Context, conn *ddpConn, env *ddpEnve
 		if conn.synced.Load() {
 			c.lastSync.Store(time.Now().UnixNano())
 		}
+
+		conn.resolvePong(env.ID)
 	case "connected":
 		conn.signalConnected(nil)
 	case "failed":

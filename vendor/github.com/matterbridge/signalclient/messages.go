@@ -360,8 +360,10 @@ func (c *Client) sendDirectContent(ctx context.Context, peerACI string, ts uint6
 
 	c.sentCache.Add(sentCacheKey(peerACI, ts), struct{}{})
 
+	logCtx := c.withLogCtx(ctx)
+
 	return c.retryAPICall(ctx, "SendMessage", func() error {
-		res := sm.SendMessage(ctx, libsignalgo.NewACIServiceID(parsed), content)
+		res := sm.SendMessage(logCtx, libsignalgo.NewACIServiceID(parsed), content)
 		if !res.WasSuccessful {
 			if res.Error != nil {
 				return res.Error
@@ -385,8 +387,10 @@ func (c *Client) sendGroupContent(ctx context.Context, groupID string, ts uint64
 
 	c.sentCache.Add(sentCacheKey(groupID, ts), struct{}{})
 
+	logCtx := c.withLogCtx(ctx)
+
 	return c.retryAPICall(ctx, "SendGroupMessage", func() error {
-		res, err := sm.SendGroupMessage(ctx, types.GroupIdentifier(groupID), content)
+		res, err := sm.SendGroupMessage(logCtx, types.GroupIdentifier(groupID), content)
 		if err != nil {
 			return err
 		}

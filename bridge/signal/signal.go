@@ -475,12 +475,22 @@ func (s *Signal) sendLogoutEvent(ctx context.Context) {
 	}
 }
 
-func (s *Signal) Ping(ctx context.Context, _ ...string) error {
+func (s *Signal) Ping(ctx context.Context, proto ...string) error {
 	if s.sc == nil {
 		return errors.New("signal: not connected")
 	}
 
-	return s.sc.Ping(ctx)
+	protocol := "ws"
+	if len(proto) > 0 && proto[0] != "" {
+		protocol = strings.ToLower(proto[0])
+	}
+
+	switch protocol {
+	case "http", "rest":
+		return s.sc.HttpPing(ctx)
+	default:
+		return s.sc.WsPing(ctx)
+	}
 }
 
 func (s *Signal) Config() any {

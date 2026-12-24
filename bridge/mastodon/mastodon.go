@@ -866,8 +866,14 @@ func (m *Mastodon) GetReplayEvents(ctx context.Context, channelID string, since 
 	return []*bridge.Event{}
 }
 
-func (m *Mastodon) Ping(ctx context.Context, proto ...string) error {
-	return nil
+func (m *Mastodon) Ping(ctx context.Context, _ ...string) error {
+	if m.mc == nil || !m.Connected() {
+		return errors.New("mastodon: not connected")
+	}
+
+	_, err := m.mc.GetAccountCurrentUser(ctx)
+
+	return err
 }
 
 func (m *Mastodon) NormalizePostID(msgID string) string {
