@@ -1871,11 +1871,17 @@ func (s *Slack) handleSlackIMLifecycleEvent(data any) bool {
 
 	switch ev := data.(type) {
 	case *slack.IMCreatedEvent:
-		s.sc.SetDMChannelOpen(ev.Channel.ID, ev.User)
+		peerID := ""
+		if !s.isSelfUserID(ev.User) {
+			peerID = ev.User
+		}
+
+		s.sc.SetDMChannelOpen(ev.Channel.ID, peerID)
 
 		return true
 	case *slack.IMOpenEvent:
-		s.sc.SetDMChannelOpen(ev.Channel, ev.User)
+		// im_open.user is the actor who opened the DM (self), not the DM peer.
+		s.sc.SetDMChannelOpen(ev.Channel, "")
 
 		return true
 	case *slack.IMCloseEvent:

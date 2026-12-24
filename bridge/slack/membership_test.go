@@ -84,21 +84,37 @@ func TestSlackMembershipLifecycleEventsAndLazyPostCache(t *testing.T) {
 	})
 	assert.False(t, s.IsChannelMember("C_SELF"))
 
-	// 2. IMCreated, IMOpen, IMClose, and GroupOpen keep joinedChannels aligned; GroupClose does not leave.
+	// 2. IMCreated, IMOpen, IMClose, and GroupOpen keep joinedChannels aligned without corrupting DM peers.
+	sc.SetDMChannelOpen("D_SELF_NOTE", selfID)
+
 	s.handleSlackEvent(t.Context(), slack.RTMEvent{
 		Data: &slack.IMCreatedEvent{User: "U_ALICE", Channel: slack.ChannelCreatedInfo{ID: "D_CREATED"}},
 	})
 	assert.True(t, s.IsChannelMember("D_CREATED"))
 
 	s.handleSlackEvent(t.Context(), slack.RTMEvent{
-		Data: &slack.IMCloseEvent{Channel: "D_CREATED", User: "U_ALICE"},
+		Data: &slack.IMCloseEvent{Channel: "D_CREATED", User: selfID},
 	})
 	assert.False(t, s.IsChannelMember("D_CREATED"))
 
+	// im_open.user is self (the opening user), so it must reopen D_CREATED without
+	// overwriting D_CREATED's peer ("U_ALICE") or self's DM channel ("D_SELF_NOTE").
 	s.handleSlackEvent(t.Context(), slack.RTMEvent{
-		Data: &slack.IMOpenEvent{Channel: "D_CREATED", User: "U_ALICE"},
+		Data: &slack.IMOpenEvent{Channel: "D_CREATED", User: selfID},
 	})
 	assert.True(t, s.IsChannelMember("D_CREATED"))
+
+	peerID, ok := sc.GetDMOtherUserIDContext(t.Context(), "D_CREATED", selfID)
+	assert.True(t, ok)
+	assert.Equal(t, "U_ALICE", peerID)
+	assert.Equal(t, "D_SELF_NOTE", s.GetDMChannelID(t.Context(), selfID))
+
+	// Self-initiated im_created must not overwrite self's DM mapping either.
+	s.handleSlackEvent(t.Context(), slack.RTMEvent{
+		Data: &slack.IMCreatedEvent{User: selfID, Channel: slack.ChannelCreatedInfo{ID: "D_SELF_CREATED"}},
+	})
+	assert.True(t, s.IsChannelMember("D_SELF_CREATED"))
+	assert.Equal(t, "D_SELF_NOTE", s.GetDMChannelID(t.Context(), selfID))
 
 	s.handleSlackEvent(t.Context(), slack.RTMEvent{
 		Data: &slack.GroupOpenEvent{Channel: "G_MPIM"},
@@ -110,7 +126,7 @@ func TestSlackMembershipLifecycleEventsAndLazyPostCache(t *testing.T) {
 	})
 	assert.True(t, s.IsChannelMember("G_MPIM"))
 
-	// 3. Uncached channel on an incoming MessageEvent is resolved once via context-aware GetConversationInfo.
+	// 3. Uncached channels on incoming posts, topics, and reactions are warmed once via GetConversationInfo.
 	assert.Zero(t, infoCalls.Load())
 	assert.False(t, s.IsChannelMember("C_RACED"))
 	assert.Zero(t, infoCalls.Load())
@@ -138,4 +154,24 @@ func TestSlackMembershipLifecycleEventsAndLazyPostCache(t *testing.T) {
 	})
 
 	assert.Equal(t, int32(1), infoCalls.Load())
+
+	// Topic event on an uncached channel warms membership once.
+	s.handleSlackActionPost(t.Context(), &slack.MessageEvent{
+		Msg: slack.Msg{
+			Channel:   "C_TOPIC_RACED",
+			User:      "U_ALICE",
+			SubType:   eventChannelTopic,
+			Topic:     "new topic",
+			Timestamp: "1700000003.000100",
+		},
+	})
+
+	assert.Equal(t, int32(2), infoCalls.Load())
+	assert.True(t, s.IsChannelMember("C_TOPIC_RACED"))
+
+	// Reaction event on an uncached channel warms membership once.
+	s.handleSlackReaction(t.Context(), "U_ALICE", "C_REACT_RACED", "1700000004.000100", "thumbsup", true)
+
+	assert.Equal(t, int32(3), infoCalls.Load())
+	assert.True(t, s.IsChannelMember("C_REACT_RACED"))
 }
