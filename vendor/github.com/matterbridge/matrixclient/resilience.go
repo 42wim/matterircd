@@ -2,8 +2,10 @@ package matrixclient
 
 import (
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
+	"math/big"
 	"net/http"
 	"time"
 
@@ -101,9 +103,77 @@ func (c *Client) notifyReconnect(info ReconnectInfo) {
 	}
 }
 
+func jitterBackoff(base time.Duration) time.Duration {
+	if base <= 1 {
+		return base
+	}
+
+	jitter, err := rand.Int(rand.Reader, big.NewInt(int64(base/2)+1))
+	if err != nil {
+		return base
+	}
+
+	return base + time.Duration(jitter.Int64())
+}
+
 func (c *Client) onSyncFailed(err error, wait time.Duration) {
-	c.connected.Store(false)
+	wasConnected := c.connected.Swap(false)
+
 	c.apiLogger.Warnf("sync failed: %s, retrying in %s", err, wait.Round(time.Millisecond))
+
+	if wasConnected {
+		c.notifyDisconnect(err)
+	}
+}
+
+func (c *Client) notifyDisconnect(err error) {
+	if c.onDisconnect == nil || !c.synced.Load() || c.sessionExpired.Load() {
+		return
+	}
+
+	if c.ctx != nil && c.ctx.Err() != nil {
+		return
+	}
+
+	done := make(chan struct{})
+
+	go func() {
+		defer close(done)
+
+		c.onDisconnect(err)
+	}()
+
+	if c.ctx == nil {
+		<-done
+
+		return
+	}
+
+	select {
+	case <-done:
+	case <-c.ctx.Done():
+	}
+}
+
+func (c *Client) handleSyncLoopError(err error) (error, bool) {
+	if !errors.Is(err, mautrix.MUnknownToken) {
+		return err, false
+	}
+
+	reloginErr := c.relogin(c.ctx)
+	if reloginErr == nil {
+		return err, false
+	}
+
+	c.apiLogger.Errorf("relogin: %s", reloginErr)
+
+	if errors.Is(reloginErr, ErrAuthExpired) {
+		c.handleSessionExpired(reloginErr)
+
+		return nil, true
+	}
+
+	return reloginErr, false
 }
 
 // ErrAuthExpired indicates that the Matrix access token or credentials have

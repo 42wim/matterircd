@@ -28,6 +28,14 @@ const (
 	msgCacheSize      = 2000
 	emittedPostedSize = 2000
 	authorCacheSize   = 20000
+
+	// keepAliveTimeoutResetThreshold forces a WebSocket reset after 2 consecutive
+	// missed keepalive IQs (~50s) instead of waiting for whatsmeow's 3m default.
+	keepAliveTimeoutResetThreshold = 2
+
+	// maxAutoReconnectErrors caps whatsmeow's linear reconnect delay
+	// (AutoReconnectErrors * 2s) at 60s so extended outages recover promptly.
+	maxAutoReconnectErrors = 30
 )
 
 // UsersCache holds cached WhatsApp contacts, groups, and canonical LID/phone aliases.
@@ -72,18 +80,21 @@ type Client struct {
 	connectReady chan error
 	teardownDone chan struct{}
 
-	connected             atomic.Bool
-	initialConnected      atomic.Bool
-	enablePresence        atomic.Bool
-	presencePending       atomic.Bool
-	fullSyncContactsDirty atomic.Bool
+	connected              atomic.Bool
+	initialConnected       atomic.Bool
+	enablePresence         atomic.Bool
+	presencePending        atomic.Bool
+	fullSyncContactsDirty  atomic.Bool
+	keepAliveResetInFlight atomic.Bool
+	connectGen             atomic.Uint64
 
-	wa            *whatsmeow.Client
-	handlerID     uint32
-	container     *sqlstore.Container
-	rawDB         *sql.DB
-	lock          *sessionLock
-	keepAliveFunc func(ctx context.Context) (bool, bool)
+	wa                  *whatsmeow.Client
+	handlerID           uint32
+	container           *sqlstore.Container
+	rawDB               *sql.DB
+	lock                *sessionLock
+	keepAliveFunc       func(ctx context.Context) (bool, bool)
+	resetConnectionFunc func()
 
 	sentCache     *lru.Cache[string, struct{}]
 	emittedPosted *lru.Cache[string, struct{}]
@@ -196,6 +207,9 @@ func (c *Client) Login(ctx context.Context) error {
 	loginCtx, cancel := context.WithCancel(ctx)
 	wa := whatsmeow.NewClient(device, newWALogger(c.apiLogger, "whatsmeow"))
 	wa.BackgroundEventCtx = loginCtx
+	wa.AutoReconnectHook = func(err error) bool {
+		return c.handleAutoReconnectError(loginCtx, wa, err)
+	}
 
 	me := deviceToUser(device)
 	readyCh := make(chan error, 1)
@@ -280,6 +294,8 @@ func (c *Client) Login(ctx context.Context) error {
 
 		return ctxErr
 	}
+
+	go c.runSuspendWatchdog(loginCtx, wa)
 
 	return nil
 }
@@ -376,8 +392,10 @@ func (c *Client) takeSessionResourcesLocked() sessionResources {
 		lock:        c.lock,
 	}
 
+	c.connectGen.Add(1)
 	c.connected.Store(false)
 	c.initialConnected.Store(false)
+	c.keepAliveResetInFlight.Store(false)
 
 	if c.emittedPosted != nil {
 		c.emittedPosted.Purge()
@@ -572,6 +590,77 @@ func (c *Client) WsPing(ctx context.Context) error {
 // Ping verifies that the WhatsApp WebSocket session is connected and responsive.
 func (c *Client) Ping(ctx context.Context) error {
 	return c.WsPing(ctx)
+}
+
+func (c *Client) handleAutoReconnectError(ctx context.Context, wa *whatsmeow.Client, err error) bool {
+	if (ctx != nil && ctx.Err() != nil) || errors.Is(err, store.ErrDeviceDeleted) {
+		return false
+	}
+
+	if wa != nil {
+		if wa.AutoReconnectErrors > maxAutoReconnectErrors {
+			wa.AutoReconnectErrors = maxAutoReconnectErrors
+		}
+
+		nextDelay := time.Duration(wa.AutoReconnectErrors) * 2 * time.Second
+		c.logger.Warnf("WhatsApp auto-reconnect failed (next retry in %s): %v", nextDelay, err)
+	}
+
+	return true
+}
+
+func (c *Client) triggerConnectionReset(ctx context.Context, expectedWA *whatsmeow.Client, logReason func()) {
+	if ctx.Err() != nil || !c.connected.Load() {
+		return
+	}
+
+	gen := c.connectGen.Load()
+
+	if !c.keepAliveResetInFlight.CompareAndSwap(false, true) {
+		return
+	}
+
+	c.RLock()
+	wa := c.wa
+	resetFn := c.resetConnectionFunc
+	c.RUnlock()
+
+	stillCurrent := expectedWA == nil || wa == expectedWA
+	if ctx.Err() != nil || !stillCurrent {
+		c.keepAliveResetInFlight.Store(false)
+
+		return
+	}
+
+	if resetFn == nil {
+		if wa == nil {
+			c.keepAliveResetInFlight.Store(false)
+
+			return
+		}
+
+		resetFn = wa.ResetConnection
+	}
+
+	if logReason != nil {
+		logReason()
+	}
+
+	go c.runConnectionReset(ctx, gen, resetFn)
+}
+
+func (c *Client) runConnectionReset(ctx context.Context, gen uint64, resetFn func()) {
+	if c.connectGen.Load() != gen {
+		return
+	}
+
+	if ctx.Err() != nil || !c.connected.Load() {
+		c.keepAliveResetInFlight.Store(false)
+
+		return
+	}
+
+	resetFn()
 }
 
 func (c *Client) openStore(ctx context.Context, statePath string) (*sql.DB, *sqlstore.Container, error) {

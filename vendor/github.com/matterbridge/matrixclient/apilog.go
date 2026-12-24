@@ -119,6 +119,16 @@ func newAPILogTransport(next http.RoundTripper, logger *logrus.Entry, syncDurati
 	}
 }
 
+func (t *apiLogTransport) CloseIdleConnections() {
+	type idleCloser interface {
+		CloseIdleConnections()
+	}
+
+	if c, ok := t.next.(idleCloser); ok {
+		c.CloseIdleConnections()
+	}
+}
+
 //nolint:funlen,gocyclo
 func (t *apiLogTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	if t.authToken != nil && req.Header.Get("Authorization") != "" && !strings.HasSuffix(req.URL.Path, "/login") {

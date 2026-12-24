@@ -61,6 +61,16 @@ func (s *splitTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	return s.api.RoundTrip(req)
 }
 
+func (s *splitTransport) CloseIdleConnections() {
+	if s.api != nil {
+		s.api.CloseIdleConnections()
+	}
+
+	if s.sync != nil {
+		s.sync.CloseIdleConnections()
+	}
+}
+
 // newTransport returns a transport that isolates long-polling /sync requests
 // onto a separate connection pool from normal API calls. As in matterclient,
 // dialing and the TLS handshake are bounded by timeout, so an unreachable
