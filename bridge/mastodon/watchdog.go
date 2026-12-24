@@ -35,13 +35,15 @@ var errSuspendResume = errors.New("system suspend/resume")
 type trackedStreamBody struct {
 	io.ReadCloser
 
-	onEnd func()
-	once  sync.Once
+	onEnd     func()
+	onClose   func()
+	once      sync.Once
+	closeOnce sync.Once
 }
 
 func (b *trackedStreamBody) Read(p []byte) (int, error) {
 	n, err := b.ReadCloser.Read(p)
-	if err != nil {
+	if err != nil && b.onEnd != nil {
 		b.once.Do(b.onEnd)
 	}
 
@@ -49,9 +51,17 @@ func (b *trackedStreamBody) Read(p []byte) (int, error) {
 }
 
 func (b *trackedStreamBody) Close() error {
-	b.once.Do(b.onEnd)
+	if b.onEnd != nil {
+		b.once.Do(b.onEnd)
+	}
 
-	return b.ReadCloser.Close()
+	err := b.ReadCloser.Close()
+
+	if b.onClose != nil {
+		b.closeOnce.Do(b.onClose)
+	}
+
+	return err
 }
 
 type mastodonStreamTransport struct {
@@ -112,11 +122,8 @@ func (t *mastodonStreamTransport) RoundTrip(req *http.Request) (*http.Response, 
 	if streaming && resp != nil && resp.StatusCode == http.StatusOK && resp.Body != nil {
 		resp.Body = &trackedStreamBody{
 			ReadCloser: resp.Body,
-			onEnd: func() {
-				if t.onStreamEnd != nil {
-					t.onStreamEnd()
-				}
-
+			onEnd:      t.onStreamEnd,
+			onClose: func() {
 				t.closeIfRetired(gen, rt)
 			},
 		}
