@@ -5846,3 +5846,618 @@ func TestCmdPrivMsgAndTagMsgWhenAuthExpired(t *testing.T) {
 			!strings.Contains(out, "cannot send message:")
 	}, 2*time.Second, 10*time.Millisecond)
 }
+
+func TestFormatSessionDurationAndConnNotices(t *testing.T) {
+	durationCases := []struct {
+		d    time.Duration
+		want string
+	}{
+		{-5 * time.Second, ""},
+		{0, ""},
+		{200 * time.Microsecond, "<1ms"},
+		{500 * time.Microsecond, "1ms"},
+		{5 * time.Millisecond, "5ms"},
+		{10 * time.Millisecond, "0.01s"},
+		{420 * time.Millisecond, "0.42s"},
+		{994 * time.Millisecond, "0.99s"},
+		{996 * time.Millisecond, "1s"},
+		{11 * time.Second, "11s"},
+		{59*time.Second + 400*time.Millisecond, "59s"},
+		{59*time.Second + 600*time.Millisecond, "1m"},
+		{5 * time.Minute, "5m"},
+		{5*time.Minute + 12*time.Second, "5m12s"},
+		{59*time.Minute + 59*time.Second, "59m59s"},
+		{59*time.Minute + 59*time.Second + 600*time.Millisecond, "1h"},
+		{5 * time.Hour, "5h"},
+		{5*time.Hour + 23*time.Minute + 29*time.Second, "5h23m"},
+		{5*time.Hour + 23*time.Minute + 30*time.Second, "5h24m"},
+		{23*time.Hour + 59*time.Minute + 30*time.Second, "1d"},
+		{24 * time.Hour, "1d"},
+		{26 * time.Hour, "1d2h"},
+		{24*time.Hour + 15*time.Minute, "1d15m"},
+		{53*time.Hour + 23*time.Minute, "2d5h23m"},
+	}
+
+	for _, tc := range durationCases {
+		assert.Equal(t, tc.want, formatSessionDuration(tc.d), "duration=%v", tc.d)
+	}
+
+	assert.Equal(t,
+		"Disconnected from Signal (EOF; up 5h23m), reconnecting...",
+		formatDisconnectNotice("Signal", "EOF", 5*time.Hour+23*time.Minute),
+	)
+	assert.Equal(t,
+		"Disconnected from Signal (EOF), reconnecting...",
+		formatDisconnectNotice("Signal", "EOF", 0),
+	)
+	assert.Equal(t,
+		"Disconnected from Signal (up 5h23m), reconnecting...",
+		formatDisconnectNotice("Signal", "", 5*time.Hour+23*time.Minute),
+	)
+	assert.Equal(t,
+		"Disconnected from Signal, reconnecting...",
+		formatDisconnectNotice("Signal", "", 0),
+	)
+
+	assert.Equal(t,
+		"Reconnected to Signal (was up 5h23m, down 11s)",
+		formatReconnectNotice("Signal", 5*time.Hour+23*time.Minute, 11*time.Second),
+	)
+	assert.Equal(t,
+		"Reconnected to Signal (was up 5h23m)",
+		formatReconnectNotice("Signal", 5*time.Hour+23*time.Minute, 0),
+	)
+	assert.Equal(t,
+		"Reconnected to Signal (down 11s)",
+		formatReconnectNotice("Signal", 0, 11*time.Second),
+	)
+	assert.Equal(t,
+		"Reconnected to Signal",
+		formatReconnectNotice("Signal", 0, 0),
+	)
+}
+
+func setupGraceReconnectUser(t *testing.T, tomlContent string, br *refreshableTestBridge) (*User, *recordNetConn, uint64, *sync.WaitGroup) {
+	t.Helper()
+
+	u, rc := newRecordingTestUserBridge(t, tomlContent, br.replayTestBridge)
+	u.br = br
+	t.Cleanup(u.stopSyncWorkers)
+
+	u.eventLoopMutex.Lock()
+	u.beginBridgeSessionLocked()
+	u.eventLoopStarted = true
+	u.lastSync = time.Now().Round(0).Add(-time.Hour)
+	gen := u.bridgeSessionGen
+	wg := u.sessionWg
+	u.eventLoopMutex.Unlock()
+
+	u.resetConnTracking(time.Now().Round(0).Add(-5*time.Hour - 23*time.Minute))
+	rc.take()
+
+	return u, rc, gen, wg
+}
+
+func TestDisconnectGraceWindowShortReconnectAndSyncNotices(t *testing.T) {
+	t.Run("0 msgs replayed condenses to single Reconnected notice", func(t *testing.T) {
+		br := &refreshableTestBridge{
+			replayTestBridge: &replayTestBridge{
+				protocol: serviceSignal,
+				channels: []*bridge.ChannelInfo{
+					{ID: "ch1", Name: "general", LastPostAt: time.Now().UnixMilli()},
+					{ID: "ch2", Name: "random", LastPostAt: time.Now().UnixMilli()},
+				},
+			},
+			initialStatus: statusOnline,
+		}
+		u, rc, gen, wg := setupGraceReconnectUser(t, "[signal]\nDisconnectNoticeGrace = \"200ms\"\n", br)
+
+		u.handleBridgeWsErrorFor(serviceSignal, errors.New("EOF"))
+		assert.Empty(t, rc.take())
+
+		u.addUsersToChannelsFor(gen)
+		wg.Wait()
+
+		out := rc.take()
+		assert.Contains(t, out, ":Signal NOTICE * :*** Reconnected to Signal (was up 5h23m, down ")
+		assert.NotContains(t, out, "Disconnected from Signal")
+		assert.NotContains(t, out, "Remote status:")
+		assert.NotContains(t, out, "starting channel synchronization")
+		assert.NotContains(t, out, "channel synchronization completed")
+
+		// Canceled grace timer must not fire after reconnect.
+		u.connMu.Lock()
+		pending := u.disconnectPending
+		u.connMu.Unlock()
+		assert.False(t, pending)
+	})
+
+	t.Run("replayed messages emit Reconnected and completion summary only", func(t *testing.T) {
+		now := time.Now()
+		br := &refreshableTestBridge{
+			replayTestBridge: &replayTestBridge{
+				protocol: serviceSignal,
+				channels: []*bridge.ChannelInfo{
+					{ID: "ch1", Name: "general", LastPostAt: now.UnixMilli()},
+					{ID: "ch2", Name: "random", LastPostAt: now.UnixMilli()},
+				},
+				getReplayEvents: func(_ context.Context, channelID string, _ int64) []*bridge.Event {
+					if channelID != "ch1" {
+						return nil
+					}
+
+					return []*bridge.Event{{
+						Type: "channel_message",
+						Data: &bridge.ChannelMessageEvent{
+							ChannelID: channelID,
+							Text:      "missed during blip",
+							Sender:    &bridge.UserInfo{Nick: "alice", User: "u-alice"},
+							CreateAt:  now.UnixMilli(),
+						},
+					}}
+				},
+			},
+			initialStatus: statusOnline,
+		}
+		u, rc, gen, wg := setupGraceReconnectUser(t, "[signal]\nDisconnectNoticeGrace = \"200ms\"\n", br)
+
+		u.handleBridgeWsErrorFor(serviceSignal, errors.New("EOF"))
+		assert.Empty(t, rc.take())
+
+		u.addUsersToChannelsFor(gen)
+		wg.Wait()
+
+		out := rc.take()
+		assert.Contains(t, out, ":Signal NOTICE * :*** Reconnected to Signal (was up 5h23m, down ")
+		assert.Contains(t, out, ":Signal NOTICE * :*** channel synchronization completed:")
+		assert.Contains(t, out, "1 msgs replayed")
+		assert.NotContains(t, out, "Disconnected from Signal")
+		assert.NotContains(t, out, "Remote status:")
+		assert.NotContains(t, out, "starting channel synchronization")
+	})
+
+	t.Run("ReconnectEvent within grace transitions state and suppresses Remote status", func(t *testing.T) {
+		br := &refreshableTestBridge{
+			replayTestBridge: &replayTestBridge{protocol: serviceRocketChat},
+			initialStatus:    statusOnline,
+		}
+		u, rc, _, _ := setupGraceReconnectUser(t, "[rocketchat]\nDisconnectNoticeGrace = \"200ms\"\n", br)
+
+		u.handleBridgeWsErrorFor(serviceRocketChat, errors.New("ddp read eof"))
+		assert.Empty(t, rc.take())
+		assert.Equal(t, connStateDisconnected, u.connState.Load())
+
+		u.dispatchEvent(&bridge.Event{Type: "reconnect", Data: &bridge.ReconnectEvent{}})
+
+		out := rc.take()
+
+		assert.Equal(t, connStateConnected, u.connState.Load())
+		assert.Contains(t, out, ":Rocket.Chat NOTICE * :*** Reconnected to Rocket.Chat (was up 5h23m, down ")
+		assert.NotContains(t, out, "Disconnected from Rocket.Chat")
+		assert.NotContains(t, out, "Remote status:")
+	})
+
+	t.Run("paired ReconnectEvent and sync within grace stay condensed in either order", func(t *testing.T) {
+		for _, eventFirst := range []bool{true, false} {
+			br := &refreshableTestBridge{
+				replayTestBridge: &replayTestBridge{
+					protocol: serviceRocketChat,
+					channels: []*bridge.ChannelInfo{
+						{ID: "ch1", Name: "general", LastPostAt: time.Now().UnixMilli()},
+					},
+				},
+				initialStatus: statusOnline,
+			}
+			u, rc, gen, wg := setupGraceReconnectUser(t, "[rocketchat]\nDisconnectNoticeGrace = \"200ms\"\n", br)
+
+			u.handleBridgeWsErrorFor(serviceRocketChat, errors.New("ddp read eof"))
+			assert.Empty(t, rc.take())
+
+			if eventFirst {
+				u.dispatchEvent(&bridge.Event{Type: "reconnect", Data: &bridge.ReconnectEvent{}})
+				u.addUsersToChannelsFor(gen)
+				wg.Wait()
+			} else {
+				u.addUsersToChannelsFor(gen)
+				wg.Wait()
+				u.dispatchEvent(&bridge.Event{Type: "reconnect", Data: &bridge.ReconnectEvent{}})
+			}
+
+			out := rc.take()
+			assert.Equal(t, 1, strings.Count(out, "Reconnected to Rocket.Chat"), "eventFirst=%v", eventFirst)
+			assert.NotContains(t, out, "Disconnected from Rocket.Chat", "eventFirst=%v", eventFirst)
+			assert.NotContains(t, out, "Remote status:", "eventFirst=%v", eventFirst)
+			assert.NotContains(t, out, "starting channel synchronization", "eventFirst=%v", eventFirst)
+			assert.NotContains(t, out, "channel synchronization completed", "eventFirst=%v", eventFirst)
+		}
+	})
+}
+
+func TestDisconnectGraceWindowExpiryDisabledAuthExpiredAndTeardown(t *testing.T) {
+	t.Run("prolonged disconnect emits disconnect then full reconnect notices", func(t *testing.T) {
+		br := &refreshableTestBridge{
+			replayTestBridge: &replayTestBridge{
+				protocol: serviceSignal,
+				channels: []*bridge.ChannelInfo{
+					{ID: "ch1", Name: "general", LastPostAt: time.Now().UnixMilli()},
+				},
+			},
+			initialStatus: statusOnline,
+		}
+		u, rc, gen, wg := setupGraceReconnectUser(t, "[signal]\nDisconnectNoticeGrace = \"30ms\"\n", br)
+
+		u.handleBridgeWsErrorFor(serviceSignal, errors.New("EOF"))
+		assert.Empty(t, rc.take())
+
+		assert.Eventually(t, func() bool {
+			return strings.Contains(rc.take(), ":Signal NOTICE * :*** Disconnected from Signal (EOF; up 5h23m), reconnecting...")
+		}, 2*time.Second, 5*time.Millisecond)
+
+		u.addUsersToChannelsFor(gen)
+		wg.Wait()
+
+		out := rc.take()
+		assert.Contains(t, out, ":Signal NOTICE * :*** Reconnected to Signal (was up 5h23m, down ")
+		assert.Contains(t, out, ":Signal NOTICE * :*** Remote status: \x02\x0303online\x03\x02")
+		assert.Contains(t, out, "starting channel synchronization")
+		assert.Contains(t, out, "channel synchronization completed:")
+	})
+
+	t.Run("zero grace emits disconnect immediately", func(t *testing.T) {
+		br := &refreshableTestBridge{
+			replayTestBridge: &replayTestBridge{protocol: serviceSignal},
+			initialStatus:    statusOnline,
+		}
+		u, rc, _, _ := setupGraceReconnectUser(t, "[signal]\nDisconnectNoticeGrace = \"0s\"\n", br)
+
+		u.handleBridgeWsErrorFor(serviceSignal, errors.New("EOF"))
+		assert.Contains(t, rc.take(), ":Signal NOTICE * :*** Disconnected from Signal (EOF; up 5h23m), reconnecting...")
+	})
+
+	t.Run("auth expired cancels pending grace timer and includes uptime", func(t *testing.T) {
+		br := &refreshableTestBridge{
+			replayTestBridge: &replayTestBridge{protocol: serviceSignal},
+			initialStatus:    statusOnline,
+		}
+		u, rc, _, _ := setupGraceReconnectUser(t, "[signal]\nDisconnectNoticeGrace = \"40ms\"\n", br)
+
+		u.handleBridgeWsErrorFor(serviceSignal, errors.New("EOF"))
+		assert.Empty(t, rc.take())
+
+		u.handleBridgeWsErrorFor(serviceSignal, bridge.WrapAuthExpired(errors.New("device unlinked")))
+
+		out := rc.take()
+		assert.Contains(t, out, ":Signal NOTICE * :*** \x02\x0304SESSION EXPIRED\x03\x02: Disconnected from Signal (device unlinked) — please re-authenticate (up 5h23m)")
+
+		u.connMu.Lock()
+		pending := u.disconnectPending
+		timer := u.disconnectTimer
+		u.connMu.Unlock()
+		assert.False(t, pending)
+		assert.Nil(t, timer)
+
+		time.Sleep(70 * time.Millisecond)
+		assert.Empty(t, rc.take())
+	})
+
+	t.Run("stopSyncWorkers cancels pending grace timer", func(t *testing.T) {
+		br := &refreshableTestBridge{
+			replayTestBridge: &replayTestBridge{protocol: serviceSignal},
+			initialStatus:    statusOnline,
+		}
+		u, rc, _, _ := setupGraceReconnectUser(t, "[signal]\nDisconnectNoticeGrace = \"40ms\"\n", br)
+
+		u.handleBridgeWsErrorFor(serviceSignal, errors.New("EOF"))
+		u.stopSyncWorkers()
+
+		u.connMu.Lock()
+		pending := u.disconnectPending
+		timer := u.disconnectTimer
+		u.connMu.Unlock()
+		assert.False(t, pending)
+		assert.Nil(t, timer)
+
+		time.Sleep(70 * time.Millisecond)
+		assert.Empty(t, rc.take())
+	})
+
+	t.Run("stopped session suppresses disconnect arming, delayed fire, and logout races", func(t *testing.T) {
+		br := &slowLogoutTestBridge{
+			replayTestBridge: &replayTestBridge{protocol: serviceSignal},
+			logoutDelay:      60 * time.Millisecond,
+		}
+		u, rc := newRecordingTestUserBridge(t, "[signal]\nDisconnectNoticeGrace = \"25ms\"\n", br.replayTestBridge)
+		u.br = br
+		t.Cleanup(u.stopSyncWorkers)
+
+		u.eventLoopMutex.Lock()
+		u.beginBridgeSessionLocked()
+		u.eventLoopMutex.Unlock()
+		u.resetConnTracking(time.Now().Round(0).Add(-time.Hour))
+		rc.take()
+
+		// logoutFrom cancels pending grace timer before slow br.Logout runs.
+		u.handleBridgeWsErrorFor(serviceSignal, errors.New("EOF"))
+
+		err := u.logoutFrom(serviceSignal)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		assert.Empty(t, rc.take())
+
+		// Disconnect callbacks arriving after stopSyncWorkers must neither arm a timer nor emit a notice.
+		u.resetConnTracking(time.Now().Round(0).Add(-time.Hour))
+		u.handleBridgeWsErrorFor(serviceSignal, errors.New("late EOF after logout"))
+
+		u.connMu.Lock()
+		pending := u.disconnectPending
+		timer := u.disconnectTimer
+		u.connMu.Unlock()
+		assert.False(t, pending)
+		assert.Nil(t, timer)
+		assert.Empty(t, rc.take())
+
+		// A timer already past connMu when stopSyncWorkers ran must still be suppressed by isSessionStopped.
+		u.connMu.Lock()
+		u.connState.Store(connStateDisconnected)
+		u.disconnectPending = true
+		gen := u.disconnectTimerGen
+		u.connMu.Unlock()
+
+		u.fireDisconnectNotice(gen, serviceSignal, "Disconnected from Signal (EOF), reconnecting...")
+		assert.Empty(t, rc.take())
+	})
+}
+
+type slowLogoutTestBridge struct {
+	*replayTestBridge
+
+	logoutDelay time.Duration
+}
+
+func (b *slowLogoutTestBridge) Logout(_ context.Context) error {
+	time.Sleep(b.logoutDelay)
+
+	return nil
+}
+
+func TestDisconnectGraceWindowPresenceInitialBlipAndEdgeCases(t *testing.T) {
+	t.Run("grace reconnect skips StatusUser without ConnectPresenceSetter", func(t *testing.T) {
+		var statusCalls atomic.Int32
+
+		br := &connectPresenceTestBridge{
+			replayTestBridge: &replayTestBridge{protocol: serviceSignal},
+			status:           statusOnline,
+			setOnline:        false,
+			onStatus: func() {
+				statusCalls.Add(1)
+			},
+		}
+		u, rc := newRecordingTestUserBridge(t, "[signal]\nDisconnectNoticeGrace = \"200ms\"\n", br.replayTestBridge)
+		u.br = br
+		t.Cleanup(u.stopSyncWorkers)
+
+		u.eventLoopMutex.Lock()
+		u.beginBridgeSessionLocked()
+		u.eventLoopStarted = true
+		u.eventLoopMutex.Unlock()
+		u.resetConnTracking(time.Now().Round(0).Add(-time.Hour))
+		rc.take()
+
+		u.handleBridgeWsErrorFor(serviceSignal, errors.New("EOF"))
+		u.handleBridgeReconnect()
+
+		out := rc.take()
+		assert.Contains(t, out, ":Signal NOTICE * :*** Reconnected to Signal (was up 1h, down ")
+		assert.NotContains(t, out, "Remote status:")
+		assert.Equal(t, int32(0), statusCalls.Load())
+	})
+
+	t.Run("grace reconnect still restores online presence for ConnectPresenceSetter direct and busy retry", func(t *testing.T) {
+		for _, busy := range []bool{false, true} {
+			br := &connectPresenceTestBridge{
+				replayTestBridge: &replayTestBridge{protocol: serviceMatrix},
+				status:           statusOffline,
+				setOnline:        true,
+			}
+			u, rc := newRecordingTestUserBridge(t, "[matrix]\nDisconnectNoticeGrace = \"200ms\"\n", br.replayTestBridge)
+			u.br = br
+			t.Cleanup(u.stopSyncWorkers)
+
+			u.eventLoopMutex.Lock()
+			u.beginBridgeSessionLocked()
+			u.eventLoopStarted = true
+			wg := u.sessionWg
+			u.eventLoopMutex.Unlock()
+			u.resetConnTracking(time.Now().Round(0).Add(-time.Hour))
+			rc.take()
+
+			u.handleBridgeWsErrorFor(serviceMatrix, errors.New("sync error"))
+
+			if busy {
+				u.statusMu.Lock()
+				u.handleBridgeReconnect()
+				u.statusMu.Unlock()
+				wg.Wait()
+			} else {
+				u.handleBridgeReconnect()
+			}
+
+			calls, last := br.calls()
+			assert.Equal(t, 1, calls, "busy=%v", busy)
+			assert.Equal(t, statusOnline, last, "busy=%v", busy)
+			assert.Equal(t, selfStatusOnline, u.getSelfStatus(), "busy=%v", busy)
+
+			out := rc.take()
+			assert.Contains(t, out, ":[matrix] NOTICE * :*** Reconnected to [matrix] (was up 1h, down ", "busy=%v", busy)
+			assert.NotContains(t, out, "Remote status:", "busy=%v", busy)
+		}
+	})
+
+	t.Run("initial login blip does not suppress initial channel sync notices", func(t *testing.T) {
+		br := &refreshableTestBridge{
+			replayTestBridge: &replayTestBridge{
+				protocol: serviceSignal,
+				channels: []*bridge.ChannelInfo{
+					{ID: "ch1", Name: "general", LastPostAt: time.Now().UnixMilli()},
+				},
+			},
+			initialStatus: statusOnline,
+		}
+		u, rc := newRecordingTestUserBridge(t, "[signal]\nDisconnectNoticeGrace = \"200ms\"\n", br.replayTestBridge)
+		u.br = br
+		u.eventChan = make(chan *bridge.Event, 8)
+
+		t.Cleanup(func() {
+			u.stopSyncWorkers()
+			u.stopEventLoop()
+		})
+
+		u.eventLoopMutex.Lock()
+		u.beginBridgeSessionLocked()
+		u.eventLoopStarted = false
+		u.lastSync = time.Time{}
+		gen := u.bridgeSessionGen
+		wg := u.sessionWg
+		u.eventLoopMutex.Unlock()
+
+		u.resetConnTracking(time.Now().Round(0).Add(-5 * time.Second))
+		rc.take()
+
+		u.handleBridgeWsErrorFor(serviceSignal, errors.New("startup EOF"))
+		u.addUsersToChannelsFor(gen)
+		wg.Wait()
+
+		out := rc.take()
+		assert.Contains(t, out, "starting channel synchronization")
+		assert.Contains(t, out, "channel synchronization completed:")
+	})
+
+	t.Run("prolonged Rocket.Chat ReconnectEvent paired with sync does not duplicate Remote status", func(t *testing.T) {
+		for _, eventFirst := range []bool{true, false} {
+			br := &refreshableTestBridge{
+				replayTestBridge: &replayTestBridge{
+					protocol: serviceRocketChat,
+					channels: []*bridge.ChannelInfo{
+						{ID: "ch1", Name: "general", LastPostAt: time.Now().UnixMilli()},
+					},
+				},
+				initialStatus: statusOnline,
+			}
+			u, rc, gen, wg := setupGraceReconnectUser(t, "[rocketchat]\nDisconnectNoticeGrace = \"25ms\"\n", br)
+
+			u.handleBridgeWsErrorFor(serviceRocketChat, errors.New("ddp read eof"))
+			assert.Eventually(t, func() bool {
+				return strings.Contains(rc.take(), ":Rocket.Chat NOTICE * :*** Disconnected from Rocket.Chat (ddp read eof; up 5h23m), reconnecting...")
+			}, 2*time.Second, 5*time.Millisecond)
+
+			if eventFirst {
+				u.dispatchEvent(&bridge.Event{Type: "reconnect", Data: &bridge.ReconnectEvent{}})
+				u.addUsersToChannelsFor(gen)
+				wg.Wait()
+			} else {
+				u.addUsersToChannelsFor(gen)
+				wg.Wait()
+				u.dispatchEvent(&bridge.Event{Type: "reconnect", Data: &bridge.ReconnectEvent{}})
+			}
+
+			out := rc.take()
+			assert.Equal(t, 1, strings.Count(out, "Reconnected to Rocket.Chat"), "eventFirst=%v", eventFirst)
+			assert.Equal(t, 1, strings.Count(out, "Remote status:"), "eventFirst=%v", eventFirst)
+			assert.Contains(t, out, "starting channel synchronization", "eventFirst=%v", eventFirst)
+			assert.Contains(t, out, "channel synchronization completed:", "eventFirst=%v", eventFirst)
+		}
+	})
+
+	t.Run("non-heavy prolonged reconnect with replayed messages emits completion summary", func(t *testing.T) {
+		now := time.Now()
+		br := &refreshableTestBridge{
+			replayTestBridge: &replayTestBridge{
+				protocol: serviceSignal,
+				channels: []*bridge.ChannelInfo{
+					{ID: "ch1", Name: "general", LastPostAt: now.UnixMilli()},
+				},
+				getReplayEvents: func(_ context.Context, channelID string, _ int64) []*bridge.Event {
+					return []*bridge.Event{{
+						Type: "channel_message",
+						Data: &bridge.ChannelMessageEvent{
+							ChannelID: channelID,
+							Text:      "missed during outage",
+							Sender:    &bridge.UserInfo{Nick: "alice", User: "u-alice"},
+							CreateAt:  now.UnixMilli(),
+						},
+					}}
+				},
+			},
+			initialStatus: statusOnline,
+		}
+		u, rc, gen, wg := setupGraceReconnectUser(t, "[signal]\nDisconnectNoticeGrace = \"25ms\"\n", br)
+
+		// Recent lastSync makes isHeavySync false while grace expires.
+		u.eventLoopMutex.Lock()
+		u.lastSync = now.Round(0).Add(-time.Minute)
+		u.eventLoopMutex.Unlock()
+
+		u.handleBridgeWsErrorFor(serviceSignal, errors.New("EOF"))
+		assert.Eventually(t, func() bool {
+			return strings.Contains(rc.take(), "Disconnected from Signal")
+		}, 2*time.Second, 5*time.Millisecond)
+
+		u.addUsersToChannelsFor(gen)
+		wg.Wait()
+
+		out := rc.take()
+		assert.Contains(t, out, ":Signal NOTICE * :*** Reconnected to Signal")
+		assert.Contains(t, out, ":Signal NOTICE * :*** channel synchronization completed:")
+		assert.Contains(t, out, "1 msgs replayed")
+		assert.NotContains(t, out, "starting channel synchronization")
+	})
+
+	t.Run("markConnectedSince, auth-expired zero-uptime disconnect, and ReconnectEvent after auth-expired", func(t *testing.T) {
+		var statusCalls atomic.Int32
+
+		br := &connectPresenceTestBridge{
+			replayTestBridge: &replayTestBridge{protocol: serviceMatrix},
+			status:           statusOnline,
+			setOnline:        true,
+			onStatus: func() {
+				statusCalls.Add(1)
+			},
+		}
+		u, rc := newRecordingTestUserBridge(t, "", br.replayTestBridge)
+		u.br = br
+		t.Cleanup(u.stopSyncWorkers)
+
+		t0 := time.Now().Round(0).Add(-2 * time.Hour)
+		t1 := time.Now().Round(0).Add(-5 * time.Minute)
+
+		u.resetConnTracking(t0)
+
+		u.markConnectedSince(t1)
+		u.connMu.Lock()
+		assert.Equal(t, t1, u.connectedSince)
+		u.connState.Store(connStateDisconnected)
+		u.disconnectedAt = time.Now().Round(0).Add(-time.Minute)
+		u.prevSessionUptime = 0
+		u.connMu.Unlock()
+
+		// Must not overwrite connectedSince while disconnected.
+		u.markConnectedSince(time.Now().Round(0))
+		u.connMu.Lock()
+		assert.Equal(t, t1, u.connectedSince)
+		u.connMu.Unlock()
+
+		// Auth expiry after a 0-uptime disconnect must not report offline duration as uptime.
+		u.handleBridgeAuthExpired(serviceMatrix, "token revoked")
+
+		out := rc.take()
+		assert.Contains(t, out, "SESSION EXPIRED")
+		assert.NotContains(t, out, "(up ")
+
+		// Late ReconnectEvent while auth-expired must not probe StatusUser.
+		u.dispatchEvent(&bridge.Event{Type: "reconnect", Data: &bridge.ReconnectEvent{}})
+		assert.Equal(t, int32(0), statusCalls.Load())
+		assert.Empty(t, rc.take())
+	})
+}

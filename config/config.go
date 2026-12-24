@@ -208,6 +208,7 @@ type SharedConfig struct {
 	MaxReplayDuration         time.Duration
 	LazyJoinDuration          time.Duration
 	HeavySyncThreshold        time.Duration
+	DisconnectNoticeGrace     time.Duration
 	DefaultDMOfflineThreshold time.Duration
 
 	HideReplies      bool
@@ -545,6 +546,7 @@ func (c *Config) buildSharedConfig(section string) SharedConfig {
 		MaxReplayDuration:         c.v.GetDuration(k("MaxReplayDuration")),
 		LazyJoinDuration:          c.v.GetDuration(k("LazyJoinDuration")),
 		HeavySyncThreshold:        c.v.GetDuration(k("HeavySyncThreshold")),
+		DisconnectNoticeGrace:     c.v.GetDuration(k("DisconnectNoticeGrace")),
 		DefaultDMOfflineThreshold: c.v.GetDuration(k("DefaultDMOfflineThreshold")),
 
 		HideReplies:      c.v.GetBool(k("HideReplies")),
@@ -1031,6 +1033,7 @@ func setDefaults(v *viper.Viper) {
 	v.SetDefault(sectionCommon+".MaxReplayDuration", "744h")
 	v.SetDefault(sectionCommon+".LazyJoinDuration", "504h")
 	v.SetDefault(sectionCommon+".HeavySyncThreshold", "15m")
+	v.SetDefault(sectionCommon+".DisconnectNoticeGrace", "20s")
 	v.SetDefault(sectionCommon+".DefaultDMOfflineThreshold", "24h")
 	v.SetDefault(sectionCommon+".MessageAttachmentShortFieldMaxLineLength", 100)
 	v.SetDefault(sectionCommon+".HighlightRepliedThreads", "off")

@@ -54,6 +54,10 @@ const maxInviteTextLen = 400
 // eventChanBufferSize gives bridges headroom while loginTo completes startup sync.
 const eventChanBufferSize = 1000
 
+// defaultDisconnectNoticeGrace delays transient disconnect IRC notices so brief
+// socket recycles condense into a single Reconnected notice.
+const defaultDisconnectNoticeGrace = 20 * time.Second
+
 var lastViewedFlushInterval = 250 * time.Millisecond
 
 const (
@@ -122,6 +126,16 @@ type UserBridge struct {
 	antiIdleWake chan struct{}
 	quitting     atomic.Bool
 	connState    atomic.Int32
+
+	connMu                 sync.Mutex
+	connectedSince         time.Time
+	disconnectedAt         time.Time
+	prevSessionUptime      time.Duration
+	disconnectPending      bool
+	disconnectTimer        *time.Timer
+	disconnectTimerGen     uint64
+	graceSyncPending       bool
+	reconnectEventConsumed bool
 
 	statusRetryPending atomic.Bool
 
@@ -726,7 +740,7 @@ func (u *User) dispatchEventFor(br bridge.Bridger, event *bridge.Event) (dispatc
 	case *bridge.UsersLoadedEvent:
 		u.syncUsersChannel()
 	case *bridge.ReconnectEvent:
-		u.notifyOwnStatus(u.sessionContext())
+		u.handleBridgeReconnectEvent()
 	case *bridge.StatusChangeEvent:
 		u.handleStatusChangeEventFor(br, e)
 	case *bridge.ReactionAddEvent, *bridge.ReactionRemoveEvent:
@@ -3010,10 +3024,10 @@ func (u *User) addUsersToChannelsFor(bridgeGen uint64) {
 		ellipsis = "…"
 	}
 
-	u.handleBridgeReconnect()
+	withinGrace := u.handleBridgeReconnectFromSync() && isReconnect
 
 	// Announce if this is initial login OR a long-offline reconnect
-	if isHeavySync {
+	if isHeavySync && !withinGrace {
 		logger.Info("starting channel synchronization and history replays")
 		u.sendServerNotice(fmt.Sprintf("starting channel synchronization and history replays%s (this could be a while)%s", ellipsis, ellipsis))
 	}
@@ -3212,12 +3226,17 @@ func (u *User) addUsersToChannelsFor(bridgeGen uint64) {
 		}
 		u.eventLoopMutex.Unlock()
 
-		// Only announce completion if it was a heavy sync and wasn't aborted
-		if isHeavySync {
+		// Announce completion on heavy syncs or whenever messages were replayed
+		// (skipping the IRC notice on empty grace-window reconnects).
+		replayedMsgs := stats.replayedMessages.Load()
+		if isHeavySync || replayedMsgs > 0 {
 			duration := time.Since(syncStartTime)
 			summary := formatSyncSummary(&stats, duration)
 			logger.Info(summary)
-			u.sendServerNotice(summary + ".")
+
+			if !withinGrace || replayedMsgs > 0 {
+				u.sendServerNotice(summary + ".")
+			}
 		}
 
 		// Initial channel sync and history replay are complete; join &messages, then
@@ -4731,25 +4750,35 @@ func (u *User) sharedCfgFor(br bridge.Bridger) *config.SharedConfig {
 			}
 		}
 
-		switch br.Protocol() {
-		case serviceMatrix:
-			return &u.cfg.Matrix().SharedConfig
-		case serviceSlack:
-			return &u.cfg.Slack().SharedConfig
-		case serviceMsTeams:
-			return &u.cfg.MSTeams().SharedConfig
-		case serviceGoogleChat:
-			return &u.cfg.GoogleChat().SharedConfig
-		case serviceRocketChat:
-			return &u.cfg.RocketChat().SharedConfig
-		case serviceSignal:
-			return &u.cfg.Signal().SharedConfig
-		case serviceWhatsApp:
-			return &u.cfg.WhatsApp().SharedConfig
-		}
+		return u.sharedCfgForProtocol(br.Protocol())
 	}
 
-	return &u.cfg.Mattermost().SharedConfig
+	return u.sharedCfgForProtocol("")
+}
+
+func (u *User) sharedCfgForProtocol(protocol string) *config.SharedConfig {
+	if u.cfg == nil {
+		return nil
+	}
+
+	switch protocol {
+	case serviceMatrix:
+		return &u.cfg.Matrix().SharedConfig
+	case serviceSlack:
+		return &u.cfg.Slack().SharedConfig
+	case serviceMsTeams:
+		return &u.cfg.MSTeams().SharedConfig
+	case serviceGoogleChat:
+		return &u.cfg.GoogleChat().SharedConfig
+	case serviceRocketChat:
+		return &u.cfg.RocketChat().SharedConfig
+	case serviceSignal:
+		return &u.cfg.Signal().SharedConfig
+	case serviceWhatsApp:
+		return &u.cfg.WhatsApp().SharedConfig
+	default:
+		return &u.cfg.Mattermost().SharedConfig
+	}
 }
 
 func (u *User) isReplayExcluded(brchannel *bridge.ChannelInfo, channelName string) bool {
@@ -4962,6 +4991,7 @@ func (u *User) teardownPreviousBridge() bool {
 	}
 
 	u.away.Store(false)
+	u.cancelDisconnectTimer()
 
 	_ = prevBr.Logout(u.ctx)
 
@@ -5070,7 +5100,7 @@ func (u *User) loginTo(protocol string) error {
 		}
 	}
 
-	u.connState.Store(connStateConnected)
+	u.resetConnTracking(time.Now().Round(0))
 	u.resetLoginReady()
 	u.initialSyncDone.Store(false)
 	u.channelsBackfilled.Store(false)
@@ -5190,6 +5220,8 @@ func (u *User) loginTo(protocol string) error {
 	u.br = br
 	u.eventLoopMutex.Unlock()
 
+	u.markConnectedSince(time.Now().Round(0))
+
 	u.syncInitialSelfStatus(br)
 	u.captureInitialOwnStatus(br)
 
@@ -5226,6 +5258,8 @@ func (u *User) logoutFrom(protocol string) error {
 	// event loop, and that loop is started while holding the mutex.
 	br := u.currentBridge()
 	if br != nil {
+		u.cancelDisconnectTimer()
+
 		_ = br.Logout(u.ctx)
 
 		u.stopSyncWorkers()
@@ -5449,6 +5483,8 @@ func (u *User) stopSyncWorkers() {
 	if cancel != nil {
 		cancel()
 	}
+
+	u.cancelDisconnectTimer()
 
 	if wg == nil {
 		return
@@ -6579,23 +6615,248 @@ func (u *User) handleBridgeWsErrorFor(protocol string, err error) {
 	u.handleBridgeDisconnect(protocol, "")
 }
 
+func formatSessionDuration(d time.Duration) string {
+	if d <= 0 {
+		return ""
+	}
+
+	if d < 10*time.Millisecond {
+		if ms := d.Round(time.Millisecond).Milliseconds(); ms > 0 {
+			return fmt.Sprintf("%dms", ms)
+		}
+
+		return "<1ms"
+	}
+
+	if d < time.Second {
+		if rounded := d.Round(10 * time.Millisecond); rounded < time.Second {
+			return fmt.Sprintf("%.2fs", rounded.Seconds())
+		}
+
+		d = time.Second
+	}
+
+	sec := int64(d.Round(time.Second) / time.Second)
+	if sec < 60 {
+		return fmt.Sprintf("%ds", sec)
+	}
+
+	if sec < 3600 {
+		if s := sec % 60; s > 0 {
+			return fmt.Sprintf("%dm%ds", sec/60, s)
+		}
+
+		return fmt.Sprintf("%dm", sec/60)
+	}
+
+	// >= 1h: round to nearest minute so long uptimes stay concise (e.g. 5h23m, 2d5h23m).
+	mins := int64(d.Round(time.Minute) / time.Minute)
+	if mins < 24*60 {
+		if m := mins % 60; m > 0 {
+			return fmt.Sprintf("%dh%dm", mins/60, m)
+		}
+
+		return fmt.Sprintf("%dh", mins/60)
+	}
+
+	days, rem := mins/(24*60), mins%(24*60)
+
+	var b strings.Builder
+
+	fmt.Fprintf(&b, "%dd", days)
+
+	if h := rem / 60; h > 0 {
+		fmt.Fprintf(&b, "%dh", h)
+	}
+
+	if m := rem % 60; m > 0 {
+		fmt.Fprintf(&b, "%dm", m)
+	}
+
+	return b.String()
+}
+
+func formatDisconnectNotice(protoName, reason string, uptime time.Duration) string {
+	reason = sanitizeIRCTrailing(reason)
+	up := formatSessionDuration(uptime)
+
+	var detail string
+
+	switch {
+	case reason != "" && up != "":
+		detail = " (" + reason + "; up " + up + ")"
+	case reason != "":
+		detail = " (" + reason + ")"
+	case up != "":
+		detail = " (up " + up + ")"
+	}
+
+	return fmt.Sprintf("Disconnected from %s%s, reconnecting...", protoName, detail)
+}
+
+func formatReconnectNotice(protoName string, prevUptime, downtime time.Duration) string {
+	up := formatSessionDuration(prevUptime)
+	down := formatSessionDuration(downtime)
+
+	switch {
+	case up != "" && down != "":
+		return fmt.Sprintf("Reconnected to %s (was up %s, down %s)", protoName, up, down)
+	case up != "":
+		return fmt.Sprintf("Reconnected to %s (was up %s)", protoName, up)
+	case down != "":
+		return fmt.Sprintf("Reconnected to %s (down %s)", protoName, down)
+	default:
+		return fmt.Sprintf("Reconnected to %s", protoName)
+	}
+}
+
+func (u *User) disconnectNoticeGrace(protocol string) time.Duration {
+	if br := u.currentBridge(); br != nil {
+		if sc, ok := br.(bridge.SharedConfigurer); ok {
+			if cfg := sc.SharedConfig(); cfg != nil {
+				return cfg.DisconnectNoticeGrace
+			}
+		}
+
+		if protocol == "" {
+			protocol = br.Protocol()
+		}
+	}
+
+	if cfg := u.sharedCfgForProtocol(protocol); cfg != nil {
+		return cfg.DisconnectNoticeGrace
+	}
+
+	return defaultDisconnectNoticeGrace
+}
+
+func (u *User) cancelDisconnectTimerLocked() {
+	u.disconnectTimerGen++
+	u.disconnectPending = false
+
+	if u.disconnectTimer != nil {
+		u.disconnectTimer.Stop()
+		u.disconnectTimer = nil
+	}
+}
+
+func (u *User) cancelDisconnectTimer() {
+	u.connMu.Lock()
+	u.cancelDisconnectTimerLocked()
+	u.connMu.Unlock()
+}
+
+func (u *User) resetConnTracking(now time.Time) {
+	u.connMu.Lock()
+	u.cancelDisconnectTimerLocked()
+	u.connState.Store(connStateConnected)
+	u.connectedSince = now
+	u.disconnectedAt = time.Time{}
+	u.prevSessionUptime = 0
+	u.graceSyncPending = false
+	u.reconnectEventConsumed = false
+	u.connMu.Unlock()
+}
+
+func (u *User) markConnectedSince(now time.Time) {
+	u.connMu.Lock()
+	if u.connState.Load() == connStateConnected {
+		u.connectedSince = now
+	}
+	u.connMu.Unlock()
+}
+
+func (u *User) isSessionStopped() bool {
+	if u.quitting.Load() || (u.ctx != nil && u.ctx.Err() != nil) {
+		return true
+	}
+
+	u.eventLoopMutex.Lock()
+	stopped := u.sessionStopping || (u.sessionCtx != nil && u.sessionCtx.Err() != nil)
+	u.eventLoopMutex.Unlock()
+
+	return stopped
+}
+
+func (u *User) fireDisconnectNotice(gen uint64, protocol, noticeMsg string) {
+	u.connMu.Lock()
+	if !u.disconnectPending || u.disconnectTimerGen != gen || u.connState.Load() != connStateDisconnected {
+		u.connMu.Unlock()
+
+		return
+	}
+
+	u.disconnectPending = false
+	u.disconnectTimer = nil
+	u.connMu.Unlock()
+
+	if u.isSessionStopped() {
+		return
+	}
+
+	u.sendServerNotice(noticeMsg, protocol)
+}
+
 func (u *User) handleBridgeDisconnect(protocol, reason string) {
-	if !u.connState.CompareAndSwap(connStateConnected, connStateDisconnected) {
+	if u.isSessionStopped() {
 		return
 	}
 
 	protoName := u.protocolServerName(protocol)
+	grace := u.disconnectNoticeGrace(protocol)
 
-	detail := ""
-	if reason != "" {
-		detail = " (" + sanitizeIRCTrailing(reason) + ")"
+	u.connMu.Lock()
+	if !u.connState.CompareAndSwap(connStateConnected, connStateDisconnected) {
+		u.connMu.Unlock()
+
+		return
 	}
 
-	u.sendServerNotice(fmt.Sprintf("Disconnected from %s%s, reconnecting...", protoName, detail), protocol)
+	now := time.Now().Round(0)
+
+	var uptime time.Duration
+	if !u.connectedSince.IsZero() {
+		uptime = now.Sub(u.connectedSince)
+	}
+
+	u.disconnectedAt = now
+	u.prevSessionUptime = uptime
+	u.graceSyncPending = false
+	u.reconnectEventConsumed = false
+	u.cancelDisconnectTimerLocked()
+
+	noticeMsg := formatDisconnectNotice(protoName, reason, uptime)
+
+	if grace > 0 {
+		gen := u.disconnectTimerGen
+		u.disconnectPending = true
+		u.disconnectTimer = time.AfterFunc(grace, func() {
+			u.fireDisconnectNotice(gen, protocol, noticeMsg)
+		})
+		u.connMu.Unlock()
+
+		if u.isSessionStopped() {
+			u.cancelDisconnectTimer()
+
+			return
+		}
+
+		logger.Debugf("%s (deferring IRC notice for %s)", noticeMsg, grace)
+
+		return
+	}
+
+	u.connMu.Unlock()
+
+	if u.isSessionStopped() {
+		return
+	}
+
+	u.sendServerNotice(noticeMsg, protocol)
 }
 
 func (u *User) handleBridgeAuthExpired(protocol, reason string) {
-	if u.connState.Swap(connStateAuthExpired) == connStateAuthExpired {
+	if u.connState.Load() == connStateAuthExpired {
 		return
 	}
 
@@ -6607,12 +6868,36 @@ func (u *User) handleBridgeAuthExpired(protocol, reason string) {
 
 	protoName := u.protocolServerName(protocol)
 
+	u.connMu.Lock()
+	if u.connState.Swap(connStateAuthExpired) == connStateAuthExpired {
+		u.connMu.Unlock()
+
+		return
+	}
+
+	uptime := u.prevSessionUptime
+	if uptime <= 0 && u.disconnectedAt.IsZero() && !u.connectedSince.IsZero() {
+		uptime = time.Now().Round(0).Sub(u.connectedSince)
+	}
+
+	u.cancelDisconnectTimerLocked()
+	u.disconnectedAt = time.Time{}
+	u.prevSessionUptime = 0
+	u.graceSyncPending = false
+	u.reconnectEventConsumed = false
+	u.connMu.Unlock()
+
 	detail := ""
 	if reason != "" {
 		detail = " (" + sanitizeIRCTrailing(reason) + ")"
 	}
 
-	u.sendServerNotice(fmt.Sprintf("\x02\x0304SESSION EXPIRED\x03\x02: Disconnected from %s%s — please re-authenticate", protoName, detail), protocol)
+	upSuffix := ""
+	if up := formatSessionDuration(uptime); up != "" {
+		upSuffix = " (up " + up + ")"
+	}
+
+	u.sendServerNotice(fmt.Sprintf("\x02\x0304SESSION EXPIRED\x03\x02: Disconnected from %s%s — please re-authenticate%s", protoName, detail, upSuffix), protocol)
 
 	if u.Srv == nil || protocol == "" {
 		return
@@ -6624,14 +6909,67 @@ func (u *User) handleBridgeAuthExpired(protocol, reason string) {
 }
 
 func (u *User) handleBridgeReconnect() {
-	if !u.connState.CompareAndSwap(connStateDisconnected, connStateConnected) {
-		return
-	}
+	u.completeBridgeReconnect(false, false)
+}
 
+func (u *User) handleBridgeReconnectFromSync() bool {
+	_, withinGrace, _ := u.completeBridgeReconnect(true, false)
+
+	return withinGrace
+}
+
+func (u *User) handleBridgeReconnectEvent() {
+	reconnected, _, consumed := u.completeBridgeReconnect(false, true)
+	if !reconnected && !consumed && u.connState.Load() != connStateAuthExpired {
+		u.notifyOwnStatus(u.sessionContext())
+	}
+}
+
+func (u *User) completeBridgeReconnect(fromSync, fromEvent bool) (bool, bool, bool) {
 	protoName := u.protocolServerName()
 
-	u.sendServerNotice(fmt.Sprintf("Reconnected to %s", protoName))
-	u.notifyOwnStatus(u.sessionContext())
+	u.connMu.Lock()
+
+	if fromEvent && u.reconnectEventConsumed {
+		u.reconnectEventConsumed = false
+		u.connMu.Unlock()
+
+		return false, false, true
+	}
+
+	if !u.connState.CompareAndSwap(connStateDisconnected, connStateConnected) {
+		withinGrace := false
+		if fromSync && u.graceSyncPending {
+			withinGrace = true
+			u.graceSyncPending = false
+		}
+
+		u.connMu.Unlock()
+
+		return false, withinGrace, false
+	}
+
+	now := time.Now().Round(0)
+	withinGrace := u.disconnectPending
+	prevUptime := u.prevSessionUptime
+
+	var downtime time.Duration
+	if !u.disconnectedAt.IsZero() {
+		downtime = now.Sub(u.disconnectedAt)
+	}
+
+	u.cancelDisconnectTimerLocked()
+	u.connectedSince = now
+	u.disconnectedAt = time.Time{}
+	u.prevSessionUptime = 0
+	u.graceSyncPending = fromEvent && withinGrace
+	u.reconnectEventConsumed = fromSync
+	u.connMu.Unlock()
+
+	u.sendServerNotice(formatReconnectNotice(protoName, prevUptime, downtime))
+	u.refreshOwnStatus(u.sessionContext(), !withinGrace)
+
+	return true, withinGrace, false
 }
 
 type pendingStatusNotice struct {
@@ -6725,7 +7063,7 @@ func (u *User) ensureOnlineOnConnect(ctx context.Context, br bridge.Bridger, sta
 	return u.setOnlineLocked(ctx, br, status), false
 }
 
-func (u *User) scheduleOwnStatusRetry(br bridge.Bridger, initial bool) {
+func (u *User) scheduleOwnStatusRetry(br bridge.Bridger, initial, emitNotice bool) {
 	if br == nil || !u.statusRetryPending.CompareAndSwap(false, true) {
 		return
 	}
@@ -6733,14 +7071,14 @@ func (u *User) scheduleOwnStatusRetry(br bridge.Bridger, initial bool) {
 	started := u.startSyncTask(br, func(ctx context.Context) {
 		defer u.statusRetryPending.Store(false)
 
-		u.retryOwnStatusAfterLock(ctx, br, initial)
+		u.retryOwnStatusAfterLock(ctx, br, initial, emitNotice)
 	})
 	if !started {
 		u.statusRetryPending.Store(false)
 	}
 }
 
-func (u *User) retryOwnStatusAfterLock(ctx context.Context, br bridge.Bridger, initial bool) {
+func (u *User) retryOwnStatusAfterLock(ctx context.Context, br bridge.Bridger, initial, emitNotice bool) {
 	if !u.statusMu.LockContext(ctx) {
 		return
 	}
@@ -6784,7 +7122,9 @@ func (u *User) retryOwnStatusAfterLock(ctx context.Context, br bridge.Bridger, i
 		return
 	}
 
-	u.sendServerNotice(formatRemoteStatusNotice(status), br.Protocol())
+	if emitNotice {
+		u.sendServerNotice(formatRemoteStatusNotice(status), br.Protocol())
+	}
 }
 
 func onlineStatusFromStatus(status string) string {
@@ -6807,15 +7147,26 @@ func onlineStatusFromStatus(status string) string {
 }
 
 func (u *User) notifyOwnStatus(ctx context.Context) {
+	u.refreshOwnStatus(ctx, true)
+}
+
+func (u *User) refreshOwnStatus(ctx context.Context, emitNotice bool) {
+	if !emitNotice {
+		setter, ok := u.currentBridge().(bridge.ConnectPresenceSetter)
+		if !ok || !setter.SetOnlineOnConnect() {
+			return
+		}
+	}
+
 	status, proto, busy := u.fetchOwnStatus(ctx)
 	if busy {
 		//nolint:contextcheck // Detached session-scoped retry uses u.sessionCtx via startSyncTask.
-		u.scheduleOwnStatusRetry(u.currentBridge(), false)
+		u.scheduleOwnStatusRetry(u.currentBridge(), false, emitNotice)
 
 		return
 	}
 
-	if status == "" {
+	if status == "" || !emitNotice {
 		return
 	}
 
@@ -6833,7 +7184,7 @@ func (u *User) storeInitialOwnStatus(br bridge.Bridger, status, proto string) {
 func (u *User) captureInitialOwnStatus(br bridge.Bridger) {
 	status, proto, busy := u.fetchOwnStatus(u.sessionContext())
 	if busy {
-		u.scheduleOwnStatusRetry(br, true)
+		u.scheduleOwnStatusRetry(br, true, true)
 
 		return
 	}
