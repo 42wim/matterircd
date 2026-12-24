@@ -2496,6 +2496,82 @@ func TestChannelJoinConcurrentBroadcastOrder(t *testing.T) {
 	}
 }
 
+func TestChannelJoinAtomicWithNamesAgainstConcurrentWrite(t *testing.T) {
+	br := &replayTestBridge{protocol: serviceMattermost}
+	u, _ := newTestUserBridge(t, "", br)
+
+	sender := &User{
+		UserInfo: &bridge.UserInfo{Nick: "peer", User: "u-peer", Host: testResolveHost, Ghost: true},
+	}
+
+	uCapture := &joinOrderCaptureConn{}
+	u.Conn = uCapture
+
+	chOther := u.Srv.Channel("#other-concurrent")
+
+	err := chOther.Join(u)
+	if err != nil {
+		t.Fatalf("other join failed: %v", err)
+	}
+
+	uCapture.mu.Lock()
+	uCapture.msgs = nil
+	uCapture.mu.Unlock()
+
+	msgDone := make(chan struct{})
+
+	// Launch a concurrent PRIVMSG to u the instant JOIN hits the wire. Because Join
+	// encodes JOIN + RPL_NAMREPLY + RPL_ENDOFNAMES under one u.writeMu acquisition,
+	// the concurrent PRIVMSG must wait until after RPL_ENDOFNAMES.
+	uCapture.onJoin = func() {
+		started := make(chan struct{})
+
+		go func() {
+			defer close(msgDone)
+
+			close(started)
+			chOther.Message(sender, "concurrent-other-msg")
+		}()
+
+		<-started
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	chTarget := u.Srv.Channel("#join-atomic")
+
+	err = chTarget.Join(u)
+	if err != nil {
+		t.Fatalf("target join failed: %v", err)
+	}
+
+	<-msgDone
+
+	uCapture.mu.Lock()
+	msgs := append([]*irc.Message(nil), uCapture.msgs...)
+	uCapture.mu.Unlock()
+
+	joinIdx := -1
+	endIdx := -1
+	privIdx := -1
+
+	for i, m := range msgs {
+		switch m.Command {
+		case irc.JOIN:
+			joinIdx = i
+		case irc.RPL_ENDOFNAMES:
+			endIdx = i
+		case irc.PRIVMSG:
+			assert.Equal(t, "concurrent-other-msg", m.Trailing)
+
+			privIdx = i
+		}
+	}
+
+	assert.Zero(t, joinIdx, "JOIN must be emitted first")
+	assert.Greater(t, endIdx, joinIdx, "RPL_ENDOFNAMES must follow JOIN")
+	assert.Greater(t, privIdx, endIdx, "concurrent PRIVMSG must not interleave between JOIN and RPL_ENDOFNAMES")
+}
+
 type syncLineCaptureConn struct {
 	mu    sync.Mutex
 	lines []string

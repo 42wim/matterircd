@@ -510,9 +510,12 @@ func setChannelTopic(ch Channel, from Prefixer, text string) error {
 }
 
 // SendNamesResponse sends a User messages indicating the current members of the Channel.
-//
-//nolint:funlen
 func (ch *channel) SendNamesResponse(u *User) error {
+	return ch.sendNamesWithLeading(u, nil)
+}
+
+//nolint:funlen
+func (ch *channel) sendNamesWithLeading(u *User, leading *irc.Message) error {
 	names := ch.Names()
 	nick := u.getNick()
 
@@ -525,11 +528,22 @@ func (ch *channel) SendNamesResponse(u *User) error {
 			Trailing: "End of /NAMES list.",
 		}
 
+		if leading != nil {
+			return u.Encode(leading, end)
+		}
+
 		return u.Encode(end)
 	}
 
 	estimatedMsgs := (len(names) / 20) + 2
+	if leading != nil {
+		estimatedMsgs++
+	}
+
 	messages := make([]irc.Message, 0, estimatedMsgs)
+	if leading != nil {
+		messages = append(messages, *leading)
+	}
 
 	chanType := "="
 	if ch.IsPrivate() {
@@ -703,8 +717,10 @@ func (ch *channel) Join(u *User) error {
 		return nil
 	}
 
-	u.Encode(msg) //nolint:errcheck
-	_ = ch.SendNamesResponse(u)
+	// Encode JOIN together with NAMES under a single u.writeMu acquisition so no
+	// concurrent writer (including a delayed broadcast captured before a prior Part)
+	// can interleave between JOIN and RPL_ENDOFNAMES.
+	_ = ch.sendNamesWithLeading(u, msg)
 	ch.publishRealUser(u)
 
 	return nil
