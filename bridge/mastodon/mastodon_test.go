@@ -436,7 +436,7 @@ func TestMastodonPing(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	// Nil client or disconnected state fails fast.
+	// Nil client fails fast.
 	m := &Mastodon{}
 
 	err := m.Ping(t.Context())
@@ -444,14 +444,17 @@ func TestMastodonPing(t *testing.T) {
 		t.Fatal("expected error for nil Mastodon client")
 	}
 
+	sessionCtx, sessionCancel := context.WithCancel(t.Context())
+	m.ctx = sessionCtx
 	m.mc = mastodon.NewClient(&mastodon.Config{
 		Server:      srv.URL,
 		AccessToken: "tok",
 	})
 
+	// Active session still probes HTTP REST even while streaming is temporarily reconnecting.
 	err = m.Ping(t.Context())
-	if err == nil {
-		t.Fatal("expected error for disconnected Mastodon bridge")
+	if err != nil {
+		t.Fatalf("Ping during stream reconnect failed: %v", err)
 	}
 
 	// Connected client performs live verify_credentials round-trip.
@@ -477,5 +480,13 @@ func TestMastodonPing(t *testing.T) {
 	err = m.Ping(canceledCtx)
 	if err == nil {
 		t.Fatal("expected error on canceled context")
+	}
+
+	// Logged-out session (canceled m.ctx) fails fast.
+	sessionCancel()
+
+	err = m.Ping(t.Context())
+	if err == nil {
+		t.Fatal("expected error for logged-out Mastodon bridge")
 	}
 }

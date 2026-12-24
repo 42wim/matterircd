@@ -57,6 +57,20 @@ func TestWhatsAppClientPingAndAPILogging(t *testing.T) {
 		t.Fatal("expected WsPing error on failed keepalive")
 	}
 
+	// Mid-ping disconnect must fail even if whatsmeow's SendKeepAlive unblocks with true.
+	c.keepAliveFunc = func(context.Context) (bool, bool) {
+		c.connected.Store(false)
+
+		return true, true
+	}
+
+	err = c.WsPing(t.Context())
+	if err == nil {
+		t.Fatal("expected WsPing error when connection drops mid-ping")
+	}
+
+	c.connected.Store(true)
+
 	// Context timeout surfaces DeadlineExceeded.
 	c.keepAliveFunc = func(ctx context.Context) (bool, bool) {
 		<-ctx.Done()

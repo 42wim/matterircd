@@ -2782,7 +2782,7 @@ func parseCTCP(s Server, u *User, target string, text string) bool {
 
 		start := time.Now()
 
-		if br := u.currentBridge(); br != nil {
+		if br := u.currentBridge(); br != nil && target != s.Name() {
 			pingCtx, cancel := context.WithTimeout(u.sessionContext(), 3*time.Second)
 			err := br.Ping(pingCtx)
 

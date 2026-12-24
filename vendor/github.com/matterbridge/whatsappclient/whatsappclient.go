@@ -544,6 +544,16 @@ func (c *Client) WsPing(ctx context.Context) error {
 
 	isSuccess, _ := keepAliveFn(ctx)
 
+	// whatsmeow's sendKeepAlive returns (true, true) when clearResponseWaiters
+	// unblocks respCh on disconnect or stream:error; re-check live state.
+	if isSuccess && !c.connected.Load() {
+		isSuccess = false
+	}
+
+	if isSuccess && wa != nil && (!wa.IsConnected() || !wa.IsLoggedIn()) {
+		isSuccess = false
+	}
+
 	var err error
 
 	if !isSuccess {

@@ -1656,6 +1656,21 @@ func TestRocketChatPR4aCacheOnlyTypingAndParityFixes(t *testing.T) {
 		t.Fatal("expected Ping(http) to fail with canceled ctx")
 	}
 
+	// During a transient WS reconnect, HTTP REST Ping still succeeds while WS Ping fails fast.
+	rc.connected.Store(false)
+
+	err = rc.Ping(t.Context(), "http")
+	if err != nil {
+		t.Fatalf("expected Ping(http) to succeed during transient WS reconnect, got %v", err)
+	}
+
+	err = rc.Ping(t.Context(), "ws")
+	if err == nil {
+		t.Fatal("expected Ping(ws) to fail while WS is disconnected")
+	}
+
+	rc.connected.Store(true)
+
 	// GetLastSentMsgs formats [@@id] and preserves LRU order across repeated calls.
 	rc.msgLastSentCache.Add("msg11111111111111", "#general: first")
 	rc.msgLastSentCache.Add("msg22222222222222", "#general: second")

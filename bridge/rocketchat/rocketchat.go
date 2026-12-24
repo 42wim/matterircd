@@ -1958,7 +1958,7 @@ func (r *RocketChat) sendLogoutEvent(ctx context.Context) {
 }
 
 func (r *RocketChat) Ping(ctx context.Context, proto ...string) error {
-	if r.rc == nil || !r.Connected() {
+	if r.rc == nil || r.loggedOut.Load() || r.authExpired.Load() {
 		return errors.New("rocketchat: not connected")
 	}
 
@@ -1971,6 +1971,10 @@ func (r *RocketChat) Ping(ctx context.Context, proto ...string) error {
 	case "http", "rest":
 		return r.rc.HttpPing(ctx)
 	default:
+		if !r.Connected() {
+			return errors.New("rocketchat: not connected")
+		}
+
 		return r.rc.WsPing(ctx)
 	}
 }

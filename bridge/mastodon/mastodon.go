@@ -867,7 +867,7 @@ func (m *Mastodon) GetReplayEvents(ctx context.Context, channelID string, since 
 }
 
 func (m *Mastodon) Ping(ctx context.Context, _ ...string) error {
-	if m.mc == nil || !m.Connected() {
+	if m.mc == nil || (m.ctx != nil && m.ctx.Err() != nil) {
 		return errors.New("mastodon: not connected")
 	}
 

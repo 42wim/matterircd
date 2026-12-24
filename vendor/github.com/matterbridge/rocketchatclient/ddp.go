@@ -270,6 +270,7 @@ func (d *ddpConn) sendPing(ctx context.Context) error {
 
 func (d *ddpConn) resolvePong(id string) {
 	d.waitersMu.Lock()
+	defer d.waitersMu.Unlock()
 
 	if id != "" {
 		if ch, ok := d.pingWaiters[id]; ok {
@@ -279,11 +280,9 @@ func (d *ddpConn) resolvePong(id string) {
 			case ch <- nil:
 			default:
 			}
-
-			d.waitersMu.Unlock()
-
-			return
 		}
+
+		return
 	}
 
 	for waitID, ch := range d.pingWaiters {
@@ -294,8 +293,6 @@ func (d *ddpConn) resolvePong(id string) {
 		default:
 		}
 	}
-
-	d.waitersMu.Unlock()
 }
 
 // WsPing sends a DDP WebSocket ping and blocks until a matching pong arrives or ctx ends.
@@ -450,7 +447,7 @@ func (c *Client) writeLoop(ctx context.Context, conn *ddpConn) {
 	pingTicker := time.NewTicker(ddpPingInterval)
 	defer pingTicker.Stop()
 
-	pingPayload := []byte(`{"msg":"ping"}`)
+	pingPayload := []byte(`{"msg":"ping","id":"keepalive"}`)
 
 	for {
 		// Prioritize pong responses so heartbeats cannot be delayed behind outbound frames.

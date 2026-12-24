@@ -719,13 +719,20 @@ type pingTestBridge struct {
 	*replayTestBridge
 
 	lastProto []string
+	lastCtx   context.Context //nolint:containedctx // Test double capturing context passed to Ping.
 	pingErr   error
 }
 
-func (b *pingTestBridge) Ping(_ context.Context, proto ...string) error {
+func (b *pingTestBridge) Ping(ctx context.Context, proto ...string) error {
+	b.lastCtx = ctx
+
 	b.lastProto = append([]string(nil), proto...)
 
-	return b.pingErr
+	if b.pingErr != nil {
+		return b.pingErr
+	}
+
+	return ctx.Err()
 }
 
 func TestCTCPPingSuccessErrorAndChannelDrop(t *testing.T) {
@@ -743,6 +750,13 @@ func TestCTCPPingSuccessErrorAndChannelDrop(t *testing.T) {
 
 	assert.True(t, parseCTCP(u.Srv, u, "alice", "\x01PING 67890\x01"))
 	assert.Empty(t, rc.take())
+
+	// CTCP PING targeting the local IRC server itself skips br.Ping and stays responsive.
+	assert.True(t, parseCTCP(u.Srv, u, u.Srv.Name(), "\x01PING 99999\x01"))
+
+	serverPong := rc.take()
+	assert.Contains(t, serverPong, ":"+u.Srv.Name())
+	assert.Contains(t, serverPong, " NOTICE "+u.getNick()+" :\x01PING 99999\x01\r\n")
 
 	// Channel CTCP PING is silently dropped without hitting the bridge.
 	br.pingErr = nil
@@ -769,19 +783,31 @@ func TestServicePingTransportsAndErrors(t *testing.T) {
 	assert.Equal(t, []string{"ws"}, br.lastProto)
 	assert.Contains(t, rc.take(), "PONG (WebSocket): status=OK")
 
-	// WhatsApp is WebSocket-only and reports WebSocket even with no arguments.
+	// WhatsApp is WebSocket-only: default uses WebSocket, explicit "http" reports unsupported.
 	br.protocol = serviceWhatsApp
 
 	ping(u, svcUser, nil, serviceWhatsApp)
 	assert.Equal(t, []string{"ws"}, br.lastProto)
 	assert.Contains(t, rc.take(), "PONG (WebSocket): status=OK")
 
-	// Matrix is HTTP-only and stays on HTTP REST even if "ws" is requested.
+	br.lastProto = []string{"sentinel"}
+
+	ping(u, svcUser, []string{"http"}, serviceWhatsApp)
+	assert.Equal(t, []string{"sentinel"}, br.lastProto)
+	assert.Contains(t, rc.take(), "HTTP REST PING is not supported on whatsapp")
+
+	// Matrix is HTTP-only: default uses HTTP REST, explicit "ws" reports unsupported.
 	br.protocol = serviceMatrix
 
-	ping(u, svcUser, []string{"ws"}, serviceMatrix)
+	ping(u, svcUser, nil, serviceMatrix)
 	assert.Equal(t, []string{"http"}, br.lastProto)
 	assert.Contains(t, rc.take(), "PONG (HTTP REST): status=OK")
+
+	br.lastProto = []string{"sentinel"}
+
+	ping(u, svcUser, []string{"ws"}, serviceMatrix)
+	assert.Equal(t, []string{"sentinel"}, br.lastProto)
+	assert.Contains(t, rc.take(), "WebSocket PING is not supported on matrix")
 
 	// Errors report the resolved transport label.
 	br.protocol = serviceSignal
@@ -790,6 +816,20 @@ func TestServicePingTransportsAndErrors(t *testing.T) {
 	ping(u, svcUser, []string{"ws"}, serviceSignal)
 	assert.Equal(t, []string{"ws"}, br.lastProto)
 	assert.Contains(t, rc.take(), "WebSocket PING failed: boom")
+
+	// Service ping uses sessionContext so logout cancels in-flight probes.
+	br.pingErr = nil
+	br.protocol = serviceMattermost
+
+	sessCtx, sessCancel := context.WithCancel(t.Context())
+	sessCancel()
+
+	u.eventLoopMutex.Lock()
+	u.sessionCtx = sessCtx
+	u.eventLoopMutex.Unlock()
+
+	ping(u, svcUser, nil, serviceMattermost)
+	assert.Contains(t, rc.take(), "HTTP REST PING failed: context canceled")
 
 	// Invalid arg / help prints usage.
 	ping(u, svcUser, []string{"help"}, serviceMattermost)

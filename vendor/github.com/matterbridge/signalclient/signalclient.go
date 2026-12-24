@@ -7,6 +7,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"os"
@@ -17,6 +18,7 @@ import (
 	"time"
 
 	"go.mau.fi/mautrix-signal/pkg/signalmeow"
+	"go.mau.fi/mautrix-signal/pkg/signalmeow/protobuf/signalpb"
 	"go.mau.fi/mautrix-signal/pkg/signalmeow/store"
 	"go.mau.fi/mautrix-signal/pkg/signalmeow/web"
 	"go.mau.fi/util/dbutil"
@@ -141,6 +143,8 @@ func (c *Client) SetLogLevel(level string) {
 }
 
 // SetLogAPICalls sets the log level for signalmeow / Signal API call logging.
+// Per-call API logs update immediately; already-running signalmeow WebSocket
+// receive loops pick up level changes on reconnect.
 func (c *Client) SetLogAPICalls(level string) {
 	l, err := logrus.ParseLevel(level)
 	if err != nil {
@@ -349,25 +353,35 @@ func (c *Client) Logout(_ context.Context) error {
 	return nil
 }
 
-func sendWSKeepalive(ctx context.Context, sm *signalmeow.Client) error {
-	resp, err := sm.AuthedWS.SendRequest(ctx, http.MethodGet, "/v1/keepalive", nil, nil)
+const (
+	signalPingPath       = "/v2/config"
+	maxPingBodyDrainSize = 4096
+)
+
+func validateWSKeepaliveResponse(resp *signalpb.WebSocketResponseMessage, err error) error {
 	if err != nil {
 		return err
 	}
 
 	if resp == nil {
-		return errors.New("signalclient: empty websocket keepalive response")
+		return errors.New("signalclient: empty websocket ping response")
 	}
 
-	if resp.GetStatus() >= http.StatusBadRequest {
-		return fmt.Errorf("signalclient: websocket keepalive failed: HTTP %d %s", resp.GetStatus(), resp.GetMessage())
+	if resp.GetStatus() < http.StatusOK || resp.GetStatus() >= http.StatusMultipleChoices {
+		return fmt.Errorf("signalclient: websocket ping failed: HTTP %d %s", resp.GetStatus(), resp.GetMessage())
 	}
 
 	return nil
 }
 
-// WsPing sends a live keepalive request over Signal's authenticated WebSocket
-// and waits for the server response or ctx expiration.
+func sendWSKeepalive(ctx context.Context, sm *signalmeow.Client) error {
+	resp, err := sm.AuthedWS.SendRequest(ctx, http.MethodGet, signalPingPath, nil, nil)
+
+	return validateWSKeepaliveResponse(resp, err)
+}
+
+// WsPing sends a live authenticated request over Signal's WebSocket
+// and waits for the server response, logout, or ctx expiration.
 func (c *Client) WsPing(ctx context.Context) error {
 	if ctx.Err() != nil {
 		return ctx.Err()
@@ -375,11 +389,12 @@ func (c *Client) WsPing(ctx context.Context) error {
 
 	c.RLock()
 	sm := c.sm
+	sessionCtx := c.Ctx
 	wsPingFn := c.wsPingFunc
 	connected := c.connected.Load()
 	c.RUnlock()
 
-	if !connected || (wsPingFn == nil && (sm == nil || sm.AuthedWS == nil || !sm.AuthedWS.IsConnected())) {
+	if !connected || c.sessionExpired.Load() || (wsPingFn == nil && (sm == nil || sm.AuthedWS == nil || !sm.AuthedWS.IsConnected())) {
 		return errors.New("signalclient: not connected")
 	}
 
@@ -389,7 +404,15 @@ func (c *Client) WsPing(ctx context.Context) error {
 
 	start := time.Now()
 	done := make(chan error, 1)
-	reqCtx := c.withLogCtx(ctx)
+
+	reqCtx, reqCancel := context.WithCancel(c.withLogCtx(ctx))
+	defer reqCancel()
+
+	if sessionCtx != nil {
+		//nolint:contextcheck // Links caller ctx cancellation to the session lifecycle context.
+		stop := context.AfterFunc(sessionCtx, reqCancel)
+		defer stop()
+	}
 
 	go func() {
 		defer c.wsPingInFlight.Store(false)
@@ -407,8 +430,12 @@ func (c *Client) WsPing(ctx context.Context) error {
 
 	select {
 	case err = <-done:
-	case <-ctx.Done():
-		err = ctx.Err()
+	case <-reqCtx.Done():
+		if ctx.Err() != nil {
+			err = ctx.Err()
+		} else {
+			err = errors.New("signalclient: not connected")
+		}
 	}
 
 	c.logAPICall("WsPing", 0, start, err)
@@ -416,7 +443,9 @@ func (c *Client) WsPing(ctx context.Context) error {
 	return err
 }
 
-// HttpPing sends an authenticated HTTP GET /v1/keepalive request to Signal's chat API.
+// HttpPing sends an authenticated HTTP GET request to Signal's chat API.
+// Like matterclient and slackclient, it remains usable during transient
+// WebSocket reconnects as long as the session has not logged out or expired.
 func (c *Client) HttpPing(ctx context.Context) error {
 	if ctx.Err() != nil {
 		return ctx.Err()
@@ -424,11 +453,13 @@ func (c *Client) HttpPing(ctx context.Context) error {
 
 	c.RLock()
 	sm := c.sm
+	sessionCtx := c.Ctx
 	overrideURL := c.httpPingURL
 	connected := c.connected.Load()
 	c.RUnlock()
 
-	if !connected || (overrideURL == "" && (sm == nil || sm.Store == nil)) {
+	sessionActive := connected || (sessionCtx != nil && sessionCtx.Err() == nil)
+	if !sessionActive || c.sessionExpired.Load() || (overrideURL == "" && (sm == nil || sm.Store == nil)) {
 		return errors.New("signalclient: not connected")
 	}
 
@@ -444,13 +475,16 @@ func (c *Client) HttpPing(ctx context.Context) error {
 
 	start := time.Now()
 
-	resp, err := web.SendHTTPRequest(c.withLogCtx(ctx), web.APIHostname, http.MethodGet, "/v1/keepalive", opt)
+	resp, err := web.SendHTTPRequest(c.withLogCtx(ctx), web.APIHostname, http.MethodGet, signalPingPath, opt)
 	if err == nil {
 		if resp.Body != nil {
-			defer resp.Body.Close()
+			defer func() {
+				_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxPingBodyDrainSize))
+				_ = resp.Body.Close()
+			}()
 		}
 
-		if resp.StatusCode >= http.StatusBadRequest {
+		if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
 			err = web.HTTPStatusError{
 				StatusCode: resp.StatusCode,
 				Status:     resp.Status,

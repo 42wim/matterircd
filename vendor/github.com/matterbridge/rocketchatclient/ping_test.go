@@ -107,9 +107,10 @@ func TestHttpPingAndAPILogging(t *testing.T) {
 }
 
 type mockDDPServerState struct {
-	omitPongID atomic.Bool
-	dropPong   atomic.Bool
-	closeOnReq atomic.Bool
+	omitPongID      atomic.Bool
+	dropPong        atomic.Bool
+	closeOnReq      atomic.Bool
+	sendStalePongID atomic.Bool
 }
 
 func startMockDDPServer(t *testing.T, state *mockDDPServerState) *httptest.Server {
@@ -146,6 +147,10 @@ func serveMockDDPConn(ws *websocket.Conn, state *mockDDPServerState) {
 
 		if state.closeOnReq.Load() {
 			return
+		}
+
+		if state.sendStalePongID.Swap(false) {
+			_ = ws.WriteJSON(map[string]string{"msg": "pong", "id": "stale-ping-id"})
 		}
 
 		if state.dropPong.Load() {
@@ -213,6 +218,21 @@ func TestWsPingAndDDPFrameLogging(t *testing.T) {
 	if err != nil {
 		t.Fatalf("WsPing with matching ID failed: %v", err)
 	}
+
+	// Unmatched non-empty pong ID must not falsely resolve an active WsPing waiter.
+	state.sendStalePongID.Store(true)
+	state.dropPong.Store(true)
+
+	staleCtx, staleCancel := context.WithTimeout(t.Context(), 80*time.Millisecond)
+	err = c.WsPing(staleCtx)
+
+	staleCancel()
+
+	if err == nil {
+		t.Fatal("expected WsPing to ignore stale non-matching pong ID and time out")
+	}
+
+	state.dropPong.Store(false)
 
 	// Pong without ID still resolves waiting pings.
 	state.omitPongID.Store(true)
