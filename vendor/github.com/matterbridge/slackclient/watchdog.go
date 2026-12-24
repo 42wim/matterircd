@@ -2,7 +2,6 @@ package slackclient
 
 import (
 	"context"
-	"net"
 	"time"
 )
 
@@ -10,37 +9,6 @@ const (
 	suspendWatchdogInterval = 30 * time.Second
 	suspendWatchdogDrift    = 15 * time.Second
 )
-
-func (c *Client) setActiveWSConn(conn net.Conn) {
-	c.wsConnMu.Lock()
-	c.activeWSConn = conn
-	c.wsConnMu.Unlock()
-
-	c.suspendResetInFlight.Store(false)
-}
-
-func (c *Client) clearActiveWSConn() {
-	c.wsConnMu.Lock()
-	c.activeWSConn = nil
-	c.wsConnMu.Unlock()
-}
-
-func (c *Client) takeActiveWSConn() net.Conn {
-	c.wsConnMu.Lock()
-	conn := c.activeWSConn
-	c.activeWSConn = nil
-	c.wsConnMu.Unlock()
-
-	return conn
-}
-
-func (c *Client) restoreActiveWSConn(conn net.Conn) {
-	c.wsConnMu.Lock()
-	if c.activeWSConn == nil {
-		c.activeWSConn = conn
-	}
-	c.wsConnMu.Unlock()
-}
 
 func (c *Client) startSuspendWatchdog() {
 	c.watchdogMu.Lock()
@@ -81,8 +49,6 @@ func (c *Client) stopSuspendWatchdogLocked() {
 	if done != nil {
 		<-done
 	}
-
-	c.suspendResetInFlight.Store(false)
 }
 
 func (c *Client) runSuspendWatchdog(ctx context.Context) {
@@ -120,30 +86,12 @@ func (c *Client) handleSuspendResume(ctx context.Context, wallDelta time.Duratio
 		return
 	}
 
-	if !c.suspendResetInFlight.CompareAndSwap(false, true) {
+	rtm := c.rtmClient()
+	if rtm == nil {
 		return
 	}
 
-	conn := c.takeActiveWSConn()
-	if conn == nil {
-		c.suspendResetInFlight.Store(false)
-
-		return
-	}
-
-	if ctx.Err() != nil || !c.connected.Load() || !c.wsConnected.Load() {
-		if ctx.Err() == nil && c.connected.Load() {
-			c.restoreActiveWSConn(conn)
-		}
-
-		c.suspendResetInFlight.Store(false)
-
-		return
-	}
-
-	c.logger.Warnf("Slack wall-clock jump detected (%s, system suspend/resume); forcing reconnect", wallDelta.Round(time.Second))
-
-	// Closing the underlying TCP connection unblocks slack-go's ReadJSON with an
-	// unintentional error so ManageConnection immediately dials a fresh RTM socket.
-	_ = conn.Close()
+	rtm.forceReconnect(errSuspendResume, func() {
+		c.logger.Warnf("Slack wall-clock jump detected (%s, system suspend/resume); forcing reconnect", wallDelta.Round(time.Second))
+	})
 }

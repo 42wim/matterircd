@@ -366,7 +366,7 @@ func (c *Client) SendTyping(channelID string) {
 		return
 	}
 
-	rtm.SendMessage(rtm.NewTypingMessage(strings.ToUpper(channelID)))
+	rtm.sendTyping(strings.ToUpper(channelID))
 }
 
 func (c *Client) GetFileInfo(ctx context.Context, fileID string) (*slack.File, error) {
