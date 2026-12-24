@@ -684,6 +684,8 @@ func (m *Mastodon) handleStreamError(err error, ctxDone, streamDone <-chan struc
 		return false, baseBackoff
 	}
 
+	m.resetConnections()
+
 	wait := jitterBackoff(backoff)
 	logger.Warnf("mastodon stream error (retrying in %s): %v", wait.Round(time.Millisecond), err)
 
