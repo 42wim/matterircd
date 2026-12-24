@@ -32,9 +32,9 @@ func (f *fakeIdleCloserTransport) CloseIdleConnections() {
 }
 
 func TestNewMastodonTransport(t *testing.T) {
-	rt, ok := newMastodonTransport(false, nil).(*mastodonStreamTransport)
+	rt, ok := newMastodonTransport(false, nil, nil).(*mastodonStreamTransport)
 	if !ok {
-		t.Fatalf("expected *mastodonStreamTransport, got %T", newMastodonTransport(false, nil))
+		t.Fatalf("expected *mastodonStreamTransport, got %T", newMastodonTransport(false, nil, nil))
 	}
 
 	tr, ok := rt.next.(*http.Transport)
@@ -61,7 +61,7 @@ func TestNewMastodonTransport(t *testing.T) {
 
 func TestNewMastodonTransportSkipTLSAndCloseIdle(t *testing.T) {
 	// SkipTLSVerify clones transport and sets InsecureSkipVerify without mutating default transport.
-	skipRT, ok := newMastodonTransport(true, nil).(*mastodonStreamTransport)
+	skipRT, ok := newMastodonTransport(true, nil, nil).(*mastodonStreamTransport)
 	if !ok {
 		t.Fatal("expected *mastodonStreamTransport for skipTLSVerify")
 	}
@@ -93,7 +93,7 @@ func TestNewMastodonTransportPreservesCustomDefaultTransport(t *testing.T) {
 	custom := &fakeIdleCloserTransport{}
 	http.DefaultTransport = custom
 
-	rt, ok := newMastodonTransport(false, nil).(*mastodonStreamTransport)
+	rt, ok := newMastodonTransport(false, nil, nil).(*mastodonStreamTransport)
 	if !ok {
 		t.Fatal("expected *mastodonStreamTransport")
 	}
@@ -453,16 +453,35 @@ func TestMastodonStreamRecoversOnQuietHTTP200(t *testing.T) {
 
 	cfg := newMastodonTestConfig(t, srv.URL)
 
-	var connectCount atomic.Int32
+	var (
+		connectCount atomic.Int32
+		orderMu      sync.Mutex
+		order        []string
+	)
+
+	record := func(ev string) {
+		orderMu.Lock()
+
+		order = append(order, ev)
+
+		orderMu.Unlock()
+	}
 
 	reconnectedCh := make(chan struct{}, 2)
 	wsErrCh := make(chan error, 4)
 
 	br, err := New(cfg, bridge.Credentials{}, make(chan *bridge.Event, 4), func() {
 		if connectCount.Add(1) > 1 {
+			record("reconnect")
+
 			reconnectedCh <- struct{}{}
 		}
 	}, func(err error) {
+		// Delay onWsError while go-mastodon immediately retries HTTP 200 OK to verify
+		// disconnect is never lost or reordered behind reconnect.
+		time.Sleep(25 * time.Millisecond)
+		record("disconnect")
+
 		wsErrCh <- err
 	})
 	if err != nil {
@@ -478,13 +497,9 @@ func TestMastodonStreamRecoversOnQuietHTTP200(t *testing.T) {
 		_ = m.Logout(t.Context())
 	}()
 
-	select {
-	case gotErr := <-wsErrCh:
-		if gotErr == nil || errors.Is(gotErr, bridge.ErrAuthExpired) {
-			t.Fatalf("expected non-nil transient 502 error, got %v", gotErr)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("timed out waiting for transient 502 onWsError")
+	gotErr := waitMastodonErr(t, wsErrCh, "transient 502 onWsError")
+	if gotErr == nil || errors.Is(gotErr, bridge.ErrAuthExpired) {
+		t.Fatalf("expected non-nil transient 502 error, got %v", gotErr)
 	}
 
 	// Quiet SSE stream (heartbeat only, no statuses) still recovers Connected() and triggers onConnect.
@@ -492,6 +507,14 @@ func TestMastodonStreamRecoversOnQuietHTTP200(t *testing.T) {
 
 	if !m.Connected() {
 		t.Fatal("expected Connected()=true after quiet HTTP 200 reconnect")
+	}
+
+	orderMu.Lock()
+	gotOrder := slices.Clone(order)
+	orderMu.Unlock()
+
+	if !slices.Equal(gotOrder, []string{"disconnect", "reconnect"}) {
+		t.Fatalf("expected [disconnect reconnect] ordering, got %v", gotOrder)
 	}
 }
 

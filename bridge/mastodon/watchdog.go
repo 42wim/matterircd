@@ -5,10 +5,12 @@ import (
 	"crypto/rand"
 	"crypto/tls"
 	"errors"
+	"io"
 	"math/big"
 	"net"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/mattn/go-mastodon"
@@ -28,9 +30,32 @@ const (
 
 var errSuspendResume = errors.New("system suspend/resume")
 
+type trackedStreamBody struct {
+	io.ReadCloser
+
+	onEnd func()
+	once  sync.Once
+}
+
+func (b *trackedStreamBody) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	if err != nil {
+		b.once.Do(b.onEnd)
+	}
+
+	return n, err
+}
+
+func (b *trackedStreamBody) Close() error {
+	b.once.Do(b.onEnd)
+
+	return b.ReadCloser.Close()
+}
+
 type mastodonStreamTransport struct {
 	next            http.RoundTripper
 	onStreamConnect func()
+	onStreamEnd     func()
 }
 
 func (t *mastodonStreamTransport) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -39,7 +64,14 @@ func (t *mastodonStreamTransport) RoundTrip(req *http.Request) (*http.Response, 
 		return nil, err
 	}
 
-	if resp != nil && resp.StatusCode == http.StatusOK && req.URL != nil && strings.Contains(req.URL.Path, "/api/v1/streaming/") {
+	if resp != nil && resp.StatusCode == http.StatusOK && resp.Body != nil && req.URL != nil && strings.Contains(req.URL.Path, "/api/v1/streaming/") {
+		if t.onStreamEnd != nil {
+			resp.Body = &trackedStreamBody{
+				ReadCloser: resp.Body,
+				onEnd:      t.onStreamEnd,
+			}
+		}
+
 		if t.onStreamConnect != nil {
 			t.onStreamConnect()
 		}
@@ -94,10 +126,11 @@ func newBaseMastodonTransport(skipTLSVerify bool) http.RoundTripper {
 	return tr
 }
 
-func newMastodonTransport(skipTLSVerify bool, onStreamConnect func()) http.RoundTripper {
+func newMastodonTransport(skipTLSVerify bool, onStreamConnect, onStreamEnd func()) http.RoundTripper {
 	return &mastodonStreamTransport{
 		next:            newBaseMastodonTransport(skipTLSVerify),
 		onStreamConnect: onStreamConnect,
+		onStreamEnd:     onStreamEnd,
 	}
 }
 
@@ -243,19 +276,32 @@ func (m *Mastodon) closeIdleConnections() {
 }
 
 func (m *Mastodon) onStreamConnected() {
-	if m.ctx != nil && m.ctx.Err() != nil {
+	m.activeStreams.Add(1)
+
+	if m.streamConnectedCh == nil {
 		return
 	}
 
-	if !m.streamDisconnected.Swap(false) {
-		return
+	select {
+	case m.streamConnectedCh <- struct{}{}:
+	default:
+	}
+}
+
+func (m *Mastodon) onStreamEnded() {
+	m.activeStreams.Add(-1)
+}
+
+func (m *Mastodon) maybeMarkStreamReconnected() bool {
+	if m.isSessionDone() || m.activeStreams.Load() <= 0 {
+		return false
 	}
 
-	m.connected.Store(true)
-
-	if m.onConnect != nil {
+	if !m.connected.Swap(true) && m.onConnect != nil {
 		go m.onConnect()
 	}
+
+	return true
 }
 
 func (m *Mastodon) runSuspendWatchdog() {

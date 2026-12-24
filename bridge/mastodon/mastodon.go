@@ -35,7 +35,8 @@ type Mastodon struct {
 	mc                   *mastodon.Client
 	me                   *mastodon.Account
 	connected            atomic.Bool
-	streamDisconnected   atomic.Bool
+	activeStreams        atomic.Int32
+	streamConnectedCh    chan struct{}
 	credentials          bridge.Credentials
 	eventChan            chan *bridge.Event
 	streamMu             sync.Mutex
@@ -79,13 +80,14 @@ func New(cfg *config.Config, cred bridge.Credentials, eventChan chan *bridge.Eve
 	}
 
 	m := &Mastodon{
-		credentials: cred,
-		eventChan:   eventChan,
-		onConnect:   onConnect,
-		onWsError:   wsErrCb,
-		ctx:         ctx,
-		cancel:      cancel,
-		cfg:         cfg,
+		credentials:       cred,
+		eventChan:         eventChan,
+		streamConnectedCh: make(chan struct{}, 1),
+		onConnect:         onConnect,
+		onWsError:         wsErrCb,
+		ctx:               ctx,
+		cancel:            cancel,
+		cfg:               cfg,
 	}
 
 	rc := cfg.Current()
@@ -374,7 +376,7 @@ func (m *Mastodon) loginToMastodon() (*mastodon.Client, error) {
 		ClientSecret: rc.Mastodon.ClientSecret,
 		AccessToken:  rc.Mastodon.AccessToken,
 	})
-	mc.Transport = newMastodonTransport(rc.Mastodon.SkipTLSVerify, m.onStreamConnected)
+	mc.Transport = newMastodonTransport(rc.Mastodon.SkipTLSVerify, m.onStreamConnected, m.onStreamEnded)
 
 	u, parseErr := url.Parse(rc.Mastodon.DefaultServer)
 	if parseErr == nil {
@@ -477,8 +479,6 @@ func (m *Mastodon) streamBackoffBounds() (time.Duration, time.Duration) {
 }
 
 func (m *Mastodon) dispatchMastodonEvent(event mastodon.Event) {
-	m.streamDisconnected.Store(false)
-
 	if !m.connected.Swap(true) && m.onConnect != nil {
 		go m.onConnect()
 	}
@@ -507,7 +507,6 @@ func (m *Mastodon) restartStream(oldCh chan mastodon.Event, oldCancel context.Ca
 	}
 
 	if m.connected.Swap(false) {
-		m.streamDisconnected.Store(true)
 		m.notifyWsError(errSuspendResume)
 	}
 
@@ -614,6 +613,10 @@ func (m *Mastodon) handleMastodon() {
 			m.endStreamAttempt(s.cancel)
 
 			return
+		case <-m.streamConnectedCh:
+			if m.maybeMarkStreamReconnected() {
+				s.backoff = s.base
+			}
 		case event, ok := <-s.ch:
 			if m.isSessionDone() {
 				m.endStreamAttempt(s.cancel)
@@ -658,7 +661,6 @@ func (m *Mastodon) handleStreamError(err error, ctxDone, streamDone <-chan struc
 	if isMastodonAuthError(err) {
 		logger.Errorf("mastodon stream authentication error: %v", err)
 		m.connected.Store(false)
-		m.streamDisconnected.Store(false)
 		m.notifyWsError(bridge.WrapAuthExpired(err))
 
 		if m.cancel != nil {
@@ -669,11 +671,17 @@ func (m *Mastodon) handleStreamError(err error, ctxDone, streamDone <-chan struc
 	}
 
 	if m.connected.Swap(false) {
-		m.streamDisconnected.Store(true)
-
 		backoff = baseBackoff
 
 		m.notifyWsError(err)
+	}
+
+	if m.isSessionDone() {
+		return true, backoff
+	}
+
+	if m.maybeMarkStreamReconnected() {
+		return false, baseBackoff
 	}
 
 	wait := jitterBackoff(backoff)
@@ -682,17 +690,20 @@ func (m *Mastodon) handleStreamError(err error, ctxDone, streamDone <-chan struc
 	timer := time.NewTimer(wait)
 	defer timer.Stop()
 
-	select {
-	case <-ctxDone:
-		return true, backoff
-	case <-streamDone:
-		return false, baseBackoff
-	case <-timer.C:
+	for {
+		select {
+		case <-ctxDone:
+			return true, backoff
+		case <-streamDone:
+			return false, baseBackoff
+		case <-m.streamConnectedCh:
+			if m.maybeMarkStreamReconnected() {
+				return false, baseBackoff
+			}
+		case <-timer.C:
+			return false, min(backoff*2, maxBackoff)
+		}
 	}
-
-	nextBackoff := min(backoff*2, maxBackoff)
-
-	return false, nextBackoff
 }
 
 func isBlockBreakTag(tagName []byte) bool {
