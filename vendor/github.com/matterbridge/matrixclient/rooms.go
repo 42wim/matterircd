@@ -96,8 +96,9 @@ func (c *Client) Room(roomID id.RoomID) (RoomInfo, bool) {
 	}, true
 }
 
-// GetCachedRoomName returns the cached IRC channel display name for roomID
-// without mutating room listing/reporting state or launching background room-name healing.
+// GetCachedRoomName returns the cached IRC channel display name for any known
+// non-invited, non-left room (including DMs) without mutating room listing or
+// reporting state or launching background room-name healing.
 func (c *Client) GetCachedRoomName(roomID id.RoomID) (string, bool) {
 	if c == nil || roomID == "" {
 		return "", false

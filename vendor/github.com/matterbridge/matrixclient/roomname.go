@@ -40,7 +40,7 @@ func sanitizeName(s string) string {
 
 // displayNameLocked returns the channel name of a room: its canonical alias, its
 // name, the members as Element names rooms without a name, or a short room ID.
-// c must be read locked and ch locked.
+// c and ch must be at least read locked.
 func (c *Client) displayNameLocked(roomID id.RoomID, ch *Channel) string {
 	switch {
 	case ch.Alias != "":
@@ -74,8 +74,8 @@ func (c *Client) roomLabel(roomID id.RoomID) string {
 }
 
 // memberNameLocked names a room after its other members, preferring the heroes the
-// server picked for it. It returns "" if there are none. c must be read locked
-// and ch locked.
+// server picked for it. It returns "" if there are none. c and ch must be at
+// least read locked.
 func (c *Client) memberNameLocked(ch *Channel) string {
 	var self id.UserID
 	if c.mc != nil {
