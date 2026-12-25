@@ -18,11 +18,15 @@ import (
 )
 
 var (
-	logger   *logrus.Entry
+	logger   atomic.Pointer[logrus.Entry]
 	LogLevel string
 
 	UserAgent string
 )
+
+func getLogger() *logrus.Entry {
+	return logger.Load()
+}
 
 type AIConfig struct {
 	Enabled            bool
@@ -161,6 +165,10 @@ type BridgeConfig struct {
 	LogExcludeChannels      []string
 	logExcludeChannelsSet   map[string]struct{}
 	logExcludeChannelsBuilt bool
+
+	MessageFilter      []MessageFilterRule
+	messageFilter      *compiledMessageFilter
+	messageFilterBuilt bool
 }
 
 // NormalizeLogChannelKey normalizes a channel name or ID for LogExcludeChannels
@@ -514,7 +522,7 @@ func (c *Config) populateLogExcludes(bc *BridgeConfig, section string) {
 	bc.logExcludeChannelsBuilt = true
 }
 
-func (c *Config) buildBridgeConfig(section string) BridgeConfig {
+func (c *Config) buildBridgeConfig(section string, msgFilterCache map[string]parsedMessageFilters) BridgeConfig {
 	k := func(name string) string { return c.key(section, name) }
 
 	shortenThreadID := 0
@@ -573,6 +581,7 @@ func (c *Config) buildBridgeConfig(section string) BridgeConfig {
 		DirectoryURL: c.v.GetString(k("DirectoryURL")),
 	}
 	c.populateLogExcludes(&bc, section)
+	c.populateMessageFilters(&bc, section, msgFilterCache)
 
 	return bc
 }
@@ -728,13 +737,14 @@ func (c *Config) buildFormatterConfig(section string) FormatterConfig {
 }
 
 func (c *Config) warnConfigOptions() {
-	if logger == nil {
+	l := getLogger()
+	if l == nil {
 		return
 	}
 
 	for _, key := range [...]string{"ShortenThreadID", "ThreadContextColor", "HideThreadIDPrefix"} {
 		if c.v.IsSet(key) {
-			logger.Warnf("top-level %s is deprecated and will be removed in a future release; move it under [%s] (or [%s])", key, sectionBridge, sectionCommon)
+			l.Warnf("top-level %s is deprecated and will be removed in a future release; move it under [%s] (or [%s])", key, sectionBridge, sectionCommon)
 		}
 	}
 
@@ -743,14 +753,14 @@ func (c *Config) warnConfigOptions() {
 		sectionGoogleChat, sectionRocketChat, sectionSignal, sectionWhatsApp,
 	} {
 		if legacyKey := legacyClientLogLevelKey(section); legacyKey != "" && c.v.IsSet(legacyKey) {
-			logger.Warnf("%s is deprecated and will be removed in a future release; use %s.ClientLogLevel (or [%s]/[%s] ClientLogLevel) instead", legacyKey, section, sectionBridge, sectionCommon)
+			l.Warnf("%s is deprecated and will be removed in a future release; use %s.ClientLogLevel (or [%s]/[%s] ClientLogLevel) instead", legacyKey, section, sectionBridge, sectionCommon)
 		}
 	}
 
 	for _, sharedSec := range [...]string{sectionBridge, sectionCommon} {
 		for _, key := range [...]string{"Restrict", "SkipTLSVerify"} {
 			if c.v.IsSet(sharedSec + "." + key) {
-				logger.Warnf("%s.%s is protocol-specific and ignored under [%s]; set it per protocol section instead", sharedSec, key, sharedSec)
+				l.Warnf("%s.%s is protocol-specific and ignored under [%s]; set it per protocol section instead", sharedSec, key, sharedSec)
 			}
 		}
 	}
@@ -906,15 +916,17 @@ func (c *Config) buildRuntimeCfg() *RuntimeConfig {
 		MaxPostLimit:       c.getFirstInt("ai.MaxPostLimit", "ai.max_post_limit"),
 	}
 
-	mmBridge := c.buildBridgeConfig("mattermost")
-	slBridge := c.buildBridgeConfig("slack")
-	mdBridge := c.buildBridgeConfig("mastodon")
-	mxBridge := c.buildBridgeConfig("matrix")
-	mtBridge := c.buildBridgeConfig("msteams")
-	gcBridge := c.buildBridgeConfig("googlechat")
-	rcBridge := c.buildBridgeConfig("rocketchat")
-	sgBridge := c.buildBridgeConfig("signal")
-	waBridge := c.buildBridgeConfig("whatsapp")
+	msgFilterCache := make(map[string]parsedMessageFilters)
+
+	mmBridge := c.buildBridgeConfig("mattermost", msgFilterCache)
+	slBridge := c.buildBridgeConfig("slack", msgFilterCache)
+	mdBridge := c.buildBridgeConfig("mastodon", msgFilterCache)
+	mxBridge := c.buildBridgeConfig("matrix", msgFilterCache)
+	mtBridge := c.buildBridgeConfig("msteams", msgFilterCache)
+	gcBridge := c.buildBridgeConfig("googlechat", msgFilterCache)
+	rcBridge := c.buildBridgeConfig("rocketchat", msgFilterCache)
+	sgBridge := c.buildBridgeConfig("signal", msgFilterCache)
+	waBridge := c.buildBridgeConfig("whatsapp", msgFilterCache)
 
 	mmFormatter := c.buildFormatterConfig("mattermost")
 	slFormatter := c.buildFormatterConfig("slack")
@@ -1300,8 +1312,10 @@ func (c *Config) Reload() error {
 	}
 
 	// Only print the reload message if this isn't the initial boot
-	if !isFirstLoad && logger != nil {
-		logger.Info("configuration reloaded")
+	if !isFirstLoad {
+		if l := getLogger(); l != nil {
+			l.Info("configuration reloaded")
+		}
 	}
 
 	// Serialize hook delivery and skip stale generations so concurrent reloads
@@ -1454,12 +1468,12 @@ func (c *Config) applyIncludeConfigs() error {
 }
 
 func SetLogger(l *logrus.Entry) {
-	logger = l
+	logger.Store(l)
 }
 
 func SetLogLevel(level logrus.Level) {
-	if logger != nil {
-		logger.Logger.SetLevel(level)
+	if l := getLogger(); l != nil {
+		l.Logger.SetLevel(level)
 	}
 }
 
@@ -1487,8 +1501,8 @@ func (c *Config) watch() {
 
 	watcher, err := fsnotify.NewWatcher()
 	if err != nil {
-		if logger != nil {
-			logger.WithError(err).Error("config watcher init failed")
+		if l := getLogger(); l != nil {
+			l.WithError(err).Error("config watcher init failed")
 		}
 
 		return
@@ -1508,8 +1522,8 @@ func (c *Config) watch() {
 	if err != nil {
 		_ = watcher.Close()
 
-		if logger != nil {
-			logger.WithError(err).Error("config watcher failed to watch directory")
+		if l := getLogger(); l != nil {
+			l.WithError(err).Error("config watcher failed to watch directory")
 		}
 
 		return
@@ -1579,8 +1593,10 @@ func (c *Config) runWatchLoop(watcher *fsnotify.Watcher, configFile, realConfigF
 
 		timer = time.AfterFunc(500*time.Millisecond, func() {
 			err := c.Reload()
-			if err != nil && logger != nil {
-				logger.WithError(err).Error("config reload failed")
+			if err != nil {
+				if l := getLogger(); l != nil {
+					l.WithError(err).Error("config reload failed")
+				}
 			}
 		})
 	}
@@ -1603,8 +1619,8 @@ func (c *Config) runWatchLoop(watcher *fsnotify.Watcher, configFile, realConfigF
 				return
 			}
 
-			if logger != nil {
-				logger.WithError(err).Error("config watcher error")
+			if l := getLogger(); l != nil {
+				l.WithError(err).Error("config watcher error")
 			}
 		}
 	}

@@ -197,6 +197,11 @@ type UserBridge struct {
 	dispatchToken   uint64
 	replayFailSeq   uint64
 
+	filteredMsgMu    sync.Mutex
+	filteredMsgSet   map[string]struct{}
+	filteredMsgOrder []string
+	filteredMsgHead  int
+
 	repliedMu      sync.Mutex
 	repliedThreads map[string][]string
 	repliedDirty   bool
@@ -1135,13 +1140,25 @@ func (u *User) handleDirectMessageEvent(br bridge.Bridger, sessionGen uint64, ev
 	dmKey := cmp.Or(event.ChannelID, prefixUser)
 	isNewPost := isNewPostEvent(event.Event)
 	brCfg := br.BridgeConfig()
+	nick := u.sanitizeUserNick(event.Sender)
 	debugEnabled := logger.Logger.IsLevelEnabled(logrus.DebugLevel)
-	dmLogExcluded := debugEnabled && u.isLogExcludedSenderFor(br, brCfg, event.Sender, u.sanitizeUserNick(event.Sender), nil)
+	dmLogExcluded := debugEnabled && u.isLogExcludedSenderFor(br, brCfg, event.Sender, nick, nil)
 
 	if isNewPost && event.MessageID != "" && u.hasDeliveredID(dmKey, event.MessageID) {
 		if !dmLogExcluded {
 			logger.Debugf("Skipping duplicate direct message %s in %s", event.MessageID, dmKey)
 		}
+
+		return true
+	}
+
+	if event.Event != eventDMTopic && u.matchesMessageFilter(br, brCfg, true, nil, event.Sender, nick, event.Text) {
+		if !dmLogExcluded {
+			logger.Debugf("Filtering direct message from %s", nick)
+		}
+
+		u.recordFilteredMsgID(dmKey, event.MessageID)
+		u.advanceFilteredCursor(sessionGen, event.ChannelID, true, event.CreateAt)
 
 		return true
 	}
@@ -1697,6 +1714,18 @@ func (u *User) handleChannelMessageEvent(br bridge.Bridger, sessionGen uint64, e
 	*/
 	nick := u.sanitizeUserNick(event.Sender)
 
+	if filtered, resolvedChan := u.isFilteredChannelMessage(br, brCfg, event, nick); filtered {
+		if debugEnabled && !chanMsgLogExcluded && !u.isLogExcludedSenderFor(br, brCfg, event.Sender, nick, nil) &&
+			(event.ChannelType == "D" || isSystemChannelMessage(event) || !brCfg.IsLogExcludedChannel(resolvedChan)) {
+			logger.Debugf("Filtering channel message from %s in %s", nick, event.ChannelID)
+		}
+
+		u.recordFilteredMsgID(event.ChannelID, event.MessageID)
+		u.advanceFilteredCursor(sessionGen, event.ChannelID, event.ChannelType == "D", event.CreateAt)
+
+		return true
+	}
+
 	ch, ghost := u.getMessageChannelUser(br, event.ChannelID, event.Sender)
 
 	if debugEnabled && !chanMsgLogExcluded {
@@ -1967,6 +1996,21 @@ func (u *User) handleFileEvent(br bridge.Bridger, sessionGen uint64, event *brid
 
 	brCfg := br.BridgeConfig()
 
+	seenKey := event.ChannelID
+	if event.ChannelType == "D" && seenKey == "" {
+		if event.Sender.Me && event.Receiver != nil {
+			seenKey = event.Receiver.User
+		} else {
+			seenKey = event.Sender.User
+		}
+	}
+
+	if brCfg.HasMessageFilters() && event.MessageID != "" && u.isFilteredMsgID(seenKey, event.MessageID) {
+		u.advanceFilteredCursor(sessionGen, event.ChannelID, event.ChannelType == "D", event.CreateAt)
+
+		return true
+	}
+
 	var (
 		ch    Channel
 		ghost *User
@@ -1981,15 +2025,6 @@ func (u *User) handleFileEvent(br bridge.Bridger, sessionGen uint64, event *brid
 		}
 	} else {
 		u.restoreDeferredAutoView(event.ChannelID)
-	}
-
-	seenKey := event.ChannelID
-	if event.ChannelType == "D" && seenKey == "" {
-		if event.Sender.Me && event.Receiver != nil {
-			seenKey = event.Receiver.User
-		} else {
-			seenKey = event.Sender.User
-		}
 	}
 
 	u.recordSeenID(seenKey, event.ParentID, false)
@@ -4232,6 +4267,15 @@ func (u *User) replayHistoryEvents(ctx context.Context, br bridge.Bridger, brcha
 		}
 	}
 
+	var (
+		replayFilterChanBuf [3]string
+		replayFilterChans   []string
+	)
+
+	if brCfg.HasMessageFilters() && !isDMReplay {
+		replayFilterChans = u.replayFilterChannelKeys(ctx, br, brchannel, &replayFilterChanBuf)
+	}
+
 	showReplayHdr := true
 
 	fc := br.FormatterConfig()
@@ -4282,7 +4326,12 @@ func (u *User) replayHistoryEvents(ctx context.Context, br bridge.Bridger, brcha
 		// Extract attributes dynamically based on the event payload type
 		switch e := event.Data.(type) {
 		case *bridge.ChannelMessageEvent:
-			createAt, text, nick, msgID, parentID, files, senderInfo = e.CreateAt, e.Text, u.sanitizeUserNick(e.Sender), e.MessageID, e.ParentID, e.Files, e.Sender
+			nick = u.sanitizeUserNick(e.Sender)
+			if e.Event != eventChannelPurpose && u.matchesMessageFilter(br, brCfg, isDMReplay || e.ChannelType == "D", replayFilterChans, e.Sender, nick, e.Text) {
+				continue
+			}
+
+			createAt, text, msgID, parentID, files, senderInfo = e.CreateAt, e.Text, e.MessageID, e.ParentID, e.Files, e.Sender
 			isSelfOrSystem = e.Sender == nil || e.Sender.Me || nick == systemUser
 
 			if e.Sender != nil && e.Sender.Me {
@@ -4294,7 +4343,12 @@ func (u *User) replayHistoryEvents(ctx context.Context, br bridge.Bridger, brcha
 				u.setMsgLastRecv(brchannel.ID, e.MessageID, e.ParentID)
 			}
 		case *bridge.DirectMessageEvent:
-			createAt, text, nick, msgID, parentID, files, senderInfo = e.CreateAt, e.Text, u.sanitizeUserNick(e.Sender), e.MessageID, e.ParentID, e.Files, e.Sender
+			nick = u.sanitizeUserNick(e.Sender)
+			if e.Event != eventDMTopic && u.matchesMessageFilter(br, brCfg, true, nil, e.Sender, nick, e.Text) {
+				continue
+			}
+
+			createAt, text, msgID, parentID, files, senderInfo = e.CreateAt, e.Text, e.MessageID, e.ParentID, e.Files, e.Sender
 			isSelfOrSystem = e.Sender == nil || e.Sender.Me || nick == systemUser
 
 			if e.Sender != nil && e.Sender.Me {
@@ -5449,6 +5503,7 @@ func (u *User) prefixContextFor(br bridge.Bridger, channelID, messageID, parentI
 
 func (u *User) setBridgeLocked(br bridge.Bridger) {
 	u.br = br
+	u.resetFilteredMsgIDs()
 
 	if br == nil {
 		u.activeBridge.Store(nil)
