@@ -51,11 +51,28 @@ func (c *Client) stopSuspendWatchdogLocked() {
 	}
 }
 
+func (c *Client) watchdogNow() time.Time {
+	if c.watchdogClock != nil {
+		return c.watchdogClock()
+	}
+
+	return time.Now()
+}
+
+func (c *Client) resetSuspendWatchdog() {
+	c.resetSuspendWatchdogAt(c.watchdogNow())
+}
+
+func (c *Client) resetSuspendWatchdogAt(now time.Time) {
+	c.watchdogResetWall.Store(now.Round(0).UnixNano())
+	c.watchdogResetSeq.Add(1)
+}
+
 func (c *Client) runSuspendWatchdog(ctx context.Context) {
 	ticker := time.NewTicker(suspendWatchdogInterval)
 	defer ticker.Stop()
 
-	c.runSuspendWatchdogLoop(ctx, ticker.C, time.Now, suspendWatchdogInterval+suspendWatchdogDrift)
+	c.runSuspendWatchdogLoop(ctx, ticker.C, c.watchdogNow, suspendWatchdogInterval+suspendWatchdogDrift)
 }
 
 func (c *Client) runSuspendWatchdogLoop(ctx context.Context, tickCh <-chan time.Time, nowFn func() time.Time, threshold time.Duration) {
@@ -68,20 +85,39 @@ func (c *Client) runSuspendWatchdogLoop(ctx context.Context, tickCh <-chan time.
 		case <-ctx.Done():
 			return
 		case <-tickCh:
+			resetSeq := c.watchdogResetSeq.Load()
 			nowWall := nowFn().Round(0)
-			wallDelta := nowWall.Sub(prevWall)
+
+			effectivePrev := prevWall
+
+			if resetNano := c.watchdogResetWall.Load(); resetNano != 0 {
+				resetWall := time.Unix(0, resetNano)
+				if resetWall.After(effectivePrev) && !resetWall.After(nowWall) {
+					effectivePrev = resetWall
+				}
+			}
+
+			wallDelta := nowWall.Sub(effectivePrev)
 			prevWall = nowWall
 
 			if wallDelta <= threshold {
 				continue
 			}
 
-			c.handleSuspendResume(ctx, wallDelta)
+			if c.watchdogResetSeq.Load() != resetSeq {
+				continue
+			}
+
+			c.handleSuspendResumeForSeq(ctx, wallDelta, resetSeq)
 		}
 	}
 }
 
 func (c *Client) handleSuspendResume(ctx context.Context, wallDelta time.Duration) {
+	c.handleSuspendResumeForSeq(ctx, wallDelta, c.watchdogResetSeq.Load())
+}
+
+func (c *Client) handleSuspendResumeForSeq(ctx context.Context, wallDelta time.Duration, resetSeq uint64) {
 	if ctx.Err() != nil || !c.connected.Load() || !c.wsConnected.Load() {
 		return
 	}
@@ -91,7 +127,9 @@ func (c *Client) handleSuspendResume(ctx context.Context, wallDelta time.Duratio
 		return
 	}
 
-	rtm.forceReconnect(errSuspendResume, func() {
+	rtm.forceReconnectIf(errSuspendResume, func() bool {
+		return c.watchdogResetSeq.Load() == resetSeq
+	}, func() {
 		c.logger.Warnf("Slack wall-clock jump detected (%s, system suspend/resume); forcing reconnect", wallDelta.Round(time.Second))
 	})
 }

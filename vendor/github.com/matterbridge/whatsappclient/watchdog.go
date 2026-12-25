@@ -12,11 +12,28 @@ const (
 	suspendWatchdogDrift    = 15 * time.Second
 )
 
+func (c *Client) watchdogNow() time.Time {
+	if c.watchdogClock != nil {
+		return c.watchdogClock()
+	}
+
+	return time.Now()
+}
+
+func (c *Client) resetSuspendWatchdog() {
+	c.resetSuspendWatchdogAt(c.watchdogNow())
+}
+
+func (c *Client) resetSuspendWatchdogAt(now time.Time) {
+	c.watchdogResetWall.Store(now.Round(0).UnixNano())
+	c.watchdogResetSeq.Add(1)
+}
+
 func (c *Client) runSuspendWatchdog(ctx context.Context, wa *whatsmeow.Client) {
 	ticker := time.NewTicker(suspendWatchdogInterval)
 	defer ticker.Stop()
 
-	c.runSuspendWatchdogLoop(ctx, wa, ticker.C, time.Now, suspendWatchdogInterval+suspendWatchdogDrift)
+	c.runSuspendWatchdogLoop(ctx, wa, ticker.C, c.watchdogNow, suspendWatchdogInterval+suspendWatchdogDrift)
 }
 
 func (c *Client) runSuspendWatchdogLoop(ctx context.Context, wa *whatsmeow.Client, tickCh <-chan time.Time, nowFn func() time.Time, threshold time.Duration) {
@@ -29,25 +46,46 @@ func (c *Client) runSuspendWatchdogLoop(ctx context.Context, wa *whatsmeow.Clien
 		case <-ctx.Done():
 			return
 		case <-tickCh:
+			resetSeq := c.watchdogResetSeq.Load()
 			nowWall := nowFn().Round(0)
-			wallDelta := nowWall.Sub(prevWall)
+
+			effectivePrev := prevWall
+
+			if resetNano := c.watchdogResetWall.Load(); resetNano != 0 {
+				resetWall := time.Unix(0, resetNano)
+				if resetWall.After(effectivePrev) && !resetWall.After(nowWall) {
+					effectivePrev = resetWall
+				}
+			}
+
+			wallDelta := nowWall.Sub(effectivePrev)
 			prevWall = nowWall
 
 			if wallDelta <= threshold {
 				continue
 			}
 
-			c.handleSuspendResume(ctx, wa, wallDelta)
+			if c.watchdogResetSeq.Load() != resetSeq {
+				continue
+			}
+
+			c.handleSuspendResumeForSeq(ctx, wa, wallDelta, resetSeq)
 		}
 	}
 }
 
 func (c *Client) handleSuspendResume(ctx context.Context, wa *whatsmeow.Client, wallDelta time.Duration) {
+	c.handleSuspendResumeForSeq(ctx, wa, wallDelta, c.watchdogResetSeq.Load())
+}
+
+func (c *Client) handleSuspendResumeForSeq(ctx context.Context, wa *whatsmeow.Client, wallDelta time.Duration, resetSeq uint64) {
 	if ctx.Err() != nil {
 		return
 	}
 
-	c.triggerConnectionReset(ctx, wa, func() {
+	c.triggerConnectionResetIf(ctx, wa, func() bool {
+		return c.watchdogResetSeq.Load() == resetSeq
+	}, func() {
 		c.logger.Warnf("WhatsApp wall-clock jump detected (%s, system suspend/resume); forcing reconnect", wallDelta.Round(time.Second))
 	})
 }

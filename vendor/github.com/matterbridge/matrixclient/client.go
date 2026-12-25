@@ -82,16 +82,19 @@ type Client struct {
 
 	defaultProvider string
 
-	lastSync       atomic.Int64 // unix nanoseconds of the last processed sync response
-	syncDuration   atomic.Int64 // duration in nanoseconds of the last /sync HTTP request
-	authToken      atomic.Pointer[string]
-	forceRelogin   atomic.Bool
-	sessionExpired atomic.Bool
-	syncCancelMu   sync.Mutex
-	syncCancel     context.CancelFunc
-	syncRestarted  bool
-	wg             sync.WaitGroup
-	closeOnce      sync.Once
+	lastSync          atomic.Int64 // unix nanoseconds of the last processed sync response
+	syncDuration      atomic.Int64 // duration in nanoseconds of the last /sync HTTP request
+	authToken         atomic.Pointer[string]
+	forceRelogin      atomic.Bool
+	sessionExpired    atomic.Bool
+	syncCancelMu      sync.Mutex
+	syncCancel        context.CancelFunc
+	syncRestarted     bool
+	watchdogResetWall atomic.Int64
+	watchdogResetSeq  atomic.Uint64
+	watchdogClock     func() time.Time
+	wg                sync.WaitGroup
+	closeOnce         sync.Once
 
 	nameResolved func(roomID id.RoomID, name string) // see WithRoomNameResolved
 	onDisconnect func(err error)                     // see WithOnDisconnect

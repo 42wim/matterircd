@@ -900,6 +900,7 @@ func (c *Client) connectOnce(parentCtx context.Context) (bool, error) {
 	c.setActiveConn(conn)
 	c.subscribeInitialRooms(connCtx)
 
+	c.resetSuspendWatchdog()
 	c.connected.Store(true)
 	c.finishSessionSync(connCtx, conn, wasReady, endReconnectSync)
 
@@ -1649,6 +1650,10 @@ func (c *Client) processDDPChanged(ctx context.Context, collection string, field
 
 func (c *Client) setActiveConn(conn *ddpConn) {
 	c.connMu.Lock()
+	if conn != nil {
+		c.resetSuspendWatchdog()
+	}
+
 	c.activeConn = conn
 	clear(c.roomDeleteSubs)
 	clear(c.roomTypingSubs)

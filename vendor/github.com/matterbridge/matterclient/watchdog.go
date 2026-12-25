@@ -12,11 +12,28 @@ const (
 	suspendWatchdogDrift    = 15 * time.Second
 )
 
-func (m *Client) claimSuspendWs() *model.WebSocketClient {
+func (m *Client) watchdogNow() time.Time {
+	if m.watchdogClock != nil {
+		return m.watchdogClock()
+	}
+
+	return time.Now()
+}
+
+func (m *Client) resetSuspendWatchdog() {
+	m.resetSuspendWatchdogAt(m.watchdogNow())
+}
+
+func (m *Client) resetSuspendWatchdogAt(now time.Time) {
+	m.watchdogResetWall.Store(now.Round(0).UnixNano())
+	m.watchdogResetSeq.Add(1)
+}
+
+func (m *Client) claimSuspendWs(resetSeq uint64) *model.WebSocketClient {
 	m.wsMu.Lock()
 	defer m.wsMu.Unlock()
 
-	if m.WsQuit || !m.WsConnected || m.WsClient == nil || m.suspendClosedWs == m.WsClient {
+	if m.WsQuit || !m.WsConnected || m.WsClient == nil || m.suspendClosedWs == m.WsClient || m.watchdogResetSeq.Load() != resetSeq {
 		return nil
 	}
 
@@ -35,7 +52,7 @@ func (m *Client) runSuspendWatchdog(ctx context.Context) {
 	ticker := time.NewTicker(suspendWatchdogInterval)
 	defer ticker.Stop()
 
-	m.runSuspendWatchdogLoop(ctx, ticker.C, time.Now, suspendWatchdogInterval+suspendWatchdogDrift)
+	m.runSuspendWatchdogLoop(ctx, ticker.C, m.watchdogNow, suspendWatchdogInterval+suspendWatchdogDrift)
 }
 
 func (m *Client) runSuspendWatchdogLoop(ctx context.Context, tickCh <-chan time.Time, nowFn func() time.Time, threshold time.Duration) {
@@ -48,25 +65,40 @@ func (m *Client) runSuspendWatchdogLoop(ctx context.Context, tickCh <-chan time.
 		case <-ctx.Done():
 			return
 		case <-tickCh:
+			resetSeq := m.watchdogResetSeq.Load()
 			nowWall := nowFn().Round(0)
-			wallDelta := nowWall.Sub(prevWall)
+
+			effectivePrev := prevWall
+
+			if resetNano := m.watchdogResetWall.Load(); resetNano != 0 {
+				resetWall := time.Unix(0, resetNano)
+				if resetWall.After(effectivePrev) && !resetWall.After(nowWall) {
+					effectivePrev = resetWall
+				}
+			}
+
+			wallDelta := nowWall.Sub(effectivePrev)
 			prevWall = nowWall
 
 			if wallDelta <= threshold {
 				continue
 			}
 
-			m.handleSuspendResume(ctx, wallDelta)
+			if m.watchdogResetSeq.Load() != resetSeq {
+				continue
+			}
+
+			m.handleSuspendResume(ctx, wallDelta, resetSeq)
 		}
 	}
 }
 
-func (m *Client) handleSuspendResume(ctx context.Context, wallDelta time.Duration) {
+func (m *Client) handleSuspendResume(ctx context.Context, wallDelta time.Duration, resetSeq uint64) {
 	if ctx.Err() != nil || m.isWsQuit() || m.loggedOut.Load() || m.sessionExpired.Load() {
 		return
 	}
 
-	ws := m.claimSuspendWs()
+	ws := m.claimSuspendWs(resetSeq)
 	if ws == nil {
 		return
 	}

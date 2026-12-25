@@ -14,13 +14,30 @@ const (
 	suspendWatchdogDrift    = 15 * time.Second
 )
 
+func (c *Client) watchdogNow() time.Time {
+	if c.watchdogClock != nil {
+		return c.watchdogClock()
+	}
+
+	return time.Now()
+}
+
+func (c *Client) resetSuspendWatchdog() {
+	c.resetSuspendWatchdogAt(c.watchdogNow())
+}
+
+func (c *Client) resetSuspendWatchdogAt(now time.Time) {
+	c.watchdogResetWall.Store(now.Round(0).UnixNano())
+	c.watchdogResetSeq.Add(1)
+}
+
 func (c *Client) runSuspendWatchdog(ctx context.Context, sm *signalmeow.Client) {
 	defer c.wg.Done()
 
 	ticker := time.NewTicker(suspendWatchdogInterval)
 	defer ticker.Stop()
 
-	c.runSuspendWatchdogLoop(ctx, sm, ticker.C, time.Now, suspendWatchdogInterval+suspendWatchdogDrift)
+	c.runSuspendWatchdogLoop(ctx, sm, ticker.C, c.watchdogNow, suspendWatchdogInterval+suspendWatchdogDrift)
 }
 
 func (c *Client) runSuspendWatchdogLoop(ctx context.Context, sm *signalmeow.Client, tickCh <-chan time.Time, nowFn func() time.Time, threshold time.Duration) {
@@ -33,21 +50,40 @@ func (c *Client) runSuspendWatchdogLoop(ctx context.Context, sm *signalmeow.Clie
 		case <-ctx.Done():
 			return
 		case <-tickCh:
+			resetSeq := c.watchdogResetSeq.Load()
 			nowWall := nowFn().Round(0)
-			wallDelta := nowWall.Sub(prevWall)
+
+			effectivePrev := prevWall
+
+			if resetNano := c.watchdogResetWall.Load(); resetNano != 0 {
+				resetWall := time.Unix(0, resetNano)
+				if resetWall.After(effectivePrev) && !resetWall.After(nowWall) {
+					effectivePrev = resetWall
+				}
+			}
+
+			wallDelta := nowWall.Sub(effectivePrev)
 			prevWall = nowWall
 
 			if wallDelta <= threshold {
 				continue
 			}
 
-			c.handleSuspendResume(ctx, sm, wallDelta)
+			if c.watchdogResetSeq.Load() != resetSeq {
+				continue
+			}
+
+			c.handleSuspendResumeForSeq(ctx, sm, wallDelta, resetSeq)
 		}
 	}
 }
 
 func (c *Client) handleSuspendResume(ctx context.Context, sm *signalmeow.Client, wallDelta time.Duration) {
-	if ctx.Err() != nil || !c.connected.Load() || c.sessionExpired.Load() {
+	c.handleSuspendResumeForSeq(ctx, sm, wallDelta, c.watchdogResetSeq.Load())
+}
+
+func (c *Client) handleSuspendResumeForSeq(ctx context.Context, sm *signalmeow.Client, wallDelta time.Duration, resetSeq uint64) {
+	if ctx.Err() != nil || !c.connected.Load() || c.sessionExpired.Load() || c.watchdogResetSeq.Load() != resetSeq {
 		return
 	}
 
@@ -61,7 +97,7 @@ func (c *Client) handleSuspendResume(ctx context.Context, sm *signalmeow.Client,
 	stillCurrent := (sm == nil || c.sm == sm) && c.Ctx == ctx
 	reconnectFn := c.forceReconnectFunc
 
-	if !stillCurrent || ctx.Err() != nil || !c.connected.Load() || c.sessionExpired.Load() {
+	if !stillCurrent || ctx.Err() != nil || !c.connected.Load() || c.sessionExpired.Load() || c.watchdogResetSeq.Load() != resetSeq {
 		c.RUnlock()
 		c.suspendResetInFlight.Store(false)
 

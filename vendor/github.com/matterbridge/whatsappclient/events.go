@@ -110,6 +110,7 @@ func (c *Client) handleConnectionEvent(rawEvt any) bool {
 }
 
 func (c *Client) handleConnectedEvent() {
+	c.resetSuspendWatchdog()
 	c.connectGen.Add(1)
 	c.connected.Store(true)
 	c.initialConnected.Store(true)

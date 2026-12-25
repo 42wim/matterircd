@@ -90,6 +90,9 @@ type Client struct {
 	lastSentTS           atomic.Uint64
 	wsPingInFlight       atomic.Bool
 	suspendResetInFlight atomic.Bool
+	watchdogResetWall    atomic.Int64
+	watchdogResetSeq     atomic.Uint64
+	watchdogClock        func() time.Time
 
 	sm        *signalmeow.Client
 	container *store.Container
@@ -289,6 +292,7 @@ func (c *Client) finishLogin(ctx, loginCtx context.Context) error {
 		return err
 	}
 
+	c.resetSuspendWatchdog()
 	c.connected.Store(true)
 
 	err = c.loginAbortErr(loginCtx)
@@ -685,6 +689,7 @@ func (c *Client) handleConnectionStatus(ctx context.Context, status signalmeow.S
 			return
 		}
 
+		c.resetSuspendWatchdog()
 		c.connected.Store(true)
 		c.suspendResetInFlight.Store(false)
 		c.emit(&Message{Type: EventConnected})

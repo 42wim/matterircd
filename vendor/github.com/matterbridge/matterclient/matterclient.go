@@ -170,7 +170,10 @@ type Client struct {
 	// resyncCancel cancels the resync of the previous in-place reconnect, guarded by wsMu.
 	resyncCancel context.CancelFunc
 	// suspendClosedWs deduplicates suspend/resume closes for the same socket, guarded by wsMu.
-	suspendClosedWs *model.WebSocketClient
+	suspendClosedWs   *model.WebSocketClient
+	watchdogResetWall atomic.Int64
+	watchdogResetSeq  atomic.Uint64
+	watchdogClock     func() time.Time
 
 	logger     *logrus.Entry
 	rootLogger *logrus.Logger
@@ -1446,6 +1449,7 @@ func (m *Client) installWs(ctx context.Context, ws *model.WebSocketClient) error
 		return errors.New("websocket install aborted: logged out")
 	}
 
+	m.resetSuspendWatchdog()
 	m.WsClient = ws
 	m.wsSendSem = make(chan struct{}, 1)
 	m.WsConnected = true

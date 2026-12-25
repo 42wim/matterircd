@@ -184,6 +184,7 @@ func (c *Client) runTrouterSession(ctx context.Context, reconnecting bool) error
 	}
 
 	c.wsMu.Lock()
+	c.resetSuspendWatchdog()
 	c.wsConn = sess.wsConn
 	c.trouterEPID = sess.endpointID
 	c.trouterSURL = sess.alloc.SURL
