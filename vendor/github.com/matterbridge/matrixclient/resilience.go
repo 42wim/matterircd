@@ -76,6 +76,7 @@ func (c *Client) applyDeviceName(ctx context.Context) {
 func (c *Client) onSynced() (bool, time.Duration) {
 	now := time.Now()
 	prevSync := c.lastSync.Swap(now.UnixNano())
+	c.resetSuspendWatchdog()
 	wasConnected := c.connected.Swap(true)
 	wasSynced := c.synced.Swap(true)
 

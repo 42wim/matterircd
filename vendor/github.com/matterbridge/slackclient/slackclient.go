@@ -82,9 +82,12 @@ type Client struct {
 
 	initialChannelsLogged atomic.Bool
 
-	watchdogMu     sync.Mutex
-	watchdogCancel context.CancelFunc
-	watchdogDone   chan struct{}
+	watchdogMu        sync.Mutex
+	watchdogCancel    context.CancelFunc
+	watchdogDone      chan struct{}
+	watchdogResetWall atomic.Int64
+	watchdogResetSeq  atomic.Uint64
+	watchdogClock     func() time.Time
 
 	logger        *logrus.Entry
 	rootLogger    *logrus.Logger
@@ -178,6 +181,7 @@ func (c *Client) LoginContext(ctx context.Context) error {
 
 	sc := slack.New(token, opts...)
 	rtm := newSlackRTM(sc, newWebSocketDialer(cookie), hc, c.setRTMInfo, c.logger, c.apiLogger)
+	rtm.onConnect = c.resetSuspendWatchdog
 
 	c.Lock()
 	c.token = token
@@ -355,6 +359,10 @@ func (c *Client) Connected() bool {
 // SetWSConnected updates live RTM WebSocket readiness so SendTyping and WsPing
 // fail fast while disconnected or reconnecting instead of filling outgoing.
 func (c *Client) SetWSConnected(connected bool) {
+	if connected {
+		c.resetSuspendWatchdog()
+	}
+
 	c.wsConnected.Store(connected)
 }
 

@@ -108,6 +108,9 @@ type Client struct {
 	sessionExpired    atomic.Bool
 	initialSyncLogged atomic.Bool
 	lastWsActivity    atomic.Int64
+	watchdogResetWall atomic.Int64
+	watchdogResetSeq  atomic.Uint64
+	watchdogClock     func() time.Time
 
 	// Lock ordering: reauthMu -> authMu. Never hold authMu or Client.RWMutex across I/O.
 	reauthMu    sync.Mutex

@@ -559,6 +559,102 @@ func TestSuspendWatchdogLoop(t *testing.T) {
 	}
 }
 
+func TestMastodonSuspendWatchdogSkipsPostWakeReconnect(t *testing.T) {
+	var (
+		clockMu sync.Mutex
+		now     = time.Date(2026, 12, 26, 7, 23, 49, 0, time.UTC)
+	)
+
+	pureNow := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+
+		return now
+	}
+
+	nowCalled := make(chan struct{}, 16)
+	nowFn := func() time.Time {
+		cur := pureNow()
+
+		nowCalled <- struct{}{}
+
+		return cur
+	}
+	advance := func(d time.Duration) time.Time {
+		clockMu.Lock()
+		now = now.Add(d)
+		cur := now
+		clockMu.Unlock()
+
+		return cur
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	m := &Mastodon{
+		ctx:           ctx,
+		cancel:        cancel,
+		watchdogClock: pureNow,
+	}
+
+	streamCtx1, cancelStream1 := m.beginStreamAttempt()
+	defer cancelStream1()
+
+	tickCh := make(chan time.Time)
+	done := make(chan struct{})
+
+	go func() {
+		defer close(done)
+
+		m.runSuspendWatchdogLoop(ctx, tickCh, nowFn, suspendWatchdogInterval+suspendWatchdogDrift)
+	}()
+
+	<-nowCalled
+
+	// Simulate 12-minute suspend followed by automatic post-wake stream reconnect
+	// 15 seconds before the standalone 30s watchdog ticker fires.
+	advance(11*time.Minute + 46*time.Second)
+	m.onStreamConnected()
+
+	tickCh <- advance(15 * time.Second)
+
+	<-nowCalled
+
+	if streamCtx1.Err() != nil {
+		t.Fatalf("expected post-wake reconnected stream untouched, got %v", streamCtx1.Err())
+	}
+
+	// Stale resetSeq from a racing tick must not cancel a newly established stream.
+	staleSeq := m.watchdogResetSeq.Load()
+	m.onStreamConnected()
+	m.handleSuspendResumeForSeq(ctx, 12*time.Minute, staleSeq)
+
+	if streamCtx1.Err() != nil {
+		t.Fatalf("expected stale resetSeq to skip canceling fresh stream, got %v", streamCtx1.Err())
+	}
+
+	// Pre-sleep reconnect followed by a 12-minute sleep must still trigger restart.
+	advance(3 * time.Second)
+	m.onStreamConnected()
+
+	tickCh <- advance(12 * time.Minute)
+
+	<-nowCalled
+
+	select {
+	case <-streamCtx1.Done():
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected pre-sleep reconnected stream to cancel after subsequent suspend")
+	}
+
+	cancel()
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("suspend watchdog did not exit on context cancellation")
+	}
+}
+
 func newMastodonTestConfig(t *testing.T, serverURL string) *config.Config {
 	t.Helper()
 

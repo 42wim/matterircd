@@ -44,6 +44,9 @@ type Mastodon struct {
 	streamCtx            context.Context //nolint:containedctx
 	streamCancel         context.CancelFunc
 	streamRestarted      bool
+	watchdogResetWall    atomic.Int64
+	watchdogResetSeq     atomic.Uint64
+	watchdogClock        func() time.Time
 	streamOpener         func(context.Context) (chan mastodon.Event, error)
 	onConnect            func()
 	onWsError            func(error)

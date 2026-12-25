@@ -87,6 +87,9 @@ type Client struct {
 	fullSyncContactsDirty  atomic.Bool
 	keepAliveResetInFlight atomic.Bool
 	connectGen             atomic.Uint64
+	watchdogResetWall      atomic.Int64
+	watchdogResetSeq       atomic.Uint64
+	watchdogClock          func() time.Time
 
 	wa                  *whatsmeow.Client
 	handlerID           uint32
@@ -610,7 +613,11 @@ func (c *Client) handleAutoReconnectError(ctx context.Context, wa *whatsmeow.Cli
 }
 
 func (c *Client) triggerConnectionReset(ctx context.Context, expectedWA *whatsmeow.Client, logReason func()) {
-	if ctx.Err() != nil || !c.connected.Load() {
+	c.triggerConnectionResetIf(ctx, expectedWA, nil, logReason)
+}
+
+func (c *Client) triggerConnectionResetIf(ctx context.Context, expectedWA *whatsmeow.Client, allow func() bool, logReason func()) {
+	if ctx.Err() != nil || !c.connected.Load() || (allow != nil && !allow()) {
 		return
 	}
 
@@ -626,7 +633,7 @@ func (c *Client) triggerConnectionReset(ctx context.Context, expectedWA *whatsme
 	c.RUnlock()
 
 	stillCurrent := expectedWA == nil || wa == expectedWA
-	if ctx.Err() != nil || !stillCurrent {
+	if ctx.Err() != nil || !stillCurrent || (allow != nil && !allow()) {
 		c.keepAliveResetInFlight.Store(false)
 
 		return

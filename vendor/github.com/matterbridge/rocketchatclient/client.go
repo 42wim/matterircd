@@ -60,7 +60,10 @@ type Client struct {
 	roomTypingSubs  map[string]string
 	roomSubInFlight map[string]struct{}
 
-	sessionExpired atomic.Bool
+	sessionExpired    atomic.Bool
+	watchdogResetWall atomic.Int64
+	watchdogResetSeq  atomic.Uint64
+	watchdogClock     func() time.Time
 }
 
 func resolveClientOptions(cred Credentials, opts []Option) options {
