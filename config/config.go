@@ -161,6 +161,10 @@ type BridgeConfig struct {
 	LogExcludeChannels      []string
 	logExcludeChannelsSet   map[string]struct{}
 	logExcludeChannelsBuilt bool
+
+	MessageFilter      []MessageFilterRule
+	messageFilter      *compiledMessageFilter
+	messageFilterBuilt bool
 }
 
 // NormalizeLogChannelKey normalizes a channel name or ID for LogExcludeChannels
@@ -514,7 +518,7 @@ func (c *Config) populateLogExcludes(bc *BridgeConfig, section string) {
 	bc.logExcludeChannelsBuilt = true
 }
 
-func (c *Config) buildBridgeConfig(section string) BridgeConfig {
+func (c *Config) buildBridgeConfig(section string, msgFilterCache map[string]parsedMessageFilters) BridgeConfig {
 	k := func(name string) string { return c.key(section, name) }
 
 	shortenThreadID := 0
@@ -573,6 +577,7 @@ func (c *Config) buildBridgeConfig(section string) BridgeConfig {
 		DirectoryURL: c.v.GetString(k("DirectoryURL")),
 	}
 	c.populateLogExcludes(&bc, section)
+	c.populateMessageFilters(&bc, section, msgFilterCache)
 
 	return bc
 }
@@ -906,15 +911,17 @@ func (c *Config) buildRuntimeCfg() *RuntimeConfig {
 		MaxPostLimit:       c.getFirstInt("ai.MaxPostLimit", "ai.max_post_limit"),
 	}
 
-	mmBridge := c.buildBridgeConfig("mattermost")
-	slBridge := c.buildBridgeConfig("slack")
-	mdBridge := c.buildBridgeConfig("mastodon")
-	mxBridge := c.buildBridgeConfig("matrix")
-	mtBridge := c.buildBridgeConfig("msteams")
-	gcBridge := c.buildBridgeConfig("googlechat")
-	rcBridge := c.buildBridgeConfig("rocketchat")
-	sgBridge := c.buildBridgeConfig("signal")
-	waBridge := c.buildBridgeConfig("whatsapp")
+	msgFilterCache := make(map[string]parsedMessageFilters)
+
+	mmBridge := c.buildBridgeConfig("mattermost", msgFilterCache)
+	slBridge := c.buildBridgeConfig("slack", msgFilterCache)
+	mdBridge := c.buildBridgeConfig("mastodon", msgFilterCache)
+	mxBridge := c.buildBridgeConfig("matrix", msgFilterCache)
+	mtBridge := c.buildBridgeConfig("msteams", msgFilterCache)
+	gcBridge := c.buildBridgeConfig("googlechat", msgFilterCache)
+	rcBridge := c.buildBridgeConfig("rocketchat", msgFilterCache)
+	sgBridge := c.buildBridgeConfig("signal", msgFilterCache)
+	waBridge := c.buildBridgeConfig("whatsapp", msgFilterCache)
 
 	mmFormatter := c.buildFormatterConfig("mattermost")
 	slFormatter := c.buildFormatterConfig("slack")
