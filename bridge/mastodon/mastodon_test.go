@@ -610,3 +610,77 @@ func TestMastodonLogExcludeChannels(t *testing.T) {
 	m.handleMastodonNotification(notifEv)
 	assert.Contains(t, logBuf.String(), "handleMastodonNotification")
 }
+
+func TestMastodonLogExcludeFederatedAndAdditionalEvents(t *testing.T) {
+	cfgPath := filepath.Join(t.TempDir(), "matterircd.toml")
+
+	err := os.WriteFile(cfgPath, []byte("[mastodon]\nLogExcludeUsers = [\"bot|remote.example\", \"local-bot@mastodon.example\", \"local-only\"]\n"), 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := config.Load(cfgPath, pflag.NewFlagSet("test", pflag.ContinueOnError))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	m := &Mastodon{
+		cfg:        cfg,
+		serverHost: "mastodon.example",
+	}
+
+	prevOut := logger.StandardLogger().Out
+	prevLevel := logger.GetLevel()
+
+	var logBuf bytes.Buffer
+
+	logger.SetOutput(&logBuf)
+	logger.SetLevel(logger.TraceLevel)
+	t.Cleanup(func() {
+		logger.SetOutput(prevOut)
+		logger.SetLevel(prevLevel)
+	})
+
+	// Remote IRC nick ("bot|remote.example") and local qualified ("local-bot@mastodon.example") match.
+	assert.True(t, m.isLogExcludedAccount(&mastodon.Account{ID: "1", Username: "bot", Acct: "bot@remote.example"}))
+	assert.True(t, m.isLogExcludedAccount(&mastodon.Account{ID: "2", Username: "local-bot", Acct: "local-bot"}))
+
+	// Local bare username ("local-only") matches local account, NOT unrelated remote account with same localpart.
+	assert.True(t, m.isLogExcludedAccount(&mastodon.Account{ID: "3", Username: "local-only", Acct: "local-only"}))
+	assert.False(t, m.isLogExcludedAccount(&mastodon.Account{ID: "4", Username: "local-only", Acct: "local-only@other.example"}))
+
+	// UpdateEditEvent and ConversationEvent are suppressed by traceMastodonEvent.
+	editEv := &mastodon.UpdateEditEvent{
+		Status: &mastodon.Status{
+			Account: mastodon.Account{ID: "1", Username: "bot", Acct: "bot@remote.example"},
+		},
+	}
+	convEv := &mastodon.ConversationEvent{
+		Conversation: &mastodon.Conversation{
+			LastStatus: &mastodon.Status{
+				Account: mastodon.Account{ID: "2", Username: "local-bot", Acct: "local-bot"},
+			},
+		},
+	}
+	convAcctEv := &mastodon.ConversationEvent{
+		Conversation: &mastodon.Conversation{
+			Accounts: []*mastodon.Account{
+				{ID: "3", Username: "local-only", Acct: "local-only"},
+			},
+		},
+	}
+
+	m.traceMastodonEvent(editEv)
+	m.traceMastodonEvent(convEv)
+	m.traceMastodonEvent(convAcctEv)
+	assert.Empty(t, logBuf.String())
+
+	// Non-excluded UpdateEditEvent logs normally.
+	normalEdit := &mastodon.UpdateEditEvent{
+		Status: &mastodon.Status{
+			Account: mastodon.Account{ID: "5", Username: "alice", Acct: "alice"},
+		},
+	}
+	m.traceMastodonEvent(normalEdit)
+	assert.Contains(t, logBuf.String(), "handleMastodon")
+}

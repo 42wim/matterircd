@@ -803,7 +803,30 @@ func (m *Mastodon) isLogExcludedAccount(acct *mastodon.Account) bool {
 		return false
 	}
 
-	return m.cfg.Current().Mastodon.Bridge.IsLogExcludedUser(string(acct.ID), acct.Username, acct.Acct)
+	brCfg := &m.cfg.Current().Mastodon.Bridge
+	if !brCfg.HasLogExcludeUsers() {
+		return false
+	}
+
+	ircNick := strings.ReplaceAll(acct.Acct, "@", "|")
+	localUser := ""
+	qualified := ""
+
+	if !strings.Contains(acct.Acct, "@") {
+		localUser = acct.Username
+
+		if acct.Username != "" {
+			m.RLock()
+			host := m.serverHost
+			m.RUnlock()
+
+			if host != "" {
+				qualified = acct.Username + "@" + host
+			}
+		}
+	}
+
+	return brCfg.IsLogExcludedUser(string(acct.ID), localUser, acct.Acct, ircNick, qualified)
 }
 
 func (m *Mastodon) isLogExcludedChannel(channelID string) bool {
@@ -814,9 +837,43 @@ func (m *Mastodon) isLogExcludedChannel(channelID string) bool {
 	return m.cfg.Current().Mastodon.Bridge.IsLogExcludedChannel(channelID)
 }
 
+func (m *Mastodon) isLogExcludedConversation(conv *mastodon.Conversation) bool {
+	if conv == nil {
+		return false
+	}
+
+	if conv.LastStatus != nil && m.isLogExcludedAccount(&conv.LastStatus.Account) {
+		return true
+	}
+
+	if len(conv.Accounts) == 0 {
+		return false
+	}
+
+	matchedAny := false
+
+	for _, acct := range conv.Accounts {
+		if acct == nil {
+			continue
+		}
+
+		if !m.isLogExcludedAccount(acct) {
+			return false
+		}
+
+		matchedAny = true
+	}
+
+	return matchedAny
+}
+
 func (m *Mastodon) isLogExcludedEvent(event mastodon.Event) bool {
 	switch ev := event.(type) {
 	case *mastodon.UpdateEvent:
+		if ev.Status != nil {
+			return m.isLogExcludedAccount(&ev.Status.Account) || m.isLogExcludedChannel("mastodon")
+		}
+	case *mastodon.UpdateEditEvent:
 		if ev.Status != nil {
 			return m.isLogExcludedAccount(&ev.Status.Account) || m.isLogExcludedChannel("mastodon")
 		}
@@ -824,6 +881,8 @@ func (m *Mastodon) isLogExcludedEvent(event mastodon.Event) bool {
 		if ev.Notification != nil {
 			return m.isLogExcludedAccount(&ev.Notification.Account)
 		}
+	case *mastodon.ConversationEvent:
+		return m.isLogExcludedConversation(ev.Conversation)
 	}
 
 	return false
@@ -900,7 +959,7 @@ func (m *Mastodon) handleMastodonUpdate(event *mastodon.UpdateEvent) {
 		return
 	}
 
-	if logger.IsLevelEnabled(logger.TraceLevel) && !m.isLogExcludedAccount(&event.Status.Account) && !m.isLogExcludedChannel("mastodon") {
+	if logger.IsLevelEnabled(logger.TraceLevel) && !m.isLogExcludedEvent(event) {
 		logger.Tracef("handleMastodonUpdate %s", spew.Sdump(event))
 	}
 

@@ -1,6 +1,7 @@
 package msteams
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -19,6 +20,7 @@ import (
 	"github.com/42wim/matterircd/config"
 	lru "github.com/hashicorp/golang-lru/v2"
 	"github.com/matterbridge/msteamsclient"
+	"github.com/sirupsen/logrus"
 	"github.com/spf13/pflag"
 	"github.com/stretchr/testify/assert"
 )
@@ -1403,4 +1405,130 @@ func TestMSTeamsPingProtocolRouting(t *testing.T) {
 			t.Fatalf("Ping(%q): expected not authenticated, got %v", proto, err)
 		}
 	}
+}
+
+func TestMSTeamsSendTypingLogExclusions(t *testing.T) {
+	const (
+		myMRI     = "8:live:me-guid"
+		botMRI    = "8:live:bot-guid"
+		dmConvID  = "19:dm-bot@thread.v2"
+		noisyConv = "19:noisy@thread.tacv2"
+		opsConv   = "19:ops@thread.tacv2"
+	)
+
+	cfgPath := filepath.Join(t.TempDir(), "matterircd.toml")
+
+	err := os.WriteFile(cfgPath, []byte("EnableTyping = true\n\n[msteams]\nLogExcludeUsers = [\""+botMRI+"\"]\nLogExcludeChannels = [\"#noisy-channel\"]\n"), 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := config.Load(cfgPath, pflag.NewFlagSet("test", pflag.ContinueOnError))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+
+		switch {
+		case r.URL.Path == "/v1/users/ME/conversations":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"conversations": []map[string]any{
+					{
+						"id":         dmConvID,
+						"properties": map[string]any{"oneOnOne": "true"},
+					},
+					{
+						"id":               noisyConv,
+						"threadProperties": map[string]any{"topic": "Noisy Channel"},
+					},
+					{
+						"id":               opsConv,
+						"threadProperties": map[string]any{"topic": "Ops"},
+					},
+				},
+			})
+		case r.URL.Path == "/v1/threads/"+dmConvID:
+			_, _ = w.Write([]byte(`{"members":[{"id":"` + myMRI + `"},{"id":"` + botMRI + `"}]}`))
+		case strings.HasSuffix(r.URL.Path, "/messages"):
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write([]byte(`{}`))
+		default:
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{}`))
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	mc := msteamsclient.New(msteamsclient.Credentials{
+		AccountType:    msteamsclient.AccountPersonal,
+		ChatServiceURL: srv.URL,
+		TokenState: &msteamsclient.TokenState{ //nolint:gosec // mock token in test
+			AccountType:      msteamsclient.AccountPersonal,
+			SkypeToken:       "mock-token",
+			SkypeTokenExpiry: time.Now().Add(time.Hour),
+			UserMRI:          myMRI,
+			DisplayName:      "Me",
+		},
+	})
+
+	err = mc.Authenticate(t.Context())
+	if err != nil {
+		t.Fatalf("Authenticate failed: %v", err)
+	}
+
+	err = mc.UpdateChannels(t.Context())
+	if err != nil {
+		t.Fatalf("UpdateChannels failed: %v", err)
+	}
+
+	_, _ = mc.GetChannelMembers(t.Context(), dmConvID)
+	mc.CacheUser(&msteamsclient.User{MRI: botMRI, DisplayName: "FluxBot"})
+
+	msgConvCache, _ := lru.New[string, string](16)
+	dmCache, _ := lru.New[string, string](16)
+	dmCache.Add(botMRI, dmConvID)
+
+	m := &MSTeams{
+		mc:             mc,
+		cfg:            cfg,
+		ctx:            t.Context(),
+		msgConvCache:   msgConvCache,
+		dmChannelCache: dmCache,
+		chanByID:       map[string]string{noisyConv: "noisy-channel", opsConv: "ops"},
+		idByChan:       map[string]string{"noisy-channel": noisyConv, "ops": opsConv},
+		nickByMRI:      map[string]string{botMRI: "FluxBot"},
+		mriByNick:      map[string]string{"fluxbot": botMRI},
+	}
+
+	prevLogger := logger
+
+	var logBuf bytes.Buffer
+
+	testLog := logrus.New()
+	testLog.SetOutput(&logBuf)
+	testLog.SetLevel(logrus.TraceLevel)
+	logger = testLog.WithField("prefix", "bridge/msteams")
+
+	t.Cleanup(func() {
+		logger = prevLogger
+	})
+
+	postID := encodeTeamsID(dmConvID, "1712345678901")
+	m.rememberMessageConv(postID, dmConvID)
+
+	// DM nick resolved to excluded canonical MRI, @@postID in that DM, and excluded channel suppress trace logs.
+	m.SendTyping(t.Context(), "FluxBot")
+	assert.Empty(t, logBuf.String())
+
+	m.SendTyping(t.Context(), "@@"+postID)
+	assert.Empty(t, logBuf.String())
+
+	m.SendTyping(t.Context(), "#noisy-channel")
+	assert.Empty(t, logBuf.String())
+
+	// Non-excluded channel logs trace normally.
+	m.SendTyping(t.Context(), "#ops")
+	assert.Contains(t, logBuf.String(), "Sending +typing: #ops")
 }

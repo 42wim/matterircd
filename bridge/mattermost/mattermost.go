@@ -985,7 +985,9 @@ func (m *Mattermost) SendTyping(ctx context.Context, channelName string) {
 			parentID = post.RootId
 		}
 
-		logger.Tracef("Sending +typing: %s (%s, parent: %s)", channelName, post.ChannelId, parentID)
+		if logger.Logger.IsLevelEnabled(logrus.TraceLevel) && !m.isLogExcludedChannelOrDM(ctx, post.ChannelId) {
+			logger.Tracef("Sending +typing: %s (%s, parent: %s)", channelName, post.ChannelId, parentID)
+		}
 
 		_ = m.mc.WsSendTypingContext(ctx, post.ChannelId, parentID)
 
@@ -1020,11 +1022,26 @@ func (m *Mattermost) SendTyping(ctx context.Context, channelName string) {
 		return
 	}
 
-	if isChannel || !m.isLogExcludedUser(lookupName) {
-		logger.Tracef("Sending +typing: %s (%s)", channelName, channelID)
-	}
+	m.traceSendTyping(ctx, isChannel, channelName, lookupName, channelID)
 
 	_ = m.mc.WsSendTypingContext(ctx, channelID, "")
+}
+
+func (m *Mattermost) traceSendTyping(ctx context.Context, isChannel bool, channelName, lookupName, channelID string) {
+	if !logger.Logger.IsLevelEnabled(logrus.TraceLevel) {
+		return
+	}
+
+	var excluded bool
+	if isChannel {
+		excluded = m.isLogExcludedChannelWithCfg(ctx, &m.cfg.Current().Mattermost.Bridge, channelID, channelName, lookupName)
+	} else {
+		excluded = m.isLogExcludedUser(lookupName) || m.isLogExcludedDMChannel(channelID)
+	}
+
+	if !excluded {
+		logger.Tracef("Sending +typing: %s (%s)", channelName, channelID)
+	}
 }
 
 //nolint:funlen
@@ -1231,12 +1248,15 @@ func (m *Mattermost) isLogExcludedUser(ids ...string) bool {
 }
 
 func (m *Mattermost) isLogExcludedUserID(userID string) bool {
-	if userID == "" || m == nil || m.cfg == nil {
+	if m == nil || m.cfg == nil {
 		return false
 	}
 
-	brCfg := &m.cfg.Current().Mattermost.Bridge
-	if !brCfg.HasLogExcludeUsers() {
+	return m.isLogExcludedUserIDWithCfg(&m.cfg.Current().Mattermost.Bridge, userID)
+}
+
+func (m *Mattermost) isLogExcludedUserIDWithCfg(brCfg *config.BridgeConfig, userID string) bool {
+	if userID == "" || !brCfg.HasLogExcludeUsers() {
 		return false
 	}
 
@@ -1244,7 +1264,7 @@ func (m *Mattermost) isLogExcludedUserID(userID string) bool {
 		return true
 	}
 
-	if m.mc != nil {
+	if m != nil && m.mc != nil {
 		if u := m.mc.GetCachedUser(userID); u != nil {
 			return brCfg.IsLogExcludedUser(u.Username, u.Nickname)
 		}
@@ -1253,236 +1273,9 @@ func (m *Mattermost) isLogExcludedUserID(userID string) bool {
 	return false
 }
 
-func (m *Mattermost) isLogExcludedWsPost(brCfg *config.BridgeConfig, rawPost any) bool {
-	switch post := rawPost.(type) {
-	case *model.Post:
-		if post == nil {
-			return false
-		}
-
-		overrideUsername, _ := post.GetProps()["override_username"].(string)
-
-		return brCfg.IsLogExcludedUser(overrideUsername) || m.isLogExcludedUserID(post.UserId)
-	case string:
-		if post == "" {
-			return false
-		}
-
-		var summary struct {
-			UserID string         `json:"user_id"`
-			Props  map[string]any `json:"props"`
-		}
-
-		err := json.Unmarshal([]byte(post), &summary)
-		if err != nil {
-			return false
-		}
-
-		overrideUsername, _ := summary.Props["override_username"].(string)
-
-		return brCfg.IsLogExcludedUser(overrideUsername) || m.isLogExcludedUserID(summary.UserID)
-	default:
+func (m *Mattermost) isLogExcludedDMChannel(channelID string) bool {
+	if m == nil || m.cfg == nil || m.mc == nil || channelID == "" {
 		return false
-	}
-}
-
-func (m *Mattermost) isLogExcludedWsReaction(rawReaction any) bool {
-	switch reaction := rawReaction.(type) {
-	case *model.Reaction:
-		return reaction != nil && m.isLogExcludedUserID(reaction.UserId)
-	case string:
-		if reaction == "" {
-			return false
-		}
-
-		var summary struct {
-			UserID string `json:"user_id"`
-		}
-
-		err := json.Unmarshal([]byte(reaction), &summary)
-		if err != nil {
-			return false
-		}
-
-		return m.isLogExcludedUserID(summary.UserID)
-	default:
-		return false
-	}
-}
-
-func (m *Mattermost) cachedTeamName(teamID string) string {
-	if teamID == "" || m == nil || m.mc == nil {
-		return ""
-	}
-
-	m.mc.RLock()
-	defer m.mc.RUnlock()
-
-	if m.mc.Team != nil && m.mc.Team.Team != nil && m.mc.Team.ID == teamID {
-		return m.mc.Team.Team.Name
-	}
-
-	if other, ok := m.mc.OtherTeams[teamID]; ok && other != nil && other.Team != nil {
-		return other.Team.Name
-	}
-
-	return ""
-}
-
-func (m *Mattermost) isLogExcludedChannel(channelID string, names ...string) bool {
-	if m == nil || m.cfg == nil {
-		return false
-	}
-
-	brCfg := &m.cfg.Current().Mattermost.Bridge
-	if !brCfg.HasLogExcludeChannels() {
-		return false
-	}
-
-	if brCfg.IsLogExcludedChannel(channelID) || brCfg.IsLogExcludedChannel(names...) {
-		return true
-	}
-
-	if channelID == "" || m.mc == nil {
-		return false
-	}
-
-	ch := m.mc.GetCachedChannel(channelID)
-	if ch == nil || ch.Type == model.ChannelTypeDirect {
-		return false
-	}
-
-	if brCfg.IsLogExcludedChannel(ch.Id, ch.Name, ch.DisplayName) {
-		return true
-	}
-
-	if teamName := m.cachedTeamName(ch.TeamId); teamName != "" && ch.Name != "" {
-		return brCfg.IsLogExcludedChannel(teamName + "/" + ch.Name)
-	}
-
-	return false
-}
-
-func wsPostMeta(message *matterclient.Message) (string, string) {
-	if message == nil {
-		return "", ""
-	}
-
-	if message.Post != nil {
-		return message.Post.Type, message.Post.ChannelId
-	}
-
-	if message.Raw == nil {
-		return "", ""
-	}
-
-	switch post := message.Raw.GetData()["post"].(type) {
-	case *model.Post:
-		if post != nil {
-			return post.Type, post.ChannelId
-		}
-	case string:
-		if post != "" {
-			var summary struct {
-				Type      string `json:"type"`
-				ChannelID string `json:"channel_id"`
-			}
-
-			err := json.Unmarshal([]byte(post), &summary)
-			if err == nil {
-				return summary.Type, summary.ChannelID
-			}
-		}
-	}
-
-	return "", ""
-}
-
-func wsReactionChannelID(raw *model.WebSocketEvent) string {
-	if raw == nil {
-		return ""
-	}
-
-	if chID := broadcastOf(raw).ChannelId; chID != "" {
-		return chID
-	}
-
-	switch reaction := raw.GetData()["reaction"].(type) {
-	case *model.Reaction:
-		if reaction != nil {
-			return reaction.ChannelId
-		}
-	case string:
-		if reaction != "" {
-			var summary struct {
-				ChannelID string `json:"channel_id"`
-			}
-
-			err := json.Unmarshal([]byte(reaction), &summary)
-			if err == nil {
-				return summary.ChannelID
-			}
-		}
-	}
-
-	return ""
-}
-
-func (m *Mattermost) isLogExcludedWsChannelMessage(message *matterclient.Message) bool {
-	if m == nil || m.cfg == nil || message == nil || message.Raw == nil {
-		return false
-	}
-
-	if !m.cfg.Current().Mattermost.Bridge.HasLogExcludeChannels() {
-		return false
-	}
-
-	switch message.Raw.EventType() {
-	case model.WebsocketEventPosted,
-		model.WebsocketEventPostEdited,
-		model.WebsocketEventPostDeleted,
-		model.WebsocketEventEphemeralMessage:
-		data := message.Raw.GetData()
-		if chType, _ := data["channel_type"].(string); chType == "D" {
-			return false
-		}
-
-		postType, postChannelID := wsPostMeta(message)
-		if strings.HasPrefix(postType, model.PostSystemMessagePrefix) {
-			return false
-		}
-
-		channelID := cmp.Or(postChannelID, broadcastOf(message.Raw).ChannelId)
-		channelName, _ := data["channel_name"].(string)
-		displayName, _ := data["channel_display_name"].(string)
-
-		teamPrefixed := ""
-
-		teamID, _ := data["team_id"].(string)
-		if teamID == "" {
-			teamID = broadcastOf(message.Raw).TeamId
-		}
-
-		if teamName := m.cachedTeamName(teamID); teamName != "" && channelName != "" {
-			teamPrefixed = teamName + "/" + channelName
-		}
-
-		return m.isLogExcludedChannel(channelID, channelName, displayName, teamPrefixed)
-	case model.WebsocketEventReactionAdded, model.WebsocketEventReactionRemoved:
-		return m.isLogExcludedChannel(wsReactionChannelID(message.Raw))
-	default:
-		return false
-	}
-}
-
-//nolint:cyclop,gocyclo
-func (m *Mattermost) isLogExcludedWsMessage(message *matterclient.Message) bool {
-	if m == nil || m.cfg == nil || message == nil || message.Raw == nil {
-		return false
-	}
-
-	if m.isLogExcludedWsChannelMessage(message) {
-		return true
 	}
 
 	brCfg := &m.cfg.Current().Mattermost.Bridge
@@ -1490,13 +1283,370 @@ func (m *Mattermost) isLogExcludedWsMessage(message *matterclient.Message) bool 
 		return false
 	}
 
-	if message.Post != nil && m.isLogExcludedWsPost(brCfg, message.Post) {
+	ch := m.mc.GetCachedChannel(channelID)
+	if ch == nil || ch.Type != model.ChannelTypeDirect {
+		return false
+	}
+
+	otherUserID, ok := m.mc.GetDMOtherUserID(ch.Name, m.myUserID())
+	if !ok || otherUserID == "" {
+		return false
+	}
+
+	return m.isLogExcludedUserIDWithCfg(brCfg, otherUserID)
+}
+
+func (m *Mattermost) isLogExcludedChannelOrDM(ctx context.Context, channelID string) bool {
+	if m == nil || m.cfg == nil || channelID == "" {
+		return false
+	}
+
+	if m.mc != nil {
+		if ch := m.mc.GetCachedChannel(channelID); ch != nil && ch.Type == model.ChannelTypeDirect {
+			return m.isLogExcludedDMChannel(channelID)
+		}
+	}
+
+	return m.isLogExcludedChannelWithCfg(ctx, &m.cfg.Current().Mattermost.Bridge, channelID)
+}
+
+func formatMattermostGMDisplayName(displayName string) string {
+	if displayName == "" {
+		return ""
+	}
+
+	return strings.ReplaceAll(strings.ReplaceAll(displayName, ", ", "-"), " ", "_")
+}
+
+func (m *Mattermost) isLogExcludedChannelWithCfg(ctx context.Context, brCfg *config.BridgeConfig, channelID string, names ...string) bool {
+	if !brCfg.HasLogExcludeChannels() {
+		return false
+	}
+
+	var ch *model.Channel
+	if channelID != "" && m != nil && m.mc != nil {
+		ch = m.mc.GetCachedChannel(channelID)
+		if ch != nil && ch.Type == model.ChannelTypeDirect {
+			return false
+		}
+	}
+
+	if brCfg.IsLogExcludedChannel(channelID) {
 		return true
 	}
 
-	data := message.Raw.GetData()
-	if data == nil {
+	if ch != nil {
+		return m.isLogExcludedCachedChannel(ctx, brCfg, ch, names)
+	}
+
+	return brCfg.IsLogExcludedChannel(names...)
+}
+
+func (m *Mattermost) isLogExcludedCachedChannel(ctx context.Context, brCfg *config.BridgeConfig, ch *model.Channel, names []string) bool {
+	if ch.Type == model.ChannelTypeGroup {
+		gmName := ""
+		if m != nil && m.mc != nil {
+			gmName = m.mc.GetCachedChannelName(ch.Id)
+		}
+
+		return brCfg.IsLogExcludedChannel(ch.Name, ch.DisplayName, gmName, formatMattermostGMDisplayName(ch.DisplayName)) ||
+			brCfg.IsLogExcludedChannel(names...)
+	}
+
+	if m != nil && m.mc != nil && ch.TeamId != "" && ch.Name != "" {
+		if teamName := m.mc.GetTeamName(ctx, ch.TeamId); teamName != "" && brCfg.IsLogExcludedChannel(teamName+"/"+ch.Name) {
+			return true
+		}
+	}
+
+	mainTeamID := m.mainTeamID()
+	if ch.TeamId != "" && mainTeamID != "" && ch.TeamId != mainTeamID {
+		return hasExcludedTeamPrefixedName(brCfg, names)
+	}
+
+	return brCfg.IsLogExcludedChannel(ch.Name, ch.DisplayName) || brCfg.IsLogExcludedChannel(names...)
+}
+
+func hasExcludedTeamPrefixedName(brCfg *config.BridgeConfig, names []string) bool {
+	for _, name := range names {
+		if strings.Contains(name, "/") && brCfg.IsLogExcludedChannel(name) {
+			return true
+		}
+	}
+
+	return false
+}
+
+func (m *Mattermost) isLogExcludedWsChannel(ctx context.Context, brCfg *config.BridgeConfig, data map[string]any, broadcast *model.WebsocketBroadcast, channelID string) bool {
+	if !brCfg.HasLogExcludeChannels() {
 		return false
+	}
+
+	chType, _ := data["channel_type"].(string)
+	if chType == "D" {
+		return false
+	}
+
+	channelName, _ := data["channel_name"].(string)
+	displayName, _ := data["channel_display_name"].(string)
+
+	if chType == "G" {
+		return m.isLogExcludedChannelWithCfg(ctx, brCfg, channelID, channelName, displayName, formatMattermostGMDisplayName(displayName))
+	}
+
+	teamID, _ := data["team_id"].(string)
+	if teamID == "" && broadcast != nil {
+		teamID = broadcast.TeamId
+	}
+
+	teamPrefixed := ""
+
+	if m != nil && m.mc != nil && teamID != "" && channelName != "" {
+		if teamName := m.mc.GetTeamName(ctx, teamID); teamName != "" {
+			teamPrefixed = teamName + "/" + channelName
+		}
+	}
+
+	mainTeamID := m.mainTeamID()
+	if teamID != "" && mainTeamID != "" && teamID != mainTeamID {
+		return m.isLogExcludedChannelWithCfg(ctx, brCfg, channelID, teamPrefixed)
+	}
+
+	return m.isLogExcludedChannelWithCfg(ctx, brCfg, channelID, channelName, displayName, teamPrefixed)
+}
+
+type wsPostSummary struct {
+	Type             string
+	ChannelID        string
+	UserID           string
+	OverrideUsername string
+}
+
+func wsPostSummaryFromPost(post *model.Post) wsPostSummary {
+	if post == nil {
+		return wsPostSummary{}
+	}
+
+	overrideUsername, _ := post.GetProps()["override_username"].(string)
+
+	return wsPostSummary{
+		Type:             post.Type,
+		ChannelID:        post.ChannelId,
+		UserID:           post.UserId,
+		OverrideUsername: overrideUsername,
+	}
+}
+
+func extractWsPostSummary(message *matterclient.Message) wsPostSummary {
+	if message == nil {
+		return wsPostSummary{}
+	}
+
+	if message.Post != nil {
+		return wsPostSummaryFromPost(message.Post)
+	}
+
+	if message.Raw == nil {
+		return wsPostSummary{}
+	}
+
+	switch post := message.Raw.GetData()["post"].(type) {
+	case *model.Post:
+		return wsPostSummaryFromPost(post)
+	case string:
+		if post == "" {
+			return wsPostSummary{}
+		}
+
+		var decoded struct {
+			Type      string         `json:"type"`
+			ChannelID string         `json:"channel_id"`
+			UserID    string         `json:"user_id"`
+			Props     map[string]any `json:"props"`
+		}
+
+		err := json.Unmarshal([]byte(post), &decoded)
+		if err != nil {
+			return wsPostSummary{}
+		}
+
+		overrideUsername, _ := decoded.Props["override_username"].(string)
+
+		return wsPostSummary{
+			Type:             decoded.Type,
+			ChannelID:        decoded.ChannelID,
+			UserID:           decoded.UserID,
+			OverrideUsername: overrideUsername,
+		}
+	default:
+		return wsPostSummary{}
+	}
+}
+
+type wsReactionSummary struct {
+	ChannelID string
+	UserID    string
+}
+
+func extractWsReactionSummary(raw *model.WebSocketEvent) wsReactionSummary {
+	if raw == nil {
+		return wsReactionSummary{}
+	}
+
+	summary := wsReactionSummary{
+		ChannelID: broadcastOf(raw).ChannelId,
+	}
+
+	switch reaction := raw.GetData()["reaction"].(type) {
+	case *model.Reaction:
+		if reaction != nil {
+			summary.ChannelID = cmp.Or(summary.ChannelID, reaction.ChannelId)
+			summary.UserID = reaction.UserId
+		}
+	case string:
+		if reaction != "" {
+			var decoded struct {
+				ChannelID string `json:"channel_id"`
+				UserID    string `json:"user_id"`
+			}
+
+			err := json.Unmarshal([]byte(reaction), &decoded)
+			if err == nil {
+				summary.ChannelID = cmp.Or(summary.ChannelID, decoded.ChannelID)
+				summary.UserID = decoded.UserID
+			}
+		}
+	}
+
+	return summary
+}
+
+type wsUserSummary struct {
+	ID       string
+	Username string
+	Nickname string
+}
+
+func extractWsUserSummary(data map[string]any) wsUserSummary {
+	if data == nil {
+		return wsUserSummary{}
+	}
+
+	switch u := data["user"].(type) {
+	case *model.User:
+		if u != nil {
+			return wsUserSummary{ID: u.Id, Username: u.Username, Nickname: u.Nickname}
+		}
+	case string:
+		if u != "" {
+			var decoded struct {
+				ID       string `json:"id"`
+				Username string `json:"username"`
+				Nickname string `json:"nickname"`
+			}
+
+			err := json.Unmarshal([]byte(u), &decoded)
+			if err == nil {
+				return wsUserSummary{ID: decoded.ID, Username: decoded.Username, Nickname: decoded.Nickname}
+			}
+		}
+	case map[string]any:
+		id, _ := u["id"].(string)
+		username, _ := u["username"].(string)
+		nickname, _ := u["nickname"].(string)
+
+		return wsUserSummary{ID: id, Username: username, Nickname: nickname}
+	}
+
+	return wsUserSummary{}
+}
+
+func hasBroadcastActorUserID(eventType model.WebsocketEventType) bool {
+	switch eventType {
+	case model.WebsocketEventTyping,
+		model.WebsocketEventStatusChange,
+		model.WebsocketEventLeaveTeam,
+		model.WebsocketEventUserRemoved:
+		return true
+	default:
+		return false
+	}
+}
+
+func (m *Mattermost) isLogExcludedWsMessageWithUser(ctx context.Context, message *matterclient.Message, userSummary wsUserSummary) bool {
+	if m == nil || m.cfg == nil || message == nil || message.Raw == nil {
+		return false
+	}
+
+	brCfg := &m.cfg.Current().Mattermost.Bridge
+	if !brCfg.HasLogExcludeUsers() && !brCfg.HasLogExcludeChannels() {
+		return false
+	}
+
+	eventType := message.Raw.EventType()
+	data := message.Raw.GetData()
+	broadcast := message.Raw.GetBroadcast()
+
+	postSummary, reactionSummary, channelExcluded := m.checkWsChannelExclusion(ctx, brCfg, eventType, message, data, broadcast)
+	if channelExcluded {
+		return true
+	}
+
+	return m.isLogExcludedWsUser(brCfg, eventType, data, broadcast, postSummary, reactionSummary, userSummary)
+}
+
+func (m *Mattermost) checkWsChannelExclusion(
+	ctx context.Context,
+	brCfg *config.BridgeConfig,
+	eventType model.WebsocketEventType,
+	message *matterclient.Message,
+	data map[string]any,
+	broadcast *model.WebsocketBroadcast,
+) (wsPostSummary, wsReactionSummary, bool) {
+	switch eventType {
+	case model.WebsocketEventPosted,
+		model.WebsocketEventPostEdited,
+		model.WebsocketEventPostDeleted,
+		model.WebsocketEventEphemeralMessage:
+		postSummary := extractWsPostSummary(message)
+		excluded := brCfg.HasLogExcludeChannels() &&
+			!strings.HasPrefix(postSummary.Type, model.PostSystemMessagePrefix) &&
+			m.isLogExcludedWsChannel(ctx, brCfg, data, broadcast, cmp.Or(postSummary.ChannelID, broadcastOf(message.Raw).ChannelId))
+
+		return postSummary, wsReactionSummary{}, excluded
+	case model.WebsocketEventReactionAdded, model.WebsocketEventReactionRemoved:
+		reactionSummary := extractWsReactionSummary(message.Raw)
+		excluded := brCfg.HasLogExcludeChannels() && m.isLogExcludedChannelWithCfg(ctx, brCfg, reactionSummary.ChannelID)
+
+		return wsPostSummary{}, reactionSummary, excluded
+	case model.WebsocketEventTyping:
+		excluded := brCfg.HasLogExcludeChannels() && m.isLogExcludedChannelWithCfg(ctx, brCfg, broadcastOf(message.Raw).ChannelId)
+
+		return wsPostSummary{}, wsReactionSummary{}, excluded
+	default:
+		return wsPostSummary{}, wsReactionSummary{}, false
+	}
+}
+
+func (m *Mattermost) isLogExcludedWsUser(
+	brCfg *config.BridgeConfig,
+	eventType model.WebsocketEventType,
+	data map[string]any,
+	broadcast *model.WebsocketBroadcast,
+	postSummary wsPostSummary,
+	reactionSummary wsReactionSummary,
+	userSummary wsUserSummary,
+) bool {
+	if !brCfg.HasLogExcludeUsers() {
+		return false
+	}
+
+	if brCfg.IsLogExcludedUser(postSummary.OverrideUsername, userSummary.ID, userSummary.Username, userSummary.Nickname) {
+		return true
+	}
+
+	if m.isLogExcludedUserIDWithCfg(brCfg, postSummary.UserID) || m.isLogExcludedUserIDWithCfg(brCfg, reactionSummary.UserID) {
+		return true
 	}
 
 	if senderName, ok := data["sender_name"].(string); ok && senderName != "" {
@@ -1505,31 +1655,49 @@ func (m *Mattermost) isLogExcludedWsMessage(message *matterclient.Message) bool 
 		}
 	}
 
-	if userPtr, ok := data["user"].(*model.User); ok && userPtr != nil {
-		if brCfg.IsLogExcludedUser(userPtr.Id, userPtr.Username, userPtr.Nickname) {
-			return true
-		}
-	} else if userStr, ok := data["user"].(string); ok && userStr != "" {
-		var summary model.User
-
-		err := json.Unmarshal([]byte(userStr), &summary)
-		if err == nil && brCfg.IsLogExcludedUser(summary.Id, summary.Username, summary.Nickname) {
-			return true
-		}
-	}
-
-	if userID, ok := data["user_id"].(string); ok && userID != "" && m.isLogExcludedUserID(userID) {
+	if userID, ok := data["user_id"].(string); ok && m.isLogExcludedUserIDWithCfg(brCfg, userID) {
 		return true
 	}
 
-	if message.Post == nil && m.isLogExcludedWsPost(brCfg, data["post"]) {
-		return true
+	if hasBroadcastActorUserID(eventType) && broadcast != nil {
+		return m.isLogExcludedUserIDWithCfg(brCfg, broadcast.UserId)
 	}
 
-	return m.isLogExcludedWsReaction(data["reaction"])
+	return false
 }
 
-//nolint:cyclop,funlen,gocyclo
+func (m *Mattermost) logWsWorkItem(ctx context.Context, message *matterclient.Message, logLevel logrus.Level, logger *logrus.Entry) {
+	if !logger.Logger.IsLevelEnabled(logLevel) {
+		return
+	}
+
+	data := message.Raw.GetData()
+	userSummary := extractWsUserSummary(data)
+
+	if m.isLogExcludedWsMessageWithUser(ctx, message, userSummary) {
+		return
+	}
+
+	userInfo := ""
+
+	if userSummary.Username != "" {
+		userInfo = " [User: " + userSummary.Username + " (ID: " + userSummary.ID + ")]"
+	} else if userID, ok := data["user_id"].(string); ok && userID != "" {
+		userInfo = " [UserID: " + userID + "]"
+	}
+
+	if logLevel == logrus.TraceLevel {
+		logger.Tracef("WsRecvr%s: %#v", userInfo, message.Raw)
+	} else {
+		logger.Debugf("WsRcvr%s: %#v", userInfo, message.Raw)
+	}
+
+	if logger.Logger.IsLevelEnabled(logrus.TraceLevel) {
+		logger.Tracef("%s %s", userInfo, spew.Sdump(message))
+	}
+}
+
+//nolint:cyclop
 func (m *Mattermost) processWsWorkItem(ctx context.Context, item wsWorkItem, logger *logrus.Entry) {
 	defer item.turn.cancel()
 
@@ -1547,35 +1715,7 @@ func (m *Mattermost) processWsWorkItem(ctx context.Context, item wsWorkItem, log
 		logLevel = logrus.TraceLevel
 	}
 
-	if logger.Logger.IsLevelEnabled(logLevel) && !m.isLogExcludedWsMessage(message) { //nolint:nestif
-		userInfo := ""
-		data := message.Raw.GetData()
-
-		if userPtr, ok := data["user"].(*model.User); ok {
-			if userPtr.Username != "" {
-				userInfo = " [User: " + userPtr.Username + " (ID: " + userPtr.Id + ")]"
-			}
-		} else if userStr, ok := data["user"].(string); ok && userStr != "" {
-			var summary model.User
-
-			_ = json.Unmarshal([]byte(userStr), &summary)
-			if summary.Username != "" {
-				userInfo = " [User: " + summary.Username + " (ID: " + summary.Id + ")]"
-			}
-		} else if userID, ok := data["user_id"].(string); ok && userID != "" {
-			userInfo = " [UserID: " + userID + "]"
-		}
-
-		if logLevel == logrus.TraceLevel {
-			logger.Tracef("WsRecvr%s: %#v", userInfo, message.Raw)
-		} else {
-			logger.Debugf("WsRcvr%s: %#v", userInfo, message.Raw)
-		}
-
-		if logger.Logger.IsLevelEnabled(logrus.TraceLevel) {
-			logger.Tracef("%s %s", userInfo, spew.Sdump(message))
-		}
-	}
+	m.logWsWorkItem(ctx, message, logLevel, logger)
 
 	switch eventType {
 	case model.WebsocketEventConfigChanged:
@@ -1975,7 +2115,7 @@ func (m *Mattermost) StatusUser(ctx context.Context, userID string) (string, err
 	verified := m.mc.StatusVerifiedAt(userID)
 	lastActivity := m.mc.GetUserLastActivity(userID)
 
-	logExcluded := m.isLogExcludedUser(userName) || m.isLogExcludedUserID(userID)
+	logExcluded := logger.Logger.IsLevelEnabled(logrus.DebugLevel) && m.isLogExcludedUserID(userID)
 
 	// If the refresh above failed, the cached value may be arbitrarily old, so omit
 	// it rather than show a misleading "Last online".
@@ -2561,7 +2701,7 @@ func mattermostBlockquoteChar(fc config.FormatterConfig, useUnicode bool) string
 }
 
 //nolint:funcorder,funlen
-func (m *Mattermost) wsActionPostSkip(ctx context.Context, data *model.Post, rmsg *model.WebSocketEvent, logger *logrus.Entry) bool {
+func (m *Mattermost) wsActionPostSkip(ctx context.Context, data *model.Post, rmsg *model.WebSocketEvent, userLogExcluded, postLogExcluded bool, logger *logrus.Entry) bool {
 	myID := m.myUserID()
 	if myID == "" || data.UserId != myID {
 		return false
@@ -2573,7 +2713,7 @@ func (m *Mattermost) wsActionPostSkip(ctx context.Context, data *model.Post, rms
 	}
 
 	if data.Type == model.PostTypeLeaveChannel || data.Type == model.PostTypeJoinChannel {
-		logger.Tracef("our own join/leave message. not relaying %#v", data.Message)
+		traceUnlessExcludedf(userLogExcluded, logger, "our own join/leave message. not relaying %#v", data.Message)
 		return true
 	}
 
@@ -2609,7 +2749,7 @@ func (m *Mattermost) wsActionPostSkip(ctx context.Context, data *model.Post, rms
 	if data.RootId != "" {
 		msgID = data.RootId
 		if !rc.Mattermost.HideReplies {
-			cachedRoot, err := m.getCachedPostInfo(ctx, data.RootId, shortenMsgLen, "@", useUnicode, m.isLogExcludedUserID(data.UserId), logger)
+			cachedRoot, err := m.getCachedPostInfo(ctx, data.RootId, shortenMsgLen, "@", useUnicode, postLogExcluded, logger)
 			if err == nil {
 				sbSuffix.WriteString(cachedRoot.ReplyMsg)
 			}
@@ -2633,7 +2773,7 @@ func (m *Mattermost) wsActionPostSkip(ctx context.Context, data *model.Post, rms
 	cachedMsg := channel + ": " + lastSentMsg + sbSuffix.String()
 	m.msgLastSentCache.Add(msgID, cachedMsg)
 
-	logger.Tracef("message is sent from this matterircd instance, not relaying %#v", data.Message)
+	traceUnlessExcludedf(postLogExcluded, logger, "message is sent from this matterircd instance, not relaying %#v", data.Message)
 
 	return true
 }
@@ -2715,7 +2855,7 @@ func (m *Mattermost) handleWsActionLeaveTeam(ctx context.Context, rmsg *model.We
 		}
 	}
 
-	if !m.isLogExcludedUserID(userID) {
+	if logger.Logger.IsLevelEnabled(logrus.TraceLevel) && !m.isLogExcludedUserID(userID) {
 		logger.Trace("in handleWsActionLeaveTeam")
 	}
 
@@ -2815,25 +2955,30 @@ func (m *Mattermost) handleWsActionPost(ctx context.Context, rmsg *model.WebSock
 		return
 	}
 
+	rc := m.cfg.Current()
+	brCfg := &rc.Mattermost.Bridge
+	debugEnabled := logger.Logger.IsLevelEnabled(logrus.DebugLevel)
 	extraProps := data.GetProps()
 	overrideUsername, _ := extraProps["override_username"].(string)
+	senderName, _ := wsData["sender_name"].(string)
 	isSystemPost := strings.HasPrefix(data.Type, model.PostSystemMessagePrefix)
-	wsChannelType, _ := wsData["channel_type"].(string)
-	wsChannelName, _ := wsData["channel_name"].(string)
-	wsDisplayName, _ := wsData["channel_display_name"].(string)
-	channelLogExcluded := !isSystemPost && wsChannelType != "D" && m.isLogExcludedChannel(data.ChannelId, wsChannelName, wsDisplayName)
-	postLogExcluded := m.isLogExcludedUser(overrideUsername) || m.isLogExcludedUserID(data.UserId) || channelLogExcluded
+
+	var userLogExcluded, channelLogExcluded, postLogExcluded bool
+	if debugEnabled {
+		userLogExcluded = brCfg.IsLogExcludedUser(overrideUsername, senderName, strings.TrimPrefix(senderName, "@")) ||
+			m.isLogExcludedUserIDWithCfg(brCfg, data.UserId)
+		channelLogExcluded = !isSystemPost && m.isLogExcludedWsChannel(ctx, brCfg, wsData, rmsg.GetBroadcast(), data.ChannelId)
+		postLogExcluded = userLogExcluded || channelLogExcluded
+	}
 
 	if !postLogExcluded {
 		logger.Trace("in handleWsActionPost")
 		logger.Tracef("receiving userid %s", data.UserId)
 	}
 
-	if m.wsActionPostSkip(ctx, data, rmsg, logger) {
+	if m.wsActionPostSkip(ctx, data, rmsg, userLogExcluded, postLogExcluded, logger) {
 		return
 	}
-
-	rc := m.cfg.Current()
 
 	// create new "ghost" user (use our own UserInfo for our own messages)
 	var ghost *bridge.UserInfo
@@ -2849,6 +2994,11 @@ func (m *Mattermost) handleWsActionPost(ctx context.Context, rmsg *model.WebSock
 		}
 	}
 
+	if debugEnabled && !userLogExcluded && brCfg.HasLogExcludeUsers() {
+		userLogExcluded = brCfg.IsLogExcludedUser(ghost.Nick, ghost.Username, ghost.User)
+		postLogExcluded = postLogExcluded || userLogExcluded
+	}
+
 	// check if we have a override_username (from webhooks) and use it
 	if overrideUsername != "" {
 		if !postLogExcluded {
@@ -2860,7 +3010,10 @@ func (m *Mattermost) handleWsActionPost(ctx context.Context, rmsg *model.WebSock
 		}
 	}
 
-	postLogExcluded = postLogExcluded || m.isLogExcludedUser(ghost.Nick, ghost.Username, ghost.User)
+	if debugEnabled && !userLogExcluded && brCfg.HasLogExcludeUsers() {
+		userLogExcluded = brCfg.IsLogExcludedUser(ghost.Nick, ghost.Username, ghost.User)
+		postLogExcluded = postLogExcluded || userLogExcluded
+	}
 
 	channelType := ""
 	if t, ok := wsData["channel_type"].(string); ok {
@@ -2923,7 +3076,7 @@ func (m *Mattermost) handleWsActionPost(ctx context.Context, rmsg *model.WebSock
 			}
 		}
 
-		if ev := m.buildJoinLeaveEvent(ctx, data, extraProps, logger); ev != nil {
+		if ev := m.buildJoinLeaveEvent(ctx, data, extraProps, userLogExcluded, logger); ev != nil {
 			m.commitEvents(ctx, turn, ev)
 		}
 
@@ -3003,6 +3156,7 @@ func (m *Mattermost) handleWsActionPost(ctx context.Context, rmsg *model.WebSock
 		name := m.GetChannelName(ctx, data.ChannelId)
 		if m.mc.IsDMChannelName(name) {
 			channelType = "D"
+			postLogExcluded = userLogExcluded
 		}
 
 		dmchannel = name
@@ -3011,7 +3165,7 @@ func (m *Mattermost) handleWsActionPost(ctx context.Context, rmsg *model.WebSock
 		m.msgParentCache.Remove(data.Id)
 	}
 
-	formattedMsg := m.formatMessage(ctx, data, string(eventType), logger)
+	formattedMsg := m.formatMessageLogged(ctx, data, string(eventType), postLogExcluded, logger)
 
 	var msgEvent *bridge.Event
 
@@ -3070,7 +3224,7 @@ func (m *Mattermost) handleWsActionPost(ctx context.Context, rmsg *model.WebSock
 
 	var fileEvent *bridge.Event
 	if len(data.FileIds) > 0 {
-		fileEvent = m.buildFileEvent(ctx, channelType, ghost, data, rmsg, logger)
+		fileEvent = m.buildFileEvent(ctx, channelType, ghost, data, rmsg, postLogExcluded, logger)
 	}
 
 	m.commitEvents(ctx, turn, msgEvent, fileEvent)
@@ -3082,7 +3236,7 @@ func (m *Mattermost) handleWsActionPost(ctx context.Context, rmsg *model.WebSock
 	}
 }
 
-func (m *Mattermost) buildFileEvent(ctx context.Context, channelType string, ghost *bridge.UserInfo, data *model.Post, rmsg *model.WebSocketEvent, logger *logrus.Entry) *bridge.Event {
+func (m *Mattermost) buildFileEvent(ctx context.Context, channelType string, ghost *bridge.UserInfo, data *model.Post, rmsg *model.WebSocketEvent, logExcluded bool, logger *logrus.Entry) *bridge.Event {
 	event := &bridge.Event{
 		Type: "file_event",
 	}
@@ -3103,12 +3257,8 @@ func (m *Mattermost) buildFileEvent(ctx context.Context, channelType string, gho
 		fileEvent.Files = m.GetFilesInfoFromPost(ctx, data)
 	}
 
-	fileLogExcluded := m.isLogExcludedUser(ghost.Nick, ghost.Username, ghost.User) ||
-		m.isLogExcludedUserID(data.UserId) ||
-		(channelType != "D" && !strings.HasPrefix(data.Type, model.PostSystemMessagePrefix) && ghost.Nick != systemUser && m.isLogExcludedChannel(data.ChannelId))
-
 	if len(fileEvent.Files) == 0 {
-		if !fileLogExcluded {
+		if !logExcluded {
 			logger.Debugf("handleFileEvent: user %s sent 0 files %#v", ghost.Nick, data.FileIds)
 		}
 
@@ -3137,15 +3287,31 @@ func (m *Mattermost) buildFileEvent(ctx context.Context, channelType string, gho
 		}
 	}
 
-	if !fileLogExcluded {
+	if !logExcluded {
 		logger.Debugf("handleFileEvent: user %s sent %d files %#v", ghost.Nick, len(fileEvent.Files), data.FileIds)
 	}
 
 	return event
 }
 
-func (m *Mattermost) buildJoinLeaveEvent(ctx context.Context, data *model.Post, extraProps map[string]any, logger *logrus.Entry) *bridge.Event {
-	logger.Tracef("buildJoinLeaveEvent: extraProps: %#v", extraProps)
+func (m *Mattermost) traceJoinLeaveExtraProps(extraProps map[string]any, userLogExcluded bool, logger *logrus.Entry) {
+	if !logger.Logger.IsLevelEnabled(logrus.TraceLevel) {
+		return
+	}
+
+	excluded := userLogExcluded
+	if !excluded {
+		added, _ := extraProps["addedUsername"].(string)
+		removed, _ := extraProps["removedUsername"].(string)
+		actor, _ := extraProps["username"].(string)
+		excluded = m.isLogExcludedUser(added, removed, actor)
+	}
+
+	traceUnlessExcludedf(excluded, logger, "buildJoinLeaveEvent: extraProps: %#v", extraProps)
+}
+
+func (m *Mattermost) buildJoinLeaveEvent(ctx context.Context, data *model.Post, extraProps map[string]any, userLogExcluded bool, logger *logrus.Entry) *bridge.Event {
+	m.traceJoinLeaveExtraProps(extraProps, userLogExcluded, logger)
 
 	switch data.Type {
 	case model.PostTypeAddToChannel:
@@ -3423,8 +3589,21 @@ func decodeWsReaction(rmsg *model.WebSocketEvent, logger *logrus.Entry) (model.R
 	}
 }
 
-func (m *Mattermost) isLogExcludedReaction(userID, channelType, channelID string) bool {
-	return m.isLogExcludedUserID(userID) || (channelType != "D" && m.isLogExcludedChannel(channelID))
+func (m *Mattermost) isLogExcludedReaction(ctx context.Context, userID, channelType, channelID string) bool {
+	brCfg := &m.cfg.Current().Mattermost.Bridge
+
+	return m.isLogExcludedUserIDWithCfg(brCfg, userID) || (channelType != "D" && m.isLogExcludedChannelWithCfg(ctx, brCfg, channelID))
+}
+
+func (m *Mattermost) traceSkippedOwnReaction(ctx context.Context, rmsg *model.WebSocketEvent, reaction model.Reaction, logger *logrus.Entry) {
+	if !logger.Logger.IsLevelEnabled(logrus.TraceLevel) {
+		return
+	}
+
+	chID := cmp.Or(broadcastOf(rmsg).ChannelId, reaction.ChannelId)
+	if !m.isLogExcludedReaction(ctx, reaction.UserId, "", chID) {
+		logger.Tracef("Not showing own reaction: %s: %s", rmsg.EventType(), reaction.EmojiName)
+	}
 }
 
 //nolint:funlen
@@ -3440,7 +3619,8 @@ func (m *Mattermost) handleReactionEvent(ctx context.Context, rmsg *model.WebSoc
 
 	// Don't show our own reaction messages unless mattermost.showownreactions is enabled.
 	if myID := m.myUserID(); myID != "" && reaction.UserId == myID && !rc.Mattermost.ShowOwnReactions {
-		logger.Tracef("Not showing own reaction: %s: %s", rmsg.EventType(), reaction.EmojiName)
+		m.traceSkippedOwnReaction(ctx, rmsg, reaction, logger)
+
 		return
 	}
 
@@ -3483,8 +3663,9 @@ func (m *Mattermost) handleReactionEvent(ctx context.Context, rmsg *model.WebSoc
 	sbSuffix.Grow(rc.Mattermost.ShortenRepliesTo + 32)
 
 	parentID := reaction.PostId
+	reactionLogExcluded := logger.Logger.IsLevelEnabled(logrus.TraceLevel) && m.isLogExcludedReaction(ctx, reaction.UserId, channelType, channelID)
 	// Fetch the post being reacted to (hits cache if already seen)
-	cachedPost, err := m.getCachedPostInfo(ctx, reaction.PostId, rc.Mattermost.ShortenRepliesTo, "@", rc.Mattermost.Formatter.Unicode, m.isLogExcludedReaction(reaction.UserId, channelType, channelID), logger)
+	cachedPost, err := m.getCachedPostInfo(ctx, reaction.PostId, rc.Mattermost.ShortenRepliesTo, "@", rc.Mattermost.Formatter.Unicode, reactionLogExcluded, logger)
 	if err == nil {
 		parentUser = cachedPost.ParentUser
 
@@ -3555,7 +3736,9 @@ func (m *Mattermost) GetPostsSince(ctx context.Context, channelID string, since 
 }
 
 func (m *Mattermost) UpdateLastViewed(ctx context.Context, channelID string) {
-	logger.Tracef("Updatelastviewed %s", channelID)
+	if logger.Logger.IsLevelEnabled(logrus.TraceLevel) && !m.isLogExcludedChannelOrDM(ctx, channelID) {
+		logger.Tracef("Updatelastviewed %s", channelID)
+	}
 
 	err := m.mc.UpdateLastViewed(ctx, channelID)
 	if err != nil {
@@ -3843,34 +4026,39 @@ func traceUnlessExcludedf(excluded bool, log *logrus.Entry, format string, args 
 	}
 }
 
-func (m *Mattermost) handleTypingEvent(ctx context.Context, rmsg *model.WebSocketEvent, logger *logrus.Entry) {
-	if !m.cfg.Current().EnableTyping {
-		return
-	}
-
-	// Extract the user ID from the event data or broadcast info
+func wsTypingUserAndChannel(rmsg *model.WebSocketEvent) (string, string) {
 	typingUserID, _ := rmsg.GetData()["user_id"].(string)
 	if typingUserID == "" {
 		// Fallback depending on MM version
 		typingUserID = broadcastOf(rmsg).UserId
 	}
 
-	if typingUserID == "" {
+	return typingUserID, broadcastOf(rmsg).ChannelId
+}
+
+func (m *Mattermost) handleTypingEvent(ctx context.Context, rmsg *model.WebSocketEvent, logger *logrus.Entry) {
+	if !m.cfg.Current().EnableTyping {
 		return
 	}
 
-	typingLogExcluded := m.isLogExcludedUserID(typingUserID)
+	typingUserID, channelID := wsTypingUserAndChannel(rmsg)
+	if typingUserID == "" || channelID == "" {
+		return
+	}
+
+	traceEnabled := logger.Logger.IsLevelEnabled(logrus.TraceLevel)
+	brCfg := &m.cfg.Current().Mattermost.Bridge
+	typingLogExcluded := traceEnabled && (m.isLogExcludedUserIDWithCfg(brCfg, typingUserID) || m.isLogExcludedChannelWithCfg(ctx, brCfg, channelID))
 	traceUnlessExcludedf(typingLogExcluded, logger, "in handleTypingEvent")
-
-	channelID := broadcastOf(rmsg).ChannelId
-	if channelID == "" {
-		return
-	}
 
 	// Resolve the user
 	userID := m.GetUser(ctx, typingUserID)
 	if userID == nil {
 		return
+	}
+
+	if traceEnabled && !typingLogExcluded && brCfg.HasLogExcludeUsers() {
+		typingLogExcluded = brCfg.IsLogExcludedUser(userID.Nick, userID.Username, userID.User)
 	}
 
 	sender := userID
@@ -3926,19 +4114,28 @@ func (m *Mattermost) getDMChannelID(ctx context.Context, userID string) (string,
 	return dchannel.Id, nil
 }
 
-//nolint:funlen,gocognit,gocyclo
 func (m *Mattermost) formatMessage(ctx context.Context, data *model.Post, eventType string, logger *logrus.Entry) string {
+	var postLogExcluded bool
+
+	if logger.Logger.IsLevelEnabled(logrus.TraceLevel) {
+		brCfg := &m.cfg.Current().Mattermost.Bridge
+		overrideUsername, _ := data.GetProps()["override_username"].(string)
+		postLogExcluded = brCfg.IsLogExcludedUser(overrideUsername) ||
+			m.isLogExcludedUserIDWithCfg(brCfg, data.UserId) ||
+			(!strings.HasPrefix(data.Type, model.PostSystemMessagePrefix) && m.isLogExcludedChannelWithCfg(ctx, brCfg, data.ChannelId))
+	}
+
+	return m.formatMessageLogged(ctx, data, eventType, postLogExcluded, logger)
+}
+
+//nolint:funlen,gocognit,gocyclo
+func (m *Mattermost) formatMessageLogged(ctx context.Context, data *model.Post, eventType string, postLogExcluded bool, logger *logrus.Entry) string {
 	rc := m.cfg.Current()
 	useUnicode := rc.Mattermost.Formatter.Unicode
 
 	var sbSuffix strings.Builder
 
 	if !rc.Mattermost.HideReplies && data.RootId != "" {
-		overrideUsername, _ := data.GetProps()["override_username"].(string)
-		postLogExcluded := m.isLogExcludedUser(overrideUsername) ||
-			m.isLogExcludedUserID(data.UserId) ||
-			(!strings.HasPrefix(data.Type, model.PostSystemMessagePrefix) && m.isLogExcludedChannel(data.ChannelId))
-
 		cachedRoot, err := m.getCachedPostInfo(ctx, data.RootId, rc.Mattermost.ShortenRepliesTo, "@", useUnicode, postLogExcluded, logger)
 		if err != nil {
 			logger.Errorf("Unable to get parent post for %#v", data)

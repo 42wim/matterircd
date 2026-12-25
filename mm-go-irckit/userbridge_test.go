@@ -7224,3 +7224,359 @@ func TestLogExcludeChannelsOutboundAndEvents(t *testing.T) {
 		}
 	})
 }
+
+func setupTraceLogBuffer(t *testing.T) *bytes.Buffer {
+	t.Helper()
+
+	prevLogger := logger
+
+	var logBuf bytes.Buffer
+
+	l := logrus.New()
+	l.SetOutput(&logBuf)
+	l.SetLevel(logrus.TraceLevel)
+	SetLogger(logrus.NewEntry(l))
+
+	t.Cleanup(func() {
+		SetLogger(prevLogger)
+	})
+
+	return &logBuf
+}
+
+func TestLogExcludeFederatedIdentIsolation(t *testing.T) {
+	t.Run("matrix remote bots sharing localpart do not collide", func(t *testing.T) {
+		br := &replayTestBridge{
+			protocol: serviceMatrix,
+			channels: []*bridge.ChannelInfo{{ID: "!room:example.org", Name: "ops"}},
+		}
+		u, rc := newRecordingTestUserBridge(t, "[matrix]\nLogExcludeUsers = [\"@ci-bot:spam.org\"]\n", br)
+		u.setBridgeLocked(br)
+
+		ch := u.Srv.Channel("!room:example.org")
+		_ = ch.Join(u)
+		_ = rc.take()
+
+		logBuf := setupTraceLogBuffer(t)
+
+		// Real Matrix createUser shape: User="~ci-bot/spam.org", Ident="ci-bot", Host="spam.org".
+		spamBot := &bridge.UserInfo{
+			Nick:     "ci-bot[spam.org]",
+			Username: "ci-bot[spam.org]",
+			User:     "~ci-bot/spam.org",
+			Ident:    "ci-bot",
+			Host:     "spam.org",
+		}
+		u.handleChannelMessageEvent(br, 0, &bridge.ChannelMessageEvent{
+			ChannelID:   "!room:example.org",
+			ChannelType: "P",
+			Sender:      spamBot,
+			Text:        "spam alert",
+			MessageID:   "$m1",
+		})
+		assert.Contains(t, rc.take(), "spam alert")
+		assert.Empty(t, logBuf.String())
+
+		// Unrelated Matrix user on another homeserver with identical bare Ident="ci-bot" MUST log.
+		corpBot := &bridge.UserInfo{
+			Nick:     "ci-bot[corp.org]",
+			Username: "ci-bot[corp.org]",
+			User:     "~ci-bot/corp.org",
+			Ident:    "ci-bot",
+			Host:     "corp.org",
+		}
+		u.handleChannelMessageEvent(br, 0, &bridge.ChannelMessageEvent{
+			ChannelID:   "!room:example.org",
+			ChannelType: "P",
+			Sender:      corpBot,
+			Text:        "corp build green",
+			MessageID:   "$m2",
+		})
+		assert.Contains(t, rc.take(), "corp build green")
+		assert.Contains(t, logBuf.String(), "corp build green")
+	})
+
+	t.Run("mastodon remote bots sharing localpart do not collide", func(t *testing.T) {
+		br := &replayTestBridge{
+			protocol: serviceMastodon,
+			channels: []*bridge.ChannelInfo{{ID: "mastodon", Name: "mastodon"}},
+		}
+		u, rc := newRecordingTestUserBridge(t, "[mastodon]\nLogExcludeUsers = [\"bot@botsin.space\"]\n", br)
+		u.setBridgeLocked(br)
+
+		ch := u.Srv.Channel("mastodon")
+		_ = ch.Join(u)
+		_ = rc.take()
+
+		logBuf := setupTraceLogBuffer(t)
+
+		u.handleChannelMessageEvent(br, 0, &bridge.ChannelMessageEvent{
+			ChannelID:   "mastodon",
+			ChannelType: "O",
+			Sender:      &bridge.UserInfo{Nick: "bot|botsin.space", Username: "bot", User: "bot@botsin.space", Ident: "bot", Host: "botsin.space"},
+			Text:        "excluded mastodon bot",
+			MessageID:   "s1",
+		})
+		assert.Contains(t, rc.take(), "excluded mastodon bot")
+		assert.Empty(t, logBuf.String())
+
+		u.handleChannelMessageEvent(br, 0, &bridge.ChannelMessageEvent{
+			ChannelID:   "mastodon",
+			ChannelType: "O",
+			Sender:      &bridge.UserInfo{Nick: "bot", Username: "bot", User: "bot@mastodon.social", Ident: "bot", Host: "mastodon.social"},
+			Text:        "allowed local bot",
+			MessageID:   "s2",
+		})
+		assert.Contains(t, rc.take(), "allowed local bot")
+		assert.Contains(t, logBuf.String(), "allowed local bot")
+	})
+}
+
+func TestLogExcludeReplayScrollbackAndPrefixContext(t *testing.T) {
+	chInfo := &bridge.ChannelInfo{ID: "ch-flux-id", Name: "flux-alerts"}
+	botSender := &bridge.UserInfo{Nick: "FluxBot", Username: "flux-bot", User: "u-flux-id", Ident: "flux-bot", Host: "chat.example"}
+
+	br := &replayTestBridge{
+		protocol: serviceMattermost,
+		channels: []*bridge.ChannelInfo{chInfo},
+		isDMChannelName: func(channelName string) bool {
+			return channelName == "dm-1"
+		},
+		getReplayEvents: func(_ context.Context, _ string, _ int64) []*bridge.Event {
+			return []*bridge.Event{
+				{
+					Type: "channel_message",
+					Data: &bridge.ChannelMessageEvent{
+						ChannelID:   "ch-flux-id",
+						ChannelType: "O",
+						Sender:      &bridge.UserInfo{Nick: "alice", Username: "alice", User: "u-alice", Ident: "alice", Host: "chat.example"},
+						Text:        "replayed noise",
+						MessageID:   "msg-r1",
+						CreateAt:    time.Now().UnixMilli(),
+					},
+				},
+			}
+		},
+	}
+
+	u, rc := newRecordingTestUserBridge(t, `
+[mattermost]
+CollapseScrollback = true
+PrefixContext = true
+LogExcludeUsers = ["u-flux-id"]
+LogExcludeChannels = ["ch-flux-id"]
+`, br)
+	u.setBridgeLocked(br)
+
+	if srv, ok := u.Srv.(*server); ok {
+		srv.u = u
+	}
+
+	// CreateUsersFromInfo tracks ID-excluded users before any live message.
+	created := u.CreateUsersFromInfo([]*bridge.UserInfo{botSender})
+	assert.Len(t, created, 1)
+
+	ch := u.Srv.ChannelWithName("ch-flux-id", "#flux-alerts")
+	_ = ch.Join(u)
+	_ = rc.take()
+
+	logBuf := setupTraceLogBuffer(t)
+
+	// Replay in an ID-excluded channel suppresses both prefixContext traces and replayed PRIVMSG logs.
+	_, ok := u.replayHistoryEvents(t.Context(), br, chInfo, 1, "1m", false, false, 0)
+	assert.True(t, ok)
+	assert.Contains(t, rc.take(), "replayed noise")
+	assert.NotContains(t, logBuf.String(), "prefixContext")
+	assert.NotContains(t, logBuf.String(), "replayed noise")
+
+	// Collapsed DM scrollback from user excluded by ID suppresses prefixContext and &messages PRIVMSG logs.
+	logBuf.Reset()
+	dispatchHistoricalEvent(u, br, nil, &bridge.Event{
+		Type: "direct_message",
+		Data: &bridge.DirectMessageEvent{
+			ChannelID: "dm-1",
+			Sender:    botSender,
+			Text:      "collapsed dm noise",
+			MessageID: "msg-dm1",
+			CreateAt:  time.Now().UnixMilli(),
+		},
+	}, "alice", nil, false)
+	assert.Contains(t, rc.take(), "collapsed dm noise")
+	assert.NotContains(t, logBuf.String(), "prefixContext")
+	assert.NotContains(t, logBuf.String(), "collapsed dm noise")
+}
+
+func TestLogExcludeReloadRenamesIRCv3AndHandlers(t *testing.T) {
+	cfgPath := filepath.Join(t.TempDir(), "matterircd.toml")
+
+	err := os.WriteFile(cfgPath, []byte("EnableTyping = true\n\n[mattermost]\nPrefixContext = true\nHideReactions = true\n"), 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := config.Load(cfgPath, pflag.NewFlagSet("test", pflag.ContinueOnError))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	br := &replayTestBridge{
+		protocol: serviceMattermost,
+		cfg:      cfg,
+		channels: []*bridge.ChannelInfo{{ID: "ch-ren", Name: "old-flux"}},
+	}
+
+	u := NewUserBridge(&nopNetConn{}, NewServer("test"), cfg, nil)
+	u.Nick = "me"
+	u.User = testBridgeUser
+	rc := &recordNetConn{}
+	u.Conn = newConn(rc)
+	u.setBridgeLocked(br)
+	u.Caps = map[string]bool{"message-tags": true}
+
+	if srv, ok := u.Srv.(*server); ok {
+		srv.u = u
+	}
+
+	// Create ghost and channel BEFORE reload adds LogExcludeUsers / LogExcludeChannels.
+	bot := u.createUserFromInfo(&bridge.UserInfo{Nick: "old-bot", Username: "old-bot", User: "u-bot-1", Ident: "old-bot", Host: "chat.example"})
+	ch := u.Srv.ChannelWithName("ch-ren", "#old-flux")
+	_ = ch.Join(u)
+	_ = ch.Join(bot)
+	_ = rc.take()
+
+	// Reload config mid-session adding user and channel exclusions.
+	err = os.WriteFile(cfgPath, []byte("EnableTyping = true\n\n[mattermost]\nPrefixContext = true\nHideReactions = true\nLogExcludeUsers = [\"u-bot-1\"]\nLogExcludeChannels = [\"#old-flux\"]\n"), 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	err = cfg.Reload()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	logBuf := setupTraceLogBuffer(t)
+
+	// User rename after reload suppresses NICK log, evicts old-bot, and tracks new-bot.
+	u.handleUserUpdateEvent(&bridge.UserUpdateEvent{
+		User: &bridge.UserInfo{Nick: "new-bot", Username: "new-bot", User: "u-bot-1", Ident: "old-bot", Host: "chat.example"},
+	})
+	assert.Contains(t, rc.take(), "NICK new-bot")
+	assert.Empty(t, logBuf.String())
+
+	// ChannelTopicEvent on cached ghost after reload suppresses topic trace & outbound TOPIC.
+	u.handleChannelTopicEvent(0, &bridge.ChannelTopicEvent{ChannelID: "ch-ren", UserID: "u-bot-1", Text: "bot topic"})
+	assert.Contains(t, rc.take(), "bot topic")
+	assert.Empty(t, logBuf.String())
+
+	// Multi-tag +typing TAGMSG in excluded channel is suppressed (both trace and outbound wire).
+	u.handleTyping(br, &bridge.TypingEvent{
+		ChannelID:   "ch-ren",
+		ChannelType: "O",
+		ParentID:    "root-1",
+		Sender:      &bridge.UserInfo{Nick: "alice", Username: "alice", User: "u-alice", Ident: "alice", Host: "chat.example"},
+	})
+	assert.Contains(t, rc.take(), "TAGMSG")
+	assert.Empty(t, logBuf.String())
+
+	// HideReactions in excluded channel suppresses debug log; FileEvent suppresses prefixContext and wire logs
+	// while still logging alice's first auto-JOIN into the excluded channel.
+	u.handleReactionEvent(br, 0, &bridge.ReactionAddEvent{
+		ChannelID:   "ch-ren",
+		ChannelType: "O",
+		Sender:      &bridge.UserInfo{Nick: "alice", User: "u-alice"},
+		Reaction:    "+1",
+	})
+	assert.Empty(t, logBuf.String())
+
+	u.handleFileEvent(br, 0, &bridge.FileEvent{
+		ChannelID:   "ch-ren",
+		ChannelType: "O",
+		Sender:      &bridge.UserInfo{Nick: "alice", Username: "alice", User: "u-alice", Ident: "alice", Host: "chat.example"},
+		MessageID:   "fmsg-1",
+		Files:       []*bridge.File{{Name: "a.txt", URL: "https://example.org/a.txt", Size: 1024}},
+	})
+	assert.Contains(t, logBuf.String(), "JOIN #old-flux")
+	assert.NotContains(t, logBuf.String(), "prefixContext")
+	assert.NotContains(t, logBuf.String(), "download file")
+
+	_ = rc.take()
+
+	// IRCv3 server-originated NOTICE in excluded channel MUST stay logged!
+	err = u.Encode(&irc.Message{
+		Command:  "@time=2026-12-25T00:00:00.000Z :matterircd NOTICE",
+		Params:   []string{"#old-flux"},
+		Trailing: "server announcement",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	assert.Contains(t, logBuf.String(), "server announcement")
+
+	// Channel rename from #old-flux -> #new-flux evicts old exclusion when excluded by old name.
+	logBuf.Reset()
+
+	br.channels = []*bridge.ChannelInfo{{ID: "ch-ren", Name: "new-flux"}}
+	u.handleChannelUpdateEvent(&bridge.ChannelUpdateEvent{ChannelID: "ch-ren", Name: "new-flux", DisplayName: "New Flux"})
+
+	_ = rc.take()
+
+	logBuf.Reset()
+	u.handleChannelMessageEvent(br, 0, &bridge.ChannelMessageEvent{
+		ChannelID:   "ch-ren",
+		ChannelType: "O",
+		Sender:      &bridge.UserInfo{Nick: "alice", Username: "alice", User: "u-alice", Ident: "alice", Host: "chat.example"},
+		Text:        "after rename msg",
+		MessageID:   "m-after-ren",
+	})
+	assert.Contains(t, logBuf.String(), "after rename msg")
+
+	// ChannelAddEvent is excluded by LogExcludeUsers (all added excluded), NOT by LogExcludeChannels.
+	brCfg := br.BridgeConfig()
+	assert.True(t, u.isLogExcludedBridgeEvent(brCfg, &bridge.Event{
+		Type: "channel_add",
+		Data: &bridge.ChannelAddEvent{
+			ChannelID: "ch-ren",
+			Added:     []*bridge.UserInfo{{Nick: "new-bot", User: "u-bot-1"}},
+		},
+	}))
+	assert.False(t, u.isLogExcludedBridgeEvent(brCfg, &bridge.Event{
+		Type: "channel_add",
+		Data: &bridge.ChannelAddEvent{
+			ChannelID: "ch-ren",
+			Added:     []*bridge.UserInfo{{Nick: "new-bot", User: "u-bot-1"}, {Nick: "alice", User: "u-alice"}},
+		},
+	}))
+}
+
+func TestLogExcludeAliasCacheConcurrency(t *testing.T) {
+	br := &replayTestBridge{
+		protocol: serviceMattermost,
+		channels: []*bridge.ChannelInfo{{ID: "ch-1", Name: "flux"}},
+	}
+	u, _ := newRecordingTestUserBridge(t, "[mattermost]\nLogExcludeUsers = [\"u-bot\"]\nLogExcludeChannels = [\"ch-1\"]\n", br)
+	u.setBridgeLocked(br)
+
+	ghost := u.createUserFromInfo(&bridge.UserInfo{Nick: "flux-bot", Username: "flux-bot", User: "u-bot", Ident: "flux-bot", Host: "chat.example"})
+	brCfg := br.BridgeConfig()
+
+	var wg sync.WaitGroup
+
+	for range 4 {
+		wg.Go(func() {
+			for range 100 {
+				u.trackLogExcludedUser(ghost, nil)
+				u.trackLogExcludedChannel(br, brCfg, "ch-1", "#flux")
+				_ = u.isLogExcludedOutbound(&irc.Message{
+					Prefix:   &irc.Prefix{Name: "flux-bot", User: "flux-bot", Host: "chat.example"},
+					Command:  irc.PRIVMSG,
+					Params:   []string{"#flux"},
+					Trailing: "msg",
+				})
+			}
+		})
+	}
+
+	wg.Wait()
+}

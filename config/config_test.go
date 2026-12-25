@@ -612,7 +612,7 @@ LogExcludeUsers = ["slack-ci-bot"]
 	// [bridge] overrides [common] and applies to all 9 bridges.
 	assert.True(t, rc.Mattermost.Bridge.HasLogExcludeUsers())
 	assert.True(t, rc.Mattermost.Bridge.IsLogExcludedUser("is-flux-bot"))
-	assert.True(t, rc.Mattermost.Bridge.IsLogExcludedUser("IS-FLUX-BOT"))
+	assert.True(t, rc.Mattermost.Bridge.IsLogExcludedUser("  IS-FLUX-BOT  "))
 	assert.True(t, rc.Mattermost.Bridge.IsLogExcludedUser("", "55N7Z5XPRFRJ5QZA7M1RQJ7ZPE"))
 	assert.False(t, rc.Mattermost.Bridge.IsLogExcludedUser("is-flux-bot2"))
 	assert.False(t, rc.Mattermost.Bridge.IsLogExcludedUser("flux-bot"))
@@ -657,7 +657,15 @@ LogExcludeUsers = ["reloaded-bot"]
 	literal := &BridgeConfig{LogExcludeUsers: []string{" AlertBot "}}
 	assert.True(t, literal.HasLogExcludeUsers())
 	assert.True(t, literal.IsLogExcludedUser("alertbot"))
+	assert.True(t, literal.IsLogExcludedUser("  ALERTBOT  "))
 	assert.False(t, literal.IsLogExcludedUser("alertbot2"))
+
+	whitespaceOnly := &BridgeConfig{LogExcludeUsers: []string{"   ", "\t"}}
+	assert.False(t, whitespaceOnly.HasLogExcludeUsers())
+	assert.False(t, whitespaceOnly.IsLogExcludedUser("   "))
+
+	assert.Equal(t, "alertbot", NormalizeLogUserKey("  AlertBot  "))
+	assert.Empty(t, NormalizeLogUserKey("   "))
 }
 
 func TestLogExcludeChannelsConfig(t *testing.T) {
@@ -724,4 +732,11 @@ LogExcludeChannels = ["#reloaded-noise"]
 	assert.True(t, literal.HasLogExcludeChannels())
 	assert.True(t, literal.IsLogExcludedChannel("alert-feed"))
 	assert.False(t, literal.IsLogExcludedChannel("alert-feed-2"))
+
+	prefixOnly := &BridgeConfig{LogExcludeChannels: []string{" # ", "~~", "   "}}
+	assert.False(t, prefixOnly.HasLogExcludeChannels())
+	assert.False(t, prefixOnly.IsLogExcludedChannel("#"))
+
+	assert.Equal(t, "ops", NormalizeLogChannelKey(" #~Ops "))
+	assert.Empty(t, NormalizeLogChannelKey(" ### "))
 }

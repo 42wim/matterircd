@@ -15,6 +15,7 @@ import (
 	"github.com/42wim/matterircd/config"
 	"github.com/42wim/matterircd/utils"
 	"github.com/matterbridge/googlechatclient"
+	"github.com/sirupsen/logrus"
 )
 
 var googleChatBroadcastMentionRegexp = regexp.MustCompile(`(?i)(?:^|\s)@(?:all|channel|here|everyone)\b`)
@@ -320,8 +321,14 @@ func (g *GoogleChat) handleTyping(msg *googlechatclient.Message) {
 		parentID = encodeGoogleChatID(msg.Topic)
 	}
 
-	if !g.cfg.Current().GoogleChat.Bridge.IsLogExcludedUser(sender.Nick, sender.Username, sender.User, sender.Ident, msg.UserID, msg.Username) {
-		logger.Tracef("Received typing from %s in %s (topic=%s)", sender.Nick, msg.Channel, msg.Topic)
+	if logger.Logger.IsLevelEnabled(logrus.TraceLevel) {
+		brCfg := &g.cfg.Current().GoogleChat.Bridge
+
+		excluded := brCfg.IsLogExcludedUser(sender.Nick, sender.Username, sender.User, sender.Ident, msg.UserID, msg.Username) ||
+			(!g.isDMConversation(msg.Channel) && brCfg.IsLogExcludedChannel(msg.Channel, g.ircChannelName(msg.Channel)))
+		if !excluded {
+			logger.Tracef("Received typing from %s in %s (topic=%s)", sender.Nick, msg.Channel, msg.Topic)
+		}
 	}
 
 	g.sendEvent(&bridge.Event{

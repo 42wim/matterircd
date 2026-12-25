@@ -1674,17 +1674,18 @@ func dispatchHistoricalEvent(u *User, br bridge.Bridger, toUser *User, event *br
 		createAt                               int64
 		text, nick, msgID, parentID, channelID string
 		files                                  []*bridge.File
+		senderInfo                             *bridge.UserInfo
 	)
 
 	switch e := event.Data.(type) {
 	case *bridge.ChannelMessageEvent:
-		createAt, text, nick, msgID, parentID, files, channelID = e.CreateAt, e.Text, u.sanitizeUserNick(e.Sender), e.MessageID, e.ParentID, e.Files, e.ChannelID
+		createAt, text, nick, msgID, parentID, files, channelID, senderInfo = e.CreateAt, e.Text, u.sanitizeUserNick(e.Sender), e.MessageID, e.ParentID, e.Files, e.ChannelID, e.Sender
 
 		if e.Sender != nil && e.Sender.Me {
 			nick = u.getNick()
 		}
 	case *bridge.DirectMessageEvent:
-		createAt, text, nick, msgID, parentID, files, channelID = e.CreateAt, e.Text, u.sanitizeUserNick(e.Sender), e.MessageID, e.ParentID, e.Files, e.ChannelID
+		createAt, text, nick, msgID, parentID, files, channelID, senderInfo = e.CreateAt, e.Text, u.sanitizeUserNick(e.Sender), e.MessageID, e.ParentID, e.Files, e.ChannelID, e.Sender
 
 		// The IRC nick can differ from the account's, own messages must route as ours.
 		if e.Sender != nil && e.Sender.Me {
@@ -1699,6 +1700,18 @@ func dispatchHistoricalEvent(u *User, br bridge.Bridger, toUser *User, event *br
 	}
 
 	channelName := getChannelTargetName(u, br, channelID)
+	brCfg := br.BridgeConfig()
+
+	if senderInfo != nil {
+		u.trackLogExcludedUserInfo(br, brCfg, senderInfo)
+	}
+
+	if strings.HasPrefix(channelName, "#") && !isSystemSender(senderInfo) && nick != systemUser {
+		u.trackLogExcludedChannel(br, brCfg, channelID, channelName)
+	}
+
+	scrollbackLogExcluded := isLogExcludedUserInfoForProtocol(br.Protocol(), brCfg, senderInfo) ||
+		(strings.HasPrefix(channelName, "#") && !isSystemSender(senderInfo) && nick != systemUser && u.isLogExcludedChannelIDFor(br, brCfg, channelID))
 
 	var scrollbackUser *User
 	if searchCtx != "" {
@@ -1716,7 +1729,6 @@ func dispatchHistoricalEvent(u *User, br bridge.Bridger, toUser *User, event *br
 	}
 
 	fc := br.FormatterConfig()
-	brCfg := br.BridgeConfig()
 	blockQuoteChar, codeBlockPrefix := u.getMarkdownBlockCodePrefix()
 
 	opts := utils.ProcessMessageOpts{
@@ -1777,7 +1789,7 @@ func dispatchHistoricalEvent(u *User, br bridge.Bridger, toUser *User, event *br
 			currMsgID = ""
 			currParentID = ""
 		} else if i == 0 && !showMulti && brCfg.PrefixContext && nick != systemUser && isTableTopBorder(line) && (currMsgID != "" || currParentID != "") {
-			formatScrollbackMsg(u, br, channelID, channelName, scrollbackUser, nick, tsStr, timeTag, currMsgID, currParentID, "")
+			formatScrollbackMsg(u, br, channelID, channelName, scrollbackUser, nick, tsStr, timeTag, currMsgID, currParentID, "", scrollbackLogExcluded)
 			currMsgID = ""
 			currParentID = ""
 		}
@@ -1786,7 +1798,7 @@ func dispatchHistoricalEvent(u *User, br bridge.Bridger, toUser *User, event *br
 			line = "\x01ACTION " + line + "\x01"
 		}
 
-		formatScrollbackMsg(u, br, channelID, channelName, scrollbackUser, nick, tsStr, timeTag, currMsgID, currParentID, line)
+		formatScrollbackMsg(u, br, channelID, channelName, scrollbackUser, nick, tsStr, timeTag, currMsgID, currParentID, line, scrollbackLogExcluded)
 	}
 
 	for i, f := range files {
@@ -1800,11 +1812,11 @@ func dispatchHistoricalEvent(u *User, br bridge.Bridger, toUser *User, event *br
 			currParentID = ""
 		}
 
-		formatScrollbackMsg(u, br, channelID, channelName, scrollbackUser, nick, tsStr, timeTag, currMsgID, currParentID, fileMsg)
+		formatScrollbackMsg(u, br, channelID, channelName, scrollbackUser, nick, tsStr, timeTag, currMsgID, currParentID, fileMsg, scrollbackLogExcluded)
 	}
 }
 
-func formatScrollbackMsg(u *User, br bridge.Bridger, channelID string, channel string, user *User, nick string, tsStr, timeTag string, msgID, parentID, msgText string) {
+func formatScrollbackMsg(u *User, br bridge.Bridger, channelID string, channel string, user *User, nick string, tsStr, timeTag string, msgID, parentID, msgText string, logExcluded bool) {
 	// Safely unwrap CTCP actions
 	isAction := strings.HasPrefix(msgText, "\x01ACTION ") && strings.HasSuffix(msgText, "\x01")
 	if isAction {
@@ -1850,7 +1862,7 @@ func formatScrollbackMsg(u *User, br bridge.Bridger, channelID string, channel s
 
 	switch {
 	case (br.BridgeConfig().PrefixContext || br.BridgeConfig().SuffixContext) && nick != systemUser:
-		threadMsgID := u.prefixContext(channelID, msgID, parentID, "scrollback")
+		threadMsgID := u.prefixContextFor(br, channelID, msgID, parentID, "scrollback", logExcluded)
 		msg = u.formatContextMessage(tsStr, threadMsgID, msgText)
 	case tsStr != "":
 		msg = "[" + tsStr + "] " + msgText

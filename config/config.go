@@ -163,11 +163,19 @@ type BridgeConfig struct {
 	logExcludeChannelsBuilt bool
 }
 
-func normalizeLogChannelKey(ch string) string {
+// NormalizeLogChannelKey normalizes a channel name or ID for LogExcludeChannels
+// lookup by trimming whitespace, stripping leading '#'/'~', and lowercasing.
+func NormalizeLogChannelKey(ch string) string {
 	ch = strings.TrimSpace(ch)
 	ch = strings.TrimLeft(ch, "#~")
 
 	return strings.ToLower(ch)
+}
+
+// NormalizeLogUserKey normalizes a user identifier for LogExcludeUsers lookup
+// by trimming whitespace and lowercasing.
+func NormalizeLogUserKey(id string) string {
+	return strings.ToLower(strings.TrimSpace(id))
 }
 
 func buildLogExcludeChannelsSet(channels []string) map[string]struct{} {
@@ -178,7 +186,7 @@ func buildLogExcludeChannelsSet(channels []string) map[string]struct{} {
 	set := make(map[string]struct{}, len(channels))
 
 	for _, ch := range channels {
-		if norm := normalizeLogChannelKey(ch); norm != "" {
+		if norm := NormalizeLogChannelKey(ch); norm != "" {
 			set[norm] = struct{}{}
 		}
 	}
@@ -200,7 +208,13 @@ func (c *BridgeConfig) HasLogExcludeChannels() bool {
 		return len(c.logExcludeChannelsSet) > 0
 	}
 
-	return len(c.LogExcludeChannels) > 0
+	for _, entry := range c.LogExcludeChannels {
+		if NormalizeLogChannelKey(entry) != "" {
+			return true
+		}
+	}
+
+	return false
 }
 
 // IsLogExcludedChannel reports whether any non-empty channel name or ID matches
@@ -216,7 +230,7 @@ func (c *BridgeConfig) IsLogExcludedChannel(ids ...string) bool {
 		}
 
 		for _, id := range ids {
-			if norm := normalizeLogChannelKey(id); norm != "" {
+			if norm := NormalizeLogChannelKey(id); norm != "" {
 				if _, ok := c.logExcludeChannelsSet[norm]; ok {
 					return true
 				}
@@ -231,13 +245,13 @@ func (c *BridgeConfig) IsLogExcludedChannel(ids ...string) bool {
 	}
 
 	for _, id := range ids {
-		norm := normalizeLogChannelKey(id)
+		norm := NormalizeLogChannelKey(id)
 		if norm == "" {
 			continue
 		}
 
 		for _, entry := range c.LogExcludeChannels {
-			if entryNorm := normalizeLogChannelKey(entry); entryNorm != "" && norm == entryNorm {
+			if entryNorm := NormalizeLogChannelKey(entry); entryNorm != "" && norm == entryNorm {
 				return true
 			}
 		}
@@ -254,9 +268,8 @@ func buildLogExcludeUsersSet(users []string) map[string]struct{} {
 	set := make(map[string]struct{}, len(users))
 
 	for _, u := range users {
-		u = strings.ToLower(strings.TrimSpace(u))
-		if u != "" {
-			set[u] = struct{}{}
+		if norm := NormalizeLogUserKey(u); norm != "" {
+			set[norm] = struct{}{}
 		}
 	}
 
@@ -277,7 +290,13 @@ func (c *BridgeConfig) HasLogExcludeUsers() bool {
 		return len(c.logExcludeUsersSet) > 0
 	}
 
-	return len(c.LogExcludeUsers) > 0
+	for _, entry := range c.LogExcludeUsers {
+		if NormalizeLogUserKey(entry) != "" {
+			return true
+		}
+	}
+
+	return false
 }
 
 // IsLogExcludedUser reports whether any non-empty identifier matches LogExcludeUsers
@@ -293,12 +312,10 @@ func (c *BridgeConfig) IsLogExcludedUser(ids ...string) bool {
 		}
 
 		for _, id := range ids {
-			if id == "" {
-				continue
-			}
-
-			if _, ok := c.logExcludeUsersSet[strings.ToLower(id)]; ok {
-				return true
+			if norm := NormalizeLogUserKey(id); norm != "" {
+				if _, ok := c.logExcludeUsersSet[norm]; ok {
+					return true
+				}
 			}
 		}
 
@@ -310,12 +327,13 @@ func (c *BridgeConfig) IsLogExcludedUser(ids ...string) bool {
 	}
 
 	for _, id := range ids {
-		if id == "" {
+		norm := NormalizeLogUserKey(id)
+		if norm == "" {
 			continue
 		}
 
 		for _, entry := range c.LogExcludeUsers {
-			if trimmed := strings.TrimSpace(entry); trimmed != "" && strings.EqualFold(id, trimmed) {
+			if entryNorm := NormalizeLogUserKey(entry); entryNorm != "" && norm == entryNorm {
 				return true
 			}
 		}

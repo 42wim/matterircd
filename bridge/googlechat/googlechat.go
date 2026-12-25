@@ -1566,7 +1566,7 @@ func (g *GoogleChat) SendTyping(ctx context.Context, channelName string) {
 		return
 	}
 
-	if strings.HasPrefix(channelName, "#") || !rc.GoogleChat.Bridge.IsLogExcludedUser(channelName, convID) {
+	if logger.Logger.IsLevelEnabled(logrus.TraceLevel) && !g.isLogExcludedTypingTarget(ctx, &rc.GoogleChat.Bridge, channelName, convID) {
 		logger.Tracef("Sending +typing: %s (%s)", channelName, convID)
 	}
 
@@ -1574,6 +1574,79 @@ func (g *GoogleChat) SendTyping(ctx context.Context, channelName string) {
 	if err != nil {
 		logger.Debugf("SendTyping(%s) failed: %v", convID, err)
 	}
+}
+
+func (g *GoogleChat) isLogExcludedTypingTarget(ctx context.Context, brCfg *config.BridgeConfig, channelName, convID string) bool {
+	if g.isDMConversation(convID) {
+		return g.isLogExcludedDMTypingTarget(ctx, brCfg, channelName, convID)
+	}
+
+	if !strings.HasPrefix(channelName, "#") && brCfg.HasLogExcludeUsers() {
+		if g.isLogExcludedNonChannelTypingTarget(ctx, brCfg, channelName, convID) {
+			return true
+		}
+	}
+
+	return brCfg.IsLogExcludedChannel(convID, channelName, g.ircChannelName(convID))
+}
+
+func (g *GoogleChat) isLogExcludedDMTypingTarget(ctx context.Context, brCfg *config.BridgeConfig, channelName, convID string) bool {
+	if !brCfg.HasLogExcludeUsers() {
+		return false
+	}
+
+	if brCfg.IsLogExcludedUser(channelName, convID) {
+		return true
+	}
+
+	if peer := g.GetDMUser(ctx, convID); peer != nil {
+		return brCfg.IsLogExcludedUser(peer.Nick, peer.Username, peer.User, peer.Ident)
+	}
+
+	return false
+}
+
+func (g *GoogleChat) isLogExcludedNonChannelTypingTarget(ctx context.Context, brCfg *config.BridgeConfig, channelName, convID string) bool {
+	if brCfg.IsLogExcludedUser(channelName, convID) {
+		return true
+	}
+
+	if strings.HasPrefix(channelName, "@@") {
+		return g.isDMConvCachedForExcludedUser(brCfg, convID)
+	}
+
+	if peer := g.GetUserByUsername(ctx, channelName); peer != nil {
+		return brCfg.IsLogExcludedUser(peer.Nick, peer.Username, peer.User, peer.Ident)
+	}
+
+	return false
+}
+
+func (g *GoogleChat) isDMConvCachedForExcludedUser(brCfg *config.BridgeConfig, convID string) bool {
+	if g.dmChannelCache == nil || convID == "" {
+		return false
+	}
+
+	for _, userID := range g.dmChannelCache.Keys() {
+		cid, ok := g.dmChannelCache.Peek(userID)
+		if !ok || cid != convID {
+			continue
+		}
+
+		if brCfg.IsLogExcludedUser(userID) {
+			return true
+		}
+
+		g.namesMu.RLock()
+		nick := g.nickByID[userID]
+		g.namesMu.RUnlock()
+
+		if brCfg.IsLogExcludedUser(nick) {
+			return true
+		}
+	}
+
+	return false
 }
 
 func (g *GoogleChat) resolveTypingTarget(ctx context.Context, target string) (string, string) {

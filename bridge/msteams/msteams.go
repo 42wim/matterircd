@@ -1637,11 +1637,84 @@ func (m *MSTeams) SendTyping(ctx context.Context, channelName string) {
 		return
 	}
 
-	if strings.HasPrefix(channelName, "#") || !rc.MSTeams.Bridge.IsLogExcludedUser(channelName, convID) {
+	if logger.Logger.IsLevelEnabled(logrus.TraceLevel) && !m.isLogExcludedTypingTarget(ctx, &rc.MSTeams.Bridge, channelName, convID) {
 		logger.Tracef("Sending +typing: %s (%s)", channelName, convID)
 	}
 
 	_ = m.mc.SendTyping(ctx, convID)
+}
+
+func (m *MSTeams) isLogExcludedTypingTarget(ctx context.Context, brCfg *config.BridgeConfig, channelName, convID string) bool {
+	if m.isDMConversation(convID) {
+		return m.isLogExcludedDMTypingTarget(ctx, brCfg, channelName, convID)
+	}
+
+	if !strings.HasPrefix(channelName, "#") && brCfg.HasLogExcludeUsers() {
+		if m.isLogExcludedNonChannelTypingTarget(ctx, brCfg, channelName, convID) {
+			return true
+		}
+	}
+
+	return brCfg.IsLogExcludedChannel(convID, channelName, m.ircChannelName(convID))
+}
+
+func (m *MSTeams) isLogExcludedDMTypingTarget(ctx context.Context, brCfg *config.BridgeConfig, channelName, convID string) bool {
+	if !brCfg.HasLogExcludeUsers() {
+		return false
+	}
+
+	if brCfg.IsLogExcludedUser(channelName, convID) {
+		return true
+	}
+
+	if peer := m.GetDMUser(ctx, convID); peer != nil {
+		return brCfg.IsLogExcludedUser(peer.Nick, peer.Username, peer.User, peer.Ident)
+	}
+
+	return false
+}
+
+func (m *MSTeams) isLogExcludedNonChannelTypingTarget(ctx context.Context, brCfg *config.BridgeConfig, channelName, convID string) bool {
+	if brCfg.IsLogExcludedUser(channelName, convID) {
+		return true
+	}
+
+	if strings.HasPrefix(channelName, "@@") {
+		return m.isDMConvCachedForExcludedUser(brCfg, convID)
+	}
+
+	if peer := m.GetUserByUsername(ctx, channelName); peer != nil {
+		return brCfg.IsLogExcludedUser(peer.Nick, peer.Username, peer.User, peer.Ident)
+	}
+
+	return false
+}
+
+func (m *MSTeams) isDMConvCachedForExcludedUser(brCfg *config.BridgeConfig, convID string) bool {
+	if m.dmChannelCache == nil || convID == "" {
+		return false
+	}
+
+	for _, mri := range m.dmChannelCache.Keys() {
+		cid, ok := m.dmChannelCache.Peek(mri)
+		if !ok || cid != convID {
+			continue
+		}
+
+		if brCfg.IsLogExcludedUser(mri) {
+			return true
+		}
+
+		m.namesMu.RLock()
+		nick := m.nickByMRI[mri]
+		m.namesMu.RUnlock()
+
+		if brCfg.IsLogExcludedUser(nick) {
+			return true
+		}
+	}
+
+	return false
 }
 
 func (m *MSTeams) resolveTypingTarget(ctx context.Context, target string) string {

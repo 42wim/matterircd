@@ -1,6 +1,7 @@
 package googlechat
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"os"
@@ -11,6 +12,7 @@ import (
 	"github.com/42wim/matterircd/config"
 	lru "github.com/hashicorp/golang-lru/v2"
 	"github.com/matterbridge/googlechatclient"
+	"github.com/sirupsen/logrus"
 	"github.com/spf13/pflag"
 	"github.com/stretchr/testify/assert"
 )
@@ -504,4 +506,90 @@ func TestGoogleChatGetChannelUsersRespectsContextCancelAndTopicSync(t *testing.T
 	default:
 		t.Fatal("expected channel_topic event")
 	}
+}
+
+func TestGoogleChatTypingLogExclusions(t *testing.T) {
+	cfg := loadTestGoogleChatConfig(t, `
+EnableTyping = true
+
+[googlechat]
+LogExcludeUsers = ["u-bot-id"]
+LogExcludeChannels = ["#noisy-space"]
+`)
+
+	metaCache, _ := lru.New[string, msgMeta](16)
+	dmCache, _ := lru.New[string, string](16)
+	evCh := make(chan *bridge.Event, 8)
+
+	gc := googlechatclient.New(googlechatclient.Credentials{})
+	gc.User = &googlechatclient.User{ID: "u-me", DisplayName: "Me"}
+	gc.CacheUser(&googlechatclient.User{ID: "u-bot-id", DisplayName: "FluxBot"})
+	gc.CacheUser(&googlechatclient.User{ID: "u-alice", DisplayName: "Alice"})
+	_ = gc.Logout(t.Context())
+
+	dmCache.Add("u-bot-id", "dm/bot")
+
+	g := &GoogleChat{
+		gc:             gc,
+		cfg:            cfg,
+		ctx:            t.Context(),
+		done:           make(chan struct{}),
+		eventChan:      evCh,
+		msgMetaCache:   metaCache,
+		dmChannelCache: dmCache,
+		chanByID:       map[string]string{"space/noisy": "noisy-space", "space/ops": "ops"},
+		idByChan:       map[string]string{"noisy-space": "space/noisy", "ops": "space/ops"},
+		nickByID:       map[string]string{"u-bot-id": "FluxBot", "u-alice": "Alice"},
+		idByNick:       map[string]string{"fluxbot": "u-bot-id", "alice": "u-alice"},
+	}
+
+	prevLogger := logger
+
+	var logBuf bytes.Buffer
+
+	testLog := logrus.New()
+	testLog.SetOutput(&logBuf)
+	testLog.SetLevel(logrus.TraceLevel)
+	logger = testLog.WithField("prefix", "bridge/googlechat")
+
+	t.Cleanup(func() {
+		logger = prevLogger
+	})
+
+	// handleTyping suppresses trace for excluded user ID and excluded channel, while still emitting TypingEvent.
+	g.handleTyping(&googlechatclient.Message{Channel: "space/ops", UserID: "u-bot-id", Username: "FluxBot"})
+	assert.Empty(t, logBuf.String())
+	assert.Len(t, evCh, 1)
+	<-evCh
+
+	g.handleTyping(&googlechatclient.Message{Channel: "space/noisy", UserID: "u-alice", Username: "Alice"})
+	assert.Empty(t, logBuf.String())
+	assert.Len(t, evCh, 1)
+	<-evCh
+
+	g.handleTyping(&googlechatclient.Message{Channel: "space/ops", UserID: "u-alice", Username: "Alice"})
+	assert.Contains(t, logBuf.String(), "Received typing from Alice")
+	assert.Len(t, evCh, 1)
+	<-evCh
+
+	// SendTyping suppresses trace for DM target excluded by canonical user ID, @@postID in DM, and excluded channel.
+	postID := encodeGoogleChatID("dm-msg-1")
+
+	g.rememberMessageMeta("dm-msg-1", "dm/bot", "dm-msg-1", true)
+
+	logBuf.Reset()
+	g.SendTyping(t.Context(), "FluxBot")
+	assert.NotContains(t, logBuf.String(), "Sending +typing")
+
+	logBuf.Reset()
+	g.SendTyping(t.Context(), "@@"+postID)
+	assert.NotContains(t, logBuf.String(), "Sending +typing")
+
+	logBuf.Reset()
+	g.SendTyping(t.Context(), "#noisy-space")
+	assert.NotContains(t, logBuf.String(), "Sending +typing")
+
+	logBuf.Reset()
+	g.SendTyping(t.Context(), "#ops")
+	assert.Contains(t, logBuf.String(), "Sending +typing: #ops")
 }

@@ -1388,3 +1388,173 @@ func TestMatrixLogExcludeChannels(t *testing.T) {
 	assert.Equal(t, "ops reply (re @alice: hello)", out)
 	assert.Contains(t, logBuf.String(), "Found saved reply for parent post $parent1")
 }
+
+func newMatrixLogExcludeFixture(t *testing.T, tomlCfg string) (*Matrix, *bytes.Buffer, func()) {
+	t.Helper()
+
+	syncPayload := map[string]any{
+		"next_batch": "s1",
+		"account_data": map[string]any{
+			"events": []map[string]any{
+				{
+					"type":    "m.direct",
+					"content": map[string]any{"@ci-bot:other.org": []string{"!dmbot:example.org"}},
+				},
+			},
+		},
+		"rooms": map[string]any{
+			"join": map[string]any{
+				"!space1:example.org": map[string]any{
+					"state": map[string]any{
+						"events": []map[string]any{
+							{"type": "m.room.create", "state_key": "", "content": map[string]any{"type": "m.space"}},
+							{"type": "m.room.name", "state_key": "", "content": map[string]any{"name": "eng"}},
+							{"type": "m.space.child", "state_key": "!spaceroom:example.org", "content": map[string]any{"via": []string{"example.org"}}},
+						},
+					},
+				},
+				"!spaceroom:example.org": map[string]any{
+					"state": map[string]any{
+						"events": []map[string]any{
+							{"type": "m.room.name", "state_key": "", "content": map[string]any{"name": "alerts"}},
+						},
+					},
+				},
+				"!uncached:example.org": map[string]any{
+					"state": map[string]any{
+						"events": []map[string]any{
+							{"type": "m.room.name", "state_key": "", "content": map[string]any{"name": "raw-noise"}},
+						},
+					},
+				},
+				"!dmbot:example.org": map[string]any{
+					"state": map[string]any{
+						"events": []map[string]any{
+							{"type": "m.room.member", "state_key": "@alice:example.org", "sender": "@alice:example.org", "content": map[string]any{"membership": "join"}},
+							{"type": "m.room.member", "state_key": "@ci-bot:other.org", "sender": "@ci-bot:other.org", "content": map[string]any{"membership": "join", "displayname": "CI Bot"}},
+						},
+					},
+				},
+			},
+		},
+	}
+
+	m, cleanup := newTestMatrixWithSync(t, syncPayload, func(w http.ResponseWriter, r *http.Request) bool {
+		if r.Method == http.MethodPut && strings.Contains(r.URL.Path, "/send/m.room.message/") {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"event_id":"$sent-1"}`))
+
+			return true
+		}
+
+		return false
+	})
+
+	m.cfg = loadTestConfig(t, tomlCfg)
+	m.pendingSends = make(map[string]int)
+	m.msgLastSentCache, _ = lru.New[string, string](16)
+	m.nickCache, _ = lru.New[string, id.UserID](32)
+	m.msgParentCache.Add("$parent1", " (re @alice: hello)")
+	m.msgTextCache.Add("$pin1", "pinned text")
+	m.roomNames = map[id.RoomID]roomName{
+		"!spaceroom:example.org": {base: "alerts", name: "alerts"},
+		"!basecoll:example.org":  {base: "dup-base", name: "dup-base-1234"},
+	}
+
+	prevLogger := logger
+	logBuf := &bytes.Buffer{}
+
+	testLog := newLogger()
+	testLog.Logger.SetOutput(logBuf)
+	testLog.Logger.SetLevel(logrus.DebugLevel)
+	logger = testLog
+
+	t.Cleanup(func() {
+		logger = prevLogger
+	})
+
+	return m, logBuf, cleanup
+}
+
+func TestMatrixLogExcludeRealCreateUserAndSpaces(t *testing.T) {
+	m, logBuf, cleanup := newMatrixLogExcludeFixture(t, `
+[matrix]
+LogExcludeUsers = ["@ci-bot:other.org"]
+LogExcludeChannels = ["#eng/alerts", "#dup-base", "#raw-noise", "!dmbot:example.org"]
+`)
+	defer cleanup()
+
+	// Real createUser produces Nick="ci-bot[other.org]", User="~ci-bot/other.org", Ident="ci-bot".
+	// It must match "@ci-bot:other.org" while "@ci-bot:corp.org" (same bare Ident) must NOT collide.
+	excludedBot := m.createUser("@ci-bot:other.org")
+	otherServerBot := m.createUser("@ci-bot:corp.org")
+
+	assert.True(t, m.isLogExcludedUserInfo(excludedBot))
+	assert.True(t, m.isLogExcludedRoomEvent("@ci-bot:other.org", excludedBot, false, "!normal:example.org"))
+	assert.False(t, m.isLogExcludedUserInfo(otherServerBot))
+	assert.False(t, m.isLogExcludedRoomEvent("@ci-bot:corp.org", otherServerBot, false, "!normal:example.org"))
+
+	// Space-prefixed room, rn.base collision suffix, and uncached mc.Room fallback all match;
+	// 1:1 DM room ID is never excluded by LogExcludeChannels.
+	assert.True(t, m.isLogExcludedRoom("!spaceroom:example.org"))
+	assert.True(t, m.isLogExcludedRoom("!basecoll:example.org"))
+	assert.True(t, m.isLogExcludedRoom("!uncached:example.org"))
+	assert.False(t, m.isLogExcludedRoom("!dmbot:example.org"))
+
+	// handlePin in an excluded room suppresses addParentMsg debug log while still emitting the event.
+	m.msgThreadRootCache.Add("$pin1", "$parent1")
+	m.handlePin(&matrixclient.PinChange{
+		RoomID:  "!spaceroom:example.org",
+		EventID: "$pin1",
+		Sender:  "@bob:example.org",
+		Pinned:  true,
+	}, false, "")
+	assert.Empty(t, logBuf.String())
+	<-m.eventChan
+}
+
+func TestMatrixLogExcludeSendMethods(t *testing.T) {
+	m, logBuf, cleanup := newMatrixLogExcludeFixture(t, `
+[matrix]
+LogExcludeUsers = ["@ci-bot:other.org"]
+LogExcludeChannels = ["#eng/alerts"]
+`)
+	defer cleanup()
+
+	// MsgUserThread & MsgUserQuote targeting excluded DM peer by nick suppress both send and recordSent logs.
+	peer := m.createUser("@ci-bot:other.org")
+
+	_, err := m.MsgUserThread(t.Context(), peer.Nick, "$parent1", "dm reply")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	_, _, err = m.MsgUserQuote(t.Context(), peer.Nick, "$parent1", "$parent1", true, "dm quote")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	assert.Empty(t, logBuf.String())
+
+	// MsgChannelThread & MsgChannelQuote targeting excluded Space room suppress logs.
+	_, err = m.MsgChannelThread(t.Context(), "!spaceroom:example.org", "$parent1", "room reply")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	_, _, err = m.MsgChannelQuote(t.Context(), "!spaceroom:example.org", "$parent1", "$parent1", true, "room quote")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	assert.Empty(t, logBuf.String())
+
+	// Non-excluded room logs normally.
+	_, err = m.MsgChannelThread(t.Context(), "!normal:example.org", "$parent1", "normal reply")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	assert.Contains(t, logBuf.String(), "msgchannelthread: sending message thread")
+	assert.Contains(t, logBuf.String(), "Found saved reply for parent post $parent1")
+}
