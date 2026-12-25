@@ -2,10 +2,13 @@ package irckit
 
 import (
 	"context"
+	"strings"
 
 	"github.com/42wim/matterircd/bridge"
 	"github.com/42wim/matterircd/config"
 )
+
+const maxFilteredMsgIDs = 64
 
 func appendNonEmpty(dst []string, s string) []string {
 	if s == "" {
@@ -13,6 +16,53 @@ func appendNonEmpty(dst []string, s string) []string {
 	}
 
 	return append(dst, s)
+}
+
+func isSyntheticSystemSender(info *bridge.UserInfo) bool {
+	return info != nil && info.User == "" && strings.EqualFold(info.Nick, systemUser)
+}
+
+func filteredMsgKey(scope, msgID string) string {
+	return scope + "\x00" + msgID
+}
+
+func (u *User) resetFilteredMsgIDs() {
+	if u == nil || u.UserBridge == nil {
+		return
+	}
+
+	u.filteredMsgMu.Lock()
+	u.filteredMsgSet = nil
+	u.filteredMsgOrder = nil
+	u.filteredMsgHead = 0
+	u.filteredMsgMu.Unlock()
+}
+
+func (u *User) recordFilteredMsgID(scope, msgID string) {
+	if u == nil || u.UserBridge == nil || msgID == "" {
+		return
+	}
+
+	u.filteredMsgMu.Lock()
+
+	if u.filteredMsgSet == nil {
+		u.filteredMsgSet = make(map[string]struct{}, maxFilteredMsgIDs)
+	}
+
+	recordBoundedID(u.filteredMsgSet, &u.filteredMsgOrder, &u.filteredMsgHead, filteredMsgKey(scope, msgID), maxFilteredMsgIDs)
+	u.filteredMsgMu.Unlock()
+}
+
+func (u *User) isFilteredMsgID(scope, msgID string) bool {
+	if u == nil || u.UserBridge == nil || msgID == "" {
+		return false
+	}
+
+	u.filteredMsgMu.Lock()
+	_, ok := u.filteredMsgSet[filteredMsgKey(scope, msgID)]
+	u.filteredMsgMu.Unlock()
+
+	return ok
 }
 
 func (u *User) collectFilterUserKeys(br bridge.Bridger, sender *bridge.UserInfo, sanitizedNick string, buf *[7]string) []string {
@@ -60,7 +110,7 @@ func (u *User) knownServerChannelName(channelID string) (string, bool) {
 }
 
 func (u *User) matchesMessageFilter(br bridge.Bridger, brCfg *config.BridgeConfig, isDM bool, channels []string, sender *bridge.UserInfo, nick, text string) bool {
-	if !brCfg.HasMessageFilters() {
+	if isSyntheticSystemSender(sender) || !brCfg.HasMessageFilters() {
 		return false
 	}
 
@@ -71,9 +121,9 @@ func (u *User) matchesMessageFilter(br bridge.Bridger, brCfg *config.BridgeConfi
 	return brCfg.MatchesMessageFilter(isDM, channels, users, text)
 }
 
-func (u *User) isFilteredChannelMessage(br bridge.Bridger, brCfg *config.BridgeConfig, event *bridge.ChannelMessageEvent, nick string) bool {
-	if event == nil || !brCfg.HasMessageFilters() {
-		return false
+func (u *User) isFilteredChannelMessage(br bridge.Bridger, brCfg *config.BridgeConfig, event *bridge.ChannelMessageEvent, nick string) (bool, string) {
+	if event == nil || event.Event == eventChannelPurpose || isSyntheticSystemSender(event.Sender) || !brCfg.HasMessageFilters() {
+		return false, ""
 	}
 
 	var userBuf [7]string
@@ -81,7 +131,7 @@ func (u *User) isFilteredChannelMessage(br bridge.Bridger, brCfg *config.BridgeC
 	users := u.collectFilterUserKeys(br, event.Sender, nick, &userBuf)
 
 	if event.ChannelType == "D" {
-		return brCfg.MatchesMessageFilter(true, nil, users, event.Text)
+		return brCfg.MatchesMessageFilter(true, nil, users, event.Text), ""
 	}
 
 	var chanBuf [2]string
@@ -91,20 +141,20 @@ func (u *User) isFilteredChannelMessage(br bridge.Bridger, brCfg *config.BridgeC
 	channels = appendNonEmpty(channels, srvName)
 
 	if brCfg.MatchesMessageFilter(false, channels, users, event.Text) {
-		return true
+		return true, srvName
 	}
 
 	if hasServerChan || br == nil || event.ChannelID == "" || !brCfg.MatchesAnyChannelFilterUserAndText(users, event.Text) {
-		return false
+		return false, ""
 	}
 
-	if chName := br.GetChannelName(u.ctx, event.ChannelID); chName != "" && chName != event.ChannelID {
+	if chName := br.GetChannelName(u.sessionContext(), event.ChannelID); chName != "" && chName != event.ChannelID {
 		resolved := [1]string{chName}
 
-		return brCfg.MatchesMessageFilter(false, resolved[:], users, event.Text)
+		return brCfg.MatchesMessageFilter(false, resolved[:], users, event.Text), chName
 	}
 
-	return false
+	return false, ""
 }
 
 func (u *User) replayFilterChannelKeys(ctx context.Context, br bridge.Bridger, brchannel *bridge.ChannelInfo, buf *[3]string) []string {
@@ -118,13 +168,16 @@ func (u *User) replayFilterChannelKeys(ctx context.Context, br bridge.Bridger, b
 		return appendNonEmpty(channels, srvName)
 	}
 
+	resolved := ""
+
 	if br != nil && brchannel.ID != "" {
 		if name := br.GetChannelName(ctx, brchannel.ID); name != "" && name != brchannel.ID {
+			resolved = name
 			channels = append(channels, name)
 		}
 	}
 
-	if brchannel.Name != "" && (br == nil || brchannel.TeamID == "" || br.GetMe() == nil || brchannel.TeamID == br.GetMe().TeamID) {
+	if resolved == "" && brchannel.Name != "" && (br == nil || brchannel.TeamID == "" || br.GetMe() == nil || brchannel.TeamID == br.GetMe().TeamID) {
 		channels = append(channels, brchannel.Name)
 	}
 

@@ -1,53 +1,16 @@
 package config
 
 import (
-	"bytes"
 	"path/filepath"
 	"strings"
-	"sync"
 	"testing"
 
-	"github.com/sirupsen/logrus"
 	"github.com/spf13/pflag"
 	"github.com/stretchr/testify/assert"
 )
 
-type lockedBuffer struct {
-	mu  sync.Mutex
-	buf bytes.Buffer
-}
-
-func (b *lockedBuffer) Write(p []byte) (int, error) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-
-	return b.buf.Write(p)
-}
-
-func (b *lockedBuffer) String() string {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-
-	return b.buf.String()
-}
-
-func captureMessageFilterLogs(t *testing.T) *lockedBuffer {
-	t.Helper()
-
-	prev := logger
-	buf := &lockedBuffer{}
-	l := logrus.New()
-	l.SetOutput(buf)
-	l.SetLevel(logrus.WarnLevel)
-	logger = logrus.NewEntry(l)
-
-	t.Cleanup(func() { logger = prev })
-
-	return buf
-}
-
 func TestMessageFilterInheritanceOverridesAndReload(t *testing.T) {
-	logBuf := captureMessageFilterLogs(t)
+	logBuf := captureConfigLogs(t)
 	cfg, cfgPath := loadTestTOML(t, `[common]
 MessageFilter = [
   { Channel = "#common-noise", User = "common-bot", Match = "common-drop" },
@@ -118,7 +81,7 @@ IgnoreCase = true
 
 func TestMessageFilterMatchingIncludeAndWarnings(t *testing.T) {
 	t.Run("matching semantics and Unicode", func(t *testing.T) {
-		logBuf := captureMessageFilterLogs(t)
+		logBuf := captureConfigLogs(t)
 		cfg, _ := loadTestTOML(t, `[mattermost]
 MessageFilter = [
   { Channel = "#ops", User = "mute-bot", Match = "*" },
@@ -161,13 +124,14 @@ MessageFilter = [
 	})
 
 	t.Run("warnings invalid rules and literal fallback", func(t *testing.T) {
-		logBuf := captureMessageFilterLogs(t)
+		logBuf := captureConfigLogs(t)
 		cfg, _ := loadTestTOML(t, `[bridge]
 MessageFilter = [
   { Channel = "#ops", User = "bot", Match = "bad-flag", IgnoreCase = "yes" },
   { Channel = "#ops", User = "bot" },
   { Channel = "#", User = "bot", Match = "x" },
   { Channel = "#ops", User = "bot", Match = "[unclosed", Regex = true },
+  { Channel = "#ops", User = "bot", Match = "foo)(bar", Regex = true, IgnoreCase = true },
   { Channel = "#ops", User = "bot", Match = "valid", UnknownField = true },
 ]
 `)
@@ -177,10 +141,12 @@ MessageFilter = [
 		assert.Equal(t, 1, strings.Count(logs, "bridge.MessageFilter: rule #2: Channel, User, and Match must all be non-empty"))
 		assert.Equal(t, 1, strings.Count(logs, "bridge.MessageFilter: rule #3: Channel"))
 		assert.Equal(t, 1, strings.Count(logs, "bridge.MessageFilter: rule #4: invalid regex"))
-		assert.Equal(t, 1, strings.Count(logs, "bridge.MessageFilter: rule #5: ignoring unknown field"))
+		assert.Equal(t, 1, strings.Count(logs, "bridge.MessageFilter: rule #5: invalid regex"))
+		assert.Equal(t, 1, strings.Count(logs, "bridge.MessageFilter: rule #6: ignoring unknown field"))
 
 		bc := &cfg.Current().Mattermost.Bridge
 		assert.True(t, bc.MatchesMessageFilter(false, []string{"#ops"}, []string{"bot"}, "this is valid"))
+		assert.False(t, bc.MatchesMessageFilter(false, []string{"#ops"}, []string{"bot"}, "foobar"))
 		assert.False(t, bc.MatchesMessageFilter(false, []string{"#ops"}, []string{"bot"}, "bad-flag"))
 
 		var nilCfg *BridgeConfig

@@ -43,11 +43,12 @@ type parsedMessageFilters struct {
 }
 
 func warnMessageFilterf(warnKey, format string, args ...any) {
-	if warnKey == "" || logger == nil {
+	l := getLogger()
+	if warnKey == "" || l == nil {
 		return
 	}
 
-	logger.Warnf("%s: "+format, append([]any{warnKey}, args...)...)
+	l.Warnf("%s: "+format, append([]any{warnKey}, args...)...)
 }
 
 func (f *compiledMessageFilter) add(compiled compiledMessageFilterRule) {
@@ -174,7 +175,7 @@ func compileMessageFilterRule(rule MessageFilterRule, idx int, warnKey string) (
 		}
 
 		if rule.IgnoreCase {
-			pattern = "(?i:" + pattern + ")"
+			pattern = "(?i)" + pattern
 		}
 
 		re, err := regexp.Compile(pattern)

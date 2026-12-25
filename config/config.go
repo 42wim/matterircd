@@ -18,11 +18,15 @@ import (
 )
 
 var (
-	logger   *logrus.Entry
+	logger   atomic.Pointer[logrus.Entry]
 	LogLevel string
 
 	UserAgent string
 )
+
+func getLogger() *logrus.Entry {
+	return logger.Load()
+}
 
 type AIConfig struct {
 	Enabled            bool
@@ -733,13 +737,14 @@ func (c *Config) buildFormatterConfig(section string) FormatterConfig {
 }
 
 func (c *Config) warnConfigOptions() {
-	if logger == nil {
+	l := getLogger()
+	if l == nil {
 		return
 	}
 
 	for _, key := range [...]string{"ShortenThreadID", "ThreadContextColor", "HideThreadIDPrefix"} {
 		if c.v.IsSet(key) {
-			logger.Warnf("top-level %s is deprecated and will be removed in a future release; move it under [%s] (or [%s])", key, sectionBridge, sectionCommon)
+			l.Warnf("top-level %s is deprecated and will be removed in a future release; move it under [%s] (or [%s])", key, sectionBridge, sectionCommon)
 		}
 	}
 
@@ -748,14 +753,14 @@ func (c *Config) warnConfigOptions() {
 		sectionGoogleChat, sectionRocketChat, sectionSignal, sectionWhatsApp,
 	} {
 		if legacyKey := legacyClientLogLevelKey(section); legacyKey != "" && c.v.IsSet(legacyKey) {
-			logger.Warnf("%s is deprecated and will be removed in a future release; use %s.ClientLogLevel (or [%s]/[%s] ClientLogLevel) instead", legacyKey, section, sectionBridge, sectionCommon)
+			l.Warnf("%s is deprecated and will be removed in a future release; use %s.ClientLogLevel (or [%s]/[%s] ClientLogLevel) instead", legacyKey, section, sectionBridge, sectionCommon)
 		}
 	}
 
 	for _, sharedSec := range [...]string{sectionBridge, sectionCommon} {
 		for _, key := range [...]string{"Restrict", "SkipTLSVerify"} {
 			if c.v.IsSet(sharedSec + "." + key) {
-				logger.Warnf("%s.%s is protocol-specific and ignored under [%s]; set it per protocol section instead", sharedSec, key, sharedSec)
+				l.Warnf("%s.%s is protocol-specific and ignored under [%s]; set it per protocol section instead", sharedSec, key, sharedSec)
 			}
 		}
 	}
@@ -1307,8 +1312,10 @@ func (c *Config) Reload() error {
 	}
 
 	// Only print the reload message if this isn't the initial boot
-	if !isFirstLoad && logger != nil {
-		logger.Info("configuration reloaded")
+	if !isFirstLoad {
+		if l := getLogger(); l != nil {
+			l.Info("configuration reloaded")
+		}
 	}
 
 	// Serialize hook delivery and skip stale generations so concurrent reloads
@@ -1461,12 +1468,12 @@ func (c *Config) applyIncludeConfigs() error {
 }
 
 func SetLogger(l *logrus.Entry) {
-	logger = l
+	logger.Store(l)
 }
 
 func SetLogLevel(level logrus.Level) {
-	if logger != nil {
-		logger.Logger.SetLevel(level)
+	if l := getLogger(); l != nil {
+		l.Logger.SetLevel(level)
 	}
 }
 
@@ -1494,8 +1501,8 @@ func (c *Config) watch() {
 
 	watcher, err := fsnotify.NewWatcher()
 	if err != nil {
-		if logger != nil {
-			logger.WithError(err).Error("config watcher init failed")
+		if l := getLogger(); l != nil {
+			l.WithError(err).Error("config watcher init failed")
 		}
 
 		return
@@ -1515,8 +1522,8 @@ func (c *Config) watch() {
 	if err != nil {
 		_ = watcher.Close()
 
-		if logger != nil {
-			logger.WithError(err).Error("config watcher failed to watch directory")
+		if l := getLogger(); l != nil {
+			l.WithError(err).Error("config watcher failed to watch directory")
 		}
 
 		return
@@ -1586,8 +1593,10 @@ func (c *Config) runWatchLoop(watcher *fsnotify.Watcher, configFile, realConfigF
 
 		timer = time.AfterFunc(500*time.Millisecond, func() {
 			err := c.Reload()
-			if err != nil && logger != nil {
-				logger.WithError(err).Error("config reload failed")
+			if err != nil {
+				if l := getLogger(); l != nil {
+					l.WithError(err).Error("config reload failed")
+				}
 			}
 		})
 	}
@@ -1610,8 +1619,8 @@ func (c *Config) runWatchLoop(watcher *fsnotify.Watcher, configFile, realConfigF
 				return
 			}
 
-			if logger != nil {
-				logger.WithError(err).Error("config watcher error")
+			if l := getLogger(); l != nil {
+				l.WithError(err).Error("config watcher error")
 			}
 		}
 	}

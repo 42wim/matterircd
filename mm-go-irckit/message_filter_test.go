@@ -78,14 +78,14 @@ func mustNoError(t *testing.T, err error) {
 	}
 }
 
-func readSavedChannelTS(t *testing.T, db *bolt.DB, u *User, proto, channelID string) int64 {
+func readSavedChannelTS(t *testing.T, db *bolt.DB, u *User, channelID string) int64 {
 	t.Helper()
 	u.flushLastViewedAt()
 
 	var saved int64
 
 	err := db.View(func(tx *bolt.Tx) error {
-		saved, _ = readSavedSinceFromBuckets(tx.Bucket(u.dbBucketNameFor(proto)), nil, channelID)
+		saved, _ = readSavedSinceFromBuckets(tx.Bucket(u.dbBucketNameFor(serviceMattermost)), nil, channelID)
 		return nil
 	})
 	mustNoError(t, err)
@@ -165,7 +165,7 @@ MessageFilter = [
 	assert.False(t, u.hasDeliveredID("ch-flux", "m-1"))
 	assert.Eventually(t, func() bool { return br.viewedCount("ch-flux") == 1 }, time.Second, 5*time.Millisecond)
 	assert.Equal(t, int64(5000), u.lastEventTime.Load())
-	assert.Equal(t, int64(5000), readSavedChannelTS(t, db, u, serviceMattermost, "ch-flux"))
+	assert.Equal(t, int64(5000), readSavedChannelTS(t, db, u, "ch-flux"))
 
 	// IgnoreCase literal and wildcard-channel regex filter; non-matching text, other user, and channel purpose pass through.
 	for _, tc := range []struct {
@@ -190,9 +190,10 @@ MessageFilter = [
 
 	// Unjoined channel: resolves name only on matching user+text, never auto-joins or marks viewed, advances lastEventTime.
 	br.getChanNameCalls.Store(0)
-	assert.False(t, u.isFilteredChannelMessage(br, br.BridgeConfig(), &bridge.ChannelMessageEvent{
+	filtered, _ := u.isFilteredChannelMessage(br, br.BridgeConfig(), &bridge.ChannelMessageEvent{
 		ChannelID: "ch-never-seen", ChannelType: "O", Sender: alice, Text: "connection is shut down",
-	}, "alice"))
+	}, "alice")
+	assert.False(t, filtered)
 	assert.Zero(t, br.getChanNameCalls.Load())
 
 	assert.True(t, u.handleChannelMessageEvent(br, 0, &bridge.ChannelMessageEvent{
@@ -204,7 +205,31 @@ MessageFilter = [
 	assert.False(t, u.hasJoinedChannel("ch-unjoined"))
 	assert.Zero(t, br.viewedCount("ch-unjoined"))
 	assert.Equal(t, int64(6000), u.lastEventTime.Load())
-	assert.Zero(t, readSavedChannelTS(t, db, u, serviceMattermost, "ch-unjoined"))
+	assert.Zero(t, readSavedChannelTS(t, db, u, "ch-unjoined"))
+
+	// Companion FileEvent for a filtered message is also dropped (no auto-join, no delivery); non-filtered FileEvent delivers.
+	assert.True(t, u.handleFileEvent(br, 0, &bridge.FileEvent{
+		ChannelID: "ch-unjoined", ChannelType: "O", Sender: bot, MessageID: "m-7", CreateAt: 6000,
+		Files: []*bridge.File{{Name: "noise.log", URL: "https://example.invalid/noise.log"}},
+	}))
+	assert.Empty(t, rc.take())
+	assert.False(t, u.hasJoinedChannel("ch-unjoined"))
+
+	assert.True(t, u.handleFileEvent(br, 0, &bridge.FileEvent{
+		ChannelID: "ch-flux", ChannelType: "O", Sender: bot, MessageID: "m-unfiltered-file", CreateAt: 6100,
+		Files: []*bridge.File{{Name: "report.txt", URL: "https://example.invalid/report.txt"}},
+	}))
+	assert.Contains(t, rc.take(), "report.txt")
+
+	// Filtered ChannelMessageEvent with CreateAt == 0 (e.g. reaction) advances saveLastViewedAt without altering lastEventTime.
+	prevLastEvent := u.lastEventTime.Load()
+	assert.True(t, u.handleChannelMessageEvent(br, 0, &bridge.ChannelMessageEvent{
+		ChannelID: "ch-flux", ChannelType: "O", Sender: bot, Text: "connection is shut down", Event: eventReaction, MessageID: "m-react", CreateAt: 0,
+	}))
+	mustNoError(t, u.flushOutboundContext(t.Context()))
+	assert.Empty(t, rc.take())
+	assert.Equal(t, prevLastEvent, u.lastEventTime.Load())
+	assert.Greater(t, readSavedChannelTS(t, db, u, "ch-flux"), int64(5000))
 }
 
 func TestMessageFilterDirectMessages(t *testing.T) {
@@ -238,6 +263,24 @@ MessageFilter = [
 		ChannelID: "dm-bot", Sender: bot, Receiver: me, Text: "\x01ACTION updated topic to: dm-noise\x01", Event: eventDMTopic, MessageID: "dm-3", CreateAt: 7200,
 	}))
 	assert.Contains(t, rc.take(), "updated topic to: dm-noise")
+
+	// Companion FileEvent for a filtered DM is suppressed.
+	assert.True(t, u.handleFileEvent(br, 0, &bridge.FileEvent{
+		ChannelID: "dm-bot", ChannelType: "D", Sender: bot, Receiver: me, MessageID: "dm-1", CreateAt: 7000,
+		Files: []*bridge.File{{Name: "dm-noise.txt", URL: "https://example.invalid/dm-noise.txt"}},
+	}))
+	assert.Empty(t, rc.take())
+
+	// ChannelMessageEvent with ChannelType == "D" uses DM rules (Channel="*" matches; channel-specific does not).
+	assert.True(t, u.handleChannelMessageEvent(br, 0, &bridge.ChannelMessageEvent{
+		ChannelID: "dm-bot", ChannelType: "D", Sender: bot, Text: "automated dm-noise", MessageID: "dm-ch-1", CreateAt: 7300,
+	}))
+	assert.Empty(t, rc.take())
+
+	assert.True(t, u.handleChannelMessageEvent(br, 0, &bridge.ChannelMessageEvent{
+		ChannelID: "dm-only-channel", ChannelType: "D", Sender: bot, Text: "channel-rule via D", MessageID: "dm-ch-2", CreateAt: 7400,
+	}))
+	assert.Contains(t, rc.take(), "channel-rule via D")
 }
 
 func TestMessageFilterReplayAndCommands(t *testing.T) {
@@ -350,7 +393,7 @@ MessageFilter = [
 		assert.Empty(t, rc.take())
 		assert.Empty(t, logBuf.String())
 		assert.Zero(t, br.viewedCount("ch-flux"))
-		assert.Equal(t, int64(9000), readSavedChannelTS(t, db, u, serviceMattermost, "ch-flux"))
+		assert.Equal(t, int64(9000), readSavedChannelTS(t, db, u, "ch-flux"))
 
 		mustNoError(t, os.WriteFile(cfgPath, []byte("[mattermost]\nMessageFilter = []\n"), 0o600))
 		mustNoError(t, u.cfg.Reload())
@@ -361,24 +404,103 @@ MessageFilter = [
 		assert.Contains(t, rc.take(), "connection is shut down")
 	})
 
-	t.Run("Matrix MXID avoids bare localpart collision", func(t *testing.T) {
-		tomlCfg := "[matrix]\nMessageFilter = [{ Channel = \"#alerts\", User = \"@bot:other.example\", Match = \"noise\" }]\n"
-		br := &filterTestBridge{
-			replayTestBridge: replayTestBridge{protocol: serviceMatrix},
-			channelNames:     map[string]string{"!room:home.example": "#alerts"},
+	t.Run("federated users avoid cross-host collision", func(t *testing.T) {
+		for _, tc := range []struct {
+			name    string
+			proto   string
+			tomlCfg string
+			chanID  string
+			chanStr string
+			match   *bridge.UserInfo
+			other   *bridge.UserInfo
+		}{
+			{
+				name:    "matrix MXID",
+				proto:   serviceMatrix,
+				tomlCfg: "[matrix]\nMessageFilter = [{ Channel = \"#alerts\", User = \"@bot:other.example\", Match = \"noise\" }]\n",
+				chanID:  "!room:home.example",
+				chanStr: "#alerts",
+				match:   &bridge.UserInfo{Nick: "bot[other.example]", Username: "bot[other.example]", User: "~bot/other.example", Ident: "bot", Host: "other.example"},
+				other:   &bridge.UserInfo{Nick: "bot", Username: "bot", User: "~bot/home.example", Ident: "bot", Host: "home.example"},
+			},
+			{
+				name:    "mastodon ident@host",
+				proto:   serviceMastodon,
+				tomlCfg: "[mastodon]\nMessageFilter = [{ Channel = \"#mastodon\", User = \"bot@other.social\", Match = \"noise\" }]\n",
+				chanID:  "mastodon",
+				chanStr: "#mastodon",
+				match:   &bridge.UserInfo{Nick: "bot_other", Username: "bot", User: "101", Ident: "bot", Host: "other.social"},
+				other:   &bridge.UserInfo{Nick: "bot_home", Username: "bot", User: "102", Ident: "bot", Host: "home.social"},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				br := &filterTestBridge{
+					replayTestBridge: replayTestBridge{protocol: tc.proto},
+					channelNames:     map[string]string{tc.chanID: tc.chanStr},
+				}
+				u, rc, _, _ := newFilterTestUser(t, tc.tomlCfg, br, tc.chanID)
+
+				assert.True(t, u.handleChannelMessageEvent(br, 0, &bridge.ChannelMessageEvent{
+					ChannelID: tc.chanID, ChannelType: "O", MessageID: "m-1", CreateAt: 1000, Text: "automated noise", Sender: tc.match,
+				}))
+				assert.Empty(t, rc.take())
+
+				assert.True(t, u.handleChannelMessageEvent(br, 0, &bridge.ChannelMessageEvent{
+					ChannelID: tc.chanID, ChannelType: "O", MessageID: "m-2", CreateAt: 2000, Text: "automated noise", Sender: tc.other,
+				}))
+				assert.Contains(t, rc.take(), "automated noise")
+			})
 		}
-		u, rc, _, _ := newFilterTestUser(t, tomlCfg, br, "!room:home.example")
+	})
+
+	t.Run("synthetic system messages exempt and unjoined LogExcludeChannels suppresses filter debug log", func(t *testing.T) {
+		tomlCfg := `[msteams]
+LogExcludeChannels = ["#noisy-feed"]
+MessageFilter = [
+  { Channel = "#noisy-feed", User = "*", Match = "spam" },
+  { Channel = "#alerts", User = "*", Match = "spam" },
+]
+`
+		br := &filterTestBridge{
+			replayTestBridge: replayTestBridge{protocol: serviceMsTeams},
+			channelNames: map[string]string{
+				"ch-noisy":      "#noisy-feed",
+				"ch-alerts":     "#alerts",
+				"ch-prefixed":   "#mainteam/alerts",
+				"ch-other-team": "#otherteam/alerts",
+			},
+		}
+		u, rc, _, _ := newFilterTestUser(t, tomlCfg, br, "ch-alerts")
+		logBuf := setupTraceLogBuffer(t)
+
+		// Unjoined channel in LogExcludeChannels suppresses Filtering debug log even when bridge lacks IsLogExcludedChannelID.
+		assert.True(t, u.handleChannelMessageEvent(br, 0, &bridge.ChannelMessageEvent{
+			ChannelID: "ch-noisy", ChannelType: "O", Sender: &bridge.UserInfo{Nick: "bot", User: "u-bot"},
+			Text: "spam alert", MessageID: "m-log-1", CreateAt: 1000,
+		}))
+		assert.Empty(t, rc.take())
+		assert.Empty(t, logBuf.String())
+
+		// Synthetic system messages are exempt from User="*", while real users named "system" are still filtered.
+		assert.True(t, u.handleChannelMessageEvent(br, 0, &bridge.ChannelMessageEvent{
+			ChannelID: "ch-alerts", ChannelType: "O", Sender: &bridge.UserInfo{Nick: systemUser},
+			Text: "channel renamed to spam", MessageID: "m-sys-1", CreateAt: 1100,
+		}))
+		assert.Contains(t, rc.take(), "channel renamed to spam")
 
 		assert.True(t, u.handleChannelMessageEvent(br, 0, &bridge.ChannelMessageEvent{
-			ChannelID: "!room:home.example", ChannelType: "O", MessageID: "ev-1", CreateAt: 1000, Text: "automated noise",
-			Sender: &bridge.UserInfo{Nick: "bot[other.example]", Username: "bot[other.example]", User: "~bot/other.example", Ident: "bot", Host: "other.example"},
+			ChannelID: "ch-alerts", ChannelType: "O", Sender: &bridge.UserInfo{Nick: systemUser, User: "u-real-system"},
+			Text: "spam from real user", MessageID: "m-sys-2", CreateAt: 1200,
 		}))
 		assert.Empty(t, rc.take())
 
-		assert.True(t, u.handleChannelMessageEvent(br, 0, &bridge.ChannelMessageEvent{
-			ChannelID: "!room:home.example", ChannelType: "O", MessageID: "ev-2", CreateAt: 2000, Text: "automated noise",
-			Sender: &bridge.UserInfo{Nick: "bot", Username: "bot", User: "~bot/home.example", Ident: "bot", Host: "home.example"},
-		}))
-		assert.Contains(t, rc.take(), "automated noise")
+		// Team-prefixed channels on replay do not match bare "#alerts" (PrefixMainTeam or secondary team).
+		var keysBuf [3]string
+
+		prefixedKeys := u.replayFilterChannelKeys(t.Context(), br, &bridge.ChannelInfo{ID: "ch-prefixed", Name: "alerts", TeamID: testBridgeTeam}, &keysBuf)
+		assert.False(t, br.BridgeConfig().MatchesMessageFilter(false, prefixedKeys, []string{"bot"}, "spam"))
+
+		otherTeamKeys := u.replayFilterChannelKeys(t.Context(), br, &bridge.ChannelInfo{ID: "ch-other-team", Name: "alerts", TeamID: "otherteam"}, &keysBuf)
+		assert.False(t, br.BridgeConfig().MatchesMessageFilter(false, otherTeamKeys, []string{"bot"}, "spam"))
 	})
 }

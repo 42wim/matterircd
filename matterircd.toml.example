@@ -399,7 +399,7 @@ gops = false
 #LogExcludeChannels = ["#is-flux-notifications"]
 
 # Suppress incoming live messages and history replay matching any rule (SCROLLBACK, SEARCH,
-# DETAILS, SUMMARIZE, channel purpose, and DM topic updates are not filtered).
+# DETAILS, SUMMARIZE, system messages, channel purpose, and DM topic updates are not filtered).
 # Each rule requires non-empty Channel ("*" matches any channel and DMs; specific channels never
 # match DMs), User (case-insensitive nick/username/user ID/MXID/ident@host, or "*"), and Match
 # (literal case-sensitive substring by default, or "*" when Regex = false; optional IgnoreCase

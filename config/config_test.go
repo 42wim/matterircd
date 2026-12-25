@@ -298,17 +298,36 @@ func loadTestTOML(t *testing.T, content string) (*Config, string) {
 	return cfg, cfgPath
 }
 
-func captureConfigLogs(t *testing.T) *bytes.Buffer {
+type lockedLogBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *lockedLogBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	return b.buf.Write(p)
+}
+
+func (b *lockedLogBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	return b.buf.String()
+}
+
+func captureConfigLogs(t *testing.T) *lockedLogBuffer {
 	t.Helper()
 
-	prev := logger
-	buf := &bytes.Buffer{}
+	prev := getLogger()
+	buf := &lockedLogBuffer{}
 	l := logrus.New()
 	l.SetOutput(buf)
 	l.SetLevel(logrus.WarnLevel)
-	logger = logrus.NewEntry(l)
+	SetLogger(logrus.NewEntry(l))
 
-	t.Cleanup(func() { logger = prev })
+	t.Cleanup(func() { SetLogger(prev) })
 
 	return buf
 }
