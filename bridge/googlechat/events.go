@@ -1258,10 +1258,14 @@ func (g *GoogleChat) isLogExcludedChannel(convID string) bool {
 		return false
 	}
 
-	var displayName string
+	var (
+		conv        *googlechatclient.Conversation
+		displayName string
+	)
 
 	if g.gc != nil {
-		if conv := g.gc.GetChannel(convID); conv != nil {
+		conv = g.gc.GetChannel(convID)
+		if conv != nil {
 			if conv.Type == googlechatclient.ConversationDM || conv.Type == googlechatclient.ConversationSelfNote {
 				return false
 			}
@@ -1270,7 +1274,26 @@ func (g *GoogleChat) isLogExcludedChannel(convID string) bool {
 		}
 	}
 
-	return brCfg.IsLogExcludedChannel(convID, g.ircChannelName(convID), displayName)
+	ircName := g.cachedIRCChannelName(convID, conv)
+
+	return brCfg.IsLogExcludedChannel(convID, ircName, displayName)
+}
+
+func (g *GoogleChat) cachedIRCChannelName(convID string, conv *googlechatclient.Conversation) string {
+	g.namesMu.RLock()
+
+	ircName := g.chanByID[convID]
+	if ircName == "" && conv != nil {
+		ircName = g.baseChannelNameLocked(conv)
+	}
+
+	g.namesMu.RUnlock()
+
+	if len(ircName) > maxIRCChannelNameLen {
+		ircName = strings.TrimRight(truncateUTF8(ircName, maxIRCChannelNameLen), "-_.")
+	}
+
+	return ircName
 }
 
 func (g *GoogleChat) isDMConversation(convID string) bool {

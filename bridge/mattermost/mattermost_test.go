@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -2316,4 +2317,83 @@ LogExcludeChannels = ["#town-square"]
 		_ = m.formatMessage(t.Context(), excludedReply, eventType, entry)
 		assert.Contains(t, logBuf.String(), "Found saved reply for parent post root-1", eventType)
 	}
+}
+
+func TestMattermostLogExcludeFollowUpFixes(t *testing.T) {
+	m, logBuf, entry := newMattermostExclusionFixture(t, `
+EnableTyping = true
+
+[mattermost]
+LogExcludeUsers = ["me", "is-flux-bot"]
+LogExcludeChannels = ["#town-square"]
+`)
+	m.mc.UpdateUser(&model.User{Id: "me000000000000000000000000", Username: "me"})
+
+	prevLogger := logger
+	logger = entry
+
+	t.Cleanup(func() {
+		logger = prevLogger
+	})
+
+	// 1. broadcast.UserId (recipient) must NOT suppress events when data["user_id"] is present and non-excluded.
+	for _, evType := range []model.WebsocketEventType{
+		model.WebsocketEventStatusChange,
+		model.WebsocketEventTyping,
+		model.WebsocketEventLeaveTeam,
+		model.WebsocketEventUserRemoved,
+	} {
+		raw := model.NewWebSocketEvent(evType, "team-other", "ch000000000000000000000002", "me000000000000000000000000", nil, "")
+		raw.Add("user_id", "11111111111111111111111111")
+		assert.False(t, m.isLogExcludedWsMessageWithUser(t.Context(), &matterclient.Message{Raw: raw}, wsUserSummary{}), evType)
+	}
+
+	// Empty data["user_id"] still falls back to broadcast.UserId for actor-less events.
+	fallbackRaw := model.NewWebSocketEvent(model.WebsocketEventTyping, "team-other", "ch000000000000000000000002", "me000000000000000000000000", nil, "")
+	assert.True(t, m.isLogExcludedWsMessageWithUser(t.Context(), &matterclient.Message{Raw: fallbackRaw}, wsUserSummary{}))
+
+	// 2. formatMessage with nil data or nil logger (plain, cached reply, and uncached reply) must not panic;
+	// nil receiver mainTeamID must not panic.
+	assert.Empty(t, m.formatMessage(t.Context(), nil, "posted", nil))
+
+	plainPost := &model.Post{Id: "p-plain", ChannelId: "ch000000000000000000000002", UserId: "11111111111111111111111111", Message: "hello"}
+	assert.Equal(t, "hello", m.formatMessage(t.Context(), plainPost, "posted", nil))
+
+	cachedReplyPost := &model.Post{Id: "p-reply-nil", ChannelId: "ch000000000000000000000002", UserId: "11111111111111111111111111", RootId: "root-1", Message: "reply"}
+	assert.Contains(t, m.formatMessage(t.Context(), cachedReplyPost, "posted", nil), "reply")
+
+	uncachedReplyPost := &model.Post{Id: "p-reply-miss", ChannelId: "ch000000000000000000000002", UserId: "11111111111111111111111111", RootId: "missing-root", Message: "reply"}
+	assert.Equal(t, "reply", m.formatMessage(t.Context(), uncachedReplyPost, "posted", nil))
+
+	var nilMM *Mattermost
+	assert.Empty(t, nilMM.mainTeamID())
+
+	// 3. Replaying a webhook override_username reply post with an uncached p.UserId must stay cache-only
+	// and never issue a blocking REST GET /api/v4/users/{id} call.
+	var userHits atomic.Int32
+
+	hitSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/api/v4/users/") {
+			userHits.Add(1)
+		}
+
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer hitSrv.Close()
+
+	m.mc.Client = model.NewAPIv4Client(hitSrv.URL)
+
+	logBuf.Reset()
+
+	replayPost := &model.Post{
+		Id:        "p-hook-replay",
+		ChannelId: "ch000000000000000000000002",
+		UserId:    "uncached000000000000000001",
+		RootId:    "root-1",
+		Message:   "webhook reply",
+		Props:     model.StringInterface{"override_username": "deploybot"},
+	}
+	ev := m.postToEvent(t.Context(), replayPost, eventTypeReplay, &postBatchCache{})
+	assert.NotNil(t, ev)
+	assert.Zero(t, userHits.Load())
 }

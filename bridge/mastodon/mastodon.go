@@ -870,19 +870,21 @@ func (m *Mastodon) isLogExcludedConversation(conv *mastodon.Conversation) bool {
 func (m *Mastodon) isLogExcludedEvent(event mastodon.Event) bool {
 	switch ev := event.(type) {
 	case *mastodon.UpdateEvent:
-		if ev.Status != nil {
+		if ev != nil && ev.Status != nil {
 			return m.isLogExcludedAccount(&ev.Status.Account) || m.isLogExcludedChannel("mastodon")
 		}
 	case *mastodon.UpdateEditEvent:
-		if ev.Status != nil {
+		if ev != nil && ev.Status != nil {
 			return m.isLogExcludedAccount(&ev.Status.Account) || m.isLogExcludedChannel("mastodon")
 		}
 	case *mastodon.NotificationEvent:
-		if ev.Notification != nil {
+		if ev != nil && ev.Notification != nil {
 			return m.isLogExcludedAccount(&ev.Notification.Account)
 		}
 	case *mastodon.ConversationEvent:
-		return m.isLogExcludedConversation(ev.Conversation)
+		if ev != nil {
+			return m.isLogExcludedConversation(ev.Conversation)
+		}
 	}
 
 	return false

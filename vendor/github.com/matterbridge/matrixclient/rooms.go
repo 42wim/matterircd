@@ -96,6 +96,36 @@ func (c *Client) Room(roomID id.RoomID) (RoomInfo, bool) {
 	}, true
 }
 
+// GetCachedRoomName returns the cached IRC channel display name for any known
+// non-invited, non-left room (including DMs) without mutating room listing or
+// reporting state or launching background room-name healing.
+func (c *Client) GetCachedRoomName(roomID id.RoomID) (string, bool) {
+	if c == nil || roomID == "" {
+		return "", false
+	}
+
+	c.RLock()
+	defer c.RUnlock()
+
+	if _, invited := c.invitations[roomID]; invited {
+		return "", false
+	}
+
+	if _, left := c.leftRooms[roomID]; left {
+		return "", false
+	}
+
+	ch, ok := c.channels[roomID]
+	if !ok || ch == nil {
+		return "", false
+	}
+
+	ch.RLock()
+	defer ch.RUnlock()
+
+	return c.displayNameLocked(roomID, ch), true
+}
+
 // RoomUsers returns the users of a room. The cached members are used when
 // known, otherwise the joined members are fetched from the homeserver.
 func (c *Client) RoomUsers(ctx context.Context, roomID id.RoomID) ([]id.UserID, error) {

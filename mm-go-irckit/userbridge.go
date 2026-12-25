@@ -1140,9 +1140,16 @@ func (u *User) handleDirectMessageEvent(br bridge.Bridger, sessionGen uint64, ev
 	dmKey := cmp.Or(event.ChannelID, prefixUser)
 	isNewPost := isNewPostEvent(event.Event)
 	brCfg := br.BridgeConfig()
-	nick := u.sanitizeUserNick(event.Sender)
 	debugEnabled := logger.Logger.IsLevelEnabled(logrus.DebugLevel)
-	dmLogExcluded := debugEnabled && u.isLogExcludedSenderFor(br, brCfg, event.Sender, nick, nil)
+	wantFilter := event.Event != eventDMTopic && brCfg.HasMessageFilters()
+	wantExclude := debugEnabled && brCfg.HasLogExcludeUsers()
+
+	nick := ""
+	if wantFilter || wantExclude {
+		nick = sanitizeUserNickFor(br, event.Sender)
+	}
+
+	dmLogExcluded := wantExclude && u.isLogExcludedSenderFor(br, brCfg, event.Sender, nick, nil)
 
 	if isNewPost && event.MessageID != "" && u.hasDeliveredID(dmKey, event.MessageID) {
 		if !dmLogExcluded {
@@ -1199,7 +1206,7 @@ func (u *User) handleDirectMessageEvent(br bridge.Bridger, sessionGen uint64, ev
 			text = strings.Replace(text, blockQuoteCharDefault, blockQuoteChar, 1)
 		}
 
-		text, prefix, suffix, showContext, maxlen = u.handleMessageThreadContextLogged(brCfg, dmKey, event.MessageID, event.ParentID, event.Event, text, dmLogExcluded)
+		text, prefix, suffix, showContext, maxlen = u.handleMessageThreadContextLogged(br, brCfg, dmKey, event.MessageID, event.ParentID, event.Event, text, dmLogExcluded)
 	}
 
 	trimmedBlockQuoteDefault := strings.TrimSpace(blockQuoteCharDefault)
@@ -1650,7 +1657,7 @@ func (u *User) getMessageChannelUser(br bridge.Bridger, channelID string, sender
 	// if it's another user, let them join
 	if ghost != nil && !ghost.Me && !ch.HasUser(ghost) {
 		if br != nil && br.Protocol() != serviceMastodon {
-			if logger.Logger.IsLevelEnabled(logrus.TraceLevel) && !isLogExcludedUserInfoForProtocol(br.Protocol(), br.BridgeConfig(), sender) {
+			if logger.Logger.IsLevelEnabled(logrus.TraceLevel) && !u.isLogExcludedSenderFor(br, br.BridgeConfig(), sender, ghost.getNick(), ghost) {
 				logger.Tracef("User %s is not in channel %s. Joining now", ghost.getNick(), ch.String())
 			}
 
@@ -1712,10 +1719,10 @@ func (u *User) handleChannelMessageEvent(br bridge.Bridger, sessionGen uint64, e
 		CHANNEL_DIRECT                 = "D"
 		CHANNEL_GROUP                  = "G"
 	*/
-	nick := u.sanitizeUserNick(event.Sender)
+	nick := sanitizeUserNickFor(br, event.Sender)
 
 	if filtered, resolvedChan := u.isFilteredChannelMessage(br, brCfg, event, nick); filtered {
-		if debugEnabled && !chanMsgLogExcluded && !u.isLogExcludedSenderFor(br, brCfg, event.Sender, nick, nil) &&
+		if debugEnabled && !chanMsgLogExcluded &&
 			(event.ChannelType == "D" || isSystemChannelMessage(event) || !brCfg.IsLogExcludedChannel(resolvedChan)) {
 			logger.Debugf("Filtering channel message from %s in %s", nick, event.ChannelID)
 		}
@@ -1727,6 +1734,12 @@ func (u *User) handleChannelMessageEvent(br bridge.Bridger, sessionGen uint64, e
 	}
 
 	ch, ghost := u.getMessageChannelUser(br, event.ChannelID, event.Sender)
+
+	if event.ChannelType != "D" && ch.ID() == "&messages" && brCfg.ShowOnlyJoined { //nolint:goconst
+		u.updateLastEventTimeAfterFlush(sessionGen, event.CreateAt)
+
+		return true
+	}
 
 	if debugEnabled && !chanMsgLogExcluded {
 		chanMsgLogExcluded = u.isLogExcludedResolvedChannelMsg(br, brCfg, event, ch, nick, ghost)
@@ -1752,13 +1765,7 @@ func (u *User) handleChannelMessageEvent(br bridge.Bridger, sessionGen uint64, e
 		senderPrefix = &irc.Prefix{Name: nick, User: nick, Host: u.Srv.Name()}
 	}
 
-	if event.ChannelType != "D" && ch.ID() == "&messages" { //nolint:goconst
-		if brCfg.ShowOnlyJoined {
-			u.updateLastEventTimeAfterFlush(sessionGen, event.CreateAt)
-
-			return true
-		}
-
+	if event.ChannelType != "D" && ch.ID() == "&messages" {
 		nick += "/" + u.Srv.Channel(event.ChannelID).String()
 		// The decorated nick isn't a user, so it has no WHOIS identity to match.
 		senderPrefix = &irc.Prefix{Name: nick, User: nick, Host: u.Srv.Name()}
@@ -1811,7 +1818,7 @@ func (u *User) handleChannelMessageEvent(br bridge.Bridger, sessionGen uint64, e
 			u.setMsgLastRecv(event.ChannelID, event.MessageID, event.ParentID)
 		}
 
-		text, prefix, suffix, showContext, maxlen = u.handleMessageThreadContextLogged(brCfg, event.ChannelID, event.MessageID, event.ParentID, event.Event, text, chanMsgLogExcluded)
+		text, prefix, suffix, showContext, maxlen = u.handleMessageThreadContextLogged(br, brCfg, event.ChannelID, event.MessageID, event.ParentID, event.Event, text, chanMsgLogExcluded)
 	}
 
 	trimmedBlockQuoteDefault := strings.TrimSpace(blockQuoteCharDefault)
@@ -2043,8 +2050,8 @@ func (u *User) handleFileEvent(br bridge.Bridger, sessionGen uint64, event *brid
 	}()
 
 	debugEnabled := logger.Logger.IsLevelEnabled(logrus.DebugLevel)
-	fileLogExcluded := debugEnabled && (u.isLogExcludedSenderFor(br, brCfg, event.Sender, u.sanitizeUserNick(event.Sender), ghost) ||
-		(event.ChannelType != "D" && !isSystemSender(event.Sender) && u.isLogExcludedChannelIDFor(br, brCfg, event.ChannelID)))
+	fileLogExcluded := debugEnabled && (u.isLogExcludedSenderFor(br, brCfg, event.Sender, "", ghost) ||
+		u.isLogExcludedResolvedChannel(br, brCfg, event.ChannelType, event.ChannelID, ch, isSystemSender(event.Sender)))
 
 	for _, f := range event.Files {
 		if f == nil {
@@ -2073,7 +2080,7 @@ func (u *User) handleFileEvent(br bridge.Bridger, sessionGen uint64, event *brid
 				return false
 			}
 		default:
-			from := u.sanitizeUserNick(event.Sender)
+			from := sanitizeUserNickFor(br, event.Sender)
 
 			var prefix *irc.Prefix
 
@@ -4326,7 +4333,7 @@ func (u *User) replayHistoryEvents(ctx context.Context, br bridge.Bridger, brcha
 		// Extract attributes dynamically based on the event payload type
 		switch e := event.Data.(type) {
 		case *bridge.ChannelMessageEvent:
-			nick = u.sanitizeUserNick(e.Sender)
+			nick = sanitizeUserNickFor(br, e.Sender)
 			if e.Event != eventChannelPurpose && u.matchesMessageFilter(br, brCfg, isDMReplay || e.ChannelType == "D", replayFilterChans, e.Sender, nick, e.Text) {
 				continue
 			}
@@ -4343,7 +4350,7 @@ func (u *User) replayHistoryEvents(ctx context.Context, br bridge.Bridger, brcha
 				u.setMsgLastRecv(brchannel.ID, e.MessageID, e.ParentID)
 			}
 		case *bridge.DirectMessageEvent:
-			nick = u.sanitizeUserNick(e.Sender)
+			nick = sanitizeUserNickFor(br, e.Sender)
 			if e.Event != eventDMTopic && u.matchesMessageFilter(br, brCfg, true, nil, e.Sender, nick, e.Text) {
 				continue
 			}
@@ -5557,7 +5564,7 @@ func matrixMXIDFromUser(user string) string {
 }
 
 func isLogExcludedGhost(protocol string, brCfg *config.BridgeConfig, nick, username, user, ident, host string) bool {
-	if !brCfg.HasLogExcludeUsers() {
+	if !brCfg.HasLogExcludeUsers() || (user == "" && strings.EqualFold(nick, systemUser)) || host == serviceName {
 		return false
 	}
 
@@ -5592,8 +5599,8 @@ func (u *User) isLogExcludedChannelIDFor(br bridge.Bridger, brCfg *config.Bridge
 	}
 
 	if u != nil && u.Srv != nil {
-		if ch, ok := u.Srv.HasChannel(channelID); ok && ch != nil {
-			return brCfg.IsLogExcludedChannel(ch.String())
+		if ch, ok := u.Srv.HasChannel(channelID); ok && ch != nil && brCfg.IsLogExcludedChannel(ch.String()) {
+			return true
 		}
 	}
 
@@ -5605,7 +5612,7 @@ func (u *User) isLogExcludedChannelIDFor(br bridge.Bridger, brCfg *config.Bridge
 }
 
 func isSystemSender(info *bridge.UserInfo) bool {
-	return info != nil && strings.EqualFold(info.Nick, systemUser)
+	return info != nil && info.User == "" && strings.EqualFold(info.Nick, systemUser)
 }
 
 func isSystemChannelMessage(event *bridge.ChannelMessageEvent) bool {
@@ -5616,14 +5623,32 @@ func isSystemChannelMessage(event *bridge.ChannelMessageEvent) bool {
 	return event.Event == eventChannelPurpose || isSystemSender(event.Sender)
 }
 
+func (u *User) resolveGhostForLogExclude(sender *bridge.UserInfo, ghost *User) *User {
+	if ghost != nil {
+		return ghost
+	}
+
+	if sender != nil && sender.User != "" && u != nil && u.Srv != nil {
+		found, _ := u.Srv.HasUserID(sender.User)
+
+		return found
+	}
+
+	return nil
+}
+
 func (u *User) isLogExcludedSenderFor(br bridge.Bridger, brCfg *config.BridgeConfig, sender *bridge.UserInfo, sanitizedNick string, ghost *User) bool {
-	if !brCfg.HasLogExcludeUsers() {
+	if !brCfg.HasLogExcludeUsers() || isSystemSender(sender) || (sender != nil && sender.Host == serviceName) {
 		return false
 	}
 
 	proto := bridgeProtocolOf(br)
 	if isLogExcludedUserInfoForProtocol(proto, brCfg, sender) {
 		return true
+	}
+
+	if sanitizedNick == "" && sender != nil {
+		sanitizedNick = sanitizeUserNickFor(br, sender)
 	}
 
 	if sanitizedNick != "" && !strings.EqualFold(sanitizedNick, systemUser) && brCfg.IsLogExcludedUser(sanitizedNick) {
@@ -5634,11 +5659,27 @@ func (u *User) isLogExcludedSenderFor(br bridge.Bridger, brCfg *config.BridgeCon
 		return u.isLogExcludedGhostUser(proto, brCfg)
 	}
 
-	if ghost != nil {
-		return ghost.isLogExcludedGhostUser(proto, brCfg)
+	if resolved := u.resolveGhostForLogExclude(sender, ghost); resolved != nil {
+		return resolved.isLogExcludedGhostUser(proto, brCfg)
 	}
 
 	return false
+}
+
+func (u *User) isLogExcludedResolvedChannel(br bridge.Bridger, brCfg *config.BridgeConfig, channelType, channelID string, ch Channel, isSystem bool) bool {
+	if channelType == "D" || isSystem || !brCfg.HasLogExcludeChannels() {
+		return false
+	}
+
+	if u.isLogExcludedChannelIDFor(br, brCfg, channelID) {
+		return true
+	}
+
+	if ch == nil || ch.ID() == "&messages" {
+		return false
+	}
+
+	return brCfg.IsLogExcludedChannel(ch.String())
 }
 
 func (u *User) isLogExcludedResolvedChannelMsg(br bridge.Bridger, brCfg *config.BridgeConfig, event *bridge.ChannelMessageEvent, ch Channel, nick string, ghost *User) bool {
@@ -5646,15 +5687,7 @@ func (u *User) isLogExcludedResolvedChannelMsg(br bridge.Bridger, brCfg *config.
 		return true
 	}
 
-	if event.ChannelType == "D" || isSystemChannelMessage(event) || !brCfg.HasLogExcludeChannels() {
-		return false
-	}
-
-	if ch.ID() == "&messages" {
-		return !brCfg.ShowOnlyJoined && brCfg.IsLogExcludedChannel(u.Srv.Channel(event.ChannelID).String())
-	}
-
-	return brCfg.IsLogExcludedChannel(ch.String())
+	return u.isLogExcludedResolvedChannel(br, brCfg, event.ChannelType, event.ChannelID, ch, isSystemChannelMessage(event))
 }
 
 func (u *User) logHiddenReaction(br bridge.Bridger, sender *bridge.UserInfo, channelType, channelID, text, reaction string) {
@@ -5668,7 +5701,7 @@ func (u *User) isLogExcludedChannelMessageFor(br bridge.Bridger, brCfg *config.B
 		return false
 	}
 
-	if isLogExcludedUserInfoForProtocol(bridgeProtocolOf(br), brCfg, event.Sender) {
+	if u.isLogExcludedSenderFor(br, brCfg, event.Sender, "", nil) {
 		return true
 	}
 
@@ -5676,7 +5709,7 @@ func (u *User) isLogExcludedChannelMessageFor(br bridge.Bridger, brCfg *config.B
 }
 
 func (u *User) isLogExcludedChannelSender(br bridge.Bridger, brCfg *config.BridgeConfig, sender *bridge.UserInfo, channelType, channelID string) bool {
-	if isLogExcludedUserInfoForProtocol(bridgeProtocolOf(br), brCfg, sender) {
+	if u.isLogExcludedSenderFor(br, brCfg, sender, "", nil) {
 		return true
 	}
 
@@ -5710,7 +5743,7 @@ func bridgeConfigOf(br bridge.Bridger) *config.BridgeConfig {
 }
 
 func isLogExcludedUserInfoForProtocol(protocol string, brCfg *config.BridgeConfig, info *bridge.UserInfo) bool {
-	if !brCfg.HasLogExcludeUsers() || info == nil {
+	if !brCfg.HasLogExcludeUsers() || info == nil || isSystemSender(info) || info.Host == serviceName {
 		return false
 	}
 
@@ -5749,12 +5782,12 @@ func (u *User) isLogExcludedUserIDFor(br bridge.Bridger, brCfg *config.BridgeCon
 	return false
 }
 
-func isLogExcludedMembershipUsers(protocol string, brCfg *config.BridgeConfig, actor *bridge.UserInfo, members []*bridge.UserInfo) bool {
+func (u *User) isLogExcludedMembershipUsers(br bridge.Bridger, brCfg *config.BridgeConfig, actor *bridge.UserInfo, members []*bridge.UserInfo) bool {
 	if !brCfg.HasLogExcludeUsers() {
 		return false
 	}
 
-	if isLogExcludedUserInfoForProtocol(protocol, brCfg, actor) {
+	if u.isLogExcludedSenderFor(br, brCfg, actor, "", nil) {
 		return true
 	}
 
@@ -5769,7 +5802,7 @@ func isLogExcludedMembershipUsers(protocol string, brCfg *config.BridgeConfig, a
 			continue
 		}
 
-		if !isLogExcludedUserInfoForProtocol(protocol, brCfg, member) {
+		if !u.isLogExcludedSenderFor(br, brCfg, member, "", nil) {
 			return false
 		}
 
@@ -5783,36 +5816,58 @@ func (u *User) isLogExcludedBridgeEvent(brCfg *config.BridgeConfig, event *bridg
 	return u.isLogExcludedBridgeEventFor(u.currentBridgeLockFree(), brCfg, event)
 }
 
+func (u *User) isLogExcludedChannelEventFor(br bridge.Bridger, brCfg *config.BridgeConfig, data any) (bool, bool) {
+	switch e := data.(type) {
+	case *bridge.FileEvent:
+		return e != nil && u.isLogExcludedChannelSender(br, brCfg, e.Sender, e.ChannelType, e.ChannelID), true
+	case *bridge.ReactionAddEvent:
+		return e != nil && u.isLogExcludedChannelSender(br, brCfg, e.Sender, e.ChannelType, e.ChannelID), true
+	case *bridge.ReactionRemoveEvent:
+		return e != nil && u.isLogExcludedChannelSender(br, brCfg, e.Sender, e.ChannelType, e.ChannelID), true
+	case *bridge.TypingEvent:
+		return e != nil && u.isLogExcludedChannelSender(br, brCfg, e.Sender, e.ChannelType, e.ChannelID), true
+	default:
+		return false, false
+	}
+}
+
+func (u *User) isLogExcludedUserEventFor(br bridge.Bridger, brCfg *config.BridgeConfig, data any) (bool, bool) {
+	switch e := data.(type) {
+	case *bridge.ChannelAddEvent:
+		return e != nil && u.isLogExcludedMembershipUsers(br, brCfg, e.Adder, e.Added), true
+	case *bridge.ChannelRemoveEvent:
+		return e != nil && u.isLogExcludedMembershipUsers(br, brCfg, e.Remover, e.Removed), true
+	case *bridge.UserUpdateEvent:
+		return e != nil && u.isLogExcludedSenderFor(br, brCfg, e.User, "", nil), true
+	case *bridge.StatusChangeEvent:
+		return e != nil && u.isLogExcludedUserIDFor(br, brCfg, e.UserID), true
+	case *bridge.ChannelTopicEvent:
+		return e != nil && u.isLogExcludedUserIDFor(br, brCfg, e.UserID), true
+	default:
+		return false, false
+	}
+}
+
 func (u *User) isLogExcludedBridgeEventFor(br bridge.Bridger, brCfg *config.BridgeConfig, event *bridge.Event) bool {
 	if (!brCfg.HasLogExcludeUsers() && !brCfg.HasLogExcludeChannels()) || event == nil {
 		return false
 	}
 
-	proto := bridgeProtocolOf(br)
+	if excluded, handled := u.isLogExcludedChannelEventFor(br, brCfg, event.Data); handled {
+		return excluded
+	}
+
+	if excluded, handled := u.isLogExcludedUserEventFor(br, brCfg, event.Data); handled {
+		return excluded
+	}
 
 	switch e := event.Data.(type) {
 	case *bridge.ChannelMessageEvent:
 		return u.isLogExcludedChannelMessageFor(br, brCfg, e)
 	case *bridge.DirectMessageEvent:
-		return isLogExcludedUserInfoForProtocol(proto, brCfg, e.Sender)
-	case *bridge.FileEvent:
-		return u.isLogExcludedChannelSender(br, brCfg, e.Sender, e.ChannelType, e.ChannelID)
-	case *bridge.ReactionAddEvent:
-		return u.isLogExcludedChannelSender(br, brCfg, e.Sender, e.ChannelType, e.ChannelID)
-	case *bridge.ReactionRemoveEvent:
-		return u.isLogExcludedChannelSender(br, brCfg, e.Sender, e.ChannelType, e.ChannelID)
-	case *bridge.TypingEvent:
-		return u.isLogExcludedChannelSender(br, brCfg, e.Sender, e.ChannelType, e.ChannelID)
-	case *bridge.ChannelAddEvent:
-		return isLogExcludedMembershipUsers(proto, brCfg, e.Adder, e.Added)
-	case *bridge.ChannelRemoveEvent:
-		return isLogExcludedMembershipUsers(proto, brCfg, e.Remover, e.Removed)
-	case *bridge.UserUpdateEvent:
-		return isLogExcludedUserInfoForProtocol(proto, brCfg, e.User)
-	case *bridge.StatusChangeEvent:
-		return u.isLogExcludedUserIDFor(br, brCfg, e.UserID)
-	case *bridge.ChannelTopicEvent:
-		return u.isLogExcludedUserIDFor(br, brCfg, e.UserID)
+		return e != nil && u.isLogExcludedSenderFor(br, brCfg, e.Sender, "", nil)
+	case *bridge.ChannelInviteEvent:
+		return e != nil && u.isLogExcludedSenderFor(br, brCfg, e.Inviter, "", nil)
 	default:
 		return false
 	}
@@ -6769,15 +6824,19 @@ func (u *User) maxLineLength() int {
 }
 
 func (u *User) handleMessageThreadContext(brCfg *config.BridgeConfig, channelID, messageID, parentID, event, text string) (string, string, string, bool, int) {
-	return u.handleMessageThreadContextLogged(brCfg, channelID, messageID, parentID, event, text, false)
+	var br bridge.Bridger
+	if brCfg.PrefixContext || brCfg.SuffixContext {
+		br = u.currentBridge()
+	}
+
+	return u.handleMessageThreadContextLogged(br, brCfg, channelID, messageID, parentID, event, text, false)
 }
 
-func (u *User) handleMessageThreadContextLogged(brCfg *config.BridgeConfig, channelID, messageID, parentID, event, text string, logExcluded bool) (string, string, string, bool, int) {
+func (u *User) handleMessageThreadContextLogged(br bridge.Bridger, brCfg *config.BridgeConfig, channelID, messageID, parentID, event, text string, logExcluded bool) (string, string, string, bool, int) {
 	prefix := ""
 	suffix := ""
 	maxlen := u.maxLineLength()
 	showContext := false
-	br := u.currentBridge()
 
 	newText := text
 	switch {

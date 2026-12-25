@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/42wim/matterircd/bridge"
@@ -572,4 +573,34 @@ LogExcludeChannels = ["#noisy-space"]
 	g.handleTyping(&googlechatclient.Message{Channel: "space/ops", UserID: "u-alice", Username: "Alice"})
 	assert.Len(t, evCh, 1)
 	<-evCh
+
+	// IsLogExcludedChannelID matches cached Space name and channel ID read-only without rebuilding chanByID.
+	assert.True(t, g.IsLogExcludedChannelID("space/noisy"))
+	assert.False(t, g.IsLogExcludedChannelID("space/ops"))
+	assert.False(t, g.IsLogExcludedChannelID("space/uncached"))
+
+	// cachedIRCChannelName falls back to sanitized/truncated DisplayName and unnamed group member slugs
+	// read-only without populating chanByID.
+	longDisplay := "Very Long Space Name " + strings.Repeat("alerts-", 15)
+	longName := g.cachedIRCChannelName("space/long", &googlechatclient.Conversation{
+		ID:          "space/long",
+		Type:        googlechatclient.ConversationSpace,
+		DisplayName: longDisplay,
+	})
+	assert.LessOrEqual(t, len(longName), maxIRCChannelNameLen)
+	assert.True(t, strings.HasPrefix(longName, "very-long-space-name-"))
+
+	groupName := g.cachedIRCChannelName("space/group", &googlechatclient.Conversation{
+		ID:      "space/group",
+		Type:    googlechatclient.ConversationGroupDM,
+		Members: []string{"u-alice", "u-bot-id"},
+	})
+	assert.Equal(t, "alice-fluxbot", groupName)
+
+	g.namesMu.RLock()
+	_, rebuiltLong := g.chanByID["space/long"]
+	_, rebuiltGroup := g.chanByID["space/group"]
+	g.namesMu.RUnlock()
+	assert.False(t, rebuiltLong)
+	assert.False(t, rebuiltGroup)
 }

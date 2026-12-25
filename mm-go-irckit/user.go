@@ -370,6 +370,10 @@ func (u *User) updateProfileFromInfo(info *bridge.UserInfo) {
 		return
 	}
 
+	if info.Username != "" {
+		u.Username = info.Username
+	}
+
 	if info.Ident != "" {
 		u.Ident = info.Ident
 	}
@@ -1381,7 +1385,7 @@ func isChannelMessageLogCmd(msg *irc.Message, cmd string) bool {
 	return cmd == "TAGMSG" && (strings.Contains(msg.Command, "+typing=") || strings.Contains(strings.ToLower(msg.Command), "+typing=")) //nolint:goconst
 }
 
-func (u *User) isLogExcludedIRCChannel(brCfg *config.BridgeConfig, rawChannel string) bool {
+func (u *User) isLogExcludedIRCChannel(br bridge.Bridger, brCfg *config.BridgeConfig, rawChannel string) bool {
 	if brCfg.IsLogExcludedChannel(rawChannel) {
 		return true
 	}
@@ -1390,20 +1394,29 @@ func (u *User) isLogExcludedIRCChannel(brCfg *config.BridgeConfig, rawChannel st
 		return false
 	}
 
-	if ch, ok := u.Srv.HasChannel(rawChannel); ok && ch != nil {
-		return brCfg.IsLogExcludedChannel(ch.ID(), ch.String())
+	ch, ok := u.Srv.HasChannel(rawChannel)
+	if !ok || ch == nil {
+		if lower := strings.ToLower(rawChannel); lower != rawChannel {
+			ch, ok = u.Srv.HasChannel(lower)
+		}
 	}
 
-	if lower := strings.ToLower(rawChannel); lower != rawChannel {
-		if ch, ok := u.Srv.HasChannel(lower); ok && ch != nil {
-			return brCfg.IsLogExcludedChannel(ch.ID(), ch.String())
-		}
+	if !ok || ch == nil {
+		return false
+	}
+
+	if brCfg.IsLogExcludedChannel(ch.ID(), ch.String()) {
+		return true
+	}
+
+	if checker, ok := br.(logExcludedChannelChecker); ok {
+		return checker.IsLogExcludedChannelID(ch.ID())
 	}
 
 	return false
 }
 
-func (u *User) isLogExcludedOutboundChannel(brCfg *config.BridgeConfig, msg *irc.Message, cmd, baseNick, user, host, chanPart string, hasChan bool) bool {
+func (u *User) isLogExcludedOutboundChannel(br bridge.Bridger, brCfg *config.BridgeConfig, msg *irc.Message, cmd, baseNick, user, host, chanPart string, hasChan bool) bool {
 	if !brCfg.HasLogExcludeChannels() || len(msg.Params) == 0 || !isChannelMessageLogCmd(msg, cmd) {
 		return false
 	}
@@ -1417,9 +1430,9 @@ func (u *User) isLogExcludedOutboundChannel(brCfg *config.BridgeConfig, msg *irc
 
 	switch {
 	case target == "&messages" && hasChan: //nolint:goconst
-		return u.isLogExcludedIRCChannel(brCfg, "#"+chanPart)
+		return u.isLogExcludedIRCChannel(br, brCfg, "#"+chanPart)
 	case strings.HasPrefix(target, "#"):
-		return u.isLogExcludedIRCChannel(brCfg, target)
+		return u.isLogExcludedIRCChannel(br, brCfg, target)
 	default:
 		return false
 	}
@@ -1474,12 +1487,16 @@ func (u *User) isLogExcludedOutbound(msg *irc.Message) bool {
 }
 
 func (u *User) isLogExcludedOutboundFor(br bridge.Bridger, brCfg *config.BridgeConfig, msg *irc.Message) bool {
-	cmd, nick, user, host := outboundMessageMeta(msg)
-	if isServerOrServicePrefix(nick, user, host) {
+	if msg == nil {
 		return false
 	}
 
+	cmd, nick, user, host := outboundMessageMeta(msg)
 	baseNick, chanPart, hasChan := strings.Cut(nick, "/#")
+
+	if isServerOrServicePrefix(baseNick, user, host) {
+		return false
+	}
 
 	if brCfg.HasLogExcludeUsers() && (nick != "" || user != "") {
 		if u.isLogExcludedOutboundUser(br, brCfg, nick, baseNick, user, host, hasChan) {
@@ -1487,7 +1504,7 @@ func (u *User) isLogExcludedOutboundFor(br bridge.Bridger, brCfg *config.BridgeC
 		}
 	}
 
-	return u.isLogExcludedOutboundChannel(brCfg, msg, cmd, baseNick, user, host, chanPart, hasChan)
+	return u.isLogExcludedOutboundChannel(br, brCfg, msg, cmd, baseNick, user, host, chanPart, hasChan)
 }
 
 func (u *User) logOutboundMessage(msg *irc.Message, skipLog bool) {

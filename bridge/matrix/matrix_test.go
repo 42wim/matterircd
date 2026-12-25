@@ -1532,3 +1532,51 @@ LogExcludeChannels = ["#eng/alerts", "#eng/alias-alerts/example.org", "#eng/coll
 	assert.Empty(t, logBuf.String())
 	<-m.eventChan
 }
+
+func TestMatrixLogExcludeUncachedUnnamedRoomNoSideEffects(t *testing.T) {
+	syncPayload := map[string]any{
+		"next_batch": "s2",
+		"rooms": map[string]any{
+			"join": map[string]any{
+				"!unnamed-room:example.org": map[string]any{
+					"state": map[string]any{
+						"events": []map[string]any{
+							{"type": "m.room.member", "state_key": "@alice:example.org", "sender": "@alice:example.org", "content": map[string]any{"membership": "join"}},
+						},
+					},
+				},
+			},
+		},
+	}
+
+	var stateHits atomic.Int32
+
+	m, cleanup := newTestMatrixWithSync(t, syncPayload, func(w http.ResponseWriter, r *http.Request) bool {
+		if strings.Contains(r.URL.Path, "/state") {
+			stateHits.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`[]`))
+
+			return true
+		}
+
+		return false
+	})
+	defer cleanup()
+
+	m.cfg = loadTestConfig(t, `
+[matrix]
+LogExcludeChannels = ["#unnamed-unnamed-"]
+`)
+
+	m.mc.SetLogLevel("debug")
+	stateHits.Store(0)
+
+	// Calling IsLogExcludedChannelID on an uncached, unnamed room must use GetCachedRoomName
+	// (matching "#unnamed-unnamed-") without issuing additional /state requests.
+	assert.True(t, m.IsLogExcludedChannelID("!unnamed-room:example.org"))
+	assert.Zero(t, stateHits.Load())
+
+	// Empty LogExcludeUsers fast path in isLogExcludedUserInfo returns false cleanly.
+	assert.False(t, m.isLogExcludedUserInfo(&bridge.UserInfo{Nick: "alice", User: "~alice/example.org", Ident: "alice", Host: "example.org"}))
+}
