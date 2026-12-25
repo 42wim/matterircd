@@ -39,6 +39,7 @@
 - **Apply `matterbridge/*client` changes and tests in `vendor/`:** When a task requires edits to a `matterbridge/*client` dependency (e.g., `matterclient`, `matrixclient`, `googlechatclient`, `msteamsclient`, `rocketchatclient`, `slackclient`), apply both the implementation changes and matching unit tests directly under `vendor/github.com/matterbridge/<client>/` and verify them with `go test -race ./vendor/github.com/matterbridge/<client>` so the human can cleanly upstream them and re-vendor via `make updatedeps`.
 - **Preserve locally patched vendor files:** `vendor/github.com/alecthomas/chroma/v2/formatters/mirc.go` and `vendor/github.com/sorcix/irc/message.go` carry required local changes because their upstream repositories are archived/read-only and cannot accept PRs. After running `go mod vendor`, always restore both files (e.g., `git checkout -- vendor/github.com/alecthomas/chroma/v2/formatters/mirc.go vendor/github.com/sorcix/irc/message.go`) so those local changes are not lost.
 - **Avoid doomed sandbox commands:** If you already know a command will fail due to sandbox restrictions (e.g., network access, external paths, or restricted binaries), do not run it just to confirm the failure—request permission upfront (or ask the user to run it) to avoid wasted tool loops and token usage.
+- **Use built-in file tools instead of `sed`/`awk`/`perl`:** Do **not** use `sed`, `awk`, or `perl` via the terminal to read or edit files. Always use the built-in file reading and editing tools instead.
 
 ## Idioms, Networking & Performance
 
