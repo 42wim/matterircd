@@ -59,23 +59,16 @@ func (u *User) knownServerChannelName(channelID string) (string, bool) {
 	return ch.String(), true
 }
 
-func (u *User) matchResolvedChannelFilter(br bridge.Bridger, brCfg *config.BridgeConfig, channelID string, users []string, text string) bool {
-	if br == nil || channelID == "" || !brCfg.HasChannelScopedMessageFilters() {
+func (u *User) matchesMessageFilter(br bridge.Bridger, brCfg *config.BridgeConfig, isDM bool, channels []string, sender *bridge.UserInfo, nick, text string) bool {
+	if !brCfg.HasMessageFilters() {
 		return false
 	}
 
-	if !brCfg.MatchesAnyChannelFilterUserAndText(users, text) {
-		return false
-	}
+	var userBuf [7]string
 
-	chName := br.GetChannelName(u.ctx, channelID)
-	if chName == "" || chName == channelID {
-		return false
-	}
+	users := u.collectFilterUserKeys(br, sender, nick, &userBuf)
 
-	resolved := [1]string{chName}
-
-	return brCfg.MatchesMessageFilter(false, resolved[:], users, text)
+	return brCfg.MatchesMessageFilter(isDM, channels, users, text)
 }
 
 func (u *User) isFilteredChannelMessage(br bridge.Bridger, brCfg *config.BridgeConfig, event *bridge.ChannelMessageEvent, nick string) bool {
@@ -101,33 +94,17 @@ func (u *User) isFilteredChannelMessage(br bridge.Bridger, brCfg *config.BridgeC
 		return true
 	}
 
-	if hasServerChan {
+	if hasServerChan || br == nil || event.ChannelID == "" || !brCfg.MatchesAnyChannelFilterUserAndText(users, event.Text) {
 		return false
 	}
 
-	return u.matchResolvedChannelFilter(br, brCfg, event.ChannelID, users, event.Text)
-}
+	if chName := br.GetChannelName(u.ctx, event.ChannelID); chName != "" && chName != event.ChannelID {
+		resolved := [1]string{chName}
 
-func (u *User) isFilteredDirectMessage(br bridge.Bridger, brCfg *config.BridgeConfig, event *bridge.DirectMessageEvent, nick string) bool {
-	if event == nil || !brCfg.HasMessageFilters() {
-		return false
+		return brCfg.MatchesMessageFilter(false, resolved[:], users, event.Text)
 	}
 
-	var userBuf [7]string
-
-	users := u.collectFilterUserKeys(br, event.Sender, nick, &userBuf)
-
-	return brCfg.MatchesMessageFilter(true, nil, users, event.Text)
-}
-
-func isPrimaryTeamChannel(br bridge.Bridger, brchannel *bridge.ChannelInfo) bool {
-	if br == nil || brchannel.TeamID == "" {
-		return true
-	}
-
-	me := br.GetMe()
-
-	return me == nil || brchannel.TeamID == me.TeamID
+	return false
 }
 
 func (u *User) replayFilterChannelKeys(ctx context.Context, br bridge.Bridger, brchannel *bridge.ChannelInfo, buf *[3]string) []string {
@@ -147,23 +124,11 @@ func (u *User) replayFilterChannelKeys(ctx context.Context, br bridge.Bridger, b
 		}
 	}
 
-	if brchannel.Name != "" && isPrimaryTeamChannel(br, brchannel) {
+	if brchannel.Name != "" && (br == nil || brchannel.TeamID == "" || br.GetMe() == nil || brchannel.TeamID == br.GetMe().TeamID) {
 		channels = append(channels, brchannel.Name)
 	}
 
 	return channels
-}
-
-func (u *User) isFilteredReplayMessage(br bridge.Bridger, brCfg *config.BridgeConfig, isDM bool, channels []string, sender *bridge.UserInfo, nick, text string) bool {
-	if !brCfg.HasMessageFilters() {
-		return false
-	}
-
-	var userBuf [7]string
-
-	users := u.collectFilterUserKeys(br, sender, nick, &userBuf)
-
-	return brCfg.MatchesMessageFilter(isDM, channels, users, text)
 }
 
 func (u *User) advanceFilteredCursor(sessionGen uint64, channelID string, isDM bool, createAt int64) {

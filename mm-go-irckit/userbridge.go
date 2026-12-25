@@ -1147,7 +1147,7 @@ func (u *User) handleDirectMessageEvent(br bridge.Bridger, sessionGen uint64, ev
 		return true
 	}
 
-	if event.Event != eventDMTopic && u.isFilteredDirectMessage(br, brCfg, event, nick) {
+	if event.Event != eventDMTopic && u.matchesMessageFilter(br, brCfg, true, nil, event.Sender, nick, event.Text) {
 		if !dmLogExcluded {
 			logger.Debugf("Filtering direct message from %s", nick)
 		}
@@ -4313,7 +4313,7 @@ func (u *User) replayHistoryEvents(ctx context.Context, br bridge.Bridger, brcha
 		switch e := event.Data.(type) {
 		case *bridge.ChannelMessageEvent:
 			nick = u.sanitizeUserNick(e.Sender)
-			if e.Event != eventChannelPurpose && u.isFilteredReplayMessage(br, brCfg, isDMReplay || e.ChannelType == "D", replayFilterChans, e.Sender, nick, e.Text) {
+			if e.Event != eventChannelPurpose && u.matchesMessageFilter(br, brCfg, isDMReplay || e.ChannelType == "D", replayFilterChans, e.Sender, nick, e.Text) {
 				continue
 			}
 
@@ -4330,7 +4330,7 @@ func (u *User) replayHistoryEvents(ctx context.Context, br bridge.Bridger, brcha
 			}
 		case *bridge.DirectMessageEvent:
 			nick = u.sanitizeUserNick(e.Sender)
-			if e.Event != eventDMTopic && u.isFilteredReplayMessage(br, brCfg, true, nil, e.Sender, nick, e.Text) {
+			if e.Event != eventDMTopic && u.matchesMessageFilter(br, brCfg, true, nil, e.Sender, nick, e.Text) {
 				continue
 			}
 

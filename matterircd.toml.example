@@ -399,24 +399,17 @@ gops = false
 #LogExcludeChannels = ["#is-flux-notifications"]
 
 # Suppress incoming live messages and history replay matching any rule (SCROLLBACK, SEARCH,
-# DETAILS, and SUMMARIZE remain unfiltered; channel purpose and DM topic updates are not filtered).
-# Each rule requires non-empty Channel, User, and Match:
-#   - Channel: case-insensitive channel name (with or without '#'/'~'), channel ID, or "*" for any
-#     channel (including Direct Messages; specific channels never match DMs).
-#   - User: case-insensitive exact match against nick, username, user ID, Matrix MXID, or
-#     ident@host, or "*" for any user.
-#   - Match: literal case-sensitive substring by default, or "*" (when Regex = false) for any text.
-#   - IgnoreCase (optional, default false): case-insensitive Match evaluation.
-#   - Regex (optional, default false): treat Match as a Go regular expression.
-# Protocol sections replace inherited [bridge]/[common] rules; set MessageFilter = [] in a
-# protocol section to clear inherited rules. Both inline arrays and [[<section>.MessageFilter]]
-# tables are supported. (default [])
+# DETAILS, SUMMARIZE, channel purpose, and DM topic updates are not filtered).
+# Each rule requires non-empty Channel ("*" matches any channel and DMs; specific channels never
+# match DMs), User (case-insensitive nick/username/user ID/MXID/ident@host, or "*"), and Match
+# (literal case-sensitive substring by default, or "*" when Regex = false; optional IgnoreCase
+# and Regex booleans). Protocol sections replace inherited rules; set [] to clear. (default [])
 #MessageFilter = [
 #  { Channel = "#is-flux-notifications", User = "is-flux-bot", Match = "connection is shut down" },
 #  { Channel = "#is-flux-notifications", User = "is-flux-bot", Match = "i/o timeout", IgnoreCase = true },
 #  { Channel = "*", User = "noisy-bot", Match = "^healthcheck OK$", Regex = true },
 #]
-# Or using TOML array-of-tables syntax (e.g. under [bridge] or [mattermost]):
+# Or using TOML array-of-tables syntax:
 #[[mattermost.MessageFilter]]
 #Channel = "#is-flux-notifications"
 #User = "is-flux-bot"
