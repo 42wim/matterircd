@@ -279,6 +279,7 @@ func (m *Mastodon) beginStreamAttempt() (context.Context, context.CancelFunc) {
 	streamCtx, cancel := context.WithCancel(parent)
 
 	m.streamMu.Lock()
+	m.resetSuspendWatchdog()
 	m.streamCtx = streamCtx
 	m.streamCancel = cancel
 	m.streamRestarted = false
@@ -302,11 +303,11 @@ func (m *Mastodon) endStreamAttempt(cancel context.CancelFunc) bool {
 	return restarted
 }
 
-func (m *Mastodon) claimActiveStreamCancel() context.CancelFunc {
+func (m *Mastodon) claimActiveStreamCancel(resetSeq uint64) context.CancelFunc {
 	m.streamMu.Lock()
 	defer m.streamMu.Unlock()
 
-	if m.streamCancel == nil || m.streamRestarted {
+	if m.streamCancel == nil || m.streamRestarted || m.watchdogResetSeq.Load() != resetSeq {
 		return nil
 	}
 
@@ -395,6 +396,7 @@ func (m *Mastodon) resetConnections() {
 }
 
 func (m *Mastodon) onStreamConnected() {
+	m.resetSuspendWatchdog()
 	m.activeStreams.Add(1)
 
 	if m.streamConnectedCh == nil {
@@ -423,11 +425,28 @@ func (m *Mastodon) maybeMarkStreamReconnected() bool {
 	return true
 }
 
+func (m *Mastodon) watchdogNow() time.Time {
+	if m.watchdogClock != nil {
+		return m.watchdogClock()
+	}
+
+	return time.Now()
+}
+
+func (m *Mastodon) resetSuspendWatchdog() {
+	m.resetSuspendWatchdogAt(m.watchdogNow())
+}
+
+func (m *Mastodon) resetSuspendWatchdogAt(now time.Time) {
+	m.watchdogResetWall.Store(now.Round(0).UnixNano())
+	m.watchdogResetSeq.Add(1)
+}
+
 func (m *Mastodon) runSuspendWatchdog() {
 	ticker := time.NewTicker(suspendWatchdogInterval)
 	defer ticker.Stop()
 
-	m.runSuspendWatchdogLoop(m.ctx, ticker.C, time.Now, suspendWatchdogInterval+suspendWatchdogDrift)
+	m.runSuspendWatchdogLoop(m.ctx, ticker.C, m.watchdogNow, suspendWatchdogInterval+suspendWatchdogDrift)
 }
 
 func (m *Mastodon) runSuspendWatchdogLoop(ctx context.Context, tickCh <-chan time.Time, nowFn func() time.Time, threshold time.Duration) {
@@ -440,25 +459,44 @@ func (m *Mastodon) runSuspendWatchdogLoop(ctx context.Context, tickCh <-chan tim
 		case <-ctx.Done():
 			return
 		case <-tickCh:
+			resetSeq := m.watchdogResetSeq.Load()
 			nowWall := nowFn().Round(0)
-			wallDelta := nowWall.Sub(prevWall)
+
+			effectivePrev := prevWall
+
+			if resetNano := m.watchdogResetWall.Load(); resetNano != 0 {
+				resetWall := time.Unix(0, resetNano)
+				if resetWall.After(effectivePrev) && !resetWall.After(nowWall) {
+					effectivePrev = resetWall
+				}
+			}
+
+			wallDelta := nowWall.Sub(effectivePrev)
 			prevWall = nowWall
 
 			if wallDelta <= threshold {
 				continue
 			}
 
-			m.handleSuspendResume(ctx, wallDelta)
+			if m.watchdogResetSeq.Load() != resetSeq {
+				continue
+			}
+
+			m.handleSuspendResumeForSeq(ctx, wallDelta, resetSeq)
 		}
 	}
 }
 
 func (m *Mastodon) handleSuspendResume(ctx context.Context, wallDelta time.Duration) {
+	m.handleSuspendResumeForSeq(ctx, wallDelta, m.watchdogResetSeq.Load())
+}
+
+func (m *Mastodon) handleSuspendResumeForSeq(ctx context.Context, wallDelta time.Duration, resetSeq uint64) {
 	if ctx != nil && ctx.Err() != nil {
 		return
 	}
 
-	cancel := m.claimActiveStreamCancel()
+	cancel := m.claimActiveStreamCancel(resetSeq)
 	if cancel == nil {
 		return
 	}
