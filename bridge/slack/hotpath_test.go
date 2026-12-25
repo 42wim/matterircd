@@ -1250,3 +1250,229 @@ func TestLogSlackUnmarshallingError(t *testing.T) {
 	logSlackUnmarshallingError(entry, &slack.UnmarshallingErrorEvent{ErrorObj: unmappedErr})
 	assert.Empty(t, buf.String())
 }
+
+func TestSlackLogExcludeUsers(t *testing.T) {
+	cfg := loadTestSlackConfig(t, "[slack]\nLogExcludeUsers = [\"is-flux-bot\", \"U_NOISY_ID\"]\n")
+
+	s := &Slack{
+		cfg: cfg,
+		nickByUser: map[string]string{
+			"U_FLUX": "is-flux-bot",
+			"U_GOOD": "alice",
+		},
+	}
+
+	assert.True(t, s.isLogExcludedRTMEvent(slack.RTMEvent{
+		Data: &slack.MessageEvent{Msg: slack.Msg{User: "U_FLUX", Text: "noise"}},
+	}))
+	assert.True(t, s.isLogExcludedRTMEvent(slack.RTMEvent{
+		Data: &slack.MessageEvent{Msg: slack.Msg{Username: "IS-FLUX-BOT", Text: "bot noise"}},
+	}))
+	assert.True(t, s.isLogExcludedRTMEvent(slack.RTMEvent{
+		Data: &slack.MessageEvent{SubMessage: &slack.Msg{User: "U_NOISY_ID"}},
+	}))
+	assert.True(t, s.isLogExcludedRTMEvent(slack.RTMEvent{
+		Data: &slack.ReactionAddedEvent{User: "U_FLUX"},
+	}))
+	assert.True(t, s.isLogExcludedRTMEvent(slack.RTMEvent{
+		Data: &slack.StarAddedEvent{User: "U_NOISY_ID"},
+	}))
+	assert.False(t, s.isLogExcludedRTMEvent(slack.RTMEvent{
+		Data: &slack.MessageEvent{Msg: slack.Msg{User: "U_GOOD", Text: "hello"}},
+	}))
+
+	prevLogger := logger
+
+	var logBuf bytes.Buffer
+
+	testLog := newLogger()
+	testLog.Logger.SetOutput(&logBuf)
+	testLog.Logger.SetLevel(logrus.DebugLevel)
+	logger = testLog
+
+	t.Cleanup(func() {
+		logger = prevLogger
+	})
+
+	// Excluded user's item event logs nothing; non-excluded user logs normally.
+	s.handleSlackItemEvent(t.Context(), &slack.StarAddedEvent{User: "U_FLUX"})
+	assert.Empty(t, logBuf.String())
+
+	s.handleSlackItemEvent(t.Context(), &slack.StarAddedEvent{User: "U_GOOD"})
+	assert.Contains(t, logBuf.String(), "StarAdded msg")
+}
+
+func TestSlackLogExcludeChannels(t *testing.T) {
+	cfg := loadTestSlackConfig(t, "[slack]\nLogExcludeChannels = [\"#is-flux-notifications\", \"C_BY_ID\"]\n")
+
+	sc := slackclient.New(slackclient.Credentials{})
+	sc.UpdateChannel("C_FLUX", "is-flux-notifications")
+	sc.UpdateChannel("C_OPS", "ops")
+
+	s := &Slack{
+		cfg:        cfg,
+		sc:         sc,
+		nickByUser: make(map[string]string),
+	}
+
+	// Normal messages and reactions in excluded channels are suppressed.
+	assert.True(t, s.isLogExcludedRTMEvent(slack.RTMEvent{
+		Data: &slack.MessageEvent{Msg: slack.Msg{Channel: "C_FLUX", User: "U1", Text: "noise"}},
+	}))
+	assert.True(t, s.isLogExcludedRTMEvent(slack.RTMEvent{
+		Data: &slack.MessageEvent{Msg: slack.Msg{Channel: "C_BY_ID", User: "U1", Text: "noise"}},
+	}))
+	assert.True(t, s.isLogExcludedRTMEvent(slack.RTMEvent{
+		Data: &slack.ReactionAddedEvent{User: "U1", Item: slack.ReactionItem{Channel: "C_FLUX"}},
+	}))
+
+	// Joins, parts, topics, purposes, and system/slackbot messages stay logged.
+	assert.False(t, s.isLogExcludedRTMEvent(slack.RTMEvent{
+		Data: &slack.MemberJoinedChannelEvent{Channel: "C_FLUX", User: "U1"},
+	}))
+	assert.False(t, s.isLogExcludedRTMEvent(slack.RTMEvent{
+		Data: &slack.MessageEvent{Msg: slack.Msg{Channel: "C_FLUX", SubType: eventChannelTopic, Text: "new topic"}},
+	}))
+	assert.False(t, s.isLogExcludedRTMEvent(slack.RTMEvent{
+		Data: &slack.MessageEvent{Msg: slack.Msg{Channel: "C_FLUX", SubType: eventChannelPurpose, Text: "new purpose"}},
+	}))
+	assert.False(t, s.isLogExcludedRTMEvent(slack.RTMEvent{
+		Data: &slack.MessageEvent{Msg: slack.Msg{Channel: "C_FLUX", SubType: "channel_join"}},
+	}))
+
+	// Non-excluded channel stays logged.
+	assert.False(t, s.isLogExcludedRTMEvent(slack.RTMEvent{
+		Data: &slack.MessageEvent{Msg: slack.Msg{Channel: "C_OPS", User: "U1", Text: "hello"}},
+	}))
+}
+
+func TestSlackLogExcludeEdgeCasesAndCache(t *testing.T) {
+	cfg := loadTestSlackConfig(t, `
+[slack]
+LogExcludeUsers = ["deploy.bot", "B_PROF", "U_BATCH1", "U_BATCH2", "cached.slack.user"]
+LogExcludeChannels = ["~#flux-tilde", "#ops-renamed"]
+`)
+
+	sc := slackclient.New(slackclient.Credentials{})
+	sc.UpdateChannel("C_TILDE", "flux-tilde")
+	sc.UpdateChannel("C_REN", "ops-old")
+	sc.UpdateChannel("D_DM1", "flux-tilde")
+	sc.UpdateUser(slack.User{
+		ID:       "U_SLACKCLIENT",
+		Name:     "cached slack user",
+		RealName: "Cached Real Name",
+		Profile:  slack.UserProfile{DisplayName: "CachedDisplay"},
+	})
+
+	s := &Slack{
+		cfg:        cfg,
+		sc:         sc,
+		nickByUser: map[string]string{"U_SLACKCLIENT": "CachedDisplay"},
+	}
+
+	// message_deleted checks PreviousMessage author; BotProfile checks ID and sanitized Name.
+	assert.True(t, s.isLogExcludedRTMEvent(slack.RTMEvent{
+		Data: &slack.MessageEvent{
+			Msg:             slack.Msg{SubType: subTypeMessageDeleted, Channel: "C_OTHER"},
+			PreviousMessage: &slack.Msg{Username: "Deploy Bot"},
+		},
+	}))
+	assert.True(t, s.isLogExcludedRTMEvent(slack.RTMEvent{
+		Data: &slack.MessageEvent{
+			Msg: slack.Msg{
+				Channel:    "C_OTHER",
+				BotProfile: &slack.BotProfile{ID: "B_PROF", Name: "Other Name"},
+			},
+		},
+	}))
+	assert.True(t, s.isLogExcludedRTMEvent(slack.RTMEvent{
+		Data: &slack.MessageEvent{
+			Msg: slack.Msg{
+				Channel:    "C_OTHER",
+				BotProfile: &slack.BotProfile{ID: "B_OTHER", Name: "Deploy Bot"},
+			},
+		},
+	}))
+
+	// Cached nickByUser that differs from Slack Name (e.g. DisplayName) still matches Slack Name via GetCachedUser.
+	assert.True(t, s.isLogExcludedRTMEvent(slack.RTMEvent{
+		Data: &slack.MessageEvent{Msg: slack.Msg{Channel: "C_OTHER", User: "U_SLACKCLIENT", Text: "hi"}},
+	}))
+
+	// User-only lifecycle events suppress excluded users while leaving non-excluded users logged.
+	assert.True(t, s.isLogExcludedRTMEvent(slack.RTMEvent{
+		Data: &slack.MemberJoinedChannelEvent{User: "U_SLACKCLIENT", Channel: "C_OTHER"},
+	}))
+	assert.False(t, s.isLogExcludedRTMEvent(slack.RTMEvent{
+		Data: &slack.MemberJoinedChannelEvent{User: "U_NORMAL", Channel: "C_TILDE"},
+	}))
+	assert.True(t, s.isLogExcludedRTMEvent(slack.RTMEvent{
+		Data: &slack.MemberLeftChannelEvent{User: "U_SLACKCLIENT", Channel: "C_OTHER"},
+	}))
+
+	// PresenceChangeEvent suppresses batch when every user is excluded, not when mixed.
+	assert.True(t, s.isLogExcludedRTMEvent(slack.RTMEvent{
+		Data: &slack.PresenceChangeEvent{Users: []string{"U_BATCH1", "U_BATCH2"}},
+	}))
+	assert.False(t, s.isLogExcludedRTMEvent(slack.RTMEvent{
+		Data: &slack.PresenceChangeEvent{Users: []string{"U_BATCH1", "U_NORMAL"}},
+	}))
+
+	// ~/#~ channel prefix normalization works, while D* DMs are never excluded by channel name.
+	assert.True(t, s.isLogExcludedChannel("C_TILDE"))
+	assert.False(t, s.isLogExcludedChannel("D_DM1"))
+
+	// PinAddedEvent falls back to top-level ev.Channel when Item.Channel is empty;
+	// UserTypingEvent in an excluded channel is suppressed.
+	assert.True(t, s.isLogExcludedRTMEvent(slack.RTMEvent{
+		Data: &slack.PinAddedEvent{User: "U_NORMAL", Channel: "C_TILDE"},
+	}))
+	assert.True(t, s.isLogExcludedRTMEvent(slack.RTMEvent{
+		Data: &slack.UserTypingEvent{User: "U_NORMAL", Channel: "C_TILDE"},
+	}))
+
+	// Slackbot (B01 bot_message with empty username) and channel_posting_permissions stay logged.
+	assert.False(t, s.isLogExcludedRTMEvent(slack.RTMEvent{
+		Data: &slack.MessageEvent{Msg: slack.Msg{Channel: "C_TILDE", SubType: subTypeBotMessage, BotID: "B01"}},
+	}))
+	assert.False(t, s.isLogExcludedRTMEvent(slack.RTMEvent{
+		Data: &slack.MessageEvent{Msg: slack.Msg{Channel: "C_TILDE", SubType: "channel_posting_permissions"}},
+	}))
+
+	// Channel rename is reflected immediately without any secondary cache invalidation.
+	assert.False(t, s.isLogExcludedChannel("C_REN"))
+	sc.UpdateChannel("C_REN", "ops-renamed")
+	assert.True(t, s.isLogExcludedChannel("C_REN"))
+
+	// handleSlackActionPost and handleSlackItemEvent suppress debug logs for excluded channels.
+	prevLogger := logger
+
+	var logBuf bytes.Buffer
+
+	testLog := newLogger()
+	testLog.Logger.SetOutput(&logBuf)
+	testLog.Logger.SetLevel(logrus.DebugLevel)
+	logger = testLog
+
+	t.Cleanup(func() {
+		logger = prevLogger
+	})
+
+	s.handleSlackActionPost(t.Context(), &slack.MessageEvent{
+		Msg: slack.Msg{Channel: "C_TILDE", User: "U_NORMAL", Text: "noisy alert", SubType: "channel_join"},
+	})
+	assert.Contains(t, logBuf.String(), "handleSlackActionPost")
+
+	logBuf.Reset()
+	s.handleSlackActionPost(t.Context(), &slack.MessageEvent{
+		Msg: slack.Msg{Channel: "C_TILDE", User: "U_NORMAL", Text: "noisy alert", SubType: "unknown_noop_ignored"},
+	})
+	// Unknown non-empty subtype still enters handleSlackActionPost, and excluded channel suppresses its initial debug line.
+	assert.NotContains(t, logBuf.String(), "handleSlackActionPost")
+
+	// PinAddedEvent / PinRemovedEvent debug logs honor top-level ev.Channel when Item.Channel is empty.
+	logBuf.Reset()
+	assert.True(t, s.handleSlackItemEvent(t.Context(), &slack.PinAddedEvent{User: "U_NORMAL", Channel: "C_TILDE"}))
+	assert.True(t, s.handleSlackItemEvent(t.Context(), &slack.PinRemovedEvent{User: "U_NORMAL", Channel: "C_TILDE"}))
+	assert.Empty(t, logBuf.String())
+}

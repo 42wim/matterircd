@@ -323,6 +323,7 @@ func (u *User) setIdentity(info *bridge.UserInfo) string {
 		u.Real = u.clientReal
 	}
 
+	u.Username = info.Username
 	u.DisplayName = info.DisplayName
 	u.FirstName = info.FirstName
 	u.LastName = info.LastName
@@ -348,6 +349,7 @@ func (u *User) resetClientIdentity() (string, bool) {
 	u.Ident = ""
 	u.Host = u.clientHost
 	u.Real = u.clientReal
+	u.Username = ""
 	u.DisplayName = ""
 	u.FirstName = ""
 	u.LastName = ""
@@ -556,6 +558,7 @@ type outboundWrite struct {
 	hasPrefix bool
 	paramsBuf [inlineParamsCap]string
 	paramsLen uint8
+	skipLog   bool
 	onFlush   func(error)
 }
 
@@ -736,14 +739,14 @@ func (u *User) processOutboundWrite(item *outboundWrite, batchErr error, bf buff
 	msg := materializeOutboundMsg(item)
 
 	if bf == nil {
-		return u.writeDirectSanitized(msg)
+		return u.writeDirectSanitized(msg, item.skipLog)
 	}
 
 	if !*dirty {
 		u.setWriteDeadline()
 	}
 
-	logOutboundMessage(msg)
+	u.logOutboundMessage(msg, item.skipLog)
 
 	err := bf.EncodeBuffered(msg)
 	if err != nil {
@@ -784,9 +787,9 @@ func (u *User) recordWriteErr(err error) {
 	}
 }
 
-func (u *User) writeDirectSanitized(msg *irc.Message) error {
+func (u *User) writeDirectSanitized(msg *irc.Message, skipLog bool) error {
 	u.setWriteDeadline()
-	logOutboundMessage(msg)
+	u.logOutboundMessage(msg, skipLog)
 
 	err := u.Conn.Encode(msg)
 	u.recordWriteErr(err)
@@ -1080,17 +1083,41 @@ func (u *User) Encode(msgs ...*irc.Message) error {
 		return nil
 	}
 
+	skipSingle, skipSlice := u.computeOutboundSkipLogs(msgs)
+
+	return u.encodeWithSkip(msgs, skipSingle, skipSlice)
+}
+
+func (u *User) encodeSingle(msg *irc.Message, skipLog bool) error {
+	if u == nil || u.Ghost || u.Conn == nil || u.userSession == nil || msg == nil {
+		return nil
+	}
+
+	single := [1]*irc.Message{msg}
+
+	return u.encodeWithSkip(single[:], skipLog, nil)
+}
+
+func skipLogAt(single bool, skips []bool, idx int) bool {
+	if skips != nil {
+		return skips[idx]
+	}
+
+	return single
+}
+
+func (u *User) encodeWithSkip(msgs []*irc.Message, skipSingle bool, skipSlice []bool) error {
 	u.writeMu.Lock()
 	defer u.writeMu.Unlock()
 
 	ch, stop, ctxDone := u.writeQueue()
 	if ch != nil {
-		for _, msg := range msgs {
+		for i, msg := range msgs {
 			if msg == nil {
 				continue
 			}
 
-			err := u.enqueueLocked(ch, stop, ctxDone, outboundWrite{msg: *msg})
+			err := u.enqueueLocked(ch, stop, ctxDone, outboundWrite{msg: *msg, skipLog: skipLogAt(skipSingle, skipSlice, i)})
 			if err != nil {
 				return err
 			}
@@ -1100,17 +1127,17 @@ func (u *User) Encode(msgs ...*irc.Message) error {
 	}
 
 	if bf, ok := u.Conn.(bufferedFlusher); ok {
-		return u.encodeSyncBuffered(bf, msgs)
+		return u.encodeSyncBuffered(bf, msgs, skipSingle, skipSlice)
 	}
 
-	for _, msg := range msgs {
+	for i, msg := range msgs {
 		if msg == nil {
 			continue
 		}
 
 		u.encodeMsg = *msg
 
-		err := u.encodeLocked(&u.encodeMsg)
+		err := u.encodeLocked(&u.encodeMsg, skipLogAt(skipSingle, skipSlice, i))
 		if err != nil {
 			return err
 		}
@@ -1119,10 +1146,10 @@ func (u *User) Encode(msgs ...*irc.Message) error {
 	return nil
 }
 
-func (u *User) encodeSyncBuffered(bf bufferedFlusher, msgs []*irc.Message) error {
+func (u *User) encodeSyncBuffered(bf bufferedFlusher, msgs []*irc.Message, skipSingle bool, skipSlice []bool) error {
 	wrote := false
 
-	for _, msg := range msgs {
+	for i, msg := range msgs {
 		if msg == nil {
 			continue
 		}
@@ -1135,7 +1162,7 @@ func (u *User) encodeSyncBuffered(bf bufferedFlusher, msgs []*irc.Message) error
 
 		u.encodeMsg = *msg
 		u.encodeMsg.Trailing = sanitizeIRCTrailing(strings.TrimRight(u.encodeMsg.Trailing, " \t\r\n"))
-		logOutboundMessage(&u.encodeMsg)
+		u.logOutboundMessage(&u.encodeMsg, skipLogAt(skipSingle, skipSlice, i))
 
 		err := bf.EncodeBuffered(&u.encodeMsg)
 		if err != nil {
@@ -1154,6 +1181,16 @@ func (u *User) encodeSyncBuffered(bf bufferedFlusher, msgs []*irc.Message) error
 // message under a single writeMu acquisition so concurrent writers cannot interleave
 // lines mid-message.
 func (u *User) encodeLines(base irc.Message, text string, isAction bool) error {
+	if u == nil || u.Ghost || u.Conn == nil || u.userSession == nil {
+		return nil
+	}
+
+	skipLog := logger.Logger.IsLevelEnabled(logrus.DebugLevel) && u.isLogExcludedOutbound(&base)
+
+	return u.encodeLinesWithSkip(base, text, isAction, skipLog)
+}
+
+func (u *User) encodeLinesWithSkip(base irc.Message, text string, isAction, skipLog bool) error {
 	if u == nil || u.Ghost || u.Conn == nil || u.userSession == nil {
 		return nil
 	}
@@ -1186,15 +1223,15 @@ func (u *User) encodeLines(base irc.Message, text string, isAction bool) error {
 
 		switch {
 		case ch != nil:
-			err = u.enqueueLocked(ch, stop, ctxDone, outboundWrite{msg: base})
+			err = u.enqueueLocked(ch, stop, ctxDone, outboundWrite{msg: base, skipLog: skipLog})
 		case bf != nil:
 			u.encodeMsg = base
 			u.encodeMsg.Trailing = sanitizeIRCTrailing(strings.TrimRight(u.encodeMsg.Trailing, " \t\r\n"))
-			logOutboundMessage(&u.encodeMsg)
+			u.logOutboundMessage(&u.encodeMsg, skipLog)
 			err = bf.EncodeBuffered(&u.encodeMsg)
 		default:
 			u.encodeMsg = base
-			err = u.encodeLocked(&u.encodeMsg)
+			err = u.encodeLocked(&u.encodeMsg, skipLog)
 		}
 
 		if err != nil {
@@ -1220,9 +1257,242 @@ func (u *User) setWriteDeadline() {
 	}
 }
 
-func logOutboundMessage(msg *irc.Message) {
+// outboundMessageMeta extracts the IRC command word and sender nick/user/host
+// from an outbound IRC message, handling both standard msg.Prefix and IRCv3
+// tagged commands ("@tags :nick!user@host CMD" or "@tags CMD").
+func outboundMessageMeta(msg *irc.Message) (string, string, string, string) {
+	if msg == nil {
+		return "", "", "", ""
+	}
+
+	if msg.Prefix != nil {
+		return msg.Command, msg.Name, msg.User, msg.Host
+	}
+
+	if !strings.HasPrefix(msg.Command, "@") {
+		return msg.Command, "", "", ""
+	}
+
+	sp := strings.IndexByte(msg.Command, ' ')
+	if sp < 0 || sp+1 >= len(msg.Command) {
+		return msg.Command, "", "", ""
+	}
+
+	rest := msg.Command[sp+1:]
+	if rest[0] != ':' {
+		cmd, _, _ := strings.Cut(rest, " ")
+
+		return cmd, "", "", ""
+	}
+
+	rawPrefix, afterPrefix, _ := strings.Cut(rest[1:], " ")
+	cmd, _, _ := strings.Cut(afterPrefix, " ")
+	bang := strings.IndexByte(rawPrefix, '!')
+	at := strings.IndexByte(rawPrefix, '@')
+
+	switch {
+	case bang > 0 && at > bang:
+		return cmd, rawPrefix[:bang], rawPrefix[bang+1 : at], rawPrefix[at+1:]
+	case bang > 0:
+		return cmd, rawPrefix[:bang], rawPrefix[bang+1:], ""
+	case at > 0:
+		return cmd, rawPrefix[:at], "", rawPrefix[at+1:]
+	default:
+		return cmd, rawPrefix, "", ""
+	}
+}
+
+// outboundMessageSender extracts the sender nick and user/ident from an outbound IRC message.
+func outboundMessageSender(msg *irc.Message) (string, string) {
+	_, nick, user, _ := outboundMessageMeta(msg)
+
+	return nick, user
+}
+
+func (u *User) logIdentity() (string, string, string, string, string) {
+	if u == nil {
+		return "", "", "", "", ""
+	}
+
+	u.infoMu.RLock()
+	defer u.infoMu.RUnlock()
+
+	if u.UserInfo == nil {
+		return "", "", "", "", ""
+	}
+
+	return u.Nick, u.Username, u.User, u.Ident, u.Host
+}
+
+func (u *User) isLogExcludedGhostUser(protocol string, brCfg *config.BridgeConfig) bool {
+	nick, username, user, ident, host := u.logIdentity()
+
+	return isLogExcludedGhost(protocol, brCfg, nick, username, user, ident, host)
+}
+
+func isServerOrServicePrefix(nick, user, host string) bool {
+	return (user == "" && host == "") || host == serviceName || strings.EqualFold(nick, systemUser)
+}
+
+func (u *User) isLogExcludedOutboundUser(br bridge.Bridger, brCfg *config.BridgeConfig, nick, baseNick, user, host string, hasChan bool) bool {
+	proto := br.Protocol()
+	federated := isFederatedProtocol(proto)
+
+	chanBase := ""
+	if hasChan {
+		chanBase = baseNick
+	}
+
+	userHost := formatLogUserHost(proto, user, host)
+
+	var matched bool
+	if federated {
+		matched = brCfg.IsLogExcludedUser(nick, chanBase, userHost)
+	} else {
+		matched = brCfg.IsLogExcludedUser(nick, chanBase, user, userHost)
+	}
+
+	if matched {
+		return true
+	}
+
+	if baseNick == "" {
+		return false
+	}
+
+	if strings.EqualFold(baseNick, u.getNick()) {
+		return u.isLogExcludedGhostUser(proto, brCfg)
+	}
+
+	if u.Srv != nil {
+		if ghost, ok := u.Srv.HasUser(baseNick); ok && ghost != nil {
+			return ghost.isLogExcludedGhostUser(proto, brCfg)
+		}
+	}
+
+	return false
+}
+
+func isChannelMessageLogCmd(msg *irc.Message, cmd string) bool {
+	if cmd == irc.PRIVMSG || cmd == irc.NOTICE {
+		return true
+	}
+
+	return cmd == "TAGMSG" && (strings.Contains(msg.Command, "+typing=") || strings.Contains(strings.ToLower(msg.Command), "+typing=")) //nolint:goconst
+}
+
+func (u *User) isLogExcludedIRCChannel(brCfg *config.BridgeConfig, rawChannel string) bool {
+	if brCfg.IsLogExcludedChannel(rawChannel) {
+		return true
+	}
+
+	if u.Srv == nil {
+		return false
+	}
+
+	if ch, ok := u.Srv.HasChannel(rawChannel); ok && ch != nil {
+		return brCfg.IsLogExcludedChannel(ch.ID(), ch.String())
+	}
+
+	if lower := strings.ToLower(rawChannel); lower != rawChannel {
+		if ch, ok := u.Srv.HasChannel(lower); ok && ch != nil {
+			return brCfg.IsLogExcludedChannel(ch.ID(), ch.String())
+		}
+	}
+
+	return false
+}
+
+func (u *User) isLogExcludedOutboundChannel(brCfg *config.BridgeConfig, msg *irc.Message, cmd, baseNick, user, host, chanPart string, hasChan bool) bool {
+	if !brCfg.HasLogExcludeChannels() || len(msg.Params) == 0 || !isChannelMessageLogCmd(msg, cmd) {
+		return false
+	}
+
+	// Keep system and server-originated messages (e.g. header/purpose/join/part notices) visible.
+	if baseNick == "" || strings.EqualFold(baseNick, systemUser) || (user == "" && host == "") {
+		return false
+	}
+
+	target := msg.Params[0]
+
+	switch {
+	case target == "&messages" && hasChan: //nolint:goconst
+		return u.isLogExcludedIRCChannel(brCfg, "#"+chanPart)
+	case strings.HasPrefix(target, "#"):
+		return u.isLogExcludedIRCChannel(brCfg, target)
+	default:
+		return false
+	}
+}
+
+func (u *User) computeOutboundSkipLogs(msgs []*irc.Message) (bool, []bool) {
+	if len(msgs) == 0 || !logger.Logger.IsLevelEnabled(logrus.DebugLevel) {
+		return false, nil
+	}
+
+	br := u.currentBridgeLockFree()
+	if br == nil {
+		return false, nil
+	}
+
+	brCfg := br.BridgeConfig()
+	if !brCfg.HasLogExcludeUsers() && !brCfg.HasLogExcludeChannels() {
+		return false, nil
+	}
+
+	if len(msgs) == 1 {
+		return u.isLogExcludedOutboundFor(br, brCfg, msgs[0]), nil
+	}
+
+	var skips []bool
+
+	for i, msg := range msgs {
+		if msg != nil && u.isLogExcludedOutboundFor(br, brCfg, msg) {
+			if skips == nil {
+				skips = make([]bool, len(msgs))
+			}
+
+			skips[i] = true
+		}
+	}
+
+	return false, skips
+}
+
+func (u *User) isLogExcludedOutbound(msg *irc.Message) bool {
+	br := u.currentBridgeLockFree()
+	if br == nil {
+		return false
+	}
+
+	brCfg := br.BridgeConfig()
+	if !brCfg.HasLogExcludeUsers() && !brCfg.HasLogExcludeChannels() {
+		return false
+	}
+
+	return u.isLogExcludedOutboundFor(br, brCfg, msg)
+}
+
+func (u *User) isLogExcludedOutboundFor(br bridge.Bridger, brCfg *config.BridgeConfig, msg *irc.Message) bool {
+	cmd, nick, user, host := outboundMessageMeta(msg)
+	if isServerOrServicePrefix(nick, user, host) {
+		return false
+	}
+
+	baseNick, chanPart, hasChan := strings.Cut(nick, "/#")
+
+	if brCfg.HasLogExcludeUsers() && (nick != "" || user != "") {
+		if u.isLogExcludedOutboundUser(br, brCfg, nick, baseNick, user, host, hasChan) {
+			return true
+		}
+	}
+
+	return u.isLogExcludedOutboundChannel(brCfg, msg, cmd, baseNick, user, host, chanPart, hasChan)
+}
+
+func (u *User) logOutboundMessage(msg *irc.Message, skipLog bool) {
 	// msg.String() and isSensitiveServiceMsg() allocate, skip them when nobody reads the log.
-	if !logger.Logger.IsLevelEnabled(logrus.DebugLevel) {
+	if skipLog || !logger.Logger.IsLevelEnabled(logrus.DebugLevel) {
 		return
 	}
 
@@ -1245,11 +1515,11 @@ func logOutboundMessage(msg *irc.Message) {
 	}
 }
 
-func (u *User) encodeLocked(msg *irc.Message) error {
+func (u *User) encodeLocked(msg *irc.Message, skipLog bool) error {
 	msg.Trailing = sanitizeIRCTrailing(strings.TrimRight(msg.Trailing, " \t\r\n"))
 
 	u.setWriteDeadline()
-	logOutboundMessage(msg)
+	u.logOutboundMessage(msg, skipLog)
 
 	return u.Conn.Encode(msg)
 }

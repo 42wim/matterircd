@@ -144,7 +144,9 @@ func (m *Matrix) handleEdit(e *matrixclient.Edit, direct bool, peer id.UserID) {
 	text := applyMatrixFontColors(e.Text, e.FormattedBody, mxCfg.Formatter)
 
 	if !mxCfg.HideReplies && parentID != "" {
-		message, err := m.addParentMsg(m.ctx, e.RoomID, parentID, text, mxCfg.ShortenRepliesTo, "@")
+		logExcluded := m.shouldSuppressRoomDebug(e.Sender, ghost, direct, e.RoomID)
+
+		message, err := m.addParentMsg(m.ctx, e.RoomID, parentID, text, mxCfg.ShortenRepliesTo, "@", logExcluded)
 		if err != nil {
 			logger.Errorf("Unable to get parent post for %s: %s", e.TargetID, err)
 		} else {
@@ -225,7 +227,9 @@ func (m *Matrix) handleRedaction(r *matrixclient.Redaction, direct bool, peer id
 	}
 
 	if !mxCfg.HideReplies && parentID != "" {
-		message, err := m.addParentMsg(m.ctx, r.RoomID, parentID, summary, mxCfg.ShortenRepliesTo, "@")
+		logExcluded := m.shouldSuppressRoomDebug(r.Sender, ghost, direct, r.RoomID)
+
+		message, err := m.addParentMsg(m.ctx, r.RoomID, parentID, summary, mxCfg.ShortenRepliesTo, "@", logExcluded)
 		if err != nil {
 			logger.Errorf("Unable to get parent post for %s: %s", r.TargetID, err)
 		} else {
@@ -261,7 +265,9 @@ func (m *Matrix) handleReactionRemove(r *matrixclient.Redaction, direct bool, pe
 
 	mxCfg := m.cfg.Matrix()
 	if !mxCfg.HideReplies {
-		message, err := m.addParentMsg(m.ctx, r.RoomID, meta.parentID, text, mxCfg.ShortenRepliesTo, "@")
+		logExcluded := m.shouldSuppressRoomDebug(r.Sender, ghost, direct, r.RoomID)
+
+		message, err := m.addParentMsg(m.ctx, r.RoomID, meta.parentID, text, mxCfg.ShortenRepliesTo, "@", logExcluded)
 		if err != nil {
 			logger.Errorf("Unable to get parent post for %s: %s", meta.parentID, err)
 		} else {
@@ -343,7 +349,7 @@ func (m *Matrix) fetchEventWithBody(ctx context.Context, roomID id.RoomID, event
 // fetchText looks up the full text of a message for pin notifications and seeds the
 // short-text cache if absent. It returns an empty string if the lookup fails or the
 // event cannot be decrypted, so callers can fall back to the cached summary.
-func (m *Matrix) fetchText(roomID id.RoomID, eventID id.EventID) string {
+func (m *Matrix) fetchText(roomID id.RoomID, eventID id.EventID, logExcluded bool) string {
 	if m.mc == nil || !m.allowPinFetch() {
 		return ""
 	}
@@ -354,7 +360,9 @@ func (m *Matrix) fetchText(roomID id.RoomID, eventID id.EventID) string {
 	// Undecryptable events leave no plaintext body to show.
 	_, body, err := m.fetchEventWithBody(ctx, roomID, eventID)
 	if err != nil {
-		logger.Debugf("Unable to get post %s for pin: %s", eventID, err)
+		if !logExcluded {
+			logger.Debugf("Unable to get post %s for pin: %s", eventID, err)
+		}
 
 		return ""
 	}
@@ -375,7 +383,9 @@ func (m *Matrix) handlePin(p *matrixclient.PinChange, direct bool, peer id.UserI
 		return
 	}
 
-	text := m.fetchText(p.RoomID, p.EventID)
+	logExcluded := m.shouldSuppressRoomDebug(p.Sender, ghost, direct, p.RoomID)
+
+	text := m.fetchText(p.RoomID, p.EventID, logExcluded)
 	rawText := text
 
 	if text == "" {
@@ -393,7 +403,7 @@ func (m *Matrix) handlePin(p *matrixclient.PinChange, direct bool, peer id.UserI
 
 	mxCfg := m.cfg.Matrix()
 	if !mxCfg.HideReplies && parentID != "" {
-		message, err := m.addParentMsg(m.ctx, p.RoomID, parentID, text, mxCfg.ShortenRepliesTo, "@")
+		message, err := m.addParentMsg(m.ctx, p.RoomID, parentID, text, mxCfg.ShortenRepliesTo, "@", logExcluded)
 		if err != nil {
 			logger.Errorf("Unable to get parent post for %s: %s", p.EventID, err)
 		} else {

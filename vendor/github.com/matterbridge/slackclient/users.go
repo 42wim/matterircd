@@ -536,16 +536,35 @@ func (c *Client) botUserFromMsgContext(ctx context.Context, msg *slack.Msg) *sla
 	}
 }
 
-func (c *Client) UserName(id string) string {
+// GetCachedUser returns a copy of the cached Slack user for id without
+// triggering network requests, or nil if not cached.
+func (c *Client) GetCachedUser(id string) *slack.User {
+	if id == "" {
+		return nil
+	}
+
 	c.RLock()
 	defer c.RUnlock()
 
-	// TODO dynamically update when new users are joining slack
-	for _, us := range c.users {
-		if us.ID != id {
-			continue
-		}
+	u, ok := c.users[id]
+	if !ok {
+		return nil
+	}
 
+	cp := u
+
+	return &cp
+}
+
+func (c *Client) UserName(id string) string {
+	if id == "" {
+		return ""
+	}
+
+	c.RLock()
+	defer c.RUnlock()
+
+	if us, ok := c.users[id]; ok {
 		if us.Profile.DisplayName != "" {
 			return us.Profile.DisplayName
 		}
@@ -553,9 +572,8 @@ func (c *Client) UserName(id string) string {
 		return us.Name
 	}
 
-	info := c.rtmInfo()
-	if info != nil && info.User != nil && id == info.User.ID {
-		return info.User.Name
+	if c.info != nil && c.info.User != nil && id == c.info.User.ID {
+		return c.info.User.Name
 	}
 
 	return ""

@@ -592,3 +592,152 @@ DisconnectNoticeGrace = "12s"
 	rc = cfg.Current()
 	assert.Equal(t, 12*time.Second, rc.Mastodon.DisconnectNoticeGrace)
 }
+
+func TestLogExcludeUsersConfig(t *testing.T) {
+	cfg, cfgPath := loadTestTOML(t, `[common]
+LogExcludeUsers = ["common-bot"]
+
+[bridge]
+LogExcludeUsers = [" Is-Flux-Bot ", "55n7z5xprfrj5qza7m1rqj7zpe"]
+
+[matrix]
+LogExcludeUsers = []
+
+[slack]
+LogExcludeUsers = ["slack-ci-bot"]
+`)
+
+	rc := cfg.Current()
+
+	// [bridge] overrides [common] and applies to all 9 bridges.
+	assert.True(t, rc.Mattermost.Bridge.HasLogExcludeUsers())
+	assert.True(t, rc.Mattermost.Bridge.IsLogExcludedUser("is-flux-bot"))
+	assert.True(t, rc.Mattermost.Bridge.IsLogExcludedUser("  IS-FLUX-BOT  "))
+	assert.True(t, rc.Mattermost.Bridge.IsLogExcludedUser("", "55N7Z5XPRFRJ5QZA7M1RQJ7ZPE"))
+	assert.False(t, rc.Mattermost.Bridge.IsLogExcludedUser("is-flux-bot2"))
+	assert.False(t, rc.Mattermost.Bridge.IsLogExcludedUser("flux-bot"))
+	assert.False(t, rc.Mattermost.Bridge.IsLogExcludedUser("common-bot"))
+	assert.True(t, rc.GoogleChat.Bridge.IsLogExcludedUser("is-flux-bot"))
+	assert.True(t, rc.Signal.Bridge.IsLogExcludedUser("is-flux-bot"))
+	assert.True(t, rc.Mastodon.Bridge.IsLogExcludedUser("is-flux-bot"))
+	assert.True(t, rc.WhatsApp.Bridge.IsLogExcludedUser("is-flux-bot"))
+	assert.True(t, rc.MSTeams.Bridge.IsLogExcludedUser("is-flux-bot"))
+	assert.True(t, rc.RocketChat.Bridge.IsLogExcludedUser("is-flux-bot"))
+
+	// Explicit empty override clears inherited list; protocol-specific list replaces it.
+	assert.False(t, rc.Matrix.Bridge.HasLogExcludeUsers())
+	assert.False(t, rc.Matrix.Bridge.IsLogExcludedUser("is-flux-bot"))
+	assert.True(t, rc.Slack.Bridge.IsLogExcludedUser("SLACK-CI-BOT"))
+	assert.False(t, rc.Slack.Bridge.IsLogExcludedUser("is-flux-bot"))
+
+	// Whitespace-only entries are ignored cleanly on reload.
+	writeTestFile(t, cfgPath, `[bridge]
+LogExcludeUsers = ["   "]
+
+[mattermost]
+LogExcludeUsers = ["reloaded-bot"]
+`)
+
+	err := cfg.Reload()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	rc = cfg.Current()
+	assert.False(t, rc.Slack.Bridge.HasLogExcludeUsers())
+	assert.False(t, rc.Slack.Bridge.IsLogExcludedUser("slack-ci-bot"))
+	assert.True(t, rc.Mattermost.Bridge.IsLogExcludedUser("reloaded-bot"))
+	assert.False(t, rc.Mattermost.Bridge.IsLogExcludedUser("is-flux-bot"))
+
+	// Struct-literal fallback (without buildBridgeConfig) and nil receiver are safe.
+	var nilCfg *BridgeConfig
+	assert.False(t, nilCfg.HasLogExcludeUsers())
+	assert.False(t, nilCfg.IsLogExcludedUser("is-flux-bot"))
+
+	literal := &BridgeConfig{LogExcludeUsers: []string{" AlertBot "}}
+	assert.True(t, literal.HasLogExcludeUsers())
+	assert.True(t, literal.IsLogExcludedUser("alertbot"))
+	assert.True(t, literal.IsLogExcludedUser("  ALERTBOT  "))
+	assert.False(t, literal.IsLogExcludedUser("alertbot2"))
+
+	whitespaceOnly := &BridgeConfig{LogExcludeUsers: []string{"   ", "\t"}}
+	assert.False(t, whitespaceOnly.HasLogExcludeUsers())
+	assert.False(t, whitespaceOnly.IsLogExcludedUser("   "))
+
+	assert.Equal(t, "alertbot", NormalizeLogUserKey("  AlertBot  "))
+	assert.Empty(t, NormalizeLogUserKey("   "))
+}
+
+func TestLogExcludeChannelsConfig(t *testing.T) {
+	cfg, cfgPath := loadTestTOML(t, `[common]
+LogExcludeChannels = ["#common-noise"]
+
+[bridge]
+LogExcludeChannels = [" #Is-Flux-Notifications ", "!room123:example.org"]
+
+[matrix]
+LogExcludeChannels = []
+
+[slack]
+LogExcludeChannels = ["ci-alerts"]
+`)
+
+	rc := cfg.Current()
+
+	// [bridge] overrides [common] and applies to all 9 bridges.
+	assert.True(t, rc.Mattermost.Bridge.HasLogExcludeChannels())
+	assert.True(t, rc.Mattermost.Bridge.IsLogExcludedChannel("#is-flux-notifications"))
+	assert.True(t, rc.Mattermost.Bridge.IsLogExcludedChannel("is-flux-notifications"))
+	assert.True(t, rc.Mattermost.Bridge.IsLogExcludedChannel("~IS-FLUX-NOTIFICATIONS"))
+	assert.True(t, rc.Mattermost.Bridge.IsLogExcludedChannel("!ROOM123:EXAMPLE.ORG"))
+	assert.False(t, rc.Mattermost.Bridge.IsLogExcludedChannel("#is-flux-notifications-2"))
+	assert.False(t, rc.Mattermost.Bridge.IsLogExcludedChannel("#common-noise"))
+	assert.True(t, rc.GoogleChat.Bridge.IsLogExcludedChannel("#is-flux-notifications"))
+	assert.True(t, rc.Signal.Bridge.IsLogExcludedChannel("#is-flux-notifications"))
+	assert.True(t, rc.Mastodon.Bridge.IsLogExcludedChannel("#is-flux-notifications"))
+	assert.True(t, rc.WhatsApp.Bridge.IsLogExcludedChannel("#is-flux-notifications"))
+	assert.True(t, rc.MSTeams.Bridge.IsLogExcludedChannel("#is-flux-notifications"))
+	assert.True(t, rc.RocketChat.Bridge.IsLogExcludedChannel("#is-flux-notifications"))
+
+	// Explicit empty override clears inherited list; protocol-specific list replaces it.
+	assert.False(t, rc.Matrix.Bridge.HasLogExcludeChannels())
+	assert.False(t, rc.Matrix.Bridge.IsLogExcludedChannel("#is-flux-notifications"))
+	assert.True(t, rc.Slack.Bridge.IsLogExcludedChannel("#ci-alerts"))
+	assert.False(t, rc.Slack.Bridge.IsLogExcludedChannel("#is-flux-notifications"))
+
+	// Whitespace/hash-only entries are ignored cleanly on reload.
+	writeTestFile(t, cfgPath, `[bridge]
+LogExcludeChannels = [" # ", "   "]
+
+[mattermost]
+LogExcludeChannels = ["#reloaded-noise"]
+`)
+
+	err := cfg.Reload()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	rc = cfg.Current()
+	assert.False(t, rc.Slack.Bridge.HasLogExcludeChannels())
+	assert.True(t, rc.Mattermost.Bridge.IsLogExcludedChannel("reloaded-noise"))
+	assert.False(t, rc.Mattermost.Bridge.IsLogExcludedChannel("#is-flux-notifications"))
+
+	// Struct-literal fallback and nil receiver are safe.
+	var nilCfg *BridgeConfig
+	assert.False(t, nilCfg.HasLogExcludeChannels())
+	assert.False(t, nilCfg.IsLogExcludedChannel("#is-flux-notifications"))
+
+	literal := &BridgeConfig{LogExcludeChannels: []string{" #Alert-Feed "}}
+	assert.True(t, literal.HasLogExcludeChannels())
+	assert.True(t, literal.IsLogExcludedChannel("alert-feed"))
+	assert.False(t, literal.IsLogExcludedChannel("alert-feed-2"))
+
+	prefixOnly := &BridgeConfig{LogExcludeChannels: []string{" # ", "~~", "   "}}
+	assert.False(t, prefixOnly.HasLogExcludeChannels())
+	assert.False(t, prefixOnly.IsLogExcludedChannel("#"))
+
+	assert.Equal(t, "ops", NormalizeLogChannelKey(" #~Ops "))
+	assert.Equal(t, "ops", NormalizeLogChannelKey("# ops "))
+	assert.Empty(t, NormalizeLogChannelKey(" ### "))
+}

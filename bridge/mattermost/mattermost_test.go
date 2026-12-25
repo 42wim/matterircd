@@ -1,6 +1,7 @@
 package mattermost
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -1848,4 +1849,471 @@ func TestMattermostSelfAndTeamReadRaceAndListGroupDM(t *testing.T) {
 	assert.Equal(t, "#town-square", m.listChannelName(context.Background(), mainCh, "team-main"))
 	assert.Equal(t, "other/ops", m.listChannelName(context.Background(), otherCh, "team-main"))
 	assert.Equal(t, "#orphan", m.listChannelName(context.Background(), orphanCh, "team-main"))
+}
+
+func TestMattermostLogExcludeUsers(t *testing.T) {
+	cfgPath := filepath.Join(t.TempDir(), "matterircd.toml")
+
+	err := os.WriteFile(cfgPath, []byte("EnableTyping = true\n\n[mattermost]\nLogExcludeUsers = [\"is-flux-bot\", \"ci-webhook\"]\n"), 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := config.Load(cfgPath, pflag.NewFlagSet("test", pflag.ContinueOnError))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ch := &model.Channel{Id: "ch-1", Name: "ops", TeamId: "team-1", Type: model.ChannelTypeOpen}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+
+		if r.URL.Path == "/api/v4/channels/ch-1" {
+			_ = json.NewEncoder(w).Encode(ch)
+			return
+		}
+
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	t.Cleanup(srv.Close)
+
+	mc := matterclient.New("", "", "", "", "")
+	mc.Client = model.NewAPIv4Client(srv.URL)
+	mc.User = &model.User{Id: "me-id000000000000000000000", Username: "me"}
+	mc.Team = &matterclient.Team{ID: "team-1", Team: &model.Team{Id: "team-1", Name: "main"}}
+	mc.UpdateUser(&model.User{Id: "55n7z5xprfrj5qza7m1rqj7zpe", Username: "is-flux-bot"})
+	mc.UpdateUser(&model.User{Id: "11111111111111111111111111", Username: "alice"})
+
+	m := newTestMattermost(t)
+	m.cfg = cfg
+	m.mc = mc
+	m.eventChan = make(chan *bridge.Event, 8)
+
+	var logBuf bytes.Buffer
+
+	testLog := logrus.New()
+	testLog.SetOutput(&logBuf)
+	testLog.SetLevel(logrus.TraceLevel)
+	entry := logrus.NewEntry(testLog)
+
+	// Posted event from excluded user (matched via cached username and sender_name) emits no debug/trace logs,
+	// while still delivering the message event.
+	botPost := &model.Post{
+		Id:        "post-bot-1",
+		ChannelId: "ch-1",
+		UserId:    "55n7z5xprfrj5qza7m1rqj7zpe",
+		Message:   "noisy reconciliation error",
+	}
+	botRaw := model.NewWebSocketEvent(model.WebsocketEventPosted, "team-1", "ch-1", "", nil, "")
+	botRaw.Add("sender_name", "@is-flux-bot")
+	botRaw.Add("channel_type", string(model.ChannelTypeOpen))
+	botRaw.Add("post", botPost)
+
+	m.processWsWorkItem(t.Context(), wsWorkItem{msg: &matterclient.Message{Raw: botRaw, Post: botPost}}, entry)
+	assert.Empty(t, logBuf.String())
+
+	got := <-m.eventChan
+	cm, ok := got.Data.(*bridge.ChannelMessageEvent)
+	assert.True(t, ok)
+	assert.Equal(t, "noisy reconciliation error", cm.Text)
+
+	// Webhook post with excluded override_username is also suppressed.
+	hookPost := &model.Post{
+		Id:        "post-hook-1",
+		ChannelId: "ch-1",
+		UserId:    "11111111111111111111111111",
+		Message:   "webhook noise",
+		Props:     model.StringInterface{"override_username": "ci-webhook"},
+	}
+	hookRaw := model.NewWebSocketEvent(model.WebsocketEventPosted, "team-1", "ch-1", "", nil, "")
+	hookRaw.Add("channel_type", string(model.ChannelTypeOpen))
+	hookRaw.Add("post", hookPost)
+
+	m.processWsWorkItem(t.Context(), wsWorkItem{msg: &matterclient.Message{Raw: hookRaw, Post: hookPost}}, entry)
+	assert.Empty(t, logBuf.String())
+	<-m.eventChan
+
+	// Typing and user_updated events for excluded user are suppressed at trace level too.
+	typingRaw := model.NewWebSocketEvent(model.WebsocketEventTyping, "team-1", "ch-1", "", nil, "")
+	typingRaw.Add("user_id", "55n7z5xprfrj5qza7m1rqj7zpe")
+	m.processWsWorkItem(t.Context(), wsWorkItem{msg: &matterclient.Message{Raw: typingRaw}}, entry)
+	assert.Empty(t, logBuf.String())
+	<-m.eventChan
+
+	userUpdRaw := model.NewWebSocketEvent(model.WebsocketEventUserUpdated, "", "", "", nil, "")
+	userUpdRaw.Add("user", &model.User{Id: "55n7z5xprfrj5qza7m1rqj7zpe", Username: "is-flux-bot"})
+	m.processWsWorkItem(t.Context(), wsWorkItem{msg: &matterclient.Message{Raw: userUpdRaw}}, entry)
+	assert.Empty(t, logBuf.String())
+	<-m.eventChan
+
+	// Non-excluded user is still logged normally.
+	alicePost := &model.Post{
+		Id:        "post-alice-1",
+		ChannelId: "ch-1",
+		UserId:    "11111111111111111111111111",
+		Message:   "hello team",
+	}
+	aliceRaw := model.NewWebSocketEvent(model.WebsocketEventPosted, "team-1", "ch-1", "", nil, "")
+	aliceRaw.Add("sender_name", "@alice")
+	aliceRaw.Add("channel_type", string(model.ChannelTypeOpen))
+	aliceRaw.Add("post", alicePost)
+
+	m.processWsWorkItem(t.Context(), wsWorkItem{msg: &matterclient.Message{Raw: aliceRaw, Post: alicePost}}, entry)
+	assert.Contains(t, logBuf.String(), "WsRcvr")
+	assert.Contains(t, logBuf.String(), "user alice sent")
+	<-m.eventChan
+}
+
+func TestMattermostLogExcludeChannels(t *testing.T) {
+	cfgPath := filepath.Join(t.TempDir(), "matterircd.toml")
+
+	err := os.WriteFile(cfgPath, []byte("[mattermost]\nLogExcludeChannels = [\"#is-flux-notifications\"]\n"), 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := config.Load(cfgPath, pflag.NewFlagSet("test", pflag.ContinueOnError))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	mc := matterclient.New("", "", "", "", "")
+	mc.User = &model.User{Id: "me-id000000000000000000000", Username: "me"}
+	mc.Team = &matterclient.Team{ID: "team-1", Team: &model.Team{Id: "team-1", Name: "main"}}
+	mc.UpdateUser(&model.User{Id: "11111111111111111111111111", Username: "alice"})
+
+	m := newTestMattermost(t)
+	m.cfg = cfg
+	m.mc = mc
+	m.eventChan = make(chan *bridge.Event, 8)
+
+	var logBuf bytes.Buffer
+
+	testLog := logrus.New()
+	testLog.SetOutput(&logBuf)
+	testLog.SetLevel(logrus.TraceLevel)
+	entry := logrus.NewEntry(testLog)
+
+	// Normal post in excluded channel produces zero debug/trace logs but still delivers the event.
+	noisyPost := &model.Post{
+		Id:        "post-flux-1",
+		ChannelId: "ch-flux",
+		UserId:    "11111111111111111111111111",
+		Message:   "reconcile failed",
+	}
+	noisyRaw := model.NewWebSocketEvent(model.WebsocketEventPosted, "team-1", "ch-flux", "", nil, "")
+	noisyRaw.Add("channel_name", "is-flux-notifications")
+	noisyRaw.Add("channel_type", string(model.ChannelTypeOpen))
+	noisyRaw.Add("post", noisyPost)
+
+	m.processWsWorkItem(t.Context(), wsWorkItem{msg: &matterclient.Message{Raw: noisyRaw, Post: noisyPost}}, entry)
+	assert.Empty(t, logBuf.String())
+
+	got := <-m.eventChan
+	cm, ok := got.Data.(*bridge.ChannelMessageEvent)
+	assert.True(t, ok)
+	assert.Equal(t, "reconcile failed", cm.Text)
+
+	// System header change in the SAME excluded channel MUST still log.
+	headerPost := &model.Post{
+		Id:        "post-flux-hdr",
+		ChannelId: "ch-flux",
+		UserId:    "11111111111111111111111111",
+		Type:      model.PostTypeHeaderChange,
+		Message:   "alice updated the channel header",
+		Props:     model.StringInterface{"new_header": "Flux alerts"},
+	}
+	headerRaw := model.NewWebSocketEvent(model.WebsocketEventPosted, "team-1", "ch-flux", "", nil, "")
+	headerRaw.Add("channel_name", "is-flux-notifications")
+	headerRaw.Add("channel_type", string(model.ChannelTypeOpen))
+	headerRaw.Add("post", headerPost)
+
+	m.processWsWorkItem(t.Context(), wsWorkItem{msg: &matterclient.Message{Raw: headerRaw, Post: headerPost}}, entry)
+	assert.Contains(t, logBuf.String(), "WsRcvr")
+	<-m.eventChan
+
+	// Join event (user_added) in the SAME excluded channel MUST still log.
+	logBuf.Reset()
+
+	joinRaw := model.NewWebSocketEvent(model.WebsocketEventUserAdded, "team-1", "ch-flux", "", nil, "")
+	joinRaw.Add("user_id", "11111111111111111111111111")
+	m.processWsWorkItem(t.Context(), wsWorkItem{msg: &matterclient.Message{Raw: joinRaw}}, entry)
+	assert.Contains(t, logBuf.String(), "WsRcvr")
+	<-m.eventChan
+
+	// Regular post in a non-excluded channel MUST still log.
+	logBuf.Reset()
+
+	otherPost := &model.Post{
+		Id:        "post-ops-1",
+		ChannelId: "ch-ops",
+		UserId:    "11111111111111111111111111",
+		Message:   "hello ops",
+	}
+	otherRaw := model.NewWebSocketEvent(model.WebsocketEventPosted, "team-1", "ch-ops", "", nil, "")
+	otherRaw.Add("channel_name", "ops")
+	otherRaw.Add("channel_type", string(model.ChannelTypeOpen))
+	otherRaw.Add("post", otherPost)
+
+	m.processWsWorkItem(t.Context(), wsWorkItem{msg: &matterclient.Message{Raw: otherRaw, Post: otherPost}}, entry)
+	assert.Contains(t, logBuf.String(), "WsRcvr")
+	assert.Contains(t, logBuf.String(), "user alice sent")
+	<-m.eventChan
+}
+
+func newMattermostExclusionFixture(t *testing.T, tomlCfg string) (*Mattermost, *bytes.Buffer, *logrus.Entry) {
+	t.Helper()
+
+	cfgPath := filepath.Join(t.TempDir(), "matterircd.toml")
+
+	err := os.WriteFile(cfgPath, []byte(tomlCfg), 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := config.Load(cfgPath, pflag.NewFlagSet("test", pflag.ContinueOnError))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	mainTeam := &matterclient.Team{ID: "team-main", Team: &model.Team{Id: "team-main", Name: "main"}}
+	otherTeam := &matterclient.Team{ID: "team-other", Team: &model.Team{Id: "team-other", Name: "other"}}
+
+	const (
+		meID    = "me000000000000000000000000"
+		botID   = "55n7z5xprfrj5qza7m1rqj7zpe"
+		aliceID = "11111111111111111111111111"
+		dmChID  = "dm000000000000000000000001"
+		gmChID  = "gm000000000000000000000001"
+		otherTS = "ch000000000000000000000002"
+		otherOp = "ch000000000000000000000003"
+		mainTS  = "ch000000000000000000000001"
+	)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+
+		switch r.URL.Path {
+		case "/api/v4/channels/" + mainTS:
+			_ = json.NewEncoder(w).Encode(&model.Channel{Id: mainTS, TeamId: "team-main", Name: "town-square", Type: model.ChannelTypeOpen})
+		case "/api/v4/channels/" + otherTS:
+			_ = json.NewEncoder(w).Encode(&model.Channel{Id: otherTS, TeamId: "team-other", Name: "town-square", Type: model.ChannelTypeOpen})
+		case "/api/v4/channels/" + otherOp:
+			_ = json.NewEncoder(w).Encode(&model.Channel{Id: otherOp, TeamId: "team-other", Name: "ops", Type: model.ChannelTypeOpen})
+		case "/api/v4/channels/" + dmChID:
+			_ = json.NewEncoder(w).Encode(&model.Channel{Id: dmChID, Name: botID + "__" + meID, Type: model.ChannelTypeDirect})
+		case "/api/v4/channels/" + gmChID:
+			_ = json.NewEncoder(w).Encode(&model.Channel{Id: gmChID, Name: "gmhash", DisplayName: "alice, bob, carol", Type: model.ChannelTypeGroup})
+		case "/api/v4/users/" + botID:
+			_, _ = w.Write([]byte(`{"id":"` + botID + `","username":"is-flux-bot"}`))
+		case "/api/v4/users/" + aliceID:
+			_, _ = w.Write([]byte(`{"id":"` + aliceID + `","username":"alice"}`))
+		case "/api/v4/users/status/ids":
+			_ = json.NewEncoder(w).Encode([]*model.Status{{UserId: botID, Status: model.StatusOnline, LastActivityAt: time.Now().UnixMilli()}})
+		case "/api/v4/files/f1/link":
+			_, _ = w.Write([]byte(`{"link":"https://chat.example/files/f1"}`))
+		case "/api/v4/files/f1/info":
+			_ = json.NewEncoder(w).Encode(&model.FileInfo{Id: "f1", Name: "artifact.txt", Size: 12})
+		case "/api/v4/channels/members/" + meID + "/view":
+			_ = json.NewEncoder(w).Encode(&model.ChannelViewResponse{})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	mc := matterclient.New("", "", "", "", "")
+	mc.Client = model.NewAPIv4Client(srv.URL)
+	mc.User = &model.User{Id: meID, Username: "me"}
+	mc.Team = mainTeam
+	mc.OtherTeams = map[string]*matterclient.Team{"team-main": mainTeam, "team-other": otherTeam}
+	mc.UpdateUser(&model.User{Id: aliceID, Username: "alice"})
+	// Populate channel cache via GetChannel.
+	_ = mc.GetChannel(t.Context(), mainTS)
+	_ = mc.GetChannel(t.Context(), otherTS)
+	_ = mc.GetChannel(t.Context(), otherOp)
+	_ = mc.GetChannel(t.Context(), dmChID)
+	_ = mc.GetChannel(t.Context(), gmChID)
+
+	m := newTestMattermost(t)
+	m.cfg = cfg
+	m.mc = mc
+	m.instanceTag = "inst-1"
+	m.eventChan = make(chan *bridge.Event, 16)
+	m.msgParentCache, _ = lru.New[string, CachedPost](16)
+	m.msgLastSentCache, _ = lru.New[string, string](16)
+	m.msgParentCache.Add("root-1", CachedPost{ReplyMsg: " (re @alice: hi)"})
+
+	logBuf := &bytes.Buffer{}
+	testLog := logrus.New()
+	testLog.SetOutput(logBuf)
+	testLog.SetLevel(logrus.TraceLevel)
+	entry := logrus.NewEntry(testLog)
+
+	return m, logBuf, entry
+}
+
+func TestMattermostLogExcludeJSONMultiTeamGMAndDMGuard(t *testing.T) {
+	m, logBuf, entry := newMattermostExclusionFixture(t, `
+EnableTyping = true
+
+[mattermost]
+LogExcludeUsers = ["is-flux-bot", "ci-webhook"]
+LogExcludeChannels = ["#town-square", "#other/ops", "#alice-bob-carol", "dm000000000000000000000001"]
+`)
+
+	brCfg := &m.cfg.Current().Mattermost.Bridge
+
+	// Multi-team: #town-square excludes main team's town-square, NOT other/town-square; #other/ops excludes other/ops.
+	assert.True(t, m.isLogExcludedChannelWithCfg(t.Context(), brCfg, "ch000000000000000000000001"))
+	assert.False(t, m.isLogExcludedChannelWithCfg(t.Context(), brCfg, "ch000000000000000000000002", "town-square"))
+	assert.True(t, m.isLogExcludedChannelWithCfg(t.Context(), brCfg, "ch000000000000000000000003"))
+
+	// Group DM matches normalized display name (#alice-bob-carol); 1:1 DM is never excluded by LogExcludeChannels.
+	assert.True(t, m.isLogExcludedChannelWithCfg(t.Context(), brCfg, "gm000000000000000000000001"))
+	assert.False(t, m.isLogExcludedChannelWithCfg(t.Context(), brCfg, "dm000000000000000000000001"))
+
+	// JSON-string data["post"] (ephemeral_message with Post == nil), data["reaction"], and map/JSON data["user"].
+	ephRaw := model.NewWebSocketEvent(model.WebsocketEventEphemeralMessage, "team-main", "ch000000000000000000000001", "", nil, "")
+	ephRaw.Add("post", `{"id":"eph1","channel_id":"ch000000000000000000000001","user_id":"11111111111111111111111111","message":"ephemeral"}`)
+	m.processWsWorkItem(t.Context(), wsWorkItem{msg: &matterclient.Message{Raw: ephRaw}}, entry)
+
+	reactRaw := model.NewWebSocketEvent(model.WebsocketEventReactionAdded, "team-main", "ch000000000000000000000001", "", nil, "")
+	reactRaw.Add("reaction", `{"user_id":"11111111111111111111111111","post_id":"root-1","emoji_name":"+1"}`)
+	m.processWsWorkItem(t.Context(), wsWorkItem{msg: &matterclient.Message{Raw: reactRaw}}, entry)
+
+	userMapRaw := model.NewWebSocketEvent(model.WebsocketEventUserUpdated, "", "", "", nil, "")
+	userMapRaw.Add("user", map[string]any{"id": "55n7z5xprfrj5qza7m1rqj7zpe", "username": "is-flux-bot"})
+	m.processWsWorkItem(t.Context(), wsWorkItem{msg: &matterclient.Message{Raw: userMapRaw}}, entry)
+
+	// broadcast.UserId fallback on typing suppresses excluded user.
+	bTypingRaw := model.NewWebSocketEvent(model.WebsocketEventTyping, "team-main", "ch000000000000000000000002", "55n7z5xprfrj5qza7m1rqj7zpe", nil, "")
+	m.processWsWorkItem(t.Context(), wsWorkItem{msg: &matterclient.Message{Raw: bTypingRaw}}, entry)
+
+	// CRT thread_updated, channel_viewed, and multiple_channels_viewed suppress excluded channels.
+	threadRaw := model.NewWebSocketEvent(model.WebsocketEventThreadUpdated, "team-main", "ch000000000000000000000001", "", nil, "")
+	threadRaw.Add("thread", `{"post":{"id":"t1","channel_id":"ch000000000000000000000001","user_id":"11111111111111111111111111","message":"thread noise"}}`)
+	m.processWsWorkItem(t.Context(), wsWorkItem{msg: &matterclient.Message{Raw: threadRaw}}, entry)
+
+	viewedRaw := model.NewWebSocketEvent("channel_viewed", "team-main", "", "", nil, "")
+	viewedRaw.Add("channel_id", "ch000000000000000000000001")
+	m.processWsWorkItem(t.Context(), wsWorkItem{msg: &matterclient.Message{Raw: viewedRaw}}, entry)
+
+	multiViewedRaw := model.NewWebSocketEvent(model.WebsocketEventMultipleChannelsViewed, "team-main", "", "", nil, "")
+	multiViewedRaw.Add("channel_times", map[string]any{"ch000000000000000000000001": float64(1234)})
+	m.processWsWorkItem(t.Context(), wsWorkItem{msg: &matterclient.Message{Raw: multiViewedRaw}}, entry)
+
+	assert.Empty(t, logBuf.String())
+
+	// multiple_channels_viewed with a non-excluded channel MUST still log.
+	mixedViewedRaw := model.NewWebSocketEvent(model.WebsocketEventMultipleChannelsViewed, "team-main", "", "", nil, "")
+	mixedViewedRaw.Add("channel_times", map[string]any{
+		"ch000000000000000000000001": float64(1234),
+		"ch000000000000000000000002": float64(1235),
+	})
+	m.processWsWorkItem(t.Context(), wsWorkItem{msg: &matterclient.Message{Raw: mixedViewedRaw}}, entry)
+	assert.Contains(t, logBuf.String(), "WsRecvr")
+
+	logBuf.Reset()
+
+	// Non-excluded other/town-square post MUST still log!
+	otherPost := &model.Post{Id: "p-other", ChannelId: "ch000000000000000000000002", UserId: "11111111111111111111111111", Message: "other team town-square"}
+	otherRaw := model.NewWebSocketEvent(model.WebsocketEventPosted, "team-other", "ch000000000000000000000002", "", nil, "")
+	otherRaw.Add("channel_name", "town-square")
+	otherRaw.Add("channel_type", string(model.ChannelTypeOpen))
+	otherRaw.Add("post", otherPost)
+	m.processWsWorkItem(t.Context(), wsWorkItem{msg: &matterclient.Message{Raw: otherRaw, Post: otherPost}}, entry)
+	assert.Contains(t, logBuf.String(), "WsRcvr")
+}
+
+func TestMattermostLogExcludeHandlersWebhookFilesAndReplayScope(t *testing.T) {
+	m, logBuf, entry := newMattermostExclusionFixture(t, `
+EnableTyping = true
+
+[mattermost]
+LogExcludeUsers = ["is-flux-bot", "ci-webhook"]
+LogExcludeChannels = ["#town-square"]
+`)
+
+	prevLogger := logger
+	logger = entry
+
+	t.Cleanup(func() {
+		logger = prevLogger
+	})
+
+	// Hyphenated webhook override_username with file attachment suppresses buildFileEvent log even when
+	// validIRCNickRegExp keeps alice as ghost, while still emitting both message and file events.
+	hookFilePost := &model.Post{
+		Id:        "file1",
+		ChannelId: "ch000000000000000000000002",
+		UserId:    "11111111111111111111111111",
+		Message:   "ci artifact",
+		FileIds:   []string{"f1"},
+		Props:     model.StringInterface{"override_username": "ci-webhook"},
+		Metadata:  &model.PostMetadata{Files: []*model.FileInfo{{Id: "f1", Name: "artifact.txt", Size: 12}}},
+	}
+	hookFileRaw := model.NewWebSocketEvent(model.WebsocketEventPosted, "team-other", "ch000000000000000000000002", "", nil, "")
+	hookFileRaw.Add("channel_type", string(model.ChannelTypeOpen))
+	hookFileRaw.Add("post", hookFilePost)
+	m.processWsWorkItem(t.Context(), wsWorkItem{msg: &matterclient.Message{Raw: hookFileRaw, Post: hookFilePost}}, entry)
+	assert.Empty(t, logBuf.String())
+	assert.Equal(t, "channel_message", (<-m.eventChan).Type)
+	assert.Equal(t, "file_event", (<-m.eventChan).Type)
+
+	// Uncached excluded user posting with a non-excluded override_username resolves via GetUser
+	// before override_username replaces ghost, suppressing override and post logs.
+	uncachedBotPost := &model.Post{
+		Id:        "p-uncached",
+		ChannelId: "ch000000000000000000000002",
+		UserId:    "55n7z5xprfrj5qza7m1rqj7zpe",
+		Message:   "uncached bot hook",
+		Props:     model.StringInterface{"override_username": "customhook"},
+	}
+	uncachedRaw := model.NewWebSocketEvent(model.WebsocketEventPosted, "team-other", "ch000000000000000000000002", "", nil, "")
+	uncachedRaw.Add("channel_type", string(model.ChannelTypeOpen))
+	uncachedRaw.Add("post", uncachedBotPost)
+	m.handleWsActionPost(t.Context(), uncachedRaw, uncachedBotPost, nil, entry)
+	assert.NotContains(t, logBuf.String(), "found override username")
+	assert.NotContains(t, logBuf.String(), "user customhook sent")
+
+	logBuf.Reset()
+
+	// Once cached by the first post, subsequent posts from the same user emit zero logs.
+	m.handleWsActionPost(t.Context(), uncachedRaw, uncachedBotPost, nil, entry)
+
+	// wsActionPostSkip suppresses its traces for excluded channel.
+	ownPost := &model.Post{
+		Id:        "p-own",
+		ChannelId: "ch000000000000000000000001",
+		UserId:    "me000000000000000000000000",
+		RootId:    "root-1",
+		Message:   "own echo in excluded channel",
+		Props:     model.StringInterface{"matterircd_me000000000000000000000000": "inst-1"},
+	}
+	ownRaw := model.NewWebSocketEvent(model.WebsocketEventPosted, "team-main", "ch000000000000000000000001", "", nil, "")
+	ownRaw.Add("channel_type", string(model.ChannelTypeOpen))
+	ownRaw.Add("post", ownPost)
+	m.processWsWorkItem(t.Context(), wsWorkItem{msg: &matterclient.Message{Raw: ownRaw, Post: ownPost}}, entry)
+	assert.Empty(t, logBuf.String())
+
+	// formatMessage suppresses replay reply-cache traces for excluded channels/users,
+	// while keeping scrollback, search, and details logged.
+	excludedReply := &model.Post{
+		Id:        "p-reply",
+		ChannelId: "ch000000000000000000000001",
+		UserId:    "55n7z5xprfrj5qza7m1rqj7zpe",
+		RootId:    "root-1",
+		Message:   "replayed reply",
+	}
+	_ = m.formatMessage(t.Context(), excludedReply, "replay", entry)
+	assert.Empty(t, logBuf.String())
+
+	for _, eventType := range []string{"scrollback", "search", "details"} {
+		logBuf.Reset()
+
+		_ = m.formatMessage(t.Context(), excludedReply, eventType, entry)
+		assert.Contains(t, logBuf.String(), "Found saved reply for parent post root-1", eventType)
+	}
 }

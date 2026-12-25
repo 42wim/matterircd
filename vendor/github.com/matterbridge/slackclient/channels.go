@@ -1064,6 +1064,23 @@ func (c *Client) CreateChannel(ctx context.Context, name string, isPrivate bool)
 	return ch, nil
 }
 
+// GetCachedChannelName returns the cached IRC channel name (with leading '#')
+// for channelID without triggering any network requests.
+func (c *Client) GetCachedChannelName(channelID string) string {
+	if channelID == "" {
+		return ""
+	}
+
+	c.RLock()
+	defer c.RUnlock()
+
+	if name := c.channels[channelID]; name != "" {
+		return name
+	}
+
+	return c.channels[normalizeChannelID(channelID)]
+}
+
 // GetCachedChannelID resolves a channel ID or name from the local cache without
 // triggering any network requests.
 func (c *Client) GetCachedChannelID(name string) string {

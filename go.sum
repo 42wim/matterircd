@@ -150,8 +150,8 @@ github.com/matterbridge/rocketchatclient v0.0.0-20261224204954-9800e51a02a7 h1:z
 github.com/matterbridge/rocketchatclient v0.0.0-20261224204954-9800e51a02a7/go.mod h1:NyoYE4L4YsLI5l1HMDrQ7xThK3aZq8LcMknUj2YLW0M=
 github.com/matterbridge/signalclient v0.0.0-20261224065608-13866aee1336 h1:rRR0KGp94/8G8LmtJN1y4uYqVsNebA3uys6bs0lwq2U=
 github.com/matterbridge/signalclient v0.0.0-20261224065608-13866aee1336/go.mod h1:KVPDZbD77Q4zAXGBgDMGItecbQsnPUIT5fqdz7PU5lw=
-github.com/matterbridge/slackclient v0.0.0-20261224213919-a2f0a8678a26 h1:hv/1kd+4fpfL8lzXD+h7fN1OwRN7weF3093Sx0/OnTo=
-github.com/matterbridge/slackclient v0.0.0-20261224213919-a2f0a8678a26/go.mod h1:rTI/e1WlJj9afqn0HnyRMW4FzLQyAqXrkpLZb81NbXM=
+github.com/matterbridge/slackclient v0.0.0-20261225092741-714e738d0b99 h1:PATVGmWwAdmt0csntCF3PQs10xvjJBtLUYJhCY8ZrVc=
+github.com/matterbridge/slackclient v0.0.0-20261225092741-714e738d0b99/go.mod h1:rTI/e1WlJj9afqn0HnyRMW4FzLQyAqXrkpLZb81NbXM=
 github.com/matterbridge/whatsappclient v0.0.0-20261224063941-9c9aacd61af5 h1:JIi4uPW8KLeapSDXk3tjJEK5S56d5azFxuGDE0MayG8=
 github.com/matterbridge/whatsappclient v0.0.0-20261224063941-9c9aacd61af5/go.mod h1:LS6YcRNqGqBE1wiqwAZzt8NOLUOINoFRBzQX45amFB8=
 github.com/mattermost/go-i18n v1.11.1-0.20211013152124-5c415071e404 h1:Khvh6waxG1cHc4Cz5ef9n3XVCxRWpAKUtqg9PJl5+y8=

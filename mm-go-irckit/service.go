@@ -1904,13 +1904,13 @@ func (u *User) sendScrollback(target, from, msg, timeTag string) {
 			msgPrefix = nil
 		}
 
-		_ = u.Encode(&irc.Message{
+		_ = u.encodeSingle(&irc.Message{
 			Prefix:        msgPrefix,
 			Command:       cmd,
 			Params:        []string{target},
 			Trailing:      line,
 			EmptyTrailing: true,
-		})
+		}, false)
 	}
 }
 

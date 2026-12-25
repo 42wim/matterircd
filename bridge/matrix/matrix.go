@@ -726,7 +726,7 @@ func (m *Matrix) handleMessage(msg *matrixclient.Message, echo, direct bool, pee
 
 	mxCfg := m.cfg.Matrix()
 	if !mxCfg.HideReplies && msg.ParentID != "" {
-		message, err := m.addParentMsg(m.ctx, msg.RoomID, msg.ParentID, text, mxCfg.ShortenRepliesTo, "@")
+		message, err := m.addParentMsg(m.ctx, msg.RoomID, msg.ParentID, text, mxCfg.ShortenRepliesTo, "@", m.shouldSuppressRoomDebug(msg.Sender, ghost, direct, msg.RoomID))
 		if err != nil {
 			logger.Errorf("Unable to get parent post for %s: %s", msg.EventID, err)
 		}
@@ -834,7 +834,9 @@ func (m *Matrix) handleReaction(r *matrixclient.Reaction, direct bool, peer id.U
 
 	mxCfg := m.cfg.Matrix()
 	if !mxCfg.HideReplies {
-		message, err := m.addParentMsg(m.ctx, r.RoomID, r.ParentID, text, mxCfg.ShortenRepliesTo, "@")
+		logExcluded := m.shouldSuppressRoomDebug(r.Sender, ghost, direct, r.RoomID)
+
+		message, err := m.addParentMsg(m.ctx, r.RoomID, r.ParentID, text, mxCfg.ShortenRepliesTo, "@", logExcluded)
 		if err != nil {
 			logger.Errorf("Unable to get parent post for %s: %s", r.ParentID, err)
 		} else {
@@ -1224,7 +1226,7 @@ func (m *Matrix) recordSentWithRoom(ctx context.Context, channelID string, roomI
 	}
 
 	if !m.cfg.Matrix().HideReplies && roomID != "" {
-		parentMsg, err := m.addParentMsg(ctx, roomID, id.EventID(parentID), summary, m.cfg.Matrix().ShortenRepliesTo, "@")
+		parentMsg, err := m.addParentMsg(ctx, roomID, id.EventID(parentID), summary, m.cfg.Matrix().ShortenRepliesTo, "@", false)
 		if err != nil {
 			logger.Errorf("recordSent: unable to get parent post for %s: %s", parentID, err)
 		} else {
@@ -1983,12 +1985,161 @@ func (m *Matrix) messageType(text string) string {
 	return ""
 }
 
+func matrixMXIDFromIdent(user string) string {
+	raw, ok := strings.CutPrefix(user, "~")
+	if !ok {
+		return ""
+	}
+
+	idx := strings.LastIndexByte(raw, '/')
+	if idx <= 0 || idx+1 >= len(raw) {
+		return ""
+	}
+
+	return "@" + raw[:idx] + ":" + raw[idx+1:]
+}
+
+func (m *Matrix) isLogExcludedUser(ids ...string) bool {
+	if m == nil || m.cfg == nil {
+		return false
+	}
+
+	return m.cfg.Current().Matrix.Bridge.IsLogExcludedUser(ids...)
+}
+
+func (m *Matrix) isLogExcludedUserInfo(info *bridge.UserInfo) bool {
+	if info == nil {
+		return false
+	}
+
+	userHost := ""
+	if info.Ident != "" && info.Host != "" {
+		userHost = info.Ident + "@" + info.Host
+	}
+
+	return m.isLogExcludedUser(info.Nick, info.Username, info.User, matrixMXIDFromIdent(info.User), userHost)
+}
+
+func (m *Matrix) shouldSuppressRoomDebug(sender id.UserID, info *bridge.UserInfo, direct bool, roomID id.RoomID) bool {
+	if !logger.Logger.IsLevelEnabled(logrus.DebugLevel) {
+		return true
+	}
+
+	return m.isLogExcludedRoomEvent(sender, info, direct, roomID)
+}
+
+func (m *Matrix) isLogExcludedRoomEvent(sender id.UserID, info *bridge.UserInfo, direct bool, roomID id.RoomID) bool {
+	return m.isLogExcludedUser(sender.String()) || m.isLogExcludedUserInfo(info) || (!direct && m.isLogExcludedRoom(roomID))
+}
+
+func (m *Matrix) IsLogExcludedChannelID(channelID string) bool {
+	return m.isLogExcludedRoom(id.RoomID(channelID))
+}
+
+func (m *Matrix) roomNamesForLogExclude(brCfg *config.BridgeConfig, roomID id.RoomID) ([]string, bool) {
+	m.roomNamesMu.Lock()
+	rn, ok := m.roomNames[roomID]
+	m.roomNamesMu.Unlock()
+
+	if ok {
+		if brCfg.IsLogExcludedChannel(rn.name, rn.base) {
+			return nil, true
+		}
+
+		var names []string
+		if rn.name != "" {
+			names = append(names, rn.name)
+		}
+
+		if rn.base != "" && rn.base != rn.name {
+			names = append(names, rn.base)
+		}
+
+		return names, false
+	}
+
+	if m.mc == nil {
+		return nil, false
+	}
+
+	info, found := m.mc.Room(roomID)
+	if !found {
+		return nil, false
+	}
+
+	if brCfg.IsLogExcludedChannel(info.Name) {
+		return nil, true
+	}
+
+	if trimmed := strings.TrimPrefix(info.Name, "#"); trimmed != "" {
+		return []string{trimmed}, false
+	}
+
+	return nil, false
+}
+
+func (m *Matrix) isLogExcludedRoom(roomID id.RoomID) bool {
+	if m == nil || m.cfg == nil || roomID == "" {
+		return false
+	}
+
+	brCfg := &m.cfg.Current().Matrix.Bridge
+	if !brCfg.HasLogExcludeChannels() {
+		return false
+	}
+
+	if m.mc != nil && m.isOneToOneDM(roomID) {
+		return false
+	}
+
+	if brCfg.IsLogExcludedChannel(roomID.String()) {
+		return true
+	}
+
+	spaceRoomNames, matched := m.roomNamesForLogExclude(brCfg, roomID)
+	if matched {
+		return true
+	}
+
+	return m.isLogExcludedRoomSpaces(brCfg, roomID, spaceRoomNames...)
+}
+
+func (m *Matrix) isLogExcludedRoomSpaces(brCfg *config.BridgeConfig, roomID id.RoomID, roomNames ...string) bool {
+	if m.mc == nil || len(roomNames) == 0 {
+		return false
+	}
+
+	roomTeams := m.mc.RoomTeams(roomID)
+	if len(roomTeams) == 0 {
+		return false
+	}
+
+	teams := m.mc.Teams()
+	for _, teamID := range roomTeams {
+		for _, team := range teams {
+			if team.ID != teamID || team.Name == "" {
+				continue
+			}
+
+			for _, roomName := range roomNames {
+				if roomName != "" && brCfg.IsLogExcludedChannel(team.Name+"/"+roomName) {
+					return true
+				}
+			}
+		}
+	}
+
+	return false
+}
+
 //nolint:unparam
-func (m *Matrix) addParentMsg(ctx context.Context, roomID id.RoomID, parentID id.EventID, msg string, newLen int, uncounted string) (string, error) {
+func (m *Matrix) addParentMsg(ctx context.Context, roomID id.RoomID, parentID id.EventID, msg string, newLen int, uncounted string, logExcluded bool) (string, error) {
 	// Search and use cached reply if it exists.
 	replyMessage, ok := m.msgParentCache.Get(parentID)
 	if ok {
-		logger.Debugf("Found saved reply for parent post %s, using:%s", parentID, replyMessage)
+		if !logExcluded {
+			logger.Debugf("Found saved reply for parent post %s, using:%s", parentID, replyMessage)
+		}
 
 		return strings.TrimRight(msg, "\n") + replyMessage, nil
 	}
@@ -1999,7 +2150,10 @@ func (m *Matrix) addParentMsg(ctx context.Context, roomID id.RoomID, parentID id
 		return msg, err
 	}
 
-	logger.Debugf("Created reply for parent post %s:%s", parentID.String(), replyMessage)
+	if !logExcluded {
+		logger.Debugf("Created reply for parent post %s:%s", parentID.String(), replyMessage)
+	}
+
 	m.msgParentCache.Add(parentID, replyMessage)
 
 	return strings.TrimRight(msg, "\n") + replyMessage, nil

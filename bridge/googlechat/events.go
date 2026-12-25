@@ -15,6 +15,7 @@ import (
 	"github.com/42wim/matterircd/config"
 	"github.com/42wim/matterircd/utils"
 	"github.com/matterbridge/googlechatclient"
+	"github.com/sirupsen/logrus"
 )
 
 var googleChatBroadcastMentionRegexp = regexp.MustCompile(`(?i)(?:^|\s)@(?:all|channel|here|everyone)\b`)
@@ -320,7 +321,19 @@ func (g *GoogleChat) handleTyping(msg *googlechatclient.Message) {
 		parentID = encodeGoogleChatID(msg.Topic)
 	}
 
-	logger.Tracef("Received typing from %s in %s (topic=%s)", sender.Nick, msg.Channel, msg.Topic)
+	if logger != nil && logger.Logger != nil && logger.Logger.IsLevelEnabled(logrus.TraceLevel) {
+		excluded := false
+
+		if g.cfg != nil {
+			brCfg := &g.cfg.Current().GoogleChat.Bridge
+			excluded = brCfg.IsLogExcludedUser(sender.Nick, sender.Username, sender.User, sender.Ident, msg.UserID, msg.Username) ||
+				g.isLogExcludedChannel(msg.Channel)
+		}
+
+		if !excluded {
+			logger.Tracef("Received typing from %s in %s (topic=%s)", sender.Nick, msg.Channel, msg.Topic)
+		}
+	}
 
 	g.sendEvent(&bridge.Event{
 		Type: "typing",
@@ -1229,6 +1242,35 @@ func (g *GoogleChat) ensureConversationSynced(ctx context.Context, convID string
 	}
 
 	g.rebuildNames()
+}
+
+func (g *GoogleChat) IsLogExcludedChannelID(channelID string) bool {
+	return g.isLogExcludedChannel(channelID)
+}
+
+func (g *GoogleChat) isLogExcludedChannel(convID string) bool {
+	if g == nil || g.cfg == nil || convID == "" {
+		return false
+	}
+
+	brCfg := &g.cfg.Current().GoogleChat.Bridge
+	if !brCfg.HasLogExcludeChannels() {
+		return false
+	}
+
+	var displayName string
+
+	if g.gc != nil {
+		if conv := g.gc.GetChannel(convID); conv != nil {
+			if conv.Type == googlechatclient.ConversationDM || conv.Type == googlechatclient.ConversationSelfNote {
+				return false
+			}
+
+			displayName = conv.DisplayName
+		}
+	}
+
+	return brCfg.IsLogExcludedChannel(convID, g.ircChannelName(convID), displayName)
 }
 
 func (g *GoogleChat) isDMConversation(convID string) bool {

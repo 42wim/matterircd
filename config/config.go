@@ -154,6 +154,122 @@ type BridgeConfig struct {
 	QuoteAuthor   string
 
 	DirectoryURL string
+
+	LogExcludeUsers         []string
+	logExcludeUsersSet      map[string]struct{}
+	logExcludeUsersBuilt    bool
+	LogExcludeChannels      []string
+	logExcludeChannelsSet   map[string]struct{}
+	logExcludeChannelsBuilt bool
+}
+
+// NormalizeLogChannelKey normalizes a channel name or ID for LogExcludeChannels
+// lookup by trimming whitespace, stripping leading '#'/'~', and lowercasing.
+func NormalizeLogChannelKey(ch string) string {
+	ch = strings.TrimSpace(ch)
+	ch = strings.TrimLeft(ch, "#~")
+	ch = strings.TrimSpace(ch)
+
+	return strings.ToLower(ch)
+}
+
+// NormalizeLogUserKey normalizes a user identifier for LogExcludeUsers lookup
+// by trimming whitespace and lowercasing.
+func NormalizeLogUserKey(id string) string {
+	return strings.ToLower(strings.TrimSpace(id))
+}
+
+func buildNormalizedLogSet(entries []string, normalize func(string) string) map[string]struct{} {
+	if len(entries) == 0 {
+		return nil
+	}
+
+	set := make(map[string]struct{}, len(entries))
+
+	for _, entry := range entries {
+		if norm := normalize(entry); norm != "" {
+			set[norm] = struct{}{}
+		}
+	}
+
+	if len(set) == 0 {
+		return nil
+	}
+
+	return set
+}
+
+func hasNormalizedLogEntry(built bool, set map[string]struct{}, entries []string, normalize func(string) string) bool {
+	if built {
+		return len(set) > 0
+	}
+
+	for _, entry := range entries {
+		if normalize(entry) != "" {
+			return true
+		}
+	}
+
+	return false
+}
+
+func matchesNormalizedLogEntry(built bool, set map[string]struct{}, entries, candidates []string, normalize func(string) string) bool {
+	if built {
+		if len(set) == 0 {
+			return false
+		}
+
+		for _, id := range candidates {
+			if norm := normalize(id); norm != "" {
+				if _, ok := set[norm]; ok {
+					return true
+				}
+			}
+		}
+
+		return false
+	}
+
+	if len(entries) == 0 {
+		return false
+	}
+
+	for _, id := range candidates {
+		norm := normalize(id)
+		if norm == "" {
+			continue
+		}
+
+		for _, entry := range entries {
+			if entryNorm := normalize(entry); entryNorm != "" && norm == entryNorm {
+				return true
+			}
+		}
+	}
+
+	return false
+}
+
+// HasLogExcludeChannels reports whether any channels are excluded from message debug/trace logging.
+func (c *BridgeConfig) HasLogExcludeChannels() bool {
+	return c != nil && hasNormalizedLogEntry(c.logExcludeChannelsBuilt, c.logExcludeChannelsSet, c.LogExcludeChannels, NormalizeLogChannelKey)
+}
+
+// IsLogExcludedChannel reports whether any non-empty channel name or ID matches
+// LogExcludeChannels using case-insensitive exact matching (ignoring leading '#' or '~').
+func (c *BridgeConfig) IsLogExcludedChannel(ids ...string) bool {
+	return c != nil && matchesNormalizedLogEntry(c.logExcludeChannelsBuilt, c.logExcludeChannelsSet, c.LogExcludeChannels, ids, NormalizeLogChannelKey)
+}
+
+// HasLogExcludeUsers reports whether any users are excluded from debug/trace logging.
+func (c *BridgeConfig) HasLogExcludeUsers() bool {
+	return c != nil && hasNormalizedLogEntry(c.logExcludeUsersBuilt, c.logExcludeUsersSet, c.LogExcludeUsers, NormalizeLogUserKey)
+}
+
+// IsLogExcludedUser reports whether any non-empty identifier matches LogExcludeUsers
+// using case-insensitive exact matching.
+func (c *BridgeConfig) IsLogExcludedUser(ids ...string) bool {
+	return c != nil && matchesNormalizedLogEntry(c.logExcludeUsersBuilt, c.logExcludeUsersSet, c.LogExcludeUsers, ids, NormalizeLogUserKey)
 }
 
 type FormatterConfig struct {
@@ -386,6 +502,18 @@ func (c *Config) resolveInheritedKey(section, name string) (string, bool) {
 	return "", false
 }
 
+func (c *Config) populateLogExcludes(bc *BridgeConfig, section string) {
+	users := append([]string(nil), c.v.GetStringSlice(c.key(section, "LogExcludeUsers"))...)
+	bc.LogExcludeUsers = users
+	bc.logExcludeUsersSet = buildNormalizedLogSet(users, NormalizeLogUserKey)
+	bc.logExcludeUsersBuilt = true
+
+	channels := append([]string(nil), c.v.GetStringSlice(c.key(section, "LogExcludeChannels"))...)
+	bc.LogExcludeChannels = channels
+	bc.logExcludeChannelsSet = buildNormalizedLogSet(channels, NormalizeLogChannelKey)
+	bc.logExcludeChannelsBuilt = true
+}
+
 func (c *Config) buildBridgeConfig(section string) BridgeConfig {
 	k := func(name string) string { return c.key(section, name) }
 
@@ -415,7 +543,7 @@ func (c *Config) buildBridgeConfig(section string) BridgeConfig {
 		quoteThreaded = c.v.GetBool(key)
 	}
 
-	return BridgeConfig{
+	bc := BridgeConfig{
 		Disable: c.v.GetBool(k("Disable")),
 		// Restrict is protocol-specific and intentionally not inherited from [bridge]/[common].
 		Restrict: append([]string(nil), c.v.GetStringSlice(section+".Restrict")...),
@@ -444,6 +572,9 @@ func (c *Config) buildBridgeConfig(section string) BridgeConfig {
 
 		DirectoryURL: c.v.GetString(k("DirectoryURL")),
 	}
+	c.populateLogExcludes(&bc, section)
+
+	return bc
 }
 
 const (
