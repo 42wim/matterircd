@@ -178,15 +178,15 @@ func NormalizeLogUserKey(id string) string {
 	return strings.ToLower(strings.TrimSpace(id))
 }
 
-func buildLogExcludeChannelsSet(channels []string) map[string]struct{} {
-	if len(channels) == 0 {
+func buildNormalizedLogSet(entries []string, normalize func(string) string) map[string]struct{} {
+	if len(entries) == 0 {
 		return nil
 	}
 
-	set := make(map[string]struct{}, len(channels))
+	set := make(map[string]struct{}, len(entries))
 
-	for _, ch := range channels {
-		if norm := NormalizeLogChannelKey(ch); norm != "" {
+	for _, entry := range entries {
+		if norm := normalize(entry); norm != "" {
 			set[norm] = struct{}{}
 		}
 	}
@@ -198,148 +198,77 @@ func buildLogExcludeChannelsSet(channels []string) map[string]struct{} {
 	return set
 }
 
-// HasLogExcludeChannels reports whether any channels are excluded from message debug/trace logging.
-func (c *BridgeConfig) HasLogExcludeChannels() bool {
-	if c == nil {
-		return false
+func hasNormalizedLogEntry(built bool, set map[string]struct{}, entries []string, normalize func(string) string) bool {
+	if built {
+		return len(set) > 0
 	}
 
-	if c.logExcludeChannelsBuilt {
-		return len(c.logExcludeChannelsSet) > 0
-	}
-
-	for _, entry := range c.LogExcludeChannels {
-		if NormalizeLogChannelKey(entry) != "" {
+	for _, entry := range entries {
+		if normalize(entry) != "" {
 			return true
 		}
 	}
 
 	return false
+}
+
+func matchesNormalizedLogEntry(built bool, set map[string]struct{}, entries, candidates []string, normalize func(string) string) bool {
+	if built {
+		if len(set) == 0 {
+			return false
+		}
+
+		for _, id := range candidates {
+			if norm := normalize(id); norm != "" {
+				if _, ok := set[norm]; ok {
+					return true
+				}
+			}
+		}
+
+		return false
+	}
+
+	if len(entries) == 0 {
+		return false
+	}
+
+	for _, id := range candidates {
+		norm := normalize(id)
+		if norm == "" {
+			continue
+		}
+
+		for _, entry := range entries {
+			if entryNorm := normalize(entry); entryNorm != "" && norm == entryNorm {
+				return true
+			}
+		}
+	}
+
+	return false
+}
+
+// HasLogExcludeChannels reports whether any channels are excluded from message debug/trace logging.
+func (c *BridgeConfig) HasLogExcludeChannels() bool {
+	return c != nil && hasNormalizedLogEntry(c.logExcludeChannelsBuilt, c.logExcludeChannelsSet, c.LogExcludeChannels, NormalizeLogChannelKey)
 }
 
 // IsLogExcludedChannel reports whether any non-empty channel name or ID matches
 // LogExcludeChannels using case-insensitive exact matching (ignoring leading '#' or '~').
 func (c *BridgeConfig) IsLogExcludedChannel(ids ...string) bool {
-	if c == nil {
-		return false
-	}
-
-	if c.logExcludeChannelsBuilt {
-		if len(c.logExcludeChannelsSet) == 0 {
-			return false
-		}
-
-		for _, id := range ids {
-			if norm := NormalizeLogChannelKey(id); norm != "" {
-				if _, ok := c.logExcludeChannelsSet[norm]; ok {
-					return true
-				}
-			}
-		}
-
-		return false
-	}
-
-	if len(c.LogExcludeChannels) == 0 {
-		return false
-	}
-
-	for _, id := range ids {
-		norm := NormalizeLogChannelKey(id)
-		if norm == "" {
-			continue
-		}
-
-		for _, entry := range c.LogExcludeChannels {
-			if entryNorm := NormalizeLogChannelKey(entry); entryNorm != "" && norm == entryNorm {
-				return true
-			}
-		}
-	}
-
-	return false
-}
-
-func buildLogExcludeUsersSet(users []string) map[string]struct{} {
-	if len(users) == 0 {
-		return nil
-	}
-
-	set := make(map[string]struct{}, len(users))
-
-	for _, u := range users {
-		if norm := NormalizeLogUserKey(u); norm != "" {
-			set[norm] = struct{}{}
-		}
-	}
-
-	if len(set) == 0 {
-		return nil
-	}
-
-	return set
+	return c != nil && matchesNormalizedLogEntry(c.logExcludeChannelsBuilt, c.logExcludeChannelsSet, c.LogExcludeChannels, ids, NormalizeLogChannelKey)
 }
 
 // HasLogExcludeUsers reports whether any users are excluded from debug/trace logging.
 func (c *BridgeConfig) HasLogExcludeUsers() bool {
-	if c == nil {
-		return false
-	}
-
-	if c.logExcludeUsersBuilt {
-		return len(c.logExcludeUsersSet) > 0
-	}
-
-	for _, entry := range c.LogExcludeUsers {
-		if NormalizeLogUserKey(entry) != "" {
-			return true
-		}
-	}
-
-	return false
+	return c != nil && hasNormalizedLogEntry(c.logExcludeUsersBuilt, c.logExcludeUsersSet, c.LogExcludeUsers, NormalizeLogUserKey)
 }
 
 // IsLogExcludedUser reports whether any non-empty identifier matches LogExcludeUsers
 // using case-insensitive exact matching.
 func (c *BridgeConfig) IsLogExcludedUser(ids ...string) bool {
-	if c == nil {
-		return false
-	}
-
-	if c.logExcludeUsersBuilt {
-		if len(c.logExcludeUsersSet) == 0 {
-			return false
-		}
-
-		for _, id := range ids {
-			if norm := NormalizeLogUserKey(id); norm != "" {
-				if _, ok := c.logExcludeUsersSet[norm]; ok {
-					return true
-				}
-			}
-		}
-
-		return false
-	}
-
-	if len(c.LogExcludeUsers) == 0 {
-		return false
-	}
-
-	for _, id := range ids {
-		norm := NormalizeLogUserKey(id)
-		if norm == "" {
-			continue
-		}
-
-		for _, entry := range c.LogExcludeUsers {
-			if entryNorm := NormalizeLogUserKey(entry); entryNorm != "" && norm == entryNorm {
-				return true
-			}
-		}
-	}
-
-	return false
+	return c != nil && matchesNormalizedLogEntry(c.logExcludeUsersBuilt, c.logExcludeUsersSet, c.LogExcludeUsers, ids, NormalizeLogUserKey)
 }
 
 type FormatterConfig struct {
@@ -575,12 +504,12 @@ func (c *Config) resolveInheritedKey(section, name string) (string, bool) {
 func (c *Config) populateLogExcludes(bc *BridgeConfig, section string) {
 	users := append([]string(nil), c.v.GetStringSlice(c.key(section, "LogExcludeUsers"))...)
 	bc.LogExcludeUsers = users
-	bc.logExcludeUsersSet = buildLogExcludeUsersSet(users)
+	bc.logExcludeUsersSet = buildNormalizedLogSet(users, NormalizeLogUserKey)
 	bc.logExcludeUsersBuilt = true
 
 	channels := append([]string(nil), c.v.GetStringSlice(c.key(section, "LogExcludeChannels"))...)
 	bc.LogExcludeChannels = channels
-	bc.logExcludeChannelsSet = buildLogExcludeChannelsSet(channels)
+	bc.logExcludeChannelsSet = buildNormalizedLogSet(channels, NormalizeLogChannelKey)
 	bc.logExcludeChannelsBuilt = true
 }
 

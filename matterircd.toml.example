@@ -388,14 +388,14 @@ gops = false
 # Override client API call log level (e.g. "trace", "debug", "info", "warn", "error";
 # default "", uses "error", or "trace"/"warn" when profiling = true with trace/debug)
 #ClientAPILogLevel = ""
-# Exclude bridge and outbound IRC debug/trace logging for specific noisy users (case-insensitive
-# exact match against nick, username, user ID, or webhook override_username; inbound IRC client
-# commands and warnings/errors are still logged). (default [])
+# Exclude debug/trace logging of live messages and history replay for specific noisy users
+# (case-insensitive exact match against nick, username, user ID, or webhook override_username;
+# scrollback, search, details, inbound IRC commands, and warnings/errors are still logged). (default [])
 #LogExcludeUsers = ["is-flux-bot"]
-# Exclude bridge and outbound IRC debug/trace logging of messages in specific noisy channels
+# Exclude debug/trace logging of live messages and history replay in specific noisy channels
 # (case-insensitive exact match against channel name with or without '#'/'~', or channel ID;
-# joins/parts, topic/header changes, system messages, inbound IRC commands, and warnings/errors
-# are still logged). (default [])
+# joins/parts, topic/header changes, system messages, scrollback, search, details, inbound IRC
+# commands, and warnings/errors are still logged). (default [])
 #LogExcludeChannels = ["#is-flux-notifications"]
 
 

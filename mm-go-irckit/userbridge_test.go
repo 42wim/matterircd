@@ -7389,21 +7389,38 @@ LogExcludeChannels = ["ch-flux-id"]
 	assert.NotContains(t, logBuf.String(), "prefixContext")
 	assert.NotContains(t, logBuf.String(), "replayed noise")
 
-	// Collapsed DM scrollback from user excluded by ID suppresses prefixContext and &messages PRIVMSG logs.
+	// Scrollback and search (/scrollback, /search) are user-initiated and MUST remain logged
+	// even for excluded users and excluded channels.
 	logBuf.Reset()
 	dispatchHistoricalEvent(u, br, nil, &bridge.Event{
 		Type: "direct_message",
 		Data: &bridge.DirectMessageEvent{
 			ChannelID: "dm-1",
 			Sender:    botSender,
-			Text:      "collapsed dm noise",
+			Text:      "scrollback dm visible",
 			MessageID: "msg-dm1",
 			CreateAt:  time.Now().UnixMilli(),
 		},
 	}, "alice", nil, false)
-	assert.Contains(t, rc.take(), "collapsed dm noise")
-	assert.NotContains(t, logBuf.String(), "prefixContext")
-	assert.NotContains(t, logBuf.String(), "collapsed dm noise")
+	assert.Contains(t, rc.take(), "scrollback dm visible")
+	assert.Contains(t, logBuf.String(), "prefixContext")
+	assert.Contains(t, logBuf.String(), "scrollback dm visible")
+
+	logBuf.Reset()
+	dispatchHistoricalEvent(u, br, nil, &bridge.Event{
+		Type: "channel_message",
+		Data: &bridge.ChannelMessageEvent{
+			ChannelID:   "ch-flux-id",
+			ChannelType: "O",
+			Sender:      botSender,
+			Text:        "scrollback channel visible",
+			MessageID:   "msg-ch1",
+			CreateAt:    time.Now().UnixMilli(),
+		},
+	}, "", nil, false)
+	assert.Contains(t, rc.take(), "scrollback channel visible")
+	assert.Contains(t, logBuf.String(), "prefixContext")
+	assert.Contains(t, logBuf.String(), "scrollback channel visible")
 }
 
 func TestLogExcludeReloadRenamesIRCv3AndHandlers(t *testing.T) {
@@ -7550,7 +7567,7 @@ func TestLogExcludeReloadRenamesIRCv3AndHandlers(t *testing.T) {
 	}))
 }
 
-func TestLogExcludeAliasCacheConcurrency(t *testing.T) {
+func TestLogExcludeLiveLookupConcurrency(t *testing.T) {
 	br := &replayTestBridge{
 		protocol: serviceMattermost,
 		channels: []*bridge.ChannelInfo{{ID: "ch-1", Name: "flux"}},
@@ -7559,15 +7576,19 @@ func TestLogExcludeAliasCacheConcurrency(t *testing.T) {
 	u.setBridgeLocked(br)
 
 	ghost := u.createUserFromInfo(&bridge.UserInfo{Nick: "flux-bot", Username: "flux-bot", User: "u-bot", Ident: "flux-bot", Host: "chat.example"})
-	brCfg := br.BridgeConfig()
+	_ = u.Srv.ChannelWithName("ch-1", "#flux")
 
 	var wg sync.WaitGroup
 
 	for range 4 {
 		wg.Go(func() {
-			for range 100 {
-				u.trackLogExcludedUser(ghost, nil)
-				u.trackLogExcludedChannel(br, brCfg, "ch-1", "#flux")
+			for i := range 100 {
+				if i%2 == 0 {
+					setGhostNick(u.Srv, ghost, "flux-bot")
+				} else {
+					setGhostNick(u.Srv, ghost, "flux-bot-2")
+				}
+
 				_ = u.isLogExcludedOutbound(&irc.Message{
 					Prefix:   &irc.Prefix{Name: "flux-bot", User: "flux-bot", Host: "chat.example"},
 					Command:  irc.PRIVMSG,

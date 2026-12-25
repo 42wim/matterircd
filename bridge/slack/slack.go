@@ -1712,48 +1712,29 @@ func (s *Slack) isLogExcludedMessageEvent(ev *slack.MessageEvent) bool {
 	return !isSlackSystemMessageSubtype(ev.SubType) && !isSlackbot && s.isLogExcludedChannel(ev.Channel)
 }
 
-func rtmEventUserID(data any) string {
+func rtmEventUserAndChannel(data any) (string, string) {
 	switch ev := data.(type) {
 	case *slack.ReactionAddedEvent:
-		return ev.User
+		return ev.User, ev.Item.Channel
 	case *slack.ReactionRemovedEvent:
-		return ev.User
+		return ev.User, ev.Item.Channel
 	case *slack.StarAddedEvent:
-		return ev.User
+		return ev.User, ev.Item.Channel
 	case *slack.StarRemovedEvent:
-		return ev.User
+		return ev.User, ev.Item.Channel
 	case *slack.PinAddedEvent:
-		return ev.User
+		return ev.User, cmp.Or(ev.Item.Channel, ev.Channel)
 	case *slack.PinRemovedEvent:
-		return ev.User
+		return ev.User, cmp.Or(ev.Item.Channel, ev.Channel)
 	case *slack.UserTypingEvent:
-		return ev.User
-	case *slack.PresenceChangeEvent:
-		return ev.User
+		return ev.User, ev.Channel
 	default:
-		return ""
+		return "", ""
 	}
 }
 
-func rtmEventChannelID(data any) string {
-	switch ev := data.(type) {
-	case *slack.ReactionAddedEvent:
-		return ev.Item.Channel
-	case *slack.ReactionRemovedEvent:
-		return ev.Item.Channel
-	case *slack.StarAddedEvent:
-		return ev.Item.Channel
-	case *slack.StarRemovedEvent:
-		return ev.Item.Channel
-	case *slack.PinAddedEvent:
-		return cmp.Or(ev.Item.Channel, ev.Channel)
-	case *slack.PinRemovedEvent:
-		return cmp.Or(ev.Item.Channel, ev.Channel)
-	case *slack.UserTypingEvent:
-		return ev.Channel
-	default:
-		return ""
-	}
+func (s *Slack) isLogExcludedSlackUser(u slack.User) bool {
+	return s.isLogExcludedUser(u.ID, u.Name, sanitizeSlackNick(u.Name), u.Profile.DisplayName, sanitizeSlackNick(u.Profile.DisplayName))
 }
 
 func (s *Slack) isLogExcludedPresenceChange(ev *slack.PresenceChangeEvent) bool {
@@ -1790,13 +1771,15 @@ func (s *Slack) isLogExcludedRTMEvent(msg slack.RTMEvent) bool {
 	case *slack.PresenceChangeEvent:
 		return s.isLogExcludedPresenceChange(ev)
 	case *slack.UserChangeEvent:
-		return s.isLogExcludedUser(ev.User.ID, ev.User.Name, sanitizeSlackNick(ev.User.Name), ev.User.Profile.DisplayName, sanitizeSlackNick(ev.User.Profile.DisplayName))
+		return s.isLogExcludedSlackUser(ev.User)
 	case *slack.UserProfileChangedEvent:
-		return s.isLogExcludedUser(ev.User.ID, ev.User.Name, sanitizeSlackNick(ev.User.Name), ev.User.Profile.DisplayName, sanitizeSlackNick(ev.User.Profile.DisplayName))
+		return s.isLogExcludedSlackUser(ev.User)
 	case *slack.UserStatusChangedEvent:
-		return s.isLogExcludedUser(ev.User.ID, ev.User.Name, sanitizeSlackNick(ev.User.Name), ev.User.Profile.DisplayName, sanitizeSlackNick(ev.User.Profile.DisplayName))
+		return s.isLogExcludedSlackUser(ev.User)
 	default:
-		return s.isLogExcludedUser(rtmEventUserID(msg.Data)) || s.isLogExcludedChannel(rtmEventChannelID(msg.Data))
+		userID, chanID := rtmEventUserAndChannel(msg.Data)
+
+		return s.isLogExcludedUser(userID) || s.isLogExcludedChannel(chanID)
 	}
 }
 
@@ -2076,37 +2059,26 @@ func (s *Slack) handleSlackItemEvent(ctx context.Context, data any) bool {
 func (s *Slack) handleSlackLifecycleEvent(ctx context.Context, data any) {
 	switch ev := data.(type) {
 	case *slack.ChannelCreatedEvent:
-		s.invalidateLogExcludeChanCache()
 		s.emitChannelCreate(ev.Channel.ID, ev.Channel.Name, s.isSelfUserID(ev.Channel.Creator))
 	case *slack.GroupCreatedEvent:
-		s.invalidateLogExcludeChanCache()
 		s.emitChannelCreate(ev.Channel.ID, ev.Channel.Name, true)
 	case *slack.ChannelRenameEvent:
-		s.invalidateLogExcludeChanCache()
 		s.emitChannelUpdate(ev.Channel.ID, ev.Channel.Name)
 	case *slack.GroupRenameEvent:
-		s.invalidateLogExcludeChanCache()
 		s.emitChannelUpdate(ev.Group.ID, ev.Group.Name)
 	case *slack.ChannelDeletedEvent:
-		s.invalidateLogExcludeChanCache()
 		s.emitChannelDelete(ev.Channel)
 	case *slack.ChannelArchiveEvent:
-		s.invalidateLogExcludeChanCache()
 		s.emitChannelDelete(ev.Channel)
 	case *slack.GroupArchiveEvent:
-		s.invalidateLogExcludeChanCache()
 		s.emitChannelDelete(ev.Channel)
 	case *slack.ChannelJoinedEvent:
-		s.invalidateLogExcludeChanCache()
 		s.emitChannelAdd(ctx, ev.Channel.ID, ev.Channel.Name)
 	case *slack.GroupJoinedEvent:
-		s.invalidateLogExcludeChanCache()
 		s.emitChannelAdd(ctx, ev.Channel.ID, ev.Channel.Name)
 	case *slack.ChannelLeftEvent:
-		s.invalidateLogExcludeChanCache()
 		s.emitChannelRemove(ctx, ev.Channel)
 	case *slack.GroupLeftEvent:
-		s.invalidateLogExcludeChanCache()
 		s.emitChannelRemove(ctx, ev.Channel)
 	case *slack.UserTypingEvent:
 		s.handleSlackTyping(ctx, ev)
@@ -2279,6 +2251,7 @@ func (s *Slack) emitChannelCreate(channelID, name string, joined bool) {
 
 	s.sc.UpdateChannel(channelID, name)
 	s.sc.InvalidateUserChannels("")
+	s.invalidateLogExcludeChanCache()
 
 	if !joined {
 		return
@@ -2309,6 +2282,7 @@ func (s *Slack) emitChannelUpdate(channelID, name string) {
 
 	s.sc.UpdateChannel(channelID, cleanName)
 	s.sc.InvalidateUserChannels("")
+	s.invalidateLogExcludeChanCache()
 
 	s.sendEvent(&bridge.Event{
 		Type: "channel_update",
@@ -2327,6 +2301,7 @@ func (s *Slack) emitChannelDelete(channelID string) {
 
 	s.sc.RemoveChannel(channelID)
 	s.sc.InvalidateUserChannels("")
+	s.invalidateLogExcludeChanCache()
 
 	s.sendEvent(&bridge.Event{
 		Type: "channel_delete",
@@ -2343,6 +2318,7 @@ func (s *Slack) emitChannelAdd(ctx context.Context, channelID, name string) {
 
 	s.sc.UpdateChannel(channelID, name)
 	s.sc.SetChannelJoined(channelID, true)
+	s.invalidateLogExcludeChanCache()
 
 	me := s.getMeContext(ctx)
 

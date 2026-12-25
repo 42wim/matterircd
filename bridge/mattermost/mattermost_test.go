@@ -2201,7 +2201,7 @@ LogExcludeChannels = ["#town-square", "#other/ops", "#alice-bob-carol", "dm00000
 	assert.Contains(t, logBuf.String(), "WsRcvr")
 }
 
-func TestMattermostLogExcludeHandlersWebhookFilesSkipAndStatus(t *testing.T) {
+func TestMattermostLogExcludeHandlersWebhookFilesAndReplayScope(t *testing.T) {
 	m, logBuf, entry := newMattermostExclusionFixture(t, `
 EnableTyping = true
 
@@ -2266,19 +2266,24 @@ LogExcludeChannels = ["#town-square"]
 	ownRaw.Add("channel_type", string(model.ChannelTypeOpen))
 	ownRaw.Add("post", ownPost)
 	m.processWsWorkItem(t.Context(), wsWorkItem{msg: &matterclient.Message{Raw: ownRaw, Post: ownPost}}, entry)
-
-	// StatusUser and UpdateLastViewed suppress debug/trace logs for excluded user and excluded channel/DM.
-	_, err := m.StatusUser(t.Context(), "55n7z5xprfrj5qza7m1rqj7zpe")
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	m.UpdateLastViewed(t.Context(), "ch000000000000000000000001")
-	m.UpdateLastViewed(t.Context(), "dm000000000000000000000001")
-
 	assert.Empty(t, logBuf.String())
 
-	// Non-excluded channel UpdateLastViewed logs trace normally.
-	m.UpdateLastViewed(t.Context(), "ch000000000000000000000002")
-	assert.Contains(t, logBuf.String(), "Updatelastviewed ch000000000000000000000002")
+	// formatMessage suppresses replay reply-cache traces for excluded channels/users,
+	// while keeping scrollback, search, and details logged.
+	excludedReply := &model.Post{
+		Id:        "p-reply",
+		ChannelId: "ch000000000000000000000001",
+		UserId:    "55n7z5xprfrj5qza7m1rqj7zpe",
+		RootId:    "root-1",
+		Message:   "replayed reply",
+	}
+	_ = m.formatMessage(t.Context(), excludedReply, "replay", entry)
+	assert.Empty(t, logBuf.String())
+
+	for _, eventType := range []string{"scrollback", "search", "details"} {
+		logBuf.Reset()
+
+		_ = m.formatMessage(t.Context(), excludedReply, eventType, entry)
+		assert.Contains(t, logBuf.String(), "Found saved reply for parent post root-1", eventType)
+	}
 }

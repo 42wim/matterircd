@@ -985,9 +985,7 @@ func (m *Mattermost) SendTyping(ctx context.Context, channelName string) {
 			parentID = post.RootId
 		}
 
-		if logger.Logger.IsLevelEnabled(logrus.TraceLevel) && !m.isLogExcludedChannelOrDM(ctx, post.ChannelId) {
-			logger.Tracef("Sending +typing: %s (%s, parent: %s)", channelName, post.ChannelId, parentID)
-		}
+		logger.Tracef("Sending +typing: %s (%s, parent: %s)", channelName, post.ChannelId, parentID)
 
 		_ = m.mc.WsSendTypingContext(ctx, post.ChannelId, parentID)
 
@@ -1022,26 +1020,9 @@ func (m *Mattermost) SendTyping(ctx context.Context, channelName string) {
 		return
 	}
 
-	m.traceSendTyping(ctx, isChannel, channelName, lookupName, channelID)
+	logger.Tracef("Sending +typing: %s (%s)", channelName, channelID)
 
 	_ = m.mc.WsSendTypingContext(ctx, channelID, "")
-}
-
-func (m *Mattermost) traceSendTyping(ctx context.Context, isChannel bool, channelName, lookupName, channelID string) {
-	if !logger.Logger.IsLevelEnabled(logrus.TraceLevel) {
-		return
-	}
-
-	var excluded bool
-	if isChannel {
-		excluded = m.isLogExcludedChannelWithCfg(ctx, &m.cfg.Current().Mattermost.Bridge, channelID, channelName, lookupName)
-	} else {
-		excluded = m.isLogExcludedUser(lookupName) || m.isLogExcludedDMChannel(channelID)
-	}
-
-	if !excluded {
-		logger.Tracef("Sending +typing: %s (%s)", channelName, channelID)
-	}
 }
 
 //nolint:funlen
@@ -1271,43 +1252,6 @@ func (m *Mattermost) isLogExcludedUserIDWithCfg(brCfg *config.BridgeConfig, user
 	}
 
 	return false
-}
-
-func (m *Mattermost) isLogExcludedDMChannel(channelID string) bool {
-	if m == nil || m.cfg == nil || m.mc == nil || channelID == "" {
-		return false
-	}
-
-	brCfg := &m.cfg.Current().Mattermost.Bridge
-	if !brCfg.HasLogExcludeUsers() {
-		return false
-	}
-
-	ch := m.mc.GetCachedChannel(channelID)
-	if ch == nil || ch.Type != model.ChannelTypeDirect {
-		return false
-	}
-
-	otherUserID, ok := m.mc.GetDMOtherUserID(ch.Name, m.myUserID())
-	if !ok || otherUserID == "" {
-		return false
-	}
-
-	return m.isLogExcludedUserIDWithCfg(brCfg, otherUserID)
-}
-
-func (m *Mattermost) isLogExcludedChannelOrDM(ctx context.Context, channelID string) bool {
-	if m == nil || m.cfg == nil || channelID == "" {
-		return false
-	}
-
-	if m.mc != nil {
-		if ch := m.mc.GetCachedChannel(channelID); ch != nil && ch.Type == model.ChannelTypeDirect {
-			return m.isLogExcludedDMChannel(channelID)
-		}
-	}
-
-	return m.isLogExcludedChannelWithCfg(ctx, &m.cfg.Current().Mattermost.Bridge, channelID)
 }
 
 func formatMattermostGMDisplayName(displayName string) string {
@@ -2115,15 +2059,11 @@ func (m *Mattermost) StatusUser(ctx context.Context, userID string) (string, err
 	verified := m.mc.StatusVerifiedAt(userID)
 	lastActivity := m.mc.GetUserLastActivity(userID)
 
-	logExcluded := logger.Logger.IsLevelEnabled(logrus.DebugLevel) && m.isLogExcludedUserID(userID)
-
 	// If the refresh above failed, the cached value may be arbitrarily old, so omit
 	// it rather than show a misleading "Last online".
 	if status != model.StatusOnline && lastActivity > 0 {
 		if verified == 0 || verified != m.mc.StatusVerifiedAt(userID) || now.Unix()-verified > 5*60 {
-			if !logExcluded {
-				logger.Debugf("StatusUser: User: %s (%s) omitting unverified lastOnline (%d, verified %d)", userName, userID, lastActivity, verified)
-			}
+			logger.Debugf("StatusUser: User: %s (%s) omitting unverified lastOnline (%d, verified %d)", userName, userID, lastActivity, verified)
 
 			lastActivity = 0
 		}
@@ -2140,9 +2080,7 @@ func (m *Mattermost) StatusUser(ctx context.Context, userID string) (string, err
 		}
 	}
 
-	if !logExcluded {
-		logger.Debugf("StatusUser: User: %s (%s) lastOnline: %s (%d)", userName, userID, utils.FormatLastOnline(lastActivity), lastActivity)
-	}
+	logger.Debugf("StatusUser: User: %s (%s) lastOnline: %s (%d)", userName, userID, utils.FormatLastOnline(lastActivity), lastActivity)
 
 	var details string
 
@@ -3010,11 +2948,6 @@ func (m *Mattermost) handleWsActionPost(ctx context.Context, rmsg *model.WebSock
 		}
 	}
 
-	if debugEnabled && !userLogExcluded && brCfg.HasLogExcludeUsers() {
-		userLogExcluded = brCfg.IsLogExcludedUser(ghost.Nick, ghost.Username, ghost.User)
-		postLogExcluded = postLogExcluded || userLogExcluded
-	}
-
 	channelType := ""
 	if t, ok := wsData["channel_type"].(string); ok {
 		channelType = t
@@ -3736,9 +3669,7 @@ func (m *Mattermost) GetPostsSince(ctx context.Context, channelID string, since 
 }
 
 func (m *Mattermost) UpdateLastViewed(ctx context.Context, channelID string) {
-	if logger.Logger.IsLevelEnabled(logrus.TraceLevel) && !m.isLogExcludedChannelOrDM(ctx, channelID) {
-		logger.Tracef("Updatelastviewed %s", channelID)
-	}
+	logger.Tracef("Updatelastviewed %s", channelID)
 
 	err := m.mc.UpdateLastViewed(ctx, channelID)
 	if err != nil {
@@ -4117,7 +4048,7 @@ func (m *Mattermost) getDMChannelID(ctx context.Context, userID string) (string,
 func (m *Mattermost) formatMessage(ctx context.Context, data *model.Post, eventType string, logger *logrus.Entry) string {
 	var postLogExcluded bool
 
-	if logger.Logger.IsLevelEnabled(logrus.TraceLevel) {
+	if eventType != "scrollback" && eventType != "search" && eventType != "details" && logger.Logger.IsLevelEnabled(logrus.TraceLevel) {
 		brCfg := &m.cfg.Current().Mattermost.Bridge
 		overrideUsername, _ := data.GetProps()["override_username"].(string)
 		postLogExcluded = brCfg.IsLogExcludedUser(overrideUsername) ||

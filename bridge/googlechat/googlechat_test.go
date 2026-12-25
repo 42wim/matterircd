@@ -517,8 +517,6 @@ LogExcludeUsers = ["u-bot-id"]
 LogExcludeChannels = ["#noisy-space"]
 `)
 
-	metaCache, _ := lru.New[string, msgMeta](16)
-	dmCache, _ := lru.New[string, string](16)
 	evCh := make(chan *bridge.Event, 8)
 
 	gc := googlechatclient.New(googlechatclient.Credentials{})
@@ -527,20 +525,16 @@ LogExcludeChannels = ["#noisy-space"]
 	gc.CacheUser(&googlechatclient.User{ID: "u-alice", DisplayName: "Alice"})
 	_ = gc.Logout(t.Context())
 
-	dmCache.Add("u-bot-id", "dm/bot")
-
 	g := &GoogleChat{
-		gc:             gc,
-		cfg:            cfg,
-		ctx:            t.Context(),
-		done:           make(chan struct{}),
-		eventChan:      evCh,
-		msgMetaCache:   metaCache,
-		dmChannelCache: dmCache,
-		chanByID:       map[string]string{"space/noisy": "noisy-space", "space/ops": "ops"},
-		idByChan:       map[string]string{"noisy-space": "space/noisy", "ops": "space/ops"},
-		nickByID:       map[string]string{"u-bot-id": "FluxBot", "u-alice": "Alice"},
-		idByNick:       map[string]string{"fluxbot": "u-bot-id", "alice": "u-alice"},
+		gc:        gc,
+		cfg:       cfg,
+		ctx:       t.Context(),
+		done:      make(chan struct{}),
+		eventChan: evCh,
+		chanByID:  map[string]string{"space/noisy": "noisy-space", "space/ops": "ops"},
+		idByChan:  map[string]string{"noisy-space": "space/noisy", "ops": "space/ops"},
+		nickByID:  map[string]string{"u-bot-id": "FluxBot", "u-alice": "Alice"},
+		idByNick:  map[string]string{"fluxbot": "u-bot-id", "alice": "u-alice"},
 	}
 
 	prevLogger := logger
@@ -571,25 +565,4 @@ LogExcludeChannels = ["#noisy-space"]
 	assert.Contains(t, logBuf.String(), "Received typing from Alice")
 	assert.Len(t, evCh, 1)
 	<-evCh
-
-	// SendTyping suppresses trace for DM target excluded by canonical user ID, @@postID in DM, and excluded channel.
-	postID := encodeGoogleChatID("dm-msg-1")
-
-	g.rememberMessageMeta("dm-msg-1", "dm/bot", "dm-msg-1", true)
-
-	logBuf.Reset()
-	g.SendTyping(t.Context(), "FluxBot")
-	assert.NotContains(t, logBuf.String(), "Sending +typing")
-
-	logBuf.Reset()
-	g.SendTyping(t.Context(), "@@"+postID)
-	assert.NotContains(t, logBuf.String(), "Sending +typing")
-
-	logBuf.Reset()
-	g.SendTyping(t.Context(), "#noisy-space")
-	assert.NotContains(t, logBuf.String(), "Sending +typing")
-
-	logBuf.Reset()
-	g.SendTyping(t.Context(), "#ops")
-	assert.Contains(t, logBuf.String(), "Sending +typing: #ops")
 }

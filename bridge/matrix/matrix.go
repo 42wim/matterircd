@@ -1070,20 +1070,11 @@ func (m *Matrix) MsgUser(ctx context.Context, userID, text string) (string, erro
 }
 
 func (m *Matrix) MsgUserThread(ctx context.Context, userID, parentID, text string) (string, error) {
+	logger.Debugf("sending message '%s' '%s' '%s'", userID, parentID, text)
+
 	uid, ok := m.resolveUserID(userID)
 	if !ok {
-		if !m.isLogExcludedUser(userID) {
-			logger.Debugf("sending message '%s' '%s' '%s'", userID, parentID, text)
-		}
-
 		return "", errors.New("unknown user " + userID)
-	}
-
-	peer := m.createUser(uid)
-	dmLogExcluded := m.isLogExcludedUser(userID, uid.String()) || m.isLogExcludedUserInfo(peer)
-
-	if !dmLogExcluded {
-		logger.Debugf("sending message '%s' '%s' '%s'", userID, parentID, text)
 	}
 
 	roomID := m.mc.DirectRoom(uid)
@@ -1116,24 +1107,15 @@ func (m *Matrix) MsgUserThread(ctx context.Context, userID, parentID, text strin
 		}
 	}
 
-	return m.recordSentWithRoom(ctx, dmLastSentLabelFromPeer(peer, uid, userID), roomID, eventID, rootID.String(), text, true, dmLogExcluded), nil
+	return m.recordSentWithRoom(ctx, m.dmLastSentLabel(uid, userID), roomID, eventID, rootID.String(), text), nil
 }
 
 func (m *Matrix) MsgUserQuote(ctx context.Context, userID, threadID, quotedPostID string, threaded bool, text string) (string, string, error) {
+	logger.Debugf("msguserquote: sending quoted reply '%s' '%s' '%s' (threaded=%v) '%s'", userID, threadID, quotedPostID, threaded, text)
+
 	uid, ok := m.resolveUserID(userID)
 	if !ok {
-		if !m.isLogExcludedUser(userID) {
-			logger.Debugf("msguserquote: sending quoted reply '%s' '%s' '%s' (threaded=%v) '%s'", userID, threadID, quotedPostID, threaded, text)
-		}
-
 		return "", "", errors.New("unknown user " + userID)
-	}
-
-	peer := m.createUser(uid)
-	dmLogExcluded := m.isLogExcludedUser(userID, uid.String()) || m.isLogExcludedUserInfo(peer)
-
-	if !dmLogExcluded {
-		logger.Debugf("msguserquote: sending quoted reply '%s' '%s' '%s' (threaded=%v) '%s'", userID, threadID, quotedPostID, threaded, text)
 	}
 
 	roomID := m.mc.DirectRoom(uid)
@@ -1176,11 +1158,11 @@ func (m *Matrix) MsgUserQuote(ctx context.Context, userID, threadID, quotedPostI
 		}
 	}
 
-	return m.recordSentWithRoom(ctx, dmLastSentLabelFromPeer(peer, uid, userID), roomID, eventID, rootID.String(), text, true, dmLogExcluded), rootID.String(), nil
+	return m.recordSentWithRoom(ctx, m.dmLastSentLabel(uid, userID), roomID, eventID, rootID.String(), text), rootID.String(), nil
 }
 
-func dmLastSentLabelFromPeer(peer *bridge.UserInfo, uid id.UserID, fallback string) string {
-	if peer != nil && peer.Nick != "" {
+func (m *Matrix) dmLastSentLabel(uid id.UserID, fallback string) string {
+	if peer := m.createUser(uid); peer != nil && peer.Nick != "" {
 		return peer.Nick
 	}
 
@@ -1222,10 +1204,10 @@ func (m *Matrix) isSentEcho(eventID id.EventID, text string) bool {
 }
 
 func (m *Matrix) recordSent(ctx context.Context, channelID string, eventID id.EventID, parentID, text string) string {
-	return m.recordSentWithRoom(ctx, channelID, id.RoomID(channelID), eventID, parentID, text, false, false)
+	return m.recordSentWithRoom(ctx, channelID, id.RoomID(channelID), eventID, parentID, text)
 }
 
-func (m *Matrix) recordSentWithRoom(ctx context.Context, channelID string, roomID id.RoomID, eventID id.EventID, parentID, text string, direct, logExcluded bool) string {
+func (m *Matrix) recordSentWithRoom(ctx context.Context, channelID string, roomID id.RoomID, eventID id.EventID, parentID, text string) string {
 	name := channelID
 	if strings.HasPrefix(channelID, "!") {
 		name = m.GetChannelName(ctx, channelID)
@@ -1244,11 +1226,7 @@ func (m *Matrix) recordSentWithRoom(ctx context.Context, channelID string, roomI
 	}
 
 	if !m.cfg.Matrix().HideReplies && roomID != "" {
-		if !direct && !logExcluded {
-			logExcluded = m.isLogExcludedRoom(roomID)
-		}
-
-		parentMsg, err := m.addParentMsg(ctx, roomID, id.EventID(parentID), summary, m.cfg.Matrix().ShortenRepliesTo, "@", logExcluded)
+		parentMsg, err := m.addParentMsg(ctx, roomID, id.EventID(parentID), summary, m.cfg.Matrix().ShortenRepliesTo, "@", false)
 		if err != nil {
 			logger.Errorf("recordSent: unable to get parent post for %s: %s", parentID, err)
 		} else {
@@ -1266,10 +1244,9 @@ func (m *Matrix) MsgChannel(ctx context.Context, channelID, text string) (string
 }
 
 func (m *Matrix) MsgChannelThread(ctx context.Context, channelID, parentID, text string) (string, error) {
+	logger.Debugf("msgchannelthread: sending message thread '%s' '%s' '%s'", m.roomLabel(id.RoomID(channelID)), parentID, text)
+
 	roomID := id.RoomID(channelID)
-	if !m.isLogExcludedRoom(roomID) {
-		logger.Debugf("msgchannelthread: sending message thread '%s' '%s' '%s'", m.roomLabel(roomID), parentID, text)
-	}
 
 	var rootID id.EventID
 	if parentID != "" {
@@ -1298,10 +1275,9 @@ func (m *Matrix) MsgChannelThread(ctx context.Context, channelID, parentID, text
 }
 
 func (m *Matrix) MsgChannelQuote(ctx context.Context, channelID, threadID, quotedPostID string, threaded bool, text string) (string, string, error) {
+	logger.Debugf("msgchannelquote: sending quoted reply '%s' '%s' '%s' (threaded=%v) '%s'", m.roomLabel(id.RoomID(channelID)), threadID, quotedPostID, threaded, text)
+
 	roomID := id.RoomID(channelID)
-	if !m.isLogExcludedRoom(roomID) {
-		logger.Debugf("msgchannelquote: sending quoted reply '%s' '%s' '%s' (threaded=%v) '%s'", m.roomLabel(roomID), threadID, quotedPostID, threaded, text)
-	}
 
 	quotedID := ensureEventID(quotedPostID)
 
