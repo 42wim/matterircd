@@ -1687,8 +1687,8 @@ func (m *Mattermost) isLogExcludedWsUser(
 		}
 	}
 
-	if userID, ok := data["user_id"].(string); ok && m.isLogExcludedUserIDWithCfg(brCfg, userID) {
-		return true
+	if userID, ok := data["user_id"].(string); ok && userID != "" {
+		return m.isLogExcludedUserIDWithCfg(brCfg, userID)
 	}
 
 	if hasBroadcastActorUserID(eventType) && broadcast != nil {
@@ -1698,8 +1698,12 @@ func (m *Mattermost) isLogExcludedWsUser(
 	return false
 }
 
+func entryLevelEnabled(log *logrus.Entry, level logrus.Level) bool {
+	return log != nil && log.Logger != nil && log.Logger.IsLevelEnabled(level)
+}
+
 func (m *Mattermost) logWsWorkItem(ctx context.Context, message *matterclient.Message, logLevel logrus.Level, logger *logrus.Entry) {
-	if !logger.Logger.IsLevelEnabled(logLevel) {
+	if !entryLevelEnabled(logger, logLevel) {
 		return
 	}
 
@@ -1724,7 +1728,7 @@ func (m *Mattermost) logWsWorkItem(ctx context.Context, message *matterclient.Me
 		logger.Debugf("WsRcvr%s: %#v", userInfo, message.Raw)
 	}
 
-	if logger.Logger.IsLevelEnabled(logrus.TraceLevel) {
+	if entryLevelEnabled(logger, logrus.TraceLevel) {
 		logger.Tracef("%s %s", userInfo, spew.Sdump(message))
 	}
 }
@@ -2547,7 +2551,7 @@ func (m *Mattermost) isOwnUserName(name string) bool {
 }
 
 func (m *Mattermost) mainTeamID() string {
-	if m.mc == nil {
+	if m == nil || m.mc == nil {
 		return ""
 	}
 
@@ -2881,7 +2885,7 @@ func (m *Mattermost) handleWsActionLeaveTeam(ctx context.Context, rmsg *model.We
 		}
 	}
 
-	if logger.Logger.IsLevelEnabled(logrus.TraceLevel) && !m.isLogExcludedUserID(userID) {
+	if entryLevelEnabled(logger, logrus.TraceLevel) && !m.isLogExcludedUserID(userID) {
 		logger.Trace("in handleWsActionLeaveTeam")
 	}
 
@@ -2983,14 +2987,15 @@ func (m *Mattermost) handleWsActionPost(ctx context.Context, rmsg *model.WebSock
 
 	rc := m.cfg.Current()
 	brCfg := &rc.Mattermost.Bridge
-	debugEnabled := logger.Logger.IsLevelEnabled(logrus.DebugLevel)
+	debugEnabled := entryLevelEnabled(logger, logrus.DebugLevel)
 	extraProps := data.GetProps()
 	overrideUsername, _ := extraProps["override_username"].(string)
-	senderName, _ := wsData["sender_name"].(string)
-	isSystemPost := strings.HasPrefix(data.Type, model.PostSystemMessagePrefix)
 
 	var userLogExcluded, channelLogExcluded, postLogExcluded bool
+
 	if debugEnabled {
+		senderName, _ := wsData["sender_name"].(string)
+		isSystemPost := strings.HasPrefix(data.Type, model.PostSystemMessagePrefix)
 		userLogExcluded = brCfg.IsLogExcludedUser(overrideUsername, senderName, strings.TrimPrefix(senderName, "@")) ||
 			m.isLogExcludedUserIDWithCfg(brCfg, data.UserId)
 		channelLogExcluded = !isSystemPost && m.isLogExcludedWsChannel(ctx, brCfg, wsData, rmsg.GetBroadcast(), data.ChannelId)
@@ -3179,7 +3184,7 @@ func (m *Mattermost) handleWsActionPost(ctx context.Context, rmsg *model.WebSock
 		if m.mc.IsDMChannelName(name) {
 			channelType = "D"
 			postLogExcluded = userLogExcluded
-		} else if debugEnabled && !postLogExcluded && !isSystemPost {
+		} else if debugEnabled && !postLogExcluded {
 			channelLogExcluded = m.isLogExcludedChannelWithCfg(ctx, brCfg, data.ChannelId)
 			postLogExcluded = userLogExcluded || channelLogExcluded
 		}
@@ -3320,7 +3325,7 @@ func (m *Mattermost) buildFileEvent(ctx context.Context, channelType string, gho
 }
 
 func (m *Mattermost) traceJoinLeaveExtraProps(extraProps map[string]any, userLogExcluded bool, logger *logrus.Entry) {
-	if !logger.Logger.IsLevelEnabled(logrus.TraceLevel) {
+	if !entryLevelEnabled(logger, logrus.TraceLevel) {
 		return
 	}
 
@@ -3408,7 +3413,7 @@ func (m *Mattermost) handleWsActionUserAdded(ctx context.Context, rmsg *model.We
 		return
 	}
 
-	if logger.Logger.IsLevelEnabled(logrus.TraceLevel) && !m.isLogExcludedUserID(userID) {
+	if entryLevelEnabled(logger, logrus.TraceLevel) && !m.isLogExcludedUserID(userID) {
 		logger.Trace("in handleWsActionUserAdded")
 	}
 
@@ -3498,7 +3503,7 @@ func (m *Mattermost) handleWsActionUserUpdated(rmsg *model.WebSocketEvent, logge
 		info = &decoded
 	}
 
-	if logger.Logger.IsLevelEnabled(logrus.TraceLevel) && !m.isLogExcludedUser(info.Id, info.Username, info.Nickname) {
+	if entryLevelEnabled(logger, logrus.TraceLevel) && !m.isLogExcludedUser(info.Id, info.Username, info.Nickname) {
 		logger.Trace("in handleWsActionUserUpdated")
 	}
 
@@ -3619,23 +3624,21 @@ func decodeWsReaction(rmsg *model.WebSocketEvent, logger *logrus.Entry) (model.R
 	}
 }
 
-func (m *Mattermost) isLogExcludedReaction(ctx context.Context, userID, channelType, channelID string) bool {
-	if m == nil || m.cfg == nil {
+func (m *Mattermost) isLogExcludedReactionWithCfg(ctx context.Context, brCfg *config.BridgeConfig, userID, channelType, channelID string) bool {
+	if m == nil || brCfg == nil {
 		return false
 	}
-
-	brCfg := &m.cfg.Current().Mattermost.Bridge
 
 	return m.isLogExcludedUserIDWithCfg(brCfg, userID) || (channelType != "D" && m.isLogExcludedChannelWithCfg(ctx, brCfg, channelID))
 }
 
-func (m *Mattermost) traceSkippedOwnReaction(ctx context.Context, rmsg *model.WebSocketEvent, reaction model.Reaction, logger *logrus.Entry) {
-	if !logger.Logger.IsLevelEnabled(logrus.TraceLevel) {
+func (m *Mattermost) traceSkippedOwnReaction(ctx context.Context, brCfg *config.BridgeConfig, rmsg *model.WebSocketEvent, reaction model.Reaction, logger *logrus.Entry) {
+	if !entryLevelEnabled(logger, logrus.TraceLevel) {
 		return
 	}
 
 	chID := cmp.Or(broadcastOf(rmsg).ChannelId, reaction.ChannelId)
-	if !m.isLogExcludedReaction(ctx, reaction.UserId, "", chID) {
+	if !m.isLogExcludedReactionWithCfg(ctx, brCfg, reaction.UserId, "", chID) {
 		logger.Tracef("Not showing own reaction: %s: %s", rmsg.EventType(), reaction.EmojiName)
 	}
 }
@@ -3650,10 +3653,11 @@ func (m *Mattermost) handleReactionEvent(ctx context.Context, rmsg *model.WebSoc
 	}
 
 	rc := m.cfg.Current()
+	brCfg := &rc.Mattermost.Bridge
 
 	// Don't show our own reaction messages unless mattermost.showownreactions is enabled.
 	if myID := m.myUserID(); myID != "" && reaction.UserId == myID && !rc.Mattermost.ShowOwnReactions {
-		m.traceSkippedOwnReaction(ctx, rmsg, reaction, logger)
+		m.traceSkippedOwnReaction(ctx, brCfg, rmsg, reaction, logger)
 
 		return
 	}
@@ -3697,7 +3701,7 @@ func (m *Mattermost) handleReactionEvent(ctx context.Context, rmsg *model.WebSoc
 	sbSuffix.Grow(rc.Mattermost.ShortenRepliesTo + 32)
 
 	parentID := reaction.PostId
-	reactionLogExcluded := logger.Logger.IsLevelEnabled(logrus.TraceLevel) && m.isLogExcludedReaction(ctx, reaction.UserId, channelType, channelID)
+	reactionLogExcluded := entryLevelEnabled(logger, logrus.TraceLevel) && m.isLogExcludedReactionWithCfg(ctx, brCfg, reaction.UserId, channelType, channelID)
 	// Fetch the post being reacted to (hits cache if already seen)
 	cachedPost, err := m.getCachedPostInfo(ctx, reaction.PostId, rc.Mattermost.ShortenRepliesTo, "@", rc.Mattermost.Formatter.Unicode, reactionLogExcluded, logger)
 	if err == nil {
@@ -4073,8 +4077,20 @@ func (m *Mattermost) isLogExcludedTypingUser(brCfg *config.BridgeConfig, user *b
 		m.isLogExcludedUserIDWithCfg(brCfg, userID)
 }
 
+func (m *Mattermost) traceTypingEntry(ctx context.Context, brCfg *config.BridgeConfig, typingUserID, channelID string, traceEnabled bool, logger *logrus.Entry) bool {
+	if !traceEnabled {
+		return false
+	}
+
+	excluded := m.isLogExcludedUserIDWithCfg(brCfg, typingUserID)
+	traceUnlessExcludedf(excluded || m.isLogExcludedChannelWithCfg(ctx, brCfg, channelID), logger, "in handleTypingEvent")
+
+	return excluded
+}
+
 func (m *Mattermost) handleTypingEvent(ctx context.Context, rmsg *model.WebSocketEvent, logger *logrus.Entry) {
-	if !m.cfg.Current().EnableTyping {
+	rc := m.cfg.Current()
+	if !rc.EnableTyping {
 		return
 	}
 
@@ -4083,10 +4099,9 @@ func (m *Mattermost) handleTypingEvent(ctx context.Context, rmsg *model.WebSocke
 		return
 	}
 
-	traceEnabled := logger.Logger.IsLevelEnabled(logrus.TraceLevel)
-	brCfg := &m.cfg.Current().Mattermost.Bridge
-	typingUserExcluded := traceEnabled && m.isLogExcludedUserIDWithCfg(brCfg, typingUserID)
-	traceUnlessExcludedf(typingUserExcluded || (traceEnabled && m.isLogExcludedChannelWithCfg(ctx, brCfg, channelID)), logger, "in handleTypingEvent")
+	traceEnabled := entryLevelEnabled(logger, logrus.TraceLevel)
+	brCfg := &rc.Mattermost.Bridge
+	typingUserExcluded := m.traceTypingEntry(ctx, brCfg, typingUserID, channelID, traceEnabled, logger)
 
 	// Resolve the user
 	userID := m.GetUser(ctx, typingUserID)
@@ -4154,12 +4169,15 @@ func (m *Mattermost) getDMChannelID(ctx context.Context, userID string) (string,
 func (m *Mattermost) formatMessage(ctx context.Context, data *model.Post, eventType string, logger *logrus.Entry) string {
 	var postLogExcluded bool
 
-	if eventType != "scrollback" && eventType != "search" && eventType != "details" && logger.Logger.IsLevelEnabled(logrus.TraceLevel) {
-		brCfg := &m.cfg.Current().Mattermost.Bridge
-		overrideUsername, _ := data.GetProps()["override_username"].(string)
-		postLogExcluded = brCfg.IsLogExcludedUser(overrideUsername) ||
-			m.isLogExcludedUserIDWithCfg(brCfg, data.UserId) ||
-			(!strings.HasPrefix(data.Type, model.PostSystemMessagePrefix) && m.isLogExcludedChannelWithCfg(ctx, brCfg, data.ChannelId))
+	if data != nil && data.RootId != "" && eventType != "scrollback" && eventType != "search" && eventType != "details" && entryLevelEnabled(logger, logrus.TraceLevel) {
+		rc := m.cfg.Current()
+		if !rc.Mattermost.HideReplies {
+			brCfg := &rc.Mattermost.Bridge
+			overrideUsername, _ := data.GetProps()["override_username"].(string)
+			postLogExcluded = brCfg.IsLogExcludedUser(overrideUsername) ||
+				m.isLogExcludedUserIDWithCfg(brCfg, data.UserId) ||
+				(!strings.HasPrefix(data.Type, model.PostSystemMessagePrefix) && m.isLogExcludedChannelWithCfg(ctx, brCfg, data.ChannelId))
+		}
 	}
 
 	return m.formatMessageLogged(ctx, data, eventType, postLogExcluded, logger)
@@ -5345,20 +5363,6 @@ func (m *Mattermost) postListToEvents(ctx context.Context, postlist any, eventTy
 
 const eventTypeReplay = "replay"
 
-func (m *Mattermost) warmReplayExcludedUser(ctx context.Context, p *model.Post, eventType string, cache *postBatchCache) {
-	if eventType != eventTypeReplay || p.RootId == "" || p.UserId == "" {
-		return
-	}
-
-	if !logger.Logger.IsLevelEnabled(logrus.TraceLevel) || !m.cfg.Current().Mattermost.Bridge.HasLogExcludeUsers() {
-		return
-	}
-
-	if m.mc.GetCachedUser(p.UserId) == nil {
-		_ = cache.user(ctx, m, p.UserId)
-	}
-}
-
 //nolint:funlen
 func (m *Mattermost) postToEvent(ctx context.Context, p *model.Post, eventType string, cache *postBatchCache) *bridge.Event {
 	chMeta := cache.channel(ctx, m, p.ChannelId)
@@ -5371,7 +5375,6 @@ func (m *Mattermost) postToEvent(ctx context.Context, p *model.Post, eventType s
 	var user *bridge.UserInfo
 	if override && botname != "" && validIRCNickRegExp.MatchString(botname) {
 		user = m.createBotUser(botname)
-		m.warmReplayExcludedUser(ctx, p, eventType, cache)
 	} else {
 		user = cache.user(ctx, m, p.UserId)
 	}

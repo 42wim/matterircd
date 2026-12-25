@@ -2008,7 +2008,12 @@ func (m *Matrix) isLogExcludedUser(ids ...string) bool {
 }
 
 func (m *Matrix) isLogExcludedUserInfo(info *bridge.UserInfo) bool {
-	if info == nil {
+	if m == nil || m.cfg == nil || info == nil {
+		return false
+	}
+
+	brCfg := &m.cfg.Current().Matrix.Bridge
+	if !brCfg.HasLogExcludeUsers() {
 		return false
 	}
 
@@ -2017,7 +2022,7 @@ func (m *Matrix) isLogExcludedUserInfo(info *bridge.UserInfo) bool {
 		userHost = info.Ident + "@" + info.Host
 	}
 
-	return m.isLogExcludedUser(info.Nick, info.Username, info.User, matrixMXIDFromIdent(info.User), userHost)
+	return brCfg.IsLogExcludedUser(info.Nick, info.Username, info.User, matrixMXIDFromIdent(info.User), userHost)
 }
 
 func (m *Matrix) shouldSuppressRoomDebug(sender id.UserID, info *bridge.UserInfo, direct bool, roomID id.RoomID) bool {
@@ -2062,16 +2067,16 @@ func (m *Matrix) roomNamesForLogExclude(brCfg *config.BridgeConfig, roomID id.Ro
 		return nil, false
 	}
 
-	info, found := m.mc.Room(roomID)
+	name, found := m.mc.GetCachedRoomName(roomID)
 	if !found {
 		return nil, false
 	}
 
-	if brCfg.IsLogExcludedChannel(info.Name) {
+	if brCfg.IsLogExcludedChannel(name) {
 		return nil, true
 	}
 
-	if trimmed := strings.TrimPrefix(info.Name, "#"); trimmed != "" {
+	if trimmed := strings.TrimPrefix(name, "#"); trimmed != "" {
 		return []string{trimmed}, false
 	}
 

@@ -96,9 +96,7 @@ func isReservedServiceNick(nick string) bool {
 	return lower == "matterircd" || lower == systemUser || isServiceBot(lower)
 }
 
-func (u *User) sanitizeNick(nick string) string {
-	br := u.currentBridge()
-
+func sanitizeNickFor(br bridge.Bridger, nick string) string {
 	// The bridge decides once per session, so nicks stay stable across config reloads.
 	c, ok := br.(interface{ NickAllowsColon() bool })
 
@@ -110,7 +108,11 @@ func (u *User) sanitizeNick(nick string) string {
 	return sanitized
 }
 
-func (u *User) sanitizeUserNick(info *bridge.UserInfo) string {
+func (u *User) sanitizeNick(nick string) string {
+	return sanitizeNickFor(u.currentBridge(), nick)
+}
+
+func sanitizeUserNickFor(br bridge.Bridger, info *bridge.UserInfo) string {
 	if info == nil {
 		return ""
 	}
@@ -120,5 +122,9 @@ func (u *User) sanitizeUserNick(info *bridge.UserInfo) string {
 		return systemUser
 	}
 
-	return u.sanitizeNick(info.Nick)
+	return sanitizeNickFor(br, info.Nick)
+}
+
+func (u *User) sanitizeUserNick(info *bridge.UserInfo) string {
+	return sanitizeUserNickFor(u.currentBridge(), info)
 }

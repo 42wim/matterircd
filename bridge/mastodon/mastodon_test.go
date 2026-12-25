@@ -683,4 +683,14 @@ func TestMastodonLogExcludeFederatedAndAdditionalEvents(t *testing.T) {
 	}
 	m.traceMastodonEvent(normalEdit)
 	assert.Contains(t, logBuf.String(), "handleMastodon")
+
+	// Typed-nil event pointers must not panic.
+	for _, ev := range []mastodon.Event{
+		(*mastodon.UpdateEvent)(nil),
+		(*mastodon.UpdateEditEvent)(nil),
+		(*mastodon.NotificationEvent)(nil),
+		(*mastodon.ConversationEvent)(nil),
+	} {
+		assert.False(t, m.isLogExcludedEvent(ev))
+	}
 }

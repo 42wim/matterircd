@@ -77,7 +77,10 @@ func (c *Client) roomLabel(roomID id.RoomID) string {
 // server picked for it. It returns "" if there are none. c must be read locked
 // and ch locked.
 func (c *Client) memberNameLocked(ch *Channel) string {
-	self := c.mc.UserID
+	var self id.UserID
+	if c.mc != nil {
+		self = c.mc.UserID
+	}
 
 	others := len(ch.Members)
 	if _, ok := ch.Members[self]; ok {

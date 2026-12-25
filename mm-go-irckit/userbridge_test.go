@@ -7671,3 +7671,239 @@ func TestLogExcludeLiveLookupConcurrency(t *testing.T) {
 
 	wg.Wait()
 }
+
+type channelCheckerTestBridge struct {
+	*replayTestBridge
+
+	excludedIDs map[string]bool
+}
+
+func (b *channelCheckerTestBridge) IsLogExcludedChannelID(channelID string) bool {
+	return b.excludedIDs[channelID]
+}
+
+type namedChannelTestBridge struct {
+	*replayTestBridge
+
+	names map[string]string
+}
+
+func (b *namedChannelTestBridge) GetChannelName(_ context.Context, channelID string) string {
+	if name, ok := b.names[channelID]; ok {
+		return name
+	}
+
+	return "#" + channelID
+}
+
+func TestLogExcludeFollowUpFixes(t *testing.T) {
+	// 1. Joined channel whose IRC name differs from the configured exclusion alias (e.g. DisplayName / Space base)
+	// must still consult logExcludedChannelChecker.IsLogExcludedChannelID for both event and outbound wire logs.
+	baseBr := &replayTestBridge{
+		protocol: serviceMatrix,
+		channels: []*bridge.ChannelInfo{{ID: "!room-coll:example.org", Name: "eng/alerts-9999"}},
+	}
+	checkerBr := &channelCheckerTestBridge{
+		replayTestBridge: baseBr,
+		excludedIDs:      map[string]bool{"!room-coll:example.org": true},
+	}
+
+	u, rc := newRecordingTestUserBridge(t, "[matrix]\nLogExcludeUsers = [\"system\", \"Flux-Bot\", \"cached-bot\"]\nLogExcludeChannels = [\"#eng/alerts\"]\n", baseBr)
+	u.setBridgeLocked(checkerBr)
+
+	if srv, ok := u.Srv.(*server); ok {
+		srv.u = u
+	}
+
+	joinedCh := u.Srv.ChannelWithName("!room-coll:example.org", "#eng/alerts-9999")
+	_ = joinedCh.Join(u)
+	_ = rc.take()
+
+	logBuf := setupTraceLogBuffer(t)
+
+	u.handleChannelMessageEvent(checkerBr, 0, &bridge.ChannelMessageEvent{
+		ChannelID:   "!room-coll:example.org",
+		ChannelType: "P",
+		Sender:      &bridge.UserInfo{Nick: "alice", Username: "alice", User: "~alice/example.org", Ident: "alice", Host: "example.org"},
+		Text:        "joined checker msg",
+		MessageID:   "$c1",
+	})
+	assert.Contains(t, rc.take(), "joined checker msg")
+	assert.NotContains(t, logBuf.String(), "joined checker msg")
+
+	// Direct outbound Encode on joined channel also consults logExcludedChannelChecker.
+	logBuf.Reset()
+
+	err := u.Encode(&irc.Message{
+		Prefix:   &irc.Prefix{Name: "alice", User: "alice", Host: "example.org"},
+		Command:  irc.PRIVMSG,
+		Params:   []string{"#eng/alerts-9999"},
+		Trailing: "direct joined checker msg",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	assert.Contains(t, rc.take(), "direct joined checker msg")
+	assert.Empty(t, logBuf.String())
+
+	// Synthetic system sender stays logged even when "system" is in LogExcludeUsers (both direct and &messages).
+	logBuf.Reset()
+	u.handleChannelMessageEvent(checkerBr, 0, &bridge.ChannelMessageEvent{
+		ChannelID:   "!room-coll:example.org",
+		ChannelType: "P",
+		Sender:      &bridge.UserInfo{Nick: systemUser},
+		Text:        "system header notice",
+		MessageID:   "$c2",
+	})
+	assert.Contains(t, rc.take(), "system header notice")
+	assert.Contains(t, logBuf.String(), "system header notice")
+
+	logBuf.Reset()
+
+	err = u.Encode(&irc.Message{
+		Prefix:   &irc.Prefix{Name: "system/#eng/alerts-9999", User: "system/#eng/alerts-9999", Host: "matterircd"},
+		Command:  irc.PRIVMSG,
+		Params:   []string{"&messages"},
+		Trailing: "unjoined system notice",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	assert.Contains(t, logBuf.String(), "unjoined system notice")
+
+	// Real remote user named "system" (non-empty User ID) IS excluded when "system" is in LogExcludeUsers.
+	logBuf.Reset()
+	u.handleChannelMessageEvent(checkerBr, 0, &bridge.ChannelMessageEvent{
+		ChannelID:   "!room-coll:example.org",
+		ChannelType: "P",
+		Sender:      &bridge.UserInfo{Nick: systemUser, User: "~system/example.org", Ident: "system", Host: "example.org"},
+		Text:        "real system user msg",
+		MessageID:   "$c3",
+	})
+	assert.Contains(t, rc.take(), "real system user msg")
+	assert.NotContains(t, logBuf.String(), "real system user msg")
+
+	// 2. Encode(nil) and mixed-batch Encode(excluded, visible) do not panic and selectively suppress.
+	logBuf.Reset()
+
+	err = u.Encode(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	err = u.Encode(
+		&irc.Message{
+			Prefix:   &irc.Prefix{Name: "alice", User: "alice", Host: "example.org"},
+			Command:  irc.PRIVMSG,
+			Params:   []string{"#eng/alerts-9999"},
+			Trailing: "batch suppressed",
+		},
+		&irc.Message{
+			Prefix:   &irc.Prefix{Name: "alice", User: "alice", Host: "example.org"},
+			Command:  irc.PRIVMSG,
+			Params:   []string{"#other"},
+			Trailing: "batch visible",
+		},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	assert.NotContains(t, logBuf.String(), "batch suppressed")
+	assert.Contains(t, logBuf.String(), "batch visible")
+
+	// 3. Cached ghost fallback in isLogExcludedSenderFor when DM carries partial UserInfo.
+	_ = u.createUserFromInfo(&bridge.UserInfo{Nick: "cached-bot", Username: "cached-bot", User: "u-cached-bot", Ident: "cached-bot", Host: "example.org"})
+
+	logBuf.Reset()
+	u.handleDirectMessageEvent(checkerBr, 0, &bridge.DirectMessageEvent{
+		ChannelID: "dm-cached-bot",
+		Sender:    &bridge.UserInfo{Nick: "renamed-partial", User: "u-cached-bot"},
+		Text:      "partial ghost dm",
+		MessageID: "dm1",
+	})
+	assert.Contains(t, rc.take(), "partial ghost dm")
+	assert.NotContains(t, logBuf.String(), "partial ghost dm")
+
+	// 4. Event-level helper handles sanitized nick, ChannelInviteEvent, and typed-nil payloads safely.
+	brCfg := checkerBr.BridgeConfig()
+	assert.True(t, u.isLogExcludedBridgeEventFor(checkerBr, brCfg, &bridge.Event{
+		Type: "channel_invite",
+		Data: &bridge.ChannelInviteEvent{Inviter: &bridge.UserInfo{Nick: "Flux Bot", User: "u-flux"}},
+	}))
+
+	for _, nilData := range []any{
+		(*bridge.ChannelMessageEvent)(nil),
+		(*bridge.DirectMessageEvent)(nil),
+		(*bridge.ChannelInviteEvent)(nil),
+		(*bridge.FileEvent)(nil),
+		(*bridge.ReactionAddEvent)(nil),
+		(*bridge.ReactionRemoveEvent)(nil),
+		(*bridge.TypingEvent)(nil),
+		(*bridge.ChannelAddEvent)(nil),
+		(*bridge.ChannelRemoveEvent)(nil),
+		(*bridge.UserUpdateEvent)(nil),
+		(*bridge.StatusChangeEvent)(nil),
+		(*bridge.ChannelTopicEvent)(nil),
+	} {
+		assert.False(t, u.isLogExcludedBridgeEventFor(checkerBr, brCfg, &bridge.Event{Data: nilData}))
+	}
+
+	// 5. updateProfileFromInfo refreshes u.Username.
+	u.updateProfileFromInfo(&bridge.UserInfo{Username: "new-username"})
+	assert.Equal(t, "new-username", u.getUsername())
+
+	// 6. ShowOnlyJoined=true drops unjoined channel messages before tracing handleChannelMessageEvent,
+	// and unjoined &messages files (ShowOnlyJoined=false) suppress prefixContext and wire logs.
+	fileBaseBr := &replayTestBridge{
+		protocol: serviceRocketChat,
+		channels: []*bridge.ChannelInfo{{ID: "rc-noisy", Name: "noisy-files"}},
+	}
+	fileBr := &namedChannelTestBridge{
+		replayTestBridge: fileBaseBr,
+		names:            map[string]string{"rc-noisy": "#noisy-files"},
+	}
+	u2, rc2 := newRecordingTestUserBridge(t, "[rocketchat]\nJoinExclude = [\".*\"]\nPrefixContext = true\nLogExcludeChannels = [\"#noisy-files\"]\n", fileBaseBr)
+	u2.setBridgeLocked(fileBr)
+
+	if srv, ok := u2.Srv.(*server); ok {
+		srv.u = u2
+	}
+
+	logBuf = setupTraceLogBuffer(t)
+
+	u2.handleFileEvent(fileBr, 0, &bridge.FileEvent{
+		ChannelID:   "rc-noisy",
+		ChannelType: "O",
+		Sender:      &bridge.UserInfo{Nick: "alice", Username: "alice", User: "u-alice", Ident: "alice", Host: "rc.example"},
+		MessageID:   "rf1",
+		Files:       []*bridge.File{{Name: "report.log", URL: "https://rc.example/report.log", Size: 2048}},
+	})
+
+	wireOut := rc2.take()
+	assert.Contains(t, wireOut, "&messages")
+	assert.Contains(t, wireOut, "report.log")
+	assert.NotContains(t, logBuf.String(), "prefixContext")
+	assert.NotContains(t, logBuf.String(), "report.log")
+
+	u3, rc3 := newRecordingTestUserBridge(t, "[rocketchat]\nShowOnlyJoined = true\nJoinExclude = [\".*\"]\nLogExcludeChannels = [\"#noisy-files\"]\n", fileBaseBr)
+	u3.setBridgeLocked(fileBr)
+
+	if srv, ok := u3.Srv.(*server); ok {
+		srv.u = u3
+	}
+
+	logBuf = setupTraceLogBuffer(t)
+
+	u3.handleChannelMessageEvent(fileBr, 0, &bridge.ChannelMessageEvent{
+		ChannelID:   "rc-noisy",
+		ChannelType: "O",
+		Sender:      &bridge.UserInfo{Nick: "alice", Username: "alice", User: "u-alice", Ident: "alice", Host: "rc.example"},
+		Text:        "dropped unjoined msg",
+		MessageID:   "rm1",
+	})
+	assert.NotContains(t, rc3.take(), "dropped unjoined msg")
+	assert.NotContains(t, logBuf.String(), "in handleChannelMessageEvent")
+}

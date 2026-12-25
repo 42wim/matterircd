@@ -572,4 +572,14 @@ LogExcludeChannels = ["#noisy-space"]
 	g.handleTyping(&googlechatclient.Message{Channel: "space/ops", UserID: "u-alice", Username: "Alice"})
 	assert.Len(t, evCh, 1)
 	<-evCh
+
+	// IsLogExcludedChannelID matches cached Space name and channel ID read-only without rebuilding chanByID.
+	assert.True(t, g.IsLogExcludedChannelID("space/noisy"))
+	assert.False(t, g.IsLogExcludedChannelID("space/ops"))
+	assert.False(t, g.IsLogExcludedChannelID("space/uncached"))
+
+	g.namesMu.RLock()
+	_, rebuilt := g.chanByID["space/uncached"]
+	g.namesMu.RUnlock()
+	assert.False(t, rebuilt)
 }

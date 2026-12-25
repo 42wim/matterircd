@@ -1270,7 +1270,15 @@ func (g *GoogleChat) isLogExcludedChannel(convID string) bool {
 		}
 	}
 
-	return brCfg.IsLogExcludedChannel(convID, g.ircChannelName(convID), displayName)
+	g.namesMu.RLock()
+	ircName := g.chanByID[convID]
+	g.namesMu.RUnlock()
+
+	if ircName == "" && displayName != "" {
+		ircName = sanitizeIRCChannelPart(displayName)
+	}
+
+	return brCfg.IsLogExcludedChannel(convID, ircName, displayName)
 }
 
 func (g *GoogleChat) isDMConversation(convID string) bool {
