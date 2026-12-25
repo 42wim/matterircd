@@ -175,8 +175,18 @@ MessageFilter = [
 	users := []string{"is-flux-bot", "u-bot"}
 
 	assert.Zero(t, testing.AllocsPerRun(100, func() {
-		if !bc.MatchesMessageFilter(false, chans, users, "rpc error: I/O TIMEOUT while dialing") {
-			t.Fatal("expected match")
+		if !bc.MatchesMessageFilter(false, chans, users, "rpc error: connection is shut down cleanly") {
+			t.Fatal("expected literal match")
+		}
+	}))
+	assert.Zero(t, testing.AllocsPerRun(100, func() {
+		if !bc.MatchesMessageFilter(false, chans, users, "🚨 rpc error: iI/O TIMEOUT while dialing") {
+			t.Fatal("expected ignore-case ASCII match")
+		}
+	}))
+	assert.Zero(t, testing.AllocsPerRun(100, func() {
+		if bc.MatchesMessageFilter(false, chans, users, "short") {
+			t.Fatal("expected short miss")
 		}
 	}))
 	assert.Zero(t, testing.AllocsPerRun(100, func() {

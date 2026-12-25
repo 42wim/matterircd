@@ -1395,8 +1395,10 @@ func (u *User) isLogExcludedIRCChannel(br bridge.Bridger, brCfg *config.BridgeCo
 	}
 
 	ch, ok := u.Srv.HasChannel(rawChannel)
-	if (!ok || ch == nil) && strings.ToLower(rawChannel) != rawChannel {
-		ch, ok = u.Srv.HasChannel(strings.ToLower(rawChannel))
+	if !ok || ch == nil {
+		if lower := strings.ToLower(rawChannel); lower != rawChannel {
+			ch, ok = u.Srv.HasChannel(lower)
+		}
 	}
 
 	if !ok || ch == nil {

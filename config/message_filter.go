@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
+	"unicode/utf8"
 )
 
 const messageFilterWildcard = "*"
@@ -23,13 +24,75 @@ type MessageFilterRule struct {
 }
 
 type compiledMessageFilterRule struct {
-	anyChannel bool
-	channel    string
-	anyUser    bool
-	user       string
-	anyMatch   bool
-	match      string
-	regex      *regexp.Regexp
+	anyChannel      bool
+	anyUser         bool
+	anyMatch        bool
+	ignoreCaseASCII bool
+	channel         string
+	user            string
+	match           string
+	regex           *regexp.Regexp
+}
+
+func isASCII(s string) bool {
+	for i := range len(s) {
+		if s[i] >= utf8.RuneSelf {
+			return false
+		}
+	}
+
+	return true
+}
+
+func lowerASCIIByte(b byte) byte {
+	if b >= 'A' && b <= 'Z' {
+		return b + ('a' - 'A')
+	}
+
+	return b
+}
+
+// containsFoldASCII reports whether s contains lowerNeedle (a lowercased ASCII
+// string) using ASCII case-insensitive matching with zero allocations.
+func containsFoldASCII(s, lowerNeedle string) bool {
+	n := len(lowerNeedle)
+	if n == 0 {
+		return true
+	}
+
+	if len(s) < n {
+		return false
+	}
+
+	first := lowerNeedle[0]
+
+	firstUpper := first
+	if first >= 'a' && first <= 'z' {
+		firstUpper = first - ('a' - 'A')
+	}
+
+	limit := len(s) - n
+	for i := 0; i <= limit; i++ {
+		b := s[i]
+		if b != first && b != firstUpper {
+			continue
+		}
+
+		matched := true
+
+		for j := 1; j < n; j++ {
+			if lowerASCIIByte(s[i+j]) != lowerNeedle[j] {
+				matched = false
+				break
+			}
+		}
+
+		if matched {
+			return true
+		}
+	}
+
+	return false
 }
 
 type compiledMessageFilter struct {
@@ -138,6 +201,37 @@ func parseMessageFilterEntry(entry any, idx int, warnKey string) (MessageFilterR
 	}
 }
 
+func compileMessageFilterMatch(rule MessageFilterRule, idx int, warnKey string, compiled *compiledMessageFilterRule) bool {
+	switch {
+	case rule.Match == messageFilterWildcard && !rule.Regex:
+		compiled.anyMatch = true
+	case !rule.Regex && rule.IgnoreCase && isASCII(rule.Match):
+		compiled.ignoreCaseASCII = true
+		compiled.match = strings.ToLower(rule.Match)
+	case rule.Regex || rule.IgnoreCase:
+		pattern := rule.Match
+		if !rule.Regex {
+			pattern = regexp.QuoteMeta(pattern)
+		}
+
+		if rule.IgnoreCase {
+			pattern = "(?i)" + pattern
+		}
+
+		re, err := regexp.Compile(pattern)
+		if err != nil {
+			warnMessageFilterf(warnKey, "rule #%d: invalid regex %q: %v; skipping", idx+1, rule.Match, err)
+			return false
+		}
+
+		compiled.regex = re
+	default:
+		compiled.match = rule.Match
+	}
+
+	return true
+}
+
 func compileMessageFilterRule(rule MessageFilterRule, idx int, warnKey string) (compiledMessageFilterRule, bool) {
 	rawChannel := strings.TrimSpace(rule.Channel)
 	rawUser := strings.TrimSpace(rule.User)
@@ -167,28 +261,8 @@ func compileMessageFilterRule(rule MessageFilterRule, idx int, warnKey string) (
 		compiled.user = NormalizeLogUserKey(rawUser)
 	}
 
-	switch {
-	case rule.Regex || (rule.IgnoreCase && rule.Match != messageFilterWildcard):
-		pattern := rule.Match
-		if !rule.Regex {
-			pattern = regexp.QuoteMeta(pattern)
-		}
-
-		if rule.IgnoreCase {
-			pattern = "(?i)" + pattern
-		}
-
-		re, err := regexp.Compile(pattern)
-		if err != nil {
-			warnMessageFilterf(warnKey, "rule #%d: invalid regex %q: %v; skipping", idx+1, rule.Match, err)
-			return compiledMessageFilterRule{}, false
-		}
-
-		compiled.regex = re
-	case rule.Match == messageFilterWildcard:
-		compiled.anyMatch = true
-	default:
-		compiled.match = rule.Match
+	if !compileMessageFilterMatch(rule, idx, warnKey, &compiled) {
+		return compiledMessageFilterRule{}, false
 	}
 
 	return compiled, true
@@ -275,6 +349,8 @@ func (r *compiledMessageFilterRule) matchesUserAndText(users []string, text stri
 	switch {
 	case r.anyMatch:
 		return true
+	case r.ignoreCaseASCII:
+		return containsFoldASCII(text, r.match)
 	case r.regex != nil:
 		return r.regex.MatchString(text)
 	default:

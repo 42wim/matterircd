@@ -2352,9 +2352,18 @@ LogExcludeChannels = ["#town-square"]
 	fallbackRaw := model.NewWebSocketEvent(model.WebsocketEventTyping, "team-other", "ch000000000000000000000002", "me000000000000000000000000", nil, "")
 	assert.True(t, m.isLogExcludedWsMessageWithUser(t.Context(), &matterclient.Message{Raw: fallbackRaw}, wsUserSummary{}))
 
-	// 2. formatMessage with nil logger on plain non-reply posts must not panic; nil receiver mainTeamID must not panic.
+	// 2. formatMessage with nil data or nil logger (plain, cached reply, and uncached reply) must not panic;
+	// nil receiver mainTeamID must not panic.
+	assert.Empty(t, m.formatMessage(t.Context(), nil, "posted", nil))
+
 	plainPost := &model.Post{Id: "p-plain", ChannelId: "ch000000000000000000000002", UserId: "11111111111111111111111111", Message: "hello"}
 	assert.Equal(t, "hello", m.formatMessage(t.Context(), plainPost, "posted", nil))
+
+	cachedReplyPost := &model.Post{Id: "p-reply-nil", ChannelId: "ch000000000000000000000002", UserId: "11111111111111111111111111", RootId: "root-1", Message: "reply"}
+	assert.Contains(t, m.formatMessage(t.Context(), cachedReplyPost, "posted", nil), "reply")
+
+	uncachedReplyPost := &model.Post{Id: "p-reply-miss", ChannelId: "ch000000000000000000000002", UserId: "11111111111111111111111111", RootId: "missing-root", Message: "reply"}
+	assert.Equal(t, "reply", m.formatMessage(t.Context(), uncachedReplyPost, "posted", nil))
 
 	var nilMM *Mattermost
 	assert.Empty(t, nilMM.mainTeamID())

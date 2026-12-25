@@ -7747,6 +7747,22 @@ func TestLogExcludeFollowUpFixes(t *testing.T) {
 	assert.Contains(t, rc.take(), "direct joined checker msg")
 	assert.Empty(t, logBuf.String())
 
+	// &messages outbound Encode for a non-system user on a collision-renamed channel also consults checker.
+	logBuf.Reset()
+
+	err = u.Encode(&irc.Message{
+		Prefix:   &irc.Prefix{Name: "alice/#eng/alerts-9999", User: "alice/#eng/alerts-9999", Host: "matterircd"},
+		Command:  irc.PRIVMSG,
+		Params:   []string{"&messages"},
+		Trailing: "unjoined checker msg",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	assert.Contains(t, rc.take(), "unjoined checker msg")
+	assert.Empty(t, logBuf.String())
+
 	// Synthetic system sender stays logged even when "system" is in LogExcludeUsers (both direct and &messages).
 	logBuf.Reset()
 	u.handleChannelMessageEvent(checkerBr, 0, &bridge.ChannelMessageEvent{
@@ -7827,11 +7843,21 @@ func TestLogExcludeFollowUpFixes(t *testing.T) {
 	assert.Contains(t, rc.take(), "partial ghost dm")
 	assert.NotContains(t, logBuf.String(), "partial ghost dm")
 
-	// 4. Event-level helper handles sanitized nick, ChannelInviteEvent, and typed-nil payloads safely.
+	// 4. Event-level helper handles sanitized nick, ChannelInviteEvent, ChannelAddEvent, UserUpdateEvent,
+	// service sender exemption, and typed-nil payloads safely.
 	brCfg := checkerBr.BridgeConfig()
+	assert.False(t, u.isLogExcludedSenderFor(checkerBr, brCfg, &bridge.UserInfo{Nick: "Flux-Bot", User: "flux", Host: serviceName}, "Flux-Bot", nil))
 	assert.True(t, u.isLogExcludedBridgeEventFor(checkerBr, brCfg, &bridge.Event{
 		Type: "channel_invite",
 		Data: &bridge.ChannelInviteEvent{Inviter: &bridge.UserInfo{Nick: "Flux Bot", User: "u-flux"}},
+	}))
+	assert.True(t, u.isLogExcludedBridgeEventFor(checkerBr, brCfg, &bridge.Event{
+		Type: "channel_add",
+		Data: &bridge.ChannelAddEvent{Added: []*bridge.UserInfo{{Nick: "Flux Bot", User: "u-flux"}}},
+	}))
+	assert.True(t, u.isLogExcludedBridgeEventFor(checkerBr, brCfg, &bridge.Event{
+		Type: "user_updated",
+		Data: &bridge.UserUpdateEvent{User: &bridge.UserInfo{Nick: "Flux Bot", User: "u-flux"}},
 	}))
 
 	for _, nilData := range []any{

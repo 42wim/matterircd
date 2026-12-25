@@ -3002,7 +3002,7 @@ func (m *Mattermost) handleWsActionPost(ctx context.Context, rmsg *model.WebSock
 		postLogExcluded = userLogExcluded || channelLogExcluded
 	}
 
-	if !postLogExcluded {
+	if !postLogExcluded && entryLevelEnabled(logger, logrus.TraceLevel) {
 		logger.Trace("in handleWsActionPost")
 		logger.Tracef("receiving userid %s", data.UserId)
 	}
@@ -4057,7 +4057,7 @@ func (m *Mattermost) handleConfigChangedEvent(rmsg *model.WebSocketEvent, logger
 }
 
 func traceUnlessExcludedf(excluded bool, log *logrus.Entry, format string, args ...any) {
-	if !excluded {
+	if !excluded && entryLevelEnabled(log, logrus.TraceLevel) {
 		log.Tracef(format, args...)
 	}
 }
@@ -4167,9 +4167,13 @@ func (m *Mattermost) getDMChannelID(ctx context.Context, userID string) (string,
 }
 
 func (m *Mattermost) formatMessage(ctx context.Context, data *model.Post, eventType string, logger *logrus.Entry) string {
+	if data == nil {
+		return ""
+	}
+
 	var postLogExcluded bool
 
-	if data != nil && data.RootId != "" && eventType != "scrollback" && eventType != "search" && eventType != "details" && entryLevelEnabled(logger, logrus.TraceLevel) {
+	if data.RootId != "" && eventType != "scrollback" && eventType != "search" && eventType != "details" && entryLevelEnabled(logger, logrus.TraceLevel) {
 		rc := m.cfg.Current()
 		if !rc.Mattermost.HideReplies {
 			brCfg := &rc.Mattermost.Bridge
@@ -4193,7 +4197,9 @@ func (m *Mattermost) formatMessageLogged(ctx context.Context, data *model.Post, 
 	if !rc.Mattermost.HideReplies && data.RootId != "" {
 		cachedRoot, err := m.getCachedPostInfo(ctx, data.RootId, rc.Mattermost.ShortenRepliesTo, "@", useUnicode, postLogExcluded, logger)
 		if err != nil {
-			logger.Errorf("Unable to get parent post for %#v", data)
+			if logger != nil {
+				logger.Errorf("Unable to get parent post for %#v", data)
+			}
 		} else {
 			sbSuffix.WriteString(cachedRoot.ReplyMsg)
 		}

@@ -1515,11 +1515,27 @@ LogExcludeChannels = ["~#flux-tilde", "#ops-renamed"]
 		assert.False(t, s.isLogExcludedRTMEvent(slack.RTMEvent{Data: ev}))
 	}
 
-	// Empty config fast path returns false without panicking.
+	// Empty and asymmetric config fast paths return expected results without panicking.
 	emptyCfg := loadTestSlackConfig(t, "[slack]\n")
 	emptySlack := &Slack{cfg: emptyCfg}
 	assert.False(t, emptySlack.isLogExcludedMessageEvent(&slack.MessageEvent{
 		Msg: slack.Msg{Channel: "C_TILDE", User: "U_SLACKCLIENT", Username: "Deploy Bot"},
 	}))
 	assert.False(t, emptySlack.isLogExcludedSlackUser(slack.User{ID: "U_SLACKCLIENT", Name: "Deploy Bot"}))
+
+	usersOnlySlack := &Slack{cfg: loadTestSlackConfig(t, "[slack]\nLogExcludeUsers = [\"deploy.bot\"]\n"), sc: sc}
+	assert.True(t, usersOnlySlack.isLogExcludedMessageEvent(&slack.MessageEvent{
+		Msg: slack.Msg{Channel: "C_TILDE", Username: "Deploy Bot"},
+	}))
+	assert.False(t, usersOnlySlack.isLogExcludedMessageEvent(&slack.MessageEvent{
+		Msg: slack.Msg{Channel: "C_TILDE", User: "U_NORMAL"},
+	}))
+
+	chansOnlySlack := &Slack{cfg: loadTestSlackConfig(t, "[slack]\nLogExcludeChannels = [\"#flux-tilde\"]\n"), sc: sc}
+	assert.True(t, chansOnlySlack.isLogExcludedMessageEvent(&slack.MessageEvent{
+		Msg: slack.Msg{Channel: "C_TILDE", User: "U_NORMAL"},
+	}))
+	assert.False(t, chansOnlySlack.isLogExcludedMessageEvent(&slack.MessageEvent{
+		Msg: slack.Msg{Channel: "C_OTHER", Username: "Deploy Bot"},
+	}))
 }
