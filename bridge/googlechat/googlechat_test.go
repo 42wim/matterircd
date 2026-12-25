@@ -565,4 +565,11 @@ LogExcludeChannels = ["#noisy-space"]
 	assert.Contains(t, logBuf.String(), "Received typing from Alice")
 	assert.Len(t, evCh, 1)
 	<-evCh
+
+	// Nil logger must not panic in handleTyping.
+	logger = nil
+
+	g.handleTyping(&googlechatclient.Message{Channel: "space/ops", UserID: "u-alice", Username: "Alice"})
+	assert.Len(t, evCh, 1)
+	<-evCh
 }

@@ -879,8 +879,12 @@ func (ch *channel) SpoofWithPrefixTime(prefix *irc.Prefix, text string, cmd stri
 	_ = ch.spoofWithPrefixTime(prefix, text, cmd, timeTag, maxlen...)
 }
 
-//nolint:funlen
 func (ch *channel) spoofWithPrefixTime(prefix *irc.Prefix, text string, cmd string, timeTag string, maxlen ...int) error {
+	return ch.spoofWithPrefixTimeSkipLog(prefix, text, cmd, timeTag, nil, maxlen...)
+}
+
+//nolint:funlen
+func (ch *channel) spoofWithPrefixTimeSkipLog(prefix *irc.Prefix, text string, cmd string, timeTag string, skipLog *bool, maxlen ...int) error {
 	maxLineLen := ch.server.MaxLineLength()
 
 	limit := maxLineLen
@@ -942,13 +946,21 @@ func (ch *channel) spoofWithPrefixTime(prefix *irc.Prefix, text string, cmd stri
 			base = timeMsg
 		}
 
-		err := to.encodeLines(base, text, isAction)
+		err := encodeLinesOptionalSkip(to, base, text, isAction, skipLog)
 		if err != nil {
 			return err
 		}
 	}
 
 	return nil
+}
+
+func encodeLinesOptionalSkip(to *User, base irc.Message, text string, isAction bool, skipLog *bool) error {
+	if skipLog != nil {
+		return to.encodeLinesWithSkip(base, text, isAction, *skipLog)
+	}
+
+	return to.encodeLines(base, text, isAction)
 }
 
 func writeSanitizedPrefixToken(b *strings.Builder, s string) {
@@ -1055,7 +1067,7 @@ func (ch *channel) resolveServerTimeBatch(users []*User, userSTBuf *[4]bool, pre
 	}, true
 }
 
-func (ch *channel) spoofLinesWithPrefixTime(prefix *irc.Prefix, lines []string, cmd string, timeTag string) error {
+func (ch *channel) spoofLinesWithPrefixTime(prefix *irc.Prefix, lines []string, cmd string, timeTag string, skipLog *bool) error {
 	if len(lines) == 0 {
 		return nil
 	}
@@ -1106,7 +1118,7 @@ func (ch *channel) spoofLinesWithPrefixTime(prefix *irc.Prefix, lines []string, 
 				base = timeMsg
 			}
 
-			err := to.encodeLines(base, text, isAction)
+			err := encodeLinesOptionalSkip(to, base, text, isAction, skipLog)
 			if err != nil {
 				return err
 			}
@@ -1117,8 +1129,12 @@ func (ch *channel) spoofLinesWithPrefixTime(prefix *irc.Prefix, lines []string, 
 }
 
 func spoofChannelLinesWithPrefixTime(ch Channel, prefix *irc.Prefix, lines []string, cmd string, timeTag string) error {
+	return spoofChannelLinesWithPrefixTimeSkipLog(ch, prefix, lines, cmd, timeTag, nil)
+}
+
+func spoofChannelLinesWithPrefixTimeSkipLog(ch Channel, prefix *irc.Prefix, lines []string, cmd string, timeTag string, skipLog *bool) error {
 	if c, ok := ch.(*channel); ok {
-		return c.spoofLinesWithPrefixTime(prefix, lines, cmd, timeTag)
+		return c.spoofLinesWithPrefixTime(prefix, lines, cmd, timeTag, skipLog)
 	}
 
 	for _, line := range lines {
@@ -1128,9 +1144,9 @@ func spoofChannelLinesWithPrefixTime(ch Channel, prefix *irc.Prefix, lines []str
 	return nil
 }
 
-func spoofChannelWithPrefixTime(ch Channel, prefix *irc.Prefix, text string, cmd string, timeTag string, maxlen ...int) error {
+func spoofChannelWithPrefixTimeSkipLog(ch Channel, prefix *irc.Prefix, text string, cmd string, timeTag string, skipLog *bool, maxlen ...int) error {
 	if c, ok := ch.(*channel); ok {
-		return c.spoofWithPrefixTime(prefix, text, cmd, timeTag, maxlen...)
+		return c.spoofWithPrefixTimeSkipLog(prefix, text, cmd, timeTag, skipLog, maxlen...)
 	}
 
 	ch.SpoofWithPrefixTime(prefix, text, cmd, timeTag, maxlen...)

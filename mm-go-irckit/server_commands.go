@@ -2799,22 +2799,22 @@ func parseCTCP(s Server, u *User, target string, text string) bool {
 			payload = fmt.Sprintf(" %d %d", start.Unix(), start.Nanosecond()/1000)
 		}
 
-		_ = u.Encode(&irc.Message{
+		_ = u.encodeSingle(&irc.Message{
 			Prefix:   prefix,
 			Command:  irc.NOTICE,
 			Params:   []string{u.getNick()},
 			Trailing: fmt.Sprintf("\x01PING%s\x01", payload),
-		})
+		}, false)
 
 		return true
 
 	case "TIME":
-		_ = u.Encode(&irc.Message{
+		_ = u.encodeSingle(&irc.Message{
 			Prefix:   prefix,
 			Command:  irc.NOTICE,
 			Params:   []string{u.getNick()},
 			Trailing: fmt.Sprintf("\x01TIME %s\x01", time.Now().Format(time.RFC1123)),
-		})
+		}, false)
 
 		return true
 
@@ -2845,12 +2845,12 @@ func parseCTCP(s Server, u *User, target string, text string) bool {
 			info = target
 		}
 
-		_ = u.Encode(&irc.Message{
+		_ = u.encodeSingle(&irc.Message{
 			Prefix:   prefix,
 			Command:  irc.NOTICE,
 			Params:   []string{u.getNick()},
 			Trailing: fmt.Sprintf("\x01USERINFO %s\x01", info),
-		})
+		}, false)
 
 		return true
 
@@ -2860,12 +2860,12 @@ func parseCTCP(s Server, u *User, target string, text string) bool {
 			ver += " [" + features + "]"
 		}
 
-		_ = u.Encode(&irc.Message{
+		_ = u.encodeSingle(&irc.Message{
 			Prefix:   prefix,
 			Command:  irc.NOTICE,
 			Params:   []string{u.getNick()},
 			Trailing: fmt.Sprintf("\x01VERSION %s\x01", ver),
-		})
+		}, false)
 
 		return true
 

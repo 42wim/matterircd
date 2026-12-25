@@ -1262,6 +1262,14 @@ func formatMattermostGMDisplayName(displayName string) string {
 	return strings.ReplaceAll(strings.ReplaceAll(displayName, ", ", "-"), " ", "_")
 }
 
+func (m *Mattermost) IsLogExcludedChannelID(channelID string) bool {
+	if m == nil || m.cfg == nil {
+		return false
+	}
+
+	return m.isLogExcludedChannelWithCfg(context.Background(), &m.cfg.Current().Mattermost.Bridge, channelID)
+}
+
 func (m *Mattermost) isLogExcludedChannelWithCfg(ctx context.Context, brCfg *config.BridgeConfig, channelID string, names ...string) bool {
 	if !brCfg.HasLogExcludeChannels() {
 		return false
@@ -1286,15 +1294,24 @@ func (m *Mattermost) isLogExcludedChannelWithCfg(ctx context.Context, brCfg *con
 	return brCfg.IsLogExcludedChannel(names...)
 }
 
+func (m *Mattermost) isLogExcludedGroupDM(brCfg *config.BridgeConfig, ch *model.Channel, names []string) bool {
+	gmName := ""
+	if m != nil && m.mc != nil {
+		gmName = m.mc.GetCachedChannelName(ch.Id)
+	}
+
+	formattedDisplay := ""
+	if gmName == "" {
+		formattedDisplay = formatMattermostGMDisplayName(ch.DisplayName)
+	}
+
+	return brCfg.IsLogExcludedChannel(ch.Name, ch.DisplayName, gmName, formattedDisplay) ||
+		brCfg.IsLogExcludedChannel(names...)
+}
+
 func (m *Mattermost) isLogExcludedCachedChannel(ctx context.Context, brCfg *config.BridgeConfig, ch *model.Channel, names []string) bool {
 	if ch.Type == model.ChannelTypeGroup {
-		gmName := ""
-		if m != nil && m.mc != nil {
-			gmName = m.mc.GetCachedChannelName(ch.Id)
-		}
-
-		return brCfg.IsLogExcludedChannel(ch.Name, ch.DisplayName, gmName, formatMattermostGMDisplayName(ch.DisplayName)) ||
-			brCfg.IsLogExcludedChannel(names...)
+		return m.isLogExcludedGroupDM(brCfg, ch, names)
 	}
 
 	if m != nil && m.mc != nil && ch.TeamId != "" && ch.Name != "" {
@@ -1539,6 +1556,63 @@ func (m *Mattermost) isLogExcludedWsMessageWithUser(ctx context.Context, message
 	return m.isLogExcludedWsUser(brCfg, eventType, data, broadcast, postSummary, reactionSummary, userSummary)
 }
 
+func extractWsThreadPostSummary(data map[string]any) wsPostSummary {
+	if data == nil {
+		return wsPostSummary{}
+	}
+
+	switch thread := data["thread"].(type) {
+	case *model.ThreadResponse:
+		if thread != nil {
+			return wsPostSummaryFromPost(thread.Post)
+		}
+	case string:
+		if thread == "" {
+			return wsPostSummary{}
+		}
+
+		var decoded struct {
+			Post struct {
+				Type      string         `json:"type"`
+				ChannelID string         `json:"channel_id"`
+				UserID    string         `json:"user_id"`
+				Props     map[string]any `json:"props"`
+			} `json:"post"`
+		}
+
+		err := json.Unmarshal([]byte(thread), &decoded)
+		if err != nil {
+			return wsPostSummary{}
+		}
+
+		overrideUsername, _ := decoded.Post.Props["override_username"].(string)
+
+		return wsPostSummary{
+			Type:             decoded.Post.Type,
+			ChannelID:        decoded.Post.ChannelID,
+			UserID:           decoded.Post.UserID,
+			OverrideUsername: overrideUsername,
+		}
+	}
+
+	return wsPostSummary{}
+}
+
+func (m *Mattermost) areAllWsViewedChannelsExcluded(ctx context.Context, brCfg *config.BridgeConfig, data map[string]any) bool {
+	channelTimes, ok := data["channel_times"].(map[string]any)
+	if !ok || len(channelTimes) == 0 {
+		return false
+	}
+
+	for chID := range channelTimes {
+		if !m.isLogExcludedChannelWithCfg(ctx, brCfg, chID) {
+			return false
+		}
+	}
+
+	return true
+}
+
 func (m *Mattermost) checkWsChannelExclusion(
 	ctx context.Context,
 	brCfg *config.BridgeConfig,
@@ -1558,13 +1632,25 @@ func (m *Mattermost) checkWsChannelExclusion(
 			m.isLogExcludedWsChannel(ctx, brCfg, data, broadcast, cmp.Or(postSummary.ChannelID, broadcastOf(message.Raw).ChannelId))
 
 		return postSummary, wsReactionSummary{}, excluded
+	case model.WebsocketEventThreadUpdated:
+		postSummary := extractWsThreadPostSummary(data)
+		excluded := brCfg.HasLogExcludeChannels() &&
+			!strings.HasPrefix(postSummary.Type, model.PostSystemMessagePrefix) &&
+			m.isLogExcludedChannelWithCfg(ctx, brCfg, cmp.Or(postSummary.ChannelID, broadcastOf(message.Raw).ChannelId))
+
+		return postSummary, wsReactionSummary{}, excluded
 	case model.WebsocketEventReactionAdded, model.WebsocketEventReactionRemoved:
 		reactionSummary := extractWsReactionSummary(message.Raw)
 		excluded := brCfg.HasLogExcludeChannels() && m.isLogExcludedChannelWithCfg(ctx, brCfg, reactionSummary.ChannelID)
 
 		return wsPostSummary{}, reactionSummary, excluded
-	case model.WebsocketEventTyping:
-		excluded := brCfg.HasLogExcludeChannels() && m.isLogExcludedChannelWithCfg(ctx, brCfg, broadcastOf(message.Raw).ChannelId)
+	case model.WebsocketEventTyping, model.WebsocketEventPostUnread, "channel_viewed":
+		chID, _ := data["channel_id"].(string)
+		excluded := brCfg.HasLogExcludeChannels() && m.isLogExcludedChannelWithCfg(ctx, brCfg, cmp.Or(chID, broadcastOf(message.Raw).ChannelId))
+
+		return wsPostSummary{}, wsReactionSummary{}, excluded
+	case model.WebsocketEventMultipleChannelsViewed:
+		excluded := brCfg.HasLogExcludeChannels() && m.areAllWsViewedChannelsExcluded(ctx, brCfg, data)
 
 		return wsPostSummary{}, wsReactionSummary{}, excluded
 	default:
@@ -1589,7 +1675,9 @@ func (m *Mattermost) isLogExcludedWsUser(
 		return true
 	}
 
-	if m.isLogExcludedUserIDWithCfg(brCfg, postSummary.UserID) || m.isLogExcludedUserIDWithCfg(brCfg, reactionSummary.UserID) {
+	if m.isLogExcludedUserIDWithCfg(brCfg, postSummary.UserID) ||
+		m.isLogExcludedUserIDWithCfg(brCfg, reactionSummary.UserID) ||
+		m.isLogExcludedUserIDWithCfg(brCfg, userSummary.ID) {
 		return true
 	}
 
@@ -2933,7 +3021,8 @@ func (m *Mattermost) handleWsActionPost(ctx context.Context, rmsg *model.WebSock
 	}
 
 	if debugEnabled && !userLogExcluded && brCfg.HasLogExcludeUsers() {
-		userLogExcluded = brCfg.IsLogExcludedUser(ghost.Nick, ghost.Username, ghost.User)
+		userLogExcluded = brCfg.IsLogExcludedUser(ghost.Nick, ghost.Username, ghost.User) ||
+			m.isLogExcludedUserIDWithCfg(brCfg, data.UserId)
 		postLogExcluded = postLogExcluded || userLogExcluded
 	}
 
@@ -3090,6 +3179,9 @@ func (m *Mattermost) handleWsActionPost(ctx context.Context, rmsg *model.WebSock
 		if m.mc.IsDMChannelName(name) {
 			channelType = "D"
 			postLogExcluded = userLogExcluded
+		} else if debugEnabled && !postLogExcluded && !isSystemPost {
+			channelLogExcluded = m.isLogExcludedChannelWithCfg(ctx, brCfg, data.ChannelId)
+			postLogExcluded = userLogExcluded || channelLogExcluded
 		}
 
 		dmchannel = name
@@ -3233,11 +3325,16 @@ func (m *Mattermost) traceJoinLeaveExtraProps(extraProps map[string]any, userLog
 	}
 
 	excluded := userLogExcluded
-	if !excluded {
+	if !excluded && m != nil && m.cfg != nil {
+		brCfg := &m.cfg.Current().Mattermost.Bridge
 		added, _ := extraProps["addedUsername"].(string)
 		removed, _ := extraProps["removedUsername"].(string)
 		actor, _ := extraProps["username"].(string)
-		excluded = m.isLogExcludedUser(added, removed, actor)
+		addedID, _ := extraProps["addedUserId"].(string)
+		removedID, _ := extraProps["removedUserId"].(string)
+		excluded = brCfg.IsLogExcludedUser(added, removed, actor) ||
+			m.isLogExcludedUserIDWithCfg(brCfg, addedID) ||
+			m.isLogExcludedUserIDWithCfg(brCfg, removedID)
 	}
 
 	traceUnlessExcludedf(excluded, logger, "buildJoinLeaveEvent: extraProps: %#v", extraProps)
@@ -3311,7 +3408,7 @@ func (m *Mattermost) handleWsActionUserAdded(ctx context.Context, rmsg *model.We
 		return
 	}
 
-	if !m.isLogExcludedUserID(userID) {
+	if logger.Logger.IsLevelEnabled(logrus.TraceLevel) && !m.isLogExcludedUserID(userID) {
 		logger.Trace("in handleWsActionUserAdded")
 	}
 
@@ -3401,7 +3498,7 @@ func (m *Mattermost) handleWsActionUserUpdated(rmsg *model.WebSocketEvent, logge
 		info = &decoded
 	}
 
-	if !m.isLogExcludedUser(info.Id, info.Username, info.Nickname) {
+	if logger.Logger.IsLevelEnabled(logrus.TraceLevel) && !m.isLogExcludedUser(info.Id, info.Username, info.Nickname) {
 		logger.Trace("in handleWsActionUserUpdated")
 	}
 
@@ -3523,6 +3620,10 @@ func decodeWsReaction(rmsg *model.WebSocketEvent, logger *logrus.Entry) (model.R
 }
 
 func (m *Mattermost) isLogExcludedReaction(ctx context.Context, userID, channelType, channelID string) bool {
+	if m == nil || m.cfg == nil {
+		return false
+	}
+
 	brCfg := &m.cfg.Current().Mattermost.Bridge
 
 	return m.isLogExcludedUserIDWithCfg(brCfg, userID) || (channelType != "D" && m.isLogExcludedChannelWithCfg(ctx, brCfg, channelID))
@@ -3967,6 +4068,11 @@ func wsTypingUserAndChannel(rmsg *model.WebSocketEvent) (string, string) {
 	return typingUserID, broadcastOf(rmsg).ChannelId
 }
 
+func (m *Mattermost) isLogExcludedTypingUser(brCfg *config.BridgeConfig, user *bridge.UserInfo, userID string) bool {
+	return brCfg.IsLogExcludedUser(user.Nick, user.Username, user.User) ||
+		m.isLogExcludedUserIDWithCfg(brCfg, userID)
+}
+
 func (m *Mattermost) handleTypingEvent(ctx context.Context, rmsg *model.WebSocketEvent, logger *logrus.Entry) {
 	if !m.cfg.Current().EnableTyping {
 		return
@@ -3979,8 +4085,8 @@ func (m *Mattermost) handleTypingEvent(ctx context.Context, rmsg *model.WebSocke
 
 	traceEnabled := logger.Logger.IsLevelEnabled(logrus.TraceLevel)
 	brCfg := &m.cfg.Current().Mattermost.Bridge
-	typingLogExcluded := traceEnabled && (m.isLogExcludedUserIDWithCfg(brCfg, typingUserID) || m.isLogExcludedChannelWithCfg(ctx, brCfg, channelID))
-	traceUnlessExcludedf(typingLogExcluded, logger, "in handleTypingEvent")
+	typingUserExcluded := traceEnabled && m.isLogExcludedUserIDWithCfg(brCfg, typingUserID)
+	traceUnlessExcludedf(typingUserExcluded || (traceEnabled && m.isLogExcludedChannelWithCfg(ctx, brCfg, channelID)), logger, "in handleTypingEvent")
 
 	// Resolve the user
 	userID := m.GetUser(ctx, typingUserID)
@@ -3988,8 +4094,8 @@ func (m *Mattermost) handleTypingEvent(ctx context.Context, rmsg *model.WebSocke
 		return
 	}
 
-	if traceEnabled && !typingLogExcluded && brCfg.HasLogExcludeUsers() {
-		typingLogExcluded = brCfg.IsLogExcludedUser(userID.Nick, userID.Username, userID.User)
+	if traceEnabled && !typingUserExcluded && brCfg.HasLogExcludeUsers() {
+		typingUserExcluded = m.isLogExcludedTypingUser(brCfg, userID, typingUserID)
 	}
 
 	sender := userID
@@ -4003,7 +4109,7 @@ func (m *Mattermost) handleTypingEvent(ctx context.Context, rmsg *model.WebSocke
 
 		dmUser := m.GetDMUser(ctx, name)
 		if dmUser == nil {
-			traceUnlessExcludedf(typingLogExcluded, logger, "typing: unable to resolve DM peer for channel %q", name)
+			traceUnlessExcludedf(typingUserExcluded, logger, "typing: unable to resolve DM peer for channel %q", name)
 			return
 		}
 
@@ -5223,9 +5329,9 @@ func (m *Mattermost) postListToEvents(ctx context.Context, postlist any, eventTy
 		// relaying messages/logs so let's skip these.
 		//
 		// See https://github.com/mattermost/mattermost/issues/13846 and https://github.com/anneschuth/claude-threads/pull/66
-		if eventType == "replay" && (p.DeleteAt > p.CreateAt || p.CreateAt <= since) {
+		if eventType == eventTypeReplay && (p.DeleteAt > p.CreateAt || p.CreateAt <= since) {
 			continue
-		} else if eventType != "details" && eventType != "replay" && p.DeleteAt > p.CreateAt {
+		} else if eventType != "details" && eventType != eventTypeReplay && p.DeleteAt > p.CreateAt {
 			continue
 		}
 
@@ -5235,6 +5341,22 @@ func (m *Mattermost) postListToEvents(ctx context.Context, postlist any, eventTy
 	}
 
 	return events
+}
+
+const eventTypeReplay = "replay"
+
+func (m *Mattermost) warmReplayExcludedUser(ctx context.Context, p *model.Post, eventType string, cache *postBatchCache) {
+	if eventType != eventTypeReplay || p.RootId == "" || p.UserId == "" {
+		return
+	}
+
+	if !logger.Logger.IsLevelEnabled(logrus.TraceLevel) || !m.cfg.Current().Mattermost.Bridge.HasLogExcludeUsers() {
+		return
+	}
+
+	if m.mc.GetCachedUser(p.UserId) == nil {
+		_ = cache.user(ctx, m, p.UserId)
+	}
 }
 
 //nolint:funlen
@@ -5249,6 +5371,7 @@ func (m *Mattermost) postToEvent(ctx context.Context, p *model.Post, eventType s
 	var user *bridge.UserInfo
 	if override && botname != "" && validIRCNickRegExp.MatchString(botname) {
 		user = m.createBotUser(botname)
+		m.warmReplayExcludedUser(ctx, p, eventType, cache)
 	} else {
 		user = cache.user(ctx, m, p.UserId)
 	}

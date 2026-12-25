@@ -1410,6 +1410,8 @@ func newMatrixLogExcludeFixture(t *testing.T, tomlCfg string) (*Matrix, *bytes.B
 							{"type": "m.room.create", "state_key": "", "content": map[string]any{"type": "m.space"}},
 							{"type": "m.room.name", "state_key": "", "content": map[string]any{"name": "eng"}},
 							{"type": "m.space.child", "state_key": "!spaceroom:example.org", "content": map[string]any{"via": []string{"example.org"}}},
+							{"type": "m.space.child", "state_key": "!spacealias:example.org", "content": map[string]any{"via": []string{"example.org"}}},
+							{"type": "m.space.child", "state_key": "!spacecoll:example.org", "content": map[string]any{"via": []string{"example.org"}}},
 						},
 					},
 				},
@@ -1417,6 +1419,20 @@ func newMatrixLogExcludeFixture(t *testing.T, tomlCfg string) (*Matrix, *bytes.B
 					"state": map[string]any{
 						"events": []map[string]any{
 							{"type": "m.room.name", "state_key": "", "content": map[string]any{"name": "alerts"}},
+						},
+					},
+				},
+				"!spacealias:example.org": map[string]any{
+					"state": map[string]any{
+						"events": []map[string]any{
+							{"type": "m.room.canonical_alias", "state_key": "", "content": map[string]any{"alias": "#alias-alerts:example.org"}},
+						},
+					},
+				},
+				"!spacecoll:example.org": map[string]any{
+					"state": map[string]any{
+						"events": []map[string]any{
+							{"type": "m.room.name", "state_key": "", "content": map[string]any{"name": "coll-alerts"}},
 						},
 					},
 				},
@@ -1458,6 +1474,7 @@ func newMatrixLogExcludeFixture(t *testing.T, tomlCfg string) (*Matrix, *bytes.B
 	m.msgTextCache.Add("$pin1", "pinned text")
 	m.roomNames = map[id.RoomID]roomName{
 		"!spaceroom:example.org": {base: "alerts", name: "alerts"},
+		"!spacecoll:example.org": {base: "coll-alerts", name: "coll-alerts-9999"},
 		"!basecoll:example.org":  {base: "dup-base", name: "dup-base-1234"},
 	}
 
@@ -1480,7 +1497,7 @@ func TestMatrixLogExcludeRealCreateUserAndSpaces(t *testing.T) {
 	m, logBuf, cleanup := newMatrixLogExcludeFixture(t, `
 [matrix]
 LogExcludeUsers = ["@ci-bot:other.org"]
-LogExcludeChannels = ["#eng/alerts", "#dup-base", "#raw-noise", "!dmbot:example.org"]
+LogExcludeChannels = ["#eng/alerts", "#eng/alias-alerts/example.org", "#eng/coll-alerts", "#dup-base", "#raw-noise", "!dmbot:example.org"]
 `)
 	defer cleanup()
 
@@ -1494,9 +1511,12 @@ LogExcludeChannels = ["#eng/alerts", "#dup-base", "#raw-noise", "!dmbot:example.
 	assert.False(t, m.isLogExcludedUserInfo(otherServerBot))
 	assert.False(t, m.isLogExcludedRoomEvent("@ci-bot:corp.org", otherServerBot, false, "!normal:example.org"))
 
-	// Space-prefixed room, rn.base collision suffix, and uncached mc.Room fallback all match;
+	// Space-prefixed room, uncached canonical-alias room in a Space (info.Name has leading '#'),
+	// collision-suffixed room in a Space (rn.base), rn.base, and uncached mc.Room fallback all match;
 	// 1:1 DM room ID is never excluded by LogExcludeChannels.
 	assert.True(t, m.isLogExcludedRoom("!spaceroom:example.org"))
+	assert.True(t, m.isLogExcludedRoom("!spacealias:example.org"))
+	assert.True(t, m.isLogExcludedRoom("!spacecoll:example.org"))
 	assert.True(t, m.isLogExcludedRoom("!basecoll:example.org"))
 	assert.True(t, m.isLogExcludedRoom("!uncached:example.org"))
 	assert.False(t, m.isLogExcludedRoom("!dmbot:example.org"))

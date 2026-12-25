@@ -726,7 +726,7 @@ func (m *Matrix) handleMessage(msg *matrixclient.Message, echo, direct bool, pee
 
 	mxCfg := m.cfg.Matrix()
 	if !mxCfg.HideReplies && msg.ParentID != "" {
-		message, err := m.addParentMsg(m.ctx, msg.RoomID, msg.ParentID, text, mxCfg.ShortenRepliesTo, "@", m.isLogExcludedRoomEvent(msg.Sender, ghost, direct, msg.RoomID))
+		message, err := m.addParentMsg(m.ctx, msg.RoomID, msg.ParentID, text, mxCfg.ShortenRepliesTo, "@", m.shouldSuppressRoomDebug(msg.Sender, ghost, direct, msg.RoomID))
 		if err != nil {
 			logger.Errorf("Unable to get parent post for %s: %s", msg.EventID, err)
 		}
@@ -834,7 +834,7 @@ func (m *Matrix) handleReaction(r *matrixclient.Reaction, direct bool, peer id.U
 
 	mxCfg := m.cfg.Matrix()
 	if !mxCfg.HideReplies {
-		logExcluded := m.isLogExcludedRoomEvent(r.Sender, ghost, direct, r.RoomID)
+		logExcluded := m.shouldSuppressRoomDebug(r.Sender, ghost, direct, r.RoomID)
 
 		message, err := m.addParentMsg(m.ctx, r.RoomID, r.ParentID, text, mxCfg.ShortenRepliesTo, "@", logExcluded)
 		if err != nil {
@@ -2020,8 +2020,62 @@ func (m *Matrix) isLogExcludedUserInfo(info *bridge.UserInfo) bool {
 	return m.isLogExcludedUser(info.Nick, info.Username, info.User, matrixMXIDFromIdent(info.User), userHost)
 }
 
+func (m *Matrix) shouldSuppressRoomDebug(sender id.UserID, info *bridge.UserInfo, direct bool, roomID id.RoomID) bool {
+	if !logger.Logger.IsLevelEnabled(logrus.DebugLevel) {
+		return true
+	}
+
+	return m.isLogExcludedRoomEvent(sender, info, direct, roomID)
+}
+
 func (m *Matrix) isLogExcludedRoomEvent(sender id.UserID, info *bridge.UserInfo, direct bool, roomID id.RoomID) bool {
 	return m.isLogExcludedUser(sender.String()) || m.isLogExcludedUserInfo(info) || (!direct && m.isLogExcludedRoom(roomID))
+}
+
+func (m *Matrix) IsLogExcludedChannelID(channelID string) bool {
+	return m.isLogExcludedRoom(id.RoomID(channelID))
+}
+
+func (m *Matrix) roomNamesForLogExclude(brCfg *config.BridgeConfig, roomID id.RoomID) ([]string, bool) {
+	m.roomNamesMu.Lock()
+	rn, ok := m.roomNames[roomID]
+	m.roomNamesMu.Unlock()
+
+	if ok {
+		if brCfg.IsLogExcludedChannel(rn.name, rn.base) {
+			return nil, true
+		}
+
+		var names []string
+		if rn.name != "" {
+			names = append(names, rn.name)
+		}
+
+		if rn.base != "" && rn.base != rn.name {
+			names = append(names, rn.base)
+		}
+
+		return names, false
+	}
+
+	if m.mc == nil {
+		return nil, false
+	}
+
+	info, found := m.mc.Room(roomID)
+	if !found {
+		return nil, false
+	}
+
+	if brCfg.IsLogExcludedChannel(info.Name) {
+		return nil, true
+	}
+
+	if trimmed := strings.TrimPrefix(info.Name, "#"); trimmed != "" {
+		return []string{trimmed}, false
+	}
+
+	return nil, false
 }
 
 func (m *Matrix) isLogExcludedRoom(roomID id.RoomID) bool {
@@ -2042,30 +2096,16 @@ func (m *Matrix) isLogExcludedRoom(roomID id.RoomID) bool {
 		return true
 	}
 
-	m.roomNamesMu.Lock()
-	rn, ok := m.roomNames[roomID]
-	m.roomNamesMu.Unlock()
-
-	if ok && brCfg.IsLogExcludedChannel(rn.name, rn.base) {
+	spaceRoomNames, matched := m.roomNamesForLogExclude(brCfg, roomID)
+	if matched {
 		return true
 	}
 
-	roomName := rn.name
-
-	if !ok && m.mc != nil {
-		if info, found := m.mc.Room(roomID); found {
-			roomName = info.Name
-			if brCfg.IsLogExcludedChannel(info.Name) {
-				return true
-			}
-		}
-	}
-
-	return m.isLogExcludedRoomSpaces(brCfg, roomID, roomName)
+	return m.isLogExcludedRoomSpaces(brCfg, roomID, spaceRoomNames...)
 }
 
-func (m *Matrix) isLogExcludedRoomSpaces(brCfg *config.BridgeConfig, roomID id.RoomID, roomName string) bool {
-	if m.mc == nil || roomName == "" {
+func (m *Matrix) isLogExcludedRoomSpaces(brCfg *config.BridgeConfig, roomID id.RoomID, roomNames ...string) bool {
+	if m.mc == nil || len(roomNames) == 0 {
 		return false
 	}
 
@@ -2077,8 +2117,14 @@ func (m *Matrix) isLogExcludedRoomSpaces(brCfg *config.BridgeConfig, roomID id.R
 	teams := m.mc.Teams()
 	for _, teamID := range roomTeams {
 		for _, team := range teams {
-			if team.ID == teamID && team.Name != "" && brCfg.IsLogExcludedChannel(team.Name+"/"+roomName) {
-				return true
+			if team.ID != teamID || team.Name == "" {
+				continue
+			}
+
+			for _, roomName := range roomNames {
+				if roomName != "" && brCfg.IsLogExcludedChannel(team.Name+"/"+roomName) {
+					return true
+				}
 			}
 		}
 	}

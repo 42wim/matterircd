@@ -1358,14 +1358,16 @@ LogExcludeChannels = ["~#flux-tilde", "#ops-renamed"]
 	sc.UpdateChannel("C_REN", "ops-old")
 	sc.UpdateChannel("D_DM1", "flux-tilde")
 	sc.UpdateUser(slack.User{
-		ID:   "U_SLACKCLIENT",
-		Name: "cached slack user",
+		ID:       "U_SLACKCLIENT",
+		Name:     "cached slack user",
+		RealName: "Cached Real Name",
+		Profile:  slack.UserProfile{DisplayName: "CachedDisplay"},
 	})
 
 	s := &Slack{
 		cfg:        cfg,
 		sc:         sc,
-		nickByUser: make(map[string]string),
+		nickByUser: map[string]string{"U_SLACKCLIENT": "CachedDisplay"},
 	}
 
 	// message_deleted checks PreviousMessage author; BotProfile checks ID and sanitized Name.
@@ -1392,9 +1394,20 @@ LogExcludeChannels = ["~#flux-tilde", "#ops-renamed"]
 		},
 	}))
 
-	// Uncached nickByUser falls back to in-memory slackclient.UserName.
+	// Cached nickByUser that differs from Slack Name (e.g. DisplayName) still matches Slack Name via GetCachedUser.
 	assert.True(t, s.isLogExcludedRTMEvent(slack.RTMEvent{
 		Data: &slack.MessageEvent{Msg: slack.Msg{Channel: "C_OTHER", User: "U_SLACKCLIENT", Text: "hi"}},
+	}))
+
+	// User-only lifecycle events suppress excluded users while leaving non-excluded users logged.
+	assert.True(t, s.isLogExcludedRTMEvent(slack.RTMEvent{
+		Data: &slack.MemberJoinedChannelEvent{User: "U_SLACKCLIENT", Channel: "C_OTHER"},
+	}))
+	assert.False(t, s.isLogExcludedRTMEvent(slack.RTMEvent{
+		Data: &slack.MemberJoinedChannelEvent{User: "U_NORMAL", Channel: "C_TILDE"},
+	}))
+	assert.True(t, s.isLogExcludedRTMEvent(slack.RTMEvent{
+		Data: &slack.MemberLeftChannelEvent{User: "U_SLACKCLIENT", Channel: "C_OTHER"},
 	}))
 
 	// PresenceChangeEvent suppresses batch when every user is excluded, not when mixed.
@@ -1426,13 +1439,12 @@ LogExcludeChannels = ["~#flux-tilde", "#ops-renamed"]
 		Data: &slack.MessageEvent{Msg: slack.Msg{Channel: "C_TILDE", SubType: "channel_posting_permissions"}},
 	}))
 
-	// Channel rename invalidates the cached excluded channel ID map.
+	// Channel rename is reflected immediately without any secondary cache invalidation.
 	assert.False(t, s.isLogExcludedChannel("C_REN"))
 	sc.UpdateChannel("C_REN", "ops-renamed")
-	s.invalidateLogExcludeChanCache()
 	assert.True(t, s.isLogExcludedChannel("C_REN"))
 
-	// handleSlackActionPost suppresses its debug log for excluded channel messages while keeping non-excluded ones.
+	// handleSlackActionPost and handleSlackItemEvent suppress debug logs for excluded channels.
 	prevLogger := logger
 
 	var logBuf bytes.Buffer
@@ -1456,5 +1468,11 @@ LogExcludeChannels = ["~#flux-tilde", "#ops-renamed"]
 		Msg: slack.Msg{Channel: "C_TILDE", User: "U_NORMAL", Text: "noisy alert", SubType: "unknown_noop_ignored"},
 	})
 	// Unknown non-empty subtype still enters handleSlackActionPost, and excluded channel suppresses its initial debug line.
-	assert.NotContains(t, logBuf.String(), "in handleSlackActionPost")
+	assert.NotContains(t, logBuf.String(), "handleSlackActionPost")
+
+	// PinAddedEvent / PinRemovedEvent debug logs honor top-level ev.Channel when Item.Channel is empty.
+	logBuf.Reset()
+	assert.True(t, s.handleSlackItemEvent(t.Context(), &slack.PinAddedEvent{User: "U_NORMAL", Channel: "C_TILDE"}))
+	assert.True(t, s.handleSlackItemEvent(t.Context(), &slack.PinRemovedEvent{User: "U_NORMAL", Channel: "C_TILDE"}))
+	assert.Empty(t, logBuf.String())
 }

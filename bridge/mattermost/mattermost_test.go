@@ -2111,8 +2111,10 @@ func newMattermostExclusionFixture(t *testing.T, tomlCfg string) (*Mattermost, *
 			_, _ = w.Write([]byte(`{"id":"` + aliceID + `","username":"alice"}`))
 		case "/api/v4/users/status/ids":
 			_ = json.NewEncoder(w).Encode([]*model.Status{{UserId: botID, Status: model.StatusOnline, LastActivityAt: time.Now().UnixMilli()}})
-		case "/api/v4/posts/file1/files/info":
-			_ = json.NewEncoder(w).Encode([]*model.FileInfo{})
+		case "/api/v4/files/f1/link":
+			_, _ = w.Write([]byte(`{"link":"https://chat.example/files/f1"}`))
+		case "/api/v4/files/f1/info":
+			_ = json.NewEncoder(w).Encode(&model.FileInfo{Id: "f1", Name: "artifact.txt", Size: 12})
 		case "/api/v4/channels/members/" + meID + "/view":
 			_ = json.NewEncoder(w).Encode(&model.ChannelViewResponse{})
 		default:
@@ -2189,7 +2191,31 @@ LogExcludeChannels = ["#town-square", "#other/ops", "#alice-bob-carol", "dm00000
 	bTypingRaw := model.NewWebSocketEvent(model.WebsocketEventTyping, "team-main", "ch000000000000000000000002", "55n7z5xprfrj5qza7m1rqj7zpe", nil, "")
 	m.processWsWorkItem(t.Context(), wsWorkItem{msg: &matterclient.Message{Raw: bTypingRaw}}, entry)
 
+	// CRT thread_updated, channel_viewed, and multiple_channels_viewed suppress excluded channels.
+	threadRaw := model.NewWebSocketEvent(model.WebsocketEventThreadUpdated, "team-main", "ch000000000000000000000001", "", nil, "")
+	threadRaw.Add("thread", `{"post":{"id":"t1","channel_id":"ch000000000000000000000001","user_id":"11111111111111111111111111","message":"thread noise"}}`)
+	m.processWsWorkItem(t.Context(), wsWorkItem{msg: &matterclient.Message{Raw: threadRaw}}, entry)
+
+	viewedRaw := model.NewWebSocketEvent("channel_viewed", "team-main", "", "", nil, "")
+	viewedRaw.Add("channel_id", "ch000000000000000000000001")
+	m.processWsWorkItem(t.Context(), wsWorkItem{msg: &matterclient.Message{Raw: viewedRaw}}, entry)
+
+	multiViewedRaw := model.NewWebSocketEvent(model.WebsocketEventMultipleChannelsViewed, "team-main", "", "", nil, "")
+	multiViewedRaw.Add("channel_times", map[string]any{"ch000000000000000000000001": float64(1234)})
+	m.processWsWorkItem(t.Context(), wsWorkItem{msg: &matterclient.Message{Raw: multiViewedRaw}}, entry)
+
 	assert.Empty(t, logBuf.String())
+
+	// multiple_channels_viewed with a non-excluded channel MUST still log.
+	mixedViewedRaw := model.NewWebSocketEvent(model.WebsocketEventMultipleChannelsViewed, "team-main", "", "", nil, "")
+	mixedViewedRaw.Add("channel_times", map[string]any{
+		"ch000000000000000000000001": float64(1234),
+		"ch000000000000000000000002": float64(1235),
+	})
+	m.processWsWorkItem(t.Context(), wsWorkItem{msg: &matterclient.Message{Raw: mixedViewedRaw}}, entry)
+	assert.Contains(t, logBuf.String(), "WsRecvr")
+
+	logBuf.Reset()
 
 	// Non-excluded other/town-square post MUST still log!
 	otherPost := &model.Post{Id: "p-other", ChannelId: "ch000000000000000000000002", UserId: "11111111111111111111111111", Message: "other team town-square"}
@@ -2218,7 +2244,7 @@ LogExcludeChannels = ["#town-square"]
 	})
 
 	// Hyphenated webhook override_username with file attachment suppresses buildFileEvent log even when
-	// validIRCNickRegExp keeps alice as ghost, and uncached GetUser resolves excluded user before override.
+	// validIRCNickRegExp keeps alice as ghost, while still emitting both message and file events.
 	hookFilePost := &model.Post{
 		Id:        "file1",
 		ChannelId: "ch000000000000000000000002",
@@ -2226,11 +2252,15 @@ LogExcludeChannels = ["#town-square"]
 		Message:   "ci artifact",
 		FileIds:   []string{"f1"},
 		Props:     model.StringInterface{"override_username": "ci-webhook"},
+		Metadata:  &model.PostMetadata{Files: []*model.FileInfo{{Id: "f1", Name: "artifact.txt", Size: 12}}},
 	}
 	hookFileRaw := model.NewWebSocketEvent(model.WebsocketEventPosted, "team-other", "ch000000000000000000000002", "", nil, "")
 	hookFileRaw.Add("channel_type", string(model.ChannelTypeOpen))
 	hookFileRaw.Add("post", hookFilePost)
 	m.processWsWorkItem(t.Context(), wsWorkItem{msg: &matterclient.Message{Raw: hookFileRaw, Post: hookFilePost}}, entry)
+	assert.Empty(t, logBuf.String())
+	assert.Equal(t, "channel_message", (<-m.eventChan).Type)
+	assert.Equal(t, "file_event", (<-m.eventChan).Type)
 
 	// Uncached excluded user posting with a non-excluded override_username resolves via GetUser
 	// before override_username replaces ghost, suppressing override and post logs.

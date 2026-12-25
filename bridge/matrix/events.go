@@ -144,7 +144,7 @@ func (m *Matrix) handleEdit(e *matrixclient.Edit, direct bool, peer id.UserID) {
 	text := applyMatrixFontColors(e.Text, e.FormattedBody, mxCfg.Formatter)
 
 	if !mxCfg.HideReplies && parentID != "" {
-		logExcluded := m.isLogExcludedRoomEvent(e.Sender, ghost, direct, e.RoomID)
+		logExcluded := m.shouldSuppressRoomDebug(e.Sender, ghost, direct, e.RoomID)
 
 		message, err := m.addParentMsg(m.ctx, e.RoomID, parentID, text, mxCfg.ShortenRepliesTo, "@", logExcluded)
 		if err != nil {
@@ -227,7 +227,7 @@ func (m *Matrix) handleRedaction(r *matrixclient.Redaction, direct bool, peer id
 	}
 
 	if !mxCfg.HideReplies && parentID != "" {
-		logExcluded := m.isLogExcludedRoomEvent(r.Sender, ghost, direct, r.RoomID)
+		logExcluded := m.shouldSuppressRoomDebug(r.Sender, ghost, direct, r.RoomID)
 
 		message, err := m.addParentMsg(m.ctx, r.RoomID, parentID, summary, mxCfg.ShortenRepliesTo, "@", logExcluded)
 		if err != nil {
@@ -265,7 +265,7 @@ func (m *Matrix) handleReactionRemove(r *matrixclient.Redaction, direct bool, pe
 
 	mxCfg := m.cfg.Matrix()
 	if !mxCfg.HideReplies {
-		logExcluded := m.isLogExcludedRoomEvent(r.Sender, ghost, direct, r.RoomID)
+		logExcluded := m.shouldSuppressRoomDebug(r.Sender, ghost, direct, r.RoomID)
 
 		message, err := m.addParentMsg(m.ctx, r.RoomID, meta.parentID, text, mxCfg.ShortenRepliesTo, "@", logExcluded)
 		if err != nil {
@@ -383,7 +383,7 @@ func (m *Matrix) handlePin(p *matrixclient.PinChange, direct bool, peer id.UserI
 		return
 	}
 
-	logExcluded := m.isLogExcludedRoomEvent(p.Sender, ghost, direct, p.RoomID)
+	logExcluded := m.shouldSuppressRoomDebug(p.Sender, ghost, direct, p.RoomID)
 
 	text := m.fetchText(p.RoomID, p.EventID, logExcluded)
 	rawText := text

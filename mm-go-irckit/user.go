@@ -323,6 +323,7 @@ func (u *User) setIdentity(info *bridge.UserInfo) string {
 		u.Real = u.clientReal
 	}
 
+	u.Username = info.Username
 	u.DisplayName = info.DisplayName
 	u.FirstName = info.FirstName
 	u.LastName = info.LastName
@@ -348,6 +349,7 @@ func (u *User) resetClientIdentity() (string, bool) {
 	u.Ident = ""
 	u.Host = u.clientHost
 	u.Real = u.clientReal
+	u.Username = ""
 	u.DisplayName = ""
 	u.FirstName = ""
 	u.LastName = ""
@@ -1185,6 +1187,14 @@ func (u *User) encodeLines(base irc.Message, text string, isAction bool) error {
 
 	skipLog := logger.Logger.IsLevelEnabled(logrus.DebugLevel) && u.isLogExcludedOutbound(&base)
 
+	return u.encodeLinesWithSkip(base, text, isAction, skipLog)
+}
+
+func (u *User) encodeLinesWithSkip(base irc.Message, text string, isAction, skipLog bool) error {
+	if u == nil || u.Ghost || u.Conn == nil || u.userSession == nil {
+		return nil
+	}
+
 	u.writeMu.Lock()
 	defer u.writeMu.Unlock()
 
@@ -1299,6 +1309,31 @@ func outboundMessageSender(msg *irc.Message) (string, string) {
 	return nick, user
 }
 
+func (u *User) logIdentity() (string, string, string, string, string) {
+	if u == nil {
+		return "", "", "", "", ""
+	}
+
+	u.infoMu.RLock()
+	defer u.infoMu.RUnlock()
+
+	if u.UserInfo == nil {
+		return "", "", "", "", ""
+	}
+
+	return u.Nick, u.Username, u.User, u.Ident, u.Host
+}
+
+func (u *User) isLogExcludedGhostUser(protocol string, brCfg *config.BridgeConfig) bool {
+	nick, username, user, ident, host := u.logIdentity()
+
+	return isLogExcludedGhost(protocol, brCfg, nick, username, user, ident, host)
+}
+
+func isServerOrServicePrefix(nick, user, host string) bool {
+	return (user == "" && host == "") || host == serviceName || strings.EqualFold(nick, systemUser)
+}
+
 func (u *User) isLogExcludedOutboundUser(br bridge.Bridger, brCfg *config.BridgeConfig, nick, baseNick, user, host string, hasChan bool) bool {
 	proto := br.Protocol()
 	federated := isFederatedProtocol(proto)
@@ -1326,12 +1361,12 @@ func (u *User) isLogExcludedOutboundUser(br bridge.Bridger, brCfg *config.Bridge
 	}
 
 	if strings.EqualFold(baseNick, u.getNick()) {
-		return isLogExcludedGhost(proto, brCfg, u.getNick(), u.getUsername(), u.getUser(), u.getIdent(), u.getHost())
+		return u.isLogExcludedGhostUser(proto, brCfg)
 	}
 
 	if u.Srv != nil {
 		if ghost, ok := u.Srv.HasUser(baseNick); ok && ghost != nil {
-			return isLogExcludedGhost(proto, brCfg, ghost.getNick(), ghost.getUsername(), ghost.getUser(), ghost.getIdent(), ghost.getHost())
+			return ghost.isLogExcludedGhostUser(proto, brCfg)
 		}
 	}
 
@@ -1343,7 +1378,7 @@ func isChannelMessageLogCmd(msg *irc.Message, cmd string) bool {
 		return true
 	}
 
-	return cmd == "TAGMSG" && strings.Contains(strings.ToLower(msg.Command), "+typing=") //nolint:goconst
+	return cmd == "TAGMSG" && (strings.Contains(msg.Command, "+typing=") || strings.Contains(strings.ToLower(msg.Command), "+typing=")) //nolint:goconst
 }
 
 func (u *User) isLogExcludedIRCChannel(brCfg *config.BridgeConfig, rawChannel string) bool {
@@ -1440,6 +1475,10 @@ func (u *User) isLogExcludedOutbound(msg *irc.Message) bool {
 
 func (u *User) isLogExcludedOutboundFor(br bridge.Bridger, brCfg *config.BridgeConfig, msg *irc.Message) bool {
 	cmd, nick, user, host := outboundMessageMeta(msg)
+	if isServerOrServicePrefix(nick, user, host) {
+		return false
+	}
+
 	baseNick, chanPart, hasChan := strings.Cut(nick, "/#")
 
 	if brCfg.HasLogExcludeUsers() && (nick != "" || user != "") {

@@ -168,6 +168,7 @@ type BridgeConfig struct {
 func NormalizeLogChannelKey(ch string) string {
 	ch = strings.TrimSpace(ch)
 	ch = strings.TrimLeft(ch, "#~")
+	ch = strings.TrimSpace(ch)
 
 	return strings.ToLower(ch)
 }

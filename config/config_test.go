@@ -738,5 +738,6 @@ LogExcludeChannels = ["#reloaded-noise"]
 	assert.False(t, prefixOnly.IsLogExcludedChannel("#"))
 
 	assert.Equal(t, "ops", NormalizeLogChannelKey(" #~Ops "))
+	assert.Equal(t, "ops", NormalizeLogChannelKey("# ops "))
 	assert.Empty(t, NormalizeLogChannelKey(" ### "))
 }

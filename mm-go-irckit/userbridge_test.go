@@ -6745,12 +6745,7 @@ func TestLogExcludeUsersOutboundAndEvents(t *testing.T) {
 		u, rc := newRecordingTestUserBridge(t, "[mattermost]\nLogExcludeUsers = [\"is-flux-bot\", \"bot/matrix.org\"]\n", br)
 		u.setBridgeLocked(br)
 
-		var logBuf bytes.Buffer
-
-		l := logrus.New()
-		l.SetOutput(&logBuf)
-		l.SetLevel(logrus.TraceLevel)
-		SetLogger(logrus.NewEntry(l))
+		logBuf := setupTraceLogBuffer(t)
 
 		// Standard channel PRIVMSG from excluded nick is delivered but not logged.
 		err := u.Encode(&irc.Message{
@@ -6924,12 +6919,7 @@ func TestLogExcludeUsersOutboundAndEvents(t *testing.T) {
 
 				_ = rc.take()
 
-				var logBuf bytes.Buffer
-
-				l := logrus.New()
-				l.SetOutput(&logBuf)
-				l.SetLevel(logrus.TraceLevel)
-				SetLogger(logrus.NewEntry(l))
+				logBuf := setupTraceLogBuffer(t)
 
 				senderCopy := tc.sender
 				ev := &bridge.ChannelMessageEvent{
@@ -6970,12 +6960,7 @@ func TestLogExcludeChannelsOutboundAndEvents(t *testing.T) {
 		u, rc := newRecordingTestUserBridge(t, "[mattermost]\nLogExcludeChannels = [\"#is-flux-notifications\"]\n", br)
 		u.setBridgeLocked(br)
 
-		var logBuf bytes.Buffer
-
-		l := logrus.New()
-		l.SetOutput(&logBuf)
-		l.SetLevel(logrus.TraceLevel)
-		SetLogger(logrus.NewEntry(l))
+		logBuf := setupTraceLogBuffer(t)
 
 		// User PRIVMSG, NOTICE (@channel), server-time PRIVMSG, and &messages routed msg are suppressed.
 		for _, msg := range []*irc.Message{
@@ -7174,12 +7159,7 @@ func TestLogExcludeChannelsOutboundAndEvents(t *testing.T) {
 
 				_ = rc.take()
 
-				var logBuf bytes.Buffer
-
-				l := logrus.New()
-				l.SetOutput(&logBuf)
-				l.SetLevel(logrus.TraceLevel)
-				SetLogger(logrus.NewEntry(l))
+				logBuf := setupTraceLogBuffer(t)
 
 				// First message from alice: auto-join JOIN still logs (on non-Mastodon bridges),
 				// while the message PRIVMSG itself is delivered and NOT logged.
@@ -7330,6 +7310,45 @@ func TestLogExcludeFederatedIdentIsolation(t *testing.T) {
 		assert.Contains(t, rc.take(), "allowed local bot")
 		assert.Contains(t, logBuf.String(), "allowed local bot")
 	})
+
+	t.Run("mastodon bare localpart exclusion does not suppress remote accounts", func(t *testing.T) {
+		br := &replayTestBridge{
+			protocol: serviceMastodon,
+			channels: []*bridge.ChannelInfo{{ID: "mastodon", Name: "mastodon"}},
+		}
+		u, rc := newRecordingTestUserBridge(t, "[mastodon]\nLogExcludeUsers = [\"bot\"]\n", br)
+		u.setBridgeLocked(br)
+
+		ch := u.Srv.Channel("mastodon")
+		_ = ch.Join(u)
+		_ = rc.take()
+
+		logBuf := setupTraceLogBuffer(t)
+
+		// Remote account with bare Username="bot" MUST still log when only local "bot" is excluded.
+		u.handleChannelMessageEvent(br, 0, &bridge.ChannelMessageEvent{
+			ChannelID:   "mastodon",
+			ChannelType: "O",
+			Sender:      &bridge.UserInfo{Nick: "bot|botsin.space", Username: "bot", User: "bot@botsin.space", Ident: "bot", Host: "botsin.space"},
+			Text:        "remote mastodon bot visible",
+			MessageID:   "s3",
+		})
+		assert.Contains(t, rc.take(), "remote mastodon bot visible")
+		assert.Contains(t, logBuf.String(), "remote mastodon bot visible")
+
+		logBuf.Reset()
+
+		// Local account with Nick="bot" IS suppressed.
+		u.handleChannelMessageEvent(br, 0, &bridge.ChannelMessageEvent{
+			ChannelID:   "mastodon",
+			ChannelType: "O",
+			Sender:      &bridge.UserInfo{Nick: "bot", Username: "bot", User: "bot@mastodon.social", Ident: "bot", Host: "mastodon.social"},
+			Text:        "local mastodon bot suppressed",
+			MessageID:   "s4",
+		})
+		assert.Contains(t, rc.take(), "local mastodon bot suppressed")
+		assert.Empty(t, logBuf.String())
+	})
 }
 
 func TestLogExcludeReplayScrollbackAndPrefixContext(t *testing.T) {
@@ -7421,6 +7440,57 @@ LogExcludeChannels = ["ch-flux-id"]
 	assert.Contains(t, rc.take(), "scrollback channel visible")
 	assert.Contains(t, logBuf.String(), "prefixContext")
 	assert.Contains(t, logBuf.String(), "scrollback channel visible")
+
+	// Server notices and local service bots MUST remain logged even if LogExcludeUsers matches their nick.
+	u2, rc2 := newRecordingTestUserBridge(t, "[mattermost]\nLogExcludeUsers = [\"matterircd\", \"mattermost\", \"self-remote\"]\n", br)
+	u2.setBridgeLocked(br)
+	u2.setIdentity(&bridge.UserInfo{Nick: "my-irc-nick", Username: "self-remote", User: "u-me", Host: "chat.example"})
+
+	logBuf = setupTraceLogBuffer(t)
+
+	err := u2.Encode(&irc.Message{
+		Prefix:   &irc.Prefix{Name: "matterircd"},
+		Command:  irc.NOTICE,
+		Params:   []string{"my-irc-nick"},
+		Trailing: "server notice visible",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	assert.Contains(t, rc2.take(), "server notice visible")
+	assert.Contains(t, logBuf.String(), "server notice visible")
+
+	logBuf.Reset()
+
+	err = u2.Encode(&irc.Message{
+		Prefix:   &irc.Prefix{Name: "mattermost", User: "mattermost", Host: serviceName},
+		Command:  irc.PRIVMSG,
+		Params:   []string{"my-irc-nick"},
+		Trailing: "service reply visible",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	assert.Contains(t, rc2.take(), "service reply visible")
+	assert.Contains(t, logBuf.String(), "service reply visible")
+
+	// Self-message excluded by remote Username (when IRC nick differs) is suppressed.
+	logBuf.Reset()
+
+	err = u2.Encode(&irc.Message{
+		Prefix:   u2.Prefix(),
+		Command:  irc.PRIVMSG,
+		Params:   []string{"#ops"},
+		Trailing: "self echo suppressed",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	assert.Contains(t, rc2.take(), "self echo suppressed")
+	assert.Empty(t, logBuf.String())
 }
 
 func TestLogExcludeReloadRenamesIRCv3AndHandlers(t *testing.T) {
