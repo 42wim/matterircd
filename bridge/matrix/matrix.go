@@ -166,6 +166,11 @@ type Matrix struct {
 	syncedMsgIDs   *lru.Cache[id.EventID, struct{}]
 	reconnectMu    sync.Mutex
 	pendingLimited map[id.RoomID]string // truncated recovery sync rooms (roomID -> prev_batch)
+
+	attachmentsOnce     sync.Once
+	attachments         *bridge.AttachmentStore[matrixAttachmentHandle]
+	downloadEncryptedFn func(context.Context, *event.EncryptedFileInfo) ([]byte, error)
+	downloadPlainFn     func(context.Context, id.ContentURIString) ([]byte, error)
 }
 
 type cachedUser struct {
@@ -1038,8 +1043,10 @@ func (m *Matrix) Logout(ctx context.Context) error {
 			m.cancel()
 		}
 
-		// Wait for bridge loops to exit before mc.Logout() closes the E2EE store.
+		// Wait for bridge loops to exit before revoking media tokens and closing the E2EE store.
 		m.wg.Wait()
+
+		m.attachmentStore().Purge()
 
 		if m.mc != nil {
 			m.mc.Logout()
@@ -1343,7 +1350,12 @@ func (m *Matrix) ModifyPost(ctx context.Context, msgID, text string) error {
 	m.msgParentCache.Remove(targetID)
 
 	if text == "" {
-		return m.mc.Delete(ctx, roomID, targetID)
+		err := m.mc.Delete(ctx, roomID, targetID)
+		if err == nil {
+			m.attachmentStore().RevokeMessage(targetID.String())
+		}
+
+		return err
 	}
 
 	text = m.resolveOutboundMentions(text)

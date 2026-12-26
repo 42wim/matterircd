@@ -201,6 +201,7 @@ func (m *Matrix) handleRedaction(r *matrixclient.Redaction, direct bool, peer id
 	text, hasText := m.msgTextCache.Get(r.TargetID)
 	// Evicted before any early return, so echoes of our own deletions do not leave the text behind.
 	m.msgTextCache.Remove(r.TargetID)
+	m.attachmentStore().RevokeMessage(r.TargetID.String())
 
 	_, inRoomCache := m.msgRoomCache.Get(r.TargetID)
 
@@ -764,8 +765,11 @@ func (m *Matrix) fileFromMessage(msg *matrixclient.Message) *bridge.File {
 	mxc := msg.URL
 	note := ""
 
+	var encFile *event.EncryptedFileInfo
+
 	if mxc == "" && msg.File != nil {
 		mxc = msg.File.URL
+		encFile = msg.File
 		note = m.formatSuffix(utils.SuffixEncrypted)
 	}
 
@@ -778,13 +782,24 @@ func (m *Matrix) fileFromMessage(msg *matrixclient.Message) *bridge.File {
 		name = msg.Text
 	}
 
-	f := &bridge.File{Name: name + note, URL: m.mc.PublicLink(mxc)}
+	var (
+		size     int64
+		mimeType string
+	)
+
 	if msg.Info != nil {
-		f.Size = int64(msg.Info.Size)
-		f.MimeType = msg.Info.MimeType
+		size = int64(msg.Info.Size)
+		mimeType = msg.Info.MimeType
 	}
 
-	return f
+	fileURL := m.registerAttachment(msg.EventID, name, mimeType, size, mxc, encFile)
+
+	return &bridge.File{
+		Name:     name + note,
+		URL:      fileURL,
+		Size:     size,
+		MimeType: mimeType,
+	}
 }
 
 // hasCaption reports whether the text of a media message is more than the file name.
