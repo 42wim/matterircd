@@ -9,6 +9,12 @@ func Enabled() bool {
 	return false
 }
 
+type attachmentRef struct{}
+
+func (attachmentRef) valid() bool {
+	return false
+}
+
 // Client is a compile-only stub when built without -tags signal.
 type Client struct {
 	MessageChan chan *Message
@@ -52,4 +58,8 @@ func (c *Client) HttpPing(_ context.Context) error {
 
 func (c *Client) WsPing(_ context.Context) error {
 	return ErrNotCompiled
+}
+
+func (c *Client) DownloadAttachment(_ context.Context, _ Attachment) ([]byte, error) {
+	return nil, ErrNotCompiled
 }

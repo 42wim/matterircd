@@ -81,6 +81,12 @@ type Signal struct {
 	//nolint:containedctx // Tied to bridge lifecycle, matching bridge/mattermost and bridge/msteams.
 	ctx    context.Context
 	cancel context.CancelFunc
+
+	attachmentsOnce            sync.Once
+	attachments                *bridge.AttachmentStore[signalclient.Attachment]
+	downloadAttachmentFn       func(context.Context, signalclient.Attachment) ([]byte, error)
+	isAttachmentDownloadableFn func(signalclient.Attachment) bool
+	getCachedMessageFn         func(convID, authorACI string, ts uint64) *signalclient.ChatMessage
 }
 
 var (
@@ -423,6 +429,7 @@ func (s *Signal) Protocol() string {
 func (s *Signal) handleAuthExpired(err error) {
 	s.authExpired.Store(true)
 	s.connected.Store(false)
+	s.attachmentStore().Purge()
 
 	if s.initialLoginDone.Load() {
 		s.notifyAuthExpired(err)
@@ -474,6 +481,8 @@ func (s *Signal) Logout(ctx context.Context) error {
 		}
 
 		s.wg.Wait()
+
+		s.attachmentStore().Purge()
 
 		if s.sc != nil {
 			err = s.sc.Logout(ctx)
@@ -1524,6 +1533,12 @@ func (s *Signal) ModifyPost(ctx context.Context, msgID, text string) error {
 			return err
 		}
 
+		delID := encodeSignalID(meta.convID, meta.authorACI, meta.timestamp)
+		if delID == "" {
+			delID = strconv.FormatUint(meta.timestamp, 10)
+		}
+
+		s.attachmentStore().RevokeMessage(delID)
 		s.updateLocalHistory(meta, "(message deleted)", eventPostDeleted)
 
 		return nil
@@ -1647,6 +1662,8 @@ func (s *Signal) syncLocalModifiedCaches(id, rawText, eventType string) {
 		if s.msgLastSentCache != nil {
 			s.msgLastSentCache.Remove(id)
 		}
+
+		s.attachmentStore().RevokeMessage(id)
 
 		return
 	}

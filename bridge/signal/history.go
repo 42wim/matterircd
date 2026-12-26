@@ -372,6 +372,22 @@ func (h *historyStore) setExpiry(convID, msgID string, expiresAt time.Time) {
 	}
 }
 
+func cloneBridgeFiles(files []*bridge.File) []*bridge.File {
+	if len(files) == 0 {
+		return nil
+	}
+
+	cp := make([]*bridge.File, len(files))
+	for i, f := range files {
+		if f != nil {
+			fc := *f
+			cp[i] = &fc
+		}
+	}
+
+	return cp
+}
+
 func cloneBridgeEvent(ev *bridge.Event) *bridge.Event {
 	if ev == nil {
 		return nil
@@ -383,11 +399,13 @@ func cloneBridgeEvent(ev *bridge.Event) *bridge.Event {
 	case *bridge.ChannelMessageEvent:
 		if d != nil {
 			dc := *d
+			dc.Files = cloneBridgeFiles(d.Files)
 			cp.Data = &dc
 		}
 	case *bridge.DirectMessageEvent:
 		if d != nil {
 			dc := *d
+			dc.Files = cloneBridgeFiles(d.Files)
 			cp.Data = &dc
 		}
 	}
@@ -426,6 +444,8 @@ func updateEntry(entries []historyEntry, entry historyEntry) (bool, bool) {
 			entry.parentID = existing.parentID
 			preserveEventParentID(entry.event, existing.parentID)
 		}
+
+		preserveEventFiles(entry.event, existing.event)
 
 		keyChanged := false
 
@@ -474,6 +494,47 @@ func preserveEventParentID(ev *bridge.Event, parentID string) {
 	case *bridge.DirectMessageEvent:
 		if d.ParentID == "" {
 			d.ParentID = parentID
+		}
+	}
+}
+
+func eventFiles(ev *bridge.Event) []*bridge.File {
+	if ev == nil {
+		return nil
+	}
+
+	switch e := ev.Data.(type) {
+	case *bridge.ChannelMessageEvent:
+		if e != nil {
+			return e.Files
+		}
+	case *bridge.DirectMessageEvent:
+		if e != nil {
+			return e.Files
+		}
+	}
+
+	return nil
+}
+
+func preserveEventFiles(dst, src *bridge.Event) {
+	if dst == nil {
+		return
+	}
+
+	srcFiles := eventFiles(src)
+	if len(srcFiles) == 0 {
+		return
+	}
+
+	switch d := dst.Data.(type) {
+	case *bridge.ChannelMessageEvent:
+		if d != nil && d.Event != eventPostDeleted && len(d.Files) == 0 {
+			d.Files = cloneBridgeFiles(srcFiles)
+		}
+	case *bridge.DirectMessageEvent:
+		if d != nil && d.Event != eventPostDeleted && len(d.Files) == 0 {
+			d.Files = cloneBridgeFiles(srcFiles)
 		}
 	}
 }

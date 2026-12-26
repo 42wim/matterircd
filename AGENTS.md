@@ -67,13 +67,14 @@ For performance or profiling-driven changes, ground every claim in measured befo
    - **Behavior & fallback tests:** Add unit tests covering both the new fast path and every fallback or edge case (nil/empty inputs, config toggles, special post/event types, and protocol invariants such as `mm-go-irckit` side effects on hidden events).
    - **Concurrency & static checks:** Run `go test -race ./...` and `golangci-lint run` on all affected packages, confirming zero race warnings and zero lint issues.
    - **Profile sanity check:** Confirm the post-change capture shows no unexpected growth in `goroutines.txt`, steady-state `inuse_space`, or new lock/block contention hotspots.
-   - **Compatibility:** Preserve public APIs, IRC/chat protocol fidelity, and cross-bridge consistency (`bridge/mattermost` as reference).
+   - **Compatibility:** Preserve public APIs, IRC/chat protocol fidelity, and cross-bridge consistency (`bridge/mattermost` for workspace chat, `bridge/signal` for personal / instant messaging).
 
-## Bridge Consistency (Mattermost as Reference)
+## Bridge Consistency (Mattermost & Signal as References)
 
-- `bridge/mattermost` is the reference bridge. `bridge/matrix` and `bridge/slack` should follow it for structure, behaviour, logging, and config options as closely as possible.
+- **Workspace chat services / platforms:** `bridge/mattermost` (and [matterclient](https://github.com/matterbridge/matterclient)) is the reference bridge for workspace chat platforms such as `bridge/slack`, `bridge/msteams`, `bridge/rocketchat`, and `bridge/matrix`.
+- **Personal / instant messaging services / platforms:** `bridge/signal` (and [signalclient](https://github.com/matterbridge/signalclient)) is the reference bridge for personal / instant messaging platforms such as `bridge/whatsapp`, `bridge/googlechat`, and future instant messaging bridges (e.g., Telegram, Facebook Messenger).
 - `bridge/mastodon` is inherently different, but should still aim for consistency with the other bridges and chat protocols wherever the protocol allows.
-- When adding or changing a feature, check the other bridges and keep them aligned; document any intentional divergence.
+- Maintain consistency and feature parity across both workspace and personal / instant messaging bridges wherever protocol semantics allow; when adding or changing a feature, check the other bridges and keep them aligned, documenting any intentional divergence.
 
 ## Matrix / Mattermost Consistency
 

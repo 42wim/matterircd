@@ -549,6 +549,18 @@ func (s *Signal) handlePostDeleted(msg *signalclient.Message) {
 		return
 	}
 
+	ts := post.Timestamp
+	if post.TargetTimestamp != 0 {
+		ts = post.TargetTimestamp
+	}
+
+	msgID := encodeSignalID(post.ConvID, post.SenderACI, ts)
+	if msgID == "" {
+		msgID = strconv.FormatUint(ts, 10)
+	}
+
+	s.attachmentStore().RevokeMessage(msgID)
+
 	cp := *post
 	cp.Text = "(message deleted)"
 
@@ -610,6 +622,8 @@ func (s *Signal) applyExpiryToCaches(msgID string, expiresAt time.Time) {
 			s.msgLastSentCache.Add(msgID, prev)
 		}
 	}
+
+	s.attachmentStore().SetExpiry(msgID, expiresAt)
 }
 
 func (s *Signal) emitChatPost(post *signalclient.ChatMessage, eventType string, suppressLive bool) {
@@ -617,13 +631,6 @@ func (s *Signal) emitChatPost(post *signalclient.ChatMessage, eventType string, 
 	if sender == nil {
 		return
 	}
-
-	rawText := s.composePostText(post)
-	if rawText == "" {
-		return
-	}
-
-	text := s.appendActionSuffix(rawText, eventType)
 
 	ts := post.Timestamp
 	if (eventType == eventPostEdited || eventType == eventPostDeleted) && post.TargetTimestamp != 0 {
@@ -637,16 +644,40 @@ func (s *Signal) emitChatPost(post *signalclient.ChatMessage, eventType string, 
 
 	createAt := int64(post.Timestamp)                                   //nolint:gosec // Unix millisecond timestamps fit in int64.
 	expiresAt := computeMessageExpiry(int64(ts), post.ExpiresInSeconds) //nolint:gosec // Unix millisecond timestamps fit in int64.
+
+	var (
+		files    []*bridge.File
+		fallback []signalclient.Attachment
+	)
+
+	if eventType != eventPostDeleted && len(post.Attachments) > 0 {
+		files, fallback = s.registerAttachments(msgID, post.Attachments, expiresAt)
+	}
+
+	rawText := s.composePostTextWithAttachments(post, fallback)
+	if rawText == "" && len(files) == 0 {
+		return
+	}
+
+	text := ""
+	if rawText != "" {
+		text = s.appendActionSuffix(rawText, eventType)
+	}
+
 	s.updatePostCachesForEvent(post, eventType, msgID, ts, rawText, expiresAt)
 
+	searchText := text
+	if searchText == "" && len(files) > 0 {
+		searchText = s.formatAttachmentsText(post.Attachments)
+	}
+
 	parentID := s.resolveChatPostParentID(post, eventType, msgID)
-	s.dispatchChatEvent(post, sender, text, msgID, parentID, eventType, ts, createAt, expiresAt, suppressLive)
+	s.dispatchChatEvent(post, sender, text, searchText, msgID, parentID, eventType, files, ts, createAt, expiresAt, suppressLive)
 }
 
-func (s *Signal) composePostText(post *signalclient.ChatMessage) string {
-	text := s.formatIncomingBody(post)
-	if len(post.Attachments) == 0 {
-		return text
+func (s *Signal) formatAttachmentsText(atts []signalclient.Attachment) string {
+	if len(atts) == 0 {
+		return ""
 	}
 
 	var (
@@ -660,7 +691,24 @@ func (s *Signal) composePostText(post *signalclient.ChatMessage) string {
 		linkText = fc.MarkdownLinkText
 	}
 
-	attText := formatAttachmentMetadata(post.Attachments, useUnicode, linkText)
+	return formatAttachmentMetadata(atts, useUnicode, linkText)
+}
+
+func (s *Signal) composePostText(post *signalclient.ChatMessage) string {
+	if post == nil {
+		return ""
+	}
+
+	return s.composePostTextWithAttachments(post, post.Attachments)
+}
+
+func (s *Signal) composePostTextWithAttachments(post *signalclient.ChatMessage, fallbackAtts []signalclient.Attachment) string {
+	text := s.formatIncomingBody(post)
+	if len(fallbackAtts) == 0 {
+		return text
+	}
+
+	attText := s.formatAttachmentsText(fallbackAtts)
 	if text == "" {
 		return attText
 	}
@@ -710,6 +758,8 @@ func (s *Signal) updatePostCachesForEvent(
 			s.msgLastSentCache.Remove(msgID)
 		}
 
+		s.attachmentStore().RevokeMessage(msgID)
+
 		return
 	}
 
@@ -728,6 +778,10 @@ func (s *Signal) updatePostCachesForEvent(
 		})
 	}
 
+	if !expiresAt.IsZero() {
+		s.attachmentStore().SetExpiry(msgID, expiresAt)
+	}
+
 	if eventType == eventPostEdited && s.msgLastSentCache != nil {
 		if prev, ok := s.msgLastSentCache.Peek(msgID); ok {
 			s.msgLastSentCache.Add(msgID, lastSentEntry{
@@ -738,65 +792,112 @@ func (s *Signal) updatePostCachesForEvent(
 	}
 }
 
-func (s *Signal) dispatchChatEvent(
+func (s *Signal) buildChatEvents(
 	post *signalclient.ChatMessage,
 	sender *bridge.UserInfo,
 	text, msgID, parentID, eventType string,
+	files []*bridge.File,
+	createAt int64,
+) (*bridge.Event, *bridge.Event, *bridge.UserInfo, string) {
+	if post.IsGroup {
+		chEv := &bridge.ChannelMessageEvent{
+			Text:        text,
+			ChannelID:   post.ConvID,
+			Sender:      sender,
+			ChannelType: "G",
+			Files:       files,
+			MessageID:   msgID,
+			ParentID:    parentID,
+			Event:       eventType,
+			CreateAt:    createAt,
+		}
+		historyEv := &bridge.Event{Type: eventChannelMessage, Data: chEv}
+
+		var liveEv *bridge.Event
+
+		if text != "" {
+			liveCopy := *chEv
+			liveCopy.Files = nil
+			liveEv = &bridge.Event{Type: eventChannelMessage, Data: &liveCopy}
+		}
+
+		return historyEv, liveEv, nil, "G"
+	}
+
+	receiver := s.GetMe()
+	if sender.Me && !post.IsSelfNote {
+		receiver = s.GetUser(s.ctx, post.ConvID)
+	}
+
+	dmEv := &bridge.DirectMessageEvent{
+		Text:      text,
+		ChannelID: post.ConvID,
+		Sender:    sender,
+		Receiver:  receiver,
+		Files:     files,
+		MessageID: msgID,
+		ParentID:  parentID,
+		Event:     eventType,
+		CreateAt:  createAt,
+	}
+	historyEv := &bridge.Event{Type: eventDirectMessage, Data: dmEv}
+
+	var liveEv *bridge.Event
+
+	if text != "" {
+		liveCopy := *dmEv
+		liveCopy.Files = nil
+		liveEv = &bridge.Event{Type: eventDirectMessage, Data: &liveCopy}
+	}
+
+	return historyEv, liveEv, receiver, "D"
+}
+
+func (s *Signal) dispatchChatEvent(
+	post *signalclient.ChatMessage,
+	sender *bridge.UserInfo,
+	text, searchText, msgID, parentID, eventType string,
+	files []*bridge.File,
 	ts uint64,
 	createAt int64,
 	expiresAt time.Time,
 	suppressLive bool,
 ) {
-	var ev *bridge.Event
-
-	if post.IsGroup {
-		ev = &bridge.Event{
-			Type: eventChannelMessage,
-			Data: &bridge.ChannelMessageEvent{
-				Text:        text,
-				ChannelID:   post.ConvID,
-				Sender:      sender,
-				ChannelType: "G",
-				MessageID:   msgID,
-				ParentID:    parentID,
-				Event:       eventType,
-				CreateAt:    createAt,
-			},
-		}
-	} else {
-		receiver := s.GetMe()
-		if sender.Me && !post.IsSelfNote {
-			receiver = s.GetUser(s.ctx, post.ConvID)
-		}
-
-		ev = &bridge.Event{
-			Type: eventDirectMessage,
-			Data: &bridge.DirectMessageEvent{
-				Text:      text,
-				ChannelID: post.ConvID,
-				Sender:    sender,
-				Receiver:  receiver,
-				MessageID: msgID,
-				ParentID:  parentID,
-				Event:     eventType,
-				CreateAt:  createAt,
-			},
-		}
-	}
+	historyEv, liveEv, receiver, channelType := s.buildChatEvents(post, sender, text, msgID, parentID, eventType, files, createAt)
 
 	s.recordHistory(post.ConvID, eventType, historyEntry{
-		event:     cloneBridgeEvent(ev),
+		event:     cloneBridgeEvent(historyEv),
 		msgID:     msgID,
 		parentID:  parentID,
-		text:      text,
+		text:      searchText,
 		authorACI: post.SenderACI,
 		timestamp: ts,
 		createAt:  createAt,
 		expiresAt: expiresAt,
 	})
 
-	if !suppressLive {
-		s.sendEvent(ev)
+	if suppressLive {
+		return
+	}
+
+	if liveEv != nil {
+		s.sendEvent(liveEv)
+	}
+
+	if len(files) > 0 {
+		s.sendEvent(&bridge.Event{
+			Type: "file_event",
+			Data: &bridge.FileEvent{
+				Receiver:    receiver,
+				Sender:      sender,
+				ChannelID:   post.ConvID,
+				ChannelType: channelType,
+				Files:       cloneBridgeFiles(files),
+				MessageID:   msgID,
+				ParentID:    parentID,
+				CreateAt:    createAt,
+			},
+		})
 	}
 }
 

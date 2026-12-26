@@ -26,6 +26,9 @@ var ErrPasswordNotSet = errors.New("signalclient: no password set for linked dev
 // ErrAuthExpired indicates that the linked Signal session was logged out or unlinked and requires re-linking.
 var ErrAuthExpired = errors.New("signalclient: session logged out or device unlinked")
 
+// ErrAttachmentNotDownloadable is returned when an Attachment does not carry a valid Signal CDN download pointer.
+var ErrAttachmentNotDownloadable = errors.New("signalclient: attachment has no download pointer")
+
 // EventType identifies normalized events emitted on Client.MessageChan.
 type EventType string
 
@@ -75,12 +78,20 @@ type Group struct {
 	Admins      []string // Admin ACI UUIDs
 }
 
-// Attachment holds metadata for an encrypted Signal attachment (metadata-only).
+// Attachment holds metadata and an opaque download handle for an encrypted Signal attachment.
 type Attachment struct {
 	ID          string
 	Filename    string
 	ContentType string
 	Size        uint32
+
+	ref attachmentRef
+}
+
+// Downloadable reports whether the attachment carries a Signal CDN pointer
+// that can be passed to Client.DownloadAttachment.
+func (a Attachment) Downloadable() bool {
+	return a.ref.valid()
 }
 
 // Mention describes a Signal @mention using UTF-16 code unit offsets.
