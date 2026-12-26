@@ -86,6 +86,7 @@ type Client struct {
 	logoutMu    sync.Mutex
 
 	connected            atomic.Bool
+	closing              atomic.Bool
 	sessionExpired       atomic.Bool
 	lastSentTS           atomic.Uint64
 	wsPingInFlight       atomic.Bool
@@ -251,6 +252,7 @@ func (c *Client) Login(ctx context.Context) error {
 
 	c.CacheUser(me)
 
+	c.closing.Store(false)
 	c.sessionExpired.Store(false)
 	c.suspendResetInFlight.Store(false)
 	c.wg.Add(2)
@@ -326,6 +328,7 @@ func (c *Client) loginAbortErr(loginCtx context.Context) error {
 
 // Logout stops signalmeow receive loops, closes the SQLite store, and releases the session lock.
 func (c *Client) Logout(_ context.Context) error {
+	c.closing.Store(true)
 	c.connected.Store(false)
 	c.suspendResetInFlight.Store(false)
 
@@ -333,7 +336,6 @@ func (c *Client) Logout(_ context.Context) error {
 	defer c.logoutMu.Unlock()
 
 	c.Lock()
-	c.Ctx = nil
 	cancel := c.loginCancel
 	c.loginCancel = nil
 	sm := c.sm
@@ -354,6 +356,10 @@ func (c *Client) Logout(_ context.Context) error {
 	}
 
 	c.wg.Wait()
+
+	c.Lock()
+	c.Ctx = nil
+	c.Unlock()
 
 	if rawDB != nil {
 		_ = rawDB.Close()
@@ -743,7 +749,7 @@ func (c *Client) handleSessionLoggedOut(cause error) {
 }
 
 func (c *Client) emit(msg *Message) {
-	if msg == nil {
+	if msg == nil || c.closing.Load() {
 		return
 	}
 
@@ -751,14 +757,32 @@ func (c *Client) emit(msg *Message) {
 	ctx := c.Ctx
 	c.RUnlock()
 
-	if ctx == nil {
-		ctx = context.Background()
+	if ctx != nil && ctx.Err() != nil {
+		return
 	}
 
 	select {
 	case c.MessageChan <- msg:
-	case <-ctx.Done():
-	case <-time.After(5 * time.Second):
+		return
+	default:
+	}
+
+	if c.closing.Load() {
+		return
+	}
+
+	var done <-chan struct{}
+	if ctx != nil {
+		done = ctx.Done()
+	}
+
+	timer := time.NewTimer(5 * time.Second)
+	defer timer.Stop()
+
+	select {
+	case c.MessageChan <- msg:
+	case <-done:
+	case <-timer.C:
 		c.logger.Warnf("dropping Signal event %s: MessageChan full", msg.Type)
 	}
 }

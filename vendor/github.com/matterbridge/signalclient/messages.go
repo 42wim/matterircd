@@ -74,7 +74,7 @@ func (c *Client) CacheMessage(post *ChatMessage) {
 	})
 }
 
-func (c *Client) updateCachedMessage(convID, authorACI string, ts uint64, text string, mentions []Mention, styles []TextStyle) {
+func (c *Client) updateCachedMessage(convID, authorACI string, ts uint64, text string, mentions []Mention, styles []TextStyle, quote *Quote) {
 	if c.msgCache == nil || convID == "" || ts == 0 {
 		return
 	}
@@ -96,6 +96,10 @@ func (c *Client) updateCachedMessage(convID, authorACI string, ts uint64, text s
 	cp.Text = text
 	cp.Mentions = mentions
 	cp.TextStyles = styles
+
+	if quote != nil {
+		cp.Quote = quote
+	}
 
 	c.msgCache.Add(key, cachedChatMessage{
 		post:      &cp,
@@ -184,13 +188,10 @@ func (c *Client) EditMessage(ctx context.Context, convID string, isGroup bool, t
 	return c.EditMessageWithOptions(ctx, convID, isGroup, targetTS, newText, SendOptions{Mentions: mentions})
 }
 
-// EditMessageWithOptions edits a previously sent Signal message with optional mentions and text styles.
+// EditMessageWithOptions edits a previously sent Signal message with optional quote, mentions, and text styles.
 func (c *Client) EditMessageWithOptions(ctx context.Context, convID string, isGroup bool, targetTS uint64, newText string, opts SendOptions) (uint64, error) {
 	ts := c.nextTimestamp()
-	dm := buildDataMessage(newText, ts, SendOptions{
-		Mentions:   opts.Mentions,
-		TextStyles: opts.TextStyles,
-	})
+	dm := buildDataMessage(newText, ts, opts)
 	content := &signalpb.Content{
 		Content: &signalpb.Content_EditMessage{
 			EditMessage: &signalpb.EditMessage{
@@ -216,7 +217,7 @@ func (c *Client) EditMessageWithOptions(ctx context.Context, convID string, isGr
 		ownACI = me.ACI
 	}
 
-	c.updateCachedMessage(convID, ownACI, targetTS, newText, opts.Mentions, opts.TextStyles)
+	c.updateCachedMessage(convID, ownACI, targetTS, newText, opts.Mentions, opts.TextStyles, opts.Quote)
 
 	return ts, nil
 }

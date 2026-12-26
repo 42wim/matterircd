@@ -435,6 +435,14 @@ type LogLevelSetter interface {
 	SetLogAPICalls(level string)
 }
 
+// LogExcludedChannelChecker is optionally implemented by bridges to check
+// whether a channel ID maps to a channel listed in LogExcludeChannels using
+// in-memory caches only (without network I/O), so unjoined channels still
+// suppress trace/debug log output.
+type LogExcludedChannelChecker interface {
+	IsLogExcludedChannelID(channelID string) bool
+}
+
 // ResolveClientLogLevels resolves the effective base and API call log levels
 // for an upstream bridge client and logs when non-default levels are enabled.
 func ResolveClientLogLevels(log *logrus.Entry, clientName string, rc *config.RuntimeConfig, sc *config.SharedConfig) (string, string) {

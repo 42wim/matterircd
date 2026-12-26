@@ -87,12 +87,6 @@ func (s *Signal) handleConnected() {
 	}
 
 	s.connected.Store(true)
-
-	if s.reconnectRefreshGroups.Swap(false) && s.sc != nil {
-		s.goTracked(func() {
-			s.sc.RefreshGroups(s.ctx)
-		})
-	}
 }
 
 func (s *Signal) handleDisconnected(err error) {
@@ -104,6 +98,10 @@ func (s *Signal) handleDisconnected(err error) {
 }
 
 func (s *Signal) sendEvent(ev *bridge.Event) {
+	if s.eventChan == nil || s.loggedOut.Load() {
+		return
+	}
+
 	select {
 	case s.eventChan <- ev:
 	case <-s.done:
@@ -181,14 +179,16 @@ func (s *Signal) handleGroupUpdate(msg *signalclient.Message) {
 			return
 		}
 
+		// Emit displaced-channel renames before the new group's ChannelCreateEvent
+		// so IRC parts/renames any displaced channel before joining the new one.
+		s.emitRenamedChannels(renamed, g.ID)
 		s.sendEvent(&bridge.Event{
 			Type: "channel_create",
 			Data: &bridge.ChannelCreateEvent{
 				ChannelID: g.ID,
-				Name:      s.channelNameByID(g.ID),
+				Name:      "#" + s.channelNameByID(g.ID),
 			},
 		})
-		s.emitRenamedChannels(renamed, g.ID)
 		s.emitUpdatedUsers(changedUsers)
 
 		return
@@ -235,6 +235,10 @@ func (s *Signal) handleGroupUpdate(msg *signalclient.Message) {
 				DisplayName: g.Title,
 			},
 		})
+
+		if slices.Contains(renamed, g.ID) {
+			s.rehydrateRenamedChannel(g)
+		}
 
 		skipID = g.ID
 	}
@@ -300,7 +304,7 @@ func (s *Signal) emitGroupMembershipDiff(groupID string, actor *bridge.UserInfo,
 }
 
 func (s *Signal) emitUpdatedUsers(acis []string) {
-	if s.sc == nil {
+	if s.sc == nil || !s.initialLoginDone.Load() || s.loggedOut.Load() {
 		return
 	}
 
@@ -333,10 +337,13 @@ func (s *Signal) emitRenamedChannels(renamed []string, skipID string) {
 			continue
 		}
 
+		var grp *signalclient.Group
+
 		displayName := ""
 
 		if s.sc != nil {
-			if grp := s.sc.GetGroup(id); grp != nil {
+			grp = s.sc.GetGroup(id)
+			if grp != nil {
 				displayName = grp.Title
 			}
 		}
@@ -347,6 +354,49 @@ func (s *Signal) emitRenamedChannels(renamed []string, skipID string) {
 				ChannelID:   id,
 				Name:        s.channelNameByID(id),
 				DisplayName: displayName,
+			},
+		})
+		s.rehydrateRenamedChannel(grp)
+	}
+}
+
+func (s *Signal) rehydrateRenamedChannel(g *signalclient.Group) {
+	if g == nil || g.ID == "" {
+		return
+	}
+
+	ownACI := ""
+
+	if s.sc != nil {
+		if me := s.sc.Me(); me != nil {
+			ownACI = me.ACI
+		}
+	}
+
+	otherMembers := make([]string, 0, len(g.Members))
+	for _, m := range g.Members {
+		if m != ownACI {
+			otherMembers = append(otherMembers, m)
+		}
+	}
+
+	if users := s.resolveUserInfos(otherMembers); len(users) > 0 {
+		s.sendEvent(&bridge.Event{
+			Type: "channel_add",
+			Data: &bridge.ChannelAddEvent{
+				Added:     users,
+				ChannelID: g.ID,
+				CreateAt:  time.Now().UnixMilli(),
+			},
+		})
+	}
+
+	if g.Description != "" {
+		s.sendEvent(&bridge.Event{
+			Type: "channel_topic",
+			Data: &bridge.ChannelTopicEvent{
+				Text:      g.Description,
+				ChannelID: g.ID,
 			},
 		})
 	}
@@ -401,7 +451,9 @@ func (s *Signal) handlePosted(msg *signalclient.Message) {
 	if s.isOwnMessageEcho(post) {
 		if post.ExpiresInSeconds > 0 {
 			msgID := encodeSignalID(post.ConvID, post.SenderACI, post.Timestamp)
-			s.history.setExpiry(post.ConvID, msgID, time.Now().Add(time.Duration(post.ExpiresInSeconds)*time.Second))
+			expiresAt := computeMessageExpiry(int64(post.Timestamp), post.ExpiresInSeconds) //nolint:gosec // Unix millisecond timestamps fit in int64.
+			s.history.setExpiry(post.ConvID, msgID, expiresAt)
+			s.applyExpiryToCaches(msgID, expiresAt)
 		}
 
 		return
@@ -497,9 +549,11 @@ func (s *Signal) handlePostDeleted(msg *signalclient.Message) {
 		return
 	}
 
-	suppressLive := s.isOwnModifiedSuppressed(post.SenderACI)
-	post.Text = "(message deleted)"
-	s.emitChatPost(post, eventPostDeleted, suppressLive)
+	cp := *post
+	cp.Text = "(message deleted)"
+
+	suppressLive := s.isOwnModifiedSuppressed(cp.SenderACI)
+	s.emitChatPost(&cp, eventPostDeleted, suppressLive)
 }
 
 func (s *Signal) isOwnModifiedSuppressed(senderACI string) bool {
@@ -525,28 +579,51 @@ func (s *Signal) appendActionSuffix(text, eventType string) string {
 	}
 }
 
-//nolint:funlen,gocyclo
+func computeMessageExpiry(createAt int64, expiresInSeconds uint32) time.Time {
+	if expiresInSeconds == 0 {
+		return time.Time{}
+	}
+
+	baseTime := time.Now()
+	if createAt > 0 {
+		baseTime = time.UnixMilli(createAt)
+	}
+
+	return baseTime.Add(time.Duration(expiresInSeconds) * time.Second)
+}
+
+func (s *Signal) applyExpiryToCaches(msgID string, expiresAt time.Time) {
+	if msgID == "" || expiresAt.IsZero() {
+		return
+	}
+
+	if s.msgMetaCache != nil {
+		if meta, ok := s.msgMetaCache.Peek(msgID); ok {
+			meta.expiresAt = expiresAt
+			s.msgMetaCache.Add(msgID, meta)
+		}
+	}
+
+	if s.msgLastSentCache != nil {
+		if prev, ok := s.msgLastSentCache.Peek(msgID); ok {
+			prev.expiresAt = expiresAt
+			s.msgLastSentCache.Add(msgID, prev)
+		}
+	}
+}
+
 func (s *Signal) emitChatPost(post *signalclient.ChatMessage, eventType string, suppressLive bool) {
 	sender := s.GetUser(s.ctx, post.SenderACI)
 	if sender == nil {
 		return
 	}
 
-	text := s.formatIncomingBody(post)
-	if len(post.Attachments) > 0 {
-		attText := formatAttachmentMetadata(post.Attachments)
-		if text == "" {
-			text = attText
-		} else {
-			text = text + " " + attText
-		}
-	}
-
-	if text == "" {
+	rawText := s.composePostText(post)
+	if rawText == "" {
 		return
 	}
 
-	text = s.appendActionSuffix(text, eventType)
+	text := s.appendActionSuffix(rawText, eventType)
 
 	ts := post.Timestamp
 	if (eventType == eventPostEdited || eventType == eventPostDeleted) && post.TargetTimestamp != 0 {
@@ -558,25 +635,107 @@ func (s *Signal) emitChatPost(post *signalclient.ChatMessage, eventType string, 
 		msgID = strconv.FormatUint(ts, 10)
 	}
 
-	s.msgMetaCache.Add(msgID, msgMeta{
-		convID:    post.ConvID,
-		timestamp: ts,
-		authorACI: post.SenderACI,
-		isGroup:   post.IsGroup,
-	})
+	createAt := int64(post.Timestamp)                                   //nolint:gosec // Unix millisecond timestamps fit in int64.
+	expiresAt := computeMessageExpiry(int64(ts), post.ExpiresInSeconds) //nolint:gosec // Unix millisecond timestamps fit in int64.
+	s.updatePostCachesForEvent(post, eventType, msgID, ts, rawText, expiresAt)
 
-	parentID := ""
+	parentID := s.resolveChatPostParentID(post, eventType, msgID)
+	s.dispatchChatEvent(post, sender, text, msgID, parentID, eventType, ts, createAt, expiresAt, suppressLive)
+}
+
+func (s *Signal) composePostText(post *signalclient.ChatMessage) string {
+	text := s.formatIncomingBody(post)
+	if len(post.Attachments) == 0 {
+		return text
+	}
+
+	attText := formatAttachmentMetadata(post.Attachments)
+	if text == "" {
+		return attText
+	}
+
+	return text + " " + attText
+}
+
+func (s *Signal) resolveChatPostParentID(post *signalclient.ChatMessage, eventType, msgID string) string {
 	if post.Quote != nil && post.Quote.Timestamp != 0 {
-		parentID = encodeSignalID(post.ConvID, post.Quote.AuthorACI, post.Quote.Timestamp)
+		parentID := encodeSignalID(post.ConvID, post.Quote.AuthorACI, post.Quote.Timestamp)
+		if parentID != "" && s.msgMetaCache != nil && !s.msgMetaCache.Contains(parentID) {
+			s.msgMetaCache.Add(parentID, msgMeta{
+				convID:    post.ConvID,
+				timestamp: post.Quote.Timestamp,
+				authorACI: post.Quote.AuthorACI,
+				isGroup:   post.IsGroup,
+			})
+		}
+
+		return parentID
 	}
 
-	createAt := int64(post.Timestamp) //nolint:gosec // Unix millisecond timestamps fit in int64.
-
-	var expiresAt time.Time
-	if post.ExpiresInSeconds > 0 {
-		expiresAt = time.Now().Add(time.Duration(post.ExpiresInSeconds) * time.Second)
+	if eventType == eventPostEdited || eventType == eventPostDeleted {
+		if existing, ok := s.history.get(post.ConvID, msgID); ok {
+			return existing.parentID
+		}
 	}
 
+	return ""
+}
+
+func (s *Signal) updatePostCachesForEvent(
+	post *signalclient.ChatMessage,
+	eventType, msgID string,
+	ts uint64,
+	rawText string,
+	expiresAt time.Time,
+) {
+	if eventType == eventPostDeleted {
+		if s.msgMetaCache != nil {
+			// Retain a tombstone so self-decoding resolvePostMeta cannot resurrect
+			// deleted Signal IDs via decodeSignalID.
+			s.msgMetaCache.Add(msgID, msgMeta{deleted: true})
+		}
+
+		if s.msgLastSentCache != nil {
+			s.msgLastSentCache.Remove(msgID)
+		}
+
+		return
+	}
+
+	if s.msgMetaCache != nil {
+		if existing, ok := s.msgMetaCache.Peek(msgID); ok && !existing.expiresAt.IsZero() &&
+			(expiresAt.IsZero() || existing.expiresAt.Before(expiresAt)) {
+			expiresAt = existing.expiresAt
+		}
+
+		s.msgMetaCache.Add(msgID, msgMeta{
+			convID:    post.ConvID,
+			timestamp: ts,
+			authorACI: post.SenderACI,
+			isGroup:   post.IsGroup,
+			expiresAt: expiresAt,
+		})
+	}
+
+	if eventType == eventPostEdited && s.msgLastSentCache != nil {
+		if prev, ok := s.msgLastSentCache.Peek(msgID); ok {
+			s.msgLastSentCache.Add(msgID, lastSentEntry{
+				text:      rawText,
+				expiresAt: prev.expiresAt,
+			})
+		}
+	}
+}
+
+func (s *Signal) dispatchChatEvent(
+	post *signalclient.ChatMessage,
+	sender *bridge.UserInfo,
+	text, msgID, parentID, eventType string,
+	ts uint64,
+	createAt int64,
+	expiresAt time.Time,
+	suppressLive bool,
+) {
 	var ev *bridge.Event
 
 	if post.IsGroup {
