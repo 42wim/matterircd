@@ -14,12 +14,13 @@ import (
 )
 
 const (
-	maxSyncBackoff         = time.Minute
-	maxSyncRetryWait       = 30 * time.Second
-	maxInitialLoginRetries = 2
-	maxLoginRetries        = 10
-	maxAPIRetries          = 10
-	defaultRateLimit       = 3 * time.Second
+	initialSyncReconnectDelay = 250 * time.Millisecond
+	maxSyncBackoff            = 30 * time.Second
+	maxSyncRetryWait          = 30 * time.Second
+	maxInitialLoginRetries    = 2
+	maxLoginRetries           = 10
+	maxAPIRetries             = 10
+	defaultRateLimit          = 3 * time.Second
 
 	// Users not seen active for this long are reported offline, matching matterclient.
 	activeThreshold = 20 * time.Minute
@@ -102,6 +103,14 @@ func (c *Client) notifyReconnect(info ReconnectInfo) {
 	if h, ok := c.handler.(ReconnectHandler); ok {
 		h.OnReconnect(info.Downtime)
 	}
+}
+
+func nextSyncBackoff(wasConnected bool, backoff time.Duration) (time.Duration, time.Duration) {
+	if wasConnected {
+		return initialSyncReconnectDelay, time.Second
+	}
+
+	return backoff, min(backoff*2, maxSyncBackoff)
 }
 
 func jitterBackoff(base time.Duration) time.Duration {

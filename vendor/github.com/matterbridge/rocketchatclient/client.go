@@ -6,6 +6,7 @@ import (
 	"context"
 	"math"
 	"net/http"
+	"net/http/cookiejar"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -60,10 +61,14 @@ type Client struct {
 	roomTypingSubs  map[string]string
 	roomSubInFlight map[string]struct{}
 
-	sessionExpired    atomic.Bool
-	watchdogResetWall atomic.Int64
-	watchdogResetSeq  atomic.Uint64
-	watchdogClock     func() time.Time
+	sessionExpired       atomic.Bool
+	watchdogResetWall    atomic.Int64
+	watchdogResetSeq     atomic.Uint64
+	watchdogClock        func() time.Time
+	pingIntervalOverride time.Duration
+	pongTimeoutOverride  time.Duration
+	readTimeoutOverride  time.Duration
+	reconnectJitterFn    func(time.Duration) time.Duration
 }
 
 func resolveClientOptions(cred Credentials, opts []Option) options {
@@ -136,9 +141,14 @@ func New(ctx context.Context, cred Credentials, h Handler, opts ...Option) (*Cli
 		httpTimeout = o.httpTimeout
 	}
 
+	jar, jarErr := cookiejar.New(nil)
+
 	c.httpClient = &http.Client{
 		Timeout:   httpTimeout,
 		Transport: newAPILogTransport(newTransport(&o), c.apiLogger),
+	}
+	if jarErr == nil {
+		c.httpClient.Jar = jar
 	}
 
 	err = c.authenticate(clientCtx)

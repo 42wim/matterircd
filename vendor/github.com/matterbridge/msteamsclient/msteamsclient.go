@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -24,15 +25,20 @@ import (
 )
 
 const (
-	defaultUserAgent   = "msteamsclient/0.0"
-	defaultHTTPTimeout = 30 * time.Second
-	maxAPIResponseSize = 16 << 20 // 16 MiB
-	maxHTTPRetries     = 2
-	postCacheSize      = 2000
-	emotionCacheSize   = 2000
-	emittedPostedSize  = 2000
-	sentCacheSize      = 256
-	messageChanCap     = 100
+	defaultUserAgent    = "msteamsclient/0.0"
+	defaultHTTPTimeout  = 30 * time.Second
+	defaultDialTimeout  = 15 * time.Second
+	defaultTCPKeepAlive = 30 * time.Second
+	defaultIdleConnTime = 120 * time.Second
+	defaultH2SendPing   = 45 * time.Second
+	defaultH2PingTime   = 15 * time.Second
+	maxAPIResponseSize  = 16 << 20 // 16 MiB
+	maxHTTPRetries      = 2
+	postCacheSize       = 2000
+	emotionCacheSize    = 2000
+	emittedPostedSize   = 2000
+	sentCacheSize       = 256
+	messageChanCap      = 100
 )
 
 // authKind selects which authentication headers an API call requires.
@@ -179,28 +185,46 @@ func New(cred Credentials) *Client {
 	return c
 }
 
-func (c *Client) initHTTPClient() {
-	timeout := defaultHTTPTimeout
+func (c *Client) newHTTPTransport() *http.Transport {
+	dialTimeout := defaultDialTimeout
 	if c.Timeout > 0 {
-		timeout = time.Duration(c.Timeout) * time.Second
+		dialTimeout = time.Duration(c.Timeout) * time.Second
 	}
 
-	baseTransport, ok := http.DefaultTransport.(*http.Transport)
-
-	var transport *http.Transport
-	if ok {
-		transport = baseTransport.Clone()
-	} else {
-		transport = &http.Transport{}
+	transport := &http.Transport{
+		Proxy: http.ProxyFromEnvironment,
+		DialContext: (&net.Dialer{
+			Timeout:   dialTimeout,
+			KeepAlive: defaultTCPKeepAlive,
+		}).DialContext,
+		ForceAttemptHTTP2:     true,
+		MaxIdleConns:          100,
+		MaxIdleConnsPerHost:   10,
+		IdleConnTimeout:       defaultIdleConnTime,
+		TLSHandshakeTimeout:   dialTimeout,
+		ExpectContinueTimeout: time.Second,
+		HTTP2: &http.HTTP2Config{
+			SendPingTimeout: defaultH2SendPing,
+			PingTimeout:     defaultH2PingTime,
+		},
 	}
 
 	if c.cred.SkipTLSVerify {
 		transport.TLSClientConfig = &tls.Config{InsecureSkipVerify: true} //nolint:gosec
 	}
 
+	return transport
+}
+
+func (c *Client) initHTTPClient() {
+	timeout := defaultHTTPTimeout
+	if c.Timeout > 0 {
+		timeout = time.Duration(c.Timeout) * time.Second
+	}
+
 	c.httpClient = &http.Client{
 		Timeout:   timeout,
-		Transport: newAPILogTransport(transport, c.apiLogger),
+		Transport: newAPILogTransport(c.newHTTPTransport(), c.apiLogger),
 		CheckRedirect: func(*http.Request, []*http.Request) error {
 			return http.ErrUseLastResponse
 		},

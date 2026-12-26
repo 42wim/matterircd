@@ -8,7 +8,9 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	"net"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"sync"
@@ -22,10 +24,15 @@ import (
 const (
 	ddpHandshakeTimeout        = 15 * time.Second
 	ddpMethodTimeout           = 15 * time.Second
-	ddpPingInterval            = 30 * time.Second
-	ddpReadTimeout             = 75 * time.Second
+	ddpPingInterval            = 25 * time.Second
+	ddpPongTimeout             = 15 * time.Second
+	ddpReadTimeout             = 50 * time.Second
 	ddpWriteTimeout            = 10 * time.Second
-	maxReconnectBackoff        = time.Minute
+	ddpTCPKeepAlive            = 30 * time.Second
+	initialReconnectDelay      = 250 * time.Millisecond
+	handshakeRetryStep         = 500 * time.Millisecond
+	maxFastHandshakeRetries    = 3
+	maxReconnectBackoff        = 30 * time.Second
 	eventQueueSize             = 2048
 	maxInitialRoomSubs         = 100
 	userPageTimeout            = 30 * time.Second
@@ -126,19 +133,61 @@ type ddpEvent struct {
 	member     *MemberEvent
 }
 
+var errKeepalivePongTimeout = errors.New("rocketchatclient: keepalive pong timeout")
+
+type ddpDialMeta struct {
+	remoteAddr   string
+	cfRay        string
+	serverHeader string
+}
+
+type ddpHandshakeCloseError struct {
+	meta ddpDialMeta
+	err  error
+}
+
+func (e *ddpHandshakeCloseError) Error() string {
+	var details []string
+
+	if e.meta.remoteAddr != "" {
+		details = append(details, "remote="+e.meta.remoteAddr)
+	}
+
+	if e.meta.cfRay != "" {
+		details = append(details, "cf-ray="+e.meta.cfRay)
+	}
+
+	if e.meta.serverHeader != "" {
+		details = append(details, "server="+e.meta.serverHeader)
+	}
+
+	if len(details) == 0 {
+		return fmt.Sprintf("rocketchatclient: websocket closed before DDP connected: %v", e.err)
+	}
+
+	return fmt.Sprintf("rocketchatclient: websocket closed before DDP connected (%s): %v", strings.Join(details, " "), e.err)
+}
+
+func (e *ddpHandshakeCloseError) Unwrap() error {
+	return e.err
+}
+
 type ddpConn struct {
 	ws            *websocket.Conn
+	meta          ddpDialMeta
 	writeCh       chan []byte
 	pongCh        chan []byte
 	closed        chan struct{}
 	closeOnce     sync.Once
 	synced        atomic.Bool
 	suspendClosed atomic.Bool
+	recvSeq       atomic.Uint64
 	wg            sync.WaitGroup
 
 	waitersMu     sync.Mutex
 	connectedCh   chan struct{}
 	connectErr    error
+	closeErr      error
 	methodWaiters map[string]chan ddpMethodResult
 	subWaiters    map[string]chan error
 	pingWaiters   map[string]chan error
@@ -146,8 +195,14 @@ type ddpConn struct {
 }
 
 func newDDPConn(ws *websocket.Conn) *ddpConn {
-	return &ddpConn{
+	var meta ddpDialMeta
+	if ws != nil && ws.RemoteAddr() != nil {
+		meta.remoteAddr = ws.RemoteAddr().String()
+	}
+
+	conn := &ddpConn{
 		ws:            ws,
+		meta:          meta,
 		writeCh:       make(chan []byte, 64),
 		pongCh:        make(chan []byte, 16),
 		closed:        make(chan struct{}),
@@ -156,6 +211,41 @@ func newDDPConn(ws *websocket.Conn) *ddpConn {
 		subWaiters:    make(map[string]chan error),
 		pingWaiters:   make(map[string]chan error),
 	}
+
+	if ws != nil {
+		prevClose := ws.CloseHandler()
+		ws.SetCloseHandler(func(code int, text string) error {
+			// Record peer close errors before prevClose sends a close reply
+			// (which causes concurrent writeLoop writes to fail with ErrCloseSent).
+			conn.recordCloseErr(&websocket.CloseError{Code: code, Text: text})
+
+			return prevClose(code, text)
+		})
+	}
+
+	return conn
+}
+
+func (d *ddpConn) recordCloseErr(err error) {
+	if err == nil {
+		return
+	}
+
+	_, isCloseErr := errors.AsType[*websocket.CloseError](err)
+
+	d.waitersMu.Lock()
+	if d.closeErr == nil || (isCloseErr && errors.Is(d.closeErr, websocket.ErrCloseSent)) {
+		d.closeErr = err
+	}
+	d.waitersMu.Unlock()
+}
+
+func (d *ddpConn) getCloseErr() error {
+	d.waitersMu.Lock()
+	err := d.closeErr
+	d.waitersMu.Unlock()
+
+	return err
 }
 
 func (d *ddpConn) close() {
@@ -434,6 +524,30 @@ func (d *ddpConn) unsubscribe(ctx context.Context, subID string) error {
 	return d.sendRaw(ctx, req)
 }
 
+func (c *Client) pingInterval() time.Duration {
+	if c.pingIntervalOverride > 0 {
+		return c.pingIntervalOverride
+	}
+
+	return ddpPingInterval
+}
+
+func (c *Client) pongTimeout() time.Duration {
+	if c.pongTimeoutOverride > 0 {
+		return c.pongTimeoutOverride
+	}
+
+	return ddpPongTimeout
+}
+
+func (c *Client) readTimeout() time.Duration {
+	if c.readTimeoutOverride > 0 {
+		return c.readTimeoutOverride
+	}
+
+	return ddpReadTimeout
+}
+
 func (c *Client) writeDDPFrame(conn *ddpConn, data []byte) error {
 	c.logDDPSend(data)
 
@@ -445,28 +559,89 @@ func (c *Client) writeDDPFrame(conn *ddpConn, data []byte) error {
 	return conn.ws.WriteMessage(websocket.TextMessage, data)
 }
 
+func (c *Client) writeLoopFrame(conn *ddpConn, label string, data []byte) bool {
+	err := c.writeDDPFrame(conn, data)
+	if err != nil {
+		conn.recordCloseErr(err)
+		c.logger.Warnf("ddp %s: %s", label, err)
+
+		return false
+	}
+
+	return true
+}
+
+func (c *Client) drainPriorityPong(conn *ddpConn) (bool, bool) {
+	select {
+	case data := <-conn.pongCh:
+		return true, c.writeLoopFrame(conn, "write pong", data)
+	default:
+		return false, true
+	}
+}
+
+func (c *Client) checkKeepalivePong(conn *ddpConn, pingRecvSeq uint64) bool {
+	if conn.recvSeq.Load() != pingRecvSeq {
+		return true
+	}
+
+	conn.recordCloseErr(errKeepalivePongTimeout)
+	c.logger.Warnf("ddp keepalive pong timed out after %s", c.pongTimeout())
+
+	return false
+}
+
+type keepaliveState struct {
+	pongTimer   *time.Timer
+	pongCh      <-chan time.Time
+	pingRecvSeq uint64
+}
+
+func (k *keepaliveState) stop() {
+	if k.pongTimer != nil {
+		k.pongTimer.Stop()
+		k.pongTimer = nil
+		k.pongCh = nil
+	}
+}
+
+func (c *Client) sendKeepalivePing(conn *ddpConn, payload []byte, state *keepaliveState) bool {
+	seqBeforePing := conn.recvSeq.Load()
+
+	if !c.writeLoopFrame(conn, "write ping", payload) {
+		return false
+	}
+
+	if state.pongCh == nil {
+		state.pingRecvSeq = seqBeforePing
+		state.pongTimer = time.NewTimer(c.pongTimeout())
+		state.pongCh = state.pongTimer.C
+	}
+
+	return true
+}
+
 func (c *Client) writeLoop(ctx context.Context, conn *ddpConn) {
 	defer conn.wg.Done()
 	defer conn.close()
 
-	pingTicker := time.NewTicker(ddpPingInterval)
+	pingTicker := time.NewTicker(c.pingInterval())
 	defer pingTicker.Stop()
+
+	var ka keepaliveState
+	defer ka.stop()
 
 	pingPayload := []byte(`{"msg":"ping","id":"keepalive"}`)
 
 	for {
 		// Prioritize pong responses so heartbeats cannot be delayed behind outbound frames.
-		select {
-		case data := <-conn.pongCh:
-			err := c.writeDDPFrame(conn, data)
-			if err != nil {
-				c.logger.Warnf("ddp write pong: %s", err)
+		sent, ok := c.drainPriorityPong(conn)
+		if !ok {
+			return
+		}
 
-				return
-			}
-
+		if sent {
 			continue
-		default:
 		}
 
 		select {
@@ -475,24 +650,22 @@ func (c *Client) writeLoop(ctx context.Context, conn *ddpConn) {
 		case <-conn.closed:
 			return
 		case data := <-conn.pongCh:
-			err := c.writeDDPFrame(conn, data)
-			if err != nil {
-				c.logger.Warnf("ddp write pong: %s", err)
-
+			if !c.writeLoopFrame(conn, "write pong", data) {
 				return
 			}
 		case data := <-conn.writeCh:
-			err := c.writeDDPFrame(conn, data)
-			if err != nil {
-				c.logger.Warnf("ddp write: %s", err)
-
+			if !c.writeLoopFrame(conn, "write", data) {
 				return
 			}
 		case <-pingTicker.C:
-			err := c.writeDDPFrame(conn, pingPayload)
-			if err != nil {
-				c.logger.Warnf("ddp write ping: %s", err)
+			if !c.sendKeepalivePing(conn, pingPayload, &ka) {
+				return
+			}
+		case <-ka.pongCh:
+			ka.pongTimer = nil
+			ka.pongCh = nil
 
+			if !c.checkKeepalivePong(conn, ka.pingRecvSeq) {
 				return
 			}
 		}
@@ -503,20 +676,28 @@ func (c *Client) readLoop(ctx context.Context, conn *ddpConn) {
 	defer conn.wg.Done()
 	defer conn.close()
 
+	readTimeout := c.readTimeout()
+
 	for {
-		err := conn.ws.SetReadDeadline(time.Now().Add(ddpReadTimeout))
+		err := conn.ws.SetReadDeadline(time.Now().Add(readTimeout))
 		if err != nil {
+			conn.recordCloseErr(err)
+
 			return
 		}
 
 		_, data, err := conn.ws.ReadMessage()
 		if err != nil {
+			conn.recordCloseErr(err)
+
 			if ctx.Err() == nil {
 				c.logger.Warnf("ddp read: %s", err)
 			}
 
 			return
 		}
+
+		conn.recvSeq.Add(1)
 
 		var env ddpEnvelope
 
@@ -703,10 +884,59 @@ func (c *Client) handleSessionExpired(err error) {
 	}
 }
 
+func isTransientHandshakeClose(err error) bool {
+	hsErr, ok := errors.AsType[*ddpHandshakeCloseError](err)
+	if !ok {
+		return false
+	}
+
+	closeErr, ok := errors.AsType[*websocket.CloseError](hsErr.err)
+	if !ok {
+		return false
+	}
+
+	switch closeErr.Code {
+	case websocket.CloseGoingAway,
+		websocket.CloseProtocolError,
+		websocket.CloseServiceRestart,
+		websocket.CloseTryAgainLater:
+		return true
+	default:
+		return false
+	}
+}
+
+func nextReconnectDelay(wasConnected bool, err error, backoff time.Duration, handshakeRetries int) (time.Duration, time.Duration, int) {
+	if wasConnected {
+		return initialReconnectDelay, time.Second, 0
+	}
+
+	if isTransientHandshakeClose(err) && handshakeRetries < maxFastHandshakeRetries {
+		nextRetries := handshakeRetries + 1
+		delay := time.Duration(nextRetries) * handshakeRetryStep
+		nextBackoff := max(backoff, 2*time.Second)
+
+		return delay, nextBackoff, nextRetries
+	}
+
+	nextBackoff := min(backoff*2, maxReconnectBackoff)
+
+	return backoff, nextBackoff, handshakeRetries
+}
+
+func (c *Client) jitterReconnectDelay(base time.Duration) time.Duration {
+	if c.reconnectJitterFn != nil {
+		return c.reconnectJitterFn(base)
+	}
+
+	return addJitter(base)
+}
+
 func (c *Client) runLoop() {
 	defer c.wg.Done()
 
 	backoff := time.Second
+	handshakeRetries := 0
 
 	for c.ctx.Err() == nil {
 		wasConnected, err := c.connectOnce(c.ctx)
@@ -714,9 +944,10 @@ func (c *Client) runLoop() {
 			return
 		}
 
-		if wasConnected {
-			backoff = time.Second
-		}
+		var delayBase time.Duration
+
+		delayBase, backoff, handshakeRetries = nextReconnectDelay(wasConnected, err, backoff, handshakeRetries)
+		wait := c.jitterReconnectDelay(delayBase)
 
 		if isAuthError(err) { //nolint:nestif
 			if c.isTokenLogin() || c.cred.TwoFactorCode != "" {
@@ -736,21 +967,17 @@ func (c *Client) runLoop() {
 				}
 			}
 		} else if err != nil {
-			c.logger.Warnf("ddp session ended: %s; reconnecting in %s", err, backoff.Round(time.Millisecond))
+			c.logger.Warnf("ddp session ended: %s; reconnecting in %s", err, wait.Round(time.Millisecond))
 
 			if wasConnected && c.opts.onDisconnect != nil {
 				c.opts.onDisconnect(err)
 			}
 		}
 
-		wait := addJitter(backoff)
-
 		errSleep := sleepContext(c.ctx, wait)
 		if errSleep != nil {
 			return
 		}
-
-		backoff = min(backoff*2, maxReconnectBackoff)
 	}
 }
 
@@ -828,31 +1055,97 @@ func addJitter(base time.Duration) time.Duration {
 	return base + time.Duration(n.Int64())
 }
 
-func (c *Client) dialDDP(ctx context.Context) (*websocket.Conn, error) {
+func originFromURL(rawURL string) string {
+	if rawURL == "" {
+		return ""
+	}
+
+	u, err := url.Parse(rawURL)
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return ""
+	}
+
+	return u.Scheme + "://" + u.Host
+}
+
+func (c *Client) ddpDialer() websocket.Dialer {
+	timeout := c.opts.timeout
+	if timeout <= 0 {
+		timeout = defaultDialTimeout
+	}
+
 	dialer := websocket.Dialer{
 		Proxy:            http.ProxyFromEnvironment,
-		HandshakeTimeout: c.opts.timeout,
+		HandshakeTimeout: timeout,
+		NetDialContext: (&net.Dialer{
+			Timeout:   timeout,
+			KeepAlive: ddpTCPKeepAlive,
+		}).DialContext,
 		TLSClientConfig: &tls.Config{
 			InsecureSkipVerify: c.cred.SkipTLSVerify || c.opts.skipTLSVerify, //nolint:gosec
+			NextProtos:         []string{"http/1.1"},
 		},
 	}
 
-	var headers http.Header
+	if c.httpClient != nil && c.httpClient.Jar != nil {
+		dialer.Jar = c.httpClient.Jar
+	}
+
+	return dialer
+}
+
+func (c *Client) ddpHeaders() http.Header {
+	headers := http.Header{}
+
+	if origin := originFromURL(c.httpURL); origin != "" {
+		headers.Set("Origin", origin)
+	}
+
 	if c.opts.userAgent != "" {
-		headers = http.Header{}
 		headers.Set("User-Agent", c.opts.userAgent)
 	}
 
-	ws, resp, err := dialer.DialContext(ctx, c.wsURL, headers)
-	if resp != nil && resp.Body != nil {
-		_ = resp.Body.Close()
+	if len(headers) == 0 {
+		return nil
 	}
 
-	return ws, err
+	return headers
+}
+
+func (c *Client) dialDDP(ctx context.Context) (*websocket.Conn, ddpDialMeta, error) {
+	dialer := c.ddpDialer()
+	headers := c.ddpHeaders()
+
+	ws, resp, err := dialer.DialContext(ctx, c.wsURL, headers)
+
+	var meta ddpDialMeta
+
+	if resp != nil {
+		meta.cfRay = resp.Header.Get("Cf-Ray")
+		meta.serverHeader = resp.Header.Get("Server")
+
+		if resp.Body != nil {
+			_ = resp.Body.Close()
+		}
+	}
+
+	if ws != nil && ws.RemoteAddr() != nil {
+		meta.remoteAddr = ws.RemoteAddr().String()
+	}
+
+	if err != nil && resp != nil {
+		if meta.cfRay != "" {
+			err = fmt.Errorf("%w (status=%d cf-ray=%s)", err, resp.StatusCode, meta.cfRay)
+		} else {
+			err = fmt.Errorf("%w (status=%d)", err, resp.StatusCode)
+		}
+	}
+
+	return ws, meta, err
 }
 
 func (c *Client) connectOnce(parentCtx context.Context) (bool, error) {
-	ws, err := c.dialDDP(parentCtx)
+	ws, meta, err := c.dialDDP(parentCtx)
 	if err != nil {
 		return false, err
 	}
@@ -861,6 +1154,7 @@ func (c *Client) connectOnce(parentCtx context.Context) (bool, error) {
 	defer connCancel()
 
 	conn := newDDPConn(ws)
+	conn.meta = meta
 
 	conn.wg.Add(2)
 
@@ -1138,12 +1432,21 @@ func (c *Client) waitConnectionClose(ctx context.Context, conn *ddpConn) (bool, 
 		c.connected.Store(false)
 
 		disconnectNS := time.Now().UnixNano()
-		if aliveNS := c.lastSync.Load(); aliveNS > 0 && disconnectNS-aliveNS > int64(ddpReadTimeout) {
+		if aliveNS := c.lastSync.Load(); aliveNS > 0 && disconnectNS-aliveNS > int64(c.readTimeout()) {
 			// Wall clock jumped past the read deadline (e.g. system sleep/suspend).
 			disconnectNS = aliveNS
 		}
 
 		c.lastDisconnect.CompareAndSwap(0, disconnectNS)
+
+		if conn.suspendClosed.Load() {
+			return true, errors.New("system suspend/resume")
+		}
+
+		closeErr := conn.getCloseErr()
+		if errors.Is(closeErr, errKeepalivePongTimeout) {
+			return true, closeErr
+		}
 
 		return true, errors.New("connection closed")
 	case <-ctx.Done():
@@ -1181,7 +1484,7 @@ func (c *Client) handshakeAndLogin(ctx context.Context, conn *ddpConn) error {
 	connectFrame := map[string]any{
 		ddpFieldMsg: "connect",
 		"version":   "1",
-		"support":   []string{"1"},
+		"support":   []string{"1", "pre2", "pre1"},
 	}
 
 	err := conn.sendRaw(ctx, connectFrame)
@@ -1202,6 +1505,14 @@ func (c *Client) handshakeAndLogin(ctx context.Context, conn *ddpConn) error {
 			return connectErr
 		}
 	case <-conn.closed:
+		closeErr := conn.getCloseErr()
+		if closeErr != nil {
+			return &ddpHandshakeCloseError{
+				meta: conn.meta,
+				err:  closeErr,
+			}
+		}
+
 		return errors.New("rocketchatclient: websocket closed before DDP connected")
 	case <-timer.C:
 		return errors.New("rocketchatclient: DDP handshake timed out")
