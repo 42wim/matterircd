@@ -42,10 +42,26 @@ func (m *Client) claimSuspendWs(resetSeq uint64) *model.WebSocketClient {
 	return m.WsClient
 }
 
-func (m *Client) closeIdleConnections() {
-	if m.Client != nil && m.Client.HTTPClient != nil {
-		m.Client.HTTPClient.CloseIdleConnections()
+func (m *Client) resetHTTPConnections() {
+	m.RLock()
+	client := m.Client
+	m.RUnlock()
+
+	if client == nil || client.HTTPClient == nil {
+		return
 	}
+
+	type connectionResetter interface {
+		ResetConnections()
+	}
+
+	if r, ok := client.HTTPClient.Transport.(connectionResetter); ok {
+		r.ResetConnections()
+
+		return
+	}
+
+	client.HTTPClient.CloseIdleConnections()
 }
 
 func (m *Client) runSuspendWatchdog(ctx context.Context) {
@@ -107,9 +123,10 @@ func (m *Client) handleSuspendResume(ctx context.Context, wallDelta time.Duratio
 		m.logger.Warnf("Mattermost wall-clock jump detected (%s, system suspend/resume); forcing reconnect", wallDelta.Round(time.Second))
 	}
 
-	// Evict stale pooled HTTP sockets before closing the WebSocket so GetMe
-	// and WebSocket redial inside recoverWs never reuse a dead connection.
-	m.closeIdleConnections()
+	// Replace pooled HTTP/2 transports before closing the WebSocket so GetMe
+	// inside reconnectWs never multiplexes onto a dead pre-sleep ClientConn
+	// that still had an active stream when wake occurred.
+	m.resetHTTPConnections()
 
 	// Closing the underlying WebSocket transport unblocks the SDK's Listen()
 	// reader so WsReceiver emits OnWsDisconnect once and runs recoverWs.

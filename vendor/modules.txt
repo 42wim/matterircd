@@ -139,7 +139,7 @@ github.com/matterbridge/logrus-prefixed-formatter
 ## explicit; go 1.26.0
 github.com/matterbridge/matrixclient
 github.com/matterbridge/matrixclient/e2ee
-# github.com/matterbridge/matterclient v0.0.0-20261226010348-c5bab04de29b
+# github.com/matterbridge/matterclient v0.0.0-20261226073944-40686daf6955
 ## explicit; go 1.26.2
 github.com/matterbridge/matterclient
 # github.com/matterbridge/msteamsclient v0.0.0-20261226052618-0f36c22daf34
@@ -154,7 +154,7 @@ github.com/matterbridge/signalclient
 # github.com/matterbridge/slackclient v0.0.0-20261226063248-78c64263ed7d
 ## explicit; go 1.26.2
 github.com/matterbridge/slackclient
-# github.com/matterbridge/whatsappclient v0.0.0-20261226042557-defcdb995fbc
+# github.com/matterbridge/whatsappclient v0.0.0-20261226071554-106d163c89c5
 ## explicit; go 1.26.0
 github.com/matterbridge/whatsappclient
 # github.com/mattermost/go-i18n v1.11.1-0.20211013152124-5c415071e404

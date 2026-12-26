@@ -142,8 +142,8 @@ github.com/matterbridge/logrus-prefixed-formatter v0.5.3-0.20200523233437-d97130
 github.com/matterbridge/logrus-prefixed-formatter v0.5.3-0.20200523233437-d971309a77ba/go.mod h1:iXGEotOvwI1R1SjLxRc+BF5rUORTMtE0iMZBT2lxqAU=
 github.com/matterbridge/matrixclient v0.0.0-20261226044216-e69c41142efa h1:vZoUmPmwznWRmO0TUAFa2U+oe/W88p7WdlDcnjDxnRQ=
 github.com/matterbridge/matrixclient v0.0.0-20261226044216-e69c41142efa/go.mod h1:kJOK0m7Xfm9T6QD0wAdXytSNS6Vn5M1QQd5sXOqITL8=
-github.com/matterbridge/matterclient v0.0.0-20261226010348-c5bab04de29b h1:BhC87NLpaTZtkRhu77G05byChw6WtgUnyrEuO3scRmk=
-github.com/matterbridge/matterclient v0.0.0-20261226010348-c5bab04de29b/go.mod h1:PH3+0FUw/evqiKRISB40xJA3nmJn2ZXaq0YTTcRJFUI=
+github.com/matterbridge/matterclient v0.0.0-20261226073944-40686daf6955 h1:jh6DgydaYgPGRUbII56fH/zvQdF69Tj2GPpFLnoGFE8=
+github.com/matterbridge/matterclient v0.0.0-20261226073944-40686daf6955/go.mod h1:PH3+0FUw/evqiKRISB40xJA3nmJn2ZXaq0YTTcRJFUI=
 github.com/matterbridge/msteamsclient v0.0.0-20261226052618-0f36c22daf34 h1:vQZdbGLkrYMSzlOaziNV1evxC8kyXE27gASWAZS+lCQ=
 github.com/matterbridge/msteamsclient v0.0.0-20261226052618-0f36c22daf34/go.mod h1:rTIEKuZbzhK6YlO+ek9iqgMdfhPOu42DE2rFTcDZ1qk=
 github.com/matterbridge/rocketchatclient v0.0.0-20261226055338-91c5aacb8959 h1:IyJjjVSCEQoJYD5Wm9ELb1woRi3bJTiKIutnqm4uwAE=
@@ -152,8 +152,8 @@ github.com/matterbridge/signalclient v0.0.0-20261226040244-5541fc8600d7 h1:jL5M7
 github.com/matterbridge/signalclient v0.0.0-20261226040244-5541fc8600d7/go.mod h1:KVPDZbD77Q4zAXGBgDMGItecbQsnPUIT5fqdz7PU5lw=
 github.com/matterbridge/slackclient v0.0.0-20261226063248-78c64263ed7d h1:TyupaarjzYp+3OVu5H+qdy8oRIvl5zTOxt6FpoRsOKg=
 github.com/matterbridge/slackclient v0.0.0-20261226063248-78c64263ed7d/go.mod h1:rTI/e1WlJj9afqn0HnyRMW4FzLQyAqXrkpLZb81NbXM=
-github.com/matterbridge/whatsappclient v0.0.0-20261226042557-defcdb995fbc h1:qPOVJ2PErDo0M2e0zzJI4Hj2Os1ajQ4zqPQBbhd48eY=
-github.com/matterbridge/whatsappclient v0.0.0-20261226042557-defcdb995fbc/go.mod h1:LS6YcRNqGqBE1wiqwAZzt8NOLUOINoFRBzQX45amFB8=
+github.com/matterbridge/whatsappclient v0.0.0-20261226071554-106d163c89c5 h1:fvdlNW2qzE5M/rhAUrfYqHITBX2NgH9iWfBGdaYVIa4=
+github.com/matterbridge/whatsappclient v0.0.0-20261226071554-106d163c89c5/go.mod h1:LS6YcRNqGqBE1wiqwAZzt8NOLUOINoFRBzQX45amFB8=
 github.com/mattermost/go-i18n v1.11.1-0.20211013152124-5c415071e404 h1:Khvh6waxG1cHc4Cz5ef9n3XVCxRWpAKUtqg9PJl5+y8=
 github.com/mattermost/go-i18n v1.11.1-0.20211013152124-5c415071e404/go.mod h1:RyS7FDNQlzF1PsjbJWHRI35exqaKGSO9qD4iv8QjE34=
 github.com/mattermost/ldap v0.0.0-20231116144001-0f480c025956 h1:Y1Tu/swM31pVwwb2BTCsOdamENjjWCI6qmfHLbk6OZI=

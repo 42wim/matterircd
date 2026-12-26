@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/cookiejar"
@@ -608,20 +609,91 @@ func (e *timedError) Temporary() bool {
 	return false
 }
 
-type timedTransport struct {
-	base      http.RoundTripper
-	logger    *logrus.Entry
-	authToken *atomic.Pointer[string]
+type retiredCloseBody struct {
+	io.ReadCloser
+
+	once    sync.Once
+	onClose func()
 }
 
-func (t *timedTransport) CloseIdleConnections() {
+func (b *retiredCloseBody) Close() error {
+	err := b.ReadCloser.Close()
+
+	b.once.Do(func() {
+		if b.onClose != nil {
+			b.onClose()
+		}
+	})
+
+	return err
+}
+
+func closeTransportIdle(rt http.RoundTripper) {
 	type idleCloser interface {
 		CloseIdleConnections()
 	}
 
-	if c, ok := t.base.(idleCloser); ok {
+	if c, ok := rt.(idleCloser); ok {
 		c.CloseIdleConnections()
 	}
+}
+
+type timedTransport struct {
+	mu        sync.RWMutex
+	base      http.RoundTripper
+	newBase   func() http.RoundTripper
+	gen       uint64
+	logger    *logrus.Entry
+	authToken *atomic.Pointer[string]
+}
+
+func (t *timedTransport) currentBase() (http.RoundTripper, uint64) {
+	t.mu.RLock()
+	base := t.base
+	gen := t.gen
+	t.mu.RUnlock()
+
+	return base, gen
+}
+
+func (t *timedTransport) closeIfRetired(gen uint64, base http.RoundTripper) {
+	t.mu.RLock()
+	retired := t.gen != gen
+	t.mu.RUnlock()
+
+	if retired {
+		closeTransportIdle(base)
+	}
+}
+
+func (t *timedTransport) CloseIdleConnections() {
+	base, _ := t.currentBase()
+	closeTransportIdle(base)
+}
+
+// ResetConnections replaces the underlying HTTP transport with a fresh
+// connection pool and closes idle sockets on the retired pool. Swapping pools
+// ensures post-wake REST calls (such as GetMe inside reconnectWs) never
+// multiplex onto a dead pre-sleep HTTP/2 ClientConn that still had an active
+// stream when reset ran (where CloseIdleConnections alone is a no-op).
+func (t *timedTransport) ResetConnections() {
+	t.mu.Lock()
+	oldBase := t.base
+
+	switch {
+	case t.newBase != nil:
+		t.base = t.newBase()
+		t.gen++
+	case oldBase != nil:
+		if tr, ok := oldBase.(*http.Transport); ok {
+			t.base = tr.Clone()
+			t.gen++
+		}
+	}
+
+	t.mu.Unlock()
+
+	closeTransportIdle(oldBase)
 }
 
 func (t *timedTransport) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -632,9 +704,11 @@ func (t *timedTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 		}
 	}
 
+	base, gen := t.currentBase()
+
 	start := time.Now()
 
-	resp, err := t.base.RoundTrip(req)
+	resp, err := base.RoundTrip(req)
 
 	duration := time.Since(start)
 
@@ -648,32 +722,30 @@ func (t *timedTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	}
 
 	if err != nil {
+		t.closeIfRetired(gen, base)
+
 		return nil, &timedError{
 			err:      err,
 			duration: duration,
 		}
 	}
 
+	if resp != nil && resp.Body != nil {
+		resp.Body = &retiredCloseBody{
+			ReadCloser: resp.Body,
+			onClose: func() {
+				t.closeIfRetired(gen, base)
+			},
+		}
+	}
+
 	return resp, nil
 }
 
-func (m *Client) newAPIv4Client(withAuthOverride bool) *model.Client4 {
-	uriScheme := schemeHTTPS
-	if m.NoTLS {
-		uriScheme = schemeHTTP
-	}
-
-	client := model.NewAPIv4Client(uriScheme + m.Server)
-
-	timeout := m.Timeout
-	if timeout == 0 {
-		timeout = 10
-	}
-
-	// Create the base transport with existing tuning
-	baseTransport := &http.Transport{
+func newBaseAPIv4Transport(timeout int, skipTLSVerify bool) *http.Transport {
+	return &http.Transport{
 		TLSClientConfig: &tls.Config{
-			InsecureSkipVerify: m.SkipTLSVerify, //nolint:gosec
+			InsecureSkipVerify: skipTLSVerify, //nolint:gosec
 		},
 		Proxy: http.ProxyFromEnvironment,
 
@@ -697,6 +769,25 @@ func (m *Client) newAPIv4Client(withAuthOverride bool) *model.Client4 {
 
 		DisableCompression: true,
 	}
+}
+
+func (m *Client) newAPIv4Client(withAuthOverride bool) *model.Client4 {
+	uriScheme := schemeHTTPS
+	if m.NoTLS {
+		uriScheme = schemeHTTP
+	}
+
+	client := model.NewAPIv4Client(uriScheme + m.Server)
+
+	timeout := m.Timeout
+	if timeout == 0 {
+		timeout = 10
+	}
+
+	skipTLSVerify := m.SkipTLSVerify
+	newBase := func() http.RoundTripper {
+		return newBaseAPIv4Transport(timeout, skipTLSVerify)
+	}
 
 	var authOverride *atomic.Pointer[string]
 	if withAuthOverride {
@@ -704,7 +795,8 @@ func (m *Client) newAPIv4Client(withAuthOverride bool) *model.Client4 {
 	}
 
 	client.HTTPClient.Transport = &timedTransport{
-		base:      baseTransport,
+		base:      newBase(),
+		newBase:   newBase,
 		logger:    m.apiLogger,
 		authToken: authOverride,
 	}
