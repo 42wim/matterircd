@@ -9,25 +9,24 @@ import (
 	"time"
 )
 
+type fakeMediaEntry struct {
+	owner     string
+	url       string
+	expiresAt time.Time
+	entry     MediaEntry
+}
+
 type fakeMediaRegistrar struct {
 	mu      sync.Mutex
 	enabled bool
 	seq     int
-	entries map[string]struct {
-		owner string
-		url   string
-		entry MediaEntry
-	}
+	entries map[string]fakeMediaEntry
 }
 
 func newFakeMediaRegistrar(enabled bool) *fakeMediaRegistrar {
 	return &fakeMediaRegistrar{
 		enabled: enabled,
-		entries: make(map[string]struct {
-			owner string
-			url   string
-			entry MediaEntry
-		}),
+		entries: make(map[string]fakeMediaEntry),
 	}
 }
 
@@ -46,14 +45,19 @@ func (f *fakeMediaRegistrar) Register(owner string, entry MediaEntry) (string, s
 		return "", "", false
 	}
 
+	if !entry.ExpiresAt.IsZero() && !entry.ExpiresAt.After(time.Now()) {
+		return "", "", false
+	}
+
 	f.seq++
 	tok := fmt.Sprintf("tok-%d", f.seq)
 	u := "http://media.test/media/" + tok + "/" + entry.Filename
-	f.entries[tok] = struct {
-		owner string
-		url   string
-		entry MediaEntry
-	}{owner: owner, url: u, entry: entry}
+	f.entries[tok] = fakeMediaEntry{
+		owner:     owner,
+		url:       u,
+		expiresAt: entry.ExpiresAt,
+		entry:     entry,
+	}
 
 	return tok, u, true
 }
@@ -71,7 +75,34 @@ func (f *fakeMediaRegistrar) URL(token string) (string, bool) {
 		return "", false
 	}
 
+	if !e.expiresAt.IsZero() && !e.expiresAt.After(time.Now()) {
+		delete(f.entries, token)
+
+		return "", false
+	}
+
 	return e.url, true
+}
+
+func (f *fakeMediaRegistrar) SetExpiry(token string, expiresAt time.Time) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	e, ok := f.entries[token]
+	if !ok {
+		return
+	}
+
+	if !expiresAt.After(time.Now()) {
+		delete(f.entries, token)
+
+		return
+	}
+
+	if e.expiresAt.IsZero() || expiresAt.Before(e.expiresAt) {
+		e.expiresAt = expiresAt
+		f.entries[token] = e
+	}
 }
 
 func (f *fakeMediaRegistrar) Revoke(token string) {
@@ -100,6 +131,7 @@ func (f *fakeMediaRegistrar) count() int {
 func sampleStoredAttachments() []StoredAttachment[string] {
 	return []StoredAttachment[string]{
 		{
+			ID:            "handle-1",
 			Filename:      "photo.jpg",
 			ContentType:   "image/jpeg",
 			Size:          2048,
@@ -108,6 +140,7 @@ func sampleStoredAttachments() []StoredAttachment[string] {
 			Handle:        "tg-file-1",
 		},
 		{
+			ID:            "handle-2",
 			Filename:      "plain.txt",
 			ContentType:   "text/plain",
 			Size:          128,
@@ -116,6 +149,7 @@ func sampleStoredAttachments() []StoredAttachment[string] {
 			Handle:        "tg-file-2",
 		},
 		{
+			ID:            "handle-3",
 			Filename:      "meta-only.bin",
 			ContentType:   "application/octet-stream",
 			Size:          64,
@@ -146,20 +180,20 @@ func TestAttachmentStoreRegisterReuseAndRevoke(t *testing.T) {
 		t.Fatalf("expected 2 fallback attachments (non-proxied + non-downloadable), got %d", len(fallback))
 	}
 
-	// Re-registering identical metadata reuses the live token instead of minting a duplicate.
+	// Re-registering identical metadata + ID reuses the live token.
 	files2, _ := store.RegisterMessage("msg-1", atts, time.Time{}, dlFn)
 	if len(files2) != 1 || files2[0].URL != files[0].URL || reg.count() != 1 {
 		t.Fatalf("expected token reuse (url1=%q url2=%q count=%d)", files[0].URL, files2[0].URL, reg.count())
 	}
 
-	// List returns all 3 attachments; only index 0 has an HTTP URL.
-	infos, err := store.List("msg-1")
-	if err != nil {
-		t.Fatal(err)
-	}
+	// Changing handle ID (e.g. Telegram FileReference refresh) mints a fresh token and revokes the old one.
+	refreshed := sampleStoredAttachments()
+	refreshed[0].ID = "handle-1-v2"
+	refreshed[0].Handle = "tg-file-1-refreshed"
 
-	if len(infos) != 3 || infos[0].URL != files[0].URL || infos[1].URL != "" || infos[2].URL != "" {
-		t.Fatalf("unexpected List() result: %+v", infos)
+	files3, _ := store.RegisterMessage("msg-1", refreshed, time.Time{}, dlFn)
+	if len(files3) != 1 || files3[0].URL == files[0].URL || reg.count() != 1 {
+		t.Fatalf("expected fresh token on handle ID change (old=%q new=%q count=%d)", files[0].URL, files3[0].URL, reg.count())
 	}
 
 	// RevokeMessage removes cached entry and revokes HTTP token.
@@ -169,7 +203,7 @@ func TestAttachmentStoreRegisterReuseAndRevoke(t *testing.T) {
 		t.Fatalf("expected 0 active tokens after RevokeMessage, got %d", reg.count())
 	}
 
-	_, err = store.List("msg-1")
+	_, err := store.List("msg-1")
 	if !errors.Is(err, ErrAttachmentNotFound) {
 		t.Fatalf("List() after revoke = %v, want ErrAttachmentNotFound", err)
 	}
@@ -197,16 +231,23 @@ func TestAttachmentStoreDownloadAndSizeGuards(t *testing.T) {
 		t.Fatalf("Download(1) = (%q, %v)", data1, err)
 	}
 
-	// Non-downloadable item returns ErrAttachmentNotAvailable.
+	// Non-downloadable item and nil downloadFn return ErrAttachmentNotAvailable.
 	_, _, err = store.Download(context.Background(), "msg-1", 2, 4096, dlFn)
 	if !errors.Is(err, ErrAttachmentNotAvailable) {
 		t.Fatalf("Download(2) error = %v, want ErrAttachmentNotAvailable", err)
 	}
 
-	// Out-of-range index returns ErrAttachmentNotFound.
-	_, _, err = store.Download(context.Background(), "msg-1", 9, 4096, dlFn)
-	if !errors.Is(err, ErrAttachmentNotFound) {
-		t.Fatalf("Download(9) error = %v, want ErrAttachmentNotFound", err)
+	_, _, err = store.Download(context.Background(), "msg-1", 0, 4096, nil)
+	if !errors.Is(err, ErrAttachmentNotAvailable) {
+		t.Fatalf("Download(nil fn) error = %v, want ErrAttachmentNotAvailable", err)
+	}
+
+	// Out-of-range indices return ErrAttachmentNotFound.
+	for _, idx := range []int{-1, 9} {
+		_, _, err = store.Download(context.Background(), "msg-1", idx, 4096, dlFn)
+		if !errors.Is(err, ErrAttachmentNotFound) {
+			t.Fatalf("Download(%d) error = %v, want ErrAttachmentNotFound", idx, err)
+		}
 	}
 
 	// Size limit enforced before and after download.
@@ -221,9 +262,95 @@ func TestAttachmentStoreDownloadAndSizeGuards(t *testing.T) {
 	}
 }
 
-func TestAttachmentStoreExpiryAndPurge(t *testing.T) {
+func TestAttachmentStoreSetExpiryLRUEvictionAndEdgeCases(t *testing.T) {
 	reg := newFakeMediaRegistrar(true)
-	store := NewAttachmentStore[string]("messenger", 16)
+	store := NewAttachmentStore[string]("messenger", 2)
+	store.SetMediaRegistrar(reg)
+
+	dlFn := func(_ context.Context, handle string) ([]byte, error) {
+		return []byte(handle), nil
+	}
+
+	makeAtt := func(id string) []StoredAttachment[string] {
+		return []StoredAttachment[string]{
+			{
+				ID:            id,
+				Filename:      id + ".png",
+				ContentType:   "image/png",
+				Size:          100,
+				Downloadable:  true,
+				ProxyOverHTTP: true,
+				Handle:        id,
+			},
+		}
+	}
+
+	// SetExpiry propagates tightened deadline to MediaRegistrar.
+	store.RegisterMessage("msg-exp", makeAtt("a1"), time.Time{}, dlFn)
+	store.SetExpiry("msg-exp", time.Now().Add(35*time.Millisecond))
+
+	// Re-registering with zero expiresAt preserves existing disappearing deadline.
+	store.RegisterMessage("msg-exp", makeAtt("a1"), time.Time{}, dlFn)
+
+	time.Sleep(55 * time.Millisecond)
+
+	// MediaRegistrar token itself expired even before calling store.List.
+	if _, ok := reg.URL("tok-1"); ok {
+		t.Fatal("expected MediaRegistrar token to expire via SetExpiry")
+	}
+
+	_, err := store.List("msg-exp")
+	if !errors.Is(err, ErrAttachmentExpired) {
+		t.Fatalf("expected ErrAttachmentExpired, got %v", err)
+	}
+
+	// Already-expired RegisterMessage returns (nil, nil) and does not cache.
+	files, fallback := store.RegisterMessage("already-expired", makeAtt("old"), time.Now().Add(-time.Second), dlFn)
+	if len(files) != 0 || len(fallback) != 0 {
+		t.Fatalf("expected expired RegisterMessage to drop attachments, got (%v, %v)", files, fallback)
+	}
+
+	// LRU capacity eviction revokes evicted message's HTTP token immediately.
+	store.RegisterMessage("m1", makeAtt("m1"), time.Time{}, dlFn)
+	store.RegisterMessage("m2", makeAtt("m2"), time.Time{}, dlFn)
+	store.RegisterMessage("m3", makeAtt("m3"), time.Time{}, dlFn)
+
+	if reg.count() != 2 {
+		t.Fatalf("expected LRU eviction to cap active tokens at 2, got %d", reg.count())
+	}
+
+	// SetExpiry with past timestamp immediately revokes token and entry.
+	store.SetExpiry("m2", time.Now().Add(-time.Second))
+
+	if reg.count() != 1 {
+		t.Fatalf("expected past SetExpiry to revoke m2 immediately, got count=%d", reg.count())
+	}
+
+	// Purge revokes remaining owner tokens.
+	store.Purge()
+
+	if reg.count() != 0 {
+		t.Fatalf("expected 0 tokens after Purge, got %d", reg.count())
+	}
+
+	// Disabled registrar keeps attachments in fallback while Download still works.
+	disabledStore := NewAttachmentStore[string]("whatsapp", 8)
+	disabledStore.SetMediaRegistrar(newFakeMediaRegistrar(false))
+
+	dFiles, dFallback := disabledStore.RegisterMessage("d1", makeAtt("d1"), time.Time{}, dlFn)
+	if len(dFiles) != 0 || len(dFallback) != 1 {
+		t.Fatalf("expected fallback when registrar disabled, got (%d, %d)", len(dFiles), len(dFallback))
+	}
+
+	info, data, err := disabledStore.Download(context.Background(), "d1", 0, 1024, dlFn)
+	if err != nil || info.URL != "" || string(data) != "d1" {
+		t.Fatalf("Download() with disabled registrar = (%+v, %q, %v)", info, data, err)
+	}
+}
+
+func TestAttachmentStoreConcurrentRegisterAndPurge(t *testing.T) {
+	reg := newFakeMediaRegistrar(true)
+	store := &AttachmentStore[string]{} // verify zero-value safety too
 	store.SetMediaRegistrar(reg)
 
 	dlFn := func(_ context.Context, handle string) ([]byte, error) {
@@ -232,38 +359,35 @@ func TestAttachmentStoreExpiryAndPurge(t *testing.T) {
 
 	att := []StoredAttachment[string]{
 		{
-			Filename:      "ephemeral.png",
-			ContentType:   "image/png",
-			Size:          100,
+			ID:            "c1",
+			Filename:      "c.jpg",
+			ContentType:   "image/jpeg",
+			Size:          50,
 			Downloadable:  true,
 			ProxyOverHTTP: true,
-			Handle:        "h1",
+			Handle:        "h",
 		},
 	}
 
-	store.RegisterMessage("exp-1", att, time.Now().Add(30*time.Millisecond), dlFn)
-	store.RegisterMessage("keep-1", att, time.Time{}, dlFn)
+	var wg sync.WaitGroup
 
-	time.Sleep(50 * time.Millisecond)
+	for i := range 8 {
+		wg.Go(func() {
+			msgID := fmt.Sprintf("msg-%d", i%3)
 
-	_, err := store.List("exp-1")
-	if !errors.Is(err, ErrAttachmentExpired) {
-		t.Fatalf("expected ErrAttachmentExpired, got %v", err)
+			for range 25 {
+				store.RegisterMessage(msgID, att, time.Time{}, dlFn)
+				store.SetExpiry(msgID, time.Now().Add(time.Minute))
+				_, _ = store.List(msgID)
+				store.Purge()
+			}
+		})
 	}
 
-	if reg.count() != 1 {
-		t.Fatalf("expected expired message token to be revoked (remaining=%d)", reg.count())
-	}
-
-	// Purge on logout revokes all remaining owner tokens.
+	wg.Wait()
 	store.Purge()
 
 	if reg.count() != 0 {
-		t.Fatalf("expected 0 tokens after Purge, got %d", reg.count())
-	}
-
-	_, err = store.List("keep-1")
-	if !errors.Is(err, ErrAttachmentNotFound) {
-		t.Fatalf("expected ErrAttachmentNotFound after Purge, got %v", err)
+		t.Fatalf("expected 0 tokens after final Purge, got %d", reg.count())
 	}
 }

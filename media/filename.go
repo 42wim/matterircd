@@ -9,6 +9,7 @@ import (
 
 const (
 	maxSanitizedFilenameLen = 120
+	maxSanitizedExtLen      = 16
 	mimeTextPlain           = "text/plain"
 	mimeOctetStream         = "application/octet-stream"
 )
@@ -69,7 +70,8 @@ var safeInlineMIMEs = map[string]struct{}{
 	mimeTextPlain:     {},
 }
 
-// NormalizeContentType extracts the canonical lowercase MIME media type (without parameters).
+// NormalizeContentType extracts the canonical lowercase MIME media type (without
+// parameters), returning "" if contentType is not a valid RFC 2045 type/subtype.
 func NormalizeContentType(contentType string) string {
 	trimmed := strings.TrimSpace(contentType)
 	if trimmed == "" {
@@ -78,14 +80,25 @@ func NormalizeContentType(contentType string) string {
 
 	mt, _, err := mime.ParseMediaType(trimmed)
 	if err != nil {
-		if base, _, ok := strings.Cut(trimmed, ";"); ok {
-			mt = strings.TrimSpace(base)
-		} else {
-			mt = trimmed
+		base, _, ok := strings.Cut(trimmed, ";")
+		if !ok {
+			return ""
+		}
+
+		mt, _, err = mime.ParseMediaType(strings.TrimSpace(base))
+		if err != nil {
+			return ""
 		}
 	}
 
-	return strings.ToLower(strings.TrimSpace(mt))
+	mt = strings.ToLower(strings.TrimSpace(mt))
+
+	typ, sub, ok := strings.Cut(mt, "/")
+	if !ok || typ == "" || sub == "" || strings.ContainsRune(sub, '/') {
+		return ""
+	}
+
+	return mt
 }
 
 // IsSafeInlineMIME reports whether contentType may be served with
@@ -145,6 +158,10 @@ func SanitizeFilename(name, contentType string) string {
 	}
 
 	ext := filepath.Ext(cleaned)
+	if len(ext) > maxSanitizedExtLen || strings.ContainsRune(ext, ' ') {
+		ext = ""
+	}
+
 	stem := strings.TrimSuffix(cleaned, ext)
 
 	if ext == "" {

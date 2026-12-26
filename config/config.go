@@ -1196,12 +1196,6 @@ func setDefaults(v *viper.Viper) {
 	v.SetDefault("AwayCooldown", "20m")
 	v.SetDefault("SyncAwayStatus", true)
 
-	v.SetDefault("media.Bind", DefaultMediaBind)
-	v.SetDefault("media.TTL", DefaultMediaTTL.String())
-	v.SetDefault("media.MaxSize", DefaultMediaMaxSize)
-	v.SetDefault("media.MaxCacheEntries", DefaultMediaMaxCacheEntries)
-	v.SetDefault("media.MaxCacheBytes", DefaultMediaMaxCacheBytes)
-
 	v.SetDefault("matrix.ReplaceColonChar", "[]")
 	v.SetDefault("msteams.AccountType", "auto")
 	v.SetDefault("googlechat.AccountType", "auto")

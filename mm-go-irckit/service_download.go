@@ -16,6 +16,15 @@ import (
 
 const downloadCommandTimeout = 60 * time.Second
 
+func downloadCommandContext(u *User) (context.Context, context.CancelFunc) {
+	base := u.sessionContext()
+	if base == nil {
+		base = context.Background()
+	}
+
+	return context.WithTimeout(base, downloadCommandTimeout)
+}
+
 func showDownloadUsage(u *User, toUser *User) {
 	u.MsgUser(toUser, "usage: DOWNLOAD <msgID> [index|all] | DOWNLOAD LIST <msgID>")
 	u.MsgUser(toUser, "e.g. DOWNLOAD @@g5vvo")
@@ -83,11 +92,15 @@ func downloadSelectedAttachmentsCmd(
 	dl bridge.AttachmentDownloader,
 	postID, rawID, selector string,
 ) {
-	dlCtx, cancel := context.WithTimeout(u.ctx, downloadCommandTimeout)
+	dlCtx, cancel := downloadCommandContext(u)
 	defer cancel()
 
 	infos, err := dl.ListAttachments(dlCtx, postID)
 	if err != nil {
+		if u.currentBridge() != br {
+			return
+		}
+
 		u.MsgUser(toUser, formatAttachmentError(err))
 
 		return
@@ -104,14 +117,18 @@ func downloadSelectedAttachmentsCmd(
 		return
 	}
 
-	mediaCfg := u.cfg.Media()
-	if strings.TrimSpace(mediaCfg.Dir) == "" {
+	var mediaCfg *config.MediaConfig
+	if u.cfg != nil {
+		mediaCfg = u.cfg.Media()
+	}
+
+	if mediaCfg == nil || strings.TrimSpace(mediaCfg.Dir) == "" {
 		reportNoMediaDir(u, toUser, br, infos, indices)
 
 		return
 	}
 
-	saveSelectedAttachments(dlCtx, u, toUser, dl, mediaCfg, postID, indices)
+	saveSelectedAttachments(dlCtx, u, toUser, br, dl, mediaCfg, postID, infos, indices)
 }
 
 func downloadListCmd(u *User, toUser *User, br bridge.Bridger, dl bridge.AttachmentDownloader, rawID, service string) {
@@ -128,11 +145,15 @@ func downloadListCmd(u *User, toUser *User, br bridge.Bridger, dl bridge.Attachm
 		return
 	}
 
-	dlCtx, cancel := context.WithTimeout(u.ctx, downloadCommandTimeout)
+	dlCtx, cancel := downloadCommandContext(u)
 	defer cancel()
 
 	infos, err := dl.ListAttachments(dlCtx, postID)
 	if err != nil {
+		if u.currentBridge() != br {
+			return
+		}
+
 		u.MsgUser(toUser, formatAttachmentError(err))
 
 		return
@@ -145,8 +166,8 @@ func downloadListCmd(u *User, toUser *User, br bridge.Bridger, dl bridge.Attachm
 	}
 
 	fc := br.FormatterConfig()
-	for _, info := range infos {
-		u.MsgUser(toUser, formatAttachmentListLine(info, fc))
+	for pos, info := range infos {
+		u.MsgUser(toUser, formatAttachmentListLine(pos, info, fc))
 	}
 }
 
@@ -166,8 +187,8 @@ func resolveAttachmentIndices(
 
 		u.MsgUser(toUser, fmt.Sprintf("Message has %d attachments; specify an index (1-%d) or \"all\" (e.g. DOWNLOAD %s 1):", len(infos), len(infos), rawID))
 
-		for _, info := range infos {
-			u.MsgUser(toUser, formatAttachmentListLine(info, fc))
+		for pos, info := range infos {
+			u.MsgUser(toUser, formatAttachmentListLine(pos, info, fc))
 		}
 
 		return nil, false
@@ -195,66 +216,118 @@ func resolveAttachmentIndices(
 func reportNoMediaDir(u *User, toUser *User, br bridge.Bridger, infos []bridge.AttachmentInfo, indices []int) {
 	fc := br.FormatterConfig()
 	shownURL := false
+	missingURL := 0
 
 	for _, idx := range indices {
 		info := infos[idx]
 		if info.URL != "" {
-			u.MsgUser(toUser, formatAttachmentListLine(info, fc))
+			u.MsgUser(toUser, formatAttachmentListLine(idx, info, fc))
 
 			shownURL = true
+		} else {
+			missingURL++
 		}
 	}
 
-	if shownURL {
+	switch {
+	case shownURL && missingURL > 0:
+		u.MsgUser(toUser, fmt.Sprintf("media.Dir is not configured; %d selected attachment(s) have no HTTP URL — set [media] Dir in matterircd.toml to save files to disk", missingURL))
+	case shownURL:
 		u.MsgUser(toUser, "media.Dir is not configured; set [media] Dir in matterircd.toml to save files to disk")
-
-		return
+	default:
+		u.MsgUser(toUser, "media.Dir is not configured; set [media] Dir in matterircd.toml (or enable [media] HTTP server)")
 	}
-
-	u.MsgUser(toUser, "media.Dir is not configured; set [media] Dir in matterircd.toml (or enable [media] HTTP server)")
 }
 
 func saveSelectedAttachments(
 	ctx context.Context,
 	u *User,
 	toUser *User,
+	br bridge.Bridger,
 	dl bridge.AttachmentDownloader,
 	mediaCfg *config.MediaConfig,
 	postID string,
+	infos []bridge.AttachmentInfo,
 	indices []int,
 ) {
 	for _, idx := range indices {
-		info, data, err := dl.DownloadAttachment(ctx, postID, idx)
-		if err != nil {
-			u.MsgUser(toUser, fmt.Sprintf("attachment [%d]: %s", idx+1, formatAttachmentError(err)))
-
-			continue
+		if u.currentBridge() != br {
+			return
 		}
 
-		if mediaCfg.MaxSize > 0 && int64(len(data)) > mediaCfg.MaxSize {
-			u.MsgUser(toUser, fmt.Sprintf("attachment [%d]: %s", idx+1, formatAttachmentError(bridge.ErrAttachmentTooLarge)))
+		ctxErr := ctx.Err()
+		if ctxErr != nil {
+			if errors.Is(ctxErr, context.DeadlineExceeded) {
+				u.MsgUser(toUser, fmt.Sprintf("attachment [%d]: %s", idx+1, formatAttachmentError(ctxErr)))
+			}
 
-			continue
+			return
 		}
 
-		savedPath, err := media.SaveFile(mediaCfg.Dir, info.Filename, info.ContentType, data)
-		if err != nil {
-			u.MsgUser(toUser, fmt.Sprintf("attachment [%d]: failed to save file: %s", idx+1, err.Error()))
-
-			continue
-		}
-
-		meta := formatSavedMeta(info.ContentType, int64(len(data)))
-		u.MsgUser(toUser, fmt.Sprintf("Saved attachment [%d] to %s (%s)", idx+1, savedPath, meta))
-
-		if info.URL != "" {
-			u.MsgUser(toUser, "URL: "+info.URL)
+		if !saveSingleAttachment(ctx, u, toUser, br, dl, mediaCfg, postID, infos[idx], idx) {
+			return
 		}
 	}
 }
 
-func formatAttachmentListLine(info bridge.AttachmentInfo, fc *config.FormatterConfig) string {
-	idxPrefix := fmt.Sprintf("[%d] ", info.Index+1)
+func saveSingleAttachment(
+	ctx context.Context,
+	u *User,
+	toUser *User,
+	br bridge.Bridger,
+	dl bridge.AttachmentDownloader,
+	mediaCfg *config.MediaConfig,
+	postID string,
+	listed bridge.AttachmentInfo,
+	idx int,
+) bool {
+	if mediaCfg.MaxSize > 0 && listed.Size > mediaCfg.MaxSize {
+		u.MsgUser(toUser, fmt.Sprintf("attachment [%d]: %s", idx+1, formatAttachmentError(bridge.ErrAttachmentTooLarge)))
+
+		return true
+	}
+
+	info, data, err := dl.DownloadAttachment(ctx, postID, idx)
+	if err != nil {
+		if u.currentBridge() != br {
+			return false
+		}
+
+		u.MsgUser(toUser, fmt.Sprintf("attachment [%d]: %s", idx+1, formatAttachmentError(err)))
+
+		return ctx.Err() == nil
+	}
+
+	if u.currentBridge() != br || ctx.Err() != nil {
+		return false
+	}
+
+	if mediaCfg.MaxSize > 0 && int64(len(data)) > mediaCfg.MaxSize {
+		u.MsgUser(toUser, fmt.Sprintf("attachment [%d]: %s", idx+1, formatAttachmentError(bridge.ErrAttachmentTooLarge)))
+
+		return true
+	}
+
+	savedPath, err := media.SaveFile(mediaCfg.Dir, info.Filename, info.ContentType, data)
+	if err != nil {
+		u.MsgUser(toUser, fmt.Sprintf("attachment [%d]: failed to save file: %s", idx+1, err.Error()))
+
+		return true
+	}
+
+	meta := formatSavedMeta(info.ContentType, int64(len(data)))
+	u.MsgUser(toUser, fmt.Sprintf("Saved attachment [%d] to %s (%s)", idx+1, savedPath, meta))
+
+	if info.URL != "" {
+		u.MsgUser(toUser, "URL: "+info.URL)
+	}
+
+	return true
+}
+
+func formatAttachmentListLine(pos int, info bridge.AttachmentInfo, fc *config.FormatterConfig) string {
+	idxPrefix := fmt.Sprintf("[%d] ", pos+1)
+
 	if info.URL != "" {
 		f := &bridge.File{
 			Name:     info.Filename,
@@ -282,8 +355,12 @@ func formatAttachmentListLine(info bridge.AttachmentInfo, fc *config.FormatterCo
 }
 
 func formatSavedMeta(mimeType string, size int64) string {
-	kb := max(int64(1), size/1024)
-	sizeStr := fmt.Sprintf("%d KBytes", kb)
+	var sizeStr string
+	if size <= 0 {
+		sizeStr = "0 Bytes"
+	} else {
+		sizeStr = fmt.Sprintf("%d KBytes", max(int64(1), size/1024))
+	}
 
 	if mt := utils.NormalizeMimeType(mimeType); mt != "" {
 		return mt + ", " + sizeStr

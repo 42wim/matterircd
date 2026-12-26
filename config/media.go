@@ -4,31 +4,24 @@ import (
 	"math"
 	"strconv"
 	"strings"
+	"time"
 )
 
 func (c *Config) buildMediaConfig() MediaConfig {
-	bind := strings.TrimSpace(c.getFirstString("media.Bind", "media.bind"))
+	bind := strings.TrimSpace(c.v.GetString("media.Bind"))
 	if bind == "" {
 		bind = DefaultMediaBind
 	}
 
 	baseURL := strings.TrimRight(strings.TrimSpace(c.getFirstString("media.BaseURL", "media.base_url")), "/")
-	dir := expandHomePath(strings.TrimSpace(c.getFirstString("media.Dir", "media.dir")))
+	dir := expandHomePath(strings.TrimSpace(c.v.GetString("media.Dir")))
 	tlsCert := expandHomePath(strings.TrimSpace(c.getFirstString("media.TLSCert", "media.tls_cert")))
 	tlsKey := expandHomePath(strings.TrimSpace(c.getFirstString("media.TLSKey", "media.tls_key")))
 
-	ttl := c.v.GetDuration("media.TTL")
-	if ttl <= 0 {
-		ttl = DefaultMediaTTL
-	}
-
+	ttl := c.resolveMediaDuration(DefaultMediaTTL, "media.TTL")
 	maxSize := c.resolveMediaByteSize(DefaultMediaMaxSize, "media.MaxSize", "media.max_size")
 	maxCacheBytes := c.resolveMediaByteSize(DefaultMediaMaxCacheBytes, "media.MaxCacheBytes", "media.max_cache_bytes")
-
-	maxEntries := c.getFirstInt("media.MaxCacheEntries", "media.max_cache_entries")
-	if maxEntries <= 0 {
-		maxEntries = DefaultMediaMaxCacheEntries
-	}
+	maxEntries := c.resolveMediaPositiveInt(DefaultMediaMaxCacheEntries, "media.MaxCacheEntries", "media.max_cache_entries")
 
 	return MediaConfig{
 		Enabled:         c.v.GetBool("media.Enabled"),
@@ -43,6 +36,44 @@ func (c *Config) buildMediaConfig() MediaConfig {
 		TLSCert:         tlsCert,
 		TLSKey:          tlsKey,
 	}
+}
+
+func (c *Config) resolveMediaDuration(fallback time.Duration, key string) time.Duration {
+	if !c.v.IsSet(key) {
+		return fallback
+	}
+
+	d := c.v.GetDuration(key)
+	if d > 0 {
+		return d
+	}
+
+	if l := getLogger(); l != nil {
+		l.Warnf("invalid duration %q=%v, using default %s", key, c.v.Get(key), fallback)
+	}
+
+	return fallback
+}
+
+func (c *Config) resolveMediaPositiveInt(fallback int, keys ...string) int {
+	for _, k := range keys {
+		if !c.v.IsSet(k) {
+			continue
+		}
+
+		v := c.v.GetInt(k)
+		if v > 0 {
+			return v
+		}
+
+		if l := getLogger(); l != nil {
+			l.Warnf("invalid integer %q=%v, using default %d", k, c.v.Get(k), fallback)
+		}
+
+		return fallback
+	}
+
+	return fallback
 }
 
 func (c *Config) resolveMediaByteSize(fallback int64, keys ...string) int64 {
@@ -75,9 +106,17 @@ func (c *Config) resolveMediaByteSize(fallback int64, keys ...string) int64 {
 func parseByteSize(raw any) (int64, bool) {
 	switch v := raw.(type) {
 	case int:
-		return int64(v), v > 0
+		if v <= 0 {
+			return 0, false
+		}
+
+		return int64(v), true
 	case int64:
-		return v, v > 0
+		if v <= 0 {
+			return 0, false
+		}
+
+		return v, true
 	case uint64:
 		if v == 0 || v > math.MaxInt64 {
 			return 0, false
@@ -85,7 +124,7 @@ func parseByteSize(raw any) (int64, bool) {
 
 		return int64(v), true
 	case float64:
-		if v <= 0 || math.IsNaN(v) || math.IsInf(v, 0) || v > float64(math.MaxInt64) {
+		if v < 1 || math.IsNaN(v) || math.IsInf(v, 0) || v >= float64(math.MaxInt64) || math.Trunc(v) != v {
 			return 0, false
 		}
 

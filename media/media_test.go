@@ -3,8 +3,16 @@ package media
 import (
 	"bytes"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"errors"
 	"io"
+	"math/big"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -46,7 +54,7 @@ func doTestRequest(t *testing.T, method, rawURL string, headers map[string]strin
 	return resp.StatusCode, resp.Header.Clone(), body
 }
 
-func TestSanitizeFilename(t *testing.T) {
+func TestSanitizeFilenameAndNormalizeContentType(t *testing.T) {
 	tests := []struct {
 		name        string
 		in          string
@@ -61,6 +69,7 @@ func TestSanitizeFilename(t *testing.T) {
 		{name: "leading dots and spaces", in: "  ...hidden.png  ", contentType: "image/png", want: "hidden.png"},
 		{name: "control and unsafe chars", in: "my\x00file:name*?.pdf", contentType: "application/pdf", want: "myfile_name__.pdf"},
 		{name: "extensionless with audio", in: "voice note", contentType: "audio/ogg; codecs=opus", want: "voice note.ogg"},
+		{name: "space after dot derives mime ext", in: "v1.0 final draft", contentType: "application/pdf", want: "v1.0 final draft.pdf"},
 		{name: "long filename truncated", in: strings.Repeat("a", 200) + ".png", contentType: "image/png", want: strings.Repeat("a", 116) + ".png"},
 	}
 
@@ -69,9 +78,21 @@ func TestSanitizeFilename(t *testing.T) {
 			assert.Equal(t, tc.want, SanitizeFilename(tc.in, tc.contentType))
 		})
 	}
+
+	// Oversized extension must not bypass maxSanitizedFilenameLen.
+	hugeExt := SanitizeFilename("a."+strings.Repeat("b", 300), "image/png")
+	assert.LessOrEqual(t, len(hugeExt), maxSanitizedFilenameLen)
+	assert.True(t, strings.HasSuffix(hugeExt, ".png"))
+
+	// Malformed MIME types must be rejected instead of echoed verbatim.
+	assert.Equal(t, "image/jpeg", NormalizeContentType("IMAGE/JPEG; charset=binary"))
+	assert.Equal(t, "image/jpeg", NormalizeContentType("image/jpeg; bad==param"))
+	assert.Empty(t, NormalizeContentType("not-a-mime"))
+	assert.Empty(t, NormalizeContentType("image/jpeg, text/html"))
+	assert.Empty(t, NormalizeContentType("text/html\x00; charset=utf-8"))
 }
 
-func TestSaveFileSafeAndCollisionHandling(t *testing.T) {
+func TestSaveFileSafeCollisionsAndSymlinkProtection(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "downloads")
 
 	p1, err := SaveFile(dir, "../../evil/photo.jpg", "image/jpeg", []byte("one"))
@@ -88,26 +109,32 @@ func TestSaveFileSafeAndCollisionHandling(t *testing.T) {
 
 	assert.Equal(t, os.FileMode(0o600), info.Mode().Perm())
 
+	// Pre-existing symlink at next candidate must not be followed or overwritten.
+	outside := filepath.Join(t.TempDir(), "victim.txt")
+
+	err = os.WriteFile(outside, []byte("untouched"), 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	err = os.Symlink(outside, filepath.Join(dir, "photo-1.jpg"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
 	p2, err := SaveFile(dir, "photo.jpg", "image/jpeg", []byte("two"))
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	assert.Equal(t, filepath.Join(dir, "photo-1.jpg"), p2)
+	assert.Equal(t, filepath.Join(dir, "photo-2.jpg"), p2)
 
-	b1, err := os.ReadFile(p1)
+	victimData, err := os.ReadFile(outside)
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	assert.Equal(t, []byte("one"), b1)
-
-	b2, err := os.ReadFile(p2)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	assert.Equal(t, []byte("two"), b2)
+	assert.Equal(t, []byte("untouched"), victimData)
 
 	_, err = SaveFile("", "photo.jpg", "image/jpeg", []byte("x"))
 	if err == nil {
@@ -115,7 +142,7 @@ func TestSaveFileSafeAndCollisionHandling(t *testing.T) {
 	}
 }
 
-func TestManagerServeHTTPCacheCoalescingAndRanges(t *testing.T) {
+func TestManagerServeHTTPCacheCoalescingRangesAndHead(t *testing.T) {
 	mgr := NewManager(nil)
 	defer mgr.Stop()
 
@@ -138,7 +165,7 @@ func TestManagerServeHTTPCacheCoalescingAndRanges(t *testing.T) {
 	jpegBytes := []byte("\xff\xd8\xff\xe0hello-jpeg-payload")
 
 	token, mediaURL, ok := mgr.Register("whatsapp-1", bridge.MediaEntry{
-		Filename:    "my photo.jpg",
+		Filename:    "my photo café.jpg",
 		ContentType: "image/jpeg",
 		Size:        int64(len(jpegBytes)),
 		Download: func(ctx context.Context) ([]byte, error) {
@@ -160,7 +187,7 @@ func TestManagerServeHTTPCacheCoalescingAndRanges(t *testing.T) {
 
 	assert.True(t, strings.HasPrefix(mediaURL, ts.URL+"/media/"+token+"/"))
 
-	// Two concurrent requests coalesce into one upstream download.
+	// Two concurrent requests coalesce into a single upstream fetch.
 	var wg sync.WaitGroup
 
 	bodies := make([][]byte, 2)
@@ -200,34 +227,59 @@ func TestManagerServeHTTPCacheCoalescingAndRanges(t *testing.T) {
 	}
 
 	<-started
+	time.Sleep(25 * time.Millisecond)
 	close(release)
 	wg.Wait()
 
-	if errs[0] != nil {
-		t.Fatal(errs[0])
-	}
-
-	if errs[1] != nil {
-		t.Fatal(errs[1])
+	if errs[0] != nil || errs[1] != nil {
+		t.Fatalf("concurrent fetch errors: %v, %v", errs[0], errs[1])
 	}
 
 	assert.Equal(t, int32(1), calls.Load())
 	assert.Equal(t, jpegBytes, bodies[0])
 	assert.Equal(t, jpegBytes, bodies[1])
 
-	// Subsequent request hits in-memory cache without re-downloading.
-	status, _, body := doTestRequest(t, http.MethodGet, mediaURL, nil)
+	// Subsequent GET, HEAD, and token-only path hit cache cleanly.
+	status, _, body := doTestRequest(t, http.MethodGet, ts.URL+"/media/"+token, nil)
 	assert.Equal(t, http.StatusOK, status)
 	assert.Equal(t, jpegBytes, body)
 	assert.Equal(t, int32(1), calls.Load())
 
-	// Range request (used by video/audio players) returns 206 Partial Content.
+	headStatus, _, headBody := doTestRequest(t, http.MethodHead, mediaURL, nil)
+	assert.Equal(t, http.StatusOK, headStatus)
+	assert.Empty(t, headBody)
+
+	// Range request returns 206 Partial Content.
 	rangeStatus, _, rangeBody := doTestRequest(t, http.MethodGet, mediaURL, map[string]string{"Range": "bytes=0-3"})
 	assert.Equal(t, http.StatusPartialContent, rangeStatus)
 	assert.Equal(t, jpegBytes[:4], rangeBody)
+
+	// 0-byte attachment returning (nil, nil) is cached instead of re-downloaded.
+	var emptyCalls atomic.Int32
+
+	_, emptyURL, ok := mgr.Register("whatsapp-1", bridge.MediaEntry{
+		Filename:    "empty.txt",
+		ContentType: "text/plain",
+		Download: func(context.Context) ([]byte, error) {
+			emptyCalls.Add(1)
+
+			return nil, nil
+		},
+	})
+	if !ok {
+		t.Fatal("expected empty Register to succeed")
+	}
+
+	s1, _, b1 := doTestRequest(t, http.MethodGet, emptyURL, nil)
+	s2, _, b2 := doTestRequest(t, http.MethodGet, emptyURL, nil)
+	assert.Equal(t, http.StatusOK, s1)
+	assert.Equal(t, http.StatusOK, s2)
+	assert.Empty(t, b1)
+	assert.Empty(t, b2)
+	assert.Equal(t, int32(1), emptyCalls.Load())
 }
 
-func TestManagerServeHTTPSecurityAndRevocation(t *testing.T) {
+func TestManagerServeHTTPSecurityErrorsPanicAndInFlightRevoke(t *testing.T) {
 	mgr := NewManager(nil)
 	defer mgr.Stop()
 
@@ -257,28 +309,81 @@ func TestManagerServeHTTPSecurityAndRevocation(t *testing.T) {
 	assert.Equal(t, http.StatusOK, svgStatus)
 	assert.Contains(t, svgHdr.Get("Content-Disposition"), "attachment")
 
-	// Oversized attachment returns 413 Request Entity Too Large.
+	// Unknown-size oversized attachment returns 413 and caches size so retry skips download.
+	var bigCalls atomic.Int32
+
 	_, bigURL, ok := mgr.Register("whatsapp-1", bridge.MediaEntry{
 		Filename:    "huge.bin",
 		ContentType: "application/octet-stream",
-		Download:    func(context.Context) ([]byte, error) { return bytes.Repeat([]byte("x"), 2048), nil },
+		Download: func(context.Context) ([]byte, error) {
+			bigCalls.Add(1)
+
+			return bytes.Repeat([]byte("x"), 2048), nil
+		},
 	})
 	if !ok {
 		t.Fatal("expected big Register to succeed")
 	}
 
-	bigStatus, _, _ := doTestRequest(t, http.MethodGet, bigURL, nil)
-	assert.Equal(t, http.StatusRequestEntityTooLarge, bigStatus)
+	bigStatus1, _, _ := doTestRequest(t, http.MethodGet, bigURL, nil)
+	bigStatus2, _, _ := doTestRequest(t, http.MethodGet, bigURL, nil)
+	assert.Equal(t, http.StatusRequestEntityTooLarge, bigStatus1)
+	assert.Equal(t, http.StatusRequestEntityTooLarge, bigStatus2)
+	assert.Equal(t, int32(1), bigCalls.Load())
 
-	// Disallowed method returns 405.
+	// Panic inside dlFn is recovered and mapped to 502 instead of crashing the server.
+	_, panicURL, ok := mgr.Register("whatsapp-1", bridge.MediaEntry{
+		Filename: "boom.bin",
+		Download: func(context.Context) ([]byte, error) { panic("boom") },
+	})
+	if !ok {
+		t.Fatal("expected panic Register to succeed")
+	}
+
+	panicStatus, _, _ := doTestRequest(t, http.MethodGet, panicURL, nil)
+	assert.Equal(t, http.StatusBadGateway, panicStatus)
+
+	// Disallowed method, trailing slash, nested slash, and spoofed filename return 405/404.
 	postStatus, _, _ := doTestRequest(t, http.MethodPost, svgURL, nil)
 	assert.Equal(t, http.StatusMethodNotAllowed, postStatus)
 
-	// Wrong filename segment returns 404.
-	wrongStatus, _, _ := doTestRequest(t, http.MethodGet, ts.URL+"/media/"+tok+"/spoofed.exe", nil)
-	assert.Equal(t, http.StatusNotFound, wrongStatus)
+	for _, bad := range []string{
+		ts.URL + "/media/" + tok + "/",
+		ts.URL + "/media/" + tok + "/a/b",
+		ts.URL + "/media/" + tok + "/spoofed.exe",
+	} {
+		st, _, _ := doTestRequest(t, http.MethodGet, bad, nil)
+		assert.Equal(t, http.StatusNotFound, st, bad)
+	}
 
-	// Owner revocation invalidates all tokens for that owner immediately.
+	// Revoking a single token while download is in-flight aborts it and returns 404 (not 200).
+	started := make(chan struct{})
+
+	revTok, revURL, ok := mgr.Register("whatsapp-1", bridge.MediaEntry{
+		Filename: "secret.txt",
+		Download: func(ctx context.Context) ([]byte, error) {
+			close(started)
+			<-ctx.Done()
+
+			return []byte("must-not-be-served"), nil
+		},
+	})
+	if !ok {
+		t.Fatal("expected revocable Register to succeed")
+	}
+
+	done := make(chan int, 1)
+
+	go func() {
+		st, _, _ := doTestRequest(t, http.MethodGet, revURL, nil)
+		done <- st
+	}()
+
+	<-started
+	mgr.Revoke(revTok)
+	assert.Equal(t, http.StatusNotFound, <-done)
+
+	// Owner revocation invalidates remaining tokens for that owner immediately.
 	mgr.RevokeOwner("whatsapp-1")
 
 	_, stillValid := mgr.URL(tok)
@@ -288,7 +393,7 @@ func TestManagerServeHTTPSecurityAndRevocation(t *testing.T) {
 	assert.Equal(t, http.StatusNotFound, revokedStatus)
 }
 
-func TestManagerExpiryAndEvictionAndLiveListener(t *testing.T) {
+func TestManagerExpiryEvictionFastStopAndTLS(t *testing.T) {
 	mgr := NewManager(nil)
 	defer mgr.Stop()
 
@@ -307,18 +412,18 @@ func TestManagerExpiryAndEvictionAndLiveListener(t *testing.T) {
 	assert.True(t, mgr.Enabled())
 	assert.NotEmpty(t, mgr.ListenAddr())
 
-	// Disappearing message expiry shorter than TTL is honored.
+	// SetExpiry tightens an existing token's expiry deadline.
 	expToken, expURL, ok := mgr.Register("signal-1", bridge.MediaEntry{
 		Filename:    "ephemeral.txt",
 		ContentType: "text/plain",
-		ExpiresAt:   time.Now().Add(40 * time.Millisecond),
 		Download:    func(context.Context) ([]byte, error) { return []byte("secret"), nil },
 	})
 	if !ok {
 		t.Fatal("expected ephemeral Register to succeed")
 	}
 
-	time.Sleep(60 * time.Millisecond)
+	mgr.SetExpiry(expToken, time.Now().Add(35*time.Millisecond))
+	time.Sleep(55 * time.Millisecond)
 
 	_, ok = mgr.URL(expToken)
 	assert.False(t, ok)
@@ -326,30 +431,19 @@ func TestManagerExpiryAndEvictionAndLiveListener(t *testing.T) {
 	expStatus, _, _ := doTestRequest(t, http.MethodGet, expURL, nil)
 	assert.Equal(t, http.StatusNotFound, expStatus)
 
-	// LRU entry eviction caps registry to MaxCacheEntries = 2.
-	t1, _, ok := mgr.Register("signal-1", bridge.MediaEntry{
+	// LRU entry eviction caps registry to MaxCacheEntries = 2 and byte cache <= 16.
+	t1, _, _ := mgr.Register("signal-1", bridge.MediaEntry{
 		Filename: "1.txt",
 		Download: func(context.Context) ([]byte, error) { return []byte("1111111111"), nil },
 	})
-	if !ok {
-		t.Fatal("register 1 failed")
-	}
-
-	t2, u2, ok := mgr.Register("signal-1", bridge.MediaEntry{
+	t2, u2, _ := mgr.Register("signal-1", bridge.MediaEntry{
 		Filename: "2.txt",
 		Download: func(context.Context) ([]byte, error) { return []byte("2222222222"), nil },
 	})
-	if !ok {
-		t.Fatal("register 2 failed")
-	}
-
-	t3, u3, ok := mgr.Register("signal-1", bridge.MediaEntry{
+	t3, u3, _ := mgr.Register("signal-1", bridge.MediaEntry{
 		Filename: "3.txt",
 		Download: func(context.Context) ([]byte, error) { return []byte("3333333333"), nil },
 	})
-	if !ok {
-		t.Fatal("register 3 failed")
-	}
 
 	_, ok1 := mgr.URL(t1)
 	_, ok2 := mgr.URL(t2)
@@ -359,11 +453,9 @@ func TestManagerExpiryAndEvictionAndLiveListener(t *testing.T) {
 	assert.True(t, ok2)
 	assert.True(t, ok3)
 
-	// Byte cache eviction keeps total cached bytes <= MaxCacheBytes (16).
 	s2, _, _ := doTestRequest(t, http.MethodGet, u2, nil)
-	assert.Equal(t, http.StatusOK, s2)
-
 	s3, _, _ := doTestRequest(t, http.MethodGet, u3, nil)
+	assert.Equal(t, http.StatusOK, s2)
 	assert.Equal(t, http.StatusOK, s3)
 
 	mgr.mu.Lock()
@@ -371,12 +463,100 @@ func TestManagerExpiryAndEvictionAndLiveListener(t *testing.T) {
 	mgr.mu.Unlock()
 	assert.LessOrEqual(t, cached, int64(16))
 
-	// Disabling via ApplyConfig shuts down server and clears state.
-	err = mgr.ApplyConfig(config.MediaConfig{Enabled: false}, TLSFallback{})
+	// Stop() cancels blocked downloads promptly instead of stalling httpShutdownTimeout.
+	dlStarted := make(chan struct{})
+
+	_, slowURL, ok := mgr.Register("signal-1", bridge.MediaEntry{
+		Filename: "slow.bin",
+		Download: func(ctx context.Context) ([]byte, error) {
+			close(dlStarted)
+			<-ctx.Done()
+
+			return nil, ctx.Err()
+		},
+	})
+	if !ok {
+		t.Fatal("expected slow Register to succeed")
+	}
+
+	reqDone := make(chan struct{})
+
+	go func() {
+		defer close(reqDone)
+
+		req, reqErr := http.NewRequestWithContext(context.Background(), http.MethodGet, slowURL, nil)
+		if reqErr != nil {
+			return
+		}
+
+		resp, doErr := http.DefaultClient.Do(req)
+		if doErr == nil {
+			_ = resp.Body.Close()
+		}
+	}()
+
+	<-dlStarted
+
+	stopStart := time.Now()
+
+	mgr.Stop()
+	<-reqDone
+	assert.Less(t, time.Since(stopStart), 2*time.Second)
+	assert.False(t, mgr.Enabled())
+	assert.Empty(t, mgr.ListenAddr())
+
+	// Re-enabling with TLS + LoadCertFn starts HTTPS and calls tlsCloser on Stop().
+	cert := generateSelfSignedCert(t)
+
+	var closerCalls atomic.Int32
+
+	err = mgr.ApplyConfig(config.MediaConfig{
+		Enabled: true,
+		Bind:    "127.0.0.1:0",
+		TLS:     true,
+	}, TLSFallback{
+		LoadCertFn: func(_, _ string) (func(*tls.ClientHelloInfo) (*tls.Certificate, error), func(), error) {
+			return func(*tls.ClientHelloInfo) (*tls.Certificate, error) { return &cert, nil },
+				func() { closerCalls.Add(1) },
+				nil
+		},
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	assert.False(t, mgr.Enabled())
-	assert.Empty(t, mgr.ListenAddr())
+	assert.True(t, mgr.Enabled())
+	assert.NotEmpty(t, mgr.ListenAddr())
+
+	mgr.Stop()
+	assert.Equal(t, int32(1), closerCalls.Load())
+}
+
+func generateSelfSignedCert(t *testing.T) tls.Certificate {
+	t.Helper()
+
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject:      pkix.Name{CommonName: "127.0.0.1"},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+		KeyUsage:     x509.KeyUsageKeyEncipherment | x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		IPAddresses:  []net.IP{net.ParseIP("127.0.0.1")},
+	}
+
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &priv.PublicKey, priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	return tls.Certificate{
+		Certificate: [][]byte{der},
+		PrivateKey:  priv,
+	}
 }

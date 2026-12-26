@@ -62,6 +62,7 @@ func (m *Manager) ApplyConfig(mc config.MediaConfig, tlsFallback TLSFallback) er
 	if m.srv != nil && m.srvCfg == listenCfg {
 		m.mu.Lock()
 		m.applyRegistryConfigLocked(mc, m.listenAdr)
+		m.ensureSweeperLocked()
 		m.mu.Unlock()
 
 		return nil
@@ -133,10 +134,35 @@ func (m *Manager) startServerLocked(
 
 	go func(s *http.Server, l net.Listener) {
 		serveErr := s.Serve(l)
-		if serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) && m.logger != nil {
-			m.logger.WithError(serveErr).Error("media: HTTP server exited unexpectedly")
+		if serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
+			m.handleUnexpectedServeExit(s, serveErr)
 		}
 	}(srv, ln)
+}
+
+func (m *Manager) handleUnexpectedServeExit(s *http.Server, serveErr error) {
+	if m.logger != nil {
+		m.logger.WithError(serveErr).Error("media: HTTP server exited unexpectedly")
+	}
+
+	m.srvMu.Lock()
+	defer m.srvMu.Unlock()
+
+	if m.srv != s {
+		return
+	}
+
+	m.srv = nil
+	m.listenAdr = ""
+
+	if m.tlsCloser != nil {
+		m.tlsCloser()
+		m.tlsCloser = nil
+	}
+
+	m.mu.Lock()
+	m.disableLocked()
+	m.mu.Unlock()
 }
 
 // Stop shuts down the HTTP server, cancels active downloads, and clears all cached data.
@@ -154,8 +180,12 @@ func (m *Manager) stopListenerOnlyLocked() {
 
 		cancel()
 
-		if err != nil && m.logger != nil {
-			m.logger.WithError(err).Error("media: failed to gracefully shutdown HTTP server")
+		if err != nil {
+			if m.logger != nil {
+				m.logger.WithError(err).Error("media: failed to gracefully shutdown HTTP server")
+			}
+
+			_ = m.srv.Close()
 		}
 
 		m.srv = nil
@@ -174,12 +204,13 @@ func (m *Manager) stopServerLocked() {
 		m.logger.Infof("disabling media server: shutting down HTTP server on %s", m.listenAdr)
 	}
 
-	m.stopListenerOnlyLocked()
-
+	// Cancel in-flight downloads and reject new requests before Shutdown so active
+	// ServeHTTP handlers unblock immediately instead of stalling httpShutdownTimeout.
 	m.mu.Lock()
 	m.disableLocked()
 	m.mu.Unlock()
 
+	m.stopListenerOnlyLocked()
 	m.wg.Wait()
 }
 

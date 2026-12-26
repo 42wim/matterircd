@@ -35,6 +35,7 @@ type MediaRegistrar interface {
 	Enabled() bool
 	Register(owner string, entry MediaEntry) (token, url string, ok bool)
 	URL(token string) (string, bool)
+	SetExpiry(token string, expiresAt time.Time)
 	Revoke(token string)
 	RevokeOwner(owner string)
 }
@@ -56,6 +57,7 @@ type AttachmentInfo struct {
 
 // AttachmentDownloader is optionally implemented by bridges that can list and
 // download/decrypt message attachments on demand (for /msg <bridge> download).
+// ListAttachments returns items with dense 0-based indices (0..len-1).
 type AttachmentDownloader interface {
 	ListAttachments(ctx context.Context, msgID string) ([]AttachmentInfo, error)
 	DownloadAttachment(ctx context.Context, msgID string, index int) (AttachmentInfo, []byte, error)
@@ -95,5 +97,9 @@ func DefaultMediaRegistrar() MediaRegistrar {
 // NextMediaOwnerID returns a unique session owner key for MediaRegistrar
 // registration and logout revocation.
 func NextMediaOwnerID(protocol string) string {
+	if protocol == "" {
+		protocol = "bridge"
+	}
+
 	return fmt.Sprintf("%s-%d", protocol, nextMediaOwnerSeq.Add(1))
 }

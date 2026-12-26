@@ -7,6 +7,7 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"errors"
+	"fmt"
 	"mime"
 	"net"
 	"net/http"
@@ -21,16 +22,18 @@ import (
 )
 
 const (
-	mediaPathPrefix = "/media/"
-	tokenByteLen    = 24
-	downloadTimeout = 60 * time.Second
-	sweepInterval   = time.Minute
+	mediaPathPrefix        = "/media/"
+	tokenByteLen           = 24
+	downloadTimeout        = 60 * time.Second
+	sweepInterval          = time.Minute
+	maxConcurrentDownloads = 16
 )
 
 type inFlightDownload struct {
-	done chan struct{}
-	data []byte
-	err  error
+	done   chan struct{}
+	cancel context.CancelFunc
+	data   []byte
+	err    error
 }
 
 type cachedEntry struct {
@@ -87,7 +90,8 @@ type Manager struct {
 	byteLRU  *list.List
 	owners   map[string]*ownerState
 
-	wg sync.WaitGroup
+	dlSem chan struct{}
+	wg    sync.WaitGroup
 }
 
 // NewManager creates a new disabled media Manager.
@@ -106,16 +110,23 @@ func NewManager(log *logrus.Entry) *Manager {
 		entryLRU:      list.New(),
 		byteLRU:       list.New(),
 		owners:        make(map[string]*ownerState),
+		dlSem:         make(chan struct{}, maxConcurrentDownloads),
 	}
 }
 
 // Configure updates registry limits and enabled state without binding a network
 // listener (useful for httptest-based tests and internal ApplyConfig).
 func (m *Manager) Configure(mc config.MediaConfig) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
+	m.srvMu.Lock()
+	defer m.srvMu.Unlock()
 
-	m.applyRegistryConfigLocked(mc, "")
+	m.mu.Lock()
+	m.applyRegistryConfigLocked(mc, m.listenAdr)
+	m.mu.Unlock()
+
+	if !mc.Enabled {
+		m.wg.Wait()
+	}
 }
 
 func (m *Manager) applyRegistryConfigLocked(mc config.MediaConfig, actualAddr string) {
@@ -183,6 +194,12 @@ func (m *Manager) disableLocked() {
 
 	if m.sessionCancel != nil {
 		m.sessionCancel()
+	}
+
+	for _, ce := range m.entries {
+		if ce.inFlight != nil && ce.inFlight.cancel != nil {
+			ce.inFlight.cancel()
+		}
 	}
 
 	for owner, st := range m.owners {
@@ -291,7 +308,35 @@ func (m *Manager) URL(token string) (string, bool) {
 	return m.buildURLLocked(ce.token, ce.safeName), true
 }
 
-// Revoke deletes a single registered media token and frees any cached bytes.
+// SetExpiry tightens the expiry deadline for token (or revokes it immediately
+// if expiresAt has already elapsed).
+func (m *Manager) SetExpiry(token string, expiresAt time.Time) {
+	if token == "" || expiresAt.IsZero() {
+		return
+	}
+
+	now := time.Now()
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	ce, ok := m.entries[token]
+	if !ok {
+		return
+	}
+
+	if !expiresAt.After(now) {
+		m.removeEntryLocked(ce)
+
+		return
+	}
+
+	if expiresAt.Before(ce.expiresAt) {
+		ce.expiresAt = expiresAt
+	}
+}
+
+// Revoke deletes a single registered media token and cancels/frees any active fetch or cached bytes.
 func (m *Manager) Revoke(token string) {
 	if token == "" {
 		return
@@ -347,6 +392,10 @@ func (m *Manager) ensureOwnerLocked(owner string) *ownerState {
 
 func (m *Manager) removeEntryLocked(ce *cachedEntry) {
 	delete(m.entries, ce.token)
+
+	if ce.inFlight != nil && ce.inFlight.cancel != nil {
+		ce.inFlight.cancel()
+	}
 
 	if ce.entryElem != nil {
 		m.entryLRU.Remove(ce.entryElem)
@@ -494,6 +543,12 @@ func (m *Manager) fetchForRequest(reqCtx context.Context, token, reqName string)
 	}
 
 	if ce.data != nil {
+		if int64(len(ce.data)) > m.maxSize {
+			m.mu.Unlock()
+
+			return nil, meta, http.StatusRequestEntityTooLarge, bridge.ErrAttachmentTooLarge
+		}
+
 		if ce.byteElem != nil {
 			m.byteLRU.MoveToFront(ce.byteElem)
 		}
@@ -562,9 +617,6 @@ func (m *Manager) lookupEntryLocked(token, reqName string) (*cachedEntry, serveM
 }
 
 func (m *Manager) startDownloadLocked(ce *cachedEntry) *inFlightDownload {
-	inflight := &inFlightDownload{done: make(chan struct{})}
-	ce.inFlight = inflight
-
 	parentCtx := m.sessionCtx
 	if ce.owner != "" {
 		if st, ok := m.owners[ce.owner]; ok {
@@ -572,17 +624,45 @@ func (m *Manager) startDownloadLocked(ce *cachedEntry) *inFlightDownload {
 		}
 	}
 
+	dlCtx, cancel := context.WithTimeout(parentCtx, downloadTimeout)
+	inflight := &inFlightDownload{
+		done:   make(chan struct{}),
+		cancel: cancel,
+	}
+	ce.inFlight = inflight
+
 	dlFn := ce.download
 	token := ce.token
 
 	m.wg.Go(func() {
 		defer close(inflight.done)
-
-		dlCtx, cancel := context.WithTimeout(parentCtx, downloadTimeout)
 		defer cancel()
 
-		data, err := dlFn(dlCtx)
+		var (
+			data []byte
+			err  error
+		)
 
+		defer func() {
+			if r := recover(); r != nil {
+				if m.logger != nil {
+					m.logger.Errorf("media: panic downloading attachment %q: %v", ce.safeName, r)
+				}
+
+				m.finishDownload(token, ce, inflight, nil, fmt.Errorf("download panic: %v", r))
+			}
+		}()
+
+		select {
+		case m.dlSem <- struct{}{}:
+			defer func() { <-m.dlSem }()
+		case <-dlCtx.Done():
+			m.finishDownload(token, ce, inflight, nil, dlCtx.Err())
+
+			return
+		}
+
+		data, err = dlFn(dlCtx)
 		m.finishDownload(token, ce, inflight, data, err)
 	})
 
@@ -597,6 +677,21 @@ func (m *Manager) finishDownload(token string, ce *cachedEntry, inflight *inFlig
 		ce.inFlight = nil
 	}
 
+	current, ok := m.entries[token]
+	if !m.enabled || !ok || current != ce {
+		inflight.err = bridge.ErrAttachmentNotFound
+
+		return
+	}
+
+	if time.Now().After(ce.expiresAt) {
+		m.removeEntryLocked(ce)
+
+		inflight.err = bridge.ErrAttachmentExpired
+
+		return
+	}
+
 	if err != nil {
 		inflight.err = err
 		if m.logger != nil && !errors.Is(err, context.Canceled) {
@@ -607,19 +702,17 @@ func (m *Manager) finishDownload(token string, ce *cachedEntry, inflight *inFlig
 	}
 
 	if int64(len(data)) > m.maxSize {
+		ce.size = int64(len(data))
 		inflight.err = bridge.ErrAttachmentTooLarge
 
 		return
 	}
 
-	inflight.data = data
-
-	// Cache decrypted bytes only if the entry is still registered, unexpired,
-	// and fits within the in-memory byte cache budget.
-	current, ok := m.entries[token]
-	if !ok || current != ce || time.Now().After(ce.expiresAt) {
-		return
+	if data == nil {
+		data = []byte{}
 	}
+
+	inflight.data = data
 
 	if int64(len(data)) <= m.maxCacheBytes {
 		m.clearPayloadLocked(ce)

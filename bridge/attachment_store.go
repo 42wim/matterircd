@@ -5,7 +5,7 @@ import (
 	"sync"
 	"time"
 
-	lru "github.com/hashicorp/golang-lru/v2"
+	"github.com/hashicorp/golang-lru/v2/simplelru"
 )
 
 // DefaultAttachmentStoreSize is the default per-bridge LRU capacity for
@@ -14,7 +14,12 @@ const DefaultAttachmentStoreSize = 512
 
 // StoredAttachment describes a single protocol-specific attachment handle T
 // alongside its normalized metadata and download/proxy flags.
+//
+// Set ID to a handle/content identity key (e.g. CDN ID, mxc URI + hash, or
+// refreshed file reference key) whenever handles can rotate or attachments can
+// be replaced on edit, ensuring stale HTTP tokens are not reused.
 type StoredAttachment[T any] struct {
+	ID            string
 	Filename      string
 	ContentType   string
 	Size          int64
@@ -41,14 +46,19 @@ type AttachmentStore[T any] struct {
 	protocol string
 	capacity int
 
-	ownerOnce sync.Once
-	ownerID   string
-
 	regMu sync.RWMutex
 	reg   MediaRegistrar
 
-	mu    sync.Mutex
-	cache *lru.Cache[string, *storedAttachmentEntry[T]]
+	// opMu serializes mutating operations (RegisterMessage, SetExpiry,
+	// RevokeMessage, Purge) to prevent TOCTOU races and post-Purge token
+	// resurrection without blocking concurrent List/Download calls.
+	opMu sync.Mutex
+
+	// mu guards ownerID and cache. Lock ordering: opMu -> mu; never hold mu
+	// while calling into MediaRegistrar or downloadFn.
+	mu      sync.Mutex
+	ownerID string
+	cache   *simplelru.LRU[string, *storedAttachmentEntry[T]]
 }
 
 // NewAttachmentStore creates an AttachmentStore scoped to protocol with a
@@ -58,7 +68,7 @@ func NewAttachmentStore[T any](protocol string, capacity int) *AttachmentStore[T
 		capacity = DefaultAttachmentStoreSize
 	}
 
-	cache, _ := lru.New[string, *storedAttachmentEntry[T]](capacity)
+	cache, _ := simplelru.NewLRU[string, *storedAttachmentEntry[T]](capacity, nil)
 
 	return &AttachmentStore[T]{
 		protocol: protocol,
@@ -90,26 +100,27 @@ func (s *AttachmentStore[T]) ActiveMediaRegistrar() MediaRegistrar {
 }
 
 func (s *AttachmentStore[T]) getOwnerID() string {
-	s.ownerOnce.Do(func() {
-		proto := s.protocol
-		if proto == "" {
-			proto = "bridge"
-		}
+	s.mu.Lock()
+	defer s.mu.Unlock()
 
-		s.ownerID = NextMediaOwnerID(proto)
-	})
+	if s.ownerID == "" {
+		s.ownerID = NextMediaOwnerID(s.protocol)
+	}
 
 	return s.ownerID
 }
 
-func (s *AttachmentStore[T]) ensureCacheLocked() *lru.Cache[string, *storedAttachmentEntry[T]] {
-	if s.cache == nil {
-		capSize := s.capacity
-		if capSize <= 0 {
-			capSize = DefaultAttachmentStoreSize
-		}
+func (s *AttachmentStore[T]) effectiveCapacity() int {
+	if s.capacity <= 0 {
+		return DefaultAttachmentStoreSize
+	}
 
-		s.cache, _ = lru.New[string, *storedAttachmentEntry[T]](capSize)
+	return s.capacity
+}
+
+func (s *AttachmentStore[T]) ensureCacheLocked() *simplelru.LRU[string, *storedAttachmentEntry[T]] {
+	if s.cache == nil {
+		s.cache, _ = simplelru.NewLRU[string, *storedAttachmentEntry[T]](s.effectiveCapacity(), nil)
 	}
 
 	return s.cache
@@ -121,6 +132,10 @@ func (s *AttachmentStore[T]) ensureCacheLocked() *lru.Cache[string, *storedAttac
 // HTTP server is returned in fallback so the bridge can render inline metadata
 // or its native URL. Existing live tokens for identical msgID attachments are
 // reused (e.g. across scrollback/replay) rather than minting duplicates.
+//
+// If msgID already carries a disappearing-message expiry and expiresAt is zero,
+// the existing expiry is preserved. If expiresAt is already in the past, any
+// existing entry is revoked and (nil, nil) is returned.
 func (s *AttachmentStore[T]) RegisterMessage(
 	msgID string,
 	atts []StoredAttachment[T],
@@ -131,11 +146,45 @@ func (s *AttachmentStore[T]) RegisterMessage(
 		return nil, nil
 	}
 
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+
+	prev := s.peekEntry(msgID)
+	if expiresAt.IsZero() && prev != nil && !prev.expiresAt.IsZero() {
+		expiresAt = prev.expiresAt
+	}
+
+	if !expiresAt.IsZero() && !expiresAt.After(time.Now()) {
+		s.revokeMessageLocked(msgID)
+
+		return nil, nil
+	}
+
 	reg := s.ActiveMediaRegistrar()
 	mediaEnabled := reg != nil && reg.Enabled() && downloadFn != nil
 	ownerID := s.getOwnerID()
-	prev := s.peekEntry(msgID)
 
+	items, files, fallback, reused := s.buildRegisteredItems(reg, mediaEnabled, ownerID, prev, atts, expiresAt, downloadFn)
+
+	if msgID != "" {
+		s.replaceEntryLocked(reg, msgID, &storedAttachmentEntry[T]{
+			items:     items,
+			expiresAt: expiresAt,
+		}, reused)
+	}
+
+	return files, fallback
+}
+
+func (s *AttachmentStore[T]) buildRegisteredItems(
+	reg MediaRegistrar,
+	mediaEnabled bool,
+	ownerID string,
+	prev *storedAttachmentEntry[T],
+	atts []StoredAttachment[T],
+	expiresAt time.Time,
+	downloadFn func(ctx context.Context, handle T) ([]byte, error),
+) ([]storedAttachmentItem[T], []*File, []StoredAttachment[T], map[string]struct{}) {
 	items := make([]storedAttachmentItem[T], 0, len(atts))
 
 	var (
@@ -174,14 +223,7 @@ func (s *AttachmentStore[T]) RegisterMessage(
 		items = append(items, item)
 	}
 
-	if msgID != "" {
-		s.replaceEntry(reg, msgID, &storedAttachmentEntry[T]{
-			items:     items,
-			expiresAt: expiresAt,
-		}, reused)
-	}
-
-	return files, fallback
+	return items, files, fallback, reused
 }
 
 func (s *AttachmentStore[T]) reuseOrRegisterItem(
@@ -196,10 +238,10 @@ func (s *AttachmentStore[T]) reuseOrRegisterItem(
 	if prev != nil && index < len(prev.items) {
 		p := prev.items[index]
 		if p.token != "" &&
+			p.meta.ID == att.ID &&
 			p.meta.Filename == att.Filename &&
 			p.meta.ContentType == att.ContentType &&
 			p.meta.Size == att.Size &&
-			p.meta.ProxyOverHTTP == att.ProxyOverHTTP &&
 			prev.expiresAt.Equal(expiresAt) {
 			if url, valid := reg.URL(p.token); valid {
 				return p.token, url, true
@@ -237,7 +279,7 @@ func (s *AttachmentStore[T]) peekEntry(msgID string) *storedAttachmentEntry[T] {
 	return entry
 }
 
-func (s *AttachmentStore[T]) replaceEntry(
+func (s *AttachmentStore[T]) replaceEntryLocked(
 	reg MediaRegistrar,
 	msgID string,
 	entry *storedAttachmentEntry[T],
@@ -249,13 +291,17 @@ func (s *AttachmentStore[T]) replaceEntry(
 	cache := s.ensureCacheLocked()
 
 	if prev, ok := cache.Peek(msgID); ok && prev != nil {
-		for _, it := range prev.items {
-			if it.token == "" {
-				continue
+		staleTokens = appendUnusedTokens(staleTokens, prev.items, keepTokens)
+	} else {
+		capSize := s.effectiveCapacity()
+		for cache.Len() >= capSize {
+			_, evicted, ok := cache.RemoveOldest()
+			if !ok {
+				break
 			}
 
-			if _, kept := keepTokens[it.token]; !kept {
-				staleTokens = append(staleTokens, it.token)
+			if evicted != nil {
+				staleTokens = appendUnusedTokens(staleTokens, evicted.items, keepTokens)
 			}
 		}
 	}
@@ -270,32 +316,82 @@ func (s *AttachmentStore[T]) replaceEntry(
 	}
 }
 
-// SetExpiry updates the disappearing-message expiry deadline for msgID.
-// If expiresAt is already in the past, the message's attachments are revoked.
+func appendUnusedTokens[T any](dst []string, items []storedAttachmentItem[T], keep map[string]struct{}) []string {
+	for _, it := range items {
+		if it.token == "" {
+			continue
+		}
+
+		if _, kept := keep[it.token]; !kept {
+			dst = append(dst, it.token)
+		}
+	}
+
+	return dst
+}
+
+// SetExpiry updates the disappearing-message expiry deadline for msgID and
+// propagates the tightened deadline to MediaRegistrar. If expiresAt is already
+// in the past, the message's attachments and HTTP tokens are revoked immediately.
 func (s *AttachmentStore[T]) SetExpiry(msgID string, expiresAt time.Time) {
 	if msgID == "" || expiresAt.IsZero() {
 		return
 	}
 
-	if time.Now().After(expiresAt) {
-		s.RevokeMessage(msgID)
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+
+	if !expiresAt.After(time.Now()) {
+		s.revokeMessageLocked(msgID)
 
 		return
 	}
 
+	var tokens []string
+
 	s.mu.Lock()
-	if s.cache != nil {
-		if entry, ok := s.cache.Peek(msgID); ok && entry != nil {
-			cp := *entry
-			cp.expiresAt = expiresAt
-			s.cache.Add(msgID, &cp)
+	if s.cache == nil {
+		s.mu.Unlock()
+
+		return
+	}
+
+	entry, ok := s.cache.Peek(msgID)
+	if !ok || entry == nil || (!entry.expiresAt.IsZero() && !expiresAt.Before(entry.expiresAt)) {
+		s.mu.Unlock()
+
+		return
+	}
+
+	cp := *entry
+	cp.expiresAt = expiresAt
+	s.cache.Add(msgID, &cp)
+
+	tokens = appendUnusedTokens(tokens, cp.items, nil)
+	s.mu.Unlock()
+
+	if len(tokens) > 0 {
+		if reg := s.ActiveMediaRegistrar(); reg != nil {
+			for _, tok := range tokens {
+				reg.SetExpiry(tok, expiresAt)
+			}
 		}
 	}
-	s.mu.Unlock()
 }
 
 // RevokeMessage removes msgID from the cache and revokes any registered HTTP tokens.
 func (s *AttachmentStore[T]) RevokeMessage(msgID string) {
+	if msgID == "" {
+		return
+	}
+
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+
+	s.revokeMessageLocked(msgID)
+}
+
+func (s *AttachmentStore[T]) revokeMessageLocked(msgID string) {
 	if msgID == "" {
 		return
 	}
@@ -305,11 +401,7 @@ func (s *AttachmentStore[T]) RevokeMessage(msgID string) {
 	s.mu.Lock()
 	if s.cache != nil {
 		if prev, ok := s.cache.Peek(msgID); ok && prev != nil {
-			for _, it := range prev.items {
-				if it.token != "" {
-					tokens = append(tokens, it.token)
-				}
-			}
+			tokens = appendUnusedTokens(tokens, prev.items, nil)
 
 			s.cache.Remove(msgID)
 		}
@@ -328,15 +420,20 @@ func (s *AttachmentStore[T]) RevokeMessage(msgID string) {
 // Purge clears all cached message attachments and revokes all HTTP media tokens
 // belonging to this bridge session (called on Logout).
 func (s *AttachmentStore[T]) Purge() {
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+
 	s.mu.Lock()
 	if s.cache != nil {
 		s.cache.Purge()
 	}
+
+	ownerID := s.ownerID
 	s.mu.Unlock()
 
-	if s.ownerID != "" {
+	if ownerID != "" {
 		if reg := s.ActiveMediaRegistrar(); reg != nil {
-			reg.RevokeOwner(s.ownerID)
+			reg.RevokeOwner(ownerID)
 		}
 	}
 }
@@ -347,24 +444,41 @@ func (s *AttachmentStore[T]) getEntry(msgID string) (*storedAttachmentEntry[T], 
 	}
 
 	var (
-		entry *storedAttachmentEntry[T]
-		ok    bool
+		entry         *storedAttachmentEntry[T]
+		ok            bool
+		expired       bool
+		expiredTokens []string
 	)
 
 	s.mu.Lock()
 	if s.cache != nil {
-		entry, ok = s.cache.Get(msgID)
+		if peeked, exists := s.cache.Peek(msgID); exists && peeked != nil {
+			if !peeked.expiresAt.IsZero() && !peeked.expiresAt.After(time.Now()) {
+				expired = true
+				expiredTokens = appendUnusedTokens(expiredTokens, peeked.items, nil)
+
+				s.cache.Remove(msgID)
+			} else {
+				entry, ok = s.cache.Get(msgID)
+			}
+		}
 	}
 	s.mu.Unlock()
 
-	if !ok || entry == nil || len(entry.items) == 0 {
-		return nil, ErrAttachmentNotFound
-	}
-
-	if !entry.expiresAt.IsZero() && time.Now().After(entry.expiresAt) {
-		s.RevokeMessage(msgID)
+	if expired {
+		if len(expiredTokens) > 0 {
+			if reg := s.ActiveMediaRegistrar(); reg != nil {
+				for _, tok := range expiredTokens {
+					reg.Revoke(tok)
+				}
+			}
+		}
 
 		return nil, ErrAttachmentExpired
+	}
+
+	if !ok || entry == nil || len(entry.items) == 0 {
+		return nil, ErrAttachmentNotFound
 	}
 
 	return entry, nil
