@@ -2420,8 +2420,8 @@ func CmdWho(s Server, u *User, msg *irc.Message) error {
 	for i, other := range users {
 		otherUserID := other.getUser()
 		otherNick := other.getNick()
-		otherIdent := cmp.Or(other.getIdent(), otherNick, "*")
-		otherHost := cmp.Or(other.getHost(), s.Name(), "*")
+		otherIdent := sanitizeIRCMiddleIdent(cmp.Or(other.getIdent(), otherNick, "*"))
+		otherHost := sanitizeIRCMiddleHost(cmp.Or(other.getHost(), s.Name(), "*"))
 		otherReal := other.getReal()
 
 		status := "H"
@@ -2467,6 +2467,22 @@ const (
 	RPL_WHOISSPECIAL = "320"
 )
 
+func sanitizeIRCMiddleHost(host string) string {
+	if strings.HasPrefix(host, ":") {
+		return "0" + host
+	}
+
+	return host
+}
+
+func sanitizeIRCMiddleIdent(ident string) string {
+	if strings.HasPrefix(ident, ":") {
+		return "_" + ident[1:]
+	}
+
+	return ident
+}
+
 func sanitizeIRCTrailing(s string) string {
 	if strings.IndexByte(s, '\n') < 0 && strings.IndexByte(s, '\r') < 0 && strings.IndexByte(s, '\x00') < 0 {
 		return s
@@ -2491,9 +2507,9 @@ func CmdWhois(s Server, u *User, msg *irc.Message) error {
 		myNick := u.getNick()
 		otherNick := other.getNick()
 		otherUserID := other.getUser()
-		otherIdent := cmp.Or(other.getIdent(), otherNick, "*")
+		otherIdent := sanitizeIRCMiddleIdent(cmp.Or(other.getIdent(), otherNick, "*"))
 		rawHost := other.getHost()
-		otherHost := cmp.Or(rawHost, s.Name(), "*")
+		otherHost := sanitizeIRCMiddleHost(cmp.Or(rawHost, s.Name(), "*"))
 		otherReal := other.getReal()
 		otherRoles := other.getRoles()
 		isLocalService := other.Conn == nil && rawHost == serviceName

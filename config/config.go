@@ -764,6 +764,10 @@ func (c *Config) warnConfigOptions() {
 			}
 		}
 	}
+
+	if c.v.IsSet("MessageFilter") {
+		l.Warnf("top-level MessageFilter is ignored; move it under [%s] (or [%s]) or a specific protocol section", sectionBridge, sectionCommon)
+	}
 }
 
 // BridgeDisabled reports whether the given protocol is disabled.

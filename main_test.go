@@ -12,6 +12,8 @@ import (
 	"testing"
 	"time"
 
+	bolt "go.etcd.io/bbolt"
+
 	"github.com/42wim/matterircd/config"
 	"github.com/sirupsen/logrus"
 	"github.com/spf13/pflag"
@@ -204,4 +206,105 @@ func TestResolveProtoDBFilesAndReloadWarning(t *testing.T) {
 	}
 
 	assert.Empty(t, buf.String())
+
+	// Shared default DB: a protocol disabled at startup binds to the already-opened
+	// shared DB and does not emit a false-positive restart warning when enabled later.
+	sharedCfgPath := filepath.Join(t.TempDir(), "shared.toml")
+	sharedInitial := "[bridge]\nDisable = true\n\n[mattermost]\nDisable = false\n"
+
+	err = os.WriteFile(sharedCfgPath, []byte(sharedInitial), 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	sharedCfg, err := config.Load(sharedCfgPath, pflag.NewFlagSet("test-shared", pflag.ContinueOnError))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	sharedOpened := resolveProtoDBFiles(sharedCfg.Current(), config.DefaultLastViewedSaveFile)
+	sharedBound := resolveBoundProtoDBPaths(sharedCfg.Current(), sharedOpened, config.DefaultLastViewedSaveFile)
+	assert.Equal(t, config.DefaultLastViewedSaveFile, sharedBound["msteams"])
+
+	buf.Reset()
+	setupDBReloadHook(sharedCfg, sharedBound)
+
+	err = os.WriteFile(sharedCfgPath, []byte(sharedInitial+"\n[msteams]\nDisable = false\n"), 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	err = sharedCfg.Reload()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	assert.Empty(t, buf.String())
+
+	// defaultProtoDB skips explicit nil entries for startup-disabled protocols.
+	assert.Nil(t, defaultProtoDB(map[string]*bolt.DB{"mattermost": nil, "matrix": nil}))
+}
+
+func TestOpenProtoDBsIsolationAndSharedReuse(t *testing.T) {
+	setTestMainLogger(t)
+
+	// Per-protocol {protocol} DB: disabled protocol gets explicit nil entry (never another protocol's DB).
+	dir := t.TempDir()
+	perProtoCfgPath := filepath.Join(dir, "per-proto.toml")
+	perProtoTOML := "[bridge]\nDisable = true\nLastViewedSaveFile = " +
+		"\"" + filepath.Join(dir, "lastsaved-{protocol}.db") + "\"\n\n[mattermost]\nDisable = false\n"
+
+	err := os.WriteFile(perProtoCfgPath, []byte(perProtoTOML), 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	perProtoCfg, err := config.Load(perProtoCfgPath, pflag.NewFlagSet("test-open-per-proto", pflag.ContinueOnError))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	opened, protoDBs, bound := openProtoDBs(perProtoCfg.Current(), filepath.Join(dir, "default.db"))
+	defer func() {
+		for _, db := range opened {
+			_ = db.Close()
+		}
+	}()
+
+	assert.Len(t, opened, 1)
+	assert.NotNil(t, protoDBs["mattermost"])
+	assert.Equal(t, protoDBs["mattermost"], protoDBs["default"])
+
+	teamsDB, hasTeams := protoDBs["msteams"]
+	assert.True(t, hasTeams)
+	assert.Nil(t, teamsDB)
+	assert.Empty(t, bound["msteams"])
+
+	// Shared DB: disabled protocol reuses the already-opened shared *bolt.DB.
+	sharedDir := t.TempDir()
+	sharedDBPath := filepath.Join(sharedDir, "shared.db")
+	sharedCfgPath := filepath.Join(sharedDir, "shared.toml")
+	sharedTOML := "[bridge]\nDisable = true\nLastViewedSaveFile = \"" + sharedDBPath + "\"\n\n[mattermost]\nDisable = false\n"
+
+	err = os.WriteFile(sharedCfgPath, []byte(sharedTOML), 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	sharedCfg, err := config.Load(sharedCfgPath, pflag.NewFlagSet("test-open-shared", pflag.ContinueOnError))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	sharedOpened, sharedProtoDBs, sharedBound := openProtoDBs(sharedCfg.Current(), sharedDBPath)
+	defer func() {
+		for _, db := range sharedOpened {
+			_ = db.Close()
+		}
+	}()
+
+	assert.Len(t, sharedOpened, 1)
+	assert.NotNil(t, sharedProtoDBs["mattermost"])
+	assert.Equal(t, sharedProtoDBs["mattermost"], sharedProtoDBs["msteams"])
+	assert.Equal(t, sharedDBPath, sharedBound["msteams"])
 }

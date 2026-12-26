@@ -503,4 +503,111 @@ MessageFilter = [
 		otherTeamKeys := u.replayFilterChannelKeys(t.Context(), br, &bridge.ChannelInfo{ID: "ch-other-team", Name: "alerts", TeamID: "otherteam"}, &keysBuf)
 		assert.False(t, br.BridgeConfig().MatchesMessageFilter(false, otherTeamKeys, []string{"bot"}, "spam"))
 	})
+
+	t.Run("ident@host fallback when UserInfo.Ident is empty", func(t *testing.T) {
+		tomlCfg := `[slack]
+MessageFilter = [
+  { Channel = "#alerts", User = "U12345678@slack.com", Match = "noise" },
+]
+`
+		br := &filterTestBridge{
+			replayTestBridge: replayTestBridge{protocol: serviceSlack},
+			channelNames:     map[string]string{"C1": "#alerts"},
+		}
+		u, rc, _, _ := newFilterTestUser(t, tomlCfg, br, "C1")
+
+		// Slack leaves UserInfo.Ident empty so wire ident defaults to UserInfo.User.
+		matchedSender := &bridge.UserInfo{Nick: "ci-bot", User: "U12345678", Host: "slack.com"}
+		otherSender := &bridge.UserInfo{Nick: "alice", User: "U99999999", Host: "slack.com"}
+
+		assert.True(t, u.handleChannelMessageEvent(br, 0, &bridge.ChannelMessageEvent{
+			ChannelID: "C1", ChannelType: "O", Sender: matchedSender, Text: "automated noise", MessageID: "m-ident-1", CreateAt: 1000,
+		}))
+		assert.Empty(t, rc.take())
+
+		assert.True(t, u.handleChannelMessageEvent(br, 0, &bridge.ChannelMessageEvent{
+			ChannelID: "C1", ChannelType: "O", Sender: otherSender, Text: "automated noise", MessageID: "m-ident-2", CreateAt: 1100,
+		}))
+		assert.Contains(t, rc.take(), "automated noise")
+	})
+
+	t.Run("live FileEvent evaluates MessageFilter without preceding text event", func(t *testing.T) {
+		tomlCfg := `[googlechat]
+EnableLazyJoin = true
+MessageFilter = [
+  { Channel = "#alerts", User = "noisy-bot", Match = "*" },
+  { Channel = "#alerts", User = "mixed-bot", Match = "noisy.log" },
+  { Channel = "*", User = "dm-bot", Match = "*" },
+]
+`
+		br := &filterTestBridge{
+			replayTestBridge: replayTestBridge{protocol: serviceGoogleChat},
+			channelNames:     map[string]string{"ch-alerts": "#alerts", "ch-lazy": "#alerts"},
+		}
+		u, rc, _, _ := newFilterTestUser(t, tomlCfg, br, "ch-alerts")
+
+		noisyBot := &bridge.UserInfo{Nick: "noisy-bot", User: "u-noisy", Host: "chat.google.com"}
+		mixedBot := &bridge.UserInfo{Nick: "mixed-bot", User: "u-mixed", Host: "chat.google.com"}
+		dmBot := &bridge.UserInfo{Nick: "dm-bot", User: "u-dm-bot", Host: "chat.google.com"}
+
+		// File-only upload in joined channel suppressed by Match="*".
+		assert.True(t, u.handleFileEvent(br, 0, &bridge.FileEvent{
+			ChannelID: "ch-alerts", ChannelType: "O", Sender: noisyBot, MessageID: "f-1", CreateAt: 2000,
+			Files: []*bridge.File{{Name: "dump.txt", URL: "https://example.test/dump.txt", Size: 1024}},
+		}))
+		assert.Empty(t, rc.take())
+
+		// File-only upload in unjoined channel is suppressed before lazy auto-join.
+		assert.True(t, u.handleFileEvent(br, 0, &bridge.FileEvent{
+			ChannelID: "ch-lazy", ChannelType: "O", Sender: noisyBot, MessageID: "f-2", CreateAt: 2100,
+			Files: []*bridge.File{{Name: "lazy.txt", URL: "https://example.test/lazy.txt", Size: 1024}},
+		}))
+		assert.Empty(t, rc.take())
+		assert.False(t, u.hasJoinedChannel("ch-lazy"))
+
+		// Multi-file upload filters only matching filename and delivers remaining file.
+		assert.True(t, u.handleFileEvent(br, 0, &bridge.FileEvent{
+			ChannelID: "ch-alerts", ChannelType: "O", Sender: mixedBot, MessageID: "f-3", CreateAt: 2200,
+			Files: []*bridge.File{
+				{Name: "noisy.log", URL: "https://example.test/noisy.log", Size: 1024},
+				{Name: "keep.pdf", URL: "https://example.test/keep.pdf", Size: 2048},
+			},
+		}))
+
+		out := rc.take()
+		assert.NotContains(t, out, "noisy.log")
+		assert.Contains(t, out, "keep.pdf")
+
+		// DM file-only upload matched by Channel="*" rule.
+		assert.True(t, u.handleFileEvent(br, 0, &bridge.FileEvent{
+			ChannelID: "dm-1", ChannelType: "D", Sender: dmBot, MessageID: "f-4", CreateAt: 2300,
+			Files: []*bridge.File{{Name: "secret.zip", URL: "https://example.test/secret.zip", Size: 1024}},
+		}))
+		assert.Empty(t, rc.take())
+
+		// Anchored regex against download text matches without IRC italic control bytes,
+		// and nil FileEvent returns cleanly without panicking.
+		anchorBr := &filterTestBridge{
+			replayTestBridge: replayTestBridge{protocol: serviceMatrix},
+			channelNames:     map[string]string{"!r1:home.example": "#alerts"},
+		}
+		uAnchor, rcAnchor, _, _ := newFilterTestUser(t, `[matrix]
+MessageFilter = [
+  { Channel = "#alerts", User = "@bot:other.example", Match = "^download file - https://files\\.example", Regex = true },
+]
+`, anchorBr, "!r1:home.example")
+
+		kept, allFiltered, resolvedChan := uAnchor.filterFileEventFiles(anchorBr, anchorBr.BridgeConfig(), nil, "bot")
+		assert.Nil(t, kept)
+		assert.False(t, allFiltered)
+		assert.Empty(t, resolvedChan)
+
+		assert.True(t, uAnchor.handleFileEvent(anchorBr, 0, &bridge.FileEvent{
+			ChannelID: "!r1:home.example", ChannelType: "O",
+			Sender:    &bridge.UserInfo{Nick: "bot[other.example]", User: "opaque-id", Ident: "bot", Host: "other.example"},
+			MessageID: "f-anchor-1", CreateAt: 2400,
+			Files: []*bridge.File{{Name: "artifact.bin", URL: "https://files.example/artifact.bin", Size: 1024}},
+		}))
+		assert.Empty(t, rcAnchor.take())
+	})
 }

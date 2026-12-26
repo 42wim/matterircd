@@ -1,8 +1,8 @@
 package irckit
 
 import (
+	"cmp"
 	"context"
-	"strings"
 
 	"github.com/42wim/matterircd/bridge"
 	"github.com/42wim/matterircd/config"
@@ -16,10 +16,6 @@ func appendNonEmpty(dst []string, s string) []string {
 	}
 
 	return append(dst, s)
-}
-
-func isSyntheticSystemSender(info *bridge.UserInfo) bool {
-	return info != nil && info.User == "" && strings.EqualFold(info.Nick, systemUser)
 }
 
 func filteredMsgKey(scope, msgID string) string {
@@ -79,12 +75,13 @@ func (u *User) collectFilterUserKeys(br bridge.Bridger, sender *bridge.UserInfo,
 	keys = appendNonEmpty(keys, sender.User)
 
 	proto := bridgeProtocolOf(br)
-	keys = appendNonEmpty(keys, formatLogUserHost(proto, sender.Ident, sender.Host))
+	wireIdent := effectiveLogIdent(proto, sender.Ident, sender.User)
+	keys = appendNonEmpty(keys, formatLogUserHost(proto, wireIdent, sender.Host))
 
 	if isFederatedProtocol(proto) {
 		if proto == serviceMatrix {
 			keys = appendNonEmpty(keys, sender.Username)
-			keys = appendNonEmpty(keys, matrixMXIDFromUser(sender.User))
+			keys = appendNonEmpty(keys, cmp.Or(matrixMXIDFromUser(sender.User), formatMatrixMXID(sender.Ident, sender.Host)))
 		}
 
 		return keys
@@ -110,7 +107,7 @@ func (u *User) knownServerChannelName(channelID string) (string, bool) {
 }
 
 func (u *User) matchesMessageFilter(br bridge.Bridger, brCfg *config.BridgeConfig, isDM bool, channels []string, sender *bridge.UserInfo, nick, text string) bool {
-	if isSyntheticSystemSender(sender) || !brCfg.HasMessageFilters() {
+	if isSystemSender(sender) || !brCfg.HasMessageFilters() {
 		return false
 	}
 
@@ -121,40 +118,105 @@ func (u *User) matchesMessageFilter(br bridge.Bridger, brCfg *config.BridgeConfi
 	return brCfg.MatchesMessageFilter(isDM, channels, users, text)
 }
 
-func (u *User) isFilteredChannelMessage(br bridge.Bridger, brCfg *config.BridgeConfig, event *bridge.ChannelMessageEvent, nick string) (bool, string) {
-	if event == nil || event.Event == eventChannelPurpose || isSyntheticSystemSender(event.Sender) || !brCfg.HasMessageFilters() {
+func (u *User) isFilteredTargetText(br bridge.Bridger, brCfg *config.BridgeConfig, isDM bool, channelID string, sender *bridge.UserInfo, nick, text string) (bool, string) {
+	if isSystemSender(sender) || !brCfg.HasMessageFilters() {
 		return false, ""
 	}
 
 	var userBuf [7]string
 
-	users := u.collectFilterUserKeys(br, event.Sender, nick, &userBuf)
+	users := u.collectFilterUserKeys(br, sender, nick, &userBuf)
 
-	if event.ChannelType == "D" {
-		return brCfg.MatchesMessageFilter(true, nil, users, event.Text), ""
+	if isDM {
+		return brCfg.MatchesMessageFilter(true, nil, users, text), ""
 	}
 
 	var chanBuf [2]string
 
-	channels := appendNonEmpty(chanBuf[:0], event.ChannelID)
-	srvName, hasServerChan := u.knownServerChannelName(event.ChannelID)
+	channels := appendNonEmpty(chanBuf[:0], channelID)
+	srvName, hasServerChan := u.knownServerChannelName(channelID)
 	channels = appendNonEmpty(channels, srvName)
 
-	if brCfg.MatchesMessageFilter(false, channels, users, event.Text) {
+	if brCfg.MatchesMessageFilter(false, channels, users, text) {
 		return true, srvName
 	}
 
-	if hasServerChan || br == nil || event.ChannelID == "" || !brCfg.MatchesAnyChannelFilterUserAndText(users, event.Text) {
+	if hasServerChan || br == nil || channelID == "" || !brCfg.MatchesAnyChannelFilterUserAndText(users, text) {
 		return false, ""
 	}
 
-	if chName := br.GetChannelName(u.sessionContext(), event.ChannelID); chName != "" && chName != event.ChannelID {
+	if chName := br.GetChannelName(u.sessionContext(), channelID); chName != "" && chName != channelID {
 		resolved := [1]string{chName}
 
-		return brCfg.MatchesMessageFilter(false, resolved[:], users, event.Text), chName
+		return brCfg.MatchesMessageFilter(false, resolved[:], users, text), chName
 	}
 
 	return false, ""
+}
+
+func (u *User) isFilteredChannelMessage(br bridge.Bridger, brCfg *config.BridgeConfig, event *bridge.ChannelMessageEvent, nick string) (bool, string) {
+	if event == nil || event.Event == eventChannelPurpose {
+		return false, ""
+	}
+
+	return u.isFilteredTargetText(br, brCfg, event.ChannelType == "D", event.ChannelID, event.Sender, nick, event.Text)
+}
+
+func (u *User) filterFileEventFiles(br bridge.Bridger, brCfg *config.BridgeConfig, event *bridge.FileEvent, nick string) ([]*bridge.File, bool, string) {
+	if event == nil {
+		return nil, false, ""
+	}
+
+	if isSystemSender(event.Sender) || !brCfg.HasMessageFilters() {
+		return event.Files, false, ""
+	}
+
+	isDM := event.ChannelType == "D"
+
+	var (
+		kept         []*bridge.File
+		resolvedChan string
+		nonNilCount  int
+		filteredAny  bool
+	)
+
+	for i, f := range event.Files {
+		if f == nil {
+			continue
+		}
+
+		nonNilCount++
+
+		matched, chName := u.isFilteredTargetText(br, brCfg, isDM, event.ChannelID, event.Sender, nick, formatFileDownloadText(f))
+		if matched {
+			if resolvedChan == "" {
+				resolvedChan = chName
+			}
+
+			if !filteredAny {
+				filteredAny = true
+				kept = make([]*bridge.File, 0, len(event.Files)-1)
+
+				for j := range i {
+					if event.Files[j] != nil {
+						kept = append(kept, event.Files[j])
+					}
+				}
+			}
+
+			continue
+		}
+
+		if filteredAny {
+			kept = append(kept, f)
+		}
+	}
+
+	if !filteredAny {
+		return event.Files, false, ""
+	}
+
+	return kept, nonNilCount > 0 && len(kept) == 0, resolvedChan
 }
 
 func (u *User) replayFilterChannelKeys(ctx context.Context, br bridge.Bridger, brchannel *bridge.ChannelInfo, buf *[3]string) []string {

@@ -1502,7 +1502,7 @@ func resolvePingTransport(service string, args []string) (string, string, string
 		}
 
 		return protoWS, labelWS, ""
-	case serviceMattermost, serviceSlack, serviceRocketChat, serviceSignal:
+	case serviceMattermost, serviceSlack, serviceMsTeams, serviceGoogleChat, serviceRocketChat, serviceSignal:
 		if req == protoWS {
 			return protoWS, labelWS, ""
 		}

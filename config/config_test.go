@@ -760,3 +760,14 @@ LogExcludeChannels = ["#reloaded-noise"]
 	assert.Equal(t, "ops", NormalizeLogChannelKey("# ops "))
 	assert.Empty(t, NormalizeLogChannelKey(" ### "))
 }
+
+func TestWarnTopLevelMessageFilter(t *testing.T) {
+	logBuf := captureConfigLogs(t)
+	loadTestTOML(t, `[[MessageFilter]]
+Channel = "#alerts"
+User = "bot"
+Match = "noise"
+`)
+
+	assert.Contains(t, logBuf.String(), "top-level MessageFilter is ignored")
+}

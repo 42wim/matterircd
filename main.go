@@ -42,7 +42,7 @@ var (
 	LastViewedSaveDBs map[string]*bolt.DB
 )
 
-//nolint:funlen,gocyclo
+//nolint:funlen
 func main() {
 	ourlog := logrus.New()
 	ourlog.Formatter = &prefixed.TextFormatter{
@@ -144,29 +144,8 @@ func main() {
 		}
 	}
 
-	protoFiles := resolveProtoDBFiles(rc, config.DefaultLastViewedSaveFile)
-	setupDBReloadHook(cfg, protoFiles)
-
-	openedDBs := make(map[string]*bolt.DB)
-	protoDBs := make(map[string]*bolt.DB)
-
-	for proto, filePath := range protoFiles {
-		db, ok := openedDBs[filePath]
-		if !ok {
-			var openErr error
-
-			db, openErr = bolt.Open(filePath, 0o600, &bolt.Options{Timeout: 1 * time.Second})
-			if openErr != nil {
-				logger.Fatalf("Database lock failed for %s (%s): %v", filePath, proto, openErr)
-			}
-
-			openedDBs[filePath] = db
-		}
-
-		protoDBs[proto] = db
-	}
-
-	protoDBs["default"] = defaultProtoDB(protoDBs)
+	openedDBs, protoDBs, boundFiles := openProtoDBs(rc, config.DefaultLastViewedSaveFile)
+	setupDBReloadHook(cfg, boundFiles)
 
 	defer func() {
 		for _, db := range openedDBs {
@@ -225,9 +204,49 @@ var dbProtocols = []string{
 	"googlechat", "rocketchat", "signal", "whatsapp",
 }
 
+func openProtoDBs(rc *config.RuntimeConfig, defaultFile string) (map[string]*bolt.DB, map[string]*bolt.DB, map[string]string) {
+	protoFiles := resolveProtoDBFiles(rc, defaultFile)
+	openedDBs := make(map[string]*bolt.DB)
+	protoDBs := make(map[string]*bolt.DB, len(dbProtocols)+1)
+
+	for proto, filePath := range protoFiles {
+		db, ok := openedDBs[filePath]
+		if !ok {
+			var openErr error
+
+			db, openErr = bolt.Open(filePath, 0o600, &bolt.Options{Timeout: 1 * time.Second})
+			if openErr != nil {
+				logger.Fatalf("Database lock failed for %s (%s): %v", filePath, proto, openErr)
+			}
+
+			openedDBs[filePath] = db
+		}
+
+		protoDBs[proto] = db
+	}
+
+	boundFiles := resolveBoundProtoDBPaths(rc, protoFiles, defaultFile)
+
+	for _, proto := range dbProtocols {
+		if _, ok := protoDBs[proto]; ok {
+			continue
+		}
+
+		if path := boundFiles[proto]; path != "" {
+			protoDBs[proto] = openedDBs[path]
+		} else {
+			protoDBs[proto] = nil
+		}
+	}
+
+	protoDBs["default"] = defaultProtoDB(protoDBs)
+
+	return openedDBs, protoDBs, boundFiles
+}
+
 func defaultProtoDB(protoDBs map[string]*bolt.DB) *bolt.DB {
 	for _, proto := range dbProtocols {
-		if db, ok := protoDBs[proto]; ok {
+		if db, ok := protoDBs[proto]; ok && db != nil {
 			return db
 		}
 	}
@@ -247,6 +266,36 @@ func resolveProtoDBFiles(rc *config.RuntimeConfig, defaultFile string) map[strin
 	}
 
 	return files
+}
+
+// resolveBoundProtoDBPaths maps each protocol to the startup-opened BoltDB path
+// it can safely bind to: enabled protocols bind to their opened file, and
+// startup-disabled protocols bind only if their effective path was already
+// opened by another enabled protocol (e.g., a shared LastViewedSaveFile).
+// Protocols whose per-protocol DB was not opened at startup are omitted ("").
+func resolveBoundProtoDBPaths(rc *config.RuntimeConfig, openedFiles map[string]string, defaultFile string) map[string]string {
+	openedPaths := make(map[string]struct{}, len(openedFiles))
+	bound := make(map[string]string, len(dbProtocols))
+
+	for proto, path := range openedFiles {
+		if path != "" {
+			openedPaths[path] = struct{}{}
+			bound[proto] = path
+		}
+	}
+
+	for _, proto := range dbProtocols {
+		if _, ok := bound[proto]; ok {
+			continue
+		}
+
+		target := rc.EffectiveLastViewedSaveFile(proto, defaultFile)
+		if _, alreadyOpen := openedPaths[target]; alreadyOpen {
+			bound[proto] = target
+		}
+	}
+
+	return bound
 }
 
 func setupDBReloadHook(cfg *config.Config, openedFiles map[string]string) {
