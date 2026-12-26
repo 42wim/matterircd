@@ -169,6 +169,53 @@ gops = false
 #ollama = "llama3.2"         # default for ollama/local/vllm
 
 
+##########################################
+##### MEDIA SERVER & DOWNLOAD CONFIG #####
+##########################################
+# Built-in lightweight HTTP(S) media server for lazily downloading, decrypting, and
+# serving attachments on click for supported bridges, plus local directory settings
+# for on-demand `/msg <bridge> download <msgID> [index|all]`.
+[media]
+# Enable the built-in media HTTP server (default false)
+# When enabled, bridges with media-server support emit clickable `[📥file: ...] (url)`
+# FileEvents backed by tokenized HTTP URLs instead of non-clickable fallback metadata.
+#Enabled = false
+
+# interface:port to bind the media HTTP server to (default "127.0.0.1:8080")
+# Keep on loopback (or a private VPN/Tailscale interface) unless fronted by a reverse proxy.
+#Bind = "127.0.0.1:8080"
+
+# Optional external base URL used when generating clickable media links, e.g. when behind
+# a reverse proxy or Tailscale HTTPS endpoint (default "", derived from Bind and TLS)
+#BaseURL = "https://media.example.com"
+
+# Local directory where `/msg <bridge> download <msgID> [index|all]` saves decrypted files
+# (created with mode 0700; saved files use mode 0600). Clicking HTTP URLs keeps payloads
+# strictly in memory and never writes to Dir. (default "")
+#Dir = "~/Downloads/matterircd"
+
+# Lifetime of generated media URL tokens and in-memory cached payloads (default "24h")
+# Disappearing messages with a shorter expiry are evicted at their earlier deadline.
+#TTL = "24h"
+
+# Maximum attachment size allowed for HTTP serving and `/msg <bridge> download`
+# Accepts integer bytes or binary-unit strings such as "50MB", "50MiB", "10M" (default "50MB")
+#MaxSize = "50MB"
+
+# Maximum number of active attachment tokens retained in memory (LRU evicted) (default 512)
+#MaxCacheEntries = 512
+
+# Maximum total decrypted payload bytes cached in memory across HTTP clicks (default "100MB")
+#MaxCacheBytes = "100MB"
+
+# Serve the media HTTP server directly over TLS (default false)
+# When true, uses TLSCert/TLSKey below if set, otherwise falls back to global TLSCert/TLSKey
+# or <TLSDir>/cert.pem and <TLSDir>/key.pem.
+#TLS = false
+#TLSCert = ""
+#TLSKey = ""
+
+
 ##################################
 ##### COMMON BRIDGE DEFAULTS #####
 ##################################

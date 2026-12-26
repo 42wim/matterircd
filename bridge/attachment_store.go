@@ -1,0 +1,453 @@
+package bridge
+
+import (
+	"context"
+	"sync"
+	"time"
+
+	lru "github.com/hashicorp/golang-lru/v2"
+)
+
+// DefaultAttachmentStoreSize is the default per-bridge LRU capacity for
+// cached message attachment handles.
+const DefaultAttachmentStoreSize = 512
+
+// StoredAttachment describes a single protocol-specific attachment handle T
+// alongside its normalized metadata and download/proxy flags.
+type StoredAttachment[T any] struct {
+	Filename      string
+	ContentType   string
+	Size          int64
+	Downloadable  bool
+	ProxyOverHTTP bool
+	Handle        T
+}
+
+type storedAttachmentItem[T any] struct {
+	meta  StoredAttachment[T]
+	token string
+}
+
+type storedAttachmentEntry[T any] struct {
+	items     []storedAttachmentItem[T]
+	expiresAt time.Time
+}
+
+// AttachmentStore manages bounded per-message attachment handles, media HTTP
+// server token registration/revocation, disappearing-message TTL expiry, and
+// size-guarded on-demand downloads for any chat bridge (such as Signal,
+// WhatsApp, Matrix E2EE, Telegram, or Facebook Messenger).
+type AttachmentStore[T any] struct {
+	protocol string
+	capacity int
+
+	ownerOnce sync.Once
+	ownerID   string
+
+	regMu sync.RWMutex
+	reg   MediaRegistrar
+
+	mu    sync.Mutex
+	cache *lru.Cache[string, *storedAttachmentEntry[T]]
+}
+
+// NewAttachmentStore creates an AttachmentStore scoped to protocol with a
+// bounded LRU cache of capacity entries (defaults to DefaultAttachmentStoreSize).
+func NewAttachmentStore[T any](protocol string, capacity int) *AttachmentStore[T] {
+	if capacity <= 0 {
+		capacity = DefaultAttachmentStoreSize
+	}
+
+	cache, _ := lru.New[string, *storedAttachmentEntry[T]](capacity)
+
+	return &AttachmentStore[T]{
+		protocol: protocol,
+		capacity: capacity,
+		cache:    cache,
+	}
+}
+
+// SetMediaRegistrar overrides the MediaRegistrar used by this store.
+// When unset (nil), ActiveMediaRegistrar falls back to DefaultMediaRegistrar.
+func (s *AttachmentStore[T]) SetMediaRegistrar(r MediaRegistrar) {
+	s.regMu.Lock()
+	s.reg = r
+	s.regMu.Unlock()
+}
+
+// ActiveMediaRegistrar returns the explicit registrar override if set, or the
+// process-wide DefaultMediaRegistrar.
+func (s *AttachmentStore[T]) ActiveMediaRegistrar() MediaRegistrar {
+	s.regMu.RLock()
+	r := s.reg
+	s.regMu.RUnlock()
+
+	if r != nil {
+		return r
+	}
+
+	return DefaultMediaRegistrar()
+}
+
+func (s *AttachmentStore[T]) getOwnerID() string {
+	s.ownerOnce.Do(func() {
+		proto := s.protocol
+		if proto == "" {
+			proto = "bridge"
+		}
+
+		s.ownerID = NextMediaOwnerID(proto)
+	})
+
+	return s.ownerID
+}
+
+func (s *AttachmentStore[T]) ensureCacheLocked() *lru.Cache[string, *storedAttachmentEntry[T]] {
+	if s.cache == nil {
+		capSize := s.capacity
+		if capSize <= 0 {
+			capSize = DefaultAttachmentStoreSize
+		}
+
+		s.cache, _ = lru.New[string, *storedAttachmentEntry[T]](capSize)
+	}
+
+	return s.cache
+}
+
+// RegisterMessage caches attachments for msgID and, when the media HTTP server
+// is enabled, registers downloadable attachments with ProxyOverHTTP=true to
+// return clickable bridge.File entries. Any attachment not registered with the
+// HTTP server is returned in fallback so the bridge can render inline metadata
+// or its native URL. Existing live tokens for identical msgID attachments are
+// reused (e.g. across scrollback/replay) rather than minting duplicates.
+func (s *AttachmentStore[T]) RegisterMessage(
+	msgID string,
+	atts []StoredAttachment[T],
+	expiresAt time.Time,
+	downloadFn func(ctx context.Context, handle T) ([]byte, error),
+) ([]*File, []StoredAttachment[T]) {
+	if len(atts) == 0 {
+		return nil, nil
+	}
+
+	reg := s.ActiveMediaRegistrar()
+	mediaEnabled := reg != nil && reg.Enabled() && downloadFn != nil
+	ownerID := s.getOwnerID()
+	prev := s.peekEntry(msgID)
+
+	items := make([]storedAttachmentItem[T], 0, len(atts))
+
+	var (
+		files    []*File
+		fallback []StoredAttachment[T]
+		reused   map[string]struct{}
+	)
+
+	for i, att := range atts {
+		item := storedAttachmentItem[T]{meta: att}
+
+		if mediaEnabled && att.Downloadable && att.ProxyOverHTTP {
+			token, url, ok := s.reuseOrRegisterItem(reg, ownerID, prev, i, att, expiresAt, downloadFn)
+			if ok {
+				item.token = token
+
+				if reused == nil {
+					reused = make(map[string]struct{}, len(atts))
+				}
+
+				reused[token] = struct{}{}
+
+				files = append(files, &File{
+					Name:     att.Filename,
+					Size:     att.Size,
+					URL:      url,
+					MimeType: att.ContentType,
+				})
+				items = append(items, item)
+
+				continue
+			}
+		}
+
+		fallback = append(fallback, att)
+		items = append(items, item)
+	}
+
+	if msgID != "" {
+		s.replaceEntry(reg, msgID, &storedAttachmentEntry[T]{
+			items:     items,
+			expiresAt: expiresAt,
+		}, reused)
+	}
+
+	return files, fallback
+}
+
+func (s *AttachmentStore[T]) reuseOrRegisterItem(
+	reg MediaRegistrar,
+	ownerID string,
+	prev *storedAttachmentEntry[T],
+	index int,
+	att StoredAttachment[T],
+	expiresAt time.Time,
+	downloadFn func(ctx context.Context, handle T) ([]byte, error),
+) (string, string, bool) {
+	if prev != nil && index < len(prev.items) {
+		p := prev.items[index]
+		if p.token != "" &&
+			p.meta.Filename == att.Filename &&
+			p.meta.ContentType == att.ContentType &&
+			p.meta.Size == att.Size &&
+			p.meta.ProxyOverHTTP == att.ProxyOverHTTP &&
+			prev.expiresAt.Equal(expiresAt) {
+			if url, valid := reg.URL(p.token); valid {
+				return p.token, url, true
+			}
+		}
+	}
+
+	handle := att.Handle
+
+	return reg.Register(ownerID, MediaEntry{
+		Filename:    att.Filename,
+		ContentType: att.ContentType,
+		Size:        att.Size,
+		ExpiresAt:   expiresAt,
+		Download: func(ctx context.Context) ([]byte, error) {
+			return downloadFn(ctx, handle)
+		},
+	})
+}
+
+func (s *AttachmentStore[T]) peekEntry(msgID string) *storedAttachmentEntry[T] {
+	if msgID == "" {
+		return nil
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if s.cache == nil {
+		return nil
+	}
+
+	entry, _ := s.cache.Peek(msgID)
+
+	return entry
+}
+
+func (s *AttachmentStore[T]) replaceEntry(
+	reg MediaRegistrar,
+	msgID string,
+	entry *storedAttachmentEntry[T],
+	keepTokens map[string]struct{},
+) {
+	var staleTokens []string
+
+	s.mu.Lock()
+	cache := s.ensureCacheLocked()
+
+	if prev, ok := cache.Peek(msgID); ok && prev != nil {
+		for _, it := range prev.items {
+			if it.token == "" {
+				continue
+			}
+
+			if _, kept := keepTokens[it.token]; !kept {
+				staleTokens = append(staleTokens, it.token)
+			}
+		}
+	}
+
+	cache.Add(msgID, entry)
+	s.mu.Unlock()
+
+	if reg != nil {
+		for _, tok := range staleTokens {
+			reg.Revoke(tok)
+		}
+	}
+}
+
+// SetExpiry updates the disappearing-message expiry deadline for msgID.
+// If expiresAt is already in the past, the message's attachments are revoked.
+func (s *AttachmentStore[T]) SetExpiry(msgID string, expiresAt time.Time) {
+	if msgID == "" || expiresAt.IsZero() {
+		return
+	}
+
+	if time.Now().After(expiresAt) {
+		s.RevokeMessage(msgID)
+
+		return
+	}
+
+	s.mu.Lock()
+	if s.cache != nil {
+		if entry, ok := s.cache.Peek(msgID); ok && entry != nil {
+			cp := *entry
+			cp.expiresAt = expiresAt
+			s.cache.Add(msgID, &cp)
+		}
+	}
+	s.mu.Unlock()
+}
+
+// RevokeMessage removes msgID from the cache and revokes any registered HTTP tokens.
+func (s *AttachmentStore[T]) RevokeMessage(msgID string) {
+	if msgID == "" {
+		return
+	}
+
+	var tokens []string
+
+	s.mu.Lock()
+	if s.cache != nil {
+		if prev, ok := s.cache.Peek(msgID); ok && prev != nil {
+			for _, it := range prev.items {
+				if it.token != "" {
+					tokens = append(tokens, it.token)
+				}
+			}
+
+			s.cache.Remove(msgID)
+		}
+	}
+	s.mu.Unlock()
+
+	if len(tokens) > 0 {
+		if reg := s.ActiveMediaRegistrar(); reg != nil {
+			for _, tok := range tokens {
+				reg.Revoke(tok)
+			}
+		}
+	}
+}
+
+// Purge clears all cached message attachments and revokes all HTTP media tokens
+// belonging to this bridge session (called on Logout).
+func (s *AttachmentStore[T]) Purge() {
+	s.mu.Lock()
+	if s.cache != nil {
+		s.cache.Purge()
+	}
+	s.mu.Unlock()
+
+	if s.ownerID != "" {
+		if reg := s.ActiveMediaRegistrar(); reg != nil {
+			reg.RevokeOwner(s.ownerID)
+		}
+	}
+}
+
+func (s *AttachmentStore[T]) getEntry(msgID string) (*storedAttachmentEntry[T], error) {
+	if msgID == "" {
+		return nil, ErrAttachmentNotFound
+	}
+
+	var (
+		entry *storedAttachmentEntry[T]
+		ok    bool
+	)
+
+	s.mu.Lock()
+	if s.cache != nil {
+		entry, ok = s.cache.Get(msgID)
+	}
+	s.mu.Unlock()
+
+	if !ok || entry == nil || len(entry.items) == 0 {
+		return nil, ErrAttachmentNotFound
+	}
+
+	if !entry.expiresAt.IsZero() && time.Now().After(entry.expiresAt) {
+		s.RevokeMessage(msgID)
+
+		return nil, ErrAttachmentExpired
+	}
+
+	return entry, nil
+}
+
+// List returns AttachmentInfo entries for msgID, including live HTTP URLs when
+// registered with an active MediaRegistrar.
+func (s *AttachmentStore[T]) List(msgID string) ([]AttachmentInfo, error) {
+	entry, err := s.getEntry(msgID)
+	if err != nil {
+		return nil, err
+	}
+
+	reg := s.ActiveMediaRegistrar()
+	infos := make([]AttachmentInfo, 0, len(entry.items))
+
+	for i, it := range entry.items {
+		url := ""
+		if reg != nil && it.token != "" {
+			url, _ = reg.URL(it.token)
+		}
+
+		infos = append(infos, AttachmentInfo{
+			Index:       i,
+			Filename:    it.meta.Filename,
+			ContentType: it.meta.ContentType,
+			Size:        it.meta.Size,
+			URL:         url,
+		})
+	}
+
+	return infos, nil
+}
+
+// Download validates message/index presence, expiry, downloadability, and
+// maxSize before and after invoking downloadFn.
+func (s *AttachmentStore[T]) Download(
+	ctx context.Context,
+	msgID string,
+	index int,
+	maxSize int64,
+	downloadFn func(ctx context.Context, handle T) ([]byte, error),
+) (AttachmentInfo, []byte, error) {
+	entry, err := s.getEntry(msgID)
+	if err != nil {
+		return AttachmentInfo{}, nil, err
+	}
+
+	if index < 0 || index >= len(entry.items) {
+		return AttachmentInfo{}, nil, ErrAttachmentNotFound
+	}
+
+	it := entry.items[index]
+
+	url := ""
+	if reg := s.ActiveMediaRegistrar(); reg != nil && it.token != "" {
+		url, _ = reg.URL(it.token)
+	}
+
+	info := AttachmentInfo{
+		Index:       index,
+		Filename:    it.meta.Filename,
+		ContentType: it.meta.ContentType,
+		Size:        it.meta.Size,
+		URL:         url,
+	}
+
+	if !it.meta.Downloadable || downloadFn == nil {
+		return info, nil, ErrAttachmentNotAvailable
+	}
+
+	if maxSize > 0 && it.meta.Size > maxSize {
+		return info, nil, ErrAttachmentTooLarge
+	}
+
+	data, err := downloadFn(ctx, it.meta.Handle)
+	if err != nil {
+		return info, nil, err
+	}
+
+	if maxSize > 0 && int64(len(data)) > maxSize {
+		return info, nil, ErrAttachmentTooLarge
+	}
+
+	return info, data, nil
+}

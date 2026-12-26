@@ -28,6 +28,28 @@ func getLogger() *logrus.Entry {
 	return logger.Load()
 }
 
+type MediaConfig struct {
+	Enabled         bool
+	Bind            string
+	BaseURL         string
+	Dir             string
+	TTL             time.Duration
+	MaxSize         int64
+	MaxCacheEntries int
+	MaxCacheBytes   int64
+	TLS             bool
+	TLSCert         string
+	TLSKey          string
+}
+
+const (
+	DefaultMediaBind            = "127.0.0.1:8080"
+	DefaultMediaTTL             = 24 * time.Hour
+	DefaultMediaMaxSize         = 50 * 1024 * 1024
+	DefaultMediaMaxCacheEntries = 512
+	DefaultMediaMaxCacheBytes   = 100 * 1024 * 1024
+)
+
 type AIConfig struct {
 	Enabled            bool
 	Provider           string            // "gemini" (default), "copilot", or "openai"
@@ -81,7 +103,8 @@ type reloadHook struct {
 type RuntimeConfig struct {
 	GlobalConfig
 
-	AI AIConfig
+	AI    AIConfig
+	Media MediaConfig
 
 	Mattermost MattermostConfig
 	Slack      SlackConfig
@@ -920,6 +943,8 @@ func (c *Config) buildRuntimeCfg() *RuntimeConfig {
 		MaxPostLimit:       c.getFirstInt("ai.MaxPostLimit", "ai.max_post_limit"),
 	}
 
+	mediaCfg := c.buildMediaConfig()
+
 	msgFilterCache := make(map[string]parsedMessageFilters)
 
 	mmBridge := c.buildBridgeConfig("mattermost", msgFilterCache)
@@ -993,7 +1018,8 @@ func (c *Config) buildRuntimeCfg() *RuntimeConfig {
 
 		hasCommonLastViewedSaveFile: c.v.IsSet(sectionBridge+".LastViewedSaveFile") || c.v.IsSet(sectionCommon+".LastViewedSaveFile"),
 
-		AI: aiCfg,
+		AI:    aiCfg,
+		Media: mediaCfg,
 
 		Mattermost: MattermostConfig{
 			Bridge:       mmBridge,
@@ -1117,6 +1143,10 @@ func (c *Config) AI() *AIConfig {
 	return &c.Current().AI
 }
 
+func (c *Config) Media() *MediaConfig {
+	return &c.Current().Media
+}
+
 func (c *Config) Current() *RuntimeConfig {
 	return c.current.Load()
 }
@@ -1165,6 +1195,12 @@ func setDefaults(v *viper.Viper) {
 	v.SetDefault("ServerTime", false)
 	v.SetDefault("AwayCooldown", "20m")
 	v.SetDefault("SyncAwayStatus", true)
+
+	v.SetDefault("media.Bind", DefaultMediaBind)
+	v.SetDefault("media.TTL", DefaultMediaTTL.String())
+	v.SetDefault("media.MaxSize", DefaultMediaMaxSize)
+	v.SetDefault("media.MaxCacheEntries", DefaultMediaMaxCacheEntries)
+	v.SetDefault("media.MaxCacheBytes", DefaultMediaMaxCacheBytes)
 
 	v.SetDefault("matrix.ReplaceColonChar", "[]")
 	v.SetDefault("msteams.AccountType", "auto")
@@ -1433,6 +1469,7 @@ func (c *Config) applyIncludeConfigs() error {
 	sections := [...]string{
 		"",
 		"ai",
+		"media",
 		sectionBridge,
 		sectionCommon,
 		sectionMattermost,

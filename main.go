@@ -22,7 +22,9 @@ import (
 
 	bolt "go.etcd.io/bbolt"
 
+	"github.com/42wim/matterircd/bridge"
 	"github.com/42wim/matterircd/config"
+	"github.com/42wim/matterircd/media"
 	irckit "github.com/42wim/matterircd/mm-go-irckit"
 	"github.com/google/gops/agent"
 	prefixed "github.com/matterbridge/logrus-prefixed-formatter"
@@ -111,6 +113,9 @@ func main() {
 
 	stopProfiling := setupProfilingReloadHook(cfg)
 	defer stopProfiling()
+
+	stopMedia := setupMediaReloadHook(cfg)
+	defer stopMedia()
 
 	stopGops := setupGopsReloadHook(cfg)
 	defer stopGops()
@@ -472,6 +477,40 @@ func setupProfilingReloadHook(cfg *config.Config) func() {
 		defer profMu.Unlock()
 
 		stopServerLocked()
+	}
+}
+
+func setupMediaReloadHook(cfg *config.Config) func() {
+	mgr := media.NewManager(logger)
+	bridge.SetDefaultMediaRegistrar(mgr)
+
+	loadCert := func(certPath, keyPath string) (func(*tls.ClientHelloInfo) (*tls.Certificate, error), func(), error) {
+		kpr, err := NewKeypairReloader(certPath, keyPath)
+		if err != nil {
+			return nil, nil, err
+		}
+
+		return kpr.GetCertificateFunc(), kpr.Close, nil
+	}
+
+	apply := func(rc *config.RuntimeConfig) {
+		fallback := media.TLSFallback{
+			Dir:        rc.TLSDir,
+			Cert:       rc.TLSCert,
+			Key:        rc.TLSKey,
+			LoadCertFn: loadCert,
+		}
+
+		_ = mgr.ApplyConfig(rc.Media, fallback)
+	}
+
+	apply(cfg.Current())
+	unregister := cfg.RegisterReloadHook(apply)
+
+	return func() {
+		unregister()
+		bridge.SetDefaultMediaRegistrar(nil)
+		mgr.Stop()
 	}
 }
 

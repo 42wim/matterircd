@@ -1099,13 +1099,14 @@ func details(u *User, toUser *User, args []string, service string) {
 		var (
 			createAt            int64
 			text, nick, channel string
+			files               []*bridge.File
 		)
 
 		switch e := event.Data.(type) {
 		case *bridge.ChannelMessageEvent:
-			createAt, text, nick, channel = e.CreateAt, e.Text, u.sanitizeUserNick(e.Sender), br.GetChannelName(u.ctx, e.ChannelID)
+			createAt, text, nick, channel, files = e.CreateAt, e.Text, u.sanitizeUserNick(e.Sender), br.GetChannelName(u.ctx, e.ChannelID), e.Files
 		case *bridge.DirectMessageEvent:
-			createAt, text, nick, channel = e.CreateAt, e.Text, u.sanitizeUserNick(e.Sender), br.GetChannelName(u.ctx, e.ChannelID)
+			createAt, text, nick, channel, files = e.CreateAt, e.Text, u.sanitizeUserNick(e.Sender), br.GetChannelName(u.ctx, e.ChannelID), e.Files
 		default:
 			continue
 		}
@@ -1113,16 +1114,26 @@ func details(u *User, toUser *User, args []string, service string) {
 		ts := time.Unix(0, createAt*int64(time.Millisecond)).Format("2006-01-02 15:04:05")
 		u.MsgUser(toUser, prefix+"["+ts+"] <"+nick+"> in "+channel)
 
-		textToProcess := utils.WrapMessage(text, u.maxLineLength())
+		if text != "" {
+			textToProcess := utils.WrapMessage(text, u.maxLineLength())
 
-		utils.ProcessMessageText(textToProcess, opts, func(line string) {
-			// Visually translate actions for the details view
-			if strings.HasPrefix(line, "\x01ACTION ") && strings.HasSuffix(line, "\x01") {
-				line = "* " + nick + " " + line[8:len(line)-1]
+			utils.ProcessMessageText(textToProcess, opts, func(line string) {
+				// Visually translate actions for the details view
+				if strings.HasPrefix(line, "\x01ACTION ") && strings.HasSuffix(line, "\x01") {
+					line = "* " + nick + " " + line[8:len(line)-1]
+				}
+
+				u.MsgUser(toUser, prefix+"  "+line)
+			})
+		}
+
+		for _, f := range files {
+			if f == nil {
+				continue
 			}
 
-			u.MsgUser(toUser, prefix+"  "+line)
-		})
+			u.MsgUser(toUser, prefix+"  "+formatFileDownloadMessage(f, fc))
+		}
 	}
 }
 
@@ -1995,6 +2006,7 @@ func verify(u *User, toUser *User, args []string, service string) {
 var cmds = map[string]Command{
 	"channel":          {handler: channelCmd, login: true, minParams: 2, maxParams: 3},
 	"details":          {handler: details, login: true, minParams: 1, maxParams: 1},
+	"download":         {handler: downloadAttachmentCmd, login: true, minParams: 1, maxParams: 2},
 	"header":           {handler: channelHeader, login: true, minParams: 2, maxParams: -1},
 	"lastsent":         {handler: lastsent, login: true, minParams: 0, maxParams: 0},
 	"link":             {handler: linkDevice, login: false, minParams: 0, maxParams: 3},

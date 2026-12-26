@@ -1,0 +1,99 @@
+package bridge
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"sync/atomic"
+	"time"
+)
+
+var (
+	// ErrAttachmentNotFound indicates that no attachment metadata was found for a message ID or index.
+	ErrAttachmentNotFound = errors.New("attachment not found")
+	// ErrAttachmentExpired indicates that the attachment belonged to a disappearing message whose TTL elapsed.
+	ErrAttachmentExpired = errors.New("attachment has expired")
+	// ErrAttachmentNotAvailable indicates that the attachment has no downloadable payload handle.
+	ErrAttachmentNotAvailable = errors.New("attachment is not downloadable")
+	// ErrAttachmentTooLarge indicates that an attachment exceeds the configured maximum download size.
+	ErrAttachmentTooLarge = errors.New("attachment exceeds maximum allowed size")
+)
+
+// MediaEntry describes a lazily downloadable attachment registered with the
+// built-in media HTTP server.
+type MediaEntry struct {
+	Filename    string
+	ContentType string
+	Size        int64
+	ExpiresAt   time.Time
+	Download    func(ctx context.Context) ([]byte, error)
+}
+
+// MediaRegistrar registers lazily downloadable attachments for active bridge
+// sessions and returns clickable HTTP URLs.
+type MediaRegistrar interface {
+	Enabled() bool
+	Register(owner string, entry MediaEntry) (token, url string, ok bool)
+	URL(token string) (string, bool)
+	Revoke(token string)
+	RevokeOwner(owner string)
+}
+
+// MediaAware is optionally implemented by bridges that register downloadable
+// attachments with a MediaRegistrar when the media HTTP server is active.
+type MediaAware interface {
+	SetMediaRegistrar(r MediaRegistrar)
+}
+
+// AttachmentInfo describes a downloadable attachment associated with a message.
+type AttachmentInfo struct {
+	Index       int
+	Filename    string
+	ContentType string
+	Size        int64
+	URL         string
+}
+
+// AttachmentDownloader is optionally implemented by bridges that can list and
+// download/decrypt message attachments on demand (for /msg <bridge> download).
+type AttachmentDownloader interface {
+	ListAttachments(ctx context.Context, msgID string) ([]AttachmentInfo, error)
+	DownloadAttachment(ctx context.Context, msgID string, index int) (AttachmentInfo, []byte, error)
+}
+
+type mediaRegistrarHolder struct {
+	r MediaRegistrar
+}
+
+var (
+	defaultMediaRegistrar atomic.Pointer[mediaRegistrarHolder]
+	nextMediaOwnerSeq     atomic.Uint64
+)
+
+// SetDefaultMediaRegistrar sets the process-wide MediaRegistrar used by bridges
+// unless overridden via MediaAware.SetMediaRegistrar.
+func SetDefaultMediaRegistrar(r MediaRegistrar) {
+	if r == nil {
+		defaultMediaRegistrar.Store(nil)
+
+		return
+	}
+
+	defaultMediaRegistrar.Store(&mediaRegistrarHolder{r: r})
+}
+
+// DefaultMediaRegistrar returns the process-wide MediaRegistrar, or nil if unset.
+func DefaultMediaRegistrar() MediaRegistrar {
+	h := defaultMediaRegistrar.Load()
+	if h == nil {
+		return nil
+	}
+
+	return h.r
+}
+
+// NextMediaOwnerID returns a unique session owner key for MediaRegistrar
+// registration and logout revocation.
+func NextMediaOwnerID(protocol string) string {
+	return fmt.Sprintf("%s-%d", protocol, nextMediaOwnerSeq.Add(1))
+}
