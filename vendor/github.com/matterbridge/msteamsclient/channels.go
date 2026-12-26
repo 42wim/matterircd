@@ -132,12 +132,12 @@ func (c *Client) UpdateChannels(ctx context.Context) error {
 		return errors.New("msteamsclient: not authenticated")
 	}
 
-	convs, err := c.fetchConversations(ctx, ep.ChatService)
+	convs, convsComplete, err := c.fetchConversations(ctx, ep.ChatService)
 	if err != nil {
 		return err
 	}
 
-	teams, csaChans, csaMembers := c.fetchCSATeams(ctx, ep)
+	teams, csaChans, csaMembers, csaComplete := c.fetchCSATeams(ctx, ep)
 
 	c.Users.mu.Lock()
 
@@ -164,6 +164,7 @@ func (c *Client) UpdateChannels(ctx context.Context) error {
 	}
 
 	needLastPost := c.mergeCSAChannelsLocked(convs, csaChans)
+	c.reconcileRemovedChannelsLocked(convs, csaChans, convsComplete, csaComplete)
 
 	for convID, members := range csaMembers {
 		c.setMembersLocked(convID, members)
@@ -254,6 +255,38 @@ func (c *Client) mergeCSAChannelsLocked(convs, csaChans map[string]*Conversation
 	return needLastPost
 }
 
+func isRetainedChannel(id string, conv *Conversation, convs, csaChans map[string]*Conversation, csaComplete bool) bool {
+	if _, ok := convs[id]; ok {
+		return true
+	}
+
+	if _, ok := csaChans[id]; ok {
+		return true
+	}
+
+	return conv != nil && conv.Type == ConversationChannel && !csaComplete
+}
+
+func (c *Client) reconcileRemovedChannelsLocked(convs, csaChans map[string]*Conversation, convsComplete, csaComplete bool) {
+	if !convsComplete {
+		return
+	}
+
+	for id := range c.Users.joinedChannels {
+		if !isRetainedChannel(id, c.Users.conversations[id], convs, csaChans, csaComplete) {
+			delete(c.Users.joinedChannels, id)
+		}
+	}
+
+	for id, conv := range c.Users.conversations {
+		if !isRetainedChannel(id, conv, convs, csaChans, csaComplete) {
+			delete(c.Users.conversations, id)
+			delete(c.Users.channelMembers, id)
+			delete(c.Users.channelLastViewedAt, id)
+		}
+	}
+}
+
 func (c *Client) hydrateCSALastPost(ctx context.Context, convIDs []string) {
 	if len(convIDs) == 0 {
 		return
@@ -280,8 +313,9 @@ func (c *Client) hydrateCSALastPost(ctx context.Context, convIDs []string) {
 	}
 }
 
-func (c *Client) fetchConversations(ctx context.Context, chatService string) (map[string]*Conversation, error) {
+func (c *Client) fetchConversations(ctx context.Context, chatService string) (map[string]*Conversation, bool, error) {
 	result := make(map[string]*Conversation)
+	complete := true
 	nextURL := fmt.Sprintf(
 		"%s/v1/users/ME/conversations?view=msnp24Equivalent%%7CsupportsMessageProperties&pageSize=%d&targetType=Passport%%7CSkype%%7CLync%%7CThread%%7CPSTN%%7CAgent",
 		chatService,
@@ -300,10 +334,12 @@ func (c *Client) fetchConversations(ctx context.Context, chatService string) (ma
 			if len(result) > 0 {
 				c.logger.Warnf("Partial conversation sync (%d loaded): %v", len(result), err)
 
+				complete = false
+
 				break
 			}
 
-			return nil, fmt.Errorf("msteamsclient: list conversations: %w", err)
+			return nil, false, fmt.Errorf("msteamsclient: list conversations: %w", err)
 		}
 
 		for i := range resp.Conversations {
@@ -321,22 +357,32 @@ func (c *Client) fetchConversations(ctx context.Context, chatService string) (ma
 		}
 
 		if resp.Metadata.BackwardLink == "" || resp.Metadata.BackwardLink == nextURL || len(resp.Conversations) == 0 {
+			nextURL = ""
+
 			break
 		}
 
 		nextURL = resp.Metadata.BackwardLink
 	}
 
-	return result, nil
+	if nextURL != "" {
+		complete = false
+	}
+
+	return result, complete, nil
 }
 
-func (c *Client) fetchCSATeams(ctx context.Context, ep RegionEndpoints) (map[string]*Team, map[string]*Conversation, map[string][]string) {
+func (c *Client) fetchCSATeams(ctx context.Context, ep RegionEndpoints) (map[string]*Team, map[string]*Conversation, map[string][]string, bool) {
 	teams := make(map[string]*Team)
 	channels := make(map[string]*Conversation)
 	chatMembers := make(map[string][]string)
 
-	if ep.ChatsvcAgg == "" || c.effectiveAccountType() == AccountPersonal {
-		return teams, channels, chatMembers
+	if c.effectiveAccountType() == AccountPersonal {
+		return teams, channels, chatMembers, true
+	}
+
+	if ep.ChatsvcAgg == "" {
+		return teams, channels, chatMembers, false
 	}
 
 	csaURL := ep.ChatsvcAgg + "/api/v1/teams/users/me?isPrefetch=false&enableMembershipSummary=true"
@@ -347,13 +393,13 @@ func (c *Client) fetchCSATeams(ctx context.Context, ep RegionEndpoints) (map[str
 	if err != nil {
 		c.logger.Debugf("CSA teams/users/me sync skipped or unavailable: %v", err)
 
-		return teams, channels, chatMembers
+		return teams, channels, chatMembers, false
 	}
 
 	c.collectCSATeams(resp.Teams, teams, channels)
 	c.collectCSAChatMembers(resp.Chats, chatMembers)
 
-	return teams, channels, chatMembers
+	return teams, channels, chatMembers, true
 }
 
 func (c *Client) collectCSATeams(rawTeams []rawCSATeam, teams map[string]*Team, channels map[string]*Conversation) {
