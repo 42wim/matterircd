@@ -447,6 +447,18 @@ func (w *WhatsApp) handlePostDeleted(msg *whatsappclient.Message) {
 		return
 	}
 
+	waID := post.ID
+	if post.TargetID != "" {
+		waID = post.TargetID
+	}
+
+	msgID := encodeWhatsAppID(post.ConvID, waID)
+	if msgID == "" {
+		msgID = waID
+	}
+
+	w.attachmentStore().RevokeMessage(msgID)
+
 	cp := *post
 	cp.Text = "(message deleted)"
 
@@ -583,7 +595,7 @@ func (w *WhatsApp) emitChatPost(post *whatsappclient.ChatMessage, eventType stri
 	}
 
 	parentID := w.resolveChatPostParentID(post, eventType, msgID)
-	w.dispatchChatEvent(post, sender, text, searchText, msgID, parentID, eventType, files, suppressLive)
+	w.dispatchChatEvent(post, sender, text, searchText, msgID, parentID, eventType, files, expiresAt, suppressLive)
 }
 
 func (w *WhatsApp) resolveChatPostParentID(post *whatsappclient.ChatMessage, eventType, msgID string) string {
@@ -789,10 +801,10 @@ func (w *WhatsApp) dispatchChatEvent(
 	sender *bridge.UserInfo,
 	text, searchText, msgID, parentID, eventType string,
 	files []*bridge.File,
+	expiresAt time.Time,
 	suppressLive bool,
 ) {
 	createAt := post.Timestamp
-	expiresAt := computeMessageExpiry(createAt, post.ExpiresInSeconds)
 	historyEv, liveEv, receiver, channelType := w.buildChatEvents(post, sender, text, msgID, parentID, eventType, files)
 
 	w.recordHistory(post.ConvID, eventType, historyEntry{

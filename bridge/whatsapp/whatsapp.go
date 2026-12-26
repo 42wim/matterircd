@@ -77,6 +77,7 @@ type WhatsApp struct {
 	attachments                *bridge.AttachmentStore[whatsappclient.Attachment]
 	downloadAttachmentFn       func(context.Context, whatsappclient.Attachment) ([]byte, error)
 	isAttachmentDownloadableFn func(whatsappclient.Attachment) bool
+	getCachedMessageFn         func(convID, waMsgID string) *whatsappclient.ChatMessage
 }
 
 var (
@@ -1484,6 +1485,12 @@ func (w *WhatsApp) ModifyPost(ctx context.Context, msgID, text string) error {
 			return err
 		}
 
+		delID := encodeWhatsAppID(meta.convID, meta.waMsgID)
+		if delID == "" {
+			delID = meta.waMsgID
+		}
+
+		w.attachmentStore().RevokeMessage(delID)
 		w.updateLocalHistory(meta, "(message deleted)", eventPostDeleted)
 
 		return nil

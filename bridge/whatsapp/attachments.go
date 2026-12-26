@@ -140,13 +140,58 @@ func (w *WhatsApp) resolveAttachmentMsgID(msgID string) string {
 	return cleanWhatsAppID(msgID)
 }
 
+func (w *WhatsApp) lookupCachedMessage(convID, waMsgID string) *whatsappclient.ChatMessage {
+	if w.getCachedMessageFn != nil {
+		return w.getCachedMessageFn(convID, waMsgID)
+	}
+
+	return w.getNonExpiredCachedMessage(convID, waMsgID)
+}
+
+func (w *WhatsApp) hydrateAttachmentFromCache(msgID string) bool {
+	if msgID == "" || w.isSessionClosed() {
+		return false
+	}
+
+	meta, ok := w.resolvePostMeta(msgID)
+	if !ok {
+		return false
+	}
+
+	cached := w.lookupCachedMessage(meta.convID, meta.waMsgID)
+	if cached == nil || len(cached.Attachments) == 0 {
+		return false
+	}
+
+	expiresAt := computeMessageExpiry(cached.Timestamp, cached.ExpiresInSeconds)
+	if expiresAt.IsZero() {
+		expiresAt = meta.expiresAt
+	}
+
+	files, fallback := w.registerAttachments(msgID, cached.Attachments, expiresAt)
+
+	return len(files) > 0 || len(fallback) > 0
+}
+
 // ListAttachments implements bridge.AttachmentDownloader.
 func (w *WhatsApp) ListAttachments(_ context.Context, msgID string) ([]bridge.AttachmentInfo, error) {
 	if w.isSessionClosed() {
 		return nil, bridge.ErrAttachmentNotFound
 	}
 
-	return w.attachmentStore().List(w.resolveAttachmentMsgID(msgID))
+	id := w.resolveAttachmentMsgID(msgID)
+	store := w.attachmentStore()
+
+	infos, err := store.List(id)
+	if errors.Is(err, bridge.ErrAttachmentNotFound) && w.hydrateAttachmentFromCache(id) {
+		infos, err = store.List(id)
+	}
+
+	if err != nil {
+		return nil, err
+	}
+
+	return infos, nil
 }
 
 // DownloadAttachment implements bridge.AttachmentDownloader.
@@ -155,7 +200,16 @@ func (w *WhatsApp) DownloadAttachment(ctx context.Context, msgID string, index i
 		return bridge.AttachmentInfo{}, nil, bridge.ErrAttachmentNotFound
 	}
 
-	return w.attachmentStore().Download(ctx, w.resolveAttachmentMsgID(msgID), index, w.maxMediaSize(), w.downloadAttachmentHandle)
+	id := w.resolveAttachmentMsgID(msgID)
+	store := w.attachmentStore()
+	maxSize := w.maxMediaSize()
+
+	info, data, err := store.Download(ctx, id, index, maxSize, w.downloadAttachmentHandle)
+	if errors.Is(err, bridge.ErrAttachmentNotFound) && w.hydrateAttachmentFromCache(id) {
+		info, data, err = store.Download(ctx, id, index, maxSize, w.downloadAttachmentHandle)
+	}
+
+	return info, data, err
 }
 
 var (

@@ -729,3 +729,210 @@ func TestWhatsAppAttachmentMaxSizeEnforcement(t *testing.T) {
 		t.Fatalf("expected ErrAttachmentTooLarge for actual size, got %v", err)
 	}
 }
+
+func TestWhatsAppAttachmentDeleteEmptySenderAndDMRouting(t *testing.T) {
+	w, wc := newTestWhatsApp(t)
+	wc.CacheUser(&whatsappclient.User{JID: "alice@s.whatsapp.net", ContactName: "Alice"})
+
+	mgr, baseURL := newWhatsAppTestMediaManager(t)
+	w.SetMediaRegistrar(mgr)
+
+	payload := []byte("dm-and-empty-sender")
+	w.isAttachmentDownloadableFn = func(_ whatsappclient.Attachment) bool { return true }
+	w.downloadAttachmentFn = func(_ context.Context, _ whatsappclient.Attachment) ([]byte, error) {
+		return payload, nil
+	}
+
+	// Own-DM (sender.Me && !IsSelfNote) must route FileEvent Receiver to peer.
+	w.dispatchClientMessage(&whatsappclient.Message{
+		Type: whatsappclient.EventPosted,
+		Post: &whatsappclient.ChatMessage{
+			ID:        "WA_OWN_DM",
+			ConvID:    "alice@s.whatsapp.net",
+			IsGroup:   false,
+			SenderJID: "me@s.whatsapp.net",
+			Timestamp: time.Now().UnixMilli(),
+			Attachments: []whatsappclient.Attachment{{
+				Filename:    "sent.jpg",
+				ContentType: "image/jpeg",
+				Size:        uint64(len(payload)),
+			}},
+		},
+	})
+
+	evs := drainBridgeEvents(w.eventChan)
+	if len(evs) != 1 {
+		t.Fatalf("expected 1 FileEvent for own DM, got %d", len(evs))
+	}
+
+	ownDMFile, ok := evs[0].Data.(*bridge.FileEvent)
+	if !ok {
+		t.Fatalf("expected *bridge.FileEvent, got %T", evs[0].Data)
+	}
+
+	assert.Equal(t, "D", ownDMFile.ChannelType)
+	assert.True(t, ownDMFile.Sender.Me)
+
+	if ownDMFile.Receiver == nil {
+		t.Fatal("expected non-nil peer Receiver for own DM")
+	}
+
+	assert.Equal(t, "alice@s.whatsapp.net", ownDMFile.Receiver.User)
+	assert.False(t, ownDMFile.Receiver.Me)
+
+	// Note-to-Self (sender.Me && IsSelfNote) must route FileEvent Receiver to Me.
+	w.dispatchClientMessage(&whatsappclient.Message{
+		Type: whatsappclient.EventPosted,
+		Post: &whatsappclient.ChatMessage{
+			ID:         "WA_SELF_NOTE",
+			ConvID:     "me@s.whatsapp.net",
+			IsGroup:    false,
+			IsSelfNote: true,
+			SenderJID:  "me@s.whatsapp.net",
+			Timestamp:  time.Now().UnixMilli(),
+			Attachments: []whatsappclient.Attachment{{
+				Filename:    "note.png",
+				ContentType: "image/png",
+				Size:        uint64(len(payload)),
+			}},
+		},
+	})
+
+	evs = drainBridgeEvents(w.eventChan)
+	if len(evs) != 1 {
+		t.Fatalf("expected 1 FileEvent for Note-to-Self, got %d", len(evs))
+	}
+
+	selfFile, ok := evs[0].Data.(*bridge.FileEvent)
+	if !ok {
+		t.Fatalf("expected *bridge.FileEvent, got %T", evs[0].Data)
+	}
+
+	assert.Equal(t, "D", selfFile.ChannelType)
+	assert.NotNil(t, selfFile.Receiver)
+	assert.True(t, selfFile.Receiver.Me)
+	assert.True(t, strings.HasPrefix(selfFile.Files[0].URL, baseURL+"/media/"))
+
+	// Remote EventPostDeleted with empty SenderJID must still revoke the HTTP token immediately.
+	ownDMURL := ownDMFile.Files[0].URL
+	ownDMID := encodeWhatsAppID("alice@s.whatsapp.net", "WA_OWN_DM")
+
+	w.dispatchClientMessage(&whatsappclient.Message{
+		Type: whatsappclient.EventPostDeleted,
+		Post: &whatsappclient.ChatMessage{
+			ID:        "WA_DEL_NOSENDER",
+			TargetID:  "WA_OWN_DM",
+			ConvID:    "alice@s.whatsapp.net",
+			SenderJID: "",
+			Timestamp: time.Now().UnixMilli(),
+		},
+	})
+
+	status, _, _ := doWhatsAppMediaGet(t, ownDMURL)
+	assert.Equal(t, http.StatusNotFound, status)
+
+	_, err := w.ListAttachments(context.Background(), ownDMID)
+	if !errors.Is(err, bridge.ErrAttachmentNotFound) {
+		t.Fatalf("expected ErrAttachmentNotFound after empty-sender delete, got %v", err)
+	}
+}
+
+func TestWhatsAppAttachmentHydrateFromClientMsgCache(t *testing.T) {
+	w, _ := newTestWhatsApp(t)
+
+	mgr, baseURL := newWhatsAppTestMediaManager(t)
+	w.SetMediaRegistrar(mgr)
+
+	payload := []byte("recovered-from-whatsappclient-cache")
+	w.isAttachmentDownloadableFn = func(_ whatsappclient.Attachment) bool { return true }
+	w.downloadAttachmentFn = func(_ context.Context, _ whatsappclient.Attachment) ([]byte, error) {
+		return payload, nil
+	}
+
+	const convID = "g1@g.us"
+
+	evictedID := encodeWhatsAppID(convID, "WA_EVICTED")
+	expiredID := encodeWhatsAppID(convID, "WA_EXPIRED_META")
+	textOnlyID := encodeWhatsAppID(convID, "WA_TEXT_ONLY")
+
+	w.msgMetaCache.Add(evictedID, msgMeta{
+		convID:  convID,
+		waMsgID: "WA_EVICTED",
+		isGroup: true,
+	})
+	w.msgMetaCache.Add(expiredID, msgMeta{
+		convID:    convID,
+		waMsgID:   "WA_EXPIRED_META",
+		isGroup:   true,
+		expiresAt: time.Now().Add(-time.Second),
+	})
+	w.msgMetaCache.Add(textOnlyID, msgMeta{
+		convID:  convID,
+		waMsgID: "WA_TEXT_ONLY",
+		isGroup: true,
+	})
+
+	w.getCachedMessageFn = func(cID, waID string) *whatsappclient.ChatMessage {
+		if cID != convID {
+			return nil
+		}
+
+		switch waID {
+		case "WA_EVICTED":
+			return &whatsappclient.ChatMessage{
+				ID:        waID,
+				ConvID:    cID,
+				Timestamp: time.Now().UnixMilli(),
+				Attachments: []whatsappclient.Attachment{{
+					Filename:    "archived.pdf",
+					ContentType: "application/pdf",
+					Size:        uint64(len(payload)),
+				}},
+			}
+		case "WA_TEXT_ONLY":
+			return &whatsappclient.ChatMessage{
+				ID:        waID,
+				ConvID:    cID,
+				Text:      "plain text",
+				Timestamp: time.Now().UnixMilli(),
+			}
+		default:
+			return nil
+		}
+	}
+
+	// Evicted from AttachmentStore, hydrated cleanly from client cache with fresh HTTP URL.
+	infos, err := w.ListAttachments(context.Background(), "@@"+evictedID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if len(infos) != 1 {
+		t.Fatalf("expected 1 hydrated attachment, got %d", len(infos))
+	}
+
+	assert.Equal(t, "archived.pdf", infos[0].Filename)
+	assert.True(t, strings.HasPrefix(infos[0].URL, baseURL+"/media/"), "got URL %q", infos[0].URL)
+
+	status, _, body := doWhatsAppMediaGet(t, infos[0].URL)
+	assert.Equal(t, http.StatusOK, status)
+	assert.Equal(t, payload, body)
+
+	_, got, err := w.DownloadAttachment(context.Background(), evictedID, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	assert.Equal(t, payload, got)
+
+	// Expired meta and text-only cached messages must not hydrate.
+	_, err = w.ListAttachments(context.Background(), expiredID)
+	if !errors.Is(err, bridge.ErrAttachmentNotFound) {
+		t.Fatalf("expected ErrAttachmentNotFound for expired meta, got %v", err)
+	}
+
+	_, err = w.ListAttachments(context.Background(), textOnlyID)
+	if !errors.Is(err, bridge.ErrAttachmentNotFound) {
+		t.Fatalf("expected ErrAttachmentNotFound for text-only cached message, got %v", err)
+	}
+}
