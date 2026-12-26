@@ -2252,7 +2252,7 @@ func (s *Slack) handleSlackConnectionEvent(ctx context.Context, data any) {
 
 const slackMaxUnmappedRawLogBytes = 4096
 
-var slackTokenRegexp = regexp.MustCompile(`xox[a-z]-[A-Za-z0-9._-]+`)
+var slackTokenRegexp = regexp.MustCompile(`xox[a-z]-[A-Za-z0-9._%+/=-]+`)
 
 func redactSlackTokensBytes(b []byte) []byte {
 	if !bytes.Contains(b, []byte("xox")) {
@@ -2300,8 +2300,10 @@ func extractUnmappedUserAndChannel(raw json.RawMessage) (string, string) {
 	}
 
 	var fields struct {
-		User    json.RawMessage `json:"user"`
-		Channel json.RawMessage `json:"channel"`
+		User      json.RawMessage `json:"user"`
+		UserID    json.RawMessage `json:"user_id"`
+		Channel   json.RawMessage `json:"channel"`
+		ChannelID json.RawMessage `json:"channel_id"`
 	}
 
 	err := json.Unmarshal(raw, &fields)
@@ -2309,15 +2311,34 @@ func extractUnmappedUserAndChannel(raw json.RawMessage) (string, string) {
 		return "", ""
 	}
 
-	return extractJSONStringOrID(fields.User), extractJSONStringOrID(fields.Channel)
+	userID := cmp.Or(extractJSONStringOrID(fields.User), extractJSONStringOrID(fields.UserID))
+	chanID := cmp.Or(extractJSONStringOrID(fields.Channel), extractJSONStringOrID(fields.ChannelID))
+
+	return userID, chanID
+}
+
+func (s *Slack) isLogExcludedUnmarshallingError(ev *slack.UnmarshallingErrorEvent) bool {
+	if s == nil || s.cfg == nil || ev == nil {
+		return false
+	}
+
+	brCfg := &s.cfg.Current().Slack.Bridge
+	if !brCfg.HasLogExcludeUsers() && !brCfg.HasLogExcludeChannels() {
+		return false
+	}
+
+	userID, chanID := extractUnmappedUserAndChannel(unmappedRawEvent(ev.ErrorObj))
+
+	return s.isLogExcludedUserWithCfg(brCfg, userID) || s.isLogExcludedChannelWithCfg(brCfg, chanID)
 }
 
 func (s *Slack) logSlackUnmarshallingError(log *logrus.Entry, ev *slack.UnmarshallingErrorEvent) {
-	if s != nil && ev != nil {
-		userID, chanID := extractUnmappedUserAndChannel(unmappedRawEvent(ev.ErrorObj))
-		if s.isLogExcludedUser(userID) || s.isLogExcludedChannel(chanID) {
-			return
-		}
+	if log == nil || log.Logger == nil || ev == nil || !log.Logger.IsLevelEnabled(logrus.DebugLevel) {
+		return
+	}
+
+	if s.isLogExcludedUnmarshallingError(ev) {
+		return
 	}
 
 	logSlackUnmarshallingError(log, ev)

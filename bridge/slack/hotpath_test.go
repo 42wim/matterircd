@@ -1548,8 +1548,8 @@ func TestSlackUnmappedRTMLogRedactionAndExclusions(t *testing.T) {
 	entry.Logger.SetOutput(&buf)
 	entry.Logger.SetLevel(logrus.DebugLevel)
 
-	// Redact xox[a-z]- tokens inside unmapped raw JSON payloads and error strings.
-	rawWithTokens := json.RawMessage(`{"type":"custom_auth","token":"xoxp-1234-5678-secret","bot":"xoxb-aaa-bbb","cookie":"xoxd-ccc_ddd.eee","user":"U_OK","channel":"C_OK"}`)
+	// Redact xox[a-z]- tokens (including URL-encoded and raw base64 xoxd- cookies) inside raw JSON and error strings.
+	rawWithTokens := json.RawMessage(`{"type":"custom_auth","token":"xoxp-1234-5678-secret","bot":"xoxb-aaa-bbb","cookie":"xoxd-ccc%2Bddd%2Feee%3D","raw":"xoxd-aaa+bbb/ccc=","user":"U_OK","channel":"C_OK"}`)
 	tokErr := slack.NewUnmappedError("RTM Error xoxc-inline-secret", "custom_auth", rawWithTokens)
 
 	logSlackUnmarshallingError(entry, &slack.UnmarshallingErrorEvent{ErrorObj: tokErr})
@@ -1559,9 +1559,26 @@ func TestSlackUnmappedRTMLogRedactionAndExclusions(t *testing.T) {
 	assert.NotContains(t, out, "xoxb-")
 	assert.NotContains(t, out, "xoxd-")
 	assert.NotContains(t, out, "xoxc-")
-	assert.Contains(t, out, "[REDACTED]")
+	assert.NotContains(t, out, "%2Bddd")
+	assert.NotContains(t, out, "%2Feee")
+	assert.NotContains(t, out, "bbb/ccc=")
+	assert.Contains(t, out, `"cookie":"[REDACTED]"`)
+	assert.Contains(t, out, `"raw":"[REDACTED]"`)
 
-	// Honor LogExcludeUsers and LogExcludeChannels on top-level user/channel keys (string and object forms).
+	// Redact tokens spanning the 4096-byte truncation boundary before truncating.
+	buf.Reset()
+
+	pad := strings.Repeat("a", slackMaxUnmappedRawLogBytes-30)
+	oversizedWithToken := json.RawMessage(`{"pad":"` + pad + `","d":"xoxd-boundary%2Bsecret%3D","tail":"` + strings.Repeat("z", 64) + `"}`)
+	logSlackUnmarshallingError(entry, &slack.UnmarshallingErrorEvent{
+		ErrorObj: slack.NewUnmappedError("RTM Error", "oversized_auth", oversizedWithToken),
+	})
+	assert.NotContains(t, buf.String(), "xoxd-")
+	assert.NotContains(t, buf.String(), "boundary")
+	assert.Contains(t, buf.String(), "[REDACTED]")
+	assert.Contains(t, buf.String(), "(truncated ")
+
+	// Honor LogExcludeUsers and LogExcludeChannels on top-level user/user_id and channel/channel_id keys.
 	cfg := loadTestSlackConfig(t, "[slack]\nLogExcludeUsers = [\"is-flux-bot\"]\nLogExcludeChannels = [\"#noisy\"]\n")
 	sc := slackclient.New(slackclient.Credentials{})
 	sc.UpdateChannel("C_NOISY", "noisy")
@@ -1578,8 +1595,10 @@ func TestSlackUnmappedRTMLogRedactionAndExclusions(t *testing.T) {
 
 	excludedCases := []json.RawMessage{
 		json.RawMessage(`{"type":"foo","user":"U_FLUX","channel":"C_OK"}`),
+		json.RawMessage(`{"type":"foo","user_id":"U_FLUX","channel":"C_OK"}`),
 		json.RawMessage(`{"type":"foo","user":{"id":"U_FLUX"},"channel":"C_OK"}`),
 		json.RawMessage(`{"type":"foo","user":"U_OK","channel":"C_NOISY"}`),
+		json.RawMessage(`{"type":"foo","user":"U_OK","channel_id":"C_NOISY"}`),
 		json.RawMessage(`{"type":"foo","user":"U_OK","channel":{"id":"C_NOISY"}}`),
 	}
 
@@ -1600,6 +1619,12 @@ func TestSlackUnmappedRTMLogRedactionAndExclusions(t *testing.T) {
 	s.logSlackUnmarshallingError(entry, allowedEv)
 	assert.Contains(t, buf.String(), `"type":"foo"`)
 	assert.False(t, s.isLogExcludedRTMEvent(slack.RTMEvent{Data: allowedEv}))
+
+	// Debug-disabled loggers return early without emitting output.
+	buf.Reset()
+	entry.Logger.SetLevel(logrus.InfoLevel)
+	s.logSlackUnmarshallingError(entry, allowedEv)
+	assert.Empty(t, buf.String())
 }
 
 func TestSlackPinChannelFallbackAndMembershipCaching(t *testing.T) {
@@ -1650,15 +1675,16 @@ func TestSlackPinChannelFallbackAndMembershipCaching(t *testing.T) {
 	})
 
 	sc.UpdateUser(slack.User{ID: "U_ALICE", Name: "alice"})
+	sc.UpdateUser(slack.User{ID: "U_ME", Name: "me"})
 
 	evCh := make(chan *bridge.Event, 8)
 
-	s, err := newTestSlackBridge(loadTestSlackConfig(t, "[slack]\n"), sc, evCh)
+	s, err := newTestSlackBridge(loadTestSlackConfig(t, "[slack]\nDisableShowOwnModified = true\n"), sc, evCh)
 	if err != nil {
 		t.Fatalf("newTestSlackBridge: %v", err)
 	}
 
-	// PinAddedEvent with empty ev.Item.Channel falls back to ev.Channel and populates membership cache.
+	// PinAddedEvent and PinRemovedEvent with empty ev.Item.Channel fall back to ev.Channel and populate membership cache.
 	s.handleSlackItemEvent(t.Context(), &slack.PinAddedEvent{
 		User:    "U_ALICE",
 		Channel: "C_PIN_FALLBACK",
@@ -1674,6 +1700,21 @@ func TestSlackPinChannelFallbackAndMembershipCaching(t *testing.T) {
 	assert.True(t, ok)
 	assert.Equal(t, "C_PIN_FALLBACK", pinMsg.ChannelID)
 
+	s.handleSlackItemEvent(t.Context(), &slack.PinRemovedEvent{
+		User:    "U_ALICE",
+		Channel: "C_PIN_REM_FALLBACK",
+		Item: slack.Item{
+			Message: &slack.Message{
+				Msg: slack.Msg{Text: "unpinned text", Timestamp: "1700000000.000150"},
+			},
+		},
+	})
+
+	evPinRem := <-evCh
+	pinRemMsg, ok := evPinRem.Data.(*bridge.ChannelMessageEvent)
+	assert.True(t, ok)
+	assert.Equal(t, "C_PIN_REM_FALLBACK", pinRemMsg.ChannelID)
+
 	// StarAddedEvent caches channel membership when missing.
 	s.handleSlackItemEvent(t.Context(), &slack.StarAddedEvent{
 		User: "U_ALICE",
@@ -1686,7 +1727,7 @@ func TestSlackPinChannelFallbackAndMembershipCaching(t *testing.T) {
 	})
 	<-evCh
 
-	// Deleted message caches channel membership when missing.
+	// Deleted message caches channel membership when missing, unless suppressed by DisableShowOwnModified.
 	s.handleSlackMessageDeleted(t.Context(), &slack.MessageEvent{
 		Msg: slack.Msg{
 			Channel:          "C_DEL_UNCACHED",
@@ -1700,11 +1741,26 @@ func TestSlackPinChannelFallbackAndMembershipCaching(t *testing.T) {
 	})
 	<-evCh
 
+	s.handleSlackMessageDeleted(t.Context(), &slack.MessageEvent{
+		Msg: slack.Msg{
+			Channel:          "C_DEL_OWN_SUPPRESSED",
+			SubType:          subTypeMessageDeleted,
+			DeletedTimestamp: "1700000000.000400",
+		},
+		PreviousMessage: &slack.Msg{
+			User: "U_ME",
+			Text: "own gone",
+		},
+	})
+	assert.Empty(t, evCh)
+
 	callsMu.Lock()
 	gotCalls := slices.Clone(convInfoCalls)
 	callsMu.Unlock()
 
 	assert.Contains(t, gotCalls, "C_PIN_FALLBACK")
+	assert.Contains(t, gotCalls, "C_PIN_REM_FALLBACK")
 	assert.Contains(t, gotCalls, "C_STAR_UNCACHED")
 	assert.Contains(t, gotCalls, "C_DEL_UNCACHED")
+	assert.NotContains(t, gotCalls, "C_DEL_OWN_SUPPRESSED")
 }
