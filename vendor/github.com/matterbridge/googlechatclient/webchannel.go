@@ -4,11 +4,13 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"math/big"
 	"net/http"
 	"net/url"
 	"slices"
@@ -66,11 +68,24 @@ func (c *Client) cancelActiveStream() {
 	}
 }
 
+func jitterInitialDelay(base time.Duration, jitter bool) time.Duration {
+	if !jitter || base <= 1 {
+		return base
+	}
+
+	n, err := rand.Int(rand.Reader, big.NewInt(int64(base/2)+1))
+	if err != nil {
+		return base
+	}
+
+	return base + time.Duration(n.Int64())
+}
+
 func nextWebChannelReconnectWait(sessionDur time.Duration, b *backoff.Backoff) time.Duration {
 	if sessionDur > 30*time.Second {
 		b.Reset()
 
-		return initialEventReconnectDelay
+		return jitterInitialDelay(initialEventReconnectDelay, b.Jitter)
 	}
 
 	return b.Duration()

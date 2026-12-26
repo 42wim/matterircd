@@ -13,6 +13,7 @@ import (
 	"fmt"
 	stdhtml "html"
 	"io"
+	"math/big"
 	"net"
 	"net/http"
 	"net/url"
@@ -123,11 +124,24 @@ func (c *Client) startTrouter(ctx context.Context) {
 	})
 }
 
+func jitterInitialDelay(base time.Duration, jitter bool) time.Duration {
+	if !jitter || base <= 1 {
+		return base
+	}
+
+	n, err := rand.Int(rand.Reader, big.NewInt(int64(base/2)+1))
+	if err != nil {
+		return base
+	}
+
+	return base + time.Duration(n.Int64())
+}
+
 func nextTrouterReconnectWait(sessionDur time.Duration, b *backoff.Backoff) (time.Duration, bool) {
 	if sessionDur >= trouterStableDuration {
 		b.Reset()
 
-		return trouterInitialReconnectDelay, true
+		return jitterInitialDelay(trouterInitialReconnectDelay, b.Jitter), true
 	}
 
 	return b.Duration(), false

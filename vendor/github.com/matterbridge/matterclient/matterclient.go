@@ -1359,7 +1359,7 @@ func (m *Client) wsDialer() *websocket.Dialer {
 
 	if m.Timeout > 0 {
 		dialTimeout = time.Duration(m.Timeout) * time.Second
-		handshakeTimeout = dialTimeout
+		handshakeTimeout = max(dialTimeout, defaultWSHandshakeTime)
 	}
 
 	return &websocket.Dialer{
