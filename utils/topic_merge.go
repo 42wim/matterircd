@@ -373,15 +373,7 @@ func matchMarkdownLinkSpans(raw, irc string, rawOffset, closeBracket int, pm *pa
 		return out, 0, 0, false
 	}
 
-	parenOpen := ircLinkParenFormat(opts.LinkText)
-	lf := linkFormat{
-		textOpen:   opts.LinkText,
-		textClose:  ircFormatClose(opts.LinkText),
-		urlOpen:    opts.LinkURL,
-		urlClose:   ircFormatClose(opts.LinkURL),
-		parenOpen:  parenOpen,
-		parenClose: ircFormatClose(parenOpen),
-	}
+	lf := makeLinkFormat(opts.LinkText, opts.LinkURL)
 
 	pos, ok := consumePrefix(irc, 0, lf.textOpen)
 	if !ok {

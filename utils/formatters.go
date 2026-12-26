@@ -2419,6 +2419,8 @@ func wrapIRCFormat(open, text, closeCode string) string {
 
 // FormatLink formats a label and URL using MarkdownLinkText / MarkdownLinkURL
 // IRC formatting semantics, matching Markdown links [label](url).
+// It assumes standalone or whitespace-delimited placement and does not append
+// a trailing color-reset guard for adjacent non-space text.
 func FormatLink(label, url, linkText, linkURL string) string {
 	if label == "" && url == "" {
 		return ""

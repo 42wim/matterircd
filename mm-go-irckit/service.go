@@ -1750,6 +1750,7 @@ func dispatchHistoricalEvent(u *User, br bridge.Bridger, toUser *User, event *br
 
 	suffixOnly := !brCfg.PrefixContext && brCfg.SuffixContext
 	showMulti := brCfg.ShowContextMulti
+	firstFileIdx, lastFileIdx := nonNilFileBounds(files)
 
 	for i, line := range lines {
 		if nick == systemUser && !isAction && line != "" {
@@ -1771,7 +1772,7 @@ func dispatchHistoricalEvent(u *User, br bridge.Bridger, toUser *User, event *br
 
 		currMsgID := msgID
 		currParentID := parentID
-		showContext := showMulti || (!suffixOnly && i == 0) || (suffixOnly && len(files) == 0 && i == len(lines)-1)
+		showContext := showMulti || (!suffixOnly && i == 0) || (suffixOnly && lastFileIdx == -1 && i == len(lines)-1)
 
 		if !showContext {
 			currMsgID = ""
@@ -1797,7 +1798,7 @@ func dispatchHistoricalEvent(u *User, br bridge.Bridger, toUser *User, event *br
 		fileMsg := formatFileDownloadMessage(f, fc)
 		currMsgID := msgID
 		currParentID := parentID
-		showContext := showMulti || (!suffixOnly && len(lines) == 0 && i == 0) || (suffixOnly && i == len(files)-1)
+		showContext := showMulti || (!suffixOnly && len(lines) == 0 && i == firstFileIdx) || (suffixOnly && i == lastFileIdx)
 
 		if !showContext {
 			currMsgID = ""

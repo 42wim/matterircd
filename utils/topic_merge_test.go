@@ -133,6 +133,20 @@ func TestMergeTopicEdit(t *testing.T) {
 			want:   "![](https://example.com/v2)",
 		},
 		{
+			name:   "preserves unicode image syntax when editing alt text",
+			rawOld: "![alt](https://example.com/v1)",
+			newIRC: strings.Replace(FormatTopic("![alt](https://example.com/v1)", ProcessMessageOpts{LinkText: testLinkColor, Unicode: true}), "alt", "diagram", 1),
+			opts:   ProcessMessageOpts{LinkText: testLinkColor, Unicode: true},
+			want:   "![diagram](https://example.com/v1)",
+		},
+		{
+			name:   "preserves unicode image syntax with empty MarkdownLinkText",
+			rawOld: "See ![alt](https://example.com/v1) here",
+			newIRC: strings.Replace(FormatTopic("See ![alt](https://example.com/v1) here", ProcessMessageOpts{Unicode: true}), "alt", "logo", 1),
+			opts:   ProcessMessageOpts{Unicode: true},
+			want:   "See ![logo](https://example.com/v1) here",
+		},
+		{
 			name:   "handles link label or URL matching color code digits",
 			rawOld: "[10](https://example.com/10)",
 			newIRC: strings.Replace(FormatTopic("[10](https://example.com/10)", defaultOpts), "/10", "/20", 1),

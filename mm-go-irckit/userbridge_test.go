@@ -8133,6 +8133,10 @@ func TestFormatFileDownloadFormatting(t *testing.T) {
 		assert.Equal(t, "[file: offline.pdf, 2KBytes]", formatFileDownloadText(noURLFile))
 		assert.Equal(t, "\x1f[file: offline.pdf, 2KBytes]\x1f", formatFileDownloadMessage(noURLFile, defaultFC))
 		assert.Equal(t, "\x1f[📥file: offline.pdf, 2KBytes]\x1f", formatFileDownloadMessage(noURLFile, unicodeFC))
+
+		encryptedFile := &bridge.File{Name: "secret.pdf \x1d(🔒encrypted)\x1d", URL: "https://matrix.example/m", Size: 2048}
+		assert.Equal(t, "\x1f[file: secret.pdf \x1d(🔒encrypted)\x1d, 2KBytes]\x1f\u00a0(https://matrix.example/m)", formatFileDownloadMessage(encryptedFile, defaultFC))
+		assert.Equal(t, "\x0312[📥file: secret.pdf \x1d(🔒encrypted)\x1d, 2KBytes]\x03\u00a0\x0312(\x03\x0314https://matrix.example/m\x03\x0312)\x03", formatFileDownloadMessage(encryptedFile, coloredUnicodeFC))
 	})
 
 	t.Run("live FileEvent, replay, and scrollback honor MarkdownLinkText, MarkdownLinkURL, and Unicode", func(t *testing.T) {
@@ -8207,4 +8211,154 @@ Unicode = true
 		dispatchHistoricalEvent(u, br, u, scrollEv, "", nil, false)
 		assert.Contains(t, rc.take(), want+"\r\n")
 	})
+
+	t.Run("sparse nil file entries preserve PrefixContext and SuffixContext in replay and scrollback", func(t *testing.T) {
+		alice := &bridge.UserInfo{Nick: "alice", User: "u-alice", Ident: "alice", Host: "mm.example"}
+		file := &bridge.File{Name: "report.txt", URL: "https://example.com/report.txt", Size: 1024}
+
+		// PrefixContext with leading nil entry in file-only event.
+		baseP := &replayTestBridge{protocol: serviceMattermost}
+		brP := &formatterTestBridge{replayTestBridge: baseP}
+
+		uP, rcP := newRecordingTestUserBridge(t, "[mattermost]\nPrefixContext = true\n", baseP)
+		uP.setBridgeLocked(brP)
+		brP.cfg = uP.cfg
+
+		if srv, ok := uP.Srv.(*server); ok {
+			srv.u = uP
+		}
+
+		chP := uP.Srv.Channel("ch-prefix")
+
+		err := chP.Join(uP)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		rcP.take()
+
+		prefixEv := &bridge.Event{
+			Data: &bridge.ChannelMessageEvent{
+				ChannelID:   "ch-prefix",
+				ChannelType: "O",
+				Sender:      alice,
+				MessageID:   "m-sparse-prefix",
+				CreateAt:    1700000000000,
+				Files:       []*bridge.File{nil, file},
+			},
+		}
+		baseP.getReplayEvents = func(_ context.Context, _ string, _ int64) []*bridge.Event {
+			return []*bridge.Event{prefixEv}
+		}
+
+		_, ok := uP.replayHistoryEvents(t.Context(), brP, &bridge.ChannelInfo{ID: "ch-prefix", Name: chP.String()}, 1, "test", false, false, 0)
+		assert.True(t, ok)
+		assert.Contains(t, rcP.take(), "[@@m-sparse-prefix]")
+
+		dispatchHistoricalEvent(uP, brP, uP, prefixEv, "", nil, false)
+		assert.Contains(t, rcP.take(), "[@@m-sparse-prefix]")
+
+		// SuffixContext with trailing nil entry in file-only event and all-nil files on text event.
+		baseS := &replayTestBridge{protocol: serviceMattermost}
+		brS := &formatterTestBridge{replayTestBridge: baseS}
+
+		uS, rcS := newRecordingTestUserBridge(t, "[mattermost]\nSuffixContext = true\n", baseS)
+		uS.setBridgeLocked(brS)
+		brS.cfg = uS.cfg
+
+		if srv, ok := uS.Srv.(*server); ok {
+			srv.u = uS
+		}
+
+		chS := uS.Srv.Channel("ch-suffix")
+
+		err = chS.Join(uS)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		rcS.take()
+
+		suffixFileEv := &bridge.Event{
+			Data: &bridge.ChannelMessageEvent{
+				ChannelID:   "ch-suffix",
+				ChannelType: "O",
+				Sender:      alice,
+				MessageID:   "m-sparse-suffix",
+				CreateAt:    1700000000000,
+				Files:       []*bridge.File{file, nil},
+			},
+		}
+		suffixTextEv := &bridge.Event{
+			Data: &bridge.ChannelMessageEvent{
+				ChannelID:   "ch-suffix",
+				ChannelType: "O",
+				Sender:      alice,
+				Text:        "caption only",
+				MessageID:   "m-text-nilfile",
+				CreateAt:    1700000001000,
+				Files:       []*bridge.File{nil},
+			},
+		}
+		baseS.getReplayEvents = func(_ context.Context, _ string, _ int64) []*bridge.Event {
+			return []*bridge.Event{suffixFileEv, suffixTextEv}
+		}
+
+		_, ok = uS.replayHistoryEvents(t.Context(), brS, &bridge.ChannelInfo{ID: "ch-suffix", Name: chS.String()}, 1, "test", false, false, 0)
+		assert.True(t, ok)
+
+		replayOut := rcS.take()
+		assert.Contains(t, replayOut, "[@@m-sparse-suffix]")
+		assert.Contains(t, replayOut, "[@@m-text-nilfile]")
+
+		dispatchHistoricalEvent(uS, brS, uS, suffixFileEv, "", nil, false)
+		assert.Contains(t, rcS.take(), "[@@m-sparse-suffix]")
+
+		dispatchHistoricalEvent(uS, brS, uS, suffixTextEv, "", nil, false)
+		assert.Contains(t, rcS.take(), "[@@m-text-nilfile]")
+	})
+}
+
+func TestStopSyncWorkersWaitsForWaitForLoginReadyFor(t *testing.T) {
+	br := &replayTestBridge{protocol: serviceMastodon}
+	u, _ := newTestUserBridge(t, "", br)
+
+	u.resetLoginReady()
+
+	u.eventLoopMutex.Lock()
+	u.setBridgeLocked(nil)
+	u.beginBridgeSessionLocked()
+	bridgeGen := u.bridgeSessionGen
+	u.eventLoopMutex.Unlock()
+
+	waitDone := make(chan bool, 1)
+
+	go func() {
+		_, ok := u.waitForLoginReadyFor(bridgeGen)
+		waitDone <- ok
+	}()
+
+	// Wait until waitForLoginReadyFor has entered the wait loop and registered on u.sessionWg.
+	assert.Eventually(t, func() bool {
+		u.eventLoopMutex.Lock()
+		waiting := u.loginReadyCh != nil
+		u.eventLoopMutex.Unlock()
+
+		return waiting
+	}, time.Second, time.Millisecond)
+
+	// stopSyncWorkers must wait for waitForLoginReadyFor to exit before returning,
+	// so concurrent logger replacement afterwards is race-free.
+	u.stopSyncWorkers()
+
+	l := logrus.New()
+	l.SetOutput(io.Discard)
+	SetLogger(logrus.NewEntry(l))
+
+	select {
+	case ok := <-waitDone:
+		assert.False(t, ok)
+	case <-time.After(time.Second):
+		t.Fatal("waitForLoginReadyFor did not exit after stopSyncWorkers")
+	}
 }

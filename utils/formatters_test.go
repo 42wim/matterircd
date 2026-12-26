@@ -1013,6 +1013,20 @@ func TestProcessMessageTextTables(t *testing.T) {
 			},
 		},
 		{
+			name: "unicode image inside table preserves column alignment",
+			opts: ProcessMessageOpts{DisableEmoji: true, Unicode: true, LinkText: "\x1f"},
+			input: "| Kind | Link |\n" +
+				"| --- | --- |\n" +
+				"| Logo | ![a](https://ex.io) |",
+			wantLines: []string{
+				"┌──────┬──────────────────────────────┐",
+				"│ \x02Kind\x02 │ \x02Link\x02                         │",
+				"├──────┼──────────────────────────────┤",
+				"│ Logo │ \x1f[🖼️image: a]\x1f\u00a0(https://ex.io) │",
+				"└──────┴──────────────────────────────┘",
+			},
+		},
+		{
 			name: "disable markdown bypasses table parsing",
 			opts: ProcessMessageOpts{DisableMarkdown: true, DisableEmoji: true},
 			input: "| A | B |\n" +
