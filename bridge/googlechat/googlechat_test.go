@@ -604,3 +604,121 @@ LogExcludeChannels = ["#noisy-space"]
 	assert.False(t, rebuiltLong)
 	assert.False(t, rebuiltGroup)
 }
+
+func TestGoogleChatResolveUserInfoRebuildsNamesAndEmitsUserUpdate(t *testing.T) {
+	gc := googlechatclient.New(googlechatclient.Credentials{})
+	_ = gc.Logout(t.Context())
+
+	evCh := make(chan *bridge.Event, 4)
+	g := &GoogleChat{
+		gc:        gc,
+		ctx:       t.Context(),
+		eventChan: evCh,
+		nickByID:  make(map[string]string),
+		idByNick:  make(map[string]string),
+		chanByID:  make(map[string]string),
+		idByChan:  make(map[string]string),
+	}
+	g.connected.Store(true)
+
+	// User previously fell back to user-<hash> (e.g. from an earlier empty stub).
+	const uid = "u-recovered-1"
+
+	fallbackNick := "user-" + shortHash(uid)
+
+	g.namesMu.Lock()
+	g.nickByID[uid] = fallbackNick
+	g.idByNick[fallbackNick] = uid
+	g.namesMu.Unlock()
+
+	// Client cache now receives the resolved identity (matching ResolveUsers recovery).
+	gc.CacheUser(&googlechatclient.User{
+		ID:          uid,
+		DisplayName: "Alice Example",
+		Email:       "alice@example.com",
+	})
+
+	info := g.resolveUserInfo(t.Context(), uid, "")
+	if info == nil {
+		t.Fatal("expected resolved UserInfo")
+	}
+
+	assert.Equal(t, "alice", info.Nick)
+	assert.Equal(t, "Alice Example", info.Real)
+
+	g.namesMu.RLock()
+	assert.Equal(t, "alice", g.nickByID[uid])
+	assert.Equal(t, uid, g.idByNick["alice"])
+	g.namesMu.RUnlock()
+
+	select {
+	case ev := <-evCh:
+		assert.Equal(t, "user_updated", ev.Type)
+
+		upd, ok := ev.Data.(*bridge.UserUpdateEvent)
+		if !ok || upd.User == nil {
+			t.Fatalf("unexpected UserUpdateEvent payload: %#v", ev.Data)
+		}
+
+		assert.Equal(t, "alice", upd.User.Nick)
+		assert.Equal(t, uid, upd.User.User)
+	default:
+		t.Fatal("expected user_updated event after recovering from fallback nick")
+	}
+
+	// Subsequent lookup for the already-resolved user must not emit duplicate user_updated.
+	info2 := g.resolveUserInfo(t.Context(), uid, "")
+	assert.Equal(t, "alice", info2.Nick)
+	assert.Empty(t, evCh)
+
+	// Recovering a previously uncached user (oldNick == "") also rebuilds and notifies IRC.
+	const uid2 = "u-recovered-2"
+
+	gc.CacheUser(&googlechatclient.User{
+		ID:          uid2,
+		DisplayName: "Bob Example",
+	})
+
+	infoBob := g.resolveUserInfo(t.Context(), uid2, "")
+	assert.Equal(t, "bob.example", infoBob.Nick)
+
+	select {
+	case ev := <-evCh:
+		assert.Equal(t, "user_updated", ev.Type)
+	default:
+		t.Fatal("expected user_updated event for newly recovered uncached user")
+	}
+
+	// Disconnected bridge still rebuilds names but must not emit user_updated.
+	g.connected.Store(false)
+
+	const uid3 = "u-offline-3"
+
+	gc.CacheUser(&googlechatclient.User{
+		ID:          uid3,
+		DisplayName: "Carol Example",
+	})
+
+	infoCarol := g.resolveUserInfo(t.Context(), uid3, "")
+	assert.Equal(t, "carol.example", infoCarol.Nick)
+	assert.Empty(t, evCh)
+
+	// Full eventChan must not block resolveUserInfo.
+	g.connected.Store(true)
+
+	fullCh := make(chan *bridge.Event, 1)
+	fullCh <- &bridge.Event{Type: "filler"}
+
+	g.eventChan = fullCh
+
+	const uid4 = "u-fullchan-4"
+
+	gc.CacheUser(&googlechatclient.User{
+		ID:          uid4,
+		DisplayName: "Dave Example",
+	})
+
+	infoDave := g.resolveUserInfo(t.Context(), uid4, "")
+	assert.Equal(t, "dave.example", infoDave.Nick)
+	assert.Len(t, fullCh, 1)
+}

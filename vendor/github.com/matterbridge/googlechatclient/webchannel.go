@@ -133,6 +133,7 @@ type webChannelSession struct {
 	rid        atomic.Int64
 	ofs        atomic.Int64
 	sessionID  string
+	sendMu     sync.Mutex
 	subMu      sync.Mutex
 	subscribed map[string]struct{}
 }
@@ -266,6 +267,10 @@ func (c *Client) runWebChannelSession(ctx context.Context, reconnecting bool) er
 
 	c.wg.Go(func() {
 		c.runWebChannelKeepalive(sessionCtx, cancel, sess, keepaliveErrCh)
+	})
+
+	c.wg.Go(func() {
+		c.runWebChannelWatchdog(sessionCtx, cancel, keepaliveErrCh)
 	})
 
 	streamErr := c.streamWebChannelLoop(sessionCtx, sess, keepaliveErrCh)
@@ -427,26 +432,48 @@ func (c *Client) currentCSessionID() string {
 	return c.tokenState.CSessionID
 }
 
+type webChannelHTTPError struct {
+	statusCode int
+	msg        string
+	cause      error
+}
+
+func (e *webChannelHTTPError) Error() string { return e.msg }
+func (e *webChannelHTTPError) Unwrap() error { return e.cause }
+
 func (c *Client) handleWebChannelHTTPStatus(ctx context.Context, prefix string, resp *http.Response, includeBody bool) error {
 	if isAuthHTTPResponse(resp) {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 
 		refreshErr := c.handleUnauthorized(ctx)
 		if refreshErr != nil {
-			return fmt.Errorf("%sHTTP %d (refresh failed: %w)", prefix, resp.StatusCode, refreshErr)
+			return &webChannelHTTPError{
+				statusCode: resp.StatusCode,
+				msg:        fmt.Sprintf("%sHTTP %d (refresh failed: %v)", prefix, resp.StatusCode, refreshErr),
+				cause:      refreshErr,
+			}
 		}
 
-		return fmt.Errorf("%sHTTP %d (refreshed XSRF, retrying)", prefix, resp.StatusCode)
+		return &webChannelHTTPError{
+			statusCode: resp.StatusCode,
+			msg:        fmt.Sprintf("%sHTTP %d (refreshed XSRF, retrying)", prefix, resp.StatusCode),
+		}
 	}
 
 	if resp.StatusCode >= http.StatusMultipleChoices {
 		if includeBody {
 			body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 
-			return fmt.Errorf("%sHTTP %d: %s", prefix, resp.StatusCode, truncateBody(body))
+			return &webChannelHTTPError{
+				statusCode: resp.StatusCode,
+				msg:        fmt.Sprintf("%sHTTP %d: %s", prefix, resp.StatusCode, truncateBody(body)),
+			}
 		}
 
-		return fmt.Errorf("%sHTTP %d", prefix, resp.StatusCode)
+		return &webChannelHTTPError{
+			statusCode: resp.StatusCode,
+			msg:        fmt.Sprintf("%sHTTP %d", prefix, resp.StatusCode),
+		}
 	}
 
 	return nil
@@ -635,48 +662,78 @@ func extractSIDFromInitPayload(raw string) string {
 	return ""
 }
 
-func (c *Client) sendStreamEvent(ctx context.Context, sess *webChannelSession, kind string, protoBytes []byte) error {
-	aid := sess.aid.Load()
+func marshalStreamEventPayload(protoBytes []byte) ([]byte, error) {
+	return json.Marshal(struct {
+		Data string `json:"data"`
+	}{
+		Data: base64.StdEncoding.EncodeToString(protoBytes),
+	})
+}
 
-	params := url.Values{}
-	params.Set("VER", webChannelVersion)
-	params.Set("RID", strconv.FormatInt(sess.rid.Add(1), 10))
-	params.Set("SID", sess.sid)
-	params.Set("AID", strconv.FormatInt(aid, 10))
-	params.Set("CI", "0")
-	params.Set("t", "1")
+func (c *Client) buildStreamEventRequest(ctx context.Context, sess *webChannelSession, payloadJSON []byte, aid, nextRID, nextOfs int64) (*http.Request, error) {
+	params := url.Values{
+		"VER": {webChannelVersion},
+		"RID": {strconv.FormatInt(nextRID, 10)},
+		"SID": {sess.sid},
+		"AID": {strconv.FormatInt(aid, 10)},
+		"CI":  {"0"},
+		"t":   {"1"},
+	}
 
 	if sess.sessionID != "" {
 		params.Set("csessionid", sess.sessionID)
 	}
 
-	if c.apiTraceEnabled() {
-		c.apiLogger.Tracef("webchannel send: %s (aid=%d, bytes=%d)", kind, aid, len(protoBytes))
+	form := url.Values{
+		"count":         {"1"},
+		"ofs":           {strconv.FormatInt(nextOfs, 10)},
+		"req0___data__": {string(payloadJSON)},
 	}
-
-	payloadJSON, err := json.Marshal(struct {
-		Data string `json:"data"`
-	}{
-		Data: base64.StdEncoding.EncodeToString(protoBytes),
-	})
-	if err != nil {
-		return err
-	}
-
-	form := url.Values{}
-	form.Set("count", "1")
-	form.Set("ofs", strconv.FormatInt(sess.ofs.Add(1)-1, 10))
-	form.Set("req0___data__", string(payloadJSON))
 
 	targetURL := c.chatBaseURL() + "/webchannel/events_encoded?" + params.Encode()
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, targetURL, strings.NewReader(form.Encode()))
 	if err != nil {
-		return err
+		return nil, err
 	}
 
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	c.applyAuthHeaders(req)
+
+	return req, nil
+}
+
+func (c *Client) sendStreamEvent(ctx context.Context, sess *webChannelSession, kind string, protoBytes []byte) error {
+	payloadJSON, err := marshalStreamEventPayload(protoBytes)
+	if err != nil {
+		return err
+	}
+
+	// Serialize forward-channel POSTs per WebChannel session so RID and ofs
+	// always arrive in strict wire order and canceled callers never skip an ofs.
+	sess.sendMu.Lock()
+	defer sess.sendMu.Unlock()
+
+	err = ctx.Err()
+	if err != nil {
+		return err
+	}
+
+	aid := sess.aid.Load()
+	nextRID := sess.rid.Load() + 1
+	nextOfs := sess.ofs.Load()
+
+	if c.apiTraceEnabled() {
+		c.apiLogger.Tracef("webchannel send: %s (aid=%d, bytes=%d)", kind, aid, len(protoBytes))
+	}
+
+	req, err := c.buildStreamEventRequest(ctx, sess, payloadJSON, aid, nextRID, nextOfs)
+	if err != nil {
+		return err
+	}
+
+	sess.rid.Store(nextRID)
+	sess.ofs.Store(nextOfs + 1)
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
@@ -724,6 +781,12 @@ func (c *Client) WsPing(ctx context.Context) error {
 
 	err := c.sendStreamEvent(ctx, sess, "ws_ping", encodeStreamPingRequest(false))
 	if err != nil {
+		httpErr, isHTTPErr := errors.AsType[*webChannelHTTPError](err)
+		if ctx.Err() == nil && isHTTPErr && httpErr.statusCode >= http.StatusMultipleChoices &&
+			!c.sessionExpired.Load() && c.currentActiveSession() == sess {
+			c.Reconnect()
+		}
+
 		return err
 	}
 
@@ -734,58 +797,83 @@ func (c *Client) WsPing(ctx context.Context) error {
 	return nil
 }
 
+func abortWebChannelSession(cancel context.CancelFunc, errCh chan<- error, err error) {
+	select {
+	case errCh <- err:
+	default:
+	}
+
+	cancel()
+}
+
 func (c *Client) runWebChannelKeepalive(ctx context.Context, cancel context.CancelFunc, sess *webChannelSession, errCh chan<- error) {
 	pingTicker := time.NewTicker(webChannelKeepaliveIntvl)
 	defer pingTicker.Stop()
 
-	watchdogTicker := time.NewTicker(webChannelWatchdogIntvl)
-	defer watchdogTicker.Stop()
+	c.runWebChannelKeepaliveLoop(ctx, cancel, sess, pingTicker.C, errCh)
+}
 
-	// Strip monotonic reading via .Round(0) so wall-clock jumps across laptop
-	// suspend/resume are detected immediately on the first tick after wake.
-	prevWall := time.Now().Round(0)
-
-	abort := func(err error) {
-		select {
-		case errCh <- err:
-		default:
-		}
-
-		cancel()
-	}
-
+func (c *Client) runWebChannelKeepaliveLoop(ctx context.Context, cancel context.CancelFunc, sess *webChannelSession, pingCh <-chan time.Time, errCh chan<- error) {
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-pingTicker.C:
+		case <-pingCh:
 			pingErr := c.sendStreamEvent(ctx, sess, "ping", encodeStreamPingRequest(true))
 			if pingErr != nil {
-				abort(fmt.Errorf("keepalive ping: %w", pingErr))
+				abortWebChannelSession(cancel, errCh, fmt.Errorf("keepalive ping: %w", pingErr))
 
 				return
 			}
 
 			_, hbErr := c.doProto(ctx, "heartbeat", encodeHeartbeatRequest(true))
 			if errors.Is(hbErr, ErrAuthExpired) {
-				abort(hbErr)
+				abortWebChannelSession(cancel, errCh, hbErr)
 
 				return
 			}
-		case <-watchdogTicker.C:
-			nowWall := time.Now().Round(0)
+		}
+	}
+}
+
+func (c *Client) runWebChannelWatchdog(ctx context.Context, cancel context.CancelFunc, errCh chan<- error) {
+	watchdogTicker := time.NewTicker(webChannelWatchdogIntvl)
+	defer watchdogTicker.Stop()
+
+	c.runWebChannelWatchdogLoop(ctx, cancel, watchdogTicker.C, time.Now, errCh)
+}
+
+func (c *Client) runWebChannelWatchdogLoop(
+	ctx context.Context,
+	cancel context.CancelFunc,
+	tickCh <-chan time.Time,
+	nowFn func() time.Time,
+	errCh chan<- error,
+) {
+	const suspendThreshold = webChannelWatchdogIntvl + webChannelSuspendDrift
+
+	// Strip monotonic reading via .Round(0) so wall-clock jumps across laptop
+	// suspend/resume are detected immediately on the first tick after wake.
+	prevWall := nowFn().Round(0)
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-tickCh:
+			nowWall := nowFn().Round(0)
 			wallDelta := nowWall.Sub(prevWall)
 			prevWall = nowWall
 
-			if wallDelta > webChannelWatchdogIntvl+webChannelSuspendDrift {
-				abort(fmt.Errorf("WebChannel wall-clock jump detected (%s, system suspend/resume)", wallDelta.Round(time.Second)))
+			if wallDelta > suspendThreshold {
+				abortWebChannelSession(cancel, errCh, fmt.Errorf("WebChannel wall-clock jump detected (%s, system suspend/resume)", wallDelta.Round(time.Second)))
 
 				return
 			}
 
 			lastNano := c.lastWsActivity.Load()
-			if lastNano > 0 && time.Since(time.Unix(0, lastNano)) > webChannelIdleTimeout {
-				abort(errors.New("WebChannel watchdog idle timeout"))
+			if lastNano > 0 && nowWall.Sub(time.Unix(0, lastNano)) > webChannelIdleTimeout {
+				abortWebChannelSession(cancel, errCh, errors.New("WebChannel watchdog idle timeout"))
 
 				return
 			}
@@ -945,7 +1033,7 @@ func (c *Client) consumeWebChannelChunks(ctx context.Context, sess *webChannelSe
 				hadFrames = true
 
 				c.lastWsActivity.Store(time.Now().UnixNano())
-				c.processWebChannelChunk(sess, []byte(trimmed), stats)
+				c.processWebChannelChunk(sess, []byte(trimmed), stats) //nolint:contextcheck // async group subscribe uses session lifetime context
 			}
 
 			continue
@@ -965,7 +1053,7 @@ func (c *Client) consumeWebChannelChunks(ctx context.Context, sess *webChannelSe
 		hadFrames = true
 
 		c.lastWsActivity.Store(time.Now().UnixNano())
-		c.processWebChannelChunk(sess, buf, stats)
+		c.processWebChannelChunk(sess, buf, stats) //nolint:contextcheck // async group subscribe uses session lifetime context
 	}
 
 	return hadFrames, ctx.Err()
@@ -1391,7 +1479,10 @@ func (c *Client) emitIncomingChatMessage(msg *ChatMessage, prevTopic string, has
 	}
 
 	c.cachePost(msg)
-	c.touchConversation(msg.ConversationID, msg.CreateAt)
+
+	if c.touchConversation(msg.ConversationID, msg.CreateAt) {
+		c.subscribeConversationAsync(msg.ConversationID)
+	}
 
 	evType := EventPosted
 	if isEdit || msg.EditAt > 0 {
@@ -1413,6 +1504,38 @@ func (c *Client) emitIncomingChatMessage(msg *ChatMessage, prevTopic string, has
 	if emitted && evType == EventPosted {
 		c.recordEmittedPosted(msg.ID)
 	}
+}
+
+func (c *Client) subscribeConversationAsync(convID string) {
+	if convID == "" || c.aborted.Load() {
+		return
+	}
+
+	sess := c.currentActiveSession()
+	if sess == nil {
+		return
+	}
+
+	c.RLock()
+	baseCtx := c.Ctx
+	c.RUnlock()
+
+	if baseCtx == nil || baseCtx.Err() != nil {
+		return
+	}
+
+	ref := c.protoGroupRefFor(convID)
+
+	c.wg.Go(func() {
+		subCtx, cancel := context.WithTimeout(baseCtx, defaultHTTPTimeout)
+		defer cancel()
+
+		if c.currentActiveSession() != sess {
+			return
+		}
+
+		c.subscribeGroups(subCtx, sess, []protoGroupRef{ref})
+	})
 }
 
 func (c *Client) isEmittedPosted(msgID string) bool {
