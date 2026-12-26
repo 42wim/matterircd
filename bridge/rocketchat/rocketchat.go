@@ -145,6 +145,7 @@ func New(ctx context.Context, cfg *config.Config, cred bridge.Credentials, event
 
 	rc, err := rocketchatclient.New(bridgeCtx, rcCred, r, opts...)
 	if err != nil {
+		r.loggedOut.Store(true)
 		cancel()
 
 		return nil, nil, err
@@ -157,7 +158,28 @@ func New(ctx context.Context, cfg *config.Config, cred bridge.Credentials, event
 	r.unregisterReloadHook = cfg.RegisterReloadHook(setLogLevels)
 	r.connected.Store(true)
 
+	if r.authExpired.Load() {
+		r.abortStartup(rc)
+
+		return nil, nil, bridge.WrapAuthExpired(rocketchatclient.ErrAuthExpired)
+	}
+
 	return r, rc, nil
+}
+
+func (r *RocketChat) abortStartup(rc *rocketchatclient.Client) {
+	r.loggedOut.Store(true)
+	r.connected.Store(false)
+
+	if r.unregisterReloadHook != nil {
+		r.unregisterReloadHook()
+	}
+
+	r.cancel()
+
+	if rc != nil {
+		rc.Logout()
+	}
 }
 
 func (r *RocketChat) buildClientOptions(runtimeCfg *config.RuntimeConfig, onWsDisconnect []func(error)) []rocketchatclient.Option {
@@ -200,11 +222,14 @@ func (r *RocketChat) disconnectHandler(onWsDisconnect []func(error)) func(error)
 			return
 		}
 
-		if errors.Is(err, rocketchatclient.ErrAuthExpired) {
+		isAuthExpired := errors.Is(err, rocketchatclient.ErrAuthExpired)
+		if isAuthExpired {
 			r.authExpired.Store(true)
 			r.connected.Store(false)
 
 			err = bridge.WrapAuthExpired(err)
+		} else if !r.ready.Load() {
+			return
 		}
 
 		if onDisconnect != nil {
@@ -2165,6 +2190,74 @@ func (r *RocketChat) GetChannel(ctx context.Context, channelID string) (*bridge.
 
 func (r *RocketChat) GetChannelCount() int {
 	return len(r.rc.Subscriptions())
+}
+
+// IsLogExcludedChannelID reports whether channelID matches LogExcludeChannels
+// using only cached room, subscription, and snapshot metadata (never network I/O).
+func (r *RocketChat) IsLogExcludedChannelID(channelID string) bool {
+	if r == nil || r.cfg == nil || channelID == "" {
+		return false
+	}
+
+	brCfg := &r.cfg.Current().RocketChat.Bridge
+	if !brCfg.HasLogExcludeChannels() {
+		return false
+	}
+
+	ircName, displayName, isDM := r.cachedChannelLogNames(channelID)
+	if isDM {
+		return false
+	}
+
+	return brCfg.IsLogExcludedChannel(channelID, ircName, displayName)
+}
+
+func (r *RocketChat) cachedRoom(channelID string) (*rocketchatclient.Room, bool) {
+	if r.rc == nil {
+		return nil, false
+	}
+
+	return r.rc.Room(channelID)
+}
+
+func (r *RocketChat) cachedSubscription(channelID string) (*rocketchatclient.Subscription, bool) {
+	if r.rc == nil {
+		return nil, false
+	}
+
+	return r.rc.Subscription(channelID)
+}
+
+func (r *RocketChat) cachedChannelLogNames(channelID string) (string, string, bool) {
+	if room, ok := r.cachedRoom(channelID); ok {
+		if r.isOneToOneDM(room) {
+			return "", "", true
+		}
+
+		return r.roomName(room), cmp.Or(room.FName, room.Name), false
+	}
+
+	if sub, ok := r.cachedSubscription(channelID); ok {
+		if sub.Type == rocketchatclient.RoomTypeDirect {
+			return "", "", true
+		}
+
+		return cmp.Or(sub.Name, sub.FName), cmp.Or(sub.FName, sub.Name), false
+	}
+
+	r.roomMetaMu.Lock()
+	snap, hasMeta := r.roomMeta[channelID]
+	r.roomMetaMu.Unlock()
+
+	if !hasMeta {
+		return "", "", false
+	}
+
+	if snap.isDM {
+		return "", "", true
+	}
+
+	return snap.name, "", false
 }
 
 func (r *RocketChat) GetChannelName(ctx context.Context, channelID string) string {

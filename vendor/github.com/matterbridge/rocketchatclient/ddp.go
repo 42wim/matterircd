@@ -1195,13 +1195,17 @@ func (c *Client) connectOnce(parentCtx context.Context) (bool, error) {
 	c.subscribeInitialRooms(connCtx)
 
 	c.resetSuspendWatchdog()
-	c.connected.Store(true)
-	c.finishSessionSync(connCtx, conn, wasReady, endReconnectSync)
+
+	if !c.finishSessionSync(connCtx, conn, wasReady, endReconnectSync) {
+		_, err = c.waitConnectionClose(connCtx, conn)
+
+		return false, err
+	}
 
 	return c.waitConnectionClose(connCtx, conn)
 }
 
-func (c *Client) finishSessionSync(connCtx context.Context, conn *ddpConn, wasReady bool, endReconnectSync func()) {
+func (c *Client) finishSessionSync(connCtx context.Context, conn *ddpConn, wasReady bool, endReconnectSync func()) bool {
 	prevSyncNS := c.lastSync.Load()
 	prevDisconnect := c.lastDisconnect.Swap(0)
 
@@ -1222,7 +1226,7 @@ func (c *Client) finishSessionSync(connCtx context.Context, conn *ddpConn, wasRe
 
 		endReconnectSync()
 
-		return
+		return false
 	case <-connCtx.Done():
 		if prevDisconnect > 0 {
 			c.lastDisconnect.CompareAndSwap(0, prevDisconnect)
@@ -1230,15 +1234,28 @@ func (c *Client) finishSessionSync(connCtx context.Context, conn *ddpConn, wasRe
 
 		endReconnectSync()
 
-		return
+		return false
 	default:
 	}
 
 	c.lastSync.Store(time.Now().UnixNano())
 	conn.synced.Store(true)
+	c.connected.Store(true)
 	endReconnectSync()
 
-	c.emitReadyOrReconnect(connCtx, conn, wasReady, downtime)
+	if !c.emitReadyOrReconnect(connCtx, conn, wasReady, downtime) {
+		c.connected.Store(false)
+		conn.synced.Store(false)
+		c.lastSync.Store(prevSyncNS)
+
+		if prevDisconnect > 0 {
+			c.lastDisconnect.CompareAndSwap(0, prevDisconnect)
+		}
+
+		return false
+	}
+
+	return true
 }
 
 func (c *Client) prepareReconnectSync(connCtx context.Context, wasReady bool) func() {
@@ -1456,27 +1473,33 @@ func (c *Client) waitConnectionClose(ctx context.Context, conn *ddpConn) (bool, 
 	}
 }
 
-func (c *Client) emitReadyOrReconnect(ctx context.Context, conn *ddpConn, wasReady bool, downtime time.Duration) {
+func (c *Client) emitReadyOrReconnect(ctx context.Context, conn *ddpConn, wasReady bool, downtime time.Duration) bool {
 	if c.ready.CompareAndSwap(false, true) {
 		select {
 		case c.eventCh <- ddpEvent{kind: ddpEventReady}:
+			return true
 		case <-conn.closed:
 			c.ready.Store(false)
+
+			return false
 		case <-ctx.Done():
 			c.ready.Store(false)
-		}
 
-		return
+			return false
+		}
 	}
 
 	if !wasReady {
-		return
+		return true
 	}
 
 	select {
 	case c.eventCh <- ddpEvent{kind: ddpEventReconnect, downtime: downtime}:
+		return true
 	case <-conn.closed:
+		return false
 	case <-ctx.Done():
+		return false
 	}
 }
 

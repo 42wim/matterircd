@@ -3,6 +3,7 @@ package rocketchat
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -2301,4 +2302,93 @@ func TestRocketChatLiveStreamDropsUnjoinedPublicRoomMessages(t *testing.T) {
 	assert.Zero(t, infoCalls.Load())
 	assert.Zero(t, memberCalls.Load())
 	assert.False(t, rc.IsChannelMember(unjoinedRoomID))
+}
+
+func TestRocketChatDisconnectHandlerGatesStartupAndAuthExpired(t *testing.T) {
+	var (
+		gotMu   sync.Mutex
+		gotErrs []error
+	)
+
+	r := &RocketChat{}
+	r.connected.Store(true)
+
+	h := r.disconnectHandler([]func(error){func(err error) {
+		gotMu.Lock()
+
+		gotErrs = append(gotErrs, err)
+
+		gotMu.Unlock()
+	}})
+
+	// Non-auth disconnect before Ready() is suppressed.
+	h(context.DeadlineExceeded)
+	assert.Empty(t, gotErrs)
+	assert.False(t, r.authExpired.Load())
+	assert.True(t, r.connected.Load())
+
+	// ErrAuthExpired before Ready() still marks authExpired, clears connected, and notifies caller.
+	h(rocketchatclient.ErrAuthExpired)
+	assert.True(t, r.authExpired.Load())
+	assert.False(t, r.connected.Load())
+
+	if len(gotErrs) != 1 || !errors.Is(gotErrs[0], bridge.ErrAuthExpired) {
+		t.Fatalf("expected wrapped bridge.ErrAuthExpired, got %v", gotErrs)
+	}
+
+	// Non-auth disconnect after Ready() is forwarded.
+	r.authExpired.Store(false)
+	r.connected.Store(true)
+	r.ready.Store(true)
+
+	h(context.DeadlineExceeded)
+
+	if len(gotErrs) != 2 || !errors.Is(gotErrs[1], context.DeadlineExceeded) {
+		t.Fatalf("expected DeadlineExceeded after Ready, got %v", gotErrs)
+	}
+
+	// All disconnects after Logout are suppressed (including ErrAuthExpired).
+	r.loggedOut.Store(true)
+
+	h(rocketchatclient.ErrAuthExpired)
+	assert.Len(t, gotErrs, 2)
+}
+
+func TestRocketChatIsLogExcludedChannelID(t *testing.T) {
+	var _ bridge.LogExcludedChannelChecker = (*RocketChat)(nil)
+
+	var infoCalls atomic.Int32
+
+	rc, _, _ := newTestBridge(t, `
+[rocketchat]
+LogExcludeChannels = ["#general", "byIDRoom999", "#meta-only"]
+`, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v1/channels.info" {
+			infoCalls.Add(1)
+		}
+
+		w.WriteHeader(http.StatusNotFound)
+	})
+
+	// Cached public channel matches by IRC name; canonical ID matches even when uncached.
+	assert.True(t, rc.IsLogExcludedChannelID(testGenRoomID))
+	assert.True(t, rc.IsLogExcludedChannelID("byIDRoom999"))
+
+	// 1:1 DM is never excluded as a channel.
+	assert.False(t, rc.IsLogExcludedChannelID(testDMRoomID))
+
+	// Uncached room does not match and never triggers network REST lookups.
+	assert.False(t, rc.IsLogExcludedChannelID("uncachedRoom42"))
+	assert.False(t, rc.IsLogExcludedChannelID(""))
+	assert.Zero(t, infoCalls.Load())
+
+	// Snapshot roomMeta fallback matches cached non-DM room and skips cached DM snapshot.
+	rc.roomMetaMu.Lock()
+	rc.roomMeta["metaRoom1"] = roomSnapshot{name: "meta-only", isDM: false}
+	rc.roomMeta["metaDM1"] = roomSnapshot{name: "meta-only", isDM: true}
+	rc.roomMetaMu.Unlock()
+
+	assert.True(t, rc.IsLogExcludedChannelID("metaRoom1"))
+	assert.False(t, rc.IsLogExcludedChannelID("metaDM1"))
+	assert.Zero(t, infoCalls.Load())
 }
