@@ -68,6 +68,23 @@ func (h *historyStore) clear() {
 	h.mu.Unlock()
 }
 
+func (h *historyStore) takePendingExpiry(msgID string) time.Time {
+	if h == nil || msgID == "" {
+		return time.Time{}
+	}
+
+	h.mu.Lock()
+
+	exp, ok := h.pendingExpiry[msgID]
+	if ok {
+		delete(h.pendingExpiry, msgID)
+	}
+
+	h.mu.Unlock()
+
+	return exp
+}
+
 func (h *historyStore) get(convID, msgID string) (historyEntry, bool) {
 	if h == nil || convID == "" || msgID == "" {
 		return historyEntry{}, false

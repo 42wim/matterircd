@@ -1598,14 +1598,50 @@ func TestSignalAuditB1AndParityFixes(t *testing.T) {
 	delData, ok := delEv.Data.(*bridge.ChannelMessageEvent)
 	assert.True(t, ok)
 	assert.Equal(t, wantParentID, delData.ParentID)
-	assert.False(t, s.msgMetaCache.Contains(replyMsgID))
 
-	// Expired entries are pruned from GetLastSentMsgs and resolvePostMeta.
-	s.msgLastSentCache.Add("expired-id", lastSentEntry{text: "secret", expiresAt: time.Now().Add(-time.Second)})
-	s.msgMetaCache.Add("expired-id", msgMeta{convID: "grp-noisy", timestamp: 1, authorACI: "aci-me", expiresAt: time.Now().Add(-time.Second)})
+	// Deleted real encoded Signal ID stays tombstoned across repeated resolvePostMeta calls
+	// so decodeSignalID cannot resurrect it.
+	_, foundDeleted1 := s.resolvePostMeta("grp-noisy", replyMsgID)
+	_, foundDeleted2 := s.resolvePostMeta("grp-noisy", replyMsgID)
+
+	assert.False(t, foundDeleted1)
+	assert.False(t, foundDeleted2)
+
+	// Expired real encoded Signal ID stays tombstoned across repeated resolvePostMeta calls,
+	// and is pruned from GetLastSentMsgs.
+	expiredTS := uint64(1700000003000)
+	expiredID := encodeSignalID("grp-noisy", "aci-me", expiredTS)
+	s.msgLastSentCache.Add(expiredID, lastSentEntry{text: "secret", expiresAt: time.Now().Add(-time.Second)})
+	s.msgMetaCache.Add(expiredID, msgMeta{convID: "grp-noisy", timestamp: expiredTS, authorACI: "aci-me", isGroup: true, expiresAt: time.Now().Add(-time.Second)})
 	assert.Empty(t, s.GetLastSentMsgs())
-	_, foundExpired := s.resolvePostMeta("grp-noisy", "expired-id")
-	assert.False(t, foundExpired)
+
+	_, foundExpired1 := s.resolvePostMeta("grp-noisy", expiredID)
+	_, foundExpired2 := s.resolvePostMeta("grp-noisy", expiredID)
+
+	assert.False(t, foundExpired1)
+	assert.False(t, foundExpired2)
+
+	// Pending self-echo expiry recorded before recordSentMessage applies to msgMetaCache and msgLastSentCache.
+	pendingTS := uint64(1700000004000)
+	pendingID := encodeSignalID("grp-noisy", "aci-me", pendingTS)
+	s.history.setExpiry("grp-noisy", pendingID, time.Now().Add(-time.Second))
+	recordedID := s.recordSentMessage("grp-noisy", true, pendingTS, "ephemeral", "")
+	assert.Equal(t, pendingID, recordedID)
+	assert.Empty(t, s.GetLastSentMsgs())
+
+	_, foundPendingExpired := s.resolvePostMeta("grp-noisy", pendingID)
+	assert.False(t, foundPendingExpired)
+
+	// Part restores groupSnapshots when LeaveGroup fails.
+	err = s.Part(t.Context(), "grp-noisy")
+	if err == nil {
+		t.Fatal("expected Part to fail on uninitialized signalmeow client")
+	}
+
+	s.namesMu.RLock()
+	_, restoredSnap := s.groupSnapshots["grp-noisy"]
+	s.namesMu.RUnlock()
+	assert.True(t, restoredSnap)
 
 	// #12: Logout drops post-logout sendEvent and clears all E2EE caches.
 	err = s.Logout(t.Context())

@@ -25,6 +25,7 @@ type msgMeta struct {
 	timestamp uint64
 	authorACI string
 	isGroup   bool
+	deleted   bool
 	expiresAt time.Time
 }
 

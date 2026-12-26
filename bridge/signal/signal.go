@@ -676,13 +676,16 @@ func (s *Signal) recordSentMessage(convID string, isGroup bool, ts uint64, text,
 		id = strconv.FormatUint(ts, 10)
 	}
 
+	expiresAt := s.history.takePendingExpiry(id)
+
 	s.msgMetaCache.Add(id, msgMeta{
 		convID:    convID,
 		timestamp: ts,
 		authorACI: authorACI,
 		isGroup:   isGroup,
+		expiresAt: expiresAt,
 	})
-	s.msgLastSentCache.Add(id, lastSentEntry{text: text})
+	s.msgLastSentCache.Add(id, lastSentEntry{text: text, expiresAt: expiresAt})
 
 	if me != nil {
 		createAt := int64(ts) //nolint:gosec // Unix millisecond timestamps fit in int64.
@@ -727,6 +730,7 @@ func (s *Signal) recordSentMessage(convID string, isGroup bool, ts uint64, text,
 			authorACI: authorACI,
 			timestamp: ts,
 			createAt:  createAt,
+			expiresAt: expiresAt,
 		})
 	}
 
@@ -795,9 +799,7 @@ func (s *Signal) resolvePostMeta(convID, rawPostID string) (msgMeta, bool) {
 
 	if s.msgMetaCache != nil {
 		if meta, ok := s.msgMetaCache.Get(clean); ok {
-			if !meta.expiresAt.IsZero() && time.Now().After(meta.expiresAt) {
-				s.msgMetaCache.Remove(clean)
-
+			if meta.deleted || (!meta.expiresAt.IsZero() && time.Now().After(meta.expiresAt)) {
 				return msgMeta{}, false
 			}
 
@@ -1639,7 +1641,7 @@ func (s *Signal) lookupParentID(meta msgMeta, id string) string {
 func (s *Signal) syncLocalModifiedCaches(id, rawText, eventType string) {
 	if eventType == eventPostDeleted {
 		if s.msgMetaCache != nil {
-			s.msgMetaCache.Remove(id)
+			s.msgMetaCache.Add(id, msgMeta{deleted: true})
 		}
 
 		if s.msgLastSentCache != nil {

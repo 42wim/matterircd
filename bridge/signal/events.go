@@ -635,8 +635,8 @@ func (s *Signal) emitChatPost(post *signalclient.ChatMessage, eventType string, 
 		msgID = strconv.FormatUint(ts, 10)
 	}
 
-	createAt := int64(post.Timestamp) //nolint:gosec // Unix millisecond timestamps fit in int64.
-	expiresAt := computeMessageExpiry(createAt, post.ExpiresInSeconds)
+	createAt := int64(post.Timestamp)                                   //nolint:gosec // Unix millisecond timestamps fit in int64.
+	expiresAt := computeMessageExpiry(int64(ts), post.ExpiresInSeconds) //nolint:gosec // Unix millisecond timestamps fit in int64.
 	s.updatePostCachesForEvent(post, eventType, msgID, ts, rawText, expiresAt)
 
 	parentID := s.resolveChatPostParentID(post, eventType, msgID)
@@ -690,7 +690,9 @@ func (s *Signal) updatePostCachesForEvent(
 ) {
 	if eventType == eventPostDeleted {
 		if s.msgMetaCache != nil {
-			s.msgMetaCache.Remove(msgID)
+			// Retain a tombstone so self-decoding resolvePostMeta cannot resurrect
+			// deleted Signal IDs via decodeSignalID.
+			s.msgMetaCache.Add(msgID, msgMeta{deleted: true})
 		}
 
 		if s.msgLastSentCache != nil {
@@ -701,7 +703,8 @@ func (s *Signal) updatePostCachesForEvent(
 	}
 
 	if s.msgMetaCache != nil {
-		if existing, ok := s.msgMetaCache.Peek(msgID); ok && expiresAt.IsZero() {
+		if existing, ok := s.msgMetaCache.Peek(msgID); ok && !existing.expiresAt.IsZero() &&
+			(expiresAt.IsZero() || existing.expiresAt.Before(expiresAt)) {
 			expiresAt = existing.expiresAt
 		}
 
