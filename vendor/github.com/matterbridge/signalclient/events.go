@@ -342,9 +342,11 @@ func dataMessageToChatMessage(dm *signalpb.DataMessage, convID, senderACI string
 		}
 
 		post.Attachments = append(post.Attachments, Attachment{
+			ID:          attachmentPointerID(att),
 			Filename:    att.GetFileName(),
 			ContentType: att.GetContentType(),
 			Size:        att.GetSize(),
+			ref:         newAttachmentRef(att),
 		})
 	}
 

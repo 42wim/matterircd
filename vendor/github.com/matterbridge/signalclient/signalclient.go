@@ -100,9 +100,10 @@ type Client struct {
 	rawDB     *sql.DB
 	lock      *sessionLock
 
-	wsPingFunc         func(ctx context.Context) error
-	forceReconnectFunc func()
-	httpPingURL        string
+	wsPingFunc             func(ctx context.Context) error
+	forceReconnectFunc     func()
+	downloadAttachmentFunc func(ctx context.Context, ptr *signalpb.AttachmentPointer) ([]byte, error)
+	httpPingURL            string
 
 	sentCache          *lru.Cache[string, struct{}]
 	msgCache           *lru.Cache[string, cachedChatMessage]
