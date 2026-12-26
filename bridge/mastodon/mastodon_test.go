@@ -59,6 +59,18 @@ func TestMastodonLogoutIdempotentAndCancelsStream(t *testing.T) {
 	assert.Equal(t, 1, unregistered)
 
 	select {
+	case ev := <-m.eventChan:
+		assert.Equal(t, "logout", ev.Type)
+
+		_, ok := ev.Data.(*bridge.LogoutEvent)
+		assert.True(t, ok)
+	default:
+		t.Fatal("expected LogoutEvent to be emitted")
+	}
+
+	assert.Empty(t, m.eventChan)
+
+	select {
 	case <-done:
 	case <-time.After(time.Second):
 		t.Fatal("handleMastodon did not exit after Logout")
@@ -348,8 +360,55 @@ func TestMastodonLoginVerifiesCredentials(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	_, err = New(cfg, bridge.Credentials{}, make(chan *bridge.Event, 4), nil)
+	_, err = New(t.Context(), cfg, bridge.Credentials{}, make(chan *bridge.Event, 4), nil)
 	assert.ErrorIs(t, err, bridge.ErrAuthExpired)
+}
+
+func TestMastodonNewRespectsCallerContextCancellation(t *testing.T) {
+	reqEntered := make(chan struct{}, 1)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v1/accounts/verify_credentials" {
+			select {
+			case reqEntered <- struct{}{}:
+			default:
+			}
+
+			<-r.Context().Done()
+
+			return
+		}
+
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+
+	cfg := newMastodonTestConfig(t, srv.URL)
+	ctx, cancel := context.WithCancel(t.Context())
+
+	errCh := make(chan error, 1)
+
+	go func() {
+		_, err := New(ctx, cfg, bridge.Credentials{}, make(chan *bridge.Event, 4), nil)
+		errCh <- err
+	}()
+
+	select {
+	case <-reqEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for verify_credentials request")
+	}
+
+	cancel()
+
+	select {
+	case err := <-errCh:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled, got %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("New did not abort promptly when caller context was canceled")
+	}
 }
 
 func TestMastodonStatusFormattingBoostMediaCWAndHTML(t *testing.T) {

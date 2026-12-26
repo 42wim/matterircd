@@ -341,6 +341,108 @@ func TestMastodonStreamTransportResetConnections(t *testing.T) {
 	}
 }
 
+func TestMastodonStreamTransportSkipsConnectOnCanceledRoundTrip(t *testing.T) {
+	body := &trackingStreamBody{}
+
+	var (
+		connected atomic.Int32
+		ended     atomic.Int32
+	)
+
+	reqCtx, cancel := context.WithCancel(t.Context())
+	streamRT := &fakeIdleCloserTransport{
+		fn: func(*http.Request) (*http.Response, error) {
+			cancel()
+
+			return &http.Response{StatusCode: http.StatusOK, Body: body}, nil
+		},
+	}
+	rt := &mastodonStreamTransport{
+		api:             &fakeIdleCloserTransport{},
+		stream:          streamRT,
+		onStreamConnect: func() { connected.Add(1) },
+		onStreamEnd:     func() { ended.Add(1) },
+	}
+
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, "https://mastodon.example/api/v1/streaming/user", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	resp, err := rt.RoundTrip(req)
+	if resp != nil && resp.Body != nil {
+		_ = resp.Body.Close()
+	}
+
+	if !errors.Is(err, context.Canceled) || resp != nil {
+		t.Fatalf("expected (nil, context.Canceled), got (%v, %v)", resp, err)
+	}
+
+	if !body.closed.Load() {
+		t.Fatal("expected canceled streaming response body to be closed")
+	}
+
+	if connected.Load() != 0 || ended.Load() != 0 {
+		t.Fatalf("expected no stream callbacks on canceled RoundTrip, got connected=%d ended=%d", connected.Load(), ended.Load())
+	}
+}
+
+func TestMastodonStreamTransportSkipsConnectOnRetiredRoundTrip(t *testing.T) {
+	body := &trackingStreamBody{}
+
+	var (
+		connected       atomic.Int32
+		ended           atomic.Int32
+		closedAfterBody atomic.Bool
+		rt              *mastodonStreamTransport
+	)
+
+	retiredStream := &fakeIdleCloserTransport{
+		fn: func(*http.Request) (*http.Response, error) {
+			rt.ResetConnections()
+
+			return &http.Response{StatusCode: http.StatusOK, Body: body}, nil
+		},
+		onClose: func() {
+			if body.closed.Load() {
+				closedAfterBody.Store(true)
+			}
+		},
+	}
+	rt = &mastodonStreamTransport{
+		api:             &fakeIdleCloserTransport{},
+		stream:          retiredStream,
+		onStreamConnect: func() { connected.Add(1) },
+		onStreamEnd:     func() { ended.Add(1) },
+	}
+
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "https://mastodon.example/api/v1/streaming/user", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	resp, err := rt.RoundTrip(req)
+	if resp != nil && resp.Body != nil {
+		_ = resp.Body.Close()
+	}
+
+	if !errors.Is(err, context.Canceled) || resp != nil {
+		t.Fatalf("expected (nil, context.Canceled), got (%v, %v)", resp, err)
+	}
+
+	if !body.closed.Load() {
+		t.Fatal("expected retired streaming response body to be closed")
+	}
+
+	if retiredStream.closed.Load() != 2 || !closedAfterBody.Load() {
+		t.Fatalf("expected retired stream pool closed after body close, closed=%d afterBody=%v", retiredStream.closed.Load(), closedAfterBody.Load())
+	}
+
+	if connected.Load() != 0 || ended.Load() != 0 {
+		t.Fatalf("expected no stream callbacks on retired RoundTrip, got connected=%d ended=%d", connected.Load(), ended.Load())
+	}
+}
+
 func TestHandleStreamErrorResetsConnectionsOnlyWhenUnrecovered(t *testing.T) {
 	rt, ok := newMastodonTransport(false, nil, nil).(*mastodonStreamTransport)
 	if !ok {
@@ -789,7 +891,7 @@ func TestMastodonSuspendWatchdogRestartsHungSSEStream(t *testing.T) {
 	reconnectedCh := make(chan struct{}, 2)
 	wsErrCh := make(chan error, 4)
 
-	br, err := New(cfg, bridge.Credentials{}, eventChan, func() {
+	br, err := New(t.Context(), cfg, bridge.Credentials{}, eventChan, func() {
 		if connectCount.Add(1) > 1 {
 			record("reconnect")
 
@@ -897,7 +999,7 @@ func TestMastodonStreamRecoversOnQuietHTTP200(t *testing.T) {
 	reconnectedCh := make(chan struct{}, 2)
 	wsErrCh := make(chan error, 4)
 
-	br, err := New(cfg, bridge.Credentials{}, make(chan *bridge.Event, 4), func() {
+	br, err := New(t.Context(), cfg, bridge.Credentials{}, make(chan *bridge.Event, 4), func() {
 		if connectCount.Add(1) > 1 {
 			record("reconnect")
 
@@ -956,7 +1058,7 @@ func TestMastodonOnWsErrorLogoutDoesNotDeadlock(t *testing.T) {
 	bridgeReady := make(chan bridge.Bridger, 1)
 	logoutDone := make(chan struct{})
 
-	br, err := New(cfg, bridge.Credentials{}, make(chan *bridge.Event, 4), nil, func(error) {
+	br, err := New(t.Context(), cfg, bridge.Credentials{}, make(chan *bridge.Event, 4), nil, func(error) {
 		b := <-bridgeReady
 		_ = b.Logout(t.Context())
 
