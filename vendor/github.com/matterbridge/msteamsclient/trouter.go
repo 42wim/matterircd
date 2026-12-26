@@ -972,23 +972,40 @@ func (c *Client) dispatchChatMessageEvent(resourceType string, raw *rawChatMessa
 	c.emitChatEvent(EventPosted, teamID, msg, ts)
 }
 
-func (c *Client) markPostedEmitted(msg *ChatMessage) bool {
-	if msg == nil || msg.ID == "" || c.emittedPosted == nil {
-		return true
+func emittedPostedKey(msg *ChatMessage) string {
+	if msg == nil || msg.ID == "" {
+		return ""
 	}
 
-	key := msg.ConversationID + "\x00" + msg.ID
-	seen, _ := c.emittedPosted.ContainsOrAdd(key, struct{}{})
-
-	return !seen
+	return msg.ConversationID + "\x00" + msg.ID
 }
 
-func (c *Client) emitChatEvent(evType, teamID string, msg *ChatMessage, ts time.Time) {
-	if evType == EventPosted && !c.markPostedEmitted(msg) {
+func (c *Client) isPostedEmitted(msg *ChatMessage) bool {
+	if c.emittedPosted == nil {
+		return false
+	}
+
+	key := emittedPostedKey(msg)
+
+	return key != "" && c.emittedPosted.Contains(key)
+}
+
+func (c *Client) recordPostedEmitted(msg *ChatMessage) {
+	if c.emittedPosted == nil {
 		return
 	}
 
-	c.emitMessage(&Message{
+	if key := emittedPostedKey(msg); key != "" {
+		c.emittedPosted.Add(key, struct{}{})
+	}
+}
+
+func (c *Client) emitChatEvent(evType, teamID string, msg *ChatMessage, ts time.Time) {
+	if evType == EventPosted && c.isPostedEmitted(msg) {
+		return
+	}
+
+	emitted := c.emitMessage(&Message{
 		Type:      evType,
 		Channel:   msg.ConversationID,
 		Team:      teamID,
@@ -998,6 +1015,10 @@ func (c *Client) emitChatEvent(evType, teamID string, msg *ChatMessage, ts time.
 		Post:      msg,
 		Timestamp: ts,
 	})
+
+	if emitted && evType == EventPosted {
+		c.recordPostedEmitted(msg)
+	}
 }
 
 func (c *Client) emitEmotionDiffs(msg *ChatMessage, teamID string, prev map[string][]ReactionUser, hadPrev bool) bool {
@@ -1088,22 +1109,15 @@ func (c *Client) handleTopicActivity(convID, fromMRI, content string) {
 	})
 }
 
-func (c *Client) handleMemberActivity(convID, fromMRI, content string, added bool) {
-	rawTargets := extractAllXMLTagValues(content, "target")
-	targets := make([]string, 0, len(rawTargets))
-
-	for _, mri := range rawTargets {
-		if isUserMRI(mri) {
-			targets = append(targets, mri)
-		}
+func (c *Client) selfUserMRI() string {
+	if me := c.Me(); me != nil && me.MRI != "" {
+		return me.MRI
 	}
 
-	if len(targets) == 0 {
-		return
-	}
+	return c.TokenState().UserMRI
+}
 
-	c.Users.mu.Lock()
-
+func (c *Client) applyMemberActivityLocked(convID string, targets []string, myMRI string, added bool) {
 	set, ok := c.Users.channelMembers[convID]
 	if !ok && added {
 		set = make(map[string]struct{}, len(targets))
@@ -1118,20 +1132,52 @@ func (c *Client) handleMemberActivity(convID, fromMRI, content string, added boo
 		}
 	}
 
-	if conv, convOK := c.Users.conversations[convID]; convOK {
+	if myMRI != "" && slices.Contains(targets, myMRI) {
 		if added {
-			for _, mri := range targets {
-				if !slices.Contains(conv.Members, mri) {
-					conv.Members = append(conv.Members, mri)
-				}
-			}
+			c.Users.joinedChannels[convID] = struct{}{}
 		} else {
-			conv.Members = slices.DeleteFunc(conv.Members, func(m string) bool {
-				return slices.Contains(targets, m)
-			})
+			delete(c.Users.joinedChannels, convID)
 		}
 	}
 
+	conv, convOK := c.Users.conversations[convID]
+	if !convOK {
+		return
+	}
+
+	if added {
+		for _, mri := range targets {
+			if !slices.Contains(conv.Members, mri) {
+				conv.Members = append(conv.Members, mri)
+			}
+		}
+
+		return
+	}
+
+	conv.Members = slices.DeleteFunc(conv.Members, func(m string) bool {
+		return slices.Contains(targets, m)
+	})
+}
+
+func (c *Client) handleMemberActivity(convID, fromMRI, content string, added bool) {
+	rawTargets := extractAllXMLTagValues(content, "target")
+	targets := make([]string, 0, len(rawTargets))
+
+	for _, mri := range rawTargets {
+		if isUserMRI(mri) {
+			targets = append(targets, mri)
+		}
+	}
+
+	if len(targets) == 0 {
+		return
+	}
+
+	myMRI := c.selfUserMRI()
+
+	c.Users.mu.Lock()
+	c.applyMemberActivityLocked(convID, targets, myMRI, added)
 	c.Users.mu.Unlock()
 
 	evType := EventMemberRemoved
@@ -1489,13 +1535,20 @@ func (c *Client) notifyWsDisconnected(err error) {
 	}
 }
 
-func (c *Client) emitMessage(msg *Message) {
+func (c *Client) emitMessage(msg *Message) bool {
+	if msg == nil {
+		return false
+	}
+
 	select {
 	case c.MessageChan <- msg:
+		return true
 	default:
 		if msg.Type != EventTyping && msg.Type != EventClearTyping {
 			c.logger.Warnf("MessageChan full, dropping %s event for %s", msg.Type, msg.Channel)
 		}
+
+		return false
 	}
 }
 

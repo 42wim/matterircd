@@ -828,7 +828,7 @@ func TestMSTeamsThreadMethodsUnwrapReplyIDToRoot(t *testing.T) {
 			postedRootPaths = append(postedRootPaths, r.URL.Path)
 			mu.Unlock()
 			w.Header().Set("Content-Type", "application/json")
-			_ = json.NewEncoder(w).Encode(map[string]any{"OriginalArrivalTime": 1700000000300})
+			_ = json.NewEncoder(w).Encode(map[string]any{"OriginalArrivalTime": int64(1700000000300)})
 		case r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/messages"):
 			mu.Lock()
 
@@ -1403,4 +1403,177 @@ func TestMSTeamsPingProtocolRouting(t *testing.T) {
 			t.Fatalf("Ping(%q): expected not authenticated, got %v", proto, err)
 		}
 	}
+}
+
+func TestMSTeamsOwnEditAndDeleteParentCache(t *testing.T) {
+	cfgPath := filepath.Join(t.TempDir(), "matterircd.toml")
+
+	err := os.WriteFile(cfgPath, []byte(`
+[msteams]
+DisableShowOwnModified = true
+`), 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := config.Load(cfgPath, pflag.NewFlagSet("test", pflag.ContinueOnError))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	mc := msteamsclient.New(msteamsclient.Credentials{AccountType: msteamsclient.AccountWork})
+	mc.User = &msteamsclient.User{MRI: "8:orgid:me", DisplayName: "Me"}
+	mc.CacheUser(mc.User)
+	mc.CacheUser(&msteamsclient.User{MRI: "8:orgid:alice", DisplayName: "Alice"})
+
+	parentCache, _ := lru.New[string, CachedPost](16)
+	msgConvCache, _ := lru.New[string, string](16)
+	evCh := make(chan *bridge.Event, 4)
+
+	m := &MSTeams{
+		mc:             mc,
+		cfg:            cfg,
+		ctx:            t.Context(),
+		eventChan:      evCh,
+		done:           make(chan struct{}),
+		msgParentCache: parentCache,
+		msgConvCache:   msgConvCache,
+		chanByID:       map[string]string{"19:chan@thread.tacv2": "general"},
+		idByChan:       map[string]string{"general": "19:chan@thread.tacv2"},
+		nickByMRI:      map[string]string{"8:orgid:me": "me", "8:orgid:alice": "alice"},
+		mriByNick:      map[string]string{"me": "8:orgid:me", "alice": "8:orgid:alice"},
+		convSyncLast:   make(map[string]time.Time),
+	}
+
+	const convID = "19:chan@thread.tacv2"
+
+	ownEnc := encodeTeamsID(convID, "1700000000100")
+	parentCache.Add(ownEnc, CachedPost{
+		RootID:     ownEnc,
+		ParentUser: &bridge.UserInfo{Nick: "me", User: "8:orgid:me", Real: "Me", Me: true},
+		ReplyMsg:   "before edit",
+	})
+
+	// Own edit under DisableShowOwnModified refreshes msgParentCache without emitting an event.
+	m.handlePostEdited(&msteamsclient.Message{
+		Post: &msteamsclient.ChatMessage{
+			ID:             "1700000000100",
+			ConversationID: convID,
+			FromMRI:        "8:orgid:me",
+			DisplayName:    "Me",
+			ContentText:    "after edit",
+		},
+	})
+
+	assert.Empty(t, evCh)
+
+	cachedOwn, ok := parentCache.Get(ownEnc)
+	assert.True(t, ok)
+	assert.Equal(t, "after edit", cachedOwn.ReplyMsg)
+
+	// Own delete with empty FromMRI enriches FromMRI from msgParentCache, evicts cache, and suppresses event.
+	m.handlePostDeleted(&msteamsclient.Message{
+		Post: &msteamsclient.ChatMessage{
+			ID:             "1700000000100",
+			ConversationID: convID,
+		},
+	})
+
+	assert.False(t, parentCache.Contains(ownEnc))
+	assert.Empty(t, evCh)
+
+	// Peer delete with empty FromMRI and ContentText recovers both from msgParentCache, evicts cache, and emits post_deleted.
+	peerEnc := encodeTeamsID(convID, "1700000000200")
+	parentCache.Add(peerEnc, CachedPost{
+		RootID:     peerEnc,
+		ParentUser: &bridge.UserInfo{Nick: "alice", User: "8:orgid:alice", Real: "Alice"},
+		ReplyMsg:   "deleted text",
+	})
+
+	// Throttle ensureConversationSynced for convID so no network call runs.
+	m.convSyncLast[convID] = time.Now()
+
+	m.handlePostDeleted(&msteamsclient.Message{
+		Post: &msteamsclient.ChatMessage{
+			ID:             "1700000000200",
+			ConversationID: convID,
+		},
+	})
+
+	assert.False(t, parentCache.Contains(peerEnc))
+
+	select {
+	case ev := <-evCh:
+		assert.Equal(t, "channel_message", ev.Type)
+
+		cm, ok := ev.Data.(*bridge.ChannelMessageEvent)
+		if !ok {
+			t.Fatalf("unexpected event data %T", ev.Data)
+		}
+
+		assert.Equal(t, "post_deleted", cm.Event)
+		assert.Equal(t, "8:orgid:alice", cm.Sender.User)
+		assert.Contains(t, cm.Text, "deleted text")
+	default:
+		t.Fatal("expected post_deleted event for peer message")
+	}
+}
+
+func TestMSTeamsIsLogExcludedChannelID(t *testing.T) {
+	var _ bridge.LogExcludedChannelChecker = (*MSTeams)(nil)
+
+	cfgPath := filepath.Join(t.TempDir(), "matterircd.toml")
+
+	err := os.WriteFile(cfgPath, []byte(`
+[msteams]
+LogExcludeChannels = ["#noisy-channel", "19:by-id@thread.tacv2"]
+`), 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := config.Load(cfgPath, pflag.NewFlagSet("test", pflag.ContinueOnError))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	mc := msteamsclient.New(msteamsclient.Credentials{AccountType: msteamsclient.AccountWork})
+	m := &MSTeams{
+		mc:        mc,
+		cfg:       cfg,
+		chanByID:  map[string]string{"19:noisy@thread.tacv2": "noisy-channel", "19:ops@thread.tacv2": "ops"},
+		idByChan:  map[string]string{"noisy-channel": "19:noisy@thread.tacv2", "ops": "19:ops@thread.tacv2"},
+		nickByMRI: map[string]string{"8:orgid:alice": "alice", "8:orgid:bob": "bob"},
+		mriByNick: make(map[string]string),
+	}
+
+	assert.True(t, m.IsLogExcludedChannelID("19:noisy@thread.tacv2"))
+	assert.True(t, m.IsLogExcludedChannelID("19:by-id@thread.tacv2"))
+	assert.False(t, m.IsLogExcludedChannelID("19:ops@thread.tacv2"))
+	assert.False(t, m.IsLogExcludedChannelID("48:notes"))
+	assert.False(t, m.IsLogExcludedChannelID("19:user1_user2@unq.gbl.spaces"))
+	assert.False(t, m.IsLogExcludedChannelID(""))
+
+	// cachedIRCChannelName falls back read-only without mutating chanByID.
+	longName := m.cachedIRCChannelName("19:long@thread.tacv2", &msteamsclient.Conversation{
+		ID:          "19:long@thread.tacv2",
+		Type:        msteamsclient.ConversationChannel,
+		DisplayName: "Very Long Channel " + strings.Repeat("alerts-", 15),
+	})
+	assert.LessOrEqual(t, len(longName), maxIRCChannelNameLen)
+	assert.True(t, strings.HasPrefix(longName, "very-long-channel-"))
+
+	groupName := m.cachedIRCChannelName("19:grp@thread.v2", &msteamsclient.Conversation{
+		ID:      "19:grp@thread.v2",
+		Type:    msteamsclient.ConversationGroup,
+		Members: []string{"8:orgid:alice", "8:orgid:bob"},
+	})
+	assert.Equal(t, "alice-bob", groupName)
+
+	m.namesMu.RLock()
+	_, mutatedLong := m.chanByID["19:long@thread.tacv2"]
+	_, mutatedGrp := m.chanByID["19:grp@thread.v2"]
+	m.namesMu.RUnlock()
+	assert.False(t, mutatedLong)
+	assert.False(t, mutatedGrp)
 }

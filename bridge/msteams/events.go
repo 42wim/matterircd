@@ -1,6 +1,7 @@
 package msteams
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"regexp"
@@ -143,6 +144,24 @@ func (m *MSTeams) handlePostEdited(msg *msteamsclient.Message) {
 
 	rc := m.cfg.Current()
 	if rc.MSTeams.DisableShowOwnModified && m.isOwnMRI(post.FromMRI) {
+		encodedID := encodeTeamsID(post.ConversationID, post.ID)
+		m.rememberMessageConv(encodedID, post.ConversationID)
+
+		parentID := ""
+		if post.RootMessageID != "" {
+			parentID = encodeTeamsID(post.ConversationID, post.RootMessageID)
+			m.rememberMessageConv(parentID, post.ConversationID)
+		}
+
+		sender := m.GetMe()
+		if sender == nil {
+			sender = m.resolveUserInfo(m.ctx, post.FromMRI, post.DisplayName)
+		}
+
+		if sender != nil {
+			m.cachePostContext(encodedID, parentID, sender, post.ContentText, rc.MSTeams.ShortenRepliesTo)
+		}
+
 		return
 	}
 
@@ -160,6 +179,15 @@ func (m *MSTeams) handlePostDeleted(msg *msteamsclient.Message) {
 		return
 	}
 
+	encodedID := encodeTeamsID(post.ConversationID, post.ID)
+	if m.msgParentCache != nil {
+		if cached, ok := m.msgParentCache.Get(encodedID); ok {
+			post = enrichDeletedPost(post, cached)
+		}
+
+		m.msgParentCache.Remove(encodedID)
+	}
+
 	rc := m.cfg.Current()
 	if rc.MSTeams.DisableShowOwnModified && m.isOwnMRI(post.FromMRI) {
 		return
@@ -167,21 +195,33 @@ func (m *MSTeams) handlePostDeleted(msg *msteamsclient.Message) {
 
 	m.ensureConversationSynced(m.ctx, post.ConversationID)
 
-	encodedID := encodeTeamsID(post.ConversationID, post.ID)
-	if post.ContentText == "" {
-		if cached, ok := m.msgParentCache.Get(encodedID); ok && cached.ReplyMsg != "" {
-			cp := *post
-			cp.ContentText = cached.ReplyMsg
-			post = &cp
-		}
-	}
-
-	m.msgParentCache.Remove(encodedID)
-
 	ev := m.chatMessageToEvent(m.ctx, post, "post_deleted")
 	if ev != nil {
 		m.sendEvent(ev)
 	}
+}
+
+func enrichDeletedPost(post *msteamsclient.ChatMessage, cached CachedPost) *msteamsclient.ChatMessage {
+	needText := post.ContentText == "" && cached.ReplyMsg != ""
+	needAuthor := post.FromMRI == "" && cached.ParentUser != nil && cached.ParentUser.User != ""
+
+	if !needText && !needAuthor {
+		return post
+	}
+
+	cp := *post
+	if needText {
+		cp.ContentText = cached.ReplyMsg
+	}
+
+	if needAuthor {
+		cp.FromMRI = cached.ParentUser.User
+		if cp.DisplayName == "" {
+			cp.DisplayName = cmp.Or(cached.ParentUser.Real, cached.ParentUser.Nick)
+		}
+	}
+
+	return &cp
 }
 
 func (m *MSTeams) handleReaction(msg *msteamsclient.Message, added bool) {
@@ -907,6 +947,84 @@ func (m *MSTeams) ensureConversationSynced(ctx context.Context, convID string) {
 	if err != nil && logger != nil {
 		logger.Debugf("ensureConversationSynced(%s) failed: %v", convID, err)
 	}
+}
+
+func (m *MSTeams) IsLogExcludedChannelID(channelID string) bool {
+	return m.isLogExcludedChannel(channelID)
+}
+
+func (m *MSTeams) isLogExcludedChannel(convID string) bool {
+	if m == nil || m.cfg == nil || convID == "" {
+		return false
+	}
+
+	brCfg := &m.cfg.Current().MSTeams.Bridge
+	if !brCfg.HasLogExcludeChannels() {
+		return false
+	}
+
+	if convID == "48:notes" || strings.HasSuffix(convID, "@unq.gbl.spaces") {
+		return false
+	}
+
+	var (
+		conv        *msteamsclient.Conversation
+		displayName string
+		topic       string
+	)
+
+	if m.mc != nil {
+		conv = m.mc.GetChannel(convID)
+		if conv != nil {
+			if conv.Type == msteamsclient.ConversationDM || conv.Type == msteamsclient.ConversationSelfNote {
+				return false
+			}
+
+			displayName = conv.DisplayName
+			topic = conv.Topic
+		}
+	}
+
+	ircName := m.cachedIRCChannelName(convID, conv)
+
+	return brCfg.IsLogExcludedChannel(convID, ircName, displayName, topic)
+}
+
+func (m *MSTeams) cachedIRCChannelName(convID string, conv *msteamsclient.Conversation) string {
+	m.namesMu.RLock()
+	ircName := m.chanByID[convID]
+	m.namesMu.RUnlock()
+
+	if ircName == "" && conv != nil {
+		var (
+			primaryTeamID string
+			multiTeam     bool
+		)
+
+		if conv.Type == msteamsclient.ConversationChannel && m.mc != nil {
+			teams := m.mc.GetTeams()
+			if len(teams) > 0 {
+				slices.SortFunc(teams, func(a, b *msteamsclient.Team) int {
+					return strings.Compare(a.ID, b.ID)
+				})
+				primaryTeamID = teams[0].ID
+			}
+
+			multiTeam = len(teams) > 1
+		}
+
+		prefixMain := m.cfg != nil && m.cfg.MSTeams().PrefixMainTeam
+
+		m.namesMu.RLock()
+		ircName = m.baseChannelNameLocked(conv, primaryTeamID, multiTeam, prefixMain)
+		m.namesMu.RUnlock()
+	}
+
+	if len(ircName) > maxIRCChannelNameLen {
+		ircName = strings.TrimRight(truncateUTF8(ircName, maxIRCChannelNameLen), "-_.")
+	}
+
+	return ircName
 }
 
 func (m *MSTeams) isDMConversation(convID string) bool {

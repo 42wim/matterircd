@@ -547,7 +547,13 @@ func (c *Client) appendMessagesSince(dst []*ChatMessage, raw []rawChatMessage, f
 			rawTS = parseTeamsTimeMillis(raw[i].ID, "")
 		}
 
-		if since > 0 && rawTS > 0 && rawTS <= since {
+		// Teams orders /messages pages by version timestamp (which advances on edits
+		// and reactions), so an older message modified after since can appear ahead
+		// of newer messages and must not terminate pagination early.
+		verTS := parseTeamsVersionMillis(raw[i].Version)
+		orderTS := max(rawTS, verTS)
+
+		if since > 0 && orderTS > 0 && orderTS <= since {
 			reachedSince = true
 		}
 
@@ -557,7 +563,8 @@ func (c *Client) appendMessagesSince(dst []*ChatMessage, raw []rawChatMessage, f
 		}
 
 		if msg.CreateAt <= since {
-			if msg.CreateAt > 0 {
+			effectiveTS := max(msg.CreateAt, verTS)
+			if since > 0 && effectiveTS > 0 && effectiveTS <= since {
 				reachedSince = true
 			}
 
