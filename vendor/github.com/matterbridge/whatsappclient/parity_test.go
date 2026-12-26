@@ -171,7 +171,9 @@ func TestHandleMessageEventConcurrentDedupAndSessionReset(t *testing.T) {
 	_ = c.takeSessionResourcesLocked()
 	c.Unlock()
 
+	// Simulate starting a fresh session (Login clears closing and sets User).
 	c.User = &User{JID: "15550000001@s.whatsapp.net", Me: true}
+	c.closing.Store(false)
 	c.handleMessageEvent(makeTextMessageEvent(chat, sender, "MSG-RACE-1", "after reset"))
 
 	msgs = drainMessages(c.MessageChan)
