@@ -1,6 +1,7 @@
 package mastodon
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"crypto/tls"
@@ -89,12 +90,16 @@ func isMastodonStreamingRequest(req *http.Request) bool {
 	return req != nil && req.URL != nil && strings.Contains(req.URL.Path, "/api/v1/streaming/")
 }
 
-func (t *mastodonStreamTransport) closeIfRetired(gen uint64, rt http.RoundTripper) {
+func (t *mastodonStreamTransport) isRetired(gen uint64) bool {
 	t.mu.RLock()
 	retired := t.gen != gen && !t.sharedTransport
 	t.mu.RUnlock()
 
-	if retired {
+	return retired
+}
+
+func (t *mastodonStreamTransport) closeIfRetired(gen uint64, rt http.RoundTripper) {
+	if t.isRetired(gen) {
 		closeTransportIdle(rt)
 	}
 }
@@ -120,6 +125,19 @@ func (t *mastodonStreamTransport) RoundTrip(req *http.Request) (*http.Response, 
 	}
 
 	if streaming && resp != nil && resp.StatusCode == http.StatusOK && resp.Body != nil {
+		var reqErr error
+		if req != nil {
+			reqErr = req.Context().Err()
+		}
+
+		if reqErr != nil || t.isRetired(gen) {
+			_ = resp.Body.Close()
+
+			t.closeIfRetired(gen, rt)
+
+			return nil, cmp.Or(reqErr, context.Canceled)
+		}
+
 		resp.Body = &trackedStreamBody{
 			ReadCloser: resp.Body,
 			onEnd:      t.onStreamEnd,
@@ -276,6 +294,10 @@ func (m *Mastodon) beginStreamAttempt() (context.Context, context.CancelFunc) {
 		parent = context.Background()
 	}
 
+	return m.beginStreamAttemptFor(parent)
+}
+
+func (m *Mastodon) beginStreamAttemptFor(parent context.Context) (context.Context, context.CancelFunc) {
 	streamCtx, cancel := context.WithCancel(parent)
 
 	m.streamMu.Lock()

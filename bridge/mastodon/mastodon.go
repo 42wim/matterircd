@@ -74,8 +74,8 @@ func applyMastodonLogLevel(rc *config.RuntimeConfig) {
 	}
 }
 
-func New(cfg *config.Config, cred bridge.Credentials, eventChan chan *bridge.Event, onConnect func(), onWsError ...func(error)) (bridge.Bridger, error) {
-	ctx, cancel := context.WithCancel(context.Background())
+func New(ctx context.Context, cfg *config.Config, cred bridge.Credentials, eventChan chan *bridge.Event, onConnect func(), onWsError ...func(error)) (bridge.Bridger, error) {
+	bridgeCtx, cancel := context.WithCancel(ctx)
 
 	var wsErrCb func(error)
 	if len(onWsError) > 0 {
@@ -88,7 +88,7 @@ func New(cfg *config.Config, cred bridge.Credentials, eventChan chan *bridge.Eve
 		streamConnectedCh: make(chan struct{}, 1),
 		onConnect:         onConnect,
 		onWsError:         wsErrCb,
-		ctx:               ctx,
+		ctx:               bridgeCtx,
 		cancel:            cancel,
 		cfg:               cfg,
 	}
@@ -98,7 +98,7 @@ func New(cfg *config.Config, cred bridge.Credentials, eventChan chan *bridge.Eve
 	logger.SetFormatter(&logger.TextFormatter{FullTimestamp: true})
 	applyMastodonLogLevel(rc)
 
-	mc, err := m.loginToMastodon()
+	mc, err := m.loginToMastodon(bridgeCtx)
 	if err != nil {
 		cancel()
 
@@ -154,6 +154,8 @@ func (m *Mastodon) Logout(ctx context.Context) error {
 			m.unregisterReloadHook()
 		}
 
+		m.sendLogoutEvent(ctx)
+
 		if m.cancel != nil {
 			m.cancel()
 		}
@@ -163,6 +165,21 @@ func (m *Mastodon) Logout(ctx context.Context) error {
 	})
 
 	return nil
+}
+
+func (m *Mastodon) sendLogoutEvent(ctx context.Context) {
+	if m.eventChan == nil {
+		return
+	}
+
+	timer := time.NewTimer(time.Second)
+	defer timer.Stop()
+
+	select {
+	case m.eventChan <- &bridge.Event{Type: "logout", Data: &bridge.LogoutEvent{}}:
+	case <-ctx.Done():
+	case <-timer.C:
+	}
 }
 
 func (m *Mastodon) MsgUser(ctx context.Context, username, text string) (string, error) {
@@ -370,7 +387,7 @@ func (m *Mastodon) IsDMChannelName(channelName string) bool {
 	return false
 }
 
-func (m *Mastodon) loginToMastodon() (*mastodon.Client, error) {
+func (m *Mastodon) loginToMastodon(ctx context.Context) (*mastodon.Client, error) {
 	rc := m.cfg.Current()
 
 	mc := mastodon.NewClient(&mastodon.Config{
@@ -386,12 +403,7 @@ func (m *Mastodon) loginToMastodon() (*mastodon.Client, error) {
 		m.serverHost = u.Hostname()
 	}
 
-	sessionCtx := m.ctx
-	if sessionCtx == nil {
-		sessionCtx = context.Background()
-	}
-
-	verifyCtx, verifyCancel := context.WithTimeout(sessionCtx, mastodonVerifyTimeout)
+	verifyCtx, verifyCancel := context.WithTimeout(ctx, mastodonVerifyTimeout)
 	defer verifyCancel()
 
 	account, err := mc.GetAccountCurrentUser(verifyCtx)
@@ -407,7 +419,7 @@ func (m *Mastodon) loginToMastodon() (*mastodon.Client, error) {
 	m.me = account
 	m.Unlock()
 
-	streamCtx, streamCancel := m.beginStreamAttempt()
+	streamCtx, streamCancel := m.beginStreamAttemptFor(ctx)
 
 	// events, err := mc.StreamingPublic(streamCtx, false)
 	events, err := m.openStream(streamCtx, mc)

@@ -5071,7 +5071,7 @@ func (u *User) openBridge(protocol string, eventChan chan *bridge.Event, onSynce
 
 	switch protocol {
 	case serviceMastodon:
-		return mastodon.New(u.cfg, cred, eventChan, onSynced, onWsError)
+		return mastodon.New(u.ctx, u.cfg, cred, eventChan, onSynced, onWsError)
 	case serviceMatrix:
 		br, _, err := matrix.New(u.ctx, u.cfg, cred, eventChan, onSynced, onWsError)
 
