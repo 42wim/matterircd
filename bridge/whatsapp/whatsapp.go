@@ -283,7 +283,14 @@ func newWithLogin(
 		return nil, nil, w.storedAuthExpiredErr()
 	}
 
-	w.connected.Store(wc.Connected())
+	connected := wc.Connected()
+	w.connected.Store(connected)
+
+	if connected {
+		w.reconnectSyncNeeded.Store(false)
+		w.reconnectRefreshGroups.Store(false)
+	}
+
 	w.initialLoginDone.Store(true)
 
 	// Re-check after publishing initialLoginDone in case handleAuthExpired ran
@@ -391,7 +398,15 @@ func (w *WhatsApp) prepareWsConnect(wc *whatsappclient.Client) bool {
 	w.initialClientConnectSeen.Store(true)
 	w.initialConnectSent.Store(true)
 
-	if isReconnect && w.cfg != nil && w.cfg.Current().WhatsApp.ForceSyncOnReconnect {
+	if isReconnect {
+		w.syncOnReconnect(wc)
+	}
+
+	return !w.loggedOut.Load() && w.ctx.Err() == nil && !w.authExpired.Load()
+}
+
+func (w *WhatsApp) syncOnReconnect(wc *whatsappclient.Client) {
+	if w.cfg != nil && w.cfg.Current().WhatsApp.ForceSyncOnReconnect {
 		if wc != nil {
 			wc.SyncContacts(w.ctx)
 		}
@@ -400,7 +415,9 @@ func (w *WhatsApp) prepareWsConnect(wc *whatsappclient.Client) bool {
 		w.emitUpdatedUsers(changedUsers)
 	}
 
-	return !w.loggedOut.Load() && w.ctx.Err() == nil && !w.authExpired.Load()
+	if wc != nil && w.reconnectRefreshGroups.Swap(false) {
+		wc.RefreshGroups(w.ctx)
+	}
 }
 
 func (w *WhatsApp) handleWsDisconnect(err error, onWsDisconnect func(error)) {
@@ -1027,6 +1044,27 @@ func (w *WhatsApp) GetChannelName(_ context.Context, channelID string) string {
 	}
 
 	return "#" + w.channelNameByID(channelID)
+}
+
+func (w *WhatsApp) IsLogExcludedChannelID(channelID string) bool {
+	if channelID == "" || w.cfg == nil {
+		return false
+	}
+
+	brCfg := &w.cfg.WhatsApp().Bridge
+	if !brCfg.HasLogExcludeChannels() {
+		return false
+	}
+
+	w.namesMu.RLock()
+	name := w.chanByID[channelID]
+	w.namesMu.RUnlock()
+
+	if name == "" {
+		return false
+	}
+
+	return brCfg.IsLogExcludedChannel("#" + name)
 }
 
 func (w *WhatsApp) GetChannelID(_ context.Context, name, _ string) string {

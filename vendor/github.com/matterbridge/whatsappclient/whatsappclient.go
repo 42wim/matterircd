@@ -80,16 +80,17 @@ type Client struct {
 	connectReady chan error
 	teardownDone chan struct{}
 
-	connected              atomic.Bool
-	initialConnected       atomic.Bool
-	enablePresence         atomic.Bool
-	presencePending        atomic.Bool
-	fullSyncContactsDirty  atomic.Bool
-	keepAliveResetInFlight atomic.Bool
-	connectGen             atomic.Uint64
-	watchdogResetWall      atomic.Int64
-	watchdogResetSeq       atomic.Uint64
-	watchdogClock          func() time.Time
+	connected             atomic.Bool
+	closing               atomic.Bool
+	initialConnected      atomic.Bool
+	enablePresence        atomic.Bool
+	presencePending       atomic.Bool
+	fullSyncContactsDirty atomic.Bool
+	resetInFlightGen      atomic.Uint64
+	connectGen            atomic.Uint64
+	watchdogResetWall     atomic.Int64
+	watchdogResetSeq      atomic.Uint64
+	watchdogClock         func() time.Time
 
 	wa                  *whatsmeow.Client
 	handlerID           uint32
@@ -229,6 +230,7 @@ func (c *Client) Login(ctx context.Context) error {
 		return context.Canceled
 	}
 
+	c.closing.Store(false)
 	c.initialConnected.Store(false)
 
 	if c.emittedPosted != nil {
@@ -395,10 +397,11 @@ func (c *Client) takeSessionResourcesLocked() sessionResources {
 		lock:        c.lock,
 	}
 
+	c.closing.Store(true)
 	c.connectGen.Add(1)
 	c.connected.Store(false)
 	c.initialConnected.Store(false)
-	c.keepAliveResetInFlight.Store(false)
+	c.resetInFlightGen.Store(0)
 
 	if c.emittedPosted != nil {
 		c.emittedPosted.Purge()
@@ -511,7 +514,7 @@ func (c *Client) Logout(_ context.Context) error {
 	inFlight := c.teardownDone
 
 	var done chan struct{}
-	if res.wa != nil || res.rawDB != nil || res.lock != nil {
+	if res.wa != nil || res.rawDB != nil || res.lock != nil || res.cancel != nil {
 		done = make(chan struct{})
 		c.teardownDone = done
 	}
@@ -622,8 +625,15 @@ func (c *Client) triggerConnectionResetIf(ctx context.Context, expectedWA *whats
 	}
 
 	gen := c.connectGen.Load()
+	token := gen + 1
 
-	if !c.keepAliveResetInFlight.CompareAndSwap(false, true) {
+	if !c.resetInFlightGen.CompareAndSwap(0, token) {
+		return
+	}
+
+	if c.connectGen.Load() != gen {
+		c.resetInFlightGen.CompareAndSwap(token, 0)
+
 		return
 	}
 
@@ -634,14 +644,14 @@ func (c *Client) triggerConnectionResetIf(ctx context.Context, expectedWA *whats
 
 	stillCurrent := expectedWA == nil || wa == expectedWA
 	if ctx.Err() != nil || !stillCurrent || (allow != nil && !allow()) {
-		c.keepAliveResetInFlight.Store(false)
+		c.resetInFlightGen.CompareAndSwap(token, 0)
 
 		return
 	}
 
 	if resetFn == nil {
 		if wa == nil {
-			c.keepAliveResetInFlight.Store(false)
+			c.resetInFlightGen.CompareAndSwap(token, 0)
 
 			return
 		}
@@ -657,12 +667,16 @@ func (c *Client) triggerConnectionResetIf(ctx context.Context, expectedWA *whats
 }
 
 func (c *Client) runConnectionReset(ctx context.Context, gen uint64, resetFn func()) {
+	token := gen + 1
+
 	if c.connectGen.Load() != gen {
+		c.resetInFlightGen.CompareAndSwap(token, 0)
+
 		return
 	}
 
 	if ctx.Err() != nil || !c.connected.Load() {
-		c.keepAliveResetInFlight.Store(false)
+		c.resetInFlightGen.CompareAndSwap(token, 0)
 
 		return
 	}
@@ -832,7 +846,7 @@ func normalizeDigits(s string) string {
 }
 
 func (c *Client) emit(msg *Message) {
-	if msg == nil {
+	if msg == nil || c.closing.Load() {
 		return
 	}
 
@@ -840,14 +854,32 @@ func (c *Client) emit(msg *Message) {
 	ctx := c.Ctx
 	c.RUnlock()
 
-	if ctx == nil {
-		ctx = context.Background()
+	if ctx != nil && ctx.Err() != nil {
+		return
 	}
 
 	select {
 	case c.MessageChan <- msg:
-	case <-ctx.Done():
-	case <-time.After(5 * time.Second):
+		return
+	default:
+	}
+
+	if c.closing.Load() {
+		return
+	}
+
+	var done <-chan struct{}
+	if ctx != nil {
+		done = ctx.Done()
+	}
+
+	timer := time.NewTimer(5 * time.Second)
+	defer timer.Stop()
+
+	select {
+	case c.MessageChan <- msg:
+	case <-done:
+	case <-timer.C:
 		c.logger.Warnf("dropping WhatsApp event %s: MessageChan full", msg.Type)
 	}
 }

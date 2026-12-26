@@ -76,12 +76,6 @@ func (w *WhatsApp) handleConnected() {
 	}
 
 	w.connected.Store(true)
-
-	if w.reconnectRefreshGroups.Swap(false) && w.wc != nil {
-		w.goTracked(func() {
-			w.wc.RefreshGroups(w.ctx)
-		})
-	}
 }
 
 func (w *WhatsApp) handleDisconnected(err error) {
@@ -209,7 +203,10 @@ func (w *WhatsApp) emitGroupMetadataUpdates(
 				DisplayName: g.Title,
 			},
 		})
-		w.rehydrateRenamedChannel(g)
+
+		if slices.Contains(renamed, g.ID) {
+			w.rehydrateRenamedChannel(g)
+		}
 
 		skipID = g.ID
 	}
