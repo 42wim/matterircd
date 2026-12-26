@@ -440,6 +440,22 @@ func TestMarkdown2ircImagesAndLinks(t *testing.T) {
 			}
 		})
 	}
+
+	unicodeTests := []struct {
+		name, input, want string
+	}{
+		{"unicode image with alt text", "![diagram](https://example.com/a.png)", "\x1f[🖼️image: diagram]\x1f\u00a0(https://example.com/a.png)"},
+		{"unicode image with empty alt text", "![](https://example.com/a.png)", "\x1f[🖼️image]\x1f\u00a0(https://example.com/a.png)"},
+		{"unicode image inside heading", "# ![icon](https://example.com/i.png) Title", "═══ \x02\x1f[🖼️image: icon]\x1f\u00a0(https://example.com/i.png) Title\x02 ═══"},
+	}
+
+	for _, tc := range unicodeTests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := Markdown2irc(tc.input, "", "", true); got != tc.want {
+				t.Errorf("Markdown2irc(%q, unicode=true) = %q, want %q", tc.input, got, tc.want)
+			}
+		})
+	}
 }
 
 //nolint:funlen,goconst
@@ -578,6 +594,139 @@ func TestMarkdownLinkFormatting(t *testing.T) {
 
 			if got := FormatMarkdownAndEmojiWithOpts(tc.input, opts); got != tc.want {
 				t.Errorf("FormatMarkdownAndEmojiWithOpts(%q) = %q, want %q", tc.input, got, tc.want)
+			}
+		})
+	}
+}
+
+//nolint:goconst
+func TestFormatLink(t *testing.T) {
+	tests := []struct {
+		name     string
+		label    string
+		url      string
+		linkText string
+		linkURL  string
+		want     string
+	}{
+		{
+			name:     "default underline text and plain URL",
+			label:    "[file: report.txt, 12KBytes]",
+			url:      "https://example.com/report.txt",
+			linkText: "\x1f",
+			linkURL:  "",
+			want:     "\x1f[file: report.txt, 12KBytes]\x1f\u00a0(https://example.com/report.txt)",
+		},
+		{
+			name:     "plain text and plain URL when both empty",
+			label:    "[file: report.txt]",
+			url:      "https://example.com/report.txt",
+			linkText: "",
+			linkURL:  "",
+			want:     "[file: report.txt]\u00a0(https://example.com/report.txt)",
+		},
+		{
+			name:     "color-only text and color-only URL carry color to parens",
+			label:    "[file: report.txt, 12KBytes]",
+			url:      "https://example.com/report.txt",
+			linkText: "\x0312",
+			linkURL:  "\x0314",
+			want:     "\x0312[file: report.txt, 12KBytes]\x03\u00a0\x0312(\x03\x0314https://example.com/report.txt\x03\x0312)\x03",
+		},
+		{
+			name:     "underline plus color carries color only to parens",
+			label:    "[file: report.txt]",
+			url:      "https://example.com/report.txt",
+			linkText: "\x1f\x0314",
+			linkURL:  "",
+			want:     "\x1f\x0314[file: report.txt]\x1f\x03\u00a0\x0314(\x03https://example.com/report.txt\x0314)\x03",
+		},
+		{
+			name:     "bold plus fg and bg color carries to parens",
+			label:    "[file: report.txt]",
+			url:      "https://example.com/report.txt",
+			linkText: "\x02\x0300,12",
+			linkURL:  "\x0314",
+			want:     "\x02\x0300,12[file: report.txt]\x02\x03\u00a0\x02\x0300,12(\x02\x03\x0314https://example.com/report.txt\x03\x02\x0300,12)\x02\x03",
+		},
+		{
+			name:     "hex color carries to parens",
+			label:    "[file: report.txt]",
+			url:      "https://example.com/report.txt",
+			linkText: "\x045d89ef",
+			linkURL:  "\x04888888",
+			want:     "\x045d89ef[file: report.txt]\x04\u00a0\x045d89ef(\x04\x04888888https://example.com/report.txt\x04\x045d89ef)\x04",
+		},
+		{
+			name:     "mIRC color reset before numeric URL inserts bold guard",
+			label:    "[file: router.cfg]",
+			url:      "192.168.1.1/router.cfg",
+			linkText: "\x0312",
+			linkURL:  "",
+			want:     "\x0312[file: router.cfg]\x03\u00a0\x0312(\x03\x02\x02192.168.1.1/router.cfg\x0312)\x03",
+		},
+		{
+			name:     "hex color reset before hex URL inserts bold guard",
+			label:    "[file: dump.bin]",
+			url:      "abcdef.example/dump.bin",
+			linkText: "\x04112233",
+			linkURL:  "",
+			want:     "\x04112233[file: dump.bin]\x04\u00a0\x04112233(\x04\x02\x02abcdef.example/dump.bin\x04112233)\x04",
+		},
+		{
+			name:     "URL-only color wraps parens and URL",
+			label:    "[file: report.txt]",
+			url:      "https://example.com/report.txt",
+			linkText: "",
+			linkURL:  "\x0314",
+			want:     "[file: report.txt]\u00a0\x0314(https://example.com/report.txt)\x03",
+		},
+		{
+			name:     "empty URL formats label only",
+			label:    "[file: report.txt, 12KBytes]",
+			url:      "",
+			linkText: "\x1f",
+			linkURL:  "\x0314",
+			want:     "\x1f[file: report.txt, 12KBytes]\x1f",
+		},
+		{
+			name:     "empty URL with empty linkText returns plain label",
+			label:    "[file: report.txt]",
+			url:      "",
+			linkText: "",
+			linkURL:  "",
+			want:     "[file: report.txt]",
+		},
+		{
+			name:     "empty label formats URL only",
+			label:    "",
+			url:      "https://example.com/report.txt",
+			linkText: "\x1f",
+			linkURL:  "\x0314",
+			want:     "\x0314https://example.com/report.txt\x03",
+		},
+		{
+			name:     "empty label with empty linkURL returns plain URL",
+			label:    "",
+			url:      "https://example.com/report.txt",
+			linkText: "\x1f",
+			linkURL:  "",
+			want:     "https://example.com/report.txt",
+		},
+		{
+			name:     "both empty returns empty string",
+			label:    "",
+			url:      "",
+			linkText: "\x1f",
+			linkURL:  "\x0314",
+			want:     "",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := FormatLink(tc.label, tc.url, tc.linkText, tc.linkURL); got != tc.want {
+				t.Errorf("FormatLink(%q, %q, %q, %q) = %q, want %q", tc.label, tc.url, tc.linkText, tc.linkURL, got, tc.want)
 			}
 		})
 	}

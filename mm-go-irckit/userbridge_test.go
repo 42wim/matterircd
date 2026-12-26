@@ -1497,7 +1497,7 @@ func TestIdentHostSanitizationWirePathsAndAbortRestore(t *testing.T) {
 		Sender:    bobInfo,
 		Files:     []*bridge.File{{Name: "report.txt", URL: "https://example.com/report.txt"}},
 	}))
-	assert.Contains(t, rc.take(), ":bob!11111111-2222-3333-4444-555555555555@teams.microsoft.com PRIVMSG "+ch.String()+" :\x1ddownload file - https://example.com/report.txt (report.txt)\x1d\r\n")
+	assert.Contains(t, rc.take(), ":bob!11111111-2222-3333-4444-555555555555@teams.microsoft.com PRIVMSG "+ch.String()+" :[file: report.txt]\u00a0(https://example.com/report.txt)\r\n")
 
 	u.capsMu.Lock()
 	u.Caps = map[string]bool{"message-tags": true}
@@ -7674,7 +7674,8 @@ func TestLogExcludeReloadRenamesIRCv3AndHandlers(t *testing.T) {
 	})
 	assert.Contains(t, logBuf.String(), "JOIN #old-flux")
 	assert.NotContains(t, logBuf.String(), "prefixContext")
-	assert.NotContains(t, logBuf.String(), "download file")
+	assert.NotContains(t, logBuf.String(), "[file:")
+	assert.NotContains(t, logBuf.String(), "https://example.org/a.txt")
 
 	_ = rc.take()
 
@@ -8079,4 +8080,131 @@ func TestCmdWhoAndWhoisSanitizeLeadingColonMiddleParams(t *testing.T) {
 	assert.Equal(t, irc.RPL_WHOREPLY, parsedWho.Command)
 	assert.Equal(t, []string{"me", "#ops", "_badident", "0::1", "*", "me", "H"}, parsedWho.Params)
 	assert.Equal(t, "0 Me", parsedWho.Trailing)
+}
+
+func TestFormatFileDownloadFormatting(t *testing.T) {
+	t.Run("label text and message variants", func(t *testing.T) {
+		defaultFC := &config.FormatterConfig{MarkdownLinkText: "\x1f"}
+		unicodeFC := &config.FormatterConfig{MarkdownLinkText: "\x1f", Unicode: true}
+		coloredFC := &config.FormatterConfig{MarkdownLinkText: "\x0312", MarkdownLinkURL: "\x0314"}
+		coloredUnicodeFC := &config.FormatterConfig{MarkdownLinkText: "\x0312", MarkdownLinkURL: "\x0314", Unicode: true}
+		plainFC := &config.FormatterConfig{}
+
+		assert.Empty(t, formatFileDownloadLabel(nil, false))
+		assert.Empty(t, formatFileDownloadLabel(nil, true))
+		assert.Empty(t, formatFileDownloadText(nil))
+		assert.Empty(t, formatFileDownloadMessage(nil, defaultFC))
+
+		fileWithSize := &bridge.File{Name: "report.txt", URL: "https://example.com/report.txt", Size: 12 * 1024}
+		assert.Equal(t, "[file: report.txt, 12KBytes]", formatFileDownloadLabel(fileWithSize, false))
+		assert.Equal(t, "[📥file: report.txt, 12KBytes]", formatFileDownloadLabel(fileWithSize, true))
+		assert.Equal(t, "[file: report.txt, 12KBytes] (https://example.com/report.txt)", formatFileDownloadText(fileWithSize))
+		assert.Equal(t, "\x1f[file: report.txt, 12KBytes]\x1f\u00a0(https://example.com/report.txt)", formatFileDownloadMessage(fileWithSize, defaultFC))
+		assert.Equal(t, "\x1f[📥file: report.txt, 12KBytes]\x1f\u00a0(https://example.com/report.txt)", formatFileDownloadMessage(fileWithSize, unicodeFC))
+		assert.Equal(t, "\x0312[file: report.txt, 12KBytes]\x03\u00a0\x0312(\x03\x0314https://example.com/report.txt\x03\x0312)\x03", formatFileDownloadMessage(fileWithSize, coloredFC))
+		assert.Equal(t, "\x0312[📥file: report.txt, 12KBytes]\x03\u00a0\x0312(\x03\x0314https://example.com/report.txt\x03\x0312)\x03", formatFileDownloadMessage(fileWithSize, coloredUnicodeFC))
+		assert.Equal(t, "[file: report.txt, 12KBytes]\u00a0(https://example.com/report.txt)", formatFileDownloadMessage(fileWithSize, plainFC))
+		assert.Equal(t, "[file: report.txt, 12KBytes]\u00a0(https://example.com/report.txt)", formatFileDownloadMessage(fileWithSize, nil))
+
+		smallFile := &bridge.File{Name: "tiny.bin", URL: "https://example.com/tiny.bin", Size: 512}
+		assert.Equal(t, "[file: tiny.bin, 1KBytes]", formatFileDownloadLabel(smallFile, false))
+		assert.Equal(t, "[📥file: tiny.bin, 1KBytes]", formatFileDownloadLabel(smallFile, true))
+
+		unknownSizeFile := &bridge.File{Name: "notes.md", URL: "https://example.com/notes.md"}
+		assert.Equal(t, "[file: notes.md]", formatFileDownloadLabel(unknownSizeFile, false))
+		assert.Equal(t, "[📥file: notes.md]", formatFileDownloadLabel(unknownSizeFile, true))
+		assert.Equal(t, "[file: notes.md] (https://example.com/notes.md)", formatFileDownloadText(unknownSizeFile))
+		assert.Equal(t, "\x1f[file: notes.md]\x1f\u00a0(https://example.com/notes.md)", formatFileDownloadMessage(unknownSizeFile, defaultFC))
+		assert.Equal(t, "\x1f[📥file: notes.md]\x1f\u00a0(https://example.com/notes.md)", formatFileDownloadMessage(unknownSizeFile, unicodeFC))
+
+		unnamedSizedFile := &bridge.File{URL: "https://example.com/blob", Size: 4096}
+		assert.Equal(t, "[file: 4KBytes]", formatFileDownloadLabel(unnamedSizedFile, false))
+		assert.Equal(t, "[📥file: 4KBytes]", formatFileDownloadLabel(unnamedSizedFile, true))
+		assert.Equal(t, "\x1f[file: 4KBytes]\x1f\u00a0(https://example.com/blob)", formatFileDownloadMessage(unnamedSizedFile, defaultFC))
+		assert.Equal(t, "\x1f[📥file: 4KBytes]\x1f\u00a0(https://example.com/blob)", formatFileDownloadMessage(unnamedSizedFile, unicodeFC))
+
+		unnamedUnsizedFile := &bridge.File{URL: "https://example.com/blob"}
+		assert.Equal(t, "[file]", formatFileDownloadLabel(unnamedUnsizedFile, false))
+		assert.Equal(t, "[📥file]", formatFileDownloadLabel(unnamedUnsizedFile, true))
+		assert.Equal(t, "\x1f[file]\x1f\u00a0(https://example.com/blob)", formatFileDownloadMessage(unnamedUnsizedFile, defaultFC))
+		assert.Equal(t, "\x1f[📥file]\x1f\u00a0(https://example.com/blob)", formatFileDownloadMessage(unnamedUnsizedFile, unicodeFC))
+
+		noURLFile := &bridge.File{Name: "offline.pdf", Size: 2048}
+		assert.Equal(t, "[file: offline.pdf, 2KBytes]", formatFileDownloadText(noURLFile))
+		assert.Equal(t, "\x1f[file: offline.pdf, 2KBytes]\x1f", formatFileDownloadMessage(noURLFile, defaultFC))
+		assert.Equal(t, "\x1f[📥file: offline.pdf, 2KBytes]\x1f", formatFileDownloadMessage(noURLFile, unicodeFC))
+	})
+
+	t.Run("live FileEvent, replay, and scrollback honor MarkdownLinkText, MarkdownLinkURL, and Unicode", func(t *testing.T) {
+		tomlCfg := `[mattermost]
+MarkdownLinkText = '\x0312'
+MarkdownLinkURL = '\x0314'
+Unicode = true
+`
+		base := &replayTestBridge{protocol: serviceMattermost}
+		br := &formatterTestBridge{replayTestBridge: base}
+
+		u, rc := newRecordingTestUserBridge(t, tomlCfg, base)
+		u.setBridgeLocked(br)
+		br.cfg = u.cfg
+
+		if srv, ok := u.Srv.(*server); ok {
+			srv.u = u
+		}
+
+		ch := u.Srv.Channel("ch-files")
+
+		err := ch.Join(u)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		rc.take()
+
+		alice := &bridge.UserInfo{Nick: "alice", User: "u-alice", Ident: "alice", Host: "mm.example"}
+		file := &bridge.File{Name: "report.txt", URL: "https://example.com/report.txt", Size: 12 * 1024}
+		want := "\x0312[📥file: report.txt, 12KBytes]\x03\u00a0\x0312(\x03\x0314https://example.com/report.txt\x03\x0312)\x03"
+
+		// 1. Live FileEvent
+		assert.True(t, u.handleFileEvent(br, 0, &bridge.FileEvent{
+			ChannelID:   "ch-files",
+			ChannelType: "O",
+			Sender:      alice,
+			MessageID:   "m-live",
+			Files:       []*bridge.File{file},
+		}))
+		assert.Contains(t, rc.take(), "PRIVMSG "+ch.String()+" :"+want+"\r\n")
+
+		// 2. Replay
+		base.getReplayEvents = func(_ context.Context, _ string, _ int64) []*bridge.Event {
+			return []*bridge.Event{{
+				Data: &bridge.ChannelMessageEvent{
+					ChannelID:   "ch-files",
+					ChannelType: "O",
+					Sender:      alice,
+					MessageID:   "m-replay",
+					CreateAt:    1700000000000,
+					Files:       []*bridge.File{file},
+				},
+			}}
+		}
+
+		_, ok := u.replayHistoryEvents(t.Context(), br, &bridge.ChannelInfo{ID: "ch-files", Name: ch.String()}, 1, "test", false, false, 0)
+		assert.True(t, ok)
+		assert.Contains(t, rc.take(), want+"\r\n")
+
+		// 3. Scrollback (also verifies nil file entries are skipped safely)
+		scrollEv := &bridge.Event{
+			Data: &bridge.ChannelMessageEvent{
+				ChannelID:   "ch-files",
+				ChannelType: "O",
+				Sender:      alice,
+				MessageID:   "m-scroll",
+				CreateAt:    1700000000000,
+				Files:       []*bridge.File{nil, file},
+			},
+		}
+		dispatchHistoricalEvent(u, br, u, scrollEv, "", nil, false)
+		assert.Contains(t, rc.take(), want+"\r\n")
+	})
 }

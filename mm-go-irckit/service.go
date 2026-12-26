@@ -1790,7 +1790,11 @@ func dispatchHistoricalEvent(u *User, br bridge.Bridger, toUser *User, event *br
 	}
 
 	for i, f := range files {
-		fileMsg := formatFileDownloadMessage(f)
+		if f == nil {
+			continue
+		}
+
+		fileMsg := formatFileDownloadMessage(f, fc)
 		currMsgID := msgID
 		currParentID := parentID
 		showContext := showMulti || (!suffixOnly && len(lines) == 0 && i == 0) || (suffixOnly && i == len(files)-1)

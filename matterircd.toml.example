@@ -263,7 +263,7 @@ gops = false
 #MarkdownBlockQuoteChar = "|"
 # IRC formatting code(s) for inline code (default "")
 #MarkdownInlineCode = ""
-# IRC formatting codes for Markdown links [text](url). (default '\x1f' for text, "" for URL)
+# IRC formatting codes for Markdown links [text](url) and file download links. (default '\x1f' for text, "" for URL)
 #MarkdownLinkText = '\x1f'
 #MarkdownLinkURL = ""
 

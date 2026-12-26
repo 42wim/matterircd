@@ -2007,18 +2007,65 @@ func (u *User) handleChannelMessageEvent(br bridge.Bridger, sessionGen uint64, e
 	return true
 }
 
-func formatFileDownloadText(f *bridge.File) string {
-	if f.Size <= 0 {
-		return "download file - " + f.URL + " (" + f.Name + ")"
+func formatFileDownloadLabel(f *bridge.File, useUnicode bool) string {
+	if f == nil {
+		return ""
 	}
 
-	sizeKB := max(1, f.Size/1024)
+	prefix := "[file: "
+	emptyLabel := "[file]"
 
-	return "download file - " + f.URL + " (" + f.Name + ", " + strconv.FormatInt(sizeKB, 10) + "KBytes)"
+	if useUnicode {
+		prefix = "[📥file: "
+		emptyLabel = "[📥file]"
+	}
+
+	switch {
+	case f.Name != "" && f.Size > 0:
+		sizeKB := max(1, f.Size/1024)
+
+		return prefix + f.Name + ", " + strconv.FormatInt(sizeKB, 10) + "KBytes]"
+	case f.Name != "":
+		return prefix + f.Name + "]"
+	case f.Size > 0:
+		sizeKB := max(1, f.Size/1024)
+
+		return prefix + strconv.FormatInt(sizeKB, 10) + "KBytes]"
+	default:
+		return emptyLabel
+	}
 }
 
-func formatFileDownloadMessage(f *bridge.File) string {
-	return "\x1d" + formatFileDownloadText(f) + "\x1d"
+func formatFileDownloadText(f *bridge.File) string {
+	if f == nil {
+		return ""
+	}
+
+	label := formatFileDownloadLabel(f, false)
+	if f.URL == "" {
+		return label
+	}
+
+	return label + " (" + f.URL + ")"
+}
+
+func formatFileDownloadMessage(f *bridge.File, fc *config.FormatterConfig) string {
+	if f == nil {
+		return ""
+	}
+
+	var (
+		linkText, linkURL string
+		useUnicode        bool
+	)
+
+	if fc != nil {
+		linkText = fc.MarkdownLinkText
+		linkURL = fc.MarkdownLinkURL
+		useUnicode = fc.Unicode
+	}
+
+	return utils.FormatLink(formatFileDownloadLabel(f, useUnicode), f.URL, linkText, linkURL)
 }
 
 //nolint:funlen,gocognit,gocyclo
@@ -2102,6 +2149,8 @@ func (u *User) handleFileEvent(br bridge.Bridger, sessionGen uint64, event *brid
 	fileLogExcluded := debugEnabled && (u.isLogExcludedSenderFor(br, brCfg, event.Sender, "", ghost) ||
 		u.isLogExcludedResolvedChannel(br, brCfg, event.ChannelType, event.ChannelID, ch, isSystemSender(event.Sender)))
 
+	fc := br.FormatterConfig()
+
 	for _, f := range files {
 		if f == nil {
 			continue
@@ -2115,7 +2164,7 @@ func (u *User) handleFileEvent(br bridge.Bridger, sessionGen uint64, event *brid
 			continue
 		}
 
-		fileMsg := formatFileDownloadMessage(f)
+		fileMsg := formatFileDownloadMessage(f, fc)
 
 		if brCfg.PrefixContext || brCfg.SuffixContext {
 			threadMsgID := u.prefixContextFor(br, event.ChannelID, event.MessageID, event.ParentID, "posted_file", fileLogExcluded)
@@ -4554,7 +4603,7 @@ func (u *User) replayHistoryEvents(ctx context.Context, br bridge.Bridger, brcha
 				continue
 			}
 
-			fileMsg := formatFileDownloadMessage(f)
+			fileMsg := formatFileDownloadMessage(f, fc)
 
 			if hasContext {
 				var threadMsgID string

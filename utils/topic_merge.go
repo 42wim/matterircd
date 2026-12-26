@@ -389,12 +389,7 @@ func matchMarkdownLinkSpans(raw, irc string, rawOffset, closeBracket int, pm *pa
 	}
 
 	if isImage {
-		if labelRaw != "" {
-			pos, ok = consumePrefix(irc, pos, "[image: ")
-		} else {
-			pos, ok = consumePrefix(irc, pos, "[image]")
-		}
-
+		pos, ok = consumePrefix(irc, pos, imageLabelPrefix(opts.Unicode, labelRaw != ""))
 		if !ok {
 			return out, 0, 0, false
 		}

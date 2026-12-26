@@ -2300,16 +2300,32 @@ func needsColorResetGuard(closeCode string, nextByte byte) bool {
 	}
 }
 
-func writeLinkOrImage(b *strings.Builder, linkText string, urlID int, firstURLByte, nextByte byte, isImage bool, lf linkFormat) {
+func imageLabelPrefix(useUnicode, hasAlt bool) string {
+	if useUnicode {
+		if hasAlt {
+			return "[🖼️image: "
+		}
+
+		return "[🖼️image]"
+	}
+
+	if hasAlt {
+		return "[image: "
+	}
+
+	return "[image]"
+}
+
+func writeLinkOrImage(b *strings.Builder, linkText string, urlID int, firstURLByte, nextByte byte, isImage, useUnicode bool, lf linkFormat) {
 	b.WriteString(lf.textOpen)
 
 	switch {
 	case isImage && linkText != "":
-		b.WriteString("[image: ")
+		b.WriteString(imageLabelPrefix(useUnicode, true))
 		b.WriteString(linkText)
 		b.WriteByte(']')
 	case isImage:
-		b.WriteString("[image]")
+		b.WriteString(imageLabelPrefix(useUnicode, false))
 	default:
 		b.WriteString(linkText)
 	}
@@ -2373,15 +2389,10 @@ func isRedundantLinkLabel(label, url string) bool {
 	return false
 }
 
-// replaceLinksAndImages converts Markdown links [text](url) and images ![alt](url),
-// storing URLs in tokens so subsequent emphasis passes do not mangle them.
-//
-//nolint:funlen,gocyclo
-func replaceLinksAndImages(msg string, tokens []mdToken, linkTextOpen, linkURLOpen string) (string, []mdToken) {
-	var b strings.Builder
-
+func makeLinkFormat(linkTextOpen, linkURLOpen string) linkFormat {
 	parenOpen := ircLinkParenFormat(linkTextOpen)
-	lf := linkFormat{
+
+	return linkFormat{
 		textOpen:   linkTextOpen,
 		textClose:  ircFormatClose(linkTextOpen),
 		urlOpen:    linkURLOpen,
@@ -2389,6 +2400,95 @@ func replaceLinksAndImages(msg string, tokens []mdToken, linkTextOpen, linkURLOp
 		parenOpen:  parenOpen,
 		parenClose: ircFormatClose(parenOpen),
 	}
+}
+
+func wrapIRCFormat(open, text, closeCode string) string {
+	if open == "" && closeCode == "" {
+		return text
+	}
+
+	var b strings.Builder
+
+	b.Grow(len(open) + len(text) + len(closeCode))
+	b.WriteString(open)
+	b.WriteString(text)
+	b.WriteString(closeCode)
+
+	return b.String()
+}
+
+// FormatLink formats a label and URL using MarkdownLinkText / MarkdownLinkURL
+// IRC formatting semantics, matching Markdown links [label](url).
+func FormatLink(label, url, linkText, linkURL string) string {
+	if label == "" && url == "" {
+		return ""
+	}
+
+	lf := makeLinkFormat(linkText, linkURL)
+
+	if url == "" {
+		return wrapIRCFormat(lf.textOpen, label, lf.textClose)
+	}
+
+	if label == "" {
+		return wrapIRCFormat(lf.urlOpen, url, lf.urlClose)
+	}
+
+	guard := lf.parenOpen != "" && lf.urlOpen == "" && needsColorResetGuard(lf.parenClose, url[0])
+	n := len(lf.textOpen) + len(label) + len(lf.textClose) + len("\u00a0") +
+		len(lf.urlOpen) + 2 + len(url) + len(lf.urlClose)
+
+	if lf.parenOpen != "" {
+		n += 2 * (len(lf.parenOpen) + len(lf.parenClose))
+		if guard {
+			n += 2
+		}
+	}
+
+	var b strings.Builder
+
+	b.Grow(n)
+	b.WriteString(lf.textOpen)
+	b.WriteString(label)
+	b.WriteString(lf.textClose)
+	b.WriteString("\u00a0")
+
+	if lf.parenOpen == "" {
+		b.WriteString(lf.urlOpen)
+		b.WriteByte('(')
+		b.WriteString(url)
+		b.WriteByte(')')
+		b.WriteString(lf.urlClose)
+
+		return b.String()
+	}
+
+	b.WriteString(lf.parenOpen)
+	b.WriteByte('(')
+	b.WriteString(lf.parenClose)
+
+	if guard {
+		b.WriteString("\x02\x02")
+	}
+
+	b.WriteString(lf.urlOpen)
+	b.WriteString(url)
+	b.WriteString(lf.urlClose)
+	b.WriteString(lf.parenOpen)
+	b.WriteByte(')')
+	b.WriteString(lf.parenClose)
+
+	return b.String()
+}
+
+// replaceLinksAndImages converts Markdown links [text](url) and images ![alt](url),
+// storing URLs in tokens so subsequent emphasis passes do not mangle them.
+//
+//nolint:funlen,gocyclo
+func replaceLinksAndImages(msg string, tokens []mdToken, linkTextOpen, linkURLOpen string, useUnicode bool) (string, []mdToken) {
+	var b strings.Builder
+
+	lf := makeLinkFormat(linkTextOpen, linkURLOpen)
 	start, i := 0, 0
 	lastCloseBracket := strings.LastIndexByte(msg, ']')
 	pm := newParenMatcher(msg)
@@ -2460,7 +2560,7 @@ func replaceLinksAndImages(msg string, tokens []mdToken, linkTextOpen, linkURLOp
 			b.WriteString(strconv.Itoa(urlID))
 			b.WriteByte('\x00')
 		} else {
-			writeLinkOrImage(&b, linkText, urlID, byteAt(resolvedURL, 0), byteAt(msg, closeParen+1), isImage, lf)
+			writeLinkOrImage(&b, linkText, urlID, byteAt(resolvedURL, 0), byteAt(msg, closeParen+1), isImage, useUnicode, lf)
 		}
 
 		start = closeParen + 1
@@ -2694,7 +2794,7 @@ func restoreTokens(s string, tokens []mdToken, open, closeCode string) string {
 	return b.String()
 }
 
-func formatInlineMarkdown(msg, inlineCode, linkText, linkURL string, bold bool) string {
+func formatInlineMarkdown(msg, inlineCode, linkText, linkURL string, bold, useUnicode bool) string {
 	if msg == "" {
 		return msg
 	}
@@ -2708,7 +2808,7 @@ func formatInlineMarkdown(msg, inlineCode, linkText, linkURL string, bold bool) 
 	work, tokens := tokenizeCodeAndEscapes(msg, inlineCode, tokenBuf[:0])
 
 	if strings.Contains(work, "](") {
-		work, tokens = replaceLinksAndImages(work, tokens, linkText, linkURL)
+		work, tokens = replaceLinksAndImages(work, tokens, linkText, linkURL, useUnicode)
 	}
 
 	boldItalicStart, boldItalicEnd := "\x02\x1d", "\x1d\x02"
@@ -3035,7 +3135,7 @@ func markdown2ircWithList(msg, blockQuoteChar, inlineCode, linkText, linkURL str
 		}
 
 		marker := markers[level-1]
-		formatted := formatInlineMarkdown(headingText, inlineCode, linkText, linkURL, level <= 2)
+		formatted := formatInlineMarkdown(headingText, inlineCode, linkText, linkURL, level <= 2, enableUnicode)
 
 		return quotePrefix + marker + " " + formatted + " " + marker + actionSuffix
 	}
@@ -3043,13 +3143,13 @@ func markdown2ircWithList(msg, blockQuoteChar, inlineCode, linkText, linkURL str
 	// Unordered list (-, *, +)
 	if allowUnorderedList {
 		if listPrefix, itemText, ok := parseUnorderedList(content, enableUnicode); ok {
-			formatted := formatInlineMarkdown(itemText, inlineCode, linkText, linkURL, false)
+			formatted := formatInlineMarkdown(itemText, inlineCode, linkText, linkURL, false, enableUnicode)
 
 			return quotePrefix + listPrefix + formatted
 		}
 	}
 
-	formatted := formatInlineMarkdown(content, inlineCode, linkText, linkURL, false)
+	formatted := formatInlineMarkdown(content, inlineCode, linkText, linkURL, false, enableUnicode)
 	if !hasQuote {
 		return formatted
 	}
@@ -3830,7 +3930,7 @@ func formatTableRowCells(row []string, numCols int, colWidths []int, opts Proces
 			continue
 		}
 
-		cell := formatInlineMarkdown(row[c], opts.InlineCodeChar, opts.LinkText, opts.LinkURL, bold)
+		cell := formatInlineMarkdown(row[c], opts.InlineCodeChar, opts.LinkText, opts.LinkURL, bold, opts.Unicode)
 		if !opts.DisableEmoji {
 			cell = EmojiReplaceAliases(cell, opts.CustomEmoji)
 		}

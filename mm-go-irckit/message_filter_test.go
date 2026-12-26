@@ -585,7 +585,7 @@ MessageFilter = [
 		}))
 		assert.Empty(t, rc.take())
 
-		// Anchored regex against download text matches without IRC italic control bytes,
+		// Anchored regex against download text matches without IRC formatting control bytes,
 		// and nil FileEvent returns cleanly without panicking.
 		anchorBr := &filterTestBridge{
 			replayTestBridge: replayTestBridge{protocol: serviceMatrix},
@@ -593,7 +593,7 @@ MessageFilter = [
 		}
 		uAnchor, rcAnchor, _, _ := newFilterTestUser(t, `[matrix]
 MessageFilter = [
-  { Channel = "#alerts", User = "@bot:other.example", Match = "^download file - https://files\\.example", Regex = true },
+  { Channel = "#alerts", User = "@bot:other.example", Match = "^\\[file: artifact\\.bin, 1KBytes\\] \\(https://files\\.example", Regex = true },
 ]
 `, anchorBr, "!r1:home.example")
 
