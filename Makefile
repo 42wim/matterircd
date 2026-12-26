@@ -158,12 +158,12 @@ updatedeps:
 	for mod in $(UPDATEDEPS_RESTORE_TEST_MODS); do \
 		for pat in ":(glob)vendor/$$mod/**/*_test.go" ":(glob)vendor/$$mod/**/testdata/**"; do \
 			if [ -n "$$(git ls-files -- "$$pat")" ]; then \
-				git checkout -q -- "$$pat"; \
+				git archive HEAD -- "$$pat" | tar -x; \
 			fi; \
 		done; \
 	done
 	# https://github.com/alecthomas/chroma/pull/1344
-	git checkout -q vendor/github.com/alecthomas/chroma/v2/formatters/mirc.go
 	# github.com/sorcix deprecated, restore our own local changes
-	@rm -f vendor/github.com/sorcix/irc/message.go
-	git checkout -q vendor/github.com/sorcix/irc/message.go
+	git archive HEAD -- \
+		vendor/github.com/alecthomas/chroma/v2/formatters/mirc.go \
+		vendor/github.com/sorcix/irc/message.go | tar -x
