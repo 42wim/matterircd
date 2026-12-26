@@ -954,31 +954,52 @@ func extractMessageContent(msg *waE2E.Message) (string, []Attachment, *waE2E.Con
 
 func extractMediaContent(msg *waE2E.Message) (string, []Attachment, *waE2E.ContextInfo) {
 	if img := msg.GetImageMessage(); img != nil {
-		att := Attachment{ContentType: img.GetMimetype(), Size: img.GetFileLength()}
+		att := Attachment{
+			ContentType: img.GetMimetype(),
+			Size:        img.GetFileLength(),
+			ref:         newAttachmentRef(img, whatsmeow.MediaImage),
+		}
 
 		return img.GetCaption(), []Attachment{att}, img.GetContextInfo()
 	}
 
 	if vid := msg.GetVideoMessage(); vid != nil {
-		att := Attachment{ContentType: vid.GetMimetype(), Size: vid.GetFileLength()}
+		att := Attachment{
+			ContentType: vid.GetMimetype(),
+			Size:        vid.GetFileLength(),
+			ref:         newAttachmentRef(vid, whatsmeow.MediaVideo),
+		}
 
 		return vid.GetCaption(), []Attachment{att}, vid.GetContextInfo()
 	}
 
 	if doc := msg.GetDocumentMessage(); doc != nil {
-		att := Attachment{Filename: doc.GetFileName(), ContentType: doc.GetMimetype(), Size: doc.GetFileLength()}
+		att := Attachment{
+			Filename:    doc.GetFileName(),
+			ContentType: doc.GetMimetype(),
+			Size:        doc.GetFileLength(),
+			ref:         newAttachmentRef(doc, whatsmeow.MediaDocument),
+		}
 
 		return doc.GetCaption(), []Attachment{att}, doc.GetContextInfo()
 	}
 
 	if aud := msg.GetAudioMessage(); aud != nil {
-		att := Attachment{ContentType: aud.GetMimetype(), Size: aud.GetFileLength()}
+		att := Attachment{
+			ContentType: aud.GetMimetype(),
+			Size:        aud.GetFileLength(),
+			ref:         newAttachmentRef(aud, whatsmeow.MediaAudio),
+		}
 
 		return "", []Attachment{att}, aud.GetContextInfo()
 	}
 
 	if stk := msg.GetStickerMessage(); stk != nil {
-		att := Attachment{ContentType: stk.GetMimetype(), Size: stk.GetFileLength()}
+		att := Attachment{
+			ContentType: stk.GetMimetype(),
+			Size:        stk.GetFileLength(),
+			ref:         newAttachmentRef(stk, whatsmeow.MediaImage),
+		}
 
 		return "", []Attachment{att}, stk.GetContextInfo()
 	}

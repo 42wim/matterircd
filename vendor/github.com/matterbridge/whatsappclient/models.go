@@ -23,6 +23,9 @@ var ErrAuthExpired = errors.New("whatsappclient: session logged out or device un
 // ErrClientOutdated indicates that WhatsApp rejected the client version and whatsmeow must be updated.
 var ErrClientOutdated = errors.New("whatsappclient: WhatsApp client version is outdated; upgrade matterircd")
 
+// ErrAttachmentNotDownloadable is returned when an Attachment does not carry a WhatsApp media download handle.
+var ErrAttachmentNotDownloadable = errors.New("whatsappclient: attachment has no download handle")
+
 // EventType identifies normalized events emitted on Client.MessageChan.
 type EventType string
 
@@ -72,11 +75,19 @@ type Group struct {
 	IsLocked    bool
 }
 
-// Attachment holds metadata for a WhatsApp media attachment (metadata-only).
+// Attachment holds metadata and an opaque download handle for a WhatsApp media attachment.
 type Attachment struct {
 	Filename    string
 	ContentType string
 	Size        uint64
+
+	ref attachmentRef
+}
+
+// Downloadable reports whether the attachment carries a WhatsApp media handle
+// that can be passed to Client.DownloadAttachment.
+func (a Attachment) Downloadable() bool {
+	return a.ref.valid()
 }
 
 // Quote describes a native WhatsApp quoted reply.
