@@ -80,17 +80,19 @@ type Client struct {
 	connectReady chan error
 	teardownDone chan struct{}
 
-	connected             atomic.Bool
-	closing               atomic.Bool
-	initialConnected      atomic.Bool
-	enablePresence        atomic.Bool
-	presencePending       atomic.Bool
-	fullSyncContactsDirty atomic.Bool
-	resetInFlightGen      atomic.Uint64
-	connectGen            atomic.Uint64
-	watchdogResetWall     atomic.Int64
-	watchdogResetSeq      atomic.Uint64
-	watchdogClock         func() time.Time
+	connected              atomic.Bool
+	closing                atomic.Bool
+	initialConnected       atomic.Bool
+	enablePresence         atomic.Bool
+	presencePending        atomic.Bool
+	fullSyncContactsDirty  atomic.Bool
+	keepAliveResetInFlight atomic.Bool
+	resetInFlightGen       atomic.Uint64
+	resetMu                sync.Mutex
+	connectGen             atomic.Uint64
+	watchdogResetWall      atomic.Int64
+	watchdogResetSeq       atomic.Uint64
+	watchdogClock          func() time.Time
 
 	wa                  *whatsmeow.Client
 	handlerID           uint32
@@ -398,10 +400,13 @@ func (c *Client) takeSessionResourcesLocked() sessionResources {
 	}
 
 	c.closing.Store(true)
+	c.resetMu.Lock()
 	c.connectGen.Add(1)
 	c.connected.Store(false)
 	c.initialConnected.Store(false)
+	c.keepAliveResetInFlight.Store(false)
 	c.resetInFlightGen.Store(0)
+	c.resetMu.Unlock()
 
 	if c.emittedPosted != nil {
 		c.emittedPosted.Purge()
@@ -619,21 +624,46 @@ func (c *Client) triggerConnectionReset(ctx context.Context, expectedWA *whatsme
 	c.triggerConnectionResetIf(ctx, expectedWA, nil, logReason)
 }
 
+func (c *Client) clearResetInFlight() {
+	c.resetMu.Lock()
+	c.keepAliveResetInFlight.Store(false)
+	c.resetInFlightGen.Store(0)
+	c.resetMu.Unlock()
+}
+
+func (c *Client) tryBeginReset() (uint64, bool) {
+	c.resetMu.Lock()
+	defer c.resetMu.Unlock()
+
+	if !c.connected.Load() || c.keepAliveResetInFlight.Load() {
+		return 0, false
+	}
+
+	gen := c.connectGen.Load()
+	c.keepAliveResetInFlight.Store(true)
+	c.resetInFlightGen.Store(gen + 1)
+
+	return gen, true
+}
+
+func (c *Client) releaseResetForGen(gen uint64) {
+	token := gen + 1
+
+	c.resetMu.Lock()
+	if c.resetInFlightGen.Load() == token {
+		c.keepAliveResetInFlight.Store(false)
+		c.resetInFlightGen.Store(0)
+	}
+	c.resetMu.Unlock()
+}
+
 func (c *Client) triggerConnectionResetIf(ctx context.Context, expectedWA *whatsmeow.Client, allow func() bool, logReason func()) {
 	if ctx.Err() != nil || !c.connected.Load() || (allow != nil && !allow()) {
 		return
 	}
 
-	gen := c.connectGen.Load()
-	token := gen + 1
-
-	if !c.resetInFlightGen.CompareAndSwap(0, token) {
-		return
-	}
-
-	if c.connectGen.Load() != gen {
-		c.resetInFlightGen.CompareAndSwap(token, 0)
-
+	gen, ok := c.tryBeginReset()
+	if !ok {
 		return
 	}
 
@@ -644,14 +674,14 @@ func (c *Client) triggerConnectionResetIf(ctx context.Context, expectedWA *whats
 
 	stillCurrent := expectedWA == nil || wa == expectedWA
 	if ctx.Err() != nil || !stillCurrent || (allow != nil && !allow()) {
-		c.resetInFlightGen.CompareAndSwap(token, 0)
+		c.releaseResetForGen(gen)
 
 		return
 	}
 
 	if resetFn == nil {
 		if wa == nil {
-			c.resetInFlightGen.CompareAndSwap(token, 0)
+			c.releaseResetForGen(gen)
 
 			return
 		}
@@ -667,16 +697,14 @@ func (c *Client) triggerConnectionResetIf(ctx context.Context, expectedWA *whats
 }
 
 func (c *Client) runConnectionReset(ctx context.Context, gen uint64, resetFn func()) {
-	token := gen + 1
-
 	if c.connectGen.Load() != gen {
-		c.resetInFlightGen.CompareAndSwap(token, 0)
+		c.releaseResetForGen(gen)
 
 		return
 	}
 
 	if ctx.Err() != nil || !c.connected.Load() {
-		c.resetInFlightGen.CompareAndSwap(token, 0)
+		c.releaseResetForGen(gen)
 
 		return
 	}

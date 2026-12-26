@@ -66,7 +66,7 @@ func (c *Client) handleConnectionEvent(rawEvt any) bool {
 
 		return true
 	case *events.Disconnected:
-		c.resetInFlightGen.Store(0)
+		c.clearResetInFlight()
 		c.notifyDisconnect(EventDisconnected, nil, false)
 
 		return true
@@ -75,7 +75,7 @@ func (c *Client) handleConnectionEvent(rawEvt any) bool {
 
 		return true
 	case *events.KeepAliveRestored:
-		c.resetInFlightGen.Store(0)
+		c.clearResetInFlight()
 		c.logger.Debug("WhatsApp keepalive restored")
 
 		return true
@@ -111,10 +111,13 @@ func (c *Client) handleConnectionEvent(rawEvt any) bool {
 
 func (c *Client) handleConnectedEvent() {
 	c.resetSuspendWatchdog()
+	c.resetMu.Lock()
 	c.connectGen.Add(1)
 	c.connected.Store(true)
 	c.initialConnected.Store(true)
+	c.keepAliveResetInFlight.Store(false)
 	c.resetInFlightGen.Store(0)
+	c.resetMu.Unlock()
 	c.signalConnectReady(nil)
 
 	if c.enablePresence.Load() {
