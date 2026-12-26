@@ -1,6 +1,7 @@
 package slack
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"encoding/json"
@@ -1857,6 +1858,14 @@ func (s *Slack) isLogExcludedRTMEvent(msg slack.RTMEvent) bool {
 		return s.isLogExcludedMessageEventWithCfg(brCfg, ev)
 	case *slack.PresenceChangeEvent:
 		return s.isLogExcludedPresenceChangeWithCfg(brCfg, ev)
+	case *slack.UnmarshallingErrorEvent:
+		if ev == nil {
+			return false
+		}
+
+		userID, chanID := extractUnmappedUserAndChannel(unmappedRawEvent(ev.ErrorObj))
+
+		return s.isLogExcludedUserWithCfg(brCfg, userID) || s.isLogExcludedChannelWithCfg(brCfg, chanID)
 	default:
 		if excluded, handled := s.isLogExcludedRTMUserEventWithCfg(brCfg, msg.Data); handled {
 			return excluded
@@ -2119,18 +2128,20 @@ func (s *Slack) handleSlackItemEvent(ctx context.Context, data any) bool {
 
 		return true
 	case *slack.PinAddedEvent:
-		s.debugUserChannelf(ev.User, cmp.Or(ev.Item.Channel, ev.Channel), "PinAdded msg %#v", ev)
+		channelID := cmp.Or(ev.Item.Channel, ev.Channel)
+		s.debugUserChannelf(ev.User, channelID, "PinAdded msg %#v", ev)
 
 		if ev.Item.Message != nil {
-			s.handleItemPin(ctx, ev.User, ev.Item.Channel, ev.Item.Message, subTypePinAdded)
+			s.handleItemPin(ctx, ev.User, channelID, ev.Item.Message, subTypePinAdded)
 		}
 
 		return true
 	case *slack.PinRemovedEvent:
-		s.debugUserChannelf(ev.User, cmp.Or(ev.Item.Channel, ev.Channel), "PinRemoved msg %#v", ev)
+		channelID := cmp.Or(ev.Item.Channel, ev.Channel)
+		s.debugUserChannelf(ev.User, channelID, "PinRemoved msg %#v", ev)
 
 		if ev.Item.Message != nil {
-			s.handleItemPin(ctx, ev.User, ev.Item.Channel, ev.Item.Message, subTypePinRemoved)
+			s.handleItemPin(ctx, ev.User, channelID, ev.Item.Message, subTypePinRemoved)
 		}
 
 		return true
@@ -2233,7 +2244,7 @@ func (s *Slack) handleSlackConnectionEvent(ctx context.Context, data any) {
 	case *slack.IncomingEventError:
 		logger.Warnf("slack RTM incoming event error: %v", ev.ErrorObj)
 	case *slack.UnmarshallingErrorEvent:
-		logSlackUnmarshallingError(logger, ev)
+		s.logSlackUnmarshallingError(logger, ev)
 	case *slack.RateLimitEvent:
 		logger.Warn("slack RTM rate limit warning")
 	}
@@ -2241,26 +2252,124 @@ func (s *Slack) handleSlackConnectionEvent(ctx context.Context, data any) {
 
 const slackMaxUnmappedRawLogBytes = 4096
 
+var slackTokenRegexp = regexp.MustCompile(`xox[a-z]-[A-Za-z0-9._%+/=-]+`)
+
+func redactSlackTokensBytes(b []byte) []byte {
+	if !bytes.Contains(b, []byte("xox")) {
+		return b
+	}
+
+	return slackTokenRegexp.ReplaceAll(b, []byte("[REDACTED]"))
+}
+
+func redactSlackTokensString(s string) string {
+	if !strings.Contains(s, "xox") {
+		return s
+	}
+
+	return slackTokenRegexp.ReplaceAllString(s, "[REDACTED]")
+}
+
+func extractJSONStringOrID(raw json.RawMessage) string {
+	if len(raw) == 0 {
+		return ""
+	}
+
+	var s string
+
+	err := json.Unmarshal(raw, &s)
+	if err == nil {
+		return s
+	}
+
+	var obj struct {
+		ID string `json:"id"`
+	}
+
+	err = json.Unmarshal(raw, &obj)
+	if err == nil {
+		return obj.ID
+	}
+
+	return ""
+}
+
+func extractUnmappedUserAndChannel(raw json.RawMessage) (string, string) {
+	if len(raw) == 0 {
+		return "", ""
+	}
+
+	var fields struct {
+		User      json.RawMessage `json:"user"`
+		UserID    json.RawMessage `json:"user_id"`
+		Channel   json.RawMessage `json:"channel"`
+		ChannelID json.RawMessage `json:"channel_id"`
+	}
+
+	err := json.Unmarshal(raw, &fields)
+	if err != nil {
+		return "", ""
+	}
+
+	userID := cmp.Or(extractJSONStringOrID(fields.User), extractJSONStringOrID(fields.UserID))
+	chanID := cmp.Or(extractJSONStringOrID(fields.Channel), extractJSONStringOrID(fields.ChannelID))
+
+	return userID, chanID
+}
+
+func (s *Slack) isLogExcludedUnmarshallingError(ev *slack.UnmarshallingErrorEvent) bool {
+	if s == nil || s.cfg == nil || ev == nil {
+		return false
+	}
+
+	brCfg := &s.cfg.Current().Slack.Bridge
+	if !brCfg.HasLogExcludeUsers() && !brCfg.HasLogExcludeChannels() {
+		return false
+	}
+
+	userID, chanID := extractUnmappedUserAndChannel(unmappedRawEvent(ev.ErrorObj))
+
+	return s.isLogExcludedUserWithCfg(brCfg, userID) || s.isLogExcludedChannelWithCfg(brCfg, chanID)
+}
+
+func (s *Slack) logSlackUnmarshallingError(log *logrus.Entry, ev *slack.UnmarshallingErrorEvent) {
+	if log == nil || log.Logger == nil || ev == nil || !log.Logger.IsLevelEnabled(logrus.DebugLevel) {
+		return
+	}
+
+	if s.isLogExcludedUnmarshallingError(ev) {
+		return
+	}
+
+	logSlackUnmarshallingError(log, ev)
+}
+
 func logSlackUnmarshallingError(log *logrus.Entry, ev *slack.UnmarshallingErrorEvent) {
 	if log == nil || log.Logger == nil || ev == nil || !log.Logger.IsLevelEnabled(logrus.DebugLevel) {
 		return
 	}
 
+	errText := "<nil>"
+	if ev.ErrorObj != nil {
+		errText = redactSlackTokensString(ev.ErrorObj.Error())
+	}
+
 	raw := unmappedRawEvent(ev.ErrorObj)
 	if len(raw) > 0 {
+		raw = redactSlackTokensBytes(raw)
 		if len(raw) > slackMaxUnmappedRawLogBytes {
 			prefix := truncateUTF8Bytes(raw, slackMaxUnmappedRawLogBytes)
-			log.Debugf("slack RTM unmarshalling error: %v: %s... (truncated %d bytes)", ev.ErrorObj, string(prefix), len(raw)-len(prefix))
+			log.Debugf("slack RTM unmarshalling error: %s: %s... (truncated %d bytes)", errText, string(prefix), len(raw)-len(prefix))
 
 			return
 		}
 
-		log.Debugf("slack RTM unmarshalling error: %v: %s", ev.ErrorObj, string(raw))
+		log.Debugf("slack RTM unmarshalling error: %s: %s", errText, string(raw))
 
 		return
 	}
 
-	log.Debugf("slack RTM unmarshalling error: %v", ev.ErrorObj)
+	log.Debugf("slack RTM unmarshalling error: %s", errText)
 }
 
 func unmappedRawEvent(err error) json.RawMessage {
@@ -2635,6 +2744,8 @@ func (s *Slack) handleActionMisc(ctx context.Context, userID, channelID, msgID, 
 
 	// create new "ghost" user
 	ghost := s.createUser(suser)
+
+	s.ensureChannelMembershipCached(ctx, channelID)
 
 	// direct message
 	if strings.HasPrefix(channelID, "D") {
@@ -3194,6 +3305,8 @@ func (s *Slack) handleSlackMessageDeleted(ctx context.Context, rmsg *slack.Messa
 
 	msg := formatDeletedSlackMsg(rc, origMsg, replySuffix)
 	createAt := slackTSMillis(msgTS)
+
+	s.ensureChannelMembershipCached(ctx, channelID)
 
 	if strings.HasPrefix(channelID, "D") {
 		receiver := s.resolveDMReceiver(ctx, ghost, channelID)

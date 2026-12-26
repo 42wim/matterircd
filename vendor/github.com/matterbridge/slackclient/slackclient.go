@@ -73,7 +73,6 @@ type Client struct {
 	recentSent           map[string][]string
 	sending              map[string]int
 	sentCh               chan struct{}
-	pongCh               chan struct{}
 	connected            atomic.Bool
 	wsConnected          atomic.Bool
 	usersLoaded          atomic.Bool
@@ -127,7 +126,6 @@ func New(cred Credentials) *Client {
 		recentSent:     make(map[string][]string),
 		sending:        make(map[string]int),
 		sentCh:         make(chan struct{}),
-		pongCh:         make(chan struct{}, 1),
 		rootLogger:     rootLogger,
 		logger:         rootLogger.WithFields(logrus.Fields{"prefix": "slackclient"}),
 		rootAPILogger:  rootAPILogger,
@@ -374,16 +372,9 @@ func (c *Client) MarkAuthExpired() {
 	c.stopSuspendWatchdog()
 }
 
-func (c *Client) NotifyPong() {
-	if c.pongCh == nil {
-		return
-	}
-
-	select {
-	case c.pongCh <- struct{}{}:
-	default:
-	}
-}
+// NotifyPong is retained for backward compatibility; WsPing waiters are
+// resolved directly by slackRTM.handlePong keyed by Pong.ReplyTo.
+func (c *Client) NotifyPong() {}
 
 func (c *Client) HttpPing(ctx context.Context) error {
 	sc := c.apiClient()
@@ -402,25 +393,7 @@ func (c *Client) WsPing(ctx context.Context) error {
 		return errors.New("slackclient: websocket not connected")
 	}
 
-	if c.pongCh != nil {
-		select {
-		case <-c.pongCh:
-		default:
-		}
-	}
-
-	rtm.sendPing()
-
-	if c.pongCh == nil {
-		return nil
-	}
-
-	select {
-	case <-c.pongCh:
-		return nil
-	case <-ctx.Done():
-		return ctx.Err()
-	}
+	return rtm.ping(ctx)
 }
 
 func (c *Client) Ping(ctx context.Context) error {
