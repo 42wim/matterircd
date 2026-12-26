@@ -783,6 +783,18 @@ func TestServicePingTransportsAndErrors(t *testing.T) {
 	assert.Equal(t, []string{"ws"}, br.lastProto)
 	assert.Contains(t, rc.take(), "PONG (WebSocket): status=OK")
 
+	for _, proto := range []string{serviceMsTeams, serviceGoogleChat} {
+		br.protocol = proto
+
+		ping(u, svcUser, nil, proto)
+		assert.Equal(t, []string{"http"}, br.lastProto)
+		assert.Contains(t, rc.take(), "PONG (HTTP REST): status=OK")
+
+		ping(u, svcUser, []string{"ws"}, proto)
+		assert.Equal(t, []string{"ws"}, br.lastProto)
+		assert.Contains(t, rc.take(), "PONG (WebSocket): status=OK")
+	}
+
 	// WhatsApp is WebSocket-only: default uses WebSocket, explicit "http" reports unsupported.
 	br.protocol = serviceWhatsApp
 

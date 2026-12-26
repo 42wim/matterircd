@@ -5847,6 +5847,58 @@ func TestReplayGateTrimsStaleHeldOnSupersedingReplay(t *testing.T) {
 
 	u.drainReadyReplayQueues(context.Background())
 	assert.Equal(t, []string{"arrived-during-sync1"}, captureEpoch.snapshot())
+
+	// Case 5: Non-replayable channel lifecycle events (rename, topic, self-remove)
+	// are preserved across stale trim while stale messages and non-self removals are dropped.
+	const chLifecycle = "ch-stale-lifecycle"
+
+	chLifeInfo := &bridge.ChannelInfo{ID: chLifecycle, Name: chLifecycle}
+	gen = u.markPendingReplay([]*bridge.ChannelInfo{chLifeInfo})
+	u.handleLiveEvent(context.Background(), &bridge.Event{
+		Data: &bridge.ChannelMessageEvent{Text: "stale-msg", ChannelID: chLifecycle, MessageID: "lm1", Event: "post_edited", CreateAt: 1000, Sender: peer},
+	})
+	u.handleLiveEvent(context.Background(), &bridge.Event{
+		Type: "channel_update",
+		Data: &bridge.ChannelUpdateEvent{ChannelID: chLifecycle, Name: "renamed-ops", DisplayName: "Renamed Ops"},
+	})
+	u.handleLiveEvent(context.Background(), &bridge.Event{
+		Type: "channel_remove",
+		Data: &bridge.ChannelRemoveEvent{ChannelID: chLifecycle, Removed: []*bridge.UserInfo{peer}},
+	})
+	u.handleLiveEvent(context.Background(), &bridge.Event{
+		Type: "channel_topic",
+		Data: &bridge.ChannelTopicEvent{ChannelID: chLifecycle, Text: "new topic"},
+	})
+	u.handleLiveEvent(context.Background(), &bridge.Event{
+		Type: "channel_remove",
+		Data: &bridge.ChannelRemoveEvent{ChannelID: chLifecycle, Removed: []*bridge.UserInfo{{Nick: "me", User: "u1", Me: true}}},
+	})
+	assert.False(t, u.finishPendingReplay(gen, chLifecycle, false, 0, &replayPostDrain{saveLastViewed: true, recoverySince: 900, trimStaleHeld: true}))
+
+	gen = u.markPendingReplay([]*bridge.ChannelInfo{chLifeInfo})
+	epoch, ok = u.beginChannelReplay(context.Background(), gen, chLifecycle)
+	assert.True(t, ok)
+
+	u.handleLiveEvent(context.Background(), &bridge.Event{
+		Data: &bridge.ChannelMessageEvent{Text: "fresh-msg", ChannelID: chLifecycle, MessageID: "lm2", Event: testEventPosted, CreateAt: 2000, Sender: peer},
+	})
+
+	saveNow = u.finishPendingReplay(gen, chLifecycle, false, 0, &replayPostDrain{
+		saveLastViewed: true,
+		recoverySince:  900,
+		trimStaleHeld:  true,
+		staleEpoch:     epoch,
+	})
+	u.endChannelReplay(gen, chLifecycle)
+	assert.False(t, saveNow)
+
+	ready, hasReady := u.popReadyReplayQueue()
+	assert.True(t, hasReady)
+	assert.Len(t, ready.held, 4)
+	assert.IsType(t, &bridge.ChannelUpdateEvent{}, ready.held[0].Data)
+	assert.IsType(t, &bridge.ChannelTopicEvent{}, ready.held[1].Data)
+	assert.IsType(t, &bridge.ChannelRemoveEvent{}, ready.held[2].Data)
+	assert.IsType(t, &bridge.ChannelMessageEvent{}, ready.held[3].Data)
 }
 
 func TestLastViewedSaveFileReloadSendsServerNotice(t *testing.T) {
@@ -5935,6 +5987,27 @@ func TestLastViewedSaveFileReloadSendsServerNotice(t *testing.T) {
 	case msg := <-noticeCh:
 		t.Fatalf("expected reverted notice to be drained, got %q", msg)
 	default:
+	}
+
+	// Explicit nil entry for a protocol enabled after startup does not fall back
+	// to "default" or "mattermost" and emits an immediate restart notice.
+	uNil := NewUserBridge(&recordNetConn{}, ServerConfig{Name: "matterircd"}.Server(), testCfg, map[string]*bolt.DB{
+		serviceMattermost: db,
+		serviceMsTeams:    nil,
+		"default":         db,
+	})
+	assert.Nil(t, uNil.getDB(serviceMsTeams))
+	assert.Equal(t, db, uNil.getDB(serviceMattermost))
+	assert.Equal(t, db, uNil.getDB(serviceMastodon))
+
+	teamsNoticeCh, teamsUnreg := uNil.registerLastViewedReloadNotice(&replayTestBridge{protocol: serviceMsTeams})
+	defer teamsUnreg()
+
+	select {
+	case msg := <-teamsNoticeCh:
+		assert.Contains(t, msg, "msteams was enabled after startup with LastViewedSaveFile")
+	default:
+		t.Fatal("expected immediate restart notice for unopened protocol DB")
 	}
 }
 
@@ -7932,4 +8005,62 @@ func TestLogExcludeFollowUpFixes(t *testing.T) {
 	})
 	assert.NotContains(t, rc3.take(), "dropped unjoined msg")
 	assert.NotContains(t, logBuf.String(), "in handleChannelMessageEvent")
+
+	// 7. LogExcludeUsers matches ident@host when UserInfo.Ident is empty (defaulting to User)
+	// and Matrix @ident:host outbound prefixes even when the ghost is not in u.Srv.
+	slackBr := &replayTestBridge{protocol: serviceSlack}
+	uSlack, _ := newRecordingTestUserBridge(t, "[slack]\nLogExcludeUsers = [\"U12345678@slack.com\"]\n", slackBr)
+	assert.True(t, uSlack.isLogExcludedSenderFor(slackBr, slackBr.BridgeConfig(), &bridge.UserInfo{
+		Nick: "ci-bot", User: "U12345678", Host: "slack.com",
+	}, "ci-bot", nil))
+
+	mxBr := &replayTestBridge{protocol: serviceMatrix}
+	uMx, _ := newRecordingTestUserBridge(t, "[matrix]\nLogExcludeUsers = [\"@ci-bot:spam.org\"]\n", mxBr)
+	assert.True(t, uMx.isLogExcludedOutbound(&irc.Message{
+		Prefix:   &irc.Prefix{Name: "unindexed-ghost", User: "ci-bot", Host: "spam.org"},
+		Command:  irc.PRIVMSG,
+		Params:   []string{"#ops"},
+		Trailing: "hello",
+	}))
+}
+
+func TestCmdWhoAndWhoisSanitizeLeadingColonMiddleParams(t *testing.T) {
+	srv := ServerConfig{Name: "matterircd"}.Server()
+	rc := &recordNetConn{}
+	u := NewUserNet(rc)
+	u.UserInfo = &bridge.UserInfo{Nick: "me", User: "me", Ident: ":badident", Host: "::1", Real: "Me"}
+	srv.Add(u)
+
+	err := CmdWhois(srv, u, &irc.Message{Command: irc.WHOIS, Params: []string{"me"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	whoisLines := strings.Split(strings.TrimSpace(rc.take()), "\r\n")
+	assert.NotEmpty(t, whoisLines)
+
+	parsedWhois := irc.ParseMessage(whoisLines[0])
+	assert.NotNil(t, parsedWhois)
+	assert.Equal(t, irc.RPL_WHOISUSER, parsedWhois.Command)
+	assert.Equal(t, []string{"me", "me", "_badident", "0::1", "*"}, parsedWhois.Params)
+	assert.Equal(t, "Me", parsedWhois.Trailing)
+
+	ch := srv.Channel("#ops")
+	_ = ch.Join(u)
+
+	rc.take()
+
+	err = CmdWho(srv, u, &irc.Message{Command: irc.WHO, Params: []string{"#ops"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	whoLines := strings.Split(strings.TrimSpace(rc.take()), "\r\n")
+	assert.NotEmpty(t, whoLines)
+
+	parsedWho := irc.ParseMessage(whoLines[0])
+	assert.NotNil(t, parsedWho)
+	assert.Equal(t, irc.RPL_WHOREPLY, parsedWho.Command)
+	assert.Equal(t, []string{"me", "#ops", "_badident", "0::1", "*", "me", "H"}, parsedWho.Params)
+	assert.Equal(t, "0 Me", parsedWho.Trailing)
 }

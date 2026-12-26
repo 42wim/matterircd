@@ -1350,8 +1350,14 @@ func (u *User) isLogExcludedOutboundUser(br bridge.Bridger, brCfg *config.Bridge
 	userHost := formatLogUserHost(proto, user, host)
 
 	var matched bool
+
 	if federated {
-		matched = brCfg.IsLogExcludedUser(nick, chanBase, userHost)
+		mxid := ""
+		if proto == serviceMatrix {
+			mxid = formatMatrixMXID(user, host)
+		}
+
+		matched = brCfg.IsLogExcludedUser(nick, chanBase, userHost, mxid)
 	} else {
 		matched = brCfg.IsLogExcludedUser(nick, chanBase, user, userHost)
 	}

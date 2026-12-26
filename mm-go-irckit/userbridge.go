@@ -324,6 +324,30 @@ func (u *User) handleEventChan(ctx context.Context, eventChan <-chan *bridge.Eve
 	u.handleEventChanFor(ctx, u.currentBridge(), eventChan)
 }
 
+func formatLastViewedReloadNotice(proto, openPath, next string, unopenedStartupDB bool) string {
+	if unopenedStartupDB {
+		return fmt.Sprintf("%s was enabled after startup with LastViewedSaveFile %q, a matterircd restart is required to open its database", proto, next)
+	}
+
+	return fmt.Sprintf("%s.LastViewedSaveFile changed from %q to %q, a matterircd restart is required for it to take effect", proto, openPath, next)
+}
+
+func replacePendingNotice(noticeCh chan string, msg string) {
+	select {
+	case noticeCh <- msg:
+	default:
+		select {
+		case <-noticeCh:
+		default:
+		}
+
+		select {
+		case noticeCh <- msg:
+		default:
+		}
+	}
+}
+
 func (u *User) registerLastViewedReloadNotice(br bridge.Bridger) (<-chan string, func()) {
 	if u.cfg == nil || br == nil {
 		return nil, func() {}
@@ -335,11 +359,15 @@ func (u *User) registerLastViewedReloadNotice(br bridge.Bridger) (<-chan string,
 	}
 
 	openPath := ""
+	unopenedStartupDB := false
+
 	if db := u.getDB(proto); db != nil {
 		openPath = db.Path()
+	} else if _, hasKey := u.lastViewedDBs[proto]; hasKey {
+		unopenedStartupDB = true
 	}
 
-	if openPath == "" {
+	if openPath == "" && !unopenedStartupDB {
 		openPath = u.cfg.Current().EffectiveLastViewedSaveFile(proto, config.DefaultLastViewedSaveFile)
 	}
 
@@ -348,6 +376,14 @@ func (u *User) registerLastViewedReloadNotice(br bridge.Bridger) (<-chan string,
 	var lastWarned atomic.Value
 
 	lastWarned.Store("")
+
+	if unopenedStartupDB {
+		if initialPath := u.cfg.Current().EffectiveLastViewedSaveFile(proto, config.DefaultLastViewedSaveFile); initialPath != "" {
+			lastWarned.Store(initialPath)
+
+			noticeCh <- formatLastViewedReloadNotice(proto, openPath, initialPath, true)
+		}
+	}
 
 	unregister := u.cfg.RegisterReloadHook(func(newRC *config.RuntimeConfig) {
 		next := newRC.EffectiveLastViewedSaveFile(proto, config.DefaultLastViewedSaveFile)
@@ -366,21 +402,7 @@ func (u *User) registerLastViewedReloadNotice(br bridge.Bridger) (<-chan string,
 			return
 		}
 
-		msg := fmt.Sprintf("%s.LastViewedSaveFile changed from %q to %q, a matterircd restart is required for it to take effect", proto, openPath, next)
-
-		select {
-		case noticeCh <- msg:
-		default:
-			select {
-			case <-noticeCh:
-			default:
-			}
-
-			select {
-			case noticeCh <- msg:
-			default:
-			}
-		}
+		replacePendingNotice(noticeCh, formatLastViewedReloadNotice(proto, openPath, next, unopenedStartupDB))
 	})
 
 	return noticeCh, unregister
@@ -2018,6 +2040,30 @@ func (u *User) handleFileEvent(br bridge.Bridger, sessionGen uint64, event *brid
 		return true
 	}
 
+	debugEnabled := logger.Logger.IsLevelEnabled(logrus.DebugLevel)
+
+	files := event.Files
+	if brCfg.HasMessageFilters() {
+		nick := sanitizeUserNickFor(br, event.Sender)
+
+		var (
+			allFiltered  bool
+			resolvedChan string
+		)
+
+		files, allFiltered, resolvedChan = u.filterFileEventFiles(br, brCfg, event, nick)
+		if allFiltered {
+			if debugEnabled && !u.isLogExcludedChannelSender(br, brCfg, event.Sender, event.ChannelType, event.ChannelID) &&
+				(event.ChannelType == "D" || isSystemSender(event.Sender) || !brCfg.IsLogExcludedChannel(resolvedChan)) {
+				logger.Debugf("Filtering file message from %s in %s", nick, event.ChannelID)
+			}
+
+			u.advanceFilteredCursor(sessionGen, event.ChannelID, event.ChannelType == "D", event.CreateAt)
+
+			return true
+		}
+	}
+
 	var (
 		ch    Channel
 		ghost *User
@@ -2049,11 +2095,10 @@ func (u *User) handleFileEvent(br bridge.Bridger, sessionGen uint64, event *brid
 		}
 	}()
 
-	debugEnabled := logger.Logger.IsLevelEnabled(logrus.DebugLevel)
 	fileLogExcluded := debugEnabled && (u.isLogExcludedSenderFor(br, brCfg, event.Sender, "", ghost) ||
 		u.isLogExcludedResolvedChannel(br, brCfg, event.ChannelType, event.ChannelID, ch, isSystemSender(event.Sender)))
 
-	for _, f := range event.Files {
+	for _, f := range files {
 		if f == nil {
 			continue
 		}
@@ -5531,6 +5576,25 @@ func bridgeProtocolOf(br bridge.Bridger) string {
 	return br.Protocol()
 }
 
+func effectiveLogIdent(protocol, ident, user string) string {
+	if ident == "" && !isFederatedProtocol(protocol) {
+		ident = user
+	}
+
+	return sanitizeIRCPrefixField(ident)
+}
+
+func formatMatrixMXID(ident, host string) string {
+	ident = config.NormalizeLogUserKey(ident)
+	host = config.NormalizeLogUserKey(host)
+
+	if ident == "" || host == "" {
+		return ""
+	}
+
+	return "@" + ident + ":" + host
+}
+
 func formatLogUserHost(protocol, ident, host string) string {
 	ident = config.NormalizeLogUserKey(ident)
 	if ident == "" {
@@ -5568,7 +5632,9 @@ func isLogExcludedGhost(protocol string, brCfg *config.BridgeConfig, nick, usern
 		return false
 	}
 
-	userHost := formatLogUserHost(protocol, ident, host)
+	wireIdent := effectiveLogIdent(protocol, ident, user)
+	userHost := formatLogUserHost(protocol, wireIdent, host)
+
 	if isFederatedProtocol(protocol) {
 		if protocol == serviceMastodon {
 			return brCfg.IsLogExcludedUser(nick, user, userHost)
@@ -5576,7 +5642,7 @@ func isLogExcludedGhost(protocol string, brCfg *config.BridgeConfig, nick, usern
 
 		mxid := ""
 		if protocol == serviceMatrix {
-			mxid = matrixMXIDFromUser(user)
+			mxid = cmp.Or(matrixMXIDFromUser(user), formatMatrixMXID(ident, host))
 		}
 
 		return brCfg.IsLogExcludedUser(nick, username, user, mxid, userHost)
@@ -5747,7 +5813,9 @@ func isLogExcludedUserInfoForProtocol(protocol string, brCfg *config.BridgeConfi
 		return false
 	}
 
-	userHost := formatLogUserHost(protocol, info.Ident, info.Host)
+	wireIdent := effectiveLogIdent(protocol, info.Ident, info.User)
+	userHost := formatLogUserHost(protocol, wireIdent, info.Host)
+
 	if isFederatedProtocol(protocol) {
 		if protocol == serviceMastodon {
 			return brCfg.IsLogExcludedUser(info.Nick, info.User, userHost)
@@ -5755,7 +5823,7 @@ func isLogExcludedUserInfoForProtocol(protocol string, brCfg *config.BridgeConfi
 
 		mxid := ""
 		if protocol == serviceMatrix {
-			mxid = matrixMXIDFromUser(info.User)
+			mxid = cmp.Or(matrixMXIDFromUser(info.User), formatMatrixMXID(info.Ident, info.Host))
 		}
 
 		return brCfg.IsLogExcludedUser(info.Nick, info.Username, info.User, mxid, userHost)
@@ -7093,7 +7161,7 @@ func (u *User) getDB(protocol ...string) *bolt.DB {
 	}
 
 	if proto != "" {
-		if db, ok := u.lastViewedDBs[proto]; ok && db != nil {
+		if db, ok := u.lastViewedDBs[proto]; ok {
 			return db
 		}
 	}

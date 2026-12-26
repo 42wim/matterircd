@@ -649,14 +649,53 @@ func (u *User) applyReplayOutcomeLocked(gate *replayGate, replayFailed bool, fai
 	}
 }
 
+func isPreservedChannelLifecycleEvent(event *bridge.Event) bool {
+	if event == nil {
+		return false
+	}
+
+	switch e := event.Data.(type) {
+	case *bridge.ChannelUpdateEvent, *bridge.ChannelDeleteEvent,
+		*bridge.ChannelCreateEvent, *bridge.ChannelTopicEvent, *bridge.ChannelInviteEvent:
+		return true
+	case *bridge.ChannelRemoveEvent:
+		for _, rm := range e.Removed {
+			if rm != nil && rm.Me {
+				return true
+			}
+		}
+
+		return false
+	default:
+		return false
+	}
+}
+
 func trimStaleHeldLocked(gate *replayGate, replayFailed bool, postDrain *replayPostDrain) {
 	if replayFailed || gate.replayFailed || postDrain == nil || !postDrain.trimStaleHeld || gate.staleHeld <= 0 || postDrain.staleEpoch != gate.staleEpoch {
 		return
 	}
 
 	drop := min(gate.staleHeld, len(gate.held))
-	clear(gate.held[:drop])
-	gate.held = gate.held[drop:]
+	kept := 0
+
+	for i := range drop {
+		if isPreservedChannelLifecycleEvent(gate.held[i]) {
+			gate.held[kept] = gate.held[i]
+			kept++
+		}
+	}
+
+	if kept > 0 {
+		remaining := copy(gate.held[kept:], gate.held[drop:])
+		newLen := kept + remaining
+		clear(gate.held[newLen:])
+		gate.held = gate.held[:newLen]
+	} else {
+		clear(gate.held[:drop])
+		gate.held = gate.held[drop:]
+	}
+
 	gate.staleHeld = 0
 
 	if len(gate.held) == 0 {
