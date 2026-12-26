@@ -200,3 +200,49 @@ func TestTimedTransportCloseIdleConnections(t *testing.T) {
 		t.Fatalf("expected CloseIdleConnections delegated once, got %d", fake.closed.Load())
 	}
 }
+
+func TestHandleSuspendResumeResetsHTTPTransportAndLocksClient(t *testing.T) {
+	m := New("user", "pass", "team", "example.com", "")
+	m.Client = m.newAPIv4Client(true)
+
+	tt, ok := m.Client.HTTPClient.Transport.(*timedTransport)
+	if !ok {
+		t.Fatalf("expected *timedTransport, got %T", m.Client.HTTPClient.Transport)
+	}
+
+	origBase, _ := tt.currentBase()
+
+	ws, closed := dialTestMattermostWS(t)
+
+	err := m.installWs(t.Context(), ws)
+	if err != nil {
+		t.Fatalf("installWs failed: %v", err)
+	}
+
+	seq := m.watchdogResetSeq.Load()
+	done := make(chan struct{})
+
+	go func() {
+		defer close(done)
+
+		for range 50 {
+			m.Lock()
+			_ = m.Client
+			m.Unlock()
+		}
+	}()
+
+	m.handleSuspendResume(t.Context(), 2*time.Minute, seq)
+	<-done
+
+	select {
+	case <-closed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected websocket closed by handleSuspendResume")
+	}
+
+	newBase, _ := tt.currentBase()
+	if newBase == origBase {
+		t.Fatal("expected handleSuspendResume to replace HTTP/2 transport pool")
+	}
+}
