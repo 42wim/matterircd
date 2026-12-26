@@ -63,6 +63,9 @@ type slackRTM struct {
 	activeConn   *websocket.Conn
 	activeCancel context.CancelFunc
 	activeCause  error
+
+	pingMu      sync.Mutex
+	pingWaiters map[int]chan error
 }
 
 func newSlackRTM(
@@ -104,26 +107,138 @@ func (r *slackRTM) nextMessageID() int {
 }
 
 func (r *slackRTM) sendTyping(channelID string) {
-	r.enqueueOutgoing(&slack.OutgoingMessage{
+	_ = r.tryEnqueueOutgoing(&slack.OutgoingMessage{
 		ID:      r.nextMessageID(),
 		Type:    "typing",
 		Channel: channelID,
 	})
 }
 
-func (r *slackRTM) sendPing() {
-	r.enqueueOutgoing(&slack.Ping{
-		ID:        r.nextMessageID(),
-		Type:      "ping",
-		Timestamp: time.Now().Unix(),
-	})
+func (r *slackRTM) registerPingWaiter(id int) chan error {
+	ch := make(chan error, 1)
+
+	r.pingMu.Lock()
+	if r.pingWaiters == nil {
+		r.pingWaiters = make(map[int]chan error)
+	}
+
+	r.pingWaiters[id] = ch
+	r.pingMu.Unlock()
+
+	return ch
 }
 
-func (r *slackRTM) enqueueOutgoing(msg any) {
+func (r *slackRTM) unregisterPingWaiter(id int) {
+	r.pingMu.Lock()
+	delete(r.pingWaiters, id)
+	r.pingMu.Unlock()
+}
+
+func (r *slackRTM) resolvePingWaiter(replyTo int) {
+	if replyTo == 0 {
+		return
+	}
+
+	r.pingMu.Lock()
+
+	ch, ok := r.pingWaiters[replyTo]
+	if ok {
+		delete(r.pingWaiters, replyTo)
+	}
+
+	r.pingMu.Unlock()
+
+	if ok {
+		select {
+		case ch <- nil:
+		default:
+		}
+	}
+}
+
+func (r *slackRTM) failPingWaiters(err error) {
+	if err == nil {
+		err = slack.ErrRTMDisconnected
+	}
+
+	r.pingMu.Lock()
+	waiters := r.pingWaiters
+	r.pingWaiters = nil
+	r.pingMu.Unlock()
+
+	for _, ch := range waiters {
+		select {
+		case ch <- err:
+		default:
+		}
+	}
+}
+
+func (r *slackRTM) ping(ctx context.Context) error {
+	err := ctx.Err()
+	if err != nil {
+		return err
+	}
+
+	if r.ctx == nil || r.ctx.Err() != nil {
+		return errors.New("slackclient: websocket not connected")
+	}
+
+	id := r.nextMessageID()
+	waiter := r.registerPingWaiter(id)
+
+	r.connMu.Lock()
+	connected := r.activeConn != nil
+	r.connMu.Unlock()
+
+	if !connected {
+		r.unregisterPingWaiter(id)
+
+		return errors.New("slackclient: websocket not connected")
+	}
+
+	ping := &slack.Ping{
+		ID:        id,
+		Type:      "ping",
+		Timestamp: time.Now().Unix(),
+	}
+
+	if !r.tryEnqueueOutgoing(ping) {
+		r.unregisterPingWaiter(id)
+
+		if r.ctx.Err() != nil {
+			return errors.New("slackclient: websocket not connected")
+		}
+
+		return errors.New("slackclient: rtm outgoing queue full")
+	}
+
+	select {
+	case waitErr := <-waiter:
+		return waitErr
+	case <-ctx.Done():
+		r.unregisterPingWaiter(id)
+
+		return ctx.Err()
+	case <-r.ctx.Done():
+		r.unregisterPingWaiter(id)
+
+		return errors.New("slackclient: websocket not connected")
+	}
+}
+
+func (r *slackRTM) tryEnqueueOutgoing(msg any) bool {
+	if r.ctx != nil && r.ctx.Err() != nil {
+		return false
+	}
+
 	select {
 	case <-r.ctx.Done():
+		return false
 	case r.outgoing <- msg:
+		return true
 	default:
+		return false
 	}
 }
 
@@ -154,6 +269,8 @@ func (r *slackRTM) disconnect(timeout time.Duration) error {
 	if conn != nil {
 		_ = conn.Close()
 	}
+
+	r.failPingWaiters(slack.ErrRTMDisconnected)
 
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()
@@ -240,6 +357,8 @@ func (r *slackRTM) endConnection(conn *websocket.Conn, connCancel context.Cancel
 	if conn != nil {
 		_ = conn.Close()
 	}
+
+	r.failPingWaiters(slack.ErrRTMDisconnected)
 
 	return overrideCause
 }
@@ -414,13 +533,38 @@ func (r *slackRTM) sleepContext(d time.Duration) bool {
 	}
 }
 
+func isFatalRTMAuthCode(code string) bool {
+	switch code {
+	case "invalid_auth",
+		"account_inactive",
+		"not_authed",
+		"token_revoked",
+		"token_expired",
+		"user_removed_from_team",
+		"team_access_not_granted",
+		"ekm_access_denied":
+		return true
+	default:
+		return false
+	}
+}
+
 func isFatalRTMAuthError(err error) bool {
 	if err == nil {
 		return false
 	}
 
-	switch err.Error() {
-	case "invalid_auth", "account_inactive", "not_authed", "token_revoked":
+	if isFatalRTMAuthCode(err.Error()) {
+		return true
+	}
+
+	slackErr, ok := errors.AsType[slack.SlackErrorResponse](err)
+	if ok && isFatalRTMAuthCode(slackErr.Err) {
+		return true
+	}
+
+	slackErrPtr, ok := errors.AsType[*slack.SlackErrorResponse](err)
+	if ok && slackErrPtr != nil && isFatalRTMAuthCode(slackErrPtr.Err) {
 		return true
 	}
 
@@ -487,6 +631,11 @@ func (r *slackRTM) serveConnection(connCtx context.Context, connCancel context.C
 
 	if overrideCause != nil {
 		cause = overrideCause
+	} else if r.closeIdleHTTP != nil {
+		// Evict stale pooled HTTP sockets on unintentional drops (e.g. deadman
+		// timeout, network reset, or goodbye) before connectLoop redials;
+		// forceReconnect paths already invoked closeIdleHTTP.
+		r.closeIdleHTTP()
 	}
 
 	//nolint:contextcheck // DisconnectedEvent is emitted on the session context after connCtx is canceled.
@@ -756,6 +905,8 @@ func (r *slackRTM) handlePong(connCtx context.Context, raw json.RawMessage, dead
 
 		return
 	}
+
+	r.resolvePingWaiter(p.ReplyTo)
 
 	latency := time.Since(time.Unix(p.Timestamp, 0))
 	r.emit(connCtx, slack.RTMEvent{
