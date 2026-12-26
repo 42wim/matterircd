@@ -129,6 +129,20 @@ func (t *apiLogTransport) CloseIdleConnections() {
 	}
 }
 
+func (t *apiLogTransport) ResetConnections() {
+	type connectionResetter interface {
+		ResetConnections()
+	}
+
+	if r, ok := t.next.(connectionResetter); ok {
+		r.ResetConnections()
+
+		return
+	}
+
+	t.CloseIdleConnections()
+}
+
 //nolint:funlen,gocyclo
 func (t *apiLogTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	if t.authToken != nil && req.Header.Get("Authorization") != "" && !strings.HasSuffix(req.URL.Path, "/login") {

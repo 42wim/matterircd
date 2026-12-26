@@ -507,11 +507,12 @@ type roomProgress struct {
 // may have moved on by the time eventLoop gets to it: a room can turn into a DM or
 // get another member.
 type queuedEvent struct {
-	room   id.RoomID // empty for events that are not tied to a room's read marker
-	ev     any
-	direct bool
-	peer   id.UserID // the other user of a direct room, for our own events
-	echo   bool      // our own message, edit, reaction or deletion was sent from IRC, see isSentEcho
+	room     id.RoomID // empty for events that are not tied to a room's read marker
+	progress *roomProgress
+	ev       any
+	direct   bool
+	peer     id.UserID // the other user of a direct room, for our own events
+	echo     bool      // our own message, edit, reaction or deletion was sent from IRC, see isSentEcho
 }
 
 func (m *Matrix) handleEvent(q *queuedEvent) {
@@ -588,9 +589,9 @@ func (m *Matrix) snapshot(ev any) *queuedEvent {
 	return q
 }
 
-func (m *Matrix) roomPending(roomID id.RoomID, delta int) {
+func (m *Matrix) roomPendingAdd(roomID id.RoomID) *roomProgress {
 	if roomID == "" {
-		return
+		return nil
 	}
 
 	m.roomProgressMu.Lock()
@@ -602,7 +603,24 @@ func (m *Matrix) roomPending(roomID id.RoomID, delta int) {
 		m.roomProgress[roomID] = p
 	}
 
-	p.pending += delta
+	p.pending++
+
+	return p
+}
+
+func (m *Matrix) roomPendingCancel(roomID id.RoomID, progress *roomProgress) {
+	if roomID == "" || progress == nil {
+		return
+	}
+
+	m.roomProgressMu.Lock()
+	defer m.roomProgressMu.Unlock()
+
+	if m.roomProgress[roomID] != progress {
+		return
+	}
+
+	progress.pending--
 }
 
 // eventHandled records that eventLoop showed q on IRC. Messages and edits are the
@@ -615,7 +633,7 @@ func (m *Matrix) eventHandled(q *queuedEvent) {
 	m.roomProgressMu.Lock()
 
 	p := m.roomProgress[q.room]
-	if p == nil {
+	if p == nil || (q.progress != nil && p != q.progress) {
 		m.roomProgressMu.Unlock()
 
 		return
@@ -651,8 +669,7 @@ func (m *Matrix) eventHandled(q *queuedEvent) {
 // before Ready, so handlers never run concurrently with eventLoop.
 func (m *Matrix) enqueueEvent(ev any) {
 	q := m.snapshot(ev)
-
-	m.roomPending(q.room, 1)
+	q.progress = m.roomPendingAdd(q.room)
 
 	select {
 	case m.eventQueue <- q:
@@ -661,7 +678,7 @@ func (m *Matrix) enqueueEvent(ev any) {
 	}
 
 	if _, ok := ev.(*matrixclient.Typing); ok {
-		m.roomPending(q.room, -1)
+		m.roomPendingCancel(q.room, q.progress)
 
 		// Logged once per typingDropLogEvery drops, as typing events are frequent.
 		if n := m.typingDropped.Add(1); n%typingDropLogEvery == 1 {
@@ -674,7 +691,7 @@ func (m *Matrix) enqueueEvent(ev any) {
 	select {
 	case m.eventQueue <- q:
 	case <-m.ctx.Done():
-		m.roomPending(q.room, -1)
+		m.roomPendingCancel(q.room, q.progress)
 	}
 }
 
@@ -716,12 +733,10 @@ func (m *Matrix) handleMessage(msg *matrixclient.Message, echo, direct bool, pee
 	text := applyMatrixFontColors(msg.Text, msg.FormattedBody, m.cfg.Matrix().Formatter)
 
 	file := m.fileFromMessage(msg)
-	if file != nil {
+	if file != nil && !hasCaption(msg) {
 		m.sendFile(ghost, msg, file, direct, peer)
 
-		if !hasCaption(msg) {
-			return
-		}
+		return
 	}
 
 	mxCfg := m.cfg.Matrix()
@@ -739,6 +754,10 @@ func (m *Matrix) handleMessage(msg *matrixclient.Message, echo, direct bool, pee
 	}
 
 	m.sendText(ghost, msg.RoomID, direct, peer, msg.EventID, msg.ParentID, text, "", m.messageType(text), msg.Timestamp)
+
+	if file != nil {
+		m.sendFile(ghost, msg, file, direct, peer)
+	}
 }
 
 func wrapEmoteText(text string) string {

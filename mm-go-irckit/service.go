@@ -117,7 +117,7 @@ func finishMatrixPostLogin(ctx context.Context, u *User, toUser *User, br bridge
 	e, ok := br.(interface{ EncryptionEnabled() bool })
 	if !ok || !e.EncryptionEnabled() {
 		if u.cfg.Matrix().EncryptionDir != "" {
-			u.respondService(toUser, "WARNING: EncryptionDir is set but end-to-end encryption NOT ENABLED - make sure built with CGO_ENABLED=1 and -tags=goolm (and EncryptionPickleKey is set)", serviceMatrix)
+			u.respondService(toUser, "WARNING: EncryptionDir is set but end-to-end encryption NOT ENABLED - make sure built with -tags=goolm (and EncryptionPickleKey is set)", serviceMatrix)
 		}
 
 		return
