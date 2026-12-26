@@ -1369,3 +1369,136 @@ func TestWhatsAppPingNilAndDisconnected(t *testing.T) {
 		t.Fatal("expected error for disconnected WhatsApp Ping(http)")
 	}
 }
+
+func TestWhatsAppAuditFixes(t *testing.T) {
+	cfgPath := filepath.Join(t.TempDir(), "matterircd.toml")
+
+	err := os.WriteFile(cfgPath, []byte("[whatsapp]\nLogExcludeChannels = [\"#ops\"]\n"), 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := config.Load(cfgPath, pflag.NewFlagSet("test-wa-audit", pflag.ContinueOnError))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	wc := whatsappclient.New(whatsappclient.Credentials{})
+	wc.User = &whatsappclient.User{JID: "15550000001@s.whatsapp.net", PushName: "Me", Me: true}
+	wc.CacheUser(wc.User)
+	wc.CacheUser(&whatsappclient.User{JID: "15550000002@s.whatsapp.net", PushName: "Alice"})
+
+	grp := &whatsappclient.Group{
+		ID:          "1203630001@g.us",
+		Title:       "Ops 🚀",
+		Description: "ops topic",
+		Members:     []string{"15550000001@s.whatsapp.net", "15550000002@s.whatsapp.net"},
+	}
+	wc.Users.SetGroup(grp)
+
+	evChan := make(chan *bridge.Event, 16)
+	w := &WhatsApp{
+		ctx:            t.Context(),
+		done:           make(chan struct{}),
+		cfg:            cfg,
+		wc:             wc,
+		eventChan:      evChan,
+		chanByID:       make(map[string]string),
+		idByChan:       make(map[string]string),
+		nickByJID:      make(map[string]string),
+		jidByNick:      make(map[string]string),
+		realByJID:      make(map[string]string),
+		identByJID:     make(map[string]string),
+		fallbackNicks:  make(map[string]string),
+		groupSnapshots: make(map[string]*whatsappclient.Group),
+		lastTyping:     make(map[string]time.Time),
+	}
+	w.initialLoginDone.Store(true)
+	w.snapshotAllGroups()
+	w.rebuildNames()
+
+	// #6: Cache-only IsLogExcludedChannelID matches configured #slug.
+	assert.True(t, w.IsLogExcludedChannelID("1203630001@g.us"))
+	assert.False(t, w.IsLogExcludedChannelID("1203639999@g.us"))
+
+	// Minor 4: Slug-preserving title edit ("Ops 🚀" -> "Ops 🎉") emits ChannelUpdateEvent
+	// without redundant ChannelAddEvent / ChannelTopicEvent rehydration.
+	emojiEdit := &whatsappclient.Group{
+		ID:          "1203630001@g.us",
+		Title:       "Ops 🎉",
+		Description: "ops topic",
+		Members:     []string{"15550000001@s.whatsapp.net", "15550000002@s.whatsapp.net"},
+	}
+	wc.Users.SetGroup(emojiEdit)
+	w.handleGroupUpdate(&whatsappclient.Message{
+		Type:    whatsappclient.EventGroupUpdate,
+		ConvID:  "1203630001@g.us",
+		IsGroup: true,
+		UserID:  "15550000001@s.whatsapp.net",
+		Group:   emojiEdit,
+	})
+
+	var sawUpdate, sawAdd, sawTopic bool
+
+	for len(evChan) > 0 {
+		ev := <-evChan
+		switch ev.Data.(type) {
+		case *bridge.ChannelUpdateEvent:
+			sawUpdate = true
+		case *bridge.ChannelAddEvent:
+			sawAdd = true
+		case *bridge.ChannelTopicEvent:
+			sawTopic = true
+		}
+	}
+
+	assert.True(t, sawUpdate)
+	assert.False(t, sawAdd)
+	assert.False(t, sawTopic)
+
+	// Slug-changing title edit ("Ops 🎉" -> "Platform") DOES rehydrate members and topic.
+	slugEdit := &whatsappclient.Group{
+		ID:          "1203630001@g.us",
+		Title:       "Platform",
+		Description: "ops topic",
+		Members:     []string{"15550000001@s.whatsapp.net", "15550000002@s.whatsapp.net"},
+	}
+	wc.Users.SetGroup(slugEdit)
+	w.handleGroupUpdate(&whatsappclient.Message{
+		Type:    whatsappclient.EventGroupUpdate,
+		ConvID:  "1203630001@g.us",
+		IsGroup: true,
+		UserID:  "15550000001@s.whatsapp.net",
+		Group:   slugEdit,
+	})
+
+	sawUpdate, sawAdd, sawTopic = false, false, false
+
+	for len(evChan) > 0 {
+		ev := <-evChan
+		switch ev.Data.(type) {
+		case *bridge.ChannelUpdateEvent:
+			sawUpdate = true
+		case *bridge.ChannelAddEvent:
+			sawAdd = true
+		case *bridge.ChannelTopicEvent:
+			sawTopic = true
+		}
+	}
+
+	assert.True(t, sawUpdate)
+	assert.True(t, sawAdd)
+	assert.True(t, sawTopic)
+
+	// #12: Real post-login reconnect consumes reconnectRefreshGroups synchronously inside prepareWsConnect.
+	w.reconnectSyncNeeded.Store(true)
+	w.reconnectRefreshGroups.Store(true)
+	assert.True(t, w.prepareWsConnect(wc))
+	assert.False(t, w.reconnectRefreshGroups.Load())
+	assert.False(t, w.reconnectSyncNeeded.Load())
+
+	// handleConnected does not clear reconnectRefreshGroups asynchronously before prepareWsConnect.
+	w.reconnectRefreshGroups.Store(true)
+	w.handleConnected()
+	assert.True(t, w.reconnectRefreshGroups.Load())
+}
