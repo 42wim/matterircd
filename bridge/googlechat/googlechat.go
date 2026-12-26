@@ -1687,21 +1687,17 @@ func (g *GoogleChat) conversationToChannelInfo(conv *googlechatclient.Conversati
 	}
 }
 
-func (g *GoogleChat) resolveUserInfo(ctx context.Context, userID, fallbackDisplay string) *bridge.UserInfo {
-	if userID == "" {
-		return nil
+func (g *GoogleChat) lookupOrResolveUser(ctx context.Context, userID string) (*googlechatclient.User, bool) {
+	if u := g.gc.GetUser(userID); u != nil {
+		return u, false
 	}
 
-	var resolveErr error
+	resolved, err := g.gc.ResolveUsers(ctx, []string{userID})
 
-	u := g.gc.GetUser(userID)
-	if u == nil {
-		var resolved map[string]*googlechatclient.User
+	return resolved[userID], err != nil
+}
 
-		resolved, resolveErr = g.gc.ResolveUsers(ctx, []string{userID})
-		u = resolved[userID]
-	}
-
+func (g *GoogleChat) applyFallbackDisplayName(u *googlechatclient.User, userID, fallbackDisplay string, resolveFailed bool) *googlechatclient.User {
 	if u == nil {
 		u = &googlechatclient.User{
 			ID:          userID,
@@ -1710,20 +1706,71 @@ func (g *GoogleChat) resolveUserInfo(ctx context.Context, userID, fallbackDispla
 
 		// Only cache a fallback stub when ResolveUsers succeeded without error so
 		// transient network/rate-limit failures can retry on subsequent lookups.
-		if resolveErr == nil {
+		if !resolveFailed {
 			g.gc.CacheUser(u)
-
-			if fallbackDisplay != "" {
-				g.rebuildNames()
-			}
 		}
-	} else if u.DisplayName == "" && fallbackDisplay != "" {
-		u.DisplayName = fallbackDisplay
-		g.gc.CacheUser(u)
-		g.rebuildNames()
+
+		return u
 	}
 
-	return g.userToUserInfo(u)
+	if u.DisplayName == "" && fallbackDisplay != "" {
+		u.DisplayName = fallbackDisplay
+		g.gc.CacheUser(u)
+	}
+
+	return u
+}
+
+func (g *GoogleChat) resolveUserInfo(ctx context.Context, userID, fallbackDisplay string) *bridge.UserInfo {
+	if userID == "" {
+		return nil
+	}
+
+	g.namesMu.RLock()
+	oldNick := g.nickByID[userID]
+	g.namesMu.RUnlock()
+
+	u, resolveFailed := g.lookupOrResolveUser(ctx, userID)
+	u = g.applyFallbackDisplayName(u, userID, fallbackDisplay, resolveFailed)
+
+	// Rebuild nicks if googlechatclient learned a display name / email after we
+	// previously lacked one or assigned a fallback user-<hash> nick, and notify
+	// IRC so any existing ghost is renamed.
+	fallbackNick := "user-" + shortHash(userID)
+	hasIdentity := u.DisplayName != "" || u.Email != ""
+
+	rebuilt := false
+
+	if !resolveFailed && hasIdentity && (oldNick == "" || oldNick == fallbackNick) {
+		g.rebuildNames()
+
+		rebuilt = true
+	}
+
+	info := g.userToUserInfo(u)
+	if info.Nick != "" && info.Nick != oldNick && (oldNick != "" || (rebuilt && info.Nick != fallbackNick)) && g.Connected() {
+		// Non-blocking send: resolveUserInfo is called from Bridger getters on the
+		// eventChan consumer goroutine, so blocking here can self-deadlock during sync.
+		g.trySendEvent(&bridge.Event{
+			Type: "user_updated",
+			Data: &bridge.UserUpdateEvent{
+				User: info,
+			},
+		})
+	}
+
+	return info
+}
+
+func (g *GoogleChat) trySendEvent(ev *bridge.Event) {
+	if g.eventChan == nil {
+		return
+	}
+
+	select {
+	case g.eventChan <- ev:
+	default:
+	}
 }
 
 func (g *GoogleChat) userToUserInfo(u *googlechatclient.User) *bridge.UserInfo {

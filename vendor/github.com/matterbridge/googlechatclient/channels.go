@@ -986,18 +986,22 @@ func (c *Client) GetDMConversationID(userID string) string {
 	return ""
 }
 
-// GetOrCreateDM returns an existing 1:1 or Group DM with memberIDs, or creates one.
-func (c *Client) GetOrCreateDM(ctx context.Context, memberIDs []string) (*Conversation, error) {
-	myID := c.selfUserID()
-
+func parseDMMemberTargets(memberIDs []string, myID string) ([]string, []string, bool) {
 	var (
 		userIDs []string
 		emails  []string
+		hasSelf bool
 	)
 
 	for _, raw := range memberIDs {
 		id := strings.TrimSpace(raw)
-		if id == "" || id == myID {
+		if id == "" {
+			continue
+		}
+
+		if myID != "" && id == myID {
+			hasSelf = true
+
 			continue
 		}
 
@@ -1008,11 +1012,20 @@ func (c *Client) GetOrCreateDM(ctx context.Context, memberIDs []string) (*Conver
 		}
 	}
 
-	userIDs = dedupStrings(userIDs)
-	emails = dedupStrings(emails)
+	return dedupStrings(userIDs), dedupStrings(emails), hasSelf
+}
+
+// GetOrCreateDM returns an existing 1:1 or Group DM with memberIDs, or creates one.
+func (c *Client) GetOrCreateDM(ctx context.Context, memberIDs []string) (*Conversation, error) {
+	myID := c.selfUserID()
+	userIDs, emails, hasSelf := parseDMMemberTargets(memberIDs, myID)
 
 	if len(userIDs) == 0 && len(emails) == 0 {
-		return nil, errors.New("googlechatclient: no target users specified for DM")
+		if !hasSelf {
+			return nil, errors.New("googlechatclient: no target users specified for DM")
+		}
+
+		userIDs = []string{myID}
 	}
 
 	if len(userIDs) == 1 && len(emails) == 0 {
