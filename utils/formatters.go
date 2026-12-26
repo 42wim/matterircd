@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"maps"
 	"math"
+	"mime"
 	neturl "net/url"
 	"slices"
 	"strconv"
@@ -2413,6 +2414,103 @@ func wrapIRCFormat(open, text, closeCode string) string {
 	b.WriteString(open)
 	b.WriteString(text)
 	b.WriteString(closeCode)
+
+	return b.String()
+}
+
+// NormalizeMimeType returns a concise MIME type suitable for display,
+// stripping parameters (such as "; codecs=opus") and resolving bare file
+// extensions (such as "pdf" -> "application/pdf") when possible.
+func NormalizeMimeType(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+
+	if before, _, ok := strings.Cut(s, ";"); ok {
+		s = strings.TrimSpace(before)
+	}
+
+	if s == "" {
+		return ""
+	}
+
+	if !strings.Contains(s, "/") {
+		if resolved := mime.TypeByExtension("." + strings.TrimPrefix(s, ".")); resolved != "" {
+			if before, _, ok := strings.Cut(resolved, ";"); ok {
+				return strings.TrimSpace(before)
+			}
+
+			return resolved
+		}
+	}
+
+	return s
+}
+
+// FormatFileLabel formats a bracketed file or attachment label such as
+// "[file: report.txt, text/plain, 12 KBytes]", "[📥file: ...]",
+// "[attachment: image/jpeg, 72 KBytes]", or "[📎attachment: ...]".
+// Empty name, unknown/empty MIME type, and non-positive size are omitted.
+func FormatFileLabel(kind, emoji, name, mimeType string, size int64, useUnicode bool) string {
+	var (
+		parts   [2]string
+		sizeBuf [32]byte
+		sizeB   []byte
+	)
+
+	count := 0
+	if name != "" {
+		parts[count] = name
+		count++
+	}
+
+	if mt := NormalizeMimeType(mimeType); mt != "" {
+		parts[count] = mt
+		count++
+	}
+
+	if size > 0 {
+		sizeB = append(strconv.AppendInt(sizeBuf[:0], max(1, size/1024), 10), " KBytes"...)
+	}
+
+	prefixEmoji := ""
+	if useUnicode {
+		prefixEmoji = emoji
+	}
+
+	var b strings.Builder
+
+	b.Grow(len(prefixEmoji) + len(kind) + len(parts[0]) + len(parts[1]) + len(sizeB) + 8)
+	b.WriteByte('[')
+	b.WriteString(prefixEmoji)
+	b.WriteString(kind)
+
+	if count == 0 && len(sizeB) == 0 {
+		b.WriteByte(']')
+
+		return b.String()
+	}
+
+	b.WriteString(": ")
+
+	for i := range count {
+		if i > 0 {
+			b.WriteString(", ")
+		}
+
+		b.WriteString(parts[i])
+	}
+
+	if len(sizeB) > 0 {
+		if count > 0 {
+			b.WriteString(", ")
+		}
+
+		b.Write(sizeB)
+	}
+
+	b.WriteByte(']')
 
 	return b.String()
 }

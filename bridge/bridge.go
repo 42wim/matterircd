@@ -384,9 +384,10 @@ type LogoutEvent struct{}
 type ReconnectEvent struct{}
 
 type File struct {
-	Name string
-	Size int64
-	URL  string
+	Name     string
+	Size     int64
+	URL      string
+	MimeType string
 }
 
 type Message struct {

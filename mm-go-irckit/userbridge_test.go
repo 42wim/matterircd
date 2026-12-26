@@ -8096,19 +8096,25 @@ func TestFormatFileDownloadFormatting(t *testing.T) {
 		assert.Empty(t, formatFileDownloadMessage(nil, defaultFC))
 
 		fileWithSize := &bridge.File{Name: "report.txt", URL: "https://example.com/report.txt", Size: 12 * 1024}
-		assert.Equal(t, "[file: report.txt, 12KBytes]", formatFileDownloadLabel(fileWithSize, false))
-		assert.Equal(t, "[📥file: report.txt, 12KBytes]", formatFileDownloadLabel(fileWithSize, true))
-		assert.Equal(t, "[file: report.txt, 12KBytes] (https://example.com/report.txt)", formatFileDownloadText(fileWithSize))
-		assert.Equal(t, "\x1f[file: report.txt, 12KBytes]\x1f\u00a0(https://example.com/report.txt)", formatFileDownloadMessage(fileWithSize, defaultFC))
-		assert.Equal(t, "\x1f[📥file: report.txt, 12KBytes]\x1f\u00a0(https://example.com/report.txt)", formatFileDownloadMessage(fileWithSize, unicodeFC))
-		assert.Equal(t, "\x0312[file: report.txt, 12KBytes]\x03\u00a0\x0312(\x03\x0314https://example.com/report.txt\x03\x0312)\x03", formatFileDownloadMessage(fileWithSize, coloredFC))
-		assert.Equal(t, "\x0312[📥file: report.txt, 12KBytes]\x03\u00a0\x0312(\x03\x0314https://example.com/report.txt\x03\x0312)\x03", formatFileDownloadMessage(fileWithSize, coloredUnicodeFC))
-		assert.Equal(t, "[file: report.txt, 12KBytes]\u00a0(https://example.com/report.txt)", formatFileDownloadMessage(fileWithSize, plainFC))
-		assert.Equal(t, "[file: report.txt, 12KBytes]\u00a0(https://example.com/report.txt)", formatFileDownloadMessage(fileWithSize, nil))
+		assert.Equal(t, "[file: report.txt, 12 KBytes]", formatFileDownloadLabel(fileWithSize, false))
+		assert.Equal(t, "[📥file: report.txt, 12 KBytes]", formatFileDownloadLabel(fileWithSize, true))
+		assert.Equal(t, "[file: report.txt, 12 KBytes] (https://example.com/report.txt)", formatFileDownloadText(fileWithSize))
+		assert.Equal(t, "\x1f[file: report.txt, 12 KBytes]\x1f\u00a0(https://example.com/report.txt)", formatFileDownloadMessage(fileWithSize, defaultFC))
+		assert.Equal(t, "\x1f[📥file: report.txt, 12 KBytes]\x1f\u00a0(https://example.com/report.txt)", formatFileDownloadMessage(fileWithSize, unicodeFC))
+		assert.Equal(t, "\x0312[file: report.txt, 12 KBytes]\x03\u00a0\x0312(\x03\x0314https://example.com/report.txt\x03\x0312)\x03", formatFileDownloadMessage(fileWithSize, coloredFC))
+		assert.Equal(t, "\x0312[📥file: report.txt, 12 KBytes]\x03\u00a0\x0312(\x03\x0314https://example.com/report.txt\x03\x0312)\x03", formatFileDownloadMessage(fileWithSize, coloredUnicodeFC))
+		assert.Equal(t, "[file: report.txt, 12 KBytes]\u00a0(https://example.com/report.txt)", formatFileDownloadMessage(fileWithSize, plainFC))
+		assert.Equal(t, "[file: report.txt, 12 KBytes]\u00a0(https://example.com/report.txt)", formatFileDownloadMessage(fileWithSize, nil))
+
+		fileWithMime := &bridge.File{Name: "MMh6kVFu.png", MimeType: "image/png", URL: "https://example.com/MMh6kVFu.png", Size: 43 * 1024}
+		assert.Equal(t, "[file: MMh6kVFu.png, image/png, 43 KBytes]", formatFileDownloadLabel(fileWithMime, false))
+		assert.Equal(t, "[📥file: MMh6kVFu.png, image/png, 43 KBytes]", formatFileDownloadLabel(fileWithMime, true))
+		assert.Equal(t, "[file: MMh6kVFu.png, image/png, 43 KBytes] (https://example.com/MMh6kVFu.png)", formatFileDownloadText(fileWithMime))
+		assert.Equal(t, "\x1f[📥file: MMh6kVFu.png, image/png, 43 KBytes]\x1f\u00a0(https://example.com/MMh6kVFu.png)", formatFileDownloadMessage(fileWithMime, unicodeFC))
 
 		smallFile := &bridge.File{Name: "tiny.bin", URL: "https://example.com/tiny.bin", Size: 512}
-		assert.Equal(t, "[file: tiny.bin, 1KBytes]", formatFileDownloadLabel(smallFile, false))
-		assert.Equal(t, "[📥file: tiny.bin, 1KBytes]", formatFileDownloadLabel(smallFile, true))
+		assert.Equal(t, "[file: tiny.bin, 1 KBytes]", formatFileDownloadLabel(smallFile, false))
+		assert.Equal(t, "[📥file: tiny.bin, 1 KBytes]", formatFileDownloadLabel(smallFile, true))
 
 		unknownSizeFile := &bridge.File{Name: "notes.md", URL: "https://example.com/notes.md"}
 		assert.Equal(t, "[file: notes.md]", formatFileDownloadLabel(unknownSizeFile, false))
@@ -8118,10 +8124,13 @@ func TestFormatFileDownloadFormatting(t *testing.T) {
 		assert.Equal(t, "\x1f[📥file: notes.md]\x1f\u00a0(https://example.com/notes.md)", formatFileDownloadMessage(unknownSizeFile, unicodeFC))
 
 		unnamedSizedFile := &bridge.File{URL: "https://example.com/blob", Size: 4096}
-		assert.Equal(t, "[file: 4KBytes]", formatFileDownloadLabel(unnamedSizedFile, false))
-		assert.Equal(t, "[📥file: 4KBytes]", formatFileDownloadLabel(unnamedSizedFile, true))
-		assert.Equal(t, "\x1f[file: 4KBytes]\x1f\u00a0(https://example.com/blob)", formatFileDownloadMessage(unnamedSizedFile, defaultFC))
-		assert.Equal(t, "\x1f[📥file: 4KBytes]\x1f\u00a0(https://example.com/blob)", formatFileDownloadMessage(unnamedSizedFile, unicodeFC))
+		assert.Equal(t, "[file: 4 KBytes]", formatFileDownloadLabel(unnamedSizedFile, false))
+		assert.Equal(t, "[📥file: 4 KBytes]", formatFileDownloadLabel(unnamedSizedFile, true))
+		assert.Equal(t, "\x1f[file: 4 KBytes]\x1f\u00a0(https://example.com/blob)", formatFileDownloadMessage(unnamedSizedFile, defaultFC))
+		assert.Equal(t, "\x1f[📥file: 4 KBytes]\x1f\u00a0(https://example.com/blob)", formatFileDownloadMessage(unnamedSizedFile, unicodeFC))
+
+		unnamedMimeFile := &bridge.File{MimeType: "image/jpeg", URL: "https://example.com/img", Size: 72 * 1024}
+		assert.Equal(t, "[📥file: image/jpeg, 72 KBytes]", formatFileDownloadLabel(unnamedMimeFile, true))
 
 		unnamedUnsizedFile := &bridge.File{URL: "https://example.com/blob"}
 		assert.Equal(t, "[file]", formatFileDownloadLabel(unnamedUnsizedFile, false))
@@ -8129,14 +8138,14 @@ func TestFormatFileDownloadFormatting(t *testing.T) {
 		assert.Equal(t, "\x1f[file]\x1f\u00a0(https://example.com/blob)", formatFileDownloadMessage(unnamedUnsizedFile, defaultFC))
 		assert.Equal(t, "\x1f[📥file]\x1f\u00a0(https://example.com/blob)", formatFileDownloadMessage(unnamedUnsizedFile, unicodeFC))
 
-		noURLFile := &bridge.File{Name: "offline.pdf", Size: 2048}
-		assert.Equal(t, "[file: offline.pdf, 2KBytes]", formatFileDownloadText(noURLFile))
-		assert.Equal(t, "\x1f[file: offline.pdf, 2KBytes]\x1f", formatFileDownloadMessage(noURLFile, defaultFC))
-		assert.Equal(t, "\x1f[📥file: offline.pdf, 2KBytes]\x1f", formatFileDownloadMessage(noURLFile, unicodeFC))
+		noURLFile := &bridge.File{Name: "offline.pdf", MimeType: "application/pdf", Size: 2048}
+		assert.Equal(t, "[file: offline.pdf, application/pdf, 2 KBytes]", formatFileDownloadText(noURLFile))
+		assert.Equal(t, "\x1f[file: offline.pdf, application/pdf, 2 KBytes]\x1f", formatFileDownloadMessage(noURLFile, defaultFC))
+		assert.Equal(t, "\x1f[📥file: offline.pdf, application/pdf, 2 KBytes]\x1f", formatFileDownloadMessage(noURLFile, unicodeFC))
 
-		encryptedFile := &bridge.File{Name: "secret.pdf \x1d(🔒encrypted)\x1d", URL: "https://matrix.example/m", Size: 2048}
-		assert.Equal(t, "\x1f[file: secret.pdf \x1d(🔒encrypted)\x1d, 2KBytes]\x1f\u00a0(https://matrix.example/m)", formatFileDownloadMessage(encryptedFile, defaultFC))
-		assert.Equal(t, "\x0312[📥file: secret.pdf \x1d(🔒encrypted)\x1d, 2KBytes]\x03\u00a0\x0312(\x03\x0314https://matrix.example/m\x03\x0312)\x03", formatFileDownloadMessage(encryptedFile, coloredUnicodeFC))
+		encryptedFile := &bridge.File{Name: "secret.pdf \x1d(🔒encrypted)\x1d", MimeType: "application/pdf", URL: "https://matrix.example/m", Size: 2048}
+		assert.Equal(t, "\x1f[file: secret.pdf \x1d(🔒encrypted)\x1d, application/pdf, 2 KBytes]\x1f\u00a0(https://matrix.example/m)", formatFileDownloadMessage(encryptedFile, defaultFC))
+		assert.Equal(t, "\x0312[📥file: secret.pdf \x1d(🔒encrypted)\x1d, application/pdf, 2 KBytes]\x03\u00a0\x0312(\x03\x0314https://matrix.example/m\x03\x0312)\x03", formatFileDownloadMessage(encryptedFile, coloredUnicodeFC))
 	})
 
 	t.Run("live FileEvent, replay, and scrollback honor MarkdownLinkText, MarkdownLinkURL, and Unicode", func(t *testing.T) {
@@ -8166,8 +8175,8 @@ Unicode = true
 		rc.take()
 
 		alice := &bridge.UserInfo{Nick: "alice", User: "u-alice", Ident: "alice", Host: "mm.example"}
-		file := &bridge.File{Name: "report.txt", URL: "https://example.com/report.txt", Size: 12 * 1024}
-		want := "\x0312[📥file: report.txt, 12KBytes]\x03\u00a0\x0312(\x03\x0314https://example.com/report.txt\x03\x0312)\x03"
+		file := &bridge.File{Name: "report.txt", MimeType: "text/plain", URL: "https://example.com/report.txt", Size: 12 * 1024}
+		want := "\x0312[📥file: report.txt, text/plain, 12 KBytes]\x03\u00a0\x0312(\x03\x0314https://example.com/report.txt\x03\x0312)\x03"
 
 		// 1. Live FileEvent
 		assert.True(t, u.handleFileEvent(br, 0, &bridge.FileEvent{

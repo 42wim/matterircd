@@ -11,7 +11,6 @@ import (
 	"net"
 	"slices"
 	"sort"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -2030,28 +2029,7 @@ func formatFileDownloadLabel(f *bridge.File, useUnicode bool) string {
 		return ""
 	}
 
-	prefix := "[file: "
-	emptyLabel := "[file]"
-
-	if useUnicode {
-		prefix = "[📥file: "
-		emptyLabel = "[📥file]"
-	}
-
-	switch {
-	case f.Name != "" && f.Size > 0:
-		sizeKB := max(1, f.Size/1024)
-
-		return prefix + f.Name + ", " + strconv.FormatInt(sizeKB, 10) + "KBytes]"
-	case f.Name != "":
-		return prefix + f.Name + "]"
-	case f.Size > 0:
-		sizeKB := max(1, f.Size/1024)
-
-		return prefix + strconv.FormatInt(sizeKB, 10) + "KBytes]"
-	default:
-		return emptyLabel
-	}
+	return utils.FormatFileLabel("file", "📥", f.Name, f.MimeType, f.Size, useUnicode)
 }
 
 func formatFileDownloadText(f *bridge.File) string {

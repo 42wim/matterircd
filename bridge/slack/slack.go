@@ -939,9 +939,10 @@ func slackFileToBridgeFile(f *slack.File) *bridge.File {
 	name := cmp.Or(f.Name, f.Title, f.ID)
 
 	return &bridge.File{
-		Name: name,
-		Size: int64(f.Size),
-		URL:  fileURL,
+		Name:     name,
+		Size:     int64(f.Size),
+		URL:      fileURL,
+		MimeType: f.Mimetype,
 	}
 }
 

@@ -611,11 +611,11 @@ func TestFormatLink(t *testing.T) {
 	}{
 		{
 			name:     "default underline text and plain URL",
-			label:    "[file: report.txt, 12KBytes]",
+			label:    "[file: report.txt, 12 KBytes]",
 			url:      "https://example.com/report.txt",
 			linkText: "\x1f",
 			linkURL:  "",
-			want:     "\x1f[file: report.txt, 12KBytes]\x1f\u00a0(https://example.com/report.txt)",
+			want:     "\x1f[file: report.txt, 12 KBytes]\x1f\u00a0(https://example.com/report.txt)",
 		},
 		{
 			name:     "plain text and plain URL when both empty",
@@ -627,11 +627,11 @@ func TestFormatLink(t *testing.T) {
 		},
 		{
 			name:     "color-only text and color-only URL carry color to parens",
-			label:    "[file: report.txt, 12KBytes]",
+			label:    "[file: report.txt, 12 KBytes]",
 			url:      "https://example.com/report.txt",
 			linkText: "\x0312",
 			linkURL:  "\x0314",
-			want:     "\x0312[file: report.txt, 12KBytes]\x03\u00a0\x0312(\x03\x0314https://example.com/report.txt\x03\x0312)\x03",
+			want:     "\x0312[file: report.txt, 12 KBytes]\x03\u00a0\x0312(\x03\x0314https://example.com/report.txt\x03\x0312)\x03",
 		},
 		{
 			name:     "underline plus color carries color only to parens",
@@ -683,11 +683,11 @@ func TestFormatLink(t *testing.T) {
 		},
 		{
 			name:     "empty URL formats label only",
-			label:    "[file: report.txt, 12KBytes]",
+			label:    "[file: report.txt, 12 KBytes]",
 			url:      "",
 			linkText: "\x1f",
 			linkURL:  "\x0314",
-			want:     "\x1f[file: report.txt, 12KBytes]\x1f",
+			want:     "\x1f[file: report.txt, 12 KBytes]\x1f",
 		},
 		{
 			name:     "empty URL with empty linkText returns plain label",
@@ -727,6 +727,61 @@ func TestFormatLink(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := FormatLink(tc.label, tc.url, tc.linkText, tc.linkURL); got != tc.want {
 				t.Errorf("FormatLink(%q, %q, %q, %q) = %q, want %q", tc.label, tc.url, tc.linkText, tc.linkURL, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestNormalizeMimeTypeAndFormatFileLabel(t *testing.T) {
+	mimeTests := []struct {
+		raw, want string
+	}{
+		{"", ""},
+		{"   ", ""},
+		{"image/png", "image/png"},
+		{"audio/ogg; codecs=opus", "audio/ogg"},
+		{"text/plain; charset=utf-8", "text/plain"},
+		{"pdf", "application/pdf"},
+		{".png", "image/png"},
+		{"unknownext12345", "unknownext12345"},
+		{"; charset=utf-8", ""},
+	}
+
+	for _, tc := range mimeTests {
+		if got := NormalizeMimeType(tc.raw); got != tc.want {
+			t.Errorf("NormalizeMimeType(%q) = %q, want %q", tc.raw, got, tc.want)
+		}
+	}
+
+	labelTests := []struct {
+		name       string
+		kind       string
+		emoji      string
+		fileName   string
+		mimeType   string
+		size       int64
+		useUnicode bool
+		want       string
+	}{
+		{"file name mime size ascii", "file", "📥", "MMh6kVFu.png", "image/png", 43 * 1024, false, "[file: MMh6kVFu.png, image/png, 43 KBytes]"},
+		{"file name mime size unicode", "file", "📥", "MMh6kVFu.png", "image/png", 43 * 1024, true, "[📥file: MMh6kVFu.png, image/png, 43 KBytes]"},
+		{"file name size no mime", "file", "📥", "report.txt", "", 12 * 1024, false, "[file: report.txt, 12 KBytes]"},
+		{"file name mime unknown size", "file", "📥", "notes.md", "text/markdown", 0, true, "[📥file: notes.md, text/markdown]"},
+		{"file sub-1KB rounds up to 1 KBytes", "file", "📥", "tiny.bin", "", 512, false, "[file: tiny.bin, 1 KBytes]"},
+		{"file unnamed with mime and size", "file", "📥", "", "image/png", 4096, true, "[📥file: image/png, 4 KBytes]"},
+		{"file unnamed with size only", "file", "📥", "", "", 4096, false, "[file: 4 KBytes]"},
+		{"file completely empty", "file", "📥", "", "", 0, true, "[📥file]"},
+		{"attachment inline photo without filename", "attachment", "📎", "", "image/jpeg", 72 * 1024, false, "[attachment: image/jpeg, 72 KBytes]"},
+		{"attachment inline photo unicode", "attachment", "📎", "", "image/jpeg", 72 * 1024, true, "[📎attachment: image/jpeg, 72 KBytes]"},
+		{"attachment document with filename", "attachment", "📎", "report.pdf", "application/pdf", 4096, true, "[📎attachment: report.pdf, application/pdf, 4 KBytes]"},
+		{"attachment voice note strips params", "attachment", "📎", "", "audio/ogg; codecs=opus", 18 * 1024, true, "[📎attachment: audio/ogg, 18 KBytes]"},
+		{"attachment empty metadata", "attachment", "📎", "", "", 0, true, "[📎attachment]"},
+	}
+
+	for _, tc := range labelTests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := FormatFileLabel(tc.kind, tc.emoji, tc.fileName, tc.mimeType, tc.size, tc.useUnicode); got != tc.want {
+				t.Errorf("FormatFileLabel() = %q, want %q", got, tc.want)
 			}
 		})
 	}

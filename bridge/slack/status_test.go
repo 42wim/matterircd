@@ -417,6 +417,7 @@ func TestSlackFileAttachments(t *testing.T) {
 			{
 				ID:                 "F1",
 				Name:               "report.pdf",
+				Mimetype:           "application/pdf",
 				Size:               2048,
 				URLPrivateDownload: "https://files.slack.com/files-pri/T1-F1/download/report.pdf",
 			},
@@ -433,6 +434,7 @@ func TestSlackFileAttachments(t *testing.T) {
 	assert.Empty(t, chMsg.Text)
 	assert.Len(t, chMsg.Files, 1)
 	assert.Equal(t, "report.pdf", chMsg.Files[0].Name)
+	assert.Equal(t, "application/pdf", chMsg.Files[0].MimeType)
 	assert.Equal(t, int64(2048), chMsg.Files[0].Size)
 	assert.Equal(t, "https://files.slack.com/files-pri/T1-F1/download/report.pdf", chMsg.Files[0].URL)
 
@@ -458,6 +460,7 @@ func TestSlackFileAttachments(t *testing.T) {
 	assert.Equal(t, int64(1700000000100), fe.CreateAt)
 	assert.Len(t, fe.Files, 1)
 	assert.Equal(t, "report.pdf", fe.Files[0].Name)
+	assert.Equal(t, "application/pdf", fe.Files[0].MimeType)
 	assert.Equal(t, "https://files.slack.com/files-pri/T1-F1/download/report.pdf", fe.Files[0].URL)
 }
 

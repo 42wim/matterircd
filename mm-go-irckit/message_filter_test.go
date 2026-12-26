@@ -593,7 +593,7 @@ MessageFilter = [
 		}
 		uAnchor, rcAnchor, _, _ := newFilterTestUser(t, `[matrix]
 MessageFilter = [
-  { Channel = "#alerts", User = "@bot:other.example", Match = "^\\[file: artifact\\.bin, 1KBytes\\] \\(https://files\\.example", Regex = true },
+  { Channel = "#alerts", User = "@bot:other.example", Match = "^\\[file: artifact\\.bin, 1 KBytes\\] \\(https://files\\.example", Regex = true },
 ]
 `, anchorBr, "!r1:home.example")
 

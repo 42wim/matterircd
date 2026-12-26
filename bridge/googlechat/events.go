@@ -1148,9 +1148,10 @@ func attachmentsToBridgeFiles(atts []googlechatclient.Attachment) []*bridge.File
 		}
 
 		out = append(out, &bridge.File{
-			Name: a.Name,
-			Size: a.Size,
-			URL:  a.URL,
+			Name:     a.Name,
+			Size:     a.Size,
+			URL:      a.URL,
+			MimeType: a.ContentType,
 		})
 	}
 

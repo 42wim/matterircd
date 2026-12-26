@@ -652,9 +652,18 @@ func (w *WhatsApp) composePostText(post *whatsappclient.ChatMessage) string {
 		return text
 	}
 
-	useUnicode := w.cfg != nil && w.cfg.WhatsApp().Formatter.Unicode
+	var (
+		useUnicode bool
+		linkText   string
+	)
 
-	attText := formatAttachmentMetadata(post.Attachments, useUnicode)
+	if w.cfg != nil {
+		fc := w.FormatterConfig()
+		useUnicode = fc.Unicode
+		linkText = fc.MarkdownLinkText
+	}
+
+	attText := formatAttachmentMetadata(post.Attachments, useUnicode, linkText)
 	if text == "" {
 		return attText
 	}

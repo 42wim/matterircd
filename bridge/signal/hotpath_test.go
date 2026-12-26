@@ -1660,21 +1660,23 @@ func TestSignalAuditB1AndParityFixes(t *testing.T) {
 func TestSignalFormatAttachmentMetadataUnicode(t *testing.T) {
 	atts := []signalclient.Attachment{
 		{Filename: "photo.jpg", ContentType: "image/jpeg", Size: 120 * 1024},
+		{ContentType: "image/jpeg", Size: 72 * 1024},
 		{Size: 512},
+		{},
 	}
 
 	assert.Equal(t,
-		"[attachment: photo.jpg (image/jpeg, 120 KB)] [attachment: attachment (application/octet-stream, 1 KB)]",
-		formatAttachmentMetadata(atts, false),
+		"[attachment: photo.jpg, image/jpeg, 120 KBytes] [attachment: image/jpeg, 72 KBytes] [attachment: 1 KBytes] [attachment]",
+		formatAttachmentMetadata(atts, false, ""),
 	)
 	assert.Equal(t,
-		"[📎attachment: photo.jpg (image/jpeg, 120 KB)] [📎attachment: attachment (application/octet-stream, 1 KB)]",
-		formatAttachmentMetadata(atts, true),
+		"\x1f[📎attachment: photo.jpg, image/jpeg, 120 KBytes]\x1f \x1f[📎attachment: image/jpeg, 72 KBytes]\x1f \x1f[📎attachment: 1 KBytes]\x1f \x1f[📎attachment]\x1f",
+		formatAttachmentMetadata(atts, true, "\x1f"),
 	)
 
 	cfgPath := filepath.Join(t.TempDir(), "matterircd.toml")
 
-	err := os.WriteFile(cfgPath, []byte("[signal]\nUnicode = true\n"), 0o600)
+	err := os.WriteFile(cfgPath, []byte("[signal]\nUnicode = true\nMarkdownLinkText = '\\x0312'\n"), 0o600)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1689,10 +1691,10 @@ func TestSignalFormatAttachmentMetadataUnicode(t *testing.T) {
 		Text:        "see attached",
 		Attachments: []signalclient.Attachment{{Filename: "report.pdf", ContentType: "application/pdf", Size: 4096}},
 	}
-	assert.Equal(t, "see attached [📎attachment: report.pdf (application/pdf, 4 KB)]", s.composePostText(post))
+	assert.Equal(t, "see attached \x0312[📎attachment: report.pdf, application/pdf, 4 KBytes]\x03", s.composePostText(post))
 
 	postOnly := &signalclient.ChatMessage{
-		Attachments: []signalclient.Attachment{{Filename: "report.pdf", ContentType: "application/pdf", Size: 4096}},
+		Attachments: []signalclient.Attachment{{ContentType: "image/jpeg", Size: 72 * 1024}},
 	}
-	assert.Equal(t, "[📎attachment: report.pdf (application/pdf, 4 KB)]", s.composePostText(postOnly))
+	assert.Equal(t, "\x0312[📎attachment: image/jpeg, 72 KBytes]\x03", s.composePostText(postOnly))
 }

@@ -1370,9 +1370,10 @@ func (r *RocketChat) appendMessageFile(files []*bridge.File, seen map[string]str
 	}
 
 	return append(files, &bridge.File{
-		Name: cmp.Or(f.Name, f.ID),
-		Size: size,
-		URL:  fileURL,
+		Name:     cmp.Or(f.Name, f.ID),
+		Size:     size,
+		URL:      fileURL,
+		MimeType: f.Type,
 	})
 }
 
@@ -1396,7 +1397,7 @@ func (r *RocketChat) extractAttachmentFiles(attachments []rocketchatclient.Attac
 		}
 
 		files = append(files, &bridge.File{
-			Name: cmp.Or(att.Title, "attachment"),
+			Name: att.Title,
 			Size: att.ImageSize,
 			URL:  resolved,
 		})

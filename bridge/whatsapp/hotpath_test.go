@@ -1506,21 +1506,24 @@ func TestWhatsAppAuditFixes(t *testing.T) {
 func TestWhatsAppFormatAttachmentMetadataUnicode(t *testing.T) {
 	atts := []whatsappclient.Attachment{
 		{Filename: "photo.jpg", ContentType: "image/jpeg", Size: 120 * 1024},
+		{ContentType: "image/jpeg", Size: 72 * 1024},
+		{ContentType: "audio/ogg; codecs=opus", Size: 18 * 1024},
 		{Size: 512},
+		{},
 	}
 
 	assert.Equal(t,
-		"[attachment: photo.jpg (image/jpeg, 120 KB)] [attachment: attachment (application/octet-stream, 1 KB)]",
-		formatAttachmentMetadata(atts, false),
+		"[attachment: photo.jpg, image/jpeg, 120 KBytes] [attachment: image/jpeg, 72 KBytes] [attachment: audio/ogg, 18 KBytes] [attachment: 1 KBytes] [attachment]",
+		formatAttachmentMetadata(atts, false, ""),
 	)
 	assert.Equal(t,
-		"[📎attachment: photo.jpg (image/jpeg, 120 KB)] [📎attachment: attachment (application/octet-stream, 1 KB)]",
-		formatAttachmentMetadata(atts, true),
+		"\x1f[📎attachment: photo.jpg, image/jpeg, 120 KBytes]\x1f \x1f[📎attachment: image/jpeg, 72 KBytes]\x1f \x1f[📎attachment: audio/ogg, 18 KBytes]\x1f \x1f[📎attachment: 1 KBytes]\x1f \x1f[📎attachment]\x1f",
+		formatAttachmentMetadata(atts, true, "\x1f"),
 	)
 
 	cfgPath := filepath.Join(t.TempDir(), "matterircd.toml")
 
-	err := os.WriteFile(cfgPath, []byte("[whatsapp]\nUnicode = true\n"), 0o600)
+	err := os.WriteFile(cfgPath, []byte("[whatsapp]\nUnicode = true\nMarkdownLinkText = '\\x0312'\n"), 0o600)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1535,10 +1538,10 @@ func TestWhatsAppFormatAttachmentMetadataUnicode(t *testing.T) {
 		Text:        "see attached",
 		Attachments: []whatsappclient.Attachment{{Filename: "report.pdf", ContentType: "application/pdf", Size: 4096}},
 	}
-	assert.Equal(t, "see attached [📎attachment: report.pdf (application/pdf, 4 KB)]", w.composePostText(post))
+	assert.Equal(t, "see attached \x0312[📎attachment: report.pdf, application/pdf, 4 KBytes]\x03", w.composePostText(post))
 
 	postOnly := &whatsappclient.ChatMessage{
-		Attachments: []whatsappclient.Attachment{{Filename: "report.pdf", ContentType: "application/pdf", Size: 4096}},
+		Attachments: []whatsappclient.Attachment{{ContentType: "image/jpeg", Size: 72 * 1024}},
 	}
-	assert.Equal(t, "[📎attachment: report.pdf (application/pdf, 4 KB)]", w.composePostText(postOnly))
+	assert.Equal(t, "\x0312[📎attachment: image/jpeg, 72 KBytes]\x03", w.composePostText(postOnly))
 }

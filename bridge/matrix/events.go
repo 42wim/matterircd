@@ -781,6 +781,7 @@ func (m *Matrix) fileFromMessage(msg *matrixclient.Message) *bridge.File {
 	f := &bridge.File{Name: name + note, URL: m.mc.PublicLink(mxc)}
 	if msg.Info != nil {
 		f.Size = int64(msg.Info.Size)
+		f.MimeType = msg.Info.MimeType
 	}
 
 	return f

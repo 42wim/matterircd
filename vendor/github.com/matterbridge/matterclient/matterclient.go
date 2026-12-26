@@ -62,9 +62,10 @@ type CustomStatus struct {
 }
 
 type FileInfo struct {
-	Name string
-	Size int64
-	URL  string
+	Name     string
+	Size     int64
+	URL      string
+	MimeType string
 }
 
 type Message struct {

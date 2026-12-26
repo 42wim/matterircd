@@ -3808,9 +3808,10 @@ func convertFilesInfo(mcFiles []*matterclient.FileInfo) []*bridge.File {
 
 	for _, f := range mcFiles {
 		files = append(files, &bridge.File{
-			Name: f.Name,
-			Size: f.Size,
-			URL:  f.URL,
+			Name:     f.Name,
+			Size:     f.Size,
+			URL:      f.URL,
+			MimeType: f.MimeType,
 		})
 	}
 

@@ -162,6 +162,7 @@ func (m *Client) GetFilesInfo(ctx context.Context, fileIDs []string) []*FileInfo
 		if err == nil && fileMeta != nil {
 			info.Name = fileMeta.Name
 			info.Size = fileMeta.Size
+			info.MimeType = fileMeta.MimeType
 		} else {
 			info.Name = info.URL // Fallback to URL if the API fails
 		}
@@ -194,9 +195,10 @@ func (m *Client) GetFilesInfoFromPost(ctx context.Context, p *model.Post) []*Fil
 			}
 
 			output = append(output, &FileInfo{
-				Name: f.Name,
-				Size: f.Size,
-				URL:  uriScheme + m.Server + model.APIURLSuffix + "/files/" + f.Id,
+				Name:     f.Name,
+				Size:     f.Size,
+				URL:      uriScheme + m.Server + model.APIURLSuffix + "/files/" + f.Id,
+				MimeType: f.MimeType,
 			})
 		}
 

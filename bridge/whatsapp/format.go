@@ -1,7 +1,7 @@
 package whatsapp
 
 import (
-	"fmt"
+	"math"
 	"strconv"
 	"strings"
 	"unicode"
@@ -224,27 +224,13 @@ func (w *WhatsApp) resolveReactionEmoji(raw string) string {
 	return raw
 }
 
-func formatAttachmentMetadata(atts []whatsappclient.Attachment, useUnicode bool) string {
-	prefix := "[attachment: "
-	if useUnicode {
-		prefix = "[📎attachment: "
-	}
-
+func formatAttachmentMetadata(atts []whatsappclient.Attachment, useUnicode bool, linkText string) string {
 	parts := make([]string, 0, len(atts))
 
 	for _, a := range atts {
-		name := a.Filename
-		if name == "" {
-			name = "attachment"
-		}
-
-		ct := a.ContentType
-		if ct == "" {
-			ct = "application/octet-stream"
-		}
-
-		sizeKB := max(a.Size/1024, 1)
-		parts = append(parts, fmt.Sprintf("%s%s (%s, %d KB)]", prefix, name, ct, sizeKB))
+		size := int64(min(a.Size, math.MaxInt64))
+		label := utils.FormatFileLabel("attachment", "📎", a.Filename, a.ContentType, size, useUnicode)
+		parts = append(parts, utils.FormatLink(label, "", linkText, ""))
 	}
 
 	return strings.Join(parts, " ")
