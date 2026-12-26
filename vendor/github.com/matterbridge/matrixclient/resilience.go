@@ -129,6 +129,8 @@ func jitterBackoff(base time.Duration) time.Duration {
 func (c *Client) onSyncFailed(err error, wait time.Duration) {
 	wasConnected := c.connected.Swap(false)
 
+	c.resetConnections()
+
 	c.apiLogger.Warnf("sync failed: %s, retrying in %s", err, wait.Round(time.Millisecond))
 
 	if wasConnected {
@@ -166,7 +168,13 @@ func (c *Client) notifyDisconnect(err error) {
 }
 
 func (c *Client) handleSyncLoopError(err error) (error, bool) {
-	if !errors.Is(err, mautrix.MUnknownToken) {
+	if errors.Is(err, mautrix.MUserDeactivated) {
+		c.handleSessionExpired(fmt.Errorf("%w: %w", ErrAuthExpired, err))
+
+		return nil, true
+	}
+
+	if !errors.Is(err, mautrix.MUnknownToken) && !errors.Is(err, mautrix.MMissingToken) {
 		return err, false
 	}
 

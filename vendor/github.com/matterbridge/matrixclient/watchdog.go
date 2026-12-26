@@ -79,10 +79,22 @@ func (c *Client) handleSuspendRestart(restarted bool, err error) bool {
 	return true
 }
 
-func (c *Client) closeIdleConnections() {
-	if c.mc != nil && c.mc.Client != nil {
-		c.mc.Client.CloseIdleConnections()
+func (c *Client) resetConnections() {
+	if c.mc == nil || c.mc.Client == nil {
+		return
 	}
+
+	type connectionResetter interface {
+		ResetConnections()
+	}
+
+	if r, ok := c.mc.Client.Transport.(connectionResetter); ok {
+		r.ResetConnections()
+
+		return
+	}
+
+	c.mc.Client.CloseIdleConnections()
 }
 
 func (c *Client) runSuspendWatchdog() {
@@ -148,8 +160,8 @@ func (c *Client) handleSuspendResumeForSeq(ctx context.Context, wallDelta time.D
 		c.logger.Warnf("Matrix wall-clock jump detected (%s, system suspend/resume); restarting sync", wallDelta.Round(time.Second))
 	}
 
-	// Evict stale pooled sockets before canceling syncCtx so the immediately
-	// redialed /sync request never reuses a dead pre-sleep idle connection.
-	c.closeIdleConnections()
+	// Replace pooled HTTP/2 transports before canceling syncCtx so the immediately
+	// redialed /sync request never multiplexes onto a dead pre-sleep ClientConn.
+	c.resetConnections()
 	cancel()
 }

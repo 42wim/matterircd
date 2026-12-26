@@ -1580,3 +1580,128 @@ LogExcludeChannels = ["#unnamed-unnamed-"]
 	// Empty LogExcludeUsers fast path in isLogExcludedUserInfo returns false cleanly.
 	assert.False(t, m.isLogExcludedUserInfo(&bridge.UserInfo{Nick: "alice", User: "~alice/example.org", Ident: "alice", Host: "example.org"}))
 }
+
+func TestMatrixRoomProgressForgetAndRejoinDoesNotUnderflow(t *testing.T) {
+	const roomID = id.RoomID("!r-rejoin:example.org")
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	m := &Matrix{
+		ctx:          ctx,
+		cancel:       cancel,
+		eventQueue:   make(chan *queuedEvent, 4),
+		roomProgress: make(map[id.RoomID]*roomProgress),
+	}
+
+	// Enqueue pre-leave event E1.
+	m.enqueueEvent(&matrixclient.Edit{RoomID: roomID, EventID: "$e1"})
+
+	q1 := <-m.eventQueue
+
+	// User parts room while E1 is still queued, then rejoins and receives E2.
+	m.forgetRoom(roomID)
+	m.enqueueEvent(&matrixclient.Edit{RoomID: roomID, EventID: "$e2"})
+
+	q2 := <-m.eventQueue
+
+	// Draining pre-leave E1 must NOT decrement the new post-rejoin roomProgress.
+	m.eventHandled(q1)
+
+	m.roomProgressMu.Lock()
+	assert.Equal(t, 1, m.roomProgress[roomID].pending)
+	m.roomProgressMu.Unlock()
+
+	// Draining E2 brings pending cleanly to 0 (never -1).
+	m.eventHandled(q2)
+
+	m.roomProgressMu.Lock()
+	assert.Equal(t, 0, m.roomProgress[roomID].pending)
+	assert.Equal(t, id.EventID("$e2"), m.roomProgress[roomID].delivered)
+	m.roomProgressMu.Unlock()
+
+	// Full-queue cancellation after forgetRoom must NOT recreate roomProgress with pending=-1.
+	mFull := &Matrix{
+		ctx:          ctx,
+		cancel:       cancel,
+		eventQueue:   make(chan *queuedEvent, 1),
+		roomProgress: make(map[id.RoomID]*roomProgress),
+	}
+	mFull.eventQueue <- &queuedEvent{}
+
+	done := make(chan struct{})
+
+	go func() {
+		defer close(done)
+
+		mFull.enqueueEvent(&matrixclient.Edit{RoomID: roomID, EventID: "$e3"})
+	}()
+
+	assert.Eventually(t, func() bool {
+		mFull.roomProgressMu.Lock()
+		defer mFull.roomProgressMu.Unlock()
+
+		return mFull.roomProgress[roomID] != nil
+	}, time.Second, 5*time.Millisecond)
+
+	mFull.forgetRoom(roomID)
+	cancel()
+
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("enqueueEvent did not unblock on ctx cancel")
+	}
+
+	mFull.roomProgressMu.Lock()
+	assert.NotContains(t, mFull.roomProgress, roomID)
+	mFull.roomProgressMu.Unlock()
+}
+
+func TestMatrixHandleMessageCaptionBeforeFile(t *testing.T) {
+	syncPayload := map[string]any{
+		"next_batch": "s1",
+		"rooms": map[string]any{
+			"join": map[string]any{
+				"!room-files:example.org": map[string]any{},
+			},
+		},
+	}
+
+	m, cleanup := newTestMatrixWithSync(t, syncPayload, nil)
+	defer cleanup()
+
+	// Captioned media message emits text (channel_message) BEFORE attachment (file).
+	m.handleMessage(&matrixclient.Message{
+		RoomID:    "!room-files:example.org",
+		EventID:   "$cap1",
+		Sender:    "@bob:example.org",
+		Text:      "deploy artifact caption",
+		FileName:  "artifact.tar.gz",
+		URL:       id.ContentURIString("mxc://example.org/artifact"),
+		Info:      &event.FileInfo{Size: 4096},
+		Timestamp: 1700000000000,
+	}, false, false, "")
+
+	ev1 := <-m.eventChan
+	ev2 := <-m.eventChan
+
+	assert.Equal(t, "channel_message", ev1.Type)
+	assert.Equal(t, "file_event", ev2.Type)
+
+	// Uncaptioned media message (Text == FileName) emits only the file event.
+	m.handleMessage(&matrixclient.Message{
+		RoomID:    "!room-files:example.org",
+		EventID:   "$nocap1",
+		Sender:    "@bob:example.org",
+		Text:      "photo.png",
+		FileName:  "photo.png",
+		URL:       id.ContentURIString("mxc://example.org/photo"),
+		Info:      &event.FileInfo{Size: 2048},
+		Timestamp: 1700000001000,
+	}, false, false, "")
+
+	ev3 := <-m.eventChan
+	assert.Equal(t, "file_event", ev3.Type)
+	assert.Empty(t, m.eventChan)
+}

@@ -661,7 +661,7 @@ func (r *readySyncer) ProcessResponse(ctx context.Context, res *mautrix.RespSync
 // jitter, instead of the 10 second fixed wait of the default syncer. The sync
 // resumes from the last next_batch token, so no events are missed.
 func (r *readySyncer) OnFailedSync(res *mautrix.RespSync, err error) (time.Duration, error) {
-	if errors.Is(err, mautrix.MUnknownToken) {
+	if errors.Is(err, mautrix.MUnknownToken) || errors.Is(err, mautrix.MUserDeactivated) || errors.Is(err, mautrix.MMissingToken) {
 		return 0, err
 	}
 
