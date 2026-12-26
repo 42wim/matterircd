@@ -17,6 +17,15 @@
 - Avoid excessive defensive over-engineering where standard repository flow suffices.
 - Keep public APIs backward compatible unless breaking changes are explicitly requested.
 
+### PR Sizing & Staged Decomposition
+
+- Avoid monolithic, multi-thousand-line changesets or PRs. Before implementing a large or cross-cutting change (roughly >800–1,000 lines of non-test code, or spanning core infrastructure plus multiple bridges/upstream clients), propose a staged multi-PR breakdown upfront and confirm the order with the user before writing code.
+- Split along clean, independently reviewable and mergeable boundaries:
+  1. **Upstream client PRs first:** Isolate required `matterbridge/*client` changes (developed and tested under `vendor/github.com/matterbridge/<client>/`) so they can be reviewed, merged, and re-vendored cleanly.
+  2. **Core foundation PR:** Land shared interfaces, helpers, config, `mm-go-irckit` commands, or new core packages with full unit tests as a self-contained, default-safe PR before wiring individual bridges.
+  3. **Per-bridge / per-subsystem follow-up PRs:** Wire one bridge (e.g., `bridge/matrix`, `bridge/whatsapp`, `bridge/signal`) or one cohesive feature slice per PR so each diff stays focused, easy to audit, and safe to revert independently.
+- Implement and verify one PR at a time in the working tree; do not bundle later PRs into the same working tree until the current PR is committed/merged (unless the user explicitly asks to stage vendor changes alongside).
+
 ## Git & Version Control Rules (Strict)
 
 - **NEVER** run `git commit`, `git push`, `git tag`, or any command that modifies Git history or remote repositories (including `git commit --amend`, `git rebase`, or `git push --force`).
