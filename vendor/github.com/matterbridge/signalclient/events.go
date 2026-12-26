@@ -206,7 +206,7 @@ func (c *Client) handleChatEvent(e *events.ChatEvent) {
 		post := dataMessageToChatMessage(content.GetDataMessage(), convID, senderACI, isGroup, isSelfNote)
 		post.TargetTimestamp = content.GetTargetSentTimestamp()
 
-		c.updateCachedMessage(convID, senderACI, post.TargetTimestamp, post.Text, post.Mentions, post.TextStyles)
+		c.updateCachedMessage(convID, senderACI, post.TargetTimestamp, post.Text, post.Mentions, post.TextStyles, post.Quote)
 
 		c.emit(&Message{Type: EventPostEdited, Post: post, ConvID: convID, IsGroup: isGroup})
 	case *signalpb.TypingMessage:

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -264,6 +265,7 @@ func TestHandleGroupUpdateSelfRemovalEmitsRenamedDuplicateGroup(t *testing.T) {
 		groupSnapshots: make(map[string]*signalclient.Group),
 	}
 
+	s.initialLoginDone.Store(true)
 	s.snapshotAllGroups()
 	s.rebuildNames()
 
@@ -638,6 +640,7 @@ func TestSignalContactGroupLifecycleAndReplayHidesHistory(t *testing.T) {
 
 	assert.True(t, s.ReplayHidesHistory("grp-existing"))
 
+	s.initialLoginDone.Store(true)
 	s.snapshotAllGroups()
 	s.rebuildNames()
 
@@ -682,7 +685,7 @@ func TestSignalContactGroupLifecycleAndReplayHidesHistory(t *testing.T) {
 		d, ok := ev.Data.(*bridge.ChannelCreateEvent)
 		assert.True(t, ok)
 		assert.Equal(t, "grp-new", d.ChannelID)
-		assert.Equal(t, "new-group", d.Name)
+		assert.Equal(t, "#new-group", d.Name)
 	default:
 		t.Fatal("expected channel_create event")
 	}
@@ -880,6 +883,7 @@ func TestSignalStubACIPromotedToNamedContactEmitsUserUpdate(t *testing.T) {
 		fallbackNicks:  make(map[string]string),
 		groupSnapshots: make(map[string]*signalclient.Group),
 	}
+	s.initialLoginDone.Store(true)
 	s.rebuildNames()
 
 	// Unknown sender resolved via GetUser falls back to shortACI and records a fallback nick.
@@ -1413,4 +1417,206 @@ func TestSignalPingNilAndDisconnected(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected error for disconnected Signal Ping(http)")
 	}
+}
+
+func TestSignalAuditB1AndParityFixes(t *testing.T) {
+	cfgPath := filepath.Join(t.TempDir(), "matterircd.toml")
+
+	err := os.WriteFile(cfgPath, []byte("[signal]\nLogExcludeChannels = [\"#noisy-group\"]\n"), 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := config.Load(cfgPath, pflag.NewFlagSet("test-signal-audit", pflag.ContinueOnError))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	sc := signalclient.New(signalclient.Credentials{})
+	sc.User = &signalclient.User{ACI: "aci-me", ProfileName: "Me", Me: true}
+	sc.CacheUser(sc.User)
+	sc.CacheUser(&signalclient.User{ACI: "aci-bob", ProfileName: "Bob"})
+
+	grpNoisy := &signalclient.Group{ID: "grp-noisy", Title: "Noisy Group", Description: "ops topic", Members: []string{"aci-me", "aci-bob"}}
+	sc.CacheGroup(grpNoisy)
+
+	evChan := make(chan *bridge.Event, 16)
+	metaCache, _ := lru.New[string, msgMeta](64)
+	lastSent, _ := lru.New[string, lastSentEntry](64)
+
+	s := &Signal{
+		ctx:              t.Context(),
+		done:             make(chan struct{}),
+		cfg:              cfg,
+		sc:               sc,
+		eventChan:        evChan,
+		chanByID:         make(map[string]string),
+		idByChan:         make(map[string]string),
+		nickByACI:        make(map[string]string),
+		aciByNick:        make(map[string]string),
+		realByACI:        make(map[string]string),
+		fallbackNicks:    make(map[string]string),
+		groupSnapshots:   make(map[string]*signalclient.Group),
+		lastTyping:       make(map[string]time.Time),
+		history:          newHistoryStore(32),
+		msgMetaCache:     metaCache,
+		msgLastSentCache: lastSent,
+	}
+	s.initialLoginDone.Store(true)
+	s.snapshotAllGroups()
+	s.rebuildNames()
+
+	// #6: Cache-only IsLogExcludedChannelID matches configured #slug.
+	assert.True(t, s.IsLogExcludedChannelID("grp-noisy"))
+	assert.False(t, s.IsLogExcludedChannelID("grp-unknown"))
+
+	// #10: #channel lookups do not fall through to 1:1 DMs, and Note-to-Self is recognized.
+	assert.Empty(t, s.GetChannelID(t.Context(), "#bob", ""))
+	assert.False(t, s.IsDMChannelName("#bob"))
+	assert.Equal(t, "aci-bob", s.GetChannelID(t.Context(), "bob", ""))
+	assert.True(t, s.IsDMChannelName("aci-bob"))
+	assert.True(t, s.IsDMChannelName("aci-me"))
+
+	// #10: Group rename rehydrates members + topic when IRC slug changes.
+	renamedGrp := &signalclient.Group{ID: "grp-noisy", Title: "Renamed Group", Description: "ops topic", Members: []string{"aci-me", "aci-bob"}}
+	sc.CacheGroup(renamedGrp)
+	s.handleGroupUpdate(&signalclient.Message{
+		Type:    signalclient.EventGroupUpdate,
+		ConvID:  "grp-noisy",
+		IsGroup: true,
+		UserID:  "aci-me",
+		Group:   renamedGrp,
+	})
+
+	var sawUpdate, sawAdd, sawTopic bool
+
+	for len(evChan) > 0 {
+		ev := <-evChan
+		switch ev.Data.(type) {
+		case *bridge.ChannelUpdateEvent:
+			sawUpdate = true
+		case *bridge.ChannelAddEvent:
+			sawAdd = true
+		case *bridge.ChannelTopicEvent:
+			sawTopic = true
+		}
+	}
+
+	assert.True(t, sawUpdate)
+	assert.True(t, sawAdd)
+	assert.True(t, sawTopic)
+
+	// B1: Displaced-slug rename is emitted BEFORE ChannelCreateEvent, which has leading '#'.
+	displacing := &signalclient.Group{ID: "grp-a-first", Title: "Renamed Group", Members: []string{"aci-me", "aci-bob"}}
+	sc.CacheGroup(displacing)
+	s.handleGroupUpdate(&signalclient.Message{
+		Type:    signalclient.EventGroupUpdate,
+		ConvID:  "grp-a-first",
+		IsGroup: true,
+		UserID:  "aci-me",
+		Group:   displacing,
+	})
+
+	var evOrder []string
+
+	for len(evChan) > 0 {
+		ev := <-evChan
+		evOrder = append(evOrder, ev.Type)
+
+		if d, ok := ev.Data.(*bridge.ChannelCreateEvent); ok {
+			assert.True(t, strings.HasPrefix(d.Name, "#"), "ChannelCreateEvent.Name must start with #: %q", d.Name)
+		}
+	}
+
+	createIdx := slices.Index(evOrder, "channel_create")
+	updateIdx := slices.Index(evOrder, "channel_update")
+
+	assert.GreaterOrEqual(t, createIdx, 0)
+	assert.GreaterOrEqual(t, updateIdx, 0)
+	assert.Less(t, updateIdx, createIdx, "displaced channel_update must precede channel_create")
+
+	// #11: Edit/delete preserves ParentID, does not mutate post.Text, evicts caches, and enforces TTL.
+	const (
+		parentTS = uint64(1700000001000)
+		replyTS  = uint64(1700000002000)
+	)
+
+	replyPost := &signalclient.ChatMessage{
+		Timestamp: replyTS,
+		ConvID:    "grp-noisy",
+		IsGroup:   true,
+		SenderACI: "aci-bob",
+		Text:      "original reply",
+		Quote:     &signalclient.Quote{Timestamp: parentTS, AuthorACI: "aci-me", Text: "parent"},
+	}
+	s.handlePosted(&signalclient.Message{Type: signalclient.EventPosted, Post: replyPost})
+
+	for len(evChan) > 0 {
+		<-evChan
+	}
+
+	wantParentID := encodeSignalID("grp-noisy", "aci-me", parentTS)
+	replyMsgID := encodeSignalID("grp-noisy", "aci-bob", replyTS)
+
+	s.handlePostEdited(&signalclient.Message{
+		Type: signalclient.EventPostEdited,
+		Post: &signalclient.ChatMessage{
+			Timestamp:       replyTS + 100,
+			TargetTimestamp: replyTS,
+			ConvID:          "grp-noisy",
+			IsGroup:         true,
+			SenderACI:       "aci-bob",
+			Text:            "edited reply",
+		},
+	})
+
+	editEv := <-evChan
+	editData, ok := editEv.Data.(*bridge.ChannelMessageEvent)
+	assert.True(t, ok)
+	assert.Equal(t, wantParentID, editData.ParentID)
+
+	// GetPost falls back to s.history when sc.msgCache does not have the post.
+	qp, qpErr := s.GetPost(t.Context(), "grp-noisy", replyMsgID)
+	if qpErr != nil {
+		t.Fatal(qpErr)
+	}
+
+	assert.Contains(t, qp.Text, "edited reply")
+
+	delPost := &signalclient.ChatMessage{
+		Timestamp:       replyTS + 200,
+		TargetTimestamp: replyTS,
+		ConvID:          "grp-noisy",
+		IsGroup:         true,
+		SenderACI:       "aci-bob",
+		Text:            "keep-original",
+	}
+	s.handlePostDeleted(&signalclient.Message{Type: signalclient.EventPostDeleted, Post: delPost})
+	assert.Equal(t, "keep-original", delPost.Text)
+
+	delEv := <-evChan
+	delData, ok := delEv.Data.(*bridge.ChannelMessageEvent)
+	assert.True(t, ok)
+	assert.Equal(t, wantParentID, delData.ParentID)
+	assert.False(t, s.msgMetaCache.Contains(replyMsgID))
+
+	// Expired entries are pruned from GetLastSentMsgs and resolvePostMeta.
+	s.msgLastSentCache.Add("expired-id", lastSentEntry{text: "secret", expiresAt: time.Now().Add(-time.Second)})
+	s.msgMetaCache.Add("expired-id", msgMeta{convID: "grp-noisy", timestamp: 1, authorACI: "aci-me", expiresAt: time.Now().Add(-time.Second)})
+	assert.Empty(t, s.GetLastSentMsgs())
+	_, foundExpired := s.resolvePostMeta("grp-noisy", "expired-id")
+	assert.False(t, foundExpired)
+
+	// #12: Logout drops post-logout sendEvent and clears all E2EE caches.
+	err = s.Logout(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	assert.False(t, s.Connected())
+
+	s.sendEvent(&bridge.Event{Type: "channel_message"})
+	assert.Empty(t, s.history.getRecent("grp-noisy", 10))
+	assert.Zero(t, s.msgMetaCache.Len())
+	assert.Zero(t, s.msgLastSentCache.Len())
 }

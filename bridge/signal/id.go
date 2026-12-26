@@ -7,6 +7,7 @@ import (
 	"encoding/base32"
 	"encoding/binary"
 	"strings"
+	"time"
 )
 
 const (
@@ -24,6 +25,12 @@ type msgMeta struct {
 	timestamp uint64
 	authorACI string
 	isGroup   bool
+	expiresAt time.Time
+}
+
+type lastSentEntry struct {
+	text      string
+	expiresAt time.Time
 }
 
 func xorFeistelRound(dst []byte, round byte, in []byte) {

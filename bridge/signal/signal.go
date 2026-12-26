@@ -59,7 +59,7 @@ type Signal struct {
 
 	unregisterReloadHook func()
 
-	msgLastSentCache *lru.Cache[string, string]
+	msgLastSentCache *lru.Cache[string, lastSentEntry]
 	msgMetaCache     *lru.Cache[string, msgMeta]
 	history          *historyStore
 
@@ -196,7 +196,7 @@ func newWithLogin(
 		lastTyping:     make(map[string]time.Time),
 	}
 
-	s.msgLastSentCache, _ = lru.New[string, string](128)
+	s.msgLastSentCache, _ = lru.New[string, lastSentEntry](128)
 	s.msgMetaCache, _ = lru.New[string, msgMeta](msgMetaCacheSize)
 
 	account := strings.TrimSpace(cred.Login)
@@ -232,8 +232,7 @@ func newWithLogin(
 
 	err := loginFn(sc, bridgeCtx)
 	if err != nil {
-		s.unregisterReloadHook()
-		bridgeCancel()
+		s.abortStartup(bridgeCancel)
 
 		return nil, nil, err
 	}
@@ -243,15 +242,21 @@ func newWithLogin(
 	s.rebuildNames()
 
 	if s.authExpired.Load() {
-		s.unregisterReloadHook()
-		bridgeCancel()
+		s.abortStartup(bridgeCancel)
 
 		_ = sc.Logout(ctx)
 
 		return nil, nil, signalclient.ErrAuthExpired
 	}
 
-	s.connected.Store(sc.Connected())
+	connected := sc.Connected()
+	s.connected.Store(connected)
+
+	if connected {
+		s.reconnectSyncNeeded.Store(false)
+		s.reconnectRefreshGroups.Store(false)
+	}
+
 	s.initialLoginDone.Store(true)
 
 	// Re-check after publishing initialLoginDone in case handleAuthExpired ran
@@ -260,7 +265,7 @@ func newWithLogin(
 		s.notifyAuthExpired(signalclient.ErrAuthExpired)
 	}
 
-	s.wg.Go(s.handleSignal)
+	s.goTracked(s.handleSignal)
 
 	if !s.authExpired.Load() && !s.loggedOut.Load() && s.ctx.Err() == nil &&
 		s.initialConnectSent.CompareAndSwap(false, true) && onWsConnect != nil {
@@ -268,6 +273,19 @@ func newWithLogin(
 	}
 
 	return s, sc, nil
+}
+
+func (s *Signal) abortStartup(bridgeCancel context.CancelFunc) {
+	s.workerMu.Lock()
+	s.loggedOut.Store(true)
+	s.workerMu.Unlock()
+
+	if s.unregisterReloadHook != nil {
+		s.unregisterReloadHook()
+	}
+
+	bridgeCancel()
+	s.wg.Wait()
 }
 
 func applyBridgeLogLevel(ourlog *logrus.Logger, rc *config.RuntimeConfig) {
@@ -345,8 +363,12 @@ func (s *Signal) prepareWsConnect(sc *signalclient.Client) bool {
 	s.initialClientConnectSeen.Store(true)
 	s.initialConnectSent.Store(true)
 
-	if isReconnect && s.cfg != nil && s.cfg.Current().Signal.ForceSyncOnReconnect {
-		s.syncOnReconnect(sc)
+	if isReconnect {
+		if s.cfg != nil && s.cfg.Current().Signal.ForceSyncOnReconnect {
+			s.syncOnReconnect(sc)
+		} else if sc != nil && s.reconnectRefreshGroups.Swap(false) {
+			sc.RefreshGroups(s.ctx)
+		}
 	}
 
 	return !s.loggedOut.Load() && s.ctx.Err() == nil && !s.authExpired.Load()
@@ -370,9 +392,10 @@ func (s *Signal) syncOnReconnect(sc *signalclient.Client) {
 }
 
 func (s *Signal) handleWsDisconnect(err error, onWsDisconnect func(error)) {
-	if s.loggedOut.Load() {
+	if !s.enterWorker() {
 		return
 	}
+	defer s.wg.Done()
 
 	if errors.Is(err, signalclient.ErrAuthExpired) {
 		s.handleAuthExpired(err)
@@ -423,7 +446,7 @@ func (s *Signal) notifyAuthExpired(err error) {
 }
 
 func (s *Signal) Connected() bool {
-	return s.connected.Load() && !s.authExpired.Load() && s.sc != nil && s.sc.Connected()
+	return !s.loggedOut.Load() && s.connected.Load() && !s.authExpired.Load() && s.sc != nil && s.sc.Connected()
 }
 
 func (s *Signal) Logout(ctx context.Context) error {
@@ -455,9 +478,40 @@ func (s *Signal) Logout(ctx context.Context) error {
 		if s.sc != nil {
 			err = s.sc.Logout(ctx)
 		}
+
+		s.clearCaches()
 	})
 
 	return err
+}
+
+func (s *Signal) clearCaches() {
+	if s.history != nil {
+		s.history.clear()
+	}
+
+	if s.msgMetaCache != nil {
+		s.msgMetaCache.Purge()
+	}
+
+	if s.msgLastSentCache != nil {
+		s.msgLastSentCache.Purge()
+	}
+
+	s.namesMu.Lock()
+	clear(s.chanByID)
+	clear(s.idByChan)
+	clear(s.nickByACI)
+	clear(s.aciByNick)
+	clear(s.realByACI)
+	clear(s.fallbackNicks)
+	clear(s.groupAdmins)
+	clear(s.groupSnapshots)
+	s.namesMu.Unlock()
+
+	s.typingMu.Lock()
+	clear(s.lastTyping)
+	s.typingMu.Unlock()
 }
 
 func (s *Signal) sendLogoutEvent(ctx context.Context) {
@@ -628,7 +682,7 @@ func (s *Signal) recordSentMessage(convID string, isGroup bool, ts uint64, text,
 		authorACI: authorACI,
 		isGroup:   isGroup,
 	})
-	s.msgLastSentCache.Add(id, text)
+	s.msgLastSentCache.Add(id, lastSentEntry{text: text})
 
 	if me != nil {
 		createAt := int64(ts) //nolint:gosec // Unix millisecond timestamps fit in int64.
@@ -694,7 +748,7 @@ func (s *Signal) buildQuote(convID, rawPostID string) (*signalclient.Quote, erro
 		AuthorACI: meta.authorACI,
 	}
 
-	if cached := s.sc.GetCachedMessage(meta.convID, meta.authorACI, meta.timestamp); cached != nil {
+	if cached := s.getNonExpiredCachedMessage(meta.convID, meta.authorACI, meta.timestamp); cached != nil {
 		q.Text = cached.Text
 		q.Mentions = cached.Mentions
 		q.TextStyles = cached.TextStyles
@@ -704,7 +758,33 @@ func (s *Signal) buildQuote(convID, rawPostID string) (*signalclient.Quote, erro
 		}
 	}
 
+	if q.Text == "" {
+		if entry, found := s.history.get(meta.convID, encodeSignalID(meta.convID, meta.authorACI, meta.timestamp)); found {
+			q.Text = entry.text
+			if q.AuthorACI == "" {
+				q.AuthorACI = entry.authorACI
+			}
+		}
+	}
+
 	return q, nil
+}
+
+func (s *Signal) getNonExpiredCachedMessage(convID, authorACI string, ts uint64) *signalclient.ChatMessage {
+	if s.sc == nil {
+		return nil
+	}
+
+	cached := s.sc.GetCachedMessage(convID, authorACI, ts)
+	if cached == nil {
+		return nil
+	}
+
+	if exp := computeMessageExpiry(int64(cached.Timestamp), cached.ExpiresInSeconds); !exp.IsZero() && time.Now().After(exp) { //nolint:gosec // Unix millisecond timestamps fit in int64.
+		return nil
+	}
+
+	return cached
 }
 
 func (s *Signal) resolvePostMeta(convID, rawPostID string) (msgMeta, bool) {
@@ -715,6 +795,12 @@ func (s *Signal) resolvePostMeta(convID, rawPostID string) (msgMeta, bool) {
 
 	if s.msgMetaCache != nil {
 		if meta, ok := s.msgMetaCache.Get(clean); ok {
+			if !meta.expiresAt.IsZero() && time.Now().After(meta.expiresAt) {
+				s.msgMetaCache.Remove(clean)
+
+				return msgMeta{}, false
+			}
+
 			return meta, true
 		}
 	}
@@ -985,8 +1071,48 @@ func (s *Signal) GetChannelName(_ context.Context, channelID string) string {
 	return "#" + s.channelNameByID(channelID)
 }
 
+func (s *Signal) IsLogExcludedChannelID(channelID string) bool {
+	if channelID == "" || s.cfg == nil {
+		return false
+	}
+
+	brCfg := &s.cfg.Signal().Bridge
+	if !brCfg.HasLogExcludeChannels() {
+		return false
+	}
+
+	s.namesMu.RLock()
+	name := s.chanByID[channelID]
+	s.namesMu.RUnlock()
+
+	if name == "" {
+		return false
+	}
+
+	return brCfg.IsLogExcludedChannel("#" + name)
+}
+
 func (s *Signal) GetChannelID(_ context.Context, name, _ string) string {
-	clean := strings.TrimPrefix(name, "#")
+	if name == "" {
+		return ""
+	}
+
+	if clean, ok := strings.CutPrefix(name, "#"); ok {
+		return s.resolveGroupChannelID(clean)
+	}
+
+	if id := s.resolveDirectChannelID(name); id != "" {
+		return id
+	}
+
+	if id := s.channelIDByName(name); id != "" {
+		return id
+	}
+
+	return s.aciByIRCNick(name)
+}
+
+func (s *Signal) resolveGroupChannelID(clean string) string {
 	if clean == "" {
 		return ""
 	}
@@ -995,22 +1121,28 @@ func (s *Signal) GetChannelID(_ context.Context, name, _ string) string {
 		return id
 	}
 
-	if s.sc != nil {
-		if s.sc.GetGroup(clean) != nil {
-			return clean
-		}
-
-		if u := s.sc.GetUser(clean); u != nil && u.ACI != "" {
-			return u.ACI
-		}
-
-		if me := s.sc.Me(); me != nil && me.ACI != "" && clean == me.ACI {
-			return me.ACI
-		}
+	if s.sc != nil && s.sc.GetGroup(clean) != nil {
+		return clean
 	}
 
-	if aci := s.aciByIRCNick(clean); aci != "" {
-		return aci
+	return ""
+}
+
+func (s *Signal) resolveDirectChannelID(name string) string {
+	if s.sc == nil {
+		return ""
+	}
+
+	if s.sc.GetGroup(name) != nil {
+		return name
+	}
+
+	if u := s.sc.GetUser(name); u != nil && u.ACI != "" {
+		return u.ACI
+	}
+
+	if me := s.sc.Me(); me != nil && me.ACI != "" && name == me.ACI {
+		return me.ACI
 	}
 
 	return ""
@@ -1150,17 +1282,39 @@ func (s *Signal) Part(ctx context.Context, channelID string) error {
 		return errors.New("signal: not connected")
 	}
 
-	err := s.sc.LeaveGroup(ctx, channelID)
-	if err != nil {
-		return err
-	}
-
 	s.namesMu.Lock()
+	prevSnap, hadSnap := s.groupSnapshots[channelID]
 	delete(s.groupSnapshots, channelID)
 	s.namesMu.Unlock()
 
-	renamed := s.rebuildNames()
+	err := s.sc.LeaveGroup(ctx, channelID)
+	if err != nil {
+		if hadSnap {
+			s.namesMu.Lock()
+			if _, exists := s.groupSnapshots[channelID]; !exists {
+				s.groupSnapshots[channelID] = prevSnap
+			}
+			s.namesMu.Unlock()
+		}
+
+		return err
+	}
+
+	if me := s.GetMe(); me != nil {
+		s.sendEvent(&bridge.Event{
+			Type: "channel_remove",
+			Data: &bridge.ChannelRemoveEvent{
+				Remover:   me,
+				Removed:   []*bridge.UserInfo{me},
+				ChannelID: channelID,
+				CreateAt:  time.Now().UnixMilli(),
+			},
+		})
+	}
+
+	renamed, changedUsers := s.rebuildNamesWithDiff()
 	s.emitRenamedChannels(renamed, channelID)
+	s.emitUpdatedUsers(changedUsers)
 
 	return nil
 }
@@ -1374,11 +1528,21 @@ func (s *Signal) ModifyPost(ctx context.Context, msgID, text string) error {
 	}
 
 	body, mentions, styles := s.formatOutboundMessage(text, meta.convID, meta.isGroup)
-
-	_, err := s.sc.EditMessageWithOptions(ctx, meta.convID, meta.isGroup, meta.timestamp, body, signalclient.SendOptions{
+	opts := signalclient.SendOptions{
 		Mentions:   mentions,
 		TextStyles: styles,
-	})
+	}
+
+	if cached := s.getNonExpiredCachedMessage(meta.convID, meta.authorACI, meta.timestamp); cached != nil {
+		opts.Quote = cached.Quote
+	} else if entry, found := s.history.get(meta.convID, encodeSignalID(meta.convID, meta.authorACI, meta.timestamp)); found && entry.parentID != "" {
+		q, qErr := s.buildQuote(meta.convID, entry.parentID)
+		if qErr == nil {
+			opts.Quote = q
+		}
+	}
+
+	_, err := s.sc.EditMessageWithOptions(ctx, meta.convID, meta.isGroup, meta.timestamp, body, opts)
 	if err != nil {
 		return err
 	}
@@ -1404,6 +1568,8 @@ func (s *Signal) updateLocalHistory(meta msgMeta, text, eventType string) {
 		id = strconv.FormatUint(meta.timestamp, 10)
 	}
 
+	parentID := s.lookupParentID(meta, id)
+	rawText := text
 	text = s.appendActionSuffix(text, eventType)
 	now := time.Now().UnixMilli()
 
@@ -1417,6 +1583,7 @@ func (s *Signal) updateLocalHistory(meta msgMeta, text, eventType string) {
 				Sender:      me,
 				ChannelType: "G",
 				MessageID:   id,
+				ParentID:    parentID,
 				Event:       eventType,
 				CreateAt:    now,
 			},
@@ -1431,6 +1598,7 @@ func (s *Signal) updateLocalHistory(meta msgMeta, text, eventType string) {
 				Sender:    me,
 				Receiver:  receiver,
 				MessageID: id,
+				ParentID:  parentID,
 				Event:     eventType,
 				CreateAt:  now,
 			},
@@ -1441,6 +1609,7 @@ func (s *Signal) updateLocalHistory(meta msgMeta, text, eventType string) {
 		s.history.update(meta.convID, historyEntry{
 			event:     cloneBridgeEvent(ev),
 			msgID:     id,
+			parentID:  parentID,
 			text:      text,
 			authorACI: meta.authorACI,
 			timestamp: meta.timestamp,
@@ -1448,8 +1617,45 @@ func (s *Signal) updateLocalHistory(meta msgMeta, text, eventType string) {
 		})
 	}
 
+	s.syncLocalModifiedCaches(id, rawText, eventType)
+
 	if !s.cfg.Signal().DisableShowOwnModified {
 		s.sendEvent(ev)
+	}
+}
+
+func (s *Signal) lookupParentID(meta msgMeta, id string) string {
+	if existing, found := s.history.get(meta.convID, id); found && existing.parentID != "" {
+		return existing.parentID
+	}
+
+	if cached := s.getNonExpiredCachedMessage(meta.convID, meta.authorACI, meta.timestamp); cached != nil && cached.Quote != nil && cached.Quote.Timestamp != 0 {
+		return encodeSignalID(meta.convID, cached.Quote.AuthorACI, cached.Quote.Timestamp)
+	}
+
+	return ""
+}
+
+func (s *Signal) syncLocalModifiedCaches(id, rawText, eventType string) {
+	if eventType == eventPostDeleted {
+		if s.msgMetaCache != nil {
+			s.msgMetaCache.Remove(id)
+		}
+
+		if s.msgLastSentCache != nil {
+			s.msgLastSentCache.Remove(id)
+		}
+
+		return
+	}
+
+	if eventType == eventPostEdited && s.msgLastSentCache != nil {
+		if prev, ok := s.msgLastSentCache.Peek(id); ok {
+			s.msgLastSentCache.Add(id, lastSentEntry{
+				text:      rawText,
+				expiresAt: prev.expiresAt,
+			})
+		}
 	}
 }
 
@@ -1467,11 +1673,18 @@ func (s *Signal) GetPost(ctx context.Context, channelID, postID string) (*bridge
 		ID: encodeSignalID(meta.convID, meta.authorACI, meta.timestamp),
 	}
 
-	if s.sc != nil {
-		if cached := s.sc.GetCachedMessage(meta.convID, meta.authorACI, meta.timestamp); cached != nil {
-			qp.Text = s.formatIncomingBody(cached)
-			if cached.SenderACI != "" {
-				qp.Author = s.GetUser(ctx, cached.SenderACI)
+	if cached := s.getNonExpiredCachedMessage(meta.convID, meta.authorACI, meta.timestamp); cached != nil {
+		qp.Text = s.formatIncomingBody(cached)
+		if cached.SenderACI != "" {
+			qp.Author = s.GetUser(ctx, cached.SenderACI)
+		}
+	}
+
+	if qp.Text == "" {
+		if entry, found := s.history.get(meta.convID, qp.ID); found {
+			qp.Text = entry.text
+			if qp.Author == nil && entry.authorACI != "" {
+				qp.Author = s.GetUser(ctx, entry.authorACI)
 			}
 		}
 	}
@@ -1537,16 +1750,27 @@ func (s *Signal) GetDMOtherUserID(channelName, myUserID string) (string, bool) {
 }
 
 func (s *Signal) IsDMChannelName(channelName string) bool {
-	if s.sc == nil || channelName == "" {
+	if s.sc == nil || channelName == "" || strings.HasPrefix(channelName, "#") {
 		return false
 	}
 
-	clean := strings.TrimPrefix(channelName, "#")
-	if s.sc.GetGroup(clean) != nil || s.channelIDByName(clean) != "" {
+	if s.sc.GetGroup(channelName) != nil {
 		return false
 	}
 
-	return s.sc.GetUser(clean) != nil || s.aciByIRCNick(clean) != ""
+	if s.sc.GetUser(channelName) != nil {
+		return true
+	}
+
+	if me := s.sc.Me(); me != nil && me.ACI != "" && channelName == me.ACI {
+		return true
+	}
+
+	if s.channelIDByName(channelName) != "" {
+		return false
+	}
+
+	return s.aciByIRCNick(channelName) != ""
 }
 
 func (s *Signal) GetTeamName(_ context.Context, _ string) string { return "" }
@@ -1595,13 +1819,23 @@ func (s *Signal) GetLastSentMsgs() []string {
 		return nil
 	}
 
+	now := time.Now()
 	keys := s.msgLastSentCache.Keys()
 	out := make([]string, 0, len(keys))
 
 	for _, k := range keys {
-		if v, ok := s.msgLastSentCache.Peek(k); ok {
-			out = append(out, "[@@"+k+"] "+v)
+		v, ok := s.msgLastSentCache.Peek(k)
+		if !ok {
+			continue
 		}
+
+		if !v.expiresAt.IsZero() && now.After(v.expiresAt) {
+			s.msgLastSentCache.Remove(k)
+
+			continue
+		}
+
+		out = append(out, "[@@"+k+"] "+v.text)
 	}
 
 	return out
