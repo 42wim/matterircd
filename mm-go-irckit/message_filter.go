@@ -1,6 +1,7 @@
 package irckit
 
 import (
+	"cmp"
 	"context"
 
 	"github.com/42wim/matterircd/bridge"
@@ -80,7 +81,7 @@ func (u *User) collectFilterUserKeys(br bridge.Bridger, sender *bridge.UserInfo,
 	if isFederatedProtocol(proto) {
 		if proto == serviceMatrix {
 			keys = appendNonEmpty(keys, sender.Username)
-			keys = appendNonEmpty(keys, matrixMXIDFromUser(sender.User))
+			keys = appendNonEmpty(keys, cmp.Or(matrixMXIDFromUser(sender.User), formatMatrixMXID(sender.Ident, sender.Host)))
 		}
 
 		return keys
@@ -162,7 +163,11 @@ func (u *User) isFilteredChannelMessage(br bridge.Bridger, brCfg *config.BridgeC
 }
 
 func (u *User) filterFileEventFiles(br bridge.Bridger, brCfg *config.BridgeConfig, event *bridge.FileEvent, nick string) ([]*bridge.File, bool, string) {
-	if event == nil || isSystemSender(event.Sender) || !brCfg.HasMessageFilters() {
+	if event == nil {
+		return nil, false, ""
+	}
+
+	if isSystemSender(event.Sender) || !brCfg.HasMessageFilters() {
 		return event.Files, false, ""
 	}
 
@@ -182,7 +187,7 @@ func (u *User) filterFileEventFiles(br bridge.Bridger, brCfg *config.BridgeConfi
 
 		nonNilCount++
 
-		matched, chName := u.isFilteredTargetText(br, brCfg, isDM, event.ChannelID, event.Sender, nick, formatFileDownloadMessage(f))
+		matched, chName := u.isFilteredTargetText(br, brCfg, isDM, event.ChannelID, event.Sender, nick, formatFileDownloadText(f))
 		if matched {
 			if resolvedChan == "" {
 				resolvedChan = chName

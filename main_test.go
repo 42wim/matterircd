@@ -244,3 +244,67 @@ func TestResolveProtoDBFilesAndReloadWarning(t *testing.T) {
 	// defaultProtoDB skips explicit nil entries for startup-disabled protocols.
 	assert.Nil(t, defaultProtoDB(map[string]*bolt.DB{"mattermost": nil, "matrix": nil}))
 }
+
+func TestOpenProtoDBsIsolationAndSharedReuse(t *testing.T) {
+	setTestMainLogger(t)
+
+	// Per-protocol {protocol} DB: disabled protocol gets explicit nil entry (never another protocol's DB).
+	dir := t.TempDir()
+	perProtoCfgPath := filepath.Join(dir, "per-proto.toml")
+	perProtoTOML := "[bridge]\nDisable = true\nLastViewedSaveFile = " +
+		"\"" + filepath.Join(dir, "lastsaved-{protocol}.db") + "\"\n\n[mattermost]\nDisable = false\n"
+
+	err := os.WriteFile(perProtoCfgPath, []byte(perProtoTOML), 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	perProtoCfg, err := config.Load(perProtoCfgPath, pflag.NewFlagSet("test-open-per-proto", pflag.ContinueOnError))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	opened, protoDBs, bound := openProtoDBs(perProtoCfg.Current(), filepath.Join(dir, "default.db"))
+	defer func() {
+		for _, db := range opened {
+			_ = db.Close()
+		}
+	}()
+
+	assert.Len(t, opened, 1)
+	assert.NotNil(t, protoDBs["mattermost"])
+	assert.Equal(t, protoDBs["mattermost"], protoDBs["default"])
+
+	teamsDB, hasTeams := protoDBs["msteams"]
+	assert.True(t, hasTeams)
+	assert.Nil(t, teamsDB)
+	assert.Empty(t, bound["msteams"])
+
+	// Shared DB: disabled protocol reuses the already-opened shared *bolt.DB.
+	sharedDir := t.TempDir()
+	sharedDBPath := filepath.Join(sharedDir, "shared.db")
+	sharedCfgPath := filepath.Join(sharedDir, "shared.toml")
+	sharedTOML := "[bridge]\nDisable = true\nLastViewedSaveFile = \"" + sharedDBPath + "\"\n\n[mattermost]\nDisable = false\n"
+
+	err = os.WriteFile(sharedCfgPath, []byte(sharedTOML), 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	sharedCfg, err := config.Load(sharedCfgPath, pflag.NewFlagSet("test-open-shared", pflag.ContinueOnError))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	sharedOpened, sharedProtoDBs, sharedBound := openProtoDBs(sharedCfg.Current(), sharedDBPath)
+	defer func() {
+		for _, db := range sharedOpened {
+			_ = db.Close()
+		}
+	}()
+
+	assert.Len(t, sharedOpened, 1)
+	assert.NotNil(t, sharedProtoDBs["mattermost"])
+	assert.Equal(t, sharedProtoDBs["mattermost"], sharedProtoDBs["msteams"])
+	assert.Equal(t, sharedDBPath, sharedBound["msteams"])
+}

@@ -5870,6 +5870,18 @@ func TestReplayGateTrimsStaleHeldOnSupersedingReplay(t *testing.T) {
 		Data: &bridge.ChannelTopicEvent{ChannelID: chLifecycle, Text: "new topic"},
 	})
 	u.handleLiveEvent(context.Background(), &bridge.Event{
+		Type: "channel_create",
+		Data: &bridge.ChannelCreateEvent{ChannelID: chLifecycle, Name: "#renamed-ops"},
+	})
+	u.handleLiveEvent(context.Background(), &bridge.Event{
+		Type: "channel_invite",
+		Data: &bridge.ChannelInviteEvent{ChannelID: chLifecycle, Inviter: peer},
+	})
+	u.handleLiveEvent(context.Background(), &bridge.Event{
+		Type: "channel_delete",
+		Data: &bridge.ChannelDeleteEvent{ChannelID: chLifecycle},
+	})
+	u.handleLiveEvent(context.Background(), &bridge.Event{
 		Type: "channel_remove",
 		Data: &bridge.ChannelRemoveEvent{ChannelID: chLifecycle, Removed: []*bridge.UserInfo{{Nick: "me", User: "u1", Me: true}}},
 	})
@@ -5894,11 +5906,15 @@ func TestReplayGateTrimsStaleHeldOnSupersedingReplay(t *testing.T) {
 
 	ready, hasReady := u.popReadyReplayQueue()
 	assert.True(t, hasReady)
-	assert.Len(t, ready.held, 4)
+	assert.Len(t, ready.held, 7)
 	assert.IsType(t, &bridge.ChannelUpdateEvent{}, ready.held[0].Data)
 	assert.IsType(t, &bridge.ChannelTopicEvent{}, ready.held[1].Data)
-	assert.IsType(t, &bridge.ChannelRemoveEvent{}, ready.held[2].Data)
-	assert.IsType(t, &bridge.ChannelMessageEvent{}, ready.held[3].Data)
+	assert.IsType(t, &bridge.ChannelCreateEvent{}, ready.held[2].Data)
+	assert.IsType(t, &bridge.ChannelInviteEvent{}, ready.held[3].Data)
+	assert.IsType(t, &bridge.ChannelDeleteEvent{}, ready.held[4].Data)
+	assert.IsType(t, &bridge.ChannelRemoveEvent{}, ready.held[5].Data)
+	assert.IsType(t, &bridge.ChannelMessageEvent{}, ready.held[6].Data)
+	assert.False(t, isPreservedChannelLifecycleEvent(nil))
 }
 
 func TestLastViewedSaveFileReloadSendsServerNotice(t *testing.T) {

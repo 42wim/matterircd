@@ -2007,14 +2007,18 @@ func (u *User) handleChannelMessageEvent(br bridge.Bridger, sessionGen uint64, e
 	return true
 }
 
-func formatFileDownloadMessage(f *bridge.File) string {
+func formatFileDownloadText(f *bridge.File) string {
 	if f.Size <= 0 {
-		return "\x1ddownload file - " + f.URL + " (" + f.Name + ")\x1d"
+		return "download file - " + f.URL + " (" + f.Name + ")"
 	}
 
 	sizeKB := max(1, f.Size/1024)
 
-	return "\x1ddownload file - " + f.URL + " (" + f.Name + ", " + strconv.FormatInt(sizeKB, 10) + "KBytes)\x1d"
+	return "download file - " + f.URL + " (" + f.Name + ", " + strconv.FormatInt(sizeKB, 10) + "KBytes)"
+}
+
+func formatFileDownloadMessage(f *bridge.File) string {
+	return "\x1d" + formatFileDownloadText(f) + "\x1d"
 }
 
 //nolint:funlen,gocognit,gocyclo

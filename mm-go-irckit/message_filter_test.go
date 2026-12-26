@@ -584,5 +584,30 @@ MessageFilter = [
 			Files: []*bridge.File{{Name: "secret.zip", URL: "https://example.test/secret.zip", Size: 1024}},
 		}))
 		assert.Empty(t, rc.take())
+
+		// Anchored regex against download text matches without IRC italic control bytes,
+		// and nil FileEvent returns cleanly without panicking.
+		anchorBr := &filterTestBridge{
+			replayTestBridge: replayTestBridge{protocol: serviceMatrix},
+			channelNames:     map[string]string{"!r1:home.example": "#alerts"},
+		}
+		uAnchor, rcAnchor, _, _ := newFilterTestUser(t, `[matrix]
+MessageFilter = [
+  { Channel = "#alerts", User = "@bot:other.example", Match = "^download file - https://files\\.example", Regex = true },
+]
+`, anchorBr, "!r1:home.example")
+
+		kept, allFiltered, resolvedChan := uAnchor.filterFileEventFiles(anchorBr, anchorBr.BridgeConfig(), nil, "bot")
+		assert.Nil(t, kept)
+		assert.False(t, allFiltered)
+		assert.Empty(t, resolvedChan)
+
+		assert.True(t, uAnchor.handleFileEvent(anchorBr, 0, &bridge.FileEvent{
+			ChannelID: "!r1:home.example", ChannelType: "O",
+			Sender:    &bridge.UserInfo{Nick: "bot[other.example]", User: "opaque-id", Ident: "bot", Host: "other.example"},
+			MessageID: "f-anchor-1", CreateAt: 2400,
+			Files: []*bridge.File{{Name: "artifact.bin", URL: "https://files.example/artifact.bin", Size: 1024}},
+		}))
+		assert.Empty(t, rcAnchor.take())
 	})
 }
