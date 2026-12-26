@@ -539,13 +539,6 @@ func (w *WhatsApp) emitChatPost(post *whatsappclient.ChatMessage, eventType stri
 		return
 	}
 
-	rawText := w.composePostText(post)
-	if rawText == "" {
-		return
-	}
-
-	text := w.appendActionSuffix(rawText, eventType)
-
 	waID := post.ID
 	if (eventType == eventPostEdited || eventType == eventPostDeleted) && post.TargetID != "" {
 		waID = post.TargetID
@@ -556,16 +549,41 @@ func (w *WhatsApp) emitChatPost(post *whatsappclient.ChatMessage, eventType stri
 		msgID = waID
 	}
 
+	expiresAt := computeMessageExpiry(post.Timestamp, post.ExpiresInSeconds)
+
+	var (
+		files    []*bridge.File
+		fallback []whatsappclient.Attachment
+	)
+
+	if eventType != eventPostDeleted && len(post.Attachments) > 0 {
+		files, fallback = w.registerAttachments(msgID, post.Attachments, expiresAt)
+	}
+
+	rawText := w.composePostTextWithAttachments(post, fallback)
+	if rawText == "" && len(files) == 0 {
+		return
+	}
+
+	text := ""
+	if rawText != "" {
+		text = w.appendActionSuffix(rawText, eventType)
+	}
+
 	authorJID := post.SenderJID
 	if eventType == eventPostDeleted && post.TargetAuthorJID != "" {
 		authorJID = post.TargetAuthorJID
 	}
 
-	expiresAt := computeMessageExpiry(post.Timestamp, post.ExpiresInSeconds)
 	w.updatePostCachesForEvent(post, eventType, msgID, waID, authorJID, rawText, expiresAt)
 
+	searchText := text
+	if searchText == "" && len(files) > 0 {
+		searchText = w.formatAttachmentsText(post.Attachments)
+	}
+
 	parentID := w.resolveChatPostParentID(post, eventType, msgID)
-	w.dispatchChatEvent(post, sender, text, msgID, parentID, eventType, suppressLive)
+	w.dispatchChatEvent(post, sender, text, searchText, msgID, parentID, eventType, files, suppressLive)
 }
 
 func (w *WhatsApp) resolveChatPostParentID(post *whatsappclient.ChatMessage, eventType, msgID string) string {
@@ -606,6 +624,8 @@ func (w *WhatsApp) updatePostCachesForEvent(
 			w.msgLastSentCache.Remove(msgID)
 		}
 
+		w.attachmentStore().RevokeMessage(msgID)
+
 		return
 	}
 
@@ -621,6 +641,10 @@ func (w *WhatsApp) updatePostCachesForEvent(
 			isGroup:   post.IsGroup,
 			expiresAt: expiresAt,
 		})
+	}
+
+	if !expiresAt.IsZero() {
+		w.attachmentStore().SetExpiry(msgID, expiresAt)
 	}
 
 	if eventType == eventPostEdited && w.msgLastSentCache != nil {
@@ -646,10 +670,9 @@ func (w *WhatsApp) appendActionSuffix(text, eventType string) string {
 	}
 }
 
-func (w *WhatsApp) composePostText(post *whatsappclient.ChatMessage) string {
-	text := w.formatIncomingBody(post)
-	if len(post.Attachments) == 0 {
-		return text
+func (w *WhatsApp) formatAttachmentsText(atts []whatsappclient.Attachment) string {
+	if len(atts) == 0 {
+		return ""
 	}
 
 	var (
@@ -663,7 +686,24 @@ func (w *WhatsApp) composePostText(post *whatsappclient.ChatMessage) string {
 		linkText = fc.MarkdownLinkText
 	}
 
-	attText := formatAttachmentMetadata(post.Attachments, useUnicode, linkText)
+	return formatAttachmentMetadata(atts, useUnicode, linkText)
+}
+
+func (w *WhatsApp) composePostText(post *whatsappclient.ChatMessage) string {
+	if post == nil {
+		return ""
+	}
+
+	return w.composePostTextWithAttachments(post, post.Attachments)
+}
+
+func (w *WhatsApp) composePostTextWithAttachments(post *whatsappclient.ChatMessage, fallbackAtts []whatsappclient.Attachment) string {
+	text := w.formatIncomingBody(post)
+	if len(fallbackAtts) == 0 {
+		return text
+	}
+
+	attText := w.formatAttachmentsText(fallbackAtts)
 	if text == "" {
 		return attText
 	}
@@ -684,59 +724,109 @@ func computeMessageExpiry(createAt int64, expiresInSeconds uint32) time.Time {
 	return baseTime.Add(time.Duration(expiresInSeconds) * time.Second)
 }
 
-func (w *WhatsApp) dispatchChatEvent(post *whatsappclient.ChatMessage, sender *bridge.UserInfo, text, msgID, parentID, eventType string, suppressLive bool) {
-	createAt := post.Timestamp
-	expiresAt := computeMessageExpiry(createAt, post.ExpiresInSeconds)
-
-	var ev *bridge.Event
-
+func (w *WhatsApp) buildChatEvents(
+	post *whatsappclient.ChatMessage,
+	sender *bridge.UserInfo,
+	text, msgID, parentID, eventType string,
+	files []*bridge.File,
+) (*bridge.Event, *bridge.Event, *bridge.UserInfo, string) {
 	if post.IsGroup {
-		ev = &bridge.Event{
-			Type: eventChannelMessage,
-			Data: &bridge.ChannelMessageEvent{
-				Text:        text,
-				ChannelID:   post.ConvID,
-				Sender:      sender,
-				ChannelType: "G",
-				MessageID:   msgID,
-				ParentID:    parentID,
-				Event:       eventType,
-				CreateAt:    createAt,
-			},
+		chEv := &bridge.ChannelMessageEvent{
+			Text:        text,
+			ChannelID:   post.ConvID,
+			Sender:      sender,
+			ChannelType: "G",
+			Files:       files,
+			MessageID:   msgID,
+			ParentID:    parentID,
+			Event:       eventType,
+			CreateAt:    post.Timestamp,
 		}
-	} else {
-		receiver := w.GetMe()
-		if sender.Me && !post.IsSelfNote {
-			receiver = w.GetUser(w.ctx, post.ConvID)
+		historyEv := &bridge.Event{Type: eventChannelMessage, Data: chEv}
+
+		var liveEv *bridge.Event
+
+		if text != "" {
+			liveCopy := *chEv
+			liveCopy.Files = nil
+			liveEv = &bridge.Event{Type: eventChannelMessage, Data: &liveCopy}
 		}
 
-		ev = &bridge.Event{
-			Type: eventDirectMessage,
-			Data: &bridge.DirectMessageEvent{
-				Text:      text,
-				ChannelID: post.ConvID,
-				Sender:    sender,
-				Receiver:  receiver,
-				MessageID: msgID,
-				ParentID:  parentID,
-				Event:     eventType,
-				CreateAt:  createAt,
-			},
-		}
+		return historyEv, liveEv, nil, "G"
 	}
 
+	receiver := w.GetMe()
+	if sender.Me && !post.IsSelfNote {
+		receiver = w.GetUser(w.ctx, post.ConvID)
+	}
+
+	dmEv := &bridge.DirectMessageEvent{
+		Text:      text,
+		ChannelID: post.ConvID,
+		Sender:    sender,
+		Receiver:  receiver,
+		Files:     files,
+		MessageID: msgID,
+		ParentID:  parentID,
+		Event:     eventType,
+		CreateAt:  post.Timestamp,
+	}
+	historyEv := &bridge.Event{Type: eventDirectMessage, Data: dmEv}
+
+	var liveEv *bridge.Event
+
+	if text != "" {
+		liveCopy := *dmEv
+		liveCopy.Files = nil
+		liveEv = &bridge.Event{Type: eventDirectMessage, Data: &liveCopy}
+	}
+
+	return historyEv, liveEv, receiver, "D"
+}
+
+func (w *WhatsApp) dispatchChatEvent(
+	post *whatsappclient.ChatMessage,
+	sender *bridge.UserInfo,
+	text, searchText, msgID, parentID, eventType string,
+	files []*bridge.File,
+	suppressLive bool,
+) {
+	createAt := post.Timestamp
+	expiresAt := computeMessageExpiry(createAt, post.ExpiresInSeconds)
+	historyEv, liveEv, receiver, channelType := w.buildChatEvents(post, sender, text, msgID, parentID, eventType, files)
+
 	w.recordHistory(post.ConvID, eventType, historyEntry{
-		event:     cloneBridgeEvent(ev),
+		event:     cloneBridgeEvent(historyEv),
 		msgID:     msgID,
 		parentID:  parentID,
-		text:      text,
+		text:      searchText,
 		authorJID: post.SenderJID,
 		createAt:  createAt,
 		expiresAt: expiresAt,
 	})
 
-	if !suppressLive {
-		w.sendEvent(ev)
+	if suppressLive {
+		return
+	}
+
+	if liveEv != nil {
+		w.sendEvent(liveEv)
+	}
+
+	if len(files) > 0 {
+		w.sendEvent(&bridge.Event{
+			Type: "file_event",
+			Data: &bridge.FileEvent{
+				Receiver:    receiver,
+				Sender:      sender,
+				ChannelID:   post.ConvID,
+				ChannelType: channelType,
+				Files:       cloneBridgeFiles(files),
+				MessageID:   msgID,
+				ParentID:    parentID,
+				CreateAt:    createAt,
+			},
+		})
 	}
 }
 
