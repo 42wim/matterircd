@@ -9,7 +9,7 @@ require (
 	github.com/gorilla/websocket v1.5.3
 	github.com/hashicorp/golang-lru/v2 v2.0.7
 	github.com/kenshaw/emoji v0.6.2
-	github.com/matterbridge/googlechatclient v0.0.0-20261226010507-65380c983f8f
+	github.com/matterbridge/googlechatclient v0.0.0-20261226050702-391047030293
 	github.com/matterbridge/logrus-prefixed-formatter v0.5.3-0.20200523233437-d971309a77ba
 	github.com/matterbridge/matrixclient v0.0.0-20261226044216-e69c41142efa
 	github.com/matterbridge/matterclient v0.0.0-20261226010348-c5bab04de29b
