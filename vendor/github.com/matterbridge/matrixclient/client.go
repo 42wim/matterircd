@@ -518,9 +518,10 @@ func (c *Client) syncLoop() {
 
 		// A sync that was healthy before failing starts over with a short backoff.
 		wasConnected := c.connected.Swap(false)
-		if wasConnected {
-			backoff = time.Second
-		}
+
+		var delayBase time.Duration
+
+		delayBase, backoff = nextSyncBackoff(wasConnected, backoff)
 
 		c.apiLogger.Errorf("sync: %s", err)
 
@@ -535,10 +536,8 @@ func (c *Client) syncLoop() {
 
 		select {
 		case <-c.ctx.Done():
-		case <-time.After(jitterBackoff(backoff)):
+		case <-time.After(jitterBackoff(delayBase)):
 		}
-
-		backoff = min(backoff*2, maxSyncBackoff)
 	}
 }
 

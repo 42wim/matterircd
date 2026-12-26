@@ -680,13 +680,17 @@ func (m *Client) newAPIv4Client(withAuthOverride bool) *model.Client4 {
 		// https://github.com/golang/go/issues/39299
 		DialContext: (&net.Dialer{
 			Timeout:   time.Second * time.Duration(timeout),
-			KeepAlive: 30 * time.Second,
+			KeepAlive: defaultTCPKeepAlive,
 		}).DialContext,
 		ForceAttemptHTTP2:     true,
 		MaxIdleConns:          100,
 		IdleConnTimeout:       90 * time.Second,
 		TLSHandshakeTimeout:   time.Second * time.Duration(timeout),
 		ExpectContinueTimeout: 1 * time.Second,
+		HTTP2: &http.HTTP2Config{
+			SendPingTimeout: defaultH2SendPingTimeout,
+			PingTimeout:     defaultH2PingTimeout,
+		},
 
 		// Additional tuning
 		MaxIdleConnsPerHost: 10,
@@ -1340,18 +1344,42 @@ func (m *Client) wsURL() string {
 	return "wss://" + m.Server
 }
 
-func (m *Client) dialWs(wsurl string) (*model.WebSocketClient, error) {
-	wsDialer := &websocket.Dialer{
+const (
+	defaultTCPKeepAlive      = 30 * time.Second
+	defaultH2SendPingTimeout = 45 * time.Second
+	defaultH2PingTimeout     = 15 * time.Second
+	defaultWSDialTimeout     = 15 * time.Second
+	defaultWSHandshakeTime   = 45 * time.Second
+	wsMaxReconnectBackoff    = 30 * time.Second
+)
+
+func (m *Client) wsDialer() *websocket.Dialer {
+	dialTimeout := defaultWSDialTimeout
+	handshakeTimeout := defaultWSHandshakeTime
+
+	if m.Timeout > 0 {
+		dialTimeout = time.Duration(m.Timeout) * time.Second
+		handshakeTimeout = dialTimeout
+	}
+
+	return &websocket.Dialer{
 		TLSClientConfig: &tls.Config{
 			InsecureSkipVerify: m.SkipTLSVerify, //nolint:gosec
+			NextProtos:         []string{"http/1.1"},
 		},
 		Proxy:             http.ProxyFromEnvironment,
 		EnableCompression: false,
 		// Same as websocket.DefaultDialer, otherwise a server that never answers the handshake blocks forever.
-		HandshakeTimeout: 45 * time.Second,
+		HandshakeTimeout: handshakeTimeout,
+		NetDialContext: (&net.Dialer{
+			Timeout:   dialTimeout,
+			KeepAlive: defaultTCPKeepAlive,
+		}).DialContext,
 	}
+}
 
-	return model.NewWebSocketClientWithDialer(wsDialer, wsurl, m.currentAuthToken())
+func (m *Client) dialWs(wsurl string) (*model.WebSocketClient, error) {
+	return model.NewWebSocketClientWithDialer(m.wsDialer(), wsurl, m.currentAuthToken())
 }
 
 func (m *Client) wsSnapshot() (*model.WebSocketClient, bool) {
@@ -1725,7 +1753,7 @@ func (m *Client) recoverWs(ctx context.Context, old *model.WebSocketClient) bool
 func (m *Client) wsConnect(ctx context.Context) error {
 	b := &backoff.Backoff{
 		Min:    time.Second,
-		Max:    5 * time.Minute,
+		Max:    wsMaxReconnectBackoff,
 		Jitter: true,
 	}
 

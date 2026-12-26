@@ -4,6 +4,7 @@ package slackclient
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -680,6 +681,10 @@ func newWebSocketDialer(cookie string) *websocket.Dialer {
 	dialer := *websocket.DefaultDialer
 	dialer.HandshakeTimeout = slackDialTimeout
 	dialer.NetDialContext = baseDialer.DialContext
+	dialer.TLSClientConfig = &tls.Config{
+		MinVersion: tls.VersionTLS12,
+		NextProtos: []string{"http/1.1"},
+	}
 
 	if cookie != "" {
 		val := strings.TrimSuffix(strings.TrimPrefix(cookie, "d="), ";")

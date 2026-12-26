@@ -25,7 +25,7 @@ const (
 	rtmConnectTimeout        = 10 * time.Second
 	rtmWriteDeadline         = 10 * time.Second
 	rtmInitialBackoff        = time.Second
-	rtmMaxBackoff            = 5 * time.Minute
+	rtmMaxBackoff            = 30 * time.Second
 	rtmDeadmanFactor         = 4
 	rtmEventTypeAck          = ""
 	rtmEventTypeHello        = "hello"
@@ -382,11 +382,20 @@ func (r *slackRTM) dialOnce() (*slack.Info, *websocket.Conn, error) {
 	upgradeHeader.Add("Origin", "https://api.slack.com")
 
 	conn, resp, err := r.dialWS(attemptCtx, wsURL, upgradeHeader)
-	if resp != nil && resp.Body != nil {
-		_ = resp.Body.Close()
+	statusCode := 0
+
+	if resp != nil {
+		statusCode = resp.StatusCode
+		if resp.Body != nil {
+			_ = resp.Body.Close()
+		}
 	}
 
 	if err != nil {
+		if statusCode != 0 {
+			return nil, nil, fmt.Errorf("slackclient: websocket dial failed (status=%d): %w", statusCode, err)
+		}
+
 		return nil, nil, err
 	}
 

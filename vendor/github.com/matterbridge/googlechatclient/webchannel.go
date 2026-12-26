@@ -23,17 +23,18 @@ import (
 )
 
 const (
-	webChannelVersion        = "8"
-	webChannelClientVersion  = "22"
-	webChannelKeepaliveIntvl = 2 * time.Minute
-	webChannelWatchdogIntvl  = 30 * time.Second
-	webChannelSuspendDrift   = 15 * time.Second
-	webChannelIdleTimeout    = 5 * time.Minute
-	pollFallbackInterval     = 5 * time.Second
-	maxWebChannelChunkSize   = 8 << 20 // 8 MiB
-	maxEventBackoff          = 2 * time.Minute
-	minEventBackoff          = 2 * time.Second
-	streamGroupSubBatchSize  = 50
+	webChannelVersion          = "8"
+	webChannelClientVersion    = "22"
+	webChannelKeepaliveIntvl   = 2 * time.Minute
+	webChannelWatchdogIntvl    = 30 * time.Second
+	webChannelSuspendDrift     = 15 * time.Second
+	webChannelIdleTimeout      = 5 * time.Minute
+	pollFallbackInterval       = 5 * time.Second
+	maxWebChannelChunkSize     = 8 << 20 // 8 MiB
+	initialEventReconnectDelay = 250 * time.Millisecond
+	maxEventBackoff            = 30 * time.Second
+	minEventBackoff            = time.Second
+	streamGroupSubBatchSize    = 50
 )
 
 func (c *Client) startWebChannel(ctx context.Context) {
@@ -65,6 +66,16 @@ func (c *Client) cancelActiveStream() {
 	}
 }
 
+func nextWebChannelReconnectWait(sessionDur time.Duration, b *backoff.Backoff) time.Duration {
+	if sessionDur > 30*time.Second {
+		b.Reset()
+
+		return initialEventReconnectDelay
+	}
+
+	return b.Duration()
+}
+
 func (c *Client) webChannelLoop(ctx context.Context) {
 	b := &backoff.Backoff{
 		Min:    minEventBackoff,
@@ -91,11 +102,7 @@ func (c *Client) webChannelLoop(ctx context.Context) {
 
 		reconnecting = true
 
-		if time.Since(sessionStart) > 30*time.Second {
-			b.Reset()
-		}
-
-		wait := b.Duration()
+		wait := nextWebChannelReconnectWait(time.Since(sessionStart), b)
 		c.logger.Warnf("WebChannel session ended (%v); reconnecting in %s", err, wait)
 
 		sleepErr := sleepContext(ctx, wait)

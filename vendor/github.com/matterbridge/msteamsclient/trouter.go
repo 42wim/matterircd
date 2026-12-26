@@ -13,6 +13,7 @@ import (
 	"fmt"
 	stdhtml "html"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"slices"
@@ -25,17 +26,21 @@ import (
 )
 
 const (
-	trouterMinHeartbeatInterval = 15 * time.Second
-	trouterMaxHeartbeatInterval = 30 * time.Second
-	trouterKeepaliveInterval    = 45 * time.Second
-	trouterStableDuration       = 30 * time.Second
-	trouterReadTimeout          = 75 * time.Second
-	trouterWriteTimeout         = 15 * time.Second
-	trouterPollInterval         = 10 * time.Second
-	trouterMaxConsecFailures    = 3
-	edgeRegistrarURL            = "https://edge.skype.com/registrar/prod/v2/registrations"
-	workRegistrarURL            = "https://teams.microsoft.com/registrar/prod/V2/registrations"
-	trouterRegistrationTTL      = 86400
+	trouterMinHeartbeatInterval  = 15 * time.Second
+	trouterMaxHeartbeatInterval  = 30 * time.Second
+	trouterKeepaliveInterval     = 45 * time.Second
+	trouterStableDuration        = 30 * time.Second
+	trouterInitialReconnectDelay = 250 * time.Millisecond
+	trouterMinBackoff            = time.Second
+	trouterMaxBackoff            = 30 * time.Second
+	trouterDialTimeout           = 20 * time.Second
+	trouterReadTimeout           = 75 * time.Second
+	trouterWriteTimeout          = 15 * time.Second
+	trouterPollInterval          = 10 * time.Second
+	trouterMaxConsecFailures     = 3
+	edgeRegistrarURL             = "https://edge.skype.com/registrar/prod/v2/registrations"
+	workRegistrarURL             = "https://teams.microsoft.com/registrar/prod/V2/registrations"
+	trouterRegistrationTTL       = 86400
 )
 
 var errTrouterClosed = errors.New("msteamsclient: trouter websocket closed")
@@ -118,10 +123,20 @@ func (c *Client) startTrouter(ctx context.Context) {
 	})
 }
 
+func nextTrouterReconnectWait(sessionDur time.Duration, b *backoff.Backoff) (time.Duration, bool) {
+	if sessionDur >= trouterStableDuration {
+		b.Reset()
+
+		return trouterInitialReconnectDelay, true
+	}
+
+	return b.Duration(), false
+}
+
 func (c *Client) trouterSupervisor(ctx context.Context) {
 	b := &backoff.Backoff{
-		Min:    2 * time.Second,
-		Max:    2 * time.Minute,
+		Min:    trouterMinBackoff,
+		Max:    trouterMaxBackoff,
 		Factor: 2,
 		Jitter: true,
 	}
@@ -148,9 +163,8 @@ func (c *Client) trouterSupervisor(ctx context.Context) {
 			return
 		}
 
-		if time.Since(startedAt) >= trouterStableDuration {
-			b.Reset()
-
+		wait, stable := nextTrouterReconnectWait(time.Since(startedAt), b)
+		if stable {
 			consecFailures = 0
 		} else {
 			consecFailures++
@@ -159,12 +173,11 @@ func (c *Client) trouterSupervisor(ctx context.Context) {
 		c.logger.Warnf("Trouter session ended: %v", err)
 
 		if c.PollFallback && consecFailures >= trouterMaxConsecFailures {
-			c.runPollWindow(ctx, b.Duration())
+			c.runPollWindow(ctx, wait)
 
 			continue
 		}
 
-		wait := b.Duration()
 		c.logger.Debugf("Reconnecting Trouter in %s", wait.Round(time.Millisecond))
 
 		if sleepContext(ctx, wait) != nil {
@@ -315,6 +328,26 @@ func (c *Client) allocateTrouter(ctx context.Context, epid string) (*trouterAllo
 	return &alloc, nil
 }
 
+func (c *Client) trouterDialer() websocket.Dialer {
+	dialTimeout := trouterDialTimeout
+	if c.Timeout > 0 {
+		dialTimeout = time.Duration(c.Timeout) * time.Second
+	}
+
+	return websocket.Dialer{
+		Proxy:            http.ProxyFromEnvironment,
+		HandshakeTimeout: dialTimeout,
+		NetDialContext: (&net.Dialer{
+			Timeout:   dialTimeout,
+			KeepAlive: defaultTCPKeepAlive,
+		}).DialContext,
+		TLSClientConfig: &tls.Config{
+			InsecureSkipVerify: c.cred.SkipTLSVerify, //nolint:gosec
+			NextProtos:         []string{"http/1.1"},
+		},
+	}
+}
+
 func (c *Client) dialTrouterWS(ctx context.Context, alloc *trouterAllocResponse, epid string) (*websocket.Conn, int, error) {
 	token, err := c.EnsureSkypeToken(ctx)
 	if err != nil {
@@ -335,13 +368,7 @@ func (c *Client) dialTrouterWS(ctx context.Context, alloc *trouterAllocResponse,
 	wsBase = strings.Replace(wsBase, "http://", "ws://", 1)
 	wsURL := fmt.Sprintf("%s/socket.io/1/websocket/%s?%s", wsBase, url.PathEscape(sid), q.Encode())
 
-	dialer := websocket.Dialer{
-		HandshakeTimeout: 20 * time.Second,
-	}
-
-	if c.cred.SkipTLSVerify {
-		dialer.TLSClientConfig = &tls.Config{InsecureSkipVerify: true} //nolint:gosec
-	}
+	dialer := c.trouterDialer()
 
 	headers := http.Header{
 		"X-Skypetoken": {token},
@@ -349,11 +376,20 @@ func (c *Client) dialTrouterWS(ctx context.Context, alloc *trouterAllocResponse,
 	}
 
 	conn, resp, err := dialer.DialContext(ctx, wsURL, headers)
-	if resp != nil && resp.Body != nil {
-		_ = resp.Body.Close()
+	statusCode := 0
+
+	if resp != nil {
+		statusCode = resp.StatusCode
+		if resp.Body != nil {
+			_ = resp.Body.Close()
+		}
 	}
 
 	if err != nil {
+		if statusCode != 0 {
+			return nil, 0, fmt.Errorf("msteamsclient: trouter websocket dial failed (status=%d): %w", statusCode, err)
+		}
+
 		return nil, 0, fmt.Errorf("msteamsclient: trouter websocket dial failed: %w", err)
 	}
 
