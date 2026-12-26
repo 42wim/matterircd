@@ -1,0 +1,399 @@
+package googlechatclient
+
+import (
+	"errors"
+	"io"
+	"net/http"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
+	return f(req)
+}
+
+func makeResponse(status int, header http.Header, body string) *http.Response {
+	if header == nil {
+		header = make(http.Header)
+	}
+
+	return &http.Response{
+		StatusCode: status,
+		Header:     header,
+		Body:       io.NopCloser(strings.NewReader(body)),
+	}
+}
+
+func newTestAuthClient(cookies map[string]string, rt roundTripFunc) *Client {
+	c := New(Credentials{
+		Cookies:  cookies,
+		AuthUser: 1,
+	})
+	c.loadInitialTokenState()
+	c.httpClient = &http.Client{
+		Transport: rt,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+
+	return c
+}
+
+func assertCookieHeaderContains(t *testing.T, header string, expected, forbidden []string) {
+	t.Helper()
+
+	for _, item := range expected {
+		if !strings.Contains(header, item) {
+			t.Fatalf("expected Cookie header to include %s, got %q", item, header)
+		}
+	}
+
+	for _, item := range forbidden {
+		if strings.Contains(header, item) {
+			t.Fatalf("expected Cookie header to omit %s, got %q", item, header)
+		}
+	}
+}
+
+func TestRotateCookiesHeadersAndAbsorption(t *testing.T) {
+	var (
+		gotOrigin     string
+		gotReferer    string
+		gotAuthUser   string
+		gotCookie     string
+		gotBody       string
+		updatedTokens atomic.Int32
+	)
+
+	c := newTestAuthClient(map[string]string{
+		"SID":              "sid-val",
+		"HSID":             "hsid-val",
+		"SSID":             "ssid-val",
+		"OSID":             "chat-osid",
+		"__Secure-OSID":    "chat-sec-osid",
+		"COMPASS":          "dynamite=cs-123",
+		"OTZ":              "chat-otz",
+		"__Secure-1PSID":   "1psid-val",
+		"__Secure-1PSIDTS": "old-1psidts",
+		"LSID":             "accounts-lsid",
+	}, func(req *http.Request) (*http.Response, error) {
+		if req.URL.String() != rotateCookiesURL {
+			t.Fatalf("unexpected URL: %s", req.URL.String())
+		}
+
+		gotOrigin = req.Header.Get("Origin")
+		gotReferer = req.Header.Get("Referer")
+		gotAuthUser = req.Header.Get("X-Goog-Authuser")
+		gotCookie = req.Header.Get("Cookie")
+
+		rawBody, _ := io.ReadAll(req.Body)
+		gotBody = string(rawBody)
+
+		hdr := make(http.Header)
+		hdr.Add("Set-Cookie", "__Secure-1PSIDTS=new-1psidts; Path=/; Domain=.google.com; Secure; HttpOnly")
+		hdr.Add("Set-Cookie", "__Secure-3PSIDTS=new-3psidts; Path=/; Domain=.google.com; Secure; HttpOnly")
+
+		return makeResponse(http.StatusOK, hdr, `["1",null,null]`), nil
+	})
+	c.OnTokenUpdate = func(_ TokenState) {
+		updatedTokens.Add(1)
+	}
+
+	err := c.RotateCookies(t.Context())
+	if err != nil {
+		t.Fatalf("expected RotateCookies to succeed, got %v", err)
+	}
+
+	if gotOrigin != accountsOriginURL || gotReferer != accountsOriginURL+"/" {
+		t.Fatalf("unexpected Origin/Referer: %q / %q", gotOrigin, gotReferer)
+	}
+
+	if gotAuthUser != "" || gotBody != rotateCookiesBody {
+		t.Fatalf("unexpected X-Goog-Authuser=%q body=%q", gotAuthUser, gotBody)
+	}
+
+	assertCookieHeaderContains(
+		t,
+		gotCookie,
+		[]string{"SID=sid-val", "__Secure-1PSID=1psid-val", "LSID=accounts-lsid"},
+		[]string{"OSID=", "__Secure-OSID=", "COMPASS=", "OTZ="},
+	)
+
+	st := c.TokenState()
+	if st.Cookies["__Secure-1PSIDTS"] != "new-1psidts" || st.Cookies["__Secure-3PSIDTS"] != "new-3psidts" {
+		t.Fatalf("expected rotated PSIDTS cookies to be absorbed, got %+v", st.Cookies)
+	}
+
+	if updatedTokens.Load() != 1 || !c.recentlyRotatedCookies() {
+		t.Fatalf("expected token update and recent rotate flag, updates=%d", updatedTokens.Load())
+	}
+}
+
+func TestChatCookieHeaderExcludesAccountsOnlyCookies(t *testing.T) {
+	c := newTestAuthClient(map[string]string{
+		"SID":           "sid-val",
+		"OSID":          "chat-osid",
+		"COMPASS":       "dynamite=cs-123",
+		"LSID":          "accounts-lsid",
+		"__Host-1PLSID": "accounts-1plsid",
+	}, nil)
+
+	chatReq, err := http.NewRequestWithContext(t.Context(), http.MethodGet, chatOriginURL+"/mole/world", http.NoBody)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	c.applyCookieAndAuthUserHeaders(chatReq)
+
+	assertCookieHeaderContains(
+		t,
+		chatReq.Header.Get("Cookie"),
+		[]string{"SID=sid-val", "OSID=chat-osid", "COMPASS=dynamite=cs-123"},
+		[]string{"LSID=", "__Host-1PLSID="},
+	)
+
+	if chatReq.Header.Get("X-Goog-Authuser") != "1" {
+		t.Fatalf("expected X-Goog-Authuser=1 on chat request, got %q", chatReq.Header.Get("X-Goog-Authuser"))
+	}
+}
+
+func TestRotateCookiesRejectsRedirectAndNon2xx(t *testing.T) {
+	c := newTestAuthClient(map[string]string{
+		"SID":  "sid-val",
+		"HSID": "hsid-val",
+		"SSID": "ssid-val",
+		"OSID": "osid-val",
+	}, func(_ *http.Request) (*http.Response, error) {
+		hdr := make(http.Header)
+		hdr.Set("Location", "https://accounts.google.com/ServiceLogin")
+
+		return makeResponse(http.StatusFound, hdr, ""), nil
+	})
+
+	err := c.RotateCookies(t.Context())
+	if err == nil {
+		t.Fatal("expected HTTP 302 from RotateCookies to return error")
+	}
+
+	if isTransientRotateError(err) {
+		t.Fatalf("expected HTTP 302 to be non-transient, got transient for %v", err)
+	}
+
+	if c.recentlyRotatedCookies() {
+		t.Fatal("expected failed RotateCookies not to update lastCookieRotate")
+	}
+}
+
+func TestAbsorbResponseCookiesPreservesRootCompass(t *testing.T) {
+	c := newTestAuthClient(map[string]string{
+		"COMPASS": "dynamite=root-csid",
+	}, nil)
+
+	c.absorbResponseCookies([]*http.Cookie{
+		{
+			Name:     "COMPASS",
+			Value:    "chat=subpath-val",
+			Path:     "/webchannel",
+			Secure:   true,
+			HttpOnly: true,
+			SameSite: http.SameSiteLaxMode,
+		},
+	})
+
+	st := c.TokenState()
+	if st.Cookies["COMPASS"] != "dynamite=root-csid" || st.CSessionID != "root-csid" {
+		t.Fatalf("expected root COMPASS to be preserved, got cookie=%q csid=%q", st.Cookies["COMPASS"], st.CSessionID)
+	}
+}
+
+func makeTransientRotateHandler(rotateCalls, xsrfCalls *atomic.Int32) roundTripFunc {
+	return func(req *http.Request) (*http.Response, error) {
+		if req.URL.String() == rotateCookiesURL {
+			switch rotateCalls.Add(1) {
+			case 1:
+				return nil, errors.New("dial tcp: lookup accounts.google.com: temporary failure")
+			case 2:
+				return makeResponse(http.StatusTooManyRequests, nil, ""), nil
+			default:
+				hdr := make(http.Header)
+				hdr.Add("Set-Cookie", "__Secure-1PSIDTS=fresh-psidts; Path=/; Domain=.google.com")
+
+				return makeResponse(http.StatusOK, hdr, `["1"]`), nil
+			}
+		}
+
+		if xsrfCalls.Add(1) <= 2 {
+			hdr := make(http.Header)
+			hdr.Set("Location", "https://accounts.google.com/ServiceLogin")
+
+			return makeResponse(http.StatusFound, hdr, ""), nil
+		}
+
+		return makeResponse(http.StatusOK, nil, `<script>window.WIZ_global_data = {"SMqcke":"fresh-xsrf"};</script>`), nil
+	}
+}
+
+func TestHandleUnauthorizedDefersExpiryOnTransientRotateError(t *testing.T) {
+	var (
+		rotateCalls     atomic.Int32
+		xsrfCalls       atomic.Int32
+		disconnectCalls atomic.Int32
+	)
+
+	c := newTestAuthClient(map[string]string{
+		"SID":            "sid-val",
+		"HSID":           "hsid-val",
+		"SSID":           "ssid-val",
+		"OSID":           "osid-val",
+		"__Secure-1PSID": "1psid-val",
+	}, makeTransientRotateHandler(&rotateCalls, &xsrfCalls))
+	c.OnWsDisconnect = func(_ error) {
+		disconnectCalls.Add(1)
+	}
+
+	// Attempts 1 (network error) and 2 (HTTP 429) must defer expiry.
+	for attempt := 1; attempt <= 2; attempt++ {
+		err := c.handleUnauthorized(t.Context())
+		if err == nil || errors.Is(err, ErrAuthExpired) {
+			t.Fatalf("attempt %d: expected retryable error, got %v", attempt, err)
+		}
+
+		if c.sessionExpired.Load() || disconnectCalls.Load() != 0 {
+			t.Fatalf("attempt %d: expected session not to expire", attempt)
+		}
+	}
+
+	// Attempt 3: RotateCookies succeeds and /mole/world returns fresh XSRF -> full recovery.
+	err := c.handleUnauthorized(t.Context())
+	if err != nil {
+		t.Fatalf("expected recovery on attempt 3, got %v", err)
+	}
+
+	st := c.TokenState()
+	if c.sessionExpired.Load() || disconnectCalls.Load() != 0 || st.XSRFToken != "fresh-xsrf" || st.Cookies["__Secure-1PSIDTS"] != "fresh-psidts" {
+		t.Fatalf("unexpected post-recovery state: expired=%v disc=%d xsrf=%q psidts=%q",
+			c.sessionExpired.Load(), disconnectCalls.Load(), st.XSRFToken, st.Cookies["__Secure-1PSIDTS"])
+	}
+}
+
+func TestHandleUnauthorizedRequiresConsecutiveFailuresBeforeExpiring(t *testing.T) {
+	var (
+		rotateCalls   atomic.Int32
+		disconnectErr atomic.Pointer[error]
+	)
+
+	c := newTestAuthClient(map[string]string{
+		"SID":  "sid-val",
+		"HSID": "hsid-val",
+		"SSID": "ssid-val",
+		"OSID": "osid-val",
+	}, func(req *http.Request) (*http.Response, error) {
+		if req.URL.String() == rotateCookiesURL {
+			rotateCalls.Add(1)
+
+			return makeResponse(http.StatusUnauthorized, nil, ""), nil
+		}
+
+		hdr := make(http.Header)
+		hdr.Set("Location", "https://accounts.google.com/ServiceLogin")
+
+		return makeResponse(http.StatusFound, hdr, ""), nil
+	})
+	c.OnWsDisconnect = func(err error) {
+		disconnectErr.Store(&err)
+	}
+
+	// First definitive sign-in redirect warns and requests retry without tearing down.
+	err := c.handleUnauthorized(t.Context())
+	if err == nil || errors.Is(err, ErrAuthExpired) {
+		t.Fatalf("expected first definitive sign-in redirect to be retryable, got %v", err)
+	}
+
+	if c.sessionExpired.Load() || disconnectErr.Load() != nil {
+		t.Fatal("expected session not to expire on first consecutive auth failure")
+	}
+
+	// Second consecutive definitive sign-in redirect confirms expiry and tears down.
+	err = c.handleUnauthorized(t.Context())
+	if !errors.Is(err, ErrAuthExpired) {
+		t.Fatalf("expected second consecutive failure to return ErrAuthExpired, got %v", err)
+	}
+
+	if !c.sessionExpired.Load() {
+		t.Fatal("expected sessionExpired to be true after consecutive auth failures")
+	}
+
+	gotDisc := disconnectErr.Load()
+	if gotDisc == nil || !errors.Is(*gotDisc, ErrAuthExpired) {
+		t.Fatalf("expected OnWsDisconnect(ErrAuthExpired), got %v", gotDisc)
+	}
+
+	// Subsequent doProto calls must fast-fail with ErrAuthExpired without hitting HTTP.
+	prevRotateCalls := rotateCalls.Load()
+
+	_, protoErr := c.doProto(t.Context(), "get_self_user_status", nil)
+	if !errors.Is(protoErr, ErrAuthExpired) {
+		t.Fatalf("expected doProto to fast-fail with ErrAuthExpired, got %v", protoErr)
+	}
+
+	if rotateCalls.Load() != prevRotateCalls {
+		t.Fatal("expected fast-fail doProto not to perform HTTP requests")
+	}
+}
+
+func TestHandleUnauthorizedSkipsRedundantRecentRotateCookies(t *testing.T) {
+	var rotateCalls atomic.Int32
+
+	c := newTestAuthClient(map[string]string{
+		"SID":            "sid-val",
+		"HSID":           "hsid-val",
+		"SSID":           "ssid-val",
+		"OSID":           "osid-val",
+		"__Secure-1PSID": "1psid-val",
+	}, func(req *http.Request) (*http.Response, error) {
+		if req.URL.String() == rotateCookiesURL {
+			rotateCalls.Add(1)
+
+			return makeResponse(http.StatusOK, nil, `["1"]`), nil
+		}
+
+		return makeResponse(http.StatusOK, nil, `<script>window.WIZ_global_data = {"SMqcke":"ok-xsrf"};</script>`), nil
+	})
+
+	// Simulate rotateCookiesIfStale having just succeeded.
+	c.authMu.Lock()
+	c.lastCookieRotate = time.Now().UTC()
+	c.authMu.Unlock()
+
+	err := c.handleUnauthorized(t.Context())
+	if err != nil {
+		t.Fatalf("expected handleUnauthorized to succeed, got %v", err)
+	}
+
+	if rotateCalls.Load() != 0 {
+		t.Fatalf("expected handleUnauthorized to skip redundant RotateCookies, got %d calls", rotateCalls.Load())
+	}
+}
+
+func TestRotateCookiesFailureHint(t *testing.T) {
+	cMissing := newTestAuthClient(map[string]string{"SID": "sid-val"}, nil)
+
+	hint := cMissing.rotateCookiesFailureHint(&rotateCookiesStatusError{statusCode: http.StatusUnauthorized})
+	if !strings.Contains(hint, "__Secure-1PSID") {
+		t.Fatalf("expected missing PSID hint on 401, got %q", hint)
+	}
+
+	if got := cMissing.rotateCookiesFailureHint(&rotateCookiesStatusError{statusCode: http.StatusTooManyRequests}); got != "" {
+		t.Fatalf("expected empty hint on 429, got %q", got)
+	}
+
+	cPresent := newTestAuthClient(map[string]string{"SID": "sid-val", "__Secure-1PSID": "1psid"}, nil)
+	if got := cPresent.rotateCookiesFailureHint(&rotateCookiesStatusError{statusCode: http.StatusUnauthorized}); got != "" {
+		t.Fatalf("expected empty hint when __Secure-1PSID is present, got %q", got)
+	}
+}

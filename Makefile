@@ -13,6 +13,16 @@ MATTERIRCD_PROFILING_URL ?= http://localhost:6060/debug/pprof
 MATTERIRCD_PROFILING_CPU_SECONDS ?= 60
 MATTERIRCD_PROFILING_TRACE_SECONDS ?= 10
 
+MATTERBRIDGE_CLIENTS := \
+	github.com/matterbridge/matterclient \
+	github.com/matterbridge/matrixclient \
+	github.com/matterbridge/msteamsclient \
+	github.com/matterbridge/rocketchatclient \
+	github.com/matterbridge/slackclient \
+	github.com/matterbridge/googlechatclient \
+	github.com/matterbridge/signalclient \
+	github.com/matterbridge/whatsappclient
+
 # Direct bypassing caches to ensure we don't get stale or out-of-date versions
 export GOPROXY=direct
 
@@ -103,17 +113,55 @@ release:
 	done; \
 	rm -f artifacts.json config.yaml
 
+# Expand DEPS entries: short names resolve to github.com/matterbridge/<name>,
+# and github.com/matterbridge/* entries without an explicit @ref default to @master.
+updatedeps-expand = $(if $(findstring /,$(firstword $(subst @, ,$(1)))),$(1),github.com/matterbridge/$(1))
+updatedeps-ref = $(if $(findstring @,$(1)),$(1),$(if $(filter github.com/matterbridge/%,$(1)),$(1)@master,$(1)))
+updatedeps-mod = $(firstword $(subst @, ,$(1)))
+
+updatedeps: UPDATEDEPS_PKGS = $(foreach d,$(or $(strip $(DEPS)),$(MATTERBRIDGE_CLIENTS)),$(call updatedeps-ref,$(call updatedeps-expand,$(patsubst %/,%,$(d)))))
+updatedeps: UPDATEDEPS_TEST_MODS = $(filter $(MATTERBRIDGE_CLIENTS),$(foreach p,$(UPDATEDEPS_PKGS),$(call updatedeps-mod,$(p))))
+updatedeps: UPDATEDEPS_RESTORE_TEST_MODS = $(filter-out $(UPDATEDEPS_TEST_MODS),$(MATTERBRIDGE_CLIENTS))
 updatedeps:
-	go get \
-		github.com/matterbridge/matterclient@master \
-		github.com/matterbridge/matrixclient@master \
-		github.com/matterbridge/msteamsclient@master \
-		github.com/matterbridge/rocketchatclient@master \
-		github.com/matterbridge/slackclient@master \
-		github.com/matterbridge/googlechatclient@master \
-		github.com/matterbridge/signalclient@master \
-		github.com/matterbridge/whatsappclient@master
+	go get $(UPDATEDEPS_PKGS)
 	go mod tidy && go mod vendor
+	@set -e; \
+	for mod in $(UPDATEDEPS_TEST_MODS); do \
+		echo "Copying tests for $$mod into vendor/..."; \
+		dir="$$(go list -mod=readonly -m -f '{{.Dir}}' "$$mod")"; \
+		if [ -z "$$dir" ]; then \
+			go mod download "$$mod"; \
+			dir="$$(go list -mod=readonly -m -f '{{.Dir}}' "$$mod")"; \
+		fi; \
+		if [ -z "$$dir" ] || [ ! -d "$$dir" ]; then \
+			echo "error: failed to locate module cache directory for $$mod" >&2; \
+			exit 1; \
+		fi; \
+		vdirs="$$(find "vendor/$$mod" -name testdata -prune -o -type d -print)"; \
+		printf '%s\n' "$$vdirs" | while IFS= read -r vdir; do \
+			[ -n "$$vdir" ] || continue; \
+			rel="$${vdir#vendor/$$mod}"; \
+			src="$$dir$$rel"; \
+			[ -d "$$src" ] || continue; \
+			for f in "$$src"/*_test.go; do \
+				[ -f "$$f" ] || continue; \
+				cp "$$f" "$$vdir/"; \
+				chmod u+w "$$vdir/$${f##*/}"; \
+			done; \
+			if [ -d "$$src/testdata" ]; then \
+				rm -rf "$$vdir/testdata"; \
+				cp -R "$$src/testdata" "$$vdir/"; \
+				chmod -R u+w "$$vdir/testdata"; \
+			fi; \
+		done; \
+	done; \
+	for mod in $(UPDATEDEPS_RESTORE_TEST_MODS); do \
+		for pat in ":(glob)vendor/$$mod/**/*_test.go" ":(glob)vendor/$$mod/**/testdata/**"; do \
+			if [ -n "$$(git ls-files -- "$$pat")" ]; then \
+				git checkout -q -- "$$pat"; \
+			fi; \
+		done; \
+	done
 	# https://github.com/alecthomas/chroma/pull/1344
 	git checkout -q vendor/github.com/alecthomas/chroma/v2/formatters/mirc.go
 	# github.com/sorcix deprecated, restore our own local changes
