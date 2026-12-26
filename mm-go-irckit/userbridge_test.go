@@ -8323,7 +8323,7 @@ func TestStopSyncWorkersWaitsForWaitForLoginReadyFor(t *testing.T) {
 	br := &replayTestBridge{protocol: serviceMastodon}
 	u, _ := newTestUserBridge(t, "", br)
 
-	u.resetLoginReady()
+	u.clearLoginReady()
 
 	u.eventLoopMutex.Lock()
 	u.setBridgeLocked(nil)
