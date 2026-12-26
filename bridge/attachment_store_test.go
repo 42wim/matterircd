@@ -287,12 +287,20 @@ func TestAttachmentStoreSetExpiryLRUEvictionAndEdgeCases(t *testing.T) {
 
 	// SetExpiry propagates tightened deadline to MediaRegistrar.
 	store.RegisterMessage("msg-exp", makeAtt("a1"), time.Time{}, dlFn)
-	store.SetExpiry("msg-exp", time.Now().Add(35*time.Millisecond))
+	store.SetExpiry("msg-exp", time.Now().Add(150*time.Millisecond))
 
-	// Re-registering with zero expiresAt preserves existing disappearing deadline.
-	store.RegisterMessage("msg-exp", makeAtt("a1"), time.Time{}, dlFn)
+	// Re-registering with zero or looser expiresAt preserves the tightened disappearing deadline.
+	reusedFiles, _ := store.RegisterMessage("msg-exp", makeAtt("a1"), time.Time{}, dlFn)
+	if len(reusedFiles) != 1 || reg.count() != 1 {
+		t.Fatalf("expected live token reuse on zero-expiry re-register, got len=%d count=%d", len(reusedFiles), reg.count())
+	}
 
-	time.Sleep(55 * time.Millisecond)
+	looserFiles, _ := store.RegisterMessage("msg-exp", makeAtt("a1"), time.Now().Add(time.Hour), dlFn)
+	if len(looserFiles) != 1 || looserFiles[0].URL != reusedFiles[0].URL || reg.count() != 1 {
+		t.Fatalf("expected looser expiresAt not to loosen prior deadline or mint new token")
+	}
+
+	time.Sleep(200 * time.Millisecond)
 
 	// MediaRegistrar token itself expired even before calling store.List.
 	if _, ok := reg.URL("tok-1"); ok {
@@ -308,6 +316,30 @@ func TestAttachmentStoreSetExpiryLRUEvictionAndEdgeCases(t *testing.T) {
 	files, fallback := store.RegisterMessage("already-expired", makeAtt("old"), time.Now().Add(-time.Second), dlFn)
 	if len(files) != 0 || len(fallback) != 0 {
 		t.Fatalf("expected expired RegisterMessage to drop attachments, got (%v, %v)", files, fallback)
+	}
+}
+
+func TestAttachmentStoreLRUEvictionAndDisabledRegistrar(t *testing.T) {
+	reg := newFakeMediaRegistrar(true)
+	store := NewAttachmentStore[string]("messenger", 2)
+	store.SetMediaRegistrar(reg)
+
+	dlFn := func(_ context.Context, handle string) ([]byte, error) {
+		return []byte(handle), nil
+	}
+
+	makeAtt := func(id string) []StoredAttachment[string] {
+		return []StoredAttachment[string]{
+			{
+				ID:            id,
+				Filename:      id + ".png",
+				ContentType:   "image/png",
+				Size:          100,
+				Downloadable:  true,
+				ProxyOverHTTP: true,
+				Handle:        id,
+			},
+		}
 	}
 
 	// LRU capacity eviction revokes evicted message's HTTP token immediately.
@@ -345,6 +377,63 @@ func TestAttachmentStoreSetExpiryLRUEvictionAndEdgeCases(t *testing.T) {
 	info, data, err := disabledStore.Download(context.Background(), "d1", 0, 1024, dlFn)
 	if err != nil || info.URL != "" || string(data) != "d1" {
 		t.Fatalf("Download() with disabled registrar = (%+v, %q, %v)", info, data, err)
+	}
+}
+
+func TestAttachmentStoreMidDownloadRevokeAndRegistrarSwap(t *testing.T) {
+	dlFn := func(_ context.Context, handle string) ([]byte, error) {
+		return []byte(handle), nil
+	}
+
+	makeAtt := func(id string) []StoredAttachment[string] {
+		return []StoredAttachment[string]{
+			{
+				ID:            id,
+				Filename:      id + ".png",
+				ContentType:   "image/png",
+				Size:          100,
+				Downloadable:  true,
+				ProxyOverHTTP: true,
+				Handle:        id,
+			},
+		}
+	}
+
+	// Revoking a message mid-download causes Download to fail instead of returning deleted bytes.
+	revReg := newFakeMediaRegistrar(true)
+	revStore := NewAttachmentStore[string]("signal", 8)
+	revStore.SetMediaRegistrar(revReg)
+	revStore.RegisterMessage("mid-rev", makeAtt("mid"), time.Time{}, dlFn)
+
+	_, _, err := revStore.Download(context.Background(), "mid-rev", 0, 1024, func(_ context.Context, _ string) ([]byte, error) {
+		revStore.RevokeMessage("mid-rev")
+
+		return []byte("deleted-payload"), nil
+	})
+	if !errors.Is(err, ErrAttachmentNotFound) {
+		t.Fatalf("mid-download revoke error = %v, want ErrAttachmentNotFound", err)
+	}
+
+	// Swapping MediaRegistrar revokes tokens on the outgoing registrar.
+	regA := newFakeMediaRegistrar(true)
+	regB := newFakeMediaRegistrar(true)
+	swapStore := NewAttachmentStore[string]("telegram", 8)
+	swapStore.SetMediaRegistrar(regA)
+	swapStore.RegisterMessage("s1", makeAtt("s1"), time.Time{}, dlFn)
+
+	if regA.count() != 1 {
+		t.Fatalf("expected 1 token on regA, got %d", regA.count())
+	}
+
+	swapStore.SetMediaRegistrar(regB)
+
+	if regA.count() != 0 {
+		t.Fatalf("expected regA tokens revoked on swap, got %d", regA.count())
+	}
+
+	infosAfterSwap, err := swapStore.List("s1")
+	if err != nil || len(infosAfterSwap) != 1 || infosAfterSwap[0].URL != "" {
+		t.Fatalf("expected cached entry preserved with cleared token URL after swap, got (%+v, %v)", infosAfterSwap, err)
 	}
 }
 

@@ -2,6 +2,7 @@ package bridge
 
 import (
 	"context"
+	"reflect"
 	"sync"
 	"time"
 
@@ -79,10 +80,71 @@ func NewAttachmentStore[T any](protocol string, capacity int) *AttachmentStore[T
 
 // SetMediaRegistrar overrides the MediaRegistrar used by this store.
 // When unset (nil), ActiveMediaRegistrar falls back to DefaultMediaRegistrar.
+// Changing the active registrar revokes any tokens previously registered on the
+// outgoing registrar and clears stale token references from cached entries.
 func (s *AttachmentStore[T]) SetMediaRegistrar(r MediaRegistrar) {
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+
+	oldReg := s.ActiveMediaRegistrar()
+
 	s.regMu.Lock()
 	s.reg = r
 	s.regMu.Unlock()
+
+	newReg := s.ActiveMediaRegistrar()
+	if oldReg == nil || sameRegistrar(oldReg, newReg) {
+		return
+	}
+
+	s.mu.Lock()
+	ownerID := s.ownerID
+
+	if s.cache != nil {
+		for _, k := range s.cache.Keys() {
+			if entry, ok := s.cache.Peek(k); ok && entry != nil {
+				cp := *entry
+				cp.items = make([]storedAttachmentItem[T], len(entry.items))
+
+				for i, it := range entry.items {
+					it.token = ""
+					cp.items[i] = it
+				}
+
+				s.cache.Add(k, &cp)
+			}
+		}
+	}
+	s.mu.Unlock()
+
+	if ownerID != "" {
+		oldReg.RevokeOwner(ownerID)
+	}
+}
+
+func sameRegistrar(a, b MediaRegistrar) bool {
+	if a == nil && b == nil {
+		return true
+	}
+
+	if a == nil || b == nil {
+		return false
+	}
+
+	va, vb := reflect.ValueOf(a), reflect.ValueOf(b)
+	if va.Type() != vb.Type() {
+		return false
+	}
+
+	if va.Kind() == reflect.Pointer {
+		return va.Pointer() == vb.Pointer()
+	}
+
+	if va.Type().Comparable() {
+		return a == b
+	}
+
+	return false
 }
 
 // ActiveMediaRegistrar returns the explicit registrar override if set, or the
@@ -150,7 +212,7 @@ func (s *AttachmentStore[T]) RegisterMessage(
 	defer s.opMu.Unlock()
 
 	prev := s.peekEntry(msgID)
-	if expiresAt.IsZero() && prev != nil && !prev.expiresAt.IsZero() {
+	if prev != nil && !prev.expiresAt.IsZero() && (expiresAt.IsZero() || prev.expiresAt.Before(expiresAt)) {
 		expiresAt = prev.expiresAt
 	}
 
@@ -555,6 +617,13 @@ func (s *AttachmentStore[T]) Download(
 	}
 
 	data, err := downloadFn(ctx, it.meta.Handle)
+	if err != nil {
+		return info, nil, err
+	}
+
+	// Re-check expiry/revocation after download so disappearing or deleted
+	// attachments are not written to disk if they expired mid-download.
+	_, err = s.getEntry(msgID)
 	if err != nil {
 		return info, nil, err
 	}

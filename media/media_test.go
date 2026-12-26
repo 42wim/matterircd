@@ -391,6 +391,57 @@ func TestManagerServeHTTPSecurityErrorsPanicAndInFlightRevoke(t *testing.T) {
 
 	revokedStatus, _, _ := doTestRequest(t, http.MethodGet, svgURL, nil)
 	assert.Equal(t, http.StatusNotFound, revokedStatus)
+
+	// In-flight SetExpiry to past cancels download and returns 404; live MaxSize
+	// reduction rejects an already-cached entry with 413.
+	expStarted := make(chan struct{})
+
+	expTok, expURL, ok := mgr.Register("whatsapp-2", bridge.MediaEntry{
+		Filename: "disappearing.txt",
+		Download: func(ctx context.Context) ([]byte, error) {
+			close(expStarted)
+			<-ctx.Done()
+
+			return []byte("expired-payload"), nil
+		},
+	})
+	if !ok {
+		t.Fatal("expected disappearing Register to succeed")
+	}
+
+	expDone := make(chan int, 1)
+
+	go func() {
+		st, _, _ := doTestRequest(t, http.MethodGet, expURL, nil)
+		expDone <- st
+	}()
+
+	<-expStarted
+	mgr.SetExpiry(expTok, time.Now().Add(-time.Second))
+	assert.Equal(t, http.StatusNotFound, <-expDone)
+
+	_, cachedURL, ok := mgr.Register("whatsapp-2", bridge.MediaEntry{
+		Filename: "shrink.txt",
+		Download: func(context.Context) ([]byte, error) { return bytes.Repeat([]byte("a"), 200), nil },
+	})
+	if !ok {
+		t.Fatal("expected shrink Register to succeed")
+	}
+
+	okStatus, _, _ := doTestRequest(t, http.MethodGet, cachedURL, nil)
+	assert.Equal(t, http.StatusOK, okStatus)
+
+	mgr.Configure(config.MediaConfig{
+		Enabled:         true,
+		BaseURL:         ts.URL,
+		TTL:             time.Hour,
+		MaxSize:         100,
+		MaxCacheEntries: 10,
+		MaxCacheBytes:   2048,
+	})
+
+	tooBigStatus, _, _ := doTestRequest(t, http.MethodGet, cachedURL, nil)
+	assert.Equal(t, http.StatusRequestEntityTooLarge, tooBigStatus)
 }
 
 func TestManagerExpiryEvictionFastStopAndTLS(t *testing.T) {

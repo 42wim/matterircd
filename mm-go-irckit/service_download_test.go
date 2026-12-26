@@ -47,6 +47,9 @@ func TestDownloadCommandUnsupportedHelpDispatchAndNilBridge(t *testing.T) {
 	u.handleServiceBot(serviceMattermost, u, "download @@id 1 2")
 	assert.Contains(t, rc.take(), "download takes at most 2 arguments")
 
+	u.handleServiceBot(serviceMattermost, u, "download")
+	assert.Contains(t, rc.take(), "not supported by this service")
+
 	// Nil bridge returns cleanly without panicking.
 	u.eventLoopMutex.Lock()
 	u.setBridgeLocked(nil)
@@ -56,56 +59,79 @@ func TestDownloadCommandUnsupportedHelpDispatchAndNilBridge(t *testing.T) {
 }
 
 func newDownloadTestBridge(base *replayTestBridge, oversizedCalls *atomic.Int32) *mockAttachmentBridge {
+	listed := map[string][]bridge.AttachmentInfo{
+		"full-wa-id-1234567890": {
+			{
+				Index:       0,
+				Filename:    "photo.jpg",
+				ContentType: "image/jpeg",
+				Size:        2048,
+				URL:         "http://127.0.0.1:8080/media/tok1/photo.jpg",
+			},
+		},
+		"multi-sig-id-1234567890": {
+			{Index: 0, Filename: "one.txt", ContentType: "text/plain", Size: 0},
+			{Index: 1, Filename: "two.png", ContentType: "image/png", Size: 4096},
+		},
+		"huge-id": {
+			{Index: 0, Filename: "huge.bin", ContentType: "application/octet-stream", Size: 5 * 1024 * 1024},
+		},
+		"unknown-huge-id": {
+			{Index: 0, Filename: "surprise.bin", ContentType: "application/octet-stream", Size: 0},
+		},
+		"fallback-meta-id": {
+			{Index: 0, Filename: "listed-name.txt", ContentType: "text/plain", Size: 5},
+		},
+	}
+
+	type dlResult struct {
+		info bridge.AttachmentInfo
+		data []byte
+	}
+
+	downloads := map[string]map[int]dlResult{
+		"full-wa-id-1234567890": {
+			0: {info: listed["full-wa-id-1234567890"][0], data: []byte("jpeg-bytes")},
+		},
+		"multi-sig-id-1234567890": {
+			0: {info: bridge.AttachmentInfo{Index: 0, Filename: "one.txt", ContentType: "text/plain"}, data: []byte{}},
+			1: {info: bridge.AttachmentInfo{Index: 1, Filename: "two.png", ContentType: "image/png"}, data: []byte("png-2")},
+		},
+		"unknown-huge-id": {
+			0: {info: bridge.AttachmentInfo{Index: 0, Filename: "surprise.bin"}, data: make([]byte, 2*1024*1024)},
+		},
+		"fallback-meta-id": {
+			0: {info: bridge.AttachmentInfo{Index: 0}, data: []byte("hello")},
+		},
+	}
+
 	return &mockAttachmentBridge{
 		replayTestBridge: base,
 		listFn: func(_ context.Context, msgID string) ([]bridge.AttachmentInfo, error) {
-			switch msgID {
-			case "full-wa-id-1234567890":
-				return []bridge.AttachmentInfo{
-					{
-						Index:       0,
-						Filename:    "photo.jpg",
-						ContentType: "image/jpeg",
-						Size:        2048,
-						URL:         "http://127.0.0.1:8080/media/tok1/photo.jpg",
-					},
-				}, nil
-			case "multi-sig-id-1234567890":
-				return []bridge.AttachmentInfo{
-					{Index: 0, Filename: "one.txt", ContentType: "text/plain", Size: 0},
-					{Index: 1, Filename: "two.png", ContentType: "image/png", Size: 4096},
-				}, nil
-			case "huge-id":
-				return []bridge.AttachmentInfo{
-					{Index: 0, Filename: "huge.bin", ContentType: "application/octet-stream", Size: 5 * 1024 * 1024},
-				}, nil
-			case "expired-id":
+			if msgID == "expired-id" {
 				return nil, bridge.ErrAttachmentExpired
-			default:
-				return nil, bridge.ErrAttachmentNotFound
 			}
+
+			if infos, ok := listed[msgID]; ok {
+				return infos, nil
+			}
+
+			return nil, bridge.ErrAttachmentNotFound
 		},
 		downloadFn: func(_ context.Context, msgID string, index int) (bridge.AttachmentInfo, []byte, error) {
-			switch {
-			case msgID == "full-wa-id-1234567890" && index == 0:
-				return bridge.AttachmentInfo{
-					Index:       0,
-					Filename:    "photo.jpg",
-					ContentType: "image/jpeg",
-					Size:        2048,
-					URL:         "http://127.0.0.1:8080/media/tok1/photo.jpg",
-				}, []byte("jpeg-bytes"), nil
-			case msgID == "multi-sig-id-1234567890" && index == 0:
-				return bridge.AttachmentInfo{Index: 0, Filename: "one.txt", ContentType: "text/plain"}, []byte{}, nil
-			case msgID == "multi-sig-id-1234567890" && index == 1:
-				return bridge.AttachmentInfo{Index: 1, Filename: "two.png", ContentType: "image/png"}, []byte("png-2"), nil
-			case msgID == "huge-id":
+			if msgID == "huge-id" {
 				oversizedCalls.Add(1)
 
 				return bridge.AttachmentInfo{}, nil, nil
-			default:
-				return bridge.AttachmentInfo{}, nil, bridge.ErrAttachmentNotFound
 			}
+
+			if byIdx, ok := downloads[msgID]; ok {
+				if res, found := byIdx[index]; found {
+					return res.info, res.data, nil
+				}
+			}
+
+			return bridge.AttachmentInfo{}, nil, bridge.ErrAttachmentNotFound
 		},
 	}
 }
@@ -178,17 +204,38 @@ func TestDownloadCommandListSaveMultiAndZeroByte(t *testing.T) {
 		assert.Contains(t, rc.take(), "invalid attachment index")
 	}
 
-	// DOWNLOAD <id> all saves both files, reporting "0 Bytes" for empty file.
+	// Valid single numeric selector ("2") saves only attachment #2.
+	downloadAttachmentCmd(u, u, []string{"@@multi", "2"}, serviceSignal)
+
+	out = rc.take()
+	assert.Contains(t, out, "Saved attachment [2]")
+	assert.Contains(t, out, "two.png")
+
+	// DOWNLOAD <id> all saves both files (collision-renaming two.png -> two-1.png) and reports "0 Bytes" for empty file.
 	downloadAttachmentCmd(u, u, []string{"@@multi", "all"}, serviceSignal)
 
 	out = rc.take()
-	assert.True(t, strings.Contains(out, "one.txt") && strings.Contains(out, "two.png"))
+	assert.True(t, strings.Contains(out, "one.txt") && strings.Contains(out, "two-1.png"))
 	assert.Contains(t, out, "0 Bytes")
 
 	// Declared oversized attachment is rejected BEFORE invoking DownloadAttachment.
 	downloadAttachmentCmd(u, u, []string{"huge-id"}, serviceSignal)
 	assert.Contains(t, rc.take(), "media.MaxSize")
 	assert.Equal(t, int32(0), oversizedCalls.Load())
+
+	// Unknown-size payload exceeding MaxSize is rejected after download without saving to disk.
+	downloadAttachmentCmd(u, u, []string{"unknown-huge-id"}, serviceSignal)
+	assert.Contains(t, rc.take(), "media.MaxSize")
+
+	_, surpriseStatErr := os.Stat(filepath.Join(dlDir, "surprise.bin"))
+	assert.True(t, os.IsNotExist(surpriseStatErr))
+
+	// Empty metadata from DownloadAttachment falls back to listed Filename and ContentType.
+	downloadAttachmentCmd(u, u, []string{"fallback-meta-id"}, serviceSignal)
+
+	out = rc.take()
+	assert.Contains(t, out, "listed-name.txt")
+	assert.Contains(t, out, "text/plain")
 
 	// Expired attachment error is formatted cleanly.
 	downloadAttachmentCmd(u, u, []string{"expired-id"}, serviceSignal)
@@ -300,13 +347,14 @@ func TestDownloadCommandCanceledOnLogoutAndDetailsFiles(t *testing.T) {
 
 	<-started
 
+	// Match production logoutFrom() order: sessionCancel() runs BEFORE u.setBridgeLocked(nil).
+	sessionCancel()
+	<-canceled
+	<-done
+
 	u.eventLoopMutex.Lock()
 	u.setBridgeLocked(nil)
 	u.eventLoopMutex.Unlock()
-	sessionCancel()
-
-	<-canceled
-	<-done
 
 	assert.Empty(t, rc.take())
 

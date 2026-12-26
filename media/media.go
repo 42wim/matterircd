@@ -114,8 +114,9 @@ func NewManager(log *logrus.Entry) *Manager {
 	}
 }
 
-// Configure updates registry limits and enabled state without binding a network
-// listener (useful for httptest-based tests and internal ApplyConfig).
+// Configure updates registry limits and enabled state without binding a new
+// network listener (useful for httptest-based tests). When disabling, any
+// previously started listener is also shut down cleanly.
 func (m *Manager) Configure(mc config.MediaConfig) {
 	m.srvMu.Lock()
 	defer m.srvMu.Unlock()
@@ -125,6 +126,7 @@ func (m *Manager) Configure(mc config.MediaConfig) {
 	m.mu.Unlock()
 
 	if !mc.Enabled {
+		m.stopListenerOnlyLocked()
 		m.wg.Wait()
 	}
 }
@@ -624,7 +626,12 @@ func (m *Manager) startDownloadLocked(ce *cachedEntry) *inFlightDownload {
 		}
 	}
 
-	dlCtx, cancel := context.WithTimeout(parentCtx, downloadTimeout)
+	timeout := downloadTimeout
+	if remaining := time.Until(ce.expiresAt); remaining < timeout {
+		timeout = max(remaining, 0)
+	}
+
+	dlCtx, cancel := context.WithTimeout(parentCtx, timeout)
 	inflight := &inFlightDownload{
 		done:   make(chan struct{}),
 		cancel: cancel,

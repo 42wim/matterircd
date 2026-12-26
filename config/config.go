@@ -1231,6 +1231,15 @@ func Load(cfgfile string, flags *pflag.FlagSet) (*Config, error) {
 	// use environment variables
 	v.AutomaticEnv()
 
+	// Bind snake_case env aliases for multi-word [media] keys so they override
+	// PascalCase TOML keys under standard Viper env-over-config precedence.
+	_ = v.BindEnv("media.BaseURL", "MATTERIRCD_MEDIA_BASE_URL", "MATTERIRCD_MEDIA_BASEURL")
+	_ = v.BindEnv("media.MaxSize", "MATTERIRCD_MEDIA_MAX_SIZE", "MATTERIRCD_MEDIA_MAXSIZE")
+	_ = v.BindEnv("media.MaxCacheEntries", "MATTERIRCD_MEDIA_MAX_CACHE_ENTRIES", "MATTERIRCD_MEDIA_MAXCACHEENTRIES")
+	_ = v.BindEnv("media.MaxCacheBytes", "MATTERIRCD_MEDIA_MAX_CACHE_BYTES", "MATTERIRCD_MEDIA_MAXCACHEBYTES")
+	_ = v.BindEnv("media.TLSCert", "MATTERIRCD_MEDIA_TLS_CERT", "MATTERIRCD_MEDIA_TLSCERT")
+	_ = v.BindEnv("media.TLSKey", "MATTERIRCD_MEDIA_TLS_KEY", "MATTERIRCD_MEDIA_TLSKEY")
+
 	setDefaults(v)
 
 	c := &Config{

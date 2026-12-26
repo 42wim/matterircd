@@ -163,6 +163,8 @@ func (m *Manager) handleUnexpectedServeExit(s *http.Server, serveErr error) {
 	m.mu.Lock()
 	m.disableLocked()
 	m.mu.Unlock()
+
+	_ = s.Close()
 }
 
 // Stop shuts down the HTTP server, cancels active downloads, and clears all cached data.

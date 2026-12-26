@@ -131,12 +131,13 @@ tls_key = "/etc/ssl/snake.key"
 	assert.Equal(t, int64(DefaultMediaMaxSize), mc.MaxSize)
 	assert.Equal(t, DefaultMediaMaxCacheEntries, mc.MaxCacheEntries)
 
-	// Environment variable override works when keys are not set by SetDefault.
+	// Environment variable overrides take precedence over PascalCase TOML keys.
 	t.Setenv("MATTERIRCD_MEDIA_MAX_SIZE", "8MB")
 	t.Setenv("MATTERIRCD_MEDIA_MAX_CACHE_ENTRIES", "64")
+	t.Setenv("MATTERIRCD_MEDIA_BASE_URL", "https://env.example.com/")
 
 	envCfgPath := filepath.Join(dir, "env.toml")
-	writeTestFile(t, envCfgPath, "")
+	writeTestFile(t, envCfgPath, "[media]\nMaxSize = \"50MB\"\nMaxCacheEntries = 512\nBaseURL = \"https://toml.example.com\"\n")
 
 	envCfg, err := Load(envCfgPath, pflag.NewFlagSet("test", pflag.ContinueOnError))
 	if err != nil {
@@ -145,6 +146,7 @@ tls_key = "/etc/ssl/snake.key"
 
 	assert.Equal(t, int64(8*1024*1024), envCfg.Media().MaxSize)
 	assert.Equal(t, 64, envCfg.Media().MaxCacheEntries)
+	assert.Equal(t, "https://env.example.com", envCfg.Media().BaseURL)
 }
 
 func TestParseByteSize(t *testing.T) {

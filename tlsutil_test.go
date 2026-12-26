@@ -64,6 +64,27 @@ func TestKeypairReloaderLoadAndClose(t *testing.T) {
 		t.Fatalf("GetCertificateFunc() = (%v, %v), want non-nil cert", cert, err)
 	}
 
+	// maybeReload succeeds on valid keypair and preserves existing cert on invalid files.
+	err = kpr.maybeReload()
+	if err != nil {
+		t.Fatalf("maybeReload() unexpected error: %v", err)
+	}
+
+	err = os.WriteFile(certPath, []byte("corrupt-pem"), 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	err = kpr.maybeReload()
+	if err == nil {
+		t.Fatal("expected maybeReload() to fail on corrupt cert")
+	}
+
+	keptCert, err := kpr.GetCertificateFunc()(nil)
+	if err != nil || keptCert == nil {
+		t.Fatalf("expected previous cert preserved after failed reload, got (%v, %v)", keptCert, err)
+	}
+
 	// Close is safe and idempotent.
 	kpr.Close()
 	kpr.Close()

@@ -85,6 +85,10 @@ func downloadAttachmentCmd(u *User, toUser *User, args []string, service string)
 	downloadSelectedAttachmentsCmd(u, toUser, br, dl, postID, args[0], selector)
 }
 
+func isDownloadSessionClosed(u *User, br bridge.Bridger, ctx context.Context) bool {
+	return u.currentBridge() != br || errors.Is(ctx.Err(), context.Canceled)
+}
+
 func downloadSelectedAttachmentsCmd(
 	u *User,
 	toUser *User,
@@ -97,12 +101,16 @@ func downloadSelectedAttachmentsCmd(
 
 	infos, err := dl.ListAttachments(dlCtx, postID)
 	if err != nil {
-		if u.currentBridge() != br {
+		if isDownloadSessionClosed(u, br, dlCtx) {
 			return
 		}
 
 		u.MsgUser(toUser, formatAttachmentError(err))
 
+		return
+	}
+
+	if isDownloadSessionClosed(u, br, dlCtx) {
 		return
 	}
 
@@ -150,12 +158,16 @@ func downloadListCmd(u *User, toUser *User, br bridge.Bridger, dl bridge.Attachm
 
 	infos, err := dl.ListAttachments(dlCtx, postID)
 	if err != nil {
-		if u.currentBridge() != br {
+		if isDownloadSessionClosed(u, br, dlCtx) {
 			return
 		}
 
 		u.MsgUser(toUser, formatAttachmentError(err))
 
+		return
+	}
+
+	if isDownloadSessionClosed(u, br, dlCtx) {
 		return
 	}
 
@@ -289,7 +301,7 @@ func saveSingleAttachment(
 
 	info, data, err := dl.DownloadAttachment(ctx, postID, idx)
 	if err != nil {
-		if u.currentBridge() != br {
+		if isDownloadSessionClosed(u, br, ctx) {
 			return false
 		}
 
@@ -298,7 +310,14 @@ func saveSingleAttachment(
 		return ctx.Err() == nil
 	}
 
-	if u.currentBridge() != br || ctx.Err() != nil {
+	if isDownloadSessionClosed(u, br, ctx) {
+		return false
+	}
+
+	ctxErr := ctx.Err()
+	if ctxErr != nil {
+		u.MsgUser(toUser, fmt.Sprintf("attachment [%d]: %s", idx+1, formatAttachmentError(ctxErr)))
+
 		return false
 	}
 
@@ -308,21 +327,42 @@ func saveSingleAttachment(
 		return true
 	}
 
-	savedPath, err := media.SaveFile(mediaCfg.Dir, info.Filename, info.ContentType, data)
+	writeAttachmentToDisk(u, toUser, mediaCfg, listed, info, data, idx)
+
+	return true
+}
+
+func writeAttachmentToDisk(
+	u *User,
+	toUser *User,
+	mediaCfg *config.MediaConfig,
+	listed, info bridge.AttachmentInfo,
+	data []byte,
+	idx int,
+) {
+	filename := info.Filename
+	if filename == "" {
+		filename = listed.Filename
+	}
+
+	contentType := info.ContentType
+	if contentType == "" {
+		contentType = listed.ContentType
+	}
+
+	savedPath, err := media.SaveFile(mediaCfg.Dir, filename, contentType, data)
 	if err != nil {
 		u.MsgUser(toUser, fmt.Sprintf("attachment [%d]: failed to save file: %s", idx+1, err.Error()))
 
-		return true
+		return
 	}
 
-	meta := formatSavedMeta(info.ContentType, int64(len(data)))
+	meta := formatSavedMeta(contentType, int64(len(data)))
 	u.MsgUser(toUser, fmt.Sprintf("Saved attachment [%d] to %s (%s)", idx+1, savedPath, meta))
 
 	if info.URL != "" {
 		u.MsgUser(toUser, "URL: "+info.URL)
 	}
-
-	return true
 }
 
 func formatAttachmentListLine(pos int, info bridge.AttachmentInfo, fc *config.FormatterConfig) string {
