@@ -48,7 +48,7 @@ func doMatrixMediaGet(t *testing.T, rawURL string) (int, http.Header, []byte) {
 	return resp.StatusCode, resp.Header.Clone(), body
 }
 
-func newTestMediaManager(t *testing.T, maxSize int64) (*media.Manager, string) {
+func newTestMediaManager(t *testing.T) (*media.Manager, string) {
 	t.Helper()
 
 	mgr := media.NewManager(nil)
@@ -57,15 +57,11 @@ func newTestMediaManager(t *testing.T, maxSize int64) (*media.Manager, string) {
 	ts := httptest.NewServer(mgr)
 	t.Cleanup(ts.Close)
 
-	if maxSize <= 0 {
-		maxSize = 1024 * 1024
-	}
-
 	mgr.Configure(config.MediaConfig{
 		Enabled:         true,
 		BaseURL:         ts.URL,
 		TTL:             time.Hour,
-		MaxSize:         maxSize,
+		MaxSize:         1024 * 1024,
 		MaxCacheEntries: 32,
 		MaxCacheBytes:   4 * 1024 * 1024,
 	})
@@ -90,7 +86,7 @@ func newTestEncryptedFile(t *testing.T, mxc id.ContentURIString, plaintext []byt
 }
 
 func TestMatrixEncryptedFileHTTPProxyTokenReuseAndDownload(t *testing.T) {
-	mgr, baseURL := newTestMediaManager(t, 1024*1024)
+	mgr, baseURL := newTestMediaManager(t)
 
 	plaintext := []byte("\x89PNG\r\n\x1a\nsecret-matrix-e2ee-image")
 	mxc := id.ContentURIString("mxc://example.org/enc123")
@@ -235,7 +231,7 @@ func TestMatrixEncryptedFileDisabledServerFallbackAndUnencryptedNoProxy(t *testi
 
 	// Even with media server enabled, unencrypted Matrix files keep PublicLink (ProxyOverHTTP=false)
 	// while DownloadAttachment still fetches via Download.
-	enabledMgr, baseURL := newTestMediaManager(t, 1024*1024)
+	enabledMgr, baseURL := newTestMediaManager(t)
 	m.SetMediaRegistrar(enabledMgr)
 
 	plainFile := m.fileFromMessage(&matrixclient.Message{
@@ -276,7 +272,7 @@ func TestMatrixRedactionAndLogoutRevokeMediaTokens(t *testing.T) {
 	m.editEventIDs, _ = lru.New[id.EventID, id.EventID](16)
 	m.latestEditIDs, _ = lru.New[id.EventID, id.EventID](16)
 
-	mgr, _ := newTestMediaManager(t, 1024*1024)
+	mgr, _ := newTestMediaManager(t)
 	m.SetMediaRegistrar(mgr)
 
 	plaintext := []byte("secret-bytes")
@@ -579,5 +575,217 @@ func TestMatrixLogoutCancelsInFlightDownload(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("in-flight download did not unblock on Logout")
+	}
+}
+
+func TestMatrixModifyPostDeleteRevokesAttachment(t *testing.T) {
+	syncPayload := map[string]any{
+		"next_batch": "s1",
+		"rooms": map[string]any{
+			"join": map[string]any{
+				"!room1:example.org": map[string]any{},
+			},
+		},
+	}
+
+	var redactCalled atomic.Bool
+
+	m, cleanup := newTestMatrixWithSync(t, syncPayload, func(w http.ResponseWriter, r *http.Request) bool {
+		if r.Method == http.MethodPut && strings.HasPrefix(r.URL.Path, "/_matrix/client/v3/rooms/!room1:example.org/redact/$delMe/") {
+			redactCalled.Store(true)
+
+			_, _ = w.Write([]byte(`{"event_id":"$redaction1"}`))
+
+			return true
+		}
+
+		return false
+	})
+	defer cleanup()
+
+	mgr, baseURL := newTestMediaManager(t)
+	m.SetMediaRegistrar(mgr)
+
+	plaintext := []byte("delete-me-secret")
+	encInfo, ct := newTestEncryptedFile(t, "mxc://example.org/delme", plaintext)
+	m.downloadEncryptedFn = func(_ context.Context, ef *event.EncryptedFileInfo) ([]byte, error) {
+		buf := append([]byte(nil), ct...)
+
+		err := ef.DecryptInPlace(buf)
+		if err != nil {
+			return nil, err
+		}
+
+		return buf, nil
+	}
+
+	m.msgRoomCache.Add("$delMe", "!room1:example.org")
+
+	f := m.fileFromMessage(&matrixclient.Message{
+		EventID:  "$delMe",
+		FileName: "secret.txt",
+		File:     encInfo,
+		Info:     &event.FileInfo{MimeType: "text/plain", Size: len(plaintext)},
+	})
+	if f == nil || !strings.HasPrefix(f.URL, baseURL+"/media/") {
+		t.Fatalf("expected HTTP media URL, got %+v", f)
+	}
+
+	// Empty eventID must not mint an untrackable HTTP token.
+	emptyEvFile := m.fileFromMessage(&matrixclient.Message{
+		EventID:  "",
+		FileName: "no-id.txt",
+		File:     encInfo,
+		Info:     &event.FileInfo{MimeType: "text/plain", Size: len(plaintext)},
+	})
+	if emptyEvFile == nil {
+		t.Fatal("expected bridge.File fallback for empty eventID")
+	}
+
+	assert.Equal(t, m.mc.PublicLink(encInfo.URL), emptyEvFile.URL)
+
+	err := m.ModifyPost(context.Background(), "$delMe", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	assert.True(t, redactCalled.Load())
+
+	status, _, _ := doMatrixMediaGet(t, f.URL)
+	assert.Equal(t, http.StatusNotFound, status)
+
+	_, err = m.ListAttachments(context.Background(), "$delMe")
+	if !errors.Is(err, bridge.ErrAttachmentNotFound) {
+		t.Fatalf("expected ErrAttachmentNotFound after ModifyPost delete, got %v", err)
+	}
+}
+
+func TestMatrixHydrateEncryptedRoomOfFallbackAndRedactedSkips(t *testing.T) {
+	plaintext := []byte("hydrated-encrypted-payload")
+	mxc := id.ContentURIString("mxc://example.org/encRest1")
+	encInfo, ciphertext := newTestEncryptedFile(t, mxc, plaintext)
+
+	syncPayload := map[string]any{
+		"next_batch": "s1",
+		"rooms": map[string]any{
+			"join": map[string]any{
+				"!room1:example.org": map[string]any{},
+			},
+		},
+	}
+
+	m, cleanup := newTestMatrixWithSync(t, syncPayload, func(w http.ResponseWriter, r *http.Request) bool {
+		switch r.URL.Path {
+		case "/_matrix/client/v3/rooms/!room1:example.org/event/$encCold":
+			raw, err := json.Marshal(map[string]any{
+				"type":             "m.room.message",
+				"event_id":         "$encCold",
+				"room_id":          "!room1:example.org",
+				"sender":           "@bob:example.org",
+				"origin_server_ts": 1700000000000,
+				"content": map[string]any{
+					"msgtype":  "m.file",
+					"body":     "cipher.bin",
+					"filename": "cipher.bin",
+					"file":     encInfo,
+					"info": map[string]any{
+						"mimetype": "application/octet-stream",
+						"size":     len(plaintext),
+					},
+				},
+			})
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusInternalServerError)
+
+				return true
+			}
+
+			_, _ = w.Write(raw)
+
+			return true
+		case "/_matrix/client/v3/rooms/!room1:example.org/event/$redactedRest":
+			raw, err := json.Marshal(map[string]any{
+				"type":             "m.room.message",
+				"event_id":         "$redactedRest",
+				"room_id":          "!room1:example.org",
+				"sender":           "@bob:example.org",
+				"origin_server_ts": 1700000000001,
+				"content": map[string]any{
+					"msgtype": "m.file",
+					"body":    "stale.txt",
+					"url":     "mxc://example.org/stale",
+				},
+				"unsigned": map[string]any{
+					"redacted_because": map[string]any{
+						"type":     "m.room.redaction",
+						"event_id": "$red1",
+					},
+				},
+			})
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusInternalServerError)
+
+				return true
+			}
+
+			_, _ = w.Write(raw)
+
+			return true
+		case "/_matrix/client/v3/rooms/!room1:example.org/event/$undecryptable":
+			_, _ = w.Write([]byte(`{"type":"m.room.encrypted","event_id":"$undecryptable","room_id":"!room1:example.org","sender":"@bob:example.org","content":{}}`))
+
+			return true
+		case "/_matrix/client/v1/media/download/example.org/encRest1":
+			w.Header().Set("Content-Type", "application/octet-stream")
+			_, _ = w.Write(ciphertext)
+
+			return true
+		default:
+			return false
+		}
+	})
+	defer cleanup()
+
+	mgr, baseURL := newTestMediaManager(t)
+	m.SetMediaRegistrar(mgr)
+
+	// msgRoomCache is intentionally cold: roomOf must locate $encCold in !room1:example.org,
+	// hydrate the encrypted attachment, mint an HTTP URL, and serve decrypted bytes.
+	infos, err := m.ListAttachments(context.Background(), "$encCold")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if len(infos) != 1 {
+		t.Fatalf("expected 1 hydrated encrypted attachment, got %d", len(infos))
+	}
+
+	assert.Equal(t, "cipher.bin", infos[0].Filename)
+	assert.True(t, strings.HasPrefix(infos[0].URL, baseURL+"/media/"), "got URL %q", infos[0].URL)
+
+	status, _, body := doMatrixMediaGet(t, infos[0].URL)
+	assert.Equal(t, http.StatusOK, status)
+	assert.Equal(t, plaintext, body)
+
+	_, got, err := m.DownloadAttachment(context.Background(), "encCold", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	assert.Equal(t, plaintext, got)
+
+	// Redacted events and undecryptable m.room.encrypted events must not hydrate.
+	m.msgRoomCache.Add("$redactedRest", "!room1:example.org")
+
+	_, err = m.ListAttachments(context.Background(), "$redactedRest")
+	if !errors.Is(err, bridge.ErrAttachmentNotFound) {
+		t.Fatalf("expected ErrAttachmentNotFound for redacted event, got %v", err)
+	}
+
+	m.msgRoomCache.Add("$undecryptable", "!room1:example.org")
+
+	_, err = m.ListAttachments(context.Background(), "$undecryptable")
+	if !errors.Is(err, bridge.ErrAttachmentNotFound) {
+		t.Fatalf("expected ErrAttachmentNotFound for undecryptable event, got %v", err)
 	}
 }

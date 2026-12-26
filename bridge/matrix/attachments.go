@@ -127,7 +127,8 @@ func (m *Matrix) registerAttachment(
 	mxc id.ContentURIString,
 	encFile *event.EncryptedFileInfo,
 ) string {
-	if m.ctx != nil && m.ctx.Err() != nil {
+	// Skip untrackable registrations when eventID is empty or the bridge is logged out.
+	if eventID == "" || (m.ctx != nil && m.ctx.Err() != nil) {
 		if m.mc != nil {
 			return m.mc.PublicLink(mxc)
 		}
@@ -156,7 +157,7 @@ func (m *Matrix) registerAttachment(
 	)
 
 	if m.ctx != nil && m.ctx.Err() != nil {
-		m.attachmentStore().RevokeMessage(eventID.String())
+		m.attachmentStore().Purge()
 
 		if m.mc != nil {
 			return m.mc.PublicLink(mxc)
@@ -189,12 +190,15 @@ func (m *Matrix) lookupAttachmentEvent(ctx context.Context, eventID id.EventID) 
 		return nil
 	}
 
-	roomID, found := m.msgRoomCache.Get(eventID)
+	lookupCtx, stop := m.bindBridgeContext(ctx)
+	defer stop()
+
+	roomID, found := m.roomOf(lookupCtx, eventID.String())
 	if !found || roomID == "" {
 		return nil
 	}
 
-	fetched, err := m.mc.Event(ctx, roomID, eventID)
+	fetched, err := m.mc.Event(lookupCtx, roomID, eventID)
 	if err != nil {
 		return nil
 	}
