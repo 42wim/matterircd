@@ -25,6 +25,7 @@ const (
 	channelTypePublic = "O"
 	channelTypeGroup  = "G"
 
+	eventPostEdited  = "post_edited"
 	eventPostDeleted = "post_deleted"
 
 	emotionLike      = "like"
@@ -182,7 +183,7 @@ func (m *MSTeams) handlePostEdited(msg *msteamsclient.Message) {
 
 	m.ensureConversationSynced(m.ctx, post.ConversationID)
 
-	ev := m.chatMessageToEvent(m.ctx, post, "post_edited")
+	ev := m.chatMessageToEvent(m.ctx, post, eventPostEdited)
 	if ev != nil {
 		m.sendEvent(ev)
 	}
@@ -581,7 +582,7 @@ func effectivePostCreateAt(post *msteamsclient.ChatMessage, eventKind string) in
 	}
 
 	switch eventKind {
-	case "posted", "post_edited", eventPostDeleted, "file_event":
+	case "posted", eventPostEdited, eventPostDeleted, "file_event":
 		if eventKind == eventPostDeleted && post.DeleteAt > 0 {
 			return post.DeleteAt
 		}
@@ -669,7 +670,7 @@ func (m *MSTeams) formatIncomingText(ctx context.Context, post *msteamsclient.Ch
 	}
 
 	switch eventKind {
-	case "post_edited":
+	case eventPostEdited:
 		text = utils.AppendMessageSuffix(text, utils.FormatActionSuffix(utils.SuffixEdited, useUnicode))
 	case eventPostDeleted:
 		text = utils.AppendMessageSuffix(text, utils.FormatActionSuffix(utils.SuffixDeleted, useUnicode))
@@ -1145,11 +1146,12 @@ func (m *MSTeams) cachedIRCChannelName(convID string, conv *msteamsclient.Conver
 }
 
 func (m *MSTeams) isDMConversation(convID string) bool {
-	if convID == "" || strings.HasPrefix(convID, "#") {
+	trimmed := strings.TrimSpace(convID)
+	if trimmed == "" || strings.HasPrefix(trimmed, "#") {
 		return false
 	}
 
-	if convID == "48:notes" || strings.HasSuffix(convID, "@unq.gbl.spaces") {
+	if trimmed == "48:notes" || strings.HasSuffix(trimmed, "@unq.gbl.spaces") {
 		return true
 	}
 
@@ -1157,7 +1159,7 @@ func (m *MSTeams) isDMConversation(convID string) bool {
 		return false
 	}
 
-	conv := m.mc.GetChannel(convID)
+	conv := m.mc.GetChannel(trimmed)
 	if conv == nil {
 		return false
 	}

@@ -34,6 +34,8 @@ const (
 	lastSentSummaryLen   = 90
 )
 
+var errPostNotInChannel = errors.New("post does not belong to channel")
+
 // CachedPost stores parent summary context matching bridge/mattermost.CachedPost.
 type CachedPost struct {
 	RootID     string
@@ -755,11 +757,12 @@ func (m *MSTeams) List(_ context.Context) (map[string]string, error) {
 func (m *MSTeams) Part(ctx context.Context, channel string) error {
 	convID := m.conversationIDByName(channel)
 	if convID == "" {
-		if strings.HasPrefix(strings.TrimSpace(channel), "#") {
+		trimmed := strings.TrimSpace(channel)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
 			return fmt.Errorf("channel %s not found", channel)
 		}
 
-		convID = channel
+		convID = trimmed
 	}
 
 	if m.isDMConversation(convID) {
@@ -848,10 +851,10 @@ func (m *MSTeams) resolveRootMessageID(ctx context.Context, convID, rawID string
 }
 
 func (m *MSTeams) MsgChannelThread(ctx context.Context, channelID, parentID, text string) (string, error) {
-	rawParentID, ok := m.resolveRawIDInChannel(channelID, parentID)
-	if !ok {
-		if parentID != "" && m.isForeignPostID(channelID, parentID) {
-			return "", fmt.Errorf("post %s does not belong to channel %s", parentID, channelID)
+	_, rawParentID, err := m.resolveChannelPostID(channelID, parentID)
+	if err != nil {
+		if errors.Is(err, errPostNotInChannel) {
+			return "", err
 		}
 
 		rawParentID = parentID
@@ -878,40 +881,6 @@ func (m *MSTeams) MsgChannelThread(ctx context.Context, channelID, parentID, tex
 	return encoded, nil
 }
 
-func (m *MSTeams) resolveRawIDInChannel(channelID, postID string) (string, bool) {
-	if convID, rawID, ok := m.resolvePostID(postID); ok {
-		if channelID != "" && convID != channelID {
-			return "", false
-		}
-
-		return rawID, true
-	}
-
-	if channelID != "" {
-		if decodedID, fp, ok := decodeTeamsID(postID); ok && fp == convFingerprint(channelID) {
-			return decodedID, true
-		}
-	}
-
-	return "", false
-}
-
-func (m *MSTeams) isForeignPostID(channelID, postID string) bool {
-	if channelID == "" || postID == "" {
-		return false
-	}
-
-	if convID, _, ok := m.resolvePostID(postID); ok {
-		return convID != channelID
-	}
-
-	if _, fp, ok := decodeTeamsID(postID); ok {
-		return fp != convFingerprint(channelID)
-	}
-
-	return false
-}
-
 func (m *MSTeams) MsgUserQuote(ctx context.Context, userID, threadID, quotedPostID string, threaded bool, text string) (string, string, error) {
 	convID, err := m.mc.GetOrCreateDM(ctx, userID)
 	if err != nil {
@@ -926,7 +895,7 @@ func (m *MSTeams) MsgUserQuote(ctx context.Context, userID, threadID, quotedPost
 func (m *MSTeams) resolveChannelPostID(channelID, postID string) (string, string, error) {
 	if convID, rawMsgID, ok := m.resolvePostID(postID); ok {
 		if channelID != "" && convID != channelID {
-			return "", "", fmt.Errorf("post %s does not belong to channel %s", postID, channelID)
+			return "", "", fmt.Errorf("%w: %s not in %s", errPostNotInChannel, postID, channelID)
 		}
 
 		return convID, rawMsgID, nil
@@ -935,7 +904,7 @@ func (m *MSTeams) resolveChannelPostID(channelID, postID string) (string, string
 	if channelID != "" {
 		if decodedID, fp, ok := decodeTeamsID(postID); ok {
 			if fp != convFingerprint(channelID) {
-				return "", "", fmt.Errorf("post %s does not belong to channel %s", postID, channelID)
+				return "", "", fmt.Errorf("%w: %s not in %s", errPostNotInChannel, postID, channelID)
 			}
 
 			return channelID, decodedID, nil
@@ -953,12 +922,12 @@ func (m *MSTeams) resolveQuoteRootID(ctx context.Context, channelID, threadID, q
 	rawRootID := rawQuotedID
 
 	if threadID != "" && threadID != quotedPostID {
-		decodedThreadID, found := m.resolveRawIDInChannel(channelID, threadID)
-		if !found && m.isForeignPostID(channelID, threadID) {
-			return "", fmt.Errorf("post %s does not belong to channel %s", threadID, channelID)
-		}
-
-		if found {
+		_, decodedThreadID, err := m.resolveChannelPostID(channelID, threadID)
+		if err != nil {
+			if errors.Is(err, errPostNotInChannel) {
+				return "", err
+			}
+		} else {
 			rawRootID = decodedThreadID
 		}
 	}

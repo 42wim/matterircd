@@ -1864,6 +1864,7 @@ func TestMSTeamsCrossConversationQuoteAndThreadRejected(t *testing.T) {
 
 	uncachedForeignEnc := encodeTeamsID(convUnknown, msgID)
 	dmURL := "https://teams.microsoft.com/l/message/" + convDM + "/" + msgID
+	pubValidEnc := encodeTeamsID(convPub, msgID)
 
 	for _, foreignID := range []string{dmEnc, uncachedForeignEnc, dmURL} {
 		_, err = m.GetPost(t.Context(), convPub, foreignID)
@@ -1874,6 +1875,11 @@ func TestMSTeamsCrossConversationQuoteAndThreadRejected(t *testing.T) {
 		_, _, err = m.MsgChannelQuote(t.Context(), convPub, "", foreignID, true, "leak?")
 		if err == nil {
 			t.Fatalf("MsgChannelQuote must reject foreign ID %s", foreignID)
+		}
+
+		_, _, err = m.MsgChannelQuote(t.Context(), convPub, foreignID, pubValidEnc, true, "foreign thread?")
+		if err == nil {
+			t.Fatalf("MsgChannelQuote must reject foreign threadID %s", foreignID)
 		}
 
 		_, err = m.MsgChannelThread(t.Context(), convPub, foreignID, "hijack?")
@@ -2022,6 +2028,35 @@ func TestMSTeamsModifyAndDeleteLastSentAndReplyParentPreserved(t *testing.T) {
 
 	assert.Empty(t, m.GetLastSentMsgs())
 
+	// MsgChannelQuote caches the quoted root in msgParentCache for both threaded channel and chat quotes.
+	quotedEnc, quotedRoot, err := m.MsgChannelQuote(t.Context(), convID, "", rootEnc, true, "channel quote")
+	if err != nil {
+		t.Fatalf("MsgChannelQuote(threaded) failed: %v", err)
+	}
+
+	assert.Equal(t, rootEnc, quotedRoot)
+
+	cachedQuote, ok := parentCache.Get(quotedEnc)
+	assert.True(t, ok)
+	assert.Equal(t, rootEnc, cachedQuote.RootID)
+	assert.Contains(t, m.GetLastSentMsgs(), "[@@"+quotedEnc+"] channel quote")
+
+	const chatConvID = "19:group-quote@thread.v2"
+
+	chatTargetEnc := encodeTeamsID(chatConvID, rootID)
+	m.rememberMessageConv(chatTargetEnc, chatConvID)
+
+	chatQuoteEnc, chatQuoteRoot, err := m.MsgChannelQuote(t.Context(), chatConvID, "", chatTargetEnc, false, "chat quote")
+	if err != nil {
+		t.Fatalf("MsgChannelQuote(chat) failed: %v", err)
+	}
+
+	assert.Empty(t, chatQuoteRoot)
+
+	cachedChatQuote, ok := parentCache.Get(chatQuoteEnc)
+	assert.True(t, ok)
+	assert.Equal(t, chatTargetEnc, cachedChatQuote.RootID)
+
 	// Peer deleted reply with empty body/author/root restores all three from msgParentCache and evicts LASTSENT.
 	peerReplyEnc := encodeTeamsID(convID, "1700000000300")
 	parentCache.Add(peerReplyEnc, CachedPost{
@@ -2146,9 +2181,10 @@ func TestMSTeamsChannelLookupRejectsExplicitHashDMAndSelfNote(t *testing.T) {
 	}
 	m.rebuildNames()
 
-	// IsDMChannelName rejects #-prefixed DM IDs while still accepting bare DM IDs.
+	// IsDMChannelName rejects #-prefixed (including leading-whitespace) DM IDs while still accepting bare DM IDs.
 	assert.True(t, m.IsDMChannelName(dmUnqID))
 	assert.False(t, m.IsDMChannelName("#"+dmUnqID))
+	assert.False(t, m.IsDMChannelName(" #"+dmUnqID))
 	assert.True(t, m.IsDMChannelName(selfNote))
 	assert.False(t, m.IsDMChannelName("#"+selfNote))
 	assert.True(t, m.IsDMChannelName(dmV2ID))
@@ -2164,7 +2200,8 @@ func TestMSTeamsChannelLookupRejectsExplicitHashDMAndSelfNote(t *testing.T) {
 	assert.Equal(t, dmUnqID, m.GetChannelID(t.Context(), dmUnqID, ""))
 	assert.Equal(t, chanID, m.GetChannelID(t.Context(), "#general", ""))
 
-	// Join and Part must reject DM and SelfNote conversations (with or without #).
+	// Join and Part must reject DM and SelfNote conversations (with or without #),
+	// and Part must reject empty/whitespace targets even when PartFake is enabled.
 	for _, target := range []string{"#" + selfNote, selfNote, "#" + dmUnqID, dmUnqID, "#" + dmV2ID, dmV2ID} {
 		_, _, err = m.Join(t.Context(), target)
 		if err == nil {
@@ -2176,6 +2213,34 @@ func TestMSTeamsChannelLookupRejectsExplicitHashDMAndSelfNote(t *testing.T) {
 			t.Fatalf("Part must reject DM/SelfNote %s", target)
 		}
 	}
+
+	for _, emptyTarget := range []string{"", "   "} {
+		err = m.Part(t.Context(), emptyTarget)
+		if err == nil {
+			t.Fatalf("Part must reject empty target %q", emptyTarget)
+		}
+	}
+
+	partFakePath := filepath.Join(t.TempDir(), "partfake.toml")
+
+	err = os.WriteFile(partFakePath, []byte("[msteams]\nPartFake = true\n"), 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	partFakeCfg, err := config.Load(partFakePath, pflag.NewFlagSet("test", pflag.ContinueOnError))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	m.cfg = partFakeCfg
+
+	err = m.Part(t.Context(), "")
+	if err == nil {
+		t.Fatal("Part(\"\") must return an error even when PartFake is true")
+	}
+
+	m.cfg = cfg
 
 	gotID, _, err := m.Join(t.Context(), "#general")
 	if err != nil {

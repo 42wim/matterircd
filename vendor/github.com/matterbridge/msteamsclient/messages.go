@@ -318,7 +318,6 @@ func (c *Client) EditMessage(ctx context.Context, conversationID, messageID, tex
 			cp := *cached
 			cp.ContentHTML = htmlContent
 			cp.ContentText = text
-			cp.EditAt = time.Now().UnixMilli()
 			c.postCache.Add(key, &cp)
 		}
 	}

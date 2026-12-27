@@ -2,8 +2,12 @@ package msteamsclient
 
 import (
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -294,9 +298,16 @@ func drainTestMessages(c *Client) []*Message {
 
 func TestPostAndEmotionCacheScopedByConversation(t *testing.T) {
 	const (
-		convDM  = "19:alice_bob@unq.gbl.spaces"
-		convPub = "19:public@thread.tacv2"
-		msgID   = "1700000000777"
+		convDM    = "19:alice_bob@unq.gbl.spaces"
+		convChat  = "19:other-chat@thread.v2"
+		convPub   = "19:public@thread.tacv2"
+		msgID     = "1700000000777"
+		replyText = "public reply"
+	)
+
+	var (
+		mu         sync.Mutex
+		postedBody string
 	)
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -305,6 +316,12 @@ func TestPostAndEmotionCacheScopedByConversation(t *testing.T) {
 
 			return
 		}
+
+		body, _ := io.ReadAll(r.Body)
+
+		mu.Lock()
+		postedBody = string(body)
+		mu.Unlock()
 
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{"OriginalArrivalTime": 1700000000999})
@@ -332,6 +349,20 @@ func TestPostAndEmotionCacheScopedByConversation(t *testing.T) {
 	_, err := c.GetMessage(t.Context(), convPub, msgID)
 	if err == nil {
 		t.Fatal("expected GetMessage in convPub to miss convDM cache and return 404 error")
+	}
+
+	// SendMessageThread in a non-channel chat must NOT embed convDM's cached snippet or author.
+	_, err = c.SendMessageThread(t.Context(), convChat, msgID, replyText)
+	if err != nil {
+		t.Fatalf("SendMessageThread failed: %v", err)
+	}
+
+	mu.Lock()
+	gotBody := postedBody
+	mu.Unlock()
+
+	if strings.Contains(gotBody, "secret DM body") || strings.Contains(gotBody, "Alice") {
+		t.Fatalf("SendMessageThread leaked convDM cached content into %s: %s", convChat, gotBody)
 	}
 
 	// cachedThreadRootID must be scoped by conversation.
@@ -544,5 +575,63 @@ func TestParseRawChatMessageCreateAtFallsBackToRawID(t *testing.T) {
 	hits := flattenSubstrateSearch(&searchResp, nil)
 	if len(hits) != 1 || hits[0].CreateAt != 1700000000888 {
 		t.Fatalf("expected substrate search CreateAt fallback to MessageID, got %+v", hits)
+	}
+}
+
+func TestEditMessageEchoEmitsPostEditedAndSuppressesDuplicate(t *testing.T) {
+	const (
+		convID = "19:chan@thread.tacv2"
+		msgID  = "1700000000500"
+	)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(srv.Close)
+
+	c := newTestAuthenticatedClient(t, srv.URL)
+
+	c.dispatchChatMessageEvent("NewMessage", &rawChatMessage{
+		ID:                  msgID,
+		ConversationID:      convID,
+		From:                "8:orgid:me",
+		IMDisplayName:       "Me",
+		MessageType:         msgTypeRichTextHTML,
+		Content:             TextToHTML("before edit"),
+		OriginalArrivalTime: msgID,
+	})
+	_ = drainTestMessages(c)
+
+	err := c.EditMessage(t.Context(), convID, msgID, "after edit")
+	if err != nil {
+		t.Fatalf("EditMessage failed: %v", err)
+	}
+
+	// Even if the server EditTime lands on the exact same millisecond as EditMessage,
+	// EditMessage preserves the prior server-confirmed EditAt so the Trouter echo still emits once.
+	serverEditTS := strconv.FormatInt(time.Now().UnixMilli(), 10)
+	echo := &rawChatMessage{
+		ID:                  msgID,
+		ConversationID:      convID,
+		From:                "8:orgid:me",
+		IMDisplayName:       "Me",
+		MessageType:         msgTypeRichTextHTML,
+		Content:             TextToHTML("after edit"),
+		OriginalArrivalTime: msgID,
+		Properties:          rawMsgProps{EditTime: json.RawMessage(`"` + serverEditTS + `"`)},
+	}
+
+	c.dispatchChatMessageEvent("MessageUpdate", echo)
+
+	evs := drainTestMessages(c)
+	if len(evs) != 1 || evs[0].Type != EventPostEdited {
+		t.Fatalf("expected 1 EventPostEdited on Trouter echo after EditMessage, got %+v", evs)
+	}
+
+	// A duplicate echo with the same server EditTime and ContentHTML is suppressed.
+	c.dispatchChatMessageEvent("MessageUpdate", echo)
+
+	if dupEvs := drainTestMessages(c); len(dupEvs) != 0 {
+		t.Fatalf("expected duplicate echo after EditMessage to be suppressed, got %+v", dupEvs)
 	}
 }
