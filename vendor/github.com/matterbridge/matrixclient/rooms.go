@@ -126,6 +126,47 @@ func (c *Client) GetCachedRoomName(roomID id.RoomID) (string, bool) {
 	return c.displayNameLocked(roomID, ch), true
 }
 
+// IsJoined reports whether our account is currently a joined member of roomID
+// without mutating room listing/reporting state or launching room-name healing.
+func (c *Client) IsJoined(roomID id.RoomID) bool {
+	if c == nil || roomID == "" {
+		return false
+	}
+
+	c.RLock()
+	defer c.RUnlock()
+
+	if _, invited := c.invitations[roomID]; invited {
+		return false
+	}
+
+	if _, left := c.leftRooms[roomID]; left {
+		return false
+	}
+
+	ch, ok := c.channels[roomID]
+	if !ok || ch == nil {
+		return false
+	}
+
+	ch.RLock()
+	_, inferred := c.inferredDirectLocked(ch)
+	direct := ch.IsDirect || inferred
+	members := len(ch.Members)
+	creating := !direct && c.creatingDirectRoomLocked(ch)
+	ch.RUnlock()
+
+	if creating {
+		return false
+	}
+
+	if direct && c.skipUnjoinedDirectLocked(roomID, members) {
+		return false
+	}
+
+	return true
+}
+
 // RoomHasCachedMember reports whether userID is in the cached member map of
 // roomID without allocating a slice or triggering a /joined_members REST call.
 func (c *Client) RoomHasCachedMember(roomID id.RoomID, userID id.UserID) bool {

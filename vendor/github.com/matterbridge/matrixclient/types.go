@@ -188,6 +188,7 @@ type MemberChange struct {
 	Sender     id.UserID // who caused the change, differs from UserID on invites, kicks and bans
 	Membership event.Membership
 	Reason     string
+	Timestamp  int64
 }
 
 // Invitation is a pending invitation for Client.UserID. Name, Alias and Reason
@@ -352,4 +353,19 @@ type ReconnectInfo struct {
 // to also receive which rooms had truncated timelines in the recovery sync.
 type ReconnectInfoHandler interface {
 	OnReconnectInfo(info ReconnectInfo)
+}
+
+// LimitedTimelineHandler can optionally be implemented by a Handler to be
+// notified around a post-initial /sync response whose joined rooms have
+// truncated timelines (Timeline.Limited == true).
+//
+// OnLimitedTimelineBefore runs before timeline events from the sync response
+// are dispatched so the consumer can hold back live events for truncated rooms
+// until replay fills the gap. OnLimitedTimelineAfter runs after the sync
+// response has been processed when no reconnect callback will trigger sync
+// (for example, a >50-event burst while connected) or if response processing
+// aborts with an error.
+type LimitedTimelineHandler interface {
+	OnLimitedTimelineBefore(limited map[id.RoomID]string)
+	OnLimitedTimelineAfter(limited map[id.RoomID]string)
 }

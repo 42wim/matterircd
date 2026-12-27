@@ -107,6 +107,18 @@ func (c *Client) notifyReconnect(info ReconnectInfo) {
 	}
 }
 
+func (c *Client) notifyLimitedBefore(limited map[id.RoomID]string) {
+	if h, ok := c.handler.(LimitedTimelineHandler); ok {
+		h.OnLimitedTimelineBefore(limited)
+	}
+}
+
+func (c *Client) notifyLimitedAfter(limited map[id.RoomID]string) {
+	if h, ok := c.handler.(LimitedTimelineHandler); ok {
+		h.OnLimitedTimelineAfter(limited)
+	}
+}
+
 func nextSyncBackoff(wasConnected bool, backoff time.Duration) (time.Duration, time.Duration) {
 	if wasConnected {
 		return initialSyncReconnectDelay, time.Second

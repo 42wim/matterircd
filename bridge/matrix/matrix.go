@@ -59,6 +59,7 @@ const (
 	msgRoomCacheSize   = 2000
 	msgTextCacheSize   = 2000
 	fetchTextTimeout   = 2 * time.Second
+	eventLookupTimeout = 3 * time.Second
 	pinFetchMax        = 3
 	pinFetchWindow     = 10 * time.Second
 	editIDCacheSize    = 500
@@ -76,6 +77,13 @@ const (
 type roomUpdate struct {
 	ev   *bridge.ChannelUpdateEvent
 	kind matrixclient.RoomRenameKind
+}
+
+// limitedRoomHold holds live events for a room whose /sync timeline was truncated
+// until onConnect finishes arming mm-go-irckit's pendingReplay gates.
+type limitedRoomHold struct {
+	gen    uint64
+	events []*queuedEvent
 }
 
 type Matrix struct {
@@ -163,9 +171,16 @@ type Matrix struct {
 
 	// syncedMsgIDs records message event IDs received via /sync after Ready so
 	// sync replay never duplicates events already queued from /sync.
-	syncedMsgIDs   *lru.Cache[id.EventID, struct{}]
-	reconnectMu    sync.Mutex
-	pendingLimited map[id.RoomID]string // truncated recovery sync rooms (roomID -> prev_batch)
+	syncedMsgIDs      *lru.Cache[id.EventID, struct{}]
+	reconnectMu       sync.Mutex
+	pendingLimited    map[id.RoomID]string           // truncated recovery sync rooms (roomID -> prev_batch)
+	limitedHold       map[id.RoomID]*limitedRoomHold // per-room holdback while onConnect arms replay gates
+	limitedReady      []*queuedEvent                 // released limited-room events drained ahead of eventQueue
+	limitedHoldGen    uint64
+	limitedArmed      bool
+	limitedArmedGen   uint64
+	limitedArmedRooms []id.RoomID
+	limitedReleaseCh  chan struct{}
 
 	attachmentsOnce     sync.Once
 	attachments         *bridge.AttachmentStore[matrixAttachmentHandle]
@@ -273,9 +288,10 @@ func New(ctx context.Context, cfg *config.Config, cred bridge.Credentials, event
 		initDone:        make(chan struct{}),
 		readyCh:         make(chan struct{}),
 
-		roomUpdateWake: make(chan struct{}, 1),
-		verifyQueue:    make(chan *matrixclient.Verification, verificationQueueSize),
-		eventQueue:     make(chan *queuedEvent, eventQueueSize),
+		roomUpdateWake:   make(chan struct{}, 1),
+		verifyQueue:      make(chan *matrixclient.Verification, verificationQueueSize),
+		eventQueue:       make(chan *queuedEvent, eventQueueSize),
+		limitedReleaseCh: make(chan struct{}, 1),
 	}
 
 	// Also unblocks a Ready that is waiting for a failed New.
@@ -295,6 +311,7 @@ func New(ctx context.Context, cfg *config.Config, cred bridge.Credentials, event
 	m.sentCache, _ = lru.New[id.EventID, struct{}](sentCacheSize)
 	m.syncedMsgIDs, _ = lru.New[id.EventID, struct{}](msgRoomCacheSize)
 	m.pendingLimited = make(map[id.RoomID]string)
+	m.limitedHold = make(map[id.RoomID]*limitedRoomHold)
 	m.userResolveCache, _ = lru.New[string, id.UserID](2048)
 	m.userInfoCache, _ = lru.New[id.UserID, cachedUser](2048)
 	m.nickCache, _ = lru.New[string, id.UserID](nickCacheSize)
@@ -318,6 +335,25 @@ func New(ctx context.Context, cfg *config.Config, cred bridge.Credentials, event
 	}
 
 	rc := cfg.Current()
+
+	setBridgeLogLevel := func(rc *config.RuntimeConfig) {
+		switch {
+		case rc.Trace:
+			logger.Logger.SetLevel(logrus.TraceLevel)
+		case rc.Debug:
+			logger.Logger.SetLevel(logrus.DebugLevel)
+		default:
+			logger.Logger.SetLevel(logrus.InfoLevel)
+		}
+	}
+
+	setBridgeLogLevel(rc)
+
+	clientLevel, apiLevel := bridge.ResolveClientLogLevels(logger, "matrixclient", rc, &rc.Matrix.SharedConfig)
+	opts = append(opts,
+		matrixclient.WithLogLevel(clientLevel),
+		matrixclient.WithLogAPICalls(apiLevel),
+	)
 
 	if m.cfg.Matrix().SkipTLSVerify {
 		opts = append(opts, matrixclient.WithSkipTLSVerify(true))
@@ -358,19 +394,9 @@ func New(ctx context.Context, cfg *config.Config, cred bridge.Credentials, event
 	m.wg.Go(m.verificationLoop)
 
 	setLogLevels := func(rc *config.RuntimeConfig) {
-		switch {
-		case rc.Trace:
-			logger.Logger.SetLevel(logrus.TraceLevel)
-		case rc.Debug:
-			logger.Logger.SetLevel(logrus.DebugLevel)
-		default:
-			logger.Logger.SetLevel(logrus.InfoLevel)
-		}
-
+		setBridgeLogLevel(rc)
 		bridge.ApplyClientLogLevels(logger, "matrixclient", mc, rc, &rc.Matrix.SharedConfig)
 	}
-
-	setLogLevels(cfg.Current())
 
 	// The hook keeps this client alive for as long as it is registered, so Logout
 	// has to remove it again.
@@ -447,11 +473,54 @@ func (m *Matrix) OnReconnect(downtime time.Duration) {
 	m.OnReconnectInfo(matrixclient.ReconnectInfo{Downtime: downtime})
 }
 
-// OnReconnectInfo implements matrixclient.ReconnectInfoHandler.
-func (m *Matrix) OnReconnectInfo(info matrixclient.ReconnectInfo) {
-	if !m.ready.Load() || m.ctx.Err() != nil {
+// OnLimitedTimelineBefore implements matrixclient.LimitedTimelineHandler.
+// It records truncated prev_batch tokens and arms per-room event holdback
+// before the sync's timeline events are dispatched so tail events cannot reach
+// mm-go-irckit and advance read cursors before onConnect arms replay gates.
+func (m *Matrix) OnLimitedTimelineBefore(limited map[id.RoomID]string) {
+	if !m.ready.Load() || (m.ctx != nil && m.ctx.Err() != nil) || len(limited) == 0 {
 		return
 	}
+
+	m.reconnectMu.Lock()
+	m.recordLimitedRoomsLocked(limited, m.onConnect != nil)
+	m.reconnectMu.Unlock()
+}
+
+// OnLimitedTimelineAfter implements matrixclient.LimitedTimelineHandler.
+// It triggers channel synchronization for truncated timelines received while
+// connected and releases the per-room holdback once onConnect arms replay gates.
+func (m *Matrix) OnLimitedTimelineAfter(limited map[id.RoomID]string) {
+	if !m.ready.Load() || (m.ctx != nil && m.ctx.Err() != nil) {
+		return
+	}
+
+	armedRooms, gen := m.takeArmedLimitedRooms(limited)
+
+	if m.onConnect == nil {
+		if len(armedRooms) > 0 {
+			m.releaseLimitedHold(armedRooms, gen)
+		}
+
+		return
+	}
+
+	if len(limited) == 0 && len(armedRooms) == 0 {
+		return
+	}
+
+	logger.Infof("matrix sync timeline truncated for %d room(s), triggering channel synchronization", max(len(limited), len(armedRooms)))
+
+	m.triggerOnConnectAndRelease(armedRooms, gen)
+}
+
+// OnReconnectInfo implements matrixclient.ReconnectInfoHandler.
+func (m *Matrix) OnReconnectInfo(info matrixclient.ReconnectInfo) {
+	if !m.ready.Load() || (m.ctx != nil && m.ctx.Err() != nil) {
+		return
+	}
+
+	armedRooms, gen := m.takeArmedLimitedRooms(info.LimitedRooms)
 
 	if m.eventChan != nil {
 		m.sendEvent(&bridge.Event{
@@ -461,6 +530,10 @@ func (m *Matrix) OnReconnectInfo(info matrixclient.ReconnectInfo) {
 	}
 
 	if m.onConnect == nil {
+		if len(armedRooms) > 0 {
+			m.releaseLimitedHold(armedRooms, gen)
+		}
+
 		return
 	}
 
@@ -469,32 +542,122 @@ func (m *Matrix) OnReconnectInfo(info matrixclient.ReconnectInfo) {
 		thresh = 15 * time.Minute
 	}
 
-	if !m.cfg.Matrix().ForceSyncOnReconnect && info.Downtime < thresh && len(info.LimitedRooms) == 0 {
+	if !m.cfg.Matrix().ForceSyncOnReconnect && info.Downtime < thresh && len(info.LimitedRooms) == 0 && len(armedRooms) == 0 {
 		return
-	}
-
-	if len(info.LimitedRooms) > 0 {
-		m.reconnectMu.Lock()
-
-		if m.pendingLimited == nil {
-			m.pendingLimited = make(map[id.RoomID]string, len(info.LimitedRooms))
-		}
-
-		for roomID, prevBatch := range info.LimitedRooms {
-			if _, exists := m.pendingLimited[roomID]; exists {
-				// Overlapping truncated reconnects: fall back to fetching from present and filtering syncedMsgIDs.
-				m.pendingLimited[roomID] = ""
-			} else {
-				m.pendingLimited[roomID] = prevBatch
-			}
-		}
-
-		m.reconnectMu.Unlock()
 	}
 
 	logger.Infof("matrix sync recovered after %s, triggering channel synchronization", info.Downtime.Round(time.Second))
 
-	go m.onConnect()
+	m.triggerOnConnectAndRelease(armedRooms, gen)
+}
+
+func (m *Matrix) recordLimitedRoomsLocked(limited map[id.RoomID]string, armHold bool) {
+	if len(limited) == 0 {
+		return
+	}
+
+	if m.pendingLimited == nil {
+		m.pendingLimited = make(map[id.RoomID]string, len(limited))
+	}
+
+	for roomID, prevBatch := range limited {
+		if _, exists := m.pendingLimited[roomID]; exists {
+			// Overlapping truncated syncs: fall back to fetching from present and filtering syncedMsgIDs.
+			m.pendingLimited[roomID] = ""
+		} else {
+			m.pendingLimited[roomID] = prevBatch
+		}
+	}
+
+	if !armHold {
+		return
+	}
+
+	if m.limitedHold == nil {
+		m.limitedHold = make(map[id.RoomID]*limitedRoomHold, len(limited))
+	}
+
+	m.limitedHoldGen++
+	gen := m.limitedHoldGen
+	rooms := make([]id.RoomID, 0, len(limited))
+
+	for roomID := range limited {
+		hold := m.limitedHold[roomID]
+		if hold == nil {
+			hold = &limitedRoomHold{}
+			m.limitedHold[roomID] = hold
+		}
+
+		hold.gen = gen
+
+		rooms = append(rooms, roomID)
+	}
+
+	m.limitedArmed = true
+	m.limitedArmedGen = gen
+	m.limitedArmedRooms = rooms
+}
+
+func (m *Matrix) takeArmedLimitedRooms(limited map[id.RoomID]string) ([]id.RoomID, uint64) {
+	m.reconnectMu.Lock()
+	defer m.reconnectMu.Unlock()
+
+	if m.limitedArmed {
+		rooms := m.limitedArmedRooms
+		gen := m.limitedArmedGen
+		m.limitedArmed = false
+		m.limitedArmedGen = 0
+		m.limitedArmedRooms = nil
+
+		return rooms, gen
+	}
+
+	if len(limited) > 0 {
+		m.recordLimitedRoomsLocked(limited, false)
+	}
+
+	return nil, 0
+}
+
+func (m *Matrix) triggerOnConnectAndRelease(armedRooms []id.RoomID, gen uint64) {
+	go func() {
+		defer func() {
+			if len(armedRooms) > 0 {
+				m.releaseLimitedHold(armedRooms, gen)
+			}
+		}()
+
+		m.onConnect()
+	}()
+}
+
+func (m *Matrix) releaseLimitedHold(rooms []id.RoomID, gen uint64) {
+	m.reconnectMu.Lock()
+
+	released := false
+
+	for _, roomID := range rooms {
+		hold := m.limitedHold[roomID]
+		if hold == nil || hold.gen > gen {
+			continue
+		}
+
+		if len(hold.events) > 0 {
+			m.limitedReady = append(m.limitedReady, hold.events...)
+			released = true
+		}
+
+		delete(m.limitedHold, roomID)
+	}
+
+	m.reconnectMu.Unlock()
+
+	if released && m.limitedReleaseCh != nil {
+		select {
+		case m.limitedReleaseCh <- struct{}{}:
+		default:
+		}
+	}
 }
 
 func (m *Matrix) sendEvent(ev *bridge.Event) {
@@ -521,14 +684,93 @@ func (m *Matrix) sendEventCtx(ctx context.Context, ev *bridge.Event) {
 // the sync, while the sync goroutine is free to fetch the next batch.
 func (m *Matrix) eventLoop() {
 	for {
+		m.drainLimitedReady()
+
 		select {
+		case <-m.limitedReleaseCh:
+			m.drainLimitedReady()
 		case ev := <-m.eventQueue:
-			m.handleEvent(ev)
-			m.eventHandled(ev)
+			m.processQueuedEvent(ev)
 		case <-m.ctx.Done():
 			return
 		}
 	}
+}
+
+func (m *Matrix) drainLimitedReady() {
+	for {
+		m.reconnectMu.Lock()
+		if len(m.limitedReady) == 0 {
+			m.reconnectMu.Unlock()
+
+			return
+		}
+
+		batch := m.limitedReady
+		m.limitedReady = nil
+		m.reconnectMu.Unlock()
+
+		for _, q := range batch {
+			if m.ctx != nil && m.ctx.Err() != nil {
+				return
+			}
+
+			m.handleEvent(q)
+			m.eventHandled(q)
+		}
+	}
+}
+
+func (m *Matrix) processQueuedEvent(ev *queuedEvent) {
+	m.drainLimitedReady()
+
+	roomID := queuedEventRoomID(ev)
+	if roomID != "" {
+		m.reconnectMu.Lock()
+
+		if hold, ok := m.limitedHold[roomID]; ok {
+			if _, isTyping := ev.ev.(*matrixclient.Typing); !isTyping {
+				hold.events = append(hold.events, ev)
+			}
+
+			m.reconnectMu.Unlock()
+
+			return
+		}
+
+		hasReady := len(m.limitedReady) > 0
+		m.reconnectMu.Unlock()
+
+		if hasReady {
+			m.drainLimitedReady()
+		}
+	}
+
+	m.handleEvent(ev)
+	m.eventHandled(ev)
+}
+
+func queuedEventRoomID(q *queuedEvent) id.RoomID {
+	if q == nil {
+		return ""
+	}
+
+	if q.room != "" {
+		return q.room
+	}
+
+	switch e := q.ev.(type) {
+	case *matrixclient.MemberChange:
+		return e.RoomID
+	case *matrixclient.Typing:
+		return e.RoomID
+	case *roomUpdate:
+		if e != nil && e.ev != nil {
+			return id.RoomID(e.ev.ChannelID)
+		}
+	}
+
+	return ""
 }
 
 // roomProgress is what eventLoop still has to do for a room and the last message or
@@ -940,12 +1182,11 @@ func (m *Matrix) Invite(ctx context.Context, channelID, username string) error {
 }
 
 func (m *Matrix) IsChannelMember(channelID string) bool {
-	roomID := id.RoomID(channelID)
-	if _, ok := m.mc.Room(roomID); ok {
-		return true
+	if m.mc == nil || channelID == "" {
+		return false
 	}
 
-	return m.mc.IsDirect(roomID)
+	return m.mc.IsJoined(id.RoomID(channelID))
 }
 
 func (m *Matrix) Join(ctx context.Context, channelName string) (string, string, error) {
@@ -1033,6 +1274,7 @@ func (m *Matrix) forgetRoom(roomID id.RoomID) {
 
 	m.reconnectMu.Lock()
 	delete(m.pendingLimited, roomID)
+	delete(m.limitedHold, roomID)
 	m.reconnectMu.Unlock()
 }
 
@@ -1089,6 +1331,12 @@ func (m *Matrix) Logout(ctx context.Context) error {
 
 		m.reconnectMu.Lock()
 		clear(m.pendingLimited)
+		clear(m.limitedHold)
+		clear(m.limitedReady)
+		m.limitedReady = nil
+		m.limitedArmed = false
+		m.limitedArmedGen = 0
+		m.limitedArmedRooms = nil
 		m.reconnectMu.Unlock()
 
 		if m.userResolveCache != nil {
@@ -2286,8 +2534,19 @@ func (m *Matrix) addParentMsg(ctx context.Context, roomID id.RoomID, parentID id
 	return strings.TrimRight(msg, "\n") + replyMessage, nil
 }
 
+func withEventLookupTimeout(ctx context.Context) (context.Context, context.CancelFunc) {
+	if _, hasDeadline := ctx.Deadline(); hasDeadline {
+		return ctx, func() {}
+	}
+
+	return context.WithTimeout(ctx, eventLookupTimeout)
+}
+
 func (m *Matrix) createParentReply(ctx context.Context, roomID id.RoomID, parentID id.EventID, newLen int, uncounted string) (string, error) {
-	resp, body, err := m.fetchEventWithBody(ctx, roomID, parentID)
+	lookupCtx, cancel := withEventLookupTimeout(ctx)
+	defer cancel()
+
+	resp, body, err := m.fetchEventWithBody(lookupCtx, roomID, parentID)
 	if err != nil {
 		return "", err
 	}
@@ -2297,7 +2556,7 @@ func (m *Matrix) createParentReply(ctx context.Context, roomID id.RoomID, parent
 	}
 
 	nick := resp.Sender.String()
-	if parentUser := m.GetUser(ctx, resp.Sender.String()); parentUser != nil {
+	if parentUser := m.GetUser(lookupCtx, resp.Sender.String()); parentUser != nil {
 		nick = parentUser.Nick
 	}
 
@@ -3192,6 +3451,17 @@ func (m *Matrix) formatSummary(msg string, maxLen int, uncounted string) string 
 
 //nolint:funlen,gocognit,gocyclo
 func (m *Matrix) resolveThreadRoot(ctx context.Context, roomID id.RoomID, eventID id.EventID) id.EventID {
+	if eventID == "" {
+		return ""
+	}
+
+	if rootID, ok := m.msgThreadRootCache.Get(eventID); ok && rootID != "" {
+		return rootID
+	}
+
+	lookupCtx, cancel := withEventLookupTimeout(ctx)
+	defer cancel()
+
 	curr := eventID
 
 	for range 5 {
@@ -3209,7 +3479,7 @@ func (m *Matrix) resolveThreadRoot(ctx context.Context, roomID id.RoomID, eventI
 
 		targetRoom := roomID
 		if targetRoom == "" {
-			if r, ok := m.roomOf(ctx, curr.String()); ok {
+			if r, ok := m.roomOf(lookupCtx, curr.String()); ok {
 				targetRoom = r
 			}
 		}
@@ -3218,7 +3488,7 @@ func (m *Matrix) resolveThreadRoot(ctx context.Context, roomID id.RoomID, eventI
 			return curr
 		}
 
-		resp, err := m.mc.Event(ctx, targetRoom, curr)
+		resp, err := m.mc.Event(lookupCtx, targetRoom, curr)
 		if err != nil || resp == nil {
 			return curr
 		}
