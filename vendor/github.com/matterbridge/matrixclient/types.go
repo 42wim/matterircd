@@ -362,9 +362,10 @@ type ReconnectInfoHandler interface {
 // OnLimitedTimelineBefore runs before timeline events from the sync response
 // are dispatched so the consumer can hold back live events for truncated rooms
 // until replay fills the gap. OnLimitedTimelineAfter runs after the sync
-// response has been processed when no reconnect callback will trigger sync
-// (for example, a >50-event burst while connected) or if response processing
-// aborts with an error.
+// response has been processed whenever LimitedRooms was not delivered to a
+// ReconnectInfoHandler (for example, a >50-event burst while connected, a
+// handler implementing LimitedTimelineHandler without ReconnectInfoHandler, or
+// a response processing error).
 type LimitedTimelineHandler interface {
 	OnLimitedTimelineBefore(limited map[id.RoomID]string)
 	OnLimitedTimelineAfter(limited map[id.RoomID]string)

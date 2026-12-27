@@ -622,14 +622,14 @@ func (c *Client) handleEditMessage(ev *event.Event, content *event.MessageEventC
 		return false
 	}
 
-	// Evict the original target so direct Event(targetID) calls don't serve pre-edit content.
-	c.evictEvent(targetID)
-
 	if _, ok := c.handler.(EditHandler); !ok {
+		c.evictEvent(targetID)
+
 		return false
 	}
 
 	if !c.synced.Load() {
+		c.evictEvent(targetID)
 		c.noteDelivered(ev.RoomID, ev.ID, c.noteActivity(ev.RoomID, ev.ID, ev.Timestamp))
 
 		return true
@@ -640,6 +640,9 @@ func (c *Client) handleEditMessage(ev *event.Event, content *event.MessageEventC
 
 		return true
 	}
+
+	// Evict the original target so direct Event(targetID) calls don't serve pre-edit content.
+	c.evictEvent(targetID)
 
 	text := content.Body
 

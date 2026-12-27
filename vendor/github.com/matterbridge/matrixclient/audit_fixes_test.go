@@ -334,6 +334,99 @@ func TestReadySyncerLimitedTimelineCallbacksOrderAndConnectedBurst(t *testing.T)
 	}
 }
 
+type legacyReconnectLimitedHandler struct {
+	mu    sync.Mutex
+	order []string
+}
+
+func (h *legacyReconnectLimitedHandler) Ready()               {}
+func (h *legacyReconnectLimitedHandler) OnMessage(m *Message) { h.record("msg:" + string(m.EventID)) }
+func (h *legacyReconnectLimitedHandler) OnReaction(*Reaction) {}
+func (h *legacyReconnectLimitedHandler) OnReconnect(time.Duration) {
+	h.record("legacy-reconn")
+}
+
+func (h *legacyReconnectLimitedHandler) OnLimitedTimelineBefore(limited map[id.RoomID]string) {
+	h.record("before:" + limited["!r1:example.org"])
+}
+
+func (h *legacyReconnectLimitedHandler) OnLimitedTimelineAfter(limited map[id.RoomID]string) {
+	h.record("after:" + limited["!r1:example.org"])
+}
+
+func (h *legacyReconnectLimitedHandler) record(entry string) {
+	h.mu.Lock()
+	h.order = append(h.order, entry)
+	h.mu.Unlock()
+}
+
+func TestReadySyncerLimitedAfterRunsOnReconnectWithoutReconnectInfoHandler(t *testing.T) {
+	var syncCalls atomic.Int32
+
+	srv := newSyncTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		switch syncCalls.Add(1) {
+		case 1:
+			_, _ = w.Write([]byte(`{"next_batch":"b1","rooms":{"join":{"!r1:example.org":{"timeline":{"events":[]}}}}}`))
+		case 2:
+			w.WriteHeader(http.StatusBadGateway)
+			_, _ = w.Write([]byte(`{"errcode":"M_UNKNOWN","error":"bad gateway"}`))
+		case 3:
+			_, _ = w.Write([]byte(`{
+				"next_batch":"b2",
+				"rooms":{"join":{"!r1:example.org":{"timeline":{
+					"limited":true,
+					"prev_batch":"prev-legacy",
+					"events":[{"type":"m.room.message","event_id":"$rec1","sender":"@bob:example.org","origin_server_ts":1700000000100,"content":{"msgtype":"m.text","body":"tail"}}]
+				}}}}
+			}`))
+		default:
+			<-r.Context().Done()
+		}
+	})
+	defer srv.Close()
+
+	h := &legacyReconnectLimitedHandler{}
+
+	c, err := New(t.Context(), Credentials{
+		Server: srv.URL,
+		Token:  "test-token",
+	}, h)
+	if err != nil {
+		t.Fatalf("New failed: %v", err)
+	}
+
+	defer c.Logout()
+
+	deadline := time.Now().Add(5 * time.Second)
+
+	for time.Now().Before(deadline) {
+		h.mu.Lock()
+		n := len(h.order)
+		h.mu.Unlock()
+
+		if n >= 4 {
+			break
+		}
+
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	h.mu.Lock()
+	got := slices.Clone(h.order)
+	h.mu.Unlock()
+
+	want := []string{
+		"before:prev-legacy",
+		"msg:$rec1",
+		"legacy-reconn",
+		"after:prev-legacy",
+	}
+
+	if !slices.Equal(got, want) {
+		t.Fatalf("callback order = %v, want %v", got, want)
+	}
+}
+
 func TestIsJoinedReadOnlyAndFiltersNonJoinedRooms(t *testing.T) {
 	rootLogger, _ := newLoggers()
 
@@ -379,10 +472,22 @@ func TestIsJoinedReadOnlyAndFiltersNonJoinedRooms(t *testing.T) {
 	c.dmChannels[invitedDM.ID] = []id.UserID{bob.ID}
 	c.invitations[invitedDM.ID] = Invitation{RoomID: invitedDM.ID}
 
-	// Unjoined m.direct room (members == 0 or not in joinedRooms): must return false.
+	// Unjoined m.direct room (members == 0): must return false.
 	unjoinedDM := &Channel{ID: "!unjoined:example.org", IsDirect: true, Members: map[id.UserID]*User{}}
 	c.channels[unjoinedDM.ID] = unjoinedDM
 	c.dmChannels[unjoinedDM.ID] = []id.UserID{bob.ID}
+
+	// Unjoined m.direct room (members == 1, absent from joinedRooms): must return false.
+	unjoinedSoloDM := &Channel{ID: "!unjoinedsolo:example.org", IsDirect: true, Members: map[id.UserID]*User{me.ID: me}}
+	c.channels[unjoinedSoloDM.ID] = unjoinedSoloDM
+	c.dmChannels[unjoinedSoloDM.ID] = []id.UserID{bob.ID}
+
+	// Direct room still being created by SendDirect: must return false until marked direct.
+	creatingPeer := id.UserID("@creating:example.org")
+	creatingDM := &Channel{ID: "!creating:example.org", Members: map[id.UserID]*User{me.ID: me, creatingPeer: {ID: creatingPeer}}}
+	c.channels[creatingDM.ID] = creatingDM
+	c.joinedRooms[creatingDM.ID] = struct{}{}
+	c.creatingDirect[creatingPeer] = 1
 
 	if !c.IsJoined(unnamed.ID) || !c.IsJoined(soloDM.ID) {
 		t.Fatal("expected joined rooms to report IsJoined == true")
@@ -396,7 +501,7 @@ func TestIsJoinedReadOnlyAndFiltersNonJoinedRooms(t *testing.T) {
 		t.Fatal("IsJoined must not trigger background name healing")
 	}
 
-	for _, id := range []id.RoomID{"", "!unknown:example.org", leftDM.ID, invitedDM.ID, unjoinedDM.ID} {
+	for _, id := range []id.RoomID{"", "!unknown:example.org", leftDM.ID, invitedDM.ID, unjoinedDM.ID, unjoinedSoloDM.ID, creatingDM.ID} {
 		if c.IsJoined(id) {
 			t.Fatalf("expected IsJoined(%s) == false", id)
 		}

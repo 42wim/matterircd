@@ -55,20 +55,21 @@ const (
 
 	lastSentSummaryLen = 90
 
-	searchUsersLimit   = 50
-	msgRoomCacheSize   = 2000
-	msgTextCacheSize   = 2000
-	fetchTextTimeout   = 2 * time.Second
-	eventLookupTimeout = 3 * time.Second
-	pinFetchMax        = 3
-	pinFetchWindow     = 10 * time.Second
-	editIDCacheSize    = 500
-	msgTextMaxBytes    = 1024 // bound per cached message when ShortenRepliesTo is unlimited
-	reactionCacheSize  = 100
-	sentCacheSize      = 100
-	eventQueueSize     = 1024
-	typingDropLogEvery = 100
-	sentReactionWindow = time.Minute
+	searchUsersLimit     = 50
+	msgRoomCacheSize     = 2000
+	msgTextCacheSize     = 2000
+	fetchTextTimeout     = 2 * time.Second
+	eventLookupTimeout   = 3 * time.Second
+	pinFetchMax          = 3
+	pinFetchWindow       = 10 * time.Second
+	editIDCacheSize      = 500
+	msgTextMaxBytes      = 1024 // bound per cached message when ShortenRepliesTo is unlimited
+	reactionCacheSize    = 100
+	sentCacheSize        = 100
+	eventQueueSize       = 1024
+	maxLimitedHoldEvents = 2048
+	typingDropLogEvery   = 100
+	sentReactionWindow   = time.Minute
 
 	roomNameResolveTimeout = 5 * time.Second
 )
@@ -316,6 +317,21 @@ func New(ctx context.Context, cfg *config.Config, cred bridge.Credentials, event
 	m.userInfoCache, _ = lru.New[id.UserID, cachedUser](2048)
 	m.nickCache, _ = lru.New[string, id.UserID](nickCacheSize)
 
+	rc := cfg.Current()
+
+	setBridgeLogLevel := func(rc *config.RuntimeConfig) {
+		switch {
+		case rc.Trace:
+			logger.Logger.SetLevel(logrus.TraceLevel)
+		case rc.Debug:
+			logger.Logger.SetLevel(logrus.DebugLevel)
+		default:
+			logger.Logger.SetLevel(logrus.InfoLevel)
+		}
+	}
+
+	setBridgeLogLevel(rc)
+
 	server := cmp.Or(cred.Server, cfg.Matrix().DefaultServer)
 	if cred.Token != "" && server == "" {
 		cancel()
@@ -333,21 +349,6 @@ func New(ctx context.Context, cfg *config.Config, cred bridge.Credentials, event
 	if provider := m.defaultProvider; provider != "" {
 		opts = append(opts, matrixclient.WithDefaultProvider(provider))
 	}
-
-	rc := cfg.Current()
-
-	setBridgeLogLevel := func(rc *config.RuntimeConfig) {
-		switch {
-		case rc.Trace:
-			logger.Logger.SetLevel(logrus.TraceLevel)
-		case rc.Debug:
-			logger.Logger.SetLevel(logrus.DebugLevel)
-		default:
-			logger.Logger.SetLevel(logrus.InfoLevel)
-		}
-	}
-
-	setBridgeLogLevel(rc)
 
 	clientLevel, apiLevel := bridge.ResolveClientLogLevels(logger, "matrixclient", rc, &rc.Matrix.SharedConfig)
 	opts = append(opts,
@@ -721,25 +722,52 @@ func (m *Matrix) drainLimitedReady() {
 	}
 }
 
+func (m *Matrix) tryHoldLimitedEvent(roomID id.RoomID, ev *queuedEvent) (bool, bool) {
+	m.reconnectMu.Lock()
+
+	hold, ok := m.limitedHold[roomID]
+	if !ok {
+		hasReady := len(m.limitedReady) > 0
+		m.reconnectMu.Unlock()
+
+		return false, hasReady
+	}
+
+	dropped := false
+
+	if _, isTyping := ev.ev.(*matrixclient.Typing); !isTyping {
+		if len(hold.events) < maxLimitedHoldEvents {
+			hold.events = append(hold.events, ev)
+		} else {
+			dropped = true
+
+			if m.pendingLimited != nil {
+				m.pendingLimited[roomID] = ""
+			}
+		}
+	}
+
+	m.reconnectMu.Unlock()
+
+	if dropped {
+		m.roomPendingCancel(ev.room, ev.progress)
+
+		if msg, isMsg := ev.ev.(*matrixclient.Message); isMsg && msg != nil && msg.EventID != "" && m.syncedMsgIDs != nil {
+			m.syncedMsgIDs.Remove(msg.EventID)
+		}
+	}
+
+	return true, false
+}
+
 func (m *Matrix) processQueuedEvent(ev *queuedEvent) {
 	m.drainLimitedReady()
 
-	roomID := queuedEventRoomID(ev)
-	if roomID != "" {
-		m.reconnectMu.Lock()
-
-		if hold, ok := m.limitedHold[roomID]; ok {
-			if _, isTyping := ev.ev.(*matrixclient.Typing); !isTyping {
-				hold.events = append(hold.events, ev)
-			}
-
-			m.reconnectMu.Unlock()
-
+	if roomID := queuedEventRoomID(ev); roomID != "" {
+		held, hasReady := m.tryHoldLimitedEvent(roomID, ev)
+		if held {
 			return
 		}
-
-		hasReady := len(m.limitedReady) > 0
-		m.reconnectMu.Unlock()
 
 		if hasReady {
 			m.drainLimitedReady()
@@ -2535,6 +2563,10 @@ func (m *Matrix) addParentMsg(ctx context.Context, roomID id.RoomID, parentID id
 }
 
 func withEventLookupTimeout(ctx context.Context) (context.Context, context.CancelFunc) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
 	if _, hasDeadline := ctx.Deadline(); hasDeadline {
 		return ctx, func() {}
 	}

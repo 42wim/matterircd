@@ -1063,7 +1063,14 @@ func TestMatrixLimitedTimelineHoldsTailUntilOnConnectArmsReplay(t *testing.T) {
 }
 
 func TestMatrixEventLookupTimeoutAndMemberCreateAt(t *testing.T) {
-	// withEventLookupTimeout bounds unbounded contexts and preserves tighter caller deadlines.
+	// withEventLookupTimeout handles nil contexts, bounds unbounded contexts, and preserves tighter caller deadlines.
+	nilBounded, nilCancel := withEventLookupTimeout(nil) //nolint:staticcheck // intentionally testing nil-context safety
+	defer nilCancel()
+
+	nilDeadline, ok := nilBounded.Deadline()
+	assert.True(t, ok)
+	assert.LessOrEqual(t, time.Until(nilDeadline), eventLookupTimeout+100*time.Millisecond)
+
 	bounded, cancel := withEventLookupTimeout(t.Context())
 	defer cancel()
 
@@ -1236,4 +1243,157 @@ func TestMatrixIsChannelMemberUsesIsJoinedAndPreLoginLogLevels(t *testing.T) {
 	assert.False(t, m.IsChannelMember("!invited:example.org"))
 	assert.False(t, m.IsChannelMember("!unknown:example.org"))
 	assert.Zero(t, stateCalls.Load(), "IsChannelMember must not trigger room-name healing /state calls")
+}
+
+func TestMatrixLimitedReconnectAndOverlappingGenerations(t *testing.T) {
+	const roomID = id.RoomID("!reconn:example.org")
+
+	cfgPath := filepath.Join(t.TempDir(), "matterircd.toml")
+
+	err := os.WriteFile(cfgPath, []byte("[matrix]\n"), 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := config.Load(cfgPath, pflag.NewFlagSet("test", pflag.ContinueOnError))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	evCh := make(chan *bridge.Event, 8)
+	reconnStarted := make(chan struct{}, 2)
+	releaseFirst := make(chan struct{})
+	releaseSecond := make(chan struct{})
+
+	var calls atomic.Int32
+
+	m := &Matrix{
+		cfg:              cfg,
+		ctx:              t.Context(),
+		eventChan:        evCh,
+		pendingLimited:   make(map[id.RoomID]string),
+		limitedHold:      make(map[id.RoomID]*limitedRoomHold),
+		limitedReleaseCh: make(chan struct{}, 1),
+		onConnect: func() {
+			n := calls.Add(1)
+
+			reconnStarted <- struct{}{}
+
+			if n == 1 {
+				<-releaseFirst
+			} else {
+				<-releaseSecond
+			}
+		},
+	}
+	m.ready.Store(true)
+
+	// Truncated reconnect: OnLimitedTimelineBefore arms gen 1, then OnReconnectInfo emits ReconnectEvent
+	// without double-recording prev_batch to "".
+	m.OnLimitedTimelineBefore(map[id.RoomID]string{roomID: "prev-1"})
+	m.OnReconnectInfo(matrixclient.ReconnectInfo{
+		Downtime:     5 * time.Second,
+		LimitedRooms: map[id.RoomID]string{roomID: "prev-1"},
+	})
+
+	select {
+	case ev := <-evCh:
+		assert.IsType(t, &bridge.ReconnectEvent{}, ev.Data)
+	case <-time.After(time.Second):
+		t.Fatal("expected ReconnectEvent on truncated reconnect")
+	}
+
+	<-reconnStarted
+
+	m.reconnectMu.Lock()
+	assert.Equal(t, "prev-1", m.pendingLimited[roomID], "OnReconnectInfo must not clobber prev_batch recorded by OnLimitedTimelineBefore")
+	m.reconnectMu.Unlock()
+
+	// Queue a tail event while gen 1 holds the room.
+	tail1 := &queuedEvent{room: roomID, ev: &matrixclient.Message{RoomID: roomID, EventID: "$t1"}}
+	m.processQueuedEvent(tail1)
+
+	// Second overlapping truncated sync arrives before gen 1 releases -> bumps to gen 2 and falls back prev_batch to "".
+	m.OnLimitedTimelineBefore(map[id.RoomID]string{roomID: "prev-2"})
+	m.OnLimitedTimelineAfter(map[id.RoomID]string{roomID: "prev-2"})
+
+	<-reconnStarted
+
+	tail2 := &queuedEvent{room: roomID, ev: &matrixclient.Message{RoomID: roomID, EventID: "$t2"}}
+	m.processQueuedEvent(tail2)
+
+	// Releasing gen 1 must NOT release the room while gen 2 is still active.
+	close(releaseFirst)
+	time.Sleep(20 * time.Millisecond)
+
+	m.reconnectMu.Lock()
+	assert.Empty(t, m.pendingLimited[roomID], "overlapping truncated syncs must fall back prev_batch to empty")
+	assert.Contains(t, m.limitedHold, roomID)
+	assert.Len(t, m.limitedHold[roomID].events, 2)
+	assert.Empty(t, m.limitedReady)
+	m.reconnectMu.Unlock()
+
+	// Releasing gen 2 flushes both held tail events in order.
+	close(releaseSecond)
+
+	assert.Eventually(t, func() bool {
+		m.reconnectMu.Lock()
+		defer m.reconnectMu.Unlock()
+
+		return len(m.limitedHold) == 0 && len(m.limitedReady) == 2
+	}, 2*time.Second, 5*time.Millisecond)
+}
+
+func TestMatrixCreateParentReplyAndResolveThreadRootAbortOnHungEventServer(t *testing.T) {
+	unblock := make(chan struct{})
+	defer close(unblock)
+
+	syncPayload := map[string]any{
+		"next_batch": "s1",
+		"rooms": map[string]any{
+			"join": map[string]any{
+				"!hung:example.org": map[string]any{
+					"state": map[string]any{
+						"events": []map[string]any{
+							{"type": "m.room.member", "state_key": "@alice:example.org", "sender": "@alice:example.org", "content": map[string]any{"membership": "join"}},
+						},
+					},
+				},
+			},
+		},
+	}
+
+	m, cleanup := newTestMatrixWithSync(t, syncPayload, func(_ http.ResponseWriter, r *http.Request) bool {
+		if strings.Contains(r.URL.Path, "/event/") {
+			select {
+			case <-r.Context().Done():
+			case <-unblock:
+			}
+
+			return true
+		}
+
+		return false
+	})
+	defer cleanup()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 150*time.Millisecond)
+	defer cancel()
+
+	start := time.Now()
+
+	_, err := m.createParentReply(ctx, "!hung:example.org", "$parent-hung", 0, "@")
+	if err == nil {
+		t.Fatal("expected createParentReply to fail when /event hangs past context deadline")
+	}
+
+	assert.Less(t, time.Since(start), time.Second)
+
+	ctx2, cancel2 := context.WithTimeout(t.Context(), 150*time.Millisecond)
+	defer cancel2()
+
+	start2 := time.Now()
+	gotRoot := m.resolveThreadRoot(ctx2, "!hung:example.org", "$reply-hung")
+	assert.Equal(t, id.EventID("$reply-hung"), gotRoot)
+	assert.Less(t, time.Since(start2), time.Second)
 }

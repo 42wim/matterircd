@@ -574,7 +574,7 @@ type readySyncer struct {
 	isSynced      func() bool
 	beforeLimited func(map[id.RoomID]string)
 	afterLimited  func(map[id.RoomID]string)
-	reconnected   func(ReconnectInfo)
+	reconnected   func(ReconnectInfo) bool
 	named         func(*mautrix.RespSync)
 	track         func(*mautrix.RespSync, bool)
 	summary       func(*mautrix.RespSync)
@@ -668,16 +668,20 @@ func (r *readySyncer) ProcessResponse(ctx context.Context, res *mautrix.RespSync
 
 	r.once.Do(r.ready)
 
+	deliveredLimited := false
+
 	if reconnected && r.reconnected != nil {
 		if limited == nil {
 			limited = limitedRoomsFromSync(res)
 		}
 
-		r.reconnected(ReconnectInfo{
+		deliveredLimited = r.reconnected(ReconnectInfo{
 			Downtime:     downtime,
 			LimitedRooms: limited,
 		})
-	} else if len(limited) > 0 && r.afterLimited != nil {
+	}
+
+	if !deliveredLimited && len(limited) > 0 && r.afterLimited != nil {
 		r.afterLimited(limited)
 	}
 
