@@ -420,3 +420,240 @@ func TestWhoisCacheBoundedEviction(t *testing.T) {
 		t.Fatalf("unexpected eviction state: ok1=%v ok2=%v hasExpiredURL=%v total=%d", ok1, ok2, hasExpiredURL, total)
 	}
 }
+
+func TestRefreshUserInfoConsolidatesLIDAndCooldown(t *testing.T) {
+	const (
+		aliceJID = "15550100111@s.whatsapp.net"
+		aliceLID = "321654987@lid"
+		bobJID   = "15550100222@s.whatsapp.net"
+	)
+
+	lidParsed, _ := types.ParseJID(aliceLID)
+	c := New(Credentials{})
+
+	// Pre-populate LID-only user (e.g. from group membership before PN was known).
+	c.CacheUser(&User{JID: aliceLID, PushName: "Alice", About: "StaleAbout"})
+
+	var bobCalls atomic.Int32
+
+	c.fetchUserInfoFunc = func(_ context.Context, jids []types.JID) (map[types.JID]types.UserInfo, error) {
+		if jids[0].String() == bobJID {
+			bobCalls.Add(1)
+
+			return nil, errors.New("usync failed")
+		}
+
+		return map[types.JID]types.UserInfo{
+			jids[0]: {
+				Status: "FreshAbout",
+				LID:    lidParsed,
+			},
+		}, nil
+	}
+
+	u := c.RefreshUserInfo(t.Context(), aliceJID)
+	if u == nil || u.PushName != "Alice" || u.About != "FreshAbout" || u.LID != aliceLID {
+		t.Fatalf("expected consolidated LID user, got %+v", u)
+	}
+
+	// Old LID entry must be removed so GetUsers has no duplicate and LID resolves to canonical JID.
+	if len(c.GetUsers()) != 1 {
+		t.Fatalf("expected 1 consolidated user, got %d", len(c.GetUsers()))
+	}
+
+	viaLID := c.GetUser(aliceLID)
+	if viaLID == nil || viaLID.JID != aliceJID || viaLID.About != "FreshAbout" {
+		t.Fatalf("expected LID lookup to resolve canonical user, got %+v", viaLID)
+	}
+
+	// Transient error applies 30s cooldown on RefreshUserInfo.
+	c.CacheUser(&User{JID: bobJID, About: "CachedBob"})
+
+	if got := c.RefreshUserInfo(t.Context(), bobJID); got == nil || got.About != "CachedBob" {
+		t.Fatalf("expected cached fallback for bob, got %+v", got)
+	}
+
+	_ = c.RefreshUserInfo(t.Context(), bobJID)
+	if bobCalls.Load() != 1 {
+		t.Fatalf("expected 30s cooldown hit on RefreshUserInfo, calls=%d", bobCalls.Load())
+	}
+}
+
+func TestWhoisOfflineFallbackAndSessionCancelNoCooldown(t *testing.T) {
+	const aliceJID = "15550100111@s.whatsapp.net"
+
+	c := New(Credentials{})
+	c.SetEnablePresence(true)
+	c.CacheUser(&User{JID: aliceJID, About: "OfflineAbout"})
+
+	// Disconnected/nil wa fallback returns cached data without stamping any cooldown.
+	if got := c.GetUserAvatarURL(t.Context(), aliceJID); got != "" {
+		t.Fatalf("expected empty offline avatar, got %q", got)
+	}
+
+	if got := c.RefreshUserInfo(t.Context(), aliceJID); got == nil || got.About != "OfflineAbout" {
+		t.Fatalf("expected cached offline user info, got %+v", got)
+	}
+
+	if got := c.GetPresenceFresh(t.Context(), aliceJID); got != nil {
+		t.Fatalf("expected nil offline presence, got %+v", got)
+	}
+
+	c.Users.mu.RLock()
+	stamped := len(c.Users.avatarCacheUntil) + len(c.Users.infoCacheUntil) + len(c.Users.presenceSubUntil)
+	c.Users.mu.RUnlock()
+
+	if stamped != 0 {
+		t.Fatalf("offline fallback must not stamp WHOIS cache/cooldowns, got %d entries", stamped)
+	}
+
+	// Session context cancel aborts RefreshUserInfo without stamping 30s cooldown.
+	sessionCtx, cancelSession := context.WithCancel(t.Context())
+
+	c.Lock()
+	c.Ctx = sessionCtx
+	c.Unlock()
+
+	started := make(chan struct{}, 1)
+	c.fetchUserInfoFunc = func(ctx context.Context, _ []types.JID) (map[types.JID]types.UserInfo, error) {
+		started <- struct{}{}
+
+		<-ctx.Done()
+
+		return nil, ctx.Err()
+	}
+
+	done := make(chan *User, 1)
+
+	go func() {
+		done <- c.RefreshUserInfo(t.Context(), aliceJID)
+	}()
+
+	<-started
+	cancelSession()
+	<-done
+
+	c.Users.mu.RLock()
+	_, stampedInfo := c.Users.infoCacheUntil[aliceJID]
+	c.Users.mu.RUnlock()
+
+	if stampedInfo {
+		t.Fatal("sessionCtx cancellation must not stamp infoCacheUntil cooldown")
+	}
+}
+
+func TestGetPresenceFreshGenGuardLeaderCancelAndErrorCooldown(t *testing.T) {
+	const (
+		aliceJID = "15550100111@s.whatsapp.net"
+		bobJID   = "15550100222@s.whatsapp.net"
+	)
+
+	aliceParsed, _ := types.ParseJID(aliceJID)
+
+	// 1. Live toggle SetEnablePresence(false)->(true) mid-subscribe invalidates stale gen.
+	c := New(Credentials{})
+	c.presenceWaitTimeout = 20 * time.Millisecond
+	c.SetEnablePresence(true)
+
+	var (
+		subCalls atomic.Int32
+		gate     = make(chan struct{})
+		entered  = make(chan struct{}, 1)
+	)
+
+	c.subscribePresenceFunc = func(_ context.Context, jid types.JID) error {
+		if jid.String() == bobJID {
+			subCalls.Add(1)
+
+			return errors.New("subscribe failed")
+		}
+
+		if subCalls.Add(1) == 1 {
+			entered <- struct{}{}
+
+			<-gate
+		}
+
+		return nil
+	}
+
+	done := make(chan *Presence, 1)
+
+	go func() {
+		done <- c.GetPresenceFresh(t.Context(), aliceJID)
+	}()
+
+	<-entered
+	c.SetEnablePresence(false)
+	c.SetEnablePresence(true)
+	close(gate)
+	<-done
+
+	// Next lookup must re-subscribe (not be blocked by stale pre-toggle stamp).
+	_ = c.GetPresenceFresh(t.Context(), aliceJID)
+	if subCalls.Load() != 2 {
+		t.Fatalf("expected re-subscribe after presence toggle, calls=%d", subCalls.Load())
+	}
+
+	// 2. Subscribe error stamps 30s cooldown.
+	_ = c.GetPresenceFresh(t.Context(), bobJID)
+	_ = c.GetPresenceFresh(t.Context(), bobJID)
+
+	if subCalls.Load() != 3 {
+		t.Fatalf("expected error cooldown on bobJID, total calls=%d", subCalls.Load())
+	}
+
+	// 3. Leader cancel during waitForPresence lets concurrent waiter retry and receive event.
+	c2 := New(Credentials{})
+	c2.presenceWaitTimeout = 200 * time.Millisecond
+	c2.SetEnablePresence(true)
+
+	var (
+		c2Calls atomic.Int32
+		c2Start = make(chan struct{}, 2)
+		deliver = make(chan struct{}, 1)
+	)
+
+	go func() {
+		<-deliver
+		c2.handleWhatsAppEvent(&events.Presence{From: aliceParsed, Unavailable: false})
+	}()
+
+	c2.subscribePresenceFunc = func(_ context.Context, _ types.JID) error {
+		n := c2Calls.Add(1)
+
+		c2Start <- struct{}{}
+
+		if n == 2 {
+			deliver <- struct{}{}
+		}
+
+		return nil
+	}
+
+	leaderCtx, cancelLeader := context.WithCancel(t.Context())
+	leaderDone := make(chan *Presence, 1)
+
+	go func() {
+		leaderDone <- c2.GetPresenceFresh(leaderCtx, aliceJID)
+	}()
+
+	<-c2Start
+
+	waiterDone := make(chan *Presence, 1)
+
+	go func() {
+		waiterDone <- c2.GetPresenceFresh(t.Context(), aliceJID)
+	}()
+
+	time.Sleep(10 * time.Millisecond)
+	cancelLeader()
+	<-leaderDone
+
+	got := <-waiterDone
+	assertPresence(t, got, StatusOnline, 0)
+
+	if c2Calls.Load() != 2 {
+		t.Fatalf("expected waiter retry after leader cancel, calls=%d", c2Calls.Load())
+	}
+}

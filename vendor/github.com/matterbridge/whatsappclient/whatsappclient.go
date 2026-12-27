@@ -110,6 +110,7 @@ type Client struct {
 	resetInFlightGen       atomic.Uint64
 	resetMu                sync.Mutex
 	connectGen             atomic.Uint64
+	presenceGen            atomic.Uint64
 	watchdogResetWall      atomic.Int64
 	watchdogResetSeq       atomic.Uint64
 	watchdogClock          func() time.Time

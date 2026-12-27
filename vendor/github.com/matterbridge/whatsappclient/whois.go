@@ -38,15 +38,24 @@ type presenceSubFlight struct {
 	completed bool
 }
 
-// IsBot reports whether the user JID identifies an official WhatsApp/Meta AI bot.
-func (u *User) IsBot() bool {
-	if u == nil || u.JID == "" {
+// IsBotJID reports whether rawJID identifies an official WhatsApp/Meta AI bot.
+func IsBotJID(rawJID string) bool {
+	if rawJID == "" {
 		return false
 	}
 
-	jid, err := types.ParseJID(u.JID)
+	jid, err := types.ParseJID(rawJID)
 
 	return err == nil && jid.IsBot()
+}
+
+// IsBot reports whether the user JID identifies an official WhatsApp/Meta AI bot.
+func (u *User) IsBot() bool {
+	if u == nil {
+		return false
+	}
+
+	return IsBotJID(u.JID)
 }
 
 func clonePresence(p *Presence) *Presence {
@@ -491,6 +500,17 @@ func (c *Client) stampInfoCacheUntil(key string, ttl time.Duration) {
 	c.Users.mu.Unlock()
 }
 
+func (c *Client) consolidateUserLIDLocked(u *User) {
+	if u.LID == "" || u.JID == u.LID {
+		return
+	}
+
+	if oldLID, hasOld := c.Users.users[u.LID]; hasOld {
+		*u = *mergeUser(oldLID, u)
+		delete(c.Users.users, u.LID)
+	}
+}
+
 func (c *Client) applyFetchedUserInfo(nonAD types.JID, key string, info types.UserInfo) *User {
 	now := time.Now()
 	me := c.Me()
@@ -522,6 +542,8 @@ func (c *Client) applyFetchedUserInfo(nonAD types.JID, key string, info types.Us
 	if me != nil && me.JID == key {
 		u.Me = true
 	}
+
+	c.consolidateUserLIDLocked(&u)
 
 	// Authoritatively replace About so clearing a WhatsApp About status is reflected.
 	u.About = strings.TrimSpace(info.Status)
@@ -603,9 +625,8 @@ func (c *Client) GetPresenceFresh(ctx context.Context, userID string) *Presence 
 
 func (c *Client) acquirePresenceSubscribe(ctx context.Context, key string) (*Presence, bool, *presenceSubFlight) {
 	for {
-		curGen := c.connectGen.Load()
-
 		c.Users.mu.Lock()
+		curGen := c.presenceGen.Load()
 		cached := clonePresence(c.Users.presences[key])
 
 		if until := c.Users.presenceSubUntil[key]; !until.IsZero() && time.Now().Before(until) && c.Users.presenceSubGen[key] == curGen {
@@ -701,6 +722,10 @@ func (c *Client) stampPresenceSub(key string, gen uint64, ttl time.Duration) {
 	c.Users.mu.Lock()
 	defer c.Users.mu.Unlock()
 
+	if !c.enablePresence.Load() || c.presenceGen.Load() != gen {
+		return
+	}
+
 	if c.Users.presenceSubUntil == nil {
 		c.Users.presenceSubUntil = make(map[string]time.Time)
 	}
@@ -725,7 +750,7 @@ func (c *Client) executePresenceSubscribe(ctx context.Context, nonAD types.JID, 
 	subFn := c.subscribePresenceFunc
 	waitTimeout := c.presenceWaitTimeout
 	canFetch := c.enablePresence.Load() && c.canFetchWhatsAppLocked(subFn != nil)
-	curGen := c.connectGen.Load()
+	curGen := c.presenceGen.Load()
 	c.RUnlock()
 
 	if !canFetch {
@@ -765,14 +790,13 @@ func (c *Client) executePresenceSubscribe(ctx context.Context, nonAD types.JID, 
 		return c.finishPresenceFlight(flight, c.cachedPresence(key))
 	}
 
-	c.stampPresenceSub(key, curGen, whoisCacheTTL)
-
-	return c.waitForPresence(ctx, subCtx, key, waitCh, waitTimeout, flight)
+	return c.waitForPresence(ctx, subCtx, key, curGen, waitCh, waitTimeout, flight)
 }
 
 func (c *Client) waitForPresence(
 	ctx, subCtx context.Context,
 	key string,
+	curGen uint64,
 	waitCh <-chan *Presence,
 	waitTimeout time.Duration,
 	flight *presenceSubFlight,
@@ -782,17 +806,23 @@ func (c *Client) waitForPresence(
 
 	select {
 	case p := <-waitCh:
-		if !c.enablePresence.Load() {
+		if !c.enablePresence.Load() || c.presenceGen.Load() != curGen {
 			return c.finishPresenceFlight(flight, nil)
 		}
 
+		c.stampPresenceSub(key, curGen, whoisCacheTTL)
+
 		return c.finishPresenceFlight(flight, p)
 	case <-timer.C:
+		c.stampPresenceSub(key, curGen, whoisCacheTTL)
+
 		return c.finishPresenceFlight(flight, c.cachedPresence(key))
 	case <-subCtx.Done():
 		if ctx.Err() != nil {
 			return c.cachedPresence(key)
 		}
+
+		c.stampPresenceSub(key, curGen, whoisCacheTTL)
 
 		return c.finishPresenceFlight(flight, c.cachedPresence(key))
 	}
@@ -823,6 +853,8 @@ func (c *Client) handlePresenceEvent(evt *events.Presence) {
 		return
 	}
 
+	curGen := c.presenceGen.Load()
+
 	canon, _ := c.resolveCanonicalJID(c.eventCtx(), evt.From, types.EmptyJID)
 	if !isUserJID(canon) {
 		return
@@ -850,6 +882,10 @@ func (c *Client) handlePresenceEvent(evt *events.Presence) {
 
 	c.Users.mu.Lock()
 	defer c.Users.mu.Unlock()
+
+	if !c.enablePresence.Load() || c.presenceGen.Load() != curGen {
+		return
+	}
 
 	key := c.Users.resolveJIDLocked(canon.String())
 	c.storePresenceLocked(key, p)
@@ -937,6 +973,8 @@ func (c *Client) handleUserAboutEvent(evt *events.UserAbout) {
 		u.Me = true
 	}
 
+	c.consolidateUserLIDLocked(&u)
+
 	u.About = strings.TrimSpace(evt.Status)
 
 	cp := u
@@ -963,6 +1001,7 @@ func (c *Client) resetPresenceState() {
 	}
 
 	c.Users.mu.Lock()
+	c.presenceGen.Add(1)
 	clear(c.Users.presences)
 	clear(c.Users.presenceSubUntil)
 	clear(c.Users.presenceSubGen)

@@ -929,11 +929,17 @@ func (w *WhatsApp) UserDetails(ctx context.Context, userID string) bridge.UserDe
 
 	details := bridge.UserDetails{
 		Photo: w.wc.GetUserAvatarURL(ctx, userID),
+		IsBot: whatsappclient.IsBotJID(userID),
 	}
 
 	if u := w.wc.RefreshUserInfo(ctx, userID); u != nil {
-		details.Phone = u.PhoneNumber
-		details.IsBot = u.IsBot()
+		if u.IsBot() {
+			details.IsBot = true
+		}
+
+		if !details.IsBot {
+			details.Phone = u.PhoneNumber
+		}
 	}
 
 	return details
