@@ -510,6 +510,22 @@ func (sc *stateCache) removeRoomMember(roomID, userID string) {
 	sc.mu.Unlock()
 }
 
+func (sc *stateCache) roomMemberIDs(roomID string) ([]string, bool) {
+	if roomID == "" {
+		return nil, false
+	}
+
+	sc.mu.RLock()
+	defer sc.mu.RUnlock()
+
+	uids, ok := sc.roomMembers[roomID]
+	if !ok {
+		return nil, false
+	}
+
+	return slices.Clone(uids), true
+}
+
 func (sc *stateCache) roomMemberUsers(roomID string) ([]*User, bool) {
 	if roomID == "" {
 		return nil, false
@@ -627,6 +643,35 @@ func (sc *stateCache) users() []*User {
 	out := make([]*User, 0, len(sc.usersByID))
 	for _, u := range sc.usersByID {
 		out = append(out, cloneUser(u))
+	}
+
+	return out
+}
+
+func (sc *stateCache) forEachUser(fn func(User) bool) {
+	sc.mu.RLock()
+	defer sc.mu.RUnlock()
+
+	for _, u := range sc.usersByID {
+		if u == nil {
+			continue
+		}
+
+		if !fn(*u) {
+			return
+		}
+	}
+}
+
+func (sc *stateCache) userStatuses() map[string]string {
+	sc.mu.RLock()
+	defer sc.mu.RUnlock()
+
+	out := make(map[string]string, len(sc.usersByID))
+	for _, u := range sc.usersByID {
+		if u != nil && u.Status != "" {
+			out[u.ID] = u.Status
+		}
 	}
 
 	return out

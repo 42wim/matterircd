@@ -987,6 +987,32 @@ func (c *Client) CreateRoom(ctx context.Context, name string, private bool) (*Ro
 	return cloneRoom(room), nil
 }
 
+// RoomMemberIDs returns cached member user IDs for roomID without cloning User
+// structs, falling back to GetRoomMembers when the room's member list is not cached.
+func (c *Client) RoomMemberIDs(ctx context.Context, roomID string) ([]string, error) {
+	if roomID == "" {
+		return nil, errors.New("rocketchatclient: roomID is required")
+	}
+
+	if ids, ok := c.cache.roomMemberIDs(roomID); ok {
+		return ids, nil
+	}
+
+	members, err := c.GetRoomMembers(ctx, roomID)
+	if err != nil {
+		return nil, err
+	}
+
+	ids := make([]string, 0, len(members))
+	for _, m := range members {
+		if m != nil && m.ID != "" {
+			ids = append(ids, m.ID)
+		}
+	}
+
+	return ids, nil
+}
+
 // RoomMembers returns cached members for roomID when known, otherwise fetching them via GetRoomMembers.
 func (c *Client) RoomMembers(ctx context.Context, roomID string) ([]*User, error) {
 	if roomID == "" {
@@ -1042,7 +1068,7 @@ func (c *Client) GetRoomMembers(ctx context.Context, roomID string) ([]*User, er
 		c.cache.upsertUsers(resp.Members)
 
 		for i := range resp.Members {
-			members = append(members, cloneUser(&resp.Members[i]))
+			members = append(members, &resp.Members[i])
 		}
 
 		offset += len(resp.Members)

@@ -2095,12 +2095,13 @@ func (r *RocketChat) GetMe() *bridge.UserInfo {
 }
 
 func (r *RocketChat) GetUsers() []*bridge.UserInfo {
-	rcUsers := r.rc.Users()
-	out := make([]*bridge.UserInfo, 0, len(rcUsers))
+	out := make([]*bridge.UserInfo, 0, r.rc.UserCount())
 
-	for _, u := range rcUsers {
-		out = append(out, r.toBridgeUser(u))
-	}
+	r.rc.ForEachUser(func(u rocketchatclient.User) bool {
+		out = append(out, r.toBridgeUser(&u))
+
+		return true
+	})
 
 	return out
 }
@@ -2197,14 +2198,15 @@ func (r *RocketChat) GetUserCount() int {
 
 func (r *RocketChat) SearchUsers(ctx context.Context, query string) ([]*bridge.UserInfo, error) {
 	q := strings.ToLower(strings.TrimSpace(query))
-	rcUsers := r.rc.Users()
-	out := make([]*bridge.UserInfo, 0, len(rcUsers))
+	out := make([]*bridge.UserInfo, 0, r.rc.UserCount())
 
-	for _, u := range rcUsers {
+	r.rc.ForEachUser(func(u rocketchatclient.User) bool {
 		if q == "" || strings.Contains(strings.ToLower(u.Username), q) || strings.Contains(strings.ToLower(u.Name), q) {
-			out = append(out, r.toBridgeUser(u))
+			out = append(out, r.toBridgeUser(&u))
 		}
-	}
+
+		return true
+	})
 
 	return out, nil
 }
@@ -2389,6 +2391,20 @@ func (r *RocketChat) GetChannelID(ctx context.Context, name, teamID string) stri
 	}
 
 	return ""
+}
+
+func (r *RocketChat) GetChannelUserIDs(ctx context.Context, channelID string) ([]string, error) {
+	ids, err := r.rc.RoomMemberIDs(ctx, channelID)
+	if err == nil {
+		return ids, nil
+	}
+
+	room, ok := r.rc.Room(channelID)
+	if !ok || len(room.UIDs) == 0 {
+		return nil, err
+	}
+
+	return room.UIDs, nil
 }
 
 func (r *RocketChat) GetChannelUsers(ctx context.Context, channelID string) ([]*bridge.UserInfo, error) {
@@ -2605,16 +2621,7 @@ func (r *RocketChat) StatusUser(ctx context.Context, userID string) (string, err
 }
 
 func (r *RocketChat) StatusUsers(ctx context.Context) (map[string]string, error) {
-	rcUsers := r.rc.Users()
-	out := make(map[string]string, len(rcUsers))
-
-	for _, u := range rcUsers {
-		if u.Status != "" {
-			out[u.ID] = u.Status
-		}
-	}
-
-	return out, nil
+	return r.rc.UserStatuses(), nil
 }
 
 func (r *RocketChat) IsOnline(status string) bool {

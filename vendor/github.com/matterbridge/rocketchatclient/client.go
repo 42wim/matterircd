@@ -275,6 +275,23 @@ func (c *Client) Users() []*User {
 	return c.cache.users()
 }
 
+// ForEachUser invokes fn for every cached user without cloning User structs or
+// slices. Callers must treat slices in u as read-only and must not invoke
+// cache-mutating methods on Client from within fn.
+func (c *Client) ForEachUser(fn func(User) bool) {
+	if fn == nil {
+		return
+	}
+
+	c.cache.forEachUser(fn)
+}
+
+// UserStatuses returns a map of userID -> non-empty status for all cached users
+// without cloning User structs.
+func (c *Client) UserStatuses() map[string]string {
+	return c.cache.userStatuses()
+}
+
 // UserCount returns the number of cached users without cloning them.
 func (c *Client) UserCount() int {
 	return c.cache.userCount()

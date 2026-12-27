@@ -1281,14 +1281,46 @@ func (m *Client) updateUserLocked(id string, updateAt int64, deleteAt int64, use
 		}
 	}
 
-	updated := *cachedUser
-	if !applyUserFieldUpdates(&updated, updateAt, deleteAt, username, email, firstName, lastName, nickname, position, roles, props, timezone, isBot, rawActivity) {
+	if !userNeedsUpdate(cachedUser, updateAt, deleteAt, username, email, firstName, lastName, nickname, position, roles, props, timezone, isBot, rawActivity) {
 		return cachedUser
 	}
+
+	updated := *cachedUser
+	applyUserFieldUpdates(&updated, updateAt, deleteAt, username, email, firstName, lastName, nickname, position, roles, props, timezone, isBot, rawActivity)
 
 	m.Users.users[id] = &updated
 
 	return &updated
+}
+
+func userStringsChanged(cached *model.User, username, email, firstName, lastName, nickname, position, roles string) bool {
+	return cached.Username != username ||
+		cached.Email != email ||
+		cached.FirstName != firstName ||
+		cached.LastName != lastName ||
+		cached.Nickname != nickname ||
+		cached.Position != position ||
+		cached.Roles != roles
+}
+
+func userNeedsUpdate(cached *model.User, updateAt, deleteAt int64, username, email, firstName, lastName, nickname, position, roles string, props, timezone map[string]string, isBot bool, rawActivity int64) bool {
+	if isBot != cached.IsBot ||
+		rawActivity > cached.LastActivityAt ||
+		(updateAt > 0 && cached.UpdateAt != updateAt) ||
+		(deleteAt >= 0 && cached.DeleteAt != deleteAt) ||
+		userStringsChanged(cached, username, email, firstName, lastName, nickname, position, roles) {
+		return true
+	}
+
+	if timezone != nil && !maps.Equal(cached.Timezone, timezone) {
+		return true
+	}
+
+	if props != nil && !maps.Equal(cached.Props, props) {
+		return true
+	}
+
+	return false
 }
 
 func setStringField(dst *string, val string, changed *bool) {
@@ -1329,12 +1361,12 @@ func applyUserFieldUpdates(updated *model.User, updateAt, deleteAt int64, userna
 	setStringField(&updated.Position, position, &changed)
 	setStringField(&updated.Roles, roles, &changed)
 
-	if timezone != nil {
+	if timezone != nil && !maps.Equal(updated.Timezone, timezone) {
 		updated.Timezone = timezone
 		changed = true
 	}
 
-	if props != nil {
+	if props != nil && !maps.Equal(updated.Props, props) {
 		updated.Props = props
 		changed = true
 	}
