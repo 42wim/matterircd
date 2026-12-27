@@ -1579,6 +1579,8 @@ LogExcludeChannels = ["#noisy-channel", "19:by-id@thread.tacv2"]
 }
 
 func TestMSTeamsAttachmentsToBridgeFilesDimensions(t *testing.T) {
+	const msgURL = "https://teams.live.com/l/message/19%3Aconv%40thread.v2/1798342815037"
+
 	files := attachmentsToBridgeFiles([]msteamsclient.Attachment{
 		{
 			Name:        "MMh6kVFu.png",
@@ -1593,14 +1595,47 @@ func TestMSTeamsAttachmentsToBridgeFilesDimensions(t *testing.T) {
 			ContentType: "application/pdf",
 			URL:         "https://tenant.sharepoint.com/notes.pdf",
 		},
-	})
-	if len(files) != 2 {
-		t.Fatalf("expected 2 files, got %d", len(files))
+		{
+			ContentType: "image/png",
+			URL:         "https://us-api.asm.skype.com/v1/objects/0-cus-d1-abc/views/imgo",
+			Width:       1536,
+			Height:      2040,
+		},
+		{
+			Name:        "pasted.jpg",
+			ContentType: "image/jpeg",
+			URL:         "https://eu-prod.asyncgw.teams.microsoft.com/v1/objects/0-weu-d2-def/views/imgo",
+			Width:       1204,
+			Height:      1600,
+		},
+	}, msgURL)
+	if len(files) != 4 {
+		t.Fatalf("expected 4 files, got %d", len(files))
 	}
 
+	assert.Equal(t, "https://tenant.sharepoint.com/MMh6kVFu.png", files[0].URL)
 	assert.Equal(t, int64(44032), files[0].Size)
 	assert.Equal(t, 652, files[0].Width)
 	assert.Equal(t, 437, files[0].Height)
+	assert.Equal(t, "https://tenant.sharepoint.com/notes.pdf", files[1].URL)
 	assert.Equal(t, 0, files[1].Width)
 	assert.Equal(t, 0, files[1].Height)
+	// Auth-gated inline AMS URLs fall back to the Teams message deep link so browser clicks work without skypetoken.
+	assert.Equal(t, msgURL, files[2].URL)
+	assert.Equal(t, 1536, files[2].Width)
+	assert.Equal(t, 2040, files[2].Height)
+	assert.Equal(t, msgURL, files[3].URL)
+	assert.Equal(t, 1204, files[3].Width)
+	assert.Equal(t, 1600, files[3].Height)
+
+	// Without a message URL, the raw AMS URL is preserved.
+	fallback := attachmentsToBridgeFiles([]msteamsclient.Attachment{{
+		ContentType: "image/png",
+		URL:         "https://us-api.asm.skype.com/v1/objects/0-cus-d1-abc/views/imgo",
+	}}, "")
+	if len(fallback) != 1 {
+		t.Fatalf("expected 1 fallback file, got %d", len(fallback))
+	}
+
+	assert.Equal(t, "https://us-api.asm.skype.com/v1/objects/0-cus-d1-abc/views/imgo", fallback[0].URL)
 }

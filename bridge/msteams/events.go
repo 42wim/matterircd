@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"errors"
+	"net/url"
 	"regexp"
 	"slices"
 	"strings"
@@ -515,7 +516,7 @@ func (m *MSTeams) chatMessageToEvent(ctx context.Context, post *msteamsclient.Ch
 	rc := m.cfg.Current()
 	text := m.formatIncomingText(ctx, post, eventKind, parentID, rc)
 
-	files := attachmentsToBridgeFiles(post.Attachments)
+	files := attachmentsToBridgeFiles(post.Attachments, m.postMessageURL(post))
 	if text == "" && len(files) == 0 {
 		return nil
 	}
@@ -780,7 +781,7 @@ func (m *MSTeams) cachePostContext(encodedID, parentID string, sender *bridge.Us
 }
 
 func (m *MSTeams) emitFileEvent(post *msteamsclient.ChatMessage) {
-	files := attachmentsToBridgeFiles(post.Attachments)
+	files := attachmentsToBridgeFiles(post.Attachments, m.postMessageURL(post))
 	if len(files) == 0 {
 		return
 	}
@@ -839,7 +840,40 @@ func (m *MSTeams) formatSummary(text string, maxLen int) string {
 	})
 }
 
-func attachmentsToBridgeFiles(atts []msteamsclient.Attachment) []*bridge.File {
+func (m *MSTeams) postMessageURL(post *msteamsclient.ChatMessage) string {
+	if post == nil {
+		return ""
+	}
+
+	var acctType msteamsclient.AccountType
+	if m != nil && m.mc != nil {
+		acctType = m.mc.TokenState().AccountType
+	}
+
+	return teamsMessageURL(acctType, post.ConversationID, post.ID)
+}
+
+func isTeamsAMSURL(raw string) bool {
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" {
+		return false
+	}
+
+	if !strings.Contains(u.Path, "/v1/objects/") && !strings.Contains(u.Path, "/hostedContents/") {
+		return false
+	}
+
+	host := strings.ToLower(u.Hostname())
+
+	return host == "graph.microsoft.com" ||
+		host == "asm.skype.com" ||
+		strings.HasSuffix(host, ".asm.skype.com") ||
+		strings.HasSuffix(host, ".teams.microsoft.com") ||
+		strings.HasSuffix(host, ".teams.live.com") ||
+		strings.HasSuffix(host, ".spaces.skype.com")
+}
+
+func attachmentsToBridgeFiles(atts []msteamsclient.Attachment, msgURL string) []*bridge.File {
 	if len(atts) == 0 {
 		return nil
 	}
@@ -850,10 +884,15 @@ func attachmentsToBridgeFiles(atts []msteamsclient.Attachment) []*bridge.File {
 			continue
 		}
 
+		link := a.URL
+		if msgURL != "" && isTeamsAMSURL(link) {
+			link = msgURL
+		}
+
 		out = append(out, &bridge.File{
 			Name:     a.Name,
 			Size:     a.Size,
-			URL:      a.URL,
+			URL:      link,
 			MimeType: a.ContentType,
 			Width:    a.Width,
 			Height:   a.Height,
