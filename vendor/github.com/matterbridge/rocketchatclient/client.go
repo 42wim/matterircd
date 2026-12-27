@@ -276,8 +276,9 @@ func (c *Client) Users() []*User {
 }
 
 // ForEachUser invokes fn for every cached user without cloning User structs or
-// slices. Callers must treat slices in u as read-only and must not invoke
-// cache-mutating methods on Client from within fn.
+// slices. Callers must treat slices in u as read-only and must not invoke any
+// cache-accessing methods (read or write) on Client from within fn, as
+// ForEachUser holds the cache RWMutex read lock for the duration of the loop.
 func (c *Client) ForEachUser(fn func(User) bool) {
 	if fn == nil {
 		return

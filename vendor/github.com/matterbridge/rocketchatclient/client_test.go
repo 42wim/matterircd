@@ -517,3 +517,44 @@ func TestCacheForEachUserAndUserStatuses(t *testing.T) {
 		t.Fatalf("unexpected UserStatuses: %+v", statuses)
 	}
 }
+
+func TestRoomMemberIDsEmptyRoomAndDeduplication(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+
+		switch r.URL.Path {
+		case "/api/v1/channels.members":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				testFieldSuccess: true,
+				"total":          3,
+				"members": []map[string]any{
+					{testFieldID: "u1", "username": testUserAlice},
+					{testFieldID: "u1", "username": testUserAlice},
+					{testFieldID: "u2", "username": testUserBob},
+				},
+			})
+		case "/api/v1/channels.roles":
+			_ = json.NewEncoder(w).Encode(map[string]any{testFieldSuccess: true, "roles": []any{}})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	c := newUnitClient(t, srv.URL, nil)
+	c.cache.upsertRoom(&Room{ID: testRoomID, Type: RoomTypeChannel, Name: testRoomGeneral})
+
+	_, err := c.RoomMemberIDs(t.Context(), "")
+	if err == nil {
+		t.Fatal("expected error for empty roomID")
+	}
+
+	ids, err := c.RoomMemberIDs(t.Context(), testRoomID)
+	if err != nil {
+		t.Fatalf("RoomMemberIDs failed: %v", err)
+	}
+
+	if len(ids) != 2 || ids[0] != "u1" || ids[1] != "u2" {
+		t.Fatalf("expected deduplicated [u1 u2], got %v", ids)
+	}
+}

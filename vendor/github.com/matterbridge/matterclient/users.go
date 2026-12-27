@@ -1323,55 +1323,36 @@ func userNeedsUpdate(cached *model.User, updateAt, deleteAt int64, username, ema
 	return false
 }
 
-func setStringField(dst *string, val string, changed *bool) {
-	if *dst != val {
-		*dst = val
-		*changed = true
-	}
-}
-
-func applyUserFieldUpdates(updated *model.User, updateAt, deleteAt int64, username, email, firstName, lastName, nickname, position, roles string, props, timezone map[string]string, isBot bool, rawActivity int64) bool {
-	changed := false
-
-	if isBot != updated.IsBot {
-		updated.IsBot = isBot
-		changed = true
-	}
+func applyUserFieldUpdates(updated *model.User, updateAt, deleteAt int64, username, email, firstName, lastName, nickname, position, roles string, props, timezone map[string]string, isBot bool, rawActivity int64) {
+	updated.IsBot = isBot
 
 	if rawActivity > updated.LastActivityAt {
 		updated.LastActivityAt = rawActivity
-		changed = true
 	}
 
-	if updateAt > 0 && updated.UpdateAt != updateAt {
+	if updateAt > 0 {
 		updated.UpdateAt = updateAt
-		changed = true
 	}
 
-	if deleteAt >= 0 && updated.DeleteAt != deleteAt {
+	if deleteAt >= 0 {
 		updated.DeleteAt = deleteAt
-		changed = true
 	}
 
-	setStringField(&updated.Username, username, &changed)
-	setStringField(&updated.Email, email, &changed)
-	setStringField(&updated.FirstName, firstName, &changed)
-	setStringField(&updated.LastName, lastName, &changed)
-	setStringField(&updated.Nickname, nickname, &changed)
-	setStringField(&updated.Position, position, &changed)
-	setStringField(&updated.Roles, roles, &changed)
+	updated.Username = username
+	updated.Email = email
+	updated.FirstName = firstName
+	updated.LastName = lastName
+	updated.Nickname = nickname
+	updated.Position = position
+	updated.Roles = roles
 
-	if timezone != nil && !maps.Equal(updated.Timezone, timezone) {
+	if timezone != nil {
 		updated.Timezone = timezone
-		changed = true
 	}
 
-	if props != nil && !maps.Equal(updated.Props, props) {
+	if props != nil {
 		updated.Props = props
-		changed = true
 	}
-
-	return changed
 }
 
 // WsGetStatuses requests all user statuses over the WebSocket.

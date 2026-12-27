@@ -1,10 +1,20 @@
 package googlechatclient
 
 import (
+	"errors"
 	"fmt"
+	"io"
 	"strings"
 	"testing"
 )
+
+type errReader struct {
+	err error
+}
+
+func (e errReader) Read([]byte) (int, error) {
+	return 0, e.err
+}
 
 func TestEmitIncomingChatMessageDedupAndEdits(t *testing.T) {
 	c := New(Credentials{})
@@ -128,6 +138,29 @@ func TestConsumeWebChannelChunksPooledReader(t *testing.T) {
 		if !hadFrames || sess.aid.Load() != int64(i+1) || stats.noop != 1 {
 			t.Fatalf("iteration %d unexpected result: hadFrames=%v aid=%d stats=%+v", i, hadFrames, sess.aid.Load(), stats)
 		}
+	}
+
+	// A non-EOF read error must propagate and still leave the pooled reader clean for reuse.
+	readBoom := errors.New("stream reset")
+	errSess := &webChannelSession{}
+
+	var errStats webChannelPollStats
+
+	_, err := c.consumeWebChannelChunks(t.Context(), errSess, io.MultiReader(strings.NewReader("13\n"), errReader{err: readBoom}), &errStats)
+	if !errors.Is(err, readBoom) {
+		t.Fatalf("expected read error %v, got %v", readBoom, err)
+	}
+
+	afterSess := &webChannelSession{}
+
+	var afterStats webChannelPollStats
+
+	payload := `[[99,["noop"]]]`
+	stream := fmt.Sprintf("%d\n%s", len(payload), payload)
+
+	hadFrames, err := c.consumeWebChannelChunks(t.Context(), afterSess, strings.NewReader(stream), &afterStats)
+	if err != nil || !hadFrames || afterSess.aid.Load() != 99 || afterStats.noop != 1 {
+		t.Fatalf("pooled reader corrupted after error: hadFrames=%v err=%v aid=%d stats=%+v", hadFrames, err, afterSess.aid.Load(), afterStats)
 	}
 }
 

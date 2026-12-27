@@ -1003,11 +1003,24 @@ func (c *Client) RoomMemberIDs(ctx context.Context, roomID string) ([]string, er
 		return nil, err
 	}
 
+	if ids, ok := c.cache.roomMemberIDs(roomID); ok {
+		return ids, nil
+	}
+
 	ids := make([]string, 0, len(members))
+	seen := make(map[string]struct{}, len(members))
+
 	for _, m := range members {
-		if m != nil && m.ID != "" {
-			ids = append(ids, m.ID)
+		if m == nil || m.ID == "" {
+			continue
 		}
+
+		if _, dup := seen[m.ID]; dup {
+			continue
+		}
+
+		seen[m.ID] = struct{}{}
+		ids = append(ids, m.ID)
 	}
 
 	return ids, nil

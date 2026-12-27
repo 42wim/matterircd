@@ -465,3 +465,47 @@ func TestCookieHeaderCacheRefreshAndFallback(t *testing.T) {
 		t.Fatalf("expected fallback cookie header, got %q", got)
 	}
 }
+
+func TestCookieHeaderCacheWizSAPISIDAndReuse(t *testing.T) {
+	c := New(Credentials{
+		Cookies: map[string]string{
+			"SID":  "sid-1",
+			"OSID": "osid-1",
+		},
+	})
+	c.loadInitialTokenState()
+
+	// Updating SAPISID via applyWizTokensLocked must refresh cached headers.
+	c.authMu.Lock()
+	c.applyWizTokensLocked(map[string]any{"WZsZ1e": "wiz-sapisid-99"}, "")
+	c.authMu.Unlock()
+
+	reqWiz, err := http.NewRequestWithContext(t.Context(), http.MethodGet, chatOriginURL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	c.applyCookieAndAuthUserHeaders(reqWiz)
+
+	if got := reqWiz.Header.Get("Cookie"); !strings.Contains(got, "SAPISID=wiz-sapisid-99") {
+		t.Fatalf("expected SAPISID refresh in cached Cookie header, got %q", got)
+	}
+
+	// Repeated applyCookieAndAuthUserHeaders calls must reuse the cached Cookie
+	// header without rebuilding it (only http.Header.Set's 1-element slice alloc).
+	reqReuse, err := http.NewRequestWithContext(t.Context(), http.MethodGet, chatOriginURL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	allocs := testing.AllocsPerRun(50, func() {
+		c.applyCookieAndAuthUserHeaders(reqReuse)
+	})
+	if allocs > 1 {
+		t.Fatalf("expected <=1 alloc for cached applyCookieAndAuthUserHeaders, got %v", allocs)
+	}
+
+	if !strings.Contains(reqReuse.Header.Get("Cookie"), "SAPISID=wiz-sapisid-99") {
+		t.Fatalf("unexpected reused Cookie header: %q", reqReuse.Header.Get("Cookie"))
+	}
+}
