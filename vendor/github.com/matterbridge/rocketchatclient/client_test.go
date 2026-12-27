@@ -321,6 +321,17 @@ func TestRoomMembersRolesAndURLs(t *testing.T) {
 	if got := c.ResolveAttachmentURL("/file-upload/f1/pic.png"); got != srv.URL+"/file-upload/f1/pic.png" {
 		t.Fatalf("unexpected ResolveAttachmentURL: %s", got)
 	}
+
+	var att Attachment
+
+	err = json.Unmarshal([]byte(`{"title":"pic.png","image_url":"/file-upload/f1/pic.png","image_type":"image/png","image_size":43008,"image_dimensions":{"width":1536,"height":2040}}`), &att)
+	if err != nil {
+		t.Fatalf("unmarshal Attachment failed: %v", err)
+	}
+
+	if att.ImageType != "image/png" || att.ImageSize != 43008 || att.ImageDimensions == nil || att.ImageDimensions.Width != 1536 || att.ImageDimensions.Height != 2040 {
+		t.Fatalf("unexpected Attachment metadata: %+v", att)
+	}
 }
 
 func TestDDPMessageAndNotificationDispatch(t *testing.T) {

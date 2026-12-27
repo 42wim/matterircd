@@ -915,7 +915,7 @@ func formatAttachmentMetadata(atts []signalclient.Attachment, useUnicode bool, l
 	parts := make([]string, 0, len(atts))
 
 	for _, a := range atts {
-		label := utils.FormatFileLabel("attachment", "📎", a.Filename, a.ContentType, int64(a.Size), useUnicode)
+		label := utils.FormatFileLabelWithDimensions("attachment", "📎", a.Filename, a.ContentType, clampUint32ToInt(a.Width), clampUint32ToInt(a.Height), int64(a.Size), useUnicode)
 		parts = append(parts, utils.FormatLink(label, "", linkText, ""))
 	}
 

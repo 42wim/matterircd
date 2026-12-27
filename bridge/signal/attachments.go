@@ -5,6 +5,7 @@ package signal
 import (
 	"context"
 	"errors"
+	"math"
 	"strconv"
 	"strings"
 	"time"
@@ -87,6 +88,10 @@ func (s *Signal) downloadAttachmentHandle(ctx context.Context, att signalclient.
 	return data, err
 }
 
+func clampUint32ToInt(v uint32) int {
+	return int(min(uint64(v), math.MaxInt))
+}
+
 func (s *Signal) registerAttachments(
 	msgID string,
 	atts []signalclient.Attachment,
@@ -113,6 +118,8 @@ func (s *Signal) registerAttachments(
 			Filename:      a.Filename,
 			ContentType:   a.ContentType,
 			Size:          int64(a.Size),
+			Width:         clampUint32ToInt(a.Width),
+			Height:        clampUint32ToInt(a.Height),
 			Downloadable:  s.isAttachmentDownloadable(a),
 			ProxyOverHTTP: true,
 			Handle:        a,

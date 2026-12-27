@@ -957,6 +957,8 @@ func extractMediaContent(msg *waE2E.Message) (string, []Attachment, *waE2E.Conte
 		att := Attachment{
 			ContentType: img.GetMimetype(),
 			Size:        img.GetFileLength(),
+			Width:       img.GetWidth(),
+			Height:      img.GetHeight(),
 			ref:         newAttachmentRef(img, whatsmeow.MediaImage),
 		}
 
@@ -967,6 +969,8 @@ func extractMediaContent(msg *waE2E.Message) (string, []Attachment, *waE2E.Conte
 		att := Attachment{
 			ContentType: vid.GetMimetype(),
 			Size:        vid.GetFileLength(),
+			Width:       vid.GetWidth(),
+			Height:      vid.GetHeight(),
 			ref:         newAttachmentRef(vid, whatsmeow.MediaVideo),
 		}
 
@@ -998,6 +1002,8 @@ func extractMediaContent(msg *waE2E.Message) (string, []Attachment, *waE2E.Conte
 		att := Attachment{
 			ContentType: stk.GetMimetype(),
 			Size:        stk.GetFileLength(),
+			Width:       stk.GetWidth(),
+			Height:      stk.GetHeight(),
 			ref:         newAttachmentRef(stk, whatsmeow.MediaImage),
 		}
 

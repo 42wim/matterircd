@@ -362,6 +362,71 @@ func TestRocketChatFileUploads(t *testing.T) {
 
 	assert.True(t, seenText)
 	assert.True(t, seenFile)
+
+	// Image upload with ImageDimensions & ImageType propagates Width/Height/MimeType on both msg.File and attachment-only paths.
+	imgMsg := &rocketchatclient.Message{
+		ID:   "imgMsg1234567890",
+		File: &rocketchatclient.File{ID: "img1", Name: "pic.jpg"},
+		Attachments: []rocketchatclient.Attachment{
+			{
+				Title:           "pic.jpg",
+				ImageURL:        "/file-upload/img1/pic.jpg",
+				ImageType:       "image/jpeg",
+				ImageSize:       43 * 1024,
+				ImageDimensions: &rocketchatclient.ImageDimensions{Width: 1536, Height: 2040},
+			},
+		},
+	}
+
+	imgFiles := rc.extractFiles(imgMsg)
+	if len(imgFiles) != 1 {
+		t.Fatalf("expected 1 image file, got %d", len(imgFiles))
+	}
+
+	assert.Equal(t, "image/jpeg", imgFiles[0].MimeType)
+	assert.Equal(t, 1536, imgFiles[0].Width)
+	assert.Equal(t, 2040, imgFiles[0].Height)
+
+	attOnlyFiles := rc.extractFiles(&rocketchatclient.Message{
+		ID:          "attOnly1234567890",
+		Attachments: imgMsg.Attachments,
+	})
+	if len(attOnlyFiles) != 1 {
+		t.Fatalf("expected 1 attachment-only file, got %d", len(attOnlyFiles))
+	}
+
+	assert.Equal(t, "image/jpeg", attOnlyFiles[0].MimeType)
+	assert.Equal(t, 1536, attOnlyFiles[0].Width)
+	assert.Equal(t, 2040, attOnlyFiles[0].Height)
+
+	// Multi-file upload with a leading quote attachment and an unfurled link preview matches each file by ID.
+	multiMsg := &rocketchatclient.Message{
+		ID: "multiMsg1234567890",
+		Files: []rocketchatclient.File{
+			{ID: "doc1", Name: "notes.pdf", Type: "application/pdf"},
+			{ID: "img2", Name: "photo.png"},
+		},
+		Attachments: []rocketchatclient.Attachment{
+			{AuthorName: testUserAlice, Text: "quoted", MessageLink: "https://rocket.example.com/channel/general?msg=m1"},
+			{Title: "Example", TitleLink: "https://example.com", ImageURL: "https://example.com/og.png", ImageDimensions: &rocketchatclient.ImageDimensions{Width: 1200, Height: 630}},
+			{Title: "photo.png", ImageURL: "/file-upload/img2/photo.png", ImageType: "image/png", ImageSize: 8192, ImageDimensions: &rocketchatclient.ImageDimensions{Width: 800, Height: 600}},
+			{Title: "notes.pdf", TitleLink: "/file-upload/doc1/notes.pdf", ImageSize: 2048},
+		},
+	}
+
+	multiFiles := rc.extractFiles(multiMsg)
+	if len(multiFiles) != 2 {
+		t.Fatalf("expected 2 multi-upload files, got %d", len(multiFiles))
+	}
+
+	assert.Equal(t, "application/pdf", multiFiles[0].MimeType)
+	assert.Equal(t, int64(2048), multiFiles[0].Size)
+	assert.Equal(t, 0, multiFiles[0].Width)
+	assert.Equal(t, 0, multiFiles[0].Height)
+	assert.Equal(t, "image/png", multiFiles[1].MimeType)
+	assert.Equal(t, int64(8192), multiFiles[1].Size)
+	assert.Equal(t, 800, multiFiles[1].Width)
+	assert.Equal(t, 600, multiFiles[1].Height)
 }
 
 func TestRocketChatThreadedActions(t *testing.T) {

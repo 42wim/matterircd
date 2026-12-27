@@ -1541,7 +1541,7 @@ func TestWhatsAppFormatAttachmentMetadataUnicode(t *testing.T) {
 	assert.Equal(t, "see attached \x0312[📎attachment: report.pdf, application/pdf, 4 KBytes]\x03", w.composePostText(post))
 
 	postOnly := &whatsappclient.ChatMessage{
-		Attachments: []whatsappclient.Attachment{{ContentType: "image/jpeg", Size: 72 * 1024}},
+		Attachments: []whatsappclient.Attachment{{ContentType: "image/jpeg", Size: 72 * 1024, Width: 1204, Height: 1600}},
 	}
-	assert.Equal(t, "\x0312[📎attachment: image/jpeg, 72 KBytes]\x03", w.composePostText(postOnly))
+	assert.Equal(t, "\x0312[📎attachment: image/jpeg, 1204×1600, 72 KBytes]\x03", w.composePostText(postOnly))
 }

@@ -196,6 +196,8 @@ func TestSignalAttachmentHTTPProxyHistorySearchAndDownload(t *testing.T) {
 				Filename:    "quarterly-chart.png",
 				ContentType: "image/png",
 				Size:        payloadSize(payload),
+				Width:       1542,
+				Height:      2048,
 			}},
 		},
 	})
@@ -219,6 +221,8 @@ func TestSignalAttachmentHTTPProxyHistorySearchAndDownload(t *testing.T) {
 	}
 
 	assert.True(t, strings.HasPrefix(fe.Files[0].URL, baseURL+"/media/"), "got URL %q", fe.Files[0].URL)
+	assert.Equal(t, 1542, fe.Files[0].Width)
+	assert.Equal(t, 2048, fe.Files[0].Height)
 
 	status, hdr, body := doSignalMediaGet(t, fe.Files[0].URL)
 	assert.Equal(t, http.StatusOK, status)
@@ -260,6 +264,8 @@ func TestSignalAttachmentHTTPProxyHistorySearchAndDownload(t *testing.T) {
 	}
 
 	assert.Equal(t, fe.Files[0].URL, infos[0].URL)
+	assert.Equal(t, 1542, infos[0].Width)
+	assert.Equal(t, 2048, infos[0].Height)
 
 	info, gotData, err := s.DownloadAttachment(context.Background(), "@@"+msgID, 0)
 	if err != nil {

@@ -118,6 +118,8 @@ func TestWhatsAppAttachmentHTTPProxyHistorySearchAndDownload(t *testing.T) {
 				Filename:    "quarterly-chart.png",
 				ContentType: "image/png",
 				Size:        uint64(len(payload)),
+				Width:       1204,
+				Height:      1600,
 			}},
 		},
 	})
@@ -141,6 +143,8 @@ func TestWhatsAppAttachmentHTTPProxyHistorySearchAndDownload(t *testing.T) {
 	}
 
 	assert.True(t, strings.HasPrefix(fe.Files[0].URL, baseURL+"/media/"), "got URL %q", fe.Files[0].URL)
+	assert.Equal(t, 1204, fe.Files[0].Width)
+	assert.Equal(t, 1600, fe.Files[0].Height)
 
 	status, hdr, body := doWhatsAppMediaGet(t, fe.Files[0].URL)
 	assert.Equal(t, http.StatusOK, status)
@@ -182,6 +186,8 @@ func TestWhatsAppAttachmentHTTPProxyHistorySearchAndDownload(t *testing.T) {
 	}
 
 	assert.Equal(t, fe.Files[0].URL, infos[0].URL)
+	assert.Equal(t, 1204, infos[0].Width)
+	assert.Equal(t, 1600, infos[0].Height)
 
 	info, gotData, err := w.DownloadAttachment(context.Background(), "@@"+msgID, 0)
 	if err != nil {

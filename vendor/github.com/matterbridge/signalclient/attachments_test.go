@@ -42,6 +42,8 @@ func TestDataMessageAttachmentsExtraction(t *testing.T) {
 				Key:                  bytes.Clone(key),
 				Digest:               bytes.Clone(digest),
 				Size:                 new(uint32(1024)),
+				Width:                new(uint32(1542)),
+				Height:               new(uint32(2048)),
 				ContentType:          new("image/png"),
 			},
 			{
@@ -61,8 +63,11 @@ func TestDataMessageAttachmentsExtraction(t *testing.T) {
 	digest[0] = 'Y'
 
 	attKey := post.Attachments[0]
-	if attKey.ID != "cdn-key-abc" || attKey.Filename != fileName || attKey.ContentType != contentType || attKey.Size != size {
-		t.Fatalf("unexpected CdnKey attachment metadata: %+v", attKey)
+	wantKeyMeta := Attachment{ID: "cdn-key-abc", Filename: fileName, ContentType: contentType, Size: size}
+	gotKeyMeta := Attachment{ID: attKey.ID, Filename: attKey.Filename, ContentType: attKey.ContentType, Size: attKey.Size, Width: attKey.Width, Height: attKey.Height}
+
+	if gotKeyMeta != wantKeyMeta {
+		t.Fatalf("unexpected CdnKey attachment metadata: got %+v, want %+v", gotKeyMeta, wantKeyMeta)
 	}
 
 	if !attKey.Downloadable() || len(attKey.ref.ptr.GetThumbnail()) != 0 {
@@ -74,7 +79,10 @@ func TestDataMessageAttachmentsExtraction(t *testing.T) {
 	}
 
 	attID := post.Attachments[1]
-	if attID.ID != "987654321" || !attID.Downloadable() || attID.ref.ptr.GetCdnId() != 987654321 {
+	wantIDMeta := Attachment{ID: "987654321", ContentType: "image/png", Size: 1024, Width: 1542, Height: 2048}
+	gotIDMeta := Attachment{ID: attID.ID, Filename: attID.Filename, ContentType: attID.ContentType, Size: attID.Size, Width: attID.Width, Height: attID.Height}
+
+	if gotIDMeta != wantIDMeta || !attID.Downloadable() || attID.ref.ptr.GetCdnId() != 987654321 {
 		t.Fatalf("unexpected CdnId attachment: %+v", attID)
 	}
 

@@ -245,21 +245,29 @@ type AttachmentField struct {
 	Short bool   `json:"short"`
 }
 
+// ImageDimensions describes the pixel dimensions of an image attachment.
+type ImageDimensions struct {
+	Width  int `json:"width"`
+	Height int `json:"height"`
+}
+
 // Attachment describes a rich or quoted attachment on a Rocket.Chat message.
 type Attachment struct {
-	Color       string            `json:"color"`
-	Title       string            `json:"title"`
-	TitleLink   string            `json:"title_link"`
-	Description string            `json:"description"`
-	Text        string            `json:"text"`
-	AuthorName  string            `json:"author_name"`
-	AuthorIcon  string            `json:"author_icon"`
-	ImageURL    string            `json:"image_url"`
-	ImageSize   int64             `json:"image_size"`
-	AudioURL    string            `json:"audio_url"`
-	VideoURL    string            `json:"video_url"`
-	MessageLink string            `json:"message_link"`
-	Fields      []AttachmentField `json:"fields"`
+	Color           string            `json:"color"`
+	Title           string            `json:"title"`
+	TitleLink       string            `json:"title_link"`
+	Description     string            `json:"description"`
+	Text            string            `json:"text"`
+	AuthorName      string            `json:"author_name"`
+	AuthorIcon      string            `json:"author_icon"`
+	ImageURL        string            `json:"image_url"`
+	ImageType       string            `json:"image_type"`
+	ImageSize       int64             `json:"image_size"`
+	ImageDimensions *ImageDimensions  `json:"image_dimensions,omitempty"`
+	AudioURL        string            `json:"audio_url"`
+	VideoURL        string            `json:"video_url"`
+	MessageLink     string            `json:"message_link"`
+	Fields          []AttachmentField `json:"fields"`
 }
 
 // ReactionSet holds the usernames that reacted with a given emoji.

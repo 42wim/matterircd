@@ -346,6 +346,8 @@ func dataMessageToChatMessage(dm *signalpb.DataMessage, convID, senderACI string
 			Filename:    att.GetFileName(),
 			ContentType: att.GetContentType(),
 			Size:        att.GetSize(),
+			Width:       att.GetWidth(),
+			Height:      att.GetHeight(),
 			ref:         newAttachmentRef(att),
 		})
 	}
