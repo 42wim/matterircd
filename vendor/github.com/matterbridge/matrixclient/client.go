@@ -100,6 +100,9 @@ type Client struct {
 	watchdogResetSeq  atomic.Uint64
 	watchdogClock     func() time.Time
 	wg                sync.WaitGroup
+	bgMu              sync.Mutex
+	closed            bool
+	bgWG              sync.WaitGroup
 	closeOnce         sync.Once
 
 	nameResolved func(roomID id.RoomID, name string) // see WithRoomNameResolved
@@ -734,12 +737,58 @@ func (r *readySyncer) Dispatch(ctx context.Context, ev *event.Event) {
 	r.DefaultSyncer.Dispatch(ctx, ev)
 }
 
+func (c *Client) enterBackground() bool {
+	c.bgMu.Lock()
+	if c.closed || (c.ctx != nil && c.ctx.Err() != nil) {
+		c.bgMu.Unlock()
+
+		return false
+	}
+
+	c.bgWG.Add(1)
+	c.bgMu.Unlock()
+
+	return true
+}
+
+func (c *Client) leaveBackground() {
+	c.bgWG.Done()
+}
+
+func (c *Client) spawnBackground(fn func()) bool {
+	if !c.enterBackground() {
+		return false
+	}
+
+	go func() {
+		defer c.leaveBackground()
+
+		fn()
+	}()
+
+	return true
+}
+
 // Logout stops syncing and waits for background loops to exit before closing the E2EE store.
 func (c *Client) Logout() {
 	c.connected.Store(false)
-	c.cancel()
+
+	c.bgMu.Lock()
+	c.closed = true
+	c.bgMu.Unlock()
+
+	if c.cancel != nil {
+		c.cancel()
+	}
+
 	c.stopHoldbacks()
+
+	if closer, ok := c.verification.(interface{ Close() }); ok {
+		closer.Close()
+	}
+
 	c.wg.Wait()
+	c.bgWG.Wait()
 
 	if c.crypto != nil {
 		c.closeOnce.Do(func() {

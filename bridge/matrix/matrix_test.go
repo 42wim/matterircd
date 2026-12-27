@@ -980,7 +980,10 @@ func TestMatrixInboundEmoteAndOutboundActionAndLastSentLabel(t *testing.T) {
 		t.Fatal("expected live emote event")
 	}
 
-	// Empty-body live emote must not emit a bogus "\x01ACTION \x01" envelope.
+	// Empty-body or newline-only live emotes must not emit a bogus "\x01ACTION \x01" or empty event.
+	assert.Empty(t, wrapEmoteText(""))
+	assert.Empty(t, wrapEmoteText("\n"))
+
 	m.handleMessage(&matrixclient.Message{
 		RoomID:    "!room1:example.org",
 		EventID:   "$ev-emote-empty",
@@ -989,15 +992,16 @@ func TestMatrixInboundEmoteAndOutboundActionAndLastSentLabel(t *testing.T) {
 		MsgType:   event.MsgEmote,
 		Timestamp: 1700000001500,
 	}, false, false, "")
+	m.handleMessage(&matrixclient.Message{
+		RoomID:    "!room1:example.org",
+		EventID:   "$ev-emote-newlines",
+		Sender:    "@bob:example.org",
+		Text:      "\n\n",
+		MsgType:   event.MsgEmote,
+		Timestamp: 1700000001600,
+	}, false, false, "")
 
-	select {
-	case ev := <-m.eventChan:
-		emptyCM, ok := ev.Data.(*bridge.ChannelMessageEvent)
-		assert.True(t, ok)
-		assert.Empty(t, emptyCM.Text)
-	case <-time.After(time.Second):
-		t.Fatal("expected empty live emote event")
-	}
+	assert.Empty(t, m.eventChan)
 
 	// Outbound /me in channel sends m.emote without literal CTCP bytes and suppresses its echo.
 	sentID, err := m.MsgChannel(t.Context(), "!room1:example.org", "\x01ACTION nods\x01")
@@ -1019,7 +1023,9 @@ func TestMatrixInboundEmoteAndOutboundActionAndLastSentLabel(t *testing.T) {
 		t.Fatalf("MsgChannelQuote emote failed: %v", err)
 	}
 
-	_, _, err = m.MsgUserQuote(t.Context(), "@bob:example.org", "", "$ev-emote-1", false, "\x01ACTION cheers\x01")
+	m.msgRoomCache.Add("$ev-dm-emote-1", "!dm1:example.org")
+
+	_, _, err = m.MsgUserQuote(t.Context(), "@bob:example.org", "", "$ev-dm-emote-1", false, "\x01ACTION cheers\x01")
 	if err != nil {
 		t.Fatalf("MsgUserQuote emote failed: %v", err)
 	}

@@ -12,13 +12,20 @@ import (
 	"testing"
 
 	"github.com/42wim/matterircd/bridge"
+	"github.com/42wim/matterircd/config"
 	"github.com/stretchr/testify/assert"
 )
 
 func TestMatrixE2EEDefaultServerInsecureSkipTLSAndPerms(t *testing.T) {
+	origUA := config.UserAgent
+	config.UserAgent = "matterircd/test"
+
+	t.Cleanup(func() { config.UserAgent = origUA })
+
 	whoamiHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		assert.Equal(t, "/_matrix/client/v3/account/whoami", r.URL.Path)
 		assert.Equal(t, "Bearer test-secret-token", r.Header.Get("Authorization"))
+		assert.Equal(t, config.UserAgent, r.Header.Get("User-Agent"))
 
 		w.Header().Set("Content-Type", "application/json")
 

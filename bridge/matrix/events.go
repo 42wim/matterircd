@@ -199,8 +199,15 @@ func (m *Matrix) handleRedaction(r *matrixclient.Redaction, direct bool, peer id
 	m.editMu.Unlock()
 
 	text, hasText := m.msgTextCache.Get(r.TargetID)
-	// Evicted before any early return, so echoes of our own deletions do not leave the text behind.
+	// Evicted before any early return, so echoes of our own deletions do not leave stale
+	// cached reply/summary/LASTSENT entries behind.
 	m.msgTextCache.Remove(r.TargetID)
+	m.msgParentCache.Remove(r.TargetID)
+
+	if m.msgLastSentCache != nil {
+		m.msgLastSentCache.Remove(r.TargetID.String())
+	}
+
 	m.attachmentStore().RevokeMessage(r.TargetID.String())
 
 	_, inRoomCache := m.msgRoomCache.Get(r.TargetID)
@@ -240,8 +247,6 @@ func (m *Matrix) handleRedaction(r *matrixclient.Redaction, direct bool, peer id
 
 	summary = utils.AppendMessageSuffix(summary, m.formatSuffix(utils.SuffixDeleted))
 
-	m.msgParentCache.Remove(r.TargetID)
-
 	m.sendText(ghost, r.RoomID, direct, peer, r.TargetID, parentID, summary, "post_deleted", m.messageType(text), r.Timestamp)
 }
 
@@ -254,35 +259,12 @@ func (m *Matrix) handleReactionRemove(r *matrixclient.Redaction, direct bool, pe
 	}
 
 	ghost := m.createUser(r.Sender)
-	if ghost == nil {
+	if ghost == nil || (ghost.Me && !m.cfg.Matrix().ShowOwnReactions) {
 		return
 	}
 
-	if ghost.Me && !m.cfg.Matrix().ShowOwnReactions {
-		return
-	}
-
-	var text string
-
-	mxCfg := m.cfg.Matrix()
-	if !mxCfg.HideReplies {
-		logExcluded := m.shouldSuppressRoomDebug(r.Sender, ghost, direct, r.RoomID)
-
-		message, err := m.addParentMsg(m.ctx, r.RoomID, meta.parentID, text, mxCfg.ShortenRepliesTo, "@", logExcluded)
-		if err != nil {
-			logger.Errorf("Unable to get parent post for %s: %s", meta.parentID, err)
-		} else {
-			text = message
-		}
-	}
-
-	channelType := ""
-	if direct {
-		channelType = "D"
-	}
-
-	receiver := m.dmReceiver(ghost, direct, peer)
-	if receiver == nil {
+	rc, ok := m.buildReactionContext(r.Sender, ghost, r.RoomID, meta.parentID, direct, peer)
+	if !ok {
 		return
 	}
 
@@ -291,11 +273,13 @@ func (m *Matrix) handleReactionRemove(r *matrixclient.Redaction, direct bool, pe
 		Data: &bridge.ReactionRemoveEvent{
 			ChannelID:   r.RoomID.String(),
 			MessageID:   string(meta.parentID),
-			Receiver:    receiver,
+			Receiver:    rc.receiver,
 			Sender:      ghost,
 			Reaction:    meta.key,
-			ChannelType: channelType,
-			Message:     text,
+			ChannelType: rc.channelType,
+			ParentUser:  rc.parentUser,
+			Message:     rc.text,
+			ParentID:    rc.threadParentID.String(),
 		},
 	})
 }
@@ -431,6 +415,55 @@ func (m *Matrix) OnTyping(t *matrixclient.Typing) {
 // OnPresence implements matrixclient.PresenceHandler.
 func (m *Matrix) OnPresence(p *matrixclient.PresenceChange) {
 	m.enqueueEvent(p)
+}
+
+// OnUserUpdate implements matrixclient.UserUpdateHandler.
+func (m *Matrix) OnUserUpdate(u *matrixclient.UserUpdate) {
+	if u == nil || u.UserID == "" {
+		return
+	}
+
+	m.enqueueEvent(u)
+}
+
+func (m *Matrix) evictUserCaches(userID id.UserID, oldDisplayName string) {
+	if m.userInfoCache != nil {
+		prev, ok := m.userInfoCache.Get(userID)
+		m.userInfoCache.Remove(userID)
+
+		if ok {
+			m.removeResolveAlias(prev.displayName)
+			m.removeResolveAlias(prev.realName)
+		}
+	}
+
+	m.removeResolveAlias(oldDisplayName)
+}
+
+func (m *Matrix) removeResolveAlias(name string) {
+	if m.userResolveCache != nil && name != "" {
+		m.userResolveCache.Remove(strings.ToLower(name))
+	}
+}
+
+func (m *Matrix) handleUserUpdate(u *matrixclient.UserUpdate) {
+	if u == nil || u.UserID == "" {
+		return
+	}
+
+	m.evictUserCaches(u.UserID, u.OldDisplayName)
+
+	info := m.createUser(u.UserID)
+	if info == nil {
+		return
+	}
+
+	m.sendEvent(&bridge.Event{
+		Type: "user_updated",
+		Data: &bridge.UserUpdateEvent{
+			User: info,
+		},
+	})
 }
 
 func (m *Matrix) handleTyping(t *matrixclient.Typing, direct bool) {
@@ -842,29 +875,12 @@ func (m *Matrix) msgToEvent(msg *matrixclient.Message, eventType string) *bridge
 		}
 	}
 
+	if len(files) == 0 && text == "" {
+		return nil
+	}
+
 	if msg.Direct && m.isOneToOneDM(msg.RoomID) {
-		d := &bridge.DirectMessageEvent{
-			Text:      text,
-			ChannelID: msg.RoomID.String(),
-			Files:     files,
-			MessageID: msg.EventID.String(),
-			Event:     eventType,
-			ParentID:  msg.ParentID.String(),
-			CreateAt:  msg.Timestamp,
-		}
-
-		d.Sender = ghost
-		d.Receiver = m.GetMe()
-
-		if ghost.Me {
-			d.Receiver = m.dmPeer(msg.RoomID)
-		}
-
-		if d.Receiver == nil {
-			return nil
-		}
-
-		return &bridge.Event{Type: "direct_message", Data: d}
+		return m.directMsgToEvent(msg, ghost, text, files, eventType)
 	}
 
 	return &bridge.Event{
@@ -880,6 +896,32 @@ func (m *Matrix) msgToEvent(msg *matrixclient.Message, eventType string) *bridge
 			Event:       eventType,
 			ParentID:    msg.ParentID.String(),
 			CreateAt:    msg.Timestamp,
+		},
+	}
+}
+
+func (m *Matrix) directMsgToEvent(msg *matrixclient.Message, ghost *bridge.UserInfo, text string, files []*bridge.File, eventType string) *bridge.Event {
+	receiver := m.GetMe()
+	if ghost.Me {
+		receiver = m.dmPeer(msg.RoomID)
+	}
+
+	if receiver == nil {
+		return nil
+	}
+
+	return &bridge.Event{
+		Type: "direct_message",
+		Data: &bridge.DirectMessageEvent{
+			Text:      text,
+			ChannelID: msg.RoomID.String(),
+			Sender:    ghost,
+			Receiver:  receiver,
+			Files:     files,
+			MessageID: msg.EventID.String(),
+			Event:     eventType,
+			ParentID:  msg.ParentID.String(),
+			CreateAt:  msg.Timestamp,
 		},
 	}
 }

@@ -365,9 +365,11 @@ func (c *Client) resolvePending(roomID id.RoomID, eventID id.EventID) {
 }
 
 func (c *Client) onHoldbackTimeout(roomID id.RoomID, gen uint64) {
-	if c.closing() {
+	if !c.enterBackground() {
 		return
 	}
+
+	defer c.leaveBackground()
 
 	c.RLock()
 	ch := c.channels[roomID]

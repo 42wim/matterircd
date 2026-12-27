@@ -40,7 +40,14 @@ func (h helper) InitVerification(ctx context.Context, notify func(*matrixclient.
 
 	h.client.Verification = vh
 
-	return &roomHelper{VerificationHelper: vh, client: h.client, store: store, callbacks: callbacks, session: ctx}, nil
+	return &roomHelper{
+		VerificationHelper: vh,
+		client:             h.client,
+		store:              store,
+		callbacks:          callbacks,
+		session:            ctx,
+		timers:             make(map[id.VerificationTransactionID]*time.Timer),
+	}, nil
 }
 
 // lockedStore serializes access to the helper's in-memory store, which is
@@ -179,10 +186,42 @@ type roomHelper struct {
 	store     *lockedStore
 	callbacks verificationCallbacks
 	session   context.Context //nolint:containedctx
+
+	timersMu sync.Mutex
+	timers   map[id.VerificationTransactionID]*time.Timer
+	closed   bool
+	expireWG sync.WaitGroup
+}
+
+func (r *roomHelper) stopTimer(txnID id.VerificationTransactionID) {
+	r.timersMu.Lock()
+	if t, ok := r.timers[txnID]; ok {
+		t.Stop()
+		delete(r.timers, txnID)
+	}
+	r.timersMu.Unlock()
+}
+
+// Close stops all pending verification timeout timers and waits for any
+// in-flight expiry callback to finish before the crypto store is closed.
+func (r *roomHelper) Close() {
+	r.timersMu.Lock()
+	r.closed = true
+
+	for txnID, t := range r.timers {
+		t.Stop()
+		delete(r.timers, txnID)
+	}
+
+	r.timersMu.Unlock()
+
+	r.expireWG.Wait()
 }
 
 // CancelVerification serializes with forwarded in-room event handlers.
 func (r *roomHelper) CancelVerification(ctx context.Context, txnID id.VerificationTransactionID, code event.VerificationCancelCode, reason string) error {
+	r.stopTimer(txnID)
+
 	r.store.op.Lock()
 	defer r.store.op.Unlock()
 
@@ -191,6 +230,8 @@ func (r *roomHelper) CancelVerification(ctx context.Context, txnID id.Verificati
 
 // DismissVerification serializes with forwarded in-room event handlers.
 func (r *roomHelper) DismissVerification(ctx context.Context, txnID id.VerificationTransactionID) error {
+	r.stopTimer(txnID)
+
 	r.store.op.Lock()
 	defer r.store.op.Unlock()
 
@@ -231,9 +272,32 @@ func (r *roomHelper) StartInRoomVerification(ctx context.Context, roomID id.Room
 		return "", err
 	}
 
-	// The session context outlives this call but ends on logout, when the
-	// crypto store is closed.
-	time.AfterFunc(time.Until(expires), func() { r.expire(r.session, txnID) })
+	// The session context outlives this call but ends on logout, when Close
+	// stops active timers and waits for in-flight expirations before closing the crypto store.
+	r.timersMu.Lock()
+	if !r.closed {
+		if r.timers == nil {
+			r.timers = make(map[id.VerificationTransactionID]*time.Timer)
+		}
+
+		r.timers[txnID] = time.AfterFunc(time.Until(expires), func() {
+			r.timersMu.Lock()
+			if r.closed {
+				r.timersMu.Unlock()
+
+				return
+			}
+
+			delete(r.timers, txnID)
+			r.expireWG.Add(1)
+			r.timersMu.Unlock()
+
+			defer r.expireWG.Done()
+
+			r.expire(r.session, txnID)
+		})
+	}
+	r.timersMu.Unlock()
 
 	return txnID, nil
 }

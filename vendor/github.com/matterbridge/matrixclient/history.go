@@ -68,9 +68,7 @@ func (c *Client) messageFromEvent(ctx context.Context, ev *event.Event) *Message
 		FileName:      content.GetFileName(),
 		Info:          content.Info,
 		File:          content.File,
-	}
-	if content.RelatesTo != nil {
-		msg.ParentID = content.RelatesTo.EventID
+		ParentID:      messageParentID(content.RelatesTo),
 	}
 
 	return msg

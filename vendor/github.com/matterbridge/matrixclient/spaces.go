@@ -269,7 +269,6 @@ func (c *Client) noteSender(userID id.UserID, msgType event.MessageType) {
 	}
 
 	c.Lock()
-	defer c.Unlock()
 
 	u, ok = c.users[userID]
 	if !ok {
@@ -277,11 +276,39 @@ func (c *Client) noteSender(userID id.UserID, msgType event.MessageType) {
 		c.users[userID] = u
 	}
 
+	prevBot := u.Bot
+
 	if msgType == event.MsgNotice {
 		u.Bot = !u.human
 	} else {
 		u.human = true
 		u.Bot = false
+	}
+
+	botChanged := u.Bot != prevBot
+
+	var update *UserUpdate
+
+	if botChanged && c.synced.Load() {
+		display := ""
+		if u.MemberEventContent != nil {
+			display = u.Displayname
+		}
+
+		update = &UserUpdate{
+			UserID:         userID,
+			DisplayName:    display,
+			OldDisplayName: display,
+			Bot:            u.Bot,
+		}
+	}
+
+	c.Unlock()
+
+	if update != nil {
+		if uh, ok := c.handler.(UserUpdateHandler); ok {
+			uh.OnUserUpdate(update)
+		}
 	}
 }
 
