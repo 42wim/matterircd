@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"net/url"
 	"strings"
@@ -972,7 +973,12 @@ func formatMastodonAttachmentLine(att *mastodon.Attachment, useUnicode bool) str
 
 	mediaType := cmp.Or(att.Type, "media")
 	desc := strings.TrimSpace(strings.Join(strings.Fields(att.Description), " "))
-	dim := utils.FormatDimensions(int(att.Meta.Original.Width), int(att.Meta.Original.Height), useUnicode)
+
+	var dim string
+
+	if w, h := att.Meta.Original.Width, att.Meta.Original.Height; w > 0 && h > 0 && w <= math.MaxInt && h <= math.MaxInt {
+		dim = utils.FormatDimensions(int(w), int(h), useUnicode)
+	}
 
 	var meta string
 

@@ -484,8 +484,10 @@ func TestMatrixHydrateAttachmentFromHomeserverEvent(t *testing.T) {
 					"body":    "report.txt",
 					"url":     "mxc://example.org/restfile1",
 					"info": map[string]any{
-						"mimetype": "text/plain",
+						"mimetype": "image/jpeg",
 						"size":     len(payload),
+						"w":        1536,
+						"h":        2040,
 					},
 				},
 			})
@@ -522,7 +524,9 @@ func TestMatrixHydrateAttachmentFromHomeserverEvent(t *testing.T) {
 	}
 
 	assert.Equal(t, "report.txt", infos[0].Filename)
-	assert.Equal(t, "text/plain", infos[0].ContentType)
+	assert.Equal(t, "image/jpeg", infos[0].ContentType)
+	assert.Equal(t, 1536, infos[0].Width)
+	assert.Equal(t, 2040, infos[0].Height)
 
 	_, got, err := m.DownloadAttachment(context.Background(), "hydratedEv", 0)
 	if err != nil {
