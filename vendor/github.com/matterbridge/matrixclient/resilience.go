@@ -26,12 +26,14 @@ const (
 	activeThreshold = 20 * time.Minute
 	maintainEvery   = time.Minute
 
-	// Bounds and rate-limits per-user status and timezone lookups, matching matterclient.
+	// Bounds and rate-limits per-user status, avatar, and timezone lookups, matching matterclient.
 	inactiveFetchTimeout   = 3 * time.Second
 	freshStatusMinInterval = 30 * time.Second
 	timezoneTTL            = 5 * time.Minute
 	maxSharedTimezones     = 1024
 	maxTZCacheEntries      = 4096
+	avatarTTL              = 5 * time.Minute
+	maxAvatarCacheEntries  = 4096
 
 	lastViewedDebounce = 3 * time.Second
 	typingDebounce     = 4 * time.Second
@@ -388,8 +390,16 @@ func (c *Client) expirePresence(now time.Time) {
 		}
 
 		if p.Status != StatusOffline && p.LastActivityAt > 0 && p.LastActivityAt < cutoff {
+			// Don't immediately downgrade a server-confirmed status that is still
+			// inside the forced-refresh cooldown window.
+			if p.verifiedAt > 0 && now.Sub(time.Unix(p.verifiedAt, 0)) <= freshStatusMinInterval {
+				continue
+			}
+
 			p.Status = StatusOffline
+			p.verifiedAt = 0
 			c.presence[userID] = p
+			delete(c.presenceFetched, userID)
 		}
 	}
 }

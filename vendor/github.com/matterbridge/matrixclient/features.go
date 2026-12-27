@@ -27,6 +27,7 @@ type Presence struct {
 	Status         string
 	StatusMsg      string
 	LastActivityAt int64 // unix milliseconds, 0 if unknown
+	verifiedAt     int64 // unix seconds when homeserver confirmed presence and activity
 }
 
 // SetLogLevel sets the log level of matrixclient.
@@ -470,22 +471,57 @@ func (c *Client) GetUserLastActivity(userID id.UserID) int64 {
 	return 0
 }
 
+// StatusVerifiedAt returns the unix timestamp (seconds) when userID's presence
+// and last activity were last confirmed by the homeserver (a successful
+// GetPresence call or a /sync m.presence event), or 0 if unknown.
+func (c *Client) StatusVerifiedAt(userID id.UserID) int64 {
+	c.RLock()
+	defer c.RUnlock()
+
+	if p, ok := c.presence[userID]; ok && p.LastActivityAt > 0 {
+		return p.verifiedAt
+	}
+
+	return 0
+}
+
 // UpdateStatus refreshes the cached presence of a user from the homeserver,
 // reusing a recent fetch within freshStatusMinInterval and falling back to
 // cached presence on error, matching matterclient.
 func (c *Client) UpdateStatus(ctx context.Context, userID id.UserID) error {
+	if ctx.Err() != nil {
+		c.RLock()
+		_, hasCached := c.presence[userID]
+		c.RUnlock()
+
+		if hasCached {
+			return nil
+		}
+
+		return ctx.Err()
+	}
+
 	c.Lock()
 	key := c.userIDKeyLocked(userID)
 	_, hasCached := c.presence[key]
 	lastREST := c.presenceFetched[key]
 
-	if hasCached && lastREST > 0 && time.Since(time.Unix(lastREST, 0)) <= freshStatusMinInterval {
+	if hasCached && lastREST > 0 && time.Since(time.Unix(0, lastREST)) <= freshStatusMinInterval {
 		c.Unlock()
 
 		return nil
 	}
 
-	c.presenceFetched[key] = time.Now().Unix()
+	if c.presenceFetched == nil {
+		c.presenceFetched = make(map[id.UserID]int64)
+	}
+
+	reservedAt := time.Now().UnixNano()
+	if reservedAt <= lastREST {
+		reservedAt = lastREST + 1
+	}
+
+	c.presenceFetched[key] = reservedAt
 	c.Unlock()
 
 	fetchCtx, cancel := context.WithTimeout(ctx, inactiveFetchTimeout)
@@ -493,13 +529,17 @@ func (c *Client) UpdateStatus(ctx context.Context, userID id.UserID) error {
 
 	resp, err := c.mc.GetPresence(fetchCtx, userID)
 	if err != nil {
+		if !hasCached || ctx.Err() != nil {
+			c.Lock()
+			if c.presenceFetched[key] == reservedAt {
+				delete(c.presenceFetched, key)
+			}
+			c.Unlock()
+		}
+
 		if hasCached {
 			return nil
 		}
-
-		c.Lock()
-		delete(c.presenceFetched, key)
-		c.Unlock()
 
 		return err
 	}
@@ -509,15 +549,155 @@ func (c *Client) UpdateStatus(ctx context.Context, userID id.UserID) error {
 	return nil
 }
 
-// GetUserAvatarURL returns the HTTP URL of the avatar of a user, see PublicLink,
-// or "" if the user has none.
-func (c *Client) GetUserAvatarURL(ctx context.Context, userID id.UserID) string {
-	uri, err := c.mc.GetAvatarURL(ctx, userID)
-	if err != nil || uri.IsEmpty() {
-		return ""
+type avatarCacheEntry struct {
+	url       string
+	fetchedAt int64 // unix seconds of the last avatar lookup, even when unset
+}
+
+func (c *Client) cachedAvatarLocked(userID id.UserID) (string, bool, string) {
+	entry, ok := c.avatarCache[userID]
+	if !ok || entry.fetchedAt <= 0 {
+		return "", false, ""
 	}
 
-	return c.PublicLink(uri.CUString())
+	if time.Since(time.Unix(entry.fetchedAt, 0)) > avatarTTL {
+		return "", false, entry.url
+	}
+
+	return entry.url, true, entry.url
+}
+
+func (c *Client) storeAvatar(userID id.UserID, avatarURL string) {
+	now := time.Now().Unix()
+
+	c.Lock()
+	defer c.Unlock()
+
+	if c.avatarCache == nil {
+		c.avatarCache = make(map[id.UserID]avatarCacheEntry)
+	}
+
+	key := c.userIDKeyLocked(userID)
+	if _, exists := c.avatarCache[key]; !exists && len(c.avatarCache) >= maxAvatarCacheEntries {
+		cutoff := now - int64(avatarTTL/time.Second)
+
+		for uid, entry := range c.avatarCache {
+			if entry.fetchedAt < cutoff {
+				delete(c.avatarCache, uid)
+			}
+		}
+
+		if len(c.avatarCache) >= maxAvatarCacheEntries {
+			return
+		}
+	}
+
+	c.avatarCache[key] = avatarCacheEntry{url: avatarURL, fetchedAt: now}
+}
+
+type avatarFlight struct {
+	done      chan struct{}
+	url       string
+	completed bool // true when leader finished via server response/error/timeout (not caller ctx cancel)
+}
+
+func (c *Client) acquireAvatarFetch(ctx context.Context, userID id.UserID) (string, bool, string, *avatarFlight) {
+	for {
+		c.Lock()
+
+		if url, hit, stale := c.cachedAvatarLocked(userID); hit {
+			c.Unlock()
+
+			return url, true, stale, nil
+		}
+
+		if flight, busy := c.avatarInFlight[userID]; busy {
+			_, _, stale := c.cachedAvatarLocked(userID)
+			c.Unlock()
+
+			select {
+			case <-flight.done:
+				if flight.completed {
+					return flight.url, true, stale, nil
+				}
+
+				continue
+			case <-ctx.Done():
+				return stale, true, stale, nil
+			}
+		}
+
+		_, _, stale := c.cachedAvatarLocked(userID)
+
+		if ctx.Err() != nil {
+			c.Unlock()
+
+			return stale, true, stale, nil
+		}
+
+		if c.avatarInFlight == nil {
+			c.avatarInFlight = make(map[id.UserID]*avatarFlight)
+		}
+
+		flight := &avatarFlight{done: make(chan struct{})}
+		c.avatarInFlight[userID] = flight
+		c.Unlock()
+
+		return "", false, stale, flight
+	}
+}
+
+// GetUserAvatarURL returns the HTTP URL of the avatar of a user, see PublicLink,
+// or "" if the user has none. Lookups are bounded by inactiveFetchTimeout,
+// deduplicated per user, and cached for avatarTTL.
+func (c *Client) GetUserAvatarURL(ctx context.Context, userID id.UserID) string {
+	c.RLock()
+	url, hit, _ := c.cachedAvatarLocked(userID)
+	c.RUnlock()
+
+	if hit {
+		return url
+	}
+
+	url, done, stale, flight := c.acquireAvatarFetch(ctx, userID)
+	if done {
+		return url
+	}
+
+	defer func() {
+		c.Lock()
+		delete(c.avatarInFlight, userID)
+		c.Unlock()
+		close(flight.done)
+	}()
+
+	fetchCtx, cancel := context.WithTimeout(ctx, inactiveFetchTimeout)
+	defer cancel()
+
+	// mautrix.Client.GetAvatarURL maps M_NOT_FOUND to an empty URI with err == nil,
+	// so unset/missing avatars are negative-cached as "" in the err == nil path.
+	uri, err := c.mc.GetAvatarURL(fetchCtx, userID)
+
+	if ctx.Err() != nil {
+		return stale
+	}
+
+	if err == nil {
+		if !uri.IsEmpty() {
+			url = c.PublicLink(uri.CUString())
+		}
+
+		c.storeAvatar(userID, url)
+		flight.url = url
+		flight.completed = true
+
+		return url
+	}
+
+	flight.url = stale
+	flight.completed = true
+
+	return stale
 }
 
 type tzCacheEntry struct {
@@ -696,13 +876,24 @@ func (c *Client) setPresence(userID id.UserID, p event.Presence, msg string, ago
 		status = StatusAway
 	}
 
-	var last int64
+	var (
+		last       int64
+		verifiedAt int64
+	)
+
 	if agoMS > 0 {
-		last = time.Now().UnixMilli() - agoMS
+		now := time.Now()
+		last = now.UnixMilli() - agoMS
+		verifiedAt = now.Unix()
 	}
 
 	c.Lock()
-	c.presence[c.userIDKeyLocked(userID)] = Presence{Status: status, StatusMsg: msg, LastActivityAt: last}
+	c.presence[c.userIDKeyLocked(userID)] = Presence{
+		Status:         status,
+		StatusMsg:      msg,
+		LastActivityAt: last,
+		verifiedAt:     verifiedAt,
+	}
 	c.Unlock()
 
 	return status

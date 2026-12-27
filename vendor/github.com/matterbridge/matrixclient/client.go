@@ -60,6 +60,8 @@ type Client struct {
 	timezones       map[string]*time.Location
 	tzCache         map[id.UserID]tzCacheEntry
 	tzInFlight      map[id.UserID]chan struct{}
+	avatarCache     map[id.UserID]avatarCacheEntry
+	avatarInFlight  map[id.UserID]*avatarFlight
 	spaces          map[id.RoomID]*space
 	eventCache      *lru.Cache[id.EventID, *event.Event]
 
@@ -145,6 +147,8 @@ func New(ctx context.Context, cred Credentials, h Handler, opts ...Option) (*Cli
 		timezones:       make(map[string]*time.Location),
 		tzCache:         make(map[id.UserID]tzCacheEntry),
 		tzInFlight:      make(map[id.UserID]chan struct{}),
+		avatarCache:     make(map[id.UserID]avatarCacheEntry),
+		avatarInFlight:  make(map[id.UserID]*avatarFlight),
 		spaces:          make(map[id.RoomID]*space),
 		eventCache:      eventCache,
 

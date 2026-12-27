@@ -126,6 +126,41 @@ func (c *Client) GetCachedRoomName(roomID id.RoomID) (string, bool) {
 	return c.displayNameLocked(roomID, ch), true
 }
 
+// RoomHasCachedMember reports whether userID is in the cached member map of
+// roomID without allocating a slice or triggering a /joined_members REST call.
+func (c *Client) RoomHasCachedMember(roomID id.RoomID, userID id.UserID) bool {
+	if c == nil || roomID == "" || userID == "" {
+		return false
+	}
+
+	c.RLock()
+
+	if _, invited := c.invitations[roomID]; invited {
+		c.RUnlock()
+
+		return false
+	}
+
+	if _, left := c.leftRooms[roomID]; left {
+		c.RUnlock()
+
+		return false
+	}
+
+	ch, ok := c.channels[roomID]
+	c.RUnlock()
+
+	if !ok || ch == nil {
+		return false
+	}
+
+	ch.RLock()
+	_, member := ch.Members[userID]
+	ch.RUnlock()
+
+	return member
+}
+
 // RoomUsers returns the users of a room. The cached members are used when
 // known, otherwise the joined members are fetched from the homeserver.
 func (c *Client) RoomUsers(ctx context.Context, roomID id.RoomID) ([]id.UserID, error) {
