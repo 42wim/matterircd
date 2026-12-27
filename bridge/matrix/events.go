@@ -927,7 +927,7 @@ func (m *Matrix) directMsgToEvent(msg *matrixclient.Message, ghost *bridge.UserI
 }
 
 func (m *Matrix) formatFetchedText(msg *matrixclient.Message) string {
-	text := applyMatrixFontColors(msg.Text, msg.FormattedBody, m.cfg.Matrix().Formatter)
+	text := applyMatrixFontColors(messagePlainText(msg), msg.FormattedBody, m.cfg.Matrix().Formatter)
 	if msg.MsgType == event.MsgEmote && text != "" {
 		return wrapEmoteText(text)
 	}

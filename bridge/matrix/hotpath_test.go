@@ -1746,3 +1746,113 @@ func TestMatrixRedactionEvictsLastSentAndParentCacheWhenOwnModifiedHidden(t *tes
 	assert.False(t, m.msgLastSentCache.Contains("$own1"))
 	assert.False(t, m.msgTextCache.Contains("$own1"))
 }
+
+func TestMatrixReplyFallbackTrimHashChannelGetPostUncreatedDMQuoteAndModifyDelete(t *testing.T) {
+	const roomA = id.RoomID("!roomA:example.org")
+
+	syncPayload := map[string]any{
+		"next_batch": "s1",
+		"rooms": map[string]any{
+			"join": map[string]any{
+				string(roomA): map[string]any{
+					"state": map[string]any{
+						"events": []map[string]any{
+							{"type": "m.room.name", "state_key": "", "sender": "@alice:example.org", "content": map[string]any{"name": "roomA"}},
+							{"type": "m.room.member", "state_key": "@alice:example.org", "sender": "@alice:example.org", "content": map[string]any{"membership": "join", "displayname": "Alice"}},
+							{"type": "m.room.member", "state_key": "@bob:example.org", "sender": "@bob:example.org", "content": map[string]any{"membership": "join", "displayname": "Bob"}},
+						},
+					},
+					"timeline": map[string]any{
+						"events": []map[string]any{
+							{"type": "m.room.message", "event_id": "$origA", "sender": "@bob:example.org", "origin_server_ts": 1700000000100, "content": map[string]any{"msgtype": "m.text", "body": "parent body"}},
+						},
+					},
+				},
+			},
+		},
+	}
+
+	m, cleanup := newTestMatrixWithSync(t, syncPayload, func(w http.ResponseWriter, r *http.Request) bool {
+		if r.Method == http.MethodPut && strings.Contains(r.URL.Path, "/redact/") {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"event_id":"$red1"}`))
+
+			return true
+		}
+
+		return false
+	})
+	defer cleanup()
+
+	evCh := make(chan *bridge.Event, 8)
+	m.eventChan = evCh
+	m.ready.Store(true)
+	m.msgLastSentCache = mustNewLRU[string, string](t, 8)
+
+	// 1. Non-threaded Matrix rich reply trims plaintext fallback in live and fetched paths (no duplicate quote).
+	replyMsg := &matrixclient.Message{
+		RoomID:    roomA,
+		EventID:   "$reply1",
+		ParentID:  "$origA",
+		Sender:    "@bob:example.org",
+		Text:      "> <@bob:example.org> parent body\n\nmy reply",
+		Timestamp: 1700000000200,
+	}
+
+	m.handleMessage(replyMsg, false, false, "")
+
+	liveEv := <-evCh
+
+	liveCM, ok := liveEv.Data.(*bridge.ChannelMessageEvent)
+	if !ok {
+		t.Fatalf("expected ChannelMessageEvent, got %T", liveEv.Data)
+	}
+
+	assert.Equal(t, "my reply (re @bob: parent body)", liveCM.Text)
+	assert.Equal(t, "$origA", liveCM.ParentID)
+
+	histEv := m.msgToEvent(replyMsg, "scrollback")
+	if histEv == nil {
+		t.Fatal("expected non-nil historical reply event")
+	}
+
+	histCM, ok := histEv.Data.(*bridge.ChannelMessageEvent)
+	if !ok {
+		t.Fatalf("expected ChannelMessageEvent, got %T", histEv.Data)
+	}
+
+	assert.Equal(t, "my reply", histCM.Text)
+	assert.Equal(t, "$origA", histCM.ParentID)
+
+	// 2. GetPost resolves #channel names and returns the post cleanly.
+	m.msgRoomCache.Add("$origA", roomA)
+
+	qp, err := m.GetPost(t.Context(), "#roomA", "$origA")
+	if err != nil {
+		t.Fatalf("expected GetPost(#roomA, $origA) to succeed, got: %v", err)
+	}
+
+	assert.Equal(t, "parent body", qp.Text)
+
+	// 3. MsgUserQuote rejects foreign channel events even when no DM room exists yet (DirectRoom == "").
+	_, _, err = m.MsgUserQuote(t.Context(), "@bob:example.org", "", "$origA", false, "leak?")
+	if err == nil {
+		t.Fatal("expected MsgUserQuote to reject foreign event when no DM room exists yet")
+	}
+
+	_, _, err = m.MsgUserQuote(t.Context(), "@bob:example.org", "$origA", "$uncached", true, "leak?")
+	if err == nil {
+		t.Fatal("expected MsgUserQuote to reject foreign threadID when no DM room exists yet")
+	}
+
+	// 4. ModifyPost delete evicts msgLastSentCache.
+	m.msgRoomCache.Add("$ownDel", roomA)
+	m.msgLastSentCache.Add("$ownDel", "#roomA: hello")
+
+	err = m.ModifyPost(t.Context(), "$ownDel", "")
+	if err != nil {
+		t.Fatalf("ModifyPost delete failed: %v", err)
+	}
+
+	assert.False(t, m.msgLastSentCache.Contains("$ownDel"))
+}

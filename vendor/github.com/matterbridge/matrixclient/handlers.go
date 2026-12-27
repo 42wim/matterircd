@@ -266,16 +266,7 @@ func (c *Client) applyChannelMemberLocked(ev *event.Event, member *event.MemberE
 	return prevMembership
 }
 
-func (c *Client) applyMember(ev *event.Event, member *event.MemberEventContent, targetID id.UserID) (bool, *UserUpdate) {
-	c.Lock()
-	defer c.Unlock()
-
-	u, ok := c.users[targetID]
-	if !ok {
-		u = &User{ID: targetID}
-		c.users[targetID] = u
-	}
-
+func (c *Client) updateUserProfileLocked(u *User, member *event.MemberEventContent) *UserUpdate {
 	var (
 		oldDisplay string
 		hadProfile bool
@@ -286,15 +277,41 @@ func (c *Client) applyMember(ev *event.Event, member *event.MemberEventContent, 
 		hadProfile = true
 	}
 
-	displayChanged := c.synced.Load() && (!hadProfile || oldDisplay != member.Displayname)
+	authoritative := member.Membership == event.MembershipJoin || !hadProfile || member.Displayname != ""
+	displayChanged := c.synced.Load() && authoritative && (!hadProfile || oldDisplay != member.Displayname)
 
 	// The profile is shared by the rooms of the user, so they all may be named differently now.
 	if displayChanged {
-		c.markUserRoomsNameDirtyLocked(targetID)
+		c.markUserRoomsNameDirtyLocked(u.ID)
 	}
 
-	u.MemberEventContent = member
+	if authoritative {
+		u.MemberEventContent = member
+	}
 
+	if !displayChanged || (!hadProfile && member.Displayname == "") {
+		return nil
+	}
+
+	return &UserUpdate{
+		UserID:         u.ID,
+		DisplayName:    member.Displayname,
+		OldDisplayName: oldDisplay,
+		Bot:            u.Bot,
+	}
+}
+
+func (c *Client) applyMember(ev *event.Event, member *event.MemberEventContent, targetID id.UserID) (bool, *UserUpdate) {
+	c.Lock()
+	defer c.Unlock()
+
+	u, ok := c.users[targetID]
+	if !ok {
+		u = &User{ID: targetID}
+		c.users[targetID] = u
+	}
+
+	update := c.updateUserProfileLocked(u, member)
 	prevMembership := c.applyChannelMemberLocked(ev, member, targetID, u)
 
 	// Our own member event also carries is_direct, but the peer is the other user.
@@ -303,16 +320,6 @@ func (c *Client) applyMember(ev *event.Event, member *event.MemberEventContent, 
 	}
 
 	profileOnly := prevMembership == event.MembershipJoin && member.Membership == event.MembershipJoin
-
-	var update *UserUpdate
-	if displayChanged && (hadProfile || member.Displayname != "") {
-		update = &UserUpdate{
-			UserID:         targetID,
-			DisplayName:    member.Displayname,
-			OldDisplayName: oldDisplay,
-			Bot:            u.Bot,
-		}
-	}
 
 	return profileOnly, update
 }

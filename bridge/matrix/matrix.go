@@ -1048,6 +1048,14 @@ func (m *Matrix) formatLiveMessageText(msg *matrixclient.Message, ghost *bridge.
 	return text
 }
 
+func messagePlainText(msg *matrixclient.Message) string {
+	if msg.ParentID != "" {
+		return event.TrimReplyFallbackText(msg.Text)
+	}
+
+	return msg.Text
+}
+
 func (m *Matrix) handleMessage(msg *matrixclient.Message, echo, direct bool, peer id.UserID) {
 	ghost := m.createUser(msg.Sender)
 	if ghost == nil {
@@ -1064,7 +1072,7 @@ func (m *Matrix) handleMessage(msg *matrixclient.Message, echo, direct bool, pee
 
 	m.msgRoomCache.Add(msg.EventID, msg.RoomID)
 
-	text := applyMatrixFontColors(msg.Text, msg.FormattedBody, m.cfg.Matrix().Formatter)
+	text := applyMatrixFontColors(messagePlainText(msg), msg.FormattedBody, m.cfg.Matrix().Formatter)
 
 	file := m.fileFromMessage(msg)
 	if file != nil && !hasCaption(msg) {
@@ -1073,10 +1081,12 @@ func (m *Matrix) handleMessage(msg *matrixclient.Message, echo, direct bool, pee
 		return
 	}
 
+	// Drop empty messages before formatLiveMessageText to skip parent lookups.
 	if file == nil && text == "" {
 		return
 	}
 
+	// Re-check after formatting, as newline-only m.emote reduces to "".
 	text = m.formatLiveMessageText(msg, ghost, direct, text)
 	if file == nil && text == "" {
 		return
@@ -2795,7 +2805,7 @@ func (m *Matrix) GetPostSizeLimit() int {
 }
 
 func (m *Matrix) isForeignEvent(roomID id.RoomID, evID id.EventID) bool {
-	if roomID == "" || evID == "" {
+	if evID == "" {
 		return false
 	}
 
@@ -2814,19 +2824,39 @@ func (m *Matrix) isForeignEvent(roomID id.RoomID, evID id.EventID) bool {
 	return false
 }
 
+func foreignEventError(roomID id.RoomID, evID id.EventID) error {
+	if roomID == "" {
+		return fmt.Errorf("post %s belongs to another room", evID)
+	}
+
+	return fmt.Errorf("post %s does not belong to room %s", evID, roomID)
+}
+
 func (m *Matrix) validateQuoteTarget(roomID id.RoomID, quotedID id.EventID, threadID string, threaded bool) error {
 	if m.isForeignEvent(roomID, quotedID) {
-		return fmt.Errorf("post %s does not belong to room %s", quotedID, roomID)
+		return foreignEventError(roomID, quotedID)
 	}
 
 	if threaded && threadID != "" {
 		targetID := ensureEventID(threadID)
 		if m.isForeignEvent(roomID, targetID) {
-			return fmt.Errorf("post %s does not belong to room %s", targetID, roomID)
+			return foreignEventError(roomID, targetID)
 		}
 	}
 
 	return nil
+}
+
+func (m *Matrix) resolvePostRoomID(ctx context.Context, channelID string) id.RoomID {
+	if roomID := m.resolveRoomID(channelID); roomID != "" {
+		return roomID
+	}
+
+	if strings.HasPrefix(channelID, "#") {
+		return id.RoomID(m.GetChannelID(ctx, channelID, ""))
+	}
+
+	return ""
 }
 
 func (m *Matrix) GetPost(ctx context.Context, channelID, postID string) (*bridge.QuotedPost, error) {
@@ -2834,7 +2864,7 @@ func (m *Matrix) GetPost(ctx context.Context, channelID, postID string) (*bridge
 
 	var roomID id.RoomID
 	if channelID != "" {
-		roomID = m.resolveRoomID(channelID)
+		roomID = m.resolvePostRoomID(ctx, channelID)
 		if roomID == "" {
 			return nil, fmt.Errorf("unknown channel %s", channelID)
 		}

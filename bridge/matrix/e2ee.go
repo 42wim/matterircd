@@ -92,7 +92,7 @@ func (m *Matrix) storeKeys(ctx context.Context, cred bridge.Credentials, normali
 	dialTimeout := min(reqTimeout, 5*time.Second)
 	transport.DialContext = (&net.Dialer{Timeout: dialTimeout, KeepAlive: 30 * time.Second}).DialContext
 	transport.TLSHandshakeTimeout = dialTimeout
-	transport.ResponseHeaderTimeout = max(reqTimeout, 30*time.Second)
+	transport.ResponseHeaderTimeout = reqTimeout
 
 	if skipTLSVerify {
 		transport.TLSClientConfig = &tls.Config{

@@ -840,11 +840,43 @@ func TestUserUpdateOnProfileAndBotChanges(t *testing.T) {
 		t.Fatalf("unexpected profile UserUpdate: %+v", h.updates)
 	}
 
+	// Non-join kick/ban/invite with empty displayname must NOT wipe Alice's global profile or emit OnUserUpdate.
+	c.handleMember(t.Context(), &event.Event{
+		ID:       "$kick-1",
+		RoomID:   "!r2:example.org",
+		Sender:   "@mod:example.org",
+		StateKey: &aliceKey,
+		Type:     event.StateMember,
+		Content:  event.Content{Parsed: &event.MemberEventContent{Membership: event.MembershipLeave, Displayname: ""}},
+	})
+
+	if len(h.updates) != 1 {
+		t.Fatalf("expected kick with empty displayname not to emit UserUpdate, got %+v", h.updates)
+	}
+
+	if got := c.DisplayName("@alice:example.org"); got != "Alice Renamed" {
+		t.Fatalf("expected Alice global display name preserved after kick, got %q", got)
+	}
+
+	// Authoritative join event clearing displayname still emits OnUserUpdate.
+	c.handleMember(t.Context(), &event.Event{
+		ID:       "$clear-1",
+		RoomID:   roomID,
+		Sender:   "@alice:example.org",
+		StateKey: &aliceKey,
+		Type:     event.StateMember,
+		Content:  event.Content{Parsed: &event.MemberEventContent{Membership: event.MembershipJoin, Displayname: ""}},
+	})
+
+	if len(h.updates) != 2 || h.updates[1].OldDisplayName != "Alice Renamed" || h.updates[1].DisplayName != "" {
+		t.Fatalf("expected authoritative join clear to emit UserUpdate, got %+v", h.updates)
+	}
+
 	// Bot classification transitions emit OnUserUpdate (notice -> Bot=true, text -> Bot=false).
 	c.noteSender("@alice:example.org", event.MsgNotice)
 	c.noteSender("@alice:example.org", event.MsgText)
 
-	if len(h.updates) != 3 || !h.updates[1].Bot || h.updates[2].Bot {
+	if len(h.updates) != 4 || !h.updates[2].Bot || h.updates[3].Bot {
 		t.Fatalf("expected bot transitions true->false in OnUserUpdate, got %+v", h.updates)
 	}
 }
