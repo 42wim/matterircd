@@ -165,12 +165,17 @@ func (c *Client) handleMember(_ context.Context, ev *event.Event) {
 	}
 
 	if h, ok := c.handler.(MemberHandler); ok && c.synced.Load() && !c.memberInFlight(ev.RoomID) {
+		if c.markLiveEventSeen(ev.ID) {
+			return
+		}
+
 		h.OnMember(&MemberChange{
 			RoomID:     ev.RoomID,
 			UserID:     targetID,
 			Sender:     ev.Sender,
 			Membership: member.Membership,
 			Reason:     member.Reason,
+			Timestamp:  ev.Timestamp,
 		})
 	}
 }
@@ -543,6 +548,18 @@ func (c *Client) noteDelivered(roomID id.RoomID, eventID id.EventID, seq uint64)
 	ch.Unlock()
 }
 
+// markLiveEventSeen atomically records evID as delivered for live handlers and
+// reports true when evID was already seen.
+func (c *Client) markLiveEventSeen(evID id.EventID) bool {
+	if evID == "" || c.seenLiveEvents == nil {
+		return false
+	}
+
+	exists, _ := c.seenLiveEvents.ContainsOrAdd(evID, struct{}{})
+
+	return exists
+}
+
 func (c *Client) handleMessage(_ context.Context, ev *event.Event) {
 	content := ev.Content.AsMessage()
 	if content == nil {
@@ -563,6 +580,12 @@ func (c *Client) handleMessage(_ context.Context, ev *event.Event) {
 
 	if !c.synced.Load() {
 		c.noteDelivered(ev.RoomID, ev.ID, c.noteActivity(ev.RoomID, ev.ID, ev.Timestamp))
+
+		return
+	}
+
+	if c.markLiveEventSeen(ev.ID) {
+		c.resolvePending(ev.RoomID, ev.ID)
 
 		return
 	}
@@ -599,18 +622,27 @@ func (c *Client) handleEditMessage(ev *event.Event, content *event.MessageEventC
 		return false
 	}
 
-	// Evict the original target so direct Event(targetID) calls don't serve pre-edit content.
-	c.evictEvent(targetID)
-
 	if _, ok := c.handler.(EditHandler); !ok {
+		c.evictEvent(targetID)
+
 		return false
 	}
 
 	if !c.synced.Load() {
+		c.evictEvent(targetID)
 		c.noteDelivered(ev.RoomID, ev.ID, c.noteActivity(ev.RoomID, ev.ID, ev.Timestamp))
 
 		return true
 	}
+
+	if c.markLiveEventSeen(ev.ID) {
+		c.resolvePending(ev.RoomID, ev.ID)
+
+		return true
+	}
+
+	// Evict the original target so direct Event(targetID) calls don't serve pre-edit content.
+	c.evictEvent(targetID)
 
 	text := content.Body
 
@@ -656,6 +688,12 @@ func (c *Client) handleReaction(_ context.Context, ev *event.Event) {
 		return
 	}
 
+	if c.markLiveEventSeen(ev.ID) {
+		c.resolvePending(ev.RoomID, ev.ID)
+
+		return
+	}
+
 	c.deliverOrdered(ev.RoomID, ev.ID, 0, false, &Reaction{
 		RoomID:   ev.RoomID,
 		EventID:  ev.ID,
@@ -681,6 +719,12 @@ func (c *Client) handleRedaction(ctx context.Context, ev *event.Event) {
 	}
 
 	if targetID == "" {
+		c.resolvePending(ev.RoomID, ev.ID)
+
+		return
+	}
+
+	if c.markLiveEventSeen(ev.ID) {
 		c.resolvePending(ev.RoomID, ev.ID)
 
 		return

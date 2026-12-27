@@ -20,7 +20,10 @@ import (
 	"github.com/sirupsen/logrus"
 )
 
-const eventCacheSize = 2000
+const (
+	eventCacheSize         = 2000
+	seenLiveEventCacheSize = 4096
+)
 
 // Client is a logged in Matrix client keeping track of rooms and users.
 type Client struct {
@@ -64,6 +67,7 @@ type Client struct {
 	avatarInFlight  map[id.UserID]*avatarFlight
 	spaces          map[id.RoomID]*space
 	eventCache      *lru.Cache[id.EventID, *event.Event]
+	seenLiveEvents  *lru.Cache[id.EventID, struct{}]
 
 	invitations map[id.RoomID]Invitation
 	// Accepted direct invites may not appear in m.direct, even after joining.
@@ -118,12 +122,21 @@ func New(ctx context.Context, cred Credentials, h Handler, opts ...Option) (*Cli
 
 	rootLogger, rootAPILogger := newLoggers()
 
+	if o.logLevel != "" {
+		setLevel(rootLogger, o.logLevel)
+	}
+
+	if o.apiLogLevel != "" {
+		setLevel(rootAPILogger, o.apiLogLevel)
+	}
+
 	mc, err := mautrix.NewClient(cred.Server, "", "")
 	if err != nil {
 		return nil, err
 	}
 
 	eventCache, _ := lru.New[id.EventID, *event.Event](eventCacheSize)
+	seenLiveEvents, _ := lru.New[id.EventID, struct{}](seenLiveEventCacheSize)
 
 	c := &Client{
 		mc:      mc,
@@ -151,6 +164,7 @@ func New(ctx context.Context, cred Credentials, h Handler, opts ...Option) (*Cli
 		avatarInFlight:  make(map[id.UserID]*avatarFlight),
 		spaces:          make(map[id.RoomID]*space),
 		eventCache:      eventCache,
+		seenLiveEvents:  seenLiveEvents,
 
 		invitations:    make(map[id.RoomID]Invitation),
 		acceptedDirect: make(map[id.RoomID]id.UserID),
@@ -210,6 +224,9 @@ func New(ctx context.Context, cred Credentials, h Handler, opts ...Option) (*Cli
 		logger:        c.logger,
 		ready:         c.onInitialSyncReady(h),
 		synced:        c.onSynced,
+		isSynced:      c.synced.Load,
+		beforeLimited: c.notifyLimitedBefore,
+		afterLimited:  c.notifyLimitedAfter,
 		reconnected:   c.notifyReconnect,
 		named:         c.noteRoomNames,
 		track:         c.noteTimeline,
@@ -551,16 +568,19 @@ type readySyncer struct {
 
 	logger *logrus.Entry
 
-	once         sync.Once
-	ready        func()
-	synced       func() (bool, time.Duration)
-	reconnected  func(ReconnectInfo)
-	named        func(*mautrix.RespSync)
-	track        func(*mautrix.RespSync, bool)
-	summary      func(*mautrix.RespSync)
-	decrypted    func(*event.Event)
-	failed       func(err error, wait time.Duration)
-	syncDuration *atomic.Int64
+	once          sync.Once
+	ready         func()
+	synced        func() (bool, time.Duration)
+	isSynced      func() bool
+	beforeLimited func(map[id.RoomID]string)
+	afterLimited  func(map[id.RoomID]string)
+	reconnected   func(ReconnectInfo) bool
+	named         func(*mautrix.RespSync)
+	track         func(*mautrix.RespSync, bool)
+	summary       func(*mautrix.RespSync)
+	decrypted     func(*event.Event)
+	failed        func(err error, wait time.Duration)
+	syncDuration  *atomic.Int64
 
 	begin       func()
 	leftInvites func(*mautrix.RespSync)
@@ -568,7 +588,27 @@ type readySyncer struct {
 	failures int // consecutive failed syncs, only used from the sync goroutine
 }
 
-//nolint:funlen
+func limitedRoomsFromSync(res *mautrix.RespSync) map[id.RoomID]string {
+	if res == nil {
+		return nil
+	}
+
+	var limited map[id.RoomID]string
+
+	for roomID, room := range res.Rooms.Join {
+		if room != nil && room.Timeline.Limited {
+			if limited == nil {
+				limited = make(map[id.RoomID]string)
+			}
+
+			limited[roomID] = room.Timeline.PrevBatch
+		}
+	}
+
+	return limited
+}
+
+//nolint:funlen,gocyclo
 func (r *readySyncer) ProcessResponse(ctx context.Context, res *mautrix.RespSync, since string) error {
 	start := time.Now()
 
@@ -576,11 +616,23 @@ func (r *readySyncer) ProcessResponse(ctx context.Context, res *mautrix.RespSync
 	r.summary(res)
 	r.track(res, since == "")
 
+	var limited map[id.RoomID]string
+	if since != "" && r.isSynced != nil && r.isSynced() {
+		limited = limitedRoomsFromSync(res)
+		if len(limited) > 0 && r.beforeLimited != nil {
+			r.beforeLimited(limited)
+		}
+	}
+
 	prepDuration := time.Since(start)
 	syncerStart := time.Now()
 
 	err := r.DefaultSyncer.ProcessResponse(ctx, res, since)
 	if err != nil {
+		if len(limited) > 0 && r.afterLimited != nil {
+			r.afterLimited(limited)
+		}
+
 		return err
 	}
 
@@ -616,23 +668,21 @@ func (r *readySyncer) ProcessResponse(ctx context.Context, res *mautrix.RespSync
 
 	r.once.Do(r.ready)
 
+	deliveredLimited := false
+
 	if reconnected && r.reconnected != nil {
-		var limited map[id.RoomID]string
-
-		for roomID, room := range res.Rooms.Join {
-			if room != nil && room.Timeline.Limited {
-				if limited == nil {
-					limited = make(map[id.RoomID]string)
-				}
-
-				limited[roomID] = room.Timeline.PrevBatch
-			}
+		if limited == nil {
+			limited = limitedRoomsFromSync(res)
 		}
 
-		r.reconnected(ReconnectInfo{
+		deliveredLimited = r.reconnected(ReconnectInfo{
 			Downtime:     downtime,
 			LimitedRooms: limited,
 		})
+	}
+
+	if !deliveredLimited && len(limited) > 0 && r.afterLimited != nil {
+		r.afterLimited(limited)
 	}
 
 	readyDuration := time.Since(readyStart)

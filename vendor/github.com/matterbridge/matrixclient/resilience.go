@@ -95,15 +95,29 @@ func (c *Client) onSynced() (bool, time.Duration) {
 	return true, downtime
 }
 
-func (c *Client) notifyReconnect(info ReconnectInfo) {
+func (c *Client) notifyReconnect(info ReconnectInfo) bool {
 	if h, ok := c.handler.(ReconnectInfoHandler); ok {
 		h.OnReconnectInfo(info)
 
-		return
+		return true
 	}
 
 	if h, ok := c.handler.(ReconnectHandler); ok {
 		h.OnReconnect(info.Downtime)
+	}
+
+	return false
+}
+
+func (c *Client) notifyLimitedBefore(limited map[id.RoomID]string) {
+	if h, ok := c.handler.(LimitedTimelineHandler); ok {
+		h.OnLimitedTimelineBefore(limited)
+	}
+}
+
+func (c *Client) notifyLimitedAfter(limited map[id.RoomID]string) {
+	if h, ok := c.handler.(LimitedTimelineHandler); ok {
+		h.OnLimitedTimelineAfter(limited)
 	}
 }
 

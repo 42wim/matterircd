@@ -55,6 +55,8 @@ type options struct {
 	defaultProvider string
 	nameResolved    func(roomID id.RoomID, name string)
 	onDisconnect    func(err error)
+	logLevel        string
+	apiLogLevel     string
 	skipTLSVerify   bool
 	timeout         time.Duration
 	userAgent       string
@@ -101,4 +103,16 @@ func WithTimeout(d time.Duration) Option {
 // WithUserAgent sets the User-Agent header of the API requests.
 func WithUserAgent(ua string) Option {
 	return func(o *options) { o.userAgent = ua }
+}
+
+// WithLogLevel sets the initial log level of matrixclient before login and
+// initial sync begin, matching SetLogLevel.
+func WithLogLevel(level string) Option {
+	return func(o *options) { o.logLevel = level }
+}
+
+// WithLogAPICalls sets the initial log level of Matrix API call logging before
+// login and initial sync begin, matching SetLogAPICalls.
+func WithLogAPICalls(level string) Option {
+	return func(o *options) { o.apiLogLevel = level }
 }

@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -12,11 +14,14 @@ import (
 	"time"
 	"unsafe"
 
+	"maunium.net/go/mautrix/event"
 	"maunium.net/go/mautrix/id"
 
 	"github.com/42wim/matterircd/bridge"
+	"github.com/42wim/matterircd/config"
 	lru "github.com/hashicorp/golang-lru/v2"
 	"github.com/matterbridge/matrixclient"
+	"github.com/spf13/pflag"
 	"github.com/stretchr/testify/assert"
 )
 
@@ -882,4 +887,513 @@ func TestMatrixWhoisParity(t *testing.T) {
 
 	assert.Equal(t, []string{"#general"}, chs)
 	assert.Zero(t, joinedMembersCalls.Load())
+}
+
+func newLimitedTimelineTestServer(t *testing.T, replayCalls *atomic.Int32, lastFrom *atomic.Value) *httptest.Server {
+	t.Helper()
+
+	var syncCalls atomic.Int32
+
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+
+		switch r.URL.Path {
+		case "/_matrix/client/v3/account/whoami":
+			_, _ = w.Write([]byte(`{"user_id":"@me:example.org","device_id":"DEV1"}`))
+		case "/_matrix/client/v3/user/@me:example.org/filter":
+			_, _ = w.Write([]byte(`{"filter_id":"f1"}`))
+		case "/_matrix/client/v3/rooms/!limited:example.org/messages":
+			replayCalls.Add(1)
+			lastFrom.Store(r.URL.Query().Get("from"))
+
+			_, _ = w.Write([]byte(`{
+				"chunk":[{
+					"type":"m.room.message",
+					"event_id":"$gap1",
+					"sender":"@bob:example.org",
+					"origin_server_ts":1700000000050,
+					"content":{"msgtype":"m.text","body":"missed gap"}
+				}],
+				"end":""
+			}`))
+		case "/_matrix/client/v3/sync":
+			switch syncCalls.Add(1) {
+			case 1:
+				_, _ = w.Write([]byte(`{
+					"next_batch":"s1",
+					"rooms":{"join":{
+						"!limited:example.org":{"state":{"events":[
+							{"type":"m.room.name","state_key":"","sender":"@me:example.org","content":{"name":"limited"}},
+							{"type":"m.room.member","state_key":"@me:example.org","sender":"@me:example.org","content":{"membership":"join"}},
+							{"type":"m.room.member","state_key":"@bob:example.org","sender":"@bob:example.org","content":{"membership":"join","displayname":"Bob"}}
+						]}},
+						"!normal:example.org":{"state":{"events":[
+							{"type":"m.room.name","state_key":"","sender":"@me:example.org","content":{"name":"normal"}},
+							{"type":"m.room.member","state_key":"@me:example.org","sender":"@me:example.org","content":{"membership":"join"}},
+							{"type":"m.room.member","state_key":"@bob:example.org","sender":"@bob:example.org","content":{"membership":"join","displayname":"Bob"}}
+						]}}
+					}}
+				}`))
+			case 2:
+				// Connected burst with Timeline.Limited == true for !limited and normal event for !normal.
+				_, _ = w.Write([]byte(`{
+					"next_batch":"s2",
+					"rooms":{"join":{
+						"!limited:example.org":{"timeline":{
+							"limited":true,
+							"prev_batch":"prev-gap-tok",
+							"events":[
+								{"type":"m.room.message","event_id":"$tail1","sender":"@bob:example.org","origin_server_ts":1700000000100,"content":{"msgtype":"m.text","body":"tail 1"}},
+								{"type":"m.room.message","event_id":"$tail2","sender":"@bob:example.org","origin_server_ts":1700000000101,"content":{"msgtype":"m.text","body":"tail 2"}}
+							]
+						}},
+						"!normal:example.org":{"timeline":{
+							"events":[
+								{"type":"m.room.message","event_id":"$norm1","sender":"@bob:example.org","origin_server_ts":1700000000102,"content":{"msgtype":"m.text","body":"normal msg"}}
+							]
+						}}
+					}}
+				}`))
+			default:
+				<-r.Context().Done()
+			}
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+}
+
+func expectChannelMessage(t *testing.T, evCh <-chan *bridge.Event) *bridge.ChannelMessageEvent {
+	t.Helper()
+
+	select {
+	case ev := <-evCh:
+		cm, ok := ev.Data.(*bridge.ChannelMessageEvent)
+		if !ok {
+			t.Fatalf("expected ChannelMessageEvent, got %T", ev.Data)
+		}
+
+		return cm
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for ChannelMessageEvent")
+
+		return nil
+	}
+}
+
+func TestMatrixLimitedTimelineHoldsTailUntilOnConnectArmsReplay(t *testing.T) {
+	const (
+		limitedRoom = id.RoomID("!limited:example.org")
+		normalRoom  = id.RoomID("!normal:example.org")
+	)
+
+	var (
+		replayCalls atomic.Int32
+		lastFrom    atomic.Value
+	)
+
+	srv := newLimitedTimelineTestServer(t, &replayCalls, &lastFrom)
+	defer srv.Close()
+
+	cfgPath := filepath.Join(t.TempDir(), "matterircd.toml")
+
+	err := os.WriteFile(cfgPath, []byte("[matrix]\n"), 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := config.Load(cfgPath, pflag.NewFlagSet("test", pflag.ContinueOnError))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	evCh := make(chan *bridge.Event, 16)
+	onConnectEntered := make(chan struct{}, 4)
+	releaseOnConnect := make(chan struct{})
+
+	var connectCount atomic.Int32
+
+	br, _, err := New(t.Context(), cfg, bridge.Credentials{Server: srv.URL, Token: "tok"}, evCh, func() {
+		if connectCount.Add(1) == 2 {
+			onConnectEntered <- struct{}{}
+
+			<-releaseOnConnect
+		}
+	})
+	if err != nil {
+		t.Fatalf("New failed: %v", err)
+	}
+
+	m := br.(*Matrix) //nolint:forcetypeassert
+	defer func() { _ = m.Logout(t.Context()) }()
+
+	// Wait for the burst sync's onConnect to start (simulating mm-go-irckit about to arm pendingReplay).
+	select {
+	case <-onConnectEntered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for limited-timeline onConnect")
+	}
+
+	// Non-limited room event must flow immediately while !limited's tail is still held.
+	normCM := expectChannelMessage(t, evCh)
+	assert.Equal(t, string(normalRoom), normCM.ChannelID)
+	assert.Equal(t, "normal msg", normCM.Text)
+
+	// !limited's tail events must NOT have reached eventChan yet.
+	select {
+	case ev := <-evCh:
+		t.Fatalf("limited room tail leaked to eventChan before onConnect armed replay gates: %#v", ev.Data)
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	// Unblock onConnect (replay gates armed) and verify replay fetches gap with prev_batch and tail flushes in order.
+	close(releaseOnConnect)
+
+	gotIDs := []string{
+		expectChannelMessage(t, evCh).MessageID,
+		expectChannelMessage(t, evCh).MessageID,
+	}
+
+	assert.Equal(t, []string{"$tail1", "$tail2"}, gotIDs)
+
+	gapEvents := m.GetSyncReplayEvents(t.Context(), string(limitedRoom), 1700000000010, true)
+	assert.Len(t, gapEvents, 1)
+	assert.Equal(t, int32(1), replayCalls.Load())
+	assert.Equal(t, "prev-gap-tok", lastFrom.Load())
+}
+
+func TestMatrixEventLookupTimeoutAndMemberCreateAt(t *testing.T) {
+	// withEventLookupTimeout handles nil contexts, bounds unbounded contexts, and preserves tighter caller deadlines.
+	nilBounded, nilCancel := withEventLookupTimeout(nil) //nolint:staticcheck // intentionally testing nil-context safety
+	defer nilCancel()
+
+	nilDeadline, ok := nilBounded.Deadline()
+	assert.True(t, ok)
+	assert.LessOrEqual(t, time.Until(nilDeadline), eventLookupTimeout+100*time.Millisecond)
+
+	bounded, cancel := withEventLookupTimeout(t.Context())
+	defer cancel()
+
+	deadline, ok := bounded.Deadline()
+	assert.True(t, ok)
+	assert.LessOrEqual(t, time.Until(deadline), eventLookupTimeout+100*time.Millisecond)
+
+	tightCtx, tightCancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer tightCancel()
+
+	kept, keptCancel := withEventLookupTimeout(tightCtx)
+	defer keptCancel()
+
+	keptDeadline, ok := kept.Deadline()
+	assert.True(t, ok)
+	assert.LessOrEqual(t, time.Until(keptDeadline), 100*time.Millisecond)
+
+	// handleMember populates CreateAt from MemberChange.Timestamp and falls back to wall-clock ms when 0.
+	syncPayload := map[string]any{
+		"next_batch": "s1",
+		"rooms": map[string]any{
+			"join": map[string]any{
+				"!room:example.org": map[string]any{
+					"state": map[string]any{
+						"events": []map[string]any{
+							{"type": "m.room.member", "state_key": "@alice:example.org", "sender": "@alice:example.org", "content": map[string]any{"membership": "join", "displayname": "Alice"}},
+							{"type": "m.room.member", "state_key": "@bob:example.org", "sender": "@bob:example.org", "content": map[string]any{"membership": "join", "displayname": "Bob"}},
+						},
+					},
+				},
+			},
+		},
+	}
+
+	m, cleanup := newTestMatrixWithSync(t, syncPayload, nil)
+	defer cleanup()
+
+	evCh := make(chan *bridge.Event, 4)
+	m.eventChan = evCh
+	m.ready.Store(true)
+
+	m.handleMember(&matrixclient.MemberChange{
+		RoomID:     "!room:example.org",
+		UserID:     "@alice:example.org",
+		Sender:     "@bob:example.org",
+		Membership: event.MembershipJoin,
+		Timestamp:  1700000000777,
+	})
+
+	ev := <-evCh
+
+	addEv, ok := ev.Data.(*bridge.ChannelAddEvent)
+	if !ok {
+		t.Fatalf("expected ChannelAddEvent, got %T", ev.Data)
+	}
+
+	assert.Equal(t, int64(1700000000777), addEv.CreateAt)
+
+	m.handleMember(&matrixclient.MemberChange{
+		RoomID:     "!room:example.org",
+		UserID:     "@alice:example.org",
+		Sender:     "@bob:example.org",
+		Membership: event.MembershipLeave,
+		Reason:     "bye",
+	})
+
+	ev = <-evCh
+
+	remEv, ok := ev.Data.(*bridge.ChannelRemoveEvent)
+	if !ok {
+		t.Fatalf("expected ChannelRemoveEvent, got %T", ev.Data)
+	}
+
+	assert.Positive(t, remEv.CreateAt)
+	assert.Equal(t, "bye", remEv.Text)
+}
+
+func TestMatrixIsChannelMemberUsesIsJoinedAndPreLoginLogLevels(t *testing.T) {
+	var (
+		syncSent   atomic.Bool
+		stateCalls atomic.Int32
+	)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+
+		switch r.URL.Path {
+		case "/_matrix/client/v3/account/whoami":
+			_, _ = w.Write([]byte(`{"user_id":"@me:example.org","device_id":"DEV1"}`))
+		case "/_matrix/client/v3/user/@me:example.org/filter":
+			_, _ = w.Write([]byte(`{"filter_id":"f1"}`))
+		case "/_matrix/client/v3/sync":
+			if !syncSent.Swap(true) {
+				_, _ = w.Write([]byte(`{
+					"next_batch":"s1",
+					"account_data":{"events":[{"type":"m.direct","content":{"@alice:example.org":["!dm:example.org","!leftdm:example.org","!unjoineddm:example.org"]}}]},
+					"rooms":{
+						"join":{
+							"!joined:example.org":{"state":{"events":[
+								{"type":"m.room.member","state_key":"@me:example.org","sender":"@me:example.org","content":{"membership":"join"}},
+								{"type":"m.room.member","state_key":"@alice:example.org","sender":"@alice:example.org","content":{"membership":"join"}},
+								{"type":"m.room.member","state_key":"@bob:example.org","sender":"@bob:example.org","content":{"membership":"join"}}
+							]}},
+							"!dm:example.org":{"state":{"events":[
+								{"type":"m.room.member","state_key":"@me:example.org","sender":"@me:example.org","content":{"membership":"join"}},
+								{"type":"m.room.member","state_key":"@alice:example.org","sender":"@alice:example.org","content":{"membership":"join"}}
+							]}}
+						},
+						"leave":{
+							"!leftdm:example.org":{"state":{"events":[
+								{"type":"m.room.member","state_key":"@me:example.org","sender":"@me:example.org","content":{"membership":"leave"}}
+							]}}
+						},
+						"invite":{
+							"!invited:example.org":{"invite_state":{"events":[
+								{"type":"m.room.member","state_key":"@me:example.org","sender":"@alice:example.org","content":{"membership":"invite","is_direct":true}}
+							]}}
+						}
+					}
+				}`))
+
+				return
+			}
+
+			<-r.Context().Done()
+		default:
+			if strings.Contains(r.URL.Path, "/state") {
+				stateCalls.Add(1)
+			}
+
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	cfgPath := filepath.Join(t.TempDir(), "matterircd.toml")
+
+	err := os.WriteFile(cfgPath, []byte("[matrix]\nClientLogLevel = \"debug\"\nClientAPILogLevel = \"warn\"\n"), 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := config.Load(cfgPath, pflag.NewFlagSet("test", pflag.ContinueOnError))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ready := make(chan struct{})
+
+	br, _, err := New(t.Context(), cfg, bridge.Credentials{Server: srv.URL, Token: "tok"}, make(chan *bridge.Event, 8), func() {
+		close(ready)
+	})
+	if err != nil {
+		t.Fatalf("New failed: %v", err)
+	}
+
+	m := br.(*Matrix) //nolint:forcetypeassert
+	defer func() { _ = m.Logout(t.Context()) }()
+
+	select {
+	case <-ready:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for initial sync")
+	}
+
+	assert.True(t, m.IsChannelMember("!joined:example.org"))
+	assert.True(t, m.IsChannelMember("!dm:example.org"))
+	assert.False(t, m.IsChannelMember("!leftdm:example.org"))
+	assert.False(t, m.IsChannelMember("!unjoineddm:example.org"))
+	assert.False(t, m.IsChannelMember("!invited:example.org"))
+	assert.False(t, m.IsChannelMember("!unknown:example.org"))
+	assert.Zero(t, stateCalls.Load(), "IsChannelMember must not trigger room-name healing /state calls")
+}
+
+func TestMatrixLimitedReconnectAndOverlappingGenerations(t *testing.T) {
+	const roomID = id.RoomID("!reconn:example.org")
+
+	cfgPath := filepath.Join(t.TempDir(), "matterircd.toml")
+
+	err := os.WriteFile(cfgPath, []byte("[matrix]\n"), 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := config.Load(cfgPath, pflag.NewFlagSet("test", pflag.ContinueOnError))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	evCh := make(chan *bridge.Event, 8)
+	reconnStarted := make(chan struct{}, 2)
+	releaseFirst := make(chan struct{})
+	releaseSecond := make(chan struct{})
+
+	var calls atomic.Int32
+
+	m := &Matrix{
+		cfg:              cfg,
+		ctx:              t.Context(),
+		eventChan:        evCh,
+		pendingLimited:   make(map[id.RoomID]string),
+		limitedHold:      make(map[id.RoomID]*limitedRoomHold),
+		limitedReleaseCh: make(chan struct{}, 1),
+		onConnect: func() {
+			n := calls.Add(1)
+
+			reconnStarted <- struct{}{}
+
+			if n == 1 {
+				<-releaseFirst
+			} else {
+				<-releaseSecond
+			}
+		},
+	}
+	m.ready.Store(true)
+
+	// Truncated reconnect: OnLimitedTimelineBefore arms gen 1, then OnReconnectInfo emits ReconnectEvent
+	// without double-recording prev_batch to "".
+	m.OnLimitedTimelineBefore(map[id.RoomID]string{roomID: "prev-1"})
+	m.OnReconnectInfo(matrixclient.ReconnectInfo{
+		Downtime:     5 * time.Second,
+		LimitedRooms: map[id.RoomID]string{roomID: "prev-1"},
+	})
+
+	select {
+	case ev := <-evCh:
+		assert.IsType(t, &bridge.ReconnectEvent{}, ev.Data)
+	case <-time.After(time.Second):
+		t.Fatal("expected ReconnectEvent on truncated reconnect")
+	}
+
+	<-reconnStarted
+
+	m.reconnectMu.Lock()
+	assert.Equal(t, "prev-1", m.pendingLimited[roomID], "OnReconnectInfo must not clobber prev_batch recorded by OnLimitedTimelineBefore")
+	m.reconnectMu.Unlock()
+
+	// Queue a tail event while gen 1 holds the room.
+	tail1 := &queuedEvent{room: roomID, ev: &matrixclient.Message{RoomID: roomID, EventID: "$t1"}}
+	m.processQueuedEvent(tail1)
+
+	// Second overlapping truncated sync arrives before gen 1 releases -> bumps to gen 2 and falls back prev_batch to "".
+	m.OnLimitedTimelineBefore(map[id.RoomID]string{roomID: "prev-2"})
+	m.OnLimitedTimelineAfter(map[id.RoomID]string{roomID: "prev-2"})
+
+	<-reconnStarted
+
+	tail2 := &queuedEvent{room: roomID, ev: &matrixclient.Message{RoomID: roomID, EventID: "$t2"}}
+	m.processQueuedEvent(tail2)
+
+	// Releasing gen 1 must NOT release the room while gen 2 is still active.
+	close(releaseFirst)
+	time.Sleep(20 * time.Millisecond)
+
+	m.reconnectMu.Lock()
+	assert.Empty(t, m.pendingLimited[roomID], "overlapping truncated syncs must fall back prev_batch to empty")
+	assert.Contains(t, m.limitedHold, roomID)
+	assert.Len(t, m.limitedHold[roomID].events, 2)
+	assert.Empty(t, m.limitedReady)
+	m.reconnectMu.Unlock()
+
+	// Releasing gen 2 flushes both held tail events in order.
+	close(releaseSecond)
+
+	assert.Eventually(t, func() bool {
+		m.reconnectMu.Lock()
+		defer m.reconnectMu.Unlock()
+
+		return len(m.limitedHold) == 0 && len(m.limitedReady) == 2
+	}, 2*time.Second, 5*time.Millisecond)
+}
+
+func TestMatrixCreateParentReplyAndResolveThreadRootAbortOnHungEventServer(t *testing.T) {
+	unblock := make(chan struct{})
+	defer close(unblock)
+
+	syncPayload := map[string]any{
+		"next_batch": "s1",
+		"rooms": map[string]any{
+			"join": map[string]any{
+				"!hung:example.org": map[string]any{
+					"state": map[string]any{
+						"events": []map[string]any{
+							{"type": "m.room.member", "state_key": "@alice:example.org", "sender": "@alice:example.org", "content": map[string]any{"membership": "join"}},
+						},
+					},
+				},
+			},
+		},
+	}
+
+	m, cleanup := newTestMatrixWithSync(t, syncPayload, func(_ http.ResponseWriter, r *http.Request) bool {
+		if strings.Contains(r.URL.Path, "/event/") {
+			select {
+			case <-r.Context().Done():
+			case <-unblock:
+			}
+
+			return true
+		}
+
+		return false
+	})
+	defer cleanup()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 150*time.Millisecond)
+	defer cancel()
+
+	start := time.Now()
+
+	_, err := m.createParentReply(ctx, "!hung:example.org", "$parent-hung", 0, "@")
+	if err == nil {
+		t.Fatal("expected createParentReply to fail when /event hangs past context deadline")
+	}
+
+	assert.Less(t, time.Since(start), time.Second)
+
+	ctx2, cancel2 := context.WithTimeout(t.Context(), 150*time.Millisecond)
+	defer cancel2()
+
+	start2 := time.Now()
+	gotRoot := m.resolveThreadRoot(ctx2, "!hung:example.org", "$reply-hung")
+	assert.Equal(t, id.EventID("$reply-hung"), gotRoot)
+	assert.Less(t, time.Since(start2), time.Second)
 }

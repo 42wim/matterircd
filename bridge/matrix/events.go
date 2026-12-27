@@ -695,6 +695,11 @@ func (m *Matrix) handleMember(c *matrixclient.MemberChange) {
 		return
 	}
 
+	ts := c.Timestamp
+	if ts <= 0 {
+		ts = time.Now().UnixMilli()
+	}
+
 	switch c.Membership {
 	case event.MembershipJoin:
 		m.sendEvent(&bridge.Event{
@@ -703,6 +708,7 @@ func (m *Matrix) handleMember(c *matrixclient.MemberChange) {
 				Adder:     actor,
 				Added:     []*bridge.UserInfo{target},
 				ChannelID: c.RoomID.String(),
+				CreateAt:  ts,
 			},
 		})
 	case event.MembershipLeave, event.MembershipBan:
@@ -713,6 +719,7 @@ func (m *Matrix) handleMember(c *matrixclient.MemberChange) {
 				Removed:   []*bridge.UserInfo{target},
 				ChannelID: c.RoomID.String(),
 				Text:      c.Reason,
+				CreateAt:  ts,
 			},
 		})
 	}

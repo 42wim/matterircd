@@ -5,11 +5,18 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"slices"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"maunium.net/go/mautrix"
+	"maunium.net/go/mautrix/event"
+	"maunium.net/go/mautrix/id"
+
+	lru "github.com/hashicorp/golang-lru/v2"
+	"github.com/sirupsen/logrus"
 )
 
 func TestSplitTransportResetConnectionsReplacesPools(t *testing.T) {
@@ -197,5 +204,463 @@ func TestSplitTransportResetConnectionsDuringActiveSync(t *testing.T) {
 
 	if syncCalls.Load() != 2 {
 		t.Fatalf("expected 2 sync requests, got %d", syncCalls.Load())
+	}
+}
+
+type limitedOrderHandler struct {
+	mu      sync.Mutex
+	order   []string
+	reconn  []ReconnectInfo
+	after   []map[id.RoomID]string
+	readyCh chan struct{}
+	once    sync.Once
+}
+
+func (h *limitedOrderHandler) Ready() {
+	h.once.Do(func() { close(h.readyCh) })
+}
+
+func (h *limitedOrderHandler) OnMessage(msg *Message) {
+	h.mu.Lock()
+	h.order = append(h.order, "msg:"+string(msg.EventID))
+	h.mu.Unlock()
+}
+
+func (h *limitedOrderHandler) OnReaction(*Reaction) {}
+
+func (h *limitedOrderHandler) OnLimitedTimelineBefore(limited map[id.RoomID]string) {
+	h.mu.Lock()
+	h.order = append(h.order, "before:"+limited["!r1:example.org"])
+	h.mu.Unlock()
+}
+
+func (h *limitedOrderHandler) OnLimitedTimelineAfter(limited map[id.RoomID]string) {
+	h.mu.Lock()
+	h.order = append(h.order, "after:"+limited["!r1:example.org"])
+	h.after = append(h.after, limited)
+	h.mu.Unlock()
+}
+
+func (h *limitedOrderHandler) OnReconnectInfo(info ReconnectInfo) {
+	h.mu.Lock()
+	h.order = append(h.order, "reconn:"+info.LimitedRooms["!r1:example.org"])
+	h.reconn = append(h.reconn, info)
+	h.mu.Unlock()
+}
+
+func TestReadySyncerLimitedTimelineCallbacksOrderAndConnectedBurst(t *testing.T) {
+	var syncCalls atomic.Int32
+
+	srv := newSyncTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		switch syncCalls.Add(1) {
+		case 1:
+			_, _ = w.Write([]byte(`{"next_batch":"b1","rooms":{"join":{"!r1:example.org":{"timeline":{"events":[]}}}}}`))
+		case 2:
+			// Connected >50-event burst (Timeline.Limited == true without prior disconnect).
+			_, _ = w.Write([]byte(`{
+				"next_batch":"b2",
+				"rooms":{"join":{"!r1:example.org":{"timeline":{
+					"limited":true,
+					"prev_batch":"prev-burst",
+					"events":[{"type":"m.room.message","event_id":"$burst1","sender":"@bob:example.org","origin_server_ts":1700000000100,"content":{"msgtype":"m.text","body":"tail"}}]
+				}}}}
+			}`))
+		case 3:
+			w.WriteHeader(http.StatusBadGateway)
+			_, _ = w.Write([]byte(`{"errcode":"M_UNKNOWN","error":"bad gateway"}`))
+		case 4:
+			// Reconnect recovery sync with Timeline.Limited == true.
+			_, _ = w.Write([]byte(`{
+				"next_batch":"b3",
+				"rooms":{"join":{"!r1:example.org":{"timeline":{
+					"limited":true,
+					"prev_batch":"prev-reconn",
+					"events":[{"type":"m.room.message","event_id":"$reconn1","sender":"@bob:example.org","origin_server_ts":1700000000200,"content":{"msgtype":"m.text","body":"recovered"}}]
+				}}}}
+			}`))
+		default:
+			<-r.Context().Done()
+		}
+	})
+	defer srv.Close()
+
+	h := &limitedOrderHandler{readyCh: make(chan struct{})}
+
+	c, err := New(t.Context(), Credentials{
+		Server: srv.URL,
+		Token:  "test-token",
+	}, h)
+	if err != nil {
+		t.Fatalf("New failed: %v", err)
+	}
+
+	defer c.Logout()
+
+	deadline := time.Now().Add(5 * time.Second)
+
+	for time.Now().Before(deadline) {
+		h.mu.Lock()
+		n := len(h.order)
+		h.mu.Unlock()
+
+		if n >= 6 {
+			break
+		}
+
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	h.mu.Lock()
+	gotOrder := slices.Clone(h.order)
+	reconnCount := len(h.reconn)
+	afterCount := len(h.after)
+	h.mu.Unlock()
+
+	want := []string{
+		"before:prev-burst",
+		"msg:$burst1",
+		"after:prev-burst",
+		"before:prev-reconn",
+		"msg:$reconn1",
+		"reconn:prev-reconn",
+	}
+
+	if !slices.Equal(gotOrder, want) {
+		t.Fatalf("callback order = %v, want %v", gotOrder, want)
+	}
+
+	if afterCount != 1 || reconnCount != 1 {
+		t.Fatalf("expected 1 afterLimited and 1 reconnect callback, got after=%d reconn=%d", afterCount, reconnCount)
+	}
+}
+
+type legacyReconnectLimitedHandler struct {
+	mu    sync.Mutex
+	order []string
+}
+
+func (h *legacyReconnectLimitedHandler) Ready()               {}
+func (h *legacyReconnectLimitedHandler) OnMessage(m *Message) { h.record("msg:" + string(m.EventID)) }
+func (h *legacyReconnectLimitedHandler) OnReaction(*Reaction) {}
+func (h *legacyReconnectLimitedHandler) OnReconnect(time.Duration) {
+	h.record("legacy-reconn")
+}
+
+func (h *legacyReconnectLimitedHandler) OnLimitedTimelineBefore(limited map[id.RoomID]string) {
+	h.record("before:" + limited["!r1:example.org"])
+}
+
+func (h *legacyReconnectLimitedHandler) OnLimitedTimelineAfter(limited map[id.RoomID]string) {
+	h.record("after:" + limited["!r1:example.org"])
+}
+
+func (h *legacyReconnectLimitedHandler) record(entry string) {
+	h.mu.Lock()
+	h.order = append(h.order, entry)
+	h.mu.Unlock()
+}
+
+func TestReadySyncerLimitedAfterRunsOnReconnectWithoutReconnectInfoHandler(t *testing.T) {
+	var syncCalls atomic.Int32
+
+	srv := newSyncTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		switch syncCalls.Add(1) {
+		case 1:
+			_, _ = w.Write([]byte(`{"next_batch":"b1","rooms":{"join":{"!r1:example.org":{"timeline":{"events":[]}}}}}`))
+		case 2:
+			w.WriteHeader(http.StatusBadGateway)
+			_, _ = w.Write([]byte(`{"errcode":"M_UNKNOWN","error":"bad gateway"}`))
+		case 3:
+			_, _ = w.Write([]byte(`{
+				"next_batch":"b2",
+				"rooms":{"join":{"!r1:example.org":{"timeline":{
+					"limited":true,
+					"prev_batch":"prev-legacy",
+					"events":[{"type":"m.room.message","event_id":"$rec1","sender":"@bob:example.org","origin_server_ts":1700000000100,"content":{"msgtype":"m.text","body":"tail"}}]
+				}}}}
+			}`))
+		default:
+			<-r.Context().Done()
+		}
+	})
+	defer srv.Close()
+
+	h := &legacyReconnectLimitedHandler{}
+
+	c, err := New(t.Context(), Credentials{
+		Server: srv.URL,
+		Token:  "test-token",
+	}, h)
+	if err != nil {
+		t.Fatalf("New failed: %v", err)
+	}
+
+	defer c.Logout()
+
+	deadline := time.Now().Add(5 * time.Second)
+
+	for time.Now().Before(deadline) {
+		h.mu.Lock()
+		n := len(h.order)
+		h.mu.Unlock()
+
+		if n >= 4 {
+			break
+		}
+
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	h.mu.Lock()
+	got := slices.Clone(h.order)
+	h.mu.Unlock()
+
+	want := []string{
+		"before:prev-legacy",
+		"msg:$rec1",
+		"legacy-reconn",
+		"after:prev-legacy",
+	}
+
+	if !slices.Equal(got, want) {
+		t.Fatalf("callback order = %v, want %v", got, want)
+	}
+}
+
+func TestIsJoinedReadOnlyAndFiltersNonJoinedRooms(t *testing.T) {
+	rootLogger, _ := newLoggers()
+
+	mc, err := mautrix.NewClient("https://example.org", "@me:example.org", "tok")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	c := &Client{
+		mc:             mc,
+		logger:         rootLogger.WithField("prefix", "test"),
+		channels:       make(map[id.RoomID]*Channel),
+		dmChannels:     make(map[id.RoomID][]id.UserID),
+		invitations:    make(map[id.RoomID]Invitation),
+		leftRooms:      make(map[id.RoomID]struct{}),
+		joinedRooms:    make(map[id.RoomID]struct{}),
+		creatingDirect: make(map[id.UserID]int),
+	}
+
+	me := &User{ID: "@me:example.org"}
+	bob := &User{ID: "@bob:example.org"}
+
+	// Joined unnamed room: IsJoined returns true without mutating reportedName/listedAsChannel or starting nameHealing.
+	unnamed := &Channel{ID: "!unnamed:example.org", Members: map[id.UserID]*User{me.ID: me, bob.ID: bob, "@carol:example.org": {ID: "@carol:example.org"}}}
+	c.channels[unnamed.ID] = unnamed
+	c.joinedRooms[unnamed.ID] = struct{}{}
+
+	// Joined DM where peer left (members == 1, in joinedRooms): still joined.
+	soloDM := &Channel{ID: "!solodm:example.org", IsDirect: true, Members: map[id.UserID]*User{me.ID: me}}
+	c.channels[soloDM.ID] = soloDM
+	c.dmChannels[soloDM.ID] = []id.UserID{bob.ID}
+	c.joinedRooms[soloDM.ID] = struct{}{}
+
+	// Departed DM still present in m.direct: must return false.
+	leftDM := &Channel{ID: "!leftdm:example.org", IsDirect: true, Members: map[id.UserID]*User{me.ID: me, bob.ID: bob}}
+	c.channels[leftDM.ID] = leftDM
+	c.dmChannels[leftDM.ID] = []id.UserID{bob.ID}
+	c.leftRooms[leftDM.ID] = struct{}{}
+
+	// Pending invited DM: must return false.
+	invitedDM := &Channel{ID: "!invited:example.org", IsDirect: true, Members: map[id.UserID]*User{bob.ID: bob}}
+	c.channels[invitedDM.ID] = invitedDM
+	c.dmChannels[invitedDM.ID] = []id.UserID{bob.ID}
+	c.invitations[invitedDM.ID] = Invitation{RoomID: invitedDM.ID}
+
+	// Unjoined m.direct room (members == 0): must return false.
+	unjoinedDM := &Channel{ID: "!unjoined:example.org", IsDirect: true, Members: map[id.UserID]*User{}}
+	c.channels[unjoinedDM.ID] = unjoinedDM
+	c.dmChannels[unjoinedDM.ID] = []id.UserID{bob.ID}
+
+	// Unjoined m.direct room (members == 1, absent from joinedRooms): must return false.
+	unjoinedSoloDM := &Channel{ID: "!unjoinedsolo:example.org", IsDirect: true, Members: map[id.UserID]*User{me.ID: me}}
+	c.channels[unjoinedSoloDM.ID] = unjoinedSoloDM
+	c.dmChannels[unjoinedSoloDM.ID] = []id.UserID{bob.ID}
+
+	// Direct room still being created by SendDirect: must return false until marked direct.
+	creatingPeer := id.UserID("@creating:example.org")
+	creatingDM := &Channel{ID: "!creating:example.org", Members: map[id.UserID]*User{me.ID: me, creatingPeer: {ID: creatingPeer}}}
+	c.channels[creatingDM.ID] = creatingDM
+	c.joinedRooms[creatingDM.ID] = struct{}{}
+	c.creatingDirect[creatingPeer] = 1
+
+	if !c.IsJoined(unnamed.ID) || !c.IsJoined(soloDM.ID) {
+		t.Fatal("expected joined rooms to report IsJoined == true")
+	}
+
+	if unnamed.reportedName != "" || unnamed.listedAsChannel {
+		t.Fatalf("IsJoined mutated room state: reportedName=%q listed=%v", unnamed.reportedName, unnamed.listedAsChannel)
+	}
+
+	if _, healing := c.nameHealing.Load(unnamed.ID); healing {
+		t.Fatal("IsJoined must not trigger background name healing")
+	}
+
+	for _, id := range []id.RoomID{"", "!unknown:example.org", leftDM.ID, invitedDM.ID, unjoinedDM.ID, unjoinedSoloDM.ID, creatingDM.ID} {
+		if c.IsJoined(id) {
+			t.Fatalf("expected IsJoined(%s) == false", id)
+		}
+	}
+}
+
+func TestWithLogLevelOptionsAppliedBeforeLogin(t *testing.T) {
+	srv := newSyncTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("since") == "" {
+			_, _ = w.Write([]byte(`{"next_batch":"b1"}`))
+
+			return
+		}
+
+		<-r.Context().Done()
+	})
+	defer srv.Close()
+
+	c, err := New(t.Context(), Credentials{
+		Server: srv.URL,
+		Token:  "test-token",
+	}, newSyncTestHandler(), WithLogLevel("debug"), WithLogAPICalls("trace"))
+	if err != nil {
+		t.Fatalf("New failed: %v", err)
+	}
+
+	defer c.Logout()
+
+	if c.rootLogger.GetLevel() != logrus.DebugLevel {
+		t.Fatalf("rootLogger level = %s, want debug", c.rootLogger.GetLevel())
+	}
+
+	if c.rootAPILogger.GetLevel() != logrus.TraceLevel {
+		t.Fatalf("rootAPILogger level = %s, want trace", c.rootAPILogger.GetLevel())
+	}
+}
+
+type dedupTestHandler struct {
+	msgs      int
+	edits     int
+	reactions int
+	redacts   int
+	members   []*MemberChange
+}
+
+func (h *dedupTestHandler) Ready()                    {}
+func (h *dedupTestHandler) OnMessage(*Message)        { h.msgs++ }
+func (h *dedupTestHandler) OnEdit(*Edit)              { h.edits++ }
+func (h *dedupTestHandler) OnReaction(*Reaction)      { h.reactions++ }
+func (h *dedupTestHandler) OnRedaction(*Redaction)    { h.redacts++ }
+func (h *dedupTestHandler) OnMember(mc *MemberChange) { h.members = append(h.members, mc) }
+
+func TestLiveEventDedupAndMemberTimestamp(t *testing.T) {
+	rootLogger, _ := newLoggers()
+
+	mc, err := mautrix.NewClient("https://example.org", "@me:example.org", "tok")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	evCache, _ := lru.New[id.EventID, *event.Event](64)
+	seenCache, _ := lru.New[id.EventID, struct{}](64)
+	h := &dedupTestHandler{}
+
+	c := &Client{
+		mc:             mc,
+		handler:        h,
+		logger:         rootLogger.WithField("prefix", "test"),
+		channels:       make(map[id.RoomID]*Channel),
+		users:          make(map[id.UserID]*User),
+		nameDirty:      make(map[id.RoomID]struct{}),
+		eventCache:     evCache,
+		seenLiveEvents: seenCache,
+	}
+	c.synced.Store(true)
+
+	const roomID id.RoomID = "!r1:example.org"
+
+	msgEv := &event.Event{
+		ID:        "$m1",
+		RoomID:    roomID,
+		Sender:    "@bob:example.org",
+		Type:      event.EventMessage,
+		Timestamp: 1700000000100,
+		Content:   event.Content{Parsed: &event.MessageEventContent{MsgType: event.MsgText, Body: "hi"}},
+	}
+	editEv := &event.Event{
+		ID:        "$e1",
+		RoomID:    roomID,
+		Sender:    "@bob:example.org",
+		Type:      event.EventMessage,
+		Timestamp: 1700000000200,
+		Content: event.Content{Parsed: &event.MessageEventContent{
+			MsgType:    event.MsgText,
+			Body:       "* hi2",
+			NewContent: &event.MessageEventContent{MsgType: event.MsgText, Body: "hi2"},
+			RelatesTo:  &event.RelatesTo{Type: event.RelReplace, EventID: "$m1"},
+		}},
+	}
+	reactEv := &event.Event{
+		ID:        "$rx1",
+		RoomID:    roomID,
+		Sender:    "@bob:example.org",
+		Type:      event.EventReaction,
+		Timestamp: 1700000000300,
+		Content:   event.Content{Parsed: &event.ReactionEventContent{RelatesTo: event.RelatesTo{EventID: "$m1", Key: "👍"}}},
+	}
+	redactEv := &event.Event{
+		ID:        "$rd1",
+		RoomID:    roomID,
+		Sender:    "@bob:example.org",
+		Type:      event.EventRedaction,
+		Redacts:   "$m1",
+		Timestamp: 1700000000400,
+		Content:   event.Content{Parsed: &event.RedactionEventContent{Redacts: "$m1"}},
+	}
+
+	stateKey := "@bob:example.org"
+	memberEv := &event.Event{
+		ID:        "$mem1",
+		RoomID:    roomID,
+		Sender:    "@bob:example.org",
+		StateKey:  &stateKey,
+		Type:      event.StateMember,
+		Timestamp: 1700000000500,
+		Content:   event.Content{Parsed: &event.MemberEventContent{Membership: event.MembershipJoin, Displayname: "Bob"}},
+	}
+
+	for range 2 {
+		c.noteTimeline(&mautrix.RespSync{
+			Rooms: mautrix.RespSyncRooms{
+				Join: map[id.RoomID]*mautrix.SyncJoinedRoom{
+					roomID: {Timeline: mautrix.SyncTimeline{SyncEventsList: mautrix.SyncEventsList{Events: []*event.Event{msgEv, editEv, reactEv, redactEv}}}},
+				},
+			},
+		}, false)
+
+		c.handleMessage(t.Context(), msgEv)
+		c.handleMessage(t.Context(), editEv)
+		c.handleReaction(t.Context(), reactEv)
+		c.handleRedaction(t.Context(), redactEv)
+		c.handleMember(t.Context(), memberEv)
+	}
+
+	if h.msgs != 1 || h.edits != 1 || h.reactions != 1 || h.redacts != 1 || len(h.members) != 1 {
+		t.Fatalf("expected each live event once, got msgs=%d edits=%d reactions=%d redacts=%d members=%d",
+			h.msgs, h.edits, h.reactions, h.redacts, len(h.members))
+	}
+
+	if h.members[0].Timestamp != 1700000000500 {
+		t.Fatalf("MemberChange.Timestamp = %d, want 1700000000500", h.members[0].Timestamp)
+	}
+
+	ch := c.channels[roomID]
+	ch.RLock()
+	pending := len(ch.pending)
+	ch.RUnlock()
+
+	if pending != 0 {
+		t.Fatalf("expected duplicate live events to resolve pending entries, got %d pending", pending)
 	}
 }
