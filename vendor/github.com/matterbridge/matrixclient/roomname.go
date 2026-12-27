@@ -477,53 +477,61 @@ func (c *Client) healRoomName(parent context.Context, roomID id.RoomID, ch *Chan
 		return
 	}
 
-	go func() {
+	started := c.spawnBackground(func() {
 		defer func() {
 			cancel()
 			c.nameHealing.Delete(roomID)
 			c.restartStaleHealing(parent, roomID, ch, epoch)
 		}()
 
-		delay := nameHealInitialDelay
+		c.runRoomNameHealing(ctx, roomID, epoch)
+	})
+	if !started {
+		cancel()
+		c.nameHealing.Delete(roomID)
+	}
+}
 
-		for attempt := 1; attempt <= nameHealMaxAttempts; attempt++ {
-			resolved, final := c.attemptRoomName(ctx, roomID, epoch)
-			if final {
-				// A room confirmed to have no name may turn out to be a DM. That is reported through
-				// RoomNameHandler, so it does not depend on the optional WithRoomNameResolved callback.
-				if ctx.Err() == nil {
-					if resolved {
-						c.notifyRoomName(roomID, true)
-					}
+func (c *Client) runRoomNameHealing(ctx context.Context, roomID id.RoomID, epoch uint64) {
+	delay := nameHealInitialDelay
 
-					c.notifyRoomName(roomID, false)
+	for attempt := 1; attempt <= nameHealMaxAttempts; attempt++ {
+		resolved, final := c.attemptRoomName(ctx, roomID, epoch)
+		if final {
+			// A room confirmed to have no name may turn out to be a DM. That is reported through
+			// RoomNameHandler, so it does not depend on the optional WithRoomNameResolved callback.
+			if ctx.Err() == nil {
+				if resolved {
+					c.notifyRoomName(roomID, true)
 				}
 
-				return
+				c.notifyRoomName(roomID, false)
 			}
 
-			if resolved {
-				c.logger.Infof("room name for %s resolved after %d attempt(s)", roomID, attempt)
-				c.notifyRoomName(roomID, true)
-
-				return
-			}
-
-			c.logger.Debugf("room name for %s still unresolved (attempt %d/%d), retrying in %s",
-				roomID, attempt, nameHealMaxAttempts, delay)
-
-			select {
-			case <-ctx.Done():
-				return
-			case <-time.After(delay):
-			}
-
-			delay = min(delay*2, nameHealMaxDelay)
+			return
 		}
 
-		c.logger.Warnf("giving up resolving room name for %s", roomID)
-		c.giveUpRoomName(roomID, epoch)
-	}()
+		if resolved {
+			c.logger.Infof("room name for %s resolved after %d attempt(s)", roomID, attempt)
+			c.notifyRoomName(roomID, true)
+
+			return
+		}
+
+		c.logger.Debugf("room name for %s still unresolved (attempt %d/%d), retrying in %s",
+			roomID, attempt, nameHealMaxAttempts, delay)
+
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(delay):
+		}
+
+		delay = min(delay*2, nameHealMaxDelay)
+	}
+
+	c.logger.Warnf("giving up resolving room name for %s", roomID)
+	c.giveUpRoomName(roomID, epoch)
 }
 
 // cancelNameHealing stops the healing of a room whose membership changed, so that the

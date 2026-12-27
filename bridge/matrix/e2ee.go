@@ -9,6 +9,7 @@ import (
 	"crypto/tls"
 	"encoding/hex"
 	"fmt"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -18,6 +19,7 @@ import (
 	"maunium.net/go/mautrix/event"
 
 	"github.com/42wim/matterircd/bridge"
+	"github.com/42wim/matterircd/config"
 	"github.com/matterbridge/matrixclient"
 	"github.com/matterbridge/matrixclient/e2ee"
 )
@@ -73,21 +75,34 @@ func (m *Matrix) storeKeys(ctx context.Context, cred bridge.Credentials, normali
 		return "", "", fmt.Errorf("matrix: cannot look up token owner: %w", err)
 	}
 
-	if skipTLSVerify {
-		var transport *http.Transport
-		if dt, ok := http.DefaultTransport.(*http.Transport); ok {
-			transport = dt.Clone()
-		} else {
-			transport = &http.Transport{}
-		}
+	mc.UserAgent = config.UserAgent
 
+	reqTimeout := 30 * time.Second
+	if rc := m.cfg.Current(); rc.ClientTimeout > 0 {
+		reqTimeout = time.Duration(rc.ClientTimeout) * time.Second
+	}
+
+	var transport *http.Transport
+	if dt, ok := http.DefaultTransport.(*http.Transport); ok {
+		transport = dt.Clone()
+	} else {
+		transport = &http.Transport{}
+	}
+
+	dialTimeout := min(reqTimeout, 5*time.Second)
+	transport.DialContext = (&net.Dialer{Timeout: dialTimeout, KeepAlive: 30 * time.Second}).DialContext
+	transport.TLSHandshakeTimeout = dialTimeout
+	transport.ResponseHeaderTimeout = reqTimeout
+
+	if skipTLSVerify {
 		transport.TLSClientConfig = &tls.Config{
 			InsecureSkipVerify: true, //nolint:gosec // Explicitly configured via SkipTLSVerify.
 		}
-		mc.Client = &http.Client{Transport: transport}
 	}
 
-	whoamiCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	mc.Client = &http.Client{Transport: transport}
+
+	whoamiCtx, cancel := context.WithTimeout(ctx, reqTimeout)
 	defer cancel()
 
 	resp, err := mc.Whoami(whoamiCtx)

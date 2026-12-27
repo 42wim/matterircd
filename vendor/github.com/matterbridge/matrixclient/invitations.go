@@ -133,12 +133,19 @@ func (c *Client) queueDirectLocked(ctx context.Context, roomID id.RoomID) {
 	wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), directWriteTimeout)
 	stop := context.AfterFunc(c.ctx, cancel) //nolint:contextcheck // the client lifecycle context is deliberate
 
-	go func() {
+	started := c.spawnBackground(func() {
 		defer cancel()
 		defer stop()
 
 		c.recordDirect(wctx, p.user, roomID)
-	}()
+	})
+	if !started {
+		p.writing = false
+		c.pendingDirect[roomID] = p
+
+		stop()
+		cancel()
+	}
 }
 
 // recordDirect persists roomID as a direct room of userID. The homeserver does not set

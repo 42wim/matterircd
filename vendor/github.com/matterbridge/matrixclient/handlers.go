@@ -156,19 +156,38 @@ func (c *Client) handleMember(_ context.Context, ev *event.Event) {
 
 	targetID := id.UserID(*ev.StateKey)
 
+	var (
+		profileOnly bool
+		userUpdate  *UserUpdate
+	)
+
 	if ev.Mautrix.EventSource&event.SourceInvite != 0 {
 		if targetID != c.mc.UserID || member.Membership != event.MembershipInvite {
 			return
 		}
 	} else {
-		c.applyMember(ev, member, targetID)
+		profileOnly, userUpdate = c.applyMember(ev, member, targetID)
 	}
 
-	if h, ok := c.handler.(MemberHandler); ok && c.synced.Load() && !c.memberInFlight(ev.RoomID) {
-		if c.markLiveEventSeen(ev.ID) {
-			return
-		}
+	if !c.synced.Load() {
+		return
+	}
 
+	if c.markLiveEventSeen(ev.ID) {
+		return
+	}
+
+	if userUpdate != nil {
+		if uh, ok := c.handler.(UserUpdateHandler); ok {
+			uh.OnUserUpdate(userUpdate)
+		}
+	}
+
+	if profileOnly {
+		return
+	}
+
+	if h, ok := c.handler.(MemberHandler); ok && !c.memberInFlight(ev.RoomID) {
 		h.OnMember(&MemberChange{
 			RoomID:     ev.RoomID,
 			UserID:     targetID,
@@ -180,7 +199,109 @@ func (c *Client) handleMember(_ context.Context, ev *event.Event) {
 	}
 }
 
-func (c *Client) applyMember(ev *event.Event, member *event.MemberEventContent, targetID id.UserID) {
+func prevEventMembership(ev *event.Event) event.Membership {
+	if ev == nil || ev.Unsigned.PrevContent == nil {
+		return ""
+	}
+
+	if prev := ev.Unsigned.PrevContent.AsMember(); prev != nil && prev.Membership != "" {
+		return prev.Membership
+	}
+
+	if raw, ok := ev.Unsigned.PrevContent.Raw["membership"].(string); ok {
+		return event.Membership(raw)
+	}
+
+	return ""
+}
+
+func (c *Client) markUserRoomsNameDirtyLocked(targetID id.UserID) {
+	for roomID, other := range c.channels {
+		other.RLock()
+
+		var in bool
+		if other.Name == "" && other.Alias == "" {
+			_, in = other.Members[targetID]
+			// A hero names the room even when it is not among the members.
+			in = in || slices.Contains(other.heroes, targetID)
+		}
+
+		other.RUnlock()
+
+		if in {
+			c.nameDirty[roomID] = struct{}{}
+		}
+	}
+}
+
+func (c *Client) applyChannelMemberLocked(ev *event.Event, member *event.MemberEventContent, targetID id.UserID, u *User) event.Membership {
+	ch := c.channelLocked(ev.RoomID)
+
+	ch.Lock()
+
+	if ch.memberState == nil {
+		ch.memberState = make(map[id.UserID]event.Membership)
+	}
+
+	prevMembership := ch.memberState[targetID]
+	if prevMembership == "" {
+		prevMembership = prevEventMembership(ev)
+	}
+
+	ch.memberState[targetID] = member.Membership
+
+	if targetID == c.mc.UserID && ch.noteSelfMembershipLocked(member.Membership == event.MembershipJoin) {
+		c.cancelNameHealing(ev.RoomID)
+	}
+
+	switch member.Membership {
+	case event.MembershipJoin, event.MembershipInvite:
+		ch.Members[targetID] = u
+	default:
+		delete(ch.Members, targetID)
+	}
+
+	ch.Unlock()
+
+	return prevMembership
+}
+
+func (c *Client) updateUserProfileLocked(u *User, member *event.MemberEventContent) *UserUpdate {
+	var (
+		oldDisplay string
+		hadProfile bool
+	)
+
+	if u.MemberEventContent != nil {
+		oldDisplay = u.Displayname
+		hadProfile = true
+	}
+
+	authoritative := member.Membership == event.MembershipJoin || !hadProfile || member.Displayname != ""
+	displayChanged := c.synced.Load() && authoritative && (!hadProfile || oldDisplay != member.Displayname)
+
+	// The profile is shared by the rooms of the user, so they all may be named differently now.
+	if displayChanged {
+		c.markUserRoomsNameDirtyLocked(u.ID)
+	}
+
+	if authoritative {
+		u.MemberEventContent = member
+	}
+
+	if !displayChanged || (!hadProfile && member.Displayname == "") {
+		return nil
+	}
+
+	return &UserUpdate{
+		UserID:         u.ID,
+		DisplayName:    member.Displayname,
+		OldDisplayName: oldDisplay,
+		Bot:            u.Bot,
+	}
+}
+
+func (c *Client) applyMember(ev *event.Event, member *event.MemberEventContent, targetID id.UserID) (bool, *UserUpdate) {
 	c.Lock()
 	defer c.Unlock()
 
@@ -190,50 +311,17 @@ func (c *Client) applyMember(ev *event.Event, member *event.MemberEventContent, 
 		c.users[targetID] = u
 	}
 
-	// The profile is shared by the rooms of the user, so they all may be named differently now.
-	if c.synced.Load() && (u.MemberEventContent == nil || u.Displayname != member.Displayname) {
-		for roomID, other := range c.channels {
-			other.RLock()
-
-			var in bool
-			if other.Name == "" && other.Alias == "" {
-				_, in = other.Members[targetID]
-				// A hero names the room even when it is not among the members.
-				in = in || slices.Contains(other.heroes, targetID)
-			}
-
-			other.RUnlock()
-
-			if in {
-				c.nameDirty[roomID] = struct{}{}
-			}
-		}
-	}
-
-	u.MemberEventContent = member
-
-	ch := c.channelLocked(ev.RoomID)
-
-	ch.Lock()
-
-	if targetID == c.mc.UserID {
-		if ch.noteSelfMembershipLocked(member.Membership == event.MembershipJoin) {
-			c.cancelNameHealing(ev.RoomID)
-		}
-	}
-
-	switch member.Membership {
-	case event.MembershipJoin, event.MembershipInvite:
-		ch.Members[targetID] = u
-	default:
-		delete(ch.Members, targetID)
-	}
-	ch.Unlock()
+	update := c.updateUserProfileLocked(u, member)
+	prevMembership := c.applyChannelMemberLocked(ev, member, targetID, u)
 
 	// Our own member event also carries is_direct, but the peer is the other user.
 	if member.IsDirect && targetID != c.mc.UserID {
 		c.addDirectLocked(ev.RoomID, targetID)
 	}
+
+	profileOnly := prevMembership == event.MembershipJoin && member.Membership == event.MembershipJoin
+
+	return profileOnly, update
 }
 
 func (c *Client) handleRoomName(_ context.Context, ev *event.Event) {
@@ -608,12 +696,22 @@ func (c *Client) handleMessage(_ context.Context, ev *event.Event) {
 		FileName:      content.GetFileName(),
 		Info:          content.Info,
 		File:          content.File,
-	}
-	if content.RelatesTo != nil {
-		msg.ParentID = content.RelatesTo.EventID
+		ParentID:      messageParentID(content.RelatesTo),
 	}
 
 	c.deliverOrdered(ev.RoomID, ev.ID, ev.Timestamp, true, msg)
+}
+
+func messageParentID(rel *event.RelatesTo) id.EventID {
+	if rel == nil {
+		return ""
+	}
+
+	if rel.EventID != "" {
+		return rel.EventID
+	}
+
+	return rel.GetReplyTo()
 }
 
 func (c *Client) handleEditMessage(ev *event.Event, content *event.MessageEventContent) bool {

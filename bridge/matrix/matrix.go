@@ -99,6 +99,7 @@ type Matrix struct {
 
 	connected   atomic.Bool
 	authExpired atomic.Bool
+	loggedOut   atomic.Bool
 	e2ee        atomic.Bool
 	ready       atomic.Bool
 	readyCh     chan struct{} // closed once the initial sync was processed
@@ -339,7 +340,7 @@ func New(ctx context.Context, cfg *config.Config, cred bridge.Credentials, event
 		return nil, nil, errors.New("matrix: login with an access token needs a server, use LOGIN <server> <token>")
 	}
 
-	opts, err := m.encryptionOptions(ctx, cred)
+	opts, err := m.encryptionOptions(bridgeCtx, cred)
 	if err != nil {
 		cancel()
 
@@ -369,7 +370,7 @@ func New(ctx context.Context, cfg *config.Config, cred bridge.Credentials, event
 	opts = append(opts, matrixclient.WithRoomNameResolved(m.onRoomNameResolved))
 	opts = append(opts, matrixclient.WithOnDisconnect(m.disconnectHandler(onWsDisconnect)))
 
-	mc, err := matrixclient.New(ctx, matrixclient.Credentials{
+	mc, err := matrixclient.New(bridgeCtx, matrixclient.Credentials{
 		Server: normalizeMatrixServer(server, m.cfg.Matrix().Insecure),
 		Login:  cred.Login,
 		Pass:   cred.Pass,
@@ -402,7 +403,9 @@ func New(ctx context.Context, cfg *config.Config, cred bridge.Credentials, event
 	// The hook keeps this client alive for as long as it is registered, so Logout
 	// has to remove it again.
 	m.unregisterReloadHook = cfg.RegisterReloadHook(sessionSettingsHook(requestedSep, defaultProvider, setLogLevels))
-	m.connected.Store(true)
+	if !m.authExpired.Load() && !m.loggedOut.Load() && m.ctx.Err() == nil {
+		m.connected.Store(true)
+	}
 
 	return m, mc, nil
 }
@@ -439,7 +442,7 @@ func (m *Matrix) Ready() {
 		return
 	}
 
-	if m.mc == nil {
+	if m.mc == nil || m.ctx.Err() != nil || m.loggedOut.Load() || m.authExpired.Load() {
 		return
 	}
 
@@ -670,7 +673,7 @@ func (m *Matrix) sendEventCtx(ctx context.Context, ev *bridge.Event) {
 	// The event loop only starts from onConnect, which Ready triggers. Blocking
 	// the sync goroutine on the unbuffered channel before that would deadlock the
 	// initial sync, so its events are dropped, history is replayed on join.
-	if !m.ready.Load() {
+	if !m.ready.Load() || m.loggedOut.Load() || (m.ctx != nil && m.ctx.Err() != nil) || (ctx != nil && ctx.Err() != nil) {
 		return
 	}
 
@@ -837,6 +840,8 @@ func (m *Matrix) handleEvent(q *queuedEvent) {
 		m.handleTyping(e, q.direct)
 	case *matrixclient.PresenceChange:
 		m.handlePresenceChange(e)
+	case *matrixclient.UserUpdate:
+		m.handleUserUpdate(e)
 	case *matrixclient.TopicChange:
 		m.handleTopic(e, q.direct, q.peer)
 	case *matrixclient.MemberChange:
@@ -1010,41 +1015,22 @@ func (m *Matrix) OnMessage(msg *matrixclient.Message) {
 	m.enqueueEvent(msg)
 }
 
-func (m *Matrix) handleMessage(msg *matrixclient.Message, echo, direct bool, peer id.UserID) {
-	ghost := m.createUser(msg.Sender)
-	if ghost == nil {
-		return
-	}
-
-	// Cached before the echo check, as messages sent from IRC can be deleted or pinned too.
-	m.cacheText(msg.EventID, msg.Text)
-
-	if msg.ParentID != "" {
-		rootID := msg.ParentID
-		if r, ok := m.msgThreadRootCache.Get(msg.ParentID); ok && r != "" {
-			rootID = r
-		}
-
-		m.msgThreadRootCache.Add(msg.EventID, rootID)
-	} else {
-		m.msgThreadRootCache.Add(msg.EventID, msg.EventID)
-	}
-
-	if ghost.Me && echo {
-		return
-	}
-
-	m.msgRoomCache.Add(msg.EventID, msg.RoomID)
-
-	text := applyMatrixFontColors(msg.Text, msg.FormattedBody, m.cfg.Matrix().Formatter)
-
-	file := m.fileFromMessage(msg)
-	if file != nil && !hasCaption(msg) {
-		m.sendFile(ghost, msg, file, direct, peer)
+func (m *Matrix) cacheMessageThreadRoot(eventID, parentID id.EventID) {
+	if parentID == "" {
+		m.msgThreadRootCache.Add(eventID, eventID)
 
 		return
 	}
 
+	rootID := parentID
+	if r, ok := m.msgThreadRootCache.Get(parentID); ok && r != "" {
+		rootID = r
+	}
+
+	m.msgThreadRootCache.Add(eventID, rootID)
+}
+
+func (m *Matrix) formatLiveMessageText(msg *matrixclient.Message, ghost *bridge.UserInfo, direct bool, text string) string {
 	mxCfg := m.cfg.Matrix()
 	if !mxCfg.HideReplies && msg.ParentID != "" {
 		message, err := m.addParentMsg(m.ctx, msg.RoomID, msg.ParentID, text, mxCfg.ShortenRepliesTo, "@", m.shouldSuppressRoomDebug(msg.Sender, ghost, direct, msg.RoomID))
@@ -1057,6 +1043,53 @@ func (m *Matrix) handleMessage(msg *matrixclient.Message, echo, direct bool, pee
 
 	if msg.MsgType == event.MsgEmote && text != "" {
 		text = wrapEmoteText(text)
+	}
+
+	return text
+}
+
+func messagePlainText(msg *matrixclient.Message) string {
+	if msg.ParentID != "" {
+		return event.TrimReplyFallbackText(msg.Text)
+	}
+
+	return msg.Text
+}
+
+func (m *Matrix) handleMessage(msg *matrixclient.Message, echo, direct bool, peer id.UserID) {
+	ghost := m.createUser(msg.Sender)
+	if ghost == nil {
+		return
+	}
+
+	// Cached before the echo check, as messages sent from IRC can be deleted or pinned too.
+	m.cacheText(msg.EventID, msg.Text)
+	m.cacheMessageThreadRoot(msg.EventID, msg.ParentID)
+
+	if ghost.Me && echo {
+		return
+	}
+
+	m.msgRoomCache.Add(msg.EventID, msg.RoomID)
+
+	text := applyMatrixFontColors(messagePlainText(msg), msg.FormattedBody, m.cfg.Matrix().Formatter)
+
+	file := m.fileFromMessage(msg)
+	if file != nil && !hasCaption(msg) {
+		m.sendFile(ghost, msg, file, direct, peer)
+
+		return
+	}
+
+	// Drop empty messages before formatLiveMessageText to skip parent lookups.
+	if file == nil && text == "" {
+		return
+	}
+
+	// Re-check after formatting, as newline-only m.emote reduces to "".
+	text = m.formatLiveMessageText(msg, ghost, direct, text)
+	if file == nil && text == "" {
+		return
 	}
 
 	m.sendText(ghost, msg.RoomID, direct, peer, msg.EventID, msg.ParentID, text, "", m.messageType(text), msg.Timestamp)
@@ -1143,27 +1176,30 @@ func (m *Matrix) OnReaction(r *matrixclient.Reaction) {
 	m.enqueueEvent(r)
 }
 
-func (m *Matrix) handleReaction(r *matrixclient.Reaction, direct bool, peer id.UserID) {
-	m.msgRoomCache.Add(r.ParentID, r.RoomID)
+type reactionContext struct {
+	channelType    string
+	receiver       *bridge.UserInfo
+	parentUser     *bridge.UserInfo
+	threadParentID id.EventID
+	text           string
+}
 
-	ghost := m.createUser(r.Sender)
-	if ghost == nil {
-		return
+func (m *Matrix) buildReactionContext(sender id.UserID, ghost *bridge.UserInfo, roomID id.RoomID, targetID id.EventID, direct bool, peer id.UserID) (reactionContext, bool) {
+	receiver := m.dmReceiver(ghost, direct, peer)
+	if receiver == nil {
+		return reactionContext{}, false
 	}
 
-	if ghost.Me && !m.cfg.Matrix().ShowOwnReactions {
-		return
-	}
+	mxCfg := m.cfg.Matrix()
 
 	var text string
 
-	mxCfg := m.cfg.Matrix()
 	if !mxCfg.HideReplies {
-		logExcluded := m.shouldSuppressRoomDebug(r.Sender, ghost, direct, r.RoomID)
+		logExcluded := m.shouldSuppressRoomDebug(sender, ghost, direct, roomID)
 
-		message, err := m.addParentMsg(m.ctx, r.RoomID, r.ParentID, text, mxCfg.ShortenRepliesTo, "@", logExcluded)
+		message, err := m.addParentMsg(m.ctx, roomID, targetID, text, mxCfg.ShortenRepliesTo, "@", logExcluded)
 		if err != nil {
-			logger.Errorf("Unable to get parent post for %s: %s", r.ParentID, err)
+			logger.Errorf("Unable to get parent post for %s: %s", targetID, err)
 		} else {
 			text = message
 		}
@@ -1174,30 +1210,80 @@ func (m *Matrix) handleReaction(r *matrixclient.Reaction, direct bool, peer id.U
 		channelType = "D"
 	}
 
-	receiver := m.dmReceiver(ghost, direct, peer)
-	if receiver == nil {
+	threadParentID := m.resolveThreadRoot(m.ctx, roomID, targetID)
+	if threadParentID == targetID {
+		threadParentID = ""
+	}
+
+	return reactionContext{
+		channelType:    channelType,
+		receiver:       receiver,
+		parentUser:     m.reactionParentUser(m.ctx, roomID, targetID, mxCfg.HideReactions),
+		threadParentID: threadParentID,
+		text:           text,
+	}, true
+}
+
+func (m *Matrix) handleReaction(r *matrixclient.Reaction, direct bool, peer id.UserID) {
+	m.msgRoomCache.Add(r.ParentID, r.RoomID)
+
+	// Cache reaction metadata before the ShowOwnReactions check so redacting an
+	// own reaction still recognizes it as a reaction removal rather than a deleted post.
+	if m.reactionMetaCache != nil && r.EventID != "" {
+		m.reactionMetaCache.Add(r.EventID, reactionMeta{
+			parentID: r.ParentID,
+			key:      r.Key,
+		})
+	}
+
+	ghost := m.createUser(r.Sender)
+	if ghost == nil || (ghost.Me && !m.cfg.Matrix().ShowOwnReactions) {
 		return
 	}
 
-	// Cache the reaction metadata so redactions of this reaction can emit reaction_remove.
-	m.reactionMetaCache.Add(r.EventID, reactionMeta{
-		parentID: r.ParentID,
-		key:      r.Key,
-	})
+	rc, ok := m.buildReactionContext(r.Sender, ghost, r.RoomID, r.ParentID, direct, peer)
+	if !ok {
+		return
+	}
 
-	// The reacted message is the MessageID, a ParentID would show it as a reply to itself.
 	m.sendEvent(&bridge.Event{
 		Type: "reaction_add",
 		Data: &bridge.ReactionAddEvent{
 			ChannelID:   r.RoomID.String(),
 			MessageID:   string(r.ParentID),
-			Receiver:    receiver,
+			Receiver:    rc.receiver,
 			Sender:      ghost,
 			Reaction:    r.Key,
-			ChannelType: channelType,
-			Message:     text,
+			ChannelType: rc.channelType,
+			ParentUser:  rc.parentUser,
+			Message:     rc.text,
+			ParentID:    rc.threadParentID.String(),
 		},
 	})
+}
+
+func (m *Matrix) reactionParentUser(ctx context.Context, roomID id.RoomID, targetID id.EventID, hideReactions bool) *bridge.UserInfo {
+	if m.mc == nil || targetID == "" {
+		return nil
+	}
+
+	if ev := m.mc.GetCachedEvent(targetID); ev != nil && ev.Sender != "" {
+		return m.createUser(ev.Sender)
+	}
+
+	if hideReactions || roomID == "" {
+		return nil
+	}
+
+	lookupCtx, cancel := withEventLookupTimeout(ctx)
+	defer cancel()
+
+	ev, err := m.mc.Event(lookupCtx, roomID, targetID)
+	if err != nil || ev == nil || ev.Sender == "" {
+		return nil
+	}
+
+	return m.createUser(ev.Sender)
 }
 
 func (m *Matrix) Invite(ctx context.Context, channelID, username string) error {
@@ -1326,6 +1412,7 @@ func (m *Matrix) UpdateChannels(ctx context.Context) error {
 func (m *Matrix) Logout(ctx context.Context) error {
 	m.logoutOnce.Do(func() {
 		m.connected.Store(false)
+		m.loggedOut.Store(true)
 
 		if m.unregisterReloadHook != nil {
 			m.unregisterReloadHook()
@@ -1353,34 +1440,71 @@ func (m *Matrix) Logout(ctx context.Context) error {
 			m.mc.Logout()
 		}
 
-		m.roomProgressMu.Lock()
-		clear(m.roomProgress)
-		m.roomProgressMu.Unlock()
-
-		m.reconnectMu.Lock()
-		clear(m.pendingLimited)
-		clear(m.limitedHold)
-		clear(m.limitedReady)
-		m.limitedReady = nil
-		m.limitedArmed = false
-		m.limitedArmedGen = 0
-		m.limitedArmedRooms = nil
-		m.reconnectMu.Unlock()
-
-		if m.userResolveCache != nil {
-			m.userResolveCache.Purge()
-		}
-
-		if m.userInfoCache != nil {
-			m.userInfoCache.Purge()
-		}
-
-		if m.nickCache != nil {
-			m.nickCache.Purge()
-		}
+		m.purgeSessionCaches()
 	})
 
 	return nil
+}
+
+func (m *Matrix) purgeSessionCaches() {
+	m.purgeSessionMaps()
+	m.purgeSessionLRUs()
+}
+
+func (m *Matrix) purgeSessionMaps() {
+	m.roomProgressMu.Lock()
+	clear(m.roomProgress)
+	m.roomProgressMu.Unlock()
+
+	m.reconnectMu.Lock()
+	clear(m.pendingLimited)
+	clear(m.limitedHold)
+	clear(m.limitedReady)
+	m.limitedReady = nil
+	m.limitedArmed = false
+	m.limitedArmedGen = 0
+	m.limitedArmedRooms = nil
+	m.reconnectMu.Unlock()
+
+	m.roomNamesMu.Lock()
+	clear(m.roomNames)
+	clear(m.roomIDByName)
+	m.roomNamesMu.Unlock()
+
+	m.roomUpdateMu.Lock()
+	clear(m.roomUpdates)
+	m.roomUpdates = nil
+	m.roomUpdateMu.Unlock()
+}
+
+func (m *Matrix) purgeSessionLRUs() {
+	m.sentMu.Lock()
+	clear(m.pendingSends)
+	purgeLRUCache(m.sentCache)
+	m.sentMu.Unlock()
+
+	m.editMu.Lock()
+	purgeLRUCache(m.editEventIDs)
+	purgeLRUCache(m.latestEditIDs)
+	m.editMu.Unlock()
+
+	purgeLRUCache(m.msgParentCache)
+	purgeLRUCache(m.msgLastSentCache)
+	purgeLRUCache(m.msgRoomCache)
+	purgeLRUCache(m.msgTextCache)
+	purgeLRUCache(m.msgThreadRootCache)
+	purgeLRUCache(m.reactionCache)
+	purgeLRUCache(m.reactionMetaCache)
+	purgeLRUCache(m.syncedMsgIDs)
+	purgeLRUCache(m.userResolveCache)
+	purgeLRUCache(m.userInfoCache)
+	purgeLRUCache(m.nickCache)
+}
+
+func purgeLRUCache[K comparable, V any](c *lru.Cache[K, V]) {
+	if c != nil {
+		c.Purge()
+	}
 }
 
 func (m *Matrix) sendLogoutEvent(ctx context.Context) {
@@ -1454,6 +1578,11 @@ func (m *Matrix) MsgUserQuote(ctx context.Context, userID, threadID, quotedPostI
 	roomID := m.mc.DirectRoom(uid)
 
 	quotedID := ensureEventID(quotedPostID)
+
+	err := m.validateQuoteTarget(roomID, quotedID, threadID, threaded)
+	if err != nil {
+		return "", "", err
+	}
 
 	var rootID id.EventID
 
@@ -1614,6 +1743,11 @@ func (m *Matrix) MsgChannelQuote(ctx context.Context, channelID, threadID, quote
 
 	quotedID := ensureEventID(quotedPostID)
 
+	err := m.validateQuoteTarget(roomID, quotedID, threadID, threaded)
+	if err != nil {
+		return "", "", err
+	}
+
 	var rootID id.EventID
 
 	if threaded {
@@ -1660,6 +1794,10 @@ func (m *Matrix) ModifyPost(ctx context.Context, msgID, text string) error {
 		err := m.mc.Delete(ctx, roomID, targetID)
 		if err == nil {
 			m.attachmentStore().RevokeMessage(targetID.String())
+
+			if m.msgLastSentCache != nil {
+				m.msgLastSentCache.Remove(targetID.String())
+			}
 		}
 
 		return err
@@ -2666,11 +2804,75 @@ func (m *Matrix) GetPostSizeLimit() int {
 	return 4000
 }
 
+func (m *Matrix) isForeignEvent(roomID id.RoomID, evID id.EventID) bool {
+	if evID == "" {
+		return false
+	}
+
+	if m.msgRoomCache != nil {
+		if cachedRoom, ok := m.msgRoomCache.Get(evID); ok && cachedRoom != "" {
+			return cachedRoom != roomID
+		}
+	}
+
+	if m.mc != nil {
+		if ev := m.mc.GetCachedEvent(evID); ev != nil && ev.RoomID != "" {
+			return ev.RoomID != roomID
+		}
+	}
+
+	return false
+}
+
+func foreignEventError(roomID id.RoomID, evID id.EventID) error {
+	if roomID == "" {
+		return fmt.Errorf("post %s belongs to another room", evID)
+	}
+
+	return fmt.Errorf("post %s does not belong to room %s", evID, roomID)
+}
+
+func (m *Matrix) validateQuoteTarget(roomID id.RoomID, quotedID id.EventID, threadID string, threaded bool) error {
+	if m.isForeignEvent(roomID, quotedID) {
+		return foreignEventError(roomID, quotedID)
+	}
+
+	if threaded && threadID != "" {
+		targetID := ensureEventID(threadID)
+		if m.isForeignEvent(roomID, targetID) {
+			return foreignEventError(roomID, targetID)
+		}
+	}
+
+	return nil
+}
+
+func (m *Matrix) resolvePostRoomID(ctx context.Context, channelID string) id.RoomID {
+	if roomID := m.resolveRoomID(channelID); roomID != "" {
+		return roomID
+	}
+
+	if strings.HasPrefix(channelID, "#") {
+		return id.RoomID(m.GetChannelID(ctx, channelID, ""))
+	}
+
+	return ""
+}
+
 func (m *Matrix) GetPost(ctx context.Context, channelID, postID string) (*bridge.QuotedPost, error) {
 	evID := ensureEventID(postID)
 
-	roomID := m.resolveRoomID(channelID)
-	if roomID == "" {
+	var roomID id.RoomID
+	if channelID != "" {
+		roomID = m.resolvePostRoomID(ctx, channelID)
+		if roomID == "" {
+			return nil, fmt.Errorf("unknown channel %s", channelID)
+		}
+
+		if m.isForeignEvent(roomID, evID) {
+			return nil, fmt.Errorf("post %s does not belong to channel %s", postID, channelID)
+		}
+	} else {
 		var ok bool
 
 		roomID, ok = m.roomOf(ctx, evID.String())
@@ -2682,6 +2884,10 @@ func (m *Matrix) GetPost(ctx context.Context, channelID, postID string) (*bridge
 	resp, body, err := m.fetchEventWithBody(ctx, roomID, evID)
 	if err != nil {
 		return nil, err
+	}
+
+	if resp != nil && resp.RoomID != "" && resp.RoomID != roomID {
+		return nil, fmt.Errorf("post %s does not belong to channel %s", postID, channelID)
 	}
 
 	if body == "" && m.msgTextCache != nil {
@@ -3105,7 +3311,7 @@ func (m *Matrix) DeviceVerified() (bool, error) {
 }
 
 func (m *Matrix) Connected() bool {
-	return m.connected.Load() && !m.authExpired.Load()
+	return m.connected.Load() && !m.authExpired.Load() && !m.loggedOut.Load() && (m.mc == nil || m.mc.Connected())
 }
 
 func (m *Matrix) reactionKey(emoji string) string {

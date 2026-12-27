@@ -41,15 +41,16 @@ type User struct {
 type Channel struct {
 	sync.RWMutex
 
-	ID         id.RoomID
-	Name       string
-	RawName    string // the room name as set, unlike Name without spaces and with a '#'
-	Alias      id.RoomAlias
-	AltAliases []id.RoomAlias
-	Members    map[id.UserID]*User
-	IsDirect   bool
-	Encrypted  bool
-	Topic      string
+	ID          id.RoomID
+	Name        string
+	RawName     string // the room name as set, unlike Name without spaces and with a '#'
+	Alias       id.RoomAlias
+	AltAliases  []id.RoomAlias
+	Members     map[id.UserID]*User
+	memberState map[id.UserID]event.Membership
+	IsDirect    bool
+	Encrypted   bool
+	Topic       string
 
 	nameChecked bool // the server confirmed the room has no name or alias, see RefreshRoomName
 	// nameRev and aliasRev count the sync events for the name and alias, clears included,
@@ -334,6 +335,20 @@ type PresenceChange struct {
 // PresenceHandler can optionally be implemented by a Handler to receive presence updates.
 type PresenceHandler interface {
 	OnPresence(p *PresenceChange)
+}
+
+// UserUpdate describes a user whose profile (display name) or bot status changed.
+type UserUpdate struct {
+	UserID         id.UserID
+	DisplayName    string
+	OldDisplayName string
+	Bot            bool
+}
+
+// UserUpdateHandler can optionally be implemented by a Handler to receive
+// user display-name and bot-role changes after the initial sync.
+type UserUpdateHandler interface {
+	OnUserUpdate(u *UserUpdate)
 }
 
 // ReconnectHandler can optionally be implemented by a Handler to be notified

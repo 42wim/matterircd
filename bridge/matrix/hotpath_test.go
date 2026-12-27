@@ -1397,3 +1397,462 @@ func TestMatrixCreateParentReplyAndResolveThreadRootAbortOnHungEventServer(t *te
 	assert.Equal(t, id.EventID("$reply-hung"), gotRoot)
 	assert.Less(t, time.Since(start2), time.Second)
 }
+
+func TestMatrixLifecycleGuardsAndFullLogoutCachePurge(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	evCh := make(chan *bridge.Event, 4)
+
+	var connectCalls atomic.Int32
+
+	m := &Matrix{
+		ctx:                ctx,
+		cancel:             cancel,
+		eventChan:          evCh,
+		initDone:           make(chan struct{}),
+		readyCh:            make(chan struct{}),
+		onConnect:          func() { connectCalls.Add(1) },
+		roomNames:          map[id.RoomID]roomName{"!r1:example.org": {name: "general"}},
+		roomIDByName:       map[string]id.RoomID{"general": "!r1:example.org"},
+		roomUpdates:        []*roomUpdate{{ev: &bridge.ChannelUpdateEvent{ChannelID: "!r1:example.org"}}},
+		pendingSends:       map[string]int{"hi": 1},
+		roomProgress:       map[id.RoomID]*roomProgress{"!r1:example.org": {pending: 1}},
+		pendingLimited:     map[id.RoomID]string{"!r1:example.org": "p1"},
+		limitedHold:        map[id.RoomID]*limitedRoomHold{"!r1:example.org": {}},
+		limitedReady:       []*queuedEvent{{room: "!r1:example.org"}},
+		msgParentCache:     mustNewLRU[id.EventID, string](t, 8),
+		msgLastSentCache:   mustNewLRU[string, string](t, 8),
+		msgRoomCache:       mustNewLRU[id.EventID, id.RoomID](t, 8),
+		msgTextCache:       mustNewLRU[id.EventID, string](t, 8),
+		msgThreadRootCache: mustNewLRU[id.EventID, id.EventID](t, 8),
+		editEventIDs:       mustNewLRU[id.EventID, id.EventID](t, 8),
+		latestEditIDs:      mustNewLRU[id.EventID, id.EventID](t, 8),
+		reactionCache:      mustNewLRU[string, id.EventID](t, 8),
+		reactionMetaCache:  mustNewLRU[id.EventID, reactionMeta](t, 8),
+		sentCache:          mustNewLRU[id.EventID, struct{}](t, 8),
+		syncedMsgIDs:       mustNewLRU[id.EventID, struct{}](t, 8),
+		userResolveCache:   mustNewLRU[string, id.UserID](t, 8),
+		userInfoCache:      mustNewLRU[id.UserID, cachedUser](t, 8),
+		nickCache:          mustNewLRU[string, id.UserID](t, 8),
+	}
+	close(m.initDone)
+
+	m.connected.Store(true)
+	assert.True(t, m.Connected())
+
+	m.msgParentCache.Add("$e1", "p")
+	m.msgLastSentCache.Add("$e1", "hi")
+	m.msgRoomCache.Add("$e1", "!r1:example.org")
+	m.msgTextCache.Add("$e1", "hi")
+	m.msgThreadRootCache.Add("$e1", "$e1")
+	m.editEventIDs.Add("$ed1", "$e1")
+	m.latestEditIDs.Add("$e1", "$ed1")
+	m.reactionCache.Add("$e1\x00👍", "$rx1")
+	m.reactionMetaCache.Add("$rx1", reactionMeta{parentID: "$e1", key: "👍"})
+	m.sentCache.Add("$e1", struct{}{})
+	m.syncedMsgIDs.Add("$e1", struct{}{})
+	m.userResolveCache.Add("alice", "@alice:example.org")
+	m.userInfoCache.Add("@alice:example.org", cachedUser{nick: "alice"})
+	m.nickCache.Add("alice", "@alice:example.org")
+
+	err := m.Logout(t.Context())
+	if err != nil {
+		t.Fatalf("Logout failed: %v", err)
+	}
+
+	assert.False(t, m.Connected())
+	assert.True(t, m.loggedOut.Load())
+
+	// Ready and sendEventCtx must both be no-ops after Logout/cancel.
+	m.Ready()
+	assert.Zero(t, connectCalls.Load())
+
+	// Drain LogoutEvent first, then confirm sendEventCtx drops post-logout events.
+	<-evCh
+
+	m.ready.Store(true)
+	m.sendEventCtx(t.Context(), &bridge.Event{Type: "channel_message"})
+	assert.Empty(t, evCh)
+
+	assert.Zero(t, m.msgParentCache.Len())
+	assert.Zero(t, m.msgLastSentCache.Len())
+	assert.Zero(t, m.msgRoomCache.Len())
+	assert.Zero(t, m.msgTextCache.Len())
+	assert.Zero(t, m.msgThreadRootCache.Len())
+	assert.Zero(t, m.editEventIDs.Len())
+	assert.Zero(t, m.latestEditIDs.Len())
+	assert.Zero(t, m.reactionCache.Len())
+	assert.Zero(t, m.reactionMetaCache.Len())
+	assert.Zero(t, m.sentCache.Len())
+	assert.Zero(t, m.syncedMsgIDs.Len())
+	assert.Empty(t, m.roomNames)
+	assert.Empty(t, m.roomIDByName)
+	assert.Empty(t, m.roomUpdates)
+	assert.Empty(t, m.pendingSends)
+}
+
+func mustNewLRU[K comparable, V any](t *testing.T, size int) *lru.Cache[K, V] {
+	t.Helper()
+
+	c, err := lru.New[K, V](size)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	return c
+}
+
+func TestMatrixUserUpdateReactionsDeleteAndCrossRoomQuote(t *testing.T) {
+	const (
+		roomA = id.RoomID("!roomA:example.org")
+		roomB = id.RoomID("!roomB:example.org")
+	)
+
+	syncPayload := map[string]any{
+		"next_batch": "s1",
+		"rooms": map[string]any{
+			"join": map[string]any{
+				string(roomA): map[string]any{
+					"state": map[string]any{
+						"events": []map[string]any{
+							{"type": "m.room.name", "state_key": "", "sender": "@alice:example.org", "content": map[string]any{"name": "roomA"}},
+							{"type": "m.room.member", "state_key": "@alice:example.org", "sender": "@alice:example.org", "content": map[string]any{"membership": "join", "displayname": "Alice New"}},
+							{"type": "m.room.member", "state_key": "@bob:example.org", "sender": "@bob:example.org", "content": map[string]any{"membership": "join", "displayname": "Bob"}},
+						},
+					},
+					"timeline": map[string]any{
+						"events": []map[string]any{
+							{"type": "m.room.message", "event_id": "$rootA", "sender": "@bob:example.org", "origin_server_ts": 1700000000100, "content": map[string]any{"msgtype": "m.text", "body": "thread root"}},
+							{
+								"type":             "m.room.message",
+								"event_id":         "$replyA",
+								"sender":           "@bob:example.org",
+								"origin_server_ts": 1700000000200,
+								"content": map[string]any{
+									"msgtype": "m.text",
+									"body":    "threaded child",
+									"m.relates_to": map[string]any{
+										"rel_type": "m.thread",
+										"event_id": "$rootA",
+									},
+								},
+							},
+						},
+					},
+				},
+				string(roomB): map[string]any{
+					"state": map[string]any{
+						"events": []map[string]any{
+							{"type": "m.room.name", "state_key": "", "sender": "@alice:example.org", "content": map[string]any{"name": "roomB"}},
+							{"type": "m.room.member", "state_key": "@alice:example.org", "sender": "@alice:example.org", "content": map[string]any{"membership": "join", "displayname": "Alice New"}},
+						},
+					},
+				},
+			},
+		},
+	}
+
+	m, cleanup := newTestMatrixWithSync(t, syncPayload, nil)
+	defer cleanup()
+
+	evCh := make(chan *bridge.Event, 16)
+	m.eventChan = evCh
+	m.ready.Store(true)
+
+	// 1. UserUpdate evicts old displayname from userResolveCache and emits user_updated.
+	m.userResolveCache.Add("alice old", "@alice:example.org")
+	m.userInfoCache.Add("@alice:example.org", cachedUser{nick: "alice", realName: "Alice Old", displayName: "Alice Old"})
+
+	m.handleUserUpdate(&matrixclient.UserUpdate{
+		UserID:         "@alice:example.org",
+		DisplayName:    "Alice New",
+		OldDisplayName: "Alice Old",
+	})
+
+	assert.False(t, m.userResolveCache.Contains("alice old"))
+
+	uEv := <-evCh
+
+	upd, ok := uEv.Data.(*bridge.UserUpdateEvent)
+	if !ok {
+		t.Fatalf("expected UserUpdateEvent, got %T", uEv.Data)
+	}
+
+	assert.Equal(t, "Alice New", upd.User.Real)
+
+	// 2. Threaded reaction sets ParentID and ParentUser on reaction_add and reaction_remove.
+	m.msgThreadRootCache.Add("$replyA", "$rootA")
+	m.handleReaction(&matrixclient.Reaction{
+		RoomID:   roomA,
+		EventID:  "$rx1",
+		ParentID: "$replyA",
+		Sender:   "@bob:example.org",
+		Key:      "👍",
+	}, false, "")
+
+	addRxEv := <-evCh
+
+	addRx, ok := addRxEv.Data.(*bridge.ReactionAddEvent)
+	if !ok {
+		t.Fatalf("expected ReactionAddEvent, got %T", addRxEv.Data)
+	}
+
+	assert.Equal(t, "$rootA", addRx.ParentID)
+
+	if assert.NotNil(t, addRx.ParentUser) {
+		assert.Equal(t, "bob", addRx.ParentUser.Nick)
+	}
+
+	m.handleRedaction(&matrixclient.Redaction{
+		RoomID:     roomA,
+		TargetID:   "$rx1",
+		Sender:     "@bob:example.org",
+		TargetType: event.EventReaction,
+	}, false, "")
+
+	remRxEv := <-evCh
+
+	remRx, ok := remRxEv.Data.(*bridge.ReactionRemoveEvent)
+	if !ok {
+		t.Fatalf("expected ReactionRemoveEvent, got %T", remRxEv.Data)
+	}
+
+	assert.Equal(t, "$rootA", remRx.ParentID)
+
+	if assert.NotNil(t, remRx.ParentUser) {
+		assert.Equal(t, "bob", remRx.ParentUser.Nick)
+	}
+
+	// 3. Own reaction under ShowOwnReactions=false still caches reactionMetaCache so redaction is not a deleted post.
+	m.handleReaction(&matrixclient.Reaction{
+		RoomID:   roomA,
+		EventID:  "$ownRx",
+		ParentID: "$replyA",
+		Sender:   "@alice:example.org",
+		Key:      "🔥",
+	}, false, "")
+	assert.Empty(t, evCh)
+	assert.True(t, m.reactionMetaCache.Contains("$ownRx"))
+
+	m.handleRedaction(&matrixclient.Redaction{
+		RoomID:   roomA,
+		TargetID: "$ownRx",
+		Sender:   "@alice:example.org",
+	}, false, "")
+	assert.Empty(t, evCh)
+
+	// 4. Empty live and historical messages emit nothing.
+	m.handleMessage(&matrixclient.Message{
+		RoomID:  roomA,
+		EventID: "$emptyLive",
+		Sender:  "@bob:example.org",
+	}, false, false, "")
+	assert.Empty(t, evCh)
+	assert.Nil(t, m.msgToEvent(&matrixclient.Message{
+		RoomID:  roomA,
+		EventID: "$emptyHist",
+		Sender:  "@bob:example.org",
+	}, "scrollback"))
+
+	// 5. Cross-room quote guards in GetPost and MsgChannelQuote.
+	m.msgRoomCache.Add("$rootA", roomA)
+
+	_, err := m.GetPost(t.Context(), "nonexistent-channel", "$rootA")
+	if err == nil {
+		t.Fatal("expected GetPost to reject unresolved non-empty channelID")
+	}
+
+	_, err = m.GetPost(t.Context(), string(roomB), "$rootA")
+	if err == nil {
+		t.Fatal("expected GetPost to reject event cached in a different room")
+	}
+
+	_, _, err = m.MsgChannelQuote(t.Context(), string(roomB), "", "$rootA", true, "leak?")
+	if err == nil {
+		t.Fatal("expected MsgChannelQuote to reject foreign quotedPostID")
+	}
+
+	_, _, err = m.MsgChannelQuote(t.Context(), string(roomB), "$rootA", "$replyB", true, "leak?")
+	if err == nil {
+		t.Fatal("expected MsgChannelQuote to reject foreign threadID")
+	}
+}
+
+func TestMatrixRedactionEvictsLastSentAndParentCacheWhenOwnModifiedHidden(t *testing.T) {
+	cfgPath := filepath.Join(t.TempDir(), "matterircd.toml")
+
+	err := os.WriteFile(cfgPath, []byte("[matrix]\nDisableShowOwnModified = true\n"), 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := config.Load(cfgPath, pflag.NewFlagSet("test", pflag.ContinueOnError))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	syncPayload := map[string]any{
+		"next_batch": "s1",
+		"rooms": map[string]any{
+			"join": map[string]any{
+				"!room:example.org": map[string]any{
+					"state": map[string]any{
+						"events": []map[string]any{
+							{"type": "m.room.member", "state_key": "@alice:example.org", "sender": "@alice:example.org", "content": map[string]any{"membership": "join", "displayname": "Alice"}},
+						},
+					},
+				},
+			},
+		},
+	}
+
+	m, cleanup := newTestMatrixWithSync(t, syncPayload, nil)
+	defer cleanup()
+
+	m.cfg = cfg
+
+	evCh := make(chan *bridge.Event, 4)
+	m.eventChan = evCh
+	m.ready.Store(true)
+
+	m.msgLastSentCache, err = lru.New[string, string](8)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	m.editEventIDs, err = lru.New[id.EventID, id.EventID](8)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	m.latestEditIDs, err = lru.New[id.EventID, id.EventID](8)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	m.msgTextCache.Add("$own1", "secret")
+	m.msgParentCache.Add("$own1", " (re @alice: secret)")
+	m.msgLastSentCache.Add("$own1", "#room: secret")
+	m.msgRoomCache.Add("$own1", "!room:example.org")
+
+	m.handleRedaction(&matrixclient.Redaction{
+		RoomID:     "!room:example.org",
+		TargetID:   "$own1",
+		Sender:     "@alice:example.org",
+		TargetType: event.EventMessage,
+	}, false, "")
+
+	assert.Empty(t, evCh)
+	assert.False(t, m.msgParentCache.Contains("$own1"))
+	assert.False(t, m.msgLastSentCache.Contains("$own1"))
+	assert.False(t, m.msgTextCache.Contains("$own1"))
+}
+
+func TestMatrixReplyFallbackTrimHashChannelGetPostUncreatedDMQuoteAndModifyDelete(t *testing.T) {
+	const roomA = id.RoomID("!roomA:example.org")
+
+	syncPayload := map[string]any{
+		"next_batch": "s1",
+		"rooms": map[string]any{
+			"join": map[string]any{
+				string(roomA): map[string]any{
+					"state": map[string]any{
+						"events": []map[string]any{
+							{"type": "m.room.name", "state_key": "", "sender": "@alice:example.org", "content": map[string]any{"name": "roomA"}},
+							{"type": "m.room.member", "state_key": "@alice:example.org", "sender": "@alice:example.org", "content": map[string]any{"membership": "join", "displayname": "Alice"}},
+							{"type": "m.room.member", "state_key": "@bob:example.org", "sender": "@bob:example.org", "content": map[string]any{"membership": "join", "displayname": "Bob"}},
+						},
+					},
+					"timeline": map[string]any{
+						"events": []map[string]any{
+							{"type": "m.room.message", "event_id": "$origA", "sender": "@bob:example.org", "origin_server_ts": 1700000000100, "content": map[string]any{"msgtype": "m.text", "body": "parent body"}},
+						},
+					},
+				},
+			},
+		},
+	}
+
+	m, cleanup := newTestMatrixWithSync(t, syncPayload, func(w http.ResponseWriter, r *http.Request) bool {
+		if r.Method == http.MethodPut && strings.Contains(r.URL.Path, "/redact/") {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"event_id":"$red1"}`))
+
+			return true
+		}
+
+		return false
+	})
+	defer cleanup()
+
+	evCh := make(chan *bridge.Event, 8)
+	m.eventChan = evCh
+	m.ready.Store(true)
+	m.msgLastSentCache = mustNewLRU[string, string](t, 8)
+
+	// 1. Non-threaded Matrix rich reply trims plaintext fallback in live and fetched paths (no duplicate quote).
+	replyMsg := &matrixclient.Message{
+		RoomID:    roomA,
+		EventID:   "$reply1",
+		ParentID:  "$origA",
+		Sender:    "@bob:example.org",
+		Text:      "> <@bob:example.org> parent body\n\nmy reply",
+		Timestamp: 1700000000200,
+	}
+
+	m.handleMessage(replyMsg, false, false, "")
+
+	liveEv := <-evCh
+
+	liveCM, ok := liveEv.Data.(*bridge.ChannelMessageEvent)
+	if !ok {
+		t.Fatalf("expected ChannelMessageEvent, got %T", liveEv.Data)
+	}
+
+	assert.Equal(t, "my reply (re @bob: parent body)", liveCM.Text)
+	assert.Equal(t, "$origA", liveCM.ParentID)
+
+	histEv := m.msgToEvent(replyMsg, "scrollback")
+	if histEv == nil {
+		t.Fatal("expected non-nil historical reply event")
+	}
+
+	histCM, ok := histEv.Data.(*bridge.ChannelMessageEvent)
+	if !ok {
+		t.Fatalf("expected ChannelMessageEvent, got %T", histEv.Data)
+	}
+
+	assert.Equal(t, "my reply", histCM.Text)
+	assert.Equal(t, "$origA", histCM.ParentID)
+
+	// 2. GetPost resolves #channel names and returns the post cleanly.
+	m.msgRoomCache.Add("$origA", roomA)
+
+	qp, err := m.GetPost(t.Context(), "#roomA", "$origA")
+	if err != nil {
+		t.Fatalf("expected GetPost(#roomA, $origA) to succeed, got: %v", err)
+	}
+
+	assert.Equal(t, "parent body", qp.Text)
+
+	// 3. MsgUserQuote rejects foreign channel events even when no DM room exists yet (DirectRoom == "").
+	_, _, err = m.MsgUserQuote(t.Context(), "@bob:example.org", "", "$origA", false, "leak?")
+	if err == nil {
+		t.Fatal("expected MsgUserQuote to reject foreign event when no DM room exists yet")
+	}
+
+	_, _, err = m.MsgUserQuote(t.Context(), "@bob:example.org", "$origA", "$uncached", true, "leak?")
+	if err == nil {
+		t.Fatal("expected MsgUserQuote to reject foreign threadID when no DM room exists yet")
+	}
+
+	// 4. ModifyPost delete evicts msgLastSentCache.
+	m.msgRoomCache.Add("$ownDel", roomA)
+	m.msgLastSentCache.Add("$ownDel", "#roomA: hello")
+
+	err = m.ModifyPost(t.Context(), "$ownDel", "")
+	if err != nil {
+		t.Fatalf("ModifyPost delete failed: %v", err)
+	}
+
+	assert.False(t, m.msgLastSentCache.Contains("$ownDel"))
+}

@@ -664,3 +664,277 @@ func TestLiveEventDedupAndMemberTimestamp(t *testing.T) {
 		t.Fatalf("expected duplicate live events to resolve pending entries, got %d pending", pending)
 	}
 }
+
+type mockCloseCrypto struct {
+	mautrix.CryptoHelper
+
+	onClose func()
+}
+
+func (m *mockCloseCrypto) Close() error {
+	if m.onClose != nil {
+		m.onClose()
+	}
+
+	return nil
+}
+
+type mockCloseVerification struct {
+	VerificationController
+
+	closed atomic.Bool
+}
+
+func (m *mockCloseVerification) Close() {
+	m.closed.Store(true)
+}
+
+func TestLogoutAwaitsBackgroundWorkAndClosesVerificationBeforeCrypto(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	started := make(chan struct{})
+	release := make(chan struct{})
+
+	var (
+		bgDone       atomic.Bool
+		closedEarly  atomic.Bool
+		cryptoClosed atomic.Bool
+	)
+
+	verif := &mockCloseVerification{}
+	c := &Client{
+		ctx:          ctx,
+		cancel:       cancel,
+		verification: verif,
+		crypto: &mockCloseCrypto{
+			onClose: func() {
+				if !bgDone.Load() || !verif.closed.Load() {
+					closedEarly.Store(true)
+				}
+
+				cryptoClosed.Store(true)
+			},
+		},
+	}
+
+	if !c.spawnBackground(func() {
+		close(started)
+		<-release
+		bgDone.Store(true)
+	}) {
+		t.Fatal("expected spawnBackground to succeed before Logout")
+	}
+
+	<-started
+
+	logoutDone := make(chan struct{})
+
+	go func() {
+		defer close(logoutDone)
+
+		c.Logout()
+	}()
+
+	// Logout must wait for the background goroutine before closing crypto.
+	select {
+	case <-logoutDone:
+		t.Fatal("Logout returned while background goroutine was still running")
+	case <-time.After(30 * time.Millisecond):
+	}
+
+	// Post-logout spawns must be rejected cleanly without racing bgWG.Wait.
+	if c.spawnBackground(func() { t.Error("background task ran after Logout") }) {
+		t.Fatal("expected spawnBackground to return false after Logout began")
+	}
+
+	close(release)
+
+	select {
+	case <-logoutDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for Logout")
+	}
+
+	if !cryptoClosed.Load() || !verif.closed.Load() {
+		t.Fatalf("expected verification and crypto to close, got verif=%v crypto=%v", verif.closed.Load(), cryptoClosed.Load())
+	}
+
+	if closedEarly.Load() {
+		t.Fatal("crypto.Close ran before background work or verification.Close completed")
+	}
+}
+
+type userUpdateTestHandler struct {
+	members []*MemberChange
+	updates []*UserUpdate
+	msgs    []*Message
+}
+
+func (h *userUpdateTestHandler) Ready()                     {}
+func (h *userUpdateTestHandler) OnMessage(m *Message)       { h.msgs = append(h.msgs, m) }
+func (h *userUpdateTestHandler) OnReaction(*Reaction)       {}
+func (h *userUpdateTestHandler) OnMember(m *MemberChange)   { h.members = append(h.members, m) }
+func (h *userUpdateTestHandler) OnUserUpdate(u *UserUpdate) { h.updates = append(h.updates, u) }
+
+func newUserUpdateTestClient(t *testing.T) (*Client, *userUpdateTestHandler) {
+	t.Helper()
+
+	rootLogger, _ := newLoggers()
+
+	mc, err := mautrix.NewClient("https://example.org", "@me:example.org", "tok")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	evCache, _ := lru.New[id.EventID, *event.Event](64)
+	seenCache, _ := lru.New[id.EventID, struct{}](64)
+	h := &userUpdateTestHandler{}
+
+	c := &Client{
+		mc:             mc,
+		handler:        h,
+		logger:         rootLogger.WithField("prefix", "test"),
+		channels:       make(map[id.RoomID]*Channel),
+		users:          make(map[id.UserID]*User),
+		nameDirty:      make(map[id.RoomID]struct{}),
+		eventCache:     evCache,
+		seenLiveEvents: seenCache,
+	}
+
+	return c, h
+}
+
+func TestUserUpdateOnProfileAndBotChanges(t *testing.T) {
+	c, h := newUserUpdateTestClient(t)
+
+	const roomID id.RoomID = "!r1:example.org"
+
+	aliceKey := "@alice:example.org"
+
+	// Initial sync seeds Alice as joined with Displayname "Alice".
+	c.handleMember(t.Context(), &event.Event{
+		ID:       "$init-join",
+		RoomID:   roomID,
+		Sender:   "@alice:example.org",
+		StateKey: &aliceKey,
+		Type:     event.StateMember,
+		Content:  event.Content{Parsed: &event.MemberEventContent{Membership: event.MembershipJoin, Displayname: "Alice"}},
+	})
+
+	c.synced.Store(true)
+
+	// Profile-only display name change while already joined: emits OnUserUpdate, NOT spurious OnMember.
+	c.handleMember(t.Context(), &event.Event{
+		ID:       "$rename-1",
+		RoomID:   roomID,
+		Sender:   "@alice:example.org",
+		StateKey: &aliceKey,
+		Type:     event.StateMember,
+		Content:  event.Content{Parsed: &event.MemberEventContent{Membership: event.MembershipJoin, Displayname: "Alice Renamed"}},
+	})
+
+	if len(h.members) != 0 {
+		t.Fatalf("expected no OnMember on profile-only rename, got %d", len(h.members))
+	}
+
+	if len(h.updates) != 1 || h.updates[0].OldDisplayName != "Alice" || h.updates[0].DisplayName != "Alice Renamed" || h.updates[0].Bot {
+		t.Fatalf("unexpected profile UserUpdate: %+v", h.updates)
+	}
+
+	// Non-join kick/ban/invite with empty displayname must NOT wipe Alice's global profile or emit OnUserUpdate.
+	c.handleMember(t.Context(), &event.Event{
+		ID:       "$kick-1",
+		RoomID:   "!r2:example.org",
+		Sender:   "@mod:example.org",
+		StateKey: &aliceKey,
+		Type:     event.StateMember,
+		Content:  event.Content{Parsed: &event.MemberEventContent{Membership: event.MembershipLeave, Displayname: ""}},
+	})
+
+	if len(h.updates) != 1 {
+		t.Fatalf("expected kick with empty displayname not to emit UserUpdate, got %+v", h.updates)
+	}
+
+	if got := c.DisplayName("@alice:example.org"); got != "Alice Renamed" {
+		t.Fatalf("expected Alice global display name preserved after kick, got %q", got)
+	}
+
+	// Authoritative join event clearing displayname still emits OnUserUpdate.
+	c.handleMember(t.Context(), &event.Event{
+		ID:       "$clear-1",
+		RoomID:   roomID,
+		Sender:   "@alice:example.org",
+		StateKey: &aliceKey,
+		Type:     event.StateMember,
+		Content:  event.Content{Parsed: &event.MemberEventContent{Membership: event.MembershipJoin, Displayname: ""}},
+	})
+
+	if len(h.updates) != 2 || h.updates[1].OldDisplayName != "Alice Renamed" || h.updates[1].DisplayName != "" {
+		t.Fatalf("expected authoritative join clear to emit UserUpdate, got %+v", h.updates)
+	}
+
+	// Bot classification transitions emit OnUserUpdate (notice -> Bot=true, text -> Bot=false).
+	c.noteSender("@alice:example.org", event.MsgNotice)
+	c.noteSender("@alice:example.org", event.MsgText)
+
+	if len(h.updates) != 4 || !h.updates[2].Bot || h.updates[3].Bot {
+		t.Fatalf("expected bot transitions true->false in OnUserUpdate, got %+v", h.updates)
+	}
+}
+
+func TestNonThreadedReplyPopulatesParentID(t *testing.T) {
+	c, h := newUserUpdateTestClient(t)
+	c.synced.Store(true)
+
+	const roomID id.RoomID = "!r1:example.org"
+
+	// Non-threaded Matrix rich reply (m.in_reply_to without m.thread) populates ParentID in live & history paths.
+	richReply := &event.Event{
+		ID:        "$reply1",
+		RoomID:    roomID,
+		Sender:    "@alice:example.org",
+		Type:      event.EventMessage,
+		Timestamp: 1700000000600,
+		Content: event.Content{Parsed: &event.MessageEventContent{
+			MsgType: event.MsgText,
+			Body:    "> <@bob:example.org> hi\n\nmy reply",
+			RelatesTo: &event.RelatesTo{
+				InReplyTo: &event.InReplyTo{EventID: "$orig1"},
+			},
+		}},
+	}
+
+	c.handleMessage(t.Context(), richReply)
+
+	if len(h.msgs) != 1 || h.msgs[0].ParentID != "$orig1" {
+		t.Fatalf("expected live non-threaded reply ParentID=$orig1, got %+v", h.msgs)
+	}
+
+	histMsg := c.messageFromEvent(t.Context(), richReply)
+	if histMsg == nil || histMsg.ParentID != "$orig1" {
+		t.Fatalf("expected historical non-threaded reply ParentID=$orig1, got %+v", histMsg)
+	}
+
+	// Threaded reply still uses RelatesTo.EventID (the thread root).
+	threadReply := &event.Event{
+		ID:        "$thread1",
+		RoomID:    roomID,
+		Sender:    "@alice:example.org",
+		Type:      event.EventMessage,
+		Timestamp: 1700000000700,
+		Content: event.Content{Parsed: &event.MessageEventContent{
+			MsgType: event.MsgText,
+			Body:    "in thread",
+			RelatesTo: &event.RelatesTo{
+				Type:      event.RelThread,
+				EventID:   "$root1",
+				InReplyTo: &event.InReplyTo{EventID: "$prev1"},
+			},
+		}},
+	}
+
+	c.handleMessage(t.Context(), threadReply)
+
+	if len(h.msgs) != 2 || h.msgs[1].ParentID != "$root1" {
+		t.Fatalf("expected threaded reply ParentID=$root1, got %+v", h.msgs)
+	}
+}
