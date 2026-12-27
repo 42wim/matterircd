@@ -20,6 +20,7 @@ import (
 	"github.com/42wim/matterircd/config"
 	"github.com/42wim/matterircd/utils"
 	"github.com/davecgh/go-spew/spew"
+	"github.com/hashicorp/golang-lru/v2/simplelru"
 	"github.com/mattn/go-mastodon"
 	logger "github.com/sirupsen/logrus"
 )
@@ -61,6 +62,11 @@ type Mastodon struct {
 	initialBackoff       time.Duration
 	maxBackoff           time.Duration
 	drainTimeout         time.Duration
+
+	whoisMu           sync.Mutex
+	accounts          *simplelru.LRU[string, *mastodon.Account]
+	accountCacheUntil map[string]time.Time
+	accountInFlight   map[string]*accountFlight
 
 	cfg *config.Config
 }
@@ -203,12 +209,21 @@ func (m *Mastodon) HasCustomStatus(userID string) bool {
 	return false
 }
 
-func (m *Mastodon) IsOnline(status string) bool {
-	return status == "online"
+func (m *Mastodon) IsOnline(_ string) bool {
+	return true
 }
 
-func (m *Mastodon) StatusUser(ctx context.Context, name string) (string, error) {
-	return "", nil
+func (m *Mastodon) StatusUser(ctx context.Context, userID string) (string, error) {
+	if m == nil || userID == "" {
+		return "", nil
+	}
+
+	acct := m.lookupAccount(ctx, userID)
+	if acct == nil {
+		return "", nil
+	}
+
+	return formatMastodonBio(acct.Note), nil
 }
 
 func (m *Mastodon) StatusUsers(ctx context.Context) (map[string]string, error) {
@@ -293,21 +308,27 @@ func (m *Mastodon) GetChannelCount() int {
 	return 0
 }
 
-func (m *Mastodon) GetUser(ctx context.Context, userID string) *bridge.UserInfo {
+func (m *Mastodon) GetUser(_ context.Context, userID string) *bridge.UserInfo {
+	if m == nil || userID == "" {
+		return nil
+	}
+
 	m.RLock()
 	me := m.me
 	m.RUnlock()
 
-	if me == nil || me.Username == "" {
-		return nil
+	if me != nil && me.Username != "" {
+		info := m.createUser(me)
+		if info.User != "" && strings.EqualFold(userID, info.User) {
+			info.Ghost = false
+			info.Me = true
+
+			return info
+		}
 	}
 
-	info := m.createUser(me)
-	if info.User != "" && strings.EqualFold(userID, info.User) {
-		info.Ghost = false
-		info.Me = true
-
-		return info
+	if acct := m.cachedAccount(userID); acct != nil {
+		return m.createUser(acct)
 	}
 
 	return nil
@@ -420,6 +441,7 @@ func (m *Mastodon) loginToMastodon(ctx context.Context) (*mastodon.Client, error
 	m.Lock()
 	m.me = account
 	m.Unlock()
+	m.cacheAccount(account)
 
 	streamCtx, streamCancel := m.beginStreamAttemptFor(ctx)
 
@@ -1012,6 +1034,12 @@ func (m *Mastodon) handleMastodonUpdate(event *mastodon.UpdateEvent) {
 	lines := formatMastodonStatus(event.Status, useUnicode)
 	if len(lines) == 0 {
 		return
+	}
+
+	m.cacheAccount(&event.Status.Account)
+
+	if event.Status.Reblog != nil {
+		m.cacheAccount(&event.Status.Reblog.Account)
 	}
 
 	ghost := m.createUser(&event.Status.Account)
