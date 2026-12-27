@@ -1382,8 +1382,17 @@ func (r *RocketChat) extractFiles(msg *rocketchatclient.Message) []*bridge.File 
 	files := r.appendMessageFile(nil, seen, msg.File, primaryAtt)
 
 	for i := range msg.Files {
-		att := findFileAttachment(msg.Attachments, msg.Files[i].ID, msg.File == nil && i == 0)
-		files = r.appendMessageFile(files, seen, &msg.Files[i], att)
+		f := &msg.Files[i]
+		if f.ID == "" {
+			continue
+		}
+
+		if _, exists := seen[f.ID]; exists {
+			continue
+		}
+
+		att := findFileAttachment(msg.Attachments, f.ID, len(files) == 0)
+		files = r.appendMessageFile(files, seen, f, att)
 	}
 
 	if len(files) > 0 {

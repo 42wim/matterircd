@@ -427,6 +427,48 @@ func TestRocketChatFileUploads(t *testing.T) {
 	assert.Equal(t, int64(8192), multiFiles[1].Size)
 	assert.Equal(t, 800, multiFiles[1].Width)
 	assert.Equal(t, 600, multiFiles[1].Height)
+
+	// Prefix-collision guard: file ID "f1" must not match "/file-upload/f12/...",
+	// and f.Type takes precedence over att.ImageType when both are set.
+	prefixFiles := rc.extractFiles(&rocketchatclient.Message{
+		ID: "prefixMsg1234567890",
+		Files: []rocketchatclient.File{
+			{ID: "f1", Name: "small.bin", Type: "application/octet-stream"},
+			{ID: "f12", Name: "banner.webp", Type: "image/webp"},
+		},
+		Attachments: []rocketchatclient.Attachment{
+			{Title: "banner.webp", ImageURL: "/file-upload/f12/banner.webp", ImageType: "image/png", ImageSize: 4096, ImageDimensions: &rocketchatclient.ImageDimensions{Width: 640, Height: 480}},
+		},
+	})
+	if len(prefixFiles) != 2 {
+		t.Fatalf("expected 2 prefix-test files, got %d", len(prefixFiles))
+	}
+
+	assert.Equal(t, int64(0), prefixFiles[0].Size)
+	assert.Equal(t, 0, prefixFiles[0].Width)
+	assert.Equal(t, 0, prefixFiles[0].Height)
+	assert.Equal(t, "image/webp", prefixFiles[1].MimeType)
+	assert.Equal(t, int64(4096), prefixFiles[1].Size)
+	assert.Equal(t, 640, prefixFiles[1].Width)
+	assert.Equal(t, 480, prefixFiles[1].Height)
+
+	// URL-less attachment fallback works even when msg.File is an empty-ID stub and msg.Files[0] carries the real file.
+	fallbackFiles := rc.extractFiles(&rocketchatclient.Message{
+		ID:    "fallbackMsg1234567890",
+		File:  &rocketchatclient.File{},
+		Files: []rocketchatclient.File{{ID: "f99", Name: "snap.jpg"}},
+		Attachments: []rocketchatclient.Attachment{
+			{ImageType: "image/jpeg", ImageSize: 16384, ImageDimensions: &rocketchatclient.ImageDimensions{Width: 1024, Height: 768}},
+		},
+	})
+	if len(fallbackFiles) != 1 {
+		t.Fatalf("expected 1 fallback file, got %d", len(fallbackFiles))
+	}
+
+	assert.Equal(t, "image/jpeg", fallbackFiles[0].MimeType)
+	assert.Equal(t, int64(16384), fallbackFiles[0].Size)
+	assert.Equal(t, 1024, fallbackFiles[0].Width)
+	assert.Equal(t, 768, fallbackFiles[0].Height)
 }
 
 func TestRocketChatThreadedActions(t *testing.T) {

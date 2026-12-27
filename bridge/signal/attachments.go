@@ -88,7 +88,11 @@ func (s *Signal) downloadAttachmentHandle(ctx context.Context, att signalclient.
 	return data, err
 }
 
-func clampUint32ToInt(v uint32) int {
+func uint32DimToInt(v uint32) int {
+	if uint64(v) > math.MaxInt {
+		return 0
+	}
+
 	return int(min(uint64(v), math.MaxInt))
 }
 
@@ -118,8 +122,8 @@ func (s *Signal) registerAttachments(
 			Filename:      a.Filename,
 			ContentType:   a.ContentType,
 			Size:          int64(a.Size),
-			Width:         clampUint32ToInt(a.Width),
-			Height:        clampUint32ToInt(a.Height),
+			Width:         uint32DimToInt(a.Width),
+			Height:        uint32DimToInt(a.Height),
 			Downloadable:  s.isAttachmentDownloadable(a),
 			ProxyOverHTTP: true,
 			Handle:        a,

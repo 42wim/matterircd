@@ -164,6 +164,8 @@ func TestWhatsAppAttachmentHTTPProxyHistorySearchAndDownload(t *testing.T) {
 	}
 
 	assert.Equal(t, fe.Files[0].URL, chHist.Files[0].URL)
+	assert.Equal(t, 1204, chHist.Files[0].Width)
+	assert.Equal(t, 1600, chHist.Files[0].Height)
 
 	searchEvs := w.SearchPosts(context.Background(), "quarterly-chart")
 	assert.Len(t, searchEvs, 1)
@@ -174,6 +176,7 @@ func TestWhatsAppAttachmentHTTPProxyHistorySearchAndDownload(t *testing.T) {
 	}
 
 	assert.Contains(t, quoted.Text, "quarterly-chart.png")
+	assert.Contains(t, quoted.Text, "1204x1600")
 
 	// ListAttachments and DownloadAttachment accept @@-prefixed and uppercase IDs.
 	infos, err := w.ListAttachments(context.Background(), "@@"+strings.ToUpper(msgID))
@@ -195,6 +198,8 @@ func TestWhatsAppAttachmentHTTPProxyHistorySearchAndDownload(t *testing.T) {
 	}
 
 	assert.Equal(t, "quarterly-chart.png", info.Filename)
+	assert.Equal(t, 1204, info.Width)
+	assert.Equal(t, 1600, info.Height)
 	assert.Equal(t, payload, gotData)
 	assert.Equal(t, int32(2), dlCalls.Load())
 

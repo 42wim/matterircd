@@ -224,7 +224,11 @@ func (w *WhatsApp) resolveReactionEmoji(raw string) string {
 	return raw
 }
 
-func clampUint32ToInt(v uint32) int {
+func uint32DimToInt(v uint32) int {
+	if uint64(v) > math.MaxInt {
+		return 0
+	}
+
 	return int(min(uint64(v), math.MaxInt))
 }
 
@@ -233,7 +237,7 @@ func formatAttachmentMetadata(atts []whatsappclient.Attachment, useUnicode bool,
 
 	for _, a := range atts {
 		size := int64(min(a.Size, math.MaxInt64))
-		label := utils.FormatFileLabelWithDimensions("attachment", "📎", a.Filename, a.ContentType, clampUint32ToInt(a.Width), clampUint32ToInt(a.Height), size, useUnicode)
+		label := utils.FormatFileLabelWithDimensions("attachment", "📎", a.Filename, a.ContentType, uint32DimToInt(a.Width), uint32DimToInt(a.Height), size, useUnicode)
 		parts = append(parts, utils.FormatLink(label, "", linkText, ""))
 	}
 
