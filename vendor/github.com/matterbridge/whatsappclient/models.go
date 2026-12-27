@@ -53,6 +53,12 @@ type Credentials struct {
 	DeviceName string // Linked device name used during Link() (defaults to "matterircd")
 }
 
+// StatusOnline and StatusOffline are normalized WhatsApp presence strings.
+const (
+	StatusOnline  = "online"
+	StatusOffline = "offline"
+)
+
 // User represents a WhatsApp contact or account.
 type User struct {
 	JID          string // Canonical non-AD JID (e.g. "15551234567@s.whatsapp.net" or "<id>@lid")
@@ -61,7 +67,16 @@ type User struct {
 	ContactName  string // Address book / synced contact full name
 	PushName     string // WhatsApp profile push name
 	BusinessName string // Verified business name (optional)
+	About        string // WhatsApp profile "About" text (optional)
 	Me           bool
+}
+
+// Presence represents a WhatsApp user's live presence state received via
+// SubscribePresence and *events.Presence when SetEnablePresence(true) is active.
+type Presence struct {
+	Status     string // StatusOnline or StatusOffline
+	LastSeen   int64  // Unix seconds when last seen offline (0 when hidden or online)
+	VerifiedAt int64  // Unix seconds when this presence was observed from WhatsApp
 }
 
 // Group represents a WhatsApp group conversation.

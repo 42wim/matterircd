@@ -33,6 +33,12 @@ func (c *Client) handleWhatsAppEvent(rawEvt any) {
 		c.handleGroupInfoEvent(evt)
 	case *events.ChatPresence:
 		c.handleChatPresenceEvent(evt)
+	case *events.Presence:
+		c.handlePresenceEvent(evt)
+	case *events.Picture:
+		c.handlePictureEvent(evt)
+	case *events.UserAbout:
+		c.handleUserAboutEvent(evt)
 	case *events.DeleteForMe:
 		c.handleDeleteForMeEvent(evt)
 	case *events.AppStateSyncComplete:
@@ -118,6 +124,7 @@ func (c *Client) handleConnectedEvent() {
 	c.keepAliveResetInFlight.Store(false)
 	c.resetInFlightGen.Store(0)
 	c.resetMu.Unlock()
+	c.resetPresenceState()
 	c.signalConnectReady(nil)
 
 	if c.enablePresence.Load() {
@@ -204,6 +211,7 @@ func (c *Client) announcePresenceAsync() {
 
 func (c *Client) notifyDisconnect(evType EventType, err error, signalReady bool) {
 	c.connected.Store(false)
+	c.resetPresenceState()
 
 	if signalReady {
 		c.signalConnectReady(err)
