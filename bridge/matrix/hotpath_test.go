@@ -701,4 +701,15 @@ func TestMatrixGetChannelUserIDsAndSlimCachedUser(t *testing.T) {
 		assert.Equal(t, "~alice/example.org", alice.User)
 		assert.Equal(t, "alice", alice.Nick)
 	}
+
+	// GetChannelUserIDs and cachedUserIdent tolerate a nil userInfoCache safely.
+	mNilCache := &Matrix{mc: mc, cfg: m.cfg, ctx: ctx, nickSep: "[]"}
+
+	nilCacheIDs, err := mNilCache.GetChannelUserIDs(t.Context(), string(roomID))
+	if err != nil {
+		t.Fatalf("GetChannelUserIDs with nil userInfoCache failed: %v", err)
+	}
+
+	assert.ElementsMatch(t, []string{"~me/example.org", "~alice/example.org"}, nilCacheIDs)
+	assert.Equal(t, "~alice/example.org", mNilCache.cachedUserIdent("@alice:example.org"))
 }

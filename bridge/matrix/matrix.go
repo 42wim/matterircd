@@ -1507,8 +1507,10 @@ func (m *Matrix) handlePresenceChange(p *matrixclient.PresenceChange) {
 }
 
 func (m *Matrix) cachedUserIdent(userID id.UserID) string {
-	if cached, ok := m.userInfoCache.Peek(userID); ok {
-		return cached.user
+	if m.userInfoCache != nil {
+		if cached, ok := m.userInfoCache.Peek(userID); ok {
+			return cached.user
+		}
 	}
 
 	localpart, homeserver, err := userID.Parse()
@@ -1599,10 +1601,12 @@ func (m *Matrix) GetChannelUserIDs(ctx context.Context, channelID string) ([]str
 			continue
 		}
 
-		if cached, ok := m.userInfoCache.Peek(userID); ok {
-			idents = append(idents, cached.user)
+		if m.userInfoCache != nil {
+			if cached, ok := m.userInfoCache.Peek(userID); ok {
+				idents = append(idents, cached.user)
 
-			continue
+				continue
+			}
 		}
 
 		localpart, homeserver, parseErr := userID.Parse()
