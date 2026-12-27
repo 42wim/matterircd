@@ -390,9 +390,16 @@ func (c *Client) expirePresence(now time.Time) {
 		}
 
 		if p.Status != StatusOffline && p.LastActivityAt > 0 && p.LastActivityAt < cutoff {
+			// Don't immediately downgrade a server-confirmed status that is still
+			// inside the forced-refresh cooldown window.
+			if p.verifiedAt > 0 && now.Sub(time.Unix(p.verifiedAt, 0)) <= freshStatusMinInterval {
+				continue
+			}
+
 			p.Status = StatusOffline
 			p.verifiedAt = 0
 			c.presence[userID] = p
+			delete(c.presenceFetched, userID)
 		}
 	}
 }

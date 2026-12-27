@@ -738,7 +738,10 @@ func newMatrixWhoisTestServer(t *testing.T, avatarCalls, joinedMembersCalls *ato
 			avatarCalls.Add(1)
 
 			_, _ = w.Write([]byte(`{"avatar_url":"mxc://example.org/alice123"}`))
-		case "/_matrix/client/v3/rooms/!room:example.org/joined_members":
+		case "/_matrix/client/v3/profile/@bot:example.org/avatar_url":
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"errcode":"M_NOT_FOUND","error":"not found"}`))
+		case "/_matrix/client/v3/rooms/!room:example.org/joined_members", "/_matrix/client/v3/rooms/!dm:example.org/joined_members":
 			joinedMembersCalls.Add(1)
 
 			_, _ = w.Write([]byte(`{"joined":{}}`))
@@ -746,13 +749,28 @@ func newMatrixWhoisTestServer(t *testing.T, avatarCalls, joinedMembersCalls *ato
 			if !syncSent.Swap(true) {
 				_, _ = w.Write([]byte(`{
 					"next_batch":"s1",
+					"account_data":{"events":[{"type":"m.direct","content":{"@alice:example.org":["!dm:example.org"]}}]},
 					"presence":{"events":[{"type":"m.presence","sender":"@bob:example.org","content":{"presence":"unavailable","last_active_ago":3600000}}]},
-					"rooms":{"join":{"!room:example.org":{"state":{"events":[
-						{"type":"m.room.name","state_key":"","sender":"@me:example.org","content":{"name":"general"}},
-						{"type":"m.room.member","state_key":"@me:example.org","sender":"@me:example.org","content":{"membership":"join"}},
-						{"type":"m.room.member","state_key":"@alice:example.org","sender":"@alice:example.org","content":{"membership":"join","displayname":"Alice"}},
-						{"type":"m.room.member","state_key":"@bob:example.org","sender":"@bob:example.org","content":{"membership":"join","displayname":"Bob"}}
-					]}}}}
+					"rooms":{"join":{
+						"!room:example.org":{
+							"state":{"events":[
+								{"type":"m.room.name","state_key":"","sender":"@me:example.org","content":{"name":"general"}},
+								{"type":"m.room.member","state_key":"@me:example.org","sender":"@me:example.org","content":{"membership":"join"}},
+								{"type":"m.room.member","state_key":"@alice:example.org","sender":"@alice:example.org","content":{"membership":"join","displayname":"Alice"}},
+								{"type":"m.room.member","state_key":"@bob:example.org","sender":"@bob:example.org","content":{"membership":"join","displayname":"Bob"}},
+								{"type":"m.room.member","state_key":"@bot:example.org","sender":"@bot:example.org","content":{"membership":"join","displayname":"NotifyBot"}}
+							]},
+							"timeline":{"events":[
+								{"type":"m.room.message","event_id":"$bot1","sender":"@bot:example.org","origin_server_ts":1700000000000,"content":{"msgtype":"m.notice","body":"hello"}}
+							]}
+						},
+						"!dm:example.org":{
+							"state":{"events":[
+								{"type":"m.room.member","state_key":"@me:example.org","sender":"@me:example.org","content":{"membership":"join"}},
+								{"type":"m.room.member","state_key":"@alice:example.org","sender":"@alice:example.org","content":{"membership":"join","displayname":"Alice"}}
+							]}
+						}
+					}}
 				}`))
 
 				return
@@ -816,6 +834,13 @@ func TestMatrixWhoisParity(t *testing.T) {
 	assert.Empty(t, nilStatus)
 	assert.Equal(t, bridge.UserDetails{}, mNil.UserDetails(t.Context(), "~alice/example.org"))
 
+	nilChannels, err := mNil.GetUserChannels(t.Context(), "~alice/example.org")
+	if err != nil {
+		t.Fatalf("GetUserChannels(nil client) unexpected error: %v", err)
+	}
+
+	assert.Empty(t, nilChannels)
+
 	// Verified presence includes Last online and custom status.
 	status, err := m.StatusUser(t.Context(), "~alice/example.org")
 	if err != nil {
@@ -844,7 +869,12 @@ func TestMatrixWhoisParity(t *testing.T) {
 	assert.Equal(t, d1.Photo, d2.Photo)
 	assert.Equal(t, int32(1), avatarCalls.Load())
 
-	// GetUserChannels returns joined non-DM rooms from cache without calling /joined_members.
+	// Bot users set IsBot=true and suppress DirectoryURL.
+	dBot := m.UserDetails(t.Context(), "~bot/example.org")
+	assert.True(t, dBot.IsBot)
+	assert.Empty(t, dBot.Directory)
+
+	// GetUserChannels returns joined non-DM rooms from cache without calling /joined_members, excluding 1:1 DMs.
 	chs, err := m.GetUserChannels(t.Context(), "~alice/example.org")
 	if err != nil {
 		t.Fatalf("GetUserChannels(alice) failed: %v", err)

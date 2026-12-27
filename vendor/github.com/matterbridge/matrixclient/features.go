@@ -506,7 +506,7 @@ func (c *Client) UpdateStatus(ctx context.Context, userID id.UserID) error {
 	_, hasCached := c.presence[key]
 	lastREST := c.presenceFetched[key]
 
-	if hasCached && lastREST > 0 && time.Since(time.Unix(lastREST, 0)) <= freshStatusMinInterval {
+	if hasCached && lastREST > 0 && time.Since(time.Unix(0, lastREST)) <= freshStatusMinInterval {
 		c.Unlock()
 
 		return nil
@@ -516,7 +516,12 @@ func (c *Client) UpdateStatus(ctx context.Context, userID id.UserID) error {
 		c.presenceFetched = make(map[id.UserID]int64)
 	}
 
-	c.presenceFetched[key] = time.Now().Unix()
+	reservedAt := time.Now().UnixNano()
+	if reservedAt <= lastREST {
+		reservedAt = lastREST + 1
+	}
+
+	c.presenceFetched[key] = reservedAt
 	c.Unlock()
 
 	fetchCtx, cancel := context.WithTimeout(ctx, inactiveFetchTimeout)
@@ -526,7 +531,9 @@ func (c *Client) UpdateStatus(ctx context.Context, userID id.UserID) error {
 	if err != nil {
 		if !hasCached || ctx.Err() != nil {
 			c.Lock()
-			delete(c.presenceFetched, key)
+			if c.presenceFetched[key] == reservedAt {
+				delete(c.presenceFetched, key)
+			}
 			c.Unlock()
 		}
 
@@ -588,7 +595,13 @@ func (c *Client) storeAvatar(userID id.UserID, avatarURL string) {
 	c.avatarCache[key] = avatarCacheEntry{url: avatarURL, fetchedAt: now}
 }
 
-func (c *Client) acquireAvatarFetch(ctx context.Context, userID id.UserID) (string, bool, string, chan struct{}) {
+type avatarFlight struct {
+	done      chan struct{}
+	url       string
+	completed bool // true when leader finished via server response/error/timeout (not caller ctx cancel)
+}
+
+func (c *Client) acquireAvatarFetch(ctx context.Context, userID id.UserID) (string, bool, string, *avatarFlight) {
 	for {
 		c.Lock()
 
@@ -598,12 +611,16 @@ func (c *Client) acquireAvatarFetch(ctx context.Context, userID id.UserID) (stri
 			return url, true, stale, nil
 		}
 
-		if waitCh, busy := c.avatarInFlight[userID]; busy {
+		if flight, busy := c.avatarInFlight[userID]; busy {
 			_, _, stale := c.cachedAvatarLocked(userID)
 			c.Unlock()
 
 			select {
-			case <-waitCh:
+			case <-flight.done:
+				if flight.completed {
+					return flight.url, true, stale, nil
+				}
+
 				continue
 			case <-ctx.Done():
 				return stale, true, stale, nil
@@ -619,14 +636,14 @@ func (c *Client) acquireAvatarFetch(ctx context.Context, userID id.UserID) (stri
 		}
 
 		if c.avatarInFlight == nil {
-			c.avatarInFlight = make(map[id.UserID]chan struct{})
+			c.avatarInFlight = make(map[id.UserID]*avatarFlight)
 		}
 
-		doneCh := make(chan struct{})
-		c.avatarInFlight[userID] = doneCh
+		flight := &avatarFlight{done: make(chan struct{})}
+		c.avatarInFlight[userID] = flight
 		c.Unlock()
 
-		return "", false, stale, doneCh
+		return "", false, stale, flight
 	}
 }
 
@@ -642,7 +659,7 @@ func (c *Client) GetUserAvatarURL(ctx context.Context, userID id.UserID) string 
 		return url
 	}
 
-	url, done, stale, doneCh := c.acquireAvatarFetch(ctx, userID)
+	url, done, stale, flight := c.acquireAvatarFetch(ctx, userID)
 	if done {
 		return url
 	}
@@ -651,12 +668,14 @@ func (c *Client) GetUserAvatarURL(ctx context.Context, userID id.UserID) string 
 		c.Lock()
 		delete(c.avatarInFlight, userID)
 		c.Unlock()
-		close(doneCh)
+		close(flight.done)
 	}()
 
 	fetchCtx, cancel := context.WithTimeout(ctx, inactiveFetchTimeout)
 	defer cancel()
 
+	// mautrix.Client.GetAvatarURL maps M_NOT_FOUND to an empty URI with err == nil,
+	// so unset/missing avatars are negative-cached as "" in the err == nil path.
 	uri, err := c.mc.GetAvatarURL(fetchCtx, userID)
 
 	if ctx.Err() != nil {
@@ -669,15 +688,14 @@ func (c *Client) GetUserAvatarURL(ctx context.Context, userID id.UserID) string 
 		}
 
 		c.storeAvatar(userID, url)
+		flight.url = url
+		flight.completed = true
 
 		return url
 	}
 
-	if errors.Is(err, mautrix.MNotFound) {
-		c.storeAvatar(userID, "")
-
-		return ""
-	}
+	flight.url = stale
+	flight.completed = true
 
 	return stale
 }
