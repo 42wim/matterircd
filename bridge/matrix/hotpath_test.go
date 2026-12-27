@@ -713,3 +713,143 @@ func TestMatrixGetChannelUserIDsAndSlimCachedUser(t *testing.T) {
 	assert.ElementsMatch(t, []string{"~me/example.org", "~alice/example.org"}, nilCacheIDs)
 	assert.Equal(t, "~alice/example.org", mNilCache.cachedUserIdent("@alice:example.org"))
 }
+
+func newMatrixWhoisTestServer(t *testing.T, avatarCalls, joinedMembersCalls *atomic.Int32) *httptest.Server {
+	t.Helper()
+
+	var syncSent atomic.Bool
+
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+
+		switch r.URL.Path {
+		case "/_matrix/client/v3/account/whoami":
+			_, _ = w.Write([]byte(`{"user_id":"@me:example.org","device_id":"DEV1"}`))
+		case "/_matrix/client/v3/user/@me:example.org/filter":
+			_, _ = w.Write([]byte(`{"filter_id":"f1"}`))
+		case "/_matrix/client/v3/presence/@alice:example.org/status":
+			_, _ = w.Write([]byte(`{"presence":"unavailable","last_active_ago":2400000,"status_msg":"Lunch"}`))
+		case "/_matrix/client/v3/presence/@bob:example.org/status":
+			w.WriteHeader(http.StatusInternalServerError)
+		case "/_matrix/client/v3/profile/@alice:example.org/m.tz", "/_matrix/client/v3/profile/@bob:example.org/m.tz":
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"errcode":"M_NOT_FOUND","error":"not found"}`))
+		case "/_matrix/client/v3/profile/@alice:example.org/avatar_url":
+			avatarCalls.Add(1)
+
+			_, _ = w.Write([]byte(`{"avatar_url":"mxc://example.org/alice123"}`))
+		case "/_matrix/client/v3/rooms/!room:example.org/joined_members":
+			joinedMembersCalls.Add(1)
+
+			_, _ = w.Write([]byte(`{"joined":{}}`))
+		case "/_matrix/client/v3/sync":
+			if !syncSent.Swap(true) {
+				_, _ = w.Write([]byte(`{
+					"next_batch":"s1",
+					"presence":{"events":[{"type":"m.presence","sender":"@bob:example.org","content":{"presence":"unavailable","last_active_ago":3600000}}]},
+					"rooms":{"join":{"!room:example.org":{"state":{"events":[
+						{"type":"m.room.name","state_key":"","sender":"@me:example.org","content":{"name":"general"}},
+						{"type":"m.room.member","state_key":"@me:example.org","sender":"@me:example.org","content":{"membership":"join"}},
+						{"type":"m.room.member","state_key":"@alice:example.org","sender":"@alice:example.org","content":{"membership":"join","displayname":"Alice"}},
+						{"type":"m.room.member","state_key":"@bob:example.org","sender":"@bob:example.org","content":{"membership":"join","displayname":"Bob"}}
+					]}}}}
+				}`))
+
+				return
+			}
+
+			<-r.Context().Done()
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+}
+
+func TestMatrixWhoisParity(t *testing.T) {
+	var (
+		avatarCalls        atomic.Int32
+		joinedMembersCalls atomic.Int32
+	)
+
+	srv := newMatrixWhoisTestServer(t, &avatarCalls, &joinedMembersCalls)
+	defer srv.Close()
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	readyCh := make(chan struct{})
+
+	mc, err := matrixclient.New(ctx, matrixclient.Credentials{
+		Server: srv.URL,
+		Token:  "test-token",
+	}, &readyNotifyHandler{readyCh: readyCh})
+	if err != nil {
+		t.Fatalf("matrixclient.New failed: %v", err)
+	}
+
+	defer mc.Logout()
+
+	select {
+	case <-readyCh:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for Matrix sync Ready")
+	}
+
+	userInfoCache, _ := lru.New[id.UserID, cachedUser](16)
+	resolveCache, _ := lru.New[string, id.UserID](16)
+	m := &Matrix{
+		mc:               mc,
+		cfg:              loadTestConfig(t, "[matrix]\nDirectoryURL = \"https://dir.example.org/{nick}\"\n"),
+		ctx:              ctx,
+		userInfoCache:    userInfoCache,
+		userResolveCache: resolveCache,
+	}
+
+	// Nil-client safety guards.
+	mNil := &Matrix{}
+
+	nilStatus, err := mNil.StatusUser(t.Context(), "~alice/example.org")
+	if err != nil {
+		t.Fatalf("StatusUser(nil client) unexpected error: %v", err)
+	}
+
+	assert.Empty(t, nilStatus)
+	assert.Equal(t, bridge.UserDetails{}, mNil.UserDetails(t.Context(), "~alice/example.org"))
+
+	// Verified presence includes Last online and custom status.
+	status, err := m.StatusUser(t.Context(), "~alice/example.org")
+	if err != nil {
+		t.Fatalf("StatusUser(alice) failed: %v", err)
+	}
+
+	assert.Contains(t, status, "away (Last online ")
+	assert.True(t, strings.HasSuffix(status, "): Lunch"), "unexpected status: %q", status)
+
+	// Recently-verified /sync presence fallback still shows Last online, while stale (>5m) omits it.
+	bobStatus, err := m.StatusUser(t.Context(), "~bob/example.org")
+	if err != nil {
+		t.Fatalf("StatusUser(bob) fallback failed: %v", err)
+	}
+
+	assert.Contains(t, bobStatus, "away (Last online ")
+	assert.Zero(t, m.verifiedLastActivity("@bob:example.org", matrixclient.StatusAway, time.Now().Add(10*time.Minute)))
+
+	// Back-to-back UserDetails caches avatar_url (only 1 HTTP request) and expands DirectoryURL.
+	d1 := m.UserDetails(t.Context(), "~alice/example.org")
+	d2 := m.UserDetails(t.Context(), "~alice/example.org")
+
+	assert.False(t, d1.IsBot)
+	assert.Equal(t, "https://dir.example.org/alice", d1.Directory)
+	assert.NotEmpty(t, d1.Photo)
+	assert.Equal(t, d1.Photo, d2.Photo)
+	assert.Equal(t, int32(1), avatarCalls.Load())
+
+	// GetUserChannels returns joined non-DM rooms from cache without calling /joined_members.
+	chs, err := m.GetUserChannels(t.Context(), "~alice/example.org")
+	if err != nil {
+		t.Fatalf("GetUserChannels(alice) failed: %v", err)
+	}
+
+	assert.Equal(t, []string{"#general"}, chs)
+	assert.Zero(t, joinedMembersCalls.Load())
+}

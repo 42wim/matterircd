@@ -1417,7 +1417,31 @@ func (m *Matrix) SetTopic(ctx context.Context, channelID, text string) error {
 	return m.mc.SetTopic(ctx, id.RoomID(channelID), text)
 }
 
+func (m *Matrix) verifiedLastActivity(uid id.UserID, status string, now time.Time) int64 {
+	// The two reads aren't atomic: if the verification changed in between, a concurrent
+	// refresh replaced the activity, so treat the pair as unverified.
+	verified := m.mc.StatusVerifiedAt(uid)
+	// Presence activity is in milliseconds.
+	lastActivity := m.mc.GetUserLastActivity(uid) / 1000
+
+	// If the refresh failed, the cached value may be arbitrarily old, so omit
+	// it rather than show a misleading "Last online".
+	if status != matrixclient.StatusOnline && lastActivity > 0 {
+		if verified == 0 || verified != m.mc.StatusVerifiedAt(uid) || now.Unix()-verified > 5*60 {
+			logger.Debugf("StatusUser: User: %s omitting unverified lastOnline (%d, verified %d)", uid, lastActivity, verified)
+
+			return 0
+		}
+	}
+
+	return lastActivity
+}
+
 func (m *Matrix) StatusUser(ctx context.Context, userID string) (string, error) {
+	if userID == "" || m.mc == nil {
+		return "", nil
+	}
+
 	uid, ok := m.resolveUserID(userID)
 	if !ok {
 		return "", nil
@@ -1430,14 +1454,13 @@ func (m *Matrix) StatusUser(ctx context.Context, userID string) (string, error) 
 
 	prefix := m.mc.GetStatus(uid)
 	localTime := m.mc.GetUserLocalTime(ctx, uid)
-
-	// Presence activity is in milliseconds.
-	lastActivity := m.mc.GetUserLastActivity(uid) / 1000
+	now := time.Now()
+	lastActivity := m.verifiedLastActivity(uid, prefix, now)
 
 	var lastOnline string
 
 	if lastActivity > 0 {
-		diff := max(0, time.Now().Unix()-lastActivity)
+		diff := max(0, now.Unix()-lastActivity)
 		if prefix == matrixclient.StatusOnline {
 			lastOnline = utils.FormatLastOnline(lastActivity, true)
 		} else if diff >= 20*60 {
@@ -1742,7 +1765,11 @@ func (m *Matrix) GetUser(ctx context.Context, userID string) *bridge.UserInfo {
 	return m.createUser(uid)
 }
 
-func (m *Matrix) GetUserChannels(ctx context.Context, userID string) ([]string, error) {
+func (m *Matrix) GetUserChannels(_ context.Context, userID string) ([]string, error) {
+	if m.mc == nil {
+		return []string{}, nil
+	}
+
 	uid, ok := m.resolveUserID(userID)
 	if !ok {
 		return []string{}, nil
@@ -1757,8 +1784,7 @@ func (m *Matrix) GetUserChannels(ctx context.Context, userID string) ([]string, 
 			continue
 		}
 
-		members, err := m.mc.RoomUsers(ctx, room.ID)
-		if err == nil && slices.Contains(members, uid) {
+		if m.mc.RoomHasCachedMember(room.ID, uid) {
 			channels = append(channels, "#"+names[room.ID])
 		}
 	}
@@ -1785,14 +1811,20 @@ func (m *Matrix) GetUserByUsername(ctx context.Context, username string) *bridge
 
 // UserDetails returns on-demand WHOIS details (directory URL, avatar URL, and verification status).
 func (m *Matrix) UserDetails(ctx context.Context, userID string) bridge.UserDetails {
+	if userID == "" || m.mc == nil {
+		return bridge.UserDetails{}
+	}
+
 	uid, ok := m.resolveUserID(userID)
 	if !ok {
 		return bridge.UserDetails{}
 	}
 
+	isBot := m.mc.IsBot(uid)
+
 	var directory string
 
-	if !m.mc.IsBot(uid) {
+	if !isBot {
 		localpart, homeserver, err := uid.Parse()
 		if err == nil {
 			_, myHomeserver, _ := m.mc.UserID().Parse()
@@ -1807,6 +1839,7 @@ func (m *Matrix) UserDetails(ctx context.Context, userID string) bridge.UserDeta
 		Directory: directory,
 		Photo:     m.mc.GetUserAvatarURL(ctx, uid),
 		Secure:    err == nil && secure,
+		IsBot:     isBot,
 	}
 }
 
