@@ -947,3 +947,128 @@ func TestWhatsAppAttachmentHydrateFromClientMsgCache(t *testing.T) {
 		t.Fatalf("expected ErrAttachmentNotFound for text-only cached message, got %v", err)
 	}
 }
+
+func TestWhatsAppMotionPhotoParentAndChildHTTPProxyAndDownload(t *testing.T) {
+	w, wc := newTestWhatsApp(t)
+	wc.CacheUser(&whatsappclient.User{JID: "alice@s.whatsapp.net", ContactName: "Alice"})
+
+	mgr, baseURL := newWhatsAppTestMediaManager(t)
+	w.SetMediaRegistrar(mgr)
+
+	stillBytes := []byte("\xff\xd8\xff\xe0still-jpeg-payload")
+	mp4Bytes := []byte("\x00\x00\x00\x18ftypmp42motion-video-payload")
+
+	w.isAttachmentDownloadableFn = func(_ whatsappclient.Attachment) bool { return true }
+	w.downloadAttachmentFn = func(_ context.Context, att whatsappclient.Attachment) ([]byte, error) {
+		if att.Filename == "motion-photo.mp4" {
+			return mp4Bytes, nil
+		}
+
+		return stillBytes, nil
+	}
+
+	const convID = "120363000111@g.us"
+
+	ts := time.Now().UnixMilli()
+
+	// 1. Parent still JPEG arrives first.
+	w.dispatchClientMessage(&whatsappclient.Message{
+		Type: whatsappclient.EventPosted,
+		Post: &whatsappclient.ChatMessage{
+			ID:        "WA_LIVE_PARENT",
+			ConvID:    convID,
+			IsGroup:   true,
+			SenderJID: "alice@s.whatsapp.net",
+			Timestamp: ts,
+			Attachments: []whatsappclient.Attachment{{
+				ContentType: "image/jpeg",
+				Size:        uint64(len(stillBytes)),
+				Width:       1536,
+				Height:      2040,
+			}},
+		},
+	})
+
+	parentEvs := drainBridgeEvents(w.eventChan)
+	if len(parentEvs) != 1 {
+		t.Fatalf("expected 1 parent file event, got %d", len(parentEvs))
+	}
+
+	parentFE, ok := parentEvs[0].Data.(*bridge.FileEvent)
+	if !ok || len(parentFE.Files) != 1 {
+		t.Fatalf("expected parent FileEvent with 1 file, got %#v", parentEvs[0].Data)
+	}
+
+	parentMsgID := parentFE.MessageID
+	assert.Empty(t, parentFE.ParentID)
+	assert.True(t, strings.HasPrefix(parentFE.Files[0].URL, baseURL+"/media/"))
+	assert.True(t, strings.HasSuffix(parentFE.Files[0].URL, "/attachment.jpg"))
+	assert.Equal(t, 1536, parentFE.Files[0].Width)
+	assert.Equal(t, 2040, parentFE.Files[0].Height)
+
+	stillStatus, stillHdr, stillGot := doWhatsAppMediaGet(t, parentFE.Files[0].URL)
+	assert.Equal(t, http.StatusOK, stillStatus)
+	assert.Equal(t, "image/jpeg", stillHdr.Get("Content-Type"))
+	assert.Contains(t, stillHdr.Get("Content-Security-Policy"), "img-src 'self'")
+	assert.Equal(t, stillBytes, stillGot)
+
+	// 2. Companion motion-photo.mp4 child arrives linked to parent via Quote.ID.
+	w.dispatchClientMessage(&whatsappclient.Message{
+		Type: whatsappclient.EventPosted,
+		Post: &whatsappclient.ChatMessage{
+			ID:        "WA_LIVE_CHILD",
+			ConvID:    convID,
+			IsGroup:   true,
+			SenderJID: "alice@s.whatsapp.net",
+			Timestamp: ts + 500,
+			Quote: &whatsappclient.Quote{
+				ID:        "WA_LIVE_PARENT",
+				AuthorJID: "alice@s.whatsapp.net",
+			},
+			Attachments: []whatsappclient.Attachment{{
+				Filename:    "motion-photo.mp4",
+				ContentType: "video/mp4",
+				Size:        uint64(len(mp4Bytes)),
+				Width:       1080,
+				Height:      1440,
+			}},
+		},
+	})
+
+	childEvs := drainBridgeEvents(w.eventChan)
+	if len(childEvs) != 1 {
+		t.Fatalf("expected 1 child file event, got %d", len(childEvs))
+	}
+
+	childFE, ok := childEvs[0].Data.(*bridge.FileEvent)
+	if !ok || len(childFE.Files) != 1 {
+		t.Fatalf("expected child FileEvent with 1 file, got %#v", childEvs[0].Data)
+	}
+
+	assert.Equal(t, parentMsgID, childFE.ParentID)
+	assert.Equal(t, "motion-photo.mp4", childFE.Files[0].Name)
+	assert.True(t, strings.HasSuffix(childFE.Files[0].URL, "/motion-photo.mp4"))
+	assert.Equal(t, 1080, childFE.Files[0].Width)
+	assert.Equal(t, 1440, childFE.Files[0].Height)
+
+	mp4Status, mp4Hdr, mp4Got := doWhatsAppMediaGet(t, childFE.Files[0].URL)
+	assert.Equal(t, http.StatusOK, mp4Status)
+	assert.Equal(t, "video/mp4", mp4Hdr.Get("Content-Type"))
+	assert.Contains(t, mp4Hdr.Get("Content-Security-Policy"), "media-src 'self'")
+	assert.Equal(t, mp4Bytes, mp4Got)
+
+	// Thread view groups both the still photo and companion motion video.
+	threadEvs := w.GetPostThread(context.Background(), parentMsgID)
+	assert.Len(t, threadEvs, 2)
+
+	// /msg whatsapp download on the child ID returns motion-photo.mp4 bytes.
+	info, dlBytes, err := w.DownloadAttachment(context.Background(), "@@"+childFE.MessageID, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	assert.Equal(t, "motion-photo.mp4", info.Filename)
+	assert.Equal(t, 1080, info.Width)
+	assert.Equal(t, 1440, info.Height)
+	assert.Equal(t, mp4Bytes, dlBytes)
+}
