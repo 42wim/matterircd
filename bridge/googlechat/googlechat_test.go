@@ -722,3 +722,28 @@ func TestGoogleChatResolveUserInfoRebuildsNamesAndEmitsUserUpdate(t *testing.T) 
 	assert.Equal(t, "dave.example", infoDave.Nick)
 	assert.Len(t, fullCh, 1)
 }
+
+func TestGoogleChatAttachmentsToBridgeFilesDimensions(t *testing.T) {
+	files := attachmentsToBridgeFiles([]googlechatclient.Attachment{
+		{
+			Name:        "1000019262.jpg",
+			ContentType: "image/jpeg",
+			URL:         "https://chat.google.com/api/get_attachment_url?attachment_token=tok1",
+			Width:       1536,
+			Height:      2040,
+		},
+		{
+			Name:        "notes.pdf",
+			ContentType: "application/pdf",
+			URL:         "https://chat.google.com/api/get_attachment_url?attachment_token=tok2",
+		},
+	})
+	if len(files) != 2 {
+		t.Fatalf("expected 2 files, got %d", len(files))
+	}
+
+	assert.Equal(t, 1536, files[0].Width)
+	assert.Equal(t, 2040, files[0].Height)
+	assert.Equal(t, 0, files[1].Width)
+	assert.Equal(t, 0, files[1].Height)
+}
