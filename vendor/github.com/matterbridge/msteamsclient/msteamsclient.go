@@ -63,6 +63,7 @@ type UsersCache struct {
 	joinedChannels      map[string]struct{}
 	channelLastViewedAt map[string]int64
 	presences           map[string]*Presence
+	presenceFetched     map[string]int64
 	lastUpdated         atomic.Int64
 }
 
@@ -76,6 +77,7 @@ func newUsersCache() *UsersCache {
 		joinedChannels:      make(map[string]struct{}),
 		channelLastViewedAt: make(map[string]int64),
 		presences:           make(map[string]*Presence),
+		presenceFetched:     make(map[string]int64),
 	}
 }
 
@@ -411,6 +413,16 @@ func (c *Client) userAgent() string {
 // doJSON performs an authenticated HTTP request with JSON payload/response,
 // honoring HTTP 429 Retry-After and single-flight 401 token refresh.
 func (c *Client) doJSON(ctx context.Context, method, rawURL string, kind authKind, scope string, reqBody, out any) error {
+	return c.doJSONWithRetries(ctx, method, rawURL, kind, scope, reqBody, out, maxHTTPRetries)
+}
+
+// doJSONOnce performs a single HTTP attempt with one-shot 401 token refresh,
+// failing fast on transient errors for latency-sensitive paths like WHOIS.
+func (c *Client) doJSONOnce(ctx context.Context, method, rawURL string, kind authKind, scope string, reqBody, out any) error {
+	return c.doJSONWithRetries(ctx, method, rawURL, kind, scope, reqBody, out, 0)
+}
+
+func (c *Client) doJSONWithRetries(ctx context.Context, method, rawURL string, kind authKind, scope string, reqBody, out any, maxRetries int) error {
 	var bodyBytes []byte
 
 	if reqBody != nil {
@@ -422,10 +434,10 @@ func (c *Client) doJSON(ctx context.Context, method, rawURL string, kind authKin
 		}
 	}
 
-	for attempt := range maxHTTPRetries + 1 {
+	for attempt := 0; ; attempt++ {
 		respBytes, status, retryAfter, err := c.doRawOnce(ctx, method, rawURL, kind, scope, bodyBytes)
 
-		retry, retryErr := c.shouldRetryHTTP(ctx, method, rawURL, kind, scope, attempt, status, retryAfter, err)
+		retry, retryErr := c.shouldRetryHTTP(ctx, method, rawURL, kind, scope, attempt, maxRetries, status, retryAfter, err)
 		if retryErr != nil {
 			return retryErr
 		}
@@ -447,27 +459,25 @@ func (c *Client) doJSON(ctx context.Context, method, rawURL string, kind authKin
 
 		return nil
 	}
-
-	return errors.New("msteamsclient: request exceeded retry limit")
 }
 
-func (c *Client) shouldRetryHTTP(ctx context.Context, method, rawURL string, kind authKind, scope string, attempt, status int, retryAfter time.Duration, reqErr error) (bool, error) {
+func (c *Client) shouldRetryHTTP(ctx context.Context, method, rawURL string, kind authKind, scope string, attempt, maxRetries, status int, retryAfter time.Duration, reqErr error) (bool, error) {
 	if reqErr != nil {
-		return c.handleRequestError(ctx, method, rawURL, kind, scope, attempt, reqErr)
+		return c.handleRequestError(ctx, method, rawURL, kind, scope, attempt, maxRetries, reqErr)
 	}
 
 	switch {
 	case status == http.StatusUnauthorized && attempt == 0:
 		return c.handleHTTPUnauthorized(ctx, kind, scope)
-	case status == http.StatusTooManyRequests && attempt < maxHTTPRetries:
+	case status == http.StatusTooManyRequests && attempt < maxRetries:
 		c.logger.Warnf("Rate limited (429) on %s %s, waiting %s (attempt %d/%d)",
-			method, sanitizeURLForErr(rawURL), retryAfter, attempt+1, maxHTTPRetries)
+			method, sanitizeURLForErr(rawURL), retryAfter, attempt+1, maxRetries)
 
 		return true, sleepContext(ctx, retryAfter)
-	case status >= http.StatusInternalServerError && attempt < maxHTTPRetries:
+	case status >= http.StatusInternalServerError && attempt < maxRetries:
 		backoff := time.Duration(attempt+1) * time.Second
 		c.logger.Warnf("Transient error %d on %s %s, backing off: %s (attempt %d/%d)",
-			status, method, sanitizeURLForErr(rawURL), backoff, attempt+1, maxHTTPRetries)
+			status, method, sanitizeURLForErr(rawURL), backoff, attempt+1, maxRetries)
 
 		return true, sleepContext(ctx, backoff)
 	default:
@@ -475,18 +485,18 @@ func (c *Client) shouldRetryHTTP(ctx context.Context, method, rawURL string, kin
 	}
 }
 
-func (c *Client) handleRequestError(ctx context.Context, method, rawURL string, kind authKind, scope string, attempt int, reqErr error) (bool, error) {
+func (c *Client) handleRequestError(ctx context.Context, method, rawURL string, kind authKind, scope string, attempt, maxRetries int, reqErr error) (bool, error) {
 	if errors.Is(reqErr, ErrAuthExpired) {
 		return false, c.handleAuthExpiredError(kind, scope, reqErr)
 	}
 
-	if errors.Is(reqErr, errNoRefreshToken) || ctx.Err() != nil || attempt >= maxHTTPRetries {
+	if errors.Is(reqErr, errNoRefreshToken) || ctx.Err() != nil || attempt >= maxRetries {
 		return false, reqErr
 	}
 
 	backoff := time.Duration(attempt+1) * time.Second
 	c.logger.Warnf("Network error on %s %s (%v), backing off: %s (attempt %d/%d)",
-		method, sanitizeURLForErr(rawURL), reqErr, backoff, attempt+1, maxHTTPRetries)
+		method, sanitizeURLForErr(rawURL), reqErr, backoff, attempt+1, maxRetries)
 
 	return true, sleepContext(ctx, backoff)
 }
