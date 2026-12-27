@@ -884,6 +884,49 @@ func (c *Client) GetChannelCount() int {
 	return len(c.Users.conversations)
 }
 
+// GetUserChannelIDs returns the IDs of cached visible non-DM conversations
+// containing userID without cloning Conversation structs or member slices.
+func (c *Client) GetUserChannelIDs(userID string) []string {
+	if c == nil || c.Users == nil || userID == "" {
+		return nil
+	}
+
+	isSelf := userID == c.selfUserID()
+
+	c.Users.mu.RLock()
+	defer c.Users.mu.RUnlock()
+
+	var out []string
+
+	for convID, conv := range c.Users.conversations {
+		if conv == nil || conv.IsHidden || conv.Type == ConversationDM || conv.Type == ConversationSelfNote {
+			continue
+		}
+
+		if isSelf {
+			if _, ok := c.Users.joinedChannels[convID]; ok {
+				out = append(out, convID)
+			}
+
+			continue
+		}
+
+		if members, ok := c.Users.channelMembers[convID]; ok {
+			if _, present := members[userID]; present {
+				out = append(out, convID)
+			}
+
+			continue
+		}
+
+		if slices.Contains(conv.Members, userID) {
+			out = append(out, convID)
+		}
+	}
+
+	return out
+}
+
 // IsChannelMember reports whether userID is cached as a member of convID.
 // For the authenticated user, membership is backed directly by joinedChannels
 // so checks stay O(1) and accurate even before full Space rosters are fetched

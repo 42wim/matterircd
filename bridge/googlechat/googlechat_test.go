@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/42wim/matterircd/bridge"
 	"github.com/42wim/matterircd/config"
@@ -746,4 +747,139 @@ func TestGoogleChatAttachmentsToBridgeFilesDimensions(t *testing.T) {
 	assert.Equal(t, 2040, files[0].Height)
 	assert.Equal(t, 0, files[1].Width)
 	assert.Equal(t, 0, files[1].Height)
+}
+
+func TestGoogleChatWhoisParity(t *testing.T) {
+	cfg := loadTestGoogleChatConfig(t, "[googlechat]\nDirectoryURL = \"https://dir.example.org/{nick}?email={email}&first={firstname}&last={lastname}\"\n")
+
+	gc := googlechatclient.New(googlechatclient.Credentials{})
+	_ = gc.Logout(t.Context())
+
+	gc.User = &googlechatclient.User{
+		ID:             "u-me",
+		DisplayName:    "Me",
+		OrganizationID: "org-1",
+	}
+	gc.CacheUser(gc.User)
+	gc.CacheUser(&googlechatclient.User{
+		ID:             "u-alice",
+		DisplayName:    "Alice Smith",
+		FirstName:      "Alice",
+		LastName:       "Smith",
+		Email:          "alice@example.org",
+		AvatarURL:      "https://example.org/alice.png",
+		OrganizationID: "org-1",
+	})
+	gc.CacheUser(&googlechatclient.User{
+		ID:             "u-ext-org",
+		DisplayName:    "Partner Org",
+		Email:          "partner@other.org",
+		OrganizationID: "org-2",
+	})
+	gc.CacheUser(&googlechatclient.User{
+		ID:          "u-consumer",
+		DisplayName: "Gmail User",
+		Email:       "user@gmail.com",
+		IsConsumer:  true,
+	})
+	gc.CacheUser(&googlechatclient.User{
+		ID:          "u-bot",
+		DisplayName: "Chat Bot",
+		Email:       "bot@example.org",
+		AvatarURL:   "https://example.org/bot.png",
+		IsBot:       true,
+	})
+
+	g := &GoogleChat{
+		gc:       gc,
+		cfg:      cfg,
+		ctx:      t.Context(),
+		chanByID: map[string]string{"space/AAA": "general"},
+		idByChan: map[string]string{"general": "space/AAA"},
+		nickByID: map[string]string{"u-alice": "alice", "u-ext-org": "partner", "u-consumer": "gmail", "u-bot": "chatbot"},
+		idByNick: make(map[string]string),
+	}
+
+	// Nil-client safety guards across WHOIS methods.
+	var gNil GoogleChat
+
+	nilStatus, err := gNil.StatusUser(t.Context(), "u-alice")
+	if err != nil {
+		t.Fatalf("StatusUser(nil client) error: %v", err)
+	}
+
+	assert.Empty(t, nilStatus)
+	assert.Equal(t, bridge.UserDetails{}, gNil.UserDetails(t.Context(), "u-alice"))
+
+	nilChs, err := gNil.GetUserChannels(t.Context(), "u-alice")
+	if err != nil {
+		t.Fatalf("GetUserChannels(nil client) error: %v", err)
+	}
+
+	assert.Empty(t, nilChs)
+
+	emptyStatus, err := g.StatusUser(t.Context(), "")
+	if err != nil {
+		t.Fatalf("StatusUser(empty) error: %v", err)
+	}
+
+	assert.Empty(t, emptyStatus)
+	assert.Equal(t, bridge.UserDetails{}, g.UserDetails(t.Context(), ""))
+
+	emptyChs, err := g.GetUserChannels(t.Context(), "")
+	if err != nil {
+		t.Fatalf("GetUserChannels(empty) error: %v", err)
+	}
+
+	assert.Empty(t, emptyChs)
+
+	aliceChs, err := g.GetUserChannels(t.Context(), "u-alice")
+	if err != nil {
+		t.Fatalf("GetUserChannels(alice) error: %v", err)
+	}
+
+	assert.Empty(t, aliceChs)
+
+	// Same-org Workspace user expands DirectoryURL, sets Email and Photo, and has IsBot=false.
+	dAlice := g.UserDetails(t.Context(), "u-alice")
+	assert.False(t, dAlice.IsBot)
+	assert.Equal(t, "alice@example.org", dAlice.Email)
+	assert.Equal(t, "https://example.org/alice.png", dAlice.Photo)
+	assert.Equal(t, "https://dir.example.org/alice?email=alice%40example.org&first=Alice&last=Smith", dAlice.Directory)
+
+	// External-org and consumer users suppress DirectoryURL.
+	assert.Empty(t, g.UserDetails(t.Context(), "u-ext-org").Directory)
+	assert.Empty(t, g.UserDetails(t.Context(), "u-consumer").Directory)
+
+	// Bots set IsBot=true and suppress DirectoryURL and Email while retaining Photo.
+	dBot := g.UserDetails(t.Context(), "u-bot")
+	assert.True(t, dBot.IsBot)
+	assert.Empty(t, dBot.Directory)
+	assert.Empty(t, dBot.Email)
+	assert.Equal(t, "https://example.org/bot.png", dBot.Photo)
+
+	// verifiedLastOnline omits unverified/stale non-online timestamps and formats verified ones.
+	now := time.Now()
+	staleActivity := now.Add(-time.Hour).Unix()
+
+	assert.Empty(t, verifiedLastOnline("u-alice", "away", staleActivity, 0, now))
+	assert.Empty(t, verifiedLastOnline("u-alice", "away", staleActivity, now.Add(-10*time.Minute).Unix(), now))
+	assert.Empty(t, verifiedLastOnline("u-alice", "away", now.Add(-5*time.Minute).Unix(), now.Add(-30*time.Second).Unix(), now))
+	assert.Contains(t, verifiedLastOnline("u-alice", "away", staleActivity, now.Add(-30*time.Second).Unix(), now), "Last online ")
+	assert.Contains(t, verifiedLastOnline("u-alice", "online", staleActivity, 0, now), "Last activity ")
+
+	// formatGoogleChatStatusNote delegates to utils.FormatCustomStatus for active vs expired notes.
+	expFuture := now.Add(2 * time.Hour)
+	formatted := formatGoogleChatStatusNote(&googlechatclient.Presence{
+		CustomEmoji:           "🍽️",
+		CustomStatus:          "Lunch",
+		CustomStatusExpiresAt: expFuture.UnixMilli(),
+	}, now)
+	assert.Contains(t, formatted, "🍽️ Lunch (Until ")
+
+	expired := formatGoogleChatStatusNote(&googlechatclient.Presence{
+		CustomStatus:          "Expired",
+		CustomStatusExpiresAt: now.Add(-time.Minute).UnixMilli(),
+	}, now)
+	assert.Empty(t, expired)
 }

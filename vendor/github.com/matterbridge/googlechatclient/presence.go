@@ -56,7 +56,7 @@ func (c *Client) ensureAPIKeys(ctx context.Context) (string, []string, error) {
 	return pinned, candidates, nil
 }
 
-func (c *Client) fetchAssistivePresences(ctx context.Context, userIDs []string) (map[string]*assistivePresence, error) {
+func (c *Client) fetchAssistivePresences(ctx context.Context, userIDs []string, singleAttempt bool) (map[string]*assistivePresence, error) {
 	if len(userIDs) == 0 {
 		return map[string]*assistivePresence{}, nil
 	}
@@ -64,6 +64,11 @@ func (c *Client) fetchAssistivePresences(ctx context.Context, userIDs []string) 
 	pinned, candidates, err := c.ensureAPIKeys(ctx)
 	if err != nil {
 		return nil, err
+	}
+
+	maxRetries := maxAPIRetries
+	if singleAttempt {
+		maxRetries = 0
 	}
 
 	out := make(map[string]*assistivePresence, len(userIDs))
@@ -74,7 +79,7 @@ func (c *Client) fetchAssistivePresences(ctx context.Context, userIDs []string) 
 			return out, encErr
 		}
 
-		respBytes, usedKey, callErr := c.doAssistiveFeaturesWithKeys(ctx, pinned, candidates, reqBody)
+		respBytes, usedKey, callErr := c.doAssistiveFeaturesWithKeys(ctx, pinned, candidates, reqBody, maxRetries)
 		if callErr != nil {
 			return out, callErr
 		}
@@ -93,11 +98,11 @@ func (c *Client) fetchAssistivePresences(ctx context.Context, userIDs []string) 
 	return out, nil
 }
 
-func (c *Client) doAssistiveFeaturesWithKeys(ctx context.Context, pinned string, candidates []string, reqBody []byte) ([]byte, string, error) {
+func (c *Client) doAssistiveFeaturesWithKeys(ctx context.Context, pinned string, candidates []string, reqBody []byte, maxRetries int) ([]byte, string, error) {
 	var lastErr error
 
 	if pinned != "" {
-		resp, err := c.doAssistiveFeatures(ctx, pinned, reqBody)
+		resp, err := c.doAssistiveFeatures(ctx, pinned, reqBody, maxRetries)
 		if err == nil {
 			return resp, pinned, nil
 		}
@@ -113,7 +118,7 @@ func (c *Client) doAssistiveFeaturesWithKeys(ctx context.Context, pinned string,
 			continue
 		}
 
-		resp, err := c.doAssistiveFeatures(ctx, key, reqBody)
+		resp, err := c.doAssistiveFeatures(ctx, key, reqBody, maxRetries)
 		if err == nil {
 			return resp, key, nil
 		}
@@ -148,7 +153,7 @@ func encodeAssistiveFeaturesRequest(userIDs []string) ([]byte, error) {
 	return json.Marshal(payload)
 }
 
-func (c *Client) doAssistiveFeatures(ctx context.Context, apiKey string, reqBody []byte) ([]byte, error) {
+func (c *Client) doAssistiveFeatures(ctx context.Context, apiKey string, reqBody []byte, maxRetries int) ([]byte, error) {
 	if c.sessionExpired.Load() {
 		return nil, ErrAuthExpired
 	}
@@ -163,15 +168,7 @@ func (c *Client) doAssistiveFeatures(ctx context.Context, apiKey string, reqBody
 			return nil, fmt.Errorf("%w: HTTP %d: %s", errWrongProjectAPIKey, status, truncateBody(respBytes))
 		}
 
-		var resp *http.Response
-		if status > 0 {
-			resp = &http.Response{
-				StatusCode: status,
-				Header:     header,
-			}
-		}
-
-		shouldRetry, retryErr := c.HandleRetry(ctx, assistiveFeatureOp, err, attempt, maxAPIRetries, resp)
+		shouldRetry, retryErr := c.retryAPICall(ctx, assistiveFeatureOp, err, attempt, maxRetries, status, header)
 		if retryErr != nil {
 			return nil, retryErr
 		}

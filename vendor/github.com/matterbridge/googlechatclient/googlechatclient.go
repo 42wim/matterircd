@@ -57,6 +57,7 @@ type UsersCache struct {
 	membersSynced       map[string]struct{}
 	channelLastViewedAt map[string]int64
 	presences           map[string]*Presence
+	presenceFetched     map[string]int64
 	lastActivity        map[string]int64
 	lastUpdated         atomic.Int64
 }
@@ -72,6 +73,7 @@ func newUsersCache() *UsersCache {
 		membersSynced:       make(map[string]struct{}),
 		channelLastViewedAt: make(map[string]int64),
 		presences:           make(map[string]*Presence),
+		presenceFetched:     make(map[string]int64),
 		lastActivity:        make(map[string]int64),
 	}
 }
@@ -606,6 +608,41 @@ func (c *Client) handleUnauthorizedRetry(ctx context.Context, name string, curre
 }
 
 func (c *Client) doProto(ctx context.Context, endpoint string, reqBytes []byte) ([]byte, error) {
+	return c.doProtoWithRetries(ctx, endpoint, reqBytes, maxAPIRetries)
+}
+
+// doProtoSingleAttempt performs a single protobuf RPC attempt with one-shot
+// 401/403 session refresh, failing fast on transient errors for latency-sensitive
+// paths such as on-demand WHOIS lookups.
+func (c *Client) doProtoSingleAttempt(ctx context.Context, endpoint string, reqBytes []byte) ([]byte, error) {
+	return c.doProtoWithRetries(ctx, endpoint, reqBytes, 0)
+}
+
+func (c *Client) retryAPICall(ctx context.Context, opName string, err error, attempt, maxRetries, status int, header http.Header) (bool, error) {
+	if c.IsAborted(ctx) {
+		if ctx != nil && ctx.Err() != nil {
+			return false, ctx.Err()
+		}
+
+		return false, context.Canceled
+	}
+
+	var resp *http.Response
+	if status > 0 {
+		resp = &http.Response{
+			StatusCode: status,
+			Header:     header,
+		}
+	}
+
+	if err == nil && isAuthHTTPResponse(resp) && attempt == 0 {
+		return c.handleUnauthorizedRetry(ctx, opName, attempt, status)
+	}
+
+	return c.HandleRetry(ctx, opName, err, attempt, maxRetries, resp)
+}
+
+func (c *Client) doProtoWithRetries(ctx context.Context, endpoint string, reqBytes []byte, maxRetries int) ([]byte, error) {
 	if c.sessionExpired.Load() {
 		return nil, ErrAuthExpired
 	}
@@ -620,15 +657,7 @@ func (c *Client) doProto(ctx context.Context, endpoint string, reqBytes []byte) 
 			return respBytes, nil
 		}
 
-		var resp *http.Response
-		if status > 0 {
-			resp = &http.Response{
-				StatusCode: status,
-				Header:     header,
-			}
-		}
-
-		shouldRetry, retryErr := c.HandleRetry(ctx, opName, err, attempt, maxAPIRetries, resp)
+		shouldRetry, retryErr := c.retryAPICall(ctx, opName, err, attempt, maxRetries, status, header)
 		if retryErr != nil {
 			return nil, retryErr
 		}

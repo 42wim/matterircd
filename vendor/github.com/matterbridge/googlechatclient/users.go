@@ -14,6 +14,7 @@ const (
 	memberBatchSize        = 50
 	presenceCacheTTL       = 2 * time.Minute
 	freshStatusMinInterval = 30 * time.Second
+	presenceFetchTimeout   = 3 * time.Second
 	activeThreshold        = 20 * time.Minute
 	maintainPresenceEvery  = time.Minute
 	defaultDndHours        = 24
@@ -155,8 +156,22 @@ func (c *Client) GetUserByEmail(email string) *User {
 	return nil
 }
 
+// ResolveUsersOnce resolves user profiles via get_members with a 3s timeout
+// and single-attempt fast-fail (one-shot 401/403 refresh, no transient retry
+// backoff), for latency-sensitive paths such as on-demand WHOIS lookups.
+func (c *Client) ResolveUsersOnce(ctx context.Context, ids []string) (map[string]*User, error) {
+	fetchCtx, cancel := context.WithTimeout(ctx, presenceFetchTimeout)
+	defer cancel()
+
+	return c.resolveUsers(fetchCtx, ids, true)
+}
+
 // ResolveUsers batch-fetches missing user profiles via get_members.
 func (c *Client) ResolveUsers(ctx context.Context, ids []string) (map[string]*User, error) {
+	return c.resolveUsers(ctx, ids, false)
+}
+
+func (c *Client) resolveUsers(ctx context.Context, ids []string, singleAttempt bool) (map[string]*User, error) {
 	result := make(map[string]*User, len(ids))
 
 	var missing []string
@@ -172,7 +187,17 @@ func (c *Client) ResolveUsers(ctx context.Context, ids []string) (map[string]*Us
 	}
 
 	for chunk := range slices.Chunk(missing, memberBatchSize) {
-		respBytes, err := c.doProto(ctx, "get_members", encodeGetMembersRequest(chunk))
+		var (
+			respBytes []byte
+			err       error
+		)
+
+		if singleAttempt {
+			respBytes, err = c.doProtoSingleAttempt(ctx, "get_members", encodeGetMembersRequest(chunk))
+		} else {
+			respBytes, err = c.doProto(ctx, "get_members", encodeGetMembersRequest(chunk))
+		}
+
 		if err != nil {
 			return result, fmt.Errorf("googlechatclient: get_members: %w", err)
 		}
@@ -253,44 +278,162 @@ func (c *Client) cachedPresence(userID string, ttl time.Duration) *Presence {
 	return &cp
 }
 
-// GetPresenceFresh queries get_user_presence directly unless the user's cached
-// presence was fetched within freshStatusMinInterval (30s, matching matterclient).
+// StatusVerifiedAt returns the unix timestamp (seconds) when userID's presence
+// was last confirmed by Google Chat (a successful get_user_presence,
+// get_self_user_status, or live user-status event), or 0 if unknown.
+func (c *Client) StatusVerifiedAt(userID string) int64 {
+	if c == nil || c.Users == nil || userID == "" {
+		return 0
+	}
+
+	c.Users.mu.RLock()
+	defer c.Users.mu.RUnlock()
+
+	if p := c.Users.presences[userID]; p != nil {
+		return p.VerifiedAt
+	}
+
+	return 0
+}
+
+func (c *Client) cachedPresenceCopy(userID string) *Presence {
+	c.Users.mu.RLock()
+	defer c.Users.mu.RUnlock()
+
+	if p := c.Users.presences[userID]; p != nil {
+		cp := *p
+
+		return &cp
+	}
+
+	return nil
+}
+
+func (c *Client) reserveFreshPresenceFetch(userID string) (int64, *Presence, bool) {
+	c.Users.mu.Lock()
+	defer c.Users.mu.Unlock()
+
+	var cachedCopy *Presence
+
+	if cached := c.Users.presences[userID]; cached != nil {
+		cp := *cached
+		cachedCopy = &cp
+	}
+
+	lastREST := c.Users.presenceFetched[userID]
+	if cachedCopy != nil && lastREST > 0 && time.Since(time.Unix(0, lastREST)) <= freshStatusMinInterval {
+		return 0, cachedCopy, true
+	}
+
+	if c.Users.presenceFetched == nil {
+		c.Users.presenceFetched = make(map[string]int64)
+	}
+
+	reservedAt := time.Now().UnixNano()
+	if reservedAt <= lastREST {
+		reservedAt = lastREST + 1
+	}
+
+	c.Users.presenceFetched[userID] = reservedAt
+
+	return reservedAt, cachedCopy, false
+}
+
+func (c *Client) releaseFreshPresenceReservation(userID string, reservedAt int64) {
+	c.Users.mu.Lock()
+	if c.Users.presenceFetched[userID] == reservedAt {
+		delete(c.Users.presenceFetched, userID)
+	}
+	c.Users.mu.Unlock()
+}
+
+func (c *Client) tryFreshSelfPresence(ctx, fetchCtx context.Context, userID string, reservedAt int64) (*Presence, bool, error) {
+	p, err := c.fetchSelfPresence(fetchCtx)
+	if err == nil && p != nil {
+		return p, true, nil
+	}
+
+	if ctx.Err() == nil {
+		return nil, false, nil
+	}
+
+	c.releaseFreshPresenceReservation(userID, reservedAt)
+
+	if fallback := c.cachedPresenceCopy(userID); fallback != nil {
+		return fallback, true, nil
+	}
+
+	return nil, true, ctx.Err()
+}
+
+// GetPresenceFresh queries get_user_presence directly (bounded by
+// presenceFetchTimeout and lock-reserved per user for freshStatusMinInterval,
+// matching matterclient.GetStatusFresh), falling back to cached presence on error.
 func (c *Client) GetPresenceFresh(ctx context.Context, userID string) (*Presence, error) {
-	if userID == "" {
+	if c == nil || c.Users == nil || userID == "" {
 		return nil, errors.New("googlechatclient: empty user ID")
 	}
 
-	if p := c.cachedPresence(userID, freshStatusMinInterval); p != nil {
-		return p, nil
+	if ctx.Err() != nil {
+		if cached := c.cachedPresenceCopy(userID); cached != nil {
+			return cached, nil
+		}
+
+		return nil, ctx.Err()
 	}
 
+	reservedAt, cached, useCache := c.reserveFreshPresenceFetch(userID)
+	if useCache {
+		return cached, nil
+	}
+
+	fetchCtx, cancel := context.WithTimeout(ctx, presenceFetchTimeout)
+	defer cancel()
+
 	if userID == c.selfUserID() {
-		p, err := c.fetchSelfPresence(ctx)
-		if err == nil && p != nil {
-			return p, nil
+		p, handled, err := c.tryFreshSelfPresence(ctx, fetchCtx, userID, reservedAt)
+		if handled {
+			return p, err
 		}
 	}
 
-	res, err := c.GetPresences(ctx, []string{userID})
+	res, err := c.getPresencesWithMode(fetchCtx, []string{userID}, true)
 	if err != nil {
+		if cached == nil || ctx.Err() != nil {
+			c.releaseFreshPresenceReservation(userID, reservedAt)
+		}
+
+		if fallback := c.cachedPresenceCopy(userID); fallback != nil {
+			return fallback, nil
+		}
+
 		return nil, err
 	}
 
-	p := res[userID]
-	if p == nil {
-		return &Presence{
-			UserID:       userID,
-			Availability: statusOffline,
-			UpdatedAt:    time.Now().UnixMilli(),
-		}, nil
+	if p := res[userID]; p != nil {
+		return p, nil
 	}
 
-	return p, nil
+	if fallback := c.cachedPresenceCopy(userID); fallback != nil {
+		return fallback, nil
+	}
+
+	c.releaseFreshPresenceReservation(userID, reservedAt)
+
+	return &Presence{
+		UserID:       userID,
+		Availability: statusOffline,
+		UpdatedAt:    time.Now().UnixMilli(),
+	}, nil
 }
 
 // GetPresences batch-queries user presence via get_user_presence and enriches
 // unknown results via PeopleStack GetAssistiveFeatures (and recent activity).
 func (c *Client) GetPresences(ctx context.Context, userIDs []string) (map[string]*Presence, error) {
+	return c.getPresencesWithMode(ctx, userIDs, false)
+}
+
+func (c *Client) getPresencesWithMode(ctx context.Context, userIDs []string, singleAttempt bool) (map[string]*Presence, error) {
 	unique := dedupStrings(userIDs)
 	out := make(map[string]*Presence, len(unique))
 	myID := c.selfUserID()
@@ -298,7 +441,17 @@ func (c *Client) GetPresences(ctx context.Context, userIDs []string) (map[string
 	var unknownIDs []string
 
 	for chunk := range slices.Chunk(unique, presenceBatchSize) {
-		respBytes, err := c.doProto(ctx, "get_user_presence", encodeGetUserPresenceRequest(chunk))
+		var (
+			respBytes []byte
+			err       error
+		)
+
+		if singleAttempt {
+			respBytes, err = c.doProtoSingleAttempt(ctx, "get_user_presence", encodeGetUserPresenceRequest(chunk))
+		} else {
+			respBytes, err = c.doProto(ctx, "get_user_presence", encodeGetUserPresenceRequest(chunk))
+		}
+
 		if err != nil {
 			return out, fmt.Errorf("googlechatclient: get_user_presence: %w", err)
 		}
@@ -324,17 +477,17 @@ func (c *Client) GetPresences(ctx context.Context, userIDs []string) (map[string
 		}
 	}
 
-	c.enrichUnknownPresences(ctx, unknownIDs, out)
+	c.enrichUnknownPresences(ctx, unknownIDs, out, singleAttempt)
 
 	return out, nil
 }
 
-func (c *Client) enrichUnknownPresences(ctx context.Context, unknownIDs []string, out map[string]*Presence) {
+func (c *Client) enrichUnknownPresences(ctx context.Context, unknownIDs []string, out map[string]*Presence, singleAttempt bool) {
 	if len(unknownIDs) == 0 {
 		return
 	}
 
-	assistive, err := c.fetchAssistivePresences(ctx, unknownIDs)
+	assistive, err := c.fetchAssistivePresences(ctx, unknownIDs, singleAttempt)
 	if err != nil {
 		c.logger.Debugf("GetAssistiveFeatures presence lookup failed: %v", err)
 	}
@@ -357,6 +510,8 @@ func (c *Client) enrichUnknownPresences(ctx context.Context, unknownIDs []string
 			if ap.DND {
 				p.DND = true
 			}
+		} else if err != nil {
+			p.VerifiedAt = 0
 		}
 
 		if p.Availability == statusOffline && !p.DND && c.isRecentlyActive(uid) {
@@ -445,6 +600,22 @@ func (c *Client) maintainPresence(ctx context.Context) {
 	}
 }
 
+func shouldExpirePresence(p *Presence, now time.Time, cutoff, nowMs int64) bool {
+	if p == nil || p.Availability != statusOnline || p.DND {
+		return false
+	}
+
+	if p.LastActivityAt <= 0 || p.LastActivityAt >= cutoff {
+		return false
+	}
+
+	if p.ActiveUntil > 0 && p.ActiveUntil >= nowMs {
+		return false
+	}
+
+	return p.VerifiedAt == 0 || now.Sub(time.Unix(p.VerifiedAt, 0)) > freshStatusMinInterval
+}
+
 func (c *Client) expirePresence(now time.Time) {
 	nowMs := now.UnixMilli()
 	cutoff := now.Add(-activeThreshold).UnixMilli()
@@ -467,17 +638,17 @@ func (c *Client) expirePresence(now time.Time) {
 
 		if _, ok := c.Users.users[userID]; !ok {
 			delete(c.Users.presences, userID)
+			delete(c.Users.presenceFetched, userID)
 
 			continue
 		}
 
-		if p == nil || p.Availability != statusOnline || p.DND {
-			continue
-		}
-
-		if p.LastActivityAt > 0 && p.LastActivityAt < cutoff && (p.ActiveUntil == 0 || p.ActiveUntil < nowMs) {
+		if shouldExpirePresence(p, now, cutoff, nowMs) {
 			p.Availability = statusOffline
 			p.UpdatedAt = nowMs
+			p.VerifiedAt = 0
+
+			delete(c.Users.presenceFetched, userID)
 
 			cp := *p
 			expired = append(expired, &cp)
@@ -709,6 +880,43 @@ func (c *Client) GetUserLastActivity(userID string) int64 {
 	return c.Users.lastActivity[userID]
 }
 
+// StatusNoteWithExpiry returns the base custom status text (emoji + message)
+// and optional UTC expiry timestamp from p without locale-specific formatting.
+func StatusNoteWithExpiry(p *Presence) (string, time.Time, bool) {
+	if p == nil {
+		return "", time.Time{}, false
+	}
+
+	emoji := strings.TrimSpace(p.CustomEmoji)
+	text := strings.TrimSpace(p.CustomStatus)
+
+	var base string
+
+	switch {
+	case emoji != "" && text != "":
+		base = emoji + " " + text
+	case text != "":
+		base = text
+	default:
+		base = emoji
+	}
+
+	if base == "" {
+		return "", time.Time{}, false
+	}
+
+	if p.CustomStatusExpiresAt <= 0 {
+		return base, time.Time{}, true
+	}
+
+	exp := time.UnixMilli(p.CustomStatusExpiresAt).UTC()
+	if !exp.After(time.Now()) {
+		return "", time.Time{}, false
+	}
+
+	return base, exp, true
+}
+
 // FormatStatusNote formats a Presence's non-expired custom emoji + status text,
 // appending "(Until ...)" when an expiry timestamp is set (matching matterclient/msteamsclient).
 func FormatStatusNote(p *Presence) string {
@@ -817,7 +1025,7 @@ func isDeletedUserPlaceholder(displayName, email string) bool {
 }
 
 func (c *Client) fetchSelfPresence(ctx context.Context) (*Presence, error) {
-	respBytes, err := c.doProto(ctx, "get_self_user_status", encodeGetSelfUserStatusRequest())
+	respBytes, err := c.doProtoSingleAttempt(ctx, "get_self_user_status", encodeGetSelfUserStatusRequest())
 	if err != nil {
 		return nil, fmt.Errorf("googlechatclient: get_self_user_status: %w", err)
 	}
@@ -880,12 +1088,14 @@ func (c *Client) protoPresenceToPresence(pp *protoUserPresence) *Presence {
 		avail = statusOnline
 	}
 
+	now := time.Now()
 	p := &Presence{
 		UserID:       pp.UserID,
 		Availability: avail,
 		DND:          pp.DND,
 		ActiveUntil:  usecToMillis(pp.ActiveUntilUsec),
-		UpdatedAt:    time.Now().UnixMilli(),
+		UpdatedAt:    now.UnixMilli(),
+		VerifiedAt:   now.Unix(),
 	}
 
 	if pp.Status != nil {
@@ -959,11 +1169,13 @@ func (c *Client) applyUserStatusUpdate(st *protoUserStatus) *Presence {
 		}
 	}
 
+	now := time.Now()
 	p.DND = st.DND
 	p.CustomEmoji = strings.TrimSpace(st.CustomEmoji)
 	p.CustomStatus = strings.TrimSpace(st.CustomText)
 	p.CustomStatusExpiresAt = usecToMillis(st.CustomExpiryUsec)
-	p.UpdatedAt = time.Now().UnixMilli()
+	p.UpdatedAt = now.UnixMilli()
+	p.VerifiedAt = now.Unix()
 
 	cp := p
 	c.Users.presences[st.UserID] = &cp
