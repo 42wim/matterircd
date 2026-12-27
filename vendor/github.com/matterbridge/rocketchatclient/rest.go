@@ -25,19 +25,21 @@ const (
 	// maxUserPrefetch caps full users.list background prefetching to avoid multi-hour
 	// crawls and oversized &users lists on massive public servers (mainly open.rocket.chat,
 	// which has 600k+ users and ~4.5s per 100-user page).
-	maxUserPrefetch     = 10000
-	userPrefetchWorkers = 4
-	maxRoomMemberPages  = 5
-	roomMemberTimeout   = 15 * time.Second
-	defaultHistoryCount = 20
-	historyPageLimit    = 100
-	maxHistoryPages     = 5
-	defaultSearchCount  = 20
-	meteorIDLen         = 17
-	base62Alphabet      = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
-	roomActionLeave     = "leave"
-	roomActionClose     = "close"
-	isoMillisLayout     = "2006-01-02T15:04:05.000Z"
+	maxUserPrefetch         = 10000
+	userPrefetchWorkers     = 4
+	maxRoomMemberPages      = 5
+	roomMemberTimeout       = 15 * time.Second
+	freshStatusMinInterval  = 30 * time.Second
+	freshStatusFetchTimeout = 3 * time.Second
+	defaultHistoryCount     = 20
+	historyPageLimit        = 100
+	maxHistoryPages         = 5
+	defaultSearchCount      = 20
+	meteorIDLen             = 17
+	base62Alphabet          = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+	roomActionLeave         = "leave"
+	roomActionClose         = "close"
+	isoMillisLayout         = "2006-01-02T15:04:05.000Z"
 )
 
 // APIError represents an error payload returned by the Rocket.Chat REST API.
@@ -213,9 +215,13 @@ func (c *Client) loginPassword(ctx context.Context, user, pass, code string) (*l
 }
 
 func (c *Client) fetchMe(ctx context.Context) (*User, error) {
+	return c.fetchMeWithMaxAttempts(ctx, maxAPIRetries)
+}
+
+func (c *Client) fetchMeWithMaxAttempts(ctx context.Context, maxAttempts int) (*User, error) {
 	var user User
 
-	err := c.doJSON(ctx, http.MethodGet, "/api/v1/me", nil, nil, &user, true)
+	err := c.doJSONWithMaxAttempts(ctx, http.MethodGet, "/api/v1/me", nil, nil, &user, true, maxAttempts)
 	if err != nil {
 		return nil, err
 	}
@@ -339,6 +345,112 @@ func (c *Client) CreateDM(ctx context.Context, username string) (*Room, error) {
 
 // GetUserInfo fetches a single user by userID or username and updates the cache.
 func (c *Client) GetUserInfo(ctx context.Context, userID, username string) (*User, error) {
+	return c.fetchUserInfoWithMaxAttempts(ctx, userID, username, maxAPIRetries)
+}
+
+// GetUserInfoFresh refreshes a user's profile and presence from the Rocket.Chat
+// REST API (rate-limited per user to freshStatusMinInterval and bounded by
+// freshStatusFetchTimeout, mirroring matterclient.GetStatusFresh), falling back
+// to any cached entry on error.
+func (c *Client) GetUserInfoFresh(ctx context.Context, userID string) (*User, error) {
+	if userID == "" {
+		return nil, errors.New("rocketchatclient: userID is required")
+	}
+
+	if ctx.Err() != nil {
+		if cached, ok := c.cache.user(userID); ok {
+			return cached, nil
+		}
+
+		return nil, ctx.Err()
+	}
+
+	cached, hasCached, shouldFetch := c.cache.reserveStatusFetch(userID, freshStatusMinInterval)
+	if !shouldFetch {
+		return cached, nil
+	}
+
+	fetchCtx, cancel := context.WithTimeout(ctx, freshStatusFetchTimeout)
+	defer cancel()
+
+	var (
+		u   *User
+		err error
+	)
+
+	if userID == c.UserID() {
+		u, err = c.refreshSelfUser(fetchCtx)
+	} else {
+		u, err = c.refreshPeerUser(fetchCtx, userID)
+	}
+
+	if err == nil && u != nil {
+		return u, nil
+	}
+
+	if hasCached {
+		if latest, ok := c.cache.user(userID); ok {
+			return latest, nil
+		}
+
+		return cached, nil
+	}
+
+	c.cache.clearStatusFetch(userID)
+
+	return nil, err
+}
+
+func (c *Client) refreshSelfUser(ctx context.Context) (*User, error) {
+	u, err := c.fetchMeWithMaxAttempts(ctx, 1)
+	if err != nil {
+		return nil, err
+	}
+
+	return c.storeFetchedUser(u), nil
+}
+
+func (c *Client) refreshPeerUser(ctx context.Context, userID string) (*User, error) {
+	u, err := c.fetchUserInfoWithMaxAttempts(ctx, userID, "", 1)
+	if err == nil {
+		return u, nil
+	}
+
+	apiErr, ok := errors.AsType[*APIError](err)
+	if ok && apiErr.StatusCode == http.StatusForbidden {
+		pu, pErr := c.fetchUserPresenceWithMaxAttempts(ctx, userID, 1)
+		if pErr == nil && pu != nil {
+			return pu, nil
+		}
+	}
+
+	return nil, err
+}
+
+func (c *Client) fetchUserPresenceWithMaxAttempts(ctx context.Context, userID string, maxAttempts int) (*User, error) {
+	query := url.Values{}
+	query.Set("ids", userID)
+
+	var resp struct {
+		Users   []User `json:"users"`
+		Success bool   `json:"success"`
+	}
+
+	err := c.doJSONWithMaxAttempts(ctx, http.MethodGet, "/api/v1/users.presence", query, nil, &resp, true, maxAttempts)
+	if err != nil {
+		return nil, err
+	}
+
+	for i := range resp.Users {
+		if resp.Users[i].ID == userID {
+			return c.storeFetchedUser(&resp.Users[i]), nil
+		}
+	}
+
+	return nil, errors.New("rocketchatclient: users.presence response missing user")
+}
+
+func (c *Client) fetchUserInfoWithMaxAttempts(ctx context.Context, userID, username string, maxAttempts int) (*User, error) {
 	query := url.Values{}
 	if userID != "" {
 		query.Set("userId", userID)
@@ -351,7 +463,7 @@ func (c *Client) GetUserInfo(ctx context.Context, userID, username string) (*Use
 		Success bool  `json:"success"`
 	}
 
-	err := c.doJSON(ctx, http.MethodGet, "/api/v1/users.info", query, nil, &resp, true)
+	err := c.doJSONWithMaxAttempts(ctx, http.MethodGet, "/api/v1/users.info", query, nil, &resp, true, maxAttempts)
 	if err != nil {
 		return nil, err
 	}
@@ -360,9 +472,19 @@ func (c *Client) GetUserInfo(ctx context.Context, userID, username string) (*Use
 		return nil, errors.New("rocketchatclient: users.info response missing user")
 	}
 
-	c.cache.upsertUser(resp.User)
+	return c.storeFetchedUser(resp.User), nil
+}
 
-	return resp.User, nil
+func (c *Client) storeFetchedUser(u *User) *User {
+	merged := c.cache.storeFetchedUser(u)
+
+	if u.ID != "" && u.ID == c.UserID() {
+		c.authMu.Lock()
+		c.me = cloneUser(merged)
+		c.authMu.Unlock()
+	}
+
+	return merged
 }
 
 // DownloadURL returns the authenticated download URL for an uploaded Rocket.Chat file.
@@ -1462,6 +1584,10 @@ func sortMessagesChronological(msgs []Message) {
 }
 
 func (c *Client) doJSON(ctx context.Context, method, endpoint string, query url.Values, reqBody, out any, authenticated bool) error {
+	return c.doJSONWithMaxAttempts(ctx, method, endpoint, query, reqBody, out, authenticated, maxAPIRetries)
+}
+
+func (c *Client) doJSONWithMaxAttempts(ctx context.Context, method, endpoint string, query url.Values, reqBody, out any, authenticated bool, maxAttempts int) error {
 	var bodyBytes []byte
 
 	if reqBody != nil {
@@ -1480,14 +1606,20 @@ func (c *Client) doJSON(ctx context.Context, method, endpoint string, query url.
 
 	reauthed := false
 
-	for attempt := range maxAPIRetries {
-		retryWait, err := c.doJSONAttempt(ctx, method, endpoint, target, bodyBytes, out, authenticated, attempt, &reauthed)
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		wasReauthed := reauthed
+
+		retryWait, err := c.doJSONAttempt(ctx, method, endpoint, target, bodyBytes, out, authenticated, attempt, maxAttempts, &reauthed)
 		if err == nil {
 			return nil
 		}
 
 		if retryWait <= 0 {
 			return err
+		}
+
+		if !wasReauthed && reauthed && attempt+1 >= maxAttempts {
+			maxAttempts++
 		}
 
 		errSleep := sleepContext(ctx, retryWait)
@@ -1527,7 +1659,7 @@ func (c *Client) buildJSONRequest(ctx context.Context, method, target string, bo
 	return req, nil
 }
 
-func (c *Client) doJSONAttempt(ctx context.Context, method, endpoint, target string, bodyBytes []byte, out any, authenticated bool, attempt int, reauthed *bool) (time.Duration, error) {
+func (c *Client) doJSONAttempt(ctx context.Context, method, endpoint, target string, bodyBytes []byte, out any, authenticated bool, attempt, maxAttempts int, reauthed *bool) (time.Duration, error) {
 	req, err := c.buildJSONRequest(ctx, method, target, bodyBytes, authenticated)
 	if err != nil {
 		return 0, err
@@ -1537,7 +1669,7 @@ func (c *Client) doJSONAttempt(ctx context.Context, method, endpoint, target str
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		if attempt+1 < maxAPIRetries && method == http.MethodGet && ctx.Err() == nil {
+		if attempt+1 < maxAttempts && method == http.MethodGet && ctx.Err() == nil {
 			return time.Duration(attempt+1) * time.Second, err
 		}
 
@@ -1551,18 +1683,18 @@ func (c *Client) doJSONAttempt(ctx context.Context, method, endpoint, target str
 		return 0, readErr
 	}
 
-	return c.handleJSONResponse(ctx, method, endpoint, resp, respBytes, out, authenticated, usedToken, attempt, reauthed)
+	return c.handleJSONResponse(ctx, method, endpoint, resp, respBytes, out, authenticated, usedToken, attempt, maxAttempts, reauthed)
 }
 
-func (c *Client) handleJSONResponse(ctx context.Context, method, endpoint string, resp *http.Response, respBytes []byte, out any, authenticated bool, usedToken string, attempt int, reauthed *bool) (time.Duration, error) {
-	if resp.StatusCode == http.StatusTooManyRequests && attempt+1 < maxAPIRetries {
+func (c *Client) handleJSONResponse(ctx context.Context, method, endpoint string, resp *http.Response, respBytes []byte, out any, authenticated bool, usedToken string, attempt, maxAttempts int, reauthed *bool) (time.Duration, error) {
+	if resp.StatusCode == http.StatusTooManyRequests && attempt+1 < maxAttempts {
 		wait := rateLimitWait(resp.Header)
 		c.logger.Warnf("%s %s rate-limited (429), retrying in %s", method, endpoint, wait.Round(time.Millisecond))
 
 		return wait, fmt.Errorf("rate limited (%d)", resp.StatusCode)
 	}
 
-	if resp.StatusCode >= http.StatusInternalServerError && attempt+1 < maxAPIRetries && method == http.MethodGet {
+	if resp.StatusCode >= http.StatusInternalServerError && attempt+1 < maxAttempts && method == http.MethodGet {
 		return time.Duration(attempt+1) * time.Second, fmt.Errorf("server error (%d)", resp.StatusCode)
 	}
 

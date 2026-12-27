@@ -2428,7 +2428,7 @@ func (c *Client) handleNotifyLogged(fields *ddpFields, emit bool) {
 		}
 
 		status := mapStatusCode(statusCode)
-		_, changed := c.cache.updateUserPresence(userID, username, status, statusText, hasStatusText)
+		changed := c.cache.updateUserPresence(userID, username, status, statusText, hasStatusText)
 
 		if emit && changed && c.handler != nil {
 			c.handler.OnPresence(userID, status)

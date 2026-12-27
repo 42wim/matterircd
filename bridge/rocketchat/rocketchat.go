@@ -2123,28 +2123,34 @@ func (r *RocketChat) GetUser(ctx context.Context, userID string) *bridge.UserInf
 	return r.toBridgeUser(u)
 }
 
+func splitDisplayName(name string) (string, string) {
+	trimmed := strings.TrimSpace(name)
+	if trimmed == "" {
+		return "", ""
+	}
+
+	first, rest, ok := strings.Cut(trimmed, " ")
+	if !ok {
+		return first, ""
+	}
+
+	return first, strings.TrimSpace(rest)
+}
+
 // UserDetails implements bridge.UserDetailer for on-demand WHOIS details.
 func (r *RocketChat) UserDetails(ctx context.Context, userID string) bridge.UserDetails {
 	if userID == "" || r.rc == nil {
 		return bridge.UserDetails{}
 	}
 
-	var u *rocketchatclient.User
-	if userID == r.rc.UserID() {
-		u = r.rc.Me()
-	}
+	u, err := r.rc.GetUserInfoFresh(ctx, userID)
+	if err != nil || u == nil {
+		if userID == r.rc.UserID() {
+			u = r.rc.Me()
+		}
 
-	if u == nil {
-		var ok bool
-
-		u, ok = r.rc.User(userID)
-		if !ok {
-			var err error
-
-			u, err = r.rc.GetUserInfo(ctx, userID, "")
-			if err != nil || u == nil {
-				return bridge.UserDetails{}
-			}
+		if u == nil {
+			return bridge.UserDetails{}
 		}
 	}
 
@@ -2162,14 +2168,17 @@ func (r *RocketChat) UserDetails(ctx context.Context, userID string) bridge.User
 	const botRole = "bot"
 
 	isBot := u.Type == botRole || slices.Contains(u.Roles, botRole)
+	details.IsBot = isBot
+
 	if !isBot {
 		email := ""
 		if len(u.Emails) > 0 {
 			email = u.Emails[0].Address
 		}
 
+		firstName, lastName := splitDisplayName(u.Name)
 		details.Email = email
-		details.Directory = utils.ExpandDirectoryURL(rcCfg.Bridge.DirectoryURL, nick, u.Username, email)
+		details.Directory = utils.ExpandDirectoryURL(rcCfg.Bridge.DirectoryURL, nick, u.Username, email, firstName, lastName)
 	}
 
 	return details
@@ -2457,7 +2466,7 @@ func (r *RocketChat) GetUserChannels(ctx context.Context, userID string) ([]stri
 			continue
 		}
 
-		if slices.Contains(room.UIDs, userID) {
+		if slices.Contains(room.UIDs, userID) || r.rc.RoomHasCachedMember(room.ID, userID) {
 			channels = append(channels, "#"+r.roomName(room))
 		}
 	}
@@ -2574,22 +2583,49 @@ func (r *RocketChat) IsDMChannelName(channelName string) bool {
 	return ok && r.isOneToOneDM(room)
 }
 
+func (r *RocketChat) verifiedLastActivity(userID, username, status string, now time.Time) int64 {
+	// The two reads aren't atomic: if the verification changed in between, a concurrent
+	// refresh replaced the activity, so treat the pair as unverified.
+	verified := r.rc.StatusVerifiedAt(userID)
+	// Presence activity is in milliseconds.
+	lastActivity := r.rc.GetUserLastActivity(userID) / 1000
+
+	// If the refresh failed, the cached value may be arbitrarily old, so omit
+	// it rather than show a misleading "Last online".
+	if status != rocketchatclient.StatusOnline && lastActivity > 0 {
+		if verified == 0 || verified != r.rc.StatusVerifiedAt(userID) || now.Unix()-verified > 5*60 {
+			logger.Debugf("StatusUser: User: %s (%s) omitting unverified lastOnline (%d, verified %d)", username, userID, lastActivity, verified)
+
+			return 0
+		}
+	}
+
+	return lastActivity
+}
+
 func (r *RocketChat) StatusUser(ctx context.Context, userID string) (string, error) {
-	u, ok := r.rc.User(userID)
-	if !ok || u.Status == "" {
+	if userID == "" || r.rc == nil {
+		return "", nil
+	}
+
+	u, err := r.rc.GetUserInfoFresh(ctx, userID)
+	if err != nil {
+		return "", err
+	}
+
+	if u == nil || u.Status == "" {
 		return rocketchatclient.StatusOffline, nil
 	}
 
 	prefix := u.Status
 	localTime := r.rc.GetUserLocalTime(userID)
-
-	// Presence activity is in milliseconds.
-	lastActivity := r.rc.GetUserLastActivity(userID) / 1000
+	now := time.Now()
+	lastActivity := r.verifiedLastActivity(userID, u.Username, prefix, now)
 
 	var lastOnline string
 
 	if lastActivity > 0 {
-		diff := max(0, time.Now().Unix()-lastActivity)
+		diff := max(0, now.Unix()-lastActivity)
 		if prefix == rocketchatclient.StatusOnline {
 			lastOnline = utils.FormatLastOnline(lastActivity, true)
 		} else if diff >= 20*60 {

@@ -558,3 +558,419 @@ func TestRoomMemberIDsEmptyRoomAndDeduplication(t *testing.T) {
 		t.Fatalf("expected deduplicated [u1 u2], got %v", ids)
 	}
 }
+
+func TestGetUserInfoFreshSelfRefresh(t *testing.T) {
+	var (
+		infoCalls atomic.Int32
+		meCalls   atomic.Int32
+	)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/users.info":
+			infoCalls.Add(1)
+			http.NotFound(w, r)
+		case "/api/v1/me":
+			meCalls.Add(1)
+			writeJSONResponse(t, w, http.StatusOK, map[string]any{
+				testFieldID:      "uMe",
+				"username":       "me",
+				"name":           "Me User",
+				"status":         StatusOnline,
+				"statusText":     "Available",
+				"emails":         []map[string]any{{"address": "me@example.com", "verified": true}},
+				testFieldSuccess: true,
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	c := newUnitClient(t, srv.URL, nil)
+	c.cache.upsertUser(&User{ID: "uMe", Username: "me", Name: "Me User", Status: StatusOffline})
+
+	me, err := c.GetUserInfoFresh(t.Context(), "uMe")
+	if err != nil {
+		t.Fatalf("GetUserInfoFresh(self) failed: %v", err)
+	}
+
+	if me.Status != StatusOnline || me.StatusText != "Available" {
+		t.Fatalf("unexpected self refresh: %+v", me)
+	}
+
+	if meCalls.Load() != 1 || infoCalls.Load() != 0 {
+		t.Fatalf("expected 1 /api/v1/me call and 0 users.info calls, got me=%d info=%d", meCalls.Load(), infoCalls.Load())
+	}
+
+	storedMe := c.Me()
+	if storedMe == nil || len(storedMe.Emails) != 1 || storedMe.Emails[0].Address != "me@example.com" {
+		t.Fatalf("expected Me() updated with email, got %+v", storedMe)
+	}
+
+	// Partial bulk upsert preserves existing emails.
+	c.cache.upsertUsers([]User{{ID: "uMe", Username: "me", Name: "Me User"}})
+
+	cachedMe, ok := c.User("uMe")
+	if !ok || len(cachedMe.Emails) != 1 || cachedMe.Emails[0].Address != "me@example.com" {
+		t.Fatalf("expected upsertUsers to preserve Emails, got %+v", cachedMe)
+	}
+}
+
+func TestGetUserInfoFreshCooldownAndVerification(t *testing.T) {
+	var infoCalls atomic.Int32
+
+	lastLogin := time.Now().Add(-45 * time.Minute).UTC().Truncate(time.Second)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/v1/users.info" {
+			http.NotFound(w, r)
+
+			return
+		}
+
+		infoCalls.Add(1)
+
+		uid := r.URL.Query().Get("userId")
+		writeJSONResponse(t, w, http.StatusOK, map[string]any{
+			testFieldSuccess: true,
+			"user": map[string]any{
+				testFieldID:  uid,
+				"username":   testUserAlice,
+				"name":       "Alice Example",
+				"status":     StatusAway,
+				"statusText": "In a meeting",
+				"utcOffset":  10,
+				"emails":     []map[string]any{{"address": "alice@example.com", "verified": true}},
+				"roles":      []string{"user"},
+				"lastLogin":  lastLogin.Format(time.RFC3339),
+			},
+		})
+	}))
+	defer srv.Close()
+
+	c := newUnitClient(t, srv.URL, nil)
+	c.cache.seedUserRef(UserRef{ID: "uAlice", Username: testUserAlice, Name: "Alice"})
+
+	if c.StatusVerifiedAt("uAlice") != 0 {
+		t.Fatalf("expected unverified seeded stub, got %d", c.StatusVerifiedAt("uAlice"))
+	}
+
+	// Concurrent GetUserInfoFresh calls for a cached stub issue only 1 REST call and backfill fields.
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Go(func() {
+			_, _ = c.GetUserInfoFresh(t.Context(), "uAlice")
+		})
+	}
+
+	wg.Wait()
+
+	if infoCalls.Load() != 1 {
+		t.Fatalf("expected 1 users.info call across concurrent refreshes, got %d", infoCalls.Load())
+	}
+
+	alice, err := c.GetUserInfoFresh(t.Context(), "uAlice")
+	if err != nil {
+		t.Fatalf("GetUserInfoFresh(alice) cached cooldown failed: %v", err)
+	}
+
+	if infoCalls.Load() != 1 || alice.Status != StatusAway || alice.StatusText != "In a meeting" {
+		t.Fatalf("unexpected cached fresh user: alice=%+v infoCalls=%d", alice, infoCalls.Load())
+	}
+
+	if len(alice.Emails) != 1 || c.StatusVerifiedAt("uAlice") == 0 {
+		t.Fatalf("expected backfilled email and verified status, alice=%+v verified=%d", alice, c.StatusVerifiedAt("uAlice"))
+	}
+
+	// Unverified bulk load raising lastActivity invalidates previous verification.
+	newerBulk := lastLogin.Add(10 * time.Minute)
+	c.cache.upsertUsers([]User{{ID: "uAlice", Username: testUserAlice, LastLogin: Timestamp{Time: newerBulk}}})
+
+	if c.StatusVerifiedAt("uAlice") != 0 {
+		t.Fatalf("expected StatusVerifiedAt invalidated by bulk activity update, got %d", c.StatusVerifiedAt("uAlice"))
+	}
+}
+
+func TestGetUserInfoFreshFallbackAndVerification(t *testing.T) {
+	var infoCalls atomic.Int32
+
+	lastLogin := time.Now().Add(-45 * time.Minute).UTC().Truncate(time.Second)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v1/users.info" {
+			infoCalls.Add(1)
+			w.WriteHeader(http.StatusInternalServerError)
+
+			return
+		}
+
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+
+	c := newUnitClient(t, srv.URL, nil)
+	c.cache.upsertUsers([]User{{
+		ID:        "uAlice",
+		Username:  testUserAlice,
+		Status:    StatusAway,
+		LastLogin: Timestamp{Time: lastLogin},
+	}})
+
+	// Failed single-attempt refresh falls back to cache without retrying or verifying.
+	fallback, err := c.GetUserInfoFresh(t.Context(), "uAlice")
+	if err != nil {
+		t.Fatalf("expected cached fallback on error, got err=%v", err)
+	}
+
+	if fallback == nil || fallback.Status != StatusAway || infoCalls.Load() != 1 {
+		t.Fatalf("expected single-attempt fallback without retry, fallback=%+v infoCalls=%d", fallback, infoCalls.Load())
+	}
+
+	if c.StatusVerifiedAt("uAlice") != 0 {
+		t.Fatalf("expected failed refresh not to verify status, got %d", c.StatusVerifiedAt("uAlice"))
+	}
+
+	// Uncached user error returns error and clears cooldown.
+	_, err = c.GetUserInfoFresh(t.Context(), "uMissing")
+	if err == nil {
+		t.Fatal("expected error for uncached user when users.info fails")
+	}
+
+	if infoCalls.Load() != 2 {
+		t.Fatalf("expected 1 single attempt for uncached user, got total calls=%d", infoCalls.Load())
+	}
+
+	// Transitioning away -> offline with only a bulk LastLogin must not verify stale LastLogin.
+	c.cache.updateUserPresence("uAlice", testUserAlice, StatusOffline, "", false)
+
+	if c.StatusVerifiedAt("uAlice") != 0 {
+		t.Fatalf("expected away->offline with bulk LastLogin to remain unverified, got %d", c.StatusVerifiedAt("uAlice"))
+	}
+
+	// Transitioning from online -> offline records live activity and verifies status.
+	c.cache.upsertUsers([]User{{ID: "uBob", Username: testUserBob, Status: StatusOnline, LastLogin: Timestamp{Time: lastLogin}}})
+
+	beforeMS := lastLogin.UnixMilli()
+
+	changed := c.cache.updateUserPresence("uBob", testUserBob, StatusOffline, "", false)
+	if !changed || c.StatusVerifiedAt("uBob") == 0 || c.GetUserLastActivity("uBob") <= beforeMS {
+		t.Fatalf("expected online->offline to record live activity and verify: changed=%v verified=%d last=%d", changed, c.StatusVerifiedAt("uBob"), c.GetUserLastActivity("uBob"))
+	}
+}
+
+func TestGetUserInfoFreshBulkVsLiveVerification(t *testing.T) {
+	lastLogin := time.Now().Add(-7 * 24 * time.Hour).UTC().Truncate(time.Second)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/v1/users.info" {
+			http.NotFound(w, r)
+
+			return
+		}
+
+		// Non-admin users.info response omitting lastLogin.
+		writeJSONResponse(t, w, http.StatusOK, map[string]any{
+			testFieldSuccess: true,
+			"user": map[string]any{
+				testFieldID: "uAlice",
+				"username":  testUserAlice,
+				"status":    StatusOffline,
+			},
+		})
+	}))
+	defer srv.Close()
+
+	c := newUnitClient(t, srv.URL, nil)
+	c.cache.upsertUsers([]User{{
+		ID:        "uAlice",
+		Username:  testUserAlice,
+		Status:    StatusOffline,
+		LastLogin: Timestamp{Time: lastLogin},
+	}})
+
+	_, err := c.GetUserInfoFresh(t.Context(), "uAlice")
+	if err != nil {
+		t.Fatalf("GetUserInfoFresh failed: %v", err)
+	}
+
+	if c.StatusVerifiedAt("uAlice") != 0 {
+		t.Fatalf("expected users.info without lastLogin not to verify stale bulk LastLogin, got %d", c.StatusVerifiedAt("uAlice"))
+	}
+
+	// After observed live activity, a subsequent users.info without lastLogin verifies it.
+	c.cache.clearStatusFetch("uAlice")
+	c.cache.recordUserActivity("uAlice", time.Now().Add(-30*time.Minute).UnixMilli())
+
+	_, err = c.GetUserInfoFresh(t.Context(), "uAlice")
+	if err != nil {
+		t.Fatalf("GetUserInfoFresh after live activity failed: %v", err)
+	}
+
+	if c.StatusVerifiedAt("uAlice") == 0 {
+		t.Fatal("expected users.info to verify observed live activity")
+	}
+}
+
+func TestGetUserInfoFreshForbiddenPresenceFallback(t *testing.T) {
+	var (
+		infoCalls     atomic.Int32
+		presenceCalls atomic.Int32
+	)
+
+	lastLogin := time.Now().Add(-48 * time.Hour).UTC().Truncate(time.Second)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/users.info":
+			infoCalls.Add(1)
+			writeJSONResponse(t, w, http.StatusForbidden, map[string]any{
+				testFieldSuccess: false,
+				"error":          "unauthorized",
+			})
+		case "/api/v1/users.presence":
+			presenceCalls.Add(1)
+			writeJSONResponse(t, w, http.StatusOK, map[string]any{
+				testFieldSuccess: true,
+				"users": []map[string]any{{
+					testFieldID:  r.URL.Query().Get("ids"),
+					"username":   testUserAlice,
+					"name":       "Alice Example",
+					"status":     StatusBusy,
+					"statusText": "Deep work",
+					"utcOffset":  10,
+				}},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	c := newUnitClient(t, srv.URL, nil)
+	c.cache.upsertUser(&User{
+		ID:        "uAlice",
+		Username:  testUserAlice,
+		Status:    StatusOffline,
+		Emails:    []UserEmail{{Address: "alice@example.com"}},
+		LastLogin: Timestamp{Time: lastLogin},
+	})
+
+	u, err := c.GetUserInfoFresh(t.Context(), "uAlice")
+	if err != nil {
+		t.Fatalf("GetUserInfoFresh fallback to users.presence failed: %v", err)
+	}
+
+	if infoCalls.Load() != 1 || presenceCalls.Load() != 1 {
+		t.Fatalf("expected 1 users.info + 1 users.presence call, got info=%d presence=%d", infoCalls.Load(), presenceCalls.Load())
+	}
+
+	if u.Status != StatusBusy || u.StatusText != "Deep work" || !u.HasUTCOffset || len(u.Emails) != 1 {
+		t.Fatalf("unexpected merged user from users.presence: %+v", u)
+	}
+
+	if c.StatusVerifiedAt("uAlice") != 0 {
+		t.Fatalf("expected users.presence not to verify stale bulk LastLogin, got %d", c.StatusVerifiedAt("uAlice"))
+	}
+}
+
+func TestGetUserInfoFresh401ReauthAndTimeout(t *testing.T) {
+	var (
+		infoCalls  atomic.Int32
+		loginCalls atomic.Int32
+	)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/users.info":
+			n := infoCalls.Add(1)
+			if r.Header.Get("X-Auth-Token") == "staleTok" && n == 1 {
+				writeJSONResponse(t, w, http.StatusUnauthorized, map[string]any{
+					testFieldSuccess: false,
+					"error":          "unauthorized",
+				})
+
+				return
+			}
+
+			if r.URL.Query().Get("userId") == "uSlow" {
+				<-r.Context().Done()
+
+				return
+			}
+
+			writeJSONResponse(t, w, http.StatusOK, map[string]any{
+				testFieldSuccess: true,
+				"user": map[string]any{
+					testFieldID: "uAlice",
+					"username":  testUserAlice,
+					"status":    StatusOnline,
+				},
+			})
+		case "/api/v1/login":
+			loginCalls.Add(1)
+			writeJSONResponse(t, w, http.StatusOK, map[string]any{
+				"status": "success",
+				"data": map[string]any{
+					"userId":    "uMe",
+					"authToken": "freshTok",
+					"me":        map[string]any{testFieldID: "uMe", "username": "me"},
+				},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	c := newUnitClient(t, srv.URL, nil)
+	c.cred = Credentials{Login: "me", Pass: "secret"}
+	c.authToken = "staleTok"
+	c.ready.Store(true)
+	c.cache.upsertUsers([]User{
+		{ID: "uAlice", Username: testUserAlice, Status: StatusOffline},
+		{ID: "uSlow", Username: "slow", Status: StatusAway},
+	})
+
+	u, err := c.GetUserInfoFresh(t.Context(), "uAlice")
+	if err != nil {
+		t.Fatalf("GetUserInfoFresh 401 reauth failed: %v", err)
+	}
+
+	if u.Status != StatusOnline || loginCalls.Load() != 1 || infoCalls.Load() != 2 {
+		t.Fatalf("unexpected 401 reauth result: u=%+v loginCalls=%d infoCalls=%d", u, loginCalls.Load(), infoCalls.Load())
+	}
+
+	// Short deadline falls back cleanly to cache without hanging.
+	shortCtx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer cancel()
+
+	slow, err := c.GetUserInfoFresh(shortCtx, "uSlow")
+	if err != nil || slow == nil || slow.Status != StatusAway {
+		t.Fatalf("expected cached fallback on timeout, got slow=%+v err=%v", slow, err)
+	}
+}
+
+func TestGetUserInfoFreshCanceledAndRoomHasCachedMember(t *testing.T) {
+	c := newUnitClient(t, "https://chat.example.com", nil)
+	c.cache.upsertUsers([]User{{ID: "uAlice", Username: testUserAlice, Status: StatusAway}})
+
+	canceledCtx, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	uCanceled, err := c.GetUserInfoFresh(canceledCtx, "uAlice")
+	if err != nil || uCanceled == nil {
+		t.Fatalf("expected cached fallback on canceled ctx, got u=%+v err=%v", uCanceled, err)
+	}
+
+	_, err = c.GetUserInfoFresh(canceledCtx, "uMissing")
+	if err == nil {
+		t.Fatal("expected error on canceled ctx for uncached user")
+	}
+
+	c.cache.setRoomMembers(testRoomID, []*User{{ID: "uAlice", Username: testUserAlice}})
+
+	if !c.RoomHasCachedMember(testRoomID, "uAlice") || c.RoomHasCachedMember(testRoomID, "uBob") || c.RoomHasCachedMember("other", "uAlice") {
+		t.Fatal("unexpected RoomHasCachedMember result")
+	}
+}

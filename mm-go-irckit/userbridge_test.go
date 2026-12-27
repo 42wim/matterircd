@@ -1164,6 +1164,25 @@ func TestCmdWhoisUserDetailer(t *testing.T) {
 	}
 
 	assert.NotContains(t, rc.take(), "should-not-appear@example.com")
+
+	// Backfilled UserDetails.IsBot emits RPL_WHOISBOT (335) and suppresses non-bot fields on first WHOIS.
+	br.users["U_STUB_BOT"] = &bridge.UserInfo{Nick: "stubbot", User: "U_STUB_BOT", Real: "Stub Bot"}
+	br.details["U_STUB_BOT"] = bridge.UserDetails{
+		Email: "stubbot@example.com",
+		Photo: "https://img.example/stubbot.png",
+		IsBot: true,
+	}
+	u.Srv.BatchAdd(u.CreateUsersFromInfo([]*bridge.UserInfo{br.users["U_STUB_BOT"]}))
+
+	err = CmdWhois(u.Srv, u, &irc.Message{Command: irc.WHOIS, Params: []string{"stubbot"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	whoisStubBot := rc.take()
+	assert.NotContains(t, whoisStubBot, ":email: ")
+	assert.Contains(t, whoisStubBot, ":photo: https://img.example/stubbot.png")
+	assert.Contains(t, whoisStubBot, " 335 "+u.getNick()+" stubbot :is a bot (🤖) on Mattermost\r\n")
 }
 
 func TestCmdWhoisBotProtocolName(t *testing.T) {
