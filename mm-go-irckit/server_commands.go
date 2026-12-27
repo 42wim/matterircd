@@ -2734,7 +2734,7 @@ func CmdWhois(s Server, u *User, msg *irc.Message) error {
 
 			if br != nil {
 				if p := br.Protocol(); p != "" {
-					protocol = strings.ToUpper(p[:1]) + p[1:]
+					protocol = u.protocolServerName(p)
 				}
 			}
 

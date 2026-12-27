@@ -1166,6 +1166,53 @@ func TestCmdWhoisUserDetailer(t *testing.T) {
 	assert.NotContains(t, rc.take(), "should-not-appear@example.com")
 }
 
+func TestCmdWhoisBotProtocolName(t *testing.T) {
+	tests := []struct {
+		name     string
+		protocol string
+		want     string
+	}{
+		{name: "mattermost", protocol: serviceMattermost, want: "Mattermost"},
+		{name: "slack", protocol: serviceSlack, want: "Slack"},
+		{name: "matrix", protocol: serviceMatrix, want: "[matrix]"},
+		{name: "msteams", protocol: serviceMsTeams, want: "MSTeams"},
+		{name: "googlechat", protocol: serviceGoogleChat, want: "GoogleChat"},
+		{name: "rocketchat", protocol: serviceRocketChat, want: "Rocket.Chat"},
+		{name: "signal", protocol: serviceSignal, want: "Signal"},
+		{name: "whatsapp", protocol: serviceWhatsApp, want: "WhatsApp"},
+		{name: "mastodon", protocol: serviceMastodon, want: "Mastodon"},
+		{name: "unknown", protocol: "custom", want: "Custom"},
+		{name: "empty fallback", protocol: "", want: "Mattermost"},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			br := &whoisDetailerTestBridge{
+				replayTestBridge: &replayTestBridge{protocol: tc.protocol},
+				users: map[string]*bridge.UserInfo{
+					"U_BOT": {
+						Nick:  "helperbot",
+						User:  "U_BOT",
+						Real:  "Helper Bot",
+						Roles: "bot",
+					},
+				},
+			}
+
+			u, rc := newRecordingTestUserBridge(t, "", br.replayTestBridge)
+			u.br = br
+			u.Srv.BatchAdd(u.CreateUsersFromInfo([]*bridge.UserInfo{br.users["U_BOT"]}))
+
+			err := CmdWhois(u.Srv, u, &irc.Message{Command: irc.WHOIS, Params: []string{"helperbot"}})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			assert.Contains(t, rc.take(), " 335 "+u.getNick()+" helperbot :is a bot (🤖) on "+tc.want+"\r\n")
+		})
+	}
+}
+
 func TestWhoisWhoPrefixIdentAndSelfHostLifecycle(t *testing.T) {
 	const (
 		selfNick   = "testuser"
