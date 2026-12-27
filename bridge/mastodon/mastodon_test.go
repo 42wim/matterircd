@@ -474,6 +474,38 @@ func TestMastodonStatusFormattingBoostMediaCWAndHTML(t *testing.T) {
 	cm, ok := ev.Data.(*bridge.ChannelMessageEvent)
 	assert.True(t, ok)
 	assert.Equal(t, "[video] https://cdn.example/clip.mp4", cm.Text)
+
+	// Media attachments with Original Width/Height include formatted dimensions.
+	dimStatus := &mastodon.Status{
+		Account: mastodon.Account{Username: "alice", Acct: "alice"},
+		MediaAttachments: []mastodon.Attachment{
+			{
+				Type:        "image",
+				URL:         "https://cdn.example/ramen.jpg",
+				Description: "Bowl of ramen",
+				Meta: mastodon.AttachmentMeta{
+					Original: mastodon.AttachmentSize{Width: 1536, Height: 2040},
+				},
+			},
+			{
+				Type: "video",
+				URL:  "https://cdn.example/clip.mp4",
+				Meta: mastodon.AttachmentMeta{
+					Original: mastodon.AttachmentSize{Width: 1920, Height: 1080},
+				},
+			},
+		},
+	}
+
+	assert.Equal(t, []string{
+		"[image: Bowl of ramen, 1536x2040] https://cdn.example/ramen.jpg",
+		"[video: 1920x1080] https://cdn.example/clip.mp4",
+	}, formatMastodonStatus(dimStatus, false))
+
+	assert.Equal(t, []string{
+		"[image: Bowl of ramen, 1536×2040] https://cdn.example/ramen.jpg",
+		"[video: 1920×1080] https://cdn.example/clip.mp4",
+	}, formatMastodonStatus(dimStatus, true))
 }
 
 func TestMastodonPing(t *testing.T) {

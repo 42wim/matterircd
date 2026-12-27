@@ -388,6 +388,8 @@ type File struct {
 	Size     int64
 	URL      string
 	MimeType string
+	Width    int
+	Height   int
 }
 
 type Message struct {

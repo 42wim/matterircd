@@ -117,7 +117,7 @@ func TestMatrixEncryptedFileHTTPProxyTokenReuseAndDownload(t *testing.T) {
 		FileName: "secret.png",
 		Text:     "secret.png",
 		File:     encInfo,
-		Info:     &event.FileInfo{MimeType: "image/png", Size: len(plaintext)},
+		Info:     &event.FileInfo{MimeType: "image/png", Size: len(plaintext), Width: 1536, Height: 2040},
 	}
 
 	f1 := m.fileFromMessage(msg)
@@ -128,6 +128,8 @@ func TestMatrixEncryptedFileHTTPProxyTokenReuseAndDownload(t *testing.T) {
 	assert.True(t, strings.HasPrefix(f1.URL, baseURL+"/media/"), "got URL %q", f1.URL)
 	assert.Contains(t, f1.Name, "secret.png")
 	assert.Equal(t, "image/png", f1.MimeType)
+	assert.Equal(t, 1536, f1.Width)
+	assert.Equal(t, 2040, f1.Height)
 	assert.Equal(t, int64(len(plaintext)), f1.Size)
 
 	// Calling fileFromMessage again (e.g. scrollback/replay) must reuse the live token.
@@ -157,6 +159,8 @@ func TestMatrixEncryptedFileHTTPProxyTokenReuseAndDownload(t *testing.T) {
 
 	assert.Equal(t, "secret.png", infos[0].Filename)
 	assert.Equal(t, "image/png", infos[0].ContentType)
+	assert.Equal(t, 1536, infos[0].Width)
+	assert.Equal(t, 2040, infos[0].Height)
 	assert.Equal(t, f1.URL, infos[0].URL)
 
 	info, gotData, err := m.DownloadAttachment(context.Background(), "encEvent1", 0)
@@ -165,6 +169,8 @@ func TestMatrixEncryptedFileHTTPProxyTokenReuseAndDownload(t *testing.T) {
 	}
 
 	assert.Equal(t, "secret.png", info.Filename)
+	assert.Equal(t, 1536, info.Width)
+	assert.Equal(t, 2040, info.Height)
 	assert.Equal(t, plaintext, gotData)
 	assert.Equal(t, int32(2), decryptCalls.Load())
 }

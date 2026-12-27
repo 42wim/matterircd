@@ -739,10 +739,14 @@ func TestNormalizeMimeTypeAndFormatFileLabel(t *testing.T) {
 		{"", ""},
 		{"   ", ""},
 		{"image/png", "image/png"},
+		{"IMAGE/JPEG; charset=binary", "image/jpeg"},
+		{"TEXT/PLAIN; charset=utf-8", "text/plain"},
 		{"audio/ogg; codecs=opus", "audio/ogg"},
 		{"text/plain; charset=utf-8", "text/plain"},
 		{"pdf", "application/pdf"},
+		{"PNG", "image/png"},
 		{".png", "image/png"},
+		{"UNKNOWNEXT12345", "unknownext12345"},
 		{"unknownext12345", "unknownext12345"},
 		{"; charset=utf-8", ""},
 	}
@@ -784,6 +788,48 @@ func TestNormalizeMimeTypeAndFormatFileLabel(t *testing.T) {
 				t.Errorf("FormatFileLabel() = %q, want %q", got, tc.want)
 			}
 		})
+	}
+
+	dimTests := []struct {
+		name       string
+		kind       string
+		emoji      string
+		fileName   string
+		mimeType   string
+		width      int
+		height     int
+		size       int64
+		useUnicode bool
+		want       string
+	}{
+		{"image name mime dims size unicode", "file", "📥", "PXL_20261226.jpg", "IMAGE/JPEG", 1536, 2040, 2287 * 1024, true, "[📥file: PXL_20261226.jpg, image/jpeg, 1536×2040, 2287 KBytes]"},
+		{"image name mime dims size ascii", "file", "📥", "PXL_20261226.jpg", "image/jpeg", 1536, 2040, 2287 * 1024, false, "[file: PXL_20261226.jpg, image/jpeg, 1536x2040, 2287 KBytes]"},
+		{"unnamed photo with dims unicode", "file", "📥", "", "image/jpeg", 1542, 2048, 252 * 1024, true, "[📥file: image/jpeg, 1542×2048, 252 KBytes]"},
+		{"attachment with dims unicode", "attachment", "📎", "", "image/jpeg", 1204, 1600, 131 * 1024, true, "[📎attachment: image/jpeg, 1204×1600, 131 KBytes]"},
+		{"video dims no size", "file", "📥", "clip.mp4", "video/mp4", 1920, 1080, 0, false, "[file: clip.mp4, video/mp4, 1920x1080]"},
+		{"dims only", "file", "📥", "", "", 800, 600, 0, true, "[📥file: 800×600]"},
+		{"partial zero dims omitted", "file", "📥", "doc.pdf", "application/pdf", 800, 0, 4096, true, "[📥file: doc.pdf, application/pdf, 4 KBytes]"},
+		{"negative dims omitted", "file", "📥", "doc.pdf", "application/pdf", -1, 600, 4096, false, "[file: doc.pdf, application/pdf, 4 KBytes]"},
+	}
+
+	for _, tc := range dimTests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := FormatFileLabelWithDimensions(tc.kind, tc.emoji, tc.fileName, tc.mimeType, tc.width, tc.height, tc.size, tc.useUnicode); got != tc.want {
+				t.Errorf("FormatFileLabelWithDimensions() = %q, want %q", got, tc.want)
+			}
+		})
+	}
+
+	if got := FormatDimensions(1536, 2040, true); got != "1536×2040" {
+		t.Errorf("FormatDimensions(unicode) = %q, want 1536×2040", got)
+	}
+
+	if got := FormatDimensions(1536, 2040, false); got != "1536x2040" {
+		t.Errorf("FormatDimensions(ascii) = %q, want 1536x2040", got)
+	}
+
+	if got := FormatDimensions(0, 2040, true); got != "" {
+		t.Errorf("FormatDimensions(0, 2040) = %q, want empty", got)
 	}
 }
 

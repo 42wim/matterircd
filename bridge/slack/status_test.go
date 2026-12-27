@@ -882,3 +882,26 @@ func TestSlackDirectoryURL(t *testing.T) {
 	assert.Empty(t, slackDirectoryURL(strangerUser, "external", "T1", "myorg", rc))
 	assert.Empty(t, slackDirectoryURL(localUser, "hloeung", "T9", "other-ws", rc))
 }
+
+func TestSlackFileToBridgeFileDimensions(t *testing.T) {
+	t.Parallel()
+
+	bf := slackFileToBridgeFile(&slack.File{
+		ID:                 "F1",
+		Name:               "shot.png",
+		Mimetype:           "image/png",
+		Size:               43 * 1024,
+		OriginalW:          1536,
+		OriginalH:          2040,
+		URLPrivateDownload: "https://files.slack.com/files-pri/T1-F1/download/shot.png",
+	})
+	if bf == nil {
+		t.Fatal("expected non-nil bridge.File")
+	}
+
+	assert.Equal(t, "shot.png", bf.Name)
+	assert.Equal(t, "image/png", bf.MimeType)
+	assert.Equal(t, int64(43*1024), bf.Size)
+	assert.Equal(t, 1536, bf.Width)
+	assert.Equal(t, 2040, bf.Height)
+}

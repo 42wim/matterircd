@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/42wim/matterircd/bridge"
+	"github.com/42wim/matterircd/config"
 	"github.com/stretchr/testify/assert"
 )
 
@@ -360,4 +361,29 @@ func TestDownloadCommandCanceledOnLogoutAndDetailsFiles(t *testing.T) {
 
 	_, statErr := os.Stat(filepath.Join(dlDir, "secret.jpg"))
 	assert.True(t, os.IsNotExist(statErr))
+}
+
+func TestFormatAttachmentListLineDimensions(t *testing.T) {
+	unicodeFC := &config.FormatterConfig{Unicode: true}
+	asciiFC := &config.FormatterConfig{Unicode: false}
+
+	withURL := bridge.AttachmentInfo{
+		Filename:    "photo.jpg",
+		ContentType: "IMAGE/JPEG",
+		Size:        252 * 1024,
+		Width:       1542,
+		Height:      2048,
+		URL:         "http://127.0.0.1:8080/media/tok/photo.jpg",
+	}
+	assert.Equal(t, "[1] [📥file: photo.jpg, image/jpeg, 1542×2048, 252 KBytes]\u00a0(http://127.0.0.1:8080/media/tok/photo.jpg)", formatAttachmentListLine(0, withURL, unicodeFC))
+	assert.Equal(t, "[1] [file: photo.jpg, image/jpeg, 1542x2048, 252 KBytes]\u00a0(http://127.0.0.1:8080/media/tok/photo.jpg)", formatAttachmentListLine(0, withURL, asciiFC))
+
+	withoutURL := bridge.AttachmentInfo{
+		ContentType: "IMAGE/JPEG",
+		Size:        131 * 1024,
+		Width:       1204,
+		Height:      1600,
+	}
+	assert.Equal(t, "[2] [📎attachment: image/jpeg, 1204×1600, 131 KBytes]", formatAttachmentListLine(1, withoutURL, unicodeFC))
+	assert.Equal(t, "[2] [attachment: image/jpeg, 1204x1600, 131 KBytes]", formatAttachmentListLine(1, withoutURL, asciiFC))
 }

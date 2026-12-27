@@ -17,6 +17,7 @@ import (
 
 	"github.com/42wim/matterircd/bridge"
 	"github.com/42wim/matterircd/config"
+	"github.com/42wim/matterircd/utils"
 	"github.com/davecgh/go-spew/spew"
 	"github.com/mattn/go-mastodon"
 	logger "github.com/sirupsen/logrus"
@@ -915,7 +916,7 @@ func (m *Mastodon) handleMastodonNotification(event *mastodon.NotificationEvent)
 	}
 }
 
-func formatMastodonStatus(s *mastodon.Status) []string {
+func formatMastodonStatus(s *mastodon.Status, useUnicode bool) []string {
 	if s == nil {
 		return nil
 	}
@@ -946,17 +947,9 @@ func formatMastodonStatus(s *mastodon.Status) []string {
 		}
 	}
 
-	for _, att := range target.MediaAttachments {
-		mediaURL := cmp.Or(att.URL, att.RemoteURL, att.PreviewURL, att.TextURL)
-		if mediaURL == "" {
-			continue
-		}
-
-		mediaType := cmp.Or(att.Type, "media")
-		if desc := strings.TrimSpace(strings.Join(strings.Fields(att.Description), " ")); desc != "" {
-			lines = append(lines, fmt.Sprintf("[%s: %s] %s", mediaType, desc, mediaURL))
-		} else {
-			lines = append(lines, fmt.Sprintf("[%s] %s", mediaType, mediaURL))
+	for i := range target.MediaAttachments {
+		if line := formatMastodonAttachmentLine(&target.MediaAttachments[i], useUnicode); line != "" {
+			lines = append(lines, line)
 		}
 	}
 
@@ -971,6 +964,34 @@ func formatMastodonStatus(s *mastodon.Status) []string {
 	return lines
 }
 
+func formatMastodonAttachmentLine(att *mastodon.Attachment, useUnicode bool) string {
+	mediaURL := cmp.Or(att.URL, att.RemoteURL, att.PreviewURL, att.TextURL)
+	if mediaURL == "" {
+		return ""
+	}
+
+	mediaType := cmp.Or(att.Type, "media")
+	desc := strings.TrimSpace(strings.Join(strings.Fields(att.Description), " "))
+	dim := utils.FormatDimensions(int(att.Meta.Original.Width), int(att.Meta.Original.Height), useUnicode)
+
+	var meta string
+
+	switch {
+	case desc != "" && dim != "":
+		meta = desc + ", " + dim
+	case desc != "":
+		meta = desc
+	default:
+		meta = dim
+	}
+
+	if meta != "" {
+		return fmt.Sprintf("[%s: %s] %s", mediaType, meta, mediaURL)
+	}
+
+	return fmt.Sprintf("[%s] %s", mediaType, mediaURL)
+}
+
 func (m *Mastodon) handleMastodonUpdate(event *mastodon.UpdateEvent) {
 	if event.Status == nil {
 		return
@@ -980,7 +1001,9 @@ func (m *Mastodon) handleMastodonUpdate(event *mastodon.UpdateEvent) {
 		logger.Tracef("handleMastodonUpdate %s", spew.Sdump(event))
 	}
 
-	lines := formatMastodonStatus(event.Status)
+	useUnicode := m.cfg != nil && m.FormatterConfig().Unicode
+
+	lines := formatMastodonStatus(event.Status, useUnicode)
 	if len(lines) == 0 {
 		return
 	}

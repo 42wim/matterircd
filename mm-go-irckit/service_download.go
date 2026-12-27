@@ -374,6 +374,8 @@ func formatAttachmentListLine(pos int, info bridge.AttachmentInfo, fc *config.Fo
 			Size:     info.Size,
 			URL:      info.URL,
 			MimeType: info.ContentType,
+			Width:    info.Width,
+			Height:   info.Height,
 		}
 
 		return idxPrefix + formatFileDownloadMessage(f, fc)
@@ -389,7 +391,7 @@ func formatAttachmentListLine(pos int, info bridge.AttachmentInfo, fc *config.Fo
 		linkText = fc.MarkdownLinkText
 	}
 
-	label := utils.FormatFileLabel("attachment", "📎", info.Filename, info.ContentType, info.Size, useUnicode)
+	label := utils.FormatFileLabelWithDimensions("attachment", "📎", info.Filename, info.ContentType, info.Width, info.Height, info.Size, useUnicode)
 
 	return idxPrefix + utils.FormatLink(label, "", linkText, "")
 }
