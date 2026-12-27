@@ -8106,11 +8106,11 @@ func TestFormatFileDownloadFormatting(t *testing.T) {
 		assert.Equal(t, "[file: report.txt, 12 KBytes]\u00a0(https://example.com/report.txt)", formatFileDownloadMessage(fileWithSize, plainFC))
 		assert.Equal(t, "[file: report.txt, 12 KBytes]\u00a0(https://example.com/report.txt)", formatFileDownloadMessage(fileWithSize, nil))
 
-		fileWithMime := &bridge.File{Name: "MMh6kVFu.png", MimeType: "image/png", URL: "https://example.com/MMh6kVFu.png", Size: 43 * 1024}
-		assert.Equal(t, "[file: MMh6kVFu.png, image/png, 43 KBytes]", formatFileDownloadLabel(fileWithMime, false))
-		assert.Equal(t, "[📥file: MMh6kVFu.png, image/png, 43 KBytes]", formatFileDownloadLabel(fileWithMime, true))
-		assert.Equal(t, "[file: MMh6kVFu.png, image/png, 43 KBytes] (https://example.com/MMh6kVFu.png)", formatFileDownloadText(fileWithMime))
-		assert.Equal(t, "\x1f[📥file: MMh6kVFu.png, image/png, 43 KBytes]\x1f\u00a0(https://example.com/MMh6kVFu.png)", formatFileDownloadMessage(fileWithMime, unicodeFC))
+		fileWithMime := &bridge.File{Name: "MMh6kVFu.png", MimeType: "IMAGE/PNG", Width: 1536, Height: 2040, URL: "https://example.com/MMh6kVFu.png", Size: 43 * 1024}
+		assert.Equal(t, "[file: MMh6kVFu.png, image/png, 1536x2040, 43 KBytes]", formatFileDownloadLabel(fileWithMime, false))
+		assert.Equal(t, "[📥file: MMh6kVFu.png, image/png, 1536×2040, 43 KBytes]", formatFileDownloadLabel(fileWithMime, true))
+		assert.Equal(t, "[file: MMh6kVFu.png, image/png, 1536x2040, 43 KBytes] (https://example.com/MMh6kVFu.png)", formatFileDownloadText(fileWithMime))
+		assert.Equal(t, "\x1f[📥file: MMh6kVFu.png, image/png, 1536×2040, 43 KBytes]\x1f\u00a0(https://example.com/MMh6kVFu.png)", formatFileDownloadMessage(fileWithMime, unicodeFC))
 
 		smallFile := &bridge.File{Name: "tiny.bin", URL: "https://example.com/tiny.bin", Size: 512}
 		assert.Equal(t, "[file: tiny.bin, 1 KBytes]", formatFileDownloadLabel(smallFile, false))

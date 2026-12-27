@@ -2435,17 +2435,34 @@ func NormalizeMimeType(raw string) string {
 		return ""
 	}
 
+	s = strings.ToLower(s)
+
 	if !strings.Contains(s, "/") {
 		if resolved := mime.TypeByExtension("." + strings.TrimPrefix(s, ".")); resolved != "" {
 			if before, _, ok := strings.Cut(resolved, ";"); ok {
-				return strings.TrimSpace(before)
+				return strings.ToLower(strings.TrimSpace(before))
 			}
 
-			return resolved
+			return strings.ToLower(resolved)
 		}
 	}
 
 	return s
+}
+
+// FormatDimensions formats positive pixel dimensions as "1536×2040" (Unicode)
+// or "1536x2040" (ASCII), returning "" when either dimension is non-positive.
+func FormatDimensions(width, height int, useUnicode bool) string {
+	if width <= 0 || height <= 0 {
+		return ""
+	}
+
+	sep := "x"
+	if useUnicode {
+		sep = "×"
+	}
+
+	return strconv.Itoa(width) + sep + strconv.Itoa(height)
 }
 
 // FormatFileLabel formats a bracketed file or attachment label such as
@@ -2453,10 +2470,41 @@ func NormalizeMimeType(raw string) string {
 // "[attachment: image/jpeg, 72 KBytes]", or "[📎attachment: ...]".
 // Empty name, unknown/empty MIME type, and non-positive size are omitted.
 func FormatFileLabel(kind, emoji, name, mimeType string, size int64, useUnicode bool) string {
+	return FormatFileLabelWithDimensions(kind, emoji, name, mimeType, 0, 0, size, useUnicode)
+}
+
+func appendDimensions(dst []byte, width, height int, useUnicode bool) []byte {
+	if width <= 0 || height <= 0 {
+		return dst
+	}
+
+	sep := "x"
+	if useUnicode {
+		sep = "×"
+	}
+
+	dst = strconv.AppendInt(dst, int64(width), 10)
+	dst = append(dst, sep...)
+
+	return strconv.AppendInt(dst, int64(height), 10)
+}
+
+func appendFileSize(dst []byte, size int64) []byte {
+	if size <= 0 {
+		return dst
+	}
+
+	return append(strconv.AppendInt(dst, max(1, size/1024), 10), " KBytes"...)
+}
+
+// FormatFileLabelWithDimensions formats a bracketed file or attachment label
+// including positive pixel dimensions right after the MIME type, such as
+// "[📥file: photo.jpg, image/jpeg, 1536×2040, 274 KBytes]".
+func FormatFileLabelWithDimensions(kind, emoji, name, mimeType string, width, height int, size int64, useUnicode bool) string {
 	var (
 		parts   [2]string
+		dimBuf  [32]byte
 		sizeBuf [32]byte
-		sizeB   []byte
 	)
 
 	count := 0
@@ -2470,9 +2518,8 @@ func FormatFileLabel(kind, emoji, name, mimeType string, size int64, useUnicode 
 		count++
 	}
 
-	if size > 0 {
-		sizeB = append(strconv.AppendInt(sizeBuf[:0], max(1, size/1024), 10), " KBytes"...)
-	}
+	dimB := appendDimensions(dimBuf[:0], width, height, useUnicode)
+	sizeB := appendFileSize(sizeBuf[:0], size)
 
 	prefixEmoji := ""
 	if useUnicode {
@@ -2481,12 +2528,12 @@ func FormatFileLabel(kind, emoji, name, mimeType string, size int64, useUnicode 
 
 	var b strings.Builder
 
-	b.Grow(len(prefixEmoji) + len(kind) + len(parts[0]) + len(parts[1]) + len(sizeB) + 8)
+	b.Grow(len(prefixEmoji) + len(kind) + len(parts[0]) + len(parts[1]) + len(dimB) + len(sizeB) + 10)
 	b.WriteByte('[')
 	b.WriteString(prefixEmoji)
 	b.WriteString(kind)
 
-	if count == 0 && len(sizeB) == 0 {
+	if count == 0 && len(dimB) == 0 && len(sizeB) == 0 {
 		b.WriteByte(']')
 
 		return b.String()
@@ -2494,25 +2541,38 @@ func FormatFileLabel(kind, emoji, name, mimeType string, size int64, useUnicode 
 
 	b.WriteString(": ")
 
-	for i := range count {
-		if i > 0 {
-			b.WriteString(", ")
-		}
-
-		b.WriteString(parts[i])
-	}
-
-	if len(sizeB) > 0 {
-		if count > 0 {
-			b.WriteString(", ")
-		}
-
-		b.Write(sizeB)
-	}
-
+	writeDelimitedParts(&b, parts[:count], dimB, sizeB)
 	b.WriteByte(']')
 
 	return b.String()
+}
+
+func writeDelimitedParts(b *strings.Builder, textParts []string, byteParts ...[]byte) {
+	wrote := false
+
+	for _, p := range textParts {
+		if wrote {
+			b.WriteString(", ")
+		}
+
+		b.WriteString(p)
+
+		wrote = true
+	}
+
+	for _, p := range byteParts {
+		if len(p) == 0 {
+			continue
+		}
+
+		if wrote {
+			b.WriteString(", ")
+		}
+
+		b.Write(p)
+
+		wrote = true
+	}
 }
 
 // FormatLink formats a label and URL using MarkdownLinkText / MarkdownLinkURL

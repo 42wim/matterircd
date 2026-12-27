@@ -2029,7 +2029,7 @@ func formatFileDownloadLabel(f *bridge.File, useUnicode bool) string {
 		return ""
 	}
 
-	return utils.FormatFileLabel("file", "📥", f.Name, f.MimeType, f.Size, useUnicode)
+	return utils.FormatFileLabelWithDimensions("file", "📥", f.Name, f.MimeType, f.Width, f.Height, f.Size, useUnicode)
 }
 
 func formatFileDownloadText(f *bridge.File) string {

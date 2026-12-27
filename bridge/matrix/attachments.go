@@ -123,6 +123,7 @@ func (m *Matrix) downloadAttachmentHandle(ctx context.Context, h matrixAttachmen
 func (m *Matrix) registerAttachment(
 	eventID id.EventID,
 	name, mimeType string,
+	width, height int,
 	size int64,
 	mxc id.ContentURIString,
 	encFile *event.EncryptedFileInfo,
@@ -141,6 +142,8 @@ func (m *Matrix) registerAttachment(
 		Filename:      name,
 		ContentType:   mimeType,
 		Size:          size,
+		Width:         width,
+		Height:        height,
 		Downloadable:  true,
 		ProxyOverHTTP: encFile != nil,
 		Handle: matrixAttachmentHandle{
@@ -244,15 +247,19 @@ func (m *Matrix) hydrateAttachmentFromEvent(ctx context.Context, eventID id.Even
 
 	var (
 		mimeType string
+		width    int
+		height   int
 		size     int64
 	)
 
 	if content.Info != nil {
 		mimeType = content.Info.MimeType
+		width = content.Info.Width
+		height = content.Info.Height
 		size = int64(content.Info.Size)
 	}
 
-	_ = m.registerAttachment(eventID, content.GetFileName(), mimeType, size, mxc, encFile)
+	_ = m.registerAttachment(eventID, content.GetFileName(), mimeType, width, height, size, mxc, encFile)
 
 	return true
 }

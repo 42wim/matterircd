@@ -24,6 +24,8 @@ type StoredAttachment[T any] struct {
 	Filename      string
 	ContentType   string
 	Size          int64
+	Width         int
+	Height        int
 	Downloadable  bool
 	ProxyOverHTTP bool
 	Handle        T
@@ -274,6 +276,8 @@ func (s *AttachmentStore[T]) buildRegisteredItems(
 					Size:     att.Size,
 					URL:      url,
 					MimeType: att.ContentType,
+					Width:    att.Width,
+					Height:   att.Height,
 				})
 				items = append(items, item)
 
@@ -568,6 +572,8 @@ func (s *AttachmentStore[T]) List(msgID string) ([]AttachmentInfo, error) {
 			Filename:    it.meta.Filename,
 			ContentType: it.meta.ContentType,
 			Size:        it.meta.Size,
+			Width:       it.meta.Width,
+			Height:      it.meta.Height,
 			URL:         url,
 		})
 	}
@@ -605,6 +611,8 @@ func (s *AttachmentStore[T]) Download(
 		Filename:    it.meta.Filename,
 		ContentType: it.meta.ContentType,
 		Size:        it.meta.Size,
+		Width:       it.meta.Width,
+		Height:      it.meta.Height,
 		URL:         url,
 	}
 

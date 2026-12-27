@@ -52,6 +52,8 @@ type AttachmentInfo struct {
 	Filename    string
 	ContentType string
 	Size        int64
+	Width       int
+	Height      int
 	URL         string
 }
 

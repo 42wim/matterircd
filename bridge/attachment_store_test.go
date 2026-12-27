@@ -135,6 +135,8 @@ func sampleStoredAttachments() []StoredAttachment[string] {
 			Filename:      "photo.jpg",
 			ContentType:   "image/jpeg",
 			Size:          2048,
+			Width:         1536,
+			Height:        2040,
 			Downloadable:  true,
 			ProxyOverHTTP: true,
 			Handle:        "tg-file-1",
@@ -206,6 +208,31 @@ func TestAttachmentStoreRegisterReuseAndRevoke(t *testing.T) {
 	_, err := store.List("msg-1")
 	if !errors.Is(err, ErrAttachmentNotFound) {
 		t.Fatalf("List() after revoke = %v, want ErrAttachmentNotFound", err)
+	}
+}
+
+func TestAttachmentStorePreservesDimensions(t *testing.T) {
+	reg := newFakeMediaRegistrar(true)
+	store := NewAttachmentStore[string]("telegram", 16)
+	store.SetMediaRegistrar(reg)
+
+	dlFn := func(_ context.Context, handle string) ([]byte, error) {
+		return []byte("payload:" + handle), nil
+	}
+
+	files, _ := store.RegisterMessage("msg-dim", sampleStoredAttachments(), time.Time{}, dlFn)
+	if len(files) != 1 || files[0].Width != 1536 || files[0].Height != 2040 {
+		t.Fatalf("unexpected registered file dimensions: %+v", files)
+	}
+
+	listed, err := store.List("msg-dim")
+	if err != nil || len(listed) != 3 || listed[0].Width != 1536 || listed[0].Height != 2040 {
+		t.Fatalf("unexpected List() dimensions: err=%v listed=%+v", err, listed)
+	}
+
+	dlInfo, _, err := store.Download(context.Background(), "msg-dim", 0, 0, dlFn)
+	if err != nil || dlInfo.Width != 1536 || dlInfo.Height != 2040 {
+		t.Fatalf("unexpected Download() dimensions: err=%v info=%+v", err, dlInfo)
 	}
 }
 

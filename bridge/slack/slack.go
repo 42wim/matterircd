@@ -943,6 +943,8 @@ func slackFileToBridgeFile(f *slack.File) *bridge.File {
 		Size:     int64(f.Size),
 		URL:      fileURL,
 		MimeType: f.Mimetype,
+		Width:    f.OriginalW,
+		Height:   f.OriginalH,
 	}
 }
 

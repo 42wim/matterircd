@@ -784,21 +784,27 @@ func (m *Matrix) fileFromMessage(msg *matrixclient.Message) *bridge.File {
 
 	var (
 		size     int64
+		width    int
+		height   int
 		mimeType string
 	)
 
 	if msg.Info != nil {
 		size = int64(msg.Info.Size)
+		width = msg.Info.Width
+		height = msg.Info.Height
 		mimeType = msg.Info.MimeType
 	}
 
-	fileURL := m.registerAttachment(msg.EventID, name, mimeType, size, mxc, encFile)
+	fileURL := m.registerAttachment(msg.EventID, name, mimeType, width, height, size, mxc, encFile)
 
 	return &bridge.File{
 		Name:     name + note,
 		URL:      fileURL,
 		Size:     size,
 		MimeType: mimeType,
+		Width:    width,
+		Height:   height,
 	}
 }
 
