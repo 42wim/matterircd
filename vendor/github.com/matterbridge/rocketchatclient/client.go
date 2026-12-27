@@ -309,6 +309,14 @@ func (c *Client) GetUserLastActivity(userID string) int64 {
 	return c.cache.userLastActivity(userID)
 }
 
+// StatusVerifiedAt returns the Unix timestamp (seconds) when userID's status
+// and last activity were last confirmed by the server (a successful users.info
+// / /api/v1/me fetch or a live user-status event), or 0 if never or superseded
+// by an unverified bulk update.
+func (c *Client) StatusVerifiedAt(userID string) int64 {
+	return c.cache.statusVerifiedAt(userID)
+}
+
 // GetUserLocalTime returns the current local time (HH:MM) for userID when their
 // cached profile carries a valid utcOffset, or "" otherwise.
 func (c *Client) GetUserLocalTime(userID string) string {
@@ -346,6 +354,12 @@ func (c *Client) Subscriptions() []*Subscription {
 // Invitations returns a snapshot of pending room invitations.
 func (c *Client) Invitations() []Invitation {
 	return c.cache.invitationsSnapshot()
+}
+
+// RoomHasCachedMember reports whether userID is in the cached member list for roomID
+// without triggering a REST call.
+func (c *Client) RoomHasCachedMember(roomID, userID string) bool {
+	return c.cache.roomHasCachedMember(roomID, userID)
 }
 
 // RoomUserRoles returns cached per-room roles (such as "owner" or "moderator") for userID.

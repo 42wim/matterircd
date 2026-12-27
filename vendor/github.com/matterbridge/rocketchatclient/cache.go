@@ -1,6 +1,7 @@
 package rocketchatclient
 
 import (
+	"cmp"
 	"slices"
 	"sync"
 	"time"
@@ -13,17 +14,24 @@ type seenMessageMeta struct {
 	editedAt int64
 }
 
+type statusVerification struct {
+	at       int64
+	activity int64
+}
+
 type stateCache struct {
 	mu sync.RWMutex
 
-	usersByID    map[string]*User
-	usersByName  map[string]*User
-	lastActivity map[string]int64
-	roomsByID    map[string]*Room
-	subsByRoomID map[string]*Subscription
-	roomRoles    map[string]map[string][]string
-	roomMembers  map[string][]string
-	invitations  map[string]Invitation
+	usersByID         map[string]*User
+	usersByName       map[string]*User
+	lastActivity      map[string]int64
+	statusRESTFetched map[string]int64
+	statusVerified    map[string]statusVerification
+	roomsByID         map[string]*Room
+	subsByRoomID      map[string]*Subscription
+	roomRoles         map[string]map[string][]string
+	roomMembers       map[string][]string
+	invitations       map[string]Invitation
 
 	sentIDs       *lru.Cache[string, struct{}]
 	seenMsgs      *lru.Cache[string, seenMessageMeta]
@@ -53,18 +61,20 @@ func newStateCache(sentSize, msgSize, reactionSize int) (*stateCache, error) {
 	}
 
 	return &stateCache{
-		usersByID:     make(map[string]*User),
-		usersByName:   make(map[string]*User),
-		lastActivity:  make(map[string]int64),
-		roomsByID:     make(map[string]*Room),
-		subsByRoomID:  make(map[string]*Subscription),
-		roomRoles:     make(map[string]map[string][]string),
-		roomMembers:   make(map[string][]string),
-		invitations:   make(map[string]Invitation),
-		sentIDs:       sentIDs,
-		seenMsgs:      seenMsgs,
-		msgCache:      msgCache,
-		reactionCache: reactionCache,
+		usersByID:         make(map[string]*User),
+		usersByName:       make(map[string]*User),
+		lastActivity:      make(map[string]int64),
+		statusRESTFetched: make(map[string]int64),
+		statusVerified:    make(map[string]statusVerification),
+		roomsByID:         make(map[string]*Room),
+		subsByRoomID:      make(map[string]*Subscription),
+		roomRoles:         make(map[string]map[string][]string),
+		roomMembers:       make(map[string][]string),
+		invitations:       make(map[string]Invitation),
+		sentIDs:           sentIDs,
+		seenMsgs:          seenMsgs,
+		msgCache:          msgCache,
+		reactionCache:     reactionCache,
 	}, nil
 }
 
@@ -172,25 +182,42 @@ func (sc *stateCache) upsertActiveUsers(users []User) {
 	}
 }
 
+func (sc *stateCache) mergePrevUserLocked(prev, cp *User) {
+	cp.Username = cmp.Or(cp.Username, prev.Username)
+	cp.Name = cmp.Or(cp.Name, prev.Name)
+	cp.Status = cmp.Or(cp.Status, prev.Status)
+	cp.Type = cmp.Or(cp.Type, prev.Type)
+
+	if prev.Username != "" && prev.Username != cp.Username {
+		delete(sc.usersByName, prev.Username)
+	}
+
+	if len(cp.Emails) == 0 && len(prev.Emails) > 0 {
+		cp.Emails = slices.Clone(prev.Emails)
+	}
+
+	if len(cp.Roles) == 0 && len(prev.Roles) > 0 {
+		cp.Roles = slices.Clone(prev.Roles)
+	}
+
+	if !cp.HasActive && prev.HasActive {
+		cp.Active = prev.Active
+		cp.HasActive = true
+	}
+
+	if !cp.HasUTCOffset && prev.HasUTCOffset {
+		cp.UTCOffset = prev.UTCOffset
+		cp.HasUTCOffset = true
+	}
+
+	if cp.LastLogin.Time.IsZero() && !prev.LastLogin.Time.IsZero() {
+		cp.LastLogin = prev.LastLogin
+	}
+}
+
 func (sc *stateCache) upsertUserLocked(cp *User) {
 	if prev, ok := sc.usersByID[cp.ID]; ok {
-		if prev.Username != "" && prev.Username != cp.Username {
-			delete(sc.usersByName, prev.Username)
-		}
-
-		if !cp.HasActive && prev.HasActive {
-			cp.Active = prev.Active
-			cp.HasActive = true
-		}
-
-		if !cp.HasUTCOffset && prev.HasUTCOffset {
-			cp.UTCOffset = prev.UTCOffset
-			cp.HasUTCOffset = true
-		}
-
-		if cp.LastLogin.Time.IsZero() && !prev.LastLogin.Time.IsZero() {
-			cp.LastLogin = prev.LastLogin
-		}
+		sc.mergePrevUserLocked(prev, cp)
 	}
 
 	sc.usersByID[cp.ID] = cp
@@ -247,6 +274,88 @@ func (sc *stateCache) userLastActivity(userID string) int64 {
 	return sc.lastActivity[userID]
 }
 
+func (sc *stateCache) markStatusVerifiedLocked(userID string) {
+	if userID == "" {
+		return
+	}
+
+	activity := sc.lastActivity[userID]
+	if activity <= 0 {
+		return
+	}
+
+	sc.statusVerified[userID] = statusVerification{
+		at:       time.Now().Unix(),
+		activity: activity,
+	}
+}
+
+func (sc *stateCache) markStatusVerified(userID string) {
+	if userID == "" {
+		return
+	}
+
+	sc.mu.Lock()
+	sc.markStatusVerifiedLocked(userID)
+	sc.mu.Unlock()
+}
+
+func (sc *stateCache) statusVerifiedAt(userID string) int64 {
+	if userID == "" {
+		return 0
+	}
+
+	sc.mu.RLock()
+	defer sc.mu.RUnlock()
+
+	verified := sc.statusVerified[userID]
+	if verified.at == 0 || verified.activity != sc.lastActivity[userID] {
+		return 0
+	}
+
+	return verified.at
+}
+
+func (sc *stateCache) reserveStatusFetch(userID string, minInterval time.Duration) (*User, bool, bool) {
+	sc.mu.Lock()
+	defer sc.mu.Unlock()
+
+	cached, hasCached := sc.usersByID[userID]
+	lastREST := sc.statusRESTFetched[userID]
+
+	if hasCached && lastREST > 0 && time.Since(time.Unix(lastREST, 0)) <= minInterval {
+		return cloneUser(cached), true, false
+	}
+
+	sc.statusRESTFetched[userID] = time.Now().Unix()
+
+	if hasCached {
+		return cloneUser(cached), true, true
+	}
+
+	return nil, false, true
+}
+
+func (sc *stateCache) stampStatusFetch(userID string) {
+	if userID == "" {
+		return
+	}
+
+	sc.mu.Lock()
+	sc.statusRESTFetched[userID] = time.Now().Unix()
+	sc.mu.Unlock()
+}
+
+func (sc *stateCache) clearStatusFetch(userID string) {
+	if userID == "" {
+		return
+	}
+
+	sc.mu.Lock()
+	delete(sc.statusRESTFetched, userID)
+	sc.mu.Unlock()
+}
+
 func (sc *stateCache) seedUserRef(ref UserRef) {
 	if ref.ID == "" || ref.Username == "" || ref.ID == "all" || ref.ID == "here" {
 		return
@@ -290,6 +399,8 @@ func (sc *stateCache) updateUserPresence(userID, username, status, statusText st
 	if status == StatusOnline {
 		sc.recordActivityLocked(userID, time.Now().UnixMilli())
 	}
+
+	sc.markStatusVerifiedLocked(userID)
 
 	if hasStatusText {
 		u.StatusText = statusText
@@ -508,6 +619,19 @@ func (sc *stateCache) removeRoomMember(roomID, userID string) {
 		})
 	}
 	sc.mu.Unlock()
+}
+
+func (sc *stateCache) roomHasCachedMember(roomID, userID string) bool {
+	if roomID == "" || userID == "" {
+		return false
+	}
+
+	sc.mu.RLock()
+	defer sc.mu.RUnlock()
+
+	uids, ok := sc.roomMembers[roomID]
+
+	return ok && slices.Contains(uids, userID)
 }
 
 func (sc *stateCache) roomMemberIDs(roomID string) ([]string, bool) {
