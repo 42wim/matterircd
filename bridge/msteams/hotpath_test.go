@@ -1638,4 +1638,116 @@ func TestMSTeamsAttachmentsToBridgeFilesDimensions(t *testing.T) {
 	}
 
 	assert.Equal(t, "https://us-api.asm.skype.com/v1/objects/0-cus-d1-abc/views/imgo", fallback[0].URL)
+	assert.False(t, isTeamsAMSURL("javascript://us-api.asm.skype.com/v1/objects/0-cus-d1-abc/views/imgo"))
+}
+
+func TestMSTeamsPostMessageURLAndAMSEventRewrite(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"conversations":[]}`))
+	}))
+	t.Cleanup(srv.Close)
+
+	newTestTeams := func(acctType msteamsclient.AccountType) (*MSTeams, chan *bridge.Event) {
+		mc := msteamsclient.New(msteamsclient.Credentials{
+			AccountType:    acctType,
+			ChatServiceURL: srv.URL,
+			TokenState: &msteamsclient.TokenState{ //nolint:gosec // mock token in test
+				AccountType:      acctType,
+				SkypeToken:       "mock-token",
+				SkypeTokenExpiry: time.Now().Add(time.Hour),
+				UserMRI:          "8:orgid:me",
+				DisplayName:      "Me",
+				Endpoints: msteamsclient.RegionEndpoints{
+					ChatService: srv.URL,
+					MiddleTier:  srv.URL,
+				},
+			},
+		})
+		mc.DisableTrouter = true
+
+		err := mc.Login(t.Context())
+		if err != nil {
+			t.Fatalf("Login failed: %v", err)
+		}
+
+		t.Cleanup(func() {
+			_ = mc.Logout(context.Background())
+		})
+
+		mc.CacheUser(&msteamsclient.User{MRI: "8:orgid:alice", DisplayName: "Alice"})
+
+		msgParentCache, _ := lru.New[string, CachedPost](16)
+		msgConvCache, _ := lru.New[string, string](16)
+		evCh := make(chan *bridge.Event, 4)
+		m := &MSTeams{
+			mc:             mc,
+			cfg:            loadTestMSTeamsConfig(t),
+			ctx:            t.Context(),
+			eventChan:      evCh,
+			msgParentCache: msgParentCache,
+			msgConvCache:   msgConvCache,
+			chanByID:       make(map[string]string),
+			idByChan:       make(map[string]string),
+			nickByMRI:      map[string]string{"8:orgid:alice": "alice"},
+			mriByNick:      map[string]string{"alice": "8:orgid:alice"},
+		}
+		m.connected.Store(true)
+
+		return m, evCh
+	}
+
+	post := &msteamsclient.ChatMessage{
+		ID:             "1798342815037",
+		ConversationID: "19:conv@thread.v2",
+		FromMRI:        "8:orgid:alice",
+		DisplayName:    "Alice",
+		Attachments: []msteamsclient.Attachment{{
+			ContentType: "image/png",
+			URL:         "https://us-api.asm.skype.com/v1/objects/0-cus-d1-abc/views/imgo",
+			Width:       1536,
+			Height:      2040,
+		}},
+	}
+
+	// Nil receiver, nil client, and nil post safety.
+	var nilBridge *MSTeams
+
+	wantWorkURL := "https://teams.microsoft.com/l/message/19:conv@thread.v2/1798342815037"
+	assert.Equal(t, wantWorkURL, nilBridge.postMessageURL(post))
+	assert.Empty(t, (&MSTeams{}).postMessageURL(nil))
+
+	// Personal account rewrites AMS URL to teams.live.com in emitFileEvent and chatMessageToEvent.
+	personal, personalCh := newTestTeams(msteamsclient.AccountPersonal)
+	wantPersonalURL := "https://teams.live.com/l/message/19:conv@thread.v2/1798342815037"
+	assert.Equal(t, wantPersonalURL, personal.postMessageURL(post))
+
+	personal.emitFileEvent(post)
+
+	fileEv := <-personalCh
+
+	fe, ok := fileEv.Data.(*bridge.FileEvent)
+	if !ok || len(fe.Files) != 1 {
+		t.Fatalf("expected FileEvent with 1 file, got %#v", fileEv.Data)
+	}
+
+	assert.Equal(t, wantPersonalURL, fe.Files[0].URL)
+	assert.Equal(t, 1536, fe.Files[0].Width)
+	assert.Equal(t, 2040, fe.Files[0].Height)
+
+	histEv := personal.chatMessageToEvent(t.Context(), post, "scrollback")
+	if histEv == nil {
+		t.Fatal("expected scrollback event")
+	}
+
+	cm, ok := histEv.Data.(*bridge.ChannelMessageEvent)
+	if !ok || len(cm.Files) != 1 {
+		t.Fatalf("expected ChannelMessageEvent with 1 file, got %#v", histEv.Data)
+	}
+
+	assert.Equal(t, wantPersonalURL, cm.Files[0].URL)
+
+	// Work account rewrites AMS URL to teams.microsoft.com.
+	work, _ := newTestTeams(msteamsclient.AccountWork)
+	assert.Equal(t, wantWorkURL, work.postMessageURL(post))
 }

@@ -859,6 +859,11 @@ func isTeamsAMSURL(raw string) bool {
 		return false
 	}
 
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "https" && scheme != "http" {
+		return false
+	}
+
 	if !strings.Contains(u.Path, "/v1/objects/") && !strings.Contains(u.Path, "/hostedContents/") {
 		return false
 	}
