@@ -154,7 +154,7 @@ github.com/matterbridge/signalclient
 # github.com/matterbridge/slackclient v0.0.0-20261227100750-3fc88aae382d
 ## explicit; go 1.26.2
 github.com/matterbridge/slackclient
-# github.com/matterbridge/whatsappclient v0.0.0-20261227050422-7d6c8447e9a1
+# github.com/matterbridge/whatsappclient v0.0.0-20261227205911-8f61442693dd
 ## explicit; go 1.26.0
 github.com/matterbridge/whatsappclient
 # github.com/mattermost/go-i18n v1.11.1-0.20211013152124-5c415071e404
