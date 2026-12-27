@@ -20,6 +20,7 @@ import (
 	"go.mau.fi/mautrix-signal/pkg/signalmeow"
 	"go.mau.fi/mautrix-signal/pkg/signalmeow/protobuf/signalpb"
 	"go.mau.fi/mautrix-signal/pkg/signalmeow/store"
+	"go.mau.fi/mautrix-signal/pkg/signalmeow/types"
 	"go.mau.fi/mautrix-signal/pkg/signalmeow/web"
 	"go.mau.fi/util/dbutil"
 
@@ -45,21 +46,25 @@ func Enabled() bool {
 // UsersCache holds cached Signal contacts, groups, and canonical identity aliases.
 // Its lock is separate from Client.RWMutex so I/O never blocks cache reads.
 type UsersCache struct {
-	mu           sync.RWMutex
-	users        map[string]*User
-	pniToACI     map[string]string
-	phoneToACI   map[string]string
-	usernameToID map[string]string
-	groups       map[string]*Group
+	mu                sync.RWMutex
+	users             map[string]*User
+	pniToACI          map[string]string
+	phoneToACI        map[string]string
+	usernameToID      map[string]string
+	groups            map[string]*Group
+	profileCacheUntil map[string]time.Time
+	profileInFlight   map[string]*profileFlight
 }
 
 func newUsersCache() *UsersCache {
 	return &UsersCache{
-		users:        make(map[string]*User),
-		pniToACI:     make(map[string]string),
-		phoneToACI:   make(map[string]string),
-		usernameToID: make(map[string]string),
-		groups:       make(map[string]*Group),
+		users:             make(map[string]*User),
+		pniToACI:          make(map[string]string),
+		phoneToACI:        make(map[string]string),
+		usernameToID:      make(map[string]string),
+		groups:            make(map[string]*Group),
+		profileCacheUntil: make(map[string]time.Time),
+		profileInFlight:   make(map[string]*profileFlight),
 	}
 }
 
@@ -103,6 +108,7 @@ type Client struct {
 	wsPingFunc             func(ctx context.Context) error
 	forceReconnectFunc     func()
 	downloadAttachmentFunc func(ctx context.Context, ptr *signalpb.AttachmentPointer) ([]byte, error)
+	fetchProfileFunc       func(ctx context.Context, aci uuid.UUID, refreshAfter time.Duration) (*types.Profile, error)
 	httpPingURL            string
 
 	sentCache          *lru.Cache[string, struct{}]

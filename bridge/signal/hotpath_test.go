@@ -1698,3 +1698,114 @@ func TestSignalFormatAttachmentMetadataUnicode(t *testing.T) {
 	}
 	assert.Equal(t, "\x0312[📎attachment: image/jpeg, 1542×2048, 72 KBytes]\x03", s.composePostText(postOnly))
 }
+
+func TestSignalWhoisParity(t *testing.T) {
+	// Nil client and empty userID guards return empty/safe defaults without panicking.
+	nilBridge := &Signal{}
+
+	status, err := nilBridge.StatusUser(t.Context(), "11111111-2222-3333-4444-555555555555")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	assert.Empty(t, status)
+	assert.Equal(t, bridge.UserDetails{}, nilBridge.UserDetails(t.Context(), "11111111-2222-3333-4444-555555555555"))
+
+	chs, err := nilBridge.GetUserChannels(t.Context(), "11111111-2222-3333-4444-555555555555")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	assert.Empty(t, chs)
+
+	const (
+		meACI    = "00000000-0000-0000-0000-000000000001"
+		aliceACI = "11111111-2222-3333-4444-555555555555"
+		bobACI   = "22222222-3333-4444-5555-666666666666"
+	)
+
+	sc := signalclient.New(signalclient.Credentials{})
+	sc.User = &signalclient.User{
+		ACI:         meACI,
+		PhoneNumber: "+15550100000",
+		ProfileName: "Me",
+		Me:          true,
+	}
+	sc.CacheUser(sc.User)
+	sc.CacheUser(&signalclient.User{
+		ACI:         aliceACI,
+		PhoneNumber: "+15550100111",
+		Username:    "alice.01",
+		ProfileName: "Alice",
+		AboutEmoji:  "🏔️",
+		About:       "Hiking",
+	})
+	sc.CacheUser(&signalclient.User{
+		ACI:         bobACI,
+		ProfileName: "Bob",
+	})
+	sc.CacheGroup(&signalclient.Group{
+		ID:      "grp-ops",
+		Title:   "Ops",
+		Members: []string{meACI, aliceACI},
+	})
+	sc.CacheGroup(&signalclient.Group{
+		ID:      "grp-other",
+		Title:   "Other",
+		Members: []string{meACI, bobACI},
+	})
+
+	s := &Signal{
+		sc:        sc,
+		chanByID:  make(map[string]string),
+		idByChan:  make(map[string]string),
+		nickByACI: make(map[string]string),
+		aciByNick: make(map[string]string),
+	}
+	s.rebuildNames()
+
+	// Empty userID guard on live bridge.
+	status, err = s.StatusUser(t.Context(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	assert.Empty(t, status)
+	assert.Equal(t, bridge.UserDetails{}, s.UserDetails(t.Context(), ""))
+
+	chs, err = s.GetUserChannels(t.Context(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	assert.Empty(t, chs)
+
+	// StatusUser surfaces About via online (...) while IsOnline stays true (RPL_WHOISSPECIAL, no DM RPL_AWAY spam).
+	status, err = s.StatusUser(t.Context(), aliceACI)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	assert.Equal(t, "online (About: 🏔️ Hiking)", status)
+	assert.True(t, s.IsOnline(status))
+
+	status, err = s.StatusUser(t.Context(), bobACI)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	assert.Equal(t, "online", status)
+	assert.True(t, s.IsOnline(status))
+
+	// UserDetails reports phone and own-ACI verified status (including via alias).
+	assert.Equal(t, bridge.UserDetails{Phone: "+15550100000", Secure: true}, s.UserDetails(t.Context(), "+15550100000"))
+	assert.Equal(t, bridge.UserDetails{Phone: "+15550100111", Secure: false}, s.UserDetails(t.Context(), aliceACI))
+
+	// GetUserChannels resolves memberships via GetUserGroupIDs including alias lookup.
+	chs, err = s.GetUserChannels(t.Context(), "alice.01")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	assert.Equal(t, []string{"ops"}, chs)
+}
