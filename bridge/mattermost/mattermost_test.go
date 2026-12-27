@@ -2457,3 +2457,53 @@ func TestMattermostHandleFileEventAndEmptyMessageDebugLogs(t *testing.T) {
 	assert.Equal(t, "channel_message", (<-m.eventChan).Type)
 	assert.Equal(t, "file_event", (<-m.eventChan).Type)
 }
+
+func TestConvertFilesInfoDimensions(t *testing.T) {
+	files := convertFilesInfo([]*matterclient.FileInfo{
+		{
+			Name:     "photo.jpg",
+			Size:     274 * 1024,
+			URL:      "https://chat.example/api/v4/files/f1",
+			MimeType: "image/jpeg",
+			Width:    1536,
+			Height:   2040,
+		},
+		{
+			Name:     "notes.pdf",
+			Size:     12 * 1024,
+			URL:      "https://chat.example/api/v4/files/f2",
+			MimeType: "application/pdf",
+		},
+	})
+	if len(files) != 2 {
+		t.Fatalf("expected 2 files, got %d", len(files))
+	}
+
+	assert.Equal(t, 1536, files[0].Width)
+	assert.Equal(t, 2040, files[0].Height)
+	assert.Equal(t, 0, files[1].Width)
+	assert.Equal(t, 0, files[1].Height)
+
+	// End-to-end check through GetFilesInfoFromPost -> matterclient -> convertFilesInfo.
+	m := &Mattermost{mc: &matterclient.Client{Credentials: &matterclient.Credentials{Server: "chat.example"}}}
+
+	postFiles := m.GetFilesInfoFromPost(t.Context(), &model.Post{
+		FileIds: []string{"f1"},
+		Metadata: &model.PostMetadata{
+			Files: []*model.FileInfo{{
+				Id:       "f1",
+				Name:     "photo.jpg",
+				Size:     274 * 1024,
+				MimeType: "image/jpeg",
+				Width:    1536,
+				Height:   2040,
+			}},
+		},
+	})
+	if len(postFiles) != 1 {
+		t.Fatalf("expected 1 post file, got %d", len(postFiles))
+	}
+
+	assert.Equal(t, 1536, postFiles[0].Width)
+	assert.Equal(t, 2040, postFiles[0].Height)
+}

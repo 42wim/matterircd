@@ -1694,7 +1694,7 @@ func TestSignalFormatAttachmentMetadataUnicode(t *testing.T) {
 	assert.Equal(t, "see attached \x0312[📎attachment: report.pdf, application/pdf, 4 KBytes]\x03", s.composePostText(post))
 
 	postOnly := &signalclient.ChatMessage{
-		Attachments: []signalclient.Attachment{{ContentType: "image/jpeg", Size: 72 * 1024}},
+		Attachments: []signalclient.Attachment{{ContentType: "image/jpeg", Size: 72 * 1024, Width: 1542, Height: 2048}},
 	}
-	assert.Equal(t, "\x0312[📎attachment: image/jpeg, 72 KBytes]\x03", s.composePostText(postOnly))
+	assert.Equal(t, "\x0312[📎attachment: image/jpeg, 1542×2048, 72 KBytes]\x03", s.composePostText(postOnly))
 }

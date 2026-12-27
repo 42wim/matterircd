@@ -16,13 +16,15 @@ func TestExtractMediaContentAttachments(t *testing.T) {
 	encSHA := []byte("enc-sha256")
 
 	cases := []struct {
-		name      string
-		msg       *waE2E.Message
-		wantType  whatsmeow.MediaType
-		wantMIME  string
-		wantFile  string
-		wantCap   string
-		wantBytes uint64
+		name       string
+		msg        *waE2E.Message
+		wantType   whatsmeow.MediaType
+		wantMIME   string
+		wantFile   string
+		wantCap    string
+		wantBytes  uint64
+		wantWidth  uint32
+		wantHeight uint32
 	}{
 		{
 			name: "image",
@@ -31,16 +33,20 @@ func TestExtractMediaContentAttachments(t *testing.T) {
 					Caption:       new("sunset"),
 					Mimetype:      new("image/jpeg"),
 					FileLength:    new(uint64(12345)),
+					Width:         new(uint32(1204)),
+					Height:        new(uint32(1600)),
 					DirectPath:    new("/v/t62.7118-24/image1"),
 					MediaKey:      bytes.Clone(mediaKey),
 					FileSHA256:    bytes.Clone(sha),
 					FileEncSHA256: bytes.Clone(encSHA),
 				},
 			},
-			wantType:  whatsmeow.MediaImage,
-			wantMIME:  "image/jpeg",
-			wantCap:   "sunset",
-			wantBytes: 12345,
+			wantType:   whatsmeow.MediaImage,
+			wantMIME:   "image/jpeg",
+			wantCap:    "sunset",
+			wantBytes:  12345,
+			wantWidth:  1204,
+			wantHeight: 1600,
 		},
 		{
 			name: "video",
@@ -49,16 +55,20 @@ func TestExtractMediaContentAttachments(t *testing.T) {
 					Caption:       new("clip"),
 					Mimetype:      new("video/mp4"),
 					FileLength:    new(uint64(54321)),
+					Width:         new(uint32(1920)),
+					Height:        new(uint32(1080)),
 					DirectPath:    new("/v/t62.7161-24/vid1"),
 					MediaKey:      bytes.Clone(mediaKey),
 					FileSHA256:    bytes.Clone(sha),
 					FileEncSHA256: bytes.Clone(encSHA),
 				},
 			},
-			wantType:  whatsmeow.MediaVideo,
-			wantMIME:  "video/mp4",
-			wantCap:   "clip",
-			wantBytes: 54321,
+			wantType:   whatsmeow.MediaVideo,
+			wantMIME:   "video/mp4",
+			wantCap:    "clip",
+			wantBytes:  54321,
+			wantWidth:  1920,
+			wantHeight: 1080,
 		},
 		{
 			name: "document",
@@ -102,15 +112,19 @@ func TestExtractMediaContentAttachments(t *testing.T) {
 				StickerMessage: &waE2E.StickerMessage{
 					Mimetype:      new("image/webp"),
 					FileLength:    new(uint64(2048)),
+					Width:         new(uint32(512)),
+					Height:        new(uint32(512)),
 					DirectPath:    new("/v/t62.15575-24/stk1"),
 					MediaKey:      bytes.Clone(mediaKey),
 					FileSHA256:    bytes.Clone(sha),
 					FileEncSHA256: bytes.Clone(encSHA),
 				},
 			},
-			wantType:  whatsmeow.MediaImage,
-			wantMIME:  "image/webp",
-			wantBytes: 2048,
+			wantType:   whatsmeow.MediaImage,
+			wantMIME:   "image/webp",
+			wantBytes:  2048,
+			wantWidth:  512,
+			wantHeight: 512,
 		},
 	}
 
@@ -124,8 +138,23 @@ func TestExtractMediaContentAttachments(t *testing.T) {
 			}
 
 			att := atts[0]
-			if att.Filename != tc.wantFile || att.ContentType != tc.wantMIME || att.Size != tc.wantBytes {
-				t.Fatalf("unexpected attachment metadata: %+v", att)
+			wantMeta := Attachment{
+				Filename:    tc.wantFile,
+				ContentType: tc.wantMIME,
+				Size:        tc.wantBytes,
+				Width:       tc.wantWidth,
+				Height:      tc.wantHeight,
+			}
+
+			gotMeta := Attachment{
+				Filename:    att.Filename,
+				ContentType: att.ContentType,
+				Size:        att.Size,
+				Width:       att.Width,
+				Height:      att.Height,
+			}
+			if gotMeta != wantMeta {
+				t.Fatalf("unexpected attachment metadata: got %+v, want %+v", gotMeta, wantMeta)
 			}
 
 			if !att.Downloadable() {

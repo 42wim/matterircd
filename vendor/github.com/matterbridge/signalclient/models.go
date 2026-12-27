@@ -84,6 +84,8 @@ type Attachment struct {
 	Filename    string
 	ContentType string
 	Size        uint32
+	Width       uint32
+	Height      uint32
 
 	ref attachmentRef
 }

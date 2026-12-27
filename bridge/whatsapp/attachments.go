@@ -106,6 +106,8 @@ func (w *WhatsApp) registerAttachments(
 			Filename:      a.Filename,
 			ContentType:   a.ContentType,
 			Size:          int64(min(a.Size, math.MaxInt64)),
+			Width:         uint32DimToInt(a.Width),
+			Height:        uint32DimToInt(a.Height),
 			Downloadable:  w.isAttachmentDownloadable(a),
 			ProxyOverHTTP: true,
 			Handle:        a,

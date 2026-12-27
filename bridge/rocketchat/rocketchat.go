@@ -1325,6 +1325,44 @@ func (r *RocketChat) resolveMentionName(byID map[string]string, uid string) stri
 	return ""
 }
 
+func attachmentMatchesFile(att *rocketchatclient.Attachment, fileID string) bool {
+	if att.MessageLink != "" || fileID == "" {
+		return false
+	}
+
+	needle := "/file-upload/" + fileID
+
+	for _, raw := range [...]string{att.TitleLink, att.ImageURL, att.AudioURL, att.VideoURL} {
+		_, rest, ok := strings.Cut(raw, needle)
+		if !ok {
+			continue
+		}
+
+		if rest == "" || rest[0] == '/' || rest[0] == '?' {
+			return true
+		}
+	}
+
+	return false
+}
+
+func findFileAttachment(attachments []rocketchatclient.Attachment, fileID string, fallbackFirst bool) *rocketchatclient.Attachment {
+	for i := range attachments {
+		if attachmentMatchesFile(&attachments[i], fileID) {
+			return &attachments[i]
+		}
+	}
+
+	if fallbackFirst && len(attachments) > 0 && attachments[0].MessageLink == "" {
+		att := &attachments[0]
+		if cmp.Or(att.TitleLink, att.ImageURL, att.AudioURL, att.VideoURL) == "" {
+			return att
+		}
+	}
+
+	return nil
+}
+
 func (r *RocketChat) extractFiles(msg *rocketchatclient.Message) []*bridge.File {
 	if msg == nil {
 		return nil
@@ -1334,16 +1372,27 @@ func (r *RocketChat) extractFiles(msg *rocketchatclient.Message) []*bridge.File 
 		return r.extractAttachmentFiles(msg.Attachments)
 	}
 
-	var firstAttSize int64
-	if len(msg.Attachments) > 0 {
-		firstAttSize = msg.Attachments[0].ImageSize
+	seen := make(map[string]struct{}, 1+len(msg.Files))
+
+	var primaryAtt *rocketchatclient.Attachment
+	if msg.File != nil {
+		primaryAtt = findFileAttachment(msg.Attachments, msg.File.ID, true)
 	}
 
-	seen := make(map[string]struct{}, 1+len(msg.Files))
-	files := r.appendMessageFile(nil, seen, msg.File, firstAttSize)
+	files := r.appendMessageFile(nil, seen, msg.File, primaryAtt)
 
 	for i := range msg.Files {
-		files = r.appendMessageFile(files, seen, &msg.Files[i], 0)
+		f := &msg.Files[i]
+		if f.ID == "" {
+			continue
+		}
+
+		if _, exists := seen[f.ID]; exists {
+			continue
+		}
+
+		att := findFileAttachment(msg.Attachments, f.ID, len(files) == 0)
+		files = r.appendMessageFile(files, seen, f, att)
 	}
 
 	if len(files) > 0 {
@@ -1353,7 +1402,7 @@ func (r *RocketChat) extractFiles(msg *rocketchatclient.Message) []*bridge.File 
 	return r.extractAttachmentFiles(msg.Attachments)
 }
 
-func (r *RocketChat) appendMessageFile(files []*bridge.File, seen map[string]struct{}, f *rocketchatclient.File, size int64) []*bridge.File {
+func (r *RocketChat) appendMessageFile(files []*bridge.File, seen map[string]struct{}, f *rocketchatclient.File, att *rocketchatclient.Attachment) []*bridge.File {
 	if f == nil || f.ID == "" {
 		return files
 	}
@@ -1369,11 +1418,30 @@ func (r *RocketChat) appendMessageFile(files []*bridge.File, seen map[string]str
 		return files
 	}
 
+	var (
+		size     int64
+		width    int
+		height   int
+		mimeType = f.Type
+	)
+
+	if att != nil {
+		size = att.ImageSize
+		mimeType = cmp.Or(mimeType, att.ImageType)
+
+		if att.ImageDimensions != nil {
+			width = att.ImageDimensions.Width
+			height = att.ImageDimensions.Height
+		}
+	}
+
 	return append(files, &bridge.File{
 		Name:     cmp.Or(f.Name, f.ID),
 		Size:     size,
 		URL:      fileURL,
-		MimeType: f.Type,
+		MimeType: mimeType,
+		Width:    width,
+		Height:   height,
 	})
 }
 
@@ -1396,10 +1464,19 @@ func (r *RocketChat) extractAttachmentFiles(attachments []rocketchatclient.Attac
 			continue
 		}
 
+		var width, height int
+		if att.ImageDimensions != nil {
+			width = att.ImageDimensions.Width
+			height = att.ImageDimensions.Height
+		}
+
 		files = append(files, &bridge.File{
-			Name: att.Title,
-			Size: att.ImageSize,
-			URL:  resolved,
+			Name:     att.Title,
+			Size:     att.ImageSize,
+			URL:      resolved,
+			MimeType: att.ImageType,
+			Width:    width,
+			Height:   height,
 		})
 	}
 

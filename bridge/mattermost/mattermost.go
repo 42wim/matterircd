@@ -3812,6 +3812,8 @@ func convertFilesInfo(mcFiles []*matterclient.FileInfo) []*bridge.File {
 			Size:     f.Size,
 			URL:      f.URL,
 			MimeType: f.MimeType,
+			Width:    f.Width,
+			Height:   f.Height,
 		})
 	}
 

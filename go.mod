@@ -12,12 +12,12 @@ require (
 	github.com/matterbridge/googlechatclient v0.0.0-20261226050702-391047030293
 	github.com/matterbridge/logrus-prefixed-formatter v0.5.3-0.20200523233437-d971309a77ba
 	github.com/matterbridge/matrixclient v0.0.0-20261226044216-e69c41142efa
-	github.com/matterbridge/matterclient v0.0.0-20261226201537-b9d0f7469d06
+	github.com/matterbridge/matterclient v0.0.0-20261227023500-2f4aa037b689
 	github.com/matterbridge/msteamsclient v0.0.0-20261226052618-0f36c22daf34
-	github.com/matterbridge/rocketchatclient v0.0.0-20261226055338-91c5aacb8959
-	github.com/matterbridge/signalclient v0.0.0-20261226231312-a920094ff9b5
+	github.com/matterbridge/rocketchatclient v0.0.0-20261227023518-977f42a0b0df
+	github.com/matterbridge/signalclient v0.0.0-20261227023522-7f31179543f3
 	github.com/matterbridge/slackclient v0.0.0-20261226063248-78c64263ed7d
-	github.com/matterbridge/whatsappclient v0.0.0-20261226230300-09dd8081aaae
+	github.com/matterbridge/whatsappclient v0.0.0-20261227023525-ec6b51a4be2d
 	github.com/mattermost/mattermost/server/public v0.6.1
 	github.com/mattn/go-mastodon v0.0.13
 	github.com/sirupsen/logrus v1.10.2
