@@ -9,10 +9,12 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/42wim/matterircd/bridge"
 	"github.com/42wim/matterircd/config"
@@ -1051,4 +1053,97 @@ func TestMastodonWhoisSingleflightCancelCooldownAndEviction(t *testing.T) {
 	assert.True(t, hasNew)
 	assert.False(t, hasOverCap)
 	assert.Equal(t, maxAccountCacheEntries, total)
+}
+
+func TestMastodonWhoisBioTruncationGonePreCancelLRUEvictAndLogExclude(t *testing.T) {
+	// 1. Long multi-byte UTF-8 bio truncates cleanly at maxMastodonBioRunes with "...".
+	longBio := "<p>" + strings.Repeat("🌊", maxMastodonBioRunes+25) + "</p>"
+	formatted := formatMastodonBio(longBio)
+	assert.True(t, utf8.ValidString(formatted))
+	assert.Equal(t, "bio: "+strings.Repeat("🌊", maxMastodonBioRunes)+"...", formatted)
+
+	// 2. HTTP 410 Gone negative caching, pre-canceled ctx, and LogExcludeUsers suppression.
+	cfgPath := filepath.Join(t.TempDir(), "matterircd.toml")
+
+	err := os.WriteFile(cfgPath, []byte("[mastodon]\nLogExcludeUsers = [\"secret@remote.example\"]\n"), 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := config.Load(cfgPath, pflag.NewFlagSet("test-whois-exclude", pflag.ContinueOnError))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var lookupCalls atomic.Int32
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		lookupCalls.Add(1)
+
+		switch r.URL.Query().Get("acct") {
+		case "gone@remote.example":
+			w.WriteHeader(http.StatusGone)
+		default:
+			w.WriteHeader(http.StatusInternalServerError)
+		}
+	}))
+	defer srv.Close()
+
+	prevOut := logger.StandardLogger().Out
+	prevLevel := logger.GetLevel()
+
+	var logBuf bytes.Buffer
+
+	logger.SetOutput(&logBuf)
+	logger.SetLevel(logger.DebugLevel)
+	t.Cleanup(func() {
+		logger.SetOutput(prevOut)
+		logger.SetLevel(prevLevel)
+	})
+
+	m := &Mastodon{
+		ctx:        t.Context(),
+		cfg:        cfg,
+		serverHost: "mastodon.example",
+		mc:         mastodon.NewClient(&mastodon.Config{Server: srv.URL, AccessToken: "tok"}),
+	}
+	m.cacheAccount(&mastodon.Account{
+		Username: "precancel",
+		Acct:     "precancel@remote.example",
+		Avatar:   "https://cdn.example/pre.png",
+	})
+
+	// Pre-canceled context returns cached fallback with 0 HTTP calls.
+	preCanceled, cancelPre := context.WithCancel(t.Context())
+	cancelPre()
+
+	assert.Equal(t, bridge.UserDetails{Photo: "https://cdn.example/pre.png"}, m.UserDetails(preCanceled, "precancel@remote.example"))
+	assert.Equal(t, int32(0), lookupCalls.Load())
+
+	// HTTP 410 Gone is negative-cached across repeated lookups.
+	assert.Equal(t, bridge.UserDetails{}, m.UserDetails(t.Context(), "gone@remote.example"))
+	assert.Equal(t, bridge.UserDetails{}, m.UserDetails(t.Context(), "gone@remote.example"))
+	assert.Equal(t, int32(1), lookupCalls.Load())
+
+	// Excluded user's WHOIS lookup failure does not emit debug log.
+	logBuf.Reset()
+
+	_ = m.UserDetails(t.Context(), "secret@remote.example")
+	assert.NotContains(t, logBuf.String(), "secret@remote.example")
+
+	// 3. Evicting an account from the LRU clears its accountCacheUntil timestamp so future WHOIS refetches.
+	m.storeFetchedAccount("first@remote.example", &mastodon.Account{Username: "first", Acct: "first@remote.example"})
+
+	for i := range maxAccountCacheEntries {
+		m.cacheAccount(&mastodon.Account{
+			Username: fmt.Sprintf("u%d", i),
+			Acct:     fmt.Sprintf("u%d@remote.example", i),
+		})
+	}
+
+	m.whoisMu.Lock()
+	_, stillStamped := m.accountCacheUntil["first@remote.example"]
+	m.whoisMu.Unlock()
+
+	assert.False(t, stillStamped)
 }

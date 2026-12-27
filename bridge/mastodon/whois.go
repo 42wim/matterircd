@@ -20,6 +20,7 @@ const (
 	whoisCacheTTL          = 5 * time.Minute
 	whoisErrorCooldown     = 30 * time.Second
 	maxAccountCacheEntries = 4096
+	maxMastodonBioRunes    = 300
 )
 
 type accountFlight struct {
@@ -42,6 +43,11 @@ func formatMastodonBio(note string) string {
 	collapsed := strings.Join(strings.Fields(stripHTMLTags(note)), " ")
 	if collapsed == "" {
 		return ""
+	}
+
+	runes := []rune(collapsed)
+	if len(runes) > maxMastodonBioRunes {
+		collapsed = strings.TrimSpace(string(runes[:maxMastodonBioRunes])) + "..."
 	}
 
 	return "bio: " + collapsed
@@ -95,6 +101,14 @@ func (m *Mastodon) normalizeLookupKey(userID string) string {
 	return strings.ToLower(strings.TrimSpace(userID))
 }
 
+func (m *Mastodon) ensureAccountsLocked() {
+	if m.accounts == nil {
+		m.accounts, _ = simplelru.NewLRU[string, *mastodon.Account](maxAccountCacheEntries, func(evictedKey string, _ *mastodon.Account) {
+			delete(m.accountCacheUntil, evictedKey)
+		})
+	}
+}
+
 func (m *Mastodon) cacheAccount(acct *mastodon.Account) {
 	if m == nil || acct == nil || acct.Username == "" {
 		return
@@ -108,10 +122,7 @@ func (m *Mastodon) cacheAccount(acct *mastodon.Account) {
 	cp := cloneAccount(acct)
 
 	m.whoisMu.Lock()
-	if m.accounts == nil {
-		m.accounts, _ = simplelru.NewLRU[string, *mastodon.Account](maxAccountCacheEntries, nil)
-	}
-
+	m.ensureAccountsLocked()
 	m.accounts.Add(key, cp)
 	m.whoisMu.Unlock()
 }
@@ -129,6 +140,18 @@ func (m *Mastodon) cachedAccountLocked(key string) *mastodon.Account {
 	return cloneAccount(acct)
 }
 
+func (m *Mastodon) cachedMeAccount(key string) *mastodon.Account {
+	m.RLock()
+	me := m.me
+	m.RUnlock()
+
+	if me != nil && m.canonicalAccountKey(me) == key {
+		return cloneAccount(me)
+	}
+
+	return nil
+}
+
 func (m *Mastodon) cachedAccount(userID string) *mastodon.Account {
 	key := m.normalizeLookupKey(userID)
 	if key == "" {
@@ -143,15 +166,7 @@ func (m *Mastodon) cachedAccount(userID string) *mastodon.Account {
 		return acct
 	}
 
-	m.RLock()
-	me := m.me
-	m.RUnlock()
-
-	if me != nil && m.canonicalAccountKey(me) == key {
-		return cloneAccount(me)
-	}
-
-	return nil
+	return m.cachedMeAccount(key)
 }
 
 func (m *Mastodon) isSelfAccount(key string) bool {
@@ -218,7 +233,7 @@ func (m *Mastodon) acquireAccountFetch(ctx context.Context, key string) (*mastod
 				return cached, true, nil
 			}
 
-			return m.cachedAccount(key), true, nil
+			return m.cachedMeAccount(key), true, nil
 		}
 
 		if flight, busy := m.accountInFlight[key]; busy {
@@ -236,7 +251,7 @@ func (m *Mastodon) acquireAccountFetch(ctx context.Context, key string) (*mastod
 					return cached, true, nil
 				}
 
-				return m.cachedAccount(key), true, nil
+				return m.cachedMeAccount(key), true, nil
 			}
 		}
 
@@ -247,7 +262,7 @@ func (m *Mastodon) acquireAccountFetch(ctx context.Context, key string) (*mastod
 				return cached, true, nil
 			}
 
-			return m.cachedAccount(key), true, nil
+			return m.cachedMeAccount(key), true, nil
 		}
 
 		if m.accountInFlight == nil {
@@ -338,7 +353,7 @@ func (m *Mastodon) executeAccountFetch(ctx context.Context, key, rawUserID strin
 		return finishAccountFlight(flight, cloneAccount(fetched))
 	}
 
-	if err != nil {
+	if err != nil && !m.isLogExcludedKey(key, cached) {
 		logger.Debugf("mastodon WHOIS lookup for %s failed: %v", key, err)
 	}
 
@@ -351,16 +366,30 @@ func (m *Mastodon) executeAccountFetch(ctx context.Context, key, rawUserID strin
 	return finishAccountFlight(flight, cached)
 }
 
+func (m *Mastodon) isLogExcludedKey(key string, cached *mastodon.Account) bool {
+	if m.isLogExcludedAccount(cached) {
+		return true
+	}
+
+	if m == nil || m.cfg == nil {
+		return false
+	}
+
+	brCfg := &m.cfg.Current().Mastodon.Bridge
+	if !brCfg.HasLogExcludeUsers() {
+		return false
+	}
+
+	return brCfg.IsLogExcludedUser(key, strings.ReplaceAll(key, "@", "|"))
+}
+
 func (m *Mastodon) storeFetchedAccount(key string, acct *mastodon.Account) {
 	now := time.Now()
 	cp := cloneAccount(acct)
 	canonKey := m.canonicalAccountKey(cp)
 
 	m.whoisMu.Lock()
-	if m.accounts == nil {
-		m.accounts, _ = simplelru.NewLRU[string, *mastodon.Account](maxAccountCacheEntries, nil)
-	}
-
+	m.ensureAccountsLocked()
 	m.accounts.Add(key, cp)
 
 	if canonKey != "" && canonKey != key {
