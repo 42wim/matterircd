@@ -1152,6 +1152,8 @@ func attachmentsToBridgeFiles(atts []googlechatclient.Attachment) []*bridge.File
 			Size:     a.Size,
 			URL:      a.URL,
 			MimeType: a.ContentType,
+			Width:    a.Width,
+			Height:   a.Height,
 		})
 	}
 

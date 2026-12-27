@@ -2,6 +2,7 @@ package googlechatclient
 
 import (
 	"fmt"
+	"math"
 	"strings"
 
 	"google.golang.org/protobuf/encoding/protowire"
@@ -61,6 +62,8 @@ type protoAnnotation struct {
 	UploadToken       string
 	UploadName        string
 	UploadMIME        string
+	UploadWidth       int
+	UploadHeight      int
 	UploadRaw         []byte
 	DriveID           string
 	DriveTitle        string
@@ -919,10 +922,42 @@ func decodeUploadMetadata(b []byte, a *protoAnnotation) {
 			a.UploadName = decodeString(val)
 		case 4:
 			a.UploadMIME = decodeString(val)
+		case 5:
+			a.UploadWidth, a.UploadHeight = decodeDimension(decodeBytes(val))
 		}
 
 		return nil
 	})
+}
+
+func decodeDimension(b []byte) (int, int) {
+	var width, height int
+
+	_ = walkFields(b, func(num protowire.Number, typ protowire.Type, val []byte) error {
+		if typ != protowire.VarintType {
+			return nil
+		}
+
+		v := decodeVarint(val)
+		if v == 0 || v > math.MaxInt32 {
+			return nil
+		}
+
+		switch num {
+		case 1:
+			width = int(v)
+		case 2:
+			height = int(v)
+		}
+
+		return nil
+	})
+
+	if width <= 0 || height <= 0 {
+		return 0, 0
+	}
+
+	return width, height
 }
 
 func describeProtoFields(b []byte) string {

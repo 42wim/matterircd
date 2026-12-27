@@ -1577,3 +1577,30 @@ LogExcludeChannels = ["#noisy-channel", "19:by-id@thread.tacv2"]
 	assert.False(t, mutatedLong)
 	assert.False(t, mutatedGrp)
 }
+
+func TestMSTeamsAttachmentsToBridgeFilesDimensions(t *testing.T) {
+	files := attachmentsToBridgeFiles([]msteamsclient.Attachment{
+		{
+			Name:        "MMh6kVFu.png",
+			ContentType: "image/png",
+			URL:         "https://tenant.sharepoint.com/MMh6kVFu.png",
+			Size:        44032,
+			Width:       652,
+			Height:      437,
+		},
+		{
+			Name:        "notes.pdf",
+			ContentType: "application/pdf",
+			URL:         "https://tenant.sharepoint.com/notes.pdf",
+		},
+	})
+	if len(files) != 2 {
+		t.Fatalf("expected 2 files, got %d", len(files))
+	}
+
+	assert.Equal(t, int64(44032), files[0].Size)
+	assert.Equal(t, 652, files[0].Width)
+	assert.Equal(t, 437, files[0].Height)
+	assert.Equal(t, 0, files[1].Width)
+	assert.Equal(t, 0, files[1].Height)
+}

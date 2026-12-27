@@ -144,6 +144,8 @@ type Attachment struct {
 	ContentType string
 	URL         string
 	Size        int64
+	Width       int
+	Height      int
 }
 
 // ReactionUser records a user who applied a reaction key at a given timestamp.

@@ -582,19 +582,7 @@ func (c *Client) applySingleAnnotation(ann protoAnnotation, mentions *[]Mention,
 	}
 
 	if ann.UploadToken != "" {
-		name := ann.UploadName
-		if name == "" {
-			name = "attachment"
-		}
-
-		c.traceUploadMetadata(name, ann.UploadRaw)
-
-		*attachments = append(*attachments, Attachment{
-			ID:          ann.UploadToken,
-			Name:        name,
-			ContentType: ann.UploadMIME,
-			URL:         c.buildAttachmentURL(ann.UploadToken, ann.UploadMIME),
-		})
+		*attachments = append(*attachments, c.buildUploadAttachment(ann))
 
 		return
 	}
@@ -626,6 +614,24 @@ func (c *Client) applySingleAnnotation(ann protoAnnotation, mentions *[]Mention,
 		}
 
 		*text += ann.MeetURL
+	}
+}
+
+func (c *Client) buildUploadAttachment(ann protoAnnotation) Attachment {
+	name := ann.UploadName
+	if name == "" {
+		name = "attachment"
+	}
+
+	c.traceUploadMetadata(name, ann.UploadRaw)
+
+	return Attachment{
+		ID:          ann.UploadToken,
+		Name:        name,
+		ContentType: ann.UploadMIME,
+		URL:         c.buildAttachmentURL(ann.UploadToken, ann.UploadMIME),
+		Width:       ann.UploadWidth,
+		Height:      ann.UploadHeight,
 	}
 }
 
