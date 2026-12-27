@@ -34,6 +34,8 @@ const (
 	lastSentSummaryLen   = 90
 )
 
+var errPostNotInChannel = errors.New("post does not belong to channel")
+
 // CachedPost stores parent summary context matching bridge/mattermost.CachedPost.
 type CachedPost struct {
 	RootID     string
@@ -729,7 +731,7 @@ func (m *MSTeams) Invite(ctx context.Context, channelID, username string) error 
 
 func (m *MSTeams) Join(ctx context.Context, channelName string) (string, string, error) {
 	convID := m.conversationIDByName(channelName)
-	if convID == "" {
+	if convID == "" || m.isDMConversation(convID) {
 		return "", "", fmt.Errorf("channel %s not found", channelName)
 	}
 
@@ -755,7 +757,16 @@ func (m *MSTeams) List(_ context.Context) (map[string]string, error) {
 func (m *MSTeams) Part(ctx context.Context, channel string) error {
 	convID := m.conversationIDByName(channel)
 	if convID == "" {
-		convID = channel
+		trimmed := strings.TrimSpace(channel)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			return fmt.Errorf("channel %s not found", channel)
+		}
+
+		convID = trimmed
+	}
+
+	if m.isDMConversation(convID) {
+		return fmt.Errorf("channel %s not found", channel)
 	}
 
 	if m.cfg.MSTeams().Bridge.PartFake {
@@ -821,7 +832,7 @@ func (m *MSTeams) MsgChannel(ctx context.Context, channelID, text string) (strin
 	}
 
 	encoded := encodeTeamsID(channelID, msg.ID)
-	m.recordSentPost(encoded, channelID, sendText)
+	m.recordSentPost(encoded, channelID, "", sendText)
 
 	return encoded, nil
 }
@@ -840,9 +851,13 @@ func (m *MSTeams) resolveRootMessageID(ctx context.Context, convID, rawID string
 }
 
 func (m *MSTeams) MsgChannelThread(ctx context.Context, channelID, parentID, text string) (string, error) {
-	rawParentID := parentID
-	if decodedID, ok := m.resolveRawIDInChannel(channelID, parentID); ok {
-		rawParentID = decodedID
+	_, rawParentID, err := m.resolveChannelPostID(channelID, parentID)
+	if err != nil {
+		if errors.Is(err, errPostNotInChannel) {
+			return "", err
+		}
+
+		rawParentID = parentID
 	}
 
 	rawParentID = m.resolveRootMessageID(ctx, channelID, rawParentID)
@@ -855,23 +870,15 @@ func (m *MSTeams) MsgChannelThread(ctx context.Context, channelID, parentID, tex
 	}
 
 	encoded := encodeTeamsID(channelID, msg.ID)
-	m.recordSentPost(encoded, channelID, sendText)
+
+	encodedParent := ""
+	if rawParentID != "" && rawParentID != msg.ID {
+		encodedParent = encodeTeamsID(channelID, rawParentID)
+	}
+
+	m.recordSentPost(encoded, channelID, encodedParent, sendText)
 
 	return encoded, nil
-}
-
-func (m *MSTeams) resolveRawIDInChannel(channelID, postID string) (string, bool) {
-	if _, rawID, ok := m.resolvePostID(postID); ok {
-		return rawID, true
-	}
-
-	if channelID != "" {
-		if decodedID, _, ok := decodeTeamsID(postID); ok {
-			return decodedID, true
-		}
-	}
-
-	return "", false
 }
 
 func (m *MSTeams) MsgUserQuote(ctx context.Context, userID, threadID, quotedPostID string, threaded bool, text string) (string, string, error) {
@@ -885,27 +892,63 @@ func (m *MSTeams) MsgUserQuote(ctx context.Context, userID, threadID, quotedPost
 	return m.MsgChannelQuote(ctx, convID, threadID, quotedPostID, threaded, text)
 }
 
-func (m *MSTeams) MsgChannelQuote(ctx context.Context, channelID, threadID, quotedPostID string, threaded bool, text string) (string, string, error) {
-	rawQuotedID, ok := m.resolveRawIDInChannel(channelID, quotedPostID)
-	if !ok {
-		return "", "", errors.New("unknown post " + quotedPostID)
+func (m *MSTeams) resolveChannelPostID(channelID, postID string) (string, string, error) {
+	if convID, rawMsgID, ok := m.resolvePostID(postID); ok {
+		if channelID != "" && convID != channelID {
+			return "", "", fmt.Errorf("%w: %s not in %s", errPostNotInChannel, postID, channelID)
+		}
+
+		return convID, rawMsgID, nil
 	}
 
-	rawRootID := ""
-
-	if threaded && msteamsclient.IsTeamsChannel(channelID) {
-		rawRootID = rawQuotedID
-
-		if threadID != "" && threadID != quotedPostID {
-			if decodedThreadID, found := m.resolveRawIDInChannel(channelID, threadID); found {
-				rawRootID = decodedThreadID
+	if channelID != "" {
+		if decodedID, fp, ok := decodeTeamsID(postID); ok {
+			if fp != convFingerprint(channelID) {
+				return "", "", fmt.Errorf("%w: %s not in %s", errPostNotInChannel, postID, channelID)
 			}
-		}
 
-		rootMsg, rErr := m.mc.GetMessage(ctx, channelID, rawRootID)
-		if rErr == nil && rootMsg != nil && rootMsg.RootMessageID != "" {
-			rawRootID = rootMsg.RootMessageID
+			return channelID, decodedID, nil
 		}
+	}
+
+	return "", "", errors.New("unknown post " + postID)
+}
+
+func (m *MSTeams) resolveQuoteRootID(ctx context.Context, channelID, threadID, quotedPostID, rawQuotedID string, threaded bool) (string, error) {
+	if !threaded || !msteamsclient.IsTeamsChannel(channelID) {
+		return "", nil
+	}
+
+	rawRootID := rawQuotedID
+
+	if threadID != "" && threadID != quotedPostID {
+		_, decodedThreadID, err := m.resolveChannelPostID(channelID, threadID)
+		if err != nil {
+			if errors.Is(err, errPostNotInChannel) {
+				return "", err
+			}
+		} else {
+			rawRootID = decodedThreadID
+		}
+	}
+
+	rootMsg, err := m.mc.GetMessage(ctx, channelID, rawRootID)
+	if err == nil && rootMsg != nil && rootMsg.RootMessageID != "" {
+		return rootMsg.RootMessageID, nil
+	}
+
+	return rawRootID, nil
+}
+
+func (m *MSTeams) MsgChannelQuote(ctx context.Context, channelID, threadID, quotedPostID string, threaded bool, text string) (string, string, error) {
+	_, rawQuotedID, err := m.resolveChannelPostID(channelID, quotedPostID)
+	if err != nil {
+		return "", "", err
+	}
+
+	rawRootID, err := m.resolveQuoteRootID(ctx, channelID, threadID, quotedPostID, rawQuotedID, threaded)
+	if err != nil {
+		return "", "", err
 	}
 
 	sendText := msteamsActionText(text)
@@ -916,12 +959,18 @@ func (m *MSTeams) MsgChannelQuote(ctx context.Context, channelID, threadID, quot
 	}
 
 	encoded := encodeTeamsID(channelID, msg.ID)
-	m.recordSentPost(encoded, channelID, sendText)
 
 	encodedRoot := ""
 	if rawRootID != "" {
 		encodedRoot = encodeTeamsID(channelID, rawRootID)
 	}
+
+	cacheParentID := encodedRoot
+	if cacheParentID == "" && rawQuotedID != "" && rawQuotedID != msg.ID {
+		cacheParentID = encodeTeamsID(channelID, rawQuotedID)
+	}
+
+	m.recordSentPost(encoded, channelID, cacheParentID, sendText)
 
 	return encoded, encodedRoot, nil
 }
@@ -934,17 +983,47 @@ func msteamsActionText(text string) string {
 	return text
 }
 
-func (m *MSTeams) recordSentPost(encodedID, channelID, text string) {
+func (m *MSTeams) recordSentPost(encodedID, channelID, parentID, text string) {
 	if encodedID == "" {
 		return
 	}
 
 	m.rememberMessageConv(encodedID, channelID)
-	m.msgLastSentCache.Add(encodedID, m.formatSummary(text, lastSentSummaryLen))
-	m.cachePostContext(encodedID, "", m.GetMe(), text, m.cfg.MSTeams().ShortenRepliesTo)
+
+	if parentID != "" {
+		m.rememberMessageConv(parentID, channelID)
+	}
+
+	if m.msgLastSentCache != nil {
+		m.msgLastSentCache.Add(encodedID, m.formatSummary(text, lastSentSummaryLen))
+	}
+
+	m.cachePostContext(encodedID, parentID, m.GetMe(), text, m.cfg.MSTeams().ShortenRepliesTo)
+}
+
+func (m *MSTeams) removeLastSent(encodedID string) {
+	if encodedID == "" || m.msgLastSentCache == nil {
+		return
+	}
+
+	m.msgLastSentCache.Remove(encodedID)
+}
+
+func (m *MSTeams) updateLastSentIfPresent(encodedID, text string) {
+	if encodedID == "" || text == "" || m.msgLastSentCache == nil {
+		return
+	}
+
+	if m.msgLastSentCache.Contains(encodedID) {
+		m.msgLastSentCache.Add(encodedID, m.formatSummary(text, lastSentSummaryLen))
+	}
 }
 
 func (m *MSTeams) GetLastSentMsgs() []string {
+	if m.msgLastSentCache == nil {
+		return []string{}
+	}
+
 	keys := m.msgLastSentCache.Keys()
 	data := make([]string, 0, len(keys))
 
@@ -963,11 +1042,49 @@ func (m *MSTeams) ModifyPost(ctx context.Context, msgID, text string) error {
 		return fmt.Errorf("message %s not found", msgID)
 	}
 
+	encodedID := encodeTeamsID(convID, rawMsgID)
+
 	if text == "" {
-		return m.mc.DeleteMessage(ctx, convID, rawMsgID)
+		err := m.mc.DeleteMessage(ctx, convID, rawMsgID)
+		if err != nil {
+			return err
+		}
+
+		m.removeLastSent(encodedID)
+
+		return nil
 	}
 
-	return m.mc.EditMessage(ctx, convID, rawMsgID, text)
+	err := m.mc.EditMessage(ctx, convID, rawMsgID, text)
+	if err != nil {
+		return err
+	}
+
+	m.updateLastSentIfPresent(encodedID, text)
+	m.updateEditedPostContext(encodedID, text)
+
+	return nil
+}
+
+func (m *MSTeams) updateEditedPostContext(encodedID, text string) {
+	if m.msgParentCache == nil {
+		return
+	}
+
+	parentID := ""
+	sender := m.GetMe()
+
+	if cached, found := m.msgParentCache.Get(encodedID); found {
+		if cached.RootID != "" && cached.RootID != encodedID {
+			parentID = cached.RootID
+		}
+
+		if cached.ParentUser != nil {
+			sender = cached.ParentUser
+		}
+	}
+
+	m.cachePostContext(encodedID, parentID, sender, text, m.cfg.MSTeams().ShortenRepliesTo)
 }
 
 func (m *MSTeams) AddReaction(ctx context.Context, msgID, emoji string) error {
@@ -1169,11 +1286,11 @@ func (m *MSTeams) GetChannelID(ctx context.Context, name, _ string) string {
 		return id
 	}
 
-	if strings.HasPrefix(name, "#") {
+	clean := strings.TrimSpace(name)
+	if strings.HasPrefix(clean, "#") {
 		return ""
 	}
 
-	clean := strings.TrimSpace(name)
 	if id := m.GetDMChannelID(ctx, clean); id != "" {
 		return id
 	}
@@ -1549,17 +1666,9 @@ func (m *MSTeams) GetPostChannelID(_ context.Context, postID string) string {
 }
 
 func (m *MSTeams) GetPost(ctx context.Context, channelID, postID string) (*bridge.QuotedPost, error) {
-	convID, rawMsgID, ok := m.resolvePostID(postID)
-	if !ok && channelID != "" {
-		if decodedID, _, decoded := decodeTeamsID(postID); decoded {
-			convID = channelID
-			rawMsgID = decodedID
-			ok = true
-		}
-	}
-
-	if !ok {
-		return nil, errors.New("unknown post " + postID)
+	convID, rawMsgID, err := m.resolveChannelPostID(channelID, postID)
+	if err != nil {
+		return nil, err
 	}
 
 	msg, err := m.mc.GetMessage(ctx, convID, rawMsgID)

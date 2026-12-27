@@ -154,10 +154,12 @@ func (c *Client) SendMessageThread(ctx context.Context, conversationID, parentID
 	parentAuthor := ""
 	parentSnippet := ""
 
-	if cached, ok := c.postCache.Get(parentID); ok && cached != nil {
-		parentMRI = cached.FromMRI
-		parentAuthor = cached.DisplayName
-		parentSnippet = firstLineSnippet(cached.ContentText, 120)
+	if key := msgCacheKey(conversationID, parentID); key != "" {
+		if cached, ok := c.postCache.Get(key); ok && cached != nil {
+			parentMRI = cached.FromMRI
+			parentAuthor = cached.DisplayName
+			parentSnippet = firstLineSnippet(cached.ContentText, 120)
+		}
 	}
 
 	quotedHTML := WrapReplyQuoteHTML(parentMRI, parentAuthor, parentID, parentSnippet, bodyHTML)
@@ -276,8 +278,9 @@ func (c *Client) buildSentMessage(convID, rootID, clientMsgID, myMRI, displayNam
 		CreateAt:        createAt,
 	}
 
-	if msgID != "" {
-		c.postCache.Add(msgID, msg)
+	if key := msgCacheKey(convID, msgID); key != "" {
+		cp := *msg
+		c.postCache.Add(key, &cp)
 	}
 
 	return msg
@@ -310,12 +313,13 @@ func (c *Client) EditMessage(ctx context.Context, conversationID, messageID, tex
 		return fmt.Errorf("msteamsclient: edit message %s: %w", messageID, err)
 	}
 
-	if cached, ok := c.postCache.Get(messageID); ok && cached != nil {
-		cp := *cached
-		cp.ContentHTML = htmlContent
-		cp.ContentText = text
-		cp.EditAt = time.Now().UnixMilli()
-		c.postCache.Add(messageID, &cp)
+	if key := msgCacheKey(conversationID, messageID); key != "" {
+		if cached, ok := c.postCache.Get(key); ok && cached != nil {
+			cp := *cached
+			cp.ContentHTML = htmlContent
+			cp.ContentText = text
+			c.postCache.Add(key, &cp)
+		}
 	}
 
 	return nil
@@ -338,6 +342,11 @@ func (c *Client) DeleteMessage(ctx context.Context, conversationID, messageID st
 	err := c.doJSON(ctx, http.MethodDelete, reqURL, authSkypeToken, "", nil, nil)
 	if err != nil {
 		return fmt.Errorf("msteamsclient: delete message %s: %w", messageID, err)
+	}
+
+	if key := msgCacheKey(conversationID, messageID); key != "" {
+		c.postCache.Remove(key)
+		c.emotionCache.Remove(key)
 	}
 
 	return nil
@@ -601,7 +610,7 @@ func (c *Client) GetThreadMessages(ctx context.Context, conversationID, rootMess
 		limit = defaultMessagesLimit
 	}
 
-	rootMessageID = c.cachedThreadRootID(rootMessageID)
+	rootMessageID = c.cachedThreadRootID(conversationID, rootMessageID)
 
 	if IsTeamsChannel(conversationID) {
 		return c.getChannelThreadMessages(ctx, conversationID, rootMessageID, limit)
@@ -622,9 +631,11 @@ func (c *Client) GetThreadMessages(ctx context.Context, conversationID, rootMess
 	return out, nil
 }
 
-func (c *Client) cachedThreadRootID(messageID string) string {
-	if cached, ok := c.postCache.Get(messageID); ok && cached != nil && cached.RootMessageID != "" {
-		return cached.RootMessageID
+func (c *Client) cachedThreadRootID(conversationID, messageID string) string {
+	if key := msgCacheKey(conversationID, messageID); key != "" {
+		if cached, ok := c.postCache.Get(key); ok && cached != nil && cached.RootMessageID != "" {
+			return cached.RootMessageID
+		}
 	}
 
 	return messageID
@@ -668,10 +679,13 @@ func filterThreadMessages(msgs []*ChatMessage, rootMessageID string) []*ChatMess
 
 // GetMessage returns a single message by ID, checking postCache first.
 func (c *Client) GetMessage(ctx context.Context, conversationID, messageID string) (*ChatMessage, error) {
-	if cached, ok := c.postCache.Get(messageID); ok && cached != nil {
-		cp := *cached
+	baseConv, _ := splitMessageIDParam(conversationID)
+	if key := msgCacheKey(baseConv, messageID); key != "" {
+		if cached, ok := c.postCache.Get(key); ok && cached != nil && cached.ConversationID == baseConv {
+			cp := *cached
 
-		return &cp, nil
+			return &cp, nil
+		}
 	}
 
 	ep := c.Endpoints()
@@ -844,7 +858,7 @@ func flattenSubstrateSearch(resp *substrateSearchResponse, formatColor func(rgbH
 					DisplayName:    src.SenderName,
 					ContentHTML:    src.Content,
 					ContentText:    HTMLToTextWithColor(src.Content, formatColor),
-					CreateAt:       parseTeamsTimeMillis(src.DateTimeSent, ""),
+					CreateAt:       parseTeamsTimeMillis(src.DateTimeSent, src.MessageID),
 				})
 			}
 		}
@@ -911,6 +925,11 @@ func (c *Client) parseRawChatMessage(raw *rawChatMessage, fallbackConvID string)
 
 	c.traceMessageAttachments(raw.ID, raw.Properties.Files, htmlAtts)
 
+	createAt := parseTeamsTimeMillis(raw.ComposeTime, raw.OriginalArrivalTime)
+	if createAt == 0 {
+		createAt = parseTeamsTimeMillis(raw.ID, "")
+	}
+
 	msg := &ChatMessage{
 		ID:              raw.ID,
 		ClientMessageID: raw.ClientMessageID,
@@ -922,7 +941,7 @@ func (c *Client) parseRawChatMessage(raw *rawChatMessage, fallbackConvID string)
 		ContentType:     raw.ContentType,
 		ContentHTML:     raw.Content,
 		ContentText:     text,
-		CreateAt:        parseTeamsTimeMillis(raw.ComposeTime, raw.OriginalArrivalTime),
+		CreateAt:        createAt,
 		EditAt:          parseRawMillis(raw.Properties.EditTime),
 		DeleteAt:        parseRawMillis(raw.Properties.DeleteTime),
 		Version:         parseRawString(raw.Version),
@@ -936,16 +955,33 @@ func (c *Client) parseRawChatMessage(raw *rawChatMessage, fallbackConvID string)
 	return msg
 }
 
+func msgCacheKey(convID, msgID string) string {
+	baseConv, _ := splitMessageIDParam(convID)
+	if baseConv == "" || msgID == "" {
+		return ""
+	}
+
+	return baseConv + "\x00" + msgID
+}
+
 func (c *Client) cacheParsedMessage(msg *ChatMessage) {
-	if msg.ID == "" {
+	key := msgCacheKey(msg.ConversationID, msg.ID)
+	if key == "" {
+		return
+	}
+
+	if msg.DeleteAt > 0 {
+		c.postCache.Remove(key)
+		c.emotionCache.Remove(key)
+
 		return
 	}
 
 	cp := *msg
-	c.postCache.Add(msg.ID, &cp)
+	c.postCache.Add(key, &cp)
 
 	if len(msg.Emotions) > 0 {
-		c.emotionCache.Add(msg.ID, msg.Emotions)
+		c.emotionCache.Add(key, msg.Emotions)
 	}
 }
 

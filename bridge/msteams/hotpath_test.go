@@ -1751,3 +1751,615 @@ func TestMSTeamsPostMessageURLAndAMSEventRewrite(t *testing.T) {
 	work, _ := newTestTeams(msteamsclient.AccountWork)
 	assert.Equal(t, wantWorkURL, work.postMessageURL(post))
 }
+
+func TestMSTeamsCrossConversationQuoteAndThreadRejected(t *testing.T) {
+	const (
+		convDM      = "19:alice_me@unq.gbl.spaces"
+		convPub     = "19:public@thread.tacv2"
+		convUnknown = "19:secret-other@unq.gbl.spaces"
+		msgID       = "1700000000777"
+		msgID2      = "1700000000778"
+	)
+
+	var (
+		mu       sync.Mutex
+		requests []string
+	)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+
+		requests = append(requests, r.Method+" "+r.URL.Path)
+
+		mu.Unlock()
+
+		w.Header().Set("Content-Type", "application/json")
+
+		switch {
+		case r.Method == http.MethodGet && strings.Contains(r.URL.Path, "alice_me") && strings.HasSuffix(r.URL.Path, "/"+msgID):
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":                  msgID,
+				"conversationid":      convDM,
+				"from":                "8:orgid:alice",
+				"imdisplayname":       "Alice",
+				"messagetype":         "Text",
+				"content":             "private DM secret",
+				"originalarrivaltime": msgID,
+			})
+		case r.Method == http.MethodGet && strings.Contains(r.URL.Path, "alice_me") && strings.HasSuffix(r.URL.Path, "/"+msgID2):
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":                  msgID2,
+				"conversationid":      convDM,
+				"from":                "8:orgid:alice",
+				"imdisplayname":       "Alice",
+				"messagetype":         "Text",
+				"content":             "second DM message",
+				"originalarrivaltime": msgID2,
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	mc := msteamsclient.New(msteamsclient.Credentials{
+		AccountType:    msteamsclient.AccountWork,
+		ChatServiceURL: srv.URL,
+		TokenState: &msteamsclient.TokenState{ //nolint:gosec // mock token in test
+			AccountType:      msteamsclient.AccountWork,
+			SkypeToken:       "mock-token",
+			SkypeTokenExpiry: time.Now().Add(time.Hour),
+			UserMRI:          "8:orgid:me",
+			DisplayName:      "Me",
+			Endpoints:        msteamsclient.RegionEndpoints{ChatService: srv.URL},
+		},
+	})
+	mc.DisableTrouter = true
+
+	err := mc.Login(t.Context())
+	if err != nil {
+		t.Fatalf("Login failed: %v", err)
+	}
+
+	cfg := loadTestMSTeamsConfig(t)
+	convCache, _ := lru.New[string, string](16)
+	parentCache, _ := lru.New[string, CachedPost](16)
+	lastSentCache, _ := lru.New[string, string](16)
+
+	m := &MSTeams{
+		mc:               mc,
+		cfg:              cfg,
+		ctx:              t.Context(),
+		msgConvCache:     convCache,
+		msgParentCache:   parentCache,
+		msgLastSentCache: lastSentCache,
+		nickByMRI:        map[string]string{"8:orgid:me": "me", "8:orgid:alice": "alice"},
+		mriByNick:        map[string]string{"me": "8:orgid:me", "alice": "8:orgid:alice"},
+		chanByID:         make(map[string]string),
+		idByChan:         make(map[string]string),
+	}
+
+	dmEnc := encodeTeamsID(convDM, msgID)
+	m.rememberMessageConv(dmEnc, convDM)
+
+	// Same-channel GetPost succeeds and populates msteamsclient postCache under convDM.
+	qp, err := m.GetPost(t.Context(), convDM, dmEnc)
+	if err != nil {
+		t.Fatalf("same-channel GetPost failed: %v", err)
+	}
+
+	assert.Equal(t, "private DM secret", qp.Text)
+
+	// Same-channel uncached encoded ID still resolves via conversation fingerprint match.
+	qp2, err := m.GetPost(t.Context(), convDM, encodeTeamsID(convDM, msgID2))
+	if err != nil {
+		t.Fatalf("same-channel uncached GetPost failed: %v", err)
+	}
+
+	assert.Equal(t, "second DM message", qp2.Text)
+
+	mu.Lock()
+	requests = nil
+	mu.Unlock()
+
+	uncachedForeignEnc := encodeTeamsID(convUnknown, msgID)
+	dmURL := "https://teams.microsoft.com/l/message/" + convDM + "/" + msgID
+	pubValidEnc := encodeTeamsID(convPub, msgID)
+
+	for _, foreignID := range []string{dmEnc, uncachedForeignEnc, dmURL} {
+		_, err = m.GetPost(t.Context(), convPub, foreignID)
+		if err == nil {
+			t.Fatalf("GetPost must reject foreign ID %s", foreignID)
+		}
+
+		_, _, err = m.MsgChannelQuote(t.Context(), convPub, "", foreignID, true, "leak?")
+		if err == nil {
+			t.Fatalf("MsgChannelQuote must reject foreign ID %s", foreignID)
+		}
+
+		_, _, err = m.MsgChannelQuote(t.Context(), convPub, foreignID, pubValidEnc, true, "foreign thread?")
+		if err == nil {
+			t.Fatalf("MsgChannelQuote must reject foreign threadID %s", foreignID)
+		}
+
+		_, err = m.MsgChannelThread(t.Context(), convPub, foreignID, "hijack?")
+		if err == nil {
+			t.Fatalf("MsgChannelThread must reject foreign ID %s", foreignID)
+		}
+	}
+
+	mu.Lock()
+	assert.Empty(t, requests, "cross-conversation quote/thread attempts must not issue HTTP calls")
+	mu.Unlock()
+}
+
+func TestMSTeamsModifyAndDeleteLastSentAndReplyParentPreserved(t *testing.T) {
+	const (
+		convID  = "19:chan@thread.tacv2"
+		rootID  = "1700000000100"
+		replyID = "1700000000200"
+	)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+
+		switch r.Method {
+		case http.MethodPost:
+			_ = json.NewEncoder(w).Encode(map[string]any{"OriginalArrivalTime": 1700000000200})
+		case http.MethodGet:
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":                  rootID,
+				"conversationid":      convID,
+				"from":                "8:orgid:alice",
+				"imdisplayname":       "Alice",
+				"messagetype":         "Text",
+				"content":             "thread root",
+				"originalarrivaltime": rootID,
+			})
+		default:
+			w.WriteHeader(http.StatusOK)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	mc := msteamsclient.New(msteamsclient.Credentials{
+		AccountType:    msteamsclient.AccountWork,
+		ChatServiceURL: srv.URL,
+		TokenState: &msteamsclient.TokenState{ //nolint:gosec // mock token in test
+			AccountType:      msteamsclient.AccountWork,
+			SkypeToken:       "mock-token",
+			SkypeTokenExpiry: time.Now().Add(time.Hour),
+			UserMRI:          "8:orgid:me",
+			DisplayName:      "Me",
+			Endpoints:        msteamsclient.RegionEndpoints{ChatService: srv.URL},
+		},
+	})
+	mc.DisableTrouter = true
+
+	err := mc.Login(t.Context())
+	if err != nil {
+		t.Fatalf("Login failed: %v", err)
+	}
+
+	mc.CacheUser(&msteamsclient.User{MRI: "8:orgid:alice", DisplayName: "Alice"})
+
+	cfg := loadTestMSTeamsConfig(t)
+	convCache, _ := lru.New[string, string](16)
+	parentCache, _ := lru.New[string, CachedPost](16)
+	lastSentCache, _ := lru.New[string, string](16)
+	evCh := make(chan *bridge.Event, 8)
+
+	m := &MSTeams{
+		mc:               mc,
+		cfg:              cfg,
+		ctx:              t.Context(),
+		eventChan:        evCh,
+		done:             make(chan struct{}),
+		msgConvCache:     convCache,
+		msgParentCache:   parentCache,
+		msgLastSentCache: lastSentCache,
+		nickByMRI:        map[string]string{"8:orgid:me": "me", "8:orgid:alice": "alice"},
+		mriByNick:        map[string]string{"me": "8:orgid:me", "alice": "8:orgid:alice"},
+		chanByID:         map[string]string{convID: "general"},
+		idByChan:         map[string]string{"general": convID},
+		convSyncLast:     map[string]time.Time{convID: time.Now()},
+	}
+
+	rootEnc := encodeTeamsID(convID, rootID)
+	m.rememberMessageConv(rootEnc, convID)
+
+	replyEnc, err := m.MsgChannelThread(t.Context(), convID, rootEnc, "initial reply")
+	if err != nil {
+		t.Fatalf("MsgChannelThread failed: %v", err)
+	}
+
+	assert.Equal(t, encodeTeamsID(convID, replyID), replyEnc)
+
+	// recordSentPost must preserve the reply's RootID in msgParentCache and record LASTSENT.
+	cached, ok := parentCache.Get(replyEnc)
+	assert.True(t, ok)
+	assert.Equal(t, rootEnc, cached.RootID)
+	assert.Contains(t, m.GetLastSentMsgs(), "[@@"+replyEnc+"] initial reply")
+
+	// Local ModifyPost edit updates both LASTSENT and msgParentCache while keeping RootID.
+	err = m.ModifyPost(t.Context(), replyEnc, "edited reply")
+	if err != nil {
+		t.Fatalf("ModifyPost edit failed: %v", err)
+	}
+
+	assert.Contains(t, m.GetLastSentMsgs(), "[@@"+replyEnc+"] edited reply")
+
+	cached, ok = parentCache.Get(replyEnc)
+	assert.True(t, ok)
+	assert.Equal(t, rootEnc, cached.RootID)
+	assert.Equal(t, "edited reply", cached.ReplyMsg)
+
+	// Remote edit event refreshes LASTSENT and preserves ParentID when RootMessageID is omitted.
+	m.handlePostEdited(&msteamsclient.Message{
+		Post: &msteamsclient.ChatMessage{
+			ID:             replyID,
+			ConversationID: convID,
+			FromMRI:        "8:orgid:me",
+			DisplayName:    "Me",
+			ContentText:    "remote edited reply",
+			CreateAt:       1700000000200,
+		},
+	})
+	assert.Contains(t, m.GetLastSentMsgs(), "[@@"+replyEnc+"] remote edited reply")
+
+	select {
+	case editEv := <-evCh:
+		cm, ok := editEv.Data.(*bridge.ChannelMessageEvent)
+		if !ok {
+			t.Fatalf("expected ChannelMessageEvent, got %T", editEv.Data)
+		}
+
+		assert.Equal(t, "post_edited", cm.Event)
+		assert.Equal(t, rootEnc, cm.ParentID)
+	default:
+		t.Fatal("expected post_edited event")
+	}
+
+	// Local ModifyPost delete immediately evicts LASTSENT.
+	err = m.ModifyPost(t.Context(), replyEnc, "")
+	if err != nil {
+		t.Fatalf("ModifyPost delete failed: %v", err)
+	}
+
+	assert.Empty(t, m.GetLastSentMsgs())
+
+	// MsgChannelQuote caches the quoted root in msgParentCache for both threaded channel and chat quotes.
+	quotedEnc, quotedRoot, err := m.MsgChannelQuote(t.Context(), convID, "", rootEnc, true, "channel quote")
+	if err != nil {
+		t.Fatalf("MsgChannelQuote(threaded) failed: %v", err)
+	}
+
+	assert.Equal(t, rootEnc, quotedRoot)
+
+	cachedQuote, ok := parentCache.Get(quotedEnc)
+	assert.True(t, ok)
+	assert.Equal(t, rootEnc, cachedQuote.RootID)
+	assert.Contains(t, m.GetLastSentMsgs(), "[@@"+quotedEnc+"] channel quote")
+
+	const chatConvID = "19:group-quote@thread.v2"
+
+	chatTargetEnc := encodeTeamsID(chatConvID, rootID)
+	m.rememberMessageConv(chatTargetEnc, chatConvID)
+
+	chatQuoteEnc, chatQuoteRoot, err := m.MsgChannelQuote(t.Context(), chatConvID, "", chatTargetEnc, false, "chat quote")
+	if err != nil {
+		t.Fatalf("MsgChannelQuote(chat) failed: %v", err)
+	}
+
+	assert.Empty(t, chatQuoteRoot)
+
+	cachedChatQuote, ok := parentCache.Get(chatQuoteEnc)
+	assert.True(t, ok)
+	assert.Equal(t, chatTargetEnc, cachedChatQuote.RootID)
+
+	// Peer deleted reply with empty body/author/root restores all three from msgParentCache and evicts LASTSENT.
+	peerReplyEnc := encodeTeamsID(convID, "1700000000300")
+	parentCache.Add(peerReplyEnc, CachedPost{
+		RootID:     rootEnc,
+		ParentUser: &bridge.UserInfo{Nick: "alice", User: "8:orgid:alice", Real: "Alice"},
+		ReplyMsg:   "peer reply body",
+	})
+	lastSentCache.Add(peerReplyEnc, "peer reply body")
+
+	m.handlePostDeleted(&msteamsclient.Message{
+		Post: &msteamsclient.ChatMessage{
+			ID:             "1700000000300",
+			ConversationID: convID,
+			DeleteAt:       1700000000900,
+		},
+	})
+
+	assert.False(t, lastSentCache.Contains(peerReplyEnc))
+
+	select {
+	case ev := <-evCh:
+		cm, ok := ev.Data.(*bridge.ChannelMessageEvent)
+		if !ok {
+			t.Fatalf("expected ChannelMessageEvent, got %T", ev.Data)
+		}
+
+		assert.Equal(t, "post_deleted", cm.Event)
+		assert.Equal(t, rootEnc, cm.ParentID)
+		assert.Equal(t, int64(1700000000900), cm.CreateAt)
+		assert.Contains(t, cm.Text, "peer reply body")
+	default:
+		t.Fatal("expected post_deleted event for peer reply")
+	}
+}
+
+func TestMSTeamsChannelLookupRejectsExplicitHashDMAndSelfNote(t *testing.T) {
+	const (
+		chanID   = "19:general@thread.tacv2"
+		dmUnqID  = "19:alice_me@unq.gbl.spaces"
+		dmV2ID   = "19:dm-thread@thread.v2"
+		selfNote = "48:notes"
+	)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+
+		if strings.Contains(r.URL.Path, "/conversations") {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"conversations": []map[string]any{
+					{
+						"id": chanID,
+						"threadProperties": map[string]any{
+							"topic":      "General",
+							"threadType": "topic",
+						},
+					},
+					{
+						"id": dmUnqID,
+						"threadProperties": map[string]any{
+							"threadType": "chat",
+						},
+					},
+					{
+						"id": dmV2ID,
+						"threadProperties": map[string]any{
+							"threadType":  "chat",
+							"memberCount": "2",
+						},
+					},
+					{
+						"id": selfNote,
+						"threadProperties": map[string]any{
+							"threadType": "chat",
+						},
+					},
+				},
+			})
+
+			return
+		}
+
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(srv.Close)
+
+	mc := msteamsclient.New(msteamsclient.Credentials{
+		AccountType:    msteamsclient.AccountWork,
+		ChatServiceURL: srv.URL,
+		TokenState: &msteamsclient.TokenState{ //nolint:gosec // mock token in test
+			AccountType:      msteamsclient.AccountWork,
+			SkypeToken:       "mock-token",
+			SkypeTokenExpiry: time.Now().Add(time.Hour),
+			UserMRI:          "8:orgid:me",
+			DisplayName:      "Me",
+			Endpoints:        msteamsclient.RegionEndpoints{ChatService: srv.URL},
+		},
+	})
+	mc.DisableTrouter = true
+
+	err := mc.Login(t.Context())
+	if err != nil {
+		t.Fatalf("Login failed: %v", err)
+	}
+
+	err = mc.UpdateChannels(t.Context())
+	if err != nil {
+		t.Fatalf("UpdateChannels failed: %v", err)
+	}
+
+	cfg := loadTestMSTeamsConfig(t)
+	dmCache, _ := lru.New[string, string](16)
+
+	m := &MSTeams{
+		mc:             mc,
+		cfg:            cfg,
+		ctx:            t.Context(),
+		dmChannelCache: dmCache,
+		nickByMRI:      make(map[string]string),
+		mriByNick:      make(map[string]string),
+		chanByID:       make(map[string]string),
+		idByChan:       make(map[string]string),
+	}
+	m.rebuildNames()
+
+	// IsDMChannelName rejects #-prefixed (including leading-whitespace) DM IDs while still accepting bare DM IDs.
+	assert.True(t, m.IsDMChannelName(dmUnqID))
+	assert.False(t, m.IsDMChannelName("#"+dmUnqID))
+	assert.False(t, m.IsDMChannelName(" #"+dmUnqID))
+	assert.True(t, m.IsDMChannelName(selfNote))
+	assert.False(t, m.IsDMChannelName("#"+selfNote))
+	assert.True(t, m.IsDMChannelName(dmV2ID))
+	assert.False(t, m.IsDMChannelName("#"+dmV2ID))
+
+	// Explicit #channel lookup must never resolve DM or Note-to-Self conversations.
+	assert.Empty(t, m.GetChannelID(t.Context(), "#"+selfNote, ""))
+	assert.Empty(t, m.GetChannelID(t.Context(), "#"+dmUnqID, ""))
+	assert.Empty(t, m.GetChannelID(t.Context(), "#"+dmV2ID, ""))
+
+	// Bare DM IDs still resolve via GetChannelID, and regular channels resolve with or without #.
+	assert.Equal(t, selfNote, m.GetChannelID(t.Context(), selfNote, ""))
+	assert.Equal(t, dmUnqID, m.GetChannelID(t.Context(), dmUnqID, ""))
+	assert.Equal(t, chanID, m.GetChannelID(t.Context(), "#general", ""))
+
+	// Join and Part must reject DM and SelfNote conversations (with or without #),
+	// and Part must reject empty/whitespace targets even when PartFake is enabled.
+	for _, target := range []string{"#" + selfNote, selfNote, "#" + dmUnqID, dmUnqID, "#" + dmV2ID, dmV2ID} {
+		_, _, err = m.Join(t.Context(), target)
+		if err == nil {
+			t.Fatalf("Join must reject DM/SelfNote %s", target)
+		}
+
+		err = m.Part(t.Context(), target)
+		if err == nil {
+			t.Fatalf("Part must reject DM/SelfNote %s", target)
+		}
+	}
+
+	for _, emptyTarget := range []string{"", "   "} {
+		err = m.Part(t.Context(), emptyTarget)
+		if err == nil {
+			t.Fatalf("Part must reject empty target %q", emptyTarget)
+		}
+	}
+
+	partFakePath := filepath.Join(t.TempDir(), "partfake.toml")
+
+	err = os.WriteFile(partFakePath, []byte("[msteams]\nPartFake = true\n"), 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	partFakeCfg, err := config.Load(partFakePath, pflag.NewFlagSet("test", pflag.ContinueOnError))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	m.cfg = partFakeCfg
+
+	err = m.Part(t.Context(), "")
+	if err == nil {
+		t.Fatal("Part(\"\") must return an error even when PartFake is true")
+	}
+
+	m.cfg = cfg
+
+	gotID, _, err := m.Join(t.Context(), "#general")
+	if err != nil {
+		t.Fatalf("Join(#general) failed: %v", err)
+	}
+
+	assert.Equal(t, chanID, gotID)
+}
+
+func TestMSTeamsCreateAtTimestampsZeroSafe(t *testing.T) {
+	cfg := loadTestMSTeamsConfig(t)
+	mc := msteamsclient.New(msteamsclient.Credentials{AccountType: msteamsclient.AccountWork})
+	mc.User = &msteamsclient.User{MRI: "8:orgid:me", DisplayName: "Me"}
+	mc.CacheUser(mc.User)
+	mc.CacheUser(&msteamsclient.User{MRI: "8:orgid:alice", DisplayName: "Alice"})
+
+	convCache, _ := lru.New[string, string](16)
+	parentCache, _ := lru.New[string, CachedPost](16)
+	evCh := make(chan *bridge.Event, 8)
+
+	const convID = "19:chan@thread.tacv2"
+
+	m := &MSTeams{
+		mc:             mc,
+		cfg:            cfg,
+		ctx:            t.Context(),
+		eventChan:      evCh,
+		done:           make(chan struct{}),
+		msgConvCache:   convCache,
+		msgParentCache: parentCache,
+		nickByMRI:      map[string]string{"8:orgid:me": "me", "8:orgid:alice": "alice"},
+		mriByNick:      map[string]string{"me": "8:orgid:me", "alice": "8:orgid:alice"},
+		chanByID:       map[string]string{convID: "general"},
+		idByChan:       map[string]string{"general": convID},
+		convSyncLast:   map[string]time.Time{convID: time.Now()},
+	}
+
+	// Zero msg.Timestamp on member change must fall back to wall-clock ms, never -62135596800000.
+	m.handleMemberChange(&msteamsclient.Message{
+		Channel: convID,
+		UserID:  "8:orgid:me",
+		Members: []string{"8:orgid:alice"},
+	}, true)
+
+	ev := <-evCh
+
+	addEv, ok := ev.Data.(*bridge.ChannelAddEvent)
+	if !ok {
+		t.Fatalf("expected ChannelAddEvent, got %T", ev.Data)
+	}
+
+	assert.Positive(t, addEv.CreateAt)
+
+	// Non-zero msg.Timestamp is preserved verbatim.
+	explicitTS := time.UnixMilli(1700000000444)
+	m.handleMemberChange(&msteamsclient.Message{
+		Channel:   convID,
+		UserID:    "8:orgid:me",
+		Members:   []string{"8:orgid:alice"},
+		Timestamp: explicitTS,
+	}, false)
+
+	ev = <-evCh
+
+	remEv, ok := ev.Data.(*bridge.ChannelRemoveEvent)
+	if !ok {
+		t.Fatalf("expected ChannelRemoveEvent, got %T", ev.Data)
+	}
+
+	assert.Equal(t, int64(1700000000444), remEv.CreateAt)
+
+	// Live events with zero CreateAt fall back to EditAt/DeleteAt/now; historical scrollback stays 0.
+	zeroPost := &msteamsclient.ChatMessage{
+		ID:             "non-numeric",
+		ConversationID: convID,
+		FromMRI:        "8:orgid:alice",
+		DisplayName:    "Alice",
+		ContentText:    "hello",
+		Attachments:    []msteamsclient.Attachment{{Name: "a.png", URL: "https://example.com/a.png"}},
+	}
+
+	liveEv := m.chatMessageToEvent(t.Context(), zeroPost, "posted")
+
+	liveCM, ok := liveEv.Data.(*bridge.ChannelMessageEvent)
+	if !ok {
+		t.Fatalf("expected ChannelMessageEvent, got %T", liveEv.Data)
+	}
+
+	assert.Positive(t, liveCM.CreateAt)
+
+	editedPost := *zeroPost
+	editedPost.EditAt = 1700000000555
+
+	editEv := m.chatMessageToEvent(t.Context(), &editedPost, "post_edited")
+
+	editCM, ok := editEv.Data.(*bridge.ChannelMessageEvent)
+	if !ok {
+		t.Fatalf("expected ChannelMessageEvent, got %T", editEv.Data)
+	}
+
+	assert.Equal(t, int64(1700000000555), editCM.CreateAt)
+
+	m.emitFileEvent(zeroPost)
+
+	fileEv := <-evCh
+
+	fe, ok := fileEv.Data.(*bridge.FileEvent)
+	if !ok {
+		t.Fatalf("expected FileEvent, got %T", fileEv.Data)
+	}
+
+	assert.Positive(t, fe.CreateAt)
+
+	histEv := m.chatMessageToEvent(t.Context(), zeroPost, "scrollback")
+
+	histCM, ok := histEv.Data.(*bridge.ChannelMessageEvent)
+	if !ok {
+		t.Fatalf("expected ChannelMessageEvent, got %T", histEv.Data)
+	}
+
+	assert.Zero(t, histCM.CreateAt)
+}

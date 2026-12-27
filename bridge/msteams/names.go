@@ -81,7 +81,6 @@ func (m *MSTeams) rebuildChannelNamesLocked(convs []*msteamsclient.Conversation,
 
 		if conv.Type == msteamsclient.ConversationDM || conv.Type == msteamsclient.ConversationSelfNote {
 			chanByID[conv.ID] = conv.ID
-			idByChan[strings.ToLower(conv.ID)] = conv.ID
 
 			continue
 		}
@@ -191,7 +190,10 @@ func (m *MSTeams) ircChannelName(convID string) string {
 }
 
 func (m *MSTeams) conversationIDByName(name string) string {
-	trimmed := strings.TrimPrefix(strings.TrimSpace(name), "#")
+	raw := strings.TrimSpace(name)
+	explicitChannel := strings.HasPrefix(raw, "#")
+
+	trimmed := strings.TrimPrefix(raw, "#")
 	if trimmed == "" {
 		return ""
 	}
@@ -201,10 +203,18 @@ func (m *MSTeams) conversationIDByName(name string) string {
 	m.namesMu.RUnlock()
 
 	if id != "" {
+		if explicitChannel && m.isDMConversation(id) {
+			return ""
+		}
+
 		return id
 	}
 
-	if m.mc.GetChannel(trimmed) != nil {
+	if m.mc != nil && m.mc.GetChannel(trimmed) != nil {
+		if explicitChannel && m.isDMConversation(trimmed) {
+			return ""
+		}
+
 		return trimmed
 	}
 
