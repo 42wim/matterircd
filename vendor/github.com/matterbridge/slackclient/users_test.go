@@ -1,12 +1,63 @@
 package slackclient
 
 import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/slack-go/slack"
 	"github.com/stretchr/testify/assert"
 )
+
+type deadlineInspectTransport struct {
+	base       http.RoundTripper
+	onDeadline func(path string, remaining time.Duration, hasDeadline bool)
+}
+
+func (rt *deadlineInspectTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if rt.onDeadline != nil {
+		deadline, ok := req.Context().Deadline()
+
+		var rem time.Duration
+		if ok {
+			rem = time.Until(deadline)
+		}
+
+		rt.onDeadline(req.URL.Path, rem, ok)
+	}
+
+	return rt.base.RoundTrip(req)
+}
+
+func newMockSlackClient(t *testing.T, handler http.HandlerFunc) *Client {
+	t.Helper()
+
+	return newMockSlackClientWithInspector(t, handler, nil)
+}
+
+func newMockSlackClientWithInspector(t *testing.T, handler http.HandlerFunc, onDeadline func(path string, remaining time.Duration, hasDeadline bool)) *Client {
+	t.Helper()
+
+	srv := httptest.NewServer(handler)
+	t.Cleanup(srv.Close)
+
+	hc := &http.Client{
+		Transport: &deadlineInspectTransport{
+			base:       srv.Client().Transport,
+			onDeadline: onDeadline,
+		},
+	}
+
+	c := New(Credentials{Token: "mock-token"}) //nolint:gosec // test token
+	c.sc = slack.New("mock-token", slack.OptionAPIURL(srv.URL+"/"), slack.OptionHTTPClient(hc))
+
+	return c
+}
 
 func TestStaleFilteredPresence(t *testing.T) {
 	now := time.Now().Unix()
@@ -49,4 +100,359 @@ func TestStaleFilteredPresence(t *testing.T) {
 		},
 	}
 	assert.Equal(t, slack.JSONTime(now-10), staleFilteredPresence(active, now).LastActivity)
+}
+
+func TestGetUserPresenceConcurrentCooldownAndTimeout(t *testing.T) {
+	var (
+		calls       atomic.Int32
+		sawDeadline atomic.Bool
+		withinCap   atomic.Bool
+		release     = make(chan struct{})
+	)
+	defer close(release)
+
+	c := newMockSlackClientWithInspector(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/users.getPresence" {
+			http.NotFound(w, r)
+
+			return
+		}
+
+		calls.Add(1)
+
+		if r.FormValue("user") == "U_SLOW" {
+			select {
+			case <-r.Context().Done():
+			case <-release:
+			}
+
+			return
+		}
+
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"ok":       true,
+			"presence": presenceActive,
+			"online":   true,
+		})
+	}, func(path string, remaining time.Duration, hasDeadline bool) {
+		if path == "/users.getPresence" && hasDeadline {
+			sawDeadline.Store(true)
+
+			if remaining > 0 && remaining <= presenceFetchTimeout {
+				withinCap.Store(true)
+			}
+		}
+	})
+
+	c.UpdatePresence("U_CACHED", presenceAway)
+	c.UpdatePresence("U_SLOW", presenceAway)
+
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Go(func() {
+			_, _ = c.GetUserPresence(t.Context(), "U_CACHED")
+		})
+	}
+
+	wg.Wait()
+
+	assert.Equal(t, int32(1), calls.Load())
+	assert.True(t, sawDeadline.Load(), "expected GetUserPresence to attach a fetch deadline")
+	assert.True(t, withinCap.Load(), "expected GetUserPresence deadline <= presenceFetchTimeout")
+
+	shortCtx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer cancel()
+
+	slow, err := c.GetUserPresence(shortCtx, "U_SLOW")
+	if err != nil {
+		t.Fatalf("expected cached fallback on timeout, got err=%v", err)
+	}
+
+	assert.Equal(t, presenceAway, slow.Presence)
+}
+
+func TestGetUserPresencePreservesLiveLastActivityAndFiltersStaleFallback(t *testing.T) {
+	var (
+		calls atomic.Int32
+		fail  atomic.Bool
+	)
+
+	c := newMockSlackClient(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/users.getPresence" {
+			http.NotFound(w, r)
+
+			return
+		}
+
+		calls.Add(1)
+
+		if fail.Load() {
+			w.WriteHeader(http.StatusInternalServerError)
+
+			return
+		}
+
+		// Peer users.getPresence omits last_activity (0).
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"ok":       true,
+			"presence": presenceAway,
+			"online":   false,
+		})
+	})
+
+	// active -> away records live LastActivity, and users.getPresence with last_activity=0 preserves it.
+	c.UpdatePresence("U1", presenceActive)
+	c.UpdatePresence("U1", presenceAway)
+
+	up, err := c.GetUserPresence(t.Context(), "U1")
+	if err != nil {
+		t.Fatalf("GetUserPresence failed: %v", err)
+	}
+
+	assert.Equal(t, presenceAway, up.Presence)
+	assert.NotZero(t, up.LastActivity)
+
+	// Stale unverified fallback must stay filtered on both the failing call and cooldown hits.
+	staleTime := time.Now().Unix() - int64(presenceStaleTTL.Seconds()) - 60
+
+	c.Lock()
+	c.presences["U2"] = presenceEntry{
+		presence: slack.UserPresence{
+			Presence:     presenceAway,
+			LastActivity: slack.JSONTime(staleTime),
+		},
+		verifiedAt: staleTime,
+	}
+	c.Unlock()
+	fail.Store(true)
+
+	fb1, err := c.GetUserPresence(t.Context(), "U2")
+	if err != nil {
+		t.Fatalf("expected stale fallback on error, got err=%v", err)
+	}
+
+	assert.Zero(t, fb1.LastActivity)
+
+	beforeCooldown := calls.Load()
+
+	fb2, err := c.GetUserPresence(t.Context(), "U2")
+	if err != nil {
+		t.Fatalf("expected cooldown fallback on error, got err=%v", err)
+	}
+
+	assert.Zero(t, fb2.LastActivity)
+	assert.Equal(t, beforeCooldown, calls.Load())
+}
+
+func TestGetUserPresenceCanceledContext(t *testing.T) {
+	c := newMockSlackClient(t, func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+	})
+
+	c.UpdatePresence("U1", presenceActive)
+
+	canceledCtx, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	cached, err := c.GetUserPresence(canceledCtx, "U1")
+	if err != nil || cached == nil {
+		t.Fatalf("expected cached fallback on canceled ctx, got cached=%+v err=%v", cached, err)
+	}
+
+	assert.Equal(t, presenceActive, cached.Presence)
+
+	_, err = c.GetUserPresence(canceledCtx, "U_MISSING")
+	assert.ErrorIs(t, err, context.Canceled)
+}
+
+func TestGetUserPresenceMissedStateTransitions(t *testing.T) {
+	var replyPresence atomic.Value
+
+	c := newMockSlackClient(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/users.getPresence" {
+			http.NotFound(w, r)
+
+			return
+		}
+
+		p, _ := replyPresence.Load().(string)
+
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"ok":       true,
+			"presence": p,
+			"online":   p == presenceActive,
+		})
+	})
+
+	oldTS := time.Now().Unix() - 3*3600
+
+	// Missed away -> active transition must advance LastActivity to ~now instead of reusing 3h-old away timestamp.
+	c.Lock()
+	c.presences["U_BACK"] = presenceEntry{
+		presence: slack.UserPresence{
+			Presence:     presenceAway,
+			LastActivity: slack.JSONTime(oldTS),
+		},
+		verifiedAt: oldTS,
+	}
+	// Missed active -> away transition must clear stale LastActivity rather than reporting 3h-old active timestamp.
+	c.presences["U_GONE"] = presenceEntry{
+		presence: slack.UserPresence{
+			Presence:     presenceActive,
+			Online:       true,
+			LastActivity: slack.JSONTime(oldTS),
+		},
+		verifiedAt: oldTS,
+	}
+	c.Unlock()
+
+	replyPresence.Store(presenceActive)
+
+	back, err := c.GetUserPresence(t.Context(), "U_BACK")
+	if err != nil {
+		t.Fatalf("GetUserPresence(U_BACK) failed: %v", err)
+	}
+
+	assert.Equal(t, presenceActive, back.Presence)
+	assert.Greater(t, int64(back.LastActivity), oldTS+3600)
+
+	replyPresence.Store(presenceAway)
+
+	gone, err := c.GetUserPresence(t.Context(), "U_GONE")
+	if err != nil {
+		t.Fatalf("GetUserPresence(U_GONE) failed: %v", err)
+	}
+
+	assert.Equal(t, presenceAway, gone.Presence)
+	assert.Zero(t, gone.LastActivity)
+}
+
+func TestGetUserPresenceMidFlightCancelClearsCooldown(t *testing.T) {
+	var (
+		calls   atomic.Int32
+		started = make(chan struct{}, 1)
+		release = make(chan struct{})
+	)
+	defer close(release)
+
+	c := newMockSlackClient(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/users.getPresence" {
+			http.NotFound(w, r)
+
+			return
+		}
+
+		if calls.Add(1) == 1 {
+			started <- struct{}{}
+
+			select {
+			case <-r.Context().Done():
+			case <-release:
+			}
+
+			return
+		}
+
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"ok":       true,
+			"presence": presenceActive,
+			"online":   true,
+		})
+	})
+
+	c.UpdatePresence("U1", presenceAway)
+
+	reqCtx, cancel := context.WithCancel(t.Context())
+
+	go func() {
+		<-started
+		cancel()
+	}()
+
+	fb, err := c.GetUserPresence(reqCtx, "U1")
+	if err != nil {
+		t.Fatalf("expected cached fallback on mid-flight cancel, got err=%v", err)
+	}
+
+	assert.Equal(t, presenceAway, fb.Presence)
+
+	// Cooldown was cleared on caller cancellation, so an immediate fresh call fetches live state.
+	fresh, err := c.GetUserPresence(t.Context(), "U1")
+	if err != nil {
+		t.Fatalf("expected immediate retry after caller cancel, got err=%v", err)
+	}
+
+	assert.Equal(t, presenceActive, fresh.Presence)
+	assert.Equal(t, int32(2), calls.Load())
+}
+
+func TestGetUserChannelsTimeoutBound(t *testing.T) {
+	var (
+		sawDeadline atomic.Bool
+		withinCap   atomic.Bool
+		release     = make(chan struct{})
+	)
+	defer close(release)
+
+	c := newMockSlackClientWithInspector(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/users.conversations" {
+			http.NotFound(w, r)
+
+			return
+		}
+
+		if r.FormValue("user") == "U_SLOW" {
+			select {
+			case <-r.Context().Done():
+			case <-release:
+			}
+
+			return
+		}
+
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"ok":       true,
+			"channels": []map[string]any{{"id": "C1", "name": "general"}},
+		})
+	}, func(path string, remaining time.Duration, hasDeadline bool) {
+		if path == "/users.conversations" && hasDeadline {
+			sawDeadline.Store(true)
+
+			if remaining > 0 && remaining <= userChannelsTimeout {
+				withinCap.Store(true)
+			}
+		}
+	})
+
+	chs, err := c.GetUserChannels(t.Context(), "U1")
+	if err != nil {
+		t.Fatalf("GetUserChannels failed: %v", err)
+	}
+
+	assert.Equal(t, []string{"general"}, chs)
+	assert.True(t, sawDeadline.Load(), "expected GetUserChannels to attach a fetch deadline")
+	assert.True(t, withinCap.Load(), "expected GetUserChannels deadline <= userChannelsTimeout")
+
+	// Cached stale entry is returned on timeout fallback.
+	c.Lock()
+	c.userChannels["U_SLOW"] = userChannelsEntry{
+		channels:  []string{"cached-chan"},
+		fetchedAt: time.Now().Add(-time.Hour).Unix(),
+	}
+	c.Unlock()
+
+	shortCtx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer cancel()
+
+	fb, err := c.GetUserChannels(shortCtx, "U_SLOW")
+	if err != nil {
+		t.Fatalf("expected cached fallback on GetUserChannels timeout, got err=%v", err)
+	}
+
+	assert.Equal(t, []string{"cached-chan"}, fb)
 }

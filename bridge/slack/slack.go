@@ -448,7 +448,7 @@ func formatSlackUserStatus(prefix, localTime, custom string, lastActivity int64)
 }
 
 func (s *Slack) StatusUser(ctx context.Context, userID string) (string, error) {
-	if userID == "" {
+	if userID == "" || s.sc == nil {
 		return "", nil
 	}
 
@@ -737,11 +737,13 @@ func (s *Slack) UserDetails(ctx context.Context, userID string) bridge.UserDetai
 	teamID := s.sc.TeamID()
 	teamDomain := s.sc.TeamDomain()
 
+	isBot := isSlackBotUser(slackuser)
 	details := bridge.UserDetails{
 		Photo: slackUserPhoto(slackuser),
+		IsBot: isBot,
 	}
 
-	if !isSlackBotUser(slackuser) {
+	if !isBot {
 		details.Email = slackuser.Profile.Email
 		details.Phone = slackuser.Profile.Phone
 		details.Directory = slackDirectoryURL(slackuser, nick, teamID, teamDomain, rc)

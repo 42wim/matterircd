@@ -905,3 +905,52 @@ func TestSlackFileToBridgeFileDimensions(t *testing.T) {
 	assert.Equal(t, 1536, bf.Width)
 	assert.Equal(t, 2040, bf.Height)
 }
+
+func TestSlackWhoisUserDetailsIsBotAndNilClientStatus(t *testing.T) {
+	t.Parallel()
+
+	sNil := &Slack{}
+
+	status, err := sNil.StatusUser(t.Context(), "U1")
+	if err != nil {
+		t.Fatalf("StatusUser(nil client) unexpected error: %v", err)
+	}
+
+	assert.Empty(t, status)
+
+	cfg := loadTestSlackConfig(t, "")
+	sc := slackclient.New(slackclient.Credentials{})
+	sc.UpdateUser(slack.User{
+		ID:   "U_HUMAN",
+		Name: "alice",
+		Profile: slack.UserProfile{
+			Email:    "alice@example.com",
+			Phone:    "+15551234",
+			Title:    "Engineer",
+			Image192: "https://img.example/alice.png",
+		},
+	})
+	sc.UpdateUser(slack.User{
+		ID:    "U_BOT",
+		Name:  "helperbot",
+		IsBot: true,
+		Profile: slack.UserProfile{
+			Email:    "bot@example.com",
+			Image192: "https://img.example/bot.png",
+		},
+	})
+
+	s := &Slack{cfg: cfg, sc: sc}
+
+	human := s.UserDetails(t.Context(), "U_HUMAN")
+	assert.False(t, human.IsBot)
+	assert.Equal(t, "alice@example.com", human.Email)
+	assert.Equal(t, "+15551234", human.Phone)
+	assert.Equal(t, "Engineer", human.Position)
+	assert.Equal(t, "https://img.example/alice.png", human.Photo)
+
+	bot := s.UserDetails(t.Context(), "U_BOT")
+	assert.True(t, bot.IsBot)
+	assert.Empty(t, bot.Email)
+	assert.Equal(t, "https://img.example/bot.png", bot.Photo)
+}

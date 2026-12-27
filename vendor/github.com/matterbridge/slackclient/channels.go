@@ -35,6 +35,7 @@ const (
 	channelsCacheTTL       = 5 * time.Minute
 	channelMembersCacheTTL = 5 * time.Minute
 	userChannelsCacheTTL   = 5 * time.Minute
+	userChannelsTimeout    = 5 * time.Second
 	clientCountsTimeout    = 15 * time.Second
 	edgeChannelsTimeout    = 10 * time.Second
 	edgeChannelsSearchMax  = 30
@@ -1794,7 +1795,10 @@ func (c *Client) GetUserChannels(ctx context.Context, userID string) ([]string, 
 		return []string{}, nil
 	}
 
-	chMeta, names, err := c.fetchUserPublicChannels(ctx, userID)
+	fetchCtx, cancel := context.WithTimeout(ctx, userChannelsTimeout)
+	defer cancel()
+
+	chMeta, names, err := c.fetchUserPublicChannels(fetchCtx, userID)
 	if err != nil {
 		if ok {
 			return slices.Clone(entry.channels), nil
