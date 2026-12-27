@@ -115,46 +115,42 @@ func (c *Client) GetUsers() []*User {
 	return out
 }
 
+func (c *Client) resolveACILocked(id string) string {
+	if _, ok := c.Users.users[id]; ok {
+		return id
+	}
+
+	if aci, ok := c.Users.pniToACI[id]; ok {
+		if _, found := c.Users.users[aci]; found {
+			return aci
+		}
+	}
+
+	if aci, ok := c.Users.phoneToACI[id]; ok {
+		if _, found := c.Users.users[aci]; found {
+			return aci
+		}
+	}
+
+	if aci, ok := c.Users.usernameToID[strings.ToLower(id)]; ok {
+		if _, found := c.Users.users[aci]; found {
+			return aci
+		}
+	}
+
+	return id
+}
+
 // GetUser looks up a cached user by ACI, PNI, phone number, or username.
 func (c *Client) GetUser(id string) *User {
-	if id == "" {
+	if c == nil || c.Users == nil || id == "" {
 		return nil
 	}
 
 	c.Users.mu.RLock()
 	defer c.Users.mu.RUnlock()
 
-	if u, ok := c.Users.users[id]; ok {
-		cp := *u
-
-		return &cp
-	}
-
-	if aci, ok := c.Users.pniToACI[id]; ok {
-		if u, found := c.Users.users[aci]; found {
-			cp := *u
-
-			return &cp
-		}
-	}
-
-	if aci, ok := c.Users.phoneToACI[id]; ok {
-		if u, found := c.Users.users[aci]; found {
-			cp := *u
-
-			return &cp
-		}
-	}
-
-	if aci, ok := c.Users.usernameToID[strings.ToLower(id)]; ok {
-		if u, found := c.Users.users[aci]; found {
-			cp := *u
-
-			return &cp
-		}
-	}
-
-	return nil
+	return cloneUser(c.Users.users[c.resolveACILocked(id)])
 }
 
 // SyncContacts triggers a storage/contact sync against Signal and loads cached recipients.
@@ -306,16 +302,16 @@ func cloneUser(u *User) *User {
 	return &cp
 }
 
-func (c *Client) canFetchProfile(sm *signalmeow.Client, fetchFn func(context.Context, uuid.UUID, time.Duration) (*types.Profile, error), connected bool) bool {
-	if fetchFn != nil {
+func (c *Client) canFetchProfileLocked() bool {
+	if c.fetchProfileFunc != nil {
 		return true
 	}
 
-	if !connected || c.sessionExpired.Load() || c.closing.Load() {
+	if !c.connected.Load() || c.sessionExpired.Load() || c.closing.Load() {
 		return false
 	}
 
-	return sm != nil && sm.UnauthedWS != nil && sm.UnauthedWS.IsConnected()
+	return c.sm != nil && c.sm.UnauthedWS != nil && c.sm.UnauthedWS.IsConnected()
 }
 
 func (c *Client) finishProfileFlight(flight *profileFlight, user *User) *User {
@@ -362,10 +358,10 @@ func (c *Client) executeProfileFetch(ctx context.Context, parsed uuid.UUID, aci 
 	sm := c.sm
 	sessionCtx := c.Ctx
 	fetchFn := c.fetchProfileFunc
-	connected := c.connected.Load()
+	canFetch := c.canFetchProfileLocked()
 	c.RUnlock()
 
-	if !c.canFetchProfile(sm, fetchFn, connected) {
+	if !canFetch {
 		return c.finishProfileFlight(flight, c.GetUser(aci))
 	}
 
@@ -382,7 +378,7 @@ func (c *Client) executeProfileFetch(ctx context.Context, parsed uuid.UUID, aci 
 
 	if isNegativeCacheableProfileError(err) {
 		c.stampProfileCacheUntil(aci, time.Now().Add(profileRefreshTTL))
-	} else if !c.closing.Load() {
+	} else if !c.closing.Load() && (sessionCtx == nil || sessionCtx.Err() == nil) {
 		c.stampProfileCacheUntil(aci, time.Now().Add(profileErrorCooldown))
 	}
 
@@ -438,6 +434,10 @@ func (c *Client) applyFetchedProfile(aci string, profile *types.Profile, recipie
 		u = *existing
 	} else {
 		u.ACI = aci
+	}
+
+	if me != nil && me.ACI == aci {
+		u.Me = true
 	}
 
 	if hydrated := recipientToUser(recipient, me); hydrated != nil {
@@ -497,8 +497,10 @@ func (c *Client) UserVerified(ctx context.Context, aci string) bool {
 		return false
 	}
 
-	if u := c.GetUser(aci); u != nil && u.ACI != "" {
-		aci = u.ACI
+	if c.Users != nil {
+		c.Users.mu.RLock()
+		aci = c.resolveACILocked(aci)
+		c.Users.mu.RUnlock()
 	}
 
 	c.RLock()

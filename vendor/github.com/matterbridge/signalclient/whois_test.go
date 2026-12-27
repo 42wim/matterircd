@@ -5,6 +5,7 @@ package signalclient
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -251,5 +252,157 @@ func TestUserAboutTextAndGetUserGroupIDs(t *testing.T) {
 
 	if !slices.Equal(got, []string{"grp-a", "grp-c"}) {
 		t.Fatalf("GetUserGroupIDs = %v, want [grp-a grp-c]", got)
+	}
+}
+
+func TestRefreshUserProfileOfflineAndInvalidIDs(t *testing.T) {
+	// Zero-value Client (nil Users) must not panic across WHOIS helpers.
+	zero := &Client{}
+	if zero.GetUser("x") != nil || zero.RefreshUserProfile(t.Context(), "x") != nil || zero.UserVerified(t.Context(), "x") || len(zero.GetUserGroupIDs("x")) != 0 {
+		t.Fatal("expected nil/empty/false results for zero-value Client")
+	}
+
+	const (
+		meACI    = "55555555-6666-7777-8888-999999999999"
+		aliceACI = "11111111-2222-3333-4444-555555555555"
+	)
+
+	c := New(Credentials{})
+	c.User = &User{ACI: meACI, Me: true}
+	c.CacheUser(&User{ACI: aliceACI, About: "OfflineCached"})
+	c.CacheUser(&User{ACI: "non-uuid-id", About: "NonUUID"})
+
+	// Offline fallback (no fetchProfileFunc, disconnected/nil sm) returns cached user without stamping cooldown.
+	if got := c.RefreshUserProfile(t.Context(), aliceACI); got == nil || got.About != "OfflineCached" {
+		t.Fatalf("expected offline cached fallback, got %+v", got)
+	}
+
+	c.Users.mu.RLock()
+	_, stampedOffline := c.Users.profileCacheUntil[aliceACI]
+	c.Users.mu.RUnlock()
+
+	if stampedOffline {
+		t.Fatal("offline fallback must not stamp profileCacheUntil")
+	}
+
+	// Non-UUID and uuid.Nil inputs return cached/nil without invoking fetchProfileFunc.
+	var calls atomic.Int32
+
+	c.fetchProfileFunc = func(_ context.Context, _ uuid.UUID, _ time.Duration) (*types.Profile, error) {
+		calls.Add(1)
+
+		return &types.Profile{Name: "Self", About: "MeAbout"}, nil
+	}
+
+	if got := c.RefreshUserProfile(t.Context(), "non-uuid-id"); got == nil || got.About != "NonUUID" {
+		t.Fatalf("expected cached non-UUID user, got %+v", got)
+	}
+
+	if got := c.RefreshUserProfile(t.Context(), uuid.Nil.String()); got != nil || calls.Load() != 0 {
+		t.Fatalf("expected nil and 0 calls for uuid.Nil, got=%+v calls=%d", got, calls.Load())
+	}
+
+	// Refreshing own ACI without an existing Users entry still sets Me=true.
+	selfUser := c.RefreshUserProfile(t.Context(), meACI)
+	if selfUser == nil || !selfUser.Me || selfUser.About != "MeAbout" {
+		t.Fatalf("expected hydrated self user with Me=true, got %+v", selfUser)
+	}
+}
+
+func TestRefreshUserProfileSessionCancelNoCooldown(t *testing.T) {
+	const aliceACI = "11111111-2222-3333-4444-555555555555"
+
+	c := New(Credentials{})
+	c.CacheUser(&User{ACI: aliceACI, About: "OfflineCached"})
+
+	sessionCtx, cancelSession := context.WithCancel(t.Context())
+
+	c.Lock()
+	c.Ctx = sessionCtx
+	c.Unlock()
+
+	started := make(chan struct{}, 1)
+	c.fetchProfileFunc = func(ctx context.Context, _ uuid.UUID, _ time.Duration) (*types.Profile, error) {
+		started <- struct{}{}
+
+		<-ctx.Done()
+
+		return nil, ctx.Err()
+	}
+
+	done := make(chan *User, 1)
+
+	go func() {
+		done <- c.RefreshUserProfile(t.Context(), aliceACI)
+	}()
+
+	<-started
+	cancelSession()
+
+	if got := <-done; got == nil || got.About != "OfflineCached" {
+		t.Fatalf("expected cached fallback on session cancel, got %+v", got)
+	}
+
+	c.Users.mu.RLock()
+	_, stampedAfterSessionCancel := c.Users.profileCacheUntil[aliceACI]
+	c.Users.mu.RUnlock()
+
+	if stampedAfterSessionCancel {
+		t.Fatal("sessionCtx cancellation must not stamp profileCacheUntil cooldown")
+	}
+}
+
+func TestRefreshUserProfileNegativeCacheVariantsAndEviction(t *testing.T) {
+	cases := []struct {
+		aci string
+		err error
+	}{
+		{"66666666-1111-2222-3333-444444444441", signalmeow.ErrProfileUnauthorized},
+		{"66666666-1111-2222-3333-444444444442", fmt.Errorf("%w: %w", signalmeow.ErrCachedError, signalmeow.ErrProfileUnauthorized)},
+		{"66666666-1111-2222-3333-444444444443", errors.New("profile key not found")},
+	}
+
+	c := New(Credentials{})
+
+	for _, tc := range cases {
+		var calls atomic.Int32
+
+		c.fetchProfileFunc = func(_ context.Context, _ uuid.UUID, _ time.Duration) (*types.Profile, error) {
+			calls.Add(1)
+
+			return nil, tc.err
+		}
+
+		_ = c.RefreshUserProfile(t.Context(), tc.aci)
+		_ = c.RefreshUserProfile(t.Context(), tc.aci)
+
+		if calls.Load() != 1 {
+			t.Fatalf("expected negative cache hit for %v, got %d calls", tc.err, calls.Load())
+		}
+	}
+
+	// Verify eviction of expired entries at maxProfileFetchEntries and hard cap when full.
+	now := time.Now()
+
+	c.Users.mu.Lock()
+	c.Users.profileCacheUntil = make(map[string]time.Time, maxProfileFetchEntries)
+
+	for i := range maxProfileFetchEntries - 1 {
+		c.Users.profileCacheUntil[fmt.Sprintf("fresh-%d", i)] = now.Add(time.Minute)
+	}
+
+	c.Users.profileCacheUntil["expired-0"] = now.Add(-time.Second)
+
+	c.stampProfileCacheUntilLocked("new-after-evict", now, now.Add(time.Minute))
+	_, hasExpired := c.Users.profileCacheUntil["expired-0"]
+	_, hasNew := c.Users.profileCacheUntil["new-after-evict"]
+
+	c.stampProfileCacheUntilLocked("over-cap", now, now.Add(time.Minute))
+	_, hasOverCap := c.Users.profileCacheUntil["over-cap"]
+	total := len(c.Users.profileCacheUntil)
+	c.Users.mu.Unlock()
+
+	if hasExpired || !hasNew || hasOverCap || total != maxProfileFetchEntries {
+		t.Fatalf("unexpected eviction state: hasExpired=%v hasNew=%v hasOverCap=%v total=%d", hasExpired, hasNew, hasOverCap, total)
 	}
 }

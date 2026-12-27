@@ -72,13 +72,10 @@ func (c *Client) GetUserGroupIDs(userID string) []string {
 		return nil
 	}
 
-	target := userID
-	if u := c.GetUser(userID); u != nil && u.ACI != "" {
-		target = u.ACI
-	}
-
 	c.Users.mu.RLock()
 	defer c.Users.mu.RUnlock()
+
+	target := c.resolveACILocked(userID)
 
 	var out []string
 
