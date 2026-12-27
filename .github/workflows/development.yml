@@ -5,9 +5,8 @@ on:
       - 'master'
     paths:
       - '**.go'
-      - 'go.mod'
-      - 'go.sum'
       - 'vendor/**'
+      - '!vendor/modules.txt'
       - '.golangci.yaml'
       - '.github/workflows/development.yml'
       - '.github/workflows/docker.yml'
@@ -32,10 +31,11 @@ jobs:
           fi
           files=$(gh api --paginate "repos/${{ github.repository }}/pulls/${{ github.event.pull_request.number }}/files" --jq '.[] | .filename, (.previous_filename // empty)')
           count=$(grep -c . <<< "$files" || true)
-          if [ "$count" -ge 3000 ] || grep -Eq '(\.go$|^go\.(mod|sum)$|^vendor/|^\.github/workflows/development\.yml$)' <<< "$files"; then
+          filtered=$(grep -Ev '^(go\.(mod|sum)|vendor/modules\.txt)$' <<< "$files" || true)
+          if [ "$count" -ge 3000 ] || grep -Eq '(\.go$|^vendor/|^\.github/workflows/development\.yml$)' <<< "$filtered"; then
             echo "go=true" >> "$GITHUB_OUTPUT"
             echo "lint=true" >> "$GITHUB_OUTPUT"
-          elif grep -Eq '^\.golangci\.yaml$' <<< "$files"; then
+          elif grep -Eq '^\.golangci\.yaml$' <<< "$filtered"; then
             echo "go=false" >> "$GITHUB_OUTPUT"
             echo "lint=true" >> "$GITHUB_OUTPUT"
           else
