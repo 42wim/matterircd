@@ -41,19 +41,39 @@ const (
 // UsersCache holds cached WhatsApp contacts, groups, and canonical LID/phone aliases.
 // Its lock is separate from Client.RWMutex so I/O never blocks cache reads.
 type UsersCache struct {
-	mu         sync.RWMutex
-	users      map[string]*User
-	lidToJID   map[string]string
-	phoneToJID map[string]string
-	groups     map[string]*Group
+	mu                  sync.RWMutex
+	users               map[string]*User
+	lidToJID            map[string]string
+	phoneToJID          map[string]string
+	groups              map[string]*Group
+	avatarURL           map[string]string
+	avatarCacheUntil    map[string]time.Time
+	avatarInFlight      map[string]*avatarFlight
+	infoCacheUntil      map[string]time.Time
+	infoInFlight        map[string]*userInfoFlight
+	presences           map[string]*Presence
+	presenceSubUntil    map[string]time.Time
+	presenceSubGen      map[string]uint64
+	presenceWaiters     map[string][]chan *Presence
+	presenceSubInFlight map[string]*presenceSubFlight
 }
 
 func newUsersCache() *UsersCache {
 	return &UsersCache{
-		users:      make(map[string]*User),
-		lidToJID:   make(map[string]string),
-		phoneToJID: make(map[string]string),
-		groups:     make(map[string]*Group),
+		users:               make(map[string]*User),
+		lidToJID:            make(map[string]string),
+		phoneToJID:          make(map[string]string),
+		groups:              make(map[string]*Group),
+		avatarURL:           make(map[string]string),
+		avatarCacheUntil:    make(map[string]time.Time),
+		avatarInFlight:      make(map[string]*avatarFlight),
+		infoCacheUntil:      make(map[string]time.Time),
+		infoInFlight:        make(map[string]*userInfoFlight),
+		presences:           make(map[string]*Presence),
+		presenceSubUntil:    make(map[string]time.Time),
+		presenceSubGen:      make(map[string]uint64),
+		presenceWaiters:     make(map[string][]chan *Presence),
+		presenceSubInFlight: make(map[string]*presenceSubFlight),
 	}
 }
 
@@ -90,6 +110,7 @@ type Client struct {
 	resetInFlightGen       atomic.Uint64
 	resetMu                sync.Mutex
 	connectGen             atomic.Uint64
+	presenceGen            atomic.Uint64
 	watchdogResetWall      atomic.Int64
 	watchdogResetSeq       atomic.Uint64
 	watchdogClock          func() time.Time
@@ -102,6 +123,10 @@ type Client struct {
 	keepAliveFunc          func(ctx context.Context) (bool, bool)
 	resetConnectionFunc    func()
 	downloadAttachmentFunc func(ctx context.Context, msg whatsmeow.DownloadableMessage) ([]byte, error)
+	fetchAvatarFunc        func(ctx context.Context, jid types.JID) (*types.ProfilePictureInfo, error)
+	fetchUserInfoFunc      func(ctx context.Context, jids []types.JID) (map[types.JID]types.UserInfo, error)
+	subscribePresenceFunc  func(ctx context.Context, jid types.JID) error
+	presenceWaitTimeout    time.Duration
 
 	sentCache     *lru.Cache[string, struct{}]
 	emittedPosted *lru.Cache[string, struct{}]
@@ -162,9 +187,24 @@ func (c *Client) SetLogAPICalls(level string) {
 }
 
 // SetEnablePresence configures whether the client announces PresenceAvailable
-// on connect/reconnect (required by WhatsApp for inbound ChatPresence typing events).
+// on connect/reconnect (required by WhatsApp for inbound ChatPresence typing
+// and SubscribePresence live presence updates).
 func (c *Client) SetEnablePresence(enable bool) {
+	if c == nil {
+		return
+	}
+
 	c.enablePresence.Store(enable)
+
+	if !enable {
+		c.resetPresenceState()
+	}
+}
+
+// PresenceEnabled reports whether live WhatsApp presence announcements and
+// presence subscriptions are enabled for this client.
+func (c *Client) PresenceEnabled() bool {
+	return c != nil && c.enablePresence.Load()
 }
 
 // Connected reports whether the client currently has an active WhatsApp WebSocket session.
@@ -450,6 +490,8 @@ func (c *Client) releaseSessionResources(res sessionResources) {
 
 		res.wa.Disconnect()
 	}
+
+	c.resetPresenceState()
 
 	c.Lock()
 	if c.wa == nil {

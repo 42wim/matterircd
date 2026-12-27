@@ -79,6 +79,10 @@ func mergeUser(existing, incoming *User) *User {
 		merged.BusinessName = incoming.BusinessName
 	}
 
+	if incoming.About != "" {
+		merged.About = incoming.About
+	}
+
 	if incoming.Me {
 		merged.Me = true
 	}
@@ -86,40 +90,52 @@ func mergeUser(existing, incoming *User) *User {
 	return &merged
 }
 
-// Get returns a copy of the cached user matching a canonical JID, LID, or phone number.
-func (uc *UsersCache) Get(id string) *User {
-	uc.mu.RLock()
-	defer uc.mu.RUnlock()
-
-	if u, ok := uc.users[id]; ok {
-		cp := *u
-
-		return &cp
+func (uc *UsersCache) resolveJIDLocked(id string) string {
+	if _, ok := uc.users[id]; ok {
+		return id
 	}
 
 	if jid, ok := uc.lidToJID[id]; ok {
-		if u, ok := uc.users[jid]; ok {
-			cp := *u
-
-			return &cp
+		if _, found := uc.users[jid]; found {
+			return jid
 		}
 	}
 
 	if strings.Contains(id, "@") {
-		return nil
+		return id
 	}
 
 	if digits := normalizeDigits(id); digits != "" {
 		if jid, ok := uc.phoneToJID[digits]; ok {
-			if u, ok := uc.users[jid]; ok {
-				cp := *u
-
-				return &cp
+			if _, found := uc.users[jid]; found {
+				return jid
 			}
 		}
 	}
 
-	return nil
+	return id
+}
+
+func cloneUser(u *User) *User {
+	if u == nil {
+		return nil
+	}
+
+	cp := *u
+
+	return &cp
+}
+
+// Get returns a copy of the cached user matching a canonical JID, LID, or phone number.
+func (uc *UsersCache) Get(id string) *User {
+	if uc == nil || id == "" {
+		return nil
+	}
+
+	uc.mu.RLock()
+	defer uc.mu.RUnlock()
+
+	return cloneUser(uc.users[uc.resolveJIDLocked(id)])
 }
 
 // All returns copies of all cached users.
@@ -225,55 +241,38 @@ func cloneGroup(g *Group) *Group {
 
 // GetUser looks up a cached user by canonical JID, LID, or phone number.
 func (c *Client) GetUser(id string) *User {
+	if c == nil || c.Users == nil {
+		return nil
+	}
+
 	return c.Users.Get(id)
 }
 
 // GetUsers returns all cached contacts.
 func (c *Client) GetUsers() []*User {
+	if c == nil || c.Users == nil {
+		return nil
+	}
+
 	return c.Users.All()
 }
 
 // GetGroup returns the cached group for groupID.
 func (c *Client) GetGroup(groupID string) *Group {
+	if c == nil || c.Users == nil {
+		return nil
+	}
+
 	return c.Users.GetGroup(groupID)
 }
 
 // GetGroups returns all cached groups.
 func (c *Client) GetGroups() []*Group {
+	if c == nil || c.Users == nil {
+		return nil
+	}
+
 	return c.Users.AllGroups()
-}
-
-// GetUserAvatarURL fetches the profile picture URL for userID (JID, LID, or phone number).
-// Returns "" when unavailable, hidden by privacy settings, or not set.
-func (c *Client) GetUserAvatarURL(ctx context.Context, userID string) string {
-	if userID == "" {
-		return ""
-	}
-
-	c.RLock()
-	wa := c.wa
-	c.RUnlock()
-
-	if wa == nil || !wa.IsConnected() {
-		return ""
-	}
-
-	target := userID
-	if u := c.Users.Get(userID); u != nil && u.JID != "" {
-		target = u.JID
-	}
-
-	jid, err := types.ParseJID(target)
-	if err != nil || jid.IsEmpty() {
-		return ""
-	}
-
-	info, err := wa.GetProfilePictureInfo(ctx, jid.ToNonAD(), nil)
-	if err != nil || info == nil {
-		return ""
-	}
-
-	return info.URL
 }
 
 // resolveCanonicalJID prefers a phone-number JID (@s.whatsapp.net) over an @lid JID

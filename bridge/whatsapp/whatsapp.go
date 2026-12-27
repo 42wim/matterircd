@@ -12,6 +12,7 @@ import (
 
 	"github.com/42wim/matterircd/bridge"
 	"github.com/42wim/matterircd/config"
+	"github.com/42wim/matterircd/utils"
 	lru "github.com/hashicorp/golang-lru/v2"
 	prefixed "github.com/matterbridge/logrus-prefixed-formatter"
 	"github.com/matterbridge/whatsappclient"
@@ -920,7 +921,7 @@ func (w *WhatsApp) GetUser(_ context.Context, userID string) *bridge.UserInfo {
 	return w.userToBridgeInfo(u)
 }
 
-// UserDetails implements bridge.UserDetailer for WHOIS profile photo and phone number.
+// UserDetails implements bridge.UserDetailer for WHOIS profile photo, phone number, and bot status.
 func (w *WhatsApp) UserDetails(ctx context.Context, userID string) bridge.UserDetails {
 	if w.wc == nil || userID == "" {
 		return bridge.UserDetails{}
@@ -928,10 +929,17 @@ func (w *WhatsApp) UserDetails(ctx context.Context, userID string) bridge.UserDe
 
 	details := bridge.UserDetails{
 		Photo: w.wc.GetUserAvatarURL(ctx, userID),
+		IsBot: whatsappclient.IsBotJID(userID),
 	}
 
-	if u := w.wc.GetUser(userID); u != nil {
-		details.Phone = u.PhoneNumber
+	if u := w.wc.RefreshUserInfo(ctx, userID); u != nil {
+		if u.IsBot() {
+			details.IsBot = true
+		}
+
+		if !details.IsBot {
+			details.Phone = u.PhoneNumber
+		}
 	}
 
 	return details
@@ -1218,17 +1226,15 @@ func (w *WhatsApp) IsChannelMember(channelID string) bool {
 }
 
 func (w *WhatsApp) GetUserChannels(_ context.Context, userID string) ([]string, error) {
-	if w.wc == nil {
-		return nil, nil
+	if w.wc == nil || userID == "" {
+		return []string{}, nil
 	}
 
-	groups := w.wc.GetGroups()
-	out := make([]string, 0)
+	groupIDs := w.wc.GetUserGroupIDs(userID)
+	out := make([]string, 0, len(groupIDs))
 
-	for _, g := range groups {
-		if slices.Contains(g.Members, userID) {
-			out = append(out, w.channelNameByID(g.ID))
-		}
+	for _, id := range groupIDs {
+		out = append(out, w.channelNameByID(id))
 	}
 
 	return out, nil
@@ -1695,9 +1701,72 @@ func (w *WhatsApp) resolveUserJID(username string) string {
 	return clean
 }
 
-func (w *WhatsApp) HasCustomStatus(_ string) bool                          { return false }
-func (w *WhatsApp) IsOnline(_ string) bool                                 { return true }
-func (w *WhatsApp) StatusUser(_ context.Context, _ string) (string, error) { return "online", nil }
+func (w *WhatsApp) HasCustomStatus(_ string) bool { return false }
+
+func (w *WhatsApp) IsOnline(status string) bool {
+	return status == whatsappclient.StatusOnline || strings.HasPrefix(status, whatsappclient.StatusOnline+" ")
+}
+
+func verifiedLastOnline(userID, status string, lastSeen, verifiedAt int64, now time.Time) string {
+	if lastSeen <= 0 || status == whatsappclient.StatusOnline {
+		return ""
+	}
+
+	if verifiedAt == 0 || now.Unix()-verifiedAt > 5*60 {
+		if logger != nil {
+			logger.Debugf("StatusUser: User: %s omitting unverified lastOnline (%d, verified %d)", userID, lastSeen, verifiedAt)
+		}
+
+		return ""
+	}
+
+	if max(0, now.Unix()-lastSeen) < 20*60 {
+		return ""
+	}
+
+	return utils.FormatLastOnline(lastSeen)
+}
+
+func formatWhatsAppStatus(prefix, lastOnline, about string) string {
+	var details []string
+	if lastOnline != "" {
+		details = append(details, lastOnline)
+	}
+
+	if about != "" {
+		details = append(details, "About: "+about)
+	}
+
+	if len(details) == 0 {
+		return prefix
+	}
+
+	return prefix + " (" + strings.Join(details, ", ") + ")"
+}
+
+func (w *WhatsApp) StatusUser(ctx context.Context, userID string) (string, error) {
+	if w.wc == nil || userID == "" {
+		return "", nil
+	}
+
+	about := ""
+	if u := w.wc.RefreshUserInfo(ctx, userID); u != nil {
+		about = strings.TrimSpace(u.About)
+	}
+
+	prefix := whatsappclient.StatusOnline
+	lastOnline := ""
+
+	if w.wc.PresenceEnabled() {
+		if p := w.wc.GetPresenceFresh(ctx, userID); p != nil && p.Status != "" {
+			prefix = p.Status
+			lastOnline = verifiedLastOnline(userID, prefix, p.LastSeen, p.VerifiedAt, time.Now())
+		}
+	}
+
+	return formatWhatsAppStatus(prefix, lastOnline, about), nil
+}
+
 func (w *WhatsApp) StatusUsers(_ context.Context) (map[string]string, error) {
 	return map[string]string{}, nil
 }

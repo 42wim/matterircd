@@ -1545,3 +1545,148 @@ func TestWhatsAppFormatAttachmentMetadataUnicode(t *testing.T) {
 	}
 	assert.Equal(t, "\x0312[📎attachment: image/jpeg, 1204×1600, 72 KBytes]\x03", w.composePostText(postOnly))
 }
+
+func TestWhatsAppWhoisParity(t *testing.T) {
+	// Nil client and empty userID guards return safe empty defaults without panicking.
+	nilBridge := &WhatsApp{}
+
+	status, err := nilBridge.StatusUser(t.Context(), "15550100111@s.whatsapp.net")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	assert.Empty(t, status)
+	assert.Equal(t, bridge.UserDetails{}, nilBridge.UserDetails(t.Context(), "15550100111@s.whatsapp.net"))
+
+	chs, err := nilBridge.GetUserChannels(t.Context(), "15550100111@s.whatsapp.net")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	assert.Empty(t, chs)
+
+	const (
+		meJID    = "15550100000@s.whatsapp.net"
+		aliceJID = "15550100111@s.whatsapp.net"
+		aliceLID = "111222333@lid"
+		bobJID   = "15550100222@s.whatsapp.net"
+		botJID   = "13135550002@s.whatsapp.net"
+	)
+
+	wc := whatsappclient.New(whatsappclient.Credentials{})
+	wc.User = &whatsappclient.User{
+		JID:         meJID,
+		PhoneNumber: "+15550100000",
+		PushName:    "Me",
+		Me:          true,
+	}
+	wc.CacheUser(wc.User)
+	wc.CacheUser(&whatsappclient.User{
+		JID:         aliceJID,
+		LID:         aliceLID,
+		PhoneNumber: "+15550100111",
+		PushName:    "Alice",
+		About:       "Hey there! I am using WhatsApp.",
+	})
+	wc.CacheUser(&whatsappclient.User{
+		JID:      bobJID,
+		PushName: "Bob",
+	})
+	wc.CacheUser(&whatsappclient.User{
+		JID:         botJID,
+		PhoneNumber: "+13135550002",
+		PushName:    "Meta AI",
+	})
+	wc.Users.SetGroup(&whatsappclient.Group{
+		ID:      "1203630001@g.us",
+		Title:   "Ops",
+		Members: []string{meJID, aliceJID},
+	})
+	wc.Users.SetGroup(&whatsappclient.Group{
+		ID:      "1203630002@g.us",
+		Title:   "Other",
+		Members: []string{meJID, bobJID},
+	})
+
+	w := &WhatsApp{
+		wc:        wc,
+		chanByID:  make(map[string]string),
+		idByChan:  make(map[string]string),
+		nickByJID: make(map[string]string),
+		jidByNick: make(map[string]string),
+	}
+	w.rebuildNames()
+
+	// Empty userID guard on live bridge.
+	status, err = w.StatusUser(t.Context(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	assert.Empty(t, status)
+	assert.Equal(t, bridge.UserDetails{}, w.UserDetails(t.Context(), ""))
+
+	chs, err = w.GetUserChannels(t.Context(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	assert.Empty(t, chs)
+
+	// StatusUser surfaces About via online (...) while IsOnline stays true (RPL_WHOISSPECIAL, no DM RPL_AWAY spam).
+	status, err = w.StatusUser(t.Context(), aliceJID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	assert.Equal(t, "online (About: Hey there! I am using WhatsApp.)", status)
+	assert.True(t, w.IsOnline(status))
+
+	status, err = w.StatusUser(t.Context(), bobJID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	assert.Equal(t, "online", status)
+	assert.True(t, w.IsOnline(status))
+
+	// IsOnline distinguishes offline states (when live presence is enabled) from online+About.
+	assert.False(t, w.IsOnline("offline"))
+	assert.False(t, w.IsOnline("offline (Last online 2 hours ago)"))
+	assert.False(t, w.IsOnline("offline (Last online 2 hours ago, About: Busy)"))
+	assert.Equal(t, "offline (Last online 2 hours ago, About: Busy)", formatWhatsAppStatus("offline", "Last online 2 hours ago", "Busy"))
+	assert.Equal(t, "offline (About: Busy)", formatWhatsAppStatus("offline", "", "Busy"))
+
+	// verifiedLastOnline enforces the 5m verifiedAt freshness guard and 20m threshold.
+	now := time.Now()
+	staleSeen := now.Add(-2 * time.Hour).Unix()
+	assert.Empty(t, verifiedLastOnline(aliceJID, "offline", staleSeen, 0, now))
+	assert.Empty(t, verifiedLastOnline(aliceJID, "offline", staleSeen, now.Add(-10*time.Minute).Unix(), now))
+	assert.Empty(t, verifiedLastOnline(aliceJID, "offline", now.Add(-5*time.Minute).Unix(), now.Add(-30*time.Second).Unix(), now))
+	assert.Empty(t, verifiedLastOnline(aliceJID, "online", staleSeen, now.Add(-30*time.Second).Unix(), now))
+	assert.Contains(t, verifiedLastOnline(aliceJID, "offline", staleSeen, now.Add(-30*time.Second).Unix(), now), "Last online ")
+
+	// UserDetails reports phone for humans, omits phone for bots, and detects uncached @bot JIDs.
+	assert.Equal(t, bridge.UserDetails{Phone: "+15550100111"}, w.UserDetails(t.Context(), aliceLID))
+	assert.Equal(t, bridge.UserDetails{IsBot: true}, w.UserDetails(t.Context(), botJID))
+	assert.Equal(t, bridge.UserDetails{IsBot: true}, w.UserDetails(t.Context(), "meta@bot"))
+
+	// StatusUser with PresenceEnabled() returns verified online for self and falls back safely when offline.
+	wc.SetEnablePresence(true)
+
+	status, err = w.StatusUser(t.Context(), meJID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	assert.Equal(t, "online", status)
+	assert.True(t, w.IsOnline(status))
+
+	// GetUserChannels resolves memberships via GetUserGroupIDs including LID alias lookup.
+	chs, err = w.GetUserChannels(t.Context(), aliceLID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	assert.Equal(t, []string{"ops"}, chs)
+}
