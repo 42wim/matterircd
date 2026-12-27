@@ -1007,8 +1007,27 @@ func (c *Client) readWebChannelLongPoll(ctx context.Context, sess *webChannelSes
 	return hadFrames, nil
 }
 
+const webChannelReaderBufSize = 64 * 1024
+
+var webChannelReaderPool = sync.Pool{
+	New: func() any {
+		return bufio.NewReaderSize(nil, webChannelReaderBufSize)
+	},
+}
+
 func (c *Client) consumeWebChannelChunks(ctx context.Context, sess *webChannelSession, r io.Reader, stats *webChannelPollStats) (bool, error) {
-	reader := bufio.NewReaderSize(r, 64*1024)
+	reader, _ := webChannelReaderPool.Get().(*bufio.Reader)
+	if reader == nil {
+		reader = bufio.NewReaderSize(r, webChannelReaderBufSize)
+	} else {
+		reader.Reset(r)
+	}
+
+	defer func() {
+		reader.Reset(nil)
+		webChannelReaderPool.Put(reader)
+	}()
+
 	hadFrames := false
 
 	for ctx.Err() == nil {

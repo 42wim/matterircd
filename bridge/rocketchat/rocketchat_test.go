@@ -2499,3 +2499,72 @@ LogExcludeChannels = ["#general", "byIDRoom999", "#meta-only"]
 	assert.False(t, rc.IsLogExcludedChannelID("metaDM1"))
 	assert.Zero(t, infoCalls.Load())
 }
+
+func TestRocketChatGetChannelUserIDsAndVisitors(t *testing.T) {
+	var _ bridge.ChannelUserIDsGetter = (*RocketChat)(nil)
+
+	var memberCalls atomic.Int32
+
+	rc, _, _ := newTestBridge(t, "", func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/channels.members":
+			memberCalls.Add(1)
+			writeJSON(t, w, map[string]any{
+				testFieldSuccess: true,
+				"total":          2,
+				"members": []map[string]any{
+					{testFieldID: testUserMeID, testFieldUsername: testUserMeNick, "name": testUserMeName, "status": rocketchatclient.StatusOnline},
+					{testFieldID: testUserAliceID, testFieldUsername: testUserAlice, "name": "Alice", "status": rocketchatclient.StatusOnline},
+				},
+			})
+		case "/api/v1/channels.roles":
+			writeJSON(t, w, map[string]any{testFieldSuccess: true, "roles": []any{}})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	})
+
+	ids, err := rc.GetChannelUserIDs(t.Context(), testGenRoomID)
+	if err != nil {
+		t.Fatalf("GetChannelUserIDs failed: %v", err)
+	}
+
+	assert.ElementsMatch(t, []string{testUserMeID, testUserAliceID}, ids)
+	assert.Equal(t, int32(1), memberCalls.Load())
+
+	// Second call hits cache without another REST call.
+	cachedIDs, err := rc.GetChannelUserIDs(t.Context(), testGenRoomID)
+	if err != nil {
+		t.Fatalf("GetChannelUserIDs cached failed: %v", err)
+	}
+
+	assert.ElementsMatch(t, []string{testUserMeID, testUserAliceID}, cachedIDs)
+	assert.Equal(t, int32(1), memberCalls.Load())
+
+	// DM room falls back to room.UIDs when im.members returns 404.
+	dmIDs, err := rc.GetChannelUserIDs(t.Context(), testDMRoomID)
+	if err != nil {
+		t.Fatalf("GetChannelUserIDs DM fallback failed: %v", err)
+	}
+
+	assert.ElementsMatch(t, []string{testUserMeID, testUserAliceID}, dmIDs)
+
+	users := rc.GetUsers()
+	assert.Len(t, users, rc.GetUserCount())
+
+	found, err := rc.SearchUsers(t.Context(), testUserAlice)
+	if err != nil {
+		t.Fatalf("SearchUsers failed: %v", err)
+	}
+
+	if assert.Len(t, found, 1) {
+		assert.Equal(t, testUserAliceID, found[0].User)
+	}
+
+	statuses, err := rc.StatusUsers(t.Context())
+	if err != nil {
+		t.Fatalf("StatusUsers failed: %v", err)
+	}
+
+	assert.NotEmpty(t, statuses)
+}

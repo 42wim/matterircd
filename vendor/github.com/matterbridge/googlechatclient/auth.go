@@ -232,6 +232,8 @@ func (c *Client) loadInitialTokenState() {
 		c.tokenState.CSessionID = csid
 	}
 
+	c.refreshCookieHeadersLocked()
+
 	c.lastCookieRotate = time.Time{}
 }
 
@@ -390,7 +392,10 @@ func (c *Client) applyWizTokensLocked(wiz map[string]any, htmlBody string) {
 			c.tokenState.Cookies = make(map[string]string)
 		}
 
-		c.tokenState.Cookies["SAPISID"] = sapisid
+		if c.tokenState.Cookies["SAPISID"] != sapisid {
+			c.tokenState.Cookies["SAPISID"] = sapisid
+			c.refreshCookieHeadersLocked()
+		}
 	}
 
 	if email, _ := wiz["oPEP7c"].(string); email != "" && c.tokenState.Email == "" {
@@ -727,9 +732,20 @@ func (c *Client) applyAuthHeaders(req *http.Request) {
 	req.Header.Set("User-Agent", defaultBrowserUA)
 }
 
+func (c *Client) refreshCookieHeadersLocked() {
+	c.cachedChatCookieHeader = formatCookieHeader(c.tokenState.Cookies, c.tokenState.CSessionID, isAccountsHostOnlyCookie)
+	c.cachedAccountsCookieHeader = formatCookieHeader(c.tokenState.Cookies, "", isChatHostOnlyCookie)
+	c.cookieHeadersReady = true
+}
+
 func (c *Client) applyCookieAndAuthUserHeaders(req *http.Request) {
 	c.authMu.RLock()
-	cookieHeader := formatCookieHeader(c.tokenState.Cookies, c.tokenState.CSessionID, isAccountsHostOnlyCookie)
+
+	cookieHeader := c.cachedChatCookieHeader
+	if !c.cookieHeadersReady {
+		cookieHeader = formatCookieHeader(c.tokenState.Cookies, c.tokenState.CSessionID, isAccountsHostOnlyCookie)
+	}
+
 	authUser := c.tokenState.AuthUser
 	c.authMu.RUnlock()
 
@@ -744,7 +760,12 @@ func (c *Client) applyCookieAndAuthUserHeaders(req *http.Request) {
 
 func (c *Client) applyRotateCookieHeader(req *http.Request) {
 	c.authMu.RLock()
-	cookieHeader := formatCookieHeader(c.tokenState.Cookies, "", isChatHostOnlyCookie)
+
+	cookieHeader := c.cachedAccountsCookieHeader
+	if !c.cookieHeadersReady {
+		cookieHeader = formatCookieHeader(c.tokenState.Cookies, "", isChatHostOnlyCookie)
+	}
+
 	c.authMu.RUnlock()
 
 	if cookieHeader != "" {
@@ -860,6 +881,7 @@ func (c *Client) absorbResponseCookies(cookies []*http.Cookie) {
 	}
 
 	if changed {
+		c.refreshCookieHeadersLocked()
 		c.tokenState.UpdatedAt = now.UTC()
 	}
 
@@ -898,14 +920,9 @@ func isAccountsHostOnlyCookie(name string) bool {
 	}
 }
 
-func formatCookieHeader(cookies map[string]string, csessionid string, skip func(string) bool) string {
-	if len(cookies) == 0 && csessionid == "" {
-		return ""
-	}
-
-	var b strings.Builder
-
+func cookieHeaderSize(cookies map[string]string, csessionid string, skip func(string) bool) (int, bool) {
 	hasCompass := false
+	size := 0
 
 	for k, v := range cookies {
 		if k == "" || v == "" || (skip != nil && skip(k)) {
@@ -914,6 +931,42 @@ func formatCookieHeader(cookies map[string]string, csessionid string, skip func(
 
 		if k == compassCookieName {
 			hasCompass = true
+		}
+
+		if size > 0 {
+			size += 2
+		}
+
+		size += len(k) + 1 + len(v)
+	}
+
+	if !hasCompass && csessionid != "" {
+		if size > 0 {
+			size += 2
+		}
+
+		size += len("COMPASS=dynamite=") + len(csessionid)
+	}
+
+	return size, hasCompass
+}
+
+func formatCookieHeader(cookies map[string]string, csessionid string, skip func(string) bool) string {
+	if len(cookies) == 0 && csessionid == "" {
+		return ""
+	}
+
+	size, hasCompass := cookieHeaderSize(cookies, csessionid, skip)
+	if size == 0 {
+		return ""
+	}
+
+	var b strings.Builder
+	b.Grow(size)
+
+	for k, v := range cookies {
+		if k == "" || v == "" || (skip != nil && skip(k)) {
+			continue
 		}
 
 		if b.Len() > 0 {

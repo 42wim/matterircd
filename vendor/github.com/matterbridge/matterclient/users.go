@@ -1281,65 +1281,78 @@ func (m *Client) updateUserLocked(id string, updateAt int64, deleteAt int64, use
 		}
 	}
 
-	updated := *cachedUser
-	if !applyUserFieldUpdates(&updated, updateAt, deleteAt, username, email, firstName, lastName, nickname, position, roles, props, timezone, isBot, rawActivity) {
+	if !userNeedsUpdate(cachedUser, updateAt, deleteAt, username, email, firstName, lastName, nickname, position, roles, props, timezone, isBot, rawActivity) {
 		return cachedUser
 	}
+
+	updated := *cachedUser
+	applyUserFieldUpdates(&updated, updateAt, deleteAt, username, email, firstName, lastName, nickname, position, roles, props, timezone, isBot, rawActivity)
 
 	m.Users.users[id] = &updated
 
 	return &updated
 }
 
-func setStringField(dst *string, val string, changed *bool) {
-	if *dst != val {
-		*dst = val
-		*changed = true
-	}
+func userStringsChanged(cached *model.User, username, email, firstName, lastName, nickname, position, roles string) bool {
+	return cached.Username != username ||
+		cached.Email != email ||
+		cached.FirstName != firstName ||
+		cached.LastName != lastName ||
+		cached.Nickname != nickname ||
+		cached.Position != position ||
+		cached.Roles != roles
 }
 
-func applyUserFieldUpdates(updated *model.User, updateAt, deleteAt int64, username, email, firstName, lastName, nickname, position, roles string, props, timezone map[string]string, isBot bool, rawActivity int64) bool {
-	changed := false
-
-	if isBot != updated.IsBot {
-		updated.IsBot = isBot
-		changed = true
+func userNeedsUpdate(cached *model.User, updateAt, deleteAt int64, username, email, firstName, lastName, nickname, position, roles string, props, timezone map[string]string, isBot bool, rawActivity int64) bool {
+	if isBot != cached.IsBot ||
+		rawActivity > cached.LastActivityAt ||
+		(updateAt > 0 && cached.UpdateAt != updateAt) ||
+		(deleteAt >= 0 && cached.DeleteAt != deleteAt) ||
+		userStringsChanged(cached, username, email, firstName, lastName, nickname, position, roles) {
+		return true
 	}
+
+	if timezone != nil && !maps.Equal(cached.Timezone, timezone) {
+		return true
+	}
+
+	if props != nil && !maps.Equal(cached.Props, props) {
+		return true
+	}
+
+	return false
+}
+
+func applyUserFieldUpdates(updated *model.User, updateAt, deleteAt int64, username, email, firstName, lastName, nickname, position, roles string, props, timezone map[string]string, isBot bool, rawActivity int64) {
+	updated.IsBot = isBot
 
 	if rawActivity > updated.LastActivityAt {
 		updated.LastActivityAt = rawActivity
-		changed = true
 	}
 
-	if updateAt > 0 && updated.UpdateAt != updateAt {
+	if updateAt > 0 {
 		updated.UpdateAt = updateAt
-		changed = true
 	}
 
-	if deleteAt >= 0 && updated.DeleteAt != deleteAt {
+	if deleteAt >= 0 {
 		updated.DeleteAt = deleteAt
-		changed = true
 	}
 
-	setStringField(&updated.Username, username, &changed)
-	setStringField(&updated.Email, email, &changed)
-	setStringField(&updated.FirstName, firstName, &changed)
-	setStringField(&updated.LastName, lastName, &changed)
-	setStringField(&updated.Nickname, nickname, &changed)
-	setStringField(&updated.Position, position, &changed)
-	setStringField(&updated.Roles, roles, &changed)
+	updated.Username = username
+	updated.Email = email
+	updated.FirstName = firstName
+	updated.LastName = lastName
+	updated.Nickname = nickname
+	updated.Position = position
+	updated.Roles = roles
 
 	if timezone != nil {
 		updated.Timezone = timezone
-		changed = true
 	}
 
 	if props != nil {
 		updated.Props = props
-		changed = true
 	}
-
-	return changed
 }
 
 // WsGetStatuses requests all user statuses over the WebSocket.

@@ -275,6 +275,24 @@ func (c *Client) Users() []*User {
 	return c.cache.users()
 }
 
+// ForEachUser invokes fn for every cached user without cloning User structs or
+// slices. Callers must treat slices in u as read-only and must not invoke any
+// cache-accessing methods (read or write) on Client from within fn, as
+// ForEachUser holds the cache RWMutex read lock for the duration of the loop.
+func (c *Client) ForEachUser(fn func(User) bool) {
+	if fn == nil {
+		return
+	}
+
+	c.cache.forEachUser(fn)
+}
+
+// UserStatuses returns a map of userID -> non-empty status for all cached users
+// without cloning User structs.
+func (c *Client) UserStatuses() map[string]string {
+	return c.cache.userStatuses()
+}
+
 // UserCount returns the number of cached users without cloning them.
 func (c *Client) UserCount() int {
 	return c.cache.userCount()

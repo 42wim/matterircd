@@ -397,3 +397,115 @@ func TestRotateCookiesFailureHint(t *testing.T) {
 		t.Fatalf("expected empty hint when __Secure-1PSID is present, got %q", got)
 	}
 }
+
+func TestCookieHeaderCacheRefreshAndFallback(t *testing.T) {
+	c := New(Credentials{
+		Cookies: map[string]string{
+			"SID":            "sid-1",
+			"OSID":           "osid-1",
+			"LSID":           "lsid-1",
+			"__Secure-1PSID": "psid-1",
+		},
+	})
+	c.loadInitialTokenState()
+
+	req1, err := http.NewRequestWithContext(t.Context(), http.MethodGet, chatOriginURL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	c.applyCookieAndAuthUserHeaders(req1)
+
+	gotChat := req1.Header.Get("Cookie")
+	if !strings.Contains(gotChat, "SID=sid-1") || !strings.Contains(gotChat, "OSID=osid-1") || strings.Contains(gotChat, "LSID=") {
+		t.Fatalf("unexpected cached chat Cookie header: %q", gotChat)
+	}
+
+	reqRot, err := http.NewRequestWithContext(t.Context(), http.MethodPost, rotateCookiesURL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	c.applyRotateCookieHeader(reqRot)
+
+	gotAcc := reqRot.Header.Get("Cookie")
+	if !strings.Contains(gotAcc, "LSID=lsid-1") || strings.Contains(gotAcc, "OSID=") {
+		t.Fatalf("unexpected cached accounts Cookie header: %q", gotAcc)
+	}
+
+	// Cookie rotation must refresh both cached headers immediately.
+	c.absorbResponseCookies([]*http.Cookie{
+		{Name: "__Secure-1PSIDTS", Value: "rotated-ts-1", Secure: true, HttpOnly: true, SameSite: http.SameSiteLaxMode},
+		{Name: "COMPASS", Value: "dynamite=csess-42", Secure: true, HttpOnly: true, SameSite: http.SameSiteLaxMode},
+	})
+
+	req2, err := http.NewRequestWithContext(t.Context(), http.MethodGet, chatOriginURL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	c.applyCookieAndAuthUserHeaders(req2)
+
+	gotUpdated := req2.Header.Get("Cookie")
+	if !strings.Contains(gotUpdated, "__Secure-1PSIDTS=rotated-ts-1") || !strings.Contains(gotUpdated, "COMPASS=dynamite=csess-42") {
+		t.Fatalf("expected refreshed cached Cookie header, got %q", gotUpdated)
+	}
+
+	// Clients initialized without loadInitialTokenState must still fall back to formatting.
+	rawClient := newTestAuthClient(map[string]string{"SID": "direct-sid"}, nil)
+
+	reqRaw, err := http.NewRequestWithContext(t.Context(), http.MethodGet, chatOriginURL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	rawClient.applyCookieAndAuthUserHeaders(reqRaw)
+
+	if got := reqRaw.Header.Get("Cookie"); got != "SID=direct-sid" {
+		t.Fatalf("expected fallback cookie header, got %q", got)
+	}
+}
+
+func TestCookieHeaderCacheWizSAPISIDAndReuse(t *testing.T) {
+	c := New(Credentials{
+		Cookies: map[string]string{
+			"SID":  "sid-1",
+			"OSID": "osid-1",
+		},
+	})
+	c.loadInitialTokenState()
+
+	// Updating SAPISID via applyWizTokensLocked must refresh cached headers.
+	c.authMu.Lock()
+	c.applyWizTokensLocked(map[string]any{"WZsZ1e": "wiz-sapisid-99"}, "")
+	c.authMu.Unlock()
+
+	reqWiz, err := http.NewRequestWithContext(t.Context(), http.MethodGet, chatOriginURL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	c.applyCookieAndAuthUserHeaders(reqWiz)
+
+	if got := reqWiz.Header.Get("Cookie"); !strings.Contains(got, "SAPISID=wiz-sapisid-99") {
+		t.Fatalf("expected SAPISID refresh in cached Cookie header, got %q", got)
+	}
+
+	// Repeated applyCookieAndAuthUserHeaders calls must reuse the cached Cookie
+	// header without rebuilding it (only http.Header.Set's 1-element slice alloc).
+	reqReuse, err := http.NewRequestWithContext(t.Context(), http.MethodGet, chatOriginURL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	allocs := testing.AllocsPerRun(50, func() {
+		c.applyCookieAndAuthUserHeaders(reqReuse)
+	})
+	if allocs > 1 {
+		t.Fatalf("expected <=1 alloc for cached applyCookieAndAuthUserHeaders, got %v", allocs)
+	}
+
+	if !strings.Contains(reqReuse.Header.Get("Cookie"), "SAPISID=wiz-sapisid-99") {
+		t.Fatalf("unexpected reused Cookie header: %q", reqReuse.Header.Get("Cookie"))
+	}
+}

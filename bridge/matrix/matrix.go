@@ -174,9 +174,40 @@ type Matrix struct {
 }
 
 type cachedUser struct {
-	info        bridge.UserInfo
+	nick        string
+	user        string
+	ident       string
+	realName    string
+	host        string
 	displayName string
+	me          bool
 	isBot       bool
+}
+
+func (c cachedUser) toUserInfo(userID id.UserID) *bridge.UserInfo {
+	info := bridge.UserInfo{
+		Nick:     c.nick,
+		User:     c.user,
+		Ident:    c.ident,
+		Real:     c.realName,
+		Host:     c.host,
+		Ghost:    true,
+		Me:       c.me,
+		Username: c.nick,
+	}
+
+	if c.isBot {
+		info.Roles = "bot"
+	}
+
+	if c.me {
+		localpart, _, err := userID.Parse()
+		if err == nil {
+			info.MentionKeys = []string{localpart, c.realName, userID.String()}
+		}
+	}
+
+	return &info
 }
 
 // resolveNickSep returns the configured separator and the one to use: an invalid
@@ -1476,8 +1507,10 @@ func (m *Matrix) handlePresenceChange(p *matrixclient.PresenceChange) {
 }
 
 func (m *Matrix) cachedUserIdent(userID id.UserID) string {
-	if cached, ok := m.userInfoCache.Peek(userID); ok {
-		return cached.info.User
+	if m.userInfoCache != nil {
+		if cached, ok := m.userInfoCache.Peek(userID); ok {
+			return cached.user
+		}
 	}
 
 	localpart, homeserver, err := userID.Parse()
@@ -1551,6 +1584,45 @@ func (m *Matrix) resolveRoomName(ctx context.Context, roomID id.RoomID) {
 	defer func() { m.nameBudget.spend(time.Since(start)) }()
 
 	m.mc.ResolveRoomName(ctx, roomID)
+}
+
+func (m *Matrix) GetChannelUserIDs(ctx context.Context, channelID string) ([]string, error) {
+	ids, err := m.mc.RoomUsers(ctx, id.RoomID(channelID))
+	if err != nil {
+		return nil, err
+	}
+
+	logger.Debugf("GetChannelUserIDs %s %d", m.roomLabel(id.RoomID(channelID)), len(ids))
+
+	idents := make([]string, 0, len(ids))
+
+	for _, userID := range ids {
+		if userID == "" {
+			continue
+		}
+
+		if m.userInfoCache != nil {
+			if cached, ok := m.userInfoCache.Peek(userID); ok {
+				idents = append(idents, cached.user)
+
+				continue
+			}
+		}
+
+		localpart, homeserver, parseErr := userID.Parse()
+		if parseErr != nil {
+			continue
+		}
+
+		ident := userIdent(localpart, homeserver, userID)
+		if m.userResolveCache != nil {
+			m.userResolveCache.Add(strings.ToLower(ident), userID)
+		}
+
+		idents = append(idents, ident)
+	}
+
+	return idents, nil
 }
 
 func (m *Matrix) GetChannelUsers(ctx context.Context, channelID string) ([]*bridge.UserInfo, error) {
@@ -1934,9 +2006,7 @@ func (m *Matrix) createUser(userID id.UserID) *bridge.UserInfo {
 	if cached, ok := m.userInfoCache.Get(userID); ok &&
 		cached.displayName == displayName &&
 		cached.isBot == isBot {
-		info := cached.info
-
-		return &info
+		return cached.toUserInfo(userID)
 	}
 
 	localpart, homeserver, err := userID.Parse()
@@ -1953,33 +2023,21 @@ func (m *Matrix) createUser(userID id.UserID) *bridge.UserInfo {
 	nick := m.userNick(localpart, homeserver, userID, myHomeserver)
 	ident := userIdent(localpart, homeserver, userID)
 
-	info := bridge.UserInfo{
-		Nick:     nick,
-		User:     ident,
-		Ident:    capLen(localpart, userID, maxIdentLen),
-		Real:     realName,
-		Host:     hostWithoutPort(homeserver),
-		Ghost:    true,
-		Me:       userID == m.mc.UserID(),
-		Username: nick,
-	}
-
-	if isBot {
-		info.Roles = "bot"
-	}
-
-	if info.Me {
-		info.MentionKeys = []string{localpart, realName, userID.String()}
-	}
-
-	m.userInfoCache.Add(userID, cachedUser{
-		info:        info,
+	entry := cachedUser{
+		nick:        nick,
+		user:        ident,
+		ident:       capLen(localpart, userID, maxIdentLen),
+		realName:    realName,
+		host:        hostWithoutPort(homeserver),
 		displayName: displayName,
+		me:          userID == m.mc.UserID(),
 		isBot:       isBot,
-	})
+	}
+
+	m.userInfoCache.Add(userID, entry)
 	m.cacheNick(nick, userID)
 
-	return &info
+	return entry.toUserInfo(userID)
 }
 
 // directoryURL expands the {nick} and {username} placeholders of matrix.DirectoryURL

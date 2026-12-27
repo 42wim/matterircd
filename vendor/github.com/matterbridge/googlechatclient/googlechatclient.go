@@ -119,16 +119,19 @@ type Client struct {
 	apiReqSeq               atomic.Int64
 
 	// Lock ordering: reauthMu -> authMu. Never hold authMu or Client.RWMutex across I/O.
-	reauthMu         sync.Mutex
-	lastReauth       time.Time
-	authMu           sync.RWMutex
-	lastCookieRotate time.Time
-	tokenState       TokenState
-	boqAT            string
-	boqSID           string
-	boqBL            string
-	apiKey           string
-	apiKeys          []string
+	reauthMu                   sync.Mutex
+	lastReauth                 time.Time
+	authMu                     sync.RWMutex
+	lastCookieRotate           time.Time
+	tokenState                 TokenState
+	cachedChatCookieHeader     string
+	cachedAccountsCookieHeader string
+	cookieHeadersReady         bool
+	boqAT                      string
+	boqSID                     string
+	boqBL                      string
+	apiKey                     string
+	apiKeys                    []string
 
 	// streamMu guards the active WebChannel session and HTTP cancel func so
 	// Reconnect/Logout and dynamic group subscriptions operate safely without blocking.

@@ -222,3 +222,109 @@ func BenchmarkUpdateUsersFromJSON200(b *testing.B) {
 		}
 	}
 }
+
+func TestUpdateUserLockedZeroAllocWhenUnchanged(t *testing.T) {
+	c := New("", "", "", "", "")
+	tz := map[string]string{
+		"useAutomaticTimezone": "true",
+		"automaticTimezone":    "Australia/Sydney",
+	}
+	props := map[string]string{"customStatus": `{"text":"working"}`}
+
+	c.Users.mu.Lock()
+	first := c.updateUserLocked("u1", 1000, 0, "alice", "a@example.com", "Alice", "Smith", "ali", "eng", "system_user", props, tz, false, 2000)
+	c.Users.mu.Unlock()
+
+	if first == nil {
+		t.Fatal("expected cached user")
+	}
+
+	// Re-applying identical fields (including equal timezone and props maps) must
+	// return the existing pointer with zero heap allocations.
+	sameTZ := map[string]string{
+		"useAutomaticTimezone": "true",
+		"automaticTimezone":    "Australia/Sydney",
+	}
+	sameProps := map[string]string{"customStatus": `{"text":"working"}`}
+
+	var second *model.User
+
+	allocs := testing.AllocsPerRun(50, func() {
+		c.Users.mu.Lock()
+		second = c.updateUserLocked("u1", 1000, 0, "alice", "a@example.com", "Alice", "Smith", "ali", "eng", "system_user", sameProps, sameTZ, false, 2000)
+		c.Users.mu.Unlock()
+	})
+
+	if second != first {
+		t.Fatalf("expected unchanged updateUserLocked to return same pointer")
+	}
+
+	if allocs != 0 {
+		t.Fatalf("expected 0 allocs for unchanged updateUserLocked, got %v", allocs)
+	}
+
+	// Changing a timezone value must publish a new *model.User copy.
+	newTZ := map[string]string{
+		"useAutomaticTimezone": "true",
+		"automaticTimezone":    "UTC",
+	}
+
+	c.Users.mu.Lock()
+	updated := c.updateUserLocked("u1", 1000, 0, "alice", "a@example.com", "Alice", "Smith", "ali", "eng", "system_user", sameProps, newTZ, false, 2000)
+	c.Users.mu.Unlock()
+
+	if updated == first {
+		t.Fatal("expected changed timezone to publish a new *model.User")
+	}
+
+	if updated.Timezone["automaticTimezone"] != "UTC" {
+		t.Fatalf("expected updated timezone UTC, got %q", updated.Timezone["automaticTimezone"])
+	}
+
+	if first.Timezone["automaticTimezone"] != "Australia/Sydney" {
+		t.Fatalf("previous snapshot must remain immutable, got %q", first.Timezone["automaticTimezone"])
+	}
+}
+
+func TestUpdateUserLockedSentinelsAndPropsUpdate(t *testing.T) {
+	c := New("", "", "", "", "")
+	tz := map[string]string{"automaticTimezone": "Australia/Sydney"}
+	props := map[string]string{"customStatus": `{"text":"working"}`}
+
+	c.Users.mu.Lock()
+	base := c.updateUserLocked("u1", 1000, 500, "alice", "a@example.com", "Alice", "Smith", "ali", "eng", "system_user", props, tz, false, 2000)
+	c.Users.mu.Unlock()
+
+	// Sentinel values (updateAt=0, deleteAt=-1, nil props/timezone, lower rawActivity)
+	// must preserve cached fields with zero allocations.
+	var kept *model.User
+
+	allocs := testing.AllocsPerRun(50, func() {
+		c.Users.mu.Lock()
+		kept = c.updateUserLocked("u1", 0, -1, "alice", "a@example.com", "Alice", "Smith", "ali", "eng", "system_user", nil, nil, false, 1500)
+		c.Users.mu.Unlock()
+	})
+
+	if kept != base || allocs != 0 {
+		t.Fatalf("expected sentinel update to reuse cached pointer with 0 allocs, same=%v allocs=%v", kept == base, allocs)
+	}
+
+	if kept.UpdateAt != 1000 || kept.DeleteAt != 500 || kept.LastActivityAt != 2000 || kept.Props["customStatus"] != props["customStatus"] || kept.Timezone["automaticTimezone"] != "Australia/Sydney" {
+		t.Fatalf("sentinel update unexpectedly altered cached fields: %+v", kept)
+	}
+
+	// Updating Props must publish a new snapshot without mutating the prior one.
+	newProps := map[string]string{"customStatus": `{"text":"lunch"}`}
+
+	c.Users.mu.Lock()
+	afterProps := c.updateUserLocked("u1", 0, -1, "alice", "a@example.com", "Alice", "Smith", "ali", "eng", "system_user", newProps, nil, false, 0)
+	c.Users.mu.Unlock()
+
+	if afterProps == base {
+		t.Fatal("expected changed props to publish a new *model.User")
+	}
+
+	if afterProps.Props["customStatus"] != `{"text":"lunch"}` || base.Props["customStatus"] != `{"text":"working"}` {
+		t.Fatalf("props copy-on-write failed: base=%v updated=%v", base.Props, afterProps.Props)
+	}
+}

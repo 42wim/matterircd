@@ -35,11 +35,23 @@ if [ -f "$CAPTURE_DIR/heap1.pb.gz" ] && [ -f "$CAPTURE_DIR/heap2.pb.gz" ]; then
 	echo "=== HEAP2 INUSE_SPACE (flat, top 20) ==="
 	go tool pprof -top -inuse_space -nodecount=20 "$CAPTURE_DIR/heap2.pb.gz"
 
+	echo "=== HEAP2 ALLOC_SPACE (cum, top 20, make profiling view) ==="
+	go tool pprof -alloc_space -top -cum -unit mb "$CAPTURE_DIR/heap2.pb.gz" | awk '!/^[[:space:]]*0[[:space:]]*/ && n < 24 { print; n++ }'
+
+	echo "=== HEAP2 INUSE_SPACE (cum, top 20, make profiling view) ==="
+	go tool pprof -inuse_space -top -cum -unit kb "$CAPTURE_DIR/heap2.pb.gz" | awk '!/^[[:space:]]*0[[:space:]]*/ && !/^(File: |Build ID: |Time: )/ && !/%[[:space:]]+5[0-4][0-9](\.[0-9][0-9])?kB / && n < 24 { print; n++ }'
+
 	echo "=== HEAP1 -> HEAP2 ALLOC_SPACE DELTA (top 15) ==="
 	go tool pprof -top -alloc_space -diff_base "$CAPTURE_DIR/heap1.pb.gz" -nodecount=15 "$CAPTURE_DIR/heap2.pb.gz"
 elif [ -f "$CAPTURE_DIR/heap2.pb.gz" ]; then
 	echo "=== HEAP2 INUSE_SPACE (flat, top 20) ==="
 	go tool pprof -top -inuse_space -nodecount=20 "$CAPTURE_DIR/heap2.pb.gz"
+
+	echo "=== HEAP2 ALLOC_SPACE (cum, top 20, make profiling view) ==="
+	go tool pprof -alloc_space -top -cum -unit mb "$CAPTURE_DIR/heap2.pb.gz" | awk '!/^[[:space:]]*0[[:space:]]*/ && n < 24 { print; n++ }'
+
+	echo "=== HEAP2 INUSE_SPACE (cum, top 20, make profiling view) ==="
+	go tool pprof -inuse_space -top -cum -unit kb "$CAPTURE_DIR/heap2.pb.gz" | awk '!/^[[:space:]]*0[[:space:]]*/ && !/^(File: |Build ID: |Time: )/ && !/%[[:space:]]+5[0-4][0-9](\.[0-9][0-9])?kB / && n < 24 { print; n++ }'
 fi
 
 if [ -f "$CAPTURE_DIR/mutex.pb.gz" ]; then

@@ -10,9 +10,11 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unsafe"
 
 	"maunium.net/go/mautrix/id"
 
+	"github.com/42wim/matterircd/bridge"
 	lru "github.com/hashicorp/golang-lru/v2"
 	"github.com/matterbridge/matrixclient"
 	"github.com/stretchr/testify/assert"
@@ -623,4 +625,91 @@ func TestGetUserLocalTimeTransientErrorNotNegativeCached(t *testing.T) {
 	// Subsequent call hits the positive cache without another HTTP request.
 	assert.NotEmpty(t, mc.GetUserLocalTime(t.Context(), "@dave:example.org"))
 	assert.Equal(t, int32(2), tzCalls.Load())
+}
+
+func TestMatrixGetChannelUserIDsAndSlimCachedUser(t *testing.T) {
+	var _ bridge.ChannelUserIDsGetter = (*Matrix)(nil)
+
+	assert.Less(t, unsafe.Sizeof(cachedUser{}), unsafe.Sizeof(bridge.UserInfo{})/2,
+		"cachedUser should stay compact rather than embedding full bridge.UserInfo")
+
+	const roomID = id.RoomID("!room:example.org")
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+
+		switch r.URL.Path {
+		case "/_matrix/client/v3/account/whoami":
+			_, _ = w.Write([]byte(`{"user_id":"@me:example.org","device_id":"DEV1"}`))
+		case "/_matrix/client/v3/rooms/!room:example.org/joined_members":
+			_, _ = w.Write([]byte(`{"joined":{"@me:example.org":{"display_name":"Me"},"@alice:example.org":{"display_name":"Alice"}}}`))
+		case "/_matrix/client/v3/sync":
+			<-r.Context().Done()
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	mc, err := matrixclient.New(ctx, matrixclient.Credentials{
+		Server: srv.URL,
+		Token:  "test-token",
+	}, nil)
+	if err != nil {
+		t.Fatalf("matrixclient.New failed: %v", err)
+	}
+
+	defer mc.Logout()
+
+	userInfoCache, _ := lru.New[id.UserID, cachedUser](16)
+	resolveCache, _ := lru.New[string, id.UserID](16)
+	nickCache, _ := lru.New[string, id.UserID](16)
+
+	m := &Matrix{
+		mc:               mc,
+		cfg:              loadTestConfig(t, ""),
+		ctx:              ctx,
+		nickSep:          "[]",
+		userInfoCache:    userInfoCache,
+		userResolveCache: resolveCache,
+		nickCache:        nickCache,
+	}
+
+	// Populate cache for @me and verify MentionKeys survive cache hits.
+	meFirst := m.createUser("@me:example.org")
+	meSecond := m.createUser("@me:example.org")
+
+	assert.NotNil(t, meFirst)
+	assert.Equal(t, meFirst, meSecond)
+	assert.Equal(t, []string{"me", "me@example.org", "@me:example.org"}, meSecond.MentionKeys)
+
+	// GetChannelUserIDs returns IRC idents without populating userInfoCache for uncached users,
+	// and seeds userResolveCache so GetUser(ctx, ident) resolves them directly.
+	ids, err := m.GetChannelUserIDs(t.Context(), string(roomID))
+	if err != nil {
+		t.Fatalf("GetChannelUserIDs failed: %v", err)
+	}
+
+	assert.ElementsMatch(t, []string{"~me/example.org", "~alice/example.org"}, ids)
+	assert.False(t, m.userInfoCache.Contains("@alice:example.org"))
+
+	alice := m.GetUser(t.Context(), "~alice/example.org")
+	if assert.NotNil(t, alice) {
+		assert.Equal(t, "~alice/example.org", alice.User)
+		assert.Equal(t, "alice", alice.Nick)
+	}
+
+	// GetChannelUserIDs and cachedUserIdent tolerate a nil userInfoCache safely.
+	mNilCache := &Matrix{mc: mc, cfg: m.cfg, ctx: ctx, nickSep: "[]"}
+
+	nilCacheIDs, err := mNilCache.GetChannelUserIDs(t.Context(), string(roomID))
+	if err != nil {
+		t.Fatalf("GetChannelUserIDs with nil userInfoCache failed: %v", err)
+	}
+
+	assert.ElementsMatch(t, []string{"~me/example.org", "~alice/example.org"}, nilCacheIDs)
+	assert.Equal(t, "~alice/example.org", mNilCache.cachedUserIdent("@alice:example.org"))
 }
