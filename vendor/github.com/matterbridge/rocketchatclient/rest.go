@@ -381,7 +381,7 @@ func (c *Client) GetUserInfoFresh(ctx context.Context, userID string) (*User, er
 	if userID == c.UserID() {
 		u, err = c.refreshSelfUser(fetchCtx)
 	} else {
-		u, err = c.fetchUserInfoWithMaxAttempts(fetchCtx, userID, "", 1)
+		u, err = c.refreshPeerUser(fetchCtx, userID)
 	}
 
 	if err == nil && u != nil {
@@ -410,6 +410,46 @@ func (c *Client) refreshSelfUser(ctx context.Context) (*User, error) {
 	return c.storeFetchedUser(u), nil
 }
 
+func (c *Client) refreshPeerUser(ctx context.Context, userID string) (*User, error) {
+	u, err := c.fetchUserInfoWithMaxAttempts(ctx, userID, "", 1)
+	if err == nil {
+		return u, nil
+	}
+
+	apiErr, ok := errors.AsType[*APIError](err)
+	if ok && apiErr.StatusCode == http.StatusForbidden {
+		pu, pErr := c.fetchUserPresenceWithMaxAttempts(ctx, userID, 1)
+		if pErr == nil && pu != nil {
+			return pu, nil
+		}
+	}
+
+	return nil, err
+}
+
+func (c *Client) fetchUserPresenceWithMaxAttempts(ctx context.Context, userID string, maxAttempts int) (*User, error) {
+	query := url.Values{}
+	query.Set("ids", userID)
+
+	var resp struct {
+		Users   []User `json:"users"`
+		Success bool   `json:"success"`
+	}
+
+	err := c.doJSONWithMaxAttempts(ctx, http.MethodGet, "/api/v1/users.presence", query, nil, &resp, true, maxAttempts)
+	if err != nil {
+		return nil, err
+	}
+
+	for i := range resp.Users {
+		if resp.Users[i].ID == userID {
+			return c.storeFetchedUser(&resp.Users[i]), nil
+		}
+	}
+
+	return nil, errors.New("rocketchatclient: users.presence response missing user")
+}
+
 func (c *Client) fetchUserInfoWithMaxAttempts(ctx context.Context, userID, username string, maxAttempts int) (*User, error) {
 	query := url.Values{}
 	if userID != "" {
@@ -436,14 +476,7 @@ func (c *Client) fetchUserInfoWithMaxAttempts(ctx context.Context, userID, usern
 }
 
 func (c *Client) storeFetchedUser(u *User) *User {
-	c.cache.upsertUser(u)
-	c.cache.stampStatusFetch(u.ID)
-	c.cache.markStatusVerified(u.ID)
-
-	merged, ok := c.cache.user(u.ID)
-	if !ok {
-		merged = cloneUser(u)
-	}
+	merged := c.cache.storeFetchedUser(u)
 
 	if u.ID != "" && u.ID == c.UserID() {
 		c.authMu.Lock()

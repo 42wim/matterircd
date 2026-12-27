@@ -25,6 +25,7 @@ type stateCache struct {
 	usersByID         map[string]*User
 	usersByName       map[string]*User
 	lastActivity      map[string]int64
+	liveActivity      map[string]bool
 	statusRESTFetched map[string]int64
 	statusVerified    map[string]statusVerification
 	roomsByID         map[string]*Room
@@ -64,6 +65,7 @@ func newStateCache(sentSize, msgSize, reactionSize int) (*stateCache, error) {
 		usersByID:         make(map[string]*User),
 		usersByName:       make(map[string]*User),
 		lastActivity:      make(map[string]int64),
+		liveActivity:      make(map[string]bool),
 		statusRESTFetched: make(map[string]int64),
 		statusVerified:    make(map[string]statusVerification),
 		roomsByID:         make(map[string]*Room),
@@ -227,17 +229,29 @@ func (sc *stateCache) upsertUserLocked(cp *User) {
 	}
 
 	if !cp.LastLogin.Time.IsZero() {
-		sc.recordActivityLocked(cp.ID, cp.LastLogin.Time.UnixMilli())
+		sc.recordBulkActivityLocked(cp.ID, cp.LastLogin.Time.UnixMilli())
 	}
 }
 
-func (sc *stateCache) recordActivityLocked(userID string, tsMillis int64) {
+func (sc *stateCache) recordBulkActivityLocked(userID string, tsMillis int64) {
 	if userID == "" || tsMillis <= 0 {
 		return
 	}
 
 	if tsMillis > sc.lastActivity[userID] {
 		sc.lastActivity[userID] = tsMillis
+		delete(sc.liveActivity, userID)
+	}
+}
+
+func (sc *stateCache) recordLiveActivityLocked(userID string, tsMillis int64) {
+	if userID == "" || tsMillis <= 0 {
+		return
+	}
+
+	if tsMillis >= sc.lastActivity[userID] {
+		sc.lastActivity[userID] = tsMillis
+		sc.liveActivity[userID] = true
 	}
 }
 
@@ -247,7 +261,7 @@ func (sc *stateCache) recordUserActivity(userID string, tsMillis int64) {
 	}
 
 	sc.mu.Lock()
-	sc.recordActivityLocked(userID, tsMillis)
+	sc.recordLiveActivityLocked(userID, tsMillis)
 	sc.mu.Unlock()
 }
 
@@ -258,7 +272,7 @@ func (sc *stateCache) recordUserActivityByUsername(username string, tsMillis int
 
 	sc.mu.Lock()
 	if u, ok := sc.usersByName[username]; ok && u != nil && u.ID != "" {
-		sc.recordActivityLocked(u.ID, tsMillis)
+		sc.recordLiveActivityLocked(u.ID, tsMillis)
 	}
 	sc.mu.Unlock()
 }
@@ -290,14 +304,25 @@ func (sc *stateCache) markStatusVerifiedLocked(userID string) {
 	}
 }
 
-func (sc *stateCache) markStatusVerified(userID string) {
-	if userID == "" {
-		return
+func (sc *stateCache) storeFetchedUser(u *User) *User {
+	if u == nil || u.ID == "" {
+		return cloneUser(u)
 	}
 
+	hasFreshLastLogin := !u.LastLogin.Time.IsZero()
+	cp := cloneUser(u)
+
 	sc.mu.Lock()
-	sc.markStatusVerifiedLocked(userID)
-	sc.mu.Unlock()
+	defer sc.mu.Unlock()
+
+	sc.upsertUserLocked(cp)
+	sc.statusRESTFetched[cp.ID] = time.Now().Unix()
+
+	if hasFreshLastLogin || sc.liveActivity[cp.ID] {
+		sc.markStatusVerifiedLocked(cp.ID)
+	}
+
+	return cloneUser(cp)
 }
 
 func (sc *stateCache) statusVerifiedAt(userID string) int64 {
@@ -336,16 +361,6 @@ func (sc *stateCache) reserveStatusFetch(userID string, minInterval time.Duratio
 	return nil, false, true
 }
 
-func (sc *stateCache) stampStatusFetch(userID string) {
-	if userID == "" {
-		return
-	}
-
-	sc.mu.Lock()
-	sc.statusRESTFetched[userID] = time.Now().Unix()
-	sc.mu.Unlock()
-}
-
 func (sc *stateCache) clearStatusFetch(userID string) {
 	if userID == "" {
 		return
@@ -378,9 +393,9 @@ func (sc *stateCache) seedUserRef(ref UserRef) {
 	sc.usersByName[u.Username] = u
 }
 
-func (sc *stateCache) updateUserPresence(userID, username, status, statusText string, hasStatusText bool) (string, bool) {
+func (sc *stateCache) updateUserPresence(userID, username, status, statusText string, hasStatusText bool) bool {
 	if userID == "" {
-		return "", false
+		return false
 	}
 
 	sc.mu.Lock()
@@ -390,17 +405,18 @@ func (sc *stateCache) updateUserPresence(userID, username, status, statusText st
 	// servers do not grow usersByID/usersByName/lastActivity unboundedly.
 	u, ok := sc.usersByID[userID]
 	if !ok {
-		return "", false
+		return false
 	}
 
 	prev := u.Status
 	u.Status = status
 
-	if status == StatusOnline {
-		sc.recordActivityLocked(userID, time.Now().UnixMilli())
+	if status == StatusOnline || prev == StatusOnline {
+		sc.recordLiveActivityLocked(userID, time.Now().UnixMilli())
+		sc.markStatusVerifiedLocked(userID)
+	} else if sc.liveActivity[userID] {
+		sc.markStatusVerifiedLocked(userID)
 	}
-
-	sc.markStatusVerifiedLocked(userID)
 
 	if hasStatusText {
 		u.StatusText = statusText
@@ -415,7 +431,7 @@ func (sc *stateCache) updateUserPresence(userID, username, status, statusText st
 		sc.usersByName[username] = u
 	}
 
-	return prev, prev != status
+	return prev != status
 }
 
 func (sc *stateCache) updateUserName(userID, name, username string) {

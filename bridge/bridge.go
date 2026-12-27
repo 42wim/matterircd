@@ -169,6 +169,7 @@ type UserDetails struct {
 	Position  string
 	Photo     string
 	Secure    bool
+	IsBot     bool
 }
 
 // UserDetailer is optionally implemented by bridges providing extra WHOIS details

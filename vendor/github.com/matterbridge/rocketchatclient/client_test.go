@@ -741,11 +741,213 @@ func TestGetUserInfoFreshFallbackAndVerification(t *testing.T) {
 		t.Fatalf("expected 1 single attempt for uncached user, got total calls=%d", infoCalls.Load())
 	}
 
-	// Live user-status DDP update verifies status.
+	// Transitioning away -> offline with only a bulk LastLogin must not verify stale LastLogin.
 	c.cache.updateUserPresence("uAlice", testUserAlice, StatusOffline, "", false)
 
+	if c.StatusVerifiedAt("uAlice") != 0 {
+		t.Fatalf("expected away->offline with bulk LastLogin to remain unverified, got %d", c.StatusVerifiedAt("uAlice"))
+	}
+
+	// Transitioning from online -> offline records live activity and verifies status.
+	c.cache.upsertUsers([]User{{ID: "uBob", Username: testUserBob, Status: StatusOnline, LastLogin: Timestamp{Time: lastLogin}}})
+
+	beforeMS := lastLogin.UnixMilli()
+
+	changed := c.cache.updateUserPresence("uBob", testUserBob, StatusOffline, "", false)
+	if !changed || c.StatusVerifiedAt("uBob") == 0 || c.GetUserLastActivity("uBob") <= beforeMS {
+		t.Fatalf("expected online->offline to record live activity and verify: changed=%v verified=%d last=%d", changed, c.StatusVerifiedAt("uBob"), c.GetUserLastActivity("uBob"))
+	}
+}
+
+func TestGetUserInfoFreshBulkVsLiveVerification(t *testing.T) {
+	lastLogin := time.Now().Add(-7 * 24 * time.Hour).UTC().Truncate(time.Second)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/v1/users.info" {
+			http.NotFound(w, r)
+
+			return
+		}
+
+		// Non-admin users.info response omitting lastLogin.
+		writeJSONResponse(t, w, http.StatusOK, map[string]any{
+			testFieldSuccess: true,
+			"user": map[string]any{
+				testFieldID: "uAlice",
+				"username":  testUserAlice,
+				"status":    StatusOffline,
+			},
+		})
+	}))
+	defer srv.Close()
+
+	c := newUnitClient(t, srv.URL, nil)
+	c.cache.upsertUsers([]User{{
+		ID:        "uAlice",
+		Username:  testUserAlice,
+		Status:    StatusOffline,
+		LastLogin: Timestamp{Time: lastLogin},
+	}})
+
+	_, err := c.GetUserInfoFresh(t.Context(), "uAlice")
+	if err != nil {
+		t.Fatalf("GetUserInfoFresh failed: %v", err)
+	}
+
+	if c.StatusVerifiedAt("uAlice") != 0 {
+		t.Fatalf("expected users.info without lastLogin not to verify stale bulk LastLogin, got %d", c.StatusVerifiedAt("uAlice"))
+	}
+
+	// After observed live activity, a subsequent users.info without lastLogin verifies it.
+	c.cache.clearStatusFetch("uAlice")
+	c.cache.recordUserActivity("uAlice", time.Now().Add(-30*time.Minute).UnixMilli())
+
+	_, err = c.GetUserInfoFresh(t.Context(), "uAlice")
+	if err != nil {
+		t.Fatalf("GetUserInfoFresh after live activity failed: %v", err)
+	}
+
 	if c.StatusVerifiedAt("uAlice") == 0 {
-		t.Fatal("expected live user-status event to verify status")
+		t.Fatal("expected users.info to verify observed live activity")
+	}
+}
+
+func TestGetUserInfoFreshForbiddenPresenceFallback(t *testing.T) {
+	var (
+		infoCalls     atomic.Int32
+		presenceCalls atomic.Int32
+	)
+
+	lastLogin := time.Now().Add(-48 * time.Hour).UTC().Truncate(time.Second)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/users.info":
+			infoCalls.Add(1)
+			writeJSONResponse(t, w, http.StatusForbidden, map[string]any{
+				testFieldSuccess: false,
+				"error":          "unauthorized",
+			})
+		case "/api/v1/users.presence":
+			presenceCalls.Add(1)
+			writeJSONResponse(t, w, http.StatusOK, map[string]any{
+				testFieldSuccess: true,
+				"users": []map[string]any{{
+					testFieldID:  r.URL.Query().Get("ids"),
+					"username":   testUserAlice,
+					"name":       "Alice Example",
+					"status":     StatusBusy,
+					"statusText": "Deep work",
+					"utcOffset":  10,
+				}},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	c := newUnitClient(t, srv.URL, nil)
+	c.cache.upsertUser(&User{
+		ID:        "uAlice",
+		Username:  testUserAlice,
+		Status:    StatusOffline,
+		Emails:    []UserEmail{{Address: "alice@example.com"}},
+		LastLogin: Timestamp{Time: lastLogin},
+	})
+
+	u, err := c.GetUserInfoFresh(t.Context(), "uAlice")
+	if err != nil {
+		t.Fatalf("GetUserInfoFresh fallback to users.presence failed: %v", err)
+	}
+
+	if infoCalls.Load() != 1 || presenceCalls.Load() != 1 {
+		t.Fatalf("expected 1 users.info + 1 users.presence call, got info=%d presence=%d", infoCalls.Load(), presenceCalls.Load())
+	}
+
+	if u.Status != StatusBusy || u.StatusText != "Deep work" || !u.HasUTCOffset || len(u.Emails) != 1 {
+		t.Fatalf("unexpected merged user from users.presence: %+v", u)
+	}
+
+	if c.StatusVerifiedAt("uAlice") != 0 {
+		t.Fatalf("expected users.presence not to verify stale bulk LastLogin, got %d", c.StatusVerifiedAt("uAlice"))
+	}
+}
+
+func TestGetUserInfoFresh401ReauthAndTimeout(t *testing.T) {
+	var (
+		infoCalls  atomic.Int32
+		loginCalls atomic.Int32
+	)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/users.info":
+			n := infoCalls.Add(1)
+			if r.Header.Get("X-Auth-Token") == "staleTok" && n == 1 {
+				writeJSONResponse(t, w, http.StatusUnauthorized, map[string]any{
+					testFieldSuccess: false,
+					"error":          "unauthorized",
+				})
+
+				return
+			}
+
+			if r.URL.Query().Get("userId") == "uSlow" {
+				<-r.Context().Done()
+
+				return
+			}
+
+			writeJSONResponse(t, w, http.StatusOK, map[string]any{
+				testFieldSuccess: true,
+				"user": map[string]any{
+					testFieldID: "uAlice",
+					"username":  testUserAlice,
+					"status":    StatusOnline,
+				},
+			})
+		case "/api/v1/login":
+			loginCalls.Add(1)
+			writeJSONResponse(t, w, http.StatusOK, map[string]any{
+				"status": "success",
+				"data": map[string]any{
+					"userId":    "uMe",
+					"authToken": "freshTok",
+					"me":        map[string]any{testFieldID: "uMe", "username": "me"},
+				},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	c := newUnitClient(t, srv.URL, nil)
+	c.cred = Credentials{Login: "me", Pass: "secret"}
+	c.authToken = "staleTok"
+	c.ready.Store(true)
+	c.cache.upsertUsers([]User{
+		{ID: "uAlice", Username: testUserAlice, Status: StatusOffline},
+		{ID: "uSlow", Username: "slow", Status: StatusAway},
+	})
+
+	u, err := c.GetUserInfoFresh(t.Context(), "uAlice")
+	if err != nil {
+		t.Fatalf("GetUserInfoFresh 401 reauth failed: %v", err)
+	}
+
+	if u.Status != StatusOnline || loginCalls.Load() != 1 || infoCalls.Load() != 2 {
+		t.Fatalf("unexpected 401 reauth result: u=%+v loginCalls=%d infoCalls=%d", u, loginCalls.Load(), infoCalls.Load())
+	}
+
+	// Short deadline falls back cleanly to cache without hanging.
+	shortCtx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer cancel()
+
+	slow, err := c.GetUserInfoFresh(shortCtx, "uSlow")
+	if err != nil || slow == nil || slow.Status != StatusAway {
+		t.Fatalf("expected cached fallback on timeout, got slow=%+v err=%v", slow, err)
 	}
 }
 

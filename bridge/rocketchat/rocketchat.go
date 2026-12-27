@@ -2168,6 +2168,8 @@ func (r *RocketChat) UserDetails(ctx context.Context, userID string) bridge.User
 	const botRole = "bot"
 
 	isBot := u.Type == botRole || slices.Contains(u.Roles, botRole)
+	details.IsBot = isBot
+
 	if !isBot {
 		email := ""
 		if len(u.Emails) > 0 {

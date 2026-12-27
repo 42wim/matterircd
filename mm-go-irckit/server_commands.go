@@ -2617,7 +2617,7 @@ func CmdWhois(s Server, u *User, msg *irc.Message) error {
 			}
 		}
 
-		isBot := strings.Contains(otherRoles, "bot") || (otherUser != nil && strings.Contains(otherUser.Roles, "bot"))
+		isBot := details.IsBot || strings.Contains(otherRoles, "bot") || (otherUser != nil && strings.Contains(otherUser.Roles, "bot"))
 
 		if !isBot {
 			email := details.Email

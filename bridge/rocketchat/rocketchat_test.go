@@ -2699,3 +2699,83 @@ func TestRocketChatWhoisParity(t *testing.T) {
 	assert.Contains(t, statusFresh, "local time: ")
 	assert.True(t, strings.HasSuffix(statusFresh, "): Lunch"), "unexpected statusFresh: %q", statusFresh)
 }
+
+func TestRocketChatWhoisStubBotAndUnverifiedBulkLastLogin(t *testing.T) {
+	lastLogin := time.Now().Add(-72 * time.Hour).UTC().Truncate(time.Second)
+
+	const (
+		botID     = "uStubBot"
+		botNick   = "stubbot"
+		carolID   = "uCarol"
+		carolNick = "carol"
+	)
+
+	tomlCfg := "[rocketchat]\nDirectoryURL = \"https://dir.example.com/{username}\"\n"
+
+	rc, _, baseURL := newTestBridge(t, tomlCfg, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/users.info":
+			switch r.URL.Query().Get("userId") {
+			case botID:
+				writeJSON(t, w, map[string]any{
+					testFieldSuccess: true,
+					"user": map[string]any{
+						testFieldID:       botID,
+						testFieldUsername: botNick,
+						testFieldName:     "Stub Bot",
+						"type":            "bot",
+						"emails":          []map[string]any{{"address": "bot@example.com"}},
+					},
+				})
+			case carolID:
+				// Non-admin response omitting lastLogin.
+				writeJSON(t, w, map[string]any{
+					testFieldSuccess: true,
+					"user": map[string]any{
+						testFieldID:       carolID,
+						testFieldUsername: carolNick,
+						testFieldName:     "Carol",
+						"status":          rocketchatclient.StatusOffline,
+						"utcOffset":       0,
+					},
+				})
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		case "/api/v1/channels.members":
+			writeJSON(t, w, map[string]any{
+				testFieldSuccess: true,
+				"total":          2,
+				"members": []map[string]any{
+					{testFieldID: botID, testFieldUsername: botNick, testFieldName: "Stub Bot"},
+					{testFieldID: carolID, testFieldUsername: carolNick, testFieldName: "Carol", "status": rocketchatclient.StatusOffline, "lastLogin": lastLogin.Format(time.RFC3339)},
+				},
+			})
+		case "/api/v1/channels.roles":
+			writeJSON(t, w, map[string]any{testFieldSuccess: true, testFieldRoles: []any{}})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	})
+
+	_, err := rc.GetChannelUsers(t.Context(), testGenRoomID)
+	if err != nil {
+		t.Fatalf("GetChannelUsers failed: %v", err)
+	}
+
+	// Stubbed bot without roles in initial member cache resolves IsBot on first UserDetails.
+	botDetails := rc.UserDetails(t.Context(), botID)
+	assert.True(t, botDetails.IsBot)
+	assert.Empty(t, botDetails.Email)
+	assert.Empty(t, botDetails.Directory)
+	assert.Equal(t, baseURL+"/avatar/"+botNick, botDetails.Photo)
+
+	// Bulk-loaded offline user whose users.info omits lastLogin must omit unverified Last online.
+	carolStatus, err := rc.StatusUser(t.Context(), carolID)
+	if err != nil {
+		t.Fatalf("StatusUser(carol) failed: %v", err)
+	}
+
+	assert.NotContains(t, carolStatus, "Last online")
+	assert.Contains(t, carolStatus, "offline (local time: ")
+}
