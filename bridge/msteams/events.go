@@ -25,6 +25,8 @@ const (
 	channelTypePublic = "O"
 	channelTypeGroup  = "G"
 
+	eventPostDeleted = "post_deleted"
+
 	emotionLike      = "like"
 	emotionHeart     = "heart"
 	emotionLaugh     = "laugh"
@@ -143,9 +145,21 @@ func (m *MSTeams) handlePostEdited(msg *msteamsclient.Message) {
 		return
 	}
 
+	encodedID := encodeTeamsID(post.ConversationID, post.ID)
+	m.updateLastSentIfPresent(encodedID, post.ContentText)
+
+	if post.RootMessageID == "" && m.msgParentCache != nil {
+		if cached, ok := m.msgParentCache.Get(encodedID); ok {
+			if rawRootID := decodeCachedRootID(encodedID, cached); rawRootID != "" {
+				cp := *post
+				cp.RootMessageID = rawRootID
+				post = &cp
+			}
+		}
+	}
+
 	rc := m.cfg.Current()
 	if rc.MSTeams.DisableShowOwnModified && m.isOwnMRI(post.FromMRI) {
-		encodedID := encodeTeamsID(post.ConversationID, post.ID)
 		m.rememberMessageConv(encodedID, post.ConversationID)
 
 		parentID := ""
@@ -181,9 +195,11 @@ func (m *MSTeams) handlePostDeleted(msg *msteamsclient.Message) {
 	}
 
 	encodedID := encodeTeamsID(post.ConversationID, post.ID)
+	m.removeLastSent(encodedID)
+
 	if m.msgParentCache != nil {
 		if cached, ok := m.msgParentCache.Get(encodedID); ok {
-			post = enrichDeletedPost(post, cached)
+			post = enrichDeletedPost(post, encodedID, cached)
 		}
 
 		m.msgParentCache.Remove(encodedID)
@@ -196,17 +212,36 @@ func (m *MSTeams) handlePostDeleted(msg *msteamsclient.Message) {
 
 	m.ensureConversationSynced(m.ctx, post.ConversationID)
 
-	ev := m.chatMessageToEvent(m.ctx, post, "post_deleted")
+	ev := m.chatMessageToEvent(m.ctx, post, eventPostDeleted)
 	if ev != nil {
 		m.sendEvent(ev)
 	}
 }
 
-func enrichDeletedPost(post *msteamsclient.ChatMessage, cached CachedPost) *msteamsclient.ChatMessage {
+func decodeCachedRootID(encodedID string, cached CachedPost) string {
+	if cached.RootID == "" || cached.RootID == encodedID {
+		return ""
+	}
+
+	if rawRootID, _, ok := decodeTeamsID(cached.RootID); ok {
+		return rawRootID
+	}
+
+	return cached.RootID
+}
+
+func enrichDeletedPost(post *msteamsclient.ChatMessage, encodedID string, cached CachedPost) *msteamsclient.ChatMessage {
 	needText := post.ContentText == "" && cached.ReplyMsg != ""
 	needAuthor := post.FromMRI == "" && cached.ParentUser != nil && cached.ParentUser.User != ""
 
-	if !needText && !needAuthor {
+	cachedRootID := ""
+	if post.RootMessageID == "" {
+		cachedRootID = decodeCachedRootID(encodedID, cached)
+	}
+
+	needRoot := cachedRootID != ""
+
+	if !needText && !needAuthor && !needRoot {
 		return post
 	}
 
@@ -220,6 +255,10 @@ func enrichDeletedPost(post *msteamsclient.ChatMessage, cached CachedPost) *mste
 		if cp.DisplayName == "" {
 			cp.DisplayName = cmp.Or(cached.ParentUser.Real, cached.ParentUser.Nick)
 		}
+	}
+
+	if needRoot {
+		cp.RootMessageID = cachedRootID
 	}
 
 	return &cp
@@ -432,7 +471,11 @@ func (m *MSTeams) handleMemberChange(msg *msteamsclient.Message, added bool) {
 
 	m.rebuildNames()
 
-	ts := msg.Timestamp.UnixMilli()
+	ts := time.Now().UnixMilli()
+	if !msg.Timestamp.IsZero() {
+		ts = msg.Timestamp.UnixMilli()
+	}
+
 	if added {
 		m.sendEvent(&bridge.Event{
 			Type: "channel_add",
@@ -521,14 +564,41 @@ func (m *MSTeams) chatMessageToEvent(ctx context.Context, post *msteamsclient.Ch
 		return nil
 	}
 
-	if eventKind != "post_deleted" {
+	if eventKind != eventPostDeleted {
 		m.cachePostContext(encodedID, parentID, sender, post.ContentText, rc.MSTeams.ShortenRepliesTo)
 	}
 
 	return m.buildMessageBridgeEvent(post, sender, files, text, encodedID, parentID, eventKind)
 }
 
+func effectivePostCreateAt(post *msteamsclient.ChatMessage, eventKind string) int64 {
+	if post == nil {
+		return 0
+	}
+
+	if post.CreateAt > 0 {
+		return post.CreateAt
+	}
+
+	switch eventKind {
+	case "posted", "post_edited", eventPostDeleted, "file_event":
+		if eventKind == eventPostDeleted && post.DeleteAt > 0 {
+			return post.DeleteAt
+		}
+
+		if post.EditAt > 0 {
+			return post.EditAt
+		}
+
+		return time.Now().UnixMilli()
+	default:
+		return 0
+	}
+}
+
 func (m *MSTeams) buildMessageBridgeEvent(post *msteamsclient.ChatMessage, sender *bridge.UserInfo, files []*bridge.File, text, encodedID, parentID, eventKind string) *bridge.Event {
+	createAt := effectivePostCreateAt(post, eventKind)
+
 	if m.isDMConversation(post.ConversationID) {
 		return &bridge.Event{
 			Type: "direct_message",
@@ -541,7 +611,7 @@ func (m *MSTeams) buildMessageBridgeEvent(post *msteamsclient.ChatMessage, sende
 				MessageID: encodedID,
 				Event:     eventKind,
 				ParentID:  parentID,
-				CreateAt:  post.CreateAt,
+				CreateAt:  createAt,
 			},
 		}
 	}
@@ -563,7 +633,7 @@ func (m *MSTeams) buildMessageBridgeEvent(post *msteamsclient.ChatMessage, sende
 			MessageID:   encodedID,
 			Event:       eventKind,
 			ParentID:    parentID,
-			CreateAt:    post.CreateAt,
+			CreateAt:    createAt,
 		},
 	}
 }
@@ -601,7 +671,7 @@ func (m *MSTeams) formatIncomingText(ctx context.Context, post *msteamsclient.Ch
 	switch eventKind {
 	case "post_edited":
 		text = utils.AppendMessageSuffix(text, utils.FormatActionSuffix(utils.SuffixEdited, useUnicode))
-	case "post_deleted":
+	case eventPostDeleted:
 		text = utils.AppendMessageSuffix(text, utils.FormatActionSuffix(utils.SuffixDeleted, useUnicode))
 	}
 
@@ -808,7 +878,7 @@ func (m *MSTeams) emitFileEvent(post *msteamsclient.ChatMessage) {
 			Files:       files,
 			MessageID:   encodedID,
 			ParentID:    parentID,
-			CreateAt:    post.CreateAt,
+			CreateAt:    effectivePostCreateAt(post, "file_event"),
 		},
 	})
 }
@@ -1075,8 +1145,16 @@ func (m *MSTeams) cachedIRCChannelName(convID string, conv *msteamsclient.Conver
 }
 
 func (m *MSTeams) isDMConversation(convID string) bool {
+	if convID == "" || strings.HasPrefix(convID, "#") {
+		return false
+	}
+
 	if convID == "48:notes" || strings.HasSuffix(convID, "@unq.gbl.spaces") {
 		return true
+	}
+
+	if m.mc == nil {
+		return false
 	}
 
 	conv := m.mc.GetChannel(convID)

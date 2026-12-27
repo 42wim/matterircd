@@ -930,8 +930,20 @@ func (c *Client) handleTrouterChatEvent(resourceType string, resource json.RawMe
 }
 
 func (c *Client) dispatchChatMessageEvent(resourceType string, raw *rawChatMessage) {
-	prevEmotions, hadEmotions := c.emotionCache.Get(raw.ID)
-	prevPost, hadPost := c.postCache.Get(raw.ID)
+	convID, _ := splitConversationAndRoot(raw.ConversationID, raw.ConversationLink, "")
+	key := msgCacheKey(convID, raw.ID)
+
+	var (
+		prevEmotions map[string][]ReactionUser
+		hadEmotions  bool
+		prevPost     *ChatMessage
+		hadPost      bool
+	)
+
+	if key != "" {
+		prevEmotions, hadEmotions = c.emotionCache.Get(key)
+		prevPost, hadPost = c.postCache.Get(key)
+	}
 
 	msg := c.parseRawChatMessage(raw, "")
 	if msg == nil {
@@ -949,6 +961,10 @@ func (c *Client) dispatchChatMessageEvent(resourceType string, raw *rawChatMessa
 	}
 
 	if msg.DeleteAt > 0 {
+		if hadPost && prevPost != nil {
+			enrichDeletedChatMessage(msg, prevPost)
+		}
+
 		c.emitChatEvent(EventPostDeleted, teamID, msg, time.UnixMilli(msg.DeleteAt))
 
 		return
@@ -956,20 +972,50 @@ func (c *Client) dispatchChatMessageEvent(resourceType string, raw *rawChatMessa
 
 	if resourceType == "MessageUpdate" {
 		emittedReactions := c.emitEmotionDiffs(msg, teamID, prevEmotions, hadEmotions)
-		if emittedReactions && (!hadPost || (prevPost.ContentHTML == msg.ContentHTML && prevPost.EditAt == msg.EditAt)) {
+		if !shouldEmitPostEdited(msg, prevPost, hadPost, emittedReactions) {
 			return
 		}
 
-		if msg.EditAt > 0 || (hadPost && prevPost.ContentHTML != msg.ContentHTML) {
-			c.emitChatEvent(EventPostEdited, teamID, msg, ts)
-
-			return
-		}
+		c.emitChatEvent(EventPostEdited, teamID, msg, ts)
 
 		return
 	}
 
 	c.emitChatEvent(EventPosted, teamID, msg, ts)
+}
+
+func enrichDeletedChatMessage(msg, prev *ChatMessage) {
+	if msg.ContentText == "" {
+		msg.ContentText = prev.ContentText
+	}
+
+	if msg.ContentHTML == "" {
+		msg.ContentHTML = prev.ContentHTML
+	}
+
+	if msg.FromMRI == "" {
+		msg.FromMRI = prev.FromMRI
+	}
+
+	if msg.DisplayName == "" {
+		msg.DisplayName = prev.DisplayName
+	}
+
+	if msg.RootMessageID == "" {
+		msg.RootMessageID = prev.RootMessageID
+	}
+
+	if msg.CreateAt == 0 {
+		msg.CreateAt = prev.CreateAt
+	}
+}
+
+func shouldEmitPostEdited(msg, prev *ChatMessage, hadPrev, emittedReactions bool) bool {
+	if hadPrev && prev != nil {
+		return msg.ContentHTML != prev.ContentHTML || (msg.EditAt > 0 && msg.EditAt != prev.EditAt)
+	}
+
+	return !emittedReactions && msg.EditAt > 0
 }
 
 func emittedPostedKey(msg *ChatMessage) string {
@@ -1050,8 +1096,8 @@ func (c *Client) emitEmotionDiffs(msg *ChatMessage, teamID string, prev map[stri
 		}
 	}
 
-	if msg.ID != "" {
-		c.emotionCache.Add(msg.ID, msg.Emotions)
+	if key := msgCacheKey(msg.ConversationID, msg.ID); key != "" {
+		c.emotionCache.Add(key, msg.Emotions)
 	}
 
 	return emitted
