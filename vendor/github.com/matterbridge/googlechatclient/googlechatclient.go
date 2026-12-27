@@ -619,6 +619,14 @@ func (c *Client) doProtoSingleAttempt(ctx context.Context, endpoint string, reqB
 }
 
 func (c *Client) retryAPICall(ctx context.Context, opName string, err error, attempt, maxRetries, status int, header http.Header) (bool, error) {
+	if c.IsAborted(ctx) {
+		if ctx != nil && ctx.Err() != nil {
+			return false, ctx.Err()
+		}
+
+		return false, context.Canceled
+	}
+
 	var resp *http.Response
 	if status > 0 {
 		resp = &http.Response{
@@ -628,10 +636,7 @@ func (c *Client) retryAPICall(ctx context.Context, opName string, err error, att
 	}
 
 	if err == nil && isAuthHTTPResponse(resp) && attempt == 0 {
-		shouldRetry, retryErr := c.handleUnauthorizedRetry(ctx, opName, attempt, status)
-		if retryErr != nil || shouldRetry {
-			return shouldRetry, retryErr
-		}
+		return c.handleUnauthorizedRetry(ctx, opName, attempt, status)
 	}
 
 	return c.HandleRetry(ctx, opName, err, attempt, maxRetries, resp)

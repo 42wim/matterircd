@@ -348,7 +348,7 @@ func (c *Client) releaseFreshPresenceReservation(userID string, reservedAt int64
 }
 
 func (c *Client) tryFreshSelfPresence(ctx, fetchCtx context.Context, userID string, reservedAt int64) (*Presence, bool, error) {
-	p, err := c.fetchSelfPresence(fetchCtx, true)
+	p, err := c.fetchSelfPresence(fetchCtx)
 	if err == nil && p != nil {
 		return p, true, nil
 	}
@@ -510,6 +510,8 @@ func (c *Client) enrichUnknownPresences(ctx context.Context, unknownIDs []string
 			if ap.DND {
 				p.DND = true
 			}
+		} else if err != nil {
+			p.VerifiedAt = 0
 		}
 
 		if p.Availability == statusOffline && !p.DND && c.isRecentlyActive(uid) {
@@ -1022,18 +1024,8 @@ func isDeletedUserPlaceholder(displayName, email string) bool {
 	return email == "" && strings.EqualFold(displayName, "Deleted User")
 }
 
-func (c *Client) fetchSelfPresence(ctx context.Context, singleAttempt bool) (*Presence, error) {
-	var (
-		respBytes []byte
-		err       error
-	)
-
-	if singleAttempt {
-		respBytes, err = c.doProtoSingleAttempt(ctx, "get_self_user_status", encodeGetSelfUserStatusRequest())
-	} else {
-		respBytes, err = c.doProto(ctx, "get_self_user_status", encodeGetSelfUserStatusRequest())
-	}
-
+func (c *Client) fetchSelfPresence(ctx context.Context) (*Presence, error) {
+	respBytes, err := c.doProtoSingleAttempt(ctx, "get_self_user_status", encodeGetSelfUserStatusRequest())
 	if err != nil {
 		return nil, fmt.Errorf("googlechatclient: get_self_user_status: %w", err)
 	}

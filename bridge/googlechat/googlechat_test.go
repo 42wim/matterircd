@@ -818,6 +818,28 @@ func TestGoogleChatWhoisParity(t *testing.T) {
 
 	assert.Empty(t, nilChs)
 
+	emptyStatus, err := g.StatusUser(t.Context(), "")
+	if err != nil {
+		t.Fatalf("StatusUser(empty) error: %v", err)
+	}
+
+	assert.Empty(t, emptyStatus)
+	assert.Equal(t, bridge.UserDetails{}, g.UserDetails(t.Context(), ""))
+
+	emptyChs, err := g.GetUserChannels(t.Context(), "")
+	if err != nil {
+		t.Fatalf("GetUserChannels(empty) error: %v", err)
+	}
+
+	assert.Empty(t, emptyChs)
+
+	aliceChs, err := g.GetUserChannels(t.Context(), "u-alice")
+	if err != nil {
+		t.Fatalf("GetUserChannels(alice) error: %v", err)
+	}
+
+	assert.Empty(t, aliceChs)
+
 	// Same-org Workspace user expands DirectoryURL, sets Email and Photo, and has IsBot=false.
 	dAlice := g.UserDetails(t.Context(), "u-alice")
 	assert.False(t, dAlice.IsBot)

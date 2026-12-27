@@ -428,3 +428,132 @@ func TestStatusNoteWithExpiryAndGetUserChannelIDs(t *testing.T) {
 		t.Fatalf("self GetUserChannelIDs = %v, want [space/A]", meChs)
 	}
 }
+
+func TestRetryAPICallNoDoubleUnauthorizedRefresh(t *testing.T) {
+	var (
+		apiCalls     atomic.Int32
+		refreshCalls atomic.Int32
+		failRefresh  atomic.Bool
+		always401    atomic.Bool
+	)
+
+	c := newAuditTestClient(func(req *http.Request) (*http.Response, error) {
+		if !strings.Contains(req.URL.Path, "/api/") {
+			refreshCalls.Add(1)
+
+			if failRefresh.Load() {
+				return protoHTTPResp(http.StatusInternalServerError, []byte("transient")), nil
+			}
+
+			return protoHTTPResp(http.StatusOK, []byte(`<script>window.WIZ_global_data = {"SMqcke":"fresh-xsrf"};</script>`)), nil
+		}
+
+		n := apiCalls.Add(1)
+		if always401.Load() || n == 1 {
+			return protoHTTPResp(http.StatusUnauthorized, []byte("unauthorized")), nil
+		}
+
+		return protoHTTPResp(http.StatusOK, []byte("ok")), nil
+	})
+	c.lastCookieRotate = time.Now()
+
+	// Failed refresh on doProto (maxRetries > 0) must invoke refresh only once, not twice.
+	failRefresh.Store(true)
+
+	_, err := c.doProto(t.Context(), "get_user_presence", nil)
+	if err == nil {
+		t.Fatal("expected error when 401 refresh fails")
+	}
+
+	if refreshCalls.Load() != 1 || apiCalls.Load() != 1 {
+		t.Fatalf("expected 1 refresh attempt and 1 API call, got refresh=%d api=%d", refreshCalls.Load(), apiCalls.Load())
+	}
+
+	// Successful 1-shot refresh in doProtoSingleAttempt retries once and succeeds.
+	failRefresh.Store(false)
+	apiCalls.Store(0)
+	refreshCalls.Store(0)
+
+	c.lastReauth = time.Time{}
+
+	got, err := c.doProtoSingleAttempt(t.Context(), "get_user_presence", nil)
+	if err != nil || string(got) != "ok" || apiCalls.Load() != 2 || refreshCalls.Load() != 1 {
+		t.Fatalf("expected 1-shot 401 refresh retry to succeed, got=%q err=%v api=%d refresh=%d",
+			got, err, apiCalls.Load(), refreshCalls.Load())
+	}
+
+	// Persistent 401 in doProtoSingleAttempt stops after the single retry.
+	always401.Store(true)
+	apiCalls.Store(0)
+	refreshCalls.Store(0)
+
+	c.lastReauth = time.Time{}
+
+	_, err = c.doProtoSingleAttempt(t.Context(), "get_user_presence", nil)
+	if err == nil || apiCalls.Load() != 2 || refreshCalls.Load() != 1 {
+		t.Fatalf("expected persistent 401 to stop after 1 retry, err=%v api=%d refresh=%d",
+			err, apiCalls.Load(), refreshCalls.Load())
+	}
+}
+
+func TestGetPresenceFreshSelfAndEnrichFailureClearsVerifiedAt(t *testing.T) {
+	var (
+		selfCalls atomic.Int32
+		started   = make(chan struct{}, 1)
+	)
+
+	selfResp := protowire.AppendTag(nil, 1, protowire.BytesType)
+	selfResp = protowire.AppendBytes(selfResp, nil)
+
+	c := newAuditTestClient(func(req *http.Request) (*http.Response, error) {
+		switch {
+		case strings.Contains(req.URL.Path, "/api/get_self_user_status"):
+			if selfCalls.Add(1) == 1 {
+				started <- struct{}{}
+
+				<-req.Context().Done()
+
+				return nil, req.Context().Err()
+			}
+
+			return protoHTTPResp(http.StatusOK, selfResp), nil
+		case strings.Contains(req.URL.Path, "/api/get_user_presence"):
+			return protoHTTPResp(http.StatusOK, encodeTestPresenceResp("u-unknown", protoPresenceUnknown)), nil
+		case strings.Contains(req.URL.Path, "GetAssistiveFeatures"):
+			return protoHTTPResp(http.StatusInternalServerError, []byte("peoplestack down")), nil
+		default:
+			return protoHTTPResp(http.StatusNotFound, nil), nil
+		}
+	})
+	c.User = &User{ID: "u-me"}
+	c.apiKey = "test-api-key"
+
+	// Self mid-flight cancel releases cooldown so immediate retry via get_self_user_status succeeds.
+	reqCtx, cancelReq := context.WithCancel(t.Context())
+
+	go func() {
+		<-started
+		cancelReq()
+	}()
+
+	_, cancelErr := c.GetPresenceFresh(reqCtx, "u-me")
+	if cancelErr == nil {
+		t.Fatal("expected cancel error for uncached self presence")
+	}
+
+	pSelf, err := c.GetPresenceFresh(t.Context(), "u-me")
+	if err != nil || pSelf == nil || pSelf.VerifiedAt == 0 || selfCalls.Load() != 2 {
+		t.Fatalf("expected self presence retry to succeed, pSelf=%+v err=%v calls=%d", pSelf, err, selfCalls.Load())
+	}
+
+	// Failed PeopleStack enrichment for protoPresenceUnknown clears VerifiedAt.
+	pUnk, err := c.GetPresenceFresh(t.Context(), "u-unknown")
+	if err != nil || pUnk == nil {
+		t.Fatalf("GetPresenceFresh(u-unknown) failed: p=%+v err=%v", pUnk, err)
+	}
+
+	if pUnk.VerifiedAt != 0 || c.StatusVerifiedAt("u-unknown") != 0 {
+		t.Fatalf("expected VerifiedAt == 0 when GetAssistiveFeatures fails, p=%d cached=%d",
+			pUnk.VerifiedAt, c.StatusVerifiedAt("u-unknown"))
+	}
+}
