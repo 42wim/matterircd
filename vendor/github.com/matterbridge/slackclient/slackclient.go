@@ -61,6 +61,7 @@ type Client struct {
 	info                 *slack.Info
 	users                map[string]slack.User
 	presences            map[string]presenceEntry
+	presenceFetched      map[string]int64
 	channels             map[string]string
 	channelData          map[string]slack.Channel
 	channelsFetchedAt    int64
@@ -114,22 +115,23 @@ func New(cred Credentials) *Client {
 	rootAPILogger.SetLevel(logrus.ErrorLevel)
 
 	return &Client{
-		cred:           cred,
-		users:          make(map[string]slack.User),
-		presences:      make(map[string]presenceEntry),
-		channels:       make(map[string]string),
-		channelData:    make(map[string]slack.Channel),
-		joinedChannels: make(map[string]bool),
-		channelMembers: make(map[string]channelMembersEntry),
-		userChannels:   make(map[string]userChannelsEntry),
-		dmChannels:     make(map[string]string),
-		recentSent:     make(map[string][]string),
-		sending:        make(map[string]int),
-		sentCh:         make(chan struct{}),
-		rootLogger:     rootLogger,
-		logger:         rootLogger.WithFields(logrus.Fields{"prefix": "slackclient"}),
-		rootAPILogger:  rootAPILogger,
-		apiLogger:      rootAPILogger.WithFields(logrus.Fields{"prefix": "slackclient: API"}),
+		cred:            cred,
+		users:           make(map[string]slack.User),
+		presences:       make(map[string]presenceEntry),
+		presenceFetched: make(map[string]int64),
+		channels:        make(map[string]string),
+		channelData:     make(map[string]slack.Channel),
+		joinedChannels:  make(map[string]bool),
+		channelMembers:  make(map[string]channelMembersEntry),
+		userChannels:    make(map[string]userChannelsEntry),
+		dmChannels:      make(map[string]string),
+		recentSent:      make(map[string][]string),
+		sending:         make(map[string]int),
+		sentCh:          make(chan struct{}),
+		rootLogger:      rootLogger,
+		logger:          rootLogger.WithFields(logrus.Fields{"prefix": "slackclient"}),
+		rootAPILogger:   rootAPILogger,
+		apiLogger:       rootAPILogger.WithFields(logrus.Fields{"prefix": "slackclient: API"}),
 	}
 }
 

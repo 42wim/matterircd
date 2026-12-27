@@ -772,8 +772,9 @@ func (c *Client) SetNick(ctx context.Context, name string) error {
 }
 
 const (
-	presenceCacheTTL = 30 * time.Second
-	presenceStaleTTL = 5 * time.Minute
+	presenceCacheTTL     = 30 * time.Second
+	presenceStaleTTL     = 5 * time.Minute
+	presenceFetchTimeout = 3 * time.Second
 )
 
 func mergeSlackUser(existing, updated slack.User) slack.User {
@@ -829,11 +830,12 @@ func (c *Client) UpdatePresence(userID, presence string) {
 
 	c.Lock()
 	entry := c.presences[userID]
+	prev := entry.presence.Presence
 	entry.presence.Presence = presence
 	entry.presence.Online = presence == presenceActive
 	entry.verifiedAt = now
 
-	if presence == presenceActive {
+	if presence == presenceActive || prev == presenceActive {
 		entry.presence.LastActivity = slack.JSONTime(now)
 	}
 
@@ -852,6 +854,75 @@ func staleFilteredPresence(entry presenceEntry, now int64) *slack.UserPresence {
 	return &p
 }
 
+func (c *Client) reservePresenceFetch(userID string, now int64) (presenceEntry, bool, *slack.Client, bool) {
+	c.Lock()
+	defer c.Unlock()
+
+	entry, ok := c.presences[userID]
+	lastFetch := max(entry.fetchedAt, c.presenceFetched[userID])
+
+	if ok && lastFetch > 0 && now-lastFetch < int64(presenceCacheTTL.Seconds()) {
+		return entry, true, nil, false
+	}
+
+	if c.sc == nil {
+		return entry, ok, nil, false
+	}
+
+	if c.presenceFetched == nil {
+		c.presenceFetched = make(map[string]int64)
+	}
+
+	c.presenceFetched[userID] = now
+
+	return entry, ok, c.sc, true
+}
+
+func (c *Client) storePresence(userID string, up *slack.UserPresence) {
+	now := time.Now().Unix()
+
+	c.Lock()
+	if up.LastActivity == 0 {
+		if existing, hasExisting := c.presences[userID]; hasExisting && existing.presence.LastActivity > 0 {
+			up.LastActivity = existing.presence.LastActivity
+		}
+	}
+
+	if c.presenceFetched == nil {
+		c.presenceFetched = make(map[string]int64)
+	}
+
+	c.presences[userID] = presenceEntry{
+		presence:   *up,
+		fetchedAt:  now,
+		verifiedAt: now,
+	}
+	c.presenceFetched[userID] = now
+	c.Unlock()
+}
+
+func (c *Client) fallbackPresence(userID string, prev presenceEntry, hasPrev bool) *slack.UserPresence {
+	if !hasPrev {
+		c.Lock()
+		delete(c.presenceFetched, userID)
+		c.Unlock()
+
+		return nil
+	}
+
+	now := time.Now().Unix()
+
+	c.RLock()
+	latest, hasLatest := c.presences[userID]
+	c.RUnlock()
+
+	if hasLatest {
+		return staleFilteredPresence(latest, now)
+	}
+
+	return staleFilteredPresence(prev, now)
+}
+
 func (c *Client) GetUserPresence(ctx context.Context, userID string) (*slack.UserPresence, error) {
 	if userID == "" {
 		return nil, errNoPresence
@@ -859,17 +930,20 @@ func (c *Client) GetUserPresence(ctx context.Context, userID string) (*slack.Use
 
 	now := time.Now().Unix()
 
-	c.RLock()
-	entry, ok := c.presences[userID]
-	c.RUnlock()
+	if ctx.Err() != nil {
+		c.RLock()
+		entry, ok := c.presences[userID]
+		c.RUnlock()
 
-	if ok && entry.fetchedAt > 0 && now-entry.fetchedAt < int64(presenceCacheTTL.Seconds()) {
-		p := entry.presence
-		return &p, nil
+		if ok {
+			return staleFilteredPresence(entry, now), nil
+		}
+
+		return nil, ctx.Err()
 	}
 
-	sc := c.apiClient()
-	if sc == nil {
+	entry, ok, sc, shouldFetch := c.reservePresenceFetch(userID, now)
+	if !shouldFetch {
 		if ok {
 			return staleFilteredPresence(entry, now), nil
 		}
@@ -877,24 +951,23 @@ func (c *Client) GetUserPresence(ctx context.Context, userID string) (*slack.Use
 		return nil, errNoPresence
 	}
 
-	up, err := sc.GetUserPresenceContext(ctx, userID)
+	fetchCtx, cancel := context.WithTimeout(ctx, presenceFetchTimeout)
+	defer cancel()
+
+	up, err := sc.GetUserPresenceContext(fetchCtx, userID)
 	if err != nil {
-		if ok {
-			return staleFilteredPresence(entry, now), nil
+		if fallback := c.fallbackPresence(userID, entry, ok); fallback != nil {
+			return fallback, nil
 		}
 
 		return nil, err
 	}
 
 	if up != nil {
-		now = time.Now().Unix()
-
+		c.storePresence(userID, up)
+	} else if !ok {
 		c.Lock()
-		c.presences[userID] = presenceEntry{
-			presence:   *up,
-			fetchedAt:  now,
-			verifiedAt: now,
-		}
+		delete(c.presenceFetched, userID)
 		c.Unlock()
 	}
 
