@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -784,4 +785,270 @@ func TestMastodonLogExcludeFederatedAndAdditionalEvents(t *testing.T) {
 	} {
 		assert.False(t, m.isLogExcludedEvent(ev))
 	}
+}
+
+func mustStatusUser(t *testing.T, m *Mastodon, userID string) string {
+	t.Helper()
+
+	st, err := m.StatusUser(t.Context(), userID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	return st
+}
+
+func TestMastodonWhoisParityAndCaching(t *testing.T) {
+	// Nil/empty guards on zero-value bridge.
+	zero := &Mastodon{}
+	assert.Nil(t, zero.GetUser(t.Context(), "alice@mastodon.example"))
+	assert.Equal(t, bridge.UserDetails{}, zero.UserDetails(t.Context(), ""))
+	assert.Equal(t, bridge.UserDetails{}, zero.UserDetails(t.Context(), "alice@mastodon.example"))
+	assert.Empty(t, mustStatusUser(t, zero, ""))
+	assert.True(t, zero.IsOnline("bio: anything"))
+
+	var (
+		verifyCalls atomic.Int32
+		acctCalls   atomic.Int32
+		lookupCalls atomic.Int32
+		clearBio    atomic.Bool
+	)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+
+		switch r.URL.Path {
+		case "/api/v1/accounts/verify_credentials":
+			verifyCalls.Add(1)
+
+			_, _ = w.Write([]byte(`{"id":"1","username":"me","acct":"me","display_name":"My Self","url":"https://mastodon.example/@me","avatar":"https://cdn.example/me.png","note":"<p>Self &amp; bio</p>"}`))
+		case "/api/v1/accounts/42":
+			acctCalls.Add(1)
+
+			note := `<p>Go dev &amp; IRC fan</p><p>Melbourne</p>`
+			if clearBio.Load() {
+				note = ""
+			}
+
+			_, _ = fmt.Fprintf(w, `{"id":"42","username":"alice","acct":"alice@remote.example","display_name":"Alice","url":"https://remote.example/@alice","avatar":"https://cdn.example/alice.png","note":%q}`, note)
+		case "/api/v1/accounts/lookup":
+			lookupCalls.Add(1)
+
+			switch r.URL.Query().Get("acct") {
+			case "newsbot@bots.example":
+				_, _ = w.Write([]byte(`{"id":"99","username":"newsbot","acct":"newsbot@bots.example","display_name":"News Bot","url":"https://bots.example/@newsbot","avatar_static":"https://cdn.example/bot.png","bot":true,"note":"<p>Automated updates</p>"}`))
+			default:
+				w.WriteHeader(http.StatusNotFound)
+				_, _ = w.Write([]byte(`{"error":"Record not found"}`))
+			}
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	evCh := make(chan *bridge.Event, 8)
+	m := &Mastodon{
+		ctx:        t.Context(),
+		eventChan:  evCh,
+		serverHost: "mastodon.example",
+		me:         &mastodon.Account{ID: "1", Username: "me", Acct: "me"},
+		mc:         mastodon.NewClient(&mastodon.Config{Server: srv.URL, AccessToken: "tok"}),
+	}
+
+	// Timeline update caches account so GetUser returns non-nil UserInfo (enabling CmdWhois -> UserDetails).
+	m.handleMastodonUpdate(&mastodon.UpdateEvent{
+		Status: &mastodon.Status{
+			Account: mastodon.Account{
+				ID:          "42",
+				Username:    "alice",
+				Acct:        "alice@remote.example",
+				DisplayName: "Alice",
+				Avatar:      "https://cdn.example/old-alice.png",
+			},
+			Content: "<p>hello</p>",
+		},
+	})
+	<-evCh
+
+	cachedUser := m.GetUser(t.Context(), "alice@remote.example")
+	if cachedUser == nil || cachedUser.Nick != "alice|remote.example" || cachedUser.Me {
+		t.Fatalf("expected cached timeline user, got %+v", cachedUser)
+	}
+
+	selfUser := m.GetUser(t.Context(), "me@mastodon.example")
+	if selfUser == nil || !selfUser.Me || selfUser.Ghost {
+		t.Fatalf("expected self user, got %+v", selfUser)
+	}
+
+	// Self WHOIS refreshes via GetAccountCurrentUser and caches for 5m across UserDetails + StatusUser.
+	assert.Equal(t, bridge.UserDetails{
+		Photo:     "https://cdn.example/me.png",
+		Directory: "https://mastodon.example/@me",
+	}, m.UserDetails(t.Context(), "me@mastodon.example"))
+
+	assert.Equal(t, "bio: Self & bio", mustStatusUser(t, m, "me@mastodon.example"))
+	assert.Equal(t, int32(1), verifyCalls.Load())
+
+	// Timeline user WHOIS refreshes via GetAccount (by cached ID), caches across UserDetails + StatusUser.
+	assert.Equal(t, bridge.UserDetails{
+		Photo:     "https://cdn.example/alice.png",
+		Directory: "https://remote.example/@alice",
+	}, m.UserDetails(t.Context(), "alice@remote.example"))
+
+	st := mustStatusUser(t, m, "alice@remote.example")
+	assert.Equal(t, "bio: Go dev & IRC fan Melbourne", st)
+	assert.True(t, m.IsOnline(st))
+	assert.Equal(t, int32(1), acctCalls.Load())
+
+	// After TTL expiry, cleared Note returns empty status.
+	clearBio.Store(true)
+	m.whoisMu.Lock()
+	m.accountCacheUntil["alice@remote.example"] = time.Now().Add(-time.Second)
+	m.whoisMu.Unlock()
+
+	assert.Empty(t, mustStatusUser(t, m, "alice@remote.example"))
+	assert.Equal(t, int32(2), acctCalls.Load())
+
+	// Uncached bot falls back to AccountLookup, sets IsBot=true, keeps Photo, and omits Directory.
+	assert.Equal(t, bridge.UserDetails{
+		Photo: "https://cdn.example/bot.png",
+		IsBot: true,
+	}, m.UserDetails(t.Context(), "newsbot@bots.example"))
+	assert.Equal(t, int32(1), lookupCalls.Load())
+
+	// 404 is negative-cached for 5m.
+	assert.Equal(t, bridge.UserDetails{}, m.UserDetails(t.Context(), "missing@remote.example"))
+	assert.Equal(t, bridge.UserDetails{}, m.UserDetails(t.Context(), "missing@remote.example"))
+	assert.Equal(t, int32(2), lookupCalls.Load())
+}
+
+func TestMastodonWhoisSingleflightCancelCooldownAndEviction(t *testing.T) {
+	var (
+		calls   atomic.Int32
+		gate    = make(chan struct{})
+		entered = make(chan struct{}, 4)
+	)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Query().Get("acct") {
+		case "flaky@remote.example":
+			n := calls.Add(1)
+			if n == 1 {
+				entered <- struct{}{}
+
+				select {
+				case <-gate:
+				case <-r.Context().Done():
+					return
+				}
+			}
+
+			w.WriteHeader(http.StatusInternalServerError)
+		case "cancel@remote.example":
+			n := calls.Add(1)
+			if n == 1 {
+				entered <- struct{}{}
+
+				<-r.Context().Done()
+
+				return
+			}
+
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"id":"7","username":"cancel","acct":"cancel@remote.example","avatar":"https://cdn.example/ok.png","note":"<p>Recovered</p>"}`))
+		}
+	}))
+	defer srv.Close()
+
+	sessionCtx, cancelSession := context.WithCancel(t.Context())
+	m := &Mastodon{
+		ctx:        sessionCtx,
+		serverHost: "mastodon.example",
+		mc:         mastodon.NewClient(&mastodon.Config{Server: srv.URL, AccessToken: "tok"}),
+	}
+	m.cacheAccount(&mastodon.Account{
+		Username: "flaky",
+		Acct:     "flaky@remote.example",
+		Avatar:   "https://cdn.example/cached.png",
+	})
+
+	// 1. Singleflight deduplicates concurrent fetches on transient 500 error and applies 30s cooldown.
+	var wg sync.WaitGroup
+
+	details := make([]bridge.UserDetails, 4)
+	for i := range details {
+		wg.Go(func() {
+			details[i] = m.UserDetails(t.Context(), "flaky@remote.example")
+		})
+	}
+
+	<-entered
+	close(gate)
+	wg.Wait()
+
+	assert.Equal(t, int32(1), calls.Load())
+
+	for _, d := range details {
+		assert.Equal(t, "https://cdn.example/cached.png", d.Photo)
+	}
+
+	_ = m.UserDetails(t.Context(), "flaky@remote.example")
+	assert.Equal(t, int32(1), calls.Load())
+
+	// 2. Leader cancel lets concurrent waiter retry and succeed.
+	calls.Store(0)
+
+	leaderCtx, cancelLeader := context.WithCancel(t.Context())
+	leaderDone := make(chan bridge.UserDetails, 1)
+
+	go func() {
+		leaderDone <- m.UserDetails(leaderCtx, "cancel@remote.example")
+	}()
+
+	<-entered
+
+	waiterDone := make(chan bridge.UserDetails, 1)
+
+	go func() {
+		waiterDone <- m.UserDetails(t.Context(), "cancel@remote.example")
+	}()
+
+	time.Sleep(10 * time.Millisecond)
+	cancelLeader()
+	<-leaderDone
+
+	assert.Equal(t, bridge.UserDetails{Photo: "https://cdn.example/ok.png"}, <-waiterDone)
+	assert.Equal(t, int32(2), calls.Load())
+
+	// 3. Session context cancellation skips network fetches and does not stamp cooldown.
+	cancelSession()
+	assert.Equal(t, bridge.UserDetails{Photo: "https://cdn.example/cached.png"}, m.UserDetails(t.Context(), "flaky@remote.example"))
+	assert.Equal(t, int32(2), calls.Load())
+
+	// 4. Bounded eviction at maxAccountCacheEntries cleans expired entries and caps growth.
+	now := time.Now()
+
+	m.whoisMu.Lock()
+	m.accountCacheUntil = make(map[string]time.Time, maxAccountCacheEntries)
+
+	for i := range maxAccountCacheEntries - 1 {
+		m.accountCacheUntil[fmt.Sprintf("fresh-%d@example", i)] = now.Add(time.Minute)
+	}
+
+	m.accountCacheUntil["expired@example"] = now.Add(-time.Second)
+
+	m.stampAccountCacheUntilLocked("new@example", now, now.Add(time.Minute))
+	_, hasExpired := m.accountCacheUntil["expired@example"]
+	_, hasNew := m.accountCacheUntil["new@example"]
+
+	m.stampAccountCacheUntilLocked("overcap@example", now, now.Add(time.Minute))
+	_, hasOverCap := m.accountCacheUntil["overcap@example"]
+	total := len(m.accountCacheUntil)
+	m.whoisMu.Unlock()
+
+	assert.False(t, hasExpired)
+	assert.True(t, hasNew)
+	assert.False(t, hasOverCap)
+	assert.Equal(t, maxAccountCacheEntries, total)
 }
