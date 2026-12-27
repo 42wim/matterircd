@@ -274,7 +274,7 @@ func TestManagerServeHTTPCacheCoalescingRangesAndHead(t *testing.T) {
 	s2, _, b2 := doTestRequest(t, http.MethodGet, emptyURL, nil)
 	assert.Equal(t, http.StatusOK, s1)
 	assert.Equal(t, http.StatusOK, s2)
-	assert.Equal(t, "default-src 'none'; sandbox", hdr1.Get("Content-Security-Policy"))
+	assert.Equal(t, "default-src 'none'; frame-ancestors 'none'; sandbox", hdr1.Get("Content-Security-Policy"))
 	assert.Empty(t, b1)
 	assert.Empty(t, b2)
 	assert.Equal(t, int32(1), emptyCalls.Load())
@@ -309,7 +309,7 @@ func TestManagerServeHTTPSecurityErrorsPanicAndInFlightRevoke(t *testing.T) {
 	svgStatus, svgHdr, _ := doTestRequest(t, http.MethodGet, svgURL, nil)
 	assert.Equal(t, http.StatusOK, svgStatus)
 	assert.Contains(t, svgHdr.Get("Content-Disposition"), "attachment")
-	assert.Equal(t, "default-src 'none'; sandbox", svgHdr.Get("Content-Security-Policy"))
+	assert.Equal(t, "default-src 'none'; frame-ancestors 'none'; sandbox", svgHdr.Get("Content-Security-Policy"))
 
 	// Unknown-size oversized attachment returns 413 and caches size so retry skips download.
 	var bigCalls atomic.Int32
@@ -617,24 +617,28 @@ func generateSelfSignedCert(t *testing.T) tls.Certificate {
 func TestCSPForContentTypeAndTLSFallbackPrecedence(t *testing.T) {
 	assert.Equal(t,
 		"default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; frame-ancestors 'none'",
-		cspForContentType("image/jpeg", true),
+		cspForContentType("IMAGE/JPEG; charset=binary"),
 	)
 	assert.Equal(t,
 		"default-src 'none'; media-src 'self'; style-src 'unsafe-inline'; frame-ancestors 'none'",
-		cspForContentType("video/mp4", true),
+		cspForContentType("video/mp4"),
 	)
 	assert.Equal(t,
 		"default-src 'none'; media-src 'self'; style-src 'unsafe-inline'; frame-ancestors 'none'",
-		cspForContentType("audio/ogg", true),
+		cspForContentType("audio/ogg"),
 	)
 	assert.Equal(t,
 		"default-src 'none'; object-src 'self'; style-src 'unsafe-inline'; frame-ancestors 'none'",
-		cspForContentType("application/pdf", true),
+		cspForContentType("application/pdf"),
 	)
-	assert.Equal(t, "default-src 'none'; sandbox", cspForContentType("text/plain", true))
-	assert.Equal(t, "default-src 'none'; sandbox", cspForContentType("image/svg+xml", false))
+	assert.Equal(t, "default-src 'none'; frame-ancestors 'none'; sandbox", cspForContentType("text/plain; charset=utf-8"))
+	assert.Equal(t, "default-src 'none'; frame-ancestors 'none'; sandbox", cspForContentType("image/svg+xml"))
 
-	// TLSFallback precedence: [media] TLSCert/TLSKey > global TLSCert/TLSKey > <TLSDir>/cert.pem & key.pem.
+	// TLSFallback precedence: [media] TLSCert/TLSKey > global TLSCert/TLSKey > <TLSDir>/cert.pem & key.pem > ./cert.pem & ./key.pem.
+	fromDefault := resolveListenConfig(config.MediaConfig{TLS: true}, TLSFallback{})
+	assert.Equal(t, "cert.pem", fromDefault.certPath)
+	assert.Equal(t, "key.pem", fromDefault.keyPath)
+
 	fromDir := resolveListenConfig(config.MediaConfig{TLS: true}, TLSFallback{Dir: "/etc/matterircd"})
 	assert.Equal(t, filepath.Join("/etc/matterircd", "cert.pem"), fromDir.certPath)
 	assert.Equal(t, filepath.Join("/etc/matterircd", "key.pem"), fromDir.keyPath)

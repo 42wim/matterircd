@@ -127,7 +127,7 @@ MaxSize = "50MB"
   /msg <bridge> download <msgID> <index|all>  # download & decrypt attachment(s) into [media].Dir (mode 0600)
   ```
   Also works via `/msg service download ...`.
-- **Security notes:** Keep `Bind` on loopback (`127.0.0.1:8080`) or a private VPN/Tailscale interface unless fronted by a reverse proxy. Safe inline types (raster images, audio, video, PDF) render directly in the browser with `X-Content-Type-Options: nosniff` and restrictive CSP headers; active/scriptable types (HTML, SVG, etc.) are forced to download via `Content-Disposition: attachment` and `Content-Security-Policy: default-src 'none'; sandbox`.
+- **Security notes:** Keep `Bind` on loopback (`127.0.0.1:8080`) or a private VPN/Tailscale interface unless fronted by a reverse proxy. Safe inline types (raster images, audio, video, PDF) render directly in the browser with `X-Content-Type-Options: nosniff` and restrictive CSP headers; active/scriptable types (HTML, SVG, etc.) are forced to download via `Content-Disposition: attachment` and `Content-Security-Policy: default-src 'none'; frame-ancestors 'none'; sandbox`.
 
 ## Usage
 

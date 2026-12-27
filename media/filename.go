@@ -45,7 +45,7 @@ var deterministicMIMEExts = map[string]string{
 }
 
 // safeInlineMIMEs lists content types that browsers can render inline safely
-// alongside X-Content-Type-Options: nosniff and CSP sandbox headers.
+// alongside X-Content-Type-Options: nosniff and restrictive CSP headers.
 // Active or scriptable formats (HTML, SVG, XML, JS) are intentionally excluded.
 var safeInlineMIMEs = map[string]struct{}{
 	"image/jpeg":       {},
