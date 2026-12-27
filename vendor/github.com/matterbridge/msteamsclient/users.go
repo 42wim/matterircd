@@ -16,6 +16,7 @@ const (
 	presenceBatchMax         = 100
 	presenceCacheTTL         = 60 * time.Second
 	freshPresenceMinInterval = 30 * time.Second
+	presenceFetchTimeout     = 3 * time.Second
 
 	statusOnline  = "online"
 	statusAway    = "away"
@@ -259,9 +260,23 @@ func (c *Client) GetUserByEmail(email string) *User {
 	return nil
 }
 
+// ResolveUsersOnce resolves profiles for mris using a 3s timeout and
+// single-attempt fast-fail (one-shot 401 refresh, no transient retry backoff),
+// for latency-sensitive paths such as on-demand WHOIS lookups.
+func (c *Client) ResolveUsersOnce(ctx context.Context, mris []string) (map[string]*User, error) {
+	fetchCtx, cancel := context.WithTimeout(ctx, presenceFetchTimeout)
+	defer cancel()
+
+	return c.resolveUsers(fetchCtx, mris, true)
+}
+
 // ResolveUsers ensures profiles for mris are cached by batch-fetching missing
 // entries from Middle-Tier fetchShortProfile.
 func (c *Client) ResolveUsers(ctx context.Context, mris []string) (map[string]*User, error) {
+	return c.resolveUsers(ctx, mris, false)
+}
+
+func (c *Client) resolveUsers(ctx context.Context, mris []string, singleAttempt bool) (map[string]*User, error) {
 	result, missing := c.cachedUsersAndMissing(mris)
 	if len(missing) == 0 {
 		return result, nil
@@ -281,9 +296,17 @@ func (c *Client) ResolveUsers(ctx context.Context, mris []string) (map[string]*U
 		end := min(start+profileBatchSize, len(missing))
 		chunk := missing[start:end]
 
-		var resp rawShortProfileResponse
+		var (
+			resp rawShortProfileResponse
+			err  error
+		)
 
-		err := c.doJSON(ctx, http.MethodPost, profileURL, authSkypeAndBearer, scope, chunk, &resp)
+		if singleAttempt {
+			err = c.doJSONOnce(ctx, http.MethodPost, profileURL, authSkypeAndBearer, scope, chunk, &resp)
+		} else {
+			err = c.doJSON(ctx, http.MethodPost, profileURL, authSkypeAndBearer, scope, chunk, &resp)
+		}
+
 		if err != nil {
 			c.logger.Debugf("fetchShortProfile failed for %d users: %v", len(chunk), err)
 
@@ -439,50 +462,126 @@ func (c *Client) GetPresence(ctx context.Context, mri string) (*Presence, error)
 	return res[mri], nil
 }
 
-// GetPresenceFresh fetches the current presence for mri from the Teams
-// presence service (rate-limited per user to freshPresenceMinInterval,
-// mirroring matterclient.GetStatusFresh), falling back to any cached entry on
-// error.
-func (c *Client) GetPresenceFresh(ctx context.Context, mri string) *Presence {
-	if mri == "" {
-		return nil
-	}
-
-	now := time.Now().Unix()
-
-	c.Users.mu.RLock()
-
-	cached, hasCached := c.Users.presences[mri]
-	if hasCached && now-cached.UpdatedAt < int64(freshPresenceMinInterval.Seconds()) {
-		cp := *cached
-
-		c.Users.mu.RUnlock()
-
-		return &cp
-	}
-
-	c.Users.mu.RUnlock()
-
-	ep := c.Endpoints()
-	if ep.Presence != "" {
-		result := make(map[string]*Presence, 1)
-		c.fetchPresenceBatch(ctx, ep.Presence+"/v1/presence/getpresence/", []string{mri}, now, result)
-
-		if p, ok := result[mri]; ok {
-			return p
-		}
+// StatusVerifiedAt returns the unix timestamp (seconds) when mri's presence
+// and last activity were last confirmed by Teams (a successful presence fetch
+// or a live Trouter presence event), or 0 if unknown.
+func (c *Client) StatusVerifiedAt(mri string) int64 {
+	if c == nil || c.Users == nil || mri == "" {
+		return 0
 	}
 
 	c.Users.mu.RLock()
 	defer c.Users.mu.RUnlock()
 
-	if p, ok := c.Users.presences[mri]; ok {
+	if p, ok := c.Users.presences[mri]; ok && p != nil && p.LastActiveAt > 0 {
+		return p.VerifiedAt
+	}
+
+	return 0
+}
+
+func (c *Client) cachedPresenceCopy(mri string) *Presence {
+	c.Users.mu.RLock()
+	defer c.Users.mu.RUnlock()
+
+	if p, ok := c.Users.presences[mri]; ok && p != nil {
 		cp := *p
 
 		return &cp
 	}
 
 	return nil
+}
+
+func (c *Client) reserveFreshPresenceFetch(mri string) (int64, *Presence, bool) {
+	c.Users.mu.Lock()
+	defer c.Users.mu.Unlock()
+
+	cached, hasCached := c.Users.presences[mri]
+
+	var cachedCopy *Presence
+
+	if hasCached && cached != nil {
+		cp := *cached
+		cachedCopy = &cp
+	}
+
+	lastREST := c.Users.presenceFetched[mri]
+	if cachedCopy != nil && lastREST > 0 && time.Since(time.Unix(0, lastREST)) <= freshPresenceMinInterval {
+		return 0, cachedCopy, true
+	}
+
+	if c.Users.presenceFetched == nil {
+		c.Users.presenceFetched = make(map[string]int64)
+	}
+
+	reservedAt := time.Now().UnixNano()
+	if reservedAt <= lastREST {
+		reservedAt = lastREST + 1
+	}
+
+	c.Users.presenceFetched[mri] = reservedAt
+
+	return reservedAt, cachedCopy, false
+}
+
+func (c *Client) releaseFreshPresenceReservation(mri string, reservedAt int64) {
+	c.Users.mu.Lock()
+	if c.Users.presenceFetched[mri] == reservedAt {
+		delete(c.Users.presenceFetched, mri)
+	}
+	c.Users.mu.Unlock()
+}
+
+// GetPresenceFresh fetches the current presence for mri from the Teams
+// presence service (bounded by presenceFetchTimeout and rate-limited per user
+// to freshPresenceMinInterval, mirroring matterclient.GetStatusFresh),
+// falling back to any cached entry on error.
+func (c *Client) GetPresenceFresh(ctx context.Context, mri string) *Presence {
+	if c == nil || c.Users == nil || mri == "" {
+		return nil
+	}
+
+	if ctx.Err() != nil {
+		return c.cachedPresenceCopy(mri)
+	}
+
+	reservedAt, cached, useCache := c.reserveFreshPresenceFetch(mri)
+	if useCache {
+		return cached
+	}
+
+	ep := c.Endpoints()
+	if ep.Presence == "" {
+		c.releaseFreshPresenceReservation(mri, reservedAt)
+
+		return cached
+	}
+
+	fetchCtx, cancel := context.WithTimeout(ctx, presenceFetchTimeout)
+	defer cancel()
+
+	result := make(map[string]*Presence, 1)
+
+	err := c.fetchPresenceBatch(fetchCtx, ep.Presence+"/v1/presence/getpresence/", []string{mri}, result, true)
+	if err != nil {
+		if cached == nil || ctx.Err() != nil {
+			c.releaseFreshPresenceReservation(mri, reservedAt)
+		}
+
+		return c.cachedPresenceCopy(mri)
+	}
+
+	if p, ok := result[mri]; ok {
+		return p
+	}
+
+	fallback := c.cachedPresenceCopy(mri)
+	if fallback == nil {
+		c.releaseFreshPresenceReservation(mri, reservedAt)
+	}
+
+	return fallback
 }
 
 // GetPresences returns presences for mris, batch-fetching expired entries from
@@ -504,7 +603,7 @@ func (c *Client) GetPresences(ctx context.Context, mris []string) (map[string]*P
 
 	for start := 0; start < len(stale); start += presenceBatchMax {
 		end := min(start+presenceBatchMax, len(stale))
-		c.fetchPresenceBatch(ctx, presenceURL, stale[start:end], now, result)
+		_ = c.fetchPresenceBatch(ctx, presenceURL, stale[start:end], result, false)
 	}
 
 	return result, nil
@@ -538,20 +637,30 @@ func (c *Client) cachedPresencesAndStale(mris []string, now int64) (map[string]*
 	return result, stale
 }
 
-func (c *Client) fetchPresenceBatch(ctx context.Context, presenceURL string, chunk []string, now int64, dst map[string]*Presence) {
+func (c *Client) fetchPresenceBatch(ctx context.Context, presenceURL string, chunk []string, dst map[string]*Presence, singleAttempt bool) error {
 	reqBody := make([]map[string]string, 0, len(chunk))
 	for _, mri := range chunk {
 		reqBody = append(reqBody, map[string]string{"mri": mri})
 	}
 
-	var resp []rawPresenceEntry
+	var (
+		resp []rawPresenceEntry
+		err  error
+	)
 
-	err := c.doJSON(ctx, http.MethodPost, presenceURL, authSkypeAndBearer, c.presenceScope(), reqBody, &resp)
+	if singleAttempt {
+		err = c.doJSONOnce(ctx, http.MethodPost, presenceURL, authSkypeAndBearer, c.presenceScope(), reqBody, &resp)
+	} else {
+		err = c.doJSON(ctx, http.MethodPost, presenceURL, authSkypeAndBearer, c.presenceScope(), reqBody, &resp)
+	}
+
 	if err != nil {
 		c.logger.Debugf("Presence batch fetch failed for %d users: %v", len(chunk), err)
 
-		return
+		return err
 	}
+
+	fetchedNow := time.Now().Unix()
 
 	c.Users.mu.Lock()
 	defer c.Users.mu.Unlock()
@@ -563,6 +672,12 @@ func (c *Client) fetchPresenceBatch(ctx context.Context, presenceURL string, chu
 		}
 
 		note, noteExpiry := entry.statusNote()
+		lastActive := entry.lastActiveAt()
+
+		var verifiedAt int64
+		if lastActive > 0 {
+			verifiedAt = fetchedNow
+		}
 
 		p := &Presence{
 			MRI:                 entry.MRI,
@@ -570,14 +685,17 @@ func (c *Client) fetchPresenceBatch(ctx context.Context, presenceURL string, chu
 			Activity:            entry.Presence.Activity,
 			StatusNote:          note,
 			StatusNoteExpiresAt: noteExpiry,
-			LastActiveAt:        entry.lastActiveAt(),
-			UpdatedAt:           now,
+			LastActiveAt:        lastActive,
+			UpdatedAt:           fetchedNow,
+			VerifiedAt:          verifiedAt,
 		}
 
 		c.Users.presences[p.MRI] = p
 		cp := *p
 		dst[p.MRI] = &cp
 	}
+
+	return nil
 }
 
 // SetPresence sets the authenticated user's Teams availability.

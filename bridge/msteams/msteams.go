@@ -1018,27 +1018,48 @@ func (m *MSTeams) formatStatusNote(userID, userTZ string, now time.Time) string 
 	return utils.FormatCustomStatus(note, expiresAt, m.mc.GetSelfTimezone(), userLoc, now)
 }
 
-func (m *MSTeams) StatusUser(ctx context.Context, userID string) (string, error) {
-	p := m.mc.GetPresenceFresh(ctx, userID)
-	if p == nil {
-		return m.mc.GetStatus(userID), nil
+func verifiedLastOnline(userID, status string, lastActive, verifiedAt int64, now time.Time) string {
+	if lastActive <= 0 {
+		return ""
 	}
 
-	status := msteamsclient.MapAvailabilityToStatus(p.Availability)
+	// If the refresh failed and fell back to cache, LastActiveAt may be
+	// arbitrarily old, so omit it rather than show a misleading "Last online".
+	if status != "online" {
+		if verifiedAt == 0 || now.Unix()-verifiedAt > 5*60 {
+			if logger != nil {
+				logger.Debugf("StatusUser: User: %s omitting unverified lastOnline (%d, verified %d)", userID, lastActive, verifiedAt)
+			}
+
+			return ""
+		}
+
+		if max(0, now.Unix()-lastActive) < 20*60 {
+			return ""
+		}
+
+		return utils.FormatLastOnline(lastActive)
+	}
+
+	return utils.FormatLastOnline(lastActive, true)
+}
+
+func (m *MSTeams) StatusUser(ctx context.Context, userID string) (string, error) {
+	if userID == "" || m.mc == nil {
+		return "", nil
+	}
+
+	p := m.mc.GetPresenceFresh(ctx, userID)
 	now := time.Now()
 	userTZ := m.mc.GetUserTimezone(userID)
 	localTime := utils.FormatLocalTime(userTZ, now)
 
-	var lastOnline string
-
-	if p.LastActiveAt > 0 {
-		diff := max(0, now.Unix()-p.LastActiveAt)
-		if status == "online" {
-			lastOnline = utils.FormatLastOnline(p.LastActiveAt, true)
-		} else if diff >= 20*60 {
-			lastOnline = utils.FormatLastOnline(p.LastActiveAt)
-		}
+	if p == nil {
+		return formatStatusWithDetails(m.mc.GetStatus(userID), "", localTime, m.formatStatusNote(userID, userTZ, now)), nil
 	}
+
+	status := msteamsclient.MapAvailabilityToStatus(p.Availability)
+	lastOnline := verifiedLastOnline(userID, status, p.LastActiveAt, p.VerifiedAt, now)
 
 	return formatStatusWithDetails(status, lastOnline, localTime, m.formatStatusNote(userID, userTZ, now)), nil
 }
@@ -1237,6 +1258,22 @@ func (m *MSTeams) GetUser(ctx context.Context, userID string) *bridge.UserInfo {
 	return m.resolveUserInfo(ctx, userID, "")
 }
 
+func (m *MSTeams) isExternalUser(u *msteamsclient.User) bool {
+	if u.IsExternal {
+		return true
+	}
+
+	if m.isOwnMRI(u.MRI) {
+		return false
+	}
+
+	if m.mc.TokenState().AccountType == msteamsclient.AccountPersonal {
+		return strings.HasPrefix(u.MRI, "8:orgid:")
+	}
+
+	return strings.HasPrefix(u.MRI, "8:live:")
+}
+
 // UserDetails implements bridge.UserDetailer for on-demand WHOIS details.
 func (m *MSTeams) UserDetails(ctx context.Context, userID string) bridge.UserDetails {
 	if userID == "" || m.mc == nil {
@@ -1250,15 +1287,13 @@ func (m *MSTeams) UserDetails(ctx context.Context, userID string) bridge.UserDet
 
 	details := bridge.UserDetails{
 		Photo: m.mc.GetUserAvatarURL(u.MRI),
+		IsBot: u.IsBot,
 	}
 
 	if !u.IsBot {
 		details.Email = u.Email
-		isMe := m.isOwnMRI(u.MRI)
-		acctType := m.mc.TokenState().AccountType
-		isExternal := u.IsExternal || (!isMe && ((acctType == msteamsclient.AccountPersonal && strings.HasPrefix(u.MRI, "8:orgid:")) || (acctType != msteamsclient.AccountPersonal && strings.HasPrefix(u.MRI, "8:live:"))))
 
-		if !isExternal {
+		if !m.isExternalUser(u) && m.cfg != nil {
 			details.Directory = utils.ExpandDirectoryURL(
 				m.cfg.MSTeams().Bridge.DirectoryURL,
 				m.nickForMRI(u.MRI),
@@ -1283,17 +1318,15 @@ func (m *MSTeams) UserDetails(ctx context.Context, userID string) bridge.UserDet
 }
 
 func (m *MSTeams) GetUserChannels(_ context.Context, userID string) ([]string, error) {
-	convs := m.mc.GetChannels()
-	out := make([]string, 0)
+	if userID == "" || m.mc == nil {
+		return []string{}, nil
+	}
 
-	for _, conv := range convs {
-		if conv.Type == msteamsclient.ConversationDM || conv.Type == msteamsclient.ConversationSelfNote {
-			continue
-		}
+	channelIDs := m.mc.GetUserChannelIDs(userID)
+	out := make([]string, 0, len(channelIDs))
 
-		if slices.Contains(conv.Members, userID) {
-			out = append(out, m.ircChannelName(conv.ID))
-		}
+	for _, convID := range channelIDs {
+		out = append(out, m.ircChannelName(convID))
 	}
 
 	return out, nil
@@ -1765,7 +1798,7 @@ func (m *MSTeams) lookupOrResolveUser(ctx context.Context, mri string) (*msteams
 		return nil, false
 	}
 
-	resolved, err := m.mc.ResolveUsers(ctx, []string{mri})
+	resolved, err := m.mc.ResolveUsersOnce(ctx, []string{mri})
 
 	return resolved[mri], err != nil
 }

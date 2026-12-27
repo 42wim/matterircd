@@ -678,6 +678,39 @@ func (c *Client) GetChannel(channelID string) *Conversation {
 	return &cp
 }
 
+// GetUserChannelIDs returns the IDs of cached non-DM conversations containing
+// mri without copying Conversation structs or member slices.
+func (c *Client) GetUserChannelIDs(mri string) []string {
+	if c == nil || c.Users == nil || mri == "" {
+		return nil
+	}
+
+	c.Users.mu.RLock()
+	defer c.Users.mu.RUnlock()
+
+	var out []string
+
+	for convID, conv := range c.Users.conversations {
+		if conv == nil || conv.Type == ConversationDM || conv.Type == ConversationSelfNote {
+			continue
+		}
+
+		if members, ok := c.Users.channelMembers[convID]; ok {
+			if _, present := members[mri]; present {
+				out = append(out, convID)
+			}
+
+			continue
+		}
+
+		if slices.Contains(conv.Members, mri) {
+			out = append(out, convID)
+		}
+	}
+
+	return out
+}
+
 // GetChannelName returns the display name/topic of a conversation, or its ID if unknown.
 func (c *Client) GetChannelName(channelID string) string {
 	c.Users.mu.RLock()

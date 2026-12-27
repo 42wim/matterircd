@@ -218,4 +218,5 @@ type Presence struct {
 	StatusNoteExpiresAt int64
 	LastActiveAt        int64
 	UpdatedAt           int64
+	VerifiedAt          int64
 }

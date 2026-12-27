@@ -1234,7 +1234,14 @@ func (c *Client) handleTrouterPresenceEvent(resource json.RawMessage) {
 		return
 	}
 
+	now := time.Now().Unix()
 	note, noteExpiry := entry.statusNote()
+	lastActive := entry.lastActiveAt()
+
+	var verifiedAt int64
+	if lastActive > 0 {
+		verifiedAt = now
+	}
 
 	p := &Presence{
 		MRI:                 entry.MRI,
@@ -1242,8 +1249,9 @@ func (c *Client) handleTrouterPresenceEvent(resource json.RawMessage) {
 		Activity:            entry.Presence.Activity,
 		StatusNote:          note,
 		StatusNoteExpiresAt: noteExpiry,
-		LastActiveAt:        entry.lastActiveAt(),
-		UpdatedAt:           time.Now().Unix(),
+		LastActiveAt:        lastActive,
+		UpdatedAt:           now,
+		VerifiedAt:          verifiedAt,
 	}
 
 	c.Users.mu.Lock()
