@@ -65,6 +65,29 @@ func (c *Client) GetGroup(groupID string) *Group {
 	return &cp
 }
 
+// GetUserGroupIDs returns the IDs of cached groups containing userID (ACI,
+// PNI, phone number, or username) without cloning Group structs or slices.
+func (c *Client) GetUserGroupIDs(userID string) []string {
+	if c == nil || c.Users == nil || userID == "" {
+		return nil
+	}
+
+	c.Users.mu.RLock()
+	defer c.Users.mu.RUnlock()
+
+	target := c.resolveACILocked(userID)
+
+	var out []string
+
+	for id, g := range c.Users.groups {
+		if g != nil && slices.Contains(g.Members, target) {
+			out = append(out, id)
+		}
+	}
+
+	return out
+}
+
 // SyncGroups loads known Signal Groups v2 from the local group store and refreshes metadata.
 func (c *Client) SyncGroups(ctx context.Context) {
 	c.RLock()

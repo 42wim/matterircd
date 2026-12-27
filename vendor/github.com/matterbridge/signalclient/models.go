@@ -6,7 +6,10 @@
 // compiled with zero CGO or AGPL dependencies.
 package signalclient
 
-import "errors"
+import (
+	"errors"
+	"strings"
+)
 
 // ErrNotCompiled is returned when signalclient is built without the "signal" build tag.
 var ErrNotCompiled = errors.New("signalclient: not compiled with -tags signal")
@@ -65,7 +68,29 @@ type User struct {
 	Username    string // Signal username (e.g. "alice.01", optional)
 	ContactName string // Address book / synced contact name
 	ProfileName string // Decrypted Signal profile given + family name
+	About       string // Decrypted Signal profile "About" text (optional)
+	AboutEmoji  string // Decrypted Signal profile "About" emoji (optional)
 	Me          bool
+}
+
+// AboutText returns the user's trimmed Signal "About" emoji and text combined,
+// or "" if neither is set.
+func (u *User) AboutText() string {
+	if u == nil {
+		return ""
+	}
+
+	emoji := strings.TrimSpace(u.AboutEmoji)
+	about := strings.TrimSpace(u.About)
+
+	switch {
+	case emoji != "" && about != "":
+		return emoji + " " + about
+	case about != "":
+		return about
+	default:
+		return emoji
+	}
 }
 
 // Group represents a Signal Groups v2 conversation.

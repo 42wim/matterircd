@@ -957,7 +957,7 @@ func (s *Signal) UserDetails(ctx context.Context, userID string) bridge.UserDeta
 		Secure: s.sc.UserVerified(ctx, userID),
 	}
 
-	if u := s.sc.GetUser(userID); u != nil {
+	if u := s.sc.RefreshUserProfile(ctx, userID); u != nil {
 		details.Phone = u.PhoneNumber
 	}
 
@@ -1244,17 +1244,15 @@ func (s *Signal) IsChannelMember(channelID string) bool {
 }
 
 func (s *Signal) GetUserChannels(_ context.Context, userID string) ([]string, error) {
-	if s.sc == nil {
-		return nil, nil
+	if s.sc == nil || userID == "" {
+		return []string{}, nil
 	}
 
-	groups := s.sc.GetGroups()
-	out := make([]string, 0)
+	groupIDs := s.sc.GetUserGroupIDs(userID)
+	out := make([]string, 0, len(groupIDs))
 
-	for _, g := range groups {
-		if slices.Contains(g.Members, userID) {
-			out = append(out, s.channelNameByID(g.ID))
-		}
+	for _, id := range groupIDs {
+		out = append(out, s.channelNameByID(id))
 	}
 
 	return out, nil
@@ -1719,9 +1717,23 @@ func (s *Signal) ResolvePostID(_, rawID string) string {
 	return s.NormalizePostID(rawID)
 }
 
-func (s *Signal) HasCustomStatus(_ string) bool                          { return false }
-func (s *Signal) IsOnline(_ string) bool                                 { return true }
-func (s *Signal) StatusUser(_ context.Context, _ string) (string, error) { return "online", nil }
+func (s *Signal) HasCustomStatus(_ string) bool { return false }
+func (s *Signal) IsOnline(_ string) bool        { return true }
+
+func (s *Signal) StatusUser(ctx context.Context, userID string) (string, error) {
+	if s.sc == nil || userID == "" {
+		return "", nil
+	}
+
+	if u := s.sc.RefreshUserProfile(ctx, userID); u != nil {
+		if about := u.AboutText(); about != "" {
+			return "online (About: " + about + ")", nil
+		}
+	}
+
+	return "online", nil
+}
+
 func (s *Signal) StatusUsers(_ context.Context) (map[string]string, error) {
 	return map[string]string{}, nil
 }
