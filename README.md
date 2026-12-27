@@ -7,6 +7,7 @@
     - [Binaries](#binaries)
     - [Building](#building)
     - [Config file](#config-file)
+    - [Media server & attachments](#media-server--attachments)
     - [Usage](#usage)
         - [Mattermost user commands](#mattermost-user-commands)
         - [Slack user commands](#slack-user-commands)
@@ -65,6 +66,7 @@ Master branch of matterircd should always work against latest STABLE Mattermost 
 - prefixcontext option (see <https://github.com/42wim/matterircd/blob/master/PREFIXCONTEXT.md>)
   - threading support
   - reactions support
+- built-in lazy HTTP(S) media server and `/msg <bridge> download` for E2EE/media attachments (Matrix E2EE, Signal, WhatsApp)
 - ....
 
 ## Binaries
@@ -100,6 +102,32 @@ matterircd
 
 See [matterircd.toml.example](https://github.com/42wim/matterircd/blob/master/matterircd.toml.example).  
 Run with `matterircd --conf matterircd.toml`
+
+## Media server & attachments
+
+For bridges whose attachments are end-to-end encrypted or lack direct browser URLs (**Matrix E2EE**, **Signal**, and **WhatsApp**), `matterircd` includes an optional lazy HTTP(S) media server and an on-demand `/msg <bridge> download` command configured under `[media]` in `matterircd.toml`:
+
+```toml
+[media]
+Enabled = true
+Bind = "127.0.0.1:8080"
+#BaseURL = "https://media.example.com"  # optional when behind a reverse proxy or Tailscale
+Dir = "~/Downloads/matterircd"          # local directory for `/msg <bridge> download`
+TTL = "24h"
+MaxSize = "50MB"
+#TLS = true                             # reuses top-level TLSCert/TLSKey (or <TLSDir>/cert.pem & key.pem) unless overridden below
+#TLSCert = ""
+#TLSKey = ""
+```
+
+- **Clickable links (`Enabled = true`):** Supported bridges emit clickable `[📥file: ...]` links backed by 192-bit random tokens (`/media/<token>/<filename>`). Payloads are fetched and decrypted **lazily on click**, served from a bounded in-memory LRU cache (`MaxCacheEntries`, `MaxCacheBytes`), and never written to `Dir`. Tokens expire after `TTL` (or earlier for disappearing messages) and are revoked immediately on logout or message deletion.
+- **On-demand local downloads (`Dir` set, works even when `Enabled = false`):**
+  ```
+  /msg <bridge> download <msgID>              # list attachments on a message
+  /msg <bridge> download <msgID> <index|all>  # download & decrypt attachment(s) into [media].Dir (mode 0600)
+  ```
+  Also works via `/msg service download ...`.
+- **Security notes:** Keep `Bind` on loopback (`127.0.0.1:8080`) or a private VPN/Tailscale interface unless fronted by a reverse proxy. Safe inline types (raster images, audio, video, PDF) render directly in the browser with `X-Content-Type-Options: nosniff` and restrictive CSP headers; active/scriptable types (HTML, SVG, etc.) are forced to download via `Content-Disposition: attachment` and `Content-Security-Policy: default-src 'none'; frame-ancestors 'none'; sandbox`.
 
 ## Usage
 
@@ -361,7 +389,7 @@ make build-signal
 
 Once linked, subsequent reconnects only require `/msg signal login <password> [account]` (or `PASS signal <password> [account]` for auto-login; `[account]` is optional when only one device is linked). Setting `PartFake = true` under `[signal]` is recommended so `/part` closes a channel locally without leaving the Signal group.
 
-Supported features include 1:1 DMs, Note-to-Self, Groups v2 (create, topic/description, invite, kick, leave, admin `@` prefix, dynamic membership/topic updates), native quoted replies, edits, remote deletes, reactions, bidirectional UTF-16 mentions and text formatting, typing indicators, metadata-only attachments, and in-memory `SCROLLBACK`/`REPLAY`/`SEARCH`/`DETAILS`/`SUMMARIZE` with disappearing-message TTL eviction.
+Supported features include 1:1 DMs, Note-to-Self, Groups v2 (create, topic/description, invite, kick, leave, admin `@` prefix, dynamic membership/topic updates), native quoted replies, edits, remote deletes, reactions, bidirectional UTF-16 mentions and text formatting, typing indicators, attachments (metadata-only by default, or clickable links and `/msg signal download` when `[media]` is configured), and in-memory `SCROLLBACK`/`REPLAY`/`SEARCH`/`DETAILS`/`SUMMARIZE` with disappearing-message TTL eviction.
 
 Settings are in the `[signal]` section in [matterircd.toml.example](https://github.com/42wim/matterircd/blob/master/matterircd.toml.example).
 
@@ -395,7 +423,7 @@ For QR linking, `matterircd` sends a server `NOTICE` containing the pairing stri
 
 Once linked, subsequent reconnects only require `/msg whatsapp login <password> [account]` (or `PASS whatsapp <password> [account]` for auto-login; `[account]` is optional when only one device is linked). Setting `PartFake = true` under `[whatsapp]` is recommended so `/part` closes a channel locally without leaving the WhatsApp group.
 
-Supported features include 1:1 DMs, Message Yourself, groups (create, topic/description, invite, kick, leave, admin `@` prefix, dynamic membership/topic updates), native quoted replies, edits, remote deletes, reactions, bidirectional mentions and text formatting, bidirectional typing indicators, metadata-only attachments, and in-memory `SCROLLBACK`/`REPLAY`/`SEARCH`/`DETAILS`/`SUMMARIZE` with disappearing-message TTL eviction.
+Supported features include 1:1 DMs, Message Yourself, groups (create, topic/description, invite, kick, leave, admin `@` prefix, dynamic membership/topic updates), native quoted replies, edits, remote deletes, reactions, bidirectional mentions and text formatting, bidirectional typing indicators, attachments (metadata-only by default, or clickable links and `/msg whatsapp download` when `[media]` is configured), and in-memory `SCROLLBACK`/`REPLAY`/`SEARCH`/`DETAILS`/`SUMMARIZE` with disappearing-message TTL eviction.
 
 Settings are in the `[whatsapp]` section in [matterircd.toml.example](https://github.com/42wim/matterircd/blob/master/matterircd.toml.example).
 
