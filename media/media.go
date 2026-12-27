@@ -505,9 +505,10 @@ func (m *Manager) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	contentType := resolveServeContentType(meta.contentType, data)
+	inline := IsSafeInlineMIME(contentType)
 	disposition := "attachment"
 
-	if IsSafeInlineMIME(contentType) {
+	if inline {
 		disposition = "inline"
 	}
 
@@ -518,7 +519,7 @@ func (m *Manager) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	hdr := w.Header()
 	hdr.Set("X-Content-Type-Options", "nosniff")
-	hdr.Set("Content-Security-Policy", "default-src 'none'; sandbox")
+	hdr.Set("Content-Security-Policy", cspForContentType(contentType, inline))
 	hdr.Set("Cache-Control", "private, no-store")
 	hdr.Set("Referrer-Policy", "no-referrer")
 	hdr.Set("X-Robots-Tag", "noindex, nofollow")
@@ -526,6 +527,26 @@ func (m *Manager) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	hdr.Set("Content-Disposition", dispHeader)
 
 	http.ServeContent(w, r, meta.safeName, meta.createdAt, bytes.NewReader(data))
+}
+
+func cspForContentType(contentType string, inline bool) string {
+	if !inline {
+		return "default-src 'none'; sandbox"
+	}
+
+	switch {
+	case strings.HasPrefix(contentType, "image/"):
+		// Safe raster images only (SVG is excluded by IsSafeInlineMIME).
+		// Allowing same-origin image + inline styles (without bare sandbox)
+		// lets browser ImageDocument viewers shrink-to-fit and click-to-zoom.
+		return "default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; frame-ancestors 'none'"
+	case strings.HasPrefix(contentType, "video/"), strings.HasPrefix(contentType, "audio/"):
+		return "default-src 'none'; media-src 'self'; style-src 'unsafe-inline'; frame-ancestors 'none'"
+	case contentType == mimeApplicationPDF:
+		return "default-src 'none'; object-src 'self'; style-src 'unsafe-inline'; frame-ancestors 'none'"
+	default:
+		return "default-src 'none'; sandbox"
+	}
 }
 
 type serveMeta struct {
