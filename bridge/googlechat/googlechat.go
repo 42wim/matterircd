@@ -913,7 +913,46 @@ func (g *GoogleChat) IsOnline(status string) bool {
 	return strings.HasPrefix(status, "online (") && !strings.Contains(status, "): ")
 }
 
+func formatGoogleChatStatusNote(p *googlechatclient.Presence, now time.Time) string {
+	base, expiresAt, ok := googlechatclient.StatusNoteWithExpiry(p)
+	if !ok {
+		return ""
+	}
+
+	return utils.FormatCustomStatus(base, expiresAt, "", nil, now)
+}
+
+func verifiedLastOnline(userID, status string, lastActivity, verifiedAt int64, now time.Time) string {
+	if lastActivity <= 0 {
+		return ""
+	}
+
+	// If the refresh failed and fell back to cache, omit unverified/stale
+	// "Last online" timestamps for non-online users.
+	if status != "online" {
+		if verifiedAt == 0 || now.Unix()-verifiedAt > 5*60 {
+			if logger != nil {
+				logger.Debugf("StatusUser: User: %s omitting unverified lastOnline (%d, verified %d)", userID, lastActivity, verifiedAt)
+			}
+
+			return ""
+		}
+
+		if max(0, now.Unix()-lastActivity) < 20*60 {
+			return ""
+		}
+
+		return utils.FormatLastOnline(lastActivity)
+	}
+
+	return utils.FormatLastOnline(lastActivity, true)
+}
+
 func (g *GoogleChat) StatusUser(ctx context.Context, userID string) (string, error) {
+	if userID == "" || g.gc == nil {
+		return "", nil
+	}
+
 	p, err := g.gc.GetPresenceFresh(ctx, userID)
 	if err != nil {
 		return "", err
@@ -923,29 +962,19 @@ func (g *GoogleChat) StatusUser(ctx context.Context, userID string) (string, err
 		return "offline", nil
 	}
 
+	now := time.Now()
 	prefix := googlechatclient.MapAvailabilityToStatus(p)
 
 	// Presence activity is in milliseconds.
 	lastActivity := g.gc.GetUserLastActivity(userID) / 1000
-
-	var lastOnline string
-
-	if lastActivity > 0 {
-		diff := max(0, time.Now().Unix()-lastActivity)
-		if prefix == "online" {
-			lastOnline = utils.FormatLastOnline(lastActivity, true)
-		} else if diff >= 20*60 {
-			lastOnline = utils.FormatLastOnline(lastActivity)
-		}
-	}
+	lastOnline := verifiedLastOnline(userID, prefix, lastActivity, p.VerifiedAt, now)
 
 	status := prefix
 	if lastOnline != "" {
 		status += " (" + lastOnline + ")"
 	}
 
-	note := googlechatclient.FormatStatusNote(p)
-	if note != "" {
+	if note := formatGoogleChatStatusNote(p, now); note != "" {
 		status += ": " + note
 	}
 
@@ -1141,53 +1170,72 @@ func (g *GoogleChat) GetUser(ctx context.Context, userID string) *bridge.UserInf
 	return g.resolveUserInfo(ctx, userID, "")
 }
 
+func (g *GoogleChat) isExternalUser(u *googlechatclient.User) bool {
+	if u.IsExternal || u.IsConsumer {
+		return true
+	}
+
+	me := g.gc.Me()
+	if me != nil && u.ID == me.ID {
+		return false
+	}
+
+	myOrgID := ""
+	if me != nil {
+		myOrgID = me.OrganizationID
+	}
+
+	if myOrgID == "" {
+		myOrgID = g.gc.TokenState().OrganizationID
+	}
+
+	return myOrgID != "" && u.OrganizationID != "" && u.OrganizationID != myOrgID
+}
+
 // UserDetails implements bridge.UserDetailer for on-demand WHOIS details.
 func (g *GoogleChat) UserDetails(ctx context.Context, userID string) bridge.UserDetails {
 	if userID == "" || g.gc == nil {
 		return bridge.UserDetails{}
 	}
 
-	u := g.gc.GetUser(userID)
-	if u == nil {
-		resolved, _ := g.gc.ResolveUsers(ctx, []string{userID})
-		u = resolved[userID]
-	}
-
+	u, _ := g.lookupOrResolveUser(ctx, userID)
 	if u == nil {
 		return bridge.UserDetails{}
 	}
 
 	details := bridge.UserDetails{
 		Photo: u.AvatarURL,
+		IsBot: u.IsBot,
 	}
 
 	if !u.IsBot {
 		details.Email = u.Email
-		details.Directory = utils.ExpandDirectoryURL(
-			g.cfg.GoogleChat().Bridge.DirectoryURL,
-			g.nickForUserID(u.ID),
-			u.Email,
-			u.Email,
-			u.FirstName,
-			u.LastName,
-		)
+
+		if !g.isExternalUser(u) && g.cfg != nil {
+			details.Directory = utils.ExpandDirectoryURL(
+				g.cfg.GoogleChat().Bridge.DirectoryURL,
+				g.nickForUserID(u.ID),
+				u.Email,
+				u.Email,
+				u.FirstName,
+				u.LastName,
+			)
+		}
 	}
 
 	return details
 }
 
 func (g *GoogleChat) GetUserChannels(_ context.Context, userID string) ([]string, error) {
-	convs := g.gc.GetChannels()
-	out := make([]string, 0)
+	if userID == "" || g.gc == nil {
+		return []string{}, nil
+	}
 
-	for _, conv := range convs {
-		if conv.IsHidden || conv.Type == googlechatclient.ConversationDM || conv.Type == googlechatclient.ConversationSelfNote {
-			continue
-		}
+	channelIDs := g.gc.GetUserChannelIDs(userID)
+	out := make([]string, 0, len(channelIDs))
 
-		if slices.Contains(conv.Members, userID) {
-			out = append(out, g.ircChannelName(conv.ID))
-		}
+	for _, convID := range channelIDs {
+		out = append(out, g.ircChannelName(convID))
 	}
 
 	return out, nil
@@ -1692,7 +1740,7 @@ func (g *GoogleChat) lookupOrResolveUser(ctx context.Context, userID string) (*g
 		return u, false
 	}
 
-	resolved, err := g.gc.ResolveUsers(ctx, []string{userID})
+	resolved, err := g.gc.ResolveUsersOnce(ctx, []string{userID})
 
 	return resolved[userID], err != nil
 }

@@ -448,7 +448,7 @@ func (g *GoogleChat) handlePresenceChange(msg *googlechatclient.Message) {
 	if status == "" && msg.Presence != nil {
 		base := googlechatclient.MapAvailabilityToStatus(msg.Presence)
 
-		note := googlechatclient.FormatStatusNote(msg.Presence)
+		note := formatGoogleChatStatusNote(msg.Presence, time.Now())
 		if note != "" {
 			status = base + ": " + note
 		} else {

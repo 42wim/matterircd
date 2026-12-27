@@ -209,4 +209,5 @@ type Presence struct {
 	ActiveUntil           int64
 	LastActivityAt        int64
 	UpdatedAt             int64
+	VerifiedAt            int64
 }
