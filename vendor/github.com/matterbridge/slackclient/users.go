@@ -883,8 +883,13 @@ func (c *Client) storePresence(userID string, up *slack.UserPresence) {
 
 	c.Lock()
 	if up.LastActivity == 0 {
-		if existing, hasExisting := c.presences[userID]; hasExisting && existing.presence.LastActivity > 0 {
-			up.LastActivity = existing.presence.LastActivity
+		if existing, hasExisting := c.presences[userID]; hasExisting {
+			switch {
+			case up.Presence == presenceActive && existing.presence.Presence != presenceActive:
+				up.LastActivity = slack.JSONTime(now)
+			case up.Presence == existing.presence.Presence && existing.presence.LastActivity > 0:
+				up.LastActivity = existing.presence.LastActivity
+			}
 		}
 	}
 
@@ -901,12 +906,14 @@ func (c *Client) storePresence(userID string, up *slack.UserPresence) {
 	c.Unlock()
 }
 
-func (c *Client) fallbackPresence(userID string, prev presenceEntry, hasPrev bool) *slack.UserPresence {
-	if !hasPrev {
+func (c *Client) fallbackPresence(userID string, prev presenceEntry, hasPrev, clearCooldown bool) *slack.UserPresence {
+	if !hasPrev || clearCooldown {
 		c.Lock()
 		delete(c.presenceFetched, userID)
 		c.Unlock()
+	}
 
+	if !hasPrev {
 		return nil
 	}
 
@@ -956,7 +963,7 @@ func (c *Client) GetUserPresence(ctx context.Context, userID string) (*slack.Use
 
 	up, err := sc.GetUserPresenceContext(fetchCtx, userID)
 	if err != nil {
-		if fallback := c.fallbackPresence(userID, entry, ok); fallback != nil {
+		if fallback := c.fallbackPresence(userID, entry, ok, ctx.Err() != nil); fallback != nil {
 			return fallback, nil
 		}
 
