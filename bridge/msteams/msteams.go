@@ -1018,8 +1018,6 @@ func (m *MSTeams) formatStatusNote(userID, userTZ string, now time.Time) string 
 	return utils.FormatCustomStatus(note, expiresAt, m.mc.GetSelfTimezone(), userLoc, now)
 }
 
-const userDetailsLookupTimeout = 3 * time.Second
-
 func verifiedLastOnline(userID, status string, lastActive, verifiedAt int64, now time.Time) string {
 	if lastActive <= 0 {
 		return ""
@@ -1282,14 +1280,7 @@ func (m *MSTeams) UserDetails(ctx context.Context, userID string) bridge.UserDet
 		return bridge.UserDetails{}
 	}
 
-	u := m.mc.GetUser(userID)
-	if u == nil {
-		lookupCtx, cancel := context.WithTimeout(ctx, userDetailsLookupTimeout)
-		defer cancel()
-
-		u, _ = m.lookupOrResolveUser(lookupCtx, userID)
-	}
-
+	u, _ := m.lookupOrResolveUser(ctx, userID)
 	if u == nil {
 		return bridge.UserDetails{}
 	}
@@ -1807,7 +1798,7 @@ func (m *MSTeams) lookupOrResolveUser(ctx context.Context, mri string) (*msteams
 		return nil, false
 	}
 
-	resolved, err := m.mc.ResolveUsers(ctx, []string{mri})
+	resolved, err := m.mc.ResolveUsersOnce(ctx, []string{mri})
 
 	return resolved[mri], err != nil
 }

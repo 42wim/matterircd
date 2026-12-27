@@ -260,9 +260,23 @@ func (c *Client) GetUserByEmail(email string) *User {
 	return nil
 }
 
+// ResolveUsersOnce resolves profiles for mris using a 3s timeout and
+// single-attempt fast-fail (one-shot 401 refresh, no transient retry backoff),
+// for latency-sensitive paths such as on-demand WHOIS lookups.
+func (c *Client) ResolveUsersOnce(ctx context.Context, mris []string) (map[string]*User, error) {
+	fetchCtx, cancel := context.WithTimeout(ctx, presenceFetchTimeout)
+	defer cancel()
+
+	return c.resolveUsers(fetchCtx, mris, true)
+}
+
 // ResolveUsers ensures profiles for mris are cached by batch-fetching missing
 // entries from Middle-Tier fetchShortProfile.
 func (c *Client) ResolveUsers(ctx context.Context, mris []string) (map[string]*User, error) {
+	return c.resolveUsers(ctx, mris, false)
+}
+
+func (c *Client) resolveUsers(ctx context.Context, mris []string, singleAttempt bool) (map[string]*User, error) {
 	result, missing := c.cachedUsersAndMissing(mris)
 	if len(missing) == 0 {
 		return result, nil
@@ -282,9 +296,17 @@ func (c *Client) ResolveUsers(ctx context.Context, mris []string) (map[string]*U
 		end := min(start+profileBatchSize, len(missing))
 		chunk := missing[start:end]
 
-		var resp rawShortProfileResponse
+		var (
+			resp rawShortProfileResponse
+			err  error
+		)
 
-		err := c.doJSON(ctx, http.MethodPost, profileURL, authSkypeAndBearer, scope, chunk, &resp)
+		if singleAttempt {
+			err = c.doJSONOnce(ctx, http.MethodPost, profileURL, authSkypeAndBearer, scope, chunk, &resp)
+		} else {
+			err = c.doJSON(ctx, http.MethodPost, profileURL, authSkypeAndBearer, scope, chunk, &resp)
+		}
+
 		if err != nil {
 			c.logger.Debugf("fetchShortProfile failed for %d users: %v", len(chunk), err)
 
@@ -485,7 +507,7 @@ func (c *Client) reserveFreshPresenceFetch(mri string) (int64, *Presence, bool) 
 	}
 
 	lastREST := c.Users.presenceFetched[mri]
-	if hasCached && lastREST > 0 && time.Since(time.Unix(0, lastREST)) <= freshPresenceMinInterval {
+	if cachedCopy != nil && lastREST > 0 && time.Since(time.Unix(0, lastREST)) <= freshPresenceMinInterval {
 		return 0, cachedCopy, true
 	}
 
@@ -554,7 +576,12 @@ func (c *Client) GetPresenceFresh(ctx context.Context, mri string) *Presence {
 		return p
 	}
 
-	return c.cachedPresenceCopy(mri)
+	fallback := c.cachedPresenceCopy(mri)
+	if fallback == nil {
+		c.releaseFreshPresenceReservation(mri, reservedAt)
+	}
+
+	return fallback
 }
 
 // GetPresences returns presences for mris, batch-fetching expired entries from

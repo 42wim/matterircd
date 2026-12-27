@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -461,5 +462,198 @@ func TestGetUserChannelIDs(t *testing.T) {
 	gotAfter := c.GetUserChannelIDs("8:orgid:alice")
 	if !slices.Equal(gotAfter, []string{"19:group@thread.v2"}) {
 		t.Fatalf("GetUserChannelIDs after remove = %v, want [19:group@thread.v2]", gotAfter)
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func makeHTTPResp(status int, body string) *http.Response {
+	return &http.Response{
+		StatusCode: status,
+		Header:     http.Header{"Content-Type": []string{"application/json"}},
+		Body:       io.NopCloser(strings.NewReader(body)),
+	}
+}
+
+func TestDoJSONOnceOneShot401Refresh(t *testing.T) {
+	var (
+		apiCalls     atomic.Int32
+		refreshCalls atomic.Int32
+		alwaysFail   atomic.Bool
+	)
+
+	c := New(Credentials{AccountType: AccountWork})
+	c.authMu.Lock()
+	c.tokenState = TokenState{ //nolint:gosec // mock token in test
+		AccountType:  AccountWork,
+		RefreshToken: "ref-1",
+	}
+	c.scopeTokens[ScopePresence] = accessTokenEntry{ //nolint:gosec // mock token in test
+		token:     "stale-tok",
+		expiresAt: time.Now().Add(time.Hour),
+	}
+	c.authMu.Unlock()
+
+	c.httpClient = &http.Client{
+		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			if strings.Contains(req.URL.Path, "/oauth2/v2.0/token") {
+				refreshCalls.Add(1)
+
+				return makeHTTPResp(http.StatusOK, `{"access_token":"fresh-tok","refresh_token":"ref-2","expires_in":3600}`), nil
+			}
+
+			n := apiCalls.Add(1)
+			if alwaysFail.Load() || n == 1 {
+				return makeHTTPResp(http.StatusUnauthorized, `{"error":"expired"}`), nil
+			}
+
+			if req.Header.Get("Authorization") != "Bearer fresh-tok" {
+				return makeHTTPResp(http.StatusUnauthorized, `{"error":"missing refreshed token"}`), nil
+			}
+
+			return makeHTTPResp(http.StatusOK, `{"ok":true}`), nil
+		}),
+	}
+
+	var out struct {
+		OK bool `json:"ok"`
+	}
+
+	err := c.doJSONOnce(t.Context(), http.MethodGet, "https://presence.local/test", authBearerScope, ScopePresence, nil, &out)
+	if err != nil || !out.OK || apiCalls.Load() != 2 || refreshCalls.Load() != 1 {
+		t.Fatalf("expected 1-shot 401 refresh retry to succeed, err=%v out=%+v api=%d refresh=%d",
+			err, out, apiCalls.Load(), refreshCalls.Load())
+	}
+
+	// Persistent 401 must terminate after the single retry without looping.
+	alwaysFail.Store(true)
+	apiCalls.Store(0)
+	refreshCalls.Store(0)
+
+	err = c.doJSONOnce(t.Context(), http.MethodGet, "https://presence.local/test", authBearerScope, ScopePresence, nil, &out)
+	if err == nil || apiCalls.Load() != 2 || refreshCalls.Load() != 1 {
+		t.Fatalf("expected persistent 401 to stop after 1 retry, err=%v api=%d refresh=%d",
+			err, apiCalls.Load(), refreshCalls.Load())
+	}
+}
+
+func TestGetPresenceFreshEmptyResponseAndMissingEndpoint(t *testing.T) {
+	var calls atomic.Int32
+
+	c := newTestPresenceClient(t, func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+
+		calls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+
+		_, _ = w.Write([]byte(`[]`))
+	}, nil)
+
+	// HTTP 200 [] for an uncached bot/user must release presenceFetched rather than leaking entries.
+	if got := c.GetPresenceFresh(t.Context(), "28:bot-helper"); got != nil || calls.Load() != 1 {
+		t.Fatalf("expected nil on empty 200 response, got=%+v calls=%d", got, calls.Load())
+	}
+
+	c.Users.mu.RLock()
+	_, leaked := c.Users.presenceFetched["28:bot-helper"]
+	c.Users.mu.RUnlock()
+
+	if leaked {
+		t.Fatal("expected presenceFetched entry to be released after empty 200 response for uncached MRI")
+	}
+
+	// Missing Presence endpoint returns cached fallback with 0 HTTP calls and releases presenceFetched.
+	c.authMu.Lock()
+	c.tokenState.Endpoints.Presence = ""
+	c.authMu.Unlock()
+
+	c.Users.mu.Lock()
+	c.Users.presences["8:orgid:alice"] = &Presence{MRI: "8:orgid:alice", Availability: "Away"}
+	c.Users.mu.Unlock()
+
+	if got := c.GetPresenceFresh(t.Context(), "8:orgid:alice"); got == nil || got.Availability != "Away" || calls.Load() != 1 {
+		t.Fatalf("expected cached fallback when Presence endpoint is empty, got=%+v calls=%d", got, calls.Load())
+	}
+
+	c.Users.mu.RLock()
+	_, leakedEmptyEP := c.Users.presenceFetched["8:orgid:alice"]
+	c.Users.mu.RUnlock()
+
+	if leakedEmptyEP {
+		t.Fatal("expected presenceFetched entry to be released when Presence endpoint is empty")
+	}
+}
+
+func checkDeadlineWithinCap(wantPath string, capDur time.Duration, flag *atomic.Bool) func(string, time.Duration, bool) {
+	return func(path string, remaining time.Duration, hasDeadline bool) {
+		if path == wantPath && hasDeadline && remaining > 0 && remaining <= capDur {
+			flag.Store(true)
+		}
+	}
+}
+
+func TestResolveUsersOnceDeadlineAndFastFail(t *testing.T) {
+	var (
+		calls       atomic.Int32
+		sawDeadline atomic.Bool
+	)
+
+	c := newTestPresenceClient(t, func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+
+		w.Header().Set("Content-Type", "application/json")
+
+		if calls.Add(1) == 1 {
+			w.WriteHeader(http.StatusInternalServerError)
+
+			return
+		}
+
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"value": []map[string]any{{
+				"mri":         "8:orgid:dave",
+				"displayName": "Dave Example",
+				"email":       "dave@example.org",
+			}},
+		})
+	}, checkDeadlineWithinCap("/users/fetchShortProfile", presenceFetchTimeout, &sawDeadline))
+
+	// HTTP 500 fails fast in a single attempt with <=3s deadline.
+	res, err := c.ResolveUsersOnce(t.Context(), []string{"8:orgid:dave"})
+	if err == nil {
+		t.Fatal("expected error on 500")
+	}
+
+	if res["8:orgid:dave"] != nil {
+		t.Fatalf("unexpected resolved user on 500: %+v", res)
+	}
+
+	if calls.Load() != 1 {
+		t.Fatalf("expected 1 single-attempt call on 500, got %d", calls.Load())
+	}
+
+	if !sawDeadline.Load() {
+		t.Fatal("expected <=3s deadline on fetchShortProfile")
+	}
+
+	// Subsequent call resolves, caches, and hits cache with 0 extra HTTP requests.
+	res, err = c.ResolveUsersOnce(t.Context(), []string{"8:orgid:dave"})
+	if err != nil {
+		t.Fatalf("ResolveUsersOnce failed: %v", err)
+	}
+
+	if u := res["8:orgid:dave"]; u == nil || u.DisplayName != "Dave Example" {
+		t.Fatalf("expected resolved user, got %+v", u)
+	}
+
+	res2, err := c.ResolveUsersOnce(t.Context(), []string{"8:orgid:dave"})
+	if err != nil {
+		t.Fatalf("cached ResolveUsersOnce failed: %v", err)
+	}
+
+	if res2["8:orgid:dave"] == nil || calls.Load() != 2 {
+		t.Fatalf("expected cache hit on second ResolveUsersOnce, res2=%+v calls=%d", res2, calls.Load())
 	}
 }

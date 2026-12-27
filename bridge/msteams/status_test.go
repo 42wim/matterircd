@@ -304,3 +304,104 @@ func TestMSTeamsStatusUserOmitsUnverifiedLastOnline(t *testing.T) {
 	assert.Contains(t, verifiedLastOnline("8:orgid:bob", "away", staleActivity, now.Add(-30*time.Second).Unix(), now), "Last online ")
 	assert.Contains(t, verifiedLastOnline("8:orgid:bob", "online", staleActivity, 0, now), "Last activity ")
 }
+
+func TestMSTeamsWhoisStaleFallbackAndUncachedDetails(t *testing.T) {
+	var profileCalls atomic.Int32
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+
+		w.Header().Set("Content-Type", "application/json")
+
+		switch r.URL.Path {
+		case "/v1/users/ME/conversations":
+			_, _ = w.Write([]byte(`{"conversations":[]}`))
+		case "/v1/me/forceavailability/":
+			w.WriteHeader(http.StatusOK)
+		case "/v1/presence/getpresence/":
+			w.WriteHeader(http.StatusInternalServerError)
+		case "/beta/users/fetchShortProfile":
+			profileCalls.Add(1)
+
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"value": []map[string]any{{
+					"mri":            "8:orgid:uncached",
+					"displayName":    "Uncached User",
+					"givenName":      "Uncached",
+					"surname":        "User",
+					"email":          "uncached@example.org",
+					"jobTitle":       "SRE",
+					"officeLocation": "Melbourne",
+				}},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	mc := msteamsclient.New(msteamsclient.Credentials{
+		AccountType:    msteamsclient.AccountWork,
+		ChatServiceURL: srv.URL,
+		TokenState: &msteamsclient.TokenState{ //nolint:gosec // mock token in test
+			AccountType:      msteamsclient.AccountWork,
+			SkypeToken:       "mock-skype-token",
+			SkypeTokenExpiry: time.Now().Add(time.Hour),
+			UserMRI:          "8:orgid:me",
+			DisplayName:      "Me",
+			Endpoints: msteamsclient.RegionEndpoints{
+				ChatService: srv.URL,
+				MiddleTier:  srv.URL,
+				Presence:    srv.URL,
+			},
+		},
+	})
+	mc.DisableTrouter = true
+
+	err := mc.Login(t.Context())
+	if err != nil {
+		t.Fatalf("Login failed: %v", err)
+	}
+
+	t.Cleanup(func() {
+		_ = mc.Logout(context.Background())
+	})
+
+	mc.CacheUser(&msteamsclient.User{MRI: "8:orgid:me", DisplayName: "Me", TimeZone: "UTC"})
+
+	// Seed an unverified cached presence via SetPresence (VerifiedAt == 0), then fail /getpresence/ with 500.
+	err = mc.SetPresence(t.Context(), "away")
+	if err != nil {
+		t.Fatalf("SetPresence failed: %v", err)
+	}
+
+	m := &MSTeams{
+		mc:        mc,
+		cfg:       loadTestMSTeamsConfig(t),
+		chanByID:  make(map[string]string),
+		idByChan:  make(map[string]string),
+		nickByMRI: make(map[string]string),
+		mriByNick: make(map[string]string),
+	}
+
+	// End-to-end 500 fallback keeps cached status and local time without showing unverified Last online.
+	status, err := m.StatusUser(t.Context(), "8:orgid:me")
+	if err != nil {
+		t.Fatalf("StatusUser(me) error: %v", err)
+	}
+
+	assert.Contains(t, status, "away (local time: ")
+	assert.NotContains(t, status, "Last online")
+
+	// Uncached UserDetails resolves via ResolveUserOnce and caches the profile.
+	d := m.UserDetails(t.Context(), "8:orgid:uncached")
+	assert.False(t, d.IsBot)
+	assert.Equal(t, "uncached@example.org", d.Email)
+	assert.Equal(t, "SRE (Melbourne)", d.Position)
+	assert.Equal(t, int32(1), profileCalls.Load())
+
+	// Second UserDetails hits cache with 0 extra fetchShortProfile calls.
+	d2 := m.UserDetails(t.Context(), "8:orgid:uncached")
+	assert.Equal(t, d, d2)
+	assert.Equal(t, int32(1), profileCalls.Load())
+}
