@@ -307,7 +307,7 @@ func (g *GoogleChat) handleReaction(msg *googlechatclient.Message, added bool) {
 	parentUser, replySuffix := g.buildReactionReplySuffix(encodedMsgID, msg.Post, rc)
 
 	evData := &bridge.ReactionAddEvent{
-		Receiver:    g.dmReceiverFor(r.ConversationID, sender),
+		Receiver:    g.dmReceiverFor(g.ctx, r.ConversationID, sender),
 		Sender:      sender,
 		ChannelID:   r.ConversationID,
 		MessageID:   encodedMsgID,
@@ -439,8 +439,9 @@ func (g *GoogleChat) handleMemberChange(msg *googlechatclient.Message, added boo
 
 	g.batchResolveUsers(g.ctx, msg.UserID, msg.Members)
 
-	renamed := g.rebuildNamesWithDiff()
+	renamed, changedUsers := g.rebuildNamesWithDiff()
 	g.emitRenamedChannels(renamed, "")
+	g.emitUpdatedUsers(changedUsers)
 
 	actor := g.userInfoFromCache(msg.UserID)
 	users := make([]*bridge.UserInfo, 0, len(msg.Members))
@@ -456,6 +457,10 @@ func (g *GoogleChat) handleMemberChange(msg *googlechatclient.Message, added boo
 	}
 
 	ts := msg.Timestamp.UnixMilli()
+	if msg.Timestamp.IsZero() {
+		ts = time.Now().UnixMilli()
+	}
+
 	if added {
 		g.sendEvent(&bridge.Event{
 			Type: "channel_add",
@@ -482,6 +487,14 @@ func (g *GoogleChat) handleMemberChange(msg *googlechatclient.Message, added boo
 }
 
 func (g *GoogleChat) emitRenamedChannels(renamed []string, excludeID string) {
+	g.sendRenamedChannels(renamed, excludeID, g.sendEvent)
+}
+
+func (g *GoogleChat) tryEmitRenamedChannels(renamed []string, excludeID string) {
+	g.sendRenamedChannels(renamed, excludeID, g.trySendEvent)
+}
+
+func (g *GoogleChat) sendRenamedChannels(renamed []string, excludeID string, send func(*bridge.Event)) {
 	for _, id := range renamed {
 		if id == "" || id == excludeID {
 			continue
@@ -492,7 +505,7 @@ func (g *GoogleChat) emitRenamedChannels(renamed []string, excludeID string) {
 			continue
 		}
 
-		g.sendEvent(&bridge.Event{
+		send(&bridge.Event{
 			Type: "channel_update",
 			Data: &bridge.ChannelUpdateEvent{
 				ChannelID:   conv.ID,
@@ -508,17 +521,19 @@ func (g *GoogleChat) handleConversationUpdate(msg *googlechatclient.Message) {
 		return
 	}
 
-	renamed := g.rebuildNamesWithDiff()
+	renamed, changedUsers := g.rebuildNamesWithDiff()
 
 	conv := g.gc.GetChannel(msg.Channel)
 	if conv == nil || conv.IsHidden || conv.Type == googlechatclient.ConversationDM || conv.Type == googlechatclient.ConversationSelfNote {
 		g.emitRenamedChannels(renamed, "")
+		g.emitUpdatedUsers(changedUsers)
 
 		return
 	}
 
 	if slices.Contains(renamed, conv.ID) {
 		g.emitRenamedChannels(renamed, "")
+		g.emitUpdatedUsers(changedUsers)
 
 		return
 	}
@@ -533,6 +548,8 @@ func (g *GoogleChat) handleConversationUpdate(msg *googlechatclient.Message) {
 			DisplayName: conv.DisplayName,
 		},
 	})
+
+	g.emitUpdatedUsers(changedUsers)
 }
 
 func (g *GoogleChat) handleChannelDelete(msg *googlechatclient.Message) {
@@ -548,10 +565,11 @@ func (g *GoogleChat) handleChannelDelete(msg *googlechatclient.Message) {
 	_, wasIRCChannel := g.chanByID[msg.Channel]
 	g.namesMu.RUnlock()
 
-	renamed := g.rebuildNamesWithDiff()
+	renamed, changedUsers := g.rebuildNamesWithDiff()
 
 	if isDM {
 		g.emitRenamedChannels(renamed, "")
+		g.emitUpdatedUsers(changedUsers)
 
 		return
 	}
@@ -569,6 +587,7 @@ func (g *GoogleChat) handleChannelDelete(msg *googlechatclient.Message) {
 	// Emit un-displaced renames after retiring the deleted channel so IRC frees
 	// its name before another colliding Space claims it.
 	g.emitRenamedChannels(renamed, msg.Channel)
+	g.emitUpdatedUsers(changedUsers)
 }
 
 func (g *GoogleChat) handlePresenceChange(msg *googlechatclient.Message) {
@@ -646,7 +665,7 @@ func (g *GoogleChat) chatMessageToEvent(ctx context.Context, post *googlechatcli
 		g.cachePostContext(encodedID, parentID, sender, post.ContentText, rc.GoogleChat.ShortenRepliesTo)
 	}
 
-	return g.buildMessageBridgeEvent(post, sender, files, text, encodedID, parentID, eventKind, isDM)
+	return g.buildMessageBridgeEvent(ctx, post, sender, files, text, encodedID, parentID, eventKind, isDM)
 }
 
 func (g *GoogleChat) systemMessageToEvent(
@@ -671,10 +690,11 @@ func (g *GoogleChat) systemMessageToEvent(
 		return nil
 	}
 
-	return g.buildMessageBridgeEvent(post, sender, nil, text, "", "", eventKind, isDM)
+	return g.buildMessageBridgeEvent(ctx, post, sender, nil, text, "", "", eventKind, isDM)
 }
 
 func (g *GoogleChat) buildMessageBridgeEvent(
+	ctx context.Context,
 	post *googlechatclient.ChatMessage,
 	sender *bridge.UserInfo,
 	files []*bridge.File,
@@ -687,7 +707,7 @@ func (g *GoogleChat) buildMessageBridgeEvent(
 			Data: &bridge.DirectMessageEvent{
 				Text:      text,
 				ChannelID: post.ConversationID,
-				Receiver:  g.dmReceiverFor(post.ConversationID, sender),
+				Receiver:  g.dmReceiverFor(ctx, post.ConversationID, sender),
 				Sender:    sender,
 				Files:     files,
 				MessageID: encodedID,
@@ -1230,7 +1250,7 @@ func (g *GoogleChat) emitFileEvent(post *googlechatclient.ChatMessage) {
 	g.sendEvent(&bridge.Event{
 		Type: "file_event",
 		Data: &bridge.FileEvent{
-			Receiver:    g.dmReceiverFor(post.ConversationID, sender),
+			Receiver:    g.dmReceiverFor(g.ctx, post.ConversationID, sender),
 			Sender:      sender,
 			ChannelID:   post.ConversationID,
 			ChannelType: g.bridgeChannelType(post.ConversationID),
@@ -1466,9 +1486,10 @@ func (g *GoogleChat) ensureConversationSynced(ctx context.Context, convID string
 
 	g.clearSyncFailure(convID)
 
-	renamed := g.rebuildNamesWithDiff()
+	renamed, changedUsers := g.rebuildNamesWithDiff()
 	if g.initialLoginDone.Load() {
 		g.emitRenamedChannels(renamed, "")
+		g.emitUpdatedUsers(changedUsers)
 	}
 }
 
@@ -1533,7 +1554,7 @@ func (g *GoogleChat) isDMConversation(convID string) bool {
 	return conv.Type == googlechatclient.ConversationDM || conv.Type == googlechatclient.ConversationSelfNote
 }
 
-func (g *GoogleChat) dmReceiverFor(convID string, sender *bridge.UserInfo) *bridge.UserInfo {
+func (g *GoogleChat) dmReceiverFor(ctx context.Context, convID string, sender *bridge.UserInfo) *bridge.UserInfo {
 	if !g.isDMConversation(convID) {
 		return nil
 	}
@@ -1552,7 +1573,7 @@ func (g *GoogleChat) dmReceiverFor(convID string, sender *bridge.UserInfo) *brid
 		return me
 	}
 
-	if other := g.resolveUserInfo(g.ctx, otherID, ""); other != nil {
+	if other := g.resolveUserInfo(ctx, otherID, ""); other != nil {
 		return other
 	}
 

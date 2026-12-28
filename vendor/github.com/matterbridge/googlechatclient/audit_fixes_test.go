@@ -1093,3 +1093,74 @@ func TestHandleGroupUpdatedNotAMemberEmitsChannelDeleteAndClearsMembersSynced(t 
 		t.Fatal("expected membersSynced to be cleared when self is no longer a member")
 	}
 }
+
+func TestPollFallbackEmitDedupZeroCreateAtAndBackpressure(t *testing.T) {
+	c := New(Credentials{})
+
+	base := time.UnixMilli(1700000000000)
+	t1 := base.Add(10 * time.Second)
+	t2 := base.Add(20 * time.Second)
+	t3 := base.Add(30 * time.Second)
+	lastSeen := map[string]time.Time{"space/AAA": base}
+
+	// 1. Normal message emits once, records emittedPostedCache, and advances lastSeen.
+	msg1 := &ChatMessage{ID: "poll-msg-1", ConversationID: "space/AAA", FromID: "u-1", ContentText: "first", CreateAt: t1.UnixMilli()}
+	c.emitPolledMessage("space/AAA", base, lastSeen, msg1)
+
+	ev1 := expectNextMessage(t, c.MessageChan, EventPosted)
+	if ev1.Post == nil || ev1.Post.ID != "poll-msg-1" || !lastSeen["space/AAA"].Equal(t1) {
+		t.Fatalf("unexpected first poll result: ev=%+v lastSeen=%v", ev1, lastSeen["space/AAA"])
+	}
+
+	// Duplicate delivery of msg1 is suppressed by emittedPostedCache.
+	c.emitPolledMessage("space/AAA", base, lastSeen, msg1)
+	expectNoMessage(t, c.MessageChan)
+
+	// 2. Message already emitted over WebChannel is not re-emitted, while lastSeen still advances past it.
+	c.recordEmittedPosted("poll-msg-ws")
+	c.emitPolledMessage("space/AAA", base, lastSeen, &ChatMessage{
+		ID: "poll-msg-ws", ConversationID: "space/AAA", FromID: "u-1", ContentText: "from ws", CreateAt: t2.UnixMilli(),
+	})
+	expectNoMessage(t, c.MessageChan)
+
+	if !lastSeen["space/AAA"].Equal(t2) {
+		t.Fatalf("expected lastSeen to advance to %v for already-emitted msg, got %v", t2, lastSeen["space/AAA"])
+	}
+
+	// 3. Zero CreateAt message emits once without advancing lastSeen to wall-clock time.Now().
+	msgZero := &ChatMessage{ID: "poll-msg-zero", ConversationID: "space/AAA", FromID: "u-1", ContentText: "zero ts", CreateAt: 0}
+	c.emitPolledMessage("space/AAA", t1, lastSeen, msgZero)
+
+	evZero := expectNextMessage(t, c.MessageChan, EventPosted)
+	if evZero.Post == nil || evZero.Post.ID != "poll-msg-zero" || evZero.Timestamp.IsZero() {
+		t.Fatalf("unexpected zero-CreateAt poll event: %+v", evZero)
+	}
+
+	if !lastSeen["space/AAA"].Equal(t2) {
+		t.Fatalf("zero CreateAt must not advance lastSeen: got %v, want %v", lastSeen["space/AAA"], t2)
+	}
+
+	// Second tick with the same zero-CreateAt message is deduplicated.
+	c.emitPolledMessage("space/AAA", t1, lastSeen, msgZero)
+	expectNoMessage(t, c.MessageChan)
+
+	// 4. Backpressure (full MessageChan) must neither record emittedPostedCache nor advance lastSeen.
+	c.MessageChan = make(chan *Message, 1)
+	c.MessageChan <- &Message{Type: EventConnected}
+
+	msgBP := &ChatMessage{ID: "poll-msg-bp", ConversationID: "space/AAA", FromID: "u-1", ContentText: "retry", CreateAt: t3.UnixMilli()}
+	c.emitPolledMessage("space/AAA", t2, lastSeen, msgBP)
+
+	if c.isEmittedPosted("poll-msg-bp") || !lastSeen["space/AAA"].Equal(t2) {
+		t.Fatalf("backpressure mutated dedup/lastSeen: emitted=%v lastSeen=%v", c.isEmittedPosted("poll-msg-bp"), lastSeen["space/AAA"])
+	}
+
+	<-c.MessageChan
+
+	c.emitPolledMessage("space/AAA", t2, lastSeen, msgBP)
+
+	evBP := expectNextMessage(t, c.MessageChan, EventPosted)
+	if evBP.Post == nil || evBP.Post.ID != "poll-msg-bp" || !lastSeen["space/AAA"].Equal(t3) {
+		t.Fatalf("retry after backpressure failed: ev=%+v lastSeen=%v", evBP, lastSeen["space/AAA"])
+	}
+}
