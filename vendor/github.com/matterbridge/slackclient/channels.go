@@ -899,17 +899,84 @@ func (c *Client) LeaveChannel(channelID string) error {
 	return c.LeaveChannelContext(context.Background(), channelID)
 }
 
+const (
+	slackErrNotInChannel    = "not_in_channel"
+	slackErrChannelNotFound = "channel_not_found"
+)
+
+func isNotInChannelCode(code string) bool {
+	return code == slackErrNotInChannel || code == slackErrChannelNotFound
+}
+
+func isSlackNotInChannelError(err error) bool {
+	if slackErr, ok := errors.AsType[slack.SlackErrorResponse](err); ok {
+		return isNotInChannelCode(slackErr.Err)
+	}
+
+	slackErrPtr, ok := errors.AsType[*slack.SlackErrorResponse](err)
+
+	return ok && slackErrPtr != nil && isNotInChannelCode(slackErrPtr.Err)
+}
+
+func (c *Client) restoreChannelMembershipLocked(upperID string, hadJoined, wasJoined, hasCh, prevIsMember, prevIsOpen bool) {
+	if hadJoined {
+		c.joinedChannels[upperID] = wasJoined
+	} else {
+		delete(c.joinedChannels, upperID)
+	}
+
+	if hasCh {
+		if ch, ok := c.channelData[upperID]; ok {
+			ch.IsMember = prevIsMember
+			ch.IsOpen = prevIsOpen
+			c.channelData[upperID] = ch
+		}
+	}
+}
+
 func (c *Client) LeaveChannelContext(ctx context.Context, channelID string) error {
 	sc := c.apiClient()
 	if sc == nil {
 		return errNotConnected
 	}
 
-	upperID := strings.ToUpper(channelID)
+	upperID := normalizeChannelID(channelID)
+	if upperID == "" {
+		return errors.New("slackclient: empty channel ID")
+	}
+
+	c.Lock()
+	wasJoined, hadJoined := c.joinedChannels[upperID]
+	c.joinedChannels[upperID] = false
+
+	var (
+		prevIsMember bool
+		prevIsOpen   bool
+		hasCh        bool
+	)
+
+	if ch, ok := c.channelData[upperID]; ok {
+		hasCh = true
+		prevIsMember = ch.IsMember
+		prevIsOpen = ch.IsOpen
+		ch.IsMember = false
+
+		if ch.IsIM {
+			ch.IsOpen = false
+		}
+
+		c.channelData[upperID] = ch
+	}
+
+	c.Unlock()
 
 	_, err := sc.LeaveConversationContext(ctx, upperID)
-	if err == nil {
-		c.SetChannelJoined(upperID, false)
+	if err != nil && !isSlackNotInChannelError(err) {
+		c.Lock()
+		if c.sc == sc {
+			c.restoreChannelMembershipLocked(upperID, hadJoined, wasJoined, hasCh, prevIsMember, prevIsOpen)
+		}
+		c.Unlock()
 	}
 
 	return err
@@ -1274,7 +1341,7 @@ func (c *Client) GetChannelID(ctx context.Context, name string) string {
 func isSlackChannelNotFoundError(err error) bool {
 	slackErr, ok := errors.AsType[slack.SlackErrorResponse](err)
 
-	return ok && slackErr.Err == "channel_not_found"
+	return ok && slackErr.Err == slackErrChannelNotFound
 }
 
 func (c *Client) GetConversationInfo(ctx context.Context, channelID string) (*slack.Channel, error) {
@@ -1544,6 +1611,50 @@ func (c *Client) CacheDMChannel(userID, channelID string) {
 	c.Lock()
 	c.dmChannels[userID] = strings.ToUpper(channelID)
 	c.Unlock()
+}
+
+// GetCachedDMChannelID resolves an open DM channel ID for userID from local
+// cache without triggering any network requests (such as conversations.open).
+func (c *Client) GetCachedDMChannelID(userID string) string {
+	upperUserID := strings.ToUpper(strings.TrimSpace(userID))
+	if upperUserID == "" {
+		return ""
+	}
+
+	c.RLock()
+	defer c.RUnlock()
+
+	if chID, ok := c.dmChannels[upperUserID]; ok && chID != "" {
+		if joined, known := c.joinedChannels[chID]; !known || joined {
+			return chID
+		}
+	}
+
+	for id, ch := range c.channelData {
+		if ch.IsIM && strings.EqualFold(ch.User, upperUserID) {
+			if joined, known := c.joinedChannels[id]; !known || joined {
+				return id
+			}
+		}
+	}
+
+	return ""
+}
+
+// GetCachedDMOtherUserID returns the peer user ID for a cached DM channel
+// without performing any network requests.
+func (c *Client) GetCachedDMOtherUserID(channelID, myUserID string) (string, bool) {
+	upperID := strings.ToUpper(strings.TrimSpace(channelID))
+	if !strings.HasPrefix(upperID, "D") {
+		return "", false
+	}
+
+	selfID := myUserID
+	if selfID == "" {
+		selfID = c.UserID()
+	}
+
+	return c.cachedDMOtherUserID(upperID, selfID)
 }
 
 func (c *Client) GetDMOtherUserID(channelID, myUserID string) (string, bool) {

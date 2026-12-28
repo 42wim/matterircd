@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 	"unicode/utf8"
@@ -1684,6 +1685,11 @@ func TestSlackPinChannelFallbackAndMembershipCaching(t *testing.T) {
 		t.Fatalf("newTestSlackBridge: %v", err)
 	}
 
+	s.msgLastSentCache, err = lru.New[string, slackLastSentEntry](16)
+	if err != nil {
+		t.Fatal(err)
+	}
+
 	// PinAddedEvent and PinRemovedEvent with empty ev.Item.Channel fall back to ev.Channel and populate membership cache.
 	s.handleSlackItemEvent(t.Context(), &slack.PinAddedEvent{
 		User:    "U_ALICE",
@@ -1763,4 +1769,534 @@ func TestSlackPinChannelFallbackAndMembershipCaching(t *testing.T) {
 	assert.Contains(t, gotCalls, "C_STAR_UNCACHED")
 	assert.Contains(t, gotCalls, "C_DEL_UNCACHED")
 	assert.NotContains(t, gotCalls, "C_DEL_OWN_SUPPRESSED")
+}
+
+func TestSlackPart1CacheOnlyTypingSendTypingDMAndSinglePageReplies(t *testing.T) {
+	var (
+		rpcHits      atomic.Int32
+		repliesHits  atomic.Int32
+		repliesLimit atomic.Value
+	)
+
+	startMockSlackServer(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+
+		if r.URL.Path == "/conversations.replies" {
+			repliesHits.Add(1)
+
+			_ = r.ParseForm()
+			repliesLimit.Store(r.FormValue("limit"))
+
+			_, _ = w.Write([]byte(`{"ok":true,"has_more":true,"response_metadata":{"next_cursor":"next"},"messages":[{"type":"message","user":"U_ALICE","text":"parent body","ts":"1700000001.000100","thread_ts":"1700000000.000100"}]}`))
+
+			return
+		}
+
+		rpcHits.Add(1)
+		http.Error(w, "unexpected RPC: "+r.URL.Path, http.StatusInternalServerError)
+	})
+
+	sc := slackclient.New(slackclient.Credentials{Token: "mock-token"}) //nolint:gosec // mock token in test
+	sc.LazyPublicChannels = true
+
+	err := sc.Login()
+	if err != nil {
+		t.Fatalf("slackclient Login failed: %v", err)
+	}
+
+	t.Cleanup(func() {
+		_ = sc.Logout()
+	})
+
+	sc.UpdateUser(slack.User{ID: "U_ME", Name: "me"})
+	sc.UpdateUser(slack.User{ID: "U_ALICE", Name: "alice"})
+
+	evCh := make(chan *bridge.Event, 4)
+
+	s, err := newTestSlackBridge(loadTestSlackConfig(t, "EnableTyping = true\n"), sc, evCh)
+	if err != nil {
+		t.Fatalf("newTestSlackBridge: %v", err)
+	}
+
+	s.connected.Store(true)
+
+	// Uncached typing user is dropped with zero RPCs; cached DM typing emits with zero RPCs.
+	s.handleSlackTyping(t.Context(), &slack.UserTypingEvent{User: "U_UNCACHED", Channel: "C12345678"})
+	assert.Empty(t, evCh)
+
+	s.handleSlackTyping(t.Context(), &slack.UserTypingEvent{User: "U_ALICE", Channel: "D12345678"})
+
+	ev := <-evCh
+	typEv, ok := ev.Data.(*bridge.TypingEvent)
+	assert.True(t, ok)
+	assert.Equal(t, "D", typEv.ChannelType)
+	assert.Equal(t, "alice", typEv.Sender.Nick)
+	assert.Equal(t, "me", typEv.Receiver.Nick)
+
+	// Uncached DM peer lookup and SendTyping targets must never trigger REST RPCs.
+	_, ok = s.GetDMOtherUserID("D_UNCACHED1", "U_ME")
+	assert.False(t, ok)
+
+	_, _, ok = s.GetDMUserIDs("D_UNCACHED1")
+	assert.False(t, ok)
+
+	s.SendTyping(t.Context(), "#uncached-chan")
+	s.SendTyping(t.Context(), "uncached-user")
+	s.SendTyping(t.Context(), "alice") // cached user without cached DM channel must not call conversations.open
+
+	assert.Zero(t, rpcHits.Load())
+
+	// getCachedPost, resolveThreadRoot, and GetPost use single-page GetConversationReply (limit=1).
+	cp, found := s.getCachedPost(t.Context(), "C12345678", "1700000001.000100")
+	assert.True(t, found)
+	assert.Equal(t, "parent body", cp.message)
+	assert.Equal(t, "1700000000.000100", cp.rootTS)
+	assert.Equal(t, int32(1), repliesHits.Load())
+	assert.Equal(t, "1", repliesLimit.Load())
+
+	s.msgThreadRootCache.Purge()
+	rootTS := s.resolveThreadRoot(t.Context(), "C12345678", "1700000001.000100")
+	assert.Equal(t, "1700000000.000100", rootTS)
+	assert.Equal(t, int32(2), repliesHits.Load())
+	assert.Equal(t, "1", repliesLimit.Load())
+
+	s.msgParentCache.Purge()
+	s.msgThreadRootCache.Purge()
+
+	quoted, err := s.GetPost(t.Context(), "C12345678", encodeSlackID("C12345678", "1700000001.000100"))
+	if err != nil {
+		t.Fatalf("GetPost failed: %v", err)
+	}
+
+	assert.NotNil(t, quoted)
+	assert.Equal(t, "parent body", quoted.Text)
+	assert.Equal(t, int32(3), repliesHits.Load())
+	assert.Equal(t, "1", repliesLimit.Load())
+
+	// resolveThreadRoot with nil sc safely returns ts.
+	nilBridge := &Slack{}
+	assert.Equal(t, "1700000001.000100", nilBridge.resolveThreadRoot(t.Context(), "C12345678", "1700000001.000100"))
+
+	// Cached SendTyping target resolution works for #channel, @@postID, and cached DM user with zero RPCs.
+	sc.UpdateChannel("C12345678", "general")
+	sc.SetDMChannelOpen("DDM_ALICE1", "U_ALICE")
+	assert.Equal(t, "C12345678", s.resolveCachedTypingChannelID("#general"))
+	assert.Equal(t, "C12345678", s.resolveCachedTypingChannelID("@@"+encodeSlackID("C12345678", "1700000001.000100")))
+	assert.Equal(t, "DDM_ALICE1", s.resolveCachedTypingChannelID("alice"))
+	assert.Zero(t, rpcHits.Load())
+}
+
+func TestSlackPart1ModifyPostDeleteEditAndLastSentHygiene(t *testing.T) {
+	startMockSlackServer(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+
+		switch r.URL.Path {
+		case "/chat.delete":
+			_, _ = w.Write([]byte(`{"ok":true,"channel":"C12345678","ts":"1700000000.000100"}`))
+		case "/chat.update":
+			_, _ = w.Write([]byte(`{"ok":true,"channel":"C12345678","ts":"1700000000.000200"}`))
+		default:
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		}
+	})
+
+	sc := slackclient.New(slackclient.Credentials{Token: "mock-token"}) //nolint:gosec // mock token in test
+	sc.LazyPublicChannels = true
+
+	err := sc.Login()
+	if err != nil {
+		t.Fatalf("slackclient Login failed: %v", err)
+	}
+
+	t.Cleanup(func() {
+		_ = sc.Logout()
+	})
+
+	sc.UpdateUser(slack.User{ID: "U_ME", Name: "me"})
+	sc.UpdateUser(slack.User{ID: "U_ALICE", Name: "alice"})
+	sc.UpdateChannel("C12345678", "general")
+
+	evCh := make(chan *bridge.Event, 8)
+
+	s, err := newTestSlackBridge(loadTestSlackConfig(t, "[slack]\nDisableShowOwnModified = true\n"), sc, evCh)
+	if err != nil {
+		t.Fatalf("newTestSlackBridge: %v", err)
+	}
+
+	s.msgLastSentCache, err = lru.New[string, slackLastSentEntry](16)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	me := &bridge.UserInfo{Nick: "me", User: "U_ME", Me: true}
+	delTS := "1700000000.000100"
+	delID := encodeSlackID("C12345678", delTS)
+	s.cachePost("C12345678", delTS, delTS, me, "secret msg")
+	s.recordSent(t.Context(), "C12345678", delID, "", "", "secret msg")
+
+	// ModifyPost delete evicts LASTSENT immediately but keeps msgParentCache until RTM message_deleted arrives.
+	err = s.ModifyPost(t.Context(), delID, "")
+	if err != nil {
+		t.Fatalf("ModifyPost delete failed: %v", err)
+	}
+
+	assert.False(t, s.msgLastSentCache.Contains(delID))
+	assert.True(t, s.msgParentCache.Contains(delID))
+
+	// When RTM message_deleted arrives without PreviousMessage, cached sender attributes ghost.Me == true
+	// so DisableShowOwnModified suppresses the echo and then evicts msgParentCache.
+	s.handleSlackMessageDeleted(t.Context(), &slack.MessageEvent{
+		Msg: slack.Msg{
+			Channel:          "C12345678",
+			SubType:          subTypeMessageDeleted,
+			DeletedTimestamp: delTS,
+		},
+	})
+	assert.Empty(t, evCh)
+	assert.False(t, s.msgParentCache.Contains(delID))
+
+	// ModifyPost edit updates existing LASTSENT entry.
+	editTS := "1700000000.000200"
+	editID := encodeSlackID("C12345678", editTS)
+	s.cachePost("C12345678", editTS, editTS, me, "before edit")
+	s.recordSent(t.Context(), "C12345678", editID, "", "", "before edit")
+
+	err = s.ModifyPost(t.Context(), editID, "after edit")
+	if err != nil {
+		t.Fatalf("ModifyPost edit failed: %v", err)
+	}
+
+	gotEntry, ok := s.msgLastSentCache.Get(editID)
+	assert.True(t, ok)
+	assert.Contains(t, gotEntry.summary, "after edit")
+
+	// RTM message_changed under DisableShowOwnModified also refreshes existing LASTSENT entry.
+	s.handleSlackActionPost(t.Context(), &slack.MessageEvent{
+		Msg: slack.Msg{
+			Channel: "C12345678",
+			SubType: subTypeMessageChanged,
+		},
+		SubMessage: &slack.Msg{
+			User:      "U_ME",
+			Timestamp: editTS,
+			Text:      "edited from phone",
+		},
+	})
+	assert.Empty(t, evCh)
+
+	gotEntry, ok = s.msgLastSentCache.Get(editID)
+	assert.True(t, ok)
+	assert.Contains(t, gotEntry.summary, "edited from phone")
+
+	// Foreign user editing a reply in a thread whose root is in LASTSENT must NOT overwrite LASTSENT.
+	rootTS := "1700000000.000300"
+	rootID := encodeSlackID("C12345678", rootTS)
+	reply1TS := "1700000000.000301"
+	reply1ID := encodeSlackID("C12345678", reply1TS)
+	reply2TS := "1700000000.000302"
+	reply2ID := encodeSlackID("C12345678", reply2TS)
+	aliceReplyTS := "1700000000.000303"
+
+	s.cachePost("C12345678", rootTS, rootTS, me, "thread root")
+	s.cachePost("C12345678", reply1TS, rootTS, me, "my first reply")
+	s.cachePost("C12345678", reply2TS, rootTS, me, "my second reply")
+	s.recordSent(t.Context(), "C12345678", reply2ID, rootTS, rootID, "my second reply")
+
+	s.handleSlackActionPost(t.Context(), &slack.MessageEvent{
+		Msg: slack.Msg{
+			Channel: "C12345678",
+			SubType: subTypeMessageChanged,
+		},
+		SubMessage: &slack.Msg{
+			User:            "U_ALICE",
+			Timestamp:       aliceReplyTS,
+			ThreadTimestamp: rootTS,
+			Text:            "alice edited reply",
+		},
+	})
+	<-evCh
+
+	gotEntry, ok = s.msgLastSentCache.Get(rootID)
+	assert.True(t, ok)
+	assert.Equal(t, reply2ID, gotEntry.msgID)
+	assert.Contains(t, gotEntry.summary, "my second reply")
+
+	// Editing an own reply still updates LASTSENT even after msgParentCache eviction via msgThreadRootCache.
+	s.msgParentCache.Remove(reply2ID)
+
+	err = s.ModifyPost(t.Context(), reply2ID, "my second reply edited")
+	if err != nil {
+		t.Fatalf("ModifyPost reply edit failed: %v", err)
+	}
+
+	gotEntry, ok = s.msgLastSentCache.Get(rootID)
+	assert.True(t, ok)
+	assert.Contains(t, gotEntry.summary, "my second reply edited")
+
+	// Deleting an older reply does NOT evict the newer reply's LASTSENT entry.
+	err = s.ModifyPost(t.Context(), reply1ID, "")
+	if err != nil {
+		t.Fatalf("ModifyPost older reply delete failed: %v", err)
+	}
+
+	assert.True(t, s.msgLastSentCache.Contains(rootID))
+
+	// Deleting the active last-sent reply evicts the parentID LASTSENT entry.
+	err = s.ModifyPost(t.Context(), reply2ID, "")
+	if err != nil {
+		t.Fatalf("ModifyPost active reply delete failed: %v", err)
+	}
+
+	assert.False(t, s.msgLastSentCache.Contains(rootID))
+}
+
+func TestSlackPart1LifecycleConnectedInvalidAuthDedupLogoutPurgeAndSerializedOnConnect(t *testing.T) {
+	var (
+		wsErrCalls    atomic.Int32
+		activeConnect atomic.Int32
+		maxConcurrent atomic.Int32
+		totalConnects atomic.Int32
+		firstEntered  = make(chan struct{})
+		releaseFirst  = make(chan struct{})
+	)
+
+	sc := slackclient.New(slackclient.Credentials{})
+	evCh := make(chan *bridge.Event, 4)
+	threadRootCache, _ := lru.New[string, string](16)
+	parentCache, _ := lru.New[string, slackCachedPost](16)
+	lastSentCache, _ := lru.New[string, slackLastSentEntry](16)
+	typingCache, _ := lru.New[string, int64](16)
+
+	wsCtx, wsCancel := context.WithCancel(t.Context())
+	defer wsCancel()
+
+	s := &Slack{
+		sc:                 sc,
+		cfg:                loadTestSlackConfig(t, "[slack]\n"),
+		eventChan:          evCh,
+		done:               make(chan struct{}),
+		wsCtx:              wsCtx,
+		wsCancel:           wsCancel,
+		userByNick:         map[string]string{"alice": "U1"},
+		nickByUser:         map[string]string{"U1": "alice"},
+		msgThreadRootCache: threadRootCache,
+		msgParentCache:     parentCache,
+		msgLastSentCache:   lastSentCache,
+		lastTypingSent:     typingCache,
+		onWsError:          func(error) { wsErrCalls.Add(1) },
+		onConnect: func() {
+			cur := activeConnect.Add(1)
+
+			for {
+				prev := maxConcurrent.Load()
+				if cur <= prev || maxConcurrent.CompareAndSwap(prev, cur) {
+					break
+				}
+			}
+
+			n := totalConnects.Add(1)
+			if n == 1 {
+				close(firstEntered)
+				<-releaseFirst
+			}
+
+			activeConnect.Add(-1)
+		},
+	}
+
+	// Connected requires non-nil sc and sc.Connected() as well as bridge flags.
+	nilSC := &Slack{}
+	nilSC.connected.Store(true)
+	assert.False(t, nilSC.Connected())
+
+	s.connected.Store(true)
+	assert.False(t, s.Connected())
+
+	// Overlapping triggerOnConnect calls are serialized and coalesced into one rerun.
+	s.triggerOnConnect(wsCtx, false)
+	<-firstEntered
+	s.triggerOnConnect(wsCtx, false)
+	s.triggerOnConnect(wsCtx, false)
+	close(releaseFirst)
+
+	assert.Eventually(t, func() bool {
+		return totalConnects.Load() == 2 && activeConnect.Load() == 0
+	}, 2*time.Second, 5*time.Millisecond)
+	assert.Equal(t, int32(1), maxConcurrent.Load())
+
+	// Duplicate handleSlackInvalidAuth calls only fire onWsError once.
+	s.handleSlackInvalidAuth()
+	s.handleSlackInvalidAuth()
+	assert.Equal(t, int32(1), wsErrCalls.Load())
+	assert.False(t, s.Connected())
+
+	// Logout purges all session caches and blocks subsequent sendEvent.
+	s.msgThreadRootCache.Add("k1", "v1")
+	s.msgParentCache.Add("k1", slackCachedPost{message: "m"})
+	s.msgLastSentCache.Add("k1", slackLastSentEntry{msgID: "k1", summary: "s"})
+	s.lastTypingSent.Add("#general", 100)
+
+	err := s.Logout(t.Context())
+	if err != nil {
+		t.Fatalf("Logout failed: %v", err)
+	}
+
+	assert.True(t, s.loggedOut.Load())
+	assert.Zero(t, s.msgThreadRootCache.Len())
+	assert.Zero(t, s.msgParentCache.Len())
+	assert.Zero(t, s.msgLastSentCache.Len())
+	assert.Zero(t, s.lastTypingSent.Len())
+	assert.Empty(t, s.userByNick)
+	assert.Empty(t, s.nickByUser)
+
+	// Drain LogoutEvent and verify post-logout sendEvent is dropped.
+	<-evCh
+	s.sendEvent(&bridge.Event{Type: "channel_message"})
+	assert.Empty(t, evCh)
+}
+
+func TestSlackLogoutDoesNotDeadlockWhileOnConnectBlocksOnReadiness(t *testing.T) {
+	entered := make(chan struct{})
+	releaseOnConnect := make(chan struct{})
+	onConnectDone := make(chan struct{})
+
+	wsCtx, wsCancel := context.WithCancel(t.Context())
+	defer wsCancel()
+
+	s := &Slack{
+		sc:       slackclient.New(slackclient.Credentials{}),
+		cfg:      loadTestSlackConfig(t, "[slack]\n"),
+		done:     make(chan struct{}),
+		wsCtx:    wsCtx,
+		wsCancel: wsCancel,
+		onConnect: func() {
+			defer close(onConnectDone)
+
+			close(entered)
+			<-releaseOnConnect
+		},
+	}
+
+	s.triggerOnConnect(wsCtx, false)
+	<-entered
+
+	logoutDone := make(chan error, 1)
+
+	go func() {
+		logoutDone <- s.Logout(t.Context())
+	}()
+
+	select {
+	case err := <-logoutDone:
+		if err != nil {
+			t.Fatalf("Logout failed: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		close(releaseOnConnect)
+		t.Fatal("Logout deadlocked while onConnect was waiting for external login readiness")
+	}
+
+	close(releaseOnConnect)
+	<-onConnectDone
+}
+
+func TestSlackReconnectRefreshWithholdsOnConnectUntilDeferredRetrySucceeds(t *testing.T) {
+	origBackoff := slackReconnectRefreshBackoff
+	origDeferred := slackReconnectDeferredRetry
+	slackReconnectRefreshBackoff = time.Millisecond
+	slackReconnectDeferredRetry = 5 * time.Millisecond
+
+	t.Cleanup(func() {
+		slackReconnectRefreshBackoff = origBackoff
+		slackReconnectDeferredRetry = origDeferred
+	})
+
+	var (
+		refreshHits  atomic.Int32
+		onConnectHit atomic.Int32
+	)
+
+	startMockSlackServer(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+
+		if r.URL.Path == "/users.conversations" {
+			n := refreshHits.Add(1)
+			if n <= slackReconnectRefreshAttempts {
+				_, _ = w.Write([]byte(`{"ok":false,"error":"internal_error"}`))
+
+				return
+			}
+
+			_, _ = w.Write([]byte(`{"ok":true,"channels":[{"id":"C12345678","name":"general","is_member":true}]}`))
+
+			return
+		}
+
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	})
+
+	sc := slackclient.New(slackclient.Credentials{Token: "mock-token"}) //nolint:gosec // mock token in test
+	sc.LazyPublicChannels = true
+
+	err := sc.Login()
+	if err != nil {
+		t.Fatalf("slackclient Login failed: %v", err)
+	}
+
+	t.Cleanup(func() {
+		_ = sc.Logout()
+	})
+
+	wsCtx, wsCancel := context.WithCancel(t.Context())
+	defer wsCancel()
+
+	s := &Slack{
+		sc:       sc,
+		cfg:      loadTestSlackConfig(t, "[slack]\n"),
+		done:     make(chan struct{}),
+		wsCtx:    wsCtx,
+		wsCancel: wsCancel,
+		onConnect: func() {
+			onConnectHit.Add(1)
+		},
+	}
+
+	s.triggerOnConnect(wsCtx, true)
+
+	assert.Eventually(t, func() bool {
+		return onConnectHit.Load() == 1
+	}, 2*time.Second, 5*time.Millisecond)
+	assert.Equal(t, int32(slackReconnectRefreshAttempts+1), refreshHits.Load())
+
+	err = s.Logout(t.Context())
+	if err != nil {
+		t.Fatalf("Logout failed: %v", err)
+	}
+}
+
+func TestSlackAbortStartupBlocksLateOnUsersLoaded(t *testing.T) {
+	wsCtx, wsCancel := context.WithCancel(t.Context())
+
+	evCh := make(chan *bridge.Event) // unbuffered: would block forever if done were left open
+	s := &Slack{
+		eventChan: evCh,
+		done:      make(chan struct{}),
+		wsCtx:     wsCtx,
+		wsCancel:  wsCancel,
+	}
+
+	sc := slackclient.New(slackclient.Credentials{})
+	s.abortStartup(sc, wsCancel)
+
+	assert.True(t, s.loggedOut.Load())
+
+	select {
+	case <-s.done:
+	default:
+		t.Fatal("expected abortStartup to close s.done")
+	}
+
+	// Late onUsersLoaded callback must be a no-op without emitting or blocking.
+	s.onUsersLoaded()
+	assert.False(t, s.UsersReady())
 }

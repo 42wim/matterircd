@@ -33,6 +33,9 @@ const (
 	slackTypingCacheSize     = 512
 	slackLastSentSummaryLen  = 90
 
+	slackReconnectRefreshAttempts  = 3
+	slackReconnectDeferredAttempts = 3
+
 	slackbotUserID        = "USLACKBOT"
 	subTypeBotMessage     = "bot_message"
 	subTypeMessageChanged = "message_changed"
@@ -51,33 +54,51 @@ type slackCachedPost struct {
 	message string
 }
 
+type slackLastSentEntry struct {
+	msgID   string
+	summary string
+}
+
+var (
+	slackReconnectRefreshBackoff = 500 * time.Millisecond
+	slackReconnectDeferredRetry  = 15 * time.Second
+)
+
 type Slack struct {
 	sync.RWMutex
 
-	sc                   *slackclient.Client
-	connected            atomic.Bool
-	loggedOut            atomic.Bool
-	authExpired          atomic.Bool
-	usersReady           atomic.Bool
-	credentials          bridge.Credentials
-	eventChan            chan *bridge.Event
-	done                 chan struct{}
-	onConnect            func()
-	onWsError            func(error)
-	wasDisconnected      atomic.Bool
-	disconnectedAt       atomic.Int64
-	unregisterReloadHook func()
-	logoutOnce           sync.Once
-	workerMu             sync.Mutex
-	wg                   sync.WaitGroup
-	wsCancel             context.CancelFunc
-	userByNick           map[string]string
-	nickByUser           map[string]string
-	msgThreadRootCache   *lru.Cache[string, string]
-	msgParentCache       *lru.Cache[string, slackCachedPost]
-	msgLastSentCache     *lru.Cache[string, string]
-	typingMu             sync.Mutex
-	lastTypingSent       *lru.Cache[string, int64]
+	sc                      *slackclient.Client
+	connected               atomic.Bool
+	loggedOut               atomic.Bool
+	authExpired             atomic.Bool
+	usersReady              atomic.Bool
+	credentials             bridge.Credentials
+	eventChan               chan *bridge.Event
+	done                    chan struct{}
+	closeDoneOnce           sync.Once
+	onConnect               func()
+	onWsError               func(error)
+	wasDisconnected         atomic.Bool
+	disconnectedAt          atomic.Int64
+	unregisterReloadHook    func()
+	logoutOnce              sync.Once
+	workerMu                sync.Mutex
+	wg                      sync.WaitGroup
+	wsCtx                   context.Context //nolint:containedctx // Session context canceled on Logout.
+	wsCancel                context.CancelFunc
+	onConnectMu             sync.Mutex
+	onConnectRunning        bool
+	onConnectPending        bool
+	onConnectPendingRefresh bool
+	reconnectRetryScheduled atomic.Bool
+	reconnectRefreshGen     atomic.Uint64
+	userByNick              map[string]string
+	nickByUser              map[string]string
+	msgThreadRootCache      *lru.Cache[string, string]
+	msgParentCache          *lru.Cache[string, slackCachedPost]
+	msgLastSentCache        *lru.Cache[string, slackLastSentEntry]
+	typingMu                sync.Mutex
+	lastTypingSent          *lru.Cache[string, int64]
 
 	cfg *config.Config
 }
@@ -103,7 +124,7 @@ func newLogger() *logrus.Entry {
 func New(ctx context.Context, cfg *config.Config, cred bridge.Credentials, eventChan chan *bridge.Event, onConnect func(), onWsError ...func(error)) (bridge.Bridger, error) {
 	threadRootCache, _ := lru.New[string, string](slackThreadRootCacheSize)
 	parentCache, _ := lru.New[string, slackCachedPost](slackParentCacheSize)
-	lastSentCache, _ := lru.New[string, string](slackLastSentCacheSize)
+	lastSentCache, _ := lru.New[string, slackLastSentEntry](slackLastSentCacheSize)
 	typingCache, _ := lru.New[string, int64](slackTypingCacheSize)
 
 	var wsErrFn func(error)
@@ -194,7 +215,7 @@ func isSlackIDWithPrefix(id string, prefixes ...byte) bool {
 }
 
 func (s *Slack) sendEvent(ev *bridge.Event) {
-	if s.eventChan == nil || ev == nil {
+	if s.eventChan == nil || ev == nil || s.loggedOut.Load() {
 		return
 	}
 
@@ -272,23 +293,29 @@ func (s *Slack) logout(ctx context.Context) {
 	}
 
 	s.sendLogoutEvent(ctx)
-
-	if s.done != nil {
-		close(s.done)
-	}
+	s.closeDone()
 
 	if s.wsCancel != nil {
 		s.wsCancel()
 	}
 
 	if sc := s.sc; sc != nil {
-		go func() {
-			_ = sc.Logout()
-		}()
+		_ = sc.Logout()
 	}
 
 	s.wg.Wait()
+	s.purgeSessionCaches()
+}
 
+func (s *Slack) closeDone() {
+	s.closeDoneOnce.Do(func() {
+		if s.done != nil {
+			close(s.done)
+		}
+	})
+}
+
+func (s *Slack) purgeSessionCaches() {
 	s.Lock()
 	clear(s.userByNick)
 	clear(s.nickByUser)
@@ -299,6 +326,18 @@ func (s *Slack) logout(ctx context.Context) {
 		s.lastTypingSent.Purge()
 	}
 	s.typingMu.Unlock()
+
+	if s.msgThreadRootCache != nil {
+		s.msgThreadRootCache.Purge()
+	}
+
+	if s.msgParentCache != nil {
+		s.msgParentCache.Purge()
+	}
+
+	if s.msgLastSentCache != nil {
+		s.msgLastSentCache.Purge()
+	}
 }
 
 // sendLogoutEvent tells the event loop that we're done. The loop may never have started, or
@@ -611,7 +650,7 @@ func (s *Slack) GetDMOtherUserID(channelName, myUserID string) (string, bool) {
 		return "", false
 	}
 
-	return s.sc.GetDMOtherUserID(channelName, myUserID)
+	return s.sc.GetCachedDMOtherUserID(channelName, myUserID)
 }
 
 func (s *Slack) GetUsers() []*bridge.UserInfo {
@@ -651,8 +690,16 @@ func slackChannelToInfo(teamID string, ch *slack.Channel) *bridge.ChannelInfo {
 	}
 }
 
+func (s *Slack) sessionCtx() context.Context {
+	if s.wsCtx != nil {
+		return s.wsCtx
+	}
+
+	return context.Background()
+}
+
 func (s *Slack) GetChannels() []*bridge.ChannelInfo {
-	rawChannels := s.sc.GetChannels()
+	rawChannels := s.sc.GetChannelsContext(s.sessionCtx())
 	channels := make([]*bridge.ChannelInfo, 0, len(rawChannels))
 	teamID := s.sc.TeamID()
 
@@ -783,7 +830,7 @@ func (s *Slack) GetUserCount() int {
 }
 
 func (s *Slack) GetMe() *bridge.UserInfo {
-	return s.createUser(s.sc.GetMe())
+	return s.getMeContext(s.sessionCtx())
 }
 
 func (s *Slack) getMeContext(ctx context.Context) *bridge.UserInfo {
@@ -1111,6 +1158,18 @@ func (s *Slack) evictCachedPost(channelID, ts string) {
 	}
 }
 
+func withSlackEventLookupTimeout(ctx context.Context) (context.Context, context.CancelFunc) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	if _, hasDeadline := ctx.Deadline(); hasDeadline {
+		return ctx, func() {}
+	}
+
+	return context.WithTimeout(ctx, slackEventLookupTimeout)
+}
+
 func (s *Slack) getCachedPost(ctx context.Context, channelID, ts string) (slackCachedPost, bool) {
 	if cp, ok := s.getCachedPostOnly(channelID, ts); ok {
 		return cp, true
@@ -1120,12 +1179,14 @@ func (s *Slack) getCachedPost(ctx context.Context, channelID, ts string) (slackC
 		return slackCachedPost{}, false
 	}
 
-	msgs, err := s.sc.GetConversationReplies(ctx, channelID, ts)
-	if err != nil || len(msgs) == 0 {
+	lookupCtx, cancel := withSlackEventLookupTimeout(ctx)
+	defer cancel()
+
+	m, err := s.sc.GetConversationReply(lookupCtx, channelID, ts)
+	if err != nil || m == nil {
 		return slackCachedPost{}, false
 	}
 
-	m := msgs[0]
 	rootTS := m.Timestamp
 
 	if m.ThreadTimestamp != "" {
@@ -1136,10 +1197,10 @@ func (s *Slack) getCachedPost(ctx context.Context, channelID, ts string) (slackC
 	shortFieldMaxLen, omitFieldTitles := s.attachmentFormattingOpts()
 
 	if rawText, ok := formatSlackMsgOpts(&m.Msg, shortFieldMaxLen, omitFieldTitles); ok {
-		cleanMsg = s.cleanupMessage(ctx, rawText)
+		cleanMsg = s.cleanupMessage(lookupCtx, rawText)
 	}
 
-	ghost := s.msgAuthorGhost(ctx, &m.Msg)
+	ghost := s.msgAuthorGhost(lookupCtx, &m.Msg)
 	s.cachePost(channelID, ts, rootTS, ghost, cleanMsg)
 
 	return slackCachedPost{
@@ -1217,14 +1278,21 @@ func (s *Slack) resolveThreadRoot(ctx context.Context, channelID, ts string) str
 		}
 	}
 
-	msgs, err := s.sc.GetConversationReplies(ctx, channelID, ts)
-	if err != nil || len(msgs) == 0 {
+	if s.sc == nil {
+		return ts
+	}
+
+	lookupCtx, cancel := withSlackEventLookupTimeout(ctx)
+	defer cancel()
+
+	m, err := s.sc.GetConversationReply(lookupCtx, channelID, ts)
+	if err != nil || m == nil {
 		return ts
 	}
 
 	rootTS := ts
-	if msgs[0].ThreadTimestamp != "" {
-		rootTS = msgs[0].ThreadTimestamp
+	if m.ThreadTimestamp != "" {
+		rootTS = m.ThreadTimestamp
 	}
 
 	s.cacheThreadRoot(channelID, ts, rootTS)
@@ -1383,24 +1451,29 @@ func (s *Slack) GetPost(ctx context.Context, _, postID string) (*bridge.QuotedPo
 	}
 
 	lookupTS := s.cachedThreadRootTS(channelID, ts)
+	if lookupTS == ts {
+		m, err := s.sc.GetConversationReply(ctx, channelID, ts)
+		if err != nil {
+			return nil, err
+		}
+
+		if m == nil {
+			return nil, errors.New("post not found: " + postID)
+		}
+
+		if quoted := s.findQuotedPost(ctx, channelID, postID, ts, []slack.Message{*m}); quoted != nil {
+			return quoted, nil
+		}
+
+		if m.ThreadTimestamp == "" || m.ThreadTimestamp == ts {
+			return nil, errors.New("post not found: " + postID)
+		}
+
+		lookupTS = m.ThreadTimestamp
+		s.cacheThreadRoot(channelID, ts, lookupTS)
+	}
 
 	msgs, err := s.sc.GetConversationReplies(ctx, channelID, lookupTS)
-	if err != nil {
-		return nil, err
-	}
-
-	if quoted := s.findQuotedPost(ctx, channelID, postID, ts, msgs); quoted != nil {
-		return quoted, nil
-	}
-
-	if lookupTS != ts || len(msgs) == 0 || msgs[0].ThreadTimestamp == "" || msgs[0].ThreadTimestamp == ts {
-		return nil, errors.New("post not found: " + postID)
-	}
-
-	rootTS := msgs[0].ThreadTimestamp
-	s.cacheThreadRoot(channelID, ts, rootTS)
-
-	msgs, err = s.sc.GetConversationReplies(ctx, channelID, rootTS)
 	if err != nil {
 		return nil, err
 	}
@@ -1506,7 +1579,9 @@ func (s *Slack) loginToSlack(ctx context.Context, ourlog *logrus.Logger) (*slack
 		MFAToken: s.credentials.MFAToken,
 	})
 	sc.LazyPublicChannels = true
+	sc.SkipTLSVerify = rc.Slack.SkipTLSVerify
 	sc.Timeout = rc.ClientTimeout
+	sc.UserAgent = config.UserAgent
 
 	// Configure logging before Login() and launching handleSlack so log level
 	// writes never race with concurrent client goroutines.
@@ -1537,11 +1612,19 @@ func (s *Slack) loginToSlack(ctx context.Context, ourlog *logrus.Logger) (*slack
 	}
 
 	wsCtx, wsCancel := context.WithCancel(ctx)
+	s.wsCtx = wsCtx
 	s.wsCancel = wsCancel
 
 	// Prefetch workspace users with a short inline wait budget so small
 	// workspaces finish before onConnect while large ones do not stall login.
 	sc.StartUserPrefetch(wsCtx, slackUserPrefetchWait, s.onUsersLoaded)
+
+	ctxErr := ctx.Err()
+	if ctxErr != nil || s.loggedOut.Load() {
+		s.abortStartup(sc, wsCancel)
+
+		return nil, cmp.Or(ctxErr, context.Canceled)
+	}
 
 	s.connected.Store(true)
 
@@ -1549,19 +1632,30 @@ func (s *Slack) loginToSlack(ctx context.Context, ourlog *logrus.Logger) (*slack
 		s.handleSlack(wsCtx)
 	})
 
-	if s.onConnect != nil {
-		go s.onConnect()
-	}
+	s.triggerOnConnect(wsCtx, false)
 
 	return s.sc, nil
 }
 
-func (s *Slack) goTracked(fn func()) {
+func (s *Slack) abortStartup(sc *slackclient.Client, wsCancel context.CancelFunc) {
+	s.loggedOut.Store(true)
+	s.closeDone()
+	wsCancel()
+
+	if s.unregisterReloadHook != nil {
+		s.unregisterReloadHook()
+		s.unregisterReloadHook = nil
+	}
+
+	_ = sc.Logout()
+}
+
+func (s *Slack) goTracked(fn func()) bool {
 	s.workerMu.Lock()
 	if s.loggedOut.Load() {
 		s.workerMu.Unlock()
 
-		return
+		return false
 	}
 
 	s.wg.Add(1)
@@ -1572,6 +1666,8 @@ func (s *Slack) goTracked(fn func()) {
 
 		fn()
 	}()
+
+	return true
 }
 
 func (s *Slack) cachedNickForUser(userID string) string {
@@ -1979,8 +2075,192 @@ func (s *Slack) handleSlackConnected(ctx context.Context) {
 		}
 	}
 
-	if !s.loggedOut.Load() && s.onConnect != nil {
-		go s.onConnect()
+	s.triggerOnConnect(ctx, true)
+}
+
+func (s *Slack) triggerOnConnect(ctx context.Context, refreshChannels bool) {
+	if s.onConnect == nil || s.loggedOut.Load() || s.authExpired.Load() {
+		return
+	}
+
+	s.onConnectMu.Lock()
+	if s.onConnectRunning {
+		s.onConnectPending = true
+		s.onConnectPendingRefresh = s.onConnectPendingRefresh || refreshChannels
+		s.onConnectMu.Unlock()
+
+		return
+	}
+
+	s.onConnectRunning = true
+	s.onConnectMu.Unlock()
+
+	// Do not track runOnConnectLoop in s.wg: s.onConnect belongs to mm-go-irckit's
+	// lifecycle (u.sessionWg) and can block on login readiness before br.Logout()
+	// returns on abort, which would deadlock s.wg.Wait().
+	go s.runOnConnectLoop(ctx, refreshChannels)
+}
+
+func (s *Slack) clearOnConnectState() {
+	s.onConnectMu.Lock()
+	s.onConnectRunning = false
+	s.onConnectPending = false
+	s.onConnectPendingRefresh = false
+	s.onConnectMu.Unlock()
+}
+
+func (s *Slack) consumePendingOnConnect(ctx context.Context, refreshChannels *bool) bool {
+	s.onConnectMu.Lock()
+	if !s.onConnectPending || ctx.Err() != nil || s.loggedOut.Load() || s.authExpired.Load() {
+		s.onConnectRunning = false
+		s.onConnectPending = false
+		s.onConnectPendingRefresh = false
+		s.onConnectMu.Unlock()
+
+		return false
+	}
+
+	*refreshChannels = s.onConnectPendingRefresh
+	s.onConnectPending = false
+	s.onConnectPendingRefresh = false
+	s.onConnectMu.Unlock()
+
+	return true
+}
+
+func (s *Slack) runOnConnectLoop(ctx context.Context, refreshChannels bool) {
+	for {
+		if ctx.Err() != nil || s.loggedOut.Load() || s.authExpired.Load() {
+			s.clearOnConnectState()
+
+			return
+		}
+
+		runConnect := true
+
+		if refreshChannels {
+			if s.refreshChannelsOnReconnect(ctx) {
+				s.reconnectRefreshGen.Add(1)
+			} else {
+				s.scheduleReconnectRefreshRetry(ctx, s.reconnectRefreshGen.Load())
+
+				runConnect = false
+			}
+		}
+
+		if runConnect && ctx.Err() == nil && !s.loggedOut.Load() && !s.authExpired.Load() {
+			s.onConnect()
+		}
+
+		if !s.consumePendingOnConnect(ctx, &refreshChannels) {
+			return
+		}
+	}
+}
+
+func (s *Slack) refreshChannelsOnReconnect(ctx context.Context) bool {
+	if s.sc == nil {
+		return true
+	}
+
+	delay := slackReconnectRefreshBackoff
+
+	for attempt := 1; attempt <= slackReconnectRefreshAttempts; attempt++ {
+		if ctx.Err() != nil || s.loggedOut.Load() || s.authExpired.Load() {
+			return false
+		}
+
+		_, err := s.sc.RefreshConversationsContext(ctx)
+		if err == nil {
+			return true
+		}
+
+		if logger != nil {
+			logger.Warnf("slack: reconnect channel refresh attempt %d/%d failed: %v", attempt, slackReconnectRefreshAttempts, err)
+		}
+
+		if attempt == slackReconnectRefreshAttempts {
+			s.sc.InvalidateChannels()
+
+			return false
+		}
+
+		timer := time.NewTimer(delay)
+		select {
+		case <-timer.C:
+		case <-ctx.Done():
+			timer.Stop()
+
+			return false
+		case <-s.done:
+			timer.Stop()
+
+			return false
+		}
+
+		delay *= 2
+	}
+
+	return false
+}
+
+func (s *Slack) scheduleReconnectRefreshRetry(ctx context.Context, startGen uint64) {
+	if s.sc == nil || ctx.Err() != nil || s.loggedOut.Load() || s.authExpired.Load() {
+		return
+	}
+
+	if !s.reconnectRetryScheduled.CompareAndSwap(false, true) {
+		return
+	}
+
+	started := s.goTracked(func() {
+		defer s.reconnectRetryScheduled.Store(false)
+
+		s.runDeferredReconnectRefresh(ctx, startGen)
+	})
+	if !started {
+		s.reconnectRetryScheduled.Store(false)
+	}
+}
+
+func (s *Slack) runDeferredReconnectRefresh(ctx context.Context, startGen uint64) {
+	delay := slackReconnectDeferredRetry
+
+	for attempt := 1; attempt <= slackReconnectDeferredAttempts; attempt++ {
+		timer := time.NewTimer(delay)
+		select {
+		case <-timer.C:
+		case <-ctx.Done():
+			timer.Stop()
+
+			return
+		case <-s.done:
+			timer.Stop()
+
+			return
+		}
+
+		if ctx.Err() != nil || s.loggedOut.Load() || s.authExpired.Load() || s.reconnectRefreshGen.Load() != startGen {
+			return
+		}
+
+		_, err := s.sc.RefreshConversationsContext(ctx)
+		if err == nil {
+			s.reconnectRefreshGen.Add(1)
+			s.triggerOnConnect(ctx, false)
+
+			return
+		}
+
+		if logger != nil {
+			logger.Warnf("slack: deferred reconnect channel refresh attempt %d/%d failed: %v", attempt, slackReconnectDeferredAttempts, err)
+		}
+
+		delay *= 2
+	}
+
+	if ctx.Err() == nil && !s.loggedOut.Load() && !s.authExpired.Load() && s.reconnectRefreshGen.Load() == startGen {
+		s.triggerOnConnect(ctx, false)
 	}
 }
 
@@ -2054,7 +2334,7 @@ func (s *Slack) handleSlackConnectionError(ev *slack.ConnectionErrorEvent) {
 }
 
 func (s *Slack) handleSlackInvalidAuth() {
-	if s.loggedOut.Load() {
+	if s.loggedOut.Load() || !s.authExpired.CompareAndSwap(false, true) {
 		return
 	}
 
@@ -2062,7 +2342,6 @@ func (s *Slack) handleSlackInvalidAuth() {
 		logger.Warn("invalid auth event received — Slack session expired or revoked")
 	}
 
-	s.authExpired.Store(true)
 	s.connected.Store(false)
 
 	if s.sc != nil {
@@ -2404,7 +2683,7 @@ func truncateUTF8Bytes(b []byte, maxBytes int) []byte {
 	return b[:cut]
 }
 
-func (s *Slack) handleSlackTyping(ctx context.Context, ev *slack.UserTypingEvent) {
+func (s *Slack) handleSlackTyping(_ context.Context, ev *slack.UserTypingEvent) {
 	if s.cfg != nil && !s.cfg.Current().EnableTyping {
 		return
 	}
@@ -2413,7 +2692,7 @@ func (s *Slack) handleSlackTyping(ctx context.Context, ev *slack.UserTypingEvent
 		return
 	}
 
-	sender := s.createUser(s.sc.GetUserContext(ctx, ev.User))
+	sender := s.createUser(s.sc.GetCachedUser(ev.User))
 	if sender == nil || sender.User == "" {
 		return
 	}
@@ -2423,7 +2702,7 @@ func (s *Slack) handleSlackTyping(ctx context.Context, ev *slack.UserTypingEvent
 
 	if strings.HasPrefix(ev.Channel, "D") {
 		channelType = "D"
-		receiver = s.getMeContext(ctx)
+		receiver = s.createUser(s.sc.GetCachedMe())
 	}
 
 	s.sendEvent(&bridge.Event{
@@ -3303,6 +3582,7 @@ func (s *Slack) handleSlackMessageDeleted(ctx context.Context, rmsg *slack.Messa
 	}
 
 	s.evictCachedPost(channelID, msgTS)
+	s.evictLastSent(msgID, parentID)
 
 	if ghost != nil && ghost.Me && rc != nil && rc.Slack.DisableShowOwnModified {
 		return
@@ -3487,7 +3767,9 @@ func (s *Slack) handleSlackActionPost(ctx context.Context, rmsg *slack.MessageEv
 
 	if suppressOwnModified {
 		if msghandled {
-			s.cachePost(channelID, msgTS, rootTS, ghost, s.cleanupMessage(ctx, rawText))
+			clean := s.cleanupMessage(ctx, rawText)
+			s.cachePost(channelID, msgTS, rootTS, ghost, clean)
+			s.updateLastSentIfCached(ctx, channelID, msgID, parentTS, parentID, clean)
 		}
 
 		return
@@ -3519,6 +3801,10 @@ func (s *Slack) sendSlackActionPostMessage(
 	default:
 		if !isUnfurl {
 			s.cachePost(channelID, msgTS, rootTS, ghost, msg)
+
+			if rmsg.SubType == subTypeMessageChanged && ghost != nil && ghost.Me {
+				s.updateLastSentIfCached(ctx, channelID, msgID, parentTS, parentID, msg)
+			}
 		}
 	}
 
@@ -3814,7 +4100,7 @@ func (s *Slack) createUser(slackuser *slack.User) *bridge.UserInfo {
 }
 
 func (s *Slack) Connected() bool {
-	return s.connected.Load() && !s.authExpired.Load()
+	return s.connected.Load() && !s.authExpired.Load() && !s.loggedOut.Load() && s.sc != nil && s.sc.Connected()
 }
 
 // UsersReady implements bridge.AsyncUserLoader.
@@ -3823,7 +4109,7 @@ func (s *Slack) UsersReady() bool {
 }
 
 func (s *Slack) onUsersLoaded() {
-	if s.loggedOut.Load() {
+	if s.loggedOut.Load() || (s.wsCtx != nil && s.wsCtx.Err() != nil) {
 		return
 	}
 
@@ -3872,7 +4158,65 @@ func (s *Slack) recordSent(ctx context.Context, channelID, msgID, threadTS, pare
 		key = parentID
 	}
 
-	s.msgLastSentCache.Add(key, name+": "+summary)
+	s.msgLastSentCache.Add(key, slackLastSentEntry{
+		msgID:   msgID,
+		summary: name + ": " + summary,
+	})
+}
+
+func (s *Slack) updateLastSentIfCached(ctx context.Context, channelID, msgID, threadTS, parentID, text string) {
+	if s.msgLastSentCache == nil || msgID == "" {
+		return
+	}
+
+	key := msgID
+	if parentID != "" && parentID != msgID {
+		key = parentID
+	}
+
+	prev, ok := s.msgLastSentCache.Peek(key)
+	if !ok || (prev.msgID != "" && prev.msgID != msgID) {
+		return
+	}
+
+	lookupCtx, cancel := withSlackEventLookupTimeout(ctx)
+	defer cancel()
+
+	s.recordSent(lookupCtx, channelID, msgID, threadTS, parentID, text)
+}
+
+func (s *Slack) evictLastSent(msgID, parentID string) {
+	if s.msgLastSentCache == nil || msgID == "" {
+		return
+	}
+
+	s.msgLastSentCache.Remove(msgID)
+
+	if parentID != "" && parentID != msgID {
+		if prev, ok := s.msgLastSentCache.Peek(parentID); ok && prev.msgID == msgID {
+			s.msgLastSentCache.Remove(parentID)
+		}
+
+		return
+	}
+
+	for _, k := range s.msgLastSentCache.Keys() {
+		if prev, ok := s.msgLastSentCache.Peek(k); ok && prev.msgID == msgID {
+			s.msgLastSentCache.Remove(k)
+		}
+	}
+}
+
+func (s *Slack) cachedReplyParent(channelID, ts string) (string, string) {
+	if cp, ok := s.getCachedPostOnly(channelID, ts); ok && cp.rootTS != "" && cp.rootTS != ts {
+		return cp.rootTS, encodeSlackID(channelID, cp.rootTS)
+	}
+
+	if rootTS := s.cachedThreadRootTS(channelID, ts); rootTS != "" && rootTS != ts {
+		return rootTS, encodeSlackID(channelID, rootTS)
+	}
+
+	return "", ""
 }
 
 func (s *Slack) MsgUserThread(ctx context.Context, username, parentID, text string) (string, error) {
@@ -3930,7 +4274,8 @@ func (s *Slack) ModifyPost(ctx context.Context, msgID, text string) error {
 	if text == "" {
 		err := s.sc.DeleteMessage(ctx, channelID, ts)
 		if err == nil {
-			s.evictCachedPost(channelID, ts)
+			_, parentID := s.cachedReplyParent(channelID, ts)
+			s.evictLastSent(msgID, parentID)
 		}
 
 		return err
@@ -3940,11 +4285,14 @@ func (s *Slack) ModifyPost(ctx context.Context, msgID, text string) error {
 
 	err := s.sc.UpdateMessage(ctx, channelID, ts, text)
 	if err == nil {
+		clean := s.cleanupMessage(ctx, text)
+		parentTS, parentID := s.cachedReplyParent(channelID, ts)
+
 		if cp, ok := s.getCachedPostOnly(channelID, ts); ok {
-			s.cachePost(channelID, ts, cp.rootTS, cp.sender, s.cleanupMessage(ctx, text))
-		} else {
-			s.evictCachedPost(channelID, ts)
+			s.cachePost(channelID, ts, cp.rootTS, cp.sender, clean)
 		}
+
+		s.updateLastSentIfCached(ctx, channelID, msgID, parentTS, parentID, clean)
 	}
 
 	return err
@@ -3978,7 +4326,7 @@ func (s *Slack) GetLastSentMsgs() []string {
 
 	for _, k := range keys {
 		if v, ok := s.msgLastSentCache.Get(k); ok {
-			data = append(data, fmt.Sprintf("[@@%s] %s", k, v))
+			data = append(data, fmt.Sprintf("[@@%s] %s", k, v.summary))
 		}
 	}
 
@@ -4150,16 +4498,32 @@ func (s *Slack) SendTyping(ctx context.Context, channelName string) {
 		return
 	}
 
-	var channelID string
-	if pID, ok := strings.CutPrefix(channelName, "@@"); ok {
-		channelID = s.GetPostChannelID(ctx, pID)
-	} else if strings.HasPrefix(channelName, "#") {
-		channelID = s.GetChannelID(ctx, channelName, "")
-	} else if u := s.GetUserByUsername(ctx, channelName); u != nil && u.User != "" {
-		channelID = s.GetDMChannelID(ctx, u.User)
-	}
-
-	if channelID != "" {
+	if channelID := s.resolveCachedTypingChannelID(channelName); channelID != "" {
 		s.sc.SendTyping(channelID)
 	}
+}
+
+func (s *Slack) resolveCachedTypingChannelID(channelName string) string {
+	if pID, ok := strings.CutPrefix(channelName, "@@"); ok {
+		chID, _, _ := decodeSlackID(pID)
+
+		return chID
+	}
+
+	if strings.HasPrefix(channelName, "#") {
+		return s.sc.GetCachedChannelID(channelName)
+	}
+
+	uid := s.lookupUserIDByNick(channelName)
+	if uid == "" {
+		if u := s.sc.GetCachedUserByUsername(channelName); u != nil {
+			uid = u.ID
+		}
+	}
+
+	if uid == "" {
+		return ""
+	}
+
+	return s.sc.GetCachedDMChannelID(uid)
 }
