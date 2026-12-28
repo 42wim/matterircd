@@ -8,6 +8,7 @@ on:
       - 'vendor/**'
       - '!vendor/modules.txt'
       - '.golangci.yaml'
+      - '.github/workflows/build.yml'
       - '.github/workflows/development.yml'
       - '.github/workflows/docker.yml'
       - 'Dockerfile'
@@ -17,17 +18,11 @@ on:
       - opened
       - synchronize
       - reopened
-      - labeled
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && (github.event.action != 'labeled' || github.event.label.name == 'run-ci') && format('pr-{0}', github.event.pull_request.number) || github.run_id }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' && (github.event.action != 'labeled' || github.event.label.name == 'run-ci') }}
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
   changes:
-    if: >-
-      github.event_name == 'push' ||
-      (github.event_name == 'pull_request' &&
-       (github.event.action != 'labeled' ||
-        github.event.label.name == 'run-ci'))
     runs-on: ubuntu-26.04
     outputs:
       go: ${{ steps.filter.outputs.go }}
@@ -46,7 +41,7 @@ jobs:
           files=$(gh api --paginate "repos/${{ github.repository }}/pulls/${{ github.event.pull_request.number }}/files" --jq '.[] | .filename, (.previous_filename // empty)')
           count=$(grep -c . <<< "$files" || true)
           filtered=$(grep -Ev '^(go\.(mod|sum)|vendor/modules\.txt)$' <<< "$files" || true)
-          if [ "$count" -ge 3000 ] || grep -Eq '(\.go$|^vendor/|^\.github/workflows/development\.yml$)' <<< "$filtered"; then
+          if [ "$count" -ge 3000 ] || grep -Eq '(\.go$|^vendor/|^\.github/workflows/(development|build)\.yml$)' <<< "$filtered"; then
             echo "go=true" >> "$GITHUB_OUTPUT"
             echo "lint=true" >> "$GITHUB_OUTPUT"
           elif grep -Eq '^\.golangci\.yaml$' <<< "$filtered"; then
@@ -274,120 +269,6 @@ jobs:
        ((needs.changes.outputs.go == 'true' ||
          needs.changes.result == 'failure') &&
         (github.event.pull_request.user.login != 'hloeung' ||
-         contains(github.event.pull_request.labels.*.name, 'run-ci') ||
-         (github.event.action == 'labeled' &&
-          github.event.label.name == 'run-ci'))))
-    runs-on: ubuntu-26.04
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
-        with:
-          fetch-depth: 0
-
-      - name: Install Go
-        id: go
-        uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c # v6.4.0
-        with:
-          go-version: '1.26'
-          cache: false
-
-      - name: Restore Go build cache
-        id: cache-restore
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/.cache/go-build
-            ~/.cache/go-build-baseline
-          key: go-build-dist-v2-${{ runner.os }}-${{ steps.go.outputs.go-version }}-${{ hashFiles('go.sum') }}
-          restore-keys: |
-            go-build-dist-v2-${{ runner.os }}-${{ steps.go.outputs.go-version }}-
-
-      - name: Prune oversized Go build cache before build
-        if: github.event_name == 'push' && steps.cache-restore.outputs.cache-hit != 'true'
-        run: |
-          if [ -f "$HOME/.cache/go-build-baseline" ] && [ -d "$HOME/.cache/go-build" ]; then
-            base=$(cat "$HOME/.cache/go-build-baseline")
-            cur=$(du -sb "$HOME/.cache/go-build" | cut -f1)
-            if [[ "$base" =~ ^[0-9]+$ ]] && [ "$base" -gt 0 ] && [ "$cur" -gt $((base * 3 / 2)) ]; then
-              echo "Go dist cache ($cur B) exceeded 1.5x baseline ($base B); clearing for fresh rebuild."
-              rm -rf "$HOME/.cache/go-build" "$HOME/.cache/go-build-baseline"
-            fi
-          fi
-
-      - name: Downgrade go.mod if needed
-        # GOTOOLCHAIN=local prevents Go from auto-downloading
-        env:
-          GOTOOLCHAIN: local
-        run: |
-          mod_ver=$(grep -m1 '^go ' go.mod | cut -d' ' -f2)
-          cur_ver="${{ steps.go.outputs.go-version }}"
-          if [ -n "$mod_ver" ] && [ "$cur_ver" != "$mod_ver" ] && [ "$(printf '%s\n%s\n' "$cur_ver" "$mod_ver" | sort -V | awk 'NR==1')" = "$cur_ver" ]; then
-            go mod edit -go="$cur_ver"
-          fi
-
-      - name: Build
-        run: |
-          run_builds() {
-            mkdir -p output/{win,lin,arm,mac}
-            VERSION=$(git describe --tags)
-            GITHASH=$(git log --pretty=format:'%h' -n 1)
-            CGO_ENABLED=1 GOOS=linux GOARCH=amd64 go build -mod=vendor -trimpath -tags=goolm -ldflags "-s -w -X main.githash=$GITHASH" -o output/lin/matterircd-$VERSION-linux-amd64 &
-            p1=$!
-            CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -mod=vendor -trimpath -tags=goolm -ldflags "-s -w -X main.githash=$GITHASH" -o output/win/matterircd-$VERSION-windows-amd64.exe &
-            p2=$!
-            CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go build -mod=vendor -trimpath -tags=goolm -ldflags "-s -w -X main.githash=$GITHASH" -o output/mac/matterircd-$VERSION-darwin-amd64 &
-            p3=$!
-            fail=0
-            wait "$p1" || fail=1
-            wait "$p2" || fail=1
-            wait "$p3" || fail=1
-            return "$fail"
-          }
-          run_builds
-          if [ "${{ github.event_name }}" = "push" ] && [ "${{ steps.cache-restore.outputs.cache-hit }}" != "true" ] && [ -d "$HOME/.cache/go-build" ]; then
-            mkdir -p "$HOME/.cache"
-            cur=$(du -sb "$HOME/.cache/go-build" | cut -f1)
-            if [ -f "$HOME/.cache/go-build-baseline" ]; then
-              base=$(cat "$HOME/.cache/go-build-baseline")
-              if [[ "$base" =~ ^[0-9]+$ ]] && [ "$base" -gt 0 ] && [ "$cur" -gt $((base * 3 / 2)) ]; then
-                echo "Go dist cache ($cur B) exceeded 1.5x baseline ($base B) after build; rebuilding fresh cache."
-                rm -rf "$HOME/.cache/go-build" "$HOME/.cache/go-build-baseline"
-                run_builds
-                cur=$(du -sb "$HOME/.cache/go-build" | cut -f1)
-                echo "$cur" > "$HOME/.cache/go-build-baseline"
-              fi
-            else
-              echo "$cur" > "$HOME/.cache/go-build-baseline"
-            fi
-          fi
-
-      - name: Save Go build cache
-        if: github.event_name == 'push' && steps.cache-restore.outputs.cache-hit != 'true'
-        continue-on-error: true
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/.cache/go-build
-            ~/.cache/go-build-baseline
-          key: go-build-dist-v2-${{ runner.os }}-${{ steps.go.outputs.go-version }}-${{ hashFiles('go.sum') }}
-
-      - name: Upload linux 64-bit
-        if: github.event_name == 'push'
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: matterircd-linux-64bit
-          path: output/lin
-
-      - name: Upload windows 64-bit
-        if: github.event_name == 'push'
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: matterircd-windows-64bit
-          path: output/win
-
-      - name: Upload darwin 64-bit
-        if: github.event_name == 'push'
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: matterircd-darwin-64bit
-          path: output/mac
+         (github.event.action != 'opened' &&
+          contains(github.event.pull_request.labels.*.name, 'run-ci')))))
+    uses: ./.github/workflows/build.yml
