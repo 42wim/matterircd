@@ -5,7 +5,6 @@ on:
       - labeled
 jobs:
   build:
-    name: ${{ github.event.label.name == 'run-ci' && 'build' || 'build (ignored label)' }}
     if: github.event.label.name == 'run-ci'
     concurrency:
       group: build-${{ github.event.label.name == 'run-ci' && format('pr-{0}', github.event.pull_request.number) || github.run_id }}
