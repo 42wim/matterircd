@@ -489,3 +489,157 @@ func TestCacheMessageSenderConcurrentPushNameSingleEmit(t *testing.T) {
 		t.Fatalf("expected exactly 1 contact_update and 1 posted under concurrent delivery, got contact_update=%d posted=%d", contactUpdates, posted)
 	}
 }
+
+func TestRefreshGroupInfoTimeoutAndDisappearingGroupMetadata(t *testing.T) {
+	c := New(Credentials{})
+	groupJID := types.NewJID("120363000999", types.GroupServer)
+
+	var (
+		hasDeadline bool
+		remaining   time.Duration
+	)
+
+	c.getGroupInfoFunc = func(ctx context.Context, jid types.JID) (*types.GroupInfo, error) {
+		dl, ok := ctx.Deadline()
+		hasDeadline = ok
+		remaining = time.Until(dl)
+
+		return &types.GroupInfo{
+			JID:       jid,
+			GroupName: types.GroupName{Name: "Ephemeral Ops"},
+			GroupEphemeral: types.GroupEphemeral{
+				IsEphemeral:       true,
+				DisappearingTimer: 86400,
+			},
+		}, nil
+	}
+
+	g := c.refreshGroupInfo(t.Context(), groupJID)
+	if !hasDeadline || remaining <= 0 || remaining > groupInfoRefreshTimeout+time.Second {
+		t.Fatalf("expected bounded refreshGroupInfo deadline <= %s, got ok=%v rem=%s", groupInfoRefreshTimeout, hasDeadline, remaining)
+	}
+
+	if g == nil || g.DisappearingTimer != 86400 {
+		t.Fatalf("expected DisappearingTimer=86400 from GroupInfo, got %+v", g)
+	}
+
+	// applyGroupInfoDelta tracks disappearing timer enable/disable updates.
+	updated := c.applyGroupInfoDelta(t.Context(), g, &events.GroupInfo{
+		Ephemeral: &types.GroupEphemeral{IsEphemeral: true, DisappearingTimer: 3600},
+	})
+	if updated.DisappearingTimer != 3600 {
+		t.Fatalf("expected delta DisappearingTimer=3600, got %d", updated.DisappearingTimer)
+	}
+
+	disabled := c.applyGroupInfoDelta(t.Context(), updated, &events.GroupInfo{
+		Ephemeral: &types.GroupEphemeral{IsEphemeral: false, DisappearingTimer: 3600},
+	})
+	if disabled.DisappearingTimer != 0 {
+		t.Fatalf("expected disabled ephemeral delta to clear DisappearingTimer, got %d", disabled.DisappearingTimer)
+	}
+}
+
+func TestLogoutPurgesCachesAndAwaitsWatchdog(t *testing.T) {
+	c := New(Credentials{})
+
+	loginCtx, cancel := context.WithCancel(t.Context())
+
+	c.Lock()
+	c.Ctx = loginCtx
+	c.loginCancel = cancel
+	c.Unlock()
+
+	c.CacheUser(&User{JID: "15550000002@s.whatsapp.net", PushName: "Alice"})
+	c.Users.SetGroup(&Group{ID: "1203630001@g.us", Title: "Ops"})
+	c.cacheMessage("15550000002@s.whatsapp.net:M1", &ChatMessage{ID: "M1", ConvID: "15550000002@s.whatsapp.net", Text: "secret"})
+	c.authorCache.Add("15550000002@s.whatsapp.net:M1", "15550000002@s.whatsapp.net")
+	c.sentCache.Add("15550000002@s.whatsapp.net:M1", struct{}{})
+	c.emittedPosted.Add("15550000002@s.whatsapp.net:M1", struct{}{})
+
+	var watchdogExited atomic.Bool
+
+	c.wg.Go(func() {
+		c.runSuspendWatchdog(loginCtx, nil)
+		watchdogExited.Store(true)
+	})
+
+	err := c.Logout(t.Context())
+	if err != nil {
+		t.Fatalf("Logout returned error: %v", err)
+	}
+
+	if !watchdogExited.Load() {
+		t.Fatal("expected Logout to wait for runSuspendWatchdog exit")
+	}
+
+	if c.msgCache.Len() != 0 || c.authorCache.Len() != 0 || c.sentCache.Len() != 0 || c.emittedPosted.Len() != 0 {
+		t.Fatalf("expected all LRU caches purged on Logout: msg=%d author=%d sent=%d emitted=%d",
+			c.msgCache.Len(), c.authorCache.Len(), c.sentCache.Len(), c.emittedPosted.Len())
+	}
+
+	if len(c.Users.All()) != 0 || len(c.Users.AllGroups()) != 0 {
+		t.Fatalf("expected UsersCache purged on Logout: users=%d groups=%d", len(c.Users.All()), len(c.Users.AllGroups()))
+	}
+}
+
+func TestResolveKeyAuthorJIDAuthorCacheFallbackAndOutboundExpiration(t *testing.T) {
+	c := New(Credentials{})
+	c.User = &User{JID: "15550000001@s.whatsapp.net", Me: true}
+
+	groupJID := types.NewJID("1203630001", types.GroupServer)
+	reactorJID := types.NewJID("15550000003", types.DefaultUserServer)
+	authorJID := "15550000002@s.whatsapp.net"
+
+	c.authorCache.Add(groupJID.String()+":MSG-GRP-1", authorJID)
+
+	// Group reaction omitting key.Participant resolves TargetAuthorJID from authorCache.
+	c.handleMessageEvent(&events.Message{
+		Info: types.MessageInfo{
+			MessageSource: types.MessageSource{Chat: groupJID, Sender: reactorJID, IsGroup: true},
+			ID:            "REACT-1",
+			Timestamp:     time.Now(),
+		},
+		Message: &waE2E.Message{
+			ReactionMessage: &waE2E.ReactionMessage{
+				Key:  &waCommon.MessageKey{ID: new("MSG-GRP-1"), FromMe: new(false)},
+				Text: new("👍"),
+			},
+		},
+	})
+
+	msgs := drainMessages(c.MessageChan)
+	if len(msgs) != 1 || msgs[0].Type != EventReactionAdded || msgs[0].Post == nil || msgs[0].Post.TargetAuthorJID != authorJID {
+		t.Fatalf("expected reaction TargetAuthorJID=%s from authorCache fallback, got %+v", authorJID, msgs)
+	}
+
+	// Outbound payload in disappearing group sets ContextInfo.Expiration.
+	c.Users.SetGroup(&Group{ID: groupJID.String(), Title: "Secret", DisappearingTimer: 86400})
+
+	exp := c.resolveOutboundExpiration(groupJID.String(), true, SendOptions{})
+	if exp != 86400 {
+		t.Fatalf("expected outbound expiration=86400 for disappearing group, got %d", exp)
+	}
+
+	payload := buildOutboundTextPayload("disappearing hi", true, SendOptions{}, exp)
+	if payload.GetExtendedTextMessage().GetContextInfo().GetExpiration() != 86400 {
+		t.Fatalf("expected ContextInfo.Expiration=86400, got %+v", payload)
+	}
+
+	plain := buildOutboundTextPayload("plain hi", true, SendOptions{}, 0)
+	if plain.GetConversation() != "plain hi" {
+		t.Fatalf("expected compact Conversation when expiration=0, got %+v", plain)
+	}
+
+	// Edit in a DM inherits cached original ExpiresInSeconds when opts.Expiration is 0.
+	dmKey := authorJID + ":DM-TTL-1"
+	c.cacheMessage(dmKey, &ChatMessage{
+		ID:               "DM-TTL-1",
+		ConvID:           authorJID,
+		Timestamp:        time.Now().UnixMilli(),
+		ExpiresInSeconds: 600,
+	})
+
+	if editExp := c.resolveEditExpiration(authorJID, false, "DM-TTL-1", SendOptions{}); editExp != 600 {
+		t.Fatalf("expected resolveEditExpiration=600 from cached DM message, got %d", editExp)
+	}
+}

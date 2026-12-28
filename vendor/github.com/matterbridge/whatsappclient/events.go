@@ -568,7 +568,7 @@ func (c *Client) handleIncomingReaction(
 	post := &ChatMessage{
 		ID:              evt.Info.ID,
 		TargetID:        key.GetID(),
-		TargetAuthorJID: c.resolveKeyAuthorJID(ctx, chatJID, senderJID, key.GetParticipant(), key.GetFromMe(), evt.Info.IsFromMe, evt.Info.IsGroup),
+		TargetAuthorJID: c.resolveKeyAuthorJID(ctx, chatJID, senderJID, key.GetID(), key.GetParticipant(), key.GetFromMe(), evt.Info.IsFromMe, evt.Info.IsGroup),
 		Timestamp:       safeUnixMilli(evt.Info.Timestamp),
 		ConvID:          chatJID.String(),
 		IsGroup:         evt.Info.IsGroup,
@@ -627,10 +627,7 @@ func (c *Client) handleIncomingEdit(
 		ExpiresInSeconds: ci.GetExpiration(),
 	}
 
-	expiresAt := c.updateCachedMessageOnEdit(cacheKey, targetID, post)
-	if post.ExpiresInSeconds == 0 && !expiresAt.IsZero() {
-		post.ExpiresInSeconds = remainingExpirySeconds(expiresAt, time.Now())
-	}
+	c.recordEditedMessage(cacheKey, targetID, post)
 
 	c.emit(&Message{
 		Type:    EventPostEdited,
@@ -666,7 +663,7 @@ func (c *Client) handleIncomingRevoke(
 	post := &ChatMessage{
 		ID:              evt.Info.ID,
 		TargetID:        targetID,
-		TargetAuthorJID: c.resolveKeyAuthorJID(ctx, chatJID, senderJID, key.GetParticipant(), key.GetFromMe(), evt.Info.IsFromMe, evt.Info.IsGroup),
+		TargetAuthorJID: c.resolveKeyAuthorJID(ctx, chatJID, senderJID, targetID, key.GetParticipant(), key.GetFromMe(), evt.Info.IsFromMe, evt.Info.IsGroup),
 		Timestamp:       safeUnixMilli(evt.Info.Timestamp),
 		ConvID:          chatJID.String(),
 		IsGroup:         evt.Info.IsGroup,
@@ -752,18 +749,32 @@ func (c *Client) isAuthorizedRevoke(ctx context.Context, chatJID, senderJID type
 func (c *Client) refreshGroupInfo(ctx context.Context, groupJID types.JID) *Group {
 	c.RLock()
 	wa := c.wa
+	getFn := c.getGroupInfoFunc
 	c.RUnlock()
 
-	if wa == nil {
+	if wa == nil && getFn == nil {
 		return nil
 	}
 
-	gi, err := wa.GetGroupInfo(ctx, groupJID)
+	reqCtx, cancel := context.WithTimeout(ctx, groupInfoRefreshTimeout)
+	defer cancel()
+
+	var (
+		gi  *types.GroupInfo
+		err error
+	)
+
+	if getFn != nil {
+		gi, err = getFn(reqCtx, groupJID)
+	} else {
+		gi, err = wa.GetGroupInfo(reqCtx, groupJID)
+	}
+
 	if err != nil || gi == nil || gi.IsParent {
 		return nil
 	}
 
-	fresh := c.groupInfoToModel(ctx, gi)
+	fresh := c.groupInfoToModel(reqCtx, gi)
 	if fresh != nil {
 		c.Users.SetGroup(fresh)
 	}
@@ -771,7 +782,7 @@ func (c *Client) refreshGroupInfo(ctx context.Context, groupJID types.JID) *Grou
 	return fresh
 }
 
-func (c *Client) resolveKeyAuthorJID(ctx context.Context, chatJID, senderJID types.JID, participant string, keyFromMe, evtFromMe, isGroup bool) string {
+func (c *Client) resolveKeyAuthorJID(ctx context.Context, chatJID, senderJID types.JID, targetID, participant string, keyFromMe, evtFromMe, isGroup bool) string {
 	if participant != "" {
 		jid, err := types.ParseJID(participant)
 		if err == nil {
@@ -795,6 +806,24 @@ func (c *Client) resolveKeyAuthorJID(ctx context.Context, chatJID, senderJID typ
 		if me := c.Me(); me != nil {
 			return me.JID
 		}
+	}
+
+	if targetID != "" && !chatJID.IsEmpty() {
+		return c.cachedMessageAuthorJID(chatJID.String(), targetID)
+	}
+
+	return ""
+}
+
+func (c *Client) cachedMessageAuthorJID(convID, msgID string) string {
+	if c.authorCache != nil {
+		if author, ok := c.authorCache.Get(convID + ":" + msgID); ok && author != "" {
+			return author
+		}
+	}
+
+	if cached := c.GetCachedMessage(convID, msgID); cached != nil && cached.SenderJID != "" {
+		return cached.SenderJID
 	}
 
 	return ""
@@ -1350,7 +1379,7 @@ func (c *Client) handleGroupInfoEvent(evt *events.GroupInfo) {
 	})
 }
 
-func (c *Client) applyGroupInfoDelta(ctx context.Context, g *Group, evt *events.GroupInfo) *Group {
+func applyGroupInfoMetaDelta(g *Group, evt *events.GroupInfo) {
 	if evt.Name != nil {
 		g.Title = evt.Name.Name
 	}
@@ -1366,6 +1395,18 @@ func (c *Client) applyGroupInfoDelta(ctx context.Context, g *Group, evt *events.
 	if evt.Announce != nil {
 		g.IsAnnounce = evt.Announce.IsAnnounce
 	}
+
+	if evt.Ephemeral != nil {
+		if evt.Ephemeral.IsEphemeral {
+			g.DisappearingTimer = evt.Ephemeral.DisappearingTimer
+		} else {
+			g.DisappearingTimer = 0
+		}
+	}
+}
+
+func (c *Client) applyGroupInfoDelta(ctx context.Context, g *Group, evt *events.GroupInfo) *Group {
+	applyGroupInfoMetaDelta(g, evt)
 
 	for _, jid := range evt.Join {
 		canon, _ := c.resolveCanonicalJID(ctx, jid, types.EmptyJID)

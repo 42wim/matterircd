@@ -769,7 +769,14 @@ func (w *WhatsApp) recordSentMessage(post *whatsappclient.ChatMessage, fallbackC
 
 	createAt := normalizeTimestampMillis(post.Timestamp)
 
-	expiresAt := computeMessageExpiry(createAt, post.ExpiresInSeconds)
+	expiresIn := post.ExpiresInSeconds
+	if expiresIn == 0 && isGroup && w.wc != nil {
+		if g := w.wc.GetGroup(convID); g != nil {
+			expiresIn = g.DisappearingTimer
+		}
+	}
+
+	expiresAt := computeMessageExpiry(createAt, expiresIn)
 
 	w.msgMetaCache.Add(id, msgMeta{
 		convID:    convID,
@@ -819,9 +826,11 @@ func (w *WhatsApp) recordSentMessage(post *whatsappclient.ChatMessage, fallbackC
 		w.history.add(convID, historyEntry{
 			event:     ev,
 			msgID:     id,
+			waMsgID:   post.ID,
 			parentID:  parentID,
 			text:      text,
 			authorJID: authorJID,
+			isGroup:   isGroup,
 			createAt:  createAt,
 			expiresAt: expiresAt,
 		})
@@ -883,22 +892,31 @@ func (w *WhatsApp) getNonExpiredCachedMessage(convID, waMsgID string) *whatsappc
 
 func (w *WhatsApp) resolvePostMeta(rawPostID string) (msgMeta, bool) {
 	clean := cleanWhatsAppID(rawPostID)
-	if clean == "" || w.msgMetaCache == nil {
+	if clean == "" {
 		return msgMeta{}, false
 	}
 
-	meta, ok := w.msgMetaCache.Get(clean)
-	if !ok {
-		return msgMeta{}, false
+	if w.msgMetaCache != nil {
+		if meta, ok := w.msgMetaCache.Get(clean); ok {
+			if !meta.expiresAt.IsZero() && time.Now().After(meta.expiresAt) {
+				w.msgMetaCache.Remove(clean)
+
+				return msgMeta{}, false
+			}
+
+			return meta, true
+		}
 	}
 
-	if !meta.expiresAt.IsZero() && time.Now().After(meta.expiresAt) {
-		w.msgMetaCache.Remove(clean)
+	if meta, ok := w.history.findMetaByID(clean); ok {
+		if w.msgMetaCache != nil {
+			w.msgMetaCache.Add(clean, meta)
+		}
 
-		return msgMeta{}, false
+		return meta, true
 	}
 
-	return meta, true
+	return msgMeta{}, false
 }
 
 func (w *WhatsApp) GetMe() *bridge.UserInfo {
@@ -1071,6 +1089,16 @@ func (w *WhatsApp) GetChannel(_ context.Context, channelID string) (*bridge.Chan
 		}, nil
 	}
 
+	if isWhatsAppUserJID(channelID) {
+		return &bridge.ChannelInfo{
+			Name:        channelID,
+			ID:          channelID,
+			DM:          true,
+			Private:     true,
+			DisplayName: w.nickByUserJID(channelID),
+		}, nil
+	}
+
 	return nil, fmt.Errorf("whatsapp: channel %q not found", channelID)
 }
 
@@ -1166,6 +1194,10 @@ func (w *WhatsApp) resolveDirectChannelID(name string) string {
 
 	if me := w.wc.Me(); me != nil && me.JID != "" && name == me.JID {
 		return me.JID
+	}
+
+	if isWhatsAppUserJID(name) {
+		return name
 	}
 
 	return ""
@@ -1587,9 +1619,12 @@ func (w *WhatsApp) updateLocalHistory(meta msgMeta, text, eventType string) {
 		w.history.update(meta.convID, historyEntry{
 			event:     cloneBridgeEvent(ev),
 			msgID:     id,
+			waMsgID:   meta.waMsgID,
 			parentID:  parentID,
 			text:      text,
 			authorJID: meta.authorJID,
+			isGroup:   meta.isGroup,
+			deleted:   eventType == eventPostDeleted,
 			createAt:  now,
 		})
 	}
@@ -1823,9 +1858,32 @@ func (w *WhatsApp) GetDMUser(ctx context.Context, channelName string) *bridge.Us
 	return w.GetUser(ctx, channelName)
 }
 
+func isWhatsAppUserJID(s string) bool {
+	if s == "" || strings.HasPrefix(s, "#") || strings.ContainsAny(s, " \t\r\n") {
+		return false
+	}
+
+	local, domain, ok := strings.Cut(s, "@")
+	if !ok || local == "" || strings.Contains(domain, "@") {
+		return false
+	}
+
+	return strings.EqualFold(domain, "s.whatsapp.net") ||
+		strings.EqualFold(domain, "lid") ||
+		strings.EqualFold(domain, "bot")
+}
+
+func (w *WhatsApp) isGroupChannelTarget(channelName string) bool {
+	if strings.HasPrefix(channelName, "#") || strings.HasSuffix(strings.ToLower(channelName), "@g.us") {
+		return true
+	}
+
+	return w.wc != nil && w.wc.GetGroup(channelName) != nil
+}
+
 func (w *WhatsApp) GetDMUserIDs(channelName string) (string, string, bool) {
 	me := w.GetMe()
-	if me == nil || channelName == "" {
+	if me == nil || channelName == "" || w.isGroupChannelTarget(channelName) {
 		return "", "", false
 	}
 
@@ -1833,7 +1891,7 @@ func (w *WhatsApp) GetDMUserIDs(channelName string) (string, string, bool) {
 }
 
 func (w *WhatsApp) GetDMOtherUserID(channelName, myUserID string) (string, bool) {
-	if channelName == "" {
+	if channelName == "" || w.isGroupChannelTarget(channelName) {
 		return "", false
 	}
 
@@ -1858,6 +1916,10 @@ func (w *WhatsApp) IsDMChannelName(channelName string) bool {
 	}
 
 	if me := w.wc.Me(); me != nil && me.JID != "" && channelName == me.JID {
+		return true
+	}
+
+	if isWhatsAppUserJID(channelName) {
 		return true
 	}
 

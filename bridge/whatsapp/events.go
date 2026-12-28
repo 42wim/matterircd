@@ -846,12 +846,20 @@ func (w *WhatsApp) dispatchChatEvent(
 	createAt = normalizeTimestampMillis(createAt)
 	historyEv, liveEv, receiver, channelType := w.buildChatEvents(post, sender, text, msgID, parentID, eventType, files, createAt)
 
+	waID := post.ID
+	if (eventType == eventPostEdited || eventType == eventPostDeleted) && post.TargetID != "" {
+		waID = post.TargetID
+	}
+
 	w.recordHistory(post.ConvID, eventType, historyEntry{
 		event:     cloneBridgeEvent(historyEv),
 		msgID:     msgID,
+		waMsgID:   waID,
 		parentID:  parentID,
 		text:      searchText,
 		authorJID: post.SenderJID,
+		isGroup:   post.IsGroup,
+		deleted:   eventType == eventPostDeleted,
 		createAt:  createAt,
 		expiresAt: expiresAt,
 	})

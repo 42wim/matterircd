@@ -2027,3 +2027,132 @@ func TestWhatsAppStaleDisconnectedTighterTTLAndActionWhitespace(t *testing.T) {
 	out, _ = w.formatOutboundMessage("\x01ACTION waves\x01", alice.JID, false)
 	assert.Equal(t, "_waves_", out)
 }
+
+func TestWhatsAppResolvePostMetaHistoryFallbackAndNoDeletedResurrection(t *testing.T) {
+	w, wc := newTestWhatsApp(t)
+
+	alice := &whatsappclient.User{JID: "alice@s.whatsapp.net", PushName: "Alice"}
+	wc.CacheUser(alice)
+	w.rebuildNames()
+
+	// 1. Live posted message evicted from msgMetaCache still resolves via historyStore.
+	w.handlePosted(&whatsappclient.Message{
+		Type:   whatsappclient.EventPosted,
+		ConvID: alice.JID,
+		Post: &whatsappclient.ChatMessage{
+			ID:        "WA-EVICT-1",
+			Timestamp: time.Now().UnixMilli(),
+			ConvID:    alice.JID,
+			SenderJID: alice.JID,
+			Text:      "still in scrollback",
+		},
+	})
+
+	msgID := encodeWhatsAppID(alice.JID, "WA-EVICT-1")
+	w.msgMetaCache.Remove(msgID)
+
+	meta, ok := w.resolvePostMeta(msgID)
+	assert.True(t, ok)
+	assert.Equal(t, "WA-EVICT-1", meta.waMsgID)
+	assert.Equal(t, alice.JID, meta.convID)
+	assert.Equal(t, alice.JID, meta.authorJID)
+	assert.True(t, w.msgMetaCache.Contains(msgID))
+
+	q, err := w.buildQuote(alice.JID, msgID)
+	if err != nil {
+		t.Fatalf("expected buildQuote to succeed after historyStore fallback: %v", err)
+	}
+
+	assert.Equal(t, "WA-EVICT-1", q.ID)
+	assert.Equal(t, "still in scrollback", q.Text)
+
+	// 2. Deleted message tombstone in historyStore must NEVER be resurrected by resolvePostMeta.
+	w.handlePostDeleted(&whatsappclient.Message{
+		Type:   whatsappclient.EventPostDeleted,
+		ConvID: alice.JID,
+		Post: &whatsappclient.ChatMessage{
+			ID:        "WA-DEL-1",
+			TargetID:  "WA-EVICT-1",
+			Timestamp: time.Now().UnixMilli(),
+			ConvID:    alice.JID,
+			SenderJID: alice.JID,
+		},
+	})
+
+	_, ok = w.resolvePostMeta(msgID)
+	assert.False(t, ok)
+
+	// 3. Expired disappearing message in historyStore is pruned and not returned.
+	expID := encodeWhatsAppID(alice.JID, "WA-EXP-1")
+	w.history.convs[alice.JID].entries = append(w.history.convs[alice.JID].entries, historyEntry{
+		msgID:     expID,
+		waMsgID:   "WA-EXP-1",
+		authorJID: alice.JID,
+		createAt:  time.Now().Add(-time.Minute).UnixMilli(),
+		expiresAt: time.Now().Add(-time.Second),
+	})
+
+	_, ok = w.resolvePostMeta(expID)
+	assert.False(t, ok)
+}
+
+func TestWhatsAppUncachedRawJIDDMsAndDisappearingGroupSentTTL(t *testing.T) {
+	w, wc := newTestWhatsApp(t)
+
+	wc.Users.SetGroup(&whatsappclient.Group{
+		ID:                "1203630001@g.us",
+		Title:             "Secret",
+		Members:           []string{"me@s.whatsapp.net"},
+		DisappearingTimer: 300,
+	})
+	w.rebuildNames()
+
+	// Uncached raw user JIDs (@s.whatsapp.net, @lid, @bot) are recognized as DMs across helpers.
+	for _, rawJID := range []string{"15559876543@s.whatsapp.net", "987654321@lid", "meta@bot"} {
+		assert.True(t, w.IsDMChannelName(rawJID), rawJID)
+		assert.Equal(t, rawJID, w.GetChannelName(w.ctx, rawJID), rawJID)
+		assert.Equal(t, rawJID, w.GetChannelID(w.ctx, rawJID, ""), rawJID)
+
+		ch, err := w.GetChannel(w.ctx, rawJID)
+		if err != nil {
+			t.Fatalf("GetChannel(%s) failed: %v", rawJID, err)
+		}
+
+		assert.True(t, ch.DM)
+		assert.Equal(t, rawJID, ch.ID)
+	}
+
+	// Non-DM targets (#channels, @g.us groups, broadcasts) remain rejected.
+	for _, nonDM := range []string{"#secret", "#15559876543@s.whatsapp.net", "1203630001@g.us", "status@broadcast"} {
+		assert.False(t, w.IsDMChannelName(nonDM), nonDM)
+	}
+
+	_, _, ok := w.GetDMUserIDs("#secret")
+	assert.False(t, ok)
+
+	_, _, ok = w.GetDMUserIDs("1203630001@g.us")
+	assert.False(t, ok)
+
+	_, ok = w.GetDMOtherUserID("#secret", "me@s.whatsapp.net")
+	assert.False(t, ok)
+
+	_, ok = w.GetDMOtherUserID("1203630001@g.us", "me@s.whatsapp.net")
+	assert.False(t, ok)
+
+	// Outbound recordSentMessage in a disappearing group inherits Group.DisappearingTimer.
+	sentID := w.recordSentMessage(&whatsappclient.ChatMessage{
+		ID:        "WA-DIS-OUT-1",
+		ConvID:    "1203630001@g.us",
+		Timestamp: time.Now().UnixMilli(),
+	}, "1203630001@g.us", true, "ephemeral group msg", "")
+
+	meta, ok := w.msgMetaCache.Peek(sentID)
+	assert.True(t, ok)
+	assert.False(t, meta.expiresAt.IsZero())
+
+	histEntry, ok := w.history.get("1203630001@g.us", sentID)
+	assert.True(t, ok)
+	assert.False(t, histEntry.expiresAt.IsZero())
+	assert.Equal(t, "WA-DIS-OUT-1", histEntry.waMsgID)
+	assert.True(t, histEntry.isGroup)
+}

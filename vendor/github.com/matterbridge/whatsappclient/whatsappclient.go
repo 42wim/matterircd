@@ -39,6 +39,11 @@ const (
 	// maxAutoReconnectErrors caps whatsmeow's linear reconnect delay
 	// (AutoReconnectErrors * 2s) at 60s so extended outages recover promptly.
 	maxAutoReconnectErrors = 30
+
+	// groupInfoRefreshTimeout bounds wa.GetGroupInfo IQs triggered from
+	// whatsmeow's single-goroutine event callback so stalled IQs do not freeze
+	// event dispatch for whatsmeow's 75s default timeout.
+	groupInfoRefreshTimeout = 10 * time.Second
 )
 
 // UsersCache holds cached WhatsApp contacts, groups, and canonical LID/phone aliases.
@@ -110,6 +115,7 @@ type Client struct {
 	sessionGen   uint64
 	connectReady chan error
 	teardownDone chan struct{}
+	wg           sync.WaitGroup
 
 	connected              atomic.Bool
 	closing                atomic.Bool
@@ -143,6 +149,7 @@ type Client struct {
 	fetchAvatarFunc        func(ctx context.Context, jid types.JID) (*types.ProfilePictureInfo, error)
 	fetchUserInfoFunc      func(ctx context.Context, jids []types.JID) (map[types.JID]types.UserInfo, error)
 	subscribePresenceFunc  func(ctx context.Context, jid types.JID) error
+	getGroupInfoFunc       func(ctx context.Context, jid types.JID) (*types.GroupInfo, error)
 	presenceWaitTimeout    time.Duration
 
 	sentCache     *lru.Cache[string, struct{}]
@@ -364,7 +371,9 @@ func (c *Client) Login(ctx context.Context) error {
 		return cmp.Or(fatalErr, ctxErr)
 	}
 
-	go c.runSuspendWatchdog(loginCtx, wa)
+	c.wg.Go(func() {
+		c.runSuspendWatchdog(loginCtx, wa)
+	})
 
 	return nil
 }
@@ -513,7 +522,8 @@ func (c *Client) releaseSessionResources(res sessionResources) {
 		res.wa.Disconnect()
 	}
 
-	c.resetPresenceState()
+	c.wg.Wait()
+	c.purgeSessionCaches()
 
 	c.Lock()
 	if c.wa == nil {
@@ -527,6 +537,30 @@ func (c *Client) releaseSessionResources(res sessionResources) {
 
 	if res.lock != nil {
 		res.lock.Release()
+	}
+}
+
+func (c *Client) purgeSessionCaches() {
+	c.resetPresenceState()
+
+	if c.msgCache != nil {
+		c.msgCache.Purge()
+	}
+
+	if c.authorCache != nil {
+		c.authorCache.Purge()
+	}
+
+	if c.sentCache != nil {
+		c.sentCache.Purge()
+	}
+
+	if c.emittedPosted != nil {
+		c.emittedPosted.Purge()
+	}
+
+	if c.Users != nil {
+		c.Users.Purge()
 	}
 }
 
@@ -606,6 +640,9 @@ func (c *Client) Logout(_ context.Context) error {
 	if inFlight != nil {
 		<-inFlight
 	}
+
+	c.wg.Wait()
+	c.purgeSessionCaches()
 
 	return nil
 }
