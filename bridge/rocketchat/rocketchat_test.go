@@ -2471,7 +2471,14 @@ func TestRocketChatDisconnectHandlerGatesStartupAndAuthExpired(t *testing.T) {
 		t.Fatalf("expected DeadlineExceeded after Ready, got %v", gotErrs)
 	}
 
+	// Trailing non-auth disconnect after authExpired is suppressed.
+	r.authExpired.Store(true)
+
+	h(context.DeadlineExceeded)
+	assert.Len(t, gotErrs, 2)
+
 	// All disconnects after Logout are suppressed (including ErrAuthExpired).
+	r.authExpired.Store(false)
 	r.loggedOut.Store(true)
 
 	h(rocketchatclient.ErrAuthExpired)
@@ -3162,6 +3169,53 @@ func TestRocketChatAuthExpiredGatesLifecycleAndReconnect(t *testing.T) {
 
 	assert.False(t, reconnectSynced.Load(), "authExpired must suppress runHeavyReconnect onConnect")
 	assert.Empty(t, evCh, "authExpired must suppress events")
+
+	// Ready() skips onConnect when authExpired is already set.
+	var readyCalled atomic.Bool
+
+	closedInit := make(chan struct{})
+	close(closedInit)
+
+	expiredBridge := &RocketChat{
+		rc:        rc.rc,
+		ctx:       t.Context(),
+		initDone:  closedInit,
+		onConnect: func() { readyCalled.Store(true) },
+	}
+	expiredBridge.authExpired.Store(true)
+	expiredBridge.Ready()
+
+	assert.False(t, expiredBridge.ready.Load())
+	assert.False(t, readyCalled.Load())
+
+	// finalizeStartup aborts cleanly and preserves wrapped authExpired error without calling onDisconnect.
+	var startupDisconnects atomic.Int32
+
+	abortCtx, abortCancel := context.WithCancel(t.Context())
+	defer abortCancel()
+
+	startupBridge := &RocketChat{
+		cfg:    rc.cfg,
+		ctx:    abortCtx,
+		cancel: abortCancel,
+	}
+	startupBridge.initCaches()
+	_ = startupBridge.recordAuthExpired(cause)
+
+	br, client, err := startupBridge.finalizeStartup(rc.rc, rc.cfg, []func(error){func(error) {
+		startupDisconnects.Add(1)
+	}})
+	assert.Nil(t, br)
+	assert.Nil(t, client)
+	assert.Zero(t, startupDisconnects.Load())
+	assert.True(t, startupBridge.loggedOut.Load())
+	assert.False(t, startupBridge.connected.Load())
+
+	if !errors.Is(err, bridge.ErrAuthExpired) {
+		t.Fatalf("expected finalizeStartup bridge.ErrAuthExpired, got %v", err)
+	}
+
+	assert.Contains(t, err.Error(), "token revoked")
 }
 
 func TestRocketChatMemberEventCreateAt(t *testing.T) {
@@ -3244,6 +3298,78 @@ func TestRocketChatSendTypingBoundedByRoomID(t *testing.T) {
 	rc.typingMu.Lock()
 	assert.Equal(t, typingCacheSize, rc.lastTypingSent.Len())
 	rc.typingMu.Unlock()
+}
+
+func TestRocketChatSendTypingDMCollisionAndPreferNickname(t *testing.T) {
+	const chanAliceID = "CHAN_ALICE1234567"
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/websocket":
+			serveMockDDP(w, r)
+		case "/api/v1/me":
+			writeJSON(t, w, map[string]any{testFieldSuccess: true, testFieldID: testUserMeID, testFieldUsername: testUserMeNick, testFieldName: testUserMeName})
+		case "/api/v1/subscriptions.get":
+			writeJSON(t, w, map[string]any{
+				testFieldSuccess: true,
+				"update": []map[string]any{
+					{testFieldID: "s1", testFieldRID: chanAliceID, testFieldName: testUserAlice, "t": "c", "open": true},
+					{testFieldID: "s2", testFieldRID: testDMRoomID, testFieldName: testUserAlice, "t": "d", "open": true},
+				},
+			})
+		case "/api/v1/rooms.get":
+			writeJSON(t, w, map[string]any{
+				testFieldSuccess: true,
+				"update": []map[string]any{
+					{testFieldID: chanAliceID, testFieldName: testUserAlice, "t": "c"},
+					{testFieldID: testDMRoomID, "t": "d", "uids": []string{testUserMeID, testUserAliceID}},
+				},
+			})
+		case "/api/v1/users.list":
+			writeJSON(t, w, map[string]any{
+				testFieldSuccess: true,
+				"total":          2,
+				"users": []map[string]any{
+					{testFieldID: testUserMeID, testFieldUsername: testUserMeNick, testFieldName: testUserMeName},
+					{testFieldID: testUserAliceID, testFieldUsername: testUserAlice, testFieldName: "AliceSmith"},
+				},
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	cfg := loadTestConfig(t, "EnableTyping = true\n[rocketchat]\nPreferNickname = true\n")
+	evCh := make(chan *bridge.Event, 16)
+	readyCh := make(chan struct{}, 2)
+
+	br, _, err := New(t.Context(), cfg, bridge.Credentials{Server: srv.URL, Token: testUserMeID + ":tok"}, evCh, func() {
+		select {
+		case readyCh <- struct{}{}:
+		default:
+		}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	rc, ok := br.(*RocketChat)
+	if !ok {
+		t.Fatalf("expected *RocketChat, got %T", br)
+	}
+
+	t.Cleanup(func() { _ = rc.Logout(t.Context()) })
+	waitSignal(t, readyCh, "initial ready")
+
+	// Bare DM target must resolve to the 1:1 DM, never to a colliding public #alice channel.
+	assert.Equal(t, testDMRoomID, rc.resolveTypingRoomID(t.Context(), testUserAlice))
+	assert.Equal(t, testDMRoomID, rc.resolveTypingRoomID(t.Context(), "AliceSmith"))
+	assert.Equal(t, testDMRoomID, rc.resolveTypingRoomID(t.Context(), testDMRoomID))
+
+	// Explicit #alice resolves to the public channel, while #<dmRoomID> is rejected.
+	assert.Equal(t, chanAliceID, rc.resolveTypingRoomID(t.Context(), "#"+testUserAlice))
+	assert.Empty(t, rc.resolveTypingRoomID(t.Context(), "#"+testDMRoomID))
 }
 
 func TestRocketChatGetChannelIDAndJoinRejectExplicitDM(t *testing.T) {
@@ -3371,6 +3497,20 @@ func TestRocketChatHiddenReactionUsesCachedThreadRoot(t *testing.T) {
 
 	if assert.NotNil(t, rx2.ParentUser) {
 		assert.Equal(t, testUserAliceID, rx2.ParentUser.User)
+	}
+
+	// cachedSenderInfo must not misclassify an empty ref.ID with nil rc as Me, and
+	// resolves self via GetMe() even when missing from usersByID cache.
+	emptyClient := &RocketChat{}
+	unknownUser := emptyClient.cachedSenderInfo(rocketchatclient.UserRef{Username: "ghost"})
+	assert.NotNil(t, unknownUser)
+	assert.False(t, unknownUser.Me)
+	assert.True(t, unknownUser.Ghost)
+
+	meInfo := rc.cachedSenderInfo(rocketchatclient.UserRef{ID: testUserMeID})
+	if assert.NotNil(t, meInfo) {
+		assert.True(t, meInfo.Me)
+		assert.Equal(t, rc.host, meInfo.Host)
 	}
 }
 

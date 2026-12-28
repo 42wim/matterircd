@@ -335,7 +335,7 @@ func (r *RocketChat) disconnectHandler(onWsDisconnect []func(error)) func(error)
 			return
 		}
 
-		if !r.initialLoginDone.Load() || !r.ready.Load() {
+		if !r.initialLoginDone.Load() || !r.ready.Load() || r.authExpired.Load() {
 			return
 		}
 
@@ -837,6 +837,11 @@ func (r *RocketChat) cachedSenderInfo(ref rocketchatclient.UserRef) *bridge.User
 		meID = r.rc.UserID()
 	}
 
+	isMe := ref.ID != "" && ref.ID == meID
+	if isMe && r.rc != nil {
+		return r.GetMe()
+	}
+
 	nick := cmp.Or(ref.Username, ref.ID)
 	realName := cmp.Or(ref.Name, nick)
 
@@ -846,8 +851,8 @@ func (r *RocketChat) cachedSenderInfo(ref rocketchatclient.UserRef) *bridge.User
 		Real:      realName,
 		Username:  ref.Username,
 		FirstName: ref.Name,
-		Ghost:     ref.ID != meID,
-		Me:        ref.ID == meID,
+		Ghost:     !isMe,
+		Me:        isMe,
 	}
 }
 
@@ -3109,15 +3114,20 @@ func (r *RocketChat) resolveTypingRoomID(ctx context.Context, channelName string
 		return r.resolveCachedPostRoomID(pID)
 	}
 
-	explicitChannel := strings.HasPrefix(channelName, "#")
-	clean := strings.TrimPrefix(channelName, "#")
+	if clean, ok := strings.CutPrefix(channelName, "#"); ok {
+		return r.resolveCachedChannelRoomID(clean)
+	}
 
+	return r.resolveCachedDMRoomID(ctx, channelName)
+}
+
+func (r *RocketChat) resolveCachedChannelRoomID(clean string) string {
 	if clean == "" {
 		return ""
 	}
 
 	for _, room := range r.rc.Rooms() {
-		if explicitChannel && r.isOneToOneDM(room) {
+		if r.isOneToOneDM(room) {
 			continue
 		}
 
@@ -3126,16 +3136,42 @@ func (r *RocketChat) resolveTypingRoomID(ctx context.Context, channelName string
 		}
 	}
 
-	if explicitChannel {
+	return ""
+}
+
+func (r *RocketChat) resolveCachedDMRoomID(ctx context.Context, target string) string {
+	if target == "" {
 		return ""
 	}
 
-	if u, ok := r.rc.User(clean); ok {
+	if room, ok := r.rc.Room(target); ok && r.isOneToOneDM(room) {
+		return room.ID
+	}
+
+	if u, ok := r.rc.User(target); ok {
 		return r.GetDMChannelID(ctx, u.ID)
 	}
 
-	if u, ok := r.rc.UserByUsername(strings.TrimPrefix(clean, "@")); ok {
+	if u, ok := r.rc.UserByUsername(strings.TrimPrefix(target, "@")); ok {
 		return r.GetDMChannelID(ctx, u.ID)
+	}
+
+	if r.cfg != nil && r.cfg.RocketChat().PreferNickname {
+		var matchedID string
+
+		r.rc.ForEachUser(func(u rocketchatclient.User) bool {
+			if isValidNick(u.Name) && u.Name == target {
+				matchedID = u.ID
+
+				return false
+			}
+
+			return true
+		})
+
+		if matchedID != "" {
+			return r.GetDMChannelID(ctx, matchedID)
+		}
 	}
 
 	return ""
