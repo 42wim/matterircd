@@ -46,3 +46,9 @@ type RoomRemoveHandler interface {
 type UsersLoadedHandler interface {
 	OnUsersLoaded()
 }
+
+// UserUpdateHandler can optionally be implemented by a Handler to receive live
+// user profile updates (such as display name or username changes).
+type UserUpdateHandler interface {
+	OnUserUpdate(user *User)
+}

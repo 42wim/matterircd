@@ -80,6 +80,42 @@ func newStateCache(sentSize, msgSize, reactionSize int) (*stateCache, error) {
 	}, nil
 }
 
+func (sc *stateCache) purge() {
+	if sc == nil {
+		return
+	}
+
+	sc.mu.Lock()
+	clear(sc.usersByID)
+	clear(sc.usersByName)
+	clear(sc.lastActivity)
+	clear(sc.liveActivity)
+	clear(sc.statusRESTFetched)
+	clear(sc.statusVerified)
+	clear(sc.roomsByID)
+	clear(sc.subsByRoomID)
+	clear(sc.roomRoles)
+	clear(sc.roomMembers)
+	clear(sc.invitations)
+	sc.mu.Unlock()
+
+	if sc.sentIDs != nil {
+		sc.sentIDs.Purge()
+	}
+
+	if sc.seenMsgs != nil {
+		sc.seenMsgs.Purge()
+	}
+
+	if sc.msgCache != nil {
+		sc.msgCache.Purge()
+	}
+
+	if sc.reactionCache != nil {
+		sc.reactionCache.Purge()
+	}
+}
+
 func cloneUser(u *User) *User {
 	if u == nil {
 		return nil
@@ -393,9 +429,9 @@ func (sc *stateCache) seedUserRef(ref UserRef) {
 	sc.usersByName[u.Username] = u
 }
 
-func (sc *stateCache) updateUserPresence(userID, username, status, statusText string, hasStatusText bool) bool {
+func (sc *stateCache) updateUserPresence(userID, username, status, statusText string, hasStatusText bool) (bool, *User) {
 	if userID == "" {
-		return false
+		return false, nil
 	}
 
 	sc.mu.Lock()
@@ -405,7 +441,7 @@ func (sc *stateCache) updateUserPresence(userID, username, status, statusText st
 	// servers do not grow usersByID/usersByName/lastActivity unboundedly.
 	u, ok := sc.usersByID[userID]
 	if !ok {
-		return false
+		return false, nil
 	}
 
 	prev := u.Status
@@ -422,21 +458,24 @@ func (sc *stateCache) updateUserPresence(userID, username, status, statusText st
 		u.StatusText = statusText
 	}
 
+	var updated *User
+
 	if username != "" && u.Username != username {
-		if u.Username != "" {
+		if u.Username != "" && sc.usersByName[u.Username] == u {
 			delete(sc.usersByName, u.Username)
 		}
 
 		u.Username = username
 		sc.usersByName[username] = u
+		updated = cloneUser(u)
 	}
 
-	return prev != status
+	return prev != status, updated
 }
 
-func (sc *stateCache) updateUserName(userID, name, username string) {
+func (sc *stateCache) updateUserName(userID, name, username string) (*User, bool) {
 	if userID == "" {
-		return
+		return nil, false
 	}
 
 	sc.mu.Lock()
@@ -444,21 +483,31 @@ func (sc *stateCache) updateUserName(userID, name, username string) {
 
 	u, ok := sc.usersByID[userID]
 	if !ok {
-		return
+		return nil, false
 	}
 
-	if name != "" {
+	changed := false
+
+	if name != "" && u.Name != name {
 		u.Name = name
+		changed = true
 	}
 
 	if username != "" && u.Username != username {
-		if u.Username != "" {
+		if u.Username != "" && sc.usersByName[u.Username] == u {
 			delete(sc.usersByName, u.Username)
 		}
 
 		u.Username = username
 		sc.usersByName[username] = u
+		changed = true
 	}
+
+	if !changed {
+		return nil, false
+	}
+
+	return cloneUser(u), true
 }
 
 func (sc *stateCache) upsertRoom(r *Room) {
@@ -581,6 +630,7 @@ func (sc *stateCache) removeSubscription(roomID string) {
 
 	sc.mu.Lock()
 	delete(sc.subsByRoomID, roomID)
+	delete(sc.roomRoles, roomID)
 	delete(sc.roomMembers, roomID)
 	sc.mu.Unlock()
 }
@@ -728,28 +778,58 @@ func (sc *stateCache) markRoomRead(roomID string, seenAt time.Time) {
 	sub.Unread = 0
 }
 
-func (sc *stateCache) hydrateRoomsAndSubs(rooms []Room, subs []Subscription) {
-	sc.mu.Lock()
-	defer sc.mu.Unlock()
-
+func (sc *stateCache) hydrateRoomsAndSubs(rooms []Room, subs []Subscription) []string {
+	nextRooms := make(map[string]*Room, len(rooms))
 	for i := range rooms {
 		if rooms[i].ID == "" {
 			continue
 		}
 
-		sc.roomsByID[rooms[i].ID] = cloneRoom(&rooms[i])
+		nextRooms[rooms[i].ID] = cloneRoom(&rooms[i])
 	}
 
+	nextSubs := make(map[string]*Subscription, len(subs))
 	for i := range subs {
 		if subs[i].RoomID == "" {
 			continue
 		}
 
 		cp := cloneSubscription(&subs[i])
-		sc.subsByRoomID[cp.RoomID] = cp
-		ensureRoomFromSubLocked(sc.roomsByID, cp)
-		delete(sc.invitations, cp.RoomID)
+		nextSubs[cp.RoomID] = cp
+		ensureRoomFromSubLocked(nextRooms, cp)
 	}
+
+	sc.mu.Lock()
+	defer sc.mu.Unlock()
+
+	var removedSubs []string
+
+	for roomID := range sc.subsByRoomID {
+		if _, ok := nextSubs[roomID]; !ok {
+			removedSubs = append(removedSubs, roomID)
+		}
+	}
+
+	sc.roomsByID = nextRooms
+	sc.subsByRoomID = nextSubs
+
+	for roomID := range nextSubs {
+		delete(sc.invitations, roomID)
+	}
+
+	for roomID := range sc.roomRoles {
+		if _, ok := nextSubs[roomID]; !ok {
+			delete(sc.roomRoles, roomID)
+		}
+	}
+
+	for roomID := range sc.roomMembers {
+		if _, ok := nextSubs[roomID]; !ok {
+			delete(sc.roomMembers, roomID)
+		}
+	}
+
+	return removedSubs
 }
 
 func (sc *stateCache) user(id string) (*User, bool) {

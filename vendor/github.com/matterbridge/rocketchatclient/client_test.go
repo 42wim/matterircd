@@ -753,7 +753,7 @@ func TestGetUserInfoFreshFallbackAndVerification(t *testing.T) {
 
 	beforeMS := lastLogin.UnixMilli()
 
-	changed := c.cache.updateUserPresence("uBob", testUserBob, StatusOffline, "", false)
+	changed, _ := c.cache.updateUserPresence("uBob", testUserBob, StatusOffline, "", false)
 	if !changed || c.StatusVerifiedAt("uBob") == 0 || c.GetUserLastActivity("uBob") <= beforeMS {
 		t.Fatalf("expected online->offline to record live activity and verify: changed=%v verified=%d last=%d", changed, c.StatusVerifiedAt("uBob"), c.GetUserLastActivity("uBob"))
 	}
