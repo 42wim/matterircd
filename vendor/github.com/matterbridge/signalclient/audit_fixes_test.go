@@ -6,15 +6,18 @@ import (
 	"context"
 	"encoding/base64"
 	"errors"
+	"path/filepath"
 	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"go.mau.fi/mautrix-signal/pkg/libsignalgo"
 	"go.mau.fi/mautrix-signal/pkg/signalmeow"
 	"go.mau.fi/mautrix-signal/pkg/signalmeow/events"
 	"go.mau.fi/mautrix-signal/pkg/signalmeow/protobuf/signalpb"
+	"go.mau.fi/mautrix-signal/pkg/signalmeow/store"
 	"go.mau.fi/mautrix-signal/pkg/signalmeow/types"
 
 	"github.com/google/uuid"
@@ -940,5 +943,162 @@ func TestResolveEditExpireTimerAndFutureTimestampClamp(t *testing.T) {
 
 	if exp.After(maxAllowed) {
 		t.Fatalf("future timestamp extended expiry to %s (max %s)", exp, maxAllowed)
+	}
+}
+
+func TestACIFoundPromotesPNIStubWithoutShadowingOrDuplication(t *testing.T) {
+	c := New(Credentials{})
+	pniUUID := uuid.MustParse("33333333-4444-5555-6666-777777777777")
+	aciUUID := uuid.MustParse("11111111-2222-3333-4444-555555555555")
+	pni := pniUUID.String()
+	aci := aciUUID.String()
+
+	// Seed a PNI-keyed stub learned before ACIFound.
+	c.CacheUser(&User{ACI: pni, PhoneNumber: "+15550100111"})
+
+	c.handleSignalEvent(&events.ACIFound{
+		PNI: libsignalgo.NewPNIServiceID(pniUUID),
+		ACI: libsignalgo.NewACIServiceID(aciUUID),
+	})
+
+	users := c.GetUsers()
+	if len(users) != 1 {
+		t.Fatalf("expected 1 canonical user after ACIFound, got %d: %#v", len(users), users)
+	}
+
+	if users[0].ACI != aci || users[0].PNI != pni || users[0].PhoneNumber != "+15550100111" {
+		t.Fatalf("unexpected promoted user: %#v", users[0])
+	}
+
+	// Looking up by PNI must resolve via pniToACI to the canonical ACI entry (not a stale PNI stub).
+	byPNI := c.GetUser(pni)
+	if byPNI == nil || byPNI.ACI != aci || byPNI.PNI != pni {
+		t.Fatalf("GetUser(pni) = %#v, want canonical ACI %s", byPNI, aci)
+	}
+
+	select {
+	case msg := <-c.MessageChan:
+		if msg.Type != EventContactUpdate {
+			t.Fatalf("expected EventContactUpdate, got %s", msg.Type)
+		}
+	default:
+		t.Fatal("expected ACIFound promotion to emit EventContactUpdate")
+	}
+
+	// CacheUser with both ACI and PNI also cleans up any pre-existing PNI stub and preserves metadata.
+	pni2 := "44444444-5555-6666-7777-888888888888"
+	aci2 := "22222222-3333-4444-5555-666666666666"
+
+	c.CacheUser(&User{ACI: pni2, PhoneNumber: "+15550100222"})
+	c.CacheUser(&User{ACI: aci2, PNI: pni2, ProfileName: "Bob"})
+
+	if len(c.GetUsers()) != 2 {
+		t.Fatalf("expected 2 total users after CacheUser PNI cleanup, got %d", len(c.GetUsers()))
+	}
+
+	bob := c.GetUser(pni2)
+	if bob == nil || bob.ACI != aci2 || bob.PhoneNumber != "+15550100222" || bob.ProfileName != "Bob" {
+		t.Fatalf("unexpected migrated Bob: %#v", bob)
+	}
+}
+
+func TestSyncGroupsAndRefreshGroupsHonorCtxCancel(t *testing.T) {
+	c := New(Credentials{})
+	c.CacheGroup(&Group{ID: "grp-1", Title: "One"})
+	c.CacheGroup(&Group{ID: "grp-2", Title: "Two"})
+	c.CacheGroup(&Group{ID: "grp-3", Title: "Three"})
+
+	ctx, cancel := context.WithCancel(t.Context())
+
+	var calls atomic.Int32
+
+	c.fetchGroupFunc = func(_ context.Context, groupID string) (*Group, error) {
+		calls.Add(1)
+		cancel()
+
+		return nil, context.Canceled
+	}
+
+	c.RefreshGroups(ctx)
+
+	if calls.Load() != 1 {
+		t.Fatalf("expected RefreshGroups to stop after ctx cancel (1 call), got %d", calls.Load())
+	}
+
+	if len(c.MessageChan) != 0 {
+		t.Fatalf("expected no events after canceled RefreshGroups, got %d", len(c.MessageChan))
+	}
+
+	// Pre-canceled context makes zero FetchGroup calls for both SyncGroups and RefreshGroups.
+	c.SyncGroups(ctx)
+	c.RefreshGroups(ctx)
+
+	if calls.Load() != 1 {
+		t.Fatalf("expected pre-canceled calls to skip FetchGroup, got %d", calls.Load())
+	}
+}
+
+func TestLoginRespectsSessionLockBeforeVerifyAndStart(t *testing.T) {
+	statePath := filepath.Join(t.TempDir(), "signal.db")
+	aci := uuid.MustParse("11111111-2222-3333-4444-555555555555")
+
+	setupClient := New(Credentials{StatePath: statePath})
+
+	rawDB, container, err := setupClient.openStore(t.Context(), statePath)
+	if err != nil {
+		t.Fatalf("openStore failed: %v", err)
+	}
+
+	idKeyPair, err := libsignalgo.GenerateIdentityKeyPair()
+	if err != nil {
+		_ = rawDB.Close()
+
+		t.Fatalf("GenerateIdentityKeyPair failed: %v", err)
+	}
+
+	err = container.PutDevice(t.Context(), &store.DeviceData{
+		ACI:                aci,
+		ACIIdentityKeyPair: idKeyPair,
+		Number:             "+15550100000",
+	})
+	if err != nil {
+		_ = rawDB.Close()
+
+		t.Fatalf("PutDevice failed: %v", err)
+	}
+
+	err = saveDevicePassword(t.Context(), rawDB, aci.String(), "secret-pass")
+	if err != nil {
+		_ = rawDB.Close()
+
+		t.Fatalf("saveDevicePassword failed: %v", err)
+	}
+
+	_ = rawDB.Close()
+
+	// Holding the exclusive session lock blocks Login with ErrSessionLocked.
+	lock, err := acquireSessionLock(statePath, aci.String())
+	if err != nil {
+		t.Fatalf("acquireSessionLock failed: %v", err)
+	}
+
+	loginClient := New(Credentials{
+		StatePath: statePath,
+		Account:   aci.String(),
+		Password:  "wrong-pass",
+	})
+
+	err = loginClient.Login(t.Context())
+	if !errors.Is(err, ErrSessionLocked) {
+		lock.Release()
+		t.Fatalf("expected ErrSessionLocked while lock is held, got %v", err)
+	}
+
+	lock.Release()
+
+	// Once released, Login acquires the lock, reloads DeviceData under lock, and reaches password verification.
+	err = loginClient.Login(t.Context())
+	if !errors.Is(err, ErrInvalidPassword) {
+		t.Fatalf("expected ErrInvalidPassword after lock release and device reload, got %v", err)
 	}
 }

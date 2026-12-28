@@ -90,46 +90,25 @@ func (c *Client) GetUserGroupIDs(userID string) []string {
 
 // SyncGroups loads known Signal Groups v2 from the local group store and refreshes metadata.
 func (c *Client) SyncGroups(ctx context.Context) {
+	if ctx.Err() != nil || c.closing.Load() {
+		return
+	}
+
 	c.RLock()
 	sm := c.sm
-	rawDB := c.rawDB
-	me := c.User
+	fetchFn := c.fetchGroupFunc
 	c.RUnlock()
 
-	if sm == nil || rawDB == nil || me == nil {
+	if sm == nil && fetchFn == nil {
 		return
 	}
 
-	rows, err := rawDB.QueryContext(ctx, `SELECT group_identifier FROM signalmeow_groups WHERE account_id=?`, me.ACI)
-	if err != nil {
-		c.logger.Debugf("query signalmeow_groups failed: %v", err)
-
-		return
-	}
-	defer rows.Close()
-
-	var groupIDs []types.GroupIdentifier
-
-	for rows.Next() {
-		var gid string
-
-		scanErr := rows.Scan(&gid)
-		if scanErr != nil {
-			continue
+	for _, gid := range c.storedGroupIDs(ctx) {
+		if ctx.Err() != nil || c.closing.Load() {
+			return
 		}
 
-		if gid != "" {
-			groupIDs = append(groupIDs, types.GroupIdentifier(gid))
-		}
-	}
-
-	rowsErr := rows.Err()
-	if rowsErr != nil {
-		c.logger.Debugf("iterate signalmeow_groups failed: %v", rowsErr)
-	}
-
-	for _, gid := range groupIDs {
-		_, fetchErr := c.FetchGroup(ctx, string(gid))
+		_, fetchErr := c.FetchGroup(ctx, gid)
 		if fetchErr != nil {
 			c.logger.Debugf("FetchGroup(%s) failed: %v", gid, fetchErr)
 		}
@@ -141,14 +120,51 @@ func (c *Client) SyncGroups(ctx context.Context) {
 // state from the Signal server, and emits EventGroupUpdate for each group so
 // consumers can reconcile changes serially.
 func (c *Client) RefreshGroups(ctx context.Context) {
-	c.RLock()
-	sm := c.sm
-	c.RUnlock()
-
-	if sm == nil {
+	if ctx.Err() != nil || c.closing.Load() {
 		return
 	}
 
+	c.RLock()
+	sm := c.sm
+	fetchFn := c.fetchGroupFunc
+	c.RUnlock()
+
+	if sm == nil && fetchFn == nil {
+		return
+	}
+
+	for _, id := range c.knownGroupIDs(ctx) {
+		if ctx.Err() != nil || c.closing.Load() {
+			return
+		}
+
+		updated, err := c.FetchGroup(ctx, id)
+		if err != nil {
+			if ctx.Err() != nil || c.closing.Load() {
+				return
+			}
+
+			if isGroupForbiddenOrNotFound(err) {
+				c.handleGroupRemoved(id, "")
+			} else {
+				c.logger.Debugf("RefreshGroups FetchGroup(%s) failed: %v", id, err)
+			}
+
+			continue
+		}
+
+		if updated != nil {
+			c.emit(&Message{
+				Type:    EventGroupUpdate,
+				Group:   updated,
+				ConvID:  updated.ID,
+				IsGroup: true,
+			})
+		}
+	}
+}
+
+func (c *Client) knownGroupIDs(ctx context.Context) []string {
 	seen := make(map[string]struct{})
 	groupIDs := make([]string, 0)
 
@@ -170,27 +186,7 @@ func (c *Client) RefreshGroups(ctx context.Context) {
 		}
 	}
 
-	for _, id := range groupIDs {
-		updated, err := c.FetchGroup(ctx, id)
-		if err != nil {
-			if isGroupForbiddenOrNotFound(err) {
-				c.handleGroupRemoved(id, "")
-			} else {
-				c.logger.Debugf("RefreshGroups FetchGroup(%s) failed: %v", id, err)
-			}
-
-			continue
-		}
-
-		if updated != nil {
-			c.emit(&Message{
-				Type:    EventGroupUpdate,
-				Group:   updated,
-				ConvID:  updated.ID,
-				IsGroup: true,
-			})
-		}
-	}
+	return groupIDs
 }
 
 func (c *Client) storedGroupIDs(ctx context.Context) []string {
