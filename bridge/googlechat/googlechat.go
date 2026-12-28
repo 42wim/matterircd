@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -36,6 +37,7 @@ const (
 	maxSyncFailEntries        = 256
 	userResolveMissCooldown   = 60 * time.Second
 	maxUserResolveMissEntries = 256
+	defaultTokenSaveDebounce  = 10 * time.Minute
 	eventUserUpdated          = "user_updated"
 )
 
@@ -89,14 +91,23 @@ type GoogleChat struct {
 	msgLastSentCache *lru.Cache[string, string]
 	msgMetaCache     *lru.Cache[string, msgMeta]
 
-	namesMu           sync.RWMutex
-	chanByID          map[string]string
-	idByChan          map[string]string
-	nickByID          map[string]string
-	idByNick          map[string]string
-	realByID          map[string]string
-	tokenSaveMu       sync.Mutex
-	tokenWritesClosed bool
+	namesMu  sync.RWMutex
+	chanByID map[string]string
+	idByChan map[string]string
+	nickByID map[string]string
+	idByNick map[string]string
+	realByID map[string]string
+
+	tokenSaveMu          sync.Mutex
+	tokenSaveFile        string
+	tokenSaveDebounce    time.Duration
+	tokenWritesClosed    bool
+	hasSavedTokenState   bool
+	lastSavedTokenState  googlechatclient.TokenState
+	hasPendingTokenState bool
+	pendingTokenState    googlechatclient.TokenState
+	tokenSaveTimer       *time.Timer
+	tokenSaveGen         uint64
 
 	cfg *config.Config
 
@@ -239,10 +250,221 @@ func applyClientRuntimeConfig(ourlog *logrus.Logger, gc *googlechatclient.Client
 	}
 }
 
+func (g *GoogleChat) tokenSaveDebounceInterval() time.Duration {
+	if g.tokenSaveDebounce > 0 {
+		return g.tokenSaveDebounce
+	}
+
+	return defaultTokenSaveDebounce
+}
+
+func (g *GoogleChat) stopTokenSaveTimerLocked() {
+	g.tokenSaveGen++
+
+	if g.tokenSaveTimer != nil {
+		g.tokenSaveTimer.Stop()
+		g.tokenSaveTimer = nil
+	}
+}
+
 func (g *GoogleChat) closeTokenWrites() {
 	g.tokenSaveMu.Lock()
+	g.stopTokenSaveTimerLocked()
 	g.tokenWritesClosed = true
+	g.hasPendingTokenState = false
+	g.pendingTokenState = googlechatclient.TokenState{}
 	g.tokenSaveMu.Unlock()
+}
+
+func (g *GoogleChat) flushAndCloseTokenWrites() {
+	g.tokenSaveMu.Lock()
+	g.stopTokenSaveTimerLocked()
+	g.tokenWritesClosed = true
+
+	var (
+		path  string
+		state googlechatclient.TokenState
+		flush bool
+	)
+
+	if g.hasPendingTokenState && !g.authExpired.Load() && g.tokenSaveFile != "" {
+		path = g.tokenSaveFile
+		state = g.pendingTokenState
+		flush = true
+	}
+
+	g.hasPendingTokenState = false
+	g.pendingTokenState = googlechatclient.TokenState{}
+
+	var saveErr error
+
+	if flush {
+		saveErr = saveTokenState(path, state)
+		if saveErr == nil {
+			g.lastSavedTokenState = cloneTokenState(state)
+			g.hasSavedTokenState = true
+		}
+	}
+
+	g.tokenSaveMu.Unlock()
+
+	if saveErr != nil && logger != nil {
+		logger.Warnf("Failed to persist Google Chat token state to %s: %v", path, saveErr)
+	}
+}
+
+func (g *GoogleChat) handleTokenUpdate(tokenFile string, state googlechatclient.TokenState) {
+	if g.loggedOut.Load() {
+		return
+	}
+
+	g.tokenSaveMu.Lock()
+	if g.tokenWritesClosed || g.loggedOut.Load() {
+		g.tokenSaveMu.Unlock()
+
+		return
+	}
+
+	g.tokenSaveFile = tokenFile
+
+	changed, immediate := classifyTokenUpdate(g.lastSavedTokenState, state, g.hasSavedTokenState)
+	if !changed {
+		g.stopTokenSaveTimerLocked()
+		g.hasPendingTokenState = false
+		g.pendingTokenState = googlechatclient.TokenState{}
+		g.tokenSaveMu.Unlock()
+
+		return
+	}
+
+	if !immediate {
+		g.pendingTokenState = cloneTokenState(state)
+		g.hasPendingTokenState = true
+
+		if g.tokenSaveTimer == nil {
+			g.tokenSaveGen++
+			gen := g.tokenSaveGen
+			g.tokenSaveTimer = time.AfterFunc(g.tokenSaveDebounceInterval(), func() {
+				g.flushDebouncedTokenSave(gen)
+			})
+		}
+
+		g.tokenSaveMu.Unlock()
+
+		return
+	}
+
+	g.stopTokenSaveTimerLocked()
+
+	saveErr := saveTokenState(tokenFile, state)
+	if saveErr == nil {
+		g.lastSavedTokenState = cloneTokenState(state)
+		g.hasSavedTokenState = true
+		g.hasPendingTokenState = false
+		g.pendingTokenState = googlechatclient.TokenState{}
+	} else {
+		g.pendingTokenState = cloneTokenState(state)
+		g.hasPendingTokenState = true
+	}
+
+	g.tokenSaveMu.Unlock()
+
+	if saveErr != nil && logger != nil {
+		logger.Warnf("Failed to persist Google Chat token state to %s: %v", tokenFile, saveErr)
+	}
+}
+
+func (g *GoogleChat) flushDebouncedTokenSave(gen uint64) {
+	g.tokenSaveMu.Lock()
+	if g.tokenWritesClosed || g.loggedOut.Load() || !g.hasPendingTokenState || g.tokenSaveGen != gen {
+		g.tokenSaveMu.Unlock()
+
+		return
+	}
+
+	path := g.tokenSaveFile
+	state := g.pendingTokenState
+	g.tokenSaveTimer = nil
+
+	saveErr := saveTokenState(path, state)
+	if saveErr == nil {
+		g.lastSavedTokenState = cloneTokenState(state)
+		g.hasSavedTokenState = true
+		g.hasPendingTokenState = false
+		g.pendingTokenState = googlechatclient.TokenState{}
+	}
+
+	g.tokenSaveMu.Unlock()
+
+	if saveErr != nil && logger != nil {
+		logger.Warnf("Failed to persist Google Chat token state to %s: %v", path, saveErr)
+	}
+}
+
+func classifyTokenUpdate(prev, next googlechatclient.TokenState, hasPrev bool) (bool, bool) {
+	if !hasPrev || tokenStateMetaChanged(prev, next) {
+		return true, true
+	}
+
+	changed := false
+
+	for k, v := range next.Cookies {
+		if prev.Cookies[k] != v {
+			changed = true
+
+			if !isRollingCookie(k) {
+				return true, true
+			}
+		}
+	}
+
+	for k := range prev.Cookies {
+		if _, ok := next.Cookies[k]; !ok {
+			changed = true
+
+			if !isRollingCookie(k) {
+				return true, true
+			}
+		}
+	}
+
+	return changed, false
+}
+
+func tokenStateMetaChanged(prev, next googlechatclient.TokenState) bool {
+	return prev.AccountType != next.AccountType ||
+		prev.AuthUser != next.AuthUser ||
+		prev.XSRFToken != next.XSRFToken ||
+		prev.CSessionID != next.CSessionID ||
+		prev.UserID != next.UserID ||
+		prev.DisplayName != next.DisplayName ||
+		prev.Email != next.Email ||
+		prev.OrganizationID != next.OrganizationID
+}
+
+// isRollingCookie reports cookies that Google rotates opportunistically on
+// routine responses (as opposed to core auth or short-lived RotateCookies
+// PSIDTS tokens), so disk persistence can be coalesced safely.
+func isRollingCookie(name string) bool {
+	switch name {
+	case "OTZ", "SIDCC", "__Secure-1PSIDCC", "__Secure-3PSIDCC",
+		"NID", "AEC", "1P_JAR":
+		return true
+	default:
+		return false
+	}
+}
+
+func cloneTokenState(state googlechatclient.TokenState) googlechatclient.TokenState {
+	cp := state
+	if len(state.Cookies) > 0 {
+		cp.Cookies = make(map[string]string, len(state.Cookies))
+		maps.Copy(cp.Cookies, state.Cookies)
+	} else {
+		cp.Cookies = nil
+	}
+
+	return cp
 }
 
 func (g *GoogleChat) abortStartup(bridgeCancel context.CancelFunc) {
@@ -455,24 +677,12 @@ func (g *GoogleChat) buildClient(
 
 	tokenFile := rc.GoogleChat.TokenSaveFile
 	if tokenFile != "" {
+		g.tokenSaveMu.Lock()
+		g.tokenSaveFile = tokenFile
+		g.tokenSaveMu.Unlock()
+
 		gc.OnTokenUpdate = func(state googlechatclient.TokenState) {
-			if g.loggedOut.Load() {
-				return
-			}
-
-			g.tokenSaveMu.Lock()
-			if g.tokenWritesClosed || g.loggedOut.Load() {
-				g.tokenSaveMu.Unlock()
-
-				return
-			}
-
-			saveErr := saveTokenState(tokenFile, state)
-			g.tokenSaveMu.Unlock()
-
-			if saveErr != nil {
-				logger.Warnf("Failed to persist Google Chat token state to %s: %v", tokenFile, saveErr)
-			}
+			g.handleTokenUpdate(tokenFile, state)
 		}
 	}
 
@@ -695,7 +905,7 @@ func (g *GoogleChat) Logout(ctx context.Context) error {
 
 		g.wg.Wait()
 		g.logoutClientSync(ctx, g.gc)
-		g.closeTokenWrites()
+		g.flushAndCloseTokenWrites()
 
 		g.purgeCaches()
 	})

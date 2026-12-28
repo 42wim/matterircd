@@ -129,7 +129,8 @@ type Client struct {
 	tokenState                 TokenState
 	cachedChatCookieHeader     string
 	cachedAccountsCookieHeader string
-	cookieHeadersReady         bool
+	chatCookieHeaderReady      bool
+	accountsCookieHeaderReady  bool
 	boqAT                      string
 	boqSID                     string
 	boqBL                      string

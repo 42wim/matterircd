@@ -131,14 +131,16 @@ func (c *Client) webChannelLoop(ctx context.Context, reconnecting bool) {
 }
 
 type webChannelSession struct {
-	sid        string
-	aid        atomic.Int64
-	rid        atomic.Int64
-	ofs        atomic.Int64
-	sessionID  string
-	sendMu     sync.Mutex
-	subMu      sync.Mutex
-	subscribed map[string]struct{}
+	sid         string
+	aid         atomic.Int64
+	rid         atomic.Int64
+	ofs         atomic.Int64
+	sessionID   string
+	sendMu      sync.Mutex
+	drainBuf    [webChannelDrainBufSize]byte
+	subMu       sync.Mutex
+	subscribed  map[string]struct{}
+	chunkReader *bufio.Reader // owned exclusively by the session's long-poll goroutine
 }
 
 func (c *Client) setActiveSession(sess *webChannelSession) {
@@ -780,9 +782,47 @@ func (c *Client) sendStreamEvent(ctx context.Context, sess *webChannelSession, k
 	defer resp.Body.Close()
 
 	c.absorbResponseCookies(resp.Cookies())
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<20))
+	drainResponseBody(resp.Body, 1<<20, sess.drainBuf[:])
 
 	return c.handleWebChannelHTTPStatus(ctx, "", resp, false)
+}
+
+func drainResponseBody(r io.Reader, maxBytes int64, buf []byte) {
+	if r == nil || maxBytes <= 0 || len(buf) == 0 {
+		return
+	}
+
+	const maxZeroReads = 10
+
+	rem := maxBytes
+	zeroReads := 0
+
+	for rem > 0 {
+		p := buf
+		if int64(len(p)) > rem {
+			p = p[:rem]
+		}
+
+		n, err := r.Read(p)
+		if n > 0 {
+			rem -= int64(n)
+		}
+
+		if err != nil {
+			return
+		}
+
+		if n == 0 {
+			zeroReads++
+			if zeroReads >= maxZeroReads {
+				return
+			}
+
+			continue
+		}
+
+		zeroReads = 0
+	}
 }
 
 // WsPing verifies liveness of the active WebChannel event stream by sending a
@@ -1048,26 +1088,28 @@ func (c *Client) readWebChannelLongPoll(ctx context.Context, sess *webChannelSes
 	return hadFrames, nil
 }
 
-const webChannelReaderBufSize = 64 * 1024
+const (
+	webChannelReaderBufSize = 64 * 1024
+	webChannelDrainBufSize  = 4096
+)
 
-var webChannelReaderPool = sync.Pool{
-	New: func() any {
-		return bufio.NewReaderSize(nil, webChannelReaderBufSize)
-	},
+func sessionChunkReader(sess *webChannelSession, r io.Reader) *bufio.Reader {
+	if sess == nil {
+		return bufio.NewReaderSize(r, webChannelReaderBufSize)
+	}
+
+	if sess.chunkReader == nil {
+		sess.chunkReader = bufio.NewReaderSize(r, webChannelReaderBufSize)
+	} else {
+		sess.chunkReader.Reset(r)
+	}
+
+	return sess.chunkReader
 }
 
 func (c *Client) consumeWebChannelChunks(ctx context.Context, sess *webChannelSession, r io.Reader, stats *webChannelPollStats) (bool, error) {
-	reader, _ := webChannelReaderPool.Get().(*bufio.Reader)
-	if reader == nil {
-		reader = bufio.NewReaderSize(r, webChannelReaderBufSize)
-	} else {
-		reader.Reset(r)
-	}
-
-	defer func() {
-		reader.Reset(nil)
-		webChannelReaderPool.Put(reader)
-	}()
+	reader := sessionChunkReader(sess, r)
+	defer reader.Reset(nil)
 
 	hadFrames := false
 

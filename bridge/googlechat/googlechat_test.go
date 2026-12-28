@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -1062,6 +1063,272 @@ func TestGoogleChatStartupLifecycleLogoutPurgeAndConnected(t *testing.T) {
 
 	_, statErr := os.Stat(tokenPath)
 	assert.True(t, os.IsNotExist(statErr))
+}
+
+func waitForTokenFile(t *testing.T, path string) *googlechatclient.TokenState {
+	t.Helper()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		saved, err := loadTokenState(path)
+		if err == nil && saved != nil {
+			return saved
+		}
+
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	t.Fatalf("timed out waiting for token file %s to be written", path)
+
+	return nil
+}
+
+func TestGoogleChatTokenSaveCoalescingAndImmediateFlush(t *testing.T) {
+	tokenPath := filepath.Join(t.TempDir(), "gchat-tokens.json")
+	cfg := loadTestGoogleChatConfig(t, fmt.Sprintf("[googlechat]\nTokenSaveFile = %q\n", tokenPath))
+
+	g := &GoogleChat{
+		cfg:               cfg,
+		ctx:               t.Context(),
+		done:              make(chan struct{}),
+		tokenSaveDebounce: 50 * time.Millisecond,
+	}
+	gc := g.buildClient(cfg.Current(), bridge.Credentials{}, nil, nil, nil)
+	g.gc = gc
+	_ = gc.Logout(t.Context())
+
+	base := googlechatclient.TokenState{
+		AccountType: googlechatclient.AccountPersonal,
+		XSRFToken:   "xsrf-1",
+		Cookies: map[string]string{
+			"SID":              "sid-1",
+			"__Secure-1PSIDTS": "ts-1",
+			"__Secure-1PSIDCC": "cc-1",
+		},
+		UpdatedAt: time.Unix(1000, 0).UTC(),
+	}
+
+	// 1. Initial auth snapshot writes immediately.
+	gc.OnTokenUpdate(base)
+
+	saved, err := loadTokenState(tokenPath)
+	if err != nil {
+		t.Fatalf("expected initial token save, got %v", err)
+	}
+
+	assert.Equal(t, "sid-1", saved.Cookies["SID"])
+
+	// 2. Identical cookies/metadata (only UpdatedAt changed) skips disk write.
+	err = os.Remove(tokenPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	sameOnlyTime := cloneTokenState(base)
+	sameOnlyTime.UpdatedAt = time.Unix(2000, 0).UTC()
+	gc.OnTokenUpdate(sameOnlyTime)
+
+	_, statErr := os.Stat(tokenPath)
+	assert.True(t, os.IsNotExist(statErr))
+
+	// 3. Rolling-cookie-only updates coalesce and flush after debounce with the latest value.
+	roll1 := cloneTokenState(base)
+	roll1.Cookies["__Secure-1PSIDCC"] = "cc-2"
+	roll2 := cloneTokenState(base)
+	roll2.Cookies["__Secure-1PSIDCC"] = "cc-3"
+
+	gc.OnTokenUpdate(roll1)
+	gc.OnTokenUpdate(roll2)
+
+	_, statErr = os.Stat(tokenPath)
+	assert.True(t, os.IsNotExist(statErr))
+
+	saved = waitForTokenFile(t, tokenPath)
+	assert.Equal(t, "cc-3", saved.Cookies["__Secure-1PSIDCC"])
+
+	// 4. Urgent auth/rotation cookie flushes immediately and cancels any pending debounce timer.
+	err = os.Remove(tokenPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	g.tokenSaveMu.Lock()
+	g.tokenSaveDebounce = 10 * time.Minute
+	g.tokenSaveMu.Unlock()
+
+	roll3 := cloneTokenState(roll2)
+	roll3.Cookies["__Secure-1PSIDCC"] = "cc-4"
+	gc.OnTokenUpdate(roll3)
+
+	_, statErr = os.Stat(tokenPath)
+	assert.True(t, os.IsNotExist(statErr))
+
+	urgent := cloneTokenState(roll3)
+	urgent.Cookies["__Secure-1PSIDTS"] = "ts-2"
+	gc.OnTokenUpdate(urgent)
+
+	saved, err = loadTokenState(tokenPath)
+	if err != nil {
+		t.Fatalf("expected immediate flush on PSIDTS rotation, got %v", err)
+	}
+
+	assert.Equal(t, "ts-2", saved.Cookies["__Secure-1PSIDTS"])
+	assert.Equal(t, "cc-4", saved.Cookies["__Secure-1PSIDCC"])
+
+	g.tokenSaveMu.Lock()
+	assert.Nil(t, g.tokenSaveTimer)
+	g.tokenSaveMu.Unlock()
+
+	// 5. Clean Logout flushes pending rolling state before closing token writes.
+	err = os.Remove(tokenPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	roll4 := cloneTokenState(urgent)
+	roll4.Cookies["__Secure-1PSIDCC"] = "cc-5"
+	gc.OnTokenUpdate(roll4)
+
+	err = g.Logout(t.Context())
+	if err != nil {
+		t.Fatalf("Logout failed: %v", err)
+	}
+
+	saved, err = loadTokenState(tokenPath)
+	if err != nil {
+		t.Fatalf("expected Logout to flush pending rolling state, got %v", err)
+	}
+
+	assert.Equal(t, "cc-5", saved.Cookies["__Secure-1PSIDCC"])
+}
+
+func TestGoogleChatTokenSaveSkipsFlushOnAuthExpiredLogout(t *testing.T) {
+	tokenPath := filepath.Join(t.TempDir(), "gchat-tokens.json")
+	cfg := loadTestGoogleChatConfig(t, fmt.Sprintf("[googlechat]\nTokenSaveFile = %q\n", tokenPath))
+
+	g := &GoogleChat{
+		cfg:               cfg,
+		ctx:               t.Context(),
+		done:              make(chan struct{}),
+		tokenSaveDebounce: 10 * time.Minute,
+	}
+	gc := g.buildClient(cfg.Current(), bridge.Credentials{}, nil, nil, nil)
+	g.gc = gc
+	_ = gc.Logout(t.Context())
+
+	initial := googlechatclient.TokenState{
+		Cookies: map[string]string{"SID": "sid-1", "__Secure-1PSIDCC": "cc-1"},
+	}
+	gc.OnTokenUpdate(initial)
+
+	err := os.Remove(tokenPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	rolling := cloneTokenState(initial)
+	rolling.Cookies["__Secure-1PSIDCC"] = "cc-stale"
+	gc.OnTokenUpdate(rolling)
+
+	g.authExpired.Store(true)
+
+	err = g.Logout(t.Context())
+	if err != nil {
+		t.Fatalf("Logout failed: %v", err)
+	}
+
+	_, statErr := os.Stat(tokenPath)
+	assert.True(t, os.IsNotExist(statErr))
+
+	g.tokenSaveMu.Lock()
+	assert.Nil(t, g.tokenSaveTimer)
+	g.tokenSaveMu.Unlock()
+}
+
+func TestGoogleChatTokenSaveRevertCancelsTimerAndFailedSaveRetriesOnLogout(t *testing.T) {
+	tokenPath := filepath.Join(t.TempDir(), "gchat-tokens.json")
+	cfg := loadTestGoogleChatConfig(t, fmt.Sprintf("[googlechat]\nTokenSaveFile = %q\n", tokenPath))
+
+	g := &GoogleChat{
+		cfg:               cfg,
+		ctx:               t.Context(),
+		done:              make(chan struct{}),
+		tokenSaveDebounce: 10 * time.Minute,
+	}
+	gc := g.buildClient(cfg.Current(), bridge.Credentials{}, nil, nil, nil)
+	g.gc = gc
+	_ = gc.Logout(t.Context())
+
+	initial := googlechatclient.TokenState{
+		Cookies: map[string]string{
+			"SID":              "sid-1",
+			"__Secure-1PSIDTS": "ts-1",
+			"__Secure-1PSIDCC": "cc-1",
+		},
+	}
+	gc.OnTokenUpdate(initial)
+
+	err := os.Remove(tokenPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Rolling update arms timer; reverting back to lastSavedTokenState cancels timer without writing.
+	rolling := cloneTokenState(initial)
+	rolling.Cookies["__Secure-1PSIDCC"] = "cc-2"
+	gc.OnTokenUpdate(rolling)
+
+	g.tokenSaveMu.Lock()
+	assert.NotNil(t, g.tokenSaveTimer)
+	assert.True(t, g.hasPendingTokenState)
+	g.tokenSaveMu.Unlock()
+
+	gc.OnTokenUpdate(cloneTokenState(initial))
+
+	g.tokenSaveMu.Lock()
+	assert.Nil(t, g.tokenSaveTimer)
+	assert.False(t, g.hasPendingTokenState)
+	g.tokenSaveMu.Unlock()
+
+	_, statErr := os.Stat(tokenPath)
+	assert.True(t, os.IsNotExist(statErr))
+
+	// 2. Transient saveTokenState failure retains pendingTokenState so clean Logout retries once.
+	err = os.Mkdir(tokenPath, 0o700)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	err = os.WriteFile(filepath.Join(tokenPath, "blocker"), []byte("x"), 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	urgent := cloneTokenState(initial)
+	urgent.Cookies["__Secure-1PSIDTS"] = "ts-rotated-after-failure"
+	gc.OnTokenUpdate(urgent)
+
+	g.tokenSaveMu.Lock()
+	assert.True(t, g.hasPendingTokenState)
+	g.tokenSaveMu.Unlock()
+
+	// Remove the directory obstacle before Logout so the final flush succeeds.
+	err = os.RemoveAll(tokenPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	err = g.Logout(t.Context())
+	if err != nil {
+		t.Fatalf("Logout failed: %v", err)
+	}
+
+	saved, err := loadTokenState(tokenPath)
+	if err != nil {
+		t.Fatalf("expected Logout to retry and persist failed urgent state, got %v", err)
+	}
+
+	assert.Equal(t, "ts-rotated-after-failure", saved.Cookies["__Secure-1PSIDTS"])
 }
 
 func TestGoogleChatDeleteAndEditCacheHygiene(t *testing.T) {

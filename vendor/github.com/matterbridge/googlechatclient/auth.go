@@ -190,7 +190,7 @@ func (c *Client) Authenticate(ctx context.Context) error {
 		return err
 	}
 
-	c.notifyTokenUpdate(c.TokenState())
+	c.notifyTokenUpdate()
 
 	return nil
 }
@@ -661,7 +661,7 @@ func (c *Client) handleUnauthorized(ctx context.Context) error {
 	c.consecutiveAuthFailures.Store(0)
 	c.lastReauth = time.Now()
 	c.reauthMu.Unlock()
-	c.notifyTokenUpdate(c.TokenState())
+	c.notifyTokenUpdate()
 
 	return nil
 }
@@ -734,15 +734,15 @@ func (c *Client) applyAuthHeaders(req *http.Request) {
 
 func (c *Client) refreshCookieHeadersLocked() {
 	c.cachedChatCookieHeader = formatCookieHeader(c.tokenState.Cookies, c.tokenState.CSessionID, isAccountsHostOnlyCookie)
-	c.cachedAccountsCookieHeader = formatCookieHeader(c.tokenState.Cookies, "", isChatHostOnlyCookie)
-	c.cookieHeadersReady = true
+	c.chatCookieHeaderReady = true
+	c.accountsCookieHeaderReady = false
 }
 
 func (c *Client) applyCookieAndAuthUserHeaders(req *http.Request) {
 	c.authMu.RLock()
 
 	cookieHeader := c.cachedChatCookieHeader
-	if !c.cookieHeadersReady {
+	if !c.chatCookieHeaderReady {
 		cookieHeader = formatCookieHeader(c.tokenState.Cookies, c.tokenState.CSessionID, isAccountsHostOnlyCookie)
 	}
 
@@ -760,13 +760,21 @@ func (c *Client) applyCookieAndAuthUserHeaders(req *http.Request) {
 
 func (c *Client) applyRotateCookieHeader(req *http.Request) {
 	c.authMu.RLock()
-
+	ready := c.accountsCookieHeaderReady
 	cookieHeader := c.cachedAccountsCookieHeader
-	if !c.cookieHeadersReady {
-		cookieHeader = formatCookieHeader(c.tokenState.Cookies, "", isChatHostOnlyCookie)
-	}
-
 	c.authMu.RUnlock()
+
+	if !ready {
+		c.authMu.Lock()
+
+		if !c.accountsCookieHeaderReady {
+			c.cachedAccountsCookieHeader = formatCookieHeader(c.tokenState.Cookies, "", isChatHostOnlyCookie)
+			c.accountsCookieHeaderReady = true
+		}
+
+		cookieHeader = c.cachedAccountsCookieHeader
+		c.authMu.Unlock()
+	}
 
 	if cookieHeader != "" {
 		req.Header.Set("Cookie", cookieHeader)
@@ -842,13 +850,45 @@ func (c *Client) runCookieRotation(ctx context.Context) {
 	}
 }
 
+func (c *Client) absorbCookieLocked(ck *http.Cookie, now time.Time) (bool, bool, bool) {
+	if isStaleCookie(ck, now) {
+		return false, false, false
+	}
+
+	// Preserve root-path COMPASS (carrying dynamite=<csessionid>) against
+	// non-root subpath COMPASS cookies.
+	if ck.Name == compassCookieName && ck.Path != "" && ck.Path != "/" && extractCSessionID(ck.Value) == "" {
+		return false, false, false
+	}
+
+	var chatChanged, accountsChanged, persistChanged bool
+
+	if c.tokenState.Cookies[ck.Name] != ck.Value {
+		c.tokenState.Cookies[ck.Name] = ck.Value
+		chatChanged = !isAccountsHostOnlyCookie(ck.Name)
+		accountsChanged = !isChatHostOnlyCookie(ck.Name)
+		persistChanged = !isVolatileCookie(ck.Name)
+	}
+
+	if ck.Name == compassCookieName {
+		if csid := extractCSessionID(ck.Value); csid != "" && csid != c.tokenState.CSessionID {
+			c.tokenState.CSessionID = csid
+			chatChanged = true
+			persistChanged = true
+		}
+	}
+
+	return chatChanged, accountsChanged, persistChanged
+}
+
 func (c *Client) absorbResponseCookies(cookies []*http.Cookie) {
 	if len(cookies) == 0 {
 		return
 	}
 
 	now := time.Now()
-	changed := false
+
+	var chatChanged, accountsChanged, persistChanged bool
 
 	c.authMu.Lock()
 
@@ -857,38 +897,58 @@ func (c *Client) absorbResponseCookies(cookies []*http.Cookie) {
 	}
 
 	for _, ck := range cookies {
-		if isStaleCookie(ck, now) {
-			continue
+		cc, ac, pc := c.absorbCookieLocked(ck, now)
+		if cc {
+			chatChanged = true
 		}
 
-		// Preserve root-path COMPASS (carrying dynamite=<csessionid>) against
-		// non-root subpath COMPASS cookies.
-		if ck.Name == compassCookieName && ck.Path != "" && ck.Path != "/" && extractCSessionID(ck.Value) == "" {
-			continue
+		if ac {
+			accountsChanged = true
 		}
 
-		if c.tokenState.Cookies[ck.Name] != ck.Value {
-			c.tokenState.Cookies[ck.Name] = ck.Value
-			changed = true
-		}
-
-		if ck.Name == compassCookieName {
-			if csid := extractCSessionID(ck.Value); csid != "" && csid != c.tokenState.CSessionID {
-				c.tokenState.CSessionID = csid
-				changed = true
-			}
+		if pc {
+			persistChanged = true
 		}
 	}
 
-	if changed {
-		c.refreshCookieHeadersLocked()
+	if chatChanged {
+		c.cachedChatCookieHeader = formatCookieHeader(c.tokenState.Cookies, c.tokenState.CSessionID, isAccountsHostOnlyCookie)
+		c.chatCookieHeaderReady = true
+	}
+
+	if accountsChanged {
+		c.accountsCookieHeaderReady = false
+	}
+
+	var snapshot *TokenState
+
+	onTokenUpdate := c.OnTokenUpdate
+	if persistChanged {
 		c.tokenState.UpdatedAt = now.UTC()
+
+		if onTokenUpdate != nil {
+			cp := c.tokenState
+			cp.Cookies = cloneStringMap(c.tokenState.Cookies)
+			snapshot = &cp
+		}
 	}
 
 	c.authMu.Unlock()
 
-	if changed {
-		c.notifyTokenUpdate(c.TokenState())
+	if snapshot != nil {
+		onTokenUpdate(*snapshot)
+	}
+}
+
+// isVolatileCookie reports ephemeral non-auth/telemetry cookies rotated
+// frequently on Google responses. They remain absorbed into in-memory Cookie
+// headers, but changing them alone does not require persisting TokenState.
+func isVolatileCookie(name string) bool {
+	switch name {
+	case "OTZ", "NID", "AEC", "1P_JAR":
+		return true
+	default:
+		return false
 	}
 }
 
@@ -1012,12 +1072,11 @@ func sapisidAuthHeader(sapisid, origin string, now time.Time) string {
 	return "SAPISIDHASH " + hash + " SAPISID1PHASH " + hash + " SAPISID3PHASH " + hash
 }
 
-func (c *Client) notifyTokenUpdate(state TokenState) {
-	if c.OnTokenUpdate == nil {
+func (c *Client) notifyTokenUpdate() {
+	onTokenUpdate := c.OnTokenUpdate
+	if onTokenUpdate == nil {
 		return
 	}
 
-	cp := state
-	cp.Cookies = cloneStringMap(state.Cookies)
-	c.OnTokenUpdate(cp)
+	onTokenUpdate(c.TokenState())
 }

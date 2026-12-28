@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/42wim/matterircd/bridge"
@@ -164,4 +165,75 @@ func TestGoogleChatEventConnectedRespectsCanceledContext(t *testing.T) {
 	g.connected.Store(false)
 	g.dispatchClientMessage(&googlechatclient.Message{Type: googlechatclient.EventConnected})
 	assert.False(t, g.connected.Load())
+}
+
+func BenchmarkGoogleChatOnTokenUpdateRolling(b *testing.B) {
+	tmpDir := b.TempDir()
+	tokenFile := filepath.Join(tmpDir, "gchat-tokens.json")
+	cfgPath := filepath.Join(tmpDir, "matterircd.toml")
+
+	cfgData := fmt.Sprintf("[googlechat]\nTokenSaveFile = %q\n", tokenFile)
+
+	err := os.WriteFile(cfgPath, []byte(cfgData), 0o600)
+	if err != nil {
+		b.Fatal(err)
+	}
+
+	cfg, err := config.Load(cfgPath, pflag.NewFlagSet("bench", pflag.ContinueOnError))
+	if err != nil {
+		b.Fatal(err)
+	}
+
+	g := &GoogleChat{
+		cfg:  cfg,
+		ctx:  b.Context(),
+		done: make(chan struct{}),
+	}
+	gc := g.buildClient(cfg.Current(), bridge.Credentials{}, nil, nil, nil)
+	g.gc = gc
+
+	pad := strings.Repeat("x", 10)
+	cookieNames := []string{
+		"SID", "HSID", "SSID", "OSID", "SAPISID",
+		"__Secure-1PSID", "__Secure-1PSIDTS",
+	}
+	makeState := func(cc string) googlechatclient.TokenState {
+		cookies := make(map[string]string, len(cookieNames)+2)
+		for _, name := range cookieNames {
+			cookies[name] = strings.ToLower(name) + "-bench-" + pad
+		}
+
+		cookies["COMPASS"] = "dynamite=csess-" + pad[:5]
+		cookies["__Secure-1PSIDCC"] = cc
+
+		return googlechatclient.TokenState{
+			AccountType: googlechatclient.AccountPersonal,
+			Cookies:     cookies,
+			XSRFToken:   "xsrf-" + pad[:5],
+			CSessionID:  "csess-" + pad[:5],
+			UserID:      "user-bench",
+			Email:       "bench@example.com",
+		}
+	}
+
+	// Persist initial auth state before measuring steady-state rolling updates.
+	gc.OnTokenUpdate(makeState("1psidcc-initial"))
+
+	states := [2]googlechatclient.TokenState{
+		makeState("1psidcc-rot-a"),
+		makeState("1psidcc-rot-b"),
+	}
+
+	i := 0
+
+	b.ReportAllocs()
+	b.ResetTimer()
+
+	for b.Loop() {
+		gc.OnTokenUpdate(states[i&1])
+		i++
+	}
+
+	b.StopTimer()
+	_ = g.Logout(b.Context())
 }
