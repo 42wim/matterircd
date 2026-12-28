@@ -52,10 +52,11 @@ type Signal struct {
 	reconnectRefreshGroups   atomic.Bool
 	onWsDisconnect           func(error)
 
-	done       chan struct{}
-	logoutOnce sync.Once
-	workerMu   sync.Mutex
-	wg         sync.WaitGroup
+	done        chan struct{}
+	logoutOnce  sync.Once
+	workerMu    sync.Mutex
+	reconnectMu sync.Mutex
+	wg          sync.WaitGroup
 
 	unregisterReloadHook func()
 
@@ -363,21 +364,31 @@ func (s *Signal) prepareWsConnect(sc *signalclient.Client) bool {
 	isReconnect := s.reconnectSyncNeeded.Swap(false)
 	if !isReconnect && s.initialClientConnectSeen.CompareAndSwap(false, true) &&
 		!s.initialConnectSent.CompareAndSwap(false, true) {
+		s.connected.Store(true)
+
 		return false
 	}
 
 	s.initialClientConnectSeen.Store(true)
 	s.initialConnectSent.Store(true)
+	s.connected.Store(true)
 
 	if isReconnect {
-		if s.cfg != nil && s.cfg.Current().Signal.ForceSyncOnReconnect {
-			s.syncOnReconnect(sc)
-		} else if sc != nil && s.reconnectRefreshGroups.Swap(false) {
-			sc.RefreshGroups(s.ctx)
-		}
+		s.runReconnectSync(sc)
 	}
 
-	return !s.loggedOut.Load() && s.ctx.Err() == nil && !s.authExpired.Load()
+	return !s.loggedOut.Load() && s.ctx.Err() == nil && !s.authExpired.Load() && !s.reconnectSyncNeeded.Load()
+}
+
+func (s *Signal) runReconnectSync(sc *signalclient.Client) {
+	s.reconnectMu.Lock()
+	defer s.reconnectMu.Unlock()
+
+	if s.cfg != nil && s.cfg.Current().Signal.ForceSyncOnReconnect {
+		s.syncOnReconnect(sc)
+	} else if sc != nil && s.reconnectRefreshGroups.Swap(false) {
+		sc.RefreshGroups(s.ctx)
+	}
 }
 
 func (s *Signal) syncOnReconnect(sc *signalclient.Client) {
@@ -686,6 +697,11 @@ func (s *Signal) recordSentMessage(convID string, isGroup bool, ts uint64, text,
 	}
 
 	expiresAt := s.history.takePendingExpiry(id)
+	if expiresAt.IsZero() && isGroup && s.sc != nil {
+		if g := s.sc.GetGroup(convID); g != nil && g.DisappearingMessagesDuration > 0 {
+			expiresAt = computeMessageExpiry(int64(ts), g.DisappearingMessagesDuration) //nolint:gosec // Unix millisecond timestamps fit in int64.
+		}
+	}
 
 	s.msgMetaCache.Add(id, msgMeta{
 		convID:    convID,
@@ -801,7 +817,7 @@ func (s *Signal) getNonExpiredCachedMessage(convID, authorACI string, ts uint64)
 }
 
 func (s *Signal) resolvePostMeta(convID, rawPostID string) (msgMeta, bool) {
-	clean := strings.TrimPrefix(strings.TrimSpace(rawPostID), "@@")
+	clean := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(rawPostID), "@@"))
 	if clean == "" {
 		return msgMeta{}, false
 	}

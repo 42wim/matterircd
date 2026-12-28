@@ -95,12 +95,13 @@ func (u *User) AboutText() string {
 
 // Group represents a Signal Groups v2 conversation.
 type Group struct {
-	ID          string // Base64-encoded Signal group identifier
-	Title       string
-	Description string
-	Revision    uint32
-	Members     []string // Member ACI UUIDs
-	Admins      []string // Admin ACI UUIDs
+	ID                           string // Base64-encoded Signal group identifier
+	Title                        string
+	Description                  string
+	Revision                     uint32
+	DisappearingMessagesDuration uint32   // Disappearing message timer in seconds (0 = disabled)
+	Members                      []string // Member ACI UUIDs
+	Admins                       []string // Admin ACI UUIDs
 }
 
 // Attachment holds metadata and an opaque download handle for an encrypted Signal attachment.
@@ -144,11 +145,12 @@ type Quote struct {
 	TextStyles []TextStyle
 }
 
-// SendOptions configures optional quote, mention, and text style metadata on outbound messages.
+// SendOptions configures optional quote, mention, text style, and disappearing timer metadata on outbound messages.
 type SendOptions struct {
-	Quote      *Quote
-	Mentions   []Mention
-	TextStyles []TextStyle
+	Quote            *Quote
+	Mentions         []Mention
+	TextStyles       []TextStyle
+	ExpiresInSeconds uint32
 }
 
 // ChatMessage represents a normalized Signal DM or group message.

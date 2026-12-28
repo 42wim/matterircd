@@ -18,6 +18,7 @@ const (
 	profileFetchTimeout    = 3 * time.Second
 	profileRefreshTTL      = 5 * time.Minute
 	profileErrorCooldown   = 30 * time.Second
+	storageSyncTimeout     = 15 * time.Second
 	maxProfileFetchEntries = 4096
 )
 
@@ -153,32 +154,67 @@ func (c *Client) GetUser(id string) *User {
 	return cloneUser(c.Users.users[c.resolveACILocked(id)])
 }
 
-// SyncContacts triggers a storage/contact sync against Signal and loads cached recipients.
+// SyncContacts performs a bounded storage/contact sync against Signal under
+// Client's tracked worker lifecycle and loads refreshed recipients from the store.
 func (c *Client) SyncContacts(ctx context.Context) {
+	if !c.enterWorker() {
+		return
+	}
+	defer c.wg.Done()
+
 	c.RLock()
 	sm := c.sm
+	sessionCtx := c.Ctx
+	storageSyncFn := c.storageSyncFunc
 	c.RUnlock()
 
-	if sm == nil {
+	if (sm == nil && storageSyncFn == nil) || c.closing.Load() {
 		return
 	}
 
-	logCtx := c.withLogCtx(ctx)
+	syncCtx, cancel := context.WithTimeout(ctx, storageSyncTimeout)
+	defer cancel()
 
-	sm.QueueStorageSync(logCtx)
+	if sessionCtx != nil && sessionCtx != ctx {
+		stop := context.AfterFunc(sessionCtx, cancel) //nolint:contextcheck // Propagates session logout cancellation onto caller ctx.
+		defer stop()
+	}
 
-	if sm.Store != nil && sm.Store.RecipientStore != nil {
-		recipients, err := sm.Store.RecipientStore.LoadAllContacts(ctx)
-		if err != nil {
-			c.logger.Debugf("LoadAllContacts failed: %v", err)
+	if syncCtx.Err() != nil {
+		return
+	}
 
-			return
-		}
+	logCtx := c.withLogCtx(syncCtx)
+	if storageSyncFn != nil {
+		storageSyncFn(logCtx)
+	} else {
+		sm.StorageSync(logCtx)
+	}
 
-		for _, r := range recipients {
-			if u := recipientToUser(r, c.Me()); u != nil {
-				c.CacheUser(u)
-			}
+	if syncCtx.Err() != nil || c.closing.Load() {
+		return
+	}
+
+	c.loadContactsFromStore(syncCtx, sm)
+}
+
+func (c *Client) loadContactsFromStore(ctx context.Context, sm *signalmeow.Client) {
+	if sm == nil || sm.Store == nil || sm.Store.RecipientStore == nil {
+		return
+	}
+
+	recipients, err := sm.Store.RecipientStore.LoadAllContacts(ctx)
+	if err != nil {
+		c.logger.Debugf("LoadAllContacts failed: %v", err)
+
+		return
+	}
+
+	me := c.Me()
+
+	for _, r := range recipients {
+		if u := recipientToUser(r, me); u != nil {
+			c.CacheUser(u)
 		}
 	}
 }

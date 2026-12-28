@@ -1809,3 +1809,430 @@ func TestSignalWhoisParity(t *testing.T) {
 
 	assert.Equal(t, []string{"ops"}, chs)
 }
+
+func TestSignalResolvePostMetaCaseInsensitiveTombstoneAndExpiry(t *testing.T) {
+	sc := signalclient.New(signalclient.Credentials{})
+	aliceACI := "11111111-2222-3333-4444-555555555555"
+	sc.User = &signalclient.User{ACI: aliceACI, Me: true}
+	sc.CacheUser(sc.User)
+	sc.CacheGroup(&signalclient.Group{ID: "grp-1", Title: "Ops", Members: []string{aliceACI}})
+
+	metaCache, _ := lru.New[string, msgMeta](64)
+	s := &Signal{
+		sc:           sc,
+		msgMetaCache: metaCache,
+	}
+
+	tsDeleted := uint64(1700000001000)
+	delID := encodeSignalID("grp-1", aliceACI, tsDeleted)
+	metaCache.Add(delID, msgMeta{deleted: true})
+
+	// Uppercase ID must hit the lowercase delete tombstone and not resurrect via decodeSignalID.
+	_, ok := s.resolvePostMeta("grp-1", "@@"+strings.ToUpper(delID))
+	assert.False(t, ok)
+
+	tsExpired := uint64(1700000002000)
+	expID := encodeSignalID("grp-1", aliceACI, tsExpired)
+	metaCache.Add(expID, msgMeta{
+		convID:    "grp-1",
+		timestamp: tsExpired,
+		authorACI: aliceACI,
+		isGroup:   true,
+		expiresAt: time.Now().Add(-time.Second),
+	})
+
+	_, ok = s.resolvePostMeta("grp-1", strings.ToUpper(expID))
+	assert.False(t, ok)
+
+	tsValid := uint64(1700000003000)
+	validID := encodeSignalID("grp-1", aliceACI, tsValid)
+	metaCache.Add(validID, msgMeta{
+		convID:    "grp-1",
+		timestamp: tsValid,
+		authorACI: aliceACI,
+		isGroup:   true,
+	})
+
+	got, ok := s.resolvePostMeta("grp-1", "@@"+strings.ToUpper(validID))
+	assert.True(t, ok)
+	assert.Equal(t, tsValid, got.timestamp)
+}
+
+func TestSignalDeleteForMeOfSessionSentMessageNotDropped(t *testing.T) {
+	cfgPath := filepath.Join(t.TempDir(), "matterircd.toml")
+
+	err := os.WriteFile(cfgPath, []byte(""), 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := config.Load(cfgPath, pflag.NewFlagSet("test", pflag.ContinueOnError))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ownACI := "11111111-2222-3333-4444-555555555555"
+	sc := signalclient.New(signalclient.Credentials{})
+	sc.User = &signalclient.User{ACI: ownACI, ProfileName: "Me", Me: true}
+	sc.CacheUser(sc.User)
+	sc.CacheGroup(&signalclient.Group{ID: "grp-1", Title: "Ops", Members: []string{ownACI}})
+
+	metaCache, _ := lru.New[string, msgMeta](64)
+	lastSent, _ := lru.New[string, lastSentEntry](64)
+	evCh := make(chan *bridge.Event, 8)
+
+	s := &Signal{
+		sc:               sc,
+		cfg:              cfg,
+		ctx:              t.Context(),
+		done:             make(chan struct{}),
+		eventChan:        evCh,
+		msgMetaCache:     metaCache,
+		msgLastSentCache: lastSent,
+		history:          newHistoryStore(20),
+		chanByID:         make(map[string]string),
+		idByChan:         make(map[string]string),
+		nickByACI:        make(map[string]string),
+		aciByNick:        make(map[string]string),
+		realByACI:        make(map[string]string),
+		fallbackNicks:    make(map[string]string),
+	}
+	s.rebuildNames()
+
+	origTS := uint64(time.Now().Add(-5 * time.Second).UnixMilli()) //nolint:gosec // Positive Unix millisecond timestamp.
+	msgID := s.recordSentMessage("grp-1", true, origTS, "hello", "")
+
+	// Simulate phone-initiated DeleteForMe with distinct delete timestamp and original TargetTimestamp.
+	s.handlePostDeleted(&signalclient.Message{
+		Type:    signalclient.EventPostDeleted,
+		ConvID:  "grp-1",
+		IsGroup: true,
+		Post: &signalclient.ChatMessage{
+			Timestamp:       origTS + 500,
+			TargetTimestamp: origTS,
+			ConvID:          "grp-1",
+			IsGroup:         true,
+			SenderACI:       ownACI,
+		},
+	})
+
+	evs := drainSignalEvents(evCh)
+	assert.Len(t, evs, 1)
+
+	cm, ok := evs[0].Data.(*bridge.ChannelMessageEvent)
+	assert.True(t, ok)
+	assert.Equal(t, eventPostDeleted, cm.Event)
+	assert.Equal(t, msgID, cm.MessageID)
+	assert.Contains(t, cm.Text, "(message deleted)")
+	assert.Empty(t, s.GetLastSentMsgs())
+
+	_, resolved := s.resolvePostMeta("grp-1", msgID)
+	assert.False(t, resolved)
+}
+
+func TestSignalPrepareWsConnectRestoresConnectedAndChecksMidSyncDisconnect(t *testing.T) {
+	cfgPath := filepath.Join(t.TempDir(), "matterircd.toml")
+
+	err := os.WriteFile(cfgPath, []byte(""), 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := config.Load(cfgPath, pflag.NewFlagSet("test", pflag.ContinueOnError))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	sc := signalclient.New(signalclient.Credentials{})
+	s := &Signal{
+		sc:            sc,
+		cfg:           cfg,
+		ctx:           t.Context(),
+		done:          make(chan struct{}),
+		chanByID:      make(map[string]string),
+		idByChan:      make(map[string]string),
+		nickByACI:     make(map[string]string),
+		aciByNick:     make(map[string]string),
+		realByACI:     make(map[string]string),
+		fallbackNicks: make(map[string]string),
+	}
+	s.initialLoginDone.Store(true)
+	s.initialConnectSent.Store(true)
+	s.initialClientConnectSeen.Store(true)
+
+	// Disconnect clears s.connected; prepareWsConnect must restore s.connected even if EventConnected was dropped.
+	s.handleWsDisconnect(errors.New("drop"), nil)
+	assert.False(t, s.connected.Load())
+
+	assert.True(t, s.prepareWsConnect(sc))
+	assert.True(t, s.connected.Load())
+}
+
+func TestSignalExistingGroupRenameEmitsDisplacedBeforeRenamed(t *testing.T) {
+	ownACI := "11111111-2222-3333-4444-555555555555"
+	sc := signalclient.New(signalclient.Credentials{})
+	sc.User = &signalclient.User{ACI: ownACI, ProfileName: "Me", Me: true}
+	sc.CacheUser(sc.User)
+
+	// grp-z initially owns #alpha; grp-a initially owns #beta.
+	// When grp-a renames to "Alpha", grp-a sorts first and takes #alpha, displacing grp-z to #alpha-<hash>.
+	grpZ := &signalclient.Group{ID: "grp-z", Title: "Alpha", Members: []string{ownACI}}
+	grpA := &signalclient.Group{ID: "grp-a", Title: "Beta", Members: []string{ownACI}}
+
+	sc.CacheGroup(grpZ)
+	sc.CacheGroup(grpA)
+
+	evCh := make(chan *bridge.Event, 16)
+	s := &Signal{
+		sc:             sc,
+		ctx:            t.Context(),
+		done:           make(chan struct{}),
+		eventChan:      evCh,
+		chanByID:       make(map[string]string),
+		idByChan:       make(map[string]string),
+		nickByACI:      make(map[string]string),
+		aciByNick:      make(map[string]string),
+		realByACI:      make(map[string]string),
+		fallbackNicks:  make(map[string]string),
+		groupSnapshots: make(map[string]*signalclient.Group),
+	}
+	s.snapshotAllGroups()
+	s.rebuildNames()
+
+	assert.Equal(t, "alpha", s.channelNameByID("grp-z"))
+	assert.Equal(t, "beta", s.channelNameByID("grp-a"))
+
+	updatedA := &signalclient.Group{ID: "grp-a", Title: "Alpha", Members: []string{ownACI}}
+	sc.CacheGroup(updatedA)
+	s.handleGroupUpdate(&signalclient.Message{
+		Type:    signalclient.EventGroupUpdate,
+		ConvID:  "grp-a",
+		IsGroup: true,
+		Group:   updatedA,
+		UserID:  ownACI,
+	})
+
+	evs := drainSignalEvents(evCh)
+
+	var updates []*bridge.ChannelUpdateEvent
+
+	for _, ev := range evs {
+		if cu, ok := ev.Data.(*bridge.ChannelUpdateEvent); ok {
+			updates = append(updates, cu)
+		}
+	}
+
+	assert.Len(t, updates, 2)
+	// Displaced grp-z MUST vacate #alpha BEFORE grp-a moves into #alpha.
+	assert.Equal(t, "grp-z", updates[0].ChannelID)
+	assert.True(t, strings.HasPrefix(updates[0].Name, "alpha-"))
+	assert.Equal(t, "grp-a", updates[1].ChannelID)
+	assert.Equal(t, "alpha", updates[1].Name)
+}
+
+func TestSignalFormatOutboundCTCPAction(t *testing.T) {
+	cfgPath := filepath.Join(t.TempDir(), "matterircd.toml")
+
+	err := os.WriteFile(cfgPath, []byte(""), 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := config.Load(cfgPath, pflag.NewFlagSet("test", pflag.ContinueOnError))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	aliceACI := "22222222-3333-4444-5555-666666666666"
+	sc := signalclient.New(signalclient.Credentials{})
+	sc.CacheUser(&signalclient.User{ACI: aliceACI, ProfileName: "Alice"})
+	sc.CacheGroup(&signalclient.Group{ID: "grp-1", Title: "Ops", Members: []string{aliceACI}})
+
+	s := &Signal{
+		sc:            sc,
+		cfg:           cfg,
+		chanByID:      make(map[string]string),
+		idByChan:      make(map[string]string),
+		nickByACI:     make(map[string]string),
+		aciByNick:     make(map[string]string),
+		realByACI:     make(map[string]string),
+		fallbackNicks: make(map[string]string),
+	}
+	s.rebuildNames()
+
+	// Plain DM /me unwraps CTCP ACTION and applies Signal ITALIC style.
+	body, mentions, styles := s.formatOutboundMessage("\x01ACTION waves\x01", aliceACI, false)
+	assert.Equal(t, "waves", body)
+	assert.Empty(t, mentions)
+	assert.Equal(t, []signalclient.TextStyle{{Style: styleItalic, Start: 0, Length: 5}}, styles)
+
+	// Nested Markdown and surrogate-pair emoji compute UTF-16 lengths accurately.
+	body, _, styles = s.formatOutboundMessage("\x01ACTION waves **hard** 🚀\x01", aliceACI, false)
+	assert.Equal(t, "waves hard 🚀", body)
+	assert.Equal(t, []signalclient.TextStyle{
+		{Style: styleItalic, Start: 0, Length: 13},
+		{Style: styleBold, Start: 6, Length: 4},
+	}, styles)
+
+	// Group /me with @mention replaces @alice with \uFFFC and adjusts outer ITALIC range.
+	body, mentions, styles = s.formatOutboundMessage("\x01ACTION pokes @alice!\x01", "grp-1", true)
+	assert.Equal(t, "pokes \uFFFC!", body)
+	assert.Equal(t, []signalclient.Mention{{AuthorACI: aliceACI, Start: 6, Length: 1}}, mentions)
+	assert.Equal(t, []signalclient.TextStyle{{Style: styleItalic, Start: 0, Length: 8}}, styles)
+
+	// Empty action does not leak control bytes or zero-length styles.
+	body, _, styles = s.formatOutboundMessage("\x01ACTION \x01", aliceACI, false)
+	assert.Empty(t, body)
+	assert.Empty(t, styles)
+
+	// DisableMarkdown still unwraps CTCP ACTION and italicizes without parsing Markdown delimiters.
+	noMDPath := filepath.Join(t.TempDir(), "nomd.toml")
+
+	err = os.WriteFile(noMDPath, []byte("[signal]\nDisableMarkdown = true\n"), 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	noMDCfg, err := config.Load(noMDPath, pflag.NewFlagSet("test", pflag.ContinueOnError))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	s.cfg = noMDCfg
+	body, _, styles = s.formatOutboundMessage("\x01ACTION waves *hello*\x01", aliceACI, false)
+	assert.Equal(t, "waves *hello*", body)
+	assert.Equal(t, []signalclient.TextStyle{{Style: styleItalic, Start: 0, Length: 13}}, styles)
+}
+
+func TestSignalLocalGroupMutationsEmitIRCEventsAndIdempotentEcho(t *testing.T) {
+	ownACI := "11111111-2222-3333-4444-555555555555"
+	aliceACI := "22222222-3333-4444-5555-666666666666"
+	sc := signalclient.New(signalclient.Credentials{})
+	sc.User = &signalclient.User{ACI: ownACI, ProfileName: "Me", Me: true}
+	sc.CacheUser(sc.User)
+	sc.CacheUser(&signalclient.User{ACI: aliceACI, ProfileName: "Alice"})
+	sc.CacheGroup(&signalclient.Group{ID: "grp-1", Title: "Ops", Description: "old", Members: []string{ownACI}})
+
+	evCh := make(chan *bridge.Event, 16)
+	s := &Signal{
+		sc:             sc,
+		ctx:            t.Context(),
+		done:           make(chan struct{}),
+		eventChan:      evCh,
+		chanByID:       make(map[string]string),
+		idByChan:       make(map[string]string),
+		nickByACI:      make(map[string]string),
+		aciByNick:      make(map[string]string),
+		realByACI:      make(map[string]string),
+		fallbackNicks:  make(map[string]string),
+		groupSnapshots: make(map[string]*signalclient.Group),
+	}
+	s.snapshotAllGroups()
+	s.rebuildNames()
+
+	// Local Invite + SetTopic EventGroupUpdate emits channel_add and channel_topic.
+	invited := &signalclient.Group{ID: "grp-1", Title: "Ops", Description: "new", Members: []string{ownACI, aliceACI}}
+	sc.CacheGroup(invited)
+	s.handleGroupUpdate(&signalclient.Message{
+		Type:    signalclient.EventGroupUpdate,
+		ConvID:  "grp-1",
+		IsGroup: true,
+		Group:   invited,
+		UserID:  ownACI,
+	})
+
+	evs := drainSignalEvents(evCh)
+	assert.Len(t, evs, 2)
+	assert.Equal(t, "channel_add", evs[0].Type)
+	assert.Equal(t, "channel_topic", evs[1].Type)
+
+	// Re-delivering the same state (e.g. from another linked device) is a no-op.
+	s.handleGroupUpdate(&signalclient.Message{
+		Type:    signalclient.EventGroupUpdate,
+		ConvID:  "grp-1",
+		IsGroup: true,
+		Group:   invited,
+		UserID:  ownACI,
+	})
+	assert.Empty(t, drainSignalEvents(evCh))
+
+	// Local Kick EventGroupUpdate emits channel_remove.
+	kicked := &signalclient.Group{ID: "grp-1", Title: "Ops", Description: "new", Members: []string{ownACI}}
+	sc.CacheGroup(kicked)
+	s.handleGroupUpdate(&signalclient.Message{
+		Type:    signalclient.EventGroupUpdate,
+		ConvID:  "grp-1",
+		IsGroup: true,
+		Group:   kicked,
+		UserID:  ownACI,
+	})
+
+	evs = drainSignalEvents(evCh)
+	assert.Len(t, evs, 1)
+	assert.Equal(t, "channel_remove", evs[0].Type)
+}
+
+func TestSignalRecordSentMessageAppliesGroupDisappearingTTL(t *testing.T) {
+	ownACI := "11111111-2222-3333-4444-555555555555"
+	sc := signalclient.New(signalclient.Credentials{})
+	sc.User = &signalclient.User{ACI: ownACI, ProfileName: "Me", Me: true}
+	sc.CacheUser(sc.User)
+	sc.CacheGroup(&signalclient.Group{
+		ID:                           "grp-ttl",
+		Title:                        "Ephemeral",
+		DisappearingMessagesDuration: 60,
+		Members:                      []string{ownACI},
+	})
+
+	metaCache, _ := lru.New[string, msgMeta](64)
+	lastSent, _ := lru.New[string, lastSentEntry](64)
+
+	s := &Signal{
+		sc:               sc,
+		ctx:              t.Context(),
+		msgMetaCache:     metaCache,
+		msgLastSentCache: lastSent,
+		history:          newHistoryStore(20),
+		chanByID:         make(map[string]string),
+		idByChan:         make(map[string]string),
+		nickByACI:        make(map[string]string),
+		aciByNick:        make(map[string]string),
+		realByACI:        make(map[string]string),
+		fallbackNicks:    make(map[string]string),
+	}
+	s.rebuildNames()
+
+	tsMillis := time.Now().UnixMilli()
+	ts := uint64(tsMillis) //nolint:gosec // Positive Unix millisecond timestamp.
+	wantExp := computeMessageExpiry(tsMillis, 60)
+	msgID := s.recordSentMessage("grp-ttl", true, ts, "secret", "")
+
+	meta, ok := metaCache.Peek(msgID)
+	assert.True(t, ok)
+	assert.Equal(t, wantExp, meta.expiresAt)
+
+	sent, ok := lastSent.Peek(msgID)
+	assert.True(t, ok)
+	assert.Equal(t, wantExp, sent.expiresAt)
+
+	entry, ok := s.history.get("grp-ttl", msgID)
+	assert.True(t, ok)
+	assert.Equal(t, wantExp, entry.expiresAt)
+
+	// Later expiry does not extend existing TTL; earlier expiry tightens it.
+	s.applyExpiryToCaches(msgID, wantExp.Add(5*time.Minute))
+	s.history.setExpiry("grp-ttl", msgID, wantExp.Add(5*time.Minute))
+
+	meta, _ = metaCache.Peek(msgID)
+	assert.Equal(t, wantExp, meta.expiresAt)
+
+	tighter := wantExp.Add(-30 * time.Second)
+	s.applyExpiryToCaches(msgID, tighter)
+	s.history.setExpiry("grp-ttl", msgID, tighter)
+
+	meta, _ = metaCache.Peek(msgID)
+	assert.Equal(t, tighter, meta.expiresAt)
+
+	entry, _ = s.history.get("grp-ttl", msgID)
+	assert.Equal(t, tighter, entry.expiresAt)
+}

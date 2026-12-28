@@ -224,9 +224,10 @@ func (s *Signal) handleGroupUpdate(msg *signalclient.Message) {
 		})
 	}
 
-	skipID := ""
-
 	if prev.Title != g.Title {
+		// Emit displaced-channel renames before this group's ChannelUpdateEvent
+		// so IRC vacates any colliding channel name before moving this group into it.
+		s.emitRenamedChannels(renamed, g.ID)
 		s.sendEvent(&bridge.Event{
 			Type: "channel_update",
 			Data: &bridge.ChannelUpdateEvent{
@@ -239,11 +240,10 @@ func (s *Signal) handleGroupUpdate(msg *signalclient.Message) {
 		if slices.Contains(renamed, g.ID) {
 			s.rehydrateRenamedChannel(g)
 		}
-
-		skipID = g.ID
+	} else {
+		s.emitRenamedChannels(renamed, "")
 	}
 
-	s.emitRenamedChannels(renamed, skipID)
 	s.emitUpdatedUsers(changedUsers)
 }
 
@@ -611,15 +611,19 @@ func (s *Signal) applyExpiryToCaches(msgID string, expiresAt time.Time) {
 
 	if s.msgMetaCache != nil {
 		if meta, ok := s.msgMetaCache.Peek(msgID); ok {
-			meta.expiresAt = expiresAt
-			s.msgMetaCache.Add(msgID, meta)
+			if meta.expiresAt.IsZero() || expiresAt.Before(meta.expiresAt) {
+				meta.expiresAt = expiresAt
+				s.msgMetaCache.Add(msgID, meta)
+			}
 		}
 	}
 
 	if s.msgLastSentCache != nil {
 		if prev, ok := s.msgLastSentCache.Peek(msgID); ok {
-			prev.expiresAt = expiresAt
-			s.msgLastSentCache.Add(msgID, prev)
+			if prev.expiresAt.IsZero() || expiresAt.Before(prev.expiresAt) {
+				prev.expiresAt = expiresAt
+				s.msgLastSentCache.Add(msgID, prev)
+			}
 		}
 	}
 
