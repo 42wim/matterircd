@@ -43,10 +43,12 @@ type WhatsApp struct {
 	reconnectSyncNeeded      atomic.Bool
 	reconnectRefreshGroups   atomic.Bool
 
-	done       chan struct{}
-	logoutOnce sync.Once
-	workerMu   sync.Mutex
-	wg         sync.WaitGroup
+	done              chan struct{}
+	logoutOnce        sync.Once
+	workerMu          sync.Mutex
+	wg                sync.WaitGroup
+	reconnectMu       sync.Mutex
+	reconnectSyncHook func()
 
 	unregisterReloadHook func()
 
@@ -275,7 +277,7 @@ func newWithLogin(
 	if err != nil {
 		w.abortStartup(bridgeCancel)
 
-		return nil, nil, err
+		return nil, nil, wrapFatalWhatsAppError(err)
 	}
 
 	w.wc = wc
@@ -287,7 +289,7 @@ func newWithLogin(
 
 		_ = wc.Logout(ctx)
 
-		return nil, nil, w.storedAuthExpiredErr()
+		return nil, nil, bridge.WrapAuthExpired(w.storedAuthExpiredErr())
 	}
 
 	connected := wc.Connected()
@@ -314,6 +316,14 @@ func newWithLogin(
 	}
 
 	return w, wc, nil
+}
+
+func wrapFatalWhatsAppError(err error) error {
+	if errors.Is(err, whatsappclient.ErrAuthExpired) || errors.Is(err, whatsappclient.ErrClientOutdated) {
+		return bridge.WrapAuthExpired(err)
+	}
+
+	return err
 }
 
 func (w *WhatsApp) abortStartup(bridgeCancel context.CancelFunc) {
@@ -399,17 +409,31 @@ func (w *WhatsApp) prepareWsConnect(wc *whatsappclient.Client) bool {
 	isReconnect := w.reconnectSyncNeeded.Swap(false)
 	if !isReconnect && w.initialClientConnectSeen.CompareAndSwap(false, true) &&
 		!w.initialConnectSent.CompareAndSwap(false, true) {
+		w.connected.Store(true)
+
 		return false
 	}
 
 	w.initialClientConnectSeen.Store(true)
 	w.initialConnectSent.Store(true)
+	w.connected.Store(true)
 
 	if isReconnect {
-		w.syncOnReconnect(wc)
+		w.runReconnectSync(wc)
 	}
 
-	return !w.loggedOut.Load() && w.ctx.Err() == nil && !w.authExpired.Load()
+	return !w.loggedOut.Load() && w.ctx.Err() == nil && !w.authExpired.Load() && !w.reconnectSyncNeeded.Load()
+}
+
+func (w *WhatsApp) runReconnectSync(wc *whatsappclient.Client) {
+	w.reconnectMu.Lock()
+	defer w.reconnectMu.Unlock()
+
+	if w.reconnectSyncHook != nil {
+		w.reconnectSyncHook()
+	}
+
+	w.syncOnReconnect(wc)
 }
 
 func (w *WhatsApp) syncOnReconnect(wc *whatsappclient.Client) {
@@ -418,7 +442,8 @@ func (w *WhatsApp) syncOnReconnect(wc *whatsappclient.Client) {
 			wc.SyncContacts(w.ctx)
 		}
 
-		changedUsers := w.rebuildNicks()
+		renamed, changedUsers := w.rebuildNamesWithDiff()
+		w.emitRenamedChannels(renamed, "")
 		w.emitUpdatedUsers(changedUsers)
 	}
 
@@ -733,10 +758,7 @@ func (w *WhatsApp) recordSentMessage(post *whatsappclient.ChatMessage, fallbackC
 		id = post.ID
 	}
 
-	createAt := post.Timestamp
-	if createAt == 0 {
-		createAt = time.Now().UnixMilli()
-	}
+	createAt := normalizeTimestampMillis(post.Timestamp)
 
 	expiresAt := computeMessageExpiry(createAt, post.ExpiresInSeconds)
 
@@ -748,7 +770,7 @@ func (w *WhatsApp) recordSentMessage(post *whatsappclient.ChatMessage, fallbackC
 		expiresAt: expiresAt,
 	})
 	w.msgLastSentCache.Add(id, lastSentEntry{
-		text:      text,
+		text:      formatLastSentText(text),
 		expiresAt: expiresAt,
 	})
 
@@ -1634,7 +1656,7 @@ func (w *WhatsApp) syncLocalModifiedCaches(id, rawText, eventType string) {
 	if eventType == eventPostEdited && w.msgLastSentCache != nil {
 		if prev, ok := w.msgLastSentCache.Peek(id); ok {
 			w.msgLastSentCache.Add(id, lastSentEntry{
-				text:      rawText,
+				text:      formatLastSentText(rawText),
 				expiresAt: prev.expiresAt,
 			})
 		}

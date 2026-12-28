@@ -308,11 +308,13 @@ func TestMotionPhotoAssociatedChildMessageExtraction(t *testing.T) {
 	encSHA := []byte("enc-sha256")
 	chatJID := types.NewJID("15551234567", types.DefaultUserServer)
 
+	now := time.Now().Truncate(time.Second)
+
 	c.handleMessageEvent(&events.Message{
 		Info: types.MessageInfo{
 			MessageSource: types.MessageSource{Chat: chatJID, Sender: chatJID},
 			ID:            "WA_MOTION_PARENT",
-			Timestamp:     time.Unix(1700000000, 0),
+			Timestamp:     now,
 		},
 		Message: &waE2E.Message{
 			ImageMessage: &waE2E.ImageMessage{
@@ -341,7 +343,7 @@ func TestMotionPhotoAssociatedChildMessageExtraction(t *testing.T) {
 		Info: types.MessageInfo{
 			MessageSource: types.MessageSource{Chat: chatJID, Sender: chatJID},
 			ID:            "WA_MOTION_CHILD",
-			Timestamp:     time.Unix(1700000001, 0),
+			Timestamp:     now.Add(time.Second),
 		},
 		Message: makeMotionPhotoChildMessage("WA_MOTION_PARENT", mediaKey, sha, encSHA),
 	})

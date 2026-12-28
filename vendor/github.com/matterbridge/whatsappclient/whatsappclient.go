@@ -1,12 +1,14 @@
 package whatsappclient
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -22,12 +24,13 @@ import (
 )
 
 const (
-	defaultDeviceName = "matterircd"
-	messageChanCap    = 100
-	sentCacheSize     = 256
-	msgCacheSize      = 2000
-	emittedPostedSize = 2000
-	authorCacheSize   = 20000
+	defaultDeviceName    = "matterircd"
+	messageChanCap       = 100
+	sentCacheSize        = 256
+	msgCacheSize         = 2000
+	emittedPostedSize    = 2000
+	authorCacheSize      = 20000
+	maxConnCallbackQueue = 64
 
 	// keepAliveTimeoutResetThreshold forces a WebSocket reset after 2 consecutive
 	// missed keepalive IQs (~50s) instead of waiting for whatsmeow's 3m default.
@@ -77,6 +80,14 @@ func newUsersCache() *UsersCache {
 	}
 }
 
+type connCallbackEvent struct {
+	connect bool
+	fatal   bool
+	err     error
+	onConn  func()
+	onDisc  func(error)
+}
+
 // Client is a WhatsApp client mirroring matterclient's and signalclient's API and lifecycle.
 type Client struct {
 	sync.RWMutex
@@ -102,7 +113,13 @@ type Client struct {
 
 	connected              atomic.Bool
 	closing                atomic.Bool
+	sessionExpired         atomic.Bool
 	initialConnected       atomic.Bool
+	fatalErrMu             sync.Mutex
+	fatalErr               error
+	cbMu                   sync.Mutex
+	cbQueue                []connCallbackEvent
+	cbRunning              bool
 	enablePresence         atomic.Bool
 	presencePending        atomic.Bool
 	fullSyncContactsDirty  atomic.Bool
@@ -130,7 +147,7 @@ type Client struct {
 
 	sentCache     *lru.Cache[string, struct{}]
 	emittedPosted *lru.Cache[string, struct{}]
-	msgCache      *lru.Cache[string, *ChatMessage]
+	msgCache      *lru.Cache[string, cachedChatMessage]
 	authorCache   *lru.Cache[string, string]
 	groupSyncMu   sync.Mutex
 
@@ -148,7 +165,7 @@ func New(cred Credentials) *Client {
 
 	sentCache, _ := lru.New[string, struct{}](sentCacheSize)
 	emittedPosted, _ := lru.New[string, struct{}](emittedPostedSize)
-	msgCache, _ := lru.New[string, *ChatMessage](msgCacheSize)
+	msgCache, _ := lru.New[string, cachedChatMessage](msgCacheSize)
 	authorCache, _ := lru.New[string, string](authorCacheSize)
 
 	return &Client{
@@ -274,6 +291,8 @@ func (c *Client) Login(ctx context.Context) error {
 	}
 
 	c.closing.Store(false)
+	c.sessionExpired.Store(false)
+	c.clearFatalErr()
 	c.initialConnected.Store(false)
 
 	if c.emittedPosted != nil {
@@ -327,7 +346,7 @@ func (c *Client) Login(ctx context.Context) error {
 	case <-loginCtx.Done():
 		c.teardownSession(wa, handlerID)
 
-		return loginCtx.Err()
+		return cmp.Or(c.fatalSessionErr(), loginCtx.Err())
 	}
 
 	c.registerSessionCleanup(loginCtx, wa, handlerID)
@@ -336,11 +355,13 @@ func (c *Client) Login(ctx context.Context) error {
 	c.SyncContacts(loginCtx)
 	c.SyncGroups(loginCtx)
 
+	fatalErr := c.fatalSessionErr()
 	ctxErr := loginCtx.Err()
-	if ctxErr != nil {
+
+	if fatalErr != nil || ctxErr != nil {
 		c.teardownSession(wa, handlerID)
 
-		return ctxErr
+		return cmp.Or(fatalErr, ctxErr)
 	}
 
 	go c.runSuspendWatchdog(loginCtx, wa)
@@ -441,6 +462,7 @@ func (c *Client) takeSessionResourcesLocked() sessionResources {
 	}
 
 	c.closing.Store(true)
+	c.clearPendingConnCallbacks()
 	c.resetMu.Lock()
 	c.connectGen.Add(1)
 	c.connected.Store(false)
@@ -952,5 +974,137 @@ func (c *Client) emit(msg *Message) {
 	case <-done:
 	case <-timer.C:
 		c.logger.Warnf("dropping WhatsApp event %s: MessageChan full", msg.Type)
+	}
+}
+
+func (c *Client) storeFatalErr(err error) {
+	if err == nil {
+		return
+	}
+
+	c.fatalErrMu.Lock()
+	if c.fatalErr == nil {
+		c.fatalErr = err
+	}
+	c.fatalErrMu.Unlock()
+}
+
+func (c *Client) clearFatalErr() {
+	c.fatalErrMu.Lock()
+	c.fatalErr = nil
+	c.fatalErrMu.Unlock()
+}
+
+func (c *Client) fatalSessionErr() error {
+	c.fatalErrMu.Lock()
+	defer c.fatalErrMu.Unlock()
+
+	return c.fatalErr
+}
+
+func (c *Client) enqueueConnectCallback() {
+	c.RLock()
+	cb := c.OnConnect
+	c.RUnlock()
+
+	if cb == nil {
+		return
+	}
+
+	c.enqueueConnCallback(connCallbackEvent{
+		connect: true,
+		onConn:  cb,
+	})
+}
+
+func (c *Client) enqueueDisconnectCallback(err error, fatal bool) {
+	c.RLock()
+	cb := c.OnDisconnect
+	c.RUnlock()
+
+	if cb == nil {
+		return
+	}
+
+	c.enqueueConnCallback(connCallbackEvent{
+		fatal:  fatal,
+		err:    err,
+		onDisc: cb,
+	})
+}
+
+func (c *Client) enqueueConnCallback(ev connCallbackEvent) {
+	c.cbMu.Lock()
+	if !ev.fatal && c.closing.Load() {
+		c.cbMu.Unlock()
+
+		return
+	}
+
+	if len(c.cbQueue) >= maxConnCallbackQueue {
+		// Drop the oldest non-fatal transition so rapid flaps remain bounded
+		// while preserving fatal auth-expiry notifications and latest state.
+		dropped := false
+
+		for i, item := range c.cbQueue {
+			if !item.fatal {
+				c.cbQueue = slices.Delete(c.cbQueue, i, i+1)
+				dropped = true
+
+				break
+			}
+		}
+
+		if !dropped {
+			c.cbQueue = c.cbQueue[1:]
+		}
+	}
+
+	c.cbQueue = append(c.cbQueue, ev)
+	if !c.cbRunning {
+		c.cbRunning = true
+		go c.drainConnCallbacks()
+	}
+
+	c.cbMu.Unlock()
+}
+
+func (c *Client) clearPendingConnCallbacks() {
+	c.cbMu.Lock()
+	c.cbQueue = slices.DeleteFunc(c.cbQueue, func(ev connCallbackEvent) bool {
+		return !ev.fatal
+	})
+	c.cbMu.Unlock()
+}
+
+func (c *Client) drainConnCallbacks() {
+	for {
+		c.cbMu.Lock()
+		if len(c.cbQueue) == 0 {
+			c.cbRunning = false
+			c.cbMu.Unlock()
+
+			return
+		}
+
+		ev := c.cbQueue[0]
+		c.cbQueue[0] = connCallbackEvent{}
+		c.cbQueue = c.cbQueue[1:]
+
+		if len(c.cbQueue) == 0 {
+			c.cbQueue = nil
+		}
+
+		c.cbMu.Unlock()
+
+		if ev.connect {
+			if !c.closing.Load() && !c.sessionExpired.Load() && ev.onConn != nil {
+				ev.onConn()
+			}
+		} else if ev.fatal || !c.closing.Load() {
+			if ev.onDisc != nil {
+				ev.onDisc(ev.err)
+			}
+		}
 	}
 }
