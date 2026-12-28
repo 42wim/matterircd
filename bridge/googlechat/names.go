@@ -46,38 +46,51 @@ func (g *GoogleChat) rebuildNamesWithDiff() []string {
 }
 
 func orderRenamedChannels(prevChanByID, nextChanByID map[string]string) []string {
-	var (
-		changed  []string
-		oldNames = make(map[string]struct{})
-	)
+	var remaining []string
 
 	for id, newName := range nextChanByID {
 		if oldName := prevChanByID[id]; oldName != "" && oldName != newName {
-			changed = append(changed, id)
-			oldNames[strings.ToLower(oldName)] = struct{}{}
+			remaining = append(remaining, id)
 		}
 	}
 
-	if len(changed) <= 1 {
-		return changed
+	if len(remaining) <= 1 {
+		return remaining
 	}
 
-	slices.Sort(changed)
+	slices.Sort(remaining)
 
-	var (
-		freeTarget     []string
-		occupiedTarget []string
-	)
+	ordered := make([]string, 0, len(remaining))
 
-	for _, id := range changed {
-		if _, occupied := oldNames[strings.ToLower(nextChanByID[id])]; occupied {
-			occupiedTarget = append(occupiedTarget, id)
-		} else {
-			freeTarget = append(freeTarget, id)
+	for len(remaining) > 0 {
+		oldNames := make(map[string]struct{}, len(remaining))
+		for _, id := range remaining {
+			oldNames[strings.ToLower(prevChanByID[id])] = struct{}{}
 		}
+
+		var nextRemaining []string
+
+		progressed := false
+
+		for _, id := range remaining {
+			if _, occupied := oldNames[strings.ToLower(nextChanByID[id])]; occupied {
+				nextRemaining = append(nextRemaining, id)
+			} else {
+				ordered = append(ordered, id)
+				progressed = true
+			}
+		}
+
+		if !progressed {
+			ordered = append(ordered, nextRemaining...)
+
+			break
+		}
+
+		remaining = nextRemaining
 	}
 
-	return append(freeTarget, occupiedTarget...)
+	return ordered
 }
 
 func (g *GoogleChat) rebuildNicksLocked(users []*googlechatclient.User) {

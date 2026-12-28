@@ -964,3 +964,132 @@ func TestReconnectForceSyncInvalidatesMembersSynced(t *testing.T) {
 
 	wg.Wait()
 }
+
+func TestWsPingConcurrentWithSetPollFallback(t *testing.T) {
+	c := newAuditTestClient(func(*http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     make(http.Header),
+			Body:       io.NopCloser(bytes.NewReader(nil)),
+		}, nil
+	})
+	c.wsConnected.Store(true)
+
+	var canceled atomic.Int32
+
+	c.setActiveStreamCancel(func() {
+		canceled.Add(1)
+	})
+
+	var wg sync.WaitGroup
+
+	for i := range 8 {
+		wg.Go(func() {
+			for j := range 25 {
+				c.SetPollFallback((i+j)%2 == 0)
+				_ = c.WsPing(t.Context())
+			}
+		})
+	}
+
+	wg.Wait()
+
+	if canceled.Load() == 0 {
+		t.Fatal("expected SetPollFallback mode toggle to trigger stream cancel")
+	}
+}
+
+func TestHandleMessageDeletedBodyAdminDeleteAndCrossConvIsolation(t *testing.T) {
+	c := New(Credentials{})
+	c.cachePost(&ChatMessage{
+		ID:             "peer-msg-1",
+		TopicID:        "topic-1",
+		ConversationID: "space/AAA",
+		FromID:         "u-alice",
+		DisplayName:    "Alice",
+		ContentText:    "alice text",
+		CreateAt:       1700000000000,
+	})
+	c.cachePost(&ChatMessage{
+		ID:             "other-conv-msg",
+		TopicID:        "other-conv-msg",
+		ConversationID: "space/BBB",
+		FromID:         "u-bob",
+		DisplayName:    "Bob",
+		ContentText:    "bob text",
+		CreateAt:       1700000000000,
+	})
+
+	// Admin deletes Alice's message: DisplayName must NOT mix Alice onto u-admin.
+	c.handleProtoEventBody(&protoEvent{
+		Group:  protoGroupRef{ID: "space/AAA"},
+		Type:   protoEventMessageDeleted,
+		UserID: "u-admin",
+	}, &protoEventBody{
+		EventType:      protoEventMessageDeleted,
+		DeletedGroup:   protoGroupRef{ID: "space/AAA"},
+		DeletedTopicID: "topic-1",
+		DeletedMsgID:   "peer-msg-1",
+	}, nil)
+
+	msg := expectNextMessage(t, c.MessageChan, EventPostDeleted)
+	if msg.Post == nil || msg.Post.FromID != "u-admin" || msg.Post.DisplayName != "" {
+		t.Fatalf("expected FromID=u-admin with empty DisplayName, got %+v", msg.Post)
+	}
+
+	if msg.Post.ContentText != "alice text" {
+		t.Fatalf("expected recovered ContentText, got %q", msg.Post.ContentText)
+	}
+
+	// Delete event targeting space/AAA for an ID cached under space/BBB must not evict space/BBB's cached post.
+	c.handleProtoEventBody(&protoEvent{
+		Group: protoGroupRef{ID: "space/AAA"},
+		Type:  protoEventMessageDeleted,
+	}, &protoEventBody{
+		EventType:    protoEventMessageDeleted,
+		DeletedGroup: protoGroupRef{ID: "space/AAA"},
+		DeletedMsgID: "other-conv-msg",
+	}, nil)
+
+	_ = expectNextMessage(t, c.MessageChan, EventPostDeleted)
+
+	if c.GetCachedPost("other-conv-msg") == nil {
+		t.Fatal("expected cross-conversation postCache entry to remain intact")
+	}
+}
+
+func TestHandleGroupUpdatedNotAMemberEmitsChannelDeleteAndClearsMembersSynced(t *testing.T) {
+	c := New(Credentials{})
+	c.User = &User{ID: "me-1", DisplayName: "Me"}
+
+	c.CacheChannel(&Conversation{
+		ID:              "space/KICK",
+		Type:            ConversationSpace,
+		DisplayName:     "Kicked Space",
+		Members:         []string{"me-1"},
+		MembershipState: protoMembershipJoined,
+	})
+	c.Users.mu.Lock()
+	c.Users.membersSynced["space/KICK"] = struct{}{}
+	c.Users.mu.Unlock()
+
+	c.handleProtoEventBody(&protoEvent{Type: protoEventGroupUpdated}, &protoEventBody{
+		EventType: protoEventGroupUpdated,
+		GroupUpdated: &protoGroup{
+			Group: protoGroupRef{ID: "space/KICK"},
+			Name:  "Kicked Space",
+			ReadState: &protoGroupReadState{
+				MembershipState: protoMembershipNotAMember,
+			},
+		},
+	}, nil)
+
+	delMsg := expectNextMessage(t, c.MessageChan, EventChannelDelete)
+	if delMsg.Channel != "space/KICK" {
+		t.Fatalf("unexpected channel_delete channel %q", delMsg.Channel)
+	}
+
+	if _, ready := c.cachedSyncedMembers("space/KICK"); ready {
+		t.Fatal("expected membersSynced to be cleared when self is no longer a member")
+	}
+}

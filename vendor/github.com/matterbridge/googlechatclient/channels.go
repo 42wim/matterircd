@@ -837,6 +837,7 @@ func (c *Client) storeConversationLocked(conv *Conversation) {
 		c.Users.joinedChannels[cp.ID] = struct{}{}
 	} else {
 		delete(c.Users.joinedChannels, cp.ID)
+		delete(c.Users.membersSynced, cp.ID)
 	}
 
 	if cp.LastViewedAt > c.Users.channelLastViewedAt[cp.ID] {

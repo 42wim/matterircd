@@ -95,16 +95,30 @@ func (g *GoogleChat) dispatchClientMessage(msg *googlechatclient.Message) {
 }
 
 func (g *GoogleChat) handleConnected() {
-	g.connected.Store(!g.loggedOut.Load() && g.ctx.Err() == nil && !g.authExpired.Load())
+	if g.loggedOut.Load() || g.ctx.Err() != nil || g.authExpired.Load() {
+		g.connected.Store(false)
+
+		return
+	}
+
+	if g.gc != nil && !g.gc.WsConnected() {
+		return
+	}
+
+	g.connected.Store(true)
 }
 
 func (g *GoogleChat) handleDisconnected(err error) {
 	if errors.Is(err, googlechatclient.ErrAuthExpired) {
 		g.authExpired.Store(true)
 		g.connected.Store(false)
+	} else if g.gc == nil || !g.gc.WsConnected() {
+		g.connected.Store(false)
 	}
 
-	logger.Debugf("WebChannel disconnected: %v", err)
+	if logger != nil {
+		logger.Debugf("WebChannel disconnected: %v", err)
+	}
 }
 
 func (g *GoogleChat) sendEvent(ev *bridge.Event) {
@@ -172,7 +186,7 @@ func (g *GoogleChat) handlePostEdited(msg *googlechatclient.Message) {
 	rc := g.cfg.Current()
 	if rc.GoogleChat.DisableShowOwnModified && g.isOwnUserID(post.FromID) {
 		isDM := g.isDMConversation(post.ConversationID)
-		g.rememberMessageMeta(post.ID, post.ConversationID, post.TopicID, isDM)
+		g.rememberMessageMeta(post.ID, post.ConversationID, cmp.Or(post.TopicID, post.RootMessageID), isDM)
 
 		parentID := ""
 		if post.RootMessageID != "" {
@@ -543,7 +557,7 @@ func (g *GoogleChat) handleChannelDelete(msg *googlechatclient.Message) {
 	}
 
 	conv := g.gc.GetChannel(msg.Channel)
-	if conv == nil || conv.IsHidden || wasIRCChannel {
+	if wasIRCChannel || (conv != nil && conv.IsHidden) {
 		g.sendEvent(&bridge.Event{
 			Type: "channel_delete",
 			Data: &bridge.ChannelDeleteEvent{
@@ -616,7 +630,7 @@ func (g *GoogleChat) chatMessageToEvent(ctx context.Context, post *googlechatcli
 
 	encodedID := encodeGoogleChatID(post.ID)
 	if eventKind != eventPostDeleted {
-		g.rememberMessageMeta(post.ID, post.ConversationID, post.TopicID, isDM)
+		g.rememberMessageMeta(post.ID, post.ConversationID, cmp.Or(post.TopicID, post.RootMessageID), isDM)
 	}
 
 	rc := g.cfg.Current()
@@ -1451,7 +1465,11 @@ func (g *GoogleChat) ensureConversationSynced(ctx context.Context, convID string
 	}
 
 	g.clearSyncFailure(convID)
-	g.rebuildNames()
+
+	renamed := g.rebuildNamesWithDiff()
+	if g.initialLoginDone.Load() {
+		g.emitRenamedChannels(renamed, "")
+	}
 }
 
 func (g *GoogleChat) IsLogExcludedChannelID(channelID string) bool {

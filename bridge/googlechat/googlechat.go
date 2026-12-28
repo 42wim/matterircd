@@ -25,15 +25,17 @@ import (
 )
 
 const (
-	protocolName         = "googlechat"
-	ircHost              = "chat.google.com"
-	defaultPostSizeLimit = 4096
-	defaultScrollback    = 60
-	maxScrollback        = 200
-	msgMetaCacheSize     = 4096
-	lastSentSummaryLen   = 90
-	convSyncFailCooldown = 60 * time.Second
-	maxSyncFailEntries   = 256
+	protocolName              = "googlechat"
+	ircHost                   = "chat.google.com"
+	defaultPostSizeLimit      = 4096
+	defaultScrollback         = 60
+	maxScrollback             = 200
+	msgMetaCacheSize          = 4096
+	lastSentSummaryLen        = 90
+	convSyncFailCooldown      = 60 * time.Second
+	maxSyncFailEntries        = 256
+	userResolveMissCooldown   = 60 * time.Second
+	maxUserResolveMissEntries = 256
 )
 
 var errPostNotInChannel = errors.New("post does not belong to channel")
@@ -67,6 +69,7 @@ type GoogleChat struct {
 	loggedOut             atomic.Bool
 	initialLoginDone      atomic.Bool
 	initialConnectPending atomic.Bool
+	preLoginDisconnected  atomic.Bool
 	authNotified          atomic.Bool
 
 	authErrMu         sync.Mutex
@@ -104,6 +107,9 @@ type GoogleChat struct {
 
 	syncFailMu    sync.Mutex
 	syncFailUntil map[string]time.Time
+
+	userResolveMissMu    sync.Mutex
+	userResolveMissUntil map[string]time.Time
 }
 
 var (
@@ -163,11 +169,7 @@ func New(
 	g.gc = gc
 
 	applyRuntimeConfig := func(rc *config.RuntimeConfig) {
-		applyBridgeLogLevel(ourlog, rc)
-		bridge.ApplyClientLogLevels(logger, "googlechatclient", gc, rc, &rc.GoogleChat.SharedConfig)
-		gc.SetForceSyncOnReconnect(rc.GoogleChat.ForceSyncOnReconnect)
-		gc.SetCacheClearCutoff(rc.GoogleChat.HeavySyncThreshold)
-		gc.SetPollFallback(rc.GoogleChat.PollFallback)
+		applyClientRuntimeConfig(ourlog, gc, rc)
 	}
 
 	applyRuntimeConfig(rc)
@@ -186,6 +188,7 @@ func New(
 	if g.authExpired.Load() {
 		g.abortStartup(bridgeCancel)
 		g.logoutClientSync(ctx, gc)
+		g.closeTokenWrites()
 
 		return nil, nil, g.storedAuthExpiredErr()
 	}
@@ -193,11 +196,12 @@ func New(
 	if bridgeCtx.Err() != nil {
 		g.abortStartup(bridgeCancel)
 		g.logoutClientSync(ctx, gc)
+		g.closeTokenWrites()
 
 		return nil, nil, bridgeCtx.Err()
 	}
 
-	g.connected.Store(gc.Connected())
+	g.connected.Store(gc.Connected() && !g.preLoginDisconnected.Load())
 	g.initialLoginDone.Store(true)
 
 	// Re-check after publishing initialLoginDone in case authExpired fired in
@@ -209,11 +213,33 @@ func New(
 	g.goTracked(g.handleGoogleChat)
 
 	if !g.authExpired.Load() && !g.loggedOut.Load() && g.ctx.Err() == nil &&
-		g.initialConnectPending.Swap(false) && onWsConnect != nil {
+		!g.preLoginDisconnected.Load() && g.initialConnectPending.Swap(false) && onWsConnect != nil {
 		go onWsConnect()
 	}
 
 	return g, gc, nil
+}
+
+func applyClientRuntimeConfig(ourlog *logrus.Logger, gc *googlechatclient.Client, rc *config.RuntimeConfig) {
+	if ourlog != nil {
+		applyBridgeLogLevel(ourlog, rc)
+	}
+
+	if logger != nil {
+		bridge.ApplyClientLogLevels(logger, "googlechatclient", gc, rc, &rc.GoogleChat.SharedConfig)
+	}
+
+	if gc != nil {
+		gc.SetForceSyncOnReconnect(rc.GoogleChat.ForceSyncOnReconnect)
+		gc.SetCacheClearCutoff(rc.GoogleChat.HeavySyncThreshold)
+		gc.SetPollFallback(rc.GoogleChat.PollFallback)
+	}
+}
+
+func (g *GoogleChat) closeTokenWrites() {
+	g.tokenSaveMu.Lock()
+	g.tokenWritesClosed = true
+	g.tokenSaveMu.Unlock()
 }
 
 func (g *GoogleChat) abortStartup(bridgeCancel context.CancelFunc) {
@@ -237,6 +263,7 @@ func (g *GoogleChat) abortStartup(bridgeCancel context.CancelFunc) {
 
 	bridgeCancel()
 	g.wg.Wait()
+	g.closeTokenWrites()
 }
 
 func (g *GoogleChat) logoutClientSync(ctx context.Context, gc *googlechatclient.Client) {
@@ -328,11 +355,13 @@ func (g *GoogleChat) prepareWsConnect() bool {
 	}
 
 	if !g.initialLoginDone.Load() {
+		g.preLoginDisconnected.Store(false)
 		g.initialConnectPending.Store(true)
 
 		return false
 	}
 
+	g.preLoginDisconnected.Store(false)
 	g.connected.Store(true)
 
 	renamed := g.rebuildNamesWithDiff()
@@ -363,6 +392,12 @@ func (g *GoogleChat) prepareWsDisconnect(err error) (bool, bool, error) {
 		return false, false, nil
 	}
 	defer g.wg.Done()
+
+	g.initialConnectPending.Store(false)
+
+	if !g.initialLoginDone.Load() {
+		g.preLoginDisconnected.Store(true)
+	}
 
 	if errors.Is(err, googlechatclient.ErrAuthExpired) {
 		wrapped := bridge.WrapAuthExpired(err)
@@ -656,10 +691,7 @@ func (g *GoogleChat) Logout(ctx context.Context) error {
 
 		g.wg.Wait()
 		g.logoutClientSync(ctx, g.gc)
-
-		g.tokenSaveMu.Lock()
-		g.tokenWritesClosed = true
-		g.tokenSaveMu.Unlock()
+		g.closeTokenWrites()
 
 		g.purgeCaches()
 	})
@@ -698,6 +730,10 @@ func (g *GoogleChat) purgeCaches() {
 	g.syncFailMu.Lock()
 	clear(g.syncFailUntil)
 	g.syncFailMu.Unlock()
+
+	g.userResolveMissMu.Lock()
+	clear(g.userResolveMissUntil)
+	g.userResolveMissMu.Unlock()
 }
 
 func logoutContext(ctx context.Context, timeoutSeconds int) (context.Context, context.CancelFunc) {
@@ -1369,7 +1405,10 @@ func (g *GoogleChat) CreateChannel(ctx context.Context, channelName, _ string) (
 		return nil, err
 	}
 
-	g.rebuildNames()
+	renamed := g.rebuildNamesWithDiff()
+	if g.initialLoginDone.Load() {
+		g.emitRenamedChannels(renamed, conv.ID)
+	}
 
 	return g.conversationToChannelInfo(conv), nil
 }
@@ -2117,15 +2156,67 @@ func hasUserIdentity(u *googlechatclient.User) bool {
 	return u != nil && (u.DisplayName != "" || u.Email != "" || u.FirstName != "" || u.LastName != "" || u.Deleted)
 }
 
+func (g *GoogleChat) isUserResolveCoolingDown(userID string, now time.Time) bool {
+	g.userResolveMissMu.Lock()
+	defer g.userResolveMissMu.Unlock()
+
+	until, ok := g.userResolveMissUntil[userID]
+
+	return ok && now.Before(until)
+}
+
+func (g *GoogleChat) recordUserResolveMiss(userID string, now time.Time) {
+	g.userResolveMissMu.Lock()
+	defer g.userResolveMissMu.Unlock()
+
+	if g.userResolveMissUntil == nil {
+		g.userResolveMissUntil = make(map[string]time.Time)
+	}
+
+	if len(g.userResolveMissUntil) >= maxUserResolveMissEntries {
+		for k, until := range g.userResolveMissUntil {
+			if !now.Before(until) {
+				delete(g.userResolveMissUntil, k)
+			}
+		}
+
+		if len(g.userResolveMissUntil) >= maxUserResolveMissEntries {
+			clear(g.userResolveMissUntil)
+		}
+	}
+
+	g.userResolveMissUntil[userID] = now.Add(userResolveMissCooldown)
+}
+
+func (g *GoogleChat) clearUserResolveMiss(userID string) {
+	g.userResolveMissMu.Lock()
+	delete(g.userResolveMissUntil, userID)
+	g.userResolveMissMu.Unlock()
+}
+
 func (g *GoogleChat) lookupOrResolveUser(ctx context.Context, userID string) (*googlechatclient.User, bool) {
 	cached := g.gc.GetUser(userID)
 	if hasUserIdentity(cached) {
 		return cached, false
 	}
 
+	if g.isUserResolveCoolingDown(userID, time.Now()) {
+		return cached, false
+	}
+
 	resolved, err := g.gc.ResolveUsersOnce(ctx, []string{userID})
 	if u := resolved[userID]; u != nil {
+		if hasUserIdentity(u) {
+			g.clearUserResolveMiss(userID)
+		} else if err == nil && ctx.Err() == nil {
+			g.recordUserResolveMiss(userID, time.Now())
+		}
+
 		return u, err != nil
+	}
+
+	if err == nil && ctx.Err() == nil {
+		g.recordUserResolveMiss(userID, time.Now())
 	}
 
 	return cached, err != nil
@@ -2144,6 +2235,7 @@ func (g *GoogleChat) applyFallbackDisplayName(u *googlechatclient.User, userID, 
 		// we actually have a display name; caching an empty identity-less stub
 		// permanently pins user-<hash> nicks and pollutes GetUsers()/GetUserCount().
 		if !resolveFailed && fallbackDisplay != "" {
+			g.clearUserResolveMiss(userID)
 			g.gc.CacheUser(u)
 		}
 
@@ -2152,6 +2244,8 @@ func (g *GoogleChat) applyFallbackDisplayName(u *googlechatclient.User, userID, 
 
 	if u.DisplayName == "" && fallbackDisplay != "" {
 		u.DisplayName = fallbackDisplay
+
+		g.clearUserResolveMiss(userID)
 		g.gc.CacheUser(u)
 	}
 

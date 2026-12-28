@@ -1500,4 +1500,216 @@ func TestGoogleChatEmptyUserStubDoesNotPoisonCache(t *testing.T) {
 	assert.False(t, hasUserIdentity(&googlechatclient.User{ID: "u-stub"}))
 	assert.True(t, hasUserIdentity(&googlechatclient.User{ID: "u-del", Deleted: true}))
 	assert.True(t, hasUserIdentity(&googlechatclient.User{ID: "u-email", Email: "a@b.com"}))
+
+	// Negative-resolution cooldown suppresses repeated lookups, clears on fallback display, and stays bounded.
+	now := time.Now()
+	assert.False(t, g.isUserResolveCoolingDown("u-unresolvable", now))
+
+	g.recordUserResolveMiss("u-unresolvable", now)
+	assert.True(t, g.isUserResolveCoolingDown("u-unresolvable", now.Add(10*time.Second)))
+	assert.False(t, g.isUserResolveCoolingDown("u-unresolvable", now.Add(userResolveMissCooldown+time.Second)))
+
+	// lookupOrResolveUser short-circuits while cooling down without hitting ResolveUsersOnce.
+	uCool, failed := g.lookupOrResolveUser(t.Context(), "u-unresolvable")
+	assert.Nil(t, uCool)
+	assert.False(t, failed)
+
+	// Receiving a non-empty fallback display name clears the miss cooldown and caches the user.
+	g.applyFallbackDisplayName(nil, "u-unresolvable", "Recovered Name", false)
+	assert.False(t, g.isUserResolveCoolingDown("u-unresolvable", now.Add(10*time.Second)))
+	assert.NotNil(t, gc.GetUser("u-unresolvable"))
+
+	for i := range maxUserResolveMissEntries + 32 {
+		g.recordUserResolveMiss("u-miss-"+string(rune('a'+i%26))+time.Duration(i).String(), now)
+	}
+
+	g.userResolveMissMu.Lock()
+	missCount := len(g.userResolveMissUntil)
+	g.userResolveMissMu.Unlock()
+	assert.LessOrEqual(t, missCount, maxUserResolveMissEntries)
+}
+
+func TestGoogleChatPreLoginTransientDisconnectAndStaleEvents(t *testing.T) {
+	cfg := loadTestGoogleChatConfig(t, "")
+
+	bridgeCtx, bridgeCancel := context.WithCancel(t.Context())
+	defer bridgeCancel()
+
+	g := &GoogleChat{
+		cfg:      cfg,
+		ctx:      bridgeCtx,
+		cancel:   bridgeCancel,
+		done:     make(chan struct{}),
+		chanByID: make(map[string]string),
+		idByChan: make(map[string]string),
+		nickByID: make(map[string]string),
+		idByNick: make(map[string]string),
+	}
+
+	connectCalls := 0
+	discCalls := 0
+
+	gc := g.buildClient(cfg.Current(), bridge.Credentials{}, func() {
+		connectCalls++
+	}, func(_ error) {
+		discCalls++
+	}, nil)
+	g.gc = gc
+
+	// Pre-login connect followed by transient disconnect clears initialConnectPending and sets preLoginDisconnected.
+	gc.OnWsConnect()
+	assert.True(t, g.initialConnectPending.Load())
+	assert.False(t, g.preLoginDisconnected.Load())
+
+	gc.OnWsDisconnect(errors.New("transient pre-login drop"))
+	assert.False(t, g.initialConnectPending.Load())
+	assert.True(t, g.preLoginDisconnected.Load())
+	assert.False(t, g.connected.Load())
+	assert.Equal(t, 0, connectCalls)
+	assert.Equal(t, 0, discCalls)
+
+	// Stale EventConnected while gc.WsConnected() is false must not flip g.connected to true,
+	// and handleDisconnected must clear g.connected even on non-auth errors with nil logger.
+	prevLogger := logger
+	logger = nil
+
+	t.Cleanup(func() { logger = prevLogger })
+
+	g.connected.Store(false)
+	g.handleConnected()
+	assert.False(t, g.connected.Load())
+
+	g.connected.Store(true)
+	g.handleDisconnected(errors.New("stream reset"))
+	assert.False(t, g.connected.Load())
+}
+
+func TestGoogleChatRuntimeConfigReloadAndChainedRenames(t *testing.T) {
+	cfgPath := filepath.Join(t.TempDir(), "matterircd.toml")
+
+	err := os.WriteFile(cfgPath, []byte("[googlechat]\nForceSyncOnReconnect = false\nHeavySyncThreshold = \"15m\"\nPollFallback = false\n"), 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := config.Load(cfgPath, pflag.NewFlagSet("test", pflag.ContinueOnError))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	gc := googlechatclient.New(googlechatclient.Credentials{})
+	applyClientRuntimeConfig(nil, gc, cfg.Current())
+
+	unregister := cfg.RegisterReloadHook(func(rc *config.RuntimeConfig) {
+		applyClientRuntimeConfig(nil, gc, rc)
+	})
+	defer unregister()
+
+	err = os.WriteFile(cfgPath, []byte("[googlechat]\nForceSyncOnReconnect = true\nHeavySyncThreshold = \"5m\"\nPollFallback = true\n"), 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	err = cfg.Reload()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	assert.True(t, gc.ForceSyncOnReconnect)
+	assert.Equal(t, 5*time.Minute, gc.CacheClearCutoff)
+	assert.True(t, gc.PollFallback)
+
+	// 3-way chained rename (A: c->b, B: b->a, C: a->d) orders [C, B, A] so each target is vacated before claim.
+	prevChain := map[string]string{"space/A": "c", "space/B": "b", "space/C": "a"}
+	nextChain := map[string]string{"space/A": "b", "space/B": "a", "space/C": "d"}
+	assert.Equal(t, []string{"space/C", "space/B", "space/A"}, orderRenamedChannels(prevChain, nextChain))
+
+	// 2-way swap cycle terminates cleanly and returns both IDs deterministically.
+	prevSwap := map[string]string{"space/A": "alpha", "space/B": "beta"}
+	nextSwap := map[string]string{"space/A": "beta", "space/B": "alpha"}
+	assert.Equal(t, []string{"space/A", "space/B"}, orderRenamedChannels(prevSwap, nextSwap))
+}
+
+func TestGoogleChatDeletedDMAndReplyEditTopicMeta(t *testing.T) {
+	cfg := loadTestGoogleChatConfig(t, "[googlechat]\nDisableShowOwnModified = true\n")
+	evCh := make(chan *bridge.Event, 8)
+
+	gc := googlechatclient.New(googlechatclient.Credentials{})
+	gc.User = &googlechatclient.User{ID: "me-1", DisplayName: "Me"}
+	gc.CacheUser(gc.User)
+	_ = gc.Logout(t.Context())
+
+	g := &GoogleChat{
+		gc:        gc,
+		cfg:       cfg,
+		ctx:       t.Context(),
+		done:      make(chan struct{}),
+		eventChan: evCh,
+		chanByID:  map[string]string{"space/KNOWN": "known"},
+		idByChan:  map[string]string{"known": "space/KNOWN"},
+		nickByID:  map[string]string{"me-1": "me"},
+		idByNick:  map[string]string{"me": "me-1"},
+	}
+	g.dmChannelCache, _ = lru.New[string, string](16)
+	g.msgParentCache, _ = lru.New[string, CachedPost](16)
+	g.msgLastSentCache, _ = lru.New[string, string](16)
+	g.msgMetaCache, _ = lru.New[string, msgMeta](16)
+	g.dmChannelCache.Add("u-1", "dm/deleted-already")
+
+	// Deleted 1:1 DM already removed from gc.Users and absent from chanByID must NOT emit ChannelDeleteEvent.
+	g.handleChannelDelete(&googlechatclient.Message{Channel: "dm/deleted-already"})
+	assert.Empty(t, evCh)
+	assert.False(t, g.dmChannelCache.Contains("u-1"))
+
+	// Deleted Space already removed from gc.Users (as in handleGroupDeletedBody) but present in chanByID
+	// DOES emit ChannelDeleteEvent.
+	g.namesMu.Lock()
+	g.chanByID["space/KNOWN"] = "known"
+	g.idByChan["known"] = "space/KNOWN"
+	g.namesMu.Unlock()
+
+	g.handleChannelDelete(&googlechatclient.Message{Channel: "space/KNOWN"})
+
+	select {
+	case ev := <-evCh:
+		delEv, ok := ev.Data.(*bridge.ChannelDeleteEvent)
+		if !ok {
+			t.Fatalf("expected ChannelDeleteEvent for known deleted Space, got %T", ev.Data)
+		}
+
+		assert.Equal(t, "space/KNOWN", delEv.ChannelID)
+	default:
+		t.Fatal("expected ChannelDeleteEvent for known deleted Space")
+	}
+
+	// Own reply edit with empty TopicID recovers RootMessageID from msgParentCache and preserves topicID in msgMetaCache.
+	g.recordSentPost("replyNoTop1", "replyNoTop1", "space/AAA", "rootTopic11", "before edit")
+	g.handlePostEdited(&googlechatclient.Message{
+		Post: &googlechatclient.ChatMessage{
+			ID:             "replyNoTop1",
+			ConversationID: "space/AAA",
+			FromID:         "me-1",
+			ContentText:    "after edit",
+			EditAt:         2000,
+		},
+	})
+
+	meta, ok := g.msgMetaCache.Get("replyNoTop1")
+	assert.True(t, ok)
+	assert.Equal(t, "rootTopic11", meta.topicID)
+
+	// Direct ModifyPost cache helpers update LASTSENT/msgParentCache on edit and evict LASTSENT/msgMetaCache on delete.
+	g.updateLastSentIfPresent("replyNoTop1", "manual edit")
+	g.updateEditedPostContext("replyNoTop1", "rootTopic11", "manual edit")
+
+	cached, ok := g.msgParentCache.Get("replyNoTop1")
+	assert.True(t, ok)
+	assert.Equal(t, "rootTopic11", cached.RootID)
+	assert.Equal(t, "manual edit", cached.ReplyMsg)
+	assert.Contains(t, g.GetLastSentMsgs()[0], "manual edit")
+
+	g.removeLastSent("replyNoTop1")
+	g.removeMessageMeta("replyNoTop1")
+	assert.False(t, g.msgLastSentCache.Contains("replyNoTop1"))
+	assert.False(t, g.msgMetaCache.Contains("replyNoTop1"))
 }

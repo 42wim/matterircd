@@ -333,11 +333,17 @@ func (c *Client) cacheClearCutoff() time.Duration {
 	return cutoff
 }
 
-// SetPollFallback updates PollFallback safely for concurrent readers.
+// SetPollFallback updates PollFallback safely for concurrent readers and
+// restarts the active transport loop if the mode changed.
 func (c *Client) SetPollFallback(enabled bool) {
 	c.Lock()
+	changed := c.PollFallback != enabled
 	c.PollFallback = enabled
 	c.Unlock()
+
+	if changed {
+		c.cancelActiveStream()
+	}
 }
 
 func (c *Client) pollFallback() bool {
