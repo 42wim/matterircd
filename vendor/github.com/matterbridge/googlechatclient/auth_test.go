@@ -509,3 +509,161 @@ func TestCookieHeaderCacheWizSAPISIDAndReuse(t *testing.T) {
 		t.Fatalf("unexpected reused Cookie header: %q", reqReuse.Header.Get("Cookie"))
 	}
 }
+
+func testCookie(name, value string) *http.Cookie {
+	return &http.Cookie{
+		Name:     name,
+		Value:    value,
+		Secure:   true,
+		HttpOnly: true,
+		SameSite: http.SameSiteLaxMode,
+	}
+}
+
+func TestAbsorbResponseCookiesSelectiveHeadersAndVolatileSkip(t *testing.T) {
+	var (
+		updates   atomic.Int32
+		lastState TokenState
+	)
+
+	c := newBenchCookieClient()
+	c.OnTokenUpdate = func(st TokenState) {
+		updates.Add(1)
+
+		lastState = st
+	}
+
+	// Populate cached accounts header so we can verify selective invalidation.
+	reqAcc, err := http.NewRequestWithContext(t.Context(), http.MethodPost, rotateCookiesURL, http.NoBody)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	c.applyRotateCookieHeader(reqAcc)
+
+	c.authMu.RLock()
+	origAccountsHeader := c.cachedAccountsCookieHeader
+	origUpdatedAt := c.tokenState.UpdatedAt
+	c.authMu.RUnlock()
+
+	// 1. Volatile chat-only cookie (OTZ) updates cached chat header in memory,
+	// does NOT invalidate accounts header, does NOT fire OnTokenUpdate, and
+	// does NOT advance UpdatedAt.
+	c.absorbResponseCookies([]*http.Cookie{testCookie("OTZ", "otz-new-1")})
+
+	if updates.Load() != 0 {
+		t.Fatalf("expected volatile OTZ cookie not to trigger OnTokenUpdate, got %d", updates.Load())
+	}
+
+	c.authMu.RLock()
+	chatHeaderAfterOTZ := c.cachedChatCookieHeader
+	accReadyAfterOTZ := c.accountsCookieHeaderReady
+	accHeaderAfterOTZ := c.cachedAccountsCookieHeader
+	updatedAtAfterOTZ := c.tokenState.UpdatedAt
+	c.authMu.RUnlock()
+
+	if !strings.Contains(chatHeaderAfterOTZ, "OTZ=otz-new-1") {
+		t.Fatalf("expected chat Cookie header to include new OTZ, got %q", chatHeaderAfterOTZ)
+	}
+
+	if !accReadyAfterOTZ || accHeaderAfterOTZ != origAccountsHeader || !updatedAtAfterOTZ.Equal(origUpdatedAt) {
+		t.Fatalf("expected OTZ not to invalidate accounts header or UpdatedAt: ready=%v updated=%v", accReadyAfterOTZ, updatedAtAfterOTZ)
+	}
+
+	// 2. Accounts-only cookie (LSID) invalidates accounts header lazily, leaves
+	// cached chat header untouched, and fires OnTokenUpdate.
+	c.absorbResponseCookies([]*http.Cookie{testCookie("LSID", "lsid-rotated-2")})
+
+	if updates.Load() != 1 || lastState.Cookies["LSID"] != "lsid-rotated-2" {
+		t.Fatalf("expected LSID update to trigger OnTokenUpdate, updates=%d got=%q", updates.Load(), lastState.Cookies["LSID"])
+	}
+
+	c.authMu.RLock()
+	chatHeaderAfterLSID := c.cachedChatCookieHeader
+	accReadyAfterLSID := c.accountsCookieHeaderReady
+	c.authMu.RUnlock()
+
+	if chatHeaderAfterLSID != chatHeaderAfterOTZ || accReadyAfterLSID {
+		t.Fatalf("expected LSID to leave chat header intact and mark accounts header dirty: accReady=%v", accReadyAfterLSID)
+	}
+
+	c.applyRotateCookieHeader(reqAcc)
+
+	if got := reqAcc.Header.Get("Cookie"); !strings.Contains(got, "LSID=lsid-rotated-2") {
+		t.Fatalf("expected lazy accounts header rebuild to include new LSID, got %q", got)
+	}
+
+	// 3. Mixed batch (volatile OTZ + critical __Secure-1PSIDTS) persists both.
+	c.absorbResponseCookies([]*http.Cookie{
+		testCookie("OTZ", "otz-new-3"),
+		testCookie("__Secure-1PSIDTS", "1psidts-rotated-3"),
+	})
+
+	if updates.Load() != 2 || lastState.Cookies["OTZ"] != "otz-new-3" || lastState.Cookies["__Secure-1PSIDTS"] != "1psidts-rotated-3" {
+		t.Fatalf("expected mixed batch to persist both cookies: updates=%d cookies=%+v", updates.Load(), lastState.Cookies)
+	}
+}
+
+func newBenchCookieClient() *Client {
+	pad := strings.Repeat("x", 16)
+	c := New(Credentials{
+		Cookies: map[string]string{
+			"SID":              "sid-benchmark-value-" + pad,
+			"HSID":             "hsid-benchmark-value-" + pad,
+			"SSID":             "ssid-benchmark-value-" + pad,
+			"APISID":           "apisid-benchmark-value-" + pad,
+			"SAPISID":          "sapisid-benchmark-value-" + pad,
+			"OSID":             "osid-benchmark-value-" + pad,
+			"__Secure-OSID":    "sec-osid-benchmark-value-" + pad,
+			"COMPASS":          "dynamite=csession-benchmark-value-" + pad,
+			"OTZ":              "7890123_44_44__44_",
+			"__Secure-1PSID":   "1psid-benchmark-value-" + pad,
+			"__Secure-3PSID":   "3psid-benchmark-value-" + pad,
+			"__Secure-1PSIDTS": "1psidts-benchmark-value-" + pad,
+			"__Secure-3PSIDTS": "3psidts-benchmark-value-" + pad,
+			"__Secure-1PSIDCC": "1psidcc-benchmark-value-a",
+			"__Secure-3PSIDCC": "3psidcc-benchmark-value-a",
+			"LSID":             "lsid-benchmark-value-" + pad,
+		},
+	})
+	c.loadInitialTokenState()
+	c.OnTokenUpdate = func(_ TokenState) {}
+
+	return c
+}
+
+func BenchmarkAbsorbResponseCookiesVolatileOTZ(b *testing.B) {
+	c := newBenchCookieClient()
+	batches := [2][]*http.Cookie{
+		{testCookie("OTZ", "7890123_44_44__45_")},
+		{testCookie("OTZ", "7890123_44_44__46_")},
+	}
+
+	i := 0
+
+	b.ReportAllocs()
+	b.ResetTimer()
+
+	for b.Loop() {
+		c.absorbResponseCookies(batches[i&1])
+		i++
+	}
+}
+
+func BenchmarkAbsorbResponseCookiesRollingPSIDCC(b *testing.B) {
+	c := newBenchCookieClient()
+	batches := [2][]*http.Cookie{
+		{testCookie("__Secure-1PSIDCC", "1psidcc-benchmark-value-b")},
+		{testCookie("__Secure-1PSIDCC", "1psidcc-benchmark-value-c")},
+	}
+
+	i := 0
+
+	b.ReportAllocs()
+	b.ResetTimer()
+
+	for b.Loop() {
+		c.absorbResponseCookies(batches[i&1])
+		i++
+	}
+}
