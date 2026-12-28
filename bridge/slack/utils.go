@@ -1,6 +1,7 @@
 package slack
 
 import (
+	"cmp"
 	"context"
 	"html"
 	"strings"
@@ -32,15 +33,25 @@ func (s *Slack) formatSlackToken(ctx context.Context, inner string) string {
 
 	switch inner[0] {
 	case '@':
-		id, _, _ := strings.Cut(inner[1:], "|")
+		id, label, _ := strings.Cut(inner[1:], "|")
 
-		if su := s.sc.GetUserContext(ctx, id); su != nil {
-			if nick := s.resolveSlackNick(su, s.cfg.Current()); nick != "" {
-				return "@" + nick
+		if id != "" {
+			if su := s.sc.GetUserContext(ctx, id); su != nil {
+				if nick := s.resolveSlackNick(su, s.cfg.Current()); nick != "" {
+					return "@" + nick
+				}
+			}
+
+			if name := s.sc.UserName(id); name != "" {
+				return "@" + name
 			}
 		}
 
-		return "@" + s.sc.UserName(id)
+		if fallback := cmp.Or(label, id); fallback != "" {
+			return "@" + fallback
+		}
+
+		return ""
 	case '#':
 		id, label, hasLabel := strings.Cut(inner[1:], "|")
 		if hasLabel && label != "" {

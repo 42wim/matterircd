@@ -72,6 +72,7 @@ type Client struct {
 	joinedChannels       map[string]bool
 	channelMembers       map[string]channelMembersEntry
 	userChannels         map[string]userChannelsEntry
+	topicFetchedAt       map[string]int64
 	dmChannels           map[string]string
 	recentSent           map[string][]string
 	sending              map[string]int
@@ -126,6 +127,7 @@ func New(cred Credentials) *Client {
 		joinedChannels:  make(map[string]bool),
 		channelMembers:  make(map[string]channelMembersEntry),
 		userChannels:    make(map[string]userChannelsEntry),
+		topicFetchedAt:  make(map[string]int64),
 		dmChannels:      make(map[string]string),
 		recentSent:      make(map[string][]string),
 		sending:         make(map[string]int),
@@ -147,6 +149,14 @@ func (c *Client) httpTimeout() time.Duration {
 	}
 
 	return defaultHTTPTimeout
+}
+
+func (c *Client) connectTimeout() time.Duration {
+	if c.Timeout > 0 {
+		return time.Duration(c.Timeout) * time.Second
+	}
+
+	return rtmConnectTimeout
 }
 
 func (c *Client) Login() error {
@@ -185,6 +195,7 @@ func (c *Client) LoginContext(ctx context.Context) error {
 	sc := slack.New(token, opts...)
 	rtm := newSlackRTM(sc, newWebSocketDialerWithTLS(cookie, c.SkipTLSVerify), hc, c.setRTMInfo, c.logger, c.apiLogger)
 	rtm.userAgent = c.UserAgent
+	rtm.connectTimeout = c.connectTimeout()
 	rtm.onConnect = c.resetSuspendWatchdog
 
 	c.Lock()
@@ -245,6 +256,7 @@ func (c *Client) resetSessionCachesLocked() {
 	c.joinedChannels = make(map[string]bool)
 	c.channelMembers = make(map[string]channelMembersEntry)
 	c.userChannels = make(map[string]userChannelsEntry)
+	c.topicFetchedAt = make(map[string]int64)
 	c.dmChannels = make(map[string]string)
 	c.recentSent = make(map[string][]string)
 	c.sending = make(map[string]int)
@@ -254,7 +266,9 @@ func (c *Client) resetSessionCachesLocked() {
 }
 
 func (c *Client) waitForInfo(ctx context.Context, rtm *slackRTM) error {
-	timer := time.NewTimer(10 * time.Second)
+	timeout := c.connectTimeout()
+
+	timer := time.NewTimer(timeout)
 	defer timer.Stop()
 
 	for {
@@ -263,7 +277,7 @@ func (c *Client) waitForInfo(ctx context.Context, rtm *slackRTM) error {
 			return ctx.Err()
 		case msg, ok := <-rtm.incomingEvents:
 			if !ok {
-				return errors.New("couldn't connect in 10 seconds. Check your credentials")
+				return fmt.Errorf("couldn't connect in %s. Check your credentials", timeout)
 			}
 
 			switch ev := msg.Data.(type) {
@@ -279,7 +293,7 @@ func (c *Client) waitForInfo(ctx context.Context, rtm *slackRTM) error {
 				return ErrAuthExpired
 			}
 		case <-timer.C:
-			return errors.New("couldn't connect in 10 seconds. Check your credentials")
+			return fmt.Errorf("couldn't connect in %s. Check your credentials", timeout)
 		}
 	}
 }

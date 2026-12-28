@@ -591,7 +591,7 @@ func TestSlackUserProfileAndStatusEvents(t *testing.T) {
 	})
 
 	updEv := <-evCh
-	assert.Equal(t, "user_update", updEv.Type)
+	assert.Equal(t, "user_updated", updEv.Type)
 
 	s.handleSlackEvent(context.Background(), slack.RTMEvent{
 		Data: &slack.UserStatusChangedEvent{
@@ -600,7 +600,7 @@ func TestSlackUserProfileAndStatusEvents(t *testing.T) {
 	})
 
 	updEv2 := <-evCh
-	assert.Equal(t, "user_update", updEv2.Type)
+	assert.Equal(t, "user_updated", updEv2.Type)
 
 	statusEv := <-evCh
 	assert.Equal(t, "status_change", statusEv.Type)

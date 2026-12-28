@@ -38,14 +38,17 @@ const (
 
 	slackbotUserID        = "USLACKBOT"
 	subTypeBotMessage     = "bot_message"
+	subTypeMeMessage      = "me_message"
 	subTypeMessageChanged = "message_changed"
 	subTypeMessageDeleted = "message_deleted"
 	subTypePinAdded       = "pin_added"
 	subTypePinRemoved     = "pin_removed"
 	eventChannelTopic     = "channel_topic"
 	eventGroupTopic       = "group_topic"
+	eventDMTopic          = "dm_topic"
 	eventChannelPurpose   = "channel_purpose"
 	eventGroupPurpose     = "group_purpose"
+	eventUserUpdated      = "user_updated"
 )
 
 type slackCachedPost struct {
@@ -251,7 +254,11 @@ func (s *Slack) List(ctx context.Context) (map[string]string, error) {
 
 	channelinfo := make(map[string]string)
 
-	conversations, _ := s.sc.GetConversationsContext(ctx)
+	conversations, err := s.sc.GetConversationsContext(ctx)
+	if err != nil {
+		return nil, err
+	}
+
 	for _, channel := range conversations {
 		if channel.IsIM || channel.IsMpIM || channel.IsArchived || channel.Name == "" {
 			continue
@@ -547,7 +554,7 @@ func (s *Slack) Nick(ctx context.Context, name string) error {
 
 	if me := s.getMeContext(ctx); me != nil && me.User != "" {
 		s.sendEvent(&bridge.Event{
-			Type: "user_update",
+			Type: eventUserUpdated,
 			Data: &bridge.UserUpdateEvent{
 				User: me,
 			},
@@ -586,9 +593,15 @@ func (s *Slack) GetDMChannelID(ctx context.Context, userID string) string {
 		return strings.ToUpper(userID)
 	}
 
+	if chID := s.sc.GetCachedDMChannelID(userID); chID != "" {
+		return chID
+	}
+
 	if !isSlackIDWithPrefix(userID, 'U', 'W') {
 		if u := s.GetUserByUsername(ctx, userID); u != nil && u.User != "" {
 			userID = u.User
+		} else if s.sc.GetCachedUser(userID) == nil {
+			return ""
 		}
 	}
 
@@ -879,9 +892,44 @@ func (s *Slack) GetLastViewedAt(ctx context.Context, channelID string) int64 {
 	return slackTSMillis(info.LastRead)
 }
 
+func compareSlackTS(a, b string) int {
+	if a == b {
+		return 0
+	}
+
+	ta, okA := parseStandardSlackTS(a)
+	tb, okB := parseStandardSlackTS(b)
+
+	if okA && okB {
+		if c := cmp.Compare(ta, tb); c != 0 {
+			return c
+		}
+	}
+
+	return strings.Compare(a, b)
+}
+
+func wrapSlackMeMessage(text string) string {
+	trimmed := strings.TrimRight(text, "\r\n")
+	if strings.TrimSpace(trimmed) == "" {
+		return ""
+	}
+
+	if strings.HasPrefix(trimmed, "\x01ACTION ") {
+		return trimmed
+	}
+
+	return "\x01ACTION " + trimmed + "\x01"
+}
+
 func (s *Slack) msgsToEvents(ctx context.Context, channelID string, msgs []slack.Message) []*bridge.Event {
-	events := make([]*bridge.Event, 0, len(msgs))
-	for _, m := range msgs {
+	sorted := slices.Clone(msgs)
+	slices.SortStableFunc(sorted, func(a, b slack.Message) int {
+		return compareSlackTS(a.Timestamp, b.Timestamp)
+	})
+
+	events := make([]*bridge.Event, 0, len(sorted))
+	for _, m := range sorted {
 		if ev := s.slackMsgToEvent(ctx, channelID, m.Msg); ev != nil {
 			events = append(events, ev)
 		}
@@ -923,8 +971,17 @@ func (s *Slack) SearchPosts(ctx context.Context, search string) []*bridge.Event 
 		return []*bridge.Event{}
 	}
 
-	events := make([]*bridge.Event, 0, len(matches))
-	for _, m := range matches {
+	sorted := slices.Clone(matches)
+	slices.SortStableFunc(sorted, func(a, b slack.SearchMessage) int {
+		if c := compareSlackTS(a.Timestamp, b.Timestamp); c != 0 {
+			return c
+		}
+
+		return strings.Compare(a.Permalink, b.Permalink)
+	})
+
+	events := make([]*bridge.Event, 0, len(sorted))
+	for _, m := range sorted {
 		if m.Channel.ID != "" && m.Channel.Name != "" && !s.IsDMChannelName(m.Channel.ID) {
 			s.sc.UpdateChannel(m.Channel.ID, m.Channel.Name)
 		}
@@ -946,19 +1003,21 @@ func (s *Slack) SearchPosts(ctx context.Context, search string) []*bridge.Event 
 	return events
 }
 
-func (s *Slack) UpdateLastViewed(ctx context.Context, channelID string) {
+func (s *Slack) updateLastViewed(ctx context.Context, channelID string) error {
 	msgs, err := s.sc.GetConversationHistory(ctx, channelID, "", 1)
 	if err != nil {
-		logger.Debugf("UpdateLastViewed %s: %s", channelID, err)
-
-		return
+		return err
 	}
 
 	if len(msgs) == 0 || msgs[0].Timestamp == "" {
-		return
+		return nil
 	}
 
-	err = s.sc.MarkConversation(ctx, channelID, msgs[0].Timestamp)
+	return s.sc.MarkConversation(ctx, channelID, msgs[0].Timestamp)
+}
+
+func (s *Slack) UpdateLastViewed(ctx context.Context, channelID string) {
+	err := s.updateLastViewed(ctx, channelID)
 	if err != nil {
 		logger.Debugf("UpdateLastViewed %s: %s", channelID, err)
 	}
@@ -970,9 +1029,7 @@ func (s *Slack) UpdateLastViewedUser(ctx context.Context, userID string) error {
 		return errors.New("DM channel not found")
 	}
 
-	s.UpdateLastViewed(ctx, chID)
-
-	return nil
+	return s.updateLastViewed(ctx, chID)
 }
 
 func slackFileToBridgeFile(f *slack.File) *bridge.File {
@@ -1324,14 +1381,34 @@ func (s *Slack) slackMsgToEvent(ctx context.Context, channelID string, m slack.M
 		rootTS = m.ThreadTimestamp
 	}
 
-	s.cachePost(channelID, m.Timestamp, rootTS, ghost, text)
-
-	if parentID != "" && text != "" {
-		text = strings.TrimRight(text, "\n") + s.formatReplySuffix(ctx, channelID, m.ThreadTimestamp)
+	wrapped := text
+	if m.SubType == subTypeMeMessage {
+		wrapped = wrapSlackMeMessage(text)
+		if wrapped == "" && len(files) == 0 {
+			return nil
+		}
 	}
 
-	createAt := slackTSMillis(m.Timestamp)
+	if wrapped != "" || m.SubType != subTypeMeMessage {
+		s.cachePost(channelID, m.Timestamp, rootTS, ghost, text)
+	}
 
+	text = wrapped
+
+	if parentID != "" && text != "" {
+		text = utils.AppendMessageSuffix(strings.TrimRight(text, "\n"), s.formatReplySuffix(ctx, channelID, m.ThreadTimestamp))
+	}
+
+	return s.buildSlackMsgEvent(ctx, channelID, text, msgID, parentID, ghost, files, slackTSMillis(m.Timestamp))
+}
+
+func (s *Slack) buildSlackMsgEvent(
+	ctx context.Context,
+	channelID, text, msgID, parentID string,
+	ghost *bridge.UserInfo,
+	files []*bridge.File,
+	createAt int64,
+) *bridge.Event {
 	if strings.HasPrefix(channelID, "D") {
 		return &bridge.Event{
 			Type: "direct_message",
@@ -1499,14 +1576,7 @@ func (s *Slack) GetPostThread(ctx context.Context, postID string) []*bridge.Even
 		return []*bridge.Event{}
 	}
 
-	events := make([]*bridge.Event, 0, len(msgs))
-	for _, m := range msgs {
-		if ev := s.slackMsgToEvent(ctx, channelID, m.Msg); ev != nil {
-			events = append(events, ev)
-		}
-	}
-
-	return events
+	return s.msgsToEvents(ctx, channelID, msgs)
 }
 
 func (s *Slack) GetChannelID(ctx context.Context, name, teamID string) string {
@@ -1515,10 +1585,16 @@ func (s *Slack) GetChannelID(ctx context.Context, name, teamID string) string {
 		return ""
 	}
 
-	if !isChan {
-		if chID, resolved := s.resolveNonChannelTarget(ctx, name); resolved {
-			return chID
+	if isChan {
+		if isSlackIDWithPrefix(name, 'D') {
+			return ""
 		}
+
+		return s.sc.GetChannelID(ctx, "#"+name)
+	}
+
+	if chID, resolved := s.resolveNonChannelTarget(ctx, name); resolved {
+		return chID
 	}
 
 	return s.sc.GetChannelID(ctx, name)
@@ -2386,7 +2462,7 @@ func (s *Slack) emitUserUpdate(ctx context.Context, user slack.User) {
 	}
 
 	s.sendEvent(&bridge.Event{
-		Type: "user_update",
+		Type: eventUserUpdated,
 		Data: &bridge.UserUpdateEvent{
 			User: info,
 		},
@@ -2800,6 +2876,7 @@ func (s *Slack) emitChannelAdd(ctx context.Context, channelID, name string) {
 			Adder:     me,
 			Added:     []*bridge.UserInfo{me},
 			ChannelID: channelID,
+			CreateAt:  time.Now().UnixMilli(),
 		},
 	})
 }
@@ -2819,6 +2896,7 @@ func (s *Slack) emitChannelRemove(ctx context.Context, channelID string) {
 			Remover:   me,
 			Removed:   []*bridge.UserInfo{me},
 			ChannelID: channelID,
+			CreateAt:  time.Now().UnixMilli(),
 		},
 	})
 }
@@ -2897,7 +2975,7 @@ func (s *Slack) reactionFlags() (bool, bool) {
 	return rc.Slack.HideReactions, rc.Slack.ShowOwnReactions
 }
 
-func (s *Slack) resolveReactionContext(ctx context.Context, channelID, ts string, hideReactions, needSelfParent bool) (string, string) {
+func (s *Slack) resolveReactionContext(ctx context.Context, channelID, ts string, hideReactions, needSelfParent bool) (string, string, *bridge.UserInfo) {
 	parentID := s.cachedParentID(channelID, ts)
 
 	var (
@@ -2907,16 +2985,24 @@ func (s *Slack) resolveReactionContext(ctx context.Context, channelID, ts string
 
 	if !hideReactions || needSelfParent {
 		cp, ok = s.getCachedPost(ctx, channelID, ts)
-		if ok && cp.rootTS != "" && cp.rootTS != ts {
-			parentID = encodeSlackID(channelID, cp.rootTS)
-		}
+	} else {
+		cp, ok = s.getCachedPostOnly(channelID, ts)
+	}
+
+	if ok && cp.rootTS != "" && cp.rootTS != ts {
+		parentID = encodeSlackID(channelID, cp.rootTS)
+	}
+
+	var parentUser *bridge.UserInfo
+	if ok {
+		parentUser = cp.sender
 	}
 
 	if hideReactions || !ok || s.cfg == nil {
-		return parentID, ""
+		return parentID, "", parentUser
 	}
 
-	return parentID, formatReplySummary(s.cfg.Current(), cp)
+	return parentID, formatReplySummary(s.cfg.Current(), cp), parentUser
 }
 
 func (s *Slack) handleSlackReaction(ctx context.Context, userID, channelID, ts, reaction string, added bool) {
@@ -2940,7 +3026,7 @@ func (s *Slack) handleSlackReaction(ctx context.Context, userID, channelID, ts, 
 	}
 
 	msgID := encodeSlackID(channelID, ts)
-	parentID, replyMsg := s.resolveReactionContext(ctx, channelID, ts, hideReactions, ghost.Me && added)
+	parentID, replyMsg, parentUser := s.resolveReactionContext(ctx, channelID, ts, hideReactions, ghost.Me && added)
 
 	channelType := ""
 	receiver := ghost
@@ -2957,8 +3043,8 @@ func (s *Slack) handleSlackReaction(ctx context.Context, userID, channelID, ts, 
 			Type: "reaction_add",
 			Data: &bridge.ReactionAddEvent{
 				ChannelID: channelID, MessageID: msgID, ParentID: parentID,
-				Message: replyMsg, Receiver: receiver, Sender: ghost,
-				Reaction: reaction, ChannelType: channelType,
+				ParentUser: parentUser, Message: replyMsg, Receiver: receiver,
+				Sender: ghost, Reaction: reaction, ChannelType: channelType,
 			},
 		})
 
@@ -2969,8 +3055,8 @@ func (s *Slack) handleSlackReaction(ctx context.Context, userID, channelID, ts, 
 		Type: "reaction_remove",
 		Data: &bridge.ReactionRemoveEvent{
 			ChannelID: channelID, MessageID: msgID, ParentID: parentID,
-			Message: replyMsg, Receiver: receiver, Sender: ghost,
-			Reaction: reaction, ChannelType: channelType,
+			ParentUser: parentUser, Message: replyMsg, Receiver: receiver,
+			Sender: ghost, Reaction: reaction, ChannelType: channelType,
 		},
 	})
 }
@@ -3056,6 +3142,7 @@ func (s *Slack) handleMemberLeftChannel(ctx context.Context, rmsg *slack.MemberL
 				s.GetUser(ctx, rmsg.User),
 			},
 			ChannelID: rmsg.Channel,
+			CreateAt:  time.Now().UnixMilli(),
 		},
 	}
 
@@ -3083,6 +3170,7 @@ func (s *Slack) handleMemberJoinedChannel(ctx context.Context, rmsg *slack.Membe
 			},
 			Adder:     adder,
 			ChannelID: rmsg.Channel,
+			CreateAt:  time.Now().UnixMilli(),
 		},
 	}
 	s.sendEvent(event)
@@ -3626,9 +3714,9 @@ func formatSlackActionPostText(rmsg *slack.MessageEvent, isUnfurl bool, shortFie
 	return formatSlackMsgOpts(&rmsg.Msg, shortFieldMaxLen, omitFieldTitles)
 }
 
-func (s *Slack) handleSlackTopicEvent(ctx context.Context, rmsg *slack.MessageEvent) bool {
+func (s *Slack) handleSlackTopicEvent(ctx context.Context, rmsg *slack.MessageEvent) (string, bool) {
 	if rmsg.SubType != eventChannelTopic && rmsg.SubType != eventGroupTopic {
-		return false
+		return "", false
 	}
 
 	topic := s.cleanupMessage(ctx, rmsg.Topic)
@@ -3646,16 +3734,14 @@ func (s *Slack) handleSlackTopicEvent(ctx context.Context, rmsg *slack.MessageEv
 			},
 		})
 
-		return true
+		return "", true
 	}
 
 	if topic == "" {
-		rmsg.Text = "\x01ACTION cleared topic\x01"
-	} else {
-		rmsg.Text = "\x01ACTION updated topic to: " + topic + "\x01"
+		return "\x01ACTION cleared topic\x01", false
 	}
 
-	return false
+	return "\x01ACTION updated topic to: " + topic + "\x01", false
 }
 
 func (s *Slack) shouldSuppressOwnModified(rmsg *slack.MessageEvent, isUnfurl bool, ghost *bridge.UserInfo) bool {
@@ -3682,6 +3768,30 @@ func (s *Slack) preserveChangedParentTS(channelID, msgTS, subThreadTS, parentTS 
 	return ""
 }
 
+func slackActionEventTypeAndOverride(rmsg *slack.MessageEvent, textOverride string) (string, string) {
+	if rmsg.SubType == eventChannelTopic || rmsg.SubType == eventGroupTopic {
+		return eventDMTopic, textOverride
+	}
+
+	if (rmsg.SubType == eventChannelPurpose || rmsg.SubType == eventGroupPurpose) && !strings.HasPrefix(rmsg.Channel, "D") {
+		if rmsg.Purpose != "" {
+			textOverride = "set the channel description: " + rmsg.Purpose
+		}
+
+		return eventChannelPurpose, textOverride
+	}
+
+	return "", textOverride
+}
+
+func effectiveSlackMsgSubType(rmsg *slack.MessageEvent) string {
+	if rmsg.SubType == subTypeMessageChanged && rmsg.SubMessage != nil {
+		return rmsg.SubMessage.SubType
+	}
+
+	return rmsg.SubType
+}
+
 //nolint:funlen,gocyclo
 func (s *Slack) handleSlackActionPost(ctx context.Context, rmsg *slack.MessageEvent) {
 	if logger.Logger.IsLevelEnabled(logrus.DebugLevel) && !s.isLogExcludedMessageEvent(rmsg) {
@@ -3703,22 +3813,12 @@ func (s *Slack) handleSlackActionPost(ctx context.Context, rmsg *slack.MessageEv
 		return
 	}
 
-	if s.handleSlackTopicEvent(ctx, rmsg) {
+	textOverride, topicHandled := s.handleSlackTopicEvent(ctx, rmsg)
+	if topicHandled {
 		return
 	}
 
-	eventType := ""
-	if rmsg.SubType == eventChannelTopic || rmsg.SubType == eventGroupTopic {
-		eventType = "dm_topic"
-	}
-
-	if (rmsg.SubType == eventChannelPurpose || rmsg.SubType == eventGroupPurpose) && !strings.HasPrefix(rmsg.Channel, "D") {
-		eventType = eventChannelPurpose
-
-		if rmsg.Purpose != "" {
-			rmsg.Text = "set the channel description: " + rmsg.Purpose
-		}
-	}
+	eventType, textOverride := slackActionEventTypeAndOverride(rmsg, textOverride)
 
 	msgTS := rmsg.Timestamp
 	parentTS := rmsg.ThreadTimestamp
@@ -3747,7 +3847,13 @@ func (s *Slack) handleSlackActionPost(ctx context.Context, rmsg *slack.MessageEv
 	shortFieldMaxLen, omitFieldTitles := s.attachmentFormattingOpts()
 	suppressOwnModified := s.shouldSuppressOwnModified(rmsg, isUnfurl, ghost)
 
-	rawText, msghandled := formatSlackActionPostText(rmsg, isUnfurl, shortFieldMaxLen, omitFieldTitles)
+	rawText := textOverride
+	msghandled := textOverride != ""
+
+	if !msghandled {
+		rawText, msghandled = formatSlackActionPostText(rmsg, isUnfurl, shortFieldMaxLen, omitFieldTitles)
+	}
+
 	files := slackFilesToBridgeFiles(rmsg.Files)
 
 	if !msghandled && len(files) == 0 {
@@ -3786,6 +3892,26 @@ func (s *Slack) handleSlackActionPost(ctx context.Context, rmsg *slack.MessageEv
 	}
 }
 
+func (s *Slack) cacheSlackActionPost(
+	ctx context.Context,
+	ghost *bridge.UserInfo,
+	subType, channelID, msgTS, rootTS, msgID, parentID, parentTS, msg string,
+	isUnfurl bool,
+) {
+	switch subType {
+	case eventChannelTopic, eventGroupTopic, eventChannelPurpose, eventGroupPurpose:
+		s.cacheThreadRoot(channelID, msgTS, rootTS)
+	default:
+		if !isUnfurl {
+			s.cachePost(channelID, msgTS, rootTS, ghost, msg)
+
+			if subType == subTypeMessageChanged && ghost != nil && ghost.Me {
+				s.updateLastSentIfCached(ctx, channelID, msgID, parentTS, parentID, msg)
+			}
+		}
+	}
+}
+
 func (s *Slack) sendSlackActionPostMessage(
 	ctx context.Context,
 	ghost *bridge.UserInfo,
@@ -3793,23 +3919,24 @@ func (s *Slack) sendSlackActionPostMessage(
 	rawText, channelID, msgTS, rootTS, msgID, parentID, parentTS, eventType string,
 	isUnfurl bool,
 ) {
-	msg := s.cleanupMessage(ctx, rawText)
+	msg := rawText
+	if eventType != eventDMTopic {
+		msg = s.cleanupMessage(ctx, rawText)
+	}
 
-	switch rmsg.SubType {
-	case eventChannelTopic, eventChannelPurpose:
-		s.cacheThreadRoot(channelID, msgTS, rootTS)
-	default:
-		if !isUnfurl {
-			s.cachePost(channelID, msgTS, rootTS, ghost, msg)
-
-			if rmsg.SubType == subTypeMessageChanged && ghost != nil && ghost.Me {
-				s.updateLastSentIfCached(ctx, channelID, msgID, parentTS, parentID, msg)
-			}
+	wrapped := msg
+	if effectiveSlackMsgSubType(rmsg) == subTypeMeMessage && !isUnfurl {
+		wrapped = wrapSlackMeMessage(msg)
+		if wrapped == "" {
+			return
 		}
 	}
 
+	s.cacheSlackActionPost(ctx, ghost, rmsg.SubType, channelID, msgTS, rootTS, msgID, parentID, parentTS, msg, isUnfurl)
+	msg = wrapped
+
 	if parentID != "" {
-		msg = strings.TrimRight(msg, "\n") + s.formatReplySuffix(ctx, channelID, parentTS)
+		msg = utils.AppendMessageSuffix(strings.TrimRight(msg, "\n"), s.formatReplySuffix(ctx, channelID, parentTS))
 	}
 
 	if rmsg.SubType == subTypeMessageChanged && !isUnfurl {
@@ -3822,11 +3949,16 @@ func (s *Slack) sendSlackActionPostMessage(
 		receiver := s.resolveDMReceiver(ctx, ghost, channelID)
 		s.sendDirectMessage(ghost, receiver, msg, channelID, msgID, parentID, eventType, createAt)
 
-		if eventType == "dm_topic" {
+		if eventType == eventDMTopic {
+			dmTopic := ""
+			if after, ok := strings.CutPrefix(rawText, "\x01ACTION updated topic to: "); ok {
+				dmTopic = strings.TrimSuffix(after, "\x01")
+			}
+
 			s.sendEvent(&bridge.Event{
 				Type: eventChannelTopic,
 				Data: &bridge.ChannelTopicEvent{
-					Text:      s.cleanupMessage(ctx, rmsg.Topic),
+					Text:      dmTopic,
 					ChannelID: channelID,
 					UserID:    rmsg.User,
 				},
