@@ -14,7 +14,7 @@ import (
 const (
 	protectedSentinelPrefix = "\x00WA"
 	protectedSentinelSuffix = "\x00"
-	boldTempSentinel        = "\x01"
+	boldTempSentinel        = "\x00WAB\x00"
 )
 
 // formatIncomingBody resolves WhatsApp @mentions to IRC @nicks and converts
@@ -96,38 +96,101 @@ func matchIncomingMentionToken(runes []rune, atIdx, maxEnd int, byUser map[strin
 	return "", 0, false
 }
 
-// formatOutboundMessage converts IRC Markdown (**bold**, *italic*, ~~strike~~)
-// to WhatsApp inline syntax (*bold*, _italic_, ~strike~) when Markdown is enabled
-// and resolves group @nick mentions outside code blocks and URLs.
-func (w *WhatsApp) formatOutboundMessage(text, convID string, isGroup bool) (string, []string) {
-	if text == "" {
-		return "", nil
+func unwrapCTCPAction(text string) (string, bool) {
+	after, ok := strings.CutPrefix(text, "\x01ACTION ")
+	if !ok {
+		return text, false
 	}
 
-	hasMention := isGroup && w.wc != nil && strings.IndexByte(text, '@') >= 0
-	if !hasMention && (w.FormatterConfig().DisableMarkdown || !strings.ContainsAny(text, "*_~`")) {
-		return text, nil
+	return strings.TrimSuffix(after, "\x01"), true
+}
+
+func formatLastSentText(text string) string {
+	if body, ok := unwrapCTCPAction(text); ok {
+		if body == "" {
+			return ""
+		}
+
+		return "*" + body + "*"
 	}
 
-	masked, spans := maskProtectedSpans(text)
-	if !w.FormatterConfig().DisableMarkdown {
-		masked = convertMarkdownToWhatsAppMasked(masked)
+	return text
+}
+
+func wrapWhatsAppActionItalic(text string) string {
+	trimmed := strings.TrimSpace(text)
+	if trimmed == "" {
+		return text
 	}
 
-	var mentions []string
+	if !strings.Contains(text, "\n") {
+		return "_" + trimmed + "_"
+	}
 
-	if hasMention && strings.IndexByte(masked, '@') >= 0 {
-		if g := w.wc.GetGroup(convID); g != nil && len(g.Members) > 0 {
-			memberSet := make(map[string]struct{}, len(g.Members))
-			for _, m := range g.Members {
-				memberSet[m] = struct{}{}
-			}
-
-			masked, mentions = w.extractOutboundMentions(masked, memberSet)
+	lines := strings.Split(text, "\n")
+	for i, line := range lines {
+		if lineTrimmed := strings.TrimSpace(line); lineTrimmed != "" {
+			lines[i] = "_" + lineTrimmed + "_"
 		}
 	}
 
-	return restoreProtectedSpans(masked, spans), mentions
+	return strings.Join(lines, "\n")
+}
+
+// formatOutboundMessage unwraps IRC CTCP ACTION (/me), converts IRC Markdown
+// (**bold**, *italic*, ~~strike~~) to WhatsApp inline syntax (*bold*, _italic_,
+// ~strike~) when Markdown is enabled, and resolves group @nick mentions outside
+// code blocks and URLs.
+func (w *WhatsApp) formatOutboundMessage(text, convID string, isGroup bool) (string, []string) {
+	body, isAction := unwrapCTCPAction(text)
+	if body == "" {
+		return "", nil
+	}
+
+	hasMention := isGroup && w.wc != nil && strings.IndexByte(body, '@') >= 0
+	if !isAction && !hasMention && (w.FormatterConfig().DisableMarkdown || !strings.ContainsAny(body, "*_~`")) {
+		return body, nil
+	}
+
+	masked, spans := maskProtectedSpans(body)
+
+	if !w.FormatterConfig().DisableMarkdown {
+		if isAction {
+			masked = convertMarkdownToWhatsAppActionMasked(masked)
+		} else {
+			masked = convertMarkdownToWhatsAppMasked(masked)
+		}
+	}
+
+	var mentions []string
+	if hasMention {
+		masked, mentions = w.resolveOutboundGroupMentions(masked, convID)
+	}
+
+	out := restoreProtectedSpans(masked, spans)
+	if isAction {
+		out = wrapWhatsAppActionItalic(out)
+	}
+
+	return out, mentions
+}
+
+func (w *WhatsApp) resolveOutboundGroupMentions(masked, convID string) (string, []string) {
+	if strings.IndexByte(masked, '@') < 0 {
+		return masked, nil
+	}
+
+	g := w.wc.GetGroup(convID)
+	if g == nil || len(g.Members) == 0 {
+		return masked, nil
+	}
+
+	memberSet := make(map[string]struct{}, len(g.Members))
+	for _, m := range g.Members {
+		memberSet[m] = struct{}{}
+	}
+
+	return w.extractOutboundMentions(masked, memberSet)
 }
 
 func (w *WhatsApp) extractOutboundMentions(text string, memberSet map[string]struct{}) (string, []string) {
@@ -257,6 +320,19 @@ func convertMarkdownToWhatsAppMasked(text string) string {
 	// cannot collide with bold markers.
 	text = replaceDelimitedSpan(text, "**", boldTempSentinel)
 	text = replaceDelimitedSpan(text, "*", "_")
+	text = strings.ReplaceAll(text, boldTempSentinel, "*")
+	text = replaceDelimitedSpan(text, "~~", "~")
+
+	return text
+}
+
+func convertMarkdownToWhatsAppActionMasked(text string) string {
+	// Action bodies are wrapped in outer WhatsApp _italic_ delimiters, so strip
+	// inner *italic* / _italic_ markers to avoid breaking the outer span while
+	// still converting **bold** and ~~strike~~.
+	text = replaceDelimitedSpan(text, "**", boldTempSentinel)
+	text = replaceDelimitedSpan(text, "*", "")
+	text = replaceDelimitedSpan(text, "_", "")
 	text = strings.ReplaceAll(text, boldTempSentinel, "*")
 	text = replaceDelimitedSpan(text, "~~", "~")
 

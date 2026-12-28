@@ -17,7 +17,7 @@ require (
 	github.com/matterbridge/rocketchatclient v0.0.0-20261227094312-8c83c8bf9f4a
 	github.com/matterbridge/signalclient v0.0.0-20261228050524-4898b9cd2d6d
 	github.com/matterbridge/slackclient v0.0.0-20261228033235-cf4449906561
-	github.com/matterbridge/whatsappclient v0.0.0-20261227205911-8f61442693dd
+	github.com/matterbridge/whatsappclient v0.0.0-20261228093442-6e5f8c4506ed
 	github.com/mattermost/mattermost/server/public v0.6.1
 	github.com/mattn/go-mastodon v0.0.13
 	github.com/sirupsen/logrus v1.10.2

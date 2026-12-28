@@ -10,8 +10,12 @@ import (
 
 // CacheUser inserts or merges a user record into UsersCache and indexes LID/phone aliases.
 func (c *Client) CacheUser(u *User) {
+	_ = c.cacheUserPushNameChanged(u)
+}
+
+func (c *Client) cacheUserPushNameChanged(u *User) bool {
 	if u == nil || u.JID == "" {
-		return
+		return false
 	}
 
 	c.Users.mu.Lock()
@@ -27,15 +31,21 @@ func (c *Client) CacheUser(u *User) {
 		u = &cp
 	}
 
+	prevPushName := ""
+
 	if u.LID != "" && u.JID != u.LID {
-		if oldLID, hasOld := c.Users.users[u.LID]; hasOld {
+		if oldLID, hasOld := c.Users.users[u.LID]; hasOld && oldLID != nil {
+			prevPushName = oldLID.PushName
 			u = mergeUser(oldLID, u)
 			delete(c.Users.users, u.LID)
 		}
 	}
 
-	existing, ok := c.Users.users[u.JID]
-	if ok {
+	if existing, ok := c.Users.users[u.JID]; ok && existing != nil {
+		if existing.PushName != "" {
+			prevPushName = existing.PushName
+		}
+
 		u = mergeUser(existing, u)
 		c.Users.users[u.JID] = u
 	} else {
@@ -44,12 +54,18 @@ func (c *Client) CacheUser(u *User) {
 		u = &cp
 	}
 
+	c.Users.indexAliasesLocked(u)
+
+	return u.PushName != "" && u.PushName != prevPushName
+}
+
+func (uc *UsersCache) indexAliasesLocked(u *User) {
 	if u.LID != "" {
-		c.Users.lidToJID[u.LID] = u.JID
+		uc.lidToJID[u.LID] = u.JID
 	}
 
 	if u.PhoneNumber != "" {
-		c.Users.phoneToJID[normalizeDigits(u.PhoneNumber)] = u.JID
+		uc.phoneToJID[normalizeDigits(u.PhoneNumber)] = u.JID
 	}
 }
 

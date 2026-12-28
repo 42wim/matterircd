@@ -388,9 +388,7 @@ func updateEntry(entries []historyEntry, entry historyEntry) (bool, bool) {
 		}
 
 		existing := entries[i]
-		if !existing.expiresAt.IsZero() {
-			entry.expiresAt = existing.expiresAt
-		}
+		entry.expiresAt = minExpiry(existing.expiresAt, entry.expiresAt)
 
 		if entry.parentID == "" {
 			entry.parentID = existing.parentID

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"slices"
 	"strings"
 	"time"
@@ -12,6 +13,181 @@ import (
 	"go.mau.fi/whatsmeow/proto/waE2E"
 	"go.mau.fi/whatsmeow/types"
 )
+
+type cachedChatMessage struct {
+	post      *ChatMessage
+	expiresAt time.Time
+}
+
+func (e cachedChatMessage) isExpired(now time.Time) bool {
+	return !e.expiresAt.IsZero() && !now.Before(e.expiresAt)
+}
+
+func safeUnixMilli(t time.Time) int64 {
+	if t.IsZero() {
+		return 0
+	}
+
+	if ms := t.UnixMilli(); ms > 0 {
+		return ms
+	}
+
+	return 0
+}
+
+func messageExpiry(tsMillis int64, expiresInSeconds uint32) time.Time {
+	if expiresInSeconds == 0 {
+		return time.Time{}
+	}
+
+	now := time.Now()
+	base := now
+
+	if tsMillis > 0 {
+		msgTime := time.UnixMilli(tsMillis)
+		if msgTime.Before(now) {
+			base = msgTime
+		}
+	}
+
+	return base.Add(time.Duration(expiresInSeconds) * time.Second)
+}
+
+func minExpiry(a, b time.Time) time.Time {
+	switch {
+	case a.IsZero():
+		return b
+	case b.IsZero():
+		return a
+	case b.Before(a):
+		return b
+	default:
+		return a
+	}
+}
+
+func cloneChatMessage(msg *ChatMessage) *ChatMessage {
+	if msg == nil {
+		return nil
+	}
+
+	cp := *msg
+	cp.Attachments = slices.Clone(msg.Attachments)
+	cp.Mentions = slices.Clone(msg.Mentions)
+
+	if msg.Quote != nil {
+		q := *msg.Quote
+		cp.Quote = &q
+	}
+
+	return &cp
+}
+
+func (c *Client) cacheMessage(key string, post *ChatMessage) {
+	if c.msgCache == nil || key == "" || post == nil {
+		return
+	}
+
+	expiresAt := messageExpiry(post.Timestamp, post.ExpiresInSeconds)
+	if !expiresAt.IsZero() && !time.Now().Before(expiresAt) {
+		return
+	}
+
+	c.msgCache.Add(key, cachedChatMessage{
+		post:      cloneChatMessage(post),
+		expiresAt: expiresAt,
+	})
+}
+
+func hasDownloadableAttachment(atts []Attachment) bool {
+	return slices.ContainsFunc(atts, func(a Attachment) bool {
+		return a.Downloadable()
+	})
+}
+
+func remainingExpirySeconds(expiresAt, now time.Time) uint32 {
+	if expiresAt.IsZero() {
+		return 0
+	}
+
+	rem := expiresAt.Sub(now)
+	if rem <= 0 {
+		return 0
+	}
+
+	secs := math.Ceil(rem.Seconds())
+	if secs >= math.MaxUint32 {
+		return math.MaxUint32
+	}
+
+	return uint32(secs)
+}
+
+func mergeEditedChatMessage(existing, editPost *ChatMessage, targetID string) *ChatMessage {
+	cp := cloneChatMessage(existing)
+	cp.ID = targetID
+	cp.TargetID = ""
+	cp.Text = editPost.Text
+	cp.Mentions = slices.Clone(editPost.Mentions)
+
+	if len(editPost.Attachments) > 0 && (len(cp.Attachments) == 0 || hasDownloadableAttachment(editPost.Attachments)) {
+		cp.Attachments = slices.Clone(editPost.Attachments)
+	}
+
+	if editPost.Quote != nil {
+		q := *editPost.Quote
+		cp.Quote = &q
+	}
+
+	if cp.ExpiresInSeconds == 0 && editPost.ExpiresInSeconds > 0 {
+		cp.ExpiresInSeconds = editPost.ExpiresInSeconds
+	}
+
+	return cp
+}
+
+func (c *Client) updateCachedMessageOnEdit(key, targetID string, editPost *ChatMessage) time.Time {
+	if c.msgCache == nil || key == "" || editPost == nil {
+		return time.Time{}
+	}
+
+	now := time.Now()
+	editExpiry := messageExpiry(editPost.Timestamp, editPost.ExpiresInSeconds)
+
+	existing, ok := c.msgCache.Get(key)
+	if !ok || existing.post == nil {
+		cached := cloneChatMessage(editPost)
+		cached.ID = targetID
+		cached.TargetID = ""
+		c.cacheMessage(key, cached)
+
+		if !editExpiry.IsZero() && !now.Before(editExpiry) {
+			return time.Time{}
+		}
+
+		return editExpiry
+	}
+
+	if existing.isExpired(now) {
+		c.msgCache.Remove(key)
+
+		return time.Time{}
+	}
+
+	expiresAt := minExpiry(existing.expiresAt, editExpiry)
+	if !expiresAt.IsZero() && !now.Before(expiresAt) {
+		c.msgCache.Remove(key)
+
+		return time.Time{}
+	}
+
+	c.msgCache.Add(key, cachedChatMessage{
+		post:      mergeEditedChatMessage(existing.post, editPost, targetID),
+		expiresAt: expiresAt,
+	})
+
+	return expiresAt
+}
 
 // SendDirectMessage sends a plain-text WhatsApp direct message to recipientJID.
 func (c *Client) SendDirectMessage(ctx context.Context, recipientJID, text string) (*ChatMessage, error) {
@@ -82,7 +258,7 @@ func (c *Client) sendTextMessage(ctx context.Context, targetID, text string, isG
 
 	post := &ChatMessage{
 		ID:         resp.ID,
-		Timestamp:  resp.Timestamp.UnixMilli(),
+		Timestamp:  safeUnixMilli(resp.Timestamp),
 		ConvID:     targetJID.String(),
 		IsGroup:    isGroup,
 		IsSelfNote: !isGroup && me != nil && targetJID.String() == me.JID,
@@ -93,7 +269,7 @@ func (c *Client) sendTextMessage(ctx context.Context, targetID, text string, isG
 	}
 
 	cacheKey := targetJID.String() + ":" + resp.ID
-	c.msgCache.Add(cacheKey, post)
+	c.cacheMessage(cacheKey, post)
 
 	if senderJID != "" {
 		c.authorCache.Add(cacheKey, senderJID)
@@ -147,7 +323,7 @@ func (c *Client) EditMessage(ctx context.Context, convID string, isGroup bool, t
 	post := &ChatMessage{
 		ID:         resp.ID,
 		TargetID:   targetMsgID,
-		Timestamp:  resp.Timestamp.UnixMilli(),
+		Timestamp:  safeUnixMilli(resp.Timestamp),
 		ConvID:     targetJID.String(),
 		IsGroup:    isGroup,
 		IsSelfNote: !isGroup && me != nil && targetJID.String() == me.JID,
@@ -157,10 +333,10 @@ func (c *Client) EditMessage(ctx context.Context, convID string, isGroup bool, t
 		Quote:      opts.Quote,
 	}
 
-	cached := *post
-	cached.ID = targetMsgID
-	cached.TargetID = ""
-	c.msgCache.Add(targetJID.String()+":"+targetMsgID, &cached)
+	expiresAt := c.updateCachedMessageOnEdit(targetJID.String()+":"+targetMsgID, targetMsgID, post)
+	if post.ExpiresInSeconds == 0 && !expiresAt.IsZero() {
+		post.ExpiresInSeconds = remainingExpirySeconds(expiresAt, time.Now())
+	}
 
 	return post, nil
 }
@@ -313,25 +489,24 @@ func (c *Client) SendTyping(ctx context.Context, convID string, isGroup, composi
 
 // GetCachedMessage returns a copy of a recently seen or sent message from msgCache, or nil.
 func (c *Client) GetCachedMessage(convID, msgID string) *ChatMessage {
-	if convID == "" || msgID == "" {
+	if c.msgCache == nil || convID == "" || msgID == "" {
 		return nil
 	}
 
-	msg, ok := c.msgCache.Get(convID + ":" + msgID)
-	if !ok || msg == nil {
+	key := convID + ":" + msgID
+
+	entry, ok := c.msgCache.Get(key)
+	if !ok || entry.post == nil {
 		return nil
 	}
 
-	cp := *msg
-	cp.Attachments = slices.Clone(msg.Attachments)
-	cp.Mentions = slices.Clone(msg.Mentions)
+	if entry.isExpired(time.Now()) {
+		c.msgCache.Remove(key)
 
-	if msg.Quote != nil {
-		q := *msg.Quote
-		cp.Quote = &q
+		return nil
 	}
 
-	return &cp
+	return cloneChatMessage(entry.post)
 }
 
 func buildOutboundTextPayload(text string, isGroup bool, opts SendOptions) *waE2E.Message {

@@ -85,6 +85,10 @@ func (w *WhatsApp) handleDisconnected(err error) {
 		return
 	}
 
+	if w.isClientConnected() {
+		return
+	}
+
 	w.connected.Store(false)
 	w.reconnectSyncNeeded.Store(true)
 	w.reconnectRefreshGroups.Store(true)
@@ -141,25 +145,26 @@ func (w *WhatsApp) handleGroupUpdate(msg *whatsappclient.Message) {
 	prev := w.swapGroupSnapshot(g)
 	renamed, changedUsers := w.rebuildNamesWithDiff()
 
-	isNew := prev == nil
-	if isNew {
+	if prev == nil {
 		if w.evictGroupIfRemoved(g, renamed) {
 			w.emitUpdatedUsers(changedUsers)
 
 			return
 		}
 
-		prev = &whatsappclient.Group{}
-	}
-
-	// Emit displaced-channel renames before a new or renamed group's JOIN/update
-	// so the IRC client parts/renames the displaced channel first.
-	displacedEmitted := false
-
-	if (isNew || prev.Title != g.Title) && len(renamed) > 0 {
+		// Emit displaced-channel renames before the new group's ChannelCreateEvent
+		// so IRC parts/renames any displaced channel before joining the new one.
 		w.emitRenamedChannels(renamed, g.ID)
+		w.sendEvent(&bridge.Event{
+			Type: "channel_create",
+			Data: &bridge.ChannelCreateEvent{
+				ChannelID: g.ID,
+				Name:      "#" + w.channelNameByID(g.ID),
+			},
+		})
+		w.emitUpdatedUsers(changedUsers)
 
-		displacedEmitted = true
+		return
 	}
 
 	actor := w.GetUser(w.ctx, msg.UserID)
@@ -171,14 +176,13 @@ func (w *WhatsApp) handleGroupUpdate(msg *whatsappclient.Message) {
 		return
 	}
 
-	w.emitGroupMetadataUpdates(msg, prev, g, isNew, displacedEmitted, renamed)
+	w.emitGroupMetadataUpdates(msg, prev, g, renamed)
 	w.emitUpdatedUsers(changedUsers)
 }
 
 func (w *WhatsApp) emitGroupMetadataUpdates(
 	msg *whatsappclient.Message,
 	prev, g *whatsappclient.Group,
-	isNew, displacedEmitted bool,
 	renamed []string,
 ) {
 	if prev.Description != g.Description {
@@ -192,9 +196,10 @@ func (w *WhatsApp) emitGroupMetadataUpdates(
 		})
 	}
 
-	skipID := ""
-
-	if !isNew && prev.Title != g.Title {
+	if prev.Title != g.Title {
+		// Emit displaced-channel renames before this group's ChannelUpdateEvent
+		// so IRC vacates any colliding channel name before moving this group into it.
+		w.emitRenamedChannels(renamed, g.ID)
 		w.sendEvent(&bridge.Event{
 			Type: "channel_update",
 			Data: &bridge.ChannelUpdateEvent{
@@ -208,12 +213,10 @@ func (w *WhatsApp) emitGroupMetadataUpdates(
 			w.rehydrateRenamedChannel(g)
 		}
 
-		skipID = g.ID
+		return
 	}
 
-	if !displacedEmitted {
-		w.emitRenamedChannels(renamed, skipID)
-	}
+	w.emitRenamedChannels(renamed, "")
 }
 
 func (w *WhatsApp) evictGroupIfRemoved(g *whatsappclient.Group, prevRenamed []string) bool {
@@ -545,6 +548,18 @@ func (w *WhatsApp) emitReactionEvent(convID string, isGroup, isSelfNote bool, se
 	w.sendEvent(&bridge.Event{Type: "reaction_remove", Data: &rm})
 }
 
+func (w *WhatsApp) clampedMessageExpiry(eventType, msgID string, createAt int64, expiresIn uint32) time.Time {
+	expiresAt := computeMessageExpiry(createAt, expiresIn)
+
+	if eventType != eventPostDeleted && w.msgMetaCache != nil {
+		if existing, ok := w.msgMetaCache.Peek(msgID); ok {
+			return minExpiry(existing.expiresAt, expiresAt)
+		}
+	}
+
+	return expiresAt
+}
+
 func (w *WhatsApp) emitChatPost(post *whatsappclient.ChatMessage, eventType string, suppressLive bool) {
 	sender := w.GetUser(w.ctx, post.SenderJID)
 	if sender == nil {
@@ -561,7 +576,8 @@ func (w *WhatsApp) emitChatPost(post *whatsappclient.ChatMessage, eventType stri
 		msgID = waID
 	}
 
-	expiresAt := computeMessageExpiry(post.Timestamp, post.ExpiresInSeconds)
+	createAt := normalizeTimestampMillis(post.Timestamp)
+	expiresAt := w.clampedMessageExpiry(eventType, msgID, createAt, post.ExpiresInSeconds)
 
 	var (
 		files    []*bridge.File
@@ -595,7 +611,7 @@ func (w *WhatsApp) emitChatPost(post *whatsappclient.ChatMessage, eventType stri
 	}
 
 	parentID := w.resolveChatPostParentID(post, eventType, msgID)
-	w.dispatchChatEvent(post, sender, text, searchText, msgID, parentID, eventType, files, expiresAt, suppressLive)
+	w.dispatchChatEvent(post, sender, text, searchText, msgID, parentID, eventType, files, createAt, expiresAt, suppressLive)
 }
 
 func (w *WhatsApp) resolveChatPostParentID(post *whatsappclient.ChatMessage, eventType, msgID string) string {
@@ -622,6 +638,27 @@ func (w *WhatsApp) resolveChatPostParentID(post *whatsappclient.ChatMessage, eve
 	return ""
 }
 
+func normalizeTimestampMillis(ts int64) int64 {
+	if ts <= 0 {
+		return time.Now().UnixMilli()
+	}
+
+	return ts
+}
+
+func minExpiry(a, b time.Time) time.Time {
+	switch {
+	case a.IsZero():
+		return b
+	case b.IsZero():
+		return a
+	case b.Before(a):
+		return b
+	default:
+		return a
+	}
+}
+
 func (w *WhatsApp) updatePostCachesForEvent(
 	post *whatsappclient.ChatMessage,
 	eventType, msgID, waID, authorJID, text string,
@@ -642,8 +679,8 @@ func (w *WhatsApp) updatePostCachesForEvent(
 	}
 
 	if w.msgMetaCache != nil {
-		if existing, ok := w.msgMetaCache.Peek(msgID); ok && expiresAt.IsZero() {
-			expiresAt = existing.expiresAt
+		if existing, ok := w.msgMetaCache.Peek(msgID); ok {
+			expiresAt = minExpiry(existing.expiresAt, expiresAt)
 		}
 
 		w.msgMetaCache.Add(msgID, msgMeta{
@@ -662,8 +699,8 @@ func (w *WhatsApp) updatePostCachesForEvent(
 	if eventType == eventPostEdited && w.msgLastSentCache != nil {
 		if prev, ok := w.msgLastSentCache.Peek(msgID); ok {
 			w.msgLastSentCache.Add(msgID, lastSentEntry{
-				text:      text,
-				expiresAt: prev.expiresAt,
+				text:      formatLastSentText(text),
+				expiresAt: minExpiry(prev.expiresAt, expiresAt),
 			})
 		}
 	}
@@ -741,6 +778,7 @@ func (w *WhatsApp) buildChatEvents(
 	sender *bridge.UserInfo,
 	text, msgID, parentID, eventType string,
 	files []*bridge.File,
+	createAt int64,
 ) (*bridge.Event, *bridge.Event, *bridge.UserInfo, string) {
 	if post.IsGroup {
 		chEv := &bridge.ChannelMessageEvent{
@@ -752,7 +790,7 @@ func (w *WhatsApp) buildChatEvents(
 			MessageID:   msgID,
 			ParentID:    parentID,
 			Event:       eventType,
-			CreateAt:    post.Timestamp,
+			CreateAt:    createAt,
 		}
 		historyEv := &bridge.Event{Type: eventChannelMessage, Data: chEv}
 
@@ -781,7 +819,7 @@ func (w *WhatsApp) buildChatEvents(
 		MessageID: msgID,
 		ParentID:  parentID,
 		Event:     eventType,
-		CreateAt:  post.Timestamp,
+		CreateAt:  createAt,
 	}
 	historyEv := &bridge.Event{Type: eventDirectMessage, Data: dmEv}
 
@@ -801,11 +839,12 @@ func (w *WhatsApp) dispatchChatEvent(
 	sender *bridge.UserInfo,
 	text, searchText, msgID, parentID, eventType string,
 	files []*bridge.File,
+	createAt int64,
 	expiresAt time.Time,
 	suppressLive bool,
 ) {
-	createAt := post.Timestamp
-	historyEv, liveEv, receiver, channelType := w.buildChatEvents(post, sender, text, msgID, parentID, eventType, files)
+	createAt = normalizeTimestampMillis(createAt)
+	historyEv, liveEv, receiver, channelType := w.buildChatEvents(post, sender, text, msgID, parentID, eventType, files, createAt)
 
 	w.recordHistory(post.ConvID, eventType, historyEntry{
 		event:     cloneBridgeEvent(historyEv),

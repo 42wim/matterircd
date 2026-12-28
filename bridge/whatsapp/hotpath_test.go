@@ -1690,3 +1690,340 @@ func TestWhatsAppWhoisParity(t *testing.T) {
 
 	assert.Equal(t, []string{"ops"}, chs)
 }
+
+func TestWhatsAppReconnectSerializationConnectedAndFatalLoginWrap(t *testing.T) {
+	cfgPath := filepath.Join(t.TempDir(), "matterircd.toml")
+
+	err := os.WriteFile(cfgPath, []byte("[whatsapp]\n"), 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := config.Load(cfgPath, pflag.NewFlagSet("test", pflag.ContinueOnError))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Major #7: ErrAuthExpired and ErrClientOutdated from Login wrap in bridge.ErrAuthExpired.
+	for _, fatalErr := range []error{whatsappclient.ErrAuthExpired, whatsappclient.ErrClientOutdated} {
+		_, _, loginErr := newWithLogin(t.Context(), cfg, bridge.Credentials{}, make(chan *bridge.Event, 4), nil, nil,
+			func(_ *whatsappclient.Client, _ context.Context) error {
+				return fatalErr
+			})
+		if !errors.Is(loginErr, bridge.ErrAuthExpired) || !errors.Is(loginErr, fatalErr) {
+			t.Fatalf("expected wrapped bridge.ErrAuthExpired carrying %v, got %v", fatalErr, loginErr)
+		}
+	}
+
+	// Major #1: prepareWsConnect restores w.connected and serializes concurrent reconnect syncs.
+	w, wc := newTestWhatsApp(t)
+	w.initialLoginDone.Store(true)
+	w.connected.Store(false)
+	w.reconnectSyncNeeded.Store(true)
+
+	var (
+		inFlight  atomic.Int32
+		maxActive atomic.Int32
+		calls     atomic.Int32
+	)
+
+	w.reconnectSyncHook = func() {
+		cur := inFlight.Add(1)
+
+		for {
+			prev := maxActive.Load()
+			if cur <= prev || maxActive.CompareAndSwap(prev, cur) {
+				break
+			}
+		}
+
+		time.Sleep(25 * time.Millisecond)
+		calls.Add(1)
+		inFlight.Add(-1)
+	}
+
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Go(func() {
+			w.reconnectSyncNeeded.Store(true)
+			_ = w.prepareWsConnect(wc)
+		})
+	}
+
+	wg.Wait()
+
+	assert.Equal(t, int32(1), maxActive.Load())
+	assert.Positive(t, calls.Load())
+	assert.True(t, w.connected.Load())
+}
+
+func TestWhatsAppEditClampsExpiryAndNormalizesZeroTimestamp(t *testing.T) {
+	w, wc := newTestWhatsApp(t)
+
+	alice := &whatsappclient.User{JID: "alice@s.whatsapp.net", PushName: "Alice"}
+	wc.CacheUser(alice)
+	w.rebuildNames()
+
+	origTS := time.Now().Add(-20 * time.Second).Truncate(time.Millisecond)
+
+	// Major #2: Original disappearing post with 120s TTL.
+	w.handlePosted(&whatsappclient.Message{
+		Type:   whatsappclient.EventPosted,
+		ConvID: alice.JID,
+		Post: &whatsappclient.ChatMessage{
+			ID:               "W-TTL-1",
+			Timestamp:        origTS.UnixMilli(),
+			ConvID:           alice.JID,
+			SenderJID:        alice.JID,
+			Text:             "before edit",
+			ExpiresInSeconds: 120,
+		},
+	})
+
+	msgID := encodeWhatsAppID(alice.JID, "W-TTL-1")
+	origMeta, ok := w.msgMetaCache.Peek(msgID)
+	assert.True(t, ok)
+	assert.False(t, origMeta.expiresAt.IsZero())
+
+	// Edit 15s later carrying ExpiresInSeconds=120 must NOT extend expiresAt beyond origMeta.expiresAt.
+	w.handlePostEdited(&whatsappclient.Message{
+		Type:   whatsappclient.EventPostEdited,
+		ConvID: alice.JID,
+		Post: &whatsappclient.ChatMessage{
+			ID:               "W-TTL-EDIT-1",
+			TargetID:         "W-TTL-1",
+			Timestamp:        origTS.Add(15 * time.Second).UnixMilli(),
+			ConvID:           alice.JID,
+			SenderJID:        alice.JID,
+			Text:             "after edit",
+			ExpiresInSeconds: 120,
+		},
+	})
+
+	afterMeta, ok := w.msgMetaCache.Peek(msgID)
+	assert.True(t, ok)
+	assert.False(t, afterMeta.expiresAt.After(origMeta.expiresAt))
+
+	histEntry, ok := w.history.get(alice.JID, msgID)
+	assert.True(t, ok)
+	assert.False(t, histEntry.expiresAt.After(origMeta.expiresAt))
+
+	// Major #3: Zero or negative timestamps normalize to positive wall-clock CreateAt.
+	drainBridgeEvents(w.eventChan)
+	w.handlePosted(&whatsappclient.Message{
+		Type:   whatsappclient.EventPosted,
+		ConvID: alice.JID,
+		Post: &whatsappclient.ChatMessage{
+			ID:        "W-ZERO-1",
+			Timestamp: 0,
+			ConvID:    alice.JID,
+			SenderJID: alice.JID,
+			Text:      "zero ts",
+		},
+	})
+
+	evs := drainBridgeEvents(w.eventChan)
+	assert.Len(t, evs, 1)
+
+	dmEv, ok := evs[0].Data.(*bridge.DirectMessageEvent)
+	assert.True(t, ok)
+	assert.Positive(t, dmEv.CreateAt)
+	assert.NotEmpty(t, w.history.getSince(alice.JID, 0))
+}
+
+func TestWhatsAppOutboundCTCPActionFormattingAndLastSent(t *testing.T) {
+	w, wc := newTestWhatsApp(t)
+
+	alice := &whatsappclient.User{JID: "15550000002@s.whatsapp.net", ContactName: "Alice"}
+	wc.CacheUser(alice)
+	wc.Users.SetGroup(&whatsappclient.Group{
+		ID:      "g-act@g.us",
+		Title:   "Act",
+		Members: []string{"me@s.whatsapp.net", alice.JID},
+	})
+	w.rebuildNames()
+
+	// Plain /me wraps in WhatsApp italic without leaking raw 0x01 bytes.
+	out, mentions := w.formatOutboundMessage("\x01ACTION waves\x01", "g-act@g.us", true)
+	assert.Equal(t, "_waves_", out)
+	assert.Empty(t, mentions)
+
+	// /me with inline *italic* does not collide with boldTempSentinel or emit raw ACTION.
+	out, _ = w.formatOutboundMessage("\x01ACTION waves *hello*\x01", "g-act@g.us", true)
+	assert.Equal(t, "_waves hello_", out)
+	assert.NotContains(t, out, "\x01")
+	assert.NotContains(t, out, "ACTION")
+
+	// /me with **bold** and @nick mention converts bold and resolves mention.
+	out, mentions = w.formatOutboundMessage("\x01ACTION cheers **loudly** @alice\x01", "g-act@g.us", true)
+	assert.Equal(t, "_cheers *loudly* @15550000002_", out)
+	assert.Equal(t, []string{alice.JID}, mentions)
+
+	// recordSentMessage stores clean *text* in LASTSENT (no raw 0x01 bytes).
+	w.recordSentMessage(&whatsappclient.ChatMessage{
+		ID:        "W-ACT-1",
+		ConvID:    "g-act@g.us",
+		Timestamp: 0,
+	}, "g-act@g.us", true, "\x01ACTION waves\x01", "")
+
+	lastSent := w.GetLastSentMsgs()
+	assert.NotEmpty(t, lastSent)
+	assert.Contains(t, lastSent[0], "*waves*")
+	assert.NotContains(t, lastSent[0], "\x01")
+}
+
+func TestWhatsAppHandleGroupUpdateNewGroupEmitsChannelCreate(t *testing.T) {
+	w, wc := newTestWhatsApp(t)
+
+	alice := &whatsappclient.User{JID: "alice@s.whatsapp.net", ContactName: "Alice"}
+	wc.CacheUser(alice)
+
+	// Seed existing group with larger ID that will be displaced by a new group with same title.
+	existing := &whatsappclient.Group{
+		ID:          "z-existing@g.us",
+		Title:       "Ops",
+		Description: "old ops",
+		Members:     []string{"me@s.whatsapp.net", alice.JID},
+	}
+	wc.Users.SetGroup(existing)
+	w.snapshotAllGroups()
+	w.rebuildNames()
+	drainBridgeEvents(w.eventChan)
+
+	// Join brand-new group "a-new@g.us" also titled "Ops" (displaces z-existing@g.us).
+	newGroup := &whatsappclient.Group{
+		ID:          "a-new@g.us",
+		Title:       "Ops",
+		Description: "new ops topic",
+		Members:     []string{"me@s.whatsapp.net", alice.JID},
+	}
+	wc.Users.SetGroup(newGroup)
+	w.handleGroupUpdate(&whatsappclient.Message{
+		Type:    whatsappclient.EventGroupUpdate,
+		ConvID:  newGroup.ID,
+		IsGroup: true,
+		UserID:  alice.JID,
+		Group:   newGroup,
+	})
+
+	evs := drainBridgeEvents(w.eventChan)
+
+	var (
+		displacedUpdateIdx = -1
+		createIdx          = -1
+		newGroupAddOrTopic bool
+	)
+
+	for i, ev := range evs {
+		switch d := ev.Data.(type) {
+		case *bridge.ChannelUpdateEvent:
+			if d.ChannelID == existing.ID {
+				displacedUpdateIdx = i
+			}
+		case *bridge.ChannelCreateEvent:
+			if d.ChannelID == newGroup.ID {
+				createIdx = i
+
+				assert.Equal(t, "#ops", d.Name)
+			}
+		case *bridge.ChannelAddEvent:
+			if d.ChannelID == newGroup.ID {
+				newGroupAddOrTopic = true
+			}
+		case *bridge.ChannelTopicEvent:
+			if d.ChannelID == newGroup.ID {
+				newGroupAddOrTopic = true
+			}
+		}
+	}
+
+	assert.GreaterOrEqual(t, displacedUpdateIdx, 0, "expected displaced ChannelUpdateEvent")
+	assert.Greater(t, createIdx, displacedUpdateIdx, "displaced rename must precede ChannelCreateEvent")
+	assert.False(t, newGroupAddOrTopic, "new group must not spam ChannelAddEvent or ChannelTopicEvent")
+}
+
+func TestWhatsAppStaleDisconnectedTighterTTLAndActionWhitespace(t *testing.T) {
+	// Major #2: Stale EventDisconnected arriving while client is already connected must not clear w.connected.
+	w, wc := newTestWhatsApp(t)
+	w.connected.Store(true)
+	w.reconnectSyncNeeded.Store(false)
+	w.clientConnectedFn = func() bool { return true }
+
+	w.handleDisconnected(errors.New("stale disconnect"))
+	assert.True(t, w.connected.Load())
+	assert.True(t, w.Connected())
+	assert.False(t, w.reconnectSyncNeeded.Load())
+
+	// Once client is actually disconnected, handleDisconnected clears w.connected and arms reconnect sync.
+	w.clientConnectedFn = func() bool { return false }
+	w.handleDisconnected(errors.New("real disconnect"))
+	assert.False(t, w.connected.Load())
+	assert.True(t, w.reconnectSyncNeeded.Load())
+
+	// Edit with tighter TTL clamps msgMetaCache and historyStore earlier than original expiry.
+	alice := &whatsappclient.User{JID: "alice@s.whatsapp.net", PushName: "Alice"}
+	wc.CacheUser(alice)
+	w.rebuildNames()
+
+	origTS := time.Now().Add(-10 * time.Second).Truncate(time.Millisecond)
+	w.handlePosted(&whatsappclient.Message{
+		Type:   whatsappclient.EventPosted,
+		ConvID: alice.JID,
+		Post: &whatsappclient.ChatMessage{
+			ID:               "W-TIGHT-1",
+			Timestamp:        origTS.UnixMilli(),
+			ConvID:           alice.JID,
+			SenderJID:        alice.JID,
+			Text:             "before",
+			ExpiresInSeconds: 300,
+		},
+	})
+
+	msgID := encodeWhatsAppID(alice.JID, "W-TIGHT-1")
+	origMeta, _ := w.msgMetaCache.Peek(msgID)
+
+	w.handlePostEdited(&whatsappclient.Message{
+		Type:   whatsappclient.EventPostEdited,
+		ConvID: alice.JID,
+		Post: &whatsappclient.ChatMessage{
+			ID:               "W-TIGHT-EDIT-1",
+			TargetID:         "W-TIGHT-1",
+			Timestamp:        origTS.Add(5 * time.Second).UnixMilli(),
+			ConvID:           alice.JID,
+			SenderJID:        alice.JID,
+			Text:             "after tighter",
+			ExpiresInSeconds: 60,
+		},
+	})
+
+	tighterMeta, _ := w.msgMetaCache.Peek(msgID)
+	assert.True(t, tighterMeta.expiresAt.Before(origMeta.expiresAt))
+
+	tighterHist, ok := w.history.get(alice.JID, msgID)
+	assert.True(t, ok)
+	assert.True(t, tighterHist.expiresAt.Before(origMeta.expiresAt))
+
+	// Minor #1: Leading/trailing whitespace and multi-line /me wrap cleanly for WhatsApp italics,
+	// including when DisableMarkdown is enabled.
+	out, _ := w.formatOutboundMessage("\x01ACTION  waves \x01", alice.JID, false)
+	assert.Equal(t, "_waves_", out)
+
+	out, _ = w.formatOutboundMessage("\x01ACTION  first line \n  second line \x01", alice.JID, false)
+	assert.Equal(t, "_first line_\n_second line_", out)
+
+	cfgPath := filepath.Join(t.TempDir(), "matterircd.toml")
+
+	err := os.WriteFile(cfgPath, []byte("[whatsapp.formatter]\nDisableMarkdown = true\n"), 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	noMDCfg, err := config.Load(cfgPath, pflag.NewFlagSet("test", pflag.ContinueOnError))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	w.cfg = noMDCfg
+	out, _ = w.formatOutboundMessage("\x01ACTION waves\x01", alice.JID, false)
+	assert.Equal(t, "_waves_", out)
+}

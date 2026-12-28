@@ -2,9 +2,18 @@ package whatsappclient
 
 import (
 	"context"
+	"errors"
+	"slices"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"go.mau.fi/whatsmeow"
+	"go.mau.fi/whatsmeow/proto/waCommon"
+	"go.mau.fi/whatsmeow/proto/waE2E"
+	"go.mau.fi/whatsmeow/types"
+	"go.mau.fi/whatsmeow/types/events"
 )
 
 func TestRunConnectionResetClearsStaleTokenWithoutClobberingNewGen(t *testing.T) {
@@ -109,5 +118,374 @@ func TestEmitUnblocksImmediatelyOnLogout(t *testing.T) {
 
 	if len(c.MessageChan) != 0 {
 		t.Fatalf("expected post-Logout emit to be dropped, got len=%d", len(c.MessageChan))
+	}
+}
+
+func TestSerializedConnCallbacksPreserveFIFOAndSessionExpired(t *testing.T) {
+	c := New(Credentials{})
+
+	var (
+		mu         sync.Mutex
+		order      []string
+		discGate   = make(chan struct{})
+		discInside = make(chan struct{})
+		done       = make(chan struct{})
+	)
+
+	c.OnConnect = func() {
+		mu.Lock()
+
+		order = append(order, "connect")
+
+		mu.Unlock()
+	}
+
+	discCalls := 0
+	c.OnDisconnect = func(err error) {
+		discCalls++
+		if discCalls == 1 {
+			close(discInside)
+			<-discGate
+		}
+
+		label := "disconnect"
+		if errors.Is(err, ErrAuthExpired) {
+			label = "fatal"
+		}
+
+		mu.Lock()
+
+		order = append(order, label)
+
+		mu.Unlock()
+
+		if label == "fatal" {
+			close(done)
+		}
+	}
+
+	c.handleWhatsAppEvent(&events.Connected{})
+	c.handleWhatsAppEvent(&events.Disconnected{})
+
+	select {
+	case <-discInside:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for first OnDisconnect")
+	}
+
+	// Queue a reconnect and then a fatal LoggedOut while first OnDisconnect is blocked.
+	c.handleWhatsAppEvent(&events.Connected{})
+	c.handleWhatsAppEvent(&events.LoggedOut{})
+
+	close(discGate)
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for serialized fatal OnDisconnect")
+	}
+
+	// Stale Connected after fatal LoggedOut must not flip Connected() back to true.
+	c.handleWhatsAppEvent(&events.Connected{})
+
+	if c.Connected() {
+		t.Fatal("expected Connected() to remain false after fatal LoggedOut")
+	}
+
+	if !errors.Is(c.fatalSessionErr(), ErrAuthExpired) {
+		t.Fatalf("expected fatalSessionErr=ErrAuthExpired, got %v", c.fatalSessionErr())
+	}
+
+	mu.Lock()
+	gotOrder := slices.Clone(order)
+	mu.Unlock()
+
+	// The queued non-fatal connect after LoggedOut is suppressed by sessionExpired.
+	wantOrder := []string{"connect", "disconnect", "fatal"}
+	if !slices.Equal(gotOrder, wantOrder) {
+		t.Fatalf("expected FIFO callback order %v, got %v", wantOrder, gotOrder)
+	}
+}
+
+func TestEditPreservesTTLAttachmentsQuoteAndEvictsExpired(t *testing.T) {
+	c := New(Credentials{})
+	c.User = &User{JID: "15550000001@s.whatsapp.net", Me: true}
+
+	chat := types.NewJID("15550000002", types.DefaultUserServer)
+	sender := types.NewJID("15550000002", types.DefaultUserServer)
+	origTS := time.Now().Add(-10 * time.Second).Truncate(time.Millisecond)
+	cacheKey := chat.String() + ":MSG-TTL-1"
+
+	origPost := &ChatMessage{
+		ID:               "MSG-TTL-1",
+		Timestamp:        origTS.UnixMilli(),
+		ConvID:           chat.String(),
+		SenderJID:        sender.String(),
+		Text:             "original caption",
+		Attachments:      []Attachment{{Filename: "photo.jpg", ContentType: "image/jpeg", Size: 1024}},
+		Quote:            &Quote{ID: "Q-1", AuthorJID: "15550000001@s.whatsapp.net", Text: "quoted"},
+		ExpiresInSeconds: 120,
+	}
+	c.cacheMessage(cacheKey, origPost)
+
+	origEntry, _ := c.msgCache.Peek(cacheKey)
+
+	// Incoming caption edit without attachment/quote/expiration must preserve all three and not extend TTL.
+	editType := waE2E.ProtocolMessage_MESSAGE_EDIT
+	c.handleMessageEvent(&events.Message{
+		Info: types.MessageInfo{
+			MessageSource: types.MessageSource{Chat: chat, Sender: sender},
+			ID:            "MSG-TTL-EDIT-1",
+			Timestamp:     origTS.Add(5 * time.Second),
+		},
+		Message: &waE2E.Message{
+			ProtocolMessage: &waE2E.ProtocolMessage{
+				Type: &editType,
+				Key:  &waCommon.MessageKey{ID: new("MSG-TTL-1")},
+				EditedMessage: &waE2E.Message{
+					ExtendedTextMessage: &waE2E.ExtendedTextMessage{
+						Text: new("updated caption"),
+						ContextInfo: &waE2E.ContextInfo{
+							Expiration: new(uint32(120)),
+						},
+					},
+				},
+			},
+		},
+	})
+
+	cached := c.GetCachedMessage(chat.String(), "MSG-TTL-1")
+	if cached == nil {
+		t.Fatal("expected edited message to remain cached")
+	}
+
+	if cached.Text != "updated caption" || cached.Timestamp != origTS.UnixMilli() || len(cached.Attachments) != 1 || cached.Quote == nil || cached.Quote.ID != "Q-1" {
+		t.Fatalf("edit did not preserve original metadata: %+v", cached)
+	}
+
+	afterEntry, _ := c.msgCache.Peek(cacheKey)
+	if afterEntry.expiresAt.After(origEntry.expiresAt) {
+		t.Fatalf("edit extended TTL: orig=%v after=%v", origEntry.expiresAt, afterEntry.expiresAt)
+	}
+
+	// Expired message is evicted on GetCachedMessage.
+	expiredKey := chat.String() + ":MSG-EXPIRED"
+	c.msgCache.Add(expiredKey, cachedChatMessage{
+		post:      &ChatMessage{ID: "MSG-EXPIRED", ConvID: chat.String(), Text: "gone"},
+		expiresAt: time.Now().Add(-time.Second),
+	})
+
+	if got := c.GetCachedMessage(chat.String(), "MSG-EXPIRED"); got != nil {
+		t.Fatalf("expected expired message to return nil, got %+v", got)
+	}
+
+	if c.msgCache.Contains(expiredKey) {
+		t.Fatal("expected GetCachedMessage to evict expired entry")
+	}
+}
+
+func TestZeroTimestampsProduceZeroNotNegativeMillis(t *testing.T) {
+	c := New(Credentials{})
+	c.User = &User{JID: "15550000001@s.whatsapp.net", Me: true}
+
+	chat := types.NewJID("15550000002", types.DefaultUserServer)
+
+	c.handleDeleteForMeEvent(&events.DeleteForMe{
+		ChatJID:   chat,
+		MessageID: "MSG-ZERO-DEL",
+		IsFromMe:  true,
+	})
+
+	msgs := drainMessages(c.MessageChan)
+	if len(msgs) != 1 || msgs[0].Post == nil || msgs[0].Post.Timestamp != 0 {
+		t.Fatalf("expected DeleteForMe zero timestamp to normalize to 0, got %+v", msgs)
+	}
+
+	c.handleMessageEvent(&events.Message{
+		Info: types.MessageInfo{
+			MessageSource: types.MessageSource{Chat: chat, Sender: chat},
+			ID:            "MSG-ZERO-POST",
+		},
+		Message: &waE2E.Message{Conversation: new("zero ts post")},
+	})
+
+	msgs = drainMessages(c.MessageChan)
+	if len(msgs) != 1 || msgs[0].Post == nil || msgs[0].Post.Timestamp != 0 {
+		t.Fatalf("expected posted zero timestamp to normalize to 0, got %+v", msgs)
+	}
+}
+
+func TestCacheMessageSenderEmitsContactUpdateOnPushNameChanges(t *testing.T) {
+	c := New(Credentials{})
+	c.User = &User{JID: "15550000001@s.whatsapp.net", Me: true}
+
+	chat := types.NewJID("15550000009", types.DefaultUserServer)
+
+	// 1. New sender with PushName emits EventContactUpdate before EventPosted.
+	evt1 := makeTextMessageEvent(chat, chat, "PN-1", "hi")
+	evt1.Info.PushName = "Alice"
+	c.handleMessageEvent(evt1)
+
+	msgs := drainMessages(c.MessageChan)
+	if len(msgs) != 2 || msgs[0].Type != EventContactUpdate || msgs[1].Type != EventPosted {
+		t.Fatalf("expected [contact_update, posted] for new PushName sender, got %+v", msgs)
+	}
+
+	// 2. Unchanged PushName emits only EventPosted.
+	evt2 := makeTextMessageEvent(chat, chat, "PN-2", "again")
+	evt2.Info.PushName = "Alice"
+	c.handleMessageEvent(evt2)
+
+	msgs = drainMessages(c.MessageChan)
+	if len(msgs) != 1 || msgs[0].Type != EventPosted {
+		t.Fatalf("expected only [posted] for unchanged PushName, got %+v", msgs)
+	}
+
+	// 3. Updated PushName emits EventContactUpdate before EventPosted.
+	evt3 := makeTextMessageEvent(chat, chat, "PN-3", "renamed")
+	evt3.Info.PushName = "Alice Smith"
+	c.handleMessageEvent(evt3)
+
+	msgs = drainMessages(c.MessageChan)
+	if len(msgs) != 2 || msgs[0].Type != EventContactUpdate || msgs[1].Type != EventPosted {
+		t.Fatalf("expected [contact_update, posted] on PushName change, got %+v", msgs)
+	}
+
+	// 4. Fatal ClientOutdated stores ErrClientOutdated.
+	c.handleWhatsAppEvent(&events.ClientOutdated{})
+
+	if !errors.Is(c.fatalSessionErr(), ErrClientOutdated) {
+		t.Fatalf("expected fatalSessionErr=ErrClientOutdated, got %v", c.fatalSessionErr())
+	}
+}
+
+func TestMediaCaptionEditPreservesDownloadableHandleAndTightensTTL(t *testing.T) {
+	c := New(Credentials{})
+	c.User = &User{JID: "15550000001@s.whatsapp.net", Me: true}
+
+	chat := types.NewJID("15550000002", types.DefaultUserServer)
+	sender := types.NewJID("15550000002", types.DefaultUserServer)
+	origTS := time.Now().Add(-10 * time.Second).Truncate(time.Millisecond)
+	cacheKey := chat.String() + ":MSG-CAP-1"
+
+	origImg := &waE2E.ImageMessage{
+		Mimetype:   new("image/jpeg"),
+		DirectPath: new("/v/t62.7118-24/still1"),
+		MediaKey:   []byte("media-key-32-bytes-0123456789abc"),
+	}
+	c.cacheMessage(cacheKey, &ChatMessage{
+		ID:               "MSG-CAP-1",
+		Timestamp:        origTS.UnixMilli(),
+		ConvID:           chat.String(),
+		SenderJID:        sender.String(),
+		Text:             "old caption",
+		Attachments:      []Attachment{{ContentType: "image/jpeg", ref: newAttachmentRef(origImg, whatsmeow.MediaImage)}},
+		ExpiresInSeconds: 120,
+	})
+
+	origEntry, _ := c.msgCache.Peek(cacheKey)
+
+	// Media caption edit carries an ImageMessage without DirectPath (non-downloadable stub) and omits Expiration.
+	editType := waE2E.ProtocolMessage_MESSAGE_EDIT
+	c.handleMessageEvent(&events.Message{
+		Info: types.MessageInfo{
+			MessageSource: types.MessageSource{Chat: chat, Sender: sender},
+			ID:            "MSG-CAP-EDIT-1",
+			Timestamp:     origTS.Add(5 * time.Second),
+		},
+		Message: &waE2E.Message{
+			ProtocolMessage: &waE2E.ProtocolMessage{
+				Type: &editType,
+				Key:  &waCommon.MessageKey{ID: new("MSG-CAP-1")},
+				EditedMessage: &waE2E.Message{
+					ImageMessage: &waE2E.ImageMessage{
+						Mimetype: new("image/jpeg"),
+						Caption:  new("new caption"),
+					},
+				},
+			},
+		},
+	})
+
+	msgs := drainMessages(c.MessageChan)
+	if len(msgs) != 1 || msgs[0].Type != EventPostEdited || msgs[0].Post == nil {
+		t.Fatalf("expected single EventPostEdited, got %+v", msgs)
+	}
+
+	if msgs[0].Post.ExpiresInSeconds == 0 || msgs[0].Post.ExpiresInSeconds > 120 {
+		t.Fatalf("expected remaining ExpiresInSeconds in (0, 120], got %d", msgs[0].Post.ExpiresInSeconds)
+	}
+
+	cached := c.GetCachedMessage(chat.String(), "MSG-CAP-1")
+	if cached == nil || cached.Text != "new caption" || len(cached.Attachments) != 1 || !cached.Attachments[0].Downloadable() {
+		t.Fatalf("expected caption edit to preserve downloadable handle: %+v", cached)
+	}
+
+	// Second edit with tighter Expiration=30 must tighten cached expiresAt.
+	c.handleMessageEvent(&events.Message{
+		Info: types.MessageInfo{
+			MessageSource: types.MessageSource{Chat: chat, Sender: sender},
+			ID:            "MSG-CAP-EDIT-2",
+			Timestamp:     origTS.Add(10 * time.Second),
+		},
+		Message: &waE2E.Message{
+			ProtocolMessage: &waE2E.ProtocolMessage{
+				Type: &editType,
+				Key:  &waCommon.MessageKey{ID: new("MSG-CAP-1")},
+				EditedMessage: &waE2E.Message{
+					ExtendedTextMessage: &waE2E.ExtendedTextMessage{
+						Text: new("tighter caption"),
+						ContextInfo: &waE2E.ContextInfo{
+							Expiration: new(uint32(30)),
+						},
+					},
+				},
+			},
+		},
+	})
+
+	tighterEntry, _ := c.msgCache.Peek(cacheKey)
+	if !tighterEntry.expiresAt.Before(origEntry.expiresAt) {
+		t.Fatalf("expected shorter edit expiration to tighten TTL: orig=%v after=%v", origEntry.expiresAt, tighterEntry.expiresAt)
+	}
+}
+
+func TestCacheMessageSenderConcurrentPushNameSingleEmit(t *testing.T) {
+	c := New(Credentials{})
+	c.User = &User{JID: "15550000001@s.whatsapp.net", Me: true}
+
+	chat := types.NewJID("15550000077", types.DefaultUserServer)
+
+	const workers = 16
+
+	start := make(chan struct{})
+
+	var wg sync.WaitGroup
+	for range workers {
+		wg.Go(func() {
+			<-start
+
+			evt := makeTextMessageEvent(chat, chat, "CONC-PN-1", "hi")
+			evt.Info.PushName = "ConcurrentBob"
+			c.handleMessageEvent(evt)
+		})
+	}
+
+	close(start)
+	wg.Wait()
+
+	var contactUpdates, posted int
+
+	for _, msg := range drainMessages(c.MessageChan) {
+		switch msg.Type {
+		case EventContactUpdate:
+			contactUpdates++
+		case EventPosted:
+			posted++
+		}
+	}
+
+	if contactUpdates != 1 || posted != 1 {
+		t.Fatalf("expected exactly 1 contact_update and 1 posted under concurrent delivery, got contact_update=%d posted=%d", contactUpdates, posted)
 	}
 }

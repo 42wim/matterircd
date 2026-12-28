@@ -116,6 +116,10 @@ func (c *Client) handleConnectionEvent(rawEvt any) bool {
 }
 
 func (c *Client) handleConnectedEvent() {
+	if c.closing.Load() || c.sessionExpired.Load() {
+		return
+	}
+
 	c.resetSuspendWatchdog()
 	c.resetMu.Lock()
 	c.connectGen.Add(1)
@@ -132,10 +136,7 @@ func (c *Client) handleConnectedEvent() {
 	}
 
 	c.emit(&Message{Type: EventConnected})
-
-	if cb := c.OnConnect; cb != nil {
-		go cb()
-	}
+	c.enqueueConnectCallback()
 }
 
 func (c *Client) handleKeepAliveTimeout(evt *events.KeepAliveTimeout) {
@@ -209,20 +210,20 @@ func (c *Client) announcePresenceAsync() {
 	}()
 }
 
-func (c *Client) notifyDisconnect(evType EventType, err error, signalReady bool) {
+func (c *Client) notifyDisconnect(evType EventType, err error, fatal bool) {
 	c.connected.Store(false)
 	c.resetPresenceState()
 
-	if signalReady {
+	if fatal {
+		c.storeFatalErr(err)
+		c.sessionExpired.Store(true)
 		c.signalConnectReady(err)
 	}
 
 	c.emit(&Message{Type: evType, Err: err})
 
 	if c.initialConnected.Load() {
-		if cb := c.OnDisconnect; cb != nil {
-			go cb(err)
-		}
+		c.enqueueDisconnectCallback(err, fatal)
 	}
 }
 
@@ -269,7 +270,7 @@ func (c *Client) handleMessageEvent(evt *events.Message) {
 	}
 
 	post := c.buildChatMessage(ctx, evt, chatJID, senderJID, isSelfNote, text, attachments, ci, motionParentID)
-	c.msgCache.Add(sentKey, post)
+	c.cacheMessage(sentKey, post)
 	c.authorCache.Add(sentKey, post.SenderJID)
 
 	if evt.Info.ID != "" && !c.markPostedEmitted(sentKey) {
@@ -349,7 +350,7 @@ func (c *Client) handleDeleteForMeEvent(evt *events.DeleteForMe) {
 		ID:              evt.MessageID,
 		TargetID:        evt.MessageID,
 		TargetAuthorJID: targetAuthorJID,
-		Timestamp:       evt.Timestamp.UnixMilli(),
+		Timestamp:       safeUnixMilli(evt.Timestamp),
 		ConvID:          chatJID.String(),
 		IsGroup:         isGroup,
 		IsSelfNote:      isSelfNote,
@@ -380,7 +381,7 @@ func (c *Client) buildChatMessage(
 
 	return &ChatMessage{
 		ID:               evt.Info.ID,
-		Timestamp:        evt.Info.Timestamp.UnixMilli(),
+		Timestamp:        safeUnixMilli(evt.Info.Timestamp),
 		ConvID:           chatJID.String(),
 		IsGroup:          evt.Info.IsGroup,
 		IsSelfNote:       isSelfNote,
@@ -403,7 +404,11 @@ func (c *Client) applyMotionParentDefaults(
 		return quote, expiresIn
 	}
 
-	parent, _ := c.msgCache.Peek(chatJID.String() + ":" + motionParentID)
+	var parent *ChatMessage
+
+	if entry, ok := c.msgCache.Peek(chatJID.String() + ":" + motionParentID); ok && entry.post != nil && !entry.isExpired(time.Now()) {
+		parent = entry.post
+	}
 
 	if quote == nil {
 		authorJID := senderJID.String()
@@ -564,7 +569,7 @@ func (c *Client) handleIncomingReaction(
 		ID:              evt.Info.ID,
 		TargetID:        key.GetID(),
 		TargetAuthorJID: c.resolveKeyAuthorJID(ctx, chatJID, senderJID, key.GetParticipant(), key.GetFromMe(), evt.Info.IsFromMe, evt.Info.IsGroup),
-		Timestamp:       evt.Info.Timestamp.UnixMilli(),
+		Timestamp:       safeUnixMilli(evt.Info.Timestamp),
 		ConvID:          chatJID.String(),
 		IsGroup:         evt.Info.IsGroup,
 		IsSelfNote:      isSelfNote,
@@ -610,7 +615,7 @@ func (c *Client) handleIncomingEdit(
 	post := &ChatMessage{
 		ID:               evt.Info.ID,
 		TargetID:         targetID,
-		Timestamp:        evt.Info.Timestamp.UnixMilli(),
+		Timestamp:        safeUnixMilli(evt.Info.Timestamp),
 		ConvID:           chatJID.String(),
 		IsGroup:          evt.Info.IsGroup,
 		IsSelfNote:       isSelfNote,
@@ -622,10 +627,10 @@ func (c *Client) handleIncomingEdit(
 		ExpiresInSeconds: ci.GetExpiration(),
 	}
 
-	cached := *post
-	cached.ID = targetID
-	cached.TargetID = ""
-	c.msgCache.Add(chatJID.String()+":"+targetID, &cached)
+	expiresAt := c.updateCachedMessageOnEdit(cacheKey, targetID, post)
+	if post.ExpiresInSeconds == 0 && !expiresAt.IsZero() {
+		post.ExpiresInSeconds = remainingExpirySeconds(expiresAt, time.Now())
+	}
 
 	c.emit(&Message{
 		Type:    EventPostEdited,
@@ -662,7 +667,7 @@ func (c *Client) handleIncomingRevoke(
 		ID:              evt.Info.ID,
 		TargetID:        targetID,
 		TargetAuthorJID: c.resolveKeyAuthorJID(ctx, chatJID, senderJID, key.GetParticipant(), key.GetFromMe(), evt.Info.IsFromMe, evt.Info.IsGroup),
-		Timestamp:       evt.Info.Timestamp.UnixMilli(),
+		Timestamp:       safeUnixMilli(evt.Info.Timestamp),
 		ConvID:          chatJID.String(),
 		IsGroup:         evt.Info.IsGroup,
 		IsSelfNote:      isSelfNote,
@@ -680,10 +685,19 @@ func (c *Client) handleIncomingRevoke(
 
 func (c *Client) matchesCachedAuthor(ctx context.Context, cacheKey string, senderJID types.JID) bool {
 	cachedAuthor := ""
-	if existing, ok := c.msgCache.Get(cacheKey); ok && existing != nil && existing.SenderJID != "" {
-		cachedAuthor = existing.SenderJID
-	} else if author, ok := c.authorCache.Get(cacheKey); ok && author != "" {
-		cachedAuthor = author
+
+	if entry, ok := c.msgCache.Get(cacheKey); ok && entry.post != nil {
+		if entry.isExpired(time.Now()) {
+			c.msgCache.Remove(cacheKey)
+		} else if entry.post.SenderJID != "" {
+			cachedAuthor = entry.post.SenderJID
+		}
+	}
+
+	if cachedAuthor == "" {
+		if author, ok := c.authorCache.Get(cacheKey); ok && author != "" {
+			cachedAuthor = author
+		}
 	}
 
 	if cachedAuthor == "" {
@@ -945,18 +959,29 @@ func (c *Client) resolveChatJID(ctx context.Context, chat, alt types.JID, isGrou
 }
 
 func (c *Client) cacheMessageSender(senderJID types.JID, senderLID, rawPushName string, me *User) {
+	jidStr := senderJID.String()
 	pushName := strings.TrimSpace(rawPushName)
-	if pushName == "" && c.Users.Get(senderJID.String()) != nil {
-		return
+
+	if pushName == "" {
+		if existing := c.Users.Get(jidStr); existing != nil && (senderLID == "" || existing.LID == senderLID) {
+			return
+		}
 	}
 
-	c.CacheUser(&User{
-		JID:         senderJID.String(),
+	pushNameChanged := c.cacheUserPushNameChanged(&User{
+		JID:         jidStr,
 		LID:         senderLID,
 		PhoneNumber: phoneFromJID(senderJID),
 		PushName:    pushName,
-		Me:          me != nil && senderJID.String() == me.JID,
+		Me:          me != nil && jidStr == me.JID,
 	})
+
+	if pushNameChanged {
+		c.emit(&Message{
+			Type:   EventContactUpdate,
+			UserID: jidStr,
+		})
+	}
 }
 
 const maxUnwrapDepth = 8
