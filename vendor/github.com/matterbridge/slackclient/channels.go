@@ -136,6 +136,7 @@ func (c *Client) cacheChannel(ch slack.Channel) {
 func (c *Client) InvalidateChannels() {
 	c.Lock()
 	c.channelsFetchedAt = 0
+	clear(c.topicFetchedAt)
 	c.Unlock()
 }
 
@@ -576,11 +577,19 @@ func (c *Client) refreshAllConversations(ctx context.Context) ([]slack.Channel, 
 		c.channelsFetchedAt = time.Now().Unix()
 	}
 
+	result := channels
+	if err != nil {
+		result = make([]slack.Channel, 0, len(c.channelData))
+		for _, ch := range c.channelData {
+			result = append(result, ch)
+		}
+	}
+
 	c.Unlock()
 
 	c.logChannelsSummary(channels, err == nil)
 
-	return channels, err
+	return result, err
 }
 
 func (c *Client) teamLogSuffix() string {
@@ -1063,13 +1072,13 @@ func (c *Client) UpdateTopic(channelID, text string) {
 	if ch, ok := c.channelData[upperID]; ok {
 		ch.Topic.Value = text
 		c.channelData[upperID] = ch
-	}
 
-	if c.topicFetchedAt == nil {
-		c.topicFetchedAt = make(map[string]int64)
-	}
+		if c.topicFetchedAt == nil {
+			c.topicFetchedAt = make(map[string]int64)
+		}
 
-	c.topicFetchedAt[upperID] = time.Now().Unix()
+		c.topicFetchedAt[upperID] = time.Now().Unix()
+	}
 	c.Unlock()
 }
 

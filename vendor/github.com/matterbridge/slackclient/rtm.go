@@ -115,6 +115,8 @@ func slackMessageDedupKey(ev *slack.MessageEvent) string {
 	}
 
 	switch ev.SubType {
+	case "message_replied":
+		return ""
 	case "message_changed":
 		ts := cmp.Or(ev.EventTimestamp, ev.Timestamp)
 		if ts == "" {

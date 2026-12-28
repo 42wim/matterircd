@@ -747,6 +747,28 @@ func TestSlackRTMDeduplicatesLiveMessageEvents(t *testing.T) {
 	if got := len(rtm.incomingEvents); got != 4 {
 		t.Fatalf("expected 4 unique message events (1 post, 2 distinct edits, 1 delete), got %d", got)
 	}
+
+	// message_replied does not consume dedup ring slots, and ring wrap-around evicts oldest keys.
+	if key := slackMessageDedupKey(&slack.MessageEvent{Msg: slack.Msg{Channel: "C12345678", SubType: "message_replied", EventTimestamp: "1700000004.000100"}}); key != "" {
+		t.Fatalf("expected empty dedup key for message_replied, got %q", key)
+	}
+
+	var dedup rtmDedupCache
+
+	for i := range rtmMsgDedupCap + 1 {
+		key := fmt.Sprintf("C1||%d", i)
+		if dedup.addAndCheckDuplicate(key) {
+			t.Fatalf("unexpected duplicate on initial insert %q", key)
+		}
+	}
+
+	if dedup.addAndCheckDuplicate("C1||0") {
+		t.Fatal("expected oldest key C1||0 to be evicted after wrap-around")
+	}
+
+	if !dedup.addAndCheckDuplicate("C1||2") {
+		t.Fatal("expected recent key C1||2 to remain in dedup cache")
+	}
 }
 
 func TestSlackClientPart2HistoryRetryTopicTTLAndRefreshAllErrors(t *testing.T) {
@@ -810,13 +832,65 @@ func TestSlackClientPart2HistoryRetryTopicTTLAndRefreshAllErrors(t *testing.T) {
 	if infoHits.Load() != 1 {
 		t.Fatalf("expected 1 conversations.info hit, got %d", infoHits.Load())
 	}
+}
 
-	// refreshAllConversations propagates errors and does not mark channelsFetchedAt fresh.
+func TestSlackClientPart2TopicInvalidationAndRefreshAllErrors(t *testing.T) {
+	var infoHits atomic.Int32
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+
+		switch r.URL.Path {
+		case "/conversations.info":
+			infoHits.Add(1)
+
+			_, _ = w.Write([]byte(`{"ok":true,"channel":{"id":"C12345678","name":"general","is_member":true,"topic":{"value":"fresh topic"}}}`))
+		case "/conversations.list":
+			_ = r.ParseForm()
+			if r.FormValue("types") == "im" {
+				_, _ = w.Write([]byte(`{"ok":true,"channels":[{"id":"D12345678","is_im":true,"is_open":true,"user":"UPEER1"}]}`))
+
+				return
+			}
+
+			_, _ = w.Write([]byte(`{"ok":false,"error":"internal_error"}`))
+		default:
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	c := New(Credentials{})
+	c.sc = slack.New("xoxp-test", slack.OptionAPIURL(srv.URL+"/"))
+
+	// UpdateTopic on an uncached channel must not mark topicFetchedAt fresh, and InvalidateChannels clears topicFetchedAt.
+	c.UpdateTopic("C_UNCACHED", "ignored")
+	c.UpdateChannel("C_UNCACHED", "uncached")
+	_ = c.TopicContext(t.Context(), "C_UNCACHED")
+
+	if infoHits.Load() != 1 {
+		t.Fatalf("expected TopicContext to fetch uncached channel after UpdateTopic, got %d hits", infoHits.Load())
+	}
+
+	_ = c.TopicContext(t.Context(), "C12345678")
+	c.InvalidateChannels()
+	_ = c.TopicContext(t.Context(), "C12345678")
+
+	if infoHits.Load() != 3 {
+		t.Fatalf("expected InvalidateChannels to clear topicFetchedAt, got %d hits", infoHits.Load())
+	}
+
+	// refreshAllConversations propagates errors, does not mark channelsFetchedAt fresh,
+	// and preserves full cached snapshot (both non-IM and IM) on partial failure.
 	c.LazyPublicChannels = false
 
-	_, err = c.RefreshConversationsContext(t.Context())
+	gotChans, err := c.RefreshConversationsContext(t.Context())
 	if err == nil {
 		t.Fatal("expected refreshAllConversations to propagate API error")
+	}
+
+	if len(gotChans) < 3 {
+		t.Fatalf("expected refreshAllConversations to return full cached snapshot (non-IM + IM), got %d channels", len(gotChans))
 	}
 
 	c.RLock()
@@ -837,6 +911,14 @@ func TestSlackClientPart2IDGuardsTimeoutAndNormalization(t *testing.T) {
 	c.Timeout = 45
 	if c.connectTimeout() != 45*time.Second {
 		t.Fatalf("expected connectTimeout 45s from Client.Timeout, got %s", c.connectTimeout())
+	}
+
+	closedRTM := newSlackRTM(slack.New("xoxp-test"), newWebSocketDialer(""), nil, nil, nil, nil)
+	close(closedRTM.incomingEvents)
+
+	waitErr := c.waitForInfo(t.Context(), closedRTM)
+	if waitErr == nil || !strings.Contains(waitErr.Error(), "45s") {
+		t.Fatalf("expected waitForInfo error to reflect Client.Timeout (45s), got %v", waitErr)
 	}
 
 	// Explicit #D... lookup must not match an IM channel in GetCachedChannelID.

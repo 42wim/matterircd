@@ -276,6 +276,10 @@ func TestSlackCombinedUsersConversationsAndEmptySyncReplaySkip(t *testing.T) {
 			_, _ = w.Write([]byte(`{"ok":true,"channels":[{"id":"C_QUIET","name":"quiet","is_channel":true,"is_member":true},{"id":"C_EMPTY","name":"empty","is_channel":true,"is_member":true},{"id":"C_ACTIVE","name":"active","is_channel":true,"is_member":true},{"id":"C_UNKNOWN","name":"unknown","is_channel":true,"is_member":true},{"id":"D_ALICE","is_im":true,"user":"U_ALICE","is_open":true}]}`))
 		case "/client.counts":
 			_, _ = w.Write([]byte(`{"ok":true,"channels":[{"id":"C_QUIET","latest":"1700000000.000000"},{"id":"C_EMPTY","latest":"0000000000.000000"},{"id":"C_ACTIVE","latest":"1700005000.000000"}],"ims":[{"id":"D_ALICE","latest":"1700001000.000000"}]}`))
+		case "/conversations.replies":
+			_, _ = w.Write([]byte(`{"ok":true,"messages":[{"type":"message","user":"U_ALICE","text":"reply2","ts":"1700000000.000300","thread_ts":"1700000000.000100"},{"type":"message","user":"U_ALICE","text":"root","ts":"1700000000.000100","thread_ts":"1700000000.000100"}]}`))
+		case "/search.messages":
+			_, _ = w.Write([]byte(`{"ok":true,"messages":{"matches":[{"channel":{"id":"C12345678","name":"general"},"user":"U_ALICE","text":"hit2","ts":"1700000000.000200","permalink":"https://t.slack.com/archives/C12345678/p1700000000000200"},{"channel":{"id":"C12345678","name":"general"},"user":"U_ALICE","text":"hit1","ts":"1700000000.000100","permalink":"https://t.slack.com/archives/C12345678/p1700000000000100"}]}}`))
 		case "/conversations.history":
 			chID := r.FormValue("channel")
 
@@ -477,6 +481,10 @@ func TestSlackTSMillisOKAndMalformedLatestTSDoesNotSkipReplay(t *testing.T) {
 			_, _ = w.Write([]byte(`{"ok":true,"channels":[{"id":"C_BADTS","name":"badts","is_channel":true,"is_member":true}]}`))
 		case "/client.counts":
 			_, _ = w.Write([]byte(`{"ok":true,"channels":[{"id":"C_BADTS","latest":"not-a-timestamp"}]}`))
+		case "/conversations.replies":
+			_, _ = w.Write([]byte(`{"ok":true,"messages":[{"type":"message","user":"U_ALICE","text":"reply2","ts":"1700000000.000300","thread_ts":"1700000000.000100"},{"type":"message","user":"U_ALICE","text":"root","ts":"1700000000.000100","thread_ts":"1700000000.000100"}]}`))
+		case "/search.messages":
+			_, _ = w.Write([]byte(`{"ok":true,"messages":{"matches":[{"channel":{"id":"C12345678","name":"general"},"user":"U_ALICE","text":"hit2","ts":"1700000000.000200","permalink":"https://t.slack.com/archives/C12345678/p1700000000000200"},{"channel":{"id":"C12345678","name":"general"},"user":"U_ALICE","text":"hit1","ts":"1700000000.000100","permalink":"https://t.slack.com/archives/C12345678/p1700000000000100"}]}}`))
 		case "/conversations.history":
 			mu.Lock()
 			historyCalls++
@@ -2354,8 +2362,16 @@ func TestSlackPart2ReactionsParentUserMeMessageAndEventFidelity(t *testing.T) {
 		assert.Equal(t, "U_ALICE", remEv.ParentUser.User)
 	}
 
+	// With HideReactions = true, resolveReactionContext still populates ParentUser from cache with zero RPCs.
+	_, hiddenMsg, hiddenParentUser := s.resolveReactionContext(t.Context(), "C12345678", rootTS, true, false)
+	assert.Empty(t, hiddenMsg)
+
+	if assert.NotNil(t, hiddenParentUser) {
+		assert.Equal(t, "U_ALICE", hiddenParentUser.User)
+	}
+
 	// Inbound me_message wraps in CTCP ACTION on both live RTM (threaded/edited) and history,
-	// while keeping msgParentCache plain and suppressing empty me_message.
+	// while keeping msgParentCache plain and suppressing empty/whitespace me_message.
 	meTS := "1700000001.000100"
 	s.handleSlackActionPost(t.Context(), &slack.MessageEvent{
 		Msg: slack.Msg{
@@ -2376,15 +2392,37 @@ func TestSlackPart2ReactionsParentUserMeMessageAndEventFidelity(t *testing.T) {
 	assert.True(t, found)
 	assert.Equal(t, "waves hello", cachedMe.message)
 
+	// Edited me_message preserves CTCP ACTION envelope around the edited suffix.
 	s.handleSlackActionPost(t.Context(), &slack.MessageEvent{
 		Msg: slack.Msg{
 			Channel: "C12345678",
-			SubType: subTypeMeMessage,
-			User:    "U_BOB",
-			Text:    "\n",
+			SubType: subTypeMessageChanged,
+		},
+		SubMessage: &slack.Msg{
+			SubType:   subTypeMeMessage,
+			User:      "U_BOB",
+			Timestamp: meTS,
+			Text:      "waves again",
+		},
+	})
+
+	editedMe, ok := (<-evCh).Data.(*bridge.ChannelMessageEvent)
+	assert.True(t, ok)
+	assert.True(t, strings.HasPrefix(editedMe.Text, "\x01ACTION waves again"))
+	assert.True(t, strings.HasSuffix(editedMe.Text, "\x01"))
+
+	emptyMeTS := "1700000001.000200"
+	s.handleSlackActionPost(t.Context(), &slack.MessageEvent{
+		Msg: slack.Msg{
+			Channel:   "C12345678",
+			SubType:   subTypeMeMessage,
+			User:      "U_BOB",
+			Timestamp: emptyMeTS,
+			Text:      "   \n",
 		},
 	})
 	assert.Empty(t, evCh)
+	assert.False(t, s.msgParentCache.Contains(encodeSlackID("C12345678", emptyMeTS)))
 
 	histEv := s.slackMsgToEvent(t.Context(), "C12345678", slack.Msg{
 		SubType:   subTypeMeMessage,
@@ -2429,6 +2467,20 @@ func TestSlackPart2ReactionsParentUserMeMessageAndEventFidelity(t *testing.T) {
 	assert.Equal(t, "user_updated", updEv.Type)
 }
 
+func assertSlackChanMsgContains(t *testing.T, evs []*bridge.Event, wants ...string) {
+	t.Helper()
+
+	if !assert.Len(t, evs, len(wants)) {
+		return
+	}
+
+	for i, want := range wants {
+		cm, ok := evs[i].Data.(*bridge.ChannelMessageEvent)
+		assert.True(t, ok)
+		assert.Contains(t, cm.Text, want)
+	}
+}
+
 func TestSlackPart2SortingListErrorsIDGuardsMentionsAndNoMutation(t *testing.T) {
 	var (
 		openDMCalls atomic.Int32
@@ -2452,6 +2504,10 @@ func TestSlackPart2SortingListErrorsIDGuardsMentionsAndNoMutation(t *testing.T) 
 			}
 
 			_, _ = w.Write([]byte(`{"ok":true,"channels":[]}`))
+		case "/conversations.replies":
+			_, _ = w.Write([]byte(`{"ok":true,"messages":[{"type":"message","user":"U_ALICE","text":"reply2","ts":"1700000000.000300","thread_ts":"1700000000.000100"},{"type":"message","user":"U_ALICE","text":"root","ts":"1700000000.000100","thread_ts":"1700000000.000100"}]}`))
+		case "/search.messages":
+			_, _ = w.Write([]byte(`{"ok":true,"messages":{"matches":[{"channel":{"id":"C12345678","name":"general"},"user":"U_ALICE","text":"hit2","ts":"1700000000.000200","permalink":"https://t.slack.com/archives/C12345678/p1700000000000200"},{"channel":{"id":"C12345678","name":"general"},"user":"U_ALICE","text":"hit1","ts":"1700000000.000100","permalink":"https://t.slack.com/archives/C12345678/p1700000000000100"}]}}`))
 		case "/conversations.history":
 			_, _ = w.Write([]byte(`{"ok":true,"messages":[{"type":"message","user":"U_ALICE","text":"hi","ts":"1700000000.000100"}]}`))
 		case "/conversations.mark":
@@ -2499,16 +2555,13 @@ func TestSlackPart2SortingListErrorsIDGuardsMentionsAndNoMutation(t *testing.T) 
 		{Msg: slack.Msg{User: "U_ALICE", Timestamp: "1700000000.000100", Text: "first"}},
 	}
 
-	evs := s.msgsToEvents(t.Context(), "C12345678", unsorted)
-	if assert.Len(t, evs, 2) {
-		cm0, ok0 := evs[0].Data.(*bridge.ChannelMessageEvent)
-		cm1, ok1 := evs[1].Data.(*bridge.ChannelMessageEvent)
+	assertSlackChanMsgContains(t, s.msgsToEvents(t.Context(), "C12345678", unsorted), "first", "second")
 
-		assert.True(t, ok0)
-		assert.True(t, ok1)
-		assert.Equal(t, "first", cm0.Text)
-		assert.Equal(t, "second", cm1.Text)
-	}
+	// GetPostThread and SearchPosts also return events in chronological order.
+	s.cacheThreadRoot("C12345678", "1700000000.000100", "1700000000.000100")
+
+	assertSlackChanMsgContains(t, s.GetPostThread(t.Context(), encodeSlackID("C12345678", "1700000000.000100")), "root", "reply2")
+	assertSlackChanMsgContains(t, s.SearchPosts(t.Context(), "hit"), "hit1", "hit2")
 
 	// Explicit #D... DM lookup returns empty, and unknown nick in GetDMChannelID does not call conversations.open.
 	assert.Empty(t, s.GetChannelID(t.Context(), "#D12345678", ""))
@@ -2519,19 +2572,28 @@ func TestSlackPart2SortingListErrorsIDGuardsMentionsAndNoMutation(t *testing.T) 
 	assert.Equal(t, "hi @alice_lbl and @U99999999 and @onlylbl and ",
 		s.cleanupMessage(t.Context(), "hi <@U99999998|alice_lbl> and <@U99999999> and <@|onlylbl> and <@>"))
 
-	// DM topic and group purpose events do not mutate *slack.MessageEvent in place or pollute msgParentCache.
+	// DM topic and group purpose events do not mutate *slack.MessageEvent in place,
+	// do not double-unescape entities/mentions, and do not pollute msgParentCache.
 	dmTopicEv := &slack.MessageEvent{
 		Msg: slack.Msg{
 			Channel:   "D12345678",
 			SubType:   eventChannelTopic,
 			User:      "U_ALICE",
 			Timestamp: "1700000003.000100",
-			Topic:     "new dm topic",
+			Topic:     "literal &lt;@U_ALICE&gt; &amp;lt; ok",
 			Text:      "raw original",
 		},
 	}
 	s.handleSlackActionPost(t.Context(), dmTopicEv)
 	assert.Equal(t, "raw original", dmTopicEv.Text)
+
+	dmEv, ok := (<-evCh).Data.(*bridge.DirectMessageEvent)
+	assert.True(t, ok)
+	assert.Equal(t, "\x01ACTION updated topic to: literal <@U_ALICE> &lt; ok\x01", dmEv.Text)
+
+	dmTopicNotif, ok := (<-evCh).Data.(*bridge.ChannelTopicEvent)
+	assert.True(t, ok)
+	assert.Equal(t, "literal <@U_ALICE> &lt; ok", dmTopicNotif.Text)
 
 	groupPurposeEv := &slack.MessageEvent{
 		Msg: slack.Msg{
