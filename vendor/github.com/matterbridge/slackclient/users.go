@@ -428,6 +428,30 @@ func (c *Client) GetUserInfoContext(ctx context.Context, userID string) (*slack.
 	return sc.GetUserInfoContext(ctx, userID)
 }
 
+// GetCachedMe returns the authenticated user from local cache (or RTM info
+// fallback) without performing any network requests.
+func (c *Client) GetCachedMe() *slack.User {
+	info := c.rtmInfo()
+	if info == nil || info.User == nil || info.User.ID == "" {
+		return nil
+	}
+
+	myID := info.User.ID
+
+	c.RLock()
+	u, ok := c.users[myID]
+	c.RUnlock()
+
+	if ok {
+		return &u
+	}
+
+	return &slack.User{
+		ID:   myID,
+		Name: info.User.Name,
+	}
+}
+
 func (c *Client) GetMe() *slack.User {
 	return c.GetMeContext(context.Background())
 }
@@ -697,6 +721,27 @@ func matchesSlackUsername(u slack.User, username string) bool {
 		strings.EqualFold(dotSanitize(u.Profile.DisplayName), username) ||
 		strings.EqualFold(dotSanitize(u.RealName), username) ||
 		strings.EqualFold(dotSanitize(u.Profile.RealName), username)
+}
+
+// GetCachedUserByUsername resolves a user by username/displayname from local
+// cache without triggering InitUsersContext or any network requests.
+func (c *Client) GetCachedUserByUsername(username string) *slack.User {
+	if username == "" {
+		return nil
+	}
+
+	c.RLock()
+	defer c.RUnlock()
+
+	for _, u := range c.users {
+		if matchesSlackUsername(u, username) {
+			user := u
+
+			return &user
+		}
+	}
+
+	return nil
 }
 
 func (c *Client) GetUserByUsername(username string) *slack.User {

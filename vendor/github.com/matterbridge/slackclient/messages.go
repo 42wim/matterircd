@@ -144,6 +144,31 @@ func (c *Client) PostMessageThread(ctx context.Context, channelID, threadTS, tex
 	return msgID, nil
 }
 
+// GetConversationReply fetches only the first message for (channelID, ts) via
+// conversations.replies with Limit=1 so callers looking up a parent message or
+// thread root do not paginate an entire thread.
+func (c *Client) GetConversationReply(ctx context.Context, channelID, ts string) (*slack.Message, error) {
+	sc := c.apiClient()
+	if sc == nil {
+		return nil, errNotConnected
+	}
+
+	chID := strings.ToUpper(channelID)
+
+	msgs, _, _, err := sc.GetConversationRepliesContext(ctx, &slack.GetConversationRepliesParameters{
+		ChannelID: chID,
+		Timestamp: ts,
+		Limit:     1,
+	})
+	if err != nil || len(msgs) == 0 {
+		return nil, err
+	}
+
+	msg := msgs[0]
+
+	return &msg, nil
+}
+
 func (c *Client) GetConversationReplies(ctx context.Context, channelID, ts string) ([]slack.Message, error) {
 	sc := c.apiClient()
 	if sc == nil {

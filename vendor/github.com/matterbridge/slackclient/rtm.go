@@ -54,6 +54,7 @@ type slackRTM struct {
 	connectRTM    func(context.Context) (*slack.Info, string, error)
 	dialWS        func(context.Context, string, http.Header) (*websocket.Conn, *http.Response, error)
 	closeIdleHTTP func()
+	userAgent     string
 	onInfo        func(*slack.Info)
 	onConnect     func()
 	logger        *logrus.Entry
@@ -499,6 +500,10 @@ func (r *slackRTM) dialOnce() (*slack.Info, *websocket.Conn, error) {
 
 	upgradeHeader := http.Header{}
 	upgradeHeader.Add("Origin", "https://api.slack.com")
+
+	if r.userAgent != "" {
+		upgradeHeader.Set("User-Agent", r.userAgent)
+	}
 
 	conn, resp, err := r.dialWS(attemptCtx, wsURL, upgradeHeader)
 	statusCode := 0

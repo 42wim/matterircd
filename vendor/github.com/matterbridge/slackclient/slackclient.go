@@ -51,7 +51,9 @@ type Client struct {
 	sync.RWMutex
 
 	LazyPublicChannels bool
+	SkipTLSVerify      bool
 	Timeout            int
+	UserAgent          string
 
 	cred                 Credentials
 	token                string
@@ -172,7 +174,7 @@ func (c *Client) LoginContext(ctx context.Context) error {
 		}
 	}
 
-	hc := newHTTPClient(cookie, c.httpTimeout(), c.logger, c.apiLogger)
+	hc := newHTTPClientWithOpts(cookie, c.UserAgent, c.httpTimeout(), c.SkipTLSVerify, c.logger, c.apiLogger)
 
 	opts := []slack.Option{
 		slack.OptionDebug(true),
@@ -181,7 +183,8 @@ func (c *Client) LoginContext(ctx context.Context) error {
 	}
 
 	sc := slack.New(token, opts...)
-	rtm := newSlackRTM(sc, newWebSocketDialer(cookie), hc, c.setRTMInfo, c.logger, c.apiLogger)
+	rtm := newSlackRTM(sc, newWebSocketDialerWithTLS(cookie, c.SkipTLSVerify), hc, c.setRTMInfo, c.logger, c.apiLogger)
+	rtm.userAgent = c.UserAgent
 	rtm.onConnect = c.resetSuspendWatchdog
 
 	c.Lock()
@@ -236,13 +239,18 @@ func (c *Client) cleanupFailedLogin(rtm *slackRTM) {
 func (c *Client) resetSessionCachesLocked() {
 	c.users = make(map[string]slack.User)
 	c.presences = make(map[string]presenceEntry)
+	c.presenceFetched = make(map[string]int64)
 	c.channels = make(map[string]string)
 	c.channelData = make(map[string]slack.Channel)
 	c.joinedChannels = make(map[string]bool)
+	c.channelMembers = make(map[string]channelMembersEntry)
+	c.userChannels = make(map[string]userChannelsEntry)
+	c.dmChannels = make(map[string]string)
+	c.recentSent = make(map[string][]string)
+	c.sending = make(map[string]int)
 	c.channelsFetchedAt = 0
 	c.publicChannelsSynced = false
 	c.initialChannelsLogged.Store(false)
-	c.userChannels = make(map[string]userChannelsEntry)
 }
 
 func (c *Client) waitForInfo(ctx context.Context, rtm *slackRTM) error {
@@ -336,11 +344,7 @@ func (c *Client) Logout() error {
 	c.token = ""
 	c.httpClient = nil
 	c.info = nil
-	c.channelsFetchedAt = 0
-	c.publicChannelsSynced = false
-	c.initialChannelsLogged.Store(false)
-	c.recentSent = nil
-	c.sending = nil
+	c.resetSessionCachesLocked()
 	c.broadcastSentLocked()
 	c.Unlock()
 
@@ -439,13 +443,17 @@ func (c *Client) ratelimitCheck(err error) {
 	}
 }
 
-func postFormContext(ctx context.Context, client *http.Client, endpoint string, values url.Values) ([]byte, error) {
+func postFormContext(ctx context.Context, client *http.Client, endpoint, userAgent string, values url.Values) ([]byte, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, strings.NewReader(values.Encode()))
 	if err != nil {
 		return nil, err
 	}
 
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+
+	if userAgent != "" {
+		req.Header.Set("User-Agent", userAgent)
+	}
 
 	resp, err := client.Do(req)
 	if err != nil {
@@ -472,9 +480,12 @@ func (c *Client) getSlackTokenContext(ctx context.Context) (string, error) {
 		Token string `json:"token"`
 	}
 
-	client := &http.Client{Timeout: c.httpTimeout()}
+	client := &http.Client{
+		Timeout:   c.httpTimeout(),
+		Transport: newHTTPTransportWithTLS(c.SkipTLSVerify),
+	}
 
-	body, err := postFormContext(ctx, client, "https://slack.com/api/auth.findTeam", url.Values{"domain": {c.cred.Team}})
+	body, err := postFormContext(ctx, client, "https://slack.com/api/auth.findTeam", c.UserAgent, url.Values{"domain": {c.cred.Team}})
 	if err != nil {
 		return "", err
 	}
@@ -503,7 +514,7 @@ func (c *Client) getSlackTokenContext(ctx context.Context) (string, error) {
 		signinValues.Set("pin", c.cred.MFAToken)
 	}
 
-	body, err = postFormContext(ctx, client, "https://slack.com/api/auth.signin", signinValues)
+	body, err = postFormContext(ctx, client, "https://slack.com/api/auth.signin", c.UserAgent, signinValues)
 	if err != nil {
 		return "", err
 	}
@@ -563,6 +574,10 @@ const (
 )
 
 func newHTTPTransport() http.RoundTripper {
+	return newHTTPTransportWithTLS(false)
+}
+
+func newHTTPTransportWithTLS(skipTLSVerify bool) http.RoundTripper {
 	// Preserve non-*http.Transport overrides (e.g. test host-rewriting RoundTrippers).
 	base, ok := http.DefaultTransport.(*http.Transport)
 	if !ok {
@@ -586,10 +601,22 @@ func newHTTPTransport() http.RoundTripper {
 		PingTimeout:     slackH2PingTimeout,
 	}
 
+	if skipTLSVerify {
+		if tr.TLSClientConfig == nil {
+			tr.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS12}
+		}
+
+		tr.TLSClientConfig.InsecureSkipVerify = true
+	}
+
 	return tr
 }
 
 func newHTTPClient(cookie string, timeout time.Duration, logger, apiLogger *logrus.Entry) *httpClient {
+	return newHTTPClientWithOpts(cookie, "", timeout, false, logger, apiLogger)
+}
+
+func newHTTPClientWithOpts(cookie, userAgent string, timeout time.Duration, skipTLSVerify bool, logger, apiLogger *logrus.Entry) *httpClient {
 	if timeout <= 0 {
 		timeout = defaultHTTPTimeout
 	}
@@ -597,9 +624,10 @@ func newHTTPClient(cookie string, timeout time.Duration, logger, apiLogger *logr
 	return &httpClient{
 		c: http.Client{
 			Timeout:   timeout,
-			Transport: newHTTPTransport(),
+			Transport: newHTTPTransportWithTLS(skipTLSVerify),
 		},
 		cookie:    cookie,
+		userAgent: userAgent,
 		logger:    logger,
 		apiLogger: apiLogger,
 	}
@@ -611,12 +639,17 @@ func newHTTPClient(cookie string, timeout time.Duration, logger, apiLogger *logr
 type httpClient struct {
 	c         http.Client
 	cookie    string
+	userAgent string
 	logger    *logrus.Entry
 	apiLogger *logrus.Entry
 }
 
 // taken from https://github.com/insomniacslk/irc-slack/blob/master/pkg/ircslack/irc_server.go
 func (hc *httpClient) Do(req *http.Request) (*http.Response, error) {
+	if hc.userAgent != "" {
+		req.Header.Set("User-Agent", hc.userAgent)
+	}
+
 	if hc.cookie != "" {
 		hc.logger.Trace("Setting auth cookie")
 
@@ -633,12 +666,17 @@ func (hc *httpClient) Do(req *http.Request) (*http.Response, error) {
 	duration := time.Since(start).Round(time.Millisecond)
 
 	if err != nil {
-		hc.apiLogger.Warnf("%s %s: %s (%s)", req.Method, req.URL.Path, err, duration)
+		if hc.apiLogger != nil {
+			hc.apiLogger.Warnf("%s %s: %s (%s)", req.Method, req.URL.Path, err, duration)
+		}
+
 		return resp, err
 	}
 
 	// Only the path is logged; the query string or body can carry credentials.
-	hc.apiLogger.Warnf("%s %s: %d (%s)", req.Method, req.URL.Path, resp.StatusCode, duration)
+	if hc.apiLogger != nil {
+		hc.apiLogger.Warnf("%s %s: %d (%s)", req.Method, req.URL.Path, resp.StatusCode, duration)
+	}
 
 	return resp, nil
 }
@@ -648,6 +686,10 @@ func (hc *httpClient) closeIdleConnections() {
 }
 
 func newWebSocketDialer(cookie string) *websocket.Dialer {
+	return newWebSocketDialerWithTLS(cookie, false)
+}
+
+func newWebSocketDialerWithTLS(cookie string, skipTLSVerify bool) *websocket.Dialer {
 	baseDialer := &net.Dialer{
 		Timeout:   slackDialTimeout,
 		KeepAlive: slackKeepAlive,
@@ -657,8 +699,9 @@ func newWebSocketDialer(cookie string) *websocket.Dialer {
 	dialer.HandshakeTimeout = slackDialTimeout
 	dialer.NetDialContext = baseDialer.DialContext
 	dialer.TLSClientConfig = &tls.Config{
-		MinVersion: tls.VersionTLS12,
-		NextProtos: []string{"http/1.1"},
+		MinVersion:         tls.VersionTLS12,
+		InsecureSkipVerify: skipTLSVerify, //nolint:gosec // Explicitly configured via SkipTLSVerify.
+		NextProtos:         []string{"http/1.1"},
 	}
 
 	if cookie != "" {
