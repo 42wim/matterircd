@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -86,9 +87,15 @@ func BenchmarkHasMSTeamsBroadcastMentionPlain(b *testing.B) {
 func loadTestMSTeamsConfig(t *testing.T) *config.Config {
 	t.Helper()
 
+	return loadTestMSTeamsConfigWithTOML(t, "")
+}
+
+func loadTestMSTeamsConfigWithTOML(t *testing.T, tomlContent string) *config.Config {
+	t.Helper()
+
 	cfgPath := filepath.Join(t.TempDir(), "matterircd.toml")
 
-	err := os.WriteFile(cfgPath, nil, 0o600)
+	err := os.WriteFile(cfgPath, []byte(tomlContent), 0o600)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2362,4 +2369,447 @@ func TestMSTeamsCreateAtTimestampsZeroSafe(t *testing.T) {
 	}
 
 	assert.Zero(t, histCM.CreateAt)
+}
+
+func TestMSTeamsStage9aLifecycleAuthExpiredConnectDedupAndLogoutPurge(t *testing.T) {
+	tokenFile := filepath.Join(t.TempDir(), "tokens.json")
+	cfg := loadTestMSTeamsConfigWithTOML(t, fmt.Sprintf("[msteams]\nTokenSaveFile = %q\n", tokenFile))
+
+	var (
+		convCalls       atomic.Int32
+		disconnectCalls atomic.Int32
+		connectCalls    atomic.Int32
+	)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.URL.Path, "/conversations") {
+			convCalls.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"conversations":[]}`))
+
+			return
+		}
+
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	t.Cleanup(srv.Close)
+
+	mc := msteamsclient.New(msteamsclient.Credentials{
+		AccountType:    msteamsclient.AccountPersonal,
+		ChatServiceURL: srv.URL,
+		TokenState: &msteamsclient.TokenState{ //nolint:gosec // mock token in test
+			AccountType:      msteamsclient.AccountPersonal,
+			SkypeToken:       "tok",
+			SkypeTokenExpiry: time.Now().Add(time.Hour),
+			UserMRI:          "8:live:me",
+			DisplayName:      "Me",
+			Endpoints:        msteamsclient.RegionEndpoints{ChatService: srv.URL},
+		},
+	})
+	mc.DisableTrouter = true
+
+	err := mc.Login(t.Context())
+	if err != nil {
+		t.Fatalf("Login failed: %v", err)
+	}
+
+	bCtx, bCancel := context.WithCancel(t.Context())
+	dmCache, _ := lru.New[string, string](16)
+	parentCache, _ := lru.New[string, CachedPost](16)
+	lastSentCache, _ := lru.New[string, string](16)
+	convCache, _ := lru.New[string, string](16)
+
+	m := &MSTeams{
+		mc:               mc,
+		cfg:              cfg,
+		ctx:              bCtx,
+		cancel:           bCancel,
+		done:             make(chan struct{}),
+		eventChan:        make(chan *bridge.Event, 16),
+		dmChannelCache:   dmCache,
+		msgParentCache:   parentCache,
+		msgLastSentCache: lastSentCache,
+		msgConvCache:     convCache,
+		chanByID:         map[string]string{"19:c@thread.v2": "grp"},
+		idByChan:         map[string]string{"grp": "19:c@thread.v2"},
+		nickByMRI:        map[string]string{"8:live:a": "alice"},
+		mriByNick:        map[string]string{"alice": "8:live:a"},
+	}
+
+	dmCache.Add("8:live:a", "19:a_me@unq.gbl.spaces")
+	parentCache.Add("id1", CachedPost{ReplyMsg: "hi"})
+	lastSentCache.Add("id1", "hi")
+	convCache.Add("id1", "19:c@thread.v2")
+
+	// Pre-login OnWsConnect queues initialConnectPending without invoking callback yet.
+	m.handleWsConnect(func() { connectCalls.Add(1) })
+	assert.Zero(t, connectCalls.Load())
+	assert.True(t, m.initialConnectPending.Load())
+
+	// Pre-login ErrAuthExpired suppresses onWsDisconnect and causes finalizeStartup to abort cleanly.
+	cause := fmt.Errorf("%w: token revoked", msteamsclient.ErrAuthExpired)
+	m.handleWsDisconnect(cause, func(error) { disconnectCalls.Add(1) })
+	assert.Zero(t, disconnectCalls.Load())
+
+	br, client, startErr := m.finalizeStartup(t.Context(), bCtx, bCancel, mc, func() { connectCalls.Add(1) }, func(error) { disconnectCalls.Add(1) })
+	assert.Nil(t, br)
+	assert.Nil(t, client)
+	assert.Zero(t, disconnectCalls.Load())
+	assert.False(t, m.Connected())
+	assert.False(t, mc.Connected())
+
+	if !errors.Is(startErr, bridge.ErrAuthExpired) {
+		t.Fatalf("expected bridge.ErrAuthExpired from finalizeStartup, got %v", startErr)
+	}
+
+	assert.Contains(t, startErr.Error(), "token revoked")
+
+	// Post-login session: Connected() checks mc.Connected(), Logout awaits mc.Logout() and purges all caches.
+	err = mc.Login(t.Context())
+	if err != nil {
+		t.Fatalf("second Login failed: %v", err)
+	}
+
+	bCtx2, bCancel2 := context.WithCancel(t.Context())
+	m2 := &MSTeams{
+		cfg:              cfg,
+		ctx:              bCtx2,
+		cancel:           bCancel2,
+		done:             make(chan struct{}),
+		eventChan:        make(chan *bridge.Event, 16),
+		dmChannelCache:   dmCache,
+		msgParentCache:   parentCache,
+		msgLastSentCache: lastSentCache,
+		msgConvCache:     convCache,
+		chanByID:         map[string]string{"19:c@thread.v2": "grp"},
+		idByChan:         map[string]string{"grp": "19:c@thread.v2"},
+		nickByMRI:        map[string]string{"8:live:a": "alice"},
+		mriByNick:        map[string]string{"alice": "8:live:a"},
+	}
+	built := m2.buildClient(cfg.Current(), bridge.Credentials{}, func() { connectCalls.Add(1) }, func(error) { disconnectCalls.Add(1) }, nil)
+	m2.mc = mc
+	m2.connected.Store(true)
+	m2.initialLoginDone.Store(true)
+
+	assert.True(t, m2.Connected())
+
+	// Trailing non-auth disconnect after authExpired is suppressed; authExpired notifies once.
+	var authNotifies atomic.Int32
+
+	m2.handleWsDisconnect(cause, func(error) { authNotifies.Add(1) })
+	m2.handleWsDisconnect(cause, func(error) { authNotifies.Add(1) })
+	m2.handleWsDisconnect(errors.New("trailing eof"), func(error) { authNotifies.Add(1) })
+	assert.Equal(t, int32(1), authNotifies.Load())
+	assert.False(t, m2.Connected())
+
+	err = m2.Logout(t.Context())
+	if err != nil {
+		t.Fatalf("Logout failed: %v", err)
+	}
+
+	assert.False(t, mc.Connected())
+	assert.Zero(t, dmCache.Len())
+	assert.Zero(t, parentCache.Len())
+	assert.Zero(t, lastSentCache.Len())
+	assert.Zero(t, convCache.Len())
+
+	m2.namesMu.RLock()
+	assert.Empty(t, m2.chanByID)
+	assert.Empty(t, m2.idByChan)
+	assert.Empty(t, m2.nickByMRI)
+	assert.Empty(t, m2.mriByNick)
+	m2.namesMu.RUnlock()
+
+	// Late OnTokenUpdate after Logout must not write TokenSaveFile.
+	if built.OnTokenUpdate != nil {
+		built.OnTokenUpdate(msteamsclient.TokenState{SkypeToken: "late"})
+	}
+
+	_, statErr := os.Stat(tokenFile)
+	assert.True(t, os.IsNotExist(statErr), "late OnTokenUpdate after Logout must not write TokenSaveFile")
+}
+
+func TestMSTeamsStage9aCacheOnlyTypingAndBatchedUserResolution(t *testing.T) {
+	const convID = "19:batch@thread.v2"
+
+	var (
+		convCalls    atomic.Int32
+		profileCalls atomic.Int32
+	)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+
+		switch {
+		case strings.Contains(r.URL.Path, "/conversations"):
+			convCalls.Add(1)
+
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"conversations": []map[string]any{
+					{
+						"id": convID,
+						"threadProperties": map[string]any{
+							"topic":      "Batch Room",
+							"threadType": "chat",
+						},
+					},
+				},
+			})
+		case strings.Contains(r.URL.Path, "/v1/threads/") && !strings.Contains(r.URL.Path, "/members/"):
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id": convID,
+				"members": []map[string]any{
+					{"id": "8:orgid:u1"},
+					{"id": "8:orgid:u2"},
+					{"id": "8:orgid:missing"},
+				},
+			})
+		case strings.Contains(r.URL.Path, "/users/fetchShortProfile"):
+			profileCalls.Add(1)
+
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"value": []map[string]any{
+					{"mri": "8:orgid:u1", "displayName": "User One"},
+					{"mri": "8:orgid:u2", "displayName": "User Two"},
+				},
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	mc := msteamsclient.New(msteamsclient.Credentials{
+		AccountType:    msteamsclient.AccountWork,
+		ChatServiceURL: srv.URL,
+		TokenState: &msteamsclient.TokenState{ //nolint:gosec // test fixture
+			AccountType:      msteamsclient.AccountWork,
+			SkypeToken:       "tok",
+			SkypeTokenExpiry: time.Now().Add(time.Hour),
+			UserMRI:          "8:orgid:me",
+			DisplayName:      "Me",
+			Endpoints: msteamsclient.RegionEndpoints{
+				ChatService: srv.URL,
+				MiddleTier:  srv.URL,
+			},
+		},
+	})
+	mc.DisableTrouter = true
+
+	err := mc.Login(t.Context())
+	if err != nil {
+		t.Fatalf("Login failed: %v", err)
+	}
+
+	evCh := make(chan *bridge.Event, 16)
+	convCache, _ := lru.New[string, string](32)
+	parentCache, _ := lru.New[string, CachedPost](32)
+	m := &MSTeams{
+		mc:             mc,
+		cfg:            loadTestMSTeamsConfigWithTOML(t, "EnableTyping = true\n"),
+		ctx:            t.Context(),
+		done:           make(chan struct{}),
+		eventChan:      evCh,
+		msgConvCache:   convCache,
+		msgParentCache: parentCache,
+		chanByID:       make(map[string]string),
+		idByChan:       make(map[string]string),
+		nickByMRI:      make(map[string]string),
+		mriByNick:      make(map[string]string),
+	}
+	m.rebuildNames()
+
+	convCalls.Store(0)
+	profileCalls.Store(0)
+
+	// 1. handleTyping must make ZERO HTTP calls (drops unsynced conv, uses cache-only sender for synced conv).
+	m.handleTyping(&msteamsclient.Message{Channel: "19:unknown@thread.v2", UserID: "8:orgid:u1", Username: "User One"})
+	m.handleTyping(&msteamsclient.Message{Channel: convID, UserID: "8:orgid:u1", Username: "User One"})
+	assert.Zero(t, convCalls.Load(), "handleTyping must not call UpdateChannels")
+	assert.Zero(t, profileCalls.Load(), "handleTyping must not call fetchShortProfile")
+	assert.Len(t, evCh, 1)
+	<-evCh
+
+	// 2. handleMemberChange batches all uncached MRIs in a single fetchShortProfile POST (no N+1 fallback on missing MRI).
+	m.handleMemberChange(&msteamsclient.Message{
+		Channel:   convID,
+		UserID:    "8:orgid:missing",
+		Members:   []string{"8:orgid:u1", "8:orgid:u2", "8:orgid:missing"},
+		Timestamp: time.Now(),
+	}, false)
+	assert.Equal(t, int32(1), profileCalls.Load(), "handleMemberChange must batch ResolveUsers in 1 RPC")
+
+	for len(evCh) > 0 {
+		<-evCh
+	}
+
+	// 3. GetChannelUsers must not fire N serial ResolveUsersOnce calls for unresolvable MRIs.
+	profileCalls.Store(0)
+
+	users, err := m.GetChannelUsers(t.Context(), convID)
+	if err != nil {
+		t.Fatalf("GetChannelUsers failed: %v", err)
+	}
+
+	assert.Len(t, users, 3)
+	assert.Equal(t, int32(1), profileCalls.Load(), "GetChannelUsers must only do 1 batch ResolveUsers RPC")
+
+	// 4. chatMessagesToEvents batches all uncached authors in 1 ResolveUsers call (no per-message serial POSTs).
+	profileCalls.Store(0)
+
+	msgs := []*msteamsclient.ChatMessage{
+		{ID: "1700000001000", ConversationID: convID, FromMRI: "8:orgid:new1", ContentText: "one", CreateAt: 1700000001000},
+		{ID: "1700000002000", ConversationID: convID, FromMRI: "8:orgid:new2", ContentText: "two", CreateAt: 1700000002000},
+		{ID: "1700000003000", ConversationID: convID, FromMRI: "8:orgid:missing2", ContentText: "three", CreateAt: 1700000003000},
+	}
+	events := m.chatMessagesToEvents(t.Context(), msgs, "scrollback")
+	assert.Len(t, events, 3)
+	assert.Equal(t, int32(1), profileCalls.Load(), "chatMessagesToEvents must batch ResolveUsers in 1 RPC")
+}
+
+func TestMSTeamsStage9aChannelLifecyclePartUpdateRenameAndSelfKick(t *testing.T) {
+	const (
+		grp1ID = "19:grp1@thread.v2"
+		grp2ID = "19:grp2@thread.v2"
+		dmID   = "19:alice_me@unq.gbl.spaces"
+	)
+
+	var (
+		mu          sync.Mutex
+		serverConvs = []map[string]any{
+			{"id": grp1ID, "threadProperties": map[string]any{"topic": "Alpha", "threadType": "chat"}},
+			{"id": grp2ID, "threadProperties": map[string]any{"topic": "Beta", "threadType": "chat"}},
+			{"id": dmID, "properties": map[string]any{"oneOnOne": "true"}},
+		}
+	)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+
+		switch {
+		case r.Method == http.MethodDelete && strings.Contains(r.URL.Path, "/members/"):
+			w.WriteHeader(http.StatusOK)
+		case strings.Contains(r.URL.Path, "/conversations"):
+			mu.Lock()
+			convsCopy := slices.Clone(serverConvs)
+			mu.Unlock()
+
+			_ = json.NewEncoder(w).Encode(map[string]any{"conversations": convsCopy})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	mc := msteamsclient.New(msteamsclient.Credentials{
+		AccountType:    msteamsclient.AccountPersonal,
+		ChatServiceURL: srv.URL,
+		TokenState: &msteamsclient.TokenState{ //nolint:gosec // test fixture
+			AccountType:      msteamsclient.AccountPersonal,
+			SkypeToken:       "tok",
+			SkypeTokenExpiry: time.Now().Add(time.Hour),
+			UserMRI:          "8:live:me",
+			DisplayName:      "Me",
+			Endpoints:        msteamsclient.RegionEndpoints{ChatService: srv.URL},
+		},
+	})
+	mc.DisableTrouter = true
+
+	err := mc.Login(t.Context())
+	if err != nil {
+		t.Fatalf("Login failed: %v", err)
+	}
+
+	evCh := make(chan *bridge.Event, 32)
+	dmCache, _ := lru.New[string, string](16)
+	m := &MSTeams{
+		mc:             mc,
+		cfg:            loadTestMSTeamsConfig(t),
+		ctx:            t.Context(),
+		done:           make(chan struct{}),
+		eventChan:      evCh,
+		dmChannelCache: dmCache,
+		chanByID:       make(map[string]string),
+		idByChan:       make(map[string]string),
+		nickByMRI:      make(map[string]string),
+		mriByNick:      make(map[string]string),
+		prefetchedMsgs: map[string]prefetchedConvMsgs{grp1ID: {}, grp2ID: {}},
+		convSyncLast:   map[string]time.Time{grp1ID: time.Now(), grp2ID: time.Now()},
+	}
+	m.rebuildNames()
+	m.initialLoginDone.Store(true)
+
+	// 1. handleConversationUpdate ignores 1:1 DMs and unchanged topics.
+	m.handleConversationUpdate(&msteamsclient.Message{Channel: dmID})
+	m.handleConversationUpdate(&msteamsclient.Message{Channel: grp1ID})
+	assert.Empty(t, evCh)
+
+	// 2. handleTopicChange on a group chat emits ChannelUpdateEvent (renamed channel) before ChannelTopicEvent.
+	if ch := mc.GetChannel(grp1ID); ch != nil {
+		// Mutate topic via SetChannelTopic-equivalent UpdateChannels refresh on grp1.
+		mu.Lock()
+		serverConvs[0] = map[string]any{"id": grp1ID, "threadProperties": map[string]any{"topic": "AlphaRenamed", "threadType": "chat"}}
+		mu.Unlock()
+	}
+
+	err = mc.UpdateChannels(t.Context())
+	if err != nil {
+		t.Fatalf("mc.UpdateChannels failed: %v", err)
+	}
+
+	m.handleTopicChange(&msteamsclient.Message{Channel: grp1ID, Topic: "AlphaRenamed", UserID: "8:live:me"})
+
+	if assert.Len(t, evCh, 2) {
+		ev1 := <-evCh
+		assert.Equal(t, "channel_update", ev1.Type)
+
+		if upd, ok := ev1.Data.(*bridge.ChannelUpdateEvent); assert.True(t, ok) {
+			assert.Equal(t, grp1ID, upd.ChannelID)
+			assert.Equal(t, "alpharenamed", upd.Name)
+		}
+
+		ev2 := <-evCh
+		assert.Equal(t, "channel_topic", ev2.Type)
+	}
+
+	// 3. Part prunes local state and rebuilds names without emitting ChannelDeleteEvent for the parted room.
+	err = m.Part(t.Context(), "#alpharenamed")
+	if err != nil {
+		t.Fatalf("Part failed: %v", err)
+	}
+
+	assert.False(t, mc.IsChannelMember(grp1ID))
+	assert.Nil(t, mc.GetChannel(grp1ID))
+	assert.Empty(t, evCh)
+
+	m.prefetchMu.Lock()
+	_, stillPrefetched := m.prefetchedMsgs[grp1ID]
+	m.prefetchMu.Unlock()
+	assert.False(t, stillPrefetched)
+
+	// 4. UpdateChannels emits ChannelDeleteEvent and prunes state when grp2 disappears from server.
+	mu.Lock()
+	serverConvs = []map[string]any{
+		{"id": dmID, "properties": map[string]any{"oneOnOne": "true"}},
+	}
+	mu.Unlock()
+
+	err = m.UpdateChannels(t.Context())
+	if err != nil {
+		t.Fatalf("UpdateChannels failed: %v", err)
+	}
+
+	if assert.Len(t, evCh, 1) {
+		ev := <-evCh
+		assert.Equal(t, "channel_delete", ev.Type)
+
+		if delEv, ok := ev.Data.(*bridge.ChannelDeleteEvent); assert.True(t, ok) {
+			assert.Equal(t, grp2ID, delEv.ChannelID)
+		}
+	}
+
+	m.convSyncMu.Lock()
+	_, stillSynced := m.convSyncLast[grp2ID]
+	m.convSyncMu.Unlock()
+	assert.False(t, stillSynced)
 }

@@ -202,12 +202,18 @@ func isTerminalOAuthError(code string) bool {
 }
 
 func (c *Client) handleSessionExpired(err error) {
+	if err == nil {
+		err = ErrAuthExpired
+	}
+
 	if !c.sessionExpired.CompareAndSwap(false, true) {
 		return
 	}
 
+	c.sessionExpiredErr.Store(&err)
+
 	c.logger.Errorf("Microsoft Teams session expired; stopping background loops (re-authentication required): %v", err)
-	c.connected.Store(false)
+	wasConnected := c.connected.Swap(false)
 	c.wsConnected.Store(false)
 
 	c.Lock()
@@ -220,7 +226,10 @@ func (c *Client) handleSessionExpired(err error) {
 	}
 
 	c.closeActiveWS()
-	c.notifyWsDisconnected(err)
+
+	if wasConnected {
+		c.notifyWsDisconnected(err)
+	}
 }
 
 // ForceRefreshSkypeToken unconditionally re-exchanges the refresh token for a
