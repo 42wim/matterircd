@@ -2817,6 +2817,8 @@ func TestRocketChatDeleteCachesAndParentIDPreservation(t *testing.T) {
 		replyMsgID = "replMsg1234567890"
 	)
 
+	var failModify atomic.Bool
+
 	rc, evCh, _ := newTestBridge(t, "", func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/api/v1/chat.sendMessage":
@@ -2830,6 +2832,13 @@ func TestRocketChatDeleteCachesAndParentIDPreservation(t *testing.T) {
 				},
 			})
 		case "/api/v1/chat.update", "/api/v1/chat.delete":
+			if failModify.Load() {
+				w.WriteHeader(http.StatusBadRequest)
+				writeJSON(t, w, map[string]any{testFieldSuccess: false, "error": "rejected"})
+
+				return
+			}
+
 			writeJSON(t, w, map[string]any{testFieldSuccess: true})
 		default:
 			w.WriteHeader(http.StatusNotFound)
@@ -2848,13 +2857,40 @@ func TestRocketChatDeleteCachesAndParentIDPreservation(t *testing.T) {
 	assert.Equal(t, topMsgID, sentID)
 	assert.Contains(t, strings.Join(rc.GetLastSentMsgs(), "\n"), "original body")
 
-	// ModifyPost edit refreshes LASTSENT.
+	// Failed ModifyPost edit/delete must leave caches untouched.
+	rc.msgParentCache.Add(topMsgID, cachedParent{reply: " (re @me: original body)"})
+	failModify.Store(true)
+
+	err = rc.ModifyPost(t.Context(), topMsgID, "should fail")
+	if err == nil {
+		t.Fatal("expected ModifyPost edit error")
+	}
+
+	err = rc.ModifyPost(t.Context(), topMsgID, "")
+	if err == nil {
+		t.Fatal("expected ModifyPost delete error")
+	}
+
+	assert.True(t, rc.msgParentCache.Contains(topMsgID))
+	assert.True(t, rc.msgRoomCache.Contains(topMsgID))
+	assert.Contains(t, strings.Join(rc.GetLastSentMsgs(), "\n"), "original body")
+
+	failModify.Store(false)
+
+	// ModifyPost edit refreshes LASTSENT; empty first line removes stale msgTextCache.
 	err = rc.ModifyPost(t.Context(), topMsgID, "edited body")
 	if err != nil {
 		t.Fatalf("ModifyPost edit failed: %v", err)
 	}
 
 	assert.Contains(t, strings.Join(rc.GetLastSentMsgs(), "\n"), "edited body")
+
+	err = rc.ModifyPost(t.Context(), topMsgID, "\nsecond line only")
+	if err != nil {
+		t.Fatalf("ModifyPost empty-first-line edit failed: %v", err)
+	}
+
+	assert.False(t, rc.msgTextCache.Contains(topMsgID))
 
 	// ModifyPost delete evicts LASTSENT and metadata caches (while keeping msgAuthorCache for OnDelete echo).
 	err = rc.ModifyPost(t.Context(), topMsgID, "")
@@ -2942,4 +2978,125 @@ func TestRocketChatLogoutAwaitsWorkersBeforePurgingCaches(t *testing.T) {
 	// SendTyping after Logout must be a no-op and spawn no workers.
 	rc.SendTyping(t.Context(), "#general")
 	rc.wg.Wait()
+}
+
+func serveStallingTypingDDP(w http.ResponseWriter, r *http.Request, typingBlocked chan<- struct{}) {
+	upgrader := websocket.Upgrader{}
+
+	conn, err := upgrader.Upgrade(w, r, nil)
+	if err != nil {
+		return
+	}
+	defer conn.Close()
+
+	for {
+		_, raw, readErr := conn.ReadMessage()
+		if readErr != nil {
+			return
+		}
+
+		var frame struct {
+			Msg    string `json:"msg"`
+			ID     string `json:"id"`
+			Method string `json:"method"`
+		}
+		if json.Unmarshal(raw, &frame) != nil {
+			continue
+		}
+
+		switch frame.Msg {
+		case "connect":
+			_ = conn.WriteJSON(map[string]any{"msg": "connected", "session": "s1"})
+		case "method":
+			if frame.Method == "stream-notify-room" {
+				// Stall typing method response until Logout cancels r.ctx.
+				select {
+				case typingBlocked <- struct{}{}:
+				default:
+				}
+
+				continue
+			}
+
+			_ = conn.WriteJSON(map[string]any{"msg": "result", "id": frame.ID, "result": map[string]any{"id": testUserMeID}})
+		case "sub":
+			_ = conn.WriteJSON(map[string]any{"msg": "ready", "subs": []string{frame.ID}})
+		case "ping":
+			_ = conn.WriteJSON(map[string]any{"msg": "pong", "id": frame.ID})
+		}
+	}
+}
+
+func TestRocketChatLogoutCancelsInFlightTypingAndPurgesClientCacheAfterWorkers(t *testing.T) {
+	workerStarted := make(chan struct{}, 1)
+	typingBlocked := make(chan struct{}, 1)
+
+	var workerDone atomic.Bool
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/websocket":
+			serveStallingTypingDDP(w, r, typingBlocked)
+		case writeHydrateResponse(t, w, r.URL.Path):
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	cfg := loadTestConfig(t, "EnableTyping = true\n[rocketchat]\nForceSyncOnReconnect = true\n")
+	evCh := make(chan *bridge.Event, 32)
+	readyCh := make(chan struct{}, 2)
+
+	br, _, err := New(t.Context(), cfg, bridge.Credentials{Server: srv.URL, Token: testUserMeID + ":tok"}, evCh, func() {
+		select {
+		case readyCh <- struct{}{}:
+		default:
+		}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	rc, ok := br.(*RocketChat)
+	if !ok {
+		t.Fatalf("expected *RocketChat, got %T", br)
+	}
+
+	waitSignal(t, readyCh, "initial ready")
+
+	uncanceledCtx := context.WithoutCancel(t.Context())
+
+	// Start an in-flight SendTyping with an uncanceled caller context; Logout must cancel it via r.ctx.
+	rc.SendTyping(uncanceledCtx, "#general")
+	waitSignal(t, typingBlocked, "in-flight SendTyping method")
+
+	// Start a heavy-reconnect worker that refreshes rc.cache right as r.ctx cancels;
+	// rc.Logout() must run AFTER r.wg.Wait() so late responses cannot leave stale cache entries.
+	rc.onConnect = func() {
+		select {
+		case workerStarted <- struct{}{}:
+		default:
+		}
+
+		<-rc.ctx.Done()
+
+		_ = rc.rc.RefreshRoomsAndSubs(uncanceledCtx)
+
+		workerDone.Store(true)
+	}
+
+	rc.OnReconnect(20 * time.Minute)
+	waitSignal(t, workerStarted, "heavy reconnect worker")
+
+	start := time.Now()
+
+	err = rc.Logout(t.Context())
+	if err != nil {
+		t.Fatalf("Logout failed: %v", err)
+	}
+
+	assert.Less(t, time.Since(start), 2*time.Second, "Logout should cancel in-flight SendTyping promptly")
+	assert.True(t, workerDone.Load(), "expected Logout to await heavy reconnect worker")
+	assert.Empty(t, rc.rc.Rooms(), "expected rc.Logout() cache purge to run after bridge workers exited")
 }

@@ -182,12 +182,12 @@ func (r *RocketChat) abortStartup(rc *rocketchatclient.Client) {
 	}
 
 	r.cancel()
+	r.wg.Wait()
 
 	if rc != nil {
 		rc.Logout()
 	}
 
-	r.wg.Wait()
 	r.purgeCaches()
 }
 
@@ -2106,12 +2106,12 @@ func (r *RocketChat) Logout(ctx context.Context) error {
 		r.sendLogoutEvent(ctx)
 		// Cancel r.ctx so callbacks and bridge workers blocked on sendEvent or REST unblock cleanly.
 		r.cancel()
+		r.wg.Wait()
 
 		if rc := r.rc; rc != nil {
 			rc.Logout()
 		}
 
-		r.wg.Wait()
 		r.purgeCaches()
 	})
 
@@ -3545,6 +3545,8 @@ func (r *RocketChat) ModifyPost(ctx context.Context, msgID, text string) error {
 
 	if short := r.shortText(text); short != "" {
 		r.msgTextCache.Add(msgID, short)
+	} else {
+		r.msgTextCache.Remove(msgID)
 	}
 
 	r.refreshLastSentOnEdit(ctx, roomID, msgID, text)

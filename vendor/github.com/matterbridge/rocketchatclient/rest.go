@@ -1520,9 +1520,13 @@ func (c *Client) RefreshRoomsAndSubs(ctx context.Context) error {
 		return err
 	}
 
-	c.cache.hydrateRoomsAndSubs(roomsResp.Update, subsResp.Update)
+	removedSubs := c.cache.hydrateRoomsAndSubs(roomsResp.Update, subsResp.Update)
 	c.cache.invalidateRoomMembers()
 	c.seedUsersFromRooms(roomsResp.Update)
+
+	for _, roomID := range removedSubs {
+		_ = c.UnsubscribeRoom(ctx, roomID)
+	}
 
 	return nil
 }

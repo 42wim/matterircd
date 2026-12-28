@@ -2447,6 +2447,7 @@ func (c *Client) handleUserStatusEvent(raw json.RawMessage, emit bool) {
 
 	status := mapStatusCode(statusCode)
 	changed, updatedUser := c.cache.updateUserPresence(userID, username, status, statusText, hasStatusText)
+	c.syncMeStatus(userID, status, statusText, hasStatusText)
 
 	if updatedUser != nil {
 		c.syncMeProfile(updatedUser)
@@ -2540,14 +2541,18 @@ func (c *Client) processSyncedMessage(ctx context.Context, msg *Message, since t
 		return
 	}
 
-	isOld := !since.IsZero() && !msg.Timestamp.Time.IsZero() && msg.Timestamp.Time.Before(since)
-	if !isOld {
+	if since.IsZero() || msg.Timestamp.Time.IsZero() {
 		c.processIncomingMessage(ctx, msg)
 
 		return
 	}
 
+	isOld := msg.Timestamp.Time.Before(since)
 	if msg.Type != "" && msg.Type != "me" {
+		if !isOld {
+			c.handleSystemMessage(ctx, msg)
+		}
+
 		return
 	}
 
@@ -2563,7 +2568,22 @@ func (c *Client) processSyncedMessage(ctx context.Context, msg *Message, since t
 		return
 	}
 
+	c.deliverSyncedUnseenMessage(ctx, msg, since, isOld)
+}
+
+func (c *Client) deliverSyncedUnseenMessage(ctx context.Context, msg *Message, since time.Time, isOld bool) {
 	c.cache.seedReactions(msg.ID, msg.Reactions)
+
+	if !isOld {
+		if c.cache.consumeSent("send:" + msg.ID) {
+			return
+		}
+
+		c.prefetchThreadParent(ctx, msg.ThreadID)
+		c.handler.OnMessage(msg)
+
+		return
+	}
 
 	editedSince := msg.EditedAt != nil && !msg.EditedAt.Time.IsZero() && !msg.EditedAt.Time.Before(since)
 	if !editedSince || c.cache.consumeSent("edit:"+msg.ID+"\x00"+msg.Text) {

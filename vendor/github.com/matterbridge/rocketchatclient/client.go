@@ -201,7 +201,10 @@ func (c *Client) Logout() {
 
 		expired := c.sessionExpired.Load()
 
-		c.cancel()
+		if c.cancel != nil {
+			c.cancel()
+		}
+
 		c.wg.Wait()
 
 		if c.cache != nil {
@@ -232,6 +235,21 @@ func (c *Client) syncMeProfile(u *User) {
 
 		if u.Username != "" {
 			c.me.Username = u.Username
+		}
+	}
+	c.authMu.Unlock()
+}
+
+func (c *Client) syncMeStatus(userID, status, statusText string, hasStatusText bool) {
+	if userID == "" {
+		return
+	}
+
+	c.authMu.Lock()
+	if c.me != nil && c.me.ID == userID {
+		c.me.Status = status
+		if hasStatusText {
+			c.me.StatusText = statusText
 		}
 	}
 	c.authMu.Unlock()

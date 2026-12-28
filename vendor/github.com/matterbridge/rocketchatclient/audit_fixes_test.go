@@ -212,6 +212,7 @@ func TestRefreshRoomsAndSubsPrunesDepartedRoomsAndRoomRoles(t *testing.T) {
 				testFieldSuccess: true,
 				"update": []map[string]any{
 					{testFieldID: "R_KEEP", "name": "keep", "t": RoomTypeChannel},
+					{testFieldID: "R_PUB_LEFT", "name": "pub-left", "t": RoomTypeChannel},
 				},
 			})
 		default:
@@ -236,9 +237,20 @@ func TestRefreshRoomsAndSubsPrunesDepartedRoomsAndRoomRoles(t *testing.T) {
 		t.Fatal("expected removeSubscription to clear roomRoles")
 	}
 
-	// Re-seed departed room/sub/roles and verify full RefreshRoomsAndSubs prunes them.
+	// Re-seed departed room/sub/roles and an unsubscribed public room still listed by rooms.get.
 	c.cache.upsertSubscription(&Subscription{RoomID: "R_GONE", Name: "gone", Type: RoomTypeChannel, Open: true})
 	c.cache.setRoomRoles("R_GONE", []RoomRole{{RoomID: "R_GONE", User: UserRef{ID: "u2"}, Roles: []string{"moderator"}}})
+	c.cache.upsertSubscription(&Subscription{RoomID: "R_PUB_LEFT", Name: "pub-left", Type: RoomTypeChannel, Open: true})
+	c.cache.setRoomRoles("R_PUB_LEFT", []RoomRole{{RoomID: "R_PUB_LEFT", User: UserRef{ID: "u2"}, Roles: []string{"owner"}}})
+
+	conn := newDDPConn(nil)
+	c.setActiveConn(conn)
+	t.Cleanup(conn.close)
+
+	c.connMu.Lock()
+	c.roomDeleteSubs["R_PUB_LEFT"] = "sub-del-pub"
+	c.roomTypingSubs["R_PUB_LEFT"] = "sub-typ-pub"
+	c.connMu.Unlock()
 
 	err := c.RefreshRoomsAndSubs(t.Context())
 	if err != nil {
@@ -255,6 +267,14 @@ func TestRefreshRoomsAndSubsPrunesDepartedRoomsAndRoomRoles(t *testing.T) {
 
 	if len(c.RoomUserRoles("R_GONE", "u2")) != 0 {
 		t.Fatal("expected departed roomRoles for R_GONE pruned")
+	}
+
+	if len(c.RoomUserRoles("R_PUB_LEFT", "u2")) != 0 {
+		t.Fatal("expected roomRoles pruned for unsubscribed public room R_PUB_LEFT")
+	}
+
+	if len(conn.writeCh) != 2 {
+		t.Fatalf("expected 2 DDP unsub frames for departed room R_PUB_LEFT, got %d", len(conn.writeCh))
 	}
 
 	if !c.RoomUserHasRole("R_KEEP", "u1", "owner") {
@@ -291,11 +311,36 @@ func TestLiveUserUpdateSyncsMeAndEmitsHandler(t *testing.T) {
 		Args:      []json.RawMessage{json.RawMessage(`["u1","alice_new",1,"Working"]`)},
 	}, true)
 
-	if len(h.presences) != 1 || h.presences[0] != "u1:online" {
+	// Self user-status syncs c.Me().Status and c.Me().StatusText.
+	c.handleNotifyLogged(&ddpFields{
+		EventName: "user-status",
+		Args:      []json.RawMessage{json.RawMessage(`["uMe","me_renamed",2,"Lunch"]`)},
+	}, true)
+
+	if me = c.Me(); me == nil || me.Status != StatusAway || me.StatusText != "Lunch" {
+		t.Fatalf("expected c.Me() status synced from self user-status, got %+v", me)
+	}
+
+	// Out-of-order username swap must not delete another user's newly claimed usersByName entry.
+	c.cache.upsertUser(&User{ID: "u2", Username: "bob", Name: "Bob"})
+	c.handleNotifyLogged(&ddpFields{
+		EventName: "Users:NameChanged",
+		Args:      []json.RawMessage{json.RawMessage(`{"_id":"u2","username":"alice_new"}`)},
+	}, true)
+	c.handleNotifyLogged(&ddpFields{
+		EventName: "Users:NameChanged",
+		Args:      []json.RawMessage{json.RawMessage(`{"_id":"u1","username":"alice_final"}`)},
+	}, true)
+
+	if claimed, ok := c.UserByUsername("alice_new"); !ok || claimed.ID != "u2" {
+		t.Fatalf("expected u2 to retain alice_new in usersByName, got ok=%v user=%+v", ok, claimed)
+	}
+
+	if len(h.presences) != 2 || h.presences[0] != "u1:online" || h.presences[1] != "uMe:away" {
 		t.Fatalf("unexpected presences: %v", h.presences)
 	}
 
-	if len(h.userUpdates) != 2 || h.userUpdates[0].Name != "New Me" || h.userUpdates[1].Username != "alice_new" {
+	if len(h.userUpdates) != 4 || h.userUpdates[0].Name != "New Me" || h.userUpdates[1].Username != "alice_new" {
 		t.Fatalf("unexpected OnUserUpdate events: %+v", h.userUpdates)
 	}
 }
@@ -543,5 +588,130 @@ func TestClientLogoutIdempotentPurgesCachesAndAsyncREST(t *testing.T) {
 
 	if _, ok := c.CachedMessage(testRootID); ok {
 		t.Fatal("expected msgCache purged on Logout")
+	}
+}
+
+func TestProcessSyncedMessageDeliversDisconnectWindowMessages(t *testing.T) {
+	h := &recordingHandler{}
+	c := newUnitClient(t, "https://chat.example.com", h)
+	since := time.Now().UTC().Truncate(time.Second).Add(-2 * time.Minute)
+
+	// 1. Missed disconnect-window message that already got a reaction >5s later must still emit OnMessage.
+	reacted := &Message{
+		ID:        "syncReact12345678",
+		RoomID:    testRoomID,
+		Text:      "missed with reaction",
+		Timestamp: Timestamp{Time: since.Add(30 * time.Second)},
+		UpdatedAt: Timestamp{Time: since.Add(60 * time.Second)},
+		User:      UserRef{ID: "u1", Username: testUserAlice},
+		Reactions: map[string]ReactionSet{":+1:": {Usernames: []string{testUserBob}}},
+	}
+	c.processSyncedMessage(t.Context(), reacted, since)
+
+	// 2. Missed disconnect-window message that already got a thread reply must still emit OnMessage.
+	threaded := &Message{
+		ID:          "syncThread1234567",
+		RoomID:      testRoomID,
+		Text:        "missed with reply",
+		Timestamp:   Timestamp{Time: since.Add(40 * time.Second)},
+		UpdatedAt:   Timestamp{Time: since.Add(70 * time.Second)},
+		ThreadCount: 2,
+		User:        UserRef{ID: "u1", Username: testUserAlice},
+	}
+	c.processSyncedMessage(t.Context(), threaded, since)
+
+	// 3. Missed disconnect-window message edited and later reacted must still emit OnMessage.
+	editTS := Timestamp{Time: since.Add(45 * time.Second)}
+	editedReacted := &Message{
+		ID:        "syncEdReact123456",
+		RoomID:    testRoomID,
+		Text:      "missed edited then reacted",
+		Timestamp: Timestamp{Time: since.Add(42 * time.Second)},
+		EditedAt:  &editTS,
+		UpdatedAt: Timestamp{Time: since.Add(80 * time.Second)},
+		User:      UserRef{ID: "u1", Username: testUserAlice},
+		Reactions: map[string]ReactionSet{":heart:": {Usernames: []string{testUserBob}}},
+	}
+	c.processSyncedMessage(t.Context(), editedReacted, since)
+
+	// 4. Own sent message echo in disconnect window is still suppressed.
+	c.cache.markSent("send:syncOwn1234567890")
+	c.processSyncedMessage(t.Context(), &Message{
+		ID:        "syncOwn1234567890",
+		RoomID:    testRoomID,
+		Text:      "my own",
+		Timestamp: Timestamp{Time: since.Add(50 * time.Second)},
+		User:      UserRef{ID: "uMe", Username: "me"},
+	}, since)
+
+	// 5. Pre-disconnect old message edited during disconnect emits OnEdit; older edit does not.
+	recentEdit := Timestamp{Time: since.Add(55 * time.Second)}
+	c.processSyncedMessage(t.Context(), &Message{
+		ID:        "oldSyncEdit123456",
+		RoomID:    testRoomID,
+		Text:      "edited while offline",
+		Timestamp: Timestamp{Time: since.Add(-time.Hour)},
+		EditedAt:  &recentEdit,
+		UpdatedAt: Timestamp{Time: since.Add(90 * time.Second)},
+		User:      UserRef{ID: "u1", Username: testUserAlice},
+	}, since)
+
+	staleEdit := Timestamp{Time: since.Add(-30 * time.Minute)}
+	c.processSyncedMessage(t.Context(), &Message{
+		ID:        "oldStaleEdit12345",
+		RoomID:    testRoomID,
+		Text:      "old edit reacted while offline",
+		Timestamp: Timestamp{Time: since.Add(-time.Hour)},
+		EditedAt:  &staleEdit,
+		UpdatedAt: Timestamp{Time: since.Add(90 * time.Second)},
+		User:      UserRef{ID: "u1", Username: testUserAlice},
+	}, since)
+
+	if len(h.messages) != 3 {
+		t.Fatalf("expected 3 disconnect-window OnMessage deliveries, got %d: %+v", len(h.messages), h.messages)
+	}
+
+	if len(h.edits) != 1 || h.edits[0].ID != "oldSyncEdit123456" {
+		t.Fatalf("expected 1 OnEdit for oldSyncEdit123456, got %+v", h.edits)
+	}
+}
+
+func TestClientLogoutSkipsRESTForTokenAndExpiredSessions(t *testing.T) {
+	var logoutCalls atomic.Int32
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v1/logout" {
+			logoutCalls.Add(1)
+			writeJSONResponse(t, w, http.StatusOK, map[string]any{testFieldSuccess: true})
+
+			return
+		}
+
+		http.NotFound(w, r)
+	}))
+	t.Cleanup(srv.Close)
+
+	tokenClient := newUnitClient(t, srv.URL, nil)
+	tokenClient.tokenLogin = true
+	tokenClient.cache.upsertUser(&User{ID: "u1", Username: testUserAlice})
+	tokenClient.Logout()
+
+	expiredClient := newUnitClient(t, srv.URL, nil)
+	expiredClient.sessionExpired.Store(true)
+	expiredClient.cache.upsertUser(&User{ID: "u1", Username: testUserAlice})
+	expiredClient.Logout()
+
+	// Defensive Logout on zero-value cancel must not panic.
+	nilCancel := &Client{}
+	nilCancel.Logout()
+
+	time.Sleep(30 * time.Millisecond)
+
+	if logoutCalls.Load() != 0 {
+		t.Fatalf("expected 0 /api/v1/logout calls for token/expired sessions, got %d", logoutCalls.Load())
+	}
+
+	if tokenClient.UserCount() != 0 || expiredClient.UserCount() != 0 {
+		t.Fatalf("expected caches purged for token (%d) and expired (%d) clients", tokenClient.UserCount(), expiredClient.UserCount())
 	}
 }
