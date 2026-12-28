@@ -118,6 +118,7 @@ type Client struct {
 	cookieRotateWarned      atomic.Bool
 	consecutiveAuthFailures atomic.Int32
 	lastWsActivity          atomic.Int64
+	disconnectedAt          atomic.Int64
 	apiReqSeq               atomic.Int64
 
 	// Lock ordering: reauthMu -> authMu. Never hold authMu or Client.RWMutex across I/O.
@@ -178,6 +179,7 @@ func New(cred Credentials) *Client {
 		cred:               cred,
 		Users:              newUsersCache(),
 		MessageChan:        make(chan *Message, messageChanCap),
+		CacheClearCutoff:   15 * time.Minute,
 		UserAgent:          defaultUserAgent,
 		postCache:          postCache,
 		reactionCache:      reactionCache,
@@ -297,6 +299,61 @@ func (c *Client) Reconnect() {
 	c.cancelActiveStream()
 }
 
+// SetForceSyncOnReconnect updates ForceSyncOnReconnect safely for concurrent readers.
+func (c *Client) SetForceSyncOnReconnect(enabled bool) {
+	c.Lock()
+	c.ForceSyncOnReconnect = enabled
+	c.Unlock()
+}
+
+func (c *Client) forceSyncOnReconnect() bool {
+	c.RLock()
+	enabled := c.ForceSyncOnReconnect
+	c.RUnlock()
+
+	return enabled
+}
+
+// SetCacheClearCutoff updates CacheClearCutoff safely for concurrent readers.
+func (c *Client) SetCacheClearCutoff(cutoff time.Duration) {
+	c.Lock()
+	c.CacheClearCutoff = cutoff
+	c.Unlock()
+}
+
+func (c *Client) cacheClearCutoff() time.Duration {
+	c.RLock()
+	cutoff := c.CacheClearCutoff
+	c.RUnlock()
+
+	if cutoff < 0 {
+		return 0
+	}
+
+	return cutoff
+}
+
+// SetPollFallback updates PollFallback safely for concurrent readers and
+// restarts the active transport loop if the mode changed.
+func (c *Client) SetPollFallback(enabled bool) {
+	c.Lock()
+	changed := c.PollFallback != enabled
+	c.PollFallback = enabled
+	c.Unlock()
+
+	if changed {
+		c.cancelActiveStream()
+	}
+}
+
+func (c *Client) pollFallback() bool {
+	c.RLock()
+	enabled := c.PollFallback
+	c.RUnlock()
+
+	return enabled
+}
+
 // Me returns a copy of the currently authenticated user profile, or nil before login.
 func (c *Client) Me() *User {
 	c.RLock()
@@ -330,6 +387,7 @@ func (c *Client) Login(ctx context.Context) error {
 	c.disconnectNotified.Store(false)
 	c.cookieRotateWarned.Store(false)
 	c.consecutiveAuthFailures.Store(0)
+	c.disconnectedAt.Store(0)
 	c.initHTTPClients()
 
 	loginCtx, cancel := context.WithCancel(ctx)
@@ -403,6 +461,7 @@ func (c *Client) logAccountIdentity() {
 func (c *Client) Logout(_ context.Context) error {
 	c.aborted.Store(true)
 	c.connected.Store(false)
+	c.wsConnected.Store(false)
 
 	c.Lock()
 	cancel := c.loginCancel

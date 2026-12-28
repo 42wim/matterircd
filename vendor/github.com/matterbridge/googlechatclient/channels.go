@@ -450,6 +450,10 @@ func (c *Client) storeSyncedSpaceMembers(convID string, members, admins []string
 			conv.Members = dedupStrings(members)
 			conv.Admins = dedupStrings(admins)
 			c.storeConversationLocked(conv)
+
+			if len(conv.Admins) == 0 {
+				delete(c.Users.channelAdmins, convID)
+			}
 		}
 
 		if c.Users.membersSynced == nil {
@@ -458,6 +462,63 @@ func (c *Client) storeSyncedSpaceMembers(convID string, members, admins []string
 
 		c.Users.membersSynced[convID] = struct{}{}
 	}
+}
+
+func (c *Client) invalidateMembersSynced() {
+	c.Users.mu.Lock()
+	clear(c.Users.membersSynced)
+	c.Users.mu.Unlock()
+}
+
+func (c *Client) deleteConversationLocal(convID string) *Conversation {
+	if convID == "" {
+		return nil
+	}
+
+	c.Users.mu.Lock()
+	defer c.Users.mu.Unlock()
+
+	prev := cloneConversation(c.Users.conversations[convID])
+	delete(c.Users.conversations, convID)
+	delete(c.Users.dmGroupIDs, convID)
+	delete(c.Users.joinedChannels, convID)
+	delete(c.Users.membersSynced, convID)
+	delete(c.Users.channelMembers, convID)
+	delete(c.Users.channelAdmins, convID)
+	delete(c.Users.channelLastViewedAt, convID)
+
+	return prev
+}
+
+func (c *Client) setConversationHiddenLocal(convID string, hidden bool) (*Conversation, bool) {
+	if convID == "" {
+		return nil, false
+	}
+
+	c.Users.mu.Lock()
+	defer c.Users.mu.Unlock()
+
+	conv := c.Users.conversations[convID]
+	if conv == nil {
+		if hidden {
+			delete(c.Users.joinedChannels, convID)
+			delete(c.Users.membersSynced, convID)
+		}
+
+		return nil, false
+	}
+
+	changed := conv.IsHidden != hidden
+	conv.IsHidden = hidden
+
+	if hidden {
+		delete(c.Users.joinedChannels, convID)
+		delete(c.Users.membersSynced, convID)
+	} else if isConversationSelfJoined(conv) {
+		c.Users.joinedChannels[convID] = struct{}{}
+	}
+
+	return cloneConversation(conv), changed
 }
 
 func (c *Client) upsertWorldItem(item *protoWorldItem) *Conversation {
@@ -776,6 +837,7 @@ func (c *Client) storeConversationLocked(conv *Conversation) {
 		c.Users.joinedChannels[cp.ID] = struct{}{}
 	} else {
 		delete(c.Users.joinedChannels, cp.ID)
+		delete(c.Users.membersSynced, cp.ID)
 	}
 
 	if cp.LastViewedAt > c.Users.channelLastViewedAt[cp.ID] {
@@ -850,6 +912,17 @@ func (c *Client) allGroupRefs() []protoGroupRef {
 	}
 
 	return refs
+}
+
+// CacheChannel inserts or updates a conversation in the local cache.
+func (c *Client) CacheChannel(conv *Conversation) {
+	if conv == nil || conv.ID == "" {
+		return
+	}
+
+	c.Users.mu.Lock()
+	c.storeConversationLocked(conv)
+	c.Users.mu.Unlock()
 }
 
 // GetChannels returns copies of all cached Spaces and DMs.

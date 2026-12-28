@@ -620,3 +620,476 @@ func TestEmitIncomingChatMessageUnhidesAndSubscribes(t *testing.T) {
 	default:
 	}
 }
+
+func expectNextMessage(t *testing.T, ch <-chan *Message, wantType string) *Message {
+	select {
+	case msg := <-ch:
+		if msg == nil || msg.Type != wantType {
+			t.Fatalf("got message %+v, want type %q", msg, wantType)
+		}
+
+		return msg
+	default:
+		t.Fatalf("expected %s event", wantType)
+
+		return nil
+	}
+}
+
+func expectNoMessage(t *testing.T, ch <-chan *Message) {
+	select {
+	case msg := <-ch:
+		t.Fatalf("unexpected message %+v", msg)
+	default:
+	}
+}
+
+func TestHandleMessageDeletedBodyRecoversCacheAndEvicts(t *testing.T) {
+	c := New(Credentials{})
+	c.cachePost(&ChatMessage{
+		ID:             "reply-1",
+		TopicID:        "topic-1",
+		RootMessageID:  "topic-1",
+		ConversationID: "space/AAA",
+		FromID:         "u-alice",
+		DisplayName:    "Alice",
+		ContentText:    "hello reply",
+		CreateAt:       1700000000000,
+		Reactions: map[string][]ReactionUser{
+			"👍": {{UserID: "u-bob", Time: 1700000001000}},
+		},
+	})
+
+	ev := &protoEvent{
+		Group:      protoGroupRef{ID: "space/AAA"},
+		Type:       protoEventMessageDeleted,
+		RevisionTs: 1700000005000000,
+	}
+	body := &protoEventBody{
+		EventType:      protoEventMessageDeleted,
+		DeletedGroup:   protoGroupRef{ID: "space/AAA"},
+		DeletedTopicID: "topic-1",
+		DeletedMsgID:   "reply-1",
+	}
+
+	c.handleProtoEventBody(ev, body, nil)
+
+	msg := expectNextMessage(t, c.MessageChan, EventPostDeleted)
+	if msg.Post == nil {
+		t.Fatal("expected non-nil deleted Post")
+	}
+
+	if msg.Post.FromID != "u-alice" || msg.Post.DisplayName != "Alice" || msg.Post.ContentText != "hello reply" {
+		t.Fatalf("expected cached author/content, got %+v", msg.Post)
+	}
+
+	if msg.Post.RootMessageID != "topic-1" || msg.Post.TopicID != "topic-1" {
+		t.Fatalf("expected RootMessageID/TopicID topic-1, got %+v", msg.Post)
+	}
+
+	if msg.Post.CreateAt != 1700000000000 || msg.Post.DeleteAt != 1700000005000 || msg.Timestamp.UnixMilli() != 1700000005000 {
+		t.Fatalf("unexpected timestamps CreateAt=%d DeleteAt=%d EventTs=%v", msg.Post.CreateAt, msg.Post.DeleteAt, msg.Timestamp)
+	}
+
+	if c.GetCachedPost("reply-1") != nil || c.reactionCache.Contains("reply-1") {
+		t.Fatal("expected postCache and reactionCache entries to be evicted on delete")
+	}
+}
+
+func TestHandleMessageDeletedBodyTombstoneAndFallbacks(t *testing.T) {
+	c := New(Credentials{})
+
+	ev := &protoEvent{
+		Group: protoGroupRef{ID: "space/AAA"},
+		Type:  protoEventMessageDeleted,
+	}
+	body := &protoEventBody{
+		EventType:      protoEventMessageDeleted,
+		DeletedGroup:   protoGroupRef{ID: "space/AAA"},
+		DeletedTopicID: "topic-2",
+		DeletedMsgID:   "reply-2",
+		Tombstone: &protoMessage{
+			Group:          protoGroupRef{ID: "space/AAA"},
+			TopicID:        "topic-2",
+			MessageID:      "reply-2",
+			Creator:        &protoUser{ID: "u-bob", Name: "Bob"},
+			CreateTimeUsec: 1700000010000000,
+			DeleteTimeUsec: 1700000020000000,
+		},
+	}
+
+	c.handleProtoEventBody(ev, body, nil)
+
+	msg := expectNextMessage(t, c.MessageChan, EventPostDeleted)
+	if msg.Post == nil || msg.Post.FromID != "u-bob" || msg.Post.DisplayName != "Bob" || msg.Post.RootMessageID != "topic-2" {
+		t.Fatalf("expected tombstone metadata, got %+v", msg.Post)
+	}
+
+	if msg.Post.CreateAt != 1700000010000 || msg.Post.DeleteAt != 1700000020000 {
+		t.Fatalf("unexpected tombstone timestamps CreateAt=%d DeleteAt=%d", msg.Post.CreateAt, msg.Post.DeleteAt)
+	}
+
+	// When neither cache, tombstone, nor revision timestamp is present, CreateAt still falls back to DeleteAt (> 0).
+	c.handleProtoEventBody(&protoEvent{Group: protoGroupRef{ID: "space/AAA"}, Type: protoEventMessageDeleted}, &protoEventBody{
+		EventType:    protoEventMessageDeleted,
+		DeletedMsgID: "bare-del-1",
+	}, nil)
+
+	bare := expectNextMessage(t, c.MessageChan, EventPostDeleted)
+	if bare.Post == nil || bare.Post.CreateAt <= 0 || bare.Post.DeleteAt <= 0 || bare.Post.CreateAt != bare.Post.DeleteAt {
+		t.Fatalf("expected non-zero CreateAt == DeleteAt fallback, got %+v", bare.Post)
+	}
+}
+
+func TestDeleteMessageEvictsPostAndReactionCaches(t *testing.T) {
+	c := newAuditTestClient(func(req *http.Request) (*http.Response, error) {
+		if req.URL.Path != "/api/delete_message" {
+			t.Fatalf("unexpected RPC path %q", req.URL.Path)
+		}
+
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     make(http.Header),
+			Body:       io.NopCloser(bytes.NewReader(nil)),
+		}, nil
+	})
+	c.cachePost(&ChatMessage{
+		ID:             "del-rpc-1",
+		TopicID:        "del-rpc-1",
+		ConversationID: "space/AAA",
+		Reactions: map[string][]ReactionUser{
+			"🔥": {{UserID: "u-1", Time: 1000}},
+		},
+	})
+
+	err := c.DeleteMessage(t.Context(), "space/AAA", "del-rpc-1", "del-rpc-1")
+	if err != nil {
+		t.Fatalf("DeleteMessage failed: %v", err)
+	}
+
+	if c.GetCachedPost("del-rpc-1") != nil || c.reactionCache.Contains("del-rpc-1") {
+		t.Fatal("expected DeleteMessage to evict postCache and reactionCache")
+	}
+}
+
+func TestHandleGroupDeletedAndGroupUpdatedHide(t *testing.T) {
+	c := New(Credentials{})
+	c.User = &User{ID: "me-1", DisplayName: "Me"}
+
+	c.CacheChannel(&Conversation{
+		ID:              "space/AAA",
+		Type:            ConversationSpace,
+		DisplayName:     "General",
+		Members:         []string{"me-1", "u-alice"},
+		Admins:          []string{"me-1"},
+		MembershipState: protoMembershipJoined,
+	})
+	c.Users.mu.Lock()
+	c.Users.membersSynced["space/AAA"] = struct{}{}
+	c.Users.mu.Unlock()
+	c.CacheChannel(&Conversation{
+		ID:              "space/CCC",
+		Type:            ConversationSpace,
+		DisplayName:     "To Hide",
+		Members:         []string{"me-1"},
+		MembershipState: protoMembershipJoined,
+	})
+
+	// 1. GroupDeleted removes the Space from all caches and emits EventChannelDelete.
+	c.handleProtoEventBody(&protoEvent{Type: protoEventGroupDeleted, UserID: "u-admin"}, &protoEventBody{
+		EventType:     protoEventGroupDeleted,
+		DeletedGroups: []protoGroupRef{{ID: "space/AAA"}},
+	}, nil)
+
+	delMsg := expectNextMessage(t, c.MessageChan, EventChannelDelete)
+	if delMsg.Channel != "space/AAA" {
+		t.Fatalf("unexpected delete channel %q", delMsg.Channel)
+	}
+
+	if c.GetChannel("space/AAA") != nil || c.IsChannelMember("space/AAA", "me-1") || c.IsChannelAdmin("space/AAA", "me-1") {
+		t.Fatal("expected deleted space to be purged from client caches")
+	}
+
+	// 2. GroupUpdated transitioning a visible Space to hidden emits EventChannelDelete.
+	c.handleProtoEventBody(&protoEvent{Type: protoEventGroupUpdated}, &protoEventBody{
+		EventType: protoEventGroupUpdated,
+		GroupUpdated: &protoGroup{
+			Group:        protoGroupRef{ID: "space/CCC"},
+			Name:         "To Hide",
+			SortTimeUsec: 1000,
+			ReadState: &protoGroupReadState{
+				HideTimeUsec: 2000,
+			},
+		},
+	}, nil)
+
+	hideMsg := expectNextMessage(t, c.MessageChan, EventChannelDelete)
+	if hideMsg.Channel != "space/CCC" {
+		t.Fatalf("unexpected hidden GroupUpdated channel %q", hideMsg.Channel)
+	}
+}
+
+func TestHandleGroupHideChangedEvents(t *testing.T) {
+	c := New(Credentials{})
+	c.User = &User{ID: "me-1", DisplayName: "Me"}
+
+	c.CacheChannel(&Conversation{
+		ID:              "dm/BBB",
+		IsDMGroup:       true,
+		Type:            ConversationDM,
+		Members:         []string{"me-1", "u-alice"},
+		MembershipState: protoMembershipJoined,
+	})
+
+	// 1. GroupHideChanged(hidden=true) marks hidden, removes membership, emits EventChannelDelete once.
+	c.handleProtoEventBody(&protoEvent{Type: protoEventGroupHideChanged}, &protoEventBody{
+		EventType:   protoEventGroupHideChanged,
+		HiddenGroup: protoGroupRef{ID: "dm/BBB", IsDM: true},
+		Hidden:      true,
+	}, nil)
+
+	hideMsg := expectNextMessage(t, c.MessageChan, EventChannelDelete)
+	if hideMsg.Channel != "dm/BBB" {
+		t.Fatalf("unexpected hide channel %q", hideMsg.Channel)
+	}
+
+	conv := c.GetChannel("dm/BBB")
+	if conv == nil || !conv.IsHidden || c.IsChannelMember("dm/BBB", "me-1") {
+		t.Fatalf("expected hidden DM to remain marked hidden and not joined, got %+v", conv)
+	}
+
+	// Duplicate hide emits no duplicate EventChannelDelete.
+	c.handleProtoEventBody(&protoEvent{Type: protoEventGroupHideChanged}, &protoEventBody{
+		EventType:   protoEventGroupHideChanged,
+		HiddenGroup: protoGroupRef{ID: "dm/BBB", IsDM: true},
+		Hidden:      true,
+	}, nil)
+	expectNoMessage(t, c.MessageChan)
+
+	// 2. GroupHideChanged(hidden=false) unhides and emits EventConversationUpdate.
+	c.handleProtoEventBody(&protoEvent{Type: protoEventGroupHideChanged}, &protoEventBody{
+		EventType:   protoEventGroupHideChanged,
+		HiddenGroup: protoGroupRef{ID: "dm/BBB", IsDM: true},
+		Hidden:      false,
+	}, nil)
+
+	unhideMsg := expectNextMessage(t, c.MessageChan, EventConversationUpdate)
+	if unhideMsg.Channel != "dm/BBB" || !c.IsChannelMember("dm/BBB", "me-1") {
+		t.Fatalf("expected unhidden DM to rejoin and emit conversation_update, got %+v", unhideMsg)
+	}
+}
+
+func TestReconnectForceSyncInvalidatesMembersSynced(t *testing.T) {
+	c := newAuditTestClient(func(req *http.Request) (*http.Response, error) {
+		if req.URL.Path == "/api/paginated_world" {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     make(http.Header),
+				Body:       io.NopCloser(bytes.NewReader(nil)),
+			}, nil
+		}
+
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     make(http.Header),
+			Body:       io.NopCloser(bytes.NewReader(nil)),
+		}, nil
+	})
+
+	c.Users.mu.Lock()
+	c.storeConversationLocked(&Conversation{
+		ID:              "space/AAA",
+		Type:            ConversationSpace,
+		DisplayName:     "General",
+		Members:         []string{"u-1"},
+		MembershipState: protoMembershipJoined,
+	})
+	c.Users.membersSynced["space/AAA"] = struct{}{}
+	c.Users.mu.Unlock()
+
+	// Offline longer than cutoff, but ForceSyncOnReconnect is false -> preserve cache.
+	c.SetCacheClearCutoff(10 * time.Minute)
+	c.SetForceSyncOnReconnect(false)
+	c.disconnectedAt.Store(time.Now().Add(-20 * time.Minute).UnixNano())
+
+	if c.flushChannelMemberCacheOnReconnect() {
+		t.Fatal("expected flush to be skipped when ForceSyncOnReconnect is false")
+	}
+
+	if _, ready := c.cachedSyncedMembers("space/AAA"); !ready {
+		t.Fatal("expected membersSynced to remain populated when ForceSyncOnReconnect is false")
+	}
+
+	// ForceSyncOnReconnect is true, but offline duration < cutoff -> preserve cache.
+	c.SetForceSyncOnReconnect(true)
+	c.disconnectedAt.Store(time.Now().Add(-2 * time.Minute).UnixNano())
+
+	if c.flushChannelMemberCacheOnReconnect() {
+		t.Fatal("expected flush to be skipped when offline duration is below CacheClearCutoff")
+	}
+
+	if _, ready := c.cachedSyncedMembers("space/AAA"); !ready {
+		t.Fatal("expected membersSynced to remain populated below cutoff")
+	}
+
+	// ForceSyncOnReconnect is true and offline duration >= cutoff -> resyncAfterReconnect flushes membersSynced and clears disconnectedAt.
+	c.disconnectedAt.Store(time.Now().Add(-20 * time.Minute).UnixNano())
+
+	sess := &webChannelSession{sid: "SID-RECONNECT", subscribed: make(map[string]struct{})}
+	c.setActiveSession(sess)
+
+	c.resyncAfterReconnect(t.Context(), sess)
+
+	if _, ready := c.cachedSyncedMembers("space/AAA"); ready {
+		t.Fatal("expected membersSynced to be invalidated after heavy reconnect")
+	}
+
+	if c.disconnectedAt.Load() != 0 {
+		t.Fatalf("expected disconnectedAt to reset after successful reconnect resync, got %d", c.disconnectedAt.Load())
+	}
+
+	// Thread-safe runtime setters under concurrent reads.
+	var wg sync.WaitGroup
+
+	for range 8 {
+		wg.Go(func() {
+			c.SetForceSyncOnReconnect(true)
+			_ = c.forceSyncOnReconnect()
+			c.SetCacheClearCutoff(5 * time.Minute)
+			_ = c.cacheClearCutoff()
+			c.SetPollFallback(true)
+			_ = c.pollFallback()
+		})
+	}
+
+	wg.Wait()
+}
+
+func TestWsPingConcurrentWithSetPollFallback(t *testing.T) {
+	c := newAuditTestClient(func(*http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     make(http.Header),
+			Body:       io.NopCloser(bytes.NewReader(nil)),
+		}, nil
+	})
+	c.wsConnected.Store(true)
+
+	var canceled atomic.Int32
+
+	c.setActiveStreamCancel(func() {
+		canceled.Add(1)
+	})
+
+	var wg sync.WaitGroup
+
+	for i := range 8 {
+		wg.Go(func() {
+			for j := range 25 {
+				c.SetPollFallback((i+j)%2 == 0)
+				_ = c.WsPing(t.Context())
+			}
+		})
+	}
+
+	wg.Wait()
+
+	if canceled.Load() == 0 {
+		t.Fatal("expected SetPollFallback mode toggle to trigger stream cancel")
+	}
+}
+
+func TestHandleMessageDeletedBodyAdminDeleteAndCrossConvIsolation(t *testing.T) {
+	c := New(Credentials{})
+	c.cachePost(&ChatMessage{
+		ID:             "peer-msg-1",
+		TopicID:        "topic-1",
+		ConversationID: "space/AAA",
+		FromID:         "u-alice",
+		DisplayName:    "Alice",
+		ContentText:    "alice text",
+		CreateAt:       1700000000000,
+	})
+	c.cachePost(&ChatMessage{
+		ID:             "other-conv-msg",
+		TopicID:        "other-conv-msg",
+		ConversationID: "space/BBB",
+		FromID:         "u-bob",
+		DisplayName:    "Bob",
+		ContentText:    "bob text",
+		CreateAt:       1700000000000,
+	})
+
+	// Admin deletes Alice's message: DisplayName must NOT mix Alice onto u-admin.
+	c.handleProtoEventBody(&protoEvent{
+		Group:  protoGroupRef{ID: "space/AAA"},
+		Type:   protoEventMessageDeleted,
+		UserID: "u-admin",
+	}, &protoEventBody{
+		EventType:      protoEventMessageDeleted,
+		DeletedGroup:   protoGroupRef{ID: "space/AAA"},
+		DeletedTopicID: "topic-1",
+		DeletedMsgID:   "peer-msg-1",
+	}, nil)
+
+	msg := expectNextMessage(t, c.MessageChan, EventPostDeleted)
+	if msg.Post == nil || msg.Post.FromID != "u-admin" || msg.Post.DisplayName != "" {
+		t.Fatalf("expected FromID=u-admin with empty DisplayName, got %+v", msg.Post)
+	}
+
+	if msg.Post.ContentText != "alice text" {
+		t.Fatalf("expected recovered ContentText, got %q", msg.Post.ContentText)
+	}
+
+	// Delete event targeting space/AAA for an ID cached under space/BBB must not evict space/BBB's cached post.
+	c.handleProtoEventBody(&protoEvent{
+		Group: protoGroupRef{ID: "space/AAA"},
+		Type:  protoEventMessageDeleted,
+	}, &protoEventBody{
+		EventType:    protoEventMessageDeleted,
+		DeletedGroup: protoGroupRef{ID: "space/AAA"},
+		DeletedMsgID: "other-conv-msg",
+	}, nil)
+
+	_ = expectNextMessage(t, c.MessageChan, EventPostDeleted)
+
+	if c.GetCachedPost("other-conv-msg") == nil {
+		t.Fatal("expected cross-conversation postCache entry to remain intact")
+	}
+}
+
+func TestHandleGroupUpdatedNotAMemberEmitsChannelDeleteAndClearsMembersSynced(t *testing.T) {
+	c := New(Credentials{})
+	c.User = &User{ID: "me-1", DisplayName: "Me"}
+
+	c.CacheChannel(&Conversation{
+		ID:              "space/KICK",
+		Type:            ConversationSpace,
+		DisplayName:     "Kicked Space",
+		Members:         []string{"me-1"},
+		MembershipState: protoMembershipJoined,
+	})
+	c.Users.mu.Lock()
+	c.Users.membersSynced["space/KICK"] = struct{}{}
+	c.Users.mu.Unlock()
+
+	c.handleProtoEventBody(&protoEvent{Type: protoEventGroupUpdated}, &protoEventBody{
+		EventType: protoEventGroupUpdated,
+		GroupUpdated: &protoGroup{
+			Group: protoGroupRef{ID: "space/KICK"},
+			Name:  "Kicked Space",
+			ReadState: &protoGroupReadState{
+				MembershipState: protoMembershipNotAMember,
+			},
+		},
+	}, nil)
+
+	delMsg := expectNextMessage(t, c.MessageChan, EventChannelDelete)
+	if delMsg.Channel != "space/KICK" {
+		t.Fatalf("unexpected channel_delete channel %q", delMsg.Channel)
+	}
+
+	if _, ready := c.cachedSyncedMembers("space/KICK"); ready {
+		t.Fatal("expected membersSynced to be cleared when self is no longer a member")
+	}
+}

@@ -21,7 +21,8 @@ import (
 var googleChatBroadcastMentionRegexp = regexp.MustCompile(`(?i)(?:^|\s)@(?:all|channel|here|everyone)\b`)
 
 const (
-	systemUser = "system"
+	systemUser       = "system"
+	eventPostDeleted = "post_deleted"
 
 	channelTypeDirect = "D"
 	channelTypePublic = "O"
@@ -39,6 +40,10 @@ const (
 
 func (g *GoogleChat) handleGoogleChat() {
 	for {
+		if g.loggedOut.Load() {
+			return
+		}
+
 		select {
 		case <-g.done:
 			return
@@ -47,7 +52,7 @@ func (g *GoogleChat) handleGoogleChat() {
 				return
 			}
 
-			if msg == nil {
+			if msg == nil || g.loggedOut.Load() {
 				continue
 			}
 
@@ -78,6 +83,8 @@ func (g *GoogleChat) dispatchClientMessage(msg *googlechatclient.Message) {
 		g.handleMemberChange(msg, false)
 	case googlechatclient.EventConversationUpdate:
 		g.handleConversationUpdate(msg)
+	case googlechatclient.EventChannelDelete:
+		g.handleChannelDelete(msg)
 	case googlechatclient.EventPresenceChange:
 		g.handlePresenceChange(msg)
 	case googlechatclient.EventConnected:
@@ -88,19 +95,37 @@ func (g *GoogleChat) dispatchClientMessage(msg *googlechatclient.Message) {
 }
 
 func (g *GoogleChat) handleConnected() {
-	g.connected.Store(!g.loggedOut.Load() && g.ctx.Err() == nil && !g.authExpired.Load())
+	if g.loggedOut.Load() || g.ctx.Err() != nil || g.authExpired.Load() {
+		g.connected.Store(false)
+
+		return
+	}
+
+	if g.gc != nil && !g.gc.WsConnected() {
+		return
+	}
+
+	g.connected.Store(true)
 }
 
 func (g *GoogleChat) handleDisconnected(err error) {
 	if errors.Is(err, googlechatclient.ErrAuthExpired) {
 		g.authExpired.Store(true)
 		g.connected.Store(false)
+	} else if g.gc == nil || !g.gc.WsConnected() {
+		g.connected.Store(false)
 	}
 
-	logger.Debugf("WebChannel disconnected: %v", err)
+	if logger != nil {
+		logger.Debugf("WebChannel disconnected: %v", err)
+	}
 }
 
 func (g *GoogleChat) sendEvent(ev *bridge.Event) {
+	if g.eventChan == nil || g.loggedOut.Load() {
+		return
+	}
+
 	select {
 	case g.eventChan <- ev:
 	case <-g.done:
@@ -147,8 +172,37 @@ func (g *GoogleChat) handlePostEdited(msg *googlechatclient.Message) {
 		return
 	}
 
+	encodedID := encodeGoogleChatID(post.ID)
+	g.updateLastSentIfPresent(encodedID, post.ContentText)
+
+	if post.RootMessageID == "" && g.msgParentCache != nil {
+		if cached, ok := g.msgParentCache.Get(encodedID); ok && cached.RootID != "" && cached.RootID != encodedID {
+			cp := *post
+			cp.RootMessageID = cached.RootID
+			post = &cp
+		}
+	}
+
 	rc := g.cfg.Current()
 	if rc.GoogleChat.DisableShowOwnModified && g.isOwnUserID(post.FromID) {
+		isDM := g.isDMConversation(post.ConversationID)
+		g.rememberMessageMeta(post.ID, post.ConversationID, cmp.Or(post.TopicID, post.RootMessageID), isDM)
+
+		parentID := ""
+		if post.RootMessageID != "" {
+			parentID = encodeGoogleChatID(post.RootMessageID)
+			g.rememberMessageMeta(post.RootMessageID, post.ConversationID, post.RootMessageID, isDM)
+		}
+
+		sender := g.GetMe()
+		if sender == nil {
+			sender = g.resolveUserInfo(g.ctx, post.FromID, post.DisplayName)
+		}
+
+		if sender != nil {
+			g.cachePostContext(encodedID, parentID, sender, post.ContentText, rc.GoogleChat.ShortenRepliesTo)
+		}
+
 		return
 	}
 
@@ -166,31 +220,37 @@ func (g *GoogleChat) handlePostDeleted(msg *googlechatclient.Message) {
 		return
 	}
 
-	g.ensureConversationSynced(g.ctx, post.ConversationID)
-
 	encodedID := encodeGoogleChatID(post.ID)
-	if cached, ok := g.msgParentCache.Get(encodedID); ok {
-		post = enrichDeletedPost(post, cached)
-	}
+	g.removeLastSent(encodedID)
+	g.removeMessageMeta(post.ID)
 
-	g.msgParentCache.Remove(encodedID)
+	if g.msgParentCache != nil {
+		if cached, ok := g.msgParentCache.Get(encodedID); ok {
+			post = enrichDeletedPost(post, encodedID, cached)
+		}
+
+		g.msgParentCache.Remove(encodedID)
+	}
 
 	rc := g.cfg.Current()
 	if rc.GoogleChat.DisableShowOwnModified && g.isOwnUserID(post.FromID) {
 		return
 	}
 
-	ev := g.chatMessageToEvent(g.ctx, post, "post_deleted")
+	g.ensureConversationSynced(g.ctx, post.ConversationID)
+
+	ev := g.chatMessageToEvent(g.ctx, post, eventPostDeleted)
 	if ev != nil {
 		g.sendEvent(ev)
 	}
 }
 
-func enrichDeletedPost(post *googlechatclient.ChatMessage, cached CachedPost) *googlechatclient.ChatMessage {
+func enrichDeletedPost(post *googlechatclient.ChatMessage, encodedID string, cached CachedPost) *googlechatclient.ChatMessage {
 	needText := post.ContentText == "" && cached.ReplyMsg != ""
 	needAuthor := post.FromID == "" && cached.ParentUser != nil && cached.ParentUser.User != ""
+	needRoot := post.RootMessageID == "" && cached.RootID != "" && cached.RootID != encodedID
 
-	if !needText && !needAuthor {
+	if !needText && !needAuthor && !needRoot {
 		return post
 	}
 
@@ -204,6 +264,10 @@ func enrichDeletedPost(post *googlechatclient.ChatMessage, cached CachedPost) *g
 		if cp.DisplayName == "" {
 			cp.DisplayName = cmp.Or(cached.ParentUser.Real, cached.ParentUser.Nick)
 		}
+	}
+
+	if needRoot {
+		cp.RootMessageID = cached.RootID
 	}
 
 	return &cp
@@ -309,9 +373,7 @@ func (g *GoogleChat) handleTyping(msg *googlechatclient.Message) {
 		return
 	}
 
-	g.ensureConversationSynced(g.ctx, msg.Channel)
-
-	sender := g.resolveUserInfo(g.ctx, msg.UserID, msg.Username)
+	sender := g.userInfoFromCacheWithFallback(msg.UserID, msg.Username)
 	if sender == nil {
 		return
 	}
@@ -340,7 +402,7 @@ func (g *GoogleChat) handleTyping(msg *googlechatclient.Message) {
 		Data: &bridge.TypingEvent{
 			ChannelID:   msg.Channel,
 			ChannelType: g.bridgeChannelType(msg.Channel),
-			Receiver:    g.dmReceiverFor(msg.Channel, sender),
+			Receiver:    g.dmReceiverFromCache(msg.Channel, sender),
 			Sender:      sender,
 			ParentID:    parentID,
 		},
@@ -376,7 +438,9 @@ func (g *GoogleChat) handleMemberChange(msg *googlechatclient.Message, added boo
 	}
 
 	g.batchResolveUsers(g.ctx, msg.UserID, msg.Members)
-	g.rebuildNames()
+
+	renamed := g.rebuildNamesWithDiff()
+	g.emitRenamedChannels(renamed, "")
 
 	actor := g.userInfoFromCache(msg.UserID)
 	users := make([]*bridge.UserInfo, 0, len(msg.Members))
@@ -417,17 +481,49 @@ func (g *GoogleChat) handleMemberChange(msg *googlechatclient.Message, added boo
 	})
 }
 
+func (g *GoogleChat) emitRenamedChannels(renamed []string, excludeID string) {
+	for _, id := range renamed {
+		if id == "" || id == excludeID {
+			continue
+		}
+
+		conv := g.gc.GetChannel(id)
+		if conv == nil || conv.IsHidden || conv.Type == googlechatclient.ConversationDM || conv.Type == googlechatclient.ConversationSelfNote {
+			continue
+		}
+
+		g.sendEvent(&bridge.Event{
+			Type: "channel_update",
+			Data: &bridge.ChannelUpdateEvent{
+				ChannelID:   conv.ID,
+				Name:        g.ircChannelName(conv.ID),
+				DisplayName: conv.DisplayName,
+			},
+		})
+	}
+}
+
 func (g *GoogleChat) handleConversationUpdate(msg *googlechatclient.Message) {
 	if msg.Channel == "" {
 		return
 	}
 
-	g.rebuildNames()
+	renamed := g.rebuildNamesWithDiff()
 
 	conv := g.gc.GetChannel(msg.Channel)
-	if conv == nil || conv.IsHidden {
+	if conv == nil || conv.IsHidden || conv.Type == googlechatclient.ConversationDM || conv.Type == googlechatclient.ConversationSelfNote {
+		g.emitRenamedChannels(renamed, "")
+
 		return
 	}
+
+	if slices.Contains(renamed, conv.ID) {
+		g.emitRenamedChannels(renamed, "")
+
+		return
+	}
+
+	g.emitRenamedChannels(renamed, conv.ID)
 
 	g.sendEvent(&bridge.Event{
 		Type: "channel_update",
@@ -437,6 +533,42 @@ func (g *GoogleChat) handleConversationUpdate(msg *googlechatclient.Message) {
 			DisplayName: conv.DisplayName,
 		},
 	})
+}
+
+func (g *GoogleChat) handleChannelDelete(msg *googlechatclient.Message) {
+	if msg.Channel == "" {
+		return
+	}
+
+	g.evictDMChannelCache(msg.Channel)
+
+	isDM := g.isDMConversation(msg.Channel)
+
+	g.namesMu.RLock()
+	_, wasIRCChannel := g.chanByID[msg.Channel]
+	g.namesMu.RUnlock()
+
+	renamed := g.rebuildNamesWithDiff()
+
+	if isDM {
+		g.emitRenamedChannels(renamed, "")
+
+		return
+	}
+
+	conv := g.gc.GetChannel(msg.Channel)
+	if wasIRCChannel || (conv != nil && conv.IsHidden) {
+		g.sendEvent(&bridge.Event{
+			Type: "channel_delete",
+			Data: &bridge.ChannelDeleteEvent{
+				ChannelID: msg.Channel,
+			},
+		})
+	}
+
+	// Emit un-displaced renames after retiring the deleted channel so IRC frees
+	// its name before another colliding Space claims it.
+	g.emitRenamedChannels(renamed, msg.Channel)
 }
 
 func (g *GoogleChat) handlePresenceChange(msg *googlechatclient.Message) {
@@ -497,7 +629,9 @@ func (g *GoogleChat) chatMessageToEvent(ctx context.Context, post *googlechatcli
 	}
 
 	encodedID := encodeGoogleChatID(post.ID)
-	g.rememberMessageMeta(post.ID, post.ConversationID, post.TopicID, isDM)
+	if eventKind != eventPostDeleted {
+		g.rememberMessageMeta(post.ID, post.ConversationID, cmp.Or(post.TopicID, post.RootMessageID), isDM)
+	}
 
 	rc := g.cfg.Current()
 	parentID := g.resolveIncomingParentID(ctx, post, isDM, rc.GoogleChat.ShortenRepliesTo)
@@ -508,7 +642,7 @@ func (g *GoogleChat) chatMessageToEvent(ctx context.Context, post *googlechatcli
 		return nil
 	}
 
-	if eventKind != "post_deleted" {
+	if eventKind != eventPostDeleted {
 		g.cachePostContext(encodedID, parentID, sender, post.ContentText, rc.GoogleChat.ShortenRepliesTo)
 	}
 
@@ -678,7 +812,7 @@ func (g *GoogleChat) formatIncomingText(
 	switch eventKind {
 	case "post_edited":
 		text = utils.AppendMessageSuffix(text, utils.FormatActionSuffix(utils.SuffixEdited, useUnicode))
-	case "post_deleted":
+	case eventPostDeleted:
 		text = utils.AppendMessageSuffix(text, utils.FormatActionSuffix(utils.SuffixDeleted, useUnicode))
 	}
 
@@ -1059,7 +1193,7 @@ func (g *GoogleChat) appendReplyContext(text, parentID string, disableDefaultMen
 }
 
 func (g *GoogleChat) cachePostContext(encodedID, parentID string, sender *bridge.UserInfo, plainText string, shorten int) {
-	if encodedID == "" || plainText == "" {
+	if encodedID == "" || plainText == "" || g.msgParentCache == nil {
 		return
 	}
 
@@ -1216,19 +1350,101 @@ func (g *GoogleChat) batchResolveUsers(ctx context.Context, actorID string, memb
 }
 
 func (g *GoogleChat) userInfoFromCache(userID string) *bridge.UserInfo {
+	return g.userInfoFromCacheWithFallback(userID, "")
+}
+
+func (g *GoogleChat) userInfoFromCacheWithFallback(userID, fallbackDisplay string) *bridge.UserInfo {
 	if userID == "" {
 		return nil
 	}
 
 	if u := g.gc.GetUser(userID); u != nil {
+		if u.DisplayName == "" && fallbackDisplay != "" {
+			cp := *u
+			cp.DisplayName = fallbackDisplay
+			u = &cp
+		}
+
 		return g.userToUserInfo(u)
 	}
 
-	return g.userToUserInfo(&googlechatclient.User{ID: userID})
+	return g.userToUserInfo(&googlechatclient.User{
+		ID:          userID,
+		DisplayName: fallbackDisplay,
+	})
+}
+
+func (g *GoogleChat) dmReceiverFromCache(convID string, sender *bridge.UserInfo) *bridge.UserInfo {
+	if !g.isDMConversation(convID) {
+		return nil
+	}
+
+	me := g.GetMe()
+	if me == nil {
+		return nil
+	}
+
+	if sender != nil && sender.User != me.User {
+		return me
+	}
+
+	otherID, ok := g.GetDMOtherUserID(convID, me.User)
+	if !ok || otherID == "" {
+		return me
+	}
+
+	if other := g.userInfoFromCache(otherID); other != nil {
+		return other
+	}
+
+	return me
+}
+
+func (g *GoogleChat) isSyncCoolingDown(convID string, now time.Time) bool {
+	g.syncFailMu.Lock()
+	defer g.syncFailMu.Unlock()
+
+	until, ok := g.syncFailUntil[convID]
+
+	return ok && now.Before(until)
+}
+
+func (g *GoogleChat) recordSyncFailure(convID string, now time.Time) {
+	g.syncFailMu.Lock()
+	defer g.syncFailMu.Unlock()
+
+	if g.syncFailUntil == nil {
+		g.syncFailUntil = make(map[string]time.Time)
+	}
+
+	if len(g.syncFailUntil) >= maxSyncFailEntries {
+		for k, until := range g.syncFailUntil {
+			if !now.Before(until) {
+				delete(g.syncFailUntil, k)
+			}
+		}
+
+		if len(g.syncFailUntil) >= maxSyncFailEntries {
+			clear(g.syncFailUntil)
+		}
+	}
+
+	g.syncFailUntil[convID] = now.Add(convSyncFailCooldown)
+}
+
+func (g *GoogleChat) clearSyncFailure(convID string) {
+	g.syncFailMu.Lock()
+	delete(g.syncFailUntil, convID)
+	g.syncFailMu.Unlock()
 }
 
 func (g *GoogleChat) ensureConversationSynced(ctx context.Context, convID string) {
 	if convID == "" || g.gc.GetChannel(convID) != nil || g.gc.IsAborted(ctx) {
+		return
+	}
+
+	now := time.Now()
+	if g.isSyncCoolingDown(convID, now) {
 		return
 	}
 
@@ -1237,6 +1453,10 @@ func (g *GoogleChat) ensureConversationSynced(ctx context.Context, convID string
 
 	_, err := g.gc.SyncConversationMetadata(syncCtx, convID)
 	if err != nil {
+		if ctx.Err() == nil {
+			g.recordSyncFailure(convID, time.Now())
+		}
+
 		if logger != nil {
 			logger.Debugf("ensureConversationSynced(%s) failed: %v", convID, err)
 		}
@@ -1244,7 +1464,12 @@ func (g *GoogleChat) ensureConversationSynced(ctx context.Context, convID string
 		return
 	}
 
-	g.rebuildNames()
+	g.clearSyncFailure(convID)
+
+	renamed := g.rebuildNamesWithDiff()
+	if g.initialLoginDone.Load() {
+		g.emitRenamedChannels(renamed, "")
+	}
 }
 
 func (g *GoogleChat) IsLogExcludedChannelID(channelID string) bool {

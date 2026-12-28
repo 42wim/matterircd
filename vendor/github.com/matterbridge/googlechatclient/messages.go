@@ -63,6 +63,20 @@ func (c *Client) cachePost(msg *ChatMessage) {
 	}
 }
 
+func (c *Client) evictCachedPost(id string) {
+	if id == "" {
+		return
+	}
+
+	if c.postCache != nil {
+		c.postCache.Remove(id)
+	}
+
+	if c.reactionCache != nil {
+		c.reactionCache.Remove(id)
+	}
+}
+
 func (c *Client) recordSentIDs(id, localID string) {
 	if id != "" {
 		c.sentCache.Add(id, struct{}{})
@@ -281,6 +295,8 @@ func (c *Client) DeleteMessage(ctx context.Context, convID, topicID, msgID strin
 	if err != nil {
 		return fmt.Errorf("googlechatclient: delete_message: %w", err)
 	}
+
+	c.evictCachedPost(msgID)
 
 	return nil
 }

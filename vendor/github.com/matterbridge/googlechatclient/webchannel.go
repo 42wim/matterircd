@@ -3,6 +3,7 @@ package googlechatclient
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/rand"
 	"encoding/base64"
@@ -41,13 +42,17 @@ const (
 
 func (c *Client) startWebChannel(ctx context.Context) {
 	c.wg.Go(func() {
-		if c.PollFallback {
-			c.runPollFallback(ctx)
+		reconnecting := false
 
-			return
+		for ctx.Err() == nil && !c.sessionExpired.Load() {
+			if c.pollFallback() {
+				c.runPollFallback(ctx, reconnecting)
+			} else {
+				c.webChannelLoop(ctx, reconnecting)
+			}
+
+			reconnecting = true
 		}
-
-		c.webChannelLoop(ctx)
 	})
 }
 
@@ -91,7 +96,7 @@ func nextWebChannelReconnectWait(sessionDur time.Duration, b *backoff.Backoff) t
 	return b.Duration()
 }
 
-func (c *Client) webChannelLoop(ctx context.Context) {
+func (c *Client) webChannelLoop(ctx context.Context, reconnecting bool) {
 	b := &backoff.Backoff{
 		Min:    minEventBackoff,
 		Max:    maxEventBackoff,
@@ -99,13 +104,11 @@ func (c *Client) webChannelLoop(ctx context.Context) {
 		Jitter: true,
 	}
 
-	reconnecting := false
-
-	for ctx.Err() == nil {
+	for ctx.Err() == nil && !c.pollFallback() {
 		sessionStart := time.Now()
 		err := c.runWebChannelSession(ctx, reconnecting)
 
-		if ctx.Err() != nil {
+		if ctx.Err() != nil || c.pollFallback() {
 			return
 		}
 
@@ -342,6 +345,8 @@ func (c *Client) markStreamConnected(sessionCtx context.Context, sess *webChanne
 func (c *Client) resyncAfterReconnect(sessionCtx context.Context, sess *webChannelSession) {
 	const maxAttempts = 3
 
+	c.flushChannelMemberCacheOnReconnect()
+
 	var err error
 
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
@@ -378,6 +383,8 @@ func (c *Client) resyncAfterReconnect(sessionCtx context.Context, sess *webChann
 		return
 	}
 
+	c.disconnectedAt.Store(0)
+
 	if sessionCtx.Err() != nil || c.currentActiveSession() != sess {
 		return
 	}
@@ -391,6 +398,34 @@ func (c *Client) resyncAfterReconnect(sessionCtx context.Context, sess *webChann
 	if c.OnWsConnect != nil {
 		go c.OnWsConnect()
 	}
+}
+
+func (c *Client) flushChannelMemberCacheOnReconnect() bool {
+	discNs := c.disconnectedAt.Load()
+
+	var offlineDur time.Duration
+	if discNs > 0 {
+		offlineDur = time.Since(time.Unix(0, discNs))
+	} else if lastUpd := c.Users.lastUpdated.Load(); lastUpd > 0 {
+		offlineDur = time.Since(time.Unix(0, lastUpd))
+	}
+
+	cutoff := c.cacheClearCutoff()
+	forceSync := c.forceSyncOnReconnect()
+
+	switch {
+	case forceSync && offlineDur >= cutoff:
+		c.logger.Info("WebChannel reconnect: flushing Space member sync cache to ensure state consistency")
+		c.invalidateMembersSynced()
+
+		return true
+	case offlineDur >= cutoff:
+		c.logger.Debug("WebChannel reconnect: skipping Space member sync cache flush (ForceSyncOnReconnect is disabled)")
+	default:
+		c.logger.Debugf("WebChannel reconnect: preserving Space member sync cache (offline for only %v)", offlineDur.Round(time.Second))
+	}
+
+	return false
 }
 
 func (c *Client) notifyDisconnected(err error) {
@@ -417,6 +452,8 @@ func (c *Client) markStreamDisconnected(ctx context.Context, err error) {
 	if !c.wsConnected.Swap(false) {
 		return
 	}
+
+	c.disconnectedAt.CompareAndSwap(0, time.Now().UnixNano())
 
 	if c.aborted.Load() || c.sessionExpired.Load() || (ctx != nil && ctx.Err() != nil) {
 		return
@@ -764,16 +801,20 @@ func (c *Client) WsPing(ctx context.Context) error {
 		return ErrAuthExpired
 	}
 
-	if c.PollFallback {
-		if !c.wsConnected.Load() {
-			return errors.New("googlechatclient: poll loop not connected")
+	sess := c.currentActiveSession()
+	if sess == nil {
+		if c.pollFallback() {
+			if !c.wsConnected.Load() {
+				return errors.New("googlechatclient: poll loop not connected")
+			}
+
+			return c.HttpPing(ctx)
 		}
 
-		return c.HttpPing(ctx)
+		return errors.New("googlechatclient: webchannel not connected")
 	}
 
-	sess := c.currentActiveSession()
-	if sess == nil || !c.wsConnected.Load() {
+	if !c.wsConnected.Load() {
 		return errors.New("googlechatclient: webchannel not connected")
 	}
 
@@ -1227,6 +1268,10 @@ func (c *Client) handleProtoEventBody(ev *protoEvent, body *protoEventBody, stat
 		c.handleTypingBody(ev, body)
 	case protoEventGroupUpdated:
 		c.handleGroupUpdatedBody(body)
+	case protoEventGroupDeleted:
+		c.handleGroupDeletedBody(ev, body)
+	case protoEventGroupHideChanged:
+		c.handleGroupHideChangedBody(ev, body)
 	case protoEventMembershipChanged:
 		c.handleMembershipChangedBody(ev, body)
 	case protoEventUserStatusUpdated:
@@ -1252,7 +1297,7 @@ func recordProtoEventBody(evType int32, stats *webChannelPollStats) {
 		stats.react++
 	case protoEventTypingChanged:
 		stats.typing++
-	case protoEventGroupUpdated:
+	case protoEventGroupUpdated, protoEventGroupDeleted, protoEventGroupHideChanged:
 		stats.group++
 	case protoEventMembershipChanged:
 		stats.member++
@@ -1568,34 +1613,114 @@ func (c *Client) recordEmittedPosted(msgID string) {
 }
 
 func (c *Client) handleMessageDeletedBody(ev *protoEvent, body *protoEventBody) {
+	c.rememberGroupRef(body.DeletedGroup)
+
 	convID := body.DeletedGroup.ID
 	if convID == "" {
 		convID = ev.Group.ID
 	}
 
 	msgID := body.DeletedMsgID
+	if msgID == "" && body.Tombstone != nil {
+		msgID = body.Tombstone.MessageID
+	}
+
 	if msgID == "" {
 		return
 	}
 
-	userID := ev.UserID
-	if cached := c.GetCachedPost(msgID); cached != nil && userID == "" {
-		userID = cached.FromID
+	var tomb *ChatMessage
+	if body.Tombstone != nil {
+		tomb = c.protoMessageToChatMessage(body.Tombstone, convID, body.DeletedTopicID)
 	}
 
+	cached := c.GetCachedPost(msgID)
+	if cached != nil && cached.ConversationID != "" && convID != "" && cached.ConversationID != convID {
+		cached = nil
+	} else {
+		c.evictCachedPost(msgID)
+	}
+
+	post := buildDeletedChatMessage(ev, body, convID, msgID, tomb, cached, time.Now().UnixMilli())
+
 	c.emitMessage(&Message{
-		Type:    EventPostDeleted,
-		Channel: convID,
-		UserID:  userID,
-		Post: &ChatMessage{
-			ID:             msgID,
-			TopicID:        body.DeletedTopicID,
-			ConversationID: convID,
-			FromID:         userID,
-			DeleteAt:       time.Now().UnixMilli(),
-		},
-		Timestamp: time.Now(),
+		Type:      EventPostDeleted,
+		Channel:   post.ConversationID,
+		UserID:    post.FromID,
+		Username:  post.DisplayName,
+		Text:      post.ContentText,
+		Post:      post,
+		Timestamp: timeFromMillis(post.DeleteAt),
 	})
+}
+
+func buildDeletedChatMessage(
+	ev *protoEvent,
+	body *protoEventBody,
+	convID, msgID string,
+	tomb, cached *ChatMessage,
+	nowMs int64,
+) *ChatMessage {
+	post := &ChatMessage{
+		ID:              msgID,
+		TopicID:         body.DeletedTopicID,
+		ClientMessageID: body.DeletedLocalID,
+		ConversationID:  convID,
+		FromID:          ev.UserID,
+	}
+
+	applyDeletedFallback(post, tomb, false)
+	applyDeletedFallback(post, cached, true)
+
+	if post.RootMessageID == "" && post.TopicID != "" && post.TopicID != msgID {
+		post.RootMessageID = post.TopicID
+	}
+
+	if post.DeleteAt <= 0 {
+		if revMs := usecToMillis(ev.RevisionTs); revMs > 0 {
+			post.DeleteAt = revMs
+		} else {
+			post.DeleteAt = nowMs
+		}
+	}
+
+	if post.CreateAt <= 0 {
+		post.CreateAt = post.DeleteAt
+	}
+
+	return post
+}
+
+func applyDeletedFallback(dst, src *ChatMessage, preferContent bool) {
+	if src == nil {
+		return
+	}
+
+	dst.ConversationID = cmp.Or(dst.ConversationID, src.ConversationID)
+	dst.TopicID = cmp.Or(dst.TopicID, src.TopicID)
+	dst.RootMessageID = cmp.Or(dst.RootMessageID, src.RootMessageID)
+	dst.ClientMessageID = cmp.Or(dst.ClientMessageID, src.ClientMessageID)
+
+	sameAuthor := dst.FromID == "" || src.FromID == "" || dst.FromID == src.FromID
+	dst.FromID = cmp.Or(dst.FromID, src.FromID)
+
+	if sameAuthor {
+		dst.DisplayName = cmp.Or(dst.DisplayName, src.DisplayName)
+	}
+
+	if preferContent && src.ContentText != "" {
+		dst.ContentText = src.ContentText
+	} else {
+		dst.ContentText = cmp.Or(dst.ContentText, src.ContentText)
+	}
+
+	if dst.CreateAt <= 0 && src.CreateAt > 0 {
+		dst.CreateAt = src.CreateAt
+	}
+
+	if dst.DeleteAt <= 0 && src.DeleteAt > 0 {
+		dst.DeleteAt = src.DeleteAt
+	}
 }
 
 func (c *Client) handleReactionBody(ev *protoEvent, body *protoEventBody) {
@@ -1871,6 +1996,16 @@ func (c *Client) handleGroupUpdatedBody(body *protoEventBody) {
 		return
 	}
 
+	if prev != nil && isConversationSelfJoined(prev) && !isConversationSelfJoined(updated) {
+		c.emitMessage(&Message{
+			Type:      EventChannelDelete,
+			Channel:   updated.ID,
+			Timestamp: time.Now(),
+		})
+
+		return
+	}
+
 	if prev != nil && updated.Topic != prev.Topic {
 		c.emitMessage(&Message{
 			Type:      EventChannelTopic,
@@ -1888,6 +2023,78 @@ func (c *Client) handleGroupUpdatedBody(body *protoEventBody) {
 
 	if c.OnChannelNameResolved != nil && updated.DisplayName != "" {
 		c.OnChannelNameResolved(updated.ID, updated.DisplayName)
+	}
+}
+
+func eventTimestamp(ev *protoEvent) time.Time {
+	if ev != nil && ev.RevisionTs > 0 {
+		return timeFromMillis(usecToMillis(ev.RevisionTs))
+	}
+
+	return time.Now()
+}
+
+func (c *Client) handleGroupDeletedBody(ev *protoEvent, body *protoEventBody) {
+	groups := body.DeletedGroups
+	if len(groups) == 0 && ev.Group.ID != "" {
+		groups = []protoGroupRef{ev.Group}
+	}
+
+	ts := eventTimestamp(ev)
+
+	for _, ref := range groups {
+		if ref.ID == "" {
+			continue
+		}
+
+		c.deleteConversationLocal(ref.ID)
+
+		c.emitMessage(&Message{
+			Type:      EventChannelDelete,
+			Channel:   ref.ID,
+			UserID:    ev.UserID,
+			Timestamp: ts,
+		})
+	}
+}
+
+func (c *Client) handleGroupHideChangedBody(ev *protoEvent, body *protoEventBody) {
+	ref := body.HiddenGroup
+	if ref.ID == "" {
+		ref = ev.Group
+	}
+
+	if ref.ID == "" {
+		return
+	}
+
+	c.rememberGroupRef(ref)
+
+	ts := eventTimestamp(ev)
+	conv, changed := c.setConversationHiddenLocal(ref.ID, body.Hidden)
+
+	if body.Hidden {
+		if conv != nil && !changed {
+			return
+		}
+
+		c.emitMessage(&Message{
+			Type:      EventChannelDelete,
+			Channel:   ref.ID,
+			UserID:    ev.UserID,
+			Timestamp: ts,
+		})
+
+		return
+	}
+
+	if conv != nil && changed {
+		c.emitMessage(&Message{
+			Type:      EventConversationUpdate,
+			Channel:   ref.ID,
+			UserID:    ev.UserID,
+			Timestamp: ts,
+		})
 	}
 }
 
@@ -1961,10 +2168,18 @@ func (c *Client) handleReadStateBody(ev *protoEvent, body *protoEventBody) {
 	c.updateChannelLastViewed(convID, usecToMillis(usec))
 }
 
-func (c *Client) runPollFallback(ctx context.Context) {
-	c.markStreamConnected(ctx, nil, false)
+func (c *Client) runPollFallback(ctx context.Context, reconnecting bool) {
+	pollCtx, cancel := context.WithCancel(ctx)
+	c.setActiveStreamCancel(cancel)
 
-	defer c.markStreamDisconnected(ctx, ctx.Err())
+	defer func() {
+		cancel()
+		c.setActiveStreamCancel(nil)
+	}()
+
+	c.markStreamConnected(pollCtx, nil, reconnecting)
+
+	defer c.markStreamDisconnected(ctx, pollCtx.Err())
 
 	lastSeen := make(map[string]time.Time)
 	start := time.Now()
@@ -1978,10 +2193,10 @@ func (c *Client) runPollFallback(ctx context.Context) {
 
 	for {
 		select {
-		case <-ctx.Done():
+		case <-pollCtx.Done():
 			return
 		case <-ticker.C:
-			c.pollFallbackTick(ctx, lastSeen)
+			c.pollFallbackTick(pollCtx, lastSeen)
 		}
 	}
 }
