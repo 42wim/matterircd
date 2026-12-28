@@ -113,7 +113,9 @@ type Client struct {
 
 	connected         atomic.Bool
 	wsConnected       atomic.Bool
+	loggedOut         atomic.Bool
 	sessionExpired    atomic.Bool
+	sessionExpiredErr atomic.Pointer[error]
 	initialSyncLogged atomic.Bool
 	lastWsActivity    atomic.Int64
 	watchdogResetWall atomic.Int64
@@ -304,7 +306,9 @@ func (c *Client) Endpoints() RegionEndpoints {
 // channel/conversation synchronization. Phase 3 adds the Trouter real-time loop.
 func (c *Client) Login(ctx context.Context) error {
 	c.initHTTPClient()
+	c.loggedOut.Store(false)
 	c.sessionExpired.Store(false)
+	c.sessionExpiredErr.Store(nil)
 
 	if c.emittedPosted != nil {
 		c.emittedPosted.Purge()
@@ -325,26 +329,23 @@ func (c *Client) Login(ctx context.Context) error {
 	}
 
 	c.initialSyncLogged.Store(false)
-
-	if me := c.Me(); me != nil {
-		c.CacheUser(me)
-
-		if me.TenantID != "" {
-			c.logger.Infof("found our tenant %s (user: %s)", me.TenantID, me.MRI)
-		} else {
-			c.logger.Infof("found our account %s (id: %s)", c.effectiveAccountType(), me.MRI)
-		}
-	}
+	c.logAuthenticatedIdentity()
 
 	err = c.UpdateChannels(loginCtx)
 	if err != nil {
 		if errors.Is(err, ErrAuthExpired) || c.sessionExpired.Load() {
 			cancel()
 
-			return err
+			return c.storedSessionExpiredErr(err)
 		}
 
 		c.logger.Warnf("Initial channel sync failed: %v", err)
+	}
+
+	if c.sessionExpired.Load() {
+		cancel()
+
+		return c.storedSessionExpiredErr(nil)
 	}
 
 	if loginCtx.Err() != nil {
@@ -362,9 +363,42 @@ func (c *Client) Login(ctx context.Context) error {
 	return nil
 }
 
-// Logout terminates background goroutines and marks the client disconnected.
+func (c *Client) logAuthenticatedIdentity() {
+	me := c.Me()
+	if me == nil {
+		return
+	}
+
+	c.CacheUser(me)
+
+	if me.TenantID != "" {
+		c.logger.Infof("found our tenant %s (user: %s)", me.TenantID, me.MRI)
+	} else {
+		c.logger.Infof("found our account %s (id: %s)", c.effectiveAccountType(), me.MRI)
+	}
+}
+
+func (c *Client) storedSessionExpiredErr(fallback error) error {
+	if ep := c.sessionExpiredErr.Load(); ep != nil && *ep != nil {
+		return *ep
+	}
+
+	if errors.Is(fallback, ErrAuthExpired) {
+		return fallback
+	}
+
+	if fallback != nil {
+		return fmt.Errorf("%w: %w", ErrAuthExpired, fallback)
+	}
+
+	return ErrAuthExpired
+}
+
+// Logout terminates background goroutines, purges cached state, and marks the client disconnected.
 func (c *Client) Logout(_ context.Context) error {
+	c.loggedOut.Store(true)
 	c.connected.Store(false)
+	c.wsConnected.Store(false)
 
 	c.Lock()
 	cancel := c.loginCancel
@@ -377,12 +411,45 @@ func (c *Client) Logout(_ context.Context) error {
 
 	c.closeActiveWS()
 	c.wg.Wait()
+	c.purgeCaches()
 
+	return nil
+}
+
+func (c *Client) purgeCaches() {
 	c.typingLock.Lock()
 	clear(c.lastTypingSent)
 	c.typingLock.Unlock()
 
-	return nil
+	if c.postCache != nil {
+		c.postCache.Purge()
+	}
+
+	if c.emotionCache != nil {
+		c.emotionCache.Purge()
+	}
+
+	if c.emittedPosted != nil {
+		c.emittedPosted.Purge()
+	}
+
+	if c.sentCache != nil {
+		c.sentCache.Purge()
+	}
+
+	if c.Users != nil {
+		c.Users.mu.Lock()
+		clear(c.Users.users)
+		clear(c.Users.conversations)
+		clear(c.Users.teams)
+		clear(c.Users.channelMembers)
+		clear(c.Users.channelAdmins)
+		clear(c.Users.joinedChannels)
+		clear(c.Users.channelLastViewedAt)
+		clear(c.Users.presences)
+		clear(c.Users.presenceFetched)
+		c.Users.mu.Unlock()
+	}
 }
 
 // HttpPing verifies that the chatsvc REST backend is reachable with the current token.

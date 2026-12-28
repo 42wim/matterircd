@@ -1164,28 +1164,48 @@ func (c *Client) selfUserMRI() string {
 }
 
 func (c *Client) applyMemberActivityLocked(convID string, targets []string, myMRI string, added bool) {
+	if !added && myMRI != "" && slices.Contains(targets, myMRI) {
+		c.removeConversationLocked(convID)
+
+		return
+	}
+
+	c.updateMemberMapsLocked(convID, targets, added)
+
+	if added && myMRI != "" && slices.Contains(targets, myMRI) {
+		c.Users.joinedChannels[convID] = struct{}{}
+	}
+
+	c.updateConversationMembersLocked(convID, targets, added)
+}
+
+func (c *Client) updateMemberMapsLocked(convID string, targets []string, added bool) {
 	set, ok := c.Users.channelMembers[convID]
 	if !ok && added {
 		set = make(map[string]struct{}, len(targets))
 		c.Users.channelMembers[convID] = set
 	}
 
+	admins := c.Users.channelAdmins[convID]
+
 	for _, mri := range targets {
 		if added {
 			set[mri] = struct{}{}
-		} else if ok {
+
+			continue
+		}
+
+		if ok {
 			delete(set, mri)
 		}
-	}
 
-	if myMRI != "" && slices.Contains(targets, myMRI) {
-		if added {
-			c.Users.joinedChannels[convID] = struct{}{}
-		} else {
-			delete(c.Users.joinedChannels, convID)
+		if admins != nil {
+			delete(admins, mri)
 		}
 	}
+}
 
+func (c *Client) updateConversationMembersLocked(convID string, targets []string, added bool) {
 	conv, convOK := c.Users.conversations[convID]
 	if !convOK {
 		return
@@ -1240,6 +1260,37 @@ func (c *Client) handleMemberActivity(convID, fromMRI, content string, added boo
 	})
 }
 
+func isDirectConversationID(convID string) bool {
+	return convID == selfNotesConvID || strings.HasSuffix(convID, teamsDMUnqSuffix)
+}
+
+func (c *Client) applyConversationUpdateLocked(upd *trouterConvUpdate) bool {
+	if horizon := parseConsumptionHorizon(upd.Properties.ConsumptionHorizon); horizon > 0 {
+		c.Users.channelLastViewedAt[upd.ID] = horizon
+
+		if conv, ok := c.Users.conversations[upd.ID]; ok {
+			conv.LastViewedAt = horizon
+		}
+	}
+
+	conv, ok := c.Users.conversations[upd.ID]
+	if !ok {
+		return upd.ThreadProperties.Topic != "" && !isDirectConversationID(upd.ID)
+	}
+
+	isDM := conv.Type == ConversationDM || conv.Type == ConversationSelfNote
+	if isDM || upd.ThreadProperties.Topic == "" || upd.ThreadProperties.Topic == conv.Topic {
+		return false
+	}
+
+	conv.Topic = upd.ThreadProperties.Topic
+	if conv.Type != ConversationChannel {
+		conv.DisplayName = upd.ThreadProperties.Topic
+	}
+
+	return true
+}
+
 func (c *Client) handleTrouterConversationUpdate(resource json.RawMessage) {
 	var upd trouterConvUpdate
 
@@ -1249,20 +1300,12 @@ func (c *Client) handleTrouterConversationUpdate(resource json.RawMessage) {
 	}
 
 	c.Users.mu.Lock()
-	if conv, ok := c.Users.conversations[upd.ID]; ok {
-		if upd.ThreadProperties.Topic != "" {
-			conv.Topic = upd.ThreadProperties.Topic
-			if conv.Type != ConversationChannel {
-				conv.DisplayName = upd.ThreadProperties.Topic
-			}
-		}
-
-		if horizon := parseConsumptionHorizon(upd.Properties.ConsumptionHorizon); horizon > 0 {
-			conv.LastViewedAt = horizon
-			c.Users.channelLastViewedAt[upd.ID] = horizon
-		}
-	}
+	shouldEmit := c.applyConversationUpdateLocked(&upd)
 	c.Users.mu.Unlock()
+
+	if !shouldEmit {
+		return
+	}
 
 	c.emitMessage(&Message{
 		Type:      EventConversationUpdate,

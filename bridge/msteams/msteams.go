@@ -47,12 +47,25 @@ type MSTeams struct {
 	mc          *msteamsclient.Client
 	credentials bridge.Credentials
 	eventChan   chan *bridge.Event
-	connected   atomic.Bool
-	authExpired atomic.Bool
-	loggedOut   atomic.Bool
+
+	connected             atomic.Bool
+	authExpired           atomic.Bool
+	loggedOut             atomic.Bool
+	initialLoginDone      atomic.Bool
+	initialConnectPending atomic.Bool
+	initialWsConnectSeen  atomic.Bool
+	preLoginDisconnected  atomic.Bool
+	hadDisconnect         atomic.Bool
+	authNotified          atomic.Bool
+
+	authErrMu      sync.Mutex
+	authExpiredErr error
 
 	done        chan struct{}
 	logoutOnce  sync.Once
+	startupMu   sync.Mutex
+	workerMu    sync.Mutex
+	reconnectMu sync.Mutex
 	wg          sync.WaitGroup
 	tokenSaveMu sync.Mutex
 
@@ -91,6 +104,7 @@ const (
 	maxPrefetchedConvs    = 64
 	convSyncCooldown      = 30 * time.Second
 	convSyncTimeout       = 15 * time.Second
+	memberResolveTimeout  = 5 * time.Second
 	maxConvSyncEntries    = 256
 )
 
@@ -166,19 +180,287 @@ func New(
 
 	err := mc.Login(bridgeCtx)
 	if err != nil {
-		m.unregisterReloadHook()
-		bridgeCancel()
+		m.abortStartup(bridgeCancel)
+
+		if errors.Is(err, msteamsclient.ErrAuthExpired) {
+			return nil, nil, bridge.WrapAuthExpired(err)
+		}
 
 		return nil, nil, err
 	}
 
-	m.connected.Store(true)
+	return m.finalizeStartup(ctx, bridgeCtx, bridgeCancel, mc, onWsConnect, onWsDisconnect)
+}
+
+func (m *MSTeams) finalizeStartup(
+	ctx, bridgeCtx context.Context,
+	bridgeCancel context.CancelFunc,
+	mc *msteamsclient.Client,
+	onWsConnect func(),
+	onWsDisconnect func(error),
+) (bridge.Bridger, *msteamsclient.Client, error) {
 	m.resolveConversationMembers(bridgeCtx)
 	m.rebuildNames()
 
-	m.wg.Go(m.handleMSTeams)
+	if m.authExpired.Load() {
+		m.abortStartup(bridgeCancel)
+		m.logoutClientSync(ctx, mc)
+		m.awaitTokenSaves()
+
+		return nil, nil, m.storedAuthExpiredErr()
+	}
+
+	if bridgeCtx.Err() != nil {
+		m.abortStartup(bridgeCancel)
+		m.logoutClientSync(ctx, mc)
+		m.awaitTokenSaves()
+
+		return nil, nil, bridgeCtx.Err()
+	}
+
+	m.startupMu.Lock()
+	m.connected.Store(mc.Connected() && !m.preLoginDisconnected.Load())
+	m.initialLoginDone.Store(true)
+
+	runInitialConnect := !m.authExpired.Load() && !m.loggedOut.Load() && m.ctx.Err() == nil &&
+		!m.preLoginDisconnected.Load() && m.initialConnectPending.Swap(false) && onWsConnect != nil
+	if runInitialConnect {
+		m.initialWsConnectSeen.Store(true)
+	}
+	m.startupMu.Unlock()
+
+	// Re-check after publishing initialLoginDone in case authExpired fired in
+	// the narrow window right before initialLoginDone became true.
+	if m.authExpired.Load() {
+		m.connected.Store(false)
+		m.notifyAuthExpired(onWsDisconnect, m.storedAuthExpiredErr())
+	}
+
+	m.goTracked(m.handleMSTeams)
+
+	if runInitialConnect {
+		go onWsConnect()
+	}
 
 	return m, mc, nil
+}
+
+func (m *MSTeams) awaitTokenSaves() {
+	m.tokenSaveMu.Lock()
+	m.tokenSaveMu.Unlock() //nolint:staticcheck // Deliberate barrier awaiting any active OnTokenUpdate write.
+}
+
+func (m *MSTeams) abortStartup(cancel context.CancelFunc) {
+	m.workerMu.Lock()
+	m.loggedOut.Store(true)
+	m.workerMu.Unlock()
+
+	m.connected.Store(false)
+
+	if m.unregisterReloadHook != nil {
+		m.unregisterReloadHook()
+	}
+
+	if m.done != nil {
+		select {
+		case <-m.done:
+		default:
+			close(m.done)
+		}
+	}
+
+	if cancel != nil {
+		cancel()
+	}
+
+	m.wg.Wait()
+}
+
+func (m *MSTeams) logoutClientSync(ctx context.Context, mc *msteamsclient.Client) {
+	if mc == nil {
+		return
+	}
+
+	logoutCtx, cancel := logoutContext(ctx, mc.Timeout)
+	defer cancel()
+
+	_ = mc.Logout(logoutCtx)
+}
+
+func (m *MSTeams) enterWorker() bool {
+	m.workerMu.Lock()
+	if m.loggedOut.Load() || m.ctx.Err() != nil {
+		m.workerMu.Unlock()
+
+		return false
+	}
+
+	m.wg.Add(1)
+	m.workerMu.Unlock()
+
+	return true
+}
+
+func (m *MSTeams) goTracked(fn func()) bool {
+	if !m.enterWorker() {
+		return false
+	}
+
+	go func() {
+		defer m.wg.Done()
+
+		fn()
+	}()
+
+	return true
+}
+
+func (m *MSTeams) recordAuthExpired(err error) error {
+	if err == nil {
+		err = msteamsclient.ErrAuthExpired
+	}
+
+	wrapped := bridge.WrapAuthExpired(err)
+
+	m.authErrMu.Lock()
+	if m.authExpiredErr == nil {
+		m.authExpiredErr = wrapped
+	}
+
+	stored := m.authExpiredErr
+	m.authErrMu.Unlock()
+
+	m.authExpired.Store(true)
+	m.connected.Store(false)
+
+	return stored
+}
+
+func (m *MSTeams) storedAuthExpiredErr() error {
+	m.authErrMu.Lock()
+	err := m.authExpiredErr
+	m.authErrMu.Unlock()
+
+	if err != nil {
+		return err
+	}
+
+	return bridge.WrapAuthExpired(msteamsclient.ErrAuthExpired)
+}
+
+func (m *MSTeams) notifyAuthExpired(onWsDisconnect func(error), err error) {
+	if m.loggedOut.Load() || !m.authNotified.CompareAndSwap(false, true) {
+		return
+	}
+
+	if onWsDisconnect != nil {
+		onWsDisconnect(err)
+	}
+}
+
+func (m *MSTeams) handleWsConnect(onWsConnect func()) {
+	if !m.prepareWsConnect() {
+		return
+	}
+
+	if onWsConnect != nil && m.isSessionActive() {
+		onWsConnect()
+	}
+}
+
+func (m *MSTeams) prepareWsConnect() bool {
+	if !m.enterWorker() {
+		return false
+	}
+	defer m.wg.Done()
+
+	if !m.isSessionActive() {
+		return false
+	}
+
+	m.startupMu.Lock()
+	if !m.initialLoginDone.Load() {
+		m.preLoginDisconnected.Store(false)
+		m.initialConnectPending.Store(true)
+		m.startupMu.Unlock()
+
+		return false
+	}
+	m.startupMu.Unlock()
+
+	m.reconnectMu.Lock()
+	defer m.reconnectMu.Unlock()
+
+	if !m.isSessionActive() {
+		return false
+	}
+
+	m.startupMu.Lock()
+	m.preLoginDisconnected.Store(false)
+	m.connected.Store(true)
+	skipInitial := m.initialWsConnectSeen.CompareAndSwap(false, true) && !m.hadDisconnect.Load()
+	m.startupMu.Unlock()
+
+	// Skip redundant startup member/name fan-out on the first Trouter connect right after New().
+	if skipInitial {
+		return m.isSessionActive()
+	}
+
+	m.resolveConversationMembers(m.ctx)
+
+	renamed, removed := m.rebuildNamesWithDiff()
+	m.emitDeletedChannels(removed, "")
+	m.emitRenamedChannels(renamed, "")
+
+	return m.isSessionActive()
+}
+
+func (m *MSTeams) handleWsDisconnect(err error, onWsDisconnect func(error)) {
+	isAuth, shouldNotify, wrapped := m.prepareWsDisconnect(err)
+	if !shouldNotify {
+		return
+	}
+
+	if isAuth {
+		m.notifyAuthExpired(onWsDisconnect, wrapped)
+
+		return
+	}
+
+	if onWsDisconnect != nil {
+		onWsDisconnect(wrapped)
+	}
+}
+
+func (m *MSTeams) prepareWsDisconnect(err error) (bool, bool, error) {
+	if !m.enterWorker() {
+		return false, false, nil
+	}
+	defer m.wg.Done()
+
+	m.startupMu.Lock()
+	m.initialConnectPending.Store(false)
+	m.hadDisconnect.Store(true)
+
+	loginDone := m.initialLoginDone.Load()
+	if !loginDone {
+		m.preLoginDisconnected.Store(true)
+	}
+	m.startupMu.Unlock()
+
+	if errors.Is(err, msteamsclient.ErrAuthExpired) {
+		wrapped := m.recordAuthExpired(err)
+
+		return true, loginDone, wrapped
+	}
+
+	m.connected.Store(false)
+
+	if !loginDone || m.authExpired.Load() {
+		return false, false, nil
+	}
+
+	return false, true, err
 }
 
 func (m *MSTeams) buildClient(
@@ -198,38 +480,22 @@ func (m *MSTeams) buildClient(
 	mc.OnAuthPrompt = onAuthPrompt
 	mc.FormatFontColor = m.formatFontColor
 	mc.OnWsConnect = func() {
-		if !m.isSessionActive() {
-			return
-		}
-
-		m.resolveConversationMembers(m.ctx)
-		m.rebuildNames()
-
-		if onWsConnect != nil && m.isSessionActive() {
-			onWsConnect()
-		}
+		m.handleWsConnect(onWsConnect)
 	}
 	mc.OnWsDisconnect = func(err error) {
-		if m.loggedOut.Load() {
-			return
-		}
-
-		if errors.Is(err, msteamsclient.ErrAuthExpired) {
-			m.authExpired.Store(true)
-			m.connected.Store(false)
-
-			err = bridge.WrapAuthExpired(err)
-		}
-
-		if onWsDisconnect != nil {
-			onWsDisconnect(err)
-		}
+		m.handleWsDisconnect(err, onWsDisconnect)
 	}
 
 	tokenFile := rc.MSTeams.TokenSaveFile
 	if tokenFile != "" {
 		mc.OnTokenUpdate = func(state msteamsclient.TokenState) {
 			m.tokenSaveMu.Lock()
+			if m.loggedOut.Load() {
+				m.tokenSaveMu.Unlock()
+
+				return
+			}
+
 			saveErr := saveTokenState(tokenFile, state)
 			m.tokenSaveMu.Unlock()
 
@@ -446,7 +712,7 @@ func (m *MSTeams) isSessionActive() bool {
 }
 
 func (m *MSTeams) Connected() bool {
-	return m.connected.Load() && !m.authExpired.Load() && !m.loggedOut.Load()
+	return m.connected.Load() && !m.authExpired.Load() && !m.loggedOut.Load() && m.mc != nil && m.mc.Connected()
 }
 
 func (m *MSTeams) GetPostSizeLimit() int {
@@ -455,7 +721,10 @@ func (m *MSTeams) GetPostSizeLimit() int {
 
 func (m *MSTeams) Logout(ctx context.Context) error {
 	m.logoutOnce.Do(func() {
+		m.workerMu.Lock()
 		m.loggedOut.Store(true)
+		m.workerMu.Unlock()
+
 		m.connected.Store(false)
 
 		if m.unregisterReloadHook != nil {
@@ -465,39 +734,61 @@ func (m *MSTeams) Logout(ctx context.Context) error {
 		m.sendLogoutEvent(ctx)
 
 		if m.done != nil {
-			close(m.done)
+			select {
+			case <-m.done:
+			default:
+				close(m.done)
+			}
 		}
 
 		if m.cancel != nil {
 			m.cancel()
 		}
 
-		if mc := m.mc; mc != nil {
-			logoutCtx, cancel := logoutContext(ctx, mc.Timeout)
-
-			go func() {
-				defer cancel()
-
-				_ = mc.Logout(logoutCtx)
-			}()
-		}
-
 		m.wg.Wait()
-
-		m.prefetchMu.Lock()
-		m.prefetchedMsgs = nil
-		m.prefetchMu.Unlock()
-
-		m.lastTypingMu.Lock()
-		m.lastTypingSent = nil
-		m.lastTypingMu.Unlock()
-
-		m.convSyncMu.Lock()
-		m.convSyncLast = nil
-		m.convSyncMu.Unlock()
+		m.logoutClientSync(ctx, m.mc)
+		m.awaitTokenSaves()
+		m.purgeCaches()
 	})
 
 	return nil
+}
+
+func (m *MSTeams) purgeCaches() {
+	if m.dmChannelCache != nil {
+		m.dmChannelCache.Purge()
+	}
+
+	if m.msgParentCache != nil {
+		m.msgParentCache.Purge()
+	}
+
+	if m.msgLastSentCache != nil {
+		m.msgLastSentCache.Purge()
+	}
+
+	if m.msgConvCache != nil {
+		m.msgConvCache.Purge()
+	}
+
+	m.namesMu.Lock()
+	clear(m.chanByID)
+	clear(m.idByChan)
+	clear(m.nickByMRI)
+	clear(m.mriByNick)
+	m.namesMu.Unlock()
+
+	m.prefetchMu.Lock()
+	m.prefetchedMsgs = nil
+	m.prefetchMu.Unlock()
+
+	m.lastTypingMu.Lock()
+	m.lastTypingSent = nil
+	m.lastTypingMu.Unlock()
+
+	m.convSyncMu.Lock()
+	m.convSyncLast = nil
+	m.convSyncMu.Unlock()
 }
 
 func logoutContext(ctx context.Context, timeoutSeconds int) (context.Context, context.CancelFunc) {
@@ -583,9 +874,83 @@ func (m *MSTeams) UpdateChannels(ctx context.Context) error {
 	}
 
 	m.resolveConversationMembers(ctx)
-	m.rebuildNames()
+
+	renamed, removed := m.rebuildNamesWithDiff()
+	if m.initialLoginDone.Load() {
+		m.emitDeletedChannels(removed, "")
+		m.emitRenamedChannels(renamed, "")
+	} else {
+		for _, id := range removed {
+			m.pruneRemovedConversationState(id)
+		}
+	}
 
 	return nil
+}
+
+func (m *MSTeams) pruneRemovedConversationState(convID string) {
+	if convID == "" {
+		return
+	}
+
+	m.prefetchMu.Lock()
+	delete(m.prefetchedMsgs, convID)
+	m.prefetchMu.Unlock()
+
+	m.convSyncMu.Lock()
+	delete(m.convSyncLast, convID)
+	m.convSyncMu.Unlock()
+
+	if m.dmChannelCache != nil {
+		for _, key := range m.dmChannelCache.Keys() {
+			if val, ok := m.dmChannelCache.Peek(key); ok && val == convID {
+				m.dmChannelCache.Remove(key)
+			}
+		}
+	}
+}
+
+func (m *MSTeams) emitDeletedChannels(removed []string, excludeConvID string) {
+	for _, id := range removed {
+		m.pruneRemovedConversationState(id)
+
+		if id == "" || id == excludeConvID || m.isDMConversation(id) {
+			continue
+		}
+
+		m.trySendEvent(&bridge.Event{
+			Type: "channel_delete",
+			Data: &bridge.ChannelDeleteEvent{
+				ChannelID: id,
+			},
+		})
+	}
+}
+
+func (m *MSTeams) emitRenamedChannels(renamed []string, excludeConvID string) {
+	if m.mc == nil {
+		return
+	}
+
+	for _, id := range renamed {
+		if id == "" || id == excludeConvID || m.isDMConversation(id) {
+			continue
+		}
+
+		conv := m.mc.GetChannel(id)
+		if conv == nil {
+			continue
+		}
+
+		m.trySendEvent(&bridge.Event{
+			Type: "channel_update",
+			Data: &bridge.ChannelUpdateEvent{
+				ChannelID:   conv.ID,
+				Name:        m.ircChannelName(conv.ID),
+				DisplayName: conv.DisplayName,
+			},
+		})
+	}
 }
 
 func (m *MSTeams) resolveConversationMembers(ctx context.Context) {
@@ -773,7 +1138,19 @@ func (m *MSTeams) Part(ctx context.Context, channel string) error {
 		return nil
 	}
 
-	return m.mc.LeaveChannel(ctx, convID)
+	err := m.mc.LeaveChannel(ctx, convID)
+	if err != nil {
+		return err
+	}
+
+	m.pruneRemovedConversationState(convID)
+
+	renamed, _ := m.rebuildNamesWithDiff()
+	if m.initialLoginDone.Load() {
+		m.emitRenamedChannels(renamed, convID)
+	}
+
+	return nil
 }
 
 func (m *MSTeams) SetTopic(ctx context.Context, channelID, text string) error {
@@ -1332,13 +1709,11 @@ func (m *MSTeams) GetChannelUsers(ctx context.Context, channelID string) ([]*bri
 		return nil, err
 	}
 
-	if len(members) > 0 {
-		_, _ = m.mc.ResolveUsers(ctx, members)
-	}
+	_, batchFailed := m.prefetchUsers(ctx, members)
 
 	users := make([]*bridge.UserInfo, 0, len(members))
 	for _, mri := range members {
-		if info := m.resolveUserInfo(ctx, mri, ""); info != nil {
+		if info := m.resolveCachedOrBatchUserInfo(mri, "", batchFailed); info != nil {
 			users = append(users, info)
 		}
 	}
@@ -1805,10 +2180,78 @@ func (m *MSTeams) resolveTypingTarget(ctx context.Context, target string) string
 	return ""
 }
 
+func (m *MSTeams) prefetchUsers(ctx context.Context, mris []string) (map[string]struct{}, bool) {
+	if m.mc == nil || len(mris) == 0 {
+		return nil, false
+	}
+
+	missing := make([]string, 0, len(mris))
+	seen := make(map[string]struct{}, len(mris))
+
+	for _, mri := range mris {
+		if mri == "" || !isValidUserMRI(mri) {
+			continue
+		}
+
+		if _, dup := seen[mri]; dup {
+			continue
+		}
+
+		if m.mc.GetUser(mri) != nil {
+			continue
+		}
+
+		seen[mri] = struct{}{}
+		missing = append(missing, mri)
+	}
+
+	batchFailed := false
+
+	if len(missing) > 0 {
+		_, err := m.mc.ResolveUsers(ctx, missing)
+		batchFailed = err != nil
+	}
+
+	return seen, batchFailed
+}
+
+func (m *MSTeams) cachedUserInfo(mri, fallbackDisplay string) *bridge.UserInfo {
+	if mri == "" {
+		return nil
+	}
+
+	var u *msteamsclient.User
+	if m.mc != nil {
+		u = m.mc.GetUser(mri)
+	}
+
+	if u == nil {
+		u = &msteamsclient.User{
+			MRI:         mri,
+			DisplayName: fallbackDisplay,
+		}
+	} else if u.DisplayName == "" && fallbackDisplay != "" {
+		cp := *u
+		cp.DisplayName = fallbackDisplay
+		u = &cp
+	}
+
+	return m.userToUserInfo(u)
+}
+
 func (m *MSTeams) chatMessagesToEvents(ctx context.Context, msgs []*msteamsclient.ChatMessage, eventKind string) []*bridge.Event {
+	mris := make([]string, 0, len(msgs))
+	for _, msg := range msgs {
+		if msg != nil && msg.FromMRI != "" {
+			mris = append(mris, msg.FromMRI)
+		}
+	}
+
+	attempted, batchFailed := m.prefetchUsers(ctx, mris)
+
 	out := make([]*bridge.Event, 0, len(msgs))
 	for _, msg := range msgs {
-		if ev := m.chatMessageToEvent(ctx, msg, eventKind); ev != nil {
+		if ev := m.chatMessageToEventWithBatch(ctx, msg, eventKind, attempted, batchFailed); ev != nil {
 			out = append(out, ev)
 		}
 	}
@@ -1936,16 +2379,34 @@ func (m *MSTeams) applyFallbackDisplayName(u *msteamsclient.User, mri, fallbackD
 	return u
 }
 
+func (m *MSTeams) resolveCachedOrBatchUserInfo(mri, fallbackDisplay string, resolveFailed bool) *bridge.UserInfo {
+	if mri == "" {
+		return nil
+	}
+
+	var u *msteamsclient.User
+	if m.mc != nil {
+		u = m.mc.GetUser(mri)
+	}
+
+	return m.finishResolveUserInfo(mri, fallbackDisplay, u, resolveFailed)
+}
+
 func (m *MSTeams) resolveUserInfo(ctx context.Context, mri, fallbackDisplay string) *bridge.UserInfo {
 	if mri == "" {
 		return nil
 	}
 
+	u, resolveFailed := m.lookupOrResolveUser(ctx, mri)
+
+	return m.finishResolveUserInfo(mri, fallbackDisplay, u, resolveFailed)
+}
+
+func (m *MSTeams) finishResolveUserInfo(mri, fallbackDisplay string, u *msteamsclient.User, resolveFailed bool) *bridge.UserInfo {
 	m.namesMu.RLock()
 	oldNick := m.nickByMRI[mri]
 	m.namesMu.RUnlock()
 
-	u, resolveFailed := m.lookupOrResolveUser(ctx, mri)
 	u = m.applyFallbackDisplayName(u, mri, fallbackDisplay, resolveFailed)
 
 	// Rebuild nicks if msteamsclient learned a display name / email (e.g. from a
@@ -1978,6 +2439,10 @@ func (m *MSTeams) resolveUserInfo(ctx context.Context, mri, fallbackDisplay stri
 }
 
 func (m *MSTeams) trySendEvent(ev *bridge.Event) {
+	if m.loggedOut.Load() || m.eventChan == nil {
+		return
+	}
+
 	select {
 	case m.eventChan <- ev:
 	default:

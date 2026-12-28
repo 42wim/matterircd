@@ -140,10 +140,7 @@ func (c *Client) UpdateChannels(ctx context.Context) error {
 	teams, csaChans, csaMembers, csaComplete := c.fetchCSATeams(ctx, ep)
 
 	c.Users.mu.Lock()
-
-	for _, t := range teams {
-		c.Users.teams[t.ID] = t
-	}
+	c.updateTeamsLocked(teams, csaComplete)
 
 	for id, ch := range convs {
 		if csaCh, ok := csaChans[id]; ok {
@@ -184,6 +181,23 @@ func (c *Client) UpdateChannels(ctx context.Context) error {
 	c.logger.Debugf("Synced %d conversations (%d teams, %d CSA channels)", len(convs), len(teams), len(csaChans))
 
 	return nil
+}
+
+func (c *Client) updateTeamsLocked(teams map[string]*Team, csaComplete bool) {
+	if csaComplete {
+		nextTeams := make(map[string]*Team, len(teams))
+		for _, t := range teams {
+			nextTeams[t.ID] = t
+		}
+
+		c.Users.teams = nextTeams
+
+		return
+	}
+
+	for _, t := range teams {
+		c.Users.teams[t.ID] = t
+	}
 }
 
 func (c *Client) logChannelsSummary() {
@@ -267,6 +281,14 @@ func isRetainedChannel(id string, conv *Conversation, convs, csaChans map[string
 	return conv != nil && conv.Type == ConversationChannel && !csaComplete
 }
 
+func (c *Client) removeConversationLocked(convID string) {
+	delete(c.Users.joinedChannels, convID)
+	delete(c.Users.conversations, convID)
+	delete(c.Users.channelMembers, convID)
+	delete(c.Users.channelAdmins, convID)
+	delete(c.Users.channelLastViewedAt, convID)
+}
+
 func (c *Client) reconcileRemovedChannelsLocked(convs, csaChans map[string]*Conversation, convsComplete, csaComplete bool) {
 	if !convsComplete {
 		return
@@ -280,9 +302,7 @@ func (c *Client) reconcileRemovedChannelsLocked(convs, csaChans map[string]*Conv
 
 	for id, conv := range c.Users.conversations {
 		if !isRetainedChannel(id, conv, convs, csaChans, csaComplete) {
-			delete(c.Users.conversations, id)
-			delete(c.Users.channelMembers, id)
-			delete(c.Users.channelLastViewedAt, id)
+			c.removeConversationLocked(id)
 		}
 	}
 }
@@ -1128,26 +1148,89 @@ func (c *Client) RemoveChannelMember(ctx context.Context, conversationID, userMR
 	if set, ok := c.Users.channelMembers[conversationID]; ok {
 		delete(set, userMRI)
 	}
+
+	if admins, ok := c.Users.channelAdmins[conversationID]; ok {
+		delete(admins, userMRI)
+	}
+
+	if conv, ok := c.Users.conversations[conversationID]; ok {
+		conv.Members = slices.DeleteFunc(conv.Members, func(m string) bool {
+			return m == userMRI
+		})
+	}
 	c.Users.mu.Unlock()
 
 	return nil
 }
 
+type conversationSnapshot struct {
+	conv          *Conversation
+	joined        bool
+	members       map[string]struct{}
+	admins        map[string]struct{}
+	lastViewedAt  int64
+	hasLastViewed bool
+}
+
+func (c *Client) snapshotConversationLocked(convID string) conversationSnapshot {
+	snap := conversationSnapshot{
+		conv: c.Users.conversations[convID],
+	}
+
+	_, snap.joined = c.Users.joinedChannels[convID]
+	snap.members = c.Users.channelMembers[convID]
+	snap.admins = c.Users.channelAdmins[convID]
+	snap.lastViewedAt, snap.hasLastViewed = c.Users.channelLastViewedAt[convID]
+
+	return snap
+}
+
+func (c *Client) restoreConversationLocked(convID string, snap conversationSnapshot) {
+	if snap.conv != nil {
+		c.Users.conversations[convID] = snap.conv
+	}
+
+	if snap.joined {
+		c.Users.joinedChannels[convID] = struct{}{}
+	}
+
+	if snap.members != nil {
+		c.Users.channelMembers[convID] = snap.members
+	}
+
+	if snap.admins != nil {
+		c.Users.channelAdmins[convID] = snap.admins
+	}
+
+	if snap.hasLastViewed {
+		c.Users.channelLastViewedAt[convID] = snap.lastViewedAt
+	}
+}
+
 // LeaveChannel removes the current user from conversationID.
+// Local membership is removed before the HTTP request and restored on error so
+// concurrent Trouter events cannot observe stale membership during teardown.
 func (c *Client) LeaveChannel(ctx context.Context, conversationID string) error {
 	me := c.Me()
 	if me == nil || me.MRI == "" {
 		return errors.New("msteamsclient: current user MRI unknown")
 	}
 
+	c.Users.mu.Lock()
+	snap := c.snapshotConversationLocked(conversationID)
+	c.removeConversationLocked(conversationID)
+	c.Users.mu.Unlock()
+
 	err := c.RemoveChannelMember(ctx, conversationID, me.MRI)
 	if err != nil {
+		c.Users.mu.Lock()
+		if !c.loggedOut.Load() {
+			c.restoreConversationLocked(conversationID, snap)
+		}
+		c.Users.mu.Unlock()
+
 		return err
 	}
-
-	c.Users.mu.Lock()
-	delete(c.Users.joinedChannels, conversationID)
-	c.Users.mu.Unlock()
 
 	return nil
 }

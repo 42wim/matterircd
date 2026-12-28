@@ -14,11 +14,25 @@ import (
 const (
 	maxIRCChannelNameLen = 64
 	maxIRCNickLen        = 48
+	selfNotesConvID      = "48:notes"
+	dmUnqSuffix          = "@unq.gbl.spaces"
 )
 
 // rebuildNames computes deterministic, collision-free IRC channel names for all
 // cached Teams channels and group chats, and IRC nicks for cached users.
 func (m *MSTeams) rebuildNames() {
+	_, _ = m.rebuildNamesWithDiff()
+}
+
+// rebuildNamesWithDiff rebuilds IRC names and returns:
+//  1. IDs of non-DM conversations whose IRC channel name changed from a previous
+//     non-empty name, ordered so vacated names are released before being claimed.
+//  2. IDs of previously known non-DM conversations removed from the active cache.
+func (m *MSTeams) rebuildNamesWithDiff() ([]string, []string) {
+	if m.mc == nil {
+		return nil, nil
+	}
+
 	convs := m.mc.GetChannels()
 	users := m.mc.GetUsers()
 	teams := m.mc.GetTeams()
@@ -27,8 +41,89 @@ func (m *MSTeams) rebuildNames() {
 	m.namesMu.Lock()
 	defer m.namesMu.Unlock()
 
+	prevChanByID := m.chanByID
+
 	m.rebuildNicksLocked(users)
 	m.rebuildChannelNamesLocked(convs, teams, prefixMain)
+
+	return orderRenamedChannels(prevChanByID, m.chanByID), diffRemovedChannels(prevChanByID, m.chanByID)
+}
+
+func isDirectConvID(id string) bool {
+	return id == selfNotesConvID || strings.HasSuffix(id, dmUnqSuffix)
+}
+
+func diffRemovedChannels(prevChanByID, nextChanByID map[string]string) []string {
+	var removed []string
+
+	for id, oldName := range prevChanByID {
+		if _, exists := nextChanByID[id]; exists {
+			continue
+		}
+
+		if oldName == "" || oldName == id || isDirectConvID(id) {
+			continue
+		}
+
+		removed = append(removed, id)
+	}
+
+	slices.Sort(removed)
+
+	return removed
+}
+
+func orderRenamedChannels(prevChanByID, nextChanByID map[string]string) []string {
+	var remaining []string
+
+	for id, newName := range nextChanByID {
+		oldName := prevChanByID[id]
+		if oldName == "" || oldName == newName || oldName == id || newName == id || isDirectConvID(id) {
+			continue
+		}
+
+		remaining = append(remaining, id)
+	}
+
+	if len(remaining) <= 1 {
+		return remaining
+	}
+
+	slices.Sort(remaining)
+
+	ordered := make([]string, 0, len(remaining))
+
+	for len(remaining) > 0 {
+		oldNames := make(map[string]struct{}, len(remaining))
+		for _, id := range remaining {
+			if oldName := prevChanByID[id]; oldName != "" && !strings.EqualFold(oldName, nextChanByID[id]) {
+				oldNames[strings.ToLower(oldName)] = struct{}{}
+			}
+		}
+
+		var nextRemaining []string
+
+		progressed := false
+
+		for _, id := range remaining {
+			if _, occupied := oldNames[strings.ToLower(nextChanByID[id])]; occupied {
+				nextRemaining = append(nextRemaining, id)
+			} else {
+				ordered = append(ordered, id)
+				progressed = true
+			}
+		}
+
+		if !progressed {
+			ordered = append(ordered, nextRemaining...)
+
+			break
+		}
+
+		remaining = nextRemaining
+	}
+
+	return ordered
 }
 
 func (m *MSTeams) rebuildNicksLocked(users []*msteamsclient.User) {

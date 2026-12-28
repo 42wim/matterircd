@@ -92,14 +92,17 @@ func (m *MSTeams) handleConnected() {
 
 func (m *MSTeams) handleDisconnected(err error) {
 	if errors.Is(err, msteamsclient.ErrAuthExpired) {
-		m.authExpired.Store(true)
-		m.connected.Store(false)
+		_ = m.recordAuthExpired(err)
 	}
 
 	logger.Debugf("Trouter disconnected: %v", err)
 }
 
 func (m *MSTeams) sendEvent(ev *bridge.Event) {
+	if m.loggedOut.Load() || m.eventChan == nil {
+		return
+	}
+
 	select {
 	case m.eventChan <- ev:
 	case <-m.done:
@@ -413,9 +416,11 @@ func (m *MSTeams) handleTyping(msg *msteamsclient.Message) {
 		return
 	}
 
-	m.ensureConversationSynced(m.ctx, msg.Channel)
+	if m.mc == nil || m.mc.GetChannel(msg.Channel) == nil {
+		return
+	}
 
-	sender := m.resolveUserInfo(m.ctx, msg.UserID, msg.Username)
+	sender := m.cachedUserInfo(msg.UserID, msg.Username)
 	if sender == nil {
 		return
 	}
@@ -436,7 +441,8 @@ func (m *MSTeams) handleTopicChange(msg *msteamsclient.Message) {
 		return
 	}
 
-	m.rebuildNames()
+	renamed, _ := m.rebuildNamesWithDiff()
+	m.emitRenamedChannels(renamed, "")
 
 	m.sendEvent(&bridge.Event{
 		Type: "channel_topic",
@@ -448,6 +454,38 @@ func (m *MSTeams) handleTopicChange(msg *msteamsclient.Message) {
 	})
 }
 
+func (m *MSTeams) prefetchMemberChangeUsers(msg *msteamsclient.Message) {
+	allMRIs := make([]string, 0, len(msg.Members)+1)
+	if msg.UserID != "" {
+		allMRIs = append(allMRIs, msg.UserID)
+	}
+
+	allMRIs = append(allMRIs, msg.Members...)
+
+	resolveCtx, cancel := context.WithTimeout(m.ctx, memberResolveTimeout)
+	_, _ = m.prefetchUsers(resolveCtx, allMRIs)
+
+	cancel()
+}
+
+func (m *MSTeams) buildMemberChangeUsers(msg *msteamsclient.Message, added bool) (*bridge.UserInfo, []*bridge.UserInfo, bool) {
+	actor := m.cachedUserInfo(msg.UserID, "")
+	users := make([]*bridge.UserInfo, 0, len(msg.Members))
+	selfRemoved := false
+
+	for _, mri := range msg.Members {
+		if !added && m.isOwnMRI(mri) {
+			selfRemoved = true
+		}
+
+		if info := m.cachedUserInfo(mri, ""); info != nil {
+			users = append(users, info)
+		}
+	}
+
+	return actor, users, selfRemoved
+}
+
 func (m *MSTeams) handleMemberChange(msg *msteamsclient.Message, added bool) {
 	if msg.Channel == "" || len(msg.Members) == 0 || m.isDMConversation(msg.Channel) {
 		return
@@ -457,20 +495,14 @@ func (m *MSTeams) handleMemberChange(msg *msteamsclient.Message, added bool) {
 		m.ensureConversationSynced(m.ctx, msg.Channel)
 	}
 
-	actor := m.resolveUserInfo(m.ctx, msg.UserID, "")
-	users := make([]*bridge.UserInfo, 0, len(msg.Members))
+	m.prefetchMemberChangeUsers(msg)
 
-	for _, mri := range msg.Members {
-		if info := m.resolveUserInfo(m.ctx, mri, ""); info != nil {
-			users = append(users, info)
-		}
-	}
+	renamed, removed := m.rebuildNamesWithDiff()
 
+	actor, users, selfRemoved := m.buildMemberChangeUsers(msg, added)
 	if len(users) == 0 {
 		return
 	}
-
-	m.rebuildNames()
 
 	ts := time.Now().UnixMilli()
 	if !msg.Timestamp.IsZero() {
@@ -487,6 +519,7 @@ func (m *MSTeams) handleMemberChange(msg *msteamsclient.Message, added bool) {
 				CreateAt:  ts,
 			},
 		})
+		m.emitRenamedChannels(renamed, "")
 
 		return
 	}
@@ -500,28 +533,29 @@ func (m *MSTeams) handleMemberChange(msg *msteamsclient.Message, added bool) {
 			CreateAt:  ts,
 		},
 	})
+
+	if selfRemoved {
+		m.pruneRemovedConversationState(msg.Channel)
+
+		if slices.Contains(removed, msg.Channel) {
+			m.emitDeletedChannels([]string{msg.Channel}, "")
+		}
+
+		m.emitRenamedChannels(renamed, msg.Channel)
+
+		return
+	}
+
+	m.emitRenamedChannels(renamed, "")
 }
 
 func (m *MSTeams) handleConversationUpdate(msg *msteamsclient.Message) {
-	if msg.Channel == "" {
+	if msg.Channel == "" || m.isDMConversation(msg.Channel) {
 		return
 	}
 
-	m.rebuildNames()
-
-	conv := m.mc.GetChannel(msg.Channel)
-	if conv == nil {
-		return
-	}
-
-	m.sendEvent(&bridge.Event{
-		Type: "channel_update",
-		Data: &bridge.ChannelUpdateEvent{
-			ChannelID:   conv.ID,
-			Name:        m.ircChannelName(conv.ID),
-			DisplayName: conv.DisplayName,
-		},
-	})
+	renamed, _ := m.rebuildNamesWithDiff()
+	m.emitRenamedChannels(renamed, "")
 }
 
 func (m *MSTeams) handlePresenceChange(msg *msteamsclient.Message) {
@@ -539,11 +573,21 @@ func (m *MSTeams) handlePresenceChange(msg *msteamsclient.Message) {
 }
 
 func (m *MSTeams) chatMessageToEvent(ctx context.Context, post *msteamsclient.ChatMessage, eventKind string) *bridge.Event {
+	return m.chatMessageToEventWithBatch(ctx, post, eventKind, nil, false)
+}
+
+func (m *MSTeams) chatMessageToEventWithBatch(ctx context.Context, post *msteamsclient.ChatMessage, eventKind string, attempted map[string]struct{}, batchFailed bool) *bridge.Event {
 	if post == nil || post.ConversationID == "" {
 		return nil
 	}
 
-	sender := m.resolveUserInfo(ctx, post.FromMRI, post.DisplayName)
+	var sender *bridge.UserInfo
+	if _, alreadyTried := attempted[post.FromMRI]; alreadyTried {
+		sender = m.resolveCachedOrBatchUserInfo(post.FromMRI, post.DisplayName, batchFailed)
+	} else {
+		sender = m.resolveUserInfo(ctx, post.FromMRI, post.DisplayName)
+	}
+
 	if sender == nil {
 		return nil
 	}
@@ -1081,7 +1125,7 @@ func (m *MSTeams) isLogExcludedChannel(convID string) bool {
 		return false
 	}
 
-	if convID == "48:notes" || strings.HasSuffix(convID, "@unq.gbl.spaces") {
+	if isDirectConvID(convID) {
 		return false
 	}
 
@@ -1151,7 +1195,7 @@ func (m *MSTeams) isDMConversation(convID string) bool {
 		return false
 	}
 
-	if trimmed == "48:notes" || strings.HasSuffix(trimmed, "@unq.gbl.spaces") {
+	if isDirectConvID(trimmed) {
 		return true
 	}
 
