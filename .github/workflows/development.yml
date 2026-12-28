@@ -21,9 +21,15 @@ on:
 concurrency:
   group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+permissions:
+  contents: read
 jobs:
   changes:
     runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
     outputs:
       go: ${{ steps.filter.outputs.go }}
       lint: ${{ steps.filter.outputs.lint }}
@@ -66,6 +72,7 @@ jobs:
     name: golangci-lint
     needs: changes
     if: "!cancelled() && needs.changes.result != 'skipped'"
+    timeout-minutes: 15
     runs-on: ubuntu-26.04
     steps:
       - name: Skip golangci-lint
@@ -187,6 +194,7 @@ jobs:
       (github.event_name == 'push' ||
        needs.changes.outputs.go == 'true' ||
        needs.changes.result == 'failure')
+    timeout-minutes: 15
     strategy:
       matrix:
         go-version: [1.26, 1.27]
@@ -238,7 +246,7 @@ jobs:
           fi
 
       - name: Test
-        run: go test -race ./... -mod=vendor
+        run: go test -race -tags goolm ./... -mod=vendor
 
       - name: Update Go build cache baseline
         if: github.event_name == 'push' && steps.cache-restore.outputs.cache-hit != 'true'
@@ -251,7 +259,7 @@ jobs:
               if [[ "$base" =~ ^[0-9]+$ ]] && [ "$base" -gt 0 ] && [ "$cur" -gt $((base * 3 / 2)) ]; then
                 echo "Go test cache ($cur B) exceeded 1.5x baseline ($base B) after test; rebuilding fresh cache."
                 rm -rf "$HOME/.cache/go-build" "$HOME/.cache/go-build-baseline"
-                go test -race -run='^$' ./... -mod=vendor
+                go test -race -tags goolm -run='^$' ./... -mod=vendor
                 cur=$(du -sb "$HOME/.cache/go-build" | cut -f1)
                 echo "$cur" > "$HOME/.cache/go-build-baseline"
               fi
@@ -284,6 +292,7 @@ jobs:
     concurrency:
       group: build-${{ github.event_name == 'pull_request' && (needs.changes.outputs.build == 'true' || needs.changes.result == 'failure') && (github.event.pull_request.user.login != 'hloeung' || (github.event.action != 'opened' && contains(github.event.pull_request.labels.*.name, 'run-ci'))) && format('pr-{0}', github.event.pull_request.number) || github.run_id }}
       cancel-in-progress: ${{ github.event_name == 'pull_request' && (needs.changes.outputs.build == 'true' || needs.changes.result == 'failure') && (github.event.pull_request.user.login != 'hloeung' || (github.event.action != 'opened' && contains(github.event.pull_request.labels.*.name, 'run-ci'))) }}
+    timeout-minutes: 15
     runs-on: ubuntu-26.04
     steps:
       - name: Checkout code
