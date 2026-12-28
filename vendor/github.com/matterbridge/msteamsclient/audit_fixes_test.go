@@ -514,6 +514,22 @@ func TestLeaveChannelPreRPCRemovalRollbackAndPruning(t *testing.T) {
 	}
 
 	assertConversationCachedState(t, c, convID, "8:orgid:me", false, 0)
+
+	// Failed LeaveChannel after concurrent Logout must not resurrect purged caches.
+	c.Users.mu.Lock()
+	c.Users.conversations[convID] = &Conversation{ID: convID, Type: ConversationGroup}
+	c.Users.joinedChannels[convID] = struct{}{}
+	c.Users.mu.Unlock()
+
+	failDelete.Store(true)
+	c.loggedOut.Store(true)
+
+	err = c.LeaveChannel(t.Context(), convID)
+	if err == nil {
+		t.Fatal("expected LeaveChannel error after Logout")
+	}
+
+	assertConversationCachedState(t, c, convID, "8:orgid:me", false, 0)
 }
 
 func TestApplyMemberActivitySelfRemoveAndTeamAdminPruning(t *testing.T) {
@@ -614,6 +630,10 @@ func TestHandleTrouterConversationUpdateFiltersReadReceiptsAndDMs(t *testing.T) 
 
 	if got := c.GetChannelLastViewedAt(dmID); got != 1700000002000 {
 		t.Fatalf("expected DM LastViewedAt updated, got %d", got)
+	}
+
+	if dmConv := c.GetChannel(dmID); dmConv == nil || dmConv.Topic != "" || dmConv.DisplayName != "" {
+		t.Fatalf("expected 1:1 DM Topic/DisplayName unchanged, got %+v", dmConv)
 	}
 
 	if len(c.MessageChan) != 0 {

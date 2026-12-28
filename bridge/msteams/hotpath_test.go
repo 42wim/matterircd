@@ -2493,6 +2493,21 @@ func TestMSTeamsStage9aLifecycleAuthExpiredConnectDedupAndLogoutPurge(t *testing
 
 	assert.True(t, m2.Connected())
 
+	// First post-New handleWsConnect skips redundant resolveConversationMembers fan-out;
+	// a subsequent disconnect + reconnect runs full reconnect sync.
+	var wsConnectInvokes atomic.Int32
+
+	m2.handleWsConnect(func() { wsConnectInvokes.Add(1) })
+	assert.Equal(t, int32(1), wsConnectInvokes.Load())
+	assert.True(t, m2.initialWsConnectSeen.Load())
+
+	m2.handleWsDisconnect(errors.New("transient drop"), nil)
+	assert.False(t, m2.Connected())
+
+	m2.handleWsConnect(func() { wsConnectInvokes.Add(1) })
+	assert.Equal(t, int32(2), wsConnectInvokes.Load())
+	assert.True(t, m2.Connected())
+
 	// Trailing non-auth disconnect after authExpired is suppressed; authExpired notifies once.
 	var authNotifies atomic.Int32
 
@@ -2643,8 +2658,13 @@ func TestMSTeamsStage9aCacheOnlyTypingAndBatchedUserResolution(t *testing.T) {
 		<-evCh
 	}
 
-	// 3. GetChannelUsers must not fire N serial ResolveUsersOnce calls for unresolvable MRIs.
+	// 3. GetChannelUsers must not fire N serial ResolveUsersOnce calls for unresolvable MRIs,
+	// and must upgrade a previously fallback user-<hash> nick when resolved in batch.
 	profileCalls.Store(0)
+
+	m.namesMu.Lock()
+	m.nickByMRI["8:orgid:u1"] = "user-" + shortHash("8:orgid:u1")
+	m.namesMu.Unlock()
 
 	users, err := m.GetChannelUsers(t.Context(), convID)
 	if err != nil {
@@ -2653,18 +2673,26 @@ func TestMSTeamsStage9aCacheOnlyTypingAndBatchedUserResolution(t *testing.T) {
 
 	assert.Len(t, users, 3)
 	assert.Equal(t, int32(1), profileCalls.Load(), "GetChannelUsers must only do 1 batch ResolveUsers RPC")
+	assert.NotEqual(t, "user-"+shortHash("8:orgid:u1"), users[0].Nick, "expected fallback nick upgraded after batch resolution")
 
-	// 4. chatMessagesToEvents batches all uncached authors in 1 ResolveUsers call (no per-message serial POSTs).
+	// 4. chatMessagesToEvents batches all uncached authors in 1 ResolveUsers call (no per-message serial POSTs),
+	// and still caches imdisplayname fallback so unresolvable/personal senders get human nicks instead of user-<hash>.
 	profileCalls.Store(0)
 
 	msgs := []*msteamsclient.ChatMessage{
 		{ID: "1700000001000", ConversationID: convID, FromMRI: "8:orgid:new1", ContentText: "one", CreateAt: 1700000001000},
 		{ID: "1700000002000", ConversationID: convID, FromMRI: "8:orgid:new2", ContentText: "two", CreateAt: 1700000002000},
-		{ID: "1700000003000", ConversationID: convID, FromMRI: "8:orgid:missing2", ContentText: "three", CreateAt: 1700000003000},
+		{ID: "1700000003000", ConversationID: convID, FromMRI: "8:orgid:missing2", DisplayName: "Charlie Fallback", ContentText: "three", CreateAt: 1700000003000},
 	}
 	events := m.chatMessagesToEvents(t.Context(), msgs, "scrollback")
 	assert.Len(t, events, 3)
 	assert.Equal(t, int32(1), profileCalls.Load(), "chatMessagesToEvents must batch ResolveUsers in 1 RPC")
+
+	if cm, ok := events[2].Data.(*bridge.ChannelMessageEvent); assert.True(t, ok) {
+		assert.Equal(t, "charlie.fallback", cm.Sender.Nick)
+	}
+
+	assert.NotNil(t, mc.GetUser("8:orgid:missing2"), "expected DisplayName fallback cached after successful batch ResolveUsers")
 }
 
 func TestMSTeamsStage9aChannelLifecyclePartUpdateRenameAndSelfKick(t *testing.T) {
@@ -2812,4 +2840,97 @@ func TestMSTeamsStage9aChannelLifecyclePartUpdateRenameAndSelfKick(t *testing.T)
 	_, stillSynced := m.convSyncLast[grp2ID]
 	m.convSyncMu.Unlock()
 	assert.False(t, stillSynced)
+}
+
+func TestMSTeamsStage9aSelfKickAndCollisionRenameOrder(t *testing.T) {
+	const (
+		kickID = "19:kicked@thread.v2"
+		dmID   = "19:alice_me@unq.gbl.spaces"
+	)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+
+		switch {
+		case r.Method == http.MethodDelete && strings.Contains(r.URL.Path, "/members/"):
+			w.WriteHeader(http.StatusOK)
+		case strings.Contains(r.URL.Path, "/conversations"):
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"conversations": []map[string]any{
+					{"id": kickID, "threadProperties": map[string]any{"topic": "Kicked", "threadType": "chat"}},
+					{"id": dmID, "properties": map[string]any{"oneOnOne": "true"}},
+				},
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	mc := msteamsclient.New(msteamsclient.Credentials{
+		AccountType:    msteamsclient.AccountPersonal,
+		ChatServiceURL: srv.URL,
+		TokenState: &msteamsclient.TokenState{ //nolint:gosec // test fixture
+			AccountType:      msteamsclient.AccountPersonal,
+			SkypeToken:       "tok",
+			SkypeTokenExpiry: time.Now().Add(time.Hour),
+			UserMRI:          "8:live:me",
+			DisplayName:      "Me",
+			Endpoints:        msteamsclient.RegionEndpoints{ChatService: srv.URL},
+		},
+	})
+	mc.DisableTrouter = true
+
+	err := mc.Login(t.Context())
+	if err != nil {
+		t.Fatalf("Login failed: %v", err)
+	}
+
+	evCh := make(chan *bridge.Event, 16)
+	m := &MSTeams{
+		mc:           mc,
+		cfg:          loadTestMSTeamsConfig(t),
+		ctx:          t.Context(),
+		done:         make(chan struct{}),
+		eventChan:    evCh,
+		chanByID:     make(map[string]string),
+		idByChan:     make(map[string]string),
+		nickByMRI:    make(map[string]string),
+		mriByNick:    make(map[string]string),
+		convSyncLast: map[string]time.Time{kickID: time.Now()},
+	}
+	m.rebuildNames()
+
+	// Remove kickID from client cache (as msteamsclient applyMemberActivityLocked does on self-removal).
+	err = mc.LeaveChannel(t.Context(), kickID)
+	if err != nil {
+		t.Fatalf("LeaveChannel setup failed: %v", err)
+	}
+
+	m.handleMemberChange(&msteamsclient.Message{
+		Channel:   kickID,
+		UserID:    "8:live:admin",
+		Members:   []string{"8:live:me"},
+		Timestamp: time.Now(),
+	}, false)
+
+	if assert.Len(t, evCh, 2) {
+		ev1 := <-evCh
+		assert.Equal(t, "channel_remove", ev1.Type)
+
+		ev2 := <-evCh
+		assert.Equal(t, "channel_delete", ev2.Type)
+	}
+
+	m.convSyncMu.Lock()
+	_, kickStillSynced := m.convSyncLast[kickID]
+	m.convSyncMu.Unlock()
+	assert.False(t, kickStillSynced)
+
+	// orderRenamedChannels orders vacated names before channels claiming them.
+	ordered := orderRenamedChannels(
+		map[string]string{"c1": "foo", "c2": "foo-1"},
+		map[string]string{"c1": "foo-2", "c2": "foo"},
+	)
+	assert.Equal(t, []string{"c1", "c2"}, ordered)
 }

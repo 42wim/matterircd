@@ -113,6 +113,7 @@ type Client struct {
 
 	connected         atomic.Bool
 	wsConnected       atomic.Bool
+	loggedOut         atomic.Bool
 	sessionExpired    atomic.Bool
 	sessionExpiredErr atomic.Pointer[error]
 	initialSyncLogged atomic.Bool
@@ -305,6 +306,7 @@ func (c *Client) Endpoints() RegionEndpoints {
 // channel/conversation synchronization. Phase 3 adds the Trouter real-time loop.
 func (c *Client) Login(ctx context.Context) error {
 	c.initHTTPClient()
+	c.loggedOut.Store(false)
 	c.sessionExpired.Store(false)
 	c.sessionExpiredErr.Store(nil)
 
@@ -394,6 +396,7 @@ func (c *Client) storedSessionExpiredErr(fallback error) error {
 
 // Logout terminates background goroutines, purges cached state, and marks the client disconnected.
 func (c *Client) Logout(_ context.Context) error {
+	c.loggedOut.Store(true)
 	c.connected.Store(false)
 	c.wsConnected.Store(false)
 

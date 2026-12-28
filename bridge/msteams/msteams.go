@@ -63,6 +63,7 @@ type MSTeams struct {
 
 	done        chan struct{}
 	logoutOnce  sync.Once
+	startupMu   sync.Mutex
 	workerMu    sync.Mutex
 	reconnectMu sync.Mutex
 	wg          sync.WaitGroup
@@ -204,6 +205,7 @@ func (m *MSTeams) finalizeStartup(
 	if m.authExpired.Load() {
 		m.abortStartup(bridgeCancel)
 		m.logoutClientSync(ctx, mc)
+		m.awaitTokenSaves()
 
 		return nil, nil, m.storedAuthExpiredErr()
 	}
@@ -211,12 +213,21 @@ func (m *MSTeams) finalizeStartup(
 	if bridgeCtx.Err() != nil {
 		m.abortStartup(bridgeCancel)
 		m.logoutClientSync(ctx, mc)
+		m.awaitTokenSaves()
 
 		return nil, nil, bridgeCtx.Err()
 	}
 
+	m.startupMu.Lock()
 	m.connected.Store(mc.Connected() && !m.preLoginDisconnected.Load())
 	m.initialLoginDone.Store(true)
+
+	runInitialConnect := !m.authExpired.Load() && !m.loggedOut.Load() && m.ctx.Err() == nil &&
+		!m.preLoginDisconnected.Load() && m.initialConnectPending.Swap(false) && onWsConnect != nil
+	if runInitialConnect {
+		m.initialWsConnectSeen.Store(true)
+	}
+	m.startupMu.Unlock()
 
 	// Re-check after publishing initialLoginDone in case authExpired fired in
 	// the narrow window right before initialLoginDone became true.
@@ -227,14 +238,16 @@ func (m *MSTeams) finalizeStartup(
 
 	m.goTracked(m.handleMSTeams)
 
-	if !m.authExpired.Load() && !m.loggedOut.Load() && m.ctx.Err() == nil &&
-		!m.preLoginDisconnected.Load() && m.initialConnectPending.Swap(false) && onWsConnect != nil {
-		m.initialWsConnectSeen.Store(true)
-
+	if runInitialConnect {
 		go onWsConnect()
 	}
 
 	return m, mc, nil
+}
+
+func (m *MSTeams) awaitTokenSaves() {
+	m.tokenSaveMu.Lock()
+	m.tokenSaveMu.Unlock() //nolint:staticcheck // Deliberate barrier awaiting any active OnTokenUpdate write.
 }
 
 func (m *MSTeams) abortStartup(cancel context.CancelFunc) {
@@ -365,12 +378,15 @@ func (m *MSTeams) prepareWsConnect() bool {
 		return false
 	}
 
+	m.startupMu.Lock()
 	if !m.initialLoginDone.Load() {
 		m.preLoginDisconnected.Store(false)
 		m.initialConnectPending.Store(true)
+		m.startupMu.Unlock()
 
 		return false
 	}
+	m.startupMu.Unlock()
 
 	m.reconnectMu.Lock()
 	defer m.reconnectMu.Unlock()
@@ -379,11 +395,14 @@ func (m *MSTeams) prepareWsConnect() bool {
 		return false
 	}
 
+	m.startupMu.Lock()
 	m.preLoginDisconnected.Store(false)
 	m.connected.Store(true)
+	skipInitial := m.initialWsConnectSeen.CompareAndSwap(false, true) && !m.hadDisconnect.Load()
+	m.startupMu.Unlock()
 
 	// Skip redundant startup member/name fan-out on the first Trouter connect right after New().
-	if m.initialWsConnectSeen.CompareAndSwap(false, true) && !m.hadDisconnect.Load() {
+	if skipInitial {
 		return m.isSessionActive()
 	}
 
@@ -419,22 +438,25 @@ func (m *MSTeams) prepareWsDisconnect(err error) (bool, bool, error) {
 	}
 	defer m.wg.Done()
 
+	m.startupMu.Lock()
 	m.initialConnectPending.Store(false)
 	m.hadDisconnect.Store(true)
 
-	if !m.initialLoginDone.Load() {
+	loginDone := m.initialLoginDone.Load()
+	if !loginDone {
 		m.preLoginDisconnected.Store(true)
 	}
+	m.startupMu.Unlock()
 
 	if errors.Is(err, msteamsclient.ErrAuthExpired) {
 		wrapped := m.recordAuthExpired(err)
 
-		return true, m.initialLoginDone.Load(), wrapped
+		return true, loginDone, wrapped
 	}
 
 	m.connected.Store(false)
 
-	if !m.initialLoginDone.Load() || m.authExpired.Load() {
+	if !loginDone || m.authExpired.Load() {
 		return false, false, nil
 	}
 
@@ -725,11 +747,7 @@ func (m *MSTeams) Logout(ctx context.Context) error {
 
 		m.wg.Wait()
 		m.logoutClientSync(ctx, m.mc)
-
-		// Wait for any in-flight token file write to finish before returning.
-		m.tokenSaveMu.Lock()
-		m.tokenSaveMu.Unlock() //nolint:staticcheck // Deliberate barrier awaiting any active OnTokenUpdate write.
-
+		m.awaitTokenSaves()
 		m.purgeCaches()
 	})
 
@@ -1691,11 +1709,11 @@ func (m *MSTeams) GetChannelUsers(ctx context.Context, channelID string) ([]*bri
 		return nil, err
 	}
 
-	m.prefetchUsers(ctx, members)
+	_, batchFailed := m.prefetchUsers(ctx, members)
 
 	users := make([]*bridge.UserInfo, 0, len(members))
 	for _, mri := range members {
-		if info := m.cachedUserInfo(mri, ""); info != nil {
+		if info := m.resolveCachedOrBatchUserInfo(mri, "", batchFailed); info != nil {
 			users = append(users, info)
 		}
 	}
@@ -2162,9 +2180,9 @@ func (m *MSTeams) resolveTypingTarget(ctx context.Context, target string) string
 	return ""
 }
 
-func (m *MSTeams) prefetchUsers(ctx context.Context, mris []string) map[string]struct{} {
+func (m *MSTeams) prefetchUsers(ctx context.Context, mris []string) (map[string]struct{}, bool) {
 	if m.mc == nil || len(mris) == 0 {
-		return nil
+		return nil, false
 	}
 
 	missing := make([]string, 0, len(mris))
@@ -2187,11 +2205,14 @@ func (m *MSTeams) prefetchUsers(ctx context.Context, mris []string) map[string]s
 		missing = append(missing, mri)
 	}
 
+	batchFailed := false
+
 	if len(missing) > 0 {
-		_, _ = m.mc.ResolveUsers(ctx, missing)
+		_, err := m.mc.ResolveUsers(ctx, missing)
+		batchFailed = err != nil
 	}
 
-	return seen
+	return seen, batchFailed
 }
 
 func (m *MSTeams) cachedUserInfo(mri, fallbackDisplay string) *bridge.UserInfo {
@@ -2226,11 +2247,11 @@ func (m *MSTeams) chatMessagesToEvents(ctx context.Context, msgs []*msteamsclien
 		}
 	}
 
-	attempted := m.prefetchUsers(ctx, mris)
+	attempted, batchFailed := m.prefetchUsers(ctx, mris)
 
 	out := make([]*bridge.Event, 0, len(msgs))
 	for _, msg := range msgs {
-		if ev := m.chatMessageToEventWithBatch(ctx, msg, eventKind, attempted); ev != nil {
+		if ev := m.chatMessageToEventWithBatch(ctx, msg, eventKind, attempted, batchFailed); ev != nil {
 			out = append(out, ev)
 		}
 	}
@@ -2358,16 +2379,34 @@ func (m *MSTeams) applyFallbackDisplayName(u *msteamsclient.User, mri, fallbackD
 	return u
 }
 
+func (m *MSTeams) resolveCachedOrBatchUserInfo(mri, fallbackDisplay string, resolveFailed bool) *bridge.UserInfo {
+	if mri == "" {
+		return nil
+	}
+
+	var u *msteamsclient.User
+	if m.mc != nil {
+		u = m.mc.GetUser(mri)
+	}
+
+	return m.finishResolveUserInfo(mri, fallbackDisplay, u, resolveFailed)
+}
+
 func (m *MSTeams) resolveUserInfo(ctx context.Context, mri, fallbackDisplay string) *bridge.UserInfo {
 	if mri == "" {
 		return nil
 	}
 
+	u, resolveFailed := m.lookupOrResolveUser(ctx, mri)
+
+	return m.finishResolveUserInfo(mri, fallbackDisplay, u, resolveFailed)
+}
+
+func (m *MSTeams) finishResolveUserInfo(mri, fallbackDisplay string, u *msteamsclient.User, resolveFailed bool) *bridge.UserInfo {
 	m.namesMu.RLock()
 	oldNick := m.nickByMRI[mri]
 	m.namesMu.RUnlock()
 
-	u, resolveFailed := m.lookupOrResolveUser(ctx, mri)
 	u = m.applyFallbackDisplayName(u, mri, fallbackDisplay, resolveFailed)
 
 	// Rebuild nicks if msteamsclient learned a display name / email (e.g. from a

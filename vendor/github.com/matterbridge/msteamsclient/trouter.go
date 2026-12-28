@@ -1279,7 +1279,7 @@ func (c *Client) applyConversationUpdateLocked(upd *trouterConvUpdate) bool {
 	}
 
 	isDM := conv.Type == ConversationDM || conv.Type == ConversationSelfNote
-	if upd.ThreadProperties.Topic == "" || upd.ThreadProperties.Topic == conv.Topic {
+	if isDM || upd.ThreadProperties.Topic == "" || upd.ThreadProperties.Topic == conv.Topic {
 		return false
 	}
 
@@ -1288,7 +1288,7 @@ func (c *Client) applyConversationUpdateLocked(upd *trouterConvUpdate) bool {
 		conv.DisplayName = upd.ThreadProperties.Topic
 	}
 
-	return !isDM
+	return true
 }
 
 func (c *Client) handleTrouterConversationUpdate(resource json.RawMessage) {

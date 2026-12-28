@@ -463,7 +463,8 @@ func (m *MSTeams) prefetchMemberChangeUsers(msg *msteamsclient.Message) {
 	allMRIs = append(allMRIs, msg.Members...)
 
 	resolveCtx, cancel := context.WithTimeout(m.ctx, memberResolveTimeout)
-	m.prefetchUsers(resolveCtx, allMRIs)
+	_, _ = m.prefetchUsers(resolveCtx, allMRIs)
+
 	cancel()
 }
 
@@ -572,17 +573,17 @@ func (m *MSTeams) handlePresenceChange(msg *msteamsclient.Message) {
 }
 
 func (m *MSTeams) chatMessageToEvent(ctx context.Context, post *msteamsclient.ChatMessage, eventKind string) *bridge.Event {
-	return m.chatMessageToEventWithBatch(ctx, post, eventKind, nil)
+	return m.chatMessageToEventWithBatch(ctx, post, eventKind, nil, false)
 }
 
-func (m *MSTeams) chatMessageToEventWithBatch(ctx context.Context, post *msteamsclient.ChatMessage, eventKind string, attempted map[string]struct{}) *bridge.Event {
+func (m *MSTeams) chatMessageToEventWithBatch(ctx context.Context, post *msteamsclient.ChatMessage, eventKind string, attempted map[string]struct{}, batchFailed bool) *bridge.Event {
 	if post == nil || post.ConversationID == "" {
 		return nil
 	}
 
 	var sender *bridge.UserInfo
 	if _, alreadyTried := attempted[post.FromMRI]; alreadyTried {
-		sender = m.cachedUserInfo(post.FromMRI, post.DisplayName)
+		sender = m.resolveCachedOrBatchUserInfo(post.FromMRI, post.DisplayName, batchFailed)
 	} else {
 		sender = m.resolveUserInfo(ctx, post.FromMRI, post.DisplayName)
 	}

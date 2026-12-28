@@ -1224,7 +1224,9 @@ func (c *Client) LeaveChannel(ctx context.Context, conversationID string) error 
 	err := c.RemoveChannelMember(ctx, conversationID, me.MRI)
 	if err != nil {
 		c.Users.mu.Lock()
-		c.restoreConversationLocked(conversationID, snap)
+		if !c.loggedOut.Load() {
+			c.restoreConversationLocked(conversationID, snap)
+		}
 		c.Users.mu.Unlock()
 
 		return err
