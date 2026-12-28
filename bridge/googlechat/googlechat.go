@@ -36,6 +36,7 @@ const (
 	maxSyncFailEntries        = 256
 	userResolveMissCooldown   = 60 * time.Second
 	maxUserResolveMissEntries = 256
+	eventUserUpdated          = "user_updated"
 )
 
 var errPostNotInChannel = errors.New("post does not belong to channel")
@@ -93,6 +94,7 @@ type GoogleChat struct {
 	idByChan          map[string]string
 	nickByID          map[string]string
 	idByNick          map[string]string
+	realByID          map[string]string
 	tokenSaveMu       sync.Mutex
 	tokenWritesClosed bool
 
@@ -158,6 +160,7 @@ func New(
 		idByChan:    make(map[string]string),
 		nickByID:    make(map[string]string),
 		idByNick:    make(map[string]string),
+		realByID:    make(map[string]string),
 	}
 
 	g.dmChannelCache, _ = lru.New[string, string](128)
@@ -364,8 +367,9 @@ func (g *GoogleChat) prepareWsConnect() bool {
 	g.preLoginDisconnected.Store(false)
 	g.connected.Store(true)
 
-	renamed := g.rebuildNamesWithDiff()
+	renamed, changedUsers := g.rebuildNamesWithDiff()
 	g.emitRenamedChannels(renamed, "")
+	g.emitUpdatedUsers(changedUsers)
 
 	return !g.loggedOut.Load() && g.ctx.Err() == nil && !g.authExpired.Load()
 }
@@ -721,6 +725,7 @@ func (g *GoogleChat) purgeCaches() {
 	clear(g.idByChan)
 	clear(g.nickByID)
 	clear(g.idByNick)
+	clear(g.realByID)
 	g.namesMu.Unlock()
 
 	g.lastTypingMu.Lock()
@@ -820,9 +825,10 @@ func (g *GoogleChat) UpdateChannels(ctx context.Context) error {
 
 	g.resolveConversationMembers(ctx)
 
-	renamed := g.rebuildNamesWithDiff()
+	renamed, changedUsers := g.rebuildNamesWithDiff()
 	if g.initialLoginDone.Load() {
 		g.emitRenamedChannels(renamed, "")
+		g.emitUpdatedUsers(changedUsers)
 	}
 
 	return nil
@@ -916,9 +922,10 @@ func (g *GoogleChat) Part(ctx context.Context, channel string) error {
 
 	g.evictDMChannelCache(convID)
 
-	renamed := g.rebuildNamesWithDiff()
+	renamed, changedUsers := g.rebuildNamesWithDiff()
 	if g.initialLoginDone.Load() {
 		g.emitRenamedChannels(renamed, convID)
+		g.emitUpdatedUsers(changedUsers)
 	}
 
 	return nil
@@ -1405,9 +1412,10 @@ func (g *GoogleChat) CreateChannel(ctx context.Context, channelName, _ string) (
 		return nil, err
 	}
 
-	renamed := g.rebuildNamesWithDiff()
+	renamed, changedUsers := g.rebuildNamesWithDiff()
 	if g.initialLoginDone.Load() {
 		g.emitRenamedChannels(renamed, conv.ID)
+		g.emitUpdatedUsers(changedUsers)
 	}
 
 	return g.conversationToChannelInfo(conv), nil
@@ -2252,6 +2260,39 @@ func (g *GoogleChat) applyFallbackDisplayName(u *googlechatclient.User, userID, 
 	return u
 }
 
+func (g *GoogleChat) canEmitUserUpdates() bool {
+	return g.gc != nil && g.initialLoginDone.Load() && !g.loggedOut.Load() && !g.authExpired.Load()
+}
+
+func (g *GoogleChat) emitUpdatedUsers(userIDs []string) {
+	if len(userIDs) == 0 || !g.canEmitUserUpdates() {
+		return
+	}
+
+	for _, uid := range userIDs {
+		if uid == "" {
+			continue
+		}
+
+		u := g.gc.GetUser(uid)
+		if u == nil || u.Deleted {
+			continue
+		}
+
+		info := g.userToUserInfo(u)
+		if info == nil || info.Nick == "" {
+			continue
+		}
+
+		g.trySendEvent(&bridge.Event{
+			Type: eventUserUpdated,
+			Data: &bridge.UserUpdateEvent{
+				User: info,
+			},
+		})
+	}
+}
+
 func (g *GoogleChat) resolveUserInfo(ctx context.Context, userID, fallbackDisplay string) *bridge.UserInfo {
 	if userID == "" {
 		return nil
@@ -2259,38 +2300,74 @@ func (g *GoogleChat) resolveUserInfo(ctx context.Context, userID, fallbackDispla
 
 	g.namesMu.RLock()
 	oldNick := g.nickByID[userID]
+	oldReal := g.realByID[userID]
 	g.namesMu.RUnlock()
 
 	u, resolveFailed := g.lookupOrResolveUser(ctx, userID)
 	u = g.applyFallbackDisplayName(u, userID, fallbackDisplay, resolveFailed)
 
-	// Rebuild nicks if googlechatclient learned a display name / email after we
-	// previously lacked one or assigned a fallback user-<hash> nick, and notify
-	// IRC so any existing ghost is renamed.
+	// Rebuild nicks when googlechatclient learns a display name / email or
+	// updates a user's display name, and notify IRC of both this user and any
+	// displaced nicks (non-blocking to avoid self-deadlock on the eventChan consumer).
 	fallbackNick := "user-" + shortHash(userID)
-	hasIdentity := u.DisplayName != "" || u.Email != ""
+	hasIdentity := u.DisplayName != "" || u.Email != "" || u.FirstName != "" || u.LastName != ""
+	realChanged := oldReal != "" && realNameForUser(u, cmp.Or(oldNick, fallbackNick)) != oldReal
+	nickStale := oldNick != "" && !nickMatchesUserBase(oldNick, u)
+	needsRebuild := !resolveFailed && hasIdentity && (oldNick == "" || oldNick == fallbackNick || realChanged || nickStale)
 
-	rebuilt := false
+	var (
+		renamedChans []string
+		changedUsers []string
+		rebuilt      bool
+	)
 
-	if !resolveFailed && hasIdentity && (oldNick == "" || oldNick == fallbackNick) {
-		g.rebuildNames()
-
+	if needsRebuild {
+		renamedChans, changedUsers = g.rebuildNamesWithDiff()
 		rebuilt = true
 	}
 
 	info := g.userToUserInfo(u)
-	if info.Nick != "" && info.Nick != oldNick && (oldNick != "" || (rebuilt && info.Nick != fallbackNick)) && g.Connected() {
-		// Non-blocking send: resolveUserInfo is called from Bridger getters on the
-		// eventChan consumer goroutine, so blocking here can self-deadlock during sync.
+	g.notifyResolvedUserChanges(userID, oldNick, oldReal, fallbackNick, u.Deleted, info, rebuilt, renamedChans, changedUsers)
+
+	return info
+}
+
+func (g *GoogleChat) notifyResolvedUserChanges(
+	userID, oldNick, oldReal, fallbackNick string,
+	deleted bool,
+	info *bridge.UserInfo,
+	rebuilt bool,
+	renamedChans, changedUsers []string,
+) {
+	if !g.canEmitUserUpdates() {
+		return
+	}
+
+	if rebuilt {
+		g.tryEmitRenamedChannels(renamedChans, "")
+		g.emitUpdatedUsers(changedUsers)
+
+		if !deleted && !slices.Contains(changedUsers, userID) && info.Nick != "" && info.Nick != oldNick &&
+			(oldNick != "" || info.Nick != fallbackNick) {
+			g.trySendEvent(&bridge.Event{
+				Type: eventUserUpdated,
+				Data: &bridge.UserUpdateEvent{
+					User: info,
+				},
+			})
+		}
+
+		return
+	}
+
+	if !deleted && info.Nick != "" && ((oldNick != "" && info.Nick != oldNick) || (oldReal != "" && info.Real != oldReal)) {
 		g.trySendEvent(&bridge.Event{
-			Type: "user_updated",
+			Type: eventUserUpdated,
 			Data: &bridge.UserUpdateEvent{
 				User: info,
 			},
 		})
 	}
-
-	return info
 }
 
 func (g *GoogleChat) trySendEvent(ev *bridge.Event) {
@@ -2306,9 +2383,7 @@ func (g *GoogleChat) trySendEvent(ev *bridge.Event) {
 
 func (g *GoogleChat) userToUserInfo(u *googlechatclient.User) *bridge.UserInfo {
 	nick := g.nickForUserID(u.ID)
-
-	fullName := strings.TrimSpace(strings.TrimSpace(u.FirstName) + " " + strings.TrimSpace(u.LastName))
-	realName := cmp.Or(strings.TrimSpace(u.DisplayName), fullName, nick)
+	realName := realNameForUser(u, nick)
 
 	isMe := g.isOwnUserID(u.ID)
 

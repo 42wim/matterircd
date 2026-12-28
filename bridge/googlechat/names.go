@@ -1,6 +1,7 @@
 package googlechat
 
 import (
+	"cmp"
 	"crypto/sha256"
 	"encoding/hex"
 	"slices"
@@ -19,16 +20,17 @@ const (
 // rebuildNames computes deterministic, collision-free IRC channel names for all
 // cached Google Chat Spaces and Group DMs, and IRC nicks for cached users.
 func (g *GoogleChat) rebuildNames() {
-	_ = g.rebuildNamesWithDiff()
+	_, _ = g.rebuildNamesWithDiff()
 }
 
-// rebuildNamesWithDiff rebuilds IRC names and returns the IDs of non-DM
-// conversations whose IRC channel name changed from a previous non-empty name.
-// Channels moving to a free name are ordered before channels claiming a name
-// just vacated by another renamed channel so IRC renames never collide.
-func (g *GoogleChat) rebuildNamesWithDiff() []string {
+// rebuildNamesWithDiff rebuilds IRC names and returns:
+//  1. IDs of non-DM conversations whose IRC channel name changed from a previous
+//     non-empty name, ordered so vacated names are released before being claimed.
+//  2. IDs of previously known users whose IRC nick or display/real name changed,
+//     ordered so displaced nicks vacate before another user claims them.
+func (g *GoogleChat) rebuildNamesWithDiff() ([]string, []string) {
 	if g.gc == nil {
-		return nil
+		return nil, nil
 	}
 
 	convs := g.gc.GetChannels()
@@ -39,10 +41,10 @@ func (g *GoogleChat) rebuildNamesWithDiff() []string {
 
 	prevChanByID := g.chanByID
 
-	g.rebuildNicksLocked(users)
+	changedUsers := g.rebuildNicksLocked(users)
 	g.rebuildChannelNamesLocked(convs)
 
-	return orderRenamedChannels(prevChanByID, g.chanByID)
+	return orderRenamedChannels(prevChanByID, g.chanByID), changedUsers
 }
 
 func orderRenamedChannels(prevChanByID, nextChanByID map[string]string) []string {
@@ -54,6 +56,10 @@ func orderRenamedChannels(prevChanByID, nextChanByID map[string]string) []string
 		}
 	}
 
+	return orderRenamedEntries(remaining, prevChanByID, nextChanByID)
+}
+
+func orderRenamedEntries(remaining []string, prevByID, nextByID map[string]string) []string {
 	if len(remaining) <= 1 {
 		return remaining
 	}
@@ -65,7 +71,9 @@ func orderRenamedChannels(prevChanByID, nextChanByID map[string]string) []string
 	for len(remaining) > 0 {
 		oldNames := make(map[string]struct{}, len(remaining))
 		for _, id := range remaining {
-			oldNames[strings.ToLower(prevChanByID[id])] = struct{}{}
+			if oldName := prevByID[id]; oldName != "" && !strings.EqualFold(oldName, nextByID[id]) {
+				oldNames[strings.ToLower(oldName)] = struct{}{}
+			}
 		}
 
 		var nextRemaining []string
@@ -73,7 +81,7 @@ func orderRenamedChannels(prevChanByID, nextChanByID map[string]string) []string
 		progressed := false
 
 		for _, id := range remaining {
-			if _, occupied := oldNames[strings.ToLower(nextChanByID[id])]; occupied {
+			if _, occupied := oldNames[strings.ToLower(nextByID[id])]; occupied {
 				nextRemaining = append(nextRemaining, id)
 			} else {
 				ordered = append(ordered, id)
@@ -93,13 +101,49 @@ func orderRenamedChannels(prevChanByID, nextChanByID map[string]string) []string
 	return ordered
 }
 
-func (g *GoogleChat) rebuildNicksLocked(users []*googlechatclient.User) {
+func realNameForUser(u *googlechatclient.User, nick string) string {
+	fullName := strings.TrimSpace(strings.TrimSpace(u.FirstName) + " " + strings.TrimSpace(u.LastName))
+
+	return cmp.Or(strings.TrimSpace(u.DisplayName), fullName, nick)
+}
+
+func nickMatchesUserBase(nick string, u *googlechatclient.User) bool {
+	base := baseNickForUser(u)
+	if len(base) > maxIRCNickLen {
+		base = strings.TrimRight(truncateUTF8(base, maxIRCNickLen), "-_.")
+	}
+
+	if base == "" {
+		base = shortHash(u.ID)
+	}
+
+	if strings.EqualFold(nick, base) {
+		return true
+	}
+
+	suffix := "-" + shortHash(u.ID)
+	prefixMax := max(maxIRCNickLen-len(suffix), 1)
+
+	prefix := base
+	if len(prefix) > prefixMax {
+		prefix = strings.TrimRight(truncateUTF8(prefix, prefixMax), "-_.")
+	}
+
+	return strings.EqualFold(nick, prefix+suffix)
+}
+
+func (g *GoogleChat) rebuildNicksLocked(users []*googlechatclient.User) []string {
 	slices.SortFunc(users, func(a, b *googlechatclient.User) int {
 		return strings.Compare(a.ID, b.ID)
 	})
 
+	prevNickByID := g.nickByID
+	prevRealByID := g.realByID
 	nickByID := make(map[string]string, len(users))
 	idByNick := make(map[string]string, len(users))
+	realByID := make(map[string]string, len(users))
+
+	var changed []string
 
 	for _, u := range users {
 		if u == nil || u.ID == "" {
@@ -108,13 +152,25 @@ func (g *GoogleChat) rebuildNicksLocked(users []*googlechatclient.User) {
 
 		base := baseNickForUser(u)
 		nick := deduplicateName(base, u.ID, idByNick, maxIRCNickLen)
+		realName := realNameForUser(u, nick)
 
 		nickByID[u.ID] = nick
 		idByNick[strings.ToLower(nick)] = u.ID
+		realByID[u.ID] = realName
+
+		if prevNick, hadPrev := prevNickByID[u.ID]; hadPrev {
+			prevReal, hadPrevReal := prevRealByID[u.ID]
+			if prevNick != nick || (hadPrevReal && prevReal != realName) {
+				changed = append(changed, u.ID)
+			}
+		}
 	}
 
 	g.nickByID = nickByID
 	g.idByNick = idByNick
+	g.realByID = realByID
+
+	return orderRenamedEntries(changed, prevNickByID, nickByID)
 }
 
 func (g *GoogleChat) rebuildChannelNamesLocked(convs []*googlechatclient.Conversation) {
@@ -277,6 +333,12 @@ func (g *GoogleChat) nickForUserID(userID string) string {
 		nick = deduplicateName(base, userID, g.idByNick, maxIRCNickLen)
 		g.nickByID[userID] = nick
 		g.idByNick[strings.ToLower(nick)] = userID
+
+		if g.realByID == nil {
+			g.realByID = make(map[string]string)
+		}
+
+		g.realByID[userID] = realNameForUser(u, nick)
 		g.namesMu.Unlock()
 
 		return nick

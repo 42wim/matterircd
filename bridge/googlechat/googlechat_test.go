@@ -606,11 +606,31 @@ LogExcludeChannels = ["#noisy-space"]
 	assert.False(t, rebuiltGroup)
 }
 
+func expectUserUpdateEvent(t *testing.T, evCh <-chan *bridge.Event) *bridge.UserUpdateEvent {
+	t.Helper()
+
+	select {
+	case ev := <-evCh:
+		assert.Equal(t, "user_updated", ev.Type)
+
+		upd, ok := ev.Data.(*bridge.UserUpdateEvent)
+		if !ok || upd.User == nil {
+			t.Fatalf("unexpected UserUpdateEvent payload: %#v", ev.Data)
+		}
+
+		return upd
+	default:
+		t.Fatal("expected user_updated event")
+
+		return nil
+	}
+}
+
 func TestGoogleChatResolveUserInfoRebuildsNamesAndEmitsUserUpdate(t *testing.T) {
 	gc := googlechatclient.New(googlechatclient.Credentials{})
 	_ = gc.Logout(t.Context())
 
-	evCh := make(chan *bridge.Event, 4)
+	evCh := make(chan *bridge.Event, 8)
 	g := &GoogleChat{
 		gc:                gc,
 		ctx:               t.Context(),
@@ -618,10 +638,25 @@ func TestGoogleChatResolveUserInfoRebuildsNamesAndEmitsUserUpdate(t *testing.T) 
 		clientConnectedFn: func() bool { return true },
 		nickByID:          make(map[string]string),
 		idByNick:          make(map[string]string),
+		realByID:          make(map[string]string),
 		chanByID:          make(map[string]string),
 		idByChan:          make(map[string]string),
 	}
 	g.connected.Store(true)
+
+	// Before initialLoginDone, resolveUserInfo rebuilds names but must NOT emit user_updated.
+	const uidPre = "u-prelogin-0"
+
+	gc.CacheUser(&googlechatclient.User{
+		ID:          uidPre,
+		DisplayName: "Pre Login",
+	})
+
+	infoPre := g.resolveUserInfo(t.Context(), uidPre, "")
+	assert.Equal(t, "pre.login", infoPre.Nick)
+	assert.Empty(t, evCh)
+
+	g.initialLoginDone.Store(true)
 
 	// User previously fell back to user-<hash> (e.g. from an earlier empty stub).
 	const uid = "u-recovered-1"
@@ -653,25 +688,30 @@ func TestGoogleChatResolveUserInfoRebuildsNamesAndEmitsUserUpdate(t *testing.T) 
 	assert.Equal(t, uid, g.idByNick["alice"])
 	g.namesMu.RUnlock()
 
-	select {
-	case ev := <-evCh:
-		assert.Equal(t, "user_updated", ev.Type)
-
-		upd, ok := ev.Data.(*bridge.UserUpdateEvent)
-		if !ok || upd.User == nil {
-			t.Fatalf("unexpected UserUpdateEvent payload: %#v", ev.Data)
-		}
-
-		assert.Equal(t, "alice", upd.User.Nick)
-		assert.Equal(t, uid, upd.User.User)
-	default:
-		t.Fatal("expected user_updated event after recovering from fallback nick")
-	}
+	upd := expectUserUpdateEvent(t, evCh)
+	assert.Equal(t, "alice", upd.User.Nick)
+	assert.Equal(t, uid, upd.User.User)
 
 	// Subsequent lookup for the already-resolved user must not emit duplicate user_updated.
 	info2 := g.resolveUserInfo(t.Context(), uid, "")
 	assert.Equal(t, "alice", info2.Nick)
 	assert.Empty(t, evCh)
+
+	// Display-name-only update (same email-derived nick "alice") emits user_updated with new Real name.
+	gc.CacheUser(&googlechatclient.User{
+		ID:          uid,
+		DisplayName: "Alice Renamed",
+		Email:       "alice@example.com",
+	})
+
+	infoRenamed := g.resolveUserInfo(t.Context(), uid, "")
+	assert.Equal(t, "alice", infoRenamed.Nick)
+	assert.Equal(t, "Alice Renamed", infoRenamed.Real)
+
+	updRenamed := expectUserUpdateEvent(t, evCh)
+	assert.Equal(t, uid, updRenamed.User.User)
+	assert.Equal(t, "alice", updRenamed.User.Nick)
+	assert.Equal(t, "Alice Renamed", updRenamed.User.Real)
 
 	// Recovering a previously uncached user (oldNick == "") also rebuilds and notifies IRC.
 	const uid2 = "u-recovered-2"
@@ -683,16 +723,48 @@ func TestGoogleChatResolveUserInfoRebuildsNamesAndEmitsUserUpdate(t *testing.T) 
 
 	infoBob := g.resolveUserInfo(t.Context(), uid2, "")
 	assert.Equal(t, "bob.example", infoBob.Nick)
+	_ = expectUserUpdateEvent(t, evCh)
 
-	select {
-	case ev := <-evCh:
-		assert.Equal(t, "user_updated", ev.Type)
-	default:
-		t.Fatal("expected user_updated event for newly recovered uncached user")
+	// Email learned after DisplayName (same DisplayName) triggers nick rebuild from bob.example -> bsmith.
+	gc.CacheUser(&googlechatclient.User{
+		ID:          uid2,
+		DisplayName: "Bob Example",
+		Email:       "bsmith@example.com",
+	})
+
+	infoBobEmail := g.resolveUserInfo(t.Context(), uid2, "")
+	assert.Equal(t, "bsmith", infoBobEmail.Nick)
+
+	updBobEmail := expectUserUpdateEvent(t, evCh)
+	assert.Equal(t, uid2, updBobEmail.User.User)
+	assert.Equal(t, "bsmith", updBobEmail.User.Nick)
+
+	// Displaced-nick update: u-000-alice takes "alice" from uid, emitting displaced uid BEFORE u-000-alice.
+	const uidTakeover = "u-000-alice"
+
+	gc.CacheUser(&googlechatclient.User{
+		ID:          uidTakeover,
+		DisplayName: "Alice Alpha",
+		Email:       "alice@other.example.com",
+	})
+
+	infoTakeover := g.resolveUserInfo(t.Context(), uidTakeover, "")
+	assert.Equal(t, "alice", infoTakeover.Nick)
+
+	if len(evCh) != 2 {
+		t.Fatalf("expected 2 user_updated events (displaced then takeover), got %d", len(evCh))
 	}
 
-	// Disconnected bridge still rebuilds names but must not emit user_updated.
-	g.connected.Store(false)
+	updDisplaced := expectUserUpdateEvent(t, evCh)
+	updClaimant := expectUserUpdateEvent(t, evCh)
+
+	assert.Equal(t, uid, updDisplaced.User.User)
+	assert.NotEqual(t, "alice", updDisplaced.User.Nick)
+	assert.Equal(t, uidTakeover, updClaimant.User.User)
+	assert.Equal(t, "alice", updClaimant.User.Nick)
+
+	// Logged-out bridge still rebuilds names but must not emit user_updated.
+	g.loggedOut.Store(true)
 
 	const uid3 = "u-offline-3"
 
@@ -706,7 +778,7 @@ func TestGoogleChatResolveUserInfoRebuildsNamesAndEmitsUserUpdate(t *testing.T) 
 	assert.Empty(t, evCh)
 
 	// Full eventChan must not block resolveUserInfo.
-	g.connected.Store(true)
+	g.loggedOut.Store(false)
 
 	fullCh := make(chan *bridge.Event, 1)
 	fullCh <- &bridge.Event{Type: "filler"}
@@ -1712,4 +1784,112 @@ func TestGoogleChatDeletedDMAndReplyEditTopicMeta(t *testing.T) {
 	g.removeMessageMeta("replyNoTop1")
 	assert.False(t, g.msgLastSentCache.Contains("replyNoTop1"))
 	assert.False(t, g.msgMetaCache.Contains("replyNoTop1"))
+}
+
+func TestGoogleChatHandleMemberChangeTimestampGuard(t *testing.T) {
+	evCh := make(chan *bridge.Event, 8)
+	gc := googlechatclient.New(googlechatclient.Credentials{})
+	gc.CacheUser(&googlechatclient.User{ID: "u-actor", DisplayName: "Actor"})
+	gc.CacheUser(&googlechatclient.User{ID: "u-target", DisplayName: "Target"})
+	_ = gc.Logout(t.Context())
+
+	g := &GoogleChat{
+		gc:        gc,
+		ctx:       t.Context(),
+		done:      make(chan struct{}),
+		eventChan: evCh,
+		chanByID:  make(map[string]string),
+		idByChan:  make(map[string]string),
+		nickByID:  make(map[string]string),
+		idByNick:  make(map[string]string),
+		realByID:  make(map[string]string),
+	}
+
+	// Zero msg.Timestamp must fall back to positive current epoch ms (never -62135596800000).
+	g.handleMemberChange(&googlechatclient.Message{
+		Channel: "space/AAA",
+		UserID:  "u-actor",
+		Members: []string{"u-target"},
+	}, true)
+
+	addEv, ok := (<-evCh).Data.(*bridge.ChannelAddEvent)
+	if !ok {
+		t.Fatal("expected ChannelAddEvent")
+	}
+
+	assert.Positive(t, addEv.CreateAt)
+
+	// Non-zero msg.Timestamp is preserved verbatim.
+	explicitTs := time.UnixMilli(1700000012345)
+	g.handleMemberChange(&googlechatclient.Message{
+		Channel:   "space/AAA",
+		UserID:    "u-actor",
+		Members:   []string{"u-target"},
+		Timestamp: explicitTs,
+	}, false)
+
+	remEv, ok := (<-evCh).Data.(*bridge.ChannelRemoveEvent)
+	if !ok {
+		t.Fatal("expected ChannelRemoveEvent")
+	}
+
+	assert.Equal(t, int64(1700000012345), remEv.CreateAt)
+}
+
+func TestGoogleChatDMReceiverForRespectsCallerCtx(t *testing.T) {
+	cfg := loadTestGoogleChatConfig(t, "")
+	gc := googlechatclient.New(googlechatclient.Credentials{})
+	gc.User = &googlechatclient.User{ID: "me-1", DisplayName: "Me"}
+	gc.CacheUser(gc.User)
+	gc.CacheChannel(&googlechatclient.Conversation{
+		ID:              "dm/peer-uncached",
+		IsDMGroup:       true,
+		Type:            googlechatclient.ConversationDM,
+		Members:         []string{"me-1", "u-peer-uncached"},
+		MembershipState: 2,
+	})
+
+	g := &GoogleChat{
+		gc:       gc,
+		cfg:      cfg,
+		ctx:      t.Context(),
+		chanByID: make(map[string]string),
+		idByChan: make(map[string]string),
+		nickByID: make(map[string]string),
+		idByNick: make(map[string]string),
+		realByID: make(map[string]string),
+	}
+	g.msgParentCache, _ = lru.New[string, CachedPost](16)
+	g.msgMetaCache, _ = lru.New[string, msgMeta](16)
+
+	// Pre-canceled caller ctx must abort dmReceiverFor's ResolveUsersOnce immediately
+	// instead of inheriting long-lived g.ctx, and must not poison gc.Users or miss cooldown.
+	canceledCtx, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	ev := g.chatMessageToEvent(canceledCtx, &googlechatclient.ChatMessage{
+		ID:             "msgDMSelf11",
+		TopicID:        "msgDMSelf11",
+		ConversationID: "dm/peer-uncached",
+		FromID:         "me-1",
+		DisplayName:    "Me",
+		ContentText:    "hello peer",
+		CreateAt:       1700000000000,
+	}, "scrollback")
+	if ev == nil {
+		t.Fatal("expected DirectMessageEvent")
+	}
+
+	dmEv, ok := ev.Data.(*bridge.DirectMessageEvent)
+	if !ok {
+		t.Fatalf("expected DirectMessageEvent, got %T", ev.Data)
+	}
+
+	if dmEv.Receiver == nil {
+		t.Fatal("expected non-nil DM Receiver")
+	}
+
+	assert.Equal(t, "u-peer-uncached", dmEv.Receiver.User)
+	assert.Nil(t, gc.GetUser("u-peer-uncached"))
+	assert.False(t, g.isUserResolveCoolingDown("u-peer-uncached", time.Now()))
 }

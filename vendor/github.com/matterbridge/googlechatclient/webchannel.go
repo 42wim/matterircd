@@ -2227,26 +2227,59 @@ func (c *Client) pollFallbackTick(ctx context.Context, lastSeen map[string]time.
 		}
 
 		for _, msg := range msgs {
-			msgTime := timeFromMillis(msg.CreateAt)
-			if !msgTime.After(since) {
-				continue
+			if !c.emitPolledMessage(conv.ID, since, lastSeen, msg) {
+				break
 			}
-
-			if msgTime.After(lastSeen[conv.ID]) {
-				lastSeen[conv.ID] = msgTime
-			}
-
-			c.emitMessage(&Message{
-				Type:      EventPosted,
-				Channel:   msg.ConversationID,
-				UserID:    msg.FromID,
-				Username:  msg.DisplayName,
-				Text:      msg.ContentText,
-				Post:      msg,
-				Timestamp: msgTime,
-			})
 		}
 	}
+}
+
+func (c *Client) emitPolledMessage(convID string, since time.Time, lastSeen map[string]time.Time, msg *ChatMessage) bool {
+	if msg == nil || (msg.CreateAt <= 0 && msg.ID == "") {
+		return true
+	}
+
+	var msgTime time.Time
+	if msg.CreateAt > 0 {
+		msgTime = time.UnixMilli(msg.CreateAt)
+		if !msgTime.After(since) {
+			return true
+		}
+	}
+
+	if c.isEmittedPosted(msg.ID) {
+		if msg.CreateAt > 0 && msgTime.After(lastSeen[convID]) {
+			lastSeen[convID] = msgTime
+		}
+
+		return true
+	}
+
+	ts := msgTime
+	if ts.IsZero() {
+		ts = time.Now()
+	}
+
+	emitted := c.emitMessage(&Message{
+		Type:      EventPosted,
+		Channel:   msg.ConversationID,
+		UserID:    msg.FromID,
+		Username:  msg.DisplayName,
+		Text:      msg.ContentText,
+		Post:      msg,
+		Timestamp: ts,
+	})
+	if !emitted {
+		return false
+	}
+
+	c.recordEmittedPosted(msg.ID)
+
+	if msg.CreateAt > 0 && msgTime.After(lastSeen[convID]) {
+		lastSeen[convID] = msgTime
+	}
+
+	return true
 }
 
 func (c *Client) emitMessage(msg *Message) bool {

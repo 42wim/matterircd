@@ -1093,3 +1093,112 @@ func TestHandleGroupUpdatedNotAMemberEmitsChannelDeleteAndClearsMembersSynced(t 
 		t.Fatal("expected membersSynced to be cleared when self is no longer a member")
 	}
 }
+
+func TestPollFallbackEmitDedupAndZeroCreateAt(t *testing.T) {
+	c := New(Credentials{})
+
+	base := time.UnixMilli(1700000000000)
+	t1 := base.Add(10 * time.Second)
+	t2 := base.Add(20 * time.Second)
+	lastSeen := map[string]time.Time{"space/AAA": base}
+
+	// 1. Normal message emits once, records emittedPostedCache, and advances lastSeen.
+	msg1 := &ChatMessage{ID: "poll-msg-1", ConversationID: "space/AAA", FromID: "u-1", ContentText: "first", CreateAt: t1.UnixMilli()}
+	c.emitPolledMessage("space/AAA", base, lastSeen, msg1)
+
+	ev1 := expectNextMessage(t, c.MessageChan, EventPosted)
+	if ev1.Post == nil || ev1.Post.ID != "poll-msg-1" || !lastSeen["space/AAA"].Equal(t1) {
+		t.Fatalf("unexpected first poll result: ev=%+v lastSeen=%v", ev1, lastSeen["space/AAA"])
+	}
+
+	// Duplicate delivery of msg1 is suppressed by emittedPostedCache.
+	c.emitPolledMessage("space/AAA", base, lastSeen, msg1)
+	expectNoMessage(t, c.MessageChan)
+
+	// 2. Message already emitted over WebChannel is not re-emitted, while lastSeen still advances past it.
+	c.recordEmittedPosted("poll-msg-ws")
+	c.emitPolledMessage("space/AAA", base, lastSeen, &ChatMessage{
+		ID: "poll-msg-ws", ConversationID: "space/AAA", FromID: "u-1", ContentText: "from ws", CreateAt: t2.UnixMilli(),
+	})
+	expectNoMessage(t, c.MessageChan)
+
+	if !lastSeen["space/AAA"].Equal(t2) {
+		t.Fatalf("expected lastSeen to advance to %v for already-emitted msg, got %v", t2, lastSeen["space/AAA"])
+	}
+
+	// 3. Zero CreateAt message emits once without advancing lastSeen to wall-clock time.Now().
+	msgZero := &ChatMessage{ID: "poll-msg-zero", ConversationID: "space/AAA", FromID: "u-1", ContentText: "zero ts", CreateAt: 0}
+	c.emitPolledMessage("space/AAA", t1, lastSeen, msgZero)
+
+	evZero := expectNextMessage(t, c.MessageChan, EventPosted)
+	if evZero.Post == nil || evZero.Post.ID != "poll-msg-zero" || evZero.Timestamp.IsZero() {
+		t.Fatalf("unexpected zero-CreateAt poll event: %+v", evZero)
+	}
+
+	if !lastSeen["space/AAA"].Equal(t2) {
+		t.Fatalf("zero CreateAt must not advance lastSeen: got %v, want %v", lastSeen["space/AAA"], t2)
+	}
+
+	// Second tick with the same zero-CreateAt message is deduplicated.
+	c.emitPolledMessage("space/AAA", t1, lastSeen, msgZero)
+	expectNoMessage(t, c.MessageChan)
+
+	// 4. Synthetic message with both zero CreateAt and empty ID is ignored rather than re-emitted forever.
+	if !c.emitPolledMessage("space/AAA", t1, lastSeen, &ChatMessage{ConversationID: "space/AAA", ContentText: "idless"}) {
+		t.Fatal("expected idless zero-CreateAt message to be skipped without triggering backpressure")
+	}
+
+	expectNoMessage(t, c.MessageChan)
+}
+
+func TestPollFallbackEmitBackpressureStopsBatch(t *testing.T) {
+	c := New(Credentials{})
+
+	base := time.UnixMilli(1700000000000)
+	t2 := base.Add(20 * time.Second)
+	t3 := base.Add(30 * time.Second)
+	t4 := base.Add(40 * time.Second)
+	lastSeen := map[string]time.Time{"space/AAA": t2}
+
+	// Backpressure (full MessageChan) stops batch iteration so a later message cannot advance lastSeen past a dropped one.
+	c.MessageChan = make(chan *Message, 1)
+	c.MessageChan <- &Message{Type: EventConnected}
+
+	batch := []*ChatMessage{
+		{ID: "poll-msg-bp1", ConversationID: "space/AAA", FromID: "u-1", ContentText: "first dropped", CreateAt: t3.UnixMilli()},
+		{ID: "poll-msg-bp2", ConversationID: "space/AAA", FromID: "u-1", ContentText: "second after free", CreateAt: t4.UnixMilli()},
+	}
+
+	for i, msg := range batch {
+		if i == 1 {
+			// Simulate consumer freeing a slot mid-batch; must never be reached after bp1 dropped.
+			<-c.MessageChan
+		}
+
+		if !c.emitPolledMessage("space/AAA", t2, lastSeen, msg) {
+			break
+		}
+	}
+
+	if c.isEmittedPosted("poll-msg-bp1") || c.isEmittedPosted("poll-msg-bp2") || !lastSeen["space/AAA"].Equal(t2) {
+		t.Fatalf("backpressure batch mutated dedup/lastSeen: bp1=%v bp2=%v lastSeen=%v",
+			c.isEmittedPosted("poll-msg-bp1"), c.isEmittedPosted("poll-msg-bp2"), lastSeen["space/AAA"])
+	}
+
+	<-c.MessageChan
+
+	for _, msg := range batch {
+		if !c.emitPolledMessage("space/AAA", t2, lastSeen, msg) {
+			t.Fatalf("unexpected backpressure retry failure on %s", msg.ID)
+		}
+
+		ev := expectNextMessage(t, c.MessageChan, EventPosted)
+		if ev.Post == nil || ev.Post.ID != msg.ID {
+			t.Fatalf("unexpected retried event %+v, want %s", ev, msg.ID)
+		}
+	}
+
+	if !lastSeen["space/AAA"].Equal(t4) {
+		t.Fatalf("expected lastSeen to advance to %v after batch retry, got %v", t4, lastSeen["space/AAA"])
+	}
+}
