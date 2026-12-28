@@ -2,6 +2,7 @@ package slackclient
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -147,6 +148,7 @@ func (c *Client) InvalidateCaches() {
 	c.publicChannelsSynced = false
 	clear(c.channelMembers)
 	clear(c.userChannels)
+	clear(c.topicFetchedAt)
 	c.Unlock()
 }
 
@@ -545,6 +547,10 @@ func (c *Client) refreshAllConversations(ctx context.Context) ([]slack.Channel, 
 		channels = append(channels, ims...)
 	}
 
+	if ctx.Err() != nil || (err != nil && len(channels) == 0) {
+		return c.cachedChannelsSnapshot(), cmp.Or(ctx.Err(), err)
+	}
+
 	c.enrichConversationLatest(ctx, channels)
 
 	c.Lock()
@@ -567,14 +573,14 @@ func (c *Client) refreshAllConversations(ctx context.Context) ([]slack.Channel, 
 
 	if err == nil {
 		c.publicChannelsSynced = true
+		c.channelsFetchedAt = time.Now().Unix()
 	}
 
-	c.channelsFetchedAt = time.Now().Unix()
 	c.Unlock()
 
 	c.logChannelsSummary(channels, err == nil)
 
-	return channels, nil
+	return channels, err
 }
 
 func (c *Client) teamLogSuffix() string {
@@ -1000,12 +1006,18 @@ func (c *Client) Topic(channelID string) string {
 }
 
 func (c *Client) TopicContext(ctx context.Context, channelID string) string {
-	upperID := strings.ToUpper(channelID)
+	upperID := normalizeChannelID(channelID)
+	if upperID == "" {
+		return ""
+	}
+
 	now := time.Now().Unix()
+	ttl := int64(channelsCacheTTL.Seconds())
 
 	c.RLock()
 	ch, ok := c.channelData[upperID]
-	fresh := c.channelsFetchedAt > 0 && now-c.channelsFetchedAt < int64(channelsCacheTTL.Seconds())
+	topicAt := c.topicFetchedAt[upperID]
+	fresh := (c.channelsFetchedAt > 0 && now-c.channelsFetchedAt < ttl) || (topicAt > 0 && now-topicAt < ttl)
 	c.RUnlock()
 
 	if ok && fresh {
@@ -1027,6 +1039,14 @@ func (c *Client) TopicContext(ctx context.Context, channelID string) string {
 
 	if info != nil {
 		c.cacheChannel(*info)
+		c.Lock()
+		if c.topicFetchedAt == nil {
+			c.topicFetchedAt = make(map[string]int64)
+		}
+
+		c.topicFetchedAt[upperID] = time.Now().Unix()
+		c.Unlock()
+
 		return info.Topic.Value
 	}
 
@@ -1034,17 +1054,22 @@ func (c *Client) TopicContext(ctx context.Context, channelID string) string {
 }
 
 func (c *Client) UpdateTopic(channelID, text string) {
-	if channelID == "" {
+	upperID := normalizeChannelID(channelID)
+	if upperID == "" {
 		return
 	}
-
-	upperID := strings.ToUpper(channelID)
 
 	c.Lock()
 	if ch, ok := c.channelData[upperID]; ok {
 		ch.Topic.Value = text
 		c.channelData[upperID] = ch
 	}
+
+	if c.topicFetchedAt == nil {
+		c.topicFetchedAt = make(map[string]int64)
+	}
+
+	c.topicFetchedAt[upperID] = time.Now().Unix()
 	c.Unlock()
 }
 
@@ -1152,7 +1177,9 @@ func (c *Client) GetCachedChannelName(channelID string) string {
 // GetCachedChannelID resolves a channel ID or name from the local cache without
 // triggering any network requests.
 func (c *Client) GetCachedChannelID(name string) string {
-	clean := strings.TrimPrefix(strings.TrimSpace(name), "#")
+	trimmed := strings.TrimSpace(name)
+	clean, explicitChannel := strings.CutPrefix(trimmed, "#")
+
 	if clean == "" {
 		return ""
 	}
@@ -1167,7 +1194,7 @@ func (c *Client) GetCachedChannelID(name string) string {
 		return upper
 	}
 
-	if _, ok := c.channelData[upper]; ok {
+	if ch, ok := c.channelData[upper]; ok && (!explicitChannel || (!ch.IsIM && !strings.HasPrefix(upper, "D"))) {
 		return upper
 	}
 
@@ -1295,7 +1322,9 @@ func (c *Client) GetChannelID(ctx context.Context, name string) string {
 		return id
 	}
 
-	clean := strings.TrimPrefix(strings.TrimSpace(name), "#")
+	trimmed := strings.TrimSpace(name)
+	clean, explicitChannel := strings.CutPrefix(trimmed, "#")
+
 	if clean == "" {
 		return ""
 	}
@@ -1314,6 +1343,10 @@ func (c *Client) GetChannelID(ctx context.Context, name string) string {
 	if !lazy || fetchedAt == 0 {
 		channels, _ := c.getConversations(ctx)
 		for _, ch := range channels {
+			if explicitChannel && ch.IsIM {
+				continue
+			}
+
 			if strings.EqualFold(ch.Name, clean) {
 				return ch.ID
 			}
@@ -1331,6 +1364,10 @@ func (c *Client) GetChannelID(ctx context.Context, name string) string {
 
 		err := c.EnsurePublicChannels(ctx)
 		if err == nil {
+			if explicitChannel {
+				return c.GetCachedChannelID("#" + clean)
+			}
+
 			return c.GetCachedChannelID(clean)
 		}
 	}
@@ -1714,42 +1751,51 @@ func (c *Client) GetDMOtherUserIDContext(ctx context.Context, channelID, myUserI
 }
 
 func (c *Client) UpdateChannel(channelID, name string) {
-	if channelID == "" || name == "" {
+	upperID := normalizeChannelID(channelID)
+	if upperID == "" || name == "" {
 		return
 	}
 
 	cleanName := strings.TrimPrefix(name, "#")
-	isIM := strings.HasPrefix(channelID, "D")
+	isIM := strings.HasPrefix(upperID, "D")
 
 	c.Lock()
 	if !isIM {
-		c.channels[channelID] = "#" + cleanName
+		c.channels[upperID] = "#" + cleanName
 	}
 
-	ch, ok := c.channelData[channelID]
+	ch, ok := c.channelData[upperID]
 	if !ok {
-		ch.ID = channelID
+		ch.ID = upperID
 		ch.IsIM = isIM
-		ch.IsGroup = strings.HasPrefix(channelID, "G")
+		ch.IsGroup = strings.HasPrefix(upperID, "G")
 		ch.IsPrivate = ch.IsGroup
-		ch.IsMember = c.joinedChannels[channelID]
+		ch.IsMember = c.joinedChannels[upperID]
 	}
 
 	ch.Name = cleanName
-	c.channelData[channelID] = ch
+	c.channelData[upperID] = ch
 	c.Unlock()
 }
 
 func (c *Client) RemoveChannel(channelID string) {
-	if channelID == "" {
+	upperID := normalizeChannelID(channelID)
+	if upperID == "" {
 		return
 	}
 
 	c.Lock()
-	delete(c.channels, channelID)
-	delete(c.channelData, channelID)
-	delete(c.joinedChannels, channelID)
-	delete(c.channelMembers, channelID)
+	delete(c.channels, upperID)
+	delete(c.channelData, upperID)
+	delete(c.joinedChannels, upperID)
+	delete(c.channelMembers, upperID)
+	delete(c.topicFetchedAt, upperID)
+
+	for uid, dmID := range c.dmChannels {
+		if strings.EqualFold(dmID, upperID) {
+			delete(c.dmChannels, uid)
+		}
+	}
 	c.Unlock()
 }
 
@@ -1774,14 +1820,15 @@ func (c *Client) SetChannelJoined(channelID string, joined bool) {
 }
 
 func (c *Client) AddChannelMember(channelID, userID string) {
-	if channelID == "" || userID == "" {
+	upperID := normalizeChannelID(channelID)
+	if upperID == "" || userID == "" {
 		return
 	}
 
 	c.Lock()
-	if entry, ok := c.channelMembers[channelID]; ok && !slices.Contains(entry.members, userID) {
+	if entry, ok := c.channelMembers[upperID]; ok && !slices.Contains(entry.members, userID) {
 		entry.members = append(entry.members, userID)
-		c.channelMembers[channelID] = entry
+		c.channelMembers[upperID] = entry
 	}
 
 	delete(c.userChannels, userID)
@@ -1789,16 +1836,17 @@ func (c *Client) AddChannelMember(channelID, userID string) {
 }
 
 func (c *Client) RemoveChannelMember(channelID, userID string) {
-	if channelID == "" || userID == "" {
+	upperID := normalizeChannelID(channelID)
+	if upperID == "" || userID == "" {
 		return
 	}
 
 	c.Lock()
-	if entry, ok := c.channelMembers[channelID]; ok {
+	if entry, ok := c.channelMembers[upperID]; ok {
 		entry.members = slices.DeleteFunc(entry.members, func(id string) bool {
 			return id == userID
 		})
-		c.channelMembers[channelID] = entry
+		c.channelMembers[upperID] = entry
 	}
 
 	delete(c.userChannels, userID)

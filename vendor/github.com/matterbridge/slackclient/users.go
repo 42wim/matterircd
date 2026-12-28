@@ -400,6 +400,11 @@ func (c *Client) GetUser(userID string) *slack.User {
 }
 
 func (c *Client) GetUserContext(ctx context.Context, userID string) *slack.User {
+	userID = strings.TrimSpace(userID)
+	if userID == "" {
+		return nil
+	}
+
 	c.RLock()
 
 	if user, ok := c.users[userID]; ok {
@@ -434,6 +439,11 @@ func (c *Client) GetUserInfo(userID string) (*slack.User, error) {
 }
 
 func (c *Client) GetUserInfoContext(ctx context.Context, userID string) (*slack.User, error) {
+	userID = strings.TrimSpace(userID)
+	if userID == "" {
+		return nil, errors.New("slackclient: empty user ID")
+	}
+
 	sc := c.apiClient()
 	if sc == nil {
 		return nil, errNotConnected

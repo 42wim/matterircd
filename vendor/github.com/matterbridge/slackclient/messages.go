@@ -1,6 +1,7 @@
 package slackclient
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"slices"
@@ -325,31 +326,59 @@ func (c *Client) waitOwnEcho(chID, timestamp string) bool {
 	}
 }
 
+func retryRateLimit(ctx context.Context, err error, retries *int) bool {
+	rlErr, ok := errors.AsType[*slack.RateLimitedError](err)
+	if !ok || *retries >= maxRateLimitRetries {
+		return false
+	}
+
+	*retries++
+
+	return sleepContext(ctx, max(rlErr.RetryAfter, minRateLimitRetryWait))
+}
+
 func (c *Client) GetConversationHistory(ctx context.Context, channelID, oldest string, limit int) ([]slack.Message, error) {
+	chID := normalizeChannelID(channelID)
+	if chID == "" {
+		return nil, nil
+	}
+
 	sc := c.apiClient()
 	if sc == nil {
 		return nil, errNotConnected
 	}
 
-	var all []slack.Message
-
-	cursor := ""
+	var (
+		all         []slack.Message
+		cursor      string
+		rateRetries int
+	)
 
 	for range maxPaginationPages {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+
 		pageLimit := 100
 		if limit > 0 && limit-len(all) < pageLimit {
 			pageLimit = limit - len(all)
 		}
 
 		resp, err := sc.GetConversationHistoryContext(ctx, &slack.GetConversationHistoryParameters{
-			ChannelID: channelID,
+			ChannelID: chID,
 			Oldest:    oldest,
 			Limit:     pageLimit,
 			Cursor:    cursor,
 		})
 		if err != nil {
-			return nil, err
+			if retryRateLimit(ctx, err, &rateRetries) {
+				continue
+			}
+
+			return nil, cmp.Or(ctx.Err(), err)
 		}
+
+		rateRetries = 0
 
 		all = append(all, resp.Messages...)
 

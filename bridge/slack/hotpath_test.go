@@ -784,7 +784,7 @@ func TestSlackPR5aUserInfoDedupReactionMissAndUpdateLastViewed(t *testing.T) {
 	assert.Equal(t, 3, gotUserInfoCalls)
 
 	// Reaction context miss must issue only one conversations.replies request (not two).
-	_, suffix := s.resolveReactionContext(t.Context(), "C1", "1700000000.000002", false, false)
+	_, suffix, _ := s.resolveReactionContext(t.Context(), "C1", "1700000000.000002", false, false)
 	assert.Empty(t, suffix)
 
 	mu.Lock()
@@ -1080,7 +1080,7 @@ func TestSlackPR5bNewContextClientTimeoutAndMethodCancellation(t *testing.T) {
 	assertSlackCanceled(t, "StatusUser", err)
 
 	// Event handlers and token formatting return immediately on canceled ctx without stalling.
-	assert.Equal(t, "@", s.cleanupMessage(canceledCtx, "<@U_MISSING>"))
+	assert.Equal(t, "@U_MISSING", s.cleanupMessage(canceledCtx, "<@U_MISSING>"))
 
 	_, ok = s.resolveSlackPostGhost(canceledCtx, &slack.MessageEvent{Msg: slack.Msg{Channel: "C123", User: "U_MISSING"}})
 	assert.False(t, ok)
@@ -2299,4 +2299,266 @@ func TestSlackAbortStartupBlocksLateOnUsersLoaded(t *testing.T) {
 	// Late onUsersLoaded callback must be a no-op without emitting or blocking.
 	s.onUsersLoaded()
 	assert.False(t, s.UsersReady())
+}
+
+func TestSlackPart2ReactionsParentUserMeMessageAndEventFidelity(t *testing.T) {
+	startMockSlackServer(t, func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	})
+
+	sc := slackclient.New(slackclient.Credentials{Token: "mock-token"}) //nolint:gosec // mock token in test
+	sc.LazyPublicChannels = true
+
+	err := sc.Login()
+	if err != nil {
+		t.Fatalf("slackclient Login failed: %v", err)
+	}
+
+	t.Cleanup(func() {
+		_ = sc.Logout()
+	})
+
+	sc.UpdateUser(slack.User{ID: "U_ME", Name: "me"})
+	sc.UpdateUser(slack.User{ID: "U_ALICE", Name: "alice"})
+	sc.UpdateUser(slack.User{ID: "U_BOB", Name: "bob"})
+	sc.UpdateChannel("C12345678", "general")
+	sc.SetChannelJoined("C12345678", true)
+
+	evCh := make(chan *bridge.Event, 16)
+
+	s, err := newTestSlackBridge(loadTestSlackConfig(t, "[slack]\n"), sc, evCh)
+	if err != nil {
+		t.Fatalf("newTestSlackBridge: %v", err)
+	}
+
+	alice := &bridge.UserInfo{Nick: "alice", User: "U_ALICE"}
+	rootTS := "1700000000.000100"
+	s.cachePost("C12345678", rootTS, rootTS, alice, "original root")
+
+	// Reaction add and remove populate ParentUser from cached parent post.
+	s.handleSlackReaction(t.Context(), "U_BOB", "C12345678", rootTS, "thumbsup", true)
+	s.handleSlackReaction(t.Context(), "U_BOB", "C12345678", rootTS, "thumbsup", false)
+
+	addEv, ok := (<-evCh).Data.(*bridge.ReactionAddEvent)
+	assert.True(t, ok)
+
+	if assert.NotNil(t, addEv.ParentUser) {
+		assert.Equal(t, "U_ALICE", addEv.ParentUser.User)
+	}
+
+	remEv, ok := (<-evCh).Data.(*bridge.ReactionRemoveEvent)
+	assert.True(t, ok)
+
+	if assert.NotNil(t, remEv.ParentUser) {
+		assert.Equal(t, "U_ALICE", remEv.ParentUser.User)
+	}
+
+	// Inbound me_message wraps in CTCP ACTION on both live RTM (threaded/edited) and history,
+	// while keeping msgParentCache plain and suppressing empty me_message.
+	meTS := "1700000001.000100"
+	s.handleSlackActionPost(t.Context(), &slack.MessageEvent{
+		Msg: slack.Msg{
+			Channel:         "C12345678",
+			SubType:         subTypeMeMessage,
+			User:            "U_BOB",
+			Timestamp:       meTS,
+			ThreadTimestamp: rootTS,
+			Text:            "waves hello",
+		},
+	})
+
+	liveMe, ok := (<-evCh).Data.(*bridge.ChannelMessageEvent)
+	assert.True(t, ok)
+	assert.Equal(t, "\x01ACTION waves hello (re @alice: original root)\x01", liveMe.Text)
+
+	cachedMe, found := s.getCachedPostOnly("C12345678", meTS)
+	assert.True(t, found)
+	assert.Equal(t, "waves hello", cachedMe.message)
+
+	s.handleSlackActionPost(t.Context(), &slack.MessageEvent{
+		Msg: slack.Msg{
+			Channel: "C12345678",
+			SubType: subTypeMeMessage,
+			User:    "U_BOB",
+			Text:    "\n",
+		},
+	})
+	assert.Empty(t, evCh)
+
+	histEv := s.slackMsgToEvent(t.Context(), "C12345678", slack.Msg{
+		SubType:   subTypeMeMessage,
+		User:      "U_BOB",
+		Timestamp: "1700000002.000100",
+		Text:      "nods",
+	})
+	if assert.NotNil(t, histEv) {
+		cm, ok := histEv.Data.(*bridge.ChannelMessageEvent)
+		assert.True(t, ok)
+		assert.Equal(t, "\x01ACTION nods\x01", cm.Text)
+	}
+
+	// Live ChannelAddEvent / ChannelRemoveEvent populate CreateAt, and user updates use "user_updated".
+	s.emitChannelAdd(t.Context(), "C12345678", "general")
+
+	chAddEv, ok := (<-evCh).Data.(*bridge.ChannelAddEvent)
+	assert.True(t, ok)
+	assert.Positive(t, chAddEv.CreateAt)
+
+	s.emitChannelRemove(t.Context(), "C12345678")
+
+	chRemEv, ok := (<-evCh).Data.(*bridge.ChannelRemoveEvent)
+	assert.True(t, ok)
+	assert.Positive(t, chRemEv.CreateAt)
+
+	s.handleMemberJoinedChannel(t.Context(), &slack.MemberJoinedChannelEvent{Channel: "C12345678", User: "U_BOB", Inviter: "U_ALICE"})
+
+	mJoinEv, ok := (<-evCh).Data.(*bridge.ChannelAddEvent)
+	assert.True(t, ok)
+	assert.Positive(t, mJoinEv.CreateAt)
+
+	s.handleMemberLeftChannel(t.Context(), &slack.MemberLeftChannelEvent{Channel: "C12345678", User: "U_BOB"})
+
+	mLeftEv, ok := (<-evCh).Data.(*bridge.ChannelRemoveEvent)
+	assert.True(t, ok)
+	assert.Positive(t, mLeftEv.CreateAt)
+
+	s.emitUserUpdate(t.Context(), slack.User{ID: "U_BOB", Name: "bob"})
+
+	updEv := <-evCh
+	assert.Equal(t, "user_updated", updEv.Type)
+}
+
+func TestSlackPart2SortingListErrorsIDGuardsMentionsAndNoMutation(t *testing.T) {
+	var (
+		openDMCalls atomic.Int32
+		listFail    atomic.Bool
+		markFail    atomic.Bool
+	)
+
+	startMockSlackServer(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+
+		switch r.URL.Path {
+		case "/conversations.open":
+			openDMCalls.Add(1)
+
+			_, _ = w.Write([]byte(`{"ok":true,"channel":{"id":"D_UNEXPECTED"}}`))
+		case "/users.conversations", "/conversations.list":
+			if listFail.Load() {
+				_, _ = w.Write([]byte(`{"ok":false,"error":"internal_error"}`))
+
+				return
+			}
+
+			_, _ = w.Write([]byte(`{"ok":true,"channels":[]}`))
+		case "/conversations.history":
+			_, _ = w.Write([]byte(`{"ok":true,"messages":[{"type":"message","user":"U_ALICE","text":"hi","ts":"1700000000.000100"}]}`))
+		case "/conversations.mark":
+			if markFail.Load() {
+				_, _ = w.Write([]byte(`{"ok":false,"error":"channel_not_found"}`))
+
+				return
+			}
+
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		case "/users.info":
+			_, _ = w.Write([]byte(`{"ok":false,"error":"user_not_found"}`))
+		default:
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		}
+	})
+
+	sc := slackclient.New(slackclient.Credentials{Token: "mock-token"}) //nolint:gosec // mock token in test
+	sc.LazyPublicChannels = true
+
+	err := sc.Login()
+	if err != nil {
+		t.Fatalf("slackclient Login failed: %v", err)
+	}
+
+	t.Cleanup(func() {
+		_ = sc.Logout()
+	})
+
+	sc.UpdateUser(slack.User{ID: "U_ME", Name: "me"})
+	sc.UpdateUser(slack.User{ID: "U_ALICE", Name: "alice"})
+	sc.SetDMChannelOpen("D12345678", "U_ALICE")
+	sc.SetChannelJoined("G12345678", true)
+
+	evCh := make(chan *bridge.Event, 8)
+
+	s, err := newTestSlackBridge(loadTestSlackConfig(t, "[slack]\n"), sc, evCh)
+	if err != nil {
+		t.Fatalf("newTestSlackBridge: %v", err)
+	}
+
+	// msgsToEvents sorts chronologically with microsecond precision.
+	unsorted := []slack.Message{
+		{Msg: slack.Msg{User: "U_ALICE", Timestamp: "1700000000.000200", Text: "second"}},
+		{Msg: slack.Msg{User: "U_ALICE", Timestamp: "1700000000.000100", Text: "first"}},
+	}
+
+	evs := s.msgsToEvents(t.Context(), "C12345678", unsorted)
+	if assert.Len(t, evs, 2) {
+		cm0, ok0 := evs[0].Data.(*bridge.ChannelMessageEvent)
+		cm1, ok1 := evs[1].Data.(*bridge.ChannelMessageEvent)
+
+		assert.True(t, ok0)
+		assert.True(t, ok1)
+		assert.Equal(t, "first", cm0.Text)
+		assert.Equal(t, "second", cm1.Text)
+	}
+
+	// Explicit #D... DM lookup returns empty, and unknown nick in GetDMChannelID does not call conversations.open.
+	assert.Empty(t, s.GetChannelID(t.Context(), "#D12345678", ""))
+	assert.Empty(t, s.GetDMChannelID(t.Context(), "nonexistent-nick"))
+	assert.Zero(t, openDMCalls.Load())
+
+	// Mentions fall back to label or ID and never emit bare "@".
+	assert.Equal(t, "hi @alice_lbl and @U99999999 and @onlylbl and ",
+		s.cleanupMessage(t.Context(), "hi <@U99999998|alice_lbl> and <@U99999999> and <@|onlylbl> and <@>"))
+
+	// DM topic and group purpose events do not mutate *slack.MessageEvent in place or pollute msgParentCache.
+	dmTopicEv := &slack.MessageEvent{
+		Msg: slack.Msg{
+			Channel:   "D12345678",
+			SubType:   eventChannelTopic,
+			User:      "U_ALICE",
+			Timestamp: "1700000003.000100",
+			Topic:     "new dm topic",
+			Text:      "raw original",
+		},
+	}
+	s.handleSlackActionPost(t.Context(), dmTopicEv)
+	assert.Equal(t, "raw original", dmTopicEv.Text)
+
+	groupPurposeEv := &slack.MessageEvent{
+		Msg: slack.Msg{
+			Channel:   "G12345678",
+			SubType:   eventGroupPurpose,
+			User:      "U_ALICE",
+			Timestamp: "1700000004.000100",
+			Purpose:   "private desc",
+			Text:      "raw purpose",
+		},
+	}
+	s.handleSlackActionPost(t.Context(), groupPurposeEv)
+	assert.Equal(t, "raw purpose", groupPurposeEv.Text)
+	assert.False(t, s.msgParentCache.Contains(encodeSlackID("G12345678", "1700000004.000100")))
+
+	// List propagates GetConversationsContext errors and UpdateLastViewedUser propagates MarkConversation errors.
+	listFail.Store(true)
+
+	_, err = s.List(t.Context())
+	if err == nil {
+		t.Fatal("expected List to propagate GetConversationsContext error")
+	}
+
+	markFail.Store(true)
+
+	err = s.UpdateLastViewedUser(t.Context(), "D12345678")
+	if err == nil {
+		t.Fatal("expected UpdateLastViewedUser to propagate MarkConversation error")
+	}
 }

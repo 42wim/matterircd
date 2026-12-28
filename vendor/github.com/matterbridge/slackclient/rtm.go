@@ -1,6 +1,7 @@
 package slackclient
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"encoding/json"
@@ -27,6 +28,7 @@ const (
 	rtmInitialBackoff        = time.Second
 	rtmMaxBackoff            = 30 * time.Second
 	rtmDeadmanFactor         = 4
+	rtmMsgDedupCap           = 1024
 	rtmEventTypeAck          = ""
 	rtmEventTypeHello        = "hello"
 	rtmEventTypePong         = "pong"
@@ -67,6 +69,74 @@ type slackRTM struct {
 
 	pingMu      sync.Mutex
 	pingWaiters map[int]chan error
+
+	msgDedup rtmDedupCache
+}
+
+type rtmDedupCache struct {
+	seen  map[string]struct{}
+	ring  []string
+	index int
+}
+
+func (d *rtmDedupCache) addAndCheckDuplicate(key string) bool {
+	if key == "" {
+		return false
+	}
+
+	if d.seen == nil {
+		d.seen = make(map[string]struct{}, rtmMsgDedupCap)
+		d.ring = make([]string, rtmMsgDedupCap)
+	}
+
+	if _, exists := d.seen[key]; exists {
+		return true
+	}
+
+	if old := d.ring[d.index]; old != "" {
+		delete(d.seen, old)
+	}
+
+	d.ring[d.index] = key
+	d.seen[key] = struct{}{}
+	d.index = (d.index + 1) % len(d.ring)
+
+	return false
+}
+
+func slackMessageDedupKey(ev *slack.MessageEvent) string {
+	if ev == nil || ev.Channel == "" {
+		return ""
+	}
+
+	ch := normalizeChannelID(ev.Channel)
+	if ch == "" {
+		return ""
+	}
+
+	switch ev.SubType {
+	case "message_changed":
+		ts := cmp.Or(ev.EventTimestamp, ev.Timestamp)
+		if ts == "" {
+			return ""
+		}
+
+		return ch + "|changed|" + ts
+	case "message_deleted":
+		ts := cmp.Or(ev.DeletedTimestamp, ev.EventTimestamp, ev.Timestamp)
+		if ts == "" {
+			return ""
+		}
+
+		return ch + "|deleted|" + ts
+	default:
+		ts := cmp.Or(ev.Timestamp, ev.EventTimestamp)
+		if ts == "" {
+			return ""
+		}
+
+		return ch + "|" + ev.SubType + "|" + ts
+	}
 }
 
 func newSlackRTM(
@@ -943,6 +1013,10 @@ func (r *slackRTM) handleMappedEvent(connCtx context.Context, typeStr string, ra
 			},
 		})
 
+		return
+	}
+
+	if msg, ok := recvEvent.(*slack.MessageEvent); ok && r.msgDedup.addAndCheckDuplicate(slackMessageDedupKey(msg)) {
 		return
 	}
 

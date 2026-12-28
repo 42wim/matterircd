@@ -701,6 +701,7 @@ func TestLogoutPurgesAllSessionCaches(t *testing.T) {
 	c.joinedChannels["C1"] = true
 	c.channelMembers["C1"] = channelMembersEntry{members: []string{"U1"}, fetchedAt: 123}
 	c.userChannels["U1"] = userChannelsEntry{channels: []string{"general"}, fetchedAt: 123}
+	c.topicFetchedAt["C1"] = 123
 	c.dmChannels["U1"] = "D1"
 	c.recentSent["C1"] = []string{"1.1"}
 	c.sending["C1"] = 1
@@ -715,8 +716,168 @@ func TestLogoutPurgesAllSessionCaches(t *testing.T) {
 
 	if len(c.users) != 0 || len(c.presences) != 0 || len(c.presenceFetched) != 0 ||
 		len(c.channels) != 0 || len(c.channelData) != 0 || len(c.joinedChannels) != 0 ||
-		len(c.channelMembers) != 0 || len(c.userChannels) != 0 || len(c.dmChannels) != 0 ||
-		len(c.recentSent) != 0 || len(c.sending) != 0 {
+		len(c.channelMembers) != 0 || len(c.userChannels) != 0 || len(c.topicFetchedAt) != 0 ||
+		len(c.dmChannels) != 0 || len(c.recentSent) != 0 || len(c.sending) != 0 {
 		t.Fatalf("expected all session caches purged on Logout")
+	}
+}
+
+func TestSlackRTMDeduplicatesLiveMessageEvents(t *testing.T) {
+	rtm := newSlackRTM(slack.New("xoxp-test"), newWebSocketDialer(""), nil, nil, nil, nil)
+	connCtx := t.Context()
+
+	rawMsg := []byte(`{"type":"message","channel":"C12345678","user":"U1","text":"hello","ts":"1700000000.000100"}`)
+	rawEdit1 := []byte(`{"type":"message","subtype":"message_changed","channel":"C12345678","ts":"1700000001.000100","event_ts":"1700000001.000100","message":{"user":"U1","text":"edit 1","ts":"1700000000.000100"}}`)
+	rawEdit2 := []byte(`{"type":"message","subtype":"message_changed","channel":"C12345678","ts":"1700000002.000100","event_ts":"1700000002.000100","message":{"user":"U1","text":"edit 2","ts":"1700000000.000100"}}`)
+	rawDel := []byte(`{"type":"message","subtype":"message_deleted","channel":"C12345678","deleted_ts":"1700000000.000100","ts":"1700000003.000100"}`)
+
+	// Duplicate normal message is dropped.
+	rtm.handleMappedEvent(connCtx, "message", rawMsg)
+	rtm.handleMappedEvent(connCtx, "message", rawMsg)
+
+	// Two distinct edits pass through; duplicate edit1 is dropped.
+	rtm.handleMappedEvent(connCtx, "message", rawEdit1)
+	rtm.handleMappedEvent(connCtx, "message", rawEdit1)
+	rtm.handleMappedEvent(connCtx, "message", rawEdit2)
+
+	// First delete passes through; duplicate delete is dropped.
+	rtm.handleMappedEvent(connCtx, "message", rawDel)
+	rtm.handleMappedEvent(connCtx, "message", rawDel)
+
+	if got := len(rtm.incomingEvents); got != 4 {
+		t.Fatalf("expected 4 unique message events (1 post, 2 distinct edits, 1 delete), got %d", got)
+	}
+}
+
+func TestSlackClientPart2HistoryRetryTopicTTLAndRefreshAllErrors(t *testing.T) {
+	var (
+		historyHits atomic.Int32
+		infoHits    atomic.Int32
+		seenChan    atomic.Value
+	)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/conversations.history":
+			_ = r.ParseForm()
+			seenChan.Store(r.FormValue("channel"))
+
+			if historyHits.Add(1) == 1 {
+				w.Header().Set("Retry-After", "1")
+				w.WriteHeader(http.StatusTooManyRequests)
+
+				return
+			}
+
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"ok":true,"messages":[{"type":"message","user":"U1","text":"hi","ts":"1700000000.000100"}]}`))
+		case "/conversations.info":
+			infoHits.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"ok":true,"channel":{"id":"C12345678","name":"general","is_member":true,"topic":{"value":"fresh topic"}}}`))
+		case "/conversations.list":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"ok":false,"error":"internal_error"}`))
+		default:
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	c := New(Credentials{})
+	c.sc = slack.New("xoxp-test", slack.OptionAPIURL(srv.URL+"/"))
+
+	// GetConversationHistory normalizes lowercase channel ID and retries on HTTP 429.
+	msgs, err := c.GetConversationHistory(t.Context(), " c12345678 ", "", 10)
+	if err != nil {
+		t.Fatalf("GetConversationHistory failed: %v", err)
+	}
+
+	if len(msgs) != 1 || seenChan.Load() != "C12345678" || historyHits.Load() != 2 {
+		t.Fatalf("unexpected history result: len=%d chan=%v hits=%d", len(msgs), seenChan.Load(), historyHits.Load())
+	}
+
+	// TopicContext populates per-channel topicFetchedAt so repeated calls do not thrash conversations.info.
+	if topic := c.TopicContext(t.Context(), "c12345678"); topic != "fresh topic" {
+		t.Fatalf("expected fresh topic, got %q", topic)
+	}
+
+	if topic := c.TopicContext(t.Context(), "C12345678"); topic != "fresh topic" {
+		t.Fatalf("expected cached topic, got %q", topic)
+	}
+
+	if infoHits.Load() != 1 {
+		t.Fatalf("expected 1 conversations.info hit, got %d", infoHits.Load())
+	}
+
+	// refreshAllConversations propagates errors and does not mark channelsFetchedAt fresh.
+	c.LazyPublicChannels = false
+
+	_, err = c.RefreshConversationsContext(t.Context())
+	if err == nil {
+		t.Fatal("expected refreshAllConversations to propagate API error")
+	}
+
+	c.RLock()
+	fetchedAt := c.channelsFetchedAt
+	c.RUnlock()
+
+	if fetchedAt != 0 {
+		t.Fatalf("expected channelsFetchedAt to remain 0 on failure, got %d", fetchedAt)
+	}
+}
+
+func TestSlackClientPart2IDGuardsTimeoutAndNormalization(t *testing.T) {
+	c := New(Credentials{})
+	if c.connectTimeout() != rtmConnectTimeout {
+		t.Fatalf("expected default connectTimeout %s, got %s", rtmConnectTimeout, c.connectTimeout())
+	}
+
+	c.Timeout = 45
+	if c.connectTimeout() != 45*time.Second {
+		t.Fatalf("expected connectTimeout 45s from Client.Timeout, got %s", c.connectTimeout())
+	}
+
+	// Explicit #D... lookup must not match an IM channel in GetCachedChannelID.
+	c.SetDMChannelOpen("D12345678", "UPEER1")
+
+	if got := c.GetCachedChannelID("#D12345678"); got != "" {
+		t.Fatalf("expected explicit #D12345678 lookup to return empty, got %q", got)
+	}
+
+	if got := c.GetCachedChannelID("D12345678"); got != "D12345678" {
+		t.Fatalf("expected bare D12345678 lookup to resolve, got %q", got)
+	}
+
+	// Empty user IDs do not fire network requests.
+	if u := c.GetUserContext(t.Context(), " "); u != nil {
+		t.Fatalf("expected nil for empty GetUserContext, got %+v", u)
+	}
+
+	_, err := c.GetUserInfoContext(t.Context(), "")
+	if err == nil {
+		t.Fatal("expected error for empty GetUserInfoContext")
+	}
+
+	// UpdateChannel, AddChannelMember, RemoveChannelMember, and RemoveChannel normalize IDs.
+	c.UpdateChannel(" c12345678 ", "#general")
+	c.channelMembers["C12345678"] = channelMembersEntry{members: []string{"U1"}, fetchedAt: 1}
+	c.AddChannelMember("c12345678", "U2")
+	c.RemoveChannelMember(" c12345678 ", "U1")
+
+	c.RLock()
+	members := c.channelMembers["C12345678"].members
+	chName := c.channels["C12345678"]
+	c.RUnlock()
+
+	if chName != "#general" || len(members) != 1 || members[0] != "U2" {
+		t.Fatalf("unexpected normalized channel state: name=%q members=%v", chName, members)
+	}
+
+	c.RemoveChannel(" d12345678 ")
+
+	if got := c.GetCachedDMChannelID("UPEER1"); got != "" {
+		t.Fatalf("expected RemoveChannel to clean dmChannels entry, got %q", got)
 	}
 }
