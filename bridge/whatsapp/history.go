@@ -17,9 +17,12 @@ const (
 type historyEntry struct {
 	event     *bridge.Event
 	msgID     string
+	waMsgID   string
 	parentID  string
 	text      string
 	authorJID string
+	isGroup   bool
+	deleted   bool
 	createAt  int64
 	expiresAt time.Time
 }
@@ -86,6 +89,41 @@ func (h *historyStore) get(convID, msgID string) (historyEntry, bool) {
 	}
 
 	return historyEntry{}, false
+}
+
+// findMetaByID recovers msgMeta for a non-deleted, non-expired message still
+// present in historyStore after eviction from the bounded msgMetaCache LRU.
+func (h *historyStore) findMetaByID(msgID string) (msgMeta, bool) {
+	if h == nil || msgID == "" {
+		return msgMeta{}, false
+	}
+
+	now := time.Now()
+
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
+	for convID, ch := range h.convs {
+		ch.entries = pruneExpired(ch.entries, now)
+
+		for _, e := range ch.entries {
+			if e.msgID == msgID {
+				if e.deleted || e.waMsgID == "" {
+					return msgMeta{}, false
+				}
+
+				return msgMeta{
+					convID:    convID,
+					waMsgID:   e.waMsgID,
+					authorJID: e.authorJID,
+					isGroup:   e.isGroup,
+					expiresAt: e.expiresAt,
+				}, true
+			}
+		}
+	}
+
+	return msgMeta{}, false
 }
 
 func (h *historyStore) add(convID string, entry historyEntry) {
@@ -389,6 +427,16 @@ func updateEntry(entries []historyEntry, entry historyEntry) (bool, bool) {
 
 		existing := entries[i]
 		entry.expiresAt = minExpiry(existing.expiresAt, entry.expiresAt)
+
+		if entry.waMsgID == "" {
+			entry.waMsgID = existing.waMsgID
+		}
+
+		if !entry.isGroup {
+			entry.isGroup = existing.isGroup
+		}
+
+		entry.deleted = entry.deleted || existing.deleted
 
 		if entry.parentID == "" {
 			entry.parentID = existing.parentID

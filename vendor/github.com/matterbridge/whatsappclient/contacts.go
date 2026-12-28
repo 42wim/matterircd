@@ -142,6 +142,26 @@ func cloneUser(u *User) *User {
 	return &cp
 }
 
+// Purge clears all cached contacts, groups, aliases, profile metadata, and presences.
+func (uc *UsersCache) Purge() {
+	if uc == nil {
+		return
+	}
+
+	uc.mu.Lock()
+	clear(uc.users)
+	clear(uc.lidToJID)
+	clear(uc.phoneToJID)
+	clear(uc.groups)
+	clear(uc.avatarURL)
+	clear(uc.avatarCacheUntil)
+	clear(uc.infoCacheUntil)
+	clear(uc.presences)
+	clear(uc.presenceSubUntil)
+	clear(uc.presenceSubGen)
+	uc.mu.Unlock()
+}
+
 // Get returns a copy of the cached user matching a canonical JID, LID, or phone number.
 func (uc *UsersCache) Get(id string) *User {
 	if uc == nil || id == "" {
@@ -486,13 +506,19 @@ func (c *Client) groupInfoToModel(ctx context.Context, gi *types.GroupInfo) *Gro
 		}
 	}
 
+	var disappearingTimer uint32
+	if gi.IsEphemeral {
+		disappearingTimer = gi.DisappearingTimer
+	}
+
 	return &Group{
-		ID:          gi.JID.ToNonAD().String(),
-		Title:       gi.Name,
-		Description: gi.Topic,
-		Members:     members,
-		Admins:      admins,
-		IsAnnounce:  gi.IsAnnounce,
-		IsLocked:    gi.IsLocked,
+		ID:                gi.JID.ToNonAD().String(),
+		Title:             gi.Name,
+		Description:       gi.Topic,
+		Members:           members,
+		Admins:            admins,
+		IsAnnounce:        gi.IsAnnounce,
+		IsLocked:          gi.IsLocked,
+		DisappearingTimer: disappearingTimer,
 	}
 }

@@ -282,6 +282,10 @@ func (c *Client) executeAvatarFetch(ctx context.Context, nonAD types.JID, key st
 		return c.cachedAvatarURL(key)
 	}
 
+	if c.closing.Load() || (sessionCtx != nil && sessionCtx.Err() != nil) {
+		return c.finishAvatarFlight(flight, c.cachedAvatarURL(key))
+	}
+
 	if err == nil {
 		url := ""
 		if info != nil {
@@ -299,9 +303,7 @@ func (c *Client) executeAvatarFetch(ctx context.Context, nonAD types.JID, key st
 		return c.finishAvatarFlight(flight, "")
 	}
 
-	if !c.closing.Load() && (sessionCtx == nil || sessionCtx.Err() == nil) {
-		c.storeAvatarResult(key, "", whoisErrorCooldown, false)
-	}
+	c.storeAvatarResult(key, "", whoisErrorCooldown, false)
 
 	return c.finishAvatarFlight(flight, c.cachedAvatarURL(key))
 }
@@ -452,6 +454,10 @@ func (c *Client) executeUserInfoFetch(ctx context.Context, nonAD types.JID, key 
 		return c.Users.Get(key)
 	}
 
+	if c.closing.Load() || (sessionCtx != nil && sessionCtx.Err() != nil) {
+		return c.finishUserInfoFlight(flight, c.Users.Get(key))
+	}
+
 	if err == nil {
 		info, found := lookupFetchedUserInfo(resp, nonAD)
 		if found {
@@ -463,9 +469,7 @@ func (c *Client) executeUserInfoFetch(ctx context.Context, nonAD types.JID, key 
 		return c.finishUserInfoFlight(flight, c.Users.Get(key))
 	}
 
-	if !c.closing.Load() && (sessionCtx == nil || sessionCtx.Err() == nil) {
-		c.stampInfoCacheUntil(key, whoisErrorCooldown)
-	}
+	c.stampInfoCacheUntil(key, whoisErrorCooldown)
 
 	return c.finishUserInfoFlight(flight, c.Users.Get(key))
 }

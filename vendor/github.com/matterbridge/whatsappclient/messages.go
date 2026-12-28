@@ -189,6 +189,13 @@ func (c *Client) updateCachedMessageOnEdit(key, targetID string, editPost *ChatM
 	return expiresAt
 }
 
+func (c *Client) recordEditedMessage(key, targetID string, post *ChatMessage) {
+	expiresAt := c.updateCachedMessageOnEdit(key, targetID, post)
+	if post.ExpiresInSeconds == 0 && !expiresAt.IsZero() {
+		post.ExpiresInSeconds = remainingExpirySeconds(expiresAt, time.Now())
+	}
+}
+
 // SendDirectMessage sends a plain-text WhatsApp direct message to recipientJID.
 func (c *Client) SendDirectMessage(ctx context.Context, recipientJID, text string) (*ChatMessage, error) {
 	return c.SendDirectMessageWithOptions(ctx, recipientJID, text, SendOptions{})
@@ -229,7 +236,8 @@ func (c *Client) sendTextMessage(ctx context.Context, targetID, text string, isG
 	sentKey := targetJID.String() + ":" + msgID
 	c.sentCache.Add(sentKey, struct{}{})
 
-	payload := buildOutboundTextPayload(text, isGroup, opts)
+	expiration := c.resolveOutboundExpiration(targetJID.String(), isGroup, opts)
+	payload := buildOutboundTextPayload(text, isGroup, opts, expiration)
 
 	var resp whatsmeow.SendResponse
 
@@ -257,15 +265,16 @@ func (c *Client) sendTextMessage(ctx context.Context, targetID, text string, isG
 	}
 
 	post := &ChatMessage{
-		ID:         resp.ID,
-		Timestamp:  safeUnixMilli(resp.Timestamp),
-		ConvID:     targetJID.String(),
-		IsGroup:    isGroup,
-		IsSelfNote: !isGroup && me != nil && targetJID.String() == me.JID,
-		SenderJID:  senderJID,
-		Text:       text,
-		Mentions:   opts.Mentions,
-		Quote:      opts.Quote,
+		ID:               resp.ID,
+		Timestamp:        safeUnixMilli(resp.Timestamp),
+		ConvID:           targetJID.String(),
+		IsGroup:          isGroup,
+		IsSelfNote:       !isGroup && me != nil && targetJID.String() == me.JID,
+		SenderJID:        senderJID,
+		Text:             text,
+		Mentions:         opts.Mentions,
+		Quote:            opts.Quote,
+		ExpiresInSeconds: expiration,
 	}
 
 	cacheKey := targetJID.String() + ":" + resp.ID
@@ -298,7 +307,8 @@ func (c *Client) EditMessage(ctx context.Context, convID string, isGroup bool, t
 		return nil, err
 	}
 
-	newPayload := buildOutboundTextPayload(newText, isGroup, opts)
+	expiration := c.resolveEditExpiration(targetJID.String(), isGroup, targetMsgID, opts)
+	newPayload := buildOutboundTextPayload(newText, isGroup, opts, expiration)
 	editMsg := wa.BuildEdit(targetJID, targetMsgID, newPayload)
 	reqID := wa.GenerateMessageID()
 
@@ -321,22 +331,20 @@ func (c *Client) EditMessage(ctx context.Context, convID string, isGroup bool, t
 	}
 
 	post := &ChatMessage{
-		ID:         resp.ID,
-		TargetID:   targetMsgID,
-		Timestamp:  safeUnixMilli(resp.Timestamp),
-		ConvID:     targetJID.String(),
-		IsGroup:    isGroup,
-		IsSelfNote: !isGroup && me != nil && targetJID.String() == me.JID,
-		SenderJID:  senderJID,
-		Text:       newText,
-		Mentions:   opts.Mentions,
-		Quote:      opts.Quote,
+		ID:               resp.ID,
+		TargetID:         targetMsgID,
+		Timestamp:        safeUnixMilli(resp.Timestamp),
+		ConvID:           targetJID.String(),
+		IsGroup:          isGroup,
+		IsSelfNote:       !isGroup && me != nil && targetJID.String() == me.JID,
+		SenderJID:        senderJID,
+		Text:             newText,
+		Mentions:         opts.Mentions,
+		Quote:            opts.Quote,
+		ExpiresInSeconds: expiration,
 	}
 
-	expiresAt := c.updateCachedMessageOnEdit(targetJID.String()+":"+targetMsgID, targetMsgID, post)
-	if post.ExpiresInSeconds == 0 && !expiresAt.IsZero() {
-		post.ExpiresInSeconds = remainingExpirySeconds(expiresAt, time.Now())
-	}
+	c.recordEditedMessage(targetJID.String()+":"+targetMsgID, targetMsgID, post)
 
 	return post, nil
 }
@@ -509,8 +517,34 @@ func (c *Client) GetCachedMessage(convID, msgID string) *ChatMessage {
 	return cloneChatMessage(entry.post)
 }
 
-func buildOutboundTextPayload(text string, isGroup bool, opts SendOptions) *waE2E.Message {
-	if opts.Quote == nil && len(opts.Mentions) == 0 {
+func (c *Client) resolveOutboundExpiration(convID string, isGroup bool, opts SendOptions) uint32 {
+	if opts.Expiration > 0 {
+		return opts.Expiration
+	}
+
+	if isGroup {
+		if g := c.GetGroup(convID); g != nil && g.DisappearingTimer > 0 {
+			return g.DisappearingTimer
+		}
+	}
+
+	return 0
+}
+
+func (c *Client) resolveEditExpiration(convID string, isGroup bool, targetMsgID string, opts SendOptions) uint32 {
+	if opts.Expiration > 0 {
+		return opts.Expiration
+	}
+
+	if cached := c.GetCachedMessage(convID, targetMsgID); cached != nil && cached.ExpiresInSeconds > 0 {
+		return cached.ExpiresInSeconds
+	}
+
+	return c.resolveOutboundExpiration(convID, isGroup, opts)
+}
+
+func buildOutboundTextPayload(text string, isGroup bool, opts SendOptions, expiration uint32) *waE2E.Message {
+	if opts.Quote == nil && len(opts.Mentions) == 0 && expiration == 0 {
 		return &waE2E.Message{
 			Conversation: new(text),
 		}
@@ -519,6 +553,10 @@ func buildOutboundTextPayload(text string, isGroup bool, opts SendOptions) *waE2
 	ci := &waE2E.ContextInfo{}
 	if len(opts.Mentions) > 0 {
 		ci.MentionedJID = opts.Mentions
+	}
+
+	if expiration > 0 {
+		ci.Expiration = new(expiration)
 	}
 
 	if opts.Quote != nil && opts.Quote.ID != "" {

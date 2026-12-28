@@ -81,13 +81,14 @@ type Presence struct {
 
 // Group represents a WhatsApp group conversation.
 type Group struct {
-	ID          string // Group JID (e.g. "120363...@g.us")
-	Title       string
-	Description string
-	Members     []string // Member canonical JIDs
-	Admins      []string // Admin canonical JIDs
-	IsAnnounce  bool
-	IsLocked    bool
+	ID                string // Group JID (e.g. "120363...@g.us")
+	Title             string
+	Description       string
+	Members           []string // Member canonical JIDs
+	Admins            []string // Admin canonical JIDs
+	IsAnnounce        bool
+	IsLocked          bool
+	DisappearingTimer uint32 // Group disappearing-message duration in seconds (0 = disabled)
 }
 
 // Attachment holds metadata and an opaque download handle for a WhatsApp media attachment.
@@ -114,10 +115,11 @@ type Quote struct {
 	Text      string
 }
 
-// SendOptions configures optional quote and mention metadata on outbound messages.
+// SendOptions configures optional quote, mention, and disappearing-message metadata on outbound messages.
 type SendOptions struct {
-	Quote    *Quote
-	Mentions []string // Canonical JIDs mentioned in the message body
+	Quote      *Quote
+	Mentions   []string // Canonical JIDs mentioned in the message body
+	Expiration uint32   // Optional disappearing-message duration in seconds (auto-populated for disappearing groups)
 }
 
 // ChatMessage represents a normalized WhatsApp DM or group message.
