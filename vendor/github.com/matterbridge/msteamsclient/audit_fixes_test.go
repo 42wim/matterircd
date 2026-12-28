@@ -652,3 +652,159 @@ func TestHandleTrouterConversationUpdateFiltersReadReceiptsAndDMs(t *testing.T) 
 		t.Fatalf("unexpected event: %+v", ev)
 	}
 }
+
+func TestForceSyncOnReconnectCutoffAndPollFallbackSetters(t *testing.T) {
+	c := newAuditAuthClient(t, "http://127.0.0.1:1", "")
+
+	const convID = "19:sync@thread.v2"
+
+	seedMembers := func() {
+		c.Users.mu.Lock()
+		c.Users.channelMembers[convID] = map[string]struct{}{"8:orgid:alice": {}}
+		c.Users.channelAdmins[convID] = map[string]struct{}{"8:orgid:alice": {}}
+		c.Users.mu.Unlock()
+	}
+
+	c.SetPollFallback(true)
+
+	if !c.pollFallbackEnabled() {
+		t.Fatal("expected PollFallback enabled")
+	}
+
+	c.SetPollFallback(false)
+
+	if c.pollFallbackEnabled() {
+		t.Fatal("expected PollFallback disabled")
+	}
+
+	// Disabled ForceSyncOnReconnect preserves caches even past cutoff.
+	seedMembers()
+	c.SetForceSyncOnReconnect(false)
+	c.SetCacheClearCutoff(5 * time.Minute)
+	c.disconnectedAt.Store(time.Now().Add(-10 * time.Minute).UnixNano())
+
+	if c.flushChannelMemberCacheOnReconnect() || !c.IsChannelAdmin(convID, "8:orgid:alice") {
+		t.Fatal("expected disabled ForceSyncOnReconnect to preserve caches")
+	}
+
+	// Offline duration below cutoff preserves caches.
+	c.SetForceSyncOnReconnect(true)
+	c.disconnectedAt.Store(time.Now().Add(-time.Minute).UnixNano())
+
+	if c.flushChannelMemberCacheOnReconnect() || !c.IsChannelAdmin(convID, "8:orgid:alice") {
+		t.Fatal("expected offline duration below cutoff to preserve caches")
+	}
+
+	// Enabled ForceSyncOnReconnect past cutoff flushes channelMembers and channelAdmins.
+	c.disconnectedAt.Store(time.Now().Add(-10 * time.Minute).UnixNano())
+
+	if !c.flushChannelMemberCacheOnReconnect() {
+		t.Fatal("expected reconnect cache flush when ForceSyncOnReconnect && offline >= cutoff")
+	}
+
+	if c.IsChannelAdmin(convID, "8:orgid:alice") {
+		t.Fatal("expected channelAdmins cleared after reconnect flush")
+	}
+
+	c.Users.mu.RLock()
+	memberCount := len(c.Users.channelMembers)
+	c.Users.mu.RUnlock()
+
+	if memberCount != 0 {
+		t.Fatalf("expected channelMembers cleared after reconnect flush, got %d", memberCount)
+	}
+}
+
+func TestFlattenSubstrateSearchSortsChronologically(t *testing.T) {
+	raw := `{
+		"EntitySets": [{
+			"ResultSets": [{
+				"Results": [
+					{"Source": {"MessageId": "1700000002000", "ThreadId": "19:c@thread.v2", "Content": "newest", "DateTimeSent": "2026-12-28T10:02:00Z"}},
+					{"Source": {"MessageId": "1700000001000-b", "ThreadId": "19:c@thread.v2", "Content": "tie-b", "DateTimeSent": "2026-12-28T10:01:00Z"}},
+					{"Source": {"MessageId": "1700000001000-a", "ThreadId": "19:c@thread.v2", "Content": "tie-a", "DateTimeSent": "2026-12-28T10:01:00Z"}}
+				]
+			}]
+		}]
+	}`
+
+	var resp substrateSearchResponse
+
+	err := json.Unmarshal([]byte(raw), &resp)
+	if err != nil {
+		t.Fatalf("unmarshal failed: %v", err)
+	}
+
+	got := flattenSubstrateSearch(&resp, nil)
+	if len(got) != 3 {
+		t.Fatalf("expected 3 results, got %d", len(got))
+	}
+
+	wantIDs := []string{"1700000001000-a", "1700000001000-b", "1700000002000"}
+	for i, want := range wantIDs {
+		if got[i].ID != want {
+			t.Fatalf("result[%d].ID = %q, want %q", i, got[i].ID, want)
+		}
+	}
+}
+
+func TestMidPaginationAuthExpiredAndGetPresencesError(t *testing.T) {
+	var srvURL string
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Query().Get("page") == "2":
+			w.WriteHeader(http.StatusUnauthorized)
+		case strings.Contains(r.URL.Path, "/messages"):
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"messages": []map[string]any{
+					{"id": "1700000001000", "conversationid": "19:c@thread.v2", "messagetype": "Text", "content": "p1"},
+				},
+				"_metadata": map[string]any{"backwardLink": srvURL + "/v1/users/ME/conversations/19:c@thread.v2/messages?page=2"},
+			})
+		case strings.Contains(r.URL.Path, "/conversations"):
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"conversations": []map[string]any{
+					{"id": "19:c@thread.v2", "threadProperties": map[string]any{"topic": "Room", "threadType": "chat"}},
+				},
+				"_metadata": map[string]any{"backwardLink": srvURL + "/v1/users/ME/conversations?page=2"},
+			})
+		case strings.Contains(r.URL.Path, "/getpresence/"):
+			w.WriteHeader(http.StatusBadRequest)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	srvURL = srv.URL
+
+	// 1. Mid-pagination 401 in fetchConversations propagates ErrAuthExpired.
+	c1 := newAuditAuthClient(t, srv.URL, "")
+
+	err := c1.UpdateChannels(t.Context())
+	if !errors.Is(err, ErrAuthExpired) {
+		t.Fatalf("expected ErrAuthExpired on page-2 conversation 401, got %v", err)
+	}
+
+	// 2. Mid-pagination 401 in GetMessagesWithStatus propagates ErrAuthExpired.
+	c2 := newAuditAuthClient(t, srv.URL, "")
+
+	_, _, err = c2.GetMessagesWithStatus(t.Context(), "19:c@thread.v2", 10)
+	if !errors.Is(err, ErrAuthExpired) {
+		t.Fatalf("expected ErrAuthExpired on page-2 messages 401, got %v", err)
+	}
+
+	// 3. GetPresence / GetPresences propagates batch HTTP errors instead of returning nil.
+	c3 := newAuditAuthClient(t, srv.URL, "")
+	c3.authMu.Lock()
+	c3.tokenState.Endpoints.Presence = srv.URL
+	c3.authMu.Unlock()
+
+	_, err = c3.GetPresence(t.Context(), "8:orgid:alice")
+	if err == nil {
+		t.Fatal("expected error from GetPresence on HTTP 400")
+	}
+}

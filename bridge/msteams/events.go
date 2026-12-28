@@ -301,7 +301,7 @@ func (m *MSTeams) handleReaction(msg *msteamsclient.Message, added bool) {
 	parentUser, replySuffix := m.buildReactionReplySuffix(m.ctx, r.ConversationID, r.MessageID, encodedMsgID, msg.Post, rc)
 
 	evData := &bridge.ReactionAddEvent{
-		Receiver:    m.dmReceiverFor(r.ConversationID, sender),
+		Receiver:    m.dmReceiverFor(m.ctx, r.ConversationID, sender),
 		Sender:      sender,
 		ChannelID:   r.ConversationID,
 		MessageID:   encodedMsgID,
@@ -430,7 +430,7 @@ func (m *MSTeams) handleTyping(msg *msteamsclient.Message) {
 		Data: &bridge.TypingEvent{
 			ChannelID:   msg.Channel,
 			ChannelType: m.bridgeChannelType(msg.Channel),
-			Receiver:    m.dmReceiverFor(msg.Channel, sender),
+			Receiver:    m.dmReceiverFor(m.ctx, msg.Channel, sender),
 			Sender:      sender,
 		},
 	})
@@ -441,8 +441,9 @@ func (m *MSTeams) handleTopicChange(msg *msteamsclient.Message) {
 		return
 	}
 
-	renamed, _ := m.rebuildNamesWithDiff()
-	m.emitRenamedChannels(renamed, "")
+	diff := m.rebuildNamesWithDiff()
+	m.emitRenamedChannels(diff.renamed, "")
+	m.emitUpdatedUsers(diff.changedUsers)
 
 	m.sendEvent(&bridge.Event{
 		Type: "channel_topic",
@@ -497,7 +498,8 @@ func (m *MSTeams) handleMemberChange(msg *msteamsclient.Message, added bool) {
 
 	m.prefetchMemberChangeUsers(msg)
 
-	renamed, removed := m.rebuildNamesWithDiff()
+	diff := m.rebuildNamesWithDiff()
+	m.emitUpdatedUsers(diff.changedUsers)
 
 	actor, users, selfRemoved := m.buildMemberChangeUsers(msg, added)
 	if len(users) == 0 {
@@ -519,7 +521,7 @@ func (m *MSTeams) handleMemberChange(msg *msteamsclient.Message, added bool) {
 				CreateAt:  ts,
 			},
 		})
-		m.emitRenamedChannels(renamed, "")
+		m.emitRenamedChannels(diff.renamed, "")
 
 		return
 	}
@@ -533,20 +535,23 @@ func (m *MSTeams) handleMemberChange(msg *msteamsclient.Message, added bool) {
 			CreateAt:  ts,
 		},
 	})
+	m.finishMemberRemoval(msg.Channel, selfRemoved, diff)
+}
 
-	if selfRemoved {
-		m.pruneRemovedConversationState(msg.Channel)
-
-		if slices.Contains(removed, msg.Channel) {
-			m.emitDeletedChannels([]string{msg.Channel}, "")
-		}
-
-		m.emitRenamedChannels(renamed, msg.Channel)
+func (m *MSTeams) finishMemberRemoval(convID string, selfRemoved bool, diff nameDiff) {
+	if !selfRemoved {
+		m.emitRenamedChannels(diff.renamed, "")
 
 		return
 	}
 
-	m.emitRenamedChannels(renamed, "")
+	m.pruneRemovedConversationState(convID)
+
+	if slices.Contains(diff.removed, convID) {
+		m.emitDeletedChannels([]string{convID}, "")
+	}
+
+	m.emitRenamedChannels(diff.renamed, convID)
 }
 
 func (m *MSTeams) handleConversationUpdate(msg *msteamsclient.Message) {
@@ -554,8 +559,9 @@ func (m *MSTeams) handleConversationUpdate(msg *msteamsclient.Message) {
 		return
 	}
 
-	renamed, _ := m.rebuildNamesWithDiff()
-	m.emitRenamedChannels(renamed, "")
+	diff := m.rebuildNamesWithDiff()
+	m.emitRenamedChannels(diff.renamed, "")
+	m.emitUpdatedUsers(diff.changedUsers)
 }
 
 func (m *MSTeams) handlePresenceChange(msg *msteamsclient.Message) {
@@ -613,7 +619,7 @@ func (m *MSTeams) chatMessageToEventWithBatch(ctx context.Context, post *msteams
 		m.cachePostContext(encodedID, parentID, sender, post.ContentText, rc.MSTeams.ShortenRepliesTo)
 	}
 
-	return m.buildMessageBridgeEvent(post, sender, files, text, encodedID, parentID, eventKind)
+	return m.buildMessageBridgeEvent(ctx, post, sender, files, text, encodedID, parentID, eventKind)
 }
 
 func effectivePostCreateAt(post *msteamsclient.ChatMessage, eventKind string) int64 {
@@ -641,7 +647,7 @@ func effectivePostCreateAt(post *msteamsclient.ChatMessage, eventKind string) in
 	}
 }
 
-func (m *MSTeams) buildMessageBridgeEvent(post *msteamsclient.ChatMessage, sender *bridge.UserInfo, files []*bridge.File, text, encodedID, parentID, eventKind string) *bridge.Event {
+func (m *MSTeams) buildMessageBridgeEvent(ctx context.Context, post *msteamsclient.ChatMessage, sender *bridge.UserInfo, files []*bridge.File, text, encodedID, parentID, eventKind string) *bridge.Event {
 	createAt := effectivePostCreateAt(post, eventKind)
 
 	if m.isDMConversation(post.ConversationID) {
@@ -650,7 +656,7 @@ func (m *MSTeams) buildMessageBridgeEvent(post *msteamsclient.ChatMessage, sende
 			Data: &bridge.DirectMessageEvent{
 				Text:      text,
 				ChannelID: post.ConversationID,
-				Receiver:  m.dmReceiverFor(post.ConversationID, sender),
+				Receiver:  m.dmReceiverFor(ctx, post.ConversationID, sender),
 				Sender:    sender,
 				Files:     files,
 				MessageID: encodedID,
@@ -916,7 +922,7 @@ func (m *MSTeams) emitFileEvent(post *msteamsclient.ChatMessage) {
 	m.sendEvent(&bridge.Event{
 		Type: "file_event",
 		Data: &bridge.FileEvent{
-			Receiver:    m.dmReceiverFor(post.ConversationID, sender),
+			Receiver:    m.dmReceiverFor(m.ctx, post.ConversationID, sender),
 			Sender:      sender,
 			ChannelID:   post.ConversationID,
 			ChannelType: m.bridgeChannelType(post.ConversationID),
@@ -1211,7 +1217,7 @@ func (m *MSTeams) isDMConversation(convID string) bool {
 	return conv.Type == msteamsclient.ConversationDM || conv.Type == msteamsclient.ConversationSelfNote
 }
 
-func (m *MSTeams) dmReceiverFor(convID string, sender *bridge.UserInfo) *bridge.UserInfo {
+func (m *MSTeams) dmReceiverFor(ctx context.Context, convID string, sender *bridge.UserInfo) *bridge.UserInfo {
 	if !m.isDMConversation(convID) {
 		return nil
 	}
@@ -1230,7 +1236,7 @@ func (m *MSTeams) dmReceiverFor(convID string, sender *bridge.UserInfo) *bridge.
 		return me
 	}
 
-	if other := m.resolveUserInfo(m.ctx, otherMRI, ""); other != nil {
+	if other := m.resolveUserInfo(ctx, otherMRI, ""); other != nil {
 		return other
 	}
 

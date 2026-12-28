@@ -1093,6 +1093,7 @@ func TestMSTeamsPR2ResolveUserInfoNoCachePoisoningAndMRIValidation(t *testing.T)
 		mriByNick: make(map[string]string),
 	}
 	m.connected.Store(true)
+	m.initialLoginDone.Store(true)
 
 	// Invalid MRI must not call fetchShortProfile or poison UsersCache.
 	assert.Nil(t, m.GetUser(t.Context(), "not-a-valid-mri"))
@@ -2933,4 +2934,172 @@ func TestMSTeamsStage9aSelfKickAndCollisionRenameOrder(t *testing.T) {
 		map[string]string{"c1": "foo-2", "c2": "foo"},
 	)
 	assert.Equal(t, []string{"c1", "c2"}, ordered)
+}
+
+func TestMSTeamsStage9bDMReceiverCtxReloadConfigAndUserUpdateGating(t *testing.T) {
+	const (
+		dmID    = "19:peer_me@unq.gbl.spaces"
+		peerMRI = "8:orgid:peer"
+	)
+
+	var profileCalls atomic.Int32
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+
+		switch {
+		case strings.Contains(r.URL.Path, "/conversations"):
+			_, _ = w.Write([]byte(`{"conversations":[{"id":"` + dmID + `","properties":{"oneOnOne":"true"}}]}`))
+		case strings.Contains(r.URL.Path, "/users/fetchShortProfile"):
+			profileCalls.Add(1)
+
+			_, _ = w.Write([]byte(`{"value":[{"mri":"` + peerMRI + `","displayName":"Peer User"}]}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	mc := msteamsclient.New(msteamsclient.Credentials{
+		AccountType:    msteamsclient.AccountWork,
+		ChatServiceURL: srv.URL,
+		TokenState: &msteamsclient.TokenState{ //nolint:gosec // test fixture
+			AccountType:      msteamsclient.AccountWork,
+			SkypeToken:       "tok",
+			SkypeTokenExpiry: time.Now().Add(time.Hour),
+			UserMRI:          "8:orgid:me",
+			DisplayName:      "Me",
+			Endpoints:        msteamsclient.RegionEndpoints{ChatService: srv.URL, MiddleTier: srv.URL},
+		},
+	})
+	mc.DisableTrouter = true
+
+	err := mc.Login(t.Context())
+	if err != nil {
+		t.Fatalf("Login failed: %v", err)
+	}
+
+	evCh := make(chan *bridge.Event, 32)
+	convCache, _ := lru.New[string, string](16)
+	parentCache, _ := lru.New[string, CachedPost](16)
+	cfg := loadTestMSTeamsConfig(t)
+
+	m := &MSTeams{
+		mc:             mc,
+		cfg:            cfg,
+		ctx:            t.Context(),
+		done:           make(chan struct{}),
+		eventChan:      evCh,
+		msgConvCache:   convCache,
+		msgParentCache: parentCache,
+		chanByID:       make(map[string]string),
+		idByChan:       make(map[string]string),
+		nickByMRI:      make(map[string]string),
+		mriByNick:      make(map[string]string),
+		realByMRI:      make(map[string]string),
+	}
+
+	// 1. #8: buildMessageBridgeEvent / dmReceiverFor propagates caller ctx instead of m.ctx.
+	canceledCtx, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	ownDMPost := &msteamsclient.ChatMessage{
+		ID:             "1700000001000",
+		ConversationID: dmID,
+		FromMRI:        "8:orgid:me",
+		DisplayName:    "Me",
+		ContentText:    "hello peer",
+		CreateAt:       1700000001000,
+	}
+	_ = m.chatMessageToEvent(canceledCtx, ownDMPost, "scrollback")
+
+	assert.Zero(t, profileCalls.Load(), "canceled caller ctx must prevent fetchShortProfile in dmReceiverFor")
+
+	evActive := m.chatMessageToEvent(t.Context(), ownDMPost, "scrollback")
+	assert.Equal(t, int32(1), profileCalls.Load(), "active caller ctx must resolve uncached DM peer")
+
+	if dmEv, ok := evActive.Data.(*bridge.DirectMessageEvent); assert.True(t, ok) && assert.NotNil(t, dmEv.Receiver) {
+		assert.Equal(t, peerMRI, dmEv.Receiver.User)
+	}
+
+	// 2. #9: buildClient + setters wire ForceSyncOnReconnect, HeavySyncThreshold, and PollFallback.
+	cfg2 := loadTestMSTeamsConfigWithTOML(t, "[msteams]\nForceSyncOnReconnect = true\nHeavySyncThreshold = \"7m\"\nPollFallback = true\n")
+	built := m.buildClient(cfg2.Current(), bridge.Credentials{}, nil, nil, nil)
+	assert.True(t, built.ForceSyncOnReconnect)
+	assert.Equal(t, 7*time.Minute, built.CacheClearCutoff)
+	assert.True(t, built.PollFallback)
+
+	built.SetForceSyncOnReconnect(false)
+	built.SetCacheClearCutoff(12 * time.Minute)
+	built.SetPollFallback(false)
+	assert.False(t, built.ForceSyncOnReconnect)
+	assert.Equal(t, 12*time.Minute, built.CacheClearCutoff)
+	assert.False(t, built.PollFallback)
+
+	// 3. #11: UserUpdateEvent gated on initialLoginDone (not connected), emits on realname-only and displaced-nick updates, suppressed after Logout.
+	const (
+		u1MRI = "8:orgid:u1"
+		u2MRI = "8:orgid:u2"
+	)
+
+	mc.CacheUser(&msteamsclient.User{MRI: u1MRI, Email: "alice@example.com", DisplayName: "Alice Old"})
+	m.rebuildNames()
+
+	// Pre-initialLoginDone: connected == true must NOT emit user_updated.
+	m.connected.Store(true)
+	mc.CacheUser(&msteamsclient.User{MRI: u1MRI, Email: "alice@example.com", DisplayName: "Alice PreLogin"})
+	_ = m.resolveUserInfo(t.Context(), u1MRI, "")
+	assert.Empty(t, evCh, "user_updated must be suppressed before initialLoginDone")
+
+	// Post-initialLoginDone: realname-only change (same nick "alice") emits user_updated.
+	m.initialLoginDone.Store(true)
+	mc.CacheUser(&msteamsclient.User{MRI: u1MRI, Email: "alice@example.com", DisplayName: "Alice New"})
+	_ = m.resolveUserInfo(t.Context(), u1MRI, "")
+
+	if assert.Len(t, evCh, 1) {
+		ev := <-evCh
+		assert.Equal(t, "user_updated", ev.Type)
+
+		if upd, ok := ev.Data.(*bridge.UserUpdateEvent); assert.True(t, ok) {
+			assert.Equal(t, u1MRI, upd.User.User)
+			assert.Equal(t, "alice", upd.User.Nick)
+			assert.Equal(t, "Alice New", upd.User.Real)
+		}
+	}
+
+	// Displaced-nick update: u2 arrives with colliding email prefix and sorts after u1,
+	// or u2 takes base nick when u1 changes, ordering vacated nick before claimer.
+	mc.CacheUser(&msteamsclient.User{MRI: u2MRI, Email: "alice@other.com", DisplayName: "Alice Two"})
+
+	diff := m.rebuildNamesWithDiff()
+	assert.Empty(t, diff.changedUsers, "u1 kept alice while new u2 got suffixed nick")
+
+	// Now u1 changes email to bob@example.com, vacating "alice" for u2 -> u1 must emit before u2!
+	mc.CacheUser(&msteamsclient.User{MRI: u1MRI, Email: "bob@example.com", DisplayName: "Bob"})
+
+	diff = m.rebuildNamesWithDiff()
+	assert.Equal(t, []string{u1MRI, u2MRI}, diff.changedUsers)
+
+	m.emitUpdatedUsers(diff.changedUsers)
+
+	if assert.Len(t, evCh, 2) {
+		ev1 := <-evCh
+		ev2 := <-evCh
+
+		if u1, ok := ev1.Data.(*bridge.UserUpdateEvent); assert.True(t, ok) {
+			assert.Equal(t, u1MRI, u1.User.User)
+			assert.Equal(t, "bob", u1.User.Nick)
+		}
+
+		if u2, ok := ev2.Data.(*bridge.UserUpdateEvent); assert.True(t, ok) {
+			assert.Equal(t, u2MRI, u2.User.User)
+			assert.Equal(t, "alice", u2.User.Nick)
+		}
+	}
+
+	// Post-Logout: user_updated must be suppressed.
+	m.loggedOut.Store(true)
+	mc.CacheUser(&msteamsclient.User{MRI: u1MRI, Email: "bob@example.com", DisplayName: "Bob LoggedOut"})
+	_ = m.resolveUserInfo(t.Context(), u1MRI, "")
+	assert.Empty(t, evCh)
 }

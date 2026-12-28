@@ -81,6 +81,7 @@ type MSTeams struct {
 	idByChan  map[string]string
 	nickByMRI map[string]string
 	mriByNick map[string]string
+	realByMRI map[string]string
 
 	cfg *config.Config
 
@@ -160,6 +161,7 @@ func New(
 		idByChan:    make(map[string]string),
 		nickByMRI:   make(map[string]string),
 		mriByNick:   make(map[string]string),
+		realByMRI:   make(map[string]string),
 	}
 
 	m.dmChannelCache, _ = lru.New[string, string](128)
@@ -170,13 +172,16 @@ func New(
 	mc := m.buildClient(rc, cred, onWsConnect, onWsDisconnect, onAuthPrompt)
 	m.mc = mc
 
-	setBridgeLogLevels := func(rc *config.RuntimeConfig) {
+	applyRuntimeConfig := func(rc *config.RuntimeConfig) {
 		applyBridgeLogLevel(ourlog, rc)
 		bridge.ApplyClientLogLevels(logger, "msteamsclient", mc, rc, &rc.MSTeams.SharedConfig)
+		mc.SetForceSyncOnReconnect(rc.MSTeams.ForceSyncOnReconnect)
+		mc.SetCacheClearCutoff(rc.MSTeams.HeavySyncThreshold)
+		mc.SetPollFallback(rc.MSTeams.PollFallback)
 	}
 
-	setBridgeLogLevels(rc)
-	m.unregisterReloadHook = cfg.RegisterReloadHook(setBridgeLogLevels)
+	applyRuntimeConfig(rc)
+	m.unregisterReloadHook = cfg.RegisterReloadHook(applyRuntimeConfig)
 
 	err := mc.Login(bridgeCtx)
 	if err != nil {
@@ -408,9 +413,10 @@ func (m *MSTeams) prepareWsConnect() bool {
 
 	m.resolveConversationMembers(m.ctx)
 
-	renamed, removed := m.rebuildNamesWithDiff()
-	m.emitDeletedChannels(removed, "")
-	m.emitRenamedChannels(renamed, "")
+	diff := m.rebuildNamesWithDiff()
+	m.emitDeletedChannels(diff.removed, "")
+	m.emitRenamedChannels(diff.renamed, "")
+	m.emitUpdatedUsers(diff.changedUsers)
 
 	return m.isSessionActive()
 }
@@ -476,6 +482,7 @@ func (m *MSTeams) buildClient(
 	mc.UserAgent = config.UserAgent
 	mc.Timeout = rc.ClientTimeout
 	mc.ForceSyncOnReconnect = rc.MSTeams.ForceSyncOnReconnect
+	mc.CacheClearCutoff = rc.MSTeams.HeavySyncThreshold
 	mc.PollFallback = rc.MSTeams.PollFallback
 	mc.OnAuthPrompt = onAuthPrompt
 	mc.FormatFontColor = m.formatFontColor
@@ -776,6 +783,7 @@ func (m *MSTeams) purgeCaches() {
 	clear(m.idByChan)
 	clear(m.nickByMRI)
 	clear(m.mriByNick)
+	clear(m.realByMRI)
 	m.namesMu.Unlock()
 
 	m.prefetchMu.Lock()
@@ -875,12 +883,13 @@ func (m *MSTeams) UpdateChannels(ctx context.Context) error {
 
 	m.resolveConversationMembers(ctx)
 
-	renamed, removed := m.rebuildNamesWithDiff()
+	diff := m.rebuildNamesWithDiff()
 	if m.initialLoginDone.Load() {
-		m.emitDeletedChannels(removed, "")
-		m.emitRenamedChannels(renamed, "")
+		m.emitDeletedChannels(diff.removed, "")
+		m.emitRenamedChannels(diff.renamed, "")
+		m.emitUpdatedUsers(diff.changedUsers)
 	} else {
-		for _, id := range removed {
+		for _, id := range diff.removed {
 			m.pruneRemovedConversationState(id)
 		}
 	}
@@ -1145,9 +1154,10 @@ func (m *MSTeams) Part(ctx context.Context, channel string) error {
 
 	m.pruneRemovedConversationState(convID)
 
-	renamed, _ := m.rebuildNamesWithDiff()
+	diff := m.rebuildNamesWithDiff()
 	if m.initialLoginDone.Load() {
-		m.emitRenamedChannels(renamed, convID)
+		m.emitRenamedChannels(diff.renamed, convID)
+		m.emitUpdatedUsers(diff.changedUsers)
 	}
 
 	return nil
@@ -2402,30 +2412,31 @@ func (m *MSTeams) resolveUserInfo(ctx context.Context, mri, fallbackDisplay stri
 	return m.finishResolveUserInfo(mri, fallbackDisplay, u, resolveFailed)
 }
 
-func (m *MSTeams) finishResolveUserInfo(mri, fallbackDisplay string, u *msteamsclient.User, resolveFailed bool) *bridge.UserInfo {
-	m.namesMu.RLock()
-	oldNick := m.nickByMRI[mri]
-	m.namesMu.RUnlock()
+func (m *MSTeams) canEmitUserUpdates() bool {
+	return m.initialLoginDone.Load() && !m.loggedOut.Load() && !m.authExpired.Load()
+}
 
-	u = m.applyFallbackDisplayName(u, mri, fallbackDisplay, resolveFailed)
-
-	// Rebuild nicks if msteamsclient learned a display name / email (e.g. from a
-	// message's IMDisplayName or a thread roster) after we previously assigned a
-	// fallback user-<hash> nick, and notify IRC so any existing ghost is renamed.
-	fallbackNick := "user-" + shortHash(mri)
-	hasIdentity := u.DisplayName != "" || u.Email != "" || u.UPN != ""
-
-	rebuilt := false
-
-	if !resolveFailed && hasIdentity && (oldNick == "" || oldNick == fallbackNick) {
-		m.rebuildNames()
-
-		rebuilt = true
+func (m *MSTeams) emitUpdatedUsers(mris []string) {
+	if len(mris) == 0 || m.mc == nil || !m.canEmitUserUpdates() {
+		return
 	}
 
-	info := m.userToUserInfo(u)
-	if info.Nick != "" && info.Nick != oldNick && (oldNick != "" || (rebuilt && info.Nick != fallbackNick)) && m.connected.Load() {
-		// Non-blocking send: resolveUserInfo is called from Bridger getters on the
+	for _, mri := range mris {
+		if mri == "" {
+			continue
+		}
+
+		u := m.mc.GetUser(mri)
+		if u == nil {
+			continue
+		}
+
+		info := m.userToUserInfo(u)
+		if info == nil || info.Nick == "" {
+			continue
+		}
+
+		// Non-blocking send: emitUpdatedUsers can run from Bridger getters on the
 		// eventChan consumer goroutine, so blocking here can self-deadlock during sync.
 		m.trySendEvent(&bridge.Event{
 			Type: "user_updated",
@@ -2434,8 +2445,73 @@ func (m *MSTeams) finishResolveUserInfo(mri, fallbackDisplay string, u *msteamsc
 			},
 		})
 	}
+}
+
+func shouldRebuildUserNick(u *msteamsclient.User, oldNick, oldReal, fallbackNick string, resolveFailed bool) bool {
+	if resolveFailed {
+		return false
+	}
+
+	hasIdentity := u.DisplayName != "" || u.Email != "" || u.UPN != ""
+	if !hasIdentity {
+		return false
+	}
+
+	if oldNick == "" || oldNick == fallbackNick {
+		return true
+	}
+
+	candidateReal := realNameForUser(u, oldNick)
+
+	return oldReal != "" && oldReal != candidateReal
+}
+
+func (m *MSTeams) finishResolveUserInfo(mri, fallbackDisplay string, u *msteamsclient.User, resolveFailed bool) *bridge.UserInfo {
+	m.namesMu.RLock()
+	oldNick := m.nickByMRI[mri]
+	oldReal := m.realByMRI[mri]
+	m.namesMu.RUnlock()
+
+	u = m.applyFallbackDisplayName(u, mri, fallbackDisplay, resolveFailed)
+	fallbackNick := "user-" + shortHash(mri)
+
+	var (
+		rebuilt      bool
+		changedUsers []string
+	)
+
+	if shouldRebuildUserNick(u, oldNick, oldReal, fallbackNick, resolveFailed) {
+		diff := m.rebuildNamesWithDiff()
+		changedUsers = diff.changedUsers
+		m.emitUpdatedUsers(changedUsers)
+
+		rebuilt = true
+	}
+
+	info := m.userToUserInfo(u)
+	m.maybeEmitUserUpdate(mri, info, oldNick, oldReal, fallbackNick, rebuilt, changedUsers)
 
 	return info
+}
+
+func (m *MSTeams) maybeEmitUserUpdate(mri string, info *bridge.UserInfo, oldNick, oldReal, fallbackNick string, rebuilt bool, alreadyEmitted []string) {
+	if info == nil || info.Nick == "" || slices.Contains(alreadyEmitted, mri) || !m.canEmitUserUpdates() {
+		return
+	}
+
+	nickChanged := info.Nick != oldNick && (oldNick != "" || (rebuilt && info.Nick != fallbackNick))
+	displayChanged := oldReal != "" && info.Real != oldReal
+
+	if !nickChanged && !displayChanged {
+		return
+	}
+
+	m.trySendEvent(&bridge.Event{
+		Type: "user_updated",
+		Data: &bridge.UserUpdateEvent{
+			User: info,
+		},
+	})
 }
 
 func (m *MSTeams) trySendEvent(ev *bridge.Event) {
@@ -2477,9 +2553,7 @@ func msteamsIdentAndHost(u *msteamsclient.User) (string, string) {
 
 func (m *MSTeams) userToUserInfo(u *msteamsclient.User) *bridge.UserInfo {
 	nick := m.nickForMRI(u.MRI)
-
-	fullName := strings.TrimSpace(strings.TrimSpace(u.GivenName) + " " + strings.TrimSpace(u.Surname))
-	realName := cmp.Or(strings.TrimSpace(u.DisplayName), fullName, nick)
+	realName := realNameForUser(u, nick)
 
 	ident, host := msteamsIdentAndHost(u)
 

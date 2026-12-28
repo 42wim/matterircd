@@ -117,6 +117,7 @@ type Client struct {
 	sessionExpired    atomic.Bool
 	sessionExpiredErr atomic.Pointer[error]
 	initialSyncLogged atomic.Bool
+	disconnectedAt    atomic.Int64
 	lastWsActivity    atomic.Int64
 	watchdogResetWall atomic.Int64
 	watchdogResetSeq  atomic.Uint64
@@ -256,6 +257,66 @@ func (c *Client) SetLogLevel(level string) {
 	}
 }
 
+// SetForceSyncOnReconnect updates ForceSyncOnReconnect safely for concurrent readers.
+func (c *Client) SetForceSyncOnReconnect(enabled bool) {
+	c.Lock()
+	c.ForceSyncOnReconnect = enabled
+	c.Unlock()
+}
+
+func (c *Client) forceSyncOnReconnect() bool {
+	c.RLock()
+	enabled := c.ForceSyncOnReconnect
+	c.RUnlock()
+
+	return enabled
+}
+
+// SetCacheClearCutoff updates CacheClearCutoff safely for concurrent readers.
+func (c *Client) SetCacheClearCutoff(cutoff time.Duration) {
+	c.Lock()
+	c.CacheClearCutoff = cutoff
+	c.Unlock()
+}
+
+func (c *Client) cacheClearCutoff() time.Duration {
+	c.RLock()
+	cutoff := c.CacheClearCutoff
+	c.RUnlock()
+
+	if cutoff < 0 {
+		return 0
+	}
+
+	return cutoff
+}
+
+// SetPollFallback updates PollFallback safely for concurrent readers.
+func (c *Client) SetPollFallback(enabled bool) {
+	c.Lock()
+	c.PollFallback = enabled
+	c.Unlock()
+}
+
+func (c *Client) pollFallbackEnabled() bool {
+	c.RLock()
+	enabled := c.PollFallback
+	c.RUnlock()
+
+	return enabled
+}
+
+func (c *Client) invalidateChannelMembersCache() {
+	if c.Users == nil {
+		return
+	}
+
+	c.Users.mu.Lock()
+	clear(c.Users.channelMembers)
+	clear(c.Users.channelAdmins)
+	c.Users.mu.Unlock()
+}
+
 // Connected reports whether the client currently has an active session.
 func (c *Client) Connected() bool {
 	return c.connected.Load() && !c.sessionExpired.Load()
@@ -309,6 +370,7 @@ func (c *Client) Login(ctx context.Context) error {
 	c.loggedOut.Store(false)
 	c.sessionExpired.Store(false)
 	c.sessionExpiredErr.Store(nil)
+	c.disconnectedAt.Store(0)
 
 	if c.emittedPosted != nil {
 		c.emittedPosted.Purge()
@@ -376,6 +438,10 @@ func (c *Client) logAuthenticatedIdentity() {
 	} else {
 		c.logger.Infof("found our account %s (id: %s)", c.effectiveAccountType(), me.MRI)
 	}
+}
+
+func (c *Client) isFatalPaginationError(ctx context.Context, err error) bool {
+	return errors.Is(err, ErrAuthExpired) || c.sessionExpired.Load() || ctx.Err() != nil
 }
 
 func (c *Client) storedSessionExpiredErr(fallback error) error {
