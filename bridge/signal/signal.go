@@ -607,7 +607,7 @@ func (s *Signal) SharedConfig() *config.SharedConfig {
 }
 
 func (s *Signal) UpdateChannels(ctx context.Context) error {
-	if s.sc == nil {
+	if s.sc == nil || s.loggedOut.Load() || s.authExpired.Load() {
 		return errors.New("signal: not connected")
 	}
 

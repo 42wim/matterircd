@@ -88,27 +88,56 @@ func (c *Client) GetUserGroupIDs(userID string) []string {
 	return out
 }
 
-// SyncGroups loads known Signal Groups v2 from the local group store and refreshes metadata.
-func (c *Client) SyncGroups(ctx context.Context) {
-	if ctx.Err() != nil || c.closing.Load() {
-		return
+func (c *Client) beginGroupSync(ctx context.Context) (context.Context, func(), bool) {
+	if !c.enterWorker() {
+		return nil, nil, false
 	}
 
 	c.RLock()
 	sm := c.sm
+	sessionCtx := c.Ctx
 	fetchFn := c.fetchGroupFunc
 	c.RUnlock()
 
-	if sm == nil && fetchFn == nil {
-		return
+	if (sm == nil && fetchFn == nil) || ctx.Err() != nil || c.closing.Load() {
+		c.wg.Done()
+
+		return nil, nil, false
 	}
 
-	for _, gid := range c.storedGroupIDs(ctx) {
-		if ctx.Err() != nil || c.closing.Load() {
+	syncCtx, cancel := context.WithCancel(ctx)
+
+	var stop func() bool
+	if sessionCtx != nil && sessionCtx != ctx {
+		stop = context.AfterFunc(sessionCtx, cancel)
+	}
+
+	cleanup := func() {
+		if stop != nil {
+			stop()
+		}
+
+		cancel()
+		c.wg.Done()
+	}
+
+	return syncCtx, cleanup, true
+}
+
+// SyncGroups loads known Signal Groups v2 from the local group store and refreshes metadata.
+func (c *Client) SyncGroups(ctx context.Context) {
+	syncCtx, cleanup, ok := c.beginGroupSync(ctx)
+	if !ok {
+		return
+	}
+	defer cleanup()
+
+	for _, gid := range c.storedGroupIDs(syncCtx) {
+		if syncCtx.Err() != nil || c.closing.Load() {
 			return
 		}
 
-		_, fetchErr := c.FetchGroup(ctx, gid)
+		_, fetchErr := c.FetchGroup(syncCtx, gid)
 		if fetchErr != nil {
 			c.logger.Debugf("FetchGroup(%s) failed: %v", gid, fetchErr)
 		}
@@ -120,27 +149,20 @@ func (c *Client) SyncGroups(ctx context.Context) {
 // state from the Signal server, and emits EventGroupUpdate for each group so
 // consumers can reconcile changes serially.
 func (c *Client) RefreshGroups(ctx context.Context) {
-	if ctx.Err() != nil || c.closing.Load() {
+	syncCtx, cleanup, ok := c.beginGroupSync(ctx)
+	if !ok {
 		return
 	}
+	defer cleanup()
 
-	c.RLock()
-	sm := c.sm
-	fetchFn := c.fetchGroupFunc
-	c.RUnlock()
-
-	if sm == nil && fetchFn == nil {
-		return
-	}
-
-	for _, id := range c.knownGroupIDs(ctx) {
-		if ctx.Err() != nil || c.closing.Load() {
+	for _, id := range c.knownGroupIDs(syncCtx) {
+		if syncCtx.Err() != nil || c.closing.Load() {
 			return
 		}
 
-		updated, err := c.FetchGroup(ctx, id)
+		updated, err := c.FetchGroup(syncCtx, id)
 		if err != nil {
-			if ctx.Err() != nil || c.closing.Load() {
+			if syncCtx.Err() != nil || c.closing.Load() {
 				return
 			}
 

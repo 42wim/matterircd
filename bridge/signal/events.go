@@ -622,8 +622,8 @@ func (s *Signal) applyExpiryToCaches(msgID string, expiresAt time.Time) {
 
 	if s.msgMetaCache != nil {
 		if meta, ok := s.msgMetaCache.Peek(msgID); ok {
-			if meta.expiresAt.IsZero() || expiresAt.Before(meta.expiresAt) {
-				meta.expiresAt = expiresAt
+			if next := minExpiry(meta.expiresAt, expiresAt); !next.Equal(meta.expiresAt) {
+				meta.expiresAt = next
 				s.msgMetaCache.Add(msgID, meta)
 			}
 		}
@@ -631,8 +631,8 @@ func (s *Signal) applyExpiryToCaches(msgID string, expiresAt time.Time) {
 
 	if s.msgLastSentCache != nil {
 		if prev, ok := s.msgLastSentCache.Peek(msgID); ok {
-			if prev.expiresAt.IsZero() || expiresAt.Before(prev.expiresAt) {
-				prev.expiresAt = expiresAt
+			if next := minExpiry(prev.expiresAt, expiresAt); !next.Equal(prev.expiresAt) {
+				prev.expiresAt = next
 				s.msgLastSentCache.Add(msgID, prev)
 			}
 		}

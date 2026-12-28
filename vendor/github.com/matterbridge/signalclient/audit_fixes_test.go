@@ -985,20 +985,41 @@ func TestACIFoundPromotesPNIStubWithoutShadowingOrDuplication(t *testing.T) {
 		t.Fatal("expected ACIFound promotion to emit EventContactUpdate")
 	}
 
-	// CacheUser with both ACI and PNI also cleans up any pre-existing PNI stub and preserves metadata.
-	pni2 := "44444444-5555-6666-7777-888888888888"
-	aci2 := "22222222-3333-4444-5555-666666666666"
+	// Repeating ACIFound for an already-bound (PNI, ACI) is idempotent and emits no EventContactUpdate.
+	c.handleSignalEvent(&events.ACIFound{
+		PNI: libsignalgo.NewPNIServiceID(pniUUID),
+		ACI: libsignalgo.NewACIServiceID(aciUUID),
+	})
 
-	c.CacheUser(&User{ACI: pni2, PhoneNumber: "+15550100222"})
-	c.CacheUser(&User{ACI: aci2, PNI: pni2, ProfileName: "Bob"})
+	if len(c.MessageChan) != 0 {
+		t.Fatalf("expected duplicate ACIFound to be idempotent, got %d events", len(c.MessageChan))
+	}
+}
 
-	if len(c.GetUsers()) != 2 {
-		t.Fatalf("expected 2 total users after CacheUser PNI cleanup, got %d", len(c.GetUsers()))
+func TestCacheUserCleansUpPNIStubAndStaleAliases(t *testing.T) {
+	c := New(Credentials{})
+	pni := "44444444-5555-6666-7777-888888888888"
+	aci := "22222222-3333-4444-5555-666666666666"
+
+	c.CacheUser(&User{ACI: pni, PhoneNumber: "+15550100222", Username: "old.bob"})
+	c.CacheUser(&User{ACI: aci, PNI: pni, PhoneNumber: "+15550100333", Username: "new.bob", ProfileName: "Bob"})
+
+	if len(c.GetUsers()) != 1 {
+		t.Fatalf("expected 1 total user after CacheUser PNI cleanup, got %d", len(c.GetUsers()))
 	}
 
-	bob := c.GetUser(pni2)
-	if bob == nil || bob.ACI != aci2 || bob.PhoneNumber != "+15550100222" || bob.ProfileName != "Bob" {
+	bob := c.GetUser(pni)
+	if bob == nil || bob.ACI != aci || bob.PhoneNumber != "+15550100333" || bob.ProfileName != "Bob" {
 		t.Fatalf("unexpected migrated Bob: %#v", bob)
+	}
+
+	c.Users.mu.RLock()
+	_, stalePhone := c.Users.phoneToACI["+15550100222"]
+	_, staleUsername := c.Users.usernameToID["old.bob"]
+	c.Users.mu.RUnlock()
+
+	if stalePhone || staleUsername {
+		t.Fatalf("expected stale PNI stub aliases to be removed (phone=%v username=%v)", stalePhone, staleUsername)
 	}
 }
 
@@ -1035,6 +1056,117 @@ func TestSyncGroupsAndRefreshGroupsHonorCtxCancel(t *testing.T) {
 
 	if calls.Load() != 1 {
 		t.Fatalf("expected pre-canceled calls to skip FetchGroup, got %d", calls.Load())
+	}
+}
+
+func TestRefreshGroupsTrackedAndCanceledByLogout(t *testing.T) {
+	c := New(Credentials{})
+
+	sessionCtx, cancel := context.WithCancel(t.Context())
+
+	c.Lock()
+	c.Ctx = sessionCtx
+	c.loginCancel = cancel
+	c.Unlock()
+
+	c.CacheGroup(&Group{ID: "grp-1", Title: "One"})
+
+	started := make(chan struct{})
+	exited := make(chan struct{})
+
+	c.fetchGroupFunc = func(ctx context.Context, _ string) (*Group, error) {
+		close(started)
+		<-ctx.Done()
+		close(exited)
+
+		return nil, ctx.Err()
+	}
+
+	refreshDone := make(chan struct{})
+
+	go func() {
+		c.RefreshGroups(context.Background())
+		close(refreshDone)
+	}()
+
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for RefreshGroups to start")
+	}
+
+	err := c.Logout(t.Context())
+	if err != nil {
+		t.Fatalf("Logout failed: %v", err)
+	}
+
+	select {
+	case <-exited:
+	default:
+		t.Fatal("Logout returned before tracked RefreshGroups exited")
+	}
+
+	select {
+	case <-refreshDone:
+	case <-time.After(time.Second):
+		t.Fatal("RefreshGroups did not exit after Logout")
+	}
+}
+
+func TestSyncGroupsStopsMidLoopOnCtxCancel(t *testing.T) {
+	statePath := filepath.Join(t.TempDir(), "signal.db")
+	aciUUID := uuid.MustParse("11111111-2222-3333-4444-555555555555")
+	aci := aciUUID.String()
+
+	c := New(Credentials{StatePath: statePath})
+
+	rawDB, container, err := c.openStore(t.Context(), statePath)
+	if err != nil {
+		t.Fatalf("openStore failed: %v", err)
+	}
+	defer rawDB.Close()
+
+	idKeyPair, err := libsignalgo.GenerateIdentityKeyPair()
+	if err != nil {
+		t.Fatalf("GenerateIdentityKeyPair failed: %v", err)
+	}
+
+	err = container.PutDevice(t.Context(), &store.DeviceData{
+		ACI:                aciUUID,
+		ACIIdentityKeyPair: idKeyPair,
+		Number:             "+15550100000",
+	})
+	if err != nil {
+		t.Fatalf("PutDevice failed: %v", err)
+	}
+
+	for _, gid := range []string{"grp-1", "grp-2", "grp-3"} {
+		_, err = rawDB.ExecContext(t.Context(), `INSERT INTO signalmeow_groups (account_id, group_identifier, master_key) VALUES (?, ?, ?)`, aci, gid, "k")
+		if err != nil {
+			t.Fatalf("insert group %s failed: %v", gid, err)
+		}
+	}
+
+	c.Lock()
+	c.rawDB = rawDB
+	c.User = &User{ACI: aci, Me: true}
+	c.Unlock()
+
+	ctx, cancel := context.WithCancel(t.Context())
+
+	var calls atomic.Int32
+
+	c.fetchGroupFunc = func(_ context.Context, _ string) (*Group, error) {
+		calls.Add(1)
+		cancel()
+
+		return nil, context.Canceled
+	}
+
+	c.SyncGroups(ctx)
+
+	if calls.Load() != 1 {
+		t.Fatalf("expected SyncGroups to stop after first canceled group (1 call), got %d", calls.Load())
 	}
 }
 

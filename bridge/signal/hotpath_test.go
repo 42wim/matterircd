@@ -2443,6 +2443,21 @@ func TestSignalUpdateChannelsReturnsErrorWhenDisconnectedOrCanceled(t *testing.T
 	if err != nil {
 		t.Fatalf("expected nil error on valid UpdateChannels, got %v", err)
 	}
+
+	s.authExpired.Store(true)
+
+	err = s.UpdateChannels(t.Context())
+	if err == nil {
+		t.Fatal("expected error when UpdateChannels called after authExpired")
+	}
+
+	s.authExpired.Store(false)
+	s.loggedOut.Store(true)
+
+	err = s.UpdateChannels(t.Context())
+	if err == nil {
+		t.Fatal("expected error when UpdateChannels called after loggedOut")
+	}
 }
 
 func TestSignalDMTargetGuardsGetPostParentIDAndEditExpiryTightening(t *testing.T) {
