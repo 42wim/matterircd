@@ -138,6 +138,8 @@ func newDownloadTestBridge(base *replayTestBridge, oversizedCalls *atomic.Int32)
 }
 
 func TestDownloadCommandListSaveMultiAndZeroByte(t *testing.T) {
+	t.Parallel()
+
 	dlDir := filepath.Join(t.TempDir(), "media-dl")
 	cfgTOML := "ShortenThreadID = 5\n\n[media]\nDir = \"" + filepath.ToSlash(dlDir) + "\"\nMaxSize = \"1MB\"\n"
 

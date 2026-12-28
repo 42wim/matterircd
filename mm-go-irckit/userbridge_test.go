@@ -246,23 +246,58 @@ func (b *replayTestBridge) viewedCount(channelID string) int {
 	return count
 }
 
-func newTestUserBridge(t *testing.T, tomlContent string, br *replayTestBridge) (*User, *bolt.DB) {
-	t.Helper()
+var (
+	emptyBoltDBOnce   sync.Once
+	emptyBoltDBBytes  []byte
+	emptyBoltDBErr    error
+	testConfigDir     string
+	testConfigCacheMu sync.Mutex
+	testConfigCache   = make(map[string]*config.Config)
+	testConfigSeq     int
+)
 
-	prevLogger := logger
-
+func TestMain(m *testing.M) {
 	l := logrus.New()
 	l.SetOutput(io.Discard)
 	SetLogger(logrus.NewEntry(l))
-	t.Cleanup(func() {
-		SetLogger(prevLogger)
-	})
 
-	cfgPath := filepath.Join(t.TempDir(), "matterircd.toml")
+	dir, err := os.MkdirTemp("", "matterircd-irckit-testcfg-*")
+	if err == nil {
+		testConfigDir = dir
+	}
 
-	err := os.WriteFile(cfgPath, []byte(tomlContent), 0o600)
-	if err != nil {
-		t.Fatal(err)
+	code := m.Run()
+
+	if testConfigDir != "" {
+		_ = os.RemoveAll(testConfigDir)
+	}
+
+	os.Exit(code)
+}
+
+func loadCachedTestConfig(t testing.TB, tomlContent string) *config.Config {
+	t.Helper()
+
+	testConfigCacheMu.Lock()
+	defer testConfigCacheMu.Unlock()
+
+	if cfg, ok := testConfigCache[tomlContent]; ok {
+		return cfg
+	}
+
+	baseDir := testConfigDir
+	if baseDir == "" {
+		baseDir = t.TempDir()
+	}
+
+	testConfigSeq++
+	cfgPath := filepath.Join(baseDir, fmt.Sprintf("cfg-%d.toml", testConfigSeq))
+
+	if tomlContent != "" {
+		err := os.WriteFile(cfgPath, []byte(tomlContent), 0o600)
+		if err != nil {
+			t.Fatal(err)
+		}
 	}
 
 	cfg, err := config.Load(cfgPath, pflag.NewFlagSet("test", pflag.ContinueOnError))
@@ -270,18 +305,76 @@ func newTestUserBridge(t *testing.T, tomlContent string, br *replayTestBridge) (
 		t.Fatal(err)
 	}
 
-	br.cfg = cfg
+	testConfigCache[tomlContent] = cfg
 
-	dbPath := filepath.Join(t.TempDir(), "lastviewed.db")
+	return cfg
+}
 
-	db, err := bolt.Open(dbPath, 0o600, &bolt.Options{Timeout: time.Second})
+func openTestBoltDB(t testing.TB, dbPath string) *bolt.DB {
+	t.Helper()
+
+	emptyBoltDBOnce.Do(func() {
+		tmplPath := filepath.Join(t.TempDir(), "bolt-template.db")
+
+		db, err := bolt.Open(tmplPath, 0o600, &bolt.Options{
+			Timeout:        time.Second,
+			NoSync:         true,
+			NoGrowSync:     true,
+			NoFreelistSync: true,
+		})
+		if err != nil {
+			emptyBoltDBErr = err
+
+			return
+		}
+
+		err = db.Close()
+		if err != nil {
+			emptyBoltDBErr = err
+
+			return
+		}
+
+		emptyBoltDBBytes, emptyBoltDBErr = os.ReadFile(tmplPath)
+	})
+
+	if emptyBoltDBErr != nil {
+		t.Fatalf("init test bolt template: %v", emptyBoltDBErr)
+	}
+
+	_, statErr := os.Stat(dbPath)
+	if os.IsNotExist(statErr) {
+		err := os.WriteFile(dbPath, emptyBoltDBBytes, 0o600)
+		if err != nil {
+			t.Fatalf("write test bolt template: %v", err)
+		}
+	}
+
+	db, err := bolt.Open(dbPath, 0o600, &bolt.Options{
+		Timeout:        time.Second,
+		NoSync:         true,
+		NoGrowSync:     true,
+		NoFreelistSync: true,
+	})
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("bolt.Open: %v", err)
 	}
 
 	t.Cleanup(func() {
 		_ = db.Close()
 	})
+
+	return db
+}
+
+func newTestUserBridge(t *testing.T, tomlContent string, br *replayTestBridge) (*User, *bolt.DB) {
+	t.Helper()
+
+	cfg := loadCachedTestConfig(t, tomlContent)
+	br.cfg = cfg
+
+	dbPath := filepath.Join(t.TempDir(), "lastviewed.db")
+	db := openTestBoltDB(t, dbPath)
 
 	srv := NewServer("matterircd")
 	u := NewUserBridge(nopNetConn{}, srv, cfg, map[string]*bolt.DB{"default": db})
@@ -1438,6 +1531,8 @@ func TestWhoisWhoPrefixIdentAndSelfHostLifecycle(t *testing.T) {
 }
 
 func TestIdentHostSanitizationWirePathsAndAbortRestore(t *testing.T) {
+	t.Parallel()
+
 	// Control characters, whitespace, '@' and '!' are sanitized while '+' is preserved.
 	assert.Equal(t, "+15550100123", sanitizeIRCPrefixField("+15550100123"))
 	assert.Equal(t, "a_b_c_d_e_f_g", sanitizeIRCPrefixField("a\tb\x01c\x7fd e@f!g"))
@@ -3533,6 +3628,8 @@ func TestUserAsyncWriteLoopNonBlockingAndAtomic(t *testing.T) {
 }
 
 func TestUserAsyncWriteLoopUnblocksFullQueueOnClose(t *testing.T) {
+	t.Parallel()
+
 	const testAsyncChan = "#ch"
 
 	br := &replayTestBridge{protocol: serviceMattermost}
@@ -3727,6 +3824,8 @@ func TestUserAsyncWriteLoopLatchesFirstWriteError(t *testing.T) {
 }
 
 func TestUserAsyncWriteLoopInvalidatesCallbacksOnSessionEnd(t *testing.T) {
+	t.Parallel()
+
 	const testAsyncChan = "#ch"
 
 	br := &replayTestBridge{protocol: serviceMattermost}
@@ -3803,6 +3902,8 @@ func TestUserAsyncWriteLoopDispatchHeldBatchFlushesOutbound(t *testing.T) {
 }
 
 func TestUserAsyncWriteLoopDisconnectsWedgedClient(t *testing.T) {
+	t.Parallel()
+
 	const testAsyncChan = "#ch"
 
 	br := &replayTestBridge{protocol: serviceMattermost}
@@ -3881,6 +3982,8 @@ func (c *slowWriteConn) ResolveHost() string              { return "localhost" }
 func (c *slowWriteConn) SetWriteDeadline(time.Time) error { return nil }
 
 func TestUserAsyncWriteLoopDisconnectsSlowDrainingClient(t *testing.T) {
+	t.Parallel()
+
 	const testAsyncChan = "#ch"
 
 	br := &replayTestBridge{protocol: serviceMattermost}
@@ -4171,6 +4274,8 @@ func (c *scriptedDecodeConn) Decode() (*irc.Message, error) {
 }
 
 func TestDecodeExitsOnEOFWithoutDecodeChReader(t *testing.T) {
+	t.Parallel()
+
 	br := &replayTestBridge{protocol: serviceMattermost}
 	u, _ := newTestUserBridge(t, "", br)
 	u.Conn = &scriptedDecodeConn{
@@ -4196,6 +4301,8 @@ func TestDecodeExitsOnEOFWithoutDecodeChReader(t *testing.T) {
 }
 
 func TestDecodeBoundedDrainOnMultipleTargetsWithoutReader(t *testing.T) {
+	t.Parallel()
+
 	br := &replayTestBridge{protocol: serviceMattermost}
 	u, _ := newTestUserBridge(t, "", br)
 	u.Conn = &scriptedDecodeConn{
@@ -4479,6 +4586,8 @@ func TestLogoutCancelsAndWaitsForSyncWorkers(t *testing.T) {
 }
 
 func TestHandshakePostWelcomeLoopRespectsHandshakeTimeout(t *testing.T) {
+	t.Parallel()
+
 	br := &replayTestBridge{protocol: serviceMattermost}
 	u, _ := newTestUserBridge(t, "HandshakeTimeout=1\n", br)
 
@@ -4554,6 +4663,8 @@ func TestHandshakePostWelcomeLoopRespectsHandshakeTimeout(t *testing.T) {
 }
 
 func TestDecodeBoundedBurstBeyondBufferCapacityWithoutReader(t *testing.T) {
+	t.Parallel()
+
 	br := &replayTestBridge{protocol: serviceMattermost}
 	u, _ := newTestUserBridge(t, "", br)
 
@@ -5481,15 +5592,7 @@ func TestCurrentLastViewedTargetRequiresActiveBridge(t *testing.T) {
 	u, defaultDB := newTestUserBridge(t, "", br)
 
 	matrixDBPath := filepath.Join(t.TempDir(), "matrix.db")
-
-	matrixDB, err := bolt.Open(matrixDBPath, 0o600, &bolt.Options{Timeout: time.Second})
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	t.Cleanup(func() {
-		_ = matrixDB.Close()
-	})
+	matrixDB := openTestBoltDB(t, matrixDBPath)
 
 	u.lastViewedDBs = map[string]*bolt.DB{
 		"default":     defaultDB,
@@ -5984,19 +6087,16 @@ func TestReplayGateTrimsStaleHeldOnSupersedingReplay(t *testing.T) {
 }
 
 func TestLastViewedSaveFileReloadSendsServerNotice(t *testing.T) {
+	t.Parallel()
+
 	dir := t.TempDir()
 	dbPath := filepath.Join(dir, "lastsaved-matrix.db")
-
-	db, err := bolt.Open(dbPath, 0o600, &bolt.Options{Timeout: time.Second})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.Close()
+	db := openTestBoltDB(t, dbPath)
 
 	cfgPath := filepath.Join(dir, "matterircd.toml")
 	initialTOML := fmt.Sprintf("[bridge]\nLastViewedSaveFile = %q\n", filepath.Join(dir, "lastsaved-{protocol}.db"))
 
-	err = os.WriteFile(cfgPath, []byte(initialTOML), 0o600)
+	err := os.WriteFile(cfgPath, []byte(initialTOML), 0o600)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -6318,6 +6418,8 @@ func setupGraceReconnectUser(t *testing.T, tomlContent string, br *refreshableTe
 }
 
 func TestDisconnectGraceWindowShortReconnectAndSyncNotices(t *testing.T) {
+	t.Parallel()
+
 	t.Run("0 msgs replayed condenses to single Reconnected notice", func(t *testing.T) {
 		br := &refreshableTestBridge{
 			replayTestBridge: &replayTestBridge{
@@ -6453,6 +6555,8 @@ func TestDisconnectGraceWindowShortReconnectAndSyncNotices(t *testing.T) {
 }
 
 func TestDisconnectGraceWindowExpiryDisabledAuthExpiredAndTeardown(t *testing.T) {
+	t.Parallel()
+
 	t.Run("prolonged disconnect emits disconnect then full reconnect notices", func(t *testing.T) {
 		br := &refreshableTestBridge{
 			replayTestBridge: &replayTestBridge{
@@ -6602,6 +6706,8 @@ func (b *slowLogoutTestBridge) Logout(_ context.Context) error {
 }
 
 func TestDisconnectGraceWindowPresenceInitialBlipAndEdgeCases(t *testing.T) {
+	t.Parallel()
+
 	t.Run("grace reconnect skips StatusUser without ConnectPresenceSetter", func(t *testing.T) {
 		var statusCalls atomic.Int32
 
@@ -7794,6 +7900,8 @@ func TestLogExcludeReloadRenamesIRCv3AndHandlers(t *testing.T) {
 }
 
 func TestLogExcludeLiveLookupConcurrency(t *testing.T) {
+	t.Parallel()
+
 	br := &replayTestBridge{
 		protocol: serviceMattermost,
 		channels: []*bridge.ChannelInfo{{ID: "ch-1", Name: "flux"}},
@@ -8149,6 +8257,8 @@ func TestCmdWhoAndWhoisSanitizeLeadingColonMiddleParams(t *testing.T) {
 }
 
 func TestFormatFileDownloadFormatting(t *testing.T) {
+	t.Parallel()
+
 	t.Run("label text and message variants", func(t *testing.T) {
 		defaultFC := &config.FormatterConfig{MarkdownLinkText: "\x1f"}
 		unicodeFC := &config.FormatterConfig{MarkdownLinkText: "\x1f", Unicode: true}

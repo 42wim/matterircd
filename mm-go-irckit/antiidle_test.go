@@ -34,6 +34,8 @@ func TestBaseStatusAndClassify(t *testing.T) {
 }
 
 func TestAntiIdleConfig(t *testing.T) {
+	t.Parallel()
+
 	// Non-Mattermost bridges default to opt-in (disabled).
 	uMatrixDefault, _ := newTestUserBridge(t, "", &replayTestBridge{protocol: serviceMatrix})
 	assert.Equal(t, time.Duration(0), uMatrixDefault.antiIdleInterval())
@@ -775,6 +777,8 @@ func (b *connectPresenceTestBridge) SetOnlineOnConnect() bool {
 }
 
 func TestConnectPresenceSetterOfflineToOnline(t *testing.T) {
+	t.Parallel()
+
 	t.Run("connect sets online when offline and not away", func(t *testing.T) {
 		br := &connectPresenceTestBridge{
 			replayTestBridge: &replayTestBridge{protocol: serviceMatrix},

@@ -75,6 +75,8 @@ func TestIsBareQuoteRef(t *testing.T) {
 }
 
 func TestRepliedHighlightTagModes(t *testing.T) {
+	t.Parallel()
+
 	tests := []struct {
 		mode string
 		want string
