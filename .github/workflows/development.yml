@@ -12,8 +12,23 @@ on:
       - '.github/workflows/docker.yml'
       - 'Dockerfile'
   pull_request:
+    types:
+      - opened
+      - synchronize
+      - reopened
+      - labeled
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && (github.event.action != 'labeled' || github.event.label.name == 'run-ci') && format('pr-{0}', github.event.pull_request.number) || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' && (github.event.action != 'labeled' || github.event.label.name == 'run-ci') }}
 jobs:
   changes:
+    if: >-
+      github.event_name == 'push' ||
+      (github.event_name == 'pull_request' &&
+       ((github.event.action == 'labeled' && github.event.label.name == 'run-ci') ||
+        (github.event.action != 'labeled' &&
+         (github.event.pull_request.user.login != 'hloeung' ||
+          contains(github.event.pull_request.labels.*.name, 'run-ci')))))
     runs-on: ubuntu-26.04
     outputs:
       go: ${{ steps.filter.outputs.go }}
@@ -46,7 +61,7 @@ jobs:
   lint:
     name: golangci-lint
     needs: changes
-    if: "!cancelled()"
+    if: "!cancelled() && needs.changes.result != 'skipped'"
     runs-on: ubuntu-26.04
     steps:
       - name: Skip golangci-lint
@@ -101,6 +116,7 @@ jobs:
     needs: changes
     if: >-
       !cancelled() &&
+      needs.changes.result != 'skipped' &&
       (github.event_name == 'push' ||
        needs.changes.outputs.go == 'true' ||
        needs.changes.result == 'failure')
