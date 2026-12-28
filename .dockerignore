@@ -10,9 +10,9 @@ LICENSE
 **/*.md
 **/*_test.go
 **/testdata
-*.db
-*.db-*
-*.test
+**/*.db
+**/*.db-*
+**/*.test
 /matterircd
 /matterircd.toml
 /matterircd.toml.example

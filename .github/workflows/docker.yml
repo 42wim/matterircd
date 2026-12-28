@@ -104,5 +104,5 @@ jobs:
           build-args: |
             GITHASH=${{ steps.githash.outputs.hash }}
           cache-from: type=registry,ref=ghcr.io/42wim/matterircd:buildcache
-          cache-to: type=registry,ref=ghcr.io/42wim/matterircd:buildcache,mode=max
+          cache-to: type=registry,ref=ghcr.io/42wim/matterircd:buildcache,mode=max,image-manifest=true,oci-mediatypes=true
 
