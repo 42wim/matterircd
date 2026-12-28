@@ -118,18 +118,19 @@ func formatLastSentText(text string) string {
 }
 
 func wrapWhatsAppActionItalic(text string) string {
-	if strings.TrimSpace(text) == "" {
+	trimmed := strings.TrimSpace(text)
+	if trimmed == "" {
 		return text
 	}
 
 	if !strings.Contains(text, "\n") {
-		return "_" + text + "_"
+		return "_" + trimmed + "_"
 	}
 
 	lines := strings.Split(text, "\n")
 	for i, line := range lines {
-		if strings.TrimSpace(line) != "" {
-			lines[i] = "_" + line + "_"
+		if lineTrimmed := strings.TrimSpace(line); lineTrimmed != "" {
+			lines[i] = "_" + lineTrimmed + "_"
 		}
 	}
 

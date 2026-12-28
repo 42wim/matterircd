@@ -85,6 +85,10 @@ func (w *WhatsApp) handleDisconnected(err error) {
 		return
 	}
 
+	if w.isClientConnected() {
+		return
+	}
+
 	w.connected.Store(false)
 	w.reconnectSyncNeeded.Store(true)
 	w.reconnectRefreshGroups.Store(true)

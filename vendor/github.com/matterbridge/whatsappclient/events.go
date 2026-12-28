@@ -627,7 +627,10 @@ func (c *Client) handleIncomingEdit(
 		ExpiresInSeconds: ci.GetExpiration(),
 	}
 
-	c.updateCachedMessageOnEdit(cacheKey, targetID, post)
+	expiresAt := c.updateCachedMessageOnEdit(cacheKey, targetID, post)
+	if post.ExpiresInSeconds == 0 && !expiresAt.IsZero() {
+		post.ExpiresInSeconds = remainingExpirySeconds(expiresAt, time.Now())
+	}
 
 	c.emit(&Message{
 		Type:    EventPostEdited,

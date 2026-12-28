@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/proto/waCommon"
 	"go.mau.fi/whatsmeow/proto/waE2E"
 	"go.mau.fi/whatsmeow/types"
@@ -355,5 +356,136 @@ func TestCacheMessageSenderEmitsContactUpdateOnPushNameChanges(t *testing.T) {
 
 	if !errors.Is(c.fatalSessionErr(), ErrClientOutdated) {
 		t.Fatalf("expected fatalSessionErr=ErrClientOutdated, got %v", c.fatalSessionErr())
+	}
+}
+
+func TestMediaCaptionEditPreservesDownloadableHandleAndTightensTTL(t *testing.T) {
+	c := New(Credentials{})
+	c.User = &User{JID: "15550000001@s.whatsapp.net", Me: true}
+
+	chat := types.NewJID("15550000002", types.DefaultUserServer)
+	sender := types.NewJID("15550000002", types.DefaultUserServer)
+	origTS := time.Now().Add(-10 * time.Second).Truncate(time.Millisecond)
+	cacheKey := chat.String() + ":MSG-CAP-1"
+
+	origImg := &waE2E.ImageMessage{
+		Mimetype:   new("image/jpeg"),
+		DirectPath: new("/v/t62.7118-24/still1"),
+		MediaKey:   []byte("media-key-32-bytes-0123456789abc"),
+	}
+	c.cacheMessage(cacheKey, &ChatMessage{
+		ID:               "MSG-CAP-1",
+		Timestamp:        origTS.UnixMilli(),
+		ConvID:           chat.String(),
+		SenderJID:        sender.String(),
+		Text:             "old caption",
+		Attachments:      []Attachment{{ContentType: "image/jpeg", ref: newAttachmentRef(origImg, whatsmeow.MediaImage)}},
+		ExpiresInSeconds: 120,
+	})
+
+	origEntry, _ := c.msgCache.Peek(cacheKey)
+
+	// Media caption edit carries an ImageMessage without DirectPath (non-downloadable stub) and omits Expiration.
+	editType := waE2E.ProtocolMessage_MESSAGE_EDIT
+	c.handleMessageEvent(&events.Message{
+		Info: types.MessageInfo{
+			MessageSource: types.MessageSource{Chat: chat, Sender: sender},
+			ID:            "MSG-CAP-EDIT-1",
+			Timestamp:     origTS.Add(5 * time.Second),
+		},
+		Message: &waE2E.Message{
+			ProtocolMessage: &waE2E.ProtocolMessage{
+				Type: &editType,
+				Key:  &waCommon.MessageKey{ID: new("MSG-CAP-1")},
+				EditedMessage: &waE2E.Message{
+					ImageMessage: &waE2E.ImageMessage{
+						Mimetype: new("image/jpeg"),
+						Caption:  new("new caption"),
+					},
+				},
+			},
+		},
+	})
+
+	msgs := drainMessages(c.MessageChan)
+	if len(msgs) != 1 || msgs[0].Type != EventPostEdited || msgs[0].Post == nil {
+		t.Fatalf("expected single EventPostEdited, got %+v", msgs)
+	}
+
+	if msgs[0].Post.ExpiresInSeconds == 0 || msgs[0].Post.ExpiresInSeconds > 120 {
+		t.Fatalf("expected remaining ExpiresInSeconds in (0, 120], got %d", msgs[0].Post.ExpiresInSeconds)
+	}
+
+	cached := c.GetCachedMessage(chat.String(), "MSG-CAP-1")
+	if cached == nil || cached.Text != "new caption" || len(cached.Attachments) != 1 || !cached.Attachments[0].Downloadable() {
+		t.Fatalf("expected caption edit to preserve downloadable handle: %+v", cached)
+	}
+
+	// Second edit with tighter Expiration=30 must tighten cached expiresAt.
+	c.handleMessageEvent(&events.Message{
+		Info: types.MessageInfo{
+			MessageSource: types.MessageSource{Chat: chat, Sender: sender},
+			ID:            "MSG-CAP-EDIT-2",
+			Timestamp:     origTS.Add(10 * time.Second),
+		},
+		Message: &waE2E.Message{
+			ProtocolMessage: &waE2E.ProtocolMessage{
+				Type: &editType,
+				Key:  &waCommon.MessageKey{ID: new("MSG-CAP-1")},
+				EditedMessage: &waE2E.Message{
+					ExtendedTextMessage: &waE2E.ExtendedTextMessage{
+						Text: new("tighter caption"),
+						ContextInfo: &waE2E.ContextInfo{
+							Expiration: new(uint32(30)),
+						},
+					},
+				},
+			},
+		},
+	})
+
+	tighterEntry, _ := c.msgCache.Peek(cacheKey)
+	if !tighterEntry.expiresAt.Before(origEntry.expiresAt) {
+		t.Fatalf("expected shorter edit expiration to tighten TTL: orig=%v after=%v", origEntry.expiresAt, tighterEntry.expiresAt)
+	}
+}
+
+func TestCacheMessageSenderConcurrentPushNameSingleEmit(t *testing.T) {
+	c := New(Credentials{})
+	c.User = &User{JID: "15550000001@s.whatsapp.net", Me: true}
+
+	chat := types.NewJID("15550000077", types.DefaultUserServer)
+
+	const workers = 16
+
+	start := make(chan struct{})
+
+	var wg sync.WaitGroup
+	for range workers {
+		wg.Go(func() {
+			<-start
+
+			evt := makeTextMessageEvent(chat, chat, "CONC-PN-1", "hi")
+			evt.Info.PushName = "ConcurrentBob"
+			c.handleMessageEvent(evt)
+		})
+	}
+
+	close(start)
+	wg.Wait()
+
+	var contactUpdates, posted int
+
+	for _, msg := range drainMessages(c.MessageChan) {
+		switch msg.Type {
+		case EventContactUpdate:
+			contactUpdates++
+		case EventPosted:
+			posted++
+		}
+	}
+
+	if contactUpdates != 1 || posted != 1 {
+		t.Fatalf("expected exactly 1 contact_update and 1 posted under concurrent delivery, got contact_update=%d posted=%d", contactUpdates, posted)
 	}
 }

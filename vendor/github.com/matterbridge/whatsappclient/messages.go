@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"slices"
 	"strings"
 	"time"
@@ -98,44 +99,38 @@ func (c *Client) cacheMessage(key string, post *ChatMessage) {
 	})
 }
 
-func (c *Client) updateCachedMessageOnEdit(key, targetID string, editPost *ChatMessage) {
-	if c.msgCache == nil || key == "" || editPost == nil {
-		return
+func hasDownloadableAttachment(atts []Attachment) bool {
+	return slices.ContainsFunc(atts, func(a Attachment) bool {
+		return a.Downloadable()
+	})
+}
+
+func remainingExpirySeconds(expiresAt, now time.Time) uint32 {
+	if expiresAt.IsZero() {
+		return 0
 	}
 
-	now := time.Now()
-	editExpiry := messageExpiry(editPost.Timestamp, editPost.ExpiresInSeconds)
-
-	existing, ok := c.msgCache.Get(key)
-	if !ok || existing.post == nil {
-		cached := cloneChatMessage(editPost)
-		cached.ID = targetID
-		cached.TargetID = ""
-		c.cacheMessage(key, cached)
-
-		return
+	rem := expiresAt.Sub(now)
+	if rem <= 0 {
+		return 0
 	}
 
-	if existing.isExpired(now) {
-		c.msgCache.Remove(key)
-
-		return
+	secs := math.Ceil(rem.Seconds())
+	if secs >= math.MaxUint32 {
+		return math.MaxUint32
 	}
 
-	expiresAt := minExpiry(existing.expiresAt, editExpiry)
-	if !expiresAt.IsZero() && !now.Before(expiresAt) {
-		c.msgCache.Remove(key)
+	return uint32(secs)
+}
 
-		return
-	}
-
-	cp := cloneChatMessage(existing.post)
+func mergeEditedChatMessage(existing, editPost *ChatMessage, targetID string) *ChatMessage {
+	cp := cloneChatMessage(existing)
 	cp.ID = targetID
 	cp.TargetID = ""
 	cp.Text = editPost.Text
 	cp.Mentions = slices.Clone(editPost.Mentions)
 
-	if len(editPost.Attachments) > 0 {
+	if len(editPost.Attachments) > 0 && (len(cp.Attachments) == 0 || hasDownloadableAttachment(editPost.Attachments)) {
 		cp.Attachments = slices.Clone(editPost.Attachments)
 	}
 
@@ -148,10 +143,50 @@ func (c *Client) updateCachedMessageOnEdit(key, targetID string, editPost *ChatM
 		cp.ExpiresInSeconds = editPost.ExpiresInSeconds
 	}
 
+	return cp
+}
+
+func (c *Client) updateCachedMessageOnEdit(key, targetID string, editPost *ChatMessage) time.Time {
+	if c.msgCache == nil || key == "" || editPost == nil {
+		return time.Time{}
+	}
+
+	now := time.Now()
+	editExpiry := messageExpiry(editPost.Timestamp, editPost.ExpiresInSeconds)
+
+	existing, ok := c.msgCache.Get(key)
+	if !ok || existing.post == nil {
+		cached := cloneChatMessage(editPost)
+		cached.ID = targetID
+		cached.TargetID = ""
+		c.cacheMessage(key, cached)
+
+		if !editExpiry.IsZero() && !now.Before(editExpiry) {
+			return time.Time{}
+		}
+
+		return editExpiry
+	}
+
+	if existing.isExpired(now) {
+		c.msgCache.Remove(key)
+
+		return time.Time{}
+	}
+
+	expiresAt := minExpiry(existing.expiresAt, editExpiry)
+	if !expiresAt.IsZero() && !now.Before(expiresAt) {
+		c.msgCache.Remove(key)
+
+		return time.Time{}
+	}
+
 	c.msgCache.Add(key, cachedChatMessage{
-		post:      cp,
+		post:      mergeEditedChatMessage(existing.post, editPost, targetID),
 		expiresAt: expiresAt,
 	})
+
+	return expiresAt
 }
 
 // SendDirectMessage sends a plain-text WhatsApp direct message to recipientJID.
@@ -298,7 +333,10 @@ func (c *Client) EditMessage(ctx context.Context, convID string, isGroup bool, t
 		Quote:      opts.Quote,
 	}
 
-	c.updateCachedMessageOnEdit(targetJID.String()+":"+targetMsgID, targetMsgID, post)
+	expiresAt := c.updateCachedMessageOnEdit(targetJID.String()+":"+targetMsgID, targetMsgID, post)
+	if post.ExpiresInSeconds == 0 && !expiresAt.IsZero() {
+		post.ExpiresInSeconds = remainingExpirySeconds(expiresAt, time.Now())
+	}
 
 	return post, nil
 }

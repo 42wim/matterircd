@@ -78,6 +78,7 @@ type WhatsApp struct {
 
 	attachmentsOnce            sync.Once
 	attachments                *bridge.AttachmentStore[whatsappclient.Attachment]
+	clientConnectedFn          func() bool
 	downloadAttachmentFn       func(context.Context, whatsappclient.Attachment) ([]byte, error)
 	isAttachmentDownloadableFn func(whatsappclient.Attachment) bool
 	getCachedMessageFn         func(convID, waMsgID string) *whatsappclient.ChatMessage
@@ -519,8 +520,16 @@ func (w *WhatsApp) notifyAuthExpired(err error) {
 	w.onWsDisconnect(bridge.WrapAuthExpired(err))
 }
 
+func (w *WhatsApp) isClientConnected() bool {
+	if w.clientConnectedFn != nil {
+		return w.clientConnectedFn()
+	}
+
+	return w.wc != nil && w.wc.Connected()
+}
+
 func (w *WhatsApp) Connected() bool {
-	return !w.loggedOut.Load() && w.connected.Load() && !w.authExpired.Load() && w.wc != nil && w.wc.Connected()
+	return !w.loggedOut.Load() && w.connected.Load() && !w.authExpired.Load() && w.isClientConnected()
 }
 
 func (w *WhatsApp) Logout(ctx context.Context) error {
