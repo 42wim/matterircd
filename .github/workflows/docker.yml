@@ -23,12 +23,13 @@ jobs:
     outputs:
       should_build: ${{ steps.guard.outputs.should_build }}
     steps:
-      - name: Check latest successful Development run
+      - name: Check latest successful Development run and Docker changes
         id: guard
         env:
           GH_TOKEN: ${{ github.token }}
           WORKFLOW_ID: ${{ github.event.workflow_run.workflow_id }}
           HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
           RUN_NUMBER: ${{ github.event.workflow_run.run_number }}
         run: |
           latest_success=$(gh api \
@@ -39,7 +40,54 @@ jobs:
             echo "should_build=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          echo "should_build=true" >> "$GITHUB_OUTPUT"
+
+          # Find the commit SHA of the last run where the docker job actually built and pushed.
+          last_built_sha=""
+          run_ids=$(gh api \
+            "repos/${{ github.repository }}/actions/workflows/docker.yml/runs?branch=${HEAD_BRANCH}&event=workflow_run&status=success&per_page=20" \
+            --jq '.workflow_runs[] | "\(.id) \(.head_sha)"' || true)
+          while read -r run_id run_sha; do
+            [ -n "$run_id" ] || continue
+            [ "$run_id" = "${{ github.run_id }}" ] && continue
+            docker_conclusion=$(gh api \
+              "repos/${{ github.repository }}/actions/runs/${run_id}/jobs" \
+              --jq '.jobs[] | select(.name == "docker") | .conclusion' 2>/dev/null | head -n 1 || true)
+            if [ "$docker_conclusion" = "success" ]; then
+              last_built_sha="$run_sha"
+              break
+            fi
+          done <<< "$run_ids"
+
+          if [ -z "$last_built_sha" ]; then
+            echo "No previous built docker run found; building."
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if [ "$last_built_sha" = "$HEAD_SHA" ]; then
+            echo "Commit ${HEAD_SHA} was already built; skipping."
+            echo "should_build=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          compare_json=$(gh api "repos/${{ github.repository }}/compare/${last_built_sha}...${HEAD_SHA}" 2>/dev/null || true)
+          status=$(jq -r '.status // empty' <<< "$compare_json")
+          file_count=$(jq -r '(.files // []) | length' <<< "$compare_json")
+          if [ "$status" != "ahead" ] || [ "$file_count" -ge 300 ]; then
+            echo "Compare ${last_built_sha:0:8}...${HEAD_SHA:0:8} returned status='${status}' files=${file_count}; defaulting to build."
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          files=$(jq -r '.files[] | .filename, (.previous_filename // empty)' <<< "$compare_json")
+          filtered=$(grep -Ev '(_test\.go$|(^|/)testdata/|\.md$|^vendor/modules\.txt$)' <<< "$files" || true)
+          if grep -Eq '(\.go$|^vendor/|^go\.(mod|sum)$|^Dockerfile$|^\.dockerignore$|^\.github/workflows/docker\.yml$)' <<< "$filtered"; then
+            echo "Docker-relevant changes found between ${last_built_sha:0:8} and ${HEAD_SHA:0:8}; building."
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "No Docker-relevant changes between ${last_built_sha:0:8} and ${HEAD_SHA:0:8}; skipping."
+            echo "should_build=false" >> "$GITHUB_OUTPUT"
+          fi
 
   docker:
     needs: check
@@ -57,9 +105,84 @@ jobs:
         with:
           ref: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || github.ref }}
 
-      - name: Resolve git hash
-        id: githash
-        run: echo "hash=$(git log --pretty=format:'%h' -n 1)" >> "$GITHUB_OUTPUT"
+      - name: Install Go
+        id: go
+        uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c # v6.4.0
+        with:
+          go-version: '1.27'
+          cache: false
+
+      - name: Restore Go build cache
+        id: cache-restore
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cache/go-build
+            ~/.cache/go-build-baseline
+          key: go-build-docker-v1-${{ runner.os }}-${{ steps.go.outputs.go-version }}-${{ hashFiles('go.sum') }}
+          restore-keys: |
+            go-build-docker-v1-${{ runner.os }}-${{ steps.go.outputs.go-version }}-
+
+      - name: Prune oversized Go build cache before build
+        if: steps.cache-restore.outputs.cache-hit != 'true'
+        run: |
+          if [ -f "$HOME/.cache/go-build-baseline" ] && [ -d "$HOME/.cache/go-build" ]; then
+            base=$(cat "$HOME/.cache/go-build-baseline")
+            cur=$(du -sb "$HOME/.cache/go-build" | cut -f1)
+            if [[ "$base" =~ ^[0-9]+$ ]] && [ "$base" -gt 0 ] && [ "$cur" -gt $((base * 3 / 2)) ]; then
+              echo "Go docker cache ($cur B) exceeded 1.5x baseline ($base B); clearing for fresh rebuild."
+              rm -rf "$HOME/.cache/go-build" "$HOME/.cache/go-build-baseline"
+            fi
+          fi
+
+      - name: Build binaries
+        run: |
+          run_builds() {
+            rm -rf dist-docker
+            mkdir -p dist-docker/linux/{amd64,arm64,armv7,armv6}
+            GITHASH=$(git log --pretty=format:'%h' -n 1)
+            CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -mod=vendor -trimpath -tags goolm -ldflags "-s -w -X main.githash=$GITHASH" -o dist-docker/linux/amd64/matterircd . &
+            p1=$!
+            CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -mod=vendor -trimpath -tags goolm -ldflags "-s -w -X main.githash=$GITHASH" -o dist-docker/linux/arm64/matterircd . &
+            p2=$!
+            CGO_ENABLED=0 GOOS=linux GOARCH=arm GOARM=7 go build -mod=vendor -trimpath -tags goolm -ldflags "-s -w -X main.githash=$GITHASH" -o dist-docker/linux/armv7/matterircd . &
+            p3=$!
+            CGO_ENABLED=0 GOOS=linux GOARCH=arm GOARM=6 go build -mod=vendor -trimpath -tags goolm -ldflags "-s -w -X main.githash=$GITHASH" -o dist-docker/linux/armv6/matterircd . &
+            p4=$!
+            fail=0
+            wait "$p1" || fail=1
+            wait "$p2" || fail=1
+            wait "$p3" || fail=1
+            wait "$p4" || fail=1
+            return "$fail"
+          }
+          run_builds
+          if [ "${{ steps.cache-restore.outputs.cache-hit }}" != "true" ] && [ -d "$HOME/.cache/go-build" ]; then
+            mkdir -p "$HOME/.cache"
+            cur=$(du -sb "$HOME/.cache/go-build" | cut -f1)
+            if [ -f "$HOME/.cache/go-build-baseline" ]; then
+              base=$(cat "$HOME/.cache/go-build-baseline")
+              if [[ "$base" =~ ^[0-9]+$ ]] && [ "$base" -gt 0 ] && [ "$cur" -gt $((base * 3 / 2)) ]; then
+                echo "Go docker cache ($cur B) exceeded 1.5x baseline ($base B) after build; rebuilding fresh cache."
+                rm -rf "$HOME/.cache/go-build" "$HOME/.cache/go-build-baseline"
+                run_builds
+                cur=$(du -sb "$HOME/.cache/go-build" | cut -f1)
+                echo "$cur" > "$HOME/.cache/go-build-baseline"
+              fi
+            else
+              echo "$cur" > "$HOME/.cache/go-build-baseline"
+            fi
+          fi
+
+      - name: Save Go build cache
+        if: steps.cache-restore.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cache/go-build
+            ~/.cache/go-build-baseline
+          key: go-build-docker-v1-${{ runner.os }}-${{ steps.go.outputs.go-version }}-${{ hashFiles('go.sum') }}
 
       -
         name: Set up Docker Buildx
@@ -96,13 +219,11 @@ jobs:
         id: docker_build
         uses: docker/build-push-action@f9f3042f7e2789586610d6e8b85c8f03e5195baf # v7.2.0
         with:
-          context: .
+          context: ./dist-docker
+          file: ./Dockerfile
+          target: prebuilt
           platforms: linux/amd64,linux/arm64,linux/arm/v7,linux/arm/v6
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
-          build-args: |
-            GITHASH=${{ steps.githash.outputs.hash }}
-          cache-from: type=registry,ref=ghcr.io/42wim/matterircd:buildcache
-          cache-to: type=registry,ref=ghcr.io/42wim/matterircd:buildcache,mode=max,image-manifest=true,oci-mediatypes=true
 
