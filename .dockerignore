@@ -18,5 +18,6 @@ LICENSE
 /matterircd.toml.example
 /matterircd.service
 /dist
+/dist-docker
 /output
 /TODO*
