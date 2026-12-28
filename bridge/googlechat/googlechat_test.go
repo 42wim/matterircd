@@ -606,6 +606,26 @@ LogExcludeChannels = ["#noisy-space"]
 	assert.False(t, rebuiltGroup)
 }
 
+func expectUserUpdateEvent(t *testing.T, evCh <-chan *bridge.Event) *bridge.UserUpdateEvent {
+	t.Helper()
+
+	select {
+	case ev := <-evCh:
+		assert.Equal(t, "user_updated", ev.Type)
+
+		upd, ok := ev.Data.(*bridge.UserUpdateEvent)
+		if !ok || upd.User == nil {
+			t.Fatalf("unexpected UserUpdateEvent payload: %#v", ev.Data)
+		}
+
+		return upd
+	default:
+		t.Fatal("expected user_updated event")
+
+		return nil
+	}
+}
+
 func TestGoogleChatResolveUserInfoRebuildsNamesAndEmitsUserUpdate(t *testing.T) {
 	gc := googlechatclient.New(googlechatclient.Credentials{})
 	_ = gc.Logout(t.Context())
@@ -668,20 +688,9 @@ func TestGoogleChatResolveUserInfoRebuildsNamesAndEmitsUserUpdate(t *testing.T) 
 	assert.Equal(t, uid, g.idByNick["alice"])
 	g.namesMu.RUnlock()
 
-	select {
-	case ev := <-evCh:
-		assert.Equal(t, "user_updated", ev.Type)
-
-		upd, ok := ev.Data.(*bridge.UserUpdateEvent)
-		if !ok || upd.User == nil {
-			t.Fatalf("unexpected UserUpdateEvent payload: %#v", ev.Data)
-		}
-
-		assert.Equal(t, "alice", upd.User.Nick)
-		assert.Equal(t, uid, upd.User.User)
-	default:
-		t.Fatal("expected user_updated event after recovering from fallback nick")
-	}
+	upd := expectUserUpdateEvent(t, evCh)
+	assert.Equal(t, "alice", upd.User.Nick)
+	assert.Equal(t, uid, upd.User.User)
 
 	// Subsequent lookup for the already-resolved user must not emit duplicate user_updated.
 	info2 := g.resolveUserInfo(t.Context(), uid, "")
@@ -699,19 +708,10 @@ func TestGoogleChatResolveUserInfoRebuildsNamesAndEmitsUserUpdate(t *testing.T) 
 	assert.Equal(t, "alice", infoRenamed.Nick)
 	assert.Equal(t, "Alice Renamed", infoRenamed.Real)
 
-	select {
-	case ev := <-evCh:
-		upd, ok := ev.Data.(*bridge.UserUpdateEvent)
-		if !ok || upd.User == nil {
-			t.Fatalf("unexpected display-name UserUpdateEvent: %#v", ev.Data)
-		}
-
-		assert.Equal(t, uid, upd.User.User)
-		assert.Equal(t, "alice", upd.User.Nick)
-		assert.Equal(t, "Alice Renamed", upd.User.Real)
-	default:
-		t.Fatal("expected user_updated event on display-name-only change")
-	}
+	updRenamed := expectUserUpdateEvent(t, evCh)
+	assert.Equal(t, uid, updRenamed.User.User)
+	assert.Equal(t, "alice", updRenamed.User.Nick)
+	assert.Equal(t, "Alice Renamed", updRenamed.User.Real)
 
 	// Recovering a previously uncached user (oldNick == "") also rebuilds and notifies IRC.
 	const uid2 = "u-recovered-2"
@@ -723,13 +723,21 @@ func TestGoogleChatResolveUserInfoRebuildsNamesAndEmitsUserUpdate(t *testing.T) 
 
 	infoBob := g.resolveUserInfo(t.Context(), uid2, "")
 	assert.Equal(t, "bob.example", infoBob.Nick)
+	_ = expectUserUpdateEvent(t, evCh)
 
-	select {
-	case ev := <-evCh:
-		assert.Equal(t, "user_updated", ev.Type)
-	default:
-		t.Fatal("expected user_updated event for newly recovered uncached user")
-	}
+	// Email learned after DisplayName (same DisplayName) triggers nick rebuild from bob.example -> bsmith.
+	gc.CacheUser(&googlechatclient.User{
+		ID:          uid2,
+		DisplayName: "Bob Example",
+		Email:       "bsmith@example.com",
+	})
+
+	infoBobEmail := g.resolveUserInfo(t.Context(), uid2, "")
+	assert.Equal(t, "bsmith", infoBobEmail.Nick)
+
+	updBobEmail := expectUserUpdateEvent(t, evCh)
+	assert.Equal(t, uid2, updBobEmail.User.User)
+	assert.Equal(t, "bsmith", updBobEmail.User.Nick)
 
 	// Displaced-nick update: u-000-alice takes "alice" from uid, emitting displaced uid BEFORE u-000-alice.
 	const uidTakeover = "u-000-alice"
@@ -747,15 +755,8 @@ func TestGoogleChatResolveUserInfoRebuildsNamesAndEmitsUserUpdate(t *testing.T) 
 		t.Fatalf("expected 2 user_updated events (displaced then takeover), got %d", len(evCh))
 	}
 
-	updDisplaced, ok := (<-evCh).Data.(*bridge.UserUpdateEvent)
-	if !ok || updDisplaced.User == nil {
-		t.Fatal("expected displaced UserUpdateEvent first")
-	}
-
-	updClaimant, ok := (<-evCh).Data.(*bridge.UserUpdateEvent)
-	if !ok || updClaimant.User == nil {
-		t.Fatal("expected claimant UserUpdateEvent second")
-	}
+	updDisplaced := expectUserUpdateEvent(t, evCh)
+	updClaimant := expectUserUpdateEvent(t, evCh)
 
 	assert.Equal(t, uid, updDisplaced.User.User)
 	assert.NotEqual(t, "alice", updDisplaced.User.Nick)

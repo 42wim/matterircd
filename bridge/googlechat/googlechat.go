@@ -2312,7 +2312,8 @@ func (g *GoogleChat) resolveUserInfo(ctx context.Context, userID, fallbackDispla
 	fallbackNick := "user-" + shortHash(userID)
 	hasIdentity := u.DisplayName != "" || u.Email != "" || u.FirstName != "" || u.LastName != ""
 	realChanged := oldReal != "" && realNameForUser(u, cmp.Or(oldNick, fallbackNick)) != oldReal
-	needsRebuild := !resolveFailed && hasIdentity && (oldNick == "" || oldNick == fallbackNick || realChanged)
+	nickStale := oldNick != "" && !nickMatchesUserBase(oldNick, u)
+	needsRebuild := !resolveFailed && hasIdentity && (oldNick == "" || oldNick == fallbackNick || realChanged || nickStale)
 
 	var (
 		renamedChans []string
@@ -2326,13 +2327,14 @@ func (g *GoogleChat) resolveUserInfo(ctx context.Context, userID, fallbackDispla
 	}
 
 	info := g.userToUserInfo(u)
-	g.notifyResolvedUserChanges(userID, oldNick, oldReal, fallbackNick, info, rebuilt, renamedChans, changedUsers)
+	g.notifyResolvedUserChanges(userID, oldNick, oldReal, fallbackNick, u.Deleted, info, rebuilt, renamedChans, changedUsers)
 
 	return info
 }
 
 func (g *GoogleChat) notifyResolvedUserChanges(
 	userID, oldNick, oldReal, fallbackNick string,
+	deleted bool,
 	info *bridge.UserInfo,
 	rebuilt bool,
 	renamedChans, changedUsers []string,
@@ -2345,7 +2347,7 @@ func (g *GoogleChat) notifyResolvedUserChanges(
 		g.tryEmitRenamedChannels(renamedChans, "")
 		g.emitUpdatedUsers(changedUsers)
 
-		if !slices.Contains(changedUsers, userID) && info.Nick != "" && info.Nick != oldNick &&
+		if !deleted && !slices.Contains(changedUsers, userID) && info.Nick != "" && info.Nick != oldNick &&
 			(oldNick != "" || info.Nick != fallbackNick) {
 			g.trySendEvent(&bridge.Event{
 				Type: eventUserUpdated,
@@ -2358,7 +2360,7 @@ func (g *GoogleChat) notifyResolvedUserChanges(
 		return
 	}
 
-	if info.Nick != "" && ((oldNick != "" && info.Nick != oldNick) || (oldReal != "" && info.Real != oldReal)) {
+	if !deleted && info.Nick != "" && ((oldNick != "" && info.Nick != oldNick) || (oldReal != "" && info.Real != oldReal)) {
 		g.trySendEvent(&bridge.Event{
 			Type: eventUserUpdated,
 			Data: &bridge.UserUpdateEvent{

@@ -1094,13 +1094,12 @@ func TestHandleGroupUpdatedNotAMemberEmitsChannelDeleteAndClearsMembersSynced(t 
 	}
 }
 
-func TestPollFallbackEmitDedupZeroCreateAtAndBackpressure(t *testing.T) {
+func TestPollFallbackEmitDedupAndZeroCreateAt(t *testing.T) {
 	c := New(Credentials{})
 
 	base := time.UnixMilli(1700000000000)
 	t1 := base.Add(10 * time.Second)
 	t2 := base.Add(20 * time.Second)
-	t3 := base.Add(30 * time.Second)
 	lastSeen := map[string]time.Time{"space/AAA": base}
 
 	// 1. Normal message emits once, records emittedPostedCache, and advances lastSeen.
@@ -1144,23 +1143,62 @@ func TestPollFallbackEmitDedupZeroCreateAtAndBackpressure(t *testing.T) {
 	c.emitPolledMessage("space/AAA", t1, lastSeen, msgZero)
 	expectNoMessage(t, c.MessageChan)
 
-	// 4. Backpressure (full MessageChan) must neither record emittedPostedCache nor advance lastSeen.
+	// 4. Synthetic message with both zero CreateAt and empty ID is ignored rather than re-emitted forever.
+	if !c.emitPolledMessage("space/AAA", t1, lastSeen, &ChatMessage{ConversationID: "space/AAA", ContentText: "idless"}) {
+		t.Fatal("expected idless zero-CreateAt message to be skipped without triggering backpressure")
+	}
+
+	expectNoMessage(t, c.MessageChan)
+}
+
+func TestPollFallbackEmitBackpressureStopsBatch(t *testing.T) {
+	c := New(Credentials{})
+
+	base := time.UnixMilli(1700000000000)
+	t2 := base.Add(20 * time.Second)
+	t3 := base.Add(30 * time.Second)
+	t4 := base.Add(40 * time.Second)
+	lastSeen := map[string]time.Time{"space/AAA": t2}
+
+	// Backpressure (full MessageChan) stops batch iteration so a later message cannot advance lastSeen past a dropped one.
 	c.MessageChan = make(chan *Message, 1)
 	c.MessageChan <- &Message{Type: EventConnected}
 
-	msgBP := &ChatMessage{ID: "poll-msg-bp", ConversationID: "space/AAA", FromID: "u-1", ContentText: "retry", CreateAt: t3.UnixMilli()}
-	c.emitPolledMessage("space/AAA", t2, lastSeen, msgBP)
+	batch := []*ChatMessage{
+		{ID: "poll-msg-bp1", ConversationID: "space/AAA", FromID: "u-1", ContentText: "first dropped", CreateAt: t3.UnixMilli()},
+		{ID: "poll-msg-bp2", ConversationID: "space/AAA", FromID: "u-1", ContentText: "second after free", CreateAt: t4.UnixMilli()},
+	}
 
-	if c.isEmittedPosted("poll-msg-bp") || !lastSeen["space/AAA"].Equal(t2) {
-		t.Fatalf("backpressure mutated dedup/lastSeen: emitted=%v lastSeen=%v", c.isEmittedPosted("poll-msg-bp"), lastSeen["space/AAA"])
+	for i, msg := range batch {
+		if i == 1 {
+			// Simulate consumer freeing a slot mid-batch; must never be reached after bp1 dropped.
+			<-c.MessageChan
+		}
+
+		if !c.emitPolledMessage("space/AAA", t2, lastSeen, msg) {
+			break
+		}
+	}
+
+	if c.isEmittedPosted("poll-msg-bp1") || c.isEmittedPosted("poll-msg-bp2") || !lastSeen["space/AAA"].Equal(t2) {
+		t.Fatalf("backpressure batch mutated dedup/lastSeen: bp1=%v bp2=%v lastSeen=%v",
+			c.isEmittedPosted("poll-msg-bp1"), c.isEmittedPosted("poll-msg-bp2"), lastSeen["space/AAA"])
 	}
 
 	<-c.MessageChan
 
-	c.emitPolledMessage("space/AAA", t2, lastSeen, msgBP)
+	for _, msg := range batch {
+		if !c.emitPolledMessage("space/AAA", t2, lastSeen, msg) {
+			t.Fatalf("unexpected backpressure retry failure on %s", msg.ID)
+		}
 
-	evBP := expectNextMessage(t, c.MessageChan, EventPosted)
-	if evBP.Post == nil || evBP.Post.ID != "poll-msg-bp" || !lastSeen["space/AAA"].Equal(t3) {
-		t.Fatalf("retry after backpressure failed: ev=%+v lastSeen=%v", evBP, lastSeen["space/AAA"])
+		ev := expectNextMessage(t, c.MessageChan, EventPosted)
+		if ev.Post == nil || ev.Post.ID != msg.ID {
+			t.Fatalf("unexpected retried event %+v, want %s", ev, msg.ID)
+		}
+	}
+
+	if !lastSeen["space/AAA"].Equal(t4) {
+		t.Fatalf("expected lastSeen to advance to %v after batch retry, got %v", t4, lastSeen["space/AAA"])
 	}
 }

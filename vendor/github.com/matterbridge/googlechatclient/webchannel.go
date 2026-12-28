@@ -2227,21 +2227,23 @@ func (c *Client) pollFallbackTick(ctx context.Context, lastSeen map[string]time.
 		}
 
 		for _, msg := range msgs {
-			c.emitPolledMessage(conv.ID, since, lastSeen, msg)
+			if !c.emitPolledMessage(conv.ID, since, lastSeen, msg) {
+				break
+			}
 		}
 	}
 }
 
-func (c *Client) emitPolledMessage(convID string, since time.Time, lastSeen map[string]time.Time, msg *ChatMessage) {
-	if msg == nil {
-		return
+func (c *Client) emitPolledMessage(convID string, since time.Time, lastSeen map[string]time.Time, msg *ChatMessage) bool {
+	if msg == nil || (msg.CreateAt <= 0 && msg.ID == "") {
+		return true
 	}
 
 	var msgTime time.Time
 	if msg.CreateAt > 0 {
 		msgTime = time.UnixMilli(msg.CreateAt)
 		if !msgTime.After(since) {
-			return
+			return true
 		}
 	}
 
@@ -2250,7 +2252,7 @@ func (c *Client) emitPolledMessage(convID string, since time.Time, lastSeen map[
 			lastSeen[convID] = msgTime
 		}
 
-		return
+		return true
 	}
 
 	ts := msgTime
@@ -2268,7 +2270,7 @@ func (c *Client) emitPolledMessage(convID string, since time.Time, lastSeen map[
 		Timestamp: ts,
 	})
 	if !emitted {
-		return
+		return false
 	}
 
 	c.recordEmittedPosted(msg.ID)
@@ -2276,6 +2278,8 @@ func (c *Client) emitPolledMessage(convID string, since time.Time, lastSeen map[
 	if msg.CreateAt > 0 && msgTime.After(lastSeen[convID]) {
 		lastSeen[convID] = msgTime
 	}
+
+	return true
 }
 
 func (c *Client) emitMessage(msg *Message) bool {

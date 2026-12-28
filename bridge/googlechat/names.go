@@ -71,7 +71,7 @@ func orderRenamedEntries(remaining []string, prevByID, nextByID map[string]strin
 	for len(remaining) > 0 {
 		oldNames := make(map[string]struct{}, len(remaining))
 		for _, id := range remaining {
-			if oldName := prevByID[id]; oldName != "" {
+			if oldName := prevByID[id]; oldName != "" && !strings.EqualFold(oldName, nextByID[id]) {
 				oldNames[strings.ToLower(oldName)] = struct{}{}
 			}
 		}
@@ -105,6 +105,31 @@ func realNameForUser(u *googlechatclient.User, nick string) string {
 	fullName := strings.TrimSpace(strings.TrimSpace(u.FirstName) + " " + strings.TrimSpace(u.LastName))
 
 	return cmp.Or(strings.TrimSpace(u.DisplayName), fullName, nick)
+}
+
+func nickMatchesUserBase(nick string, u *googlechatclient.User) bool {
+	base := baseNickForUser(u)
+	if len(base) > maxIRCNickLen {
+		base = strings.TrimRight(truncateUTF8(base, maxIRCNickLen), "-_.")
+	}
+
+	if base == "" {
+		base = shortHash(u.ID)
+	}
+
+	if strings.EqualFold(nick, base) {
+		return true
+	}
+
+	suffix := "-" + shortHash(u.ID)
+	prefixMax := max(maxIRCNickLen-len(suffix), 1)
+
+	prefix := base
+	if len(prefix) > prefixMax {
+		prefix = strings.TrimRight(truncateUTF8(prefix, prefixMax), "-_.")
+	}
+
+	return strings.EqualFold(nick, prefix+suffix)
 }
 
 func (g *GoogleChat) rebuildNicksLocked(users []*googlechatclient.User) []string {

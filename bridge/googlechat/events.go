@@ -457,7 +457,7 @@ func (g *GoogleChat) handleMemberChange(msg *googlechatclient.Message, added boo
 	}
 
 	ts := msg.Timestamp.UnixMilli()
-	if msg.Timestamp.IsZero() {
+	if msg.Timestamp.IsZero() || ts <= 0 {
 		ts = time.Now().UnixMilli()
 	}
 
