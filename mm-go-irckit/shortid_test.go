@@ -189,12 +189,7 @@ func TestResolveShortIDUniqueAndAmbiguous(t *testing.T) {
 
 func TestShortIDDeliveredTrackingAndBoltDBPersistence(t *testing.T) {
 	dbPath := filepath.Join(t.TempDir(), "shortid.db")
-
-	db, err := bolt.Open(dbPath, 0o600, nil)
-	if err != nil {
-		t.Fatalf("bolt.Open: %v", err)
-	}
-	defer db.Close()
+	db := openTestBoltDB(t, dbPath)
 
 	br := &replayTestBridge{protocol: serviceMattermost}
 	u, _ := newTestUserBridge(t, "ShortenThreadID = 5\n", br)
@@ -281,6 +276,8 @@ func (b *formatterTestBridge) FormatterConfig() *config.FormatterConfig {
 }
 
 func TestPrefixContextHideThreadIDPrefix(t *testing.T) {
+	t.Parallel()
+
 	parentID := "t3rotutjppy9jrehxaeaohkj7c"
 	childID := "gegpd9ijq7nb3xs4tugaubptgh"
 
@@ -413,13 +410,10 @@ func TestMatrixLastSentColorAndV1Parsers(t *testing.T) {
 }
 
 func TestShortIDRingEvictionAndDBBloomCollision(t *testing.T) {
-	dbPath := filepath.Join(t.TempDir(), "shortid_bloom.db")
+	t.Parallel()
 
-	db, err := bolt.Open(dbPath, 0o600, nil)
-	if err != nil {
-		t.Fatalf("bolt.Open: %v", err)
-	}
-	defer db.Close()
+	dbPath := filepath.Join(t.TempDir(), "shortid_bloom.db")
+	db := openTestBoltDB(t, dbPath)
 
 	br := &replayTestBridge{protocol: serviceMattermost}
 	u, _ := newTestUserBridge(t, "ShortenThreadID = 5\n", br)
@@ -515,12 +509,7 @@ func BenchmarkShortenThreadIDMem4096(b *testing.B) {
 
 func BenchmarkShortenThreadIDWithBoltDB(b *testing.B) {
 	dbPath := filepath.Join(b.TempDir(), "shortid_bench.db")
-
-	db, err := bolt.Open(dbPath, 0o600, nil)
-	if err != nil {
-		b.Fatal(err)
-	}
-	defer db.Close()
+	db := openTestBoltDB(b, dbPath)
 
 	br := &replayTestBridge{protocol: serviceMattermost}
 	u := &User{UserInfo: &bridge.UserInfo{Nick: "bench"}, UserBridge: &UserBridge{}}
@@ -546,14 +535,9 @@ func BenchmarkShortenThreadIDWithBoltDB(b *testing.B) {
 
 func BenchmarkPruneSeenChannelBucketUnderLimit(b *testing.B) {
 	dbPath := filepath.Join(b.TempDir(), "prune_bench.db")
+	db := openTestBoltDB(b, dbPath)
 
-	db, err := bolt.Open(dbPath, 0o600, nil)
-	if err != nil {
-		b.Fatal(err)
-	}
-	defer db.Close()
-
-	err = db.Update(func(tx *bolt.Tx) error {
+	err := db.Update(func(tx *bolt.Tx) error {
 		bkt, err2 := tx.CreateBucketIfNotExists([]byte("ch1"))
 		if err2 != nil {
 			return err2
@@ -594,19 +578,14 @@ func BenchmarkPruneSeenChannelBucketUnderLimit(b *testing.B) {
 
 func TestShortIDPruneReturnsDeletedAndInvalidatesBloom(t *testing.T) {
 	dbPath := filepath.Join(t.TempDir(), "bloom_prune.db")
-
-	db, err := bolt.Open(dbPath, 0o600, nil)
-	if err != nil {
-		t.Fatalf("bolt.Open: %v", err)
-	}
-	defer db.Close()
+	db := openTestBoltDB(t, dbPath)
 
 	var (
 		underPruned bool
 		overPruned  bool
 	)
 
-	err = db.Update(func(tx *bolt.Tx) error {
+	err := db.Update(func(tx *bolt.Tx) error {
 		bkt, err2 := tx.CreateBucketIfNotExists([]byte("ch1"))
 		if err2 != nil {
 			return err2
@@ -690,12 +669,7 @@ func TestShortIDBloomUpwardRebuildNoThrash(t *testing.T) {
 
 func TestResolveShortIDDisabledExactAndEllipsis(t *testing.T) {
 	dbPath := filepath.Join(t.TempDir(), "shortid_gate.db")
-
-	db, err := bolt.Open(dbPath, 0o600, nil)
-	if err != nil {
-		t.Fatalf("bolt.Open: %v", err)
-	}
-	defer db.Close()
+	db := openTestBoltDB(t, dbPath)
 
 	itID1 := "it111111111111111111111111"
 	itID2 := "it222222222222222222222222"
@@ -750,12 +724,7 @@ func TestResolveShortIDDisabledExactAndEllipsis(t *testing.T) {
 
 func TestResolveShortIDDisabledMatrixExact(t *testing.T) {
 	dbPath := filepath.Join(t.TempDir(), "shortid_gate_matrix.db")
-
-	db, err := bolt.Open(dbPath, 0o600, nil)
-	if err != nil {
-		t.Fatalf("bolt.Open: %v", err)
-	}
-	defer db.Close()
+	db := openTestBoltDB(t, dbPath)
 
 	// Matrix with ShortenThreadID = 0 restores '$' for exact full IDs (memory and BoltDB)
 	// without matching short prefixes.

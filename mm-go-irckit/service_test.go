@@ -405,11 +405,13 @@ func TestFinishMatrixPostLogin(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			base := &replayTestBridge{protocol: serviceMatrix}
-			u, rc := newRecordingTestUserBridge(t, "", base)
 
+			tomlCfg := ""
 			if tc.encryptionDir != "" {
-				u.cfg.Current().Matrix.EncryptionDir = tc.encryptionDir
+				tomlCfg = fmt.Sprintf("[matrix]\nEncryptionDir = %q\n", tc.encryptionDir)
 			}
+
+			u, rc := newRecordingTestUserBridge(t, tomlCfg, base)
 
 			br := &matrixPostLoginTestBridge{
 				matrixWaitReadyTestBridge: &matrixWaitReadyTestBridge{

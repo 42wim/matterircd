@@ -52,6 +52,8 @@ func (b *summarizeTestBridge) GetPostsSince(_ context.Context, channelID string,
 }
 
 func TestMatrixSummarizeBareShortID(t *testing.T) {
+	t.Parallel()
+
 	parentBody := "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789abcdef0"
 	parentID := "$" + parentBody
 

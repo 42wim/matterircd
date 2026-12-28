@@ -369,6 +369,8 @@ func TestUserInfoConcurrentAccessRaceAndRekey(t *testing.T) {
 }
 
 func TestGetChannelSinceDoesNotDropUnreadDMOrNewChannel(t *testing.T) {
+	t.Parallel()
+
 	now := time.Now().UnixMilli()
 	cutoff := now - (7 * 24 * time.Hour).Milliseconds()
 	serverSince := now - (2 * time.Hour).Milliseconds()
@@ -435,6 +437,8 @@ func TestGetChannelSinceDoesNotDropUnreadDMOrNewChannel(t *testing.T) {
 }
 
 func TestUnjoinedChannelEventsDoNotAdvanceLastViewed(t *testing.T) {
+	t.Parallel()
+
 	const (
 		chUnjoined = "unjoined"
 		chJoined   = "joined"
@@ -1091,6 +1095,8 @@ func TestRekeyAndRenameUserPreserveServiceBotsAndDepartedUsers(t *testing.T) {
 }
 
 func TestChannelAndScrollbackMultilineCTCPActionFraming(t *testing.T) {
+	t.Parallel()
+
 	for _, hardSplit := range []bool{false, true} {
 		name := "HardLineSplit=false"
 		if hardSplit {
@@ -1179,6 +1185,8 @@ func TestChannelAndScrollbackMultilineCTCPActionFraming(t *testing.T) {
 }
 
 func TestCTCPActionShowContextMulti(t *testing.T) {
+	t.Parallel()
+
 	for _, tc := range []struct {
 		name    string
 		tomlCfg string
