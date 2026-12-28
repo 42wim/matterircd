@@ -235,18 +235,12 @@ func (c *Client) cacheChatEventUsers(convID, senderACI string, isGroup bool) {
 	}
 }
 
-func (c *Client) ensureGroupCached(convID, senderACI string, isGroup bool) {
-	if isGroup && c.GetGroup(convID) == nil {
-		c.queueGroupFetch(convID, senderACI, false)
-	}
-}
-
 func (c *Client) handleEditMessage(content *signalpb.EditMessage, convID, senderACI string, isGroup, isSelfNote bool) {
 	if content.GetDataMessage() == nil {
 		return
 	}
 
-	c.ensureGroupCached(convID, senderACI, isGroup)
+	c.handleGroupEventMeta(content.GetDataMessage(), convID, senderACI, isGroup)
 
 	post := dataMessageToChatMessage(content.GetDataMessage(), convID, senderACI, isGroup, isSelfNote)
 	post.TargetTimestamp = content.GetTargetSentTimestamp()
@@ -261,7 +255,7 @@ func (c *Client) handleDataMessage(dm *signalpb.DataMessage, convID, senderACI s
 	}
 
 	if del := dm.GetDelete(); del != nil {
-		c.ensureGroupCached(convID, senderACI, isGroup)
+		c.handleGroupEventMeta(dm, convID, senderACI, isGroup)
 
 		post := &ChatMessage{
 			Timestamp:       dm.GetTimestamp(),
@@ -279,7 +273,7 @@ func (c *Client) handleDataMessage(dm *signalpb.DataMessage, convID, senderACI s
 	}
 
 	if react := dm.GetReaction(); react != nil {
-		c.handleReactionMessage(dm.GetTimestamp(), react, convID, senderACI, isGroup, isSelfNote)
+		c.handleReactionMessage(dm, react, convID, senderACI, isGroup, isSelfNote)
 
 		return
 	}
@@ -301,8 +295,8 @@ func (c *Client) handleDataMessage(dm *signalpb.DataMessage, convID, senderACI s
 	c.emit(&Message{Type: EventPosted, Post: post, ConvID: convID, IsGroup: isGroup})
 }
 
-func (c *Client) handleReactionMessage(ts uint64, react *signalpb.DataMessage_Reaction, convID, senderACI string, isGroup, isSelfNote bool) {
-	c.ensureGroupCached(convID, senderACI, isGroup)
+func (c *Client) handleReactionMessage(dm *signalpb.DataMessage, react *signalpb.DataMessage_Reaction, convID, senderACI string, isGroup, isSelfNote bool) {
+	c.handleGroupEventMeta(dm, convID, senderACI, isGroup)
 
 	evType := EventReactionAdded
 	if react.GetRemove() {
@@ -311,7 +305,7 @@ func (c *Client) handleReactionMessage(ts uint64, react *signalpb.DataMessage_Re
 
 	targetAuthor := resolveACI(react.GetTargetAuthorAci(), react.GetTargetAuthorAciBinary())
 	post := &ChatMessage{
-		Timestamp:       ts,
+		Timestamp:       dm.GetTimestamp(),
 		TargetTimestamp: react.GetTargetSentTimestamp(),
 		TargetAuthorACI: targetAuthor,
 		ConvID:          convID,
@@ -335,7 +329,10 @@ func (c *Client) handleGroupEventMeta(dm *signalpb.DataMessage, convID, senderAC
 		return
 	}
 
-	c.ensureGroupCached(convID, senderACI, true)
+	cached := c.GetGroup(convID)
+	if cached == nil || (gv2 != nil && gv2.GetRevision() > cached.Revision) {
+		c.queueGroupFetch(convID, senderACI, false)
+	}
 }
 
 func (c *Client) markPostedEmitted(convID, senderACI string, ts uint64) bool {

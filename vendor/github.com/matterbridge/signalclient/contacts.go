@@ -390,6 +390,11 @@ func (c *Client) fetchProfileOnce(
 }
 
 func (c *Client) executeProfileFetch(ctx context.Context, parsed uuid.UUID, aci string, flight *profileFlight) *User {
+	if !c.enterWorker() {
+		return c.finishProfileFlight(flight, nil)
+	}
+	defer c.wg.Done()
+
 	c.RLock()
 	sm := c.sm
 	sessionCtx := c.Ctx
@@ -459,11 +464,19 @@ func (c *Client) persistFetchedProfile(ctx, sessionCtx context.Context, sm *sign
 }
 
 func (c *Client) applyFetchedProfile(aci string, profile *types.Profile, recipient *types.Recipient) *User {
+	if c.closing.Load() {
+		return nil
+	}
+
 	now := time.Now()
 	me := c.Me()
 
 	c.Users.mu.Lock()
 	defer c.Users.mu.Unlock()
+
+	if c.closing.Load() {
+		return nil
+	}
 
 	var u User
 	if existing := c.Users.users[aci]; existing != nil {
@@ -499,10 +512,16 @@ func (c *Client) applyFetchedProfile(aci string, profile *types.Profile, recipie
 }
 
 func (c *Client) stampProfileCacheUntil(aci string, until time.Time) {
+	if c.closing.Load() {
+		return
+	}
+
 	now := time.Now()
 
 	c.Users.mu.Lock()
-	c.stampProfileCacheUntilLocked(aci, now, until)
+	if !c.closing.Load() {
+		c.stampProfileCacheUntilLocked(aci, now, until)
+	}
 	c.Users.mu.Unlock()
 }
 

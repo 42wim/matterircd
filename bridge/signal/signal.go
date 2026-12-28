@@ -88,6 +88,8 @@ type Signal struct {
 	downloadAttachmentFn       func(context.Context, signalclient.Attachment) ([]byte, error)
 	isAttachmentDownloadableFn func(signalclient.Attachment) bool
 	getCachedMessageFn         func(convID, authorACI string, ts uint64) *signalclient.ChatMessage
+	clientConnectedFn          func() bool
+	reconnectSyncHook          func()
 }
 
 var (
@@ -380,9 +382,21 @@ func (s *Signal) prepareWsConnect(sc *signalclient.Client) bool {
 	return !s.loggedOut.Load() && s.ctx.Err() == nil && !s.authExpired.Load() && !s.reconnectSyncNeeded.Load()
 }
 
+func (s *Signal) isClientConnected() bool {
+	if s.clientConnectedFn != nil {
+		return s.clientConnectedFn()
+	}
+
+	return s.sc != nil && s.sc.Connected()
+}
+
 func (s *Signal) runReconnectSync(sc *signalclient.Client) {
 	s.reconnectMu.Lock()
 	defer s.reconnectMu.Unlock()
+
+	if s.reconnectSyncHook != nil {
+		s.reconnectSyncHook()
+	}
 
 	if s.cfg != nil && s.cfg.Current().Signal.ForceSyncOnReconnect {
 		s.syncOnReconnect(sc)
@@ -710,7 +724,7 @@ func (s *Signal) recordSentMessage(convID string, isGroup bool, ts uint64, text,
 		isGroup:   isGroup,
 		expiresAt: expiresAt,
 	})
-	s.msgLastSentCache.Add(id, lastSentEntry{text: text, expiresAt: expiresAt})
+	s.msgLastSentCache.Add(id, lastSentEntry{text: formatLastSentText(text), expiresAt: expiresAt})
 
 	if me != nil {
 		createAt := int64(ts) //nolint:gosec // Unix millisecond timestamps fit in int64.
@@ -1685,11 +1699,23 @@ func (s *Signal) syncLocalModifiedCaches(id, rawText, eventType string) {
 	if eventType == eventPostEdited && s.msgLastSentCache != nil {
 		if prev, ok := s.msgLastSentCache.Peek(id); ok {
 			s.msgLastSentCache.Add(id, lastSentEntry{
-				text:      rawText,
+				text:      formatLastSentText(rawText),
 				expiresAt: prev.expiresAt,
 			})
 		}
 	}
+}
+
+func formatLastSentText(text string) string {
+	if body, ok := unwrapCTCPAction(text); ok {
+		if body == "" {
+			return ""
+		}
+
+		return "*" + body + "*"
+	}
+
+	return text
 }
 
 func (s *Signal) GetPost(ctx context.Context, channelID, postID string) (*bridge.QuotedPost, error) {

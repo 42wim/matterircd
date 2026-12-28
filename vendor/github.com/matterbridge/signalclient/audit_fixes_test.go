@@ -736,3 +736,209 @@ func TestLogoutPurgesCachesAndDisappearingMessageTTL(t *testing.T) {
 		t.Fatalf("expected Logout to purge groupFetchErrUntil, got %d", errEntries)
 	}
 }
+
+func TestQueueGroupFetchRevisionBumpWithoutGroupChange(t *testing.T) {
+	c := New(Credentials{})
+
+	sessionCtx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	c.Lock()
+	c.Ctx = sessionCtx
+	c.loginCancel = cancel
+	c.Unlock()
+
+	sender := uuid.MustParse("11111111-2222-3333-4444-555555555555")
+	c.CacheGroup(&Group{
+		ID:       "grp-rev",
+		Title:    "Old Title",
+		Revision: 1,
+		Members:  []string{sender.String()},
+	})
+
+	c.fetchGroupFunc = func(_ context.Context, groupID string) (*Group, error) {
+		return &Group{
+			ID:                           groupID,
+			Title:                        "New Title",
+			Revision:                     2,
+			DisappearingMessagesDuration: 120,
+			Members:                      []string{sender.String()},
+		}, nil
+	}
+
+	// Regular DataMessage with a higher GroupV2 revision (no GroupChange bytes) refreshes cached Group.
+	c.handleChatEvent(&events.ChatEvent{
+		Info: events.MessageInfo{Sender: sender, ChatID: "grp-rev"},
+		Event: &signalpb.DataMessage{
+			Timestamp: new(uint64(1700000000100)),
+			Body:      new("hi"),
+			GroupV2:   &signalpb.GroupContextV2{Revision: new(uint32(2))},
+		},
+	})
+
+	updates := collectGroupUpdates(t, c.MessageChan, 1)
+	if updates[0].Group == nil || updates[0].Group.Revision != 2 || updates[0].Group.DisappearingMessagesDuration != 120 {
+		t.Fatalf("expected refreshed revision 2 with TTL 120, got %#v", updates[0].Group)
+	}
+
+	got := c.GetGroup("grp-rev")
+	if got == nil || got.Title != "New Title" || got.DisappearingMessagesDuration != 120 {
+		t.Fatalf("expected cached group to be updated, got %#v", got)
+	}
+
+	_ = c.Logout(t.Context())
+}
+
+func TestApplyGroupChangeForbiddenRemovesGroup(t *testing.T) {
+	ownACI := "11111111-2222-3333-4444-555555555555"
+	c := New(Credentials{})
+	c.User = &User{ACI: ownACI, Me: true}
+	c.CacheGroup(&Group{ID: "grp-kick", Title: "Ops", Members: []string{ownACI}})
+
+	c.updateGroupFunc = func(_ context.Context, _ string, _ *signalmeow.GroupChange) error {
+		return nil
+	}
+	c.fetchGroupFunc = func(_ context.Context, _ string) (*Group, error) {
+		return nil, signalmeow.AuthorizationFailedError
+	}
+
+	err := c.RemoveFromGroup(t.Context(), "grp-kick", ownACI)
+	if err != nil {
+		t.Fatalf("RemoveFromGroup failed: %v", err)
+	}
+
+	if c.GetGroup("grp-kick") != nil {
+		t.Fatal("expected 403 FetchGroup after RemoveFromGroup to evict group from cache")
+	}
+
+	msg := <-c.MessageChan
+	if msg.Type != EventGroupUpdate || msg.Group == nil || slices.Contains(msg.Group.Members, ownACI) || msg.UserID != ownACI {
+		t.Fatalf("expected self-removal EventGroupUpdate, got %#v", msg)
+	}
+}
+
+func TestRefreshUserProfileTrackedAndBlockedOnLogout(t *testing.T) {
+	c := New(Credentials{})
+
+	sessionCtx, cancel := context.WithCancel(t.Context())
+
+	c.Lock()
+	c.Ctx = sessionCtx
+	c.loginCancel = cancel
+	c.Unlock()
+
+	targetACI := "22222222-3333-4444-5555-666666666666"
+	started := make(chan struct{})
+	exited := make(chan struct{})
+
+	c.fetchProfileFunc = func(ctx context.Context, _ uuid.UUID, _ time.Duration) (*types.Profile, error) {
+		close(started)
+		<-ctx.Done()
+		close(exited)
+
+		return &types.Profile{Name: "ShouldNotCache", About: "stale"}, nil
+	}
+
+	profileDone := make(chan *User, 1)
+
+	go func() {
+		profileDone <- c.RefreshUserProfile(context.Background(), targetACI)
+	}()
+
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for RefreshUserProfile to start")
+	}
+
+	err := c.Logout(t.Context())
+	if err != nil {
+		t.Fatalf("Logout failed: %v", err)
+	}
+
+	select {
+	case <-exited:
+	default:
+		t.Fatal("Logout returned before tracked RefreshUserProfile exited")
+	}
+
+	<-profileDone
+
+	if c.GetUser(targetACI) != nil {
+		t.Fatal("expected Users cache to stay empty after Logout")
+	}
+}
+
+func TestConnCallbackBlockedDoesNotDeadlockLogout(t *testing.T) {
+	c := New(Credentials{})
+
+	blocked := make(chan struct{})
+	release := make(chan struct{})
+
+	c.OnConnect = func() {
+		close(blocked)
+		<-release
+	}
+
+	c.handleConnectionStatus(t.Context(), signalmeow.SignalConnectionStatus{
+		Event: signalmeow.SignalConnectionEventConnected,
+	})
+
+	select {
+	case <-blocked:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for OnConnect to start")
+	}
+
+	logoutDone := make(chan struct{})
+
+	go func() {
+		_ = c.Logout(t.Context())
+
+		close(logoutDone)
+	}()
+
+	select {
+	case <-logoutDone:
+	case <-time.After(time.Second):
+		close(release)
+		t.Fatal("Logout deadlocked while OnConnect callback was blocked")
+	}
+
+	close(release)
+}
+
+func TestResolveEditExpireTimerAndFutureTimestampClamp(t *testing.T) {
+	ownACI := "11111111-2222-3333-4444-555555555555"
+	peerACI := "22222222-3333-4444-5555-666666666666"
+	c := New(Credentials{})
+	c.User = &User{ACI: ownACI, Me: true}
+	c.CacheGroup(&Group{ID: "grp-1", Title: "Ops", DisappearingMessagesDuration: 90, Members: []string{ownACI}})
+
+	nowTS := uint64(time.Now().UnixMilli()) //nolint:gosec // Positive Unix millisecond timestamp.
+	c.CacheMessage(&ChatMessage{
+		Timestamp:        nowTS,
+		ConvID:           peerACI,
+		IsGroup:          false,
+		SenderACI:        ownACI,
+		Text:             "dm secret",
+		ExpiresInSeconds: 45,
+	})
+
+	if got := c.resolveEditExpireTimer("grp-1", true, nowTS); got != 90 {
+		t.Fatalf("group edit timer = %d, want 90", got)
+	}
+
+	if got := c.resolveEditExpireTimer(peerACI, false, nowTS); got != 45 {
+		t.Fatalf("DM edit timer = %d, want 45", got)
+	}
+
+	// Future sender timestamp clamps expiry base to now instead of extending TTL.
+	futureTS := uint64(time.Now().Add(10 * time.Minute).UnixMilli()) //nolint:gosec // Positive Unix millisecond timestamp.
+	exp := messageExpiry(futureTS, 30)
+	maxAllowed := time.Now().Add(35 * time.Second)
+
+	if exp.After(maxAllowed) {
+		t.Fatalf("future timestamp extended expiry to %s (max %s)", exp, maxAllowed)
+	}
+}

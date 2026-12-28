@@ -1960,12 +1960,106 @@ func TestSignalPrepareWsConnectRestoresConnectedAndChecksMidSyncDisconnect(t *te
 	s.initialConnectSent.Store(true)
 	s.initialClientConnectSeen.Store(true)
 
-	// Disconnect clears s.connected; prepareWsConnect must restore s.connected even if EventConnected was dropped.
+	// Disconnect clears s.connected; prepareWsConnect restores s.connected even if EventConnected was dropped.
 	s.handleWsDisconnect(errors.New("drop"), nil)
 	assert.False(t, s.connected.Load())
+	assert.True(t, s.prepareWsConnect(sc))
+	assert.True(t, s.connected.Load())
+
+	// Stale EventDisconnected draining from MessageChan while signalclient is already connected
+	// must NOT clear s.connected or suppress prepareWsConnect.
+	s.handleWsDisconnect(errors.New("drop"), nil)
+
+	s.clientConnectedFn = func() bool { return true }
+	s.reconnectSyncHook = func() {
+		s.dispatchClientMessage(&signalclient.Message{Type: signalclient.EventDisconnected})
+	}
 
 	assert.True(t, s.prepareWsConnect(sc))
 	assert.True(t, s.connected.Load())
+
+	// Genuine mid-sync disconnect (client no longer connected) aborts prepareWsConnect.
+	s.handleWsDisconnect(errors.New("drop"), nil)
+
+	s.clientConnectedFn = func() bool { return false }
+	s.reconnectSyncHook = func() {
+		s.dispatchClientMessage(&signalclient.Message{Type: signalclient.EventDisconnected})
+	}
+
+	assert.False(t, s.prepareWsConnect(sc))
+	assert.False(t, s.connected.Load())
+}
+
+func TestSignalRunReconnectSyncSerializedByMutex(t *testing.T) {
+	cfgPath := filepath.Join(t.TempDir(), "matterircd.toml")
+
+	err := os.WriteFile(cfgPath, []byte(""), 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := config.Load(cfgPath, pflag.NewFlagSet("test", pflag.ContinueOnError))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var (
+		active    atomic.Int32
+		maxActive atomic.Int32
+		firstIn   = make(chan struct{})
+		release   = make(chan struct{})
+		calls     atomic.Int32
+	)
+
+	sc := signalclient.New(signalclient.Credentials{})
+	s := &Signal{
+		sc:            sc,
+		cfg:           cfg,
+		ctx:           t.Context(),
+		done:          make(chan struct{}),
+		chanByID:      make(map[string]string),
+		idByChan:      make(map[string]string),
+		nickByACI:     make(map[string]string),
+		aciByNick:     make(map[string]string),
+		realByACI:     make(map[string]string),
+		fallbackNicks: make(map[string]string),
+	}
+	s.reconnectSyncHook = func() {
+		cur := active.Add(1)
+
+		for {
+			prev := maxActive.Load()
+			if cur <= prev || maxActive.CompareAndSwap(prev, cur) {
+				break
+			}
+		}
+
+		if calls.Add(1) == 1 {
+			close(firstIn)
+			<-release
+		}
+
+		active.Add(-1)
+	}
+
+	var wg sync.WaitGroup
+
+	wg.Go(func() {
+		s.runReconnectSync(sc)
+	})
+
+	<-firstIn
+
+	wg.Go(func() {
+		s.runReconnectSync(sc)
+	})
+
+	time.Sleep(20 * time.Millisecond)
+	close(release)
+	wg.Wait()
+
+	assert.Equal(t, int32(2), calls.Load())
+	assert.Equal(t, int32(1), maxActive.Load())
 }
 
 func TestSignalExistingGroupRenameEmitsDisplacedBeforeRenamed(t *testing.T) {
@@ -2071,6 +2165,19 @@ func TestSignalFormatOutboundCTCPAction(t *testing.T) {
 	assert.Equal(t, "waves hard 🚀", body)
 	assert.Equal(t, []signalclient.TextStyle{
 		{Style: styleItalic, Start: 0, Length: 13},
+		{Style: styleBold, Start: 6, Length: 4},
+	}, styles)
+
+	// Inner italic Markdown inside /me must not produce duplicate/overlapping ITALIC spans.
+	body, _, styles = s.formatOutboundMessage("\x01ACTION *waves*\x01", aliceACI, false)
+	assert.Equal(t, "waves", body)
+	assert.Equal(t, []signalclient.TextStyle{{Style: styleItalic, Start: 0, Length: 5}}, styles)
+	assert.Equal(t, "*waves*", s.formatIncomingBody(&signalclient.ChatMessage{Text: body, TextStyles: styles}))
+
+	body, _, styles = s.formatOutboundMessage("\x01ACTION waves ***hard***\x01", aliceACI, false)
+	assert.Equal(t, "waves hard", body)
+	assert.Equal(t, []signalclient.TextStyle{
+		{Style: styleItalic, Start: 0, Length: 10},
 		{Style: styleBold, Start: 6, Length: 4},
 	}, styles)
 
@@ -2235,4 +2342,10 @@ func TestSignalRecordSentMessageAppliesGroupDisappearingTTL(t *testing.T) {
 
 	entry, _ = s.history.get("grp-ttl", msgID)
 	assert.Equal(t, tighter, entry.expiresAt)
+
+	// CTCP ACTION messages record clean *text* summaries in msgLastSentCache (no raw 0x01 bytes).
+	actID := s.recordSentMessage("grp-ttl", true, ts+1, "\x01ACTION waves\x01", "")
+	actSent, ok := lastSent.Peek(actID)
+	assert.True(t, ok)
+	assert.Equal(t, "*waves*", actSent.text)
 }

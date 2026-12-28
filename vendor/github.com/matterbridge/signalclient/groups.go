@@ -602,19 +602,29 @@ func (c *Client) applyGroupChange(ctx context.Context, groupID string, change *s
 		return nil
 	}
 
+	c.refreshGroupAfterLocalChange(ctx, groupID)
+
+	return nil
+}
+
+func (c *Client) refreshGroupAfterLocalChange(ctx context.Context, groupID string) {
+	actorACI := ""
+	if me := c.Me(); me != nil {
+		actorACI = me.ACI
+	}
+
 	updated, fetchErr := c.FetchGroup(ctx, groupID)
 	if fetchErr != nil {
-		c.logger.Debugf("FetchGroup(%s) after update failed: %v", groupID, fetchErr)
+		if isGroupForbiddenOrNotFound(fetchErr) {
+			c.handleGroupRemoved(groupID, actorACI)
+		} else {
+			c.logger.Debugf("FetchGroup(%s) after update failed: %v", groupID, fetchErr)
+		}
 
-		return nil
+		return
 	}
 
 	if updated != nil {
-		actorACI := ""
-		if me := c.Me(); me != nil {
-			actorACI = me.ACI
-		}
-
 		c.emit(&Message{
 			Type:    EventGroupUpdate,
 			Group:   updated,
@@ -623,6 +633,4 @@ func (c *Client) applyGroupChange(ctx context.Context, groupID string, change *s
 			UserID:  actorACI,
 		})
 	}
-
-	return nil
 }

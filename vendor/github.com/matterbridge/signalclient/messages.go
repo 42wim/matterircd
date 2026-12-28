@@ -59,9 +59,14 @@ func messageExpiry(ts uint64, expiresInSeconds uint32) time.Time {
 		return time.Time{}
 	}
 
-	base := time.Now()
+	now := time.Now()
+	base := now
+
 	if ts > 0 {
-		base = time.UnixMilli(int64(ts)) //nolint:gosec // Unix millisecond timestamps fit in int64.
+		msgTime := time.UnixMilli(int64(ts)) //nolint:gosec // Unix millisecond timestamps fit in int64.
+		if msgTime.Before(now) {
+			base = msgTime
+		}
 	}
 
 	return base.Add(time.Duration(expiresInSeconds) * time.Second)
@@ -70,6 +75,22 @@ func messageExpiry(ts uint64, expiresInSeconds uint32) time.Time {
 func (c *Client) groupExpireTimer(groupID string) uint32 {
 	if g := c.GetGroup(groupID); g != nil {
 		return g.DisappearingMessagesDuration
+	}
+
+	return 0
+}
+
+func (c *Client) resolveEditExpireTimer(convID string, isGroup bool, targetTS uint64) uint32 {
+	if isGroup {
+		if dur := c.groupExpireTimer(convID); dur > 0 {
+			return dur
+		}
+	}
+
+	if me := c.Me(); me != nil && me.ACI != "" {
+		if cached := c.GetCachedMessage(convID, me.ACI, targetTS); cached != nil && cached.ExpiresInSeconds > 0 {
+			return cached.ExpiresInSeconds
+		}
 	}
 
 	return 0
@@ -215,8 +236,8 @@ func (c *Client) EditMessage(ctx context.Context, convID string, isGroup bool, t
 
 // EditMessageWithOptions edits a previously sent Signal message with optional quote, mentions, and text styles.
 func (c *Client) EditMessageWithOptions(ctx context.Context, convID string, isGroup bool, targetTS uint64, newText string, opts SendOptions) (uint64, error) {
-	if isGroup && opts.ExpiresInSeconds == 0 {
-		opts.ExpiresInSeconds = c.groupExpireTimer(convID)
+	if opts.ExpiresInSeconds == 0 {
+		opts.ExpiresInSeconds = c.resolveEditExpireTimer(convID, isGroup, targetTS)
 	}
 
 	ts := c.nextTimestamp()

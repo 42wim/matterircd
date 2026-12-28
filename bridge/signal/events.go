@@ -90,6 +90,10 @@ func (s *Signal) handleConnected() {
 }
 
 func (s *Signal) handleDisconnected(err error) {
+	if s.isClientConnected() {
+		return
+	}
+
 	s.connected.Store(false)
 	s.reconnectSyncNeeded.Store(true)
 	s.reconnectRefreshGroups.Store(true)

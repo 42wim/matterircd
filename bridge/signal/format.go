@@ -264,6 +264,9 @@ func (s *Signal) formatOutboundMessage(text, convID string, isGroup bool) (strin
 
 	if isAction {
 		if totalLen := utf16StringLen(body); totalLen > 0 {
+			styles = slices.DeleteFunc(styles, func(st signalclient.TextStyle) bool {
+				return st.Style == styleItalic
+			})
 			styles = append([]signalclient.TextStyle{{
 				Style:  styleItalic,
 				Start:  0,
