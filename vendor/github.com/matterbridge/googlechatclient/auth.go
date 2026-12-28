@@ -922,10 +922,11 @@ func (c *Client) absorbResponseCookies(cookies []*http.Cookie) {
 
 	var snapshot *TokenState
 
+	onTokenUpdate := c.OnTokenUpdate
 	if persistChanged {
 		c.tokenState.UpdatedAt = now.UTC()
 
-		if c.OnTokenUpdate != nil {
+		if onTokenUpdate != nil {
 			cp := c.tokenState
 			cp.Cookies = cloneStringMap(c.tokenState.Cookies)
 			snapshot = &cp
@@ -935,7 +936,7 @@ func (c *Client) absorbResponseCookies(cookies []*http.Cookie) {
 	c.authMu.Unlock()
 
 	if snapshot != nil {
-		c.OnTokenUpdate(*snapshot)
+		onTokenUpdate(*snapshot)
 	}
 }
 
@@ -944,7 +945,7 @@ func (c *Client) absorbResponseCookies(cookies []*http.Cookie) {
 // headers, but changing them alone does not require persisting TokenState.
 func isVolatileCookie(name string) bool {
 	switch name {
-	case "OTZ", "NID", "AEC", "SOCS", "1P_JAR", "CONSENT":
+	case "OTZ", "NID", "AEC", "1P_JAR":
 		return true
 	default:
 		return false
@@ -1072,9 +1073,10 @@ func sapisidAuthHeader(sapisid, origin string, now time.Time) string {
 }
 
 func (c *Client) notifyTokenUpdate() {
-	if c.OnTokenUpdate == nil {
+	onTokenUpdate := c.OnTokenUpdate
+	if onTokenUpdate == nil {
 		return
 	}
 
-	c.OnTokenUpdate(c.TokenState())
+	onTokenUpdate(c.TokenState())
 }

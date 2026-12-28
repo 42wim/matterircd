@@ -5,6 +5,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -592,15 +593,72 @@ func TestAbsorbResponseCookiesSelectiveHeadersAndVolatileSkip(t *testing.T) {
 	if got := reqAcc.Header.Get("Cookie"); !strings.Contains(got, "LSID=lsid-rotated-2") {
 		t.Fatalf("expected lazy accounts header rebuild to include new LSID, got %q", got)
 	}
+}
 
-	// 3. Mixed batch (volatile OTZ + critical __Secure-1PSIDTS) persists both.
+func TestAbsorbResponseCookiesMixedBatchAndConsentCookie(t *testing.T) {
+	var (
+		updates   atomic.Int32
+		lastState TokenState
+	)
+
+	c := newBenchCookieClient()
+	c.OnTokenUpdate = func(st TokenState) {
+		updates.Add(1)
+
+		lastState = st
+	}
+
+	// Mixed batch (volatile OTZ + critical __Secure-1PSIDTS) persists both.
 	c.absorbResponseCookies([]*http.Cookie{
 		testCookie("OTZ", "otz-new-3"),
 		testCookie("__Secure-1PSIDTS", "1psidts-rotated-3"),
 	})
 
-	if updates.Load() != 2 || lastState.Cookies["OTZ"] != "otz-new-3" || lastState.Cookies["__Secure-1PSIDTS"] != "1psidts-rotated-3" {
+	if updates.Load() != 1 || lastState.Cookies["OTZ"] != "otz-new-3" || lastState.Cookies["__Secure-1PSIDTS"] != "1psidts-rotated-3" {
 		t.Fatalf("expected mixed batch to persist both cookies: updates=%d cookies=%+v", updates.Load(), lastState.Cookies)
+	}
+
+	// EU consent cookie (SOCS) is not treated as volatile and triggers OnTokenUpdate.
+	c.absorbResponseCookies([]*http.Cookie{testCookie("SOCS", "socs-eu-1")})
+
+	if updates.Load() != 2 || lastState.Cookies["SOCS"] != "socs-eu-1" {
+		t.Fatalf("expected SOCS update to trigger OnTokenUpdate, updates=%d got=%q", updates.Load(), lastState.Cookies["SOCS"])
+	}
+}
+
+func TestApplyRotateCookieHeaderConcurrentLazyBuild(t *testing.T) {
+	c := newBenchCookieClient()
+	c.absorbResponseCookies([]*http.Cookie{testCookie("LSID", "lsid-concurrent")})
+
+	const workers = 8
+
+	var wg sync.WaitGroup
+
+	errCh := make(chan error, workers)
+
+	for range workers {
+		wg.Go(func() {
+			req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, rotateCookiesURL, http.NoBody)
+			if err != nil {
+				errCh <- err
+
+				return
+			}
+
+			c.applyRotateCookieHeader(req)
+
+			got := req.Header.Get("Cookie")
+			if !strings.Contains(got, "LSID=lsid-concurrent") || strings.Contains(got, "OTZ=") {
+				errCh <- errors.New("unexpected accounts Cookie header: " + got)
+			}
+		})
+	}
+
+	wg.Wait()
+	close(errCh)
+
+	for err := range errCh {
+		t.Fatal(err)
 	}
 }
 

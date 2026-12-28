@@ -219,6 +219,18 @@ func TestDrainResponseBodyBoundedAndZeroAlloc(t *testing.T) {
 	}
 }
 
+func TestSessionChunkReaderNilFallback(t *testing.T) {
+	reader := sessionChunkReader(nil, strings.NewReader("hello\n"))
+	if reader == nil {
+		t.Fatal("expected non-nil reader for nil session")
+	}
+
+	line, err := reader.ReadString('\n')
+	if err != nil || line != "hello\n" {
+		t.Fatalf("unexpected fallback read: line=%q err=%v", line, err)
+	}
+}
+
 func BenchmarkConsumeWebChannelChunksPooled(b *testing.B) {
 	c := New(Credentials{})
 	sess := &webChannelSession{}
@@ -249,6 +261,16 @@ func BenchmarkConsumeWebChannelChunksIdleGC(b *testing.B) {
 	stream := fmt.Sprintf("%d\n%s", len(payload), payload)
 
 	var sr strings.Reader
+
+	// Warm the session's one-time 64 KiB reader so iterations measure steady-state polls.
+	var warmStats webChannelPollStats
+
+	sr.Reset(stream)
+
+	_, err := c.consumeWebChannelChunks(b.Context(), sess, &sr, &warmStats)
+	if err != nil {
+		b.Fatal(err)
+	}
 
 	b.ReportAllocs()
 	b.ResetTimer()

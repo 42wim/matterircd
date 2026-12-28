@@ -355,13 +355,16 @@ func (g *GoogleChat) handleTokenUpdate(tokenFile string, state googlechatclient.
 	}
 
 	g.stopTokenSaveTimerLocked()
-	g.hasPendingTokenState = false
-	g.pendingTokenState = googlechatclient.TokenState{}
 
 	saveErr := saveTokenState(tokenFile, state)
 	if saveErr == nil {
 		g.lastSavedTokenState = cloneTokenState(state)
 		g.hasSavedTokenState = true
+		g.hasPendingTokenState = false
+		g.pendingTokenState = googlechatclient.TokenState{}
+	} else {
+		g.pendingTokenState = cloneTokenState(state)
+		g.hasPendingTokenState = true
 	}
 
 	g.tokenSaveMu.Unlock()
@@ -381,14 +384,14 @@ func (g *GoogleChat) flushDebouncedTokenSave(gen uint64) {
 
 	path := g.tokenSaveFile
 	state := g.pendingTokenState
-	g.hasPendingTokenState = false
-	g.pendingTokenState = googlechatclient.TokenState{}
 	g.tokenSaveTimer = nil
 
 	saveErr := saveTokenState(path, state)
 	if saveErr == nil {
 		g.lastSavedTokenState = cloneTokenState(state)
 		g.hasSavedTokenState = true
+		g.hasPendingTokenState = false
+		g.pendingTokenState = googlechatclient.TokenState{}
 	}
 
 	g.tokenSaveMu.Unlock()
@@ -445,7 +448,7 @@ func tokenStateMetaChanged(prev, next googlechatclient.TokenState) bool {
 func isRollingCookie(name string) bool {
 	switch name {
 	case "OTZ", "SIDCC", "__Secure-1PSIDCC", "__Secure-3PSIDCC",
-		"NID", "AEC", "SOCS", "1P_JAR", "CONSENT":
+		"NID", "AEC", "1P_JAR":
 		return true
 	default:
 		return false

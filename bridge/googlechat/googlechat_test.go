@@ -1245,6 +1245,92 @@ func TestGoogleChatTokenSaveSkipsFlushOnAuthExpiredLogout(t *testing.T) {
 	g.tokenSaveMu.Unlock()
 }
 
+func TestGoogleChatTokenSaveRevertCancelsTimerAndFailedSaveRetriesOnLogout(t *testing.T) {
+	tokenPath := filepath.Join(t.TempDir(), "gchat-tokens.json")
+	cfg := loadTestGoogleChatConfig(t, fmt.Sprintf("[googlechat]\nTokenSaveFile = %q\n", tokenPath))
+
+	g := &GoogleChat{
+		cfg:               cfg,
+		ctx:               t.Context(),
+		done:              make(chan struct{}),
+		tokenSaveDebounce: 10 * time.Minute,
+	}
+	gc := g.buildClient(cfg.Current(), bridge.Credentials{}, nil, nil, nil)
+	g.gc = gc
+	_ = gc.Logout(t.Context())
+
+	initial := googlechatclient.TokenState{
+		Cookies: map[string]string{
+			"SID":              "sid-1",
+			"__Secure-1PSIDTS": "ts-1",
+			"__Secure-1PSIDCC": "cc-1",
+		},
+	}
+	gc.OnTokenUpdate(initial)
+
+	err := os.Remove(tokenPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Rolling update arms timer; reverting back to lastSavedTokenState cancels timer without writing.
+	rolling := cloneTokenState(initial)
+	rolling.Cookies["__Secure-1PSIDCC"] = "cc-2"
+	gc.OnTokenUpdate(rolling)
+
+	g.tokenSaveMu.Lock()
+	assert.NotNil(t, g.tokenSaveTimer)
+	assert.True(t, g.hasPendingTokenState)
+	g.tokenSaveMu.Unlock()
+
+	gc.OnTokenUpdate(cloneTokenState(initial))
+
+	g.tokenSaveMu.Lock()
+	assert.Nil(t, g.tokenSaveTimer)
+	assert.False(t, g.hasPendingTokenState)
+	g.tokenSaveMu.Unlock()
+
+	_, statErr := os.Stat(tokenPath)
+	assert.True(t, os.IsNotExist(statErr))
+
+	// 2. Transient saveTokenState failure retains pendingTokenState so clean Logout retries once.
+	err = os.Mkdir(tokenPath, 0o700)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	err = os.WriteFile(filepath.Join(tokenPath, "blocker"), []byte("x"), 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	urgent := cloneTokenState(initial)
+	urgent.Cookies["__Secure-1PSIDTS"] = "ts-rotated-after-failure"
+	gc.OnTokenUpdate(urgent)
+
+	g.tokenSaveMu.Lock()
+	assert.True(t, g.hasPendingTokenState)
+	g.tokenSaveMu.Unlock()
+
+	// Remove the directory obstacle before Logout so the final flush succeeds.
+	err = os.RemoveAll(tokenPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	err = g.Logout(t.Context())
+	if err != nil {
+		t.Fatalf("Logout failed: %v", err)
+	}
+
+	saved, err := loadTokenState(tokenPath)
+	if err != nil {
+		t.Fatalf("expected Logout to retry and persist failed urgent state, got %v", err)
+	}
+
+	assert.Equal(t, "ts-rotated-after-failure", saved.Cookies["__Secure-1PSIDTS"])
+}
+
 func TestGoogleChatDeleteAndEditCacheHygiene(t *testing.T) {
 	cfg := loadTestGoogleChatConfig(t, "[googlechat]\nDisableShowOwnModified = true\n")
 	evCh := make(chan *bridge.Event, 8)

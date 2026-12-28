@@ -804,7 +804,9 @@ func drainResponseBody(r io.Reader, maxBytes int64, buf []byte) {
 		}
 
 		n, err := r.Read(p)
-		rem -= int64(n)
+		if n > 0 {
+			rem -= int64(n)
+		}
 
 		if err != nil {
 			return
