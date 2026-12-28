@@ -3,6 +3,7 @@
 package signal
 
 import (
+	"errors"
 	"fmt"
 	"slices"
 	"strconv"
@@ -90,6 +91,12 @@ func (s *Signal) handleConnected() {
 }
 
 func (s *Signal) handleDisconnected(err error) {
+	if errors.Is(err, signalclient.ErrAuthExpired) {
+		s.handleAuthExpired(err)
+
+		return
+	}
+
 	if s.isClientConnected() {
 		return
 	}
@@ -615,8 +622,8 @@ func (s *Signal) applyExpiryToCaches(msgID string, expiresAt time.Time) {
 
 	if s.msgMetaCache != nil {
 		if meta, ok := s.msgMetaCache.Peek(msgID); ok {
-			if meta.expiresAt.IsZero() || expiresAt.Before(meta.expiresAt) {
-				meta.expiresAt = expiresAt
+			if next := minExpiry(meta.expiresAt, expiresAt); !next.Equal(meta.expiresAt) {
+				meta.expiresAt = next
 				s.msgMetaCache.Add(msgID, meta)
 			}
 		}
@@ -624,8 +631,8 @@ func (s *Signal) applyExpiryToCaches(msgID string, expiresAt time.Time) {
 
 	if s.msgLastSentCache != nil {
 		if prev, ok := s.msgLastSentCache.Peek(msgID); ok {
-			if prev.expiresAt.IsZero() || expiresAt.Before(prev.expiresAt) {
-				prev.expiresAt = expiresAt
+			if next := minExpiry(prev.expiresAt, expiresAt); !next.Equal(prev.expiresAt) {
+				prev.expiresAt = next
 				s.msgLastSentCache.Add(msgID, prev)
 			}
 		}
@@ -748,6 +755,19 @@ func (s *Signal) resolveChatPostParentID(post *signalclient.ChatMessage, eventTy
 	return ""
 }
 
+func minExpiry(a, b time.Time) time.Time {
+	switch {
+	case a.IsZero():
+		return b
+	case b.IsZero():
+		return a
+	case b.Before(a):
+		return b
+	default:
+		return a
+	}
+}
+
 func (s *Signal) updatePostCachesForEvent(
 	post *signalclient.ChatMessage,
 	eventType, msgID string,
@@ -772,9 +792,8 @@ func (s *Signal) updatePostCachesForEvent(
 	}
 
 	if s.msgMetaCache != nil {
-		if existing, ok := s.msgMetaCache.Peek(msgID); ok && !existing.expiresAt.IsZero() &&
-			(expiresAt.IsZero() || existing.expiresAt.Before(expiresAt)) {
-			expiresAt = existing.expiresAt
+		if existing, ok := s.msgMetaCache.Peek(msgID); ok {
+			expiresAt = minExpiry(existing.expiresAt, expiresAt)
 		}
 
 		s.msgMetaCache.Add(msgID, msgMeta{
@@ -793,8 +812,8 @@ func (s *Signal) updatePostCachesForEvent(
 	if eventType == eventPostEdited && s.msgLastSentCache != nil {
 		if prev, ok := s.msgLastSentCache.Peek(msgID); ok {
 			s.msgLastSentCache.Add(msgID, lastSentEntry{
-				text:      rawText,
-				expiresAt: prev.expiresAt,
+				text:      formatLastSentText(rawText),
+				expiresAt: minExpiry(prev.expiresAt, expiresAt),
 			})
 		}
 	}

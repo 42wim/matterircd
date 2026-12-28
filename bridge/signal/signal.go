@@ -44,6 +44,7 @@ type Signal struct {
 	connected                atomic.Bool
 	loggedOut                atomic.Bool
 	authExpired              atomic.Bool
+	authExpiredErr           atomic.Pointer[error]
 	authNotified             atomic.Bool
 	initialLoginDone         atomic.Bool
 	initialClientConnectSeen atomic.Bool
@@ -219,7 +220,6 @@ func newWithLogin(
 		Password:   cred.Pass,
 		DeviceName: rc.Signal.DeviceName,
 	})
-	sc.ForceSyncOnReconnect = rc.Signal.ForceSyncOnReconnect
 	sc.OnConnect = func() {
 		s.handleWsConnect(sc, onWsConnect)
 	}
@@ -230,10 +230,6 @@ func newWithLogin(
 	setBridgeLogLevels := func(rc *config.RuntimeConfig) {
 		applyBridgeLogLevel(ourlog, rc)
 		bridge.ApplyClientLogLevels(logger, "signalclient", sc, rc, &rc.Signal.SharedConfig)
-
-		sc.Lock()
-		sc.ForceSyncOnReconnect = rc.Signal.ForceSyncOnReconnect
-		sc.Unlock()
 	}
 
 	setBridgeLogLevels(rc)
@@ -255,7 +251,7 @@ func newWithLogin(
 
 		_ = sc.Logout(ctx)
 
-		return nil, nil, signalclient.ErrAuthExpired
+		return nil, nil, s.storedAuthExpiredErr()
 	}
 
 	connected := sc.Connected()
@@ -271,7 +267,7 @@ func newWithLogin(
 	// Re-check after publishing initialLoginDone in case handleAuthExpired ran
 	// in the narrow window right before initialLoginDone became true.
 	if s.authExpired.Load() {
-		s.notifyAuthExpired(signalclient.ErrAuthExpired)
+		s.notifyAuthExpired(s.storedAuthExpiredErr())
 	}
 
 	s.goTracked(s.handleSignal)
@@ -452,13 +448,26 @@ func (s *Signal) Protocol() string {
 }
 
 func (s *Signal) handleAuthExpired(err error) {
+	if err == nil {
+		err = signalclient.ErrAuthExpired
+	}
+
+	s.authExpiredErr.CompareAndSwap(nil, &err)
 	s.authExpired.Store(true)
 	s.connected.Store(false)
 	s.attachmentStore().Purge()
 
 	if s.initialLoginDone.Load() {
-		s.notifyAuthExpired(err)
+		s.notifyAuthExpired(s.storedAuthExpiredErr())
 	}
+}
+
+func (s *Signal) storedAuthExpiredErr() error {
+	if ep := s.authExpiredErr.Load(); ep != nil && *ep != nil {
+		return *ep
+	}
+
+	return signalclient.ErrAuthExpired
 }
 
 func (s *Signal) notifyAuthExpired(err error) {
@@ -598,11 +607,19 @@ func (s *Signal) SharedConfig() *config.SharedConfig {
 }
 
 func (s *Signal) UpdateChannels(ctx context.Context) error {
-	if s.sc == nil {
-		return nil
+	if s.sc == nil || s.loggedOut.Load() || s.authExpired.Load() {
+		return errors.New("signal: not connected")
+	}
+
+	if ctx.Err() != nil {
+		return ctx.Err()
 	}
 
 	s.sc.SyncContacts(ctx)
+
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
 
 	renamed, changedUsers := s.rebuildNamesWithDiff()
 	s.emitRenamedChannels(renamed, "")
@@ -610,7 +627,7 @@ func (s *Signal) UpdateChannels(ctx context.Context) error {
 
 	s.sc.RefreshGroups(ctx)
 
-	return nil
+	return ctx.Err()
 }
 
 func (s *Signal) MsgUser(ctx context.Context, userID, text string) (string, error) {
@@ -1737,15 +1754,14 @@ func (s *Signal) GetPost(ctx context.Context, channelID, postID string) (*bridge
 		if cached.SenderACI != "" {
 			qp.Author = s.GetUser(ctx, cached.SenderACI)
 		}
+
+		if cached.Quote != nil && cached.Quote.Timestamp != 0 {
+			qp.ParentID = encodeSignalID(meta.convID, cached.Quote.AuthorACI, cached.Quote.Timestamp)
+		}
 	}
 
-	if qp.Text == "" {
-		if entry, found := s.history.get(meta.convID, qp.ID); found {
-			qp.Text = entry.text
-			if qp.Author == nil && entry.authorACI != "" {
-				qp.Author = s.GetUser(ctx, entry.authorACI)
-			}
-		}
+	if qp.Text == "" || qp.ParentID == "" {
+		s.fillQuotedPostFromHistory(ctx, meta.convID, qp)
 	}
 
 	if qp.Author == nil && meta.authorACI != "" {
@@ -1753,6 +1769,25 @@ func (s *Signal) GetPost(ctx context.Context, channelID, postID string) (*bridge
 	}
 
 	return qp, nil
+}
+
+func (s *Signal) fillQuotedPostFromHistory(ctx context.Context, convID string, qp *bridge.QuotedPost) {
+	entry, found := s.history.get(convID, qp.ID)
+	if !found {
+		return
+	}
+
+	if qp.Text == "" {
+		qp.Text = entry.text
+	}
+
+	if qp.Author == nil && entry.authorACI != "" {
+		qp.Author = s.GetUser(ctx, entry.authorACI)
+	}
+
+	if qp.ParentID == "" {
+		qp.ParentID = entry.parentID
+	}
 }
 
 func (s *Signal) ResolvePostID(_, rawID string) string {
@@ -1801,9 +1836,21 @@ func (s *Signal) GetDMUser(ctx context.Context, channelName string) *bridge.User
 	return s.GetUser(ctx, channelName)
 }
 
+func (s *Signal) isNonDMChannelTarget(channelName string) bool {
+	if channelName == "" || strings.HasPrefix(channelName, "#") || strings.HasPrefix(channelName, "&") {
+		return true
+	}
+
+	if s.sc != nil && s.sc.GetGroup(channelName) != nil {
+		return true
+	}
+
+	return s.channelIDByName(channelName) != ""
+}
+
 func (s *Signal) GetDMUserIDs(channelName string) (string, string, bool) {
 	me := s.GetMe()
-	if me == nil || channelName == "" {
+	if me == nil || me.User == "" || s.isNonDMChannelTarget(channelName) {
 		return "", "", false
 	}
 
@@ -1811,7 +1858,7 @@ func (s *Signal) GetDMUserIDs(channelName string) (string, string, bool) {
 }
 
 func (s *Signal) GetDMOtherUserID(channelName, myUserID string) (string, bool) {
-	if channelName == "" {
+	if s.isNonDMChannelTarget(channelName) {
 		return "", false
 	}
 

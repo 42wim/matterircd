@@ -5,6 +5,7 @@ package signal
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -2348,4 +2349,227 @@ func TestSignalRecordSentMessageAppliesGroupDisappearingTTL(t *testing.T) {
 	actSent, ok := lastSent.Peek(actID)
 	assert.True(t, ok)
 	assert.Equal(t, "*waves*", actSent.text)
+}
+
+func TestSignalPreLoginAuthExpiredPreservesCauseAndHandleDisconnectedGuard(t *testing.T) {
+	cfgPath := filepath.Join(t.TempDir(), "matterircd.toml")
+
+	err := os.WriteFile(cfgPath, []byte(""), 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := config.Load(cfgPath, pflag.NewFlagSet("test", pflag.ContinueOnError))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	causeErr := errors.New("device unlinked from primary phone")
+	wrappedErr := fmt.Errorf("%w: %w", signalclient.ErrAuthExpired, causeErr)
+
+	// Pre-login auth expiry must return the wrapped cause rather than bare ErrAuthExpired.
+	_, _, loginErr := newWithLogin(
+		t.Context(),
+		cfg,
+		bridge.Credentials{},
+		make(chan *bridge.Event, 4),
+		nil,
+		nil,
+		func(sc *signalclient.Client, _ context.Context) error {
+			sc.OnDisconnect(wrappedErr)
+
+			return nil
+		},
+	)
+	if !errors.Is(loginErr, signalclient.ErrAuthExpired) || !errors.Is(loginErr, causeErr) {
+		t.Fatalf("expected wrapped ErrAuthExpired + cause, got %v", loginErr)
+	}
+
+	// Live handleDisconnected must still handle ErrAuthExpired even if isClientConnected reports true.
+	var notifiedErr error
+
+	s := &Signal{
+		cfg: cfg,
+		ctx: t.Context(),
+		onWsDisconnect: func(e error) {
+			notifiedErr = e
+		},
+		clientConnectedFn: func() bool { return true },
+	}
+	s.initialLoginDone.Store(true)
+	s.connected.Store(true)
+
+	s.dispatchClientMessage(&signalclient.Message{
+		Type: signalclient.EventDisconnected,
+		Err:  wrappedErr,
+	})
+
+	assert.True(t, s.authExpired.Load())
+	assert.False(t, s.connected.Load())
+
+	if !errors.Is(notifiedErr, signalclient.ErrAuthExpired) || !errors.Is(notifiedErr, causeErr) || !errors.Is(notifiedErr, bridge.ErrAuthExpired) {
+		t.Fatalf("expected wrapped auth-expired notification with cause, got %v", notifiedErr)
+	}
+}
+
+func TestSignalUpdateChannelsReturnsErrorWhenDisconnectedOrCanceled(t *testing.T) {
+	nilBridge := &Signal{}
+
+	err := nilBridge.UpdateChannels(t.Context())
+	if err == nil {
+		t.Fatal("expected error when UpdateChannels called without client")
+	}
+
+	sc := signalclient.New(signalclient.Credentials{})
+	s := &Signal{
+		sc:            sc,
+		chanByID:      make(map[string]string),
+		idByChan:      make(map[string]string),
+		nickByACI:     make(map[string]string),
+		aciByNick:     make(map[string]string),
+		realByACI:     make(map[string]string),
+		fallbackNicks: make(map[string]string),
+	}
+
+	canceledCtx, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	err = s.UpdateChannels(canceledCtx)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+
+	err = s.UpdateChannels(t.Context())
+	if err != nil {
+		t.Fatalf("expected nil error on valid UpdateChannels, got %v", err)
+	}
+
+	s.authExpired.Store(true)
+
+	err = s.UpdateChannels(t.Context())
+	if err == nil {
+		t.Fatal("expected error when UpdateChannels called after authExpired")
+	}
+
+	s.authExpired.Store(false)
+	s.loggedOut.Store(true)
+
+	err = s.UpdateChannels(t.Context())
+	if err == nil {
+		t.Fatal("expected error when UpdateChannels called after loggedOut")
+	}
+}
+
+func TestSignalDMTargetGuardsGetPostParentIDAndEditExpiryTightening(t *testing.T) {
+	ownACI := "11111111-2222-3333-4444-555555555555"
+	aliceACI := "22222222-3333-4444-5555-666666666666"
+	sc := signalclient.New(signalclient.Credentials{})
+	sc.User = &signalclient.User{ACI: ownACI, ProfileName: "Me", Me: true}
+	sc.CacheUser(sc.User)
+	sc.CacheUser(&signalclient.User{ACI: aliceACI, ProfileName: "Alice"})
+	sc.CacheGroup(&signalclient.Group{ID: "grp-1", Title: "Ops", Members: []string{ownACI, aliceACI}})
+
+	metaCache, _ := lru.New[string, msgMeta](64)
+	lastSent, _ := lru.New[string, lastSentEntry](64)
+
+	s := &Signal{
+		sc:               sc,
+		ctx:              t.Context(),
+		msgMetaCache:     metaCache,
+		msgLastSentCache: lastSent,
+		history:          newHistoryStore(20),
+		chanByID:         make(map[string]string),
+		idByChan:         make(map[string]string),
+		nickByACI:        make(map[string]string),
+		aciByNick:        make(map[string]string),
+		realByACI:        make(map[string]string),
+		fallbackNicks:    make(map[string]string),
+	}
+	s.rebuildNames()
+
+	// GetDMUserIDs / GetDMOtherUserID reject empty, #channel, &service, group IDs, and group names.
+	for _, nonDM := range []string{"", "#ops", "&signal", "grp-1", "ops"} {
+		_, _, ok := s.GetDMUserIDs(nonDM)
+		assert.False(t, ok, "GetDMUserIDs should reject %q", nonDM)
+
+		_, ok = s.GetDMOtherUserID(nonDM, ownACI)
+		assert.False(t, ok, "GetDMOtherUserID should reject %q", nonDM)
+	}
+
+	u1, u2, ok := s.GetDMUserIDs(aliceACI)
+	assert.True(t, ok)
+	assert.Equal(t, ownACI, u1)
+	assert.Equal(t, aliceACI, u2)
+
+	other, ok := s.GetDMOtherUserID(aliceACI, ownACI)
+	assert.True(t, ok)
+	assert.Equal(t, aliceACI, other)
+
+	selfDM, ok := s.GetDMOtherUserID(ownACI, ownACI)
+	assert.True(t, ok)
+	assert.Equal(t, ownACI, selfDM)
+
+	// GetPost populates ParentID from signalclient cached Quote and from history fallback.
+	parentTS := uint64(time.Now().Add(-10 * time.Second).UnixMilli()) //nolint:gosec // Positive Unix ms timestamp.
+	replyTS := uint64(time.Now().Add(-5 * time.Second).UnixMilli())   //nolint:gosec // Positive Unix ms timestamp.
+	parentID := encodeSignalID("grp-1", aliceACI, parentTS)
+	replyID := encodeSignalID("grp-1", ownACI, replyTS)
+
+	sc.CacheMessage(&signalclient.ChatMessage{
+		Timestamp: replyTS,
+		ConvID:    "grp-1",
+		IsGroup:   true,
+		SenderACI: ownACI,
+		Text:      "reply body",
+		Quote:     &signalclient.Quote{Timestamp: parentTS, AuthorACI: aliceACI, Text: "parent"},
+	})
+
+	qp, err := s.GetPost(t.Context(), "grp-1", replyID)
+	if err != nil {
+		t.Fatalf("GetPost(cached) failed: %v", err)
+	}
+
+	assert.Equal(t, "reply body", qp.Text)
+	assert.Equal(t, parentID, qp.ParentID)
+
+	// History fallback populates ParentID when message is not in signalclient msgCache.
+	histTS := uint64(time.Now().Add(-3 * time.Second).UnixMilli()) //nolint:gosec // Positive Unix ms timestamp.
+	histID := s.recordSentMessage("grp-1", true, histTS, "history reply", parentID)
+
+	qpHist, err := s.GetPost(t.Context(), "grp-1", histID)
+	if err != nil {
+		t.Fatalf("GetPost(history) failed: %v", err)
+	}
+
+	assert.Equal(t, "history reply", qpHist.Text)
+	assert.Equal(t, parentID, qpHist.ParentID)
+
+	// Edit event tightens msgLastSentCache expiresAt without extending an earlier TTL.
+	initialExp := time.Now().Add(10 * time.Minute)
+	tighterExp := time.Now().Add(2 * time.Minute)
+	laterExp := time.Now().Add(20 * time.Minute)
+
+	lastSent.Add(histID, lastSentEntry{text: "old", expiresAt: initialExp})
+	s.updatePostCachesForEvent(&signalclient.ChatMessage{
+		ConvID:    "grp-1",
+		IsGroup:   true,
+		SenderACI: ownACI,
+	}, eventPostEdited, histID, histTS, "\x01ACTION edited\x01", tighterExp)
+
+	gotSent, ok := lastSent.Peek(histID)
+	assert.True(t, ok)
+	assert.Equal(t, "*edited*", gotSent.text)
+	assert.Equal(t, tighterExp, gotSent.expiresAt)
+
+	// A later edit expiry does not extend the tighter TTL.
+	s.updatePostCachesForEvent(&signalclient.ChatMessage{
+		ConvID:    "grp-1",
+		IsGroup:   true,
+		SenderACI: ownACI,
+	}, eventPostEdited, histID, histTS, "edited again", laterExp)
+
+	gotSent, ok = lastSent.Peek(histID)
+	assert.True(t, ok)
+	assert.Equal(t, "edited again", gotSent.text)
+	assert.Equal(t, tighterExp, gotSent.expiresAt)
 }

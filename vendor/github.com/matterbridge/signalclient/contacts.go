@@ -37,6 +37,18 @@ func (c *Client) CacheUser(u *User) {
 	c.Users.mu.Lock()
 	defer c.Users.mu.Unlock()
 
+	if u.PNI != "" && u.PNI != u.ACI {
+		if stub := c.Users.users[u.PNI]; stub != nil {
+			stubCopy := *stub
+			stubCopy.ACI = u.ACI
+			stubCopy.PNI = u.PNI
+			mergedFromStub := mergeUser(&stubCopy, u)
+			u = &mergedFromStub
+
+			c.cleanupPNIStubAliasesLocked(u.PNI, stub)
+		}
+	}
+
 	existing, ok := c.Users.users[u.ACI]
 	if ok && existing != nil {
 		merged := mergeUser(existing, u)
@@ -49,6 +61,69 @@ func (c *Client) CacheUser(u *User) {
 	cp := *u
 	c.Users.users[u.ACI] = &cp
 	c.indexUserAliasesLocked(&cp)
+}
+
+// promotePNIToACI migrates any cached PNI stub to its canonical ACI entry,
+// merging metadata without leaving a duplicate PNI key that would shadow pniToACI.
+func (c *Client) promotePNIToACI(pni, aci string) bool {
+	if c == nil || c.Users == nil || pni == "" || aci == "" || pni == aci {
+		return false
+	}
+
+	c.Users.mu.Lock()
+	defer c.Users.mu.Unlock()
+
+	stub := c.Users.users[pni]
+	existing := c.Users.users[aci]
+
+	if stub == nil && existing == nil {
+		return false
+	}
+
+	if stub == nil && existing.PNI == pni && c.Users.pniToACI[pni] == aci {
+		return false
+	}
+
+	var merged User
+	if existing != nil {
+		merged = *existing
+	}
+
+	if stub != nil {
+		stubCopy := *stub
+		stubCopy.ACI = aci
+		stubCopy.PNI = pni
+		merged = mergeUser(&stubCopy, &merged)
+
+		c.cleanupPNIStubAliasesLocked(pni, stub)
+	}
+
+	merged.ACI = aci
+	merged.PNI = pni
+	c.Users.users[aci] = &merged
+	c.indexUserAliasesLocked(&merged)
+
+	return true
+}
+
+func (c *Client) cleanupPNIStubAliasesLocked(pni string, stub *User) {
+	delete(c.Users.users, pni)
+	delete(c.Users.profileCacheUntil, pni)
+
+	if stub == nil {
+		return
+	}
+
+	if stub.PhoneNumber != "" && c.Users.phoneToACI[stub.PhoneNumber] == pni {
+		delete(c.Users.phoneToACI, stub.PhoneNumber)
+	}
+
+	if stub.Username != "" {
+		key := strings.ToLower(stub.Username)
+		if c.Users.usernameToID[key] == pni {
+			delete(c.Users.usernameToID, key)
+		}
+	}
 }
 
 func mergeUser(existing, incoming *User) User {

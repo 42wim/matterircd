@@ -248,6 +248,17 @@ func (c *Client) Login(ctx context.Context) error {
 		return err
 	}
 
+	// Reload DeviceData after holding the exclusive session lock so a concurrent
+	// Link cannot have replaced keys between initial discovery and lock acquisition.
+	device, err = c.loadDeviceByACI(ctx, container, device.ACI)
+	if err != nil {
+		_ = rawDB.Close()
+
+		lock.Release()
+
+		return err
+	}
+
 	err = verifyDevicePassword(ctx, rawDB, device.ACI.String(), c.cred.Password)
 	if err != nil {
 		_ = rawDB.Close()

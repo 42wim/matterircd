@@ -46,11 +46,7 @@ func (c *Client) handleSignalEvent(evt events.SignalEvent) bool {
 			c.emit(&Message{Type: EventContactUpdate})
 		}
 	case *events.ACIFound:
-		if u := c.GetUser(e.PNI.UUID.String()); u != nil {
-			u.ACI = e.ACI.UUID.String()
-			u.PNI = e.PNI.UUID.String()
-			c.CacheUser(u)
-		}
+		c.handleACIFound(e)
 	case *events.DecryptionError:
 		c.emit(&Message{
 			Type:   EventDecryptionError,
@@ -85,6 +81,16 @@ func (c *Client) handleSignalEvent(evt events.SignalEvent) bool {
 	}
 
 	return true
+}
+
+func (c *Client) handleACIFound(e *events.ACIFound) {
+	if e == nil || e.PNI.UUID == uuid.Nil || e.ACI.UUID == uuid.Nil {
+		return
+	}
+
+	if c.promotePNIToACI(e.PNI.UUID.String(), e.ACI.UUID.String()) {
+		c.emit(&Message{Type: EventContactUpdate})
+	}
 }
 
 func (c *Client) handleDeleteForMe(e *events.DeleteForMe) {
