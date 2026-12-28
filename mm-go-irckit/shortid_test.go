@@ -509,12 +509,7 @@ func BenchmarkShortenThreadIDMem4096(b *testing.B) {
 
 func BenchmarkShortenThreadIDWithBoltDB(b *testing.B) {
 	dbPath := filepath.Join(b.TempDir(), "shortid_bench.db")
-
-	db, err := bolt.Open(dbPath, 0o600, nil)
-	if err != nil {
-		b.Fatal(err)
-	}
-	defer db.Close()
+	db := openTestBoltDB(b, dbPath)
 
 	br := &replayTestBridge{protocol: serviceMattermost}
 	u := &User{UserInfo: &bridge.UserInfo{Nick: "bench"}, UserBridge: &UserBridge{}}
@@ -540,14 +535,9 @@ func BenchmarkShortenThreadIDWithBoltDB(b *testing.B) {
 
 func BenchmarkPruneSeenChannelBucketUnderLimit(b *testing.B) {
 	dbPath := filepath.Join(b.TempDir(), "prune_bench.db")
+	db := openTestBoltDB(b, dbPath)
 
-	db, err := bolt.Open(dbPath, 0o600, nil)
-	if err != nil {
-		b.Fatal(err)
-	}
-	defer db.Close()
-
-	err = db.Update(func(tx *bolt.Tx) error {
+	err := db.Update(func(tx *bolt.Tx) error {
 		bkt, err2 := tx.CreateBucketIfNotExists([]byte("ch1"))
 		if err2 != nil {
 			return err2
