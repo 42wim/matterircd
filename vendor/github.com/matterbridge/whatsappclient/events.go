@@ -329,18 +329,7 @@ func (c *Client) handleDeleteForMeEvent(evt *events.DeleteForMe) {
 
 	isSelfNote := !isGroup && chatJID.String() == me.JID
 
-	targetAuthorJID := me.JID
-
-	if !evt.IsFromMe {
-		if !evt.SenderJID.IsEmpty() {
-			resolved, _ := c.resolveCanonicalJID(ctx, evt.SenderJID, types.EmptyJID)
-			if !resolved.IsEmpty() {
-				targetAuthorJID = resolved.String()
-			}
-		} else if !isGroup {
-			targetAuthorJID = chatJID.String()
-		}
-	}
+	targetAuthorJID := c.resolveDeleteForMeAuthor(ctx, evt, chatJID, me.JID, isGroup)
 
 	cacheKey := chatJID.String() + ":" + evt.MessageID
 	c.msgCache.Remove(cacheKey)
@@ -364,6 +353,23 @@ func (c *Client) handleDeleteForMeEvent(evt *events.DeleteForMe) {
 		UserID:  post.SenderJID,
 		IsGroup: post.IsGroup,
 	})
+}
+
+func (c *Client) resolveDeleteForMeAuthor(ctx context.Context, evt *events.DeleteForMe, chatJID types.JID, meJID string, isGroup bool) string {
+	if evt.IsFromMe {
+		return meJID
+	}
+
+	if !evt.SenderJID.IsEmpty() {
+		resolved, _ := c.resolveCanonicalJID(ctx, evt.SenderJID, types.EmptyJID)
+		if !resolved.IsEmpty() {
+			return resolved.String()
+		}
+	} else if !isGroup {
+		return chatJID.String()
+	}
+
+	return c.cachedMessageAuthorJID(chatJID.String(), evt.MessageID)
 }
 
 func (c *Client) buildChatMessage(
@@ -657,13 +663,15 @@ func (c *Client) handleIncomingRevoke(
 		return
 	}
 
+	targetAuthorJID := c.resolveKeyAuthorJID(ctx, chatJID, senderJID, targetID, key.GetParticipant(), key.GetFromMe(), evt.Info.IsFromMe, evt.Info.IsGroup)
+
 	c.msgCache.Remove(cacheKey)
 	c.authorCache.Remove(cacheKey)
 
 	post := &ChatMessage{
 		ID:              evt.Info.ID,
 		TargetID:        targetID,
-		TargetAuthorJID: c.resolveKeyAuthorJID(ctx, chatJID, senderJID, targetID, key.GetParticipant(), key.GetFromMe(), evt.Info.IsFromMe, evt.Info.IsGroup),
+		TargetAuthorJID: targetAuthorJID,
 		Timestamp:       safeUnixMilli(evt.Info.Timestamp),
 		ConvID:          chatJID.String(),
 		IsGroup:         evt.Info.IsGroup,

@@ -2112,6 +2112,7 @@ func TestWhatsAppUncachedRawJIDDMsAndDisappearingGroupSentTTL(t *testing.T) {
 		assert.True(t, w.IsDMChannelName(rawJID), rawJID)
 		assert.Equal(t, rawJID, w.GetChannelName(w.ctx, rawJID), rawJID)
 		assert.Equal(t, rawJID, w.GetChannelID(w.ctx, rawJID, ""), rawJID)
+		assert.Equal(t, rawJID, w.resolveTypingTarget(w.ctx, rawJID), rawJID)
 
 		ch, err := w.GetChannel(w.ctx, rawJID)
 		if err != nil {
@@ -2122,22 +2123,31 @@ func TestWhatsAppUncachedRawJIDDMsAndDisappearingGroupSentTTL(t *testing.T) {
 		assert.Equal(t, rawJID, ch.ID)
 	}
 
-	// Non-DM targets (#channels, @g.us groups, broadcasts) remain rejected.
-	for _, nonDM := range []string{"#secret", "#15559876543@s.whatsapp.net", "1203630001@g.us", "status@broadcast"} {
+	// Non-DM targets (#channels, &-channels, @g.us groups, broadcasts) remain rejected.
+	for _, nonDM := range []string{
+		"#secret",
+		"#15559876543@s.whatsapp.net",
+		"&15559876543@s.whatsapp.net",
+		"1203630001@g.us",
+		"status@broadcast",
+	} {
 		assert.False(t, w.IsDMChannelName(nonDM), nonDM)
 	}
 
-	_, _, ok := w.GetDMUserIDs("#secret")
-	assert.False(t, ok)
+	assert.Empty(t, w.GetChannelID(w.ctx, "&15559876543@s.whatsapp.net", ""))
 
-	_, _, ok = w.GetDMUserIDs("1203630001@g.us")
-	assert.False(t, ok)
+	_, err := w.GetChannel(w.ctx, "&15559876543@s.whatsapp.net")
+	if err == nil {
+		t.Fatal("expected GetChannel to reject &-prefixed target")
+	}
 
-	_, ok = w.GetDMOtherUserID("#secret", "me@s.whatsapp.net")
-	assert.False(t, ok)
+	for _, nonDM := range []string{"#secret", "secret", "&messages", "1203630001@g.us", "status@broadcast", "123@newsletter"} {
+		_, _, ok := w.GetDMUserIDs(nonDM)
+		assert.False(t, ok, nonDM)
 
-	_, ok = w.GetDMOtherUserID("1203630001@g.us", "me@s.whatsapp.net")
-	assert.False(t, ok)
+		_, ok = w.GetDMOtherUserID(nonDM, "me@s.whatsapp.net")
+		assert.False(t, ok, nonDM)
+	}
 
 	// Outbound recordSentMessage in a disappearing group inherits Group.DisappearingTimer.
 	sentID := w.recordSentMessage(&whatsappclient.ChatMessage{
@@ -2155,4 +2165,46 @@ func TestWhatsAppUncachedRawJIDDMsAndDisappearingGroupSentTTL(t *testing.T) {
 	assert.False(t, histEntry.expiresAt.IsZero())
 	assert.Equal(t, "WA-DIS-OUT-1", histEntry.waMsgID)
 	assert.True(t, histEntry.isGroup)
+
+	// GetDMUserIDs returns false when unauthenticated / logged out (me.User == "").
+	w.wc = nil
+	_, _, ok = w.GetDMUserIDs("15559876543@s.whatsapp.net")
+	assert.False(t, ok)
+}
+
+func TestWhatsAppResolvePostMetaGroupFallbackAndLocalDeleteTombstone(t *testing.T) {
+	w, wc := newTestWhatsApp(t)
+
+	groupID := "1203630002@g.us"
+	wc.Users.SetGroup(&whatsappclient.Group{
+		ID:      groupID,
+		Title:   "Ops",
+		Members: []string{"me@s.whatsapp.net"},
+	})
+	w.rebuildNames()
+
+	msgID := w.recordSentMessage(&whatsappclient.ChatMessage{
+		ID:        "WA-GRP-EVICT-1",
+		ConvID:    groupID,
+		IsGroup:   true,
+		SenderJID: "me@s.whatsapp.net",
+		Timestamp: time.Now().UnixMilli(),
+	}, groupID, true, "group note", "")
+
+	w.msgMetaCache.Remove(msgID)
+
+	meta, ok := w.resolvePostMeta(msgID)
+	assert.True(t, ok)
+	assert.True(t, meta.isGroup)
+	assert.Equal(t, groupID, meta.convID)
+	assert.Equal(t, "WA-GRP-EVICT-1", meta.waMsgID)
+	assert.True(t, w.msgMetaCache.Contains(msgID))
+
+	// Local deletion path (ModifyPost with empty text -> updateLocalHistory) must tombstone historyStore.
+	w.updateLocalHistory(meta, "(message deleted)", eventPostDeleted)
+
+	assert.False(t, w.msgMetaCache.Contains(msgID))
+
+	_, ok = w.resolvePostMeta(msgID)
+	assert.False(t, ok)
 }

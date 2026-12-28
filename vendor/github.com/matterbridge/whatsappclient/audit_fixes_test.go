@@ -643,3 +643,265 @@ func TestResolveKeyAuthorJIDAuthorCacheFallbackAndOutboundExpiration(t *testing.
 		t.Fatalf("expected resolveEditExpiration=600 from cached DM message, got %d", editExp)
 	}
 }
+
+func TestRefreshGroupInfoTighterCallerDeadlineAndTimeoutDeltaFallback(t *testing.T) {
+	c := New(Credentials{})
+	c.User = &User{JID: "15550000001@s.whatsapp.net", Me: true}
+	groupJID := types.NewJID("120363000888", types.GroupServer)
+
+	c.Users.SetGroup(&Group{
+		ID:      groupJID.String(),
+		Title:   "Ops",
+		Members: []string{c.User.JID},
+	})
+
+	var remaining time.Duration
+
+	c.getGroupInfoFunc = func(ctx context.Context, _ types.JID) (*types.GroupInfo, error) {
+		dl, ok := ctx.Deadline()
+		if !ok {
+			t.Error("expected deadline on refreshGroupInfo ctx")
+		}
+
+		remaining = time.Until(dl)
+
+		return nil, context.DeadlineExceeded
+	}
+
+	tightCtx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	defer cancel()
+
+	if got := c.refreshGroupInfo(tightCtx, groupJID); got != nil {
+		t.Fatalf("expected nil group on timeout error, got %+v", got)
+	}
+
+	if remaining <= 0 || remaining > 250*time.Millisecond {
+		t.Fatalf("expected tighter caller deadline preserved, got remaining=%s", remaining)
+	}
+
+	// handleGroupInfoEvent falls back to applyGroupInfoDelta when refreshGroupInfo times out.
+	c.handleGroupInfoEvent(&events.GroupInfo{
+		JID:       groupJID,
+		Ephemeral: &types.GroupEphemeral{IsEphemeral: true, DisappearingTimer: 7200},
+	})
+
+	updated := c.Users.GetGroup(groupJID.String())
+	if updated == nil || updated.DisappearingTimer != 7200 {
+		t.Fatalf("expected delta fallback DisappearingTimer=7200, got %+v", updated)
+	}
+}
+
+func TestRevokeAndDeleteForMeAuthorCacheFallback(t *testing.T) {
+	c := New(Credentials{})
+	c.User = &User{JID: "15550000001@s.whatsapp.net", Me: true}
+
+	groupJID := types.NewJID("120363000777", types.GroupServer)
+	adminJID := types.NewJID("15550000009", types.DefaultUserServer)
+	authorJID := "15550000002@s.whatsapp.net"
+
+	c.getGroupInfoFunc = func(_ context.Context, jid types.JID) (*types.GroupInfo, error) {
+		return &types.GroupInfo{
+			JID: jid,
+			Participants: []types.GroupParticipant{
+				{JID: adminJID, IsAdmin: true},
+			},
+		}, nil
+	}
+
+	revokeKey := groupJID.String() + ":MSG-REV-1"
+	c.cacheMessage(revokeKey, &ChatMessage{ID: "MSG-REV-1", ConvID: groupJID.String(), SenderJID: authorJID})
+	c.authorCache.Add(revokeKey, authorJID)
+
+	// Admin revoke omitting key.Participant resolves TargetAuthorJID before purging caches.
+	c.handleMessageEvent(&events.Message{
+		Info: types.MessageInfo{
+			MessageSource: types.MessageSource{Chat: groupJID, Sender: adminJID, IsGroup: true},
+			ID:            "REV-EVT-1",
+			Timestamp:     time.Now(),
+		},
+		Message: &waE2E.Message{
+			ProtocolMessage: &waE2E.ProtocolMessage{
+				Type: waE2E.ProtocolMessage_REVOKE.Enum(),
+				Key:  &waCommon.MessageKey{ID: new("MSG-REV-1"), FromMe: new(false)},
+			},
+		},
+	})
+
+	msgs := drainMessages(c.MessageChan)
+	if len(msgs) != 1 || msgs[0].Type != EventPostDeleted || msgs[0].Post == nil || msgs[0].Post.TargetAuthorJID != authorJID {
+		t.Fatalf("expected revoke TargetAuthorJID=%s from authorCache fallback, got %+v", authorJID, msgs)
+	}
+
+	if c.msgCache.Contains(revokeKey) || c.authorCache.Contains(revokeKey) {
+		t.Fatal("expected revoke to purge msgCache and authorCache after author resolution")
+	}
+
+	// DeleteForMe in a group with empty SenderJID recovers author from authorCache instead of me.JID.
+	dfmKey := groupJID.String() + ":MSG-DFM-1"
+	c.authorCache.Add(dfmKey, authorJID)
+	c.handleDeleteForMeEvent(&events.DeleteForMe{
+		ChatJID:   groupJID,
+		MessageID: "MSG-DFM-1",
+		IsFromMe:  false,
+		Timestamp: time.Now(),
+	})
+
+	msgs = drainMessages(c.MessageChan)
+	if len(msgs) != 1 || msgs[0].Type != EventPostDeleted || msgs[0].Post == nil || msgs[0].Post.TargetAuthorJID != authorJID {
+		t.Fatalf("expected DeleteForMe TargetAuthorJID=%s from authorCache, got %+v", authorJID, msgs)
+	}
+
+	if c.authorCache.Contains(dfmKey) {
+		t.Fatal("expected DeleteForMe to purge authorCache")
+	}
+}
+
+func TestResolveEditExpirationPrecedence(t *testing.T) {
+	c := New(Credentials{})
+	groupID := "120363000777@g.us"
+
+	// resolveEditExpiration prefers opts.Expiration > cached message TTL > current group timer.
+	c.Users.SetGroup(&Group{ID: groupID, Title: "Secret", DisappearingTimer: 86400})
+	c.cacheMessage(groupID+":MSG-ED-1", &ChatMessage{
+		ID:               "MSG-ED-1",
+		ConvID:           groupID,
+		Timestamp:        time.Now().UnixMilli(),
+		ExpiresInSeconds: 3600,
+	})
+
+	if got := c.resolveEditExpiration(groupID, true, "MSG-ED-1", SendOptions{Expiration: 900}); got != 900 {
+		t.Fatalf("expected explicit opts.Expiration=900, got %d", got)
+	}
+
+	if got := c.resolveEditExpiration(groupID, true, "MSG-ED-1", SendOptions{}); got != 3600 {
+		t.Fatalf("expected cached original ExpiresInSeconds=3600 over newer group timer, got %d", got)
+	}
+
+	if got := c.resolveEditExpiration(groupID, true, "MSG-ED-UNCACHED", SendOptions{}); got != 86400 {
+		t.Fatalf("expected fallback group DisappearingTimer=86400 for uncached message, got %d", got)
+	}
+}
+
+func TestLogoutPurgesWhoisNoResourceAndConcurrentWatchdogRace(t *testing.T) {
+	c := New(Credentials{})
+	alice := "15550000002@s.whatsapp.net"
+
+	c.CacheUser(&User{JID: alice, PushName: "Alice"})
+	c.Users.mu.Lock()
+	c.Users.avatarURL[alice] = "https://example.test/a.jpg"
+	c.Users.avatarCacheUntil[alice] = time.Now().Add(time.Minute)
+	c.Users.infoCacheUntil[alice] = time.Now().Add(time.Minute)
+	c.Users.presences[alice] = &Presence{Status: StatusOnline, VerifiedAt: time.Now().Unix()}
+	c.Users.mu.Unlock()
+
+	// Standalone UsersCache.Purge clears presences as well as contacts/avatar/info caches.
+	c.Users.Purge()
+
+	c.Users.mu.RLock()
+	remainingWhois := len(c.Users.users) + len(c.Users.avatarURL) + len(c.Users.avatarCacheUntil) +
+		len(c.Users.infoCacheUntil) + len(c.Users.presences)
+	c.Users.mu.RUnlock()
+
+	if remainingWhois != 0 {
+		t.Fatalf("expected UsersCache.Purge to clear all maps including presences, remaining=%d", remainingWhois)
+	}
+
+	// Logout with done == nil (no active wa/cancel) still purges all LRU and WHOIS caches.
+	c.CacheUser(&User{JID: alice, PushName: "Alice"})
+	c.msgCache.Add(alice+":M2", cachedChatMessage{post: &ChatMessage{ID: "M2"}})
+	c.Users.mu.Lock()
+	c.Users.avatarURL[alice] = "https://example.test/b.jpg"
+	c.Users.presences[alice] = &Presence{Status: StatusOnline, VerifiedAt: time.Now().Unix()}
+	c.Users.mu.Unlock()
+
+	err := c.Logout(t.Context())
+	if err != nil {
+		t.Fatalf("Logout(no resources) failed: %v", err)
+	}
+
+	if c.msgCache.Len() != 0 || len(c.Users.All()) != 0 {
+		t.Fatalf("expected no-resource Logout to purge caches: msg=%d users=%d", c.msgCache.Len(), len(c.Users.All()))
+	}
+
+	// Concurrent startWatchdogIfCurrent vs Logout must never race/panic on sync.WaitGroup.
+	for range 20 {
+		runConcurrentWatchdogLogout(t, c)
+	}
+}
+
+func runConcurrentWatchdogLogout(t *testing.T, c *Client) {
+	t.Helper()
+
+	loginCtx, cancel := context.WithCancel(t.Context())
+
+	c.Lock()
+	c.closing.Store(false)
+	c.Ctx = loginCtx
+	c.loginCancel = cancel
+	gen := c.sessionGen
+	c.Unlock()
+
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		_ = c.startWatchdogIfCurrent(gen, nil, 0, loginCtx)
+	})
+	wg.Go(func() {
+		_ = c.Logout(t.Context())
+	})
+	wg.Wait()
+}
+
+func TestLogoutBlocksInFlightWhoisCacheWriteback(t *testing.T) {
+	c := New(Credentials{})
+	alice := "15550000002@s.whatsapp.net"
+	loginCtx, cancel := context.WithCancel(t.Context())
+
+	c.Lock()
+	c.Ctx = loginCtx
+	c.loginCancel = cancel
+	c.Unlock()
+
+	avatarStarted := make(chan struct{})
+	infoStarted := make(chan struct{})
+	release := make(chan struct{})
+
+	c.fetchAvatarFunc = func(_ context.Context, _ types.JID) (*types.ProfilePictureInfo, error) {
+		close(avatarStarted)
+		<-release
+
+		return &types.ProfilePictureInfo{URL: "https://example.test/late.jpg"}, nil
+	}
+	c.fetchUserInfoFunc = func(_ context.Context, jids []types.JID) (map[types.JID]types.UserInfo, error) {
+		close(infoStarted)
+		<-release
+
+		return map[types.JID]types.UserInfo{jids[0]: {Status: "late about"}}, nil
+	}
+
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		_ = c.GetUserAvatarURL(t.Context(), alice)
+	})
+	wg.Go(func() {
+		_ = c.RefreshUserInfo(t.Context(), alice)
+	})
+
+	<-avatarStarted
+	<-infoStarted
+
+	err := c.Logout(t.Context())
+	if err != nil {
+		t.Fatalf("Logout returned error: %v", err)
+	}
+
+	close(release)
+	wg.Wait()
+
+	c.Users.mu.RLock()
+	leaked := len(c.Users.users) + len(c.Users.avatarURL) + len(c.Users.avatarCacheUntil) + len(c.Users.infoCacheUntil)
+	c.Users.mu.RUnlock()
+
+	if leaked != 0 {
+		t.Fatalf("expected post-Logout WHOIS writebacks to be suppressed, leaked=%d", leaked)
+	}
+}

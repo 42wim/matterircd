@@ -1859,7 +1859,7 @@ func (w *WhatsApp) GetDMUser(ctx context.Context, channelName string) *bridge.Us
 }
 
 func isWhatsAppUserJID(s string) bool {
-	if s == "" || strings.HasPrefix(s, "#") || strings.ContainsAny(s, " \t\r\n") {
+	if s == "" || strings.HasPrefix(s, "#") || strings.HasPrefix(s, "&") || strings.ContainsAny(s, " \t\r\n") {
 		return false
 	}
 
@@ -1873,17 +1873,26 @@ func isWhatsAppUserJID(s string) bool {
 		strings.EqualFold(domain, "bot")
 }
 
-func (w *WhatsApp) isGroupChannelTarget(channelName string) bool {
-	if strings.HasPrefix(channelName, "#") || strings.HasSuffix(strings.ToLower(channelName), "@g.us") {
+func (w *WhatsApp) isNonDMChannelTarget(channelName string) bool {
+	if channelName == "" || strings.HasPrefix(channelName, "#") || strings.HasPrefix(channelName, "&") {
 		return true
 	}
 
-	return w.wc != nil && w.wc.GetGroup(channelName) != nil
+	lower := strings.ToLower(channelName)
+	if strings.HasSuffix(lower, "@g.us") || strings.HasSuffix(lower, "@broadcast") || strings.HasSuffix(lower, "@newsletter") {
+		return true
+	}
+
+	if w.wc != nil && w.wc.GetGroup(channelName) != nil {
+		return true
+	}
+
+	return w.channelIDByName(channelName) != ""
 }
 
 func (w *WhatsApp) GetDMUserIDs(channelName string) (string, string, bool) {
 	me := w.GetMe()
-	if me == nil || channelName == "" || w.isGroupChannelTarget(channelName) {
+	if me == nil || me.User == "" || w.isNonDMChannelTarget(channelName) {
 		return "", "", false
 	}
 
@@ -1891,7 +1900,7 @@ func (w *WhatsApp) GetDMUserIDs(channelName string) (string, string, bool) {
 }
 
 func (w *WhatsApp) GetDMOtherUserID(channelName, myUserID string) (string, bool) {
-	if channelName == "" || w.isGroupChannelTarget(channelName) {
+	if w.isNonDMChannelTarget(channelName) {
 		return "", false
 	}
 
@@ -2071,6 +2080,10 @@ func (w *WhatsApp) resolveTypingTarget(ctx context.Context, target string) strin
 
 		if u := w.wc.GetUser(clean); u != nil && u.JID != "" {
 			return u.JID
+		}
+
+		if isWhatsAppUserJID(clean) {
+			return clean
 		}
 
 		return ""

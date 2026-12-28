@@ -259,9 +259,10 @@ func (c *Client) Login(ctx context.Context) error {
 		return errors.New("whatsappclient: StatePath must be configured")
 	}
 
-	c.RLock()
-	gen := c.sessionGen
-	c.RUnlock()
+	gen, err := c.waitForInFlightTeardown(ctx)
+	if err != nil {
+		return err
+	}
 
 	rawDB, container, err := c.openStore(ctx, c.cred.StatePath)
 	if err != nil {
@@ -362,18 +363,52 @@ func (c *Client) Login(ctx context.Context) error {
 	c.SyncContacts(loginCtx)
 	c.SyncGroups(loginCtx)
 
-	fatalErr := c.fatalSessionErr()
-	ctxErr := loginCtx.Err()
+	return c.startWatchdogIfCurrent(gen, wa, handlerID, loginCtx)
+}
 
-	if fatalErr != nil || ctxErr != nil {
-		c.teardownSession(wa, handlerID)
+func (c *Client) waitForInFlightTeardown(ctx context.Context) (uint64, error) {
+	c.RLock()
+	gen := c.sessionGen
+	inFlight := c.teardownDone
+	c.RUnlock()
 
-		return cmp.Or(fatalErr, ctxErr)
+	if inFlight == nil {
+		return gen, nil
 	}
 
-	c.wg.Go(func() {
+	select {
+	case <-inFlight:
+	case <-ctx.Done():
+		return 0, ctx.Err()
+	}
+
+	c.RLock()
+	gen = c.sessionGen
+	c.RUnlock()
+
+	return gen, nil
+}
+
+func (c *Client) startWatchdogIfCurrent(gen uint64, wa *whatsmeow.Client, handlerID uint32, loginCtx context.Context) error {
+	c.Lock()
+
+	stillCurrent := c.sessionGen == gen && c.wa == wa && !c.closing.Load() && c.fatalSessionErr() == nil && loginCtx.Err() == nil
+	if stillCurrent {
+		c.wg.Add(1)
+	}
+	c.Unlock()
+
+	if !stillCurrent {
+		c.teardownSession(wa, handlerID)
+
+		return cmp.Or(c.fatalSessionErr(), loginCtx.Err(), context.Canceled)
+	}
+
+	go func() {
+		defer c.wg.Done()
+
 		c.runSuspendWatchdog(loginCtx, wa)
-	})
+	}()
 
 	return nil
 }
@@ -523,13 +558,18 @@ func (c *Client) releaseSessionResources(res sessionResources) {
 	}
 
 	c.wg.Wait()
-	c.purgeSessionCaches()
 
 	c.Lock()
-	if c.wa == nil {
+
+	noActiveSession := c.wa == nil
+	if noActiveSession {
 		c.connected.Store(false)
 	}
 	c.Unlock()
+
+	if noActiveSession {
+		c.purgeSessionCaches()
+	}
 
 	if res.rawDB != nil {
 		_ = res.rawDB.Close()

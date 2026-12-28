@@ -532,15 +532,15 @@ func (c *Client) resolveOutboundExpiration(convID string, isGroup bool, opts Sen
 }
 
 func (c *Client) resolveEditExpiration(convID string, isGroup bool, targetMsgID string, opts SendOptions) uint32 {
-	if exp := c.resolveOutboundExpiration(convID, isGroup, opts); exp > 0 {
-		return exp
+	if opts.Expiration > 0 {
+		return opts.Expiration
 	}
 
 	if cached := c.GetCachedMessage(convID, targetMsgID); cached != nil && cached.ExpiresInSeconds > 0 {
 		return cached.ExpiresInSeconds
 	}
 
-	return 0
+	return c.resolveOutboundExpiration(convID, isGroup, opts)
 }
 
 func buildOutboundTextPayload(text string, isGroup bool, opts SendOptions, expiration uint32) *waE2E.Message {

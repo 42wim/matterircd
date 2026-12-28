@@ -142,7 +142,7 @@ func cloneUser(u *User) *User {
 	return &cp
 }
 
-// Purge clears all cached contacts, groups, aliases, and profile metadata.
+// Purge clears all cached contacts, groups, aliases, profile metadata, and presences.
 func (uc *UsersCache) Purge() {
 	if uc == nil {
 		return
@@ -156,6 +156,9 @@ func (uc *UsersCache) Purge() {
 	clear(uc.avatarURL)
 	clear(uc.avatarCacheUntil)
 	clear(uc.infoCacheUntil)
+	clear(uc.presences)
+	clear(uc.presenceSubUntil)
+	clear(uc.presenceSubGen)
 	uc.mu.Unlock()
 }
 
