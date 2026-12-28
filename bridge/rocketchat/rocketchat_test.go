@@ -2434,16 +2434,33 @@ func TestRocketChatDisconnectHandlerGatesStartupAndAuthExpired(t *testing.T) {
 	assert.False(t, r.authExpired.Load())
 	assert.True(t, r.connected.Load())
 
-	// ErrAuthExpired before Ready() still marks authExpired, clears connected, and notifies caller.
+	// ErrAuthExpired before initialLoginDone marks authExpired and clears connected
+	// without invoking onDisconnect (New() returns the error directly).
+	h(rocketchatclient.ErrAuthExpired)
+	assert.True(t, r.authExpired.Load())
+	assert.False(t, r.connected.Load())
+	assert.Empty(t, gotErrs)
+
+	if !errors.Is(r.storedAuthExpiredErr(), bridge.ErrAuthExpired) {
+		t.Fatalf("expected stored bridge.ErrAuthExpired, got %v", r.storedAuthExpiredErr())
+	}
+
+	// ErrAuthExpired after initialLoginDone (even before Ready()) notifies caller once.
+	r.authExpired.Store(false)
+	r.authExpiredErr = nil
+	r.connected.Store(true)
+	r.initialLoginDone.Store(true)
+
+	h(rocketchatclient.ErrAuthExpired)
 	h(rocketchatclient.ErrAuthExpired)
 	assert.True(t, r.authExpired.Load())
 	assert.False(t, r.connected.Load())
 
 	if len(gotErrs) != 1 || !errors.Is(gotErrs[0], bridge.ErrAuthExpired) {
-		t.Fatalf("expected wrapped bridge.ErrAuthExpired, got %v", gotErrs)
+		t.Fatalf("expected 1 wrapped bridge.ErrAuthExpired, got %v", gotErrs)
 	}
 
-	// Non-auth disconnect after Ready() is forwarded.
+	// Non-auth disconnect after initialLoginDone + Ready() is forwarded.
 	r.authExpired.Store(false)
 	r.connected.Store(true)
 	r.ready.Store(true)
@@ -3099,4 +3116,361 @@ func TestRocketChatLogoutCancelsInFlightTypingAndPurgesClientCacheAfterWorkers(t
 	assert.Less(t, time.Since(start), 2*time.Second, "Logout should cancel in-flight SendTyping promptly")
 	assert.True(t, workerDone.Load(), "expected Logout to await heavy reconnect worker")
 	assert.Empty(t, rc.rc.Rooms(), "expected rc.Logout() cache purge to run after bridge workers exited")
+}
+
+func TestRocketChatAuthExpiredGatesLifecycleAndReconnect(t *testing.T) {
+	rc, evCh, _ := newTestBridge(t, "EnableTyping = true\n[rocketchat]\nForceSyncOnReconnect = true\n", nil)
+
+	var (
+		disconnectCalls atomic.Int32
+		reconnectSynced atomic.Bool
+	)
+
+	rc.onConnect = func() {
+		reconnectSynced.Store(true)
+	}
+
+	// Simulate auth expiring during startup before initialLoginDone is published.
+	rc.initialLoginDone.Store(false)
+
+	cause := errors.Join(rocketchatclient.ErrAuthExpired, errors.New("token revoked"))
+	h := rc.disconnectHandler([]func(error){func(error) {
+		disconnectCalls.Add(1)
+	}})
+	h(cause)
+
+	assert.Equal(t, int32(0), disconnectCalls.Load(), "startup ErrAuthExpired must not double-notify before New returns")
+
+	storedErr := rc.storedAuthExpiredErr()
+	if !errors.Is(storedErr, bridge.ErrAuthExpired) {
+		t.Fatalf("expected stored bridge.ErrAuthExpired, got %v", storedErr)
+	}
+
+	assert.Contains(t, storedErr.Error(), "token revoked")
+
+	for len(evCh) > 0 {
+		<-evCh
+	}
+
+	// Auth-expired bridge must suppress lifecycle callbacks, reconnect sync, user updates, and typing.
+	rc.OnUsersLoaded()
+	rc.OnReconnect(20 * time.Minute)
+	rc.runHeavyReconnect()
+	rc.OnUserUpdate(&rocketchatclient.User{ID: testUserAliceID, Username: "alice2", Name: "Alice Two"})
+	rc.SendTyping(t.Context(), "#general")
+	rc.wg.Wait()
+
+	assert.False(t, reconnectSynced.Load(), "authExpired must suppress runHeavyReconnect onConnect")
+	assert.Empty(t, evCh, "authExpired must suppress events")
+}
+
+func TestRocketChatMemberEventCreateAt(t *testing.T) {
+	rc, evCh, _ := newTestBridge(t, "", nil)
+
+	for len(evCh) > 0 {
+		<-evCh
+	}
+
+	joinTS := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
+	rc.OnMember(&rocketchatclient.MemberEvent{
+		RoomID:    testGenRoomID,
+		UserID:    testUserAliceID,
+		Username:  testUserAlice,
+		Sender:    testUserMeID,
+		Action:    "join",
+		Timestamp: joinTS,
+	})
+
+	ev := <-evCh
+
+	addEv, ok := ev.Data.(*bridge.ChannelAddEvent)
+	if !ok {
+		t.Fatalf("expected ChannelAddEvent, got %T", ev.Data)
+	}
+
+	assert.Equal(t, joinTS.UnixMilli(), addEv.CreateAt)
+
+	before := time.Now().UnixMilli()
+
+	rc.OnMember(&rocketchatclient.MemberEvent{
+		RoomID:   testGenRoomID,
+		UserID:   testUserAliceID,
+		Username: testUserAlice,
+		Action:   "leave",
+	})
+
+	ev = <-evCh
+
+	remEv, ok := ev.Data.(*bridge.ChannelRemoveEvent)
+	if !ok {
+		t.Fatalf("expected ChannelRemoveEvent, got %T", ev.Data)
+	}
+
+	assert.GreaterOrEqual(t, remEv.CreateAt, before)
+}
+
+func TestRocketChatSendTypingBoundedByRoomID(t *testing.T) {
+	rc, _, _ := newTestBridge(t, "EnableTyping = true\n", nil)
+
+	rc.msgRoomCache.Add("post1_12345678901", testGenRoomID)
+	rc.msgRoomCache.Add("post2_12345678901", testGenRoomID)
+
+	// Unknown targets and explicit #<dmRoomID> must not populate lastTypingSent.
+	rc.SendTyping(t.Context(), "#does-not-exist")
+	rc.SendTyping(t.Context(), "@@unknownPost123456")
+	rc.SendTyping(t.Context(), "#"+testDMRoomID)
+	rc.wg.Wait()
+
+	rc.typingMu.Lock()
+	assert.Zero(t, rc.lastTypingSent.Len())
+	rc.typingMu.Unlock()
+
+	// Multiple @@<postID> threads in the same room share one roomID debounce entry.
+	rc.SendTyping(t.Context(), "@@post1_12345678901")
+	rc.SendTyping(t.Context(), "@@post2_12345678901")
+	rc.wg.Wait()
+
+	rc.typingMu.Lock()
+	assert.Equal(t, 1, rc.lastTypingSent.Len())
+	assert.True(t, rc.lastTypingSent.Contains(testGenRoomID))
+	rc.typingMu.Unlock()
+
+	// Cache size is strictly bounded by typingCacheSize.
+	now := time.Now().Unix()
+	for i := range typingCacheSize + 40 {
+		rc.allowSendTyping("ROOM_"+strconv.Itoa(i), now)
+	}
+
+	rc.typingMu.Lock()
+	assert.Equal(t, typingCacheSize, rc.lastTypingSent.Len())
+	rc.typingMu.Unlock()
+}
+
+func TestRocketChatGetChannelIDAndJoinRejectExplicitDM(t *testing.T) {
+	var joinOrInfoCalls atomic.Int32
+
+	rc, _, _ := newTestBridge(t, "", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v1/channels.info" || r.URL.Path == "/api/v1/channels.join" {
+			joinOrInfoCalls.Add(1)
+		}
+
+		w.WriteHeader(http.StatusNotFound)
+	})
+
+	assert.Empty(t, rc.GetChannelID(t.Context(), "", ""))
+	assert.Empty(t, rc.GetChannelID(t.Context(), "#", ""))
+	assert.Empty(t, rc.GetChannelID(t.Context(), "#"+testDMRoomID, ""))
+	assert.Equal(t, testDMRoomID, rc.GetChannelID(t.Context(), testDMRoomID, ""))
+	assert.Equal(t, testGenRoomID, rc.GetChannelID(t.Context(), "#general", ""))
+
+	_, _, err := rc.Join(t.Context(), "#"+testDMRoomID)
+	if err == nil {
+		t.Fatal("expected Join(#<dmRoomID>) to fail")
+	}
+
+	assert.Zero(t, joinOrInfoCalls.Load(), "Join(#<dmRoomID>) must fail without REST calls")
+}
+
+func TestRocketChatHiddenReactionUsesCachedThreadRoot(t *testing.T) {
+	const (
+		rootID        = "rootMsg1234567890"
+		replyID       = "replyMsg123456789"
+		cachedReplyID = "cachedReply123456"
+	)
+
+	var getMsgCalls atomic.Int32
+
+	rc, evCh, _ := newTestBridge(t, "[rocketchat]\nHideReactions = true\n", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v1/chat.getMessage" {
+			getMsgCalls.Add(1)
+
+			if r.URL.Query().Get("msgId") == cachedReplyID {
+				writeJSON(t, w, map[string]any{
+					testFieldSuccess: true,
+					"message": map[string]any{
+						testFieldID:  cachedReplyID,
+						testFieldRID: testGenRoomID,
+						"tmid":       rootID,
+						testFieldMsg: "from client cache",
+						"u":          map[string]any{testFieldID: testUserAliceID, testFieldUsername: testUserAlice, testFieldName: "Alice"},
+					},
+				})
+
+				return
+			}
+		}
+
+		w.WriteHeader(http.StatusNotFound)
+	})
+
+	// Case 1: msgThreadCache + msgAuthorCache populated via OnMessage (without msgParentCache).
+	rc.OnMessage(&rocketchatclient.Message{
+		ID:        replyID,
+		RoomID:    testGenRoomID,
+		ThreadID:  rootID,
+		Text:      "reply body",
+		Timestamp: rocketchatclient.Timestamp{Time: time.Now().UTC()},
+		User:      rocketchatclient.UserRef{ID: testUserAliceID, Username: testUserAlice, Name: "Alice"},
+	})
+
+	for len(evCh) > 0 {
+		<-evCh
+	}
+
+	getMsgCalls.Store(0)
+
+	rc.OnReaction(&rocketchatclient.ReactionEvent{
+		RoomID:    testGenRoomID,
+		MessageID: replyID,
+		UserID:    testUserAliceID,
+		Emoji:     ":thumbsup:",
+		Added:     true,
+	})
+
+	ev := <-evCh
+
+	rx, ok := ev.Data.(*bridge.ReactionAddEvent)
+	if !ok {
+		t.Fatalf("expected ReactionAddEvent, got %T", ev.Data)
+	}
+
+	assert.Zero(t, getMsgCalls.Load(), "HideReactions must not perform chat.getMessage REST lookup")
+	assert.Empty(t, rx.Message)
+	assert.Equal(t, rootID, rx.ParentID)
+
+	if assert.NotNil(t, rx.ParentUser) {
+		assert.Equal(t, testUserAliceID, rx.ParentUser.User)
+	}
+
+	// Case 2: Only rc.rc.CachedMessage holds the reply (msgThreadCache/msgParentCache empty).
+	_, err := rc.rc.GetMessage(t.Context(), cachedReplyID)
+	if err != nil {
+		t.Fatalf("GetMessage seed failed: %v", err)
+	}
+
+	getMsgCalls.Store(0)
+
+	rc.OnReaction(&rocketchatclient.ReactionEvent{
+		RoomID:    testGenRoomID,
+		MessageID: cachedReplyID,
+		UserID:    testUserAliceID,
+		Emoji:     ":heart:",
+		Added:     true,
+	})
+
+	ev = <-evCh
+
+	rx2, ok := ev.Data.(*bridge.ReactionAddEvent)
+	if !ok {
+		t.Fatalf("expected ReactionAddEvent, got %T", ev.Data)
+	}
+
+	assert.Zero(t, getMsgCalls.Load(), "HideReactions must use rc.CachedMessage without REST lookup")
+	assert.Empty(t, rx2.Message)
+	assert.Equal(t, rootID, rx2.ParentID)
+
+	if assert.NotNil(t, rx2.ParentUser) {
+		assert.Equal(t, testUserAliceID, rx2.ParentUser.User)
+	}
+}
+
+func TestRocketChatCrossRoomQuoteAndThreadGuards(t *testing.T) {
+	const (
+		foreignMsgID    = "foreignMsg1234567"
+		sameRoomRootID  = "sameRoot123456789"
+		sameRoomReplyID = "sameReply12345678"
+	)
+
+	var (
+		mu       sync.Mutex
+		sentTMID []string
+		sentText []string
+	)
+
+	rc, _, _ := newTestBridge(t, "", func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/chat.getMessage":
+			switch r.URL.Query().Get("msgId") {
+			case foreignMsgID:
+				writeJSON(t, w, map[string]any{
+					testFieldSuccess: true,
+					"message":        map[string]any{testFieldID: foreignMsgID, testFieldRID: testDMRoomID, testFieldMsg: "from dm"},
+				})
+			case sameRoomReplyID:
+				writeJSON(t, w, map[string]any{
+					testFieldSuccess: true,
+					"message":        map[string]any{testFieldID: sameRoomReplyID, testFieldRID: testGenRoomID, "tmid": sameRoomRootID, testFieldMsg: "reply"},
+				})
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		case "/api/v1/chat.sendMessage":
+			var body struct {
+				Message struct {
+					RID  string `json:"rid"`
+					TMID string `json:"tmid"`
+					Msg  string `json:"msg"`
+				} `json:"message"`
+			}
+
+			_ = json.NewDecoder(r.Body).Decode(&body)
+
+			mu.Lock()
+
+			sentTMID = append(sentTMID, body.Message.TMID)
+			sentText = append(sentText, body.Message.Msg)
+
+			mu.Unlock()
+
+			writeJSON(t, w, map[string]any{
+				testFieldSuccess: true,
+				"message": map[string]any{
+					testFieldID:  "sentQuote12345678",
+					testFieldRID: body.Message.RID,
+					"tmid":       body.Message.TMID,
+					testFieldMsg: body.Message.Msg,
+				},
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	})
+
+	// Implicit cross-room threaded quote falls back to an unthreaded permalink quote (empty tmid).
+	_, parentID, err := rc.MsgChannelQuote(t.Context(), testGenRoomID, "", foreignMsgID, true, "cross-room note")
+	if err != nil {
+		t.Fatalf("expected unthreaded cross-room quote to succeed, got %v", err)
+	}
+
+	assert.Empty(t, parentID)
+
+	// Explicit cross-room threadID in MsgChannelQuote is rejected.
+	_, _, err = rc.MsgChannelQuote(t.Context(), testGenRoomID, foreignMsgID, sameRoomReplyID, true, "bad thread")
+	if err == nil {
+		t.Fatal("expected error for explicit cross-room threadID in MsgChannelQuote")
+	}
+
+	// Cross-room MsgChannelThread is rejected.
+	_, err = rc.MsgChannelThread(t.Context(), testGenRoomID, foreignMsgID, "bad reply")
+	if err == nil {
+		t.Fatal("expected error for cross-room MsgChannelThread")
+	}
+
+	// Explicit same-room threadID quoting a foreign message keeps normalized tmid and permalink.
+	_, parentID, err = rc.MsgChannelQuote(t.Context(), testGenRoomID, sameRoomReplyID, foreignMsgID, true, "in valid thread")
+	if err != nil {
+		t.Fatalf("expected cross-room quote inside valid same-room thread to succeed, got %v", err)
+	}
+
+	assert.Equal(t, sameRoomRootID, parentID)
+
+	mu.Lock()
+	defer mu.Unlock()
+
+	assert.Equal(t, []string{"", sameRoomRootID}, sentTMID)
+
+	if assert.Len(t, sentText, 2) {
+		assert.Contains(t, sentText[0], "/direct/"+testDMRoomID+"?msg="+foreignMsgID)
+		assert.Contains(t, sentText[1], "/direct/"+testDMRoomID+"?msg="+foreignMsgID)
+	}
 }

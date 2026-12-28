@@ -715,3 +715,72 @@ func TestClientLogoutSkipsRESTForTokenAndExpiredSessions(t *testing.T) {
 		t.Fatalf("expected caches purged for token (%d) and expired (%d) clients", tokenClient.UserCount(), expiredClient.UserCount())
 	}
 }
+
+func TestMemberEventPopulatesTimestamp(t *testing.T) {
+	h := &recordingHandler{}
+	c := newUnitClient(t, "http://127.0.0.1:1", h)
+	c.userID = "uMe"
+	c.cache.upsertUser(&User{ID: "uBob", Username: "bob"})
+
+	ts1 := time.Date(2026, 12, 28, 10, 0, 0, 0, time.UTC)
+	ts2 := time.Date(2026, 12, 28, 10, 1, 0, 0, time.UTC)
+	ts3 := time.Date(2026, 12, 28, 10, 2, 0, 0, time.UTC)
+	ts4 := time.Date(2026, 12, 28, 10, 3, 0, 0, time.UTC)
+	ts5 := time.Date(2026, 12, 28, 10, 4, 0, 0, time.UTC)
+
+	c.handleSystemMessage(t.Context(), &Message{
+		RoomID:    testRoomID,
+		Type:      "uj",
+		Timestamp: Timestamp{Time: ts1},
+		User:      UserRef{ID: "uAlice", Username: testUserAlice},
+	})
+	c.handleSystemMessage(t.Context(), &Message{
+		RoomID:    testRoomID,
+		Type:      "ul",
+		Timestamp: Timestamp{Time: ts2},
+		User:      UserRef{ID: "uAlice", Username: testUserAlice},
+	})
+	c.handleSystemMessage(t.Context(), &Message{
+		RoomID:    testRoomID,
+		Type:      "au",
+		Text:      "bob",
+		Timestamp: Timestamp{Time: ts3},
+		User:      UserRef{ID: "uMe", Username: "me"},
+	})
+
+	subRaw, err := json.Marshal(map[string]any{
+		testFieldRID: "R_SUB1",
+		"open":       false,
+		"_updatedAt": ts4.Format(time.RFC3339),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	c.handleSubscriptionsChanged("inserted", subRaw, true)
+
+	subFallbackRaw, err := json.Marshal(map[string]any{
+		testFieldRID: "R_SUB1",
+		"ts":         ts5.Format(time.RFC3339),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	c.handleSubscriptionsChanged(actionRemoved, subFallbackRaw, true)
+
+	h.mu.Lock()
+	members := append([]*MemberEvent(nil), h.members...)
+	h.mu.Unlock()
+
+	wantTS := []time.Time{ts1, ts2, ts3, ts4, ts5}
+	if len(members) != len(wantTS) {
+		t.Fatalf("expected %d member events, got %d: %+v", len(wantTS), len(members), members)
+	}
+
+	for i, want := range wantTS {
+		if !members[i].Timestamp.Equal(want) {
+			t.Fatalf("member[%d] timestamp = %v, want %v", i, members[i].Timestamp, want)
+		}
+	}
+}

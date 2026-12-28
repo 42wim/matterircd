@@ -324,11 +324,12 @@ type Invitation struct {
 
 // MemberEvent represents a user joining, leaving, or changing roles in a room.
 type MemberEvent struct {
-	RoomID   string
-	UserID   string
-	Username string
-	Sender   string
-	Action   string
+	RoomID    string
+	UserID    string
+	Username  string
+	Sender    string
+	Action    string
+	Timestamp time.Time
 }
 
 // SubscriptionsResponse is the payload returned by GET /api/v1/subscriptions.get.
