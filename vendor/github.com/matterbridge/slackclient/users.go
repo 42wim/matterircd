@@ -66,7 +66,7 @@ func (c *Client) InitUsersContext(ctx context.Context) {
 
 	loaded := c.paginateUsers(ctx, sc)
 
-	if ctx.Err() == nil {
+	if ctx.Err() == nil && c.apiClient() == sc {
 		c.usersLoaded.Store(true)
 		c.logger.Infof("found %d users%s", loaded, c.teamLogSuffix())
 	}
@@ -88,7 +88,11 @@ func (c *Client) paginateUsers(ctx context.Context, sc *slack.Client) int {
 		if err == nil {
 			rateRetries = 0
 			p = nextPage
-			c.upsertUsers(p.Users)
+
+			if !c.upsertUsersFor(sc, p.Users) {
+				return loaded
+			}
+
 			loaded += len(p.Users)
 
 			if prevCursor != "" && p.Cursor == prevCursor {
@@ -190,12 +194,20 @@ func (c *Client) isUserPrefetchRunning() bool {
 }
 
 func (c *Client) upsertUsers(users []slack.User) {
+	c.upsertUsersFor(nil, users)
+}
+
+func (c *Client) upsertUsersFor(sc *slack.Client, users []slack.User) bool {
 	if len(users) == 0 {
-		return
+		return sc == nil || c.apiClient() == sc
 	}
 
 	c.Lock()
 	defer c.Unlock()
+
+	if sc != nil && c.sc != sc {
+		return false
+	}
 
 	for _, mmuser := range users {
 		if mmuser.ID == "" {
@@ -215,6 +227,8 @@ func (c *Client) upsertUsers(users []slack.User) {
 			}
 		}
 	}
+
+	return true
 }
 
 func (c *Client) isCookieSession() bool {

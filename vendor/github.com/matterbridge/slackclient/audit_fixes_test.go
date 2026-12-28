@@ -322,6 +322,21 @@ func TestGetConversationReplySinglePageLimitOne(t *testing.T) {
 	if got, _ := seenLimit.Load().(string); got != "1" {
 		t.Fatalf("expected limit=1, got %q", got)
 	}
+
+	// Empty channel ID or timestamp returns an error without hitting the network.
+	msg, err = c.GetConversationReply(t.Context(), " ", "1700000000.000100")
+	if err == nil || msg != nil {
+		t.Fatalf("expected error for empty channel, got (%+v, %v)", msg, err)
+	}
+
+	msg, err = c.GetConversationReply(t.Context(), "C12345678", "")
+	if err == nil || msg != nil {
+		t.Fatalf("expected error for empty ts, got (%+v, %v)", msg, err)
+	}
+
+	if hits.Load() != 1 {
+		t.Fatalf("expected still 1 API request after empty guards, got %d", hits.Load())
+	}
 }
 
 func TestCacheOnlyDMAndUserLookupsDoNotIssueRPCs(t *testing.T) {
@@ -371,6 +386,25 @@ func TestCacheOnlyDMAndUserLookupsDoNotIssueRPCs(t *testing.T) {
 
 	if hits.Load() != 0 {
 		t.Fatalf("expected 0 network RPCs for cache-only helpers, got %d", hits.Load())
+	}
+}
+
+func TestCacheOnlyDMClosedAndCachedMePrecedence(t *testing.T) {
+	c := New(Credentials{})
+	c.info = &slack.Info{User: &slack.UserDetails{ID: "UME1", Name: "me"}}
+	c.users["UME1"] = slack.User{ID: "UME1", Name: "me", Profile: slack.UserProfile{DisplayName: "Me Full"}}
+	c.dmChannels["UPEER1"] = "DDM123456"
+	c.joinedChannels["DDM123456"] = false
+	c.channelData["DDM123456"] = slack.Channel{GroupConversation: slack.GroupConversation{Conversation: slack.Conversation{ID: "DDM123456", IsIM: true, User: "UPEER1"}}}
+
+	// Cached c.users[myID] takes precedence over rtmInfo fallback.
+	if me := c.GetCachedMe(); me == nil || me.Profile.DisplayName != "Me Full" {
+		t.Fatalf("expected cached self user from c.users, got %+v", me)
+	}
+
+	// Closed DM (joinedChannels == false) must be skipped by GetCachedDMChannelID.
+	if chID := c.GetCachedDMChannelID("UPEER1"); chID != "" {
+		t.Fatalf("expected closed DM to be skipped, got %q", chID)
 	}
 }
 
@@ -454,6 +488,32 @@ func TestSkipTLSVerifyAndUserAgentTransportAndWS(t *testing.T) {
 	if got, _ := wsUA.Load().(string); got != wantUA {
 		t.Fatalf("expected WS User-Agent %q, got %q", wantUA, got)
 	}
+
+	// Verify default SkipTLSVerify=false rejects self-signed TLS certs on both HTTP and WS.
+	strictHC := newHTTPClientWithOpts("", wantUA, 5*time.Second, false, nil, nil)
+
+	strictReq, err := http.NewRequestWithContext(t.Context(), http.MethodGet, srv.URL+"/api", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	strictResp, err := strictHC.Do(strictReq)
+	if err == nil {
+		_ = strictResp.Body.Close()
+
+		t.Fatal("expected HTTP Do with SkipTLSVerify=false to reject self-signed cert")
+	}
+
+	strictDialer := newWebSocketDialerWithTLS("", false)
+	strictRTM := newSlackRTM(slack.New("xoxp-test"), strictDialer, strictHC, nil, nil, nil)
+	strictRTM.connectRTM = rtm.connectRTM
+
+	_, strictConn, err := strictRTM.dialOnce()
+	if err == nil {
+		_ = strictConn.Close()
+
+		t.Fatal("expected WS dialOnce with SkipTLSVerify=false to reject self-signed cert")
+	}
 }
 
 func TestLeaveChannelUpdatesMembershipBeforeRPCAndRestoresOnError(t *testing.T) {
@@ -508,6 +568,126 @@ func TestLeaveChannelUpdatesMembershipBeforeRPCAndRestoresOnError(t *testing.T) 
 
 	if c.IsChannelMember("C12345678") {
 		t.Fatal("expected IsChannelMember to remain false after leave succeeds")
+	}
+}
+
+func TestLeaveChannelNotInChannelAndLogoutRace(t *testing.T) {
+	var mode atomic.Value
+
+	mode.Store("not_in_channel")
+
+	inRPC := make(chan struct{})
+	releaseRPC := make(chan struct{})
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+
+		modeStr, _ := mode.Load().(string)
+		switch modeStr {
+		case "not_in_channel":
+			_, _ = w.Write([]byte(`{"ok":false,"error":"not_in_channel"}`))
+		case "channel_not_found":
+			_, _ = w.Write([]byte(`{"ok":false,"error":"channel_not_found"}`))
+		default:
+			close(inRPC)
+			<-releaseRPC
+
+			_, _ = w.Write([]byte(`{"ok":false,"error":"internal_error"}`))
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	c := New(Credentials{})
+	c.sc = slack.New("xoxp-test", slack.OptionAPIURL(srv.URL+"/"))
+	c.SetChannelJoined("C12345678", true)
+
+	err := c.LeaveChannelContext(t.Context(), "C12345678")
+	if err == nil || c.IsChannelMember("C12345678") {
+		t.Fatalf("expected not_in_channel to return error and keep membership false, err=%v member=%v", err, c.IsChannelMember("C12345678"))
+	}
+
+	c.SetChannelJoined("C12345678", true)
+	mode.Store("channel_not_found")
+
+	err = c.LeaveChannelContext(t.Context(), "C12345678")
+	if err == nil || c.IsChannelMember("C12345678") {
+		t.Fatalf("expected channel_not_found to return error and keep membership false, err=%v member=%v", err, c.IsChannelMember("C12345678"))
+	}
+
+	// Logout racing with an in-flight failed LeaveChannelContext must not resurrect joinedChannels.
+	c.SetChannelJoined("C12345678", true)
+	mode.Store("block")
+
+	leaveDone := make(chan error, 1)
+
+	go func() {
+		leaveDone <- c.LeaveChannelContext(t.Context(), "C12345678")
+	}()
+
+	<-inRPC
+
+	logoutErr := c.Logout()
+	if logoutErr != nil {
+		t.Fatalf("Logout failed: %v", logoutErr)
+	}
+
+	close(releaseRPC)
+
+	leaveErr := <-leaveDone
+	if leaveErr == nil {
+		t.Fatal("expected blocked leave RPC to return internal_error")
+	}
+
+	c.RLock()
+	joinedLen := len(c.joinedChannels)
+	c.RUnlock()
+
+	if joinedLen != 0 || c.IsChannelMember("C12345678") {
+		t.Fatalf("expected Logout to keep joinedChannels empty after in-flight leave failure, len=%d", joinedLen)
+	}
+}
+
+func TestLogoutRaceWithInFlightInitUsersDoesNotRepopulateCache(t *testing.T) {
+	inRPC := make(chan struct{})
+	releaseRPC := make(chan struct{})
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		close(inRPC)
+		<-releaseRPC
+
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true,"members":[{"id":"U1","name":"alice","presence":"active"}]}`))
+	}))
+	t.Cleanup(srv.Close)
+
+	c := New(Credentials{})
+	c.sc = slack.New("xoxp-test", slack.OptionAPIURL(srv.URL+"/"))
+
+	initDone := make(chan struct{})
+
+	go func() {
+		defer close(initDone)
+
+		c.InitUsersContext(t.Context())
+	}()
+
+	<-inRPC
+
+	err := c.Logout()
+	if err != nil {
+		t.Fatalf("Logout failed: %v", err)
+	}
+
+	close(releaseRPC)
+	<-initDone
+
+	c.RLock()
+	usersLen := len(c.users)
+	presLen := len(c.presences)
+	c.RUnlock()
+
+	if usersLen != 0 || presLen != 0 || c.usersLoaded.Load() {
+		t.Fatalf("expected post-logout caches empty and usersLoaded=false, got users=%d presences=%d loaded=%v", usersLen, presLen, c.usersLoaded.Load())
 	}
 }
 

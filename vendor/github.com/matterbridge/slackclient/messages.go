@@ -148,12 +148,15 @@ func (c *Client) PostMessageThread(ctx context.Context, channelID, threadTS, tex
 // conversations.replies with Limit=1 so callers looking up a parent message or
 // thread root do not paginate an entire thread.
 func (c *Client) GetConversationReply(ctx context.Context, channelID, ts string) (*slack.Message, error) {
+	chID := normalizeChannelID(channelID)
+	if chID == "" || ts == "" {
+		return nil, errors.New("slackclient: empty channel ID or timestamp")
+	}
+
 	sc := c.apiClient()
 	if sc == nil {
 		return nil, errNotConnected
 	}
-
-	chID := strings.ToUpper(channelID)
 
 	msgs, _, _, err := sc.GetConversationRepliesContext(ctx, &slack.GetConversationRepliesParameters{
 		ChannelID: chID,

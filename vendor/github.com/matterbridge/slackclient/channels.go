@@ -899,10 +899,23 @@ func (c *Client) LeaveChannel(channelID string) error {
 	return c.LeaveChannelContext(context.Background(), channelID)
 }
 
-func isSlackNotInChannelError(err error) bool {
-	slackErr, ok := errors.AsType[slack.SlackErrorResponse](err)
+const (
+	slackErrNotInChannel    = "not_in_channel"
+	slackErrChannelNotFound = "channel_not_found"
+)
 
-	return ok && (slackErr.Err == "not_in_channel" || slackErr.Err == "channel_not_found")
+func isNotInChannelCode(code string) bool {
+	return code == slackErrNotInChannel || code == slackErrChannelNotFound
+}
+
+func isSlackNotInChannelError(err error) bool {
+	if slackErr, ok := errors.AsType[slack.SlackErrorResponse](err); ok {
+		return isNotInChannelCode(slackErr.Err)
+	}
+
+	slackErrPtr, ok := errors.AsType[*slack.SlackErrorResponse](err)
+
+	return ok && slackErrPtr != nil && isNotInChannelCode(slackErrPtr.Err)
 }
 
 func (c *Client) restoreChannelMembershipLocked(upperID string, hadJoined, wasJoined, hasCh, prevIsMember, prevIsOpen bool) {
@@ -960,7 +973,9 @@ func (c *Client) LeaveChannelContext(ctx context.Context, channelID string) erro
 	_, err := sc.LeaveConversationContext(ctx, upperID)
 	if err != nil && !isSlackNotInChannelError(err) {
 		c.Lock()
-		c.restoreChannelMembershipLocked(upperID, hadJoined, wasJoined, hasCh, prevIsMember, prevIsOpen)
+		if c.sc == sc {
+			c.restoreChannelMembershipLocked(upperID, hadJoined, wasJoined, hasCh, prevIsMember, prevIsOpen)
+		}
 		c.Unlock()
 	}
 
@@ -1326,7 +1341,7 @@ func (c *Client) GetChannelID(ctx context.Context, name string) string {
 func isSlackChannelNotFoundError(err error) bool {
 	slackErr, ok := errors.AsType[slack.SlackErrorResponse](err)
 
-	return ok && slackErr.Err == "channel_not_found"
+	return ok && slackErr.Err == slackErrChannelNotFound
 }
 
 func (c *Client) GetConversationInfo(ctx context.Context, channelID string) (*slack.Channel, error) {

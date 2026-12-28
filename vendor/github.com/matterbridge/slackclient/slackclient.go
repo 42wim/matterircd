@@ -484,6 +484,7 @@ func (c *Client) getSlackTokenContext(ctx context.Context) (string, error) {
 		Timeout:   c.httpTimeout(),
 		Transport: newHTTPTransportWithTLS(c.SkipTLSVerify),
 	}
+	defer client.CloseIdleConnections()
 
 	body, err := postFormContext(ctx, client, "https://slack.com/api/auth.findTeam", c.UserAgent, url.Values{"domain": {c.cred.Team}})
 	if err != nil {
@@ -651,11 +652,13 @@ func (hc *httpClient) Do(req *http.Request) (*http.Response, error) {
 	}
 
 	if hc.cookie != "" {
-		hc.logger.Trace("Setting auth cookie")
+		if hc.logger != nil {
+			hc.logger.Trace("Setting auth cookie")
+		}
 
 		if strings.ToLower(req.URL.Scheme) == "https" {
 			req.Header.Add("Cookie", hc.cookie)
-		} else {
+		} else if hc.logger != nil {
 			hc.logger.Warning("Cookie is set but connection is not HTTPS, skipping")
 		}
 	}
