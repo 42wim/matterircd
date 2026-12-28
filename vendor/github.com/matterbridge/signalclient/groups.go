@@ -254,45 +254,69 @@ func signalGroupToModel(grp *signalmeow.Group) *Group {
 	}
 
 	return &Group{
-		ID:          string(grp.GroupIdentifier),
-		Title:       grp.Title,
-		Description: grp.Description,
-		Revision:    grp.Revision,
-		Members:     members,
-		Admins:      admins,
+		ID:                           string(grp.GroupIdentifier),
+		Title:                        grp.Title,
+		Description:                  grp.Description,
+		Revision:                     grp.Revision,
+		DisappearingMessagesDuration: grp.DisappearingMessagesDuration,
+		Members:                      members,
+		Admins:                       admins,
 	}
 }
+
+const defaultGroupFetchTimeout = 30 * time.Second
 
 // FetchGroup fetches and caches a Signal group by ID, bypassing signalmeow's
 // in-memory group cache so remote Groups v2 revisions are always retrieved.
 func (c *Client) FetchGroup(ctx context.Context, groupID string) (*Group, error) {
 	c.RLock()
 	sm := c.sm
+	fetchFn := c.fetchGroupFunc
 	c.RUnlock()
 
-	if sm == nil {
+	if sm == nil && fetchFn == nil {
 		return nil, ErrNotLinked
 	}
 
-	gid := types.GroupIdentifier(groupID)
-	sm.GroupCache.Delete(gid)
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		var cancel context.CancelFunc
 
-	var grp *signalmeow.Group
-
-	logCtx := c.withLogCtx(ctx)
-
-	err := c.retryAPICall(ctx, "RetrieveGroupByID", func() error {
-		var fetchErr error
-
-		grp, _, fetchErr = sm.RetrieveGroupByID(logCtx, gid, 0)
-
-		return fetchErr
-	})
-	if err != nil {
-		return nil, err
+		ctx, cancel = context.WithTimeout(ctx, defaultGroupFetchTimeout)
+		defer cancel()
 	}
 
-	g := signalGroupToModel(grp)
+	var (
+		g   *Group
+		err error
+	)
+
+	if fetchFn != nil {
+		g, err = fetchFn(ctx, groupID)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		gid := types.GroupIdentifier(groupID)
+		sm.GroupCache.Delete(gid)
+
+		var grp *signalmeow.Group
+
+		logCtx := c.withLogCtx(ctx)
+
+		err = c.retryAPICall(ctx, "RetrieveGroupByID", func() error {
+			var fetchErr error
+
+			grp, _, fetchErr = sm.RetrieveGroupByID(logCtx, gid, 0)
+
+			return fetchErr
+		})
+		if err != nil {
+			return nil, err
+		}
+
+		g = signalGroupToModel(grp)
+	}
+
 	if g != nil {
 		me := c.Me()
 		if me != nil && me.ACI != "" && !slices.Contains(g.Members, me.ACI) {
@@ -442,14 +466,14 @@ func (c *Client) CreateGroup(ctx context.Context, title, description string, mem
 func (c *Client) UpdateGroupTitle(ctx context.Context, groupID, title string) error {
 	return c.applyGroupChange(ctx, groupID, &signalmeow.GroupChange{
 		ModifyTitle: new(title),
-	})
+	}, true)
 }
 
 // UpdateGroupDescription updates a Signal group's description.
 func (c *Client) UpdateGroupDescription(ctx context.Context, groupID, description string) error {
 	return c.applyGroupChange(ctx, groupID, &signalmeow.GroupChange{
 		ModifyDescription: new(description),
-	})
+	}, true)
 }
 
 // InviteToGroup adds a member (or pending invite if no profile key is known) to a Signal group.
@@ -457,9 +481,10 @@ func (c *Client) InviteToGroup(ctx context.Context, groupID, memberACI string) e
 	c.RLock()
 	sm := c.sm
 	me := c.User
+	updateFn := c.updateGroupFunc
 	c.RUnlock()
 
-	if sm == nil || me == nil {
+	if (sm == nil && updateFn == nil) || me == nil {
 		return ErrNotLinked
 	}
 
@@ -468,10 +493,21 @@ func (c *Client) InviteToGroup(ctx context.Context, groupID, memberACI string) e
 		return fmt.Errorf("signalclient: invalid member ACI %q: %w", memberACI, err)
 	}
 
-	var change signalmeow.GroupChange
+	var (
+		change  signalmeow.GroupChange
+		contact *types.Recipient
+	)
 
-	contact, contactErr := sm.ContactByACI(c.withLogCtx(ctx), parsed)
-	if contactErr == nil && contact != nil && len(contact.Profile.Key) > 0 {
+	if sm != nil {
+		var contactErr error
+
+		contact, contactErr = sm.ContactByACI(c.withLogCtx(ctx), parsed)
+		if contactErr != nil {
+			contact = nil
+		}
+	}
+
+	if contact != nil && len(contact.Profile.Key) > 0 {
 		change.AddMembers = []*signalmeow.AddMember{
 			{
 				GroupMember: signalmeow.GroupMember{
@@ -493,7 +529,7 @@ func (c *Client) InviteToGroup(ctx context.Context, groupID, memberACI string) e
 		}
 	}
 
-	return c.applyGroupChange(ctx, groupID, &change)
+	return c.applyGroupChange(ctx, groupID, &change, true)
 }
 
 // RemoveFromGroup removes a member from a Signal group.
@@ -505,7 +541,7 @@ func (c *Client) RemoveFromGroup(ctx context.Context, groupID, memberACI string)
 
 	return c.applyGroupChange(ctx, groupID, &signalmeow.GroupChange{
 		DeleteMembers: []*uuid.UUID{&parsed},
-	})
+	}, true)
 }
 
 // LeaveGroup removes the authenticated account from a Signal group and clears it from the local cache.
@@ -515,7 +551,14 @@ func (c *Client) LeaveGroup(ctx context.Context, groupID string) error {
 		return ErrNotLinked
 	}
 
-	err := c.RemoveFromGroup(ctx, groupID, me.ACI)
+	parsed, err := uuid.Parse(me.ACI)
+	if err != nil {
+		return fmt.Errorf("signalclient: invalid own ACI %q: %w", me.ACI, err)
+	}
+
+	err = c.applyGroupChange(ctx, groupID, &signalmeow.GroupChange{
+		DeleteMembers: []*uuid.UUID{&parsed},
+	}, false)
 	if err != nil {
 		return err
 	}
@@ -525,34 +568,69 @@ func (c *Client) LeaveGroup(ctx context.Context, groupID string) error {
 	return nil
 }
 
-func (c *Client) applyGroupChange(ctx context.Context, groupID string, change *signalmeow.GroupChange) error {
+func (c *Client) applyGroupChange(ctx context.Context, groupID string, change *signalmeow.GroupChange, emitUpdate bool) error {
 	if groupID == "" {
 		return errors.New("signalclient: empty group ID")
 	}
 
 	c.RLock()
 	sm := c.sm
+	updateFn := c.updateGroupFunc
 	c.RUnlock()
 
-	if sm == nil {
+	if sm == nil && updateFn == nil {
 		return ErrNotLinked
 	}
 
-	logCtx := c.withLogCtx(ctx)
+	var err error
+	if updateFn != nil {
+		err = updateFn(ctx, groupID, change)
+	} else {
+		logCtx := c.withLogCtx(ctx)
+		err = c.retryAPICall(ctx, "UpdateGroup", func() error {
+			_, updateErr := sm.UpdateGroup(logCtx, change, types.GroupIdentifier(groupID))
 
-	err := c.retryAPICall(ctx, "UpdateGroup", func() error {
-		_, updateErr := sm.UpdateGroup(logCtx, change, types.GroupIdentifier(groupID))
+			return updateErr
+		})
+	}
 
-		return updateErr
-	})
 	if err != nil {
 		return err
 	}
 
-	_, fetchErr := c.FetchGroup(ctx, groupID)
-	if fetchErr != nil {
-		c.logger.Debugf("FetchGroup(%s) after update failed: %v", groupID, fetchErr)
+	if !emitUpdate {
+		return nil
 	}
 
+	c.refreshGroupAfterLocalChange(ctx, groupID)
+
 	return nil
+}
+
+func (c *Client) refreshGroupAfterLocalChange(ctx context.Context, groupID string) {
+	actorACI := ""
+	if me := c.Me(); me != nil {
+		actorACI = me.ACI
+	}
+
+	updated, fetchErr := c.FetchGroup(ctx, groupID)
+	if fetchErr != nil {
+		if isGroupForbiddenOrNotFound(fetchErr) {
+			c.handleGroupRemoved(groupID, actorACI)
+		} else {
+			c.logger.Debugf("FetchGroup(%s) after update failed: %v", groupID, fetchErr)
+		}
+
+		return
+	}
+
+	if updated != nil {
+		c.emit(&Message{
+			Type:    EventGroupUpdate,
+			Group:   updated,
+			ConvID:  groupID,
+			IsGroup: true,
+			UserID:  actorACI,
+		})
+	}
 }

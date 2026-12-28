@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -36,7 +37,16 @@ const (
 	sentCacheSize          = 256
 	msgCacheSize           = 2000
 	emittedPostedCacheSize = 2000
+	maxConnCallbackQueue   = 64
 )
+
+type connCallbackEvent struct {
+	connect bool
+	fatal   bool
+	err     error
+	onConn  func()
+	onDisc  func(error)
+}
 
 // Enabled reports whether signalclient was compiled with -tags signal.
 func Enabled() bool {
@@ -87,8 +97,17 @@ type Client struct {
 	//nolint:containedctx // Tied to the lifecycle of the persistent client session, matching matterclient.
 	Ctx         context.Context
 	loginCancel context.CancelFunc
+	workerMu    sync.Mutex
 	wg          sync.WaitGroup
 	logoutMu    sync.Mutex
+
+	cbMu      sync.Mutex
+	cbQueue   []connCallbackEvent
+	cbRunning bool
+
+	groupFetchMu       sync.Mutex
+	groupFetchInFlight map[string]*groupFetchPending
+	groupFetchErrUntil map[string]time.Time
 
 	connected            atomic.Bool
 	closing              atomic.Bool
@@ -109,6 +128,9 @@ type Client struct {
 	forceReconnectFunc     func()
 	downloadAttachmentFunc func(ctx context.Context, ptr *signalpb.AttachmentPointer) ([]byte, error)
 	fetchProfileFunc       func(ctx context.Context, aci uuid.UUID, refreshAfter time.Duration) (*types.Profile, error)
+	fetchGroupFunc         func(ctx context.Context, groupID string) (*Group, error)
+	updateGroupFunc        func(ctx context.Context, groupID string, change *signalmeow.GroupChange) error
+	storageSyncFunc        func(ctx context.Context)
 	httpPingURL            string
 
 	sentCache          *lru.Cache[string, struct{}]
@@ -137,6 +159,8 @@ func New(cred Credentials) *Client {
 		cred:               cred,
 		Users:              newUsersCache(),
 		MessageChan:        make(chan *Message, messageChanCap),
+		groupFetchInFlight: make(map[string]*groupFetchPending),
+		groupFetchErrUntil: make(map[string]time.Time),
 		sentCache:          sentCache,
 		msgCache:           msgCache,
 		emittedPostedCache: emittedPostedCache,
@@ -259,10 +283,12 @@ func (c *Client) Login(ctx context.Context) error {
 
 	c.CacheUser(me)
 
+	c.workerMu.Lock()
 	c.closing.Store(false)
 	c.sessionExpired.Store(false)
 	c.suspendResetInFlight.Store(false)
 	c.wg.Add(2)
+	c.workerMu.Unlock()
 
 	statusChan, err := sm.StartReceiveLoops(loginCtx)
 	if err != nil {
@@ -335,9 +361,13 @@ func (c *Client) loginAbortErr(loginCtx context.Context) error {
 
 // Logout stops signalmeow receive loops, closes the SQLite store, and releases the session lock.
 func (c *Client) Logout(_ context.Context) error {
+	c.workerMu.Lock()
 	c.closing.Store(true)
+	c.workerMu.Unlock()
+
 	c.connected.Store(false)
 	c.suspendResetInFlight.Store(false)
+	c.clearPendingConnCallbacks()
 
 	c.logoutMu.Lock()
 	defer c.logoutMu.Unlock()
@@ -368,6 +398,8 @@ func (c *Client) Logout(_ context.Context) error {
 	c.Ctx = nil
 	c.Unlock()
 
+	c.clearCaches()
+
 	if rawDB != nil {
 		_ = rawDB.Close()
 	}
@@ -377,6 +409,66 @@ func (c *Client) Logout(_ context.Context) error {
 	}
 
 	return nil
+}
+
+func (c *Client) enterWorker() bool {
+	c.workerMu.Lock()
+	defer c.workerMu.Unlock()
+
+	if c.closing.Load() {
+		return false
+	}
+
+	c.wg.Add(1)
+
+	return true
+}
+
+func (c *Client) goTracked(fn func()) bool {
+	if !c.enterWorker() {
+		return false
+	}
+
+	go func() {
+		defer c.wg.Done()
+
+		fn()
+	}()
+
+	return true
+}
+
+func (c *Client) clearCaches() {
+	c.Lock()
+	c.User = nil
+	c.Unlock()
+
+	if c.msgCache != nil {
+		c.msgCache.Purge()
+	}
+
+	if c.sentCache != nil {
+		c.sentCache.Purge()
+	}
+
+	if c.emittedPostedCache != nil {
+		c.emittedPostedCache.Purge()
+	}
+
+	if c.Users != nil {
+		c.Users.mu.Lock()
+		clear(c.Users.users)
+		clear(c.Users.pniToACI)
+		clear(c.Users.phoneToACI)
+		clear(c.Users.usernameToID)
+		clear(c.Users.groups)
+		clear(c.Users.profileCacheUntil)
+		c.Users.mu.Unlock()
+	}
+
+	c.groupFetchMu.Lock()
+	clear(c.groupFetchErrUntil)
+	c.groupFetchMu.Unlock()
 }
 
 const (
@@ -681,10 +773,7 @@ func (c *Client) watchConnectionStatus(ctx context.Context, statusChan chan sign
 
 					err := errors.New("signalclient: connection status stream closed")
 					c.emit(&Message{Type: EventDisconnected, Err: err})
-
-					if cb := c.OnDisconnect; cb != nil {
-						go cb(err)
-					}
+					c.enqueueDisconnectCallback(err, false)
 				}
 
 				return
@@ -706,20 +795,14 @@ func (c *Client) handleConnectionStatus(ctx context.Context, status signalmeow.S
 		c.connected.Store(true)
 		c.suspendResetInFlight.Store(false)
 		c.emit(&Message{Type: EventConnected})
-
-		if cb := c.OnConnect; cb != nil {
-			go cb()
-		}
+		c.enqueueConnectCallback()
 	case signalmeow.SignalConnectionEventDisconnected,
 		signalmeow.SignalConnectionEventError,
 		signalmeow.SignalConnectionEventFatalError:
 		c.connected.Store(false)
 		c.suspendResetInFlight.Store(false)
 		c.emit(&Message{Type: EventDisconnected, Err: status.Err})
-
-		if cb := c.OnDisconnect; cb != nil {
-			go cb(status.Err)
-		}
+		c.enqueueDisconnectCallback(status.Err, false)
 	case signalmeow.SignalConnectionEventLoggedOut:
 		//nolint:contextcheck // LoggedOut teardown runs asynchronously outside the canceled session context.
 		c.handleSessionLoggedOut(status.Err)
@@ -742,10 +825,7 @@ func (c *Client) handleSessionLoggedOut(cause error) {
 	}
 
 	c.emit(&Message{Type: EventLoggedOut, Err: err})
-
-	if cb := c.OnDisconnect; cb != nil {
-		go cb(err)
-	}
+	c.enqueueDisconnectCallback(err, true)
 
 	// Tear down asynchronously outside watchConnectionStatus / signalmeow
 	// callbacks so Logout()'s c.wg.Wait() cannot deadlock and rawDB +
@@ -753,6 +833,113 @@ func (c *Client) handleSessionLoggedOut(cause error) {
 	go func() {
 		_ = c.Logout(context.Background())
 	}()
+}
+
+func (c *Client) enqueueConnectCallback() {
+	c.RLock()
+	cb := c.OnConnect
+	c.RUnlock()
+
+	if cb == nil {
+		return
+	}
+
+	c.enqueueConnCallback(connCallbackEvent{
+		connect: true,
+		onConn:  cb,
+	})
+}
+
+func (c *Client) enqueueDisconnectCallback(err error, fatal bool) {
+	c.RLock()
+	cb := c.OnDisconnect
+	c.RUnlock()
+
+	if cb == nil {
+		return
+	}
+
+	c.enqueueConnCallback(connCallbackEvent{
+		fatal:  fatal,
+		err:    err,
+		onDisc: cb,
+	})
+}
+
+func (c *Client) enqueueConnCallback(ev connCallbackEvent) {
+	c.cbMu.Lock()
+	if !ev.fatal && c.closing.Load() {
+		c.cbMu.Unlock()
+
+		return
+	}
+
+	if len(c.cbQueue) >= maxConnCallbackQueue {
+		// Drop the oldest non-fatal transition so rapid flaps remain bounded
+		// while preserving fatal auth-expiry notifications and latest state.
+		dropped := false
+
+		for i, item := range c.cbQueue {
+			if !item.fatal {
+				c.cbQueue = slices.Delete(c.cbQueue, i, i+1)
+				dropped = true
+
+				break
+			}
+		}
+
+		if !dropped {
+			c.cbQueue = c.cbQueue[1:]
+		}
+	}
+
+	c.cbQueue = append(c.cbQueue, ev)
+	if !c.cbRunning {
+		c.cbRunning = true
+		go c.drainConnCallbacks()
+	}
+
+	c.cbMu.Unlock()
+}
+
+func (c *Client) clearPendingConnCallbacks() {
+	c.cbMu.Lock()
+	c.cbQueue = slices.DeleteFunc(c.cbQueue, func(ev connCallbackEvent) bool {
+		return !ev.fatal
+	})
+	c.cbMu.Unlock()
+}
+
+func (c *Client) drainConnCallbacks() {
+	for {
+		c.cbMu.Lock()
+		if len(c.cbQueue) == 0 {
+			c.cbRunning = false
+			c.cbMu.Unlock()
+
+			return
+		}
+
+		ev := c.cbQueue[0]
+		c.cbQueue[0] = connCallbackEvent{}
+		c.cbQueue = c.cbQueue[1:]
+
+		if len(c.cbQueue) == 0 {
+			c.cbQueue = nil
+		}
+
+		c.cbMu.Unlock()
+
+		if ev.connect {
+			if !c.closing.Load() && !c.sessionExpired.Load() && ev.onConn != nil {
+				ev.onConn()
+			}
+		} else if ev.fatal || !c.closing.Load() {
+			if ev.onDisc != nil {
+				ev.onDisc(ev.err)
+			}
+		}
+	}
 }
 
 func (c *Client) emit(msg *Message) {

@@ -54,6 +54,48 @@ func (c *Client) IsOwnMessageEcho(convID string, ts uint64) bool {
 	return c.sentCache.Contains(sentCacheKey(convID, ts))
 }
 
+func messageExpiry(ts uint64, expiresInSeconds uint32) time.Time {
+	if expiresInSeconds == 0 {
+		return time.Time{}
+	}
+
+	now := time.Now()
+	base := now
+
+	if ts > 0 {
+		msgTime := time.UnixMilli(int64(ts)) //nolint:gosec // Unix millisecond timestamps fit in int64.
+		if msgTime.Before(now) {
+			base = msgTime
+		}
+	}
+
+	return base.Add(time.Duration(expiresInSeconds) * time.Second)
+}
+
+func (c *Client) groupExpireTimer(groupID string) uint32 {
+	if g := c.GetGroup(groupID); g != nil {
+		return g.DisappearingMessagesDuration
+	}
+
+	return 0
+}
+
+func (c *Client) resolveEditExpireTimer(convID string, isGroup bool, targetTS uint64) uint32 {
+	if isGroup {
+		if dur := c.groupExpireTimer(convID); dur > 0 {
+			return dur
+		}
+	}
+
+	if me := c.Me(); me != nil && me.ACI != "" {
+		if cached := c.GetCachedMessage(convID, me.ACI, targetTS); cached != nil && cached.ExpiresInSeconds > 0 {
+			return cached.ExpiresInSeconds
+		}
+	}
+
+	return 0
+}
+
 // CacheMessage stores a normalized ChatMessage in the bounded msgCache for
 // later quote, reaction, edit, and delete lookups.
 func (c *Client) CacheMessage(post *ChatMessage) {
@@ -61,12 +103,12 @@ func (c *Client) CacheMessage(post *ChatMessage) {
 		return
 	}
 
-	cp := *post
-
-	var expiresAt time.Time
-	if post.ExpiresInSeconds > 0 {
-		expiresAt = time.Now().Add(time.Duration(post.ExpiresInSeconds) * time.Second)
+	expiresAt := messageExpiry(post.Timestamp, post.ExpiresInSeconds)
+	if !expiresAt.IsZero() && !time.Now().Before(expiresAt) {
+		return
 	}
+
+	cp := *post
 
 	c.msgCache.Add(msgCacheKey(post.ConvID, post.SenderACI, post.Timestamp), cachedChatMessage{
 		post:      &cp,
@@ -168,6 +210,10 @@ func (c *Client) SendGroupMessage(ctx context.Context, groupID, text string) (ui
 
 // SendGroupMessageWithOptions sends a Signal group message with optional quote and mentions.
 func (c *Client) SendGroupMessageWithOptions(ctx context.Context, groupID, text string, opts SendOptions) (uint64, error) {
+	if opts.ExpiresInSeconds == 0 {
+		opts.ExpiresInSeconds = c.groupExpireTimer(groupID)
+	}
+
 	ts := c.nextTimestamp()
 	dm := buildDataMessage(text, ts, opts)
 
@@ -190,6 +236,10 @@ func (c *Client) EditMessage(ctx context.Context, convID string, isGroup bool, t
 
 // EditMessageWithOptions edits a previously sent Signal message with optional quote, mentions, and text styles.
 func (c *Client) EditMessageWithOptions(ctx context.Context, convID string, isGroup bool, targetTS uint64, newText string, opts SendOptions) (uint64, error) {
+	if opts.ExpiresInSeconds == 0 {
+		opts.ExpiresInSeconds = c.resolveEditExpireTimer(convID, isGroup, targetTS)
+	}
+
 	ts := c.nextTimestamp()
 	dm := buildDataMessage(newText, ts, opts)
 	content := &signalpb.Content{
@@ -454,6 +504,10 @@ func buildDataMessage(text string, ts uint64, opts SendOptions) *signalpb.DataMe
 		Timestamp: new(ts),
 	}
 
+	if opts.ExpiresInSeconds > 0 {
+		dm.ExpireTimer = new(opts.ExpiresInSeconds)
+	}
+
 	if opts.Quote != nil && opts.Quote.Timestamp != 0 {
 		q := &signalpb.DataMessage_Quote{
 			Id:   new(opts.Quote.Timestamp),
@@ -549,14 +603,15 @@ func (c *Client) cacheOutbound(convID string, isGroup bool, ts uint64, text stri
 	}
 
 	c.CacheMessage(&ChatMessage{
-		Timestamp:  ts,
-		ConvID:     convID,
-		IsGroup:    isGroup,
-		IsSelfNote: !isGroup && senderACI != "" && convID == senderACI,
-		SenderACI:  senderACI,
-		Text:       text,
-		Mentions:   opts.Mentions,
-		TextStyles: opts.TextStyles,
-		Quote:      opts.Quote,
+		Timestamp:        ts,
+		ConvID:           convID,
+		IsGroup:          isGroup,
+		IsSelfNote:       !isGroup && senderACI != "" && convID == senderACI,
+		SenderACI:        senderACI,
+		Text:             text,
+		Mentions:         opts.Mentions,
+		TextStyles:       opts.TextStyles,
+		Quote:            opts.Quote,
+		ExpiresInSeconds: opts.ExpiresInSeconds,
 	})
 }

@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/base64"
 	"strings"
+	"time"
 
 	"go.mau.fi/mautrix-signal/pkg/libsignalgo"
 	"go.mau.fi/mautrix-signal/pkg/signalmeow/events"
@@ -13,6 +14,17 @@ import (
 
 	"github.com/google/uuid"
 )
+
+const (
+	asyncGroupFetchTimeout  = 15 * time.Second
+	groupFetchErrCooldown   = 30 * time.Second
+	maxGroupFetchErrEntries = 1024
+)
+
+type groupFetchPending struct {
+	pending  bool
+	actorACI string
+}
 
 func (c *Client) handleSignalEvent(evt events.SignalEvent) bool {
 	switch e := evt.(type) {
@@ -104,9 +116,16 @@ func (c *Client) handleDeleteForMe(e *events.DeleteForMe) {
 				continue
 			}
 
+			origTS := m.GetSentTimestamp()
+			deleteTS := e.Timestamp
+
+			if deleteTS == 0 || deleteTS == origTS {
+				deleteTS = max(uint64(max(time.Now().UnixMilli(), 1)), origTS+1)
+			}
+
 			post := &ChatMessage{
-				Timestamp:       m.GetSentTimestamp(),
-				TargetTimestamp: m.GetSentTimestamp(),
+				Timestamp:       deleteTS,
+				TargetTimestamp: origTS,
 				ConvID:          convID,
 				IsGroup:         isGroup,
 				IsSelfNote:      isSelfNote,
@@ -184,13 +203,7 @@ func (c *Client) handleChatEvent(e *events.ChatEvent) {
 		convID = c.normalizeServiceID(convID)
 	}
 
-	if senderACI != "" && c.GetUser(senderACI) == nil {
-		c.CacheUser(&User{ACI: senderACI})
-	}
-
-	if !isGroup && convID != "" && convID != senderACI && c.GetUser(convID) == nil {
-		c.CacheUser(&User{ACI: convID})
-	}
+	c.cacheChatEventUsers(convID, senderACI, isGroup)
 
 	me := c.Me()
 	isSelfNote := !isGroup && me != nil && convID == me.ACI
@@ -199,16 +212,7 @@ func (c *Client) handleChatEvent(e *events.ChatEvent) {
 	case *signalpb.DataMessage:
 		c.handleDataMessage(content, convID, senderACI, isGroup, isSelfNote)
 	case *signalpb.EditMessage:
-		if content.GetDataMessage() == nil {
-			return
-		}
-
-		post := dataMessageToChatMessage(content.GetDataMessage(), convID, senderACI, isGroup, isSelfNote)
-		post.TargetTimestamp = content.GetTargetSentTimestamp()
-
-		c.updateCachedMessage(convID, senderACI, post.TargetTimestamp, post.Text, post.Mentions, post.TextStyles, post.Quote)
-
-		c.emit(&Message{Type: EventPostEdited, Post: post, ConvID: convID, IsGroup: isGroup})
+		c.handleEditMessage(content, convID, senderACI, isGroup, isSelfNote)
 	case *signalpb.TypingMessage:
 		if content.GetAction() == signalpb.TypingMessage_STARTED {
 			c.emit(&Message{
@@ -221,12 +225,38 @@ func (c *Client) handleChatEvent(e *events.ChatEvent) {
 	}
 }
 
+func (c *Client) cacheChatEventUsers(convID, senderACI string, isGroup bool) {
+	if senderACI != "" && c.GetUser(senderACI) == nil {
+		c.CacheUser(&User{ACI: senderACI})
+	}
+
+	if !isGroup && convID != "" && convID != senderACI && c.GetUser(convID) == nil {
+		c.CacheUser(&User{ACI: convID})
+	}
+}
+
+func (c *Client) handleEditMessage(content *signalpb.EditMessage, convID, senderACI string, isGroup, isSelfNote bool) {
+	if content.GetDataMessage() == nil {
+		return
+	}
+
+	c.handleGroupEventMeta(content.GetDataMessage(), convID, senderACI, isGroup)
+
+	post := dataMessageToChatMessage(content.GetDataMessage(), convID, senderACI, isGroup, isSelfNote)
+	post.TargetTimestamp = content.GetTargetSentTimestamp()
+
+	c.updateCachedMessage(convID, senderACI, post.TargetTimestamp, post.Text, post.Mentions, post.TextStyles, post.Quote)
+	c.emit(&Message{Type: EventPostEdited, Post: post, ConvID: convID, IsGroup: isGroup})
+}
+
 func (c *Client) handleDataMessage(dm *signalpb.DataMessage, convID, senderACI string, isGroup, isSelfNote bool) {
 	if dm == nil {
 		return
 	}
 
 	if del := dm.GetDelete(); del != nil {
+		c.handleGroupEventMeta(dm, convID, senderACI, isGroup)
+
 		post := &ChatMessage{
 			Timestamp:       dm.GetTimestamp(),
 			TargetTimestamp: del.GetTargetSentTimestamp(),
@@ -243,30 +273,12 @@ func (c *Client) handleDataMessage(dm *signalpb.DataMessage, convID, senderACI s
 	}
 
 	if react := dm.GetReaction(); react != nil {
-		evType := EventReactionAdded
-		if react.GetRemove() {
-			evType = EventReactionRemoved
-		}
-
-		targetAuthor := resolveACI(react.GetTargetAuthorAci(), react.GetTargetAuthorAciBinary())
-		post := &ChatMessage{
-			Timestamp:       dm.GetTimestamp(),
-			TargetTimestamp: react.GetTargetSentTimestamp(),
-			TargetAuthorACI: targetAuthor,
-			ConvID:          convID,
-			IsGroup:         isGroup,
-			IsSelfNote:      isSelfNote,
-			SenderACI:       senderACI,
-			Emoji:           react.GetEmoji(),
-		}
-		c.emit(&Message{Type: evType, Post: post, ConvID: convID, IsGroup: isGroup})
+		c.handleReactionMessage(dm, react, convID, senderACI, isGroup, isSelfNote)
 
 		return
 	}
 
-	if gv2 := dm.GetGroupV2(); isGroup && gv2 != nil && len(gv2.GetGroupChange()) > 0 {
-		c.handleGroupChange(convID, senderACI)
-	}
+	c.handleGroupEventMeta(dm, convID, senderACI, isGroup)
 
 	post := dataMessageToChatMessage(dm, convID, senderACI, isGroup, isSelfNote)
 	if post.Text == "" && len(post.Attachments) == 0 {
@@ -283,6 +295,46 @@ func (c *Client) handleDataMessage(dm *signalpb.DataMessage, convID, senderACI s
 	c.emit(&Message{Type: EventPosted, Post: post, ConvID: convID, IsGroup: isGroup})
 }
 
+func (c *Client) handleReactionMessage(dm *signalpb.DataMessage, react *signalpb.DataMessage_Reaction, convID, senderACI string, isGroup, isSelfNote bool) {
+	c.handleGroupEventMeta(dm, convID, senderACI, isGroup)
+
+	evType := EventReactionAdded
+	if react.GetRemove() {
+		evType = EventReactionRemoved
+	}
+
+	targetAuthor := resolveACI(react.GetTargetAuthorAci(), react.GetTargetAuthorAciBinary())
+	post := &ChatMessage{
+		Timestamp:       dm.GetTimestamp(),
+		TargetTimestamp: react.GetTargetSentTimestamp(),
+		TargetAuthorACI: targetAuthor,
+		ConvID:          convID,
+		IsGroup:         isGroup,
+		IsSelfNote:      isSelfNote,
+		SenderACI:       senderACI,
+		Emoji:           react.GetEmoji(),
+	}
+	c.emit(&Message{Type: evType, Post: post, ConvID: convID, IsGroup: isGroup})
+}
+
+func (c *Client) handleGroupEventMeta(dm *signalpb.DataMessage, convID, senderACI string, isGroup bool) {
+	if !isGroup {
+		return
+	}
+
+	gv2 := dm.GetGroupV2()
+	if gv2 != nil && len(gv2.GetGroupChange()) > 0 {
+		c.queueGroupFetch(convID, senderACI, true)
+
+		return
+	}
+
+	cached := c.GetGroup(convID)
+	if cached == nil || (gv2 != nil && gv2.GetRevision() > cached.Revision) {
+		c.queueGroupFetch(convID, senderACI, false)
+	}
+}
+
 func (c *Client) markPostedEmitted(convID, senderACI string, ts uint64) bool {
 	if c.emittedPostedCache == nil || convID == "" || ts == 0 {
 		return true
@@ -293,25 +345,116 @@ func (c *Client) markPostedEmitted(convID, senderACI string, ts uint64) bool {
 	return !seen
 }
 
-func (c *Client) handleGroupChange(convID, senderACI string) {
+func (c *Client) queueGroupFetch(convID, senderACI string, explicitChange bool) {
+	if convID == "" || c.closing.Load() {
+		return
+	}
+
+	c.RLock()
+	canFetch := c.sm != nil || c.fetchGroupFunc != nil
+	ctx := c.Ctx
+	c.RUnlock()
+
+	if !canFetch || (ctx != nil && ctx.Err() != nil) {
+		return
+	}
+
+	now := time.Now()
+
+	c.groupFetchMu.Lock()
+	if c.groupFetchInFlight == nil {
+		c.groupFetchInFlight = make(map[string]*groupFetchPending)
+	}
+
+	if state, busy := c.groupFetchInFlight[convID]; busy {
+		if explicitChange {
+			state.pending = true
+			state.actorACI = senderACI
+		}
+
+		c.groupFetchMu.Unlock()
+
+		return
+	}
+
+	if !explicitChange {
+		if until, ok := c.groupFetchErrUntil[convID]; ok && now.Before(until) {
+			c.groupFetchMu.Unlock()
+
+			return
+		}
+	}
+
+	state := &groupFetchPending{}
+	c.groupFetchInFlight[convID] = state
+	c.groupFetchMu.Unlock()
+
+	started := c.goTracked(func() {
+		c.runGroupFetch(convID, senderACI, state)
+	})
+	if !started {
+		c.groupFetchMu.Lock()
+		delete(c.groupFetchInFlight, convID)
+		c.groupFetchMu.Unlock()
+	}
+}
+
+func (c *Client) runGroupFetch(convID, actorACI string, state *groupFetchPending) {
+	for {
+		c.fetchGroupAndEmit(convID, actorACI)
+
+		c.groupFetchMu.Lock()
+		if !state.pending || c.closing.Load() {
+			delete(c.groupFetchInFlight, convID)
+			c.groupFetchMu.Unlock()
+
+			return
+		}
+
+		state.pending = false
+		actorACI = state.actorACI
+		c.groupFetchMu.Unlock()
+	}
+}
+
+func (c *Client) fetchGroupAndEmit(convID, senderACI string) {
 	c.RLock()
 	ctx := c.Ctx
 	c.RUnlock()
+
+	if c.closing.Load() {
+		return
+	}
 
 	if ctx == nil {
 		ctx = context.Background()
 	}
 
-	updated, fetchErr := c.FetchGroup(ctx, convID)
+	if ctx.Err() != nil {
+		return
+	}
+
+	fetchCtx, cancel := context.WithTimeout(ctx, asyncGroupFetchTimeout)
+	defer cancel()
+
+	updated, fetchErr := c.FetchGroup(fetchCtx, convID)
 	if fetchErr != nil {
+		if ctx.Err() != nil || c.closing.Load() {
+			return
+		}
+
+		c.recordGroupFetchError(convID)
+
 		if isGroupForbiddenOrNotFound(fetchErr) {
 			c.handleGroupRemoved(convID, senderACI)
 		} else {
-			c.logger.Debugf("FetchGroup(%s) on GroupChange failed: %v", convID, fetchErr)
+			c.logger.Debugf("FetchGroup(%s) on group event failed: %v", convID, fetchErr)
 		}
 
 		return
 	}
+
+	c.clearGroupFetchError(convID)
 
 	if updated != nil {
 		c.emit(&Message{
@@ -322,6 +465,37 @@ func (c *Client) handleGroupChange(convID, senderACI string) {
 			UserID:  senderACI,
 		})
 	}
+}
+
+func (c *Client) recordGroupFetchError(convID string) {
+	now := time.Now()
+
+	c.groupFetchMu.Lock()
+	defer c.groupFetchMu.Unlock()
+
+	if c.groupFetchErrUntil == nil {
+		c.groupFetchErrUntil = make(map[string]time.Time)
+	}
+
+	if _, exists := c.groupFetchErrUntil[convID]; !exists && len(c.groupFetchErrUntil) >= maxGroupFetchErrEntries {
+		for id, exp := range c.groupFetchErrUntil {
+			if !now.Before(exp) {
+				delete(c.groupFetchErrUntil, id)
+			}
+		}
+
+		if len(c.groupFetchErrUntil) >= maxGroupFetchErrEntries {
+			return
+		}
+	}
+
+	c.groupFetchErrUntil[convID] = now.Add(groupFetchErrCooldown)
+}
+
+func (c *Client) clearGroupFetchError(convID string) {
+	c.groupFetchMu.Lock()
+	delete(c.groupFetchErrUntil, convID)
+	c.groupFetchMu.Unlock()
 }
 
 //nolint:funlen

@@ -29,16 +29,21 @@ func TestNewSignalTransport(t *testing.T) {
 		t.Fatal("expected custom DialContext with timeout and TCP keepalive")
 	}
 
-	if tr.TLSHandshakeTimeout != signalDialTimeout || tr.IdleConnTimeout != signalIdleConnTimeout {
-		t.Fatalf("unexpected timeouts: tls=%s idle=%s", tr.TLSHandshakeTimeout, tr.IdleConnTimeout)
+	if tr.TLSHandshakeTimeout != signalDialTimeout ||
+		tr.ResponseHeaderTimeout != signalResponseHeaderTimeout ||
+		tr.IdleConnTimeout != signalIdleConnTimeout {
+		t.Fatalf("unexpected timeouts: tls=%s hdr=%s idle=%s",
+			tr.TLSHandshakeTimeout, tr.ResponseHeaderTimeout, tr.IdleConnTimeout)
 	}
 
 	if tr.HTTP2 == nil || tr.HTTP2.SendPingTimeout != signalH2SendPing || tr.HTTP2.PingTimeout != signalH2PingTimeout {
 		t.Fatalf("unexpected HTTP2 config: %#v", tr.HTTP2)
 	}
 
-	if signalDialTimeout != 15*time.Second || signalKeepAlive != 30*time.Second {
-		t.Fatal("unexpected dial/keepalive timeout defaults")
+	if signalDialTimeout != 15*time.Second ||
+		signalResponseHeaderTimeout != 30*time.Second ||
+		signalKeepAlive != 30*time.Second {
+		t.Fatal("unexpected dial/header/keepalive timeout defaults")
 	}
 }
 

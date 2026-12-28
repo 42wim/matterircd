@@ -12,12 +12,13 @@ import (
 )
 
 const (
-	signalDialTimeout      = 15 * time.Second
-	signalKeepAlive        = 30 * time.Second
-	signalIdleConnTimeout  = 120 * time.Second
-	signalH2SendPing       = 45 * time.Second
-	signalH2PingTimeout    = 15 * time.Second
-	signalPingTimeoutLimit = 2
+	signalDialTimeout           = 15 * time.Second
+	signalResponseHeaderTimeout = 30 * time.Second
+	signalKeepAlive             = 30 * time.Second
+	signalIdleConnTimeout       = 120 * time.Second
+	signalH2SendPing            = 45 * time.Second
+	signalH2PingTimeout         = 15 * time.Second
+	signalPingTimeoutLimit      = 2
 )
 
 var configureSignalNetOnce sync.Once
@@ -35,6 +36,7 @@ func newSignalTransport() *http.Transport {
 		MaxIdleConnsPerHost:   10,
 		IdleConnTimeout:       signalIdleConnTimeout,
 		TLSHandshakeTimeout:   signalDialTimeout,
+		ResponseHeaderTimeout: signalResponseHeaderTimeout,
 		ExpectContinueTimeout: time.Second,
 		HTTP2: &http.HTTP2Config{
 			SendPingTimeout: signalH2SendPing,

@@ -352,7 +352,9 @@ func (h *historyStore) setExpiry(convID, msgID string, expiresAt time.Time) {
 	if ch, ok := h.convs[convID]; ok {
 		for i := range ch.entries {
 			if ch.entries[i].msgID == msgID {
-				ch.entries[i].expiresAt = expiresAt
+				if ch.entries[i].expiresAt.IsZero() || expiresAt.Before(ch.entries[i].expiresAt) {
+					ch.entries[i].expiresAt = expiresAt
+				}
 
 				return
 			}

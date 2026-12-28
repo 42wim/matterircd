@@ -232,16 +232,47 @@ func styleMarkdownDelim(style string) string {
 	}
 }
 
-// formatOutboundMessage parses outbound Markdown into Signal TextStyles (when
-// DisableMarkdown is false) and, for groups, resolves @nick mentions into
-// \uFFFC placeholders while adjusting style UTF-16 offsets.
+func unwrapCTCPAction(text string) (string, bool) {
+	after, ok := strings.CutPrefix(text, "\x01ACTION ")
+	if !ok {
+		return text, false
+	}
+
+	return strings.TrimSuffix(after, "\x01"), true
+}
+
+func utf16StringLen(s string) uint32 {
+	var n uint32
+	for _, r := range s {
+		n += runeUTF16Len(r)
+	}
+
+	return n
+}
+
+// formatOutboundMessage unwraps IRC CTCP ACTION (/me), parses outbound Markdown
+// into Signal TextStyles (when DisableMarkdown is false), and, for groups,
+// resolves @nick mentions into \uFFFC placeholders while adjusting style UTF-16 offsets.
 func (s *Signal) formatOutboundMessage(text, convID string, isGroup bool) (string, []signalclient.Mention, []signalclient.TextStyle) {
-	body := text
+	body, isAction := unwrapCTCPAction(text)
 
 	var styles []signalclient.TextStyle
 
 	if !s.FormatterConfig().DisableMarkdown {
-		body, styles = parseOutboundMarkdown(text)
+		body, styles = parseOutboundMarkdown(body)
+	}
+
+	if isAction {
+		if totalLen := utf16StringLen(body); totalLen > 0 {
+			styles = slices.DeleteFunc(styles, func(st signalclient.TextStyle) bool {
+				return st.Style == styleItalic
+			})
+			styles = append([]signalclient.TextStyle{{
+				Style:  styleItalic,
+				Start:  0,
+				Length: totalLen,
+			}}, styles...)
+		}
 	}
 
 	if !isGroup {
