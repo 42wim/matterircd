@@ -88,19 +88,43 @@ jobs:
           go-version: '1.27'
           cache: false
 
-      - name: Cache Go build
+      - name: Restore Go build cache
+        id: cache-restore
         if: >-
           github.event_name == 'push' ||
           needs.changes.outputs.lint == 'true' ||
           needs.changes.result == 'failure'
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.cache/go-build
             ~/.cache/golangci-lint
-          key: go-build-lint-${{ runner.os }}-${{ steps.go.outputs.go-version }}-${{ hashFiles('go.sum') }}
+            ~/.cache/go-build-baseline
+          key: go-build-lint-v2-${{ runner.os }}-${{ steps.go.outputs.go-version }}-${{ hashFiles('go.sum') }}
           restore-keys: |
-            go-build-lint-${{ runner.os }}-${{ steps.go.outputs.go-version }}-
+            go-build-lint-v2-${{ runner.os }}-${{ steps.go.outputs.go-version }}-
+
+      - name: Prune oversized Go build cache before lint
+        if: github.event_name == 'push' && steps.cache-restore.outputs.cache-hit != 'true'
+        run: |
+          cache_size() {
+            local total=0 d s
+            for d in "$@"; do
+              if [ -d "$d" ]; then
+                s=$(du -sb "$d" | cut -f1)
+                total=$((total + s))
+              fi
+            done
+            echo "$total"
+          }
+          if [ -f "$HOME/.cache/go-build-baseline" ]; then
+            base=$(cat "$HOME/.cache/go-build-baseline")
+            cur=$(cache_size "$HOME/.cache/go-build" "$HOME/.cache/golangci-lint")
+            if [[ "$base" =~ ^[0-9]+$ ]] && [ "$base" -gt 0 ] && [ "$cur" -gt $((base * 3 / 2)) ]; then
+              echo "Lint cache ($cur B) exceeded 1.5x baseline ($base B); clearing for fresh rebuild."
+              rm -rf "$HOME/.cache/go-build" "$HOME/.cache/golangci-lint" "$HOME/.cache/go-build-baseline"
+            fi
+          fi
 
       - name: Run golangci-lint
         if: >-
@@ -112,7 +136,46 @@ jobs:
           version: v2.15.0
           skip-cache: true
 
-  test-build-upload:
+      - name: Update Go build cache baseline
+        if: github.event_name == 'push' && steps.cache-restore.outputs.cache-hit != 'true'
+        run: |
+          cache_size() {
+            local total=0 d s
+            for d in "$@"; do
+              if [ -d "$d" ]; then
+                s=$(du -sb "$d" | cut -f1)
+                total=$((total + s))
+              fi
+            done
+            echo "$total"
+          }
+          mkdir -p "$HOME/.cache"
+          cur=$(cache_size "$HOME/.cache/go-build" "$HOME/.cache/golangci-lint")
+          if [ -f "$HOME/.cache/go-build-baseline" ]; then
+            base=$(cat "$HOME/.cache/go-build-baseline")
+            if [[ "$base" =~ ^[0-9]+$ ]] && [ "$base" -gt 0 ] && [ "$cur" -gt $((base * 3 / 2)) ] && command -v golangci-lint >/dev/null 2>&1; then
+              echo "Lint cache ($cur B) exceeded 1.5x baseline ($base B) after lint; rebuilding fresh cache."
+              rm -rf "$HOME/.cache/go-build" "$HOME/.cache/golangci-lint" "$HOME/.cache/go-build-baseline"
+              golangci-lint run
+              cur=$(cache_size "$HOME/.cache/go-build" "$HOME/.cache/golangci-lint")
+              echo "$cur" > "$HOME/.cache/go-build-baseline"
+            fi
+          else
+            echo "$cur" > "$HOME/.cache/go-build-baseline"
+          fi
+
+      - name: Save Go build cache
+        if: github.event_name == 'push' && steps.cache-restore.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cache/go-build
+            ~/.cache/golangci-lint
+            ~/.cache/go-build-baseline
+          key: go-build-lint-v2-${{ runner.os }}-${{ steps.go.outputs.go-version }}-${{ hashFiles('go.sum') }}
+
+  test:
     needs: changes
     if: >-
       !cancelled() &&
@@ -126,62 +189,202 @@ jobs:
         platform: [ubuntu-26.04]
     runs-on: ${{ matrix.platform }}
     steps:
-    - name: Checkout code
-      uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
-      with:
+      - name: Checkout code
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+
+      - name: Install Go
+        id: go
+        uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c # v6.4.0
+        with:
+          go-version: ${{ matrix.go-version }}
+          cache: false
+
+      - name: Restore Go build cache
+        id: cache-restore
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cache/go-build
+            ~/.cache/go-build-baseline
+          key: go-build-test-v2-${{ runner.os }}-${{ steps.go.outputs.go-version }}-${{ hashFiles('go.sum') }}
+          restore-keys: |
+            go-build-test-v2-${{ runner.os }}-${{ steps.go.outputs.go-version }}-
+
+      - name: Prune oversized Go build cache before test
+        if: github.event_name == 'push' && steps.cache-restore.outputs.cache-hit != 'true'
+        run: |
+          if [ -f "$HOME/.cache/go-build-baseline" ] && [ -d "$HOME/.cache/go-build" ]; then
+            base=$(cat "$HOME/.cache/go-build-baseline")
+            cur=$(du -sb "$HOME/.cache/go-build" | cut -f1)
+            if [[ "$base" =~ ^[0-9]+$ ]] && [ "$base" -gt 0 ] && [ "$cur" -gt $((base * 3 / 2)) ]; then
+              echo "Go test cache ($cur B) exceeded 1.5x baseline ($base B); clearing for fresh rebuild."
+              rm -rf "$HOME/.cache/go-build" "$HOME/.cache/go-build-baseline"
+            fi
+          fi
+
+      - name: Downgrade go.mod if needed
+        # GOTOOLCHAIN=local prevents Go from auto-downloading
+        env:
+          GOTOOLCHAIN: local
+        run: |
+          mod_ver=$(grep -m1 '^go ' go.mod | cut -d' ' -f2)
+          cur_ver="${{ steps.go.outputs.go-version }}"
+          if [ -n "$mod_ver" ] && [ "$cur_ver" != "$mod_ver" ] && [ "$(printf '%s\n%s\n' "$cur_ver" "$mod_ver" | sort -V | awk 'NR==1')" = "$cur_ver" ]; then
+            go mod edit -go="$cur_ver"
+          fi
+
+      - name: Test
+        run: go test -race ./... -mod=vendor
+
+      - name: Update Go build cache baseline
+        if: github.event_name == 'push' && steps.cache-restore.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p "$HOME/.cache"
+          if [ -d "$HOME/.cache/go-build" ]; then
+            cur=$(du -sb "$HOME/.cache/go-build" | cut -f1)
+            if [ -f "$HOME/.cache/go-build-baseline" ]; then
+              base=$(cat "$HOME/.cache/go-build-baseline")
+              if [[ "$base" =~ ^[0-9]+$ ]] && [ "$base" -gt 0 ] && [ "$cur" -gt $((base * 3 / 2)) ]; then
+                echo "Go test cache ($cur B) exceeded 1.5x baseline ($base B) after test; rebuilding fresh cache."
+                rm -rf "$HOME/.cache/go-build" "$HOME/.cache/go-build-baseline"
+                go test -race -run='^$' ./... -mod=vendor
+                cur=$(du -sb "$HOME/.cache/go-build" | cut -f1)
+                echo "$cur" > "$HOME/.cache/go-build-baseline"
+              fi
+            else
+              echo "$cur" > "$HOME/.cache/go-build-baseline"
+            fi
+          fi
+
+      - name: Save Go build cache
+        if: github.event_name == 'push' && steps.cache-restore.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cache/go-build
+            ~/.cache/go-build-baseline
+          key: go-build-test-v2-${{ runner.os }}-${{ steps.go.outputs.go-version }}-${{ hashFiles('go.sum') }}
+
+  build:
+    needs: changes
+    if: >-
+      !cancelled() &&
+      needs.changes.result != 'skipped' &&
+      (github.event_name == 'push' ||
+       needs.changes.outputs.go == 'true' ||
+       needs.changes.result == 'failure')
+    runs-on: ubuntu-26.04
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
           fetch-depth: 0
-    - name: Install Go
-      id: go
-      uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c # v6.4.0
-      with:
-        go-version: ${{ matrix.go-version }}
-        cache: false
-    - name: Cache Go build
-      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-      with:
-        path: ~/.cache/go-build
-        key: go-build-test-${{ runner.os }}-${{ steps.go.outputs.go-version }}-${{ hashFiles('go.sum') }}
-        restore-keys: |
-          go-build-test-${{ runner.os }}-${{ steps.go.outputs.go-version }}-
-    - name: Downgrade go.mod for Go ${{ matrix.go-version }}
-      # GOTOOLCHAIN=local prevents Go from auto-downloading
-      env:
-        GOTOOLCHAIN: local
-      run: |
-        go mod edit -go=${{ matrix.go-version }}
-    - name: Test
-      run: go test -race ./... -mod=vendor
-    - name: Build
-      run: |
-        mkdir -p output/{win,lin,arm,mac}
-        VERSION=$(git describe --tags)
-        GITHASH=$(git log --pretty=format:'%h' -n 1)
-        CGO_ENABLED=1 GOOS=linux GOARCH=amd64 go build -mod=vendor -trimpath -tags=goolm -ldflags "-s -w -X main.githash=$GITHASH" -o output/lin/matterircd-$VERSION-linux-amd64 &
-        p1=$!
-        CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -mod=vendor -trimpath -tags=goolm -ldflags "-s -w -X main.githash=$GITHASH" -o output/win/matterircd-$VERSION-windows-amd64.exe &
-        p2=$!
-        CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go build -mod=vendor -trimpath -tags=goolm -ldflags "-s -w -X main.githash=$GITHASH" -o output/mac/matterircd-$VERSION-darwin-amd64 &
-        p3=$!
-        fail=0
-        wait "$p1" || fail=1
-        wait "$p2" || fail=1
-        wait "$p3" || fail=1
-        exit "$fail"
-    - name: Upload linux 64-bit
-      if: github.event_name == 'push' && startsWith(matrix.go-version,'1.26')
-      uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-      with:
-        name: matterircd-linux-64bit
-        path: output/lin
-    - name: Upload windows 64-bit
-      if: github.event_name == 'push' && startsWith(matrix.go-version,'1.26')
-      uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-      with:
-        name: matterircd-windows-64bit
-        path: output/win
-    - name: Upload darwin 64-bit
-      if: github.event_name == 'push' && startsWith(matrix.go-version,'1.26')
-      uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-      with:
-        name: matterircd-darwin-64bit
-        path: output/mac
+
+      - name: Install Go
+        id: go
+        uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c # v6.4.0
+        with:
+          go-version: '1.26'
+          cache: false
+
+      - name: Restore Go build cache
+        id: cache-restore
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cache/go-build
+            ~/.cache/go-build-baseline
+          key: go-build-dist-v2-${{ runner.os }}-${{ steps.go.outputs.go-version }}-${{ hashFiles('go.sum') }}
+          restore-keys: |
+            go-build-dist-v2-${{ runner.os }}-${{ steps.go.outputs.go-version }}-
+
+      - name: Prune oversized Go build cache before build
+        if: github.event_name == 'push' && steps.cache-restore.outputs.cache-hit != 'true'
+        run: |
+          if [ -f "$HOME/.cache/go-build-baseline" ] && [ -d "$HOME/.cache/go-build" ]; then
+            base=$(cat "$HOME/.cache/go-build-baseline")
+            cur=$(du -sb "$HOME/.cache/go-build" | cut -f1)
+            if [[ "$base" =~ ^[0-9]+$ ]] && [ "$base" -gt 0 ] && [ "$cur" -gt $((base * 3 / 2)) ]; then
+              echo "Go dist cache ($cur B) exceeded 1.5x baseline ($base B); clearing for fresh rebuild."
+              rm -rf "$HOME/.cache/go-build" "$HOME/.cache/go-build-baseline"
+            fi
+          fi
+
+      - name: Downgrade go.mod if needed
+        # GOTOOLCHAIN=local prevents Go from auto-downloading
+        env:
+          GOTOOLCHAIN: local
+        run: |
+          mod_ver=$(grep -m1 '^go ' go.mod | cut -d' ' -f2)
+          cur_ver="${{ steps.go.outputs.go-version }}"
+          if [ -n "$mod_ver" ] && [ "$cur_ver" != "$mod_ver" ] && [ "$(printf '%s\n%s\n' "$cur_ver" "$mod_ver" | sort -V | awk 'NR==1')" = "$cur_ver" ]; then
+            go mod edit -go="$cur_ver"
+          fi
+
+      - name: Build
+        run: |
+          run_builds() {
+            mkdir -p output/{win,lin,arm,mac}
+            VERSION=$(git describe --tags)
+            GITHASH=$(git log --pretty=format:'%h' -n 1)
+            CGO_ENABLED=1 GOOS=linux GOARCH=amd64 go build -mod=vendor -trimpath -tags=goolm -ldflags "-s -w -X main.githash=$GITHASH" -o output/lin/matterircd-$VERSION-linux-amd64 &
+            p1=$!
+            CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -mod=vendor -trimpath -tags=goolm -ldflags "-s -w -X main.githash=$GITHASH" -o output/win/matterircd-$VERSION-windows-amd64.exe &
+            p2=$!
+            CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go build -mod=vendor -trimpath -tags=goolm -ldflags "-s -w -X main.githash=$GITHASH" -o output/mac/matterircd-$VERSION-darwin-amd64 &
+            p3=$!
+            fail=0
+            wait "$p1" || fail=1
+            wait "$p2" || fail=1
+            wait "$p3" || fail=1
+            return "$fail"
+          }
+          run_builds
+          if [ "${{ github.event_name }}" = "push" ] && [ "${{ steps.cache-restore.outputs.cache-hit }}" != "true" ] && [ -d "$HOME/.cache/go-build" ]; then
+            mkdir -p "$HOME/.cache"
+            cur=$(du -sb "$HOME/.cache/go-build" | cut -f1)
+            if [ -f "$HOME/.cache/go-build-baseline" ]; then
+              base=$(cat "$HOME/.cache/go-build-baseline")
+              if [[ "$base" =~ ^[0-9]+$ ]] && [ "$base" -gt 0 ] && [ "$cur" -gt $((base * 3 / 2)) ]; then
+                echo "Go dist cache ($cur B) exceeded 1.5x baseline ($base B) after build; rebuilding fresh cache."
+                rm -rf "$HOME/.cache/go-build" "$HOME/.cache/go-build-baseline"
+                run_builds
+                cur=$(du -sb "$HOME/.cache/go-build" | cut -f1)
+                echo "$cur" > "$HOME/.cache/go-build-baseline"
+              fi
+            else
+              echo "$cur" > "$HOME/.cache/go-build-baseline"
+            fi
+          fi
+
+      - name: Save Go build cache
+        if: github.event_name == 'push' && steps.cache-restore.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cache/go-build
+            ~/.cache/go-build-baseline
+          key: go-build-dist-v2-${{ runner.os }}-${{ steps.go.outputs.go-version }}-${{ hashFiles('go.sum') }}
+
+      - name: Upload linux 64-bit
+        if: github.event_name == 'push'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: matterircd-linux-64bit
+          path: output/lin
+
+      - name: Upload windows 64-bit
+        if: github.event_name == 'push'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: matterircd-windows-64bit
+          path: output/win
+
+      - name: Upload darwin 64-bit
+        if: github.event_name == 'push'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: matterircd-darwin-64bit
+          path: output/mac
