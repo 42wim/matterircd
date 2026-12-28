@@ -27,6 +27,7 @@ const (
 	lastSentSummaryLen        = 90
 	msgRoomCacheSize          = 2000
 	msgTextCacheSize          = 2000
+	typingCacheSize           = 256
 	msgTextMaxBytes           = 1024
 	maxHistoryFetchLimit      = 200
 	defaultSearchCount        = 20
@@ -65,11 +66,16 @@ type RocketChat struct {
 	initDone  chan struct{}
 	readyOnce sync.Once
 
-	connected   atomic.Bool
-	authExpired atomic.Bool
-	loggedOut   atomic.Bool
-	ready       atomic.Bool
-	usersReady  atomic.Bool
+	connected        atomic.Bool
+	authExpired      atomic.Bool
+	loggedOut        atomic.Bool
+	ready            atomic.Bool
+	usersReady       atomic.Bool
+	initialLoginDone atomic.Bool
+	authNotified     atomic.Bool
+
+	authErrMu      sync.Mutex
+	authExpiredErr error
 
 	reconnectMu       sync.Mutex
 	reconnectRunning  bool
@@ -86,7 +92,8 @@ type RocketChat struct {
 	roomMetaMu sync.Mutex
 	roomMeta   map[string]roomSnapshot
 
-	lastTypingSent sync.Map
+	typingMu       sync.Mutex
+	lastTypingSent *lru.Cache[string, int64]
 
 	workerMu             sync.Mutex
 	wg                   sync.WaitGroup
@@ -151,20 +158,43 @@ func New(ctx context.Context, cfg *config.Config, cred bridge.Credentials, event
 		r.loggedOut.Store(true)
 		cancel()
 
+		if errors.Is(err, rocketchatclient.ErrAuthExpired) {
+			return nil, nil, bridge.WrapAuthExpired(err)
+		}
+
 		return nil, nil, err
 	}
 
+	return r.finalizeStartup(rc, cfg, onWsDisconnect)
+}
+
+func (r *RocketChat) finalizeStartup(rc *rocketchatclient.Client, cfg *config.Config, onWsDisconnect []func(error)) (bridge.Bridger, *rocketchatclient.Client, error) {
 	r.rc = rc
 	r.host = parseServerHost(rc.BaseURL())
 
 	setLogLevels := makeLogLevelSetter(rc)
 	r.unregisterReloadHook = cfg.RegisterReloadHook(setLogLevels)
-	r.connected.Store(true)
 
 	if r.authExpired.Load() {
 		r.abortStartup(rc)
 
-		return nil, nil, bridge.WrapAuthExpired(rocketchatclient.ErrAuthExpired)
+		return nil, nil, r.storedAuthExpiredErr()
+	}
+
+	r.connected.Store(true)
+	r.initialLoginDone.Store(true)
+
+	// Re-check after publishing initialLoginDone in case ErrAuthExpired fired in the
+	// narrow window right before initialLoginDone became true.
+	if r.authExpired.Load() {
+		r.connected.Store(false)
+
+		var onDisconnect func(error)
+		if len(onWsDisconnect) > 0 {
+			onDisconnect = onWsDisconnect[0]
+		}
+
+		r.notifyAuthExpired(onDisconnect, r.storedAuthExpiredErr())
 	}
 
 	return r, rc, nil
@@ -238,7 +268,51 @@ func (r *RocketChat) initCaches() {
 	r.msgParentCache, _ = lru.New[string, cachedParent](msgRoomCacheSize)
 	r.msgThreadCache, _ = lru.New[string, string](msgRoomCacheSize)
 	r.msgLastSentCache, _ = lru.New[string, string](10)
+	r.lastTypingSent, _ = lru.New[string, int64](typingCacheSize)
 	r.roomMeta = make(map[string]roomSnapshot)
+}
+
+func (r *RocketChat) recordAuthExpired(err error) error {
+	if err == nil {
+		err = rocketchatclient.ErrAuthExpired
+	}
+
+	wrapped := bridge.WrapAuthExpired(err)
+
+	r.authErrMu.Lock()
+	if r.authExpiredErr == nil {
+		r.authExpiredErr = wrapped
+	}
+
+	stored := r.authExpiredErr
+	r.authErrMu.Unlock()
+
+	r.authExpired.Store(true)
+	r.connected.Store(false)
+
+	return stored
+}
+
+func (r *RocketChat) storedAuthExpiredErr() error {
+	r.authErrMu.Lock()
+	err := r.authExpiredErr
+	r.authErrMu.Unlock()
+
+	if err != nil {
+		return err
+	}
+
+	return bridge.WrapAuthExpired(rocketchatclient.ErrAuthExpired)
+}
+
+func (r *RocketChat) notifyAuthExpired(onDisconnect func(error), err error) {
+	if onDisconnect == nil || r.loggedOut.Load() {
+		return
+	}
+
+	if r.authNotified.CompareAndSwap(false, true) {
+		onDisconnect(err)
+	}
 }
 
 func (r *RocketChat) disconnectHandler(onWsDisconnect []func(error)) func(error) {
@@ -252,13 +326,16 @@ func (r *RocketChat) disconnectHandler(onWsDisconnect []func(error)) func(error)
 			return
 		}
 
-		isAuthExpired := errors.Is(err, rocketchatclient.ErrAuthExpired)
-		if isAuthExpired {
-			r.authExpired.Store(true)
-			r.connected.Store(false)
+		if errors.Is(err, rocketchatclient.ErrAuthExpired) {
+			wrapped := r.recordAuthExpired(err)
+			if r.initialLoginDone.Load() {
+				r.notifyAuthExpired(onDisconnect, wrapped)
+			}
 
-			err = bridge.WrapAuthExpired(err)
-		} else if !r.ready.Load() {
+			return
+		}
+
+		if !r.initialLoginDone.Load() || !r.ready.Load() || r.authExpired.Load() {
 			return
 		}
 
@@ -311,14 +388,14 @@ func (r *RocketChat) Ready() {
 		return
 	}
 
-	if r.rc == nil || r.loggedOut.Load() || r.ctx.Err() != nil {
+	if r.rc == nil || r.loggedOut.Load() || r.authExpired.Load() || r.ctx.Err() != nil {
 		return
 	}
 
 	r.readyOnce.Do(func() {
 		r.seedRoomMeta()
 
-		if r.loggedOut.Load() || r.ctx.Err() != nil {
+		if r.loggedOut.Load() || r.authExpired.Load() || r.ctx.Err() != nil {
 			return
 		}
 
@@ -326,7 +403,7 @@ func (r *RocketChat) Ready() {
 
 		if r.onConnect != nil {
 			r.goTracked(func() {
-				if r.loggedOut.Load() || r.ctx.Err() != nil {
+				if r.loggedOut.Load() || r.authExpired.Load() || r.ctx.Err() != nil {
 					return
 				}
 
@@ -378,7 +455,7 @@ func (r *RocketChat) UsersPartial() (bool, int) {
 
 // OnUsersLoaded implements rocketchatclient.UsersLoadedHandler.
 func (r *RocketChat) OnUsersLoaded() {
-	if r.loggedOut.Load() || r.ctx.Err() != nil {
+	if r.loggedOut.Load() || r.authExpired.Load() || r.ctx.Err() != nil {
 		return
 	}
 
@@ -391,7 +468,7 @@ func (r *RocketChat) OnUsersLoaded() {
 
 // OnReconnect implements rocketchatclient.ReconnectHandler.
 func (r *RocketChat) OnReconnect(downtime time.Duration) {
-	if !r.ready.Load() || r.loggedOut.Load() || r.ctx.Err() != nil {
+	if !r.ready.Load() || r.loggedOut.Load() || r.authExpired.Load() || r.ctx.Err() != nil {
 		return
 	}
 
@@ -455,7 +532,7 @@ func (r *RocketChat) runHeavyReconnect() {
 		r.reconnectPending = false
 		r.reconnectMu.Unlock()
 
-		if r.loggedOut.Load() || r.ctx.Err() != nil {
+		if r.loggedOut.Load() || r.authExpired.Load() || r.ctx.Err() != nil {
 			r.finishHeavyReconnect()
 
 			return
@@ -467,7 +544,7 @@ func (r *RocketChat) runHeavyReconnect() {
 				logger.Debugf("rocketchat reconnect room refresh failed: %v", err)
 			}
 
-			if r.loggedOut.Load() || r.ctx.Err() != nil {
+			if r.loggedOut.Load() || r.authExpired.Load() || r.ctx.Err() != nil {
 				r.finishHeavyReconnect()
 
 				return
@@ -481,7 +558,7 @@ func (r *RocketChat) runHeavyReconnect() {
 		r.onConnect()
 
 		r.reconnectMu.Lock()
-		if !r.reconnectPending || r.loggedOut.Load() || r.ctx.Err() != nil {
+		if !r.reconnectPending || r.loggedOut.Load() || r.authExpired.Load() || r.ctx.Err() != nil {
 			r.reconnectRunning = false
 			r.reconnectPending = false
 			r.reconnectMu.Unlock()
@@ -682,7 +759,7 @@ func (r *RocketChat) reactionParentContext(ctx context.Context, msgID string, rc
 			return cp.threadID, cp.author, ""
 		}
 
-		return "", nil, ""
+		return r.cachedReactionParent(msgID)
 	}
 
 	cp, ok := r.resolveParentContext(ctx, msgID)
@@ -696,6 +773,87 @@ func (r *RocketChat) reactionParentContext(ctx context.Context, msgID string, rc
 	}
 
 	return cp.threadID, cp.author, text
+}
+
+func (r *RocketChat) cachedReactionParent(msgID string) (string, *bridge.UserInfo, string) {
+	var (
+		threadID  string
+		authorRef rocketchatclient.UserRef
+	)
+
+	if r.rc != nil {
+		if msg, ok := r.rc.CachedMessage(msgID); ok && msg != nil {
+			threadID = msg.ThreadID
+			authorRef = msg.User
+		}
+	}
+
+	if threadID == "" && r.msgThreadCache != nil {
+		if cachedThread, ok := r.msgThreadCache.Get(msgID); ok {
+			threadID = cachedThread
+		}
+	}
+
+	if authorRef.ID == "" && authorRef.Username == "" && r.msgAuthorCache != nil {
+		if cachedAuthor, ok := r.msgAuthorCache.Get(msgID); ok {
+			authorRef = cachedAuthor
+		}
+	}
+
+	return threadID, r.cachedSenderInfo(authorRef), ""
+}
+
+func (r *RocketChat) cachedClientUser(ref rocketchatclient.UserRef) *rocketchatclient.User {
+	if r.rc == nil {
+		return nil
+	}
+
+	if ref.ID != "" {
+		if u, ok := r.rc.User(ref.ID); ok {
+			return u
+		}
+	}
+
+	if ref.Username != "" {
+		if u, ok := r.rc.UserByUsername(ref.Username); ok {
+			return u
+		}
+	}
+
+	return nil
+}
+
+func (r *RocketChat) cachedSenderInfo(ref rocketchatclient.UserRef) *bridge.UserInfo {
+	if ref.ID == "" && ref.Username == "" {
+		return nil
+	}
+
+	if u := r.cachedClientUser(ref); u != nil {
+		return r.toBridgeUser(u)
+	}
+
+	meID := ""
+	if r.rc != nil {
+		meID = r.rc.UserID()
+	}
+
+	isMe := ref.ID != "" && ref.ID == meID
+	if isMe && r.rc != nil {
+		return r.GetMe()
+	}
+
+	nick := cmp.Or(ref.Username, ref.ID)
+	realName := cmp.Or(ref.Name, nick)
+
+	return &bridge.UserInfo{
+		Nick:      nick,
+		User:      ref.ID,
+		Real:      realName,
+		Username:  ref.Username,
+		FirstName: ref.Name,
+		Ghost:     !isMe,
+		Me:        isMe,
+	}
 }
 
 func (r *RocketChat) emitReaction(ev *rocketchatclient.ReactionEvent, sender, receiver, parentUser *bridge.UserInfo, parentID, chType, emoji, text string) {
@@ -884,6 +1042,11 @@ func (r *RocketChat) OnMember(ev *rocketchatclient.MemberEvent) {
 		actor = &bridge.UserInfo{Nick: "system"}
 	}
 
+	createAt := time.Now().UnixMilli()
+	if !ev.Timestamp.IsZero() {
+		createAt = ev.Timestamp.UnixMilli()
+	}
+
 	switch ev.Action {
 	case "join":
 		r.sendEvent(&bridge.Event{
@@ -892,6 +1055,7 @@ func (r *RocketChat) OnMember(ev *rocketchatclient.MemberEvent) {
 				Adder:     actor,
 				Added:     []*bridge.UserInfo{target},
 				ChannelID: ev.RoomID,
+				CreateAt:  createAt,
 			},
 		})
 	case "leave":
@@ -901,6 +1065,7 @@ func (r *RocketChat) OnMember(ev *rocketchatclient.MemberEvent) {
 				Remover:   actor,
 				Removed:   []*bridge.UserInfo{target},
 				ChannelID: ev.RoomID,
+				CreateAt:  createAt,
 			},
 		})
 	}
@@ -957,7 +1122,7 @@ func (r *RocketChat) OnPresence(userID, status string) {
 
 // OnUserUpdate implements rocketchatclient.UserUpdateHandler.
 func (r *RocketChat) OnUserUpdate(u *rocketchatclient.User) {
-	if !r.ready.Load() || u == nil || u.ID == "" {
+	if !r.ready.Load() || r.loggedOut.Load() || r.authExpired.Load() || u == nil || u.ID == "" {
 		return
 	}
 
@@ -2130,7 +2295,9 @@ func (r *RocketChat) purgeCaches() {
 	clear(r.roomMeta)
 	r.roomMetaMu.Unlock()
 
-	r.lastTypingSent.Clear()
+	r.typingMu.Lock()
+	purgeLRU(r.lastTypingSent)
+	r.typingMu.Unlock()
 }
 
 func purgeLRU[K comparable, V any](c *lru.Cache[K, V]) {
@@ -2478,15 +2645,24 @@ func (r *RocketChat) GetChannelName(ctx context.Context, channelID string) strin
 }
 
 func (r *RocketChat) GetChannelID(ctx context.Context, name, teamID string) string {
+	explicitChannel := strings.HasPrefix(name, "#")
 	clean := strings.TrimPrefix(name, "#")
 
+	if clean == "" {
+		return ""
+	}
+
 	for _, room := range r.rc.Rooms() {
+		if explicitChannel && r.isOneToOneDM(room) {
+			continue
+		}
+
 		if room.ID == clean || r.roomName(room) == clean {
 			return room.ID
 		}
 	}
 
-	if strings.HasPrefix(name, "#") {
+	if explicitChannel {
 		return ""
 	}
 
@@ -2892,39 +3068,127 @@ func (r *RocketChat) UpdateLastViewedUser(ctx context.Context, userID string) er
 	return r.rc.MarkRead(ctx, roomID)
 }
 
-func (r *RocketChat) SendTyping(ctx context.Context, channelName string) {
-	rc := r.cfg.Current()
-	if r.loggedOut.Load() || r.ctx.Err() != nil || !rc.EnableTyping || rc.DisableSendTyping || channelName == "" || strings.HasPrefix(channelName, "&") {
-		return
-	}
-
+func (r *RocketChat) allowSendTyping(roomID string, now int64) bool {
 	const typingDebounceSec = 4
 
-	lastVal, ok := r.lastTypingSent.Load(channelName)
-	if !ok {
-		lastVal, _ = r.lastTypingSent.LoadOrStore(channelName, new(atomic.Int64))
+	r.typingMu.Lock()
+	defer r.typingMu.Unlock()
+
+	if r.lastTypingSent == nil {
+		r.lastTypingSent, _ = lru.New[string, int64](typingCacheSize)
 	}
 
-	lastPtr, ok := lastVal.(*atomic.Int64)
-	if !ok {
-		return
+	if last, ok := r.lastTypingSent.Get(roomID); ok && now-last < typingDebounceSec {
+		return false
 	}
 
-	now := time.Now().Unix()
-	last := lastPtr.Load()
+	r.lastTypingSent.Add(roomID, now)
 
-	if now-last < typingDebounceSec || !lastPtr.CompareAndSwap(last, now) {
-		return
+	return true
+}
+
+func (r *RocketChat) resolveCachedPostRoomID(pID string) string {
+	if pID == "" {
+		return ""
 	}
 
-	var roomID string
+	if r.msgRoomCache != nil {
+		if roomID, found := r.msgRoomCache.Get(pID); found {
+			return roomID
+		}
+	}
+
+	if msg, found := r.rc.CachedMessage(pID); found && msg != nil {
+		return msg.RoomID
+	}
+
+	return ""
+}
+
+func (r *RocketChat) resolveTypingRoomID(ctx context.Context, channelName string) string {
+	if r.rc == nil {
+		return ""
+	}
+
 	if pID, ok := strings.CutPrefix(channelName, "@@"); ok {
-		roomID = r.GetPostChannelID(ctx, pID)
-	} else {
-		roomID = r.GetChannelID(ctx, channelName, "")
+		return r.resolveCachedPostRoomID(pID)
 	}
 
+	if clean, ok := strings.CutPrefix(channelName, "#"); ok {
+		return r.resolveCachedChannelRoomID(clean)
+	}
+
+	return r.resolveCachedDMRoomID(ctx, channelName)
+}
+
+func (r *RocketChat) resolveCachedChannelRoomID(clean string) string {
+	if clean == "" {
+		return ""
+	}
+
+	for _, room := range r.rc.Rooms() {
+		if r.isOneToOneDM(room) {
+			continue
+		}
+
+		if room.ID == clean || r.roomName(room) == clean {
+			return room.ID
+		}
+	}
+
+	return ""
+}
+
+func (r *RocketChat) resolveCachedDMRoomID(ctx context.Context, target string) string {
+	if target == "" {
+		return ""
+	}
+
+	if room, ok := r.rc.Room(target); ok && r.isOneToOneDM(room) {
+		return room.ID
+	}
+
+	if u, ok := r.rc.User(target); ok {
+		return r.GetDMChannelID(ctx, u.ID)
+	}
+
+	if u, ok := r.rc.UserByUsername(strings.TrimPrefix(target, "@")); ok {
+		return r.GetDMChannelID(ctx, u.ID)
+	}
+
+	if r.cfg != nil && r.cfg.RocketChat().PreferNickname {
+		var matchedID string
+
+		r.rc.ForEachUser(func(u rocketchatclient.User) bool {
+			if isValidNick(u.Name) && u.Name == target {
+				matchedID = u.ID
+
+				return false
+			}
+
+			return true
+		})
+
+		if matchedID != "" {
+			return r.GetDMChannelID(ctx, matchedID)
+		}
+	}
+
+	return ""
+}
+
+func (r *RocketChat) SendTyping(ctx context.Context, channelName string) {
+	rc := r.cfg.Current()
+	if r.loggedOut.Load() || r.authExpired.Load() || r.ctx.Err() != nil || !rc.EnableTyping || rc.DisableSendTyping || channelName == "" || strings.HasPrefix(channelName, "&") {
+		return
+	}
+
+	roomID := r.resolveTypingRoomID(ctx, channelName)
 	if roomID == "" {
+		return
+	}
+
+	if !r.allowSendTyping(roomID, time.Now().Unix()) {
 		return
 	}
 
@@ -3332,6 +3596,14 @@ func (r *RocketChat) Invite(ctx context.Context, channelID, username string) err
 
 func (r *RocketChat) Join(ctx context.Context, channelName string) (string, string, error) {
 	cleanName := strings.TrimPrefix(channelName, "#")
+	if cleanName == "" {
+		return "", "", errors.New("rocketchat: channel name is required")
+	}
+
+	if room, ok := r.rc.Room(cleanName); ok && r.isOneToOneDM(room) {
+		return "", "", errors.New("rocketchat: cannot join direct message room as a channel")
+	}
+
 	channelID := r.GetChannelID(ctx, "#"+cleanName, "")
 
 	room, err := r.rc.JoinChannel(ctx, channelID, cleanName)
@@ -3403,12 +3675,40 @@ func (r *RocketChat) MsgChannel(ctx context.Context, channelID, text string) (st
 	return r.MsgChannelThread(ctx, channelID, "", text)
 }
 
+func (r *RocketChat) resolveThreadTarget(ctx context.Context, targetID string) (string, string) {
+	rootID := targetID
+
+	msg, err := r.rc.ResolveMessage(ctx, targetID)
+	if err == nil && msg != nil {
+		if msg.ThreadID != "" {
+			rootID = msg.ThreadID
+		}
+
+		return rootID, msg.RoomID
+	}
+
+	var roomID string
+	if r.msgRoomCache != nil {
+		roomID, _ = r.msgRoomCache.Get(targetID)
+	}
+
+	if r.msgThreadCache != nil {
+		if cachedThread, ok := r.msgThreadCache.Get(targetID); ok && cachedThread != "" {
+			rootID = cachedThread
+		}
+	}
+
+	return rootID, roomID
+}
+
 func (r *RocketChat) MsgChannelThread(ctx context.Context, channelID, parentID, text string) (string, error) {
 	if parentID != "" {
-		msg, err := r.rc.ResolveMessage(ctx, parentID)
-		if err == nil && msg != nil && msg.ThreadID != "" {
-			parentID = msg.ThreadID
+		rootID, targetRoomID := r.resolveThreadTarget(ctx, parentID)
+		if targetRoomID != "" && targetRoomID != channelID {
+			return "", errors.New("rocketchat: thread " + parentID + " does not belong to room " + channelID)
 		}
+
+		parentID = rootID
 	}
 
 	sendText := rocketChatActionText(text)
@@ -3442,19 +3742,29 @@ func (r *RocketChat) MsgUserQuote(ctx context.Context, userID, threadID, quotedP
 	return r.MsgChannelQuote(ctx, roomID, threadID, quotedPostID, threaded, text)
 }
 
+func (r *RocketChat) resolveQuoteParentID(ctx context.Context, channelID, threadID, quotedPostID string, threaded bool) (string, error) {
+	if !threaded {
+		return "", nil
+	}
+
+	targetID := cmp.Or(threadID, quotedPostID)
+
+	rootID, targetRoomID := r.resolveThreadTarget(ctx, targetID)
+	if targetRoomID == "" || targetRoomID == channelID {
+		return rootID, nil
+	}
+
+	if threadID != "" {
+		return "", errors.New("rocketchat: thread " + threadID + " does not belong to room " + channelID)
+	}
+
+	return "", nil
+}
+
 func (r *RocketChat) MsgChannelQuote(ctx context.Context, channelID, threadID, quotedPostID string, threaded bool, text string) (string, string, error) {
-	parentID := ""
-
-	if threaded {
-		parentID = quotedPostID
-		if threadID != "" {
-			parentID = threadID
-		}
-
-		msg, err := r.rc.ResolveMessage(ctx, parentID)
-		if err == nil && msg != nil && msg.ThreadID != "" {
-			parentID = msg.ThreadID
-		}
+	parentID, err := r.resolveQuoteParentID(ctx, channelID, threadID, quotedPostID, threaded)
+	if err != nil {
+		return "", "", err
 	}
 
 	sendText := rocketChatActionText(text)

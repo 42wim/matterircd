@@ -1329,9 +1329,10 @@ func (c *Client) applyReconnectSubscriptions(ctx context.Context, conn *ddpConn,
 		c.enqueueEvent(ctx, conn, ddpEvent{
 			kind: ddpEventMember,
 			member: &MemberEvent{
-				RoomID: sub.RoomID,
-				UserID: meID,
-				Action: memberActionLeave,
+				RoomID:    sub.RoomID,
+				UserID:    meID,
+				Action:    memberActionLeave,
+				Timestamp: subscriptionTimestamp(sub),
 			},
 		})
 	}
@@ -1351,9 +1352,10 @@ func (c *Client) applyReconnectSubscriptions(ctx context.Context, conn *ddpConn,
 			c.enqueueEvent(ctx, conn, ddpEvent{
 				kind: ddpEventMember,
 				member: &MemberEvent{
-					RoomID: sub.RoomID,
-					UserID: meID,
-					Action: memberActionJoin,
+					RoomID:    sub.RoomID,
+					UserID:    meID,
+					Action:    memberActionJoin,
+					Timestamp: subscriptionTimestamp(sub),
 				},
 			})
 		}
@@ -2283,6 +2285,18 @@ func (c *Client) handleRoomsChanged(action string, raw json.RawMessage, emit boo
 	}
 }
 
+func subscriptionTimestamp(sub *Subscription) time.Time {
+	if sub == nil {
+		return time.Time{}
+	}
+
+	if !sub.UpdatedAt.Time.IsZero() {
+		return sub.UpdatedAt.Time
+	}
+
+	return sub.Timestamp.Time
+}
+
 func (c *Client) handleSubscriptionsChanged(action string, raw json.RawMessage, emit bool) {
 	var sub Subscription
 
@@ -2297,9 +2311,10 @@ func (c *Client) handleSubscriptionsChanged(action string, raw json.RawMessage, 
 
 		if emit {
 			c.emitMember(&MemberEvent{
-				RoomID: sub.RoomID,
-				UserID: c.UserID(),
-				Action: memberActionLeave,
+				RoomID:    sub.RoomID,
+				UserID:    c.UserID(),
+				Action:    memberActionLeave,
+				Timestamp: subscriptionTimestamp(&sub),
 			})
 		}
 
@@ -2313,9 +2328,10 @@ func (c *Client) handleSubscriptionsChanged(action string, raw json.RawMessage, 
 
 	if emit && !existed {
 		c.emitMember(&MemberEvent{
-			RoomID: sub.RoomID,
-			UserID: c.UserID(),
-			Action: memberActionJoin,
+			RoomID:    sub.RoomID,
+			UserID:    c.UserID(),
+			Action:    memberActionJoin,
+			Timestamp: subscriptionTimestamp(&sub),
 		})
 	}
 }
@@ -2687,10 +2703,11 @@ func (c *Client) handleSystemMessage(ctx context.Context, msg *Message) {
 		}
 
 		c.emitMember(&MemberEvent{
-			RoomID:   msg.RoomID,
-			UserID:   msg.User.ID,
-			Username: msg.User.Username,
-			Action:   memberActionJoin,
+			RoomID:    msg.RoomID,
+			UserID:    msg.User.ID,
+			Username:  msg.User.Username,
+			Action:    memberActionJoin,
+			Timestamp: msg.Timestamp.Time,
 		})
 	case "ul":
 		if msg.User.ID == c.UserID() {
@@ -2700,10 +2717,11 @@ func (c *Client) handleSystemMessage(ctx context.Context, msg *Message) {
 		}
 
 		c.emitMember(&MemberEvent{
-			RoomID:   msg.RoomID,
-			UserID:   msg.User.ID,
-			Username: msg.User.Username,
-			Action:   memberActionLeave,
+			RoomID:    msg.RoomID,
+			UserID:    msg.User.ID,
+			Username:  msg.User.Username,
+			Action:    memberActionLeave,
+			Timestamp: msg.Timestamp.Time,
 		})
 	case "au":
 		c.emitTargetedMember(ctx, msg, memberActionJoin)
@@ -2742,11 +2760,12 @@ func (c *Client) emitTargetedMember(ctx context.Context, msg *Message, action st
 	}
 
 	c.emitMember(&MemberEvent{
-		RoomID:   msg.RoomID,
-		UserID:   targetID,
-		Username: username,
-		Sender:   msg.User.ID,
-		Action:   action,
+		RoomID:    msg.RoomID,
+		UserID:    targetID,
+		Username:  username,
+		Sender:    msg.User.ID,
+		Action:    action,
+		Timestamp: msg.Timestamp.Time,
 	})
 }
 
