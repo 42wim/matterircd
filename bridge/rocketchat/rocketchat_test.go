@@ -2779,3 +2779,167 @@ func TestRocketChatWhoisStubBotAndUnverifiedBulkLastLogin(t *testing.T) {
 	assert.NotContains(t, carolStatus, "Last online")
 	assert.Contains(t, carolStatus, "offline (local time: ")
 }
+
+func TestRocketChatOnUserUpdateEmitsUserUpdatedEvent(t *testing.T) {
+	rc, evCh, _ := newTestBridge(t, "", nil)
+
+	for len(evCh) > 0 {
+		<-evCh
+	}
+
+	rc.OnUserUpdate(&rocketchatclient.User{
+		ID:       testUserAliceID,
+		Username: "alice_renamed",
+		Name:     "Alice Renamed",
+	})
+
+	select {
+	case ev := <-evCh:
+		assert.Equal(t, "user_updated", ev.Type)
+
+		upd, ok := ev.Data.(*bridge.UserUpdateEvent)
+		if !ok {
+			t.Fatalf("expected UserUpdateEvent, got %T", ev.Data)
+		}
+
+		assert.Equal(t, testUserAliceID, upd.User.User)
+		assert.Equal(t, "alice_renamed", upd.User.Nick)
+		assert.Equal(t, "Alice Renamed", upd.User.Real)
+	case <-time.After(time.Second):
+		t.Fatal("expected user_updated event from OnUserUpdate")
+	}
+}
+
+func TestRocketChatDeleteCachesAndParentIDPreservation(t *testing.T) {
+	const (
+		topMsgID   = "topMsg12345678901"
+		rootMsgID  = "rootMsg1234567890"
+		replyMsgID = "replMsg1234567890"
+	)
+
+	rc, evCh, _ := newTestBridge(t, "", func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/chat.sendMessage":
+			writeJSON(t, w, map[string]any{
+				testFieldSuccess: true,
+				"message": map[string]any{
+					testFieldID:  topMsgID,
+					testFieldRID: testGenRoomID,
+					testFieldMsg: "original body",
+					"u":          map[string]any{testFieldID: testUserMeID, testFieldUsername: testUserMeNick},
+				},
+			})
+		case "/api/v1/chat.update", "/api/v1/chat.delete":
+			writeJSON(t, w, map[string]any{testFieldSuccess: true})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	})
+
+	for len(evCh) > 0 {
+		<-evCh
+	}
+
+	sentID, err := rc.MsgChannel(t.Context(), testGenRoomID, "original body")
+	if err != nil {
+		t.Fatalf("MsgChannel failed: %v", err)
+	}
+
+	assert.Equal(t, topMsgID, sentID)
+	assert.Contains(t, strings.Join(rc.GetLastSentMsgs(), "\n"), "original body")
+
+	// ModifyPost edit refreshes LASTSENT.
+	err = rc.ModifyPost(t.Context(), topMsgID, "edited body")
+	if err != nil {
+		t.Fatalf("ModifyPost edit failed: %v", err)
+	}
+
+	assert.Contains(t, strings.Join(rc.GetLastSentMsgs(), "\n"), "edited body")
+
+	// ModifyPost delete evicts LASTSENT and metadata caches (while keeping msgAuthorCache for OnDelete echo).
+	err = rc.ModifyPost(t.Context(), topMsgID, "")
+	if err != nil {
+		t.Fatalf("ModifyPost delete failed: %v", err)
+	}
+
+	assert.NotContains(t, strings.Join(rc.GetLastSentMsgs(), "\n"), topMsgID)
+	assert.False(t, rc.msgRoomCache.Contains(topMsgID))
+	assert.False(t, rc.msgTextCache.Contains(topMsgID))
+	assert.True(t, rc.msgAuthorCache.Contains(topMsgID))
+
+	// Remote OnDelete on a thread reply preserves ParentID and evicts all metadata + LASTSENT caches.
+	rc.OnMessage(&rocketchatclient.Message{
+		ID:        replyMsgID,
+		RoomID:    testGenRoomID,
+		ThreadID:  rootMsgID,
+		Text:      "thread reply text",
+		Timestamp: rocketchatclient.Timestamp{Time: time.Now().UTC()},
+		User:      rocketchatclient.UserRef{ID: testUserAliceID, Username: testUserAlice},
+	})
+	rc.msgLastSentCache.Add(replyMsgID, "#general: thread reply text")
+
+	for len(evCh) > 0 {
+		<-evCh
+	}
+
+	rc.OnDelete(testGenRoomID, replyMsgID)
+
+	select {
+	case ev := <-evCh:
+		chEv, ok := ev.Data.(*bridge.ChannelMessageEvent)
+		if !ok {
+			t.Fatalf("expected ChannelMessageEvent, got %T", ev.Data)
+		}
+
+		assert.Equal(t, "post_deleted", chEv.Event)
+		assert.Equal(t, rootMsgID, chEv.ParentID)
+		assert.Contains(t, chEv.Text, "thread reply text")
+	case <-time.After(time.Second):
+		t.Fatal("expected post_deleted event with ParentID")
+	}
+
+	assert.False(t, rc.msgRoomCache.Contains(replyMsgID))
+	assert.False(t, rc.msgTextCache.Contains(replyMsgID))
+	assert.False(t, rc.msgAuthorCache.Contains(replyMsgID))
+	assert.False(t, rc.msgThreadCache.Contains(replyMsgID))
+	assert.False(t, rc.msgLastSentCache.Contains(replyMsgID))
+}
+
+func TestRocketChatLogoutAwaitsWorkersBeforePurgingCaches(t *testing.T) {
+	workerStarted := make(chan struct{}, 1)
+	workerDone := make(chan struct{})
+
+	rc, _, _ := newTestBridge(t, "", nil)
+	rc.onConnect = func() {
+		defer close(workerDone)
+
+		select {
+		case workerStarted <- struct{}{}:
+		default:
+		}
+
+		// Simulate a worker populating a cache right as r.ctx cancels before exiting.
+		<-rc.ctx.Done()
+		rc.msgRoomCache.Add("lateMsg1234567890", testGenRoomID)
+	}
+
+	rc.OnReconnect(20 * time.Minute)
+	waitSignal(t, workerStarted, "heavy reconnect worker start")
+
+	err := rc.Logout(t.Context())
+	if err != nil {
+		t.Fatalf("Logout failed: %v", err)
+	}
+
+	select {
+	case <-workerDone:
+	default:
+		t.Fatal("expected Logout to wait for runHeavyReconnect worker exit")
+	}
+
+	assert.Zero(t, rc.msgRoomCache.Len(), "expected purgeCaches to run after workers exited")
+
+	// SendTyping after Logout must be a no-op and spawn no workers.
+	rc.SendTyping(t.Context(), "#general")
+	rc.wg.Wait()
+}

@@ -246,7 +246,7 @@ func (c *Client) Ping(ctx context.Context) error {
 }
 
 func (c *Client) logoutREST(ctx context.Context) error {
-	return c.doJSON(ctx, http.MethodPost, "/api/v1/logout", nil, nil, nil, true)
+	return c.doJSONWithMaxAttempts(ctx, http.MethodPost, "/api/v1/logout", nil, nil, nil, true, 1)
 }
 
 // GetSubscriptions fetches the user's subscriptions, optionally filtered by updatedSince.
@@ -1191,12 +1191,6 @@ func (c *Client) GetRoomMembers(ctx context.Context, roomID string) ([]*User, er
 
 		err = c.doJSON(memberCtx, http.MethodGet, endpoint, query, nil, &resp, true)
 		if err != nil {
-			if len(members) > 0 {
-				c.logger.Warnf("%s truncated at %d member(s) for %s: %s", endpoint, len(members), roomID, err)
-
-				break
-			}
-
 			return nil, err
 		}
 
@@ -1300,6 +1294,8 @@ func (c *Client) GetHistory(ctx context.Context, roomID string, count int, oldes
 		all = all[len(all)-targetCount:]
 	}
 
+	c.cacheFetchedMessages(all)
+
 	return all, nil
 }
 
@@ -1319,7 +1315,7 @@ func (c *Client) paginateHistory(ctx context.Context, endpoint, roomID string, t
 			break
 		}
 
-		minTS, added := c.collectUniqueMessages(&all, seen, msgs)
+		minTS, added := collectUniqueMessages(&all, seen, msgs)
 		if added == 0 || len(msgs) < pageSize || (oldest.IsZero() && len(all) >= targetCount) {
 			break
 		}
@@ -1392,11 +1388,12 @@ func (c *Client) GetThreadMessages(ctx context.Context, msgID string) ([]Message
 	out := make([]Message, 0, len(resp.Messages)+1)
 
 	if root != nil && root.ID != "" {
-		c.collectUniqueMessages(&out, seen, []Message{*root})
+		collectUniqueMessages(&out, seen, []Message{*root})
 	}
 
-	c.collectUniqueMessages(&out, seen, resp.Messages)
+	collectUniqueMessages(&out, seen, resp.Messages)
 	sortMessagesChronological(out)
+	c.cacheFetchedMessages(out)
 
 	return out, nil
 }
@@ -1427,8 +1424,9 @@ func (c *Client) SearchMessages(ctx context.Context, roomID, searchText string, 
 
 	seen := make(map[string]struct{}, len(resp.Messages))
 	out := make([]Message, 0, len(resp.Messages))
-	c.collectUniqueMessages(&out, seen, resp.Messages)
+	collectUniqueMessages(&out, seen, resp.Messages)
 	sortMessagesChronological(out)
+	c.cacheFetchedMessages(out)
 
 	return out, nil
 }
@@ -1541,7 +1539,20 @@ func (c *Client) seedMessageUsers(msg *Message) {
 	}
 }
 
-func (c *Client) collectUniqueMessages(dst *[]Message, seen map[string]struct{}, msgs []Message) (time.Time, int) {
+func (c *Client) cacheFetchedMessages(msgs []Message) {
+	for i := range msgs {
+		m := &msgs[i]
+		if m.ID == "" {
+			continue
+		}
+
+		c.cache.cacheMessage(m)
+		c.cache.seedSeenMessage(m)
+		c.seedMessageUsers(m)
+	}
+}
+
+func collectUniqueMessages(dst *[]Message, seen map[string]struct{}, msgs []Message) (time.Time, int) {
 	var (
 		minTS time.Time
 		added int
@@ -1552,10 +1563,6 @@ func (c *Client) collectUniqueMessages(dst *[]Message, seen map[string]struct{},
 		if m.ID == "" {
 			continue
 		}
-
-		c.cache.cacheMessage(m)
-		c.cache.seedSeenMessage(m)
-		c.seedMessageUsers(m)
 
 		if ts := m.Timestamp.Time; !ts.IsZero() && (minTS.IsZero() || ts.Before(minTS)) {
 			minTS = ts

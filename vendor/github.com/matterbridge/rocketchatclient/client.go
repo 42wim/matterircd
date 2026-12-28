@@ -53,6 +53,7 @@ type Client struct {
 	cache            *stateCache
 	eventCh          chan ddpEvent
 	wg               sync.WaitGroup
+	logoutOnce       sync.Once
 	userPrefetchOnce sync.Once
 
 	connMu          sync.Mutex
@@ -186,25 +187,54 @@ func newLoggers() (*logrus.Logger, *logrus.Logger) {
 	return rootLogger, rootAPILogger
 }
 
-// Logout stops the DDP loop, terminates background goroutines, and revokes password-created sessions.
+// Logout stops the DDP loop, awaits background goroutines, purges cached state,
+// and asynchronously revokes password-created sessions.
 func (c *Client) Logout() {
-	c.connected.Store(false)
-	c.ready.Store(false)
+	c.logoutOnce.Do(func() {
+		c.connected.Store(false)
+		c.ready.Store(false)
 
-	c.authMu.RLock()
-	tokenLogin := c.tokenLogin
-	hasAuth := c.userID != "" && c.authToken != ""
-	c.authMu.RUnlock()
+		c.authMu.RLock()
+		tokenLogin := c.tokenLogin
+		hasAuth := c.userID != "" && c.authToken != ""
+		c.authMu.RUnlock()
 
-	c.cancel()
-	c.wg.Wait()
+		expired := c.sessionExpired.Load()
 
-	if !tokenLogin && hasAuth {
-		logoutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		_ = c.logoutREST(logoutCtx)
+		c.cancel()
+		c.wg.Wait()
 
-		cancel()
+		if c.cache != nil {
+			c.cache.purge()
+		}
+
+		if !tokenLogin && hasAuth && !expired {
+			go func() {
+				logoutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+
+				_ = c.logoutREST(logoutCtx)
+			}()
+		}
+	})
+}
+
+func (c *Client) syncMeProfile(u *User) {
+	if u == nil || u.ID == "" {
+		return
 	}
+
+	c.authMu.Lock()
+	if c.me != nil && c.me.ID == u.ID {
+		if u.Name != "" {
+			c.me.Name = u.Name
+		}
+
+		if u.Username != "" {
+			c.me.Username = u.Username
+		}
+	}
+	c.authMu.Unlock()
 }
 
 // BaseURL returns the normalized HTTP base URL of the connected Rocket.Chat server.

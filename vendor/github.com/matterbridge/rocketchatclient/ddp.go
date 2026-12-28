@@ -40,6 +40,7 @@ const (
 	reconnectSyncOverlap       = 5 * time.Second
 	reconnectSyncTimeout       = 30 * time.Second
 	memberCacheInvalidateAfter = 15 * time.Minute
+	unseenUpdateSkew           = 5 * time.Second
 
 	ddpFieldMsg        = "msg"
 	streamRoomMessages = "stream-room-messages"
@@ -1931,6 +1932,16 @@ func (c *Client) dispatchLiveEvent(ctx context.Context, ev *ddpEvent) {
 	}
 }
 
+func (c *Client) emitUserUpdate(u *User) {
+	if c.handler == nil || u == nil {
+		return
+	}
+
+	if uuh, ok := c.handler.(UserUpdateHandler); ok {
+		uuh.OnUserUpdate(u)
+	}
+}
+
 func (c *Client) emitRoomRemove(roomID string) {
 	if c.handler == nil || roomID == "" {
 		return
@@ -2396,56 +2407,85 @@ func (c *Client) processDeletedMessage(roomID, msgID string) {
 func (c *Client) handleNotifyLogged(fields *ddpFields, emit bool) {
 	switch fields.EventName {
 	case "user-status":
-		var tuple []json.RawMessage
-
-		err := json.Unmarshal(fields.Args[0], &tuple)
-		if err != nil || len(tuple) < 3 {
-			return
-		}
-
-		var (
-			userID     string
-			username   string
-			statusCode int
-			statusText string
-		)
-
-		err = json.Unmarshal(tuple[0], &userID)
-		if err != nil || userID == "" {
-			return
-		}
-
-		_ = json.Unmarshal(tuple[1], &username)
-
-		err = json.Unmarshal(tuple[2], &statusCode)
-		if err != nil {
-			return
-		}
-
-		hasStatusText := len(tuple) >= 4
-		if hasStatusText {
-			_ = json.Unmarshal(tuple[3], &statusText)
-		}
-
-		status := mapStatusCode(statusCode)
-		changed := c.cache.updateUserPresence(userID, username, status, statusText, hasStatusText)
-
-		if emit && changed && c.handler != nil {
-			c.handler.OnPresence(userID, status)
-		}
+		c.handleUserStatusEvent(fields.Args[0], emit)
 	case "Users:NameChanged":
-		var u struct {
-			ID       string `json:"_id"`
-			Name     string `json:"name"`
-			Username string `json:"username"`
-		}
+		c.handleUserNameChangedEvent(fields.Args[0], emit)
+	}
+}
 
-		err := json.Unmarshal(fields.Args[0], &u)
-		if err != nil || u.ID == "" {
-			return
-		}
+func (c *Client) handleUserStatusEvent(raw json.RawMessage, emit bool) {
+	var tuple []json.RawMessage
 
-		c.cache.updateUserName(u.ID, u.Name, u.Username)
+	err := json.Unmarshal(raw, &tuple)
+	if err != nil || len(tuple) < 3 {
+		return
+	}
+
+	var (
+		userID     string
+		username   string
+		statusCode int
+		statusText string
+	)
+
+	err = json.Unmarshal(tuple[0], &userID)
+	if err != nil || userID == "" {
+		return
+	}
+
+	_ = json.Unmarshal(tuple[1], &username)
+
+	err = json.Unmarshal(tuple[2], &statusCode)
+	if err != nil {
+		return
+	}
+
+	hasStatusText := len(tuple) >= 4
+	if hasStatusText {
+		_ = json.Unmarshal(tuple[3], &statusText)
+	}
+
+	status := mapStatusCode(statusCode)
+	changed, updatedUser := c.cache.updateUserPresence(userID, username, status, statusText, hasStatusText)
+
+	if updatedUser != nil {
+		c.syncMeProfile(updatedUser)
+	}
+
+	if !emit {
+		return
+	}
+
+	if changed && c.handler != nil {
+		c.handler.OnPresence(userID, status)
+	}
+
+	if updatedUser != nil {
+		c.emitUserUpdate(updatedUser)
+	}
+}
+
+func (c *Client) handleUserNameChangedEvent(raw json.RawMessage, emit bool) {
+	var u struct {
+		ID       string `json:"_id"`
+		Name     string `json:"name"`
+		Username string `json:"username"`
+	}
+
+	err := json.Unmarshal(raw, &u)
+	if err != nil || u.ID == "" {
+		return
+	}
+
+	updatedUser, changed := c.cache.updateUserName(u.ID, u.Name, u.Username)
+	if !changed {
+		return
+	}
+
+	c.syncMeProfile(updatedUser)
+
+	if emit {
+		c.emitUserUpdate(updatedUser)
 	}
 }
 
@@ -2690,15 +2730,42 @@ func (c *Client) emitTargetedMember(ctx context.Context, msg *Message, action st
 	})
 }
 
+func hasAnyReaction(reactions map[string]ReactionSet) bool {
+	for _, set := range reactions {
+		if len(set.Usernames) > 0 {
+			return true
+		}
+	}
+
+	return false
+}
+
+func isStaleUnseenMessageUpdate(msg *Message) bool {
+	if msg.ThreadCount > 0 || hasAnyReaction(msg.Reactions) {
+		return true
+	}
+
+	return !msg.Timestamp.Time.IsZero() &&
+		!msg.UpdatedAt.Time.IsZero() &&
+		msg.UpdatedAt.Time.Sub(msg.Timestamp.Time) > unseenUpdateSkew
+}
+
+func isStaleUnseenEdit(msg *Message) bool {
+	return msg.EditedAt != nil &&
+		!msg.EditedAt.Time.IsZero() &&
+		!msg.UpdatedAt.Time.IsZero() &&
+		msg.UpdatedAt.Time.Sub(msg.EditedAt.Time) > unseenUpdateSkew
+}
+
 func (c *Client) handleUnseenStreamMessage(ctx context.Context, msg *Message, isEdit bool) {
 	c.cache.seedReactions(msg.ID, msg.Reactions)
 
 	if !isEdit {
-		if msg.ThreadCount > 0 {
+		if c.cache.consumeSent("send:" + msg.ID) {
 			return
 		}
 
-		if c.cache.consumeSent("send:" + msg.ID) {
+		if isStaleUnseenMessageUpdate(msg) {
 			return
 		}
 
@@ -2709,6 +2776,10 @@ func (c *Client) handleUnseenStreamMessage(ctx context.Context, msg *Message, is
 	}
 
 	if c.cache.consumeSent("edit:" + msg.ID + "\x00" + msg.Text) {
+		return
+	}
+
+	if isStaleUnseenEdit(msg) {
 		return
 	}
 
