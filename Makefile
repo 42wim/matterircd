@@ -54,7 +54,7 @@ clean:
 	rm -rf dist/
 
 docker:
-	docker build -t 42wim/matterircd .
+	docker build --build-arg GITHASH=$(GITHASH) -t 42wim/matterircd .
 
 lint:
 	golangci-lint run
