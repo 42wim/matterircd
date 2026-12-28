@@ -3,9 +3,12 @@ on:
   pull_request:
     types:
       - labeled
+permissions:
+  contents: read
 jobs:
   build:
     if: github.event.label.name == 'run-ci'
+    timeout-minutes: 15
     concurrency:
       group: build-${{ github.event.label.name == 'run-ci' && format('pr-{0}', github.event.pull_request.number) || github.run_id }}
       cancel-in-progress: ${{ github.event.label.name == 'run-ci' }}

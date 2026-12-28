@@ -50,8 +50,8 @@ runs:
       shell: bash
       run: |
         run_builds() {
-          mkdir -p output/{win,lin,arm,mac}
-          VERSION=$(git describe --tags)
+          mkdir -p output/{win,lin,mac}
+          VERSION=$(git describe --tags --always)
           GITHASH=$(git log --pretty=format:'%h' -n 1)
           CGO_ENABLED=1 GOOS=linux GOARCH=amd64 go build -mod=vendor -trimpath -tags=goolm -ldflags "-s -w -X main.githash=$GITHASH" -o output/lin/matterircd-$VERSION-linux-amd64 &
           p1=$!

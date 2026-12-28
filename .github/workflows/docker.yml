@@ -12,9 +12,16 @@ on:
     branches:
       - 'master'
 
+permissions:
+  contents: read
+
 jobs:
   check:
     runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
     if: >-
       github.event_name == 'workflow_run' &&
       github.event.workflow_run.conclusion == 'success' &&
@@ -92,6 +99,10 @@ jobs:
   docker:
     needs: check
     runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
     if: >-
       !cancelled() &&
       (github.event_name == 'push' ||
@@ -124,7 +135,7 @@ jobs:
             go-build-docker-v1-${{ runner.os }}-${{ steps.go.outputs.go-version }}-
 
       - name: Prune oversized Go build cache before build
-        if: steps.cache-restore.outputs.cache-hit != 'true'
+        if: github.event_name == 'workflow_run' && steps.cache-restore.outputs.cache-hit != 'true'
         run: |
           if [ -f "$HOME/.cache/go-build-baseline" ] && [ -d "$HOME/.cache/go-build" ]; then
             base=$(cat "$HOME/.cache/go-build-baseline")
@@ -157,7 +168,7 @@ jobs:
             return "$fail"
           }
           run_builds
-          if [ "${{ steps.cache-restore.outputs.cache-hit }}" != "true" ] && [ -d "$HOME/.cache/go-build" ]; then
+          if [ "${{ github.event_name }}" = "workflow_run" ] && [ "${{ steps.cache-restore.outputs.cache-hit }}" != "true" ] && [ -d "$HOME/.cache/go-build" ]; then
             mkdir -p "$HOME/.cache"
             cur=$(du -sb "$HOME/.cache/go-build" | cut -f1)
             if [ -f "$HOME/.cache/go-build-baseline" ]; then
@@ -175,7 +186,7 @@ jobs:
           fi
 
       - name: Save Go build cache
-        if: steps.cache-restore.outputs.cache-hit != 'true'
+        if: github.event_name == 'workflow_run' && steps.cache-restore.outputs.cache-hit != 'true'
         continue-on-error: true
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
