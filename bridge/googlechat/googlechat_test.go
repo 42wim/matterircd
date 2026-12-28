@@ -612,13 +612,14 @@ func TestGoogleChatResolveUserInfoRebuildsNamesAndEmitsUserUpdate(t *testing.T) 
 
 	evCh := make(chan *bridge.Event, 4)
 	g := &GoogleChat{
-		gc:        gc,
-		ctx:       t.Context(),
-		eventChan: evCh,
-		nickByID:  make(map[string]string),
-		idByNick:  make(map[string]string),
-		chanByID:  make(map[string]string),
-		idByChan:  make(map[string]string),
+		gc:                gc,
+		ctx:               t.Context(),
+		eventChan:         evCh,
+		clientConnectedFn: func() bool { return true },
+		nickByID:          make(map[string]string),
+		idByNick:          make(map[string]string),
+		chanByID:          make(map[string]string),
+		idByChan:          make(map[string]string),
 	}
 	g.connected.Store(true)
 
@@ -882,4 +883,621 @@ func TestGoogleChatWhoisParity(t *testing.T) {
 		CustomStatusExpiresAt: now.Add(-time.Minute).UnixMilli(),
 	}, now)
 	assert.Empty(t, expired)
+}
+
+func TestGoogleChatStartupLifecycleLogoutPurgeAndConnected(t *testing.T) {
+	tokenPath := filepath.Join(t.TempDir(), "gchat-tokens.json")
+	cfg := loadTestGoogleChatConfig(t, "[googlechat]\nTokenSaveFile = \""+filepath.ToSlash(tokenPath)+"\"\n")
+
+	bridgeCtx, bridgeCancel := context.WithCancel(t.Context())
+	evCh := make(chan *bridge.Event, 8)
+
+	g := &GoogleChat{
+		cfg:            cfg,
+		ctx:            bridgeCtx,
+		cancel:         bridgeCancel,
+		done:           make(chan struct{}),
+		eventChan:      evCh,
+		chanByID:       map[string]string{"space/AAA": "general"},
+		idByChan:       map[string]string{"general": "space/AAA"},
+		nickByID:       map[string]string{"u-1": "alice"},
+		idByNick:       map[string]string{"alice": "u-1"},
+		lastTypingSent: map[string]int64{"#general": 1234},
+		syncFailUntil:  map[string]time.Time{"space/bad": time.Now().Add(time.Minute)},
+	}
+	g.dmChannelCache, _ = lru.New[string, string](16)
+	g.msgParentCache, _ = lru.New[string, CachedPost](16)
+	g.msgLastSentCache, _ = lru.New[string, string](16)
+	g.msgMetaCache, _ = lru.New[string, msgMeta](16)
+	g.dmChannelCache.Add("u-1", "dm/111")
+	g.msgParentCache.Add("msg11111111", CachedPost{ReplyMsg: "hi"})
+	g.msgLastSentCache.Add("msg11111111", "hi")
+	g.msgMetaCache.Add("msg11111111", msgMeta{convID: "space/AAA"})
+
+	var (
+		connectCalls    int
+		disconnectErrs  []error
+		connectCallback = func() { connectCalls++ }
+		discCallback    = func(err error) { disconnectErrs = append(disconnectErrs, err) }
+	)
+
+	gc := g.buildClient(cfg.Current(), bridge.Credentials{}, connectCallback, discCallback, nil)
+	g.gc = gc
+
+	// Connected() requires gc.Connected() as well as g.connected.
+	g.connected.Store(true)
+	assert.False(t, g.Connected())
+
+	// Pre-login OnWsConnect and OnWsDisconnect must not fire callbacks before initialLoginDone.
+	gc.OnWsConnect()
+	assert.Equal(t, 0, connectCalls)
+	assert.True(t, g.initialConnectPending.Load())
+
+	cause := errors.Join(googlechatclient.ErrAuthExpired, errors.New("cookie revoked"))
+	gc.OnWsDisconnect(cause)
+	assert.Empty(t, disconnectErrs)
+	assert.True(t, g.authExpired.Load())
+	assert.False(t, g.connected.Load())
+
+	if !errors.Is(g.storedAuthExpiredErr(), bridge.ErrAuthExpired) {
+		t.Fatalf("expected bridge.ErrAuthExpired, got %v", g.storedAuthExpiredErr())
+	}
+
+	assert.Contains(t, g.storedAuthExpiredErr().Error(), "cookie revoked")
+
+	// Once initialLoginDone is published, notifyAuthExpired fires onWsDisconnect at most once.
+	g.initialLoginDone.Store(true)
+	g.notifyAuthExpired(discCallback, g.storedAuthExpiredErr())
+	g.notifyAuthExpired(discCallback, g.storedAuthExpiredErr())
+	assert.Len(t, disconnectErrs, 1)
+
+	if !errors.Is(disconnectErrs[0], bridge.ErrAuthExpired) {
+		t.Fatalf("expected bridge.ErrAuthExpired in disconnect callback, got %v", disconnectErrs[0])
+	}
+
+	// Tracked handleGoogleChat exits cleanly on Logout, caches are purged, and late token/events are dropped.
+	assert.True(t, g.goTracked(g.handleGoogleChat))
+
+	err := g.Logout(t.Context())
+	if err != nil {
+		t.Fatalf("Logout failed: %v", err)
+	}
+
+	assert.Equal(t, 0, g.dmChannelCache.Len())
+	assert.Equal(t, 0, g.msgParentCache.Len())
+	assert.Equal(t, 0, g.msgLastSentCache.Len())
+	assert.Equal(t, 0, g.msgMetaCache.Len())
+	assert.Empty(t, g.chanByID)
+	assert.Empty(t, g.idByChan)
+	assert.Empty(t, g.nickByID)
+	assert.Empty(t, g.idByNick)
+	assert.Empty(t, g.lastTypingSent)
+	assert.Empty(t, g.syncFailUntil)
+
+	// Drain LogoutEvent then verify post-logout sendEvent and trySendEvent drop events.
+	for len(evCh) > 0 {
+		<-evCh
+	}
+
+	g.sendEvent(&bridge.Event{Type: "channel_message"})
+	g.trySendEvent(&bridge.Event{Type: "user_updated"})
+	assert.Empty(t, evCh)
+
+	// Late OnTokenUpdate after Logout must not write TokenSaveFile.
+	gc.OnTokenUpdate(googlechatclient.TokenState{
+		Cookies: map[string]string{"SID": "stale-session"},
+	})
+
+	_, statErr := os.Stat(tokenPath)
+	assert.True(t, os.IsNotExist(statErr))
+}
+
+func TestGoogleChatDeleteAndEditCacheHygiene(t *testing.T) {
+	cfg := loadTestGoogleChatConfig(t, "[googlechat]\nDisableShowOwnModified = true\n")
+	evCh := make(chan *bridge.Event, 8)
+
+	gc := googlechatclient.New(googlechatclient.Credentials{})
+	gc.User = &googlechatclient.User{ID: "me-1", DisplayName: "Me"}
+	gc.CacheUser(gc.User)
+	gc.CacheUser(&googlechatclient.User{ID: "u-alice", DisplayName: "Alice"})
+	_ = gc.Logout(t.Context())
+
+	g := &GoogleChat{
+		gc:        gc,
+		cfg:       cfg,
+		ctx:       t.Context(),
+		done:      make(chan struct{}),
+		eventChan: evCh,
+		chanByID:  map[string]string{"space/AAA": "general"},
+		idByChan:  map[string]string{"general": "space/AAA"},
+		nickByID:  map[string]string{"me-1": "me", "u-alice": "alice"},
+		idByNick:  map[string]string{"me": "me-1", "alice": "u-alice"},
+	}
+	g.msgParentCache, _ = lru.New[string, CachedPost](16)
+	g.msgLastSentCache, _ = lru.New[string, string](16)
+	g.msgMetaCache, _ = lru.New[string, msgMeta](16)
+
+	// 1. Own reply recorded via recordSentPost preserves RootID, LASTSENT, and msgMetaCache.
+	g.recordSentPost("replyOwn111", "replyOwn111", "space/AAA", "topicRoot11", "initial reply")
+
+	cachedOwn, ok := g.msgParentCache.Get("replyOwn111")
+	assert.True(t, ok)
+	assert.Equal(t, "topicRoot11", cachedOwn.RootID)
+	assert.Contains(t, g.GetLastSentMsgs()[0], "initial reply")
+
+	// 2. Own edit under DisableShowOwnModified suppresses IRC emit but updates LASTSENT and msgParentCache.
+	g.handlePostEdited(&googlechatclient.Message{
+		Post: &googlechatclient.ChatMessage{
+			ID:             "replyOwn111",
+			TopicID:        "topicRoot11",
+			ConversationID: "space/AAA",
+			FromID:         "me-1",
+			ContentText:    "edited reply",
+			CreateAt:       1000,
+			EditAt:         2000,
+		},
+	})
+	assert.Empty(t, evCh)
+
+	cachedOwn, ok = g.msgParentCache.Get("replyOwn111")
+	assert.True(t, ok)
+	assert.Equal(t, "topicRoot11", cachedOwn.RootID)
+	assert.Equal(t, "edited reply", cachedOwn.ReplyMsg)
+	assert.Contains(t, g.GetLastSentMsgs()[0], "edited reply")
+
+	// 3. Peer reply delete recovers RootMessageID + author + text, evicts LASTSENT & msgMetaCache,
+	//    and does NOT re-insert the deleted ID into msgMetaCache.
+	g.rememberMessageMeta("replyPeer11", "space/AAA", "topicRoot11", false)
+	g.msgLastSentCache.Add("replyPeer11", "peer reply body")
+	g.msgParentCache.Add("replyPeer11", CachedPost{
+		RootID:     "topicRoot11",
+		ParentUser: &bridge.UserInfo{User: "u-alice", Nick: "alice", Real: "Alice"},
+		ReplyMsg:   "peer reply body",
+	})
+
+	g.handlePostDeleted(&googlechatclient.Message{
+		Post: &googlechatclient.ChatMessage{
+			ID:             "replyPeer11",
+			ConversationID: "space/AAA",
+			CreateAt:       3000,
+		},
+	})
+
+	select {
+	case ev := <-evCh:
+		cm, ok := ev.Data.(*bridge.ChannelMessageEvent)
+		if !ok {
+			t.Fatalf("expected ChannelMessageEvent, got %T", ev.Data)
+		}
+
+		assert.Equal(t, "topicRoot11", cm.ParentID)
+		assert.Equal(t, int64(3000), cm.CreateAt)
+		assert.Contains(t, cm.Text, "peer reply body")
+	default:
+		t.Fatal("expected post_deleted event")
+	}
+
+	assert.False(t, g.msgMetaCache.Contains("replyPeer11"))
+	assert.False(t, g.msgLastSentCache.Contains("replyPeer11"))
+	assert.False(t, g.msgParentCache.Contains("replyPeer11"))
+}
+
+func TestGoogleChatTypingCacheOnlyAndSyncFailCooldown(t *testing.T) {
+	cfg := loadTestGoogleChatConfig(t, "EnableTyping = true\n")
+	evCh := make(chan *bridge.Event, 4)
+
+	gc := googlechatclient.New(googlechatclient.Credentials{})
+	gc.User = &googlechatclient.User{ID: "me-1", DisplayName: "Me"}
+
+	g := &GoogleChat{
+		gc:        gc,
+		cfg:       cfg,
+		ctx:       t.Context(),
+		done:      make(chan struct{}),
+		eventChan: evCh,
+		chanByID:  make(map[string]string),
+		idByChan:  make(map[string]string),
+		nickByID:  make(map[string]string),
+		idByNick:  make(map[string]string),
+	}
+
+	// Even with an un-aborted client and uncached conversation + uncached user,
+	// handleTyping must be cache-only (no SyncConversationMetadata or ResolveUsersOnce).
+	g.handleTyping(&googlechatclient.Message{
+		Channel:  "space/uncached-typing",
+		UserID:   "u-uncached-typer",
+		Username: "Uncached Typer",
+	})
+
+	select {
+	case ev := <-evCh:
+		te, ok := ev.Data.(*bridge.TypingEvent)
+		if !ok {
+			t.Fatalf("expected TypingEvent, got %T", ev.Data)
+		}
+
+		assert.Equal(t, "space/uncached-typing", te.ChannelID)
+		assert.Equal(t, "Uncached Typer", te.Sender.Real)
+	default:
+		t.Fatal("expected TypingEvent")
+	}
+
+	assert.Nil(t, gc.GetUser("u-uncached-typer"))
+	assert.Empty(t, g.syncFailUntil)
+
+	// ensureConversationSynced cooldown records failures, cools down, and bounds cache size.
+	now := time.Now()
+	assert.False(t, g.isSyncCoolingDown("space/flaky", now))
+
+	g.recordSyncFailure("space/flaky", now)
+	assert.True(t, g.isSyncCoolingDown("space/flaky", now.Add(10*time.Second)))
+	assert.False(t, g.isSyncCoolingDown("space/flaky", now.Add(convSyncFailCooldown+time.Second)))
+
+	g.clearSyncFailure("space/flaky")
+	assert.False(t, g.isSyncCoolingDown("space/flaky", now))
+
+	for i := range maxSyncFailEntries + 32 {
+		g.recordSyncFailure("space/many-"+string(rune('a'+i%26))+time.Duration(i).String(), now)
+	}
+
+	g.syncFailMu.Lock()
+	failCount := len(g.syncFailUntil)
+	g.syncFailMu.Unlock()
+	assert.LessOrEqual(t, failCount, maxSyncFailEntries)
+}
+
+func TestGoogleChatDMVsChannelDisambiguation(t *testing.T) {
+	cfg := loadTestGoogleChatConfig(t, "")
+	gc := googlechatclient.New(googlechatclient.Credentials{})
+	gc.User = &googlechatclient.User{ID: "me-1", DisplayName: "Me"}
+	gc.CacheUser(&googlechatclient.User{ID: "u-alice", DisplayName: "Alice"})
+	_ = gc.Logout(t.Context())
+
+	g := &GoogleChat{
+		gc:       gc,
+		cfg:      cfg,
+		ctx:      t.Context(),
+		chanByID: make(map[string]string),
+		idByChan: make(map[string]string),
+		nickByID: make(map[string]string),
+		idByNick: make(map[string]string),
+	}
+	g.dmChannelCache, _ = lru.New[string, string](16)
+	g.dmChannelCache.Add("u-alice", "dm/111")
+
+	gc.CacheChannel(&googlechatclient.Conversation{
+		ID:              "space/AAA",
+		Type:            googlechatclient.ConversationSpace,
+		DisplayName:     "General",
+		Members:         []string{"me-1", "u-alice"},
+		MembershipState: 2,
+	})
+	gc.CacheChannel(&googlechatclient.Conversation{
+		ID:              "grp/222",
+		Type:            googlechatclient.ConversationGroupDM,
+		DisplayName:     "Team Chat",
+		Members:         []string{"me-1", "u-alice", "u-bob"},
+		MembershipState: 2,
+	})
+	gc.CacheChannel(&googlechatclient.Conversation{
+		ID:              "dm/111",
+		IsDMGroup:       true,
+		Type:            googlechatclient.ConversationDM,
+		Members:         []string{"me-1", "u-alice"},
+		MembershipState: 2,
+	})
+	gc.CacheChannel(&googlechatclient.Conversation{
+		ID:              "dm/self",
+		IsDMGroup:       true,
+		Type:            googlechatclient.ConversationSelfNote,
+		Members:         []string{"me-1"},
+		MembershipState: 2,
+	})
+
+	g.rebuildNames()
+
+	// 1:1 DMs and SelfNotes must not populate chanByID / idByChan.
+	assert.Equal(t, "general", g.chanByID["space/AAA"])
+	assert.Equal(t, "team-chat", g.chanByID["grp/222"])
+	assert.Empty(t, g.chanByID["dm/111"])
+	assert.Empty(t, g.chanByID["dm/self"])
+	assert.Empty(t, g.idByChan["dm/111"])
+	assert.Empty(t, g.idByChan["dm/self"])
+
+	// Explicit #channel lookups must never resolve to DMs or fall through to DM targets.
+	assert.Equal(t, "space/AAA", g.GetChannelID(t.Context(), "#general", ""))
+	assert.Equal(t, "grp/222", g.GetChannelID(t.Context(), "#team-chat", ""))
+	assert.Empty(t, g.GetChannelID(t.Context(), "#dm/111", ""))
+	assert.Empty(t, g.GetChannelID(t.Context(), " #dm/111", ""))
+	assert.Empty(t, g.GetChannelID(t.Context(), "#dm/self", ""))
+	assert.Empty(t, g.GetChannelID(t.Context(), "#alice", ""))
+	assert.Equal(t, "dm/111", g.GetChannelID(t.Context(), "dm/111", ""))
+	assert.Equal(t, "dm/111", g.GetChannelID(t.Context(), "alice", ""))
+
+	// IsDMChannelName matches bare DM/SelfNote IDs and rejects #-prefixed names and Spaces.
+	assert.True(t, g.IsDMChannelName("dm/111"))
+	assert.False(t, g.IsDMChannelName("#dm/111"))
+	assert.False(t, g.IsDMChannelName(" #dm/111"))
+	assert.True(t, g.IsDMChannelName("dm/self"))
+	assert.False(t, g.IsDMChannelName("#dm/self"))
+	assert.False(t, g.IsDMChannelName("space/AAA"))
+
+	// Join and Part reject 1:1 DMs, SelfNotes (both bare and #-prefixed), unresolved #channels, and empty targets.
+	for _, target := range []string{"#dm/111", "dm/111", "#dm/self", "dm/self"} {
+		_, _, err := g.Join(t.Context(), target)
+		if err == nil {
+			t.Fatalf("expected Join(%q) to fail for DM/SelfNote", target)
+		}
+
+		err = g.Part(t.Context(), target)
+		if err == nil {
+			t.Fatalf("expected Part(%q) to fail for DM/SelfNote", target)
+		}
+	}
+
+	err := g.Part(t.Context(), "")
+	if err == nil {
+		t.Fatal("expected error parting empty channel")
+	}
+
+	err = g.Part(t.Context(), "#nonexistent")
+	if err == nil {
+		t.Fatal("expected error parting unresolved #channel")
+	}
+
+	// resolveTypingTarget rejects #dm and #nick targets while preserving bare DM/nick targets.
+	convID, _ := g.resolveTypingTarget(t.Context(), "#dm/111")
+	assert.Empty(t, convID)
+
+	convID, _ = g.resolveTypingTarget(t.Context(), "#alice")
+	assert.Empty(t, convID)
+
+	convID, _ = g.resolveTypingTarget(t.Context(), "alice")
+	assert.Equal(t, "dm/111", convID)
+}
+
+func TestGoogleChatCrossConversationQuoteGuard(t *testing.T) {
+	cfg := loadTestGoogleChatConfig(t, "")
+	gc := googlechatclient.New(googlechatclient.Credentials{})
+	_ = gc.Logout(t.Context())
+
+	g := &GoogleChat{
+		gc:  gc,
+		cfg: cfg,
+		ctx: t.Context(),
+	}
+	g.msgMetaCache, _ = lru.New[string, msgMeta](16)
+	g.rememberMessageMeta("msgSpaceA11", "space/AAA", "msgSpaceA11", false)
+	g.rememberMessageMeta("msgSpaceB11", "space/BBB", "msgSpaceB11", false)
+	g.rememberMessageMeta("msgSecret11", "dm/secret", "msgSecret11", true)
+
+	// Same-conversation resolution succeeds.
+	rp, err := g.resolvePostInChannel("space/AAA", "msgSpaceA11")
+	if err != nil {
+		t.Fatalf("expected same-channel resolve to succeed, got %v", err)
+	}
+
+	assert.Equal(t, "space/AAA", rp.convID)
+
+	// Cross-conversation GetPost (by raw ID and by URL) is rejected.
+	_, err = g.GetPost(t.Context(), "space/AAA", "msgSpaceB11")
+	if !errors.Is(err, errPostNotInChannel) {
+		t.Fatalf("expected errPostNotInChannel for foreign Space ID, got %v", err)
+	}
+
+	_, err = g.GetPost(t.Context(), "space/AAA", "msgSecret11")
+	if !errors.Is(err, errPostNotInChannel) {
+		t.Fatalf("expected errPostNotInChannel for foreign DM ID, got %v", err)
+	}
+
+	_, err = g.GetPost(t.Context(), "space/AAA", "https://chat.google.com/room/AAAA_spaceB/topic111111/msgUrlFor11")
+	if !errors.Is(err, errPostNotInChannel) {
+		t.Fatalf("expected errPostNotInChannel for foreign URL, got %v", err)
+	}
+
+	// Cross-conversation MsgChannelQuote, resolveQuoteTargetTopic, and MsgChannelThread are rejected.
+	_, _, err = g.MsgChannelQuote(t.Context(), "space/AAA", "", "msgSecret11", false, "leak?")
+	if !errors.Is(err, errPostNotInChannel) {
+		t.Fatalf("expected errPostNotInChannel from MsgChannelQuote, got %v", err)
+	}
+
+	_, err = g.resolveQuoteTargetTopic("space/AAA", "msgSecret11", "msgSpaceA11", "msgSpaceA11")
+	if !errors.Is(err, errPostNotInChannel) {
+		t.Fatalf("expected errPostNotInChannel from resolveQuoteTargetTopic, got %v", err)
+	}
+
+	_, err = g.MsgChannelThread(t.Context(), "space/AAA", "msgSecret11", "cross thread")
+	if !errors.Is(err, errPostNotInChannel) {
+		t.Fatalf("expected errPostNotInChannel from MsgChannelThread, got %v", err)
+	}
+}
+
+func TestGoogleChatChannelDeleteAndRenameOrdering(t *testing.T) {
+	evCh := make(chan *bridge.Event, 8)
+	gc := googlechatclient.New(googlechatclient.Credentials{})
+	gc.User = &googlechatclient.User{ID: "me-1", DisplayName: "Me"}
+	_ = gc.Logout(t.Context())
+
+	gc.CacheChannel(&googlechatclient.Conversation{
+		ID:              "space/AAA",
+		Type:            googlechatclient.ConversationSpace,
+		DisplayName:     "Other",
+		MembershipState: 2,
+	})
+	gc.CacheChannel(&googlechatclient.Conversation{
+		ID:              "space/BBB",
+		Type:            googlechatclient.ConversationSpace,
+		DisplayName:     "General",
+		MembershipState: 2,
+	})
+	gc.CacheChannel(&googlechatclient.Conversation{
+		ID:              "dm/111",
+		IsDMGroup:       true,
+		Type:            googlechatclient.ConversationDM,
+		Members:         []string{"me-1", "u-1"},
+		MembershipState: 2,
+	})
+
+	g := &GoogleChat{
+		gc:        gc,
+		ctx:       t.Context(),
+		done:      make(chan struct{}),
+		eventChan: evCh,
+		chanByID:  make(map[string]string),
+		idByChan:  make(map[string]string),
+		nickByID:  make(map[string]string),
+		idByNick:  make(map[string]string),
+	}
+	g.dmChannelCache, _ = lru.New[string, string](16)
+	g.dmChannelCache.Add("u-1", "dm/111")
+	g.rebuildNames()
+
+	// 1. handleConversationUpdate skips 1:1 DMs.
+	g.handleConversationUpdate(&googlechatclient.Message{Channel: "dm/111"})
+	assert.Empty(t, evCh)
+
+	// 2. Takeover rename: space/AAA ("Other" -> "General") displaces space/BBB ("General" -> "general-<hash>").
+	//    Displaced space/BBB must emit BEFORE space/AAA claims #general.
+	gc.CacheChannel(&googlechatclient.Conversation{
+		ID:              "space/AAA",
+		Type:            googlechatclient.ConversationSpace,
+		DisplayName:     "General",
+		MembershipState: 2,
+	})
+	g.handleConversationUpdate(&googlechatclient.Message{Channel: "space/AAA"})
+
+	if len(evCh) != 2 {
+		t.Fatalf("expected 2 ChannelUpdateEvents on colliding rename, got %d", len(evCh))
+	}
+
+	ev1, ok := (<-evCh).Data.(*bridge.ChannelUpdateEvent)
+	if !ok {
+		t.Fatal("expected first takeover event to be ChannelUpdateEvent")
+	}
+
+	ev2, ok := (<-evCh).Data.(*bridge.ChannelUpdateEvent)
+	if !ok {
+		t.Fatal("expected second takeover event to be ChannelUpdateEvent")
+	}
+
+	assert.Equal(t, "space/BBB", ev1.ChannelID)
+	assert.NotEqual(t, "general", ev1.Name)
+	assert.Equal(t, "space/AAA", ev2.ChannelID)
+	assert.Equal(t, "general", ev2.Name)
+
+	// 3. Release rename: space/AAA ("General" -> "Archive") vacates #general so space/BBB reclaims #general.
+	//    space/AAA must emit BEFORE space/BBB claims #general.
+	gc.CacheChannel(&googlechatclient.Conversation{
+		ID:              "space/AAA",
+		Type:            googlechatclient.ConversationSpace,
+		DisplayName:     "Archive",
+		MembershipState: 2,
+	})
+	g.handleConversationUpdate(&googlechatclient.Message{Channel: "space/AAA"})
+
+	if len(evCh) != 2 {
+		t.Fatalf("expected 2 ChannelUpdateEvents on release rename, got %d", len(evCh))
+	}
+
+	ev3, ok := (<-evCh).Data.(*bridge.ChannelUpdateEvent)
+	if !ok {
+		t.Fatal("expected first release event to be ChannelUpdateEvent")
+	}
+
+	ev4, ok := (<-evCh).Data.(*bridge.ChannelUpdateEvent)
+	if !ok {
+		t.Fatal("expected second release event to be ChannelUpdateEvent")
+	}
+
+	assert.Equal(t, "space/AAA", ev3.ChannelID)
+	assert.Equal(t, "archive", ev3.Name)
+	assert.Equal(t, "space/BBB", ev4.ChannelID)
+	assert.Equal(t, "general", ev4.Name)
+
+	// 4. Hidden 1:1 DM via EventChannelDelete evicts dmChannelCache and emits NO ChannelDeleteEvent.
+	gc.CacheChannel(&googlechatclient.Conversation{
+		ID:              "dm/111",
+		IsDMGroup:       true,
+		Type:            googlechatclient.ConversationDM,
+		Members:         []string{"me-1", "u-1"},
+		IsHidden:        true,
+		MembershipState: 2,
+	})
+	g.handleChannelDelete(&googlechatclient.Message{Channel: "dm/111"})
+	assert.Empty(t, evCh)
+	assert.False(t, g.dmChannelCache.Contains("u-1"))
+
+	// 5. Deleting/hiding colliding Space emits ChannelDeleteEvent FIRST, then un-displaced rename for space/BBB.
+	gc.CacheChannel(&googlechatclient.Conversation{
+		ID:              "space/AAA",
+		Type:            googlechatclient.ConversationSpace,
+		DisplayName:     "General",
+		MembershipState: 2,
+	})
+	g.rebuildNames()
+	assert.Equal(t, "general", g.chanByID["space/AAA"])
+	assert.NotEqual(t, "general", g.chanByID["space/BBB"])
+
+	gc.CacheChannel(&googlechatclient.Conversation{
+		ID:              "space/AAA",
+		Type:            googlechatclient.ConversationSpace,
+		DisplayName:     "General",
+		IsHidden:        true,
+		MembershipState: 3,
+	})
+	g.handleChannelDelete(&googlechatclient.Message{Channel: "space/AAA"})
+
+	if len(evCh) != 2 {
+		t.Fatalf("expected ChannelDeleteEvent followed by ChannelUpdateEvent, got %d events", len(evCh))
+	}
+
+	delEv, ok := (<-evCh).Data.(*bridge.ChannelDeleteEvent)
+	if !ok {
+		t.Fatal("expected ChannelDeleteEvent first")
+	}
+
+	assert.Equal(t, "space/AAA", delEv.ChannelID)
+
+	updEv, ok := (<-evCh).Data.(*bridge.ChannelUpdateEvent)
+	if !ok {
+		t.Fatal("expected un-displaced ChannelUpdateEvent second")
+	}
+
+	assert.Equal(t, "space/BBB", updEv.ChannelID)
+	assert.Equal(t, "general", updEv.Name)
+}
+
+func TestGoogleChatEmptyUserStubDoesNotPoisonCache(t *testing.T) {
+	gc := googlechatclient.New(googlechatclient.Credentials{})
+	_ = gc.Logout(t.Context())
+
+	g := &GoogleChat{
+		gc:       gc,
+		ctx:      t.Context(),
+		nickByID: make(map[string]string),
+		idByNick: make(map[string]string),
+	}
+
+	// Partial ResolveUsersOnce omitting userID (u == nil, resolveFailed == false) with empty fallbackDisplay
+	// must NOT poison the user cache with an empty stub.
+	uEmpty := g.applyFallbackDisplayName(nil, "u-empty", "", false)
+	assert.Equal(t, "u-empty", uEmpty.ID)
+	assert.Nil(t, gc.GetUser("u-empty"))
+	assert.Equal(t, 0, g.GetUserCount())
+
+	uSpaces := g.applyFallbackDisplayName(nil, "u-spaces", "   ", false)
+	assert.Equal(t, "u-spaces", uSpaces.ID)
+	assert.Nil(t, gc.GetUser("u-spaces"))
+
+	// Non-empty fallbackDisplay with successful resolve still caches the user.
+	uNamed := g.applyFallbackDisplayName(nil, "u-named", "External User", false)
+	assert.Equal(t, "External User", uNamed.DisplayName)
+	assert.NotNil(t, gc.GetUser("u-named"))
+	assert.Equal(t, 1, g.GetUserCount())
+
+	// hasUserIdentity rejects empty stubs so lookupOrResolveUser does not short-circuit on them,
+	// while treating deleted users as resolved.
+	assert.False(t, hasUserIdentity(&googlechatclient.User{ID: "u-stub"}))
+	assert.True(t, hasUserIdentity(&googlechatclient.User{ID: "u-del", Deleted: true}))
+	assert.True(t, hasUserIdentity(&googlechatclient.User{ID: "u-email", Email: "a@b.com"}))
 }

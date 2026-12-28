@@ -22,6 +22,7 @@ const (
 	EventTyping             = "typing"
 	EventClearTyping        = "clear_typing"
 	EventConversationUpdate = "conversation_update"
+	EventChannelDelete      = "channel_delete"
 	EventChannelTopic       = "channel_topic"
 	EventMemberAdded        = "member_added"
 	EventMemberRemoved      = "member_removed"

@@ -19,14 +19,65 @@ const (
 // rebuildNames computes deterministic, collision-free IRC channel names for all
 // cached Google Chat Spaces and Group DMs, and IRC nicks for cached users.
 func (g *GoogleChat) rebuildNames() {
+	_ = g.rebuildNamesWithDiff()
+}
+
+// rebuildNamesWithDiff rebuilds IRC names and returns the IDs of non-DM
+// conversations whose IRC channel name changed from a previous non-empty name.
+// Channels moving to a free name are ordered before channels claiming a name
+// just vacated by another renamed channel so IRC renames never collide.
+func (g *GoogleChat) rebuildNamesWithDiff() []string {
+	if g.gc == nil {
+		return nil
+	}
+
 	convs := g.gc.GetChannels()
 	users := g.gc.GetUsers()
 
 	g.namesMu.Lock()
 	defer g.namesMu.Unlock()
 
+	prevChanByID := g.chanByID
+
 	g.rebuildNicksLocked(users)
 	g.rebuildChannelNamesLocked(convs)
+
+	return orderRenamedChannels(prevChanByID, g.chanByID)
+}
+
+func orderRenamedChannels(prevChanByID, nextChanByID map[string]string) []string {
+	var (
+		changed  []string
+		oldNames = make(map[string]struct{})
+	)
+
+	for id, newName := range nextChanByID {
+		if oldName := prevChanByID[id]; oldName != "" && oldName != newName {
+			changed = append(changed, id)
+			oldNames[strings.ToLower(oldName)] = struct{}{}
+		}
+	}
+
+	if len(changed) <= 1 {
+		return changed
+	}
+
+	slices.Sort(changed)
+
+	var (
+		freeTarget     []string
+		occupiedTarget []string
+	)
+
+	for _, id := range changed {
+		if _, occupied := oldNames[strings.ToLower(nextChanByID[id])]; occupied {
+			occupiedTarget = append(occupiedTarget, id)
+		} else {
+			freeTarget = append(freeTarget, id)
+		}
+	}
+
+	return append(freeTarget, occupiedTarget...)
 }
 
 func (g *GoogleChat) rebuildNicksLocked(users []*googlechatclient.User) {
@@ -67,9 +118,6 @@ func (g *GoogleChat) rebuildChannelNamesLocked(convs []*googlechatclient.Convers
 		}
 
 		if conv.Type == googlechatclient.ConversationDM || conv.Type == googlechatclient.ConversationSelfNote {
-			chanByID[conv.ID] = conv.ID
-			idByChan[strings.ToLower(conv.ID)] = conv.ID
-
 			continue
 		}
 
@@ -141,7 +189,7 @@ func (g *GoogleChat) ircChannelName(convID string) string {
 	}
 
 	conv := g.gc.GetChannel(convID)
-	if conv == nil || conv.IsHidden {
+	if conv == nil || conv.IsHidden || conv.Type == googlechatclient.ConversationDM || conv.Type == googlechatclient.ConversationSelfNote {
 		return convID
 	}
 
@@ -159,7 +207,10 @@ func (g *GoogleChat) ircChannelName(convID string) string {
 }
 
 func (g *GoogleChat) conversationIDByName(name string) string {
-	trimmed := strings.TrimPrefix(strings.TrimSpace(name), "#")
+	raw := strings.TrimSpace(name)
+	explicitChannel := strings.HasPrefix(raw, "#")
+
+	trimmed := strings.TrimPrefix(raw, "#")
 	if trimmed == "" {
 		return ""
 	}
@@ -169,10 +220,18 @@ func (g *GoogleChat) conversationIDByName(name string) string {
 	g.namesMu.RUnlock()
 
 	if id != "" {
+		if explicitChannel && g.isDMConversation(id) {
+			return ""
+		}
+
 		return id
 	}
 
-	if g.gc.GetChannel(trimmed) != nil {
+	if g.gc != nil && g.gc.GetChannel(trimmed) != nil {
+		if explicitChannel && g.isDMConversation(trimmed) {
+			return ""
+		}
+
 		return trimmed
 	}
 
