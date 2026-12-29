@@ -2,17 +2,20 @@ package irckit
 
 import (
 	"bufio"
+	"context"
 	"net"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/sorcix/irc"
 )
 
 const (
 	// ircMaxLineLength matches sorcix/irc's maxLength (bytes before "\r\n").
-	ircMaxLineLength = 16384
-	ircWriteBufSize  = 16 * 1024
+	ircMaxLineLength   = 16384
+	ircWriteBufSize    = 16 * 1024
+	resolveHostTimeout = 2 * time.Second
 )
 
 // Conn abstracts the encoding/decoding and sending/receiving when speaking IRC.
@@ -104,14 +107,37 @@ func isDisallowedIRCByte(b byte, disallowSpace bool) bool {
 	return b == '\r' || b == '\n' || b == 0 || (disallowSpace && b == ' ')
 }
 
+func truncateValidUTF8Prefix(s string, maxBytes int) string {
+	if maxBytes <= 0 {
+		return ""
+	}
+
+	if len(s) <= maxBytes {
+		return s
+	}
+
+	cut := maxBytes
+	if !utf8.RuneStart(s[cut]) {
+		back := cut - 1
+		for back > 0 && cut-back < utf8.UTFMax && !utf8.RuneStart(s[back]) {
+			back--
+		}
+
+		if _, size := utf8.DecodeRuneInString(s[back:]); size > 1 && back+size > cut {
+			cut = back
+		}
+	}
+
+	return s[:cut]
+}
+
 func (w *ircLineWriter) writeString(s string, disallowSpace bool) {
 	if w.err != nil || w.rem <= 0 || len(s) == 0 {
 		return
 	}
 
-	if len(s) > w.rem {
-		s = s[:w.rem]
-	}
+	truncated := len(s) > w.rem
+	s = truncateValidUTF8Prefix(s, w.rem)
 
 	repl := byte(' ')
 	if disallowSpace {
@@ -147,6 +173,10 @@ func (w *ircLineWriter) writeString(s string, disallowSpace bool) {
 		_, w.err = w.bw.WriteString(s[start:])
 		w.rem -= len(s) - start
 	}
+
+	if truncated {
+		w.rem = 0
+	}
 }
 
 // writeIRCMessage writes m in exact sorcix/irc wire format (truncated at
@@ -175,7 +205,14 @@ func writeIRCMessage(bw *bufio.Writer, m *irc.Message) error {
 
 	for _, param := range m.Params {
 		w.writeByte(' ')
-		w.writeString(param, false)
+
+		if strings.HasPrefix(param, ":") {
+			w.writeByte('_')
+
+			param = param[1:]
+		}
+
+		w.writeString(param, true)
 	}
 
 	if len(m.Trailing) > 0 || m.EmptyTrailing {
@@ -195,7 +232,14 @@ func writeIRCMessage(bw *bufio.Writer, m *irc.Message) error {
 
 // resolveHost will convert an IP to a Hostname, but fall back to IP on error.
 func (c *conn) ResolveHost() string {
+	if c == nil || c.Conn == nil {
+		return ""
+	}
+
 	addr := c.RemoteAddr()
+	if addr == nil {
+		return ""
+	}
 
 	s := addr.String()
 
@@ -204,12 +248,11 @@ func (c *conn) ResolveHost() string {
 		return s
 	}
 
-	names, err := net.LookupAddr(ip)
-	if err != nil {
-		return ip
-	}
+	ctx, cancel := context.WithTimeout(context.Background(), resolveHostTimeout)
+	defer cancel()
 
-	if len(names) == 0 {
+	names, err := net.DefaultResolver.LookupAddr(ctx, ip)
+	if err != nil || len(names) == 0 {
 		return ip
 	}
 

@@ -3,6 +3,7 @@
 package irckit
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -14,6 +15,7 @@ import (
 	"github.com/42wim/matterircd/ai"
 	"github.com/42wim/matterircd/bridge"
 	"github.com/42wim/matterircd/utils"
+	"github.com/sorcix/irc"
 )
 
 const (
@@ -268,11 +270,16 @@ func (u *User) getSummarizeEventsFor(ctx context.Context, br bridge.Bridger, tar
 		}
 	}
 
-	// Direct Message (user or @user)
+	// Direct Message (user or @user) or bare channel name
 	userName := strings.TrimPrefix(target, "@")
 
 	if brchannel, ok := u.resolveSummarizeDMChannel(ctx, br, userName, explicitDM); ok {
-		return "@" + userName, u.getSummarizeChannelEvents(ctx, br, brchannel.ID, query), nil
+		label := "@" + userName
+		if !explicitDM && !brchannel.DM && !br.IsDMChannelName(brchannel.Name) {
+			label = "#" + cmp.Or(brchannel.Name, userName)
+		}
+
+		return label, u.getSummarizeChannelEvents(ctx, br, brchannel.ID, query), nil
 	}
 
 	if !explicitDM {
@@ -768,13 +775,32 @@ func summarize(u *User, toUser *User, args []string, service string) {
 		PreserveNewLines:   fmtCfg.PreserveNewLines,
 	}
 
-	summaryText := utils.WrapMessage(summaryResult.Content, u.maxLineLength())
+	hardLineSplit := u.cfg.Current().HardLineSplit
+
+	wrapLimit := u.maxLineLength()
+	if hardLineSplit && toUser != nil {
+		wrapLimit = max(min(wrapLimit, wireTextBudget(toUser.Prefix(), irc.PRIVMSG, u.getNick(), wrapLimit)), 1)
+	}
+
+	summaryText := utils.WrapMessage(summaryResult.Content, wrapLimit, hardLineSplit)
 
 	utils.ProcessMessageText(summaryText, opts, func(line string) {
 		trimmed := strings.TrimRight(line, " \r\t")
-		if trimmed != "" {
-			u.MsgUser(toUser, trimmed)
+		if trimmed == "" {
+			return
 		}
+
+		if hardLineSplit && len(trimmed) > wrapLimit {
+			for sub := range strings.SplitSeq(utils.WrapMessage(trimmed, wrapLimit, true), "\n") {
+				if sub != "" {
+					u.MsgUser(toUser, sub)
+				}
+			}
+
+			return
+		}
+
+		u.MsgUser(toUser, trimmed)
 	})
 
 	u.MsgUser(toUser, strings.Repeat("=", headingLen))

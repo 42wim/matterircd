@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"regexp"
 	"slices"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -53,6 +54,11 @@ const matrixReadyTimeout = 2 * time.Minute
 
 //nolint:gocyclo
 func loginMatrix(u *User, toUser *User, args []string) {
+	if len(args) == 1 && strings.EqualFold(args[0], helpArg) {
+		u.respondService(toUser, "need LOGIN <server> <login> <pass> or LOGIN <server> <token>", serviceMatrix)
+		return
+	}
+
 	defaultServer := u.cfg.Matrix().DefaultServer
 
 	var cred bridge.Credentials
@@ -717,8 +723,6 @@ func login(u *User, toUser *User, args []string, service string) {
 			return
 		}
 
-		fmt.Println("login mastodon")
-
 		err := u.loginTo(serviceMastodon)
 		if err != nil {
 			u.respondService(toUser, err.Error(), service)
@@ -926,9 +930,22 @@ func ensureReplayChannelJoined(ctx context.Context, u *User, br bridge.Bridger, 
 	return true
 }
 
+func parseReplayDurationArg(durArg string, maxReplay time.Duration) (int64, string, bool) {
+	d, err := time.ParseDuration(durArg)
+	if err != nil || d <= 0 {
+		return 0, "", false
+	}
+
+	if d > maxReplay {
+		d = maxReplay
+	}
+
+	return time.Now().Add(-d).UnixMilli(), fmt.Sprintf("user requested: %s", durArg), true
+}
+
 //nolint:funlen
 func replay(u *User, toUser *User, args []string, service string) {
-	if !slices.Contains([]string{serviceMattermost, serviceMatrix, serviceSlack, serviceMsTeams, serviceGoogleChat, serviceRocketChat, serviceSignal, serviceWhatsApp}, service) {
+	if !isChatService(service) {
 		u.MsgUser(toUser, "not implemented")
 		return
 	}
@@ -949,6 +966,11 @@ func replay(u *User, toUser *User, args []string, service string) {
 	channelName := strings.TrimPrefix(args[0], "#")
 	channelTeamID := bridgeTeamID(br)
 
+	maxReplay := u.sharedCfgFor(br).MaxReplayDuration
+	if maxReplay == 0 {
+		maxReplay = 31 * 24 * time.Hour
+	}
+
 	var (
 		since    int64
 		logSince string
@@ -956,14 +978,10 @@ func replay(u *User, toUser *User, args []string, service string) {
 
 	// Parse optional duration argument
 	if len(args) >= 2 {
-		durArg := args[1]
+		var ok bool
 
-		d, err := time.ParseDuration(durArg)
-		if err == nil {
-			// Bridges use Unix milliseconds
-			since = time.Now().Add(-d).UnixMilli()
-			logSince = fmt.Sprintf("user requested: %s", durArg)
-		} else {
+		since, logSince, ok = parseReplayDurationArg(args[1], maxReplay)
+		if !ok {
 			u.MsgUser(toUser, "invalid duration format. e.g. 24h, 30m")
 			return
 		}
@@ -990,12 +1008,6 @@ func replay(u *User, toUser *User, args []string, service string) {
 
 	// If no custom duration was provided, fall back to our configured strategy
 	if since == 0 {
-		// Cap manual unbounded replays just like the startup worker
-		maxReplay := u.sharedCfgFor(br).MaxReplayDuration
-		if maxReplay == 0 {
-			maxReplay = 31 * 24 * time.Hour
-		}
-
 		replayCutoff := time.Now().Add(-maxReplay).UnixMilli()
 		since, logSince, _ = u.getChannelSinceFor(ctx, br, brchannel, replayCutoff)
 
@@ -1013,7 +1025,7 @@ func resolveReplayChannelID(ctx context.Context, u *User, br bridge.Bridger, raw
 		return channelID
 	}
 
-	if replayUser, exists := u.Srv.HasUser(channelName); exists && (replayUser.Ghost || replayUser == u) {
+	if replayUser, exists := u.Srv.HasUser(channelName); exists && (replayUser.Ghost || replayUser == u) && !isServiceUser(replayUser) {
 		dmName := br.GetDMChannelName(u.getUser(), replayUser.getUser())
 
 		return br.GetChannelID(ctx, dmName, teamID)
@@ -1272,8 +1284,16 @@ func search(u *User, toUser *User, args []string, service string) {
 }
 
 func searchUsers(u *User, toUser *User, args []string, service string) {
-	if service != serviceMattermost && service != serviceMatrix && service != serviceSlack && service != serviceMsTeams && service != serviceGoogleChat && service != serviceRocketChat && service != serviceSignal && service != serviceWhatsApp {
+	if !isChatService(service) {
 		u.MsgUser(toUser, "not implemented")
+		return
+	}
+
+	query := strings.TrimSpace(strings.Join(args, " "))
+	if query == "" || strings.EqualFold(query, helpArg) {
+		u.MsgUser(toUser, "need SEARCHUSERS <query>")
+		u.MsgUser(toUser, "e.g. SEARCHUSERS alice")
+
 		return
 	}
 
@@ -1284,13 +1304,13 @@ func searchUsers(u *User, toUser *User, args []string, service string) {
 
 	ctx := u.sessionContext()
 
-	users, err := br.SearchUsers(ctx, strings.Join(args, " "))
+	users, err := br.SearchUsers(ctx, query)
 	if u.isSessionStale(br, ctx) {
 		return
 	}
 
 	if err != nil {
-		u.MsgUser(toUser, fmt.Sprint("Error", err.Error()))
+		u.MsgUser(toUser, "Error: "+err.Error())
 		return
 	}
 
@@ -1299,7 +1319,12 @@ func searchUsers(u *User, toUser *User, args []string, service string) {
 			continue
 		}
 
-		u.MsgUser(toUser, fmt.Sprint(user.Nick, user.FirstName, user.LastName))
+		fullName := strings.TrimSpace(user.FirstName + " " + user.LastName)
+		if fullName != "" {
+			u.MsgUser(toUser, user.Nick+" ("+fullName+")")
+		} else {
+			u.MsgUser(toUser, user.Nick)
+		}
 	}
 }
 
@@ -1331,9 +1356,14 @@ func part(u *User, toUser *User, args []string, service string) {
 	ctx := u.sessionContext()
 	channelName := strings.TrimPrefix(args[0], "#")
 	channelTeamID := bridgeTeamID(br)
-	channelID := br.GetChannelID(ctx, channelName, channelTeamID)
 
+	channelID := br.GetChannelID(ctx, channelName, channelTeamID)
 	if u.isSessionStale(br, ctx) {
+		return
+	}
+
+	if channelID == "" {
+		u.MsgUser(toUser, fmt.Sprintf("could not part/leave %s", args[0]))
 		return
 	}
 
@@ -1747,7 +1777,7 @@ func scrollback(u *User, toUser *User, args []string, service string) {
 
 	switch {
 	case strings.HasPrefix(search, "#"):
-		channelName := strings.ReplaceAll(search, "#", "")
+		channelName := strings.TrimPrefix(search, "#")
 		channelID = br.GetChannelID(ctx, channelName, bridgeTeamID(br))
 	case exists && (scrollbackUser.Ghost || scrollbackUser == u) && !isServiceUser(scrollbackUser):
 		dmTargetCtx = search
@@ -1779,6 +1809,18 @@ func scrollback(u *User, toUser *User, args []string, service string) {
 
 	if u.isSessionStale(br, ctx) {
 		return
+	}
+
+	if searchPostID == "" && channelID != "" && !u.sharedCfgFor(br).CollapseScrollback && strings.HasPrefix(search, "#") {
+		ch, joined := u.Srv.HasChannel(search)
+		if !joined || !ch.HasUser(u) {
+			ch, joined = u.Srv.HasChannel(channelID)
+		}
+
+		if !joined || !ch.HasUser(u) {
+			u.MsgUser(toUser, fmt.Sprintf("not joined to %s (join %s or enable CollapseScrollback to view scrollback)", search, search))
+			return
+		}
 	}
 
 	var events []*bridge.Event
@@ -2055,14 +2097,19 @@ func (u *User) sendScrollback(target, from, msg, timeTag string) {
 	}
 
 	isAction := strings.HasPrefix(msg, "\x01ACTION ") && strings.HasSuffix(msg, "\x01")
+	hardLineSplit := u.cfg.Current().HardLineSplit
+
 	wrapLimit := u.maxLineLength()
+	if hardLineSplit {
+		wrapLimit = max(min(wrapLimit, wireTextBudget(prefix, irc.PRIVMSG, target, wrapLimit)), 1)
+	}
 
 	if isAction {
 		msg = msg[8 : len(msg)-1]
-		wrapLimit -= 9
+		wrapLimit = max(wrapLimit-9, 1)
 	}
 
-	for line := range strings.SplitSeq(utils.WrapMessage(msg, wrapLimit, u.cfg.Current().HardLineSplit), "\n") {
+	for line := range strings.SplitSeq(utils.WrapMessage(msg, wrapLimit, hardLineSplit), "\n") {
 		line = strings.TrimSuffix(line, "\r")
 		if isAction {
 			line = "\x01ACTION " + line + "\x01"
@@ -2087,7 +2134,7 @@ func (u *User) sendScrollback(target, from, msg, timeTag string) {
 }
 
 func updateLastViewedChannel(ctx context.Context, u *User, toUser *User, br bridge.Bridger, rawChannel string) {
-	channelName := strings.ReplaceAll(rawChannel, "#", "")
+	channelName := strings.TrimPrefix(rawChannel, "#")
 
 	channelID := br.GetChannelID(ctx, channelName, bridgeTeamID(br))
 	if u.isSessionStale(br, ctx) {
@@ -2128,13 +2175,13 @@ func updatelastviewed(u *User, toUser *User, args []string, service string) {
 
 	ctx := u.sessionContext()
 
-	if strings.Contains(args[0], "#") {
+	if strings.HasPrefix(args[0], "#") {
 		updateLastViewedChannel(ctx, u, toUser, br, args[0])
 		return
 	}
 
 	updateUser, exists := u.Srv.HasUser(args[0])
-	if !exists || !updateUser.Ghost {
+	if !exists || !updateUser.Ghost || isServiceUser(updateUser) {
 		u.MsgUser(toUser, fmt.Sprintf("user %s does not exist", args[0]))
 		return
 	}
@@ -2211,8 +2258,19 @@ var cmds = map[string]Command{
 	"verify":           {handler: verify, login: true, minParams: 1, maxParams: 2},
 }
 
+func sendUnknownServiceCmdHelp(u *User, toUser *User) {
+	keys := make([]string, 0, len(cmds))
+	for k := range cmds {
+		keys = append(keys, k)
+	}
+
+	sort.Strings(keys)
+
+	u.MsgUser(toUser, "possible commands: "+strings.Join(keys, ", "))
+	u.MsgUser(toUser, "<command> help for more info")
+}
+
 func (u *User) handleServiceBot(service string, toUser *User, msg string) {
-	// func (u *User) handleMMServiceBot(toUser *User, msg string) {
 	br, protocol, reachable := u.resolveService(service)
 	if !reachable {
 		_ = u.Srv.EncodeMessage(u, irc.ERR_NOSUCHNICK, []string{u.getNick(), service}, "No such nick/channel")
@@ -2246,14 +2304,7 @@ func (u *User) handleServiceBot(service string, toUser *User, msg string) {
 	}
 
 	if !ok {
-		keys := make([]string, 0)
-		for k := range cmds {
-			keys = append(keys, k)
-		}
-
-		u.MsgUser(toUser, "possible commands: "+strings.Join(keys, ", "))
-		u.MsgUser(toUser, "<command> help for more info")
-
+		sendUnknownServiceCmdHelp(u, toUser)
 		return
 	}
 
@@ -2328,11 +2379,15 @@ func parseCommandString(line string) ([]string, error) {
 		case '"':
 			if !singleQuoted {
 				doubleQuoted = !doubleQuoted
+				got = true
+
 				continue
 			}
 		case '\'':
 			if !doubleQuoted {
 				singleQuoted = !singleQuoted
+				got = true
+
 				continue
 			}
 		}
@@ -2408,9 +2463,9 @@ func channelHeader(u *User, toUser *User, args []string, service string) {
 
 	switch {
 	case strings.HasPrefix(channel, "#"):
-		channelName = strings.ReplaceAll(channel, "#", "")
+		channelName = strings.TrimPrefix(channel, "#")
 		channelID = br.GetChannelID(ctx, channelName, bridgeTeamID(br))
-	case exists && DMUser.Ghost:
+	case exists && DMUser.Ghost && !isServiceUser(DMUser):
 		dmNick = DMUser.getNick()
 		channelName = br.GetDMChannelName(u.getUser(), DMUser.getUser())
 		channelID = br.GetChannelID(ctx, channelName, bridgeTeamID(br))

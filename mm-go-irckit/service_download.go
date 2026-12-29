@@ -360,8 +360,13 @@ func writeAttachmentToDisk(
 	meta := formatSavedMeta(contentType, int64(len(data)))
 	u.MsgUser(toUser, fmt.Sprintf("Saved attachment [%d] to %s (%s)", idx+1, savedPath, meta))
 
-	if info.URL != "" {
-		u.MsgUser(toUser, "URL: "+info.URL)
+	url := info.URL
+	if url == "" {
+		url = listed.URL
+	}
+
+	if url != "" {
+		u.MsgUser(toUser, "URL: "+url)
 	}
 }
 
