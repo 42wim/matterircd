@@ -3,11 +3,18 @@ package matterclient
 import (
 	"errors"
 	"io"
+	"net"
 	"net/http"
+	"net/http/cookiejar"
+	"net/http/httptest"
+	"net/url"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/mattermost/mattermost/server/public/model"
 )
 
 func TestHTTP2TransportHardening(t *testing.T) {
@@ -229,5 +236,95 @@ func TestTimedTransportResetConnectionsRetiresInFlightRequests(t *testing.T) {
 
 	if errRetired.closed.Load() != 2 {
 		t.Fatalf("expected retired pool closed on reset and error exit, got %d", errRetired.closed.Load())
+	}
+}
+
+func TestServerAliveReusesHTTPClientWithoutAuth(t *testing.T) {
+	var (
+		newConns     atomic.Int32
+		logoutAuth   atomic.Value
+		logoutCookie atomic.Value
+		meAuthHeader atomic.Value
+	)
+
+	logoutAuth.Store("")
+	logoutCookie.Store("")
+	meAuthHeader.Store("")
+
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set(model.HeaderVersionId, "11.7.7")
+		w.Header().Set("Content-Type", "application/json")
+
+		switch r.URL.Path {
+		case "/api/v4/users/logout":
+			logoutAuth.Store(r.Header.Get(model.HeaderAuth))
+			logoutCookie.Store(r.Header.Get("Cookie"))
+
+			_, _ = io.WriteString(w, `{"status":"OK"}`)
+		case "/api/v4/users/me":
+			meAuthHeader.Store(r.Header.Get(model.HeaderAuth))
+
+			_, _ = io.WriteString(w, `{"id":"u1","username":"alice"}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	srv.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+		if state == http.StateNew {
+			newConns.Add(1)
+		}
+	}
+
+	srv.Start()
+	defer srv.Close()
+
+	c := New("alice", "pass", "team", strings.TrimPrefix(srv.URL, "http://"), "")
+	c.NoTLS = true
+	c.Client = c.newAPIv4Client(true)
+	c.Client.AuthToken = "secret-session-token"
+	c.storeAuthToken("secret-session-token")
+
+	jar, err := cookiejar.New(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	u, err := url.Parse(srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	jar.SetCookies(u, []*http.Cookie{{Name: model.SessionCookieToken, Value: "cookie-tok"}}) //nolint:gosec // test cookie on loopback HTTP server
+	c.Client.HTTPClient.Jar = jar
+
+	err = c.serverAlive(t.Context(), nil)
+	if err != nil {
+		t.Fatalf("serverAlive failed: %v", err)
+	}
+
+	if got, _ := logoutAuth.Load().(string); got != "" {
+		t.Fatalf("expected serverAlive /users/logout to omit Authorization header, got %q", got)
+	}
+
+	if got, _ := logoutCookie.Load().(string); got != "" {
+		t.Fatalf("expected serverAlive /users/logout to omit Cookie header, got %q", got)
+	}
+
+	if c.Client.AuthToken != "secret-session-token" {
+		t.Fatalf("expected serverAlive to leave m.Client.AuthToken intact, got %q", c.Client.AuthToken)
+	}
+
+	// Follow-up GetMe should reuse the warm connection opened by serverAlive.
+	_, _, err = c.Client.GetMe(t.Context(), "")
+	if err != nil {
+		t.Fatalf("GetMe failed: %v", err)
+	}
+
+	if got, _ := meAuthHeader.Load().(string); got != "BEARER secret-session-token" {
+		t.Fatalf("expected GetMe to send bearer auth token, got %q", got)
+	}
+
+	if got := newConns.Load(); got != 1 {
+		t.Fatalf("expected serverAlive + GetMe to share 1 TCP connection, opened %d", got)
 	}
 }

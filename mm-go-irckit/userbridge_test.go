@@ -117,6 +117,10 @@ func (b *replayTestBridge) GetUsers() []*bridge.UserInfo {
 	return nil
 }
 
+func (b *replayTestBridge) GetUserCount() int {
+	return 0
+}
+
 func (b *replayTestBridge) GetUser(_ context.Context, userID string) *bridge.UserInfo {
 	b.mu.Lock()
 	b.whoisCalls = append(b.whoisCalls, "GetUser:"+userID)

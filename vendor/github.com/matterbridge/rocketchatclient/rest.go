@@ -42,6 +42,11 @@ const (
 	isoMillisLayout         = "2006-01-02T15:04:05.000Z"
 )
 
+// userProbeTimeout bounds the initial users.list?count=1 server-size probe so
+// massive public servers (e.g. open.rocket.chat) fall back to lazy lookups
+// within seconds rather than blocking user-load completion for userPageTimeout.
+var userProbeTimeout = 5 * time.Second
+
 // APIError represents an error payload returned by the Rocket.Chat REST API.
 type APIError struct {
 	StatusCode int
@@ -115,6 +120,18 @@ func parseTokenCredential(raw string) (string, string, bool) {
 	return userID, authToken, true
 }
 
+func (c *Client) setAuthenticatedMe(me *User) {
+	if me == nil {
+		return
+	}
+
+	merged := c.storeFetchedUser(me)
+
+	c.authMu.Lock()
+	c.me = cloneUser(merged)
+	c.authMu.Unlock()
+}
+
 func (c *Client) authenticate(ctx context.Context) error {
 	if c.cred.Token != "" {
 		userID, authToken, ok := parseTokenCredential(c.cred.Token)
@@ -133,10 +150,7 @@ func (c *Client) authenticate(ctx context.Context) error {
 			return fmt.Errorf("rocketchatclient: token verification failed: %w", err)
 		}
 
-		c.authMu.Lock()
-		c.me = me
-		c.authMu.Unlock()
-		c.cache.upsertUser(me)
+		c.setAuthenticatedMe(me)
 
 		return nil
 	}
@@ -154,22 +168,14 @@ func (c *Client) authenticate(ctx context.Context) error {
 	c.userID = data.UserID
 	c.authToken = data.AuthToken
 	c.tokenLogin = false
-
-	if data.Me != nil {
-		c.me = data.Me
-	}
-
 	c.authMu.Unlock()
 
 	if data.Me != nil {
-		c.cache.upsertUser(data.Me)
+		c.setAuthenticatedMe(data.Me)
 	} else {
 		me, err := c.fetchMe(ctx)
 		if err == nil {
-			c.authMu.Lock()
-			c.me = me
-			c.authMu.Unlock()
-			c.cache.upsertUser(me)
+			c.setAuthenticatedMe(me)
 		}
 	}
 
@@ -291,13 +297,17 @@ func (c *Client) ListUsers(ctx context.Context, offset, count int) (*UsersListRe
 }
 
 func (c *Client) listUsers(ctx context.Context, offset, count int) (*UsersListResponse, error) {
+	return c.listUsersWithMaxAttempts(ctx, offset, count, maxAPIRetries)
+}
+
+func (c *Client) listUsersWithMaxAttempts(ctx context.Context, offset, count, maxAttempts int) (*UsersListResponse, error) {
 	query := url.Values{}
 	query.Set("offset", strconv.Itoa(offset))
 	query.Set("count", strconv.Itoa(count))
 
 	var resp UsersListResponse
 
-	err := c.doJSON(ctx, http.MethodGet, "/api/v1/users.list", query, nil, &resp, true)
+	err := c.doJSONWithMaxAttempts(ctx, http.MethodGet, "/api/v1/users.list", query, nil, &resp, true, maxAttempts)
 	if err != nil {
 		return nil, err
 	}

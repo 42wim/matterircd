@@ -3047,7 +3047,17 @@ func (u *User) syncUsersChannel() {
 		return
 	}
 
-	u.joinUsersChannel(ctx, br)
+	u.joinUsersChannelWithUsers(ctx, br, users)
+}
+
+func (u *User) finishInitialUsersSync(ctx context.Context, br bridge.Bridger, preloadedUsers []*User, preloadedCount int) {
+	if _, isAsync := br.(bridge.AsyncUserLoader); !isAsync && preloadedCount > 0 && len(preloadedUsers) > 0 && br.GetUserCount() == preloadedCount {
+		u.joinUsersChannelWithUsers(ctx, br, preloadedUsers)
+
+		return
+	}
+
+	u.syncUsersChannel() //nolint:contextcheck
 }
 
 func (u *User) backfillAndJoinUsers(ctx context.Context, br bridge.Bridger) {
@@ -3067,6 +3077,14 @@ func (u *User) joinUsersChannel(ctx context.Context, br bridge.Bridger) {
 
 	if len(users) > 0 {
 		u.addUsersToChannel(users, "&users", "&users")
+	}
+
+	u.joinUsersChannelWithUsers(ctx, br, users)
+}
+
+func (u *User) joinUsersChannelWithUsers(ctx context.Context, br bridge.Bridger, users []*User) {
+	if u.currentBridge() != br || ctx == nil || ctx.Err() != nil {
+		return
 	}
 
 	ch := u.Srv.Channel("&users")
@@ -3377,7 +3395,9 @@ func (u *User) addUsersToChannelsFor(bridgeGen uint64) {
 	logger.Trace("in addUsersToChannels")
 	// Pre-populate already cached users silently; joining &users is deferred until
 	// initial channel synchronization, history replay, and any async user prefetch complete.
+	initialUserCount := syncBr.GetUserCount()
 	users := u.resolveAllUsers(syncCtx, syncBr)
+
 	if len(users) > 0 {
 		u.addUsersToChannel(users, "&users", "&users")
 	}
@@ -3440,9 +3460,9 @@ func (u *User) addUsersToChannelsFor(bridgeGen uint64) {
 				// If the channel has been dormant since before our threshold, safely skip it
 				if lastPost.Before(threshold) {
 					if logger.Logger.IsLevelEnabled(logrus.TraceLevel) {
-						logger.Tracef("Skipping dormant %s (LastPost: %v, Threshold: %v)", u.formatChannelDesc(syncCtx, syncBr, brchannel), lastPost, threshold)
+						logger.Tracef("Skipping dormant %s (LastPost: %v, Threshold: %v)", u.formatCachedChannelDesc(syncBr, brchannel), lastPost, threshold)
 					} else if logger.Logger.IsLevelEnabled(logrus.DebugLevel) {
-						logger.Debugf("Skipping dormant %s (LastPost: %v)", u.formatChannelDesc(syncCtx, syncBr, brchannel), lastPost)
+						logger.Debugf("Skipping dormant %s (LastPost: %v)", u.formatCachedChannelDesc(syncBr, brchannel), lastPost)
 					}
 
 					stats.skippedDormant.Add(1)
@@ -3590,7 +3610,7 @@ func (u *User) addUsersToChannelsFor(bridgeGen uint64) {
 		// prefetching users in the background).
 		u.ensureMessagesChannel()
 		u.initialSyncDone.Store(true)
-		u.syncUsersChannel() //nolint:contextcheck
+		u.finishInitialUsersSync(syncCtx, syncBr, users, initialUserCount)
 	}()
 }
 
@@ -3852,6 +3872,42 @@ func (u *User) formatChannelDesc(ctx context.Context, br bridge.Bridger, brchann
 	}
 
 	return brchannel.Name
+}
+
+// formatCachedChannelDesc formats a channel or DM description using only
+// already-cached server state so debug/trace logs for skipped dormant DMs never
+// trigger network user-lookup RPCs.
+func (u *User) formatCachedChannelDesc(br bridge.Bridger, brchannel *bridge.ChannelInfo) string {
+	if brchannel == nil {
+		return ""
+	}
+
+	if br != nil && br.IsDMChannelName(brchannel.Name) {
+		return u.formatCachedDMChannelDesc(br, brchannel.Name)
+	}
+
+	if u.isAnyDMChannel(br, brchannel) && brchannel.DisplayName != "" {
+		return fmt.Sprintf("GM with %s (%s)", brchannel.DisplayName, brchannel.Name)
+	}
+
+	return brchannel.Name
+}
+
+func (u *User) formatCachedDMChannelDesc(br bridge.Bridger, channelName string) string {
+	otherUserID, ok := br.GetDMOtherUserID(channelName, u.getUser())
+	if !ok {
+		return fmt.Sprintf("DM (%s)", channelName)
+	}
+
+	if u.Srv != nil {
+		if cached, exists := u.Srv.HasUserID(otherUserID); exists {
+			if nick := u.sanitizeNick(cached.getNick()); nick != "" {
+				return fmt.Sprintf("DM with %s (%s)", nick, otherUserID)
+			}
+		}
+	}
+
+	return fmt.Sprintf("DM (%s)", otherUserID)
 }
 
 func (u *User) formatDMChannelDesc(ctx context.Context, br bridge.Bridger, channelName string) string {

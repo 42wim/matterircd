@@ -974,3 +974,104 @@ func TestGetUserInfoFreshCanceledAndRoomHasCachedMember(t *testing.T) {
 		t.Fatal("unexpected RoomHasCachedMember result")
 	}
 }
+
+func TestAuthenticatePrimesFreshSelfStatusCache(t *testing.T) {
+	var meCalls atomic.Int32
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/me":
+			meCalls.Add(1)
+			writeJSONResponse(t, w, http.StatusOK, map[string]any{
+				testFieldID:      "uMe",
+				"username":       "me",
+				"name":           "Me User",
+				"status":         StatusOnline,
+				"statusText":     "Ready",
+				testFieldSuccess: true,
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	c := newUnitClient(t, srv.URL, nil)
+	c.cred.Token = "uMe:tok123"
+
+	err := c.authenticate(t.Context())
+	if err != nil {
+		t.Fatalf("authenticate failed: %v", err)
+	}
+
+	me, err := c.GetUserInfoFresh(t.Context(), "uMe")
+	if err != nil {
+		t.Fatalf("GetUserInfoFresh(self) failed: %v", err)
+	}
+
+	if me == nil || me.Status != StatusOnline || me.StatusText != "Ready" {
+		t.Fatalf("unexpected self user: %+v", me)
+	}
+
+	if got := meCalls.Load(); got != 1 {
+		t.Fatalf("expected 1 /api/v1/me call across login + immediate GetUserInfoFresh, got %d", got)
+	}
+}
+
+func TestPrefetchUsersProbeTimeoutSingleAttempt(t *testing.T) {
+	prevTimeout := userProbeTimeout
+	userProbeTimeout = 40 * time.Millisecond
+
+	t.Cleanup(func() { userProbeTimeout = prevTimeout })
+
+	var listCalls atomic.Int32
+
+	release := make(chan struct{})
+	defer close(release)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v1/users.list" {
+			listCalls.Add(1)
+
+			select {
+			case <-release:
+			case <-r.Context().Done():
+			}
+
+			return
+		}
+
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+
+	c := newUnitClient(t, srv.URL, nil)
+
+	start := time.Now()
+
+	c.wg.Add(1)
+	c.prefetchUsers(t.Context())
+
+	elapsed := time.Since(start)
+	if elapsed > time.Second {
+		t.Fatalf("expected probe to time out quickly under userProbeTimeout, took %s", elapsed)
+	}
+
+	if got := listCalls.Load(); got != 1 {
+		t.Fatalf("expected single users.list probe attempt, got %d", got)
+	}
+
+	partial, _ := c.UsersPartial()
+	if !partial {
+		t.Fatal("expected UsersPartial() to be true after probe timeout")
+	}
+
+	select {
+	case ev := <-c.eventCh:
+		if ev.kind != ddpEventUsersLoaded {
+			t.Fatalf("expected ddpEventUsersLoaded, got %v", ev.kind)
+		}
+	default:
+		t.Fatal("expected ddpEventUsersLoaded to be emitted after probe timeout")
+	}
+}

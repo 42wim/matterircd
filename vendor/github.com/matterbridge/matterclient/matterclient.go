@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"net/http/cookiejar"
@@ -1016,6 +1017,27 @@ func formatNegotiatedProto(p *string) string {
 	return *p
 }
 
+func (m *Client) newServerAliveClient() (*model.Client4, func()) {
+	m.RLock()
+	sharedClient := m.Client
+	m.RUnlock()
+
+	if sharedClient != nil && sharedClient.HTTPClient != nil && sharedClient.HTTPClient.Transport != nil {
+		probeClient := model.NewAPIv4Client(sharedClient.URL)
+		probeClient.HTTPClient = &http.Client{
+			Transport: sharedClient.HTTPClient.Transport,
+			Timeout:   sharedClient.HTTPClient.Timeout,
+		}
+		probeClient.HTTPHeader = maps.Clone(sharedClient.HTTPHeader)
+
+		return probeClient, nil
+	}
+
+	probeClient := m.newAPIv4Client(false)
+
+	return probeClient, probeClient.HTTPClient.CloseIdleConnections
+}
+
 func (m *Client) serverAlive(ctx context.Context, b *backoff.Backoff) error {
 	if b != nil {
 		defer b.Reset()
@@ -1033,10 +1055,15 @@ func (m *Client) serverAlive(ctx context.Context, b *backoff.Backoff) error {
 	}
 	traceCtx := httptrace.WithClientTrace(ctx, trace)
 
-	// Probe with an unauthenticated ephemeral client so reconnects neither
-	// clear m.Client.AuthToken nor revoke an active MMAUTHTOKEN session.
-	probeClient := m.newAPIv4Client(false)
-	defer probeClient.HTTPClient.CloseIdleConnections()
+	// Probe with an unauthenticated ephemeral Client4 that shares only m.Client's
+	// HTTP Transport (with Jar: nil) when available so the TLS + HTTP/2 connection
+	// established here is reused immediately by the subsequent GetMe/Login request
+	// without mutating m.Client.AuthToken or sending Authorization/MMAUTHTOKEN
+	// cookies to /users/logout.
+	probeClient, cleanup := m.newServerAliveClient()
+	if cleanup != nil {
+		defer cleanup()
+	}
 
 	retryCount := 0
 
