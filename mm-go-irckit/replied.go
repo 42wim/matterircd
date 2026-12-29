@@ -318,6 +318,8 @@ func (u *User) flushRepliedThreadsFor(br bridge.Bridger) {
 
 		return b.Put(repliedThreadsKey(proto), data)
 	})
+	recordBoltRepliedThreadsFlush(err)
+
 	if err != nil {
 		logger.Debugf("replied threads flush failed: %v", err)
 		u.restoreDirtyRepliedThreadsFor(br)

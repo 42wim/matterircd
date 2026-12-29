@@ -771,3 +771,48 @@ Match = "noise"
 
 	assert.Contains(t, logBuf.String(), "top-level MessageFilter is ignored")
 }
+
+func TestProfilingSummaryIntervalConfig(t *testing.T) {
+	// Default when omitted is 30m.
+	cfg, cfgPath := loadTestTOML(t, "profiling = true\n")
+	assert.Equal(t, 30*time.Minute, cfg.Current().ProfilingSummaryInterval)
+
+	// Custom interval reloads cleanly.
+	writeTestFile(t, cfgPath, "profiling = true\nProfilingSummaryInterval = \"15m\"\n")
+
+	err := cfg.Reload()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	assert.Equal(t, 15*time.Minute, cfg.Current().ProfilingSummaryInterval)
+
+	// Explicit "0" disables periodic summary logging.
+	writeTestFile(t, cfgPath, "profiling = true\nProfilingSummaryInterval = \"0\"\n")
+
+	err = cfg.Reload()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	assert.Equal(t, time.Duration(0), cfg.Current().ProfilingSummaryInterval)
+
+	// Integer 0 and "0s" also disable periodic summary logging.
+	writeTestFile(t, cfgPath, "profiling = true\nProfilingSummaryInterval = 0\n")
+
+	err = cfg.Reload()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	assert.Equal(t, time.Duration(0), cfg.Current().ProfilingSummaryInterval)
+
+	writeTestFile(t, cfgPath, "profiling = true\nProfilingSummaryInterval = \"0s\"\n")
+
+	err = cfg.Reload()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	assert.Equal(t, time.Duration(0), cfg.Current().ProfilingSummaryInterval)
+}

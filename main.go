@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"crypto/tls"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -388,6 +389,34 @@ func shutdownProfilingServer(srv *http.Server) {
 	}
 }
 
+func handleProfilingStats(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		w.Header().Set("Allow", "GET, HEAD")
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+
+		return
+	}
+
+	snap := irckit.CollectProfilingSnapshot()
+
+	data, err := json.MarshalIndent(snap, "", "  ")
+	if err != nil {
+		http.Error(w, "failed to encode profiling stats", http.StatusInternalServerError)
+
+		return
+	}
+
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+
+	if r.Method == http.MethodHead {
+		return
+	}
+
+	data = append(data, '\n')
+	_, _ = w.Write(data)
+}
+
 func startProfilingServer(bindAddr string) *http.Server {
 	ln, err := net.Listen("tcp", bindAddr)
 	if err != nil {
@@ -400,10 +429,13 @@ func startProfilingServer(bindAddr string) *http.Server {
 	runtime.SetBlockProfileRate(blockProfileRateNs)
 	runtime.SetMutexProfileFraction(mutexProfileFraction)
 
-	h := http.DefaultServeMux
+	mux := http.NewServeMux()
+	mux.HandleFunc("/debug/stats", handleProfilingStats)
+	mux.Handle("/", http.DefaultServeMux)
+
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Del("Content-Encoding")
-		h.ServeHTTP(w, r)
+		mux.ServeHTTP(w, r)
 	})
 
 	srv := &http.Server{
@@ -422,61 +454,119 @@ func startProfilingServer(bindAddr string) *http.Server {
 	return srv
 }
 
+func startProfilingSummaryLoop(interval time.Duration) (chan struct{}, chan struct{}) {
+	stop := make(chan struct{})
+	done := make(chan struct{})
+
+	go func() {
+		defer close(done)
+
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+
+		prev := irckit.CollectProfilingSnapshot()
+
+		for {
+			select {
+			case <-stop:
+				return
+			case <-ticker.C:
+				cur := irckit.CollectProfilingSnapshot()
+				logger.Info(irckit.FormatProfilingSummary(prev, cur))
+				prev = cur
+			}
+		}
+	}()
+
+	return stop, done
+}
+
+type profilingController struct {
+	mu              sync.Mutex
+	server          *http.Server
+	summaryStop     chan struct{}
+	summaryDone     chan struct{}
+	summaryInterval time.Duration
+}
+
+func (p *profilingController) stopSummaryLocked() {
+	if p.summaryStop == nil {
+		return
+	}
+
+	close(p.summaryStop)
+	<-p.summaryDone
+
+	p.summaryStop = nil
+	p.summaryDone = nil
+	p.summaryInterval = 0
+}
+
+func (p *profilingController) stopServerLocked() {
+	if p.server == nil {
+		return
+	}
+
+	logger.Infof("disabling profiling: shutting down HTTP server: %s", p.server.Addr)
+	runtime.SetBlockProfileRate(0)
+	runtime.SetMutexProfileFraction(0)
+	shutdownProfilingServer(p.server)
+
+	p.server = nil
+}
+
+func (p *profilingController) apply(rc *config.RuntimeConfig) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	// Get the bind address, fallback to localhost if empty
+	bindAddr := rc.ProfilingBind
+	if bindAddr == "" {
+		bindAddr = "127.0.0.1:6060"
+	}
+
+	if !rc.Profiling {
+		p.stopSummaryLocked()
+		p.stopServerLocked()
+
+		return
+	}
+
+	if p.server != nil && p.server.Addr != bindAddr {
+		logger.Infof("profiling bind address changed, restarting server...")
+		p.stopServerLocked()
+	}
+
+	if p.server == nil {
+		p.server = startProfilingServer(bindAddr)
+	}
+
+	if rc.ProfilingSummaryInterval <= 0 {
+		p.stopSummaryLocked()
+	} else if p.summaryStop == nil || p.summaryInterval != rc.ProfilingSummaryInterval {
+		p.stopSummaryLocked()
+		logger.Infof("profiling: periodic summary enabled (interval %s)", rc.ProfilingSummaryInterval)
+		p.summaryStop, p.summaryDone = startProfilingSummaryLoop(rc.ProfilingSummaryInterval)
+		p.summaryInterval = rc.ProfilingSummaryInterval
+	}
+}
+
+func (p *profilingController) stop() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	p.stopSummaryLocked()
+	p.stopServerLocked()
+}
+
 func setupProfilingReloadHook(cfg *config.Config) func() {
-	var (
-		profServer *http.Server
-		profMu     sync.Mutex
-	)
-
-	stopServerLocked := func() {
-		if profServer == nil {
-			return
-		}
-
-		logger.Infof("disabling profiling: shutting down HTTP server: %s", profServer.Addr)
-		runtime.SetBlockProfileRate(0)
-		runtime.SetMutexProfileFraction(0)
-		shutdownProfilingServer(profServer)
-
-		profServer = nil
-	}
-
-	setProfiling := func(rc *config.RuntimeConfig) {
-		profMu.Lock()
-		defer profMu.Unlock()
-
-		// Get the bind address, fallback to localhost if empty
-		bindAddr := rc.ProfilingBind
-		if bindAddr == "" {
-			bindAddr = "127.0.0.1:6060"
-		}
-
-		if !rc.Profiling {
-			stopServerLocked()
-
-			return
-		}
-
-		if profServer != nil && profServer.Addr != bindAddr {
-			logger.Infof("profiling bind address changed, restarting server...")
-			stopServerLocked()
-		}
-
-		if profServer == nil {
-			profServer = startProfilingServer(bindAddr)
-		}
-	}
-
-	setProfiling(cfg.Current())
-	unregister := cfg.RegisterReloadHook(setProfiling)
+	ctrl := &profilingController{}
+	ctrl.apply(cfg.Current())
+	unregister := cfg.RegisterReloadHook(ctrl.apply)
 
 	return func() {
 		unregister()
-
-		profMu.Lock()
-		defer profMu.Unlock()
-
-		stopServerLocked()
+		ctrl.stop()
 	}
 }
 

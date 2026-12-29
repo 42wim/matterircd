@@ -15,6 +15,8 @@ gops = false
 #profiling = false
 # interface:port to bind the profiling HTTP server to (default "127.0.0.1:6060")
 #profilingbind = "127.0.0.1:6060"
+# periodic profiling summary log interval when profiling = true; set to "0" to disable (default "30m")
+#ProfilingSummaryInterval = "30m"
 
 # TLS interface:port to bind to. (e.g. "127.0.0.1:6697") (default "")
 #TLSBind = "127.0.0.1:6697"

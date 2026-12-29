@@ -84,6 +84,7 @@ profiling:
 
 profiling-capture: CAPTURE_DIR := $(or $(MATTERIRCD_PROFILING_DIR),/tmp/matterircd-pprof-$(shell date +%Y%m%d-%H%M%S))
 profiling-capture: PROFILING_URL := $(patsubst %/,%,$(MATTERIRCD_PROFILING_URL))
+profiling-capture: STATS_URL := $(patsubst %/pprof,%/stats,$(PROFILING_URL))
 profiling-capture:
 	@mkdir -p "$(CAPTURE_DIR)"
 	@if [ -x "$(MATTERIRCD_BIN)" ]; then \
@@ -92,10 +93,12 @@ profiling-capture:
 		echo "warning: $(MATTERIRCD_BIN) not found; skipping version capture" >&2; \
 	fi
 	@echo "Capturing profiles from $(PROFILING_URL) into $(CAPTURE_DIR)..."
+	@curl -fs -o "$(CAPTURE_DIR)/stats1.json" "$(STATS_URL)" || rm -f "$(CAPTURE_DIR)/stats1.json"
 	@curl -fs -o "$(CAPTURE_DIR)/heap1.pb.gz" "$(PROFILING_URL)/heap?gc=1"
 	@echo "  - CPU profile ($(MATTERIRCD_PROFILING_CPU_SECONDS)s)..."
 	@curl -fs -o "$(CAPTURE_DIR)/cpu.pb.gz" "$(PROFILING_URL)/profile?seconds=$(MATTERIRCD_PROFILING_CPU_SECONDS)"
 	@curl -fs -o "$(CAPTURE_DIR)/heap2.pb.gz" "$(PROFILING_URL)/heap?gc=1"
+	@curl -fs -o "$(CAPTURE_DIR)/stats2.json" "$(STATS_URL)" || rm -f "$(CAPTURE_DIR)/stats2.json"
 	@echo "  - Execution trace ($(MATTERIRCD_PROFILING_TRACE_SECONDS)s)..."
 	@curl -fs -o "$(CAPTURE_DIR)/trace.out" "$(PROFILING_URL)/trace?seconds=$(MATTERIRCD_PROFILING_TRACE_SECONDS)"
 	@curl -fs -o "$(CAPTURE_DIR)/mutex.pb.gz" "$(PROFILING_URL)/mutex"
