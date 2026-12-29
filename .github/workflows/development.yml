@@ -8,7 +8,6 @@ on:
       - 'vendor/**'
       - '!vendor/modules.txt'
       - '.golangci.yaml'
-      - '.github/actions/build/**'
       - '.github/scripts/go-cache-guard.sh'
       - '.github/workflows/development.yml'
       - '.github/workflows/docker.yml'
@@ -34,7 +33,6 @@ jobs:
     outputs:
       go: ${{ steps.filter.outputs.go }}
       lint: ${{ steps.filter.outputs.lint }}
-      build: ${{ steps.filter.outputs.build }}
     steps:
       - name: Check changed files
         id: filter
@@ -44,7 +42,6 @@ jobs:
           if [ "${{ github.event_name }}" != "pull_request" ]; then
             echo "go=true" >> "$GITHUB_OUTPUT"
             echo "lint=true" >> "$GITHUB_OUTPUT"
-            echo "build=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
           files=$(gh api --paginate "repos/${{ github.repository }}/pulls/${{ github.event.pull_request.number }}/files" --jq '.[] | .filename, (.previous_filename // empty)')
@@ -52,22 +49,14 @@ jobs:
           filtered=$(grep -Ev '^(go\.(mod|sum)|vendor/modules\.txt)$' <<< "$files" || true)
           go=false
           lint=false
-          build=false
           if [ "$count" -ge 3000 ] || grep -Eq '(\.go$|^vendor/|^\.github/workflows/development\.yml$|^\.github/scripts/go-cache-guard\.sh$)' <<< "$filtered"; then
             go=true
             lint=true
-            build=true
-          else
-            if grep -Eq '^\.golangci\.yaml$' <<< "$filtered"; then
-              lint=true
-            fi
-            if grep -Eq '^\.github/actions/build/' <<< "$filtered"; then
-              build=true
-            fi
+          elif grep -Eq '^\.golangci\.yaml$' <<< "$filtered"; then
+            lint=true
           fi
           echo "go=$go" >> "$GITHUB_OUTPUT"
           echo "lint=$lint" >> "$GITHUB_OUTPUT"
-          echo "build=$build" >> "$GITHUB_OUTPUT"
 
   lint:
     name: golangci-lint
@@ -217,21 +206,105 @@ jobs:
     if: >-
       !cancelled() &&
       (github.event_name == 'push' ||
-       ((needs.changes.outputs.build == 'true' ||
-         needs.changes.result == 'failure') &&
-        (github.event.pull_request.user.login != 'hloeung' ||
-         (github.event.action != 'opened' &&
-          contains(github.event.pull_request.labels.*.name, 'run-ci')))))
-    concurrency:
-      group: build-${{ github.event_name == 'pull_request' && (needs.changes.outputs.build == 'true' || needs.changes.result == 'failure') && (github.event.pull_request.user.login != 'hloeung' || (github.event.action != 'opened' && contains(github.event.pull_request.labels.*.name, 'run-ci'))) && format('pr-{0}', github.event.pull_request.number) || github.run_id }}
-      cancel-in-progress: ${{ github.event_name == 'pull_request' && (needs.changes.outputs.build == 'true' || needs.changes.result == 'failure') && (github.event.pull_request.user.login != 'hloeung' || (github.event.action != 'opened' && contains(github.event.pull_request.labels.*.name, 'run-ci'))) }}
+       needs.changes.outputs.go == 'true' ||
+       needs.changes.result == 'failure')
     timeout-minutes: 15
-    runs-on: ubuntu-26.04
+    strategy:
+      matrix:
+        go-version: ['1.26', '1.27']
+        platform: [ubuntu-26.04]
+    runs-on: ${{ matrix.platform }}
     steps:
       - name: Checkout code
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           fetch-depth: 0
 
-      - name: Build binaries
-        uses: ./.github/actions/build
+      - name: Install Go
+        id: go
+        uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c # v6.4.0
+        with:
+          go-version: ${{ matrix.go-version }}
+          cache: false
+
+      - name: Restore Go build cache
+        id: cache-restore
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cache/go-build
+            ~/.cache/go-build-baseline
+          key: go-build-dist-v2-${{ runner.os }}-${{ steps.go.outputs.go-version }}-${{ hashFiles('go.sum') }}
+          restore-keys: |
+            go-build-dist-v2-${{ runner.os }}-${{ steps.go.outputs.go-version }}-
+
+      - name: Prune oversized Go build cache before build
+        if: github.event_name == 'push' && steps.cache-restore.outputs.cache-hit != 'true'
+        run: .github/scripts/go-cache-guard.sh prune "Go dist cache" "$HOME/.cache/go-build"
+
+      - name: Downgrade go.mod if needed
+        # GOTOOLCHAIN=local prevents Go from auto-downloading
+        env:
+          GOTOOLCHAIN: local
+        run: |
+          mod_ver=$(grep -m1 '^go ' go.mod | cut -d' ' -f2)
+          cur_ver="${{ steps.go.outputs.go-version }}"
+          if [ -n "$mod_ver" ] && [ "$cur_ver" != "$mod_ver" ] && [ "$(printf '%s\n%s\n' "$cur_ver" "$mod_ver" | sort -V | awk 'NR==1')" = "$cur_ver" ]; then
+            go mod edit -go="$cur_ver"
+          fi
+
+      - name: Build
+        run: |
+          run_builds() {
+            mkdir -p output/{win,lin,mac}
+            VERSION=$(git describe --tags --always)
+            GITHASH=$(git log --pretty=format:'%h' -n 1)
+            CGO_ENABLED=1 GOOS=linux GOARCH=amd64 go build -mod=vendor -trimpath -tags=goolm -ldflags "-s -w -X main.githash=$GITHASH" -o output/lin/matterircd-$VERSION-linux-amd64 &
+            p1=$!
+            CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -mod=vendor -trimpath -tags=goolm -ldflags "-s -w -X main.githash=$GITHASH" -o output/win/matterircd-$VERSION-windows-amd64.exe &
+            p2=$!
+            CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go build -mod=vendor -trimpath -tags=goolm -ldflags "-s -w -X main.githash=$GITHASH" -o output/mac/matterircd-$VERSION-darwin-amd64 &
+            p3=$!
+            fail=0
+            wait "$p1" || fail=1
+            wait "$p2" || fail=1
+            wait "$p3" || fail=1
+            return "$fail"
+          }
+          run_builds
+          if [ "${{ github.event_name }}" = "push" ] && [ "${{ steps.cache-restore.outputs.cache-hit }}" != "true" ]; then
+            # shellcheck source=.github/scripts/go-cache-guard.sh
+            source .github/scripts/go-cache-guard.sh
+            go_cache_update "Go dist cache" "$HOME/.cache/go-build" -- run_builds
+          fi
+
+      - name: Save Go build cache
+        if: github.event_name == 'push' && steps.cache-restore.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cache/go-build
+            ~/.cache/go-build-baseline
+          key: go-build-dist-v2-${{ runner.os }}-${{ steps.go.outputs.go-version }}-${{ hashFiles('go.sum') }}
+
+      - name: Upload linux 64-bit
+        if: github.event_name == 'push' && matrix.go-version == '1.27'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: matterircd-linux-64bit
+          path: output/lin
+
+      - name: Upload windows 64-bit
+        if: github.event_name == 'push' && matrix.go-version == '1.27'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: matterircd-windows-64bit
+          path: output/win
+
+      - name: Upload darwin 64-bit
+        if: github.event_name == 'push' && matrix.go-version == '1.27'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: matterircd-darwin-64bit
+          path: output/mac
