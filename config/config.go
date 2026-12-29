@@ -122,11 +122,12 @@ type RuntimeConfig struct {
 type GlobalConfig struct {
 	Bind string
 
-	Debug         bool
-	Trace         bool
-	Gops          bool
-	Profiling     bool
-	ProfilingBind string
+	Debug                    bool
+	Trace                    bool
+	Gops                     bool
+	Profiling                bool
+	ProfilingBind            string
+	ProfilingSummaryInterval time.Duration
 
 	TLSBind string
 	TLSDir  string
@@ -986,11 +987,12 @@ func (c *Config) buildRuntimeCfg() *RuntimeConfig {
 		GlobalConfig: GlobalConfig{
 			Bind: c.v.GetString("bind"),
 
-			Debug:         c.v.GetBool("debug"),
-			Trace:         c.v.GetBool("trace"),
-			Gops:          c.v.GetBool("gops"),
-			Profiling:     c.v.GetBool("profiling"),
-			ProfilingBind: c.v.GetString("profilingbind"),
+			Debug:                    c.v.GetBool("debug"),
+			Trace:                    c.v.GetBool("trace"),
+			Gops:                     c.v.GetBool("gops"),
+			Profiling:                c.v.GetBool("profiling"),
+			ProfilingBind:            c.v.GetString("profilingbind"),
+			ProfilingSummaryInterval: c.v.GetDuration("ProfilingSummaryInterval"),
 
 			TLSBind: c.v.GetString("tlsbind"),
 			TLSDir:  expandHomePath(c.v.GetString("tlsdir")),
@@ -1195,6 +1197,7 @@ func setDefaults(v *viper.Viper) {
 	v.SetDefault("ServerTime", false)
 	v.SetDefault("AwayCooldown", "20m")
 	v.SetDefault("SyncAwayStatus", true)
+	v.SetDefault("ProfilingSummaryInterval", "30m")
 
 	v.SetDefault("matrix.ReplaceColonChar", "[]")
 	v.SetDefault("msteams.AccountType", "auto")

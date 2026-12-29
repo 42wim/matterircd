@@ -855,6 +855,8 @@ func (u *User) processOutboundWrite(item *outboundWrite, batchErr error, bf buff
 	*dirty = true
 	*batchMsgs++
 
+	u.recordIRCLineSent(msg.Command)
+
 	return nil
 }
 
@@ -888,6 +890,10 @@ func (u *User) writeDirectSanitized(msg *irc.Message, skipLog bool) error {
 	err := u.Conn.Encode(msg)
 	u.recordWriteErr(err)
 
+	if err == nil {
+		u.recordIRCLineSent(msg.Command)
+	}
+
 	return err
 }
 
@@ -906,6 +912,7 @@ func (u *User) enqueueTimeout() time.Duration {
 func (u *User) disconnectWedgedClient(timeout time.Duration) error {
 	err := errWriteQueueFull
 	if u.lastWriteErr.CompareAndSwap(nil, &err) {
+		recordWriteQueueDrop()
 		logger.Warnf("closing wedged IRC client: outbound write queue full for %s", timeout)
 
 		_, _ = u.stopWriteLoop()
@@ -957,6 +964,8 @@ func (u *User) enqueueLockedWithCancel(ch chan outboundWrite, stop, ctxDone, can
 
 	select {
 	case ch <- item:
+		recordWriteQueueDepth(len(ch))
+
 		if u.writeStopped.Load() {
 			return errWriteClosed
 		}
@@ -988,6 +997,8 @@ func (u *User) enqueueLockedWithCancel(ch chan outboundWrite, stop, ctxDone, can
 
 	select {
 	case ch <- item:
+		recordWriteQueueDepth(len(ch))
+
 		if u.writeStopped.Load() {
 			return errWriteClosed
 		}

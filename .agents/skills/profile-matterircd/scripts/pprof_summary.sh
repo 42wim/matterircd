@@ -19,6 +19,124 @@ if [ -f "$CAPTURE_DIR/goroutines.txt" ]; then
 	head -n 1 "$CAPTURE_DIR/goroutines.txt"
 fi
 
+if [ -f "$CAPTURE_DIR/stats2.json" ] && command -v python3 >/dev/null 2>&1; then
+	python3 - "$CAPTURE_DIR/stats1.json" "$CAPTURE_DIR/stats2.json" "${BASELINE_DIR:+$BASELINE_DIR/stats2.json}" <<'PY'
+import json, os, sys
+
+def load(p):
+    if p and os.path.isfile(p):
+        try:
+            with open(p) as f:
+                return json.load(f)
+        except (OSError, ValueError):
+            return None
+    return None
+
+def fmt_bytes(b):
+    for unit, div in (("GB", 1024**3), ("MB", 1024**2), ("KB", 1024)):
+        if abs(b) >= div:
+            return f"{b/div:.1f}{unit}"
+    return f"{b}B"
+
+def bolt_total(s):
+    b = s.get("boltdb") or {}
+    return sum(b.get(k, 0) for k in ("last_viewed_flushes", "last_event_flushes", "short_id_flushes", "replied_threads_flushes"))
+
+def same_process(prev, cur):
+    p_pid, c_pid = prev.get("pid"), cur.get("pid")
+    p_start, c_start = prev.get("started_at"), cur.get("started_at")
+    if p_pid and c_pid and p_start and c_start:
+        return p_pid == c_pid and p_start == c_start
+    return (
+        cur.get("uptime_seconds", 0) >= prev.get("uptime_seconds", 0)
+        and (cur.get("runtime") or {}).get("alloc_bytes_total", 0)
+        >= (prev.get("runtime") or {}).get("alloc_bytes_total", 0)
+    )
+
+def print_cross_run(prev, cur):
+    print("=== BASELINE vs CAPTURE STATS (different processes) ===")
+    for label, s in (("baseline", prev), ("capture ", cur)):
+        rt = s.get("runtime") or {}
+        up = s.get("uptime_seconds", 0)
+        alloc = rt.get("alloc_bytes_total", 0)
+        rate = f" ({fmt_bytes(alloc / (up / 3600.0))}/hr)" if up >= 60 else ""
+        rss = f" rss={fmt_bytes(rt['rss_bytes'])}" if rt.get("rss_bytes") else ""
+        fds = f" fds={rt['open_fds']}" if rt.get("open_fds") else ""
+        ev_total = sum((b.get("events") or {}).get("total", 0) for b in (s.get("bridges") or {}).values())
+        rep_total = sum((b.get("events") or {}).get("replayed", 0) for b in (s.get("bridges") or {}).values())
+        reconn = sum(b.get("reconnects", 0) for b in (s.get("bridges") or {}).values())
+        print(f"  {label}: pid={s.get('pid', '?')} uptime={up:.0f}s goroutines={rt.get('goroutines', 0)} heap={fmt_bytes(rt.get('heap_live_bytes', 0))}{rss}{fds} alloc={fmt_bytes(alloc)}{rate} events={ev_total} replay={rep_total} reconn={reconn} boltdb={bolt_total(s)}")
+
+def print_delta(title, prev, cur):
+    print(f"=== {title} ===")
+    dt = max(cur.get("uptime_seconds", 0) - prev.get("uptime_seconds", 0), 0.0)
+    pr, cr = prev.get("runtime", {}), cur.get("runtime", {})
+    pi, ci = prev.get("irc", {}), cur.get("irc", {})
+    d_alloc = max(cr.get("alloc_bytes_total", 0) - pr.get("alloc_bytes_total", 0), 0)
+    d_gc = max(cr.get("gc_cycles", 0) - pr.get("gc_cycles", 0), 0)
+    d_g = cr.get("goroutines", 0) - pr.get("goroutines", 0)
+    d_heap = cr.get("heap_live_bytes", 0) - pr.get("heap_live_bytes", 0)
+    d_rss = cr.get("rss_bytes", 0) - pr.get("rss_bytes", 0)
+    d_bolt = max(bolt_total(cur) - bolt_total(prev), 0)
+    d_tx = max(ci.get("lines_sent", 0) - pi.get("lines_sent", 0), 0)
+    d_rx = max(ci.get("commands_in", 0) - pi.get("commands_in", 0), 0)
+    rate = f" ({fmt_bytes(d_alloc / (dt / 3600.0))}/hr)" if dt >= 60 else ""
+    rss_part = f" rss={fmt_bytes(cr.get('rss_bytes', 0))} ({'+' if d_rss >= 0 else ''}{fmt_bytes(d_rss)})" if cr.get("rss_bytes") else ""
+    print(f"window={dt:.1f}s goroutines={cr.get('goroutines', 0)} ({d_g:+d}) heap={fmt_bytes(cr.get('heap_live_bytes', 0))} ({'+' if d_heap >= 0 else ''}{fmt_bytes(d_heap)}){rss_part} alloc=+{fmt_bytes(d_alloc)}{rate} gc=+{d_gc} irc_tx=+{d_tx} irc_rx=+{d_rx} boltdb=+{d_bolt}")
+    pb_all, cb_all = prev.get("bridges") or {}, cur.get("bridges") or {}
+    total_ev = 0
+    total_replay = 0
+    for name in sorted(cb_all):
+        pb, cb = pb_all.get(name) or {}, cb_all[name]
+        pe, ce = pb.get("events") or {}, cb.get("events") or {}
+        d_ev = max(ce.get("total", 0) - pe.get("total", 0), 0)
+        d_replay = max(ce.get("replayed", 0) - pe.get("replayed", 0), 0)
+        total_ev += d_ev
+        total_replay += d_replay
+        parts = []
+        for label, key in (("msg", "messages"), ("file", "files"), ("react", "reactions"), ("typing", "typing"), ("status", "status"), ("user", "user_updates"), ("ch_ev", "channel_events"), ("shed", "shed"), ("dedup", "deduped")):
+            v = max(ce.get(key, 0) - pe.get(key, 0), 0)
+            if v > 0:
+                parts.append(f"{label}=+{v}")
+        d_btx = max(cb.get("irc_lines_sent", 0) - pb.get("irc_lines_sent", 0), 0)
+        d_brx = max(cb.get("irc_commands_in", 0) - pb.get("irc_commands_in", 0), 0)
+        d_rec = max(cb.get("reconnects", 0) - pb.get("reconnects", 0), 0)
+        if d_ev or d_replay or parts or d_btx or d_brx or d_rec:
+            detail = f" ({', '.join(parts)})" if parts else ""
+            rep = f" replay=+{d_replay}" if d_replay else ""
+            rec = f" reconn=+{d_rec}" if d_rec else ""
+            print(f"  {name}: events=+{d_ev}{detail}{rep} irc_tx=+{d_btx} irc_rx=+{d_brx}{rec}")
+    denom = total_ev + total_replay
+    if denom > 0 and d_alloc > 0:
+        if total_replay > 0:
+            print(f"  overall alloc/(event+replay): {fmt_bytes(d_alloc / denom)} across {total_ev} events + {total_replay} replayed")
+        else:
+            print(f"  overall alloc/event: {fmt_bytes(d_alloc / denom)} across {total_ev} events")
+
+s1, s2, base = load(sys.argv[1]), load(sys.argv[2]), load(sys.argv[3])
+if s2:
+    print("=== PROFILING STATS (stats2.json) ===")
+    rt, irc, bolt = s2.get("runtime", {}), s2.get("irc", {}), s2.get("boltdb", {})
+    rss = f" rss={fmt_bytes(rt['rss_bytes'])}" if rt.get("rss_bytes") else ""
+    fds = f" fds={rt['open_fds']}" if rt.get("open_fds") else ""
+    print(f"pid={s2.get('pid', '?')} uptime={s2.get('uptime_seconds', 0):.0f}s clients={s2.get('clients', 0)} goroutines={rt.get('goroutines', 0)} heap={fmt_bytes(rt.get('heap_live_bytes', 0))}{rss}{fds} alloc_total={fmt_bytes(rt.get('alloc_bytes_total', 0))} gc={rt.get('gc_cycles', 0)}")
+    print(f"irc: tx={irc.get('lines_sent', 0)} rx={irc.get('commands_in', 0)} (privmsg={irc.get('privmsgs_in', 0)}) keepalives={irc.get('keepalives', 0)} write_q_peak={irc.get('write_queue_peak', 0)} write_q_drops={irc.get('write_queue_drops', 0)} cmd_q_peak={irc.get('cmd_queue_peak', 0)} cmd_q_drops={irc.get('cmd_queue_drops', 0)}")
+    print(f"boltdb: last_viewed={bolt.get('last_viewed_flushes', 0)} last_event={bolt.get('last_event_flushes', 0)} short_ids={bolt.get('short_id_flushes', 0)} replied={bolt.get('replied_threads_flushes', 0)} errors={bolt.get('errors', 0)}")
+    for name in sorted(s2.get("bridges") or {}):
+        b = s2["bridges"][name]
+        ev, live, sync = b.get("events", {}), b.get("live", {}), b.get("last_sync") or {}
+        sync_str = f" sync(login={sync.get('login_ms', 0)}ms ch={sync.get('sync_ms', 0)}ms users={sync.get('users_load_ms', 0)}ms)" if sync else ""
+        print(f"  {name}: sessions={b.get('sessions', 0)} events={ev.get('total', 0)} (msg={ev.get('messages', 0)} typing={ev.get('typing', 0)} status={ev.get('status', 0)} user={ev.get('user_updates', 0)} shed={ev.get('shed', 0)} dedup={ev.get('deduped', 0)}) replay={ev.get('replayed', 0)} reconn={b.get('reconnects', 0)} live(ch={live.get('channels', 0)} joined={live.get('joined_channels', 0)} ghosts={live.get('ghost_users', 0)} users={live.get('bridge_users', 0)} short_ids={live.get('short_ids', 0)}){sync_str}")
+    if s1 and same_process(s1, s2):
+        print_delta("STATS1 -> STATS2 DELTA", s1, s2)
+    if base:
+        if same_process(base, s2):
+            print_delta("BASELINE -> CAPTURE STATS DELTA", base, s2)
+        else:
+            print_cross_run(base, s2)
+PY
+fi
+
 if [ -f "$CAPTURE_DIR/cpu.pb.gz" ]; then
 	echo "=== CPU (flat, top 15) ==="
 	go tool pprof -top -nodecount=15 "$CAPTURE_DIR/cpu.pb.gz"

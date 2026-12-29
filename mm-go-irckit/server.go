@@ -1030,6 +1030,8 @@ func (s *server) runDecodedCommand(u *User, job cmdJob) {
 		return
 	}
 
+	u.recordIRCCommand(job.msg.Command)
+
 	err := s.commands.Run(s, u, job.msg)
 	logMsg := redactIncomingMsg(job.msg)
 
@@ -1063,6 +1065,9 @@ func (s *server) handle(u *User) {
 	workCh := make(chan cmdJob, maxQueuedCommands)
 	queueSem := make(chan struct{}, maxQueuedCommands)
 	pingSem := make(chan struct{}, maxConcurrentPings)
+
+	registerProfSession(u)
+	defer unregisterProfSession(u)
 
 	// LIFO teardown order: Quit waits up to 5s for msgChanLocks while workers
 	// finish draining, then cancels u.ctx and tears down the bridge; close(workCh)
@@ -1137,6 +1142,7 @@ func (s *server) handle(u *User) {
 		select {
 		case queueSem <- struct{}{}:
 		default:
+			recordCmdQueueDrop()
 			logger.Warnf("command queue full for %s, dropping %s", u.ID(), msg.Command)
 			_ = s.EncodeMessage(u, irc.NOTICE, []string{nickOrStar(u)}, "too many commands in flight, please wait")
 
@@ -1145,6 +1151,7 @@ func (s *server) handle(u *User) {
 
 		prevs, next, lockTargets := s.commandLockTargets(u, msg)
 		pending := int(inFlight.Add(1))
+		recordCmdQueueDepth(pending)
 
 		// Guaranteed non-blocking: queueSem capacity matches workCh capacity and
 		// tokens are only released by workers after popping from workCh.
@@ -1696,6 +1703,18 @@ func (s *server) ChannelCount() int {
 	defer s.RUnlock()
 
 	return len(s.channels)
+}
+
+func (s *server) uniqueChannelCount() int {
+	s.RLock()
+	defer s.RUnlock()
+
+	seen := make(map[Channel]struct{}, len(s.channels))
+	for _, ch := range s.channels {
+		seen[ch] = struct{}{}
+	}
+
+	return len(seen)
 }
 
 func (s *server) UserCount() int {

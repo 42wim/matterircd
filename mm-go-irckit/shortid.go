@@ -1229,6 +1229,8 @@ func (u *User) flushShortIDsFor(br bridge.Bridger) {
 
 		return nil
 	})
+	recordBoltShortIDFlush(err)
+
 	if err != nil {
 		logger.Debugf("short IDs flush failed: %v", err)
 		u.finishShortIDFlush(pending, nil, true)

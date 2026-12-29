@@ -117,6 +117,7 @@ type UserBridge struct {
 	Credentials  bridge.Credentials
 	br           bridge.Bridger
 	activeBridge atomic.Pointer[bridge.Bridger]
+	protoStats   atomic.Pointer[protocolCounters]
 	inprogress   atomic.Bool
 	eventChan    chan *bridge.Event
 	away         atomic.Bool
@@ -442,8 +443,11 @@ func (u *User) handleEventChanFor(ctx context.Context, br bridge.Bridger, eventC
 			}
 
 			u.traceBridgeEvent(br, event)
+			u.recordBridgeEvent(br, event)
 
 			if u.shouldShedEvent(eventChan, event) {
+				u.recordBridgeEventShed(br)
+
 				continue
 			}
 
@@ -576,6 +580,8 @@ func (u *User) dispatchTriggerEvent(
 ) (bool, bool, int64) {
 	filtered, ok := batch.liveDedup.filterEvent(event)
 	if !ok {
+		u.recordBridgeEventDeduped(br)
+
 		return completed, drainFailed, failedSince
 	}
 
@@ -659,6 +665,8 @@ func (u *User) dispatchHeldBatchFor(ctx context.Context, br bridge.Bridger, batc
 
 		filtered, ok := batch.heldDedup.filterEvent(ev)
 		if !ok {
+			u.recordBridgeEventDeduped(br)
+
 			continue
 		}
 
@@ -3074,6 +3082,7 @@ func (u *User) joinUsersChannel(ctx context.Context, br bridge.Bridger) {
 			var duration time.Duration
 			if start := u.userLoadStart.Swap(nil); start != nil {
 				duration = time.Since(*start)
+				u.recordUsersLoadDuration(br, duration)
 			}
 
 			u.sendServerNotice(formatUsersLoadedNotice(br, count, duration))
@@ -3561,13 +3570,18 @@ func (u *User) addUsersToChannelsFor(bridgeGen uint64) {
 		// Announce completion on heavy syncs or whenever messages were replayed
 		// (skipping the IRC notice on empty grace-window reconnects and on Mastodon).
 		replayedMsgs := stats.replayedMessages.Load()
-		if hasChannelSync && (isHeavySync || replayedMsgs > 0) {
-			duration := time.Since(syncStartTime)
-			summary := formatSyncSummary(&stats, duration)
-			logger.Info(summary)
 
-			if !withinGrace || replayedMsgs > 0 {
-				u.sendServerNotice(summary + ".")
+		if hasChannelSync {
+			duration := time.Since(syncStartTime)
+			u.recordChannelSync(syncBr, &stats, duration, replayedMsgs)
+
+			if isHeavySync || replayedMsgs > 0 {
+				summary := formatSyncSummary(&stats, duration)
+				logger.Info(summary)
+
+				if !withinGrace || replayedMsgs > 0 {
+					u.sendServerNotice(summary + ".")
+				}
 			}
 		}
 
@@ -5839,7 +5853,9 @@ func (u *User) finishLogin(toUser *User, service string) {
 	msg := "login OK"
 
 	if start := u.loginStart.Swap(nil); start != nil {
-		msg = fmt.Sprintf("login OK (took %.2fs)", time.Since(*start).Seconds())
+		d := time.Since(*start)
+		u.recordLoginDuration(d)
+		msg = fmt.Sprintf("login OK (took %.2fs)", d.Seconds())
 	}
 
 	u.respondService(toUser, msg, service)
@@ -5980,8 +5996,10 @@ func (u *User) setBridgeLocked(br bridge.Bridger) {
 
 	if br == nil {
 		u.activeBridge.Store(nil)
+		u.protoStats.Store(nil)
 	} else {
 		u.activeBridge.Store(&br)
+		u.protoStats.Store(profStats.protocol(br.Protocol()))
 	}
 }
 
@@ -7113,6 +7131,8 @@ func (u *User) flushLastViewedAt() {
 			err = writeLastViewedBatch(target, batch)
 		}
 
+		recordBoltLastViewedFlush(err)
+
 		if err != nil {
 			logger.Errorf("Failed to flush last viewed times: %v", err)
 			u.requeuePendingLastViewed(target, batch)
@@ -7264,6 +7284,8 @@ func (u *User) saveGlobalLastEventTimeFor(br bridge.Bridger, timestamp int64) {
 
 		return txErr
 	})
+	recordBoltLastEventFlush(err)
+
 	if err != nil {
 		logger.Debugf("global last event time flush failed: %v", err)
 
@@ -8096,6 +8118,7 @@ func (u *User) completeBridgeReconnect(fromSync, fromEvent bool) (bool, bool, bo
 	u.reconnectEventConsumed = fromSync
 	u.connMu.Unlock()
 
+	u.recordBridgeReconnect(now)
 	u.sendServerNotice(formatReconnectNotice(protoName, prevUptime, downtime))
 	u.refreshOwnStatus(u.sessionContext(), !withinGrace)
 

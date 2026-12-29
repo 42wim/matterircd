@@ -2,11 +2,15 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"io"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -15,6 +19,7 @@ import (
 	bolt "go.etcd.io/bbolt"
 
 	"github.com/42wim/matterircd/config"
+	irckit "github.com/42wim/matterircd/mm-go-irckit"
 	"github.com/sirupsen/logrus"
 	"github.com/spf13/pflag"
 	"github.com/stretchr/testify/assert"
@@ -307,4 +312,166 @@ func TestOpenProtoDBsIsolationAndSharedReuse(t *testing.T) {
 	assert.NotNil(t, sharedProtoDBs["mattermost"])
 	assert.Equal(t, sharedProtoDBs["mattermost"], sharedProtoDBs["msteams"])
 	assert.Equal(t, sharedDBPath, sharedBound["msteams"])
+}
+
+func TestHandleProfilingStats(t *testing.T) {
+	req := httptest.NewRequest(http.MethodGet, "/debug/stats", nil)
+	rec := httptest.NewRecorder()
+
+	handleProfilingStats(rec, req)
+
+	assert.Equal(t, http.StatusOK, rec.Code)
+	assert.Equal(t, "application/json; charset=utf-8", rec.Header().Get("Content-Type"))
+	assert.Equal(t, "no-store", rec.Header().Get("Cache-Control"))
+
+	var snap irckit.ProfilingSnapshot
+
+	err := json.Unmarshal(rec.Body.Bytes(), &snap)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	assert.Positive(t, snap.PID)
+	assert.False(t, snap.StartedAt.IsZero())
+	assert.False(t, snap.Timestamp.IsZero())
+	assert.Positive(t, snap.Runtime.Goroutines)
+	assert.NotNil(t, snap.Bridges)
+
+	headReq := httptest.NewRequest(http.MethodHead, "/debug/stats", nil)
+	headRec := httptest.NewRecorder()
+	handleProfilingStats(headRec, headReq)
+	assert.Equal(t, http.StatusOK, headRec.Code)
+	assert.NotEmpty(t, headRec.Header().Get("Content-Length"))
+	assert.Empty(t, headRec.Body.Bytes())
+
+	postReq := httptest.NewRequest(http.MethodPost, "/debug/stats", nil)
+	postRec := httptest.NewRecorder()
+	handleProfilingStats(postRec, postReq)
+	assert.Equal(t, http.StatusMethodNotAllowed, postRec.Code)
+	assert.Equal(t, "GET, HEAD", postRec.Header().Get("Allow"))
+}
+
+func TestProfilingHandlerRoutes(t *testing.T) {
+	srv := httptest.NewServer(newProfilingHandler())
+	defer srv.Close()
+
+	resp, err := srv.Client().Get(srv.URL + "/debug/stats")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	defer resp.Body.Close()
+
+	assert.Equal(t, http.StatusOK, resp.StatusCode)
+	assert.Equal(t, "application/json; charset=utf-8", resp.Header.Get("Content-Type"))
+
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var snap irckit.ProfilingSnapshot
+
+	err = json.Unmarshal(body, &snap)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	assert.Positive(t, snap.PID)
+
+	pprofResp, err := srv.Client().Get(srv.URL + "/debug/pprof/")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	defer pprofResp.Body.Close()
+
+	assert.Equal(t, http.StatusOK, pprofResp.StatusCode)
+}
+
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	return b.buf.String()
+}
+
+func TestSetupProfilingSummaryReloadLifecycle(t *testing.T) {
+	prevLogger := logger
+	prevMin := minProfilingSummaryInterval
+	minProfilingSummaryInterval = 15 * time.Millisecond
+
+	buf := &syncBuffer{}
+	l := logrus.New()
+	l.SetFormatter(&logrus.TextFormatter{DisableQuote: true})
+	l.SetOutput(buf)
+	logger = logrus.NewEntry(l)
+
+	t.Cleanup(func() {
+		logger = prevLogger
+		minProfilingSummaryInterval = prevMin
+	})
+
+	cfgPath := filepath.Join(t.TempDir(), "matterircd.toml")
+	initial := "profiling = true\nprofilingbind = \"127.0.0.1:0\"\nProfilingSummaryInterval = \"20ms\"\n"
+
+	err := os.WriteFile(cfgPath, []byte(initial), 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	testCfg, err := config.Load(cfgPath, pflag.NewFlagSet("test-summary", pflag.ContinueOnError))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	stopProfiling := setupProfilingReloadHook(testCfg)
+	defer stopProfiling()
+
+	if !assert.Eventually(t, func() bool {
+		return strings.Contains(buf.String(), "profiling summary (last ")
+	}, 2*time.Second, 15*time.Millisecond) {
+		return
+	}
+
+	// Sub-minimum intervals (such as bare integer 30 -> 30ns from Viper) are clamped with a warning.
+	err = os.WriteFile(cfgPath, []byte("profiling = true\nprofilingbind = \"127.0.0.1:0\"\nProfilingSummaryInterval = 30\n"), 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	err = testCfg.Reload()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	assert.Contains(t, buf.String(), "too small, clamping to 15ms")
+
+	// Disabling summary interval via "0" stops periodic logging cleanly.
+	err = os.WriteFile(cfgPath, []byte("profiling = true\nprofilingbind = \"127.0.0.1:0\"\nProfilingSummaryInterval = \"0\"\n"), 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	err = testCfg.Reload()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	countAfterDisable := strings.Count(buf.String(), "profiling summary (last ")
+
+	time.Sleep(80 * time.Millisecond)
+	assert.Equal(t, countAfterDisable, strings.Count(buf.String(), "profiling summary (last "))
 }
