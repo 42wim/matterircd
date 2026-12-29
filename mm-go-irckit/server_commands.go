@@ -916,24 +916,29 @@ func CmdPrivMsg(s Server, u *User, msg *irc.Message) error {
 		return nil
 	}
 
-	// Convert IRC formatting / emphasis to markdown.
-	msg.Trailing = utils.Irc2Markdown(msg.Trailing)
+	toTargetUser, isUserTarget := s.HasUser(query)
+	isServiceTarget := isUserTarget && isServiceUser(toTargetUser)
+
+	// Convert IRC formatting / emphasis to markdown for chat destinations, but
+	// preserve raw payloads for service-bot commands so passwords/tokens are not
+	// mangled and IRC-formatted LOGIN tokens cannot bypass redaction.
+	if !isServiceTarget {
+		msg.Trailing = utils.Irc2Markdown(msg.Trailing)
+	}
 
 	origTrailing := msg.Trailing
 	resolvedTrailing := origTrailing
 
-	if hasPostIDRefPrefix(msg.Trailing) {
-		if toUser, isUser := s.HasUser(query); !isUser || !isServiceUser(toUser) {
-			var ambErr error
+	if hasPostIDRefPrefix(msg.Trailing) && !isServiceTarget {
+		var ambErr error
 
-			resolvedTrailing, ambErr = u.resolvePostIDRefs(u.postIDResolver(), getTargetChannelID(s, u, query), msg.Trailing)
-			if ambErr != nil {
-				sendDeliveryError(s, u, query, ambErr.Error())
-				return nil
-			}
-
-			msg.Trailing = resolvedTrailing
+		resolvedTrailing, ambErr = u.resolvePostIDRefs(u.postIDResolver(), getTargetChannelID(s, u, query), msg.Trailing)
+		if ambErr != nil {
+			sendDeliveryError(s, u, query, ambErr.Error())
+			return nil
 		}
+
+		msg.Trailing = resolvedTrailing
 	}
 
 	if isBareThreadID(msg.Trailing) || isBareQuoteRef(msg.Trailing) {
@@ -973,7 +978,7 @@ func CmdPrivMsg(s Server, u *User, msg *irc.Message) error {
 			return nil
 		}
 
-		if parseModifyMsg(s, u, msg, chID) {
+		if parseModifyMsg(s, u, msg, chID, false) {
 			return nil
 		}
 
@@ -1040,7 +1045,7 @@ func CmdPrivMsg(s Server, u *User, msg *irc.Message) error {
 				return nil
 			}
 
-			if parseModifyMsg(s, u, msg, toUserID) {
+			if parseModifyMsg(s, u, msg, toUserID, true) {
 				logger.Trace("matched parseModifyMsg")
 				return nil
 			}
@@ -1520,7 +1525,7 @@ func isModifyFallthroughErr(br bridge.Bridger, msgID, text string, err error) bo
 }
 
 //nolint:funlen,gocyclo
-func parseModifyMsg(s Server, u *User, msg *irc.Message, channelID string) bool {
+func parseModifyMsg(s Server, u *User, msg *irc.Message, targetID string, isDM bool) bool {
 	if !strings.HasPrefix(msg.Trailing, "s/") {
 		return false
 	}
@@ -1559,7 +1564,7 @@ func parseModifyMsg(s Server, u *User, msg *irc.Message, channelID string) bool 
 	case useLast:
 		u.msgLastMutex.RLock()
 
-		if msgLast, ok := u.msgLast[channelID]; ok {
+		if msgLast, ok := u.msgLast[targetID]; ok {
 			msgID = msgLast[0]
 		}
 
@@ -1605,14 +1610,28 @@ func parseModifyMsg(s Server, u *User, msg *irc.Message, channelID string) bool 
 
 	if text == "" {
 		// The message is deleted, s// and s/!!/ go back to the one sent before it.
-		u.forgetMsgLast(channelID, msgID)
+		u.forgetMsgLast(targetID, msgID)
 	} else if !useLast {
-		u.setMsgLast(channelID, msgID, "")
+		u.setMsgLast(targetID, msgID, "")
 	}
 
-	u.saveLastViewedAt(channelID)
+	saveModifiedLastViewed(u, br, targetID, isDM)
 
 	return true
+}
+
+func saveModifiedLastViewed(u *User, br bridge.Bridger, targetID string, isDM bool) {
+	lastViewedChID := targetID
+	if isDM {
+		lastViewedChID = br.GetDMChannelID(u.ctx, targetID)
+		if lastViewedChID == "" {
+			lastViewedChID = br.GetChannelID(u.ctx, targetID, "")
+		}
+	}
+
+	if lastViewedChID != "" {
+		u.saveLastViewedAt(lastViewedChID)
+	}
 }
 
 func parseThreadID(u *User, msg *irc.Message, channelID string) (string, string) {

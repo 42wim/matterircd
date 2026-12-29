@@ -4347,7 +4347,7 @@ func (u *User) replayHistoryEvents(ctx context.Context, br bridge.Bridger, brcha
 
 	if len(events) == 0 {
 		// If the channel is not from the primary team id, we can't get posts
-		if events == nil && brchannel.TeamID == br.GetMe().TeamID {
+		if events == nil && brchannel.TeamID == bridgeTeamID(br) {
 			logger.Errorf("something wrong with GetReplayEvents for %s for channel %s (%s)", u.getNick(), formatReplayChannel(), brchannel.ID)
 		}
 
