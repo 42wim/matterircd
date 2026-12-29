@@ -608,12 +608,17 @@ func (c *Client) GetPresences(ctx context.Context, mris []string) (map[string]*P
 
 		err := c.fetchPresenceBatch(ctx, presenceURL, stale[start:end], result, false)
 		if err != nil {
-			if c.isFatalPaginationError(ctx, err) {
-				return result, err
+			normErr, fatal := c.fatalPaginationErr(ctx, err)
+			if fatal {
+				if len(result) == 0 {
+					return nil, normErr
+				}
+
+				return result, normErr
 			}
 
 			if firstErr == nil {
-				firstErr = err
+				firstErr = normErr
 			}
 		}
 	}

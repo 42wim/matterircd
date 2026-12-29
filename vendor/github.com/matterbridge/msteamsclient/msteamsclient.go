@@ -25,20 +25,21 @@ import (
 )
 
 const (
-	defaultUserAgent    = "msteamsclient/0.0"
-	defaultHTTPTimeout  = 30 * time.Second
-	defaultDialTimeout  = 15 * time.Second
-	defaultTCPKeepAlive = 30 * time.Second
-	defaultIdleConnTime = 120 * time.Second
-	defaultH2SendPing   = 45 * time.Second
-	defaultH2PingTime   = 15 * time.Second
-	maxAPIResponseSize  = 16 << 20 // 16 MiB
-	maxHTTPRetries      = 2
-	postCacheSize       = 2000
-	emotionCacheSize    = 2000
-	emittedPostedSize   = 2000
-	sentCacheSize       = 256
-	messageChanCap      = 100
+	defaultUserAgent        = "msteamsclient/0.0"
+	defaultHTTPTimeout      = 30 * time.Second
+	defaultDialTimeout      = 15 * time.Second
+	defaultTCPKeepAlive     = 30 * time.Second
+	defaultIdleConnTime     = 120 * time.Second
+	defaultH2SendPing       = 45 * time.Second
+	defaultH2PingTime       = 15 * time.Second
+	defaultCacheClearCutoff = 15 * time.Minute
+	maxAPIResponseSize      = 16 << 20 // 16 MiB
+	maxHTTPRetries          = 2
+	postCacheSize           = 2000
+	emotionCacheSize        = 2000
+	emittedPostedSize       = 2000
+	sentCacheSize           = 256
+	messageChanCap          = 100
 )
 
 // authKind selects which authentication headers an API call requires.
@@ -168,21 +169,22 @@ func New(cred Credentials) *Client {
 	sentCache, _ := lru.New[string, struct{}](sentCacheSize)
 
 	c := &Client{
-		cred:           cred,
-		Users:          newUsersCache(),
-		MessageChan:    make(chan *Message, messageChanCap),
-		UserAgent:      defaultUserAgent,
-		scopeTokens:    make(map[string]accessTokenEntry),
-		postCache:      postCache,
-		emotionCache:   emotionCache,
-		emittedPosted:  emittedPosted,
-		sentCache:      sentCache,
-		lastTypingSent: make(map[string]time.Time),
-		wsPingWaiters:  make(map[string]chan error),
-		rootLogger:     rootLogger,
-		logger:         logger,
-		rootAPILogger:  rootAPILogger,
-		apiLogger:      apiLogger,
+		cred:             cred,
+		Users:            newUsersCache(),
+		MessageChan:      make(chan *Message, messageChanCap),
+		CacheClearCutoff: defaultCacheClearCutoff,
+		UserAgent:        defaultUserAgent,
+		scopeTokens:      make(map[string]accessTokenEntry),
+		postCache:        postCache,
+		emotionCache:     emotionCache,
+		emittedPosted:    emittedPosted,
+		sentCache:        sentCache,
+		lastTypingSent:   make(map[string]time.Time),
+		wsPingWaiters:    make(map[string]chan error),
+		rootLogger:       rootLogger,
+		logger:           logger,
+		rootAPILogger:    rootAPILogger,
+		apiLogger:        apiLogger,
 	}
 
 	c.initHTTPClient()
@@ -314,6 +316,12 @@ func (c *Client) invalidateChannelMembersCache() {
 	c.Users.mu.Lock()
 	clear(c.Users.channelMembers)
 	clear(c.Users.channelAdmins)
+
+	for _, conv := range c.Users.conversations {
+		if conv != nil && conv.Type != ConversationDM && conv.Type != ConversationSelfNote {
+			conv.Members = nil
+		}
+	}
 	c.Users.mu.Unlock()
 }
 
@@ -440,8 +448,16 @@ func (c *Client) logAuthenticatedIdentity() {
 	}
 }
 
-func (c *Client) isFatalPaginationError(ctx context.Context, err error) bool {
-	return errors.Is(err, ErrAuthExpired) || c.sessionExpired.Load() || ctx.Err() != nil
+func (c *Client) fatalPaginationErr(ctx context.Context, err error) (error, bool) {
+	if errors.Is(err, ErrAuthExpired) || c.sessionExpired.Load() {
+		return c.storedSessionExpiredErr(err), true
+	}
+
+	if ctx.Err() != nil {
+		return err, true
+	}
+
+	return err, false
 }
 
 func (c *Client) storedSessionExpiredErr(fallback error) error {

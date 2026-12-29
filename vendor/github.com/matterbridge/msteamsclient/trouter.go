@@ -1577,8 +1577,10 @@ func (c *Client) flushChannelMemberCacheOnReconnect() bool {
 	var offlineDur time.Duration
 	if discNs > 0 {
 		offlineDur = time.Since(time.Unix(0, discNs))
-	} else if lastUpd := c.Users.lastUpdated.Load(); lastUpd > 0 {
-		offlineDur = time.Since(time.Unix(lastUpd, 0))
+	} else if c.Users != nil {
+		if lastUpd := c.Users.lastUpdated.Load(); lastUpd > 0 {
+			offlineDur = time.Since(time.Unix(lastUpd, 0))
+		}
 	}
 
 	cutoff := c.cacheClearCutoff()
@@ -1642,15 +1644,26 @@ func (c *Client) resyncAfterReconnect(sessionCtx context.Context, conn *websocke
 		return
 	}
 
-	if sessionCtx.Err() != nil || !c.isCurrentWS(conn) {
+	if sessionCtx.Err() != nil || !c.clearDisconnectedIfCurrentWS(conn) {
 		return
 	}
-
-	c.disconnectedAt.Store(0)
 
 	if c.OnWsConnect != nil {
 		go c.OnWsConnect()
 	}
+}
+
+func (c *Client) clearDisconnectedIfCurrentWS(conn *websocket.Conn) bool {
+	c.wsMu.Lock()
+	defer c.wsMu.Unlock()
+
+	if c.wsConn != conn {
+		return false
+	}
+
+	c.disconnectedAt.Store(0)
+
+	return true
 }
 
 func (c *Client) notifyWsDisconnected(err error) {

@@ -172,12 +172,8 @@ func New(
 	mc := m.buildClient(rc, cred, onWsConnect, onWsDisconnect, onAuthPrompt)
 	m.mc = mc
 
-	applyRuntimeConfig := func(rc *config.RuntimeConfig) {
-		applyBridgeLogLevel(ourlog, rc)
-		bridge.ApplyClientLogLevels(logger, "msteamsclient", mc, rc, &rc.MSTeams.SharedConfig)
-		mc.SetForceSyncOnReconnect(rc.MSTeams.ForceSyncOnReconnect)
-		mc.SetCacheClearCutoff(rc.MSTeams.HeavySyncThreshold)
-		mc.SetPollFallback(rc.MSTeams.PollFallback)
+	applyRuntimeConfig := func(next *config.RuntimeConfig) {
+		m.applyRuntimeConfig(ourlog, next)
 	}
 
 	applyRuntimeConfig(rc)
@@ -467,6 +463,25 @@ func (m *MSTeams) prepareWsDisconnect(err error) (bool, bool, error) {
 	}
 
 	return false, true, err
+}
+
+func (m *MSTeams) applyRuntimeConfig(ourlog *logrus.Logger, rc *config.RuntimeConfig) {
+	if rc == nil {
+		return
+	}
+
+	if ourlog != nil {
+		applyBridgeLogLevel(ourlog, rc)
+	}
+
+	if m.mc == nil {
+		return
+	}
+
+	bridge.ApplyClientLogLevels(logger, "msteamsclient", m.mc, rc, &rc.MSTeams.SharedConfig)
+	m.mc.SetForceSyncOnReconnect(rc.MSTeams.ForceSyncOnReconnect)
+	m.mc.SetCacheClearCutoff(rc.MSTeams.HeavySyncThreshold)
+	m.mc.SetPollFallback(rc.MSTeams.PollFallback)
 }
 
 func (m *MSTeams) buildClient(
@@ -2447,6 +2462,35 @@ func (m *MSTeams) emitUpdatedUsers(mris []string) {
 	}
 }
 
+func nickMatchesBase(base, mri, oldNick string) bool {
+	if oldNick == "" {
+		return false
+	}
+
+	trimmed := base
+	if len(trimmed) > maxIRCNickLen {
+		trimmed = strings.TrimRight(truncateUTF8(trimmed, maxIRCNickLen), "-_.")
+	}
+
+	if trimmed == "" {
+		trimmed = shortHash(mri)
+	}
+
+	if oldNick == trimmed {
+		return true
+	}
+
+	suffix := "-" + shortHash(mri)
+	prefixMax := max(maxIRCNickLen-len(suffix), 1)
+
+	prefix := trimmed
+	if len(prefix) > prefixMax {
+		prefix = strings.TrimRight(truncateUTF8(prefix, prefixMax), "-_.")
+	}
+
+	return oldNick == prefix+suffix
+}
+
 func shouldRebuildUserNick(u *msteamsclient.User, oldNick, oldReal, fallbackNick string, resolveFailed bool) bool {
 	if resolveFailed {
 		return false
@@ -2457,7 +2501,7 @@ func shouldRebuildUserNick(u *msteamsclient.User, oldNick, oldReal, fallbackNick
 		return false
 	}
 
-	if oldNick == "" || oldNick == fallbackNick {
+	if oldNick == "" || oldNick == fallbackNick || !nickMatchesBase(baseNickForUser(u), u.MRI, oldNick) {
 		return true
 	}
 
@@ -2484,6 +2528,10 @@ func (m *MSTeams) finishResolveUserInfo(mri, fallbackDisplay string, u *msteamsc
 		diff := m.rebuildNamesWithDiff()
 		changedUsers = diff.changedUsers
 		m.emitUpdatedUsers(changedUsers)
+
+		if m.canEmitUserUpdates() {
+			m.emitRenamedChannels(diff.renamed, "")
+		}
 
 		rebuilt = true
 	}

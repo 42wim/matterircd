@@ -3103,3 +3103,144 @@ func TestMSTeamsStage9bDMReceiverCtxReloadConfigAndUserUpdateGating(t *testing.T
 	_ = m.resolveUserInfo(t.Context(), u1MRI, "")
 	assert.Empty(t, evCh)
 }
+
+func TestMSTeamsStage9bConfigReloadHook(t *testing.T) {
+	cfgPath := filepath.Join(t.TempDir(), "matterircd.toml")
+
+	err := os.WriteFile(cfgPath, []byte("[msteams]\nForceSyncOnReconnect = true\nHeavySyncThreshold = \"7m\"\nPollFallback = true\n"), 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := config.Load(cfgPath, pflag.NewFlagSet("test", pflag.ContinueOnError))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	mc := msteamsclient.New(msteamsclient.Credentials{AccountType: msteamsclient.AccountWork})
+	m := &MSTeams{mc: mc, cfg: cfg}
+
+	m.applyRuntimeConfig(nil, cfg.Current())
+	unreg := cfg.RegisterReloadHook(func(next *config.RuntimeConfig) {
+		m.applyRuntimeConfig(nil, next)
+	})
+	t.Cleanup(unreg)
+
+	assert.True(t, mc.ForceSyncOnReconnect)
+	assert.Equal(t, 7*time.Minute, mc.CacheClearCutoff)
+	assert.True(t, mc.PollFallback)
+
+	err = os.WriteFile(cfgPath, []byte("[msteams]\nForceSyncOnReconnect = false\nHeavySyncThreshold = \"12m\"\nPollFallback = false\n"), 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	err = cfg.Reload()
+	if err != nil {
+		t.Fatalf("cfg.Reload failed: %v", err)
+	}
+
+	assert.False(t, mc.ForceSyncOnReconnect)
+	assert.Equal(t, 12*time.Minute, mc.CacheClearCutoff)
+	assert.False(t, mc.PollFallback)
+}
+
+func TestMSTeamsStage9bEmailOnlyNickChangeAndChannelRename(t *testing.T) {
+	const (
+		groupID = "19:unnamed-group@thread.v2"
+		u1MRI   = "8:orgid:u1"
+		u2MRI   = "8:orgid:u2"
+		u3MRI   = "8:orgid:u3"
+	)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+
+		switch {
+		case strings.Contains(r.URL.Path, "/conversations"):
+			_, _ = w.Write([]byte(`{"conversations":[{"id":"` + groupID + `","threadProperties":{"threadType":"chat","memberCount":"3"}}]}`))
+		case strings.Contains(r.URL.Path, "/v1/threads/"):
+			_, _ = w.Write([]byte(`{"id":"` + groupID + `","members":[{"id":"8:orgid:me"},{"id":"` + u1MRI + `","friendlyName":"Alice Smith"},{"id":"` + u2MRI + `","friendlyName":"Carol"}]}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	mc := msteamsclient.New(msteamsclient.Credentials{
+		AccountType:    msteamsclient.AccountWork,
+		ChatServiceURL: srv.URL,
+		TokenState: &msteamsclient.TokenState{ //nolint:gosec // test fixture
+			AccountType:      msteamsclient.AccountWork,
+			SkypeToken:       "tok",
+			SkypeTokenExpiry: time.Now().Add(time.Hour),
+			UserMRI:          "8:orgid:me",
+			DisplayName:      "Me",
+			Endpoints:        msteamsclient.RegionEndpoints{ChatService: srv.URL, MiddleTier: srv.URL},
+		},
+	})
+	mc.DisableTrouter = true
+
+	err := mc.Login(t.Context())
+	if err != nil {
+		t.Fatalf("Login failed: %v", err)
+	}
+
+	_, err = mc.GetChannelMembers(t.Context(), groupID)
+	if err != nil {
+		t.Fatalf("GetChannelMembers failed: %v", err)
+	}
+
+	evCh := make(chan *bridge.Event, 16)
+	m := &MSTeams{
+		mc:        mc,
+		cfg:       loadTestMSTeamsConfig(t),
+		ctx:       t.Context(),
+		done:      make(chan struct{}),
+		eventChan: evCh,
+		chanByID:  make(map[string]string),
+		idByChan:  make(map[string]string),
+		nickByMRI: make(map[string]string),
+		mriByNick: make(map[string]string),
+		realByMRI: make(map[string]string),
+	}
+
+	m.rebuildNames()
+	m.connected.Store(true)
+	m.initialLoginDone.Store(true)
+	assert.Equal(t, "alice.smith", m.nickForMRI(u1MRI))
+
+	// Email-only enrichment (DisplayName unchanged) must rebuild nicks, emit user_updated,
+	// and emit channel_update for the unnamed group chat whose member slug changed.
+	mc.CacheUser(&msteamsclient.User{MRI: u1MRI, Email: "asmith@example.com", DisplayName: "Alice Smith"})
+
+	info := m.resolveUserInfo(t.Context(), u1MRI, "")
+	if assert.NotNil(t, info) {
+		assert.Equal(t, "asmith", info.Nick)
+		assert.Equal(t, "Alice Smith", info.Real)
+	}
+
+	var sawUserUpdate, sawChanUpdate bool
+
+	for len(evCh) > 0 {
+		ev := <-evCh
+		if upd, ok := ev.Data.(*bridge.UserUpdateEvent); ok && ev.Type == "user_updated" {
+			sawUserUpdate = sawUserUpdate || (upd.User.User == u1MRI && upd.User.Nick == "asmith")
+		}
+
+		if cu, ok := ev.Data.(*bridge.ChannelUpdateEvent); ok && ev.Type == "channel_update" {
+			sawChanUpdate = sawChanUpdate || (cu.ChannelID == groupID && cu.Name == "asmith-carol")
+		}
+	}
+
+	assert.True(t, sawUserUpdate, "expected user_updated for email-only nick change")
+	assert.True(t, sawChanUpdate, "expected channel_update for unnamed group chat rename")
+
+	// Deduplicated colliding user whose base nick did not change must NOT trigger spurious rebuilds.
+	mc.CacheUser(&msteamsclient.User{MRI: u3MRI, Email: "asmith@other.com", DisplayName: "Alice Other"})
+	m.rebuildNames()
+
+	collidedNick := m.nickForMRI(u3MRI)
+	assert.True(t, strings.HasPrefix(collidedNick, "asmith-"))
+	assert.False(t, shouldRebuildUserNick(mc.GetUser(u3MRI), collidedNick, "Alice Other", "user-"+shortHash(u3MRI), false))
+}
