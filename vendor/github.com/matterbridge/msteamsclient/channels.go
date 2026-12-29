@@ -351,15 +351,16 @@ func (c *Client) fetchConversations(ctx context.Context, chatService string) (ma
 
 		err := c.doJSON(ctx, http.MethodGet, nextURL, authSkypeToken, "", nil, &resp)
 		if err != nil {
-			if len(result) > 0 {
-				c.logger.Warnf("Partial conversation sync (%d loaded): %v", len(result), err)
-
-				complete = false
-
-				break
+			normErr, fatal := c.fatalPaginationErr(ctx, err)
+			if fatal || len(result) == 0 {
+				return nil, false, fmt.Errorf("msteamsclient: list conversations: %w", normErr)
 			}
 
-			return nil, false, fmt.Errorf("msteamsclient: list conversations: %w", err)
+			c.logger.Warnf("Partial conversation sync (%d loaded): %v", len(result), normErr)
+
+			complete = false
+
+			break
 		}
 
 		for i := range resp.Conversations {

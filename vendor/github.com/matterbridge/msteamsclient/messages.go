@@ -450,11 +450,12 @@ func (c *Client) GetMessagesWithStatus(ctx context.Context, conversationID strin
 
 		err := c.doJSON(ctx, http.MethodGet, nextURL, authSkypeToken, "", nil, &resp)
 		if err != nil {
-			if len(collected) > 0 {
-				break
+			normErr, fatal := c.fatalPaginationErr(ctx, err)
+			if fatal || len(collected) == 0 {
+				return nil, false, fmt.Errorf("msteamsclient: get messages for %s: %w", conversationID, normErr)
 			}
 
-			return nil, false, fmt.Errorf("msteamsclient: get messages for %s: %w", conversationID, err)
+			break
 		}
 
 		if len(resp.Messages) == 0 {
@@ -467,13 +468,10 @@ func (c *Client) GetMessagesWithStatus(ctx context.Context, conversationID strin
 
 		collected, hitLimit = c.appendParsedMessages(collected, resp.Messages, conversationID, limit)
 
-		if !hitLimit && (resp.Metadata.BackwardLink == "" || resp.Metadata.BackwardLink == nextURL) {
-			complete = true
+		noMorePages := resp.Metadata.BackwardLink == "" || resp.Metadata.BackwardLink == nextURL
+		if hitLimit || noMorePages {
+			complete = !hitLimit
 
-			break
-		}
-
-		if hitLimit || resp.Metadata.BackwardLink == "" || resp.Metadata.BackwardLink == nextURL {
 			break
 		}
 
@@ -863,6 +861,8 @@ func flattenSubstrateSearch(resp *substrateSearchResponse, formatColor func(rgbH
 			}
 		}
 	}
+
+	sortMessagesChronologically(out)
 
 	return out
 }

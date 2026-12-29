@@ -25,20 +25,21 @@ import (
 )
 
 const (
-	defaultUserAgent    = "msteamsclient/0.0"
-	defaultHTTPTimeout  = 30 * time.Second
-	defaultDialTimeout  = 15 * time.Second
-	defaultTCPKeepAlive = 30 * time.Second
-	defaultIdleConnTime = 120 * time.Second
-	defaultH2SendPing   = 45 * time.Second
-	defaultH2PingTime   = 15 * time.Second
-	maxAPIResponseSize  = 16 << 20 // 16 MiB
-	maxHTTPRetries      = 2
-	postCacheSize       = 2000
-	emotionCacheSize    = 2000
-	emittedPostedSize   = 2000
-	sentCacheSize       = 256
-	messageChanCap      = 100
+	defaultUserAgent        = "msteamsclient/0.0"
+	defaultHTTPTimeout      = 30 * time.Second
+	defaultDialTimeout      = 15 * time.Second
+	defaultTCPKeepAlive     = 30 * time.Second
+	defaultIdleConnTime     = 120 * time.Second
+	defaultH2SendPing       = 45 * time.Second
+	defaultH2PingTime       = 15 * time.Second
+	defaultCacheClearCutoff = 15 * time.Minute
+	maxAPIResponseSize      = 16 << 20 // 16 MiB
+	maxHTTPRetries          = 2
+	postCacheSize           = 2000
+	emotionCacheSize        = 2000
+	emittedPostedSize       = 2000
+	sentCacheSize           = 256
+	messageChanCap          = 100
 )
 
 // authKind selects which authentication headers an API call requires.
@@ -117,6 +118,7 @@ type Client struct {
 	sessionExpired    atomic.Bool
 	sessionExpiredErr atomic.Pointer[error]
 	initialSyncLogged atomic.Bool
+	disconnectedAt    atomic.Int64
 	lastWsActivity    atomic.Int64
 	watchdogResetWall atomic.Int64
 	watchdogResetSeq  atomic.Uint64
@@ -167,21 +169,22 @@ func New(cred Credentials) *Client {
 	sentCache, _ := lru.New[string, struct{}](sentCacheSize)
 
 	c := &Client{
-		cred:           cred,
-		Users:          newUsersCache(),
-		MessageChan:    make(chan *Message, messageChanCap),
-		UserAgent:      defaultUserAgent,
-		scopeTokens:    make(map[string]accessTokenEntry),
-		postCache:      postCache,
-		emotionCache:   emotionCache,
-		emittedPosted:  emittedPosted,
-		sentCache:      sentCache,
-		lastTypingSent: make(map[string]time.Time),
-		wsPingWaiters:  make(map[string]chan error),
-		rootLogger:     rootLogger,
-		logger:         logger,
-		rootAPILogger:  rootAPILogger,
-		apiLogger:      apiLogger,
+		cred:             cred,
+		Users:            newUsersCache(),
+		MessageChan:      make(chan *Message, messageChanCap),
+		CacheClearCutoff: defaultCacheClearCutoff,
+		UserAgent:        defaultUserAgent,
+		scopeTokens:      make(map[string]accessTokenEntry),
+		postCache:        postCache,
+		emotionCache:     emotionCache,
+		emittedPosted:    emittedPosted,
+		sentCache:        sentCache,
+		lastTypingSent:   make(map[string]time.Time),
+		wsPingWaiters:    make(map[string]chan error),
+		rootLogger:       rootLogger,
+		logger:           logger,
+		rootAPILogger:    rootAPILogger,
+		apiLogger:        apiLogger,
 	}
 
 	c.initHTTPClient()
@@ -256,6 +259,72 @@ func (c *Client) SetLogLevel(level string) {
 	}
 }
 
+// SetForceSyncOnReconnect updates ForceSyncOnReconnect safely for concurrent readers.
+func (c *Client) SetForceSyncOnReconnect(enabled bool) {
+	c.Lock()
+	c.ForceSyncOnReconnect = enabled
+	c.Unlock()
+}
+
+func (c *Client) forceSyncOnReconnect() bool {
+	c.RLock()
+	enabled := c.ForceSyncOnReconnect
+	c.RUnlock()
+
+	return enabled
+}
+
+// SetCacheClearCutoff updates CacheClearCutoff safely for concurrent readers.
+func (c *Client) SetCacheClearCutoff(cutoff time.Duration) {
+	c.Lock()
+	c.CacheClearCutoff = cutoff
+	c.Unlock()
+}
+
+func (c *Client) cacheClearCutoff() time.Duration {
+	c.RLock()
+	cutoff := c.CacheClearCutoff
+	c.RUnlock()
+
+	if cutoff < 0 {
+		return 0
+	}
+
+	return cutoff
+}
+
+// SetPollFallback updates PollFallback safely for concurrent readers.
+func (c *Client) SetPollFallback(enabled bool) {
+	c.Lock()
+	c.PollFallback = enabled
+	c.Unlock()
+}
+
+func (c *Client) pollFallbackEnabled() bool {
+	c.RLock()
+	enabled := c.PollFallback
+	c.RUnlock()
+
+	return enabled
+}
+
+func (c *Client) invalidateChannelMembersCache() {
+	if c.Users == nil {
+		return
+	}
+
+	c.Users.mu.Lock()
+	clear(c.Users.channelMembers)
+	clear(c.Users.channelAdmins)
+
+	for _, conv := range c.Users.conversations {
+		if conv != nil && conv.Type != ConversationDM && conv.Type != ConversationSelfNote {
+			conv.Members = nil
+		}
+	}
+	c.Users.mu.Unlock()
+}
+
 // Connected reports whether the client currently has an active session.
 func (c *Client) Connected() bool {
 	return c.connected.Load() && !c.sessionExpired.Load()
@@ -309,6 +378,7 @@ func (c *Client) Login(ctx context.Context) error {
 	c.loggedOut.Store(false)
 	c.sessionExpired.Store(false)
 	c.sessionExpiredErr.Store(nil)
+	c.disconnectedAt.Store(0)
 
 	if c.emittedPosted != nil {
 		c.emittedPosted.Purge()
@@ -376,6 +446,18 @@ func (c *Client) logAuthenticatedIdentity() {
 	} else {
 		c.logger.Infof("found our account %s (id: %s)", c.effectiveAccountType(), me.MRI)
 	}
+}
+
+func (c *Client) fatalPaginationErr(ctx context.Context, err error) (error, bool) {
+	if errors.Is(err, ErrAuthExpired) || c.sessionExpired.Load() {
+		return c.storedSessionExpiredErr(err), true
+	}
+
+	if ctx.Err() != nil {
+		return err, true
+	}
+
+	return err, false
 }
 
 func (c *Client) storedSessionExpiredErr(fallback error) error {

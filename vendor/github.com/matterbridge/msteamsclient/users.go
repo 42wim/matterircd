@@ -601,12 +601,33 @@ func (c *Client) GetPresences(ctx context.Context, mris []string) (map[string]*P
 
 	presenceURL := ep.Presence + "/v1/presence/getpresence/"
 
+	var firstErr error
+
 	for start := 0; start < len(stale); start += presenceBatchMax {
 		end := min(start+presenceBatchMax, len(stale))
-		_ = c.fetchPresenceBatch(ctx, presenceURL, stale[start:end], result, false)
+
+		err := c.fetchPresenceBatch(ctx, presenceURL, stale[start:end], result, false)
+		if err != nil {
+			normErr, fatal := c.fatalPaginationErr(ctx, err)
+			if fatal {
+				if len(result) == 0 {
+					return nil, normErr
+				}
+
+				return result, normErr
+			}
+
+			if firstErr == nil {
+				firstErr = normErr
+			}
+		}
 	}
 
-	return result, nil
+	if len(result) == 0 && firstErr != nil {
+		return nil, firstErr
+	}
+
+	return result, firstErr
 }
 
 func (c *Client) cachedPresencesAndStale(mris []string, now int64) (map[string]*Presence, []string) {

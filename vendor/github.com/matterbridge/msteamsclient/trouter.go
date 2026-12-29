@@ -184,9 +184,10 @@ func (c *Client) trouterSupervisor(ctx context.Context) {
 			consecFailures++
 		}
 
+		c.disconnectedAt.CompareAndSwap(0, time.Now().UnixNano())
 		c.logger.Warnf("Trouter session ended: %v", err)
 
-		if c.PollFallback && consecFailures >= trouterMaxConsecFailures {
+		if c.pollFallbackEnabled() && consecFailures >= trouterMaxConsecFailures {
 			c.runPollWindow(ctx, wait)
 
 			continue
@@ -1570,12 +1571,44 @@ func (c *Client) notifyWsConnected(sessionCtx context.Context, conn *websocket.C
 	}
 }
 
+func (c *Client) flushChannelMemberCacheOnReconnect() bool {
+	discNs := c.disconnectedAt.Load()
+
+	var offlineDur time.Duration
+	if discNs > 0 {
+		offlineDur = time.Since(time.Unix(0, discNs))
+	} else if c.Users != nil {
+		if lastUpd := c.Users.lastUpdated.Load(); lastUpd > 0 {
+			offlineDur = time.Since(time.Unix(lastUpd, 0))
+		}
+	}
+
+	cutoff := c.cacheClearCutoff()
+	forceSync := c.forceSyncOnReconnect()
+
+	switch {
+	case forceSync && offlineDur >= cutoff:
+		c.logger.Info("Trouter reconnect: flushing channel member/admin cache to ensure state consistency")
+		c.invalidateChannelMembersCache()
+
+		return true
+	case offlineDur >= cutoff:
+		c.logger.Debug("Trouter reconnect: skipping channel member/admin cache flush (ForceSyncOnReconnect is disabled)")
+	default:
+		c.logger.Debugf("Trouter reconnect: preserving channel member/admin cache (offline for only %v)", offlineDur.Round(time.Second))
+	}
+
+	return false
+}
+
 // resyncAfterReconnect refreshes conversations (updating LastPostAt and
 // discovering newly created chats/channels) before invoking OnWsConnect,
 // matching matterclient.resyncAfterWsReconnect so history replay does not skip
 // channels with stale LastPostAt timestamps.
 func (c *Client) resyncAfterReconnect(sessionCtx context.Context, conn *websocket.Conn) {
 	const maxAttempts = 3
+
+	c.flushChannelMemberCacheOnReconnect()
 
 	var err error
 
@@ -1611,13 +1644,26 @@ func (c *Client) resyncAfterReconnect(sessionCtx context.Context, conn *websocke
 		return
 	}
 
-	if sessionCtx.Err() != nil || !c.isCurrentWS(conn) {
+	if sessionCtx.Err() != nil || !c.clearDisconnectedIfCurrentWS(conn) {
 		return
 	}
 
 	if c.OnWsConnect != nil {
 		go c.OnWsConnect()
 	}
+}
+
+func (c *Client) clearDisconnectedIfCurrentWS(conn *websocket.Conn) bool {
+	c.wsMu.Lock()
+	defer c.wsMu.Unlock()
+
+	if c.wsConn != conn {
+		return false
+	}
+
+	c.disconnectedAt.Store(0)
+
+	return true
 }
 
 func (c *Client) notifyWsDisconnected(err error) {

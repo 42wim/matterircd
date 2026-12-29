@@ -1,6 +1,7 @@
 package msteams
 
 import (
+	"cmp"
 	"crypto/sha256"
 	"encoding/hex"
 	"slices"
@@ -18,19 +19,27 @@ const (
 	dmUnqSuffix          = "@unq.gbl.spaces"
 )
 
+type nameDiff struct {
+	renamed      []string
+	removed      []string
+	changedUsers []string
+}
+
 // rebuildNames computes deterministic, collision-free IRC channel names for all
 // cached Teams channels and group chats, and IRC nicks for cached users.
 func (m *MSTeams) rebuildNames() {
-	_, _ = m.rebuildNamesWithDiff()
+	_ = m.rebuildNamesWithDiff()
 }
 
 // rebuildNamesWithDiff rebuilds IRC names and returns:
-//  1. IDs of non-DM conversations whose IRC channel name changed from a previous
+//  1. renamed: IDs of non-DM conversations whose IRC channel name changed from a previous
 //     non-empty name, ordered so vacated names are released before being claimed.
-//  2. IDs of previously known non-DM conversations removed from the active cache.
-func (m *MSTeams) rebuildNamesWithDiff() ([]string, []string) {
+//  2. removed: IDs of previously known non-DM conversations removed from the active cache.
+//  3. changedUsers: MRIs of previously known users whose IRC nick or display/real name changed,
+//     ordered so displaced nicks vacate before another user claims them.
+func (m *MSTeams) rebuildNamesWithDiff() nameDiff {
 	if m.mc == nil {
-		return nil, nil
+		return nameDiff{}
 	}
 
 	convs := m.mc.GetChannels()
@@ -43,10 +52,14 @@ func (m *MSTeams) rebuildNamesWithDiff() ([]string, []string) {
 
 	prevChanByID := m.chanByID
 
-	m.rebuildNicksLocked(users)
+	changedUsers := m.rebuildNicksLocked(users)
 	m.rebuildChannelNamesLocked(convs, teams, prefixMain)
 
-	return orderRenamedChannels(prevChanByID, m.chanByID), diffRemovedChannels(prevChanByID, m.chanByID)
+	return nameDiff{
+		renamed:      orderRenamedChannels(prevChanByID, m.chanByID),
+		removed:      diffRemovedChannels(prevChanByID, m.chanByID),
+		changedUsers: changedUsers,
+	}
 }
 
 func isDirectConvID(id string) bool {
@@ -85,6 +98,10 @@ func orderRenamedChannels(prevChanByID, nextChanByID map[string]string) []string
 		remaining = append(remaining, id)
 	}
 
+	return orderRenamedEntries(remaining, prevChanByID, nextChanByID)
+}
+
+func orderRenamedEntries(remaining []string, prevByID, nextByID map[string]string) []string {
 	if len(remaining) <= 1 {
 		return remaining
 	}
@@ -96,7 +113,7 @@ func orderRenamedChannels(prevChanByID, nextChanByID map[string]string) []string
 	for len(remaining) > 0 {
 		oldNames := make(map[string]struct{}, len(remaining))
 		for _, id := range remaining {
-			if oldName := prevChanByID[id]; oldName != "" && !strings.EqualFold(oldName, nextChanByID[id]) {
+			if oldName := prevByID[id]; oldName != "" && !strings.EqualFold(oldName, nextByID[id]) {
 				oldNames[strings.ToLower(oldName)] = struct{}{}
 			}
 		}
@@ -106,7 +123,7 @@ func orderRenamedChannels(prevChanByID, nextChanByID map[string]string) []string
 		progressed := false
 
 		for _, id := range remaining {
-			if _, occupied := oldNames[strings.ToLower(nextChanByID[id])]; occupied {
+			if _, occupied := oldNames[strings.ToLower(nextByID[id])]; occupied {
 				nextRemaining = append(nextRemaining, id)
 			} else {
 				ordered = append(ordered, id)
@@ -126,13 +143,24 @@ func orderRenamedChannels(prevChanByID, nextChanByID map[string]string) []string
 	return ordered
 }
 
-func (m *MSTeams) rebuildNicksLocked(users []*msteamsclient.User) {
+func realNameForUser(u *msteamsclient.User, nick string) string {
+	fullName := strings.TrimSpace(strings.TrimSpace(u.GivenName) + " " + strings.TrimSpace(u.Surname))
+
+	return cmp.Or(strings.TrimSpace(u.DisplayName), fullName, nick)
+}
+
+func (m *MSTeams) rebuildNicksLocked(users []*msteamsclient.User) []string {
 	slices.SortFunc(users, func(a, b *msteamsclient.User) int {
 		return strings.Compare(a.MRI, b.MRI)
 	})
 
+	prevNickByMRI := m.nickByMRI
+	prevRealByMRI := m.realByMRI
 	nickByMRI := make(map[string]string, len(users))
 	mriByNick := make(map[string]string, len(users))
+	realByMRI := make(map[string]string, len(users))
+
+	var changed []string
 
 	for _, u := range users {
 		if u == nil || u.MRI == "" {
@@ -141,13 +169,25 @@ func (m *MSTeams) rebuildNicksLocked(users []*msteamsclient.User) {
 
 		base := baseNickForUser(u)
 		nick := deduplicateName(base, u.MRI, mriByNick, maxIRCNickLen)
+		realName := realNameForUser(u, nick)
 
 		nickByMRI[u.MRI] = nick
 		mriByNick[strings.ToLower(nick)] = u.MRI
+		realByMRI[u.MRI] = realName
+
+		if prevNick, hadPrev := prevNickByMRI[u.MRI]; hadPrev {
+			prevReal, hadPrevReal := prevRealByMRI[u.MRI]
+			if prevNick != nick || (hadPrevReal && prevReal != realName) {
+				changed = append(changed, u.MRI)
+			}
+		}
 	}
 
 	m.nickByMRI = nickByMRI
 	m.mriByNick = mriByNick
+	m.realByMRI = realByMRI
+
+	return orderRenamedEntries(changed, prevNickByMRI, nickByMRI)
 }
 
 func (m *MSTeams) rebuildChannelNamesLocked(convs []*msteamsclient.Conversation, teams []*msteamsclient.Team, prefixMain bool) {
@@ -329,27 +369,36 @@ func (m *MSTeams) nickForMRI(mri string) string {
 		return nick
 	}
 
-	if m.mc != nil {
-		if u := m.mc.GetUser(mri); u != nil {
-			base := baseNickForUser(u)
-
-			m.namesMu.Lock()
-			if existing := m.nickByMRI[mri]; existing != "" {
-				m.namesMu.Unlock()
-
-				return existing
-			}
-
-			nick = deduplicateName(base, mri, m.mriByNick, maxIRCNickLen)
-			m.nickByMRI[mri] = nick
-			m.mriByNick[strings.ToLower(nick)] = mri
-			m.namesMu.Unlock()
-
-			return nick
-		}
+	if m.mc == nil {
+		return "user-" + shortHash(mri)
 	}
 
-	return "user-" + shortHash(mri)
+	u := m.mc.GetUser(mri)
+	if u == nil {
+		return "user-" + shortHash(mri)
+	}
+
+	base := baseNickForUser(u)
+
+	m.namesMu.Lock()
+	if existing := m.nickByMRI[mri]; existing != "" {
+		m.namesMu.Unlock()
+
+		return existing
+	}
+
+	nick = deduplicateName(base, mri, m.mriByNick, maxIRCNickLen)
+	m.nickByMRI[mri] = nick
+	m.mriByNick[strings.ToLower(nick)] = mri
+
+	if m.realByMRI == nil {
+		m.realByMRI = make(map[string]string)
+	}
+
+	m.realByMRI[mri] = realNameForUser(u, nick)
+	m.namesMu.Unlock()
+
+	return nick
 }
 
 func (m *MSTeams) mriForNick(nick string) string {
