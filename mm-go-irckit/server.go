@@ -591,6 +591,11 @@ func (s *server) Channel(channelID string) Channel {
 	return s.ChannelWithName(channelID, "")
 }
 
+func shouldLogMissingChannel(channelID string, u *User) bool {
+	return channelID != "" && !strings.HasPrefix(channelID, "&") &&
+		u != nil && channelID != u.getNick() && channelID != u.getUsername()
+}
+
 //nolint:funlen
 func (s *server) ChannelWithName(channelID, nameOverride string) Channel {
 	s.RLock()
@@ -627,9 +632,9 @@ func (s *server) ChannelWithName(channelID, nameOverride string) Channel {
 		err = errors.New("no active user bridge")
 	}
 
-	if err != nil {
+	if err != nil || info == nil {
 		// don't error on our special channels
-		if channelID != "" && !strings.HasPrefix(channelID, "&") && u != nil && channelID != u.getNick() && channelID != u.getUsername() {
+		if err != nil && shouldLogMissingChannel(channelID, u) {
 			logger.Errorf("didn't find channel %s (%s): %s", channelID, name, err)
 		}
 

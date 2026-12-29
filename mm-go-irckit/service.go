@@ -891,6 +891,37 @@ func login(u *User, toUser *User, args []string, service string) {
 	u.finishLogin(toUser, service)
 }
 
+func bridgeTeamID(br bridge.Bridger) string {
+	if br == nil {
+		return ""
+	}
+
+	if me := br.GetMe(); me != nil {
+		return me.TeamID
+	}
+
+	return ""
+}
+
+func ensureReplayChannelJoined(u *User, br bridge.Bridger, toUser *User, brchannel *bridge.ChannelInfo, channelName string) bool {
+	if br.IsDMChannelName(brchannel.Name) || u.hasJoinedChannel(brchannel.ID) {
+		return true
+	}
+
+	if !br.IsChannelMember(brchannel.ID) {
+		u.MsgUser(toUser, "not a member of "+channelName)
+		return false
+	}
+
+	err := u.syncChannel(brchannel.ID, "#"+channelName)
+	if err != nil || !u.hasJoinedChannel(brchannel.ID) {
+		u.MsgUser(toUser, "failed to join "+channelName)
+		return false
+	}
+
+	return true
+}
+
 //nolint:funlen
 func replay(u *User, toUser *User, args []string, service string) {
 	if !slices.Contains([]string{serviceMattermost, serviceMatrix, serviceSlack, serviceMsTeams, serviceGoogleChat, serviceRocketChat, serviceSignal, serviceWhatsApp}, service) {
@@ -911,7 +942,7 @@ func replay(u *User, toUser *User, args []string, service string) {
 	}
 
 	channelName := strings.TrimPrefix(args[0], "#")
-	channelTeamID := br.GetMe().TeamID
+	channelTeamID := bridgeTeamID(br)
 
 	var (
 		since    int64
@@ -936,22 +967,13 @@ func replay(u *User, toUser *User, args []string, service string) {
 	channelID := resolveReplayChannelID(u, br, args[0], channelName, channelTeamID)
 
 	brchannel, err := br.GetChannel(u.ctx, channelID)
-	if err != nil {
+	if err != nil || brchannel == nil {
 		u.MsgUser(toUser, channelName+" not found")
 		return
 	}
 
-	if !br.IsDMChannelName(brchannel.Name) && !u.hasJoinedChannel(brchannel.ID) {
-		if !br.IsChannelMember(brchannel.ID) {
-			u.MsgUser(toUser, "not a member of "+channelName)
-			return
-		}
-
-		err = u.syncChannel(brchannel.ID, "#"+channelName)
-		if err != nil || !u.hasJoinedChannel(brchannel.ID) {
-			u.MsgUser(toUser, "failed to join "+channelName)
-			return
-		}
+	if !ensureReplayChannelJoined(u, br, toUser, brchannel, channelName) {
+		return
 	}
 
 	// If no custom duration was provided, fall back to our configured strategy
@@ -1195,7 +1217,7 @@ func search(u *User, toUser *User, args []string, service string) {
 	}
 
 	for _, event := range events {
-		dispatchHistoricalEvent(u, br, toUser, event, searchStr, searchRegexes, false)
+		dispatchHistoricalEvent(u, br, toUser, event, "", searchRegexes, false)
 	}
 }
 
@@ -1217,6 +1239,10 @@ func searchUsers(u *User, toUser *User, args []string, service string) {
 	}
 
 	for _, user := range users {
+		if user == nil {
+			continue
+		}
+
 		u.MsgUser(toUser, fmt.Sprint(user.Nick, user.FirstName, user.LastName))
 	}
 }
@@ -1247,7 +1273,7 @@ func part(u *User, toUser *User, args []string, service string) {
 	}
 
 	channelName := strings.TrimPrefix(args[0], "#")
-	channelTeamID := br.GetMe().TeamID
+	channelTeamID := bridgeTeamID(br)
 	channelID := br.GetChannelID(u.ctx, channelName, channelTeamID)
 
 	err := br.Part(u.ctx, channelID)
@@ -1262,7 +1288,7 @@ func resolvePermalinkChannel(u *User, br bridge.Bridger, arg string) (string, st
 			return ch.ID(), "", true
 		}
 
-		channelID := br.GetChannelID(u.ctx, strings.TrimPrefix(arg, "#"), br.GetMe().TeamID)
+		channelID := br.GetChannelID(u.ctx, strings.TrimPrefix(arg, "#"), bridgeTeamID(br))
 
 		return channelID, "", channelID != ""
 	}
@@ -1274,7 +1300,7 @@ func resolvePermalinkChannel(u *User, br bridge.Bridger, arg string) (string, st
 		dmChannelID := br.GetDMChannelID(u.ctx, dmUserID)
 		if dmChannelID == "" {
 			dmName := br.GetDMChannelName(u.getUser(), dmUserID)
-			dmChannelID = br.GetChannelID(u.ctx, dmName, br.GetMe().TeamID)
+			dmChannelID = br.GetChannelID(u.ctx, dmName, bridgeTeamID(br))
 		}
 
 		return dmChannelID, dmUserID, dmChannelID != ""
@@ -1612,17 +1638,18 @@ func scrollback(u *User, toUser *User, args []string, service string) {
 		return
 	}
 
-	var channelID, searchPostID string
+	var channelID, searchPostID, dmTargetCtx string
 
 	scrollbackUser, exists := u.Srv.HasUser(search)
 
 	switch {
 	case strings.HasPrefix(search, "#"):
 		channelName := strings.ReplaceAll(search, "#", "")
-		channelID = br.GetChannelID(u.ctx, channelName, br.GetMe().TeamID)
-	case exists && (scrollbackUser.Ghost || scrollbackUser == u):
+		channelID = br.GetChannelID(u.ctx, channelName, bridgeTeamID(br))
+	case exists && (scrollbackUser.Ghost || scrollbackUser == u) && !isServiceUser(scrollbackUser):
+		dmTargetCtx = search
 		dmName := br.GetDMChannelName(u.getUser(), scrollbackUser.getUser())
-		channelID = br.GetChannelID(u.ctx, dmName, br.GetMe().TeamID)
+		channelID = br.GetChannelID(u.ctx, dmName, bridgeTeamID(br))
 	default:
 		var ambErr error
 
@@ -1669,7 +1696,7 @@ func scrollback(u *User, toUser *User, args []string, service string) {
 	}
 
 	for _, event := range events {
-		dispatchHistoricalEvent(u, br, toUser, event, search, nil, reqServerTime)
+		dispatchHistoricalEvent(u, br, toUser, event, dmTargetCtx, nil, reqServerTime)
 	}
 
 	if !u.sharedCfg().CollapseScrollback {
@@ -1681,6 +1708,10 @@ func scrollback(u *User, toUser *User, args []string, service string) {
 //
 //nolint:funlen,gocognit,gocyclo,unparam
 func dispatchHistoricalEvent(u *User, br bridge.Bridger, toUser *User, event *bridge.Event, searchCtx string, searchRegexes []*regexp.Regexp, reqServerTime bool) {
+	if event == nil {
+		return
+	}
+
 	var (
 		createAt                               int64
 		text, nick, msgID, parentID, channelID string
@@ -1712,8 +1743,11 @@ func dispatchHistoricalEvent(u *User, br bridge.Bridger, toUser *User, event *br
 	channelName := getChannelTargetName(u, br, channelID)
 
 	var scrollbackUser *User
+
 	if searchCtx != "" {
-		scrollbackUser, _ = u.Srv.HasUser(searchCtx)
+		if candidate, ok := u.Srv.HasUser(searchCtx); ok && (candidate.Ghost || candidate == u) && !isServiceUser(candidate) {
+			scrollbackUser = candidate
+		}
 	}
 
 	hasServerTime := reqServerTime && u.HasCapability("server-time")
@@ -1951,7 +1985,7 @@ func updatelastviewed(u *User, toUser *User, args []string, service string) {
 	if strings.Contains(args[0], "#") {
 		args[0] = strings.ReplaceAll(args[0], "#", "")
 
-		channelID := br.GetChannelID(u.ctx, args[0], br.GetMe().TeamID)
+		channelID := br.GetChannelID(u.ctx, args[0], bridgeTeamID(br))
 		if channelID == "" {
 			u.MsgUser(toUser, "channel does not exist")
 			return
@@ -2223,11 +2257,11 @@ func channelHeader(u *User, toUser *User, args []string, service string) {
 	switch {
 	case strings.HasPrefix(channel, "#"):
 		channelName = strings.ReplaceAll(channel, "#", "")
-		channelID = br.GetChannelID(u.ctx, channelName, br.GetMe().TeamID)
+		channelID = br.GetChannelID(u.ctx, channelName, bridgeTeamID(br))
 	case exists && DMUser.Ghost:
 		dmNick = DMUser.getNick()
 		channelName = br.GetDMChannelName(u.getUser(), DMUser.getUser())
-		channelID = br.GetChannelID(u.ctx, channelName, br.GetMe().TeamID)
+		channelID = br.GetChannelID(u.ctx, channelName, bridgeTeamID(br))
 	default:
 		showHelp()
 		return
@@ -2305,7 +2339,14 @@ func channelHeader(u *User, toUser *User, args []string, service string) {
 	}
 }
 
-//nolint:funlen
+func channelCmdErr(err error, fallback string) string {
+	if err != nil {
+		return err.Error()
+	}
+
+	return fallback
+}
+
 func channelCmd(u *User, toUser *User, args []string, service string) {
 	showHelp := func() {
 		u.MsgUser(toUser, "need CHANNEL CREATE #<channel> [public|private]")
@@ -2339,8 +2380,8 @@ func channelCmd(u *User, toUser *User, args []string, service string) {
 		}
 
 		info, err := br.CreateChannel(u.ctx, channelName, channelType)
-		if err != nil {
-			u.MsgUser(toUser, "failed to create channel: "+err.Error())
+		if err != nil || info == nil {
+			u.MsgUser(toUser, "failed to create channel: "+channelCmdErr(err, "empty channel response"))
 			return
 		}
 
@@ -2353,63 +2394,67 @@ func channelCmd(u *User, toUser *User, args []string, service string) {
 		u.MsgUser(toUser, "ID: "+info.ID)
 
 	case "info":
-		// Try to resolve it as a channel name first
-		channelID := br.GetChannelID(u.ctx, channelName, br.GetMe().TeamID)
-
-		// If that fails, assume the input is directly an ID
-		if channelID == "" {
-			channelID = channelName
-		}
-
-		info, err := br.GetChannel(u.ctx, channelID)
-		if err != nil {
-			u.MsgUser(toUser, "failed to get channel info: "+err.Error())
-			return
-		}
-
-		displayName := "#" + info.Name
-		if info.DM {
-			displayName = "DM (" + info.Name + ")"
-		}
-
-		u.MsgUser(toUser, fmt.Sprintf("--- Channel Info for %s ---", displayName))
-		u.MsgUser(toUser, "ID: "+info.ID)
-		u.MsgUser(toUser, "Name: "+info.Name)
-
-		isPrivate := "No"
-		if info.Private {
-			isPrivate = "Yes"
-		}
-
-		u.MsgUser(toUser, "Private: "+isPrivate)
-
-		isDM := "No"
-		if info.DM {
-			isDM = "Yes"
-		}
-
-		u.MsgUser(toUser, "Direct Message: "+isDM)
-
-		// Mattermost stores timestamps in milliseconds
-		if info.DeleteAt > 0 {
-			delTime := time.Unix(info.DeleteAt/1000, 0).Format(time.RFC1123)
-			u.MsgUser(toUser, "Status: Deleted at "+delTime)
-		} else {
-			u.MsgUser(toUser, "Status: Active")
-		}
-
-		if info.LastPostAt > 0 {
-			lastPost := time.Unix(info.LastPostAt/1000, 0).Format(time.RFC1123)
-			u.MsgUser(toUser, "Last Post At: "+lastPost)
-		} else {
-			u.MsgUser(toUser, "Last Post At: Never")
-		}
-
-		u.MsgUser(toUser, "---------------------------")
+		channelInfoCmd(u, br, toUser, channelName)
 
 	default:
 		showHelp()
 	}
+}
+
+func channelInfoCmd(u *User, br bridge.Bridger, toUser *User, channelName string) {
+	// Try to resolve it as a channel name first
+	channelID := br.GetChannelID(u.ctx, channelName, bridgeTeamID(br))
+
+	// If that fails, assume the input is directly an ID
+	if channelID == "" {
+		channelID = channelName
+	}
+
+	info, err := br.GetChannel(u.ctx, channelID)
+	if err != nil || info == nil {
+		u.MsgUser(toUser, "failed to get channel info: "+channelCmdErr(err, "channel not found"))
+		return
+	}
+
+	displayName := "#" + info.Name
+	if info.DM {
+		displayName = "DM (" + info.Name + ")"
+	}
+
+	u.MsgUser(toUser, fmt.Sprintf("--- Channel Info for %s ---", displayName))
+	u.MsgUser(toUser, "ID: "+info.ID)
+	u.MsgUser(toUser, "Name: "+info.Name)
+
+	isPrivate := "No"
+	if info.Private {
+		isPrivate = "Yes"
+	}
+
+	u.MsgUser(toUser, "Private: "+isPrivate)
+
+	isDM := "No"
+	if info.DM {
+		isDM = "Yes"
+	}
+
+	u.MsgUser(toUser, "Direct Message: "+isDM)
+
+	// Mattermost stores timestamps in milliseconds
+	if info.DeleteAt > 0 {
+		delTime := time.Unix(info.DeleteAt/1000, 0).Format(time.RFC1123)
+		u.MsgUser(toUser, "Status: Deleted at "+delTime)
+	} else {
+		u.MsgUser(toUser, "Status: Active")
+	}
+
+	if info.LastPostAt > 0 {
+		lastPost := time.Unix(info.LastPostAt/1000, 0).Format(time.RFC1123)
+		u.MsgUser(toUser, "Last Post At: "+lastPost)
+	} else {
+		u.MsgUser(toUser, "Last Post At: Never")
+	}
+
+	u.MsgUser(toUser, "---------------------------")
 }
 
 func (u *User) respondService(toUser *User, text string, service ...string) {

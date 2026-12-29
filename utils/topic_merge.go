@@ -928,8 +928,12 @@ func buildMergedTopic(spans []topicSpan, prefSpans, suffSpans int, midIRC string
 	return b.String()
 }
 
-// stripIRCFormatting removes IRC formatting/color control codes from s
+// StripIRCFormatting removes IRC formatting/color control codes from s
 // in a single pass without converting them to Markdown.
+func StripIRCFormatting(s string) string {
+	return stripIRCFormatting(s)
+}
+
 func stripIRCFormatting(s string) string {
 	if !strings.ContainsAny(s, "\x02\x03\x04\x0f\x11\x16\x1d\x1e\x1f") {
 		return s

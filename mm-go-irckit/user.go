@@ -15,6 +15,7 @@ import (
 
 	"github.com/42wim/matterircd/bridge"
 	"github.com/42wim/matterircd/config"
+	"github.com/42wim/matterircd/utils"
 	"github.com/sirupsen/logrus"
 	"github.com/sorcix/irc"
 )
@@ -2058,13 +2059,14 @@ func unwrapIncomingCommand(msg *irc.Message) (string, []string) {
 }
 
 func isLoginToken(s string) bool {
-	trimmed := strings.Trim(strings.TrimSpace(s), `"'`)
+	cleaned := utils.StripIRCFormatting(s)
+	trimmed := strings.Trim(strings.TrimSpace(cleaned), `"'`)
 
 	return strings.EqualFold(trimmed, "login")
 }
 
 func isSensitiveServiceTrailing(trailing string) bool {
-	fields := strings.Fields(trailing)
+	fields := strings.Fields(utils.StripIRCFormatting(trailing))
 
 	return len(fields) > 0 && isLoginToken(fields[0])
 }
