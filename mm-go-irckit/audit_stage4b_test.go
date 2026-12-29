@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -859,8 +860,9 @@ func registerBlockingTestCommand(s *server, release <-chan struct{}) (*atomic.In
 
 	allActive := make(chan struct{})
 
-	isolated := make(commands, 2)
+	isolated := make(commands, 3)
 	isolated.Add(Handler{Command: irc.QUIT, Call: CmdQuit})
+	isolated.Add(Handler{Command: irc.PING, Call: CmdPing})
 	isolated.Add(Handler{
 		Command: "BLOCKTEST",
 		Call: func(_ Server, u *User, _ *irc.Message) error {
@@ -895,6 +897,13 @@ func registerBlockingTestCommand(s *server, release <-chan struct{}) (*atomic.In
 	return &active, &maxActive, allActive
 }
 
+func recordConnContains(rc *recordNetConn, sub string) bool {
+	rc.mu.Lock()
+	defer rc.mu.Unlock()
+
+	return strings.Contains(rc.buf.String(), sub)
+}
+
 func TestServerHandleBoundsNonQuitCommands(t *testing.T) {
 	t.Parallel()
 
@@ -906,7 +915,8 @@ func TestServerHandleBoundsNonQuitCommands(t *testing.T) {
 	release := make(chan struct{})
 	active, maxActive, allActive := registerBlockingTestCommand(s, release)
 
-	u := NewUser(newConn(&recordNetConn{}))
+	rc := &recordNetConn{}
+	u := NewUser(newConn(rc))
 	u.Nick = "alice"
 	u.User = "alice"
 	u.Srv = s
@@ -931,36 +941,35 @@ func TestServerHandleBoundsNonQuitCommands(t *testing.T) {
 		t.Fatalf("expected %d concurrent commands, got %d", maxConcurrentCommands, active.Load())
 	}
 
-	// Sending a 33rd non-QUIT message must block waiting for a cmdSem slot
-	// (so a 34th message cannot be accepted from unbuffered DecodeCh yet).
-	u.DecodeCh <- &irc.Message{Command: "BLOCKTEST"}
+	// Fill the bounded queue without blocking DecodeCh; active workers must stay capped.
+	for range maxQueuedCommands {
+		u.DecodeCh <- &irc.Message{Command: "BLOCKTEST"}
+	}
 
-	sent34 := make(chan struct{})
+	// One more command past maxConcurrentCommands + maxQueuedCommands must be
+	// rejected immediately without blocking DecodeCh.
+	overflowSent := make(chan struct{})
 
 	go func() {
 		u.DecodeCh <- &irc.Message{Command: "BLOCKTEST"}
 
-		close(sent34)
+		close(overflowSent)
 	}()
 
 	select {
-	case <-sent34:
+	case <-overflowSent:
+	case <-time.After(2 * time.Second):
 		close(release)
 		close(u.DecodeCh)
-		t.Fatal("expected handle() to pause on saturated cmdSem before reading 34th command")
-	case <-time.After(50 * time.Millisecond):
+		t.Fatal("overflow command blocked DecodeCh instead of failing fast")
 	}
 
+	assert.Eventually(t, func() bool {
+		return recordConnContains(rc, "too many commands in flight, please wait")
+	}, time.Second, 5*time.Millisecond, "expected overflow notice when command queue is saturated")
 	assert.Equal(t, int32(maxConcurrentCommands), maxActive.Load(), "command concurrency must stay bounded to maxConcurrentCommands")
 
 	close(release)
-
-	select {
-	case <-sent34:
-	case <-time.After(2 * time.Second):
-		t.Fatal("34th command did not unblock after cmdSem released")
-	}
-
 	close(u.DecodeCh)
 
 	select {
@@ -968,9 +977,11 @@ func TestServerHandleBoundsNonQuitCommands(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("server.handle did not exit cleanly after DecodeCh closed")
 	}
+
+	assert.Equal(t, int32(maxConcurrentCommands), maxActive.Load(), "command concurrency must remain bounded to maxConcurrentCommands")
 }
 
-func TestServerHandleAllowsQuitBypassWhenSaturated(t *testing.T) {
+func TestServerHandleAllowsQuitAndPingBypassWhenSaturated(t *testing.T) {
 	t.Parallel()
 
 	s, ok := NewServer("matterircd").(*server)
@@ -981,7 +992,8 @@ func TestServerHandleAllowsQuitBypassWhenSaturated(t *testing.T) {
 	neverRelease := make(chan struct{})
 	active, maxActive, allActive := registerBlockingTestCommand(s, neverRelease)
 
-	u := NewUser(newConn(&recordNetConn{}))
+	rc := &recordNetConn{}
+	u := NewUser(newConn(rc))
 	u.Nick = "alice"
 	u.User = "alice"
 	u.Srv = s
@@ -994,8 +1006,8 @@ func TestServerHandleAllowsQuitBypassWhenSaturated(t *testing.T) {
 		s.handle(u)
 	}()
 
-	// Saturate all maxConcurrentCommands slots.
-	for range maxConcurrentCommands {
+	// Saturate all 32 workers AND queue 10 additional commands behind them.
+	for range maxConcurrentCommands + 10 {
 		u.DecodeCh <- &irc.Message{Command: "BLOCKTEST"}
 	}
 
@@ -1007,17 +1019,23 @@ func TestServerHandleAllowsQuitBypassWhenSaturated(t *testing.T) {
 		t.Fatalf("expected %d concurrent commands, got %d", maxConcurrentCommands, active.Load())
 	}
 
-	// QUIT must bypass cmdSem even while all 32 slots are occupied, cancel u.ctx,
-	// unblock all active handlers, and let handle() return cleanly.
+	// PING must bypass the saturated queue and reply PONG immediately.
+	u.DecodeCh <- &irc.Message{Command: irc.PING, Params: []string{"keepalive-1"}}
+
+	assert.Eventually(t, func() bool {
+		return recordConnContains(rc, "PONG matterircd :keepalive-1")
+	}, time.Second, 5*time.Millisecond, "PING must bypass saturated command queue")
+
+	// QUIT arriving behind queued non-QUIT commands must still bypass the queue,
+	// cancel u.ctx, unblock all active handlers, and let handle() return cleanly.
 	u.DecodeCh <- &irc.Message{Command: irc.QUIT, Trailing: "bye"}
 
-	// Wait for Quit to cancel u.ctx, then close DecodeCh as Decode() does on socket close.
 	select {
 	case <-u.ctx.Done():
 	case <-time.After(2 * time.Second):
 		u.cancel()
 		close(u.DecodeCh)
-		t.Fatal("QUIT did not bypass saturated cmdSem")
+		t.Fatal("QUIT did not bypass saturated worker queue")
 	}
 
 	close(u.DecodeCh)
@@ -1029,4 +1047,307 @@ func TestServerHandleAllowsQuitBypassWhenSaturated(t *testing.T) {
 	}
 
 	assert.Equal(t, int32(maxConcurrentCommands), maxActive.Load(), "command concurrency must stay bounded to maxConcurrentCommands")
+}
+
+type stage4bScriptedConn struct {
+	mu      sync.Mutex
+	inCh    chan *irc.Message
+	outBuf  []string
+	closed  atomic.Bool
+	closeCh chan struct{}
+}
+
+func (c *stage4bScriptedConn) Close() error {
+	if c.closed.CompareAndSwap(false, true) {
+		close(c.closeCh)
+	}
+
+	return nil
+}
+
+func (c *stage4bScriptedConn) Decode() (*irc.Message, error) {
+	select {
+	case msg, ok := <-c.inCh:
+		if !ok {
+			return nil, io.EOF
+		}
+
+		return msg, nil
+	case <-c.closeCh:
+		return nil, io.EOF
+	}
+}
+
+func (c *stage4bScriptedConn) Encode(msg *irc.Message) error {
+	c.mu.Lock()
+	c.outBuf = append(c.outBuf, msg.String())
+	c.mu.Unlock()
+
+	return nil
+}
+
+func (c *stage4bScriptedConn) hasOutput(substr string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	for _, line := range c.outBuf {
+		if strings.Contains(line, substr) {
+			return true
+		}
+	}
+
+	return false
+}
+
+func (c *stage4bScriptedConn) SetWriteDeadline(_ time.Time) error { return nil }
+
+func (c *stage4bScriptedConn) ResolveHost() string { return testResolveHost }
+
+func TestServerHandleDecodeEOFNotBlockedWhenSaturated(t *testing.T) {
+	t.Parallel()
+
+	s, ok := NewServer("matterircd").(*server)
+	if !ok {
+		t.Fatal("expected *server")
+	}
+
+	neverRelease := make(chan struct{})
+	active, _, allActive := registerBlockingTestCommand(s, neverRelease)
+
+	conn := &stage4bScriptedConn{
+		inCh:    make(chan *irc.Message, maxConcurrentCommands+8),
+		closeCh: make(chan struct{}),
+	}
+
+	cfgUser, _ := newTestUserBridge(t, "", &replayTestBridge{protocol: serviceMattermost})
+
+	u := NewUser(conn)
+	u.Nick = "alice"
+	u.User = "alice"
+	u.Srv = s
+	u.cfg = cfgUser.cfg
+
+	decodeDone := make(chan struct{})
+	handleDone := make(chan struct{})
+
+	go func() {
+		defer close(decodeDone)
+
+		u.Decode()
+	}()
+
+	go func() {
+		defer close(handleDone)
+
+		s.handle(u)
+	}()
+
+	// Send 34 direct non-PRIVMSG commands (32 active + 2 queued) and a PING,
+	// then close the simulated socket (io.EOF). Decode() must never block in
+	// sendDirect and must trigger Quit + clean teardown promptly.
+	for range maxConcurrentCommands + 2 {
+		conn.inCh <- &irc.Message{Command: "BLOCKTEST"}
+	}
+
+	select {
+	case <-allActive:
+	case <-time.After(2 * time.Second):
+		u.cancel()
+		close(conn.inCh)
+		t.Fatalf("expected %d active commands, got %d", maxConcurrentCommands, active.Load())
+	}
+
+	conn.inCh <- &irc.Message{Command: irc.PING, Params: []string{"eof-check"}}
+
+	assert.Eventually(t, func() bool {
+		return conn.hasOutput("PONG matterircd :eof-check")
+	}, time.Second, 5*time.Millisecond, "expected PONG while workers are saturated")
+
+	close(conn.inCh)
+
+	select {
+	case <-decodeDone:
+	case <-time.After(2 * time.Second):
+		u.cancel()
+		t.Fatal("u.Decode did not observe EOF when worker pool was saturated")
+	}
+
+	select {
+	case <-handleDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("server.handle did not exit after Decode observed EOF")
+	}
+}
+
+func TestRepliedListCancelsAndIsolatesAcrossBridgeSwitch(t *testing.T) {
+	t.Parallel()
+
+	brA := &stage4bBlockingBridge{
+		replayTestBridge: &replayTestBridge{protocol: serviceMattermost},
+		entered:          make(chan struct{}),
+		release:          make(chan struct{}),
+		returnAfterWait:  true,
+		channelResult:    &bridge.ChannelInfo{ID: "ch-a", Name: "secret-a"},
+	}
+	brB := &replayTestBridge{protocol: serviceMatrix}
+
+	u, rc := newRecordingTestUserBridge(t, "[mattermost]\nHighlightRepliedThreads = \"on\"\n", brA.replayTestBridge)
+	u.eventLoopMutex.Lock()
+	u.setBridgeLocked(brA)
+	u.beginBridgeSessionLocked()
+	u.eventLoopMutex.Unlock()
+
+	u.addRepliedThread("ch-a", "thread-secret")
+
+	svc := newStage4bServiceUser()
+	u.Srv.Add(svc)
+	rc.take()
+
+	done := make(chan struct{})
+
+	go func() {
+		defer close(done)
+
+		u.repliedList(svc, "")
+	}()
+
+	<-brA.entered
+
+	u.stopSyncWorkers()
+	u.eventLoopMutex.Lock()
+	u.setBridgeLocked(brB)
+	u.beginBridgeSessionLocked()
+	u.eventLoopMutex.Unlock()
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("repliedList did not return promptly after session switch")
+	}
+
+	assert.True(t, brA.ctxCanceled.Load(), "expected GetChannel context to cancel on session switch")
+	assert.Empty(t, rc.take(), "stale repliedList must not emit Bridge A threads into Bridge B")
+}
+
+type stage4bStaleLookupBridge struct {
+	*replayTestBridge
+
+	entered     chan struct{}
+	enteredOnce sync.Once
+	ctxCanceled atomic.Bool
+}
+
+func (b *stage4bStaleLookupBridge) GetChannelName(ctx context.Context, _ string) string {
+	b.enteredOnce.Do(func() {
+		close(b.entered)
+	})
+	<-ctx.Done()
+	b.ctxCanceled.Store(true)
+
+	return ""
+}
+
+func (b *stage4bStaleLookupBridge) GetDMChannelID(ctx context.Context, _ string) string {
+	b.enteredOnce.Do(func() {
+		close(b.entered)
+	})
+	<-ctx.Done()
+	b.ctxCanceled.Store(true)
+
+	return "dm-stale"
+}
+
+func (b *stage4bStaleLookupBridge) GetChannelID(_ context.Context, _, _ string) string {
+	return ""
+}
+
+func TestHandleChannelTopicEventStopsWhenSessionStale(t *testing.T) {
+	t.Parallel()
+
+	brA := &stage4bStaleLookupBridge{
+		replayTestBridge: &replayTestBridge{protocol: serviceMattermost},
+		entered:          make(chan struct{}),
+	}
+	brB := &replayTestBridge{protocol: serviceMatrix}
+
+	u, rc := newRecordingTestUserBridge(t, "", brA.replayTestBridge)
+	u.eventLoopMutex.Lock()
+	u.setBridgeLocked(brA)
+	u.beginBridgeSessionLocked()
+	u.eventLoopMutex.Unlock()
+	rc.take()
+
+	done := make(chan struct{})
+
+	go func() {
+		defer close(done)
+
+		u.handleChannelTopicEvent(0, &bridge.ChannelTopicEvent{
+			ChannelID: "ch-topic",
+			UserID:    u.getUser(),
+			Text:      "stale topic",
+		})
+	}()
+
+	<-brA.entered
+
+	u.stopSyncWorkers()
+	u.eventLoopMutex.Lock()
+	u.setBridgeLocked(brB)
+	u.beginBridgeSessionLocked()
+	u.eventLoopMutex.Unlock()
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("handleChannelTopicEvent did not exit after session switch")
+	}
+
+	assert.True(t, brA.ctxCanceled.Load(), "expected topic lookup context to cancel on session switch")
+
+	_, exists := u.Srv.HasChannel("ch-topic")
+	assert.False(t, exists, "stale handleChannelTopicEvent must not create or mutate a phantom channel")
+	assert.Empty(t, rc.take(), "stale handleChannelTopicEvent must emit zero output")
+}
+
+func TestRecordSentIDsSkipsWhenSessionStale(t *testing.T) {
+	t.Parallel()
+
+	brA := &stage4bStaleLookupBridge{
+		replayTestBridge: &replayTestBridge{protocol: serviceMattermost},
+		entered:          make(chan struct{}),
+	}
+	brB := &replayTestBridge{protocol: serviceMatrix}
+
+	u, _ := newRecordingTestUserBridge(t, "", brA.replayTestBridge)
+	u.eventLoopMutex.Lock()
+	u.setBridgeLocked(brA)
+	u.beginBridgeSessionLocked()
+	ctx := u.sessionCtx
+	u.eventLoopMutex.Unlock()
+
+	done := make(chan struct{})
+
+	go func() {
+		defer close(done)
+
+		u.recordSentIDs(ctx, brA, "u-bob", "msg-stale-a", "parent-stale-a", true)
+	}()
+
+	<-brA.entered
+
+	u.stopSyncWorkers()
+	u.eventLoopMutex.Lock()
+	u.setBridgeLocked(brB)
+	u.beginBridgeSessionLocked()
+	u.eventLoopMutex.Unlock()
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("recordSentIDs did not return after session switch")
+	}
+
+	assert.True(t, brA.ctxCanceled.Load(), "expected GetDMChannelID context to cancel on session switch")
+	assert.Empty(t, u.lookupExactShortID("dm-stale", "msg-stale-a"), "stale recordSentIDs must not pollute new session shortIDs")
 }

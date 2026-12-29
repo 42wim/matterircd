@@ -122,29 +122,35 @@ type userSession struct {
 	clientHost          string
 	clientReal          string
 
-	serviceWg      sync.WaitGroup
-	serviceSemOnce sync.Once
-	serviceCmdSem  chan struct{}
+	serviceWg         sync.WaitGroup
+	serviceSemOnce    sync.Once
+	serviceCmdSem     chan struct{}
+	serviceControlSem chan struct{}
 }
 
 const (
 	maxConcurrentServiceCommands = 8
+	maxConcurrentControlCommands = 4
 	serviceCmdLogin              = "login"
 	serviceCmdLogout             = "logout"
 )
 
-func (u *User) serviceSemaphore() chan struct{} {
+func (u *User) serviceSemaphores() (chan struct{}, chan struct{}) {
 	if u == nil || u.userSession == nil {
-		return nil
+		return nil, nil
 	}
 
 	u.serviceSemOnce.Do(func() {
 		if u.serviceCmdSem == nil {
 			u.serviceCmdSem = make(chan struct{}, maxConcurrentServiceCommands)
 		}
+
+		if u.serviceControlSem == nil {
+			u.serviceControlSem = make(chan struct{}, maxConcurrentControlCommands)
+		}
 	})
 
-	return u.serviceCmdSem
+	return u.serviceCmdSem, u.serviceControlSem
 }
 
 func isControlServiceCommand(raw string) bool {
@@ -173,10 +179,14 @@ func (u *User) startServiceCommand(service string, toUser *User, rawTrailing str
 		return
 	}
 
-	isControl := isControlServiceCommand(rawTrailing)
-	sem := u.serviceSemaphore()
+	cmdSem, controlSem := u.serviceSemaphores()
 
-	if !isControl && sem != nil {
+	sem := cmdSem
+	if isControlServiceCommand(rawTrailing) {
+		sem = controlSem
+	}
+
+	if sem != nil {
 		select {
 		case sem <- struct{}{}:
 		default:
@@ -186,7 +196,7 @@ func (u *User) startServiceCommand(service string, toUser *User, rawTrailing str
 	}
 
 	u.serviceWg.Go(func() {
-		if !isControl && sem != nil {
+		if sem != nil {
 			defer func() { <-sem }()
 		}
 
