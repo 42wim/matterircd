@@ -33,6 +33,8 @@ func decodeJSONArray[T any](r io.Reader, fn func(*T)) (int, error) {
 	}
 
 	if tok == nil {
+		_, _ = io.Copy(io.Discard, io.LimitReader(r, maxDrainBytes))
+
 		return 0, nil
 	}
 

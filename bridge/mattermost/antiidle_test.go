@@ -102,7 +102,10 @@ func newConnectedMattermost(t *testing.T, httpHandler http.Handler) (*Mattermost
 	mc.WsClient = wsClient
 	mc.WsConnected = true
 
-	return &Mattermost{mc: mc}, wsReqs
+	m := &Mattermost{mc: mc}
+	m.connected.Store(true)
+
+	return m, wsReqs
 }
 
 func TestRefreshActivityNilClient(t *testing.T) {

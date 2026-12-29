@@ -40,18 +40,34 @@ type lastSentEntry struct {
 }
 
 type Mattermost struct {
-	mc          *matterclient.Client
-	credentials bridge.Credentials
-	quitChan    []chan struct{}
-	eventChan   chan *bridge.Event
-	connected   atomic.Bool
-	authExpired atomic.Bool
-	usersReady  atomic.Bool
-	instanceTag string
+	mc               *matterclient.Client
+	credentials      bridge.Credentials
+	quitChan         []chan struct{}
+	eventChan        chan *bridge.Event
+	connected        atomic.Bool
+	authExpired      atomic.Bool
+	loggedOut        atomic.Bool
+	initialLoginDone atomic.Bool
+	authNotified     atomic.Bool
+	usersReady       atomic.Bool
+	instanceTag      string
+
+	startupMu             sync.Mutex
+	preLoginDisconnected  bool
+	initialConnectPending bool
+
+	authErrMu      sync.Mutex
+	authExpiredErr error
+
+	reconnectMu sync.Mutex
+
+	workerMu sync.Mutex
+	wg       sync.WaitGroup
 
 	// done is closed on logout. Nobody reads eventChan anymore after that, so it
 	// releases everything that is still trying to hand over an event.
 	done       chan struct{}
+	doneOnce   sync.Once
 	logoutOnce sync.Once
 
 	// unregisterReloadHook removes the hook that New registered on the config.
@@ -70,7 +86,8 @@ type Mattermost struct {
 	bannerMu       sync.Mutex
 	lastBannerText string
 
-	lastTypingSent sync.Map
+	typingMu       sync.Mutex
+	lastTypingSent *lru.Cache[string, int64]
 
 	channelOrder channelOrderer
 }
@@ -700,7 +717,7 @@ func (m *Mattermost) FormatterConfig() *config.FormatterConfig {
 }
 
 func (m *Mattermost) Connected() bool {
-	return m.connected.Load() && !m.authExpired.Load()
+	return !m.loggedOut.Load() && m.connected.Load() && !m.authExpired.Load() && m.mc != nil && m.mc.Connected()
 }
 
 // UsersReady implements bridge.AsyncUserLoader.
@@ -709,11 +726,129 @@ func (m *Mattermost) UsersReady() bool {
 }
 
 func (m *Mattermost) onUsersLoaded() {
+	if m.loggedOut.Load() || m.authExpired.Load() {
+		return
+	}
+
 	m.usersReady.Store(true)
 	m.sendEvent(&bridge.Event{
 		Type: "users_loaded",
 		Data: &bridge.UsersLoadedEvent{},
 	})
+}
+
+func (m *Mattermost) enterWorker() bool {
+	m.workerMu.Lock()
+	if m.loggedOut.Load() {
+		m.workerMu.Unlock()
+
+		return false
+	}
+
+	m.wg.Add(1)
+	m.workerMu.Unlock()
+
+	return true
+}
+
+func (m *Mattermost) goTracked(fn func()) bool {
+	if !m.enterWorker() {
+		return false
+	}
+
+	go func() {
+		defer m.wg.Done()
+
+		fn()
+	}()
+
+	return true
+}
+
+func (m *Mattermost) storeAuthExpiredErr(err error) {
+	if err == nil {
+		return
+	}
+
+	m.authErrMu.Lock()
+	if m.authExpiredErr == nil {
+		m.authExpiredErr = err
+	}
+	m.authErrMu.Unlock()
+}
+
+func (m *Mattermost) storedAuthExpiredErr() error {
+	m.authErrMu.Lock()
+	err := m.authExpiredErr
+	m.authErrMu.Unlock()
+
+	if err == nil {
+		return bridge.WrapAuthExpired(matterclient.ErrAuthExpired)
+	}
+
+	return err
+}
+
+func (m *Mattermost) runOnWsConnect(wsCtx context.Context, onWsConnect func()) {
+	if onWsConnect == nil {
+		return
+	}
+
+	m.reconnectMu.Lock()
+	defer m.reconnectMu.Unlock()
+
+	if m.loggedOut.Load() || m.authExpired.Load() || (wsCtx != nil && wsCtx.Err() != nil) {
+		return
+	}
+
+	onWsConnect()
+}
+
+func (m *Mattermost) notifyAuthExpired(onWsDisconnect func(error), err error) {
+	if m.loggedOut.Load() || onWsDisconnect == nil {
+		return
+	}
+
+	if !m.authNotified.CompareAndSwap(false, true) {
+		return
+	}
+
+	onWsDisconnect(err)
+}
+
+func (m *Mattermost) closeDone() {
+	m.doneOnce.Do(func() {
+		if m.done != nil {
+			close(m.done)
+		}
+	})
+}
+
+func (m *Mattermost) abortStartup(wsCancel context.CancelFunc, mc *matterclient.Client) {
+	m.workerMu.Lock()
+	m.loggedOut.Store(true)
+	m.workerMu.Unlock()
+
+	m.connected.Store(false)
+	m.usersReady.Store(false)
+
+	m.closeDone()
+
+	if wsCancel != nil {
+		wsCancel()
+	}
+
+	for _, c := range m.quitChan {
+		close(c)
+	}
+
+	m.quitChan = nil
+
+	if mc != nil {
+		mc.CloseLocal()
+	}
+
+	m.wg.Wait()
 }
 
 func (m *Mattermost) GetLastSentMsgs() []string {
@@ -781,6 +916,23 @@ func applyMattermostLogLevels(ourlog *logrus.Logger, mc *matterclient.Client, rc
 	bridge.ApplyClientLogLevels(logger, "matterclient", mc, rc, &rc.Mattermost.SharedConfig)
 }
 
+func applyMattermostRuntimeConfig(ourlog *logrus.Logger, mc *matterclient.Client, rc *config.RuntimeConfig) {
+	applyMattermostLogLevels(ourlog, mc, rc)
+
+	if mc == nil || rc == nil {
+		return
+	}
+
+	mc.SetForceSyncOnReconnect(rc.Mattermost.ForceSyncOnReconnect)
+
+	cutoff := rc.Mattermost.HeavySyncThreshold
+	if cutoff == 0 {
+		cutoff = 15 * time.Minute
+	}
+
+	mc.SetCacheClearCutoff(cutoff)
+}
+
 func New(ctx context.Context, cfg *config.Config, cred bridge.Credentials, eventChan chan *bridge.Event, onWsConnect func(), onWsDisconnect func(error)) (bridge.Bridger, *matterclient.Client, error) {
 	rc := cfg.Current()
 
@@ -819,6 +971,7 @@ func New(ctx context.Context, cfg *config.Config, cred bridge.Credentials, event
 	m.dmChannelCache, _ = lru.New[string, string](128)
 	m.msgParentCache, _ = lru.New[string, CachedPost](128)
 	m.msgLastSentCache, _ = lru.New[string, lastSentEntry](128)
+	m.lastTypingSent, _ = lru.New[string, int64](256)
 
 	mc, err := m.loginToMattermost(ctx, ourlog, onWsConnect, onWsDisconnect)
 	if err != nil {
@@ -828,7 +981,7 @@ func New(ctx context.Context, cfg *config.Config, cred bridge.Credentials, event
 	// Register hook to update live on reloads. The hook keeps this client alive for as
 	// long as it is registered, so Logout has to remove it again.
 	m.unregisterReloadHook = cfg.RegisterReloadHook(func(newRC *config.RuntimeConfig) {
-		applyMattermostLogLevels(ourlog, mc, newRC)
+		applyMattermostRuntimeConfig(ourlog, mc, newRC)
 	})
 
 	return m, mc, nil
@@ -947,8 +1100,68 @@ func (m *Mattermost) Ping(ctx context.Context, proto ...string) error {
 	}
 }
 
-//nolint:funlen,gocyclo
+func (m *Mattermost) resolveTypingTarget(channelName string, preferNickname bool) (string, string) {
+	if pID, ok := strings.CutPrefix(channelName, "@@"); ok {
+		if !model.IsValidId(pID) {
+			return "", ""
+		}
+
+		post := m.mc.GetCachedPost(pID)
+		if post == nil || post.ChannelId == "" {
+			return "", ""
+		}
+
+		parentID := pID
+		if post.RootId != "" {
+			parentID = post.RootId
+		}
+
+		return post.ChannelId, parentID
+	}
+
+	isChannel := strings.HasPrefix(channelName, "#")
+	lookupName := strings.TrimPrefix(channelName, "#")
+
+	if teamName, chName, hasSlash := strings.Cut(lookupName, "/"); hasSlash {
+		team := m.mc.GetCachedTeamByName(teamName)
+		if team == nil {
+			return "", ""
+		}
+
+		return m.mc.GetCachedChannelID(chName, team.Id), ""
+	}
+
+	if isChannel {
+		return m.mc.GetCachedChannelID(lookupName, m.mainTeamID()), ""
+	}
+
+	// Bare IRC targets are direct messages: resolve cached DMs directly so a
+	// same-named public channel (#<nick>) can never hijack DM typing indicators.
+	return m.mc.GetCachedDirectChannelIDByNick(lookupName, preferNickname), ""
+}
+
+func (m *Mattermost) allowTypingSend(channelID string, now int64) bool {
+	m.typingMu.Lock()
+	defer m.typingMu.Unlock()
+
+	if m.lastTypingSent == nil {
+		m.lastTypingSent, _ = lru.New[string, int64](256)
+	}
+
+	if last, ok := m.lastTypingSent.Get(channelID); ok && now-last < 4 {
+		return false
+	}
+
+	m.lastTypingSent.Add(channelID, now)
+
+	return true
+}
+
 func (m *Mattermost) SendTyping(ctx context.Context, channelName string) {
+	if m.mc == nil || !m.Connected() || m.cfg == nil {
+		return
+	}
+
 	rc := m.cfg.Current()
 	if !rc.EnableTyping || rc.DisableSendTyping {
 		return
@@ -958,80 +1171,85 @@ func (m *Mattermost) SendTyping(ctx context.Context, channelName string) {
 		return
 	}
 
-	lastVal, ok := m.lastTypingSent.Load(channelName)
-	if !ok {
-		lastVal, _ = m.lastTypingSent.LoadOrStore(channelName, new(atomic.Int64))
-	}
-
-	lastPtr, ok := lastVal.(*atomic.Int64)
-	if !ok {
-		return
-	}
-
-	now := time.Now().Unix()
-	last := lastPtr.Load()
-
-	if now-last < 4 {
-		return
-	}
-
-	if !lastPtr.CompareAndSwap(last, now) {
-		return
-	}
-
-	if pID, ok := strings.CutPrefix(channelName, "@@"); ok {
-		if !model.IsValidId(pID) {
-			return
-		}
-
-		post, err := m.mc.GetPost(ctx, pID)
-		if err != nil || post == nil {
-			return
-		}
-
-		parentID := pID
-		if post.RootId != "" {
-			parentID = post.RootId
-		}
-
-		logger.Tracef("Sending +typing: %s (%s, parent: %s)", channelName, post.ChannelId, parentID)
-
-		_ = m.mc.WsSendTypingContext(ctx, post.ChannelId, parentID)
-
-		return
-	}
-
-	isChannel := strings.HasPrefix(channelName, "#")
-	lookupName := strings.TrimPrefix(channelName, "#")
-
-	teamID := ""
-
-	if teamName, chName, ok := strings.Cut(lookupName, "/"); ok {
-		team := m.mc.GetCachedTeamByName(teamName)
-		if team == nil {
-			return
-		}
-
-		teamID = team.Id
-		lookupName = chName
-	}
-
-	if teamID == "" {
-		teamID = m.mainTeamID()
-	}
-
-	channelID := m.mc.GetCachedChannelID(lookupName, teamID)
-	if channelID == "" && !isChannel {
-		channelID = m.mc.GetCachedDirectChannelID(lookupName)
-	}
-
+	channelID, parentID := m.resolveTypingTarget(channelName, rc.Mattermost.PreferNickname)
 	if channelID == "" {
 		return
 	}
 
-	logger.Tracef("Sending +typing: %s (%s)", channelName, channelID)
+	if !m.allowTypingSend(channelID, time.Now().Unix()) {
+		return
+	}
 
-	_ = m.mc.WsSendTypingContext(ctx, channelID, "")
+	if parentID != "" {
+		logger.Tracef("Sending +typing: %s (%s, parent: %s)", channelName, channelID, parentID)
+	} else {
+		logger.Tracef("Sending +typing: %s (%s)", channelName, channelID)
+	}
+
+	_ = m.mc.WsSendTypingContext(ctx, channelID, parentID)
+}
+
+func (m *Mattermost) handleWsConnectCallback(wsCtx context.Context, onWsConnect func()) {
+	if m.loggedOut.Load() || m.authExpired.Load() || wsCtx.Err() != nil {
+		return
+	}
+
+	m.startupMu.Lock()
+	if !m.initialLoginDone.Load() {
+		m.preLoginDisconnected = false
+		m.initialConnectPending = true
+		m.startupMu.Unlock()
+
+		return
+	}
+	m.startupMu.Unlock()
+
+	if m.loggedOut.Load() || m.authExpired.Load() || wsCtx.Err() != nil {
+		return
+	}
+
+	m.connected.Store(true)
+	m.runOnWsConnect(wsCtx, onWsConnect)
+}
+
+func (m *Mattermost) handleWsDisconnectCallback(onWsDisconnect func(error), err error) {
+	if m.loggedOut.Load() {
+		return
+	}
+
+	m.connected.Store(false)
+
+	if errors.Is(err, matterclient.ErrAuthExpired) {
+		wrapped := bridge.WrapAuthExpired(err)
+		m.storeAuthExpiredErr(wrapped)
+		m.authExpired.Store(true)
+
+		m.startupMu.Lock()
+		ready := m.initialLoginDone.Load()
+		m.startupMu.Unlock()
+
+		if !ready {
+			return
+		}
+
+		m.notifyAuthExpired(onWsDisconnect, wrapped)
+
+		return
+	}
+
+	m.startupMu.Lock()
+	if !m.initialLoginDone.Load() {
+		m.preLoginDisconnected = true
+		m.initialConnectPending = false
+		m.startupMu.Unlock()
+
+		return
+	}
+	m.startupMu.Unlock()
+
+	if onWsDisconnect != nil {
+		onWsDisconnect(err)
+	}
 }
 
 //nolint:funlen
@@ -1047,13 +1265,7 @@ func (m *Mattermost) loginToMattermost(ctx context.Context, ourlog *logrus.Logge
 
 	// Anti-idle is handled across all bridges in mm-go-irckit via SetStatus.
 	mc.AntiIdle = false
-	mc.ForceSyncOnReconnect = rc.Mattermost.ForceSyncOnReconnect
 	mc.UserAgent = config.UserAgent
-
-	mc.CacheClearCutoff = rc.Mattermost.HeavySyncThreshold
-	if mc.CacheClearCutoff == 0 {
-		mc.CacheClearCutoff = 15 * time.Minute
-	}
 
 	// Bind m.mc, m.wsCtx, and mc.Ctx before registering callbacks or starting Login()
 	// so callbacks (OnChannelNameResolved, OnWsConnect) and workers never race on them.
@@ -1064,25 +1276,10 @@ func (m *Mattermost) loginToMattermost(ctx context.Context, ourlog *logrus.Logge
 	mc.Ctx = wsCtx
 	mc.OnChannelNameResolved = m.onChannelNameResolved
 	mc.OnWsConnect = func() {
-		if wsCtx.Err() == nil && !m.authExpired.Load() {
-			m.connected.Store(true)
-		}
-
-		if onWsConnect != nil {
-			onWsConnect()
-		}
+		m.handleWsConnectCallback(wsCtx, onWsConnect)
 	}
 	mc.OnWsDisconnect = func(err error) {
-		if errors.Is(err, matterclient.ErrAuthExpired) {
-			m.authExpired.Store(true)
-			m.connected.Store(false)
-
-			err = bridge.WrapAuthExpired(err)
-		}
-
-		if onWsDisconnect != nil {
-			onWsDisconnect(err)
-		}
+		m.handleWsDisconnectCallback(onWsDisconnect, err)
 	}
 	mc.AsyncUserPrefetch = true
 	mc.OnUsersLoaded = m.onUsersLoaded
@@ -1093,7 +1290,7 @@ func (m *Mattermost) loginToMattermost(ctx context.Context, ourlog *logrus.Logge
 		mc.Timeout = 10
 	}
 
-	applyMattermostLogLevels(ourlog, mc, rc)
+	applyMattermostRuntimeConfig(ourlog, mc, rc)
 
 	mc.SkipTLSVerify = rc.Mattermost.SkipTLSVerify
 
@@ -1101,16 +1298,46 @@ func (m *Mattermost) loginToMattermost(ctx context.Context, ourlog *logrus.Logge
 
 	err := mc.Login(wsCtx)
 	if err != nil {
-		wsCancel()
+		if errors.Is(err, matterclient.ErrAuthExpired) {
+			err = bridge.WrapAuthExpired(err)
+			m.storeAuthExpiredErr(err)
+			m.authExpired.Store(true)
+		} else if m.authExpired.Load() {
+			err = m.storedAuthExpiredErr()
+		}
+
+		m.abortStartup(wsCancel, mc)
 		logger.Error("login failed: ", err)
 
 		return nil, err
 	}
 
+	if m.authExpired.Load() {
+		authErr := m.storedAuthExpiredErr()
+		m.abortStartup(wsCancel, mc)
+
+		return nil, authErr
+	}
+
+	if wsCtx.Err() != nil {
+		m.abortStartup(wsCancel, mc)
+
+		return nil, wsCtx.Err()
+	}
+
 	logger.Info("login succeeded")
 
-	m.connected.Store(true)
+	m.startWsWorkers()
 
+	err = m.finishLoginStartup(wsCtx, wsCancel, mc, onWsConnect)
+	if err != nil {
+		return nil, err
+	}
+
+	return mc, nil
+}
+
+func (m *Mattermost) startWsWorkers() {
 	quitChan := make(chan struct{})
 	m.quitChan = append(m.quitChan, quitChan)
 
@@ -1118,8 +1345,9 @@ func (m *Mattermost) loginToMattermost(ctx context.Context, ourlog *logrus.Logge
 
 	// Single dispatcher reads MessageChan in FIFO WebSocket order and assigns
 	// per-channel commit turns before fanning out to the 10-worker pool.
-	//nolint:contextcheck
-	go m.dispatchWsMessages(m.wsCtx, quitChan, workChan)
+	m.goTracked(func() {
+		m.dispatchWsMessages(m.wsCtx, quitChan, workChan)
+	})
 
 	// Start a pool of 10 concurrent workers
 	for i := range 10 {
@@ -1132,11 +1360,40 @@ func (m *Mattermost) loginToMattermost(ctx context.Context, ourlog *logrus.Logge
 		// Create a new logger instance for this specific worker
 		workerLogger := logger.WithField("prefix", fmt.Sprintf("%shandleWsMsg%d", currentPrefix, i))
 
-		//nolint:contextcheck
-		go m.handleWsMessage(m.wsCtx, quitChan, workChan, workerLogger)
+		m.goTracked(func() {
+			m.handleWsMessage(m.wsCtx, quitChan, workChan, workerLogger)
+		})
+	}
+}
+
+func (m *Mattermost) finishLoginStartup(wsCtx context.Context, wsCancel context.CancelFunc, mc *matterclient.Client, onWsConnect func()) error {
+	m.startupMu.Lock()
+	if m.authExpired.Load() {
+		m.startupMu.Unlock()
+		m.abortStartup(wsCancel, mc)
+
+		return m.storedAuthExpiredErr()
 	}
 
-	return mc, nil
+	if wsCtx.Err() != nil {
+		m.startupMu.Unlock()
+		m.abortStartup(wsCancel, mc)
+
+		return wsCtx.Err()
+	}
+
+	m.connected.Store(mc.Connected() && !m.preLoginDisconnected)
+	m.initialLoginDone.Store(true)
+
+	runInitialConnect := !m.loggedOut.Load() && !m.preLoginDisconnected && m.initialConnectPending && onWsConnect != nil
+	m.initialConnectPending = false
+	m.startupMu.Unlock()
+
+	if runInitialConnect {
+		go m.runOnWsConnect(wsCtx, onWsConnect)
+	}
+
+	return nil
 }
 
 func orderedEventChannelID(message *matterclient.Message) string {
@@ -1920,6 +2177,10 @@ func (m *Mattermost) Logout(ctx context.Context) error {
 }
 
 func (m *Mattermost) logout(ctx context.Context) {
+	m.workerMu.Lock()
+	m.loggedOut.Store(true)
+	m.workerMu.Unlock()
+
 	m.connected.Store(false)
 	m.usersReady.Store(false)
 
@@ -1931,9 +2192,7 @@ func (m *Mattermost) logout(ctx context.Context) {
 	m.sendLogoutEvent(ctx)
 
 	// Release everything that is still trying to hand over an event, and stop the workers.
-	if m.done != nil {
-		close(m.done)
-	}
+	m.closeDone()
 
 	if m.wsCancel != nil {
 		m.wsCancel()
@@ -1945,10 +2204,22 @@ func (m *Mattermost) logout(ctx context.Context) {
 
 	m.quitChan = nil
 
-	// mc.Logout closes the websocket right away, only invalidating the session needs the
-	// network. Don't make the caller (quit, reconnect) wait for the server to answer that.
-	logoutCtx, cancel := logoutContext(ctx, m.mc.Timeout)
 	mc := m.mc
+	if mc != nil {
+		// Tear down the local WebSocket and background loops synchronously before
+		// awaiting bridge workers, leaving only remote HTTP session invalidation async.
+		mc.CloseLocal()
+	}
+
+	m.wg.Wait()
+
+	m.purgeCaches()
+
+	if mc == nil {
+		return
+	}
+
+	logoutCtx, cancel := logoutContext(ctx, mc.Timeout)
 
 	go func() {
 		defer cancel()
@@ -1959,15 +2230,48 @@ func (m *Mattermost) logout(ctx context.Context) {
 	}()
 }
 
+func (m *Mattermost) purgeCaches() {
+	if m.dmChannelCache != nil {
+		m.dmChannelCache.Purge()
+	}
+
+	if m.msgParentCache != nil {
+		m.msgParentCache.Purge()
+	}
+
+	if m.msgLastSentCache != nil {
+		m.msgLastSentCache.Purge()
+	}
+
+	m.typingMu.Lock()
+	if m.lastTypingSent != nil {
+		m.lastTypingSent.Purge()
+	}
+	m.typingMu.Unlock()
+
+	m.bannerMu.Lock()
+	m.lastBannerText = ""
+	m.bannerMu.Unlock()
+}
+
 // sendLogoutEvent tells the event loop that we're done. The loop may never have started, or
 // it ended already when the user disconnected (ctx is canceled then), so don't wait for it forever.
 func (m *Mattermost) sendLogoutEvent(ctx context.Context) {
+	if m.eventChan == nil {
+		return
+	}
+
+	var ctxDone <-chan struct{}
+	if ctx != nil {
+		ctxDone = ctx.Done()
+	}
+
 	timer := time.NewTimer(time.Second)
 	defer timer.Stop()
 
 	select {
 	case m.eventChan <- &bridge.Event{Type: "logout", Data: &bridge.LogoutEvent{}}:
-	case <-ctx.Done():
+	case <-ctxDone:
 	case <-timer.C:
 	}
 }
@@ -1982,6 +2286,10 @@ func logoutContext(ctx context.Context, timeoutSeconds int) (context.Context, co
 		timeout = 10 * time.Second
 	}
 
+	if ctx == nil {
+		return context.WithTimeout(context.Background(), timeout)
+	}
+
 	return context.WithTimeout(context.WithoutCancel(ctx), timeout)
 }
 
@@ -1989,6 +2297,10 @@ func logoutContext(ctx context.Context, timeoutSeconds int) (context.Context, co
 // after it received the logout event, so give up when we're logged out instead
 // of blocking the caller (and with it a websocket worker) forever.
 func (m *Mattermost) sendEvent(ev *bridge.Event) {
+	if m.loggedOut.Load() || m.eventChan == nil {
+		return
+	}
+
 	select {
 	case m.eventChan <- ev:
 	case <-m.done:
@@ -1996,6 +2308,10 @@ func (m *Mattermost) sendEvent(ev *bridge.Event) {
 }
 
 func (m *Mattermost) sendEventContext(ctx context.Context, ev *bridge.Event) {
+	if m.loggedOut.Load() || m.eventChan == nil {
+		return
+	}
+
 	if ctx == nil {
 		m.sendEvent(ev)
 		return
@@ -3646,29 +3962,55 @@ func (m *Mattermost) handleWsActionUserRemoved(ctx context.Context, rmsg *model.
 	m.commitEvents(ctx, turn, event)
 }
 
-func (m *Mattermost) handleWsActionUserUpdated(rmsg *model.WebSocketEvent, logger *logrus.Entry) {
-	var info *model.User
-
-	switch u := rmsg.GetData()["user"].(type) {
-	case *model.User:
-		if u == nil {
-			return
+func (m *Mattermost) decodeWsUpdatedUser(raw any, logger *logrus.Entry) *model.User {
+	if u, ok := raw.(*model.User); ok {
+		if u == nil || u.Id == "" {
+			return nil
 		}
 
 		// matterclient.maintainUsersCache already updated the user cache for
 		// decoded *model.User WebSocket payloads before delivering this event.
-		info = u
-	default:
-		var decoded model.User
+		return u
+	}
 
-		err := Decode(u, &decoded)
-		if err != nil {
-			logger.Error("decode", err)
-			return
+	var decoded model.User
+
+	var err error
+
+	if s, ok := raw.(string); ok {
+		if s == "" {
+			return nil
 		}
 
+		err = json.Unmarshal([]byte(s), &decoded)
+	} else {
+		err = Decode(raw, &decoded)
+	}
+
+	if err != nil {
+		logger.Error("decode", err)
+		return nil
+	}
+
+	if decoded.Id == "" {
+		return nil
+	}
+
+	if m.mc != nil {
 		m.mc.UpdateUser(&decoded)
-		info = &decoded
+	}
+
+	return &decoded
+}
+
+func (m *Mattermost) handleWsActionUserUpdated(rmsg *model.WebSocketEvent, logger *logrus.Entry) {
+	if m.loggedOut.Load() || m.authExpired.Load() {
+		return
+	}
+
+	info := m.decodeWsUpdatedUser(rmsg.GetData()["user"], logger)
+	if info == nil || !m.initialLoginDone.Load() {
+		return
 	}
 
 	if entryLevelEnabled(logger, logrus.TraceLevel) && !m.isLogExcludedUser(info.Id, info.Username, info.Nickname) {
@@ -4209,11 +4551,11 @@ func (m *Mattermost) onChannelNameResolved(channelID, _ string) {
 	mc := m.mc
 	wsCtx := m.wsCtx
 
-	if mc == nil || wsCtx == nil || wsCtx.Err() != nil {
+	if mc == nil || wsCtx == nil || wsCtx.Err() != nil || m.loggedOut.Load() || m.authExpired.Load() {
 		return
 	}
 
-	go func() {
+	m.goTracked(func() {
 		channel := mc.GetChannel(wsCtx, channelID)
 		if channel == nil || channel.Type == model.ChannelTypeDirect || channel.Type == model.ChannelTypeGroup {
 			return
@@ -4232,7 +4574,7 @@ func (m *Mattermost) onChannelNameResolved(channelID, _ string) {
 				DisplayName: channel.DisplayName,
 			},
 		})
-	}()
+	})
 }
 
 func (m *Mattermost) handleConfigChangedEvent(rmsg *model.WebSocketEvent, logger *logrus.Entry) {
@@ -4314,7 +4656,32 @@ func (m *Mattermost) traceTypingEntry(ctx context.Context, brCfg *config.BridgeC
 	return excluded
 }
 
+func (m *Mattermost) resolveCachedDMTypingUsers(name string, userID *bridge.UserInfo, typingUserExcluded bool, logger *logrus.Entry) (*bridge.UserInfo, *bridge.UserInfo, bool) {
+	otherUserID, ok := m.mc.GetDMOtherUserID(name, m.myUserID())
+	if !ok {
+		traceUnlessExcludedf(typingUserExcluded, logger, "typing: unable to parse DM channel %q", name)
+		return nil, nil, false
+	}
+
+	rawDMUser := m.mc.GetCachedUser(otherUserID)
+	if rawDMUser == nil {
+		traceUnlessExcludedf(typingUserExcluded, logger, "typing: DM peer %q not cached for channel %q", otherUserID, name)
+		return nil, nil, false
+	}
+
+	dmUser := m.createUser(rawDMUser)
+	if userID.Me {
+		return userID, dmUser, true
+	}
+
+	return dmUser, userID, true
+}
+
 func (m *Mattermost) handleTypingEvent(ctx context.Context, rmsg *model.WebSocketEvent, logger *logrus.Entry) {
+	if m.mc == nil || m.cfg == nil {
+		return
+	}
+
 	rc := m.cfg.Current()
 	if !rc.EnableTyping {
 		return
@@ -4329,42 +4696,40 @@ func (m *Mattermost) handleTypingEvent(ctx context.Context, rmsg *model.WebSocke
 	brCfg := &rc.Mattermost.Bridge
 	typingUserExcluded := m.traceTypingEntry(ctx, brCfg, typingUserID, channelID, traceEnabled, logger)
 
-	// Resolve the user
-	userID := m.GetUser(ctx, typingUserID)
-	if userID == nil {
+	// Strictly cache-only lookups so ephemeral typing bursts never issue
+	// blocking REST calls on the 10-worker WebSocket pool.
+	rawUser := m.mc.GetCachedUser(typingUserID)
+	if rawUser == nil {
 		return
 	}
 
+	userID := m.createUser(rawUser)
 	if traceEnabled && !typingUserExcluded && brCfg.HasLogExcludeUsers() {
 		typingUserExcluded = m.isLogExcludedTypingUser(brCfg, userID, typingUserID)
+	}
+
+	name := m.mc.GetCachedChannelName(channelID)
+	if name == "" {
+		return
 	}
 
 	sender := userID
 	receiver := m.GetMe()
 	channelType := ""
-	name := m.GetChannelName(ctx, channelID)
 
-	// Check if this is a Direct Message
 	if m.mc.IsDMChannelName(name) {
+		var ok bool
+
 		channelType = "D"
 
-		dmUser := m.GetDMUser(ctx, name)
-		if dmUser == nil {
-			traceUnlessExcludedf(typingUserExcluded, logger, "typing: unable to resolve DM peer for channel %q", name)
+		sender, receiver, ok = m.resolveCachedDMTypingUsers(name, userID, typingUserExcluded, logger)
+		if !ok {
 			return
-		}
-
-		if userID.Me {
-			receiver = dmUser
-		} else {
-			receiver = sender
-			sender = dmUser
 		}
 	}
 
 	parentID, _ := rmsg.GetData()["parent_id"].(string)
 
-	// Send it down the internal event channel
 	m.sendEvent(&bridge.Event{
 		Type: "typing",
 		Data: &bridge.TypingEvent{

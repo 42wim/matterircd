@@ -227,6 +227,87 @@ type Client struct {
 	sessionExpired atomic.Bool
 }
 
+// Connected reports whether the client currently has an active WebSocket session.
+func (m *Client) Connected() bool {
+	if m == nil || m.loggedOut.Load() || m.sessionExpired.Load() {
+		return false
+	}
+
+	m.wsMu.RLock()
+	connected := !m.WsQuit && m.WsConnected && m.WsClient != nil
+	m.wsMu.RUnlock()
+
+	return connected
+}
+
+// SetForceSyncOnReconnect updates ForceSyncOnReconnect safely for concurrent readers.
+func (m *Client) SetForceSyncOnReconnect(enabled bool) {
+	m.Lock()
+	m.ForceSyncOnReconnect = enabled
+	m.Unlock()
+}
+
+func (m *Client) forceSyncOnReconnect() bool {
+	m.RLock()
+	enabled := m.ForceSyncOnReconnect
+	m.RUnlock()
+
+	return enabled
+}
+
+// SetCacheClearCutoff updates CacheClearCutoff safely for concurrent readers.
+func (m *Client) SetCacheClearCutoff(cutoff time.Duration) {
+	m.Lock()
+	m.CacheClearCutoff = cutoff
+	m.Unlock()
+}
+
+func (m *Client) cacheClearCutoff() time.Duration {
+	m.RLock()
+	cutoff := m.CacheClearCutoff
+	m.RUnlock()
+
+	if cutoff < 0 {
+		return 0
+	}
+
+	return cutoff
+}
+
+func (m *Client) flushChannelUserCacheOnReconnect(offlineSinceUnix int64) bool {
+	if offlineSinceUnix <= 0 {
+		offlineSinceUnix = m.Users.lastUpdated.Load()
+	}
+
+	var timeOffline time.Duration
+	if offlineSinceUnix > 0 {
+		timeOffline = max(0, time.Since(time.Unix(offlineSinceUnix, 0)))
+	}
+
+	cutoff := m.cacheClearCutoff()
+	forceSync := m.forceSyncOnReconnect()
+
+	switch {
+	case timeOffline >= cutoff && forceSync:
+		m.logger.Info("reconnect: flushing channel user cache to ensure state consistency")
+
+		m.Users.mu.Lock()
+		m.Users.channels = make(map[string]map[string]struct{}, 1000)
+		clear(m.Users.publicChannelsSynced)
+		m.Users.mu.Unlock()
+
+		m.Users.lastUpdated.Store(time.Now().Unix())
+
+		return true
+	case timeOffline >= cutoff:
+		m.logger.Debug("reconnect: skipping channel user cache flush (ForceSyncOnReconnect is disabled)")
+	default:
+		m.logger.Debugf("reconnect: preserving channel user cache (offline for only %v)", timeOffline.Round(time.Second))
+	}
+
+	return false
+}
+
 // ErrAuthExpired indicates that the Mattermost session token or credentials
 // have expired or been revoked and cannot be automatically refreshed.
 var ErrAuthExpired = errors.New("matterclient: authentication failed (session expired or revoked)")
@@ -366,23 +447,7 @@ func (m *Client) Login(ctx context.Context) error {
 	}
 
 	if !firstConnection {
-		lastUpdatedUnix := m.Users.lastUpdated.Load()
-		timeOffline := time.Since(time.Unix(lastUpdatedUnix, 0))
-
-		switch {
-		case timeOffline > m.CacheClearCutoff && m.ForceSyncOnReconnect:
-			m.logger.Info("reconnect: flushing channel user cache to ensure state consistency")
-
-			m.Users.mu.Lock()
-			m.Users.channels = make(map[string]map[string]struct{}, 1000)
-			m.Users.mu.Unlock()
-
-			m.Users.lastUpdated.Store(time.Now().Unix())
-		case timeOffline > m.CacheClearCutoff:
-			m.logger.Debug("reconnect: skipping channel user cache flush (ForceSyncOnReconnect is disabled)")
-		default:
-			m.logger.Debugf("reconnect: preserving channel user cache (offline for only %v)", timeOffline.Round(time.Second))
-		}
+		m.flushChannelUserCacheOnReconnect(m.lastWsActivity.Load())
 	}
 
 	m.wsMu.Lock()
@@ -939,17 +1004,30 @@ func (m *Client) handleLoginToken() error {
 	return nil
 }
 
+func formatNegotiatedProto(p *string) string {
+	if p == nil || *p == "" {
+		return "HTTP/1.1"
+	}
+
+	if *p == "h2" {
+		return "HTTP/2.0"
+	}
+
+	return *p
+}
+
 func (m *Client) serverAlive(ctx context.Context, b *backoff.Backoff) error {
 	if b != nil {
 		defer b.Reset()
 	}
 
-	var negotiatedProto string
+	var negotiatedProto atomic.Pointer[string]
 
 	trace := &httptrace.ClientTrace{
 		TLSHandshakeDone: func(state tls.ConnectionState, err error) {
-			if err == nil {
-				negotiatedProto = state.NegotiatedProtocol
+			if err == nil && state.NegotiatedProtocol != "" {
+				proto := state.NegotiatedProtocol
+				negotiatedProto.Store(&proto)
 			}
 		},
 	}
@@ -974,12 +1052,7 @@ func (m *Client) serverAlive(ctx context.Context, b *backoff.Backoff) error {
 
 		// Success condition: No error, and we have a server version
 		if err == nil && resp != nil && resp.ServerVersion != "" {
-			proto := "HTTP/1.1"
-			if negotiatedProto == "h2" {
-				proto = "HTTP/2.0"
-			} else if negotiatedProto != "" {
-				proto = negotiatedProto
-			}
+			proto := formatNegotiatedProto(negotiatedProto.Load())
 
 			m.logger.Infof("Found version %s (protocol: %s)", resp.ServerVersion, proto)
 
@@ -1136,7 +1209,7 @@ func (m *Client) registerTeam(team *model.Team) bool {
 	}
 
 	needUsers := !exists || existingTeam.LastUserSync.IsZero() ||
-		(m.ForceSyncOnReconnect && time.Since(existingTeam.LastUserSync) >= m.CacheClearCutoff)
+		(m.ForceSyncOnReconnect && time.Since(existingTeam.LastUserSync) >= max(0, m.CacheClearCutoff))
 
 	var cacheAge time.Duration
 	if exists && !needUsers {
@@ -1539,21 +1612,31 @@ func (m *Client) doLoginTokenWithClient(ctx context.Context, client *model.Clien
 }
 
 func (m *Client) createCookieJar(token string) *cookiejar.Jar {
-	var cookies []*http.Cookie
-
 	jar, _ := cookiejar.New(nil)
+
+	uriScheme := schemeHTTPS
+	if m.NoTLS {
+		uriScheme = schemeHTTP
+	}
+
+	cookieURL, err := url.Parse(uriScheme + m.Server)
+	if err != nil || cookieURL == nil {
+		return jar
+	}
+
+	domain := cookieURL.Hostname()
+	if domain == "" {
+		domain = m.Server
+	}
 
 	firstCookie := &http.Cookie{ //nolint:gosec
 		Name:   "MMAUTHTOKEN",
 		Value:  token,
 		Path:   "/",
-		Domain: m.Server,
+		Domain: domain,
 	}
 
-	cookies = append(cookies, firstCookie)
-	cookieURL, _ := url.Parse(schemeHTTPS + m.Server)
-
-	jar.SetCookies(cookieURL, cookies)
+	jar.SetCookies(cookieURL, []*http.Cookie{firstCookie})
 
 	return jar
 }
@@ -1825,12 +1908,13 @@ func (m *Client) reconnectWs(ctx context.Context, old *model.WebSocketClient) er
 
 	ws.Listen()
 
+	prevActivity := m.lastWsActivity.Load()
 	m.lastWsActivity.Store(time.Now().Unix())
 	m.connectedAt.Store(time.Now().Unix())
 
 	m.logger.Info("websocket reconnected in place")
 
-	go m.resyncAfterWsReconnect(m.beginResync(ctx), ws)
+	go m.resyncAfterWsReconnect(m.beginResync(ctx), ws, prevActivity)
 
 	return nil
 }
@@ -1861,8 +1945,10 @@ func (m *Client) isCurrentWs(ws *model.WebSocketClient) bool {
 // LastPostAt, which OnWsConnect consumers rely on to replay missed posts: GetPostsSince skips channels whose cached
 // LastPostAt is stale, so replaying after a failed refresh would silently lose posts. If the refresh keeps failing,
 // fall back to a full reconnect, which replays through Login.
-func (m *Client) resyncAfterWsReconnect(ctx context.Context, ws *model.WebSocketClient) {
+func (m *Client) resyncAfterWsReconnect(ctx context.Context, ws *model.WebSocketClient, offlineSinceUnix int64) {
 	const maxAttempts = 3
+
+	m.flushChannelUserCacheOnReconnect(offlineSinceUnix)
 
 	var err error
 
@@ -2064,12 +2150,12 @@ func (m *Client) doCheckAlive(ctx context.Context) (err error) {
 	lastActiveUnix := m.lastWsActivity.Load()
 	timeSinceActivity := time.Since(time.Unix(lastActiveUnix, 0))
 
-	if timeSinceActivity < 10*time.Second {
+	if timeSinceActivity >= 0 && timeSinceActivity < 10*time.Second {
 		m.logger.Tracef("websocket is active (last event %v ago; up %s), skipping ping", timeSinceActivity.Round(time.Second), uptime)
 		return nil
 	}
 
-	if timeSinceActivity < 45*time.Second {
+	if timeSinceActivity >= 0 && timeSinceActivity < 45*time.Second {
 		// Send a ping down the websocket to try to keep it active/alive
 		if ws, sem, connected := m.wsSendSnapshot(); ws != nil && connected {
 			m.logger.Tracef("websocket has been quiet (last event %v ago; up %s), sending websocket ping", timeSinceActivity.Round(time.Second), uptime)
@@ -2188,6 +2274,9 @@ func (m *Client) WsReceiver(ctx context.Context) {
 	for {
 		// Snapshot: recoverWs may swap m.WsClient, and the select must not mix channels of two clients.
 		ws, _ := m.wsSnapshot()
+		if ws == nil {
+			return
+		}
 
 		select {
 		case event := <-ws.EventChannel:
@@ -2227,7 +2316,7 @@ func (m *Client) WsReceiver(ctx context.Context) {
 				userInfo := ""
 				data := event.GetData()
 
-				if userPtr, ok := data["user"].(*model.User); ok {
+				if userPtr, ok := data["user"].(*model.User); ok && userPtr != nil {
 					if userPtr.Username != "" {
 						userInfo = " [User: " + userPtr.Username + " (ID: " + userPtr.Id + ")]"
 					}
@@ -2267,12 +2356,20 @@ func (m *Client) WsReceiver(ctx context.Context) {
 			// see fresh user/channel/post/status state immediately; REST fallbacks stay async.
 			m.maintainUsersCache(ctx, msg)
 
+			if m.Matterircd && eventType == model.WebsocketEventPosted && msg.Post != nil && msg.Post.Id != "" && m.lruCache != nil {
+				if existed, _ := m.lruCache.ContainsOrAdd(msg.Post.Id, true); existed {
+					continue
+				}
+			}
+
 			select {
 			case m.MessageChan <- msg:
 				// Message sent successfully
 			default:
-				// Message channel buffer full, drop/discard
-				m.logger.Errorf("CRITICAL: MessageChan is blocked! Downstream processor is hung. Dropping event: %s", event.EventType())
+				if ctx.Err() == nil && !m.loggedOut.Load() {
+					// Message channel buffer full, drop/discard
+					m.logger.Errorf("CRITICAL: MessageChan is blocked! Downstream processor is hung. Dropping event: %s", event.EventType())
+				}
 			}
 		case response := <-ws.ResponseChannel:
 			if response == nil || !response.IsValid() {
@@ -2348,6 +2445,13 @@ func (m *Client) reconnectLogout(ctx context.Context) {
 	}
 }
 
+// CloseLocal immediately tears down local background loops, WebSocket, and
+// idle HTTP connections without waiting for a remote HTTP /users/logout call.
+func (m *Client) CloseLocal() {
+	m.loggedOut.Store(true)
+	m.closeLocal(true)
+}
+
 // Logout disconnects the client from the chat server.
 func (m *Client) Logout(ctx context.Context) error {
 	m.loggedOut.Store(true)
@@ -2355,7 +2459,7 @@ func (m *Client) Logout(ctx context.Context) error {
 	return m.logoutInternal(ctx, true)
 }
 
-func (m *Client) logoutInternal(ctx context.Context, invalidateSession bool) error {
+func (m *Client) closeLocal(clearWs bool) {
 	m.logger.Debug("logout running loginCancel to exit goroutines")
 
 	m.Lock()
@@ -2371,7 +2475,12 @@ func (m *Client) logoutInternal(ctx context.Context, invalidateSession bool) err
 	m.wsMu.Lock()
 	m.WsQuit = true
 	m.WsConnected = false
+
 	ws := m.WsClient
+	if clearWs {
+		m.WsClient = nil
+	}
+
 	m.suspendClosedWs = nil
 	resyncCancel := m.resyncCancel
 	m.resyncCancel = nil
@@ -2397,6 +2506,10 @@ func (m *Client) logoutInternal(ctx context.Context, invalidateSession bool) err
 	if httpClient != nil && httpClient.HTTPClient != nil {
 		httpClient.HTTPClient.CloseIdleConnections()
 	}
+}
+
+func (m *Client) logoutInternal(ctx context.Context, invalidateSession bool) error {
+	m.closeLocal(invalidateSession)
 
 	// NOTE: We no longer wipe the m.Users maps here.
 	// In Bouncer mode, the cache survives for fast reconnects and is validated by Login().
@@ -2949,6 +3062,10 @@ func (m *Client) syncActiveContextStatuses(ctx context.Context) {
 }
 
 func (m *Client) UpdateTeamUsersCache(teamID string, user *model.User) {
+	if user == nil || user.Id == "" {
+		return
+	}
+
 	m.Users.mu.Lock()
 	defer m.Users.mu.Unlock()
 
@@ -3200,19 +3317,18 @@ func (m *Client) maintainUsersCache(ctx context.Context, msg *Message) {
 		if userVal, ok := event.GetData()["user"]; ok { //nolint:nestif
 			switch v := userVal.(type) {
 			case *model.User:
-				if v != nil {
+				if v != nil && v.Id != "" {
 					clearProps = eventType == model.WebsocketEventUserUpdated && v.Props == nil
 					incomingUpdateAt = v.UpdateAt
+					u = m.UpdateUser(v)
+					alreadyUpdated = true
 				}
-
-				u = m.UpdateUser(v)
-				alreadyUpdated = true
 			case string:
 				if v != "" {
 					var summary UserSummary
 
 					err := json.Unmarshal([]byte(v), &summary)
-					if err == nil {
+					if err == nil && summary.Id != "" {
 						clearProps = eventType == model.WebsocketEventUserUpdated && summary.Props == nil
 						incomingUpdateAt = summary.UpdateAt
 						u = m.UpdateUserSummary(&summary)
@@ -3225,7 +3341,7 @@ func (m *Client) maintainUsersCache(ctx context.Context, msg *Message) {
 					var summary UserSummary
 
 					err = json.Unmarshal(b, &summary)
-					if err == nil {
+					if err == nil && summary.Id != "" {
 						clearProps = eventType == model.WebsocketEventUserUpdated && summary.Props == nil
 						incomingUpdateAt = summary.UpdateAt
 						u = m.UpdateUserSummary(&summary)
@@ -3589,19 +3705,47 @@ func (m *Client) applyUserCacheUpdateWithProps(eventType model.WebsocketEventTyp
 		}
 		m.Users.mu.Unlock()
 	}
+
+	// Keep m.User in sync when the current user's profile is updated via WS.
+	if eventType == model.WebsocketEventUserUpdated && u.Id != "" {
+		m.syncCurrentUserFromCache(u.Id)
+	}
+}
+
+func (m *Client) syncCurrentUserFromCache(userID string) {
+	if userID != m.currentUserID() {
+		return
+	}
+
+	latest := m.GetCachedUser(userID)
+	if latest == nil {
+		return
+	}
+
+	cp := *latest
+
+	m.Lock()
+	if m.User != nil && m.User.Id == cp.Id {
+		m.User = &cp
+	}
+	m.Unlock()
 }
 
 func (m *Client) applyChannelCacheUpdate(ctx context.Context, channel *model.Channel) {
+	if channel == nil || channel.Id == "" {
+		return
+	}
+
 	m.Users.mu.Lock()
-	m.Users.channelData[channel.Id] = channel
+	cached := m.Users.cacheChannelModelLocked(channel)
 	m.Users.mu.Unlock()
 	m.Users.lastUpdated.Store(time.Now().Unix())
 
 	// Pre-fetch members for new Group DMs so getGroupChannelName works immediately
-	if channel.Type == model.ChannelTypeGroup {
+	if cached != nil && cached.Type == model.ChannelTypeGroup {
 		go func(cID string) {
 			_, _ = m.GetChannelUsers(ctx, cID)
-		}(channel.Id)
+		}(cached.Id)
 	}
 }
 

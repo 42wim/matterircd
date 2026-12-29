@@ -267,7 +267,13 @@ func (m *Client) GetStatuses(ctx context.Context) map[string]string {
 
 	const batchSize = 5000
 
+	succeededIDs := make([]string, 0, len(missingIDs))
+
 	for i := 0; i < len(missingIDs); i += batchSize {
+		if ctx.Err() != nil || m.IsAborted(ctx) {
+			break
+		}
+
 		end := min(i+batchSize, len(missingIDs))
 		batch := missingIDs[i:end]
 
@@ -288,6 +294,8 @@ func (m *Client) GetStatuses(ctx context.Context) map[string]string {
 				}
 				m.Users.mu.Unlock()
 
+				succeededIDs = append(succeededIDs, batch...)
+
 				break // Break the retry loop on success to move to the next batch
 			}
 
@@ -305,13 +313,15 @@ func (m *Client) GetStatuses(ctx context.Context) map[string]string {
 		}
 	}
 
-	m.Users.mu.Lock()
-	for _, id := range missingIDs {
-		if _, ok := statuses[id]; !ok {
-			statuses[id] = m.SetUserStatus(id, model.StatusOffline, true, 0)
+	if len(succeededIDs) > 0 {
+		m.Users.mu.Lock()
+		for _, id := range succeededIDs {
+			if _, ok := statuses[id]; !ok {
+				statuses[id] = m.SetUserStatus(id, model.StatusOffline, true, 0)
+			}
 		}
+		m.Users.mu.Unlock()
 	}
-	m.Users.mu.Unlock()
 
 	return statuses
 }
@@ -441,24 +451,27 @@ func (m *Client) GetUserByUserID(ctx context.Context, userID string) *model.User
 	return mmuser
 }
 
-func (m *Client) GetUserByUsername(ctx context.Context, username string) *model.User {
+func (m *Client) getCachedUserByUsername(username string) *model.User {
 	m.Users.mu.RLock()
+	defer m.Users.mu.RUnlock()
 
-	// Fast path: check if caller passed an already-cached User ID
 	if u, ok := m.Users.users[username]; ok {
-		m.Users.mu.RUnlock()
 		return u
 	}
 
-	// Scan cached users by username
 	for _, u := range m.Users.users {
 		if u.Username == username {
-			m.Users.mu.RUnlock()
 			return u
 		}
 	}
 
-	m.Users.mu.RUnlock()
+	return nil
+}
+
+func (m *Client) GetUserByUsername(ctx context.Context, username string) *model.User {
+	if u := m.getCachedUserByUsername(username); u != nil {
+		return u
+	}
 
 	var mmuser *model.User
 
@@ -485,8 +498,8 @@ func (m *Client) GetUserByUsername(ctx context.Context, username string) *model.
 			continue
 		}
 
-		// Fallback attempt by ID if error was not retryable
-		if model.IsValidId(username) {
+		// Fallback attempt by ID only on non-fatal client errors (e.g. 400/404), not cancellation or 5xx/auth expiry.
+		if ctx.Err() == nil && !m.IsAborted(ctx) && resp != nil && resp.StatusCode < http.StatusInternalServerError && model.IsValidId(username) {
 			return m.GetUser(ctx, username)
 		}
 
@@ -871,6 +884,9 @@ func (m *Client) UpdateUsers(ctx context.Context) error {
 			var mResp *model.Response
 			if resp != nil {
 				mResp = model.BuildResponse(resp)
+				if resp.Body != nil {
+					resp.Body.Close()
+				}
 			}
 
 			shouldRetry, hErr := m.HandleRetry(ctx, "GetUsers", err, retryCount, 10, mResp)
@@ -1099,7 +1115,7 @@ func (m *Client) UpdateTeamUsersCacheRemove(teamID, userID string) {
 }
 
 func (m *Client) UpdateUser(user *model.User, batchLock ...bool) *model.User {
-	if user == nil {
+	if user == nil || user.Id == "" {
 		return nil
 	}
 
@@ -1130,7 +1146,7 @@ func (m *Client) UpdateUser(user *model.User, batchLock ...bool) *model.User {
 }
 
 func (m *Client) UpdateUserSummary(u *UserSummary, batchLock ...bool) *model.User {
-	if u == nil {
+	if u == nil || u.Id == "" {
 		return nil
 	}
 
@@ -1279,6 +1295,10 @@ func (m *Client) updateUserLocked(id string, updateAt int64, deleteAt int64, use
 			m.logActivityChange(id, m.Users.lastUserActivity[id], actSec, "user load (cached user)")
 			m.Users.lastUserActivity[id] = actSec
 		}
+	}
+
+	if updateAt > 0 && cachedUser.UpdateAt > 0 && updateAt < cachedUser.UpdateAt {
+		return cachedUser
 	}
 
 	if !userNeedsUpdate(cachedUser, updateAt, deleteAt, username, email, firstName, lastName, nickname, position, roles, props, timezone, isBot, rawActivity) {

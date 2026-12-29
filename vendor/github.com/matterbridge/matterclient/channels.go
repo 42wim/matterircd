@@ -146,30 +146,28 @@ func (m *Client) GetCachedChannelID(channelName, teamID string) string {
 
 // GetCachedDirectChannelID returns the channel ID for a DM with the given username from cache.
 func (m *Client) GetCachedDirectChannelID(username string) string {
+	return m.GetCachedDirectChannelIDByNick(username, false)
+}
+
+// GetCachedDirectChannelIDByNick returns the channel ID for a DM matching name
+// (by Username, or also by Nickname when preferNickname is true) from cache.
+func (m *Client) GetCachedDirectChannelIDByNick(name string, preferNickname bool) string {
 	myID := m.currentUserID()
-	if myID == "" {
+	if myID == "" || name == "" {
 		return ""
 	}
 
 	m.Users.mu.RLock()
 	defer m.Users.mu.RUnlock()
 
-	var targetUser *model.User
-
-	for _, u := range m.Users.users {
-		if u.Username == username {
-			targetUser = u
-			break
-		}
-	}
-
+	targetUser := m.findCachedUserByNickLocked(name, preferNickname)
 	if targetUser == nil {
 		return ""
 	}
 
 	dmName := m.GetDMChannelName(myID, targetUser.Id)
 	for _, ch := range m.Users.channelData {
-		if ch.Type == model.ChannelTypeDirect && ch.Name == dmName {
+		if ch != nil && ch.Type == model.ChannelTypeDirect && ch.Name == dmName {
 			return ch.Id
 		}
 	}
@@ -177,7 +175,75 @@ func (m *Client) GetCachedDirectChannelID(username string) string {
 	return ""
 }
 
-//nolint:funlen
+func nickMatchRank(u *model.User, name string, preferNickname bool) int {
+	if preferNickname {
+		if u.Nickname == name {
+			return 4
+		}
+
+		if u.Nickname != "" && strings.EqualFold(u.Nickname, name) {
+			return 3
+		}
+	}
+
+	if u.Username == name {
+		return 2
+	}
+
+	if strings.EqualFold(u.Username, name) {
+		return 1
+	}
+
+	return 0
+}
+
+func (m *Client) findCachedUserByNickLocked(name string, preferNickname bool) *model.User {
+	var (
+		targetUser *model.User
+		bestRank   int
+	)
+
+	for _, u := range m.Users.users {
+		if u == nil {
+			continue
+		}
+
+		rank := nickMatchRank(u, name, preferNickname)
+		if rank > bestRank {
+			bestRank = rank
+			targetUser = u
+
+			if rank == 4 || (!preferNickname && rank == 2) {
+				return targetUser
+			}
+		}
+	}
+
+	return targetUser
+}
+
+const maxChannelSummaryBytes = 16 << 20
+
+func decodeChannelSummary(body io.Reader) (*ChannelSummary, error) {
+	raw, err := io.ReadAll(io.LimitReader(body, maxChannelSummaryBytes))
+	if err != nil {
+		return nil, err
+	}
+
+	var summary ChannelSummary
+
+	err = json.Unmarshal(raw, &summary)
+	if err != nil {
+		return nil, err
+	}
+
+	if summary.Id == "" {
+		return nil, errors.New("empty channel id in response")
+	}
+
+	return &summary, nil
+}
+
 func (m *Client) GetChannel(ctx context.Context, channelID string) *model.Channel {
 	m.Users.mu.RLock()
 	ch, exists := m.Users.channelData[channelID]
@@ -195,28 +261,12 @@ func (m *Client) GetChannel(ctx context.Context, channelID string) *model.Channe
 
 		resp, err := m.Client.DoAPIGet(ctx, query, "")
 		if err == nil {
-			var summary ChannelSummary
-
-			decodeErr := json.NewDecoder(resp.Body).Decode(&summary)
+			summary, decodeErr := decodeChannelSummary(resp.Body)
 			resp.Body.Close()
 
 			if decodeErr == nil {
-				mmchannel := &model.Channel{
-					Id:          summary.Id,
-					UpdateAt:    summary.UpdateAt,
-					DeleteAt:    summary.DeleteAt,
-					TeamId:      summary.TeamId,
-					Type:        model.ChannelType(summary.Type),
-					DisplayName: summary.DisplayName,
-					Name:        summary.Name,
-					Header:      summary.Header,
-					Purpose:     summary.Purpose,
-					LastPostAt:  summary.LastPostAt,
-					CreatorId:   summary.CreatorId,
-				}
-
 				m.Users.mu.Lock()
-				m.Users.channelData[channelID] = mmchannel
+				mmchannel := m.Users.cacheChannelLocked(summary.TeamId, summary)
 				m.Users.mu.Unlock()
 
 				return mmchannel
@@ -375,28 +425,12 @@ func (m *Client) getChannelIDTeam(ctx context.Context, name string, teamID strin
 
 		resp, err := m.Client.DoAPIGet(ctx, query, "")
 		if err == nil {
-			var summary ChannelSummary
-
-			decodeErr := json.NewDecoder(resp.Body).Decode(&summary)
+			summary, decodeErr := decodeChannelSummary(resp.Body)
 			resp.Body.Close()
 
 			if decodeErr == nil {
-				channel := &model.Channel{
-					Id:          summary.Id,
-					UpdateAt:    summary.UpdateAt,
-					DeleteAt:    summary.DeleteAt,
-					TeamId:      summary.TeamId,
-					Type:        model.ChannelType(summary.Type),
-					DisplayName: summary.DisplayName,
-					Name:        summary.Name,
-					Header:      summary.Header,
-					Purpose:     summary.Purpose,
-					LastPostAt:  summary.LastPostAt,
-					CreatorId:   summary.CreatorId,
-				}
-
 				m.Users.mu.Lock()
-				m.Users.channelData[channel.Id] = channel
+				channel := m.Users.cacheChannelLocked(summary.TeamId, summary)
 				m.Users.mu.Unlock()
 
 				return channel.Id
@@ -602,6 +636,9 @@ func (m *Client) healChannelName(ctx context.Context, channelID string) {
 	if lc := m.loginCtx.Load(); lc != nil {
 		//nolint:contextcheck // Tied to the long-lived login session, not the caller's context
 		stop = context.AfterFunc(*lc, cancel)
+	} else if m.Ctx != nil {
+		//nolint:contextcheck // Fallback to long-lived client session context before loginCtx is stored
+		stop = context.AfterFunc(m.Ctx, cancel)
 	}
 
 	go func() {
@@ -699,7 +736,12 @@ func (m *Client) refreshChannelName(ctx context.Context, channelID string) (bool
 			resp.Body.Close()
 		}
 
-		return false, statusCode == http.StatusNotFound || ctx.Err() != nil
+		terminal := statusCode == http.StatusNotFound ||
+			statusCode == http.StatusUnauthorized ||
+			statusCode == http.StatusForbidden ||
+			m.IsAborted(ctx)
+
+		return false, terminal
 	}
 
 	var summary ChannelSummary
@@ -847,6 +889,9 @@ func (m *Client) GetChannelUsers(ctx context.Context, channelID string) ([]*mode
 			var mResp *model.Response
 			if resp != nil {
 				mResp = model.BuildResponse(resp)
+				if resp.Body != nil {
+					resp.Body.Close()
+				}
 			}
 
 			shouldRetry, hErr := m.HandleRetry(ctx, "GetUsersInChannel", err, retryCount, 10, mResp)
@@ -1085,6 +1130,18 @@ func (m *Client) AddChannelMember(ctx context.Context, channelID, userID string)
 
 		member, resp, err := m.Client.AddChannelMember(ctx, channelID, userID)
 		if err == nil {
+			isCurrentUser := userID != "" && userID == m.currentUserID()
+
+			m.Users.mu.Lock()
+			if userMap, cached := m.Users.channels[channelID]; cached && userID != "" {
+				userMap[userID] = struct{}{}
+			}
+
+			if isCurrentUser {
+				m.Users.markJoinedLocked(channelID)
+			}
+			m.Users.mu.Unlock()
+
 			return member, nil
 		}
 
@@ -1111,16 +1168,17 @@ func (m *Client) RemoveUserFromChannel(ctx context.Context, channelID, userID st
 
 		resp, err := m.Client.RemoveUserFromChannel(ctx, channelID, userID)
 		if err == nil {
-			// If we are removing ourselves, clean up our joinedChannels cache
-			m.RLock()
-			isCurrentUser := m.User != nil && userID == m.User.Id
-			m.RUnlock()
+			isCurrentUser := userID != "" && userID == m.currentUserID()
+
+			m.Users.mu.Lock()
+			if userMap, cached := m.Users.channels[channelID]; cached && userID != "" {
+				delete(userMap, userID)
+			}
 
 			if isCurrentUser {
-				m.Users.mu.Lock()
 				m.Users.markLeftLocked(channelID)
-				m.Users.mu.Unlock()
 			}
+			m.Users.mu.Unlock()
 
 			return nil
 		}
@@ -1147,9 +1205,11 @@ func (m *Client) PatchChannel(ctx context.Context, channelID string, patch *mode
 		channel, resp, err := m.Client.PatchChannel(ctx, channelID, patch)
 		if err == nil {
 			// Update local cache so GetChannel immediately reflects the updated topic/header
-			m.Users.mu.Lock()
-			m.Users.channelData[channelID] = channel
-			m.Users.mu.Unlock()
+			if channel != nil && channel.Id != "" {
+				m.Users.mu.Lock()
+				m.Users.cacheChannelModelLocked(channel)
+				m.Users.mu.Unlock()
+			}
 
 			return channel, nil
 		}
@@ -1197,6 +1257,9 @@ func (m *Client) UpdateChannelsTeam(ctx context.Context, teamID string) error {
 			var mResp *model.Response
 			if resp != nil {
 				mResp = model.BuildResponse(resp)
+				if resp.Body != nil {
+					resp.Body.Close()
+				}
 			}
 
 			shouldRetry, hErr := m.HandleRetry(ctx, "GetChannelsForTeamForUser", err, retryCount, 10, mResp)
@@ -1232,7 +1295,8 @@ func (m *Client) UpdateChannelsTeam(ctx context.Context, teamID string) error {
 				continue
 			}
 
-			if ch, ok := m.Users.channelData[chanID]; ok && ch.TeamId == teamID {
+			if ch, ok := m.Users.channelData[chanID]; ok && ch != nil &&
+				(ch.TeamId == teamID || ch.Type == model.ChannelTypeDirect || ch.Type == model.ChannelTypeGroup) {
 				delete(m.Users.joinedChannels, chanID)
 			}
 		}
@@ -1252,21 +1316,16 @@ func (m *Client) UpdateChannelsTeam(ctx context.Context, teamID string) error {
 	_, hasCache := m.Users.publicChannelsSynced[teamID]
 	m.Users.mu.Unlock()
 
-	// Skip the heavy public channel crawl when lazy loading is enabled or we have a cache and aren't forcing a sync.
-	// When cached, we rely on WebSocket events to keep public channels updated organically.
+	// Skip the heavy public channel crawl when lazy loading is enabled or we already have a cache.
+	// Reconnects that exceed CacheClearCutoff with ForceSyncOnReconnect enabled clear
+	// publicChannelsSynced in flushChannelUserCacheOnReconnect so this falls through to refetch.
 	switch {
 	case m.LazyPublicChannels:
-		if hasCache && m.ForceSyncOnReconnect {
-			m.Users.mu.Lock()
-			delete(m.Users.publicChannelsSynced, teamID)
-			m.Users.mu.Unlock()
-		}
-
 		m.logger.Debug("UpdateChannelsTeam: skipping public channel fetch (lazy loading enabled)")
-	case hasCache && !m.ForceSyncOnReconnect:
+	case hasCache:
 		m.logger.Debug("UpdateChannelsTeam: skipping public channel fetch (using cache)")
 	default:
-		m.logger.Trace("UpdateChannelsTeam: fetching public channels (cache empty or ForceSyncOnReconnect enabled)")
+		m.logger.Trace("UpdateChannelsTeam: fetching public channels (cache empty)")
 
 		err := m.updatePublicChannels(ctx, teamID)
 		if err != nil {
@@ -1502,6 +1561,30 @@ func internChannelType(t string) model.ChannelType {
 	return model.ChannelType(t)
 }
 
+// cacheChannelModelLocked merges a decoded *model.Channel into channelData,
+// preserving monotonic LastPostAt/UpdateAt and clearing TeamId on DMs/GMs.
+func (c *UsersCache) cacheChannelModelLocked(ch *model.Channel) *model.Channel {
+	if ch == nil || ch.Id == "" {
+		return nil
+	}
+
+	summary := ChannelSummary{
+		Id:          ch.Id,
+		UpdateAt:    ch.UpdateAt,
+		DeleteAt:    ch.DeleteAt,
+		TeamId:      ch.TeamId,
+		Type:        string(ch.Type),
+		DisplayName: ch.DisplayName,
+		Name:        ch.Name,
+		Header:      ch.Header,
+		Purpose:     ch.Purpose,
+		LastPostAt:  ch.LastPostAt,
+		CreatorId:   ch.CreatorId,
+	}
+
+	return c.cacheChannelLocked(ch.TeamId, &summary)
+}
+
 // cacheChannelLocked adds the channel to the channels of the team in the cache, or brings the cached channel up to date
 // if there already is one, and returns it. The users cache has to be locked.
 func (c *UsersCache) cacheChannelLocked(teamID string, ch *ChannelSummary) *model.Channel {
@@ -1674,6 +1757,10 @@ func (m *Client) UpdateChannelHeader(ctx context.Context, channelID string, head
 }
 
 func (m *Client) UpdateChannelUsersCache(channelID string, user *model.User) {
+	if user == nil || user.Id == "" {
+		return
+	}
+
 	m.Users.mu.Lock()
 	defer m.Users.mu.Unlock()
 

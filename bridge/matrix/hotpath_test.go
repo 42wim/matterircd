@@ -1170,6 +1170,7 @@ func TestMatrixIsChannelMemberUsesIsJoinedAndPreLoginLogLevels(t *testing.T) {
 					"rooms":{
 						"join":{
 							"!joined:example.org":{"state":{"events":[
+								{"type":"m.room.name","state_key":"","sender":"@me:example.org","content":{"name":"Joined"}},
 								{"type":"m.room.member","state_key":"@me:example.org","sender":"@me:example.org","content":{"membership":"join"}},
 								{"type":"m.room.member","state_key":"@alice:example.org","sender":"@alice:example.org","content":{"membership":"join"}},
 								{"type":"m.room.member","state_key":"@bob:example.org","sender":"@bob:example.org","content":{"membership":"join"}}

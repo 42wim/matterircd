@@ -1368,6 +1368,7 @@ func TestHandleStatusChangeEvent(t *testing.T) {
 
 func TestHandleWsActionUserUpdated(t *testing.T) {
 	m := newTestMattermost(t)
+	m.initialLoginDone.Store(true)
 	m.mc = matterclient.New("", "", "", "", "")
 	m.mc.User = &model.User{Id: "me-id", Username: "testuser", Nickname: "testuser"}
 	m.eventChan = make(chan *bridge.Event, 4)
@@ -1887,8 +1888,10 @@ func TestMattermostLogExcludeUsers(t *testing.T) {
 	mc.Team = &matterclient.Team{ID: "team-1", Team: &model.Team{Id: "team-1", Name: "main"}}
 	mc.UpdateUser(&model.User{Id: "55n7z5xprfrj5qza7m1rqj7zpe", Username: "is-flux-bot"})
 	mc.UpdateUser(&model.User{Id: "11111111111111111111111111", Username: "alice"})
+	_ = mc.GetChannel(t.Context(), ch.Id)
 
 	m := newTestMattermost(t)
+	m.initialLoginDone.Store(true)
 	m.cfg = cfg
 	m.mc = mc
 	m.eventChan = make(chan *bridge.Event, 8)

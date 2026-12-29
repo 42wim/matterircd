@@ -49,10 +49,12 @@ func (m *Client) CreatePost(ctx context.Context, post *model.Post) (*model.Post,
 		}
 
 		// Reactive RootId resolution: if the API rejected it because RootId wasn't the root post
-		if post.RootId != "" && resp != nil && resp.StatusCode == http.StatusBadRequest {
+		if post.RootId != "" && resp != nil && resp.StatusCode == http.StatusBadRequest && retryCount < 3 {
 			rootPost, gErr := m.GetPost(ctx, post.RootId)
-			if gErr == nil && rootPost.RootId != "" {
+			if gErr == nil && rootPost != nil && rootPost.RootId != "" && rootPost.RootId != post.RootId {
 				post.RootId = rootPost.RootId
+				retryCount++
+
 				continue
 			}
 		}
@@ -74,6 +76,10 @@ func (m *Client) DeleteMessage(ctx context.Context, postID string) error {
 
 		resp, err := m.Client.DeletePost(ctx, postID)
 		if err == nil {
+			if m.postCache != nil {
+				m.postCache.Remove(postID)
+			}
+
 			return nil
 		}
 
@@ -98,6 +104,10 @@ func (m *Client) EditMessage(ctx context.Context, postID string, text string) (s
 
 		res, resp, err := m.Client.UpdatePost(ctx, postID, post)
 		if err == nil {
+			if res != nil && m.postCache != nil && !strings.HasPrefix(res.Type, model.PostSystemMessagePrefix) {
+				m.postCache.Add(res.Id, res)
+			}
+
 			return res.Id, nil
 		}
 
@@ -236,9 +246,22 @@ func (m *Client) GetFileLinks(ctx context.Context, filenames []string) []string 
 	return output
 }
 
+// GetCachedPost returns a cached post by ID without issuing a REST request.
+func (m *Client) GetCachedPost(postID string) *model.Post {
+	if m == nil || m.postCache == nil || postID == "" {
+		return nil
+	}
+
+	if p, ok := m.postCache.Get(postID); ok {
+		return p
+	}
+
+	return nil
+}
+
 func (m *Client) GetPost(ctx context.Context, postID string) (*model.Post, error) {
 	// Check LRU cache first
-	if p, ok := m.postCache.Get(postID); ok {
+	if p := m.GetCachedPost(postID); p != nil {
 		return p, nil
 	}
 
@@ -302,11 +325,7 @@ func (m *Client) GetPosts(ctx context.Context, channelID string, limit int) *mod
 
 			m.logger.Errorf("GetPostsForChannel failed for %s (%s) at page %d: %v", channelName, channelID, idx, err)
 
-			if len(finalPostList.Order) == 0 {
-				return nil
-			}
-
-			return finalPostList
+			return nil
 		}
 
 		retryCount = 0
@@ -328,26 +347,32 @@ func (m *Client) GetPosts(ctx context.Context, channelID string, limit int) *mod
 }
 
 func (m *Client) appendPostPage(finalPostList, res *model.PostList, remaining int) int {
-	order := res.Order
-	if len(order) > remaining {
-		order = order[:remaining]
-	}
+	added := 0
 
-	finalPostList.Order = append(finalPostList.Order, order...)
+	for _, postID := range res.Order {
+		if added >= remaining {
+			break
+		}
 
-	for _, postID := range order {
+		if _, dup := finalPostList.Posts[postID]; dup {
+			continue
+		}
+
 		post, exists := res.Posts[postID]
 		if !exists || post == nil {
 			continue
 		}
 
+		finalPostList.Order = append(finalPostList.Order, postID)
 		finalPostList.Posts[postID] = post
+		added++
+
 		if m.postCache != nil && !strings.HasPrefix(post.Type, model.PostSystemMessagePrefix) {
 			m.postCache.Add(postID, post)
 		}
 	}
 
-	return len(order)
+	return added
 }
 
 func (m *Client) GetPostThread(ctx context.Context, postID string) *model.PostList {
@@ -367,7 +392,7 @@ func (m *Client) GetPostThread(ctx context.Context, postID string) *model.PostLi
 			}
 
 			for _, post := range res.Posts {
-				if m.postCache != nil && !strings.HasPrefix(post.Type, model.PostSystemMessagePrefix) {
+				if post != nil && m.postCache != nil && !strings.HasPrefix(post.Type, model.PostSystemMessagePrefix) {
 					m.postCache.Add(post.Id, post)
 				}
 			}
@@ -420,7 +445,7 @@ func (m *Client) GetPostsSince(ctx context.Context, channelID string, time int64
 			}
 
 			for _, post := range res.Posts {
-				if m.postCache != nil && !strings.HasPrefix(post.Type, model.PostSystemMessagePrefix) {
+				if post != nil && m.postCache != nil && !strings.HasPrefix(post.Type, model.PostSystemMessagePrefix) {
 					m.postCache.Add(post.Id, post)
 				}
 			}
@@ -590,7 +615,7 @@ func (m *Client) SearchPosts(ctx context.Context, query string) *model.PostList 
 			}
 
 			for _, post := range res.Posts {
-				if m.postCache != nil && !strings.HasPrefix(post.Type, model.PostSystemMessagePrefix) {
+				if post != nil && m.postCache != nil && !strings.HasPrefix(post.Type, model.PostSystemMessagePrefix) {
 					m.postCache.Add(post.Id, post)
 				}
 			}
