@@ -96,6 +96,15 @@ func TestMastodonLogoutLatchesConnectedPurgesCachesAndBlocksEvents(t *testing.T)
 	assert.Equal(t, int32(0), connectCalls.Load())
 	assert.Empty(t, evCh)
 
+	// Post-logout notifyWsError is suppressed.
+	var errCalls atomic.Int32
+
+	m.onWsError = func(error) {
+		errCalls.Add(1)
+	}
+	m.notifyWsError(errors.New("late stream error"))
+	assert.Equal(t, int32(0), errCalls.Load())
+
 	// Auth expiry latch also keeps Connected() false.
 	m2 := &Mastodon{}
 	m2.connected.Store(true)
@@ -185,6 +194,12 @@ func TestMastodonMsgChannelGuardsActionAndTimeout(t *testing.T) {
 		t.Fatal("expected error for unknown channelID")
 	}
 
+	// Empty CTCP ACTION is rejected without hitting the API.
+	_, err = m.MsgChannel(t.Context(), "mastodon", "\x01ACTION   \x01")
+	if err == nil {
+		t.Fatal("expected error for blank CTCP ACTION")
+	}
+
 	// CTCP ACTION is unwrapped and config.UserAgent is attached.
 	id, err := m.MsgChannel(t.Context(), "mastodon", "\x01ACTION waves hello\x01")
 	if err != nil {
@@ -272,4 +287,33 @@ func TestMastodonIsolatedLoggerDoesNotMutateStandardLogger(t *testing.T) {
 
 	assert.Equal(t, logrus.DebugLevel, getMastodonLogger().Logger.GetLevel())
 	assert.Equal(t, logrus.WarnLevel, logrus.StandardLogger().GetLevel())
+}
+
+func TestMastodonTransportRoundTripNilHeaderSetsUserAgent(t *testing.T) {
+	var gotUA string
+
+	tr := &mastodonStreamTransport{
+		api: roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+			gotUA = req.Header.Get("User-Agent")
+
+			return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody}, nil
+		}),
+	}
+
+	req := &http.Request{Method: http.MethodGet}
+
+	resp, err := tr.RoundTrip(req)
+	if err != nil {
+		t.Fatalf("RoundTrip with nil Header failed: %v", err)
+	}
+
+	_ = resp.Body.Close()
+
+	assert.Equal(t, config.UserAgent, gotUA)
+}
+
+type roundTripperFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripperFunc) RoundTrip(req *http.Request) (*http.Response, error) {
+	return f(req)
 }

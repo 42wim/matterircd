@@ -107,6 +107,10 @@ func (t *mastodonStreamTransport) closeIfRetired(gen uint64, rt http.RoundTrippe
 func (t *mastodonStreamTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	if req != nil && req.Header.Get("User-Agent") == "" {
 		req = req.Clone(req.Context())
+		if req.Header == nil {
+			req.Header = make(http.Header)
+		}
+
 		req.Header.Set("User-Agent", config.UserAgent)
 	}
 

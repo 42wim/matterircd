@@ -282,6 +282,9 @@ func (m *Mastodon) MsgChannel(ctx context.Context, channelID, text string) (stri
 
 	if after, ok := strings.CutPrefix(text, "\x01ACTION "); ok {
 		text = strings.TrimSuffix(after, "\x01")
+		if strings.TrimSpace(text) == "" {
+			return "", errors.New("mastodon: empty status")
+		}
 	}
 
 	timeout := 10 * time.Second
@@ -585,7 +588,7 @@ func isMastodonAuthError(err error) bool {
 }
 
 func (m *Mastodon) notifyWsError(err error) {
-	if m.onWsError == nil {
+	if m.onWsError == nil || m.loggedOut.Load() {
 		return
 	}
 
