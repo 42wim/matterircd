@@ -1813,6 +1813,10 @@ func (m *Mattermost) Join(ctx context.Context, channelName string) (string, stri
 	teamID := ""
 
 	if teamName, chName, ok := strings.Cut(channelName, "/"); ok {
+		if teamName == "" || chName == "" {
+			return "", "", errors.New("channel not found: check if the channel exists, if you are using the URL slug, or if it is private")
+		}
+
 		team, err := m.mc.GetTeamByName(ctx, teamName)
 		if team == nil {
 			if err != nil {
@@ -3189,8 +3193,13 @@ func (m *Mattermost) handleWsActionPost(ctx context.Context, rmsg *model.WebSock
 		userUpdated, _ := extraProps["username"].(string)
 		dmUser := m.GetDMUser(ctx, dmchannel)
 		me := m.GetMe()
-		isSelf := (me != nil && userUpdated != "" && (userUpdated == me.Username || userUpdated == me.Nick)) ||
-			(data.UserId != "" && data.UserId == m.myUserID())
+
+		var isSelf bool
+		if userUpdated != "" {
+			isSelf = me != nil && userUpdated == me.Username
+		} else {
+			isSelf = data.UserId != "" && data.UserId == m.myUserID()
+		}
 
 		if isSelf {
 			d.Sender = ghost
@@ -5740,7 +5749,13 @@ func getServerVersion(ctx context.Context, cfg *config.Config, cred bridge.Crede
 			tr := base.Clone()
 			defer tr.CloseIdleConnections()
 
-			tr.TLSClientConfig = &tls.Config{InsecureSkipVerify: true} //nolint:gosec // user-configured SkipTLSVerify
+			if tr.TLSClientConfig != nil {
+				tr.TLSClientConfig = tr.TLSClientConfig.Clone()
+			} else {
+				tr.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS12}
+			}
+
+			tr.TLSClientConfig.InsecureSkipVerify = true
 
 			client = &http.Client{Transport: tr}
 		}

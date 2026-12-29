@@ -258,3 +258,88 @@ func TestMattermostStage1GetServerVersionSkipTLSVerifyAndUserAgent(t *testing.T)
 	assert.Equal(t, "10.2.0.1234", ver)
 	assert.Equal(t, config.UserAgent, gotUA)
 }
+
+func TestMattermostStage1ModifyPostParentCacheJoinValidationAndDMHeaderSelf(t *testing.T) {
+	const (
+		chID    = "ch000000000000000000000001"
+		dmChID  = "dm000000000000000000000001"
+		meID    = "me000000000000000000000000"
+		botID   = "55n7z5xprfrj5qza7m1rqj7zpe"
+		rootID  = "rootpost000000000000000001"
+		repID   = "replypst000000000000000002"
+		ghostID = "99999999999999999999999999"
+		badPost = "ghostpst000000000000000003"
+	)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+
+		switch {
+		case r.Method == http.MethodDelete && strings.HasSuffix(r.URL.Path, "/posts/"+repID):
+			_, _ = w.Write([]byte(`{"status":"OK"}`))
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/posts/"+badPost):
+			_, _ = w.Write([]byte(`{"id":"` + badPost + `","channel_id":"` + chID + `","user_id":"` + ghostID + `","message":"hello"}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	m, _, entry := newMattermostExclusionFixture(t, "[mattermost]\nPreferNickname = true\n")
+	m.mc.Client = model.NewAPIv4Client(srv.URL)
+
+	// 1. ModifyPost delete evicts threaded reply keyed under rootID in msgLastSentCache.
+	m.msgLastSentCache.Add(rootID, lastSentEntry{postID: repID, summary: "town-square: reply"})
+
+	err := m.ModifyPost(t.Context(), repID, "")
+	if err != nil {
+		t.Fatalf("ModifyPost delete failed: %v", err)
+	}
+
+	assert.Empty(t, m.GetLastSentMsgs())
+
+	// 2. getCachedPostInfo (via formatMessageLogged) does not poison msgParentCache when post author cannot be resolved.
+	replyToBad := &model.Post{Id: "repbad00000000000000000001", ChannelId: chID, RootId: badPost, UserId: meID, Message: "reply"}
+	formatted := m.formatMessageLogged(t.Context(), replyToBad, string(model.WebsocketEventPosted), false, entry)
+	assert.Equal(t, "reply", formatted)
+	assert.False(t, m.msgParentCache.Contains(badPost))
+
+	// 3. Join rejects malformed empty team/channel segments around '/'.
+	_, _, err = m.Join(t.Context(), "#/ops")
+	if err == nil {
+		t.Fatal("expected Join to reject empty team segment")
+	}
+
+	_, _, err = m.Join(t.Context(), "#other/")
+	if err == nil {
+		t.Fatal("expected Join to reject empty channel segment")
+	}
+
+	// 4. buildSystemDMEvent matches extraProps["username"] against me.Username (not me.Nick)
+	//    so PreferNickname colliding with peer's Username does not misattribute peer's header change to self.
+	m.mc.UpdateUser(&model.User{Id: botID, Username: "is-flux-bot"})
+	m.mc.Lock()
+	m.mc.User.Nickname = "is-flux-bot"
+	m.mc.Unlock()
+
+	hdrPost := &model.Post{
+		Id:        "hdrpost0000000000000000001",
+		ChannelId: dmChID,
+		UserId:    meID,
+		Type:      model.PostTypeHeaderChange,
+		Props: model.StringInterface{
+			"username":   "is-flux-bot",
+			"new_header": "peer topic",
+		},
+	}
+	evHdr := model.NewWebSocketEvent(model.WebsocketEventPosted, "", dmChID, "", nil, "")
+	evHdr.Add("channel_type", string(model.ChannelTypeDirect))
+	evHdr.Add("channel_name", botID+"__"+meID)
+	m.handleWsActionPost(t.Context(), evHdr, hdrPost, nil, entry)
+
+	dmEv := <-m.eventChan
+	if data, ok := dmEv.Data.(*bridge.DirectMessageEvent); assert.True(t, ok) {
+		assert.Equal(t, botID, data.Sender.User)
+		assert.Equal(t, meID, data.Receiver.User)
+	}
+}

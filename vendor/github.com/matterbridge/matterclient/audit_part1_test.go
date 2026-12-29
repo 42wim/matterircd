@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -146,6 +147,8 @@ func TestPruneDepartedTeamsOnLeaveAndReconnect(t *testing.T) {
 		keepID  = "teamkeep012345678901234567"
 		goneID  = "teamgone012345678901234567"
 		leftID  = "teamleft012345678901234567"
+		goneCh  = "changone012345678901234567"
+		leftCh  = "chanleft012345678901234567"
 		keepNam = "team1"
 	)
 
@@ -174,9 +177,16 @@ func TestPruneDepartedTeamsOnLeaveAndReconnect(t *testing.T) {
 	c.Users.publicChannelsSynced = map[string]struct{}{keepID: {}, goneID: {}, leftID: {}}
 	c.Users.teams[goneID] = map[string]struct{}{myID: {}}
 	c.Users.teams[leftID] = map[string]struct{}{myID: {}}
+	c.Users.channelData[goneCh] = &model.Channel{Id: goneCh, TeamId: goneID, Name: "gone-ops", Type: model.ChannelTypeOpen}
+	c.Users.channelData[leftCh] = &model.Channel{Id: leftCh, TeamId: leftID, Name: "left-ops", Type: model.ChannelTypeOpen}
+	c.Users.channels[goneCh] = map[string]struct{}{myID: {}}
+	c.Users.channels[leftCh] = map[string]struct{}{myID: {}}
+	c.Users.markJoinedLocked(goneCh)
+	c.Users.markJoinedLocked(leftCh)
 	c.Users.mu.Unlock()
 
-	// 1. Live WebsocketEventLeaveTeam for self prunes OtherTeams and publicChannelsSynced.
+	// 1. Live WebsocketEventLeaveTeam for self prunes OtherTeams/publicChannelsSynced while
+	//    leaving team channels intact for bridge/mattermost's RemoveUserFromTeamChannelsCache.
 	evLeave := model.NewWebSocketEvent(model.WebsocketEventLeaveTeam, leftID, "", "", nil, "")
 	evLeave.Add("user_id", myID)
 	evLeave.Add("team_id", leftID)
@@ -186,7 +196,12 @@ func TestPruneDepartedTeamsOnLeaveAndReconnect(t *testing.T) {
 		t.Fatal("expected live self leave_team to prune team from OtherTeams")
 	}
 
-	// 2. initUserTeams on reconnect prunes teams absent from GetTeamsForUser.
+	removed := c.RemoveUserFromTeamChannelsCache(leftID, myID)
+	if !slices.Contains(removed, leftCh) || c.IsChannelMember(leftCh) {
+		t.Fatalf("expected RemoveUserFromTeamChannelsCache to return %q and mark left, got %v", leftCh, removed)
+	}
+
+	// 2. initUserTeams on reconnect prunes teams absent from GetTeamsForUser AND their joinedChannels.
 	_, err := c.initUserTeams(t.Context())
 	if err != nil {
 		t.Fatalf("initUserTeams failed: %v", err)
@@ -196,13 +211,18 @@ func TestPruneDepartedTeamsOnLeaveAndReconnect(t *testing.T) {
 		t.Fatal("expected initUserTeams to prune departed team from OtherTeams")
 	}
 
+	if c.IsChannelMember(goneCh) {
+		t.Fatal("expected initUserTeams to remove offline-departed team channels from joinedChannels")
+	}
+
 	c.Users.mu.RLock()
 	_, syncedGone := c.Users.publicChannelsSynced[goneID]
 	_, syncedLeft := c.Users.publicChannelsSynced[leftID]
+	_, inGoneCh := c.Users.channels[goneCh][myID]
 	c.Users.mu.RUnlock()
 
-	if syncedGone || syncedLeft {
-		t.Fatal("expected departed teams pruned from publicChannelsSynced")
+	if syncedGone || syncedLeft || inGoneCh {
+		t.Fatal("expected departed teams pruned from publicChannelsSynced and channel members")
 	}
 }
 

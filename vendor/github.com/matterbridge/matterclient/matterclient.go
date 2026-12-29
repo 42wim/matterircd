@@ -1077,6 +1077,10 @@ func (m *Client) pruneDepartedTeams(activeTeamIDs map[string]struct{}) {
 
 	if m.Team != nil {
 		if _, ok := activeTeamIDs[m.Team.ID]; !ok {
+			if !slices.Contains(removed, m.Team.ID) {
+				removed = append(removed, m.Team.ID)
+			}
+
 			m.Team = nil
 		}
 	}
@@ -1086,8 +1090,14 @@ func (m *Client) pruneDepartedTeams(activeTeamIDs map[string]struct{}) {
 		return
 	}
 
+	myID := m.currentUserID()
+
 	m.Users.mu.Lock()
 	for _, teamID := range removed {
+		if myID != "" {
+			m.removeUserFromTeamChannelsLocked(teamID, myID, true)
+		}
+
 		delete(m.Users.publicChannelsSynced, teamID)
 		delete(m.Users.teams, teamID)
 	}
@@ -2380,8 +2390,12 @@ func (m *Client) logoutInternal(ctx context.Context, invalidateSession bool) err
 		discardWs(ws)
 	}
 
-	if m.Client != nil && m.Client.HTTPClient != nil {
-		m.Client.HTTPClient.CloseIdleConnections()
+	m.RLock()
+	httpClient := m.Client
+	m.RUnlock()
+
+	if httpClient != nil && httpClient.HTTPClient != nil {
+		httpClient.HTTPClient.CloseIdleConnections()
 	}
 
 	// NOTE: We no longer wipe the m.Users maps here.
@@ -3250,12 +3264,13 @@ func (m *Client) maintainUsersCache(ctx context.Context, msg *Message) {
 		}
 
 		if userID != "" && teamID != "" {
+			m.UpdateTeamUsersCacheRemove(teamID, userID)
+
 			if myID := m.currentUserID(); myID != "" && userID == myID {
-				m.RemoveUserFromTeamChannelsCache(teamID, userID)
-			} else {
-				m.UpdateTeamUsersCacheRemove(teamID, userID)
-				m.Users.lastUpdated.Store(time.Now().Unix())
+				m.removeDepartedTeam(teamID)
 			}
+
+			m.Users.lastUpdated.Store(time.Now().Unix())
 		}
 
 	case model.WebsocketEventUserRemoved:
