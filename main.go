@@ -15,6 +15,7 @@ import (
 	"runtime"
 	"runtime/debug"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -379,6 +380,8 @@ const (
 	mutexProfileFraction = 100
 )
 
+var minProfilingSummaryInterval = 10 * time.Second
+
 func shutdownProfilingServer(srv *http.Server) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -406,15 +409,28 @@ func handleProfilingStats(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	data = append(data, '\n')
+
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Content-Length", strconv.Itoa(len(data)))
 
 	if r.Method == http.MethodHead {
 		return
 	}
 
-	data = append(data, '\n')
 	_, _ = w.Write(data)
+}
+
+func newProfilingHandler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/debug/stats", handleProfilingStats)
+	mux.Handle("/", http.DefaultServeMux)
+
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Del("Content-Encoding")
+		mux.ServeHTTP(w, r)
+	})
 }
 
 func startProfilingServer(bindAddr string) *http.Server {
@@ -429,18 +445,9 @@ func startProfilingServer(bindAddr string) *http.Server {
 	runtime.SetBlockProfileRate(blockProfileRateNs)
 	runtime.SetMutexProfileFraction(mutexProfileFraction)
 
-	mux := http.NewServeMux()
-	mux.HandleFunc("/debug/stats", handleProfilingStats)
-	mux.Handle("/", http.DefaultServeMux)
-
-	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Del("Content-Encoding")
-		mux.ServeHTTP(w, r)
-	})
-
 	srv := &http.Server{
 		Addr:              bindAddr,
-		Handler:           handler,
+		Handler:           newProfilingHandler(),
 		ReadHeaderTimeout: 3 * time.Second,
 	}
 
@@ -455,6 +462,10 @@ func startProfilingServer(bindAddr string) *http.Server {
 }
 
 func startProfilingSummaryLoop(interval time.Duration) (chan struct{}, chan struct{}) {
+	if interval <= 0 {
+		interval = minProfilingSummaryInterval
+	}
+
 	stop := make(chan struct{})
 	done := make(chan struct{})
 
@@ -541,13 +552,19 @@ func (p *profilingController) apply(rc *config.RuntimeConfig) {
 		p.server = startProfilingServer(bindAddr)
 	}
 
-	if rc.ProfilingSummaryInterval <= 0 {
+	interval := rc.ProfilingSummaryInterval
+	if interval > 0 && interval < minProfilingSummaryInterval {
+		logger.Warnf("profiling: ProfilingSummaryInterval %s is too small, clamping to %s", interval, minProfilingSummaryInterval)
+		interval = minProfilingSummaryInterval
+	}
+
+	if interval <= 0 {
 		p.stopSummaryLocked()
-	} else if p.summaryStop == nil || p.summaryInterval != rc.ProfilingSummaryInterval {
+	} else if p.summaryStop == nil || p.summaryInterval != interval {
 		p.stopSummaryLocked()
-		logger.Infof("profiling: periodic summary enabled (interval %s)", rc.ProfilingSummaryInterval)
-		p.summaryStop, p.summaryDone = startProfilingSummaryLoop(rc.ProfilingSummaryInterval)
-		p.summaryInterval = rc.ProfilingSummaryInterval
+		logger.Infof("profiling: periodic summary enabled (interval %s)", interval)
+		p.summaryStop, p.summaryDone = startProfilingSummaryLoop(interval)
+		p.summaryInterval = interval
 	}
 }
 

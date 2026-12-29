@@ -1705,6 +1705,18 @@ func (s *server) ChannelCount() int {
 	return len(s.channels)
 }
 
+func (s *server) uniqueChannelCount() int {
+	s.RLock()
+	defer s.RUnlock()
+
+	seen := make(map[Channel]struct{}, len(s.channels))
+	for _, ch := range s.channels {
+		seen[ch] = struct{}{}
+	}
+
+	return len(seen)
+}
+
 func (s *server) UserCount() int {
 	s.RLock()
 	defer s.RUnlock()

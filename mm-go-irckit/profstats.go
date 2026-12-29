@@ -20,6 +20,8 @@ import (
 // ProfilingSnapshot is a point-in-time cumulative snapshot of runtime,
 // persistence, IRC, and per-bridge profiling counters.
 type ProfilingSnapshot struct {
+	PID           int                            `json:"pid"`
+	StartedAt     time.Time                      `json:"started_at"`
 	Timestamp     time.Time                      `json:"timestamp"`
 	UptimeSeconds float64                        `json:"uptime_seconds"`
 	Runtime       RuntimeStatsSnapshot           `json:"runtime"`
@@ -46,6 +48,7 @@ type IRCStatsSnapshot struct {
 	LinesSent       int64 `json:"lines_sent"`
 	CommandsIn      int64 `json:"commands_in"`
 	PrivmsgsIn      int64 `json:"privmsgs_in"`
+	Keepalives      int64 `json:"keepalives,omitempty"`
 	WriteQueuePeak  int64 `json:"write_queue_peak"`
 	WriteQueueDrops int64 `json:"write_queue_drops"`
 	CmdQueuePeak    int64 `json:"cmd_queue_peak"`
@@ -112,6 +115,8 @@ type LiveStateSnapshot struct {
 }
 
 type protocolCounters struct {
+	proto string
+
 	eventsTotal         atomic.Int64
 	eventsMessages      atomic.Int64
 	eventsReplayed      atomic.Int64
@@ -142,6 +147,7 @@ type globalProfStats struct {
 	ircLinesSent    atomic.Int64
 	ircCommandsIn   atomic.Int64
 	ircPrivmsgsIn   atomic.Int64
+	ircKeepalives   atomic.Int64
 	writeQueuePeak  atomic.Int64
 	writeQueueDrops atomic.Int64
 	cmdQueuePeak    atomic.Int64
@@ -174,6 +180,7 @@ func resetProfilingStats() {
 	profStats.ircLinesSent.Store(0)
 	profStats.ircCommandsIn.Store(0)
 	profStats.ircPrivmsgsIn.Store(0)
+	profStats.ircKeepalives.Store(0)
 	profStats.writeQueuePeak.Store(0)
 	profStats.writeQueueDrops.Store(0)
 	profStats.cmdQueuePeak.Store(0)
@@ -214,7 +221,7 @@ func (g *globalProfStats) protocol(proto string) *protocolCounters {
 		return pc
 	}
 
-	pc = &protocolCounters{}
+	pc = &protocolCounters{proto: proto}
 	g.protos[proto] = pc
 
 	return pc
@@ -307,7 +314,7 @@ func recordBoltRepliedThreadsFlush(err error) {
 
 func (u *User) protoStatsFor(br bridge.Bridger) *protocolCounters {
 	if u != nil && u.UserBridge != nil {
-		if ps := u.protoStats.Load(); ps != nil {
+		if ps := u.protoStats.Load(); ps != nil && (br == nil || ps.proto == br.Protocol()) {
 			return ps
 		}
 	}
@@ -364,7 +371,13 @@ func (u *User) recordBridgeEventDeduped(br bridge.Bridger) {
 	}
 }
 
-func (u *User) recordIRCLineSent() {
+func (u *User) recordIRCLineSent(cmd string) {
+	// Keepalive PONG replies are paired with inbound PING in ircKeepalives so
+	// idle bridges stay quiet in irc_tx/irc_rx checkpoint deltas.
+	if cmd == irc.PONG {
+		return
+	}
+
 	profStats.ircLinesSent.Add(1)
 
 	if u != nil && u.UserBridge != nil {
@@ -375,6 +388,12 @@ func (u *User) recordIRCLineSent() {
 }
 
 func (u *User) recordIRCCommand(cmd string) {
+	if cmd == irc.PING {
+		profStats.ircKeepalives.Add(1)
+
+		return
+	}
+
 	profStats.ircCommandsIn.Add(1)
 
 	isPrivmsg := cmd == irc.PRIVMSG
@@ -574,14 +593,23 @@ func readLinuxRSSBytes() uint64 {
 }
 
 func readLinuxOpenFDs() int {
-	entries, err := os.ReadDir("/proc/self/fd")
+	f, err := os.Open("/proc/self/fd")
 	if err != nil {
 		return 0
 	}
 
-	// Exclude the directory FD opened by os.ReadDir itself.
-	if len(entries) > 0 {
-		return len(entries) - 1
+	defer func() {
+		_ = f.Close()
+	}()
+
+	names, err := f.Readdirnames(-1)
+	if err != nil {
+		return 0
+	}
+
+	// Exclude the directory FD opened by os.Open itself.
+	if len(names) > 0 {
+		return len(names) - 1
 	}
 
 	return 0
@@ -665,7 +693,12 @@ func scrapeLiveSessions(bridges map[string]BridgeStatsSnapshot) {
 		b.Sessions++
 
 		if u.Srv != nil {
-			b.Live.Channels += u.Srv.ChannelCount()
+			if srv, ok := u.Srv.(*server); ok {
+				b.Live.Channels += srv.uniqueChannelCount()
+			} else {
+				b.Live.Channels += u.Srv.ChannelCount()
+			}
+
 			b.Live.GhostUsers += u.Srv.UserCount()
 		}
 
@@ -688,7 +721,9 @@ func CollectProfilingSnapshot() ProfilingSnapshot {
 	scrapeLiveSessions(bridges)
 
 	return ProfilingSnapshot{
-		Timestamp:     now,
+		PID:           os.Getpid(),
+		StartedAt:     profStats.startTime.UTC(),
+		Timestamp:     now.UTC(),
 		UptimeSeconds: now.Sub(profStats.startTime).Seconds(),
 		Runtime:       collectRuntimeStats(),
 		Clients:       int(activeClients.Load()),
@@ -696,6 +731,7 @@ func CollectProfilingSnapshot() ProfilingSnapshot {
 			LinesSent:       profStats.ircLinesSent.Load(),
 			CommandsIn:      profStats.ircCommandsIn.Load(),
 			PrivmsgsIn:      profStats.ircPrivmsgsIn.Load(),
+			Keepalives:      profStats.ircKeepalives.Load(),
 			WriteQueuePeak:  profStats.writeQueuePeak.Load(),
 			WriteQueueDrops: profStats.writeQueueDrops.Load(),
 			CmdQueuePeak:    profStats.cmdQueuePeak.Load(),
@@ -771,12 +807,11 @@ func formatBridgeDeltaLine(proto string, prevB, curB BridgeStatsSnapshot) (strin
 		return fmt.Sprintf("  %s: idle (users=%d ch=%d)", proto, curB.Live.BridgeUsers, curB.Live.Channels), true
 	}
 
-	fields := [10]struct {
+	fields := [9]struct {
 		label string
 		delta int64
 	}{
 		{"msg", deltaInt64(curB.Events.Messages, prevB.Events.Messages)},
-		{"replay", dReplay},
 		{"file", deltaInt64(curB.Events.Files, prevB.Events.Files)},
 		{"react", deltaInt64(curB.Events.Reactions, prevB.Events.Reactions)},
 		{"typing", deltaInt64(curB.Events.Typing, prevB.Events.Typing)},
@@ -801,6 +836,10 @@ func formatBridgeDeltaLine(proto string, prevB, curB BridgeStatsSnapshot) (strin
 
 	if len(breakdown) > 0 {
 		fmt.Fprintf(&line, " (%s)", strings.Join(breakdown, ", "))
+	}
+
+	if dReplay > 0 {
+		fmt.Fprintf(&line, " replay=+%d", dReplay)
 	}
 
 	fmt.Fprintf(&line, " irc_tx=+%d irc_rx=+%d", dTx, dRx)

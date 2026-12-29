@@ -85,10 +85,12 @@ func TestProfilingStatsCountersAndLiveSnapshot(t *testing.T) {
 	u.recordBridgeEventShed(br)
 	u.recordBridgeEventDeduped(br)
 
-	u.recordIRCLineSent()
-	u.recordIRCLineSent()
+	u.recordIRCLineSent(irc.PRIVMSG)
+	u.recordIRCLineSent(irc.NOTICE)
+	u.recordIRCLineSent(irc.PONG)
 	u.recordIRCCommand(irc.PRIVMSG)
 	u.recordIRCCommand(irc.WHOIS)
+	u.recordIRCCommand(irc.PING)
 
 	recordWriteQueueDepth(12)
 	recordWriteQueueDepth(7)
@@ -120,6 +122,8 @@ func TestProfilingStatsCountersAndLiveSnapshot(t *testing.T) {
 
 	snap := CollectProfilingSnapshot()
 
+	assert.Positive(t, snap.PID)
+	assert.False(t, snap.StartedAt.IsZero())
 	assert.Positive(t, snap.Runtime.Goroutines)
 	assert.Positive(t, snap.Runtime.HeapLiveBytes)
 	assert.Positive(t, snap.Runtime.AllocBytesTotal)
@@ -132,6 +136,7 @@ func TestProfilingStatsCountersAndLiveSnapshot(t *testing.T) {
 	assert.Equal(t, int64(2), snap.IRC.LinesSent)
 	assert.Equal(t, int64(2), snap.IRC.CommandsIn)
 	assert.Equal(t, int64(1), snap.IRC.PrivmsgsIn)
+	assert.Equal(t, int64(1), snap.IRC.Keepalives)
 	assert.Equal(t, int64(25), snap.IRC.WriteQueuePeak)
 	assert.Equal(t, int64(1), snap.IRC.WriteQueueDrops)
 	assert.Equal(t, int64(9), snap.IRC.CmdQueuePeak)
@@ -183,7 +188,7 @@ func TestProfilingStatsCountersAndLiveSnapshot(t *testing.T) {
 	assert.Equal(t, int64(14), mm.LastSync.MsgsReplayed)
 
 	assert.Equal(t, 1, mm.Live.JoinedChannels)
-	assert.GreaterOrEqual(t, mm.Live.Channels, 1)
+	assert.Equal(t, 1, mm.Live.Channels)
 	assert.GreaterOrEqual(t, mm.Live.GhostUsers, 1)
 	assert.Equal(t, 42, mm.Live.BridgeUsers)
 	assert.Equal(t, 2, mm.Live.ShortIDs)
@@ -216,7 +221,7 @@ func TestProfilingStatsConcurrentCollectAndUpdate(t *testing.T) {
 		wg.Go(func() {
 			for range 100 {
 				u.recordBridgeEvent(br, &bridge.Event{Data: &bridge.ChannelMessageEvent{}})
-				u.recordIRCLineSent()
+				u.recordIRCLineSent(irc.PRIVMSG)
 				u.recordIRCCommand(irc.PRIVMSG)
 				recordWriteQueueDepth(16)
 				recordCmdQueueDepth(3)
@@ -336,7 +341,34 @@ func TestFormatProfilingSummary(t *testing.T) {
 	out := FormatProfilingSummary(prev, cur)
 
 	assert.Contains(t, out, "profiling summary (last 30m | uptime 1h30m): goroutines=152 (+2) heap=22.0MB (+2.0MB) rss=99.0MB (-1.0MB) alloc=+8.0MB gc=+12 fds=42 clients=2 irc_tx=+44 irc_rx=+6 boltdb=+9 tx_drops=+1 cmd_drops=+2 boltdb_err=+1")
-	assert.Contains(t, out, "  mattermost: events=+35 (msg=+8, replay=+3, typing=+15, status=+12, shed=+1, dedup=+2) irc_tx=+44 irc_rx=+6 reconn=+1 users=1736 ch=481")
+	assert.Contains(t, out, "  mattermost: events=+35 (msg=+8, typing=+15, status=+12, shed=+1, dedup=+2) replay=+3 irc_tx=+44 irc_rx=+6 reconn=+1 users=1736 ch=481")
 	assert.Contains(t, out, "  slack: idle (users=5 ch=8)")
 	assert.NotContains(t, out, "signal:")
+}
+
+func TestProfilingStatsProtocolSwitchAttribution(t *testing.T) {
+	resetProfilingStats()
+	t.Cleanup(resetProfilingStats)
+
+	srv := ServerConfig{Name: "switch"}.Server()
+	u := NewUserBridge(nopNetConn{}, srv, nil, nil)
+	mmBr := &profStatsTestBridge{replayTestBridge: &replayTestBridge{protocol: "mattermost"}}
+	slackBr := &profStatsTestBridge{replayTestBridge: &replayTestBridge{protocol: "slack"}}
+
+	u.eventLoopMutex.Lock()
+	u.setBridgeLocked(mmBr)
+	u.setBridgeLocked(slackBr)
+	u.eventLoopMutex.Unlock()
+
+	// Trailing callbacks holding the old mattermost bridge must not credit slack.
+	u.recordBridgeEvent(mmBr, &bridge.Event{Data: &bridge.ChannelMessageEvent{}})
+	u.recordUsersLoadDuration(mmBr, 450*time.Millisecond)
+	u.recordBridgeEvent(slackBr, &bridge.Event{Data: &bridge.TypingEvent{}})
+
+	snap := CollectProfilingSnapshot()
+	assert.Equal(t, int64(1), snap.Bridges["mattermost"].Events.Messages)
+	assert.Equal(t, int64(450), snap.Bridges["mattermost"].LastSync.UsersLoadMs)
+	assert.Equal(t, int64(0), snap.Bridges["slack"].Events.Messages)
+	assert.Equal(t, int64(1), snap.Bridges["slack"].Events.Typing)
+	assert.Nil(t, snap.Bridges["slack"].LastSync)
 }

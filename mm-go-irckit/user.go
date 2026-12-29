@@ -855,7 +855,7 @@ func (u *User) processOutboundWrite(item *outboundWrite, batchErr error, bf buff
 	*dirty = true
 	*batchMsgs++
 
-	u.recordIRCLineSent()
+	u.recordIRCLineSent(msg.Command)
 
 	return nil
 }
@@ -891,7 +891,7 @@ func (u *User) writeDirectSanitized(msg *irc.Message, skipLog bool) error {
 	u.recordWriteErr(err)
 
 	if err == nil {
-		u.recordIRCLineSent()
+		u.recordIRCLineSent(msg.Command)
 	}
 
 	return err
