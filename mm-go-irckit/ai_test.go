@@ -363,6 +363,24 @@ func TestCapSummarizeThreadEventsAppliesSinceAndCount(t *testing.T) {
 	}
 }
 
+func assertSingleLineTranscriptBounds(t *testing.T, u *User) {
+	t.Helper()
+
+	oversized := []*bridge.Event{
+		{Data: &bridge.ChannelMessageEvent{Sender: &bridge.UserInfo{Nick: "alice"}, Text: strings.Repeat("🔥", 20)}},
+	}
+
+	trunc, truncCount := u.buildSummarizeTranscript(oversized, 24)
+	if truncCount != 1 || len(trunc) > 24 || !utf8.ValidString(trunc) || !strings.HasSuffix(trunc, "\n") {
+		t.Fatalf("expected valid UTF-8 truncated single line <= 24 bytes, got count=%d len=%d valid=%v %q", truncCount, len(trunc), utf8.ValidString(trunc), trunc)
+	}
+
+	trunc1, trunc1Count := u.buildSummarizeTranscript(oversized, 1)
+	if trunc1Count != 1 || len(trunc1) != 1 || trunc1 != "\n" {
+		t.Fatalf("expected maxBytes=1 to return 1-byte newline, got count=%d len=%d %q", trunc1Count, len(trunc1), trunc1)
+	}
+}
+
 func TestBuildSummarizeTranscriptBoundsBytesAndSkipsEmpty(t *testing.T) {
 	t.Parallel()
 
@@ -419,14 +437,7 @@ func TestBuildSummarizeTranscriptBoundsBytesAndSkipsEmpty(t *testing.T) {
 	}
 
 	// Single oversized UTF-8 message truncates cleanly on a valid UTF-8 rune boundary.
-	oversized := []*bridge.Event{
-		{Data: &bridge.ChannelMessageEvent{Sender: &bridge.UserInfo{Nick: "alice"}, Text: strings.Repeat("🔥", 20)}},
-	}
-
-	trunc, truncCount := u.buildSummarizeTranscript(oversized, 24)
-	if truncCount != 1 || len(trunc) > 24 || !utf8.ValidString(trunc) || !strings.HasSuffix(trunc, "\n") {
-		t.Fatalf("expected valid UTF-8 truncated single line <= 24 bytes, got count=%d len=%d valid=%v %q", truncCount, len(trunc), utf8.ValidString(trunc), trunc)
-	}
+	assertSingleLineTranscriptBounds(t, u)
 
 	// Empty transcript skips the AI HTTP request entirely and replies clearly.
 	svc := NewUser(nil)

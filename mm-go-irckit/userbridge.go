@@ -204,6 +204,7 @@ type UserBridge struct {
 
 	repliedFlushMu sync.Mutex
 	repliedMu      sync.Mutex
+	repliedBridge  bridge.Bridger
 	repliedThreads map[string][]string
 	repliedDirty   bool
 
@@ -2434,7 +2435,12 @@ func (u *User) handleChannelUpdateEvent(e *bridge.ChannelUpdateEvent) {
 	// Retire an unjoined cached channel still registered under the old name so
 	// subsequent lookups or joins do not stay bound to #oldname.
 	if len(staleChannels) == 0 {
-		if ch, exists := u.Srv.HasChannel(e.ChannelID); exists && ch.String() != newIRCChanStr && !ch.HasUser(u) {
+		ch, exists := u.Srv.HasChannel(e.ChannelID)
+		if !exists {
+			ch, exists = u.Srv.HasChannel(ID(e.ChannelID))
+		}
+
+		if exists && ch.String() != newIRCChanStr && !ch.HasUser(u) {
 			retireChannel(ch, nil, "")
 		}
 
@@ -4962,7 +4968,7 @@ func (u *User) replayHistoryEvents(ctx context.Context, br bridge.Bridger, brcha
 
 			u.recordSeenID(brchannel.ID, parentID, false)
 
-			if len(lines) > 0 {
+			if len(lines) > 0 || lastFileIdx != -1 {
 				u.recordSeenID(brchannel.ID, msgID, isNewPost)
 			}
 
@@ -6797,7 +6803,7 @@ func (u *User) pruneUpdateCounter() {
 
 	u.updateCounterMutex.Lock()
 	for chID, t := range u.updateCounter {
-		if now.Sub(t) >= updateLastViewedDebounce {
+		if !u.updatePending[chID] && now.Sub(t) >= updateLastViewedDebounce {
 			delete(u.updateCounter, chID)
 		}
 	}

@@ -159,6 +159,15 @@ func TestStage4cReplaySyncDedupAndJoinReplayDedup(t *testing.T) {
 					Text:      "join replay msg",
 					Files:     []*bridge.File{file3},
 				}},
+				{Data: &bridge.ChannelMessageEvent{
+					ChannelID: "ch-2",
+					MessageID: "msg-file-only",
+					Event:     "replay",
+					CreateAt:  3500,
+					Sender:    sender,
+					Text:      "",
+					Files:     []*bridge.File{file1},
+				}},
 			}
 		},
 	}
@@ -200,6 +209,7 @@ func TestStage4cReplaySyncDedupAndJoinReplayDedup(t *testing.T) {
 	assert.Contains(t, out3, "join.png")
 	assert.True(t, u.hasDeliveredID("ch-2", "msg-3"))
 	assert.True(t, u.hasDeliveredFile("ch-2", "msg-3", file3))
+	assert.True(t, u.hasDeliveredID("ch-2", "msg-file-only"), "file-only replay post must record seen/delivered short ID")
 
 	// Repeat manual REPLAY still replays on demand.
 	ok = u.replayHistoryFor(u.sessionContext(), br, &bridge.ChannelInfo{ID: "ch-2", Name: "random"}, 2500, "2500")
@@ -501,12 +511,13 @@ func TestStage4cChannelRenamePreservesGhostsAndTopicAndGuardsDelete(t *testing.T
 	assert.Contains(t, wire, "bob")
 	assert.Contains(t, wire, "TOPIC #new-room :Sprint 42")
 
-	// Unjoined cached channel is retired without joining u.
+	// Unjoined cached channel (including lowercase ID key with uppercase event ChannelID)
+	// is retired without joining u.
 	unjoined := u.Srv.ChannelWithName("ch-unjoined", "#unjoined-old")
 	assert.False(t, unjoined.HasUser(u))
 
 	u.handleChannelUpdateEvent(&bridge.ChannelUpdateEvent{
-		ChannelID: "ch-unjoined",
+		ChannelID: "CH-UNJOINED",
 		Name:      "unjoined-new",
 	})
 
@@ -670,6 +681,19 @@ func TestStage4cUpdateLastViewedTrailingCoalescing(t *testing.T) {
 	_, _, shouldRun = u.reserveLastViewedSlot("ch-1", t0.Add(2*time.Second), 0)
 	assert.False(t, shouldRun)
 
+	// pruneUpdateCounter must keep entries that still have a pending trailing flush
+	// even if updateCounter[ch-1] is older than updateLastViewedDebounce.
+	u.updateCounterMutex.Lock()
+	u.updateCounter["ch-1"] = time.Now().Add(-2 * updateLastViewedDebounce)
+	u.updateCounterMutex.Unlock()
+	u.pruneUpdateCounter()
+
+	u.updateCounterMutex.Lock()
+	_, preservedWhilePending := u.updateCounter["ch-1"]
+	u.updateCounter["ch-1"] = t0
+	u.updateCounterMutex.Unlock()
+	assert.True(t, preservedWhilePending, "pruneUpdateCounter must not evict channel while updatePending is true")
+
 	// Fire the trailing task with a tiny delay; once inside br.UpdateLastViewed, updatePending
 	// must already be cleared so a message arriving during the RPC can schedule another trailing flush.
 	u.scheduleTrailingLastViewed(br, "ch-1", 10*time.Millisecond)
@@ -785,13 +809,14 @@ func TestStage4cDMHardLineSplitWithContextRespectsWireBudget(t *testing.T) {
 	}
 }
 
-// #25: flushRepliedThreadsFor preserves repliedDirty when bridge is nil, and resolveRepliedChannelArg
-// resolves multi-team joined channels via u.Srv.HasChannel.
+// #25: flushRepliedThreadsFor preserves repliedDirty when bridge is nil or stale, and
+// resolveRepliedChannelArg resolves multi-team joined channels case-insensitively.
 func TestStage4cRepliedFlushNilBridgeAndMultiTeamArg(t *testing.T) {
 	t.Parallel()
 
-	br := &replayTestBridge{protocol: serviceMattermost}
-	u, _ := newTestUserBridge(t, "[mattermost]\nHighlightRepliedThreads = \"true\"\n", br)
+	brA := &replayTestBridge{protocol: serviceMattermost}
+	brB := &replayTestBridge{protocol: serviceMatrix}
+	u, _ := newTestUserBridge(t, "[mattermost]\nHighlightRepliedThreads = \"true\"\n[matrix]\nHighlightRepliedThreads = \"true\"\n", brA)
 
 	u.addRepliedThread("ch-1", "root-1")
 	u.flushRepliedThreadsFor(nil)
@@ -801,13 +826,37 @@ func TestStage4cRepliedFlushNilBridgeAndMultiTeamArg(t *testing.T) {
 	u.repliedMu.Unlock()
 	assert.True(t, stillDirty, "flushRepliedThreadsFor(nil) must preserve repliedDirty")
 
-	ch := u.Srv.ChannelWithName("ch-team2-ops", "#team2/ops")
+	// Switching to brB and calling flushRepliedThreadsFor(stale brA) must neither steal
+	// brB's dirty flag nor write brB's threads into brA's BoltDB bucket.
+	u.eventLoopMutex.Lock()
+	u.setBridgeLocked(brB)
+	u.eventLoopMutex.Unlock()
+
+	u.clearRepliedThreadsCache()
+	u.addRepliedThread("!room:example.org", "$ev-root")
+	u.flushRepliedThreadsFor(brA)
+
+	u.repliedMu.Lock()
+	stillDirtyAfterStale := u.repliedDirty
+	u.repliedMu.Unlock()
+	assert.True(t, stillDirtyAfterStale, "flushRepliedThreadsFor(staleBr) must preserve active bridge repliedDirty")
+
+	// Clear in-memory state first so loadRepliedThreadsFor(brA) reflects only BoltDB contents.
+	u.clearRepliedThreadsCache()
+	u.loadRepliedThreadsFor(brA, serviceMattermost)
+	assert.False(t, u.isRepliedThread("!room:example.org", "$ev-root"), "stale bridge flush must not write new bridge threads into old protocol bucket")
+
+	ch := u.Srv.ChannelWithName("ch-team2-ops", "#Team2/Ops")
 	mustJoinStage4c(t, ch, u)
 
 	svc := newStage4bServiceUser()
 	id, ok := u.resolveRepliedChannelArg(svc, "#team2/ops")
 	assert.True(t, ok)
 	assert.Equal(t, "ch-team2-ops", id)
+
+	idUpper, okUpper := u.resolveRepliedChannelArg(svc, "#TEAM2/OPS")
+	assert.True(t, okUpper)
+	assert.Equal(t, "ch-team2-ops", idUpper)
 }
 
 // #26: syncInitialSelfStatus must not emit duplicate 306 RPL_NOWAWAY if user ran /AWAY mid-login.

@@ -28,10 +28,6 @@ const (
 	eventDMTopic                  = "dm_topic"
 )
 
-func (u *User) repliedThreadCacheSize() int {
-	return u.repliedThreadCacheSizeFor(u.currentBridge())
-}
-
 func (u *User) repliedThreadCacheSizeFor(br bridge.Bridger) int {
 	if u.hasSharedCfgFor(br) && u.sharedCfgFor(br).RepliedThreadsCacheSize > 0 {
 		return u.sharedCfgFor(br).RepliedThreadsCacheSize
@@ -87,6 +83,8 @@ func (u *User) addRepliedThread(channelID, threadID string) {
 		return
 	}
 
+	br := u.currentBridge()
+
 	u.repliedMu.Lock()
 	defer u.repliedMu.Unlock()
 
@@ -103,11 +101,15 @@ func (u *User) addRepliedThread(channelID, threadID string) {
 		ids = slices.Delete(ids, idx, idx+1)
 	}
 
-	maxSize := u.repliedThreadCacheSize()
+	maxSize := u.repliedThreadCacheSizeFor(br)
 
 	ids = append(ids, threadID)
 	if len(ids) > maxSize {
 		ids = slices.Clone(ids[len(ids)-maxSize:])
+	}
+
+	if br != nil {
+		u.repliedBridge = br
 	}
 
 	u.repliedThreads[channelID] = ids
@@ -237,6 +239,7 @@ func (u *User) loadRepliedThreadsFor(br bridge.Bridger, protocol string) {
 	}
 
 	u.repliedMu.Lock()
+	u.repliedBridge = br
 	u.repliedThreads = loaded
 	u.repliedDirty = false
 	u.repliedMu.Unlock()
@@ -246,11 +249,11 @@ func (u *User) flushRepliedThreads() {
 	u.flushRepliedThreadsFor(u.currentBridge())
 }
 
-func (u *User) takeDirtyRepliedThreads() (map[string][]string, bool) {
+func (u *User) takeDirtyRepliedThreadsFor(br bridge.Bridger) (map[string][]string, bool) {
 	u.repliedMu.Lock()
 	defer u.repliedMu.Unlock()
 
-	if !u.repliedDirty {
+	if !u.repliedDirty || (u.repliedBridge != nil && u.repliedBridge != br) {
 		return nil, false
 	}
 
@@ -264,6 +267,14 @@ func (u *User) takeDirtyRepliedThreads() (map[string][]string, bool) {
 	u.repliedDirty = false
 
 	return snap, true
+}
+
+func (u *User) restoreDirtyRepliedThreadsFor(br bridge.Bridger) {
+	u.repliedMu.Lock()
+	if u.repliedBridge == nil || u.repliedBridge == br {
+		u.repliedDirty = true
+	}
+	u.repliedMu.Unlock()
 }
 
 func (u *User) flushRepliedThreadsFor(br bridge.Bridger) {
@@ -284,7 +295,7 @@ func (u *User) flushRepliedThreadsFor(br bridge.Bridger) {
 		return
 	}
 
-	snap, dirty := u.takeDirtyRepliedThreads()
+	snap, dirty := u.takeDirtyRepliedThreadsFor(br)
 	if !dirty {
 		return
 	}
@@ -294,10 +305,7 @@ func (u *User) flushRepliedThreadsFor(br bridge.Bridger) {
 	data, err := json.Marshal(snap)
 	if err != nil {
 		logger.Debugf("replied threads marshal failed: %v", err)
-
-		u.repliedMu.Lock()
-		u.repliedDirty = true
-		u.repliedMu.Unlock()
+		u.restoreDirtyRepliedThreadsFor(br)
 
 		return
 	}
@@ -312,10 +320,7 @@ func (u *User) flushRepliedThreadsFor(br bridge.Bridger) {
 	})
 	if err != nil {
 		logger.Debugf("replied threads flush failed: %v", err)
-
-		u.repliedMu.Lock()
-		u.repliedDirty = true
-		u.repliedMu.Unlock()
+		u.restoreDirtyRepliedThreadsFor(br)
 	}
 }
 
@@ -324,6 +329,7 @@ func (u *User) clearRepliedThreadsCache() {
 	defer u.repliedFlushMu.Unlock()
 
 	u.repliedMu.Lock()
+	u.repliedBridge = nil
 	clear(u.repliedThreads)
 	u.repliedDirty = false
 	u.repliedMu.Unlock()
@@ -455,6 +461,18 @@ func (u *User) resolveRepliedChannelArg(toUser *User, channelArg string) (string
 		return ch.ID(), true
 	}
 
+	if lower := strings.ToLower(channelArg); lower != channelArg {
+		if ch, ok := u.Srv.HasChannel(lower); ok {
+			return ch.ID(), true
+		}
+	}
+
+	for _, ch := range u.Channels() {
+		if strings.EqualFold(ch.String(), channelArg) {
+			return ch.ID(), true
+		}
+	}
+
 	br := u.currentBridge()
 	if br == nil {
 		return "", false
@@ -482,11 +500,17 @@ func (u *User) resolveRepliedChannelArg(toUser *User, channelArg string) (string
 
 func (u *User) repliedClear(toUser *User, args []string) {
 	if len(args) == 0 || (len(args) == 1 && args[0] == "*") {
+		br := u.currentBridge()
+
 		u.repliedMu.Lock()
 
 		total := 0
 		for _, ids := range u.repliedThreads {
 			total += len(ids)
+		}
+
+		if br != nil {
+			u.repliedBridge = br
 		}
 
 		clear(u.repliedThreads)
@@ -558,12 +582,18 @@ func (u *User) resolveRepliedTargets(targetChID string, rawIDs []string) (map[st
 }
 
 func (u *User) removeRepliedThreads(targetChID string, rawIDs []string) (int, error) {
+	br := u.currentBridge()
+
 	if targetChID != "" && len(rawIDs) == 0 {
 		u.repliedMu.Lock()
 		defer u.repliedMu.Unlock()
 
 		n := len(u.repliedThreads[targetChID])
 		if n > 0 {
+			if br != nil {
+				u.repliedBridge = br
+			}
+
 			delete(u.repliedThreads, targetChID)
 			u.repliedDirty = true
 		}
@@ -604,6 +634,10 @@ func (u *User) removeRepliedThreads(targetChID string, rawIDs []string) (int, er
 	}
 
 	if removed > 0 {
+		if br != nil {
+			u.repliedBridge = br
+		}
+
 		u.repliedDirty = true
 	}
 
