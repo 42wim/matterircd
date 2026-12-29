@@ -176,7 +176,14 @@ func (u *User) getSummarizeEvents(target string, query summarizeQuery) (string, 
 		return "", nil, errors.New("not logged in")
 	}
 
-	ctx := u.sessionContext()
+	return u.getSummarizeEventsFor(u.sessionContext(), br, target, query)
+}
+
+func (u *User) getSummarizeEventsFor(ctx context.Context, br bridge.Bridger, target string, query summarizeQuery) (string, []*bridge.Event, error) {
+	if br == nil {
+		return "", nil, errors.New("not logged in")
+	}
+
 	target = strings.TrimSpace(target)
 
 	// Post / Thread ID (@@<id>)
@@ -449,6 +456,14 @@ func summarize(u *User, toUser *User, args []string, service string) {
 		model = query.Model
 	}
 
+	br := u.currentBridge()
+	if br == nil {
+		u.MsgUser(toUser, "Not logged in.")
+		return
+	}
+
+	sessionCtx := u.sessionContext()
+
 	token := cfg.GetToken(provider)
 
 	var (
@@ -523,8 +538,12 @@ func summarize(u *User, toUser *User, args []string, service string) {
 	default:
 		switch {
 		case cfg.ServiceAccountFile != "":
-			geminiClient, err := ai.NewGeminiClient(u.ctx, cfg.ServiceAccountFile, cfg.Project, cfg.Location, model)
+			geminiClient, err := ai.NewGeminiClient(sessionCtx, cfg.ServiceAccountFile, cfg.Project, cfg.Location, model)
 			if err != nil {
+				if u.isSessionStale(br, sessionCtx) {
+					return
+				}
+
 				u.MsgUser(toUser, fmt.Sprintf("Failed to initialize Gemini AI: %v", err))
 
 				return
@@ -550,15 +569,15 @@ func summarize(u *User, toUser *User, args []string, service string) {
 		}
 	}
 
-	br := u.currentBridge()
-	if br == nil {
-		u.MsgUser(toUser, "Not logged in.")
+	if u.isSessionStale(br, sessionCtx) {
 		return
 	}
 
-	sessionCtx := u.sessionContext()
+	contextLabel, events, err := u.getSummarizeEventsFor(sessionCtx, br, args[0], query)
+	if u.isSessionStale(br, sessionCtx) {
+		return
+	}
 
-	contextLabel, events, err := u.getSummarizeEvents(args[0], query)
 	if err != nil {
 		u.MsgUser(toUser, err.Error())
 
@@ -573,6 +592,9 @@ func summarize(u *User, toUser *User, args []string, service string) {
 
 	if geminiClient, ok := aiClient.(*ai.GeminiClient); ok {
 		model = geminiClient.ResolveModel(sessionCtx, model)
+		if u.isSessionStale(br, sessionCtx) {
+			return
+		}
 	}
 
 	fmtCfg := br.FormatterConfig()
@@ -659,6 +681,10 @@ func summarize(u *User, toUser *User, args []string, service string) {
 	startTime := time.Now()
 
 	summaryResult, err := aiClient.Summarize(sessionCtx, prompt, query.Thinking)
+	if u.isSessionStale(br, sessionCtx) {
+		return
+	}
+
 	if err != nil {
 		logger.Warnf("AI summarization failed for %s requested by %s: %v", contextLabel, nick, err)
 		u.MsgUser(toUser, fmt.Sprintf("Summarization failed: %v", err))

@@ -121,6 +121,85 @@ type userSession struct {
 	clientUser          string
 	clientHost          string
 	clientReal          string
+
+	serviceWg      sync.WaitGroup
+	serviceSemOnce sync.Once
+	serviceCmdSem  chan struct{}
+}
+
+const (
+	maxConcurrentServiceCommands = 8
+	serviceCmdLogin              = "login"
+	serviceCmdLogout             = "logout"
+)
+
+func (u *User) serviceSemaphore() chan struct{} {
+	if u == nil || u.userSession == nil {
+		return nil
+	}
+
+	u.serviceSemOnce.Do(func() {
+		if u.serviceCmdSem == nil {
+			u.serviceCmdSem = make(chan struct{}, maxConcurrentServiceCommands)
+		}
+	})
+
+	return u.serviceCmdSem
+}
+
+func isControlServiceCommand(raw string) bool {
+	cleaned := utils.StripIRCFormatting(raw)
+
+	args, err := parseCommandString(cleaned)
+	if err == nil && len(args) > 0 {
+		cmd := strings.ToLower(args[0])
+
+		return cmd == serviceCmdLogin || cmd == serviceCmdLogout
+	}
+
+	fields := strings.Fields(cleaned)
+	if len(fields) == 0 {
+		return false
+	}
+
+	cmd := strings.ToLower(strings.Trim(fields[0], `"'`))
+
+	return cmd == serviceCmdLogin || cmd == serviceCmdLogout
+}
+
+func (u *User) startServiceCommand(service string, toUser *User, rawTrailing string) {
+	if u == nil || u.userSession == nil {
+		go u.handleServiceBot(service, toUser, rawTrailing)
+		return
+	}
+
+	isControl := isControlServiceCommand(rawTrailing)
+	sem := u.serviceSemaphore()
+
+	if !isControl && sem != nil {
+		select {
+		case sem <- struct{}{}:
+		default:
+			u.MsgUser(toUser, "too many service commands in flight, please wait")
+			return
+		}
+	}
+
+	u.serviceWg.Go(func() {
+		if !isControl && sem != nil {
+			defer func() { <-sem }()
+		}
+
+		u.handleServiceBot(service, toUser, rawTrailing)
+	})
+}
+
+func (u *User) waitServiceCommands() {
+	if u == nil || u.userSession == nil {
+		return
+	}
+
+	u.serviceWg.Wait()
 }
 
 func (u *User) getNick() string {
@@ -2066,7 +2145,7 @@ func isLoginToken(s string) bool {
 	cleaned := utils.StripIRCFormatting(s)
 	trimmed := strings.Trim(strings.TrimSpace(cleaned), `"'`)
 
-	return strings.EqualFold(trimmed, "login")
+	return strings.EqualFold(trimmed, serviceCmdLogin)
 }
 
 func isSensitiveServiceTrailing(trailing string) bool {

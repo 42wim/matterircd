@@ -124,10 +124,16 @@ func (u *User) syncInitialSelfStatus(br bridge.Bridger) {
 		return
 	}
 
-	callCtx, cancel := context.WithTimeout(u.ctx, antiIdleCallTimeout)
+	sessionCtx := u.sessionContext()
+
+	callCtx, cancel := context.WithTimeout(sessionCtx, antiIdleCallTimeout)
 	defer cancel()
 
 	status, _ := br.StatusUser(callCtx, me.User)
+	if u.isSessionStale(br, sessionCtx) {
+		return
+	}
+
 	base := baseStatus(status)
 
 	// Do not lock out anti-idle on initial "offline" at login time (presence may

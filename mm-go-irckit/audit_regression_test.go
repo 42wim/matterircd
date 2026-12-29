@@ -1156,7 +1156,7 @@ func TestChannelAndScrollbackMultilineCTCPActionFraming(t *testing.T) {
 		u.Srv.Add(bobUser)
 
 		bob := &bridge.UserInfo{User: "u-bob", Nick: "bob", Host: "mm.local"}
-		dispatchHistoricalEvent(u, br, nil, &bridge.Event{
+		dispatchHistoricalEvent(u.sessionContext(), u, br, nil, &bridge.Event{
 			Type: "direct_message",
 			Data: &bridge.DirectMessageEvent{
 				ChannelID: "dm-bob",
