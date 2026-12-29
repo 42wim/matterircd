@@ -3,6 +3,7 @@ package mattermost
 import (
 	"cmp"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -33,6 +34,11 @@ const (
 	postTypeCustomMatterpoll = "custom_matterpoll"
 )
 
+type lastSentEntry struct {
+	postID  string
+	summary string
+}
+
 type Mattermost struct {
 	mc          *matterclient.Client
 	credentials bridge.Credentials
@@ -53,7 +59,7 @@ type Mattermost struct {
 
 	dmChannelCache   *lru.Cache[string, string]
 	msgParentCache   *lru.Cache[string, CachedPost]
-	msgLastSentCache *lru.Cache[string, string]
+	msgLastSentCache *lru.Cache[string, lastSentEntry]
 
 	cfg *config.Config
 
@@ -712,10 +718,13 @@ func (m *Mattermost) onUsersLoaded() {
 
 func (m *Mattermost) GetLastSentMsgs() []string {
 	data := make([]string, 0)
+	if m.msgLastSentCache == nil {
+		return data
+	}
 
 	for _, k := range m.msgLastSentCache.Keys() {
-		if msg, ok := m.msgLastSentCache.Get(k); ok {
-			data = append(data, "[@@"+fmt.Sprint(k)+"] "+msg)
+		if entry, ok := m.msgLastSentCache.Get(k); ok {
+			data = append(data, "[@@"+k+"] "+entry.summary)
 		}
 	}
 
@@ -809,7 +818,7 @@ func New(ctx context.Context, cfg *config.Config, cred bridge.Credentials, event
 
 	m.dmChannelCache, _ = lru.New[string, string](128)
 	m.msgParentCache, _ = lru.New[string, CachedPost](128)
-	m.msgLastSentCache, _ = lru.New[string, string](128)
+	m.msgLastSentCache, _ = lru.New[string, lastSentEntry](128)
 
 	mc, err := m.loginToMattermost(ctx, ourlog, onWsConnect, onWsDisconnect)
 	if err != nil {
@@ -1029,9 +1038,9 @@ func (m *Mattermost) SendTyping(ctx context.Context, channelName string) {
 func (m *Mattermost) loginToMattermost(ctx context.Context, ourlog *logrus.Logger, onWsConnect func(), onWsDisconnect func(error)) (*matterclient.Client, error) {
 	rc := m.cfg.Current()
 
-	matterclient.Matterircd = true
-
 	mc := matterclient.New(m.credentials.Login, m.credentials.Pass, m.credentials.Team, m.credentials.Server, m.credentials.MFAToken)
+	mc.Matterircd = true
+
 	if rc.Mattermost.Insecure {
 		mc.NoTLS = true
 	}
@@ -1796,6 +1805,11 @@ func (m *Mattermost) IsChannelMember(channelID string) bool {
 }
 
 func (m *Mattermost) Join(ctx context.Context, channelName string) (string, string, error) {
+	channelName = strings.TrimSpace(strings.TrimPrefix(channelName, "#"))
+	if channelName == "" || m.mc.IsDMChannelName(channelName) {
+		return "", "", errors.New("channel not found: check if the channel exists, if you are using the URL slug, or if it is private")
+	}
+
 	teamID := ""
 
 	if teamName, chName, ok := strings.Cut(channelName, "/"); ok {
@@ -1821,6 +1835,10 @@ func (m *Mattermost) Join(ctx context.Context, channelName string) (string, stri
 		return "", "", fmt.Errorf("channel not found: check if the channel exists, if you are using the URL slug, or if it is private")
 	}
 
+	if ch := m.mc.GetCachedChannel(channelID); ch != nil && (ch.Type == model.ChannelTypeDirect || m.mc.IsDMChannelName(ch.Name)) {
+		return "", "", errors.New("cannot join direct message channel")
+	}
+
 	err := m.mc.JoinChannel(ctx, channelID)
 	logger.Debugf("Join channel %s (id: %s), err: %v", channelName, channelID, err)
 
@@ -1844,7 +1862,7 @@ func (m *Mattermost) List(ctx context.Context) (map[string]string, error) {
 
 	for _, channel := range append(m.mc.GetChannels(), m.mc.GetMoreChannels()...) {
 		// FIXME: This needs to be broken up into multiple messages to fit <510 chars
-		if channel.Type == model.ChannelTypeDirect || m.mc.IsDMChannelName(channel.Name) {
+		if channel.DeleteAt > 0 || channel.Type == model.ChannelTypeDirect || m.mc.IsDMChannelName(channel.Name) {
 			continue
 		}
 
@@ -1875,6 +1893,14 @@ func (m *Mattermost) listChannelName(ctx context.Context, channel *model.Channel
 }
 
 func (m *Mattermost) Part(ctx context.Context, channelID string) error {
+	if channelID == "" {
+		return errors.New("channel not found")
+	}
+
+	if ch := m.mc.GetCachedChannel(channelID); ch != nil && (ch.Type == model.ChannelTypeDirect || m.mc.IsDMChannelName(ch.Name)) {
+		return errors.New("cannot part direct message channel")
+	}
+
 	return m.mc.RemoveUserFromChannel(ctx, channelID, m.myUserID())
 }
 
@@ -2033,14 +2059,28 @@ func (m *Mattermost) MsgChannelThread(ctx context.Context, channelID, parentID, 
 
 func (m *Mattermost) ModifyPost(ctx context.Context, msgID, text string) error {
 	if text == "" {
-		return m.mc.DeleteMessage(ctx, msgID)
+		err := m.mc.DeleteMessage(ctx, msgID)
+		if err != nil {
+			return err
+		}
+
+		m.evictLastSentPost(msgID, "")
+
+		return nil
 	}
 
 	_, err := m.mc.PatchPost(ctx, msgID, &model.PostPatch{
 		Message: &text,
 	})
+	if err != nil {
+		return err
+	}
 
-	return err
+	if m.msgParentCache != nil {
+		m.msgParentCache.Remove(msgID)
+	}
+
+	return nil
 }
 
 func (m *Mattermost) AddReaction(ctx context.Context, msgID, emoji string) error {
@@ -2294,13 +2334,17 @@ func (m *Mattermost) GetChannelUserIDs(ctx context.Context, channelID string) ([
 }
 
 func (m *Mattermost) GetDMChannelID(ctx context.Context, userID string) string {
+	if userID == "" {
+		return ""
+	}
+
 	if channelID, ok := m.dmChannelCache.Get(userID); ok {
 		return channelID
 	}
 
 	dmName := m.mc.GetDMChannelName(m.myUserID(), userID)
 
-	channelID := m.GetChannelID(ctx, dmName, "")
+	channelID := m.mc.GetChannelID(ctx, dmName, "")
 	if channelID != "" {
 		m.dmChannelCache.Add(userID, channelID)
 	}
@@ -2323,7 +2367,12 @@ func (m *Mattermost) GetDMUser(ctx context.Context, channelName string) *bridge.
 		return nil
 	}
 
-	return m.GetUser(ctx, otherUserID)
+	user := m.GetUser(ctx, otherUserID)
+	if user == nil || user.User == "" {
+		return nil
+	}
+
+	return user
 }
 
 func (m *Mattermost) GetDMUserIDs(channelName string) (string, string, bool) {
@@ -2730,28 +2779,54 @@ func mattermostBlockquoteChar(fc config.FormatterConfig, useUnicode bool) string
 	}
 }
 
-//nolint:funcorder,funlen
-func (m *Mattermost) wsActionPostSkip(ctx context.Context, data *model.Post, rmsg *model.WebSocketEvent, userLogExcluded, postLogExcluded bool, logger *logrus.Entry) bool {
-	myID := m.myUserID()
-	if myID == "" || data.UserId != myID {
+func effectiveCreateAt(ts int64) int64 {
+	if ts > 0 {
+		return ts
+	}
+
+	return time.Now().UnixMilli()
+}
+
+func (m *Mattermost) evictLastSentPost(postID, rootID string) {
+	if m.msgLastSentCache == nil || postID == "" {
+		return
+	}
+
+	m.msgLastSentCache.Remove(postID)
+
+	if rootID != "" {
+		if entry, ok := m.msgLastSentCache.Peek(rootID); ok && entry.postID == postID {
+			m.msgLastSentCache.Remove(rootID)
+		}
+
+		return
+	}
+
+	for _, k := range m.msgLastSentCache.Keys() {
+		if entry, ok := m.msgLastSentCache.Peek(k); ok && entry.postID == postID {
+			m.msgLastSentCache.Remove(k)
+		}
+	}
+}
+
+func (m *Mattermost) hasLastSentPost(postID, rootID string) bool {
+	if m.msgLastSentCache == nil || postID == "" {
 		return false
 	}
 
-	extraProps := data.GetProps()
-	if tag, ok := extraProps["matterircd_"+myID]; !ok || tag != m.instanceTag {
-		return false
+	key := postID
+	if rootID != "" {
+		key = rootID
 	}
 
-	if data.Type == model.PostTypeLeaveChannel || data.Type == model.PostTypeJoinChannel {
-		traceUnlessExcludedf(userLogExcluded, logger, "our own join/leave message. not relaying %#v", data.Message)
-		return true
-	}
+	entry, ok := m.msgLastSentCache.Peek(key)
 
-	rc := m.cfg.Current()
+	return ok && entry.postID == postID
+}
 
-	// Show own edited / deleted
-	if !rc.Mattermost.DisableShowOwnModified && (rmsg.EventType() == model.WebsocketEventPostEdited || rmsg.EventType() == model.WebsocketEventPostDeleted) {
-		return false
+func (m *Mattermost) recordLastSentPost(ctx context.Context, data *model.Post, rc *config.RuntimeConfig, postLogExcluded bool, logger *logrus.Entry) {
+	if m.msgLastSentCache == nil || data == nil || data.Id == "" {
+		return
 	}
 
 	customEmoji := rc.Mattermost.Formatter.CustomEmoji
@@ -2760,13 +2835,12 @@ func (m *Mattermost) wsActionPostSkip(ctx context.Context, data *model.Post, rms
 	useUnicode := rc.Mattermost.Formatter.Unicode
 	blockquoteChar := mattermostBlockquoteChar(rc.Mattermost.Formatter, useUnicode)
 	inlineCode := rc.Mattermost.Formatter.MarkdownInlineCode
-
 	shortenMsgLen := rc.Mattermost.ShortenRepliesTo
 
 	channel := m.GetChannelName(ctx, data.ChannelId)
 
 	if m.mc.IsDMChannelName(channel) {
-		if receiver := m.GetDMUser(ctx, channel); receiver != nil {
+		if receiver := m.GetDMUser(ctx, channel); receiver != nil && receiver.Username != "" {
 			channel = receiver.Username
 		}
 	}
@@ -2801,7 +2875,50 @@ func (m *Mattermost) wsActionPostSkip(ctx context.Context, data *model.Post, rms
 
 	lastSentMsg := utils.FormatAndShortenSummary(data.Message, opts)
 	cachedMsg := channel + ": " + lastSentMsg + sbSuffix.String()
-	m.msgLastSentCache.Add(msgID, cachedMsg)
+	m.msgLastSentCache.Add(msgID, lastSentEntry{postID: data.Id, summary: cachedMsg})
+}
+
+func (m *Mattermost) wsActionPostSkip(ctx context.Context, data *model.Post, rmsg *model.WebSocketEvent, userLogExcluded, postLogExcluded bool, logger *logrus.Entry) bool {
+	myID := m.myUserID()
+	if myID == "" || data.UserId != myID {
+		return false
+	}
+
+	extraProps := data.GetProps()
+	if tag, ok := extraProps["matterircd_"+myID]; !ok || tag != m.instanceTag {
+		return false
+	}
+
+	if data.Type == model.PostTypeLeaveChannel || data.Type == model.PostTypeJoinChannel {
+		traceUnlessExcludedf(userLogExcluded, logger, "our own join/leave message. not relaying %#v", data.Message)
+		return true
+	}
+
+	rc := m.cfg.Current()
+	evType := rmsg.EventType()
+
+	// Show own edited / deleted
+	if !rc.Mattermost.DisableShowOwnModified && (evType == model.WebsocketEventPostEdited || evType == model.WebsocketEventPostDeleted) {
+		return false
+	}
+
+	switch evType {
+	case model.WebsocketEventPostDeleted:
+		if m.msgParentCache != nil {
+			m.msgParentCache.Remove(data.Id)
+		}
+
+		m.evictLastSentPost(data.Id, data.RootId)
+		traceUnlessExcludedf(postLogExcluded, logger, "deleted message is from this matterircd instance, not relaying %#v", data.Id)
+
+		return true
+	case model.WebsocketEventPostEdited:
+		if m.msgParentCache != nil {
+			m.msgParentCache.Remove(data.Id)
+		}
+	}
+
+	m.recordLastSentPost(ctx, data, rc, postLogExcluded, logger)
 
 	traceUnlessExcludedf(postLogExcluded, logger, "message is sent from this matterircd instance, not relaying %#v", data.Message)
 
@@ -2851,6 +2968,10 @@ func (m *Mattermost) getCachedPostInfo(ctx context.Context, postID string, newLe
 	}
 
 	parentUser := m.GetUser(ctx, post.UserId)
+	if parentUser == nil || parentUser.Nick == "" {
+		return CachedPost{}, fmt.Errorf("could not resolve author %s for post %s", post.UserId, postID)
+	}
+
 	parentMessage := utils.FormatAndShortenSummary(msg, opts)
 
 	if rc.Mattermost.DisableDefaultMentions {
@@ -2913,6 +3034,8 @@ func (m *Mattermost) handleWsActionLeaveTeam(ctx context.Context, rmsg *model.We
 		return
 	}
 
+	ts := effectiveCreateAt(0)
+
 	for _, chID := range channelIDs {
 		event := &bridge.Event{
 			Type: "channel_remove", //nolint:goconst
@@ -2922,6 +3045,7 @@ func (m *Mattermost) handleWsActionLeaveTeam(ctx context.Context, rmsg *model.We
 				},
 				ChannelID: chID,
 				Text:      "Left team",
+				CreateAt:  ts,
 			},
 		}
 
@@ -3019,9 +3143,10 @@ func (m *Mattermost) handleWsActionPost(ctx context.Context, rmsg *model.WebSock
 		ghost = m.GetUser(ctx, data.UserId)
 	}
 
-	if ghost == nil {
+	if ghost == nil || ghost.Nick == "" {
 		ghost = &bridge.UserInfo{
 			Nick: data.UserId,
+			User: data.UserId,
 		}
 	}
 
@@ -3058,12 +3183,16 @@ func (m *Mattermost) handleWsActionPost(ctx context.Context, rmsg *model.WebSock
 			ChannelID: data.ChannelId,
 			MessageID: data.Id,
 			Event:     eventType,
+			CreateAt:  effectiveCreateAt(data.CreateAt),
 		}
 
 		userUpdated, _ := extraProps["username"].(string)
 		dmUser := m.GetDMUser(ctx, dmchannel)
+		me := m.GetMe()
+		isSelf := (me != nil && userUpdated != "" && (userUpdated == me.Username || userUpdated == me.Nick)) ||
+			(data.UserId != "" && data.UserId == m.myUserID())
 
-		if userUpdated == m.GetMe().Nick {
+		if isSelf {
 			d.Sender = ghost
 			d.Receiver = dmUser
 		} else {
@@ -3168,6 +3297,7 @@ func (m *Mattermost) handleWsActionPost(ctx context.Context, rmsg *model.WebSock
 				MessageID:   msgID,
 				ParentID:    parentID,
 				Event:       string(rmsg.EventType()),
+				CreateAt:    effectiveCreateAt(data.CreateAt),
 			},
 		}
 
@@ -3177,9 +3307,10 @@ func (m *Mattermost) handleWsActionPost(ctx context.Context, rmsg *model.WebSock
 	}
 
 	eventType := rmsg.EventType()
-	// Check for edits/deletes to manage cache
-	if eventType == model.WebsocketEventPostEdited || eventType == model.WebsocketEventPostDeleted {
-		// check if we have an edited direct message (channels have __)
+	// Check for edits/deletes (and DM ephemeral messages) to manage channelType and caches.
+	if eventType == model.WebsocketEventPostEdited || eventType == model.WebsocketEventPostDeleted ||
+		(eventType == model.WebsocketEventEphemeralMessage && channelType == "") {
+		// check if we have a direct message (channels have __)
 		name := m.GetChannelName(ctx, data.ChannelId)
 		if m.mc.IsDMChannelName(name) {
 			channelType = "D"
@@ -3190,12 +3321,33 @@ func (m *Mattermost) handleWsActionPost(ctx context.Context, rmsg *model.WebSock
 		}
 
 		dmchannel = name
+	}
 
+	if eventType == model.WebsocketEventPostEdited || eventType == model.WebsocketEventPostDeleted {
 		// We need to remove it from the cache so that replies use the latest msg.
-		m.msgParentCache.Remove(data.Id)
+		if m.msgParentCache != nil {
+			m.msgParentCache.Remove(data.Id)
+		}
+
+		if eventType == model.WebsocketEventPostDeleted {
+			m.evictLastSentPost(data.Id, data.RootId)
+		} else if data.UserId == m.myUserID() && m.hasLastSentPost(data.Id, data.RootId) {
+			m.recordLastSentPost(ctx, data, rc, postLogExcluded, logger)
+		}
 	}
 
 	formattedMsg := m.formatMessageLogged(ctx, data, string(eventType), postLogExcluded, logger)
+
+	var fileEvent *bridge.Event
+	if len(data.FileIds) > 0 {
+		fileEvent = m.buildFileEvent(ctx, channelType, ghost, data, rmsg, postLogExcluded, logger)
+	}
+
+	if formattedMsg == "" && fileEvent == nil {
+		return
+	}
+
+	createAt := effectiveCreateAt(data.CreateAt)
 
 	var msgEvent *bridge.Event
 
@@ -3207,7 +3359,7 @@ func (m *Mattermost) handleWsActionPost(ctx context.Context, rmsg *model.WebSock
 			MessageID: data.Id,
 			Event:     string(eventType),
 			ParentID:  data.RootId,
-			CreateAt:  data.CreateAt,
+			CreateAt:  createAt,
 		}
 
 		dmUser := m.GetDMUser(ctx, dmchannel)
@@ -3247,14 +3399,9 @@ func (m *Mattermost) handleWsActionPost(ctx context.Context, rmsg *model.WebSock
 				MessageID:   data.Id,
 				Event:       string(eventType),
 				ParentID:    data.RootId,
-				CreateAt:    data.CreateAt,
+				CreateAt:    createAt,
 			},
 		}
-	}
-
-	var fileEvent *bridge.Event
-	if len(data.FileIds) > 0 {
-		fileEvent = m.buildFileEvent(ctx, channelType, ghost, data, rmsg, postLogExcluded, logger)
 	}
 
 	m.commitEvents(ctx, turn, msgEvent, fileEvent)
@@ -3281,7 +3428,7 @@ func (m *Mattermost) buildFileEvent(ctx context.Context, channelType string, gho
 		ChannelID:   data.ChannelId,
 		MessageID:   data.Id,
 		ParentID:    data.RootId,
-		CreateAt:    data.CreateAt,
+		CreateAt:    effectiveCreateAt(data.CreateAt),
 	}
 
 	event.Data = fileEvent
@@ -3356,6 +3503,8 @@ func (m *Mattermost) traceJoinLeaveExtraProps(extraProps map[string]any, userLog
 func (m *Mattermost) buildJoinLeaveEvent(ctx context.Context, data *model.Post, extraProps map[string]any, userLogExcluded bool, logger *logrus.Entry) *bridge.Event {
 	m.traceJoinLeaveExtraProps(extraProps, userLogExcluded, logger)
 
+	createAt := effectiveCreateAt(data.CreateAt)
+
 	switch data.Type {
 	case model.PostTypeAddToChannel:
 		if added, ok := extraProps["addedUsername"].(string); ok {
@@ -3368,7 +3517,7 @@ func (m *Mattermost) buildJoinLeaveEvent(ctx context.Context, data *model.Post, 
 						},
 						Adder:     m.GetUserByUsername(ctx, adder),
 						ChannelID: data.ChannelId,
-						CreateAt:  data.CreateAt,
+						CreateAt:  createAt,
 					},
 				}
 			}
@@ -3382,7 +3531,7 @@ func (m *Mattermost) buildJoinLeaveEvent(ctx context.Context, data *model.Post, 
 						m.GetUserByUsername(ctx, removed),
 					},
 					ChannelID: data.ChannelId,
-					CreateAt:  data.CreateAt,
+					CreateAt:  createAt,
 				},
 			}
 		}
@@ -3394,7 +3543,7 @@ func (m *Mattermost) buildJoinLeaveEvent(ctx context.Context, data *model.Post, 
 					m.GetUser(ctx, data.UserId),
 				},
 				ChannelID: data.ChannelId,
-				CreateAt:  data.CreateAt,
+				CreateAt:  createAt,
 			},
 		}
 	case model.PostTypeLeaveChannel:
@@ -3405,7 +3554,7 @@ func (m *Mattermost) buildJoinLeaveEvent(ctx context.Context, data *model.Post, 
 					m.GetUser(ctx, data.UserId),
 				},
 				ChannelID: data.ChannelId,
-				CreateAt:  data.CreateAt,
+				CreateAt:  createAt,
 			},
 		}
 	}
@@ -3441,6 +3590,7 @@ func (m *Mattermost) handleWsActionUserAdded(ctx context.Context, rmsg *model.We
 				Nick: systemUser,
 			},
 			ChannelID: channelID,
+			CreateAt:  effectiveCreateAt(0),
 		},
 	}
 
@@ -3480,6 +3630,7 @@ func (m *Mattermost) handleWsActionUserRemoved(ctx context.Context, rmsg *model.
 				m.GetUser(ctx, userID),
 			},
 			ChannelID: channelID,
+			CreateAt:  effectiveCreateAt(0),
 		},
 	}
 
@@ -3569,8 +3720,12 @@ func (m *Mattermost) handleWsActionChannelDeleted(ctx context.Context, rmsg *mod
 
 	logger.Trace("in handleWsActionChannelDeleted")
 
-	channelID, ok := rmsg.GetData()["channel_id"].(string)
-	if !ok {
+	channelID, _ := rmsg.GetData()["channel_id"].(string)
+	if channelID == "" {
+		channelID = broadcastOf(rmsg).ChannelId
+	}
+
+	if channelID == "" {
 		return
 	}
 
@@ -3836,7 +3991,11 @@ func (m *Mattermost) GetPosts(ctx context.Context, channelID string, limit int) 
 	return m.postListToEvents(ctx, m.mc.GetPosts(ctx, channelID, limit), "scrollback", 0)
 }
 
-func (m *Mattermost) GetPost(ctx context.Context, _, postID string) (*bridge.QuotedPost, error) {
+func (m *Mattermost) GetPost(ctx context.Context, channelID, postID string) (*bridge.QuotedPost, error) {
+	if !model.IsValidId(postID) {
+		return nil, fmt.Errorf("invalid post id: %s", postID)
+	}
+
 	post, err := m.mc.GetPost(ctx, postID)
 	if err != nil {
 		return nil, err
@@ -3844,6 +4003,10 @@ func (m *Mattermost) GetPost(ctx context.Context, _, postID string) (*bridge.Quo
 
 	if post == nil {
 		return nil, errors.New("post not found: " + postID)
+	}
+
+	if channelID != "" && post.ChannelId != "" && post.ChannelId != channelID {
+		return nil, fmt.Errorf("post %s does not belong to channel %s", postID, channelID)
 	}
 
 	text := post.Message
@@ -3869,21 +4032,31 @@ func (m *Mattermost) GetPostThread(ctx context.Context, postID string) []*bridge
 	return m.postListToEvents(ctx, m.mc.GetPostThread(ctx, postID), "details", 0)
 }
 
-func (m *Mattermost) GetChannelID(ctx context.Context, channelName, teamID string) string {
-	name := strings.TrimPrefix(channelName, "#")
-
-	// Try standard public/private channel lookup
-	id := m.mc.GetChannelID(ctx, name, teamID)
-	if id != "" {
-		return id
+func (m *Mattermost) resolveTeamChannelLookup(ctx context.Context, name, defaultTeamID string) (string, string, bool, bool) {
+	teamName, chName, ok := strings.Cut(name, "/")
+	if !ok {
+		return name, defaultTeamID, false, true
 	}
 
-	// Do not run DM user fallbacks for explicit channel lookups
-	if strings.HasPrefix(channelName, "#") {
-		return ""
+	if teamName == "" || chName == "" {
+		return "", "", true, false
 	}
 
-	// Fallback: Check if 'name' is a user ID or username for a DM.
+	team, _ := m.mc.GetTeamByName(ctx, teamName)
+	if team == nil {
+		return "", "", true, false
+	}
+
+	return chName, team.Id, true, true
+}
+
+func (m *Mattermost) isCachedDirectChannel(channelID string) bool {
+	ch := m.mc.GetCachedChannel(channelID)
+
+	return ch != nil && (ch.Type == model.ChannelTypeDirect || m.mc.IsDMChannelName(ch.Name))
+}
+
+func (m *Mattermost) lookupDMChannelByUser(ctx context.Context, name, teamID string) string {
 	var user *bridge.UserInfo
 	if model.IsValidId(name) {
 		user = m.GetUser(ctx, name)
@@ -3893,15 +4066,48 @@ func (m *Mattermost) GetChannelID(ctx context.Context, channelName, teamID strin
 		user = m.GetUserByUsername(ctx, name)
 	}
 
-	if user != nil && user.User != "" {
-		targetID := user.User
-		myID := m.myUserID()
-		dmName := m.mc.GetDMChannelName(myID, targetID)
-
-		return m.mc.GetChannelID(ctx, dmName, teamID)
+	if user == nil || user.User == "" {
+		return ""
 	}
 
-	return ""
+	dmName := m.mc.GetDMChannelName(m.myUserID(), user.User)
+
+	return m.mc.GetChannelID(ctx, dmName, teamID)
+}
+
+func (m *Mattermost) GetChannelID(ctx context.Context, channelName, teamID string) string {
+	explicitChannel := strings.HasPrefix(channelName, "#")
+
+	name := strings.TrimSpace(strings.TrimPrefix(channelName, "#"))
+	if name == "" {
+		return ""
+	}
+
+	if explicitChannel && m.mc.IsDMChannelName(name) {
+		return ""
+	}
+
+	lookupName, lookupTeamID, hasTeamPrefix, ok := m.resolveTeamChannelLookup(ctx, name, teamID)
+	if !ok {
+		return ""
+	}
+
+	// Try standard public/private channel lookup
+	id := m.mc.GetChannelID(ctx, lookupName, lookupTeamID)
+	if id != "" {
+		if explicitChannel && m.isCachedDirectChannel(id) {
+			return ""
+		}
+
+		return id
+	}
+
+	// Do not run DM user fallbacks for explicit channel, team-prefixed, or DM-pair lookups.
+	if explicitChannel || hasTeamPrefix || m.mc.IsDMChannelName(name) {
+		return ""
+	}
+
+	return m.lookupDMChannelByUser(ctx, name, teamID)
 }
 
 func (m *Mattermost) SearchUsers(ctx context.Context, query string) ([]*bridge.UserInfo, error) {
@@ -4321,7 +4527,7 @@ func (m *Mattermost) formatMessageLogged(ctx context.Context, data *model.Post, 
 
 	if hasPreview {
 		nick := previewUserID
-		if user := m.GetUser(ctx, previewUserID); user != nil {
+		if user := m.GetUser(ctx, previewUserID); user != nil && user.Nick != "" {
 			nick = user.Nick
 		}
 
@@ -5312,23 +5518,22 @@ func (c *postBatchCache) user(ctx context.Context, m *Mattermost, userID string)
 }
 
 //nolint:gocyclo
-func (m *Mattermost) postListToEvents(ctx context.Context, postlist any, eventType string, since int64) []*bridge.Event {
+func (m *Mattermost) postListToEvents(ctx context.Context, postlist *model.PostList, eventType string, since int64) []*bridge.Event {
 	if postlist == nil {
 		return nil
 	}
 
-	mmPostList, ok := postlist.(*model.PostList)
-	if !ok || mmPostList == nil || len(mmPostList.Order) == 0 {
+	if len(postlist.Order) == 0 {
 		return []*bridge.Event{}
 	}
 
-	events := make([]*bridge.Event, 0, len(mmPostList.Order))
+	events := make([]*bridge.Event, 0, len(postlist.Order))
 
 	// Enforce strict newest-first sorting before the backwards loop processes it.
 	// This fixes the Mattermost API quirk where thread root posts are placed at index 0.
-	slices.SortStableFunc(mmPostList.Order, func(a, b string) int {
-		pA := mmPostList.Posts[a]
-		pB := mmPostList.Posts[b]
+	slices.SortStableFunc(postlist.Order, func(a, b string) int {
+		pA := postlist.Posts[a]
+		pB := postlist.Posts[b]
 
 		if pA == nil || pB == nil {
 			switch {
@@ -5346,13 +5551,13 @@ func (m *Mattermost) postListToEvents(ctx context.Context, postlist any, eventTy
 	})
 
 	var cache postBatchCache
-	if len(mmPostList.Order) > 1 {
-		cache.users = make(map[string]*bridge.UserInfo, min(len(mmPostList.Order), 16))
+	if len(postlist.Order) > 1 {
+		cache.users = make(map[string]*bridge.UserInfo, min(len(postlist.Order), 16))
 	}
 
 	// traverse the order in reverse
-	for _, v := range slices.Backward(mmPostList.Order) {
-		p := mmPostList.Posts[v]
+	for _, v := range slices.Backward(postlist.Order) {
+		p := postlist.Posts[v]
 		if p == nil {
 			continue
 		}
@@ -5526,7 +5731,22 @@ func getServerVersion(ctx context.Context, cfg *config.Config, cred bridge.Crede
 		return ""
 	}
 
-	resp, err := http.DefaultClient.Do(req)
+	req.Header.Set("User-Agent", config.UserAgent)
+
+	client := http.DefaultClient
+
+	if rc.Mattermost.SkipTLSVerify {
+		if base, ok := http.DefaultTransport.(*http.Transport); ok {
+			tr := base.Clone()
+			defer tr.CloseIdleConnections()
+
+			tr.TLSClientConfig = &tls.Config{InsecureSkipVerify: true} //nolint:gosec // user-configured SkipTLSVerify
+
+			client = &http.Client{Transport: tr}
+		}
+	}
+
+	resp, err := client.Do(req)
 	if err != nil {
 		logger.Errorf("Failed to get mattermost version: %s", err)
 		return ""

@@ -188,7 +188,6 @@ type Client struct {
 	lruCache  *lru.Cache[string, bool]
 	postCache *lru.Cache[string, *model.Post]
 
-	aliveChan   chan bool
 	loginCancel context.CancelFunc
 
 	lastWsActivity atomic.Int64
@@ -197,6 +196,7 @@ type Client struct {
 	ForceSyncOnReconnect bool
 	CacheClearCutoff     time.Duration
 	LazyPublicChannels   bool
+	Matterircd           bool
 
 	UserAgent string
 
@@ -266,8 +266,6 @@ func (m *Client) handleSessionExpired(err error) {
 	}
 }
 
-var Matterircd bool
-
 const (
 	schemeHTTPS = "https://"
 	schemeHTTP  = "http://"
@@ -279,7 +277,6 @@ const mattermostIDLen = 26
 // See https://github.com/mattermost/mattermost/blob/master/server/channels/web/params.go
 const mattermostPerPageMax = 200
 
-//nolint:funlen
 func New(login string, pass string, team string, server string, mfatoken string) *Client {
 	// Logger for the rest of matterclient
 	rootLogger := logrus.New()
@@ -336,8 +333,6 @@ func New(login string, pass string, team string, server string, mfatoken string)
 
 		rootAPILogger: rootAPILogger,
 		apiLogger:     rootAPILogger.WithFields(logrus.Fields{"prefix": "matterclient: API"}),
-
-		aliveChan: make(chan bool),
 
 		lastTypingSent: make(map[string]time.Time),
 
@@ -396,7 +391,11 @@ func (m *Client) Login(ctx context.Context) error {
 	m.wsMu.Unlock()
 
 	if quit {
-		return nil
+		if m.sessionExpired.Load() {
+			return ErrAuthExpired
+		}
+
+		return errors.New("login aborted: websocket quit")
 	}
 
 	b := &backoff.Backoff{
@@ -447,43 +446,30 @@ func (m *Client) Login(ctx context.Context) error {
 		return err
 	}
 
-	// Prepare the long-lived background context for goroutines.
-	parentCtx := m.Ctx
-	if parentCtx == nil {
-		parentCtx = context.Background()
+	bgCtx, err := m.installLoginContext(ctx)
+	if err != nil {
+		return err
 	}
 
-	bgCtx, loginCancel := context.WithCancel(parentCtx)
+	m.startBackgroundLoops(bgCtx, teamsToFetch)
 
-	m.Lock()
-	prevCancel := m.loginCancel
-	m.loginCancel = loginCancel
-	m.Unlock()
+	return nil
+}
 
-	if prevCancel != nil {
-		prevCancel()
-	}
-
-	//nolint:contextcheck // bgCtx is derived from m.Ctx, the long-lived session context
-	m.loginCtx.Store(&bgCtx)
-
+func (m *Client) startBackgroundLoops(bgCtx context.Context, teamsToFetch []*model.Team) {
 	m.logger.Trace("executing WsReceiver()")
 	// Pass the long-lived background context to the goroutines.
 	// They will run until m.loginCancel() is called during Logout.
-	//nolint:contextcheck
 	go m.WsReceiver(bgCtx)
 
-	if m.OnWsConnect != nil {
+	if m.OnWsConnect != nil && !m.loggedOut.Load() && !m.sessionExpired.Load() && !m.isWsQuit() && bgCtx.Err() == nil {
 		m.logger.Trace("executing OnWsConnect()")
 		go m.OnWsConnect()
 	}
 
-	//nolint:contextcheck // Use the long-lived background context (bgCtx) here instead of ctx
 	m.startAsyncUserPrefetch(bgCtx, teamsToFetch)
 
-	//nolint:contextcheck // Use the long-lived background context (bgCtx) here instead of ctx
 	go m.checkConnection(bgCtx)
-	//nolint:contextcheck // Use the long-lived background context (bgCtx) here instead of ctx
 	go m.runSuspendWatchdog(bgCtx)
 
 	if m.AntiIdle {
@@ -495,7 +481,6 @@ func (m *Client) Login(ctx context.Context) error {
 		channels := m.GetChannels()
 		for _, channel := range channels {
 			if channel.Name == m.AntiIdleChan {
-				//nolint:contextcheck // Use the long-lived background context (bgCtx) here instead of ctx
 				go m.antiIdle(bgCtx, channel.Id, m.AntiIdleIntvl)
 
 				continue
@@ -503,10 +488,75 @@ func (m *Client) Login(ctx context.Context) error {
 		}
 	}
 
-	//nolint:contextcheck // Use the long-lived background context (bgCtx) here instead of ctx
 	go m.syncPeriodicStatus(bgCtx, 30*time.Minute)
+}
 
-	return nil
+func (m *Client) installLoginContext(ctx context.Context) (context.Context, error) {
+	parentCtx := m.Ctx
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+
+	bgCtx, loginCancel := context.WithCancel(parentCtx)
+
+	m.Lock()
+	if m.loggedOut.Load() || m.sessionExpired.Load() || ctx.Err() != nil {
+		m.Unlock()
+		loginCancel()
+		m.abortPostConnectWS()
+
+		return nil, m.loginAbortErr(ctx)
+	}
+
+	prevCancel := m.loginCancel
+	m.loginCancel = loginCancel
+	m.Unlock()
+
+	if prevCancel != nil {
+		prevCancel()
+	}
+
+	if m.isWsQuit() {
+		m.abortPostConnectWS()
+
+		return nil, m.loginAbortErr(ctx)
+	}
+
+	m.loginCtx.Store(&bgCtx)
+
+	return bgCtx, nil
+}
+
+func (m *Client) loginAbortErr(ctx context.Context) error {
+	if m.sessionExpired.Load() {
+		return ErrAuthExpired
+	}
+
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+
+	return errors.New("login aborted: logged out")
+}
+
+func (m *Client) abortPostConnectWS() {
+	m.Lock()
+	cancel := m.loginCancel
+	m.loginCancel = nil
+	m.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
+
+	m.wsMu.Lock()
+	m.WsConnected = false
+	ws := m.WsClient
+	m.wsMu.Unlock()
+
+	if ws != nil {
+		discardWs(ws)
+	}
 }
 
 func (m *Client) reconnectAborted(sessionCtx context.Context) bool {
@@ -545,7 +595,7 @@ func (m *Client) Reconnect(ctx context.Context) {
 	m.logger.Info("reconnect: logout")
 
 	if m.OnWsDisconnect != nil {
-		go m.OnWsDisconnect(errors.New("connection lost, reconnecting"))
+		m.OnWsDisconnect(errors.New("connection lost, reconnecting"))
 	}
 
 	m.reconnectLogout(sessionCtx)
@@ -995,17 +1045,72 @@ func (m *Client) initUserTeams(ctx context.Context) ([]*model.Team, error) {
 
 	var teamsToFetch []*model.Team
 
+	activeTeamIDs := make(map[string]struct{}, len(teams))
+
 	for _, team := range teams {
 		if m.IsAborted(ctx) {
 			return nil, errors.New("login aborted")
 		}
+
+		activeTeamIDs[team.Id] = struct{}{}
 
 		if m.registerTeam(team) {
 			teamsToFetch = append(teamsToFetch, team)
 		}
 	}
 
+	m.pruneDepartedTeams(activeTeamIDs)
+
 	return teamsToFetch, nil
+}
+
+func (m *Client) pruneDepartedTeams(activeTeamIDs map[string]struct{}) {
+	var removed []string
+
+	m.Lock()
+	for teamID := range m.OtherTeams {
+		if _, ok := activeTeamIDs[teamID]; !ok {
+			delete(m.OtherTeams, teamID)
+			removed = append(removed, teamID)
+		}
+	}
+
+	if m.Team != nil {
+		if _, ok := activeTeamIDs[m.Team.ID]; !ok {
+			m.Team = nil
+		}
+	}
+	m.Unlock()
+
+	if len(removed) == 0 {
+		return
+	}
+
+	m.Users.mu.Lock()
+	for _, teamID := range removed {
+		delete(m.Users.publicChannelsSynced, teamID)
+		delete(m.Users.teams, teamID)
+	}
+	m.Users.mu.Unlock()
+}
+
+func (m *Client) removeDepartedTeam(teamID string) {
+	if teamID == "" {
+		return
+	}
+
+	m.Lock()
+	delete(m.OtherTeams, teamID)
+
+	if m.Team != nil && m.Team.ID == teamID {
+		m.Team = nil
+	}
+	m.Unlock()
+
+	m.Users.mu.Lock()
+	delete(m.Users.publicChannelsSynced, teamID)
+	delete(m.Users.teams, teamID)
+	m.Users.mu.Unlock()
 }
 
 func (m *Client) registerTeam(team *model.Team) bool {
@@ -1304,6 +1409,18 @@ func (m *Client) attemptLogin(ctx context.Context, firstConnection bool) (*model
 	case m.Token != "":
 		user, resp, err = m.doLoginTokenWithClient(ctx, loginClient)
 	case m.MFAToken != "":
+		if !firstConnection {
+			if tok := m.currentAuthToken(); tok != "" {
+				m.apiLogger.Info("doLogin: validate existing MFA session via GetMe")
+
+				loginClient.AuthType = model.HeaderBearer
+				loginClient.AuthToken = tok
+				user, resp, err = loginClient.GetMe(ctx, "")
+
+				return user, resp, tok, err
+			}
+		}
+
 		m.apiLogger.Info("doLogin: LoginWithMFA")
 		user, resp, err = loginClient.LoginWithMFA(ctx, m.Credentials.Login, m.Pass, m.MFAToken)
 	default:
@@ -1968,7 +2085,7 @@ func (m *Client) doCheckAlive(ctx context.Context) (err error) {
 	return fmt.Errorf("websocket silent for %v despite pings (up %s)", timeSinceActivity.Round(time.Second), uptime)
 }
 
-func (m *Client) checkAlive(ctx context.Context) {
+func (m *Client) checkAlive(ctx context.Context, aliveChan chan<- bool) {
 	// Frequent enough to keep proxies and NATs from dropping an idle connection.
 	ticker := time.NewTicker(time.Second * 15)
 	defer ticker.Stop()
@@ -2007,7 +2124,7 @@ func (m *Client) checkAlive(ctx context.Context) {
 
 			// checkConnection stops receiving once ctx is done, don't block forever on it.
 			select {
-			case m.aliveChan <- err == nil:
+			case aliveChan <- err == nil:
 			case <-ctx.Done():
 				m.logger.Debugf("checkAlive: ctx.Done() triggered while reporting")
 
@@ -2018,11 +2135,12 @@ func (m *Client) checkAlive(ctx context.Context) {
 }
 
 func (m *Client) checkConnection(ctx context.Context) {
-	go m.checkAlive(ctx)
+	aliveChan := make(chan bool)
+	go m.checkAlive(ctx, aliveChan)
 
 	for {
 		select {
-		case alive := <-m.aliveChan:
+		case alive := <-aliveChan:
 			if !alive {
 				select {
 				case <-ctx.Done():
@@ -2035,7 +2153,7 @@ func (m *Client) checkConnection(ctx context.Context) {
 
 				if m.doCheckAlive(ctx) != nil {
 					if m.OnWsDisconnect != nil && m.isCurrentWs(ws) && !m.isWsQuit() && !m.loggedOut.Load() && ctx.Err() == nil {
-						go m.OnWsDisconnect(errors.New("connection alive check failed"))
+						m.OnWsDisconnect(errors.New("connection alive check failed"))
 					}
 
 					m.recoverWs(ctx, ws)
@@ -2073,7 +2191,7 @@ func (m *Client) WsReceiver(ctx context.Context) {
 				}
 
 				if m.OnWsDisconnect != nil && m.isCurrentWs(ws) && !m.isWsQuit() && !m.loggedOut.Load() && ctx.Err() == nil {
-					go m.OnWsDisconnect(discErr)
+					m.OnWsDisconnect(discErr)
 				}
 
 				// The reader closes its channels when the connection dies.
@@ -2131,7 +2249,7 @@ func (m *Client) WsReceiver(ctx context.Context) {
 				Team: m.Credentials.Team,
 			}
 
-			if !Matterircd {
+			if !m.Matterircd {
 				m.parseMessage(ctx, msg)
 			}
 
@@ -2177,7 +2295,7 @@ func (m *Client) WsReceiver(ctx context.Context) {
 			m.logger.Error("got a ping timeout")
 
 			if m.OnWsDisconnect != nil && m.isCurrentWs(ws) && !m.isWsQuit() && !m.loggedOut.Load() && ctx.Err() == nil {
-				go m.OnWsDisconnect(errors.New("websocket ping timeout"))
+				m.OnWsDisconnect(errors.New("websocket ping timeout"))
 			}
 
 			if m.recoverWs(ctx, ws) {
@@ -2205,7 +2323,7 @@ func drainChannel[T any](ch <-chan T) {
 
 // reconnectLogout disconnects the client from the chat server for an internal reconnect.
 func (m *Client) reconnectLogout(ctx context.Context) {
-	err := m.logoutInternal(ctx)
+	err := m.logoutInternal(ctx, false)
 
 	// Always reset WsQuit so the subsequent Login() doesn't instantly abort,
 	// unless the session expired or an external Logout() ran concurrently.
@@ -2224,10 +2342,10 @@ func (m *Client) reconnectLogout(ctx context.Context) {
 func (m *Client) Logout(ctx context.Context) error {
 	m.loggedOut.Store(true)
 
-	return m.logoutInternal(ctx)
+	return m.logoutInternal(ctx, true)
 }
 
-func (m *Client) logoutInternal(ctx context.Context) error {
+func (m *Client) logoutInternal(ctx context.Context, invalidateSession bool) error {
 	m.logger.Debug("logout running loginCancel to exit goroutines")
 
 	m.Lock()
@@ -2242,6 +2360,7 @@ func (m *Client) logoutInternal(ctx context.Context) error {
 	m.logger.Debugf("logout as %s (team: %s) on %s", m.Credentials.Login, m.Credentials.Team, m.Server)
 	m.wsMu.Lock()
 	m.WsQuit = true
+	m.WsConnected = false
 	ws := m.WsClient
 	m.suspendClosedWs = nil
 	resyncCancel := m.resyncCancel
@@ -2261,38 +2380,54 @@ func (m *Client) logoutInternal(ctx context.Context) error {
 		discardWs(ws)
 	}
 
+	if m.Client != nil && m.Client.HTTPClient != nil {
+		m.Client.HTTPClient.CloseIdleConnections()
+	}
+
 	// NOTE: We no longer wipe the m.Users maps here.
 	// In Bouncer mode, the cache survives for fast reconnects and is validated by Login().
 	// In Dynamic mode, this entire Client struct will be Garbage Collected once the IRC session dies.
 
-	if strings.Contains(m.Pass, model.SessionCookieToken) {
+	if !invalidateSession {
+		m.logger.Debug("Not invalidating session during internal reconnect teardown")
+
+		return nil
+	}
+
+	if m.CookieToken || m.Token != "" || strings.Contains(m.Pass, model.SessionCookieToken) {
 		m.logger.Debug("Not invalidating session in logout, credential is a token")
 		return nil
 	}
 
+	m.invalidateServerSession(ctx)
+
+	m.logger.Debug("exiting Logout()")
+
+	return nil
+}
+
+func (m *Client) invalidateServerSession(ctx context.Context) {
 	// actually log out via an ephemeral Client4 so m.Client.AuthToken is not mutated concurrently.
 	m.logger.Debug("running m.Client.Logout")
 
 	m.apiLogger.Info("Logout")
 
 	tok := m.currentAuthToken()
-	if tok != "" {
-		logoutClient := m.newAPIv4Client(false)
-		defer logoutClient.HTTPClient.CloseIdleConnections()
-
-		logoutClient.AuthType = model.HeaderBearer
-		logoutClient.AuthToken = tok
-
-		_, err := logoutClient.Logout(ctx)
-		if err != nil {
-			// Ignore context/network errors on teardown so reconnects can proceed
-			m.logger.Debugf("HTTP logout failed (ignored): %v", err)
-		}
+	if tok == "" {
+		return
 	}
 
-	m.logger.Debug("exiting Logout()")
+	logoutClient := m.newAPIv4Client(false)
+	defer logoutClient.HTTPClient.CloseIdleConnections()
 
-	return nil
+	logoutClient.AuthType = model.HeaderBearer
+	logoutClient.AuthToken = tok
+
+	_, err := logoutClient.Logout(ctx)
+	if err != nil {
+		// Ignore context/network errors on teardown so reconnects can proceed
+		m.logger.Debugf("HTTP logout failed (ignored): %v", err)
+	}
 }
 
 func (m *Client) HandleRatelimit(ctx context.Context, name string, resp *model.Response) error {
@@ -2457,8 +2592,16 @@ func (m *Client) reconnectWsIfTokenStale(ctx context.Context, expectedToken stri
 	m.recoverWs(ctx, ws)
 }
 
+func (m *Client) canAttemptReauth() bool {
+	m.reauthMu.Lock()
+	ready := m.lastReauth.IsZero() || time.Since(m.lastReauth) >= reauthCooldown
+	m.reauthMu.Unlock()
+
+	return ready
+}
+
 func (m *Client) handleUnauthorized(ctx context.Context, name string, current int) bool {
-	if name == "doLogin" || name == "serverAlive" || current > 0 || m.IsAborted(ctx) {
+	if name == "doLogin" || name == "serverAlive" || m.IsAborted(ctx) {
 		return false
 	}
 
@@ -2466,6 +2609,10 @@ func (m *Client) handleUnauthorized(ctx context.Context, name string, current in
 		m.logger.Warnf("HTTP 401 Unauthorized on %s: cannot auto-relogin with token/MFA credentials, please LOGOUT and LOGIN again", name)
 		m.handleSessionExpired(fmt.Errorf("%w (HTTP 401 on %s)", ErrAuthExpired, name))
 
+		return false
+	}
+
+	if current > 0 && !m.canAttemptReauth() {
 		return false
 	}
 
@@ -2505,7 +2652,18 @@ func (m *Client) HandleRetry(ctx context.Context, name string, err error, curren
 
 	switch {
 	case resp.StatusCode == http.StatusTooManyRequests:
-		_ = m.HandleRatelimit(ctx, name, resp)
+		rlErr := m.HandleRatelimit(ctx, name, resp)
+		if rlErr != nil {
+			if ctx.Err() != nil {
+				return false, ctx.Err()
+			}
+
+			m.logger.Warnf("Rate limit handling failed on %s (%v), falling back to backoff: %s (attempt %d/%d)",
+				name, rlErr, sleepDuration, current+1, maxLimit)
+
+			return m.sleepWithContext(ctx, sleepDuration)
+		}
+
 		return true, nil
 
 	case resp.StatusCode == http.StatusUnauthorized:
@@ -2548,6 +2706,10 @@ func (m *Client) HttpPing(ctx context.Context) (string, error) {
 
 // IsAborted checks if the user disconnected, logout was called, or the context died.
 func (m *Client) IsAborted(ctx context.Context) bool {
+	if m.loggedOut.Load() || m.sessionExpired.Load() {
+		return true
+	}
+
 	m.wsMu.RLock()
 	quit := m.WsQuit
 	m.wsMu.RUnlock()
@@ -2565,8 +2727,6 @@ func (m *Client) IsAborted(ctx context.Context) bool {
 
 // RemoveUserFromTeamChannelsCache removes a user from all cached channels belonging to teamID,
 // cleans up the team user cache, and returns the channel IDs the user was removed from.
-//
-//nolint:gocyclo
 func (m *Client) RemoveUserFromTeamChannelsCache(teamID, userID string) []string {
 	if teamID == "" || userID == "" {
 		return nil
@@ -2577,41 +2737,48 @@ func (m *Client) RemoveUserFromTeamChannelsCache(teamID, userID string) []string
 	m.RUnlock()
 
 	m.Users.mu.Lock()
-	defer m.Users.mu.Unlock()
+	removedChannels := m.removeUserFromTeamChannelsLocked(teamID, userID, isCurrentUser)
+	m.Users.mu.Unlock()
 
-	if m.Users.teams != nil {
-		if userMap, exists := m.Users.teams[teamID]; exists {
-			delete(userMap, userID)
-		}
+	if isCurrentUser {
+		m.removeDepartedTeam(teamID)
+	}
+
+	return removedChannels
+}
+
+func isTeamRegularChannel(ch *model.Channel, teamID string) bool {
+	return ch != nil && ch.TeamId == teamID && ch.Type != model.ChannelTypeDirect && ch.Type != model.ChannelTypeGroup
+}
+
+func (m *Client) removeUserFromTeamChannelsLocked(teamID, userID string, isCurrentUser bool) []string {
+	if userMap, exists := m.Users.teams[teamID]; exists {
+		delete(userMap, userID)
 	}
 
 	var removedChannels []string
 
-	if isCurrentUser && m.Users.joinedChannels != nil {
+	if isCurrentUser {
 		removedChannels = make([]string, 0, len(m.Users.joinedChannels))
 	} else {
 		removedChannels = make([]string, 0, 16)
 	}
 
-	if m.Users.channels != nil {
-		for channelID, userMap := range m.Users.channels {
-			ch, exists := m.Users.channelData[channelID]
-			if !exists || ch == nil || ch.TeamId != teamID || ch.Type == model.ChannelTypeDirect || ch.Type == model.ChannelTypeGroup {
-				continue
-			}
+	for channelID, userMap := range m.Users.channels {
+		if !isTeamRegularChannel(m.Users.channelData[channelID], teamID) {
+			continue
+		}
 
-			if _, isMember := userMap[userID]; isMember {
-				delete(userMap, userID)
+		if _, isMember := userMap[userID]; isMember {
+			delete(userMap, userID)
 
-				removedChannels = append(removedChannels, channelID)
-			}
+			removedChannels = append(removedChannels, channelID)
 		}
 	}
 
-	if isCurrentUser && m.Users.joinedChannels != nil {
+	if isCurrentUser {
 		for chID := range m.Users.joinedChannels {
-			ch, exists := m.Users.channelData[chID]
-			if !exists || ch == nil || ch.TeamId != teamID || ch.Type == model.ChannelTypeDirect || ch.Type == model.ChannelTypeGroup {
+			if !isTeamRegularChannel(m.Users.channelData[chID], teamID) {
 				continue
 			}
 
@@ -3083,13 +3250,17 @@ func (m *Client) maintainUsersCache(ctx context.Context, msg *Message) {
 		}
 
 		if userID != "" && teamID != "" {
-			m.UpdateTeamUsersCacheRemove(teamID, userID)
-			m.Users.lastUpdated.Store(time.Now().Unix())
+			if myID := m.currentUserID(); myID != "" && userID == myID {
+				m.RemoveUserFromTeamChannelsCache(teamID, userID)
+			} else {
+				m.UpdateTeamUsersCacheRemove(teamID, userID)
+				m.Users.lastUpdated.Store(time.Now().Unix())
+			}
 		}
 
 	case model.WebsocketEventUserRemoved:
-		channelID := broadcastChannelID(event)
-		if userID, ok := event.GetData()["user_id"].(string); ok && channelID != "" {
+		userID, channelID := resolveMemberEventIDs(event)
+		if userID != "" && channelID != "" {
 			m.UpdateChannelUsersCacheRemove(channelID, userID)
 			m.Users.lastUpdated.Store(time.Now().Unix())
 		}
@@ -3239,7 +3410,8 @@ func (m *Client) maintainUsersCache(ctx context.Context, msg *Message) {
 		m.applyChannelCacheUpdate(ctx, channel)
 
 	case model.WebsocketEventChannelDeleted:
-		if channelID, ok := event.GetData()["channel_id"].(string); ok && channelID != "" {
+		channelID := extractWsEventChannelID(event)
+		if channelID != "" {
 			// Mattermost soft-deletes channels. We keep the channel and users in our
 			// local cache to gracefully handle history, references, or restorations.
 			m.Users.mu.Lock()
@@ -3252,6 +3424,22 @@ func (m *Client) maintainUsersCache(ctx context.Context, msg *Message) {
 					updated.DeleteAt = time.Now().UnixNano() / int64(time.Millisecond)
 				}
 
+				m.Users.channelData[channelID] = &updated
+			}
+
+			m.Users.markLeftLocked(channelID)
+			m.Users.mu.Unlock()
+
+			m.Users.lastUpdated.Store(time.Now().Unix())
+		}
+
+	case model.WebsocketEventChannelRestored:
+		channelID := extractWsEventChannelID(event)
+		if channelID != "" {
+			m.Users.mu.Lock()
+			if ch, ok := m.Users.channelData[channelID]; ok && ch != nil && ch.DeleteAt != 0 {
+				updated := *ch
+				updated.DeleteAt = 0
 				m.Users.channelData[channelID] = &updated
 			}
 			m.Users.mu.Unlock()
@@ -3412,10 +3600,77 @@ func (m *Client) sleepWithContext(ctx context.Context, d time.Duration) (bool, e
 	}
 }
 
+func resolveMemberEventIDs(event *model.WebSocketEvent) (string, string) {
+	data := event.GetData()
+	userID, _ := data["user_id"].(string)
+	channelID := broadcastChannelID(event)
+
+	if channelID == "" {
+		channelID, _ = data["channel_id"].(string)
+	}
+
+	if userID == "" && event.GetBroadcast() != nil {
+		userID = event.GetBroadcast().UserId
+	}
+
+	return userID, channelID
+}
+
+func extractWsEventChannelID(event *model.WebSocketEvent) string {
+	data := event.GetData()
+	if chID, ok := data["channel_id"].(string); ok && chID != "" {
+		return chID
+	}
+
+	if chPtr, ok := data["channel"].(*model.Channel); ok && chPtr != nil && chPtr.Id != "" {
+		return chPtr.Id
+	}
+
+	if chStr, ok := data["channel"].(string); ok && chStr != "" {
+		var ch struct {
+			ID string `json:"id"`
+		}
+
+		err := json.Unmarshal([]byte(chStr), &ch)
+		if err == nil && ch.ID != "" {
+			return ch.ID
+		}
+	}
+
+	return broadcastChannelID(event)
+}
+
+func extractWsChannelIDAndType(event *model.WebSocketEvent) (string, model.ChannelType) {
+	data := event.GetData()
+	if chPtr, ok := data["channel"].(*model.Channel); ok && chPtr != nil {
+		return chPtr.Id, chPtr.Type
+	}
+
+	if chStr, ok := data["channel"].(string); ok && chStr != "" {
+		// Fallback path: Fast partial unmarshal
+		var ch struct {
+			ID   string            `json:"id"`
+			Type model.ChannelType `json:"type"`
+		}
+
+		err := json.Unmarshal([]byte(chStr), &ch)
+		if err == nil {
+			return ch.ID, ch.Type
+		}
+	}
+
+	switch event.EventType() {
+	case model.WebsocketEventDirectAdded:
+		return extractWsEventChannelID(event), model.ChannelTypeDirect
+	case model.WebsocketEventGroupAdded:
+		return extractWsEventChannelID(event), model.ChannelTypeGroup
+	default:
+		return "", ""
+	}
+}
+
 // syncJoinedChannelsCache synchronously updates the joined channels cache
 // to prevent race conditions before handing off to background processes.
-//
-//nolint:funlen,gocyclo
 func (m *Client) syncJoinedChannelsCache(event *model.WebSocketEvent) {
 	switch event.EventType() {
 	case model.WebsocketEventUserAdded, model.WebsocketEventUserRemoved:
@@ -3424,53 +3679,28 @@ func (m *Client) syncJoinedChannelsCache(event *model.WebSocketEvent) {
 			break
 		}
 
-		userID, ok := event.GetData()["user_id"].(string)
-		if !ok || userID != myID {
-			break
-		}
-
-		broadcast := event.GetBroadcast()
-		if broadcast == nil || broadcast.ChannelId == "" {
+		userID, channelID := resolveMemberEventIDs(event)
+		if userID != myID || channelID == "" {
 			break
 		}
 
 		m.Users.mu.Lock()
 		if event.EventType() == model.WebsocketEventUserAdded {
-			m.Users.markJoinedLocked(broadcast.ChannelId)
+			m.Users.markJoinedLocked(channelID)
 		} else {
-			m.Users.markLeftLocked(broadcast.ChannelId)
+			m.Users.markLeftLocked(channelID)
 		}
 		m.Users.mu.Unlock()
 
-	case model.WebsocketEventChannelCreated, model.WebsocketEventDirectAdded, model.WebsocketEventGroupAdded:
-		var (
-			chID   string
-			chType model.ChannelType
-		)
-
-		if chPtr, ok := event.GetData()["channel"].(*model.Channel); ok {
-			chID = chPtr.Id
-			chType = chPtr.Type
-		} else if chStr, ok := event.GetData()["channel"].(string); ok && chStr != "" {
-			// Fallback path: Fast partial unmarshal
-			var ch struct {
-				ID   string            `json:"id"`
-				Type model.ChannelType `json:"type"`
-			}
-
-			err := json.Unmarshal([]byte(chStr), &ch)
-			if err == nil {
-				chID = ch.ID
-				chType = ch.Type
-			}
-		} else if groupChannelID, ok := event.GetData()["channel_id"].(string); ok && groupChannelID != "" {
-			chID = groupChannelID
-			chType = model.ChannelTypeGroup
-		} else if event.GetBroadcast() != nil && event.GetBroadcast().ChannelId != "" {
-			chID = event.GetBroadcast().ChannelId
-			chType = model.ChannelTypeGroup
+	case model.WebsocketEventChannelDeleted:
+		if channelID := extractWsEventChannelID(event); channelID != "" {
+			m.Users.mu.Lock()
+			m.Users.markLeftLocked(channelID)
+			m.Users.mu.Unlock()
 		}
 
+	case model.WebsocketEventChannelCreated, model.WebsocketEventDirectAdded, model.WebsocketEventGroupAdded:
+		chID, chType := extractWsChannelIDAndType(event)
 		if chID == "" {
 			break
 		}
