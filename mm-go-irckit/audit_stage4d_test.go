@@ -103,6 +103,9 @@ type stage4dCmdBridge struct {
 	searchUsers  []*bridge.UserInfo
 	replaySinces []int64
 	postsByID    map[string]*bridge.QuotedPost
+	getPostCalls int
+	getPostsCall int
+	onGetPost    func()
 }
 
 func (b *stage4dCmdBridge) Invite(_ context.Context, channelID, username string) error {
@@ -149,15 +152,33 @@ func (b *stage4dCmdBridge) ModifyPost(_ context.Context, msgID, text string) err
 
 func (b *stage4dCmdBridge) GetPost(_ context.Context, _, postID string) (*bridge.QuotedPost, error) {
 	b.mu.Lock()
-	defer b.mu.Unlock()
+	b.getPostCalls++
+	cb := b.onGetPost
 
+	var p *bridge.QuotedPost
 	if b.postsByID != nil {
-		if p, ok := b.postsByID[postID]; ok {
-			return p, nil
-		}
+		p = b.postsByID[postID]
+	}
+
+	b.mu.Unlock()
+
+	if cb != nil {
+		cb()
+	}
+
+	if p != nil {
+		return p, nil
 	}
 
 	return nil, errors.New("not found")
+}
+
+func (b *stage4dCmdBridge) GetPosts(_ context.Context, _ string, _ int) []*bridge.Event {
+	b.mu.Lock()
+	b.getPostsCall++
+	b.mu.Unlock()
+
+	return nil
 }
 
 func (b *stage4dCmdBridge) SearchUsers(_ context.Context, _ string) ([]*bridge.UserInfo, error) {
@@ -603,4 +624,225 @@ func TestStage4dIRCAndServiceCommandPolish(t *testing.T) {
 		Command:  irc.NOTICE,
 		Trailing: "To sign in to Microsoft Teams, open https://microsoft.com/devicelogin and enter code ABCD-1234 (expires in 15 min)",
 	}))
+}
+
+func TestStage4dReviewWireTruncationAndScrollback(t *testing.T) {
+	t.Parallel()
+
+	// truncateValidUTF8Prefix at byte 0, literal U+FFFD, and raw invalid continuation bytes.
+	assert.Empty(t, truncateValidUTF8Prefix("🔥", 0))
+	assert.Empty(t, truncateValidUTF8Prefix("🔥hello", 2))
+	assert.Empty(t, truncateValidUTF8Prefix("é", 1))
+	assert.Empty(t, truncateValidUTF8Prefix("\xef\xbf\xbd", 2))
+	assert.Equal(t, "a\x80\x80", truncateValidUTF8Prefix("a\x80\x80\x80", 3))
+
+	// Truncating a middle parameter on a UTF-8 backoff must zero w.rem so Trailing does not leak.
+	var buf bytes.Buffer
+
+	bw := bufio.NewWriter(&buf)
+	// ":a PRIVMSG " = 11 bytes, leaving 16373 bytes; "#x" (2) + 4092*'🔥' (16368) = 16370,
+	// so the next '🔥' straddles the limit and backs off by 3 bytes.
+	err := writeIRCMessage(bw, &irc.Message{
+		Prefix:   &irc.Prefix{Name: "a"},
+		Command:  irc.PRIVMSG,
+		Params:   []string{"#x" + strings.Repeat("🔥", 4095)},
+		Trailing: "MUST_NOT_LEAK",
+	})
+	mustNoErrStage4c(t, err)
+	mustNoErrStage4c(t, bw.Flush())
+
+	wireLine := strings.TrimSuffix(buf.String(), "\r\n")
+	assert.True(t, utf8.ValidString(wireLine))
+	assert.NotContains(t, wireLine, " :")
+	assert.NotContains(t, wireLine, "MUST_NOT_LEAK")
+
+	// scrollback on an unjoined channel with CollapseScrollback = false returns the notice
+	// without calling br.GetPosts.
+	base := &replayTestBridge{
+		protocol: serviceMattermost,
+		channels: []*bridge.ChannelInfo{{ID: "ch-unjoined", Name: "secret"}},
+	}
+	br := &stage4dCmdBridge{replayTestBridge: base}
+
+	u, rc := newRecordingTestUserBridge(t, "[mattermost]\nCollapseScrollback = false\n", base)
+	u.eventLoopMutex.Lock()
+	u.setBridgeLocked(br)
+	u.eventLoopMutex.Unlock()
+
+	svc := newStage4bServiceUser()
+
+	rc.take()
+
+	scrollback(u, svc, []string{"#secret", "10"}, serviceMattermost)
+	assert.Contains(t, rc.take(), "not joined to #secret")
+	assert.Zero(t, br.getPostsCall, "unjoined scrollback must not invoke br.GetPosts")
+}
+
+func TestStage4dReviewCommandsAndModifyMsg(t *testing.T) {
+	t.Parallel()
+
+	// serverTimeEnabled matches User.HasCapability when u or u.cfg is nil.
+	assert.False(t, serverTimeEnabled(nil))
+	assert.False(t, serverTimeEnabled(NewUser(nil)))
+
+	base := &replayTestBridge{
+		protocol: serviceMattermost,
+		channels: []*bridge.ChannelInfo{
+			{ID: "ch-a", Name: "alpha"},
+			{ID: "ch-b", Name: "beta"},
+		},
+	}
+	br := &stage4dCmdBridge{
+		replayTestBridge: base,
+		partErr: map[string]error{
+			"ch-a": errors.New("part alpha failed"),
+			"ch-b": errors.New("part beta failed"),
+		},
+		postsByID: map[string]*bridge.QuotedPost{
+			"22345678901234567890123456": {ParentID: "root2234567890123456789012", Text: "child"},
+		},
+	}
+
+	u, rc := newRecordingTestUserBridge(t, "[mattermost]\nPartFake = false\n", base)
+	u.eventLoopMutex.Lock()
+	u.setBridgeLocked(br)
+	u.eventLoopMutex.Unlock()
+
+	srv, ok := u.Srv.(*server)
+	if !ok {
+		t.Fatal("expected *server")
+	}
+
+	srv.Add(u)
+
+	chA := u.Srv.ChannelWithName("ch-a", "#alpha")
+	chB := u.Srv.ChannelWithName("ch-b", "#beta")
+	mustJoinStage4c(t, chA, u)
+	mustJoinStage4c(t, chB, u)
+
+	peer := u.CreateUserFromInfo(&bridge.UserInfo{Nick: "carol", User: "u-carol", Ident: "carol", Host: "mm.test", Ghost: true})
+	mustJoinStage4c(t, chB, peer)
+	rc.take()
+
+	// Post-registration CAP :LS, NAMES :#beta, WHOIS <server> :<nick>.
+	mustNoErrStage4c(t, CmdCap(u.Srv, u, &irc.Message{Command: irc.CAP, Trailing: irc.CAP_LS}))
+	assert.Contains(t, rc.take(), "CAP "+u.getNick()+" LS :message-tags")
+
+	mustNoErrStage4c(t, CmdNames(u.Srv, u, &irc.Message{Command: irc.NAMES, Trailing: "#beta"}))
+
+	namesOut := rc.take()
+	assert.Contains(t, namesOut, " 353 "+u.getNick()+" = #beta ")
+	assert.NotContains(t, namesOut, "#alpha")
+
+	mustNoErrStage4c(t, CmdWhois(u.Srv, u, &irc.Message{Command: irc.WHOIS, Params: []string{"matterircd"}, Trailing: "carol"}))
+	assert.Contains(t, rc.take(), " 311 "+u.getNick()+" carol ")
+
+	// parseModifyMsg skips GetPost when re-editing current msgLast, and guards stale session during GetPost.
+	u.setMsgLast("ch-b", "22345678901234567890123456", "root2234567890123456789012")
+	assert.True(t, parseModifyMsg(u.Srv, u, &irc.Message{
+		Command:  irc.PRIVMSG,
+		Params:   []string{"#beta"},
+		Trailing: "s/22345678901234567890123456/re-edited",
+	}, "ch-b", false))
+	assert.Zero(t, br.getPostCalls, "explicit re-edit of current msgLast must skip redundant GetPost")
+
+	u.setMsgLast("ch-b", "other567890123456789012345", "otherroot")
+
+	br.onGetPost = func() {
+		u.eventLoopMutex.Lock()
+		u.setBridgeLocked(nil)
+		u.eventLoopMutex.Unlock()
+	}
+
+	assert.True(t, parseModifyMsg(u.Srv, u, &irc.Message{
+		Command:  irc.PRIVMSG,
+		Params:   []string{"#beta"},
+		Trailing: "s/22345678901234567890123456/stale-edit",
+	}, "ch-b", false))
+
+	u.msgLastMutex.RLock()
+	staleLast := u.msgLast["ch-b"]
+	u.msgLastMutex.RUnlock()
+	assert.Equal(t, [2]string{"other567890123456789012345", "otherroot"}, staleLast, "stale session after GetPost must not overwrite msgLast")
+
+	u.eventLoopMutex.Lock()
+	u.setBridgeLocked(br)
+	u.eventLoopMutex.Unlock()
+
+	// Multi-channel CmdPart joins all bridge errors.
+	partErr := CmdPart(u.Srv, u, &irc.Message{Command: irc.PART, Params: []string{"#alpha,#beta"}})
+	if partErr == nil {
+		t.Fatal("expected joined CmdPart error")
+	}
+
+	assert.Contains(t, partErr.Error(), "part alpha failed")
+	assert.Contains(t, partErr.Error(), "part beta failed")
+}
+
+func TestStage4dReviewQuitPassAndAttachment(t *testing.T) {
+	t.Parallel()
+
+	base := &replayTestBridge{protocol: serviceMattermost}
+	u, rc := newRecordingTestUserBridge(t, "", base)
+
+	// writeAttachmentToDisk falls back to listed.URL when info.URL is empty.
+	svc := newStage4bServiceUser()
+
+	rc.take()
+
+	mediaCfg := &config.MediaConfig{Dir: t.TempDir()}
+	writeAttachmentToDisk(u, svc, mediaCfg,
+		bridge.AttachmentInfo{Filename: "note.txt", ContentType: "text/plain", URL: "https://files.example/note.txt"},
+		bridge.AttachmentInfo{},
+		[]byte("hello"),
+		0,
+	)
+	assert.Contains(t, rc.take(), "URL: https://files.example/note.txt")
+
+	// CmdQuit emits QUIT with u.Prefix() and partQuitting does not echo PART to quitting user.
+	chC := u.Srv.ChannelWithName("ch-c", "#gamma")
+	mustJoinStage4c(t, chC, u)
+
+	otherConn := &stage4dHandshakeConn{}
+	otherReal := NewUser(otherConn)
+	otherReal.Nick = "dave"
+	otherReal.User = "dave"
+	otherReal.Srv = u.Srv
+	mustJoinStage4c(t, chC, otherReal)
+	rc.take()
+
+	mustNoErrStage4c(t, CmdQuit(u.Srv, u, &irc.Message{Command: irc.QUIT, Trailing: "bye"}))
+
+	quitOut := rc.take()
+	assert.Contains(t, quitOut, ":"+u.Prefix().String()+" QUIT :bye")
+	assert.NotContains(t, quitOut, " PART #gamma")
+	assert.Contains(t, strings.Join(otherConn.snapshotOut(), "\n"), "PART #gamma :bye")
+
+	// Handshake splits sole trailing PASS :... and clears u.Pass even on early EOF failure.
+	cfgPath := filepath.Join(t.TempDir(), "matterircd.toml")
+
+	cfg, err := config.Load(cfgPath, pflag.NewFlagSet("test", pflag.ContinueOnError))
+	if err != nil {
+		t.Fatalf("config.Load: %v", err)
+	}
+
+	passSrv, ok := NewServer("matterircd").(*server)
+	if !ok {
+		t.Fatal("expected *server")
+	}
+
+	passConn := &stage4dHandshakeConn{
+		inMsgs: []*irc.Message{
+			{Command: irc.PASS, Trailing: "mattermost srv team user secretpass"},
+		},
+	}
+	passUser := NewUser(passConn)
+	passUser.cfg = cfg
+
+	hsErr := passSrv.handshake(passUser)
+	if !errors.Is(hsErr, ErrHandshakeFailed) {
+		t.Fatalf("expected ErrHandshakeFailed on early EOF, got %v", hsErr)
+	}
+
+	assert.Nil(t, passUser.Pass, "u.Pass must be cleared on all handshake exit paths")
 }

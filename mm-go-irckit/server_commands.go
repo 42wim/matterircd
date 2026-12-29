@@ -94,7 +94,7 @@ func CmdAway(s Server, u *User, msg *irc.Message) error {
 }
 
 func serverTimeEnabled(u *User) bool {
-	return u == nil || u.userSession == nil || u.cfg == nil || u.cfg.Current().ServerTime
+	return u != nil && u.userSession != nil && u.cfg != nil && u.cfg.Current().ServerTime
 }
 
 func capReplyTarget(s Server, u *User) string {
@@ -113,13 +113,21 @@ func capReplyTarget(s Server, u *User) string {
 
 //nolint:funlen,gocognit,gocyclo
 func CmdCap(s Server, u *User, msg *irc.Message) error {
-	if len(msg.Params) < 1 {
+	params := msg.Params
+	trailing := msg.Trailing
+
+	if len(params) == 0 && trailing != "" {
+		params = []string{trailing}
+		trailing = ""
+	}
+
+	if len(params) < 1 {
 		return nil
 	}
 
 	target := capReplyTarget(s, u)
 	allowServerTime := serverTimeEnabled(u)
-	subcommand := strings.ToUpper(msg.Params[0])
+	subcommand := strings.ToUpper(params[0])
 
 	switch subcommand {
 	case irc.CAP_LS:
@@ -161,12 +169,12 @@ func CmdCap(s Server, u *User, msg *irc.Message) error {
 
 	case irc.CAP_REQ:
 		var reqParts []string
-		if len(msg.Params) > 1 {
-			reqParts = append(reqParts, msg.Params[1:]...)
+		if len(params) > 1 {
+			reqParts = append(reqParts, params[1:]...)
 		}
 
-		if msg.Trailing != "" {
-			reqParts = append(reqParts, msg.Trailing)
+		if trailing != "" {
+			reqParts = append(reqParts, trailing)
 		}
 
 		reqCaps := strings.Join(reqParts, " ")
@@ -697,11 +705,15 @@ func cmdNamesAllJoined(s Server, u *User) error {
 
 // CmdNames is a handler for the /NAMES command.
 func CmdNames(s Server, u *User, msg *irc.Message) error {
-	if len(msg.Params) < 1 || msg.Params[0] == "**" {
+	channels := msg.Trailing
+	if len(msg.Params) > 0 {
+		channels = msg.Params[0]
+	}
+
+	if channels == "" || channels == "**" {
 		return cmdNamesAllJoined(s, u)
 	}
 
-	channels := msg.Params[0]
 	for len(channels) > 0 {
 		var channel string
 
@@ -815,7 +827,7 @@ func cmdPartOne(s Server, u *User, chName, reason string) (error, bool) {
 
 // CmdPart is a handler for the /PART command.
 func CmdPart(s Server, u *User, msg *irc.Message) error {
-	var firstErr error
+	var errs []error
 
 	for chName := range strings.SplitSeq(msg.Params[0], ",") {
 		err, stop := cmdPartOne(s, u, chName, msg.Trailing)
@@ -823,12 +835,12 @@ func CmdPart(s Server, u *User, msg *irc.Message) error {
 			return nil
 		}
 
-		if err != nil && firstErr == nil {
-			firstErr = err
+		if err != nil {
+			errs = append(errs, err)
 		}
 	}
 
-	return firstErr
+	return errors.Join(errs...)
 }
 
 // CmdPing is a handler for the /PING command.
@@ -1732,17 +1744,36 @@ func parseModifyMsg(s Server, u *User, msg *irc.Message, targetID string, isDM b
 		// The message is deleted, s// and s/!!/ go back to the one sent before it.
 		u.forgetMsgLast(targetID, msgID)
 	} else if !useLast {
-		existingThreadID := ""
-		if !isDM {
-			existingThreadID = resolveModifiedThreadRoot(ctx, br, targetID, msgID)
+		if !recordModifiedMsgLast(ctx, u, br, targetID, msgID, isDM) {
+			return true
 		}
-
-		u.setMsgLast(targetID, msgID, existingThreadID)
 	}
 
 	saveModifiedLastViewed(ctx, u, br, targetID, isDM)
 
 	return true
+}
+
+func recordModifiedMsgLast(ctx context.Context, u *User, br bridge.Bridger, targetID, msgID string, isDM bool) bool {
+	existingThreadID := ""
+	if !isDM && !u.isLastSentMsgID(targetID, msgID) {
+		existingThreadID = resolveModifiedThreadRoot(ctx, br, targetID, msgID)
+		if u.isSessionStale(br, ctx) {
+			return false
+		}
+	}
+
+	u.setMsgLast(targetID, msgID, existingThreadID)
+
+	return true
+}
+
+func (u *User) isLastSentMsgID(targetID, msgID string) bool {
+	u.msgLastMutex.RLock()
+	last, ok := u.msgLast[targetID]
+	u.msgLastMutex.RUnlock()
+
+	return ok && last[0] == msgID
 }
 
 func resolveModifiedThreadRoot(ctx context.Context, br bridge.Bridger, channelID, msgID string) string {
@@ -2723,7 +2754,7 @@ func sanitizeIRCTrailing(s string) string {
 //
 //nolint:funlen,gocognit,gocyclo
 func CmdWhois(s Server, u *User, msg *irc.Message) error {
-	who := msg.Params[len(msg.Params)-1]
+	who := cmp.Or(msg.Trailing, msg.Params[len(msg.Params)-1])
 	if other, ok := s.HasUser(who); ok { //nolint:nestif
 		br := u.currentBridge()
 		myNick := u.getNick()

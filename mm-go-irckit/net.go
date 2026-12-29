@@ -108,18 +108,22 @@ func isDisallowedIRCByte(b byte, disallowSpace bool) bool {
 }
 
 func truncateValidUTF8Prefix(s string, maxBytes int) string {
+	if maxBytes <= 0 {
+		return ""
+	}
+
 	if len(s) <= maxBytes {
 		return s
 	}
 
 	cut := maxBytes
 	if !utf8.RuneStart(s[cut]) {
-		back := cut
+		back := cut - 1
 		for back > 0 && cut-back < utf8.UTFMax && !utf8.RuneStart(s[back]) {
 			back--
 		}
 
-		if !utf8.ValidString(s[back:cut]) && back > 0 {
+		if _, size := utf8.DecodeRuneInString(s[back:]); size > 1 && back+size > cut {
 			cut = back
 		}
 	}
@@ -132,6 +136,7 @@ func (w *ircLineWriter) writeString(s string, disallowSpace bool) {
 		return
 	}
 
+	truncated := len(s) > w.rem
 	s = truncateValidUTF8Prefix(s, w.rem)
 
 	repl := byte(' ')
@@ -167,6 +172,10 @@ func (w *ircLineWriter) writeString(s string, disallowSpace bool) {
 	if start < len(s) {
 		_, w.err = w.bw.WriteString(s[start:])
 		w.rem -= len(s) - start
+	}
+
+	if truncated {
+		w.rem = 0
 	}
 }
 

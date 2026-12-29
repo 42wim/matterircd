@@ -1811,6 +1811,18 @@ func scrollback(u *User, toUser *User, args []string, service string) {
 		return
 	}
 
+	if searchPostID == "" && channelID != "" && !u.sharedCfgFor(br).CollapseScrollback && strings.HasPrefix(search, "#") {
+		ch, joined := u.Srv.HasChannel(search)
+		if !joined || !ch.HasUser(u) {
+			ch, joined = u.Srv.HasChannel(channelID)
+		}
+
+		if !joined || !ch.HasUser(u) {
+			u.MsgUser(toUser, fmt.Sprintf("not joined to %s (join %s or enable CollapseScrollback to view scrollback)", search, search))
+			return
+		}
+	}
+
 	var events []*bridge.Event
 	if searchPostID != "" {
 		events = br.GetPostThread(ctx, searchPostID)
@@ -1849,13 +1861,6 @@ func scrollback(u *User, toUser *User, args []string, service string) {
 	}
 
 	if !u.sharedCfgFor(br).CollapseScrollback {
-		if strings.HasPrefix(search, "#") {
-			if ch, joined := u.Srv.HasChannel(search); !joined || !ch.HasUser(u) {
-				u.MsgUser(toUser, fmt.Sprintf("not joined to %s (join %s or enable CollapseScrollback to view scrollback)", search, search))
-				return
-			}
-		}
-
 		u.MsgUser(toUser, fmt.Sprintf("scrollback results shown in \x1d%s\x1d", search))
 	}
 }

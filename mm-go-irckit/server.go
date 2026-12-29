@@ -1311,6 +1311,11 @@ func (s *server) removeService(nick string) {
 
 //nolint:funlen,gocognit,gocyclo
 func (s *server) handshake(u *User) error {
+	defer func() {
+		clear(u.Pass)
+		u.Pass = nil
+	}()
+
 	// Assign host
 	u.Host = u.ResolveHost()
 	go u.Decode()
@@ -1527,8 +1532,6 @@ outerloop:
 				}
 
 				login(u, nil, passArgs, service)
-				clear(u.Pass)
-				u.Pass = nil
 			}
 
 			return nil
