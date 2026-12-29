@@ -12,7 +12,6 @@ import (
 	"github.com/42wim/matterircd/bridge"
 	"github.com/hashicorp/golang-lru/v2/simplelru"
 	"github.com/mattn/go-mastodon"
-	logger "github.com/sirupsen/logrus"
 )
 
 const (
@@ -330,21 +329,23 @@ func (m *Mastodon) executeAccountFetch(ctx context.Context, key, rawUserID strin
 
 	cached := m.cachedAccount(key)
 
-	if mc == nil || (sessionCtx != nil && sessionCtx.Err() != nil) {
+	if mc == nil || m.isSessionDone() {
 		return finishAccountFlight(flight, cached)
 	}
 
 	isSelf := m.isSelfAccount(key)
 
 	fetched, err := m.fetchAccountFromAPI(ctx, sessionCtx, mc, isSelf, cached, rawUserID)
-	if ctx.Err() != nil {
+	if ctx.Err() != nil || m.isSessionDone() {
 		return cached
 	}
 
 	if err == nil && fetched != nil {
 		if isSelf {
 			m.Lock()
-			m.me = cloneAccount(fetched)
+			if !m.loggedOut.Load() {
+				m.me = cloneAccount(fetched)
+			}
 			m.Unlock()
 		}
 
@@ -354,12 +355,12 @@ func (m *Mastodon) executeAccountFetch(ctx context.Context, key, rawUserID strin
 	}
 
 	if err != nil && !m.isLogExcludedKey(key, cached) {
-		logger.Debugf("mastodon WHOIS lookup for %s failed: %v", key, err)
+		getMastodonLogger().Debugf("mastodon WHOIS lookup for %s failed: %v", key, err)
 	}
 
 	if isNegativeCacheableMastodonError(err) {
 		m.stampAccountCacheUntil(key, whoisCacheTTL)
-	} else if sessionCtx == nil || sessionCtx.Err() == nil {
+	} else if !m.isSessionDone() {
 		m.stampAccountCacheUntil(key, whoisErrorCooldown)
 	}
 
