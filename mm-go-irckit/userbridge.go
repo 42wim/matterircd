@@ -827,10 +827,6 @@ func (u *User) dmPeerNick(sender, receiver *bridge.UserInfo) string {
 	return u.createUserFromInfo(sender).getNick()
 }
 
-func (u *User) resolveDMTopicTarget(channelID, fallbackUserID string) (string, bool) {
-	return u.resolveDMTopicTargetFor(u.sessionContext(), u.currentBridge(), channelID, fallbackUserID)
-}
-
 func (u *User) resolveDMTopicTargetFor(ctx context.Context, br bridge.Bridger, channelID, fallbackUserID string) (string, bool) {
 	if br == nil || channelID == "" {
 		return "", false
@@ -1001,7 +997,7 @@ func (u *User) updateLastEventTimeAfterFlush(sessionGen uint64, createAt int64) 
 	})
 }
 
-func (u *User) resolveTopicUser(br bridge.Bridger, userID string) (*User, bool) {
+func (u *User) resolveTopicUserFor(ctx context.Context, br bridge.Bridger, userID string) (*User, bool) {
 	if userID == u.getUser() {
 		return u, true
 	}
@@ -1014,7 +1010,7 @@ func (u *User) resolveTopicUser(br bridge.Bridger, userID string) (*User, bool) 
 		return nil, false
 	}
 
-	if info := br.GetUser(u.sessionContext(), userID); info != nil {
+	if info := br.GetUser(ctx, userID); info != nil {
 		return u.createUserFromInfo(info), true
 	}
 
@@ -1025,27 +1021,58 @@ func (u *User) resolveTopicUser(br bridge.Bridger, userID string) (*User, bool) 
 	return nil, false
 }
 
+func (u *User) syncChannelForTopic(ctx context.Context, br bridge.Bridger, ch Channel, channelID string) bool {
+	if br == nil || ch.HasUser(u) || !br.IsChannelMember(channelID) || !u.mayJoinFor(br, channelID) {
+		return true
+	}
+
+	chName := br.GetChannelName(ctx, channelID)
+	if u.isSessionStale(br, ctx) {
+		return false
+	}
+
+	_ = u.syncChannelFor(ctx, br, channelID, chName)
+
+	return !u.isSessionStale(br, ctx)
+}
+
+func (u *User) handleDMTopicEvent(sessionGen uint64, dmNick string, event *bridge.ChannelTopicEvent) bool {
+	if dmNick == "" {
+		return true
+	}
+
+	err := u.pushDMTopic(event.ChannelID, dmNick, event.Text, true)
+	if err != nil {
+		return false
+	}
+
+	u.saveLastViewedAfterFlush(sessionGen, event.ChannelID)
+
+	return true
+}
+
 func (u *User) handleChannelTopicEvent(sessionGen uint64, event *bridge.ChannelTopicEvent) bool {
 	if event == nil {
 		return true
 	}
 
-	if dmNick, isDM := u.resolveDMTopicTarget(event.ChannelID, event.UserID); isDM {
-		if dmNick != "" {
-			err := u.pushDMTopic(event.ChannelID, dmNick, event.Text, true)
-			if err != nil {
-				return false
-			}
+	br := u.currentBridge()
+	ctx := u.sessionContext()
 
-			u.saveLastViewedAfterFlush(sessionGen, event.ChannelID)
-		}
-
+	dmNick, isDM := u.resolveDMTopicTargetFor(ctx, br, event.ChannelID, event.UserID)
+	if br != nil && u.isSessionStale(br, ctx) {
 		return true
 	}
 
-	br := u.currentBridge()
+	if isDM {
+		return u.handleDMTopicEvent(sessionGen, dmNick, event)
+	}
 
-	tu, ok := u.resolveTopicUser(br, event.UserID)
+	tu, ok := u.resolveTopicUserFor(ctx, br, event.UserID)
+	if br != nil && u.isSessionStale(br, ctx) {
+		return true
+	}
+
 	if !ok {
 		logger.Errorf("topic change failure: userID %s not found", event.UserID)
 
@@ -1055,9 +1082,8 @@ func (u *User) handleChannelTopicEvent(sessionGen uint64, event *bridge.ChannelT
 	ch := u.Srv.Channel(event.ChannelID)
 
 	// If we are a member and permitted to be in the channel but haven't synced/joined it yet, do so now
-	if br != nil && !ch.HasUser(u) && br.IsChannelMember(event.ChannelID) && u.mayJoinFor(br, event.ChannelID) {
-		sessionCtx := u.sessionContext()
-		_ = u.syncChannelFor(sessionCtx, br, event.ChannelID, br.GetChannelName(sessionCtx, event.ChannelID))
+	if !u.syncChannelForTopic(ctx, br, ch, event.ChannelID) {
+		return true
 	}
 
 	if tu.Ghost && !isServiceUser(tu) && !ch.HasUser(tu) {

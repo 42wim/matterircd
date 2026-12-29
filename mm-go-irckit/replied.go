@@ -3,6 +3,7 @@ package irckit
 import (
 	"bytes"
 	"cmp"
+	"context"
 	"encoding/json"
 	"fmt"
 	"slices"
@@ -306,9 +307,9 @@ func (u *User) clearRepliedThreadsCache() {
 	u.repliedMu.Unlock()
 }
 
-func (u *User) repliedChannelLabel(channelID string) string {
-	if br := u.currentBridge(); br != nil {
-		ch, err := br.GetChannel(u.sessionContext(), channelID)
+func (u *User) repliedChannelLabelFor(ctx context.Context, br bridge.Bridger, channelID string) string {
+	if br != nil {
+		ch, err := br.GetChannel(ctx, channelID)
 		if err == nil && ch != nil && ch.Name != "" {
 			return "#" + ch.Name
 		}
@@ -359,6 +360,9 @@ func (u *User) repliedList(toUser *User, filterChannelID string) {
 		return
 	}
 
+	br := u.currentBridge()
+	ctx := u.sessionContext()
+
 	type entry struct {
 		label string
 		ids   []string
@@ -366,7 +370,12 @@ func (u *User) repliedList(toUser *User, filterChannelID string) {
 
 	entries := make([]entry, 0, len(snap))
 	for chID, ids := range snap {
-		entries = append(entries, entry{label: u.repliedChannelLabel(chID), ids: ids})
+		label := u.repliedChannelLabelFor(ctx, br, chID)
+		if br != nil && u.isSessionStale(br, ctx) {
+			return
+		}
+
+		entries = append(entries, entry{label: label, ids: ids})
 	}
 
 	slices.SortFunc(entries, func(a, b entry) int {
@@ -374,7 +383,7 @@ func (u *User) repliedList(toUser *User, filterChannelID string) {
 	})
 
 	colorMode := ""
-	if br := u.currentBridge(); br != nil {
+	if br != nil {
 		colorMode = br.BridgeConfig().ThreadContextColor
 	}
 

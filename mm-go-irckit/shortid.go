@@ -2,7 +2,6 @@ package irckit
 
 import (
 	"bytes"
-	"cmp"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -966,11 +965,38 @@ func (u *User) resolveShortID(channelID, raw string) (string, error) {
 	return "", nil
 }
 
+func (u *User) resolveSentDMKey(ctx context.Context, br bridge.Bridger, channelID string) (string, bool) {
+	dmKey := br.GetDMChannelID(ctx, channelID)
+	if u.isSessionStale(br, ctx) {
+		return "", false
+	}
+
+	if dmKey != "" {
+		return dmKey, true
+	}
+
+	dmKey = br.GetChannelID(ctx, channelID, "")
+	if u.isSessionStale(br, ctx) {
+		return "", false
+	}
+
+	if dmKey != "" {
+		return dmKey, true
+	}
+
+	return channelID, true
+}
+
 func (u *User) recordSentIDs(ctx context.Context, br bridge.Bridger, channelID, msgID, parentID string, toUser bool) {
 	key := channelID
 
 	if toUser && br != nil {
-		key = cmp.Or(br.GetDMChannelID(ctx, channelID), br.GetChannelID(ctx, channelID, ""), channelID)
+		var ok bool
+
+		key, ok = u.resolveSentDMKey(ctx, br, channelID)
+		if !ok {
+			return
+		}
 	}
 
 	u.recordSeenID(key, parentID, false)

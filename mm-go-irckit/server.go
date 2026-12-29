@@ -872,27 +872,126 @@ func isSlackToken(pass string) bool {
 	return false
 }
 
-const maxConcurrentCommands = 32
+const (
+	maxConcurrentCommands = 32
+	maxQueuedCommands     = 256
+	maxConcurrentPings    = 4
+	cmdTagMsg             = "TAGMSG"
+)
+
+type cmdJob struct {
+	msg         *irc.Message
+	prevs       []<-chan struct{}
+	next        chan struct{}
+	lockTargets []string
+}
+
+func (s *server) commandLockTargets(u *User, msg *irc.Message) ([]<-chan struct{}, chan struct{}, []string) {
+	switch msg.Command {
+	case irc.PRIVMSG:
+		if len(msg.Params) == 0 {
+			return nil, nil, nil
+		}
+
+		var target string
+
+		if ch, ok := s.HasChannel(msg.Params[0]); ok {
+			target = ch.ID()
+		} else if toUser, ok := s.HasUser(msg.Params[0]); ok {
+			target = toUser.getUser()
+		}
+
+		if target == "" {
+			return nil, nil, nil
+		}
+
+		prevs, next := u.getMsgChanLocks(target)
+
+		return prevs, next, []string{target}
+
+	case irc.PART:
+		if len(msg.Params) == 0 {
+			return nil, nil, nil
+		}
+
+		var targets []string
+
+		for chName := range strings.SplitSeq(msg.Params[0], ",") {
+			if ch, ok := s.HasChannel(chName); ok {
+				targets = append(targets, ch.ID())
+			}
+		}
+
+		if len(targets) == 0 {
+			return nil, nil, nil
+		}
+
+		prevs, next := u.getMsgChanLocks(targets...)
+
+		return prevs, next, targets
+
+	default:
+		return nil, nil, nil
+	}
+}
+
+func (s *server) runDecodedCommand(u *User, job cmdJob) {
+	if job.next != nil {
+		defer func() {
+			close(job.next)
+			u.releaseMsgChanLocks(job.next, job.lockTargets...)
+		}()
+
+		for _, prev := range job.prevs {
+			<-prev
+		}
+	}
+
+	if job.msg.Command != irc.QUIT && u.ctx != nil && u.ctx.Err() != nil {
+		return
+	}
+
+	err := s.commands.Run(s, u, job.msg)
+	logMsg := redactIncomingMsg(job.msg)
+
+	switch job.msg.Command {
+	case irc.PING, irc.MODE, cmdTagMsg:
+		logger.Tracef("Executed %#v %#v", logMsg, err)
+	case irc.WHO, irc.WHOIS:
+		logger.Tracef("Executed %#v %#v", logMsg, err)
+	default:
+		logger.Debugf("Executed %#v %#v", logMsg, err)
+	}
+
+	if err == ErrUnknownCommand {
+		// TODO: Emit event?
+	} else if err != nil {
+		errMsg := fmt.Sprintf("%s: %#v", err.Error(), logMsg)
+		logger.Errorf("handler error for %s: %s", u.ID(), errMsg)
+		s.EncodeMessage(u, irc.PRIVMSG, []string{u.getNick()}, errMsg) //nolint:errcheck
+	}
+}
 
 //nolint:funlen,gocognit,gocyclo
 func (s *server) handle(u *User) {
 	var (
-		partMsg string
-		cmdWg   sync.WaitGroup
-		ctxDone <-chan struct{}
+		partMsg     string
+		cmdWg       sync.WaitGroup
+		inFlight    atomic.Int32
+		workerCount int
 	)
 
-	if u.ctx != nil {
-		ctxDone = u.ctx.Done()
-	}
+	workCh := make(chan cmdJob, maxQueuedCommands)
+	queueSem := make(chan struct{}, maxQueuedCommands)
+	pingSem := make(chan struct{}, maxConcurrentPings)
 
-	cmdSem := make(chan struct{}, maxConcurrentCommands)
-
-	// LIFO teardown order: Quit cancels u.ctx and tears down the bridge,
-	// cmdWg.Wait ensures no new handleServiceBot goroutines can be spawned,
-	// and waitServiceCommands drains any already-spawned service commands.
+	// LIFO teardown order: Quit waits up to 5s for msgChanLocks while workers
+	// finish draining, then cancels u.ctx and tears down the bridge; close(workCh)
+	// lets workers exit cleanly; cmdWg.Wait ensures no new handleServiceBot
+	// goroutines can be spawned; waitServiceCommands drains active service commands.
 	defer u.waitServiceCommands()
 	defer cmdWg.Wait()
+	defer close(workCh)
 	defer s.Quit(u, partMsg)
 
 	for msg := range u.DecodeCh {
@@ -910,106 +1009,85 @@ func (s *server) handle(u *User) {
 			msg.Command = strings.ToUpper(msg.Params[0])
 			msg.Params = msg.Params[1:]
 
-			if threadID != "" && msg.Command == "TAGMSG" && len(msg.Params) == 1 { //nolint:goconst
+			if threadID != "" && msg.Command == cmdTagMsg && len(msg.Params) == 1 {
 				msg.Params = append(msg.Params, threadID)
 			}
 		}
 
-		if msg.Command == "TAGMSG" && !isActiveTypingTag(rawTags) {
+		if msg.Command == cmdTagMsg && !isActiveTypingTag(rawTags) {
 			continue
 		}
 
-		acquiredSem := false
+		// Handle QUIT and PING outside the bounded worker queue so keepalives and
+		// explicit disconnects always run even when all workers are busy, and
+		// server.handle never blocks reading u.DecodeCh.
+		if msg.Command == irc.QUIT {
+			if u.quitting.Load() {
+				continue
+			}
 
-		if msg.Command != irc.QUIT {
+			quitMsg := msg
+
+			cmdWg.Go(func() {
+				s.runDecodedCommand(u, cmdJob{msg: quitMsg})
+			})
+
+			continue
+		}
+
+		if msg.Command == irc.PING {
 			select {
-			case cmdSem <- struct{}{}:
-				acquiredSem = true
-			case <-ctxDone:
-				return
-			}
-		}
+			case pingSem <- struct{}{}:
+				pingMsg := msg
 
-		var (
-			prevs       []<-chan struct{}
-			next        chan struct{}
-			lockTargets []string
-		)
+				cmdWg.Go(func() {
+					defer func() { <-pingSem }()
 
-		switch msg.Command {
-		case irc.PRIVMSG:
-			if len(msg.Params) > 0 {
-				var target string
-
-				if ch, ok := s.HasChannel(msg.Params[0]); ok {
-					target = ch.ID()
-				} else if toUser, ok := s.HasUser(msg.Params[0]); ok {
-					target = toUser.getUser()
-				}
-
-				if target != "" {
-					lockTargets = []string{target}
-					prevs, next = u.getMsgChanLocks(target)
-				}
-			}
-
-		case irc.PART:
-			if len(msg.Params) > 0 {
-				var targets []string
-
-				for chName := range strings.SplitSeq(msg.Params[0], ",") {
-					if ch, ok := s.HasChannel(chName); ok {
-						targets = append(targets, ch.ID())
-					}
-				}
-
-				if len(targets) > 0 {
-					lockTargets = targets
-					prevs, next = u.getMsgChanLocks(targets...)
-				}
-			}
-		}
-
-		cmdWg.Add(1)
-
-		go func(msg *irc.Message, prevs []<-chan struct{}, next chan struct{}, lockTargets []string, acquiredSem bool) {
-			defer cmdWg.Done()
-
-			if acquiredSem {
-				defer func() { <-cmdSem }()
-			}
-
-			if next != nil {
-				defer func() {
-					close(next)
-					u.releaseMsgChanLocks(next, lockTargets...)
-				}()
-
-				for _, prev := range prevs {
-					<-prev
-				}
-			}
-
-			err := s.commands.Run(s, u, msg)
-			logMsg := redactIncomingMsg(msg)
-
-			switch msg.Command {
-			case irc.PING, irc.MODE, "TAGMSG":
-				logger.Tracef("Executed %#v %#v", logMsg, err)
-			case irc.WHO, irc.WHOIS:
-				logger.Tracef("Executed %#v %#v", logMsg, err)
+					s.runDecodedCommand(u, cmdJob{msg: pingMsg})
+				})
 			default:
-				logger.Debugf("Executed %#v %#v", logMsg, err)
 			}
 
-			if err == ErrUnknownCommand {
-				// TODO: Emit event?
-			} else if err != nil {
-				errMsg := fmt.Sprintf("%s: %#v", err.Error(), logMsg)
-				logger.Errorf("handler error for %s: %s", u.ID(), errMsg)
-				s.EncodeMessage(u, irc.PRIVMSG, []string{u.getNick()}, errMsg) //nolint:errcheck
-			}
-		}(msg, prevs, next, lockTargets, acquiredSem)
+			continue
+		}
+
+		if u.ctx != nil && u.ctx.Err() != nil {
+			continue
+		}
+
+		select {
+		case queueSem <- struct{}{}:
+		default:
+			logger.Warnf("command queue full for %s, dropping %s", u.ID(), msg.Command)
+			_ = s.EncodeMessage(u, irc.NOTICE, []string{nickOrStar(u)}, "too many commands in flight, please wait")
+
+			continue
+		}
+
+		prevs, next, lockTargets := s.commandLockTargets(u, msg)
+		pending := int(inFlight.Add(1))
+
+		// Guaranteed non-blocking: queueSem capacity matches workCh capacity and
+		// tokens are only released by workers after popping from workCh.
+		workCh <- cmdJob{
+			msg:         msg,
+			prevs:       prevs,
+			next:        next,
+			lockTargets: lockTargets,
+		}
+
+		if workerCount < maxConcurrentCommands && pending > workerCount {
+			workerCount++
+
+			cmdWg.Go(func() {
+				for job := range workCh {
+					<-queueSem
+
+					s.runDecodedCommand(u, job)
+					inFlight.Add(-1)
+				}
+			})
+		}
 	}
 }
 
