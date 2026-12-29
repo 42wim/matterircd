@@ -88,7 +88,7 @@ jobs:
 
           files=$(jq -r '.files[] | .filename, (.previous_filename // empty)' <<< "$compare_json")
           filtered=$(grep -Ev '(_test\.go$|(^|/)testdata/|\.md$|^vendor/modules\.txt$)' <<< "$files" || true)
-          if grep -Eq '(\.go$|^vendor/|^go\.(mod|sum)$|^Dockerfile$|^\.dockerignore$|^\.github/workflows/docker\.yml$)' <<< "$filtered"; then
+          if grep -Eq '(\.go$|^vendor/|^go\.(mod|sum)$|^Dockerfile$|^\.dockerignore$|^\.github/workflows/docker\.yml$|^\.github/scripts/go-cache-guard\.sh$)' <<< "$filtered"; then
             echo "Docker-relevant changes found between ${last_built_sha:0:8} and ${HEAD_SHA:0:8}; building."
             echo "should_build=true" >> "$GITHUB_OUTPUT"
           else
@@ -136,15 +136,7 @@ jobs:
 
       - name: Prune oversized Go build cache before build
         if: github.event_name == 'workflow_run' && steps.cache-restore.outputs.cache-hit != 'true'
-        run: |
-          if [ -f "$HOME/.cache/go-build-baseline" ] && [ -d "$HOME/.cache/go-build" ]; then
-            base=$(cat "$HOME/.cache/go-build-baseline")
-            cur=$(du -sb "$HOME/.cache/go-build" | cut -f1)
-            if [[ "$base" =~ ^[0-9]+$ ]] && [ "$base" -gt 0 ] && [ "$cur" -gt $((base * 3 / 2)) ]; then
-              echo "Go docker cache ($cur B) exceeded 1.5x baseline ($base B); clearing for fresh rebuild."
-              rm -rf "$HOME/.cache/go-build" "$HOME/.cache/go-build-baseline"
-            fi
-          fi
+        run: .github/scripts/go-cache-guard.sh prune "Go docker cache" "$HOME/.cache/go-build"
 
       - name: Build binaries
         run: |
@@ -168,21 +160,10 @@ jobs:
             return "$fail"
           }
           run_builds
-          if [ "${{ github.event_name }}" = "workflow_run" ] && [ "${{ steps.cache-restore.outputs.cache-hit }}" != "true" ] && [ -d "$HOME/.cache/go-build" ]; then
-            mkdir -p "$HOME/.cache"
-            cur=$(du -sb "$HOME/.cache/go-build" | cut -f1)
-            if [ -f "$HOME/.cache/go-build-baseline" ]; then
-              base=$(cat "$HOME/.cache/go-build-baseline")
-              if [[ "$base" =~ ^[0-9]+$ ]] && [ "$base" -gt 0 ] && [ "$cur" -gt $((base * 3 / 2)) ]; then
-                echo "Go docker cache ($cur B) exceeded 1.5x baseline ($base B) after build; rebuilding fresh cache."
-                rm -rf "$HOME/.cache/go-build" "$HOME/.cache/go-build-baseline"
-                run_builds
-                cur=$(du -sb "$HOME/.cache/go-build" | cut -f1)
-                echo "$cur" > "$HOME/.cache/go-build-baseline"
-              fi
-            else
-              echo "$cur" > "$HOME/.cache/go-build-baseline"
-            fi
+          if [ "${{ github.event_name }}" = "workflow_run" ] && [ "${{ steps.cache-restore.outputs.cache-hit }}" != "true" ]; then
+            # shellcheck source=.github/scripts/go-cache-guard.sh
+            source .github/scripts/go-cache-guard.sh
+            go_cache_update "Go docker cache" "$HOME/.cache/go-build" -- run_builds
           fi
 
       - name: Save Go build cache
