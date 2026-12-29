@@ -5,9 +5,14 @@ package irckit
 import (
 	"context"
 	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/42wim/matterircd/bridge"
 )
@@ -17,11 +22,16 @@ type summarizeTestBridge struct {
 
 	dmChannels   map[string]*bridge.ChannelInfo
 	channelPosts map[string][]*bridge.Event
+	threadPosts  map[string][]*bridge.Event
 	lastThreadID string
 }
 
 func (b *summarizeTestBridge) GetPostThread(_ context.Context, postID string) []*bridge.Event {
 	b.lastThreadID = postID
+	if b.threadPosts != nil {
+		return b.threadPosts[postID]
+	}
+
 	return nil
 }
 
@@ -272,5 +282,163 @@ func TestGetSummarizeEventsTargetRouting(t *testing.T) {
 	label, evs, err = u.getSummarizeEvents("@alice", summarizeQuery{Count: 10})
 	if err != nil || label != "@alice" || len(evs) != 1 {
 		t.Fatalf("expected @alice to succeed, got label=%q len=%d err=%v", label, len(evs), err)
+	}
+}
+
+func summarizeEventText(t *testing.T, ev *bridge.Event) string {
+	t.Helper()
+
+	msg, ok := ev.Data.(*bridge.ChannelMessageEvent)
+	if !ok {
+		t.Fatalf("expected *bridge.ChannelMessageEvent, got %T", ev.Data)
+	}
+
+	return msg.Text
+}
+
+func TestCapSummarizeThreadEventsAppliesSinceAndCount(t *testing.T) {
+	t.Parallel()
+
+	events := make([]*bridge.Event, 0, 10)
+	for i := range 10 {
+		events = append(events, &bridge.Event{
+			Data: &bridge.ChannelMessageEvent{
+				CreateAt: int64((i + 1) * 1000),
+				Text:     "msg-" + string(rune('0'+i)),
+			},
+		})
+	}
+
+	// Count + MaxCount preserves the thread root alongside the most recent replies.
+	capped := capSummarizeThreadEvents(events, summarizeQuery{Count: 4, MaxCount: 10})
+	if len(capped) != 4 {
+		t.Fatalf("expected 4 thread events, got %d", len(capped))
+	}
+
+	wantTexts := []string{"msg-0", "msg-7", "msg-8", "msg-9"}
+
+	for i, want := range wantTexts {
+		if got := summarizeEventText(t, capped[i]); got != want {
+			t.Fatalf("capped[%d] = %q, want %q", i, got, want)
+		}
+	}
+
+	// Since preserves root + replies >= Since, and MaxCount clamps over-large Count.
+	sinceCapped := capSummarizeThreadEvents(events, summarizeQuery{Since: 7000, Count: 50, MaxCount: 3})
+	if len(sinceCapped) != 3 {
+		t.Fatalf("expected 3 thread events after Since+MaxCount, got %d", len(sinceCapped))
+	}
+
+	if summarizeEventText(t, sinceCapped[0]) != "msg-0" ||
+		summarizeEventText(t, sinceCapped[1]) != "msg-8" ||
+		summarizeEventText(t, sinceCapped[2]) != "msg-9" {
+		t.Fatalf("unexpected Since+MaxCount slice: %+v", sinceCapped)
+	}
+
+	// limit == 1 returns the newest post.
+	single := capSummarizeThreadEvents(events, summarizeQuery{Count: 1})
+	if len(single) != 1 || summarizeEventText(t, single[0]) != "msg-9" {
+		t.Fatalf("expected newest post for limit=1, got %+v", single)
+	}
+
+	// End-to-end through getSummarizeEvents("@@root-1", query).
+	br := &summarizeTestBridge{
+		replayTestBridge: &replayTestBridge{protocol: serviceMattermost},
+		threadPosts: map[string][]*bridge.Event{
+			"root-1": events,
+		},
+	}
+
+	u, _ := newTestUserBridge(t, "", br.replayTestBridge)
+	u.br = br
+	u.recordSeenID("ch1", "root-1", true)
+
+	_, gotEvents, err := u.getSummarizeEvents("@@root-1", summarizeQuery{Count: 3, MaxCount: 5})
+	if err != nil {
+		t.Fatalf("getSummarizeEvents failed: %v", err)
+	}
+
+	if len(gotEvents) != 3 {
+		t.Fatalf("expected thread summarize to cap at 3 events, got %d", len(gotEvents))
+	}
+}
+
+func TestBuildSummarizeTranscriptBoundsBytesAndSkipsEmpty(t *testing.T) {
+	t.Parallel()
+
+	br := &summarizeTestBridge{
+		replayTestBridge: &replayTestBridge{protocol: serviceMattermost},
+		dmChannels: map[string]*bridge.ChannelInfo{
+			"#empty": {ID: "ch-empty", Name: "empty"},
+		},
+		channelPosts: map[string][]*bridge.Event{
+			"ch-empty": {
+				{Data: &bridge.ChannelMessageEvent{Sender: &bridge.UserInfo{Nick: "alice"}, Text: "   "}},
+				{Data: &bridge.ChannelTopicEvent{ChannelID: "ch-empty", Text: "topic only"}},
+			},
+		},
+	}
+
+	var aiCalls atomic.Int32
+
+	aiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+
+		aiCalls.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer aiSrv.Close()
+
+	tomlCfg := "[ai]\nEnabled = true\nProvider = \"openai\"\nModel = \"gpt-4o-mini\"\nOpenAIToken = \"test-token\"\nURL = \"" + aiSrv.URL + "\"\n"
+
+	u, rc := newRecordingTestUserBridge(t, tomlCfg, br.replayTestBridge)
+	u.br = br
+
+	// Multi-message byte budget keeps the newest lines in chronological order.
+	events := []*bridge.Event{
+		{Data: &bridge.ChannelMessageEvent{Sender: &bridge.UserInfo{Nick: "alice"}, Text: "first-old-message"}},
+		{Data: &bridge.ChannelMessageEvent{Sender: &bridge.UserInfo{Nick: "bob"}, Text: "second-mid"}},
+		{Data: &bridge.ChannelMessageEvent{Sender: &bridge.UserInfo{Nick: "carol"}, Text: "third-new"}},
+	}
+
+	transcript, count := u.buildSummarizeTranscript(events, 50)
+	if count != 2 {
+		t.Fatalf("expected 2 newest messages to fit in 50 bytes, got %d (%q)", count, transcript)
+	}
+
+	if len(transcript) > 50 {
+		t.Fatalf("transcript exceeded byte budget: len=%d > 50", len(transcript))
+	}
+
+	if strings.Contains(transcript, "first-old-message") || !strings.Contains(transcript, "second-mid") || !strings.Contains(transcript, "third-new") {
+		t.Fatalf("expected newest two lines in order, got %q", transcript)
+	}
+
+	if strings.Index(transcript, "second-mid") > strings.Index(transcript, "third-new") {
+		t.Fatalf("expected chronological ordering, got %q", transcript)
+	}
+
+	// Single oversized UTF-8 message truncates cleanly on a valid UTF-8 rune boundary.
+	oversized := []*bridge.Event{
+		{Data: &bridge.ChannelMessageEvent{Sender: &bridge.UserInfo{Nick: "alice"}, Text: strings.Repeat("🔥", 20)}},
+	}
+
+	trunc, truncCount := u.buildSummarizeTranscript(oversized, 24)
+	if truncCount != 1 || len(trunc) > 24 || !utf8.ValidString(trunc) || !strings.HasSuffix(trunc, "\n") {
+		t.Fatalf("expected valid UTF-8 truncated single line <= 24 bytes, got count=%d len=%d valid=%v %q", truncCount, len(trunc), utf8.ValidString(trunc), trunc)
+	}
+
+	// Empty transcript skips the AI HTTP request entirely and replies clearly.
+	svc := NewUser(nil)
+	svc.UserInfo = &bridge.UserInfo{Nick: serviceMattermost, User: serviceMattermost, Host: serviceName, Real: serviceMattermost}
+
+	summarize(u, svc, []string{"#empty"}, serviceMattermost)
+
+	if aiCalls.Load() != 0 {
+		t.Fatalf("expected 0 AI HTTP requests for empty transcript, got %d", aiCalls.Load())
+	}
+
+	if out := rc.take(); !strings.Contains(out, "No messages found to summarize.") {
+		t.Fatalf("expected empty-transcript notice, got %q", out)
 	}
 }

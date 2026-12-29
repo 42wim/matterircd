@@ -183,6 +183,7 @@ type UserBridge struct {
 
 	updateCounterMutex sync.Mutex
 	updateCounter      map[string]time.Time
+	updatePending      map[string]bool
 
 	pendingReplayMu sync.Mutex
 	replayGen       uint64
@@ -201,6 +202,7 @@ type UserBridge struct {
 	filteredMsgOrder []string
 	filteredMsgHead  int
 
+	repliedFlushMu sync.Mutex
 	repliedMu      sync.Mutex
 	repliedThreads map[string][]string
 	repliedDirty   bool
@@ -1036,7 +1038,7 @@ func (u *User) syncChannelForTopic(ctx context.Context, br bridge.Bridger, ch Ch
 	return !u.isSessionStale(br, ctx)
 }
 
-func (u *User) handleDMTopicEvent(sessionGen uint64, dmNick string, event *bridge.ChannelTopicEvent) bool {
+func (u *User) handleDMTopicEvent(sessionGen uint64, dmNick string, event *bridge.ChannelTopicEvent, saveCursor bool) bool {
 	if dmNick == "" {
 		return true
 	}
@@ -1046,12 +1048,18 @@ func (u *User) handleDMTopicEvent(sessionGen uint64, dmNick string, event *bridg
 		return false
 	}
 
-	u.saveLastViewedAfterFlush(sessionGen, event.ChannelID)
+	if saveCursor {
+		u.saveLastViewedAfterFlush(sessionGen, event.ChannelID)
+	}
 
 	return true
 }
 
 func (u *User) handleChannelTopicEvent(sessionGen uint64, event *bridge.ChannelTopicEvent) bool {
+	return u.handleChannelTopicEventWithCursor(sessionGen, event, true)
+}
+
+func (u *User) handleChannelTopicEventWithCursor(sessionGen uint64, event *bridge.ChannelTopicEvent, saveCursor bool) bool {
 	if event == nil {
 		return true
 	}
@@ -1065,7 +1073,7 @@ func (u *User) handleChannelTopicEvent(sessionGen uint64, event *bridge.ChannelT
 	}
 
 	if isDM {
-		return u.handleDMTopicEvent(sessionGen, dmNick, event)
+		return u.handleDMTopicEvent(sessionGen, dmNick, event, saveCursor)
 	}
 
 	tu, ok := u.resolveTopicUserFor(ctx, br, event.UserID)
@@ -1097,7 +1105,7 @@ func (u *User) handleChannelTopicEvent(sessionGen uint64, event *bridge.ChannelT
 		return false
 	}
 
-	if u.hasJoinedChannel(event.ChannelID) {
+	if saveCursor && u.hasJoinedChannel(event.ChannelID) {
 		u.saveLastViewedAfterFlush(sessionGen, event.ChannelID)
 	}
 
@@ -1270,6 +1278,12 @@ func (u *User) handleDirectMessageEvent(br bridge.Bridger, sessionGen uint64, ev
 	codeBlockSeparator := fc.CodeBlockSeparator
 	preserveNewLines := fc.PreserveNewLines
 	hardLineSplit := u.cfg.Current().HardLineSplit
+
+	// Context is added after wrapping, so reserve it or the line gets split again when sent.
+	if hardLineSplit && showContext {
+		senderPrefix, targetNick := u.dmWirePrefixAndTarget(event.Sender, event.Receiver)
+		maxlen = max(min(maxlen, wireTextBudget(senderPrefix, irc.PRIVMSG, targetNick, u.maxLineLength())-len(prefix)-len(suffix)), 1)
+	}
 
 	isAction := strings.HasPrefix(text, "\x01ACTION ") && strings.HasSuffix(text, "\x01")
 	if isAction {
@@ -1474,7 +1488,7 @@ func (u *User) handleChannelAddEvent(sessionGen uint64, event *bridge.ChannelAdd
 }
 
 func (u *User) spoofMembershipNotice(ch Channel, actor, target *bridge.UserInfo, action string) error {
-	if actor == nil || actor.Nick == systemUser {
+	if actor == nil || isSystemSender(actor) {
 		return nil
 	}
 
@@ -1859,7 +1873,7 @@ func (u *User) handleChannelMessageEvent(br bridge.Bridger, sessionGen uint64, e
 	showContext := false
 	maxlen := u.maxLineLength()
 
-	if u.getNick() == systemUser || (event.Sender != nil && event.Sender.Nick == systemUser) {
+	if isSystemSender(event.Sender) {
 		text = "\x1d" + text + "\x1d"
 	} else {
 		// Block quotes
@@ -2023,16 +2037,21 @@ func (u *User) handleChannelMessageEvent(br bridge.Bridger, sessionGen uint64, e
 		createAt = time.Now().UnixMilli()
 	}
 
+	isDM := event.ChannelType == "D"
+
 	u.afterOutboundFlushForSession(sessionGen, func(err error) {
 		if err != nil {
 			return
 		}
 
-		if u.hasSharedCfg() && !u.sharedCfg().DisableAutoView {
-			u.updateLastViewed(event.ChannelID)
+		if isDM || u.hasJoinedChannel(event.ChannelID) {
+			if u.hasSharedCfg() && !u.sharedCfg().DisableAutoView {
+				u.updateLastViewed(event.ChannelID)
+			}
+
+			u.saveLastViewedAt(event.ChannelID, createAt)
 		}
 
-		u.saveLastViewedAt(event.ChannelID, createAt)
 		u.updateLastEventTime(event.CreateAt)
 	})
 
@@ -2252,16 +2271,21 @@ func (u *User) handleFileEvent(br bridge.Bridger, sessionGen uint64, event *brid
 
 	createAt := resolveEventCreateAt(event.CreateAt)
 
+	isDM := event.ChannelType == "D"
+
 	u.afterOutboundFlushForSession(sessionGen, func(err error) {
 		if err != nil {
 			return
 		}
 
-		if u.hasSharedCfg() && !u.sharedCfg().DisableAutoView {
-			u.updateLastViewed(event.ChannelID)
+		if isDM || u.hasJoinedChannel(event.ChannelID) {
+			if u.hasSharedCfg() && !u.sharedCfg().DisableAutoView {
+				u.updateLastViewed(event.ChannelID)
+			}
+
+			u.saveLastViewedAt(event.ChannelID, createAt)
 		}
 
-		u.saveLastViewedAt(event.ChannelID, createAt)
 		u.updateLastEventTime(event.CreateAt)
 	})
 
@@ -2321,11 +2345,22 @@ func (u *User) handleChannelCreateEvent(br bridge.Bridger, event *bridge.Channel
 }
 
 func (u *User) handleChannelDeleteEvent(br bridge.Bridger, event *bridge.ChannelDeleteEvent) {
-	ch := u.Srv.Channel(event.ChannelID)
+	if event == nil || event.ChannelID == "" {
+		return
+	}
 
-	channelName := event.ChannelID
+	ch, exists := u.Srv.HasChannel(event.ChannelID)
+	if !exists {
+		u.clearChannelState(event.ChannelID)
+		return
+	}
+
+	channelName := ch.String()
+
 	if br != nil {
-		channelName = br.GetChannelName(u.sessionContext(), event.ChannelID)
+		if resolved := br.GetChannelName(u.sessionContext(), event.ChannelID); resolved != "" {
+			channelName = resolved
+		}
 	}
 
 	if ch.HasUser(u) {
@@ -2341,9 +2376,7 @@ func (u *User) handleChannelDeleteEvent(br bridge.Bridger, event *bridge.Channel
 	u.clearChannelState(event.ChannelID)
 }
 
-func (u *User) handleChannelUpdateEvent(e *bridge.ChannelUpdateEvent) {
-	newIRCChanStr := "#" + e.Name
-
+func (u *User) collectStaleChannelsForRename(channelID, newIRCChanStr string) ([]Channel, []*User, string) {
 	var staleChannels []Channel
 
 	// Match by channel ID: old names cannot be looked up, as the client already
@@ -2352,15 +2385,59 @@ func (u *User) handleChannelUpdateEvent(e *bridge.ChannelUpdateEvent) {
 	u.RLock()
 
 	for ch := range u.channels {
-		if (ch.ID() == e.ChannelID || ch.ID() == ID(e.ChannelID)) && ch.String() != newIRCChanStr {
+		if (ch.ID() == channelID || ch.ID() == ID(channelID)) && ch.String() != newIRCChanStr {
 			staleChannels = append(staleChannels, ch)
 		}
 	}
 
 	u.RUnlock()
 
-	// Just a display name change? exit.
 	if len(staleChannels) == 0 {
+		return nil, nil, ""
+	}
+
+	seenGhosts := make(map[*User]struct{})
+
+	var (
+		savedGhosts []*User
+		savedTopic  string
+	)
+
+	for _, ch := range staleChannels {
+		if savedTopic == "" {
+			savedTopic = ch.GetTopic()
+		}
+
+		for _, member := range ch.Users() {
+			if member == u || !member.Ghost {
+				continue
+			}
+
+			if _, dup := seenGhosts[member]; !dup {
+				seenGhosts[member] = struct{}{}
+				savedGhosts = append(savedGhosts, member)
+			}
+		}
+	}
+
+	return staleChannels, savedGhosts, savedTopic
+}
+
+func (u *User) handleChannelUpdateEvent(e *bridge.ChannelUpdateEvent) {
+	if e == nil || e.ChannelID == "" || e.Name == "" {
+		return
+	}
+
+	newIRCChanStr := "#" + strings.TrimPrefix(e.Name, "#")
+	staleChannels, savedGhosts, savedTopic := u.collectStaleChannelsForRename(e.ChannelID, newIRCChanStr)
+
+	// Retire an unjoined cached channel still registered under the old name so
+	// subsequent lookups or joins do not stay bound to #oldname.
+	if len(staleChannels) == 0 {
+		if ch, exists := u.Srv.HasChannel(e.ChannelID); exists && ch.String() != newIRCChanStr && !ch.HasUser(u) {
+			retireChannel(ch, nil, "")
+		}
+
 		return
 	}
 
@@ -2372,19 +2449,35 @@ func (u *User) handleChannelUpdateEvent(e *bridge.ChannelUpdateEvent) {
 		retireChannel(ch, u, fmt.Sprintf("Channel renamed to %s", newIRCChanStr))
 	}
 
-	// Only join the new channel if we actually parted a stale channel we were in
-	if len(staleChannels) > 0 {
-		newCh := u.Srv.Channel(e.ChannelID)
-		_ = newCh.Join(u)
-
-		noticeMsg := &irc.Message{
-			Prefix:   u.Srv.Prefix(),
-			Command:  irc.NOTICE,
-			Params:   []string{newIRCChanStr},
-			Trailing: fmt.Sprintf("[SERVER NOTICE] You have been joined here because an existing channel was renamed to %s (Display Name: %s).", newIRCChanStr, e.DisplayName),
-		}
-		_ = u.Encode(noticeMsg)
+	// Create the replacement channel under its new name, restore ghosts before
+	// joining u so JOIN + RPL_NAMREPLY carries the full nicklist, then replay the
+	// preserved topic after JOIN so the client receives TOPIC on the wire.
+	newCh := u.Srv.ChannelWithName(e.ChannelID, newIRCChanStr)
+	if len(savedGhosts) > 0 {
+		_ = newCh.BatchJoin(savedGhosts)
 	}
+
+	_ = newCh.Join(u)
+
+	if savedTopic != "" {
+		var topicPrefix Prefixer = u.Srv
+
+		if br := u.currentBridge(); br != nil {
+			if svc, ok := u.Srv.HasUser(br.Protocol()); ok && svc != nil {
+				topicPrefix = svc
+			}
+		}
+
+		newCh.Topic(topicPrefix, savedTopic)
+	}
+
+	noticeMsg := &irc.Message{
+		Prefix:   u.Srv.Prefix(),
+		Command:  irc.NOTICE,
+		Params:   []string{newIRCChanStr},
+		Trailing: fmt.Sprintf("[SERVER NOTICE] You have been joined here because an existing channel was renamed to %s (Display Name: %s).", newIRCChanStr, e.DisplayName),
+	}
+	_ = u.Encode(noticeMsg)
 }
 
 func (u *User) handleUserUpdateEvent(event *bridge.UserUpdateEvent) {
@@ -2796,18 +2889,23 @@ func (u *User) applyGhostUpdate(ghost *User, info *bridge.UserInfo) *User {
 	}
 
 	newNick := u.sanitizeUserNick(info)
-	if ghost.getNick() != newNick {
-		changeMsg := &irc.Message{
-			Prefix:  ghost.Prefix(),
-			Command: irc.NICK,
-			Params:  []string{newNick},
-		}
-		_ = u.Encode(changeMsg)
+	if ghost.getNick() != newNick && ghost.UserInfo != nil {
+		if oldPrefix, ok := trySetGhostNick(u.Srv, u, ghost, newNick); ok {
+			changeMsg := &irc.Message{
+				Prefix:  oldPrefix,
+				Command: irc.NICK,
+				Params:  []string{newNick},
+			}
 
-		if ghost.UserInfo != nil {
-			setGhostNick(u.Srv, ghost, newNick)
-			ghost.setUsernameAndRoles(info.Username, info.Roles)
+			br := u.currentBridgeLockFree()
+			skipLog := br != nil && logger.Logger.IsLevelEnabled(logrus.DebugLevel) &&
+				(u.isLogExcludedSenderFor(br, br.BridgeConfig(), info, newNick, ghost) || u.isLogExcludedOutbound(changeMsg))
+			_ = u.encodeSingle(changeMsg, skipLog)
 		}
+	}
+
+	if ghost.UserInfo != nil {
+		ghost.setUsernameAndRoles(info.Username, info.Roles)
 	}
 
 	ghost.updateProfileFromInfo(info)
@@ -3302,6 +3400,14 @@ func (u *User) addUsersToChannelsFor(bridgeGen uint64) {
 			}
 
 			if !keepChannel {
+				// Non-whitelisted group DMs are skipped when JoinDM is disabled;
+				// skip them here so we do not create a replay gate only for workers to drop them.
+				if isGM {
+					stats.skippedDormant.Add(1)
+
+					continue
+				}
+
 				// Skip channels with no activity or older than 1 year (~365 days)
 				if brchannel.LastPostAt == 0 || time.Since(lastPost) > 365*24*time.Hour {
 					stats.skippedDormant.Add(1)
@@ -3483,7 +3589,7 @@ func (u *User) createSpoof(ctx context.Context, br bridge.Bridger, mmchannel *br
 		if dmUser != nil && dmUser.Me {
 			otherNick = u.getNick()
 		} else if dmUser != nil {
-			otherNick = u.sanitizeNick(dmUser.Nick)
+			otherNick = u.createUserFromInfo(dmUser).getNick()
 		}
 	} else {
 		channelTarget = u.Srv.Channel(mmchannel.ID).String()
@@ -4273,6 +4379,10 @@ func (u *User) syncAndReplayChannel(
 	}
 
 	hidesHistory := u.replayHidesHistory(br, brchannel.ID)
+	if hidesHistory {
+		recoverySince = 0
+	}
+
 	shouldAutoView := u.hasSharedCfgFor(br) && !u.sharedCfgFor(br).DisableAutoView && !hidesHistory
 	postDrain := &replayPostDrain{
 		updateLastViewed: shouldAutoView,
@@ -4337,11 +4447,107 @@ func (u *User) replayHistoryFor(ctx context.Context, br bridge.Bridger, brchanne
 	startGen, startFailRev, _ := u.replayFailureState(brchannel.ID)
 
 	_, ok := u.replayHistoryEvents(ctx, br, brchannel, since, logSince, false, false, 0)
-	if ok {
+	if ok && !u.replayHidesHistory(br, brchannel.ID) {
 		u.clearReplayFailureIfCovered(startGen, brchannel.ID, since, startFailRev)
 	}
 
 	return ok
+}
+
+func (u *User) filterReplayFiles(br bridge.Bridger, brCfg *config.BridgeConfig, isDM bool, channels []string, sender *bridge.UserInfo, nick string, files []*bridge.File) ([]*bridge.File, bool) {
+	if len(files) == 0 || !brCfg.HasMessageFilters() || isSystemSender(sender) {
+		return files, false
+	}
+
+	var (
+		kept        []*bridge.File
+		nonNilCount int
+		filteredAny bool
+	)
+
+	for i, f := range files {
+		if f == nil {
+			continue
+		}
+
+		nonNilCount++
+
+		if u.matchesMessageFilter(br, brCfg, isDM, channels, sender, nick, formatFileDownloadText(f)) {
+			if !filteredAny {
+				filteredAny = true
+				kept = make([]*bridge.File, 0, len(files)-1)
+
+				for j := range i {
+					if files[j] != nil {
+						kept = append(kept, files[j])
+					}
+				}
+			}
+
+			continue
+		}
+
+		if filteredAny {
+			kept = append(kept, f)
+		}
+	}
+
+	if !filteredAny {
+		return files, false
+	}
+
+	return kept, nonNilCount > 0 && len(kept) == 0
+}
+
+func isDedupableReplayPost(eventName string) bool {
+	switch eventName {
+	case eventPostEdited, eventPostDeleted, eventReaction, eventChannelPurpose, eventDMTopic:
+		return false
+	default:
+		return true
+	}
+}
+
+func (u *User) filterDeliveredReplayFiles(channelID, msgID string, files []*bridge.File) []*bridge.File {
+	if len(files) == 0 || msgID == "" {
+		return files
+	}
+
+	var (
+		kept       []*bridge.File
+		skippedAny bool
+	)
+
+	for i, f := range files {
+		if f == nil {
+			continue
+		}
+
+		if u.hasDeliveredFile(channelID, msgID, f) {
+			if !skippedAny {
+				skippedAny = true
+				kept = make([]*bridge.File, 0, len(files)-1)
+
+				for j := range i {
+					if files[j] != nil {
+						kept = append(kept, files[j])
+					}
+				}
+			}
+
+			continue
+		}
+
+		if skippedAny {
+			kept = append(kept, f)
+		}
+	}
+
+	if !skippedAny {
+		return files
+	}
+
+	return kept
 }
 
 //nolint:unparam
@@ -4477,21 +4683,43 @@ func (u *User) replayHistoryEvents(ctx context.Context, br bridge.Bridger, brcha
 		var (
 			createAt                    int64
 			text, nick, msgID, parentID string
-			files                       []*bridge.File
+			eventName                   string
+			files, rawFiles             []*bridge.File
 			senderInfo                  *bridge.UserInfo
 			isSelfOrSystem              bool
+			isNewPost                   bool
 		)
 
 		// Extract attributes dynamically based on the event payload type
 		switch e := event.Data.(type) {
 		case *bridge.ChannelMessageEvent:
 			nick = sanitizeUserNickFor(br, e.Sender)
-			if e.Event != eventChannelPurpose && u.matchesMessageFilter(br, brCfg, isDMReplay || e.ChannelType == "D", replayFilterChans, e.Sender, nick, e.Text) {
+			isDMEvent := isDMReplay || e.ChannelType == "D"
+
+			if e.Event != eventChannelPurpose && u.matchesMessageFilter(br, brCfg, isDMEvent, replayFilterChans, e.Sender, nick, e.Text) {
+				u.recordFilteredMsgID(brchannel.ID, e.MessageID)
+
+				if isSync && e.MessageID != "" {
+					u.recordReplayedID(replayGen, brchannel.ID, e.MessageID, e.Files)
+				}
+
 				continue
 			}
 
-			createAt, text, msgID, parentID, files, senderInfo = e.CreateAt, e.Text, e.MessageID, e.ParentID, e.Files, e.Sender
-			isSelfOrSystem = e.Sender == nil || e.Sender.Me || nick == systemUser
+			filteredFiles, allFilesFiltered := u.filterReplayFiles(br, brCfg, isDMEvent, replayFilterChans, e.Sender, nick, e.Files)
+			if allFilesFiltered && strings.TrimSpace(e.Text) == "" {
+				u.recordFilteredMsgID(brchannel.ID, e.MessageID)
+
+				if isSync && e.MessageID != "" {
+					u.recordReplayedID(replayGen, brchannel.ID, e.MessageID, e.Files)
+				}
+
+				continue
+			}
+
+			createAt, text, msgID, parentID, eventName, files, rawFiles, senderInfo = e.CreateAt, e.Text, e.MessageID, e.ParentID, e.Event, filteredFiles, e.Files, e.Sender
+			isSelfOrSystem = e.Sender == nil || e.Sender.Me || isSystemSender(e.Sender)
+			isNewPost = isDedupableReplayPost(e.Event)
 
 			if e.Sender != nil && e.Sender.Me {
 				nick = u.getNick()
@@ -4504,11 +4732,29 @@ func (u *User) replayHistoryEvents(ctx context.Context, br bridge.Bridger, brcha
 		case *bridge.DirectMessageEvent:
 			nick = sanitizeUserNickFor(br, e.Sender)
 			if e.Event != eventDMTopic && u.matchesMessageFilter(br, brCfg, true, nil, e.Sender, nick, e.Text) {
+				u.recordFilteredMsgID(brchannel.ID, e.MessageID)
+
+				if isSync && e.MessageID != "" {
+					u.recordReplayedID(replayGen, brchannel.ID, e.MessageID, e.Files)
+				}
+
 				continue
 			}
 
-			createAt, text, msgID, parentID, files, senderInfo = e.CreateAt, e.Text, e.MessageID, e.ParentID, e.Files, e.Sender
-			isSelfOrSystem = e.Sender == nil || e.Sender.Me || nick == systemUser
+			filteredFiles, allFilesFiltered := u.filterReplayFiles(br, brCfg, true, nil, e.Sender, nick, e.Files)
+			if allFilesFiltered && strings.TrimSpace(e.Text) == "" {
+				u.recordFilteredMsgID(brchannel.ID, e.MessageID)
+
+				if isSync && e.MessageID != "" {
+					u.recordReplayedID(replayGen, brchannel.ID, e.MessageID, e.Files)
+				}
+
+				continue
+			}
+
+			createAt, text, msgID, parentID, eventName, files, rawFiles, senderInfo = e.CreateAt, e.Text, e.MessageID, e.ParentID, e.Event, filteredFiles, e.Files, e.Sender
+			isSelfOrSystem = e.Sender == nil || e.Sender.Me || isSystemSender(e.Sender)
+			isNewPost = isDedupableReplayPost(e.Event)
 
 			if e.Sender != nil && e.Sender.Me {
 				nick = u.getNick()
@@ -4528,13 +4774,34 @@ func (u *User) replayHistoryEvents(ctx context.Context, br bridge.Bridger, brcha
 				u.Srv.Channel(brchannel.ID).Part(ghost, "")
 			}
 		case *bridge.ChannelTopicEvent:
-			if !u.handleChannelTopicEvent(u.writeSessionGen.Load(), e) { //nolint:contextcheck
+			if !u.handleChannelTopicEventWithCursor(u.writeSessionGen.Load(), e, false) { //nolint:contextcheck
 				return res, false
 			}
 
 			isSelfOrSystem = true
 		default:
 			continue
+		}
+
+		// Skip posts and files already delivered in an overlapping sync or live stream.
+		if isSync && msgID != "" {
+			if isNewPost && text != "" && u.hasDeliveredID(brchannel.ID, msgID) {
+				text = ""
+			}
+
+			if len(files) > 0 {
+				files = u.filterDeliveredReplayFiles(brchannel.ID, msgID, files)
+			}
+
+			if text == "" && len(files) == 0 && eventName != eventChannelPurpose && eventName != eventDMTopic {
+				u.recordReplayedID(replayGen, brchannel.ID, msgID, rawFiles)
+
+				continue
+			}
+		}
+
+		if senderInfo != nil && !senderInfo.Me && !isSystemSender(senderInfo) {
+			nick = u.createUserFromInfo(senderInfo).getNick()
 		}
 
 		hasServerTime := u.HasCapability("server-time")
@@ -4688,11 +4955,15 @@ func (u *User) replayHistoryEvents(ctx context.Context, br bridge.Bridger, brcha
 			continue
 		}
 
-		if isSync && msgID != "" {
-			u.recordReplayedID(replayGen, brchannel.ID, msgID, files)
+		if msgID != "" {
+			if isSync {
+				u.recordReplayedID(replayGen, brchannel.ID, msgID, rawFiles)
+			}
+
+			u.recordSeenID(brchannel.ID, parentID, false)
 
 			if len(lines) > 0 {
-				u.recordSeenID(brchannel.ID, msgID, true)
+				u.recordSeenID(brchannel.ID, msgID, isNewPost)
 			}
 
 			if len(files) > 0 {
@@ -4768,6 +5039,37 @@ func (u *User) MsgSpoofUser(sender *User, rcvuser string, text string, maxlen ..
 
 func (u *User) msgSpoofDMTime(sender, receiver *bridge.UserInfo, text, timeTag string, maxlen ...int) error {
 	return u.msgSpoofDMTimeSkipLog(sender, receiver, text, timeTag, nil, maxlen...)
+}
+
+func (u *User) dmWirePrefixAndTarget(sender, receiver *bridge.UserInfo) (*irc.Prefix, string) {
+	if sender == nil {
+		return nil, u.getNick()
+	}
+
+	var (
+		from   *User
+		target string
+	)
+
+	if sender.Me {
+		from = u
+		if receiver == nil || receiver.Me {
+			target = u.getNick()
+		} else {
+			target = u.createUserFromInfo(receiver).getNick()
+		}
+	} else {
+		from = u.createUserFromInfo(sender)
+		target = u.getNick()
+	}
+
+	fromNick := from.getNick()
+
+	return &irc.Prefix{
+		Name: fromNick,
+		User: cmp.Or(from.getIdent(), fromNick),
+		Host: from.getHost(),
+	}, target
 }
 
 func (u *User) msgSpoofDMTimeSkipLog(sender, receiver *bridge.UserInfo, text, timeTag string, skipLog *bool, maxlen ...int) error {
@@ -6386,28 +6688,57 @@ func (u *User) isPendingReplay(channelID string) bool {
 
 const updateLastViewedDebounce = 5 * time.Second
 
+func (u *User) reserveLastViewedSlot(channelID string, now time.Time, jitter time.Duration) (time.Duration, bool, bool) {
+	u.updateCounterMutex.Lock()
+	defer u.updateCounterMutex.Unlock()
+
+	t, ok := u.updateCounter[channelID]
+	if !ok {
+		u.updateCounter[channelID] = now
+
+		return jitter, false, true
+	}
+
+	elapsed := now.Sub(t)
+	if elapsed >= updateLastViewedDebounce {
+		u.updateCounter[channelID] = now
+
+		return jitter, false, true
+	}
+
+	if u.updatePending[channelID] {
+		return 0, false, false
+	}
+
+	if u.updatePending == nil {
+		u.updatePending = make(map[string]bool)
+	}
+
+	u.updatePending[channelID] = true
+
+	return (updateLastViewedDebounce - elapsed) + jitter, true, true
+}
+
 func (u *User) updateLastViewed(channelID string) {
 	br := u.currentBridge()
 	if br == nil || u.protectOrDeferReplayCursor(channelID, 0, true) {
 		return
 	}
 
-	u.updateCounterMutex.Lock()
-
-	if t, ok := u.updateCounter[channelID]; ok {
-		if time.Since(t) < updateLastViewedDebounce {
-			u.updateCounterMutex.Unlock()
-			return
-		}
+	var jitter time.Duration
+	if lastViewedMaxDelay > 0 {
+		jitter = time.Duration(rand.Int63n(int64(lastViewedMaxDelay))) //nolint:gosec
 	}
 
-	u.updateCounter[channelID] = time.Now()
-	u.updateCounterMutex.Unlock()
+	delay, trailing, shouldRun := u.reserveLastViewedSlot(channelID, time.Now(), jitter)
+	if !shouldRun {
+		return
+	}
 
-	// spread the updates over time
-	var delay time.Duration
-	if lastViewedMaxDelay > 0 {
-		delay = time.Duration(rand.Int63n(int64(lastViewedMaxDelay))) //nolint:gosec
+	if trailing {
+		u.scheduleTrailingLastViewed(br, channelID, delay)
+
+		return
 	}
 
 	u.startSyncTask(br, func(sessionCtx context.Context) {
@@ -6422,6 +6753,43 @@ func (u *User) updateLastViewed(channelID string) {
 
 		br.UpdateLastViewed(sessionCtx, channelID)
 	})
+}
+
+func (u *User) scheduleTrailingLastViewed(br bridge.Bridger, channelID string, delay time.Duration) {
+	started := u.startSyncTask(br, func(sessionCtx context.Context) {
+		cleared := false
+
+		defer func() {
+			if !cleared {
+				u.updateCounterMutex.Lock()
+				delete(u.updatePending, channelID)
+				u.updateCounterMutex.Unlock()
+			}
+		}()
+
+		if !sleepContext(sessionCtx, delay) {
+			return
+		}
+
+		// We could have logged out, switched bridges, or started replaying this channel while waiting.
+		if u.currentBridge() != br || u.isReplayCursorProtected(channelID) {
+			return
+		}
+
+		u.updateCounterMutex.Lock()
+		delete(u.updatePending, channelID)
+		u.updateCounter[channelID] = time.Now()
+		cleared = true
+		u.updateCounterMutex.Unlock()
+
+		br.UpdateLastViewed(sessionCtx, channelID)
+	})
+
+	if !started {
+		u.updateCounterMutex.Lock()
+		delete(u.updatePending, channelID)
+		u.updateCounterMutex.Unlock()
+	}
 }
 
 func (u *User) pruneUpdateCounter() {
@@ -6492,7 +6860,7 @@ func (u *User) getLastSent() (string, string, string) {
 }
 
 func isTrackableReceivedMsg(sender *bridge.UserInfo, msgID, eventName string) bool {
-	if msgID == "" || sender == nil || sender.Me || sender.Nick == systemUser {
+	if msgID == "" || sender == nil || sender.Me || isSystemSender(sender) {
 		return false
 	}
 
@@ -6605,6 +6973,7 @@ func (u *User) resetSessionState() {
 
 	u.updateCounterMutex.Lock()
 	clear(u.updateCounter)
+	clear(u.updatePending)
 	u.updateCounterMutex.Unlock()
 
 	u.dmTopicMu.Lock()
@@ -7075,8 +7444,54 @@ func (u *User) isLogExcludedTyping(br bridge.Bridger, e *bridge.TypingEvent, nic
 	return brCfg.IsLogExcludedChannel(target) || u.isLogExcludedChannelIDFor(br, brCfg, e.ChannelID)
 }
 
+func isDisallowedIRCv3TagByte(c byte) bool {
+	return c <= ' ' || c == ';' || c == '\\' || c == 0x7f
+}
+
+func sanitizeIRCv3TagValue(s string) string {
+	for i := range len(s) {
+		if !isDisallowedIRCv3TagByte(s[i]) {
+			continue
+		}
+
+		var b strings.Builder
+
+		b.Grow(len(s))
+		b.WriteString(s[:i])
+
+		for j := i + 1; j < len(s); j++ {
+			if !isDisallowedIRCv3TagByte(s[j]) {
+				b.WriteByte(s[j])
+			}
+		}
+
+		return b.String()
+	}
+
+	return s
+}
+
+func (u *User) typingTarget(e *bridge.TypingEvent) string {
+	if e.ChannelType == "D" {
+		// For Direct Messages, the target is the connected client's own nick
+		return u.getNick()
+	}
+
+	ch, ok := u.Srv.HasChannel(e.ChannelID)
+	if !ok || !ch.HasUser(u) {
+		return ""
+	}
+
+	return ch.String()
+}
+
 func (u *User) handleTyping(br bridge.Bridger, e *bridge.TypingEvent) {
 	if br == nil || e == nil || e.Sender == nil || !u.cfg.Current().EnableTyping {
+		return
+	}
+
+	// Never echo our own typing indicator back to ourselves.
+	if e.Sender.Me || (u.getUser() != "" && e.Sender.User == u.getUser()) {
 		return
 	}
 
@@ -7085,33 +7500,31 @@ func (u *User) handleTyping(br bridge.Bridger, e *bridge.TypingEvent) {
 		return
 	}
 
+	// Determine the target routing (DM vs joined Channel) before creating ghosts
+	// or encoding wire frames; never relay typing for unjoined channels.
+	target := u.typingTarget(e)
+	if target == "" {
+		return
+	}
+
 	// Construct the ghost user's IRC prefix safely from the Bridge event
 	// Use the ghost's nick so it matches the (sanitized) nick in the channel's user list.
 	ghost := u.createUserFromInfo(e.Sender)
-	nick := ghost.getNick()
+
+	nick := sanitizeIRCPrefixField(ghost.getNick())
+	if nick == "" {
+		return
+	}
+
 	user := sanitizeIRCPrefixField(cmp.Or(ghost.getIdent(), nick))
 	host := sanitizeIRCPrefixField(cmp.Or(ghost.getHost(), br.Protocol()))
 
 	prefix := nick + "!" + user + "@" + host
 
-	// Determine the target routing (DM vs Channel)
-	var target string
-	if e.ChannelType == "D" {
-		// For Direct Messages, the target is the connected client's own nick
-		target = u.getNick()
-	} else {
-		// For standard channels, resolve the mapped IRC channel name
-		target = br.GetChannelName(u.sessionContext(), e.ChannelID)
-	}
-
-	if target == "" {
-		return
-	}
-
 	// Construct and encode TAGMSG
 	var rawCommand string
 
-	parentID := e.ParentID
+	parentID := sanitizeIRCv3TagValue(e.ParentID)
 	if parentID != "" {
 		rawCommand = "@+typing=active;+draft/thread=" + parentID + " :" + prefix + " TAGMSG"
 	} else {

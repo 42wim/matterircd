@@ -166,7 +166,7 @@ func (u *User) applyRepliedHighlight(event *bridge.ChannelMessageEvent) {
 		return
 	}
 
-	if event.Sender == nil || event.Sender.Me || event.Sender.Nick == systemUser {
+	if event.Sender == nil || event.Sender.Me || isSystemSender(event.Sender) {
 		return
 	}
 
@@ -193,6 +193,9 @@ func (u *User) applyRepliedHighlight(event *bridge.ChannelMessageEvent) {
 }
 
 func (u *User) loadRepliedThreadsFor(br bridge.Bridger, protocol string) {
+	u.repliedFlushMu.Lock()
+	defer u.repliedFlushMu.Unlock()
+
 	db := u.getDB(protocol)
 	if db == nil {
 		return
@@ -243,12 +246,12 @@ func (u *User) flushRepliedThreads() {
 	u.flushRepliedThreadsFor(u.currentBridge())
 }
 
-func (u *User) flushRepliedThreadsFor(br bridge.Bridger) {
+func (u *User) takeDirtyRepliedThreads() (map[string][]string, bool) {
 	u.repliedMu.Lock()
+	defer u.repliedMu.Unlock()
 
 	if !u.repliedDirty {
-		u.repliedMu.Unlock()
-		return
+		return nil, false
 	}
 
 	snap := make(map[string][]string, len(u.repliedThreads))
@@ -259,7 +262,13 @@ func (u *User) flushRepliedThreadsFor(br bridge.Bridger) {
 	}
 
 	u.repliedDirty = false
-	u.repliedMu.Unlock()
+
+	return snap, true
+}
+
+func (u *User) flushRepliedThreadsFor(br bridge.Bridger) {
+	u.repliedFlushMu.Lock()
+	defer u.repliedFlushMu.Unlock()
 
 	if br == nil {
 		return
@@ -275,11 +284,21 @@ func (u *User) flushRepliedThreadsFor(br bridge.Bridger) {
 		return
 	}
 
+	snap, dirty := u.takeDirtyRepliedThreads()
+	if !dirty {
+		return
+	}
+
 	bucket := u.dbBucketNameFor(proto)
 
 	data, err := json.Marshal(snap)
 	if err != nil {
 		logger.Debugf("replied threads marshal failed: %v", err)
+
+		u.repliedMu.Lock()
+		u.repliedDirty = true
+		u.repliedMu.Unlock()
+
 		return
 	}
 
@@ -301,6 +320,9 @@ func (u *User) flushRepliedThreadsFor(br bridge.Bridger) {
 }
 
 func (u *User) clearRepliedThreadsCache() {
+	u.repliedFlushMu.Lock()
+	defer u.repliedFlushMu.Unlock()
+
 	u.repliedMu.Lock()
 	clear(u.repliedThreads)
 	u.repliedDirty = false
@@ -429,6 +451,10 @@ func (u *User) emitRepliedChannelLines(toUser *User, label string, ids []string,
 }
 
 func (u *User) resolveRepliedChannelArg(toUser *User, channelArg string) (string, bool) {
+	if ch, ok := u.Srv.HasChannel(channelArg); ok {
+		return ch.ID(), true
+	}
+
 	br := u.currentBridge()
 	if br == nil {
 		return "", false

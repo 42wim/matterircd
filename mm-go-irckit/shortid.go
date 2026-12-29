@@ -737,12 +737,28 @@ func (u *User) collectShortIDMatches(channelID, prefix string) ([]string, bool) 
 	u.shortIDMu.Unlock()
 
 	if done {
-		return matches, len(matches) == 1 && matches[0] == prefix
+		if len(matches) == 1 && matches[0] == prefix {
+			return matches, true
+		}
+
+		if u.hasExactShortIDDB(channelID, prefix) {
+			return []string{prefix}, true
+		}
+
+		return matches, false
 	}
 
 	u.scanShortIDsDB(channelID, prefix, addMatch)
 
-	return matches, len(matches) == 1 && matches[0] == prefix
+	if len(matches) == 1 && matches[0] == prefix {
+		return matches, true
+	}
+
+	if len(matches) >= shortIDMaxAmbigMatches && u.hasExactShortIDDB(channelID, prefix) {
+		return []string{prefix}, true
+	}
+
+	return matches, false
 }
 
 func (u *User) scanShortIDsDB(channelID, prefix string, addMatch func(string) bool) {
@@ -1277,6 +1293,9 @@ func (u *User) clearChannelShortIDs(channelID string) {
 }
 
 func (u *User) clearAllShortIDs() {
+	u.shortIDFlushMu.Lock()
+	defer u.shortIDFlushMu.Unlock()
+
 	u.shortIDMu.Lock()
 	clear(u.shortIDs)
 	u.shortIDInFlight = nil
