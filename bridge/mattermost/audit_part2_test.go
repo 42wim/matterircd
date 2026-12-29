@@ -500,3 +500,116 @@ func TestHandleWsActionUserUpdatedJSONStringAndLifecycleGating(t *testing.T) {
 		t.Fatal("expected user_updated suppressed after loggedOut")
 	}
 }
+
+func TestAbortStartupUnblocksSendEventWorker(t *testing.T) {
+	m := &Mattermost{
+		// Unbuffered eventChan with no reader forces sendEvent to block on <-m.done.
+		eventChan: make(chan *bridge.Event),
+		done:      make(chan struct{}),
+	}
+
+	wsCtx, wsCancel := context.WithCancel(t.Context())
+	m.wsCtx = wsCtx
+	m.wsCancel = wsCancel
+
+	entered := make(chan struct{})
+
+	if !m.goTracked(func() {
+		close(entered)
+		m.sendEvent(&bridge.Event{Type: "channel_update"})
+	}) {
+		t.Fatal("expected tracked worker to start")
+	}
+
+	<-entered
+	// Give the worker a moment to block inside select { case m.eventChan <- ev: case <-m.done: }.
+	time.Sleep(15 * time.Millisecond)
+
+	aborted := make(chan struct{})
+
+	go func() {
+		m.abortStartup(wsCancel, nil)
+		close(aborted)
+	}()
+
+	select {
+	case <-aborted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("abortStartup deadlocked waiting for worker blocked in sendEvent")
+	}
+}
+
+func TestFinishLoginStartupPreLoginReconnectAndAuthExpiry(t *testing.T) {
+	// 1. Pre-login connect -> disconnect -> reconnect restores Connected() == true and runs onWsConnect.
+	m, _ := newConnectedMattermost(t, http.NotFoundHandler())
+	m.done = make(chan struct{})
+
+	wsCtx, wsCancel := context.WithCancel(t.Context())
+	defer wsCancel()
+
+	m.wsCtx = wsCtx
+	m.wsCancel = wsCancel
+
+	connectCh := make(chan struct{}, 2)
+	onConnect := func() {
+		connectCh <- struct{}{}
+	}
+
+	m.handleWsConnectCallback(wsCtx, onConnect)
+	m.handleWsDisconnectCallback(nil, errors.New("pre-login blip"))
+	m.handleWsConnectCallback(wsCtx, onConnect)
+
+	err := m.finishLoginStartup(wsCtx, wsCancel, m.mc, onConnect)
+	if err != nil {
+		t.Fatalf("unexpected finishLoginStartup error: %v", err)
+	}
+
+	assert.True(t, m.Connected())
+
+	select {
+	case <-connectCh:
+	case <-time.After(time.Second):
+		t.Fatal("expected deferred onWsConnect to run after pre-login reconnect")
+	}
+
+	// 2. Auth expiry latching before finishLoginStartup aborts workers and returns ErrAuthExpired
+	// without invoking onWsDisconnect before New() returns.
+	m2, _ := newConnectedMattermost(t, http.NotFoundHandler())
+	m2.done = make(chan struct{})
+
+	wsCtx2, wsCancel2 := context.WithCancel(t.Context())
+	m2.wsCtx = wsCtx2
+	m2.wsCancel = wsCancel2
+
+	quitCh := make(chan struct{})
+	m2.quitChan = append(m2.quitChan, quitCh)
+
+	workerDone := make(chan struct{})
+
+	if !m2.goTracked(func() {
+		<-quitCh
+		close(workerDone)
+	}) {
+		t.Fatal("expected worker to start")
+	}
+
+	var discCalls atomic.Int32
+
+	m2.handleWsDisconnectCallback(func(error) {
+		discCalls.Add(1)
+	}, matterclient.ErrAuthExpired)
+
+	err = m2.finishLoginStartup(wsCtx2, wsCancel2, m2.mc, nil)
+	if !errors.Is(err, bridge.ErrAuthExpired) {
+		t.Fatalf("expected bridge.ErrAuthExpired, got %v", err)
+	}
+
+	assert.Equal(t, int32(0), discCalls.Load())
+	assert.False(t, m2.Connected())
+
+	select {
+	case <-workerDone:
+	default:
+		t.Fatal("expected finishLoginStartup auth-expiry abort to wait for started workers")
+	}
+}

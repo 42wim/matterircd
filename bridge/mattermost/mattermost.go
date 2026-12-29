@@ -67,6 +67,7 @@ type Mattermost struct {
 	// done is closed on logout. Nobody reads eventChan anymore after that, so it
 	// releases everything that is still trying to hand over an event.
 	done       chan struct{}
+	doneOnce   sync.Once
 	logoutOnce sync.Once
 
 	// unregisterReloadHook removes the hook that New registered on the config.
@@ -815,6 +816,14 @@ func (m *Mattermost) notifyAuthExpired(onWsDisconnect func(error), err error) {
 	onWsDisconnect(err)
 }
 
+func (m *Mattermost) closeDone() {
+	m.doneOnce.Do(func() {
+		if m.done != nil {
+			close(m.done)
+		}
+	})
+}
+
 func (m *Mattermost) abortStartup(wsCancel context.CancelFunc, mc *matterclient.Client) {
 	m.workerMu.Lock()
 	m.loggedOut.Store(true)
@@ -823,9 +832,17 @@ func (m *Mattermost) abortStartup(wsCancel context.CancelFunc, mc *matterclient.
 	m.connected.Store(false)
 	m.usersReady.Store(false)
 
+	m.closeDone()
+
 	if wsCancel != nil {
 		wsCancel()
 	}
+
+	for _, c := range m.quitChan {
+		close(c)
+	}
+
+	m.quitChan = nil
 
 	if mc != nil {
 		mc.CloseLocal()
@@ -1179,10 +1196,8 @@ func (m *Mattermost) handleWsConnectCallback(wsCtx context.Context, onWsConnect 
 
 	m.startupMu.Lock()
 	if !m.initialLoginDone.Load() {
-		if !m.preLoginDisconnected {
-			m.initialConnectPending = true
-		}
-
+		m.preLoginDisconnected = false
+		m.initialConnectPending = true
 		m.startupMu.Unlock()
 
 		return
@@ -1225,6 +1240,7 @@ func (m *Mattermost) handleWsDisconnectCallback(onWsDisconnect func(error), err 
 	m.startupMu.Lock()
 	if !m.initialLoginDone.Load() {
 		m.preLoginDisconnected = true
+		m.initialConnectPending = false
 		m.startupMu.Unlock()
 
 		return
@@ -1312,7 +1328,11 @@ func (m *Mattermost) loginToMattermost(ctx context.Context, ourlog *logrus.Logge
 	logger.Info("login succeeded")
 
 	m.startWsWorkers()
-	m.finishLoginStartup(wsCtx, mc, onWsConnect, onWsDisconnect)
+
+	err = m.finishLoginStartup(wsCtx, wsCancel, mc, onWsConnect)
+	if err != nil {
+		return nil, err
+	}
 
 	return mc, nil
 }
@@ -1346,22 +1366,34 @@ func (m *Mattermost) startWsWorkers() {
 	}
 }
 
-func (m *Mattermost) finishLoginStartup(wsCtx context.Context, mc *matterclient.Client, onWsConnect func(), onWsDisconnect func(error)) {
+func (m *Mattermost) finishLoginStartup(wsCtx context.Context, wsCancel context.CancelFunc, mc *matterclient.Client, onWsConnect func()) error {
 	m.startupMu.Lock()
-	m.connected.Store(mc.Connected() && !m.preLoginDisconnected && !m.authExpired.Load())
+	if m.authExpired.Load() {
+		m.startupMu.Unlock()
+		m.abortStartup(wsCancel, mc)
+
+		return m.storedAuthExpiredErr()
+	}
+
+	if wsCtx.Err() != nil {
+		m.startupMu.Unlock()
+		m.abortStartup(wsCancel, mc)
+
+		return wsCtx.Err()
+	}
+
+	m.connected.Store(mc.Connected() && !m.preLoginDisconnected)
 	m.initialLoginDone.Store(true)
 
-	runInitialConnect := !m.authExpired.Load() && !m.loggedOut.Load() && wsCtx.Err() == nil &&
-		!m.preLoginDisconnected && m.initialConnectPending && onWsConnect != nil
+	runInitialConnect := !m.loggedOut.Load() && !m.preLoginDisconnected && m.initialConnectPending && onWsConnect != nil
 	m.initialConnectPending = false
 	m.startupMu.Unlock()
 
-	if m.authExpired.Load() {
-		m.connected.Store(false)
-		m.notifyAuthExpired(onWsDisconnect, m.storedAuthExpiredErr())
-	} else if runInitialConnect {
+	if runInitialConnect {
 		go m.runOnWsConnect(wsCtx, onWsConnect)
 	}
+
+	return nil
 }
 
 func orderedEventChannelID(message *matterclient.Message) string {
@@ -2160,9 +2192,7 @@ func (m *Mattermost) logout(ctx context.Context) {
 	m.sendLogoutEvent(ctx)
 
 	// Release everything that is still trying to hand over an event, and stop the workers.
-	if m.done != nil {
-		close(m.done)
-	}
+	m.closeDone()
 
 	if m.wsCancel != nil {
 		m.wsCancel()

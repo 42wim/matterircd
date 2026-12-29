@@ -175,24 +175,47 @@ func (m *Client) GetCachedDirectChannelIDByNick(name string, preferNickname bool
 	return ""
 }
 
+func nickMatchRank(u *model.User, name string, preferNickname bool) int {
+	if preferNickname {
+		if u.Nickname == name {
+			return 4
+		}
+
+		if u.Nickname != "" && strings.EqualFold(u.Nickname, name) {
+			return 3
+		}
+	}
+
+	if u.Username == name {
+		return 2
+	}
+
+	if strings.EqualFold(u.Username, name) {
+		return 1
+	}
+
+	return 0
+}
+
 func (m *Client) findCachedUserByNickLocked(name string, preferNickname bool) *model.User {
-	var targetUser *model.User
+	var (
+		targetUser *model.User
+		bestRank   int
+	)
 
 	for _, u := range m.Users.users {
 		if u == nil {
 			continue
 		}
 
-		if preferNickname && u.Nickname == name {
-			return u
-		}
-
-		if u.Username == name {
-			if !preferNickname {
-				return u
-			}
-
+		rank := nickMatchRank(u, name, preferNickname)
+		if rank > bestRank {
+			bestRank = rank
 			targetUser = u
+
+			if rank == 4 || (!preferNickname && rank == 2) {
+				return targetUser
+			}
 		}
 	}
 

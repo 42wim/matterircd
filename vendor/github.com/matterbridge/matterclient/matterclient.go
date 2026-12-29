@@ -2357,11 +2357,9 @@ func (m *Client) WsReceiver(ctx context.Context) {
 			m.maintainUsersCache(ctx, msg)
 
 			if m.Matterircd && eventType == model.WebsocketEventPosted && msg.Post != nil && msg.Post.Id != "" && m.lruCache != nil {
-				if m.lruCache.Contains(msg.Post.Id) {
+				if existed, _ := m.lruCache.ContainsOrAdd(msg.Post.Id, true); existed {
 					continue
 				}
-
-				m.lruCache.Add(msg.Post.Id, true)
 			}
 
 			select {

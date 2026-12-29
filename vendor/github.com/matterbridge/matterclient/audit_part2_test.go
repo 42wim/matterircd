@@ -661,6 +661,14 @@ func TestGetCachedDirectChannelIDByNick(t *testing.T) {
 	if got := c.GetCachedDirectChannelIDByNick("robert", true); got != "dm-robert" {
 		t.Fatalf("expected username fallback when preferNickname=true, got %q", got)
 	}
+
+	if got := c.GetCachedDirectChannelIDByNick("ROBERT", false); got != "dm-robert" {
+		t.Fatalf("expected case-insensitive username lookup to find dm-robert, got %q", got)
+	}
+
+	if got := c.GetCachedDirectChannelIDByNick("BOBBY", true); got != "dm-robert" {
+		t.Fatalf("expected case-insensitive nickname lookup to find dm-robert, got %q", got)
+	}
 }
 
 func TestDoCheckAliveHandlesBackwardClockJump(t *testing.T) {
