@@ -14,8 +14,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/42wim/matterircd/config"
 	"github.com/mattn/go-mastodon"
-	logger "github.com/sirupsen/logrus"
 )
 
 const (
@@ -105,6 +105,15 @@ func (t *mastodonStreamTransport) closeIfRetired(gen uint64, rt http.RoundTrippe
 }
 
 func (t *mastodonStreamTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req != nil && req.Header.Get("User-Agent") == "" {
+		req = req.Clone(req.Context())
+		if req.Header == nil {
+			req.Header = make(http.Header)
+		}
+
+		req.Header.Set("User-Agent", config.UserAgent)
+	}
+
 	streaming := isMastodonStreamingRequest(req)
 
 	t.mu.RLock()
@@ -441,7 +450,7 @@ func (m *Mastodon) maybeMarkStreamReconnected() bool {
 	}
 
 	if !m.connected.Swap(true) && m.onConnect != nil {
-		go m.onConnect()
+		go m.runOnConnect()
 	}
 
 	return true
@@ -523,7 +532,7 @@ func (m *Mastodon) handleSuspendResumeForSeq(ctx context.Context, wallDelta time
 		return
 	}
 
-	logger.Warnf("Mastodon wall-clock jump detected (%s, system suspend/resume); restarting stream", wallDelta.Round(time.Second))
+	getMastodonLogger().Warnf("Mastodon wall-clock jump detected (%s, system suspend/resume); restarting stream", wallDelta.Round(time.Second))
 
 	// Swap out pre-sleep HTTP/2 pools before canceling streamCtx so the
 	// replacement SSE stream never multiplexes onto a dead active ClientConn.

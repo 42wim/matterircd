@@ -21,8 +21,9 @@ import (
 	"github.com/42wim/matterircd/utils"
 	"github.com/davecgh/go-spew/spew"
 	"github.com/hashicorp/golang-lru/v2/simplelru"
+	prefixed "github.com/matterbridge/logrus-prefixed-formatter"
 	"github.com/mattn/go-mastodon"
-	logger "github.com/sirupsen/logrus"
+	"github.com/sirupsen/logrus"
 )
 
 const (
@@ -32,12 +33,35 @@ const (
 	mastodonStreamDrainTimeout = 30 * time.Second
 )
 
+var (
+	logger     *logrus.Entry
+	loggerOnce sync.Once
+
+	errMastodonUnsupported = errors.New("mastodon: operation not supported")
+)
+
+func getMastodonLogger() *logrus.Entry {
+	loggerOnce.Do(func() {
+		l := logrus.New()
+		l.SetFormatter(&prefixed.TextFormatter{
+			PrefixPadding: 18,
+			DisableColors: false,
+			FullTimestamp: true,
+		})
+		logger = l.WithFields(logrus.Fields{"prefix": "bridge/mastodon"})
+	})
+
+	return logger
+}
+
 type Mastodon struct {
 	sync.RWMutex
 
 	mc                   *mastodon.Client
 	me                   *mastodon.Account
 	connected            atomic.Bool
+	loggedOut            atomic.Bool
+	authExpired          atomic.Bool
 	activeStreams        atomic.Int32
 	streamConnectedCh    chan struct{}
 	credentials          bridge.Credentials
@@ -51,6 +75,7 @@ type Mastodon struct {
 	watchdogResetSeq     atomic.Uint64
 	watchdogClock        func() time.Time
 	streamOpener         func(context.Context) (chan mastodon.Event, error)
+	reconnectMu          sync.Mutex
 	onConnect            func()
 	onWsError            func(error)
 	ctx                  context.Context //nolint:containedctx
@@ -72,13 +97,15 @@ type Mastodon struct {
 }
 
 func applyMastodonLogLevel(rc *config.RuntimeConfig) {
+	ourlog := getMastodonLogger().Logger
+
 	switch {
 	case rc.Trace:
-		logger.SetLevel(logger.TraceLevel)
+		ourlog.SetLevel(logrus.TraceLevel)
 	case rc.Debug:
-		logger.SetLevel(logger.DebugLevel)
+		ourlog.SetLevel(logrus.DebugLevel)
 	default:
-		logger.SetLevel(logger.InfoLevel)
+		ourlog.SetLevel(logrus.InfoLevel)
 	}
 }
 
@@ -102,15 +129,31 @@ func New(ctx context.Context, cfg *config.Config, cred bridge.Credentials, event
 	}
 
 	rc := cfg.Current()
-
-	logger.SetFormatter(&logger.TextFormatter{FullTimestamp: true})
 	applyMastodonLogLevel(rc)
 
 	mc, err := m.loginToMastodon(bridgeCtx)
 	if err != nil {
+		if isMastodonAuthError(err) {
+			m.authExpired.Store(true)
+		}
+
+		m.loggedOut.Store(true)
 		cancel()
 
 		return nil, err
+	}
+
+	if bridgeCtx.Err() != nil || m.authExpired.Load() || m.loggedOut.Load() {
+		m.loggedOut.Store(true)
+		cancel()
+		m.drainEventChanIn()
+		mc.CloseIdleConnections()
+
+		if m.authExpired.Load() {
+			return nil, bridge.WrapAuthExpired(errors.New("mastodon: authentication expired during startup"))
+		}
+
+		return nil, cmp.Or(bridgeCtx.Err(), context.Canceled)
 	}
 
 	// Register hook to update live on reloads
@@ -123,7 +166,7 @@ func New(ctx context.Context, cfg *config.Config, cred bridge.Credentials, event
 	m.wg.Go(m.runSuspendWatchdog)
 
 	if m.onConnect != nil {
-		go m.onConnect()
+		go m.runOnConnect()
 	}
 
 	return m, nil
@@ -139,7 +182,11 @@ func (m *Mastodon) IsChannelMember(channelID string) bool {
 }
 
 func (m *Mastodon) Join(ctx context.Context, channelName string) (string, string, error) {
-	return "", "", nil
+	if m.GetChannelID(ctx, channelName, "") == "mastodon" {
+		return "mastodon", "", nil
+	}
+
+	return "", "", fmt.Errorf("mastodon: channel %q not found", channelName)
 }
 
 func (m *Mastodon) List(ctx context.Context) (map[string]string, error) {
@@ -156,6 +203,7 @@ func (m *Mastodon) UpdateChannels(ctx context.Context) error {
 
 func (m *Mastodon) Logout(ctx context.Context) error {
 	m.logoutOnce.Do(func() {
+		m.loggedOut.Store(true)
 		m.connected.Store(false)
 
 		if m.unregisterReloadHook != nil {
@@ -170,9 +218,33 @@ func (m *Mastodon) Logout(ctx context.Context) error {
 
 		m.drainEventChanIn()
 		m.wg.Wait()
+
+		m.RLock()
+		mc := m.mc
+		m.RUnlock()
+
+		if mc != nil {
+			mc.CloseIdleConnections()
+		}
+
+		m.purgeCaches()
 	})
 
 	return nil
+}
+
+func (m *Mastodon) purgeCaches() {
+	m.whoisMu.Lock()
+	if m.accounts != nil {
+		m.accounts.Purge()
+	}
+
+	clear(m.accountCacheUntil)
+	m.whoisMu.Unlock()
+
+	m.Lock()
+	m.me = nil
+	m.Unlock()
 }
 
 func (m *Mastodon) sendLogoutEvent(ctx context.Context) {
@@ -180,22 +252,58 @@ func (m *Mastodon) sendLogoutEvent(ctx context.Context) {
 		return
 	}
 
+	var ctxDone <-chan struct{}
+	if ctx != nil {
+		ctxDone = ctx.Done()
+	}
+
 	timer := time.NewTimer(time.Second)
 	defer timer.Stop()
 
 	select {
 	case m.eventChan <- &bridge.Event{Type: "logout", Data: &bridge.LogoutEvent{}}:
-	case <-ctx.Done():
+	case <-ctxDone:
 	case <-timer.C:
 	}
 }
 
 func (m *Mastodon) MsgUser(ctx context.Context, username, text string) (string, error) {
-	return "", nil
+	return "", errMastodonUnsupported
 }
 
 func (m *Mastodon) MsgChannel(ctx context.Context, channelID, text string) (string, error) {
-	s, err := m.mc.PostStatus(ctx, &mastodon.Toot{
+	if m == nil || m.mc == nil || m.isSessionDone() {
+		return "", errors.New("mastodon: not connected")
+	}
+
+	if channelID != "" && channelID != "mastodon" {
+		return "", fmt.Errorf("mastodon: unknown channel %q", channelID)
+	}
+
+	if after, ok := strings.CutPrefix(text, "\x01ACTION "); ok {
+		text = strings.TrimSuffix(after, "\x01")
+		if strings.TrimSpace(text) == "" {
+			return "", errors.New("mastodon: empty status")
+		}
+	}
+
+	timeout := 10 * time.Second
+
+	if m.cfg != nil {
+		if sec := m.cfg.Current().ClientTimeout; sec > 0 {
+			timeout = time.Duration(sec) * time.Second
+		}
+	}
+
+	postCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	if m.ctx != nil {
+		stop := context.AfterFunc(m.ctx, cancel) //nolint:contextcheck // cancel outbound post if bridge session logs out
+		defer stop()
+	}
+
+	s, err := m.mc.PostStatus(postCtx, &mastodon.Toot{
 		Status: text,
 	})
 	if err != nil {
@@ -403,6 +511,11 @@ func (m *Mastodon) GetPostThread(ctx context.Context, postID string) []*bridge.E
 }
 
 func (m *Mastodon) GetChannelID(ctx context.Context, name, teamID string) string {
+	trimmed := strings.TrimPrefix(strings.TrimSpace(name), "#")
+	if strings.EqualFold(trimmed, "mastodon") {
+		return "mastodon"
+	}
+
 	return ""
 }
 
@@ -475,7 +588,7 @@ func isMastodonAuthError(err error) bool {
 }
 
 func (m *Mastodon) notifyWsError(err error) {
-	if m.onWsError == nil {
+	if m.onWsError == nil || m.loggedOut.Load() {
 		return
 	}
 
@@ -517,9 +630,28 @@ func (m *Mastodon) streamBackoffBounds() (time.Duration, time.Duration) {
 	return baseBackoff, maxBackoff
 }
 
+func (m *Mastodon) runOnConnect() {
+	if m.onConnect == nil {
+		return
+	}
+
+	m.reconnectMu.Lock()
+	defer m.reconnectMu.Unlock()
+
+	if m.isSessionDone() {
+		return
+	}
+
+	m.onConnect()
+}
+
 func (m *Mastodon) dispatchMastodonEvent(event mastodon.Event) {
+	if m.isSessionDone() {
+		return
+	}
+
 	if !m.connected.Swap(true) && m.onConnect != nil {
-		go m.onConnect()
+		go m.runOnConnect()
 	}
 
 	switch event := event.(type) {
@@ -534,7 +666,7 @@ func (m *Mastodon) dispatchMastodonEvent(event mastodon.Event) {
 }
 
 func (m *Mastodon) isSessionDone() bool {
-	return m.ctx != nil && m.ctx.Err() != nil
+	return m.loggedOut.Load() || m.authExpired.Load() || (m.ctx != nil && m.ctx.Err() != nil)
 }
 
 func (m *Mastodon) restartStream(oldCh chan mastodon.Event, oldCancel context.CancelFunc, ctxDone <-chan struct{}, baseBackoff, maxBackoff time.Duration) (chan mastodon.Event, context.CancelFunc, <-chan struct{}, bool) {
@@ -695,8 +827,11 @@ func (m *Mastodon) handleMastodon() {
 }
 
 func (m *Mastodon) handleStreamError(err error, ctxDone, streamDone <-chan struct{}, backoff, baseBackoff, maxBackoff time.Duration) (bool, time.Duration) {
+	log := getMastodonLogger()
+
 	if isMastodonAuthError(err) {
-		logger.Errorf("mastodon stream authentication error: %v", err)
+		log.Errorf("mastodon stream authentication error: %v", err)
+		m.authExpired.Store(true)
 		m.connected.Store(false)
 		m.notifyWsError(bridge.WrapAuthExpired(err))
 
@@ -724,7 +859,7 @@ func (m *Mastodon) handleStreamError(err error, ctxDone, streamDone <-chan struc
 	m.resetConnections()
 
 	wait := jitterBackoff(backoff)
-	logger.Warnf("mastodon stream error (retrying in %s): %v", wait.Round(time.Millisecond), err)
+	log.Warnf("mastodon stream error (retrying in %s): %v", wait.Round(time.Millisecond), err)
 
 	timer := time.NewTimer(wait)
 	defer timer.Stop()
@@ -809,13 +944,19 @@ func stripHTMLTags(s string) string {
 	return b.String()
 }
 
-func (m *Mastodon) sendPublicMessage(ghost *bridge.UserInfo, msg, channelID string) {
+func (m *Mastodon) sendPublicMessage(ghost *bridge.UserInfo, msg, channelID, msgID string, createAt int64) {
+	if m.isSessionDone() || m.eventChan == nil {
+		return
+	}
+
 	event := &bridge.Event{
 		Type: "channel_message",
 		Data: &bridge.ChannelMessageEvent{
 			Text:      msg,
 			ChannelID: channelID,
 			Sender:    ghost,
+			MessageID: msgID,
+			CreateAt:  createAt,
 		},
 	}
 
@@ -832,8 +973,9 @@ func (m *Mastodon) sendPublicMessage(ghost *bridge.UserInfo, msg, channelID stri
 }
 
 func (m *Mastodon) traceMastodonEvent(event mastodon.Event) {
-	if logger.IsLevelEnabled(logger.TraceLevel) && !m.isLogExcludedEvent(event) {
-		logger.Tracef("handleMastodon %s", spew.Sdump(event))
+	log := getMastodonLogger()
+	if log.Logger.IsLevelEnabled(logrus.TraceLevel) && !m.isLogExcludedEvent(event) {
+		log.Tracef("handleMastodon %s", spew.Sdump(event))
 	}
 }
 
@@ -934,8 +1076,9 @@ func (m *Mastodon) handleMastodonNotification(event *mastodon.NotificationEvent)
 		return
 	}
 
-	if logger.IsLevelEnabled(logger.TraceLevel) && !m.isLogExcludedAccount(&event.Notification.Account) {
-		logger.Tracef("handleMastodonNotification %s", spew.Sdump(event))
+	log := getMastodonLogger()
+	if log.Logger.IsLevelEnabled(logrus.TraceLevel) && !m.isLogExcludedAccount(&event.Notification.Account) {
+		log.Tracef("handleMastodonNotification %s", spew.Sdump(event))
 	}
 }
 
@@ -1025,8 +1168,9 @@ func (m *Mastodon) handleMastodonUpdate(event *mastodon.UpdateEvent) {
 		return
 	}
 
-	if logger.IsLevelEnabled(logger.TraceLevel) && !m.isLogExcludedEvent(event) {
-		logger.Tracef("handleMastodonUpdate %s", spew.Sdump(event))
+	log := getMastodonLogger()
+	if log.Logger.IsLevelEnabled(logrus.TraceLevel) && !m.isLogExcludedEvent(event) {
+		log.Tracef("handleMastodonUpdate %s", spew.Sdump(event))
 	}
 
 	useUnicode := m.cfg != nil && m.FormatterConfig().Unicode
@@ -1043,12 +1187,19 @@ func (m *Mastodon) handleMastodonUpdate(event *mastodon.UpdateEvent) {
 	}
 
 	ghost := m.createUser(&event.Status.Account)
+	if m.isSelfAccount(m.canonicalAccountKey(&event.Status.Account)) {
+		ghost.Ghost = false
+		ghost.Me = true
+	}
+
+	var createAt int64
+	if !event.Status.CreatedAt.IsZero() {
+		createAt = event.Status.CreatedAt.UnixMilli()
+	}
 
 	const channelID = "mastodon"
 
-	for _, line := range lines {
-		m.sendPublicMessage(ghost, line, channelID)
-	}
+	m.sendPublicMessage(ghost, strings.Join(lines, "\n"), channelID, string(event.Status.ID), createAt)
 }
 
 func (m *Mastodon) createUser(muser *mastodon.Account) *bridge.UserInfo {
@@ -1109,31 +1260,31 @@ func (m *Mastodon) createUser(muser *mastodon.Account) *bridge.UserInfo {
 }
 
 func (m *Mastodon) Connected() bool {
-	return m.connected.Load()
+	return !m.loggedOut.Load() && !m.authExpired.Load() && m.connected.Load()
 }
 
 func (m *Mastodon) MsgUserThread(ctx context.Context, username, parentID, text string) (string, error) {
-	return "", nil
+	return "", errMastodonUnsupported
 }
 
 func (m *Mastodon) MsgChannelThread(ctx context.Context, username, parentID, text string) (string, error) {
-	return "", nil
+	return "", errMastodonUnsupported
 }
 
 func (m *Mastodon) ModifyPost(ctx context.Context, channelID, text string) error {
-	return nil
+	return errMastodonUnsupported
 }
 
 func (m *Mastodon) AddReaction(ctx context.Context, msgID, emoji string) error {
-	return nil
+	return errMastodonUnsupported
 }
 
 func (m *Mastodon) RemoveReaction(ctx context.Context, msgID, emoji string) error {
-	return nil
+	return errMastodonUnsupported
 }
 
 func (m *Mastodon) SetTopic(ctx context.Context, channelID, text string) error {
-	return nil
+	return errMastodonUnsupported
 }
 
 func (m *Mastodon) Topic(ctx context.Context, channelID string) string {

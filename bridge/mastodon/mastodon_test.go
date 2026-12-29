@@ -19,10 +19,29 @@ import (
 	"github.com/42wim/matterircd/bridge"
 	"github.com/42wim/matterircd/config"
 	"github.com/mattn/go-mastodon"
-	logger "github.com/sirupsen/logrus"
+	"github.com/sirupsen/logrus"
 	"github.com/spf13/pflag"
 	"github.com/stretchr/testify/assert"
 )
+
+func captureMastodonLogs(t *testing.T, level logrus.Level) *bytes.Buffer {
+	t.Helper()
+
+	ourlog := getMastodonLogger().Logger
+	prevOut := ourlog.Out
+	prevLevel := ourlog.GetLevel()
+
+	var logBuf bytes.Buffer
+
+	ourlog.SetOutput(&logBuf)
+	ourlog.SetLevel(level)
+	t.Cleanup(func() {
+		ourlog.SetOutput(prevOut)
+		ourlog.SetLevel(prevLevel)
+	})
+
+	return &logBuf
+}
 
 func TestMastodonLogoutIdempotentAndCancelsStream(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
@@ -97,9 +116,13 @@ func TestMastodonHandleUpdateAndCreateUser(t *testing.T) {
 	})
 	assert.Empty(t, evCh)
 
-	// Multiline HTML status strips HTML once and emits one event per line.
+	// Multiline HTML status strips HTML once and emits a single multiline event with MessageID and CreateAt.
+	createdAt := time.Date(2026, 12, 29, 10, 0, 0, 0, time.UTC)
+
 	m.handleMastodonUpdate(&mastodon.UpdateEvent{
 		Status: &mastodon.Status{
+			ID:        "123456789",
+			CreatedAt: createdAt,
 			Account: mastodon.Account{
 				Username:    "alice",
 				Acct:        "alice@remote.example",
@@ -110,25 +133,23 @@ func TestMastodonHandleUpdateAndCreateUser(t *testing.T) {
 		},
 	})
 
-	if len(evCh) != 2 {
-		t.Fatalf("expected 2 events, got %d", len(evCh))
+	if len(evCh) != 1 {
+		t.Fatalf("expected 1 single multiline event, got %d", len(evCh))
 	}
 
 	ev1 := <-evCh
 	cm1, ok := ev1.Data.(*bridge.ChannelMessageEvent)
 	assert.True(t, ok)
-	assert.Equal(t, "Hello world", cm1.Text)
+	assert.Equal(t, "Hello world\nSecond line", cm1.Text)
+	assert.Equal(t, "123456789", cm1.MessageID)
+	assert.Equal(t, createdAt.UnixMilli(), cm1.CreateAt)
 	assert.Equal(t, "alice|remote.example", cm1.Sender.Nick)
 	assert.Equal(t, "alice@remote.example", cm1.Sender.User)
 	assert.Equal(t, "alice", cm1.Sender.Ident)
 	assert.Equal(t, "Alice", cm1.Sender.Real)
 	assert.Equal(t, "remote.example", cm1.Sender.Host)
 	assert.Equal(t, "bot", cm1.Sender.Roles)
-
-	ev2 := <-evCh
-	cm2, ok := ev2.Data.(*bridge.ChannelMessageEvent)
-	assert.True(t, ok)
-	assert.Equal(t, "Second line", cm2.Text)
+	assert.False(t, cm1.Sender.Me)
 
 	// Local account uses cached serverHost without url.Parse and falls back to username for blank Real.
 	localUser := m.createUser(&mastodon.Account{Username: "bob", Acct: "bob", DisplayName: "   "})
@@ -444,22 +465,18 @@ func TestMastodonStatusFormattingBoostMediaCWAndHTML(t *testing.T) {
 		},
 	})
 
-	var got []string
+	assert.Len(t, evCh, 1)
 
-	for len(evCh) > 0 {
-		ev := <-evCh
-		cm, ok := ev.Data.(*bridge.ChannelMessageEvent)
-		assert.True(t, ok)
-		assert.Equal(t, "booster", cm.Sender.Nick)
-		got = append(got, cm.Text)
-	}
-
-	assert.Equal(t, []string{
+	evBoost := <-evCh
+	cmBoost, ok := evBoost.Data.(*bridge.ChannelMessageEvent)
+	assert.True(t, ok)
+	assert.Equal(t, "booster", cmBoost.Sender.Nick)
+	assert.Equal(t, strings.Join([]string{
 		"RT @bob@remote.example: [CW: food pic]",
 		"First",
 		"Second",
 		"[image: Bowl of ramen] https://cdn.example/ramen.jpg",
-	}, got)
+	}, "\n"), cmBoost.Text)
 
 	// Media-only post with empty Content still emits attachment URL.
 	m.handleMastodonUpdate(&mastodon.UpdateEvent{
@@ -607,17 +624,7 @@ func TestMastodonLogExcludeUsers(t *testing.T) {
 		serverHost: "mastodon.example",
 	}
 
-	prevOut := logger.StandardLogger().Out
-	prevLevel := logger.GetLevel()
-
-	var logBuf bytes.Buffer
-
-	logger.SetOutput(&logBuf)
-	logger.SetLevel(logger.TraceLevel)
-	t.Cleanup(func() {
-		logger.SetOutput(prevOut)
-		logger.SetLevel(prevLevel)
-	})
+	logBuf := captureMastodonLogs(t, logrus.TraceLevel)
 
 	excludedEv := &mastodon.UpdateEvent{
 		Status: &mastodon.Status{
@@ -672,17 +679,7 @@ func TestMastodonLogExcludeChannels(t *testing.T) {
 		serverHost: "mastodon.example",
 	}
 
-	prevOut := logger.StandardLogger().Out
-	prevLevel := logger.GetLevel()
-
-	var logBuf bytes.Buffer
-
-	logger.SetOutput(&logBuf)
-	logger.SetLevel(logger.TraceLevel)
-	t.Cleanup(func() {
-		logger.SetOutput(prevOut)
-		logger.SetLevel(prevLevel)
-	})
+	logBuf := captureMastodonLogs(t, logrus.TraceLevel)
 
 	updateEv := &mastodon.UpdateEvent{
 		Status: &mastodon.Status{
@@ -723,17 +720,7 @@ func TestMastodonLogExcludeFederatedAndAdditionalEvents(t *testing.T) {
 		serverHost: "mastodon.example",
 	}
 
-	prevOut := logger.StandardLogger().Out
-	prevLevel := logger.GetLevel()
-
-	var logBuf bytes.Buffer
-
-	logger.SetOutput(&logBuf)
-	logger.SetLevel(logger.TraceLevel)
-	t.Cleanup(func() {
-		logger.SetOutput(prevOut)
-		logger.SetLevel(prevLevel)
-	})
+	logBuf := captureMastodonLogs(t, logrus.TraceLevel)
 
 	// Remote IRC nick ("bot|remote.example") and local qualified ("local-bot@mastodon.example") match.
 	assert.True(t, m.isLogExcludedAccount(&mastodon.Account{ID: "1", Username: "bot", Acct: "bot@remote.example"}))
@@ -1089,17 +1076,7 @@ func TestMastodonWhoisBioTruncationGonePreCancelLRUEvictAndLogExclude(t *testing
 	}))
 	defer srv.Close()
 
-	prevOut := logger.StandardLogger().Out
-	prevLevel := logger.GetLevel()
-
-	var logBuf bytes.Buffer
-
-	logger.SetOutput(&logBuf)
-	logger.SetLevel(logger.DebugLevel)
-	t.Cleanup(func() {
-		logger.SetOutput(prevOut)
-		logger.SetLevel(prevLevel)
-	})
+	logBuf := captureMastodonLogs(t, logrus.DebugLevel)
 
 	m := &Mastodon{
 		ctx:        t.Context(),
