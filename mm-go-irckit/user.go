@@ -1093,6 +1093,10 @@ func (u *User) Encode(msgs ...*irc.Message) error {
 	return u.encodeWithSkip(msgs, skipSingle, skipSlice)
 }
 
+// encodeSingle sends a single outbound message using an explicit skipLog decision
+// instead of recomputing LogExcludeUsers/LogExcludeChannels. Callers either pass a
+// precomputed exclusion flag (live/replay/typing) or intentionally pass false for
+// user-initiated commands (scrollback, search, CTCP) that must remain logged.
 func (u *User) encodeSingle(msg *irc.Message, skipLog bool) error {
 	if u == nil || u.Ghost || u.Conn == nil || u.userSession == nil || msg == nil {
 		return nil
@@ -2066,7 +2070,14 @@ func isLoginToken(s string) bool {
 }
 
 func isSensitiveServiceTrailing(trailing string) bool {
-	fields := strings.Fields(utils.StripIRCFormatting(trailing))
+	cleaned := utils.StripIRCFormatting(trailing)
+
+	args, err := parseCommandString(cleaned)
+	if err == nil && len(args) > 0 && isLoginToken(args[0]) {
+		return true
+	}
+
+	fields := strings.Fields(cleaned)
 
 	return len(fields) > 0 && isLoginToken(fields[0])
 }

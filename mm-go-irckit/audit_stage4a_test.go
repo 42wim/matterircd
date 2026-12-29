@@ -4,6 +4,7 @@ import (
 	"context"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/42wim/matterircd/bridge"
 	"github.com/sorcix/irc"
@@ -97,6 +98,10 @@ func TestLoginRedactionStripsIRCFormatting(t *testing.T) {
 		{name: "hex color prefix", trailing: "\x04ff0000login srv team alice supersecret123"},
 		{name: "underline quoted", trailing: "\x1f\"login\"\x1f srv team alice supersecret123"},
 		{name: "reverse and italic", trailing: "\x16\x1dlogin\x0f srv team alice supersecret123"},
+		{name: "backslash escaped", trailing: `\login srv team alice supersecret123`},
+		{name: "mid-word backslash escaped", trailing: `lo\gin srv team alice supersecret123`},
+		{name: "inline quoted", trailing: `l"o"gin srv team alice supersecret123`},
+		{name: "unclosed quote fallback", trailing: `"login srv team alice supersecret123`},
 	}
 
 	for _, tc := range cases {
@@ -126,19 +131,21 @@ func TestCmdPrivMsgSkipsIrc2MarkdownForServiceBot(t *testing.T) {
 	t.Parallel()
 
 	br := &replayTestBridge{protocol: serviceMattermost}
-	u, _ := newRecordingTestUserBridge(t, "", br)
+	u, rc := newRecordingTestUserBridge(t, "", br)
 	u.setBridgeLocked(br)
 
 	svc := newStage4aServiceUser(serviceMattermost)
 	u.Srv.Add(svc)
 
-	// Confirm a formatted token like "\x0flogin" is NOT rewritten by utils.Irc2Markdown
-	// into plain "login" when targeted at a service bot, and bold/underline in a
-	// service password is never mutated to Markdown.
+	_ = rc.take()
+
+	// "\x0fping" would be stripped to "ping" by utils.Irc2Markdown and execute the
+	// ping command. Skipping Irc2Markdown keeps "\x0fping" intact so handleServiceBot
+	// treats it as an unknown command ("possible commands: ...").
 	msg := &irc.Message{
 		Command:  irc.PRIVMSG,
 		Params:   []string{serviceMattermost},
-		Trailing: "\x02help\x02",
+		Trailing: "\x0fping",
 	}
 
 	err := CmdPrivMsg(u.Srv, u, msg)
@@ -146,8 +153,22 @@ func TestCmdPrivMsgSkipsIrc2MarkdownForServiceBot(t *testing.T) {
 		t.Fatalf("CmdPrivMsg failed: %v", err)
 	}
 
-	// CmdPrivMsg redacts msg.Trailing after capturing rawTrailing for handleServiceBot.
 	assert.Equal(t, "<redacted>", msg.Trailing)
+
+	deadline := time.Now().Add(2 * time.Second)
+	got := ""
+
+	for time.Now().Before(deadline) {
+		got += rc.take()
+		if strings.Contains(got, "<command> help for more info") {
+			break
+		}
+
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	assert.Contains(t, got, "possible commands:")
+	assert.Contains(t, got, "<command> help for more info")
 }
 
 type searchDMStage4aBridge struct {
