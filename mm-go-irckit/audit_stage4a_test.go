@@ -72,14 +72,14 @@ func TestBridgeTeamIDAndNilGetMeServiceCommandsDoNotPanic(t *testing.T) {
 	// GetChannel(), CreateChannel(), or historical events return nil.
 	replay(u, svc, []string{"#bugs"}, serviceMattermost)
 	part(u, svc, []string{"#bugs"}, serviceMattermost)
-	_, _, ok := resolvePermalinkChannel(u, br, "#bugs")
+	_, _, ok := resolvePermalinkChannel(u.sessionContext(), u, br, "#bugs")
 	assert.False(t, ok)
 	scrollback(u, svc, []string{"#bugs", "5"}, serviceMattermost)
 	updatelastviewed(u, svc, []string{"#bugs"}, serviceMattermost)
 	channelHeader(u, svc, []string{"get", "#bugs"}, serviceMattermost)
 	channelCmd(u, svc, []string{"create", "#new-bugs"}, serviceMattermost)
 	channelCmd(u, svc, []string{"info", "#bugs"}, serviceMattermost)
-	dispatchHistoricalEvent(u, br, svc, nil, "", nil, false)
+	dispatchHistoricalEvent(u.sessionContext(), u, br, svc, nil, "", nil, false)
 
 	ch := u.Srv.Channel("missing-chan-id")
 	assert.NotNil(t, ch)

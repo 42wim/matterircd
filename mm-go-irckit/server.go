@@ -583,7 +583,7 @@ func channelNameOr(u *User, br bridge.Bridger, channelID, name string) string {
 		return name
 	}
 
-	return br.GetChannelName(u.ctx, channelID)
+	return br.GetChannelName(u.sessionContext(), channelID)
 }
 
 // Channel returns an existing or new channel with the give name.
@@ -625,7 +625,7 @@ func (s *server) ChannelWithName(channelID, nameOverride string) Channel {
 	if br != nil {
 		service = br.Protocol()
 		name = channelNameOr(u, br, channelID, nameOverride)
-		info, err = br.GetChannel(u.ctx, channelID)
+		info, err = br.GetChannel(u.sessionContext(), channelID)
 	} else {
 		service = serviceName
 		name = channelID
@@ -734,21 +734,7 @@ func (s *server) Quit(u *User, message string) {
 	u.eventLoopMutex.Unlock()
 
 	if br != nil {
-		_ = br.Logout(u.ctx)
-
-		u.stopSyncWorkers()
-		u.stopEventLoop()
-		u.finishOutboundSession()
-		u.flushLastViewedAt()
-		u.saveGlobalLastEventTime(u.lastEventTime.Load())
-		u.flushRepliedThreads()
-		u.flushShortIDs()
-
-		u.eventLoopMutex.Lock()
-		if u.br == br {
-			u.setBridgeLocked(nil)
-		}
-		u.eventLoopMutex.Unlock()
+		u.stopAndLogoutBridge(br)
 	}
 
 	for _, ch := range u.Channels() {
@@ -886,13 +872,26 @@ func isSlackToken(pass string) bool {
 	return false
 }
 
+const maxConcurrentCommands = 32
+
 //nolint:funlen,gocognit,gocyclo
 func (s *server) handle(u *User) {
 	var (
 		partMsg string
 		cmdWg   sync.WaitGroup
+		ctxDone <-chan struct{}
 	)
 
+	if u.ctx != nil {
+		ctxDone = u.ctx.Done()
+	}
+
+	cmdSem := make(chan struct{}, maxConcurrentCommands)
+
+	// LIFO teardown order: Quit cancels u.ctx and tears down the bridge,
+	// cmdWg.Wait ensures no new handleServiceBot goroutines can be spawned,
+	// and waitServiceCommands drains any already-spawned service commands.
+	defer u.waitServiceCommands()
 	defer cmdWg.Wait()
 	defer s.Quit(u, partMsg)
 
@@ -918,6 +917,17 @@ func (s *server) handle(u *User) {
 
 		if msg.Command == "TAGMSG" && !isActiveTypingTag(rawTags) {
 			continue
+		}
+
+		acquiredSem := false
+
+		if msg.Command != irc.QUIT {
+			select {
+			case cmdSem <- struct{}{}:
+				acquiredSem = true
+			case <-ctxDone:
+				return
+			}
 		}
 
 		var (
@@ -962,8 +972,12 @@ func (s *server) handle(u *User) {
 
 		cmdWg.Add(1)
 
-		go func(msg *irc.Message, prevs []<-chan struct{}, next chan struct{}, lockTargets []string) {
+		go func(msg *irc.Message, prevs []<-chan struct{}, next chan struct{}, lockTargets []string, acquiredSem bool) {
 			defer cmdWg.Done()
+
+			if acquiredSem {
+				defer func() { <-cmdSem }()
+			}
 
 			if next != nil {
 				defer func() {
@@ -995,7 +1009,7 @@ func (s *server) handle(u *User) {
 				logger.Errorf("handler error for %s: %s", u.ID(), errMsg)
 				s.EncodeMessage(u, irc.PRIVMSG, []string{u.getNick()}, errMsg) //nolint:errcheck
 			}
-		}(msg, prevs, next, lockTargets)
+		}(msg, prevs, next, lockTargets, acquiredSem)
 	}
 }
 

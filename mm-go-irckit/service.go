@@ -903,7 +903,7 @@ func bridgeTeamID(br bridge.Bridger) string {
 	return ""
 }
 
-func ensureReplayChannelJoined(u *User, br bridge.Bridger, toUser *User, brchannel *bridge.ChannelInfo, channelName string) bool {
+func ensureReplayChannelJoined(ctx context.Context, u *User, br bridge.Bridger, toUser *User, brchannel *bridge.ChannelInfo, channelName string) bool {
 	if br.IsDMChannelName(brchannel.Name) || u.hasJoinedChannel(brchannel.ID) {
 		return true
 	}
@@ -913,7 +913,11 @@ func ensureReplayChannelJoined(u *User, br bridge.Bridger, toUser *User, brchann
 		return false
 	}
 
-	err := u.syncChannel(brchannel.ID, "#"+channelName)
+	err := u.syncChannelFor(ctx, br, brchannel.ID, "#"+channelName)
+	if u.isSessionStale(br, ctx) {
+		return false
+	}
+
 	if err != nil || !u.hasJoinedChannel(brchannel.ID) {
 		u.MsgUser(toUser, "failed to join "+channelName)
 		return false
@@ -941,6 +945,7 @@ func replay(u *User, toUser *User, args []string, service string) {
 		return
 	}
 
+	ctx := u.sessionContext()
 	channelName := strings.TrimPrefix(args[0], "#")
 	channelTeamID := bridgeTeamID(br)
 
@@ -964,35 +969,46 @@ func replay(u *User, toUser *User, args []string, service string) {
 		}
 	}
 
-	channelID := resolveReplayChannelID(u, br, args[0], channelName, channelTeamID)
+	channelID := resolveReplayChannelID(ctx, u, br, args[0], channelName, channelTeamID)
+	if u.isSessionStale(br, ctx) {
+		return
+	}
 
-	brchannel, err := br.GetChannel(u.ctx, channelID)
+	brchannel, err := br.GetChannel(ctx, channelID)
+	if u.isSessionStale(br, ctx) {
+		return
+	}
+
 	if err != nil || brchannel == nil {
 		u.MsgUser(toUser, channelName+" not found")
 		return
 	}
 
-	if !ensureReplayChannelJoined(u, br, toUser, brchannel, channelName) {
+	if !ensureReplayChannelJoined(ctx, u, br, toUser, brchannel, channelName) {
 		return
 	}
 
 	// If no custom duration was provided, fall back to our configured strategy
 	if since == 0 {
 		// Cap manual unbounded replays just like the startup worker
-		maxReplay := u.sharedCfg().MaxReplayDuration
+		maxReplay := u.sharedCfgFor(br).MaxReplayDuration
 		if maxReplay == 0 {
 			maxReplay = 31 * 24 * time.Hour
 		}
 
 		replayCutoff := time.Now().Add(-maxReplay).UnixMilli()
-		since, logSince, _ = u.getChannelSince(u.ctx, brchannel, replayCutoff)
+		since, logSince, _ = u.getChannelSinceFor(ctx, br, brchannel, replayCutoff)
+
+		if u.isSessionStale(br, ctx) {
+			return
+		}
 	}
 
-	u.replayHistory(brchannel, since, logSince)
+	u.replayHistoryFor(ctx, br, brchannel, since, logSince)
 }
 
-func resolveReplayChannelID(u *User, br bridge.Bridger, rawTarget, channelName, teamID string) string {
-	channelID := br.GetChannelID(u.ctx, channelName, teamID)
+func resolveReplayChannelID(ctx context.Context, u *User, br bridge.Bridger, rawTarget, channelName, teamID string) string {
+	channelID := br.GetChannelID(ctx, channelName, teamID)
 	if channelID != "" || strings.HasPrefix(rawTarget, "#") {
 		return channelID
 	}
@@ -1000,7 +1016,7 @@ func resolveReplayChannelID(u *User, br bridge.Bridger, rawTarget, channelName, 
 	if replayUser, exists := u.Srv.HasUser(channelName); exists && (replayUser.Ghost || replayUser == u) {
 		dmName := br.GetDMChannelName(u.getUser(), replayUser.getUser())
 
-		return br.GetChannelID(u.ctx, dmName, teamID)
+		return br.GetChannelID(ctx, dmName, teamID)
 	}
 
 	return ""
@@ -1032,7 +1048,7 @@ func resolveServicePostID(u *User, service, raw string) (string, string, error) 
 	return postID, postlistURL, err
 }
 
-//nolint:funlen,gocyclo
+//nolint:funlen,gocognit,gocyclo
 func details(u *User, toUser *User, args []string, service string) {
 	if !isChatService(service) {
 		u.MsgUser(toUser, "not implemented")
@@ -1083,7 +1099,13 @@ func details(u *User, toUser *User, args []string, service string) {
 		return
 	}
 
-	events := br.GetPostThread(u.ctx, postID)
+	ctx := u.sessionContext()
+
+	events := br.GetPostThread(ctx, postID)
+	if u.isSessionStale(br, ctx) {
+		return
+	}
+
 	if len(events) == 0 {
 		u.MsgUser(toUser, "post not found")
 		return
@@ -1091,8 +1113,12 @@ func details(u *User, toUser *User, args []string, service string) {
 
 	header := postlistURL + postID
 	if formatter, ok := br.(postURLFormatter); ok {
-		if postURL := formatter.PostURL(u.ctx, postID, events); postURL != "" {
+		if postURL := formatter.PostURL(ctx, postID, events); postURL != "" {
 			header = postURL
+		}
+
+		if u.isSessionStale(br, ctx) {
+			return
 		}
 	}
 
@@ -1100,7 +1126,7 @@ func details(u *User, toUser *User, args []string, service string) {
 	u.MsgUser(toUser, prefix+header)
 
 	fc := br.FormatterConfig()
-	blockQuoteChar, codeBlockPrefix := u.getMarkdownBlockCodePrefix()
+	blockQuoteChar, codeBlockPrefix := u.getMarkdownBlockCodePrefixFor(br)
 
 	opts := utils.ProcessMessageOpts{
 		DisableEmoji:       fc.DisableEmoji,
@@ -1118,6 +1144,10 @@ func details(u *User, toUser *User, args []string, service string) {
 	}
 
 	for _, event := range events {
+		if u.isSessionStale(br, ctx) {
+			return
+		}
+
 		var (
 			createAt            int64
 			text, nick, channel string
@@ -1126,11 +1156,15 @@ func details(u *User, toUser *User, args []string, service string) {
 
 		switch e := event.Data.(type) {
 		case *bridge.ChannelMessageEvent:
-			createAt, text, nick, channel, files = e.CreateAt, e.Text, u.sanitizeUserNick(e.Sender), br.GetChannelName(u.ctx, e.ChannelID), e.Files
+			createAt, text, nick, channel, files = e.CreateAt, e.Text, u.sanitizeUserNick(e.Sender), br.GetChannelName(ctx, e.ChannelID), e.Files
 		case *bridge.DirectMessageEvent:
-			createAt, text, nick, channel, files = e.CreateAt, e.Text, u.sanitizeUserNick(e.Sender), br.GetChannelName(u.ctx, e.ChannelID), e.Files
+			createAt, text, nick, channel, files = e.CreateAt, e.Text, u.sanitizeUserNick(e.Sender), br.GetChannelName(ctx, e.ChannelID), e.Files
 		default:
 			continue
+		}
+
+		if u.isSessionStale(br, ctx) {
+			return
 		}
 
 		ts := time.Unix(0, createAt*int64(time.Millisecond)).Format("2006-01-02 15:04:05")
@@ -1163,6 +1197,19 @@ func isChatService(service string) bool {
 	return service == serviceMattermost || service == serviceMatrix || service == serviceSlack || service == serviceMsTeams || service == serviceGoogleChat || service == serviceRocketChat || service == serviceSignal || service == serviceWhatsApp
 }
 
+func compileSearchRegexes(args []string) []*regexp.Regexp {
+	if len(args) == 0 {
+		return nil
+	}
+
+	regexes := make([]*regexp.Regexp, 0, len(args))
+	for _, term := range args {
+		regexes = append(regexes, regexp.MustCompile(`(?i)(`+regexp.QuoteMeta(term)+`)`))
+	}
+
+	return regexes
+}
+
 func search(u *User, toUser *User, args []string, service string) {
 	if !isChatService(service) {
 		u.MsgUser(toUser, "not implemented")
@@ -1191,9 +1238,14 @@ func search(u *User, toUser *User, args []string, service string) {
 		return
 	}
 
+	ctx := u.sessionContext()
 	searchStr := strings.Join(args, " ")
 
-	events := br.SearchPosts(u.ctx, searchStr)
+	events := br.SearchPosts(ctx, searchStr)
+	if u.isSessionStale(br, ctx) {
+		return
+	}
+
 	if len(events) == 0 {
 		u.MsgUser(toUser, "no results")
 		return
@@ -1208,16 +1260,14 @@ func search(u *User, toUser *User, args []string, service string) {
 		}
 	}
 
-	var searchRegexes []*regexp.Regexp
-	if len(args) > 0 {
-		searchRegexes = make([]*regexp.Regexp, 0, len(args))
-		for _, term := range args {
-			searchRegexes = append(searchRegexes, regexp.MustCompile(`(?i)(`+regexp.QuoteMeta(term)+`)`))
-		}
-	}
+	searchRegexes := compileSearchRegexes(args)
 
 	for _, event := range events {
-		dispatchHistoricalEvent(u, br, toUser, event, "", searchRegexes, false)
+		if u.isSessionStale(br, ctx) {
+			return
+		}
+
+		dispatchHistoricalEvent(ctx, u, br, toUser, event, "", searchRegexes, false)
 	}
 }
 
@@ -1232,7 +1282,13 @@ func searchUsers(u *User, toUser *User, args []string, service string) {
 		return
 	}
 
-	users, err := br.SearchUsers(u.ctx, strings.Join(args, " "))
+	ctx := u.sessionContext()
+
+	users, err := br.SearchUsers(ctx, strings.Join(args, " "))
+	if u.isSessionStale(br, ctx) {
+		return
+	}
+
 	if err != nil {
 		u.MsgUser(toUser, fmt.Sprint("Error", err.Error()))
 		return
@@ -1247,11 +1303,11 @@ func searchUsers(u *User, toUser *User, args []string, service string) {
 	}
 }
 
-func getChannelTargetName(u *User, br bridge.Bridger, channelID string) string {
-	channelName := br.GetChannelName(u.ctx, channelID)
+func getChannelTargetName(ctx context.Context, u *User, br bridge.Bridger, channelID string) string {
+	channelName := br.GetChannelName(ctx, channelID)
 
 	if br.IsDMChannelName(channelName) {
-		if dmUser := br.GetDMUser(u.ctx, channelName); dmUser != nil && dmUser.Nick != "" {
+		if dmUser := br.GetDMUser(ctx, channelName); dmUser != nil && dmUser.Nick != "" {
 			return u.sanitizeNick(dmUser.Nick)
 		}
 	}
@@ -1272,23 +1328,32 @@ func part(u *User, toUser *User, args []string, service string) {
 		return
 	}
 
+	ctx := u.sessionContext()
 	channelName := strings.TrimPrefix(args[0], "#")
 	channelTeamID := bridgeTeamID(br)
-	channelID := br.GetChannelID(u.ctx, channelName, channelTeamID)
+	channelID := br.GetChannelID(ctx, channelName, channelTeamID)
 
-	err := br.Part(u.ctx, channelID)
+	if u.isSessionStale(br, ctx) {
+		return
+	}
+
+	err := br.Part(ctx, channelID)
+	if u.isSessionStale(br, ctx) {
+		return
+	}
+
 	if err != nil {
 		u.MsgUser(toUser, fmt.Sprintf("could not part/leave %s", args[0]))
 	}
 }
 
-func resolvePermalinkChannel(u *User, br bridge.Bridger, arg string) (string, string, bool) {
+func resolvePermalinkChannel(ctx context.Context, u *User, br bridge.Bridger, arg string) (string, string, bool) {
 	if strings.HasPrefix(arg, "#") {
 		if ch, ok := u.Srv.HasChannel(arg); ok {
 			return ch.ID(), "", true
 		}
 
-		channelID := br.GetChannelID(u.ctx, strings.TrimPrefix(arg, "#"), bridgeTeamID(br))
+		channelID := br.GetChannelID(ctx, strings.TrimPrefix(arg, "#"), bridgeTeamID(br))
 
 		return channelID, "", channelID != ""
 	}
@@ -1297,10 +1362,10 @@ func resolvePermalinkChannel(u *User, br bridge.Bridger, arg string) (string, st
 	if dmUser, exists := u.Srv.HasUser(nick); exists && (dmUser.Ghost || dmUser == u) && !isServiceUser(dmUser) {
 		dmUserID := dmUser.getUser()
 
-		dmChannelID := br.GetDMChannelID(u.ctx, dmUserID)
+		dmChannelID := br.GetDMChannelID(ctx, dmUserID)
 		if dmChannelID == "" {
 			dmName := br.GetDMChannelName(u.getUser(), dmUserID)
-			dmChannelID = br.GetChannelID(u.ctx, dmName, bridgeTeamID(br))
+			dmChannelID = br.GetChannelID(ctx, dmName, bridgeTeamID(br))
 		}
 
 		return dmChannelID, dmUserID, dmChannelID != ""
@@ -1309,7 +1374,7 @@ func resolvePermalinkChannel(u *User, br bridge.Bridger, arg string) (string, st
 	return "", "", false
 }
 
-func formatPermalinkURL(u *User, br bridge.Bridger, channelID, postID, parentID string) string {
+func formatPermalinkURL(ctx context.Context, br bridge.Bridger, channelID, postID, parentID string) string {
 	formatter, ok := br.(postURLFormatter)
 	if !ok || postID == "" {
 		return ""
@@ -1322,39 +1387,45 @@ func formatPermalinkURL(u *User, br bridge.Bridger, channelID, postID, parentID 
 		}}
 	}
 
-	return formatter.PostURL(u.ctx, postID, hintEvents)
+	return formatter.PostURL(ctx, postID, hintEvents)
 }
 
-func sendPermalinkReply(u, toUser *User, br bridge.Bridger, channelID, msgID, parentID string) {
-	if parentID != "" && parentID != msgID {
-		threadURL := formatPermalinkURL(u, br, channelID, parentID, "")
-		msgURL := formatPermalinkURL(u, br, channelID, msgID, parentID)
-
-		if threadURL != "" && msgURL != "" && threadURL != msgURL {
-			u.MsgUser(toUser, "Thread: "+threadURL)
-			u.MsgUser(toUser, "Message: "+msgURL)
-
-			return
-		}
-
-		if msgURL != "" {
-			u.MsgUser(toUser, msgURL)
-
-			return
-		}
-
-		if threadURL != "" {
-			u.MsgUser(toUser, threadURL)
-
-			return
-		}
-
-		u.MsgUser(toUser, "permalink not found")
-
+func sendThreadPermalinkReply(ctx context.Context, u, toUser *User, br bridge.Bridger, channelID, msgID, parentID string) {
+	threadURL := formatPermalinkURL(ctx, br, channelID, parentID, "")
+	if u.isSessionStale(br, ctx) {
 		return
 	}
 
-	if msgURL := formatPermalinkURL(u, br, channelID, msgID, ""); msgURL != "" {
+	msgURL := formatPermalinkURL(ctx, br, channelID, msgID, parentID)
+	if u.isSessionStale(br, ctx) {
+		return
+	}
+
+	switch {
+	case threadURL != "" && msgURL != "" && threadURL != msgURL:
+		u.MsgUser(toUser, "Thread: "+threadURL)
+		u.MsgUser(toUser, "Message: "+msgURL)
+	case msgURL != "":
+		u.MsgUser(toUser, msgURL)
+	case threadURL != "":
+		u.MsgUser(toUser, threadURL)
+	default:
+		u.MsgUser(toUser, "permalink not found")
+	}
+}
+
+func sendPermalinkReply(ctx context.Context, u, toUser *User, br bridge.Bridger, channelID, msgID, parentID string) {
+	if parentID != "" && parentID != msgID {
+		sendThreadPermalinkReply(ctx, u, toUser, br, channelID, msgID, parentID)
+		return
+	}
+
+	msgURL := formatPermalinkURL(ctx, br, channelID, msgID, "")
+	if u.isSessionStale(br, ctx) {
+		return
+	}
+
+	if msgURL != "" {
 		u.MsgUser(toUser, msgURL)
 
 		return
@@ -1363,17 +1434,22 @@ func sendPermalinkReply(u, toUser *User, br bridge.Bridger, channelID, msgID, pa
 	u.MsgUser(toUser, "permalink not found")
 }
 
-func permalinkForChannelLatest(u, toUser *User, br bridge.Bridger, target, channelID string) {
-	for _, event := range slices.Backward(br.GetPosts(u.ctx, channelID, 1)) {
+func permalinkForChannelLatest(ctx context.Context, u, toUser *User, br bridge.Bridger, target, channelID string) {
+	events := br.GetPosts(ctx, channelID, 1)
+	if u.isSessionStale(br, ctx) {
+		return
+	}
+
+	for _, event := range slices.Backward(events) {
 		switch e := event.Data.(type) {
 		case *bridge.ChannelMessageEvent:
 			if e.MessageID != "" {
-				sendPermalinkReply(u, toUser, br, channelID, e.MessageID, e.ParentID)
+				sendPermalinkReply(ctx, u, toUser, br, channelID, e.MessageID, e.ParentID)
 				return
 			}
 		case *bridge.DirectMessageEvent:
 			if e.MessageID != "" {
-				sendPermalinkReply(u, toUser, br, channelID, e.MessageID, e.ParentID)
+				sendPermalinkReply(ctx, u, toUser, br, channelID, e.MessageID, e.ParentID)
 				return
 			}
 		}
@@ -1382,7 +1458,7 @@ func permalinkForChannelLatest(u, toUser *User, br bridge.Bridger, target, chann
 	u.MsgUser(toUser, "no messages found for "+target)
 }
 
-func permalinkForChannelID(u, toUser *User, br bridge.Bridger, target, channelID, dmUserID, rawArg string) {
+func permalinkForChannelID(ctx context.Context, u, toUser *User, br bridge.Bridger, target, channelID, dmUserID, rawArg string) {
 	rawID := strings.TrimPrefix(strings.TrimSpace(rawArg), "@@")
 
 	if rawID == "!!" {
@@ -1400,7 +1476,7 @@ func permalinkForChannelID(u, toUser *User, br bridge.Bridger, target, channelID
 			return
 		}
 
-		sendPermalinkReply(u, toUser, br, channelID, last[0], last[1])
+		sendPermalinkReply(ctx, u, toUser, br, channelID, last[0], last[1])
 
 		return
 	}
@@ -1434,10 +1510,10 @@ func permalinkForChannelID(u, toUser *User, br bridge.Bridger, target, channelID
 		return
 	}
 
-	sendPermalinkReply(u, toUser, br, channelID, postID, "")
+	sendPermalinkReply(ctx, u, toUser, br, channelID, postID, "")
 }
 
-func permalinkForLastSent(u, toUser *User, br bridge.Bridger) {
+func permalinkForLastSent(ctx context.Context, u, toUser *User, br bridge.Bridger) {
 	msgID, parentID, targetID := u.getLastSent()
 	if msgID == "" {
 		u.MsgUser(toUser, "no recent message found")
@@ -1445,11 +1521,45 @@ func permalinkForLastSent(u, toUser *User, br bridge.Bridger) {
 	}
 
 	channelID := targetID
-	if dmChanID := br.GetDMChannelID(u.ctx, targetID); dmChanID != "" {
+	if dmChanID := br.GetDMChannelID(ctx, targetID); dmChanID != "" {
 		channelID = dmChanID
 	}
 
-	sendPermalinkReply(u, toUser, br, channelID, msgID, parentID)
+	if u.isSessionStale(br, ctx) {
+		return
+	}
+
+	sendPermalinkReply(ctx, u, toUser, br, channelID, msgID, parentID)
+}
+
+func permalinkForSingleArg(ctx context.Context, u, toUser *User, br bridge.Bridger, arg string) {
+	channelID, _, ok := resolvePermalinkChannel(ctx, u, br, arg)
+	if u.isSessionStale(br, ctx) {
+		return
+	}
+
+	if ok {
+		permalinkForChannelLatest(ctx, u, toUser, br, arg, channelID)
+		return
+	}
+
+	if strings.HasPrefix(arg, "#") {
+		u.MsgUser(toUser, arg+" not found")
+		return
+	}
+
+	postID, ambErr := resolveBridgePostID(u, "", strings.TrimPrefix(strings.TrimSpace(arg), "@@"))
+	if ambErr != nil {
+		u.MsgUser(toUser, ambErr.Error())
+		return
+	}
+
+	if postID == "" {
+		u.MsgUser(toUser, "invalid post/thread ID: "+arg)
+		return
+	}
+
+	sendPermalinkReply(ctx, u, toUser, br, "", postID, "")
 }
 
 func permalink(u *User, toUser *User, args []string, service string) {
@@ -1463,8 +1573,10 @@ func permalink(u *User, toUser *User, args []string, service string) {
 		return
 	}
 
+	ctx := u.sessionContext()
+
 	if len(args) == 0 || (len(args) == 1 && strings.TrimPrefix(strings.TrimSpace(args[0]), "@@") == "!!") {
-		permalinkForLastSent(u, toUser, br)
+		permalinkForLastSent(ctx, u, toUser, br)
 		return
 	}
 
@@ -1476,39 +1588,22 @@ func permalink(u *User, toUser *User, args []string, service string) {
 	}
 
 	if len(args) == 2 {
-		channelID, dmUserID, ok := resolvePermalinkChannel(u, br, args[0])
+		channelID, dmUserID, ok := resolvePermalinkChannel(ctx, u, br, args[0])
+		if u.isSessionStale(br, ctx) {
+			return
+		}
+
 		if !ok {
 			u.MsgUser(toUser, args[0]+" not found")
 			return
 		}
 
-		permalinkForChannelID(u, toUser, br, args[0], channelID, dmUserID, args[1])
+		permalinkForChannelID(ctx, u, toUser, br, args[0], channelID, dmUserID, args[1])
 
 		return
 	}
 
-	if channelID, _, ok := resolvePermalinkChannel(u, br, args[0]); ok {
-		permalinkForChannelLatest(u, toUser, br, args[0], channelID)
-		return
-	}
-
-	if strings.HasPrefix(args[0], "#") {
-		u.MsgUser(toUser, args[0]+" not found")
-		return
-	}
-
-	postID, ambErr := resolveBridgePostID(u, "", strings.TrimPrefix(strings.TrimSpace(args[0]), "@@"))
-	if ambErr != nil {
-		u.MsgUser(toUser, ambErr.Error())
-		return
-	}
-
-	if postID == "" {
-		u.MsgUser(toUser, "invalid post/thread ID: "+args[0])
-		return
-	}
-
-	sendPermalinkReply(u, toUser, br, "", postID, "")
+	permalinkForSingleArg(ctx, u, toUser, br, args[0])
 }
 
 func resolvePingTransport(service string, args []string) (string, string, string) {
@@ -1567,12 +1662,18 @@ func ping(u *User, toUser *User, args []string, service string) {
 		return
 	}
 
-	pingCtx, cancel := context.WithTimeout(u.sessionContext(), 5*time.Second)
+	sessionCtx := u.sessionContext()
+
+	pingCtx, cancel := context.WithTimeout(sessionCtx, 5*time.Second)
 	defer cancel()
 
 	start := time.Now()
 
 	err := br.Ping(pingCtx, proto)
+	if u.currentBridge() != br || u.isSessionStopping() {
+		return
+	}
+
 	if err != nil {
 		u.MsgUser(toUser, fmt.Sprintf("%s PING failed: %v", label, err))
 
@@ -1618,7 +1719,7 @@ func parseScrollbackArgs(args []string) (string, int, bool, bool) {
 	return filtered[0], limit, reqServerTime, true
 }
 
-//nolint:funlen,gocyclo,cyclop
+//nolint:funlen,gocognit,gocyclo,cyclop
 func scrollback(u *User, toUser *User, args []string, service string) {
 	if !isChatService(service) {
 		u.MsgUser(toUser, "not implemented")
@@ -1638,6 +1739,8 @@ func scrollback(u *User, toUser *User, args []string, service string) {
 		return
 	}
 
+	ctx := u.sessionContext()
+
 	var channelID, searchPostID, dmTargetCtx string
 
 	scrollbackUser, exists := u.Srv.HasUser(search)
@@ -1645,11 +1748,11 @@ func scrollback(u *User, toUser *User, args []string, service string) {
 	switch {
 	case strings.HasPrefix(search, "#"):
 		channelName := strings.ReplaceAll(search, "#", "")
-		channelID = br.GetChannelID(u.ctx, channelName, bridgeTeamID(br))
+		channelID = br.GetChannelID(ctx, channelName, bridgeTeamID(br))
 	case exists && (scrollbackUser.Ghost || scrollbackUser == u) && !isServiceUser(scrollbackUser):
 		dmTargetCtx = search
 		dmName := br.GetDMChannelName(u.getUser(), scrollbackUser.getUser())
-		channelID = br.GetChannelID(u.ctx, dmName, bridgeTeamID(br))
+		channelID = br.GetChannelID(ctx, dmName, bridgeTeamID(br))
 	default:
 		var ambErr error
 
@@ -1674,16 +1777,24 @@ func scrollback(u *User, toUser *User, args []string, service string) {
 		}
 	}
 
+	if u.isSessionStale(br, ctx) {
+		return
+	}
+
 	var events []*bridge.Event
 	if searchPostID != "" {
-		events = br.GetPostThread(u.ctx, searchPostID)
+		events = br.GetPostThread(ctx, searchPostID)
 	} else {
 		fetchLimit := limit
 		if fetchLimit == 0 {
 			fetchLimit = defaultScrollbackLimit
 		}
 
-		events = br.GetPosts(u.ctx, channelID, fetchLimit)
+		events = br.GetPosts(ctx, channelID, fetchLimit)
+	}
+
+	if u.isSessionStale(br, ctx) {
+		return
 	}
 
 	if len(events) == 0 {
@@ -1696,10 +1807,18 @@ func scrollback(u *User, toUser *User, args []string, service string) {
 	}
 
 	for _, event := range events {
-		dispatchHistoricalEvent(u, br, toUser, event, dmTargetCtx, nil, reqServerTime)
+		if u.isSessionStale(br, ctx) {
+			return
+		}
+
+		dispatchHistoricalEvent(ctx, u, br, toUser, event, dmTargetCtx, nil, reqServerTime)
 	}
 
-	if !u.sharedCfg().CollapseScrollback {
+	if u.isSessionStale(br, ctx) {
+		return
+	}
+
+	if !u.sharedCfgFor(br).CollapseScrollback {
 		u.MsgUser(toUser, fmt.Sprintf("scrollback results shown in \x1d%s\x1d", search))
 	}
 }
@@ -1707,7 +1826,7 @@ func scrollback(u *User, toUser *User, args []string, service string) {
 // Unified dispatcher for handling formatted search and scrollback payloads
 //
 //nolint:funlen,gocognit,gocyclo,unparam
-func dispatchHistoricalEvent(u *User, br bridge.Bridger, toUser *User, event *bridge.Event, searchCtx string, searchRegexes []*regexp.Regexp, reqServerTime bool) {
+func dispatchHistoricalEvent(ctx context.Context, u *User, br bridge.Bridger, toUser *User, event *bridge.Event, searchCtx string, searchRegexes []*regexp.Regexp, reqServerTime bool) {
 	if event == nil {
 		return
 	}
@@ -1740,7 +1859,10 @@ func dispatchHistoricalEvent(u *User, br bridge.Bridger, toUser *User, event *br
 		return
 	}
 
-	channelName := getChannelTargetName(u, br, channelID)
+	channelName := getChannelTargetName(ctx, u, br, channelID)
+	if u.isSessionStale(br, ctx) {
+		return
+	}
 
 	var scrollbackUser *User
 
@@ -1762,7 +1884,7 @@ func dispatchHistoricalEvent(u *User, br bridge.Bridger, toUser *User, event *br
 
 	fc := br.FormatterConfig()
 	brCfg := br.BridgeConfig()
-	blockQuoteChar, codeBlockPrefix := u.getMarkdownBlockCodePrefix()
+	blockQuoteChar, codeBlockPrefix := u.getMarkdownBlockCodePrefixFor(br)
 
 	opts := utils.ProcessMessageOpts{
 		DisableEmoji:       fc.DisableEmoji,
@@ -1872,7 +1994,7 @@ func formatScrollbackMsg(u *User, br bridge.Bridger, channelID string, channel s
 	}
 
 	switch {
-	case u.sharedCfg().CollapseScrollback:
+	case u.sharedCfgFor(br).CollapseScrollback:
 		u.ensureMessagesChannel()
 
 		target = "&messages" //nolint:goconst
@@ -1964,6 +2086,28 @@ func (u *User) sendScrollback(target, from, msg, timeTag string) {
 	}
 }
 
+func updateLastViewedChannel(ctx context.Context, u *User, toUser *User, br bridge.Bridger, rawChannel string) {
+	channelName := strings.ReplaceAll(rawChannel, "#", "")
+
+	channelID := br.GetChannelID(ctx, channelName, bridgeTeamID(br))
+	if u.isSessionStale(br, ctx) {
+		return
+	}
+
+	if channelID == "" {
+		u.MsgUser(toUser, "channel does not exist")
+		return
+	}
+
+	br.UpdateLastViewed(ctx, channelID)
+
+	if u.isSessionStale(br, ctx) {
+		return
+	}
+
+	u.MsgUser(toUser, fmt.Sprintf("set viewed for %s", channelName))
+}
+
 func updatelastviewed(u *User, toUser *User, args []string, service string) {
 	if service != serviceMattermost && service != serviceMatrix && service != serviceSlack && service != serviceMsTeams && service != serviceGoogleChat && service != serviceRocketChat {
 		u.MsgUser(toUser, "not implemented")
@@ -1982,37 +2126,37 @@ func updatelastviewed(u *User, toUser *User, args []string, service string) {
 		return
 	}
 
+	ctx := u.sessionContext()
+
 	if strings.Contains(args[0], "#") {
-		args[0] = strings.ReplaceAll(args[0], "#", "")
-
-		channelID := br.GetChannelID(u.ctx, args[0], bridgeTeamID(br))
-		if channelID == "" {
-			u.MsgUser(toUser, "channel does not exist")
-			return
-		}
-
-		br.UpdateLastViewed(u.ctx, channelID)
-		u.MsgUser(toUser, fmt.Sprintf("set viewed for %s", args[0]))
-	} else if updateUser, exists := u.Srv.HasUser(args[0]); exists && updateUser.Ghost {
-		updateUserID := updateUser.getUser()
-
-		err := br.UpdateLastViewedUser(u.ctx, updateUserID)
-		if err != nil {
-			u.MsgUser(toUser, fmt.Sprintf("updatelastviewed for %#v failed: %s", updateUserID, err))
-			return
-		}
-
+		updateLastViewedChannel(ctx, u, toUser, br, args[0])
 		return
-	} else {
+	}
+
+	updateUser, exists := u.Srv.HasUser(args[0])
+	if !exists || !updateUser.Ghost {
 		u.MsgUser(toUser, fmt.Sprintf("user %s does not exist", args[0]))
 		return
+	}
+
+	updateUserID := updateUser.getUser()
+
+	err := br.UpdateLastViewedUser(ctx, updateUserID)
+	if u.isSessionStale(br, ctx) {
+		return
+	}
+
+	if err != nil {
+		u.MsgUser(toUser, fmt.Sprintf("updatelastviewed for %#v failed: %s", updateUserID, err))
 	}
 }
 
 func verify(u *User, toUser *User, args []string, service string) {
-	v, ok := u.currentBridge().(interface {
+	br := u.currentBridge()
+	v, ok := br.(interface {
 		Verify(ctx context.Context, action, user string) (string, error)
 	})
+
 	if !ok {
 		u.MsgUser(toUser, "verification is not supported by this service")
 		return
@@ -2028,7 +2172,13 @@ func verify(u *User, toUser *User, args []string, service string) {
 		user = args[1]
 	}
 
-	msg, err := v.Verify(u.ctx, strings.ToLower(args[0]), user)
+	ctx := u.sessionContext()
+
+	msg, err := v.Verify(ctx, strings.ToLower(args[0]), user)
+	if u.isSessionStale(br, ctx) {
+		return
+	}
+
 	if err != nil {
 		u.MsgUser(toUser, "verify: "+err.Error())
 		return
@@ -2044,8 +2194,8 @@ var cmds = map[string]Command{
 	"header":           {handler: channelHeader, login: true, minParams: 2, maxParams: -1},
 	"lastsent":         {handler: lastsent, login: true, minParams: 0, maxParams: 0},
 	"link":             {handler: linkDevice, login: false, minParams: 0, maxParams: 3},
-	"login":            {handler: login, minParams: 2, maxParams: 5},
-	"logout":           {handler: logout, login: true, minParams: 0, maxParams: 0},
+	serviceCmdLogin:    {handler: login, minParams: 2, maxParams: 5},
+	serviceCmdLogout:   {handler: logout, login: true, minParams: 0, maxParams: 0},
 	"part":             {handler: part, login: true, minParams: 1, maxParams: 1},
 	"permalink":        {handler: permalink, login: true, minParams: 0, maxParams: 2},
 	"ping":             {handler: ping, login: true, minParams: 0, maxParams: 1},
@@ -2119,7 +2269,7 @@ func (u *User) handleServiceBot(service string, toUser *User, msg string) {
 			return
 		}
 	*/
-	if cmd.maxParams > -1 && len(commands[1:]) > cmd.maxParams && (protocol != serviceGoogleChat || !strings.EqualFold(commands[0], "login")) {
+	if cmd.maxParams > -1 && len(commands[1:]) > cmd.maxParams && (protocol != serviceGoogleChat || !strings.EqualFold(commands[0], serviceCmdLogin)) {
 		u.MsgUser(toUser, fmt.Sprintf("%s takes at most %v arguments", commands[0], cmd.maxParams))
 		return
 	}
@@ -2216,7 +2366,7 @@ func lastsent(u *User, toUser *User, args []string, service string) {
 	}
 }
 
-//nolint:funlen,gocyclo
+//nolint:funlen,gocognit,gocyclo
 func channelHeader(u *User, toUser *User, args []string, service string) {
 	showHelp := func() {
 		u.MsgUser(toUser, "need HEADER GET (#<channel>|<user>)")
@@ -2250,6 +2400,8 @@ func channelHeader(u *User, toUser *User, args []string, service string) {
 		return
 	}
 
+	ctx := u.sessionContext()
+
 	var channelID, channelName, dmNick string
 
 	DMUser, exists := u.Srv.HasUser(channel)
@@ -2257,13 +2409,17 @@ func channelHeader(u *User, toUser *User, args []string, service string) {
 	switch {
 	case strings.HasPrefix(channel, "#"):
 		channelName = strings.ReplaceAll(channel, "#", "")
-		channelID = br.GetChannelID(u.ctx, channelName, bridgeTeamID(br))
+		channelID = br.GetChannelID(ctx, channelName, bridgeTeamID(br))
 	case exists && DMUser.Ghost:
 		dmNick = DMUser.getNick()
 		channelName = br.GetDMChannelName(u.getUser(), DMUser.getUser())
-		channelID = br.GetChannelID(u.ctx, channelName, bridgeTeamID(br))
+		channelID = br.GetChannelID(ctx, channelName, bridgeTeamID(br))
 	default:
 		showHelp()
+		return
+	}
+
+	if u.isSessionStale(br, ctx) {
 		return
 	}
 
@@ -2274,13 +2430,21 @@ func channelHeader(u *User, toUser *User, args []string, service string) {
 
 	switch cmd {
 	case "get":
-		currentHeader := br.Topic(u.ctx, channelID)
+		currentHeader := br.Topic(ctx, channelID)
+		if u.isSessionStale(br, ctx) {
+			return
+		}
+
 		u.MsgUser(toUser, channel+"'s channel header is: "+currentHeader)
 
 	case "set":
 		newHeader := strings.Join(args, " ")
 
-		err := br.SetTopic(u.ctx, channelID, newHeader)
+		err := br.SetTopic(ctx, channelID, newHeader)
+		if u.isSessionStale(br, ctx) {
+			return
+		}
+
 		if err != nil {
 			u.MsgUser(toUser, "failed to set header: "+err.Error())
 		} else {
@@ -2317,7 +2481,11 @@ func channelHeader(u *User, toUser *User, args []string, service string) {
 			return
 		}
 
-		currentHeader := br.Topic(u.ctx, channelID)
+		currentHeader := br.Topic(ctx, channelID)
+		if u.isSessionStale(br, ctx) {
+			return
+		}
+
 		newHeader := re.ReplaceAllString(currentHeader, replaceStr)
 
 		if newHeader == currentHeader {
@@ -2325,7 +2493,11 @@ func channelHeader(u *User, toUser *User, args []string, service string) {
 			return
 		}
 
-		err = br.SetTopic(u.ctx, channelID, newHeader)
+		err = br.SetTopic(ctx, channelID, newHeader)
+		if u.isSessionStale(br, ctx) {
+			return
+		}
+
 		if err != nil {
 			u.MsgUser(toUser, "failed to update header: "+err.Error())
 		} else {
@@ -2369,6 +2541,8 @@ func channelCmd(u *User, toUser *User, args []string, service string) {
 		return
 	}
 
+	ctx := u.sessionContext()
+
 	// Strip the '#' for API calls
 	channelName := strings.TrimPrefix(channelStr, "#")
 
@@ -2379,7 +2553,11 @@ func channelCmd(u *User, toUser *User, args []string, service string) {
 			channelType = args[2]
 		}
 
-		info, err := br.CreateChannel(u.ctx, channelName, channelType)
+		info, err := br.CreateChannel(ctx, channelName, channelType)
+		if u.isSessionStale(br, ctx) {
+			return
+		}
+
 		if err != nil || info == nil {
 			u.MsgUser(toUser, "failed to create channel: "+channelCmdErr(err, "empty channel response"))
 			return
@@ -2394,23 +2572,30 @@ func channelCmd(u *User, toUser *User, args []string, service string) {
 		u.MsgUser(toUser, "ID: "+info.ID)
 
 	case "info":
-		channelInfoCmd(u, br, toUser, channelName)
+		channelInfoCmd(ctx, u, br, toUser, channelName)
 
 	default:
 		showHelp()
 	}
 }
 
-func channelInfoCmd(u *User, br bridge.Bridger, toUser *User, channelName string) {
+func channelInfoCmd(ctx context.Context, u *User, br bridge.Bridger, toUser *User, channelName string) {
 	// Try to resolve it as a channel name first
-	channelID := br.GetChannelID(u.ctx, channelName, bridgeTeamID(br))
+	channelID := br.GetChannelID(ctx, channelName, bridgeTeamID(br))
+	if u.isSessionStale(br, ctx) {
+		return
+	}
 
 	// If that fails, assume the input is directly an ID
 	if channelID == "" {
 		channelID = channelName
 	}
 
-	info, err := br.GetChannel(u.ctx, channelID)
+	info, err := br.GetChannel(ctx, channelID)
+	if u.isSessionStale(br, ctx) {
+		return
+	}
+
 	if err != nil || info == nil {
 		u.MsgUser(toUser, "failed to get channel info: "+channelCmdErr(err, "channel not found"))
 		return

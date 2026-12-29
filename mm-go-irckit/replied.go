@@ -239,6 +239,10 @@ func (u *User) loadRepliedThreadsFor(br bridge.Bridger, protocol string) {
 }
 
 func (u *User) flushRepliedThreads() {
+	u.flushRepliedThreadsFor(u.currentBridge())
+}
+
+func (u *User) flushRepliedThreadsFor(br bridge.Bridger) {
 	u.repliedMu.Lock()
 
 	if !u.repliedDirty {
@@ -256,7 +260,6 @@ func (u *User) flushRepliedThreads() {
 	u.repliedDirty = false
 	u.repliedMu.Unlock()
 
-	br := u.currentBridge()
 	if br == nil {
 		return
 	}
@@ -305,7 +308,7 @@ func (u *User) clearRepliedThreadsCache() {
 
 func (u *User) repliedChannelLabel(channelID string) string {
 	if br := u.currentBridge(); br != nil {
-		ch, err := br.GetChannel(u.ctx, channelID)
+		ch, err := br.GetChannel(u.sessionContext(), channelID)
 		if err == nil && ch != nil && ch.Name != "" {
 			return "#" + ch.Name
 		}
@@ -416,6 +419,32 @@ func (u *User) emitRepliedChannelLines(toUser *User, label string, ids []string,
 	}
 }
 
+func (u *User) resolveRepliedChannelArg(toUser *User, channelArg string) (string, bool) {
+	br := u.currentBridge()
+	if br == nil {
+		return "", false
+	}
+
+	ctx := u.sessionContext()
+
+	var teamID string
+	if me := br.GetMe(); me != nil {
+		teamID = me.TeamID
+	}
+
+	channelID := br.GetChannelID(ctx, channelArg, teamID)
+	if u.isSessionStale(br, ctx) {
+		return "", false
+	}
+
+	if channelID == "" {
+		u.MsgUser(toUser, channelArg+" not found")
+		return "", false
+	}
+
+	return channelID, true
+}
+
 func (u *User) repliedClear(toUser *User, args []string) {
 	if len(args) == 0 || (len(args) == 1 && args[0] == "*") {
 		u.repliedMu.Lock()
@@ -440,19 +469,10 @@ func (u *User) repliedClear(toUser *User, args []string) {
 	)
 
 	if strings.HasPrefix(args[0], "#") {
-		br := u.currentBridge()
-		if br == nil {
-			return
-		}
+		var ok bool
 
-		var teamID string
-		if me := br.GetMe(); me != nil {
-			teamID = me.TeamID
-		}
-
-		targetChID = br.GetChannelID(u.ctx, args[0], teamID)
-		if targetChID == "" {
-			u.MsgUser(toUser, args[0]+" not found")
+		targetChID, ok = u.resolveRepliedChannelArg(toUser, args[0])
+		if !ok {
 			return
 		}
 
@@ -574,19 +594,8 @@ func repliedCmd(u *User, toUser *User, args []string, _ string) {
 	}
 
 	if len(args) == 1 && strings.HasPrefix(args[0], "#") {
-		br := u.currentBridge()
-		if br == nil {
-			return
-		}
-
-		var teamID string
-		if me := br.GetMe(); me != nil {
-			teamID = me.TeamID
-		}
-
-		channelID := br.GetChannelID(u.ctx, args[0], teamID)
-		if channelID == "" {
-			u.MsgUser(toUser, args[0]+" not found")
+		channelID, ok := u.resolveRepliedChannelArg(toUser, args[0])
+		if !ok {
 			return
 		}
 

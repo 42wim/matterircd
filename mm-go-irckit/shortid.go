@@ -3,6 +3,7 @@ package irckit
 import (
 	"bytes"
 	"cmp"
+	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -496,7 +497,10 @@ func (u *User) hasOtherIDWithPrefix(channelID, prefix, excludeID string) bool {
 }
 
 func (u *User) currentShortIDTarget() (*bolt.DB, string, []byte, bool) {
-	br := u.currentBridge()
+	return u.shortIDTargetFor(u.currentBridge())
+}
+
+func (u *User) shortIDTargetFor(br bridge.Bridger) (*bolt.DB, string, []byte, bool) {
 	if br == nil {
 		return nil, "", nil, false
 	}
@@ -962,13 +966,11 @@ func (u *User) resolveShortID(channelID, raw string) (string, error) {
 	return "", nil
 }
 
-func (u *User) recordSentIDs(channelID, msgID, parentID string, toUser bool) {
+func (u *User) recordSentIDs(ctx context.Context, br bridge.Bridger, channelID, msgID, parentID string, toUser bool) {
 	key := channelID
 
-	if toUser {
-		if br := u.currentBridge(); br != nil {
-			key = cmp.Or(br.GetDMChannelID(u.ctx, channelID), br.GetChannelID(u.ctx, channelID, ""), channelID)
-		}
+	if toUser && br != nil {
+		key = cmp.Or(br.GetDMChannelID(ctx, channelID), br.GetChannelID(ctx, channelID, ""), channelID)
 	}
 
 	u.recordSeenID(key, parentID, false)
@@ -1132,6 +1134,10 @@ func putChannelShortIDs(chBucket *bolt.Bucket, entries map[string]int64) error {
 }
 
 func (u *User) flushShortIDs() {
+	u.flushShortIDsFor(u.currentBridge())
+}
+
+func (u *User) flushShortIDsFor(br bridge.Bridger) {
 	u.shortIDFlushMu.Lock()
 	defer u.shortIDFlushMu.Unlock()
 
@@ -1140,7 +1146,7 @@ func (u *User) flushShortIDs() {
 		return
 	}
 
-	db, proto, bucket, ok := u.currentShortIDTarget()
+	db, proto, bucket, ok := u.shortIDTargetFor(br)
 	if !ok {
 		u.finishShortIDFlush(pending, nil, false)
 		return
