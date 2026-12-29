@@ -7,7 +7,7 @@ runs:
       id: go
       uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c # v6.4.0
       with:
-        go-version: '1.26'
+        go-version: '1.27'
         cache: false
 
     - name: Restore Go build cache
@@ -24,15 +24,7 @@ runs:
     - name: Prune oversized Go build cache before build
       if: ${{ github.event_name == 'push' && steps.cache-restore.outputs.cache-hit != 'true' }}
       shell: bash
-      run: |
-        if [ -f "$HOME/.cache/go-build-baseline" ] && [ -d "$HOME/.cache/go-build" ]; then
-          base=$(cat "$HOME/.cache/go-build-baseline")
-          cur=$(du -sb "$HOME/.cache/go-build" | cut -f1)
-          if [[ "$base" =~ ^[0-9]+$ ]] && [ "$base" -gt 0 ] && [ "$cur" -gt $((base * 3 / 2)) ]; then
-            echo "Go dist cache ($cur B) exceeded 1.5x baseline ($base B); clearing for fresh rebuild."
-            rm -rf "$HOME/.cache/go-build" "$HOME/.cache/go-build-baseline"
-          fi
-        fi
+      run: .github/scripts/go-cache-guard.sh prune "Go dist cache" "$HOME/.cache/go-build"
 
     - name: Downgrade go.mod if needed
       # GOTOOLCHAIN=local prevents Go from auto-downloading
@@ -66,21 +58,10 @@ runs:
           return "$fail"
         }
         run_builds
-        if [ "${{ github.event_name }}" = "push" ] && [ "${{ steps.cache-restore.outputs.cache-hit }}" != "true" ] && [ -d "$HOME/.cache/go-build" ]; then
-          mkdir -p "$HOME/.cache"
-          cur=$(du -sb "$HOME/.cache/go-build" | cut -f1)
-          if [ -f "$HOME/.cache/go-build-baseline" ]; then
-            base=$(cat "$HOME/.cache/go-build-baseline")
-            if [[ "$base" =~ ^[0-9]+$ ]] && [ "$base" -gt 0 ] && [ "$cur" -gt $((base * 3 / 2)) ]; then
-              echo "Go dist cache ($cur B) exceeded 1.5x baseline ($base B) after build; rebuilding fresh cache."
-              rm -rf "$HOME/.cache/go-build" "$HOME/.cache/go-build-baseline"
-              run_builds
-              cur=$(du -sb "$HOME/.cache/go-build" | cut -f1)
-              echo "$cur" > "$HOME/.cache/go-build-baseline"
-            fi
-          else
-            echo "$cur" > "$HOME/.cache/go-build-baseline"
-          fi
+        if [ "${{ github.event_name }}" = "push" ] && [ "${{ steps.cache-restore.outputs.cache-hit }}" != "true" ]; then
+          # shellcheck source=.github/scripts/go-cache-guard.sh
+          source .github/scripts/go-cache-guard.sh
+          go_cache_update "Go dist cache" "$HOME/.cache/go-build" -- run_builds
         fi
 
     - name: Save Go build cache
