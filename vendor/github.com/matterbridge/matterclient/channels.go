@@ -949,9 +949,10 @@ func (m *Client) GetLastViewedAt(ctx context.Context, channelID string) int64 {
 
 	m.Users.mu.RUnlock()
 
-	m.RLock()
-	userID := m.User.Id
-	m.RUnlock()
+	userID := m.currentUserID()
+	if userID == "" {
+		return 0
+	}
 
 	channelName := m.GetCachedChannelName(channelID)
 	userName := m.GetCachedUserName(userID)
@@ -982,12 +983,13 @@ func (m *Client) GetLastViewedAt(ctx context.Context, channelID string) int64 {
 
 		m.logger.Errorf("GetChannelMember failed for %s (%s): %v", channelName, channelID, err)
 
-		// Fallback on error: Return CreateAt if we know it, otherwise current time
+		// Fallback on error: Return CreateAt if we know it, otherwise 0 so callers
+		// preserve their saved cursor instead of advancing to now.
 		if createAt > 0 {
 			return createAt
 		}
 
-		return model.GetMillis()
+		return 0
 	}
 }
 

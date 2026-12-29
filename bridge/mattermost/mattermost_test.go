@@ -142,6 +142,8 @@ func TestPostListToEventsNilAndMissingPosts(t *testing.T) {
 	events := m.postListToEvents(context.Background(), postList, "replay", 50)
 	assert.Equal(t, []string{id100, id200, id300}, testMessageIDs(events))
 
+	var typedNil *model.PostList
+	assert.Nil(t, m.postListToEvents(context.Background(), typedNil, "replay", 0))
 	assert.Nil(t, m.postListToEvents(context.Background(), nil, "replay", 0))
 	assert.Empty(t, m.postListToEvents(context.Background(), &model.PostList{Order: []string{"missing"}}, "replay", 0))
 }
@@ -2143,7 +2145,7 @@ func newMattermostExclusionFixture(t *testing.T, tomlCfg string) (*Mattermost, *
 	m.instanceTag = "inst-1"
 	m.eventChan = make(chan *bridge.Event, 16)
 	m.msgParentCache, _ = lru.New[string, CachedPost](16)
-	m.msgLastSentCache, _ = lru.New[string, string](16)
+	m.msgLastSentCache, _ = lru.New[string, lastSentEntry](16)
 	m.msgParentCache.Add("root-1", CachedPost{ReplyMsg: " (re @alice: hi)"})
 
 	logBuf := &bytes.Buffer{}
