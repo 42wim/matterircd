@@ -122,7 +122,7 @@ func TestSummarizePrefersDMOverShortID(t *testing.T) {
 	br := &summarizeTestBridge{
 		replayTestBridge: &replayTestBridge{protocol: serviceMattermost},
 		dmChannels: map[string]*bridge.ChannelInfo{
-			"bob": {ID: "dm-bob", Name: "bob"},
+			"bob": {ID: "dm-bob", Name: "bob", DM: true},
 		},
 		channelPosts: map[string][]*bridge.Event{
 			"dm-bob": {dmEv},

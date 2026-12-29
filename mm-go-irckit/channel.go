@@ -223,6 +223,49 @@ func (ch *channel) Part(u *User, text string) {
 	}
 }
 
+func (ch *channel) partQuitting(u *User, text string) {
+	ch.joinMu.Lock()
+	defer ch.joinMu.Unlock()
+
+	ch.mu.Lock()
+
+	if _, ok := ch.usersIdx[u.ID()]; !ok {
+		ch.mu.Unlock()
+
+		return
+	}
+
+	delete(ch.usersIdx, u.ID())
+
+	if !u.Ghost {
+		ch.removeRealUserLocked(u)
+	}
+
+	var userBuf [4]*User
+
+	users := append(userBuf[:0], ch.realUsersList...)
+	ch.mu.Unlock()
+
+	u.Lock()
+	delete(u.channels, ch)
+	u.Unlock()
+
+	if len(users) == 0 {
+		return
+	}
+
+	msg := &irc.Message{
+		Prefix:   u.Prefix(),
+		Command:  irc.PART,
+		Params:   []string{ch.name},
+		Trailing: text,
+	}
+
+	for _, to := range users {
+		to.Encode(msg) //nolint:errcheck
+	}
+}
+
 // evictIfOnlyGhosts removes everybody from the channel if there is no real user in it,
 // and reports whether it did. Ghosts don't see anything, so nobody is told about it. This
 // is what parting the ghosts one by one does, without copying all the other ghosts of
@@ -457,6 +500,11 @@ func (ch *channel) Topic(from Prefixer, text string) {
 }
 
 func (ch *channel) setTopic(from Prefixer, text string) error {
+	// no newlines in topic; normalize before the echo check so multi-line
+	// remote topics do not re-broadcast duplicate TOPIC messages on sync.
+	text = strings.ReplaceAll(text, "\n", " ")
+	text = strings.ReplaceAll(text, "\r", " ")
+
 	ch.joinMu.Lock()
 	defer ch.joinMu.Unlock()
 
@@ -468,9 +516,6 @@ func (ch *channel) setTopic(from Prefixer, text string) error {
 		return nil
 	}
 
-	// no newlines in topic
-	text = strings.ReplaceAll(text, "\n", " ")
-	text = strings.ReplaceAll(text, "\r", " ")
 	ch.topic = text
 
 	msg := &irc.Message{

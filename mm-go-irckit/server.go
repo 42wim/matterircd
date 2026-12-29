@@ -553,7 +553,18 @@ func truncateNick(nick string, maxBytes int) string {
 }
 
 func isValidClientNick(nick string) bool {
-	return nick != "" && !strings.ContainsAny(nick, " \t\r\n\x00")
+	if nick == "" || nick[0] == ':' || nick[0] == '#' || nick[0] == '&' {
+		return false
+	}
+
+	for i := range len(nick) {
+		b := nick[i]
+		if b <= ' ' || b == 0x7f || b == '!' || b == '@' || b == ',' || b == '*' || b == '?' {
+			return false
+		}
+	}
+
+	return true
 }
 
 // Rename will attempt to rename the given user's Nick if it's available.
@@ -710,7 +721,9 @@ func (s *server) ChannelWithName(channelID, nameOverride string) Channel {
 	logger.Tracef("new channel %s (id: %s)", name, channelID)
 
 	s.channels[channelID] = newCh
-	s.channels[name] = newCh
+	if name != "" {
+		s.channels[name] = newCh
+	}
 
 	return newCh
 }
@@ -790,7 +803,11 @@ func (s *server) Quit(u *User, message string) {
 	}
 
 	for _, ch := range u.Channels() {
-		ch.Part(u, message)
+		if c, ok := ch.(*channel); ok {
+			c.partQuitting(u, message)
+		} else {
+			ch.Part(u, message)
+		}
 	}
 
 	s.sweep(u)
@@ -814,6 +831,11 @@ func (s *server) Len() int {
 func (s *server) welcome(u *User) error {
 	nick := u.getNick()
 
+	var versionParam string
+	if s.config.Version != "" {
+		versionParam = strings.ReplaceAll(s.config.Version, " ", "-")
+	}
+
 	err := u.Encode(
 		&irc.Message{
 			Prefix:   s.Prefix(),
@@ -836,7 +858,7 @@ func (s *server) welcome(u *User) error {
 		&irc.Message{
 			Prefix:  s.Prefix(),
 			Command: irc.RPL_MYINFO,
-			Params:  []string{nick, s.config.Name, s.config.Version, "o", "o"},
+			Params:  []string{nick, s.config.Name, versionParam, "o", "o"},
 		},
 		&irc.Message{
 			Prefix:   s.Prefix(),
@@ -962,13 +984,18 @@ func (s *server) commandLockTargets(u *User, msg *irc.Message) ([]<-chan struct{
 		return prevs, next, []string{target}
 
 	case irc.PART:
-		if len(msg.Params) == 0 {
+		rawTargets := msg.Trailing
+		if len(msg.Params) > 0 {
+			rawTargets = msg.Params[0]
+		}
+
+		if rawTargets == "" {
 			return nil, nil, nil
 		}
 
 		var targets []string
 
-		for chName := range strings.SplitSeq(msg.Params[0], ",") {
+		for chName := range strings.SplitSeq(rawTargets, ",") {
 			if ch, ok := s.HasChannel(chName); ok {
 				targets = append(targets, ch.ID())
 			}
@@ -1298,6 +1325,7 @@ func (s *server) handshake(u *User) error {
 
 	// Consume N messages then give up.
 	i := handshakeMsgTolerance
+	capNegotiating := false
 	// Read messages until we filled in USER details.
 outerloop:
 	for {
@@ -1320,7 +1348,10 @@ outerloop:
 
 			// apparently NICK message can have a : prefix on connection
 			// https://github.com/42wim/matterircd/issues/32
-			if (msg.Command == irc.NICK || msg.Command == irc.PASS) && msg.Trailing != "" {
+			if msg.Command == irc.CAP && msg.Trailing != "" && len(msg.Params) == 0 {
+				msg.Params = append(msg.Params, msg.Trailing)
+				msg.Trailing = ""
+			} else if (msg.Command == irc.NICK || msg.Command == irc.PASS || msg.Command == irc.JOIN) && msg.Trailing != "" {
 				msg.Params = append(msg.Params, msg.Trailing)
 			}
 
@@ -1371,12 +1402,22 @@ outerloop:
 				_ = s.EncodeMessage(u, irc.ERR_NOTREGISTERED, []string{"*"}, "Please register first")
 			// https://ircv3.net/specs/extensions/capability-negotiation.html
 			case irc.CAP:
+				sub := strings.ToUpper(msg.Params[0])
+				if sub == irc.CAP_LS || sub == irc.CAP_REQ {
+					capNegotiating = true
+				}
+
 				_ = CmdCap(s, u, msg)
-				continue
+
+				if sub != irc.CAP_END {
+					continue
+				}
+
+				capNegotiating = false
 			}
 
-			if u.getNick() == "" || u.getUser() == "" {
-				// Wait for both to be set before proceeding
+			if capNegotiating || u.getNick() == "" || u.getUser() == "" {
+				// Wait for CAP END (if negotiating) and both NICK and USER before welcoming.
 				continue
 			}
 
@@ -1413,8 +1454,13 @@ outerloop:
 						return ErrHandshakeFailed
 					}
 
-					if postMsg.Command == irc.JOIN && len(postMsg.Params) > 0 {
-						channels := strings.Split(postMsg.Params[0], ",")
+					if postMsg.Command == irc.JOIN && (len(postMsg.Params) > 0 || postMsg.Trailing != "") {
+						joinTarget := postMsg.Trailing
+						if len(postMsg.Params) > 0 {
+							joinTarget = postMsg.Params[0]
+						}
+
+						channels := strings.Split(joinTarget, ",")
 						u.addRequestedChannels(channels)
 						logger.Debugf("Handshake captured autojoin channels: %v", channels)
 
@@ -1481,6 +1527,8 @@ outerloop:
 				}
 
 				login(u, nil, passArgs, service)
+				clear(u.Pass)
+				u.Pass = nil
 			}
 
 			return nil
@@ -1598,6 +1646,10 @@ func (s *server) sweep(u *User) {
 		for _, entry := range orphaned {
 			ghost, ok := s.users[entry.id]
 			if !ok || ghost != entry.ptr || ghost.Conn != nil || ghost.getHost() == serviceName {
+				continue
+			}
+
+			if ghost.NumChannels() > 0 {
 				continue
 			}
 

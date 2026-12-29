@@ -2184,6 +2184,11 @@ func isSensitiveIncomingMsg(msg *irc.Message) bool {
 	}
 }
 
+const (
+	capServerTime = "server-time"
+	redactedParam = "<redacted>"
+)
+
 func redactIncomingMsg(msg *irc.Message) *irc.Message {
 	if !isSensitiveIncomingMsg(msg) {
 		return msg
@@ -2191,16 +2196,26 @@ func redactIncomingMsg(msg *irc.Message) *irc.Message {
 
 	cmd, params := unwrapIncomingCommand(msg)
 	redacted := *msg
+	hasTags := strings.HasPrefix(msg.Command, "@")
 
 	if cmd == irc.PASS {
-		redacted.Params = []string{"<redacted>"}
+		if hasTags {
+			redacted.Params = []string{irc.PASS, redactedParam}
+		} else {
+			redacted.Params = []string{redactedParam}
+		}
+
 		redacted.Trailing = ""
 
 		return &redacted
 	}
 
 	if len(params) > 0 {
-		redacted.Params = []string{params[0]}
+		if hasTags {
+			redacted.Params = []string{cmd, params[0]}
+		} else {
+			redacted.Params = []string{params[0]}
+		}
 	}
 
 	redacted.Trailing = "login [redacted]"
@@ -2228,7 +2243,7 @@ func (u *User) HasCapability(capability string) bool {
 		return false
 	}
 
-	if capability == "server-time" && (u.cfg == nil || !u.cfg.Current().ServerTime) {
+	if capability == capServerTime && (u.cfg == nil || !u.cfg.Current().ServerTime) {
 		return false
 	}
 
@@ -2329,7 +2344,8 @@ func isSensitiveServiceMsg(msg *irc.Message) bool {
 
 		return strings.Contains(lower, "sgnl://linkdevice") ||
 			strings.Contains(lower, "link whatsapp device with qr:") ||
-			strings.Contains(lower, "whatsapp pairing code:")
+			strings.Contains(lower, "whatsapp pairing code:") ||
+			strings.Contains(lower, "and enter code ")
 	}
 
 	if msg.Command != irc.PRIVMSG || msg.Host != "service" {
@@ -2342,7 +2358,7 @@ func isSensitiveServiceMsg(msg *irc.Message) bool {
 
 	lower := strings.ToLower(strings.TrimSpace(msg.Trailing))
 
-	return (lower != "login ok" && strings.HasPrefix(lower, "login ")) ||
+	return (lower != "login ok" && !strings.HasPrefix(lower, "login ok ") && strings.HasPrefix(lower, "login ")) ||
 		strings.HasPrefix(lower, "link ") ||
 		strings.Contains(lower, "save this login password:") ||
 		strings.Contains(lower, "token") ||

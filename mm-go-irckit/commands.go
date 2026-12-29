@@ -51,6 +51,16 @@ func (cmds commands) Run(s Server, u *User, msg *irc.Message) error {
 		return ErrUnknownCommand
 	}
 
+	// RFC 2812 allows the final parameter of a command to be ':'-prefixed, which
+	// sorcix/irc places in msg.Trailing; fold it into Params when needed except for
+	// PRIVMSG/NOTICE where Trailing is the message body rather than the target.
+	if len(msg.Params) < cmd.MinParams && msg.Trailing != "" &&
+		msg.Command != irc.PRIVMSG && msg.Command != irc.NOTICE {
+		msg.Params = append(msg.Params, msg.Trailing)
+		msg.Trailing = ""
+		msg.EmptyTrailing = false
+	}
+
 	if len(msg.Params) < cmd.MinParams {
 		return u.Encode(&irc.Message{
 			Prefix:   s.Prefix(),

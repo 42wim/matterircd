@@ -4902,7 +4902,7 @@ func TestModeUserAndMissingNamesWhoTerminators(t *testing.T) {
 
 func TestCmdCapStructuredWireFormat(t *testing.T) {
 	br := &replayTestBridge{protocol: serviceMattermost}
-	u, rec := newRecordingTestUserBridge(t, "", br)
+	u, rec := newRecordingTestUserBridge(t, "ServerTime = true\n", br)
 
 	_ = CmdCap(u.Srv, u, &irc.Message{Command: irc.CAP, Params: []string{irc.CAP_LS}})
 
