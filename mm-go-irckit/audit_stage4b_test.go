@@ -134,6 +134,11 @@ func TestStopAndLogoutBridgeStopsWorkersAndDrainsBeforeLogout(t *testing.T) {
 		u.handleEventChanFor(loopCtx, br, eventChan)
 	}()
 
+	// Register ch-del before sending ChannelDeleteEvent so handleChannelDeleteEvent
+	// exercises its live bridge lookup instead of returning early for an unknown channel.
+	delCh := u.Srv.ChannelWithName("ch-del", "#ch-del")
+	_ = delCh.Join(u)
+
 	// Trigger an event-loop RPC (handleChannelDeleteEvent calls br.GetChannelName)
 	// and a tracked updateLastViewed goroutine concurrently.
 	eventChan <- &bridge.Event{

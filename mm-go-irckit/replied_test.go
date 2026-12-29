@@ -17,7 +17,8 @@ func TestApplyRepliedHighlight(t *testing.T) {
 
 	other := &bridge.UserInfo{Nick: "barryprice", User: "u2"}
 	self := &bridge.UserInfo{Nick: u.Nick, User: u.User, Me: true}
-	sys := &bridge.UserInfo{Nick: systemUser, User: systemUser}
+	sys := &bridge.UserInfo{Nick: systemUser}
+	realSystem := &bridge.UserInfo{Nick: systemUser, User: "u-real-system"}
 
 	tests := []struct {
 		name  string
@@ -174,6 +175,17 @@ func TestApplyRepliedHighlight(t *testing.T) {
 				Text:      "system notice \x1d(edited)\x1d",
 			},
 			want: "system notice \x1d(edited)\x1d",
+		},
+		{
+			name: "real user named system is highlighted",
+			event: &bridge.ChannelMessageEvent{
+				ChannelID: "ch1",
+				MessageID: "reply1",
+				ParentID:  "root1",
+				Sender:    realSystem,
+				Text:      "real user reply",
+			},
+			want: "real user reply (re @replied)",
 		},
 		{
 			name: "edited DM is skipped",

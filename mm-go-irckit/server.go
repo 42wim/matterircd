@@ -1,6 +1,7 @@
 package irckit
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"strings"
@@ -387,6 +388,34 @@ func (s *server) updateGhostNick(u *User, newNick string) {
 	s.Unlock()
 }
 
+func (s *server) tryUpdateGhostNick(owner, ghost *User, newNick string) (*irc.Prefix, bool) {
+	if !isValidClientNick(newNick) || isReservedServiceNick(newNick) {
+		return nil, false
+	}
+
+	if owner != nil && owner != ghost && strings.EqualFold(owner.getNick(), newNick) {
+		return nil, false
+	}
+
+	s.Lock()
+	defer s.Unlock()
+
+	if (s.u != nil && s.u != ghost && strings.EqualFold(s.u.getNick(), newNick)) || s.isNickTakenLocked(ghost, newNick) {
+		return nil, false
+	}
+
+	oldPrefix := ghost.Prefix()
+
+	s.unindexUserNickLocked(ghost, oldPrefix.Name)
+	ghost.setNick(newNick)
+
+	if s.users[ghost.ID()] == ghost {
+		s.indexUserNickLocked(ghost)
+	}
+
+	return oldPrefix, true
+}
+
 func setGhostNick(srv Server, ghost *User, newNick string) {
 	if s, ok := srv.(*server); ok {
 		s.updateGhostNick(ghost, newNick)
@@ -395,6 +424,29 @@ func setGhostNick(srv Server, ghost *User, newNick string) {
 	}
 
 	ghost.setNick(newNick)
+}
+
+func trySetGhostNick(srv Server, owner, ghost *User, newNick string) (*irc.Prefix, bool) {
+	if s, ok := srv.(*server); ok {
+		return s.tryUpdateGhostNick(owner, ghost, newNick)
+	}
+
+	if !isValidClientNick(newNick) || isReservedServiceNick(newNick) {
+		return nil, false
+	}
+
+	if owner != nil && owner != ghost && strings.EqualFold(owner.getNick(), newNick) {
+		return nil, false
+	}
+
+	if existing, ok := srv.HasUser(newNick); ok && existing != ghost {
+		return nil, false
+	}
+
+	oldPrefix := ghost.Prefix()
+	ghost.setNick(newNick)
+
+	return oldPrefix, true
 }
 
 func (s *server) removeUserKeyLocked(u *User, oldID string) (string, bool) {
@@ -628,7 +680,7 @@ func (s *server) ChannelWithName(channelID, nameOverride string) Channel {
 		info, err = br.GetChannel(u.sessionContext(), channelID)
 	} else {
 		service = serviceName
-		name = channelID
+		name = cmp.Or(nameOverride, channelID)
 		err = errors.New("no active user bridge")
 	}
 
