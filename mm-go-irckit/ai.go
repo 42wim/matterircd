@@ -832,7 +832,11 @@ func (u *User) buildSummarizeTranscript(events []*bridge.Event, maxBytes int) (s
 	if start == len(lines) {
 		newest := lines[len(lines)-1]
 		if maxBytes > 0 && len(newest) > maxBytes {
-			newest = truncateUTF8(newest, max(maxBytes-1, 1), "") + "\n"
+			if maxBytes == 1 {
+				return "\n", 1
+			}
+
+			newest = truncateUTF8(newest, maxBytes-1, "") + "\n"
 		}
 
 		return newest, 1
