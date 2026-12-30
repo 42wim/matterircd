@@ -329,7 +329,7 @@ func parseSummarizeAIThinkingMode(arg string) (string, bool) {
 	}
 }
 
-const invalidSummarizeOptionMsg = "invalid option: expected post count (e.g. 50), duration (e.g. 24h), thinking mode (off, low, medium, high), provider (claude, copilot, deepseek, gemini, muse, openai, openrouter, xai), or model (e.g. gemini-4-hydrogen)"
+const invalidSummarizeOptionMsg = "invalid option: expected post count (e.g. 50), duration (e.g. 24h, 7d), thinking mode (off, low, medium, high), provider (claude, copilot, deepseek, gemini, muse, openai, openrouter, xai), or model (e.g. gemini-4-hydrogen)"
 
 func hasNonEmptyPrefix(s, prefix string) bool {
 	return strings.HasPrefix(s, prefix) && len(s) > len(prefix)

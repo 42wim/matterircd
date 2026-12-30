@@ -613,43 +613,43 @@ func TestParseSummarizeLimitSupportsDayAndWeekDurations(t *testing.T) {
 
 	before := time.Now()
 
-	q7d, err := parseSummarizeLimit([]string{"7d"}, 50, 200)
-	if err != nil {
-		t.Fatalf("parseSummarizeLimit(7d) unexpected error: %v", err)
+	for _, tc := range []struct {
+		arg  string
+		want time.Duration
+	}{
+		{"7d", 7 * 24 * time.Hour},
+		{"2w", 14 * 24 * time.Hour},
+		{"90d", maxSummarizeDuration}, // clamped to 30d
+	} {
+		q, err := parseSummarizeLimit([]string{tc.arg}, 50, 200)
+		if err != nil {
+			t.Fatalf("parseSummarizeLimit(%q) unexpected error: %v", tc.arg, err)
+		}
+
+		delta := before.Sub(time.UnixMilli(q.Since))
+		if q.Count != 0 || delta < tc.want-time.Minute || delta > tc.want+time.Minute {
+			t.Fatalf("parseSummarizeLimit(%q): count=%d delta=%v want ~%v", tc.arg, q.Count, delta, tc.want)
+		}
 	}
 
-	if q7d.Count != 0 || q7d.Since <= 0 {
-		t.Fatalf("expected duration query for 7d, got %+v", q7d)
+	for _, badArg := range []string{"-2d", "4d-model"} {
+		_, err := parseSummarizeLimit([]string{badArg}, 50, 200)
+		if err == nil {
+			t.Fatalf("expected error for %q", badArg)
+		}
 	}
 
-	delta7d := before.Sub(time.UnixMilli(q7d.Since))
-	if delta7d < 7*24*time.Hour-time.Minute || delta7d > 7*24*time.Hour+time.Minute {
-		t.Fatalf("7d delta = %v, want ~168h", delta7d)
-	}
-
-	q2w, err := parseSummarizeLimit([]string{"2w"}, 50, 200)
-	if err != nil {
-		t.Fatalf("parseSummarizeLimit(2w) unexpected error: %v", err)
-	}
-
-	delta2w := before.Sub(time.UnixMilli(q2w.Since))
-	if delta2w < 14*24*time.Hour-time.Minute || delta2w > 14*24*time.Hour+time.Minute {
-		t.Fatalf("2w delta = %v, want ~336h", delta2w)
-	}
-
-	// Values above maxSummarizeDuration (30d) clamp cleanly.
-	q90d, err := parseSummarizeLimit([]string{"90d"}, 50, 200)
-	if err != nil {
-		t.Fatalf("parseSummarizeLimit(90d) unexpected error: %v", err)
-	}
-
-	delta90d := before.Sub(time.UnixMilli(q90d.Since))
-	if delta90d < maxSummarizeDuration-time.Minute || delta90d > maxSummarizeDuration+time.Minute {
-		t.Fatalf("90d clamped delta = %v, want ~%v", delta90d, maxSummarizeDuration)
-	}
-
-	_, err = parseSummarizeLimit([]string{"-2d"}, 50, 200)
-	if err == nil {
-		t.Fatal("expected error for negative day duration")
+	// Model names containing 'd' or 'w' must not be misparsed as durations.
+	for _, tc := range []struct {
+		args  []string
+		model string
+	}{
+		{[]string{"gemini-4-hydrogen"}, "gemini-4-hydrogen"},
+		{[]string{"ollama", "qwen-3-72b"}, "qwen-3-72b"},
+	} {
+		q, err := parseSummarizeLimit(tc.args, 50, 200)
+		if err != nil || q.Model != tc.model || q.Since != 0 {
+			t.Fatalf("parseSummarizeLimit(%v) = (%+v, %v), want model=%q since=0", tc.args, q, err, tc.model)
+		}
 	}
 }

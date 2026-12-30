@@ -35,22 +35,10 @@ func ParseDuration(s string) (time.Duration, error) {
 
 	orig := s
 
-	if s == "" {
-		return 0, fmt.Errorf("time: invalid duration %q", orig)
-	}
-
 	neg := false
 	if s[0] == '-' || s[0] == '+' {
 		neg = s[0] == '-'
 		s = s[1:]
-	}
-
-	if s == "0" {
-		return 0, nil
-	}
-
-	if s == "" {
-		return 0, fmt.Errorf("time: invalid duration %q", orig)
 	}
 
 	var d uint64

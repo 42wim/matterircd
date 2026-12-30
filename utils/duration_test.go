@@ -2,6 +2,7 @@ package utils
 
 import (
 	"math"
+	"strings"
 	"testing"
 	"time"
 )
@@ -43,6 +44,7 @@ func TestParseDurationValid(t *testing.T) {
 		{"2d12h30m", 60*time.Hour + 30*time.Minute},
 		{"106751d23h47m16.854775807s", math.MaxInt64},
 		{"-106751d23h47m16.854775808s", math.MinInt64},
+		{"0." + strings.Repeat("0", 400) + "1d", 0},
 	}
 
 	for _, tc := range cases {
@@ -84,6 +86,7 @@ func TestParseDurationInvalidAndOverflow(t *testing.T) {
 		"999999999999999999999d",
 		"106751d23h47m16.854775808s",
 		"-106751d23h47m16.854775809s",
+		"106751.999999999999999999d",
 		"100000d100000d",
 	}
 

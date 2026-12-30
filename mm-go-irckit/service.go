@@ -952,7 +952,7 @@ func replay(u *User, toUser *User, args []string, service string) {
 
 	if len(args) == 0 || len(args) > 2 {
 		u.MsgUser(toUser, "need REPLAY (#<channel>) [duration]")
-		u.MsgUser(toUser, "e.g. REPLAY #bugs 24h")
+		u.MsgUser(toUser, "e.g. REPLAY #bugs 24h (or 7d, 2w)")
 
 		return
 	}
@@ -982,7 +982,7 @@ func replay(u *User, toUser *User, args []string, service string) {
 
 		since, logSince, ok = parseReplayDurationArg(args[1], maxReplay)
 		if !ok {
-			u.MsgUser(toUser, "invalid duration format. e.g. 24h, 30m")
+			u.MsgUser(toUser, "invalid duration format. e.g. 30m, 24h, 7d, 2w")
 			return
 		}
 	}

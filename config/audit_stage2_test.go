@@ -365,6 +365,18 @@ func TestConfigValidationAndLastGoodPreservation(t *testing.T) {
 	assert.Equal(t, 14*24*time.Hour, cfg.Slack().LazyJoinDuration)
 	assert.Equal(t, 7*24*time.Hour, cfg.Media().TTL)
 
+	// Invalid media.TTL using day units warns and falls back to DefaultMediaTTL.
+	for _, badTTL := range []string{"-2d", "200000d"} {
+		writeTestFile(t, cfgPath, "[media]\nTTL = \""+badTTL+"\"\n")
+
+		err = cfg.Reload()
+		if err != nil {
+			t.Fatalf("media.TTL=%q reload failed unexpectedly: %v", badTTL, err)
+		}
+
+		assert.Equal(t, DefaultMediaTTL, cfg.Media().TTL, "media.TTL=%q", badTTL)
+	}
+
 	// Overflowing numeric durations and integers are rejected cleanly.
 	_, err = parseConfigDuration("AwayCooldown", uint64(math.MaxUint64))
 	if err == nil {
