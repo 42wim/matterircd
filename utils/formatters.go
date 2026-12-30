@@ -123,14 +123,27 @@ var getIRCPalette = sync.OnceValue(func() []IRCColor {
 func FindClosestIRCColor(hexColor string) string {
 	palette := getIRCPalette()
 
-	hexColor = strings.ToUpper(strings.TrimPrefix(hexColor, "#"))
+	hexColor = strings.ToUpper(strings.TrimPrefix(strings.TrimSpace(hexColor), "#"))
+	if len(hexColor) == 3 {
+		hexColor = string([]byte{
+			hexColor[0], hexColor[0],
+			hexColor[1], hexColor[1],
+			hexColor[2], hexColor[2],
+		})
+	}
+
 	if len(hexColor) != 6 {
 		return "01"
 	}
 
-	r64, _ := strconv.ParseInt(hexColor[0:2], 16, 32)
-	g64, _ := strconv.ParseInt(hexColor[2:4], 16, 32)
-	b64, _ := strconv.ParseInt(hexColor[4:6], 16, 32)
+	r64, rErr := strconv.ParseInt(hexColor[0:2], 16, 32)
+	g64, gErr := strconv.ParseInt(hexColor[2:4], 16, 32)
+	b64, bErr := strconv.ParseInt(hexColor[4:6], 16, 32)
+
+	if rErr != nil || gErr != nil || bErr != nil {
+		return "01"
+	}
+
 	r1, g1, b1 := int(r64), int(g64), int(b64)
 
 	minDist := math.MaxInt32
@@ -492,10 +505,12 @@ func formatSummaryText(text string, opts SummaryOpts) string {
 		trimmed := strings.TrimSpace(line)
 
 		if inCode {
-			if closeIdx, _, _ := findCodeBlockClose(line, trimmed, codeMarker); closeIdx >= 0 {
+			if closeIdx, closeEnd, _ := findCodeBlockClose(line, trimmed, codeMarker); closeIdx >= 0 {
 				inCode = false
 
+				appendNonEmptySummaryCode(&codeBuf, line[:closeIdx], earlyLimit, b.Len())
 				flushCode()
+				writeSummaryTrailing(line[closeEnd:], writePart, opts)
 
 				if earlyLimit > 0 && b.Len() >= earlyLimit && text != "" {
 					b.WriteByte(' ')
@@ -506,11 +521,16 @@ func formatSummaryText(text string, opts SummaryOpts) string {
 				continue
 			}
 
-			if codeBuf.Len() > 0 {
-				codeBuf.WriteByte(' ')
+			if earlyLimit > 0 && b.Len()+codeBuf.Len() >= earlyLimit {
+				inCode = false
+
+				flushCode()
+				b.WriteByte(' ')
+
+				break
 			}
 
-			codeBuf.WriteString(line)
+			appendSummaryCodeLine(&codeBuf, line, earlyLimit, b.Len())
 
 			continue
 		}
@@ -540,6 +560,38 @@ func formatSummaryText(text string, opts SummaryOpts) string {
 	}
 
 	return b.String()
+}
+
+func appendNonEmptySummaryCode(codeBuf *strings.Builder, raw string, earlyLimit, writtenLen int) {
+	if trimmed := strings.TrimSpace(raw); trimmed != "" {
+		appendSummaryCodeLine(codeBuf, trimmed, earlyLimit, writtenLen)
+	}
+}
+
+func writeSummaryTrailing(raw string, writePart func(string), opts SummaryOpts) {
+	if trailing := strings.TrimSpace(raw); trailing != "" {
+		writePart(markdown2irc(trailing, opts.BlockquoteChar, opts.InlineCodeChar, opts.LinkText, opts.LinkURL, opts.Unicode))
+	}
+}
+
+func appendSummaryCodeLine(codeBuf *strings.Builder, line string, earlyLimit, writtenLen int) {
+	if codeBuf.Len() > 0 {
+		codeBuf.WriteByte(' ')
+	}
+
+	if earlyLimit > 0 {
+		remainingBudget := max(earlyLimit-writtenLen-codeBuf.Len(), 0) + 64
+		if len(line) > remainingBudget {
+			cut := remainingBudget
+			for cut > 0 && (line[cut]&0xC0) == 0x80 {
+				cut--
+			}
+
+			line = line[:cut]
+		}
+	}
+
+	codeBuf.WriteString(line)
 }
 
 // FormatFullCodeBlock handles syntax highlighting entirely in-memory and yields lines
@@ -767,7 +819,15 @@ func formatTerminalChroma(buf *bytes.Buffer, theme map[chroma.TokenType]string, 
 	}
 }
 
-func highlightChromaIntoBuffer(buf *bytes.Buffer, text string, l chroma.Lexer, formatter, style string) error {
+const maxHighlightBytes = 64 * 1024
+
+func highlightChromaIntoBuffer(buf *bytes.Buffer, text string, l chroma.Lexer, formatter, style string) (err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			err = fmt.Errorf("chroma panic: %v", r)
+		}
+	}()
+
 	f := formatters.Get(formatter)
 	if f == nil {
 		f = formatters.Fallback
@@ -828,7 +888,7 @@ func trimHighlightedTrailingNewline(buf *bytes.Buffer, formatter string) {
 }
 
 func highlightAndEmitCodeBlock(text string, l chroma.Lexer, hasLexer bool, prefix string, opts ProcessMessageOpts, yield func(string)) {
-	if opts.SyntaxHighlighting == "" || !hasLexer || l == nil || l.Config().Name == lexers.Fallback.Config().Name || l.Config().Name == "plaintext" {
+	if opts.SyntaxHighlighting == "" || !hasLexer || l == nil || len(text) > maxHighlightBytes || l.Config().Name == lexers.Fallback.Config().Name || l.Config().Name == "plaintext" {
 		emitLines(text, prefix, yield)
 
 		return
@@ -1322,6 +1382,21 @@ func ProcessMessageText(text string, opts ProcessMessageOpts, yield func(line st
 		return false
 	}
 
+	flushCodeBlock := func() {
+		if !inCodeBlock {
+			return
+		}
+
+		inCodeBlock = false
+		inQuotedCodeBlock = false
+		lastBlockWasCode = true
+		hasContent = true
+		lastQuotePrefix = ""
+
+		FormatFullCodeBlock(codeBuilder.String(), lexer, currentIndent, opts, yield)
+		codeBuilder.Reset()
+	}
+
 	hasAttachmentMarkers := strings.IndexByte(text, '\x00') >= 0
 
 	for text != "" {
@@ -1335,6 +1410,7 @@ func ProcessMessageText(text string, opts ProcessMessageOpts, yield func(line st
 
 		if hasAttachmentMarkers && strings.Contains(line, AttachmentMarkerStart) {
 			flushTable()
+			flushCodeBlock()
 
 			line = strings.ReplaceAll(line, AttachmentMarkerStart, "")
 			inAttachment = true
@@ -1531,7 +1607,7 @@ func ProcessMessageText(text string, opts ProcessMessageOpts, yield func(line st
 	flushTable()
 
 	if inCodeBlock {
-		FormatFullCodeBlock(codeBuilder.String(), lexer, currentIndent, opts, yield)
+		flushCodeBlock()
 	} else if opts.PreserveNewLines == "all" || opts.PreserveNewLines == "" {
 		for range emptyLines {
 			yield("")
@@ -1717,6 +1793,40 @@ func isWordChar(c byte) bool {
 		c == '_'
 }
 
+func snapBeforeIRCToken(s string, pos int) int {
+	if pos <= 0 || pos >= len(s) {
+		return pos
+	}
+
+	start := max(pos-14, 0)
+	for k := pos - 1; k >= start; k-- {
+		if s[k] == '\x03' || s[k] == '\x04' {
+			if nextIRCTokenEnd(s, k) > pos {
+				return k
+			}
+
+			return pos
+		}
+	}
+
+	return pos
+}
+
+func hasOpenIRCFormatting(s string) bool {
+	open := false
+
+	for i := range len(s) {
+		switch s[i] {
+		case '\x0f':
+			open = false
+		case '\x02', '\x03', '\x04', '\x11', '\x16', '\x1d', '\x1e', '\x1f':
+			open = true
+		}
+	}
+
+	return open
+}
+
 func processSummaryWord(b *strings.Builder, word, uncounted, ellipsis string, currentLimit *int) {
 	if uncounted != "" && strings.HasPrefix(word, uncounted) {
 		*currentLimit += len(word) + 1
@@ -1733,7 +1843,15 @@ func processSummaryWord(b *strings.Builder, word, uncounted, ellipsis string, cu
 			cut--
 		}
 
+		// IRC token boundary check to avoid splitting \x03NN,MM or \x04RRGGBB sequences
+		cut = snapBeforeIRCToken(word, cut)
+
 		b.WriteString(word[:cut])
+
+		if hasOpenIRCFormatting(b.String()) {
+			b.WriteByte('\x0f')
+		}
+
 		b.WriteByte('[')
 		b.WriteString(ellipsis)
 		b.WriteByte(']')
@@ -1916,20 +2034,92 @@ func appendToken(b *strings.Builder, tokens []mdToken, totalLen int, before stri
 	return tokens
 }
 
+type backtickMatcher struct {
+	built   bool
+	runs    map[int][]int
+	cursors map[int]int
+}
+
+func (m *backtickMatcher) build(msg string, from int) {
+	m.built = true
+	m.runs = make(map[int][]int)
+	m.cursors = make(map[int]int)
+
+	for i := from; i < len(msg); {
+		idx := strings.IndexByte(msg[i:], '`')
+		if idx < 0 {
+			break
+		}
+
+		pos := i + idx
+		end := pos + 1
+
+		for end < len(msg) && msg[end] == '`' {
+			end++
+		}
+
+		runLen := end - pos
+		m.runs[runLen] = append(m.runs[runLen], pos)
+		i = end
+	}
+}
+
+func (m *backtickMatcher) findClosing(afterPos, runLen int) int {
+	positions := m.runs[runLen]
+	cur := m.cursors[runLen]
+
+	for cur < len(positions) && positions[cur] < afterPos {
+		cur++
+	}
+
+	m.cursors[runLen] = cur
+	if cur < len(positions) {
+		return positions[cur]
+	}
+
+	return -1
+}
+
+func trimCodeSpanSpaces(code string) string {
+	if len(code) >= 2 && code[0] == ' ' && code[len(code)-1] == ' ' && strings.Trim(code, " ") != "" {
+		return code[1 : len(code)-1]
+	}
+
+	return code
+}
+
 // parseCodeSpan parses a CommonMark inline code span starting at msg[i] == '`',
 // returning the inner code, the index after the closing backticks, and whether a match was found.
 func parseCodeSpan(msg string, i int) (string, int, bool) {
+	return parseCodeSpanWithMatcher(msg, i, nil)
+}
+
+func parseCodeSpanWithMatcher(msg string, i int, matcher *backtickMatcher) (string, int, bool) {
 	runLen := 1
 	for i+runLen < len(msg) && msg[i+runLen] == '`' {
 		runLen++
 	}
 
-	for pos := i + runLen; pos < len(msg); {
+	afterOpen := i + runLen
+
+	if matcher != nil && matcher.built {
+		closePos := matcher.findClosing(afterOpen, runLen)
+		if closePos < 0 {
+			return "", afterOpen, false
+		}
+
+		return trimCodeSpanSpaces(msg[afterOpen:closePos]), closePos + runLen, true
+	}
+
+	sawOtherBacktick := false
+
+	for pos := afterOpen; pos < len(msg); {
 		idx := strings.IndexByte(msg[pos:], '`')
 		if idx == -1 {
 			break
 		}
 
+		sawOtherBacktick = true
 		pos += idx
 		end := pos + 1
 
@@ -1938,22 +2128,23 @@ func parseCodeSpan(msg string, i int) (string, int, bool) {
 		}
 
 		if end-pos == runLen {
-			code := msg[i+runLen : pos]
-			if len(code) >= 2 && code[0] == ' ' && code[len(code)-1] == ' ' && strings.Trim(code, " ") != "" {
-				code = code[1 : len(code)-1]
-			}
-
-			return code, end, true
+			return trimCodeSpanSpaces(msg[afterOpen:pos]), end, true
 		}
 
 		pos = end
 	}
 
-	return "", i + runLen, false
+	if matcher != nil && sawOtherBacktick {
+		matcher.build(msg, afterOpen)
+	}
+
+	return "", afterOpen, false
 }
 
 // tokenizeCodeAndEscapes replaces inline code spans (`...`), backslash-escaped
 // ASCII punctuation (\*), and literal NUL bytes with indexed placeholders.
+//
+//nolint:funlen
 func tokenizeCodeAndEscapes(msg, inlineCode string, tokens []mdToken) (string, []mdToken) {
 	if !hasCodeOrEscape(msg) {
 		return msg, tokens
@@ -1962,6 +2153,7 @@ func tokenizeCodeAndEscapes(msg, inlineCode string, tokens []mdToken) (string, [
 	var (
 		b                  strings.Builder
 		codeStart, codeEnd string
+		btMatcher          backtickMatcher
 		start, i           int
 	)
 
@@ -1984,7 +2176,7 @@ func tokenizeCodeAndEscapes(msg, inlineCode string, tokens []mdToken) (string, [
 
 			i++
 		case '`':
-			code, nextIdx, ok := parseCodeSpan(msg, i)
+			code, nextIdx, ok := parseCodeSpanWithMatcher(msg, i, &btMatcher)
 			if !ok {
 				i = nextIdx
 
@@ -3557,7 +3749,7 @@ func scanLeadingMarker(line string) (int, bool, byte, bool, bool) {
 	return indentWidth, hasTab, marker, !isHorizontalRule(blockBody), false
 }
 
-//nolint:gocyclo
+//nolint:funlen,gocyclo
 func (t *unorderedListTracker) scanBlockForDiff(content string, indentWidth int, hasTab bool, marker byte, remaining, blockQuoteChar string) bool {
 	signals := t.signals.clone()
 
@@ -3606,6 +3798,10 @@ func (t *unorderedListTracker) scanBlockForDiff(content string, indentWidth int,
 			break
 		}
 
+		if startsMarkdownTable(nextContent, remaining, t.hasQuote, t.quoteKey, blockQuoteChar) {
+			break
+		}
+
 		nextIndent, nextHasTab, nextMarker, _, _ := scanLeadingMarker(nextContent)
 
 		signals.record(nextContent, nextIndent, nextHasTab, nextMarker)
@@ -3616,6 +3812,43 @@ func (t *unorderedListTracker) scanBlockForDiff(content string, indentWidth int,
 	}
 
 	return false
+}
+
+func startsMarkdownTable(headerContent, remaining string, hasQuote bool, quoteKey, blockQuoteChar string) bool {
+	if remaining == "" || !strings.ContainsRune(headerContent, '|') {
+		return false
+	}
+
+	headerTrimmed := strings.TrimSpace(headerContent)
+	if isNonTableBlock(headerTrimmed) || isHorizontalRule(headerTrimmed) {
+		return false
+	}
+
+	delimLine, _, _ := strings.Cut(remaining, "\n")
+	delimLine = strings.TrimSuffix(delimLine, "\r")
+
+	dQP, dContent, dHasQuote, _ := parseMarkdownQuotePrefix(delimLine, blockQuoteChar)
+	if !dHasQuote {
+		dContent = delimLine
+	}
+
+	if dHasQuote != hasQuote || normalizeQuoteKey(dQP) != quoteKey {
+		return false
+	}
+
+	if !strings.ContainsRune(dContent, '|') {
+		return false
+	}
+
+	cells, ok := splitTableRow(headerTrimmed)
+	if !ok || len(cells) > maxTableCols {
+		return false
+	}
+
+	rowPart, _ := stripTableTrailingSuffix(strings.TrimSpace(dContent))
+	_, isDelim := parseTableDelimiterRow(rowPart, len(cells))
+
+	return isDelim
 }
 
 func (t *unorderedListTracker) recordActiveList(indentWidth int, hasTab bool) {
@@ -3860,7 +4093,8 @@ func (p *tableParser) consume(line, trimmed string, opts ProcessMessageOpts, emi
 	}
 
 	tPrefix, tContent, tQuoted := extractTableLine(line, opts)
-	if tQuoted != p.quoted || (tQuoted && tPrefix != p.prefix) {
+	if (tQuoted != p.quoted || (tQuoted && tPrefix != p.prefix)) &&
+		!p.tryUpgradePipeQuotedHeader(tQuoted, tPrefix, opts) {
 		flushTable()
 
 		return false
@@ -3902,6 +4136,56 @@ func (p *tableParser) consume(line, trimmed string, opts ProcessMessageOpts, emi
 	return false
 }
 
+func (p *tableParser) tryUpgradePipeQuotedHeader(tQuoted bool, tPrefix string, opts ProcessMessageOpts) bool {
+	if !p.hasPending || p.quoted || !tQuoted || opts.BlockquoteChar != "|" {
+		return false
+	}
+
+	qPrefix, qCells, ok := reparsePipeQuotedHeader(p.pendingLine, opts)
+	if !ok || qPrefix != tPrefix {
+		return false
+	}
+
+	p.quoted = true
+	p.prefix = qPrefix
+	p.header = qCells
+
+	return true
+}
+
+// reparsePipeQuotedHeader handles the case where BlockquoteChar is "|" and a caller
+// pre-replaced line 1's leading '>' with '|' (e.g. "| | A | B |" or "| > | A | B |"),
+// confirmed as a blockquote when line 2 starts with '>'.
+func reparsePipeQuotedHeader(line string, opts ProcessMessageOpts) (string, []string, bool) {
+	trimmed := strings.TrimLeft(line, " \t")
+	if !strings.HasPrefix(trimmed, "|") {
+		return "", nil, false
+	}
+
+	rest := strings.TrimPrefix(trimmed[1:], " ")
+
+	prefix := "|"
+
+	if strings.HasPrefix(strings.TrimLeft(rest, " \t"), BlockQuoteCharDefault) {
+		if innerQP, innerRest, ok := splitQuotePrefix(rest, opts.BlockquoteChar, opts.InlineCodeChar); ok {
+			prefix += innerQP
+			rest = innerRest
+		}
+	}
+
+	content := strings.TrimSpace(rest)
+	if isNonTableBlock(content) || isHorizontalRule(content) {
+		return "", nil, false
+	}
+
+	cells, ok := splitTableRow(content)
+	if !ok || len(cells) > maxTableCols {
+		return "", nil, false
+	}
+
+	return prefix, cells, true
+}
+
 // extractTableLine splits a candidate table row into its leading prefix (blockquote or indent)
 // and table content, without misinterpreting leading table pipes when BlockquoteChar is "|".
 func extractTableLine(line string, opts ProcessMessageOpts) (string, string, bool) {
@@ -3912,8 +4196,7 @@ func extractTableLine(line string, opts ProcessMessageOpts) (string, string, boo
 
 	isQuote := strings.HasPrefix(trimmed, BlockQuoteCharDefault) ||
 		(opts.BlockquoteChar != "" && opts.BlockquoteChar != BlockQuoteCharDefault &&
-			strings.HasPrefix(trimmed, opts.BlockquoteChar) &&
-			(opts.BlockquoteChar != "|" || strings.HasPrefix(strings.TrimLeft(trimmed[1:], " \t"), "|")))
+			opts.BlockquoteChar != "|" && strings.HasPrefix(trimmed, opts.BlockquoteChar))
 
 	if isQuote {
 		if qp, qrest, ok := splitQuotePrefix(line, opts.BlockquoteChar, opts.InlineCodeChar); ok {
@@ -3926,15 +4209,46 @@ func extractTableLine(line string, opts ProcessMessageOpts) (string, string, boo
 
 func stripTableTrailingSuffix(line string) (string, string) {
 	lastPipe := strings.LastIndexByte(line, '|')
-	if lastPipe >= 0 {
-		after := strings.TrimSpace(line[lastPipe+1:])
-		if (strings.HasPrefix(after, "\x1d(") && strings.HasSuffix(after, ")\x1d")) ||
-			(strings.HasPrefix(after, "(re @") && strings.HasSuffix(after, ")")) {
-			return line[:lastPipe+1], after
-		}
+	if lastPipe < 0 {
+		return line, ""
+	}
+
+	// Only strip trailing suffixes when the row has an outer closing pipe.
+	if !strings.HasPrefix(strings.TrimSpace(line), "|") {
+		return line, ""
+	}
+
+	after := strings.TrimSpace(line[lastPipe+1:])
+	if after == "" {
+		return line, ""
+	}
+
+	if isTableTrailingSuffix(after) {
+		return line[:lastPipe+1], after
 	}
 
 	return line, ""
+}
+
+func isTableTrailingSuffix(after string) bool {
+	rest := after
+	matched := false
+
+	for strings.HasSuffix(rest, ")\x1d") {
+		idx := strings.LastIndex(rest, "\x1d(")
+		if idx < 0 {
+			break
+		}
+
+		rest = strings.TrimSpace(rest[:idx])
+		matched = true
+	}
+
+	if rest == "" {
+		return matched
+	}
+
+	return strings.HasPrefix(rest, "(re @") && strings.HasSuffix(rest, ")")
 }
 
 // splitTableRow splits a GFM pipe table row into trimmed cells, respecting
@@ -4379,7 +4693,10 @@ type chromaFallbackEntry struct {
 	ok    bool
 }
 
-const maxChromaFallbackCache = 512
+const (
+	maxChromaFallbackCache    = 512
+	maxChromaFallbackLexerLen = 64
+)
 
 var (
 	getChromaLexerIndex = sync.OnceValue(func() *chromaLexerIndex {
@@ -4407,6 +4724,8 @@ var (
 
 	chromaFallbackMu    sync.RWMutex
 	chromaFallbackCache = make(map[string]chromaFallbackEntry)
+	chromaFallbackRing  [maxChromaFallbackCache]string
+	chromaFallbackNext  int
 )
 
 func (idx *chromaLexerIndex) lookupDirect(name, lower string) chroma.Lexer {
@@ -4458,6 +4777,10 @@ func lookupChromaLexer(lexer string) (string, chroma.Lexer, bool) {
 		return lexer, l, true
 	}
 
+	if len(lexer) > maxChromaFallbackLexerLen {
+		return lexer, nil, false
+	}
+
 	chromaFallbackMu.RLock()
 
 	cached, exists := chromaFallbackCache[lexer]
@@ -4468,26 +4791,39 @@ func lookupChromaLexer(lexer string) (string, chroma.Lexer, bool) {
 		return cached.name, cached.lexer, cached.ok
 	}
 
-	entry := chromaFallbackEntry{name: lexer}
-	if l := lexers.Get(lexer); l != nil {
+	key := strings.Clone(lexer)
+	entry := chromaFallbackEntry{name: key}
+
+	if l := lexers.Get(key); l != nil {
 		entry.lexer = chroma.Coalesce(l)
 		entry.ok = true
-	} else if lower != lexer {
+	} else if lower != key {
 		// Retry lowercased for case-sensitive extension fallbacks like "YML" or "CMD".
-		if l := lexers.Get(lower); l != nil {
-			entry.name = lower
+		lowerKey := strings.Clone(lower)
+		if l := lexers.Get(lowerKey); l != nil {
+			entry.name = lowerKey
 			entry.lexer = chroma.Coalesce(l)
 			entry.ok = true
 		}
 	}
 
-	chromaFallbackMu.Lock()
-	if len(chromaFallbackCache) < maxChromaFallbackCache {
-		chromaFallbackCache[lexer] = entry
-	}
-	chromaFallbackMu.Unlock()
+	storeChromaFallbackCache(key, entry)
 
 	return entry.name, entry.lexer, entry.ok
+}
+
+func storeChromaFallbackCache(key string, entry chromaFallbackEntry) {
+	chromaFallbackMu.Lock()
+	if _, already := chromaFallbackCache[key]; !already {
+		if old := chromaFallbackRing[chromaFallbackNext]; old != "" {
+			delete(chromaFallbackCache, old)
+		}
+
+		chromaFallbackRing[chromaFallbackNext] = key
+		chromaFallbackNext = (chromaFallbackNext + 1) % maxChromaFallbackCache
+		chromaFallbackCache[key] = entry
+	}
+	chromaFallbackMu.Unlock()
 }
 
 func resolveChromaLexer(lexer string) (string, bool) {
@@ -4569,31 +4905,35 @@ func matchASCIIGridRow(line, indent string, cols []int) (string, []int, bool) {
 	}
 
 	body := trimmed[len(indent):]
-	if body == "" || body[0] != '|' || body[len(body)-1] != '|' {
+	if len(body) < 2 || body[0] != '|' || body[len(body)-1] != '|' {
 		return "", nil, false
 	}
 
 	seps := make([]int, 0, len(cols))
-	col, ci := 0, 0
+	seps = append(seps, 0)
+	col, ci, segStart := 1, 1, 1
 
-	for byteIdx, r := range body {
+	for segStart < len(body) {
+		rel := strings.IndexByte(body[segStart:], '|')
+		if rel < 0 {
+			break
+		}
+
+		pos := segStart + rel
+		col += StringWidth(body[segStart:pos])
+
 		if ci < len(cols) && col == cols[ci] {
-			if r != '|' {
-				return "", nil, false
-			}
-
-			seps = append(seps, byteIdx)
+			seps = append(seps, pos)
 			ci++
+		} else if ci < len(cols) && col > cols[ci] {
+			return "", nil, false
 		}
 
-		if r < 0x80 {
-			col++
-		} else {
-			col += StringWidth(string(r))
-		}
+		col++
+		segStart = pos + 1
 	}
 
-	if ci != len(cols) || col-1 != cols[len(cols)-1] {
+	if ci != len(cols) || col-1 != cols[len(cols)-1] || seps[len(seps)-1] != len(body)-1 {
 		return "", nil, false
 	}
 
@@ -4846,7 +5186,7 @@ func emitASCIIGridTables(text, prefix string, emitPlain, yield func(string)) boo
 		}
 
 		if start > plainFrom {
-			emitPlain(strings.Join(lines[plainFrom:start], "\n"))
+			emitPlainLines(lines[plainFrom:start], prefix, emitPlain, yield)
 		}
 
 		rows = rows[:lastBorder-start+1]
@@ -4883,6 +5223,21 @@ func emitASCIIGridTables(text, prefix string, emitPlain, yield func(string)) boo
 	}
 
 	return true
+}
+
+func emitPlainLines(segLines []string, prefix string, emitPlain, yield func(string)) {
+	nonEmptyEnd := len(segLines)
+	for nonEmptyEnd > 0 && strings.TrimSuffix(segLines[nonEmptyEnd-1], "\r") == "" {
+		nonEmptyEnd--
+	}
+
+	if nonEmptyEnd > 0 {
+		emitPlain(strings.Join(segLines[:nonEmptyEnd], "\n"))
+	}
+
+	for range len(segLines) - nonEmptyEnd {
+		yield(prefix)
+	}
 }
 
 // WrapMessage soft-wraps msg into lines of at most maxLen bytes, breaking
@@ -4996,38 +5351,7 @@ func WrapMessage(msg string, maxLen int, hardLineSplit ...bool) string {
 					initialized = true
 				}
 
-				for lineLen > maxLen {
-					chunkLimit := max(1, maxLen-len(linePrefix))
-					splitPos := lastWrite + chunkLimit
-
-					if splitPos >= i {
-						break
-					}
-
-					for splitPos > lastWrite && (msg[splitPos]&0xc0) == 0x80 {
-						splitPos--
-					}
-
-					// Ensure at least one full rune advances if budget is smaller than rune size
-					if splitPos == lastWrite {
-						splitPos = lastWrite + 1
-
-						for splitPos < i && (msg[splitPos]&0xc0) == 0x80 {
-							splitPos++
-						}
-					}
-
-					b.WriteString(msg[lastWrite:splitPos])
-					b.WriteByte('\n')
-
-					if linePrefix != "" {
-						b.WriteString(linePrefix)
-					}
-
-					lastWrite = splitPos
-					lineLen = (i - splitPos) + len(linePrefix)
-					wordsOnLine = 1
-				}
+				lastWrite, lineLen, wordsOnLine = hardSplitWrapWord(&b, msg, lastWrite, lineStart, i, maxLen, lineLen, wordsOnLine, linePrefix)
 			}
 		}
 	}
@@ -5041,6 +5365,54 @@ func WrapMessage(msg string, maxLen int, hardLineSplit ...bool) string {
 	b.WriteString(msg[lastWrite:])
 
 	return b.String()
+}
+
+func hardSplitWrapWord(b *strings.Builder, msg string, lastWrite, lineStart, wordEnd, maxLen, lineLen, wordsOnLine int, linePrefix string) (int, int, int) {
+	for lineLen > maxLen {
+		chunkLimit := maxLen
+		minSplit := lastWrite
+
+		if lastWrite != lineStart {
+			chunkLimit = max(1, maxLen-len(linePrefix))
+		} else if linePrefix != "" && strings.HasPrefix(msg[lastWrite:], linePrefix) {
+			minSplit = lastWrite + len(linePrefix)
+		}
+
+		splitPos := lastWrite + chunkLimit
+		if splitPos >= wordEnd {
+			break
+		}
+
+		for splitPos > minSplit && (msg[splitPos]&0xc0) == 0x80 {
+			splitPos--
+		}
+
+		// Ensure at least one full rune advances if budget is smaller than rune size
+		if splitPos <= minSplit {
+			splitPos = minSplit + 1
+
+			for splitPos < wordEnd && (msg[splitPos]&0xc0) == 0x80 {
+				splitPos++
+			}
+
+			if splitPos >= wordEnd {
+				break
+			}
+		}
+
+		b.WriteString(msg[lastWrite:splitPos])
+		b.WriteByte('\n')
+
+		if linePrefix != "" {
+			b.WriteString(linePrefix)
+		}
+
+		lastWrite = splitPos
+		lineLen = (wordEnd - splitPos) + len(linePrefix)
+		wordsOnLine = 1
+	}
+
+	return lastWrite, lineLen, wordsOnLine
 }
 
 //nolint:funlen,gocyclo,gocognit
@@ -5058,7 +5430,12 @@ func getWrapPrefix(s string) (string, int) {
 			break
 		}
 
-		closeIdx := strings.IndexByte(s[tagStart:], ']')
+		searchEnd := len(s)
+		if nlIdx := strings.IndexByte(s[tagStart:], '\n'); nlIdx >= 0 {
+			searchEnd = tagStart + nlIdx
+		}
+
+		closeIdx := strings.IndexByte(s[tagStart:searchEnd], ']')
 		if closeIdx < 0 || closeIdx > 200 {
 			break
 		}
@@ -5230,7 +5607,8 @@ func flushEmptyLines(count int, mode string, hasContent bool, emptyLine string, 
 }
 
 func matchMentionWord(text string, start int, word string) int {
-	if strings.HasPrefix(text[start:], word) && checkWordBoundaryEnd(text, start+len(word)) {
+	end := start + len(word)
+	if end <= len(text) && strings.EqualFold(text[start:end], word) && checkWordBoundaryEnd(text, end) {
 		return len(word)
 	}
 
@@ -5242,7 +5620,7 @@ func matchDefaultMention(text string, start int) int {
 		return 0
 	}
 
-	switch text[start] {
+	switch text[start] | 0x20 {
 	case 'c':
 		return matchMentionWord(text, start, "channel")
 	case 'e':
@@ -5284,6 +5662,12 @@ func SanitizeDefaultMentions(text string, useUnicode bool) string {
 		}
 
 		i += off
+
+		if i > 0 && (isWordChar(text[i-1]) || text[i-1] == '.' || text[i-1] == '-' || text[i-1] == '+') {
+			i++
+
+			continue
+		}
 
 		matchedLen := matchDefaultMention(text, i+1)
 		if matchedLen == 0 {
@@ -5708,18 +6092,23 @@ func FormatActionSuffix(kind ActionSuffixKind, useUnicode bool) string {
 }
 
 // AppendMessageSuffix appends a formatted suffix (such as a reply context or action suffix)
-// to msg, stripping trailing newlines and placing single-line CTCP ACTION suffixes inside \x01.
+// to msg, stripping trailing newlines and placing CTCP ACTION suffixes inside \x01.
 func AppendMessageSuffix(msg, suffix string) string {
 	msg = strings.TrimRight(msg, "\r\n")
 	if suffix == "" {
 		return msg
 	}
 
-	if strings.HasPrefix(msg, "\x01ACTION ") && strings.HasSuffix(msg, "\x01") && !strings.Contains(msg, "\n") {
+	if strings.HasPrefix(msg, "\x01ACTION ") && strings.HasSuffix(msg, "\x01") &&
+		strings.IndexByte(msg[8:len(msg)-1], '\x01') < 0 {
 		return msg[:len(msg)-1] + suffix + "\x01"
 	}
 
-	return strings.TrimLeft(msg+suffix, " ")
+	if msg == "" {
+		return strings.TrimLeft(suffix, " ")
+	}
+
+	return msg + suffix
 }
 
 // FormatLastOnline formats a Unix timestamp (seconds) as a human-readable

@@ -133,3 +133,103 @@ func TestFormatTableBoundsFallback(t *testing.T) {
 
 	assert.Equal(t, 1, editedCount, "oversized table raw fallback must not duplicate trailing suffix")
 }
+
+func TestScanBlockForDiffWithRepeatedTablesLinearTime(t *testing.T) {
+	for _, pattern := range []string{"- x\n|a|\n|-|\n", "---\n|a|\n|-|\n"} {
+		input := strings.Repeat(pattern, 5_000)
+
+		start := time.Now()
+
+		var lines []string
+
+		ProcessMessageText(input, ProcessMessageOpts{DisableEmoji: true}, func(line string) {
+			lines = append(lines, line)
+		})
+
+		elapsed := time.Since(start)
+
+		assert.NotEmpty(t, lines)
+		assert.Less(t, elapsed, 2*time.Second, "scanBlockForDiff must stay O(N) across repeated Markdown tables")
+	}
+
+	// Correctness: a table separates an unordered list item from a later '+' item.
+	var out []string
+
+	ProcessMessageText("- item 1\n| A | B |\n| - | - |\n+ item 2", ProcessMessageOpts{DisableEmoji: true, Unicode: true}, func(line string) {
+		out = append(out, line)
+	})
+
+	if len(out) == 0 {
+		t.Fatal("expected formatted output")
+	}
+
+	assert.Equal(t, "• item 1", out[0], "list item before a table must not be misclassified as diff")
+	assert.Equal(t, "• item 2", out[len(out)-1])
+}
+
+func TestParseCodeSpanDistinctRunLengthsLinearTime(t *testing.T) {
+	var sb strings.Builder
+
+	for runLen := 2; runLen <= 400; runLen++ {
+		sb.WriteString(strings.Repeat("`", runLen))
+		sb.WriteByte('a')
+	}
+
+	sb.WriteString(strings.Repeat("`a", 50_000))
+
+	input := sb.String()
+
+	start := time.Now()
+	got := FormatMarkdownAndEmojiWithOpts(input, ProcessMessageOpts{DisableEmoji: true})
+	elapsed := time.Since(start)
+
+	assert.NotEmpty(t, got)
+	assert.Less(t, elapsed, 2*time.Second, "parseCodeSpan must stay O(N) on distinct unmatched backtick lengths")
+
+	// Backtick matcher must preserve CommonMark backslash-escape semantics outside vs inside code spans.
+	opts := ProcessMessageOpts{DisableEmoji: true, InlineCodeChar: "`"}
+	assert.Equal(t, "``a`b`", FormatMarkdownAndEmojiWithOpts("``a\\`b`", opts))
+	assert.Equal(t, "``a`b\\\x11\x0f`c`", FormatMarkdownAndEmojiWithOpts("``a`b\\`c`", opts))
+}
+
+func TestLookupChromaLexerBoundsAndEviction(t *testing.T) {
+	t.Cleanup(func() {
+		chromaFallbackMu.Lock()
+		clear(chromaFallbackCache)
+		clear(chromaFallbackRing[:])
+
+		chromaFallbackNext = 0
+		chromaFallbackMu.Unlock()
+	})
+
+	// Oversized unknown fence tag must skip Chroma's glob scan immediately.
+	hugeTag := strings.Repeat("A", 10_000)
+
+	start := time.Now()
+	name, lexer, ok := lookupChromaLexer(hugeTag)
+	elapsed := time.Since(start)
+
+	assert.False(t, ok)
+	assert.Nil(t, lexer)
+	assert.Equal(t, hugeTag, name)
+	assert.Less(t, elapsed, 100*time.Millisecond)
+
+	// Inserting more than maxChromaFallbackCache unique unknown tags must evict and stay bounded.
+	for i := range maxChromaFallbackCache + 64 {
+		tag := "unknown_stage1a_tag_" + string(rune('a'+i%26)) + "_" + strings.Repeat("x", i%10) + "_" + string(rune('0'+(i/26)%10)) + string(rune('0'+i%10))
+		storeChromaFallbackCache(tag, chromaFallbackEntry{name: tag})
+	}
+
+	chromaFallbackMu.RLock()
+
+	cacheLen := len(chromaFallbackCache)
+
+	chromaFallbackMu.RUnlock()
+
+	assert.LessOrEqual(t, cacheLen, maxChromaFallbackCache, "chromaFallbackCache must remain bounded")
+
+	// Legitimate fallback extension still resolves after saturation/eviction.
+	_, l, resolved := lookupChromaLexer("YML")
+	assert.True(t, resolved)
+	assert.NotNil(t, l)
+}
