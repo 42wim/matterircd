@@ -1036,6 +1036,16 @@ func TestManagerCoalescedWaiterSurvivesPeerDisconnect(t *testing.T) {
 
 	cancel1()
 	<-w1Done
+
+	assert.Eventually(t, func() bool {
+		mgr.mu.Lock()
+		defer mgr.mu.Unlock()
+
+		ce := mgr.entries[coalTok]
+
+		return ce != nil && ce.inFlight != nil && ce.inFlight.waiters == 1
+	}, 2*time.Second, 5*time.Millisecond)
+
 	close(coalGo)
 
 	assert.Equal(t, http.StatusOK, <-w2Status)
@@ -1106,4 +1116,122 @@ func TestManagerConfigureStartsSweeperAndPrunesOversizedCachedPayloads(t *testin
 	st, _, _ = doTestRequest(t, http.MethodGet, mediaURL, nil)
 	assert.Equal(t, http.StatusRequestEntityTooLarge, st)
 	assert.Equal(t, int32(1), dlCalls.Load())
+}
+
+func TestApplyConfigSamePortTLSUpgradeWildcardConflictAndCloserCleanup(t *testing.T) {
+	assert.True(t, bindsMayConflict("127.0.0.1:8080", "127.0.0.1:8080", "127.0.0.1:8080"))
+	assert.True(t, bindsMayConflict("127.0.0.1:8080", "127.0.0.1:8080", "0.0.0.0:8080"))
+	assert.True(t, bindsMayConflict("127.0.0.1:8080", "127.0.0.1:8080", ":8080"))
+	assert.True(t, bindsMayConflict(":8080", "[::]:8080", "127.0.0.1:8080"))
+	assert.False(t, bindsMayConflict("127.0.0.1:8080", "127.0.0.1:8080", "127.0.0.1:8081"))
+	assert.False(t, bindsMayConflict("127.0.0.1:8080", "127.0.0.1:8080", "127.0.0.1:0"))
+	assert.False(t, bindsMayConflict("127.0.0.1:8080", "127.0.0.1:8080", "not-a-hostport"))
+
+	mgr := NewManager(nil)
+	defer mgr.Stop()
+
+	err := mgr.ApplyConfig(config.MediaConfig{
+		Enabled: true,
+		Bind:    "127.0.0.1:0",
+		TTL:     time.Hour,
+		MaxSize: 1024,
+	}, TLSFallback{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	origAddr := mgr.ListenAddr()
+
+	tok, _, ok := mgr.Register("tls-upgrade", bridge.MediaEntry{
+		Filename:    "upgraded.txt",
+		ContentType: "text/plain",
+		Download:    func(context.Context) ([]byte, error) { return []byte("tls-ok"), nil },
+	})
+	if !ok {
+		t.Fatal("expected Register to succeed")
+	}
+
+	// Same-port HTTP -> HTTPS upgrade rebinds cleanly while keeping tokens intact.
+	cert := generateSelfSignedCert(t)
+
+	var activeCloserCalls atomic.Int32
+
+	err = mgr.ApplyConfig(config.MediaConfig{
+		Enabled: true,
+		Bind:    origAddr,
+		TLS:     true,
+		TTL:     time.Hour,
+		MaxSize: 1024,
+	}, TLSFallback{
+		LoadCertFn: func(_, _ string) (func(*tls.ClientHelloInfo) (*tls.Certificate, error), func(), error) {
+			return func(*tls.ClientHelloInfo) (*tls.Certificate, error) { return &cert, nil },
+				func() { activeCloserCalls.Add(1) },
+				nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	assert.Equal(t, origAddr, mgr.ListenAddr())
+
+	httpsURL, ok := mgr.URL(tok)
+	assert.True(t, ok)
+	assert.True(t, strings.HasPrefix(httpsURL, "https://"))
+
+	httpsClient := &http.Client{
+		Transport: &http.Transport{
+			TLSClientConfig: &tls.Config{InsecureSkipVerify: true}, //nolint:gosec // self-signed test cert
+		},
+	}
+	defer httpsClient.CloseIdleConnections()
+
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, httpsURL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	resp, err := httpsClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	body, err := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	assert.Equal(t, http.StatusOK, resp.StatusCode)
+	assert.Equal(t, []byte("tls-ok"), body)
+
+	// Failed TLS reload onto an occupied port must close the newly loaded tlsCloser
+	// without disturbing the healthy HTTPS listener.
+	busyLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer busyLn.Close()
+
+	var failedCloserCalls atomic.Int32
+
+	err = mgr.ApplyConfig(config.MediaConfig{
+		Enabled: true,
+		Bind:    busyLn.Addr().String(),
+		TLS:     true,
+	}, TLSFallback{
+		LoadCertFn: func(_, _ string) (func(*tls.ClientHelloInfo) (*tls.Certificate, error), func(), error) {
+			return func(*tls.ClientHelloInfo) (*tls.Certificate, error) { return &cert, nil },
+				func() { failedCloserCalls.Add(1) },
+				nil
+		},
+	})
+	if err == nil {
+		t.Fatal("expected occupied-port TLS reload to fail")
+	}
+
+	assert.Equal(t, int32(1), failedCloserCalls.Load())
+	assert.Zero(t, activeCloserCalls.Load())
+	assert.Equal(t, origAddr, mgr.ListenAddr())
 }

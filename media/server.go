@@ -82,12 +82,11 @@ func (m *Manager) ApplyConfig(mc config.MediaConfig, tlsFallback TLSFallback) er
 		return err
 	}
 
-	sameFixedBind := m.srv != nil && (m.srvCfg.bind == listenCfg.bind || m.listenAdr == listenCfg.bind) && !isEphemeralBind(listenCfg.bind)
-	if !sameFixedBind {
-		return m.applyNewBindLocked(mc, listenCfg, tlsCfg, tlsCloser)
+	if m.srv != nil && bindsMayConflict(m.srvCfg.bind, m.listenAdr, listenCfg.bind) {
+		return m.applySameBindLocked(mc, listenCfg, tlsCfg, tlsCloser)
 	}
 
-	return m.applySameBindLocked(mc, listenCfg, tlsCfg, tlsCloser)
+	return m.applyNewBindLocked(mc, listenCfg, tlsCfg, tlsCloser)
 }
 
 func (m *Manager) applyNewBindLocked(
@@ -354,10 +353,32 @@ func resolveListenConfig(mc config.MediaConfig, fallback TLSFallback) serverList
 	return cfg
 }
 
-func isEphemeralBind(bind string) bool {
-	_, port, err := net.SplitHostPort(bind)
+func isWildcardHost(host string) bool {
+	return host == "" || host == "0.0.0.0" || host == "::"
+}
 
-	return err == nil && port == "0"
+func bindsMayConflict(oldBind, oldActual, newBind string) bool {
+	newHost, newPort, err := net.SplitHostPort(newBind)
+	if err != nil || newPort == "" || newPort == "0" {
+		return false
+	}
+
+	if oldBind == newBind || oldActual == newBind {
+		return true
+	}
+
+	for _, prev := range []string{oldActual, oldBind} {
+		oldHost, oldPort, prevErr := net.SplitHostPort(prev)
+		if prevErr != nil || oldPort != newPort {
+			continue
+		}
+
+		if oldHost == newHost || isWildcardHost(oldHost) || isWildcardHost(newHost) {
+			return true
+		}
+	}
+
+	return false
 }
 
 func prepareMediaTLS(
