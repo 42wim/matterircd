@@ -69,6 +69,8 @@ type Manager struct {
 
 	srvMu     sync.Mutex
 	srv       *http.Server
+	ln        net.Listener
+	serveDone chan struct{}
 	srvCfg    serverListenConfig
 	tlsCloser func()
 	listenAdr string

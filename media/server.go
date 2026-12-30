@@ -187,7 +187,11 @@ func (m *Manager) startServerLocked(
 		MaxHeaderBytes:    httpMaxHeaderBytes,
 	}
 
+	serveDone := make(chan struct{})
+
 	m.srv = srv
+	m.ln = ln
+	m.serveDone = serveDone
 	m.srvCfg = listenCfg
 	m.tlsCloser = tlsCloser
 	m.listenAdr = actualAddr
@@ -201,12 +205,15 @@ func (m *Manager) startServerLocked(
 		m.logger.Infof("enabling media server: starting %s server on %s", proto, actualAddr)
 	}
 
-	go func(s *http.Server, l net.Listener) {
+	go func(s *http.Server, l net.Listener, done chan struct{}) {
 		serveErr := s.Serve(l)
+
+		close(done)
+
 		if serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
 			m.handleUnexpectedServeExit(s, serveErr)
 		}
-	}(srv, ln)
+	}(srv, ln, serveDone)
 }
 
 func (m *Manager) handleUnexpectedServeExit(s *http.Server, serveErr error) {
@@ -222,6 +229,8 @@ func (m *Manager) handleUnexpectedServeExit(s *http.Server, serveErr error) {
 	}
 
 	m.srv = nil
+	m.ln = nil
+	m.serveDone = nil
 	m.listenAdr = ""
 
 	if m.tlsCloser != nil {
@@ -260,6 +269,16 @@ func (m *Manager) stopListenerOnlyLocked() {
 		}
 
 		m.srv = nil
+	}
+
+	if m.ln != nil {
+		_ = m.ln.Close()
+		m.ln = nil
+	}
+
+	if m.serveDone != nil {
+		<-m.serveDone
+		m.serveDone = nil
 	}
 
 	if m.tlsCloser != nil {
