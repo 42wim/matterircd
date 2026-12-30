@@ -179,6 +179,19 @@ func (f signalRoundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) 
 	return f(r)
 }
 
+type signalCloseIdleRoundTripper struct {
+	base   http.RoundTripper
+	closed int
+}
+
+func (rt *signalCloseIdleRoundTripper) RoundTrip(r *http.Request) (*http.Response, error) {
+	return rt.base.RoundTrip(r)
+}
+
+func (rt *signalCloseIdleRoundTripper) CloseIdleConnections() {
+	rt.closed++
+}
+
 type signalCountingBody struct {
 	data  []byte
 	pos   int
@@ -199,7 +212,15 @@ func (b *signalCountingBody) Read(p []byte) (int, error) {
 
 func (b *signalCountingBody) Close() error { return nil }
 
-func TestDownloadAttachmentMaxBytesAndLimitTransport(t *testing.T) {
+type signalDummyRWC struct {
+	signalCountingBody
+}
+
+func (d *signalDummyRWC) Write(p []byte) (int, error) {
+	return len(p), nil
+}
+
+func TestDownloadAttachmentMaxBytes(t *testing.T) {
 	key := sampleSignalAttachmentKey()
 	post := dataMessageToChatMessage(&signalpb.DataMessage{
 		Timestamp: new(uint64(1712345678902)),
@@ -244,80 +265,147 @@ func TestDownloadAttachmentMaxBytesAndLimitTransport(t *testing.T) {
 	if err != nil || len(got) != 200 {
 		t.Fatalf("exact limit: len=%d err=%v", len(got), err)
 	}
+}
 
-	// Transport enforces Content-Length before reading body bytes.
-	clBody := &signalCountingBody{data: bytes.Repeat([]byte("A"), 5000)}
-	tr := &signalAttachmentLimitTransport{
+func newSignalTestLimitTransport(status int, contentLength int64, body io.ReadCloser) *signalAttachmentLimitTransport {
+	return &signalAttachmentLimitTransport{
 		base: signalRoundTripFunc(func(_ *http.Request) (*http.Response, error) {
 			return &http.Response{
-				StatusCode:    http.StatusOK,
-				ContentLength: int64(len(clBody.data)),
-				Body:          clBody,
+				StatusCode:    status,
+				ContentLength: contentLength,
+				Body:          body,
 			}, nil
 		}),
 	}
+}
 
+func TestSignalAttachmentLimitTransportContentLengthOverflow(t *testing.T) {
+	for _, status := range []int{http.StatusOK, http.StatusBadRequest} {
+		clBody := &signalCountingBody{data: bytes.Repeat([]byte("A"), 5000)}
+		tr := newSignalTestLimitTransport(status, int64(len(clBody.data)), clBody)
+		guard := &attachmentSizeGuard{wireLimit: 1024}
+		req, _ := http.NewRequestWithContext(
+			context.WithValue(context.Background(), attachmentSizeGuardKey{}, guard),
+			http.MethodGet,
+			"https://cdn.signal.org/attachments/1",
+			nil,
+		)
+
+		resp, err := tr.RoundTrip(req)
+		if resp != nil {
+			_ = resp.Body.Close()
+		}
+
+		if !errors.Is(err, ErrAttachmentTooLarge) || !guard.exceeded.Load() || clBody.reads != 0 {
+			t.Fatalf("status=%d Content-Length check failed: err=%v exceeded=%v reads=%d", status, err, guard.exceeded.Load(), clBody.reads)
+		}
+	}
+}
+
+func TestSignalAttachmentLimitTransportChunkedOverflow(t *testing.T) {
+	chunkBody := &signalCountingBody{data: bytes.Repeat([]byte("B"), 4096)}
+	tr := newSignalTestLimitTransport(http.StatusOK, -1, chunkBody)
 	guard := &attachmentSizeGuard{wireLimit: 1024}
-	req, _ := http.NewRequestWithContext(context.WithValue(context.Background(), attachmentSizeGuardKey{}, guard), http.MethodGet, "https://cdn.signal.org/attachments/1", nil)
+	req, _ := http.NewRequestWithContext(
+		context.WithValue(context.Background(), attachmentSizeGuardKey{}, guard),
+		http.MethodGet,
+		"https://cdn.signal.org/attachments/2",
+		nil,
+	)
 
 	resp, err := tr.RoundTrip(req)
-	if resp != nil {
-		_ = resp.Body.Close()
-	}
-
-	if !errors.Is(err, ErrAttachmentTooLarge) || !guard.exceeded.Load() || clBody.reads != 0 {
-		t.Fatalf("Content-Length check failed: err=%v exceeded=%v reads=%d", err, guard.exceeded.Load(), clBody.reads)
-	}
-
-	// Chunked body exceeding wireLimit aborts at wireLimit+1.
-	chunkBody := &signalCountingBody{data: bytes.Repeat([]byte("B"), 4096)}
-	trChunk := &signalAttachmentLimitTransport{
-		base: signalRoundTripFunc(func(_ *http.Request) (*http.Response, error) {
-			return &http.Response{
-				StatusCode:    http.StatusOK,
-				ContentLength: -1,
-				Body:          chunkBody,
-			}, nil
-		}),
-	}
-
-	guardChunk := &attachmentSizeGuard{wireLimit: 1024}
-	reqChunk, _ := http.NewRequestWithContext(context.WithValue(context.Background(), attachmentSizeGuardKey{}, guardChunk), http.MethodGet, "https://cdn.signal.org/attachments/2", nil)
-
-	respChunk, err := trChunk.RoundTrip(reqChunk)
 	if err != nil {
 		t.Fatalf("chunked RoundTrip unexpected error: %v", err)
 	}
-	defer respChunk.Body.Close()
+	defer resp.Body.Close()
 
-	_, err = io.ReadAll(respChunk.Body)
-	if !errors.Is(err, ErrAttachmentTooLarge) || !guardChunk.exceeded.Load() || chunkBody.pos > 1025 {
-		t.Fatalf("chunked limit failed: err=%v exceeded=%v readPos=%d", err, guardChunk.exceeded.Load(), chunkBody.pos)
+	_, err = io.ReadAll(resp.Body)
+	if !errors.Is(err, ErrAttachmentTooLarge) || !guard.exceeded.Load() || chunkBody.pos > 1025 {
+		t.Fatalf("chunked limit failed: err=%v exceeded=%v readPos=%d", err, guard.exceeded.Load(), chunkBody.pos)
 	}
 
-	// Exact-limit chunked body reads cleanly to EOF.
+	readsAfterTrip := chunkBody.reads
+
+	var buf [8]byte
+
+	_, err = resp.Body.Read(buf[:])
+	if !errors.Is(err, ErrAttachmentTooLarge) || chunkBody.reads != readsAfterTrip {
+		t.Fatalf("repeat read after overflow: err=%v reads=%d want=%d", err, chunkBody.reads, readsAfterTrip)
+	}
+}
+
+func TestSignalAttachmentLimitTransportExactChunked(t *testing.T) {
 	exactBody := &signalCountingBody{data: bytes.Repeat([]byte("C"), 1024)}
-	trExact := &signalAttachmentLimitTransport{
-		base: signalRoundTripFunc(func(_ *http.Request) (*http.Response, error) {
+	tr := newSignalTestLimitTransport(http.StatusOK, -1, exactBody)
+	guard := &attachmentSizeGuard{wireLimit: 1024}
+	req, _ := http.NewRequestWithContext(
+		context.WithValue(context.Background(), attachmentSizeGuardKey{}, guard),
+		http.MethodGet,
+		"https://cdn.signal.org/attachments/3",
+		nil,
+	)
+
+	resp, err := tr.RoundTrip(req)
+	if err != nil {
+		t.Fatalf("exact RoundTrip unexpected error: %v", err)
+	}
+	defer resp.Body.Close()
+
+	got, err := io.ReadAll(resp.Body)
+	if err != nil || len(got) != 1024 || guard.exceeded.Load() {
+		t.Fatalf("exact chunked read failed: len=%d err=%v exceeded=%v", len(got), err, guard.exceeded.Load())
+	}
+}
+
+func TestSignalAttachmentLimitTransportPassthroughAndCloseIdle(t *testing.T) {
+	wsBody := &signalDummyRWC{}
+	closeRT := &signalCloseIdleRoundTripper{
+		base: signalRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+			if r.Method == http.MethodPost {
+				return &http.Response{
+					StatusCode:    http.StatusOK,
+					ContentLength: 8192,
+					Body:          &signalCountingBody{data: bytes.Repeat([]byte("P"), 8192)},
+				}, nil
+			}
+
 			return &http.Response{
-				StatusCode:    http.StatusOK,
+				StatusCode:    http.StatusSwitchingProtocols,
 				ContentLength: -1,
-				Body:          exactBody,
+				Body:          wsBody,
 			}, nil
 		}),
 	}
 
-	guardExact := &attachmentSizeGuard{wireLimit: 1024}
-	reqExact, _ := http.NewRequestWithContext(context.WithValue(context.Background(), attachmentSizeGuardKey{}, guardExact), http.MethodGet, "https://cdn.signal.org/attachments/3", nil)
+	tr := &signalAttachmentLimitTransport{base: closeRT}
+	guard := &attachmentSizeGuard{wireLimit: 1024}
+	ctx := context.WithValue(context.Background(), attachmentSizeGuardKey{}, guard)
 
-	respExact, err := trExact.RoundTrip(reqExact)
-	if err != nil {
-		t.Fatalf("exact RoundTrip unexpected error: %v", err)
+	postReq, _ := http.NewRequestWithContext(ctx, http.MethodPost, "https://cdn.signal.org/upload", nil)
+
+	postResp, err := tr.RoundTrip(postReq)
+	if err != nil || postResp == nil {
+		t.Fatalf("POST passthrough failed: resp=%v err=%v", postResp, err)
 	}
-	defer respExact.Body.Close()
 
-	gotExact, err := io.ReadAll(respExact.Body)
-	if err != nil || len(gotExact) != 1024 || guardExact.exceeded.Load() {
-		t.Fatalf("exact chunked read failed: len=%d err=%v exceeded=%v", len(gotExact), err, guardExact.exceeded.Load())
+	_ = postResp.Body.Close()
+
+	wsReq, _ := http.NewRequestWithContext(ctx, http.MethodGet, "https://chat.signal.org/v1/websocket/", nil)
+
+	wsResp, err := tr.RoundTrip(wsReq)
+	if err != nil || wsResp == nil {
+		t.Fatalf("101 passthrough failed: resp=%v err=%v", wsResp, err)
+	}
+
+	defer wsResp.Body.Close()
+
+	if _, ok := wsResp.Body.(io.ReadWriteCloser); !ok {
+		t.Fatalf("expected 101 response body to remain io.ReadWriteCloser, got %T", wsResp.Body)
+	}
+
+	tr.CloseIdleConnections()
+
+	if closeRT.closed != 1 {
+		t.Fatalf("expected CloseIdleConnections forwarded once, got %d", closeRT.closed)
 	}
 }

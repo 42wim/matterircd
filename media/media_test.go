@@ -1305,3 +1305,77 @@ func TestManagerPropagatesMaxAttachmentBytesAndCachesTooLargeUntilRaised(t *test
 	assert.Equal(t, int64(500), seenMax.Load())
 	assert.Equal(t, int32(2), calls.Load())
 }
+
+func TestManagerInFlightMaxSizeRaiseDoesNotPoisonOversizedHint(t *testing.T) {
+	mgr := NewManager(nil)
+	defer mgr.Stop()
+
+	ts := httptest.NewServer(mgr)
+	defer ts.Close()
+
+	mgr.Configure(config.MediaConfig{
+		Enabled:         true,
+		BaseURL:         ts.URL,
+		TTL:             time.Hour,
+		MaxSize:         100,
+		MaxCacheEntries: 10,
+		MaxCacheBytes:   2048,
+	})
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+
+	var calls atomic.Int32
+
+	_, mediaURL, ok := mgr.Register("matrix-inflight", bridge.MediaEntry{
+		Filename:    "inflight.bin",
+		ContentType: "application/octet-stream",
+		Size:        0,
+		Download: func(ctx context.Context) ([]byte, error) {
+			n := calls.Add(1)
+			if n == 1 {
+				close(started)
+				<-release
+			}
+
+			maxBytes := bridge.MaxAttachmentBytes(ctx)
+			if maxBytes > 0 && maxBytes < 250 {
+				return nil, bridge.ErrAttachmentTooLarge
+			}
+
+			return bytes.Repeat([]byte("R"), 250), nil
+		},
+	})
+	if !ok {
+		t.Fatal("expected Register to succeed")
+	}
+
+	firstStatus := make(chan int, 1)
+
+	go func() {
+		st, _, _ := doTestRequest(t, http.MethodGet, mediaURL, nil)
+		firstStatus <- st
+	}()
+
+	<-started
+
+	// Raise MaxSize while the first download (started with MaxSize=100) is still in flight.
+	mgr.Configure(config.MediaConfig{
+		Enabled:         true,
+		BaseURL:         ts.URL,
+		TTL:             time.Hour,
+		MaxSize:         500,
+		MaxCacheEntries: 10,
+		MaxCacheBytes:   2048,
+	})
+
+	close(release)
+
+	assert.Equal(t, http.StatusRequestEntityTooLarge, <-firstStatus)
+
+	// Next request under raised MaxSize=500 must NOT be poisoned by oversizedHint(500).
+	st2, _, body := doTestRequest(t, http.MethodGet, mediaURL, nil)
+	assert.Equal(t, http.StatusOK, st2)
+	assert.Len(t, body, 250)
+	assert.Equal(t, int32(2), calls.Load())
+}

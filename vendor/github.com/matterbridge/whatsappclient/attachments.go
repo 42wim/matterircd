@@ -37,6 +37,12 @@ type whatsappAttachmentLimitTransport struct {
 	base http.RoundTripper
 }
 
+func (t *whatsappAttachmentLimitTransport) CloseIdleConnections() {
+	if c, ok := t.base.(interface{ CloseIdleConnections() }); ok {
+		c.CloseIdleConnections()
+	}
+}
+
 func newMediaHTTPClient() *http.Client {
 	if base, ok := http.DefaultTransport.(*http.Transport); ok {
 		return &http.Client{
@@ -47,6 +53,10 @@ func newMediaHTTPClient() *http.Client {
 	return &http.Client{
 		Transport: &whatsappAttachmentLimitTransport{base: http.DefaultTransport},
 	}
+}
+
+func errAttachmentTooLargeCanceled() error {
+	return errors.Join(ErrAttachmentTooLarge, context.Canceled)
 }
 
 func (t *whatsappAttachmentLimitTransport) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -71,9 +81,10 @@ func (t *whatsappAttachmentLimitTransport) RoundTrip(req *http.Request) (*http.R
 
 	if resp.ContentLength > guard.wireLimit {
 		guard.trip()
+
 		_ = resp.Body.Close()
 
-		return nil, ErrAttachmentTooLarge
+		return nil, errAttachmentTooLargeCanceled()
 	}
 
 	resp.Body = &whatsappLimitedReadCloser{
@@ -97,13 +108,17 @@ func (l *whatsappLimitedReadCloser) Read(p []byte) (int, error) {
 	}
 
 	if l.remaining <= 0 {
+		if l.guard.exceeded.Load() {
+			return 0, errAttachmentTooLargeCanceled()
+		}
+
 		var probe [1]byte
 
 		n, err := l.rc.Read(probe[:])
 		if n > 0 {
 			l.guard.trip()
 
-			return 0, ErrAttachmentTooLarge
+			return 0, errAttachmentTooLargeCanceled()
 		}
 
 		return 0, err
@@ -180,6 +195,52 @@ func (c *Client) DownloadAttachment(ctx context.Context, att Attachment) ([]byte
 	return c.DownloadAttachmentMaxBytes(ctx, att, 0)
 }
 
+func bindSessionDownloadContext(ctx, sessionCtx context.Context) (context.Context, func()) {
+	if sessionCtx == nil {
+		return ctx, func() {}
+	}
+
+	dlCtx, cancel := context.WithCancel(ctx)
+	// Propagate session logout cancellation from c.Ctx onto the caller's context.
+	stop := context.AfterFunc(sessionCtx, cancel)
+
+	return dlCtx, func() {
+		stop()
+		cancel()
+	}
+}
+
+func withAttachmentSizeGuard(ctx context.Context, maxBytes int64) (context.Context, *attachmentSizeGuard, context.CancelFunc) {
+	if maxBytes <= 0 {
+		return ctx, nil, func() {}
+	}
+
+	dlCtx, dlCancel := context.WithCancel(ctx)
+	guard := &attachmentSizeGuard{
+		wireLimit: whatsappEncryptedWireLimit(maxBytes),
+		cancel:    dlCancel,
+	}
+
+	return context.WithValue(dlCtx, attachmentSizeGuardKey{}, guard), guard, dlCancel
+}
+
+func downloadWhatsAppHandle(
+	ctx context.Context,
+	wa *whatsmeow.Client,
+	dlFn func(context.Context, whatsmeow.DownloadableMessage) ([]byte, error),
+	handle *downloadableHandle,
+) ([]byte, error) {
+	if dlFn != nil {
+		return dlFn(ctx, handle)
+	}
+
+	if wa == nil {
+		return nil, errors.New("whatsappclient: client not logged in")
+	}
+
+	return wa.Download(ctx, handle)
+}
+
 // DownloadAttachmentMaxBytes downloads and decrypts the given WhatsApp media
 // attachment, aborting before buffering oversized payloads when maxBytes > 0.
 func (c *Client) DownloadAttachmentMaxBytes(ctx context.Context, att Attachment, maxBytes int64) ([]byte, error) {
@@ -202,46 +263,13 @@ func (c *Client) DownloadAttachmentMaxBytes(ctx context.Context, att Attachment,
 		return nil, errors.New("whatsappclient: client is logged out")
 	}
 
-	if sessionCtx != nil {
-		var cancel context.CancelFunc
+	ctx, stop := bindSessionDownloadContext(ctx, sessionCtx)
+	defer stop()
 
-		ctx, cancel = context.WithCancel(ctx)
-		defer cancel()
+	ctx, guard, dlCancel := withAttachmentSizeGuard(ctx, maxBytes)
+	defer dlCancel()
 
-		// Propagate session logout cancellation from c.Ctx onto the caller's context.
-		stop := context.AfterFunc(sessionCtx, cancel) //nolint:contextcheck
-		defer stop()
-	}
-
-	var guard *attachmentSizeGuard
-	if maxBytes > 0 {
-		var dlCancel context.CancelFunc
-
-		ctx, dlCancel = context.WithCancel(ctx)
-		defer dlCancel()
-
-		guard = &attachmentSizeGuard{
-			wireLimit: whatsappEncryptedWireLimit(maxBytes),
-			cancel:    dlCancel,
-		}
-		ctx = context.WithValue(ctx, attachmentSizeGuardKey{}, guard)
-	}
-
-	var (
-		data []byte
-		err  error
-	)
-
-	if dlFn != nil {
-		data, err = dlFn(ctx, att.ref.handle)
-	} else {
-		if wa == nil {
-			return nil, errors.New("whatsappclient: client not logged in")
-		}
-
-		data, err = wa.Download(ctx, att.ref.handle)
-	}
-
+	data, err := downloadWhatsAppHandle(ctx, wa, dlFn, att.ref.handle)
 	if (guard != nil && guard.exceeded.Load()) || errors.Is(err, ErrAttachmentTooLarge) {
 		return nil, ErrAttachmentTooLarge
 	}

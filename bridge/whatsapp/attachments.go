@@ -69,20 +69,26 @@ func (w *WhatsApp) downloadAttachmentHandle(ctx context.Context, att whatsappcli
 	dlCtx, stop := w.bindBridgeContext(ctx)
 	defer stop()
 
-	if w.downloadAttachmentFn != nil {
-		return w.downloadAttachmentFn(dlCtx, att)
-	}
-
-	if w.wc == nil {
-		return nil, errors.New("whatsapp: not connected")
-	}
-
 	maxSize := bridge.MaxAttachmentBytes(dlCtx)
 	if maxSize <= 0 {
 		maxSize = w.maxMediaSize()
 	}
 
-	data, err := w.wc.DownloadAttachmentMaxBytes(dlCtx, att, maxSize)
+	var (
+		data []byte
+		err  error
+	)
+
+	if w.downloadAttachmentFn != nil {
+		data, err = w.downloadAttachmentFn(dlCtx, att)
+	} else {
+		if w.wc == nil {
+			return nil, errors.New("whatsapp: not connected")
+		}
+
+		data, err = w.wc.DownloadAttachmentMaxBytes(dlCtx, att, maxSize)
+	}
+
 	if errors.Is(err, whatsappclient.ErrAttachmentNotDownloadable) {
 		return nil, bridge.ErrAttachmentNotAvailable
 	}

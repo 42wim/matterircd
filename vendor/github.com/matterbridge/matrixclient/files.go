@@ -125,9 +125,9 @@ func (c *Client) downloadOnce(ctx context.Context, uri id.ContentURI, maxBytes i
 	}
 
 	if maxBytes > 0 {
-		limit := maxBytes + 1
-		if maxBytes == math.MaxInt64 {
-			limit = math.MaxInt64
+		limit := maxBytes
+		if limit < math.MaxInt64 {
+			limit++
 		}
 
 		data, readErr := io.ReadAll(io.LimitReader(resp.Body, limit))

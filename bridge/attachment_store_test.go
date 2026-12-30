@@ -509,6 +509,14 @@ func TestAttachmentStoreConcurrentRegisterAndPurge(t *testing.T) {
 }
 
 func TestAttachmentStorePropagatesMaxAttachmentBytesInContext(t *testing.T) {
+	if got := MaxAttachmentBytes(nil); got != 0 { //nolint:staticcheck // verify nil-context safety
+		t.Fatalf("MaxAttachmentBytes(nil) = %d, want 0", got)
+	}
+
+	if got := WithMaxAttachmentBytes(nil, 100); got != nil { //nolint:staticcheck // verify nil-context safety
+		t.Fatalf("WithMaxAttachmentBytes(nil, 100) = %v, want nil", got)
+	}
+
 	if got := MaxAttachmentBytes(context.Background()); got != 0 {
 		t.Fatalf("MaxAttachmentBytes(background) = %d, want 0", got)
 	}

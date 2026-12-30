@@ -14,6 +14,8 @@ import (
 
 	"go.mau.fi/mautrix-signal/pkg/signalmeow"
 	"go.mau.fi/mautrix-signal/pkg/signalmeow/protobuf/signalpb"
+
+	"github.com/sirupsen/logrus"
 )
 
 const (
@@ -34,6 +36,17 @@ type signalAttachmentLimitTransport struct {
 	base http.RoundTripper
 }
 
+func (t *signalAttachmentLimitTransport) CloseIdleConnections() {
+	if c, ok := t.base.(interface{ CloseIdleConnections() }); ok {
+		c.CloseIdleConnections()
+	}
+}
+
+func isGuardedSignalDownloadStatus(statusCode int) bool {
+	return (statusCode >= http.StatusOK && statusCode < http.StatusMultipleChoices) ||
+		statusCode == http.StatusBadRequest
+}
+
 func (t *signalAttachmentLimitTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	base := t.base
 	if base == nil {
@@ -45,7 +58,7 @@ func (t *signalAttachmentLimitTransport) RoundTrip(req *http.Request) (*http.Res
 		return resp, err
 	}
 
-	if req.Method != http.MethodGet || resp.StatusCode != http.StatusOK {
+	if req.Method != http.MethodGet || !isGuardedSignalDownloadStatus(resp.StatusCode) {
 		return resp, nil
 	}
 
@@ -56,6 +69,7 @@ func (t *signalAttachmentLimitTransport) RoundTrip(req *http.Request) (*http.Res
 
 	if resp.ContentLength > guard.wireLimit {
 		guard.exceeded.Store(true)
+
 		_ = resp.Body.Close()
 
 		return nil, ErrAttachmentTooLarge
@@ -82,6 +96,10 @@ func (l *signalLimitedReadCloser) Read(p []byte) (int, error) {
 	}
 
 	if l.remaining <= 0 {
+		if l.exceeded.Load() {
+			return 0, ErrAttachmentTooLarge
+		}
+
 		var probe [1]byte
 
 		n, err := l.rc.Read(probe[:])
@@ -180,6 +198,54 @@ func (c *Client) DownloadAttachment(ctx context.Context, att Attachment) ([]byte
 	return c.DownloadAttachmentMaxBytes(ctx, att, 0)
 }
 
+func bindSessionDownloadContext(ctx, sessionCtx context.Context) (context.Context, func()) {
+	if sessionCtx == nil {
+		return ctx, func() {}
+	}
+
+	dlCtx, cancel := context.WithCancel(ctx)
+	// Propagate session logout cancellation from c.Ctx onto the caller's context.
+	stop := context.AfterFunc(sessionCtx, cancel)
+
+	return dlCtx, func() {
+		stop()
+		cancel()
+	}
+}
+
+func withAttachmentSizeGuard(ctx context.Context, maxBytes int64) (context.Context, *attachmentSizeGuard) {
+	if maxBytes <= 0 {
+		return ctx, nil
+	}
+
+	guard := &attachmentSizeGuard{wireLimit: signalEncryptedWireLimit(maxBytes)}
+
+	return context.WithValue(ctx, attachmentSizeGuardKey{}, guard), guard
+}
+
+func downloadSignalPointer(
+	ctx context.Context,
+	sm *signalmeow.Client,
+	dlFn func(context.Context, *signalpb.AttachmentPointer) ([]byte, error),
+	apiLogger *logrus.Entry,
+	ptr *signalpb.AttachmentPointer,
+) ([]byte, error) {
+	if dlFn != nil {
+		return dlFn(ctx, ptr)
+	}
+
+	if sm == nil {
+		return nil, errors.New("signalclient: client not logged in")
+	}
+
+	if apiLogger != nil {
+		zlog := newZerologger(apiLogger)
+		ctx = zlog.WithContext(ctx)
+	}
+
+	return signalmeow.DownloadAttachmentWithPointer(ctx, ptr, nil, nil)
+}
+
 // DownloadAttachmentMaxBytes downloads and decrypts the given Signal attachment
 // from Signal's CDN, aborting before buffering oversized payloads when
 // maxBytes > 0.
@@ -204,43 +270,12 @@ func (c *Client) DownloadAttachmentMaxBytes(ctx context.Context, att Attachment,
 		return nil, errors.New("signalclient: client is logged out")
 	}
 
-	if sessionCtx != nil {
-		var cancel context.CancelFunc
+	ctx, stop := bindSessionDownloadContext(ctx, sessionCtx)
+	defer stop()
 
-		ctx, cancel = context.WithCancel(ctx)
-		defer cancel()
+	ctx, guard := withAttachmentSizeGuard(ctx, maxBytes)
 
-		// Propagate session logout cancellation from c.Ctx onto the caller's context.
-		stop := context.AfterFunc(sessionCtx, cancel) //nolint:contextcheck
-		defer stop()
-	}
-
-	var guard *attachmentSizeGuard
-	if maxBytes > 0 {
-		guard = &attachmentSizeGuard{wireLimit: signalEncryptedWireLimit(maxBytes)}
-		ctx = context.WithValue(ctx, attachmentSizeGuardKey{}, guard)
-	}
-
-	var (
-		data []byte
-		err  error
-	)
-
-	if dlFn != nil {
-		data, err = dlFn(ctx, att.ref.ptr)
-	} else {
-		if sm == nil {
-			return nil, errors.New("signalclient: client not logged in")
-		}
-
-		if apiLogger != nil {
-			zlog := newZerologger(apiLogger)
-			ctx = zlog.WithContext(ctx)
-		}
-
-		data, err = signalmeow.DownloadAttachmentWithPointer(ctx, att.ref.ptr, nil, nil)
-	}
-
+	data, err := downloadSignalPointer(ctx, sm, dlFn, apiLogger, att.ref.ptr)
 	if (guard != nil && guard.exceeded.Load()) || errors.Is(err, ErrAttachmentTooLarge) {
 		return nil, ErrAttachmentTooLarge
 	}

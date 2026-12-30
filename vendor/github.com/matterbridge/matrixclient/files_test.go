@@ -81,10 +81,14 @@ func TestDownloadMaxBytesContentLengthAndStreamingCap(t *testing.T) {
 		t.Fatalf("expected no retries on ErrAttachmentTooLarge, got %d hits", hits.Load())
 	}
 
-	// Chunked response exceeding maxBytes stops reading at maxBytes+1 and returns ErrAttachmentTooLarge.
+	// Chunked response exceeding maxBytes stops reading at maxBytes+1 and returns ErrAttachmentTooLarge without retrying.
 	_, err = c.DownloadMaxBytes(context.Background(), "mxc://example.org/big-chunked", 128)
 	if !errors.Is(err, ErrAttachmentTooLarge) {
 		t.Fatalf("chunked overflow: got %v, want ErrAttachmentTooLarge", err)
+	}
+
+	if hits.Load() != 2 {
+		t.Fatalf("expected no retries on chunked ErrAttachmentTooLarge, got %d hits", hits.Load())
 	}
 
 	// Exact-size payload succeeds.

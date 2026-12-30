@@ -1175,3 +1175,87 @@ func TestSignalAttachmentEditReusesTokenEmptySenderDeleteAndTighterHydrateExpiry
 		t.Fatalf("expected ErrAttachmentExpired honoring tighter meta.expiresAt, got %v", err)
 	}
 }
+
+func TestSignalAttachmentPreDownloadMaxSizePropagationAndTranslation(t *testing.T) {
+	s, sc := newTestSignalForAttachments(t, "[media]\nMaxSize = \"256B\"\n")
+	sc.CacheUser(&signalclient.User{ACI: "aci-alice", ProfileName: "Alice"})
+
+	mgr := media.NewManager(nil)
+	t.Cleanup(mgr.Stop)
+
+	ts := httptest.NewServer(mgr)
+	t.Cleanup(ts.Close)
+
+	mgr.Configure(config.MediaConfig{
+		Enabled:         true,
+		BaseURL:         ts.URL,
+		TTL:             time.Hour,
+		MaxSize:         256,
+		MaxCacheEntries: 16,
+		MaxCacheBytes:   4096,
+	})
+	s.SetMediaRegistrar(mgr)
+
+	var seenMax atomic.Int64
+
+	s.isAttachmentDownloadableFn = func(_ signalclient.Attachment) bool { return true }
+	s.downloadAttachmentFn = func(ctx context.Context, _ signalclient.Attachment) ([]byte, error) {
+		seenMax.Store(bridge.MaxAttachmentBytes(ctx))
+
+		return nil, signalclient.ErrAttachmentTooLarge
+	}
+
+	const (
+		convID = "grp-1"
+		ts1    = uint64(1700000099000)
+	)
+
+	s.dispatchClientMessage(&signalclient.Message{
+		Type: signalclient.EventPosted,
+		Post: &signalclient.ChatMessage{
+			Timestamp: ts1,
+			ConvID:    convID,
+			IsGroup:   true,
+			SenderACI: "aci-alice",
+			Attachments: []signalclient.Attachment{{
+				ID:          "cdn-spoof-zero",
+				Filename:    "spoofed.bin",
+				ContentType: "application/octet-stream",
+				Size:        0,
+			}},
+		},
+	})
+
+	evs := drainSignalEvents(s.eventChan)
+	if len(evs) != 1 {
+		t.Fatalf("expected 1 file event, got %d", len(evs))
+	}
+
+	fe, ok := evs[0].Data.(*bridge.FileEvent)
+	if !ok || len(fe.Files) != 1 {
+		t.Fatalf("expected FileEvent with 1 file, got %#v", evs[0].Data)
+	}
+
+	msgID := encodeSignalID(convID, "aci-alice", ts1)
+
+	_, _, err := s.DownloadAttachment(context.Background(), msgID, 0)
+	if !errors.Is(err, bridge.ErrAttachmentTooLarge) {
+		t.Fatalf("DownloadAttachment: got %v, want ErrAttachmentTooLarge", err)
+	}
+
+	assert.Equal(t, int64(256), seenMax.Load())
+
+	seenMax.Store(0)
+
+	st, _, _ := doSignalMediaGet(t, fe.Files[0].URL)
+	assert.Equal(t, http.StatusRequestEntityTooLarge, st)
+	assert.Equal(t, int64(256), seenMax.Load())
+
+	// Clearing the test hook exercises s.sc.DownloadAttachmentMaxBytes directly.
+	s.downloadAttachmentFn = nil
+
+	_, _, err = s.DownloadAttachment(context.Background(), msgID, 0)
+	if !errors.Is(err, bridge.ErrAttachmentNotAvailable) {
+		t.Fatalf("unhooked DownloadAttachmentMaxBytes: got %v, want ErrAttachmentNotAvailable", err)
+	}
+}

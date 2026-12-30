@@ -26,7 +26,7 @@ type maxAttachmentBytesKey struct{}
 // limit before buffering full payloads into memory. Non-positive values leave
 // ctx unchanged.
 func WithMaxAttachmentBytes(ctx context.Context, maxBytes int64) context.Context {
-	if maxBytes <= 0 {
+	if ctx == nil || maxBytes <= 0 {
 		return ctx
 	}
 

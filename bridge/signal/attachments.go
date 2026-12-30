@@ -72,20 +72,26 @@ func (s *Signal) downloadAttachmentHandle(ctx context.Context, att signalclient.
 	dlCtx, stop := s.bindBridgeContext(ctx)
 	defer stop()
 
-	if s.downloadAttachmentFn != nil {
-		return s.downloadAttachmentFn(dlCtx, att)
-	}
-
-	if s.sc == nil {
-		return nil, errors.New("signal: not connected")
-	}
-
 	maxSize := bridge.MaxAttachmentBytes(dlCtx)
 	if maxSize <= 0 {
 		maxSize = s.maxMediaSize()
 	}
 
-	data, err := s.sc.DownloadAttachmentMaxBytes(dlCtx, att, maxSize)
+	var (
+		data []byte
+		err  error
+	)
+
+	if s.downloadAttachmentFn != nil {
+		data, err = s.downloadAttachmentFn(dlCtx, att)
+	} else {
+		if s.sc == nil {
+			return nil, errors.New("signal: not connected")
+		}
+
+		data, err = s.sc.DownloadAttachmentMaxBytes(dlCtx, att, maxSize)
+	}
+
 	if errors.Is(err, signalclient.ErrAttachmentNotDownloadable) {
 		return nil, bridge.ErrAttachmentNotAvailable
 	}

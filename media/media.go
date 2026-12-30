@@ -33,6 +33,7 @@ const (
 type inFlightDownload struct {
 	done    chan struct{}
 	cancel  context.CancelFunc
+	maxSize int64
 	waiters int
 	data    []byte
 	err     error
@@ -707,8 +708,9 @@ func (m *Manager) startDownloadLocked(ce *cachedEntry) *inFlightDownload {
 	dlCtx = bridge.WithMaxAttachmentBytes(dlCtx, m.maxSize)
 
 	inflight := &inFlightDownload{
-		done:   make(chan struct{}),
-		cancel: cancel,
+		done:    make(chan struct{}),
+		cancel:  cancel,
+		maxSize: m.maxSize,
 	}
 	ce.inFlight = inflight
 
@@ -791,8 +793,8 @@ func (m *Manager) finishDownload(token string, ce *cachedEntry, inflight *inFlig
 	}
 
 	if err != nil {
-		if errors.Is(err, bridge.ErrAttachmentTooLarge) && ce.size <= m.maxSize {
-			ce.size = oversizedHint(m.maxSize)
+		if errors.Is(err, bridge.ErrAttachmentTooLarge) && inflight.maxSize > 0 && ce.size <= inflight.maxSize {
+			ce.size = oversizedHint(inflight.maxSize)
 		}
 
 		inflight.err = err
