@@ -128,12 +128,55 @@ func ExtensionForMIME(contentType string) string {
 		return ""
 	}
 
-	ext := strings.ToLower(strings.TrimSpace(exts[0]))
-	if !strings.HasPrefix(ext, ".") || len(ext) > 12 {
-		return ""
+	for _, raw := range exts {
+		ext := strings.ToLower(strings.TrimSpace(raw))
+		if isSafeMIMEExt(ext) {
+			return ext
+		}
 	}
 
-	return ext
+	return ""
+}
+
+func isSafeMIMEExt(ext string) bool {
+	if len(ext) < 2 || len(ext) > 12 || ext[0] != '.' {
+		return false
+	}
+
+	for i := 1; i < len(ext); i++ {
+		c := ext[i]
+		isLowerAlpha := c >= 'a' && c <= 'z'
+		isDigit := c >= '0' && c <= '9'
+
+		if !isLowerAlpha && !isDigit && c != '-' && c != '_' {
+			return false
+		}
+	}
+
+	return true
+}
+
+func splitSanitizedExt(name string) (string, string) {
+	ext := filepath.Ext(name)
+	if ext == "" || ext == "." || len(ext) > maxSanitizedExtLen || strings.ContainsRune(ext, ' ') {
+		return name, ""
+	}
+
+	return strings.TrimSuffix(name, ext), ext
+}
+
+func isWindowsReservedName(stem string) bool {
+	base, _, _ := strings.Cut(stem, ".")
+	base = strings.ToUpper(strings.TrimRight(base, " ."))
+
+	switch base {
+	case "CON", "PRN", "AUX", "NUL",
+		"COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+		"LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9":
+		return true
+	default:
+		return false
+	}
 }
 
 // SanitizeFilename returns a single-component, filesystem- and URL-safe filename,
@@ -158,17 +201,16 @@ func SanitizeFilename(name, contentType string) string {
 		return "attachment" + ext
 	}
 
-	ext := filepath.Ext(cleaned)
-	if len(ext) > maxSanitizedExtLen || strings.ContainsRune(ext, ' ') {
-		ext = ""
-	}
-
-	stem := strings.TrimSuffix(cleaned, ext)
+	stem, ext := splitSanitizedExt(cleaned)
 
 	if ext == "" {
 		if derived := ExtensionForMIME(contentType); derived != "" {
 			ext = derived
 		}
+	}
+
+	if isWindowsReservedName(stem) {
+		stem = "_" + stem
 	}
 
 	if len(stem)+len(ext) > maxSanitizedFilenameLen {
