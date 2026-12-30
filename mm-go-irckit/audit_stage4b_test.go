@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -1355,4 +1356,34 @@ func TestRecordSentIDsSkipsWhenSessionStale(t *testing.T) {
 
 	assert.True(t, brA.ctxCanceled.Load(), "expected GetDMChannelID context to cancel on session switch")
 	assert.Empty(t, u.lookupExactShortID("dm-stale", "msg-stale-a"), "stale recordSentIDs must not pollute new session shortIDs")
+}
+
+func TestWaitActiveSessionsTracksAndRespectsContext(t *testing.T) {
+	trackActiveSessionStart()
+
+	shortCtx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+
+	err := WaitActiveSessions(shortCtx)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		trackActiveSessionDone()
+		t.Fatalf("expected DeadlineExceeded while session active, got %v", err)
+	}
+
+	waitDone := make(chan error, 1)
+
+	go func() {
+		waitDone <- WaitActiveSessions(context.Background())
+	}()
+
+	trackActiveSessionDone()
+
+	select {
+	case err = <-waitDone:
+		if err != nil {
+			t.Fatalf("expected WaitActiveSessions to return nil after session done, got %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("WaitActiveSessions did not unblock after trackActiveSessionDone")
+	}
 }

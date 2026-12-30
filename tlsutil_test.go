@@ -10,12 +10,17 @@ import (
 	"math/big"
 	"os"
 	"path/filepath"
+	"strings"
+	"syscall"
 	"testing"
 	"time"
+
+	"github.com/sirupsen/logrus"
 )
 
-func TestKeypairReloaderLoadAndClose(t *testing.T) {
-	dir := t.TempDir()
+func writeTestSelfSignedKeypair(t *testing.T, dir string) (string, string) {
+	t.Helper()
+
 	certPath := filepath.Join(dir, "cert.pem")
 	keyPath := filepath.Join(dir, "key.pem")
 
@@ -54,6 +59,12 @@ func TestKeypairReloaderLoadAndClose(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	return certPath, keyPath
+}
+
+func TestKeypairReloaderLoadAndClose(t *testing.T) {
+	certPath, keyPath := writeTestSelfSignedKeypair(t, t.TempDir())
+
 	kpr, err := NewKeypairReloader(certPath, keyPath)
 	if err != nil {
 		t.Fatal(err)
@@ -85,7 +96,35 @@ func TestKeypairReloaderLoadAndClose(t *testing.T) {
 		t.Fatalf("expected previous cert preserved after failed reload, got (%v, %v)", keptCert, err)
 	}
 
-	// Close is safe and idempotent.
+	// SIGHUP logs through the structured logger when set, and Close waits for goroutine exit.
+	prevLogger := logger
+	logBuf := &syncBuffer{}
+
+	l := logrus.New()
+	l.SetFormatter(&logrus.TextFormatter{DisableQuote: true})
+	l.SetOutput(logBuf)
+	logger = logrus.NewEntry(l)
+
+	t.Cleanup(func() { logger = prevLogger })
+
+	kpr.sigCh <- syscall.SIGHUP
+
+	// Wait briefly for the SIGHUP loop to process the corrupt cert reload, then verify Close sync.
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) && !strings.Contains(logBuf.String(), "Keeping old TLS certificate") {
+		time.Sleep(5 * time.Millisecond)
+	}
+
 	kpr.Close()
 	kpr.Close()
+
+	select {
+	case <-kpr.doneCh:
+	default:
+		t.Fatal("expected Close() to wait until SIGHUP goroutine exited")
+	}
+
+	if !strings.Contains(logBuf.String(), "Received SIGHUP") || !strings.Contains(logBuf.String(), "Keeping old TLS certificate") {
+		t.Fatalf("expected structured TLS reload logs, got: %s", logBuf.String())
+	}
 }
