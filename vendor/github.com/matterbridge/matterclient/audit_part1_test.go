@@ -316,6 +316,91 @@ func TestLoginWsQuitLogoutAndMFAReconnect(t *testing.T) {
 	}
 }
 
+func TestCloseLocalPreservesLifecycleFlagsAcrossLoginAndReconnect(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusUnauthorized)
+	}))
+	t.Cleanup(srv.Close)
+
+	// CloseLocal clearing WsClient = nil must not allow a racing Login() to
+	// reset loggedOut or sessionExpired back to false.
+	c3 := newPart1TestClient(t, srv.URL)
+	c3.CloseLocal()
+
+	err := c3.Login(t.Context())
+	if err == nil {
+		t.Fatal("expected Login to fail after CloseLocal")
+	}
+
+	if !c3.loggedOut.Load() {
+		t.Fatal("expected Login after CloseLocal to preserve loggedOut=true")
+	}
+
+	c4 := newPart1TestClient(t, srv.URL)
+	c4.sessionExpired.Store(true)
+	c4.CloseLocal()
+
+	err = c4.Login(t.Context())
+	if !errors.Is(err, ErrAuthExpired) {
+		t.Fatalf("expected ErrAuthExpired after sessionExpired + CloseLocal, got %v", err)
+	}
+
+	if !c4.sessionExpired.Load() || !c4.loggedOut.Load() {
+		t.Fatalf("expected sessionExpired and loggedOut preserved, got expired=%v loggedOut=%v",
+			c4.sessionExpired.Load(), c4.loggedOut.Load())
+	}
+
+	// Reconnect racing with CloseLocal mid-Login when m.Ctx == nil exits promptly
+	// without entering the 10-second retry backoff.
+	var (
+		c5             *Client
+		loginAttempted atomic.Bool
+	)
+
+	midLoginSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set(model.HeaderVersionId, "11.7.7")
+		w.Header().Set("Content-Type", "application/json")
+
+		if strings.HasSuffix(r.URL.Path, "/users/logout") {
+			loginAttempted.Store(true)
+			c5.CloseLocal()
+
+			_, _ = w.Write([]byte(`{"status":"OK"}`))
+
+			return
+		}
+
+		w.WriteHeader(http.StatusUnauthorized)
+	}))
+	t.Cleanup(midLoginSrv.Close)
+
+	c5 = newPart1TestClient(t, midLoginSrv.URL)
+	c5.Ctx = nil
+
+	done := make(chan struct{})
+
+	go func() {
+		defer close(done)
+
+		c5.Reconnect(t.Context())
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Reconnect did not exit promptly after mid-Login CloseLocal with nil Ctx")
+	}
+
+	if !loginAttempted.Load() {
+		t.Fatal("expected Reconnect to enter Login before CloseLocal aborted it")
+	}
+
+	if !c5.loggedOut.Load() || !c5.isWsQuit() {
+		t.Fatalf("expected loggedOut=true and WsQuit=true after mid-Login CloseLocal, got loggedOut=%v wsQuit=%v",
+			c5.loggedOut.Load(), c5.isWsQuit())
+	}
+}
+
 func TestHandleUnauthorizedAfterRetryAndRatelimitCancel(t *testing.T) {
 	// 1. Token client receiving 401 on current > 0 must still trigger handleSessionExpired.
 	c := New("alice", "secret", "team1", "chat.example.com", "")

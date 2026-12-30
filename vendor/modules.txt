@@ -139,7 +139,7 @@ github.com/matterbridge/logrus-prefixed-formatter
 ## explicit; go 1.26.0
 github.com/matterbridge/matrixclient
 github.com/matterbridge/matrixclient/e2ee
-# github.com/matterbridge/matterclient v0.0.0-20261230035239-b27911549791
+# github.com/matterbridge/matterclient v0.0.0-20261230174927-883e2f4db365
 ## explicit; go 1.26.2
 github.com/matterbridge/matterclient
 # github.com/matterbridge/msteamsclient v0.0.0-20261229190255-55d1798305a9
