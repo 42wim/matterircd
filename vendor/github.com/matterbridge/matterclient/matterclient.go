@@ -1016,6 +1016,74 @@ func formatNegotiatedProto(p *string) string {
 	return *p
 }
 
+func cloneProbeHeaders(src map[string]string) map[string]string {
+	if len(src) == 0 {
+		return nil
+	}
+
+	dst := make(map[string]string, len(src))
+	for k, v := range src {
+		if strings.EqualFold(k, model.HeaderAuth) || strings.EqualFold(k, "Cookie") {
+			continue
+		}
+
+		dst[k] = v
+	}
+
+	if len(dst) == 0 {
+		return nil
+	}
+
+	return dst
+}
+
+func newProtoTrace(negotiatedProto *atomic.Pointer[string]) *httptrace.ClientTrace {
+	record := func(proto string) {
+		if proto != "" {
+			p := proto
+			negotiatedProto.Store(&p)
+		}
+	}
+
+	return &httptrace.ClientTrace{
+		TLSHandshakeDone: func(state tls.ConnectionState, err error) {
+			if err == nil {
+				record(state.NegotiatedProtocol)
+			}
+		},
+		GotConn: func(info httptrace.GotConnInfo) {
+			if negotiatedProto.Load() != nil {
+				return
+			}
+
+			if tc, ok := info.Conn.(interface{ ConnectionState() tls.ConnectionState }); ok {
+				record(tc.ConnectionState().NegotiatedProtocol)
+			}
+		},
+	}
+}
+
+func (m *Client) newServerAliveClient() (*model.Client4, func()) {
+	m.RLock()
+	sharedClient := m.Client
+	m.RUnlock()
+
+	if sharedClient != nil && sharedClient.HTTPClient != nil && sharedClient.HTTPClient.Transport != nil {
+		probeClient := model.NewAPIv4Client(sharedClient.URL)
+		probeClient.HTTPClient = &http.Client{
+			Transport: sharedClient.HTTPClient.Transport,
+			Timeout:   sharedClient.HTTPClient.Timeout,
+		}
+		probeClient.HTTPHeader = cloneProbeHeaders(sharedClient.HTTPHeader)
+
+		return probeClient, nil
+	}
+
+	probeClient := m.newAPIv4Client(false)
+
+	return probeClient, probeClient.HTTPClient.CloseIdleConnections
+}
+
 func (m *Client) serverAlive(ctx context.Context, b *backoff.Backoff) error {
 	if b != nil {
 		defer b.Reset()
@@ -1023,20 +1091,17 @@ func (m *Client) serverAlive(ctx context.Context, b *backoff.Backoff) error {
 
 	var negotiatedProto atomic.Pointer[string]
 
-	trace := &httptrace.ClientTrace{
-		TLSHandshakeDone: func(state tls.ConnectionState, err error) {
-			if err == nil && state.NegotiatedProtocol != "" {
-				proto := state.NegotiatedProtocol
-				negotiatedProto.Store(&proto)
-			}
-		},
-	}
-	traceCtx := httptrace.WithClientTrace(ctx, trace)
+	traceCtx := httptrace.WithClientTrace(ctx, newProtoTrace(&negotiatedProto))
 
-	// Probe with an unauthenticated ephemeral client so reconnects neither
-	// clear m.Client.AuthToken nor revoke an active MMAUTHTOKEN session.
-	probeClient := m.newAPIv4Client(false)
-	defer probeClient.HTTPClient.CloseIdleConnections()
+	// Probe with an unauthenticated ephemeral Client4 that shares only m.Client's
+	// HTTP Transport (with Jar: nil) when available so the TLS + HTTP/2 connection
+	// established here is reused immediately by the subsequent GetMe/Login request
+	// without mutating m.Client.AuthToken or sending Authorization/MMAUTHTOKEN
+	// cookies to /users/logout.
+	probeClient, cleanup := m.newServerAliveClient()
+	if cleanup != nil {
+		defer cleanup()
+	}
 
 	retryCount := 0
 
