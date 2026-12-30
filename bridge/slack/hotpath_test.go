@@ -2624,3 +2624,121 @@ func TestSlackPart2SortingListErrorsIDGuardsMentionsAndNoMutation(t *testing.T) 
 		t.Fatal("expected UpdateLastViewedUser to propagate MarkConversation error")
 	}
 }
+
+func TestSlackGetChannelIDAllowsDPrefixedChannelNames(t *testing.T) {
+	startMockSlackServer(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+
+		switch r.URL.Path {
+		case "/users.conversations", "/conversations.list":
+			_, _ = w.Write([]byte(`{"ok":true,"channels":[` +
+				`{"id":"C_DESIGN","name":"design2026","is_channel":true,"is_member":true},` +
+				`{"id":"C_DEVOPS","name":"devops123","is_channel":true,"is_member":true}` +
+				`]}`))
+		default:
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		}
+	})
+
+	sc := slackclient.New(slackclient.Credentials{Token: "mock-token"}) //nolint:gosec // mock token in test
+	sc.LazyPublicChannels = true
+
+	err := sc.Login()
+	if err != nil {
+		t.Fatalf("slackclient Login failed: %v", err)
+	}
+
+	t.Cleanup(func() {
+		_ = sc.Logout()
+	})
+
+	sc.SetDMChannelOpen("D12345678", "U_ALICE")
+
+	s, err := newTestSlackBridge(loadTestSlackConfig(t, "[slack]\n"), sc, make(chan *bridge.Event, 4))
+	if err != nil {
+		t.Fatalf("newTestSlackBridge: %v", err)
+	}
+
+	assert.Equal(t, "C_DESIGN", s.GetChannelID(t.Context(), "#design2026", ""))
+	assert.Equal(t, "C_DEVOPS", s.GetChannelID(t.Context(), "#devops123", ""))
+	assert.Empty(t, s.GetChannelID(t.Context(), "#D12345678", ""))
+}
+
+func TestSlackDeferredReconnectRefreshCancelsOnDisconnect(t *testing.T) {
+	origDeferred := slackReconnectDeferredRetry
+	slackReconnectDeferredRetry = 5 * time.Millisecond
+
+	t.Cleanup(func() {
+		slackReconnectDeferredRetry = origDeferred
+	})
+
+	var (
+		refreshEntered = make(chan struct{})
+		releaseRefresh = make(chan struct{})
+		once           sync.Once
+		onConnectCalls atomic.Int32
+	)
+
+	startMockSlackServer(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+
+		if r.URL.Path == "/users.conversations" || r.URL.Path == "/conversations.list" {
+			once.Do(func() {
+				close(refreshEntered)
+				<-releaseRefresh
+			})
+
+			_, _ = w.Write([]byte(`{"ok":true,"channels":[]}`))
+
+			return
+		}
+
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	})
+
+	sc := slackclient.New(slackclient.Credentials{Token: "mock-token"}) //nolint:gosec // mock token in test
+	sc.LazyPublicChannels = true
+
+	err := sc.Login()
+	if err != nil {
+		t.Fatalf("slackclient Login failed: %v", err)
+	}
+
+	t.Cleanup(func() {
+		_ = sc.Logout()
+	})
+
+	s, err := newTestSlackBridge(loadTestSlackConfig(t, "[slack]\n"), sc, make(chan *bridge.Event, 4))
+	if err != nil {
+		t.Fatalf("newTestSlackBridge: %v", err)
+	}
+
+	s.onConnect = func() {
+		onConnectCalls.Add(1)
+	}
+
+	startGen := s.reconnectRefreshGen.Load()
+	done := make(chan struct{})
+
+	go func() {
+		defer close(done)
+
+		s.runDeferredReconnectRefresh(t.Context(), startGen)
+	}()
+
+	<-refreshEntered
+
+	// A disconnect while RefreshConversationsContext is in flight bumps reconnectRefreshGen
+	// and sets wasDisconnected, so runDeferredReconnectRefresh must NOT trigger onConnect.
+	s.handleSlackDisconnected(&slack.DisconnectedEvent{Intentional: false, Cause: errors.New("ws dropped")})
+	close(releaseRefresh)
+	<-done
+
+	assert.Zero(t, onConnectCalls.Load())
+	assert.NotEqual(t, startGen, s.reconnectRefreshGen.Load())
+
+	// ConnectionError also bumps reconnectRefreshGen and suppresses deferred onConnect.
+	beforeGen := s.reconnectRefreshGen.Load()
+	s.handleSlackConnectionError(&slack.ConnectionErrorEvent{Attempt: 1, ErrorObj: errors.New("dial failed")})
+	assert.NotEqual(t, beforeGen, s.reconnectRefreshGen.Load())
+}

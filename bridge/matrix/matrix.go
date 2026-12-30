@@ -1791,16 +1791,7 @@ func (m *Matrix) ModifyPost(ctx context.Context, msgID, text string) error {
 	m.msgParentCache.Remove(targetID)
 
 	if text == "" {
-		err := m.mc.Delete(ctx, roomID, targetID)
-		if err == nil {
-			m.attachmentStore().RevokeMessage(targetID.String())
-
-			if m.msgLastSentCache != nil {
-				m.msgLastSentCache.Remove(targetID.String())
-			}
-		}
-
-		return err
+		return m.deletePost(ctx, roomID, targetID)
 	}
 
 	text = m.resolveOutboundMentions(text)
@@ -1819,6 +1810,29 @@ func (m *Matrix) ModifyPost(ctx context.Context, msgID, text string) error {
 	}
 
 	m.editMu.Unlock()
+
+	return nil
+}
+
+func (m *Matrix) deletePost(ctx context.Context, roomID id.RoomID, targetID id.EventID) error {
+	err := m.mc.Delete(ctx, roomID, targetID)
+	if err != nil {
+		return err
+	}
+
+	m.editMu.Lock()
+	m.msgTextCache.Remove(targetID)
+
+	if m.latestEditIDs != nil {
+		m.latestEditIDs.Remove(targetID)
+	}
+
+	m.editMu.Unlock()
+	m.attachmentStore().RevokeMessage(targetID.String())
+
+	if m.msgLastSentCache != nil {
+		m.msgLastSentCache.Remove(targetID.String())
+	}
 
 	return nil
 }

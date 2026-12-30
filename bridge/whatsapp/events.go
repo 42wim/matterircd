@@ -548,13 +548,38 @@ func (w *WhatsApp) emitReactionEvent(convID string, isGroup, isSelfNote bool, se
 	w.sendEvent(&bridge.Event{Type: "reaction_remove", Data: &rm})
 }
 
-func (w *WhatsApp) clampedMessageExpiry(eventType, msgID string, createAt int64, expiresIn uint32) time.Time {
-	expiresAt := computeMessageExpiry(createAt, expiresIn)
+func (w *WhatsApp) hasDownloadableAttachment(atts []whatsappclient.Attachment) bool {
+	return slices.ContainsFunc(atts, w.isAttachmentDownloadable)
+}
 
-	if eventType != eventPostDeleted && w.msgMetaCache != nil {
-		if existing, ok := w.msgMetaCache.Peek(msgID); ok {
+func (w *WhatsApp) hasRegisteredAttachments(msgID string) bool {
+	infos, err := w.attachmentStore().List(msgID)
+
+	return err == nil && len(infos) > 0
+}
+
+func (w *WhatsApp) shouldRegisterPostAttachments(eventType, msgID string, atts []whatsappclient.Attachment) bool {
+	if eventType == eventPostDeleted || len(atts) == 0 {
+		return false
+	}
+
+	return eventType != eventPostEdited || w.hasDownloadableAttachment(atts) || !w.hasRegisteredAttachments(msgID)
+}
+
+func (w *WhatsApp) clampedMessageExpiry(eventType, convID, msgID string, createAt int64, expiresIn uint32) time.Time {
+	expiresAt := computeMessageExpiry(createAt, expiresIn)
+	if eventType == eventPostDeleted {
+		return expiresAt
+	}
+
+	if w.msgMetaCache != nil {
+		if existing, ok := w.msgMetaCache.Peek(msgID); ok && !existing.expiresAt.IsZero() {
 			return minExpiry(existing.expiresAt, expiresAt)
 		}
+	}
+
+	if entry, ok := w.history.get(convID, msgID); ok {
+		return minExpiry(entry.expiresAt, expiresAt)
 	}
 
 	return expiresAt
@@ -577,14 +602,14 @@ func (w *WhatsApp) emitChatPost(post *whatsappclient.ChatMessage, eventType stri
 	}
 
 	createAt := normalizeTimestampMillis(post.Timestamp)
-	expiresAt := w.clampedMessageExpiry(eventType, msgID, createAt, post.ExpiresInSeconds)
+	expiresAt := w.clampedMessageExpiry(eventType, post.ConvID, msgID, createAt, post.ExpiresInSeconds)
 
 	var (
 		files    []*bridge.File
 		fallback []whatsappclient.Attachment
 	)
 
-	if eventType != eventPostDeleted && len(post.Attachments) > 0 {
+	if w.shouldRegisterPostAttachments(eventType, msgID, post.Attachments) {
 		files, fallback = w.registerAttachments(msgID, post.Attachments, expiresAt)
 	}
 

@@ -3,6 +3,7 @@ package whatsapp
 import (
 	"context"
 	"errors"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -2220,4 +2221,118 @@ func TestWhatsAppGetUserCount(t *testing.T) {
 
 	assert.Equal(t, initial+2, w.GetUserCount())
 	assert.Equal(t, len(wc.GetUsers()), w.GetUserCount())
+}
+
+func TestWhatsAppExpiryClampingAndCaptionEditAttachmentDefense(t *testing.T) {
+	w, wc := newTestWhatsApp(t)
+
+	const (
+		peerJID = "15550100999@s.whatsapp.net"
+		waID    = "WA-MEDIA-CAP-1"
+	)
+
+	wc.CacheUser(&whatsappclient.User{JID: peerJID, PushName: "Alice"})
+	w.rebuildNames()
+
+	msgID := encodeWhatsAppID(peerJID, waID)
+	now := time.Now().Truncate(time.Second)
+	tightExpiry := now.Add(45 * time.Second)
+
+	// 1. clampedMessageExpiry falls back to historyStore when msgMetaCache has evicted msgID.
+	w.history.add(peerJID, historyEntry{
+		event:     &bridge.Event{Type: "direct_message"},
+		msgID:     msgID,
+		waMsgID:   waID,
+		authorJID: peerJID,
+		createAt:  now.Add(-15 * time.Second).UnixMilli(),
+		expiresAt: tightExpiry,
+	})
+
+	clamped := w.clampedMessageExpiry(eventPostEdited, peerJID, msgID, now.UnixMilli(), 300)
+	assert.Equal(t, tightExpiry, clamped)
+
+	// 2. hydrateAttachmentFromCache clamps cached expiry with tighter meta.expiresAt
+	// so an already-expired disappearing attachment is never resurrected for cached TTL.
+	w.isAttachmentDownloadableFn = func(a whatsappclient.Attachment) bool {
+		return a.Filename != ""
+	}
+
+	origCached := &whatsappclient.ChatMessage{
+		ID:               waID,
+		ConvID:           peerJID,
+		SenderJID:        peerJID,
+		Timestamp:        now.UnixMilli(),
+		ExpiresInSeconds: 600,
+		Attachments: []whatsappclient.Attachment{
+			{Filename: "photo.jpg", ContentType: "image/jpeg", Size: 1234},
+		},
+	}
+
+	w.msgMetaCache.Add(msgID, msgMeta{
+		convID:    peerJID,
+		waMsgID:   waID,
+		authorJID: peerJID,
+		expiresAt: now.Add(-1 * time.Second),
+	})
+	w.getCachedMessageFn = func(_, _ string) *whatsappclient.ChatMessage {
+		return origCached
+	}
+
+	_, err := w.ListAttachments(t.Context(), msgID)
+	if !errors.Is(err, bridge.ErrAttachmentNotFound) {
+		t.Fatalf("expected ErrAttachmentNotFound for expired meta, got %v", err)
+	}
+
+	// 3. Defense-in-depth: caption edit carrying a non-downloadable stub when attachmentStore
+	// already holds downloadable media must NOT overwrite/revoke registered attachments or HTTP tokens.
+	mgr, _ := newWhatsAppTestMediaManager(t)
+	w.SetMediaRegistrar(mgr)
+	w.downloadAttachmentFn = func(_ context.Context, _ whatsappclient.Attachment) ([]byte, error) {
+		return []byte("jpeg-bytes"), nil
+	}
+
+	w.msgMetaCache.Add(msgID, msgMeta{
+		convID:    peerJID,
+		waMsgID:   waID,
+		authorJID: peerJID,
+		expiresAt: tightExpiry,
+	})
+
+	files, fallback := w.registerAttachments(msgID, origCached.Attachments, tightExpiry)
+	assert.Len(t, files, 1)
+	assert.Empty(t, fallback)
+
+	mediaURL := files[0].URL
+	assert.Contains(t, mediaURL, "http://")
+
+	beforeInfos, err := w.attachmentStore().List(msgID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	assert.Len(t, beforeInfos, 1)
+
+	w.emitChatPost(&whatsappclient.ChatMessage{
+		ID:        "WA-MEDIA-CAP-EDIT-1",
+		TargetID:  waID,
+		ConvID:    peerJID,
+		SenderJID: peerJID,
+		Timestamp: now.UnixMilli(),
+		Text:      "updated caption",
+		Attachments: []whatsappclient.Attachment{
+			{ContentType: "image/jpeg"}, // non-downloadable caption-edit stub (Filename == "")
+		},
+	}, eventPostEdited, false)
+
+	afterInfos, err := w.attachmentStore().List(msgID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	assert.Len(t, afterInfos, 1)
+	assert.Equal(t, beforeInfos[0].Filename, afterInfos[0].Filename)
+
+	status, _, body := doWhatsAppMediaGet(t, mediaURL)
+	assert.Equal(t, http.StatusOK, status)
+	assert.Equal(t, []byte("jpeg-bytes"), body)
 }

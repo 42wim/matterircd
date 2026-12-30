@@ -1857,3 +1857,125 @@ func TestMatrixReplyFallbackTrimHashChannelGetPostUncreatedDMQuoteAndModifyDelet
 
 	assert.False(t, m.msgLastSentCache.Contains("$ownDel"))
 }
+
+func TestMatrixRedactionInvalidatesLatestEditID(t *testing.T) {
+	const (
+		roomA  = id.RoomID("!roomRedEdit:example.org")
+		rootID = id.EventID("$rootEdited")
+		editID = id.EventID("$editOfRoot")
+		ownID  = id.EventID("$ownRootEdited")
+		ownEd  = id.EventID("$ownEditOfRoot")
+	)
+
+	var editFetchCalls atomic.Int32
+
+	syncPayload := map[string]any{
+		"next_batch": "s1",
+		"rooms": map[string]any{
+			"join": map[string]any{
+				string(roomA): map[string]any{
+					"state": map[string]any{
+						"events": []map[string]any{
+							{"type": "m.room.name", "state_key": "", "sender": "@alice:example.org", "content": map[string]any{"name": "roomRedEdit"}},
+							{"type": "m.room.member", "state_key": "@alice:example.org", "sender": "@alice:example.org", "content": map[string]any{"membership": "join", "displayname": "Alice"}},
+							{"type": "m.room.member", "state_key": "@bob:example.org", "sender": "@bob:example.org", "content": map[string]any{"membership": "join", "displayname": "Bob"}},
+						},
+					},
+				},
+			},
+		},
+	}
+
+	m, cleanup := newTestMatrixWithSync(t, syncPayload, func(w http.ResponseWriter, r *http.Request) bool {
+		switch {
+		case r.Method == http.MethodPut && strings.Contains(r.URL.Path, "/redact/"):
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"event_id":"$red1"}`))
+
+			return true
+		case strings.HasSuffix(r.URL.Path, "/event/"+string(editID)):
+			editFetchCalls.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"type":"m.room.message","event_id":"$editOfRoot","room_id":"!roomRedEdit:example.org","sender":"@bob:example.org","content":{"msgtype":"m.text","body":"* secret edited text","m.new_content":{"msgtype":"m.text","body":"secret edited text"}}}`))
+
+			return true
+		case strings.HasSuffix(r.URL.Path, "/event/"+string(rootID)):
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"type":"m.room.message","event_id":"$rootEdited","room_id":"!roomRedEdit:example.org","sender":"@bob:example.org","content":{},"unsigned":{"redacted_because":{"event_id":"$red2"}}}`))
+
+			return true
+		default:
+			return false
+		}
+	})
+	defer cleanup()
+
+	evCh := make(chan *bridge.Event, 8)
+	m.eventChan = evCh
+	m.ready.Store(true)
+	m.msgLastSentCache = mustNewLRU[string, string](t, 8)
+	m.editEventIDs = mustNewLRU[id.EventID, id.EventID](t, 8)
+	m.latestEditIDs = mustNewLRU[id.EventID, id.EventID](t, 8)
+
+	// 1. Track an edit on rootID, then redact rootID via sync event.
+	m.msgThreadRootCache.Add(rootID, rootID)
+	m.handleEdit(&matrixclient.Edit{
+		RoomID:   roomA,
+		EventID:  editID,
+		TargetID: rootID,
+		Sender:   "@bob:example.org",
+		Text:     "secret edited text",
+	}, false, "")
+	<-evCh // drain edit event
+
+	m.handleRedaction(&matrixclient.Redaction{
+		RoomID:   roomA,
+		TargetID: rootID,
+		Sender:   "@bob:example.org",
+	}, false, "")
+	<-evCh // drain post_deleted event
+
+	// latestEditIDs must be cleared so fetchEventWithBody does NOT resurrect edited text,
+	// while editEventIDs stays intact so redacting the edit event itself is suppressed.
+	_, hasLatest := m.latestEditIDs.Get(rootID)
+	assert.False(t, hasLatest)
+
+	_, stillTrackedEdit := m.editEventIDs.Get(editID)
+	assert.True(t, stillTrackedEdit)
+
+	_, body, err := m.fetchEventWithBody(t.Context(), roomA, rootID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	assert.Empty(t, body)
+	assert.Zero(t, editFetchCalls.Load())
+
+	// Redacting the edit event afterward must NOT emit a duplicate post_deleted event.
+	m.handleRedaction(&matrixclient.Redaction{
+		RoomID:   roomA,
+		TargetID: editID,
+		Sender:   "@bob:example.org",
+	}, false, "")
+	assert.Empty(t, evCh)
+
+	// 2. Own deletion via ModifyPost("", ...) immediately clears latestEditIDs and msgTextCache.
+	m.msgRoomCache.Add(ownID, roomA)
+	m.cacheText(ownID, "own edited secret")
+	m.editEventIDs.Add(ownEd, ownID)
+	m.latestEditIDs.Add(ownID, ownEd)
+
+	err = m.ModifyPost(t.Context(), ownID.String(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	_, hasOwnLatest := m.latestEditIDs.Get(ownID)
+	assert.False(t, hasOwnLatest)
+
+	_, hasOwnText := m.msgTextCache.Get(ownID)
+	assert.False(t, hasOwnText)
+
+	_, ownEditStillTracked := m.editEventIDs.Get(ownEd)
+	assert.True(t, ownEditStillTracked)
+}

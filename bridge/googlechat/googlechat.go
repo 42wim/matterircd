@@ -314,12 +314,12 @@ func (g *GoogleChat) flushAndCloseTokenWrites() {
 }
 
 func (g *GoogleChat) handleTokenUpdate(tokenFile string, state googlechatclient.TokenState) {
-	if g.loggedOut.Load() {
+	if g.loggedOut.Load() || g.authExpired.Load() {
 		return
 	}
 
 	g.tokenSaveMu.Lock()
-	if g.tokenWritesClosed || g.loggedOut.Load() {
+	if g.tokenWritesClosed || g.loggedOut.Load() || g.authExpired.Load() {
 		g.tokenSaveMu.Unlock()
 
 		return
@@ -376,7 +376,7 @@ func (g *GoogleChat) handleTokenUpdate(tokenFile string, state googlechatclient.
 
 func (g *GoogleChat) flushDebouncedTokenSave(gen uint64) {
 	g.tokenSaveMu.Lock()
-	if g.tokenWritesClosed || g.loggedOut.Load() || !g.hasPendingTokenState || g.tokenSaveGen != gen {
+	if g.tokenWritesClosed || g.loggedOut.Load() || g.authExpired.Load() || !g.hasPendingTokenState || g.tokenSaveGen != gen {
 		g.tokenSaveMu.Unlock()
 
 		return
@@ -630,6 +630,7 @@ func (g *GoogleChat) prepareWsDisconnect(err error) (bool, bool, error) {
 		g.storeAuthExpiredErr(wrapped)
 		g.authExpired.Store(true)
 		g.connected.Store(false)
+		g.closeTokenWrites()
 
 		return true, g.initialLoginDone.Load(), wrapped
 	}

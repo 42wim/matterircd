@@ -247,10 +247,6 @@ func (s *Signal) handleGroupUpdate(msg *signalclient.Message) {
 				DisplayName: g.Title,
 			},
 		})
-
-		if slices.Contains(renamed, g.ID) {
-			s.rehydrateRenamedChannel(g)
-		}
 	} else {
 		s.emitRenamedChannels(renamed, "")
 	}
@@ -348,13 +344,10 @@ func (s *Signal) emitRenamedChannels(renamed []string, skipID string) {
 			continue
 		}
 
-		var grp *signalclient.Group
-
 		displayName := ""
 
 		if s.sc != nil {
-			grp = s.sc.GetGroup(id)
-			if grp != nil {
+			if grp := s.sc.GetGroup(id); grp != nil {
 				displayName = grp.Title
 			}
 		}
@@ -365,49 +358,6 @@ func (s *Signal) emitRenamedChannels(renamed []string, skipID string) {
 				ChannelID:   id,
 				Name:        s.channelNameByID(id),
 				DisplayName: displayName,
-			},
-		})
-		s.rehydrateRenamedChannel(grp)
-	}
-}
-
-func (s *Signal) rehydrateRenamedChannel(g *signalclient.Group) {
-	if g == nil || g.ID == "" {
-		return
-	}
-
-	ownACI := ""
-
-	if s.sc != nil {
-		if me := s.sc.Me(); me != nil {
-			ownACI = me.ACI
-		}
-	}
-
-	otherMembers := make([]string, 0, len(g.Members))
-	for _, m := range g.Members {
-		if m != ownACI {
-			otherMembers = append(otherMembers, m)
-		}
-	}
-
-	if users := s.resolveUserInfos(otherMembers); len(users) > 0 {
-		s.sendEvent(&bridge.Event{
-			Type: "channel_add",
-			Data: &bridge.ChannelAddEvent{
-				Added:     users,
-				ChannelID: g.ID,
-				CreateAt:  time.Now().UnixMilli(),
-			},
-		})
-	}
-
-	if g.Description != "" {
-		s.sendEvent(&bridge.Event{
-			Type: "channel_topic",
-			Data: &bridge.ChannelTopicEvent{
-				Text:      g.Description,
-				ChannelID: g.ID,
 			},
 		})
 	}
