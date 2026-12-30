@@ -63,3 +63,7 @@ func (c *Client) WsPing(_ context.Context) error {
 func (c *Client) DownloadAttachment(_ context.Context, _ Attachment) ([]byte, error) {
 	return nil, ErrNotCompiled
 }
+
+func (c *Client) DownloadAttachmentMaxBytes(_ context.Context, _ Attachment, _ int64) ([]byte, error) {
+	return nil, ErrNotCompiled
+}

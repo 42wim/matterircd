@@ -80,9 +80,18 @@ func (s *Signal) downloadAttachmentHandle(ctx context.Context, att signalclient.
 		return nil, errors.New("signal: not connected")
 	}
 
-	data, err := s.sc.DownloadAttachment(dlCtx, att)
+	maxSize := bridge.MaxAttachmentBytes(dlCtx)
+	if maxSize <= 0 {
+		maxSize = s.maxMediaSize()
+	}
+
+	data, err := s.sc.DownloadAttachmentMaxBytes(dlCtx, att, maxSize)
 	if errors.Is(err, signalclient.ErrAttachmentNotDownloadable) {
 		return nil, bridge.ErrAttachmentNotAvailable
+	}
+
+	if errors.Is(err, signalclient.ErrAttachmentTooLarge) {
+		return nil, bridge.ErrAttachmentTooLarge
 	}
 
 	return data, err

@@ -32,6 +32,9 @@ var ErrAuthExpired = errors.New("signalclient: session logged out or device unli
 // ErrAttachmentNotDownloadable is returned when an Attachment does not carry a valid Signal CDN download pointer.
 var ErrAttachmentNotDownloadable = errors.New("signalclient: attachment has no download pointer")
 
+// ErrAttachmentTooLarge is returned when a Signal attachment exceeds the configured maximum allowed byte size.
+var ErrAttachmentTooLarge = errors.New("signalclient: attachment exceeds maximum allowed size")
+
 // EventType identifies normalized events emitted on Client.MessageChan.
 type EventType string
 

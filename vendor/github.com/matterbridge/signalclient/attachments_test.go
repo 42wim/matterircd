@@ -6,6 +6,8 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io"
+	"net/http"
 	"testing"
 
 	"go.mau.fi/mautrix-signal/pkg/signalmeow/protobuf/signalpb"
@@ -168,5 +170,154 @@ func TestDownloadAttachment(t *testing.T) {
 	_, err = c.DownloadAttachment(context.Background(), att)
 	if err == nil {
 		t.Fatal("expected error when client is closing")
+	}
+}
+
+type signalRoundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f signalRoundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
+}
+
+type signalCountingBody struct {
+	data  []byte
+	pos   int
+	reads int
+}
+
+func (b *signalCountingBody) Read(p []byte) (int, error) {
+	b.reads++
+	if b.pos >= len(b.data) {
+		return 0, io.EOF
+	}
+
+	n := copy(p, b.data[b.pos:])
+	b.pos += n
+
+	return n, nil
+}
+
+func (b *signalCountingBody) Close() error { return nil }
+
+func TestDownloadAttachmentMaxBytesAndLimitTransport(t *testing.T) {
+	key := sampleSignalAttachmentKey()
+	post := dataMessageToChatMessage(&signalpb.DataMessage{
+		Timestamp: new(uint64(1712345678902)),
+		Attachments: []*signalpb.AttachmentPointer{
+			{
+				AttachmentIdentifier: &signalpb.AttachmentPointer_CdnKey{CdnKey: "cdn-big"},
+				Key:                  bytes.Clone(key),
+				Size:                 new(uint32(512)),
+			},
+			{
+				AttachmentIdentifier: &signalpb.AttachmentPointer_CdnKey{CdnKey: "cdn-spoof"},
+				Key:                  bytes.Clone(key),
+				Size:                 new(uint32(0)),
+			},
+		},
+	}, "conv-1", "sender-1", false, false)
+
+	c := New(Credentials{})
+
+	var called bool
+
+	c.downloadAttachmentFunc = func(_ context.Context, _ *signalpb.AttachmentPointer) ([]byte, error) {
+		called = true
+
+		return bytes.Repeat([]byte("x"), 200), nil
+	}
+
+	// Declared att.Size > maxBytes rejects before calling downloader.
+	_, err := c.DownloadAttachmentMaxBytes(context.Background(), post.Attachments[0], 100)
+	if !errors.Is(err, ErrAttachmentTooLarge) || called {
+		t.Fatalf("declared overflow: err=%v called=%v", err, called)
+	}
+
+	// Spoofed Size=0 with decrypted len > maxBytes returns ErrAttachmentTooLarge.
+	_, err = c.DownloadAttachmentMaxBytes(context.Background(), post.Attachments[1], 100)
+	if !errors.Is(err, ErrAttachmentTooLarge) || !called {
+		t.Fatalf("post-decrypt overflow: err=%v called=%v", err, called)
+	}
+
+	// Exact limit succeeds.
+	got, err := c.DownloadAttachmentMaxBytes(context.Background(), post.Attachments[1], 200)
+	if err != nil || len(got) != 200 {
+		t.Fatalf("exact limit: len=%d err=%v", len(got), err)
+	}
+
+	// Transport enforces Content-Length before reading body bytes.
+	clBody := &signalCountingBody{data: bytes.Repeat([]byte("A"), 5000)}
+	tr := &signalAttachmentLimitTransport{
+		base: signalRoundTripFunc(func(_ *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode:    http.StatusOK,
+				ContentLength: int64(len(clBody.data)),
+				Body:          clBody,
+			}, nil
+		}),
+	}
+
+	guard := &attachmentSizeGuard{wireLimit: 1024}
+	req, _ := http.NewRequestWithContext(context.WithValue(context.Background(), attachmentSizeGuardKey{}, guard), http.MethodGet, "https://cdn.signal.org/attachments/1", nil)
+
+	resp, err := tr.RoundTrip(req)
+	if resp != nil {
+		_ = resp.Body.Close()
+	}
+
+	if !errors.Is(err, ErrAttachmentTooLarge) || !guard.exceeded.Load() || clBody.reads != 0 {
+		t.Fatalf("Content-Length check failed: err=%v exceeded=%v reads=%d", err, guard.exceeded.Load(), clBody.reads)
+	}
+
+	// Chunked body exceeding wireLimit aborts at wireLimit+1.
+	chunkBody := &signalCountingBody{data: bytes.Repeat([]byte("B"), 4096)}
+	trChunk := &signalAttachmentLimitTransport{
+		base: signalRoundTripFunc(func(_ *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode:    http.StatusOK,
+				ContentLength: -1,
+				Body:          chunkBody,
+			}, nil
+		}),
+	}
+
+	guardChunk := &attachmentSizeGuard{wireLimit: 1024}
+	reqChunk, _ := http.NewRequestWithContext(context.WithValue(context.Background(), attachmentSizeGuardKey{}, guardChunk), http.MethodGet, "https://cdn.signal.org/attachments/2", nil)
+
+	respChunk, err := trChunk.RoundTrip(reqChunk)
+	if err != nil {
+		t.Fatalf("chunked RoundTrip unexpected error: %v", err)
+	}
+	defer respChunk.Body.Close()
+
+	_, err = io.ReadAll(respChunk.Body)
+	if !errors.Is(err, ErrAttachmentTooLarge) || !guardChunk.exceeded.Load() || chunkBody.pos > 1025 {
+		t.Fatalf("chunked limit failed: err=%v exceeded=%v readPos=%d", err, guardChunk.exceeded.Load(), chunkBody.pos)
+	}
+
+	// Exact-limit chunked body reads cleanly to EOF.
+	exactBody := &signalCountingBody{data: bytes.Repeat([]byte("C"), 1024)}
+	trExact := &signalAttachmentLimitTransport{
+		base: signalRoundTripFunc(func(_ *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode:    http.StatusOK,
+				ContentLength: -1,
+				Body:          exactBody,
+			}, nil
+		}),
+	}
+
+	guardExact := &attachmentSizeGuard{wireLimit: 1024}
+	reqExact, _ := http.NewRequestWithContext(context.WithValue(context.Background(), attachmentSizeGuardKey{}, guardExact), http.MethodGet, "https://cdn.signal.org/attachments/3", nil)
+
+	respExact, err := trExact.RoundTrip(reqExact)
+	if err != nil {
+		t.Fatalf("exact RoundTrip unexpected error: %v", err)
+	}
+	defer respExact.Body.Close()
+
+	gotExact, err := io.ReadAll(respExact.Body)
+	if err != nil || len(gotExact) != 1024 || guardExact.exceeded.Load() {
+		t.Fatalf("exact chunked read failed: len=%d err=%v exceeded=%v", len(gotExact), err, guardExact.exceeded.Load())
 	}
 }

@@ -26,6 +26,9 @@ var ErrClientOutdated = errors.New("whatsappclient: WhatsApp client version is o
 // ErrAttachmentNotDownloadable is returned when an Attachment does not carry a WhatsApp media download handle.
 var ErrAttachmentNotDownloadable = errors.New("whatsappclient: attachment has no download handle")
 
+// ErrAttachmentTooLarge is returned when a WhatsApp attachment exceeds the configured maximum allowed byte size.
+var ErrAttachmentTooLarge = errors.New("whatsappclient: attachment exceeds maximum allowed size")
+
 // EventType identifies normalized events emitted on Client.MessageChan.
 type EventType string
 

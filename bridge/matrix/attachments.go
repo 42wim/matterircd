@@ -11,6 +11,7 @@ import (
 	"maunium.net/go/mautrix/id"
 
 	"github.com/42wim/matterircd/bridge"
+	"github.com/matterbridge/matrixclient"
 )
 
 type matrixAttachmentHandle struct {
@@ -93,6 +94,11 @@ func (m *Matrix) downloadAttachmentHandle(ctx context.Context, h matrixAttachmen
 	dlCtx, stop := m.bindBridgeContext(ctx)
 	defer stop()
 
+	maxSize := bridge.MaxAttachmentBytes(dlCtx)
+	if maxSize <= 0 {
+		maxSize = m.maxMediaSize()
+	}
+
 	if h.file != nil {
 		if m.downloadEncryptedFn != nil {
 			return m.downloadEncryptedFn(dlCtx, cloneEncryptedFileInfo(h.file))
@@ -102,7 +108,12 @@ func (m *Matrix) downloadAttachmentHandle(ctx context.Context, h matrixAttachmen
 			return nil, errors.New("matrix client not initialized")
 		}
 
-		return m.mc.DownloadEncrypted(dlCtx, cloneEncryptedFileInfo(h.file))
+		data, err := m.mc.DownloadEncryptedMaxBytes(dlCtx, cloneEncryptedFileInfo(h.file), maxSize)
+		if errors.Is(err, matrixclient.ErrAttachmentTooLarge) {
+			return nil, bridge.ErrAttachmentTooLarge
+		}
+
+		return data, err
 	}
 
 	if h.mxc == "" {
@@ -117,7 +128,12 @@ func (m *Matrix) downloadAttachmentHandle(ctx context.Context, h matrixAttachmen
 		return nil, errors.New("matrix client not initialized")
 	}
 
-	return m.mc.Download(dlCtx, h.mxc)
+	data, err := m.mc.DownloadMaxBytes(dlCtx, h.mxc, maxSize)
+	if errors.Is(err, matrixclient.ErrAttachmentTooLarge) {
+		return nil, bridge.ErrAttachmentTooLarge
+	}
+
+	return data, err
 }
 
 func (m *Matrix) registerAttachment(

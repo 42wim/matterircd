@@ -1235,3 +1235,73 @@ func TestApplyConfigSamePortTLSUpgradeWildcardConflictAndCloserCleanup(t *testin
 	assert.Zero(t, activeCloserCalls.Load())
 	assert.Equal(t, origAddr, mgr.ListenAddr())
 }
+
+func TestManagerPropagatesMaxAttachmentBytesAndCachesTooLargeUntilRaised(t *testing.T) {
+	mgr := NewManager(nil)
+	defer mgr.Stop()
+
+	ts := httptest.NewServer(mgr)
+	defer ts.Close()
+
+	mgr.Configure(config.MediaConfig{
+		Enabled:         true,
+		BaseURL:         ts.URL,
+		TTL:             time.Hour,
+		MaxSize:         100,
+		MaxCacheEntries: 10,
+		MaxCacheBytes:   2048,
+	})
+
+	var (
+		calls   atomic.Int32
+		seenMax atomic.Int64
+	)
+
+	_, mediaURL, ok := mgr.Register("matrix-max", bridge.MediaEntry{
+		Filename:    "spoofed.bin",
+		ContentType: "application/octet-stream",
+		Size:        0, // spoofed unknown size
+		Download: func(ctx context.Context) ([]byte, error) {
+			calls.Add(1)
+
+			maxBytes := bridge.MaxAttachmentBytes(ctx)
+			seenMax.Store(maxBytes)
+
+			if maxBytes > 0 && maxBytes < 250 {
+				return nil, bridge.ErrAttachmentTooLarge
+			}
+
+			return bytes.Repeat([]byte("Q"), 250), nil
+		},
+	})
+	if !ok {
+		t.Fatal("expected Register to succeed")
+	}
+
+	// First GET passes MaxSize=100 via context, aborts pre-download, and maps to 413.
+	st1, _, _ := doTestRequest(t, http.MethodGet, mediaURL, nil)
+	assert.Equal(t, http.StatusRequestEntityTooLarge, st1)
+	assert.Equal(t, int64(100), seenMax.Load())
+	assert.Equal(t, int32(1), calls.Load())
+
+	// Second GET while MaxSize is still 100 short-circuits to 413 without re-calling dlFn.
+	st2, _, _ := doTestRequest(t, http.MethodGet, mediaURL, nil)
+	assert.Equal(t, http.StatusRequestEntityTooLarge, st2)
+	assert.Equal(t, int32(1), calls.Load())
+
+	// Raising MaxSize above 250 allows a fresh download with the updated context limit.
+	mgr.Configure(config.MediaConfig{
+		Enabled:         true,
+		BaseURL:         ts.URL,
+		TTL:             time.Hour,
+		MaxSize:         500,
+		MaxCacheEntries: 10,
+		MaxCacheBytes:   2048,
+	})
+
+	st3, _, body := doTestRequest(t, http.MethodGet, mediaURL, nil)
+	assert.Equal(t, http.StatusOK, st3)
+	assert.Len(t, body, 250)
+	assert.Equal(t, int64(500), seenMax.Load())
+	assert.Equal(t, int32(2), calls.Load())
+}

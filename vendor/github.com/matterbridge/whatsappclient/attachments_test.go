@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io"
+	"net/http"
 	"testing"
 	"time"
 
@@ -498,5 +500,162 @@ func TestMotionPhotoEdgeCasesAndNonMotionChildIgnored(t *testing.T) {
 	_, innerAtts, _, innerParent := c.extractIncomingMessageContent("WA_INNER_CHILD", innerAssocMsg, innerAssocMsg)
 	if len(innerAtts) != 1 || innerAtts[0].Filename != "motion-photo" || innerParent != "WA_INNER_PARENT" {
 		t.Fatalf("unexpected inner-assoc motion photo extraction: parent=%q atts=%+v", innerParent, innerAtts)
+	}
+}
+
+type waRoundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f waRoundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
+}
+
+type waCountingBody struct {
+	data  []byte
+	pos   int
+	reads int
+}
+
+func (b *waCountingBody) Read(p []byte) (int, error) {
+	b.reads++
+	if b.pos >= len(b.data) {
+		return 0, io.EOF
+	}
+
+	n := copy(p, b.data[b.pos:])
+	b.pos += n
+
+	return n, nil
+}
+
+func (b *waCountingBody) Close() error { return nil }
+
+func TestDownloadAttachmentMaxBytesAndLimitTransport(t *testing.T) {
+	c := New(Credentials{})
+	mediaKey := []byte("media-key-32-bytes-0123456789abc")
+
+	declaredBig := &waE2E.Message{
+		DocumentMessage: &waE2E.DocumentMessage{
+			Mimetype:   new("application/pdf"),
+			FileName:   new("big.pdf"),
+			FileLength: new(uint64(512)),
+			DirectPath: new("/v/t62.7119-24/big"),
+			MediaKey:   bytes.Clone(mediaKey),
+		},
+	}
+	spoofZero := &waE2E.Message{
+		DocumentMessage: &waE2E.DocumentMessage{
+			Mimetype:   new("application/pdf"),
+			FileName:   new("spoof.pdf"),
+			FileLength: new(uint64(0)),
+			DirectPath: new("/v/t62.7119-24/spoof"),
+			MediaKey:   bytes.Clone(mediaKey),
+		},
+	}
+
+	_, bigAtts, _, _ := c.extractIncomingMessageContent("WA_BIG", declaredBig, declaredBig)
+	_, spoofAtts, _, _ := c.extractIncomingMessageContent("WA_SPOOF", spoofZero, spoofZero)
+
+	var called bool
+
+	c.downloadAttachmentFunc = func(_ context.Context, _ whatsmeow.DownloadableMessage) ([]byte, error) {
+		called = true
+
+		return bytes.Repeat([]byte("z"), 200), nil
+	}
+
+	_, err := c.DownloadAttachmentMaxBytes(context.Background(), bigAtts[0], 100)
+	if !errors.Is(err, ErrAttachmentTooLarge) || called {
+		t.Fatalf("declared overflow: err=%v called=%v", err, called)
+	}
+
+	_, err = c.DownloadAttachmentMaxBytes(context.Background(), spoofAtts[0], 100)
+	if !errors.Is(err, ErrAttachmentTooLarge) || !called {
+		t.Fatalf("post-decrypt overflow: err=%v called=%v", err, called)
+	}
+
+	got, err := c.DownloadAttachmentMaxBytes(context.Background(), spoofAtts[0], 200)
+	if err != nil || len(got) != 200 {
+		t.Fatalf("exact limit: len=%d err=%v", len(got), err)
+	}
+
+	// Transport aborts on Content-Length > wireLimit without reading body and cancels ctx.
+	clBody := &waCountingBody{data: bytes.Repeat([]byte("A"), 2048)}
+	trCL := &whatsappAttachmentLimitTransport{
+		base: waRoundTripFunc(func(_ *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode:    http.StatusOK,
+				ContentLength: int64(len(clBody.data)),
+				Body:          clBody,
+			}, nil
+		}),
+	}
+
+	dlCtx, dlCancel := context.WithCancel(context.Background())
+	guardCL := &attachmentSizeGuard{wireLimit: 256, cancel: dlCancel}
+	reqCL, _ := http.NewRequestWithContext(context.WithValue(dlCtx, attachmentSizeGuardKey{}, guardCL), http.MethodGet, "https://mmg.whatsapp.net/v/1", nil)
+
+	respCL, err := trCL.RoundTrip(reqCL)
+	if respCL != nil {
+		_ = respCL.Body.Close()
+	}
+
+	if !errors.Is(err, ErrAttachmentTooLarge) || !guardCL.exceeded.Load() || dlCtx.Err() == nil || clBody.reads != 0 {
+		t.Fatalf("Content-Length check failed: err=%v exceeded=%v ctxErr=%v reads=%d", err, guardCL.exceeded.Load(), dlCtx.Err(), clBody.reads)
+	}
+
+	// Chunked body exceeding wireLimit stops at wireLimit+1 and cancels ctx.
+	chunkBody := &waCountingBody{data: bytes.Repeat([]byte("B"), 2048)}
+	trChunk := &whatsappAttachmentLimitTransport{
+		base: waRoundTripFunc(func(_ *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode:    http.StatusOK,
+				ContentLength: -1,
+				Body:          chunkBody,
+			}, nil
+		}),
+	}
+
+	chunkCtx, chunkCancel := context.WithCancel(context.Background())
+	guardChunk := &attachmentSizeGuard{wireLimit: 256, cancel: chunkCancel}
+	reqChunk, _ := http.NewRequestWithContext(context.WithValue(chunkCtx, attachmentSizeGuardKey{}, guardChunk), http.MethodGet, "https://mmg.whatsapp.net/v/2", nil)
+
+	respChunk, err := trChunk.RoundTrip(reqChunk)
+	if err != nil {
+		t.Fatalf("chunked RoundTrip unexpected error: %v", err)
+	}
+	defer respChunk.Body.Close()
+
+	_, err = io.ReadAll(respChunk.Body)
+	if !errors.Is(err, ErrAttachmentTooLarge) || !guardChunk.exceeded.Load() || chunkCtx.Err() == nil || chunkBody.pos > 257 {
+		t.Fatalf("chunked limit failed: err=%v exceeded=%v ctxErr=%v pos=%d", err, guardChunk.exceeded.Load(), chunkCtx.Err(), chunkBody.pos)
+	}
+
+	// Exact-limit chunked body and POST requests succeed unimpeded.
+	exactBody := &waCountingBody{data: bytes.Repeat([]byte("C"), 256)}
+	trExact := &whatsappAttachmentLimitTransport{
+		base: waRoundTripFunc(func(_ *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode:    http.StatusOK,
+				ContentLength: -1,
+				Body:          exactBody,
+			}, nil
+		}),
+	}
+
+	exactCtx, exactCancel := context.WithCancel(context.Background())
+	defer exactCancel()
+
+	guardExact := &attachmentSizeGuard{wireLimit: 256, cancel: exactCancel}
+	reqExact, _ := http.NewRequestWithContext(context.WithValue(exactCtx, attachmentSizeGuardKey{}, guardExact), http.MethodGet, "https://mmg.whatsapp.net/v/3", nil)
+
+	respExact, err := trExact.RoundTrip(reqExact)
+	if err != nil {
+		t.Fatalf("exact RoundTrip unexpected error: %v", err)
+	}
+	defer respExact.Body.Close()
+
+	gotExact, err := io.ReadAll(respExact.Body)
+	if err != nil || len(gotExact) != 256 || guardExact.exceeded.Load() {
+		t.Fatalf("exact chunked read failed: len=%d err=%v exceeded=%v", len(gotExact), err, guardExact.exceeded.Load())
 	}
 }

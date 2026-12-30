@@ -799,3 +799,81 @@ func TestMatrixHydrateEncryptedRoomOfFallbackAndRedactedSkips(t *testing.T) {
 		t.Fatalf("expected ErrAttachmentNotFound for undecryptable event, got %v", err)
 	}
 }
+
+func TestMatrixPreDownloadMaxSizeEnforcement(t *testing.T) {
+	plaintext := bytes.Repeat([]byte("M"), 512)
+	mxcPlain := id.ContentURIString("mxc://example.org/plain512")
+	mxcEnc := id.ContentURIString("mxc://example.org/enc512")
+	encInfo, ciphertext := newTestEncryptedFile(t, mxcEnc, plaintext)
+
+	var srvHits atomic.Int32
+
+	syncPayload := map[string]any{
+		"next_batch": "b1",
+		"rooms": map[string]any{
+			"join": map[string]any{
+				"!room1:example.org": map[string]any{},
+			},
+		},
+	}
+
+	m, cleanup := newTestMatrixWithSync(t, syncPayload, func(w http.ResponseWriter, r *http.Request) bool {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/plain512"):
+			srvHits.Add(1)
+			w.Header().Set("Content-Length", "512")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(plaintext)
+
+			return true
+		case strings.HasSuffix(r.URL.Path, "/enc512"):
+			srvHits.Add(1)
+			w.Header().Set("Content-Length", "512")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(ciphertext)
+
+			return true
+		default:
+			return false
+		}
+	})
+	defer cleanup()
+
+	m.cfg = loadTestConfig(t, "[media]\nMaxSize = \"256B\"\n")
+
+	mgr := media.NewManager(nil)
+	t.Cleanup(mgr.Stop)
+
+	ts := httptest.NewServer(mgr)
+	t.Cleanup(ts.Close)
+
+	mgr.Configure(config.MediaConfig{
+		Enabled:         true,
+		BaseURL:         ts.URL,
+		TTL:             time.Hour,
+		MaxSize:         256,
+		MaxCacheEntries: 16,
+		MaxCacheBytes:   4096,
+	})
+	m.SetMediaRegistrar(mgr)
+
+	// Register both plain and encrypted attachments with spoofed Size=0.
+	_ = m.registerAttachment("$plainSpoof", "plain.bin", "application/octet-stream", 0, 0, 0, mxcPlain, nil)
+	encURL := m.registerAttachment("$encSpoof", "enc.bin", "application/octet-stream", 0, 0, 0, mxcEnc, encInfo)
+
+	// Direct DownloadAttachment enforces MaxSize pre-download via matrixclient.DownloadMaxBytes.
+	_, _, err := m.DownloadAttachment(context.Background(), "$plainSpoof", 0)
+	if !errors.Is(err, bridge.ErrAttachmentTooLarge) {
+		t.Fatalf("plain DownloadAttachment: got %v, want ErrAttachmentTooLarge", err)
+	}
+
+	_, _, err = m.DownloadAttachment(context.Background(), "$encSpoof", 0)
+	if !errors.Is(err, bridge.ErrAttachmentTooLarge) {
+		t.Fatalf("encrypted DownloadAttachment: got %v, want ErrAttachmentTooLarge", err)
+	}
+
+	// HTTP proxy path also receives MaxSize via context and returns 413.
+	st, _, _ := doMatrixMediaGet(t, encURL)
+	assert.Equal(t, http.StatusRequestEntityTooLarge, st)
+	assert.Equal(t, int32(3), srvHits.Load())
+}

@@ -8,6 +8,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"math"
 	"mime"
 	"net"
 	"net/http"
@@ -701,6 +702,8 @@ func (m *Manager) startDownloadLocked(ce *cachedEntry) *inFlightDownload {
 	}
 
 	dlCtx, cancel := context.WithTimeout(parentCtx, timeout)
+	dlCtx = bridge.WithMaxAttachmentBytes(dlCtx, m.maxSize)
+
 	inflight := &inFlightDownload{
 		done:   make(chan struct{}),
 		cancel: cancel,
@@ -786,6 +789,10 @@ func (m *Manager) finishDownload(token string, ce *cachedEntry, inflight *inFlig
 	}
 
 	if err != nil {
+		if errors.Is(err, bridge.ErrAttachmentTooLarge) && ce.size <= m.maxSize {
+			ce.size = oversizedHint(m.maxSize)
+		}
+
 		inflight.err = err
 		if m.logger != nil && !errors.Is(err, context.Canceled) {
 			m.logger.WithError(err).Warnf("media: failed to download attachment %q", ce.safeName)
@@ -814,6 +821,14 @@ func (m *Manager) finishDownload(token string, ce *cachedEntry, inflight *inFlig
 		m.cachedBytes += int64(len(data))
 		m.evictExcessLocked()
 	}
+}
+
+func oversizedHint(maxSize int64) int64 {
+	if maxSize < math.MaxInt64 {
+		return maxSize + 1
+	}
+
+	return math.MaxInt64
 }
 
 func parseMediaPath(path string) (string, string, bool) {
