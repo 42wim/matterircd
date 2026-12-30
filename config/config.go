@@ -14,6 +14,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/42wim/matterircd/utils"
 	"github.com/fsnotify/fsnotify"
 	"github.com/sirupsen/logrus"
 	"github.com/spf13/pflag"
@@ -1832,7 +1833,7 @@ func parseConfigDurationString(key, raw string) (time.Duration, error) {
 		return time.Duration(n), nil
 	}
 
-	d, err := time.ParseDuration(s)
+	d, err := utils.ParseDuration(s)
 	if err != nil {
 		return 0, fmt.Errorf("invalid duration for %s=%q: %w", key, raw, err)
 	}

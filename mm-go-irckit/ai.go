@@ -329,7 +329,7 @@ func parseSummarizeAIThinkingMode(arg string) (string, bool) {
 	}
 }
 
-const invalidSummarizeOptionMsg = "invalid option: expected post count (e.g. 50), duration (e.g. 24h), thinking mode (off, low, medium, high), provider (claude, copilot, deepseek, gemini, muse, openai, openrouter, xai), or model (e.g. gemini-4-hydrogen)"
+const invalidSummarizeOptionMsg = "invalid option: expected post count (e.g. 50), duration (e.g. 24h, 7d), thinking mode (off, low, medium, high), provider (claude, copilot, deepseek, gemini, muse, openai, openrouter, xai), or model (e.g. gemini-4-hydrogen)"
 
 func hasNonEmptyPrefix(s, prefix string) bool {
 	return strings.HasPrefix(s, prefix) && len(s) > len(prefix)
@@ -416,8 +416,8 @@ func parseSummarizeLimit(extraArgs []string, defaultLimit, maxLimit int) (summar
 			continue
 		}
 
-		// Try parsing as a time duration (e.g. 24h, 30m)
-		d, err := time.ParseDuration(arg)
+		// Try parsing as a time duration (e.g. 24h, 30m, 7d, 2w)
+		d, err := utils.ParseDuration(arg)
 		if err == nil {
 			if hasLimit {
 				return summarizeQuery{}, errors.New("limit or duration specified more than once")

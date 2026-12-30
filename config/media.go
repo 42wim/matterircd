@@ -43,8 +43,8 @@ func (c *Config) resolveMediaDuration(fallback time.Duration, key string) time.D
 		return fallback
 	}
 
-	d := c.v.GetDuration(key)
-	if d > 0 {
+	d, err := parseConfigDuration(key, c.v.Get(key))
+	if err == nil && d > 0 {
 		return d
 	}
 

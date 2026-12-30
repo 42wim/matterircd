@@ -607,3 +607,49 @@ func TestSummarizeHelpUnknownProviderModelIsolationAndGeminiFallback(t *testing.
 		}
 	})
 }
+
+func TestParseSummarizeLimitSupportsDayAndWeekDurations(t *testing.T) {
+	t.Parallel()
+
+	before := time.Now()
+
+	for _, tc := range []struct {
+		arg  string
+		want time.Duration
+	}{
+		{"7d", 7 * 24 * time.Hour},
+		{"2w", 14 * 24 * time.Hour},
+		{"90d", maxSummarizeDuration}, // clamped to 30d
+	} {
+		q, err := parseSummarizeLimit([]string{tc.arg}, 50, 200)
+		if err != nil {
+			t.Fatalf("parseSummarizeLimit(%q) unexpected error: %v", tc.arg, err)
+		}
+
+		delta := before.Sub(time.UnixMilli(q.Since))
+		if q.Count != 0 || delta < tc.want-time.Minute || delta > tc.want+time.Minute {
+			t.Fatalf("parseSummarizeLimit(%q): count=%d delta=%v want ~%v", tc.arg, q.Count, delta, tc.want)
+		}
+	}
+
+	for _, badArg := range []string{"-2d", "4d-model"} {
+		_, err := parseSummarizeLimit([]string{badArg}, 50, 200)
+		if err == nil {
+			t.Fatalf("expected error for %q", badArg)
+		}
+	}
+
+	// Model names containing 'd' or 'w' must not be misparsed as durations.
+	for _, tc := range []struct {
+		args  []string
+		model string
+	}{
+		{[]string{"gemini-4-hydrogen"}, "gemini-4-hydrogen"},
+		{[]string{"ollama", "qwen-3-72b"}, "qwen-3-72b"},
+	} {
+		q, err := parseSummarizeLimit(tc.args, 50, 200)
+		if err != nil || q.Model != tc.model || q.Since != 0 {
+			t.Fatalf("parseSummarizeLimit(%v) = (%+v, %v), want model=%q since=0", tc.args, q, err, tc.model)
+		}
+	}
+}
