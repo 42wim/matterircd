@@ -1114,6 +1114,14 @@ func Irc2Markdown(msg string) string {
 			continue
 		}
 
+		// Skip empty toggle pairs (e.g. \x02\x02 color guards), whether or not
+		// the emphasis code is currently open on the stack.
+		if i+1 < len(msg) && msg[i+1] == char {
+			i += 2
+
+			continue
+		}
+
 		// Closing emphasis: if active, remove the most-recent matching entry
 		found := -1
 
@@ -1123,13 +1131,6 @@ func Irc2Markdown(msg string) string {
 
 				break
 			}
-		}
-
-		// Skip empty toggle pairs (e.g. \x02\x02 color-reset guards) when not closing an open span.
-		if found < 0 && i+1 < len(msg) && msg[i+1] == char {
-			i += 2
-
-			continue
 		}
 
 		// Supported formatting character
@@ -2032,9 +2033,10 @@ func inlineCodeDelims(inlineCode string) (string, string) {
 }
 
 type mdToken struct {
-	prefix string
-	body   string
-	suffix string
+	prefix     string
+	body       string
+	suffix     string
+	guardColor bool
 }
 
 func appendToken(b *strings.Builder, tokens []mdToken, totalLen int, before string, tok mdToken) []mdToken {
@@ -2589,11 +2591,81 @@ func imageLabelPrefix(useUnicode, hasAlt bool) string {
 	return "[image]"
 }
 
-func writeLinkOrImage(b *strings.Builder, linkText, resolvedLabel string, urlID int, resolvedURL string, nextByte byte, isImage, useUnicode bool, lf linkFormat) {
-	b.WriteString(lf.textOpen)
+func colorCodeMayContinue(code string) bool {
+	if code == "" {
+		return false
+	}
 
-	if !isImage && needsColorOpenGuard(lf.textOpen, resolvedLabel) {
-		b.WriteString("\x02\x02")
+	start := max(len(code)-14, 0)
+	for k := len(code) - 1; k >= start; k-- {
+		switch code[k] {
+		case '\x03':
+			if skipIRCColorDigits(code, k+1) != len(code) {
+				return false
+			}
+
+			params := code[k+1:]
+			commaIdx := strings.IndexByte(params, ',')
+
+			return commaIdx < 0 || len(params)-commaIdx <= 2
+		case '\x04':
+			if skipIRCHexDigits(code, k+1) != len(code) {
+				return false
+			}
+
+			return len(code)-k <= 13
+		}
+	}
+
+	return false
+}
+
+func writeTokenPlaceholder(b *strings.Builder, id int) {
+	b.WriteByte('\x00')
+	b.WriteString(strconv.Itoa(id))
+	b.WriteByte('\x00')
+}
+
+func appendGuardColorToken(b *strings.Builder, tokens []mdToken, code string) []mdToken {
+	if !colorCodeMayContinue(code) {
+		b.WriteString(code)
+
+		return tokens
+	}
+
+	id := len(tokens)
+	tokens = append(tokens, mdToken{body: code, guardColor: true})
+
+	writeTokenPlaceholder(b, id)
+
+	return tokens
+}
+
+func appendLinkOpenToken(b *strings.Builder, tokens []mdToken, code string) []mdToken {
+	if code == "" {
+		return tokens
+	}
+
+	guard := colorCodeMayContinue(code)
+	if !guard && !isASCIIAlnum(code[len(code)-1]) {
+		b.WriteString(code)
+
+		return tokens
+	}
+
+	id := len(tokens)
+	tokens = append(tokens, mdToken{body: code, guardColor: guard})
+
+	writeTokenPlaceholder(b, id)
+
+	return tokens
+}
+
+func writeLinkOrImage(b *strings.Builder, tokens []mdToken, linkText string, urlID int, resolvedURL string, isImage, useUnicode bool, lf linkFormat) []mdToken {
+	if isImage {
+		b.WriteString(lf.textOpen)
+	} else {
+		tokens = appendLinkOpenToken(b, tokens, lf.textOpen)
 	}
 
 	switch {
@@ -2625,30 +2697,20 @@ func writeLinkOrImage(b *strings.Builder, linkText, resolvedLabel string, urlID 
 			b.WriteString("\x02\x02")
 		}
 
-		b.WriteByte('\x00')
-		b.WriteString(strconv.Itoa(urlID))
-		b.WriteByte('\x00')
+		writeTokenPlaceholder(b, urlID)
 		b.WriteString(lf.urlClose)
 		b.WriteString(lf.parenOpen)
 		b.WriteByte(')')
-		b.WriteString(lf.parenClose)
 
-		if needsColorResetGuard(lf.parenClose, nextByte) {
-			b.WriteString("\x02\x02")
-		}
-
-		return
+		return appendGuardColorToken(b, tokens, lf.parenClose)
 	}
 
 	b.WriteString(lf.urlOpen)
-	b.WriteString("(\x00")
-	b.WriteString(strconv.Itoa(urlID))
-	b.WriteString("\x00)")
-	b.WriteString(lf.urlClose)
+	b.WriteByte('(')
+	writeTokenPlaceholder(b, urlID)
+	b.WriteByte(')')
 
-	if needsColorResetGuard(lf.urlClose, nextByte) {
-		b.WriteString("\x02\x02")
-	}
+	return appendGuardColorToken(b, tokens, lf.urlClose)
 }
 
 func isRedundantLinkLabel(label, url string) bool {
@@ -3012,11 +3074,9 @@ func replaceLinksAndImages(msg string, tokens []mdToken, linkTextOpen, linkURLOp
 		tokens = append(tokens, mdToken{body: resolvedURL})
 
 		if !isImage && isRedundantLinkLabel(resolvedLabel, resolvedURL) {
-			b.WriteByte('\x00')
-			b.WriteString(strconv.Itoa(urlID))
-			b.WriteByte('\x00')
+			writeTokenPlaceholder(&b, urlID)
 		} else {
-			writeLinkOrImage(&b, linkText, resolvedLabel, urlID, resolvedURL, byteAt(msg, closeParen+1), isImage, useUnicode, lf)
+			tokens = writeLinkOrImage(&b, tokens, linkText, urlID, resolvedURL, isImage, useUnicode, lf)
 		}
 
 		start = closeParen + 1
@@ -3054,22 +3114,108 @@ func ircToggleBit(c byte) uint8 {
 	}
 }
 
-func writeIRCToggles(b *strings.Builder, mask uint8) {
+func appendIRCToggles(dst []byte, mask uint8) []byte {
 	if mask&ircToggleBold != 0 {
-		b.WriteByte('\x02')
+		dst = append(dst, '\x02')
 	}
 
 	if mask&ircToggleItalic != 0 {
-		b.WriteByte('\x1d')
+		dst = append(dst, '\x1d')
 	}
 
 	if mask&ircToggleStrike != 0 {
-		b.WriteByte('\x1e')
+		dst = append(dst, '\x1e')
 	}
 
 	if mask&ircToggleUnderline != 0 {
-		b.WriteByte('\x1f')
+		dst = append(dst, '\x1f')
 	}
+
+	return dst
+}
+
+func ircToggleMask(s string) uint8 {
+	var mask uint8
+
+	for i := 0; i < len(s); {
+		switch s[i] {
+		case '\x03':
+			i = skipIRCColorDigits(s, i+1)
+		case '\x04':
+			i = skipIRCHexDigits(s, i+1)
+		case '\x0f':
+			mask = 0
+			i++
+		default:
+			mask ^= ircToggleBit(s[i])
+			i++
+		}
+	}
+
+	return mask
+}
+
+func writeIRCToggles(b *strings.Builder, mask uint8) {
+	var buf [4]byte
+
+	b.Write(appendIRCToggles(buf[:0], mask))
+}
+
+func appendPeekText(dst []byte, src string) []byte {
+	rem := cap(dst) - len(dst)
+	if rem <= 0 || src == "" {
+		return dst
+	}
+
+	if len(src) > rem {
+		src = src[:rem]
+	}
+
+	return append(dst, src...)
+}
+
+func peekRestoredPrefix(s string, i int, tokens []mdToken, buf []byte) string {
+	if i >= len(s) {
+		return ""
+	}
+
+	if s[i] != '\x00' && strings.IndexByte(s[i:min(len(s), i+cap(buf))], '\x00') < 0 {
+		return s[i:]
+	}
+
+	for i < len(s) && len(buf) < cap(buf) {
+		if s[i] != '\x00' {
+			buf = append(buf, s[i])
+			i++
+
+			continue
+		}
+
+		endOff := strings.IndexByte(s[i+1:], '\x00')
+		if endOff == -1 {
+			buf = appendPeekText(buf, s[i:])
+
+			break
+		}
+
+		nextIdx := i + endOff + 2
+
+		id, err := strconv.Atoi(s[i+1 : i+1+endOff])
+		if err != nil || id < 0 || id >= len(tokens) {
+			buf = appendPeekText(buf, s[i:nextIdx])
+			i = nextIdx
+
+			continue
+		}
+
+		tok := tokens[id]
+		buf = appendPeekText(buf, tok.prefix)
+		buf = appendPeekText(buf, tok.body)
+		buf = appendPeekText(buf, tok.suffix)
+		i = nextIdx
+	}
+
+	return string(buf)
 }
 
 // restoreTokens expands \x00<id>\x00 placeholders, keeping outer IRC toggle
@@ -3188,6 +3334,14 @@ func restoreTokens(s string, tokens []mdToken, open, closeCode string) string {
 
 			i = nextIdx
 
+			if tok.guardColor && i < len(s) {
+				var peekBuf [8]byte
+
+				if needsColorOpenGuard(tok.body, peekRestoredPrefix(s, i, tokens, peekBuf[:0])) {
+					b.WriteString("\x02\x02")
+				}
+			}
+
 			continue
 		}
 
@@ -3276,7 +3430,9 @@ func restoreTokens(s string, tokens []mdToken, open, closeCode string) string {
 			if activeColor != "" {
 				b.WriteString(activeColor)
 
-				if needsColorOpenGuard(activeColor, s[i:]) {
+				var peekBuf [8]byte
+
+				if needsColorOpenGuard(activeColor, peekRestoredPrefix(s, i, tokens, peekBuf[:0])) {
 					b.WriteString("\x02\x02")
 				}
 			}

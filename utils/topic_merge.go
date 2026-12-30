@@ -132,7 +132,30 @@ func formatTopicInlineWithOuter(raw, outerOpen, outerClose string, opts ProcessM
 	return topic
 }
 
-func matchInlineCodeSpan(rawOld, ircOld string, i, j int, outerColor string, opts ProcessMessageOpts, spans []topicSpan) ([]topicSpan, int, int, bool) {
+func consumeReopenedOuter(irc string, pos int, outerToggles uint8, outerColor string) int {
+	if outerToggles != 0 {
+		var toggleBuf [4]byte
+
+		reopen := appendIRCToggles(toggleBuf[:0], outerToggles)
+		if nextPos, ok := consumePrefix(irc, pos, string(reopen)); ok {
+			pos = nextPos
+		}
+	}
+
+	if outerColor != "" {
+		if nextPos, ok := consumePrefix(irc, pos, outerColor); ok {
+			pos = nextPos
+			if strings.HasPrefix(irc[pos:], "\x02\x02") &&
+				needsColorOpenGuard(outerColor, irc[pos+2:]) {
+				pos += 2
+			}
+		}
+	}
+
+	return pos
+}
+
+func matchInlineCodeSpan(rawOld, ircOld string, i, j int, outerToggles uint8, outerColor string, opts ProcessMessageOpts, spans []topicSpan) ([]topicSpan, int, int, bool) {
 	code, nextIdx, ok := parseCodeSpan(rawOld, i)
 	if !ok {
 		return spans, 0, 0, false
@@ -156,17 +179,15 @@ func matchInlineCodeSpan(rawOld, ircOld string, i, j int, outerColor string, opt
 
 	pos += len(code)
 
+	endStart := pos
+
 	pos, matchedEnd := consumePrefix(ircOld, pos, codeEnd)
 	if !matchedEnd {
 		return spans, 0, 0, false
 	}
 
-	endIRC := codeEnd
-
-	if outerColor != "" && strings.HasPrefix(ircOld[pos:], outerColor) {
-		pos += len(outerColor)
-		endIRC = ircOld[pos-len(codeEnd)-len(outerColor) : pos]
-	}
+	pos = consumeReopenedOuter(ircOld, pos, outerToggles, outerColor)
+	endIRC := ircOld[endStart:pos]
 
 	rawInner := rawOld[i+runLen : nextIdx-runLen]
 	spans = append(spans, topicSpan{raw: rawOld[i : i+runLen], irc: codeStart, linkAnchor: -1})
@@ -193,22 +214,23 @@ func matchInlineCodeSpan(rawOld, ircOld string, i, j int, outerColor string, opt
 }
 
 func alignTopicSpans(rawOld, ircOld string, opts ProcessMessageOpts, spans []topicSpan) []topicSpan {
-	return alignTopicSpansWithOuterColor(rawOld, ircOld, "", opts, spans)
+	return alignTopicSpansWithOuter(rawOld, ircOld, 0, "", opts, spans)
 }
 
-// alignTopicSpansWithOuterColor decomposes rawOld and ircOld into aligned (raw, irc) spans
+// alignTopicSpansWithOuter decomposes rawOld and ircOld into aligned (raw, irc) spans
 // such that concatenating all raw fields equals rawOld and concatenating all
 // irc fields equals ircOld. All spans slice directly into rawOld/ircOld with
 // zero string allocations.
 //
 //nolint:funlen,gocyclo,gocognit
-func alignTopicSpansWithOuterColor(rawOld, ircOld, outerColor string, opts ProcessMessageOpts, spans []topicSpan) []topicSpan {
+func alignTopicSpansWithOuter(rawOld, ircOld string, outerToggles uint8, outerColor string, opts ProcessMessageOpts, spans []topicSpan) []topicSpan {
 	i := 0
 	j := 0
 	lastCloseBracket := strings.LastIndexByte(rawOld, ']')
 	nextCloseBracket := -1
 	pm := newParenMatcher(rawOld)
 	inCodeTicks := 0
+	activeToggles := outerToggles
 
 	for i < len(rawOld) && j < len(ircOld) {
 		// 1. Newlines flattened to spaces.
@@ -223,7 +245,7 @@ func alignTopicSpansWithOuterColor(rawOld, ircOld, outerColor string, opts Proce
 		// 1b. Full inline code span (`...`): align body verbatim so backslash escapes,
 		// emphasis, and :emoji: inside code spans are never misinterpreted.
 		if !opts.DisableMarkdown && inCodeTicks == 0 && rawOld[i] == '`' {
-			if nextSpans, rawConsumed, ircConsumed, ok := matchInlineCodeSpan(rawOld, ircOld, i, j, outerColor, opts, spans); ok {
+			if nextSpans, rawConsumed, ircConsumed, ok := matchInlineCodeSpan(rawOld, ircOld, i, j, activeToggles, outerColor, opts, spans); ok {
 				spans = nextSpans
 				i += rawConsumed
 				j += ircConsumed
@@ -275,6 +297,9 @@ func alignTopicSpansWithOuterColor(rawOld, ircOld, outerColor string, opts Proce
 		if !opts.DisableMarkdown {
 			if rawDel, ircDel, ok := matchMarkdownDelimiter(rawOld[i:], ircOld[j:], opts); ok {
 				inCodeTicks = updateCodeTicks(inCodeTicks, rawDel)
+				if rawDel[0] != '`' && len(ircDel) == 1 {
+					activeToggles ^= ircToggleBit(ircDel[0])
+				}
 
 				spans = append(spans, topicSpan{raw: rawDel, irc: ircDel, linkAnchor: -1})
 				i += len(rawDel)
@@ -406,27 +431,32 @@ func consumeLinkSep(irc string, pos int, lf linkFormat, urlRaw string) (int, boo
 	return pos, true
 }
 
-func consumeLinkClose(irc string, pos int, lf linkFormat, nextRawByte byte) (int, bool) {
+func consumeLinkClose(irc string, pos int, lf linkFormat) (int, bool) {
+	closeCode := lf.urlClose
 	if lf.parenOpen != "" {
-		pos, ok := consumePrefixes(irc, pos, lf.urlClose, lf.parenOpen, ")", lf.parenClose)
+		var ok bool
+
+		pos, ok = consumePrefixes(irc, pos, lf.urlClose, lf.parenOpen, ")", lf.parenClose)
 		if !ok {
 			return pos, false
 		}
 
-		if needsColorResetGuard(lf.parenClose, nextRawByte) {
-			return consumePrefix(irc, pos, "\x02\x02")
+		closeCode = lf.parenClose
+	} else {
+		var ok bool
+
+		pos, ok = consumePrefixes(irc, pos, ")", lf.urlClose)
+		if !ok {
+			return pos, false
 		}
-
-		return pos, true
 	}
 
-	pos, ok := consumePrefixes(irc, pos, ")", lf.urlClose)
-	if !ok {
+	if strings.HasPrefix(irc[pos:], "\x02\x02") && needsColorResetGuard(closeCode, byteAt(irc, pos+2)) {
+		return pos + 2, true
+	}
+
+	if needsColorResetGuard(closeCode, byteAt(irc, pos)) {
 		return pos, false
-	}
-
-	if needsColorResetGuard(lf.urlClose, nextRawByte) {
-		return consumePrefix(irc, pos, "\x02\x02")
 	}
 
 	return pos, true
@@ -563,12 +593,7 @@ func matchMarkdownLinkSpans(raw, irc string, rawOffset, closeBracket int, pm *pa
 
 	closeStart := pos
 
-	var nextRawByte byte
-	if rawConsumed < len(raw) {
-		nextRawByte = raw[rawConsumed]
-	}
-
-	if pos, ok = consumeLinkClose(irc, pos, lf, nextRawByte); !ok {
+	if pos, ok = consumeLinkClose(irc, pos, lf); !ok {
 		return out, 0, 0, false
 	}
 
@@ -583,7 +608,7 @@ func matchMarkdownLinkSpans(raw, irc string, rawOffset, closeBracket int, pm *pa
 	out = append(out, topicSpan{raw: openRaw, irc: openIRC, linkAnchor: -1})
 
 	if labelRaw != "" {
-		out = alignTopicSpansWithOuterColor(labelRaw, irc[labelStart:labelEnd], extractTrailingColorCode(lf.textOpen), opts, out)
+		out = alignTopicSpansWithOuter(labelRaw, irc[labelStart:labelEnd], ircToggleMask(lf.textOpen), extractTrailingColorCode(lf.textOpen), opts, out)
 	}
 
 	sepIdx := len(out)
@@ -612,12 +637,18 @@ func matchLinkLabelIRC(irc string, pos int, labelRaw string, isImage bool, lf li
 		return pos, pos, true
 	}
 
-	labelIRC := labelRaw
-	if !strings.HasPrefix(irc[pos:], labelRaw) {
-		full := formatTopicInlineWithOuter(labelRaw, lf.textOpen, lf.textClose, opts)
-		full = strings.TrimPrefix(full, lf.textOpen)
-		labelIRC = strings.TrimSuffix(full, lf.textClose)
+	// Fast path: plain label (with optional opening color guard) matches verbatim.
+	if !isImage && needsColorOpenGuard(lf.textOpen, labelRaw) {
+		if afterGuard, ok := consumePrefix(irc, pos, "\x02\x02"); ok && strings.HasPrefix(irc[afterGuard:], labelRaw) {
+			return afterGuard, afterGuard + len(labelRaw), true
+		}
+	} else if strings.HasPrefix(irc[pos:], labelRaw) {
+		return pos, pos + len(labelRaw), true
 	}
+
+	full := formatTopicInlineWithOuter(labelRaw, lf.textOpen, lf.textClose, opts)
+	full = strings.TrimPrefix(full, lf.textOpen)
+	labelIRC := strings.TrimSuffix(full, lf.textClose)
 
 	var ok bool
 	if !isImage && needsColorOpenGuard(lf.textOpen, labelIRC) {

@@ -251,6 +251,35 @@ func isURLTerminator(c byte) bool {
 	return c <= ' ' || c == ')' || c == '>' || c == ']' || c == '"' || c == '\''
 }
 
+func scanURLSpanEnd(s string, pos int) int {
+	parenDepth := 0
+
+	for pos < len(s) {
+		c := s[pos]
+		if c == '(' {
+			parenDepth++
+			pos++
+
+			continue
+		}
+
+		if c == ')' && parenDepth > 0 {
+			parenDepth--
+			pos++
+
+			continue
+		}
+
+		if isURLTerminator(c) {
+			break
+		}
+
+		pos++
+	}
+
+	return pos
+}
+
 // skipURLFromColon reports whether s[colonPos:] starts a URL scheme separator
 // ("://" preceded by scheme letters or "mailto:") and returns the index after
 // the URL span so emoji expansion does not corrupt paths/queries containing ":code:".
@@ -265,12 +294,7 @@ func skipURLFromColon(s string, colonPos int) (int, bool) {
 		return colonPos, false
 	}
 
-	pos := colonPos + 1
-	for pos < len(s) && !isURLTerminator(s[pos]) {
-		pos++
-	}
-
-	return pos, true
+	return scanURLSpanEnd(s, colonPos+1), true
 }
 
 // EmojiReplaceAliases scans the input and replaces :alias: tokens with Unicode emojis.

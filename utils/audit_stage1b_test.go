@@ -1,6 +1,7 @@
 package utils
 
 import (
+	"maps"
 	"strings"
 	"testing"
 	"time"
@@ -52,6 +53,7 @@ func TestEmojiPipelineProtectionAndBoundaryChecks(t *testing.T) {
 		"user:id: 42",
 		"https://example.com/a:id:b",
 		"https://example.com/:id:/test",
+		"https://en.wikipedia.org/wiki/Foo_(bar)/:id:/baz",
 		"mailto:user:id:foo@example.com",
 	} {
 		assert.Equal(t, untouched, EmojiReplaceAliases(untouched, nil), "must not corrupt %q", untouched)
@@ -61,6 +63,7 @@ func TestEmojiPipelineProtectionAndBoundaryChecks(t *testing.T) {
 	assert.Equal(t, "😄👋", EmojiReplaceAliases(":smile::wave:", nil))
 	assert.Equal(t, "(😄)!", EmojiReplaceAliases("(:smile:)!", nil))
 	assert.Equal(t, "https://example.com/:id:/test 😄", EmojiReplaceAliases("https://example.com/:id:/test :smile:", nil))
+	assert.Equal(t, "(https://example.com/:id:) 😄", EmojiReplaceAliases("(https://example.com/:id:) :smile:", nil))
 }
 
 func TestEmojiCustomUnicodeSkinTonesAndVariants(t *testing.T) {
@@ -140,6 +143,33 @@ func TestTopicMergeStage1bDPBoundaryAndAlignment(t *testing.T) {
 	ircNum := FormatTopic(rawNum, singleDigitOpts)
 	assert.Contains(t, ircNum, "\x034\x02\x022026 notes")
 	assert.Equal(t, "Release [2026 notes](https://example.com/v2)", MergeTopicEdit(rawNum, strings.Replace(ircNum, "/v1", "/v2", 1), singleDigitOpts))
+
+	// Review fixes: keycap emoji guards, guarded re-open after inline code, and outer toggle re-open.
+	rawKeycapLbl := "Step [:one:](https://example.com/v1)"
+	ircKeycapLbl := FormatTopic(rawKeycapLbl, singleDigitOpts)
+	assert.Contains(t, ircKeycapLbl, "\x034\x02\x021\ufe0f\u20e3\x03")
+	assert.Equal(t, "Step [:one:](https://example.com/v2)", MergeTopicEdit(rawKeycapLbl, strings.Replace(ircKeycapLbl, "/v1", "/v2", 1), singleDigitOpts))
+
+	rawKeycapAfter := "[foo](https://example.com/v1):one:"
+	ircKeycapAfter := FormatTopic(rawKeycapAfter, singleDigitOpts)
+	assert.Contains(t, ircKeycapAfter, "\x03\x02\x021\ufe0f\u20e3")
+	assert.Equal(t, "[foo](https://example.com/v2):one:", MergeTopicEdit(rawKeycapAfter, strings.Replace(ircKeycapAfter, "/v1", "/v2", 1), singleDigitOpts))
+
+	rawCommaAfterCode := "Read [see `foo`,5](https://example.com)"
+	ircCommaAfterCode := FormatTopic(rawCommaAfterCode, opts)
+	assert.Contains(t, ircCommaAfterCode, "\x0310\x02\x02,5\x03")
+	assert.Equal(t, "Read [see `foo`,6](https://example.com)", MergeTopicEdit(rawCommaAfterCode, strings.Replace(ircCommaAfterCode, ",5", ",6", 1), opts))
+
+	for _, linkStyle := range []string{"\x1f", "\x1f\x0310"} {
+		styleOpts := ProcessMessageOpts{LinkText: linkStyle}
+		rawToggleCode := "Read [see `foo`:smile:](https://example.com)"
+		ircToggleCode := FormatTopic(rawToggleCode, styleOpts)
+		assert.Equal(t, "Read [see `bar`:smile:](https://example.com)", MergeTopicEdit(rawToggleCode, strings.Replace(ircToggleCode, "foo", "bar", 1), styleOpts))
+	}
+
+	rawBoldCodeEmoji := "**see `foo`:smile:**"
+	ircBoldCodeEmoji := FormatTopic(rawBoldCodeEmoji, ProcessMessageOpts{})
+	assert.Equal(t, "**see `bar`:smile:**", MergeTopicEdit(rawBoldCodeEmoji, strings.Replace(ircBoldCodeEmoji, "foo", "bar", 1), ProcessMessageOpts{}))
 }
 
 func TestOpeningColorGuardsAndIrc2MarkdownPolish(t *testing.T) {
@@ -159,15 +189,41 @@ func TestOpeningColorGuardsAndIrc2MarkdownPolish(t *testing.T) {
 	assert.Contains(t, fl, "\x034\x02\x022026\x03")
 	assert.Contains(t, fl, "\x034\x02\x02192.168.1.1\x03")
 
+	// Colored link labels still expand emojis/underscores and guard post-emphasis/post-emoji/post-token sequences.
+	assert.Contains(t, FormatMarkdownAndEmojiWithOpts("[:smile:](https://example.com)", ProcessMessageOpts{LinkText: "\x0310"}), "\x0310😄\x03")
+	assert.Contains(t, FormatMarkdownAndEmojiWithOpts("[:smile:](https://example.com)", ProcessMessageOpts{LinkText: "\x0310,14"}), "\x0310,14😄\x03")
+	assert.Contains(t, FormatMarkdownAndEmojiWithOpts("[_italic_](https://example.com)", ProcessMessageOpts{LinkText: "\x0310"}), "\x0310\x1ditalic\x1d\x03")
+	assert.Contains(t, FormatMarkdownAndEmojiWithOpts("[:one:](https://example.com)", ProcessMessageOpts{LinkText: "\x034"}), "\x034\x02\x021\ufe0f\u20e3\x03")
+	assert.Contains(t, FormatMarkdownAndEmojiWithOpts("[foo](https://example.com):one:", ProcessMessageOpts{LinkText: "\x034"}), "\x03\x02\x021\ufe0f\u20e3")
+	assert.Contains(t, FormatMarkdownAndEmojiWithOpts("# [**2026**](https://example.com)", ProcessMessageOpts{LinkText: "\x034"}), "\x034\x02\x022026\x03")
+	assert.Contains(t, FormatMarkdownAndEmojiWithOpts("# [foo](https://example.com)**2026**", ProcessMessageOpts{LinkText: "\x034"}), "\x03\x02\x022026")
+	assert.Contains(t, FormatMarkdownAndEmojiWithOpts(`[see `+"`foo`"+`\,5](https://example.com)`, ProcessMessageOpts{LinkText: "\x0310", InlineCodeChar: "`"}), "\x0310\x02\x02,5\x03")
+
 	// #22: Irc2Markdown / reverseLinks avoids false positives and handles balanced-paren URLs and \x02\x02 guards.
 	assert.Equal(t, "Please see NOTE (important)", Irc2Markdown("Please see \x1fNOTE\x1f (important)"))
 	assert.Equal(t, " (https://example.com)", Irc2Markdown("\x1f\x1f (https://example.com)"))
 	assert.Equal(t, "[A](https://a.com/x(1)y)", Irc2Markdown("\x1fA\x1f (\x1dhttps://a.com/x(1)y\x1d)"))
 	assert.Equal(t, "2026", Irc2Markdown("\x034\x02\x022026\x03"))
+	assert.Equal(t, "**hello 2026 world**", Irc2Markdown("\x02hello \x034\x02\x022026\x03 world\x02"))
+	assert.Equal(t, "**2026** [docs](https://example.com)", Irc2Markdown("\x02\x034\x02\x022026\x03\x02 \x1fdocs\x1f (https://example.com)"))
+
+	boldLink := FormatMarkdownAndEmojiWithOpts("**[2026](https://example.com)**", ProcessMessageOpts{LinkText: "\x1f\x034"})
+	assert.Equal(t, "**[2026](https://example.com)**", Irc2Markdown(boldLink))
 }
 
 func TestTimezoneInvalidCacheCapAndCrossDayLocalTime(t *testing.T) {
-	t.Parallel()
+	tzCacheMu.Lock()
+
+	savedInvalid := maps.Clone(invalidTZCache)
+
+	tzCacheMu.Unlock()
+	t.Cleanup(func() {
+		tzCacheMu.Lock()
+
+		invalidTZCache = savedInvalid
+
+		tzCacheMu.Unlock()
+	})
 
 	// Oversized timezone strings are rejected without entering invalidTZCache.
 	oversized := strings.Repeat("A", maxTimezoneNameLen+10)
