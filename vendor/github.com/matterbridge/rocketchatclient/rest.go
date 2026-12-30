@@ -125,10 +125,21 @@ func (c *Client) setAuthenticatedMe(me *User) {
 		return
 	}
 
-	merged := c.storeFetchedUser(me)
+	if me.ID != "" && me.Status != "" {
+		merged := c.storeFetchedUser(me)
+		if me.ID != c.UserID() {
+			c.authMu.Lock()
+			c.me = cloneUser(merged)
+			c.authMu.Unlock()
+		}
+
+		return
+	}
+
+	c.cache.upsertUser(me)
 
 	c.authMu.Lock()
-	c.me = cloneUser(merged)
+	c.me = cloneUser(me)
 	c.authMu.Unlock()
 }
 
@@ -1798,15 +1809,10 @@ func (c *Client) reauthenticatePassword(ctx context.Context, staleToken string) 
 	c.userID = data.UserID
 	c.authToken = data.AuthToken
 	c.tokenLogin = false
-
-	if data.Me != nil {
-		c.me = data.Me
-	}
-
 	c.authMu.Unlock()
 
 	if data.Me != nil {
-		c.cache.upsertUser(data.Me)
+		c.setAuthenticatedMe(data.Me)
 	}
 
 	return nil

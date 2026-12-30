@@ -1,6 +1,7 @@
 package matterclient
 
 import (
+	"bytes"
 	"errors"
 	"io"
 	"net"
@@ -15,6 +16,7 @@ import (
 	"time"
 
 	"github.com/mattermost/mattermost/server/public/model"
+	"github.com/sirupsen/logrus"
 )
 
 func TestHTTP2TransportHardening(t *testing.T) {
@@ -244,11 +246,13 @@ func TestServerAliveReusesHTTPClientWithoutAuth(t *testing.T) {
 		newConns     atomic.Int32
 		logoutAuth   atomic.Value
 		logoutCookie atomic.Value
+		logoutUA     atomic.Value
 		meAuthHeader atomic.Value
 	)
 
 	logoutAuth.Store("")
 	logoutCookie.Store("")
+	logoutUA.Store("")
 	meAuthHeader.Store("")
 
 	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -259,6 +263,7 @@ func TestServerAliveReusesHTTPClientWithoutAuth(t *testing.T) {
 		case "/api/v4/users/logout":
 			logoutAuth.Store(r.Header.Get(model.HeaderAuth))
 			logoutCookie.Store(r.Header.Get("Cookie"))
+			logoutUA.Store(r.Header.Get("User-Agent"))
 
 			_, _ = io.WriteString(w, `{"status":"OK"}`)
 		case "/api/v4/users/me":
@@ -280,8 +285,11 @@ func TestServerAliveReusesHTTPClientWithoutAuth(t *testing.T) {
 
 	c := New("alice", "pass", "team", strings.TrimPrefix(srv.URL, "http://"), "")
 	c.NoTLS = true
+	c.UserAgent = "matterircd-test/1.0"
 	c.Client = c.newAPIv4Client(true)
 	c.Client.AuthToken = "secret-session-token"
+	c.Client.HTTPHeader["Authorization"] = "Bearer injected-header-token"
+	c.Client.HTTPHeader["cookie"] = "MMAUTHTOKEN=injected-header-cookie"
 	c.storeAuthToken("secret-session-token")
 
 	jar, err := cookiejar.New(nil)
@@ -310,6 +318,10 @@ func TestServerAliveReusesHTTPClientWithoutAuth(t *testing.T) {
 		t.Fatalf("expected serverAlive /users/logout to omit Cookie header, got %q", got)
 	}
 
+	if got, _ := logoutUA.Load().(string); got != "matterircd-test/1.0" {
+		t.Fatalf("expected serverAlive /users/logout to preserve User-Agent header, got %q", got)
+	}
+
 	if c.Client.AuthToken != "secret-session-token" {
 		t.Fatalf("expected serverAlive to leave m.Client.AuthToken intact, got %q", c.Client.AuthToken)
 	}
@@ -326,5 +338,94 @@ func TestServerAliveReusesHTTPClientWithoutAuth(t *testing.T) {
 
 	if got := newConns.Load(); got != 1 {
 		t.Fatalf("expected serverAlive + GetMe to share 1 TCP connection, opened %d", got)
+	}
+}
+
+func TestServerAliveFallbackWhenClientNil(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set(model.HeaderVersionId, "11.7.7")
+		w.Header().Set("Content-Type", "application/json")
+
+		if r.URL.Path == "/api/v4/users/logout" {
+			_, _ = io.WriteString(w, `{"status":"OK"}`)
+
+			return
+		}
+
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+
+	c := New("alice", "pass", "team", strings.TrimPrefix(srv.URL, "http://"), "")
+	c.NoTLS = true
+	c.Client = nil
+
+	probe, cleanup := c.newServerAliveClient()
+	if probe == nil || cleanup == nil {
+		t.Fatalf("expected non-nil fallback client and cleanup when m.Client is nil, got probe=%v cleanup=%v", probe != nil, cleanup != nil)
+	}
+
+	cleanup()
+
+	err := c.serverAlive(t.Context(), nil)
+	if err != nil {
+		t.Fatalf("serverAlive with nil m.Client failed: %v", err)
+	}
+}
+
+func TestServerAliveReportsHTTP2OnReusedTLSConn(t *testing.T) {
+	var newConns atomic.Int32
+
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set(model.HeaderVersionId, "11.7.7")
+		w.Header().Set("Content-Type", "application/json")
+
+		switch r.URL.Path {
+		case "/api/v4/users/me":
+			_, _ = io.WriteString(w, `{"id":"u1","username":"alice"}`)
+		case "/api/v4/users/logout":
+			_, _ = io.WriteString(w, `{"status":"OK"}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	srv.EnableHTTP2 = true
+	srv.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+		if state == http.StateNew {
+			newConns.Add(1)
+		}
+	}
+
+	srv.StartTLS()
+	defer srv.Close()
+
+	c := New("alice", "pass", "team", strings.TrimPrefix(srv.URL, "https://"), "")
+	c.SkipTLSVerify = true
+	c.Client = c.newAPIv4Client(true)
+
+	var logBuf bytes.Buffer
+
+	l := logrus.New()
+	l.SetOutput(&logBuf)
+	l.SetLevel(logrus.InfoLevel)
+	c.logger = logrus.NewEntry(l)
+
+	// Warm the pooled TLS+HTTP/2 connection before calling serverAlive.
+	_, _, err := c.Client.GetMe(t.Context(), "")
+	if err != nil {
+		t.Fatalf("GetMe warmup failed: %v", err)
+	}
+
+	err = c.serverAlive(t.Context(), nil)
+	if err != nil {
+		t.Fatalf("serverAlive failed: %v", err)
+	}
+
+	if got := newConns.Load(); got != 1 {
+		t.Fatalf("expected reused TLS+HTTP/2 connection (1 conn), opened %d", got)
+	}
+
+	if !strings.Contains(logBuf.String(), "protocol: HTTP/2.0") {
+		t.Fatalf("expected serverAlive log to report HTTP/2.0 on reused TLS conn, got %q", logBuf.String())
 	}
 }

@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"maps"
 	"net"
 	"net/http"
 	"net/http/cookiejar"
@@ -1017,6 +1016,53 @@ func formatNegotiatedProto(p *string) string {
 	return *p
 }
 
+func cloneProbeHeaders(src map[string]string) map[string]string {
+	if len(src) == 0 {
+		return nil
+	}
+
+	dst := make(map[string]string, len(src))
+	for k, v := range src {
+		if strings.EqualFold(k, model.HeaderAuth) || strings.EqualFold(k, "Cookie") {
+			continue
+		}
+
+		dst[k] = v
+	}
+
+	if len(dst) == 0 {
+		return nil
+	}
+
+	return dst
+}
+
+func newProtoTrace(negotiatedProto *atomic.Pointer[string]) *httptrace.ClientTrace {
+	record := func(proto string) {
+		if proto != "" {
+			p := proto
+			negotiatedProto.Store(&p)
+		}
+	}
+
+	return &httptrace.ClientTrace{
+		TLSHandshakeDone: func(state tls.ConnectionState, err error) {
+			if err == nil {
+				record(state.NegotiatedProtocol)
+			}
+		},
+		GotConn: func(info httptrace.GotConnInfo) {
+			if negotiatedProto.Load() != nil {
+				return
+			}
+
+			if tc, ok := info.Conn.(interface{ ConnectionState() tls.ConnectionState }); ok {
+				record(tc.ConnectionState().NegotiatedProtocol)
+			}
+		},
+	}
+}
+
 func (m *Client) newServerAliveClient() (*model.Client4, func()) {
 	m.RLock()
 	sharedClient := m.Client
@@ -1028,7 +1074,7 @@ func (m *Client) newServerAliveClient() (*model.Client4, func()) {
 			Transport: sharedClient.HTTPClient.Transport,
 			Timeout:   sharedClient.HTTPClient.Timeout,
 		}
-		probeClient.HTTPHeader = maps.Clone(sharedClient.HTTPHeader)
+		probeClient.HTTPHeader = cloneProbeHeaders(sharedClient.HTTPHeader)
 
 		return probeClient, nil
 	}
@@ -1045,15 +1091,7 @@ func (m *Client) serverAlive(ctx context.Context, b *backoff.Backoff) error {
 
 	var negotiatedProto atomic.Pointer[string]
 
-	trace := &httptrace.ClientTrace{
-		TLSHandshakeDone: func(state tls.ConnectionState, err error) {
-			if err == nil && state.NegotiatedProtocol != "" {
-				proto := state.NegotiatedProtocol
-				negotiatedProto.Store(&proto)
-			}
-		},
-	}
-	traceCtx := httptrace.WithClientTrace(ctx, trace)
+	traceCtx := httptrace.WithClientTrace(ctx, newProtoTrace(&negotiatedProto))
 
 	// Probe with an unauthenticated ephemeral Client4 that shares only m.Client's
 	// HTTP Transport (with Jar: nil) when available so the TLS + HTTP/2 connection

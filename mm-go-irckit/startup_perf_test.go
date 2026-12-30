@@ -214,4 +214,72 @@ func TestFinishInitialUsersSyncDeduplicatesGetUsers(t *testing.T) {
 		assert.True(t, ok)
 		assert.NotNil(t, carol)
 	})
+
+	t.Run("async user loader defers &users join when UsersReady is false", func(t *testing.T) {
+		br := &asyncStartupPerfBridge{
+			startupPerfBridge: &startupPerfBridge{
+				replayTestBridge: &replayTestBridge{
+					protocol: "mattermost",
+					me:       &bridge.UserInfo{Nick: "me", User: "u-me", Me: true},
+				},
+				users: []*bridge.UserInfo{
+					{Nick: "alice", User: "u-alice", Ghost: true},
+				},
+			},
+			ready: false,
+		}
+
+		u, _ := newTestUserBridge(t, "", br.replayTestBridge)
+		u.Nick = "me"
+		u.User = "u-me"
+
+		u.eventLoopMutex.Lock()
+		u.beginBridgeSessionLocked()
+		u.setBridgeLocked(br)
+		u.eventLoopMutex.Unlock()
+
+		u.markLoginReady()
+
+		u.addUsersToChannels()
+		u.sessionWg.Wait()
+
+		assert.False(t, u.Srv.Channel("&users").HasUser(u), "async user loader must not join &users before UsersReady()")
+		assert.False(t, u.usersLoadDone.Load())
+	})
+
+	t.Run("non-async bridge with zero users still completes usersLoadDone", func(t *testing.T) {
+		br := &startupPerfBridge{
+			replayTestBridge: &replayTestBridge{
+				protocol: "whatsapp",
+				me:       &bridge.UserInfo{Nick: "me", User: "u-me", Me: true},
+			},
+		}
+
+		u, _ := newTestUserBridge(t, "", br.replayTestBridge)
+		u.Nick = "me"
+		u.User = "u-me"
+
+		u.eventLoopMutex.Lock()
+		u.beginBridgeSessionLocked()
+		u.setBridgeLocked(br)
+		u.eventLoopMutex.Unlock()
+
+		u.markLoginReady()
+
+		u.addUsersToChannels()
+		u.sessionWg.Wait()
+
+		assert.True(t, u.usersLoadDone.Load(), "zero-user non-async bridge must still complete usersLoadDone")
+		assert.False(t, u.Srv.Channel("&users").HasUser(u))
+	})
+}
+
+type asyncStartupPerfBridge struct {
+	*startupPerfBridge
+
+	ready bool
+}
+
+func (b *asyncStartupPerfBridge) UsersReady() bool {
+	return b.ready
 }

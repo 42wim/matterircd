@@ -1641,10 +1641,11 @@ func (c *Client) prefetchUsers(ctx context.Context) {
 	}
 
 	// Probe with count=1 (without deprecated query/fields parameters that
-	// modern Rocket.Chat servers reject with HTTP 400) using a short single-attempt
-	// timeout so oversized public servers bail quickly instead of hanging for 30s.
+	// modern Rocket.Chat servers reject with HTTP 400) under a short timeout
+	// so oversized public servers bail within 5s instead of hanging for 30s,
+	// while still allowing one retry on quick transient 5xx/429 responses.
 	probeCtx, probeCancel := context.WithTimeout(ctx, userProbeTimeout)
-	firstResp, err := c.listUsersWithMaxAttempts(probeCtx, 0, 1, 1)
+	firstResp, err := c.listUsersWithMaxAttempts(probeCtx, 0, 1, 2)
 
 	probeCancel()
 
