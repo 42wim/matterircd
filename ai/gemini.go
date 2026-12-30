@@ -630,6 +630,11 @@ func (c *GeminiClient) Project() string {
 	return c.project
 }
 
+// Location returns the resolved GCP location/region.
+func (c *GeminiClient) Location() string {
+	return c.location
+}
+
 // BaseURL returns the configured base URL.
 func (c *GeminiClient) BaseURL() string {
 	if c.baseURL != "" {

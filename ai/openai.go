@@ -6,8 +6,25 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"strings"
 )
+
+// RequiresOpenAIToken reports whether baseURL targets a hosted OpenAI-compatible
+// endpoint that requires a bearer token.
+func RequiresOpenAIToken(baseURL string) bool {
+	u, err := url.Parse(strings.TrimSpace(baseURL))
+	if err != nil {
+		return false
+	}
+
+	switch strings.ToLower(u.Hostname()) {
+	case "api.deepseek.com", "api.meta.ai", "api.openai.com", "api.x.ai", "inference.hetzner.com":
+		return true
+	default:
+		return false
+	}
+}
 
 type OpenAIClient struct {
 	token      string
@@ -65,7 +82,7 @@ func (c *OpenAIClient) Summarize(ctx context.Context, prompt string, thinking st
 		return nil, err
 	}
 
-	url := c.baseURL + "/chat/completions"
+	endpoint := c.baseURL + "/chat/completions"
 
 	headers := map[string]string{
 		headerContentType: contentTypeJSON,
@@ -74,7 +91,7 @@ func (c *OpenAIClient) Summarize(ctx context.Context, prompt string, thinking st
 		headers[headerAuthorization] = "Bearer " + c.token
 	}
 
-	resp, err := doPostWithRetry(ctx, c.httpClient, "openai", url, headers, rawJSON)
+	resp, err := doPostWithRetry(ctx, c.httpClient, "openai", endpoint, headers, rawJSON)
 	if err != nil {
 		return nil, fmt.Errorf("OpenAI API request failed: %w", err)
 	}

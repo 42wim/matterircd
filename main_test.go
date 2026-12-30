@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -135,7 +136,7 @@ func TestStartRetriesTransientAcceptErrorAndStopsCleanly(t *testing.T) {
 	go func() {
 		defer close(done)
 
-		start(ln, stopCh)
+		start(ln, stopCh, nil)
 	}()
 
 	select {
@@ -277,7 +278,10 @@ func TestOpenProtoDBsIsolationAndSharedReuse(t *testing.T) {
 
 	t.Cleanup(perProtoCfg.Close)
 
-	opened, protoDBs, bound := openProtoDBs(perProtoCfg.Current(), filepath.Join(dir, "default.db"))
+	opened, protoDBs, bound, err := openProtoDBs(perProtoCfg.Current(), filepath.Join(dir, "default.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
 	defer func() {
 		for _, db := range opened {
 			_ = db.Close()
@@ -311,7 +315,10 @@ func TestOpenProtoDBsIsolationAndSharedReuse(t *testing.T) {
 
 	t.Cleanup(sharedCfg.Close)
 
-	sharedOpened, sharedProtoDBs, sharedBound := openProtoDBs(sharedCfg.Current(), sharedDBPath)
+	sharedOpened, sharedProtoDBs, sharedBound, err := openProtoDBs(sharedCfg.Current(), sharedDBPath)
+	if err != nil {
+		t.Fatal(err)
+	}
 	defer func() {
 		for _, db := range sharedOpened {
 			_ = db.Close()
@@ -577,4 +584,275 @@ func TestResolveTLSPaths(t *testing.T) {
 	})
 	assert.Equal(t, "/custom/fullchain.pem", cert)
 	assert.Equal(t, "/custom/privkey.pem", key)
+}
+
+func TestOpenProtoDBsCanonicalizesEquivalentPathsAndCleansUpOnError(t *testing.T) {
+	setTestMainLogger(t)
+
+	dir := t.TempDir()
+	basePath := filepath.Join(dir, "shared.db")
+	messyPath := filepath.Join(dir, ".", "sub", "..", "shared.db")
+
+	cfgPath := filepath.Join(dir, "equiv.toml")
+	toml := "[bridge]\nDisable = true\n\n[mattermost]\nDisable = false\nLastViewedSaveFile = \"" + basePath + "\"\n\n[matrix]\nDisable = false\nLastViewedSaveFile = \"" + messyPath + "\"\n"
+
+	err := os.WriteFile(cfgPath, []byte(toml), 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	testCfg, err := config.Load(cfgPath, pflag.NewFlagSet("test-equiv", pflag.ContinueOnError))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Cleanup(testCfg.Close)
+
+	opened, protoDBs, bound, err := openProtoDBs(testCfg.Current(), basePath)
+	if err != nil {
+		t.Fatalf("expected equivalent DB paths to share one handle without lock failure, got: %v", err)
+	}
+	defer func() {
+		for _, db := range opened {
+			_ = db.Close()
+		}
+	}()
+
+	assert.Len(t, opened, 1)
+	assert.Equal(t, protoDBs["mattermost"], protoDBs["matrix"])
+	assert.Equal(t, basePath, bound["matrix"])
+
+	// Error opening a second DB closes already-opened handles and returns an error.
+	missingDirDB := filepath.Join(dir, "no-such-dir", "slack.db")
+	errCfgPath := filepath.Join(dir, "err.toml")
+	errTOML := "[bridge]\nDisable = true\n\n[mattermost]\nDisable = false\nLastViewedSaveFile = \"" + filepath.Join(dir, "ok.db") + "\"\n\n[slack]\nDisable = false\nLastViewedSaveFile = \"" + missingDirDB + "\"\n"
+
+	err = os.WriteFile(errCfgPath, []byte(errTOML), 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	errCfg, err := config.Load(errCfgPath, pflag.NewFlagSet("test-err", pflag.ContinueOnError))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Cleanup(errCfg.Close)
+
+	errOpened, _, _, err := openProtoDBs(errCfg.Current(), basePath)
+	if err == nil {
+		t.Fatal("expected openProtoDBs to fail for missing parent directory")
+	}
+
+	assert.Nil(t, errOpened)
+
+	// Verify ok.db was closed cleanly by reopening it without hitting a lock timeout.
+	reopen, openErr := bolt.Open(filepath.Join(dir, "ok.db"), 0o600, &bolt.Options{Timeout: 200 * time.Millisecond})
+	if openErr != nil {
+		t.Fatalf("expected ok.db to be unlocked after partial openProtoDBs failure, got: %v", openErr)
+	}
+
+	_ = reopen.Close()
+}
+
+func TestProfilingControllerImmediateRestartAndUnexpectedExit(t *testing.T) {
+	setTestMainLogger(t)
+
+	ctrl := &profilingController{}
+	defer ctrl.stop()
+
+	ctrl.apply(&config.RuntimeConfig{
+		GlobalConfig: config.GlobalConfig{
+			Profiling:     true,
+			ProfilingBind: "127.0.0.1:0",
+		},
+	})
+
+	ctrl.mu.Lock()
+	firstSrv := ctrl.server
+	addr := ctrl.actualAddr
+	ctrl.mu.Unlock()
+
+	if firstSrv == nil || addr == "" {
+		t.Fatalf("expected running profiling server with bound address, got srv=%v addr=%q", firstSrv, addr)
+	}
+
+	// Unrelated reload keeping "127.0.0.1:0" must not spuriously restart the server.
+	ctrl.apply(&config.RuntimeConfig{
+		GlobalConfig: config.GlobalConfig{
+			Profiling:     true,
+			ProfilingBind: "127.0.0.1:0",
+		},
+	})
+
+	ctrl.mu.Lock()
+	assert.Same(t, firstSrv, ctrl.server)
+	ctrl.mu.Unlock()
+
+	// Immediate same-port stop + start must not hit EADDRINUSE.
+	for range 10 {
+		ctrl.apply(&config.RuntimeConfig{
+			GlobalConfig: config.GlobalConfig{
+				Profiling:     false,
+				ProfilingBind: addr,
+			},
+		})
+		ctrl.apply(&config.RuntimeConfig{
+			GlobalConfig: config.GlobalConfig{
+				Profiling:     true,
+				ProfilingBind: addr,
+			},
+		})
+
+		ctrl.mu.Lock()
+		gotAddr := ctrl.actualAddr
+		ctrl.mu.Unlock()
+		assert.Equal(t, addr, gotAddr)
+	}
+
+	// Unexpected serve exit clears state and closes the listener so subsequent reload restarts cleanly.
+	ctrl.mu.Lock()
+	activeSrv := ctrl.server
+	serveDone := ctrl.serveDone
+	ctrl.mu.Unlock()
+
+	ctrl.handleUnexpectedServeExit(activeSrv, errors.New("boom"))
+	<-serveDone
+
+	ctrl.mu.Lock()
+	assert.Nil(t, ctrl.server)
+	assert.Nil(t, ctrl.ln)
+	ctrl.mu.Unlock()
+
+	ctrl.apply(&config.RuntimeConfig{
+		GlobalConfig: config.GlobalConfig{
+			Profiling:     true,
+			ProfilingBind: addr,
+		},
+	})
+
+	ctrl.mu.Lock()
+	restarted := ctrl.server
+	ctrl.mu.Unlock()
+	assert.NotNil(t, restarted)
+}
+
+func TestConnTrackerCleanupAndGracefulDrain(t *testing.T) {
+	setTestMainLogger(t)
+
+	tracker := newConnTracker()
+
+	// Normal client disconnect removes connection from tracker immediately.
+	c1, s1 := net.Pipe()
+	done1 := make(chan struct{})
+
+	ok := tracker.startConn(s1, func(c net.Conn) {
+		_ = c.Close()
+
+		close(done1)
+	})
+	assert.True(t, ok)
+
+	<-done1
+
+	_ = c1.Close()
+
+	tracker.mu.Lock()
+	assert.Empty(t, tracker.conns)
+	tracker.mu.Unlock()
+
+	// Active connection is closed and awaited by drainActiveConnections.
+	c2, s2 := net.Pipe()
+	defer c2.Close()
+
+	started := make(chan struct{})
+	exited := make(chan struct{})
+
+	ok = tracker.startConn(s2, func(c net.Conn) {
+		close(started)
+
+		var buf [1]byte
+
+		_, _ = c.Read(buf[:])
+
+		close(exited)
+	})
+	assert.True(t, ok)
+
+	<-started
+
+	drainActiveConnections(tracker, 2*time.Second)
+
+	select {
+	case <-exited:
+	default:
+		t.Fatal("expected drainActiveConnections to wait for in-flight handler exit")
+	}
+
+	// Connections accepted after closeAll are immediately closed and rejected.
+	c3, s3 := net.Pipe()
+	defer c3.Close()
+
+	assert.False(t, tracker.startConn(s3, func(_ net.Conn) {
+		t.Error("handler must not run after closeAll")
+	}))
+
+	err := tracker.waitHandshakes(context.Background())
+	assert.NoError(t, err)
+}
+
+func TestSetupLogReloadHookDeduplicatesUnchangedLevel(t *testing.T) {
+	prevLogger := logger
+	buf := &syncBuffer{}
+	l := logrus.New()
+	l.SetFormatter(&logrus.TextFormatter{DisableQuote: true})
+	l.SetOutput(buf)
+	logger = logrus.NewEntry(l)
+
+	t.Cleanup(func() { logger = prevLogger })
+
+	cfgPath := filepath.Join(t.TempDir(), "matterircd.toml")
+
+	err := os.WriteFile(cfgPath, []byte("debug = true\n"), 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	testCfg, err := config.Load(cfgPath, pflag.NewFlagSet("test-log-reload", pflag.ContinueOnError))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Cleanup(testCfg.Close)
+
+	stop := setupLogReloadHook(testCfg)
+	defer stop()
+
+	assert.Equal(t, 1, strings.Count(buf.String(), "enabling debug"))
+
+	// Unrelated reload with debug still true must not re-log "enabling debug".
+	err = os.WriteFile(cfgPath, []byte("debug = true\ngops = false\n"), 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	err = testCfg.Reload()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	assert.Equal(t, 1, strings.Count(buf.String(), "enabling debug"))
+
+	// Switching to trace logs "enabling trace" once.
+	err = os.WriteFile(cfgPath, []byte("trace = true\n"), 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	err = testCfg.Reload()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	assert.Equal(t, 1, strings.Count(buf.String(), "enabling trace"))
 }

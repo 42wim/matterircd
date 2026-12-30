@@ -594,7 +594,7 @@ func summarize(u *User, toUser *User, args []string, service string) {
 			return
 		}
 
-		if token == "" && (strings.Contains(baseURL, "api.deepseek.com") || strings.Contains(baseURL, "api.meta.ai") || strings.Contains(baseURL, "api.openai.com") || strings.Contains(baseURL, "api.x.ai") || strings.Contains(baseURL, "inference.hetzner.com")) {
+		if token == "" && ai.RequiresOpenAIToken(baseURL) {
 			u.MsgUser(toUser, fmt.Sprintf("%s AI is not configured (missing token).", provider))
 
 			return

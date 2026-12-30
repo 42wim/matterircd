@@ -2,6 +2,7 @@ package irckit
 
 import (
 	"cmp"
+	"context"
 	"errors"
 	"fmt"
 	"strings"
@@ -121,7 +122,55 @@ type ServerConfig struct {
 var (
 	serviceName   = "service"
 	activeClients atomic.Int64
+
+	activeSessionsMu     sync.Mutex
+	activeSessionsCount  int
+	activeSessionsZeroCh chan struct{}
 )
+
+func trackActiveSessionStart() {
+	activeSessionsMu.Lock()
+	if activeSessionsCount == 0 {
+		activeSessionsZeroCh = make(chan struct{})
+	}
+
+	activeSessionsCount++
+	activeSessionsMu.Unlock()
+}
+
+func trackActiveSessionDone() {
+	activeSessionsMu.Lock()
+	activeSessionsCount--
+
+	if activeSessionsCount == 0 && activeSessionsZeroCh != nil {
+		close(activeSessionsZeroCh)
+		activeSessionsZeroCh = nil
+	}
+
+	activeSessionsMu.Unlock()
+}
+
+// WaitActiveSessions blocks until all active IRC client sessions have completed
+// teardown (bridge logout, channel cleanup, and service commands) or ctx expires.
+func WaitActiveSessions(ctx context.Context) error {
+	for {
+		activeSessionsMu.Lock()
+		if activeSessionsCount == 0 {
+			activeSessionsMu.Unlock()
+
+			return nil
+		}
+
+		ch := activeSessionsZeroCh
+		activeSessionsMu.Unlock()
+
+		select {
+		case <-ch:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+}
 
 func (c ServerConfig) Server() Server {
 	activeClients.Add(1)
@@ -762,7 +811,13 @@ func (s *server) Connect(u *User) error {
 
 	u.startWriteLoop()
 
-	go s.handle(u)
+	trackActiveSessionStart()
+
+	go func() {
+		defer trackActiveSessionDone()
+
+		s.handle(u)
+	}()
 
 	return nil
 }

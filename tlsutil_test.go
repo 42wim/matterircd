@@ -10,6 +10,7 @@ import (
 	"math/big"
 	"os"
 	"path/filepath"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -85,7 +86,15 @@ func TestKeypairReloaderLoadAndClose(t *testing.T) {
 		t.Fatalf("expected previous cert preserved after failed reload, got (%v, %v)", keptCert, err)
 	}
 
-	// Close is safe and idempotent.
+	// Close waits for the SIGHUP goroutine and ignores buffered signals after stop.
+	kpr.sigCh <- syscall.SIGHUP
+
 	kpr.Close()
 	kpr.Close()
+
+	select {
+	case <-kpr.doneCh:
+	default:
+		t.Fatal("expected Close() to wait until SIGHUP goroutine exited")
+	}
 }

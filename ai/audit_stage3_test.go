@@ -1304,3 +1304,28 @@ func TestOpenAIOmitsReasoningEffortAndClaudeClampsComponents(t *testing.T) {
 		t.Fatalf("parseClaudeUsage overflow = %+v, want zeros", overflow)
 	}
 }
+
+func TestRequiresOpenAIToken(t *testing.T) {
+	cases := []struct {
+		url  string
+		want bool
+	}{
+		{"https://api.openai.com/v1", true},
+		{"https://API.OPENAI.COM:443/v1", true},
+		{"https://api.deepseek.com/v1", true},
+		{"https://api.x.ai/v1", true},
+		{"https://api.meta.ai/v1", true},
+		{"https://inference.hetzner.com/v1", true},
+		{"http://localhost:11434/v1", false},
+		{"http://localhost:8080/api.openai.com/v1", false},
+		{"http://127.0.0.1:8080/v1?target=api.openai.com", false},
+		{"://invalid-url", false},
+		{"", false},
+	}
+
+	for _, tc := range cases {
+		if got := RequiresOpenAIToken(tc.url); got != tc.want {
+			t.Errorf("RequiresOpenAIToken(%q) = %v, want %v", tc.url, got, tc.want)
+		}
+	}
+}

@@ -16,7 +16,28 @@ type keypairReloader struct {
 	keyPath  string
 	stopOnce sync.Once
 	stopCh   chan struct{}
+	doneCh   chan struct{}
 	sigCh    chan os.Signal
+}
+
+func logTLSInfof(format string, args ...any) {
+	if l := logger; l != nil {
+		l.Infof(format, args...)
+
+		return
+	}
+
+	log.Printf(format, args...)
+}
+
+func logTLSWarnf(format string, args ...any) {
+	if l := logger; l != nil {
+		l.Warnf(format, args...)
+
+		return
+	}
+
+	log.Printf(format, args...)
 }
 
 func NewKeypairReloader(certPath, keyPath string) (*keypairReloader, error) {
@@ -24,6 +45,7 @@ func NewKeypairReloader(certPath, keyPath string) (*keypairReloader, error) {
 		certPath: certPath,
 		keyPath:  keyPath,
 		stopCh:   make(chan struct{}),
+		doneCh:   make(chan struct{}),
 		sigCh:    make(chan os.Signal, 1),
 	}
 
@@ -37,16 +59,24 @@ func NewKeypairReloader(certPath, keyPath string) (*keypairReloader, error) {
 	signal.Notify(result.sigCh, syscall.SIGHUP)
 
 	go func() {
+		defer close(result.doneCh)
+
 		for {
 			select {
 			case <-result.stopCh:
 				return
 			case <-result.sigCh:
-				log.Printf("Received SIGHUP, reloading TLS certificate and key from %q and %q", certPath, keyPath)
+				select {
+				case <-result.stopCh:
+					return
+				default:
+				}
+
+				logTLSInfof("Received SIGHUP, reloading TLS certificate and key from %q and %q", certPath, keyPath)
 
 				err := result.maybeReload()
 				if err != nil {
-					log.Printf("Keeping old TLS certificate because the new one could not be loaded: %v", err)
+					logTLSWarnf("Keeping old TLS certificate because the new one could not be loaded: %v", err)
 				}
 			}
 		}
@@ -63,6 +93,7 @@ func (kpr *keypairReloader) Close() {
 	kpr.stopOnce.Do(func() {
 		signal.Stop(kpr.sigCh)
 		close(kpr.stopCh)
+		<-kpr.doneCh
 	})
 }
 
