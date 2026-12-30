@@ -396,13 +396,11 @@ func (c *Client) SendReadReceipt(ctx context.Context, senderACI string, timestam
 }
 
 func (c *Client) sendDirectContent(ctx context.Context, peerACI string, ts uint64, content *signalpb.Content) error {
-	c.RLock()
-	sm := c.sm
-	c.RUnlock()
-
-	if sm == nil {
-		return ErrNotLinked
+	callCtx, sm, done, err := c.enterSessionSMCall(ctx)
+	if err != nil {
+		return err
 	}
+	defer done()
 
 	parsed, err := uuid.Parse(peerACI)
 	if err != nil {
@@ -411,9 +409,9 @@ func (c *Client) sendDirectContent(ctx context.Context, peerACI string, ts uint6
 
 	c.sentCache.Add(sentCacheKey(peerACI, ts), struct{}{})
 
-	logCtx := c.withLogCtx(ctx)
+	logCtx := c.withLogCtx(callCtx)
 
-	return c.retryAPICall(ctx, "SendMessage", func() error {
+	return c.retryAPICall(callCtx, "SendMessage", func() error {
 		res := sm.SendMessage(logCtx, libsignalgo.NewACIServiceID(parsed), content)
 		if !res.WasSuccessful {
 			if res.Error != nil {
@@ -428,19 +426,17 @@ func (c *Client) sendDirectContent(ctx context.Context, peerACI string, ts uint6
 }
 
 func (c *Client) sendGroupContent(ctx context.Context, groupID string, ts uint64, content *signalpb.Content) error {
-	c.RLock()
-	sm := c.sm
-	c.RUnlock()
-
-	if sm == nil {
-		return ErrNotLinked
+	callCtx, sm, done, err := c.enterSessionSMCall(ctx)
+	if err != nil {
+		return err
 	}
+	defer done()
 
 	c.sentCache.Add(sentCacheKey(groupID, ts), struct{}{})
 
-	logCtx := c.withLogCtx(ctx)
+	logCtx := c.withLogCtx(callCtx)
 
-	return c.retryAPICall(ctx, "SendGroupMessage", func() error {
+	return c.retryAPICall(callCtx, "SendGroupMessage", func() error {
 		res, err := sm.SendGroupMessage(logCtx, types.GroupIdentifier(groupID), content)
 		if err != nil {
 			return err
