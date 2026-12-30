@@ -4,16 +4,20 @@ package irckit
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 	"unicode/utf8"
 
+	"github.com/42wim/matterircd/ai"
 	"github.com/42wim/matterircd/bridge"
 )
 
@@ -452,4 +456,154 @@ func TestBuildSummarizeTranscriptBoundsBytesAndSkipsEmpty(t *testing.T) {
 	if out := rc.take(); !strings.Contains(out, "No messages found to summarize.") {
 		t.Fatalf("expected empty-transcript notice, got %q", out)
 	}
+}
+
+func TestFormatTokenNumberHandlesMinIntAndNegatives(t *testing.T) {
+	t.Parallel()
+
+	minIntWant := "-9,223,372,036,854,775,808"
+	if strconv.IntSize == 32 {
+		minIntWant = "-2,147,483,648"
+	}
+
+	tests := []struct {
+		in   int
+		want string
+	}{
+		{0, "0"},
+		{999, "999"},
+		{1000, "1,000"},
+		{1234567, "1,234,567"},
+		{-5, "-5"},
+		{-1000, "-1,000"},
+		{-100000, "-100,000"},
+		{-1234567, "-1,234,567"},
+		{math.MinInt, minIntWant},
+	}
+
+	for _, tt := range tests {
+		if got := formatTokenNumber(tt.in); got != tt.want {
+			t.Errorf("formatTokenNumber(%d) = %q, want %q", tt.in, got, tt.want)
+		}
+	}
+}
+
+func TestParseSummarizeLimitNegativeAndInvertedBounds(t *testing.T) {
+	t.Parallel()
+
+	q, err := parseSummarizeLimit(nil, -5, -10)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	if q.Count != 30 || q.MaxCount != 100 {
+		t.Fatalf("negative bounds = (%d, %d), want (30, 100)", q.Count, q.MaxCount)
+	}
+
+	q, err = parseSummarizeLimit(nil, 80, 20)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	if q.Count != 20 || q.MaxCount != 20 {
+		t.Fatalf("inverted bounds = (%d, %d), want (20, 20)", q.Count, q.MaxCount)
+	}
+}
+
+func TestSummarizeHelpUnknownProviderModelIsolationAndGeminiFallback(t *testing.T) {
+	t.Parallel()
+
+	br := &summarizeTestBridge{
+		replayTestBridge: &replayTestBridge{protocol: serviceMattermost},
+		dmChannels: map[string]*bridge.ChannelInfo{
+			"#dev": {ID: "ch-dev", Name: "dev"},
+		},
+		channelPosts: map[string][]*bridge.Event{
+			"ch-dev": {
+				{Data: &bridge.ChannelMessageEvent{Sender: &bridge.UserInfo{Nick: "alice"}, Text: "hello world"}},
+			},
+		},
+	}
+
+	svc := NewUser(nil)
+	svc.UserInfo = &bridge.UserInfo{Nick: serviceMattermost, User: serviceMattermost, Host: serviceName, Real: serviceMattermost}
+
+	t.Run("summarize help prints usage", func(t *testing.T) {
+		u, rc := newRecordingTestUserBridge(t, "[ai]\nEnabled = true\n", br.replayTestBridge)
+		u.br = br
+
+		summarize(u, svc, []string{"help"}, serviceMattermost)
+
+		if out := rc.take(); !strings.Contains(out, "Usage: SUMMARIZE") {
+			t.Fatalf("expected usage help for 'summarize help', got %q", out)
+		}
+	})
+
+	t.Run("unknown provider does not fall through to gemini", func(t *testing.T) {
+		u, rc := newRecordingTestUserBridge(t, "[ai]\nEnabled = true\nProvider = \"typo-provider\"\nToken = \"tok\"\n", br.replayTestBridge)
+		u.br = br
+
+		summarize(u, svc, []string{"#dev"}, serviceMattermost)
+
+		if out := rc.take(); !strings.Contains(out, `Unknown AI provider "typo-provider".`) {
+			t.Fatalf("expected unknown provider error, got %q", out)
+		}
+	})
+
+	t.Run("cross-provider model isolation uses target default model", func(t *testing.T) {
+		var gotModel atomic.Value
+
+		aiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var body struct {
+				Model string `json:"model"`
+			}
+
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			gotModel.Store(body.Model)
+
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"model":"` + body.Model + `","choices":[{"message":{"content":"ok"}}]}`))
+		}))
+		defer aiSrv.Close()
+
+		tomlCfg := "[ai]\nEnabled = true\nProvider = \"gemini\"\nModel = \"gemini-2.5-pro\"\nOpenAIToken = \"tok\"\n[ai.URLs]\nopenai = \"" + aiSrv.URL + "\"\n"
+
+		u, _ := newRecordingTestUserBridge(t, tomlCfg, br.replayTestBridge)
+		u.br = br
+
+		summarize(u, svc, []string{"#dev", "openai"}, serviceMattermost)
+
+		if m, _ := gotModel.Load().(string); m != ai.DefaultOpenAIModel {
+			t.Fatalf("OpenAI request model = %q, want %q (not gemini-2.5-pro)", m, ai.DefaultOpenAIModel)
+		}
+	})
+
+	t.Run("gemini ResolveModel uses defaultModel as fallback prefix", func(t *testing.T) {
+		var gotPath atomic.Value
+
+		geminiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if strings.HasSuffix(r.URL.Path, "/models") {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"models":[]}`))
+
+				return
+			}
+
+			gotPath.Store(r.URL.Path)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"candidates":[{"content":{"parts":[{"text":"ok"}]}}]}`))
+		}))
+		defer geminiSrv.Close()
+
+		tomlCfg := "[ai]\nEnabled = true\nProvider = \"gemini\"\nGeminiToken = \"tok\"\nURL = \"" + geminiSrv.URL + "\"\n[ai.Models]\ngemini = \"gemini-3-pro\"\n"
+
+		u, _ := newRecordingTestUserBridge(t, tomlCfg, br.replayTestBridge)
+		u.br = br
+
+		summarize(u, svc, []string{"#dev", "gemini", "customshort"}, serviceMattermost)
+
+		if p, _ := gotPath.Load().(string); !strings.Contains(p, "/models/gemini-3-customshort:generateContent") {
+			t.Fatalf("Gemini generate path = %q, want gemini-3-customshort derived from defaultModel", p)
+		}
+	})
 }

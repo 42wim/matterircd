@@ -84,8 +84,39 @@ func TestAIConfigGetBaseURLAliasesAndGeminiIsolation(t *testing.T) {
 	assert.Equal(t, "ollama-key", ollamaCfg.GetToken(ai.AIOllamaProvider))
 	assert.Equal(t, ai.DefaultGeminiBaseURL, ollamaCfg.GetBaseURL(ai.AIGeminiProvider))
 
-	// Nil receiver is safe on both GetBaseURL and GetToken.
+	// Nil receiver is safe on GetBaseURL, GetToken, and GetModel.
 	var nilAI *AIConfig
 	assert.Empty(t, nilAI.GetBaseURL(ai.AIGeminiProvider))
 	assert.Empty(t, nilAI.GetToken(ai.AIGeminiProvider))
+	assert.Equal(t, ai.DefaultGeminiModel, nilAI.GetModel(ai.AIGeminiProvider))
+}
+
+func TestAIConfigGetModelScopesFallbackToConfiguredProvider(t *testing.T) {
+	geminiCfg := AIConfig{
+		Provider: ai.AIGeminiProvider,
+		Model:    "gemini-2.5-pro",
+		Models: map[string]string{
+			ai.AIClaudeProvider: "claude-opus-4",
+		},
+	}
+
+	assert.Equal(t, "gemini-2.5-pro", geminiCfg.GetModel(ai.AIGeminiProvider))
+	assert.Equal(t, "gemini-2.5-pro", geminiCfg.GetModel(ai.AIGoogleProvider))
+	assert.Equal(t, "claude-opus-4", geminiCfg.GetModel(ai.AIClaudeProvider))
+	assert.Equal(t, "claude-opus-4", geminiCfg.GetModel(ai.AIAnthropicProvider))
+	assert.Equal(t, ai.DefaultOpenAIModel, geminiCfg.GetModel(ai.AIOpenAIProvider))
+	assert.Equal(t, ai.DefaultCopilotModel, geminiCfg.GetModel(ai.AICopilotProvider))
+
+	// Unset Provider defaults to Gemini so top-level Model stays scoped to Gemini.
+	unsetCfg := AIConfig{Model: "gemini-3-flash"}
+	assert.Equal(t, "gemini-3-flash", unsetCfg.GetModel(ai.AIGeminiProvider))
+	assert.Equal(t, "gemini-3-flash", unsetCfg.GetModel(ai.AIGoogleProvider))
+	assert.Equal(t, "gemini-3-flash", unsetCfg.GetModel(""))
+	assert.Equal(t, ai.DefaultOpenAIModel, unsetCfg.GetModel(ai.AIOpenAIProvider))
+
+	// Local OpenAI-compatible aliases share top-level Model when configured.
+	localCfg := AIConfig{Provider: ai.AIOllamaProvider, Model: "qwen3:32b"}
+	assert.Equal(t, "qwen3:32b", localCfg.GetModel(ai.AIOllamaProvider))
+	assert.Equal(t, "qwen3:32b", localCfg.GetModel(ai.AILocalProvider))
+	assert.Equal(t, ai.DefaultOpenAIModel, localCfg.GetModel(ai.AIOpenAIProvider))
 }

@@ -11,6 +11,8 @@ const aiEnabled = false
 
 func setAILogger(*logrus.Entry) {}
 
+func setAIUserAgent(string) {}
+
 func initAI(l *logrus.Entry, aiCfg config.AIConfig) {
 	if aiCfg.Enabled {
 		l.Warn("AI summarization is enabled in config, but NOT ENABLED in this build - rebuild without `-tags=noai`")

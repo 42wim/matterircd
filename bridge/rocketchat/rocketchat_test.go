@@ -3361,6 +3361,7 @@ func TestRocketChatSendTypingDMCollisionAndPreferNickname(t *testing.T) {
 
 	t.Cleanup(func() { _ = rc.Logout(t.Context()) })
 	waitSignal(t, readyCh, "initial ready")
+	waitTestUsersLoaded(t, rc, evCh)
 
 	// Bare DM target must resolve to the 1:1 DM, never to a colliding public #alice channel.
 	assert.Equal(t, testDMRoomID, rc.resolveTypingRoomID(t.Context(), testUserAlice))

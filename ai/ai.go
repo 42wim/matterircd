@@ -3,12 +3,22 @@ package ai
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
+	"net"
 	"net/http"
+	neturl "net/url"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
+	"unicode/utf8"
+
+	"golang.org/x/oauth2"
 
 	"github.com/sirupsen/logrus"
 )
@@ -80,7 +90,7 @@ func parseChatUsage(u *chatUsage) Usage {
 
 	cacheMiss := max(u.PromptCacheMissTokens, 0)
 
-	promptTokens := u.PromptTokens
+	promptTokens := max(u.PromptTokens, 0)
 	if promptTokens == 0 && (cacheHit > 0 || cacheMiss > 0) {
 		promptTokens = cacheHit + cacheMiss
 	}
@@ -89,16 +99,19 @@ func parseChatUsage(u *chatUsage) Usage {
 		cacheMiss = max(promptTokens-cacheHit, 0)
 	}
 
+	completionTokens := max(u.CompletionTokens, 0)
+	totalTokens := max(u.TotalTokens, 0)
+
 	res := Usage{
 		PromptTokens:     promptTokens,
 		CacheHitTokens:   cacheHit,
 		CacheMissTokens:  cacheMiss,
-		CompletionTokens: u.CompletionTokens,
-		TotalTokens:      u.TotalTokens,
+		CompletionTokens: completionTokens,
+		TotalTokens:      totalTokens,
 	}
 
 	if u.CompletionTokensDetails != nil {
-		res.ReasoningTokens = u.CompletionTokensDetails.ReasoningTokens
+		res.ReasoningTokens = max(u.CompletionTokensDetails.ReasoningTokens, 0)
 	}
 
 	if u.Cost > 0 {
@@ -238,40 +251,284 @@ func GetModel(provider, fallbackModel string, models map[string]string) string {
 	}
 }
 
-var logger *logrus.Entry
+var (
+	logger    atomic.Pointer[logrus.Entry]
+	userAgent atomic.Pointer[string]
+)
 
 // SetLogger sets the logger for the ai package.
 func SetLogger(l *logrus.Entry) {
-	logger = l
+	logger.Store(l)
+}
+
+// SetUserAgent sets the User-Agent header sent on outbound AI HTTP requests.
+func SetUserAgent(ua string) {
+	ua = strings.TrimSpace(ua)
+	if ua == "" {
+		userAgent.Store(nil)
+
+		return
+	}
+
+	userAgent.Store(&ua)
+}
+
+func getUserAgent() string {
+	if p := userAgent.Load(); p != nil && *p != "" {
+		return *p
+	}
+
+	return "matterircd"
 }
 
 func logWarnf(format string, args ...any) {
-	if logger != nil {
-		logger.Warnf(format, args...)
+	if l := logger.Load(); l != nil {
+		l.Warnf(format, args...)
 	}
 }
 
 const (
-	defaultMaxRetries  = 3
-	maxAIResponseBytes = 10 << 20
-	maxAIErrorBytes    = 64 << 10
+	defaultAITimeout     = 180 * time.Second
+	defaultMaxRetries    = 3
+	maxRetryAfterWait    = 30 * time.Second
+	maxAIResponseBytes   = 10 << 20
+	maxAIErrorBytes      = 64 << 10
+	maxDrainBytes        = 4096
+	maxSanitizedErrorLen = 512
+	defaultUserAgentHdr  = "User-Agent"
 )
 
+func blockAIRedirects(*http.Request, []*http.Request) error {
+	return http.ErrUseLastResponse
+}
+
+func newAIHTTPClient(timeout time.Duration) *http.Client {
+	if timeout <= 0 {
+		timeout = defaultAITimeout
+	}
+
+	return &http.Client{
+		Timeout:       timeout,
+		CheckRedirect: blockAIRedirects,
+	}
+}
+
+func drainResponseBody(rc io.Reader) {
+	if rc == nil {
+		return
+	}
+
+	_, _ = io.Copy(io.Discard, io.LimitReader(rc, maxDrainBytes))
+}
+
+func closeResponseBody(resp *http.Response) {
+	if resp == nil || resp.Body == nil {
+		return
+	}
+
+	drainResponseBody(resp.Body)
+	_ = resp.Body.Close()
+}
+
 func decodeJSONBody(r io.Reader, limit int64, dst any) error {
-	return json.NewDecoder(io.LimitReader(r, limit)).Decode(dst)
+	data, err := io.ReadAll(io.LimitReader(r, limit+1))
+	if err != nil {
+		return err
+	}
+
+	if int64(len(data)) > limit {
+		return fmt.Errorf("response body exceeds %d byte limit", limit)
+	}
+
+	return json.Unmarshal(data, dst)
+}
+
+func decodeAPIErrorMessage(r io.Reader) string {
+	var errResp struct {
+		Error *struct {
+			Message string `json:"message"`
+		} `json:"error,omitempty"`
+		Message string `json:"message,omitempty"`
+	}
+
+	err := decodeJSONBody(r, maxAIErrorBytes, &errResp)
+	if err != nil {
+		return ""
+	}
+
+	if errResp.Error != nil && errResp.Error.Message != "" {
+		return sanitizeAIErrorText(errResp.Error.Message)
+	}
+
+	if errResp.Message != "" {
+		return sanitizeAIErrorText(errResp.Message)
+	}
+
+	return ""
 }
 
 func sanitizeAIErrorText(s string) string {
-	return strings.Join(strings.Fields(s), " ")
+	collapsed := strings.Join(strings.Fields(s), " ")
+	if len(collapsed) <= maxSanitizedErrorLen {
+		return collapsed
+	}
+
+	cut := maxSanitizedErrorLen - 3
+	for cut > 0 && !utf8.RuneStart(collapsed[cut]) {
+		cut--
+	}
+
+	return collapsed[:cut] + "..."
+}
+
+// SanitizeURL removes userinfo, query parameters, and fragments from rawURL so
+// credentials and API keys are never leaked into logs or IRC error messages.
+func SanitizeURL(rawURL string) string {
+	if rawURL == "" {
+		return ""
+	}
+
+	u, err := neturl.Parse(rawURL)
+	if err != nil {
+		return "<invalid-url>"
+	}
+
+	u.User = nil
+	u.RawQuery = ""
+	u.ForceQuery = false
+	u.Fragment = ""
+
+	return u.String()
+}
+
+func sanitizeTransportError(err error) error {
+	if err == nil {
+		return nil
+	}
+
+	re, ok := errors.AsType[*oauth2.RetrieveError](err)
+	if ok {
+		status := ""
+		if re.Response != nil {
+			status = re.Response.Status
+		}
+
+		snippet := sanitizeAIErrorText(string(re.Body))
+		if status != "" && snippet != "" {
+			return fmt.Errorf("oauth2 token request returned status %s: %s", status, snippet)
+		}
+
+		if status != "" {
+			return fmt.Errorf("oauth2 token request returned status %s", status)
+		}
+
+		if snippet != "" {
+			return fmt.Errorf("oauth2 token request failed: %s", snippet)
+		}
+
+		return errors.New("oauth2 token request failed")
+	}
+
+	ue, ok := errors.AsType[*neturl.Error](err)
+	if ok {
+		return &neturl.Error{
+			Op:  ue.Op,
+			URL: SanitizeURL(ue.URL),
+			Err: sanitizeTransportError(ue.Err),
+		}
+	}
+
+	return err
+}
+
+func isPermanentTransportError(err error) bool {
+	if err == nil {
+		return false
+	}
+
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, http.ErrUseLastResponse) {
+		return true
+	}
+
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return true
+	}
+
+	_, isCertVerifyErr := errors.AsType[*tls.CertificateVerificationError](err)
+	if isCertVerifyErr {
+		return true
+	}
+
+	var (
+		unknownAuth x509.UnknownAuthorityError
+		certInvalid x509.CertificateInvalidError
+		hostErr     x509.HostnameError
+		tlsRecErr   tls.RecordHeaderError
+		tlsAlertErr tls.AlertError
+	)
+
+	return errors.As(err, &unknownAuth) ||
+		errors.As(err, &certInvalid) ||
+		errors.As(err, &hostErr) ||
+		errors.As(err, &tlsRecErr) ||
+		errors.As(err, &tlsAlertErr)
 }
 
 func sleepWithContext(ctx context.Context, d time.Duration) (bool, error) {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+
 	select {
 	case <-ctx.Done():
 		return false, ctx.Err()
-	case <-time.After(d):
+	case <-timer.C:
 		return true, nil
 	}
+}
+
+func clampRetryWait(d time.Duration) time.Duration {
+	if d <= 0 {
+		return 0
+	}
+
+	return min(d, maxRetryAfterWait)
+}
+
+func parseRetryAfterValue(header string, isEpochCapable bool) time.Duration {
+	header = strings.TrimSpace(header)
+	if header == "" {
+		return 0
+	}
+
+	n, sErr := strconv.ParseInt(header, 10, 64)
+	if sErr == nil {
+		if n <= 0 {
+			return 0
+		}
+
+		if isEpochCapable && n >= 1_000_000_000_000 {
+			return clampRetryWait(time.Until(time.UnixMilli(n)))
+		}
+
+		if isEpochCapable && n >= 1_000_000_000 {
+			return clampRetryWait(time.Until(time.Unix(n, 0)))
+		}
+
+		maxSecs := int64(maxRetryAfterWait / time.Second)
+		if n >= maxSecs {
+			return maxRetryAfterWait
+		}
+
+		return time.Duration(n) * time.Second
+	}
+
+	resetTime, tErr := http.ParseTime(header)
+	if tErr == nil {
+		return clampRetryWait(time.Until(resetTime))
+	}
+
+	return 0
 }
 
 func parseRetryAfter(resp *http.Response) time.Duration {
@@ -279,88 +536,108 @@ func parseRetryAfter(resp *http.Response) time.Duration {
 		return 0
 	}
 
-	header := resp.Header.Get("Retry-After")
-	if header == "" {
-		header = resp.Header.Get("X-RateLimit-Reset") //nolint:canonicalheader
+	if header := resp.Header.Get("Retry-After"); header != "" {
+		return parseRetryAfterValue(header, false)
 	}
 
-	if header != "" {
-		seconds, sErr := strconv.Atoi(header)
-		if sErr == nil && seconds > 0 {
-			return time.Duration(seconds) * time.Second
-		}
-
-		resetTime, tErr := http.ParseTime(header)
-		if tErr == nil {
-			if wait := time.Until(resetTime); wait > 0 {
-				return wait
-			}
-		}
+	if header := resp.Header.Get("X-RateLimit-Reset"); header != "" { //nolint:canonicalheader
+		return parseRetryAfterValue(header, true)
 	}
 
 	return 0
 }
 
-func handleRetry(ctx context.Context, name string, err error, current, maxLimit int, resp *http.Response) (bool, error) {
+func resolveOpenAIReasoningEffort(mode string) string {
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case thinkingLow:
+		return thinkingLow
+	case thinkingMedium, thinkingMed:
+		return thinkingMedium
+	case thinkingHigh:
+		return thinkingHigh
+	default:
+		return ""
+	}
+}
+
+func computeRetryDelay(ctx context.Context, name string, err error, current, maxLimit int, resp *http.Response) (time.Duration, bool, error) {
 	if ctx.Err() != nil {
-		return false, ctx.Err()
+		return 0, false, ctx.Err()
 	}
 
 	if current >= maxLimit {
-		return false, nil
+		return 0, false, nil
 	}
 
 	sleepDuration := time.Duration(current+1) * time.Second
 
 	if resp == nil {
-		logWarnf("Network error on %s (resp is nil, err: %v), backing off: %s (attempt %d/%d)",
-			name, err, sleepDuration, current+1, maxLimit)
+		if isPermanentTransportError(err) {
+			return 0, false, nil
+		}
 
-		return sleepWithContext(ctx, sleepDuration)
+		logWarnf("Network error on %s (resp is nil, err: %v), backing off: %s (attempt %d/%d)",
+			name, sanitizeTransportError(err), sleepDuration, current+1, maxLimit)
+
+		return sleepDuration, true, nil
 	}
 
 	switch {
 	case resp.StatusCode == http.StatusTooManyRequests:
 		wait := parseRetryAfter(resp)
-		if wait <= 0 || wait > 30*time.Second {
+		if wait <= 0 {
 			wait = sleepDuration
 		}
 
 		logWarnf("Rate limited (429) on %s, backing off: %s (attempt %d/%d)",
 			name, wait, current+1, maxLimit)
 
-		return sleepWithContext(ctx, wait)
+		return wait, true, nil
 
 	case resp.StatusCode >= http.StatusInternalServerError:
 		logWarnf("Transient error %d on %s, backing off: %s (attempt %d/%d)",
 			resp.StatusCode, name, sleepDuration, current+1, maxLimit)
 
-		return sleepWithContext(ctx, sleepDuration)
-
-	case resp.StatusCode >= 300 && resp.StatusCode < 500:
-		// Client errors (4xx) usually shouldn't be retried unless it's a 429
-		return false, nil
+		return sleepDuration, true, nil
 
 	default:
-		return sleepWithContext(ctx, sleepDuration)
+		return 0, false, nil
 	}
 }
 
-func doPostWithRetry(ctx context.Context, client *http.Client, name, url string, headers map[string]string, body []byte) (*http.Response, error) {
+func buildAIRequest(ctx context.Context, method, rawURL string, headers map[string]string, body []byte) (*http.Request, error) {
+	var bodyReader io.Reader
+	if body != nil {
+		bodyReader = bytes.NewReader(body)
+	}
+
+	req, err := http.NewRequestWithContext(ctx, method, rawURL, bodyReader)
+	if err != nil {
+		return nil, sanitizeTransportError(err)
+	}
+
+	for k, v := range headers {
+		req.Header.Set(k, v)
+	}
+
+	if req.Header.Get(defaultUserAgentHdr) == "" {
+		req.Header.Set(defaultUserAgentHdr, getUserAgent())
+	}
+
+	return req, nil
+}
+
+func doRequestWithRetry(ctx context.Context, client *http.Client, method, name, rawURL string, headers map[string]string, body []byte) (*http.Response, error) {
 	if client == nil {
-		client = http.DefaultClient
+		client = newAIHTTPClient(defaultAITimeout)
 	}
 
 	retryCount := 0
 
 	for {
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
+		req, err := buildAIRequest(ctx, method, rawURL, headers, body)
 		if err != nil {
 			return nil, err
-		}
-
-		for k, v := range headers {
-			req.Header.Set(k, v)
 		}
 
 		resp, err := client.Do(req)
@@ -368,18 +645,19 @@ func doPostWithRetry(ctx context.Context, client *http.Client, name, url string,
 			return resp, nil
 		}
 
-		shouldRetry, hErr := handleRetry(ctx, name, err, retryCount, defaultMaxRetries, resp)
+		wait, shouldRetry, hErr := computeRetryDelay(ctx, name, err, retryCount, defaultMaxRetries, resp)
 		if hErr != nil {
-			if resp != nil {
-				_ = resp.Body.Close()
-			}
+			closeResponseBody(resp)
 
 			return nil, hErr
 		}
 
 		if shouldRetry {
-			if resp != nil {
-				_ = resp.Body.Close()
+			closeResponseBody(resp)
+
+			_, sErr := sleepWithContext(ctx, wait)
+			if sErr != nil {
+				return nil, sErr
 			}
 
 			retryCount++
@@ -388,13 +666,15 @@ func doPostWithRetry(ctx context.Context, client *http.Client, name, url string,
 		}
 
 		if err != nil {
-			if resp != nil && resp.Body != nil {
-				_ = resp.Body.Close()
-			}
+			closeResponseBody(resp)
 
-			return nil, err
+			return nil, sanitizeTransportError(err)
 		}
 
 		return resp, nil
 	}
+}
+
+func doPostWithRetry(ctx context.Context, client *http.Client, name, url string, headers map[string]string, body []byte) (*http.Response, error) {
+	return doRequestWithRetry(ctx, client, http.MethodPost, name, url, headers, body)
 }

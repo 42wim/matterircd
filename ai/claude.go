@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
-	"time"
 )
 
 type ClaudeClient struct {
@@ -136,7 +135,9 @@ type claudeUsage struct {
 }
 
 type claudeResponse struct {
-	Content []struct {
+	Model      string `json:"model,omitempty"`
+	StopReason string `json:"stop_reason,omitempty"`
+	Content    []struct {
 		Type string `json:"type"`
 		Text string `json:"text"`
 	} `json:"content"`
@@ -153,15 +154,16 @@ func parseClaudeUsage(u *claudeUsage) Usage {
 	}
 
 	cacheHit := max(u.CacheReadInputTokens, 0)
-	cacheMiss := max(u.InputTokens+u.CacheCreationInputTokens, 0)
+	cacheMiss := max(u.InputTokens, 0) + max(u.CacheCreationInputTokens, 0)
 	promptTokens := cacheHit + cacheMiss
+	completionTokens := max(u.OutputTokens, 0)
 
 	return Usage{
 		PromptTokens:     promptTokens,
 		CacheHitTokens:   cacheHit,
 		CacheMissTokens:  cacheMiss,
-		CompletionTokens: u.OutputTokens,
-		TotalTokens:      promptTokens + u.OutputTokens,
+		CompletionTokens: completionTokens,
+		TotalTokens:      promptTokens + completionTokens,
 	}
 }
 
@@ -185,7 +187,7 @@ func NewClaudeClient(token, baseURL, model string) (*ClaudeClient, error) {
 		token:      token,
 		baseURL:    baseURL,
 		model:      model,
-		httpClient: &http.Client{Timeout: 60 * time.Second},
+		httpClient: newAIHTTPClient(defaultAITimeout),
 	}, nil
 }
 
@@ -241,22 +243,10 @@ func (c *ClaudeClient) Summarize(ctx context.Context, prompt string, thinking st
 		return nil, fmt.Errorf("anthropic API request failed: %w", err)
 	}
 	defer resp.Body.Close()
+	defer drainResponseBody(resp.Body)
 
 	if resp.StatusCode != http.StatusOK {
-		var errResp struct {
-			Error *struct {
-				Message string `json:"message"`
-			} `json:"error,omitempty"`
-		}
-
-		var errMsg string
-
-		err = decodeJSONBody(resp.Body, maxAIErrorBytes, &errResp)
-		if err == nil && errResp.Error != nil && errResp.Error.Message != "" {
-			errMsg = sanitizeAIErrorText(errResp.Error.Message)
-		}
-
-		if errMsg != "" {
+		if errMsg := decodeAPIErrorMessage(resp.Body); errMsg != "" {
 			return nil, fmt.Errorf("anthropic API returned status %s: %s", resp.Status, errMsg)
 		}
 
@@ -284,8 +274,16 @@ func (c *ClaudeClient) Summarize(ctx context.Context, prompt string, thinking st
 		}
 	}
 
-	if sb.Len() > 0 {
-		return &SummaryResult{Content: sb.String(), Usage: parseClaudeUsage(chatResp.Usage)}, nil
+	if content := strings.TrimSpace(sb.String()); content != "" {
+		return &SummaryResult{
+			Content: content,
+			Model:   sanitizeAIErrorText(chatResp.Model),
+			Usage:   parseClaudeUsage(chatResp.Usage),
+		}, nil
+	}
+
+	if reason := sanitizeAIErrorText(chatResp.StopReason); reason != "" {
+		return nil, fmt.Errorf("no summary generated (stop reason: %s)", reason)
 	}
 
 	return nil, errors.New("no summary generated")

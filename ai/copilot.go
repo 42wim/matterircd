@@ -2,16 +2,82 @@ package ai
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 )
+
+const (
+	defaultCopilotAuthURL     = "https://api.github.com/copilot_internal/v2/token"
+	defaultCopilotChatURL     = "https://api.githubcopilot.com/chat/completions"
+	copilotTokenRefreshMargin = 60 * time.Second
+	copilotFallbackTokenTTL   = 5 * time.Minute
+	maxCopilotTokenCacheSize  = 32
+)
+
+type cachedCopilotToken struct {
+	sessionToken string
+	expiresAt    time.Time
+}
+
+type copilotSessionCache struct {
+	mu      sync.RWMutex
+	entries map[[32]byte]cachedCopilotToken
+}
+
+var copilotTokens copilotSessionCache
+
+func (c *copilotSessionCache) get(key [32]byte) (string, bool) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+
+	entry, ok := c.entries[key]
+	if !ok || entry.sessionToken == "" {
+		return "", false
+	}
+
+	if !time.Now().Add(copilotTokenRefreshMargin).Before(entry.expiresAt) {
+		return "", false
+	}
+
+	return entry.sessionToken, true
+}
+
+func (c *copilotSessionCache) set(key [32]byte, sessionToken string, expiresAt time.Time) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if c.entries == nil {
+		c.entries = make(map[[32]byte]cachedCopilotToken, 4)
+	} else if _, exists := c.entries[key]; !exists && len(c.entries) >= maxCopilotTokenCacheSize {
+		clear(c.entries)
+	}
+
+	c.entries[key] = cachedCopilotToken{
+		sessionToken: sessionToken,
+		expiresAt:    expiresAt,
+	}
+}
+
+func (c *copilotSessionCache) invalidateIf(key [32]byte, staleToken string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if entry, ok := c.entries[key]; ok && entry.sessionToken == staleToken {
+		delete(c.entries, key)
+	}
+}
 
 type CopilotClient struct {
 	token      string
 	model      string
+	authURL    string
+	chatURL    string
 	httpClient *http.Client
 }
 
@@ -21,8 +87,9 @@ type copilotTokenResponse struct {
 }
 
 type copilotRequest struct {
-	Model    string        `json:"model"`
-	Messages []chatMessage `json:"messages"`
+	Model           string        `json:"model"`
+	Messages        []chatMessage `json:"messages"`
+	ReasoningEffort string        `json:"reasoning_effort,omitempty"`
 }
 
 // NewCopilotClient creates a client targeting the native GitHub Copilot API.
@@ -38,19 +105,48 @@ func NewCopilotClient(token, model string) (*CopilotClient, error) {
 	return &CopilotClient{
 		token:      token,
 		model:      model,
-		httpClient: &http.Client{Timeout: 60 * time.Second},
+		authURL:    defaultCopilotAuthURL,
+		chatURL:    defaultCopilotChatURL,
+		httpClient: newAIHTTPClient(defaultAITimeout),
 	}, nil
 }
 
+func (c *CopilotClient) tokenCacheKey() [32]byte {
+	authURL := c.authURL
+	if authURL == "" {
+		authURL = defaultCopilotAuthURL
+	}
+
+	return sha256.Sum256([]byte(authURL + "\x00" + c.token))
+}
+
+func (c *CopilotClient) postCopilotChat(ctx context.Context, sessionToken string, rawJSON []byte) (*http.Response, error) {
+	chatURL := c.chatURL
+	if chatURL == "" {
+		chatURL = defaultCopilotChatURL
+	}
+
+	headers := map[string]string{
+		headerAuthorization:      "Bearer " + sessionToken,
+		headerContentType:        contentTypeJSON,
+		"Editor-Version":         "vscode/1.98.0",
+		"Editor-Plugin-Version":  "copilot-chat/0.24.0",
+		"Copilot-Integration-Id": "vscode-chat",
+	}
+
+	return doPostWithRetry(ctx, c.httpClient, "copilot", chatURL, headers, rawJSON)
+}
+
 //nolint:funlen
-func (c *CopilotClient) Summarize(ctx context.Context, prompt string, _ string) (*SummaryResult, error) {
-	sessionToken, err := c.getGitHubSessionToken(ctx)
+func (c *CopilotClient) Summarize(ctx context.Context, prompt string, thinking string) (*SummaryResult, error) {
+	sessionToken, fromCache, err := c.getGitHubSessionToken(ctx, false)
 	if err != nil {
 		return nil, err
 	}
 
 	reqBody := copilotRequest{
-		Model: c.model,
+		Model:           c.model,
+		ReasoningEffort: resolveOpenAIReasoningEffort(thinking),
 		Messages: []chatMessage{
 			{
 				Role:    roleUser,
@@ -64,37 +160,35 @@ func (c *CopilotClient) Summarize(ctx context.Context, prompt string, _ string) 
 		return nil, err
 	}
 
-	url := "https://api.githubcopilot.com/chat/completions"
-
-	headers := map[string]string{
-		headerAuthorization:      "Bearer " + sessionToken,
-		headerContentType:        contentTypeJSON,
-		"Editor-Version":         "vscode/1.98.0",
-		"Editor-Plugin-Version":  "copilot-chat/0.24.0",
-		"Copilot-Integration-Id": "vscode-chat",
-	}
-
-	resp, err := doPostWithRetry(ctx, c.httpClient, "copilot", url, headers, rawJSON)
+	resp, err := c.postCopilotChat(ctx, sessionToken, rawJSON)
 	if err != nil {
 		return nil, fmt.Errorf("copilot API request failed: %w", err)
 	}
+
+	// If a cached session token was rejected with 401, invalidate the rejected
+	// token and retry once (reusing any newer token refreshed concurrently).
+	if resp.StatusCode == http.StatusUnauthorized && fromCache {
+		drainResponseBody(resp.Body)
+		_ = resp.Body.Close()
+
+		copilotTokens.invalidateIf(c.tokenCacheKey(), sessionToken)
+
+		sessionToken, _, err = c.getGitHubSessionToken(ctx, false)
+		if err != nil {
+			return nil, err
+		}
+
+		resp, err = c.postCopilotChat(ctx, sessionToken, rawJSON)
+		if err != nil {
+			return nil, fmt.Errorf("copilot API request failed: %w", err)
+		}
+	}
+
 	defer resp.Body.Close()
+	defer drainResponseBody(resp.Body)
 
 	if resp.StatusCode != http.StatusOK {
-		var errResp struct {
-			Error *struct {
-				Message string `json:"message"`
-			} `json:"error,omitempty"`
-		}
-
-		var errMsg string
-
-		err = decodeJSONBody(resp.Body, maxAIErrorBytes, &errResp)
-		if err == nil && errResp.Error != nil && errResp.Error.Message != "" {
-			errMsg = sanitizeAIErrorText(errResp.Error.Message)
-		}
-
-		if errMsg != "" {
+		if errMsg := decodeAPIErrorMessage(resp.Body); errMsg != "" {
 			return nil, fmt.Errorf("copilot API returned status %s: %s", resp.Status, errMsg)
 		}
 
@@ -117,40 +211,70 @@ func (c *CopilotClient) Summarize(ctx context.Context, prompt string, _ string) 
 	if len(chatResp.Choices) > 0 {
 		content := strings.TrimSpace(chatResp.Choices[0].Message.Content)
 		if content != "" {
-			return &SummaryResult{Content: content, Usage: parseChatUsage(chatResp.Usage)}, nil
+			return &SummaryResult{
+				Content: content,
+				Model:   sanitizeAIErrorText(chatResp.Model),
+				Usage:   parseChatUsage(chatResp.Usage),
+			}, nil
 		}
 	}
 
-	return nil, fmt.Errorf("no summary generated")
+	return nil, errors.New("no summary generated")
 }
 
-func (c *CopilotClient) getGitHubSessionToken(ctx context.Context) (string, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://api.github.com/copilot_internal/v2/token", nil)
-	if err != nil {
-		return "", err
+func (c *CopilotClient) getGitHubSessionToken(ctx context.Context, forceRefresh bool) (string, bool, error) {
+	cacheKey := c.tokenCacheKey()
+	if !forceRefresh {
+		if tok, ok := copilotTokens.get(cacheKey); ok {
+			return tok, true, nil
+		}
 	}
 
-	req.Header.Set("Authorization", "Bearer "+c.token)
-	req.Header.Set("Accept", "application/json")
-	req.Header.Set("Editor-Version", "vscode/1.98.0")
-	req.Header.Set("Editor-Plugin-Version", "copilot-chat/0.24.0")
+	authURL := c.authURL
+	if authURL == "" {
+		authURL = defaultCopilotAuthURL
+	}
 
-	resp, err := c.httpClient.Do(req)
+	headers := map[string]string{
+		headerAuthorization:     "Bearer " + c.token,
+		"Accept":                contentTypeJSON,
+		"Editor-Version":        "vscode/1.98.0",
+		"Editor-Plugin-Version": "copilot-chat/0.24.0",
+	}
+
+	resp, err := doRequestWithRetry(ctx, c.httpClient, http.MethodGet, "copilot-auth", authURL, headers, nil)
 	if err != nil {
-		return "", fmt.Errorf("copilot auth request failed: %w", err)
+		return "", false, fmt.Errorf("copilot auth request failed: %w", err)
 	}
 	defer resp.Body.Close()
+	defer drainResponseBody(resp.Body)
 
 	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("copilot auth returned status %s", resp.Status)
+		if errMsg := decodeAPIErrorMessage(resp.Body); errMsg != "" {
+			return "", false, fmt.Errorf("copilot auth returned status %s: %s", resp.Status, errMsg)
+		}
+
+		return "", false, fmt.Errorf("copilot auth returned status %s", resp.Status)
 	}
 
 	var tokenResp copilotTokenResponse
 
 	err = decodeJSONBody(resp.Body, maxAIErrorBytes, &tokenResp)
 	if err != nil {
-		return "", fmt.Errorf("failed to decode Copilot token: %w", err)
+		return "", false, fmt.Errorf("failed to decode Copilot token: %w", err)
 	}
 
-	return tokenResp.Token, nil
+	tok := strings.TrimSpace(tokenResp.Token)
+	if tok == "" {
+		return "", false, errors.New("copilot auth returned empty session token")
+	}
+
+	expiresAt := time.Now().Add(copilotFallbackTokenTTL)
+	if tokenResp.ExpiresAt > 0 {
+		expiresAt = time.Unix(tokenResp.ExpiresAt, 0)
+	}
+
+	copilotTokens.set(cacheKey, tok, expiresAt)
+
+	return tok, false, nil
 }
