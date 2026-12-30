@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -1024,5 +1025,255 @@ func TestMidPaginationCancelSessionExpiredAndPartialPresenceErrors(t *testing.T)
 	res, err := c3.GetPresences(t.Context(), []string{"8:orgid:stale"})
 	if res != nil || !errors.Is(err, ErrAuthExpired) {
 		t.Fatalf("expected (nil, ErrAuthExpired) on empty fatal GetPresences, got (%+v, %v)", res, err)
+	}
+}
+
+func TestResolveUsersStopsBatchingOnFatalAuthOrCancel(t *testing.T) {
+	var (
+		calls    atomic.Int32
+		onBatch1 func()
+	)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.URL.Path, "fetchShortProfile") {
+			if calls.Add(1) == 1 && onBatch1 != nil {
+				onBatch1()
+			}
+
+			w.WriteHeader(http.StatusUnauthorized)
+
+			return
+		}
+
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	t.Cleanup(srv.Close)
+
+	mris := make([]string, profileBatchSize+10)
+	for i := range mris {
+		mris[i] = fmt.Sprintf("8:orgid:user-%03d", i)
+	}
+
+	// 1. Auth expiry on batch 1 stops immediately without issuing batch 2.
+	c1 := newAuditAuthClient(t, srv.URL, "")
+	c1.authMu.Lock()
+	c1.tokenState.Endpoints.MiddleTier = srv.URL
+	c1.authMu.Unlock()
+
+	onBatch1 = func() {
+		c1.handleSessionExpired(ErrAuthExpired)
+	}
+
+	_, err := c1.ResolveUsersOnce(t.Context(), mris)
+	if !errors.Is(err, ErrAuthExpired) {
+		t.Fatalf("expected ErrAuthExpired from ResolveUsersOnce, got %v", err)
+	}
+
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("expected ResolveUsersOnce to stop after 1 batch on ErrAuthExpired, got %d calls", got)
+	}
+
+	// 2. Context cancellation on batch 1 stops immediately without issuing batch 2.
+	calls.Store(0)
+
+	c2 := newAuditAuthClient(t, srv.URL, "")
+	c2.authMu.Lock()
+	c2.tokenState.Endpoints.MiddleTier = srv.URL
+	c2.authMu.Unlock()
+
+	ctx2, cancel2 := context.WithCancel(t.Context())
+	onBatch1 = cancel2
+
+	_, err = c2.ResolveUsersOnce(ctx2, mris)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled from ResolveUsersOnce, got %v", err)
+	}
+
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("expected ResolveUsersOnce to stop after 1 batch on context cancel, got %d calls", got)
+	}
+}
+
+func TestLeaveChannelRemovesResurrectedConversation(t *testing.T) {
+	const (
+		convID = "19:leave-race@thread.v2"
+		myMRI  = "8:orgid:me-1"
+	)
+
+	var c *Client
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodDelete && strings.Contains(r.URL.Path, "/members/") {
+			// Simulate a concurrent UpdateChannels completing with pre-leave state
+			// while the DELETE request is in flight.
+			c.Users.mu.Lock()
+			c.Users.conversations[convID] = &Conversation{ID: convID, DisplayName: "Departed"}
+			c.Users.joinedChannels[convID] = struct{}{}
+			c.Users.mu.Unlock()
+
+			w.WriteHeader(http.StatusOK)
+
+			return
+		}
+
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	t.Cleanup(srv.Close)
+
+	c = newAuditAuthClient(t, srv.URL, "")
+	c.Lock()
+	c.User = &User{MRI: myMRI, DisplayName: "Me"}
+	c.Unlock()
+	c.Users.mu.Lock()
+	c.Users.conversations[convID] = &Conversation{ID: convID, DisplayName: "Departed"}
+	c.Users.joinedChannels[convID] = struct{}{}
+	c.Users.mu.Unlock()
+
+	err := c.LeaveChannel(t.Context(), convID)
+	if err != nil {
+		t.Fatalf("LeaveChannel failed: %v", err)
+	}
+
+	c.Users.mu.RLock()
+	stillCached := c.Users.conversations[convID]
+	c.Users.mu.RUnlock()
+
+	if stillCached != nil || c.IsChannelMember(convID) {
+		t.Fatalf("expected LeaveChannel to remove resurrected conversation, conv=%+v member=%v",
+			stillCached, c.IsChannelMember(convID))
+	}
+}
+
+func TestInstallTrouterSessionRejectsClosedSession(t *testing.T) {
+	conn, _ := dialTestTrouterWS(t)
+	sess := &trouterSession{
+		wsConn:     conn,
+		endpointID: "ep-1",
+		alloc:      &trouterAllocResponse{SURL: "https://trouter.example"},
+	}
+
+	// Canceled ctx must not publish wsConn or set wsConnected.
+	c1 := New(Credentials{})
+	canceledCtx, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	err := c1.installTrouterSession(canceledCtx, sess)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+
+	if c1.WsConnected() || c1.isCurrentWS(conn) {
+		t.Fatal("expected canceled installTrouterSession not to publish wsConn")
+	}
+
+	// Logged-out client must not publish wsConn or set wsConnected.
+	c2 := New(Credentials{})
+	c2.loggedOut.Store(true)
+
+	err = c2.installTrouterSession(t.Context(), sess)
+	if err == nil {
+		t.Fatal("expected error when loggedOut is set")
+	}
+
+	if c2.WsConnected() || c2.isCurrentWS(conn) {
+		t.Fatal("expected logged-out installTrouterSession not to publish wsConn")
+	}
+
+	// Expired session returns ErrAuthExpired and does not publish wsConn.
+	c3 := New(Credentials{})
+	c3.sessionExpired.Store(true)
+
+	err = c3.installTrouterSession(t.Context(), sess)
+	if !errors.Is(err, ErrAuthExpired) {
+		t.Fatalf("expected ErrAuthExpired, got %v", err)
+	}
+
+	if c3.WsConnected() || c3.isCurrentWS(conn) {
+		t.Fatal("expected expired installTrouterSession not to publish wsConn")
+	}
+}
+
+func TestRunTrouterSessionClosesRejectedWebSocket(t *testing.T) {
+	// End-to-end runTrouterSession check: when Logout races during establishTrouter,
+	// runTrouterSession must close the unpublished WebSocket without emitting
+	// EventConnected or calling OnWsConnect.
+	var (
+		c4             *Client
+		onWsConnCalled atomic.Bool
+		wsServerClosed = make(chan struct{})
+		srvURL         string
+	)
+
+	upgrader := websocket.Upgrader{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && strings.Contains(r.URL.Path, "/v4/a"):
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"ccid":     "ccid-1",
+				"connId":   "conn-1",
+				"socketio": srvURL,
+				"surl":     srvURL,
+				"ttl":      "43200",
+			})
+		case strings.HasPrefix(r.URL.Path, "/socket.io/1/websocket/"):
+			ws, upErr := upgrader.Upgrade(w, r, nil)
+			if upErr != nil {
+				return
+			}
+
+			defer func() {
+				_ = ws.Close()
+
+				close(wsServerClosed)
+			}()
+
+			for {
+				_, _, rErr := ws.ReadMessage()
+				if rErr != nil {
+					return
+				}
+			}
+		case strings.HasPrefix(r.URL.Path, "/socket.io/1/"):
+			_, _ = w.Write([]byte("sid123:60:60:websocket"))
+		case strings.Contains(r.URL.Path, "/endpoints"):
+			// Simulate Logout completing right before installTrouterSession runs.
+			c4.loggedOut.Store(true)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"id":"ep-1"}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	srvURL = srv.URL
+
+	c4 = newAuditAuthClient(t, srv.URL, "")
+	c4.authMu.Lock()
+	c4.tokenState.Endpoints.Trouter = srv.URL
+	c4.authMu.Unlock()
+	c4.OnWsConnect = func() { onWsConnCalled.Store(true) }
+
+	err := c4.runTrouterSession(t.Context(), false)
+	if err == nil {
+		t.Fatal("expected runTrouterSession to fail after Logout during establishTrouter")
+	}
+
+	select {
+	case <-wsServerClosed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected runTrouterSession to close unpublished WebSocket when installTrouterSession rejects it")
+	}
+
+	if c4.WsConnected() || onWsConnCalled.Load() {
+		t.Fatalf("expected no connect state/callback on rejected session, wsConnected=%v onWsConnect=%v",
+			c4.WsConnected(), onWsConnCalled.Load())
+	}
+
+	select {
+	case msg := <-c4.MessageChan:
+		t.Fatalf("expected no MessageChan event on rejected session, got %+v", msg)
+	default:
 	}
 }

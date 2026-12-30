@@ -13,7 +13,7 @@ require (
 	github.com/matterbridge/logrus-prefixed-formatter v0.5.3-0.20200523233437-d971309a77ba
 	github.com/matterbridge/matrixclient v0.0.0-20261230100442-8884e70fc873
 	github.com/matterbridge/matterclient v0.0.0-20261230174927-883e2f4db365
-	github.com/matterbridge/msteamsclient v0.0.0-20261229190255-55d1798305a9
+	github.com/matterbridge/msteamsclient v0.0.0-20261230181528-27d6ec4dd15f
 	github.com/matterbridge/rocketchatclient v0.0.0-20261230035532-69fa6b92bbf2
 	github.com/matterbridge/signalclient v0.0.0-20261230145036-39d71e5781cd
 	github.com/matterbridge/slackclient v0.0.0-20261230180255-1cffe0e1b681

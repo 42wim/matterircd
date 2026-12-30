@@ -308,6 +308,11 @@ func (c *Client) resolveUsers(ctx context.Context, mris []string, singleAttempt 
 		}
 
 		if err != nil {
+			normErr, fatal := c.fatalPaginationErr(ctx, err)
+			if fatal {
+				return result, normErr
+			}
+
 			c.logger.Debugf("fetchShortProfile failed for %d users: %v", len(chunk), err)
 
 			if firstErr == nil {
