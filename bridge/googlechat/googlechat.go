@@ -1849,15 +1849,11 @@ func (g *GoogleChat) GetUserChannels(_ context.Context, userID string) ([]string
 }
 
 func (g *GoogleChat) GetUserCount() int {
-	count := 0
-
-	for _, u := range g.gc.GetUsers() {
-		if u != nil && !u.Deleted {
-			count++
-		}
+	if g.gc == nil {
+		return 0
 	}
 
-	return count
+	return g.gc.GetActiveUserCount()
 }
 
 func (g *GoogleChat) GetMe() *bridge.UserInfo {

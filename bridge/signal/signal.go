@@ -1032,7 +1032,7 @@ func (s *Signal) GetUserCount() int {
 		return 0
 	}
 
-	return len(s.sc.GetUsers())
+	return s.sc.GetUserCount()
 }
 
 func (s *Signal) SearchUsers(_ context.Context, query string) ([]*bridge.UserInfo, error) {

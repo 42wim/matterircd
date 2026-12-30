@@ -2573,3 +2573,14 @@ func TestSignalDMTargetGuardsGetPostParentIDAndEditExpiryTightening(t *testing.T
 	assert.Equal(t, "edited again", gotSent.text)
 	assert.Equal(t, tighterExp, gotSent.expiresAt)
 }
+
+func TestSignalGetUserCount(t *testing.T) {
+	assert.Equal(t, 0, (&Signal{}).GetUserCount())
+
+	sc := signalclient.New(signalclient.Credentials{})
+	sc.CacheUser(&signalclient.User{ACI: "11111111-2222-3333-4444-555555555555", ContactName: "Alice"})
+	sc.CacheUser(&signalclient.User{ACI: "22222222-2222-3333-4444-555555555555", ContactName: "Bob"})
+
+	s := &Signal{sc: sc}
+	assert.Equal(t, 2, s.GetUserCount())
+}

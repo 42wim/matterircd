@@ -1015,7 +1015,7 @@ func (w *WhatsApp) GetUserCount() int {
 		return 0
 	}
 
-	return len(w.wc.GetUsers())
+	return w.wc.GetUserCount()
 }
 
 func (w *WhatsApp) SearchUsers(_ context.Context, query string) ([]*bridge.UserInfo, error) {
