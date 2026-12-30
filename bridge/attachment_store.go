@@ -624,7 +624,9 @@ func (s *AttachmentStore[T]) Download(
 		return info, nil, ErrAttachmentTooLarge
 	}
 
-	data, err := downloadFn(ctx, it.meta.Handle)
+	dlCtx := WithMaxAttachmentBytes(ctx, maxSize)
+
+	data, err := downloadFn(dlCtx, it.meta.Handle)
 	if err != nil {
 		return info, nil, err
 	}

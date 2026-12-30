@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io"
+	"net/http"
 	"testing"
 	"time"
 
@@ -498,5 +500,261 @@ func TestMotionPhotoEdgeCasesAndNonMotionChildIgnored(t *testing.T) {
 	_, innerAtts, _, innerParent := c.extractIncomingMessageContent("WA_INNER_CHILD", innerAssocMsg, innerAssocMsg)
 	if len(innerAtts) != 1 || innerAtts[0].Filename != "motion-photo" || innerParent != "WA_INNER_PARENT" {
 		t.Fatalf("unexpected inner-assoc motion photo extraction: parent=%q atts=%+v", innerParent, innerAtts)
+	}
+}
+
+type waRoundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f waRoundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
+}
+
+type waCloseIdleRoundTripper struct {
+	base   http.RoundTripper
+	closed int
+}
+
+func (rt *waCloseIdleRoundTripper) RoundTrip(r *http.Request) (*http.Response, error) {
+	return rt.base.RoundTrip(r)
+}
+
+func (rt *waCloseIdleRoundTripper) CloseIdleConnections() {
+	rt.closed++
+}
+
+type waCountingBody struct {
+	data  []byte
+	pos   int
+	reads int
+}
+
+func (b *waCountingBody) Read(p []byte) (int, error) {
+	b.reads++
+	if b.pos >= len(b.data) {
+		return 0, io.EOF
+	}
+
+	n := copy(p, b.data[b.pos:])
+	b.pos += n
+
+	return n, nil
+}
+
+func (b *waCountingBody) Close() error { return nil }
+
+func extractTestAttachments(c *Client, msgID string, msg *waE2E.Message) []Attachment {
+	text, atts, _, _ := c.extractIncomingMessageContent(msgID, msg, msg)
+	_ = text
+
+	return atts
+}
+
+func TestDownloadAttachmentMaxBytes(t *testing.T) {
+	c := New(Credentials{})
+	mediaKey := []byte("media-key-32-bytes-0123456789abc")
+
+	declaredBig := &waE2E.Message{
+		DocumentMessage: &waE2E.DocumentMessage{
+			Mimetype:   new("application/pdf"),
+			FileName:   new("big.pdf"),
+			FileLength: new(uint64(512)),
+			DirectPath: new("/v/t62.7119-24/big"),
+			MediaKey:   bytes.Clone(mediaKey),
+		},
+	}
+	spoofZero := &waE2E.Message{
+		DocumentMessage: &waE2E.DocumentMessage{
+			Mimetype:   new("application/pdf"),
+			FileName:   new("spoof.pdf"),
+			FileLength: new(uint64(0)),
+			DirectPath: new("/v/t62.7119-24/spoof"),
+			MediaKey:   bytes.Clone(mediaKey),
+		},
+	}
+
+	bigAtts := extractTestAttachments(c, "WA_BIG", declaredBig)
+	spoofAtts := extractTestAttachments(c, "WA_SPOOF", spoofZero)
+
+	var called bool
+
+	c.downloadAttachmentFunc = func(_ context.Context, _ whatsmeow.DownloadableMessage) ([]byte, error) {
+		called = true
+
+		return bytes.Repeat([]byte("z"), 200), nil
+	}
+
+	_, err := c.DownloadAttachmentMaxBytes(context.Background(), bigAtts[0], 100)
+	if !errors.Is(err, ErrAttachmentTooLarge) || called {
+		t.Fatalf("declared overflow: err=%v called=%v", err, called)
+	}
+
+	_, err = c.DownloadAttachmentMaxBytes(context.Background(), spoofAtts[0], 100)
+	if !errors.Is(err, ErrAttachmentTooLarge) || !called {
+		t.Fatalf("post-decrypt overflow: err=%v called=%v", err, called)
+	}
+
+	got, err := c.DownloadAttachmentMaxBytes(context.Background(), spoofAtts[0], 200)
+	if err != nil || len(got) != 200 {
+		t.Fatalf("exact limit: len=%d err=%v", len(got), err)
+	}
+}
+
+func newWATestLimitTransport(status int, contentLength int64, body io.ReadCloser) *whatsappAttachmentLimitTransport {
+	return &whatsappAttachmentLimitTransport{
+		base: waRoundTripFunc(func(_ *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode:    status,
+				ContentLength: contentLength,
+				Body:          body,
+			}, nil
+		}),
+	}
+}
+
+func TestWhatsAppAttachmentLimitTransportContentLengthOverflow(t *testing.T) {
+	clBody := &waCountingBody{data: bytes.Repeat([]byte("A"), 2048)}
+	tr := newWATestLimitTransport(http.StatusOK, int64(len(clBody.data)), clBody)
+
+	dlCtx, dlCancel := context.WithCancel(context.Background())
+	guard := &attachmentSizeGuard{wireLimit: 256, cancel: dlCancel}
+	req, _ := http.NewRequestWithContext(
+		context.WithValue(dlCtx, attachmentSizeGuardKey{}, guard),
+		http.MethodGet,
+		"https://mmg.whatsapp.net/v/1",
+		nil,
+	)
+
+	resp, err := tr.RoundTrip(req)
+	if resp != nil {
+		_ = resp.Body.Close()
+	}
+
+	if !errors.Is(err, ErrAttachmentTooLarge) || !errors.Is(err, context.Canceled) {
+		t.Fatalf("Content-Length error = %v, want ErrAttachmentTooLarge+context.Canceled", err)
+	}
+
+	if !guard.exceeded.Load() || dlCtx.Err() == nil || clBody.reads != 0 {
+		t.Fatalf("Content-Length state: exceeded=%v ctxErr=%v reads=%d", guard.exceeded.Load(), dlCtx.Err(), clBody.reads)
+	}
+}
+
+func TestWhatsAppAttachmentLimitTransportChunkedOverflow(t *testing.T) {
+	chunkBody := &waCountingBody{data: bytes.Repeat([]byte("B"), 2048)}
+	tr := newWATestLimitTransport(http.StatusOK, -1, chunkBody)
+
+	chunkCtx, chunkCancel := context.WithCancel(context.Background())
+	guard := &attachmentSizeGuard{wireLimit: 256, cancel: chunkCancel}
+	req, _ := http.NewRequestWithContext(
+		context.WithValue(chunkCtx, attachmentSizeGuardKey{}, guard),
+		http.MethodGet,
+		"https://mmg.whatsapp.net/v/2",
+		nil,
+	)
+
+	resp, err := tr.RoundTrip(req)
+	if err != nil {
+		t.Fatalf("chunked RoundTrip unexpected error: %v", err)
+	}
+	defer resp.Body.Close()
+
+	_, err = io.ReadAll(resp.Body)
+	if !errors.Is(err, ErrAttachmentTooLarge) || !errors.Is(err, context.Canceled) {
+		t.Fatalf("chunked error = %v, want ErrAttachmentTooLarge+context.Canceled", err)
+	}
+
+	if !guard.exceeded.Load() || chunkCtx.Err() == nil || chunkBody.pos > 257 {
+		t.Fatalf("chunked limit state: exceeded=%v ctxErr=%v pos=%d", guard.exceeded.Load(), chunkCtx.Err(), chunkBody.pos)
+	}
+
+	readsAfterTrip := chunkBody.reads
+
+	var buf [8]byte
+
+	_, err = resp.Body.Read(buf[:])
+	if !errors.Is(err, ErrAttachmentTooLarge) || !errors.Is(err, context.Canceled) || chunkBody.reads != readsAfterTrip {
+		t.Fatalf("repeat read after overflow: err=%v reads=%d want=%d", err, chunkBody.reads, readsAfterTrip)
+	}
+}
+
+func TestWhatsAppAttachmentLimitTransportExactChunked(t *testing.T) {
+	exactBody := &waCountingBody{data: bytes.Repeat([]byte("C"), 256)}
+	tr := newWATestLimitTransport(http.StatusOK, -1, exactBody)
+
+	exactCtx, exactCancel := context.WithCancel(context.Background())
+	defer exactCancel()
+
+	guard := &attachmentSizeGuard{wireLimit: 256, cancel: exactCancel}
+	req, _ := http.NewRequestWithContext(
+		context.WithValue(exactCtx, attachmentSizeGuardKey{}, guard),
+		http.MethodGet,
+		"https://mmg.whatsapp.net/v/3",
+		nil,
+	)
+
+	resp, err := tr.RoundTrip(req)
+	if err != nil {
+		t.Fatalf("exact RoundTrip unexpected error: %v", err)
+	}
+	defer resp.Body.Close()
+
+	got, err := io.ReadAll(resp.Body)
+	if err != nil || len(got) != 256 || guard.exceeded.Load() {
+		t.Fatalf("exact chunked read failed: len=%d err=%v exceeded=%v", len(got), err, guard.exceeded.Load())
+	}
+}
+
+func TestWhatsAppAttachmentLimitTransportPassthroughAndCloseIdle(t *testing.T) {
+	closeRT := &waCloseIdleRoundTripper{
+		base: waRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+			if r.Method == http.MethodPost {
+				return &http.Response{
+					StatusCode:    http.StatusOK,
+					ContentLength: 2048,
+					Body:          &waCountingBody{data: bytes.Repeat([]byte("P"), 2048)},
+				}, nil
+			}
+
+			return &http.Response{
+				StatusCode:    http.StatusNotFound,
+				ContentLength: 2048,
+				Body:          &waCountingBody{data: bytes.Repeat([]byte("E"), 2048)},
+			}, nil
+		}),
+	}
+
+	tr := &whatsappAttachmentLimitTransport{base: closeRT}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	guard := &attachmentSizeGuard{wireLimit: 256, cancel: cancel}
+	guardCtx := context.WithValue(ctx, attachmentSizeGuardKey{}, guard)
+
+	postReq, _ := http.NewRequestWithContext(guardCtx, http.MethodPost, "https://mmg.whatsapp.net/upload", nil)
+
+	postResp, err := tr.RoundTrip(postReq)
+	if err != nil || postResp == nil {
+		t.Fatalf("POST passthrough failed: resp=%v err=%v", postResp, err)
+	}
+
+	_ = postResp.Body.Close()
+
+	errReq, _ := http.NewRequestWithContext(guardCtx, http.MethodGet, "https://mmg.whatsapp.net/v/missing", nil)
+
+	errResp, err := tr.RoundTrip(errReq)
+	if err != nil || errResp == nil || errResp.StatusCode != http.StatusNotFound {
+		t.Fatalf("non-200 GET passthrough failed: resp=%v err=%v", errResp, err)
+	}
+
+	_ = errResp.Body.Close()
+
+	if guard.exceeded.Load() || ctx.Err() != nil {
+		t.Fatalf("passthrough requests must not trip guard: exceeded=%v ctxErr=%v", guard.exceeded.Load(), ctx.Err())
+	}
+
+	tr.CloseIdleConnections()
+
+	if closeRT.closed != 1 {
+		t.Fatalf("expected CloseIdleConnections forwarded once, got %d", closeRT.closed)
 	}
 }

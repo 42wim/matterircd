@@ -2,12 +2,19 @@ package matrixclient
 
 import (
 	"context"
+	"errors"
+	"io"
+	"math"
 	"strings"
 
 	"maunium.net/go/mautrix"
 	"maunium.net/go/mautrix/event"
 	"maunium.net/go/mautrix/id"
 )
+
+// ErrAttachmentTooLarge is returned when a Matrix media download exceeds the
+// configured maximum allowed byte size.
+var ErrAttachmentTooLarge = errors.New("matrixclient: attachment exceeds maximum allowed size")
 
 // Upload uploads data to the media repository and returns its mxc:// URI.
 func (c *Client) Upload(ctx context.Context, data []byte, filename, contentType string) (id.ContentURI, error) {
@@ -74,15 +81,25 @@ func (c *Client) SendFile(ctx context.Context, roomID id.RoomID, parentID id.Eve
 
 // Download fetches the media behind an mxc:// URI.
 func (c *Client) Download(ctx context.Context, mxc id.ContentURIString) ([]byte, error) {
+	return c.DownloadMaxBytes(ctx, mxc, 0)
+}
+
+// DownloadMaxBytes fetches the media behind an mxc:// URI, aborting before
+// buffering more than maxBytes into memory when maxBytes > 0.
+func (c *Client) DownloadMaxBytes(ctx context.Context, mxc id.ContentURIString, maxBytes int64) ([]byte, error) {
 	uri, err := mxc.Parse()
 	if err != nil {
 		return nil, err
 	}
 
 	for attempt := 0; ; attempt++ {
-		data, err := c.mc.DownloadBytes(ctx, uri)
+		data, err := c.downloadOnce(ctx, uri, maxBytes)
 		if err == nil {
 			return data, nil
+		}
+
+		if errors.Is(err, ErrAttachmentTooLarge) {
+			return nil, err
 		}
 
 		retry, herr := c.HandleRetry(ctx, "Download", err, attempt, maxAPIRetries)
@@ -96,9 +113,51 @@ func (c *Client) Download(ctx context.Context, mxc id.ContentURIString) ([]byte,
 	}
 }
 
+func (c *Client) downloadOnce(ctx context.Context, uri id.ContentURI, maxBytes int64) ([]byte, error) {
+	resp, err := c.mc.Download(ctx, uri)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+
+	if maxBytes > 0 && resp.ContentLength > maxBytes {
+		return nil, ErrAttachmentTooLarge
+	}
+
+	if maxBytes > 0 {
+		limit := maxBytes
+		if limit < math.MaxInt64 {
+			limit++
+		}
+
+		data, readErr := io.ReadAll(io.LimitReader(resp.Body, limit))
+		if readErr != nil {
+			return nil, readErr
+		}
+
+		if int64(len(data)) > maxBytes {
+			return nil, ErrAttachmentTooLarge
+		}
+
+		return data, nil
+	}
+
+	return io.ReadAll(resp.Body)
+}
+
 // DownloadEncrypted fetches and decrypts the media of an encrypted file message.
 func (c *Client) DownloadEncrypted(ctx context.Context, file *event.EncryptedFileInfo) ([]byte, error) {
-	data, err := c.Download(ctx, file.URL)
+	return c.DownloadEncryptedMaxBytes(ctx, file, 0)
+}
+
+// DownloadEncryptedMaxBytes fetches and decrypts the media of an encrypted file
+// message, aborting before buffering more than maxBytes when maxBytes > 0.
+func (c *Client) DownloadEncryptedMaxBytes(ctx context.Context, file *event.EncryptedFileInfo, maxBytes int64) ([]byte, error) {
+	if file == nil {
+		return nil, errors.New("matrixclient: encrypted file info is nil")
+	}
+
+	data, err := c.DownloadMaxBytes(ctx, file.URL, maxBytes)
 	if err != nil {
 		return nil, err
 	}
@@ -106,6 +165,10 @@ func (c *Client) DownloadEncrypted(ctx context.Context, file *event.EncryptedFil
 	err = file.DecryptInPlace(data)
 	if err != nil {
 		return nil, err
+	}
+
+	if maxBytes > 0 && int64(len(data)) > maxBytes {
+		return nil, ErrAttachmentTooLarge
 	}
 
 	return data, nil

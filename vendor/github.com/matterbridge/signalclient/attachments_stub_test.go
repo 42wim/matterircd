@@ -29,4 +29,9 @@ func TestDownloadAttachmentStub(t *testing.T) {
 	if data != nil {
 		t.Fatalf("DownloadAttachment() data = %v, want nil", data)
 	}
+
+	data, err = c.DownloadAttachmentMaxBytes(context.Background(), att, 1024)
+	if !errors.Is(err, ErrNotCompiled) || data != nil {
+		t.Fatalf("DownloadAttachmentMaxBytes() = (%v, %v), want (nil, %v)", data, err, ErrNotCompiled)
+	}
 }

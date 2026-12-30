@@ -51,7 +51,7 @@ func newSignalTransport() *http.Transport {
 func configureSignalNetwork() {
 	configureSignalNetOnce.Do(func() {
 		transport := newSignalTransport()
-		web.SignalHTTPClient.Transport = transport
+		web.SignalHTTPClient.Transport = &signalAttachmentLimitTransport{base: transport}
 		web.SignalUploadHTTPClient.Transport = transport
 		web.WebsocketPingTimeoutLimit = signalPingTimeoutLimit
 	})

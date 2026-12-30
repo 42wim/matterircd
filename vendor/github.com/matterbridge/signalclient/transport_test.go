@@ -54,13 +54,18 @@ func TestConfigureSignalNetwork(t *testing.T) {
 		t.Fatalf("expected WebsocketPingTimeoutLimit=%d, got %d", signalPingTimeoutLimit, web.WebsocketPingTimeoutLimit)
 	}
 
-	gotMain, ok := web.SignalHTTPClient.Transport.(*http.Transport)
-	if !ok || gotMain.DialContext == nil || gotMain.HTTP2 == nil {
-		t.Fatalf("expected tuned transport on SignalHTTPClient, got %#v", web.SignalHTTPClient.Transport)
+	gotMain, ok := web.SignalHTTPClient.Transport.(*signalAttachmentLimitTransport)
+	if !ok {
+		t.Fatalf("expected *signalAttachmentLimitTransport on SignalHTTPClient, got %#v", web.SignalHTTPClient.Transport)
 	}
 
-	if web.SignalUploadHTTPClient.Transport != web.SignalHTTPClient.Transport {
-		t.Fatal("expected SignalUploadHTTPClient to share tuned transport")
+	baseMain, ok := gotMain.base.(*http.Transport)
+	if !ok || baseMain.DialContext == nil || baseMain.HTTP2 == nil {
+		t.Fatalf("expected tuned *http.Transport behind SignalHTTPClient, got %#v", gotMain.base)
+	}
+
+	if web.SignalUploadHTTPClient.Transport != baseMain {
+		t.Fatal("expected SignalUploadHTTPClient to share tuned base transport")
 	}
 
 	// Subsequent calls must be idempotent and not overwrite custom transports.

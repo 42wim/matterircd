@@ -507,3 +507,48 @@ func TestAttachmentStoreConcurrentRegisterAndPurge(t *testing.T) {
 		t.Fatalf("expected 0 tokens after final Purge, got %d", reg.count())
 	}
 }
+
+func TestAttachmentStorePropagatesMaxAttachmentBytesInContext(t *testing.T) {
+	if got := MaxAttachmentBytes(nil); got != 0 { //nolint:staticcheck // verify nil-context safety
+		t.Fatalf("MaxAttachmentBytes(nil) = %d, want 0", got)
+	}
+
+	if got := WithMaxAttachmentBytes(nil, 100); got != nil { //nolint:staticcheck // verify nil-context safety
+		t.Fatalf("WithMaxAttachmentBytes(nil, 100) = %v, want nil", got)
+	}
+
+	if got := MaxAttachmentBytes(context.Background()); got != 0 {
+		t.Fatalf("MaxAttachmentBytes(background) = %d, want 0", got)
+	}
+
+	if got := MaxAttachmentBytes(WithMaxAttachmentBytes(context.Background(), -5)); got != 0 {
+		t.Fatalf("MaxAttachmentBytes(-5) = %d, want 0", got)
+	}
+
+	store := NewAttachmentStore[string]("test", 10)
+	store.RegisterMessage("m1", []StoredAttachment[string]{
+		{
+			ID:           "a1",
+			Filename:     "doc.pdf",
+			ContentType:  "application/pdf",
+			Size:         0,
+			Downloadable: true,
+			Handle:       "h1",
+		},
+	}, time.Time{}, nil)
+
+	var seenMax int64
+
+	_, _, err := store.Download(context.Background(), "m1", 0, 4096, func(ctx context.Context, _ string) ([]byte, error) {
+		seenMax = MaxAttachmentBytes(ctx)
+
+		return nil, ErrAttachmentTooLarge
+	})
+	if !errors.Is(err, ErrAttachmentTooLarge) {
+		t.Fatalf("expected ErrAttachmentTooLarge, got %v", err)
+	}
+
+	if seenMax != 4096 {
+		t.Fatalf("downloadFn saw MaxAttachmentBytes=%d, want 4096", seenMax)
+	}
+}

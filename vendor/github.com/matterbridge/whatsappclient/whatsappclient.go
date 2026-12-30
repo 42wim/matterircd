@@ -278,6 +278,7 @@ func (c *Client) Login(ctx context.Context) error {
 
 	loginCtx, cancel := context.WithCancel(ctx)
 	wa := whatsmeow.NewClient(device, newWALogger(c.apiLogger, "whatsmeow"))
+	wa.SetMediaHTTPClient(newMediaHTTPClient())
 	wa.BackgroundEventCtx = loginCtx
 	wa.AutoReconnectHook = func(err error) bool {
 		return c.handleAutoReconnectError(loginCtx, wa, err)

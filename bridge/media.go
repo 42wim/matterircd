@@ -19,6 +19,35 @@ var (
 	ErrAttachmentTooLarge = errors.New("attachment exceeds maximum allowed size")
 )
 
+type maxAttachmentBytesKey struct{}
+
+// WithMaxAttachmentBytes returns a context carrying a maximum allowed
+// attachment download size in bytes so bridge downloaders can enforce the
+// limit before buffering full payloads into memory. Non-positive values leave
+// ctx unchanged.
+func WithMaxAttachmentBytes(ctx context.Context, maxBytes int64) context.Context {
+	if ctx == nil || maxBytes <= 0 {
+		return ctx
+	}
+
+	return context.WithValue(ctx, maxAttachmentBytesKey{}, maxBytes)
+}
+
+// MaxAttachmentBytes returns the maximum allowed attachment size stored in
+// ctx via WithMaxAttachmentBytes, or 0 if unset.
+func MaxAttachmentBytes(ctx context.Context) int64 {
+	if ctx == nil {
+		return 0
+	}
+
+	v, _ := ctx.Value(maxAttachmentBytesKey{}).(int64)
+	if v <= 0 {
+		return 0
+	}
+
+	return v
+}
+
 // MediaEntry describes a lazily downloadable attachment registered with the
 // built-in media HTTP server.
 type MediaEntry struct {

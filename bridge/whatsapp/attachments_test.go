@@ -1072,3 +1072,79 @@ func TestWhatsAppMotionPhotoParentAndChildHTTPProxyAndDownload(t *testing.T) {
 	assert.Equal(t, 1440, info.Height)
 	assert.Equal(t, mp4Bytes, dlBytes)
 }
+
+func TestWhatsAppAttachmentPreDownloadMaxSizePropagationAndTranslation(t *testing.T) {
+	w, wc := newTestWhatsApp(t, "[media]\nMaxSize = \"256B\"\n")
+	wc.CacheUser(&whatsappclient.User{JID: "alice@s.whatsapp.net", ContactName: "Alice"})
+
+	mgr := media.NewManager(nil)
+	t.Cleanup(mgr.Stop)
+
+	ts := httptest.NewServer(mgr)
+	t.Cleanup(ts.Close)
+
+	mgr.Configure(config.MediaConfig{
+		Enabled:         true,
+		BaseURL:         ts.URL,
+		TTL:             time.Hour,
+		MaxSize:         256,
+		MaxCacheEntries: 16,
+		MaxCacheBytes:   4096,
+	})
+	w.SetMediaRegistrar(mgr)
+
+	var seenMax atomic.Int64
+
+	w.isAttachmentDownloadableFn = func(_ whatsappclient.Attachment) bool { return true }
+	w.downloadAttachmentFn = func(ctx context.Context, _ whatsappclient.Attachment) ([]byte, error) {
+		seenMax.Store(bridge.MaxAttachmentBytes(ctx))
+
+		return nil, whatsappclient.ErrAttachmentTooLarge
+	}
+
+	const convID = "g1@g.us"
+
+	w.dispatchClientMessage(&whatsappclient.Message{
+		Type: whatsappclient.EventPosted,
+		Post: &whatsappclient.ChatMessage{
+			ID:        "WA_SPOOF_ZERO",
+			ConvID:    convID,
+			IsGroup:   true,
+			SenderJID: "alice@s.whatsapp.net",
+			Timestamp: time.Now().UnixMilli(),
+			Attachments: []whatsappclient.Attachment{{
+				Filename:    "spoofed.bin",
+				ContentType: "application/octet-stream",
+				Size:        0,
+			}},
+		},
+	})
+
+	evs := drainBridgeEvents(w.eventChan)
+	if len(evs) != 1 {
+		t.Fatalf("expected 1 file event, got %d", len(evs))
+	}
+
+	mediaURL := mustFileEventURL(t, evs[0])
+
+	_, _, err := w.DownloadAttachment(context.Background(), encodeWhatsAppID(convID, "WA_SPOOF_ZERO"), 0)
+	if !errors.Is(err, bridge.ErrAttachmentTooLarge) {
+		t.Fatalf("DownloadAttachment: got %v, want ErrAttachmentTooLarge", err)
+	}
+
+	assert.Equal(t, int64(256), seenMax.Load())
+
+	seenMax.Store(0)
+
+	st, _, _ := doWhatsAppMediaGet(t, mediaURL)
+	assert.Equal(t, http.StatusRequestEntityTooLarge, st)
+	assert.Equal(t, int64(256), seenMax.Load())
+
+	// Clearing the test hook exercises w.wc.DownloadAttachmentMaxBytes directly.
+	w.downloadAttachmentFn = nil
+
+	_, _, err = w.DownloadAttachment(context.Background(), encodeWhatsAppID(convID, "WA_SPOOF_ZERO"), 0)
+	if !errors.Is(err, bridge.ErrAttachmentNotAvailable) {
+		t.Fatalf("unhooked DownloadAttachmentMaxBytes: got %v, want ErrAttachmentNotAvailable", err)
+	}
+}

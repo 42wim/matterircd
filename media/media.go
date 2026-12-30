@@ -8,6 +8,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"math"
 	"mime"
 	"net"
 	"net/http"
@@ -32,6 +33,7 @@ const (
 type inFlightDownload struct {
 	done    chan struct{}
 	cancel  context.CancelFunc
+	maxSize int64
 	waiters int
 	data    []byte
 	err     error
@@ -68,6 +70,8 @@ type Manager struct {
 
 	srvMu     sync.Mutex
 	srv       *http.Server
+	ln        net.Listener
+	serveDone chan struct{}
 	srvCfg    serverListenConfig
 	tlsCloser func()
 	listenAdr string
@@ -701,9 +705,12 @@ func (m *Manager) startDownloadLocked(ce *cachedEntry) *inFlightDownload {
 	}
 
 	dlCtx, cancel := context.WithTimeout(parentCtx, timeout)
+	dlCtx = bridge.WithMaxAttachmentBytes(dlCtx, m.maxSize)
+
 	inflight := &inFlightDownload{
-		done:   make(chan struct{}),
-		cancel: cancel,
+		done:    make(chan struct{}),
+		cancel:  cancel,
+		maxSize: m.maxSize,
 	}
 	ce.inFlight = inflight
 
@@ -786,6 +793,10 @@ func (m *Manager) finishDownload(token string, ce *cachedEntry, inflight *inFlig
 	}
 
 	if err != nil {
+		if errors.Is(err, bridge.ErrAttachmentTooLarge) && inflight.maxSize > 0 && ce.size <= inflight.maxSize {
+			ce.size = oversizedHint(inflight.maxSize)
+		}
+
 		inflight.err = err
 		if m.logger != nil && !errors.Is(err, context.Canceled) {
 			m.logger.WithError(err).Warnf("media: failed to download attachment %q", ce.safeName)
@@ -814,6 +825,14 @@ func (m *Manager) finishDownload(token string, ce *cachedEntry, inflight *inFlig
 		m.cachedBytes += int64(len(data))
 		m.evictExcessLocked()
 	}
+}
+
+func oversizedHint(maxSize int64) int64 {
+	if maxSize < math.MaxInt64 {
+		return maxSize + 1
+	}
+
+	return math.MaxInt64
 }
 
 func parseMediaPath(path string) (string, string, bool) {
