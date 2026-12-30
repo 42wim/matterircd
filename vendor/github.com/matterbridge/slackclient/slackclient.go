@@ -81,7 +81,7 @@ type Client struct {
 	wsConnected          atomic.Bool
 	usersLoaded          atomic.Bool
 	initUsersMu          sync.Mutex
-	initUsersDone        chan struct{}
+	initUsersRun         *userInitRun
 	initUsersCancel      context.CancelFunc
 
 	initialChannelsLogged atomic.Bool
@@ -236,8 +236,11 @@ func (c *Client) cleanupFailedLogin(rtm *slackRTM) {
 
 	_ = rtm.disconnect(disconnectTimeout)
 
+	var hc *httpClient
+
 	c.Lock()
 	if c.rtm == rtm {
+		hc = c.httpClient
 		c.sc = nil
 		c.rtm = nil
 		c.token = ""
@@ -245,6 +248,10 @@ func (c *Client) cleanupFailedLogin(rtm *slackRTM) {
 		c.info = nil
 	}
 	c.Unlock()
+
+	if hc != nil {
+		hc.closeIdleConnections()
+	}
 }
 
 func (c *Client) resetSessionCachesLocked() {
@@ -353,6 +360,7 @@ func (c *Client) Logout() error {
 	c.resetUserPrefetch()
 
 	c.Lock()
+	hc := c.httpClient
 	c.sc = nil
 	c.rtm = nil
 	c.token = ""
@@ -361,6 +369,10 @@ func (c *Client) Logout() error {
 	c.resetSessionCachesLocked()
 	c.broadcastSentLocked()
 	c.Unlock()
+
+	if hc != nil {
+		hc.closeIdleConnections()
+	}
 
 	if err != nil {
 		return err
@@ -699,6 +711,10 @@ func (hc *httpClient) Do(req *http.Request) (*http.Response, error) {
 }
 
 func (hc *httpClient) closeIdleConnections() {
+	if hc == nil {
+		return
+	}
+
 	hc.c.CloseIdleConnections()
 }
 

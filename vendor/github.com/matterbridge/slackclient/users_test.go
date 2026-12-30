@@ -3,6 +3,7 @@ package slackclient
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"sync"
@@ -455,4 +456,148 @@ func TestGetUserChannelsTimeoutBound(t *testing.T) {
 	}
 
 	assert.Equal(t, []string{"cached-chan"}, fb)
+}
+
+func TestStartUserPrefetchReplacementCompletesUsersList(t *testing.T) {
+	var (
+		callCount    atomic.Int32
+		firstStarted = make(chan struct{}, 1)
+		release      = make(chan struct{})
+		firstDone    atomic.Int32
+		secondDone   atomic.Int32
+	)
+	defer close(release)
+
+	c := newMockSlackClient(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/users.list" {
+			http.NotFound(w, r)
+
+			return
+		}
+
+		n := callCount.Add(1)
+		if n == 1 {
+			firstStarted <- struct{}{}
+
+			select {
+			case <-r.Context().Done():
+			case <-release:
+			}
+
+			return
+		}
+
+		w.Header().Set("Content-Type", "application/json")
+
+		if r.FormValue("cursor") == "" {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"ok":                true,
+				"members":           []map[string]any{{"id": "U1", "name": "alice"}},
+				"response_metadata": map[string]any{"next_cursor": "page2"},
+			})
+
+			return
+		}
+
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"ok":                true,
+			"members":           []map[string]any{{"id": "U2", "name": "bob"}},
+			"response_metadata": map[string]any{"next_cursor": ""},
+		})
+	})
+
+	c.StartUserPrefetch(t.Context(), 0, func() { firstDone.Add(1) })
+	<-firstStarted
+
+	c.StartUserPrefetch(t.Context(), 2*time.Second, func() { secondDone.Add(1) })
+
+	assert.True(t, c.usersLoaded.Load(), "replacement prefetch must complete pagination and set usersLoaded=true")
+	assert.Zero(t, firstDone.Load(), "canceled first prefetch must not fire onDone")
+	assert.Equal(t, int32(1), secondDone.Load(), "replacement prefetch must fire onDone once")
+	assert.NotNil(t, c.GetUser("U1"))
+	assert.NotNil(t, c.GetUser("U2"))
+
+	// Deterministic wait-then-retry check: a waiter observing an in-flight run that
+	// exits without completing (completed=false) must claim initUsersRun and paginate
+	// even when usersLoaded was already true from an earlier login.
+	var (
+		retryCalls atomic.Int32
+		retryDone  atomic.Int32
+	)
+
+	c2 := newMockSlackClient(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/users.list" {
+			http.NotFound(w, r)
+
+			return
+		}
+
+		retryCalls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"ok":      true,
+			"members": []map[string]any{{"id": "U3", "name": "charlie"}},
+		})
+	})
+	c2.usersLoaded.Store(true)
+
+	canceledRun := &userInitRun{done: make(chan struct{})}
+
+	c2.initUsersMu.Lock()
+	c2.initUsersRun = canceledRun
+	c2.initUsersMu.Unlock()
+
+	go func() {
+		time.Sleep(20 * time.Millisecond)
+
+		c2.initUsersMu.Lock()
+		c2.initUsersRun = nil
+		c2.initUsersMu.Unlock()
+
+		close(canceledRun.done)
+	}()
+
+	c2.StartUserPrefetch(t.Context(), 2*time.Second, func() { retryDone.Add(1) })
+
+	assert.Equal(t, int32(1), retryCalls.Load(), "waiter must paginate after canceled in-flight run exits")
+	assert.Equal(t, int32(1), retryDone.Load())
+	assert.NotNil(t, c2.GetUser("U3"))
+}
+
+func TestRefreshJoinedConversationsReturnsCanceledError(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	c := newMockSlackClient(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/users.conversations" {
+			http.NotFound(w, r)
+
+			return
+		}
+
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"ok":       true,
+			"channels": []map[string]any{{"id": "C_NEW", "name": "newchan"}},
+		})
+
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+
+		// Cancel ctx as the page completes so fetchJoinedConversationPages can
+		// return err == nil while ctx.Err() == context.Canceled.
+		cancel()
+	})
+
+	_, err := c.refreshJoinedConversations(ctx)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+
+	c.RLock()
+	_, cached := c.channelData["C_NEW"]
+	c.RUnlock()
+
+	assert.False(t, cached, "canceled refresh must not apply partial snapshot")
 }

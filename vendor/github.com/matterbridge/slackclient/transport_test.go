@@ -3,6 +3,7 @@ package slackclient
 import (
 	"net/http"
 	"net/url"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -108,5 +109,56 @@ func TestNewWebSocketDialer(t *testing.T) {
 	httpURL := &url.URL{Scheme: "http", Host: "wss-primary.slack.com"}
 	if got := cookieDialer.Jar.Cookies(httpURL); len(got) != 0 {
 		t.Fatalf("expected no cookies over non-HTTPS, got %#v", got)
+	}
+}
+
+type trackingIdleCloserTransport struct {
+	closed atomic.Int32
+}
+
+func (tr *trackingIdleCloserTransport) RoundTrip(*http.Request) (*http.Response, error) {
+	return nil, http.ErrNotSupported
+}
+
+func (tr *trackingIdleCloserTransport) CloseIdleConnections() {
+	tr.closed.Add(1)
+}
+
+func TestLogoutAndCleanupFailedLoginCloseIdleHTTPConnections(t *testing.T) {
+	tr := &trackingIdleCloserTransport{}
+	c := New(Credentials{Token: "mock-token"}) //nolint:gosec // test token
+	c.httpClient = &httpClient{c: http.Client{Transport: tr}}
+
+	err := c.Logout()
+	if err != nil {
+		t.Fatalf("Logout failed: %v", err)
+	}
+
+	if got := tr.closed.Load(); got != 1 {
+		t.Fatalf("expected Logout to close idle HTTP connections once, got %d", got)
+	}
+
+	if c.httpClient != nil {
+		t.Fatal("expected Logout to clear c.httpClient")
+	}
+
+	rtmDone := make(chan struct{})
+	close(rtmDone)
+
+	rtm := &slackRTM{
+		cancel: func() {},
+		done:   rtmDone,
+	}
+	c.rtm = rtm
+	c.httpClient = &httpClient{c: http.Client{Transport: tr}}
+
+	c.cleanupFailedLogin(rtm)
+
+	if got := tr.closed.Load(); got != 2 {
+		t.Fatalf("expected cleanupFailedLogin to close idle HTTP connections once, got %d", got)
+	}
+
+	if c.httpClient != nil || c.rtm != nil {
+		t.Fatal("expected cleanupFailedLogin to clear c.httpClient and c.rtm")
 	}
 }
