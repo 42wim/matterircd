@@ -142,12 +142,12 @@ github.com/matterbridge/logrus-prefixed-formatter v0.5.3-0.20200523233437-d97130
 github.com/matterbridge/logrus-prefixed-formatter v0.5.3-0.20200523233437-d971309a77ba/go.mod h1:iXGEotOvwI1R1SjLxRc+BF5rUORTMtE0iMZBT2lxqAU=
 github.com/matterbridge/matrixclient v0.0.0-20261229190258-6335b32d09a1 h1:3FgGpZT+/NPi2oc408KSoa8pnf8U7HKsbmW7ye7b0A0=
 github.com/matterbridge/matrixclient v0.0.0-20261229190258-6335b32d09a1/go.mod h1:kJOK0m7Xfm9T6QD0wAdXytSNS6Vn5M1QQd5sXOqITL8=
-github.com/matterbridge/matterclient v0.0.0-20261230030433-90bed0d7211d h1:3QZ6B2ZAdU+fvCfvOi3e09jVIcRz4cdYiBB+K6kL+Cc=
-github.com/matterbridge/matterclient v0.0.0-20261230030433-90bed0d7211d/go.mod h1:PH3+0FUw/evqiKRISB40xJA3nmJn2ZXaq0YTTcRJFUI=
+github.com/matterbridge/matterclient v0.0.0-20261230035239-b27911549791 h1:LINygFI78zIjES+Lpln624I4HY/xhnlB61SHD4fxyhs=
+github.com/matterbridge/matterclient v0.0.0-20261230035239-b27911549791/go.mod h1:PH3+0FUw/evqiKRISB40xJA3nmJn2ZXaq0YTTcRJFUI=
 github.com/matterbridge/msteamsclient v0.0.0-20261229190255-55d1798305a9 h1:ecxFNAtcdbMuvYdHVliorhcbISKFneBalmvSTlPrmD8=
 github.com/matterbridge/msteamsclient v0.0.0-20261229190255-55d1798305a9/go.mod h1:rTIEKuZbzhK6YlO+ek9iqgMdfhPOu42DE2rFTcDZ1qk=
-github.com/matterbridge/rocketchatclient v0.0.0-20261230030439-7c32392fc37d h1:EMt8HtLZM6xYfen9pz+LOmmxNiVSO8yBxfD5Mtsltps=
-github.com/matterbridge/rocketchatclient v0.0.0-20261230030439-7c32392fc37d/go.mod h1:NyoYE4L4YsLI5l1HMDrQ7xThK3aZq8LcMknUj2YLW0M=
+github.com/matterbridge/rocketchatclient v0.0.0-20261230035532-69fa6b92bbf2 h1:gETlCLOw6saL1TwAN7KO8+xyLo/dYmMWU52M2nI4Rnw=
+github.com/matterbridge/rocketchatclient v0.0.0-20261230035532-69fa6b92bbf2/go.mod h1:NyoYE4L4YsLI5l1HMDrQ7xThK3aZq8LcMknUj2YLW0M=
 github.com/matterbridge/signalclient v0.0.0-20261230032710-db01ef571ec4 h1:liAGrV7HaRoeDLMhv9M7XCX2ARTJc6um3ze/gFBjryw=
 github.com/matterbridge/signalclient v0.0.0-20261230032710-db01ef571ec4/go.mod h1:KVPDZbD77Q4zAXGBgDMGItecbQsnPUIT5fqdz7PU5lw=
 github.com/matterbridge/slackclient v0.0.0-20261229190257-f3b75e65279d h1:Um7r/pCt7DaDVP1W9uZNyiK9EDNKMffFAJEj4gPXAGE=

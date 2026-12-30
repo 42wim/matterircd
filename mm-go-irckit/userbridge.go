@@ -5232,6 +5232,10 @@ func (u *User) syncChannelFor(ctx context.Context, br bridge.Bridger, id string,
 		return context.Canceled
 	}
 
+	// Populate channel members synchronously before ch.Join(u): Join atomically
+	// emits JOIN + RPL_NAMREPLY (353) + RPL_ENDOFNAMES (366), and later BatchJoin
+	// calls do not send JOIN frames, so deferring member resolution past Join
+	// would leave IRC client nick lists / tab-completion incomplete until /NAMES.
 	batchUsers, err := u.resolveChannelUsers(ctx, br, id)
 	if err != nil {
 		if ctx.Err() != nil || u.currentBridge() != br {

@@ -372,3 +372,29 @@ func TestProfilingStatsProtocolSwitchAttribution(t *testing.T) {
 	assert.Equal(t, int64(1), snap.Bridges["slack"].Events.Typing)
 	assert.Nil(t, snap.Bridges["slack"].LastSync)
 }
+
+func TestProfilingStatsUptimeUsesWallClock(t *testing.T) {
+	fresh := newGlobalProfStats()
+	assert.NotContains(t, fresh.startTime.String(), "m=", "startTime must strip monotonic clock so suspend time is included")
+
+	prevStart := profStats.startTime
+
+	t.Cleanup(func() {
+		profStats.startTime = prevStart
+	})
+
+	// Simulate a process that started 3h32m ago in wall-clock time (e.g. across a 2h32m suspend)
+	// while monotonic uptime would still only reflect ~1h.
+	profStats.startTime = time.Now().UTC().Add(-(3*time.Hour + 32*time.Minute))
+
+	snap := CollectProfilingSnapshot()
+	wallElapsed := snap.Timestamp.Sub(snap.StartedAt).Seconds()
+
+	assert.InDelta(t, wallElapsed, snap.UptimeSeconds, 0.01)
+	assert.GreaterOrEqual(t, snap.UptimeSeconds, (3*time.Hour + 31*time.Minute).Seconds())
+
+	// Backward wall-clock jumps must clamp UptimeSeconds to 0 instead of reporting negative uptime.
+	profStats.startTime = time.Now().UTC().Add(10 * time.Minute)
+	snapFuture := CollectProfilingSnapshot()
+	assert.Zero(t, snapFuture.UptimeSeconds)
+}

@@ -1234,3 +1234,98 @@ func TestPrefetchUsersProbeRetriesTransientErrorWithinTimeout(t *testing.T) {
 		t.Fatal("expected uAlice to be cached after probe retry succeeded")
 	}
 }
+
+func TestRefreshRoomsAndSubsIfStale(t *testing.T) {
+	var (
+		subsCalls  atomic.Int32
+		roomsCalls atomic.Int32
+		failRooms  atomic.Bool
+	)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/subscriptions.get":
+			subsCalls.Add(1)
+			writeJSONResponse(t, w, http.StatusOK, map[string]any{
+				"update": []map[string]any{
+					{"rid": "r1", "name": "general", "t": RoomTypeChannel, "open": true},
+				},
+				testFieldSuccess: true,
+			})
+		case "/api/v1/rooms.get":
+			roomsCalls.Add(1)
+
+			if failRooms.Load() {
+				w.WriteHeader(http.StatusInternalServerError)
+
+				return
+			}
+
+			writeJSONResponse(t, w, http.StatusOK, map[string]any{
+				"update": []map[string]any{
+					{testFieldID: "r1", "name": "general", "t": RoomTypeChannel},
+				},
+				testFieldSuccess: true,
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	assertCalls := func(step string, wantSubs, wantRooms int32) {
+		t.Helper()
+
+		if subsCalls.Load() != wantSubs || roomsCalls.Load() != wantRooms {
+			t.Fatalf("%s: got subs=%d rooms=%d, want subs=%d rooms=%d",
+				step, subsCalls.Load(), roomsCalls.Load(), wantSubs, wantRooms)
+		}
+	}
+
+	c := newUnitClient(t, srv.URL, nil)
+	c.SetReconnectMessageSyncLimit(15 * time.Minute)
+
+	conn := &ddpConn{closed: make(chan struct{})}
+
+	// Successful reconnect sync records freshness so an immediate
+	// RefreshRoomsAndSubsIfStale skips duplicate subscriptions.get/rooms.get calls.
+	c.syncAfterReconnect(t.Context(), conn, time.Now().Add(-30*time.Minute), 30*time.Minute)
+	assertCalls("syncAfterReconnect", 1, 1)
+
+	err := c.RefreshRoomsAndSubsIfStale(t.Context(), 30*time.Second)
+	if err != nil {
+		t.Fatalf("RefreshRoomsAndSubsIfStale (fresh) failed: %v", err)
+	}
+
+	assertCalls("fresh RefreshRoomsAndSubsIfStale", 1, 1)
+
+	// Stale timestamp triggers a full refresh.
+	c.lastReconnectRoomsSync.Store(time.Now().Add(-time.Minute).UnixNano())
+
+	err = c.RefreshRoomsAndSubsIfStale(t.Context(), 30*time.Second)
+	if err != nil {
+		t.Fatalf("RefreshRoomsAndSubsIfStale (stale) failed: %v", err)
+	}
+
+	assertCalls("stale RefreshRoomsAndSubsIfStale", 2, 2)
+
+	// Failed reconnect sync clears freshness so fallback refresh runs immediately.
+	failRooms.Store(true)
+	c.syncAfterReconnect(t.Context(), conn, time.Now().Add(-30*time.Minute), 30*time.Minute)
+
+	if got := c.lastReconnectRoomsSync.Load(); got != 0 {
+		t.Fatalf("expected failed syncAfterReconnect to clear freshness, got %d", got)
+	}
+
+	failRooms.Store(false)
+
+	beforeSubs := subsCalls.Load()
+	beforeRooms := roomsCalls.Load()
+
+	err = c.RefreshRoomsAndSubsIfStale(t.Context(), 30*time.Second)
+	if err != nil {
+		t.Fatalf("RefreshRoomsAndSubsIfStale (post-failure fallback) failed: %v", err)
+	}
+
+	assertCalls("post-failure fallback RefreshRoomsAndSubsIfStale", beforeSubs+1, beforeRooms+1)
+}

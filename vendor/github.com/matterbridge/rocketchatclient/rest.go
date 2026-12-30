@@ -1549,7 +1549,25 @@ func (c *Client) RefreshRoomsAndSubs(ctx context.Context) error {
 		_ = c.UnsubscribeRoom(ctx, roomID)
 	}
 
+	c.lastReconnectRoomsSync.Store(time.Now().UnixNano())
+
 	return nil
+}
+
+// RefreshRoomsAndSubsIfStale refreshes cached rooms and subscriptions from the
+// Rocket.Chat REST API unless a reconnect room/subscription sync succeeded
+// within maxAge.
+func (c *Client) RefreshRoomsAndSubsIfStale(ctx context.Context, maxAge time.Duration) error {
+	if maxAge > 0 {
+		if ts := c.lastReconnectRoomsSync.Load(); ts > 0 {
+			elapsed := time.Since(time.Unix(0, ts))
+			if elapsed >= 0 && elapsed <= maxAge {
+				return nil
+			}
+		}
+	}
+
+	return c.RefreshRoomsAndSubs(ctx)
 }
 
 func (c *Client) seedMessageUsers(msg *Message) {

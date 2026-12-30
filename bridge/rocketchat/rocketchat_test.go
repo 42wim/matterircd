@@ -3614,3 +3614,95 @@ func TestRocketChatCrossRoomQuoteAndThreadGuards(t *testing.T) {
 		assert.Contains(t, sentText[1], "/direct/"+testDMRoomID+"?msg="+foreignMsgID)
 	}
 }
+
+func TestRocketChatHeavyReconnectUsesStaleRoomRefresh(t *testing.T) {
+	var (
+		subsCalls  atomic.Int32
+		roomsCalls atomic.Int32
+	)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/websocket":
+			serveMockDDP(w, r)
+
+			return
+		case "/api/v1/subscriptions.get":
+			subsCalls.Add(1)
+		case "/api/v1/rooms.get":
+			roomsCalls.Add(1)
+		}
+
+		if writeHydrateResponse(t, w, r.URL.Path) {
+			return
+		}
+
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	t.Cleanup(srv.Close)
+
+	cfg := loadTestConfig(t, "")
+	evCh := make(chan *bridge.Event, 64)
+	connected := make(chan struct{}, 4)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	t.Cleanup(cancel)
+
+	br, _, err := New(ctx, cfg, bridge.Credentials{Server: srv.URL, Token: testUserMeID + ":secretToken"}, evCh, func() {
+		connected <- struct{}{}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	rc, ok := br.(*RocketChat)
+	if !ok {
+		t.Fatalf("expected *RocketChat, got %T", br)
+	}
+
+	t.Cleanup(func() {
+		_ = rc.Logout(context.Background())
+	})
+
+	select {
+	case <-connected:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for initial connect")
+	}
+
+	initialSubs := subsCalls.Load()
+	initialRooms := roomsCalls.Load()
+
+	// First heavy reconnect refreshes rooms and subscriptions because no prior
+	// reconnect sync has stamped freshness yet.
+	rc.OnReconnect(20 * time.Minute)
+
+	select {
+	case <-connected:
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected first heavy reconnect onConnect")
+	}
+
+	rc.wg.Wait()
+
+	afterFirstSubs := subsCalls.Load()
+	afterFirstRooms := roomsCalls.Load()
+
+	assert.Equal(t, initialSubs+1, afterFirstSubs)
+	assert.Equal(t, initialRooms+1, afterFirstRooms)
+
+	// Immediate second heavy reconnect within the freshness window reuses the
+	// just-refreshed rooms/subscriptions without issuing duplicate REST calls.
+	rc.OnReconnect(20 * time.Minute)
+
+	select {
+	case <-connected:
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected second heavy reconnect onConnect")
+	}
+
+	rc.wg.Wait()
+
+	assert.Equal(t, afterFirstSubs, subsCalls.Load(), "expected fresh heavy reconnect to skip duplicate subscriptions.get")
+	assert.Equal(t, afterFirstRooms, roomsCalls.Load(), "expected fresh heavy reconnect to skip duplicate rooms.get")
+}
