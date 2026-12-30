@@ -26,6 +26,7 @@ const (
 	geminiMaxCacheEntries    = 16
 	geminiMaxListPages       = 10
 	geminiListTimeout        = 15 * time.Second
+	geminiTokenTimeout       = 30 * time.Second
 	maxServiceAccountBytes   = 1 << 20
 	maxVertexSACacheEntries  = 16
 	geminiModelPrefix        = "gemini-"
@@ -74,7 +75,7 @@ func (c *geminiModelCache) set(key string, models []string) {
 
 	if c.entries == nil {
 		c.entries = make(map[string]*geminiModelCacheEntry, 4)
-	} else if len(c.entries) >= geminiMaxCacheEntries {
+	} else if _, exists := c.entries[key]; !exists && len(c.entries) >= geminiMaxCacheEntries {
 		clear(c.entries)
 	}
 
@@ -140,10 +141,18 @@ func (t *ctxBoundTransport) RoundTrip(req *http.Request) (*http.Response, error)
 	return base.RoundTrip(r)
 }
 
-func (sa *cachedVertexSA) getToken(ctx context.Context, baseClient *http.Client) (string, error) {
+func (sa *cachedVertexSA) invalidateToken(staleToken string) {
+	sa.mu.Lock()
+	if sa.token != nil && sa.token.AccessToken == staleToken {
+		sa.token = nil
+	}
+	sa.mu.Unlock()
+}
+
+func (sa *cachedVertexSA) getToken(ctx context.Context, baseClient *http.Client) (string, bool, error) {
 	err := ctx.Err()
 	if err != nil {
-		return "", err
+		return "", false, err
 	}
 
 	sa.mu.Lock()
@@ -151,7 +160,7 @@ func (sa *cachedVertexSA) getToken(ctx context.Context, baseClient *http.Client)
 		tok := sa.token.AccessToken
 		sa.mu.Unlock()
 
-		return tok, nil
+		return tok, true, nil
 	}
 
 	jwtCfg := sa.jwtCfg
@@ -159,13 +168,13 @@ func (sa *cachedVertexSA) getToken(ctx context.Context, baseClient *http.Client)
 
 	var (
 		baseTransport http.RoundTripper
-		timeout       = defaultAITimeout
+		timeout       = geminiTokenTimeout
 	)
 
 	if baseClient != nil {
 		baseTransport = baseClient.Transport
 		if baseClient.Timeout > 0 {
-			timeout = baseClient.Timeout
+			timeout = min(baseClient.Timeout, geminiTokenTimeout)
 		}
 	}
 
@@ -181,14 +190,14 @@ func (sa *cachedVertexSA) getToken(ctx context.Context, baseClient *http.Client)
 	if err != nil {
 		ctxErr := ctx.Err()
 		if ctxErr != nil {
-			return "", ctxErr
+			return "", false, ctxErr
 		}
 
-		return "", sanitizeTransportError(err)
+		return "", false, sanitizeTransportError(err)
 	}
 
 	if tok == nil || strings.TrimSpace(tok.AccessToken) == "" {
-		return "", errors.New("oauth2 token source returned empty access token")
+		return "", false, errors.New("oauth2 token source returned empty access token")
 	}
 
 	sa.mu.Lock()
@@ -197,7 +206,7 @@ func (sa *cachedVertexSA) getToken(ctx context.Context, baseClient *http.Client)
 	}
 	sa.mu.Unlock()
 
-	return tok.AccessToken, nil
+	return tok.AccessToken, false, nil
 }
 
 func redactServiceAccountFileError(err error) error {
@@ -289,7 +298,7 @@ func loadCachedVertexSA(saFile string) (*cachedVertexSA, error) {
 	vertexSACache.mu.Lock()
 	if vertexSACache.entries == nil {
 		vertexSACache.entries = make(map[string]*cachedVertexSA, 4)
-	} else if len(vertexSACache.entries) >= maxVertexSACacheEntries {
+	} else if _, exists := vertexSACache.entries[saFile]; !exists && len(vertexSACache.entries) >= maxVertexSACacheEntries {
 		clear(vertexSACache.entries)
 	}
 
@@ -867,7 +876,7 @@ func appendGeminiModels(names []string, seen map[string]struct{}, listResp *gemi
 	return names
 }
 
-func (c *GeminiClient) getVertexAccessToken(ctx context.Context) (string, error) {
+func (c *GeminiClient) getVertexAccessToken(ctx context.Context) (string, bool, error) {
 	if c.vertexSA != nil {
 		return c.vertexSA.getToken(ctx, c.httpClient)
 	}
@@ -875,25 +884,25 @@ func (c *GeminiClient) getVertexAccessToken(ctx context.Context) (string, error)
 	if c.tokenSource != nil {
 		err := ctx.Err()
 		if err != nil {
-			return "", err
+			return "", false, err
 		}
 
 		tok, err := c.tokenSource.Token()
 		if err != nil {
-			return "", sanitizeTransportError(err)
+			return "", false, sanitizeTransportError(err)
 		}
 
 		if tok == nil || strings.TrimSpace(tok.AccessToken) == "" {
-			return "", errors.New("oauth2 token source returned empty access token")
+			return "", false, errors.New("oauth2 token source returned empty access token")
 		}
 
-		return tok.AccessToken, nil
+		return tok.AccessToken, false, nil
 	}
 
-	return "", errors.New("gemini client has neither API key nor service account credentials configured")
+	return "", false, errors.New("gemini client has neither API key nor service account credentials configured")
 }
 
-func (c *GeminiClient) fetchModelPage(ctx context.Context, reqURL, authHeader, authValue string) (*geminiListModelsResponse, error) {
+func (c *GeminiClient) fetchModelPage(ctx context.Context, reqURL, authHeader, authValue string) (*geminiListModelsResponse, int, error) {
 	httpClient := c.httpClient
 	if httpClient == nil {
 		httpClient = newAIHTTPClient(geminiListTimeout)
@@ -901,7 +910,7 @@ func (c *GeminiClient) fetchModelPage(ctx context.Context, reqURL, authHeader, a
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, reqURL, nil)
 	if err != nil {
-		return nil, sanitizeTransportError(err)
+		return nil, 0, sanitizeTransportError(err)
 	}
 
 	req.Header.Set(authHeader, authValue)
@@ -909,30 +918,51 @@ func (c *GeminiClient) fetchModelPage(ctx context.Context, reqURL, authHeader, a
 
 	resp, err := httpClient.Do(req)
 	if err != nil {
-		return nil, sanitizeTransportError(err)
+		return nil, 0, sanitizeTransportError(err)
 	}
 	defer resp.Body.Close()
 	defer drainResponseBody(resp.Body)
 
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("models list API returned status %s", resp.Status)
+		return nil, resp.StatusCode, fmt.Errorf("models list API returned status %s", resp.Status)
 	}
 
 	var listResp geminiListModelsResponse
 
 	err = decodeJSONBody(resp.Body, maxAIResponseBytes, &listResp)
 	if err != nil {
-		return nil, fmt.Errorf("failed to decode models list response: %w", err)
+		return nil, resp.StatusCode, fmt.Errorf("failed to decode models list response: %w", err)
 	}
 
-	return &listResp, nil
+	return &listResp, resp.StatusCode, nil
+}
+
+func (c *GeminiClient) fetchModelPageWithRefresh(ctx context.Context, reqURL, authHeader, authValue, cachedVertexToken string) (*geminiListModelsResponse, string, string, error) {
+	listResp, statusCode, err := c.fetchModelPage(ctx, reqURL, authHeader, authValue)
+	if err != nil && statusCode == http.StatusUnauthorized && cachedVertexToken != "" && c.vertexSA != nil {
+		c.vertexSA.invalidateToken(cachedVertexToken)
+		cachedVertexToken = ""
+
+		var refreshed string
+
+		refreshed, _, err = c.getVertexAccessToken(ctx)
+		if err != nil {
+			return nil, authValue, cachedVertexToken, fmt.Errorf("failed to get oauth2 token: %w", err)
+		}
+
+		authValue = "Bearer " + refreshed
+		listResp, _, err = c.fetchModelPage(ctx, reqURL, authHeader, authValue)
+	}
+
+	return listResp, authValue, cachedVertexToken, err
 }
 
 func (c *GeminiClient) listModels(ctx context.Context) ([]string, error) {
 	var (
-		baseEndpoint string
-		authHeader   = headerAuthorization
-		authValue    string
+		baseEndpoint      string
+		authHeader        = headerAuthorization
+		authValue         string
+		cachedVertexToken string
 	)
 
 	switch {
@@ -941,9 +971,13 @@ func (c *GeminiClient) listModels(ctx context.Context) ([]string, error) {
 		authHeader = "x-goog-api-key"
 		authValue = c.apiKey
 	case c.vertexSA != nil || c.tokenSource != nil:
-		accessToken, err := c.getVertexAccessToken(ctx)
+		accessToken, fromCache, err := c.getVertexAccessToken(ctx)
 		if err != nil {
 			return nil, fmt.Errorf("failed to get oauth2 token: %w", err)
+		}
+
+		if fromCache {
+			cachedVertexToken = accessToken
 		}
 
 		baseEndpoint = fmt.Sprintf("https://%s/v1beta1/publishers/google/models", c.vertexEndpointHost())
@@ -964,7 +998,12 @@ func (c *GeminiClient) listModels(ctx context.Context) ([]string, error) {
 			reqURL += "&pageToken=" + url.QueryEscape(pageToken)
 		}
 
-		listResp, err := c.fetchModelPage(ctx, reqURL, authHeader, authValue)
+		var (
+			listResp *geminiListModelsResponse
+			err      error
+		)
+
+		listResp, authValue, cachedVertexToken, err = c.fetchModelPageWithRefresh(ctx, reqURL, authHeader, authValue, cachedVertexToken)
 		if err != nil {
 			return nil, err
 		}
@@ -998,8 +1037,10 @@ func (c *GeminiClient) getAvailableModels(ctx context.Context, forceRefresh bool
 
 	models, err := c.listModels(listCtx)
 	if err != nil {
-		geminiModelsCache.markRefreshAttempt(cacheKey)
-		logWarnf("Unable to list Gemini models: %v", err)
+		if ctx.Err() == nil {
+			geminiModelsCache.markRefreshAttempt(cacheKey)
+			logWarnf("Unable to list Gemini models: %v", err)
+		}
 
 		return cached, false
 	}
@@ -1062,10 +1103,10 @@ func (c *GeminiClient) ResolveModel(ctx context.Context, fallbackModel string) s
 	return resolved
 }
 
-func (c *GeminiClient) buildGenerateEndpoint(ctx context.Context, model string) (string, string, string, error) {
+func (c *GeminiClient) buildGenerateEndpoint(ctx context.Context, model string) (string, string, string, string, error) {
 	err := validateGeminiModel(model, c.project)
 	if err != nil {
-		return "", "", "", err
+		return "", "", "", "", err
 	}
 
 	switch {
@@ -1078,18 +1119,18 @@ func (c *GeminiClient) buildGenerateEndpoint(ctx context.Context, model string) 
 			endpointURL = fmt.Sprintf("%s/%s:generateContent", baseURL, modelID)
 		}
 
-		return endpointURL, "x-goog-api-key", c.apiKey, nil
+		return endpointURL, "x-goog-api-key", c.apiKey, "", nil
 	case c.vertexSA != nil || c.tokenSource != nil:
 		return c.buildVertexGenerateEndpoint(ctx, model)
 	default:
-		return "", "", "", errors.New("gemini client has neither API key nor service account credentials configured")
+		return "", "", "", "", errors.New("gemini client has neither API key nor service account credentials configured")
 	}
 }
 
-func (c *GeminiClient) buildVertexGenerateEndpoint(ctx context.Context, model string) (string, string, string, error) {
+func (c *GeminiClient) buildVertexGenerateEndpoint(ctx context.Context, model string) (string, string, string, string, error) {
 	err := validateGeminiProject(c.project)
 	if err != nil {
-		return "", "", "", err
+		return "", "", "", "", err
 	}
 
 	loc := c.location
@@ -1099,12 +1140,12 @@ func (c *GeminiClient) buildVertexGenerateEndpoint(ctx context.Context, model st
 
 	err = validateGeminiLocation(loc)
 	if err != nil {
-		return "", "", "", err
+		return "", "", "", "", err
 	}
 
-	accessToken, err := c.getVertexAccessToken(ctx)
+	accessToken, fromCache, err := c.getVertexAccessToken(ctx)
 	if err != nil {
-		return "", "", "", fmt.Errorf("failed to get oauth2 token: %w", err)
+		return "", "", "", "", fmt.Errorf("failed to get oauth2 token: %w", err)
 	}
 
 	endpointHost := c.vertexEndpointHost()
@@ -1127,17 +1168,56 @@ func (c *GeminiClient) buildVertexGenerateEndpoint(ctx context.Context, model st
 		)
 	}
 
-	return endpointURL, headerAuthorization, "Bearer " + accessToken, nil
+	cachedToken := ""
+	if fromCache {
+		cachedToken = accessToken
+	}
+
+	return endpointURL, headerAuthorization, "Bearer " + accessToken, cachedToken, nil
+}
+
+func (c *GeminiClient) postGenerateWithRefresh(ctx context.Context, model string, rawJSON []byte) (*http.Response, error) {
+	endpointURL, authHeader, authValue, cachedVertexToken, err := c.buildGenerateEndpoint(ctx, model)
+	if err != nil {
+		return nil, err
+	}
+
+	headers := map[string]string{
+		authHeader:        authValue,
+		headerContentType: contentTypeJSON,
+	}
+
+	resp, err := doPostWithRetry(ctx, c.httpClient, "gemini", endpointURL, headers, rawJSON)
+	if err != nil {
+		return nil, fmt.Errorf("gemini API request failed: %w", err)
+	}
+
+	// If a cached Vertex AI token was rejected with 401, invalidate it and retry once.
+	if resp.StatusCode == http.StatusUnauthorized && cachedVertexToken != "" && c.vertexSA != nil {
+		drainResponseBody(resp.Body)
+		_ = resp.Body.Close()
+
+		c.vertexSA.invalidateToken(cachedVertexToken)
+
+		endpointURL, authHeader, authValue, _, err = c.buildGenerateEndpoint(ctx, model)
+		if err != nil {
+			return nil, err
+		}
+
+		headers[authHeader] = authValue
+
+		resp, err = doPostWithRetry(ctx, c.httpClient, "gemini", endpointURL, headers, rawJSON)
+		if err != nil {
+			return nil, fmt.Errorf("gemini API request failed: %w", err)
+		}
+	}
+
+	return resp, nil
 }
 
 //nolint:funlen,gocyclo
 func (c *GeminiClient) Summarize(ctx context.Context, prompt string, thinking string) (*SummaryResult, error) {
 	model := c.getModel()
-
-	endpointURL, authHeader, authValue, err := c.buildGenerateEndpoint(ctx, model)
-	if err != nil {
-		return nil, err
-	}
 
 	reqBody := generateRequest{
 		Contents: []content{
@@ -1165,15 +1245,11 @@ func (c *GeminiClient) Summarize(ctx context.Context, prompt string, thinking st
 		return nil, err
 	}
 
-	headers := map[string]string{
-		authHeader:        authValue,
-		headerContentType: contentTypeJSON,
+	resp, err := c.postGenerateWithRefresh(ctx, model, rawJSON)
+	if err != nil {
+		return nil, err
 	}
 
-	resp, err := doPostWithRetry(ctx, c.httpClient, "gemini", endpointURL, headers, rawJSON)
-	if err != nil {
-		return nil, fmt.Errorf("gemini API request failed: %w", err)
-	}
 	defer resp.Body.Close()
 	defer drainResponseBody(resp.Body)
 

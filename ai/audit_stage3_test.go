@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/rsa"
+	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
 	"encoding/pem"
@@ -373,7 +374,7 @@ func TestParseRetryAfterHandlesEpochMillisecondsOverflowAndClamping(t *testing.T
 	}
 }
 
-func writeTestServiceAccountFile(t *testing.T, dir, name, tokenURI string) string {
+func writeTestServiceAccountFileWithProject(t *testing.T, dir, name, projectID, tokenURI string) string {
 	t.Helper()
 
 	key, err := rsa.GenerateKey(rand.Reader, 2048)
@@ -388,8 +389,8 @@ func writeTestServiceAccountFile(t *testing.T, dir, name, tokenURI string) strin
 
 	payload, err := json.Marshal(map[string]string{
 		"type":         "service_account",
-		"project_id":   "test-proj",
-		"client_email": "bot@test-proj.iam.gserviceaccount.com",
+		"project_id":   projectID,
+		"client_email": "bot@" + projectID + ".iam.gserviceaccount.com",
 		"private_key":  string(pemBytes),
 		"token_uri":    tokenURI,
 	})
@@ -407,7 +408,13 @@ func writeTestServiceAccountFile(t *testing.T, dir, name, tokenURI string) strin
 	return p
 }
 
-func TestVertexSACacheTokenReuseAndCtxCancel(t *testing.T) {
+func writeTestServiceAccountFile(t *testing.T, dir, name, tokenURI string) string {
+	t.Helper()
+
+	return writeTestServiceAccountFileWithProject(t, dir, name, "test-proj", tokenURI)
+}
+
+func TestVertexSACacheTokenReuse(t *testing.T) {
 	SetUserAgent("matterircd/test-ua")
 	t.Cleanup(func() { SetUserAgent("") })
 
@@ -437,18 +444,18 @@ func TestVertexSACacheTokenReuseAndCtxCancel(t *testing.T) {
 		t.Fatalf("NewGeminiClient #2 failed: %v", err)
 	}
 
-	tok1, err := c1.getVertexAccessToken(context.Background())
+	tok1, fromCache1, err := c1.getVertexAccessToken(context.Background())
 	if err != nil {
 		t.Fatalf("getVertexAccessToken #1 failed: %v", err)
 	}
 
-	tok2, err := c2.getVertexAccessToken(context.Background())
+	tok2, fromCache2, err := c2.getVertexAccessToken(context.Background())
 	if err != nil {
 		t.Fatalf("getVertexAccessToken #2 failed: %v", err)
 	}
 
-	if tok1 != "vertex-cached-token" || tok2 != "vertex-cached-token" {
-		t.Fatalf("tokens = (%q, %q), want vertex-cached-token", tok1, tok2)
+	if tok1 != "vertex-cached-token" || tok2 != "vertex-cached-token" || fromCache1 || !fromCache2 {
+		t.Fatalf("tokens = (%q/%v, %q/%v), want (vertex-cached-token/false, vertex-cached-token/true)", tok1, fromCache1, tok2, fromCache2)
 	}
 
 	if tokenHits.Load() != 1 {
@@ -458,7 +465,9 @@ func TestVertexSACacheTokenReuseAndCtxCancel(t *testing.T) {
 	if gotUA, _ := tokenUA.Load().(string); gotUA != "matterircd/test-ua" {
 		t.Fatalf("OAuth2 token request User-Agent = %q, want matterircd/test-ua", gotUA)
 	}
+}
 
+func TestVertexSACtxCancel(t *testing.T) {
 	// Context cancellation aborts hanging OAuth2 token fetch immediately.
 	unblock := make(chan struct{})
 
@@ -473,7 +482,7 @@ func TestVertexSACacheTokenReuseAndCtxCancel(t *testing.T) {
 	defer hangSrv.Close()
 	defer close(unblock)
 
-	hangSAPath := writeTestServiceAccountFile(t, dir, "hang-sa.json", hangSrv.URL)
+	hangSAPath := writeTestServiceAccountFile(t, t.TempDir(), "hang-sa.json", hangSrv.URL)
 
 	cHang, err := NewGeminiClient(context.Background(), hangSAPath, "", "us-central1", "gemini-4-hydrogen")
 	if err != nil {
@@ -485,7 +494,7 @@ func TestVertexSACacheTokenReuseAndCtxCancel(t *testing.T) {
 
 	start := time.Now()
 
-	_, err = cHang.getVertexAccessToken(ctx)
+	_, _, err = cHang.getVertexAccessToken(ctx)
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("expected context.DeadlineExceeded, got %v", err)
 	}
@@ -976,5 +985,322 @@ func TestSanitizeURLAndErrorTruncation(t *testing.T) {
 
 	if len(got) > maxSanitizedErrorLen || !utf8.ValidString(got) || !strings.HasSuffix(got, "...") {
 		t.Fatalf("sanitizeAIErrorText failed UTF-8 truncation: len=%d valid=%v", len(got), utf8.ValidString(got))
+	}
+}
+
+func TestGeminiCancelledCtxDoesNotPoisonModelsCache(t *testing.T) {
+	var listHits atomic.Int32
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		listHits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"models":[{"name":"models/gemini-4-hydrogen","supportedGenerationMethods":["generateContent"]}]}`))
+	}))
+	defer srv.Close()
+
+	c1, err := NewGeminiAPIKeyClient("key", srv.URL, "hydrogen")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	_ = c1.ResolveModel(canceledCtx, "gemini-3-pro")
+
+	c2, err := NewGeminiAPIKeyClient("key", srv.URL, "hydrogen")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	got := c2.ResolveModel(context.Background(), "gemini-3-pro")
+	if got != "gemini-4-hydrogen" {
+		t.Fatalf("ResolveModel after canceled caller = %q, want gemini-4-hydrogen", got)
+	}
+
+	if listHits.Load() != 1 {
+		t.Fatalf("expected 1 successful /models call after canceled caller, got %d", listHits.Load())
+	}
+}
+
+func TestVertexSA401Refresh(t *testing.T) {
+	var tokenHits atomic.Int32
+
+	tokenSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		n := tokenHits.Add(1)
+
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprintf(w, `{"access_token":"vertex-fresh-%d","token_type":"Bearer","expires_in":3600}`, n)
+	}))
+	defer tokenSrv.Close()
+
+	saPath := writeTestServiceAccountFile(t, t.TempDir(), "sa-401.json", tokenSrv.URL)
+
+	c, err := NewGeminiClient(context.Background(), saPath, "", "us-central1", "gemini-4-hydrogen")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	staleTok := "vertex-stale" //nolint:gosec // test fixture
+
+	c.httpClient = &http.Client{
+		Timeout:       defaultAITimeout,
+		CheckRedirect: blockAIRedirects,
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			if strings.HasPrefix(r.URL.String(), tokenSrv.URL) {
+				return http.DefaultTransport.RoundTrip(r)
+			}
+
+			if r.Header.Get(headerAuthorization) == "Bearer "+staleTok {
+				return &http.Response{
+					StatusCode: http.StatusUnauthorized,
+					Status:     "401 Unauthorized",
+					Header:     make(http.Header),
+					Body:       io.NopCloser(strings.NewReader(`{"error":{"message":"token revoked"}}`)),
+				}, nil
+			}
+
+			if strings.Contains(r.URL.Path, "/publishers/google/models") && r.Method == http.MethodGet {
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Status:     "200 OK",
+					Header:     make(http.Header),
+					Body:       io.NopCloser(strings.NewReader(`{"publisherModels":[{"name":"publishers/google/models/gemini-4-hydrogen"}]}`)),
+				}, nil
+			}
+
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Status:     "200 OK",
+				Header:     make(http.Header),
+				Body:       io.NopCloser(strings.NewReader(`{"candidates":[{"content":{"parts":[{"text":"vertex ok"}]}}]}`)),
+			}, nil
+		}),
+	}
+
+	seedStale := func() {
+		c.vertexSA.mu.Lock()
+		c.vertexSA.token = &oauth2.Token{AccessToken: staleTok, Expiry: time.Now().Add(time.Hour)}
+		c.vertexSA.mu.Unlock()
+	}
+
+	// Seed stale token and verify Summarize refreshes once.
+	seedStale()
+
+	res, err := c.Summarize(context.Background(), "prompt", "")
+	if err != nil {
+		t.Fatalf("Summarize 401 refresh failed: %v", err)
+	}
+
+	if res.Content != "vertex ok" || tokenHits.Load() != 1 {
+		t.Fatalf("Summarize content=%q tokenHits=%d, want vertex ok / 1", res.Content, tokenHits.Load())
+	}
+
+	// Re-seed stale token and verify listModels refreshes once.
+	seedStale()
+
+	models, err := c.listModels(context.Background())
+	if err != nil {
+		t.Fatalf("listModels 401 refresh failed: %v", err)
+	}
+
+	if len(models) != 1 || models[0] != "gemini-4-hydrogen" || tokenHits.Load() != 2 {
+		t.Fatalf("listModels=%v tokenHits=%d, want [gemini-4-hydrogen] / 2", models, tokenHits.Load())
+	}
+}
+
+func TestVertexSAFileRotation(t *testing.T) {
+	dir := t.TempDir()
+	saPath := writeTestServiceAccountFileWithProject(t, dir, "sa-rotate.json", "test-proj", "https://oauth2.googleapis.com/token")
+
+	c1, err := NewGeminiClient(context.Background(), saPath, "", "global", "gemini-4-hydrogen")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if c1.Project() != "test-proj" {
+		t.Fatalf("initial Project() = %q, want test-proj", c1.Project())
+	}
+
+	saPath = writeTestServiceAccountFileWithProject(t, dir, "sa-rotate.json", "test-proj-rotated", "https://oauth2.googleapis.com/token")
+
+	future := time.Now().Add(2 * time.Second)
+
+	err = os.Chtimes(saPath, future, future)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	c2, err := NewGeminiClient(context.Background(), saPath, "", "global", "gemini-4-hydrogen")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if c2.Project() != "test-proj-rotated" {
+		t.Fatalf("rotated Project() = %q, want test-proj-rotated", c2.Project())
+	}
+}
+
+func TestCopilotInvalidateIfRefreshMarginAndAuthRetry(t *testing.T) {
+	t.Run("invalidateIf does not evict a newer cached token", func(t *testing.T) {
+		c, err := NewCopilotClient("gh-inv-if-tok", "gpt-6-luna")
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		key := c.tokenCacheKey()
+		copilotTokens.set(key, "fresh-tok", time.Now().Add(10*time.Minute))
+
+		copilotTokens.invalidateIf(key, "stale-tok")
+
+		if got, ok := copilotTokens.get(key); !ok || got != "fresh-tok" {
+			t.Fatalf("invalidateIf evicted newer token: got=%q ok=%v", got, ok)
+		}
+
+		copilotTokens.invalidateIf(key, "fresh-tok")
+
+		if got, ok := copilotTokens.get(key); ok {
+			t.Fatalf("invalidateIf did not evict matching token: got=%q", got)
+		}
+	})
+
+	t.Run("token within refresh margin refreshes and auth retries 503", func(t *testing.T) {
+		var authHits atomic.Int32
+
+		authSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			if authHits.Add(1) == 1 {
+				w.WriteHeader(http.StatusServiceUnavailable)
+
+				return
+			}
+
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprintf(w, `{"token":"margin-refreshed","expires_at":%d}`, time.Now().Add(10*time.Minute).Unix())
+		}))
+		defer authSrv.Close()
+
+		chatSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Header.Get(headerAuthorization) != "Bearer margin-refreshed" {
+				w.WriteHeader(http.StatusUnauthorized)
+
+				return
+			}
+
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"ok"}}]}`))
+		}))
+		defer chatSrv.Close()
+
+		c, err := NewCopilotClient("gh-margin-retry-tok", "gpt-6-luna")
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		c.authURL = authSrv.URL
+		c.chatURL = chatSrv.URL
+
+		// Expiring in 30s (< 60s copilotTokenRefreshMargin) must trigger refresh.
+		copilotTokens.set(c.tokenCacheKey(), "near-expiry", time.Now().Add(30*time.Second))
+
+		res, err := c.Summarize(context.Background(), "prompt", "")
+		if err != nil {
+			t.Fatalf("Summarize failed: %v", err)
+		}
+
+		if res.Content != "ok" || authHits.Load() != 2 {
+			t.Fatalf("content=%q authHits=%d, want ok / 2", res.Content, authHits.Load())
+		}
+	})
+}
+
+func TestDoRequestWithRetryNilBodyPermanentTLSAndDecodeLimit(t *testing.T) {
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	nilBodyClient := &http.Client{
+		Transport: roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusInternalServerError,
+				Status:     "500 Internal Server Error",
+				Header:     make(http.Header),
+				Body:       nil,
+			}, nil
+		}),
+	}
+
+	resp, err := doPostWithRetry(canceledCtx, nilBodyClient, "test", "https://example.com/v1", nil, []byte(`{}`))
+	if resp != nil && resp.Body != nil {
+		_ = resp.Body.Close()
+	}
+
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled without panic on nil Body, got %v", err)
+	}
+
+	if !isPermanentTransportError(tls.AlertError(40)) {
+		t.Fatal("expected tls.AlertError to be treated as permanent")
+	}
+
+	if !isPermanentTransportError(&tls.CertificateVerificationError{Err: errors.New("bad cert")}) {
+		t.Fatal("expected *tls.CertificateVerificationError to be treated as permanent")
+	}
+
+	var dst map[string]string
+
+	err = decodeJSONBody(strings.NewReader(`{"a":"123456"}`), 8, &dst)
+	if err == nil || !strings.Contains(err.Error(), "exceeds 8 byte limit") {
+		t.Fatalf("expected size limit error, got %v", err)
+	}
+}
+
+func TestOpenAIOmitsReasoningEffortAndClaudeClampsComponents(t *testing.T) {
+	for _, mode := range []string{"", "auto", "off", "none"} {
+		var captured map[string]any
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			err := json.NewDecoder(r.Body).Decode(&captured)
+			if err != nil {
+				t.Errorf("decode request: %v", err)
+			}
+
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"ok"}}]}`))
+		}))
+
+		c, err := NewOpenAIClient("sk-test", srv.URL, "gpt-6-luna")
+		if err != nil {
+			srv.Close()
+			t.Fatal(err)
+		}
+
+		_, err = c.Summarize(context.Background(), "prompt", mode)
+
+		srv.Close()
+
+		if err != nil {
+			t.Fatalf("mode %q: Summarize failed: %v", mode, err)
+		}
+
+		if _, hasEffort := captured["reasoning_effort"]; hasEffort {
+			t.Fatalf("mode %q: expected reasoning_effort to be omitted, got %v", mode, captured["reasoning_effort"])
+		}
+	}
+
+	u := parseClaudeUsage(&claudeUsage{
+		InputTokens:              50,
+		CacheCreationInputTokens: -30,
+		CacheReadInputTokens:     -5,
+		OutputTokens:             -10,
+	})
+	if u.CacheMissTokens != 50 || u.PromptTokens != 50 || u.CacheHitTokens != 0 || u.CompletionTokens != 0 || u.TotalTokens != 50 {
+		t.Fatalf("parseClaudeUsage negative components = %+v", u)
+	}
+
+	overflow := parseClaudeUsage(&claudeUsage{
+		InputTokens:              math.MinInt,
+		CacheCreationInputTokens: -1,
+	})
+	if overflow.CacheMissTokens != 0 || overflow.PromptTokens != 0 || overflow.TotalTokens != 0 {
+		t.Fatalf("parseClaudeUsage overflow = %+v, want zeros", overflow)
 	}
 }

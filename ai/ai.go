@@ -321,6 +321,15 @@ func drainResponseBody(rc io.Reader) {
 	_, _ = io.Copy(io.Discard, io.LimitReader(rc, maxDrainBytes))
 }
 
+func closeResponseBody(resp *http.Response) {
+	if resp == nil || resp.Body == nil {
+		return
+	}
+
+	drainResponseBody(resp.Body)
+	_ = resp.Body.Close()
+}
+
 func decodeJSONBody(r io.Reader, limit int64, dst any) error {
 	data, err := io.ReadAll(io.LimitReader(r, limit+1))
 	if err != nil {
@@ -446,17 +455,24 @@ func isPermanentTransportError(err error) bool {
 		return true
 	}
 
+	_, isCertVerifyErr := errors.AsType[*tls.CertificateVerificationError](err)
+	if isCertVerifyErr {
+		return true
+	}
+
 	var (
 		unknownAuth x509.UnknownAuthorityError
 		certInvalid x509.CertificateInvalidError
 		hostErr     x509.HostnameError
 		tlsRecErr   tls.RecordHeaderError
+		tlsAlertErr tls.AlertError
 	)
 
 	return errors.As(err, &unknownAuth) ||
 		errors.As(err, &certInvalid) ||
 		errors.As(err, &hostErr) ||
-		errors.As(err, &tlsRecErr)
+		errors.As(err, &tlsRecErr) ||
+		errors.As(err, &tlsAlertErr)
 }
 
 func sleepWithContext(ctx context.Context, d time.Duration) (bool, error) {
@@ -631,19 +647,13 @@ func doRequestWithRetry(ctx context.Context, client *http.Client, method, name, 
 
 		wait, shouldRetry, hErr := computeRetryDelay(ctx, name, err, retryCount, defaultMaxRetries, resp)
 		if hErr != nil {
-			if resp != nil {
-				drainResponseBody(resp.Body)
-				_ = resp.Body.Close()
-			}
+			closeResponseBody(resp)
 
 			return nil, hErr
 		}
 
 		if shouldRetry {
-			if resp != nil {
-				drainResponseBody(resp.Body)
-				_ = resp.Body.Close()
-			}
+			closeResponseBody(resp)
 
 			_, sErr := sleepWithContext(ctx, wait)
 			if sErr != nil {
@@ -656,10 +666,7 @@ func doRequestWithRetry(ctx context.Context, client *http.Client, method, name, 
 		}
 
 		if err != nil {
-			if resp != nil {
-				drainResponseBody(resp.Body)
-				_ = resp.Body.Close()
-			}
+			closeResponseBody(resp)
 
 			return nil, sanitizeTransportError(err)
 		}

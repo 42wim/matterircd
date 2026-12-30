@@ -54,7 +54,7 @@ func (c *copilotSessionCache) set(key [32]byte, sessionToken string, expiresAt t
 
 	if c.entries == nil {
 		c.entries = make(map[[32]byte]cachedCopilotToken, 4)
-	} else if len(c.entries) >= maxCopilotTokenCacheSize {
+	} else if _, exists := c.entries[key]; !exists && len(c.entries) >= maxCopilotTokenCacheSize {
 		clear(c.entries)
 	}
 
@@ -64,11 +64,13 @@ func (c *copilotSessionCache) set(key [32]byte, sessionToken string, expiresAt t
 	}
 }
 
-func (c *copilotSessionCache) invalidate(key [32]byte) {
+func (c *copilotSessionCache) invalidateIf(key [32]byte, staleToken string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	delete(c.entries, key)
+	if entry, ok := c.entries[key]; ok && entry.sessionToken == staleToken {
+		delete(c.entries, key)
+	}
 }
 
 type CopilotClient struct {
@@ -163,14 +165,15 @@ func (c *CopilotClient) Summarize(ctx context.Context, prompt string, thinking s
 		return nil, fmt.Errorf("copilot API request failed: %w", err)
 	}
 
-	// If a cached session token was rejected with 401, force-refresh once and retry.
+	// If a cached session token was rejected with 401, invalidate the rejected
+	// token and retry once (reusing any newer token refreshed concurrently).
 	if resp.StatusCode == http.StatusUnauthorized && fromCache {
 		drainResponseBody(resp.Body)
 		_ = resp.Body.Close()
 
-		copilotTokens.invalidate(c.tokenCacheKey())
+		copilotTokens.invalidateIf(c.tokenCacheKey(), sessionToken)
 
-		sessionToken, _, err = c.getGitHubSessionToken(ctx, true)
+		sessionToken, _, err = c.getGitHubSessionToken(ctx, false)
 		if err != nil {
 			return nil, err
 		}

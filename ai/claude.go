@@ -154,7 +154,7 @@ func parseClaudeUsage(u *claudeUsage) Usage {
 	}
 
 	cacheHit := max(u.CacheReadInputTokens, 0)
-	cacheMiss := max(u.InputTokens+u.CacheCreationInputTokens, 0)
+	cacheMiss := max(u.InputTokens, 0) + max(u.CacheCreationInputTokens, 0)
 	promptTokens := cacheHit + cacheMiss
 	completionTokens := max(u.OutputTokens, 0)
 
