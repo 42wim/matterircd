@@ -428,39 +428,32 @@ func New(login string, pass string, team string, server string, mfatoken string)
 //
 //nolint:funlen,gocyclo
 func (m *Client) Login(ctx context.Context) error {
-	// check if this is a first connect or a reconnection
-	// A retained websocket means a reconnect, even when an in-place redial left WsConnected false.
-	firstConnection := true
+	// Check lifecycle flags and first-connection state atomically under wsMu so
+	// CloseLocal/Logout clearing WsClient = nil cannot trick a racing Reconnect
+	// into treating Login as a fresh first connection and resetting loggedOut or
+	// sessionExpired.
+	m.wsMu.Lock()
+	firstConnection := m.WsClient == nil
+	quit := m.WsQuit
+	expired := m.sessionExpired.Load()
+	loggedOut := m.loggedOut.Load()
 
-	if ws, _ := m.wsSnapshot(); ws != nil {
-		firstConnection = false
+	if !quit && !expired && !loggedOut {
+		m.WsConnected = false
 	}
+	m.wsMu.Unlock()
 
 	switch {
-	case firstConnection:
-		m.sessionExpired.Store(false)
-		m.loggedOut.Store(false)
-	case m.sessionExpired.Load():
+	case expired:
 		return ErrAuthExpired
-	case m.loggedOut.Load():
+	case loggedOut:
 		return errors.New("login aborted: logged out")
+	case quit:
+		return errors.New("login aborted: websocket quit")
 	}
 
 	if !firstConnection {
 		m.flushChannelUserCacheOnReconnect(m.lastWsActivity.Load())
-	}
-
-	m.wsMu.Lock()
-	m.WsConnected = false
-	quit := m.WsQuit
-	m.wsMu.Unlock()
-
-	if quit {
-		if m.sessionExpired.Load() {
-			return ErrAuthExpired
-		}
-
-		return errors.New("login aborted: websocket quit")
 	}
 
 	b := &backoff.Backoff{
@@ -664,7 +657,10 @@ func (m *Client) Reconnect(ctx context.Context) {
 	}
 
 	m.reconnectLogout(sessionCtx)
+	m.runReconnectLoop(sessionCtx)
+}
 
+func (m *Client) runReconnectLoop(sessionCtx context.Context) {
 	for {
 		// Check if the actual IRC user disconnected, logged out, or session expired during teardown/backoff.
 		if m.reconnectAborted(sessionCtx) {
@@ -681,6 +677,10 @@ func (m *Client) Reconnect(ctx context.Context) {
 		if errors.Is(err, ErrAuthExpired) || m.sessionExpired.Load() {
 			m.handleSessionExpired(err)
 
+			return
+		}
+
+		if m.reconnectAborted(sessionCtx) {
 			return
 		}
 
@@ -1917,6 +1917,18 @@ func (m *Client) dialWsWithRetry(ctx context.Context) (*model.WebSocketClient, e
 	}
 }
 
+// resetHTTPForWsReconnect replaces pooled HTTP/2 transports unless
+// handleSuspendResume already swapped the pool for old.
+func (m *Client) resetHTTPForWsReconnect(old *model.WebSocketClient) {
+	m.wsMu.RLock()
+	alreadyReset := old != nil && m.suspendClosedWs == old
+	m.wsMu.RUnlock()
+
+	if !alreadyReset {
+		m.resetHTTPConnections()
+	}
+}
+
 // reconnectWs replaces a dead websocket in place, keeping the HTTP session and the caches. old is the client the caller
 // saw fail; if it was already replaced by another goroutine, there is nothing left to do.
 func (m *Client) reconnectWs(ctx context.Context, old *model.WebSocketClient) error {
@@ -1930,6 +1942,8 @@ func (m *Client) reconnectWs(ctx context.Context, old *model.WebSocketClient) er
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
+
+	m.resetHTTPForWsReconnect(old)
 
 	// Only an invalid session needs a full login; a transient network error is covered by the dial retries below.
 	_, resp, err := m.Client.GetMe(ctx, "")
@@ -2220,7 +2234,14 @@ func (m *Client) doCheckAlive(ctx context.Context) (err error) {
 		return nil
 	}
 
-	if timeSinceActivity >= 0 && timeSinceActivity < 45*time.Second {
+	if timeSinceActivity < 0 {
+		// Backward wall-clock jump (e.g. NTP step): re-anchor lastWsActivity out of
+		// the future before pinging so a healthy socket's pong restores the current
+		// clock while a half-open socket still hits the 45s silence check on later ticks.
+		m.lastWsActivity.CompareAndSwap(lastActiveUnix, time.Now().Add(-15*time.Second).Unix())
+	}
+
+	if timeSinceActivity < 45*time.Second {
 		// Send a ping down the websocket to try to keep it active/alive
 		if ws, sem, connected := m.wsSendSnapshot(); ws != nil && connected {
 			m.logger.Tracef("websocket has been quiet (last event %v ago; up %s), sending websocket ping", timeSinceActivity.Round(time.Second), uptime)
@@ -2499,9 +2520,11 @@ func (m *Client) reconnectLogout(ctx context.Context) {
 
 	// Always reset WsQuit so the subsequent Login() doesn't instantly abort,
 	// unless the session expired or an external Logout() ran concurrently.
+	m.wsMu.Lock()
 	if !m.sessionExpired.Load() && !m.loggedOut.Load() {
-		m.setWsQuit(false)
+		m.WsQuit = false
 	}
+	m.wsMu.Unlock()
 
 	if err != nil {
 		m.logger.Debugf("reconnectLogout encountered error during teardown: %v", err)

@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/slack-go/slack"
@@ -24,6 +25,11 @@ const (
 
 var errNoPresence = errors.New("slackclient: presence unavailable")
 
+type userInitRun struct {
+	done      chan struct{}
+	completed atomic.Bool
+}
+
 // InitUsers paginates users.list into the client cache synchronously.
 func (c *Client) InitUsers() {
 	c.InitUsersContext(context.Background())
@@ -32,42 +38,60 @@ func (c *Client) InitUsers() {
 // InitUsersContext paginates users.list into the client cache page-by-page,
 // deduplicating concurrent callers and respecting context cancellation.
 func (c *Client) InitUsersContext(ctx context.Context) {
-	c.RLock()
-	sc := c.sc
-	c.RUnlock()
-
-	if sc == nil {
-		return
-	}
-
-	c.initUsersMu.Lock()
-	if done := c.initUsersDone; done != nil {
-		c.initUsersMu.Unlock()
-
-		select {
-		case <-done:
-		case <-ctx.Done():
+	for {
+		if ctx.Err() != nil {
+			return
 		}
 
-		return
-	}
+		sc := c.apiClient()
+		if sc == nil {
+			return
+		}
 
-	done := make(chan struct{})
-	c.initUsersDone = done
-	c.initUsersMu.Unlock()
-
-	defer func() {
 		c.initUsersMu.Lock()
-		c.initUsersDone = nil
+		if inFlight := c.initUsersRun; inFlight != nil {
+			c.initUsersMu.Unlock()
+
+			select {
+			case <-inFlight.done:
+			case <-ctx.Done():
+				return
+			}
+
+			if inFlight.completed.Load() {
+				return
+			}
+
+			// The prior run was canceled (e.g. replaced by a newer StartUserPrefetch);
+			// retry claiming initUsersRun so users.list completes instead of leaving
+			// usersLoaded false.
+			continue
+		}
+
+		run := &userInitRun{done: make(chan struct{})}
+		c.initUsersRun = run
 		c.initUsersMu.Unlock()
 
-		close(done)
+		c.executeInitUsers(ctx, sc, run)
+
+		return
+	}
+}
+
+func (c *Client) executeInitUsers(ctx context.Context, sc *slack.Client, run *userInitRun) {
+	defer func() {
+		c.initUsersMu.Lock()
+		c.initUsersRun = nil
+		c.initUsersMu.Unlock()
+
+		close(run.done)
 	}()
 
 	loaded := c.paginateUsers(ctx, sc)
 
 	if ctx.Err() == nil && c.apiClient() == sc {
 		c.usersLoaded.Store(true)
+		run.completed.Store(true)
 		c.logger.Infof("found %d users%s", loaded, c.teamLogSuffix())
 	}
 }
@@ -187,7 +211,7 @@ func (c *Client) cancelUserPrefetch() {
 
 func (c *Client) isUserPrefetchRunning() bool {
 	c.initUsersMu.Lock()
-	running := c.initUsersDone != nil
+	running := c.initUsersRun != nil
 	c.initUsersMu.Unlock()
 
 	return running

@@ -121,10 +121,13 @@ type Client struct {
 	disconnectedAt          atomic.Int64
 	apiReqSeq               atomic.Int64
 
-	// Lock ordering: reauthMu -> authMu. Never hold authMu or Client.RWMutex across I/O.
+	// Lock ordering: reauthMu -> tokenNotifyMu -> authMu. Never hold authMu or Client.RWMutex across I/O.
 	reauthMu                   sync.Mutex
 	lastReauth                 time.Time
+	tokenNotifyMu              sync.Mutex
+	lastNotifiedTokenSeq       uint64
 	authMu                     sync.RWMutex
+	tokenStateSeq              uint64
 	lastCookieRotate           time.Time
 	tokenState                 TokenState
 	cachedChatCookieHeader     string
@@ -371,13 +374,19 @@ func (c *Client) Me() *User {
 
 // TokenState returns a snapshot of the current session cookies and XSRF state.
 func (c *Client) TokenState() TokenState {
+	state, _ := c.tokenStateWithSeq()
+
+	return state
+}
+
+func (c *Client) tokenStateWithSeq() (TokenState, uint64) {
 	c.authMu.RLock()
 	defer c.authMu.RUnlock()
 
 	cp := c.tokenState
 	cp.Cookies = cloneStringMap(c.tokenState.Cookies)
 
-	return cp
+	return cp, c.tokenStateSeq
 }
 
 // Login authenticates against Google Chat, syncs Spaces/DMs/users, and starts

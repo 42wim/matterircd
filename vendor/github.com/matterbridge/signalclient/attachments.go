@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"math"
 	"net/http"
@@ -14,16 +15,20 @@ import (
 
 	"go.mau.fi/mautrix-signal/pkg/signalmeow"
 	"go.mau.fi/mautrix-signal/pkg/signalmeow/protobuf/signalpb"
+	"go.mau.fi/mautrix-signal/pkg/signalmeow/web"
 
 	"github.com/sirupsen/logrus"
 )
 
 const (
-	signalAttachmentKeyLen  = 64
-	signalMinWireLimitBytes = 1024
-	signalWireOverheadBytes = 128
-	signalPaddingExtraShift = 4 // >= 1/16 (6.25%), covering Signal's 5% exponential padding
+	signalAttachmentKeyLen            = 64
+	signalMinEncryptedAttachmentBytes = signalmeow.IVLength + signalmeow.MACLength // 16-byte IV + 32-byte HMAC-SHA256
+	signalMinWireLimitBytes           = 1024
+	signalWireOverheadBytes           = 128
+	signalPaddingExtraShift           = 4 // >= 1/16 (6.25%), covering Signal's 5% exponential padding
 )
+
+var errAttachmentTooShort = errors.New("signalclient: attachment payload too short")
 
 type attachmentSizeGuardKey struct{}
 
@@ -42,9 +47,27 @@ func (t *signalAttachmentLimitTransport) CloseIdleConnections() {
 	}
 }
 
-func isGuardedSignalDownloadStatus(statusCode int) bool {
-	return (statusCode >= http.StatusOK && statusCode < http.StatusMultipleChoices) ||
-		statusCode == http.StatusBadRequest
+func isFollowedRedirect(resp *http.Response) bool {
+	switch resp.StatusCode {
+	case http.StatusMovedPermanently,
+		http.StatusFound,
+		http.StatusSeeOther,
+		http.StatusTemporaryRedirect,
+		http.StatusPermanentRedirect:
+		return resp.Header.Get("Location") != ""
+	default:
+		return false
+	}
+}
+
+func isGuardedSignalDownloadResponse(resp *http.Response) bool {
+	// signalmeow.DownloadAttachment only treats StatusCode > 400 as an HTTP error
+	// and attempts to read/decrypt every 200..400 response returned by http.Client.
+	if resp.StatusCode < http.StatusOK || resp.StatusCode > http.StatusBadRequest {
+		return false
+	}
+
+	return !isFollowedRedirect(resp)
 }
 
 func (t *signalAttachmentLimitTransport) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -58,16 +81,16 @@ func (t *signalAttachmentLimitTransport) RoundTrip(req *http.Request) (*http.Res
 		return resp, err
 	}
 
-	if req.Method != http.MethodGet || !isGuardedSignalDownloadStatus(resp.StatusCode) {
+	if req.Method != http.MethodGet || !isGuardedSignalDownloadResponse(resp) {
 		return resp, nil
 	}
 
 	guard, _ := req.Context().Value(attachmentSizeGuardKey{}).(*attachmentSizeGuard)
-	if guard == nil || guard.wireLimit <= 0 {
+	if guard == nil {
 		return resp, nil
 	}
 
-	if resp.ContentLength > guard.wireLimit {
+	if guard.wireLimit > 0 && resp.ContentLength > guard.wireLimit {
 		guard.exceeded.Store(true)
 
 		_ = resp.Body.Close()
@@ -75,9 +98,17 @@ func (t *signalAttachmentLimitTransport) RoundTrip(req *http.Request) (*http.Res
 		return nil, ErrAttachmentTooLarge
 	}
 
+	if resp.ContentLength >= 0 && resp.ContentLength < signalMinEncryptedAttachmentBytes {
+		_ = resp.Body.Close()
+
+		return nil, fmt.Errorf("%w (%d bytes)", errAttachmentTooShort, resp.ContentLength)
+	}
+
 	resp.Body = &signalLimitedReadCloser{
 		rc:        resp.Body,
 		remaining: guard.wireLimit,
+		hasLimit:  guard.wireLimit > 0,
+		minBytes:  signalMinEncryptedAttachmentBytes,
 		exceeded:  &guard.exceeded,
 	}
 
@@ -87,6 +118,9 @@ func (t *signalAttachmentLimitTransport) RoundTrip(req *http.Request) (*http.Res
 type signalLimitedReadCloser struct {
 	rc        io.ReadCloser
 	remaining int64
+	hasLimit  bool
+	minBytes  int64
+	readBytes int64
 	exceeded  *atomic.Bool
 }
 
@@ -95,7 +129,7 @@ func (l *signalLimitedReadCloser) Read(p []byte) (int, error) {
 		return 0, nil
 	}
 
-	if l.remaining <= 0 {
+	if l.hasLimit && l.remaining <= 0 {
 		if l.exceeded.Load() {
 			return 0, ErrAttachmentTooLarge
 		}
@@ -109,15 +143,27 @@ func (l *signalLimitedReadCloser) Read(p []byte) (int, error) {
 			return 0, ErrAttachmentTooLarge
 		}
 
+		if errors.Is(err, io.EOF) && l.readBytes < l.minBytes {
+			return 0, fmt.Errorf("%w (%d bytes)", errAttachmentTooShort, l.readBytes)
+		}
+
 		return 0, err
 	}
 
-	if int64(len(p)) > l.remaining {
+	if l.hasLimit && int64(len(p)) > l.remaining {
 		p = p[:l.remaining]
 	}
 
 	n, err := l.rc.Read(p)
-	l.remaining -= int64(n)
+	l.readBytes += int64(n)
+
+	if l.hasLimit {
+		l.remaining -= int64(n)
+	}
+
+	if errors.Is(err, io.EOF) && l.readBytes < l.minBytes {
+		return n, fmt.Errorf("%w (%d bytes)", errAttachmentTooShort, l.readBytes)
+	}
 
 	return n, err
 }
@@ -143,10 +189,17 @@ type attachmentRef struct {
 	ptr *signalpb.AttachmentPointer
 }
 
+func isValidAttachmentPointer(ptr *signalpb.AttachmentPointer) bool {
+	// Guard against signalmeow web.GetAttachment's off-by-one CDNHosts[cdnNumber]
+	// index when cdnNumber == len(web.CDNHosts) (4) as well as unsupported CDNs.
+	return ptr != nil &&
+		(ptr.GetCdnId() != 0 || ptr.GetCdnKey() != "") &&
+		len(ptr.GetKey()) == signalAttachmentKeyLen &&
+		int64(ptr.GetCdnNumber()) < int64(len(web.CDNHosts))
+}
+
 func (r attachmentRef) valid() bool {
-	return r.ptr != nil &&
-		(r.ptr.GetCdnId() != 0 || r.ptr.GetCdnKey() != "") &&
-		len(r.ptr.GetKey()) == signalAttachmentKeyLen
+	return isValidAttachmentPointer(r.ptr)
 }
 
 func attachmentPointerID(ptr *signalpb.AttachmentPointer) string {
@@ -162,7 +215,7 @@ func attachmentPointerID(ptr *signalpb.AttachmentPointer) string {
 }
 
 func newAttachmentRef(ptr *signalpb.AttachmentPointer) attachmentRef {
-	if ptr == nil || (ptr.GetCdnId() == 0 && ptr.GetCdnKey() == "") || len(ptr.GetKey()) != signalAttachmentKeyLen {
+	if !isValidAttachmentPointer(ptr) {
 		return attachmentRef{}
 	}
 
@@ -198,26 +251,10 @@ func (c *Client) DownloadAttachment(ctx context.Context, att Attachment) ([]byte
 	return c.DownloadAttachmentMaxBytes(ctx, att, 0)
 }
 
-func bindSessionDownloadContext(ctx, sessionCtx context.Context) (context.Context, func()) {
-	if sessionCtx == nil {
-		return ctx, func() {}
-	}
-
-	dlCtx, cancel := context.WithCancel(ctx)
-	// Propagate session logout cancellation from c.Ctx onto the caller's context.
-	stop := context.AfterFunc(sessionCtx, cancel)
-
-	return dlCtx, func() {
-		stop()
-		cancel()
-	}
-}
-
 func withAttachmentSizeGuard(ctx context.Context, maxBytes int64) (context.Context, *attachmentSizeGuard) {
-	if maxBytes <= 0 {
-		return ctx, nil
-	}
-
+	// Always attach the guard (with wireLimit == 0 when maxBytes <= 0) so
+	// signalAttachmentLimitTransport still enforces the minimum encrypted
+	// attachment length before signalmeow's macAndAESDecrypt runs.
 	guard := &attachmentSizeGuard{wireLimit: signalEncryptedWireLimit(maxBytes)}
 
 	return context.WithValue(ctx, attachmentSizeGuardKey{}, guard), guard
@@ -238,6 +275,8 @@ func downloadSignalPointer(
 		return nil, errors.New("signalclient: client not logged in")
 	}
 
+	configureSignalNetwork()
+
 	if apiLogger != nil {
 		zlog := newZerologger(apiLogger)
 		ctx = zlog.WithContext(ctx)
@@ -254,7 +293,12 @@ func (c *Client) DownloadAttachmentMaxBytes(ctx context.Context, att Attachment,
 		return nil, ErrAttachmentNotDownloadable
 	}
 
-	if maxBytes > 0 && int64(att.Size) > maxBytes {
+	declaredSize := max(int64(att.Size), int64(att.ref.ptr.GetSize()))
+	if declaredSize > int64(math.MaxInt) {
+		return nil, ErrAttachmentTooLarge
+	}
+
+	if maxBytes > 0 && declaredSize > maxBytes {
 		return nil, ErrAttachmentTooLarge
 	}
 
@@ -270,7 +314,7 @@ func (c *Client) DownloadAttachmentMaxBytes(ctx context.Context, att Attachment,
 		return nil, errors.New("signalclient: client is logged out")
 	}
 
-	ctx, stop := bindSessionDownloadContext(ctx, sessionCtx)
+	ctx, stop := bindSessionContext(ctx, sessionCtx)
 	defer stop()
 
 	ctx, guard := withAttachmentSizeGuard(ctx, maxBytes)

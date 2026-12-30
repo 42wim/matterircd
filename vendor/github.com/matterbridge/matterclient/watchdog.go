@@ -29,17 +29,27 @@ func (m *Client) resetSuspendWatchdogAt(now time.Time) {
 	m.watchdogResetSeq.Add(1)
 }
 
-func (m *Client) claimSuspendWs(resetSeq uint64) *model.WebSocketClient {
+func (m *Client) claimSuspendAction(resetSeq uint64) (*model.WebSocketClient, bool) {
 	m.wsMu.Lock()
 	defer m.wsMu.Unlock()
 
-	if m.WsQuit || !m.WsConnected || m.WsClient == nil || m.suspendClosedWs == m.WsClient || m.watchdogResetSeq.Load() != resetSeq {
-		return nil
+	if m.WsQuit || m.watchdogResetSeq.Load() != resetSeq {
+		return nil, false
+	}
+
+	if !m.WsConnected || m.WsClient == nil {
+		// WebSocket is already disconnected/redialing; still refresh the HTTP/2
+		// pool for this confirmed wall-clock jump without closing any socket.
+		return nil, true
+	}
+
+	if m.suspendClosedWs == m.WsClient {
+		return nil, false
 	}
 
 	m.suspendClosedWs = m.WsClient
 
-	return m.WsClient
+	return m.WsClient, true
 }
 
 func (m *Client) resetHTTPConnections() {
@@ -114,8 +124,18 @@ func (m *Client) handleSuspendResume(ctx context.Context, wallDelta time.Duratio
 		return
 	}
 
-	ws := m.claimSuspendWs(resetSeq)
+	ws, resetHTTP := m.claimSuspendAction(resetSeq)
+	if !resetHTTP {
+		return
+	}
+
 	if ws == nil {
+		if m.logger != nil {
+			m.logger.Warnf("Mattermost wall-clock jump detected (%s, system suspend/resume); resetting HTTP transport pool", wallDelta.Round(time.Second))
+		}
+
+		m.resetHTTPConnections()
+
 		return
 	}
 

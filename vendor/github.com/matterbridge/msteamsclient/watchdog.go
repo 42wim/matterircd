@@ -30,17 +30,26 @@ func (c *Client) resetSuspendWatchdogAt(now time.Time) {
 }
 
 func (c *Client) claimSuspendWS() *websocket.Conn {
-	return c.claimSuspendWSForSeq(c.watchdogResetSeq.Load())
+	conn, _ := c.claimSuspendAction(c.watchdogResetSeq.Load())
+
+	return conn
 }
 
-func (c *Client) claimSuspendWSForSeq(resetSeq uint64) *websocket.Conn {
+func (c *Client) claimSuspendAction(resetSeq uint64) (*websocket.Conn, bool) {
 	c.wsMu.Lock()
-	conn := c.wsConn
-
-	if conn == nil || !c.wsConnected.Load() || c.watchdogResetSeq.Load() != resetSeq {
+	if c.watchdogResetSeq.Load() != resetSeq {
 		c.wsMu.Unlock()
 
-		return nil
+		return nil, false
+	}
+
+	conn := c.wsConn
+	if conn == nil || !c.wsConnected.Load() {
+		c.wsMu.Unlock()
+
+		// WebSocket is already disconnected/redialing; still backdate
+		// disconnectedAt and evict stale pooled HTTP sockets for this jump.
+		return nil, true
 	}
 
 	c.wsConn = nil
@@ -49,7 +58,25 @@ func (c *Client) claimSuspendWSForSeq(resetSeq uint64) *websocket.Conn {
 
 	c.failWsPingWaiters(errTrouterClosed)
 
-	return conn
+	return conn, true
+}
+
+func (c *Client) backdateDisconnectedAt(wallDelta time.Duration) {
+	discWall := c.watchdogNow().Round(0).Add(-wallDelta).UnixNano()
+	if discWall <= 0 {
+		return
+	}
+
+	for {
+		prev := c.disconnectedAt.Load()
+		if prev > 0 && prev <= discWall {
+			return
+		}
+
+		if c.disconnectedAt.CompareAndSwap(prev, discWall) {
+			return
+		}
+	}
 }
 
 func (c *Client) closeIdleConnections() {
@@ -104,22 +131,35 @@ func (c *Client) runSuspendWatchdogLoop(ctx context.Context, tickCh <-chan time.
 }
 
 func (c *Client) handleSuspendResume(ctx context.Context, wallDelta time.Duration, resetSeq uint64) {
-	if ctx.Err() != nil || c.sessionExpired.Load() || !c.connected.Load() || !c.wsConnected.Load() {
+	if ctx.Err() != nil || c.sessionExpired.Load() || c.loggedOut.Load() || !c.connected.Load() {
 		return
 	}
 
-	conn := c.claimSuspendWSForSeq(resetSeq)
+	conn, handled := c.claimSuspendAction(resetSeq)
+	if !handled {
+		return
+	}
+
+	// Backdate disconnectedAt to the pre-sleep wall-clock time before closing
+	// Trouter so flushChannelMemberCacheOnReconnect measures the full suspend
+	// duration instead of trouterSupervisor's post-wake timestamp.
+	c.backdateDisconnectedAt(wallDelta)
+
+	// Evict stale pooled HTTP sockets before closing Trouter so allocateTrouter
+	// and endpoint registration never reuse a dead pre-sleep connection.
+	c.closeIdleConnections()
+
 	if conn == nil {
+		if c.logger != nil {
+			c.logger.Warnf("MS Teams wall-clock jump detected (%s, system suspend/resume); refreshed HTTP pool and disconnect timestamp", wallDelta.Round(time.Second))
+		}
+
 		return
 	}
 
 	if c.logger != nil {
 		c.logger.Warnf("MS Teams wall-clock jump detected (%s, system suspend/resume); forcing reconnect", wallDelta.Round(time.Second))
 	}
-
-	// Evict stale pooled HTTP sockets before closing Trouter so allocateTrouter
-	// and endpoint registration never reuse a dead pre-sleep connection.
-	c.closeIdleConnections()
 
 	_ = conn.Close()
 }

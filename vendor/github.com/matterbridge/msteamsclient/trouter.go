@@ -201,6 +201,32 @@ func (c *Client) trouterSupervisor(ctx context.Context) {
 	}
 }
 
+func (c *Client) installTrouterSession(ctx context.Context, sess *trouterSession) error {
+	c.wsMu.Lock()
+	defer c.wsMu.Unlock()
+
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+
+	if c.sessionExpired.Load() {
+		return ErrAuthExpired
+	}
+
+	if c.loggedOut.Load() {
+		return errors.New("msteamsclient: logged out")
+	}
+
+	c.resetSuspendWatchdog()
+	c.wsConn = sess.wsConn
+	c.trouterEPID = sess.endpointID
+	c.trouterSURL = sess.alloc.SURL
+	c.wsConnected.Store(true)
+	c.lastWsActivity.Store(time.Now().Unix())
+
+	return nil
+}
+
 func (c *Client) runTrouterSession(ctx context.Context, reconnecting bool) error {
 	c.wsReconnectMu.Lock()
 
@@ -211,16 +237,16 @@ func (c *Client) runTrouterSession(ctx context.Context, reconnecting bool) error
 		return err
 	}
 
-	c.wsMu.Lock()
-	c.resetSuspendWatchdog()
-	c.wsConn = sess.wsConn
-	c.trouterEPID = sess.endpointID
-	c.trouterSURL = sess.alloc.SURL
-	c.wsConnected.Store(true)
-	c.lastWsActivity.Store(time.Now().Unix())
-	c.wsMu.Unlock()
-
+	err = c.installTrouterSession(ctx, sess)
 	c.wsReconnectMu.Unlock()
+
+	if err != nil {
+		if sess.wsConn != nil {
+			_ = sess.wsConn.Close()
+		}
+
+		return err
+	}
 
 	defer func() {
 		c.closeWS(sess.wsConn)

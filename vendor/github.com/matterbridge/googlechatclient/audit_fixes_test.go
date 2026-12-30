@@ -1202,3 +1202,301 @@ func TestPollFallbackEmitBackpressureStopsBatch(t *testing.T) {
 		t.Fatalf("expected lastSeen to advance to %v after batch retry, got %v", t4, lastSeen["space/AAA"])
 	}
 }
+
+func TestUpsertWorldItemPreservesSyncedSpaceRosterAndMetadata(t *testing.T) {
+	c := New(Credentials{})
+	c.User = &User{ID: "u-me"}
+
+	c.Users.mu.Lock()
+	c.storeConversationLocked(&Conversation{
+		ID:              "space/SYNC",
+		Type:            ConversationSpace,
+		DisplayName:     "Engineering",
+		Topic:           "Deployments",
+		Members:         []string{"u-me", "u-alice", "u-bob", "u-carol"},
+		Admins:          []string{"u-me", "u-alice"},
+		LastPostAt:      5000,
+		LastViewedAt:    4000,
+		MembershipState: protoMembershipJoined,
+	})
+	c.Users.membersSynced["space/SYNC"] = struct{}{}
+	c.Users.mu.Unlock()
+
+	// Partial live WorldItemLite omitting RoomName, Description, and most members must not truncate synced roster/admins or wipe metadata.
+	updated := c.upsertWorldItem(&protoWorldItem{
+		Group: protoGroupRef{ID: "space/SYNC", IsDM: false},
+		UserProfiles: []*protoUser{
+			{ID: "u-alice", Name: "Alice"},
+			{ID: "u-dave", Name: "Dave"},
+		},
+		SortTimeUsec: 3000 * 1000, // older than existing LastPostAt (5000)
+	})
+	if updated == nil {
+		t.Fatal("expected non-nil conversation from upsertWorldItem")
+	}
+
+	if updated.DisplayName != "Engineering" || updated.Topic != "Deployments" {
+		t.Fatalf("partial WorldItem overwrote metadata: name=%q topic=%q", updated.DisplayName, updated.Topic)
+	}
+
+	if updated.LastPostAt != 5000 || updated.LastViewedAt != 4000 {
+		t.Fatalf("partial WorldItem regressed timestamps: post=%d viewed=%d", updated.LastPostAt, updated.LastViewedAt)
+	}
+
+	gotMembers := c.GetChannelMembers("space/SYNC")
+	if len(gotMembers) != 5 {
+		t.Fatalf("expected all 4 synced members + 1 new member (5), got %v", gotMembers)
+	}
+
+	if len(updated.Admins) != 2 {
+		t.Fatalf("expected 2 preserved admins, got %v", updated.Admins)
+	}
+
+	c.Users.mu.RLock()
+	_, stillSynced := c.Users.membersSynced["space/SYNC"]
+	adminSetLen := len(c.Users.channelAdmins["space/SYNC"])
+	c.Users.mu.RUnlock()
+
+	if !stillSynced || adminSetLen != 2 {
+		t.Fatalf("expected membersSynced preserved and 2 cached admins, got synced=%v admins=%d", stillSynced, adminSetLen)
+	}
+
+	// Transitioning to NotAMember clears joinedChannels and membersSynced.
+	c.upsertWorldItem(&protoWorldItem{
+		Group: protoGroupRef{ID: "space/SYNC", IsDM: false},
+		ReadState: &protoGroupReadState{
+			MembershipState: protoMembershipNotAMember,
+		},
+	})
+
+	c.Users.mu.RLock()
+	_, joinedAfter := c.Users.joinedChannels["space/SYNC"]
+	_, syncedAfter := c.Users.membersSynced["space/SYNC"]
+	c.Users.mu.RUnlock()
+
+	if joinedAfter || syncedAfter {
+		t.Fatalf("expected NotAMember WorldItem to clear joined/synced state, got joined=%v synced=%v", joinedAfter, syncedAfter)
+	}
+}
+
+func TestUpsertWorldItemPreservesPartialGroupDMAndUpdatesAuthoritativeDMs(t *testing.T) {
+	c := New(Credentials{})
+	c.User = &User{ID: "u-me"}
+
+	c.Users.mu.Lock()
+	c.storeConversationLocked(&Conversation{
+		ID:              "dm/GROUP",
+		IsDMGroup:       true,
+		Type:            ConversationGroupDM,
+		Members:         []string{"u-me", "u-alice", "u-bob"},
+		MembershipState: protoMembershipJoined,
+	})
+	c.Users.mu.Unlock()
+
+	// Partial WorldItemLite without DMMembers preserves existing GroupDM members and type.
+	dmPartial := c.upsertWorldItem(&protoWorldItem{
+		Group:        protoGroupRef{ID: "dm/GROUP", IsDM: true},
+		UserProfiles: []*protoUser{{ID: "u-alice", Name: "Alice"}},
+	})
+	if dmPartial == nil || dmPartial.Type != ConversationGroupDM || len(dmPartial.Members) != 3 {
+		t.Fatalf("partial DM WorldItem corrupted GroupDM: %+v", dmPartial)
+	}
+
+	// Authoritative DMMembers on an unsynced DM updates the participant list.
+	dmUpdated := c.upsertWorldItem(&protoWorldItem{
+		Group:     protoGroupRef{ID: "dm/GROUP", IsDM: true},
+		DMMembers: []string{"u-me", "u-alice"},
+	})
+	if dmUpdated == nil || len(dmUpdated.Members) != 2 {
+		t.Fatalf("expected authoritative DMMembers to update unsynced DM roster, got %+v", dmUpdated)
+	}
+}
+
+func TestSyncSpaceMembersIfNeededSkipsSyncedAndNonJoinedSpaces(t *testing.T) {
+	var (
+		mu       sync.Mutex
+		listHits int
+	)
+
+	c := newAuditTestClient(func(req *http.Request) (*http.Response, error) {
+		if strings.Contains(req.URL.Path, "/api/list_members") {
+			mu.Lock()
+			listHits++
+			mu.Unlock()
+		}
+
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     make(http.Header),
+			Body:       io.NopCloser(bytes.NewReader(nil)),
+		}, nil
+	})
+
+	c.Users.mu.Lock()
+	c.storeConversationLocked(&Conversation{
+		ID:              "space/ALREADY-SYNCED",
+		Type:            ConversationSpace,
+		DisplayName:     "Synced",
+		MembershipState: protoMembershipJoined,
+	})
+	c.Users.membersSynced["space/ALREADY-SYNCED"] = struct{}{}
+
+	c.storeConversationLocked(&Conversation{
+		ID:              "space/INVITED",
+		Type:            ConversationSpace,
+		DisplayName:     "Invited",
+		MembershipState: protoMembershipInvited,
+	})
+	c.storeConversationLocked(&Conversation{
+		ID:              "space/NOT-MEMBER",
+		Type:            ConversationSpace,
+		DisplayName:     "Departed",
+		MembershipState: protoMembershipNotAMember,
+	})
+	c.storeConversationLocked(&Conversation{
+		ID:              "space/HIDDEN",
+		Type:            ConversationSpace,
+		DisplayName:     "Hidden",
+		IsHidden:        true,
+		MembershipState: protoMembershipJoined,
+	})
+	c.storeConversationLocked(&Conversation{
+		ID:              "space/NEEDS-SYNC",
+		Type:            ConversationSpace,
+		DisplayName:     "NeedsSync",
+		MembershipState: protoMembershipJoined,
+	})
+	c.Users.mu.Unlock()
+
+	c.syncSpaceMembersIfNeeded(t.Context(), map[string]struct{}{
+		"space/ALREADY-SYNCED": {},
+		"space/INVITED":        {},
+		"space/NOT-MEMBER":     {},
+		"space/HIDDEN":         {},
+		"space/NEEDS-SYNC":     {},
+	})
+
+	mu.Lock()
+	gotHits := listHits
+	mu.Unlock()
+
+	if gotHits != 1 {
+		t.Fatalf("expected exactly 1 list_members call (only space/NEEDS-SYNC), got %d", gotHits)
+	}
+}
+
+func TestAllGroupRefsExcludesNonJoinedSpaces(t *testing.T) {
+	c := New(Credentials{})
+
+	c.Users.mu.Lock()
+	c.storeConversationLocked(&Conversation{
+		ID:              "space/JOINED",
+		Type:            ConversationSpace,
+		MembershipState: protoMembershipJoined,
+	})
+	c.storeConversationLocked(&Conversation{
+		ID:              "dm/JOINED",
+		IsDMGroup:       true,
+		Type:            ConversationDM,
+		MembershipState: protoMembershipJoined,
+	})
+	c.storeConversationLocked(&Conversation{
+		ID:              "space/INVITED",
+		Type:            ConversationSpace,
+		MembershipState: protoMembershipInvited,
+	})
+	c.storeConversationLocked(&Conversation{
+		ID:              "space/NOT-MEMBER",
+		Type:            ConversationSpace,
+		MembershipState: protoMembershipNotAMember,
+	})
+	c.storeConversationLocked(&Conversation{
+		ID:              "space/HIDDEN",
+		Type:            ConversationSpace,
+		IsHidden:        true,
+		MembershipState: protoMembershipJoined,
+	})
+	c.Users.mu.Unlock()
+
+	refs := c.allGroupRefs()
+	got := make(map[string]bool, len(refs))
+
+	for _, ref := range refs {
+		got[ref.ID] = true
+	}
+
+	if len(got) != 2 || !got["space/JOINED"] || !got["dm/JOINED"] {
+		t.Fatalf("expected allGroupRefs to include only joined visible conversations, got %+v", refs)
+	}
+}
+
+func TestSendStreamEventDoesNotAdvanceOfsOnTransportError(t *testing.T) {
+	var (
+		attempt atomic.Int32
+		mu      sync.Mutex
+		sentOfs []string
+		sentRID []string
+	)
+
+	c := newAuditTestClient(func(req *http.Request) (*http.Response, error) {
+		bodyBytes, err := io.ReadAll(req.Body)
+		if err != nil {
+			return nil, err
+		}
+
+		form, err := url.ParseQuery(string(bodyBytes))
+		if err != nil {
+			return nil, err
+		}
+
+		mu.Lock()
+
+		sentOfs = append(sentOfs, form.Get("ofs"))
+		sentRID = append(sentRID, req.URL.Query().Get("RID"))
+		mu.Unlock()
+
+		if attempt.Add(1) == 1 {
+			return nil, errors.New("temporary network reset")
+		}
+
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     make(http.Header),
+			Body:       io.NopCloser(bytes.NewReader(nil)),
+		}, nil
+	})
+
+	sess := &webChannelSession{sid: "SID-OFS"}
+	sess.rid.Store(1)
+	c.setActiveSession(sess)
+	c.wsConnected.Store(true)
+
+	err := c.WsPing(t.Context())
+	if err == nil {
+		t.Fatal("expected first WsPing to fail with transport error")
+	}
+
+	if sess.ofs.Load() != 0 {
+		t.Fatalf("expected sess.ofs to stay 0 after transport error, got %d", sess.ofs.Load())
+	}
+
+	if sess.rid.Load() != 2 {
+		t.Fatalf("expected sess.rid to advance to 2, got %d", sess.rid.Load())
+	}
+
+	err = c.WsPing(t.Context())
+	if err != nil {
+		t.Fatalf("expected retry WsPing to succeed, got %v", err)
+	}
+
+	if sess.ofs.Load() != 1 || sess.rid.Load() != 3 {
+		t.Fatalf("expected post-retry counters rid=3 ofs=1, got rid=%d ofs=%d", sess.rid.Load(), sess.ofs.Load())
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+
+	if len(sentOfs) != 2 || sentOfs[0] != "0" || sentOfs[1] != "0" || sentRID[0] != "2" || sentRID[1] != "3" {
+		t.Fatalf("unexpected retry sequence: ofs=%v rid=%v", sentOfs, sentRID)
+	}
+}

@@ -123,7 +123,24 @@ func remainingExpirySeconds(expiresAt, now time.Time) uint32 {
 	return uint32(secs)
 }
 
-func mergeEditedChatMessage(existing, editPost *ChatMessage, targetID string) *ChatMessage {
+func expirySecondsRelativeTo(expiresAt time.Time, timestampMs int64, now time.Time) uint32 {
+	if expiresAt.IsZero() {
+		return 0
+	}
+
+	base := now
+
+	if timestampMs > 0 {
+		msgTime := time.UnixMilli(timestampMs)
+		if msgTime.Before(now) {
+			base = msgTime
+		}
+	}
+
+	return max(remainingExpirySeconds(expiresAt, base), 1)
+}
+
+func mergeEditedChatMessage(existing, editPost *ChatMessage, targetID string, expiresAt, now time.Time) *ChatMessage {
 	cp := cloneChatMessage(existing)
 	cp.ID = targetID
 	cp.TargetID = ""
@@ -139,16 +156,20 @@ func mergeEditedChatMessage(existing, editPost *ChatMessage, targetID string) *C
 		cp.Quote = &q
 	}
 
-	if cp.ExpiresInSeconds == 0 && editPost.ExpiresInSeconds > 0 {
-		cp.ExpiresInSeconds = editPost.ExpiresInSeconds
+	// Keep ExpiresInSeconds consistent with cp.Timestamp + expiresAt so
+	// downstream caches recomputing expiry from (Timestamp, ExpiresInSeconds)
+	// neither expire prematurely when an edit adds a timer nor over-extend
+	// when an edit tightens a disappearing timer.
+	if !expiresAt.IsZero() {
+		cp.ExpiresInSeconds = expirySecondsRelativeTo(expiresAt, cp.Timestamp, now)
 	}
 
 	return cp
 }
 
-func (c *Client) updateCachedMessageOnEdit(key, targetID string, editPost *ChatMessage) time.Time {
+func (c *Client) updateCachedMessageOnEdit(key, targetID string, editPost *ChatMessage) (time.Time, bool) {
 	if c.msgCache == nil || key == "" || editPost == nil {
-		return time.Time{}
+		return time.Time{}, false
 	}
 
 	now := time.Now()
@@ -162,37 +183,48 @@ func (c *Client) updateCachedMessageOnEdit(key, targetID string, editPost *ChatM
 		c.cacheMessage(key, cached)
 
 		if !editExpiry.IsZero() && !now.Before(editExpiry) {
-			return time.Time{}
+			return time.Time{}, false
 		}
 
-		return editExpiry
+		return editExpiry, false
 	}
 
 	if existing.isExpired(now) {
 		c.msgCache.Remove(key)
 
-		return time.Time{}
+		return time.Time{}, false
 	}
 
 	expiresAt := minExpiry(existing.expiresAt, editExpiry)
 	if !expiresAt.IsZero() && !now.Before(expiresAt) {
 		c.msgCache.Remove(key)
 
-		return time.Time{}
+		return time.Time{}, false
 	}
 
+	dropStubAttachments := len(editPost.Attachments) > 0 &&
+		!hasDownloadableAttachment(editPost.Attachments) &&
+		hasDownloadableAttachment(existing.post.Attachments)
+
 	c.msgCache.Add(key, cachedChatMessage{
-		post:      mergeEditedChatMessage(existing.post, editPost, targetID),
+		post:      mergeEditedChatMessage(existing.post, editPost, targetID, expiresAt, now),
 		expiresAt: expiresAt,
 	})
 
-	return expiresAt
+	return expiresAt, dropStubAttachments
 }
 
 func (c *Client) recordEditedMessage(key, targetID string, post *ChatMessage) {
-	expiresAt := c.updateCachedMessageOnEdit(key, targetID, post)
-	if post.ExpiresInSeconds == 0 && !expiresAt.IsZero() {
-		post.ExpiresInSeconds = remainingExpirySeconds(expiresAt, time.Now())
+	expiresAt, dropStubAttachments := c.updateCachedMessageOnEdit(key, targetID, post)
+	if dropStubAttachments {
+		post.Attachments = nil
+	}
+
+	if !expiresAt.IsZero() {
+		rem := expirySecondsRelativeTo(expiresAt, post.Timestamp, time.Now())
+		if post.ExpiresInSeconds == 0 || rem < post.ExpiresInSeconds {
+			post.ExpiresInSeconds = rem
+		}
 	}
 }
 

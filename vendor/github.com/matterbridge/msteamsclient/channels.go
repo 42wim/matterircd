@@ -1233,6 +1233,12 @@ func (c *Client) LeaveChannel(ctx context.Context, conversationID string) error 
 		return err
 	}
 
+	// Re-remove after the server DELETE succeeds so a concurrent UpdateChannels
+	// carrying pre-leave server state cannot leave the departed conversation cached.
+	c.Users.mu.Lock()
+	c.removeConversationLocked(conversationID)
+	c.Users.mu.Unlock()
+
 	return nil
 }
 

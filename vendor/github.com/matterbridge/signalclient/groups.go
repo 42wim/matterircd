@@ -284,17 +284,78 @@ func signalGroupToModel(grp *signalmeow.Group) *Group {
 
 const defaultGroupFetchTimeout = 30 * time.Second
 
-// FetchGroup fetches and caches a Signal group by ID, bypassing signalmeow's
-// in-memory group cache so remote Groups v2 revisions are always retrieved.
-func (c *Client) FetchGroup(ctx context.Context, groupID string) (*Group, error) {
+func (c *Client) beginFetchGroupCall(ctx context.Context) (
+	context.Context,
+	*signalmeow.Client,
+	func(context.Context, string) (*Group, error),
+	func(),
+	error,
+) {
+	if !c.enterWorker() {
+		return nil, nil, nil, nil, ErrNotLinked
+	}
+
 	c.RLock()
 	sm := c.sm
+	sessionCtx := c.Ctx
 	fetchFn := c.fetchGroupFunc
 	c.RUnlock()
 
 	if sm == nil && fetchFn == nil {
-		return nil, ErrNotLinked
+		c.wg.Done()
+
+		return nil, nil, nil, nil, ErrNotLinked
 	}
+
+	callCtx, stopSession := bindSessionContext(ctx, sessionCtx)
+
+	return callCtx, sm, fetchFn, func() {
+		stopSession()
+		c.wg.Done()
+	}, nil
+}
+
+func (c *Client) beginGroupUpdateCall(ctx context.Context) (
+	context.Context,
+	*signalmeow.Client,
+	*User,
+	func(context.Context, string, *signalmeow.GroupChange) error,
+	func(),
+	error,
+) {
+	if !c.enterWorker() {
+		return nil, nil, nil, nil, nil, ErrNotLinked
+	}
+
+	c.RLock()
+	sm := c.sm
+	me := c.User
+	sessionCtx := c.Ctx
+	updateFn := c.updateGroupFunc
+	c.RUnlock()
+
+	if sm == nil && updateFn == nil {
+		c.wg.Done()
+
+		return nil, nil, nil, nil, nil, ErrNotLinked
+	}
+
+	callCtx, stopSession := bindSessionContext(ctx, sessionCtx)
+
+	return callCtx, sm, me, updateFn, func() {
+		stopSession()
+		c.wg.Done()
+	}, nil
+}
+
+// FetchGroup fetches and caches a Signal group by ID, bypassing signalmeow's
+// in-memory group cache so remote Groups v2 revisions are always retrieved.
+func (c *Client) FetchGroup(ctx context.Context, groupID string) (*Group, error) {
+	ctx, sm, fetchFn, done, err := c.beginFetchGroupCall(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer done()
 
 	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
 		var cancel context.CancelFunc
@@ -303,10 +364,7 @@ func (c *Client) FetchGroup(ctx context.Context, groupID string) (*Group, error)
 		defer cancel()
 	}
 
-	var (
-		g   *Group
-		err error
-	)
+	var g *Group
 
 	if fetchFn != nil {
 		g, err = fetchFn(ctx, groupID)
@@ -407,12 +465,14 @@ func (c *Client) RemoveGroup(groupID string) {
 //
 //nolint:funlen
 func (c *Client) CreateGroup(ctx context.Context, title, description string, memberACIs []string) (*Group, error) {
-	c.RLock()
-	sm := c.sm
-	me := c.User
-	c.RUnlock()
+	callCtx, sm, done, err := c.enterSessionSMCall(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer done()
 
-	if sm == nil || me == nil {
+	me := c.Me()
+	if me == nil {
 		return nil, ErrNotLinked
 	}
 
@@ -428,7 +488,7 @@ func (c *Client) CreateGroup(ctx context.Context, title, description string, mem
 		},
 	}
 
-	logCtx := c.withLogCtx(ctx)
+	logCtx := c.withLogCtx(callCtx)
 
 	ownContact, contactErr := sm.ContactByACI(logCtx, ownUUID)
 	if contactErr == nil && ownContact != nil {
@@ -496,13 +556,13 @@ func (c *Client) UpdateGroupDescription(ctx context.Context, groupID, descriptio
 
 // InviteToGroup adds a member (or pending invite if no profile key is known) to a Signal group.
 func (c *Client) InviteToGroup(ctx context.Context, groupID, memberACI string) error {
-	c.RLock()
-	sm := c.sm
-	me := c.User
-	updateFn := c.updateGroupFunc
-	c.RUnlock()
+	ctx, sm, me, _, done, err := c.beginGroupUpdateCall(ctx)
+	if err != nil {
+		return err
+	}
+	defer done()
 
-	if (sm == nil && updateFn == nil) || me == nil {
+	if me == nil {
 		return ErrNotLinked
 	}
 
@@ -591,16 +651,12 @@ func (c *Client) applyGroupChange(ctx context.Context, groupID string, change *s
 		return errors.New("signalclient: empty group ID")
 	}
 
-	c.RLock()
-	sm := c.sm
-	updateFn := c.updateGroupFunc
-	c.RUnlock()
-
-	if sm == nil && updateFn == nil {
-		return ErrNotLinked
+	ctx, sm, _, updateFn, done, err := c.beginGroupUpdateCall(ctx)
+	if err != nil {
+		return err
 	}
+	defer done()
 
-	var err error
 	if updateFn != nil {
 		err = updateFn(ctx, groupID, change)
 	} else {

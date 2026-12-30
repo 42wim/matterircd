@@ -361,6 +361,7 @@ func (c *Client) parseWizGlobalData(htmlBody string) error {
 	c.tokenState.XSRFToken = xsrf
 	c.applyWizTokensLocked(wiz, htmlBody)
 	c.tokenState.UpdatedAt = time.Now().UTC()
+	c.tokenStateSeq++
 	c.authMu.Unlock()
 	c.consecutiveAuthFailures.Store(0)
 
@@ -502,6 +503,7 @@ func (c *Client) fetchSelfIdentity(ctx context.Context) error {
 	c.tokenState.OrganizationID = me.OrganizationID
 	c.tokenState.AccountType = detectAccountType(me)
 	c.tokenState.UpdatedAt = time.Now().UTC()
+	c.tokenStateSeq++
 	c.authMu.Unlock()
 
 	c.Lock()
@@ -922,23 +924,18 @@ func (c *Client) absorbResponseCookies(cookies []*http.Cookie) {
 		c.accountsCookieHeaderReady = false
 	}
 
-	var snapshot *TokenState
+	var notifySeq uint64
 
-	onTokenUpdate := c.OnTokenUpdate
 	if persistChanged {
 		c.tokenState.UpdatedAt = now.UTC()
-
-		if onTokenUpdate != nil {
-			cp := c.tokenState
-			cp.Cookies = cloneStringMap(c.tokenState.Cookies)
-			snapshot = &cp
-		}
+		c.tokenStateSeq++
+		notifySeq = c.tokenStateSeq
 	}
 
 	c.authMu.Unlock()
 
-	if snapshot != nil {
-		onTokenUpdate(*snapshot)
+	if notifySeq != 0 {
+		c.deliverTokenUpdate(notifySeq)
 	}
 }
 
@@ -1075,10 +1072,30 @@ func sapisidAuthHeader(sapisid, origin string, now time.Time) string {
 }
 
 func (c *Client) notifyTokenUpdate() {
+	c.deliverTokenUpdate(0)
+}
+
+func (c *Client) deliverTokenUpdate(minSeq uint64) {
 	onTokenUpdate := c.OnTokenUpdate
 	if onTokenUpdate == nil {
 		return
 	}
 
-	onTokenUpdate(c.TokenState())
+	c.tokenNotifyMu.Lock()
+	defer c.tokenNotifyMu.Unlock()
+
+	if minSeq > 0 && minSeq <= c.lastNotifiedTokenSeq {
+		return
+	}
+
+	state, seq := c.tokenStateWithSeq()
+	if minSeq > 0 && seq <= c.lastNotifiedTokenSeq {
+		return
+	}
+
+	onTokenUpdate(state)
+
+	if seq > c.lastNotifiedTokenSeq {
+		c.lastNotifiedTokenSeq = seq
+	}
 }

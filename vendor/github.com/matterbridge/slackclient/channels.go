@@ -689,7 +689,7 @@ func (c *Client) refreshJoinedConversations(ctx context.Context) ([]slack.Channe
 	}
 
 	if ctx.Err() != nil || (!reconcileNonIM && !reconcileIM && len(channels) == 0) {
-		return c.cachedChannelsSnapshot(), err
+		return c.cachedChannelsSnapshot(), cmp.Or(ctx.Err(), err)
 	}
 
 	// users.conversations omits is_member on some responses; every non-IM

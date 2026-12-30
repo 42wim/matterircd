@@ -13,7 +13,9 @@ import (
 	"testing"
 	"time"
 
+	"go.mau.fi/mautrix-signal/pkg/signalmeow"
 	"go.mau.fi/mautrix-signal/pkg/signalmeow/protobuf/signalpb"
+	"go.mau.fi/mautrix-signal/pkg/signalmeow/web"
 
 	"github.com/rs/zerolog"
 )
@@ -297,5 +299,212 @@ func TestSignalClientWithLogCtxLevelSync(t *testing.T) {
 
 	if !strings.Contains(apiLogBuf.String(), "ws-trace-frame") {
 		t.Fatalf("expected trace log after SetLogAPICalls(trace), got %q", apiLogBuf.String())
+	}
+}
+
+func TestSignalClientWsPingNilAuthedWSAndClosingGuards(t *testing.T) {
+	c := New(Credentials{})
+	c.connected.Store(true)
+	c.sm = &signalmeow.Client{} // AuthedWS == nil
+
+	err := c.WsPing(t.Context())
+	if err == nil || !strings.Contains(err.Error(), "not connected") {
+		t.Fatalf("expected not connected error for nil AuthedWS, got %v", err)
+	}
+
+	c.sm.AuthedWS = &web.SignalWebsocket{} // disconnected socket
+	err = c.WsPing(t.Context())
+
+	if err == nil || !strings.Contains(err.Error(), "not connected") {
+		t.Fatalf("expected not connected error for disconnected AuthedWS, got %v", err)
+	}
+
+	c.closing.Store(true)
+	c.wsPingFunc = func(context.Context) error { return nil }
+	err = c.WsPing(t.Context())
+
+	if err == nil || !strings.Contains(err.Error(), "not connected") {
+		t.Fatalf("expected not connected error when client is closing, got %v", err)
+	}
+
+	err = sendWSKeepalive(t.Context(), nil)
+	if err == nil || !strings.Contains(err.Error(), "not connected") {
+		t.Fatalf("expected not connected error from sendWSKeepalive(nil), got %v", err)
+	}
+}
+
+func TestSignalClientLogoutWaitsForWorkersBeforeStopReceiveLoops(t *testing.T) {
+	c := New(Credentials{})
+	loginCtx, cancel := context.WithCancel(t.Context())
+	sm := &signalmeow.Client{
+		AuthedWS:   &web.SignalWebsocket{},
+		UnauthedWS: &web.SignalWebsocket{},
+	}
+
+	var stopCalled atomic.Bool
+
+	c.stopReceiveLoopsFunc = func(cli *signalmeow.Client) error {
+		stopCalled.Store(true)
+
+		cli.AuthedWS = nil
+		cli.UnauthedWS = nil
+		cli.GRPC = nil
+
+		return nil
+	}
+
+	c.Lock()
+	c.Ctx = loginCtx
+	c.loginCancel = cancel
+	c.sm = sm
+	c.Unlock()
+	c.connected.Store(true)
+
+	workerStarted := make(chan struct{})
+
+	var (
+		authedWSWasNil  atomic.Bool
+		stopCalledEarly atomic.Bool
+	)
+
+	if !c.goTracked(func() {
+		close(workerStarted)
+		<-loginCtx.Done()
+		// Simulate a tracked worker finishing up after loginCtx cancels;
+		// StopReceiveLoops must not nil sm.AuthedWS until c.wg.Wait returns.
+		time.Sleep(15 * time.Millisecond)
+
+		if stopCalled.Load() {
+			stopCalledEarly.Store(true)
+		}
+
+		if sm.AuthedWS == nil {
+			authedWSWasNil.Store(true)
+		}
+	}) {
+		t.Fatal("expected tracked worker to start")
+	}
+
+	<-workerStarted
+
+	// Concurrent WsPing calls throughout Logout (including StopReceiveLoops)
+	// must not race with StopReceiveLoops niling sm.AuthedWS.
+	var logoutDone atomic.Bool
+
+	pingDone := make(chan struct{})
+
+	go func() {
+		defer close(pingDone)
+
+		for !logoutDone.Load() {
+			_ = c.WsPing(t.Context())
+		}
+	}()
+
+	err := c.Logout(t.Context())
+
+	logoutDone.Store(true)
+
+	if err != nil {
+		t.Fatalf("Logout() error = %v", err)
+	}
+
+	<-pingDone
+
+	if !stopCalled.Load() {
+		t.Fatal("expected StopReceiveLoops to be invoked during Logout")
+	}
+
+	if stopCalledEarly.Load() || authedWSWasNil.Load() {
+		t.Fatalf("StopReceiveLoops ran before tracked workers exited (stopEarly=%v authedWSNil=%v)",
+			stopCalledEarly.Load(), authedWSWasNil.Load())
+	}
+}
+
+func TestSignalClientLogoutCancelsAndWaitsForSynchronousFetchGroup(t *testing.T) {
+	c := New(Credentials{})
+
+	loginCtx, cancel := context.WithCancel(t.Context())
+	sm := &signalmeow.Client{
+		AuthedWS: &web.SignalWebsocket{},
+	}
+
+	var stopCalled atomic.Bool
+
+	c.stopReceiveLoopsFunc = func(cli *signalmeow.Client) error {
+		stopCalled.Store(true)
+
+		cli.AuthedWS = nil
+
+		return nil
+	}
+
+	fetchStarted := make(chan struct{})
+
+	var stopBeforeFetchExit atomic.Bool
+
+	c.fetchGroupFunc = func(ctx context.Context, _ string) (*Group, error) {
+		close(fetchStarted)
+		<-ctx.Done()
+		time.Sleep(15 * time.Millisecond)
+
+		if stopCalled.Load() {
+			stopBeforeFetchExit.Store(true)
+		}
+
+		return nil, ctx.Err()
+	}
+
+	c.Lock()
+	c.Ctx = loginCtx
+	c.loginCancel = cancel
+	c.sm = sm
+	c.Unlock()
+
+	fetchErrCh := make(chan error, 1)
+
+	go func() {
+		_, err := c.FetchGroup(t.Context(), "grp-1")
+		fetchErrCh <- err
+	}()
+
+	<-fetchStarted
+
+	err := c.Logout(t.Context())
+	if err != nil {
+		t.Fatalf("Logout() error = %v", err)
+	}
+
+	select {
+	case fetchErr := <-fetchErrCh:
+		if !errors.Is(fetchErr, context.Canceled) {
+			t.Fatalf("expected FetchGroup context.Canceled on Logout, got %v", fetchErr)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("FetchGroup did not exit on Logout")
+	}
+
+	if !stopCalled.Load() || stopBeforeFetchExit.Load() {
+		t.Fatalf("expected StopReceiveLoops after FetchGroup exited (stopCalled=%v early=%v)",
+			stopCalled.Load(), stopBeforeFetchExit.Load())
+	}
+}
+
+func TestSignalClientLoginAbortErrPreservesAuthExpiredCause(t *testing.T) {
+	c := New(Credentials{})
+
+	loginCtx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	cause := errors.New("HTTP 401 unauthorized")
+	c.handleSessionLoggedOut(cause)
+
+	err := c.loginAbortErr(loginCtx)
+	if !errors.Is(err, ErrAuthExpired) {
+		t.Fatalf("expected ErrAuthExpired, got %v", err)
+	}
+
+	if !errors.Is(err, cause) {
+		t.Fatalf("expected underlying cause %v to be preserved, got %v", cause, err)
 	}
 }

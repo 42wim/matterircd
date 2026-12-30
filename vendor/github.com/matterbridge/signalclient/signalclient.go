@@ -112,6 +112,7 @@ type Client struct {
 	connected            atomic.Bool
 	closing              atomic.Bool
 	sessionExpired       atomic.Bool
+	authExpiredErr       atomic.Pointer[error]
 	lastSentTS           atomic.Uint64
 	wsPingInFlight       atomic.Bool
 	suspendResetInFlight atomic.Bool
@@ -126,6 +127,7 @@ type Client struct {
 
 	wsPingFunc             func(ctx context.Context) error
 	forceReconnectFunc     func()
+	stopReceiveLoopsFunc   func(sm *signalmeow.Client) error
 	downloadAttachmentFunc func(ctx context.Context, ptr *signalpb.AttachmentPointer) ([]byte, error)
 	fetchProfileFunc       func(ctx context.Context, aci uuid.UUID, refreshAfter time.Duration) (*types.Profile, error)
 	fetchGroupFunc         func(ctx context.Context, groupID string) (*Group, error)
@@ -297,6 +299,7 @@ func (c *Client) Login(ctx context.Context) error {
 	c.workerMu.Lock()
 	c.closing.Store(false)
 	c.sessionExpired.Store(false)
+	c.authExpiredErr.Store(nil)
 	c.suspendResetInFlight.Store(false)
 	c.wg.Add(2)
 	c.workerMu.Unlock()
@@ -364,6 +367,10 @@ func (c *Client) finishLogin(ctx, loginCtx context.Context) error {
 
 func (c *Client) loginAbortErr(loginCtx context.Context) error {
 	if c.sessionExpired.Load() {
+		if errPtr := c.authExpiredErr.Load(); errPtr != nil && *errPtr != nil {
+			return *errPtr
+		}
+
 		return ErrAuthExpired
 	}
 
@@ -388,6 +395,7 @@ func (c *Client) Logout(_ context.Context) error {
 	c.loginCancel = nil
 	sm := c.sm
 	c.sm = nil
+	stopReceiveLoopsFn := c.stopReceiveLoopsFunc
 	rawDB := c.rawDB
 	c.rawDB = nil
 	c.container = nil
@@ -399,11 +407,17 @@ func (c *Client) Logout(_ context.Context) error {
 		cancel()
 	}
 
-	if sm != nil {
-		_ = sm.StopReceiveLoops()
-	}
-
+	// Wait for tracked workers to finish before StopReceiveLoops nils
+	// sm.AuthedWS/UnauthedWS/GRPC without synchronization.
 	c.wg.Wait()
+
+	if sm != nil {
+		if stopReceiveLoopsFn != nil {
+			_ = stopReceiveLoopsFn(sm)
+		} else {
+			_ = sm.StopReceiveLoops()
+		}
+	}
 
 	c.Lock()
 	c.Ctx = nil
@@ -433,6 +447,45 @@ func (c *Client) enterWorker() bool {
 	c.wg.Add(1)
 
 	return true
+}
+
+func bindSessionContext(ctx, sessionCtx context.Context) (context.Context, func()) {
+	if sessionCtx == nil || sessionCtx == ctx {
+		return ctx, func() {}
+	}
+
+	boundCtx, cancel := context.WithCancel(ctx)
+	// Propagate session logout cancellation from c.Ctx onto the caller's context.
+	stop := context.AfterFunc(sessionCtx, cancel)
+
+	return boundCtx, func() {
+		stop()
+		cancel()
+	}
+}
+
+func (c *Client) enterSessionSMCall(ctx context.Context) (context.Context, *signalmeow.Client, func(), error) {
+	if !c.enterWorker() {
+		return nil, nil, nil, ErrNotLinked
+	}
+
+	c.RLock()
+	sm := c.sm
+	sessionCtx := c.Ctx
+	c.RUnlock()
+
+	if sm == nil {
+		c.wg.Done()
+
+		return nil, nil, nil, ErrNotLinked
+	}
+
+	callCtx, stop := bindSessionContext(ctx, sessionCtx)
+
+	return callCtx, sm, func() {
+		stop()
+		c.wg.Done()
+	}, nil
 }
 
 func (c *Client) goTracked(fn func()) bool {
@@ -503,10 +556,35 @@ func validateWSKeepaliveResponse(resp *signalpb.WebSocketResponseMessage, err er
 	return nil
 }
 
-func sendWSKeepalive(ctx context.Context, sm *signalmeow.Client) error {
-	resp, err := sm.AuthedWS.SendRequest(ctx, http.MethodGet, signalPingPath, nil, nil)
+func sendWSKeepalive(ctx context.Context, ws *web.SignalWebsocket) error {
+	if ws == nil {
+		return errors.New("signalclient: not connected")
+	}
+
+	resp, err := ws.SendRequest(ctx, http.MethodGet, signalPingPath, nil, nil)
 
 	return validateWSKeepaliveResponse(resp, err)
+}
+
+func (c *Client) wsPingSnapshot() (*web.SignalWebsocket, context.Context, func(context.Context) error, bool) {
+	// Snapshot sm.AuthedWS and check IsConnected under RLock so Logout's
+	// Lock + c.sm = nil + StopReceiveLoops (which nils sm.AuthedWS) cannot race.
+	c.RLock()
+	defer c.RUnlock()
+
+	if !c.connected.Load() || c.closing.Load() || c.sessionExpired.Load() {
+		return nil, nil, nil, false
+	}
+
+	if c.wsPingFunc != nil {
+		return nil, c.Ctx, c.wsPingFunc, true
+	}
+
+	if c.sm == nil || c.sm.AuthedWS == nil || !c.sm.AuthedWS.IsConnected() {
+		return nil, nil, nil, false
+	}
+
+	return c.sm.AuthedWS, c.Ctx, nil, true
 }
 
 // WsPing sends a live authenticated request over Signal's WebSocket
@@ -516,14 +594,8 @@ func (c *Client) WsPing(ctx context.Context) error {
 		return ctx.Err()
 	}
 
-	c.RLock()
-	sm := c.sm
-	sessionCtx := c.Ctx
-	wsPingFn := c.wsPingFunc
-	connected := c.connected.Load()
-	c.RUnlock()
-
-	if !connected || c.sessionExpired.Load() || (wsPingFn == nil && (sm == nil || sm.AuthedWS == nil || !sm.AuthedWS.IsConnected())) {
+	authedWS, sessionCtx, wsPingFn, ok := c.wsPingSnapshot()
+	if !ok {
 		return errors.New("signalclient: not connected")
 	}
 
@@ -552,7 +624,7 @@ func (c *Client) WsPing(ctx context.Context) error {
 			return
 		}
 
-		done <- sendWSKeepalive(reqCtx, sm)
+		done <- sendWSKeepalive(reqCtx, authedWS)
 	}()
 
 	var err error
@@ -821,12 +893,9 @@ func (c *Client) handleConnectionStatus(ctx context.Context, status signalmeow.S
 }
 
 func (c *Client) handleSessionLoggedOut(cause error) {
-	if !c.sessionExpired.CompareAndSwap(false, true) {
+	if c.sessionExpired.Load() {
 		return
 	}
-
-	c.connected.Store(false)
-	c.suspendResetInFlight.Store(false)
 
 	err := ErrAuthExpired
 	if cause != nil && !errors.Is(cause, ErrAuthExpired) {
@@ -834,6 +903,17 @@ func (c *Client) handleSessionLoggedOut(cause error) {
 	} else if cause != nil {
 		err = cause
 	}
+
+	if !c.authExpiredErr.CompareAndSwap(nil, &err) {
+		return
+	}
+
+	if !c.sessionExpired.CompareAndSwap(false, true) {
+		return
+	}
+
+	c.connected.Store(false)
+	c.suspendResetInFlight.Store(false)
 
 	c.emit(&Message{Type: EventLoggedOut, Err: err})
 	c.enqueueDisconnectCallback(err, true)

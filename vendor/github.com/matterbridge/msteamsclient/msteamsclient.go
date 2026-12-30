@@ -493,6 +493,7 @@ func (c *Client) Logout(_ context.Context) error {
 
 	c.closeActiveWS()
 	c.wg.Wait()
+	c.closeIdleConnections()
 	c.purgeCaches()
 
 	return nil

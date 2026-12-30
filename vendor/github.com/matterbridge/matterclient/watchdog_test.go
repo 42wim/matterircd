@@ -246,3 +246,109 @@ func TestHandleSuspendResumeResetsHTTPTransportAndLocksClient(t *testing.T) {
 		t.Fatal("expected handleSuspendResume to replace HTTP/2 transport pool")
 	}
 }
+
+func TestHandleSuspendResumeResetsHTTPTransportWhenDisconnected(t *testing.T) {
+	m := New("user", "pass", "team", "example.com", "")
+	m.Client = m.newAPIv4Client(true)
+
+	tt, ok := m.Client.HTTPClient.Transport.(*timedTransport)
+	if !ok {
+		t.Fatalf("expected *timedTransport, got %T", m.Client.HTTPClient.Transport)
+	}
+
+	origBase, _ := tt.currentBase()
+
+	ws, closed := dialTestMattermostWS(t)
+
+	m.wsMu.Lock()
+	m.WsClient = ws
+	m.WsConnected = false
+	m.wsMu.Unlock()
+
+	seq := m.watchdogResetSeq.Load()
+	m.handleSuspendResume(t.Context(), 2*time.Minute, seq)
+
+	select {
+	case <-closed:
+		t.Fatal("expected disconnected ws to remain untouched by handleSuspendResume")
+	default:
+	}
+
+	newBase, _ := tt.currentBase()
+	if newBase == origBase {
+		t.Fatal("expected handleSuspendResume to replace HTTP/2 transport pool even when WsConnected=false")
+	}
+}
+
+func TestReconnectWsResetsHTTPTransportBeforeGetMe(t *testing.T) {
+	var (
+		tt            *timedTransport
+		origBase      http.RoundTripper
+		resetBeforeMe atomic.Bool
+	)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/users/me") {
+			curBase, _ := tt.currentBase()
+			if curBase != origBase {
+				resetBeforeMe.Store(true)
+			}
+
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte(`{"id":"err","message":"expired","status_code":401}`))
+
+			return
+		}
+
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer srv.Close()
+
+	m := New("user", "pass", "team", strings.TrimPrefix(srv.URL, "http://"), "")
+	m.NoTLS = true
+	m.Client = m.newAPIv4Client(true)
+
+	var ok bool
+
+	tt, ok = m.Client.HTTPClient.Transport.(*timedTransport)
+	if !ok {
+		t.Fatalf("expected *timedTransport, got %T", m.Client.HTTPClient.Transport)
+	}
+
+	origBase, _ = tt.currentBase()
+
+	oldWs := &model.WebSocketClient{}
+
+	m.wsMu.Lock()
+	m.WsClient = oldWs
+	m.WsConnected = false
+	m.wsMu.Unlock()
+
+	// OS-detected disconnect (not closed by suspend watchdog) must swap the HTTP/2 pool before GetMe.
+	err := m.reconnectWs(t.Context(), oldWs)
+	if err == nil {
+		t.Fatal("expected reconnectWs to fail on 401 GetMe")
+	}
+
+	if !resetBeforeMe.Load() {
+		t.Fatal("expected reconnectWs to replace HTTP/2 transport pool before calling GetMe")
+	}
+
+	// When handleSuspendResume already closed oldWs (suspendClosedWs == oldWs),
+	// reconnectWs must not redundantly swap the freshly reset pool again.
+	afterFirstReset, firstGen := tt.currentBase()
+
+	m.wsMu.Lock()
+	m.suspendClosedWs = oldWs
+	m.wsMu.Unlock()
+
+	err = m.reconnectWs(t.Context(), oldWs)
+	if err == nil {
+		t.Fatal("expected second reconnectWs to fail on 401 GetMe")
+	}
+
+	afterSecond, secondGen := tt.currentBase()
+	if afterSecond != afterFirstReset || secondGen != firstGen {
+		t.Fatalf("expected reconnectWs to skip redundant HTTP pool reset when watchdog already reset it (gen %d -> %d)", firstGen, secondGen)
+	}
+}

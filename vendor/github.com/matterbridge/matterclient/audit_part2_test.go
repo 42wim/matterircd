@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gorilla/websocket"
 	"github.com/mattermost/mattermost/server/public/model"
 )
 
@@ -671,15 +672,129 @@ func TestGetCachedDirectChannelIDByNick(t *testing.T) {
 	}
 }
 
-func TestDoCheckAliveHandlesBackwardClockJump(t *testing.T) {
-	c := New("alice", "pass", "team1", "localhost", "")
-	// Simulate NTP step back: lastWsActivity is in the future relative to time.Now().
-	c.lastWsActivity.Store(time.Now().Add(10 * time.Minute).Unix())
+func newBackwardClockPingTestServer(t *testing.T) (*httptest.Server, chan string, *atomic.Int32) {
+	t.Helper()
 
-	// With nil WsClient, attempting wsPing returns an error (proving it did NOT short-circuit as healthy).
-	err := c.doCheckAlive(t.Context())
+	pingReceived := make(chan string, 4)
+
+	var httpPingCalls atomic.Int32
+
+	upgrader := websocket.Upgrader{}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/api/v4/websocket") {
+			conn, err := upgrader.Upgrade(w, r, nil)
+			if err != nil {
+				return
+			}
+			defer conn.Close()
+
+			for {
+				_, raw, readErr := conn.ReadMessage()
+				if readErr != nil {
+					return
+				}
+
+				var req struct {
+					Action string `json:"action"`
+				}
+
+				if json.Unmarshal(raw, &req) == nil && req.Action == "ping" {
+					pingReceived <- req.Action
+				}
+			}
+		}
+
+		if strings.HasSuffix(r.URL.Path, "/system/ping") {
+			httpPingCalls.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"status":"OK"}`)
+
+			return
+		}
+
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	t.Cleanup(srv.Close)
+
+	return srv, pingReceived, &httpPingCalls
+}
+
+func TestDoCheckAliveHandlesBackwardClockJump(t *testing.T) {
+	srv, pingReceived, httpPingCalls := newBackwardClockPingTestServer(t)
+
+	wsBaseURL := "ws" + strings.TrimPrefix(srv.URL, "http")
+
+	ws, appErr := model.NewWebSocketClient4(wsBaseURL, "test-token")
+	if appErr != nil {
+		t.Fatalf("failed to dial test websocket: %v", appErr)
+	}
+
+	ws.Listen()
+	defer discardWs(ws)
+
+	c := New("alice", "pass", "team1", strings.TrimPrefix(srv.URL, "http://"), "")
+	c.NoTLS = true
+	c.Client = model.NewAPIv4Client(srv.URL)
+
+	err := c.installWs(t.Context(), ws)
+	if err != nil {
+		t.Fatalf("installWs failed: %v", err)
+	}
+
+	// Simulate NTP backward step: lastWsActivity is 10 minutes in the future.
+	futureUnix := time.Now().Add(10 * time.Minute).Unix()
+	c.lastWsActivity.Store(futureUnix)
+
+	// Connected socket must send a WebSocket ping and succeed (not tear down a healthy socket)
+	// while re-anchoring lastWsActivity out of the future.
+	err = c.doCheckAlive(t.Context())
+	if err != nil {
+		t.Fatalf("expected doCheckAlive to send WS ping on backward clock jump, got error: %v", err)
+	}
+
+	select {
+	case action := <-pingReceived:
+		if action != "ping" {
+			t.Fatalf("expected websocket ping action, got %q", action)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for websocket ping frame")
+	}
+
+	if httpPingCalls.Load() != 0 {
+		t.Fatalf("expected WS ping instead of HTTP GetPing fallback, got %d HTTP calls", httpPingCalls.Load())
+	}
+
+	if reanchored := c.lastWsActivity.Load(); reanchored > time.Now().Unix() {
+		t.Fatalf("expected lastWsActivity re-anchored out of the future, got %d", reanchored)
+	}
+
+	// Half-open connected socket (no pong received after re-anchoring) trips the 45s silence check.
+	c.lastWsActivity.Store(time.Now().Add(-50 * time.Second).Unix())
+
+	err = c.doCheckAlive(t.Context())
+	if err == nil || !strings.Contains(err.Error(), "websocket silent") {
+		t.Fatalf("expected websocket silent error after aging past 45s without pong, got %v", err)
+	}
+
+	if httpPingCalls.Load() != 1 {
+		t.Fatalf("expected 1 fallback HTTP GetPing call for silent socket, got %d", httpPingCalls.Load())
+	}
+
+	// Disconnected socket on a backward clock jump falls through to HTTP GetPing and returns error.
+	c.wsMu.Lock()
+	c.WsConnected = false
+	c.wsMu.Unlock()
+	c.lastWsActivity.Store(futureUnix)
+
+	err = c.doCheckAlive(t.Context())
 	if err == nil {
-		t.Fatal("expected doCheckAlive to attempt ping on backward clock jump instead of returning nil")
+		t.Fatal("expected doCheckAlive to fail when WS is disconnected during backward clock jump")
+	}
+
+	if httpPingCalls.Load() != 2 {
+		t.Fatalf("expected 2 fallback HTTP GetPing calls total, got %d", httpPingCalls.Load())
 	}
 }
 

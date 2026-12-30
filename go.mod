@@ -9,15 +9,15 @@ require (
 	github.com/gorilla/websocket v1.5.3
 	github.com/hashicorp/golang-lru/v2 v2.0.7
 	github.com/kenshaw/emoji v0.6.2
-	github.com/matterbridge/googlechatclient v0.0.0-20261230052644-ab24a7eb14a5
+	github.com/matterbridge/googlechatclient v0.0.0-20261230191817-cb466815a2a7
 	github.com/matterbridge/logrus-prefixed-formatter v0.5.3-0.20200523233437-d971309a77ba
 	github.com/matterbridge/matrixclient v0.0.0-20261230100442-8884e70fc873
-	github.com/matterbridge/matterclient v0.0.0-20261230035239-b27911549791
-	github.com/matterbridge/msteamsclient v0.0.0-20261229190255-55d1798305a9
+	github.com/matterbridge/matterclient v0.0.0-20261230174927-883e2f4db365
+	github.com/matterbridge/msteamsclient v0.0.0-20261230181528-27d6ec4dd15f
 	github.com/matterbridge/rocketchatclient v0.0.0-20261230035532-69fa6b92bbf2
-	github.com/matterbridge/signalclient v0.0.0-20261230100425-ffe2e4d79479
-	github.com/matterbridge/slackclient v0.0.0-20261229190257-f3b75e65279d
-	github.com/matterbridge/whatsappclient v0.0.0-20261230100409-88eb9f0e6b88
+	github.com/matterbridge/signalclient v0.0.0-20261230145036-39d71e5781cd
+	github.com/matterbridge/slackclient v0.0.0-20261230180255-1cffe0e1b681
+	github.com/matterbridge/whatsappclient v0.0.0-20261230185805-7479083fb37a
 	github.com/mattermost/mattermost/server/public v0.6.1
 	github.com/mattn/go-mastodon v0.0.13
 	github.com/sirupsen/logrus v1.10.2
