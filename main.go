@@ -110,7 +110,7 @@ func main() {
 	}
 
 	rc := cfg.Current()
-	if rc.Bind == "" && rc.TLSBind == "" {
+	if strings.TrimSpace(rc.Bind) == "" && strings.TrimSpace(rc.TLSBind) == "" {
 		cfg.Close()
 		logger.Fatal("no IRC listener configured (both Bind and TLSBind are empty)")
 	}
@@ -188,24 +188,24 @@ func bindIRCListeners(rc *config.RuntimeConfig) (net.Listener, func(), net.Liste
 	var (
 		tlsSocket        net.Listener
 		closeTLSReloader func()
-		stdSocket        net.Listener
 	)
 
-	if rc.TLSBind != "" {
+	if strings.TrimSpace(rc.TLSBind) != "" {
 		tlsSocket, closeTLSReloader = tlsbind()
 	}
 
-	if rc.Bind == "" {
+	bind := strings.TrimSpace(rc.Bind)
+	if bind == "" {
 		return tlsSocket, closeTLSReloader, nil
 	}
 
 	// Backwards compatible: Bind standard socket synchronously (if configured)
 	network := "tcp"
-	if strings.ContainsRune(rc.Bind, os.PathSeparator) {
+	if strings.ContainsRune(bind, os.PathSeparator) {
 		network = "unix"
 	}
 
-	stdSocket, err := net.Listen(network, rc.Bind)
+	stdSocket, err := net.Listen(network, bind)
 	if err != nil {
 		closeListeners(tlsSocket)
 
@@ -265,6 +265,20 @@ func cleanDBPath(path string) string {
 	return filepath.Clean(trimmed)
 }
 
+func dbPathKey(path string) string {
+	cleaned := cleanDBPath(path)
+	if cleaned == "" {
+		return ""
+	}
+
+	abs, err := filepath.Abs(cleaned)
+	if err != nil {
+		return cleaned
+	}
+
+	return abs
+}
+
 func openProtoDBs(rc *config.RuntimeConfig, defaultFile string) (map[string]*bolt.DB, map[string]*bolt.DB, map[string]string, error) {
 	protoFiles := resolveProtoDBFiles(rc, defaultFile)
 	openedDBs := make(map[string]*bolt.DB)
@@ -276,7 +290,9 @@ func openProtoDBs(rc *config.RuntimeConfig, defaultFile string) (map[string]*bol
 			continue
 		}
 
-		db, exists := openedDBs[filePath]
+		key := dbPathKey(filePath)
+
+		db, exists := openedDBs[key]
 		if !exists {
 			var openErr error
 
@@ -289,7 +305,7 @@ func openProtoDBs(rc *config.RuntimeConfig, defaultFile string) (map[string]*bol
 				return nil, nil, nil, fmt.Errorf("failed to open database %s (%s): %w", filePath, proto, openErr)
 			}
 
-			openedDBs[filePath] = db
+			openedDBs[key] = db
 		}
 
 		protoDBs[proto] = db
@@ -303,7 +319,7 @@ func openProtoDBs(rc *config.RuntimeConfig, defaultFile string) (map[string]*bol
 		}
 
 		if path := boundFiles[proto]; path != "" {
-			protoDBs[proto] = openedDBs[path]
+			protoDBs[proto] = openedDBs[dbPathKey(path)]
 		} else {
 			protoDBs[proto] = nil
 		}
@@ -350,7 +366,7 @@ func resolveBoundProtoDBPaths(rc *config.RuntimeConfig, openedFiles map[string]s
 	for proto, rawPath := range openedFiles {
 		path := cleanDBPath(rawPath)
 		if path != "" {
-			openedPaths[path] = struct{}{}
+			openedPaths[dbPathKey(path)] = struct{}{}
 			bound[proto] = path
 		}
 	}
@@ -361,7 +377,7 @@ func resolveBoundProtoDBPaths(rc *config.RuntimeConfig, openedFiles map[string]s
 		}
 
 		target := cleanDBPath(rc.EffectiveLastViewedSaveFile(proto, defaultFile))
-		if _, alreadyOpen := openedPaths[target]; alreadyOpen {
+		if _, alreadyOpen := openedPaths[dbPathKey(target)]; alreadyOpen {
 			bound[proto] = target
 		}
 	}
@@ -373,14 +389,17 @@ func setupDBReloadHook(cfg *config.Config, openedFiles map[string]string) func()
 	type dbWatcher struct {
 		name        string
 		startupPath string
+		startupKey  string
 		lastWarned  atomic.Value
 	}
 
 	watchers := make([]*dbWatcher, 0, len(dbProtocols))
 	for _, proto := range dbProtocols {
+		startupPath := cleanDBPath(openedFiles[proto])
 		w := &dbWatcher{
 			name:        proto,
-			startupPath: cleanDBPath(openedFiles[proto]),
+			startupPath: startupPath,
+			startupKey:  dbPathKey(startupPath),
 		}
 		w.lastWarned.Store("")
 		watchers = append(watchers, w)
@@ -395,13 +414,15 @@ func setupDBReloadHook(cfg *config.Config, openedFiles map[string]string) func()
 			}
 
 			next := cleanDBPath(newRC.EffectiveLastViewedSaveFile(w.name, config.DefaultLastViewedSaveFile))
-			if next == w.startupPath {
+			nextKey := dbPathKey(next)
+
+			if nextKey == w.startupKey {
 				w.lastWarned.Store("")
 
 				continue
 			}
 
-			if prev, _ := w.lastWarned.Swap(next).(string); prev == next {
+			if prev, _ := w.lastWarned.Swap(nextKey).(string); prev == nextKey {
 				continue
 			}
 
@@ -683,7 +704,7 @@ func (p *profilingController) apply(rc *config.RuntimeConfig) {
 	}
 
 	// Get the bind address, fallback to localhost if empty
-	bindAddr := rc.ProfilingBind
+	bindAddr := strings.TrimSpace(rc.ProfilingBind)
 	if bindAddr == "" {
 		bindAddr = "127.0.0.1:6060"
 	}
@@ -925,7 +946,7 @@ func tlsbind() (net.Listener, func()) {
 		GetCertificate: kpr.GetCertificateFunc(),
 	}
 
-	listenerTLS, err := tls.Listen("tcp", rc.TLSBind, &tlsConfig)
+	listenerTLS, err := tls.Listen("tcp", strings.TrimSpace(rc.TLSBind), &tlsConfig)
 	if err != nil {
 		kpr.Close()
 		logger.Fatal(err)

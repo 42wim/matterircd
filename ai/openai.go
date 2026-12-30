@@ -18,7 +18,7 @@ func RequiresOpenAIToken(baseURL string) bool {
 		return false
 	}
 
-	switch strings.ToLower(u.Hostname()) {
+	switch strings.TrimSuffix(strings.ToLower(u.Hostname()), ".") {
 	case "api.deepseek.com", "api.meta.ai", "api.openai.com", "api.x.ai", "inference.hetzner.com":
 		return true
 	default:

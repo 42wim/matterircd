@@ -1312,6 +1312,7 @@ func TestRequiresOpenAIToken(t *testing.T) {
 	}{
 		{"https://api.openai.com/v1", true},
 		{"https://API.OPENAI.COM:443/v1", true},
+		{"https://api.openai.com./v1", true},
 		{"https://api.deepseek.com/v1", true},
 		{"https://api.x.ai/v1", true},
 		{"https://api.meta.ai/v1", true},

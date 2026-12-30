@@ -587,14 +587,24 @@ func TestResolveTLSPaths(t *testing.T) {
 }
 
 func TestOpenProtoDBsCanonicalizesEquivalentPathsAndCleansUpOnError(t *testing.T) {
-	setTestMainLogger(t)
+	prevLogger := logger
+	buf := &syncBuffer{}
+	l := logrus.New()
+	l.SetFormatter(&logrus.TextFormatter{DisableQuote: true})
+	l.SetOutput(buf)
+	logger = logrus.NewEntry(l)
+
+	t.Cleanup(func() { logger = prevLogger })
 
 	dir := t.TempDir()
+	t.Chdir(dir)
+
 	basePath := filepath.Join(dir, "shared.db")
-	messyPath := filepath.Join(dir, ".", "sub", "..", "shared.db")
+	messyPath := "  " + filepath.FromSlash(filepath.ToSlash(dir)+"/./sub/../shared.db") + "  "
+	assert.NotEqual(t, basePath, messyPath)
 
 	cfgPath := filepath.Join(dir, "equiv.toml")
-	toml := "[bridge]\nDisable = true\n\n[mattermost]\nDisable = false\nLastViewedSaveFile = \"" + basePath + "\"\n\n[matrix]\nDisable = false\nLastViewedSaveFile = \"" + messyPath + "\"\n"
+	toml := "[bridge]\nDisable = true\n\n[mattermost]\nDisable = false\nLastViewedSaveFile = \"shared.db\"\n\n[matrix]\nDisable = false\nLastViewedSaveFile = \"" + messyPath + "\"\n\n[slack]\nDisable = false\nLastViewedSaveFile = \"" + basePath + "\"\n"
 
 	err := os.WriteFile(cfgPath, []byte(toml), 0o600)
 	if err != nil {
@@ -620,7 +630,26 @@ func TestOpenProtoDBsCanonicalizesEquivalentPathsAndCleansUpOnError(t *testing.T
 
 	assert.Len(t, opened, 1)
 	assert.Equal(t, protoDBs["mattermost"], protoDBs["matrix"])
+	assert.Equal(t, protoDBs["mattermost"], protoDBs["slack"])
 	assert.Equal(t, basePath, bound["matrix"])
+
+	// Reloading mattermost from relative "shared.db" to equivalent absolute path must not warn.
+	stopDBReload := setupDBReloadHook(testCfg, bound)
+	defer stopDBReload()
+
+	reloadedTOML := "[bridge]\nDisable = true\n\n[mattermost]\nDisable = false\nLastViewedSaveFile = \"" + basePath + "\"\n\n[matrix]\nDisable = false\nLastViewedSaveFile = \"shared.db\"\n\n[slack]\nDisable = false\nLastViewedSaveFile = \"" + basePath + "\"\n"
+
+	err = os.WriteFile(cfgPath, []byte(reloadedTOML), 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	err = testCfg.Reload()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	assert.Empty(t, buf.String())
 
 	// Error opening a second DB closes already-opened handles and returns an error.
 	missingDirDB := filepath.Join(dir, "no-such-dir", "slack.db")
@@ -855,4 +884,71 @@ func TestSetupLogReloadHookDeduplicatesUnchangedLevel(t *testing.T) {
 	}
 
 	assert.Equal(t, 1, strings.Count(buf.String(), "enabling trace"))
+}
+
+func TestDrainActiveConnectionsClosesLiveIRCSession(t *testing.T) {
+	setTestMainLogger(t)
+	irckit.SetLogger(logger)
+
+	cfgPath := filepath.Join(t.TempDir(), "matterircd.toml")
+
+	err := os.WriteFile(cfgPath, []byte("debug = false\n"), 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	testCfg, err := config.Load(cfgPath, pflag.NewFlagSet("test-live-drain", pflag.ContinueOnError))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Cleanup(testCfg.Close)
+
+	tracker := newConnTracker()
+
+	clientConn, serverConn := net.Pipe()
+	defer clientConn.Close()
+
+	connected := make(chan error, 1)
+
+	ok := tracker.startConn(serverConn, func(c net.Conn) {
+		srv := irckit.ServerConfig{Name: "matterircd-test", Version: "test"}.Server()
+
+		user := irckit.NewUserBridge(c, srv, testCfg, nil)
+		connected <- srv.Connect(user)
+	})
+	assert.True(t, ok)
+
+	// Drain server output while performing minimal IRC registration.
+	clientDone := make(chan struct{})
+
+	go func() {
+		defer close(clientDone)
+
+		_, _ = io.Copy(io.Discard, clientConn)
+	}()
+
+	_, err = clientConn.Write([]byte("NICK alice\r\nUSER alice 0 * :Alice\r\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	select {
+	case err = <-connected:
+		if err != nil {
+			t.Fatalf("Connect() failed: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for IRC session Connect()")
+	}
+
+	// drainActiveConnections must close the live socket and wait for s.handle(u) teardown.
+	drainActiveConnections(tracker, 5*time.Second)
+
+	<-clientDone
+
+	waitCtx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+
+	assert.NoError(t, irckit.WaitActiveSessions(waitCtx))
 }
