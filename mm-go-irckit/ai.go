@@ -416,8 +416,8 @@ func parseSummarizeLimit(extraArgs []string, defaultLimit, maxLimit int) (summar
 			continue
 		}
 
-		// Try parsing as a time duration (e.g. 24h, 30m)
-		d, err := time.ParseDuration(arg)
+		// Try parsing as a time duration (e.g. 24h, 30m, 7d, 2w)
+		d, err := utils.ParseDuration(arg)
 		if err == nil {
 			if hasLimit {
 				return summarizeQuery{}, errors.New("limit or duration specified more than once")

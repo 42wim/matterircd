@@ -607,3 +607,49 @@ func TestSummarizeHelpUnknownProviderModelIsolationAndGeminiFallback(t *testing.
 		}
 	})
 }
+
+func TestParseSummarizeLimitSupportsDayAndWeekDurations(t *testing.T) {
+	t.Parallel()
+
+	before := time.Now()
+
+	q7d, err := parseSummarizeLimit([]string{"7d"}, 50, 200)
+	if err != nil {
+		t.Fatalf("parseSummarizeLimit(7d) unexpected error: %v", err)
+	}
+
+	if q7d.Count != 0 || q7d.Since <= 0 {
+		t.Fatalf("expected duration query for 7d, got %+v", q7d)
+	}
+
+	delta7d := before.Sub(time.UnixMilli(q7d.Since))
+	if delta7d < 7*24*time.Hour-time.Minute || delta7d > 7*24*time.Hour+time.Minute {
+		t.Fatalf("7d delta = %v, want ~168h", delta7d)
+	}
+
+	q2w, err := parseSummarizeLimit([]string{"2w"}, 50, 200)
+	if err != nil {
+		t.Fatalf("parseSummarizeLimit(2w) unexpected error: %v", err)
+	}
+
+	delta2w := before.Sub(time.UnixMilli(q2w.Since))
+	if delta2w < 14*24*time.Hour-time.Minute || delta2w > 14*24*time.Hour+time.Minute {
+		t.Fatalf("2w delta = %v, want ~336h", delta2w)
+	}
+
+	// Values above maxSummarizeDuration (30d) clamp cleanly.
+	q90d, err := parseSummarizeLimit([]string{"90d"}, 50, 200)
+	if err != nil {
+		t.Fatalf("parseSummarizeLimit(90d) unexpected error: %v", err)
+	}
+
+	delta90d := before.Sub(time.UnixMilli(q90d.Since))
+	if delta90d < maxSummarizeDuration-time.Minute || delta90d > maxSummarizeDuration+time.Minute {
+		t.Fatalf("90d clamped delta = %v, want ~%v", delta90d, maxSummarizeDuration)
+	}
+
+	_, err = parseSummarizeLimit([]string{"-2d"}, 50, 200)
+	if err == nil {
+		t.Fatal("expected error for negative day duration")
+	}
+}

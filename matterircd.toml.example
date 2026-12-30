@@ -401,12 +401,13 @@ gops = false
 # Exclude channels from replaying history on connect. (default [])
 #ReplayExclude = ["some-channel"]
 # Maximum amount of channel history to fetch/replay on startup.
+# Supports Go duration units plus "d" (days) and "w" (weeks) (e.g. "90d", "4w", "744h").
 # Limits the massive scrollback if a channel is very old. (default "744h" / 31 days)
 #MaxReplayDuration = "744h"
 # Enable EXPERIMENTAL "lazy-join" to only join channels active within LazyJoinDuration.
 # This helps speed up initial startup and reduces channel clutter in your IRC client. (default false)
 #EnableLazyJoin = false
-# If EnableLazyJoin=true, channels without activity within this duration are skipped. (default "504h" / 21 days)
+# If EnableLazyJoin=true, channels without activity within this duration are skipped. (default "504h" / 21 days / "3w")
 #LazyJoinDuration = "504h"
 # Channels that are always joined even when EnableLazyJoin=true. (default [])
 #LazyJoinExclude = ["#some-channel"]

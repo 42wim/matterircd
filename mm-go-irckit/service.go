@@ -931,7 +931,7 @@ func ensureReplayChannelJoined(ctx context.Context, u *User, br bridge.Bridger, 
 }
 
 func parseReplayDurationArg(durArg string, maxReplay time.Duration) (int64, string, bool) {
-	d, err := time.ParseDuration(durArg)
+	d, err := utils.ParseDuration(durArg)
 	if err != nil || d <= 0 {
 		return 0, "", false
 	}

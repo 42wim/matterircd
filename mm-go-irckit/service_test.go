@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"testing"
+	"time"
 
 	bolt "go.etcd.io/bbolt"
 
@@ -848,4 +849,35 @@ func TestServicePingTransportsAndErrors(t *testing.T) {
 	// Invalid arg / help prints usage.
 	ping(u, svcUser, []string{"help"}, serviceMattermost)
 	assert.Contains(t, rc.take(), "usage: PING [http|ws]")
+}
+
+func TestParseReplayDurationArgSupportsDayAndWeekUnits(t *testing.T) {
+	before := time.Now()
+	maxReplay := 31 * 24 * time.Hour
+
+	since7d, reason7d, ok := parseReplayDurationArg("7d", maxReplay)
+	assert.True(t, ok)
+	assert.Equal(t, "user requested: 7d", reason7d)
+
+	delta7d := before.Sub(time.UnixMilli(since7d))
+	assert.InDelta(t, float64(7*24*time.Hour), float64(delta7d), float64(time.Minute))
+
+	since2w, _, ok := parseReplayDurationArg("2w", maxReplay)
+	assert.True(t, ok)
+
+	delta2w := before.Sub(time.UnixMilli(since2w))
+	assert.InDelta(t, float64(14*24*time.Hour), float64(delta2w), float64(time.Minute))
+
+	// Exceeding maxReplay clamps to maxReplay.
+	since90d, _, ok := parseReplayDurationArg("90d", maxReplay)
+	assert.True(t, ok)
+
+	delta90d := before.Sub(time.UnixMilli(since90d))
+	assert.InDelta(t, float64(maxReplay), float64(delta90d), float64(time.Minute))
+
+	_, _, ok = parseReplayDurationArg("-3d", maxReplay)
+	assert.False(t, ok)
+
+	_, _, ok = parseReplayDurationArg("0d", maxReplay)
+	assert.False(t, ok)
 }

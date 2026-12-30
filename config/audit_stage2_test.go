@@ -314,9 +314,11 @@ func TestConfigValidationAndLastGoodPreservation(t *testing.T) {
 		name string
 		toml string
 	}{
-		{name: "invalid duration unit", toml: "[mattermost]\nMaxReplayDuration = \"30d\"\n"},
+		{name: "invalid duration unit", toml: "[mattermost]\nMaxReplayDuration = \"30x\"\n"},
 		{name: "invalid duration typo", toml: "AwayCooldown = \"20min\"\n"},
 		{name: "negative duration", toml: "[bridge]\nLazyJoinDuration = \"-1h\"\n"},
+		{name: "negative day duration", toml: "[slack]\nMaxReplayDuration = \"-7d\"\n"},
+		{name: "overflow day duration", toml: "[slack]\nMaxReplayDuration = \"200000d\"\n"},
 		{name: "negative handshake timeout", toml: "HandshakeTimeout = -1\n"},
 		{name: "negative client timeout", toml: "ClientTimeout = -5\n"},
 		{name: "negative ai default post limit", toml: "[ai]\nDefaultPostLimit = -1\n"},
@@ -348,8 +350,8 @@ func TestConfigValidationAndLastGoodPreservation(t *testing.T) {
 		})
 	}
 
-	// Whitespace-padded duration and integer strings parse identically in validation and RuntimeConfig.
-	writeTestFile(t, cfgPath, "AwayCooldown = \" 5m \"\nHandshakeTimeout = \" 15 \"\n\n[mattermost]\nMaxReplayDuration = \" 24h \"\n")
+	// Whitespace-padded duration (including d/w units) and integer strings parse identically in validation and RuntimeConfig.
+	writeTestFile(t, cfgPath, "AwayCooldown = \" 5m \"\nHandshakeTimeout = \" 15 \"\n\n[mattermost]\nMaxReplayDuration = \" 24h \"\n\n[slack]\nMaxReplayDuration = \" 90d \"\nLazyJoinDuration = \"2w\"\n\n[media]\nTTL = \"7d\"\n")
 
 	err := cfg.Reload()
 	if err != nil {
@@ -359,6 +361,9 @@ func TestConfigValidationAndLastGoodPreservation(t *testing.T) {
 	assert.Equal(t, 5*time.Minute, cfg.Current().AwayCooldown)
 	assert.Equal(t, 15, cfg.Current().HandshakeTimeout)
 	assert.Equal(t, 24*time.Hour, cfg.Mattermost().MaxReplayDuration)
+	assert.Equal(t, 90*24*time.Hour, cfg.Slack().MaxReplayDuration)
+	assert.Equal(t, 14*24*time.Hour, cfg.Slack().LazyJoinDuration)
+	assert.Equal(t, 7*24*time.Hour, cfg.Media().TTL)
 
 	// Overflowing numeric durations and integers are rejected cleanly.
 	_, err = parseConfigDuration("AwayCooldown", uint64(math.MaxUint64))
