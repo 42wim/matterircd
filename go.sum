@@ -142,12 +142,12 @@ github.com/matterbridge/logrus-prefixed-formatter v0.5.3-0.20200523233437-d97130
 github.com/matterbridge/logrus-prefixed-formatter v0.5.3-0.20200523233437-d971309a77ba/go.mod h1:iXGEotOvwI1R1SjLxRc+BF5rUORTMtE0iMZBT2lxqAU=
 github.com/matterbridge/matrixclient v0.0.0-20261227234935-5c1eb4ec4230 h1:qp/y7p/BiipSmxcKIECPDhBGMPj3yu5mYC+KzgoS+ag=
 github.com/matterbridge/matrixclient v0.0.0-20261227234935-5c1eb4ec4230/go.mod h1:kJOK0m7Xfm9T6QD0wAdXytSNS6Vn5M1QQd5sXOqITL8=
-github.com/matterbridge/matterclient v0.0.0-20261229095553-85e1defa9f57 h1:A504kEutL2jzLponKoAslpZxY4S+AX2Lju3USW0ZUXM=
-github.com/matterbridge/matterclient v0.0.0-20261229095553-85e1defa9f57/go.mod h1:PH3+0FUw/evqiKRISB40xJA3nmJn2ZXaq0YTTcRJFUI=
+github.com/matterbridge/matterclient v0.0.0-20261230030433-90bed0d7211d h1:3QZ6B2ZAdU+fvCfvOi3e09jVIcRz4cdYiBB+K6kL+Cc=
+github.com/matterbridge/matterclient v0.0.0-20261230030433-90bed0d7211d/go.mod h1:PH3+0FUw/evqiKRISB40xJA3nmJn2ZXaq0YTTcRJFUI=
 github.com/matterbridge/msteamsclient v0.0.0-20261229030620-569263463868 h1:JC0ntO8K/sK6nEQWT4kEtiwu99B9zhtBOMurTP1uRi0=
 github.com/matterbridge/msteamsclient v0.0.0-20261229030620-569263463868/go.mod h1:rTIEKuZbzhK6YlO+ek9iqgMdfhPOu42DE2rFTcDZ1qk=
-github.com/matterbridge/rocketchatclient v0.0.0-20261228191419-88128b572455 h1:54EaiS87jciFg8LihJpbJFnKa+jgwAxaZFkAoFibH9M=
-github.com/matterbridge/rocketchatclient v0.0.0-20261228191419-88128b572455/go.mod h1:NyoYE4L4YsLI5l1HMDrQ7xThK3aZq8LcMknUj2YLW0M=
+github.com/matterbridge/rocketchatclient v0.0.0-20261230030439-7c32392fc37d h1:EMt8HtLZM6xYfen9pz+LOmmxNiVSO8yBxfD5Mtsltps=
+github.com/matterbridge/rocketchatclient v0.0.0-20261230030439-7c32392fc37d/go.mod h1:NyoYE4L4YsLI5l1HMDrQ7xThK3aZq8LcMknUj2YLW0M=
 github.com/matterbridge/signalclient v0.0.0-20261228050524-4898b9cd2d6d h1:XP0qIy0O2rSogXDxM+P2DOLHWU6i9zO0ZqejcpU9OgI=
 github.com/matterbridge/signalclient v0.0.0-20261228050524-4898b9cd2d6d/go.mod h1:KVPDZbD77Q4zAXGBgDMGItecbQsnPUIT5fqdz7PU5lw=
 github.com/matterbridge/slackclient v0.0.0-20261228033235-cf4449906561 h1:3xJk4cGyFVbCH1ZR0ZkmD116WMwdXjKqWfXnCBwSq6U=
