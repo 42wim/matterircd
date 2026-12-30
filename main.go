@@ -729,6 +729,12 @@ func setupSignalHandling(cfg *config.Config) func() {
 			case <-stopCh:
 				return
 			case <-sighupChan:
+				select {
+				case <-stopCh:
+					return
+				default:
+				}
+
 				logger.Info("received SIGHUP signal, triggering config reload...")
 
 				err := cfg.Reload()
@@ -759,12 +765,12 @@ func resolveTLSPaths(rc *config.RuntimeConfig) (string, string) {
 	certPath := filepath.Join(tlsDir, "cert.pem")
 	keyPath := filepath.Join(tlsDir, "key.pem")
 
-	if rc.TLSCert != "" {
-		certPath = rc.TLSCert
+	if cert := strings.TrimSpace(rc.TLSCert); cert != "" {
+		certPath = cert
 	}
 
-	if rc.TLSKey != "" {
-		keyPath = rc.TLSKey
+	if key := strings.TrimSpace(rc.TLSKey); key != "" {
+		keyPath = key
 	}
 
 	return certPath, keyPath

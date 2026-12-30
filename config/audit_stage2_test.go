@@ -2,6 +2,7 @@ package config
 
 import (
 	goflag "flag"
+	"math"
 	"os"
 	"path/filepath"
 	"sync/atomic"
@@ -197,7 +198,10 @@ func TestLoadMissingConfigDanglingSymlinkAndEnvInclude(t *testing.T) {
 	assert.True(t, cfg.AI().Enabled)
 	assert.Equal(t, "openai", cfg.AI().Provider)
 
-	// Empty cfgfile ("") also loads defaults and env IncludeConfig cleanly.
+	// Empty cfgfile ("") also loads defaults and env IncludeConfig cleanly,
+	// and Reload() drops keys removed from the included file.
+	writeTestFile(t, incPath, "[ai]\nEnabled = true\nOpenRouterToken = \"k1\"\n")
+
 	emptyCfg, err := Load("", nil)
 	if err != nil {
 		t.Fatal(err)
@@ -206,6 +210,16 @@ func TestLoadMissingConfigDanglingSymlinkAndEnvInclude(t *testing.T) {
 	t.Cleanup(emptyCfg.Close)
 
 	assert.True(t, emptyCfg.AI().Enabled)
+	assert.Equal(t, "k1", emptyCfg.AI().OpenRouterToken)
+
+	writeTestFile(t, incPath, "[ai]\nEnabled = true\n")
+
+	err = emptyCfg.Reload()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	assert.Empty(t, emptyCfg.AI().OpenRouterToken)
 }
 
 func TestAIEnvAndSnakeCaseIncludePrecedenceAndPaths(t *testing.T) {
@@ -270,6 +284,26 @@ IncludeConfig = "media-override.toml"
 	assert.Equal(t, "from-env-anthropic", envCfg.AI().ClaudeToken)
 	assert.Equal(t, "https://env.example.com/v1", envCfg.AI().URL)
 	assert.Equal(t, 15, envCfg.AI().DefaultPostLimit)
+
+	// Explicit empty "" and 0 overrides in IncludeConfig clear snake_case keys set in main TOML.
+	clearInc := filepath.Join(dir, "ai-clear.toml")
+	writeTestFile(t, clearInc, "claude_token = \"\"\ndefault_post_limit = 0\n")
+
+	clearMain := filepath.Join(dir, "clear-main.toml")
+	writeTestFile(t, clearMain, "[ai]\nclaude_token = \"old-secret\"\ndefault_post_limit = 50\ninclude_config = \"ai-clear.toml\"\n")
+
+	t.Setenv("MATTERIRCD_AI_ANTHROPIC_TOKEN", "")
+	t.Setenv("MATTERIRCD_AI_DEFAULT_POST_LIMIT", "")
+
+	clearCfg, err := Load(clearMain, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Cleanup(clearCfg.Close)
+
+	assert.Empty(t, clearCfg.AI().ClaudeToken)
+	assert.Equal(t, 0, clearCfg.AI().DefaultPostLimit)
 }
 
 func TestConfigValidationAndLastGoodPreservation(t *testing.T) {
@@ -290,6 +324,13 @@ func TestConfigValidationAndLastGoodPreservation(t *testing.T) {
 		{name: "media base url missing scheme", toml: "[media]\nBaseURL = \"media.example.com\"\n"},
 		{name: "media base url bad scheme", toml: "[media]\nBaseURL = \"javascript:alert(1)\"\n"},
 		{name: "media base url missing host", toml: "[media]\nBaseURL = \"https://\"\n"},
+		{name: "media base url port-only empty host", toml: "[media]\nBaseURL = \"https://:8080\"\n"},
+		{name: "media base url with query", toml: "[media]\nBaseURL = \"https://media.example.com?x=1\"\n"},
+		{name: "media base url with fragment", toml: "[media]\nBaseURL = \"https://media.example.com#frag\"\n"},
+		{name: "non-integer handshake timeout string", toml: "HandshakeTimeout = \"10s\"\n"},
+		{name: "non-integer client timeout string", toml: "ClientTimeout = \"30s\"\n"},
+		{name: "non-integer ai post limit string", toml: "[ai]\nDefaultPostLimit = \"fifty\"\n"},
+		{name: "non-integer shared anti-idle interval", toml: "[mattermost]\nAntiIdleInterval = \"3m\"\n"},
 		{name: "non-string include_config entry", toml: "IncludeConfig = [123]\n"},
 		{name: "non-string include_config scalar", toml: "IncludeConfig = 42\n"},
 	}
@@ -305,6 +346,34 @@ func TestConfigValidationAndLastGoodPreservation(t *testing.T) {
 
 			assert.Equal(t, 12, cfg.Current().HandshakeTimeout, "failed reload must preserve last good RuntimeConfig")
 		})
+	}
+
+	// Whitespace-padded duration and integer strings parse identically in validation and RuntimeConfig.
+	writeTestFile(t, cfgPath, "AwayCooldown = \" 5m \"\nHandshakeTimeout = \" 15 \"\n\n[mattermost]\nMaxReplayDuration = \" 24h \"\n")
+
+	err := cfg.Reload()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	assert.Equal(t, 5*time.Minute, cfg.Current().AwayCooldown)
+	assert.Equal(t, 15, cfg.Current().HandshakeTimeout)
+	assert.Equal(t, 24*time.Hour, cfg.Mattermost().MaxReplayDuration)
+
+	// Overflowing numeric durations and integers are rejected cleanly.
+	_, err = parseConfigDuration("AwayCooldown", uint64(math.MaxUint64))
+	if err == nil {
+		t.Fatal("expected overflow error for uint64 MaxUint64 duration")
+	}
+
+	_, err = parseConfigDuration("AwayCooldown", float64(1e30))
+	if err == nil {
+		t.Fatal("expected overflow error for huge float64 duration")
+	}
+
+	_, err = parseConfigInt("HandshakeTimeout", float64(10.5))
+	if err == nil {
+		t.Fatal("expected error for non-integral float64 integer")
 	}
 }
 

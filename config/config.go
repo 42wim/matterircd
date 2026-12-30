@@ -558,10 +558,10 @@ func (c *Config) buildBridgeConfig(section string, msgFilterCache map[string]par
 	k := func(name string) string { return c.key(section, name) }
 
 	shortenThreadID := 0
-	if key, ok := c.resolveInheritedKey(section, "ShortenThreadID"); ok {
-		shortenThreadID = c.v.GetInt(key)
-	} else if c.v.IsSet("ShortenThreadID") {
-		shortenThreadID = c.v.GetInt("ShortenThreadID")
+	if key, ok := c.resolveInheritedKey(section, keyShortenThreadID); ok {
+		shortenThreadID = c.getInt(key)
+	} else if c.v.IsSet(keyShortenThreadID) {
+		shortenThreadID = c.getInt(keyShortenThreadID)
 	}
 
 	threadContextColor := "off"
@@ -622,6 +622,8 @@ const (
 	// DefaultLastViewedSaveFile is the built-in BoltDB filename used when
 	// LastViewedSaveFile is unset in configuration.
 	DefaultLastViewedSaveFile = "matterircd-lastsaved.db"
+
+	keyShortenThreadID = "ShortenThreadID"
 
 	sectionBridge     = "bridge"
 	sectionCommon     = "common"
@@ -705,29 +707,29 @@ func (c *Config) buildSharedConfig(section string) SharedConfig {
 
 		ShowMentions:            c.v.GetBool(k("ShowMentions")),
 		HighlightRepliedThreads: c.v.GetString(k("HighlightRepliedThreads")),
-		RepliedThreadsCacheSize: c.v.GetInt(k("RepliedThreadsCacheSize")),
+		RepliedThreadsCacheSize: c.getInt(k("RepliedThreadsCacheSize")),
 
 		DisableDefaultMentions: c.v.GetBool(k("DisableDefaultMentions")),
 
 		DisableAutoView:  disableAutoView,
 		AntiIdle:         c.resolveAntiIdle(section, disableAutoView),
-		AntiIdleInterval: c.v.GetInt(k("AntiIdleInterval")),
+		AntiIdleInterval: c.getInt(k("AntiIdleInterval")),
 		ReplayStrategy:   c.v.GetString(k("ReplayStrategy")),
 		EnableLazyJoin:   c.v.GetBool(k("EnableLazyJoin")),
 		LazyJoinExclude:  append([]string(nil), c.v.GetStringSlice(k("LazyJoinExclude"))...),
 		ReplayExclude:    append([]string(nil), c.v.GetStringSlice(k("ReplayExclude"))...),
 
-		JoinReplayDuration:        c.v.GetDuration(k("JoinReplayDuration")),
-		MaxReplayDuration:         c.v.GetDuration(k("MaxReplayDuration")),
-		LazyJoinDuration:          c.v.GetDuration(k("LazyJoinDuration")),
-		HeavySyncThreshold:        c.v.GetDuration(k("HeavySyncThreshold")),
-		DisconnectNoticeGrace:     c.v.GetDuration(k("DisconnectNoticeGrace")),
-		DefaultDMOfflineThreshold: c.v.GetDuration(k("DefaultDMOfflineThreshold")),
+		JoinReplayDuration:        c.getDuration(k("JoinReplayDuration")),
+		MaxReplayDuration:         c.getDuration(k("MaxReplayDuration")),
+		LazyJoinDuration:          c.getDuration(k("LazyJoinDuration")),
+		HeavySyncThreshold:        c.getDuration(k("HeavySyncThreshold")),
+		DisconnectNoticeGrace:     c.getDuration(k("DisconnectNoticeGrace")),
+		DefaultDMOfflineThreshold: c.getDuration(k("DefaultDMOfflineThreshold")),
 
 		HideReplies:      c.v.GetBool(k("HideReplies")),
-		ShortenRepliesTo: c.v.GetInt(k("ShortenRepliesTo")),
+		ShortenRepliesTo: c.getInt(k("ShortenRepliesTo")),
 
-		MessageAttachmentShortFieldMaxLineLength: c.v.GetInt(k("MessageAttachmentShortFieldMaxLineLength")),
+		MessageAttachmentShortFieldMaxLineLength: c.getInt(k("MessageAttachmentShortFieldMaxLineLength")),
 		MessageAttachmentOmitFieldTitles:         c.v.GetBool(k("MessageAttachmentOmitFieldTitles")),
 
 		LastViewedSaveFile: expandHomePath(lastViewed),
@@ -776,7 +778,7 @@ func (c *Config) warnConfigOptions() {
 		return
 	}
 
-	for _, key := range [...]string{"ShortenThreadID", "ThreadContextColor", "HideThreadIDPrefix"} {
+	for _, key := range [...]string{keyShortenThreadID, "ThreadContextColor", "HideThreadIDPrefix"} {
 		if c.v.IsSet(key) {
 			l.Warnf("top-level %s is deprecated and will be removed in a future release; move it under [%s] (or [%s])", key, sectionBridge, sectionCommon)
 		}
@@ -897,8 +899,8 @@ func (rc *RuntimeConfig) protoConfigs(protocol string) (*BridgeConfig, *SharedCo
 
 func (c *Config) getFirstString(keys ...string) string {
 	for _, k := range keys {
-		if v := c.v.GetString(k); v != "" {
-			return v
+		if c.v.IsSet(k) {
+			return c.v.GetString(k)
 		}
 	}
 
@@ -907,8 +909,8 @@ func (c *Config) getFirstString(keys ...string) string {
 
 func (c *Config) getFirstInt(keys ...string) int {
 	for _, k := range keys {
-		if v := c.v.GetInt(k); v != 0 {
-			return v
+		if c.v.IsSet(k) {
+			return c.getInt(k)
 		}
 	}
 
@@ -1002,28 +1004,28 @@ func (c *Config) buildRuntimeCfg() *RuntimeConfig {
 			Gops:                     c.v.GetBool("gops"),
 			Profiling:                c.v.GetBool("profiling"),
 			ProfilingBind:            c.v.GetString("profilingbind"),
-			ProfilingSummaryInterval: c.v.GetDuration("ProfilingSummaryInterval"),
+			ProfilingSummaryInterval: c.getDuration("ProfilingSummaryInterval"),
 
 			TLSBind: c.v.GetString("tlsbind"),
 			TLSDir:  expandHomePath(c.v.GetString("tlsdir")),
 			TLSKey:  expandHomePath(c.v.GetString("tlskey")),
 			TLSCert: expandHomePath(c.v.GetString("tlscert")),
 
-			HandshakeTimeout: c.v.GetInt("HandshakeTimeout"),
-			ClientTimeout:    c.v.GetInt("ClientTimeout"),
+			HandshakeTimeout: c.getInt("HandshakeTimeout"),
+			ClientTimeout:    c.getInt("ClientTimeout"),
 
-			PasteBufferTimeout: c.v.GetInt("PasteBufferTimeout"),
+			PasteBufferTimeout: c.getInt("PasteBufferTimeout"),
 
 			HardLineSplit: c.v.GetBool("HardLineSplit"),
-			MaxLineLength: c.v.GetInt("MaxLineLength"),
+			MaxLineLength: c.getInt("MaxLineLength"),
 
 			EnableTyping:      c.v.GetBool("EnableTyping"),
 			DisableSendTyping: c.v.GetBool("DisableSendTyping"),
 			ServerTime:        c.v.GetBool("ServerTime"),
 
-			AwayCooldown:       c.v.GetDuration("AwayCooldown"),
+			AwayCooldown:       c.getDuration("AwayCooldown"),
 			SyncAwayStatus:     c.v.GetBool("SyncAwayStatus"),
-			ShortenThreadID:    c.v.GetInt("ShortenThreadID"),
+			ShortenThreadID:    c.getInt(keyShortenThreadID),
 			HideThreadIDPrefix: c.v.GetBool("HideThreadIDPrefix"),
 			ThreadContextColor: globalThreadContextColor,
 		},
@@ -1121,7 +1123,7 @@ func (c *Config) buildRuntimeCfg() *RuntimeConfig {
 			DefaultAccount:       c.v.GetString("signal.DefaultAccount"),
 			DeviceName:           c.v.GetString("signal.DeviceName"),
 			SendReadReceipts:     c.v.GetBool("signal.SendReadReceipts"),
-			HistoryMaxPerChannel: c.v.GetInt("signal.HistoryMaxPerChannel"),
+			HistoryMaxPerChannel: c.getInt("signal.HistoryMaxPerChannel"),
 		},
 
 		WhatsApp: WhatsAppConfig{
@@ -1133,7 +1135,7 @@ func (c *Config) buildRuntimeCfg() *RuntimeConfig {
 			DefaultAccount:       c.v.GetString("whatsapp.DefaultAccount"),
 			DeviceName:           c.v.GetString("whatsapp.DeviceName"),
 			SendReadReceipts:     c.v.GetBool("whatsapp.SendReadReceipts"),
-			HistoryMaxPerChannel: c.v.GetInt("whatsapp.HistoryMaxPerChannel"),
+			HistoryMaxPerChannel: c.getInt("whatsapp.HistoryMaxPerChannel"),
 		},
 
 		Mastodon: MastodonConfig{
@@ -1142,7 +1144,7 @@ func (c *Config) buildRuntimeCfg() *RuntimeConfig {
 
 			DefaultServer:         mdDefaultServer,
 			SkipTLSVerify:         c.v.GetBool("mastodon.SkipTLSVerify"),
-			DisconnectNoticeGrace: c.v.GetDuration(c.key(sectionMastodon, "DisconnectNoticeGrace")),
+			DisconnectNoticeGrace: c.getDuration(c.key(sectionMastodon, "DisconnectNoticeGrace")),
 
 			ClientID:     c.v.GetString("mastodon.clientid"),
 			ClientSecret: c.v.GetString("mastodon.clientsecret"),
@@ -1444,6 +1446,11 @@ func (c *Config) publishRuntimeConfig() error {
 		return err
 	}
 
+	err = c.validateRawInts()
+	if err != nil {
+		return err
+	}
+
 	c.warnConfigOptions()
 
 	runtimeCfg := c.buildRuntimeCfg()
@@ -1516,6 +1523,9 @@ func (c *Config) Reload() error {
 			c.reloadMu.Unlock()
 			return err
 		}
+	} else {
+		c.v.SetConfigType("toml")
+		_ = c.v.ReadConfig(strings.NewReader(""))
 	}
 
 	err := c.applyIncludeConfigs()
@@ -1807,31 +1817,87 @@ func unquoteString(s string) string {
 	return s
 }
 
-func parseConfigDurationString(key, raw string) error {
+func parseConfigDurationString(key, raw string) (time.Duration, error) {
 	s := strings.TrimSpace(raw)
 	if s == "" {
-		return nil
+		return 0, nil
 	}
 
 	n, err := strconv.ParseInt(s, 10, 64)
 	if err == nil {
 		if n < 0 {
-			return fmt.Errorf("%s must be non-negative (got %q)", key, raw)
+			return 0, fmt.Errorf("%s must be non-negative (got %q)", key, raw)
 		}
 
-		return nil
+		return time.Duration(n), nil
 	}
 
 	d, err := time.ParseDuration(s)
 	if err != nil {
-		return fmt.Errorf("invalid duration for %s=%q: %w", key, raw, err)
+		return 0, fmt.Errorf("invalid duration for %s=%q: %w", key, raw, err)
 	}
 
 	if d < 0 {
-		return fmt.Errorf("%s must be non-negative (got %q)", key, raw)
+		return 0, fmt.Errorf("%s must be non-negative (got %q)", key, raw)
 	}
 
-	return nil
+	return d, nil
+}
+
+func parseNonNegInt64(key string, v int64) (int64, error) {
+	if v < 0 {
+		return 0, fmt.Errorf("%s must be non-negative (got %d)", key, v)
+	}
+
+	return v, nil
+}
+
+func parseNonNegFloatDuration(key string, v float64) (time.Duration, error) {
+	if v < 0 || math.IsNaN(v) || math.IsInf(v, 0) || v >= float64(math.MaxInt64) {
+		return 0, fmt.Errorf("%s must be a non-negative duration (got %v)", key, v)
+	}
+
+	return time.Duration(v), nil
+}
+
+func parseConfigDuration(key string, raw any) (time.Duration, error) {
+	switch v := raw.(type) {
+	case nil:
+		return 0, nil
+	case time.Duration:
+		n, err := parseNonNegInt64(key, int64(v))
+
+		return time.Duration(n), err
+	case int:
+		n, err := parseNonNegInt64(key, int64(v))
+
+		return time.Duration(n), err
+	case int64:
+		n, err := parseNonNegInt64(key, v)
+
+		return time.Duration(n), err
+	case uint64:
+		if v > math.MaxInt64 {
+			return 0, fmt.Errorf("%s overflows duration (got %d)", key, v)
+		}
+
+		return time.Duration(v), nil
+	case float64:
+		return parseNonNegFloatDuration(key, v)
+	case string:
+		return parseConfigDurationString(key, v)
+	default:
+		return 0, fmt.Errorf("invalid duration type for %s=%v", key, raw)
+	}
+}
+
+func (c *Config) getDuration(key string) time.Duration {
+	d, err := parseConfigDuration(key, c.v.Get(key))
+	if err != nil {
+		return 0
+	}
+
+	return d
 }
 
 func (c *Config) checkDurationKey(key string) error {
@@ -1839,43 +1905,138 @@ func (c *Config) checkDurationKey(key string) error {
 		return nil
 	}
 
-	raw := c.v.Get(key)
-	if raw == nil {
-		return nil
+	_, err := parseConfigDuration(key, c.v.Get(key))
+
+	return err
+}
+
+func parseConfigIntString(key, raw string) (int, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return 0, nil
 	}
 
+	n, err := strconv.Atoi(s)
+	if err != nil {
+		return 0, fmt.Errorf("invalid integer for %s=%q: %w", key, raw, err)
+	}
+
+	if n < 0 {
+		return 0, fmt.Errorf("%s must be non-negative (got %q)", key, raw)
+	}
+
+	return n, nil
+}
+
+func parseNonNegFloatInt(key string, v float64) (int, error) {
+	if v < 0 || math.IsNaN(v) || math.IsInf(v, 0) || math.Trunc(v) != v || v >= float64(math.MaxInt) {
+		return 0, fmt.Errorf("%s must be a non-negative integer (got %v)", key, v)
+	}
+
+	return int(v), nil
+}
+
+func parseConfigInt(key string, raw any) (int, error) {
 	switch v := raw.(type) {
-	case time.Duration:
-		if v < 0 {
-			return fmt.Errorf("%s must be non-negative (got %s)", key, v)
-		}
-
-		return nil
+	case nil:
+		return 0, nil
 	case int:
-		if v < 0 {
-			return fmt.Errorf("%s must be non-negative (got %d)", key, v)
-		}
-
-		return nil
+		return v, validateNonNegativeInt(key, v)
 	case int64:
-		if v < 0 {
-			return fmt.Errorf("%s must be non-negative (got %d)", key, v)
+		if v < 0 || v > math.MaxInt {
+			return 0, fmt.Errorf("%s must be a non-negative integer (got %d)", key, v)
 		}
 
-		return nil
+		return int(v), nil
 	case uint64:
-		return nil
-	case float64:
-		if v < 0 || math.IsNaN(v) || math.IsInf(v, 0) {
-			return fmt.Errorf("%s must be a non-negative duration (got %v)", key, v)
+		if v > math.MaxInt {
+			return 0, fmt.Errorf("%s overflows integer (got %d)", key, v)
 		}
 
-		return nil
+		return int(v), nil
+	case float64:
+		return parseNonNegFloatInt(key, v)
 	case string:
-		return parseConfigDurationString(key, v)
+		return parseConfigIntString(key, v)
 	default:
-		return fmt.Errorf("invalid duration type for %s=%v", key, raw)
+		return 0, fmt.Errorf("invalid integer type for %s=%v", key, raw)
 	}
+}
+
+func (c *Config) getInt(key string) int {
+	n, err := parseConfigInt(key, c.v.Get(key))
+	if err != nil {
+		return 0
+	}
+
+	return n
+}
+
+func (c *Config) checkIntKey(key string) error {
+	if !c.v.IsSet(key) {
+		return nil
+	}
+
+	_, err := parseConfigInt(key, c.v.Get(key))
+
+	return err
+}
+
+func (c *Config) validateRawInts() error {
+	for _, key := range [...]string{
+		"HandshakeTimeout",
+		"ClientTimeout",
+		"PasteBufferTimeout",
+		"MaxLineLength",
+		keyShortenThreadID,
+		"ai.DefaultPostLimit",
+		"ai.default_post_limit",
+		"ai.MaxPostLimit",
+		"ai.max_post_limit",
+		"signal.HistoryMaxPerChannel",
+		"whatsapp.HistoryMaxPerChannel",
+	} {
+		err := c.checkIntKey(key)
+		if err != nil {
+			return err
+		}
+	}
+
+	sharedIntNames := [...]string{
+		"AntiIdleInterval",
+		"RepliedThreadsCacheSize",
+		"ShortenRepliesTo",
+		"MessageAttachmentShortFieldMaxLineLength",
+	}
+
+	sections := [...]string{
+		sectionCommon,
+		sectionBridge,
+		sectionMattermost,
+		sectionSlack,
+		sectionMatrix,
+		sectionMSTeams,
+		sectionGoogleChat,
+		sectionRocketChat,
+		sectionSignal,
+		sectionWhatsApp,
+	}
+
+	for _, sec := range sections {
+		err := c.checkIntKey(sec + ".ShortenThreadID")
+		if err != nil {
+			return err
+		}
+
+		for _, name := range sharedIntNames {
+			err := c.checkIntKey(sec + "." + name)
+			if err != nil {
+				return err
+			}
+		}
+	}
+
+	return c.checkIntKey(sectionMastodon + ".ShortenThreadID")
 }
 
 func (c *Config) validateRawDurations() error {
@@ -1981,7 +2142,7 @@ func validateGlobalAndAI(rc *RuntimeConfig) error {
 		{"ClientTimeout", rc.ClientTimeout},
 		{"PasteBufferTimeout", rc.PasteBufferTimeout},
 		{"MaxLineLength", rc.MaxLineLength},
-		{"ShortenThreadID", rc.ShortenThreadID},
+		{keyShortenThreadID, rc.ShortenThreadID},
 		{"ai.DefaultPostLimit", rc.AI.DefaultPostLimit},
 		{"ai.MaxPostLimit", rc.AI.MaxPostLimit},
 		{"signal.HistoryMaxPerChannel", rc.Signal.HistoryMaxPerChannel},
@@ -2026,8 +2187,9 @@ func validate(runtimeCfg *RuntimeConfig) error {
 
 	if runtimeCfg.Media.BaseURL != "" {
 		u, err := neturl.Parse(runtimeCfg.Media.BaseURL)
-		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-			return fmt.Errorf("media.BaseURL %q must be an http:// or https:// URL with a host", runtimeCfg.Media.BaseURL)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") ||
+			u.Hostname() == "" || u.RawQuery != "" || u.Fragment != "" {
+			return fmt.Errorf("media.BaseURL %q must be an http:// or https:// URL with a host and no query or fragment", runtimeCfg.Media.BaseURL)
 		}
 	}
 

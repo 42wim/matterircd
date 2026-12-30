@@ -508,9 +508,17 @@ func TestReloadHookNoPostStopResurrection(t *testing.T) {
 	ctrl.mu.Unlock()
 
 	// Media and gops reload hooks must not resurrect after their stop functions run.
+	prevLogger := logger
+	logBuf := &syncBuffer{}
+	l := logrus.New()
+	l.SetOutput(logBuf)
+	logger = logrus.NewEntry(l)
+
+	t.Cleanup(func() { logger = prevLogger })
+
 	cfgPath := filepath.Join(t.TempDir(), "matterircd.toml")
 
-	err := os.WriteFile(cfgPath, []byte("[media]\nEnabled = false\nBind = \"127.0.0.1:0\"\n"), 0o600)
+	err := os.WriteFile(cfgPath, []byte("gops = false\n[media]\nEnabled = false\nBind = \"127.0.0.1:0\"\n"), 0o600)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -526,8 +534,12 @@ func TestReloadHookNoPostStopResurrection(t *testing.T) {
 	stopMedia()
 	stopMedia() // idempotent
 
-	// Re-enabling media on disk and reloading must not re-start the stopped manager.
-	err = os.WriteFile(cfgPath, []byte("[media]\nEnabled = true\nBind = \"127.0.0.1:0\"\n"), 0o600)
+	stopGops := setupGopsReloadHook(testCfg)
+	stopGops()
+	stopGops() // idempotent
+
+	// Re-enabling media and gops on disk and reloading must not re-start stopped hooks.
+	err = os.WriteFile(cfgPath, []byte("gops = true\n[media]\nEnabled = true\nBind = \"127.0.0.1:0\"\n"), 0o600)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -536,6 +548,9 @@ func TestReloadHookNoPostStopResurrection(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+
+	assert.NotContains(t, logBuf.String(), "enabling gops agent")
+	assert.NotContains(t, logBuf.String(), "enabling media server")
 
 	stopSignals := setupSignalHandling(testCfg)
 	stopSignals()
@@ -556,8 +571,8 @@ func TestResolveTLSPaths(t *testing.T) {
 	cert, key = resolveTLSPaths(&config.RuntimeConfig{
 		GlobalConfig: config.GlobalConfig{
 			TLSDir:  "/etc/matterircd",
-			TLSCert: "/custom/fullchain.pem",
-			TLSKey:  "/custom/privkey.pem",
+			TLSCert: "  /custom/fullchain.pem  ",
+			TLSKey:  "  /custom/privkey.pem  ",
 		},
 	})
 	assert.Equal(t, "/custom/fullchain.pem", cert)
