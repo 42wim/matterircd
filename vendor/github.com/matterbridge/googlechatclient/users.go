@@ -135,6 +135,27 @@ func (c *Client) GetUserCount() int {
 	return len(c.Users.users)
 }
 
+// GetActiveUserCount returns the number of non-deleted cached user profiles
+// without allocating a snapshot slice.
+func (c *Client) GetActiveUserCount() int {
+	if c == nil || c.Users == nil {
+		return 0
+	}
+
+	c.Users.mu.RLock()
+	defer c.Users.mu.RUnlock()
+
+	count := 0
+
+	for _, u := range c.Users.users {
+		if u != nil && !u.Deleted {
+			count++
+		}
+	}
+
+	return count
+}
+
 // GetUserByEmail finds a cached user by case-insensitive email address.
 func (c *Client) GetUserByEmail(email string) *User {
 	target := strings.ToLower(strings.TrimSpace(email))

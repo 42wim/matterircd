@@ -191,6 +191,18 @@ func (c *Client) GetUsers() []*User {
 	return out
 }
 
+// GetUserCount returns the number of cached Signal users without copying.
+func (c *Client) GetUserCount() int {
+	if c == nil || c.Users == nil {
+		return 0
+	}
+
+	c.Users.mu.RLock()
+	defer c.Users.mu.RUnlock()
+
+	return len(c.Users.users)
+}
+
 func (c *Client) resolveACILocked(id string) string {
 	if _, ok := c.Users.users[id]; ok {
 		return id

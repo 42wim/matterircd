@@ -188,6 +188,14 @@ func (uc *UsersCache) All() []*User {
 	return out
 }
 
+// Count returns the number of cached users without copying.
+func (uc *UsersCache) Count() int {
+	uc.mu.RLock()
+	defer uc.mu.RUnlock()
+
+	return len(uc.users)
+}
+
 // GetGroup returns a copy of the cached group for groupID, or nil.
 func (uc *UsersCache) GetGroup(groupID string) *Group {
 	uc.mu.RLock()
@@ -291,6 +299,15 @@ func (c *Client) GetUsers() []*User {
 	}
 
 	return c.Users.All()
+}
+
+// GetUserCount returns the number of cached contacts without copying.
+func (c *Client) GetUserCount() int {
+	if c == nil || c.Users == nil {
+		return 0
+	}
+
+	return c.Users.Count()
 }
 
 // GetGroup returns the cached group for groupID.

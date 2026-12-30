@@ -657,3 +657,31 @@ func TestGetPresenceFreshGenGuardLeaderCancelAndErrorCooldown(t *testing.T) {
 		t.Fatalf("expected waiter retry after leader cancel, calls=%d", c2Calls.Load())
 	}
 }
+
+func TestGetUserCountZeroAlloc(t *testing.T) {
+	var nilClient *Client
+	if got := nilClient.GetUserCount(); got != 0 {
+		t.Fatalf("nil Client.GetUserCount() = %d, want 0", got)
+	}
+
+	if got := (&Client{}).GetUserCount(); got != 0 {
+		t.Fatalf("zero Client.GetUserCount() = %d, want 0", got)
+	}
+
+	c := New(Credentials{})
+	c.CacheUser(&User{JID: "15550100111@s.whatsapp.net", PushName: "Alice"})
+	c.CacheUser(&User{JID: "15550100222@s.whatsapp.net", PushName: "Bob"})
+
+	if got := c.GetUserCount(); got != 2 {
+		t.Fatalf("GetUserCount() = %d, want 2", got)
+	}
+
+	allocs := testing.AllocsPerRun(50, func() {
+		if c.GetUserCount() != 2 {
+			t.Fatal("unexpected user count")
+		}
+	})
+	if allocs != 0 {
+		t.Fatalf("expected 0 allocs/op from GetUserCount, got %v", allocs)
+	}
+}

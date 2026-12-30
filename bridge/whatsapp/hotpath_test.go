@@ -2208,3 +2208,16 @@ func TestWhatsAppResolvePostMetaGroupFallbackAndLocalDeleteTombstone(t *testing.
 	_, ok = w.resolvePostMeta(msgID)
 	assert.False(t, ok)
 }
+
+func TestWhatsAppGetUserCount(t *testing.T) {
+	assert.Equal(t, 0, (&WhatsApp{}).GetUserCount())
+
+	w, wc := newTestWhatsApp(t)
+	initial := w.GetUserCount()
+
+	wc.CacheUser(&whatsappclient.User{JID: "15550100111@s.whatsapp.net", PushName: "Alice"})
+	wc.CacheUser(&whatsappclient.User{JID: "15550100222@s.whatsapp.net", PushName: "Bob"})
+
+	assert.Equal(t, initial+2, w.GetUserCount())
+	assert.Equal(t, len(wc.GetUsers()), w.GetUserCount())
+}

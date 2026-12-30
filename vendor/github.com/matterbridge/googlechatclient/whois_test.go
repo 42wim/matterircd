@@ -557,3 +557,36 @@ func TestGetPresenceFreshSelfAndEnrichFailureClearsVerifiedAt(t *testing.T) {
 			pUnk.VerifiedAt, c.StatusVerifiedAt("u-unknown"))
 	}
 }
+
+func TestGetActiveUserCountZeroAlloc(t *testing.T) {
+	var nilClient *Client
+	if got := nilClient.GetActiveUserCount(); got != 0 {
+		t.Fatalf("nil Client.GetActiveUserCount() = %d, want 0", got)
+	}
+
+	if got := (&Client{}).GetActiveUserCount(); got != 0 {
+		t.Fatalf("zero Client.GetActiveUserCount() = %d, want 0", got)
+	}
+
+	c := New(Credentials{})
+	c.CacheUser(&User{ID: "u1", DisplayName: "Alice"})
+	c.CacheUser(&User{ID: "u2", DisplayName: "Bob"})
+	c.CacheUser(&User{ID: "u3", DisplayName: "Deleted User", Deleted: true})
+
+	if got := c.GetUserCount(); got != 3 {
+		t.Fatalf("GetUserCount() = %d, want 3", got)
+	}
+
+	if got := c.GetActiveUserCount(); got != 2 {
+		t.Fatalf("GetActiveUserCount() = %d, want 2", got)
+	}
+
+	allocs := testing.AllocsPerRun(50, func() {
+		if c.GetActiveUserCount() != 2 {
+			t.Fatal("unexpected active user count")
+		}
+	})
+	if allocs != 0 {
+		t.Fatalf("expected 0 allocs/op from GetActiveUserCount, got %v", allocs)
+	}
+}

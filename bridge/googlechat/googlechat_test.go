@@ -1834,6 +1834,11 @@ func TestGoogleChatEmptyUserStubDoesNotPoisonCache(t *testing.T) {
 	assert.NotNil(t, gc.GetUser("u-named"))
 	assert.Equal(t, 1, g.GetUserCount())
 
+	// Deleted user tombstones remain cached for resolution but are excluded from GetUserCount().
+	gc.CacheUser(&googlechatclient.User{ID: "u-del", DisplayName: "Deleted User", Deleted: true})
+	assert.Equal(t, 1, g.GetUserCount())
+	assert.Equal(t, 0, (&GoogleChat{}).GetUserCount())
+
 	// hasUserIdentity rejects empty stubs so lookupOrResolveUser does not short-circuit on them,
 	// while treating deleted users as resolved.
 	assert.False(t, hasUserIdentity(&googlechatclient.User{ID: "u-stub"}))
