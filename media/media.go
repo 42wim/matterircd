@@ -30,10 +30,11 @@ const (
 )
 
 type inFlightDownload struct {
-	done   chan struct{}
-	cancel context.CancelFunc
-	data   []byte
-	err    error
+	done    chan struct{}
+	cancel  context.CancelFunc
+	waiters int
+	data    []byte
+	err     error
 }
 
 type cachedEntry struct {
@@ -123,6 +124,11 @@ func (m *Manager) Configure(mc config.MediaConfig) {
 
 	m.mu.Lock()
 	m.applyRegistryConfigLocked(mc, m.listenAdr)
+
+	if mc.Enabled {
+		m.ensureSweeperLocked()
+	}
+
 	m.mu.Unlock()
 
 	if !mc.Enabled {
@@ -183,7 +189,25 @@ func (m *Manager) applyRegistryConfigLocked(mc config.MediaConfig, actualAddr st
 		m.enabled = true
 	}
 
+	m.pruneOversizedPayloadsLocked()
 	m.evictExcessLocked()
+}
+
+func (m *Manager) pruneOversizedPayloadsLocked() {
+	for elem := m.byteLRU.Front(); elem != nil; {
+		next := elem.Next()
+
+		ce, _ := elem.Value.(*cachedEntry)
+		if ce != nil && int64(len(ce.data)) > m.maxSize {
+			if ce.size < int64(len(ce.data)) {
+				ce.size = int64(len(ce.data))
+			}
+
+			m.clearPayloadLocked(ce)
+		}
+
+		elem = next
+	}
 }
 
 func (m *Manager) disableLocked() {
@@ -556,6 +580,11 @@ type serveMeta struct {
 }
 
 func (m *Manager) fetchForRequest(reqCtx context.Context, token, reqName string) ([]byte, serveMeta, int, error) {
+	reqErr := reqCtx.Err()
+	if reqErr != nil {
+		return nil, serveMeta{}, http.StatusRequestTimeout, reqErr
+	}
+
 	m.mu.Lock()
 
 	ce, meta, status, err := m.lookupEntryLocked(token, reqName)
@@ -588,17 +617,36 @@ func (m *Manager) fetchForRequest(reqCtx context.Context, token, reqName string)
 		inflight = m.startDownloadLocked(ce) //nolint:contextcheck
 	}
 
+	inflight.waiters++
 	m.mu.Unlock()
 
 	select {
 	case <-inflight.done:
+		m.releaseWaiter(ce, inflight)
+
 		if inflight.err != nil {
 			return nil, meta, statusForDownloadErr(inflight.err), inflight.err
 		}
 
 		return inflight.data, meta, http.StatusOK, nil
 	case <-reqCtx.Done():
+		m.releaseWaiter(ce, inflight)
+
 		return nil, meta, http.StatusRequestTimeout, reqCtx.Err()
+	}
+}
+
+func (m *Manager) releaseWaiter(ce *cachedEntry, inflight *inFlightDownload) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	inflight.waiters--
+	if inflight.waiters == 0 && ce.inFlight == inflight {
+		ce.inFlight = nil
+
+		if inflight.cancel != nil {
+			inflight.cancel()
+		}
 	}
 }
 
@@ -666,35 +714,52 @@ func (m *Manager) startDownloadLocked(ce *cachedEntry) *inFlightDownload {
 		defer close(inflight.done)
 		defer cancel()
 
-		var (
-			data []byte
-			err  error
-		)
-
-		defer func() {
-			if r := recover(); r != nil {
-				if m.logger != nil {
-					m.logger.Errorf("media: panic downloading attachment %q: %v", ce.safeName, r)
-				}
-
-				m.finishDownload(token, ce, inflight, nil, fmt.Errorf("download panic: %v", r))
-			}
-		}()
-
-		select {
-		case m.dlSem <- struct{}{}:
-			defer func() { <-m.dlSem }()
-		case <-dlCtx.Done():
-			m.finishDownload(token, ce, inflight, nil, dlCtx.Err())
-
-			return
-		}
-
-		data, err = dlFn(dlCtx)
-		m.finishDownload(token, ce, inflight, data, err)
+		m.runDownload(dlCtx, token, ce, inflight, dlFn)
 	})
 
 	return inflight
+}
+
+func (m *Manager) runDownload(
+	dlCtx context.Context,
+	token string,
+	ce *cachedEntry,
+	inflight *inFlightDownload,
+	dlFn func(ctx context.Context) ([]byte, error),
+) {
+	defer func() {
+		if r := recover(); r != nil {
+			if m.logger != nil {
+				m.logger.Errorf("media: panic downloading attachment %q: %v", ce.safeName, r)
+			}
+
+			m.finishDownload(token, ce, inflight, nil, fmt.Errorf("download panic: %v", r))
+		}
+	}()
+
+	if dlCtx.Err() != nil {
+		m.finishDownload(token, ce, inflight, nil, dlCtx.Err())
+
+		return
+	}
+
+	select {
+	case m.dlSem <- struct{}{}:
+		defer func() { <-m.dlSem }()
+	case <-dlCtx.Done():
+		m.finishDownload(token, ce, inflight, nil, dlCtx.Err())
+
+		return
+	}
+
+	if dlCtx.Err() != nil {
+		m.finishDownload(token, ce, inflight, nil, dlCtx.Err())
+
+		return
+	}
+
+	data, err := dlFn(dlCtx)
+	m.finishDownload(token, ce, inflight, data, err)
 }
 
 func (m *Manager) finishDownload(token string, ce *cachedEntry, inflight *inFlightDownload, data []byte, err error) {

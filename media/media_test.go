@@ -663,3 +663,575 @@ func TestCSPForContentTypeAndTLSFallbackPrecedence(t *testing.T) {
 	assert.Equal(t, "/etc/ssl/media.crt", fromMedia.certPath)
 	assert.Equal(t, "/etc/ssl/media.key", fromMedia.keyPath)
 }
+
+func TestSanitizeFilenameWindowsReservedAndSafeMIMEExt(t *testing.T) {
+	tests := []struct {
+		in          string
+		contentType string
+		want        string
+	}{
+		{in: "CON", contentType: "text/plain", want: "_CON.txt"},
+		{in: "con.txt", contentType: "text/plain", want: "_con.txt"},
+		{in: "nul", contentType: "application/octet-stream", want: "_nul"},
+		{in: "PRN.pdf", contentType: "application/pdf", want: "_PRN.pdf"},
+		{in: "AUX.tar.gz", contentType: "application/gzip", want: "_AUX.tar.gz"},
+		{in: "com1.log", contentType: "text/plain", want: "_com1.log"},
+		{in: "LPT9", contentType: "text/plain", want: "_LPT9.txt"},
+		{in: "CON .txt", contentType: "text/plain", want: "_CON .txt"},
+		{in: "console.txt", contentType: "text/plain", want: "console.txt"},
+		{in: "COM10.txt", contentType: "text/plain", want: "COM10.txt"},
+		{in: "null.json", contentType: "application/json", want: "null.json"},
+	}
+
+	for _, tc := range tests {
+		assert.Equal(t, tc.want, SanitizeFilename(tc.in, tc.contentType), tc.in)
+	}
+
+	for _, valid := range []string{".jpg", ".tar", ".7z", ".x-custom", ".foo_bar"} {
+		assert.True(t, isSafeMIMEExt(valid), valid)
+	}
+
+	for _, invalid := range []string{"", ".", "jpg", ".a/b", `.a\b`, ".a b", ".a..b", ".JPG", "." + strings.Repeat("x", 12)} {
+		assert.False(t, isSafeMIMEExt(invalid), invalid)
+	}
+}
+
+func TestSaveFileAtomicRootCollisionMatchingAndDirectFallback(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "downloads")
+
+	// Collision splitting must match SanitizeFilename: "v1.0 final draft" has no extension.
+	p1, err := SaveFile(dir, "v1.0 final draft", "application/octet-stream", []byte("draft1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	p2, err := SaveFile(dir, "v1.0 final draft", "application/octet-stream", []byte("draft2"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	assert.Equal(t, filepath.Join(dir, "v1.0 final draft"), p1)
+	assert.Equal(t, filepath.Join(dir, "v1.0 final draft-1"), p2)
+
+	// No hidden temporary files should remain after SaveFile completes.
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, e := range entries {
+		assert.False(t, strings.HasPrefix(e.Name(), ".matterircd-tmp-"), "leaked temp file: %s", e.Name())
+	}
+
+	// Direct root fallback skips existing files and symlinks while enforcing mode 0600.
+	outside := filepath.Join(t.TempDir(), "victim-direct.txt")
+
+	err = os.WriteFile(outside, []byte("untouched"), 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	err = os.Symlink(outside, filepath.Join(dir, "direct.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+
+	name, err := writeUniqueFileDirect(root, "direct", ".txt", []byte("safe"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	assert.Equal(t, "direct-1.txt", name)
+
+	victim, err := os.ReadFile(outside)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	assert.Equal(t, []byte("untouched"), victim)
+}
+
+func TestApplyConfigPreservesHealthyServerAndTokensOnReloadFailure(t *testing.T) {
+	mgr := NewManager(nil)
+	defer mgr.Stop()
+
+	err := mgr.ApplyConfig(config.MediaConfig{
+		Enabled:         true,
+		Bind:            "127.0.0.1:0",
+		TTL:             time.Hour,
+		MaxSize:         1024,
+		MaxCacheEntries: 10,
+		MaxCacheBytes:   2048,
+	}, TLSFallback{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	origAddr := mgr.ListenAddr()
+
+	tok, origURL, ok := mgr.Register("signal-reload", bridge.MediaEntry{
+		Filename:    "keep.txt",
+		ContentType: "text/plain",
+		Download:    func(context.Context) ([]byte, error) { return []byte("still-alive"), nil },
+	})
+	if !ok {
+		t.Fatal("expected Register to succeed")
+	}
+
+	status, _, body := doTestRequest(t, http.MethodGet, origURL, nil)
+	assert.Equal(t, http.StatusOK, status)
+	assert.Equal(t, []byte("still-alive"), body)
+
+	// Failed TLS reload on the same address must keep the healthy listener and tokens intact.
+	err = mgr.ApplyConfig(config.MediaConfig{
+		Enabled: true,
+		Bind:    origAddr,
+		TLS:     true,
+		TLSCert: filepath.Join(t.TempDir(), "missing-cert.pem"),
+		TLSKey:  filepath.Join(t.TempDir(), "missing-key.pem"),
+	}, TLSFallback{})
+	if err == nil {
+		t.Fatal("expected TLS reload with missing cert to fail")
+	}
+
+	assert.True(t, mgr.Enabled())
+	assert.Equal(t, origAddr, mgr.ListenAddr())
+
+	status, _, body = doTestRequest(t, http.MethodGet, origURL, nil)
+	assert.Equal(t, http.StatusOK, status)
+	assert.Equal(t, []byte("still-alive"), body)
+
+	// Failed bind to an occupied port must also preserve the healthy listener and tokens.
+	busyLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer busyLn.Close()
+
+	err = mgr.ApplyConfig(config.MediaConfig{
+		Enabled: true,
+		Bind:    busyLn.Addr().String(),
+	}, TLSFallback{})
+	if err == nil {
+		t.Fatal("expected reload onto occupied port to fail")
+	}
+
+	assert.True(t, mgr.Enabled())
+	assert.Equal(t, origAddr, mgr.ListenAddr())
+
+	status, _, body = doTestRequest(t, http.MethodGet, origURL, nil)
+	assert.Equal(t, http.StatusOK, status)
+	assert.Equal(t, []byte("still-alive"), body)
+
+	// Valid restart on a new address preserves registered tokens.
+	err = mgr.ApplyConfig(config.MediaConfig{
+		Enabled:         true,
+		Bind:            "127.0.0.1:0",
+		TTL:             time.Hour,
+		MaxSize:         1024,
+		MaxCacheEntries: 10,
+		MaxCacheBytes:   2048,
+	}, TLSFallback{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	newURL, ok := mgr.URL(tok)
+	assert.True(t, ok)
+
+	status, _, body = doTestRequest(t, http.MethodGet, newURL, nil)
+	assert.Equal(t, http.StatusOK, status)
+	assert.Equal(t, []byte("still-alive"), body)
+}
+
+func TestManagerCancelsOrphanedDownload(t *testing.T) {
+	mgr := NewManager(nil)
+	defer mgr.Stop()
+
+	ts := httptest.NewServer(mgr)
+	defer ts.Close()
+
+	mgr.Configure(config.MediaConfig{
+		Enabled:         true,
+		BaseURL:         ts.URL,
+		TTL:             time.Hour,
+		MaxSize:         1024,
+		MaxCacheEntries: 10,
+		MaxCacheBytes:   2048,
+	})
+
+	// Single disconnected client aborts the orphaned upstream download, and a subsequent retry succeeds.
+	var (
+		orphanCalls atomic.Int32
+		started1    = make(chan struct{})
+		canceled1   = make(chan struct{})
+	)
+
+	_, orphanURL, ok := mgr.Register("wa-orphan", bridge.MediaEntry{
+		Filename:    "orphan.txt",
+		ContentType: "text/plain",
+		Download: func(ctx context.Context) ([]byte, error) {
+			if orphanCalls.Add(1) == 1 {
+				close(started1)
+				<-ctx.Done()
+				close(canceled1)
+
+				return nil, ctx.Err()
+			}
+
+			return []byte("retry-ok"), nil
+		},
+	})
+	if !ok {
+		t.Fatal("expected Register to succeed")
+	}
+
+	reqCtx, cancelReq := context.WithCancel(context.Background())
+
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, orphanURL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	reqDone := make(chan struct{})
+
+	go func() {
+		defer close(reqDone)
+
+		resp, doErr := http.DefaultClient.Do(req)
+		if doErr == nil {
+			_ = resp.Body.Close()
+		}
+	}()
+
+	<-started1
+	cancelReq()
+	<-reqDone
+
+	select {
+	case <-canceled1:
+	case <-time.After(2 * time.Second):
+		t.Fatal("orphaned download was not canceled after sole waiter disconnected")
+	}
+
+	status, _, body := doTestRequest(t, http.MethodGet, orphanURL, nil)
+	assert.Equal(t, http.StatusOK, status)
+	assert.Equal(t, []byte("retry-ok"), body)
+	assert.Equal(t, int32(2), orphanCalls.Load())
+
+	// Pre-canceled caller context must not trigger dlFn.
+	var preCancelCalls atomic.Int32
+
+	preTok, _, ok := mgr.Register("wa-precancel", bridge.MediaEntry{
+		Filename: "never.txt",
+		Download: func(context.Context) ([]byte, error) {
+			preCancelCalls.Add(1)
+
+			return []byte("x"), nil
+		},
+	})
+	if !ok {
+		t.Fatal("expected Register to succeed")
+	}
+
+	deadCtx, deadCancel := context.WithCancel(context.Background())
+	deadCancel()
+
+	_, _, st, fetchErr := mgr.fetchForRequest(deadCtx, preTok, "never.txt")
+	assert.Equal(t, http.StatusRequestTimeout, st)
+
+	if !errors.Is(fetchErr, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", fetchErr)
+	}
+
+	assert.Zero(t, preCancelCalls.Load())
+}
+
+func TestManagerCoalescedWaiterSurvivesPeerDisconnect(t *testing.T) {
+	mgr := NewManager(nil)
+	defer mgr.Stop()
+
+	ts := httptest.NewServer(mgr)
+	defer ts.Close()
+
+	mgr.Configure(config.MediaConfig{
+		Enabled:         true,
+		BaseURL:         ts.URL,
+		TTL:             time.Hour,
+		MaxSize:         1024,
+		MaxCacheEntries: 10,
+		MaxCacheBytes:   2048,
+	})
+
+	// Coalesced download stays alive when one of two waiters disconnects.
+	var (
+		coalCalls atomic.Int32
+		coalStart = make(chan struct{})
+		coalGo    = make(chan struct{})
+	)
+
+	coalTok, coalURL, ok := mgr.Register("wa-coal", bridge.MediaEntry{
+		Filename:    "shared.txt",
+		ContentType: "text/plain",
+		Download: func(ctx context.Context) ([]byte, error) {
+			coalCalls.Add(1)
+			close(coalStart)
+
+			select {
+			case <-coalGo:
+				return []byte("shared-ok"), nil
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		},
+	})
+	if !ok {
+		t.Fatal("expected Register to succeed")
+	}
+
+	c1Ctx, cancel1 := context.WithCancel(context.Background())
+
+	req1, err := http.NewRequestWithContext(c1Ctx, http.MethodGet, coalURL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	w1Done := make(chan struct{})
+
+	go func() {
+		defer close(w1Done)
+
+		resp, doErr := http.DefaultClient.Do(req1)
+		if doErr == nil {
+			_ = resp.Body.Close()
+		}
+	}()
+
+	<-coalStart
+
+	w2Status := make(chan int, 1)
+	w2Body := make(chan []byte, 1)
+
+	go func() {
+		st, _, b := doTestRequest(t, http.MethodGet, coalURL, nil)
+		w2Status <- st
+
+		w2Body <- b
+	}()
+
+	assert.Eventually(t, func() bool {
+		mgr.mu.Lock()
+		defer mgr.mu.Unlock()
+
+		ce := mgr.entries[coalTok]
+
+		return ce != nil && ce.inFlight != nil && ce.inFlight.waiters == 2
+	}, 2*time.Second, 5*time.Millisecond)
+
+	cancel1()
+	<-w1Done
+
+	assert.Eventually(t, func() bool {
+		mgr.mu.Lock()
+		defer mgr.mu.Unlock()
+
+		ce := mgr.entries[coalTok]
+
+		return ce != nil && ce.inFlight != nil && ce.inFlight.waiters == 1
+	}, 2*time.Second, 5*time.Millisecond)
+
+	close(coalGo)
+
+	assert.Equal(t, http.StatusOK, <-w2Status)
+	assert.Equal(t, []byte("shared-ok"), <-w2Body)
+	assert.Equal(t, int32(1), coalCalls.Load())
+}
+
+func TestManagerConfigureStartsSweeperAndPrunesOversizedCachedPayloads(t *testing.T) {
+	mgr := NewManager(nil)
+	defer mgr.Stop()
+
+	ts := httptest.NewServer(mgr)
+	defer ts.Close()
+
+	mgr.Configure(config.MediaConfig{
+		Enabled:         true,
+		BaseURL:         ts.URL,
+		TTL:             time.Hour,
+		MaxSize:         500,
+		MaxCacheEntries: 10,
+		MaxCacheBytes:   2048,
+	})
+
+	mgr.mu.Lock()
+	hasSweeper := mgr.sweepCancel != nil
+	mgr.mu.Unlock()
+	assert.True(t, hasSweeper, "Configure(Enabled: true) should start periodic sweeper")
+
+	var dlCalls atomic.Int32
+
+	_, mediaURL, ok := mgr.Register("wa-prune", bridge.MediaEntry{
+		Filename:    "prune.bin",
+		ContentType: "application/octet-stream",
+		Download: func(context.Context) ([]byte, error) {
+			dlCalls.Add(1)
+
+			return bytes.Repeat([]byte("z"), 250), nil
+		},
+	})
+	if !ok {
+		t.Fatal("expected Register to succeed")
+	}
+
+	st, _, _ := doTestRequest(t, http.MethodGet, mediaURL, nil)
+	assert.Equal(t, http.StatusOK, st)
+
+	mgr.mu.Lock()
+	cachedBefore := mgr.cachedBytes
+	mgr.mu.Unlock()
+	assert.Equal(t, int64(250), cachedBefore)
+
+	// Shrinking MaxSize below 250 must immediately prune cached bytes and record size
+	// so future GETs return 413 without re-downloading.
+	mgr.Configure(config.MediaConfig{
+		Enabled:         true,
+		BaseURL:         ts.URL,
+		TTL:             time.Hour,
+		MaxSize:         100,
+		MaxCacheEntries: 10,
+		MaxCacheBytes:   2048,
+	})
+
+	mgr.mu.Lock()
+	cachedAfter := mgr.cachedBytes
+	mgr.mu.Unlock()
+	assert.Zero(t, cachedAfter)
+
+	st, _, _ = doTestRequest(t, http.MethodGet, mediaURL, nil)
+	assert.Equal(t, http.StatusRequestEntityTooLarge, st)
+	assert.Equal(t, int32(1), dlCalls.Load())
+}
+
+func TestApplyConfigSamePortTLSUpgradeWildcardConflictAndCloserCleanup(t *testing.T) {
+	assert.True(t, bindsMayConflict("127.0.0.1:8080", "127.0.0.1:8080", "127.0.0.1:8080"))
+	assert.True(t, bindsMayConflict("127.0.0.1:8080", "127.0.0.1:8080", "0.0.0.0:8080"))
+	assert.True(t, bindsMayConflict("127.0.0.1:8080", "127.0.0.1:8080", ":8080"))
+	assert.True(t, bindsMayConflict(":8080", "[::]:8080", "127.0.0.1:8080"))
+	assert.False(t, bindsMayConflict("127.0.0.1:8080", "127.0.0.1:8080", "127.0.0.1:8081"))
+	assert.False(t, bindsMayConflict("127.0.0.1:8080", "127.0.0.1:8080", "127.0.0.1:0"))
+	assert.False(t, bindsMayConflict("127.0.0.1:8080", "127.0.0.1:8080", "not-a-hostport"))
+
+	mgr := NewManager(nil)
+	defer mgr.Stop()
+
+	err := mgr.ApplyConfig(config.MediaConfig{
+		Enabled: true,
+		Bind:    "127.0.0.1:0",
+		TTL:     time.Hour,
+		MaxSize: 1024,
+	}, TLSFallback{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	origAddr := mgr.ListenAddr()
+
+	tok, _, ok := mgr.Register("tls-upgrade", bridge.MediaEntry{
+		Filename:    "upgraded.txt",
+		ContentType: "text/plain",
+		Download:    func(context.Context) ([]byte, error) { return []byte("tls-ok"), nil },
+	})
+	if !ok {
+		t.Fatal("expected Register to succeed")
+	}
+
+	// Same-port HTTP -> HTTPS upgrade rebinds cleanly while keeping tokens intact.
+	cert := generateSelfSignedCert(t)
+
+	var activeCloserCalls atomic.Int32
+
+	err = mgr.ApplyConfig(config.MediaConfig{
+		Enabled: true,
+		Bind:    origAddr,
+		TLS:     true,
+		TTL:     time.Hour,
+		MaxSize: 1024,
+	}, TLSFallback{
+		LoadCertFn: func(_, _ string) (func(*tls.ClientHelloInfo) (*tls.Certificate, error), func(), error) {
+			return func(*tls.ClientHelloInfo) (*tls.Certificate, error) { return &cert, nil },
+				func() { activeCloserCalls.Add(1) },
+				nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	assert.Equal(t, origAddr, mgr.ListenAddr())
+
+	httpsURL, ok := mgr.URL(tok)
+	assert.True(t, ok)
+	assert.True(t, strings.HasPrefix(httpsURL, "https://"))
+
+	httpsClient := &http.Client{
+		Transport: &http.Transport{
+			TLSClientConfig: &tls.Config{InsecureSkipVerify: true}, //nolint:gosec // self-signed test cert
+		},
+	}
+	defer httpsClient.CloseIdleConnections()
+
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, httpsURL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	resp, err := httpsClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	body, err := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	assert.Equal(t, http.StatusOK, resp.StatusCode)
+	assert.Equal(t, []byte("tls-ok"), body)
+
+	// Failed TLS reload onto an occupied port must close the newly loaded tlsCloser
+	// without disturbing the healthy HTTPS listener.
+	busyLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer busyLn.Close()
+
+	var failedCloserCalls atomic.Int32
+
+	err = mgr.ApplyConfig(config.MediaConfig{
+		Enabled: true,
+		Bind:    busyLn.Addr().String(),
+		TLS:     true,
+	}, TLSFallback{
+		LoadCertFn: func(_, _ string) (func(*tls.ClientHelloInfo) (*tls.Certificate, error), func(), error) {
+			return func(*tls.ClientHelloInfo) (*tls.Certificate, error) { return &cert, nil },
+				func() { failedCloserCalls.Add(1) },
+				nil
+		},
+	})
+	if err == nil {
+		t.Fatal("expected occupied-port TLS reload to fail")
+	}
+
+	assert.Equal(t, int32(1), failedCloserCalls.Load())
+	assert.Zero(t, activeCloserCalls.Load())
+	assert.Equal(t, origAddr, mgr.ListenAddr())
+}
