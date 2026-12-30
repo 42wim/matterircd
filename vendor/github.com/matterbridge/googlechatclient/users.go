@@ -1206,6 +1206,10 @@ func (c *Client) applyUserStatusUpdateWithFetch(st *protoUserStatus, fetchedAt t
 	p.UpdatedAt = now.UnixMilli()
 	p.VerifiedAt = now.Unix()
 
+	if c.Users.presences == nil {
+		c.Users.presences = make(map[string]*Presence)
+	}
+
 	cp := p
 	c.Users.presences[st.UserID] = &cp
 

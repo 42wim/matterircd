@@ -664,6 +664,81 @@ func TestFetchSelfIdentityPrimesFreshPresenceCooldown(t *testing.T) {
 	}
 }
 
+func TestApplyUserStatusUpdateWithFetchEdgeCases(t *testing.T) {
+	var selfCalls atomic.Int32
+
+	selfResp := encodeTestSelfUserStatusResp("u-me", false, "")
+
+	c := newAuditTestClient(func(req *http.Request) (*http.Response, error) {
+		switch {
+		case strings.Contains(req.URL.Path, "/api/get_self_user_status"):
+			selfCalls.Add(1)
+
+			return protoHTTPResp(http.StatusOK, selfResp), nil
+		case strings.Contains(req.URL.Path, "/api/get_members"),
+			strings.Contains(req.URL.Path, "/api/set_dnd_duration"),
+			strings.Contains(req.URL.Path, "/api/set_presence_shared"):
+			return protoHTTPResp(http.StatusOK, nil), nil
+		default:
+			return protoHTTPResp(http.StatusNotFound, nil), nil
+		}
+	})
+	c.apiKey = "test-api-key"
+
+	err := c.fetchSelfIdentity(t.Context())
+	if err != nil {
+		t.Fatalf("fetchSelfIdentity failed: %v", err)
+	}
+
+	// SetPresence within the primed cooldown updates the cached self presence
+	// immediately without triggering an extra get_self_user_status RPC.
+	err = c.SetPresence(t.Context(), statusOnline)
+	if err != nil {
+		t.Fatalf("SetPresence failed: %v", err)
+	}
+
+	p, err := c.GetPresenceFresh(t.Context(), "u-me")
+	if err != nil {
+		t.Fatalf("GetPresenceFresh after SetPresence failed: %v", err)
+	}
+
+	if selfCalls.Load() != 1 || p == nil || p.Availability != statusOnline {
+		t.Fatalf("expected updated cached self presence with 1 RPC, got calls=%d p=%+v", selfCalls.Load(), p)
+	}
+
+	// An older fetchedAt must not regress a newer presenceFetched timestamp.
+	c.Users.mu.RLock()
+	recordedFetch := c.Users.presenceFetched["u-me"]
+	c.Users.mu.RUnlock()
+
+	c.applyUserStatusUpdateWithFetch(&protoUserStatus{
+		UserID:            "u-me",
+		HasPresenceShared: true,
+		PresenceShared:    true,
+	}, time.Unix(0, recordedFetch).Add(-10*time.Second))
+
+	c.Users.mu.RLock()
+	afterOlderFetch := c.Users.presenceFetched["u-me"]
+	c.Users.mu.RUnlock()
+
+	if afterOlderFetch != recordedFetch {
+		t.Fatalf("expected presenceFetched to remain monotonic (%d), got %d", recordedFetch, afterOlderFetch)
+	}
+
+	// Zero-value UsersCache (nil presences and presenceFetched maps) is initialized safely.
+	bare := &Client{Users: &UsersCache{}}
+	now := time.Now()
+
+	got := bare.applyUserStatusUpdateWithFetch(&protoUserStatus{
+		UserID:            "u-bare",
+		HasPresenceShared: true,
+		PresenceShared:    true,
+	}, now)
+	if got == nil || bare.Users.presences["u-bare"] == nil || bare.Users.presenceFetched["u-bare"] != now.UnixNano() {
+		t.Fatalf("expected zero-value UsersCache maps to be initialized, got=%+v", got)
+	}
+}
+
 func TestGetActiveUserCountZeroAlloc(t *testing.T) {
 	var nilClient *Client
 	if got := nilClient.GetActiveUserCount(); got != 0 {
