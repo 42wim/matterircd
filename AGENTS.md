@@ -1,5 +1,13 @@
 # Agent Instructions — matterircd
 
+## Scope of Changes
+
+Aim for small, focused commits by default so changes are easy to review. Prioritize engineering quality over diff size, and never force a band-aid patch when a broader fix is clearly better. Do not hunt for unrelated refactors; only expand scope or push back when you directly hit an obvious structural problem during the task.
+
+- **Go small:** Use a localized fix or addition when it solves the problem cleanly without adding technical debt.
+- **Go big:** Propose a rewrite, new architecture, reusable module, or meaningful cleanup when a localized fix would clearly degrade maintainability. Get user approval before starting unapproved broad work. Subagents should treat delegated work as already authorized, proceed within scope, and report out-of-scope refactors to the orchestrator instead of starting them so it can decide or get user approval.
+- **Precedence:** This section overrides any rule, skill, or default that forces small changes at the expense of engineering quality. It never overrides safety rules, approval or git guardrails, or hard prohibitions on what may be modified. If the user or orchestrator knows the trade-off and still confirms a narrow fix, implement it.
+
 ## Environment & Formatting
 
 - Target: Go 1.26+.
@@ -8,12 +16,12 @@
   - `noinlineerr`: Never inline error assignment with checking (do not use `if err := ...; err != nil`, including `if e, ok := errors.AsType[T](err); ...` where `T` implements `error`). Always assign on its own line first.
   - `wsl_v5`: Maintain proper statement separation, particularly ensuring empty lines/whitespace precede variable assignments (avoid "invalid statement above assign") and control blocks.
 
-## Diff Hygiene & Scope
+## Diff Hygiene
 
-- Keep changes minimal, surgical, and scoped strictly to the task.
+- Within the chosen scope (see **Scope of Changes** above), keep diffs clean and focused on the task.
 - Do not add, remove, or modify blank lines or whitespace in untouched lines to keep diffs clean and easy to review.
-- Preserve existing comments and structural flow unless invalidated by the change.
-- Never introduce speculative flexibility, broad refactoring, or unrelated cleanups.
+- Preserve existing comments and structural flow unless invalidated by the change or superseded by an approved refactor.
+- Avoid speculative flexibility and unrelated drive-by cleanups; propose meaningful broader refactors upfront rather than sneaking them into an unrelated patch.
 - Avoid excessive defensive over-engineering where standard repository flow suffices.
 - Keep public APIs backward compatible unless breaking changes are explicitly requested.
 
@@ -94,6 +102,9 @@ For performance or profiling-driven changes, ground every claim in measured befo
 
 ## When Reviewing Pull Requests
 
+- **Use adversarial code review practices:** Whenever a code or PR review is requested, treat the change as guilty until proven safe — do not take PR descriptions, author intent, or happy-path tests at face value. Actively try to break the change by reading callers and surrounding context (not just the diff hunk) and constructing concrete failure scenarios: hostile or malformed inputs, nil/zero/boundary values, out-of-order events, partial failures, disconnect/reconnect races, and lock-order inversions.
+- **Challenge test quality:** Verify that tests actually fail without the fix and exercise real edge cases, error paths, and concurrency (`-race`), rather than only asserting tautological mocks or happy paths.
+- **Keep findings concrete and high-signal:** Be tough on the code while staying objective and respectful; report verified defects and real risks, and do not manufacture speculative nits if the code holds up under scrutiny.
 - Lead with the most critical issue first. Do not bury blockers under minor nits or formatting notes.
 - Distinguish blockers (must fix before merge) from suggestions (nice-to-have / non-blocking).
 - Explain *why* a change is needed, not just *what* to change (e.g., protocol desync, race conditions, goroutine leaks, or memory growth).
