@@ -772,7 +772,6 @@ func (c *Client) sendStreamEvent(ctx context.Context, sess *webChannelSession, k
 	}
 
 	sess.rid.Store(nextRID)
-	sess.ofs.Store(nextOfs + 1)
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
@@ -784,7 +783,14 @@ func (c *Client) sendStreamEvent(ctx context.Context, sess *webChannelSession, k
 	c.absorbResponseCookies(resp.Cookies())
 	drainResponseBody(resp.Body, 1<<20, sess.drainBuf[:])
 
-	return c.handleWebChannelHTTPStatus(ctx, "", resp, false)
+	err = c.handleWebChannelHTTPStatus(ctx, "", resp, false)
+	if err != nil {
+		return err
+	}
+
+	sess.ofs.Store(nextOfs + 1)
+
+	return nil
 }
 
 func drainResponseBody(r io.Reader, maxBytes int64, buf []byte) {

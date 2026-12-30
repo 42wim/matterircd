@@ -151,7 +151,11 @@ func (c *Client) collectMissingUserIDs(memberIDs []string, seen map[string]struc
 func (c *Client) syncSpaceMembersIfNeeded(ctx context.Context, convIDs map[string]struct{}) {
 	for id := range convIDs {
 		conv := c.GetChannel(id)
-		if conv == nil {
+		if conv == nil || !isConversationSelfJoined(conv) {
+			continue
+		}
+
+		if _, ready := c.cachedSyncedMembers(id); ready {
 			continue
 		}
 
@@ -532,37 +536,81 @@ func (c *Client) upsertWorldItem(item *protoWorldItem) *Conversation {
 		}
 	}
 
-	conv := c.worldItemToConversation(item)
+	incomingMembers := collectWorldMembers(item)
+	myID := c.selfUserID()
 
 	c.Users.mu.Lock()
+	existing := c.Users.conversations[item.Group.ID]
+	_, membersSynced := c.Users.membersSynced[item.Group.ID]
+	conv := buildWorldItemConversation(item, existing, incomingMembers, membersSynced, myID)
 	c.storeConversationLocked(conv)
 	c.Users.mu.Unlock()
 
 	return cloneConversation(conv)
 }
 
-func (c *Client) worldItemToConversation(item *protoWorldItem) *Conversation {
-	members := collectWorldMembers(item)
-	myID := c.selfUserID()
-	convType := classifyConversationType(item.Group.IsDM, item.AttrGroupType, members, myID)
-
-	name := strings.TrimSpace(item.RoomName)
-	if name == "" {
-		name = strings.TrimSpace(item.NameGroupName)
+func mergeWorldItemMembers(existing []string, item *protoWorldItem, incoming []string, membersSynced bool) []string {
+	if len(existing) == 0 {
+		return incoming
 	}
 
+	if len(incoming) == 0 {
+		return slices.Clone(existing)
+	}
+
+	// Authoritative DM member list replaces unsynced DM rosters; partial Space or
+	// preview WorldItem updates union into existing/synced rosters so full member
+	// lists fetched via list_members are never truncated.
+	if !membersSynced && item.Group.IsDM && len(item.DMMembers) > 0 {
+		return incoming
+	}
+
+	merged := make([]string, 0, len(existing)+len(incoming))
+	merged = append(merged, existing...)
+	merged = append(merged, incoming...)
+
+	return dedupStrings(merged)
+}
+
+func buildWorldItemConversation(
+	item *protoWorldItem,
+	existing *Conversation,
+	incomingMembers []string,
+	membersSynced bool,
+	myID string,
+) *Conversation {
 	conv := &Conversation{
-		ID:          item.Group.ID,
-		IsDMGroup:   item.Group.IsDM,
-		Type:        convType,
-		DisplayName: name,
-		Topic:       strings.TrimSpace(item.Description),
-		Members:     members,
-		LastPostAt:  usecToMillis(item.SortTimeUsec),
-		IsPrivate:   true,
+		ID:        item.Group.ID,
+		IsDMGroup: item.Group.IsDM,
+		IsPrivate: true,
 	}
 
+	if existing != nil {
+		*conv = *cloneConversation(existing)
+		conv.IsDMGroup = item.Group.IsDM
+	}
+
+	if name := strings.TrimSpace(item.RoomName); name != "" {
+		conv.DisplayName = name
+	} else if conv.DisplayName == "" && strings.TrimSpace(item.NameGroupName) != "" {
+		conv.DisplayName = strings.TrimSpace(item.NameGroupName)
+	}
+
+	if desc := strings.TrimSpace(item.Description); desc != "" {
+		conv.Topic = desc
+	}
+
+	if sortMs := usecToMillis(item.SortTimeUsec); sortMs > conv.LastPostAt {
+		conv.LastPostAt = sortMs
+	}
+
+	conv.Members = mergeWorldItemMembers(conv.Members, item, incomingMembers, membersSynced)
 	applyReadStateToConv(conv, item.ReadState)
+
+	newType := classifyConversationType(conv.IsDMGroup, item.AttrGroupType, conv.Members, myID)
+	if item.AttrGroupType != 0 || existing == nil || existing.Type != ConversationGroupDM || !conv.IsDMGroup || newType == ConversationGroupDM {
+		conv.Type = newType
+	}
 
 	return conv
 }
@@ -901,7 +949,7 @@ func (c *Client) allGroupRefs() []protoGroupRef {
 	refs := make([]protoGroupRef, 0, len(c.Users.conversations))
 
 	for id, conv := range c.Users.conversations {
-		if conv == nil || conv.IsHidden {
+		if !isConversationSelfJoined(conv) {
 			continue
 		}
 

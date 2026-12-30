@@ -662,6 +662,122 @@ func TestApplyRotateCookieHeaderConcurrentLazyBuild(t *testing.T) {
 	}
 }
 
+func TestAbsorbResponseCookiesSerializesAndOrdersOnTokenUpdate(t *testing.T) {
+	c := New(Credentials{
+		Cookies: map[string]string{
+			"SID":              "sid-1",
+			"__Secure-1PSIDTS": "v0",
+		},
+	})
+	c.loadInitialTokenState()
+
+	var (
+		inCallback   atomic.Int32
+		maxConc      atomic.Int32
+		firstEntered = make(chan struct{})
+		releaseFirst = make(chan struct{})
+		once         sync.Once
+		mu           sync.Mutex
+		delivered    []string
+	)
+
+	c.OnTokenUpdate = func(st TokenState) {
+		cur := inCallback.Add(1)
+
+		for {
+			prev := maxConc.Load()
+			if cur <= prev || maxConc.CompareAndSwap(prev, cur) {
+				break
+			}
+		}
+
+		defer inCallback.Add(-1)
+
+		once.Do(func() {
+			close(firstEntered)
+			<-releaseFirst
+		})
+
+		mu.Lock()
+
+		delivered = append(delivered, st.Cookies["__Secure-1PSIDTS"])
+		mu.Unlock()
+	}
+
+	var wg sync.WaitGroup
+
+	wg.Go(func() {
+		c.absorbResponseCookies([]*http.Cookie{testCookie("__Secure-1PSIDTS", "v1")})
+	})
+
+	<-firstEntered
+
+	// While v1's callback is blocked, absorb v2 then v3 concurrently.
+	v2Done := make(chan struct{})
+
+	go func() {
+		c.absorbResponseCookies([]*http.Cookie{testCookie("__Secure-1PSIDTS", "v2")})
+		close(v2Done)
+	}()
+
+	// Wait until v2 is absorbed under authMu before applying v3 so v3 is strictly newest.
+	deadline := time.Now().Add(2 * time.Second)
+	for c.TokenState().Cookies["__Secure-1PSIDTS"] != "v2" {
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for v2 cookie absorption")
+		}
+
+		time.Sleep(time.Millisecond)
+	}
+
+	v3Done := make(chan struct{})
+
+	go func() {
+		c.absorbResponseCookies([]*http.Cookie{testCookie("__Secure-1PSIDTS", "v3")})
+		close(v3Done)
+	}()
+
+	deadline = time.Now().Add(2 * time.Second)
+	for c.TokenState().Cookies["__Secure-1PSIDTS"] != "v3" {
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for v3 cookie absorption")
+		}
+
+		time.Sleep(time.Millisecond)
+	}
+
+	close(releaseFirst)
+	wg.Wait()
+	<-v2Done
+	<-v3Done
+
+	if maxConc.Load() != 1 {
+		t.Fatalf("expected serialized OnTokenUpdate delivery (max concurrency 1), got %d", maxConc.Load())
+	}
+
+	mu.Lock()
+
+	got := append([]string(nil), delivered...)
+	mu.Unlock()
+
+	if len(got) == 0 || got[len(got)-1] != "v3" {
+		t.Fatalf("expected final delivered __Secure-1PSIDTS to be v3, got sequence %v", got)
+	}
+
+	// A delayed goroutine arriving with a superseded sequence must not re-deliver or regress state.
+	beforeCount := len(got)
+
+	c.deliverTokenUpdate(1)
+
+	mu.Lock()
+	afterCount := len(delivered)
+	mu.Unlock()
+
+	if afterCount != beforeCount {
+		t.Fatalf("expected superseded seq=1 delivery to be skipped, got count %d -> %d", beforeCount, afterCount)
+	}
+}
+
 func newBenchCookieClient() *Client {
 	pad := strings.Repeat("x", 16)
 	c := New(Credentials{
