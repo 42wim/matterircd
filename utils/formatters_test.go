@@ -51,6 +51,14 @@ func TestProcessMessageTextCodeBlockInlineClose(t *testing.T) {
 			},
 		},
 		{
+			name:  "standard closing fence with colored reply suffix",
+			input: "```\nhello\n``` \x0314(re @user: previous msg)\x03",
+			wantLines: []string{
+				"🮇 hello",
+				"\x0314(re @user: previous msg)\x03",
+			},
+		},
+		{
 			name:  "inline closing fence with edited suffix",
 			input: "```bash\nTesting\nTesting again\nTesting bash code block``` \x1d(✏️edited)\x1d",
 			wantLines: []string{
@@ -1043,6 +1051,36 @@ func TestProcessMessageTextTables(t *testing.T) {
 				"│ 1 │ 2 │",
 				"└───┴───┘",
 				"(re @user: hello)",
+			},
+		},
+		{
+			name: "table with colored reply suffix",
+			opts: ProcessMessageOpts{DisableEmoji: true, Unicode: true},
+			input: "| A | B |\n" +
+				"| - | - |\n" +
+				"| 1 | 2 | \x0314(re @user: hello)\x03",
+			wantLines: []string{
+				"┌───┬───┐",
+				"│ \x02A\x02 │ \x02B\x02 │",
+				"├───┼───┤",
+				"│ 1 │ 2 │",
+				"└───┴───┘",
+				"\x0314(re @user: hello)\x03",
+			},
+		},
+		{
+			name: "table with colored reply and edited suffixes",
+			opts: ProcessMessageOpts{DisableEmoji: true, Unicode: true},
+			input: "| A | B |\n" +
+				"| - | - |\n" +
+				"| 1 | 2 | \x0314(re @user: hello)\x03 \x1d(edited)\x1d",
+			wantLines: []string{
+				"┌───┬───┐",
+				"│ \x02A\x02 │ \x02B\x02 │",
+				"├───┼───┤",
+				"│ 1 │ 2 │",
+				"└───┴───┘",
+				"\x0314(re @user: hello)\x03 \x1d(edited)\x1d",
 			},
 		},
 		{
