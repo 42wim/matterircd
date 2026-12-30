@@ -54,6 +54,7 @@ type emojiIndex struct {
 var getEmojiIndex = sync.OnceValue(func() *emojiIndex {
 	data := emoji.Gemoji()
 	aliasMap := make(map[string]string, (len(data)*6)+len(defaultAliases))
+	skinToneSupported := make(map[string]bool, len(data)*2)
 
 	register := func(name string, unicodeVal string, supportsSkinTone bool) {
 		if name == "" {
@@ -63,6 +64,9 @@ var getEmojiIndex = sync.OnceValue(func() *emojiIndex {
 		// But only if it doesn't already exist, e.g. "angry"
 		if _, exists := aliasMap[name]; !exists {
 			aliasMap[name] = unicodeVal
+			if supportsSkinTone {
+				skinToneSupported[name] = true
+			}
 		}
 
 		if !supportsSkinTone {
@@ -131,6 +135,10 @@ var getEmojiIndex = sync.OnceValue(func() *emojiIndex {
 		} else if rest, ok := strings.CutPrefix(name, "female_"); ok {
 			register("woman_"+rest, unicodeVal, supportsSkinTone)
 			register("woman-"+strings.ReplaceAll(rest, "_", "-"), unicodeVal, supportsSkinTone)
+		} else if rest, ok := strings.CutPrefix(name, "man_"); ok {
+			register("man-"+strings.ReplaceAll(rest, "_", "-"), unicodeVal, supportsSkinTone)
+		} else if rest, ok := strings.CutPrefix(name, "woman_"); ok {
+			register("woman-"+strings.ReplaceAll(rest, "_", "-"), unicodeVal, supportsSkinTone)
 		}
 	}
 
@@ -180,9 +188,12 @@ var getEmojiIndex = sync.OnceValue(func() *emojiIndex {
 	// Register built-in aliases
 	for alias, target := range defaultAliases {
 		targetClean := trimColons(target)
-		// If target resolves to an existing emoji, alias it
+		// If target resolves to an existing emoji, inherit its skin-tone support;
+		// otherwise allow literal non-ASCII Unicode characters.
 		if unicodeVal, exists := aliasMap[targetClean]; exists {
-			registerWithVariants(alias, unicodeVal, true)
+			registerWithVariants(alias, unicodeVal, skinToneSupported[targetClean])
+		} else if target != "" && containsNonASCII(target) {
+			registerWithVariants(alias, target, false)
 		}
 	}
 
@@ -222,9 +233,73 @@ func isValidEmojiCandidate(inner string, idx *emojiIndex, hasCustom bool) bool {
 	return true
 }
 
+func isASCIIAlnum(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+}
+
+func containsNonASCII(s string) bool {
+	for i := range len(s) {
+		if s[i] >= 0x80 {
+			return true
+		}
+	}
+
+	return false
+}
+
+func isURLTerminator(c byte) bool {
+	return c <= ' ' || c == ')' || c == '>' || c == ']' || c == '"' || c == '\''
+}
+
+func scanURLSpanEnd(s string, pos int) int {
+	parenDepth := 0
+
+	for pos < len(s) {
+		c := s[pos]
+		if c == '(' {
+			parenDepth++
+			pos++
+
+			continue
+		}
+
+		if c == ')' && parenDepth > 0 {
+			parenDepth--
+			pos++
+
+			continue
+		}
+
+		if isURLTerminator(c) {
+			break
+		}
+
+		pos++
+	}
+
+	return pos
+}
+
+// skipURLFromColon reports whether s[colonPos:] starts a URL scheme separator
+// ("://" preceded by scheme letters or "mailto:") and returns the index after
+// the URL span so emoji expansion does not corrupt paths/queries containing ":code:".
+func skipURLFromColon(s string, colonPos int) (int, bool) {
+	isScheme := strings.HasPrefix(s[colonPos:], "://") && colonPos > 0 && isASCIIAlnum(s[colonPos-1])
+	if !isScheme {
+		isScheme = colonPos >= 6 && strings.EqualFold(s[colonPos-6:colonPos+1], "mailto:") &&
+			(colonPos == 6 || !isASCIIAlnum(s[colonPos-7]))
+	}
+
+	if !isScheme {
+		return colonPos, false
+	}
+
+	return scanURLSpanEnd(s, colonPos+1), true
+}
+
 // EmojiReplaceAliases scans the input and replaces :alias: tokens with Unicode emojis.
 //
-//nolint:funlen
+//nolint:funlen,gocyclo
 func EmojiReplaceAliases(s string, customAliases map[string]string) string {
 	firstColon := strings.IndexByte(s, ':')
 	if firstColon < 0 || strings.IndexByte(s[firstColon+1:], ':') < 0 {
@@ -244,6 +319,17 @@ func EmojiReplaceAliases(s string, customAliases map[string]string) string {
 	start := firstColon
 
 	for start >= 0 && start+1 < len(s) {
+		if afterURL, skipped := skipURLFromColon(s, start); skipped {
+			nextStart := strings.IndexByte(s[afterURL:], ':')
+			if nextStart < 0 {
+				break
+			}
+
+			start = afterURL + nextStart
+
+			continue
+		}
+
 		nextOff := strings.IndexByte(s[start+1:], ':')
 		if nextOff < 0 {
 			break
@@ -253,6 +339,14 @@ func EmojiReplaceAliases(s string, customAliases map[string]string) string {
 
 		// Empty pair "::" or invalid inner token — treat current colon as new start
 		if nextOff == 0 || !isValidEmojiCandidate(s[start+1:next], idx, hasCustom) {
+			start = next
+
+			continue
+		}
+
+		// Do not expand :code: embedded inside alphanumeric tokens such as MAC
+		// addresses (aa:bb:cc:dd:ee:ff), IPv6 addresses (2001:db8::de:ad), or URNs.
+		if (start > 0 && isASCIIAlnum(s[start-1])) || (next+1 < len(s) && isASCIIAlnum(s[next+1])) {
 			start = next
 
 			continue
@@ -315,6 +409,35 @@ func EmojiFromAlias(alias string, customAliases map[string]string) (string, bool
 	return lookupEmoji(cleaned, GetEmojiMap(), customAliases)
 }
 
+func isMultiPersonZWJTarget(r rune) bool {
+	return r == 0x1F468 || r == 0x1F469 || r == 0x1F9D1 || r == 0x1FAF2
+}
+
+func applyZWJSkinTone(runes []rune, zwjIdx int, tone SkinTone) string {
+	insertAt := zwjIdx
+	if insertAt > 0 && runes[insertAt-1] == 0xFE0F {
+		runes = slices.Delete(runes, insertAt-1, insertAt)
+		insertAt--
+	}
+
+	runes = slices.Insert(runes, insertAt, rune(tone))
+
+	lastZWJ := len(runes) - 1
+	for lastZWJ >= 0 && runes[lastZWJ] != 0x200D {
+		lastZWJ--
+	}
+
+	if lastZWJ >= 0 && lastZWJ+1 < len(runes) && isMultiPersonZWJTarget(runes[lastZWJ+1]) {
+		if runes[len(runes)-1] == 0xFE0F {
+			runes = runes[:len(runes)-1]
+		}
+
+		runes = append(runes, rune(tone))
+	}
+
+	return string(runes)
+}
+
 // applySkinTone places the Fitzpatrick modifier in the correct Unicode sequence position.
 func applySkinTone(baseEmoji string, tone SkinTone) string {
 	if tone == SkinToneNeutral || baseEmoji == "" {
@@ -331,12 +454,13 @@ func applySkinTone(baseEmoji string, tone SkinTone) string {
 		return baseEmoji
 	}
 
-	insertAt := len(runes)
-
-	// Complex ZWJ sequence (e.g. 🙇‍♂): insert skin tone before the first ZWJ (0x200D)
+	// Complex ZWJ sequence (e.g. 🙇‍♂️, 🧑‍🤝‍🧑, 👩‍❤️‍👨): insert before the first ZWJ
+	// and also tone the trailing person rune for multi-person ZWJ sequences per UTS #51.
 	if zwjIdx := slices.Index(runes, 0x200D); zwjIdx != -1 {
-		insertAt = zwjIdx
+		return applyZWJSkinTone(runes, zwjIdx, tone)
 	}
+
+	insertAt := len(runes)
 
 	// Standard emoji: insert before trailing presentation selector \uFE0F if present
 	if insertAt > 0 && runes[insertAt-1] == 0xFE0F {
@@ -348,10 +472,16 @@ func applySkinTone(baseEmoji string, tone SkinTone) string {
 }
 
 func lookupEmoji(alias string, emojiMap map[string]string, customAliases map[string]string) (string, bool) {
-	if len(customAliases) > 0 {
-		if mapped, ok := customAliases[alias]; ok {
-			alias = trimColons(mapped)
+	if mapped, ok := customAliases[alias]; ok {
+		if val, exists := emojiMap[trimColons(mapped)]; exists {
+			return val, true
 		}
+
+		if mapped != "" && containsNonASCII(mapped) {
+			return mapped, true
+		}
+
+		return "", false
 	}
 
 	val, ok := emojiMap[alias]

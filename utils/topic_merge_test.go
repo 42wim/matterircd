@@ -27,6 +27,11 @@ func TestMergeTopicEdit(t *testing.T) {
 	rawExample := "Latest version: [v0.35.0](https://github.com/42wim/matterircd/releases/tag/v0.34.0) 🮇 [matterircd](https://github.com/42wim/matterircd) 🮇 ~~[Old Known Issues](https://docs.google.com/document/d/1WKs-Ytp4MM2KOsDj9Temx5VLeUK_lkGR5La9FHNsSfk/edit)~~"
 	ircExample := FormatTopic(rawExample, defaultOpts)
 
+	// Verify custom Unicode emoji actually expanded in FormatTopic (not a silent literal pass-through).
+	if got := FormatTopic("Status: :smile: :customparty: **online**", defaultOpts); !strings.Contains(got, "🥳") {
+		t.Fatalf("expected FormatTopic to expand custom Unicode emoji :customparty: to 🥳, got %q", got)
+	}
+
 	tests := []struct {
 		name   string
 		rawOld string
@@ -295,9 +300,13 @@ func TestResyncTopicStringsBoundedWindow(t *testing.T) {
 	rawOld := strings.Repeat("-", 2000) + "\n" + strings.Repeat("a", 50000)
 	ircOld := FormatTopic(rawOld, ProcessMessageOpts{})
 
-	got := MergeTopicEdit(rawOld, ircOld, ProcessMessageOpts{})
-	if got != rawOld {
-		t.Fatalf("unchanged MergeTopicEdit returned len=%d, want len=%d", len(got), len(rawOld))
+	// Mutate newIRC so MergeTopicEdit exercises alignTopicSpans and resyncTopicStrings
+	// rather than returning early on newIRC == ircOld.
+	got := MergeTopicEdit(rawOld, ircOld+"!", ProcessMessageOpts{})
+	want := rawOld + "!"
+
+	if got != want {
+		t.Fatalf("MergeTopicEdit returned len=%d, want len=%d", len(got), len(want))
 	}
 }
 

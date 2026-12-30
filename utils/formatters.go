@@ -476,10 +476,6 @@ func formatSummaryText(text string, opts SummaryOpts) string {
 
 	first := true
 	writePart := func(part string) {
-		if !opts.DisableEmoji {
-			part = EmojiReplaceAliases(part, opts.CustomEmoji)
-		}
-
 		if !first {
 			b.WriteByte(' ')
 		}
@@ -546,7 +542,7 @@ func formatSummaryText(text string, opts SummaryOpts) string {
 			continue
 		}
 
-		writePart(markdown2irc(line, opts.BlockquoteChar, opts.InlineCodeChar, opts.LinkText, opts.LinkURL, opts.Unicode))
+		writePart(formatMarkdownAndEmoji(line, false, opts.DisableEmoji, opts.BlockquoteChar, opts.InlineCodeChar, opts.LinkText, opts.LinkURL, opts.CustomEmoji, opts.Unicode))
 
 		if earlyLimit > 0 && b.Len() >= earlyLimit && text != "" {
 			b.WriteByte(' ')
@@ -570,7 +566,7 @@ func appendNonEmptySummaryCode(codeBuf *strings.Builder, raw string, earlyLimit,
 
 func writeSummaryTrailing(raw string, writePart func(string), opts SummaryOpts) {
 	if trailing := strings.TrimSpace(raw); trailing != "" {
-		writePart(markdown2irc(trailing, opts.BlockquoteChar, opts.InlineCodeChar, opts.LinkText, opts.LinkURL, opts.Unicode))
+		writePart(formatMarkdownAndEmoji(trailing, false, opts.DisableEmoji, opts.BlockquoteChar, opts.InlineCodeChar, opts.LinkText, opts.LinkURL, opts.CustomEmoji, opts.Unicode))
 	}
 }
 
@@ -946,7 +942,7 @@ func FormatMarkdownAndEmojiWithOpts(msg string, opts ProcessMessageOpts) string 
 
 func formatMarkdownAndEmojiWithList(msg string, opts ProcessMessageOpts, allowUnorderedList, inDiffBlock bool) string {
 	if !opts.DisableMarkdown {
-		msg = markdown2ircWithList(msg, opts.BlockquoteChar, opts.InlineCodeChar, opts.LinkText, opts.LinkURL, opts.Unicode, allowUnorderedList, inDiffBlock)
+		return markdown2ircWithListAndEmoji(msg, opts.BlockquoteChar, opts.InlineCodeChar, opts.LinkText, opts.LinkURL, opts.Unicode, allowUnorderedList, inDiffBlock, opts.DisableEmoji, opts.CustomEmoji)
 	}
 
 	if !opts.DisableEmoji {
@@ -958,7 +954,7 @@ func formatMarkdownAndEmojiWithList(msg string, opts ProcessMessageOpts, allowUn
 
 func formatMarkdownAndEmoji(msg string, disableMarkdown, disableEmoji bool, blockQuoteChar, inlineCode, linkText, linkURL string, customEmoji map[string]string, enableUnicode bool) string {
 	if !disableMarkdown {
-		msg = markdown2irc(msg, blockQuoteChar, inlineCode, linkText, linkURL, enableUnicode)
+		return markdown2ircWithListAndEmoji(msg, blockQuoteChar, inlineCode, linkText, linkURL, enableUnicode, true, false, disableEmoji, customEmoji)
 	}
 
 	if !disableEmoji {
@@ -1118,8 +1114,13 @@ func Irc2Markdown(msg string) string {
 			continue
 		}
 
-		// Supported formatting character
-		b.WriteString(emp)
+		// Skip empty toggle pairs (e.g. \x02\x02 color guards), whether or not
+		// the emphasis code is currently open on the stack.
+		if i+1 < len(msg) && msg[i+1] == char {
+			i += 2
+
+			continue
+		}
 
 		// Closing emphasis: if active, remove the most-recent matching entry
 		found := -1
@@ -1131,6 +1132,9 @@ func Irc2Markdown(msg string) string {
 				break
 			}
 		}
+
+		// Supported formatting character
+		b.WriteString(emp)
 
 		if found >= 0 {
 			copy(stack[found:stackLen-1], stack[found+1:stackLen])
@@ -1153,12 +1157,21 @@ func Irc2Markdown(msg string) string {
 	return b.String()
 }
 
+func isReverseLinkURL(url string) bool {
+	if url == "" || strings.ContainsAny(url, " \t\r\n") {
+		return false
+	}
+
+	return strings.Contains(url, "://") || strings.HasPrefix(url, "mailto:") || strings.HasPrefix(url, "www.")
+}
+
 // reverseLinks converts IRC formatted links \x1ftext\x1f (url) back to [text](url)
 //
-//nolint:funlen
+//nolint:funlen,gocyclo
 func reverseLinks(msg string) string {
 	var b strings.Builder
 
+	pm := newParenMatcher(msg)
 	start := 0
 	i := 0
 
@@ -1176,6 +1189,11 @@ func reverseLinks(msg string) string {
 		}
 
 		absCloseIdx := absIdx + 1 + closeIdx
+		if absCloseIdx == absIdx+1 {
+			i = absCloseIdx + 1
+
+			continue
+		}
 
 		// Only spaces or non-breaking spaces (\u00a0) are allowed between \x1f and '('.
 		pos := absCloseIdx + 1
@@ -1203,24 +1221,27 @@ func reverseLinks(msg string) string {
 
 		absParenStart := pos
 
-		parenEndOffset := strings.IndexByte(msg[absParenStart+1:], ')')
-		if parenEndOffset == -1 {
-			break
+		absParenEnd := pm.match(absParenStart)
+		if absParenEnd == -1 {
+			i = absCloseIdx + 1
+
+			continue
 		}
 
-		absParenEnd := absParenStart + 1 + parenEndOffset
+		text := msg[absIdx+1 : absCloseIdx]
+		url := strings.ReplaceAll(msg[absParenStart+1:absParenEnd], "\x1d", "")
+
+		if !isReverseLinkURL(url) {
+			i = absCloseIdx + 1
+
+			continue
+		}
 
 		if start == 0 {
 			b.Grow(len(msg))
 		}
 
 		b.WriteString(msg[start:absIdx])
-
-		text := msg[absIdx+1 : absCloseIdx]
-		url := msg[absParenStart+1 : absParenEnd]
-
-		// Clean up italics from the URL if the IRC client moved them inside the parens
-		url = strings.ReplaceAll(url, "\x1d", "")
 
 		b.WriteString("[")
 		b.WriteString(text)
@@ -2012,9 +2033,10 @@ func inlineCodeDelims(inlineCode string) (string, string) {
 }
 
 type mdToken struct {
-	prefix string
-	body   string
-	suffix string
+	prefix     string
+	body       string
+	suffix     string
+	guardColor bool
 }
 
 func appendToken(b *strings.Builder, tokens []mdToken, totalLen int, before string, tok mdToken) []mdToken {
@@ -2493,6 +2515,66 @@ func needsColorResetGuard(closeCode string, nextByte byte) bool {
 	}
 }
 
+func needsColorOpenGuard(openCode, next string) bool {
+	if openCode == "" || next == "" {
+		return false
+	}
+
+	start := max(len(openCode)-14, 0)
+	for k := len(openCode) - 1; k >= start; k-- {
+		switch openCode[k] {
+		case '\x03':
+			if skipIRCColorDigits(openCode, k+1) != len(openCode) {
+				return false
+			}
+
+			return mircColorContinues(openCode[k+1:], next)
+		case '\x04':
+			if skipIRCHexDigits(openCode, k+1) != len(openCode) {
+				return false
+			}
+
+			return hexColorContinues(openCode[k+1:], next)
+		}
+	}
+
+	return false
+}
+
+func isASCIIDigit(b byte) bool {
+	return b >= '0' && b <= '9'
+}
+
+func startsCommaDigit(s string) bool {
+	return len(s) > 1 && s[0] == ',' && isASCIIDigit(s[1])
+}
+
+func mircColorContinues(params, next string) bool {
+	switch len(params) {
+	case 0:
+		return isASCIIDigit(next[0])
+	case 1:
+		return isASCIIDigit(next[0]) || startsCommaDigit(next)
+	case 2:
+		return startsCommaDigit(next)
+	default:
+		commaIdx := strings.IndexByte(params, ',')
+
+		return commaIdx >= 0 && len(params)-commaIdx-1 == 1 && isASCIIDigit(next[0])
+	}
+}
+
+func hexColorContinues(params, next string) bool {
+	switch len(params) {
+	case 0:
+		return isHexDigit(next[0])
+	case 6:
+		return next[0] == ',' && hasHexDigits6(next, 1)
+	default:
+		return false
+	}
+}
+
 func imageLabelPrefix(useUnicode, hasAlt bool) string {
 	if useUnicode {
 		if hasAlt {
@@ -2509,8 +2591,82 @@ func imageLabelPrefix(useUnicode, hasAlt bool) string {
 	return "[image]"
 }
 
-func writeLinkOrImage(b *strings.Builder, linkText string, urlID int, firstURLByte, nextByte byte, isImage, useUnicode bool, lf linkFormat) {
-	b.WriteString(lf.textOpen)
+func colorCodeMayContinue(code string) bool {
+	if code == "" {
+		return false
+	}
+
+	start := max(len(code)-14, 0)
+	for k := len(code) - 1; k >= start; k-- {
+		switch code[k] {
+		case '\x03':
+			if skipIRCColorDigits(code, k+1) != len(code) {
+				return false
+			}
+
+			params := code[k+1:]
+			commaIdx := strings.IndexByte(params, ',')
+
+			return commaIdx < 0 || len(params)-commaIdx <= 2
+		case '\x04':
+			if skipIRCHexDigits(code, k+1) != len(code) {
+				return false
+			}
+
+			return len(code)-k <= 13
+		}
+	}
+
+	return false
+}
+
+func writeTokenPlaceholder(b *strings.Builder, id int) {
+	b.WriteByte('\x00')
+	b.WriteString(strconv.Itoa(id))
+	b.WriteByte('\x00')
+}
+
+func appendGuardColorToken(b *strings.Builder, tokens []mdToken, code string) []mdToken {
+	if !colorCodeMayContinue(code) {
+		b.WriteString(code)
+
+		return tokens
+	}
+
+	id := len(tokens)
+	tokens = append(tokens, mdToken{body: code, guardColor: true})
+
+	writeTokenPlaceholder(b, id)
+
+	return tokens
+}
+
+func appendLinkOpenToken(b *strings.Builder, tokens []mdToken, code string) []mdToken {
+	if code == "" {
+		return tokens
+	}
+
+	guard := colorCodeMayContinue(code)
+	if !guard && !isASCIIAlnum(code[len(code)-1]) {
+		b.WriteString(code)
+
+		return tokens
+	}
+
+	id := len(tokens)
+	tokens = append(tokens, mdToken{body: code, guardColor: guard})
+
+	writeTokenPlaceholder(b, id)
+
+	return tokens
+}
+
+func writeLinkOrImage(b *strings.Builder, tokens []mdToken, linkText string, urlID int, resolvedURL string, isImage, useUnicode bool, lf linkFormat) []mdToken {
+	if isImage {
+		b.WriteString(lf.textOpen)
+	} else {
+		tokens = appendLinkOpenToken(b, tokens, lf.textOpen)
+	}
 
 	switch {
 	case isImage && linkText != "":
@@ -2531,35 +2687,30 @@ func writeLinkOrImage(b *strings.Builder, linkText string, urlID int, firstURLBy
 		b.WriteByte('(')
 		b.WriteString(lf.parenClose)
 
-		if lf.urlOpen == "" && needsColorResetGuard(lf.parenClose, firstURLByte) {
+		if lf.urlOpen == "" && needsColorResetGuard(lf.parenClose, byteAt(resolvedURL, 0)) {
 			b.WriteString("\x02\x02")
 		}
 
 		b.WriteString(lf.urlOpen)
-		b.WriteByte('\x00')
-		b.WriteString(strconv.Itoa(urlID))
-		b.WriteByte('\x00')
-		b.WriteString(lf.urlClose)
-		b.WriteString(lf.parenOpen)
-		b.WriteByte(')')
-		b.WriteString(lf.parenClose)
 
-		if needsColorResetGuard(lf.parenClose, nextByte) {
+		if lf.urlOpen != "" && needsColorOpenGuard(lf.urlOpen, resolvedURL) {
 			b.WriteString("\x02\x02")
 		}
 
-		return
+		writeTokenPlaceholder(b, urlID)
+		b.WriteString(lf.urlClose)
+		b.WriteString(lf.parenOpen)
+		b.WriteByte(')')
+
+		return appendGuardColorToken(b, tokens, lf.parenClose)
 	}
 
 	b.WriteString(lf.urlOpen)
-	b.WriteString("(\x00")
-	b.WriteString(strconv.Itoa(urlID))
-	b.WriteString("\x00)")
-	b.WriteString(lf.urlClose)
+	b.WriteByte('(')
+	writeTokenPlaceholder(b, urlID)
+	b.WriteByte(')')
 
-	if needsColorResetGuard(lf.urlClose, nextByte) {
-		b.WriteString("\x02\x02")
-	}
+	return appendGuardColorToken(b, tokens, lf.urlClose)
 }
 
 func isRedundantLinkLabel(label, url string) bool {
@@ -2600,10 +2751,22 @@ func wrapIRCFormat(open, text, closeCode string) string {
 		return text
 	}
 
+	guard := needsColorOpenGuard(open, text)
+
 	var b strings.Builder
 
-	b.Grow(len(open) + len(text) + len(closeCode))
+	extra := 0
+	if guard {
+		extra = 2
+	}
+
+	b.Grow(len(open) + extra + len(text) + len(closeCode))
 	b.WriteString(open)
+
+	if guard {
+		b.WriteString("\x02\x02")
+	}
+
 	b.WriteString(text)
 	b.WriteString(closeCode)
 
@@ -2767,6 +2930,17 @@ func writeDelimitedParts(b *strings.Builder, textParts []string, byteParts ...[]
 	}
 }
 
+func writeGuardedIRC(b *strings.Builder, open, text, closeCode string) {
+	b.WriteString(open)
+
+	if needsColorOpenGuard(open, text) {
+		b.WriteString("\x02\x02")
+	}
+
+	b.WriteString(text)
+	b.WriteString(closeCode)
+}
+
 // FormatLink formats a label and URL using MarkdownLinkText / MarkdownLinkURL
 // IRC formatting semantics, matching Markdown links [label](url).
 // It assumes standalone or whitespace-delimited placement and does not append
@@ -2786,23 +2960,16 @@ func FormatLink(label, url, linkText, linkURL string) string {
 		return wrapIRCFormat(lf.urlOpen, url, lf.urlClose)
 	}
 
-	guard := lf.parenOpen != "" && lf.urlOpen == "" && needsColorResetGuard(lf.parenClose, url[0])
 	n := len(lf.textOpen) + len(label) + len(lf.textClose) + len("\u00a0") +
-		len(lf.urlOpen) + 2 + len(url) + len(lf.urlClose)
-
+		len(lf.urlOpen) + 2 + len(url) + len(lf.urlClose) + 4
 	if lf.parenOpen != "" {
 		n += 2 * (len(lf.parenOpen) + len(lf.parenClose))
-		if guard {
-			n += 2
-		}
 	}
 
 	var b strings.Builder
 
 	b.Grow(n)
-	b.WriteString(lf.textOpen)
-	b.WriteString(label)
-	b.WriteString(lf.textClose)
+	writeGuardedIRC(&b, lf.textOpen, label, lf.textClose)
 	b.WriteString("\u00a0")
 
 	if lf.parenOpen == "" {
@@ -2819,13 +2986,11 @@ func FormatLink(label, url, linkText, linkURL string) string {
 	b.WriteByte('(')
 	b.WriteString(lf.parenClose)
 
-	if guard {
+	if lf.urlOpen == "" && needsColorResetGuard(lf.parenClose, url[0]) {
 		b.WriteString("\x02\x02")
 	}
 
-	b.WriteString(lf.urlOpen)
-	b.WriteString(url)
-	b.WriteString(lf.urlClose)
+	writeGuardedIRC(&b, lf.urlOpen, url, lf.urlClose)
 	b.WriteString(lf.parenOpen)
 	b.WriteByte(')')
 	b.WriteString(lf.parenClose)
@@ -2904,15 +3069,14 @@ func replaceLinksAndImages(msg string, tokens []mdToken, linkTextOpen, linkURLOp
 		b.WriteString(msg[start:matchStart])
 
 		resolvedURL := restoreTokens(rawURL, tokens, "", "")
+		resolvedLabel := restoreTokens(linkText, tokens, "", "")
 		urlID := len(tokens)
 		tokens = append(tokens, mdToken{body: resolvedURL})
 
-		if !isImage && isRedundantLinkLabel(restoreTokens(linkText, tokens, "", ""), resolvedURL) {
-			b.WriteByte('\x00')
-			b.WriteString(strconv.Itoa(urlID))
-			b.WriteByte('\x00')
+		if !isImage && isRedundantLinkLabel(resolvedLabel, resolvedURL) {
+			writeTokenPlaceholder(&b, urlID)
 		} else {
-			writeLinkOrImage(&b, linkText, urlID, byteAt(resolvedURL, 0), byteAt(msg, closeParen+1), isImage, useUnicode, lf)
+			tokens = writeLinkOrImage(&b, tokens, linkText, urlID, resolvedURL, isImage, useUnicode, lf)
 		}
 
 		start = closeParen + 1
@@ -2950,22 +3114,108 @@ func ircToggleBit(c byte) uint8 {
 	}
 }
 
-func writeIRCToggles(b *strings.Builder, mask uint8) {
+func appendIRCToggles(dst []byte, mask uint8) []byte {
 	if mask&ircToggleBold != 0 {
-		b.WriteByte('\x02')
+		dst = append(dst, '\x02')
 	}
 
 	if mask&ircToggleItalic != 0 {
-		b.WriteByte('\x1d')
+		dst = append(dst, '\x1d')
 	}
 
 	if mask&ircToggleStrike != 0 {
-		b.WriteByte('\x1e')
+		dst = append(dst, '\x1e')
 	}
 
 	if mask&ircToggleUnderline != 0 {
-		b.WriteByte('\x1f')
+		dst = append(dst, '\x1f')
 	}
+
+	return dst
+}
+
+func ircToggleMask(s string) uint8 {
+	var mask uint8
+
+	for i := 0; i < len(s); {
+		switch s[i] {
+		case '\x03':
+			i = skipIRCColorDigits(s, i+1)
+		case '\x04':
+			i = skipIRCHexDigits(s, i+1)
+		case '\x0f':
+			mask = 0
+			i++
+		default:
+			mask ^= ircToggleBit(s[i])
+			i++
+		}
+	}
+
+	return mask
+}
+
+func writeIRCToggles(b *strings.Builder, mask uint8) {
+	var buf [4]byte
+
+	b.Write(appendIRCToggles(buf[:0], mask))
+}
+
+func appendPeekText(dst []byte, src string) []byte {
+	rem := cap(dst) - len(dst)
+	if rem <= 0 || src == "" {
+		return dst
+	}
+
+	if len(src) > rem {
+		src = src[:rem]
+	}
+
+	return append(dst, src...)
+}
+
+func peekRestoredPrefix(s string, i int, tokens []mdToken, buf []byte) string {
+	if i >= len(s) {
+		return ""
+	}
+
+	if s[i] != '\x00' && strings.IndexByte(s[i:min(len(s), i+cap(buf))], '\x00') < 0 {
+		return s[i:]
+	}
+
+	for i < len(s) && len(buf) < cap(buf) {
+		if s[i] != '\x00' {
+			buf = append(buf, s[i])
+			i++
+
+			continue
+		}
+
+		endOff := strings.IndexByte(s[i+1:], '\x00')
+		if endOff == -1 {
+			buf = appendPeekText(buf, s[i:])
+
+			break
+		}
+
+		nextIdx := i + endOff + 2
+
+		id, err := strconv.Atoi(s[i+1 : i+1+endOff])
+		if err != nil || id < 0 || id >= len(tokens) {
+			buf = appendPeekText(buf, s[i:nextIdx])
+			i = nextIdx
+
+			continue
+		}
+
+		tok := tokens[id]
+		buf = appendPeekText(buf, tok.prefix)
+		buf = appendPeekText(buf, tok.body)
+		buf = appendPeekText(buf, tok.suffix)
+		i = nextIdx
+	}
+
+	return string(buf)
 }
 
 // restoreTokens expands \x00<id>\x00 placeholders, keeping outer IRC toggle
@@ -2990,8 +3240,9 @@ func restoreTokens(s string, tokens []mdToken, open, closeCode string) string {
 	b.Grow(len(s) + len(open) + len(closeCode) + 32)
 
 	var (
-		active uint8
-		styled bool
+		active      uint8
+		activeColor string
+		styled      bool
 	)
 
 	writeChunk := func(chunk string) {
@@ -3005,9 +3256,36 @@ func restoreTokens(s string, tokens []mdToken, open, closeCode string) string {
 			styled = true
 		}
 
-		for j := range len(chunk) {
-			if bit := ircToggleBit(chunk[j]); bit != 0 {
-				active ^= bit
+		for j := 0; j < len(chunk); {
+			switch chunk[j] {
+			case '\x03':
+				end := skipIRCColorDigits(chunk, j+1)
+				if end == j+1 {
+					activeColor = ""
+				} else {
+					activeColor = chunk[j:end]
+				}
+
+				j = end
+			case '\x04':
+				end := skipIRCHexDigits(chunk, j+1)
+				if end == j+1 {
+					activeColor = ""
+				} else {
+					activeColor = chunk[j:end]
+				}
+
+				j = end
+			case '\x0f':
+				active = 0
+				activeColor = ""
+				j++
+			default:
+				if bit := ircToggleBit(chunk[j]); bit != 0 {
+					active ^= bit
+				}
+
+				j++
 			}
 		}
 
@@ -3055,6 +3333,14 @@ func restoreTokens(s string, tokens []mdToken, open, closeCode string) string {
 			writeChunk(tok.suffix)
 
 			i = nextIdx
+
+			if tok.guardColor && i < len(s) {
+				var peekBuf [8]byte
+
+				if needsColorOpenGuard(tok.body, peekRestoredPrefix(s, i, tokens, peekBuf[:0])) {
+					b.WriteString("\x02\x02")
+				}
+			}
 
 			continue
 		}
@@ -3119,12 +3405,14 @@ func restoreTokens(s string, tokens []mdToken, open, closeCode string) string {
 			}
 
 			if s[i] == '\x03' && (i+1 >= len(s) || s[i+1] < '0' || s[i+1] > '9') {
+				activeColor = ""
 				i++
 
 				continue
 			}
 
 			if s[i] == '\x04' && (i+1 >= len(s) || !isHexDigit(s[i+1])) {
+				activeColor = ""
 				i++
 
 				continue
@@ -3133,9 +3421,21 @@ func restoreTokens(s string, tokens []mdToken, open, closeCode string) string {
 			break
 		}
 
-		// Re-open any still-active toggles if more content follows.
-		if active != 0 && i < len(s) {
-			writeIRCToggles(&b, active)
+		// Re-open any still-active toggles and outer color if more content follows.
+		if i < len(s) {
+			if active != 0 {
+				writeIRCToggles(&b, active)
+			}
+
+			if activeColor != "" {
+				b.WriteString(activeColor)
+
+				var peekBuf [8]byte
+
+				if needsColorOpenGuard(activeColor, peekRestoredPrefix(s, i, tokens, peekBuf[:0])) {
+					b.WriteString("\x02\x02")
+				}
+			}
 		}
 	}
 
@@ -3146,23 +3446,45 @@ func restoreTokens(s string, tokens []mdToken, open, closeCode string) string {
 	return b.String()
 }
 
-func formatInlineMarkdown(msg, inlineCode, linkText, linkURL string, bold, useUnicode bool) string {
-	if msg == "" {
+func extractTrailingColorCode(openCode string) string {
+	if openCode == "" {
+		return ""
+	}
+
+	start := max(len(openCode)-14, 0)
+	for k := len(openCode) - 1; k >= start; k-- {
+		switch openCode[k] {
+		case '\x03':
+			if end := skipIRCColorDigits(openCode, k+1); end == len(openCode) && end > k+1 {
+				return openCode[k:end]
+			}
+
+			return ""
+		case '\x04':
+			if end := skipIRCHexDigits(openCode, k+1); end == len(openCode) && end > k+1 {
+				return openCode[k:end]
+			}
+
+			return ""
+		}
+	}
+
+	return ""
+}
+
+func formatInlineMarkdownWithEmoji(msg, inlineCode, linkText, linkURL string, bold, useUnicode, disableEmoji bool, customEmoji map[string]string) string {
+	return formatInlineMarkdownWithOuter(msg, inlineCode, linkText, linkURL, "", "", bold, useUnicode, disableEmoji, customEmoji)
+}
+
+func maybeReplaceEmoji(msg string, disableEmoji bool, customEmoji map[string]string) string {
+	if disableEmoji {
 		return msg
 	}
 
-	if !bold && !hasInlineMarkdownTrigger(msg) {
-		return msg
-	}
+	return EmojiReplaceAliases(msg, customEmoji)
+}
 
-	var tokenBuf [8]mdToken
-
-	work, tokens := tokenizeCodeAndEscapes(msg, inlineCode, tokenBuf[:0])
-
-	if strings.Contains(work, "](") {
-		work, tokens = replaceLinksAndImages(work, tokens, linkText, linkURL, useUnicode)
-	}
-
+func applyInlineEmphasis(work string, bold bool) string {
 	boldItalicStart, boldItalicEnd := "\x02\x1d", "\x1d\x02"
 	boldStart, boldEnd := "\x02", "\x02"
 
@@ -3187,8 +3509,35 @@ func formatInlineMarkdown(msg, inlineCode, linkText, linkURL string, bold, useUn
 		work = replacePattern(work, "~~", "\x1e", "\x1e", false)
 	}
 
+	return work
+}
+
+func formatInlineMarkdownWithOuter(msg, inlineCode, linkText, linkURL, outerOpen, outerClose string, bold, useUnicode, disableEmoji bool, customEmoji map[string]string) string {
+	if msg == "" {
+		return msg
+	}
+
+	if !bold && outerOpen == "" && outerClose == "" && !hasInlineMarkdownTrigger(msg) {
+		return maybeReplaceEmoji(msg, disableEmoji, customEmoji)
+	}
+
+	var tokenBuf [8]mdToken
+
+	work, tokens := tokenizeCodeAndEscapes(msg, inlineCode, tokenBuf[:0])
+
+	if strings.Contains(work, "](") {
+		work, tokens = replaceLinksAndImages(work, tokens, linkText, linkURL, useUnicode)
+	}
+
+	work = applyInlineEmphasis(work, bold)
+	work = maybeReplaceEmoji(work, disableEmoji, customEmoji)
+
 	if bold {
 		return restoreTokens(work, tokens, "\x02", "\x02")
+	}
+
+	if outerOpen != "" || outerClose != "" {
+		return restoreTokens(outerOpen+work+outerClose, tokens, "", "")
 	}
 
 	return restoreTokens(work, tokens, "", "")
@@ -3453,13 +3802,17 @@ func markdown2irc(msg, blockQuoteChar, inlineCode, linkText, linkURL string, ena
 }
 
 func markdown2ircWithList(msg, blockQuoteChar, inlineCode, linkText, linkURL string, enableUnicode, allowUnorderedList, inDiffBlock bool) string {
+	return markdown2ircWithListAndEmoji(msg, blockQuoteChar, inlineCode, linkText, linkURL, enableUnicode, allowUnorderedList, inDiffBlock, true, nil)
+}
+
+func markdown2ircWithListAndEmoji(msg, blockQuoteChar, inlineCode, linkText, linkURL string, enableUnicode, allowUnorderedList, inDiffBlock, disableEmoji bool, customEmoji map[string]string) string {
 	if msg == "" {
 		return msg
 	}
 
 	trimmedStart := strings.TrimLeft(msg, " \t")
 	if !hasMarkdownBlockTrigger(trimmedStart, blockQuoteChar) && !hasInlineMarkdownTrigger(msg) {
-		return msg
+		return maybeReplaceEmoji(msg, disableEmoji, customEmoji)
 	}
 
 	quotePrefix, content, hasQuote, quoteChanged := parseMarkdownQuotePrefix(msg, blockQuoteChar)
@@ -3487,7 +3840,7 @@ func markdown2ircWithList(msg, blockQuoteChar, inlineCode, linkText, linkURL str
 		}
 
 		marker := markers[level-1]
-		formatted := formatInlineMarkdown(headingText, inlineCode, linkText, linkURL, level <= 2, enableUnicode)
+		formatted := formatInlineMarkdownWithEmoji(headingText, inlineCode, linkText, linkURL, level <= 2, enableUnicode, disableEmoji, customEmoji)
 
 		return quotePrefix + marker + " " + formatted + " " + marker + actionSuffix
 	}
@@ -3495,13 +3848,13 @@ func markdown2ircWithList(msg, blockQuoteChar, inlineCode, linkText, linkURL str
 	// Unordered list (-, *, +)
 	if allowUnorderedList {
 		if listPrefix, itemText, ok := parseUnorderedList(content, enableUnicode); ok {
-			formatted := formatInlineMarkdown(itemText, inlineCode, linkText, linkURL, false, enableUnicode)
+			formatted := formatInlineMarkdownWithEmoji(itemText, inlineCode, linkText, linkURL, false, enableUnicode, disableEmoji, customEmoji)
 
 			return quotePrefix + listPrefix + formatted
 		}
 	}
 
-	formatted := formatInlineMarkdown(content, inlineCode, linkText, linkURL, false, enableUnicode)
+	formatted := formatInlineMarkdownWithEmoji(content, inlineCode, linkText, linkURL, false, enableUnicode, disableEmoji, customEmoji)
 	if !hasQuote {
 		return formatted
 	}
@@ -4404,10 +4757,7 @@ func formatTableRowCells(row []string, numCols int, colWidths []int, opts Proces
 			continue
 		}
 
-		cell := formatInlineMarkdown(row[c], opts.InlineCodeChar, opts.LinkText, opts.LinkURL, bold, opts.Unicode)
-		if !opts.DisableEmoji {
-			cell = EmojiReplaceAliases(cell, opts.CustomEmoji)
-		}
+		cell := formatInlineMarkdownWithEmoji(row[c], opts.InlineCodeChar, opts.LinkText, opts.LinkURL, bold, opts.Unicode, opts.DisableEmoji, opts.CustomEmoji)
 
 		fmtCells[c] = cell
 		widths[c] = ircDisplayWidth(cell)

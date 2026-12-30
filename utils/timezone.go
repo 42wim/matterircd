@@ -11,6 +11,8 @@ const (
 	maxValidTimezones = 600
 	// maxInvalidTimezones bounds negative caching for malformed timezone names.
 	maxInvalidTimezones = 128
+	// maxTimezoneNameLen caps lookup inputs above the longest IANA zone name (~32B).
+	maxTimezoneNameLen = 64
 )
 
 var (
@@ -25,7 +27,7 @@ var (
 // on-demand WHOIS/AWAY lookups do not repeatedly read /usr/share/zoneinfo.
 func LoadLocation(tz string) (*time.Location, bool) {
 	tz = strings.TrimSpace(tz)
-	if tz == "" {
+	if tz == "" || len(tz) > maxTimezoneNameLen {
 		return nil, false
 	}
 
@@ -65,9 +67,11 @@ func LoadLocation(tz string) (*time.Location, bool) {
 		return loc, true
 	}
 
-	if len(invalidTZCache) < maxInvalidTimezones {
-		invalidTZCache[tz] = struct{}{}
+	if len(invalidTZCache) >= maxInvalidTimezones {
+		clear(invalidTZCache)
 	}
+
+	invalidTZCache[strings.Clone(tz)] = struct{}{}
 
 	tzCacheMu.Unlock()
 
@@ -167,8 +171,13 @@ func FormatCustomStatusWithLocations(baseText string, expiresAt time.Time, viewe
 	}
 
 	if userLoc != nil {
-		userTimeStr := expiresAt.In(userLoc).Format("15:04")
-		if userTimeStr != timeStr {
+		expUser := expiresAt.In(userLoc)
+		userTimeStr := expUser.Format("15:04")
+		sameDay := expUser.Year() == expViewer.Year() && expUser.YearDay() == expViewer.YearDay()
+
+		if !sameDay {
+			dateStr += ", local time: " + expUser.Format("Mon, 02 Jan 15:04")
+		} else if userTimeStr != timeStr {
 			dateStr += ", local time: " + userTimeStr
 		}
 	}
