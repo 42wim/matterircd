@@ -539,7 +539,9 @@ func (r *RocketChat) runHeavyReconnect() {
 		}
 
 		if r.rc != nil {
-			err := r.rc.RefreshRoomsAndSubs(r.ctx)
+			const reconnectRoomsFreshWindow = 30 * time.Second
+
+			err := r.rc.RefreshRoomsAndSubsIfStale(r.ctx, reconnectRoomsFreshWindow)
 			if err != nil {
 				logger.Debugf("rocketchat reconnect room refresh failed: %v", err)
 			}

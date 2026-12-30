@@ -876,6 +876,21 @@ func (m *Client) GetChannelUsers(ctx context.Context, channelID string) ([]*mode
 	idx := 0
 	retryCount := 0
 
+	// Use GET /api/v4/users?in_channel=<id>&page=N&per_page=200 rather than
+	// GET /api/v4/channels/<id>/members:
+	//   - /channels/<id>/members only returns ChannelMember rows (user_id/roles,
+	//     no usernames or profiles), which would trigger N+1 GET /api/v4/users/<id>
+	//     lookups for any member absent from the team user cache (bots, guests,
+	//     cross-team users, or channels synced before AsyncUserPrefetch completes).
+	//   - /channels/<id>/members also includes deactivated accounts (no active
+	//     filter) and shares the same per_page=200 pagination cap.
+	//   - Streaming /users?in_channel=<id> through updateUsersFromJSON populates
+	//     both channel membership and user caches in one pass.
+	//
+	// TODO: If lazy-joining 1,500+ member channels becomes a latency bottleneck,
+	// consider bounded concurrent pagination of /users?in_channel=<id> (e.g.
+	// using /channels/<id>/stats member_count or fanning out after page 0 returns
+	// a full batchSize page).
 	for {
 		if m.IsAborted(ctx) {
 			return nil, errors.New("login aborted")

@@ -43,6 +43,7 @@ type Client struct {
 	usersTotal                atomic.Int64
 	lastSync                  atomic.Int64
 	lastDisconnect            atomic.Int64
+	lastReconnectRoomsSync    atomic.Int64
 	reconnectMessageSyncLimit atomic.Int64
 
 	logger        *logrus.Entry

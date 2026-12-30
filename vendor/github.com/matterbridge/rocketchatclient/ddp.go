@@ -1295,18 +1295,24 @@ func (c *Client) syncAfterReconnect(ctx context.Context, conn *ddpConn, prevSync
 	syncCtx, cancel := context.WithTimeout(ctx, reconnectSyncTimeout)
 	defer cancel()
 
-	subsResp, err := c.GetSubscriptions(syncCtx, &since)
-	if err == nil {
+	c.lastReconnectRoomsSync.Store(0)
+
+	subsResp, subsErr := c.GetSubscriptions(syncCtx, &since)
+	if subsErr == nil {
 		c.applyReconnectSubscriptions(syncCtx, conn, subsResp)
 	} else {
-		c.logger.Warnf("reconnect subscriptions.get: %s", err)
+		c.logger.Warnf("reconnect subscriptions.get: %s", subsErr)
 	}
 
-	roomsResp, err := c.GetRooms(syncCtx, &since)
-	if err == nil {
+	roomsResp, roomsErr := c.GetRooms(syncCtx, &since)
+	if roomsErr == nil {
 		c.applyReconnectRooms(syncCtx, conn, roomsResp)
 	} else {
-		c.logger.Warnf("reconnect rooms.get: %s", err)
+		c.logger.Warnf("reconnect rooms.get: %s", roomsErr)
+	}
+
+	if subsErr == nil && roomsErr == nil {
+		c.lastReconnectRoomsSync.Store(time.Now().UnixNano())
 	}
 
 	if !skipMsgSync {
@@ -1385,6 +1391,8 @@ func (c *Client) applyReconnectRooms(ctx context.Context, conn *ddpConn, resp *R
 			room: cloneRoom(room),
 		})
 	}
+
+	c.seedUsersFromRooms(resp.Update)
 }
 
 func (c *Client) syncOpenRoomsMessages(ctx context.Context, conn *ddpConn, since time.Time) {

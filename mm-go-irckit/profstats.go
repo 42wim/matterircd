@@ -168,7 +168,9 @@ type globalProfStats struct {
 
 func newGlobalProfStats() *globalProfStats {
 	return &globalProfStats{
-		startTime: time.Now(),
+		// Strip monotonic clock so UptimeSeconds includes system suspend/resume
+		// wall-clock elapsed time, matching Timestamp and session uptimes.
+		startTime: time.Now().Round(0),
 		protos:    make(map[string]*protocolCounters),
 		sessions:  make(map[*User]struct{}),
 	}
@@ -716,15 +718,16 @@ func scrapeLiveSessions(bridges map[string]BridgeStatsSnapshot) {
 // CollectProfilingSnapshot captures a consistent point-in-time snapshot of all
 // profiling counters, live session counts, and runtime/OS metrics.
 func CollectProfilingSnapshot() ProfilingSnapshot {
-	now := time.Now()
+	now := time.Now().UTC()
+	startedAt := profStats.startTime.UTC()
 	bridges := snapshotBridgeCounters()
 	scrapeLiveSessions(bridges)
 
 	return ProfilingSnapshot{
 		PID:           os.Getpid(),
-		StartedAt:     profStats.startTime.UTC(),
-		Timestamp:     now.UTC(),
-		UptimeSeconds: now.Sub(profStats.startTime).Seconds(),
+		StartedAt:     startedAt,
+		Timestamp:     now,
+		UptimeSeconds: max(now.Sub(startedAt).Seconds(), 0),
 		Runtime:       collectRuntimeStats(),
 		Clients:       int(activeClients.Load()),
 		IRC: IRCStatsSnapshot{
