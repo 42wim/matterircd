@@ -1846,10 +1846,9 @@ func processSummaryWord(b *strings.Builder, word, uncounted, ellipsis string, cu
 		// IRC token boundary check to avoid splitting \x03NN,MM or \x04RRGGBB sequences
 		cut = snapBeforeIRCToken(word, cut)
 
-		prefix := word[:cut]
-		b.WriteString(prefix)
+		b.WriteString(word[:cut])
 
-		if hasOpenIRCFormatting(prefix) {
+		if hasOpenIRCFormatting(b.String()) {
 			b.WriteByte('\x0f')
 		}
 
@@ -5220,7 +5219,7 @@ func emitASCIIGridTables(text, prefix string, emitPlain, yield func(string)) boo
 	}
 
 	if plainFrom < len(lines) {
-		emitPlainLines(lines[plainFrom:], prefix, emitPlain, yield)
+		emitPlain(strings.Join(lines[plainFrom:], "\n"))
 	}
 
 	return true
@@ -5371,8 +5370,12 @@ func WrapMessage(msg string, maxLen int, hardLineSplit ...bool) string {
 func hardSplitWrapWord(b *strings.Builder, msg string, lastWrite, lineStart, wordEnd, maxLen, lineLen, wordsOnLine int, linePrefix string) (int, int, int) {
 	for lineLen > maxLen {
 		chunkLimit := maxLen
+		minSplit := lastWrite
+
 		if lastWrite != lineStart {
 			chunkLimit = max(1, maxLen-len(linePrefix))
+		} else if linePrefix != "" && strings.HasPrefix(msg[lastWrite:], linePrefix) {
+			minSplit = lastWrite + len(linePrefix)
 		}
 
 		splitPos := lastWrite + chunkLimit
@@ -5380,13 +5383,13 @@ func hardSplitWrapWord(b *strings.Builder, msg string, lastWrite, lineStart, wor
 			break
 		}
 
-		for splitPos > lastWrite && (msg[splitPos]&0xc0) == 0x80 {
+		for splitPos > minSplit && (msg[splitPos]&0xc0) == 0x80 {
 			splitPos--
 		}
 
 		// Ensure at least one full rune advances if budget is smaller than rune size
-		if splitPos == lastWrite {
-			splitPos = lastWrite + 1
+		if splitPos <= minSplit {
+			splitPos = minSplit + 1
 
 			for splitPos < wordEnd && (msg[splitPos]&0xc0) == 0x80 {
 				splitPos++

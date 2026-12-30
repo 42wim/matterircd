@@ -129,6 +129,20 @@ func TestBlockquotePipeTablesEmptyFirstCellAndQuoted(t *testing.T) {
 		"|| 1 | 2 |",
 		"|+---+---+",
 	}, quoted)
+
+	// Nested pre-replaced quoted table ("| > | A | B |" followed by "> > | - | - |").
+	var nestedQuoted []string
+
+	ProcessMessageText("| > | A | B |\n> > | - | - |\n> > | 1 | 2 |", opts, func(line string) {
+		nestedQuoted = append(nestedQuoted, line)
+	})
+	assert.Equal(t, []string{
+		"||+---+---+",
+		"||| \x02A\x02 | \x02B\x02 |",
+		"||+---+---+",
+		"||| 1 | 2 |",
+		"||+---+---+",
+	}, nestedQuoted)
 }
 
 func TestStripTableTrailingSuffixCombinedAndPipeless(t *testing.T) {
@@ -185,9 +199,8 @@ func TestWrapMessageCrossNewlinePrefixAndHardLineSplit(t *testing.T) {
 	wrappedQuote := WrapMessage("🮇 hello", 7, true)
 	assert.Equal(t, "🮇 he\n🮇 ll\n🮇 o", wrappedQuote)
 
-	wrappedEmojiQuote := WrapMessage("🮇 😀", 6, true)
-	assert.False(t, strings.HasSuffix(wrappedEmojiQuote, "\n🮇 "), "must not emit empty trailing prefixed line")
-	assert.True(t, strings.HasPrefix(wrappedEmojiQuote, "🮇 "), "must not chop linePrefix")
+	assert.Equal(t, "🮇 😀", WrapMessage("🮇 😀", 6, true))
+	assert.Equal(t, "🮇 😀\n🮇 😀", WrapMessage("🮇 😀😀", 6, true))
 }
 
 func TestFormatAndShortenSummaryColorResetAndCodeBlocks(t *testing.T) {
@@ -199,6 +212,13 @@ func TestFormatAndShortenSummaryColorResetAndCodeBlocks(t *testing.T) {
 	})
 	assert.Contains(t, got, "\x0f[...]")
 	assert.NotContains(t, got, "\x030[", "must not split \\x030,14 color sequence")
+
+	// Multi-word bold span truncated on the final word must still emit \x0f before [...].
+	multiWordBold := FormatAndShortenSummary("**hello superlongwordthatgetsclipped**", SummaryOpts{
+		MaxLength:    15,
+		DisableEmoji: true,
+	})
+	assert.Equal(t, "\x02hello superlongw\x0f[...]", multiWordBold)
 
 	// Inline-closed code block in summary preserves content before closing fence and trailing text.
 	inlineClosed := FormatAndShortenSummary("```\nfoo``` (edited)", SummaryOpts{
@@ -245,6 +265,36 @@ func TestASCIIGridRowMultiRuneEmojiAndBlankLinesBeforeTable(t *testing.T) {
 		"> │ 🇺🇸   │ ⚠️   │",
 		"> └──────┴──────┘",
 	}, lines)
+
+	// Trailing newline terminator after a grid table must not emit a spurious blank prefix line.
+	var trailingNL []string
+
+	FormatFullCodeBlock("+---+---+\n| a | b |\n+---+---+\n", "", "> ", ProcessMessageOpts{
+		Unicode: true,
+	}, func(line string) {
+		trailingNL = append(trailingNL, line)
+	})
+	assert.Equal(t, []string{
+		"> ┌───┬───┐",
+		"> │ a │ b │",
+		"> └───┴───┘",
+	}, trailingNL)
+
+	// Blank line after a grid table before trailing text is preserved.
+	var blankAfter []string
+
+	FormatFullCodeBlock("+---+---+\n| a | b |\n+---+---+\n\necho bye", "", "> ", ProcessMessageOpts{
+		Unicode: true,
+	}, func(line string) {
+		blankAfter = append(blankAfter, line)
+	})
+	assert.Equal(t, []string{
+		"> ┌───┬───┐",
+		"> │ a │ b │",
+		"> └───┴───┘",
+		"> ",
+		"> echo bye",
+	}, blankAfter)
 }
 
 func TestSanitizeDefaultMentionsEmailAndCaseInsensitive(t *testing.T) {

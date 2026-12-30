@@ -185,9 +185,23 @@ func TestParseCodeSpanDistinctRunLengthsLinearTime(t *testing.T) {
 
 	assert.NotEmpty(t, got)
 	assert.Less(t, elapsed, 2*time.Second, "parseCodeSpan must stay O(N) on distinct unmatched backtick lengths")
+
+	// Backtick matcher must preserve CommonMark backslash-escape semantics outside vs inside code spans.
+	opts := ProcessMessageOpts{DisableEmoji: true, InlineCodeChar: "`"}
+	assert.Equal(t, "``a`b`", FormatMarkdownAndEmojiWithOpts("``a\\`b`", opts))
+	assert.Equal(t, "``a`b\\\x11\x0f`c`", FormatMarkdownAndEmojiWithOpts("``a`b\\`c`", opts))
 }
 
 func TestLookupChromaLexerBoundsAndEviction(t *testing.T) {
+	t.Cleanup(func() {
+		chromaFallbackMu.Lock()
+		clear(chromaFallbackCache)
+		clear(chromaFallbackRing[:])
+
+		chromaFallbackNext = 0
+		chromaFallbackMu.Unlock()
+	})
+
 	// Oversized unknown fence tag must skip Chroma's glob scan immediately.
 	hugeTag := strings.Repeat("A", 10_000)
 
