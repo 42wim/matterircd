@@ -468,6 +468,8 @@ func (c *Client) fetchSelfIdentity(ctx context.Context) error {
 		return fmt.Errorf("googlechatclient: get_self_user_status: %w", err)
 	}
 
+	fetchedAt := time.Now()
+
 	st, err := decodeGetSelfUserStatusResponse(respBytes)
 	if err != nil {
 		return fmt.Errorf("googlechatclient: decode self user status: %w", err)
@@ -508,7 +510,7 @@ func (c *Client) fetchSelfIdentity(ctx context.Context) error {
 	c.Unlock()
 
 	c.CacheUser(me)
-	c.applyUserStatusUpdate(st)
+	c.applyUserStatusUpdateWithFetch(st, fetchedAt)
 
 	return nil
 }

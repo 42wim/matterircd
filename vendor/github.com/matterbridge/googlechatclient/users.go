@@ -1161,7 +1161,11 @@ func applyUserStatusToPresence(p *Presence, st *protoUserStatus) {
 }
 
 func (c *Client) applyUserStatusUpdate(st *protoUserStatus) *Presence {
-	if st == nil || st.UserID == "" {
+	return c.applyUserStatusUpdateWithFetch(st, time.Time{})
+}
+
+func (c *Client) applyUserStatusUpdateWithFetch(st *protoUserStatus, fetchedAt time.Time) *Presence {
+	if c == nil || c.Users == nil || st == nil || st.UserID == "" {
 		return nil
 	}
 
@@ -1190,7 +1194,11 @@ func (c *Client) applyUserStatusUpdate(st *protoUserStatus) *Presence {
 		}
 	}
 
-	now := time.Now()
+	now := fetchedAt
+	if now.IsZero() {
+		now = time.Now()
+	}
+
 	p.DND = st.DND
 	p.CustomEmoji = strings.TrimSpace(st.CustomEmoji)
 	p.CustomStatus = strings.TrimSpace(st.CustomText)
@@ -1198,8 +1206,22 @@ func (c *Client) applyUserStatusUpdate(st *protoUserStatus) *Presence {
 	p.UpdatedAt = now.UnixMilli()
 	p.VerifiedAt = now.Unix()
 
+	if c.Users.presences == nil {
+		c.Users.presences = make(map[string]*Presence)
+	}
+
 	cp := p
 	c.Users.presences[st.UserID] = &cp
+
+	if !fetchedAt.IsZero() {
+		if c.Users.presenceFetched == nil {
+			c.Users.presenceFetched = make(map[string]int64)
+		}
+
+		if fetchedNS := fetchedAt.UnixNano(); fetchedNS > c.Users.presenceFetched[st.UserID] {
+			c.Users.presenceFetched[st.UserID] = fetchedNS
+		}
+	}
 
 	return &p
 }
