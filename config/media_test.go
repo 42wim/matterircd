@@ -20,6 +20,8 @@ func TestMediaConfigDefaultsAndParsing(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	t.Cleanup(cfg.Close)
+
 	mc := cfg.Media()
 	assert.False(t, mc.Enabled)
 	assert.Equal(t, DefaultMediaBind, mc.Bind)
@@ -105,6 +107,8 @@ tls_key = "/etc/ssl/snake.key"
 		t.Fatal(err)
 	}
 
+	t.Cleanup(cfg.Close)
+
 	mc := cfg.Media()
 	assert.True(t, mc.Enabled)
 	assert.Equal(t, "127.0.0.1:9191", mc.Bind)
@@ -143,6 +147,8 @@ tls_key = "/etc/ssl/snake.key"
 	if err != nil {
 		t.Fatal(err)
 	}
+
+	t.Cleanup(envCfg.Close)
 
 	assert.Equal(t, int64(8*1024*1024), envCfg.Media().MaxSize)
 	assert.Equal(t, 64, envCfg.Media().MaxCacheEntries)

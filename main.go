@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"runtime"
 	"runtime/debug"
 	"slices"
@@ -122,14 +123,22 @@ func main() {
 	stopGops := setupGopsReloadHook(cfg)
 	defer stopGops()
 
-	setupSignalHandling(cfg)
+	stopSignals := setupSignalHandling(cfg)
+	defer stopSignals()
+
+	defer cfg.Close()
 
 	irckit.SetLogger(logger)
 
 	// We bind before starting goroutines so port conflicts are caught instantly.
-	var tlsSocket net.Listener
+	var (
+		tlsSocket        net.Listener
+		closeTLSReloader func()
+	)
+
 	if rc.TLSBind != "" {
-		tlsSocket = tlsbind()
+		tlsSocket, closeTLSReloader = tlsbind()
+		defer closeTLSReloader()
 	}
 
 	// Backwards compatible: Bind standard socket synchronously (if configured)
@@ -192,6 +201,9 @@ func main() {
 	sig := <-sigChan
 	signal.Stop(sigChan)
 	logger.Infof("received %s signal, shutting down...", sig)
+
+	stopSignals()
+	cfg.Close()
 
 	close(stopCh)
 
@@ -494,6 +506,7 @@ func startProfilingSummaryLoop(interval time.Duration) (chan struct{}, chan stru
 
 type profilingController struct {
 	mu              sync.Mutex
+	stopped         bool
 	server          *http.Server
 	summaryStop     chan struct{}
 	summaryDone     chan struct{}
@@ -529,6 +542,10 @@ func (p *profilingController) stopServerLocked() {
 func (p *profilingController) apply(rc *config.RuntimeConfig) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+
+	if p.stopped {
+		return
+	}
 
 	// Get the bind address, fallback to localhost if empty
 	bindAddr := rc.ProfilingBind
@@ -572,6 +589,7 @@ func (p *profilingController) stop() {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
+	p.stopped = true
 	p.stopSummaryLocked()
 	p.stopServerLocked()
 }
@@ -600,7 +618,19 @@ func setupMediaReloadHook(cfg *config.Config) func() {
 		return kpr.GetCertificateFunc(), kpr.Close, nil
 	}
 
+	var (
+		mu      sync.Mutex
+		stopped bool
+	)
+
 	apply := func(rc *config.RuntimeConfig) {
+		mu.Lock()
+		defer mu.Unlock()
+
+		if stopped {
+			return
+		}
+
 		fallback := media.TLSFallback{
 			Dir:        rc.TLSDir,
 			Cert:       rc.TLSCert,
@@ -616,6 +646,16 @@ func setupMediaReloadHook(cfg *config.Config) func() {
 
 	return func() {
 		unregister()
+
+		mu.Lock()
+		defer mu.Unlock()
+
+		if stopped {
+			return
+		}
+
+		stopped = true
+
 		bridge.SetDefaultMediaRegistrar(nil)
 		mgr.Stop()
 	}
@@ -624,12 +664,17 @@ func setupMediaReloadHook(cfg *config.Config) func() {
 func setupGopsReloadHook(cfg *config.Config) func() {
 	var (
 		gopsRunning bool
+		gopsStopped bool
 		gopsMu      sync.Mutex
 	)
 
 	setGops := func(rc *config.RuntimeConfig) {
 		gopsMu.Lock()
 		defer gopsMu.Unlock()
+
+		if gopsStopped {
+			return
+		}
 
 		if rc.Gops { //nolint:nestif
 			if !gopsRunning {
@@ -659,6 +704,8 @@ func setupGopsReloadHook(cfg *config.Config) func() {
 		gopsMu.Lock()
 		defer gopsMu.Unlock()
 
+		gopsStopped = true
+
 		if gopsRunning {
 			agent.Close()
 
@@ -667,34 +714,71 @@ func setupGopsReloadHook(cfg *config.Config) func() {
 	}
 }
 
-func setupSignalHandling(cfg *config.Config) {
+func setupSignalHandling(cfg *config.Config) func() {
 	sighupChan := make(chan os.Signal, 1)
 	signal.Notify(sighupChan, syscall.SIGHUP)
 
-	go func() {
-		for range sighupChan {
-			logger.Info("received SIGHUP signal, triggering config reload...")
+	stopCh := make(chan struct{})
+	doneCh := make(chan struct{})
 
-			err := cfg.Reload()
-			if err != nil {
-				logger.WithError(err).Error("SIGHUP config reload failed")
+	go func() {
+		defer close(doneCh)
+
+		for {
+			select {
+			case <-stopCh:
+				return
+			case <-sighupChan:
+				select {
+				case <-stopCh:
+					return
+				default:
+				}
+
+				logger.Info("received SIGHUP signal, triggering config reload...")
+
+				err := cfg.Reload()
+				if err != nil {
+					logger.WithError(err).Error("SIGHUP config reload failed")
+				}
 			}
 		}
 	}()
+
+	var stopOnce sync.Once
+
+	return func() {
+		stopOnce.Do(func() {
+			signal.Stop(sighupChan)
+			close(stopCh)
+			<-doneCh
+		})
+	}
 }
 
-func tlsbind() net.Listener {
+func resolveTLSPaths(rc *config.RuntimeConfig) (string, string) {
+	tlsDir := strings.TrimSpace(rc.TLSDir)
+	if tlsDir == "" {
+		tlsDir = "."
+	}
+
+	certPath := filepath.Join(tlsDir, "cert.pem")
+	keyPath := filepath.Join(tlsDir, "key.pem")
+
+	if cert := strings.TrimSpace(rc.TLSCert); cert != "" {
+		certPath = cert
+	}
+
+	if key := strings.TrimSpace(rc.TLSKey); key != "" {
+		keyPath = key
+	}
+
+	return certPath, keyPath
+}
+
+func tlsbind() (net.Listener, func()) {
 	rc := cfg.Current()
-	certPath := rc.TLSDir + "/cert.pem"
-	keyPath := rc.TLSDir + "/key.pem"
-
-	if rc.TLSCert != "" {
-		certPath = rc.TLSCert
-	}
-
-	if rc.TLSKey != "" {
-		keyPath = rc.TLSKey
-	}
+	certPath, keyPath := resolveTLSPaths(rc)
 
 	kpr, err := NewKeypairReloader(certPath, keyPath)
 	if err != nil {
@@ -707,10 +791,11 @@ func tlsbind() net.Listener {
 
 	listenerTLS, err := tls.Listen("tcp", rc.TLSBind, &tlsConfig)
 	if err != nil {
+		kpr.Close()
 		logger.Fatal(err)
 	}
 
-	return listenerTLS
+	return listenerTLS, kpr.Close
 }
 
 func start(socket net.Listener, stopCh <-chan struct{}) {

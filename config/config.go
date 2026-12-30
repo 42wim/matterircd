@@ -1,7 +1,10 @@
 package config
 
 import (
+	"errors"
 	"fmt"
+	"math"
+	neturl "net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -89,11 +92,16 @@ type Config struct {
 	reloadHooks    []reloadHook
 	nextReloadHook uint64
 	hooksMu        sync.RWMutex
+
+	watchStop chan struct{}
+	watchDone chan struct{}
+	closeOnce sync.Once
 }
 
 type reloadHook struct {
-	id uint64
-	fn func(rc *RuntimeConfig)
+	id      uint64
+	fn      func(rc *RuntimeConfig)
+	removed *atomic.Bool
 }
 
 // RuntimeConfig is immutable.
@@ -550,10 +558,10 @@ func (c *Config) buildBridgeConfig(section string, msgFilterCache map[string]par
 	k := func(name string) string { return c.key(section, name) }
 
 	shortenThreadID := 0
-	if key, ok := c.resolveInheritedKey(section, "ShortenThreadID"); ok {
-		shortenThreadID = c.v.GetInt(key)
-	} else if c.v.IsSet("ShortenThreadID") {
-		shortenThreadID = c.v.GetInt("ShortenThreadID")
+	if key, ok := c.resolveInheritedKey(section, keyShortenThreadID); ok {
+		shortenThreadID = c.getInt(key)
+	} else if c.v.IsSet(keyShortenThreadID) {
+		shortenThreadID = c.getInt(keyShortenThreadID)
 	}
 
 	threadContextColor := "off"
@@ -615,8 +623,12 @@ const (
 	// LastViewedSaveFile is unset in configuration.
 	DefaultLastViewedSaveFile = "matterircd-lastsaved.db"
 
+	keyShortenThreadID = "ShortenThreadID"
+
 	sectionBridge     = "bridge"
 	sectionCommon     = "common"
+	sectionAI         = "ai"
+	sectionMedia      = "media"
 	sectionMattermost = "mattermost"
 	sectionSlack      = "slack"
 	sectionMatrix     = "matrix"
@@ -695,29 +707,29 @@ func (c *Config) buildSharedConfig(section string) SharedConfig {
 
 		ShowMentions:            c.v.GetBool(k("ShowMentions")),
 		HighlightRepliedThreads: c.v.GetString(k("HighlightRepliedThreads")),
-		RepliedThreadsCacheSize: c.v.GetInt(k("RepliedThreadsCacheSize")),
+		RepliedThreadsCacheSize: c.getInt(k("RepliedThreadsCacheSize")),
 
 		DisableDefaultMentions: c.v.GetBool(k("DisableDefaultMentions")),
 
 		DisableAutoView:  disableAutoView,
 		AntiIdle:         c.resolveAntiIdle(section, disableAutoView),
-		AntiIdleInterval: c.v.GetInt(k("AntiIdleInterval")),
+		AntiIdleInterval: c.getInt(k("AntiIdleInterval")),
 		ReplayStrategy:   c.v.GetString(k("ReplayStrategy")),
 		EnableLazyJoin:   c.v.GetBool(k("EnableLazyJoin")),
 		LazyJoinExclude:  append([]string(nil), c.v.GetStringSlice(k("LazyJoinExclude"))...),
 		ReplayExclude:    append([]string(nil), c.v.GetStringSlice(k("ReplayExclude"))...),
 
-		JoinReplayDuration:        c.v.GetDuration(k("JoinReplayDuration")),
-		MaxReplayDuration:         c.v.GetDuration(k("MaxReplayDuration")),
-		LazyJoinDuration:          c.v.GetDuration(k("LazyJoinDuration")),
-		HeavySyncThreshold:        c.v.GetDuration(k("HeavySyncThreshold")),
-		DisconnectNoticeGrace:     c.v.GetDuration(k("DisconnectNoticeGrace")),
-		DefaultDMOfflineThreshold: c.v.GetDuration(k("DefaultDMOfflineThreshold")),
+		JoinReplayDuration:        c.getDuration(k("JoinReplayDuration")),
+		MaxReplayDuration:         c.getDuration(k("MaxReplayDuration")),
+		LazyJoinDuration:          c.getDuration(k("LazyJoinDuration")),
+		HeavySyncThreshold:        c.getDuration(k("HeavySyncThreshold")),
+		DisconnectNoticeGrace:     c.getDuration(k("DisconnectNoticeGrace")),
+		DefaultDMOfflineThreshold: c.getDuration(k("DefaultDMOfflineThreshold")),
 
 		HideReplies:      c.v.GetBool(k("HideReplies")),
-		ShortenRepliesTo: c.v.GetInt(k("ShortenRepliesTo")),
+		ShortenRepliesTo: c.getInt(k("ShortenRepliesTo")),
 
-		MessageAttachmentShortFieldMaxLineLength: c.v.GetInt(k("MessageAttachmentShortFieldMaxLineLength")),
+		MessageAttachmentShortFieldMaxLineLength: c.getInt(k("MessageAttachmentShortFieldMaxLineLength")),
 		MessageAttachmentOmitFieldTitles:         c.v.GetBool(k("MessageAttachmentOmitFieldTitles")),
 
 		LastViewedSaveFile: expandHomePath(lastViewed),
@@ -766,7 +778,7 @@ func (c *Config) warnConfigOptions() {
 		return
 	}
 
-	for _, key := range [...]string{"ShortenThreadID", "ThreadContextColor", "HideThreadIDPrefix"} {
+	for _, key := range [...]string{keyShortenThreadID, "ThreadContextColor", "HideThreadIDPrefix"} {
 		if c.v.IsSet(key) {
 			l.Warnf("top-level %s is deprecated and will be removed in a future release; move it under [%s] (or [%s])", key, sectionBridge, sectionCommon)
 		}
@@ -887,8 +899,8 @@ func (rc *RuntimeConfig) protoConfigs(protocol string) (*BridgeConfig, *SharedCo
 
 func (c *Config) getFirstString(keys ...string) string {
 	for _, k := range keys {
-		if v := c.v.GetString(k); v != "" {
-			return v
+		if c.v.IsSet(k) {
+			return c.v.GetString(k)
 		}
 	}
 
@@ -897,8 +909,8 @@ func (c *Config) getFirstString(keys ...string) string {
 
 func (c *Config) getFirstInt(keys ...string) int {
 	for _, k := range keys {
-		if v := c.v.GetInt(k); v != 0 {
-			return v
+		if c.v.IsSet(k) {
+			return c.getInt(k)
 		}
 	}
 
@@ -921,7 +933,7 @@ func (c *Config) buildRuntimeCfg() *RuntimeConfig {
 
 	aiCfg := AIConfig{
 		Enabled:            c.v.GetBool("ai.Enabled"),
-		Provider:           c.v.GetString("ai.Provider"),
+		Provider:           strings.TrimSpace(c.v.GetString("ai.Provider")),
 		Token:              c.v.GetString("ai.Token"),
 		ClaudeToken:        claudeToken,
 		CopilotToken:       copilotToken,
@@ -932,9 +944,9 @@ func (c *Config) buildRuntimeCfg() *RuntimeConfig {
 		OpenAIToken:        openaiToken,
 		OpenRouterToken:    openrouterToken,
 		XAIToken:           xaiToken,
-		URL:                unquoteString(aiURL),
+		URL:                strings.TrimSpace(aiURL),
 		URLs:               c.v.GetStringMapString("ai.URLs"),
-		ServiceAccountFile: expandHomePath(unquoteString(serviceAccountFile)),
+		ServiceAccountFile: expandHomePath(strings.TrimSpace(serviceAccountFile)),
 		Project:            c.v.GetString("ai.Project"),
 		Location:           c.v.GetString("ai.Location"),
 		Model:              c.v.GetString("ai.Model"),
@@ -992,28 +1004,28 @@ func (c *Config) buildRuntimeCfg() *RuntimeConfig {
 			Gops:                     c.v.GetBool("gops"),
 			Profiling:                c.v.GetBool("profiling"),
 			ProfilingBind:            c.v.GetString("profilingbind"),
-			ProfilingSummaryInterval: c.v.GetDuration("ProfilingSummaryInterval"),
+			ProfilingSummaryInterval: c.getDuration("ProfilingSummaryInterval"),
 
 			TLSBind: c.v.GetString("tlsbind"),
 			TLSDir:  expandHomePath(c.v.GetString("tlsdir")),
 			TLSKey:  expandHomePath(c.v.GetString("tlskey")),
 			TLSCert: expandHomePath(c.v.GetString("tlscert")),
 
-			HandshakeTimeout: c.v.GetInt("HandshakeTimeout"),
-			ClientTimeout:    c.v.GetInt("ClientTimeout"),
+			HandshakeTimeout: c.getInt("HandshakeTimeout"),
+			ClientTimeout:    c.getInt("ClientTimeout"),
 
-			PasteBufferTimeout: c.v.GetInt("PasteBufferTimeout"),
+			PasteBufferTimeout: c.getInt("PasteBufferTimeout"),
 
 			HardLineSplit: c.v.GetBool("HardLineSplit"),
-			MaxLineLength: c.v.GetInt("MaxLineLength"),
+			MaxLineLength: c.getInt("MaxLineLength"),
 
 			EnableTyping:      c.v.GetBool("EnableTyping"),
 			DisableSendTyping: c.v.GetBool("DisableSendTyping"),
 			ServerTime:        c.v.GetBool("ServerTime"),
 
-			AwayCooldown:       c.v.GetDuration("AwayCooldown"),
+			AwayCooldown:       c.getDuration("AwayCooldown"),
 			SyncAwayStatus:     c.v.GetBool("SyncAwayStatus"),
-			ShortenThreadID:    c.v.GetInt("ShortenThreadID"),
+			ShortenThreadID:    c.getInt(keyShortenThreadID),
 			HideThreadIDPrefix: c.v.GetBool("HideThreadIDPrefix"),
 			ThreadContextColor: globalThreadContextColor,
 		},
@@ -1111,7 +1123,7 @@ func (c *Config) buildRuntimeCfg() *RuntimeConfig {
 			DefaultAccount:       c.v.GetString("signal.DefaultAccount"),
 			DeviceName:           c.v.GetString("signal.DeviceName"),
 			SendReadReceipts:     c.v.GetBool("signal.SendReadReceipts"),
-			HistoryMaxPerChannel: c.v.GetInt("signal.HistoryMaxPerChannel"),
+			HistoryMaxPerChannel: c.getInt("signal.HistoryMaxPerChannel"),
 		},
 
 		WhatsApp: WhatsAppConfig{
@@ -1123,7 +1135,7 @@ func (c *Config) buildRuntimeCfg() *RuntimeConfig {
 			DefaultAccount:       c.v.GetString("whatsapp.DefaultAccount"),
 			DeviceName:           c.v.GetString("whatsapp.DeviceName"),
 			SendReadReceipts:     c.v.GetBool("whatsapp.SendReadReceipts"),
-			HistoryMaxPerChannel: c.v.GetInt("whatsapp.HistoryMaxPerChannel"),
+			HistoryMaxPerChannel: c.getInt("whatsapp.HistoryMaxPerChannel"),
 		},
 
 		Mastodon: MastodonConfig{
@@ -1132,7 +1144,7 @@ func (c *Config) buildRuntimeCfg() *RuntimeConfig {
 
 			DefaultServer:         mdDefaultServer,
 			SkipTLSVerify:         c.v.GetBool("mastodon.SkipTLSVerify"),
-			DisconnectNoticeGrace: c.v.GetDuration(c.key(sectionMastodon, "DisconnectNoticeGrace")),
+			DisconnectNoticeGrace: c.getDuration(c.key(sectionMastodon, "DisconnectNoticeGrace")),
 
 			ClientID:     c.v.GetString("mastodon.clientid"),
 			ClientSecret: c.v.GetString("mastodon.clientsecret"),
@@ -1142,51 +1154,110 @@ func (c *Config) buildRuntimeCfg() *RuntimeConfig {
 }
 
 func (c *Config) AI() *AIConfig {
-	return &c.Current().AI
+	rc := c.Current()
+	if rc == nil {
+		return nil
+	}
+
+	return &rc.AI
 }
 
 func (c *Config) Media() *MediaConfig {
-	return &c.Current().Media
+	rc := c.Current()
+	if rc == nil {
+		return nil
+	}
+
+	return &rc.Media
 }
 
 func (c *Config) Current() *RuntimeConfig {
+	if c == nil {
+		return nil
+	}
+
 	return c.current.Load()
 }
 
 func (c *Config) Mattermost() *MattermostConfig {
-	return &c.Current().Mattermost
+	rc := c.Current()
+	if rc == nil {
+		return nil
+	}
+
+	return &rc.Mattermost
 }
 
 func (c *Config) Slack() *SlackConfig {
-	return &c.Current().Slack
+	rc := c.Current()
+	if rc == nil {
+		return nil
+	}
+
+	return &rc.Slack
 }
 
 func (c *Config) Matrix() *MatrixConfig {
-	return &c.Current().Matrix
+	rc := c.Current()
+	if rc == nil {
+		return nil
+	}
+
+	return &rc.Matrix
 }
 
 func (c *Config) MSTeams() *MSTeamsConfig {
-	return &c.Current().MSTeams
+	rc := c.Current()
+	if rc == nil {
+		return nil
+	}
+
+	return &rc.MSTeams
 }
 
 func (c *Config) GoogleChat() *GoogleChatConfig {
-	return &c.Current().GoogleChat
+	rc := c.Current()
+	if rc == nil {
+		return nil
+	}
+
+	return &rc.GoogleChat
 }
 
 func (c *Config) RocketChat() *RocketChatConfig {
-	return &c.Current().RocketChat
+	rc := c.Current()
+	if rc == nil {
+		return nil
+	}
+
+	return &rc.RocketChat
 }
 
 func (c *Config) Signal() *SignalConfig {
-	return &c.Current().Signal
+	rc := c.Current()
+	if rc == nil {
+		return nil
+	}
+
+	return &rc.Signal
 }
 
 func (c *Config) WhatsApp() *WhatsAppConfig {
-	return &c.Current().WhatsApp
+	rc := c.Current()
+	if rc == nil {
+		return nil
+	}
+
+	return &rc.WhatsApp
 }
 
 func (c *Config) Mastodon() *MastodonConfig {
-	return &c.Current().Mastodon
+	rc := c.Current()
+	if rc == nil {
+		return nil
+	}
+
+	return &rc.Mastodon
 }
 
 func setDefaults(v *viper.Viper) {
@@ -1225,16 +1296,25 @@ func setDefaults(v *viper.Viper) {
 	v.SetDefault(sectionCommon+".PreserveNewLines", "all")
 }
 
-func Load(cfgfile string, flags *pflag.FlagSet) (*Config, error) {
-	v := viper.New()
-	v.SetConfigFile(cfgfile)
+var includeConfigSections = [...]string{
+	"",
+	sectionAI,
+	sectionMedia,
+	sectionBridge,
+	sectionCommon,
+	sectionMattermost,
+	sectionSlack,
+	sectionMatrix,
+	sectionMSTeams,
+	sectionGoogleChat,
+	sectionRocketChat,
+	sectionSignal,
+	sectionWhatsApp,
+	sectionMastodon,
+}
 
-	v.SetEnvPrefix("matterircd")
-	v.SetEnvKeyReplacer(strings.NewReplacer(".", "_", "-", "_"))
-	// use environment variables
-	v.AutomaticEnv()
-
-	// Bind snake_case env aliases for multi-word [media] keys so they override
+func bindEnvAliases(v *viper.Viper) {
+	// Bind snake_case / alias env vars for multi-word keys so they override
 	// PascalCase TOML keys under standard Viper env-over-config precedence.
 	_ = v.BindEnv("media.BaseURL", "MATTERIRCD_MEDIA_BASE_URL", "MATTERIRCD_MEDIA_BASEURL")
 	_ = v.BindEnv("media.MaxSize", "MATTERIRCD_MEDIA_MAX_SIZE", "MATTERIRCD_MEDIA_MAXSIZE")
@@ -1243,6 +1323,58 @@ func Load(cfgfile string, flags *pflag.FlagSet) (*Config, error) {
 	_ = v.BindEnv("media.TLSCert", "MATTERIRCD_MEDIA_TLS_CERT", "MATTERIRCD_MEDIA_TLSCERT")
 	_ = v.BindEnv("media.TLSKey", "MATTERIRCD_MEDIA_TLS_KEY", "MATTERIRCD_MEDIA_TLSKEY")
 
+	_ = v.BindEnv("ai.URL", "MATTERIRCD_AI_URL", "MATTERIRCD_AI_BASE_URL", "MATTERIRCD_AI_BASEURL")
+	_ = v.BindEnv("ai.ClaudeToken", "MATTERIRCD_AI_CLAUDE_TOKEN", "MATTERIRCD_AI_CLAUDETOKEN", "MATTERIRCD_AI_ANTHROPIC_TOKEN", "MATTERIRCD_AI_ANTHROPICTOKEN")
+	_ = v.BindEnv("ai.CopilotToken", "MATTERIRCD_AI_COPILOT_TOKEN", "MATTERIRCD_AI_COPILOTTOKEN")
+	_ = v.BindEnv("ai.DeepSeekToken", "MATTERIRCD_AI_DEEPSEEK_TOKEN", "MATTERIRCD_AI_DEEPSEEKTOKEN")
+	_ = v.BindEnv("ai.GeminiToken", "MATTERIRCD_AI_GEMINI_TOKEN", "MATTERIRCD_AI_GEMINITOKEN", "MATTERIRCD_AI_GOOGLE_TOKEN", "MATTERIRCD_AI_GOOGLETOKEN")
+	_ = v.BindEnv("ai.HetznerToken", "MATTERIRCD_AI_HETZNER_TOKEN", "MATTERIRCD_AI_HETZNERTOKEN")
+	_ = v.BindEnv("ai.MuseToken", "MATTERIRCD_AI_MUSE_TOKEN", "MATTERIRCD_AI_MUSETOKEN", "MATTERIRCD_AI_META_TOKEN", "MATTERIRCD_AI_METATOKEN")
+	_ = v.BindEnv("ai.OpenAIToken", "MATTERIRCD_AI_OPENAI_TOKEN", "MATTERIRCD_AI_OPENAITOKEN")
+	_ = v.BindEnv("ai.OpenRouterToken", "MATTERIRCD_AI_OPENROUTER_TOKEN", "MATTERIRCD_AI_OPENROUTERTOKEN")
+	_ = v.BindEnv("ai.XAIToken", "MATTERIRCD_AI_XAI_TOKEN", "MATTERIRCD_AI_XAITOKEN", "MATTERIRCD_AI_GROK_TOKEN", "MATTERIRCD_AI_GROKTOKEN")
+	_ = v.BindEnv("ai.ServiceAccountFile", "MATTERIRCD_AI_SERVICE_ACCOUNT_FILE", "MATTERIRCD_AI_SERVICEACCOUNTFILE")
+	_ = v.BindEnv("ai.DefaultPostLimit", "MATTERIRCD_AI_DEFAULT_POST_LIMIT", "MATTERIRCD_AI_DEFAULTPOSTLIMIT")
+	_ = v.BindEnv("ai.MaxPostLimit", "MATTERIRCD_AI_MAX_POST_LIMIT", "MATTERIRCD_AI_MAXPOSTLIMIT")
+
+	_ = v.BindEnv("IncludeConfig", "MATTERIRCD_INCLUDE_CONFIG", "MATTERIRCD_INCLUDECONFIG")
+
+	for _, section := range includeConfigSections {
+		if section == "" {
+			continue
+		}
+
+		upper := strings.ToUpper(section)
+		_ = v.BindEnv(section+".IncludeConfig", "MATTERIRCD_"+upper+"_INCLUDE_CONFIG", "MATTERIRCD_"+upper+"_INCLUDECONFIG")
+	}
+}
+
+func (c *Config) loadDefaultsOnly() (*Config, error) {
+	err := c.applyIncludeConfigs()
+	if err != nil {
+		return nil, fmt.Errorf("error reading included config file: %w", err)
+	}
+
+	err = c.publishRuntimeConfig()
+	if err != nil {
+		return nil, err
+	}
+
+	return c, nil
+}
+
+func Load(cfgfile string, flags *pflag.FlagSet) (*Config, error) {
+	v := viper.New()
+	if cfgfile != "" {
+		v.SetConfigFile(cfgfile)
+	}
+
+	v.SetEnvPrefix("matterircd")
+	v.SetEnvKeyReplacer(strings.NewReplacer(".", "_", "-", "_"))
+	// use environment variables
+	v.AutomaticEnv()
+
+	bindEnvAliases(v)
 	setDefaults(v)
 
 	c := &Config{
@@ -1250,23 +1382,37 @@ func Load(cfgfile string, flags *pflag.FlagSet) (*Config, error) {
 		cfgFile: cfgfile,
 	}
 
-	err := c.v.BindPFlags(flags)
-	if err != nil {
-		return nil, err
-	}
-
-	_, err = os.Stat(cfgfile)
-	if err != nil {
-		if !os.IsNotExist(err) {
-			return nil, fmt.Errorf("unable to access config file %q: %w", cfgfile, err)
-		}
-
-		err = c.publishRuntimeConfig()
+	if flags != nil {
+		err := c.v.BindPFlags(flags)
 		if err != nil {
 			return nil, err
 		}
+	}
 
-		return c, nil
+	if cfgfile == "" {
+		return c.loadDefaultsOnly()
+	}
+
+	_, err := os.Stat(cfgfile)
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			return nil, fmt.Errorf("unable to access config file %q: %w", cfgfile, err)
+		}
+
+		linfo, lerr := os.Lstat(cfgfile)
+		if lerr == nil && linfo.Mode()&os.ModeSymlink != 0 {
+			return nil, fmt.Errorf("config file %q is a dangling symlink: %w", cfgfile, err)
+		}
+
+		if flags != nil && flags.Changed("conf") {
+			return nil, fmt.Errorf("config file %q not found: %w", cfgfile, err)
+		}
+
+		if l := getLogger(); l != nil {
+			l.Warnf("config file %q not found; starting with default configuration", cfgfile)
+		}
+
+		return c.loadDefaultsOnly()
 	}
 
 	err = c.Reload()
@@ -1279,12 +1425,37 @@ func Load(cfgfile string, flags *pflag.FlagSet) (*Config, error) {
 	return c, nil
 }
 
+// Close stops the background config file watcher (if running) and releases
+// its OS resources. It is safe to call multiple times or on a nil Config.
+func (c *Config) Close() {
+	if c == nil {
+		return
+	}
+
+	c.closeOnce.Do(func() {
+		if c.watchStop != nil {
+			close(c.watchStop)
+			<-c.watchDone
+		}
+	})
+}
+
 func (c *Config) publishRuntimeConfig() error {
+	err := c.validateRawDurations()
+	if err != nil {
+		return err
+	}
+
+	err = c.validateRawInts()
+	if err != nil {
+		return err
+	}
+
 	c.warnConfigOptions()
 
 	runtimeCfg := c.buildRuntimeCfg()
 
-	err := validate(runtimeCfg)
+	err = validate(runtimeCfg)
 	if err != nil {
 		return err
 	}
@@ -1300,17 +1471,25 @@ func (c *Config) publishRuntimeConfig() error {
 // references alive, so hooks of things with a limited lifetime (like a login
 // session) must be unregistered when that lifetime ends.
 func (c *Config) RegisterReloadHook(hook func(rc *RuntimeConfig)) func() {
+	if c == nil || hook == nil {
+		return func() {}
+	}
+
 	c.hooksMu.Lock()
 	defer c.hooksMu.Unlock()
 
 	id := c.nextReloadHook
 	c.nextReloadHook++
-	c.reloadHooks = append(c.reloadHooks, reloadHook{id: id, fn: hook})
+
+	removed := &atomic.Bool{}
+	c.reloadHooks = append(c.reloadHooks, reloadHook{id: id, fn: hook, removed: removed})
 
 	var once sync.Once
 
 	return func() {
 		once.Do(func() {
+			removed.Store(true)
+
 			c.hooksMu.Lock()
 			defer c.hooksMu.Unlock()
 
@@ -1329,18 +1508,27 @@ func (c *Config) RegisterReloadHook(hook func(rc *RuntimeConfig)) func() {
 
 // Reload re-reads the config file, updates the atomic pointer, and triggers hooks.
 func (c *Config) Reload() error {
+	if c == nil || c.v == nil {
+		return errors.New("config not initialized")
+	}
+
 	c.reloadMu.Lock()
 
 	// If the atomic pointer is currently nil, this is the initial startup load
 	isFirstLoad := c.Current() == nil
 
-	err := c.v.ReadInConfig()
-	if err != nil {
-		c.reloadMu.Unlock()
-		return err
+	if c.cfgFile != "" {
+		err := c.v.ReadInConfig()
+		if err != nil {
+			c.reloadMu.Unlock()
+			return err
+		}
+	} else {
+		c.v.SetConfigType("toml")
+		_ = c.v.ReadConfig(strings.NewReader(""))
 	}
 
-	err = c.applyIncludeConfigs()
+	err := c.applyIncludeConfigs()
 	if err != nil {
 		c.reloadMu.Unlock()
 		return err
@@ -1364,6 +1552,12 @@ func (c *Config) Reload() error {
 		}
 	}
 
+	c.notifyReloadHooks()
+
+	return nil
+}
+
+func (c *Config) notifyReloadHooks() {
 	// Serialize hook delivery and skip stale generations so concurrent reloads
 	// can never invoke hooks out of order with an older RuntimeConfig.
 	c.hookRunMu.Lock()
@@ -1371,7 +1565,7 @@ func (c *Config) Reload() error {
 
 	curGen := c.reloadGen.Load()
 	if curGen <= c.lastNotifiedGen {
-		return nil
+		return
 	}
 
 	c.lastNotifiedGen = curGen
@@ -1383,19 +1577,26 @@ func (c *Config) Reload() error {
 	c.hooksMu.RUnlock()
 
 	rc := c.Current()
+
 	for _, hook := range hooks {
+		if hook.removed != nil && hook.removed.Load() {
+			continue
+		}
+
 		hook.fn(rc)
 	}
-
-	return nil
 }
 
-func getIncludePaths(raw any) []string {
+func getIncludePaths(key string, raw any) ([]string, error) {
 	switch v := raw.(type) {
+	case nil:
+		return nil, nil
 	case string:
 		if s := strings.TrimSpace(v); s != "" {
-			return []string{s}
+			return []string{s}, nil
 		}
+
+		return nil, nil
 	case []string:
 		out := make([]string, 0, len(v))
 		for _, item := range v {
@@ -1404,21 +1605,24 @@ func getIncludePaths(raw any) []string {
 			}
 		}
 
-		return out
+		return out, nil
 	case []any:
 		out := make([]string, 0, len(v))
-		for _, item := range v {
-			if str, ok := item.(string); ok {
-				if s := strings.TrimSpace(str); s != "" {
-					out = append(out, s)
-				}
+		for i, item := range v {
+			str, ok := item.(string)
+			if !ok {
+				return nil, fmt.Errorf("invalid %s[%d]: expected string path, got %T", key, i, item)
+			}
+
+			if s := strings.TrimSpace(str); s != "" {
+				out = append(out, s)
 			}
 		}
 
-		return out
+		return out, nil
+	default:
+		return nil, fmt.Errorf("invalid %s: expected string or list of strings, got %T", key, raw)
 	}
-
-	return nil
 }
 
 func expandHomePath(p string) string {
@@ -1442,6 +1646,89 @@ func expandHomePath(p string) string {
 	return filepath.Join(home, p[2:])
 }
 
+type aliasGroup struct {
+	canonical string
+	aliases   []string
+}
+
+var aiIncludeAliases = []aliasGroup{
+	{"url", []string{"baseurl", "base_url"}},
+	{"claudetoken", []string{"claude_token", "anthropictoken", "anthropic_token"}},
+	{"copilottoken", []string{"copilot_token"}},
+	{"deepseektoken", []string{"deepseek_token"}},
+	{"geminitoken", []string{"gemini_token", "googletoken", "google_token"}},
+	{"hetznertoken", []string{"hetzner_token"}},
+	{"musetoken", []string{"muse_token", "metatoken", "meta_token"}},
+	{"openaitoken", []string{"openai_token"}},
+	{"openroutertoken", []string{"openrouter_token"}},
+	{"xaitoken", []string{"xai_token", "groktoken", "grok_token"}},
+	{"serviceaccountfile", []string{"service_account_file"}},
+	{"defaultpostlimit", []string{"default_post_limit"}},
+	{"maxpostlimit", []string{"max_post_limit"}},
+}
+
+var mediaIncludeAliases = []aliasGroup{
+	{"baseurl", []string{"base_url"}},
+	{"maxsize", []string{"max_size"}},
+	{"maxcacheentries", []string{"max_cache_entries"}},
+	{"maxcachebytes", []string{"max_cache_bytes"}},
+	{"tlscert", []string{"tls_cert"}},
+	{"tlskey", []string{"tls_key"}},
+}
+
+var serverIncludeAliases = []aliasGroup{
+	{"defaultserver", []string{"server"}},
+}
+
+func normalizeSectionAliases(m map[string]any, groups []aliasGroup) {
+	if len(m) == 0 {
+		return
+	}
+
+	for _, g := range groups {
+		_, hasCanonical := m[g.canonical]
+
+		for _, alias := range g.aliases {
+			val, ok := m[alias]
+			if !ok {
+				continue
+			}
+
+			if !hasCanonical {
+				m[g.canonical] = val
+				hasCanonical = true
+			}
+
+			delete(m, alias)
+		}
+	}
+}
+
+func normalizeIncludeSettings(section string, settings map[string]any) {
+	switch section {
+	case sectionAI:
+		normalizeSectionAliases(settings, aiIncludeAliases)
+	case sectionMedia:
+		normalizeSectionAliases(settings, mediaIncludeAliases)
+	case sectionRocketChat, sectionMastodon:
+		normalizeSectionAliases(settings, serverIncludeAliases)
+	case "":
+		for _, sec := range [...]struct {
+			name   string
+			groups []aliasGroup
+		}{
+			{sectionAI, aiIncludeAliases},
+			{sectionMedia, mediaIncludeAliases},
+			{sectionRocketChat, serverIncludeAliases},
+			{sectionMastodon, serverIncludeAliases},
+		} {
+			if sub, ok := settings[sec.name].(map[string]any); ok {
+				normalizeSectionAliases(sub, sec.groups)
+			}
+		}
+	}
+}
+
 func (c *Config) mergeIncludeFile(section, incPath string) error {
 	incPath = expandHomePath(incPath)
 
@@ -1459,6 +1746,8 @@ func (c *Config) mergeIncludeFile(section, incPath string) error {
 	}
 
 	settings := sub.AllSettings()
+	normalizeIncludeSettings(section, settings)
+
 	if section != "" {
 		settings = map[string]any{section: settings}
 	}
@@ -1472,24 +1761,7 @@ func (c *Config) mergeIncludeFile(section, incPath string) error {
 }
 
 func (c *Config) applyIncludeConfigs() error {
-	sections := [...]string{
-		"",
-		"ai",
-		"media",
-		sectionBridge,
-		sectionCommon,
-		sectionMattermost,
-		sectionSlack,
-		sectionMatrix,
-		sectionMSTeams,
-		sectionGoogleChat,
-		sectionRocketChat,
-		sectionSignal,
-		sectionWhatsApp,
-		sectionMastodon,
-	}
-
-	for _, section := range sections {
+	for _, section := range includeConfigSections {
 		key := "IncludeConfig"
 		aliasKey := "include_config"
 
@@ -1498,12 +1770,20 @@ func (c *Config) applyIncludeConfigs() error {
 			aliasKey = section + ".include_config"
 		}
 
+		activeKey := key
+
 		raw := c.v.Get(key)
 		if raw == nil {
 			raw = c.v.Get(aliasKey)
+			activeKey = aliasKey
 		}
 
-		for _, incPath := range getIncludePaths(raw) {
+		paths, err := getIncludePaths(activeKey, raw)
+		if err != nil {
+			return err
+		}
+
+		for _, incPath := range paths {
 			err := c.mergeIncludeFile(section, incPath)
 			if err != nil {
 				return err
@@ -1537,8 +1817,452 @@ func unquoteString(s string) string {
 	return s
 }
 
-func validate(runtimeCfg *RuntimeConfig) error {
+func parseConfigDurationString(key, raw string) (time.Duration, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return 0, nil
+	}
+
+	n, err := strconv.ParseInt(s, 10, 64)
+	if err == nil {
+		if n < 0 {
+			return 0, fmt.Errorf("%s must be non-negative (got %q)", key, raw)
+		}
+
+		return time.Duration(n), nil
+	}
+
+	d, err := time.ParseDuration(s)
+	if err != nil {
+		return 0, fmt.Errorf("invalid duration for %s=%q: %w", key, raw, err)
+	}
+
+	if d < 0 {
+		return 0, fmt.Errorf("%s must be non-negative (got %q)", key, raw)
+	}
+
+	return d, nil
+}
+
+func parseNonNegInt64(key string, v int64) (int64, error) {
+	if v < 0 {
+		return 0, fmt.Errorf("%s must be non-negative (got %d)", key, v)
+	}
+
+	return v, nil
+}
+
+func parseNonNegFloatDuration(key string, v float64) (time.Duration, error) {
+	if v < 0 || math.IsNaN(v) || math.IsInf(v, 0) || v >= float64(math.MaxInt64) {
+		return 0, fmt.Errorf("%s must be a non-negative duration (got %v)", key, v)
+	}
+
+	return time.Duration(v), nil
+}
+
+func parseConfigDuration(key string, raw any) (time.Duration, error) {
+	switch v := raw.(type) {
+	case nil:
+		return 0, nil
+	case time.Duration:
+		n, err := parseNonNegInt64(key, int64(v))
+
+		return time.Duration(n), err
+	case int:
+		n, err := parseNonNegInt64(key, int64(v))
+
+		return time.Duration(n), err
+	case int64:
+		n, err := parseNonNegInt64(key, v)
+
+		return time.Duration(n), err
+	case uint64:
+		if v > math.MaxInt64 {
+			return 0, fmt.Errorf("%s overflows duration (got %d)", key, v)
+		}
+
+		return time.Duration(v), nil
+	case float64:
+		return parseNonNegFloatDuration(key, v)
+	case string:
+		return parseConfigDurationString(key, v)
+	default:
+		return 0, fmt.Errorf("invalid duration type for %s=%v", key, raw)
+	}
+}
+
+func (c *Config) getDuration(key string) time.Duration {
+	d, err := parseConfigDuration(key, c.v.Get(key))
+	if err != nil {
+		return 0
+	}
+
+	return d
+}
+
+func (c *Config) checkDurationKey(key string) error {
+	if !c.v.IsSet(key) {
+		return nil
+	}
+
+	_, err := parseConfigDuration(key, c.v.Get(key))
+
+	return err
+}
+
+func parseConfigIntString(key, raw string) (int, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return 0, nil
+	}
+
+	n, err := strconv.Atoi(s)
+	if err != nil {
+		return 0, fmt.Errorf("invalid integer for %s=%q: %w", key, raw, err)
+	}
+
+	if n < 0 {
+		return 0, fmt.Errorf("%s must be non-negative (got %q)", key, raw)
+	}
+
+	return n, nil
+}
+
+func parseNonNegFloatInt(key string, v float64) (int, error) {
+	if v < 0 || math.IsNaN(v) || math.IsInf(v, 0) || math.Trunc(v) != v || v >= float64(math.MaxInt) {
+		return 0, fmt.Errorf("%s must be a non-negative integer (got %v)", key, v)
+	}
+
+	return int(v), nil
+}
+
+func parseConfigInt(key string, raw any) (int, error) {
+	switch v := raw.(type) {
+	case nil:
+		return 0, nil
+	case int:
+		return v, validateNonNegativeInt(key, v)
+	case int64:
+		if v < 0 || v > math.MaxInt {
+			return 0, fmt.Errorf("%s must be a non-negative integer (got %d)", key, v)
+		}
+
+		return int(v), nil
+	case uint64:
+		if v > math.MaxInt {
+			return 0, fmt.Errorf("%s overflows integer (got %d)", key, v)
+		}
+
+		return int(v), nil
+	case float64:
+		return parseNonNegFloatInt(key, v)
+	case string:
+		return parseConfigIntString(key, v)
+	default:
+		return 0, fmt.Errorf("invalid integer type for %s=%v", key, raw)
+	}
+}
+
+func (c *Config) getInt(key string) int {
+	n, err := parseConfigInt(key, c.v.Get(key))
+	if err != nil {
+		return 0
+	}
+
+	return n
+}
+
+func (c *Config) checkIntKey(key string) error {
+	if !c.v.IsSet(key) {
+		return nil
+	}
+
+	_, err := parseConfigInt(key, c.v.Get(key))
+
+	return err
+}
+
+func (c *Config) validateRawInts() error {
+	for _, key := range [...]string{
+		"HandshakeTimeout",
+		"ClientTimeout",
+		"PasteBufferTimeout",
+		"MaxLineLength",
+		keyShortenThreadID,
+		"ai.DefaultPostLimit",
+		"ai.default_post_limit",
+		"ai.MaxPostLimit",
+		"ai.max_post_limit",
+		"signal.HistoryMaxPerChannel",
+		"whatsapp.HistoryMaxPerChannel",
+	} {
+		err := c.checkIntKey(key)
+		if err != nil {
+			return err
+		}
+	}
+
+	sharedIntNames := [...]string{
+		"AntiIdleInterval",
+		"RepliedThreadsCacheSize",
+		"ShortenRepliesTo",
+		"MessageAttachmentShortFieldMaxLineLength",
+	}
+
+	sections := [...]string{
+		sectionCommon,
+		sectionBridge,
+		sectionMattermost,
+		sectionSlack,
+		sectionMatrix,
+		sectionMSTeams,
+		sectionGoogleChat,
+		sectionRocketChat,
+		sectionSignal,
+		sectionWhatsApp,
+	}
+
+	for _, sec := range sections {
+		err := c.checkIntKey(sec + ".ShortenThreadID")
+		if err != nil {
+			return err
+		}
+
+		for _, name := range sharedIntNames {
+			err := c.checkIntKey(sec + "." + name)
+			if err != nil {
+				return err
+			}
+		}
+	}
+
+	return c.checkIntKey(sectionMastodon + ".ShortenThreadID")
+}
+
+func (c *Config) validateRawDurations() error {
+	for _, key := range [...]string{"AwayCooldown", "ProfilingSummaryInterval"} {
+		err := c.checkDurationKey(key)
+		if err != nil {
+			return err
+		}
+	}
+
+	sharedDurationNames := [...]string{
+		"JoinReplayDuration",
+		"MaxReplayDuration",
+		"LazyJoinDuration",
+		"HeavySyncThreshold",
+		"DisconnectNoticeGrace",
+		"DefaultDMOfflineThreshold",
+	}
+
+	sections := [...]string{
+		sectionCommon,
+		sectionBridge,
+		sectionMattermost,
+		sectionSlack,
+		sectionMatrix,
+		sectionMSTeams,
+		sectionGoogleChat,
+		sectionRocketChat,
+		sectionSignal,
+		sectionWhatsApp,
+	}
+
+	for _, sec := range sections {
+		for _, name := range sharedDurationNames {
+			err := c.checkDurationKey(sec + "." + name)
+			if err != nil {
+				return err
+			}
+		}
+	}
+
+	return c.checkDurationKey(sectionMastodon + ".DisconnectNoticeGrace")
+}
+
+func validateNonNegativeInt(name string, v int) error {
+	if v < 0 {
+		return fmt.Errorf("%s must be non-negative (got %d)", name, v)
+	}
+
 	return nil
+}
+
+func validateNonNegativeDuration(name string, d time.Duration) error {
+	if d < 0 {
+		return fmt.Errorf("%s must be non-negative (got %s)", name, d)
+	}
+
+	return nil
+}
+
+func validateSharedConfig(section string, sc *SharedConfig) error {
+	for _, pair := range [...]struct {
+		name string
+		val  int
+	}{
+		{"AntiIdleInterval", sc.AntiIdleInterval},
+		{"RepliedThreadsCacheSize", sc.RepliedThreadsCacheSize},
+		{"ShortenRepliesTo", sc.ShortenRepliesTo},
+		{"MessageAttachmentShortFieldMaxLineLength", sc.MessageAttachmentShortFieldMaxLineLength},
+	} {
+		err := validateNonNegativeInt(section+"."+pair.name, pair.val)
+		if err != nil {
+			return err
+		}
+	}
+
+	for _, pair := range [...]struct {
+		name string
+		val  time.Duration
+	}{
+		{"JoinReplayDuration", sc.JoinReplayDuration},
+		{"MaxReplayDuration", sc.MaxReplayDuration},
+		{"LazyJoinDuration", sc.LazyJoinDuration},
+		{"HeavySyncThreshold", sc.HeavySyncThreshold},
+		{"DisconnectNoticeGrace", sc.DisconnectNoticeGrace},
+		{"DefaultDMOfflineThreshold", sc.DefaultDMOfflineThreshold},
+	} {
+		err := validateNonNegativeDuration(section+"."+pair.name, pair.val)
+		if err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+func validateGlobalAndAI(rc *RuntimeConfig) error {
+	for _, pair := range [...]struct {
+		name string
+		val  int
+	}{
+		{"HandshakeTimeout", rc.HandshakeTimeout},
+		{"ClientTimeout", rc.ClientTimeout},
+		{"PasteBufferTimeout", rc.PasteBufferTimeout},
+		{"MaxLineLength", rc.MaxLineLength},
+		{keyShortenThreadID, rc.ShortenThreadID},
+		{"ai.DefaultPostLimit", rc.AI.DefaultPostLimit},
+		{"ai.MaxPostLimit", rc.AI.MaxPostLimit},
+		{"signal.HistoryMaxPerChannel", rc.Signal.HistoryMaxPerChannel},
+		{"whatsapp.HistoryMaxPerChannel", rc.WhatsApp.HistoryMaxPerChannel},
+	} {
+		err := validateNonNegativeInt(pair.name, pair.val)
+		if err != nil {
+			return err
+		}
+	}
+
+	if rc.AI.DefaultPostLimit > 0 && rc.AI.MaxPostLimit > 0 && rc.AI.DefaultPostLimit > rc.AI.MaxPostLimit {
+		return fmt.Errorf("ai.DefaultPostLimit (%d) exceeds ai.MaxPostLimit (%d)", rc.AI.DefaultPostLimit, rc.AI.MaxPostLimit)
+	}
+
+	for _, pair := range [...]struct {
+		name string
+		val  time.Duration
+	}{
+		{"AwayCooldown", rc.AwayCooldown},
+		{"ProfilingSummaryInterval", rc.ProfilingSummaryInterval},
+		{"mastodon.DisconnectNoticeGrace", rc.Mastodon.DisconnectNoticeGrace},
+	} {
+		err := validateNonNegativeDuration(pair.name, pair.val)
+		if err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+func validate(runtimeCfg *RuntimeConfig) error {
+	if runtimeCfg == nil {
+		return errors.New("nil runtime config")
+	}
+
+	err := validateGlobalAndAI(runtimeCfg)
+	if err != nil {
+		return err
+	}
+
+	if runtimeCfg.Media.BaseURL != "" {
+		u, err := neturl.Parse(runtimeCfg.Media.BaseURL)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") ||
+			u.Hostname() == "" || u.RawQuery != "" || u.Fragment != "" {
+			return fmt.Errorf("media.BaseURL %q must be an http:// or https:// URL with a host and no query or fragment", runtimeCfg.Media.BaseURL)
+		}
+	}
+
+	for _, proto := range [...]string{
+		sectionMattermost,
+		sectionSlack,
+		sectionMatrix,
+		sectionMSTeams,
+		sectionGoogleChat,
+		sectionRocketChat,
+		sectionSignal,
+		sectionWhatsApp,
+		sectionMastodon,
+	} {
+		bc, sc := runtimeCfg.protoConfigs(proto)
+		if bc != nil {
+			err := validateNonNegativeInt(proto+".ShortenThreadID", bc.ShortenThreadID)
+			if err != nil {
+				return err
+			}
+		}
+
+		if sc != nil {
+			err := validateSharedConfig(proto, sc)
+			if err != nil {
+				return err
+			}
+		}
+	}
+
+	return nil
+}
+
+const watchDebounceDelay = 500 * time.Millisecond
+
+func sameDirectory(dirA, dirB string) bool {
+	cleanA := filepath.Clean(dirA)
+	cleanB := filepath.Clean(dirB)
+
+	if cleanA == cleanB {
+		return true
+	}
+
+	realA, errA := filepath.EvalSymlinks(cleanA)
+	realB, errB := filepath.EvalSymlinks(cleanB)
+
+	if errA == nil && errB == nil && filepath.Clean(realA) == filepath.Clean(realB) {
+		return true
+	}
+
+	fiA, statErrA := os.Stat(cleanA)
+	fiB, statErrB := os.Stat(cleanB)
+
+	return statErrA == nil && statErrB == nil && os.SameFile(fiA, fiB)
+}
+
+func matchesWatchTarget(eventFile, configFile, realConfigFile string) bool {
+	if eventFile == configFile || eventFile == realConfigFile {
+		return true
+	}
+
+	eventBase := filepath.Base(eventFile)
+	eventDir := filepath.Dir(eventFile)
+
+	if eventBase == filepath.Base(realConfigFile) && sameDirectory(eventDir, filepath.Dir(realConfigFile)) {
+		return true
+	}
+
+	if eventBase == filepath.Base(configFile) && sameDirectory(eventDir, filepath.Dir(configFile)) {
+		return true
+	}
+
+	return false
 }
 
 func (c *Config) watch() {
@@ -1556,6 +2280,12 @@ func (c *Config) watch() {
 	}
 
 	configFile := filepath.Clean(c.cfgFile)
+
+	absPath, absErr := filepath.Abs(configFile)
+	if absErr == nil {
+		configFile = filepath.Clean(absPath)
+	}
+
 	configDir := filepath.Dir(configFile)
 
 	realConfigFile, err := filepath.EvalSymlinks(configFile)
@@ -1576,9 +2306,17 @@ func (c *Config) watch() {
 		return
 	}
 
-	if realDir := filepath.Dir(realConfigFile); realDir != configDir {
-		_ = watcher.Add(realDir)
+	if realDir := filepath.Dir(realConfigFile); !sameDirectory(realDir, configDir) {
+		addErr := watcher.Add(realDir)
+		if addErr != nil {
+			if l := getLogger(); l != nil {
+				l.WithError(addErr).Warnf("config watcher failed to watch symlink target directory %q", realDir)
+			}
+		}
 	}
+
+	c.watchStop = make(chan struct{})
+	c.watchDone = make(chan struct{})
 
 	go c.runWatchLoop(watcher, configFile, realConfigFile)
 }
@@ -1603,53 +2341,81 @@ func shouldReloadForWatchEvent(event fsnotify.Event, configFile string, realConf
 		return true, oldRealDir, newRealDir
 	}
 
-	return (eventFile == configFile || eventFile == *realConfigFile) && event.Op&writeOrCreateMask != 0, "", ""
+	return matchesWatchTarget(eventFile, configFile, *realConfigFile) && event.Op&writeOrCreateMask != 0, "", ""
 }
 
 func updateWatchedSymlinkDir(watcher *fsnotify.Watcher, configDir, oldRealDir, newRealDir string) {
-	if newRealDir == "" || newRealDir == oldRealDir {
+	if newRealDir == "" || sameDirectory(newRealDir, oldRealDir) {
 		return
 	}
 
-	if oldRealDir != "" && oldRealDir != configDir {
+	if oldRealDir != "" && !sameDirectory(oldRealDir, configDir) {
 		_ = watcher.Remove(oldRealDir)
 	}
 
-	if newRealDir != configDir {
-		_ = watcher.Add(newRealDir)
+	if !sameDirectory(newRealDir, configDir) {
+		err := watcher.Add(newRealDir)
+		if err != nil {
+			if l := getLogger(); l != nil {
+				l.WithError(err).Warnf("config watcher failed to watch new symlink target directory %q", newRealDir)
+			}
+		}
 	}
 }
 
+func stopAndDrainTimer(t *time.Timer) {
+	if t == nil {
+		return
+	}
+
+	if !t.Stop() {
+		select {
+		case <-t.C:
+		default:
+		}
+	}
+}
+
+func resetDebounceTimer(t *time.Timer) (*time.Timer, <-chan time.Time) {
+	if t == nil {
+		t = time.NewTimer(watchDebounceDelay)
+
+		return t, t.C
+	}
+
+	stopAndDrainTimer(t)
+	t.Reset(watchDebounceDelay)
+
+	return t, t.C
+}
+
 func (c *Config) runWatchLoop(watcher *fsnotify.Watcher, configFile, realConfigFile string) {
+	defer close(c.watchDone)
 	defer watcher.Close()
 
 	configDir := filepath.Dir(configFile)
 
 	var (
-		mu    sync.Mutex
-		timer *time.Timer
+		debounceTimer *time.Timer
+		debounceC     <-chan time.Time
 	)
 
-	scheduleReload := func() {
-		mu.Lock()
-		defer mu.Unlock()
+	defer func() { stopAndDrainTimer(debounceTimer) }()
 
-		if timer != nil {
-			timer.Stop()
-		}
+	for {
+		select {
+		case <-c.watchStop:
+			return
+		case <-debounceC:
+			debounceTimer = nil
+			debounceC = nil
 
-		timer = time.AfterFunc(500*time.Millisecond, func() {
 			err := c.Reload()
 			if err != nil {
 				if l := getLogger(); l != nil {
 					l.WithError(err).Error("config reload failed")
 				}
 			}
-		})
-	}
-
-	for {
-		select {
 		case event, ok := <-watcher.Events:
 			if !ok {
 				return
@@ -1659,7 +2425,7 @@ func (c *Config) runWatchLoop(watcher *fsnotify.Watcher, configFile, realConfigF
 			updateWatchedSymlinkDir(watcher, configDir, oldRealDir, newRealDir)
 
 			if reload {
-				scheduleReload()
+				debounceTimer, debounceC = resetDebounceTimer(debounceTimer)
 			}
 		case err, ok := <-watcher.Errors:
 			if !ok {

@@ -119,6 +119,8 @@ MessageFilter = [
 			t.Fatal(err)
 		}
 
+		t.Cleanup(cfg.Close)
+
 		assert.True(t, cfg.Current().Mattermost.Bridge.MatchesMessageFilter(false, []string{"#is-flux-notifications"}, []string{"is-flux-bot"}, "connection is shut down"))
 		assert.False(t, cfg.Current().Slack.Bridge.HasMessageFilters())
 	})

@@ -13,6 +13,10 @@ import (
 //
 //nolint:funlen,gocyclo,gocognit
 func (c *AIConfig) GetBaseURL(provider string) string {
+	if c == nil {
+		return ""
+	}
+
 	p := strings.ToLower(strings.TrimSpace(provider))
 
 	if c.URLs != nil {
@@ -41,7 +45,7 @@ func (c *AIConfig) GetBaseURL(provider string) string {
 
 		return ai.DefaultDeepSeekBaseURL
 	case ai.AIGeminiProvider, ai.AIGoogleProvider:
-		if (cfgP == ai.AIGeminiProvider || cfgP == ai.AIGoogleProvider) && c.URL != "" {
+		if (cfgP == "" || cfgP == ai.AIGeminiProvider || cfgP == ai.AIGoogleProvider) && c.URL != "" {
 			return strings.TrimRight(c.URL, "/")
 		}
 
@@ -71,7 +75,7 @@ func (c *AIConfig) GetBaseURL(provider string) string {
 
 		return ai.DefaultOpenRouterBaseURL
 	case ai.AIOllamaProvider, ai.AILocalProvider, ai.AIvLLMProvider:
-		if (cfgP == p || cfgP == ai.AILocalProvider || cfgP == ai.AIOllamaProvider || cfgP == ai.AIvLLMProvider || cfgP == "") && c.URL != "" {
+		if (cfgP == p || cfgP == ai.AILocalProvider || cfgP == ai.AIOllamaProvider || cfgP == ai.AIvLLMProvider) && c.URL != "" {
 			return strings.TrimRight(c.URL, "/")
 		}
 
@@ -92,7 +96,12 @@ func (c *AIConfig) GetBaseURL(provider string) string {
 //
 //nolint:funlen,gocyclo,gocognit
 func (c *AIConfig) GetToken(provider string) string {
+	if c == nil {
+		return ""
+	}
+
 	p := strings.ToLower(strings.TrimSpace(provider))
+	cfgP := strings.ToLower(strings.TrimSpace(c.Provider))
 
 	switch p {
 	case ai.AIClaudeProvider, ai.AIAnthropicProvider:
@@ -100,7 +109,7 @@ func (c *AIConfig) GetToken(provider string) string {
 			return c.ClaudeToken
 		}
 
-		if strings.EqualFold(c.Provider, ai.AIClaudeProvider) || strings.EqualFold(c.Provider, ai.AIAnthropicProvider) {
+		if cfgP == ai.AIClaudeProvider || cfgP == ai.AIAnthropicProvider {
 			return c.Token
 		}
 	case ai.AICopilotProvider, ai.AIGitHubProvider:
@@ -108,7 +117,7 @@ func (c *AIConfig) GetToken(provider string) string {
 			return c.CopilotToken
 		}
 
-		if strings.EqualFold(c.Provider, ai.AICopilotProvider) || strings.EqualFold(c.Provider, ai.AIGitHubProvider) {
+		if cfgP == ai.AICopilotProvider || cfgP == ai.AIGitHubProvider {
 			return c.Token
 		}
 	case ai.AIDeepSeekProvider:
@@ -116,7 +125,7 @@ func (c *AIConfig) GetToken(provider string) string {
 			return c.DeepSeekToken
 		}
 
-		if strings.EqualFold(c.Provider, ai.AIDeepSeekProvider) {
+		if cfgP == ai.AIDeepSeekProvider {
 			return c.Token
 		}
 	case ai.AIGeminiProvider, ai.AIGoogleProvider:
@@ -124,7 +133,7 @@ func (c *AIConfig) GetToken(provider string) string {
 			return c.GeminiToken
 		}
 
-		if c.Provider == "" || strings.EqualFold(c.Provider, ai.AIGeminiProvider) || strings.EqualFold(c.Provider, ai.AIGoogleProvider) {
+		if cfgP == "" || cfgP == ai.AIGeminiProvider || cfgP == ai.AIGoogleProvider {
 			return c.Token
 		}
 	case ai.AIHetznerProvider:
@@ -132,7 +141,7 @@ func (c *AIConfig) GetToken(provider string) string {
 			return c.HetznerToken
 		}
 
-		if strings.EqualFold(c.Provider, ai.AIHetznerProvider) {
+		if cfgP == ai.AIHetznerProvider {
 			return c.Token
 		}
 	case ai.AIMuseProvider, ai.AIMetaProvider:
@@ -140,7 +149,7 @@ func (c *AIConfig) GetToken(provider string) string {
 			return c.MuseToken
 		}
 
-		if strings.EqualFold(c.Provider, ai.AIMuseProvider) || strings.EqualFold(c.Provider, ai.AIMetaProvider) {
+		if cfgP == ai.AIMuseProvider || cfgP == ai.AIMetaProvider {
 			return c.Token
 		}
 	case ai.AIOpenAIProvider:
@@ -148,7 +157,7 @@ func (c *AIConfig) GetToken(provider string) string {
 			return c.OpenAIToken
 		}
 
-		if strings.EqualFold(c.Provider, ai.AIOpenAIProvider) {
+		if cfgP == ai.AIOpenAIProvider {
 			return c.Token
 		}
 	case ai.AIOpenRouterProvider:
@@ -156,11 +165,11 @@ func (c *AIConfig) GetToken(provider string) string {
 			return c.OpenRouterToken
 		}
 
-		if strings.EqualFold(c.Provider, ai.AIOpenRouterProvider) {
+		if cfgP == ai.AIOpenRouterProvider {
 			return c.Token
 		}
 	case ai.AIOllamaProvider, ai.AILocalProvider, ai.AIvLLMProvider:
-		if strings.EqualFold(c.Provider, p) {
+		if cfgP == p {
 			return c.Token
 		}
 	case ai.AIXAIProvider, ai.AIGrokProvider:
@@ -168,7 +177,7 @@ func (c *AIConfig) GetToken(provider string) string {
 			return c.XAIToken
 		}
 
-		if strings.EqualFold(c.Provider, ai.AIXAIProvider) || strings.EqualFold(c.Provider, ai.AIGrokProvider) {
+		if cfgP == ai.AIXAIProvider || cfgP == ai.AIGrokProvider {
 			return c.Token
 		}
 	}
