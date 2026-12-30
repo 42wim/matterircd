@@ -62,9 +62,30 @@ func TestAIConfigGetBaseURLAliasesAndGeminiIsolation(t *testing.T) {
 	assert.Empty(t, geminiProxyCfg.GetBaseURL(ai.AILocalProvider))
 	assert.Empty(t, geminiProxyCfg.GetBaseURL(ai.AIvLLMProvider))
 
-	// Empty provider with URL still resolves for local providers.
+	// Empty provider defaults to Gemini consistently across GetToken and GetBaseURL.
 	unsetProviderCfg := AIConfig{
-		URL: "http://127.0.0.1:11434/v1/",
+		URL:   "https://gemini-proxy.internal/v1beta/",
+		Token: "proxy-key",
 	}
-	assert.Equal(t, "http://127.0.0.1:11434/v1", unsetProviderCfg.GetBaseURL(ai.AIOllamaProvider))
+	assert.Equal(t, "https://gemini-proxy.internal/v1beta", unsetProviderCfg.GetBaseURL(ai.AIGeminiProvider))
+	assert.Equal(t, "https://gemini-proxy.internal/v1beta", unsetProviderCfg.GetBaseURL(ai.AIGoogleProvider))
+	assert.Equal(t, "proxy-key", unsetProviderCfg.GetToken(ai.AIGeminiProvider))
+	assert.Empty(t, unsetProviderCfg.GetBaseURL(ai.AIOllamaProvider))
+	assert.Empty(t, unsetProviderCfg.GetBaseURL(ai.AILocalProvider))
+	assert.Empty(t, unsetProviderCfg.GetBaseURL(ai.AIvLLMProvider))
+
+	// Explicit local/ollama provider still uses c.URL.
+	ollamaCfg := AIConfig{
+		Provider: "  ollama  ",
+		URL:      "http://127.0.0.1:11434/v1/",
+		Token:    "ollama-key",
+	}
+	assert.Equal(t, "http://127.0.0.1:11434/v1", ollamaCfg.GetBaseURL(ai.AIOllamaProvider))
+	assert.Equal(t, "ollama-key", ollamaCfg.GetToken(ai.AIOllamaProvider))
+	assert.Equal(t, ai.DefaultGeminiBaseURL, ollamaCfg.GetBaseURL(ai.AIGeminiProvider))
+
+	// Nil receiver is safe on both GetBaseURL and GetToken.
+	var nilAI *AIConfig
+	assert.Empty(t, nilAI.GetBaseURL(ai.AIGeminiProvider))
+	assert.Empty(t, nilAI.GetToken(ai.AIGeminiProvider))
 }

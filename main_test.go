@@ -97,6 +97,8 @@ func TestSetupProfilingReloadHookConcurrentToggle(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	t.Cleanup(testCfg.Close)
+
 	stopProfiling := setupProfilingReloadHook(testCfg)
 	defer stopProfiling()
 
@@ -169,6 +171,8 @@ func TestResolveProtoDBFilesAndReloadWarning(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	t.Cleanup(testCfg.Close)
+
 	opened := resolveProtoDBFiles(testCfg.Current(), config.DefaultLastViewedSaveFile)
 	assert.Equal(t, map[string]string{
 		"mattermost": "matterircd-lastsaved-mattermost.db",
@@ -227,6 +231,8 @@ func TestResolveProtoDBFilesAndReloadWarning(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	t.Cleanup(sharedCfg.Close)
+
 	sharedOpened := resolveProtoDBFiles(sharedCfg.Current(), config.DefaultLastViewedSaveFile)
 	sharedBound := resolveBoundProtoDBPaths(sharedCfg.Current(), sharedOpened, config.DefaultLastViewedSaveFile)
 	assert.Equal(t, config.DefaultLastViewedSaveFile, sharedBound["msteams"])
@@ -269,6 +275,8 @@ func TestOpenProtoDBsIsolationAndSharedReuse(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	t.Cleanup(perProtoCfg.Close)
+
 	opened, protoDBs, bound := openProtoDBs(perProtoCfg.Current(), filepath.Join(dir, "default.db"))
 	defer func() {
 		for _, db := range opened {
@@ -300,6 +308,8 @@ func TestOpenProtoDBsIsolationAndSharedReuse(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+
+	t.Cleanup(sharedCfg.Close)
 
 	sharedOpened, sharedProtoDBs, sharedBound := openProtoDBs(sharedCfg.Current(), sharedDBPath)
 	defer func() {
@@ -437,6 +447,8 @@ func TestSetupProfilingSummaryReloadLifecycle(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	t.Cleanup(testCfg.Close)
+
 	stopProfiling := setupProfilingReloadHook(testCfg)
 	defer stopProfiling()
 
@@ -474,4 +486,80 @@ func TestSetupProfilingSummaryReloadLifecycle(t *testing.T) {
 
 	time.Sleep(80 * time.Millisecond)
 	assert.Equal(t, countAfterDisable, strings.Count(buf.String(), "profiling summary (last "))
+}
+
+func TestReloadHookNoPostStopResurrection(t *testing.T) {
+	setTestMainLogger(t)
+
+	// Profiling controller must not restart server or summary loop if apply() races after stop().
+	ctrl := &profilingController{}
+	ctrl.stop()
+	ctrl.apply(&config.RuntimeConfig{
+		GlobalConfig: config.GlobalConfig{
+			Profiling:                true,
+			ProfilingBind:            "127.0.0.1:0",
+			ProfilingSummaryInterval: 20 * time.Millisecond,
+		},
+	})
+
+	ctrl.mu.Lock()
+	assert.Nil(t, ctrl.server)
+	assert.Nil(t, ctrl.summaryStop)
+	ctrl.mu.Unlock()
+
+	// Media and gops reload hooks must not resurrect after their stop functions run.
+	cfgPath := filepath.Join(t.TempDir(), "matterircd.toml")
+
+	err := os.WriteFile(cfgPath, []byte("[media]\nEnabled = false\nBind = \"127.0.0.1:0\"\n"), 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	testCfg, err := config.Load(cfgPath, pflag.NewFlagSet("test-resurrect", pflag.ContinueOnError))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Cleanup(testCfg.Close)
+
+	stopMedia := setupMediaReloadHook(testCfg)
+	stopMedia()
+	stopMedia() // idempotent
+
+	// Re-enabling media on disk and reloading must not re-start the stopped manager.
+	err = os.WriteFile(cfgPath, []byte("[media]\nEnabled = true\nBind = \"127.0.0.1:0\"\n"), 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	err = testCfg.Reload()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	stopSignals := setupSignalHandling(testCfg)
+	stopSignals()
+	stopSignals() // idempotent
+}
+
+func TestResolveTLSPaths(t *testing.T) {
+	cert, key := resolveTLSPaths(&config.RuntimeConfig{})
+	assert.Equal(t, "cert.pem", cert)
+	assert.Equal(t, "key.pem", key)
+
+	cert, key = resolveTLSPaths(&config.RuntimeConfig{
+		GlobalConfig: config.GlobalConfig{TLSDir: "/etc/matterircd"},
+	})
+	assert.Equal(t, filepath.Join("/etc/matterircd", "cert.pem"), cert)
+	assert.Equal(t, filepath.Join("/etc/matterircd", "key.pem"), key)
+
+	cert, key = resolveTLSPaths(&config.RuntimeConfig{
+		GlobalConfig: config.GlobalConfig{
+			TLSDir:  "/etc/matterircd",
+			TLSCert: "/custom/fullchain.pem",
+			TLSKey:  "/custom/privkey.pem",
+		},
+	})
+	assert.Equal(t, "/custom/fullchain.pem", cert)
+	assert.Equal(t, "/custom/privkey.pem", key)
 }

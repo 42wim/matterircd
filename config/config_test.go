@@ -57,6 +57,8 @@ IncludeConfig = "whatsapp-local.toml"
 		t.Fatal(err)
 	}
 
+	t.Cleanup(cfg.Close)
+
 	rc := cfg.Current()
 	assert.True(t, rc.AI.Enabled)
 	assert.Equal(t, "copilot", rc.AI.Provider)
@@ -98,6 +100,8 @@ func TestIncludeConfigTopLevelAndMissingFile(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	t.Cleanup(cfg.Close)
+
 	assert.Equal(t, "masto-secret", cfg.Current().Mastodon.AccessToken)
 
 	// Missing include file should return an error.
@@ -130,6 +134,8 @@ func TestExpandHomePath(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	t.Cleanup(cfg.Close)
+
 	rc := cfg.Current()
 	assert.Equal(t, "tilde-secret", rc.AI.Token)
 	assert.Equal(t, filepath.Join(home, ".local", "matterircd", "sa.json"), rc.AI.ServiceAccountFile)
@@ -149,6 +155,8 @@ func TestWatchReloadPreservesIncludeConfigUnderConcurrency(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+
+	t.Cleanup(cfg.Close)
 
 	assert.Equal(t, "keep-me", cfg.Current().AI.Token)
 
@@ -183,6 +191,8 @@ func TestConfigReloadHookOrderingMonotonic(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+
+	t.Cleanup(cfg.Close)
 
 	var (
 		mu       sync.Mutex
@@ -294,6 +304,8 @@ func loadTestTOML(t *testing.T, content string) (*Config, string) {
 	if err != nil {
 		t.Fatal(err)
 	}
+
+	t.Cleanup(cfg.Close)
 
 	return cfg, cfgPath
 }
@@ -555,6 +567,8 @@ func TestBridgeAndCommonIncludeConfigAndEnvVars(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+
+	t.Cleanup(cfg.Close)
 
 	rc := cfg.Current()
 	assert.True(t, rc.Mattermost.Formatter.Unicode)
