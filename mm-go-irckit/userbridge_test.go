@@ -6558,6 +6558,83 @@ func TestDisconnectGraceWindowShortReconnectAndSyncNotices(t *testing.T) {
 	})
 }
 
+func TestHideBriefReconnects(t *testing.T) {
+	t.Parallel()
+
+	newBridge := func(protocol string) *refreshableTestBridge {
+		return &refreshableTestBridge{
+			replayTestBridge: &replayTestBridge{
+				protocol: protocol,
+				channels: []*bridge.ChannelInfo{
+					{ID: "ch1", Name: "general", LastPostAt: time.Now().UnixMilli()},
+				},
+			},
+			initialStatus: statusOnline,
+		}
+	}
+
+	t.Run("reconnect within grace is silent", func(t *testing.T) {
+		for _, protocol := range []string{serviceSlack, serviceMastodon} {
+			u, rc, gen, wg := setupGraceReconnectUser(t, "[bridge]\nDisconnectNoticeGrace = \"1m\"\nHideBriefReconnects = true\n", newBridge(protocol))
+
+			u.handleBridgeWsErrorFor(protocol, errors.New("EOF"))
+			u.addUsersToChannelsFor(gen)
+			wg.Wait()
+
+			assert.Equal(t, connStateConnected, u.connState.Load(), "protocol=%s", protocol)
+			assert.NotContains(t, rc.take(), " NOTICE ", "protocol=%s", protocol)
+		}
+	})
+
+	t.Run("replayed messages are still announced", func(t *testing.T) {
+		now := time.Now()
+		br := newBridge(serviceSlack)
+		br.getReplayEvents = func(_ context.Context, channelID string, _ int64) []*bridge.Event {
+			return []*bridge.Event{{
+				Type: "channel_message",
+				Data: &bridge.ChannelMessageEvent{
+					ChannelID: channelID,
+					Text:      "missed during blip",
+					Sender:    &bridge.UserInfo{Nick: "alice", User: "u-alice"},
+					CreateAt:  now.UnixMilli(),
+				},
+			}}
+		}
+		u, rc, gen, wg := setupGraceReconnectUser(t, "[slack]\nDisconnectNoticeGrace = \"1m\"\nHideBriefReconnects = true\n", br)
+
+		u.handleBridgeWsErrorFor(serviceSlack, errors.New("EOF"))
+		u.addUsersToChannelsFor(gen)
+		wg.Wait()
+
+		out := rc.take()
+		assert.NotContains(t, out, "Reconnected to")
+		assert.Contains(t, out, "1 msgs replayed")
+		assert.Contains(t, out, "missed during blip")
+	})
+
+	t.Run("reconnect after a shown disconnect is announced", func(t *testing.T) {
+		u, rc, _, _ := setupGraceReconnectUser(t, "[slack]\nDisconnectNoticeGrace = \"0s\"\nHideBriefReconnects = true\n", newBridge(serviceSlack))
+
+		u.handleBridgeWsErrorFor(serviceSlack, errors.New("EOF"))
+		assert.Contains(t, rc.take(), "Disconnected from")
+
+		u.handleBridgeReconnect()
+		assert.Contains(t, rc.take(), "Reconnected to")
+	})
+
+	t.Run("long downtime is announced even if suspend kept the grace timer pending", func(t *testing.T) {
+		u, rc, _, _ := setupGraceReconnectUser(t, "[slack]\nDisconnectNoticeGrace = \"1m\"\nHideBriefReconnects = true\n", newBridge(serviceSlack))
+
+		u.handleBridgeWsErrorFor(serviceSlack, errors.New("EOF"))
+		u.connMu.Lock()
+		u.disconnectedAt = u.disconnectedAt.Add(-time.Hour)
+		u.connMu.Unlock()
+
+		u.handleBridgeReconnect()
+		assert.Contains(t, rc.take(), "down 1h)")
+	})
+}
+
 func TestDisconnectGraceWindowExpiryDisabledAuthExpiredAndTeardown(t *testing.T) {
 	t.Parallel()
 
