@@ -558,6 +558,112 @@ func TestGetPresenceFreshSelfAndEnrichFailureClearsVerifiedAt(t *testing.T) {
 	}
 }
 
+func encodeTestSelfUserStatusResp(userID string, presenceShared bool, customText string) []byte {
+	uid := protowire.AppendTag(nil, 1, protowire.BytesType)
+	uid = protowire.AppendString(uid, userID)
+
+	status := protowire.AppendTag(nil, 1, protowire.BytesType)
+	status = protowire.AppendBytes(status, uid)
+	status = protowire.AppendTag(status, 5, protowire.VarintType)
+
+	if presenceShared {
+		status = protowire.AppendVarint(status, 1)
+	} else {
+		status = protowire.AppendVarint(status, 0)
+	}
+
+	if customText != "" {
+		custom := protowire.AppendTag(nil, 1, protowire.BytesType)
+		custom = protowire.AppendString(custom, customText)
+
+		status = protowire.AppendTag(status, 6, protowire.BytesType)
+		status = protowire.AppendBytes(status, custom)
+	}
+
+	resp := protowire.AppendTag(nil, 1, protowire.BytesType)
+	resp = protowire.AppendBytes(resp, status)
+
+	return resp
+}
+
+func TestFetchSelfIdentityPrimesFreshPresenceCooldown(t *testing.T) {
+	var selfCalls atomic.Int32
+
+	selfResp := encodeTestSelfUserStatusResp("u-me", false, "Focusing")
+
+	c := newAuditTestClient(func(req *http.Request) (*http.Response, error) {
+		switch {
+		case strings.Contains(req.URL.Path, "/api/get_self_user_status"):
+			selfCalls.Add(1)
+
+			return protoHTTPResp(http.StatusOK, selfResp), nil
+		case strings.Contains(req.URL.Path, "/api/get_members"):
+			return protoHTTPResp(http.StatusOK, nil), nil
+		default:
+			return protoHTTPResp(http.StatusNotFound, nil), nil
+		}
+	})
+	c.apiKey = "test-api-key"
+
+	err := c.fetchSelfIdentity(t.Context())
+	if err != nil {
+		t.Fatalf("fetchSelfIdentity failed: %v", err)
+	}
+
+	if selfCalls.Load() != 1 {
+		t.Fatalf("expected 1 get_self_user_status call from fetchSelfIdentity, got %d", selfCalls.Load())
+	}
+
+	// Immediate GetPresenceFresh should reuse the self status fetched during
+	// login without issuing a duplicate get_self_user_status RPC.
+	p, err := c.GetPresenceFresh(t.Context(), "u-me")
+	if err != nil {
+		t.Fatalf("GetPresenceFresh failed: %v", err)
+	}
+
+	if selfCalls.Load() != 1 {
+		t.Fatalf("expected GetPresenceFresh to reuse login self status (1 RPC total), got %d", selfCalls.Load())
+	}
+
+	if p == nil || p.Availability != statusAway || p.CustomStatus != "Focusing" || p.VerifiedAt == 0 {
+		t.Fatalf("unexpected primed self presence: %+v", p)
+	}
+
+	// Once freshStatusMinInterval elapses, GetPresenceFresh queries REST again.
+	c.Users.mu.Lock()
+	c.Users.presenceFetched["u-me"] = time.Now().Add(-freshStatusMinInterval - time.Second).UnixNano()
+	c.Users.mu.Unlock()
+
+	_, err = c.GetPresenceFresh(t.Context(), "u-me")
+	if err != nil {
+		t.Fatalf("GetPresenceFresh after cooldown expiry failed: %v", err)
+	}
+
+	if selfCalls.Load() != 2 {
+		t.Fatalf("expected second get_self_user_status call after cooldown expiry, got %d", selfCalls.Load())
+	}
+
+	// Non-REST status push (e.g. WebChannel event) does not prime presenceFetched.
+	c.Users.mu.Lock()
+	delete(c.Users.presenceFetched, "u-me")
+	c.Users.mu.Unlock()
+
+	c.applyUserStatusUpdate(&protoUserStatus{
+		UserID:            "u-me",
+		HasPresenceShared: true,
+		PresenceShared:    true,
+	})
+
+	_, err = c.GetPresenceFresh(t.Context(), "u-me")
+	if err != nil {
+		t.Fatalf("GetPresenceFresh after push update failed: %v", err)
+	}
+
+	if selfCalls.Load() != 3 {
+		t.Fatalf("expected GetPresenceFresh to query REST after non-REST push update, got %d", selfCalls.Load())
+	}
+}
+
 func TestGetActiveUserCountZeroAlloc(t *testing.T) {
 	var nilClient *Client
 	if got := nilClient.GetActiveUserCount(); got != 0 {
