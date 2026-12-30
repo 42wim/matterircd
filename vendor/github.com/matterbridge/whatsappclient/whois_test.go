@@ -685,3 +685,145 @@ func TestGetUserCountZeroAlloc(t *testing.T) {
 		t.Fatalf("expected 0 allocs/op from GetUserCount, got %v", allocs)
 	}
 }
+
+func TestApplyFetchedUserInfoReResolvesConsolidatedLID(t *testing.T) {
+	const (
+		lidStr = "12345@lid"
+		pnStr  = "15551234567@s.whatsapp.net"
+	)
+
+	lidJID := types.NewJID("12345", types.HiddenUserServer)
+
+	c := New(Credentials{})
+	c.CacheUser(&User{JID: lidStr, LID: lidStr})
+
+	c.fetchUserInfoFunc = func(_ context.Context, _ []types.JID) (map[types.JID]types.UserInfo, error) {
+		// Simulate a concurrent message or contact sync consolidating the LID
+		// to its phone-number JID while GetUserInfo is in flight.
+		c.CacheUser(&User{
+			JID:         pnStr,
+			LID:         lidStr,
+			PhoneNumber: "+15551234567",
+			ContactName: "Alice",
+		})
+
+		return map[types.JID]types.UserInfo{
+			lidJID: {
+				Status: "In a meeting",
+				LID:    lidJID,
+			},
+		}, nil
+	}
+
+	got := c.RefreshUserInfo(t.Context(), lidStr)
+	if got == nil || got.JID != pnStr || got.ContactName != "Alice" || got.About != "In a meeting" {
+		t.Fatalf("unexpected consolidated user from RefreshUserInfo: %+v", got)
+	}
+
+	if count := c.GetUserCount(); count != 1 {
+		t.Fatalf("expected 1 consolidated user (no duplicate LID ghost), got %d", count)
+	}
+
+	c.Users.mu.RLock()
+	mapped := c.Users.lidToJID[lidStr]
+	_, hasDupLID := c.Users.users[lidStr]
+	c.Users.mu.RUnlock()
+
+	if mapped != pnStr || hasDupLID {
+		t.Fatalf("expected lidToJID[%q]=%q without duplicate LID entry, got mapped=%q hasDupLID=%v",
+			lidStr, pnStr, mapped, hasDupLID)
+	}
+}
+
+func TestWhoisFlightClonesLeaderReturn(t *testing.T) {
+	c := New(Credentials{})
+
+	// Singleflight leader return must be cloned so mutating it cannot race with waiters.
+	uf := &userInfoFlight{done: make(chan struct{})}
+	origUser := &User{JID: "15550100111@s.whatsapp.net", About: "original"}
+
+	leaderUser := c.finishUserInfoFlight(uf, origUser)
+	leaderUser.About = "mutated"
+
+	if uf.user.About != "original" {
+		t.Fatalf("mutating leader *User corrupted flight.user: %q", uf.user.About)
+	}
+
+	pf := &presenceSubFlight{done: make(chan struct{})}
+	origPres := &Presence{Status: StatusOnline, VerifiedAt: 100}
+
+	leaderPres := c.finishPresenceFlight(pf, origPres)
+	leaderPres.Status = StatusOffline
+
+	if pf.presence.Status != StatusOnline {
+		t.Fatalf("mutating leader *Presence corrupted flight.presence: %q", pf.presence.Status)
+	}
+}
+
+func TestWhoisCacheWritersSkipWhenClosing(t *testing.T) {
+	c := New(Credentials{})
+	c.SetEnablePresence(true)
+	c.closing.Store(true)
+
+	jid := types.NewJID("15550100111", types.DefaultUserServer)
+	if u := c.applyFetchedUserInfo(nil, jid, jid.String(), types.UserInfo{Status: "late"}); u != nil {
+		t.Fatalf("expected nil from applyFetchedUserInfo when closing, got %+v", u)
+	}
+
+	c.stampInfoCacheUntil(nil, jid.String(), whoisCacheTTL)
+	c.storeAvatarResult(nil, jid.String(), "https://example.test/avatar.jpg", whoisCacheTTL, true)
+	c.stampPresenceSub(jid.String(), c.presenceGen.Load(), whoisCacheTTL)
+	c.handlePresenceEvent(&events.Presence{From: jid})
+	c.handleUserAboutEvent(&events.UserAbout{JID: jid, Status: "late about"})
+
+	// Also guard against a stale sessionDone after same-Client Logout -> Login clears closing.
+	c.closing.Store(false)
+
+	staleSessionDone := make(chan struct{})
+	close(staleSessionDone)
+
+	if u := c.applyFetchedUserInfo(staleSessionDone, jid, jid.String(), types.UserInfo{Status: "stale"}); u != nil {
+		t.Fatalf("expected nil from applyFetchedUserInfo with closed sessionDone, got %+v", u)
+	}
+
+	c.stampInfoCacheUntil(staleSessionDone, jid.String(), whoisCacheTTL)
+	c.storeAvatarResult(staleSessionDone, jid.String(), "https://example.test/stale.jpg", whoisCacheTTL, true)
+
+	c.Users.mu.RLock()
+	usersLen := len(c.Users.users)
+	infoLen := len(c.Users.infoCacheUntil)
+	avatarLen := len(c.Users.avatarURL)
+	avatarUntilLen := len(c.Users.avatarCacheUntil)
+	presLen := len(c.Users.presences)
+	presSubLen := len(c.Users.presenceSubUntil)
+	c.Users.mu.RUnlock()
+
+	if usersLen != 0 || infoLen != 0 || avatarLen != 0 || avatarUntilLen != 0 || presLen != 0 || presSubLen != 0 {
+		t.Fatalf("expected empty WHOIS caches after closing/stale session, got users=%d info=%d avatar=%d avatarUntil=%d pres=%d presSub=%d",
+			usersLen, infoLen, avatarLen, avatarUntilLen, presLen, presSubLen)
+	}
+}
+
+func TestCachedAvatarAndPresenceReResolveConsolidatedLID(t *testing.T) {
+	const (
+		lidStr = "54321@lid"
+		pnStr  = "15559876543@s.whatsapp.net"
+	)
+
+	c := New(Credentials{})
+	c.CacheUser(&User{JID: pnStr, LID: lidStr, PhoneNumber: "+15559876543"})
+	c.storeAvatarResult(nil, pnStr, "https://example.test/alice.jpg", whoisCacheTTL, true)
+
+	c.Users.mu.Lock()
+	c.storePresenceLocked(pnStr, &Presence{Status: StatusOnline, VerifiedAt: 200})
+	c.Users.mu.Unlock()
+
+	if got := c.cachedAvatarURL(lidStr); got != "https://example.test/alice.jpg" {
+		t.Fatalf("expected cachedAvatarURL(%q) to resolve consolidated LID, got %q", lidStr, got)
+	}
+
+	p := c.cachedPresence(lidStr)
+	if p == nil || p.Status != StatusOnline || p.VerifiedAt != 200 {
+		t.Fatalf("expected cachedPresence(%q) to resolve consolidated LID, got %+v", lidStr, p)
+	}
+}

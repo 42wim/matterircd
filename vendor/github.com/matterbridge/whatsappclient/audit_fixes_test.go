@@ -412,6 +412,10 @@ func TestMediaCaptionEditPreservesDownloadableHandleAndTightensTTL(t *testing.T)
 		t.Fatalf("expected single EventPostEdited, got %+v", msgs)
 	}
 
+	if len(msgs[0].Post.Attachments) != 0 {
+		t.Fatalf("expected non-downloadable caption-edit stub stripped from EventPostEdited, got %+v", msgs[0].Post.Attachments)
+	}
+
 	if msgs[0].Post.ExpiresInSeconds == 0 || msgs[0].Post.ExpiresInSeconds > 120 {
 		t.Fatalf("expected remaining ExpiresInSeconds in (0, 120], got %d", msgs[0].Post.ExpiresInSeconds)
 	}
@@ -447,6 +451,129 @@ func TestMediaCaptionEditPreservesDownloadableHandleAndTightensTTL(t *testing.T)
 	tighterEntry, _ := c.msgCache.Peek(cacheKey)
 	if !tighterEntry.expiresAt.Before(origEntry.expiresAt) {
 		t.Fatalf("expected shorter edit expiration to tighten TTL: orig=%v after=%v", origEntry.expiresAt, tighterEntry.expiresAt)
+	}
+
+	if tighterEntry.post == nil || tighterEntry.post.ExpiresInSeconds != 40 {
+		t.Fatalf("expected merged cached ExpiresInSeconds tightened relative to original Timestamp (40s), got %+v", tighterEntry.post)
+	}
+}
+
+func TestEditAddingExpiryToNonDisappearingMessageAdjustsCachedTTL(t *testing.T) {
+	c := New(Credentials{})
+	c.User = &User{JID: "15550000001@s.whatsapp.net", Me: true}
+
+	chat := types.NewJID("15550000089", types.DefaultUserServer)
+	sender := chat
+	origTS := time.Now().Add(-5 * time.Minute).Truncate(time.Second)
+	editTS := time.Now().Truncate(time.Second)
+	cacheKey := chat.String() + ":MSG-NON-DISAPP-1"
+
+	c.cacheMessage(cacheKey, &ChatMessage{
+		ID:               "MSG-NON-DISAPP-1",
+		Timestamp:        origTS.UnixMilli(),
+		ConvID:           chat.String(),
+		SenderJID:        sender.String(),
+		Text:             "original",
+		ExpiresInSeconds: 0,
+	})
+
+	editType := waE2E.ProtocolMessage_MESSAGE_EDIT
+	c.handleMessageEvent(&events.Message{
+		Info: types.MessageInfo{
+			MessageSource: types.MessageSource{Chat: chat, Sender: sender},
+			ID:            "MSG-NON-DISAPP-EDIT",
+			Timestamp:     editTS,
+		},
+		Message: &waE2E.Message{
+			ProtocolMessage: &waE2E.ProtocolMessage{
+				Type: &editType,
+				Key:  &waCommon.MessageKey{ID: new("MSG-NON-DISAPP-1")},
+				EditedMessage: &waE2E.Message{
+					ExtendedTextMessage: &waE2E.ExtendedTextMessage{
+						Text: new("now disappearing"),
+						ContextInfo: &waE2E.ContextInfo{
+							Expiration: new(uint32(60)),
+						},
+					},
+				},
+			},
+		},
+	})
+
+	cached := c.GetCachedMessage(chat.String(), "MSG-NON-DISAPP-1")
+	if cached == nil {
+		t.Fatal("expected edited message to remain cached")
+	}
+
+	recomputedExpiry := time.UnixMilli(cached.Timestamp).Add(time.Duration(cached.ExpiresInSeconds) * time.Second)
+	wantMinExpiry := editTS.Add(59 * time.Second)
+
+	if recomputedExpiry.Before(wantMinExpiry) {
+		t.Fatalf("expected Timestamp+ExpiresInSeconds (%v) >= %v (ExpiresInSeconds=%d)",
+			recomputedExpiry, wantMinExpiry, cached.ExpiresInSeconds)
+	}
+}
+
+func TestEditClampsLongerExpirationOnEmittedEvent(t *testing.T) {
+	c := New(Credentials{})
+	c.User = &User{JID: "15550000001@s.whatsapp.net", Me: true}
+
+	chat := types.NewJID("15550000090", types.DefaultUserServer)
+	sender := chat
+	origTS := time.Now().Add(-80 * time.Second).Truncate(time.Second)
+	editTS := origTS.Add(80 * time.Second)
+	cacheKey := chat.String() + ":MSG-CLAMP-1"
+
+	c.cacheMessage(cacheKey, &ChatMessage{
+		ID:               "MSG-CLAMP-1",
+		Timestamp:        origTS.UnixMilli(),
+		ConvID:           chat.String(),
+		SenderJID:        sender.String(),
+		Text:             "original",
+		ExpiresInSeconds: 120,
+	})
+
+	editType := waE2E.ProtocolMessage_MESSAGE_EDIT
+	c.handleMessageEvent(&events.Message{
+		Info: types.MessageInfo{
+			MessageSource: types.MessageSource{Chat: chat, Sender: sender},
+			ID:            "MSG-CLAMP-EDIT",
+			Timestamp:     editTS,
+		},
+		Message: &waE2E.Message{
+			ProtocolMessage: &waE2E.ProtocolMessage{
+				Type: &editType,
+				Key:  &waCommon.MessageKey{ID: new("MSG-CLAMP-1")},
+				EditedMessage: &waE2E.Message{
+					ExtendedTextMessage: &waE2E.ExtendedTextMessage{
+						Text: new("edited with repeated 120s timer"),
+						ContextInfo: &waE2E.ContextInfo{
+							Expiration: new(uint32(120)),
+						},
+					},
+				},
+			},
+		},
+	})
+
+	msgs := drainMessages(c.MessageChan)
+	if len(msgs) != 1 || msgs[0].Type != EventPostEdited || msgs[0].Post == nil {
+		t.Fatalf("expected single EventPostEdited, got %+v", msgs)
+	}
+
+	if msgs[0].Post.ExpiresInSeconds != 40 {
+		t.Fatalf("expected emitted ExpiresInSeconds clamped to remaining 40s, got %d", msgs[0].Post.ExpiresInSeconds)
+	}
+}
+
+func TestEditWithFutureSkewedTimestampPreservesTTL(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	futureTS := now.Add(10 * time.Second)
+	expiresAt := now.Add(60 * time.Second)
+
+	got := expirySecondsRelativeTo(expiresAt, futureTS.UnixMilli(), now)
+	if got != 60 {
+		t.Fatalf("expected future-skewed timestamp clamped to now (60s), got %d", got)
 	}
 }
 
