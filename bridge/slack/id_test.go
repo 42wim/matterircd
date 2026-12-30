@@ -8,6 +8,7 @@ import (
 	"github.com/42wim/matterircd/bridge"
 	"github.com/42wim/matterircd/config"
 	lru "github.com/hashicorp/golang-lru/v2"
+	"github.com/matterbridge/slackclient"
 	"github.com/slack-go/slack"
 	"github.com/stretchr/testify/assert"
 )
@@ -344,6 +345,81 @@ func TestSlackLinkUnfurl(t *testing.T) {
 	}
 
 	assert.False(t, isSlackLinkUnfurl(editedEv))
+}
+
+func TestSlackUnchangedUpdate(t *testing.T) {
+	edit1 := &slack.Edited{User: "U1", Timestamp: "123.456"}
+	edit2 := &slack.Edited{User: "U1", Timestamp: "123.789"}
+
+	for _, tc := range []struct {
+		name      string
+		msg, prev *slack.Msg
+		want      bool
+	}{
+		{"same text", &slack.Msg{Text: "hello", SubType: "thread_broadcast"}, &slack.Msg{Text: "hello"}, true},
+		{"same text after an earlier edit", &slack.Msg{Text: "hello", Edited: edit1}, &slack.Msg{Text: "hello", Edited: &slack.Edited{User: "U1", Timestamp: "123.456"}}, true},
+		{"first edit", &slack.Msg{Text: "hello", Edited: edit1}, &slack.Msg{Text: "hello"}, false},
+		{"another edit", &slack.Msg{Text: "hello", Edited: edit2}, &slack.Msg{Text: "hello", Edited: edit1}, false},
+		{"new text", &slack.Msg{Text: "hello again"}, &slack.Msg{Text: "hello"}, false},
+		{"link unfurl", &slack.Msg{Text: "hello", Attachments: []slack.Attachment{{Text: "preview"}}}, &slack.Msg{Text: "hello"}, false},
+		{"changed attachment", &slack.Msg{Attachments: []slack.Attachment{{Text: "done"}}}, &slack.Msg{Attachments: []slack.Attachment{{Text: "running"}}}, false},
+		{"unknown previous message", &slack.Msg{Text: "hello"}, nil, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ev := &slack.MessageEvent{Msg: slack.Msg{SubType: subTypeMessageChanged}, SubMessage: tc.msg, PreviousMessage: tc.prev}
+			assert.Equal(t, tc.want, isSlackUnchangedUpdate(ev))
+		})
+	}
+}
+
+func TestSlackThreadBroadcastIsSentOnce(t *testing.T) {
+	const (
+		rootTS  = "1700000000.000100"
+		replyTS = "1700000001.000100"
+	)
+
+	sc := slackclient.New(slackclient.Credentials{})
+	sc.UpdateUser(slack.User{ID: "U_BOB", Name: "bob"})
+	sc.UpdateChannel(testSlackChannelID, "general")
+	sc.SetChannelJoined(testSlackChannelID, true)
+
+	evCh := make(chan *bridge.Event, 4)
+
+	s, err := newTestSlackBridge(loadTestSlackConfig(t, "[slack]\n"), sc, evCh)
+	if err != nil {
+		t.Fatalf("newTestSlackBridge: %v", err)
+	}
+
+	s.cachePost(testSlackChannelID, rootTS, rootTS, &bridge.UserInfo{Nick: "alice", User: "U_ALICE"}, "root")
+
+	reply := slack.Msg{
+		Channel: testSlackChannelID, User: "U_BOB", SubType: "thread_broadcast",
+		Timestamp: replyTS, ThreadTimestamp: rootTS, Text: "reply",
+	}
+	changed := slack.Msg{Channel: testSlackChannelID, SubType: subTypeMessageChanged, Timestamp: replyTS}
+
+	s.handleSlackActionPost(t.Context(), &slack.MessageEvent{Msg: reply})
+	s.handleSlackActionPost(t.Context(), &slack.MessageEvent{Msg: changed, SubMessage: &reply, PreviousMessage: &reply})
+
+	if assert.Len(t, evCh, 1) {
+		ev, ok := (<-evCh).Data.(*bridge.ChannelMessageEvent)
+		assert.True(t, ok)
+		assert.Equal(t, "reply (re @alice: root)", ev.Text)
+	}
+
+	// Editing the reply later is still shown.
+	edited := reply
+	edited.Text = "reply 2"
+	edited.Edited = &slack.Edited{User: "U_BOB", Timestamp: "1700000002.000000"}
+
+	s.handleSlackActionPost(t.Context(), &slack.MessageEvent{Msg: changed, SubMessage: &edited, PreviousMessage: &reply})
+
+	if assert.Len(t, evCh, 1) {
+		ev, ok := (<-evCh).Data.(*bridge.ChannelMessageEvent)
+		assert.True(t, ok)
+		assert.Equal(t, "post_edited", ev.Event)
+		assert.Contains(t, ev.Text, "reply 2 (re @alice: root) \x1d(")
+	}
 }
 
 func TestFormatSlackArchiveToken(t *testing.T) {

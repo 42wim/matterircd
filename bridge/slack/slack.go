@@ -3780,6 +3780,24 @@ func isSlackLinkUnfurl(rmsg *slack.MessageEvent) bool {
 		len(rmsg.SubMessage.Attachments) > len(rmsg.PreviousMessage.Attachments)
 }
 
+// isSlackUnchangedUpdate reports whether a message_changed event repeats the message as is. Slack
+// sends one right after a thread reply which is also sent to the channel (thread_broadcast).
+func isSlackUnchangedUpdate(rmsg *slack.MessageEvent) bool {
+	if rmsg.SubType != subTypeMessageChanged || rmsg.SubMessage == nil || rmsg.PreviousMessage == nil {
+		return false
+	}
+
+	edited, prevEdited := rmsg.SubMessage.Edited, rmsg.PreviousMessage.Edited
+	if edited != nil && (prevEdited == nil || *edited != *prevEdited) {
+		return false
+	}
+
+	text, _ := formatSlackMsg(rmsg.SubMessage)
+	prevText, _ := formatSlackMsg(rmsg.PreviousMessage)
+
+	return text == prevText
+}
+
 func formatSlackActionPostText(rmsg *slack.MessageEvent, isUnfurl bool, shortFieldMaxLen int, omitFieldTitles bool) (string, bool) {
 	if isUnfurl {
 		newAttachments := rmsg.SubMessage.Attachments[len(rmsg.PreviousMessage.Attachments):]
@@ -3906,6 +3924,12 @@ func (s *Slack) handleSlackActionPost(ctx context.Context, rmsg *slack.MessageEv
 
 	if rmsg.SubType == subTypeMessageChanged {
 		if rmsg.SubMessage == nil {
+			return
+		}
+
+		if isSlackUnchangedUpdate(rmsg) {
+			logger.Debugf("handleSlackActionPost: ignoring update without changes to %s in %s", rmsg.SubMessage.Timestamp, rmsg.Channel)
+
 			return
 		}
 
