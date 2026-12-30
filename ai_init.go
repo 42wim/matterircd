@@ -18,6 +18,10 @@ func setAILogger(l *logrus.Entry) {
 	ai.SetLogger(l)
 }
 
+func setAIUserAgent(ua string) {
+	ai.SetUserAgent(ua)
+}
+
 func requiresOpenAIToken(baseURL string) bool {
 	return strings.Contains(baseURL, "api.deepseek.com") ||
 		strings.Contains(baseURL, "api.meta.ai") ||
@@ -34,12 +38,12 @@ func initAI(l *logrus.Entry, aiCfg config.AIConfig) {
 		return
 	}
 
-	provider := aiCfg.Provider
+	provider := strings.TrimSpace(aiCfg.Provider)
 	if provider == "" {
 		provider = ai.AIGeminiProvider
 	}
 
-	model := ai.GetModel(provider, aiCfg.Model, aiCfg.Models)
+	model := aiCfg.GetModel(provider)
 	token := aiCfg.GetToken(provider)
 
 	switch strings.ToLower(provider) {
@@ -52,14 +56,14 @@ func initAI(l *logrus.Entry, aiCfg config.AIConfig) {
 
 		baseURL := aiCfg.GetBaseURL(provider)
 
-		_, err := ai.NewClaudeClient(token, baseURL, model)
+		client, err := ai.NewClaudeClient(token, baseURL, model)
 		if err != nil {
 			l.Errorf("AI summarization setup error: %v", err)
 
 			return
 		}
 
-		l.Infof("AI summarization enabled (default provider: %s, model: %s, url: %s)", provider, model, baseURL)
+		l.Infof("AI summarization enabled (default provider: %s, model: %s, url: %s)", provider, model, ai.SanitizeURL(client.BaseURL()))
 	case ai.AICopilotProvider, ai.AIGitHubProvider:
 		if token == "" {
 			l.Warn("AI summarization enabled, but token is missing")
@@ -91,7 +95,7 @@ func initAI(l *logrus.Entry, aiCfg config.AIConfig) {
 			return
 		}
 
-		l.Infof("AI summarization enabled (default provider: %s, model: %s, url: %s)", provider, model, client.BaseURL())
+		l.Infof("AI summarization enabled (default provider: %s, model: %s, url: %s)", provider, model, ai.SanitizeURL(client.BaseURL()))
 	case ai.AIOpenAIProvider, ai.AIDeepSeekProvider, ai.AIXAIProvider, ai.AIGrokProvider, ai.AIMuseProvider, ai.AIMetaProvider, ai.AIHetznerProvider, ai.AIOllamaProvider, ai.AILocalProvider, ai.AIvLLMProvider:
 		baseURL := aiCfg.GetBaseURL(provider)
 		if baseURL == "" {
@@ -113,8 +117,8 @@ func initAI(l *logrus.Entry, aiCfg config.AIConfig) {
 			return
 		}
 
-		l.Infof("AI summarization enabled (default provider: %s, model: %s, url: %s)", provider, model, client.BaseURL())
-	default:
+		l.Infof("AI summarization enabled (default provider: %s, model: %s, url: %s)", provider, model, ai.SanitizeURL(client.BaseURL()))
+	case ai.AIGeminiProvider, ai.AIGoogleProvider:
 		if aiCfg.ServiceAccountFile == "" && token == "" {
 			l.Warn("AI summarization enabled, but service_account_file or token is missing")
 
@@ -151,7 +155,9 @@ func initAI(l *logrus.Entry, aiCfg config.AIConfig) {
 
 		l.Infof(
 			"AI summarization enabled (default provider: %s, model: %s, url: %s)",
-			provider, model, client.BaseURL(),
+			provider, model, ai.SanitizeURL(client.BaseURL()),
 		)
+	default:
+		l.Warnf("AI summarization enabled, but provider %q is unknown", provider)
 	}
 }

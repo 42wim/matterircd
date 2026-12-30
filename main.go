@@ -100,6 +100,7 @@ func main() {
 	}
 
 	config.UserAgent = userAgent
+	setAIUserAgent(userAgent)
 
 	// Attempt to load values from the config file
 	var err error

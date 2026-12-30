@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
-	"time"
 )
 
 const (
@@ -70,7 +69,7 @@ func NewOpenRouterClient(token, baseURL, model string) (*OpenRouterClient, error
 		token:      token,
 		baseURL:    baseURL,
 		model:      model,
-		httpClient: &http.Client{Timeout: 60 * time.Second},
+		httpClient: newAIHTTPClient(defaultAITimeout),
 	}, nil
 }
 
@@ -111,22 +110,10 @@ func (c *OpenRouterClient) Summarize(ctx context.Context, prompt string, thinkin
 		return nil, fmt.Errorf("OpenRouter API request failed: %w", err)
 	}
 	defer resp.Body.Close()
+	defer drainResponseBody(resp.Body)
 
 	if resp.StatusCode != http.StatusOK {
-		var errResp struct {
-			Error *struct {
-				Message string `json:"message"`
-			} `json:"error,omitempty"`
-		}
-
-		var errMsg string
-
-		err = decodeJSONBody(resp.Body, maxAIErrorBytes, &errResp)
-		if err == nil && errResp.Error != nil && errResp.Error.Message != "" {
-			errMsg = sanitizeAIErrorText(errResp.Error.Message)
-		}
-
-		if errMsg != "" {
+		if errMsg := decodeAPIErrorMessage(resp.Body); errMsg != "" {
 			return nil, fmt.Errorf("OpenRouter API returned status %s: %s", resp.Status, errMsg)
 		}
 

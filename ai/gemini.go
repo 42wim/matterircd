@@ -1,12 +1,12 @@
 package ai
 
 import (
-	"bytes"
 	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"os"
@@ -17,48 +17,286 @@ import (
 
 	"golang.org/x/oauth2"
 	"golang.org/x/oauth2/google"
+	"golang.org/x/oauth2/jwt"
 )
 
 const (
-	geminiModelsCacheTTL  = 12 * time.Hour
-	geminiMaxListPages    = 10
-	geminiListTimeout     = 15 * time.Second
-	geminiModelPrefix     = "gemini-"
-	geminiModelsSegment   = "models"
-	geminiDefaultLocation = "global"
+	geminiModelsCacheTTL     = 12 * time.Hour
+	geminiRefreshCooldown    = 5 * time.Minute
+	geminiMaxCacheEntries    = 16
+	geminiMaxListPages       = 10
+	geminiListTimeout        = 15 * time.Second
+	maxServiceAccountBytes   = 1 << 20
+	maxVertexSACacheEntries  = 16
+	geminiModelPrefix        = "gemini-"
+	geminiModelsSegment      = "models"
+	geminiDefaultLocation    = "global"
+	vertexCloudPlatformScope = "https://www.googleapis.com/auth/cloud-platform"
 )
 
+type geminiModelCacheEntry struct {
+	models        []string
+	fetchedAt     time.Time
+	lastRefreshAt time.Time
+}
+
 type geminiModelCache struct {
-	mu        sync.RWMutex
-	key       string
-	models    []string
-	fetchedAt time.Time
+	mu      sync.RWMutex
+	entries map[string]*geminiModelCacheEntry
 }
 
 var geminiModelsCache geminiModelCache
 
-func (c *geminiModelCache) get(key string) ([]string, bool) {
+func (c *geminiModelCache) get(key string) ([]string, bool, bool) {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 
-	if c.key != key || len(c.models) == 0 {
-		return nil, false
+	entry, ok := c.entries[key]
+	if !ok {
+		return nil, false, true
 	}
 
-	if time.Since(c.fetchedAt) >= geminiModelsCacheTTL {
-		return c.models, false
+	canRefresh := time.Since(entry.lastRefreshAt) >= geminiRefreshCooldown
+	if len(entry.models) == 0 {
+		return nil, false, canRefresh
 	}
 
-	return c.models, true
+	if time.Since(entry.fetchedAt) >= geminiModelsCacheTTL {
+		return entry.models, false, canRefresh
+	}
+
+	return entry.models, true, canRefresh
 }
 
 func (c *geminiModelCache) set(key string, models []string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	c.key = key
-	c.models = models
-	c.fetchedAt = time.Now()
+	if c.entries == nil {
+		c.entries = make(map[string]*geminiModelCacheEntry, 4)
+	} else if len(c.entries) >= geminiMaxCacheEntries {
+		clear(c.entries)
+	}
+
+	now := time.Now()
+	c.entries[key] = &geminiModelCacheEntry{
+		models:        models,
+		fetchedAt:     now,
+		lastRefreshAt: now,
+	}
+}
+
+func (c *geminiModelCache) markRefreshAttempt(key string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if c.entries == nil {
+		c.entries = make(map[string]*geminiModelCacheEntry, 4)
+	} else if _, exists := c.entries[key]; !exists && len(c.entries) >= geminiMaxCacheEntries {
+		clear(c.entries)
+	}
+
+	entry, ok := c.entries[key]
+	if !ok {
+		entry = &geminiModelCacheEntry{}
+		c.entries[key] = entry
+	}
+
+	entry.lastRefreshAt = time.Now()
+}
+
+type cachedVertexSA struct {
+	mu        sync.Mutex
+	jwtCfg    *jwt.Config
+	projectID string
+	modTime   time.Time
+	size      int64
+	token     *oauth2.Token
+}
+
+type vertexServiceAccountCache struct {
+	mu      sync.Mutex
+	entries map[string]*cachedVertexSA
+}
+
+var vertexSACache vertexServiceAccountCache
+
+type ctxBoundTransport struct {
+	ctx  context.Context //nolint:containedctx // per-request RoundTripper injecting caller ctx into oauth2/jwt PostForm
+	base http.RoundTripper
+}
+
+func (t *ctxBoundTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	r := req.Clone(t.ctx)
+	if r.Header.Get(defaultUserAgentHdr) == "" {
+		r.Header.Set(defaultUserAgentHdr, getUserAgent())
+	}
+
+	base := t.base
+	if base == nil {
+		base = http.DefaultTransport
+	}
+
+	return base.RoundTrip(r)
+}
+
+func (sa *cachedVertexSA) getToken(ctx context.Context, baseClient *http.Client) (string, error) {
+	err := ctx.Err()
+	if err != nil {
+		return "", err
+	}
+
+	sa.mu.Lock()
+	if sa.token != nil && sa.token.Valid() {
+		tok := sa.token.AccessToken
+		sa.mu.Unlock()
+
+		return tok, nil
+	}
+
+	jwtCfg := sa.jwtCfg
+	sa.mu.Unlock()
+
+	var (
+		baseTransport http.RoundTripper
+		timeout       = defaultAITimeout
+	)
+
+	if baseClient != nil {
+		baseTransport = baseClient.Transport
+		if baseClient.Timeout > 0 {
+			timeout = baseClient.Timeout
+		}
+	}
+
+	tokenClient := &http.Client{
+		Timeout:       timeout,
+		CheckRedirect: blockAIRedirects,
+		Transport:     &ctxBoundTransport{ctx: ctx, base: baseTransport},
+	}
+
+	oauthCtx := context.WithValue(ctx, oauth2.HTTPClient, tokenClient)
+
+	tok, err := jwtCfg.TokenSource(oauthCtx).Token()
+	if err != nil {
+		ctxErr := ctx.Err()
+		if ctxErr != nil {
+			return "", ctxErr
+		}
+
+		return "", sanitizeTransportError(err)
+	}
+
+	if tok == nil || strings.TrimSpace(tok.AccessToken) == "" {
+		return "", errors.New("oauth2 token source returned empty access token")
+	}
+
+	sa.mu.Lock()
+	if sa.token == nil || !sa.token.Valid() || tok.Expiry.After(sa.token.Expiry) {
+		sa.token = tok
+	}
+	sa.mu.Unlock()
+
+	return tok.AccessToken, nil
+}
+
+func redactServiceAccountFileError(err error) error {
+	pathErr, ok := errors.AsType[*os.PathError](err)
+	if ok {
+		return fmt.Errorf("failed to read service account file: %w", pathErr.Err)
+	}
+
+	return fmt.Errorf("failed to read service account file: %w", err)
+}
+
+func readServiceAccountFile(saFile string) ([]byte, os.FileInfo, error) {
+	f, err := os.Open(saFile)
+	if err != nil {
+		return nil, nil, redactServiceAccountFileError(err)
+	}
+	defer f.Close()
+
+	openFi, err := f.Stat()
+	if err != nil {
+		return nil, nil, redactServiceAccountFileError(err)
+	}
+
+	if openFi.IsDir() {
+		return nil, nil, errors.New("failed to read service account file: path is a directory")
+	}
+
+	if openFi.Size() > maxServiceAccountBytes {
+		return nil, nil, fmt.Errorf("service account file exceeds %d byte limit", maxServiceAccountBytes)
+	}
+
+	data, err := io.ReadAll(io.LimitReader(f, maxServiceAccountBytes+1))
+	if err != nil {
+		return nil, nil, redactServiceAccountFileError(err)
+	}
+
+	if int64(len(data)) > maxServiceAccountBytes {
+		return nil, nil, fmt.Errorf("service account file exceeds %d byte limit", maxServiceAccountBytes)
+	}
+
+	return data, openFi, nil
+}
+
+func loadCachedVertexSA(saFile string) (*cachedVertexSA, error) {
+	fi, err := os.Stat(saFile)
+	if err != nil {
+		return nil, redactServiceAccountFileError(err)
+	}
+
+	if fi.IsDir() {
+		return nil, errors.New("failed to read service account file: path is a directory")
+	}
+
+	if fi.Size() > maxServiceAccountBytes {
+		return nil, fmt.Errorf("service account file exceeds %d byte limit", maxServiceAccountBytes)
+	}
+
+	vertexSACache.mu.Lock()
+	if cached, ok := vertexSACache.entries[saFile]; ok && cached.size == fi.Size() && cached.modTime.Equal(fi.ModTime()) {
+		vertexSACache.mu.Unlock()
+
+		return cached, nil
+	}
+	vertexSACache.mu.Unlock()
+
+	data, openFi, err := readServiceAccountFile(saFile)
+	if err != nil {
+		return nil, err
+	}
+
+	var saMeta struct {
+		ProjectID string `json:"project_id"`
+	}
+
+	_ = json.Unmarshal(data, &saMeta)
+
+	jwtCfg, err := google.JWTConfigFromJSON(data, vertexCloudPlatformScope)
+	if err != nil {
+		return nil, fmt.Errorf("failed to parse service account credentials: %w", err)
+	}
+
+	entry := &cachedVertexSA{
+		jwtCfg:    jwtCfg,
+		projectID: saMeta.ProjectID,
+		modTime:   openFi.ModTime(),
+		size:      openFi.Size(),
+	}
+
+	vertexSACache.mu.Lock()
+	if vertexSACache.entries == nil {
+		vertexSACache.entries = make(map[string]*cachedVertexSA, 4)
+	} else if len(vertexSACache.entries) >= maxVertexSACacheEntries {
+		clear(vertexSACache.entries)
+	}
+
+	vertexSACache.entries[saFile] = entry
+	vertexSACache.mu.Unlock()
+
+	return entry, nil
 }
 
 type geminiListModelsResponse struct {
@@ -73,13 +311,28 @@ type geminiListModelsResponse struct {
 }
 
 type GeminiClient struct {
+	mu          sync.RWMutex
 	apiKey      string
 	baseURL     string
 	project     string
 	location    string
 	model       string
 	tokenSource oauth2.TokenSource
+	vertexSA    *cachedVertexSA
 	httpClient  *http.Client
+}
+
+func (c *GeminiClient) getModel() string {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+
+	return c.model
+}
+
+func (c *GeminiClient) setModel(model string) {
+	c.mu.Lock()
+	c.model = model
+	c.mu.Unlock()
 }
 
 type generateRequest struct {
@@ -141,14 +394,19 @@ type geminiUsageMetadata struct {
 }
 
 type generateResponse struct {
+	PromptFeedback *struct {
+		BlockReason string `json:"blockReason,omitempty"`
+	} `json:"promptFeedback,omitempty"`
 	Candidates []struct {
-		Content struct {
+		FinishReason string `json:"finishReason,omitempty"`
+		Content      struct {
 			Parts []struct {
 				Text    string `json:"text"`
 				Thought bool   `json:"thought,omitempty"`
 			} `json:"parts"`
 		} `json:"content"`
 	} `json:"candidates"`
+	ModelVersion  string               `json:"modelVersion,omitempty"`
 	UsageMetadata *geminiUsageMetadata `json:"usageMetadata,omitempty"`
 	Error         *struct {
 		Message string `json:"message"`
@@ -160,16 +418,20 @@ func parseGeminiUsage(m *geminiUsageMetadata) Usage {
 		return Usage{}
 	}
 
+	promptTokens := max(m.PromptTokenCount, 0)
 	cacheHit := max(m.CachedContentTokenCount, 0)
-	cacheMiss := max(m.PromptTokenCount-cacheHit, 0)
+	cacheMiss := max(promptTokens-cacheHit, 0)
+	completionTokens := max(m.CandidatesTokenCount, 0)
+	totalTokens := max(m.TotalTokenCount, 0)
+	reasoningTokens := max(m.ThoughtsTokenCount, 0)
 
 	res := Usage{
-		PromptTokens:     m.PromptTokenCount,
+		PromptTokens:     promptTokens,
 		CacheHitTokens:   cacheHit,
 		CacheMissTokens:  cacheMiss,
-		CompletionTokens: m.CandidatesTokenCount,
-		TotalTokens:      m.TotalTokenCount,
-		ReasoningTokens:  m.ThoughtsTokenCount,
+		CompletionTokens: completionTokens,
+		TotalTokens:      totalTokens,
+		ReasoningTokens:  reasoningTokens,
 	}
 
 	if res.TotalTokens == 0 && (res.PromptTokens > 0 || res.CompletionTokens > 0) {
@@ -281,21 +543,14 @@ func validateGeminiModel(model, expectedProject string) error {
 }
 
 // NewGeminiClient creates a new Gemini AI client authenticated via service account credentials.
-func NewGeminiClient(ctx context.Context, saFile, project, location, model string) (*GeminiClient, error) {
-	data, err := os.ReadFile(saFile)
+func NewGeminiClient(_ context.Context, saFile, project, location, model string) (*GeminiClient, error) {
+	saEntry, err := loadCachedVertexSA(saFile)
 	if err != nil {
-		return nil, fmt.Errorf("failed to read service account file: %w", err)
+		return nil, err
 	}
 
 	if project == "" {
-		var sa struct {
-			ProjectID string `json:"project_id"`
-		}
-
-		err = json.NewDecoder(bytes.NewReader(data)).Decode(&sa)
-		if err == nil && sa.ProjectID != "" {
-			project = sa.ProjectID
-		}
+		project = saEntry.projectID
 	}
 
 	if project == "" {
@@ -325,20 +580,12 @@ func NewGeminiClient(ctx context.Context, saFile, project, location, model strin
 		return nil, err
 	}
 
-	jwtCfg, err := google.JWTConfigFromJSON(data, "https://www.googleapis.com/auth/cloud-platform")
-	if err != nil {
-		return nil, fmt.Errorf("failed to parse service account credentials: %w", err)
-	}
-
-	httpClient := &http.Client{Timeout: 60 * time.Second}
-	oauthCtx := context.WithValue(ctx, oauth2.HTTPClient, httpClient)
-
 	return &GeminiClient{
-		project:     project,
-		location:    location,
-		model:       model,
-		tokenSource: jwtCfg.TokenSource(oauthCtx),
-		httpClient:  httpClient,
+		project:    project,
+		location:   location,
+		model:      model,
+		vertexSA:   saEntry,
+		httpClient: newAIHTTPClient(defaultAITimeout),
 	}, nil
 }
 
@@ -365,7 +612,7 @@ func NewGeminiAPIKeyClient(apiKey, baseURL, model string) (*GeminiClient, error)
 		apiKey:     apiKey,
 		baseURL:    strings.TrimRight(baseURL, "/"),
 		model:      model,
-		httpClient: &http.Client{Timeout: 60 * time.Second},
+		httpClient: newAIHTTPClient(defaultAITimeout),
 	}, nil
 }
 
@@ -620,24 +867,52 @@ func appendGeminiModels(names []string, seen map[string]struct{}, listResp *gemi
 	return names
 }
 
+func (c *GeminiClient) getVertexAccessToken(ctx context.Context) (string, error) {
+	if c.vertexSA != nil {
+		return c.vertexSA.getToken(ctx, c.httpClient)
+	}
+
+	if c.tokenSource != nil {
+		err := ctx.Err()
+		if err != nil {
+			return "", err
+		}
+
+		tok, err := c.tokenSource.Token()
+		if err != nil {
+			return "", sanitizeTransportError(err)
+		}
+
+		if tok == nil || strings.TrimSpace(tok.AccessToken) == "" {
+			return "", errors.New("oauth2 token source returned empty access token")
+		}
+
+		return tok.AccessToken, nil
+	}
+
+	return "", errors.New("gemini client has neither API key nor service account credentials configured")
+}
+
 func (c *GeminiClient) fetchModelPage(ctx context.Context, reqURL, authHeader, authValue string) (*geminiListModelsResponse, error) {
 	httpClient := c.httpClient
 	if httpClient == nil {
-		httpClient = http.DefaultClient
+		httpClient = newAIHTTPClient(geminiListTimeout)
 	}
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, reqURL, nil)
 	if err != nil {
-		return nil, err
+		return nil, sanitizeTransportError(err)
 	}
 
 	req.Header.Set(authHeader, authValue)
+	req.Header.Set(defaultUserAgentHdr, getUserAgent())
 
 	resp, err := httpClient.Do(req)
 	if err != nil {
-		return nil, err
+		return nil, sanitizeTransportError(err)
 	}
 	defer resp.Body.Close()
+	defer drainResponseBody(resp.Body)
 
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("models list API returned status %s", resp.Status)
@@ -656,7 +931,7 @@ func (c *GeminiClient) fetchModelPage(ctx context.Context, reqURL, authHeader, a
 func (c *GeminiClient) listModels(ctx context.Context) ([]string, error) {
 	var (
 		baseEndpoint string
-		authHeader   = "Authorization"
+		authHeader   = headerAuthorization
 		authValue    string
 	)
 
@@ -665,14 +940,14 @@ func (c *GeminiClient) listModels(ctx context.Context) ([]string, error) {
 		baseEndpoint = strings.TrimRight(c.BaseURL(), "/") + "/models"
 		authHeader = "x-goog-api-key"
 		authValue = c.apiKey
-	case c.tokenSource != nil:
-		token, err := c.tokenSource.Token()
+	case c.vertexSA != nil || c.tokenSource != nil:
+		accessToken, err := c.getVertexAccessToken(ctx)
 		if err != nil {
 			return nil, fmt.Errorf("failed to get oauth2 token: %w", err)
 		}
 
 		baseEndpoint = fmt.Sprintf("https://%s/v1beta1/publishers/google/models", c.vertexEndpointHost())
-		authValue = "Bearer " + token.AccessToken
+		authValue = "Bearer " + accessToken
 	default:
 		return nil, errors.New("gemini client has neither API key nor service account credentials configured")
 	}
@@ -709,9 +984,13 @@ func (c *GeminiClient) listModels(ctx context.Context) ([]string, error) {
 func (c *GeminiClient) getAvailableModels(ctx context.Context, forceRefresh bool) ([]string, bool) {
 	cacheKey := c.modelCacheKey()
 
-	cached, valid := geminiModelsCache.get(cacheKey)
+	cached, valid, canRefresh := geminiModelsCache.get(cacheKey)
 	if !forceRefresh && valid {
-		return cached, true
+		return cached, canRefresh
+	}
+
+	if !canRefresh {
+		return cached, false
 	}
 
 	listCtx, cancel := context.WithTimeout(ctx, geminiListTimeout)
@@ -719,6 +998,7 @@ func (c *GeminiClient) getAvailableModels(ctx context.Context, forceRefresh bool
 
 	models, err := c.listModels(listCtx)
 	if err != nil {
+		geminiModelsCache.markRefreshAttempt(cacheKey)
 		logWarnf("Unable to list Gemini models: %v", err)
 
 		return cached, false
@@ -730,6 +1010,8 @@ func (c *GeminiClient) getAvailableModels(ctx context.Context, forceRefresh bool
 		return models, false
 	}
 
+	geminiModelsCache.markRefreshAttempt(cacheKey)
+
 	return cached, false
 }
 
@@ -737,7 +1019,9 @@ func (c *GeminiClient) getAvailableModels(ctx context.Context, forceRefresh bool
 // (cached for 12h), falling back to prefix normalization derived from fallbackModel,
 // and updates the client's active model to the resolved ID.
 func (c *GeminiClient) ResolveModel(ctx context.Context, fallbackModel string) string {
-	trimmed := strings.TrimSpace(c.model)
+	currentModel := c.getModel()
+
+	trimmed := strings.TrimSpace(currentModel)
 	if trimmed == "" {
 		trimmed = strings.TrimSpace(fallbackModel)
 	}
@@ -748,35 +1032,38 @@ func (c *GeminiClient) ResolveModel(ctx context.Context, fallbackModel string) s
 
 	if strings.Contains(trimmed, "/") {
 		if validateGeminiModel(trimmed, c.project) == nil {
-			c.model = trimmed
+			c.setModel(trimmed)
+
+			return trimmed
 		}
 
-		return c.model
+		return currentModel
 	}
 
 	query := strings.ToLower(trimmed)
 
-	models, fromCache := c.getAvailableModels(ctx, false)
+	models, canRefresh := c.getAvailableModels(ctx, false)
 	matched := matchGeminiModel(query, models)
 
-	if matched == "" && fromCache {
+	if matched == "" && canRefresh {
 		models, _ = c.getAvailableModels(ctx, true)
 		matched = matchGeminiModel(query, models)
 	}
 
 	if matched != "" {
-		c.model = matched
+		c.setModel(matched)
 
-		return c.model
+		return matched
 	}
 
-	c.model = fallbackGeminiModel(query, fallbackModel)
+	resolved := fallbackGeminiModel(query, fallbackModel)
+	c.setModel(resolved)
 
-	return c.model
+	return resolved
 }
 
-func (c *GeminiClient) buildGenerateEndpoint() (string, string, string, error) {
-	err := validateGeminiModel(c.model, c.project)
+func (c *GeminiClient) buildGenerateEndpoint(ctx context.Context, model string) (string, string, string, error) {
+	err := validateGeminiModel(model, c.project)
 	if err != nil {
 		return "", "", "", err
 	}
@@ -784,7 +1071,7 @@ func (c *GeminiClient) buildGenerateEndpoint() (string, string, string, error) {
 	switch {
 	case c.apiKey != "":
 		baseURL := strings.TrimRight(c.BaseURL(), "/")
-		modelID := strings.TrimPrefix(c.model, "publishers/google/models/")
+		modelID := strings.TrimPrefix(model, "publishers/google/models/")
 
 		endpointURL := fmt.Sprintf("%s/models/%s:generateContent", baseURL, modelID)
 		if strings.HasPrefix(modelID, "models/") {
@@ -792,14 +1079,14 @@ func (c *GeminiClient) buildGenerateEndpoint() (string, string, string, error) {
 		}
 
 		return endpointURL, "x-goog-api-key", c.apiKey, nil
-	case c.tokenSource != nil:
-		return c.buildVertexGenerateEndpoint()
+	case c.vertexSA != nil || c.tokenSource != nil:
+		return c.buildVertexGenerateEndpoint(ctx, model)
 	default:
 		return "", "", "", errors.New("gemini client has neither API key nor service account credentials configured")
 	}
 }
 
-func (c *GeminiClient) buildVertexGenerateEndpoint() (string, string, string, error) {
+func (c *GeminiClient) buildVertexGenerateEndpoint(ctx context.Context, model string) (string, string, string, error) {
 	err := validateGeminiProject(c.project)
 	if err != nil {
 		return "", "", "", err
@@ -815,7 +1102,7 @@ func (c *GeminiClient) buildVertexGenerateEndpoint() (string, string, string, er
 		return "", "", "", err
 	}
 
-	token, err := c.tokenSource.Token()
+	accessToken, err := c.getVertexAccessToken(ctx)
 	if err != nil {
 		return "", "", "", fmt.Errorf("failed to get oauth2 token: %w", err)
 	}
@@ -825,27 +1112,29 @@ func (c *GeminiClient) buildVertexGenerateEndpoint() (string, string, string, er
 	var endpointURL string
 
 	switch {
-	case strings.HasPrefix(c.model, "projects/"):
-		endpointURL = fmt.Sprintf("https://%s/v1/%s:generateContent", endpointHost, c.model)
-	case strings.HasPrefix(c.model, "publishers/"):
+	case strings.HasPrefix(model, "projects/"):
+		endpointURL = fmt.Sprintf("https://%s/v1/%s:generateContent", endpointHost, model)
+	case strings.HasPrefix(model, "publishers/"):
 		endpointURL = fmt.Sprintf(
 			"https://%s/v1/projects/%s/locations/%s/%s:generateContent",
-			endpointHost, c.project, loc, c.model,
+			endpointHost, c.project, loc, model,
 		)
 	default:
-		modelID := strings.TrimPrefix(c.model, "models/")
+		modelID := strings.TrimPrefix(model, "models/")
 		endpointURL = fmt.Sprintf(
 			"https://%s/v1/projects/%s/locations/%s/publishers/google/models/%s:generateContent",
 			endpointHost, c.project, loc, modelID,
 		)
 	}
 
-	return endpointURL, headerAuthorization, "Bearer " + token.AccessToken, nil
+	return endpointURL, headerAuthorization, "Bearer " + accessToken, nil
 }
 
 //nolint:funlen,gocyclo
 func (c *GeminiClient) Summarize(ctx context.Context, prompt string, thinking string) (*SummaryResult, error) {
-	endpointURL, authHeader, authValue, err := c.buildGenerateEndpoint()
+	model := c.getModel()
+
+	endpointURL, authHeader, authValue, err := c.buildGenerateEndpoint(ctx, model)
 	if err != nil {
 		return nil, err
 	}
@@ -859,15 +1148,15 @@ func (c *GeminiClient) Summarize(ctx context.Context, prompt string, thinking st
 		},
 	}
 
-	if level := resolveGeminiThinkingLevel(c.model, thinking); level != "" {
+	if level := resolveGeminiThinkingLevel(model, thinking); level != "" {
 		reqBody.GenerationConfig = &generationConfig{
 			ThinkingConfig: &thinkingConfig{
 				ThinkingLevel: level,
 			},
 		}
 	} else if trimmed := strings.TrimSpace(thinking); trimmed != "" && !strings.EqualFold(trimmed, "auto") {
-		if major := geminiModelMajorVersion(c.model); major > 0 && major < 3 {
-			logWarnf("Ignoring thinking mode %q for Gemini model %s: thinkingLevel requires Gemini 3+", trimmed, c.model)
+		if major := geminiModelMajorVersion(model); major > 0 && major < 3 {
+			logWarnf("Ignoring thinking mode %q for Gemini model %s: thinkingLevel requires Gemini 3+", trimmed, model)
 		}
 	}
 
@@ -886,18 +1175,10 @@ func (c *GeminiClient) Summarize(ctx context.Context, prompt string, thinking st
 		return nil, fmt.Errorf("gemini API request failed: %w", err)
 	}
 	defer resp.Body.Close()
+	defer drainResponseBody(resp.Body)
 
 	if resp.StatusCode != http.StatusOK {
-		var errResp generateResponse
-
-		var errMsg string
-
-		decodeErr := decodeJSONBody(resp.Body, maxAIErrorBytes, &errResp)
-		if decodeErr == nil && errResp.Error != nil && errResp.Error.Message != "" {
-			errMsg = sanitizeAIErrorText(errResp.Error.Message)
-		}
-
-		if errMsg != "" {
+		if errMsg := decodeAPIErrorMessage(resp.Body); errMsg != "" {
 			return nil, fmt.Errorf("gemini API returned status %s: %s", resp.Status, errMsg)
 		}
 
@@ -924,15 +1205,26 @@ func (c *GeminiClient) Summarize(ctx context.Context, prompt string, thinking st
 			}
 		}
 
-		resultText := sb.String()
-		if resultText == "" && len(genResp.Candidates[0].Content.Parts) > 0 {
-			resultText = genResp.Candidates[0].Content.Parts[len(genResp.Candidates[0].Content.Parts)-1].Text
-		}
-
-		if resultText != "" {
-			return &SummaryResult{Content: resultText, Usage: parseGeminiUsage(genResp.UsageMetadata)}, nil
+		if resultText := strings.TrimSpace(sb.String()); resultText != "" {
+			return &SummaryResult{
+				Content: resultText,
+				Model:   sanitizeAIErrorText(genResp.ModelVersion),
+				Usage:   parseGeminiUsage(genResp.UsageMetadata),
+			}, nil
 		}
 	}
 
-	return nil, fmt.Errorf("no summary generated")
+	if genResp.PromptFeedback != nil {
+		if reason := sanitizeAIErrorText(genResp.PromptFeedback.BlockReason); reason != "" {
+			return nil, fmt.Errorf("no summary generated (blocked: %s)", reason)
+		}
+	}
+
+	if len(genResp.Candidates) > 0 {
+		if reason := sanitizeAIErrorText(genResp.Candidates[0].FinishReason); reason != "" && reason != "STOP" {
+			return nil, fmt.Errorf("no summary generated (finish reason: %s)", reason)
+		}
+	}
+
+	return nil, errors.New("no summary generated")
 }

@@ -184,3 +184,33 @@ func (c *AIConfig) GetToken(provider string) string {
 
 	return ""
 }
+
+func isLocalAIProvider(p string) bool {
+	return p == ai.AIOllamaProvider || p == ai.AILocalProvider || p == ai.AIvLLMProvider
+}
+
+// GetModel resolves the configured model for the requested provider, scoping
+// the top-level Model fallback to the configured default provider so a model
+// configured for one provider does not leak to another.
+func (c *AIConfig) GetModel(provider string) string {
+	if c == nil {
+		return ai.GetModel(provider, "", nil)
+	}
+
+	cfgP := strings.ToLower(strings.TrimSpace(c.Provider))
+	if cfgP == "" {
+		cfgP = ai.AIGeminiProvider
+	}
+
+	p := strings.ToLower(strings.TrimSpace(provider))
+	if p == "" {
+		p = cfgP
+	}
+
+	fallbackModel := ""
+	if p == cfgP || ai.ProviderAlias(p) == cfgP || (isLocalAIProvider(p) && isLocalAIProvider(cfgP)) {
+		fallbackModel = c.Model
+	}
+
+	return ai.GetModel(p, fallbackModel, c.Models)
+}

@@ -21,6 +21,7 @@ import (
 const (
 	maxSummarizeDuration        = 30 * 24 * time.Hour
 	maxSummarizeTranscriptBytes = 256 * 1024
+	summarizeThinkingAuto       = "auto"
 )
 
 type summarizeQuery struct {
@@ -321,8 +322,8 @@ func parseSummarizeAIThinkingMode(arg string) (string, bool) {
 		return "medium", true
 	case "high":
 		return "high", true
-	case "auto":
-		return "auto", true
+	case summarizeThinkingAuto:
+		return summarizeThinkingAuto, true
 	default:
 		return "", false
 	}
@@ -376,13 +377,15 @@ func isValidSummarizeModel(model string) bool {
 
 //nolint:funlen,gocyclo,gocognit
 func parseSummarizeLimit(extraArgs []string, defaultLimit, maxLimit int) (summarizeQuery, error) {
-	if maxLimit == 0 {
+	if maxLimit <= 0 {
 		maxLimit = 100
 	}
 
-	if defaultLimit == 0 {
+	if defaultLimit <= 0 {
 		defaultLimit = 30
 	}
+
+	defaultLimit = min(defaultLimit, maxLimit)
 
 	query := summarizeQuery{Count: defaultLimit, MaxCount: maxLimit}
 	hasLimit := false
@@ -494,7 +497,7 @@ func summarize(u *User, toUser *User, args []string, service string) {
 		return
 	}
 
-	if len(args) == 0 || len(args) > 5 {
+	if len(args) == 0 || len(args) > 5 || (len(args) == 1 && strings.EqualFold(strings.TrimSpace(args[0]), "help")) {
 		u.MsgUser(toUser, "Usage: SUMMARIZE <#channel | user | @@thread_id> [post_count | duration] [thinking] [provider [model] | model]")
 		u.MsgUser(toUser, "e.g. SUMMARIZE #dev 50, SUMMARIZE #dev 24h gemini high, SUMMARIZE #dev 1h gemini hydrogen, SUMMARIZE #dev 1h gemini-4-hydrogen, SUMMARIZE @@q3kz9... openai")
 
@@ -508,16 +511,16 @@ func summarize(u *User, toUser *User, args []string, service string) {
 		return
 	}
 
-	provider := query.Provider
+	provider := strings.TrimSpace(query.Provider)
 	if provider == "" {
-		provider = cfg.Provider
+		provider = strings.TrimSpace(cfg.Provider)
 	}
 
 	if provider == "" {
 		provider = ai.AIGeminiProvider
 	}
 
-	defaultModel := ai.GetModel(provider, cfg.Model, cfg.Models)
+	defaultModel := cfg.GetModel(provider)
 
 	model := defaultModel
 	if query.Model != "" {
@@ -603,7 +606,7 @@ func summarize(u *User, toUser *User, args []string, service string) {
 
 			return
 		}
-	default:
+	case ai.AIGeminiProvider, ai.AIGoogleProvider:
 		switch {
 		case cfg.ServiceAccountFile != "":
 			geminiClient, err := ai.NewGeminiClient(sessionCtx, cfg.ServiceAccountFile, cfg.Project, cfg.Location, model)
@@ -635,6 +638,10 @@ func summarize(u *User, toUser *User, args []string, service string) {
 
 			return
 		}
+	default:
+		u.MsgUser(toUser, fmt.Sprintf("Unknown AI provider %q.", provider))
+
+		return
 	}
 
 	if u.isSessionStale(br, sessionCtx) {
@@ -659,7 +666,7 @@ func summarize(u *User, toUser *User, args []string, service string) {
 	}
 
 	if geminiClient, ok := aiClient.(*ai.GeminiClient); ok {
-		model = geminiClient.ResolveModel(sessionCtx, model)
+		model = geminiClient.ResolveModel(sessionCtx, defaultModel)
 		if u.isSessionStale(br, sessionCtx) {
 			return
 		}
@@ -702,25 +709,25 @@ func summarize(u *User, toUser *User, args []string, service string) {
 
 	thinking := query.Thinking
 	if thinking == "" {
-		thinking = "none"
+		thinking = summarizeThinkingAuto
 	}
 
 	nick := u.getNick()
 
 	switch strings.ToLower(provider) {
 	case ai.AIClaudeProvider, ai.AIAnthropicProvider:
-		baseURL := cfg.GetBaseURL(provider)
+		baseURL := ai.SanitizeURL(cfg.GetBaseURL(provider))
 
 		logger.Infof("AI summarization for %s requested by %s (provider: %s, model: %s, thinking: %s, url: %s)", contextLabel, nick, provider, model, thinking, baseURL)
 	case ai.AICopilotProvider, ai.AIGitHubProvider:
 		logger.Infof("AI summarization for %s requested by %s (provider: %s, model: %s, thinking: %s)", contextLabel, nick, provider, model, thinking)
 	case ai.AIOpenAIProvider, ai.AIOpenRouterProvider, ai.AIDeepSeekProvider, ai.AIXAIProvider, ai.AIGrokProvider, ai.AIMuseProvider, ai.AIMetaProvider, ai.AIHetznerProvider, ai.AIOllamaProvider, ai.AILocalProvider, ai.AIvLLMProvider:
-		baseURL := cfg.GetBaseURL(provider)
+		baseURL := ai.SanitizeURL(cfg.GetBaseURL(provider))
 
 		logger.Infof("AI summarization for %s requested by %s (provider: %s, model: %s, thinking: %s, url: %s)", contextLabel, nick, provider, model, thinking, baseURL)
-	default:
+	case ai.AIGeminiProvider, ai.AIGoogleProvider:
 		if cfg.ServiceAccountFile == "" {
-			baseURL := cfg.GetBaseURL(provider)
+			baseURL := ai.SanitizeURL(cfg.GetBaseURL(provider))
 
 			logger.Infof("AI summarization for %s requested by %s (provider: %s, model: %s, thinking: %s, url: %s)", contextLabel, nick, provider, model, thinking, baseURL)
 
@@ -963,16 +970,26 @@ func formatTokenUsage(usage ai.Usage) string {
 }
 
 func formatTokenNumber(n int) string {
-	if n < 0 {
-		return "-" + formatTokenNumber(-n)
+	neg := n < 0
+
+	s := strconv.FormatInt(int64(n), 10)
+	if neg {
+		s = s[1:]
 	}
 
-	s := strconv.Itoa(n)
 	if len(s) <= 3 {
+		if neg {
+			return "-" + s
+		}
+
 		return s
 	}
 
 	var b strings.Builder
+
+	if neg {
+		b.WriteByte('-')
+	}
 
 	rem := len(s) % 3
 	if rem > 0 {
@@ -980,7 +997,7 @@ func formatTokenNumber(n int) string {
 	}
 
 	for i := rem; i < len(s); i += 3 {
-		if b.Len() > 0 {
+		if i > 0 {
 			b.WriteByte(',')
 		}
 
