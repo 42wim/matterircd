@@ -64,9 +64,11 @@ const (
 	shedTypingPercent = 50
 	shedStatusPercent = 75
 
-	statusOnline  = "online"
-	statusAway    = "away"
-	statusOffline = "offline"
+	statusOnline    = "online"
+	statusActive    = "active"
+	statusAvailable = "available"
+	statusAway      = "away"
+	statusOffline   = "offline"
 )
 
 type ctxMutex struct {
@@ -2661,7 +2663,7 @@ func (u *User) handleSelfStatusChangeEventFor(br bridge.Bridger, event *bridge.S
 	}
 
 	switch status {
-	case statusOnline, "active", "available":
+	case statusOnline, statusActive, statusAvailable:
 		if u.away.Load() {
 			logger.Debug("setting myself online")
 			u.away.Store(false)
@@ -7657,7 +7659,17 @@ func (u *User) handleBannerChangeEvent(e *bridge.BannerChangeEvent) {
 		Trailing: noticeMsg,
 	}
 
-	_ = u.Encode(msg)
+	if u.redactMessageLogs() {
+		if !u.Ghost && u.Conn != nil && u.userSession != nil && logger.Logger.IsLevelEnabled(logrus.DebugLevel) {
+			sanitized := sanitizeIRCTrailing(strings.TrimRight(e.Text, " \t\r\n"))
+			redacted := copyWithRedactedTrailing(msg, "*** "+config.RedactLogPayload(sanitized))
+			logger.Debugf("-> %q", redacted.String())
+		}
+
+		_ = u.encodeSingle(msg, true)
+	} else {
+		_ = u.Encode(msg)
+	}
 
 	// Also as a message from the service bot, so it shows in its query window.
 	if br := u.currentBridge(); br != nil && br.Protocol() == serviceMatrix {

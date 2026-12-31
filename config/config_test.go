@@ -2,6 +2,7 @@ package config
 
 import (
 	"bytes"
+	"flag"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -934,12 +935,17 @@ func TestRedactMessageLogsConfigReloadFlagEnvAndWarnings(t *testing.T) {
 
 	assert.False(t, cfg.Current().RedactMessageLogs)
 	assert.NotContains(t, logBuf.String(), "RedactMessageLogs is enabled")
+}
+
+func TestRedactMessageLogsFlagsEnvRevertAndIncludeConfig(t *testing.T) {
+	cfgPath := filepath.Join(t.TempDir(), "matterircd.toml")
+	writeTestFile(t, cfgPath, "debug = true\nRedactMessageLogs = false\n")
 
 	// CLI --redact-logs overrides TOML false.
 	cliFlags := pflag.NewFlagSet("test-redact-cli", pflag.ContinueOnError)
 	cliFlags.Bool("redact-logs", false, "")
 
-	err = cliFlags.Parse([]string{"--redact-logs"})
+	err := cliFlags.Parse([]string{"--redact-logs"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -985,4 +991,69 @@ func TestRedactMessageLogsConfigReloadFlagEnvAndWarnings(t *testing.T) {
 
 	t.Cleanup(cfgEnv.Close)
 	assert.True(t, cfgEnv.Current().RedactMessageLogs)
+
+	// Removing RedactMessageLogs from TOML on reload reverts it to false.
+	t.Setenv("MATTERIRCD_REDACT_MESSAGE_LOGS", "")
+	writeTestFile(t, cfgPath, "RedactMessageLogs = true\n")
+
+	cfgRevert, err := Load(cfgPath, pflag.NewFlagSet("test-redact-revert", pflag.ContinueOnError))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Cleanup(cfgRevert.Close)
+	assert.True(t, cfgRevert.Current().RedactMessageLogs)
+
+	writeTestFile(t, cfgPath, "debug = true\n")
+
+	err = cfgRevert.Reload()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	assert.False(t, cfgRevert.Current().RedactMessageLogs)
+
+	// IncludeConfig override enables RedactMessageLogs.
+	incPath := filepath.Join(t.TempDir(), "override.toml")
+	writeTestFile(t, incPath, "RedactMessageLogs = true\n")
+	writeTestFile(t, cfgPath, "RedactMessageLogs = false\nIncludeConfig = \""+filepath.ToSlash(incPath)+"\"\n")
+
+	cfgInc, err := Load(cfgPath, pflag.NewFlagSet("test-redact-inc", pflag.ContinueOnError))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Cleanup(cfgInc.Close)
+	assert.True(t, cfgInc.Current().RedactMessageLogs)
+
+	// MATTERIRCD_REDACTMESSAGELOGS (no underscores) and Go stdlib flag.Bool bridged via pflag.AddGoFlagSet.
+	writeTestFile(t, cfgPath, "debug = true\n")
+	t.Setenv("MATTERIRCD_REDACTMESSAGELOGS", "true")
+
+	cfgEnvCompact, err := Load(cfgPath, pflag.NewFlagSet("test-redact-env-compact", pflag.ContinueOnError))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Cleanup(cfgEnvCompact.Close)
+	assert.True(t, cfgEnvCompact.Current().RedactMessageLogs)
+
+	goFS := flag.NewFlagSet("test-main-flags", flag.ContinueOnError)
+	goFS.Bool("redact-logs", false, "")
+
+	pFS := pflag.NewFlagSet("test-main-pflags", pflag.ContinueOnError)
+	pFS.AddGoFlagSet(goFS)
+
+	err = pFS.Parse([]string{"--redact-logs=false"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cfgGoFlag, err := Load(cfgPath, pFS)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Cleanup(cfgGoFlag.Close)
+	assert.False(t, cfgGoFlag.Current().RedactMessageLogs)
 }

@@ -1810,7 +1810,7 @@ func (u *User) Decode() {
 
 			if logger.Logger.IsLevelEnabled(logrus.TraceLevel) {
 				// Redact sensitive information for logging
-				logMsg := redactIncomingMsgForLog(bufferedMsg, u.redactMessageLogs())
+				logMsg := u.redactIncomingMsgForLog(bufferedMsg)
 				if logMsg == bufferedMsg {
 					cmd, _ := unwrapIncomingCommand(bufferedMsg)
 					if cmd == irc.PRIVMSG && isSensitiveServiceTrailing(bufferedMsg.Trailing) {
@@ -2027,7 +2027,7 @@ decodeLoop:
 			if !isEOF && !isClosed {
 				logMsg := msg
 				if msg != nil {
-					logMsg = redactIncomingMsgForLog(msg, u.redactMessageLogs())
+					logMsg = u.redactIncomingMsgForLog(msg)
 				}
 
 				logger.Errorf("msg: %v err: %v", logMsg, err)
@@ -2043,7 +2043,7 @@ decodeLoop:
 		// Don't spend time formatting every incoming message when nobody reads the log.
 		dmsg := ""
 		if logger.Logger.IsLevelEnabled(logrus.DebugLevel) {
-			dmsg = incomingLogLineFor(msg, u.redactMessageLogs())
+			dmsg = u.incomingLogLineFor(msg)
 		}
 
 		// PRIVMSG can be buffered. QUIT and PART go through the buffer as well, so that what is

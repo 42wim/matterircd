@@ -1097,7 +1097,13 @@ func (s *server) runDecodedCommand(u *User, job cmdJob) {
 
 	// Redact before running the command so in-place payload mutations (e.g.
 	// Irc2Markdown or parameter joining) cannot defeat credential redaction.
-	logMsg := redactIncomingMsgForLog(job.msg, u.redactMessageLogs())
+	credMsg := redactIncomingMsg(job.msg)
+	logMsg := credMsg
+
+	if u.redactMessageLogs() && credMsg == job.msg {
+		logMsg = u.redactIncomingMsgForLog(job.msg)
+	}
+
 	err := s.commands.Run(s, u, job.msg)
 
 	switch job.msg.Command {
@@ -1112,9 +1118,10 @@ func (s *server) runDecodedCommand(u *User, job cmdJob) {
 	if err == ErrUnknownCommand {
 		// TODO: Emit event?
 	} else if err != nil {
-		errMsg := fmt.Sprintf("%s: %#v", err.Error(), logMsg)
-		logger.Errorf("handler error for %s: %s", u.ID(), errMsg)
-		s.EncodeMessage(u, irc.PRIVMSG, []string{u.getNick()}, errMsg) //nolint:errcheck
+		logger.Errorf("handler error for %s: %s: %#v", u.ID(), err.Error(), logMsg)
+
+		wireErrMsg := fmt.Sprintf("%s: %#v", err.Error(), credMsg)
+		s.EncodeMessage(u, irc.PRIVMSG, []string{u.getNick()}, wireErrMsg) //nolint:errcheck
 	}
 }
 

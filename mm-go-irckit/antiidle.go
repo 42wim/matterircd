@@ -43,7 +43,7 @@ func baseStatus(raw string) string {
 
 func classifySelfStatus(raw string) selfStatusKind {
 	switch baseStatus(raw) {
-	case statusOnline, "active", "available":
+	case statusOnline, statusActive, statusAvailable:
 		return selfStatusOnline
 	case "", "unknown":
 		return selfStatusUnknown

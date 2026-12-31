@@ -1062,4 +1062,26 @@ func TestSetupLogReloadHookRedactMessageLogs(t *testing.T) {
 	}
 
 	assert.Contains(t, logBuf.String(), "disabling message log redaction")
+
+	// Initial startup with RedactMessageLogs=true announces enabling immediately.
+	logBuf.Reset()
+
+	startTruePath := filepath.Join(t.TempDir(), "start-true.toml")
+
+	err = os.WriteFile(startTruePath, []byte("debug = true\nRedactMessageLogs = true\n"), 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cfgTrue, err := config.Load(startTruePath, pflag.NewFlagSet("test-log-hook-true", pflag.ContinueOnError))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Cleanup(cfgTrue.Close)
+
+	stopTrue := setupLogReloadHook(cfgTrue)
+	defer stopTrue()
+
+	assert.Contains(t, logBuf.String(), "enabling message log redaction")
 }

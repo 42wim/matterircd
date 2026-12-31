@@ -827,7 +827,8 @@ func (c *Config) warnConfigOptions() {
 	}
 }
 
-func isVerboseClientLogLevel(level string) bool {
+// IsVerboseClientLogLevel reports whether level is debug or more verbose (debug/trace).
+func IsVerboseClientLogLevel(level string) bool {
 	lvl, err := logrus.ParseLevel(strings.TrimSpace(level))
 
 	return err == nil && lvl >= logrus.DebugLevel
@@ -857,8 +858,8 @@ func warnRedactClientLogLevels(rc *RuntimeConfig) {
 		clientLevel := strings.ToLower(strings.TrimSpace(sc.ClientLogLevel))
 		apiLevel, _ := rc.ResolveClientAPILogLevel(sc.ClientAPILogLevel)
 
-		clientVerbose := isVerboseClientLogLevel(clientLevel)
-		apiVerbose := isVerboseClientLogLevel(apiLevel)
+		clientVerbose := IsVerboseClientLogLevel(clientLevel)
+		apiVerbose := IsVerboseClientLogLevel(apiLevel)
 
 		switch {
 		case clientVerbose && apiVerbose:

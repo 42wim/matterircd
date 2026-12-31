@@ -70,13 +70,14 @@ func TestResolveClientLogLevelsRedactMessageLogsWarning(t *testing.T) {
 	assert.Equal(t, "warn", apiLvl)
 	assert.NotContains(t, buf.String(), "level=warning")
 
-	// Verbose ClientLogLevel preserves configured level and emits a prominent WARN.
+	// Verbose ClientLogLevel preserves configured level (trimmed) and emits a prominent WARN.
 	buf.Reset()
 
-	sc = &config.SharedConfig{ClientLogLevel: "debug"}
+	sc = &config.SharedConfig{ClientLogLevel: " debug "}
 	clientLvl, apiLvl = ResolveClientLogLevels(log, "msteamsclient", rc, sc)
 	assert.Equal(t, "debug", clientLvl)
 	assert.Equal(t, "error", apiLvl)
+	assert.Contains(t, buf.String(), "enabling msteamsclient logging: level: debug")
 	assert.Contains(t, buf.String(), "level=warning")
 	assert.Contains(t, buf.String(), "RedactMessageLogs is enabled, but msteamsclient ClientLogLevel=debug")
 

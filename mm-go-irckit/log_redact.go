@@ -12,13 +12,15 @@ import (
 )
 
 const (
-	remoteStatusMarker = "Remote status: "
-	deliveryErrPrefix  = `msg "`
-	deliveryErrSuffix  = `" could not be sent: `
+	remoteStatusMarker        = "Remote status: "
+	deliveryErrPrefix         = `msg "`
+	deliveryErrSentSuffix     = `" could not be sent: `
+	deliveryErrModifiedSuffix = `" could not be modified: `
+	reactionErrPrefix         = "reaction: "
 )
 
 func (u *User) redactMessageLogs() bool {
-	if u == nil || u.cfg == nil {
+	if u == nil || u.userSession == nil || u.cfg == nil {
 		return false
 	}
 
@@ -28,12 +30,9 @@ func (u *User) redactMessageLogs() bool {
 }
 
 func isKnownBaseStatus(base string) bool {
-	if classifySelfStatus(base) == selfStatusOnline {
-		return true
-	}
-
 	switch base {
-	case statusAway, "ooo", "berightback",
+	case statusOnline, statusActive, statusAvailable,
+		statusAway, "ooo", "berightback",
 		"dnd", "busy",
 		statusOffline, "inactive",
 		"unknown":
@@ -105,20 +104,34 @@ func redactWhoisSpecialTrailing(trailing string) (string, bool) {
 }
 
 func redactDeliveryErrorTrailing(trailing string) (string, bool) {
-	rest, ok := strings.CutPrefix(trailing, deliveryErrPrefix)
-	if !ok {
-		return trailing, false
-	}
+	if rest, ok := strings.CutPrefix(trailing, deliveryErrPrefix); ok {
+		for _, suffix := range [...]string{deliveryErrSentSuffix, deliveryErrModifiedSuffix} {
+			if idx := strings.LastIndex(rest, suffix); idx >= 0 {
+				snippet := rest[:idx]
+				verb := strings.TrimPrefix(suffix, `" `)
+				cause := rest[idx+len(suffix):]
 
-	idx := strings.LastIndex(rest, deliveryErrSuffix)
-	if idx < 0 {
+				return "msg " + config.RedactLogPayloadBytes(len(snippet)) + " " + verb + cause, true
+			}
+		}
+
 		return config.RedactLogPayload(trailing), true
 	}
 
-	snippet := rest[:idx]
-	cause := rest[idx+len(deliveryErrSuffix):]
+	if rest, ok := strings.CutPrefix(trailing, reactionErrPrefix); ok {
+		for _, suffix := range [...]string{" could not be added: ", " could not be removed: "} {
+			if idx := strings.LastIndex(rest, suffix); idx >= 0 {
+				emoji := rest[:idx]
+				cause := rest[idx+len(suffix):]
 
-	return "msg " + config.RedactLogPayload(snippet) + " could not be sent: " + cause, true
+				return reactionErrPrefix + config.RedactLogPayloadBytes(len(emoji)) + suffix + cause, true
+			}
+		}
+
+		return config.RedactLogPayload(trailing), true
+	}
+
+	return trailing, false
 }
 
 func copyWithRedactedTrailing(msg *irc.Message, trailing string) *irc.Message {
@@ -241,6 +254,10 @@ func redactServiceBotPayload(payload string) string {
 }
 
 func redactInboundContentMsg(msg *irc.Message) *irc.Message {
+	return redactInboundContentMsgWithServiceCheck(msg, isServiceBot)
+}
+
+func redactInboundContentMsgWithServiceCheck(msg *irc.Message, isService func(string) bool) *irc.Message {
 	if msg == nil {
 		return nil
 	}
@@ -261,7 +278,7 @@ func redactInboundContentMsg(msg *irc.Message) *irc.Message {
 	}
 
 	replacement := config.RedactLogPayload(payload)
-	if cmd == irc.PRIVMSG && len(params) > 0 && isServiceBot(params[0]) {
+	if cmd == irc.PRIVMSG && len(params) > 0 && isService != nil && isService(params[0]) {
 		replacement = redactServiceBotPayload(payload)
 	}
 
@@ -283,6 +300,45 @@ func redactInboundContentMsg(msg *irc.Message) *irc.Message {
 	redacted.Trailing = replacement
 
 	return &redacted
+}
+
+func (u *User) isActiveServiceBotTarget(target string) bool {
+	if u == nil || !u.isActiveServiceBot(target) {
+		return false
+	}
+
+	if u.Srv != nil {
+		if usr, ok := u.Srv.HasUser(target); ok && !isServiceUser(usr) {
+			return false
+		}
+	}
+
+	return true
+}
+
+func (u *User) redactIncomingMsgForLog(msg *irc.Message) *irc.Message {
+	if isSensitiveIncomingMsg(msg) {
+		return redactIncomingMsg(msg)
+	}
+
+	if !u.redactMessageLogs() {
+		return msg
+	}
+
+	return redactInboundContentMsgWithServiceCheck(msg, u.isActiveServiceBotTarget)
+}
+
+func (u *User) incomingLogLineFor(msg *irc.Message) string {
+	if !u.redactMessageLogs() || isSensitiveIncomingMsg(msg) {
+		return incomingLogLine(msg)
+	}
+
+	redacted := redactInboundContentMsgWithServiceCheck(msg, u.isActiveServiceBotTarget)
+	if redacted == nil {
+		return "<- <nil>"
+	}
+
+	return "<- " + redacted.String()
 }
 
 func redactIncomingMsgForLog(msg *irc.Message, redactContent bool) *irc.Message {

@@ -462,12 +462,6 @@ type APIStatsProvider interface {
 	GetAPIStats() APIStats
 }
 
-func isVerboseClientLogLevel(level string) bool {
-	lvl, err := logrus.ParseLevel(strings.TrimSpace(level))
-
-	return err == nil && lvl >= logrus.DebugLevel
-}
-
 // ResolveClientLogLevels resolves the effective base and API call log levels
 // for an upstream bridge client and logs when non-default levels are enabled.
 func ResolveClientLogLevels(log *logrus.Entry, clientName string, rc *config.RuntimeConfig, sc *config.SharedConfig) (string, string) {
@@ -475,12 +469,12 @@ func ResolveClientLogLevels(log *logrus.Entry, clientName string, rc *config.Run
 	apiExplicit := ""
 
 	if sc != nil {
-		if sc.ClientLogLevel != "" {
+		if trimmed := strings.TrimSpace(sc.ClientLogLevel); trimmed != "" {
 			if log != nil {
-				log.Infof("enabling %s logging: level: %s", clientName, sc.ClientLogLevel)
+				log.Infof("enabling %s logging: level: %s", clientName, trimmed)
 			}
 
-			clientLevel = strings.ToLower(sc.ClientLogLevel)
+			clientLevel = strings.ToLower(trimmed)
 		}
 
 		apiExplicit = sc.ClientAPILogLevel
@@ -492,8 +486,8 @@ func ResolveClientLogLevels(log *logrus.Entry, clientName string, rc *config.Run
 	}
 
 	if rc != nil && rc.RedactMessageLogs && log != nil {
-		clientVerbose := isVerboseClientLogLevel(clientLevel)
-		apiVerbose := isVerboseClientLogLevel(apiLevel)
+		clientVerbose := config.IsVerboseClientLogLevel(clientLevel)
+		apiVerbose := config.IsVerboseClientLogLevel(apiLevel)
 
 		switch {
 		case clientVerbose && apiVerbose:
