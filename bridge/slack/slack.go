@@ -93,7 +93,9 @@ type Slack struct {
 	onConnectRunning        bool
 	onConnectPending        bool
 	onConnectPendingRefresh bool
-	reconnectRetryScheduled atomic.Bool
+	reconnectRetryCancel    context.CancelFunc
+	reconnectRetryGen       uint64
+	reconnectRetryID        uint64
 	reconnectRefreshGen     atomic.Uint64
 	userByNick              map[string]string
 	nickByUser              map[string]string
@@ -301,6 +303,7 @@ func (s *Slack) logout(ctx context.Context) {
 
 	s.sendLogoutEvent(ctx)
 	s.closeDone()
+	s.cancelReconnectRefreshRetry()
 
 	if s.wsCancel != nil {
 		s.wsCancel()
@@ -2284,22 +2287,59 @@ func (s *Slack) refreshChannelsOnReconnect(ctx context.Context) bool {
 	return false
 }
 
+func (s *Slack) cancelReconnectRefreshRetry() {
+	s.onConnectMu.Lock()
+	cancel := s.reconnectRetryCancel
+	s.reconnectRetryCancel = nil
+	s.onConnectMu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
+}
+
+func (s *Slack) finishReconnectRefreshRetry(retryID uint64, cancel context.CancelFunc) {
+	cancel()
+	s.onConnectMu.Lock()
+	if s.reconnectRetryID == retryID {
+		s.reconnectRetryCancel = nil
+	}
+	s.onConnectMu.Unlock()
+}
+
 func (s *Slack) scheduleReconnectRefreshRetry(ctx context.Context, startGen uint64) {
-	if s.sc == nil || ctx.Err() != nil || s.loggedOut.Load() || s.authExpired.Load() {
+	if s.sc == nil || !s.canRunDeferredReconnectRefresh(ctx, startGen) {
 		return
 	}
 
-	if !s.reconnectRetryScheduled.CompareAndSwap(false, true) {
+	s.onConnectMu.Lock()
+	if s.reconnectRetryCancel != nil && s.reconnectRetryGen == startGen {
+		s.onConnectMu.Unlock()
+
 		return
 	}
+
+	prevCancel := s.reconnectRetryCancel
+	retryCtx, cancel := context.WithCancel(ctx)
+	s.reconnectRetryID++
+	retryID := s.reconnectRetryID
+	s.reconnectRetryCancel = cancel
+	s.reconnectRetryGen = startGen
+	s.onConnectMu.Unlock()
+
+	if prevCancel != nil {
+		prevCancel()
+	}
+
+	delay := slackReconnectDeferredRetry
 
 	started := s.goTracked(func() {
-		defer s.reconnectRetryScheduled.Store(false)
+		defer s.finishReconnectRefreshRetry(retryID, cancel)
 
-		s.runDeferredReconnectRefresh(ctx, startGen)
+		s.runDeferredReconnectRefresh(ctx, retryCtx, startGen, delay)
 	})
 	if !started {
-		s.reconnectRetryScheduled.Store(false)
+		s.finishReconnectRefreshRetry(retryID, cancel)
 	}
 }
 
@@ -2308,14 +2348,12 @@ func (s *Slack) canRunDeferredReconnectRefresh(ctx context.Context, startGen uin
 		!s.wasDisconnected.Load() && s.reconnectRefreshGen.Load() == startGen
 }
 
-func (s *Slack) runDeferredReconnectRefresh(ctx context.Context, startGen uint64) {
-	delay := slackReconnectDeferredRetry
-
+func (s *Slack) runDeferredReconnectRefresh(parentCtx, retryCtx context.Context, startGen uint64, delay time.Duration) {
 	for attempt := 1; attempt <= slackReconnectDeferredAttempts; attempt++ {
 		timer := time.NewTimer(delay)
 		select {
 		case <-timer.C:
-		case <-ctx.Done():
+		case <-retryCtx.Done():
 			timer.Stop()
 
 			return
@@ -2325,14 +2363,14 @@ func (s *Slack) runDeferredReconnectRefresh(ctx context.Context, startGen uint64
 			return
 		}
 
-		if !s.canRunDeferredReconnectRefresh(ctx, startGen) {
+		if !s.canRunDeferredReconnectRefresh(retryCtx, startGen) {
 			return
 		}
 
-		_, err := s.sc.RefreshConversationsContext(ctx)
+		_, err := s.sc.RefreshConversationsContext(retryCtx)
 		if err == nil {
-			if s.canRunDeferredReconnectRefresh(ctx, startGen) && s.reconnectRefreshGen.CompareAndSwap(startGen, startGen+1) {
-				s.triggerOnConnect(ctx, false)
+			if s.canRunDeferredReconnectRefresh(retryCtx, startGen) && s.reconnectRefreshGen.CompareAndSwap(startGen, startGen+1) {
+				s.triggerOnConnect(parentCtx, false)
 			}
 
 			return
@@ -2345,8 +2383,8 @@ func (s *Slack) runDeferredReconnectRefresh(ctx context.Context, startGen uint64
 		delay *= 2
 	}
 
-	if s.canRunDeferredReconnectRefresh(ctx, startGen) {
-		s.triggerOnConnect(ctx, false)
+	if s.canRunDeferredReconnectRefresh(retryCtx, startGen) {
+		s.triggerOnConnect(parentCtx, false)
 	}
 }
 
@@ -2387,6 +2425,7 @@ func (s *Slack) handleSlackDisconnected(ev *slack.DisconnectedEvent) {
 	}
 
 	s.reconnectRefreshGen.Add(1)
+	s.cancelReconnectRefreshRetry()
 
 	if !ev.Intentional {
 		if s.wasDisconnected.CompareAndSwap(false, true) {
@@ -2413,6 +2452,7 @@ func (s *Slack) handleSlackConnectionError(ev *slack.ConnectionErrorEvent) {
 	}
 
 	s.reconnectRefreshGen.Add(1)
+	s.cancelReconnectRefreshRetry()
 
 	if s.wasDisconnected.CompareAndSwap(false, true) {
 		s.disconnectedAt.Store(time.Now().Unix())
@@ -2434,6 +2474,7 @@ func (s *Slack) handleSlackInvalidAuth() {
 
 	s.connected.Store(false)
 	s.reconnectRefreshGen.Add(1)
+	s.cancelReconnectRefreshRetry()
 
 	if s.sc != nil {
 		s.sc.MarkAuthExpired()
