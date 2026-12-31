@@ -65,6 +65,11 @@ func colorizeReaction(text, labelColor, contextColor string) (string, bool) {
 		return text, false
 	}
 
+	if colorCtx {
+		label = stripReplyContextMarkers(label)
+		reaction = stripReplyContextMarkers(reaction)
+	}
+
 	var b strings.Builder
 
 	b.Grow(len(text) + len(labelColor) + len(contextColor) + 5)
@@ -72,14 +77,14 @@ func colorizeReaction(text, labelColor, contextColor string) (string, bool) {
 
 	if labelColor != "" {
 		b.WriteString(labelColor)
-		b.WriteString(stripReplyContextMarkers(label))
+		b.WriteString(label)
 		b.WriteByte('\x03')
 	} else {
-		b.WriteString(stripReplyContextMarkers(label))
+		b.WriteString(label)
 	}
 
 	b.WriteByte(':')
-	b.WriteString(stripReplyContextMarkers(reaction))
+	b.WriteString(reaction)
 	b.WriteByte('\x1d')
 
 	if !colorCtx {
@@ -261,10 +266,6 @@ func colorizeReplyContext(text, parentID, color string) (string, bool) {
 		return text, false
 	}
 
-	if hasColoredReplyContext(text, color) {
-		return text, true
-	}
-
 	start, end, ok := findReplyContextSpan(text)
 	if !ok {
 		return text, false
@@ -282,12 +283,6 @@ func colorizeReplyContext(text, parentID, color string) (string, bool) {
 	b.WriteString(stripReplyContextMarkers(text[end:]))
 
 	return b.String(), true
-}
-
-func hasColoredReplyContext(text, color string) bool {
-	return color != "" &&
-		strings.Contains(text, replyContextStartMarker+color) &&
-		strings.IndexByte(text, replyContextEndByte) >= 0
 }
 
 func stripReplyContextMarkers(s string) string {
@@ -346,6 +341,10 @@ func findReplyContextStart(line, color string) (int, int, bool, bool) {
 	return start, innerStart, hasOpenColor, true
 }
 
+func canContinueOrOverrideIRCColor(c byte) bool {
+	return c == ',' || c == '\x03' || c == '\x04' || (c >= '0' && c <= '9')
+}
+
 func finishReplyContextLine(line, color string, open, hasOpenColor bool, prefixEnd, innerStart, markerPos int) string {
 	closePos := markerPos
 	hasClose := closePos > innerStart && line[closePos-1] == '\x03'
@@ -356,19 +355,21 @@ func finishReplyContextLine(line, color string, open, hasOpenColor bool, prefixE
 
 	rawSlice := line[innerStart:closePos]
 	inner := utils.RestoreAmbientIRCColor(stripReplyContextMarkers(rawSlice), color)
-	after := line[markerPos+1:]
+	prefix := stripReplyContextMarkers(line[:prefixEnd])
+	after := stripReplyContextMarkers(line[markerPos+1:])
 
-	if prefixEnd == 0 && inner == "" && after == "" {
-		return ""
+	if inner == "" {
+		return prefix + after
 	}
 
 	// Zero-allocation fast path when the colored reply context starts at column 0
-	// with no inner resets and nothing trailing after \x03\x1c.
-	if !open && prefixEnd == 0 && hasOpenColor && hasClose && after == "" && inner == rawSlice {
+	// with no inner resets, no trailing text, and cannot collide with the opening color code.
+	if !open && prefixEnd == 0 && hasOpenColor && hasClose && after == "" &&
+		inner == rawSlice && !canContinueOrOverrideIRCColor(inner[0]) {
 		return line[1:markerPos]
 	}
 
-	return buildColoredReplyLine(line[:prefixEnd], inner, stripReplyContextMarkers(after), color)
+	return buildColoredReplyLine(prefix, inner, after, color)
 }
 
 // keepReplyContextColor keeps the color of a reply context across inner resets
@@ -398,7 +399,7 @@ func keepReplyContextColor(line string, open bool, color string) (string, bool) 
 	if markerRel < 0 {
 		inner := utils.RestoreAmbientIRCColor(stripReplyContextMarkers(line[innerStart:]), color)
 
-		return buildColoredReplyLine(line[:prefixEnd], inner, "", color), true
+		return buildColoredReplyLine(stripReplyContextMarkers(line[:prefixEnd]), inner, "", color), true
 	}
 
 	return finishReplyContextLine(line, color, open, hasOpenColor, prefixEnd, innerStart, innerStart+markerRel), false

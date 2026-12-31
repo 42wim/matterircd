@@ -2617,7 +2617,7 @@ func (r *ambientColorRewriter) stepMIRC(i int) int {
 	r.hasBG = false
 
 	rest := r.s[end:]
-	if rest == "" || rest[0] == '\x0f' || startsWithIRCColorCode(rest) {
+	if rest == "" || rest[0] == '\x0f' || rest[0] == '\x04' || startsWithIRCColorCode(rest) {
 		return end
 	}
 
@@ -2627,7 +2627,7 @@ func (r *ambientColorRewriter) stepMIRC(i int) int {
 		r.flushUpTo(i)
 	}
 
-	if rest[0] != '\x03' && rest[0] != '\x04' {
+	if rest[0] != '\x03' {
 		writeIRCColorWithGuard(&r.b, r.color, rest)
 	}
 
@@ -6110,7 +6110,7 @@ func WrapMessage(msg string, maxLen int, hardLineSplit ...bool) string {
 				linePrefix, prefixEnd = getWrapPrefix(msg[i:])
 				prefixEnd += i
 
-				if enableHardLineSplit && len(linePrefix) >= maxLen {
+				if enableHardLineSplit && (len(linePrefix) >= maxLen || (maxLen >= 32 && len(linePrefix) > maxLen/2)) {
 					linePrefix = ""
 				}
 			}
@@ -6183,38 +6183,7 @@ func WrapMessage(msg string, maxLen int, hardLineSplit ...bool) string {
 	return b.String()
 }
 
-func advancePastHardSplitToken(msg string, minSplit, wordEnd int) int {
-	splitPos := minSplit
-
-	for splitPos < wordEnd {
-		switch msg[splitPos] {
-		case ReplyContextStartByte:
-			splitPos++
-		case '\x03':
-			splitPos = skipIRCColorDigits(msg, splitPos+1)
-		case '\x04':
-			splitPos = skipIRCHexDigits(msg, splitPos+1)
-		default:
-			splitPos++
-
-			for splitPos < wordEnd && (msg[splitPos]&0xc0) == 0x80 {
-				splitPos++
-			}
-
-			return splitPos
-		}
-	}
-
-	return splitPos
-}
-
-func adjustHardSplitPos(msg string, minSplit, splitPos, wordEnd int) int {
-	for splitPos > minSplit && (msg[splitPos]&0xc0) == 0x80 {
-		splitPos--
-	}
-
-	// Avoid splitting inside or right after an opening IRC color sequence (\x03... or \x04...)
-	// or detaching a reply-context start sentinel from its opening color code.
+func openingColorCovering(msg string, minSplit, splitPos int) int {
 	scanStart := max(minSplit, splitPos-14)
 	for k := splitPos - 1; k >= scanStart; k-- {
 		if msg[k] != '\x03' && msg[k] != '\x04' {
@@ -6229,18 +6198,105 @@ func adjustHardSplitPos(msg string, minSplit, splitPos, wordEnd int) int {
 		}
 
 		if end > k+1 && end >= splitPos {
-			splitPos = k
+			return k
 		}
 
-		break
+		return -1
 	}
 
-	if splitPos > minSplit && msg[splitPos-1] == ReplyContextStartByte {
+	return -1
+}
+
+func skipHardSplitColorToken(msg string, pos, wordEnd int) int {
+	if msg[pos] == '\x03' {
+		pos = skipIRCColorDigits(msg, pos+1)
+	} else {
+		pos = skipIRCHexDigits(msg, pos+1)
+	}
+
+	if pos+1 < wordEnd && msg[pos] == '\x02' && msg[pos+1] == '\x02' {
+		pos += 2
+	}
+
+	return pos
+}
+
+func isHardSplitControlByte(c byte) bool {
+	return c == '\x03' || c == '\x04' || c == ReplyContextStartByte
+}
+
+// advancePastHardSplitToken makes bounded forward progress when the remaining
+// budget is smaller than a single UTF-8 rune or IRC color sequence, consuming
+// at most one optional sentinel + one color sequence (+ \x02\x02 guard) and at
+// most one following non-control rune.
+func advancePastHardSplitToken(msg string, minSplit, wordEnd int) int {
+	splitPos := minSplit
+	if splitPos < wordEnd && msg[splitPos] == ReplyContextStartByte {
+		splitPos++
+	}
+
+	if splitPos >= wordEnd {
+		return splitPos
+	}
+
+	if msg[splitPos] == '\x03' || msg[splitPos] == '\x04' {
+		splitPos = skipHardSplitColorToken(msg, splitPos, wordEnd)
+
+		// Stop before another color/sentinel token so repeated control codes cannot
+		// bypass maxLen; otherwise include one following rune to avoid an empty color line.
+		if splitPos >= wordEnd || isHardSplitControlByte(msg[splitPos]) {
+			return splitPos
+		}
+	}
+
+	splitPos++
+
+	for splitPos < wordEnd && (msg[splitPos]&0xc0) == 0x80 {
+		splitPos++
+	}
+
+	return splitPos
+}
+
+func backOffHardSplitGuard(msg string, minSplit, splitPos, wordEnd int) int {
+	if splitPos < wordEnd && msg[splitPos-1] == '\x02' && msg[splitPos] == '\x02' {
+		return splitPos - 1
+	}
+
+	if splitPos-2 >= minSplit && msg[splitPos-2] == '\x02' && msg[splitPos-1] == '\x02' {
+		if back := openingColorCovering(msg, minSplit, splitPos-2); back >= 0 {
+			return back
+		}
+	}
+
+	return splitPos
+}
+
+func adjustHardSplitPos(msg string, minSplit, splitPos, wordEnd int) int {
+	for splitPos > minSplit && (msg[splitPos]&0xc0) == 0x80 {
 		splitPos--
 	}
 
-	// Ensure at least one full rune (plus any leading color/sentinel sequence)
-	// advances if the budget is smaller than a rune or color code.
+	// Avoid splitting inside or right after opening IRC color sequences (\x03... or \x04...),
+	// splitting \x02\x02 color-open guards, or detaching a reply-context start sentinel.
+	for splitPos > minSplit {
+		prev := splitPos
+		splitPos = backOffHardSplitGuard(msg, minSplit, splitPos, wordEnd)
+
+		if back := openingColorCovering(msg, minSplit, splitPos); back >= 0 {
+			splitPos = back
+		}
+
+		if splitPos > minSplit && msg[splitPos-1] == ReplyContextStartByte {
+			splitPos--
+		}
+
+		if splitPos == prev {
+			break
+		}
+	}
+
+	// Ensure at least one full token/rune advances if the budget is smaller than a rune or color code.
 	if splitPos <= minSplit {
 		return advancePastHardSplitToken(msg, minSplit, wordEnd)
 	}
@@ -6282,6 +6338,14 @@ func hardSplitWrapWord(b *strings.Builder, msg string, lastWrite, lineStart, wor
 	}
 
 	return lastWrite, lineLen, wordsOnLine
+}
+
+func startsWithWrapSpace(s string, i int) bool {
+	if i >= len(s) {
+		return false
+	}
+
+	return s[i] == ' ' || s[i] == '\t' || (i+1 < len(s) && s[i] == 0xc2 && s[i+1] == 0xa0)
 }
 
 //nolint:funlen,gocyclo,gocognit
@@ -6371,14 +6435,14 @@ checkBar:
 			end++
 		case s[end] == '\x03':
 			next := skipIRCColorDigits(s, end+1)
-			if next != end+1 && (i == 0 || seenSpace) {
+			if next != end+1 && (i == 0 || seenSpace || !startsWithWrapSpace(s, next)) {
 				return s[idx:end], end
 			}
 
 			end = next
 		case s[end] == '\x04':
 			next := skipIRCHexDigits(s, end+1)
-			if next != end+1 && (i == 0 || seenSpace) {
+			if next != end+1 && (i == 0 || seenSpace || !startsWithWrapSpace(s, next)) {
 				return s[idx:end], end
 			}
 

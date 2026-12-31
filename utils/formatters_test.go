@@ -2977,6 +2977,21 @@ func TestRestoreAmbientIRCColor(t *testing.T) {
 			in:   "a\x0f\x0fb",
 			want: "a\x0f\x0f\x0314b",
 		},
+		{
+			name: "bare mIRC reset before bare hex reset preserves mIRC close",
+			in:   "\x0312foo\x03\x04",
+			want: "\x0312foo\x03\x04",
+		},
+		{
+			name: "bare mIRC reset before bare hex reset and text restores ambient once",
+			in:   "\x0312foo\x03\x04 bar",
+			want: "\x0312foo\x03\x04\x0314 bar",
+		},
+		{
+			name: "bare mIRC reset before bare hex reset and hex color preserves mIRC close",
+			in:   "\x0312foo\x03\x04\x040088ffbar",
+			want: "\x0312foo\x03\x04\x040088ffbar",
+		},
 	}
 
 	for _, tc := range tests {
@@ -3100,6 +3115,16 @@ func TestPropagateIRCColorAcrossLines(t *testing.T) {
 		t.Errorf("colored blockquote content link wrap = %q", coloredBQContentLink)
 	}
 
+	spacelessBQLink := WrapMessage("\x0303|\x03\x0312docs\x03\u00a0\x0312(\x03https://example.com\x0312)\x03 alpha beta gamma", 48, false)
+	if spacelessBQLink != "\x0303|\x03\x0312docs\x03\u00a0\x0312(\x03https://example.com\x0312)\x03 alpha\n\x0303|\x03beta gamma" {
+		t.Errorf("spaceless colored blockquote link wrap = %q", spacelessBQLink)
+	}
+
+	spacelessBQComma := WrapMessage("\x0303|\x03\x0314\x02\x02,5 alpha ,5beta", 18, false)
+	if spacelessBQComma != "\x0303|\x03\x0314\x02\x02,5 alpha\n\x0303|\x03,5beta" {
+		t.Errorf("spaceless colored blockquote comma wrap = %q", spacelessBQComma)
+	}
+
 	uncoloredBQ := WrapMessage("| \x0312link\x03 alpha beta gamma", 20, false)
 	if uncoloredBQ != "| \x0312link\x03 alpha\n| beta gamma" {
 		t.Errorf("uncolored blockquote wrap = %q", uncoloredBQ)
@@ -3143,10 +3168,39 @@ func TestHardSplitWrapWordPreservesIRCColors(t *testing.T) {
 		t.Fatalf("hard split left dangling opening color code: %q", gotDangling)
 	}
 
+	// Splitting between or right after a \x02\x02 color-open guard must back up past the opening color.
+	for _, limit := range []int{9, 10} {
+		gotGuard := WrapMessage("aaaaa\x0314\x02\x02,599999\x03", limit, true)
+		if !strings.HasPrefix(gotGuard, "aaaaa\n\x0314\x02\x02,5") {
+			t.Fatalf("limit=%d split color-open guard: %q", limit, gotGuard)
+		}
+	}
+
+	// Consecutive opening color codes must back up past the full opening sequence.
+	gotConsec := WrapMessage("aaa\x1a\x0314\x0312hel", 10, true)
+	if gotConsec != "aaa\n\x1a\x0314\x0312hel" {
+		t.Fatalf("consecutive opening color codes left dangling prefix: %q", gotConsec)
+	}
+
 	// Tiny budget smaller than the color code still makes forward progress without splitting the code.
 	gotTiny := WrapMessage("\x040088ff,112233ab", 3, true)
 	if gotTiny != "\x040088ff,112233a\nb" {
 		t.Fatalf("tiny budget hard split = %q, want %q", gotTiny, "\x040088ff,112233a\nb")
+	}
+
+	// Repeated control/color sequences must stay bounded instead of consuming unbounded tokens past maxLen.
+	repeatedHex := "| " + strings.Repeat(" ", 180) + strings.Repeat("\x040088ff,112233", 50) + "a"
+	for line := range strings.SplitSeq(WrapMessage(repeatedHex, 191, true), "\n") {
+		if len(line) > 205 {
+			t.Fatalf("repeated hex codes bypassed hard split limit: len=%d", len(line))
+		}
+	}
+
+	repeatedResets := "\x0304" + strings.Repeat("\x03", 600) + "a"
+	for line := range strings.SplitSeq(WrapMessage(repeatedResets, 3, true), "\n") {
+		if len(line) > 3 {
+			t.Fatalf("repeated bare resets bypassed hard split limit: len=%d (%q)", len(line), line)
+		}
 	}
 }
 
@@ -3181,6 +3235,26 @@ func TestReverseLinksLinearComplexityAndEdgeCases(t *testing.T) {
 			name: "whitespace inside paren rejected",
 			in:   "\x1fword\x1f (https://example.com foo)",
 			want: "\x1fword\x1f (https://example.com foo)",
+		},
+		{
+			name: "empty parens rejected",
+			in:   "\x1fa\x1f()",
+			want: "\x1fa\x1f()",
+		},
+		{
+			name: "cached scheme after rejected candidate reused by later link",
+			in:   "\x1fa\x1f(foo)\x1fb\x1f(https://ok)",
+			want: "\x1fa\x1f(foo)[b](https://ok)",
+		},
+		{
+			name: "colon slash before scheme still matches",
+			in:   "\x1fa\x1f(https:/://ok)",
+			want: "[a](https:/://ok)",
+		},
+		{
+			name: "double colon slash not a scheme",
+			in:   "\x1fa\x1f(https::/ok)",
+			want: "\x1fa\x1f(https::/ok)",
 		},
 	}
 

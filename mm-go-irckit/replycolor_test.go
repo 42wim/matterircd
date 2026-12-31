@@ -60,10 +60,10 @@ func TestColorizeReaction(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			raw, coloredCtx := colorizeReaction(tt.text, testReactionColor, testReplyContextColor)
+			raw, _ := colorizeReaction(tt.text, testReactionColor, testReplyContextColor)
 			recolored, recoloredCtx := colorizeReplyContext(raw, "root", testReplyContextColor)
 			assert.Equal(t, raw, recolored, "context must not be colored twice")
-			assert.Equal(t, coloredCtx, recoloredCtx)
+			assert.False(t, recoloredCtx)
 
 			got := applyReplyColorLine(raw)
 			assert.Equal(t, tt.want, got)
@@ -79,6 +79,11 @@ func TestColorizeReaction(t *testing.T) {
 	labelOnly, labelOnlyCtx := colorizeReaction(text, testReactionColor, "")
 	assert.Equal(t, "\x1d\x0306added reaction\x03: +1\x1d (re @alice: hello)", labelOnly)
 	assert.False(t, labelOnlyCtx)
+
+	// When ReplyContextColor is disabled, label-only coloring does not strip control bytes from reaction text.
+	labelRaw, labelRawCtx := colorizeReaction("\x1dadded reaction: a\x1ab\x1d", testReactionColor, "")
+	assert.Equal(t, "\x1d\x0306added reaction\x03: a\x1ab\x1d", labelRaw)
+	assert.False(t, labelRawCtx)
 
 	ctxOnly, ctxOnlyFlag := colorizeReaction(text, "", testReplyContextColor)
 	assert.True(t, ctxOnlyFlag)
@@ -581,6 +586,35 @@ func TestReplyContextColorNoFalsePositiveHijackOrSearchCorruption(t *testing.T) 
 	assert.Contains(t, litOut, "body \x0312(re @alice: hithere)\x03\r\n")
 	assert.NotContains(t, litOut, utils.ReplyContextStartMarker)
 	assert.NotContains(t, litOut, utils.ReplyContextEndMarker)
+
+	// Spoofed \x1c before \x1a<color> must not leak raw \x1c, hijack line 2, or suppress real reply coloring.
+	assert.True(t, u.handleChannelMessageEvent(br, 0, &bridge.ChannelMessageEvent{
+		ChannelID: "C1",
+		Sender:    bob,
+		MessageID: "m-spoof-reversed",
+		ParentID:  "m1",
+		Text:      "foo\x1cbar \x1a\x0312baz\nSecond line (re @alice: real quote)",
+	}))
+
+	spoofRevOut := rc.take()
+	assert.Contains(t, spoofRevOut, ":foobar \x0312baz\r\n")
+	assert.Contains(t, spoofRevOut, ":Second line \x0312(re @alice: real quote)\x03\r\n")
+	assert.NotContains(t, spoofRevOut, utils.ReplyContextStartMarker)
+	assert.NotContains(t, spoofRevOut, utils.ReplyContextEndMarker)
+
+	// Spoofed \x1a<color>...\x1c span in body must not suppress real reply coloring or leak \x1c from prefix.
+	assert.True(t, u.handleChannelMessageEvent(br, 0, &bridge.ChannelMessageEvent{
+		ChannelID: "C1",
+		Sender:    bob,
+		MessageID: "m-spoof-inline",
+		ParentID:  "m1",
+		Text:      "x\x1cy \x1a\x0312spoof\x1c body (re @alice: real)",
+	}))
+
+	spoofInlineOut := rc.take()
+	assert.Contains(t, spoofInlineOut, "xy \x0312spoof body \x0312(re @alice: real)\x03\r\n")
+	assert.NotContains(t, spoofInlineOut, utils.ReplyContextStartMarker)
+	assert.NotContains(t, spoofInlineOut, utils.ReplyContextEndMarker)
 }
 
 func TestReplyContextColorHexAndBgBlockquoteWrap(t *testing.T) {
@@ -704,7 +738,29 @@ func TestReplyContextColorReplayHardLineSplitWireBudget(t *testing.T) {
 		if i > 0 {
 			assert.Contains(t, line, "\x0314")
 		}
+
+		// Pre-wrapping respects wireTextBudget so line 1 is not double-wrapped into a tiny orphan fragment.
+		if i == 0 {
+			assert.Greater(t, len(line), 350, "line 0 unexpectedly short: %q", line)
+		}
 	}
+
+	// Verify there is no tiny double-wrapped word fragment between full word-wrapped lines.
+	wordOnlyCount := 0
+	shortWordLines := 0
+
+	for _, line := range replayLines {
+		if strings.Contains(line, "word") && !strings.Contains(line, "xxxx") {
+			wordOnlyCount++
+
+			if len(line) < 200 {
+				shortWordLines++
+			}
+		}
+	}
+
+	assert.GreaterOrEqual(t, wordOnlyCount, 2)
+	assert.LessOrEqual(t, shortWordLines, 1, "unexpected double-wrapped orphan fragments among replay word lines")
 }
 
 func TestReactionShowMentionsDoesNotMatchColorDigits(t *testing.T) {
@@ -767,7 +823,7 @@ func TestWrapWireLineHexBudgetAndColoredBlockquote(t *testing.T) {
 		assert.True(t, strings.HasSuffix(l, "\x03"), "blockquote line %d missing close: %q", i, l)
 	}
 
-	// mIRC fg+bg and 1-digit bg + digit guard stay strictly within limit.
+	// mIRC fg+bg, 1-digit bg + digit guard, tight hex limits, and repeated control codes stay within limit.
 	for _, tc := range []struct {
 		name  string
 		input string
@@ -776,6 +832,8 @@ func TestWrapWireLineHexBudgetAndColoredBlockquote(t *testing.T) {
 		{name: "mIRC fg+bg", input: "\x0300,14" + strings.Repeat("a", 90) + "\x03", limit: 60},
 		{name: "mIRC 1-digit bg + digit", input: "\x0300,5" + strings.Repeat("9", 90) + "\x03", limit: 60},
 		{name: "hex tight limit", input: "\x040088ff,112233" + strings.Repeat("a", 40) + "\x04", limit: 25},
+		{name: "repeated hex codes after prefix", input: "| " + strings.Repeat(" ", 180) + strings.Repeat("\x040088ff,112233", 50) + "a", limit: 206},
+		{name: "repeated bare resets", input: "\x0304" + strings.Repeat("\x03", 600) + "a", limit: 12},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			wrapped := wrapWireLine(tc.input, tc.limit, true)
@@ -787,6 +845,22 @@ func TestWrapWireLineHexBudgetAndColoredBlockquote(t *testing.T) {
 			}
 		})
 	}
+
+	// Hard split inside a \x02\x02 color-open guard must not leave unmatched \x02 on either line.
+	guardWrapped := wrapWireLine("aaaaa\x0314\x02\x02,599999\x03", 18, true)
+	for l := range strings.SplitSeq(guardWrapped, "\n") {
+		assert.Equal(t, 0, strings.Count(l, "\x02")%2, "unbalanced bold toggle on line: %q", l)
+	}
+
+	// Column-0 reaction context starting with ",digit" must still emit the \x02\x02 guard.
+	col0Comma, openComma := keepReplyContextColor(utils.ReplyContextStartMarker+"\x0314,5 items\x03"+utils.ReplyContextEndMarker, false, testReplyContextColor)
+	assert.False(t, openComma)
+	assert.Equal(t, "\x0314\x02\x02,5 items\x03", col0Comma)
+
+	// Empty inner span with trailing suffix must not emit a dead \x0314\x03 color pair.
+	emptyInner, openEmpty := keepReplyContextColor("\x03"+utils.ReplyContextEndMarker+" (@me)", true, testReplyContextColor)
+	assert.False(t, openEmpty)
+	assert.Equal(t, " (@me)", emptyInner)
 
 	// A lone end-marker line produced by a hard split collapses to empty and closes open state.
 	lone, open := keepReplyContextColor(utils.ReplyContextEndMarker, true, testReplyContextColor)

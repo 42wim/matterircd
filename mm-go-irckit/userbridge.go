@@ -1405,12 +1405,6 @@ func (u *User) handleDirectMessageEvent(br bridge.Bridger, sessionGen uint64, ev
 			return
 		}
 
-		for _, pending := range pendingEmpty {
-			emitLine(pending)
-		}
-
-		pendingEmpty = pendingEmpty[:0]
-
 		if hasColoredReply {
 			prevLine := line
 
@@ -1419,6 +1413,12 @@ func (u *User) handleDirectMessageEvent(br bridge.Bridger, sessionGen uint64, ev
 				return
 			}
 		}
+
+		for _, pending := range pendingEmpty {
+			emitLine(pending)
+		}
+
+		pendingEmpty = pendingEmpty[:0]
 
 		emitLine(line)
 
@@ -2059,12 +2059,6 @@ func (u *User) handleChannelMessageEvent(br bridge.Bridger, sessionGen uint64, e
 			return
 		}
 
-		for _, pending := range pendingEmpty {
-			emitLine(pending)
-		}
-
-		pendingEmpty = pendingEmpty[:0]
-
 		if hasColoredReply {
 			prevLine := line
 
@@ -2073,6 +2067,12 @@ func (u *User) handleChannelMessageEvent(br bridge.Bridger, sessionGen uint64, e
 				return
 			}
 		}
+
+		for _, pending := range pendingEmpty {
+			emitLine(pending)
+		}
+
+		pendingEmpty = pendingEmpty[:0]
 
 		emitLine(line)
 
@@ -4696,6 +4696,35 @@ func (u *User) replaySyncHistoryWithGen(ctx context.Context, br bridge.Bridger, 
 	return u.replayHistoryEvents(ctx, br, brchannel, since, logSince, true, isReconnect, replayGen)
 }
 
+func (u *User) replayWrapLimit(nick, target, replayContext, tsStr string, isAction, hasColoredReply, hardLineSplit bool) int {
+	wrapLimit := u.maxLineLength()
+	if wrapLimit <= 0 {
+		return wrapLimit
+	}
+
+	if hardLineSplit {
+		wrapLimit = max(min(wrapLimit, wireTextBudget(u.scrollbackWirePrefix(nick), irc.PRIVMSG, target, wrapLimit)), 1)
+	}
+
+	if replayContext != "" {
+		wrapLimit = max(wrapLimit-len(replayContext)-1, 1)
+	}
+
+	if tsStr != "" {
+		wrapLimit = max(wrapLimit-len(tsStr)-3, 1)
+	}
+
+	if isAction {
+		wrapLimit = max(wrapLimit-len("\x01ACTION \x01"), 1)
+	}
+
+	if hasColoredReply && wrapLimit > 2*replyContextColorReserve {
+		wrapLimit -= replyContextColorReserve
+	}
+
+	return wrapLimit
+}
+
 // replayHistoryEvents handles the actual fetching and spoofing of historical channel messages.
 //
 // It returns replay counts and false when the history couldn't be fetched, so callers keep
@@ -4760,6 +4789,12 @@ func (u *User) replayHistoryEvents(ctx context.Context, br bridge.Bridger, brcha
 
 	brCfg := br.BridgeConfig()
 	isDMReplay := br.IsDMChannelName(brchannel.Name)
+
+	replayChannelTarget := ""
+	if !isDMReplay {
+		replayChannelTarget = u.Srv.Channel(brchannel.ID).String()
+	}
+
 	debugEnabled := logger.Logger.IsLevelEnabled(logrus.DebugLevel)
 
 	isExcludedReplayChan := debugEnabled && !isDMReplay && u.isLogExcludedChannelIDFor(br, brCfg, brchannel.ID)
@@ -4981,29 +5016,25 @@ func (u *User) replayHistoryEvents(ctx context.Context, br bridge.Bridger, brcha
 			replayContext = u.prefixContextFor(br, brchannel.ID, msgID, parentID, "replay", replayLogExcluded)
 		}
 
-		wrapLimit := u.maxLineLength()
-		if wrapLimit > 0 {
-			if replayContext != "" {
-				wrapLimit = max(wrapLimit-len(replayContext)-1, 1)
-			}
-
-			if tsStr != "" {
-				wrapLimit = max(wrapLimit-len(tsStr)-3, 1)
-			}
-		}
-
 		isAction := strings.HasPrefix(text, "\x01ACTION ") && strings.HasSuffix(text, "\x01")
 		if isAction {
 			text = text[8 : len(text)-1]
-			if wrapLimit > 0 {
-				wrapLimit = max(wrapLimit-len("\x01ACTION \x01"), 1)
-			}
 		}
 
 		coloredText, hasColoredReply := colorizeReplyContext(text, parentID, brCfg.ReplyContextColor)
-		if hasColoredReply && wrapLimit > 2*replyContextColorReserve {
-			wrapLimit -= replyContextColorReserve
+
+		replayTarget := replayChannelTarget
+
+		if isDMReplay {
+			myNick := u.getNick()
+			if nick == myNick && dmPeer != "" {
+				replayTarget = dmPeer
+			} else {
+				replayTarget = myNick
+			}
 		}
+
+		wrapLimit := u.replayWrapLimit(nick, replayTarget, replayContext, tsStr, isAction, hasColoredReply, hardLineSplit)
 
 		textToProcess := utils.WrapMessage(coloredText, wrapLimit, hardLineSplit)
 
