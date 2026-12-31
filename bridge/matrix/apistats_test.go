@@ -40,7 +40,9 @@ func TestMatrixGetAPIStats(t *testing.T) {
 	if err != nil {
 		t.Fatalf("matrixclient.New: %v", err)
 	}
-	defer mc.Logout()
+
+	// Stop background sync/presence loops before comparing two separate snapshots.
+	mc.Logout()
 
 	m := &Matrix{mc: mc}
 	got := m.GetAPIStats()

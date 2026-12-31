@@ -40,7 +40,9 @@ func TestRocketChatGetAPIStats(t *testing.T) {
 	if err != nil {
 		t.Fatalf("rocketchatclient.New: %v", err)
 	}
-	defer rc.Logout()
+
+	// Stop background DDP/REST loops before comparing two separate snapshots.
+	rc.Logout()
 
 	r := &RocketChat{rc: rc}
 	got := r.GetAPIStats()
