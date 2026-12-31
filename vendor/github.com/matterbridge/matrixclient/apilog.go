@@ -99,6 +99,7 @@ type apiLogTransport struct {
 	syncFailed    atomic.Bool
 	syncDuration  *atomic.Int64
 	authToken     *atomic.Pointer[string]
+	stats         *apiStatsCounters
 }
 
 func newAPILogTransport(next http.RoundTripper, logger *logrus.Entry, syncDuration *atomic.Int64, authToken ...*atomic.Pointer[string]) http.RoundTripper {
@@ -117,6 +118,14 @@ func newAPILogTransport(next http.RoundTripper, logger *logrus.Entry, syncDurati
 		syncDuration: syncDuration,
 		authToken:    tok,
 	}
+}
+
+func withAPIStats(rt http.RoundTripper, stats *apiStatsCounters) http.RoundTripper {
+	if t, ok := rt.(*apiLogTransport); ok {
+		t.stats = stats
+	}
+
+	return rt
 }
 
 func (t *apiLogTransport) CloseIdleConnections() {
@@ -155,25 +164,29 @@ func (t *apiLogTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	start := time.Now()
 
 	resp, err := t.next.RoundTrip(req)
-	if err != nil {
-		duration := time.Since(start)
+	rawDuration := time.Since(start)
+	isSync := req != nil && req.URL != nil && strings.HasSuffix(req.URL.Path, "/sync")
 
-		if strings.HasSuffix(req.URL.Path, "/sync") {
+	if !isSync {
+		t.stats.recordHTTP(rawDuration, resp, err)
+	}
+
+	if err != nil {
+		if isSync {
 			t.syncFailed.Store(true)
 		}
 
-		t.logger.Warnf("%s %s: %s (%s)", req.Method, req.URL.Path, err, duration.Round(time.Millisecond))
+		t.logger.Warnf("%s %s: %s (%s)", req.Method, req.URL.Path, err, rawDuration.Round(time.Millisecond))
 
 		return resp, &timedError{
 			err:      err,
-			duration: duration,
+			duration: rawDuration,
 		}
 	}
 
-	isSync := strings.HasSuffix(req.URL.Path, "/sync")
 	isInitialSync := isSync && !t.initialSynced.Load()
 
-	duration := time.Since(start).Round(time.Millisecond)
+	duration := rawDuration.Round(time.Millisecond)
 
 	if isSync && t.syncDuration != nil {
 		t.syncDuration.Store(int64(duration))

@@ -119,6 +119,7 @@ type Client struct {
 	watchdogResetWall    atomic.Int64
 	watchdogResetSeq     atomic.Uint64
 	watchdogClock        func() time.Time
+	apiStats             apiStatsCounters
 
 	sm        *signalmeow.Client
 	container *store.Container
@@ -639,7 +640,7 @@ func (c *Client) WsPing(ctx context.Context) error {
 		}
 	}
 
-	c.logAPICall("WsPing", 0, start, err)
+	c.logAPICall("WsPing", start, err)
 
 	return err
 }
@@ -693,7 +694,7 @@ func (c *Client) HttpPing(ctx context.Context) error {
 		}
 	}
 
-	c.logAPICall("HttpPing", 0, start, err)
+	c.logAPICall("HttpPing", start, err)
 
 	return err
 }

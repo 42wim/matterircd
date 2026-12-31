@@ -471,7 +471,7 @@ func (c *Client) fetchProfileOnce(
 		profile, err = sm.RetrieveProfileByID(c.withLogCtx(fetchCtx), parsed, profileRefreshTTL)
 	}
 
-	c.logAPICall("RetrieveProfile", 0, start, err)
+	c.logAPICall("RetrieveProfile", start, err)
 
 	return profile, err
 }

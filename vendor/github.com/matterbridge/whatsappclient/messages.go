@@ -487,7 +487,7 @@ func (c *Client) sendPresenceOn(ctx context.Context, wa *whatsmeow.Client, avail
 
 	start := time.Now()
 	err := wa.SendPresence(ctx, state)
-	c.logAPICall("SendPresence", 0, start, err)
+	c.logAPICall("SendPresence", start, err)
 
 	if err != nil {
 		return fmt.Errorf("whatsappclient: SendPresence: %w", err)
@@ -518,7 +518,7 @@ func (c *Client) SendTyping(ctx context.Context, convID string, isGroup, composi
 
 	start := time.Now()
 	err = wa.SendChatPresence(ctx, targetJID, state, types.ChatPresenceMediaText)
-	c.logAPICall("SendChatPresence", 0, start, err)
+	c.logAPICall("SendChatPresence", start, err)
 
 	if err != nil {
 		return fmt.Errorf("whatsappclient: SendChatPresence: %w", err)

@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"strings"
 	"sync/atomic"
+	"time"
 
 	"go.mau.fi/whatsmeow"
 )
@@ -241,6 +242,39 @@ func downloadWhatsAppHandle(
 	return wa.Download(ctx, handle)
 }
 
+func (c *Client) downloadWhatsAppHandleTracked(
+	ctx context.Context,
+	wa *whatsmeow.Client,
+	dlFn func(context.Context, whatsmeow.DownloadableMessage) ([]byte, error),
+	handle *downloadableHandle,
+	guard *attachmentSizeGuard,
+) ([]byte, error) {
+	hasBackend := dlFn != nil || wa != nil
+	start := time.Now()
+
+	data, err := downloadWhatsAppHandle(ctx, wa, dlFn, handle)
+	tooLarge := (guard != nil && guard.exceeded.Load()) || errors.Is(err, ErrAttachmentTooLarge)
+
+	if tooLarge {
+		err = ErrAttachmentTooLarge
+		data = nil
+	}
+
+	if hasBackend {
+		if tooLarge {
+			c.recordAPICall(time.Since(start), nil)
+
+			if c.apiLogger != nil {
+				c.apiLogger.Debugf("DownloadAttachment #0 aborted (%s): %v", time.Since(start).Round(time.Millisecond), err)
+			}
+		} else {
+			c.logAPICall("DownloadAttachment", start, err)
+		}
+	}
+
+	return data, err
+}
+
 // DownloadAttachmentMaxBytes downloads and decrypts the given WhatsApp media
 // attachment, aborting before buffering oversized payloads when maxBytes > 0.
 func (c *Client) DownloadAttachmentMaxBytes(ctx context.Context, att Attachment, maxBytes int64) ([]byte, error) {
@@ -269,11 +303,7 @@ func (c *Client) DownloadAttachmentMaxBytes(ctx context.Context, att Attachment,
 	ctx, guard, dlCancel := withAttachmentSizeGuard(ctx, maxBytes)
 	defer dlCancel()
 
-	data, err := downloadWhatsAppHandle(ctx, wa, dlFn, att.ref.handle)
-	if (guard != nil && guard.exceeded.Load()) || errors.Is(err, ErrAttachmentTooLarge) {
-		return nil, ErrAttachmentTooLarge
-	}
-
+	data, err := c.downloadWhatsAppHandleTracked(ctx, wa, dlFn, att.ref.handle, guard)
 	if err != nil {
 		return nil, err
 	}

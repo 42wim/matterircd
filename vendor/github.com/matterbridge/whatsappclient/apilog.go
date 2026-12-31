@@ -113,7 +113,12 @@ const (
 	maxRetryAfter  = 30 * time.Second
 )
 
-func (c *Client) logAPICall(op string, attempt int, start time.Time, err error) {
+func (c *Client) logAPICall(op string, start time.Time, err error) {
+	c.recordAPICall(time.Since(start), err)
+	c.logAPICallOnly(op, 0, start, err)
+}
+
+func (c *Client) logAPICallOnly(op string, attempt int, start time.Time, err error) {
 	if c.apiLogger == nil {
 		return
 	}
@@ -139,9 +144,13 @@ func (c *Client) retryAPICall(ctx context.Context, op string, fn func() error) e
 	)
 
 	for attempt = range maxAPIRetries + 1 {
+		attemptStart := time.Now()
+
 		err = fn()
+		c.recordAPICall(time.Since(attemptStart), err)
+
 		if err == nil {
-			c.logAPICall(op, attempt, start, nil)
+			c.logAPICallOnly(op, attempt, start, nil)
 
 			return nil
 		}
@@ -163,14 +172,14 @@ func (c *Client) retryAPICall(ctx context.Context, op string, fn func() error) e
 		select {
 		case <-ctx.Done():
 			timer.Stop()
-			c.logAPICall(op, attempt, start, ctx.Err())
+			c.logAPICallOnly(op, attempt, start, ctx.Err())
 
 			return ctx.Err()
 		case <-timer.C:
 		}
 	}
 
-	c.logAPICall(op, attempt, start, err)
+	c.logAPICallOnly(op, attempt, start, err)
 
 	return err
 }

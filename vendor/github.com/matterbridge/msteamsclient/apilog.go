@@ -35,16 +35,23 @@ func newLoggers() (*logrus.Logger, *logrus.Logger) {
 type apiLogTransport struct {
 	next   http.RoundTripper
 	logger *logrus.Entry
+	stats  *apiStatsCounters
 }
 
-func newAPILogTransport(next http.RoundTripper, logger *logrus.Entry) http.RoundTripper {
+func newAPILogTransport(next http.RoundTripper, logger *logrus.Entry, stats ...*apiStatsCounters) http.RoundTripper {
 	if next == nil {
 		next = http.DefaultTransport
+	}
+
+	var s *apiStatsCounters
+	if len(stats) > 0 {
+		s = stats[0]
 	}
 
 	return &apiLogTransport{
 		next:   next,
 		logger: logger,
+		stats:  s,
 	}
 }
 
@@ -62,7 +69,9 @@ func (t *apiLogTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	start := time.Now()
 
 	resp, err := t.next.RoundTrip(req)
-	duration := time.Since(start).Round(time.Millisecond)
+	rawDuration := time.Since(start)
+	t.stats.recordHTTP(rawDuration, resp, err)
+	duration := rawDuration.Round(time.Millisecond)
 
 	// Log only host + path; query strings can contain tokens or correlation secrets.
 	target := req.URL.Host + req.URL.Path

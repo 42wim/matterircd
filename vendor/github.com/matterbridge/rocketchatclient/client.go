@@ -45,6 +45,7 @@ type Client struct {
 	lastDisconnect            atomic.Int64
 	lastReconnectRoomsSync    atomic.Int64
 	reconnectMessageSyncLimit atomic.Int64
+	apiStats                  apiStatsCounters
 
 	logger        *logrus.Entry
 	rootLogger    *logrus.Logger
@@ -147,7 +148,7 @@ func New(ctx context.Context, cred Credentials, h Handler, opts ...Option) (*Cli
 
 	c.httpClient = &http.Client{
 		Timeout:   httpTimeout,
-		Transport: newAPILogTransport(newTransport(&o), c.apiLogger),
+		Transport: newAPILogTransport(newTransport(&o), c.apiLogger, &c.apiStats),
 	}
 	if jarErr == nil {
 		c.httpClient.Jar = jar

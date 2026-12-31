@@ -36,25 +36,61 @@ func newLoggers() (*logrus.Logger, *logrus.Logger) {
 type apiLogTransport struct {
 	next                http.RoundTripper
 	logger              *logrus.Entry
+	stats               *apiStatsCounters
 	rotateCookiesFailed atomic.Bool
 }
 
-func newAPILogTransport(next http.RoundTripper, logger *logrus.Entry) http.RoundTripper {
+func newAPILogTransport(next http.RoundTripper, logger *logrus.Entry, stats ...*apiStatsCounters) http.RoundTripper {
 	if next == nil {
 		next = http.DefaultTransport
+	}
+
+	var s *apiStatsCounters
+	if len(stats) > 0 {
+		s = stats[0]
 	}
 
 	return &apiLogTransport{
 		next:   next,
 		logger: logger,
+		stats:  s,
 	}
+}
+
+func hasQueryParam(rawQuery, key, want string) bool {
+	for rawQuery != "" {
+		part, rest, _ := strings.Cut(rawQuery, "&")
+		rawQuery = rest
+
+		k, v, ok := strings.Cut(part, "=")
+		if ok && k == key && v == want {
+			return true
+		}
+	}
+
+	return false
+}
+
+func isWebChannelLongPoll(req *http.Request) bool {
+	if req == nil || req.URL == nil || req.Method != http.MethodGet {
+		return false
+	}
+
+	return strings.Contains(req.URL.Path, "/webchannel/events_encoded") &&
+		hasQueryParam(req.URL.RawQuery, "TYPE", "xmlhttp")
 }
 
 func (t *apiLogTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	start := time.Now()
 
 	resp, err := t.next.RoundTrip(req)
-	duration := time.Since(start).Round(time.Millisecond)
+	rawDuration := time.Since(start)
+
+	if !isWebChannelLongPoll(req) {
+		t.stats.recordHTTP(rawDuration, resp, err)
+	}
+
+	duration := rawDuration.Round(time.Millisecond)
 
 	// Log only host + path; query strings can contain SID, csessionid, or attachment tokens.
 	target := req.URL.Host + req.URL.Path
