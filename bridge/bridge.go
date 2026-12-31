@@ -447,6 +447,21 @@ type LogExcludedChannelChecker interface {
 	IsLogExcludedChannelID(channelID string) bool
 }
 
+// APIStats captures cumulative outbound REST/RPC API call statistics for a
+// bridge, excluding long-lived streaming and long-poll endpoints.
+type APIStats struct {
+	Calls      int64
+	Errors     int64
+	RateLimits int64
+	TotalMs    int64
+}
+
+// APIStatsProvider is optionally implemented by bridges that track cumulative
+// outbound REST/RPC API call statistics.
+type APIStatsProvider interface {
+	GetAPIStats() APIStats
+}
+
 // ResolveClientLogLevels resolves the effective base and API call log levels
 // for an upstream bridge client and logs when non-default levels are enabled.
 func ResolveClientLogLevels(log *logrus.Entry, clientName string, rc *config.RuntimeConfig, sc *config.SharedConfig) (string, string) {

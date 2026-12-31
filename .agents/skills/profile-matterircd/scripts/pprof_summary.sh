@@ -38,6 +38,15 @@ def fmt_bytes(b):
             return f"{b/div:.1f}{unit}"
     return f"{b}B"
 
+def fmt_ms(ms):
+    if ms < 1000:
+        return f"{ms}ms"
+    if ms < 60000:
+        return f"{ms // 1000}s" if ms % 1000 == 0 else f"{ms / 1000.0:.1f}s"
+    secs = round(ms / 1000.0)
+    m, s = divmod(secs, 60)
+    return f"{m}m{s}s" if s else f"{m}m"
+
 def bolt_total(s):
     b = s.get("boltdb") or {}
     return sum(b.get(k, 0) for k in ("last_viewed_flushes", "last_event_flushes", "short_id_flushes", "replied_threads_flushes"))
@@ -80,9 +89,11 @@ def print_delta(title, prev, cur):
     d_bolt = max(bolt_total(cur) - bolt_total(prev), 0)
     d_tx = max(ci.get("lines_sent", 0) - pi.get("lines_sent", 0), 0)
     d_rx = max(ci.get("commands_in", 0) - pi.get("commands_in", 0), 0)
+    d_pprof = max(cur.get("pprof_scrapes", 0) - prev.get("pprof_scrapes", 0), 0)
     rate = f" ({fmt_bytes(d_alloc / (dt / 3600.0))}/hr)" if dt >= 60 else ""
     rss_part = f" rss={fmt_bytes(cr.get('rss_bytes', 0))} ({'+' if d_rss >= 0 else ''}{fmt_bytes(d_rss)})" if cr.get("rss_bytes") else ""
-    print(f"window={dt:.1f}s goroutines={cr.get('goroutines', 0)} ({d_g:+d}) heap={fmt_bytes(cr.get('heap_live_bytes', 0))} ({'+' if d_heap >= 0 else ''}{fmt_bytes(d_heap)}){rss_part} alloc=+{fmt_bytes(d_alloc)}{rate} gc=+{d_gc} irc_tx=+{d_tx} irc_rx=+{d_rx} boltdb=+{d_bolt}")
+    pprof_part = f" pprof=+{d_pprof}" if d_pprof else ""
+    print(f"window={dt:.1f}s goroutines={cr.get('goroutines', 0)} ({d_g:+d}) heap={fmt_bytes(cr.get('heap_live_bytes', 0))} ({'+' if d_heap >= 0 else ''}{fmt_bytes(d_heap)}){rss_part} alloc=+{fmt_bytes(d_alloc)}{rate} gc=+{d_gc} irc_tx=+{d_tx} irc_rx=+{d_rx} boltdb=+{d_bolt}{pprof_part}")
     pb_all, cb_all = prev.get("bridges") or {}, cur.get("bridges") or {}
     total_ev = 0
     total_replay = 0
@@ -101,11 +112,33 @@ def print_delta(title, prev, cur):
         d_btx = max(cb.get("irc_lines_sent", 0) - pb.get("irc_lines_sent", 0), 0)
         d_brx = max(cb.get("irc_commands_in", 0) - pb.get("irc_commands_in", 0), 0)
         d_rec = max(cb.get("reconnects", 0) - pb.get("reconnects", 0), 0)
-        if d_ev or d_replay or parts or d_btx or d_brx or d_rec:
+        pa, ca = pb.get("api") or {}, cb.get("api") or {}
+        d_ac = max(ca.get("calls", 0) - pa.get("calls", 0), 0)
+        d_ae = max(ca.get("errors", 0) - pa.get("errors", 0), 0)
+        d_ar = max(ca.get("rate_limits", 0) - pa.get("rate_limits", 0), 0)
+        d_ams = max(ca.get("total_ms", 0) - pa.get("total_ms", 0), 0)
+        if d_ev or d_replay or parts or d_btx or d_brx or d_rec or d_ac or d_ae or d_ar:
             detail = f" ({', '.join(parts)})" if parts else ""
             rep = f" replay=+{d_replay}" if d_replay else ""
-            rec = f" reconn=+{d_rec}" if d_rec else ""
-            print(f"  {name}: events=+{d_ev}{detail}{rep} irc_tx=+{d_btx} irc_rx=+{d_brx}{rec}")
+            rec = ""
+            if d_rec:
+                rparts = []
+                d_down = max(cb.get("reconnect_down_ms", 0) - pb.get("reconnect_down_ms", 0), 0)
+                if d_down:
+                    rparts.append(f"down={fmt_ms(d_down)}")
+                psync, csync = pb.get("last_sync") or {}, cb.get("last_sync") or {}
+                if csync and csync.get("sync_count", 0) > psync.get("sync_count", 0):
+                    rparts.append(f"sync={fmt_ms(csync.get('sync_ms', 0))}")
+                rdetail = f" ({', '.join(rparts)})" if rparts else ""
+                rec = f" reconn=+{d_rec}{rdetail}"
+            api_part = ""
+            if d_ac or d_ae or d_ar:
+                api_part = f" api=+{d_ac} ({fmt_ms(d_ams)})"
+                if d_ae:
+                    api_part += f" err=+{d_ae}"
+                if d_ar:
+                    api_part += f" 429=+{d_ar}"
+            print(f"  {name}: events=+{d_ev}{detail}{rep} irc_tx=+{d_btx} irc_rx=+{d_brx}{rec}{api_part}")
     denom = total_ev + total_replay
     if denom > 0 and d_alloc > 0:
         if total_replay > 0:
@@ -119,14 +152,16 @@ if s2:
     rt, irc, bolt = s2.get("runtime", {}), s2.get("irc", {}), s2.get("boltdb", {})
     rss = f" rss={fmt_bytes(rt['rss_bytes'])}" if rt.get("rss_bytes") else ""
     fds = f" fds={rt['open_fds']}" if rt.get("open_fds") else ""
-    print(f"pid={s2.get('pid', '?')} uptime={s2.get('uptime_seconds', 0):.0f}s clients={s2.get('clients', 0)} goroutines={rt.get('goroutines', 0)} heap={fmt_bytes(rt.get('heap_live_bytes', 0))}{rss}{fds} alloc_total={fmt_bytes(rt.get('alloc_bytes_total', 0))} gc={rt.get('gc_cycles', 0)}")
+    pprof_s = f" pprof={s2['pprof_scrapes']}" if s2.get("pprof_scrapes") else ""
+    print(f"pid={s2.get('pid', '?')} uptime={s2.get('uptime_seconds', 0):.0f}s clients={s2.get('clients', 0)} goroutines={rt.get('goroutines', 0)} heap={fmt_bytes(rt.get('heap_live_bytes', 0))}{rss}{fds} alloc_total={fmt_bytes(rt.get('alloc_bytes_total', 0))} gc={rt.get('gc_cycles', 0)}{pprof_s}")
     print(f"irc: tx={irc.get('lines_sent', 0)} rx={irc.get('commands_in', 0)} (privmsg={irc.get('privmsgs_in', 0)}) keepalives={irc.get('keepalives', 0)} write_q_peak={irc.get('write_queue_peak', 0)} write_q_drops={irc.get('write_queue_drops', 0)} cmd_q_peak={irc.get('cmd_queue_peak', 0)} cmd_q_drops={irc.get('cmd_queue_drops', 0)}")
     print(f"boltdb: last_viewed={bolt.get('last_viewed_flushes', 0)} last_event={bolt.get('last_event_flushes', 0)} short_ids={bolt.get('short_id_flushes', 0)} replied={bolt.get('replied_threads_flushes', 0)} errors={bolt.get('errors', 0)}")
     for name in sorted(s2.get("bridges") or {}):
         b = s2["bridges"][name]
-        ev, live, sync = b.get("events", {}), b.get("live", {}), b.get("last_sync") or {}
+        ev, live, sync, api = b.get("events", {}), b.get("live", {}), b.get("last_sync") or {}, b.get("api") or {}
         sync_str = f" sync(login={sync.get('login_ms', 0)}ms ch={sync.get('sync_ms', 0)}ms users={sync.get('users_load_ms', 0)}ms)" if sync else ""
-        print(f"  {name}: sessions={b.get('sessions', 0)} events={ev.get('total', 0)} (msg={ev.get('messages', 0)} typing={ev.get('typing', 0)} status={ev.get('status', 0)} user={ev.get('user_updates', 0)} shed={ev.get('shed', 0)} dedup={ev.get('deduped', 0)}) replay={ev.get('replayed', 0)} reconn={b.get('reconnects', 0)} live(ch={live.get('channels', 0)} joined={live.get('joined_channels', 0)} ghosts={live.get('ghost_users', 0)} users={live.get('bridge_users', 0)} short_ids={live.get('short_ids', 0)}){sync_str}")
+        api_str = f" api(calls={api.get('calls', 0)} err={api.get('errors', 0)} 429={api.get('rate_limits', 0)} time={fmt_ms(api.get('total_ms', 0))})" if api else ""
+        print(f"  {name}: sessions={b.get('sessions', 0)} events={ev.get('total', 0)} (msg={ev.get('messages', 0)} typing={ev.get('typing', 0)} status={ev.get('status', 0)} user={ev.get('user_updates', 0)} shed={ev.get('shed', 0)} dedup={ev.get('deduped', 0)}) replay={ev.get('replayed', 0)} reconn={b.get('reconnects', 0)} live(ch={live.get('channels', 0)} joined={live.get('joined_channels', 0)} ghosts={live.get('ghost_users', 0)} users={live.get('bridge_users', 0)} short_ids={live.get('short_ids', 0)}){sync_str}{api_str}")
     if s1 and same_process(s1, s2):
         print_delta("STATS1 -> STATS2 DELTA", s1, s2)
     if base:

@@ -12,8 +12,10 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
+	"github.com/42wim/matterircd/bridge"
 	"github.com/42wim/matterircd/config"
 	"github.com/mattn/go-mastodon"
 )
@@ -74,6 +76,50 @@ type mastodonStreamTransport struct {
 	sharedTransport bool
 	onStreamConnect func()
 	onStreamEnd     func()
+
+	apiCalls      atomic.Int64
+	apiErrors     atomic.Int64
+	apiRateLimits atomic.Int64
+	apiTotalNs    atomic.Int64
+}
+
+func (t *mastodonStreamTransport) recordAPIStats(d time.Duration, resp *http.Response, err error) {
+	t.apiCalls.Add(1)
+
+	if d > 0 {
+		t.apiTotalNs.Add(d.Nanoseconds())
+	}
+
+	if err != nil {
+		t.apiErrors.Add(1)
+
+		return
+	}
+
+	if resp == nil {
+		return
+	}
+
+	if resp.StatusCode == http.StatusTooManyRequests {
+		t.apiRateLimits.Add(1)
+	}
+
+	if resp.StatusCode >= http.StatusBadRequest {
+		t.apiErrors.Add(1)
+	}
+}
+
+func (t *mastodonStreamTransport) APIStats() bridge.APIStats {
+	if t == nil {
+		return bridge.APIStats{}
+	}
+
+	return bridge.APIStats{
+		Calls:      t.apiCalls.Load(),
+		Errors:     t.apiErrors.Load(),
+		RateLimits: t.apiRateLimits.Load(),
+		TotalMs:    t.apiTotalNs.Load() / int64(time.Millisecond),
+	}
 }
 
 func closeTransportIdle(rt http.RoundTripper) {
@@ -104,6 +150,18 @@ func (t *mastodonStreamTransport) closeIfRetired(gen uint64, rt http.RoundTrippe
 	}
 }
 
+func (t *mastodonStreamTransport) roundTripWithStats(rt http.RoundTripper, req *http.Request, streaming bool) (*http.Response, error) {
+	if streaming {
+		return rt.RoundTrip(req)
+	}
+
+	start := time.Now()
+	resp, err := rt.RoundTrip(req)
+	t.recordAPIStats(time.Since(start), resp, err)
+
+	return resp, err
+}
+
 func (t *mastodonStreamTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	if req != nil && req.Header.Get("User-Agent") == "" {
 		req = req.Clone(req.Context())
@@ -126,7 +184,7 @@ func (t *mastodonStreamTransport) RoundTrip(req *http.Request) (*http.Response, 
 
 	t.mu.RUnlock()
 
-	resp, err := rt.RoundTrip(req)
+	resp, err := t.roundTripWithStats(rt, req, streaming)
 	if err != nil {
 		t.closeIfRetired(gen, rt)
 

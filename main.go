@@ -542,6 +542,10 @@ func handleProfilingStats(w http.ResponseWriter, r *http.Request) {
 func newProfilingHandler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/debug/stats", handleProfilingStats)
+	mux.HandleFunc("/debug/pprof/", func(w http.ResponseWriter, r *http.Request) {
+		irckit.RecordProfilingScrape()
+		http.DefaultServeMux.ServeHTTP(w, r)
+	})
 	mux.Handle("/", http.DefaultServeMux)
 
 	return mux

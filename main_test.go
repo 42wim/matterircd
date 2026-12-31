@@ -396,6 +396,30 @@ func TestProfilingHandlerRoutes(t *testing.T) {
 
 	assert.Positive(t, snap.PID)
 
+	beforeScrapes := snap.PprofScrapes
+
+	// Scraping /debug/stats must not count as a /debug/pprof/ scrape.
+	statsResp2, err := srv.Client().Get(srv.URL + "/debug/stats")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	defer statsResp2.Body.Close()
+
+	body2, err := io.ReadAll(statsResp2.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var snap2 irckit.ProfilingSnapshot
+
+	err = json.Unmarshal(body2, &snap2)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	assert.Equal(t, beforeScrapes, snap2.PprofScrapes)
+
 	pprofResp, err := srv.Client().Get(srv.URL + "/debug/pprof/")
 	if err != nil {
 		t.Fatal(err)
@@ -404,6 +428,18 @@ func TestProfilingHandlerRoutes(t *testing.T) {
 	defer pprofResp.Body.Close()
 
 	assert.Equal(t, http.StatusOK, pprofResp.StatusCode)
+
+	cmdlineResp, err := srv.Client().Get(srv.URL + "/debug/pprof/cmdline")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	defer cmdlineResp.Body.Close()
+
+	assert.Equal(t, http.StatusOK, cmdlineResp.StatusCode)
+
+	afterSnap := irckit.CollectProfilingSnapshot()
+	assert.Equal(t, beforeScrapes+2, afterSnap.PprofScrapes)
 }
 
 type syncBuffer struct {

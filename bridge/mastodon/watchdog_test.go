@@ -1072,3 +1072,73 @@ func TestMastodonOnWsErrorLogoutDoesNotDeadlock(t *testing.T) {
 
 	waitMastodonSignal(t, logoutDone, "Logout inside onWsError")
 }
+
+func TestMastodonStreamTransportAPIStatsAndStreamingExclusion(t *testing.T) {
+	apiCalls := 0
+	fakeAPI := &fakeIdleCloserTransport{
+		fn: func(_ *http.Request) (*http.Response, error) {
+			apiCalls++
+
+			switch apiCalls {
+			case 1:
+				time.Sleep(2 * time.Millisecond)
+
+				return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody}, nil
+			case 2:
+				return &http.Response{StatusCode: http.StatusNotFound, Body: http.NoBody}, nil
+			case 3:
+				return &http.Response{StatusCode: http.StatusTooManyRequests, Body: http.NoBody}, nil
+			default:
+				return nil, errors.New("connection reset")
+			}
+		},
+	}
+
+	fakeStream := &fakeIdleCloserTransport{
+		fn: func(_ *http.Request) (*http.Response, error) {
+			return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(http.NoBody)}, nil
+		},
+	}
+
+	rt := &mastodonStreamTransport{api: fakeAPI, stream: fakeStream}
+
+	for range 4 {
+		req := httptest.NewRequest(http.MethodGet, "https://example.social/api/v1/accounts/verify_credentials", nil)
+
+		resp, err := rt.RoundTrip(req)
+		if err == nil && resp != nil {
+			_ = resp.Body.Close()
+		}
+	}
+
+	// Long-lived /api/v1/streaming/ requests must be excluded from REST API stats.
+	streamReq := httptest.NewRequest(http.MethodGet, "https://example.social/api/v1/streaming/user", nil)
+
+	streamResp, err := rt.RoundTrip(streamReq)
+	if err != nil {
+		t.Fatalf("streaming request failed: %v", err)
+	}
+
+	_ = streamResp.Body.Close()
+
+	got := rt.APIStats()
+	if got.Calls != 4 || got.Errors != 3 || got.RateLimits != 1 || got.TotalMs < 1 {
+		t.Fatalf("unexpected APIStats: %+v", got)
+	}
+
+	// Verify Mastodon.GetAPIStats nil guards and delegation.
+	var nilMastodon *Mastodon
+	if st := nilMastodon.GetAPIStats(); st != (bridge.APIStats{}) {
+		t.Fatalf("nil Mastodon.GetAPIStats() = %+v, want zero", st)
+	}
+
+	emptyMastodon := &Mastodon{}
+	if st := emptyMastodon.GetAPIStats(); st != (bridge.APIStats{}) {
+		t.Fatalf("empty Mastodon.GetAPIStats() = %+v, want zero", st)
+	}
+
+	m := &Mastodon{mc: &mastodon.Client{Client: http.Client{Transport: rt}}}
+	if st := m.GetAPIStats(); st != got {
+		t.Fatalf("Mastodon.GetAPIStats() = %+v, want %+v", st, got)
+	}
+}

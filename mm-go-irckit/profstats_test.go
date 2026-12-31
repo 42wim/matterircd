@@ -118,12 +118,14 @@ func TestProfilingStatsCountersAndLiveSnapshot(t *testing.T) {
 	u.recordUsersLoadDuration(br, 2100*time.Millisecond)
 
 	reconnAt := time.Now().Truncate(time.Second)
-	u.recordBridgeReconnect(reconnAt)
+	u.recordBridgeReconnect(reconnAt, 13*time.Second)
+	RecordProfilingScrape()
 
 	snap := CollectProfilingSnapshot()
 
 	assert.Positive(t, snap.PID)
 	assert.False(t, snap.StartedAt.IsZero())
+	assert.Equal(t, int64(1), snap.PprofScrapes)
 	assert.Positive(t, snap.Runtime.Goroutines)
 	assert.Positive(t, snap.Runtime.HeapLiveBytes)
 	assert.Positive(t, snap.Runtime.AllocBytesTotal)
@@ -169,6 +171,8 @@ func TestProfilingStatsCountersAndLiveSnapshot(t *testing.T) {
 	assert.Equal(t, int64(2), mm.IRCCommandsIn)
 	assert.Equal(t, int64(1), mm.IRCPrivmsgsIn)
 	assert.Equal(t, int64(1), mm.Reconnects)
+	assert.Equal(t, int64(13000), mm.ReconnectDownMs)
+	assert.Equal(t, int64(13000), mm.LastReconnectDownMs)
 
 	if mm.LastReconnect == nil {
 		t.Fatal("expected LastReconnect to be set")
@@ -182,6 +186,7 @@ func TestProfilingStatsCountersAndLiveSnapshot(t *testing.T) {
 
 	assert.Equal(t, int64(1250), mm.LastSync.LoginMs)
 	assert.Equal(t, int64(850), mm.LastSync.SyncMs)
+	assert.Equal(t, int64(1), mm.LastSync.SyncCount)
 	assert.Equal(t, int64(2100), mm.LastSync.UsersLoadMs)
 	assert.Equal(t, 15, mm.LastSync.ChannelsTotal)
 	assert.Equal(t, 8, mm.LastSync.ChannelsSynced)
@@ -397,4 +402,164 @@ func TestProfilingStatsUptimeUsesWallClock(t *testing.T) {
 	profStats.startTime = time.Now().UTC().Add(10 * time.Minute)
 	snapFuture := CollectProfilingSnapshot()
 	assert.Zero(t, snapFuture.UptimeSeconds)
+}
+
+type apiStatsTestBridge struct {
+	*profStatsTestBridge
+
+	mu    sync.Mutex
+	stats bridge.APIStats
+}
+
+func (b *apiStatsTestBridge) GetAPIStats() bridge.APIStats {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	return b.stats
+}
+
+func (b *apiStatsTestBridge) setAPIStats(st bridge.APIStats) {
+	b.mu.Lock()
+	b.stats = st
+	b.mu.Unlock()
+}
+
+func TestProfilingStatsAPIStatsAndDetachHandoff(t *testing.T) {
+	resetProfilingStats()
+	t.Cleanup(resetProfilingStats)
+
+	srv := ServerConfig{Name: "api-test"}.Server()
+	u := NewUserBridge(nopNetConn{}, srv, nil, nil)
+	br1 := &apiStatsTestBridge{
+		profStatsTestBridge: &profStatsTestBridge{
+			replayTestBridge: &replayTestBridge{protocol: "mastodon"},
+		},
+		stats: bridge.APIStats{Calls: 5, Errors: 1, RateLimits: 0, TotalMs: 420},
+	}
+
+	u.eventLoopMutex.Lock()
+	u.setBridgeLocked(br1)
+	u.eventLoopMutex.Unlock()
+
+	registerProfSession(u)
+
+	snap1 := CollectProfilingSnapshot()
+	if snap1.Bridges["mastodon"].API == nil {
+		t.Fatal("expected mastodon API stats snapshot")
+	}
+
+	assert.Equal(t, APIStatsSnapshot{Calls: 5, Errors: 1, TotalMs: 420}, *snap1.Bridges["mastodon"].API)
+
+	// Detaching br1 and calling unregisterProfSession must preserve its counters
+	// exactly once without double-counting.
+	br1.setAPIStats(bridge.APIStats{Calls: 8, Errors: 2, RateLimits: 1, TotalMs: 950})
+
+	u.eventLoopMutex.Lock()
+	u.setBridgeLocked(nil)
+	u.eventLoopMutex.Unlock()
+
+	unregisterProfSession(u)
+
+	snapClosed := CollectProfilingSnapshot()
+	if snapClosed.Bridges["mastodon"].API == nil {
+		t.Fatal("expected closed mastodon API stats to persist")
+	}
+
+	assert.Equal(t, APIStatsSnapshot{Calls: 8, Errors: 2, RateLimits: 1, TotalMs: 950}, *snapClosed.Bridges["mastodon"].API)
+
+	// Re-logging in with a fresh bridge accumulates monotonically on top of closed totals.
+	u2 := NewUserBridge(nopNetConn{}, srv, nil, nil)
+	br2 := &apiStatsTestBridge{
+		profStatsTestBridge: &profStatsTestBridge{
+			replayTestBridge: &replayTestBridge{protocol: "mastodon"},
+		},
+		stats: bridge.APIStats{Calls: 3, TotalMs: 250},
+	}
+
+	u2.eventLoopMutex.Lock()
+	u2.setBridgeLocked(br2)
+	u2.eventLoopMutex.Unlock()
+
+	registerProfSession(u2)
+	t.Cleanup(func() { unregisterProfSession(u2) })
+
+	snapReopen := CollectProfilingSnapshot()
+	assert.Equal(t, APIStatsSnapshot{Calls: 11, Errors: 2, RateLimits: 1, TotalMs: 1200}, *snapReopen.Bridges["mastodon"].API)
+}
+
+func TestFormatProfilingSummaryReconnectContextAPIAndPprof(t *testing.T) {
+	t0 := time.Date(2026, 12, 31, 19, 0, 0, 0, time.UTC)
+	t1 := t0.Add(time.Hour)
+
+	prev := ProfilingSnapshot{
+		Timestamp:     t0,
+		UptimeSeconds: 3600,
+		PprofScrapes:  2,
+		Clients:       3,
+		Bridges: map[string]BridgeStatsSnapshot{
+			"signal": {
+				Sessions: 1,
+				LastSync: &SyncStatsSnapshot{SyncMs: 15, SyncCount: 1},
+				Live:     LiveStateSnapshot{BridgeUsers: 43, Channels: 4},
+			},
+			"mastodon": {
+				Sessions: 1,
+				API:      &APIStatsSnapshot{Calls: 10, Errors: 1, TotalMs: 1000},
+				Live:     LiveStateSnapshot{BridgeUsers: 0, Channels: 3},
+			},
+			"mattermost": {
+				Sessions: 1,
+				LastSync: &SyncStatsSnapshot{SyncMs: 9120, SyncCount: 1},
+				Live:     LiveStateSnapshot{BridgeUsers: 1731, Channels: 121},
+			},
+		},
+	}
+
+	cur := ProfilingSnapshot{
+		Timestamp:     t1,
+		UptimeSeconds: 7200,
+		PprofScrapes:  9,
+		Clients:       3,
+		Bridges: map[string]BridgeStatsSnapshot{
+			"signal": {
+				Sessions:            1,
+				Reconnects:          1,
+				ReconnectDownMs:     13000,
+				LastReconnectDownMs: 13000,
+				LastSync:            &SyncStatsSnapshot{SyncMs: 20, SyncCount: 2},
+				API:                 &APIStatsSnapshot{Calls: 4, Errors: 1, RateLimits: 1, TotalMs: 3800},
+				Live:                LiveStateSnapshot{BridgeUsers: 43, Channels: 4},
+			},
+			"mastodon": {
+				Sessions: 1,
+				API:      &APIStatsSnapshot{Calls: 15, Errors: 1, TotalMs: 1450},
+				Live:     LiveStateSnapshot{BridgeUsers: 0, Channels: 3},
+			},
+			"mattermost": {
+				Sessions:            1,
+				Reconnects:          1,
+				ReconnectDownMs:     12000,
+				LastReconnectDownMs: 12000,
+				// SyncCount unchanged: must not display stale initial login sync time.
+				LastSync: &SyncStatsSnapshot{SyncMs: 9120, SyncCount: 1},
+				Live:     LiveStateSnapshot{BridgeUsers: 1731, Channels: 121},
+			},
+		},
+	}
+
+	out := FormatProfilingSummary(prev, cur)
+
+	assert.Contains(t, out, "pprof=+7")
+	assert.Contains(t, out, "  signal: events=+0 irc_tx=+0 irc_rx=+0 reconn=+1 (down=13s, sync=20ms) api=+4 (3.8s) err=+1 429=+1 users=43 ch=4")
+	// API-only activity must surface instead of hiding behind "idle".
+	assert.Contains(t, out, "  mastodon: events=+0 irc_tx=+0 irc_rx=+0 api=+5 (450ms) users=0 ch=3")
+	assert.Contains(t, out, "  mattermost: events=+0 irc_tx=+0 irc_rx=+0 reconn=+1 (down=12s) users=1731 ch=121")
+	assert.NotContains(t, out, "9.1s")
+
+	assert.Equal(t, "0ms", formatProfDurationMs(-5))
+	assert.Equal(t, "20ms", formatProfDurationMs(20))
+	assert.Equal(t, "1s", formatProfDurationMs(1000))
+	assert.Equal(t, "1.2s", formatProfDurationMs(1250))
+	assert.Equal(t, "13s", formatProfDurationMs(13000))
+	assert.Equal(t, "2m5s", formatProfDurationMs(125000))
 }

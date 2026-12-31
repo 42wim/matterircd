@@ -450,6 +450,28 @@ func (m *Mastodon) GetUserCount() int {
 	return 0
 }
 
+// GetAPIStats returns cumulative outbound REST API call statistics for Mastodon,
+// excluding long-lived /api/v1/streaming/ requests.
+func (m *Mastodon) GetAPIStats() bridge.APIStats {
+	if m == nil {
+		return bridge.APIStats{}
+	}
+
+	m.RLock()
+	mc := m.mc
+	m.RUnlock()
+
+	if mc == nil {
+		return bridge.APIStats{}
+	}
+
+	if rt, ok := mc.Transport.(*mastodonStreamTransport); ok {
+		return rt.APIStats()
+	}
+
+	return bridge.APIStats{}
+}
+
 func (m *Mastodon) GetMe() *bridge.UserInfo {
 	m.RLock()
 	me := m.me

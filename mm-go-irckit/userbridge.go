@@ -6202,12 +6202,11 @@ func (u *User) prefixContextFor(br bridge.Bridger, channelID, messageID, parentI
 func (u *User) setBridgeLocked(br bridge.Bridger) {
 	u.br = br
 	u.resetFilteredMsgIDs()
+	u.swapActiveBridge(br)
 
 	if br == nil {
-		u.activeBridge.Store(nil)
 		u.protoStats.Store(nil)
 	} else {
-		u.activeBridge.Store(&br)
 		u.protoStats.Store(profStats.protocol(br.Protocol()))
 	}
 }
@@ -8359,7 +8358,7 @@ func (u *User) completeBridgeReconnect(fromSync, fromEvent bool) (bool, bool, bo
 	u.reconnectEventConsumed = fromSync
 	u.connMu.Unlock()
 
-	u.recordBridgeReconnect(now)
+	u.recordBridgeReconnect(now, downtime)
 	u.sendServerNotice(formatReconnectNotice(protoName, prevUptime, downtime))
 	u.refreshOwnStatus(u.sessionContext(), !withinGrace)
 
