@@ -6110,9 +6110,7 @@ func WrapMessage(msg string, maxLen int, hardLineSplit ...bool) string {
 				linePrefix, prefixEnd = getWrapPrefix(msg[i:])
 				prefixEnd += i
 
-				const maxHardSplitTokenBytes = 21 // \x1a + \x04RRGGBB,RRGGBB + \x02\x02 + 4-byte UTF-8 rune
-				if enableHardLineSplit && (len(linePrefix) >= maxLen ||
-					(maxLen > maxHardSplitTokenBytes && len(linePrefix) > min(maxLen/2, maxLen-maxHardSplitTokenBytes))) {
+				if enableHardLineSplit && shouldDropHardSplitPrefix(linePrefix, msg[i:], maxLen) {
 					linePrefix = ""
 				}
 			}
@@ -6185,6 +6183,31 @@ func WrapMessage(msg string, maxLen int, hardLineSplit ...bool) string {
 	return b.String()
 }
 
+func shouldDropHardSplitPrefix(linePrefix, msg string, maxLen int) bool {
+	if linePrefix == "" {
+		return false
+	}
+
+	if len(linePrefix) >= maxLen {
+		return true
+	}
+
+	const (
+		maxHardSplitHexTokenBytes  = 21 // \x1a + \x04RRGGBB,RRGGBB + \x02\x02 + 4-byte UTF-8 rune
+		maxHardSplitMIRCTokenBytes = 13 // \x1a + \x03NN,MM + \x02\x02 + 4-byte UTF-8 rune
+		maxHardSplitRuneBytes      = 4  // 4-byte UTF-8 rune
+	)
+
+	switch {
+	case strings.IndexByte(msg, '\x04') >= 0:
+		return len(linePrefix) > min(maxLen/2, maxLen-maxHardSplitHexTokenBytes)
+	case strings.IndexByte(msg, '\x03') >= 0:
+		return len(linePrefix) > min(maxLen/2, maxLen-maxHardSplitMIRCTokenBytes)
+	default:
+		return maxLen > 7 && len(linePrefix) > min(maxLen/2, maxLen-maxHardSplitRuneBytes)
+	}
+}
+
 func openingColorCovering(msg string, minSplit, splitPos int) int {
 	scanStart := max(minSplit, splitPos-14)
 	for k := splitPos - 1; k >= scanStart; k-- {
@@ -6209,6 +6232,10 @@ func openingColorCovering(msg string, minSplit, splitPos int) int {
 	return -1
 }
 
+func hasBoldGuardAt(msg string, pos, wordEnd int) bool {
+	return pos+1 < wordEnd && msg[pos] == '\x02' && msg[pos+1] == '\x02'
+}
+
 func skipHardSplitColorToken(msg string, pos, wordEnd int) int {
 	if msg[pos] == '\x03' {
 		pos = skipIRCColorDigits(msg, pos+1)
@@ -6216,7 +6243,7 @@ func skipHardSplitColorToken(msg string, pos, wordEnd int) int {
 		pos = skipIRCHexDigits(msg, pos+1)
 	}
 
-	if pos+1 < wordEnd && msg[pos] == '\x02' && msg[pos+1] == '\x02' {
+	if hasBoldGuardAt(msg, pos, wordEnd) {
 		pos += 2
 	}
 
@@ -6238,12 +6265,12 @@ func advanceOneHardSplitToken(msg string, pos, wordEnd int) int {
 	if msg[pos] == '\x03' || msg[pos] == '\x04' {
 		pos = skipHardSplitColorToken(msg, pos, wordEnd)
 
-		// Stop before another color/sentinel token so repeated control codes stay
+		// Stop before another color/sentinel token or bold guard so repeated control codes stay
 		// segmented; otherwise include one following rune to avoid an empty color line.
-		if pos >= wordEnd || isHardSplitControlByte(msg[pos]) {
+		if pos >= wordEnd || isHardSplitControlByte(msg[pos]) || hasBoldGuardAt(msg, pos, wordEnd) {
 			return pos
 		}
-	} else if pos+1 < wordEnd && msg[pos] == '\x02' && msg[pos+1] == '\x02' {
+	} else if hasBoldGuardAt(msg, pos, wordEnd) {
 		return pos + 2
 	}
 

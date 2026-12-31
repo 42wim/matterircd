@@ -7196,7 +7196,7 @@ func (u *User) clearChannelStateFor(br bridge.Bridger, channelID string) {
 		return
 	}
 
-	if cur := u.currentBridge(); br != nil && cur != nil && cur != br {
+	if cur := u.currentBridge(); cur != nil && cur != br {
 		return
 	}
 

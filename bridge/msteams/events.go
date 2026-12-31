@@ -87,6 +87,9 @@ func (m *MSTeams) dispatchClientMessage(msg *msteamsclient.Message) {
 }
 
 func (m *MSTeams) handleConnected() {
+	m.startupMu.Lock()
+	defer m.startupMu.Unlock()
+
 	if !m.isSessionActive() {
 		m.connected.Store(false)
 

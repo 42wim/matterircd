@@ -3223,6 +3223,7 @@ func TestHardSplitWrapWordRepeatedControlCodesAndBoldGuard(t *testing.T) {
 		maxLines int
 	}{
 		{name: "repeated opening colors", in: strings.Repeat("\x0314", 500) + "a", maxLines: 5},
+		{name: "leading char + repeated opening colors", in: "x" + strings.Repeat("\x0314", 500) + "a", maxLines: 6},
 		{name: "repeated start sentinels", in: strings.Repeat(ReplyContextStartMarker, 5000) + "a", maxLines: 15},
 	} {
 		lines := strings.Split(WrapMessage(tc.in, 460, true), "\n")
@@ -3237,9 +3238,22 @@ func TestHardSplitWrapWordRepeatedControlCodesAndBoldGuard(t *testing.T) {
 		}
 	}
 
-	// Standalone \x02\x02 guard at chunkLimit == 1 must stay paired rather than splitting into unbalanced bold toggles.
+	// Standalone \x02\x02 guard at chunkLimit == 1 and double \x02\x02 after a color code must stay paired.
 	if gotBoldGuard := WrapMessage("\x02\x02a", 1, true); gotBoldGuard != "\x02\x02\na" {
 		t.Fatalf("chunkLimit=1 split standalone bold guard: %q", gotBoldGuard)
+	}
+
+	for line := range strings.SplitSeq(WrapMessage("\x0314\x02\x02\x02\x02aaaaaa", 6, true), "\n") {
+		if strings.Count(line, "\x02")%2 != 0 {
+			t.Fatalf("unbalanced bold guard after color code: %q", line)
+		}
+	}
+
+	// Plain-text wide prefix at maxLen == 21 drops oversized prefix so multi-byte runes stay within maxLen.
+	for line := range strings.SplitSeq(WrapMessage("| "+strings.Repeat(" ", 18)+"😀b", 21, true), "\n") {
+		if len(line) > 21 {
+			t.Fatalf("plain-text wide prefix exceeded maxLen=21: len=%d (%q)", len(line), line)
+		}
 	}
 }
 

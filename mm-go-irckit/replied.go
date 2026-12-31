@@ -375,7 +375,7 @@ func (u *User) repliedChannelLabelFor(ctx context.Context, br bridge.Bridger, ch
 	return channelID
 }
 
-func (u *User) resolveRepliedID(channelID, raw string) (string, error) {
+func (u *User) resolveRepliedIDFor(br bridge.Bridger, channelID, raw string) (string, error) {
 	id := strings.TrimPrefix(raw, "@@")
 
 	resolved, err := u.resolveShortID(channelID, id)
@@ -387,7 +387,7 @@ func (u *User) resolveRepliedID(channelID, raw string) (string, error) {
 		return resolved, nil
 	}
 
-	if br := u.currentBridge(); br != nil {
+	if br != nil {
 		if norm := br.NormalizePostID(id); norm != "" {
 			return norm, nil
 		}
@@ -490,6 +490,10 @@ func (u *User) resolveRepliedChannelArg(toUser *User, channelArg string) (string
 }
 
 func (u *User) resolveRepliedChannelArgFor(br bridge.Bridger, toUser *User, channelArg string) (string, bool) {
+	if br == nil {
+		return "", false
+	}
+
 	if ch, ok := u.Srv.HasChannel(channelArg); ok {
 		return ch.ID(), true
 	}
@@ -504,10 +508,6 @@ func (u *User) resolveRepliedChannelArgFor(br bridge.Bridger, toUser *User, chan
 		if strings.EqualFold(ch.String(), channelArg) {
 			return ch.ID(), true
 		}
-	}
-
-	if br == nil {
-		return "", false
 	}
 
 	ctx := u.sessionContext()
@@ -587,7 +587,7 @@ func (u *User) repliedClear(toUser *User, args []string) {
 	u.MsgUser(toUser, fmt.Sprintf("cleared %d replied thread(s)", removed))
 }
 
-func (u *User) resolveRepliedTargets(targetChID string, rawIDs []string) (map[string][]string, error) {
+func (u *User) resolveRepliedTargetsFor(br bridge.Bridger, targetChID string, rawIDs []string) (map[string][]string, error) {
 	u.repliedMu.Lock()
 
 	chIDs := make([]string, 0, len(u.repliedThreads))
@@ -605,7 +605,7 @@ func (u *User) resolveRepliedTargets(targetChID string, rawIDs []string) (map[st
 		targets := make([]string, len(rawIDs))
 
 		for i, r := range rawIDs {
-			resolved, err := u.resolveRepliedID(chID, r)
+			resolved, err := u.resolveRepliedIDFor(br, chID, r)
 			if err != nil {
 				return nil, err
 			}
@@ -653,7 +653,7 @@ func (u *User) removeRepliedThreadsFor(br bridge.Bridger, targetChID string, raw
 		return u.removeRepliedChannel(br, targetChID), nil
 	}
 
-	resolvedByChannel, err := u.resolveRepliedTargets(targetChID, rawIDs)
+	resolvedByChannel, err := u.resolveRepliedTargetsFor(br, targetChID, rawIDs)
 	if err != nil {
 		return 0, err
 	}

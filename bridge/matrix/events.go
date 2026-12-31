@@ -341,27 +341,30 @@ func (m *Matrix) fetchEventWithBody(ctx context.Context, roomID id.RoomID, event
 // fetchText looks up the full text of a message for pin notifications and seeds the
 // short-text cache if absent. It returns an empty string if the lookup fails or the
 // event cannot be decrypted, so callers can fall back to the cached summary.
-func (m *Matrix) fetchText(roomID id.RoomID, eventID id.EventID, logExcluded bool) string {
+func (m *Matrix) fetchText(roomID id.RoomID, eventID id.EventID, logExcluded bool) (string, bool) {
 	if m.mc == nil || !m.allowPinFetch() {
-		return ""
+		return "", false
 	}
 
 	ctx, cancel := context.WithTimeout(m.ctx, fetchTextTimeout)
 	defer cancel()
 
 	// Undecryptable events leave no plaintext body to show.
-	_, body, err := m.fetchEventWithBody(ctx, roomID, eventID)
+	resp, body, err := m.fetchEventWithBody(ctx, roomID, eventID)
 	if err != nil {
 		if !logExcluded {
 			logger.Debugf("Unable to get post %s for pin: %s", eventID, err)
 		}
 
-		return ""
+		return "", false
 	}
 
-	m.cacheTextIfAbsent(eventID, body)
+	redacted := resp != nil && resp.Unsigned.RedactedBecause != nil
+	if !redacted {
+		m.cacheTextIfAbsent(eventID, body)
+	}
 
-	return body
+	return body, redacted
 }
 
 // OnPin implements matrixclient.PinHandler.
@@ -377,10 +380,10 @@ func (m *Matrix) handlePin(p *matrixclient.PinChange, direct bool, peer id.UserI
 
 	logExcluded := m.shouldSuppressRoomDebug(p.Sender, ghost, direct, p.RoomID)
 
-	text := m.fetchText(p.RoomID, p.EventID, logExcluded)
+	text, redacted := m.fetchText(p.RoomID, p.EventID, logExcluded)
 	rawText := text
 
-	if text == "" {
+	if text == "" && !redacted {
 		cached, _ := m.msgTextCache.Get(p.EventID)
 		rawText = cached
 		text = m.cachedSummary(cached)

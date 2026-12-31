@@ -2002,6 +2002,19 @@ func TestMatrixRedactionInvalidatesLatestEditID(t *testing.T) {
 
 	assert.NotContains(t, parentReply, "own edited secret")
 
+	// handlePin must also skip msgTextCache fallback when fetchEventWithBody sees unsigned.redacted_because.
+	m.handlePin(&matrixclient.PinChange{
+		RoomID:  roomA,
+		EventID: ownID,
+		Sender:  "@alice:example.org",
+		Pinned:  true,
+	}, false, "")
+
+	pinEv := <-evCh
+	pinCM, ok := pinEv.Data.(*bridge.ChannelMessageEvent)
+	assert.True(t, ok)
+	assert.NotContains(t, pinCM.Text, "own edited secret")
+
 	// When the own-deletion redaction echo arrives, handleRedaction emits the summary and evicts msgTextCache.
 	m.handleRedaction(&matrixclient.Redaction{
 		RoomID:   roomA,
@@ -2016,4 +2029,28 @@ func TestMatrixRedactionInvalidatesLatestEditID(t *testing.T) {
 
 	_, hasOwnTextAfterEcho := m.msgTextCache.Get(ownID)
 	assert.False(t, hasOwnTextAfterEcho)
+
+	// 3. When DisableShowOwnModified is true, deletePost immediately evicts msgTextCache.
+	cfgPath := filepath.Join(t.TempDir(), "matrix-disable-own.toml")
+
+	err = os.WriteFile(cfgPath, []byte("[matrix]\nDisableShowOwnModified = true\n"), 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	disableOwnCfg, err := config.Load(cfgPath, pflag.NewFlagSet("test-matrix-disable-own-del", pflag.ContinueOnError))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	m.cfg = disableOwnCfg
+	m.cacheText(ownID, "own hidden secret")
+
+	err = m.ModifyPost(t.Context(), ownID.String(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	_, hasOwnTextWhenDisabled := m.msgTextCache.Get(ownID)
+	assert.False(t, hasOwnTextWhenDisabled)
 }

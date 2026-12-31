@@ -870,7 +870,10 @@ func TestWrapWireLineHexBudgetAndColoredBlockquote(t *testing.T) {
 		{name: "repeated bare resets", input: "\x0304" + strings.Repeat("\x03", 600) + "a", limit: 12},
 		{name: "hex wide prefix under 32 wrapLimit", input: "| " + strings.Repeat(" ", 28) + "\x040088ff,112233😀b\x04", limit: 46},
 		{name: "hex wide prefix at 32 wrapLimit", input: "| " + strings.Repeat(" ", 14) + "\x040088ff,112233a\x040088ff,112233😀b\x04", limit: 47},
+		{name: "hex wide prefix at 21 wrapLimit", input: "| " + strings.Repeat(" ", 18) + "\x040088ff,112233😀b\x04", limit: 36},
+		{name: "hex wide prefix at 20 wrapLimit", input: "| " + strings.Repeat(" ", 17) + "a\x040088ff,112233😀b\x04", limit: 35},
 		{name: "mIRC wide prefix under 32 wrapLimit", input: "| " + strings.Repeat(" ", 28) + "\x0300,14😀b\x03", limit: 40},
+		{name: "mIRC wide prefix at 21 wrapLimit", input: "| " + strings.Repeat(" ", 18) + "\x0300,14😀b\x03", limit: 30},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			wrapped := wrapWireLine(tc.input, tc.limit, true)
@@ -890,6 +893,7 @@ func TestWrapWireLineHexBudgetAndColoredBlockquote(t *testing.T) {
 	}{
 		{input: "aaaaa\x0314\x02\x02,599999\x03", limit: 18},
 		{input: "\x0304a\x02\x02b", limit: 10},
+		{input: "\x0314\x02\x02\x02\x02aaaaaa", limit: 15},
 	} {
 		guardWrapped := wrapWireLine(tc.input, tc.limit, true)
 		for l := range strings.SplitSeq(guardWrapped, "\n") {

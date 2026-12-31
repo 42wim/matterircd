@@ -3289,7 +3289,11 @@ func TestMSTeamsStartupAuthExpiredAtomicityAndStaleConnectedGuard(t *testing.T) 
 	assert.False(t, m.connected.Load())
 
 	// 2. Auth expiry firing while finalizeStartup is waiting on startupMu (after passing
-	// the pre-lock authExpired check) must abort startup under startupMu and return ErrAuthExpired.
+	// rebuildNames and the pre-lock authExpired check) must abort startup under startupMu.
+	const syncMarkerMRI = "8:orgid:sync-marker"
+
+	mc.CacheUser(&msteamsclient.User{MRI: syncMarkerMRI, DisplayName: "Sync Marker"})
+
 	m.startupMu.Lock()
 
 	type finalizeRes struct {
@@ -3305,8 +3309,11 @@ func TestMSTeamsStartupAuthExpiredAtomicityAndStaleConnectedGuard(t *testing.T) 
 		resCh <- finalizeRes{br: br, client: client, err: err}
 	}()
 
-	// Wait briefly so finalizeStartup passes the pre-lock check and blocks on startupMu.
-	time.Sleep(20 * time.Millisecond)
+	// Wait deterministically for finalizeStartup to complete rebuildNames() and reach startupMu.Lock().
+	assert.Eventually(t, func() bool {
+		return m.nickForMRI(syncMarkerMRI) != ""
+	}, time.Second, time.Millisecond, "finalizeStartup did not reach rebuildNames")
+	time.Sleep(10 * time.Millisecond)
 
 	wrapped := m.recordAuthExpired(msteamsclient.ErrAuthExpired)
 	assert.True(t, m.authExpired.Load())

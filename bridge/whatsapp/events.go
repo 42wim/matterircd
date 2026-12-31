@@ -540,14 +540,74 @@ func (w *WhatsApp) registerPostAttachments(
 	eventType, msgID string,
 	atts []whatsappclient.Attachment,
 	expiresAt time.Time,
-) ([]*bridge.File, []whatsappclient.Attachment, bool) {
-	if w.shouldRegisterPostAttachments(eventType, msgID, atts) {
-		files, fallback := w.registerAttachments(msgID, atts, expiresAt)
-
-		return files, fallback, false
+) ([]*bridge.File, []whatsappclient.Attachment) {
+	if !w.shouldRegisterPostAttachments(eventType, msgID, atts) {
+		return nil, nil
 	}
 
-	return nil, nil, eventType == eventPostEdited && len(atts) > 0
+	return w.registerAttachments(msgID, atts, expiresAt)
+}
+
+func (w *WhatsApp) buildHistoryChatEvent(
+	post *whatsappclient.ChatMessage,
+	sender *bridge.UserInfo,
+	msgID, parentID, eventType string,
+	createAt int64,
+) *bridge.Event {
+	if post.IsGroup {
+		return &bridge.Event{
+			Type: eventChannelMessage,
+			Data: &bridge.ChannelMessageEvent{
+				ChannelID:   post.ConvID,
+				Sender:      sender,
+				ChannelType: "G",
+				MessageID:   msgID,
+				ParentID:    parentID,
+				Event:       eventType,
+				CreateAt:    createAt,
+			},
+		}
+	}
+
+	receiver := w.GetMe()
+	if sender.Me && !post.IsSelfNote {
+		receiver = w.GetUser(w.ctx, post.ConvID)
+	}
+
+	return &bridge.Event{
+		Type: eventDirectMessage,
+		Data: &bridge.DirectMessageEvent{
+			ChannelID: post.ConvID,
+			Sender:    sender,
+			Receiver:  receiver,
+			MessageID: msgID,
+			ParentID:  parentID,
+			Event:     eventType,
+			CreateAt:  createAt,
+		},
+	}
+}
+
+func (w *WhatsApp) updateHistoryForEmptyEdit(
+	post *whatsappclient.ChatMessage,
+	sender *bridge.UserInfo,
+	msgID, waID string,
+	createAt int64,
+	expiresAt time.Time,
+) {
+	parentID := w.resolveChatPostParentID(post, eventPostEdited, msgID)
+	historyEv := w.buildHistoryChatEvent(post, sender, msgID, parentID, eventPostEdited, createAt)
+	w.recordHistory(post.ConvID, eventPostEdited, historyEntry{
+		event:     cloneBridgeEvent(historyEv),
+		msgID:     msgID,
+		waMsgID:   waID,
+		parentID:  parentID,
+		text:      w.formatAttachmentsText(post.Attachments),
+		authorJID: post.SenderJID,
+		isGroup:   post.IsGroup,
+		createAt:  createAt,
+		expiresAt: expiresAt,
+	})
 }
 
 func (w *WhatsApp) emitChatPost(post *whatsappclient.ChatMessage, eventType string, suppressLive bool) {
@@ -568,12 +628,13 @@ func (w *WhatsApp) emitChatPost(post *whatsappclient.ChatMessage, eventType stri
 
 	createAt := normalizeTimestampMillis(post.Timestamp)
 	expiresAt := w.clampedMessageExpiry(eventType, post.ConvID, msgID, createAt, post.ExpiresInSeconds)
-	files, fallback, skippedStubAttachment := w.registerPostAttachments(eventType, msgID, post.Attachments, expiresAt)
+	files, fallback := w.registerPostAttachments(eventType, msgID, post.Attachments, expiresAt)
 
 	rawText := w.composePostTextWithAttachments(post, fallback)
 	if rawText == "" && len(files) == 0 {
-		if skippedStubAttachment {
+		if eventType == eventPostEdited {
 			w.updatePostCachesForEvent(post, eventType, msgID, waID, post.SenderJID, rawText, expiresAt)
+			w.updateHistoryForEmptyEdit(post, sender, msgID, waID, createAt, expiresAt)
 		}
 
 		return
@@ -645,6 +706,34 @@ func minExpiry(a, b time.Time) time.Time {
 	}
 }
 
+func (w *WhatsApp) updateLastSentCacheOnEdit(post *whatsappclient.ChatMessage, msgID, text string, expiresAt time.Time) {
+	if w.msgLastSentCache == nil {
+		return
+	}
+
+	prev, ok := w.msgLastSentCache.Peek(msgID)
+	if !ok {
+		return
+	}
+
+	formatted := formatLastSentText(text)
+	if formatted == "" {
+		formatted = formatLastSentText(w.formatAttachmentsText(post.Attachments))
+	}
+
+	clampedExp := minExpiry(prev.expiresAt, expiresAt)
+	if formatted == "" || (!clampedExp.IsZero() && !clampedExp.After(time.Now())) {
+		w.msgLastSentCache.Remove(msgID)
+
+		return
+	}
+
+	w.msgLastSentCache.Add(msgID, lastSentEntry{
+		text:      formatted,
+		expiresAt: clampedExp,
+	})
+}
+
 func (w *WhatsApp) updatePostCachesForEvent(
 	post *whatsappclient.ChatMessage,
 	eventType, msgID, waID, authorJID, text string,
@@ -669,26 +758,25 @@ func (w *WhatsApp) updatePostCachesForEvent(
 			expiresAt = minExpiry(existing.expiresAt, expiresAt)
 		}
 
-		w.msgMetaCache.Add(msgID, msgMeta{
-			convID:    post.ConvID,
-			waMsgID:   waID,
-			authorJID: authorJID,
-			isGroup:   post.IsGroup,
-			expiresAt: expiresAt,
-		})
+		if !expiresAt.IsZero() && !expiresAt.After(time.Now()) {
+			w.msgMetaCache.Remove(msgID)
+		} else {
+			w.msgMetaCache.Add(msgID, msgMeta{
+				convID:    post.ConvID,
+				waMsgID:   waID,
+				authorJID: authorJID,
+				isGroup:   post.IsGroup,
+				expiresAt: expiresAt,
+			})
+		}
 	}
 
 	if !expiresAt.IsZero() {
 		w.attachmentStore().SetExpiry(msgID, expiresAt)
 	}
 
-	if eventType == eventPostEdited && w.msgLastSentCache != nil {
-		if prev, ok := w.msgLastSentCache.Peek(msgID); ok {
-			w.msgLastSentCache.Add(msgID, lastSentEntry{
-				text:      formatLastSentText(text),
-				expiresAt: minExpiry(prev.expiresAt, expiresAt),
-			})
-		}
+	if eventType == eventPostEdited {
+		w.updateLastSentCacheOnEdit(post, msgID, text, expiresAt)
 	}
 }
 

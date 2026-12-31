@@ -2915,8 +2915,12 @@ func TestSlackRunOnConnectLoopCapturesGenerationBeforeRefresh(t *testing.T) {
 			close(releaseRefresh)
 			<-loopDone
 
-			// Wait briefly to ensure no stale deferred retry from Reconnect #1 adopted the new generation.
+			// Wait to ensure no stale deferred retry from Reconnect #1 adopted the new generation.
 			s.wg.Wait()
+			s.onConnectMu.Lock()
+			retryCancel := s.reconnectRetryCancel
+			s.onConnectMu.Unlock()
+			assert.Nil(t, retryCancel)
 			assert.Zero(t, onConnectCalls.Load())
 		})
 	}

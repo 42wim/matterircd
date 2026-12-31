@@ -695,12 +695,13 @@ func TestRepliedThreadsBridgeSwitchAndEmptyLoadIsolation(t *testing.T) {
 	assert.Equal(t, 0, removedStale)
 
 	u.clearChannelStateFor(brA, "!room:example.org")
-	assert.True(t, u.isRepliedThread("!room:example.org", "$root-b2"), "stale brA clearChannelStateFor must not remove brB replied threads")
+	u.clearChannelStateFor(nil, "!room:example.org")
+	assert.True(t, u.isRepliedThread("!room:example.org", "$root-b2"), "stale brA/nil clearChannelStateFor must not remove brB replied threads")
 
 	u.msgLastMutex.RLock()
 	lastMsgB := u.msgLast["!room:example.org"]
 	u.msgLastMutex.RUnlock()
-	assert.Equal(t, "$msg-b", lastMsgB[0], "stale brA clearChannelStateFor must not clear brB msgLast")
+	assert.Equal(t, "$msg-b", lastMsgB[0], "stale brA/nil clearChannelStateFor must not clear brB msgLast")
 }
 
 // #9: applyGhostUpdate must preserve existing Username and Roles when an incoming
