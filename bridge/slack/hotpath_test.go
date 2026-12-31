@@ -2639,7 +2639,7 @@ func TestSlackGetChannelIDAllowsDPrefixedChannelNames(t *testing.T) {
 			_, _ = w.Write([]byte(`{"ok":true,"channels":[` +
 				`{"id":"C_DESIGN","name":"design2026","is_channel":true,"is_member":true},` +
 				`{"id":"C_DEVOPS","name":"devops123","is_channel":true,"is_member":true},` +
-				`{"id":"C_UNJOINED","name":"data2026","is_channel":true,"is_member":false}` +
+				`{"id":"C_UNJOINED","name":"data20260","is_channel":true,"is_member":false}` +
 				`]}`))
 		default:
 			_, _ = w.Write([]byte(`{"ok":true}`))
@@ -2667,7 +2667,7 @@ func TestSlackGetChannelIDAllowsDPrefixedChannelNames(t *testing.T) {
 
 	assert.Equal(t, "C_DESIGN", s.GetChannelID(t.Context(), "#design2026", ""))
 	assert.Equal(t, "C_DEVOPS", s.GetChannelID(t.Context(), "#devops123", ""))
-	assert.Equal(t, "C_UNJOINED", s.GetChannelID(t.Context(), "#data2026", ""))
+	assert.Equal(t, "C_UNJOINED", s.GetChannelID(t.Context(), "#data20260", ""))
 	assert.Empty(t, s.GetChannelID(t.Context(), "#D12345678", ""))
 }
 

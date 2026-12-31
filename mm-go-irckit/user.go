@@ -2175,10 +2175,15 @@ func unwrapIncomingCommand(msg *irc.Message) (string, []string) {
 	return strings.ToUpper(msg.Command), msg.Params
 }
 
+var loginTokenReplacer = strings.NewReplacer("\"", "", "'", "", "\\", "")
+
 func isLoginToken(s string) bool {
 	cleaned := utils.StripIRCFormatting(s)
-	trimmed := strings.Trim(strings.TrimSpace(cleaned), `"'`)
-	trimmed = strings.ReplaceAll(trimmed, `\`, "")
+	trimmed := strings.TrimSpace(cleaned)
+
+	if strings.ContainsAny(trimmed, "\"'\\") {
+		trimmed = loginTokenReplacer.Replace(trimmed)
+	}
 
 	return strings.EqualFold(trimmed, serviceCmdLogin)
 }

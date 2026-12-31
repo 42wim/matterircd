@@ -104,11 +104,13 @@ func (m *MSTeams) handleConnected() {
 }
 
 func (m *MSTeams) handleDisconnected(err error) {
+	m.startupMu.Lock()
 	if errors.Is(err, msteamsclient.ErrAuthExpired) {
 		_ = m.recordAuthExpired(err)
-	} else if m.mc == nil || !m.mc.WsConnected() {
+	} else if m.mc == nil || !m.isClientWsConnected() {
 		m.connected.Store(false)
 	}
+	m.startupMu.Unlock()
 
 	if logger != nil {
 		logger.Debugf("Trouter disconnected: %v", err)

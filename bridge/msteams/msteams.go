@@ -374,7 +374,7 @@ func (m *MSTeams) handleWsConnect(onWsConnect func()) {
 		return
 	}
 
-	if onWsConnect != nil && m.isSessionActive() {
+	if onWsConnect != nil && m.isSessionActive() && m.isClientWsConnected() {
 		onWsConnect()
 	}
 }
@@ -434,7 +434,7 @@ func (m *MSTeams) prepareWsConnect() bool {
 
 	// Skip redundant startup member/name fan-out on the first Trouter connect right after New().
 	if skipInitial {
-		return m.isSessionActive()
+		return m.isSessionActive() && m.isClientWsConnected()
 	}
 
 	m.resolveConversationMembers(m.ctx)
@@ -444,7 +444,7 @@ func (m *MSTeams) prepareWsConnect() bool {
 	m.emitRenamedChannels(diff.renamed, "")
 	m.emitUpdatedUsers(diff.changedUsers)
 
-	return m.isSessionActive()
+	return m.isSessionActive() && m.isClientWsConnected()
 }
 
 func (m *MSTeams) handleWsDisconnect(err error, onWsDisconnect func(error)) {

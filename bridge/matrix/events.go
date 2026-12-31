@@ -339,8 +339,9 @@ func (m *Matrix) fetchEventWithBody(ctx context.Context, roomID id.RoomID, event
 }
 
 // fetchText looks up the full text of a message for pin notifications and seeds the
-// short-text cache if absent. It returns an empty string if the lookup fails or the
-// event cannot be decrypted, so callers can fall back to the cached summary.
+// short-text cache if absent. It returns ("", false) when the lookup fails or the
+// event cannot be decrypted (allowing callers to fall back to the cached summary),
+// and ("", true) when the event is redacted so callers suppress cache fallback.
 func (m *Matrix) fetchText(roomID id.RoomID, eventID id.EventID, logExcluded bool) (string, bool) {
 	if m.mc == nil || !m.allowPinFetch() {
 		return "", false

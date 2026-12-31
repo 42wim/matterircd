@@ -3134,6 +3134,11 @@ func TestPropagateIRCColorAcrossLines(t *testing.T) {
 		t.Errorf("spaceless restored colored blockquote wrap = %q", wrappedSpacelessRestored)
 	}
 
+	// Bold-only bar prefix (\x02|) is not an unclosed bar color and keeps its prefix before colored content.
+	if gotBoldBQ := WrapMessage("\x02| \x0312link\x03 alpha beta gamma\x02", 24, false); gotBoldBQ != "\x02| \x0312link\x03 alpha beta\n\x02| gamma\x02" {
+		t.Errorf("bold-only blockquote wrap = %q", gotBoldBQ)
+	}
+
 	uncoloredBQ := WrapMessage("| \x0312link\x03 alpha beta gamma", 20, false)
 	if uncoloredBQ != "| \x0312link\x03 alpha\n| beta gamma" {
 		t.Errorf("uncolored blockquote wrap = %q", uncoloredBQ)
@@ -3254,6 +3259,11 @@ func TestHardSplitWrapWordRepeatedControlCodesAndBoldGuard(t *testing.T) {
 		if len(line) > 21 {
 			t.Fatalf("plain-text wide prefix exceeded maxLen=21: len=%d (%q)", len(line), line)
 		}
+	}
+
+	// A hex color code on a later line must not force line 1's plain-text blockquote prefix to be dropped.
+	if gotCrossLine := WrapMessage("| alpha beta gamma delta\n\x040088ffred\x04", 22, true); gotCrossLine != "| alpha beta gamma\n| delta\n\x040088ffred\x04" {
+		t.Fatalf("later-line hex color wrongly dropped line 1 prefix: %q", gotCrossLine)
 	}
 }
 

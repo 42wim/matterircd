@@ -589,6 +589,11 @@ func (u *User) repliedClear(toUser *User, args []string) {
 
 func (u *User) resolveRepliedTargetsFor(br bridge.Bridger, targetChID string, rawIDs []string) (map[string][]string, error) {
 	u.repliedMu.Lock()
+	if !u.canMutateRepliedLocked(br) {
+		u.repliedMu.Unlock()
+
+		return map[string][]string{}, nil
+	}
 
 	chIDs := make([]string, 0, len(u.repliedThreads))
 	for chID := range u.repliedThreads {

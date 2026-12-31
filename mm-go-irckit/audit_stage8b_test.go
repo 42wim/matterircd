@@ -49,22 +49,27 @@ func TestPrunedServiceBotIRCFormattedLoginRedacted(t *testing.T) {
 	assert.NotContains(t, logBuf.String(), "supersecretpw", "credentials must be redacted from logs")
 	assert.NotContains(t, rc.take(), "supersecretpw", "credentials must not be echoed in errors")
 
-	// Escaped leading \login with malformed quotes must still be recognized as sensitive
+	// Escaped or interior-quoted malformed login commands must still be recognized as sensitive
 	// so neither Debug logs nor handleServiceBot's format-error echo leak the password.
-	logBuf.Reset()
+	for _, trailing := range []string{
+		`\login myserver myteam alice "escapedsecretpw`,
+		`l"og"in myserver myteam alice "escapedsecretpw`,
+	} {
+		logBuf.Reset()
 
-	escapedMsg := &irc.Message{
-		Command:  irc.PRIVMSG,
-		Params:   []string{serviceSlack},
-		Trailing: `\login myserver myteam alice "escapedsecretpw`,
+		escapedMsg := &irc.Message{
+			Command:  irc.PRIVMSG,
+			Params:   []string{serviceSlack},
+			Trailing: trailing,
+		}
+		srv.runDecodedCommand(u, cmdJob{msg: escapedMsg})
+		u.waitServiceCommands()
+
+		escapedOut := rc.take()
+		assert.Contains(t, escapedOut, "login command is improperly formatted")
+		assert.NotContains(t, logBuf.String(), "escapedsecretpw", "malformed login must be redacted from logs")
+		assert.NotContains(t, escapedOut, "escapedsecretpw", "malformed login must not be echoed by handleServiceBot")
 	}
-	srv.runDecodedCommand(u, cmdJob{msg: escapedMsg})
-	u.waitServiceCommands()
-
-	escapedOut := rc.take()
-	assert.Contains(t, escapedOut, "login command is improperly formatted")
-	assert.NotContains(t, logBuf.String(), "escapedsecretpw", "escaped malformed login must be redacted from logs")
-	assert.NotContains(t, escapedOut, "escapedsecretpw", "escaped malformed login must not be echoed by handleServiceBot")
 
 	// Consecutive lines sent through Decode() to a pruned service bot within PasteBufferTimeout
 	// must never be merged in the paste buffer (which would hide "login" after a newline).
@@ -693,6 +698,17 @@ func TestRepliedThreadsBridgeSwitchAndEmptyLoadIsolation(t *testing.T) {
 	}
 
 	assert.Equal(t, 0, removedStale)
+
+	// Stale removeRepliedThreadsFor with rawIDs must also return early before resolving brB's short IDs.
+	u.recordSeenID("!room:example.org", "abc11111111111111111111111", false)
+	u.recordSeenID("!room:example.org", "abc22222222222222222222222", false)
+
+	removedStaleIDs, err := u.removeRepliedThreadsFor(brA, "", []string{"abc"})
+	if err != nil {
+		t.Fatalf("stale brA removeRepliedThreadsFor must not surface brB short-ID ambiguity: %v", err)
+	}
+
+	assert.Equal(t, 0, removedStaleIDs)
 
 	u.clearChannelStateFor(brA, "!room:example.org")
 	u.clearChannelStateFor(nil, "!room:example.org")

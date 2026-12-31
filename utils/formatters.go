@@ -6192,6 +6192,10 @@ func shouldDropHardSplitPrefix(linePrefix, msg string, maxLen int) bool {
 		return true
 	}
 
+	if nl := strings.IndexByte(msg, '\n'); nl >= 0 {
+		msg = msg[:nl]
+	}
+
 	const (
 		maxHardSplitHexTokenBytes  = 21 // \x1a + \x04RRGGBB,RRGGBB + \x02\x02 + 4-byte UTF-8 rune
 		maxHardSplitMIRCTokenBytes = 13 // \x1a + \x03NN,MM + \x02\x02 + 4-byte UTF-8 rune
@@ -6432,14 +6436,20 @@ func getWrapPrefix(s string) (string, int) {
 	sub := rem[:limit]
 
 	i := 0
+	hasBarColor := false
+
 	for i < len(sub) {
 		switch sub[i] {
 		case '\x02':
 			i++
 		case '\x03':
-			i = skipIRCColorDigits(sub, i+1)
+			next := skipIRCColorDigits(sub, i+1)
+			hasBarColor = next > i+1
+			i = next
 		case '\x04':
-			i = skipIRCHexDigits(sub, i+1)
+			next := skipIRCHexDigits(sub, i+1)
+			hasBarColor = next > i+1
+			i = next
 		default:
 			goto checkBar
 		}
@@ -6469,7 +6479,7 @@ checkBar:
 
 	end := idx + i + barLen
 	seenSpace := false
-	barClosed := i == 0
+	barClosed := !hasBarColor
 
 	for end < len(s) {
 		switch {
@@ -6494,7 +6504,7 @@ checkBar:
 				continue
 			}
 
-			if i == 0 || seenSpace || !startsWithWrapSpace(s, next) {
+			if !hasBarColor || seenSpace || !startsWithWrapSpace(s, next) {
 				if !barClosed {
 					return "", idx
 				}

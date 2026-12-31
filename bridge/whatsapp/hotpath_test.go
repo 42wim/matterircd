@@ -2441,6 +2441,17 @@ func TestWhatsAppEmptyCaptionEditTightensHistoryAndPreventsResurrection(t *testi
 	assert.True(t, histEntry.expiresAt.Before(longExpiry), "empty-caption edit must tighten history expiry")
 	assert.Empty(t, histEntry.text, "empty-caption edit must clear stale caption in history")
 
+	liveHistDM, ok := histEntry.event.Data.(*bridge.DirectMessageEvent)
+	assert.True(t, ok)
+	assert.Len(t, liveHistDM.Files, 1, "empty-caption edit must preserve live media Files in history")
+
+	quotedLive, err := w.GetPost(t.Context(), peerJID, msgID1)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	assert.NotContains(t, quotedLive.Text, "old caption")
+
 	_, hasLastSent := w.msgLastSentCache.Peek(msgID1)
 	assert.False(t, hasLastSent, "empty-caption edit with no attachment text must remove blank msgLastSentCache entry")
 

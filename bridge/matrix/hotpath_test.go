@@ -1865,6 +1865,7 @@ func TestMatrixRedactionInvalidatesLatestEditID(t *testing.T) {
 		editID = id.EventID("$editOfRoot")
 		ownID  = id.EventID("$ownRootEdited")
 		ownEd  = id.EventID("$ownEditOfRoot")
+		e2eeID = id.EventID("$undecryptableE2EE")
 	)
 
 	var editFetchCalls atomic.Int32
@@ -1907,6 +1908,11 @@ func TestMatrixRedactionInvalidatesLatestEditID(t *testing.T) {
 		case strings.HasSuffix(r.URL.Path, "/event/"+string(ownID)):
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write([]byte(`{"type":"m.room.message","event_id":"$ownRootEdited","room_id":"!roomRedEdit:example.org","sender":"@alice:example.org","content":{},"unsigned":{"redacted_because":{"event_id":"$red1"}}}`))
+
+			return true
+		case strings.HasSuffix(r.URL.Path, "/event/"+string(e2eeID)):
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"type":"m.room.encrypted","event_id":"$undecryptableE2EE","room_id":"!roomRedEdit:example.org","sender":"@bob:example.org","content":{}}`))
 
 			return true
 		default:
@@ -2053,4 +2059,40 @@ func TestMatrixRedactionInvalidatesLatestEditID(t *testing.T) {
 
 	_, hasOwnTextWhenDisabled := m.msgTextCache.Get(ownID)
 	assert.False(t, hasOwnTextWhenDisabled)
+
+	// 4. Non-redacted undecryptable E2EE event still falls back to msgTextCache across GetPost, createParentReply, and handlePin.
+	assertMatrixUndecryptableCacheFallback(t, m, evCh, roomA, e2eeID)
+}
+
+func assertMatrixUndecryptableCacheFallback(t *testing.T, m *Matrix, evCh <-chan *bridge.Event, roomA id.RoomID, e2eeID id.EventID) {
+	t.Helper()
+
+	m.msgRoomCache.Add(e2eeID, roomA)
+	m.cacheText(e2eeID, "cached e2ee plaintext")
+
+	quotedE2EE, err := m.GetPost(t.Context(), roomA.String(), e2eeID.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	assert.Equal(t, "cached e2ee plaintext", quotedE2EE.Text)
+
+	e2eeReply, err := m.createParentReply(t.Context(), roomA, e2eeID, 0, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	assert.Contains(t, e2eeReply, "cached e2ee plaintext")
+
+	m.handlePin(&matrixclient.PinChange{
+		RoomID:  roomA,
+		EventID: e2eeID,
+		Sender:  "@bob:example.org",
+		Pinned:  true,
+	}, false, "")
+
+	e2eePinEv := <-evCh
+	e2eePinCM, ok := e2eePinEv.Data.(*bridge.ChannelMessageEvent)
+	assert.True(t, ok)
+	assert.Contains(t, e2eePinCM.Text, "cached e2ee plaintext")
 }
