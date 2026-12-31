@@ -142,6 +142,7 @@ type Client struct {
 	wsPingWaiters map[string]chan error
 
 	httpClient *http.Client
+	apiStats   apiStatsCounters
 
 	postCache     *lru.Cache[string, *ChatMessage]
 	emotionCache  *lru.Cache[string, map[string][]ReactionUser]
@@ -231,7 +232,7 @@ func (c *Client) initHTTPClient() {
 
 	c.httpClient = &http.Client{
 		Timeout:   timeout,
-		Transport: newAPILogTransport(c.newHTTPTransport(), c.apiLogger),
+		Transport: newAPILogTransport(c.newHTTPTransport(), c.apiLogger, &c.apiStats),
 		CheckRedirect: func(*http.Request, []*http.Request) error {
 			return http.ErrUseLastResponse
 		},

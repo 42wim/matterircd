@@ -150,6 +150,7 @@ type Client struct {
 	streamTransport *http.Transport
 	httpClient      *http.Client
 	streamClient    *http.Client
+	apiStats        apiStatsCounters
 
 	postCache          *lru.Cache[string, *ChatMessage]
 	reactionCache      *lru.Cache[string, map[string][]ReactionUser]
@@ -212,7 +213,7 @@ func (c *Client) initHTTPClients() {
 
 	c.httpClient = &http.Client{
 		Timeout:   timeout,
-		Transport: newAPILogTransport(c.apiTransport, c.apiLogger),
+		Transport: newAPILogTransport(c.apiTransport, c.apiLogger, &c.apiStats),
 		CheckRedirect: func(*http.Request, []*http.Request) error {
 			return http.ErrUseLastResponse
 		},

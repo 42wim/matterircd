@@ -225,6 +225,7 @@ type Client struct {
 	Ctx context.Context
 
 	sessionExpired atomic.Bool
+	apiStats       apiStatsCounters
 }
 
 // Connected reports whether the client currently has an active WebSocket session.
@@ -763,6 +764,7 @@ type timedTransport struct {
 	gen       uint64
 	logger    *logrus.Entry
 	authToken *atomic.Pointer[string]
+	stats     *apiStatsCounters
 }
 
 func (t *timedTransport) currentBase() (http.RoundTripper, uint64) {
@@ -829,6 +831,7 @@ func (t *timedTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	resp, err := base.RoundTrip(req)
 
 	duration := time.Since(start)
+	t.stats.recordHTTP(duration, resp, err)
 
 	if t.logger != nil {
 		// Only the path is logged, the query string can carry credentials.
@@ -917,6 +920,7 @@ func (m *Client) newAPIv4Client(withAuthOverride bool) *model.Client4 {
 		newBase:   newBase,
 		logger:    m.apiLogger,
 		authToken: authOverride,
+		stats:     &m.apiStats,
 	}
 	client.HTTPClient.Timeout = time.Second * time.Duration(timeout)
 

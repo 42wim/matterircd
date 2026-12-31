@@ -293,7 +293,7 @@ func (c *Client) executeAvatarFetch(ctx context.Context, nonAD types.JID, key st
 		info, err = wa.GetProfilePictureInfo(fetchCtx, nonAD, nil)
 	}
 
-	c.logAPICall("GetProfilePictureInfo", 0, start, err)
+	c.logAPICall("GetProfilePictureInfo", start, err)
 
 	if ctx.Err() != nil {
 		return c.cachedAvatarURL(key)
@@ -471,7 +471,7 @@ func (c *Client) executeUserInfoFetch(ctx context.Context, nonAD types.JID, key 
 		resp, err = wa.GetUserInfo(fetchCtx, []types.JID{nonAD})
 	}
 
-	c.logAPICall("GetUserInfo", 0, start, err)
+	c.logAPICall("GetUserInfo", start, err)
 
 	if ctx.Err() != nil {
 		return c.Users.Get(key)
@@ -824,7 +824,7 @@ func (c *Client) executePresenceSubscribe(ctx context.Context, nonAD types.JID, 
 		err = wa.SubscribePresence(subCtx, nonAD)
 	}
 
-	c.logAPICall("SubscribePresence", 0, start, err)
+	c.logAPICall("SubscribePresence", start, err)
 
 	if ctx.Err() != nil {
 		return c.cachedPresence(key)

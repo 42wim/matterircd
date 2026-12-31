@@ -137,6 +137,7 @@ type Client struct {
 	watchdogResetWall      atomic.Int64
 	watchdogResetSeq       atomic.Uint64
 	watchdogClock          func() time.Time
+	apiStats               apiStatsCounters
 
 	wa                     *whatsmeow.Client
 	handlerID              uint32
@@ -736,7 +737,7 @@ func (c *Client) WsPing(ctx context.Context) error {
 		}
 	}
 
-	c.logAPICall("Ping", 0, start, err)
+	c.logAPICall("Ping", start, err)
 
 	return err
 }

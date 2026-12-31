@@ -772,10 +772,23 @@ func (c *Client) refreshGroupInfo(ctx context.Context, groupJID types.JID) *Grou
 		err error
 	)
 
+	start := time.Now()
+
 	if getFn != nil {
 		gi, err = getFn(reqCtx, groupJID)
 	} else {
 		gi, err = wa.GetGroupInfo(reqCtx, groupJID)
+	}
+
+	dur := time.Since(start)
+	c.recordAPICall(dur, err)
+
+	if c.apiLogger != nil {
+		if err != nil {
+			c.apiLogger.Debugf("GetGroupInfo #0 failed (%s): %v", dur.Round(time.Millisecond), err)
+		} else {
+			c.apiLogger.Warnf("GetGroupInfo #0 (%s)", dur.Round(time.Millisecond))
+		}
 	}
 
 	if err != nil || gi == nil || gi.IsParent {

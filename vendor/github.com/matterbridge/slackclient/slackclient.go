@@ -85,6 +85,7 @@ type Client struct {
 	initUsersCancel      context.CancelFunc
 
 	initialChannelsLogged atomic.Bool
+	apiStats              apiStatsCounters
 
 	watchdogMu        sync.Mutex
 	watchdogCancel    context.CancelFunc
@@ -184,7 +185,7 @@ func (c *Client) LoginContext(ctx context.Context) error {
 		}
 	}
 
-	hc := newHTTPClientWithOpts(cookie, c.UserAgent, c.httpTimeout(), c.SkipTLSVerify, c.logger, c.apiLogger)
+	hc := newHTTPClientWithOpts(cookie, c.UserAgent, c.httpTimeout(), c.SkipTLSVerify, c.logger, c.apiLogger, &c.apiStats)
 
 	opts := []slack.Option{
 		slack.OptionDebug(true),
@@ -469,7 +470,7 @@ func (c *Client) ratelimitCheck(err error) {
 	}
 }
 
-func postFormContext(ctx context.Context, client *http.Client, endpoint, userAgent string, values url.Values) ([]byte, error) {
+func postFormContext(ctx context.Context, client *http.Client, endpoint, userAgent string, values url.Values, stats ...*apiStatsCounters) ([]byte, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, strings.NewReader(values.Encode()))
 	if err != nil {
 		return nil, err
@@ -481,7 +482,16 @@ func postFormContext(ctx context.Context, client *http.Client, endpoint, userAge
 		req.Header.Set("User-Agent", userAgent)
 	}
 
+	var s *apiStatsCounters
+	if len(stats) > 0 {
+		s = stats[0]
+	}
+
+	start := time.Now()
+
 	resp, err := client.Do(req)
+	s.recordHTTP(time.Since(start), resp, err)
+
 	if err != nil {
 		return nil, err
 	}
@@ -512,7 +522,7 @@ func (c *Client) getSlackTokenContext(ctx context.Context) (string, error) {
 	}
 	defer client.CloseIdleConnections()
 
-	body, err := postFormContext(ctx, client, "https://slack.com/api/auth.findTeam", c.UserAgent, url.Values{"domain": {c.cred.Team}})
+	body, err := postFormContext(ctx, client, "https://slack.com/api/auth.findTeam", c.UserAgent, url.Values{"domain": {c.cred.Team}}, &c.apiStats)
 	if err != nil {
 		return "", err
 	}
@@ -541,7 +551,7 @@ func (c *Client) getSlackTokenContext(ctx context.Context) (string, error) {
 		signinValues.Set("pin", c.cred.MFAToken)
 	}
 
-	body, err = postFormContext(ctx, client, "https://slack.com/api/auth.signin", c.UserAgent, signinValues)
+	body, err = postFormContext(ctx, client, "https://slack.com/api/auth.signin", c.UserAgent, signinValues, &c.apiStats)
 	if err != nil {
 		return "", err
 	}
@@ -643,9 +653,14 @@ func newHTTPClient(cookie string, timeout time.Duration, logger, apiLogger *logr
 	return newHTTPClientWithOpts(cookie, "", timeout, false, logger, apiLogger)
 }
 
-func newHTTPClientWithOpts(cookie, userAgent string, timeout time.Duration, skipTLSVerify bool, logger, apiLogger *logrus.Entry) *httpClient {
+func newHTTPClientWithOpts(cookie, userAgent string, timeout time.Duration, skipTLSVerify bool, logger, apiLogger *logrus.Entry, stats ...*apiStatsCounters) *httpClient {
 	if timeout <= 0 {
 		timeout = defaultHTTPTimeout
+	}
+
+	var s *apiStatsCounters
+	if len(stats) > 0 {
+		s = stats[0]
 	}
 
 	return &httpClient{
@@ -657,6 +672,7 @@ func newHTTPClientWithOpts(cookie, userAgent string, timeout time.Duration, skip
 		userAgent: userAgent,
 		logger:    logger,
 		apiLogger: apiLogger,
+		stats:     s,
 	}
 }
 
@@ -669,6 +685,7 @@ type httpClient struct {
 	userAgent string
 	logger    *logrus.Entry
 	apiLogger *logrus.Entry
+	stats     *apiStatsCounters
 }
 
 // taken from https://github.com/insomniacslk/irc-slack/blob/master/pkg/ircslack/irc_server.go
@@ -692,7 +709,9 @@ func (hc *httpClient) Do(req *http.Request) (*http.Response, error) {
 	start := time.Now()
 
 	resp, err := hc.c.Do(req)
-	duration := time.Since(start).Round(time.Millisecond)
+	rawDuration := time.Since(start)
+	hc.stats.recordHTTP(rawDuration, resp, err)
+	duration := rawDuration.Round(time.Millisecond)
 
 	if err != nil {
 		if hc.apiLogger != nil {

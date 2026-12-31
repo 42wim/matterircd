@@ -518,6 +518,8 @@ func (c *Client) CreateGroup(ctx context.Context, title, description string, mem
 		members = append(members, gm)
 	}
 
+	start := time.Now()
+
 	created, err := sm.CreateGroup(logCtx, &signalmeow.Group{
 		Title:       title,
 		Description: description,
@@ -528,6 +530,8 @@ func (c *Client) CreateGroup(ctx context.Context, title, description string, mem
 			AddFromInviteLink: signalmeow.AccessControl_UNSATISFIABLE,
 		},
 	})
+	c.logAPICall("CreateGroup", start, err)
+
 	if err != nil {
 		return nil, err
 	}

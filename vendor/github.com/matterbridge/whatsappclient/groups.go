@@ -43,7 +43,7 @@ func (c *Client) CreateGroup(ctx context.Context, title string, members []string
 		Name:         title,
 		Participants: participants,
 	})
-	c.logAPICall("CreateGroup", 0, start, err)
+	c.logAPICall("CreateGroup", start, err)
 
 	if err != nil {
 		return nil, fmt.Errorf("whatsappclient: CreateGroup: %w", err)
