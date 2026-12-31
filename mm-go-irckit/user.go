@@ -484,6 +484,10 @@ func (u *User) updateProfileFromInfo(info *bridge.UserInfo) {
 		u.FirstName = info.FirstName
 		u.LastName = info.LastName
 	}
+
+	if info.Roles != "" {
+		u.Roles = info.Roles
+	}
 }
 
 func (u *User) setMentionKeys(mentionKeys []string) {
@@ -496,20 +500,6 @@ func (u *User) setMentionKeys(mentionKeys []string) {
 
 	if u.UserInfo != nil {
 		u.MentionKeys = slices.Clone(mentionKeys)
-	}
-}
-
-func (u *User) setUsernameAndRoles(username, roles string) {
-	if u == nil {
-		return
-	}
-
-	u.infoMu.Lock()
-	defer u.infoMu.Unlock()
-
-	if u.UserInfo != nil {
-		u.Username = username
-		u.Roles = roles
 	}
 }
 

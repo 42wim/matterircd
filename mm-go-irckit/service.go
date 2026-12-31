@@ -2060,9 +2060,9 @@ func (u *User) scrollbackTargetAndFrom(br bridge.Bridger, channel string, user *
 	switch {
 	case u.sharedCfgFor(br).CollapseScrollback:
 		if strings.HasPrefix(channel, "#") {
-			from = nick + "/" + channel
+			from = sanitizeIRCPrefixField(nick + "/" + channel)
 		} else if otherNick != "" {
-			from = nick + "/" + otherNick
+			from = sanitizeIRCPrefixField(nick + "/" + otherNick)
 		}
 
 		return "&messages", from, true //nolint:goconst
@@ -2119,7 +2119,9 @@ func (u *User) scrollbackWirePrefix(from string) *irc.Prefix {
 		return usr.Prefix()
 	}
 
-	return &irc.Prefix{Name: from, User: from, Host: u.Srv.Name()}
+	safeFrom := sanitizeIRCPrefixField(from)
+
+	return &irc.Prefix{Name: safeFrom, User: safeFrom, Host: u.Srv.Name()}
 }
 
 func formatScrollbackMsg(u *User, br bridge.Bridger, target, from, tsStr, timeTag, threadMsgID, msgText string) {

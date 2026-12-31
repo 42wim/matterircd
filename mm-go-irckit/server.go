@@ -794,17 +794,25 @@ func (s *server) UnlinkChannel(ch Channel) {
 func (s *server) Connect(u *User) error {
 	err := s.handshake(u)
 	if err != nil {
+		// Track failed-handshake teardown as an active session so WaitActiveSessions
+		// waits for Quit, DecodeCh draining, and any service commands spawned during
+		// the post-welcome window before shutdown closes shared resources (e.g. BoltDBs).
+		trackActiveSessionStart()
+
+		defer trackActiveSessionDone()
+
+		s.Quit(u, "")
 		u.Close()
 
-		// The handshake started Decode(), which blocks on handing over a message that
-		// nobody is going to read anymore. Keep draining until Decode() closes the channel.
-		if u.DecodeCh != nil {
-			go func() {
-				for range u.DecodeCh {
-					// discard
-				}
-			}()
+		// The handshake started Decode(), which may still be handing over buffered
+		// messages until u.Close() causes it to exit and close u.DecodeCh.
+		if !u.Ghost && u.DecodeCh != nil {
+			for range u.DecodeCh {
+				// discard
+			}
 		}
+
+		u.waitServiceCommands()
 
 		return err
 	}
@@ -1087,8 +1095,10 @@ func (s *server) runDecodedCommand(u *User, job cmdJob) {
 
 	u.recordIRCCommand(job.msg.Command)
 
-	err := s.commands.Run(s, u, job.msg)
+	// Redact before running the command so in-place payload mutations (e.g.
+	// Irc2Markdown or parameter joining) cannot defeat credential redaction.
 	logMsg := redactIncomingMsg(job.msg)
+	err := s.commands.Run(s, u, job.msg)
 
 	switch job.msg.Command {
 	case irc.PING, irc.MODE, cmdTagMsg:

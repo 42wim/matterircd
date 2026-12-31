@@ -19,6 +19,7 @@ import (
 
 	"github.com/42wim/matterircd/ai"
 	"github.com/42wim/matterircd/bridge"
+	"github.com/stretchr/testify/assert"
 )
 
 type summarizeTestBridge struct {
@@ -652,4 +653,91 @@ func TestParseSummarizeLimitSupportsDayAndWeekDurations(t *testing.T) {
 			t.Fatalf("parseSummarizeLimit(%v) = (%+v, %v), want model=%q since=0", tc.args, q, err, tc.model)
 		}
 	}
+}
+
+func TestSummarizeCancelsAndSuppressesOutputAcrossBridgeSwitch(t *testing.T) {
+	t.Parallel()
+
+	reqEntered := make(chan struct{})
+	releaseSrv := make(chan struct{})
+	reqCanceled := atomic.Bool{}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+
+		close(reqEntered)
+
+		select {
+		case <-r.Context().Done():
+			reqCanceled.Store(true)
+		case <-releaseSrv:
+		}
+
+		w.WriteHeader(http.StatusRequestTimeout)
+	}))
+	defer srv.Close()
+	defer close(releaseSrv)
+
+	brA := &stage4bBlockingBridge{
+		replayTestBridge: &replayTestBridge{protocol: serviceMattermost},
+		release:          make(chan struct{}),
+		returnAfterWait:  true,
+		channelResult:    &bridge.ChannelInfo{ID: "ch-dev", Name: "dev"},
+		eventsResult: []*bridge.Event{{
+			Data: &bridge.ChannelMessageEvent{
+				ChannelID: "ch-dev",
+				Sender:    &bridge.UserInfo{Nick: "alice", User: "u-alice"},
+				Text:      "important decision",
+				MessageID: "post-sum",
+				CreateAt:  time.Now().UnixMilli(),
+			},
+		}},
+	}
+	close(brA.release)
+
+	brB := &replayTestBridge{protocol: serviceMatrix}
+
+	tomlCfg := "[ai]\nEnabled = true\nProvider = \"openai\"\nModel = \"gpt-4o-mini\"\n" +
+		"OpenAIToken = \"test-token\"\nURL = \"" + srv.URL + "\"\n"
+
+	u, rc := newRecordingTestUserBridge(t, tomlCfg, brA.replayTestBridge)
+	u.eventLoopMutex.Lock()
+	u.setBridgeLocked(brA)
+	u.beginBridgeSessionLocked()
+	u.eventLoopMutex.Unlock()
+
+	svc := newStage4bServiceUser()
+	u.Srv.Add(svc)
+	rc.take()
+
+	done := make(chan struct{})
+
+	go func() {
+		defer close(done)
+
+		summarize(u, svc, []string{"#dev", "5"}, serviceMattermost)
+	}()
+
+	select {
+	case <-reqEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("summarize did not issue AI HTTP request")
+	}
+
+	rc.take() // discard initial "Fetching messages..." notice
+
+	u.stopSyncWorkers()
+	u.eventLoopMutex.Lock()
+	u.setBridgeLocked(brB)
+	u.beginBridgeSessionLocked()
+	u.eventLoopMutex.Unlock()
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("summarize did not exit promptly after session switch")
+	}
+
+	assert.Eventually(t, reqCanceled.Load, time.Second, 5*time.Millisecond, "expected AI HTTP request context to cancel on session switch")
+	assert.Empty(t, rc.take(), "stale summarize must not emit failure or summary into new session")
 }

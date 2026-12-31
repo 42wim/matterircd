@@ -110,6 +110,10 @@ func recoversRemoteAway(br bridge.Bridger) bool {
 }
 
 func (u *User) syncInitialSelfStatus(br bridge.Bridger) {
+	u.syncInitialSelfStatusWithCtx(u.sessionContext(), br)
+}
+
+func (u *User) syncInitialSelfStatusWithCtx(sessionCtx context.Context, br bridge.Bridger) {
 	u.away.Store(false)
 	u.setSelfStatus("")
 	u.lastActivity.Store(0)
@@ -123,8 +127,6 @@ func (u *User) syncInitialSelfStatus(br bridge.Bridger) {
 	if me == nil || me.User == "" {
 		return
 	}
-
-	sessionCtx := u.sessionContext()
 
 	callCtx, cancel := context.WithTimeout(sessionCtx, antiIdleCallTimeout)
 	defer cancel()

@@ -149,6 +149,29 @@ func (sa *cachedVertexSA) invalidateToken(staleToken string) {
 	sa.mu.Unlock()
 }
 
+func vertexTokenClient(ctx context.Context, baseClient *http.Client) (context.Context, context.CancelFunc, *http.Client) {
+	var (
+		baseTransport http.RoundTripper
+		timeout       = geminiTokenTimeout
+	)
+
+	if baseClient != nil {
+		baseTransport = baseClient.Transport
+		if baseClient.Timeout > 0 {
+			timeout = min(baseClient.Timeout, geminiTokenTimeout)
+		}
+	}
+
+	tokenCtx, cancel := context.WithTimeout(ctx, timeout)
+	tokenClient := &http.Client{
+		Timeout:       timeout,
+		CheckRedirect: blockAIRedirects,
+		Transport:     &ctxBoundTransport{ctx: tokenCtx, base: baseTransport},
+	}
+
+	return tokenCtx, cancel, tokenClient
+}
+
 func (sa *cachedVertexSA) getToken(ctx context.Context, baseClient *http.Client) (string, bool, error) {
 	err := ctx.Err()
 	if err != nil {
@@ -166,31 +189,21 @@ func (sa *cachedVertexSA) getToken(ctx context.Context, baseClient *http.Client)
 	jwtCfg := sa.jwtCfg
 	sa.mu.Unlock()
 
-	var (
-		baseTransport http.RoundTripper
-		timeout       = geminiTokenTimeout
-	)
+	tokenCtx, cancel, tokenClient := vertexTokenClient(ctx, baseClient)
+	defer cancel()
 
-	if baseClient != nil {
-		baseTransport = baseClient.Transport
-		if baseClient.Timeout > 0 {
-			timeout = min(baseClient.Timeout, geminiTokenTimeout)
-		}
-	}
-
-	tokenClient := &http.Client{
-		Timeout:       timeout,
-		CheckRedirect: blockAIRedirects,
-		Transport:     &ctxBoundTransport{ctx: ctx, base: baseTransport},
-	}
-
-	oauthCtx := context.WithValue(ctx, oauth2.HTTPClient, tokenClient)
+	oauthCtx := context.WithValue(tokenCtx, oauth2.HTTPClient, tokenClient)
 
 	tok, err := jwtCfg.TokenSource(oauthCtx).Token()
 	if err != nil {
 		ctxErr := ctx.Err()
 		if ctxErr != nil {
 			return "", false, ctxErr
+		}
+
+		tokenCtxErr := tokenCtx.Err()
+		if tokenCtxErr != nil {
+			return "", false, tokenCtxErr
 		}
 
 		return "", false, sanitizeTransportError(err)
