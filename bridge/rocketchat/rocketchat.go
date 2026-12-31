@@ -2469,6 +2469,22 @@ func (r *RocketChat) GetUserCount() int {
 	return r.rc.UserCount()
 }
 
+// GetAPIStats returns cumulative outbound REST API call statistics for Rocket.Chat.
+func (r *RocketChat) GetAPIStats() bridge.APIStats {
+	if r == nil || r.rc == nil {
+		return bridge.APIStats{}
+	}
+
+	st := r.rc.APIStats()
+
+	return bridge.APIStats{
+		Calls:      st.Calls,
+		Errors:     st.Errors,
+		RateLimits: st.RateLimits,
+		TotalMs:    st.TotalMs,
+	}
+}
+
 func (r *RocketChat) SearchUsers(ctx context.Context, query string) ([]*bridge.UserInfo, error) {
 	q := strings.ToLower(strings.TrimSpace(query))
 	out := make([]*bridge.UserInfo, 0, r.rc.UserCount())

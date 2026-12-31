@@ -845,6 +845,22 @@ func (s *Slack) GetUserCount() int {
 	return s.sc.GetUserCount()
 }
 
+// GetAPIStats returns cumulative outbound REST API call statistics for Slack.
+func (s *Slack) GetAPIStats() bridge.APIStats {
+	if s == nil || s.sc == nil {
+		return bridge.APIStats{}
+	}
+
+	st := s.sc.APIStats()
+
+	return bridge.APIStats{
+		Calls:      st.Calls,
+		Errors:     st.Errors,
+		RateLimits: st.RateLimits,
+		TotalMs:    st.TotalMs,
+	}
+}
+
 func (s *Slack) GetMe() *bridge.UserInfo {
 	return s.getMeContext(s.sessionCtx())
 }

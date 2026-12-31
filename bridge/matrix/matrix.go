@@ -2226,6 +2226,23 @@ func (m *Matrix) GetUserCount() int {
 	return m.mc.GetUserCount()
 }
 
+// GetAPIStats returns cumulative outbound REST API call statistics for Matrix,
+// excluding long-poll /sync requests.
+func (m *Matrix) GetAPIStats() bridge.APIStats {
+	if m == nil || m.mc == nil {
+		return bridge.APIStats{}
+	}
+
+	st := m.mc.APIStats()
+
+	return bridge.APIStats{
+		Calls:      st.Calls,
+		Errors:     st.Errors,
+		RateLimits: st.RateLimits,
+		TotalMs:    st.TotalMs,
+	}
+}
+
 func (m *Matrix) GetMe() *bridge.UserInfo {
 	return m.createUser(m.mc.UserID())
 }

@@ -1857,6 +1857,23 @@ func (g *GoogleChat) GetUserCount() int {
 	return g.gc.GetActiveUserCount()
 }
 
+// GetAPIStats returns cumulative outbound REST/RPC API call statistics for
+// Google Chat, excluding long-poll WebChannel GET streams.
+func (g *GoogleChat) GetAPIStats() bridge.APIStats {
+	if g == nil || g.gc == nil {
+		return bridge.APIStats{}
+	}
+
+	st := g.gc.APIStats()
+
+	return bridge.APIStats{
+		Calls:      st.Calls,
+		Errors:     st.Errors,
+		RateLimits: st.RateLimits,
+		TotalMs:    st.TotalMs,
+	}
+}
+
 func (g *GoogleChat) GetMe() *bridge.UserInfo {
 	me := g.gc.Me()
 	if me == nil {

@@ -1018,6 +1018,22 @@ func (w *WhatsApp) GetUserCount() int {
 	return w.wc.GetUserCount()
 }
 
+// GetAPIStats returns cumulative outbound RPC/API call statistics for WhatsApp.
+func (w *WhatsApp) GetAPIStats() bridge.APIStats {
+	if w == nil || w.wc == nil {
+		return bridge.APIStats{}
+	}
+
+	st := w.wc.APIStats()
+
+	return bridge.APIStats{
+		Calls:      st.Calls,
+		Errors:     st.Errors,
+		RateLimits: st.RateLimits,
+		TotalMs:    st.TotalMs,
+	}
+}
+
 func (w *WhatsApp) SearchUsers(_ context.Context, query string) ([]*bridge.UserInfo, error) {
 	q := strings.ToLower(strings.TrimSpace(query))
 	users := w.GetUsers()
