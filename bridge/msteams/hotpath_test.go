@@ -2443,6 +2443,7 @@ func TestMSTeamsStage9aLifecycleAuthExpiredConnectDedupAndLogoutPurge(t *testing
 	convCache.Add("id1", "19:c@thread.v2")
 
 	// Pre-login OnWsConnect queues initialConnectPending without invoking callback yet.
+	m.wsConnectedFn = func() bool { return true }
 	m.handleWsConnect(func() { connectCalls.Add(1) })
 	assert.Zero(t, connectCalls.Load())
 	assert.True(t, m.initialConnectPending.Load())
@@ -2489,6 +2490,7 @@ func TestMSTeamsStage9aLifecycleAuthExpiredConnectDedupAndLogoutPurge(t *testing
 	}
 	built := m2.buildClient(cfg.Current(), bridge.Credentials{}, func() { connectCalls.Add(1) }, func(error) { disconnectCalls.Add(1) }, nil)
 	m2.mc = mc
+	m2.wsConnectedFn = func() bool { return true }
 	m2.connected.Store(true)
 	m2.initialLoginDone.Store(true)
 
@@ -3265,33 +3267,87 @@ func TestMSTeamsStartupAuthExpiredAtomicityAndStaleConnectedGuard(t *testing.T) 
 		realByMRI: make(map[string]string),
 	}
 
-	// 1. Stale EventConnected while mc.WsConnected() is false must not flip m.connected true.
+	// 1. Stale EventConnected and async OnWsConnect while mc.WsConnected() is false
+	// must not flip m.connected true or clear preLoginDisconnected.
 	m.connected.Store(false)
 	m.handleConnected()
 	assert.False(t, m.connected.Load())
+
+	m.preLoginDisconnected.Store(true)
+	assert.False(t, m.prepareWsConnect())
+	assert.True(t, m.preLoginDisconnected.Load())
+	assert.False(t, m.initialConnectPending.Load())
+
+	m.initialLoginDone.Store(true)
+	assert.False(t, m.prepareWsConnect())
+	assert.False(t, m.connected.Load())
+	m.initialLoginDone.Store(false)
 
 	// handleDisconnected clears m.connected when Trouter WS is down.
 	m.connected.Store(true)
 	m.handleDisconnected(errors.New("trouter dropped"))
 	assert.False(t, m.connected.Load())
 
-	// 2. prepareWsDisconnect with ErrAuthExpired records authExpired before releasing startupMu,
-	// so finalizeStartup aborts startup and returns ErrAuthExpired rather than a dead bridge.
-	isAuth, shouldNotify, wrapped := m.prepareWsDisconnect(msteamsclient.ErrAuthExpired)
-	assert.True(t, isAuth)
-	assert.False(t, shouldNotify)
+	// 2. Auth expiry firing while finalizeStartup is waiting on startupMu (after passing
+	// rebuildNames and the pre-lock authExpired check) must abort startup under startupMu.
+	const syncMarkerMRI = "8:orgid:sync-marker"
+
+	mc.CacheUser(&msteamsclient.User{MRI: syncMarkerMRI, DisplayName: "Sync Marker"})
+
+	m.startupMu.Lock()
+
+	type finalizeRes struct {
+		br     bridge.Bridger
+		client *msteamsclient.Client
+		err    error
+	}
+
+	resCh := make(chan finalizeRes, 1)
+
+	go func() {
+		br, client, err := m.finalizeStartup(t.Context(), ctx, cancel, mc, nil, nil)
+		resCh <- finalizeRes{br: br, client: client, err: err}
+	}()
+
+	// Wait deterministically for finalizeStartup to complete rebuildNames() and reach startupMu.Lock().
+	assert.Eventually(t, func() bool {
+		return m.nickForMRI(syncMarkerMRI) != ""
+	}, time.Second, time.Millisecond, "finalizeStartup did not reach rebuildNames")
+	time.Sleep(10 * time.Millisecond)
+
+	wrapped := m.recordAuthExpired(msteamsclient.ErrAuthExpired)
+	assert.True(t, m.authExpired.Load())
 
 	if !errors.Is(wrapped, bridge.ErrAuthExpired) {
+		m.startupMu.Unlock()
 		t.Fatalf("expected bridge.ErrAuthExpired, got %v", wrapped)
 	}
 
-	assert.True(t, m.authExpired.Load())
+	m.startupMu.Unlock()
 
-	br, client, err := m.finalizeStartup(t.Context(), ctx, cancel, mc, nil, nil)
-	assert.Nil(t, br)
-	assert.Nil(t, client)
+	res := <-resCh
+	assert.Nil(t, res.br)
+	assert.Nil(t, res.client)
 
-	if !errors.Is(err, bridge.ErrAuthExpired) {
-		t.Fatalf("expected bridge.ErrAuthExpired from finalizeStartup, got %v", err)
+	if !errors.Is(res.err, bridge.ErrAuthExpired) {
+		t.Fatalf("expected bridge.ErrAuthExpired from finalizeStartup, got %v", res.err)
+	}
+
+	// prepareWsDisconnect also records authExpired under startupMu before returning.
+	mDisc := &MSTeams{
+		mc:        mc,
+		cfg:       loadTestMSTeamsConfig(t),
+		ctx:       t.Context(),
+		done:      make(chan struct{}),
+		eventChan: make(chan *bridge.Event, 8),
+	}
+
+	isAuth, shouldNotify, wrappedDisc := mDisc.prepareWsDisconnect(msteamsclient.ErrAuthExpired)
+	assert.True(t, isAuth)
+	assert.False(t, shouldNotify)
+	assert.True(t, mDisc.authExpired.Load())
+
+	if !errors.Is(wrappedDisc, bridge.ErrAuthExpired) {
+		t.Fatalf("expected bridge.ErrAuthExpired, got %v", wrappedDisc)
 	}
 }

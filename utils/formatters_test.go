@@ -3125,6 +3125,20 @@ func TestPropagateIRCColorAcrossLines(t *testing.T) {
 		t.Errorf("spaceless colored blockquote comma wrap = %q", spacelessBQComma)
 	}
 
+	// Spaceless colored blockquote after RestoreAmbientIRCColor elides bare \x03 must NOT
+	// return an unclosed bar prefix (\x0303|) that bleeds bar color onto wrapped lines.
+	spacelessRestored := RestoreAmbientIRCColor("\x0303|\x03alpha beta gamma", "\x0314") + "\x03"
+
+	wrappedSpacelessRestored := PropagateIRCColorAcrossLines(WrapMessage(spacelessRestored, 18, false))
+	if wrappedSpacelessRestored != "\x0303|\x0314alpha beta\x03\n\x0314gamma\x03" {
+		t.Errorf("spaceless restored colored blockquote wrap = %q", wrappedSpacelessRestored)
+	}
+
+	// Bold-only bar prefix (\x02|) is not an unclosed bar color and keeps its prefix before colored content.
+	if gotBoldBQ := WrapMessage("\x02| \x0312link\x03 alpha beta gamma\x02", 24, false); gotBoldBQ != "\x02| \x0312link\x03 alpha beta\n\x02| gamma\x02" {
+		t.Errorf("bold-only blockquote wrap = %q", gotBoldBQ)
+	}
+
 	uncoloredBQ := WrapMessage("| \x0312link\x03 alpha beta gamma", 20, false)
 	if uncoloredBQ != "| \x0312link\x03 alpha\n| beta gamma" {
 		t.Errorf("uncolored blockquote wrap = %q", uncoloredBQ)
@@ -3201,6 +3215,55 @@ func TestHardSplitWrapWordPreservesIRCColors(t *testing.T) {
 		if len(line) > 3 {
 			t.Fatalf("repeated bare resets bypassed hard split limit: len=%d (%q)", len(line), line)
 		}
+	}
+}
+
+func TestHardSplitWrapWordRepeatedControlCodesAndBoldGuard(t *testing.T) {
+	t.Parallel()
+
+	// Repeated opening color codes or start sentinels must stay bounded in line count (no line amplification).
+	for _, tc := range []struct {
+		name     string
+		in       string
+		maxLines int
+	}{
+		{name: "repeated opening colors", in: strings.Repeat("\x0314", 500) + "a", maxLines: 5},
+		{name: "leading char + repeated opening colors", in: "x" + strings.Repeat("\x0314", 500) + "a", maxLines: 6},
+		{name: "repeated start sentinels", in: strings.Repeat(ReplyContextStartMarker, 5000) + "a", maxLines: 15},
+	} {
+		lines := strings.Split(WrapMessage(tc.in, 460, true), "\n")
+		if len(lines) > tc.maxLines {
+			t.Fatalf("%s amplified lines: got %d lines (max %d)", tc.name, len(lines), tc.maxLines)
+		}
+
+		for i, line := range lines {
+			if len(line) > 460 {
+				t.Fatalf("%s line %d exceeded 460: len=%d", tc.name, i, len(line))
+			}
+		}
+	}
+
+	// Standalone \x02\x02 guard at chunkLimit == 1 and double \x02\x02 after a color code must stay paired.
+	if gotBoldGuard := WrapMessage("\x02\x02a", 1, true); gotBoldGuard != "\x02\x02\na" {
+		t.Fatalf("chunkLimit=1 split standalone bold guard: %q", gotBoldGuard)
+	}
+
+	for line := range strings.SplitSeq(WrapMessage("\x0314\x02\x02\x02\x02aaaaaa", 6, true), "\n") {
+		if strings.Count(line, "\x02")%2 != 0 {
+			t.Fatalf("unbalanced bold guard after color code: %q", line)
+		}
+	}
+
+	// Plain-text wide prefix at maxLen == 21 drops oversized prefix so multi-byte runes stay within maxLen.
+	for line := range strings.SplitSeq(WrapMessage("| "+strings.Repeat(" ", 18)+"😀b", 21, true), "\n") {
+		if len(line) > 21 {
+			t.Fatalf("plain-text wide prefix exceeded maxLen=21: len=%d (%q)", len(line), line)
+		}
+	}
+
+	// A hex color code on a later line must not force line 1's plain-text blockquote prefix to be dropped.
+	if gotCrossLine := WrapMessage("| alpha beta gamma delta\n\x040088ffred\x04", 22, true); gotCrossLine != "| alpha beta gamma\n| delta\n\x040088ffred\x04" {
+		t.Fatalf("later-line hex color wrongly dropped line 1 prefix: %q", gotCrossLine)
 	}
 }
 

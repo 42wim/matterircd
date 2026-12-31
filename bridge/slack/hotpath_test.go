@@ -2630,10 +2630,16 @@ func TestSlackGetChannelIDAllowsDPrefixedChannelNames(t *testing.T) {
 		w.Header().Set("Content-Type", "application/json")
 
 		switch r.URL.Path {
-		case "/users.conversations", "/conversations.list":
+		case "/users.conversations":
 			_, _ = w.Write([]byte(`{"ok":true,"channels":[` +
 				`{"id":"C_DESIGN","name":"design2026","is_channel":true,"is_member":true},` +
 				`{"id":"C_DEVOPS","name":"devops123","is_channel":true,"is_member":true}` +
+				`]}`))
+		case "/conversations.list":
+			_, _ = w.Write([]byte(`{"ok":true,"channels":[` +
+				`{"id":"C_DESIGN","name":"design2026","is_channel":true,"is_member":true},` +
+				`{"id":"C_DEVOPS","name":"devops123","is_channel":true,"is_member":true},` +
+				`{"id":"C_UNJOINED","name":"data20260","is_channel":true,"is_member":false}` +
 				`]}`))
 		default:
 			_, _ = w.Write([]byte(`{"ok":true}`))
@@ -2661,6 +2667,7 @@ func TestSlackGetChannelIDAllowsDPrefixedChannelNames(t *testing.T) {
 
 	assert.Equal(t, "C_DESIGN", s.GetChannelID(t.Context(), "#design2026", ""))
 	assert.Equal(t, "C_DEVOPS", s.GetChannelID(t.Context(), "#devops123", ""))
+	assert.Equal(t, "C_UNJOINED", s.GetChannelID(t.Context(), "#data20260", ""))
 	assert.Empty(t, s.GetChannelID(t.Context(), "#D12345678", ""))
 }
 
@@ -2787,6 +2794,20 @@ func TestSlackRapidDisconnectReconnectReschedulesDeferredRefresh(t *testing.T) {
 	s.handleSlackDisconnected(&slack.DisconnectedEvent{Intentional: false, Cause: errors.New("drop")})
 	assert.True(t, s.wasDisconnected.Load())
 
+	// Verify gen0's 5s sleeping worker exited immediately on disconnect (before Logout).
+	gen0Done := make(chan struct{})
+
+	go func() {
+		s.wg.Wait()
+		close(gen0Done)
+	}()
+
+	select {
+	case <-gen0Done:
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("gen0 sleeping deferred retry did not exit promptly on disconnect")
+	}
+
 	// Reconnect #2 clears wasDisconnected and schedules its own deferred retry for gen1.
 	s.wasDisconnected.Store(false)
 
@@ -2802,9 +2823,105 @@ func TestSlackRapidDisconnectReconnectReschedulesDeferredRefresh(t *testing.T) {
 		t.Fatal("timed out waiting for rescheduled deferred reconnect refresh to invoke onConnect")
 	}
 
-	// Cleanup Logout drains tracked goroutines promptly (verifies gen0 retry woke immediately).
+	// Cleanup Logout drains tracked goroutines promptly.
 	err = s.Logout(t.Context())
 	if err != nil {
 		t.Fatalf("Logout failed: %v", err)
+	}
+}
+
+func TestSlackRunOnConnectLoopCapturesGenerationBeforeRefresh(t *testing.T) {
+	origBackoff := slackReconnectRefreshBackoff
+	origDeferred := slackReconnectDeferredRetry
+	slackReconnectRefreshBackoff = time.Millisecond
+	slackReconnectDeferredRetry = 5 * time.Millisecond
+
+	t.Cleanup(func() {
+		slackReconnectRefreshBackoff = origBackoff
+		slackReconnectDeferredRetry = origDeferred
+	})
+
+	for _, succeedRefresh := range []bool{false, true} {
+		name := "failed_refresh_does_not_adopt_new_gen"
+		if succeedRefresh {
+			name = "succeeded_refresh_after_disconnect_skips_stale_onConnect"
+		}
+
+		t.Run(name, func(t *testing.T) {
+			var (
+				refreshEntered = make(chan struct{})
+				releaseRefresh = make(chan struct{})
+				once           sync.Once
+				onConnectCalls atomic.Int32
+			)
+
+			startMockSlackServer(t, func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+
+				if r.URL.Path == "/users.conversations" || r.URL.Path == "/conversations.list" {
+					once.Do(func() {
+						close(refreshEntered)
+						<-releaseRefresh
+					})
+
+					if succeedRefresh {
+						_, _ = w.Write([]byte(`{"ok":true,"channels":[]}`))
+					} else {
+						_, _ = w.Write([]byte(`{"ok":false,"error":"ratelimited"}`))
+					}
+
+					return
+				}
+
+				_, _ = w.Write([]byte(`{"ok":true}`))
+			})
+
+			sc := slackclient.New(slackclient.Credentials{Token: "mock-token"}) //nolint:gosec // mock token in test
+			sc.LazyPublicChannels = true
+
+			err := sc.Login()
+			if err != nil {
+				t.Fatalf("slackclient Login failed: %v", err)
+			}
+
+			t.Cleanup(func() {
+				_ = sc.Logout()
+			})
+
+			s, err := newTestSlackBridge(loadTestSlackConfig(t, "[slack]\n"), sc, make(chan *bridge.Event, 4))
+			if err != nil {
+				t.Fatalf("newTestSlackBridge: %v", err)
+			}
+
+			s.onConnect = func() {
+				onConnectCalls.Add(1)
+			}
+
+			loopDone := make(chan struct{})
+
+			go func() {
+				defer close(loopDone)
+
+				s.runOnConnectLoop(t.Context(), true)
+			}()
+
+			<-refreshEntered
+
+			// Disconnect then immediately clear wasDisconnected (simulating a racing Reconnect #2
+			// at the bumped generation) while Reconnect #1's refreshChannelsOnReconnect is still running.
+			s.handleSlackDisconnected(&slack.DisconnectedEvent{Intentional: false, Cause: errors.New("drop")})
+			s.wasDisconnected.Store(false)
+
+			close(releaseRefresh)
+			<-loopDone
+
+			// Wait to ensure no stale deferred retry from Reconnect #1 adopted the new generation.
+			s.wg.Wait()
+			s.onConnectMu.Lock()
+			retryCancel := s.reconnectRetryCancel
+			s.onConnectMu.Unlock()
+			assert.Nil(t, retryCancel)
+			assert.Zero(t, onConnectCalls.Load())
+		})
 	}
 }

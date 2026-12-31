@@ -198,6 +198,7 @@ func (h *historyStore) update(convID string, entry historyEntry) {
 
 	ch.entries = pruneExpired(ch.entries, now)
 	if updated, keyChanged := updateEntry(ch.entries, entry); updated {
+		ch.entries = pruneExpired(ch.entries, now)
 		if keyChanged {
 			slices.SortFunc(ch.entries, compareHistoryEntry)
 		}

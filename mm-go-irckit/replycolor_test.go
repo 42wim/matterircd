@@ -799,6 +799,40 @@ func TestReplyContextColorEmptyScrollbackDoesNotJoinMessages(t *testing.T) {
 	assert.False(t, hasMessages)
 }
 
+func TestReplyContextColorBlankLineInReplayAndScrollback(t *testing.T) {
+	u, br, rc := newReplyColorTestBridge(t, replyColorTestConfig)
+
+	ev := &bridge.Event{
+		Type: "channel_message",
+		Data: &bridge.ChannelMessageEvent{
+			ChannelID: "C1",
+			Sender:    replyColorTestSender(),
+			MessageID: "m-blank-reply",
+			ParentID:  "m-root",
+			Text:      "ok (re @alice: line1\n\nline3)",
+			CreateAt:  1700000000000,
+		},
+	}
+
+	dispatchHistoricalEvent(u.sessionContext(), u, br, nil, ev, "", nil, false)
+
+	scrollOut := rc.take()
+	assert.Contains(t, scrollOut, "\x0314(re @alice: line1\x03\r\n")
+	assert.Contains(t, scrollOut, "\x0314line3)\x03\r\n")
+	assert.NotContains(t, scrollOut, "\x0314\x03", "scrollback blank line inside reply context must not emit dead color pair")
+
+	br.getReplayEvents = func(context.Context, string, int64) []*bridge.Event {
+		return []*bridge.Event{ev}
+	}
+
+	assert.True(t, u.replayHistory(&bridge.ChannelInfo{ID: "C1", Name: "general"}, 1, "manual"))
+
+	replayOut := rc.take()
+	assert.Contains(t, replayOut, "\x0314(re @alice: line1\x03\r\n")
+	assert.Contains(t, replayOut, "\x0314line3)\x03\r\n")
+	assert.NotContains(t, replayOut, "\x0314\x03", "replay blank line inside reply context must not emit dead color pair")
+}
+
 func TestWrapWireLineHexBudgetAndColoredBlockquote(t *testing.T) {
 	const limit = 60
 
@@ -834,6 +868,12 @@ func TestWrapWireLineHexBudgetAndColoredBlockquote(t *testing.T) {
 		{name: "hex tight limit", input: "\x040088ff,112233" + strings.Repeat("a", 40) + "\x04", limit: 25},
 		{name: "repeated hex codes after prefix", input: "| " + strings.Repeat(" ", 180) + strings.Repeat("\x040088ff,112233", 50) + "a", limit: 206},
 		{name: "repeated bare resets", input: "\x0304" + strings.Repeat("\x03", 600) + "a", limit: 12},
+		{name: "hex wide prefix under 32 wrapLimit", input: "| " + strings.Repeat(" ", 28) + "\x040088ff,112233😀b\x04", limit: 46},
+		{name: "hex wide prefix at 32 wrapLimit", input: "| " + strings.Repeat(" ", 14) + "\x040088ff,112233a\x040088ff,112233😀b\x04", limit: 47},
+		{name: "hex wide prefix at 21 wrapLimit", input: "| " + strings.Repeat(" ", 18) + "\x040088ff,112233😀b\x04", limit: 36},
+		{name: "hex wide prefix at 20 wrapLimit", input: "| " + strings.Repeat(" ", 17) + "a\x040088ff,112233😀b\x04", limit: 35},
+		{name: "mIRC wide prefix under 32 wrapLimit", input: "| " + strings.Repeat(" ", 28) + "\x0300,14😀b\x03", limit: 40},
+		{name: "mIRC wide prefix at 21 wrapLimit", input: "| " + strings.Repeat(" ", 18) + "\x0300,14😀b\x03", limit: 30},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			wrapped := wrapWireLine(tc.input, tc.limit, true)
@@ -846,11 +886,34 @@ func TestWrapWireLineHexBudgetAndColoredBlockquote(t *testing.T) {
 		})
 	}
 
-	// Hard split inside a \x02\x02 color-open guard must not leave unmatched \x02 on either line.
-	guardWrapped := wrapWireLine("aaaaa\x0314\x02\x02,599999\x03", 18, true)
-	for l := range strings.SplitSeq(guardWrapped, "\n") {
-		assert.Equal(t, 0, strings.Count(l, "\x02")%2, "unbalanced bold toggle on line: %q", l)
+	// Hard split inside a \x02\x02 color-open guard or at wrapLimit == 1 must not leave unmatched \x02.
+	for _, tc := range []struct {
+		input string
+		limit int
+	}{
+		{input: "aaaaa\x0314\x02\x02,599999\x03", limit: 18},
+		{input: "\x0304a\x02\x02b", limit: 10},
+		{input: "\x0314\x02\x02\x02\x02aaaaaa", limit: 15},
+	} {
+		guardWrapped := wrapWireLine(tc.input, tc.limit, true)
+		for l := range strings.SplitSeq(guardWrapped, "\n") {
+			assert.Equal(t, 0, strings.Count(l, "\x02")%2, "unbalanced bold toggle on line: %q", l)
+		}
 	}
+
+	// Empty inner span with markerRel < 0 (blank line inside open reply context or isolated opener)
+	// must not emit dead \x0314\x03 pairs while preserving replyContextOpen=true.
+	blankMid, openBlankMid := keepReplyContextColor("", true, testReplyContextColor)
+	assert.Empty(t, blankMid)
+	assert.True(t, openBlankMid)
+
+	isolatedOpen, openIsolated := keepReplyContextColor(utils.ReplyContextStartMarker+testReplyContextColor, false, testReplyContextColor)
+	assert.Empty(t, isolatedOpen)
+	assert.True(t, openIsolated)
+
+	prefixOnlyOpen, openPrefixOnly := keepReplyContextColor("ok "+utils.ReplyContextStartMarker+testReplyContextColor, false, testReplyContextColor)
+	assert.Equal(t, "ok ", prefixOnlyOpen)
+	assert.True(t, openPrefixOnly)
 
 	// Column-0 reaction context starting with ",digit" must still emit the \x02\x02 guard.
 	col0Comma, openComma := keepReplyContextColor(utils.ReplyContextStartMarker+"\x0314,5 items\x03"+utils.ReplyContextEndMarker, false, testReplyContextColor)

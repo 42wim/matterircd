@@ -560,20 +560,23 @@ func TestWhatsAppMembershipEventCreateAtPopulated(t *testing.T) {
 	wc.CacheUser(&whatsappclient.User{JID: "bob@s.whatsapp.net", ContactName: "Bob"})
 
 	g := &whatsappclient.Group{
-		ID:      "g1@g.us",
-		Title:   "Team",
-		Members: []string{"me@s.whatsapp.net", "alice@s.whatsapp.net"},
+		ID:          "g1@g.us",
+		Title:       "Team",
+		Description: "ops topic",
+		Members:     []string{"me@s.whatsapp.net", "alice@s.whatsapp.net"},
 	}
 	wc.Users.SetGroup(g)
 	w.snapshotAllGroups()
 	w.rebuildNames()
 
-	// Add bob, remove alice, and rename title -> ChannelAddEvent (diff), ChannelRemoveEvent (diff),
-	// and rehydrateRenamedChannel ChannelAddEvent must all have CreateAt > 0.
+	// Add bob, remove alice, and rename title (with a description) -> membership diff
+	// ChannelAddEvent/ChannelRemoveEvent must have CreateAt > 0, and rename must NOT
+	// re-emit ChannelAddEvent/ChannelTopicEvent (which would force-join parted groups).
 	updated := &whatsappclient.Group{
-		ID:      "g1@g.us",
-		Title:   "Team Renamed",
-		Members: []string{"me@s.whatsapp.net", "bob@s.whatsapp.net"},
+		ID:          "g1@g.us",
+		Title:       "Team Renamed",
+		Description: "ops topic",
+		Members:     []string{"me@s.whatsapp.net", "bob@s.whatsapp.net"},
 	}
 	wc.Users.SetGroup(updated)
 
@@ -586,7 +589,7 @@ func TestWhatsAppMembershipEventCreateAtPopulated(t *testing.T) {
 
 	evs := drainBridgeEvents(w.eventChan)
 
-	var addCount, removeCount int
+	var addCount, removeCount, topicCount int
 
 	for _, ev := range evs {
 		switch d := ev.Data.(type) {
@@ -598,11 +601,14 @@ func TestWhatsAppMembershipEventCreateAtPopulated(t *testing.T) {
 			removeCount++
 
 			assert.Positive(t, d.CreateAt)
+		case *bridge.ChannelTopicEvent:
+			topicCount++
 		}
 	}
 
-	assert.Equal(t, 2, addCount, "expected membership-diff add + rename rehydration add")
+	assert.Equal(t, 1, addCount, "expected only membership-diff add (no rename rehydration add)")
 	assert.Equal(t, 1, removeCount, "expected membership-diff remove")
+	assert.Equal(t, 0, topicCount, "rename must not emit ChannelTopicEvent")
 }
 
 func TestWhatsAppPreLoginAuthExpiredClientOutdatedAndPostLogoutSuppression(t *testing.T) {
@@ -1457,7 +1463,9 @@ func TestWhatsAppAuditFixes(t *testing.T) {
 	assert.False(t, sawAdd)
 	assert.False(t, sawTopic)
 
-	// Slug-changing title edit ("Ops 🎉" -> "Platform") DOES rehydrate members and topic.
+	// Slug-changing title edit ("Ops 🎉" -> "Platform") emits only ChannelUpdateEvent
+	// (mm-go-irckit preserves ghosts/topic for joined channels; omitting ChannelAddEvent/
+	// ChannelTopicEvent avoids force-joining parted groups with descriptions, matching Signal).
 	slugEdit := &whatsappclient.Group{
 		ID:          "1203630001@g.us",
 		Title:       "Platform",
@@ -1488,8 +1496,8 @@ func TestWhatsAppAuditFixes(t *testing.T) {
 	}
 
 	assert.True(t, sawUpdate)
-	assert.True(t, sawAdd)
-	assert.True(t, sawTopic)
+	assert.False(t, sawAdd)
+	assert.False(t, sawTopic)
 
 	// #12: Real post-login reconnect consumes reconnectRefreshGroups synchronously inside prepareWsConnect.
 	w.reconnectSyncNeeded.Store(true)
@@ -2251,8 +2259,8 @@ func TestWhatsAppExpiryClampingAndCaptionEditAttachmentDefense(t *testing.T) {
 	clamped := w.clampedMessageExpiry(eventPostEdited, peerJID, msgID, now.UnixMilli(), 300)
 	assert.Equal(t, tightExpiry, clamped)
 
-	// 2. hydrateAttachmentFromCache clamps cached expiry with tighter meta.expiresAt
-	// so an already-expired disappearing attachment is never resurrected for cached TTL.
+	// 2. hydrateAttachmentFromCache clamps cached expiry (600s) with tighter future meta.expiresAt
+	// so the hydrated attachment expires at meta.expiresAt rather than surviving for the cached TTL.
 	w.isAttachmentDownloadableFn = func(a whatsappclient.Attachment) bool {
 		return a.Filename != ""
 	}
@@ -2261,26 +2269,41 @@ func TestWhatsAppExpiryClampingAndCaptionEditAttachmentDefense(t *testing.T) {
 		ID:               waID,
 		ConvID:           peerJID,
 		SenderJID:        peerJID,
-		Timestamp:        now.UnixMilli(),
+		Timestamp:        time.Now().UnixMilli(),
 		ExpiresInSeconds: 600,
 		Attachments: []whatsappclient.Attachment{
 			{Filename: "photo.jpg", ContentType: "image/jpeg", Size: 1234},
 		},
 	}
 
+	shortMetaExpiry := time.Now().Add(250 * time.Millisecond)
+	cacheLookupCalls := 0
+
 	w.msgMetaCache.Add(msgID, msgMeta{
 		convID:    peerJID,
 		waMsgID:   waID,
 		authorJID: peerJID,
-		expiresAt: now.Add(-1 * time.Second),
+		expiresAt: shortMetaExpiry,
 	})
 	w.getCachedMessageFn = func(_, _ string) *whatsappclient.ChatMessage {
+		cacheLookupCalls++
+
 		return origCached
 	}
 
-	_, err := w.ListAttachments(t.Context(), msgID)
-	if !errors.Is(err, bridge.ErrAttachmentNotFound) {
-		t.Fatalf("expected ErrAttachmentNotFound for expired meta, got %v", err)
+	hydratedInfos, err := w.ListAttachments(t.Context(), msgID)
+	if err != nil {
+		t.Fatalf("expected hydrated attachment before shortMetaExpiry, got %v", err)
+	}
+
+	assert.Len(t, hydratedInfos, 1)
+	assert.Equal(t, 1, cacheLookupCalls, "hydrateAttachmentFromCache must have queried getCachedMessageFn")
+
+	time.Sleep(300 * time.Millisecond)
+
+	_, err = w.ListAttachments(t.Context(), msgID)
+	if !errors.Is(err, bridge.ErrAttachmentExpired) {
+		t.Fatalf("expected ErrAttachmentExpired after clamped meta.expiresAt elapsed, got %v", err)
 	}
 
 	// 3. Defense-in-depth: caption edit carrying a non-downloadable stub when attachmentStore
@@ -2335,4 +2358,156 @@ func TestWhatsAppExpiryClampingAndCaptionEditAttachmentDefense(t *testing.T) {
 	status, _, body := doWhatsAppMediaGet(t, mediaURL)
 	assert.Equal(t, http.StatusOK, status)
 	assert.Equal(t, []byte("jpeg-bytes"), body)
+}
+
+func TestWhatsAppEmptyCaptionEditTightensHistoryAndPreventsResurrection(t *testing.T) {
+	w, wc := newTestWhatsApp(t)
+
+	const (
+		peerJID = "15550100888@s.whatsapp.net"
+		waID1   = "WA-EMPTY-EDIT-LIVE-1"
+		waID2   = "WA-EMPTY-EDIT-EXPIRED-2"
+	)
+
+	wc.CacheUser(&whatsappclient.User{JID: peerJID, PushName: "Alice"})
+	w.rebuildNames()
+
+	mgr, _ := newWhatsAppTestMediaManager(t)
+	w.SetMediaRegistrar(mgr)
+	w.isAttachmentDownloadableFn = func(a whatsappclient.Attachment) bool {
+		return a.Filename != ""
+	}
+	w.downloadAttachmentFn = func(_ context.Context, _ whatsappclient.Attachment) ([]byte, error) {
+		return []byte("jpeg-bytes"), nil
+	}
+
+	origAtts := []whatsappclient.Attachment{
+		{Filename: "photo.jpg", ContentType: "image/jpeg", Size: 1234},
+	}
+
+	// 1. Live whatsappclient path: recordEditedMessage strips stub attachments so post.Attachments == nil.
+	// Empty-caption edit must tighten msgMetaCache, w.history, and attachmentStore without revoking live media early,
+	// remove blank entries from msgLastSentCache, and never resurrect expired media on repeated ListAttachments calls.
+	msgID1 := encodeWhatsAppID(peerJID, waID1)
+	now := time.Now()
+	longExpiry := now.Add(45 * time.Second)
+
+	files, _ := w.registerAttachments(msgID1, origAtts, longExpiry)
+	assert.Len(t, files, 1)
+
+	mediaURL := files[0].URL
+
+	w.msgMetaCache.Add(msgID1, msgMeta{convID: peerJID, waMsgID: waID1, authorJID: peerJID, expiresAt: longExpiry})
+	w.msgLastSentCache.Add(msgID1, lastSentEntry{text: "old caption", expiresAt: longExpiry})
+	w.history.add(peerJID, historyEntry{
+		event:     &bridge.Event{Type: eventDirectMessage, Data: &bridge.DirectMessageEvent{Text: "old caption", Files: files}},
+		msgID:     msgID1,
+		waMsgID:   waID1,
+		authorJID: peerJID,
+		text:      "old caption",
+		createAt:  now.Add(-5 * time.Second).UnixMilli(),
+		expiresAt: longExpiry,
+	})
+	w.getCachedMessageFn = func(_, id string) *whatsappclient.ChatMessage {
+		return &whatsappclient.ChatMessage{
+			ID:               id,
+			ConvID:           peerJID,
+			SenderJID:        peerJID,
+			Timestamp:        time.Now().UnixMilli(),
+			ExpiresInSeconds: 600,
+			Attachments:      origAtts,
+		}
+	}
+
+	// ~350ms remaining so live media stays valid immediately after edit and expires deterministically after sleep.
+	tighterTS := time.Now().Add(-650 * time.Millisecond)
+	w.emitChatPost(&whatsappclient.ChatMessage{
+		ID:               "WA-EMPTY-EDIT-1",
+		TargetID:         waID1,
+		ConvID:           peerJID,
+		SenderJID:        peerJID,
+		Timestamp:        tighterTS.UnixMilli(),
+		ExpiresInSeconds: 1,
+		Text:             "",
+		Attachments:      nil,
+	}, eventPostEdited, false)
+
+	updatedMeta, ok := w.msgMetaCache.Peek(msgID1)
+	assert.True(t, ok)
+	assert.True(t, updatedMeta.expiresAt.Before(longExpiry), "empty-caption edit must tighten msgMetaCache expiry")
+
+	histEntry, ok := w.history.get(peerJID, msgID1)
+	assert.True(t, ok)
+	assert.True(t, histEntry.expiresAt.Before(longExpiry), "empty-caption edit must tighten history expiry")
+	assert.Empty(t, histEntry.text, "empty-caption edit must clear stale caption in history")
+
+	liveHistDM, ok := histEntry.event.Data.(*bridge.DirectMessageEvent)
+	assert.True(t, ok)
+	assert.Len(t, liveHistDM.Files, 1, "empty-caption edit must preserve live media Files in history")
+
+	quotedLive, err := w.GetPost(t.Context(), peerJID, msgID1)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	assert.NotContains(t, quotedLive.Text, "old caption")
+
+	_, hasLastSent := w.msgLastSentCache.Peek(msgID1)
+	assert.False(t, hasLastSent, "empty-caption edit with no attachment text must remove blank msgLastSentCache entry")
+
+	status, _, body := doWhatsAppMediaGet(t, mediaURL)
+	assert.Equal(t, http.StatusOK, status, "live media must remain downloadable until tightened expiry elapses")
+	assert.Equal(t, []byte("jpeg-bytes"), body)
+
+	time.Sleep(420 * time.Millisecond)
+
+	for attempt := range 2 {
+		_, err := w.ListAttachments(t.Context(), msgID1)
+		if !errors.Is(err, bridge.ErrAttachmentExpired) && !errors.Is(err, bridge.ErrAttachmentNotFound) {
+			t.Fatalf("attempt %d: expected expired/not-found after tightened expiry, got %v", attempt+1, err)
+		}
+	}
+
+	// 2. Already-expired empty-caption edit immediately prunes history, msgMetaCache, msgLastSentCache,
+	// and revokes attachmentStore so repeated ListAttachments calls cannot resurrect from history.
+	msgID2 := encodeWhatsAppID(peerJID, waID2)
+	_, _ = w.registerAttachments(msgID2, origAtts, longExpiry)
+	w.msgMetaCache.Add(msgID2, msgMeta{convID: peerJID, waMsgID: waID2, authorJID: peerJID, expiresAt: longExpiry})
+	w.msgLastSentCache.Add(msgID2, lastSentEntry{text: "old caption 2", expiresAt: longExpiry})
+	w.history.add(peerJID, historyEntry{
+		event:     &bridge.Event{Type: eventDirectMessage, Data: &bridge.DirectMessageEvent{Text: "old caption 2"}},
+		msgID:     msgID2,
+		waMsgID:   waID2,
+		authorJID: peerJID,
+		text:      "old caption 2",
+		createAt:  now.Add(-10 * time.Second).UnixMilli(),
+		expiresAt: longExpiry,
+	})
+
+	w.emitChatPost(&whatsappclient.ChatMessage{
+		ID:               "WA-EMPTY-EDIT-2",
+		TargetID:         waID2,
+		ConvID:           peerJID,
+		SenderJID:        peerJID,
+		Timestamp:        time.Now().Add(-5 * time.Second).UnixMilli(),
+		ExpiresInSeconds: 1,
+		Text:             "",
+		Attachments:      nil,
+	}, eventPostEdited, false)
+
+	_, hasHist2 := w.history.get(peerJID, msgID2)
+	assert.False(t, hasHist2, "already-expired empty-caption edit must immediately prune history")
+
+	_, hasMeta2 := w.msgMetaCache.Peek(msgID2)
+	assert.False(t, hasMeta2, "already-expired empty-caption edit must remove msgMetaCache")
+
+	_, hasLastSent2 := w.msgLastSentCache.Peek(msgID2)
+	assert.False(t, hasLastSent2, "already-expired empty-caption edit must remove msgLastSentCache")
+
+	for attempt := range 2 {
+		_, err := w.ListAttachments(t.Context(), msgID2)
+		if !errors.Is(err, bridge.ErrAttachmentNotFound) {
+			t.Fatalf("attempt %d: expected ErrAttachmentNotFound without resurrection, got %v", attempt+1, err)
+		}
+	}
 }

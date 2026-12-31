@@ -819,7 +819,7 @@ func cmdPartOne(s Server, u *User, chName, reason string) (error, bool) {
 	}
 
 	if retireIfOnlyGhosts(ch) {
-		u.clearChannelState(ch.ID())
+		u.clearChannelStateFor(br, ch.ID())
 	}
 
 	return nil, false
@@ -1109,7 +1109,7 @@ func CmdPrivMsg(s Server, u *User, msg *irc.Message) error {
 		u.touchActivity()
 		u.setMsgLast(chID, msgID, "")
 		u.recordSeenID(chID, msgID, true)
-		u.addRepliedThread(chID, msgID)
+		u.addRepliedThreadFor(br, chID, msgID)
 		u.saveLastViewedAt(chID)
 
 		if br.BridgeConfig().PrefixContext || br.BridgeConfig().SuffixContext {
@@ -1551,7 +1551,7 @@ func applyReactionAction(ctx context.Context, s Server, u *User, br bridge.Bridg
 	if err != nil {
 		sendDeliveryError(s, u, query, "reaction: "+emoji+" could not be added: "+err.Error())
 	} else if strings.HasPrefix(query, "#") {
-		u.addRepliedThread(channelID, repliedID)
+		u.addRepliedThreadFor(br, channelID, repliedID)
 	}
 }
 
@@ -1853,7 +1853,7 @@ func finishSentReplyMeta(ctx context.Context, u *User, br bridge.Bridger, channe
 	u.recordSentIDs(ctx, br, channelID, msgID, threadID, toUser)
 
 	if !toUser {
-		u.addRepliedThread(channelID, repliedID)
+		u.addRepliedThreadFor(br, channelID, repliedID)
 		u.saveLastViewedAt(channelID)
 	} else {
 		dmChID := br.GetChannelID(ctx, channelID, "")

@@ -1865,6 +1865,7 @@ func TestMatrixRedactionInvalidatesLatestEditID(t *testing.T) {
 		editID = id.EventID("$editOfRoot")
 		ownID  = id.EventID("$ownRootEdited")
 		ownEd  = id.EventID("$ownEditOfRoot")
+		e2eeID = id.EventID("$undecryptableE2EE")
 	)
 
 	var editFetchCalls atomic.Int32
@@ -1902,6 +1903,16 @@ func TestMatrixRedactionInvalidatesLatestEditID(t *testing.T) {
 		case strings.HasSuffix(r.URL.Path, "/event/"+string(rootID)):
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write([]byte(`{"type":"m.room.message","event_id":"$rootEdited","room_id":"!roomRedEdit:example.org","sender":"@bob:example.org","content":{},"unsigned":{"redacted_because":{"event_id":"$red2"}}}`))
+
+			return true
+		case strings.HasSuffix(r.URL.Path, "/event/"+string(ownID)):
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"type":"m.room.message","event_id":"$ownRootEdited","room_id":"!roomRedEdit:example.org","sender":"@alice:example.org","content":{},"unsigned":{"redacted_because":{"event_id":"$red1"}}}`))
+
+			return true
+		case strings.HasSuffix(r.URL.Path, "/event/"+string(e2eeID)):
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"type":"m.room.encrypted","event_id":"$undecryptableE2EE","room_id":"!roomRedEdit:example.org","sender":"@bob:example.org","content":{}}`))
 
 			return true
 		default:
@@ -1980,6 +1991,36 @@ func TestMatrixRedactionInvalidatesLatestEditID(t *testing.T) {
 	_, ownEditStillTracked := m.editEventIDs.Get(ownEd)
 	assert.True(t, ownEditStillTracked)
 
+	// Even before the own-deletion redaction echo arrives (while msgTextCache still holds
+	// the summary for handleRedaction), GetPost and createParentReply must NOT resurrect
+	// redacted text from msgTextCache when unsigned.redacted_because is set.
+	quotedOwn, err := m.GetPost(t.Context(), roomA.String(), ownID.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	assert.Empty(t, quotedOwn.Text)
+
+	parentReply, err := m.createParentReply(t.Context(), roomA, ownID, 0, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	assert.NotContains(t, parentReply, "own edited secret")
+
+	// handlePin must also skip msgTextCache fallback when fetchEventWithBody sees unsigned.redacted_because.
+	m.handlePin(&matrixclient.PinChange{
+		RoomID:  roomA,
+		EventID: ownID,
+		Sender:  "@alice:example.org",
+		Pinned:  true,
+	}, false, "")
+
+	pinEv := <-evCh
+	pinCM, ok := pinEv.Data.(*bridge.ChannelMessageEvent)
+	assert.True(t, ok)
+	assert.NotContains(t, pinCM.Text, "own edited secret")
+
 	// When the own-deletion redaction echo arrives, handleRedaction emits the summary and evicts msgTextCache.
 	m.handleRedaction(&matrixclient.Redaction{
 		RoomID:   roomA,
@@ -1994,4 +2035,64 @@ func TestMatrixRedactionInvalidatesLatestEditID(t *testing.T) {
 
 	_, hasOwnTextAfterEcho := m.msgTextCache.Get(ownID)
 	assert.False(t, hasOwnTextAfterEcho)
+
+	// 3. When DisableShowOwnModified is true, deletePost immediately evicts msgTextCache.
+	cfgPath := filepath.Join(t.TempDir(), "matrix-disable-own.toml")
+
+	err = os.WriteFile(cfgPath, []byte("[matrix]\nDisableShowOwnModified = true\n"), 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	disableOwnCfg, err := config.Load(cfgPath, pflag.NewFlagSet("test-matrix-disable-own-del", pflag.ContinueOnError))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	m.cfg = disableOwnCfg
+	m.cacheText(ownID, "own hidden secret")
+
+	err = m.ModifyPost(t.Context(), ownID.String(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	_, hasOwnTextWhenDisabled := m.msgTextCache.Get(ownID)
+	assert.False(t, hasOwnTextWhenDisabled)
+
+	// 4. Non-redacted undecryptable E2EE event still falls back to msgTextCache across GetPost, createParentReply, and handlePin.
+	assertMatrixUndecryptableCacheFallback(t, m, evCh, roomA, e2eeID)
+}
+
+func assertMatrixUndecryptableCacheFallback(t *testing.T, m *Matrix, evCh <-chan *bridge.Event, roomA id.RoomID, e2eeID id.EventID) {
+	t.Helper()
+
+	m.msgRoomCache.Add(e2eeID, roomA)
+	m.cacheText(e2eeID, "cached e2ee plaintext")
+
+	quotedE2EE, err := m.GetPost(t.Context(), roomA.String(), e2eeID.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	assert.Equal(t, "cached e2ee plaintext", quotedE2EE.Text)
+
+	e2eeReply, err := m.createParentReply(t.Context(), roomA, e2eeID, 0, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	assert.Contains(t, e2eeReply, "cached e2ee plaintext")
+
+	m.handlePin(&matrixclient.PinChange{
+		RoomID:  roomA,
+		EventID: e2eeID,
+		Sender:  "@bob:example.org",
+		Pinned:  true,
+	}, false, "")
+
+	e2eePinEv := <-evCh
+	e2eePinCM, ok := e2eePinEv.Data.(*bridge.ChannelMessageEvent)
+	assert.True(t, ok)
+	assert.Contains(t, e2eePinCM.Text, "cached e2ee plaintext")
 }

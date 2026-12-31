@@ -2599,14 +2599,22 @@ func TestSignalGroupSlugCollidingWithUsernameNotClassifiedAsDM(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	const bobACI = "11111111-2222-3333-4444-555555555555"
+
 	sc := signalclient.New(signalclient.Credentials{})
 	sc.User = &signalclient.User{ACI: "aci-me", ProfileName: "Me", Me: true}
 	sc.CacheUser(sc.User)
 	sc.CacheUser(&signalclient.User{ACI: "aci-alice", Username: "alice", ProfileName: "Alice"})
+	sc.CacheUser(&signalclient.User{ACI: bobACI, Username: "bob", ProfileName: "Bob"})
 	sc.CacheGroup(&signalclient.Group{
 		ID:      "grp-alice",
 		Title:   "Alice",
 		Members: []string{"aci-me", "aci-alice"},
+	})
+	sc.CacheGroup(&signalclient.Group{
+		ID:      "grp-evil-aci",
+		Title:   bobACI,
+		Members: []string{"aci-me", bobACI},
 	})
 
 	s := &Signal{
@@ -2626,7 +2634,14 @@ func TestSignalGroupSlugCollidingWithUsernameNotClassifiedAsDM(t *testing.T) {
 	assert.Equal(t, "grp-alice", s.GetChannelID(t.Context(), "alice", ""))
 	assert.Equal(t, "grp-alice", s.GetChannelID(t.Context(), "#alice", ""))
 
-	// Direct ACI lookups still resolve as DMs.
+	// Direct ACI lookups still resolve as DMs even when a group is titled with that exact UUID ACI.
 	assert.True(t, s.IsDMChannelName("aci-alice"))
 	assert.Equal(t, "aci-alice", s.GetChannelID(t.Context(), "aci-alice", ""))
+	assert.True(t, s.IsDMChannelName(bobACI))
+	assert.Equal(t, bobACI, s.GetChannelID(t.Context(), bobACI, ""))
+	assert.Equal(t, "grp-evil-aci", s.GetChannelID(t.Context(), "#"+bobACI, ""))
+
+	_, peer, ok := s.GetDMUserIDs(bobACI)
+	assert.True(t, ok)
+	assert.Equal(t, bobACI, peer)
 }

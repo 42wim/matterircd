@@ -44,9 +44,10 @@ type CachedPost struct {
 }
 
 type MSTeams struct {
-	mc          *msteamsclient.Client
-	credentials bridge.Credentials
-	eventChan   chan *bridge.Event
+	mc            *msteamsclient.Client
+	wsConnectedFn func() bool
+	credentials   bridge.Credentials
+	eventChan     chan *bridge.Event
 
 	connected             atomic.Bool
 	authExpired           atomic.Bool
@@ -373,9 +374,17 @@ func (m *MSTeams) handleWsConnect(onWsConnect func()) {
 		return
 	}
 
-	if onWsConnect != nil && m.isSessionActive() {
+	if onWsConnect != nil && m.isSessionActive() && m.isClientWsConnected() {
 		onWsConnect()
 	}
+}
+
+func (m *MSTeams) isClientWsConnected() bool {
+	if m.wsConnectedFn != nil {
+		return m.wsConnectedFn()
+	}
+
+	return m.mc == nil || m.mc.WsConnected()
 }
 
 func (m *MSTeams) prepareWsConnect() bool {
@@ -389,6 +398,12 @@ func (m *MSTeams) prepareWsConnect() bool {
 	}
 
 	m.startupMu.Lock()
+	if !m.isSessionActive() || !m.isClientWsConnected() {
+		m.startupMu.Unlock()
+
+		return false
+	}
+
 	if !m.initialLoginDone.Load() {
 		m.preLoginDisconnected.Store(false)
 		m.initialConnectPending.Store(true)
@@ -406,6 +421,12 @@ func (m *MSTeams) prepareWsConnect() bool {
 	}
 
 	m.startupMu.Lock()
+	if !m.isSessionActive() || !m.isClientWsConnected() {
+		m.startupMu.Unlock()
+
+		return false
+	}
+
 	m.preLoginDisconnected.Store(false)
 	m.connected.Store(true)
 	skipInitial := m.initialWsConnectSeen.CompareAndSwap(false, true) && !m.hadDisconnect.Load()
@@ -413,7 +434,7 @@ func (m *MSTeams) prepareWsConnect() bool {
 
 	// Skip redundant startup member/name fan-out on the first Trouter connect right after New().
 	if skipInitial {
-		return m.isSessionActive()
+		return m.isSessionActive() && m.isClientWsConnected()
 	}
 
 	m.resolveConversationMembers(m.ctx)
@@ -423,7 +444,7 @@ func (m *MSTeams) prepareWsConnect() bool {
 	m.emitRenamedChannels(diff.renamed, "")
 	m.emitUpdatedUsers(diff.changedUsers)
 
-	return m.isSessionActive()
+	return m.isSessionActive() && m.isClientWsConnected()
 }
 
 func (m *MSTeams) handleWsDisconnect(err error, onWsDisconnect func(error)) {
