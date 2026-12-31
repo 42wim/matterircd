@@ -2889,6 +2889,22 @@ func (m *Mattermost) GetUserCount() int {
 	return m.mc.GetUserCount()
 }
 
+// GetAPIStats returns cumulative outbound REST API call statistics for Mattermost.
+func (m *Mattermost) GetAPIStats() bridge.APIStats {
+	if m == nil || m.mc == nil {
+		return bridge.APIStats{}
+	}
+
+	st := m.mc.APIStats()
+
+	return bridge.APIStats{
+		Calls:      st.Calls,
+		Errors:     st.Errors,
+		RateLimits: st.RateLimits,
+		TotalMs:    st.TotalMs,
+	}
+}
+
 func (m *Mattermost) myUserID() string {
 	if m.mc == nil {
 		return ""

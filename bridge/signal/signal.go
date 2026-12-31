@@ -1035,6 +1035,22 @@ func (s *Signal) GetUserCount() int {
 	return s.sc.GetUserCount()
 }
 
+// GetAPIStats returns cumulative outbound RPC/API call statistics for Signal.
+func (s *Signal) GetAPIStats() bridge.APIStats {
+	if s == nil || s.sc == nil {
+		return bridge.APIStats{}
+	}
+
+	st := s.sc.APIStats()
+
+	return bridge.APIStats{
+		Calls:      st.Calls,
+		Errors:     st.Errors,
+		RateLimits: st.RateLimits,
+		TotalMs:    st.TotalMs,
+	}
+}
+
 func (s *Signal) SearchUsers(_ context.Context, query string) ([]*bridge.UserInfo, error) {
 	q := strings.ToLower(strings.TrimSpace(query))
 	users := s.GetUsers()
