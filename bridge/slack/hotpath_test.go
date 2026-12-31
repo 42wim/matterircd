@@ -2723,7 +2723,7 @@ func TestSlackDeferredReconnectRefreshCancelsOnDisconnect(t *testing.T) {
 	go func() {
 		defer close(done)
 
-		s.runDeferredReconnectRefresh(t.Context(), startGen)
+		s.runDeferredReconnectRefresh(t.Context(), t.Context(), startGen, 5*time.Millisecond)
 	}()
 
 	<-refreshEntered
@@ -2741,4 +2741,70 @@ func TestSlackDeferredReconnectRefreshCancelsOnDisconnect(t *testing.T) {
 	beforeGen := s.reconnectRefreshGen.Load()
 	s.handleSlackConnectionError(&slack.ConnectionErrorEvent{Attempt: 1, ErrorObj: errors.New("dial failed")})
 	assert.NotEqual(t, beforeGen, s.reconnectRefreshGen.Load())
+}
+
+func TestSlackRapidDisconnectReconnectReschedulesDeferredRefresh(t *testing.T) {
+	origDeferred := slackReconnectDeferredRetry
+
+	t.Cleanup(func() {
+		slackReconnectDeferredRetry = origDeferred
+	})
+
+	startMockSlackServer(t, func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true,"channels":[]}`))
+	})
+
+	sc := slackclient.New(slackclient.Credentials{Token: "mock-token"}) //nolint:gosec // mock token in test
+	sc.LazyPublicChannels = true
+
+	err := sc.Login()
+	if err != nil {
+		t.Fatalf("slackclient Login failed: %v", err)
+	}
+
+	t.Cleanup(func() {
+		_ = sc.Logout()
+	})
+
+	onConnectDone := make(chan struct{}, 2)
+
+	s, err := newTestSlackBridge(loadTestSlackConfig(t, "[slack]\n"), sc, make(chan *bridge.Event, 4))
+	if err != nil {
+		t.Fatalf("newTestSlackBridge: %v", err)
+	}
+
+	s.onConnect = func() {
+		onConnectDone <- struct{}{}
+	}
+
+	// Reconnect #1 schedules a sleeping deferred retry (long delay) for gen0.
+	slackReconnectDeferredRetry = 5 * time.Second
+	gen0 := s.reconnectRefreshGen.Load()
+	s.scheduleReconnectRefreshRetry(t.Context(), gen0)
+
+	// Disconnect cancels the sleeping gen0 retry immediately and advances reconnectRefreshGen.
+	s.handleSlackDisconnected(&slack.DisconnectedEvent{Intentional: false, Cause: errors.New("drop")})
+	assert.True(t, s.wasDisconnected.Load())
+
+	// Reconnect #2 clears wasDisconnected and schedules its own deferred retry for gen1.
+	s.wasDisconnected.Store(false)
+
+	slackReconnectDeferredRetry = 5 * time.Millisecond
+
+	gen1 := s.reconnectRefreshGen.Load()
+	assert.NotEqual(t, gen0, gen1)
+	s.scheduleReconnectRefreshRetry(t.Context(), gen1)
+
+	select {
+	case <-onConnectDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for rescheduled deferred reconnect refresh to invoke onConnect")
+	}
+
+	// Cleanup Logout drains tracked goroutines promptly (verifies gen0 retry woke immediately).
+	err = s.Logout(t.Context())
+	if err != nil {
+		t.Fatalf("Logout failed: %v", err)
+	}
 }

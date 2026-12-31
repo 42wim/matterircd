@@ -1820,14 +1820,12 @@ func (m *Matrix) deletePost(ctx context.Context, roomID id.RoomID, targetID id.E
 		return err
 	}
 
-	m.editMu.Lock()
-	m.msgTextCache.Remove(targetID)
-
 	if m.latestEditIDs != nil {
+		m.editMu.Lock()
 		m.latestEditIDs.Remove(targetID)
+		m.editMu.Unlock()
 	}
 
-	m.editMu.Unlock()
 	m.attachmentStore().RevokeMessage(targetID.String())
 
 	if m.msgLastSentCache != nil {

@@ -1959,7 +1959,8 @@ func TestMatrixRedactionInvalidatesLatestEditID(t *testing.T) {
 	}, false, "")
 	assert.Empty(t, evCh)
 
-	// 2. Own deletion via ModifyPost("", ...) immediately clears latestEditIDs and msgTextCache.
+	// 2. Own deletion via ModifyPost("", ...) immediately clears latestEditIDs while keeping
+	// msgTextCache so the own-deletion redaction echo still includes the deleted-message summary.
 	m.msgRoomCache.Add(ownID, roomA)
 	m.cacheText(ownID, "own edited secret")
 	m.editEventIDs.Add(ownEd, ownID)
@@ -1974,8 +1975,23 @@ func TestMatrixRedactionInvalidatesLatestEditID(t *testing.T) {
 	assert.False(t, hasOwnLatest)
 
 	_, hasOwnText := m.msgTextCache.Get(ownID)
-	assert.False(t, hasOwnText)
+	assert.True(t, hasOwnText)
 
 	_, ownEditStillTracked := m.editEventIDs.Get(ownEd)
 	assert.True(t, ownEditStillTracked)
+
+	// When the own-deletion redaction echo arrives, handleRedaction emits the summary and evicts msgTextCache.
+	m.handleRedaction(&matrixclient.Redaction{
+		RoomID:   roomA,
+		TargetID: ownID,
+		Sender:   "@alice:example.org",
+	}, false, "")
+
+	delEv := <-evCh
+	delCM, ok := delEv.Data.(*bridge.ChannelMessageEvent)
+	assert.True(t, ok)
+	assert.Contains(t, delCM.Text, "own edited secret")
+
+	_, hasOwnTextAfterEcho := m.msgTextCache.Get(ownID)
+	assert.False(t, hasOwnTextAfterEcho)
 }
