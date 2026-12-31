@@ -1097,7 +1097,7 @@ func (s *server) runDecodedCommand(u *User, job cmdJob) {
 
 	// Redact before running the command so in-place payload mutations (e.g.
 	// Irc2Markdown or parameter joining) cannot defeat credential redaction.
-	logMsg := redactIncomingMsg(job.msg)
+	logMsg := redactIncomingMsgForLog(job.msg, u.redactMessageLogs())
 	err := s.commands.Run(s, u, job.msg)
 
 	switch job.msg.Command {

@@ -462,6 +462,12 @@ type APIStatsProvider interface {
 	GetAPIStats() APIStats
 }
 
+func isVerboseClientLogLevel(level string) bool {
+	lvl, err := logrus.ParseLevel(strings.TrimSpace(level))
+
+	return err == nil && lvl >= logrus.DebugLevel
+}
+
 // ResolveClientLogLevels resolves the effective base and API call log levels
 // for an upstream bridge client and logs when non-default levels are enabled.
 func ResolveClientLogLevels(log *logrus.Entry, clientName string, rc *config.RuntimeConfig, sc *config.SharedConfig) (string, string) {
@@ -483,6 +489,20 @@ func ResolveClientLogLevels(log *logrus.Entry, clientName string, rc *config.Run
 	apiLevel, logAPI := rc.ResolveClientAPILogLevel(apiExplicit)
 	if logAPI && log != nil {
 		log.Infof("enabling %s API logging: level: %s", clientName, apiLevel)
+	}
+
+	if rc != nil && rc.RedactMessageLogs && log != nil {
+		clientVerbose := isVerboseClientLogLevel(clientLevel)
+		apiVerbose := isVerboseClientLogLevel(apiLevel)
+
+		switch {
+		case clientVerbose && apiVerbose:
+			log.Warnf("RedactMessageLogs is enabled, but %s ClientLogLevel=%s and ClientAPILogLevel=%s — upstream client/SDK debug/trace logs are not redacted and may contain sensitive content", clientName, clientLevel, apiLevel)
+		case clientVerbose:
+			log.Warnf("RedactMessageLogs is enabled, but %s ClientLogLevel=%s — upstream client/SDK debug/trace logs are not redacted and may contain sensitive content", clientName, clientLevel)
+		case apiVerbose:
+			log.Warnf("RedactMessageLogs is enabled, but %s ClientAPILogLevel=%s — upstream client/SDK debug/trace logs are not redacted and may contain sensitive content", clientName, apiLevel)
+		}
 	}
 
 	return clientLevel, apiLevel

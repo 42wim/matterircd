@@ -1,0 +1,476 @@
+package irckit
+
+import (
+	"cmp"
+	"fmt"
+	"strings"
+
+	"github.com/42wim/matterircd/bridge"
+	"github.com/42wim/matterircd/config"
+	"github.com/42wim/matterircd/utils"
+	"github.com/sorcix/irc"
+)
+
+const (
+	remoteStatusMarker = "Remote status: "
+	deliveryErrPrefix  = `msg "`
+	deliveryErrSuffix  = `" could not be sent: `
+)
+
+func (u *User) redactMessageLogs() bool {
+	if u == nil || u.cfg == nil {
+		return false
+	}
+
+	rc := u.cfg.Current()
+
+	return rc != nil && rc.RedactMessageLogs
+}
+
+func isKnownBaseStatus(base string) bool {
+	if classifySelfStatus(base) == selfStatusOnline {
+		return true
+	}
+
+	switch base {
+	case statusAway, "ooo", "berightback",
+		"dnd", "busy",
+		statusOffline, "inactive",
+		"unknown":
+		return true
+	default:
+		return false
+	}
+}
+
+func redactStatusForLog(raw string) string {
+	cleaned := strings.TrimSpace(utils.StripIRCFormatting(raw))
+	if cleaned == "" {
+		return ""
+	}
+
+	idx := strings.IndexAny(cleaned, ": ")
+	if idx < 0 {
+		if isKnownBaseStatus(strings.ToLower(cleaned)) {
+			return cleaned
+		}
+
+		return config.RedactLogPayload(cleaned)
+	}
+
+	base := cleaned[:idx]
+	rest := strings.TrimSpace(strings.TrimPrefix(cleaned[idx:], ":"))
+
+	if !isKnownBaseStatus(strings.ToLower(base)) {
+		return config.RedactLogPayload(cleaned)
+	}
+
+	if rest == "" {
+		return base
+	}
+
+	return base + ": " + config.RedactLogPayload(rest)
+}
+
+func redactRemoteStatusNotice(trailing string) (string, bool) {
+	prefix, rest, ok := strings.Cut(trailing, remoteStatusMarker)
+	if !ok {
+		return trailing, false
+	}
+
+	cleaned := strings.TrimSpace(utils.StripIRCFormatting(rest))
+	if cleaned == "" {
+		return trailing, false
+	}
+
+	if isKnownBaseStatus(strings.ToLower(cleaned)) {
+		return trailing, false
+	}
+
+	return prefix + remoteStatusMarker + redactStatusForLog(cleaned), true
+}
+
+func redactWhoisSpecialTrailing(trailing string) (string, bool) {
+	if trailing == "" || trailing == "secure: verified" {
+		return trailing, false
+	}
+
+	for _, prefix := range [...]string{"email: ", "phone: ", "directory: ", "position: ", "photo: "} {
+		if val, ok := strings.CutPrefix(trailing, prefix); ok {
+			return prefix + config.RedactLogPayload(val), true
+		}
+	}
+
+	return config.RedactLogPayload(trailing), true
+}
+
+func redactDeliveryErrorTrailing(trailing string) (string, bool) {
+	rest, ok := strings.CutPrefix(trailing, deliveryErrPrefix)
+	if !ok {
+		return trailing, false
+	}
+
+	idx := strings.LastIndex(rest, deliveryErrSuffix)
+	if idx < 0 {
+		return config.RedactLogPayload(trailing), true
+	}
+
+	snippet := rest[:idx]
+	cause := rest[idx+len(deliveryErrSuffix):]
+
+	return "msg " + config.RedactLogPayload(snippet) + " could not be sent: " + cause, true
+}
+
+func copyWithRedactedTrailing(msg *irc.Message, trailing string) *irc.Message {
+	redacted := *msg
+	redacted.Trailing = trailing
+
+	return &redacted
+}
+
+func redactOutboundMsgForLog(msg *irc.Message) *irc.Message {
+	if msg == nil {
+		return nil
+	}
+
+	cmd, _, user, host := outboundMessageMeta(msg)
+
+	switch strings.ToUpper(cmd) {
+	case irc.PRIVMSG, irc.TOPIC, irc.RPL_TOPIC, irc.RPL_LIST, irc.RPL_AWAY, irc.PART, irc.QUIT, irc.KICK:
+		if msg.Trailing == "" {
+			return msg
+		}
+
+		return copyWithRedactedTrailing(msg, config.RedactLogPayload(msg.Trailing))
+
+	case irc.NOTICE:
+		if msg.Trailing == "" {
+			return msg
+		}
+
+		if (user == "" && host == "") || host == serviceName {
+			if redacted, changed := redactRemoteStatusNotice(msg.Trailing); changed {
+				return copyWithRedactedTrailing(msg, redacted)
+			}
+
+			return msg
+		}
+
+		return copyWithRedactedTrailing(msg, config.RedactLogPayload(msg.Trailing))
+
+	case RPL_WHOISSPECIAL:
+		if redacted, changed := redactWhoisSpecialTrailing(msg.Trailing); changed {
+			return copyWithRedactedTrailing(msg, redacted)
+		}
+
+		return msg
+
+	case irc.ERR_CANNOTSENDTOCHAN:
+		if redacted, changed := redactDeliveryErrorTrailing(msg.Trailing); changed {
+			return copyWithRedactedTrailing(msg, redacted)
+		}
+
+		return msg
+
+	default:
+		return msg
+	}
+}
+
+func inboundPayloadKeepParams(cmd string) (int, bool) {
+	switch cmd {
+	case irc.PRIVMSG, irc.NOTICE, irc.TOPIC, irc.PART:
+		return 1, true
+	case irc.AWAY, irc.QUIT:
+		return 0, true
+	case irc.KICK:
+		return 2, true
+	default:
+		return 0, false
+	}
+}
+
+func joinInboundPayload(extraParams []string, trailing string) string {
+	switch len(extraParams) {
+	case 0:
+		return trailing
+	case 1:
+		if trailing == "" {
+			return extraParams[0]
+		}
+
+		return extraParams[0] + " " + trailing
+	default:
+		joined := strings.Join(extraParams, " ")
+		if trailing == "" {
+			return joined
+		}
+
+		return joined + " " + trailing
+	}
+}
+
+func redactServiceBotPayload(payload string) string {
+	trimmed := strings.TrimSpace(payload)
+	if trimmed == "" {
+		return ""
+	}
+
+	rawVerb := trimmed
+	rest := ""
+
+	if idx := strings.IndexAny(trimmed, " \t"); idx >= 0 {
+		rawVerb = trimmed[:idx]
+		rest = strings.TrimSpace(trimmed[idx+1:])
+	}
+
+	cleanVerb := strings.ToLower(strings.TrimSpace(utils.StripIRCFormatting(rawVerb)))
+	if _, known := cmds[cleanVerb]; !known {
+		return config.RedactLogPayload(payload)
+	}
+
+	if cleanVerb == serviceCmdLogin {
+		return redactedLoginTrailing
+	}
+
+	if rest == "" {
+		return cleanVerb
+	}
+
+	return cleanVerb + " " + config.RedactLogPayload(rest)
+}
+
+func redactInboundContentMsg(msg *irc.Message) *irc.Message {
+	if msg == nil {
+		return nil
+	}
+
+	cmd, params := unwrapIncomingCommand(msg)
+
+	keepParams, ok := inboundPayloadKeepParams(cmd)
+	if !ok {
+		return msg
+	}
+
+	keptCount := min(keepParams, len(params))
+	extraParams := params[keptCount:]
+
+	payload := joinInboundPayload(extraParams, msg.Trailing)
+	if payload == "" {
+		return msg
+	}
+
+	replacement := config.RedactLogPayload(payload)
+	if cmd == irc.PRIVMSG && len(params) > 0 && isServiceBot(params[0]) {
+		replacement = redactServiceBotPayload(payload)
+	}
+
+	redacted := *msg
+	if strings.HasPrefix(msg.Command, "@") {
+		newParams := make([]string, 0, 1+keptCount)
+		newParams = append(newParams, msg.Params[0])
+		newParams = append(newParams, params[:keptCount]...)
+		redacted.Params = newParams
+	} else {
+		switch {
+		case keptCount == 0:
+			redacted.Params = nil
+		case len(extraParams) > 0:
+			redacted.Params = append([]string(nil), params[:keptCount]...)
+		}
+	}
+
+	redacted.Trailing = replacement
+
+	return &redacted
+}
+
+func redactIncomingMsgForLog(msg *irc.Message, redactContent bool) *irc.Message {
+	if isSensitiveIncomingMsg(msg) {
+		return redactIncomingMsg(msg)
+	}
+
+	if !redactContent {
+		return msg
+	}
+
+	return redactInboundContentMsg(msg)
+}
+
+func incomingLogLineFor(msg *irc.Message, redactContent bool) string {
+	if !redactContent || isSensitiveIncomingMsg(msg) {
+		return incomingLogLine(msg)
+	}
+
+	redacted := redactInboundContentMsg(msg)
+	if redacted == nil {
+		return "<- <nil>"
+	}
+
+	return "<- " + redacted.String()
+}
+
+func senderLogLabel(u *bridge.UserInfo) string {
+	if u == nil {
+		return ""
+	}
+
+	return cmp.Or(u.Nick, u.Username, u.User)
+}
+
+func formatRedactedChannelOrDMEvent(eventType string, data any) (string, bool) {
+	switch e := data.(type) {
+	case *bridge.ChannelMessageEvent:
+		if e == nil {
+			return fmt.Sprintf("type=%s data=<nil>", eventType), true
+		}
+
+		return fmt.Sprintf("type=%s channel=%s channelType=%s msgID=%s parentID=%s sender=%s event=%s text=%s files=%d",
+			eventType, e.ChannelID, e.ChannelType, e.MessageID, e.ParentID, senderLogLabel(e.Sender), e.Event, config.RedactLogPayload(e.Text), len(e.Files)), true
+
+	case *bridge.DirectMessageEvent:
+		if e == nil {
+			return fmt.Sprintf("type=%s data=<nil>", eventType), true
+		}
+
+		return fmt.Sprintf("type=%s channel=%s msgID=%s parentID=%s sender=%s receiver=%s event=%s text=%s files=%d",
+			eventType, e.ChannelID, e.MessageID, e.ParentID, senderLogLabel(e.Sender), senderLogLabel(e.Receiver), e.Event, config.RedactLogPayload(e.Text), len(e.Files)), true
+
+	case *bridge.FileEvent:
+		if e == nil {
+			return fmt.Sprintf("type=%s data=<nil>", eventType), true
+		}
+
+		return fmt.Sprintf("type=%s channel=%s channelType=%s msgID=%s parentID=%s sender=%s files=%d",
+			eventType, e.ChannelID, e.ChannelType, e.MessageID, e.ParentID, senderLogLabel(e.Sender), len(e.Files)), true
+
+	case *bridge.ReactionAddEvent:
+		if e == nil {
+			return fmt.Sprintf("type=%s data=<nil>", eventType), true
+		}
+
+		return fmt.Sprintf("type=%s channel=%s channelType=%s msgID=%s parentID=%s sender=%s reaction=%s message=%s",
+			eventType, e.ChannelID, e.ChannelType, e.MessageID, e.ParentID, senderLogLabel(e.Sender), config.RedactLogPayload(e.Reaction), config.RedactLogPayload(e.Message)), true
+
+	case *bridge.ReactionRemoveEvent:
+		if e == nil {
+			return fmt.Sprintf("type=%s data=<nil>", eventType), true
+		}
+
+		return fmt.Sprintf("type=%s channel=%s channelType=%s msgID=%s parentID=%s sender=%s reaction=%s message=%s",
+			eventType, e.ChannelID, e.ChannelType, e.MessageID, e.ParentID, senderLogLabel(e.Sender), config.RedactLogPayload(e.Reaction), config.RedactLogPayload(e.Message)), true
+
+	default:
+		return "", false
+	}
+}
+
+func formatRedactedChannelStateEvent(eventType string, data any) (string, bool) {
+	switch e := data.(type) {
+	case *bridge.ChannelTopicEvent:
+		if e == nil {
+			return fmt.Sprintf("type=%s data=<nil>", eventType), true
+		}
+
+		return fmt.Sprintf("type=%s channel=%s userID=%s text=%s",
+			eventType, e.ChannelID, e.UserID, config.RedactLogPayload(e.Text)), true
+
+	case *bridge.ChannelAddEvent:
+		if e == nil {
+			return fmt.Sprintf("type=%s data=<nil>", eventType), true
+		}
+
+		return fmt.Sprintf("type=%s channel=%s adder=%s added=%d text=%s",
+			eventType, e.ChannelID, senderLogLabel(e.Adder), len(e.Added), config.RedactLogPayload(e.Text)), true
+
+	case *bridge.ChannelRemoveEvent:
+		if e == nil {
+			return fmt.Sprintf("type=%s data=<nil>", eventType), true
+		}
+
+		return fmt.Sprintf("type=%s channel=%s remover=%s removed=%d text=%s",
+			eventType, e.ChannelID, senderLogLabel(e.Remover), len(e.Removed), config.RedactLogPayload(e.Text)), true
+
+	case *bridge.ChannelInviteEvent:
+		if e == nil {
+			return fmt.Sprintf("type=%s data=<nil>", eventType), true
+		}
+
+		return fmt.Sprintf("type=%s channel=%s name=%s direct=%t inviter=%s reason=%s",
+			eventType, e.ChannelID, e.Name, e.Direct, senderLogLabel(e.Inviter), config.RedactLogPayload(e.Reason)), true
+
+	case *bridge.ChannelCreateEvent:
+		if e == nil {
+			return fmt.Sprintf("type=%s data=<nil>", eventType), true
+		}
+
+		return fmt.Sprintf("type=%s channel=%s name=%s", eventType, e.ChannelID, e.Name), true
+
+	case *bridge.ChannelDeleteEvent:
+		if e == nil {
+			return fmt.Sprintf("type=%s data=<nil>", eventType), true
+		}
+
+		return fmt.Sprintf("type=%s channel=%s", eventType, e.ChannelID), true
+
+	case *bridge.ChannelUpdateEvent:
+		if e == nil {
+			return fmt.Sprintf("type=%s data=<nil>", eventType), true
+		}
+
+		return fmt.Sprintf("type=%s channel=%s name=%s", eventType, e.ChannelID, e.Name), true
+
+	default:
+		return "", false
+	}
+}
+
+func formatRedactedBridgeEvent(event *bridge.Event) string {
+	if event == nil {
+		return "<nil>"
+	}
+
+	if summary, ok := formatRedactedChannelOrDMEvent(event.Type, event.Data); ok {
+		return summary
+	}
+
+	if summary, ok := formatRedactedChannelStateEvent(event.Type, event.Data); ok {
+		return summary
+	}
+
+	switch e := event.Data.(type) {
+	case *bridge.StatusChangeEvent:
+		if e == nil {
+			return fmt.Sprintf("type=%s data=<nil>", event.Type)
+		}
+
+		return fmt.Sprintf("type=%s userID=%s status=%s", event.Type, e.UserID, redactStatusForLog(e.Status))
+
+	case *bridge.TypingEvent:
+		if e == nil {
+			return fmt.Sprintf("type=%s data=<nil>", event.Type)
+		}
+
+		return fmt.Sprintf("type=%s channel=%s channelType=%s sender=%s", event.Type, e.ChannelID, e.ChannelType, senderLogLabel(e.Sender))
+
+	case *bridge.UserUpdateEvent:
+		if e == nil {
+			return fmt.Sprintf("type=%s data=<nil>", event.Type)
+		}
+
+		return fmt.Sprintf("type=%s user=%s", event.Type, senderLogLabel(e.User))
+
+	case *bridge.BannerChangeEvent:
+		if e == nil {
+			return fmt.Sprintf("type=%s data=<nil>", event.Type)
+		}
+
+		return fmt.Sprintf("type=%s text=%s", event.Type, config.RedactLogPayload(e.Text))
+
+	case *bridge.UsersLoadedEvent, *bridge.LogoutEvent, *bridge.ReconnectEvent:
+		return fmt.Sprintf("type=%s", event.Type)
+
+	default:
+		return fmt.Sprintf("type=%s dataType=%T [redacted]", event.Type, event.Data)
+	}
+}

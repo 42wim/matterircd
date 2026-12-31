@@ -7,6 +7,21 @@ debug = false
 # enable trace logging (default false)
 trace = false
 
+# Redact private/confidential/sensitive content in logs so debug/trace logging can
+# be left enabled safely for profiling, reconnect troubleshooting, or sharing logs.
+# Replaces sensitive payloads with a byte-length marker (e.g. "[redacted, 84B]")
+# while preserving routing metadata (targets, nicks, commands, timestamps, server
+# operational notices). Live-reloadable; can also be enabled via --redact-logs.
+# Covers inbound/outbound IRC PRIVMSG, non-server NOTICE, TOPIC, RPL_TOPIC (332),
+# RPL_LIST (322), AWAY / RPL_AWAY (301), WHOIS custom status / PII (320), PART/QUIT/KICK
+# reasons, Remote status custom notes, failed-send snippets, and mm-go-irckit event/reaction/
+# duplicate-file trace/debug logs. Complements LogExcludeUsers / LogExcludeChannels
+# (which suppress log lines entirely for specific targets).
+# Note: when ClientLogLevel or ClientAPILogLevel is set to "debug" or "trace",
+# upstream matterbridge/*client and third-party SDK logs are not redacted (a WARN
+# is emitted at startup and on reload). (default false)
+#RedactMessageLogs = false
+
 # enable gops agent (https://github.com/google/gops)
 # used to track down memory leaks/cpu profiling (default false)
 gops = false

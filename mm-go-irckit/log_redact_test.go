@@ -1,0 +1,862 @@
+package irckit
+
+import (
+	"context"
+	"errors"
+	"io"
+	"net"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/42wim/matterircd/bridge"
+	"github.com/42wim/matterircd/config"
+	"github.com/sorcix/irc"
+	"github.com/spf13/pflag"
+	"github.com/stretchr/testify/assert"
+)
+
+type redactTestBridge struct {
+	replayTestBridge
+
+	lastDMText string
+}
+
+func (b *redactTestBridge) MsgUser(_ context.Context, _, text string) (string, error) {
+	b.lastDMText = text
+
+	return "dm-msg-1", nil
+}
+
+func (b *redactTestBridge) GetChannelID(_ context.Context, _, _ string) string { return "dm-ch-1" }
+func (b *redactTestBridge) GetDMChannelID(_ context.Context, _ string) string  { return "dm-ch-1" }
+func (b *redactTestBridge) Topic(_ context.Context, _ string) string           { return "" }
+func (b *redactTestBridge) StatusUser(_ context.Context, _ string) (string, error) {
+	return "online", nil
+}
+func (b *redactTestBridge) IsOnline(_ string) bool                       { return true }
+func (b *redactTestBridge) GetPostSizeLimit() int                        { return 4000 }
+func (b *redactTestBridge) UpdateLastViewed(_ context.Context, _ string) {}
+
+type seqDecodeConn struct {
+	idx  int
+	msgs []*irc.Message
+}
+
+func (c *seqDecodeConn) Encode(_ *irc.Message) error        { return nil }
+func (c *seqDecodeConn) Close() error                       { return nil }
+func (c *seqDecodeConn) SetWriteDeadline(_ time.Time) error { return nil }
+func (c *seqDecodeConn) LocalAddr() net.Addr                { return nil }
+func (c *seqDecodeConn) RemoteAddr() net.Addr               { return nil }
+func (c *seqDecodeConn) ResolveHost() string                { return "localhost" }
+
+func (c *seqDecodeConn) Decode() (*irc.Message, error) {
+	if c.idx < len(c.msgs) {
+		m := c.msgs[c.idx]
+		c.idx++
+
+		return m, nil
+	}
+
+	return nil, io.EOF
+}
+
+type errDecodeConn struct {
+	step int
+	msg  *irc.Message
+	err  error
+}
+
+func (c *errDecodeConn) Encode(_ *irc.Message) error        { return nil }
+func (c *errDecodeConn) Close() error                       { return nil }
+func (c *errDecodeConn) SetWriteDeadline(_ time.Time) error { return nil }
+func (c *errDecodeConn) LocalAddr() net.Addr                { return nil }
+func (c *errDecodeConn) RemoteAddr() net.Addr               { return nil }
+func (c *errDecodeConn) ResolveHost() string                { return "localhost" }
+
+func (c *errDecodeConn) Decode() (*irc.Message, error) {
+	c.step++
+	if c.step == 1 {
+		return c.msg, c.err
+	}
+
+	return nil, io.EOF
+}
+
+func TestRedactOutboundWireMessages(t *testing.T) {
+	br := &replayTestBridge{
+		protocol: serviceMattermost,
+		channels: []*bridge.ChannelInfo{{ID: "ch-1", Name: "secret-proj"}},
+	}
+	u, rc := newRecordingTestUserBridge(t, "debug = true\ntrace = true\nRedactMessageLogs = true\nServerTime = true\n", br)
+	u.setBridgeLocked(br)
+
+	logBuf := setupTraceLogBuffer(t)
+
+	cases := []struct {
+		name           string
+		msg            *irc.Message
+		wireContains   string
+		logMustContain []string
+		logMustNotHave []string
+	}{
+		{
+			name: "channel PRIVMSG redacted in log but preserved on wire",
+			msg: &irc.Message{
+				Prefix:   &irc.Prefix{Name: "alice", User: "u-alice", Host: "chat.example"},
+				Command:  irc.PRIVMSG,
+				Params:   []string{"#secret-proj"},
+				Trailing: "confidential Q4 merger numbers",
+			},
+			wireContains:   "confidential Q4 merger numbers",
+			logMustContain: []string{":alice!u-alice@chat.example PRIVMSG #secret-proj :[redacted, 30B]"},
+			logMustNotHave: []string{"confidential", "merger"},
+		},
+		{
+			name: "IRCv3 server-time tagged PRIVMSG redacted while preserving tag and prefix",
+			msg: &irc.Message{
+				Command:  "@time=2026-06-01T12:00:00.000Z :alice!u-alice@chat.example PRIVMSG",
+				Params:   []string{"#secret-proj"},
+				Trailing: "tagged secret payload",
+			},
+			wireContains:   "tagged secret payload",
+			logMustContain: []string{"@time=2026-06-01T12:00:00.000Z :alice!u-alice@chat.example PRIVMSG #secret-proj :[redacted, 21B]"},
+			logMustNotHave: []string{"tagged secret payload"},
+		},
+		{
+			name: "service-bot PRIVMSG (AI summary / search output) redacted",
+			msg: &irc.Message{
+				Prefix:   &irc.Prefix{Name: "mattermost", User: "mattermost", Host: serviceName},
+				Command:  irc.PRIVMSG,
+				Params:   []string{"me"},
+				Trailing: "Summary: CEO discussed layoff plans",
+			},
+			wireContains:   "Summary: CEO discussed layoff plans",
+			logMustContain: []string{"PRIVMSG me :[redacted, 35B]"},
+			logMustNotHave: []string{"CEO", "layoff"},
+		},
+		{
+			name: "service-bot credential PRIVMSG still uses credential redaction",
+			msg: &irc.Message{
+				Prefix:   &irc.Prefix{Name: "signal", User: "signal", Host: serviceName},
+				Command:  irc.PRIVMSG,
+				Params:   []string{"me"},
+				Trailing: "Signal device linked. Save this login password: super-secret-pass",
+			},
+			wireContains:   "super-secret-pass",
+			logMustContain: []string{"-> PRIVMSG signal [credentials redacted]"},
+			logMustNotHave: []string{"super-secret-pass"},
+		},
+		{
+			name: "ghost NOTICE (@channel mention / m.notice) redacted",
+			msg: &irc.Message{
+				Prefix:   &irc.Prefix{Name: "bob", User: "u-bob", Host: "chat.example"},
+				Command:  irc.NOTICE,
+				Params:   []string{"#secret-proj"},
+				Trailing: "@channel production DB password rotated",
+			},
+			wireContains:   "production DB password rotated",
+			logMustContain: []string{"NOTICE #secret-proj :[redacted, 39B]"},
+			logMustNotHave: []string{"production DB password"},
+		},
+		{
+			name: "remote user literally named system sending NOTICE is redacted",
+			msg: &irc.Message{
+				Prefix:   &irc.Prefix{Name: systemUser, User: "u-real-sys", Host: "chat.example"},
+				Command:  irc.NOTICE,
+				Params:   []string{"#secret-proj"},
+				Trailing: "private notice from remote user named system",
+			},
+			wireContains:   "private notice from remote user named system",
+			logMustContain: []string{"NOTICE #secret-proj :[redacted, 44B]"},
+			logMustNotHave: []string{"private notice from remote user"},
+		},
+		{
+			name: "operational server NOTICE preserved intact",
+			msg: &irc.Message{
+				Prefix:   &irc.Prefix{Name: "matterircd"},
+				Command:  irc.NOTICE,
+				Params:   []string{"*"},
+				Trailing: "*** Reconnected to Mattermost (was offline for 12s)",
+			},
+			wireContains:   "Reconnected to Mattermost",
+			logMustContain: []string{"*** Reconnected to Mattermost (was offline for 12s)"},
+		},
+		{
+			name: "Remote status server NOTICE without custom text preserved",
+			msg: &irc.Message{
+				Prefix:   &irc.Prefix{Name: "matterircd"},
+				Command:  irc.NOTICE,
+				Params:   []string{"*"},
+				Trailing: "*** Remote status: \x02\x0303online\x03\x02",
+			},
+			wireContains:   "Remote status:",
+			logMustContain: []string{"Remote status:"},
+			logMustNotHave: []string{"[redacted"},
+		},
+		{
+			name: "Remote status server NOTICE with custom text preserves base status and redacts note",
+			msg: &irc.Message{
+				Prefix:   &irc.Prefix{Name: "matterircd"},
+				Command:  irc.NOTICE,
+				Params:   []string{"*"},
+				Trailing: "*** Remote status: \x02\x0353away\x03\x02: At oncology appointment",
+			},
+			wireContains:   "At oncology appointment",
+			logMustContain: []string{"*** Remote status: away: [redacted, 23B]"},
+			logMustNotHave: []string{"oncology", "appointment"},
+		},
+		{
+			name: "TOPIC and RPL_TOPIC (332) and RPL_LIST (322) redact topics",
+			msg: &irc.Message{
+				Prefix:   &irc.Prefix{Name: "matterircd"},
+				Command:  irc.RPL_TOPIC,
+				Params:   []string{"me", "#secret-proj"},
+				Trailing: "Acquisition codename: Phoenix",
+			},
+			wireContains:   "Acquisition codename: Phoenix",
+			logMustContain: []string{"332 me #secret-proj :[redacted, 29B]"},
+			logMustNotHave: []string{"Acquisition", "Phoenix"},
+		},
+		{
+			name: "RPL_LIST (322) redacts channel topic",
+			msg: &irc.Message{
+				Prefix:   &irc.Prefix{Name: "matterircd"},
+				Command:  irc.RPL_LIST,
+				Params:   []string{"me", "#secret-proj", "0"},
+				Trailing: "Board meeting notes URL",
+			},
+			wireContains:   "Board meeting notes URL",
+			logMustContain: []string{"322 me #secret-proj 0 :[redacted, 23B]"},
+			logMustNotHave: []string{"Board meeting"},
+		},
+		{
+			name: "RPL_AWAY (301) redacts custom away note",
+			msg: &irc.Message{
+				Prefix:   &irc.Prefix{Name: "matterircd"},
+				Command:  irc.RPL_AWAY,
+				Params:   []string{"me", "alice"},
+				Trailing: "away: medical leave until Friday",
+			},
+			wireContains:   "medical leave until Friday",
+			logMustContain: []string{"301 me alice :[redacted, 32B]"},
+			logMustNotHave: []string{"medical leave"},
+		},
+		{
+			name: "RPL_WHOISSPECIAL (320) redacts PII with label and custom status, preserves secure: verified",
+			msg: &irc.Message{
+				Prefix:   &irc.Prefix{Name: "matterircd"},
+				Command:  RPL_WHOISSPECIAL,
+				Params:   []string{"me", "alice"},
+				Trailing: "email: alice.private@corp.example",
+			},
+			wireContains:   "alice.private@corp.example",
+			logMustContain: []string{"320 me alice :email: [redacted, 26B]"},
+			logMustNotHave: []string{"alice.private@corp.example"},
+		},
+		{
+			name: "RPL_WHOISSPECIAL (320) keeps secure: verified intact",
+			msg: &irc.Message{
+				Prefix:   &irc.Prefix{Name: "matterircd"},
+				Command:  RPL_WHOISSPECIAL,
+				Params:   []string{"me", "alice"},
+				Trailing: "secure: verified",
+			},
+			wireContains:   "secure: verified",
+			logMustContain: []string{"320 me alice :secure: verified"},
+			logMustNotHave: []string{"[redacted"},
+		},
+		{
+			name: "RPL_WHOISSPECIAL (320) redacts online custom status",
+			msg: &irc.Message{
+				Prefix:   &irc.Prefix{Name: "matterircd"},
+				Command:  RPL_WHOISSPECIAL,
+				Params:   []string{"me", "alice"},
+				Trailing: "online: Interviewing candidate Jane Doe",
+			},
+			wireContains:   "Interviewing candidate Jane Doe",
+			logMustContain: []string{"320 me alice :[redacted, 39B]"},
+			logMustNotHave: []string{"Interviewing", "Jane Doe"},
+		},
+		{
+			name: "PART and QUIT reasons redacted",
+			msg: &irc.Message{
+				Prefix:   &irc.Prefix{Name: "alice", User: "u-alice", Host: "chat.example"},
+				Command:  irc.PART,
+				Params:   []string{"#secret-proj"},
+				Trailing: "leaving after incident review",
+			},
+			wireContains:   "leaving after incident review",
+			logMustContain: []string{"PART #secret-proj :[redacted, 29B]"},
+			logMustNotHave: []string{"incident review"},
+		},
+		{
+			name: "ERR_CANNOTSENDTOCHAN (404) redacts embedded msg snippet even with quotes",
+			msg: &irc.Message{
+				Prefix:   &irc.Prefix{Name: "matterircd"},
+				Command:  irc.ERR_CANNOTSENDTOCHAN,
+				Params:   []string{"me", "#secret-proj"},
+				Trailing: `msg "he said \"launch now\"!" could not be sent: network timeout`,
+			},
+			wireContains:   `launch now`,
+			logMustContain: []string{"404 me #secret-proj :msg [redacted, 23B] could not be sent: network timeout"},
+			logMustNotHave: []string{"launch now"},
+		},
+		{
+			name: "JOIN metadata preserved untouched",
+			msg: &irc.Message{
+				Prefix:  &irc.Prefix{Name: "alice", User: "u-alice", Host: "chat.example"},
+				Command: irc.JOIN,
+				Params:  []string{"#secret-proj"},
+			},
+			wireContains:   "JOIN #secret-proj",
+			logMustContain: []string{"JOIN #secret-proj"},
+			logMustNotHave: []string{"[redacted"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			logBuf.Reset()
+
+			_ = rc.take()
+
+			err := u.Encode(tc.msg)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			wire := rc.take()
+			assert.Contains(t, wire, tc.wireContains)
+
+			logged := logBuf.String()
+			for _, want := range tc.logMustContain {
+				assert.Contains(t, logged, want)
+			}
+
+			for _, forbid := range tc.logMustNotHave {
+				assert.NotContains(t, logged, forbid)
+			}
+		})
+	}
+}
+
+func TestRedactInboundWireMessages(t *testing.T) {
+	t.Run("disabled preserves verbatim payloads while keeping credential redaction", func(t *testing.T) {
+		msg := &irc.Message{Command: irc.PRIVMSG, Params: []string{"#ops"}, Trailing: "hello world"}
+		assert.Equal(t, "<- PRIVMSG #ops :hello world", incomingLogLineFor(msg, false))
+		assert.Same(t, msg, redactIncomingMsgForLog(msg, false))
+
+		passMsg := &irc.Message{Command: irc.PASS, Params: []string{"s3cr3t"}}
+		assert.Equal(t, "<- PASS [redacted]", incomingLogLineFor(passMsg, false))
+
+		loginMsg := &irc.Message{Command: irc.PRIVMSG, Params: []string{"mattermost"}, Trailing: "login srv team user s3cr3t"}
+		assert.Equal(t, "<- PRIVMSG mattermost :login [redacted]", incomingLogLineFor(loginMsg, false))
+	})
+
+	cases := []struct {
+		name           string
+		msg            *irc.Message
+		wantLine       string
+		wantTrailing   string
+		mustNotContain []string
+	}{
+		{
+			name:           "channel PRIVMSG",
+			msg:            &irc.Message{Command: irc.PRIVMSG, Params: []string{"#eng"}, Trailing: "secret salary info"},
+			wantLine:       "<- PRIVMSG #eng :[redacted, 18B]",
+			wantTrailing:   "[redacted, 18B]",
+			mustNotContain: []string{"secret", "salary"},
+		},
+		{
+			name:           "uncolonized multi-param PRIVMSG",
+			msg:            &irc.Message{Command: irc.PRIVMSG, Params: []string{"#eng", "secret", "words"}},
+			wantLine:       "<- PRIVMSG #eng :[redacted, 12B]",
+			wantTrailing:   "[redacted, 12B]",
+			mustNotContain: []string{"secret", "words"},
+		},
+		{
+			name:           "IRCv3 tagged PRIVMSG preserves tags",
+			msg:            &irc.Message{Command: "@+client-tag=abc", Params: []string{irc.PRIVMSG, "#eng"}, Trailing: "confidential note"},
+			wantLine:       "<- @+client-tag=abc PRIVMSG #eng :[redacted, 17B]",
+			wantTrailing:   "[redacted, 17B]",
+			mustNotContain: []string{"confidential"},
+		},
+		{
+			name:           "service-bot login keeps strict credential redaction",
+			msg:            &irc.Message{Command: irc.PRIVMSG, Params: []string{"mattermost"}, Trailing: "login srv team user topsecretpass"},
+			wantLine:       "<- PRIVMSG mattermost :login [redacted]",
+			wantTrailing:   "login [redacted]",
+			mustNotContain: []string{"topsecretpass"},
+		},
+		{
+			name:           "service-bot zero-arg known command preserved",
+			msg:            &irc.Message{Command: irc.PRIVMSG, Params: []string{"mattermost"}, Trailing: "logout"},
+			wantLine:       "<- PRIVMSG mattermost :logout",
+			wantTrailing:   "logout",
+			mustNotContain: []string{"[redacted"},
+		},
+		{
+			name:           "service-bot search preserves verb and redacts query",
+			msg:            &irc.Message{Command: irc.PRIVMSG, Params: []string{"service"}, Trailing: "search insider trading memo"},
+			wantLine:       "<- PRIVMSG service :search [redacted, 20B]",
+			wantTrailing:   "search [redacted, 20B]",
+			mustNotContain: []string{"insider", "trading", "memo"},
+		},
+		{
+			name:           "service-bot formatted verb redacts args",
+			msg:            &irc.Message{Command: irc.PRIVMSG, Params: []string{"signal"}, Trailing: "\x02link\x02 phone +15551234567"},
+			wantLine:       "<- PRIVMSG signal :link [redacted, 18B]",
+			wantTrailing:   "link [redacted, 18B]",
+			mustNotContain: []string{"15551234567"},
+		},
+		{
+			name:           "service-bot unknown verb (accidental chat message) fully redacted",
+			msg:            &irc.Message{Command: irc.PRIVMSG, Params: []string{"mattermost"}, Trailing: "oops private message in service window"},
+			wantLine:       "<- PRIVMSG mattermost :[redacted, 38B]",
+			wantTrailing:   "[redacted, 38B]",
+			mustNotContain: []string{"oops", "private", "window"},
+		},
+		{
+			name:           "NOTICE redacted",
+			msg:            &irc.Message{Command: irc.NOTICE, Params: []string{"alice"}, Trailing: "private notice body"},
+			wantLine:       "<- NOTICE alice :[redacted, 19B]",
+			wantTrailing:   "[redacted, 19B]",
+			mustNotContain: []string{"private notice"},
+		},
+		{
+			name:           "TOPIC set redacted",
+			msg:            &irc.Message{Command: irc.TOPIC, Params: []string{"#eng"}, Trailing: "secret launch date"},
+			wantLine:       "<- TOPIC #eng :[redacted, 18B]",
+			wantTrailing:   "[redacted, 18B]",
+			mustNotContain: []string{"secret launch"},
+		},
+		{
+			name:           "TOPIC query untouched",
+			msg:            &irc.Message{Command: irc.TOPIC, Params: []string{"#eng"}},
+			wantLine:       "<- TOPIC #eng",
+			wantTrailing:   "",
+			mustNotContain: []string{"[redacted"},
+		},
+		{
+			name:           "AWAY with reason redacted",
+			msg:            &irc.Message{Command: irc.AWAY, Trailing: "at therapist"},
+			wantLine:       "<- AWAY :[redacted, 12B]",
+			wantTrailing:   "[redacted, 12B]",
+			mustNotContain: []string{"therapist"},
+		},
+		{
+			name:           "AWAY uncolonized param redacted",
+			msg:            &irc.Message{Command: irc.AWAY, Params: []string{"doctor"}},
+			wantLine:       "<- AWAY :[redacted, 6B]",
+			wantTrailing:   "[redacted, 6B]",
+			mustNotContain: []string{"doctor"},
+		},
+		{
+			name:           "AWAY without reason (unaway) untouched",
+			msg:            &irc.Message{Command: irc.AWAY},
+			wantLine:       "<- AWAY",
+			wantTrailing:   "",
+			mustNotContain: []string{"[redacted"},
+		},
+		{
+			name:           "PART with reason redacted",
+			msg:            &irc.Message{Command: irc.PART, Params: []string{"#eng"}, Trailing: "resigning tomorrow"},
+			wantLine:       "<- PART #eng :[redacted, 18B]",
+			wantTrailing:   "[redacted, 18B]",
+			mustNotContain: []string{"resigning"},
+		},
+		{
+			name:           "PART without reason untouched",
+			msg:            &irc.Message{Command: irc.PART, Params: []string{"#eng"}},
+			wantLine:       "<- PART #eng",
+			wantTrailing:   "",
+			mustNotContain: []string{"[redacted"},
+		},
+		{
+			name:           "QUIT with reason redacted",
+			msg:            &irc.Message{Command: irc.QUIT, Trailing: "going to ER"},
+			wantLine:       "<- QUIT :[redacted, 11B]",
+			wantTrailing:   "[redacted, 11B]",
+			mustNotContain: []string{"going to ER"},
+		},
+		{
+			name:           "KICK with reason redacted",
+			msg:            &irc.Message{Command: irc.KICK, Params: []string{"#eng", "bob"}, Trailing: "leaked customer PII"},
+			wantLine:       "<- KICK #eng bob :[redacted, 19B]",
+			wantTrailing:   "[redacted, 19B]",
+			mustNotContain: []string{"customer PII"},
+		},
+		{
+			name:           "PASS stays credential redacted",
+			msg:            &irc.Message{Command: irc.PASS, Params: []string{"supersecret"}},
+			wantLine:       "<- PASS [redacted]",
+			wantTrailing:   "",
+			mustNotContain: []string{"supersecret"},
+		},
+		{
+			name:           "JOIN untouched",
+			msg:            &irc.Message{Command: irc.JOIN, Params: []string{"#eng"}},
+			wantLine:       "<- JOIN #eng",
+			wantTrailing:   "",
+			mustNotContain: []string{"[redacted"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			origTrailing := tc.msg.Trailing
+			origParamsLen := len(tc.msg.Params)
+
+			line := incomingLogLineFor(tc.msg, true)
+			assert.Equal(t, tc.wantLine, line)
+
+			redacted := redactIncomingMsgForLog(tc.msg, true)
+			assert.Equal(t, tc.wantTrailing, redacted.Trailing)
+
+			// Original message must never be mutated in place.
+			assert.Equal(t, origTrailing, tc.msg.Trailing)
+			assert.Len(t, tc.msg.Params, origParamsLen)
+
+			for _, forbid := range tc.mustNotContain {
+				assert.NotContains(t, line, forbid)
+				assert.NotContains(t, redacted.String(), forbid)
+			}
+		})
+	}
+}
+
+func TestRedactInboundDecodeRunCommandAndCoreLogs(t *testing.T) {
+	br := &redactTestBridge{
+		replayTestBridge: replayTestBridge{
+			protocol: serviceMattermost,
+			channels: []*bridge.ChannelInfo{{ID: "ch-1", Name: "secret-proj"}},
+		},
+	}
+
+	cfgPath := filepath.Join(t.TempDir(), "matterircd.toml")
+
+	err := os.WriteFile(cfgPath, []byte("debug = true\ntrace = true\nRedactMessageLogs = true\n[mattermost]\nHideReactions = true\n"), 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	testCfg, err := config.Load(cfgPath, pflag.NewFlagSet("test-redact-core", pflag.ContinueOnError))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Cleanup(testCfg.Close)
+
+	srv := ServerConfig{Name: "matterircd-test", Version: "test"}.Server()
+
+	s, ok := srv.(*server)
+	if !ok {
+		t.Fatal("expected *server")
+	}
+
+	rec := &captureAuditConn{}
+	u := NewUserBridge(nil, srv, testCfg, nil)
+	u.Conn = rec
+	u.Nick = "me"
+	u.User = "me"
+	u.Host = "localhost"
+	u.setBridgeLocked(br)
+	u.createLoginServices()
+	u.CreateUserFromInfo(&bridge.UserInfo{Nick: "alice", Username: "alice", User: "u-alice", Host: "chat.example", Ghost: true})
+
+	logBuf := setupTraceLogBuffer(t)
+
+	// 1. runDecodedCommand Executed & trace logs redact inbound PRIVMSG.
+	logBuf.Reset()
+	s.runDecodedCommand(u, cmdJob{
+		msg: &irc.Message{
+			Command:  irc.PRIVMSG,
+			Params:   []string{"alice"},
+			Trailing: "top secret DM text",
+		},
+	})
+
+	assert.Equal(t, "top secret DM text", br.lastDMText)
+
+	logged := logBuf.String()
+	assert.Contains(t, logged, "sending message [redacted, 18B] to user u-alice")
+	assert.Contains(t, logged, "[redacted, 18B]")
+	assert.NotContains(t, logged, "top secret DM text")
+
+	// 1b. Handler error log redacts inbound PRIVMSG too.
+	errSrv, ok := ServerConfig{
+		Name:    "matterircd-test",
+		Version: "test",
+		Commands: commands{
+			irc.PRIVMSG: {
+				Command: irc.PRIVMSG,
+				Call: func(_ Server, _ *User, _ *irc.Message) error {
+					return errors.New("synthetic send failure")
+				},
+			},
+		},
+	}.Server().(*server)
+	if !ok {
+		t.Fatal("expected *server")
+	}
+
+	logBuf.Reset()
+	errSrv.runDecodedCommand(u, cmdJob{
+		msg: &irc.Message{
+			Command:  irc.PRIVMSG,
+			Params:   []string{"#secret-proj"},
+			Trailing: "failing handler confidential msg",
+		},
+	})
+
+	logged = logBuf.String()
+	assert.Contains(t, logged, "handler error")
+	assert.Contains(t, logged, "[redacted, 32B]")
+	assert.NotContains(t, logged, "failing handler confidential msg")
+
+	// 1c. Decode paste-buffer flush trace log and B: debug log redact inbound PRIVMSG.
+	logBuf.Reset()
+
+	seqUser := NewUserBridge(nil, srv, testCfg, nil)
+	seqUser.Conn = &seqDecodeConn{
+		msgs: []*irc.Message{
+			{Command: irc.PRIVMSG, Params: []string{"#secret-proj"}, Trailing: "buffered line one secret"},
+			{Command: irc.PART, Params: []string{"#secret-proj"}, Trailing: "secret part reason"},
+		},
+	}
+	seqUser.Nick = "me"
+
+	drainDone := make(chan struct{})
+
+	go func() {
+		defer close(drainDone)
+
+		for range seqUser.DecodeCh {
+		}
+	}()
+
+	seqUser.Decode()
+	<-drainDone
+
+	logged = logBuf.String()
+	assert.Contains(t, logged, "[redacted, 24B]")
+	assert.Contains(t, logged, "[redacted, 18B]")
+	assert.NotContains(t, logged, "buffered line one secret")
+	assert.NotContains(t, logged, "secret part reason")
+
+	// 2. Decode error path redacts non-nil msg.
+	logBuf.Reset()
+
+	errUser := NewUserBridge(nil, srv, testCfg, nil)
+	errUser.Conn = &errDecodeConn{
+		msg: &irc.Message{Command: irc.PRIVMSG, Params: []string{"#secret-proj"}, Trailing: "decode failure secret"},
+		err: errors.New("broken pipe"),
+	}
+	errUser.Nick = "me"
+	errUser.Decode()
+
+	logged = logBuf.String()
+	assert.Contains(t, logged, "[redacted, 21B]")
+	assert.NotContains(t, logged, "decode failure secret")
+
+	// 3. Duplicate file debug log redacts filename/URL.
+	logBuf.Reset()
+
+	ch := srv.Channel("ch-1")
+	_ = ch.Join(u)
+
+	fileEv := &bridge.FileEvent{
+		ChannelID:   "ch-1",
+		ChannelType: "O",
+		MessageID:   "post-file-1",
+		Sender:      &bridge.UserInfo{Nick: "alice", Username: "alice", User: "u-alice", Host: "chat.example"},
+		Files: []*bridge.File{
+			{Name: "2026-executive-compensation.pdf", URL: "https://files.example/2026-executive-compensation.pdf"},
+		},
+	}
+	u.handleFileEvent(br, 0, fileEv)
+	logBuf.Reset()
+	u.handleFileEvent(br, 0, fileEv)
+
+	logged = logBuf.String()
+	assert.Contains(t, logged, "Skipping duplicate file")
+	assert.Contains(t, logged, "[redacted, 31B]")
+	assert.NotContains(t, logged, "executive-compensation")
+
+	// 4. Hidden reaction debug log redacts reaction text.
+	logBuf.Reset()
+	u.logHiddenReaction(br, &bridge.UserInfo{Nick: "alice", User: "u-alice"}, "O", "ch-1", "added reaction: ", "secret-custom-reaction")
+
+	logged = logBuf.String()
+	assert.Contains(t, logged, "Not showing reaction: added reaction: [redacted, 22B]")
+	assert.NotContains(t, logged, "secret-custom-reaction")
+
+	// 5. handleSelfStatusChangeEvent offline trace log redacts custom status note.
+	logBuf.Reset()
+	u.handleSelfStatusChangeEventFor(br, &bridge.StatusChangeEvent{
+		UserID: "me",
+		Status: "offline: In surgery recovery",
+	})
+
+	logged = logBuf.String()
+	assert.Contains(t, logged, "doing nothing as status offline: [redacted, 19B]")
+	assert.NotContains(t, logged, "surgery recovery")
+
+	// 6. traceBridgeEvent redacts all bridge event payload content while keeping metadata.
+	events := []*bridge.Event{
+		{
+			Type: "channel_message",
+			Data: &bridge.ChannelMessageEvent{
+				ChannelID:   "ch-1",
+				ChannelType: "O",
+				MessageID:   "m1",
+				Sender:      &bridge.UserInfo{Nick: "alice", Email: "alice-secret@example.com"},
+				Text:        "secret channel body",
+				Files:       []*bridge.File{{Name: "secret.pdf", URL: "https://example/secret.pdf"}},
+			},
+		},
+		{
+			Type: "direct_message",
+			Data: &bridge.DirectMessageEvent{
+				ChannelID: "dm-1",
+				MessageID: "m2",
+				Sender:    &bridge.UserInfo{Nick: "alice"},
+				Receiver:  &bridge.UserInfo{Nick: "me"},
+				Text:      "secret DM body",
+			},
+		},
+		{
+			Type: "channel_topic",
+			Data: &bridge.ChannelTopicEvent{ChannelID: "ch-1", UserID: "u-alice", Text: "secret room topic"},
+		},
+		{
+			Type: "reaction_add",
+			Data: &bridge.ReactionAddEvent{ChannelID: "ch-1", MessageID: "m1", Reaction: "secret-emoji", Message: "secret parent snippet"},
+		},
+		{
+			Type: "channel_invite",
+			Data: &bridge.ChannelInviteEvent{ChannelID: "ch-2", Name: "board", Reason: "secret board invite reason"},
+		},
+		{
+			Type: "status_change",
+			Data: &bridge.StatusChangeEvent{UserID: "u-alice", Status: "away: Dentist visit"},
+		},
+		{
+			Type: "user_update",
+			Data: &bridge.UserUpdateEvent{User: &bridge.UserInfo{Nick: "alice", Email: "hidden-email@example.com", Phone: "+15559998888"}},
+		},
+		{
+			Type: "banner_change",
+			Data: &bridge.BannerChangeEvent{Text: "confidential internal banner"},
+		},
+		{
+			Type: "future_unknown",
+			Data: struct{ Secret string }{Secret: "unknown event secret"},
+		},
+	}
+
+	logBuf.Reset()
+
+	for _, ev := range events {
+		u.traceBridgeEvent(br, ev)
+	}
+
+	logged = logBuf.String()
+	assert.Contains(t, logged, "eventchan type=channel_message channel=ch-1")
+	assert.Contains(t, logged, "eventchan type=direct_message channel=dm-1")
+	assert.Contains(t, logged, "eventchan type=channel_topic channel=ch-1")
+	assert.Contains(t, logged, "eventchan type=status_change userID=u-alice status=away: [redacted, 13B]")
+	assert.Contains(t, logged, "eventchan type=future_unknown")
+
+	for _, secret := range []string{
+		"secret channel body",
+		"secret.pdf",
+		"alice-secret@example.com",
+		"secret DM body",
+		"secret room topic",
+		"secret-emoji",
+		"secret parent snippet",
+		"secret board invite reason",
+		"Dentist visit",
+		"hidden-email@example.com",
+		"15559998888",
+		"confidential internal banner",
+		"unknown event secret",
+	} {
+		assert.NotContains(t, logged, secret)
+	}
+
+	// 7. Live reload toggling RedactMessageLogs off restores verbatim debug logging immediately.
+	err = os.WriteFile(cfgPath, []byte("debug = true\ntrace = true\nRedactMessageLogs = false\n"), 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	err = testCfg.Reload()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	logBuf.Reset()
+
+	err = u.Encode(&irc.Message{
+		Prefix:   &irc.Prefix{Name: "alice", User: "u-alice", Host: "chat.example"},
+		Command:  irc.PRIVMSG,
+		Params:   []string{"#secret-proj"},
+		Trailing: "now visible after reload",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	assert.Contains(t, logBuf.String(), "now visible after reload")
+
+	// Ensure helpers stay nil-safe.
+	var nilUser *User
+	assert.False(t, nilUser.redactMessageLogs())
+	assert.Nil(t, redactOutboundMsgForLog(nil))
+	assert.Nil(t, redactInboundContentMsg(nil))
+	assert.Equal(t, "<nil>", formatRedactedBridgeEvent(nil))
+}
+
+func TestRedactOutboundRespectsLogExcludeSkipLog(t *testing.T) {
+	br := &replayTestBridge{
+		protocol: serviceMattermost,
+		channels: []*bridge.ChannelInfo{{ID: "ch-bot", Name: "noisy-bot"}},
+	}
+	u, rc := newRecordingTestUserBridge(t, "debug = true\nRedactMessageLogs = true\n[mattermost]\nLogExcludeChannels = [\"#noisy-bot\"]\n", br)
+	u.setBridgeLocked(br)
+
+	ch := u.Srv.ChannelWithName("ch-bot", "#noisy-bot")
+	_ = ch.Join(u)
+	_ = rc.take()
+
+	logBuf := setupTraceLogBuffer(t)
+
+	// Excluded channel suppresses log lines completely (even with RedactMessageLogs=true).
+	u.handleChannelMessageEvent(br, 0, &bridge.ChannelMessageEvent{
+		ChannelID:   "ch-bot",
+		ChannelType: "O",
+		Sender:      &bridge.UserInfo{Nick: "alice", Username: "alice", User: "u-alice", Host: "chat.example"},
+		Text:        "excluded noisy payload",
+		MessageID:   "m-excl-1",
+	})
+	assert.Contains(t, rc.take(), "excluded noisy payload")
+	assert.NotContains(t, logBuf.String(), "PRIVMSG")
+	assert.NotContains(t, logBuf.String(), "excluded noisy payload")
+}
+
+func TestRedactParseThreadIDErrorLog(t *testing.T) {
+	br := &replayTestBridge{protocol: serviceMattermost}
+	u, _ := newRecordingTestUserBridge(t, "RedactMessageLogs = true\n", br)
+
+	logBuf := setupTraceLogBuffer(t)
+
+	// Valid message does not trigger error; verify helper is clean.
+	id, rest := parseThreadID(u, &irc.Message{Trailing: "@@12345678901234567890123456 secret reply"}, "ch-1")
+	assert.Equal(t, "12345678901234567890123456", id)
+	assert.Equal(t, "secret reply", rest)
+	assert.NotContains(t, logBuf.String(), "secret reply")
+}

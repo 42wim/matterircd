@@ -988,3 +988,78 @@ func TestDrainActiveConnectionsClosesLiveIRCSession(t *testing.T) {
 
 	assert.NoError(t, irckit.WaitActiveSessions(waitCtx))
 }
+
+func TestSetupLogReloadHookRedactMessageLogs(t *testing.T) {
+	prev := logger
+
+	var logBuf bytes.Buffer
+
+	l := logrus.New()
+	l.SetOutput(&logBuf)
+	logger = logrus.NewEntry(l)
+
+	t.Cleanup(func() {
+		logger = prev
+	})
+
+	cfgPath := filepath.Join(t.TempDir(), "matterircd.toml")
+
+	err := os.WriteFile(cfgPath, []byte("debug = false\nRedactMessageLogs = false\n"), 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	testCfg, err := config.Load(cfgPath, pflag.NewFlagSet("test-log-hook", pflag.ContinueOnError))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Cleanup(testCfg.Close)
+
+	stopLog := setupLogReloadHook(testCfg)
+	defer stopLog()
+
+	// Initial startup with RedactMessageLogs=false must not announce disabling.
+	assert.NotContains(t, logBuf.String(), "message log redaction")
+
+	// Live reload enabling RedactMessageLogs announces enabling.
+	logBuf.Reset()
+
+	err = os.WriteFile(cfgPath, []byte("debug = true\nRedactMessageLogs = true\n"), 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	err = testCfg.Reload()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	assert.Contains(t, logBuf.String(), "enabling debug")
+	assert.Contains(t, logBuf.String(), "enabling message log redaction")
+
+	// Unrelated reload with RedactMessageLogs still true does not re-announce.
+	logBuf.Reset()
+
+	err = testCfg.Reload()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	assert.NotContains(t, logBuf.String(), "message log redaction")
+
+	// Live reload disabling RedactMessageLogs announces disabling.
+	logBuf.Reset()
+
+	err = os.WriteFile(cfgPath, []byte("debug = true\nRedactMessageLogs = false\n"), 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	err = testCfg.Reload()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	assert.Contains(t, logBuf.String(), "disabling message log redaction")
+}

@@ -15,7 +15,9 @@ import (
 	"unicode/utf8"
 
 	"github.com/42wim/matterircd/bridge"
+	"github.com/42wim/matterircd/config"
 	"github.com/42wim/matterircd/utils"
+	"github.com/sirupsen/logrus"
 	"github.com/sorcix/irc"
 )
 
@@ -1137,7 +1139,13 @@ func CmdPrivMsg(s Server, u *User, msg *irc.Message) error {
 		case toUser.Conn == nil && toUser.getHost() == serviceName && isReservedServiceNick(toNick):
 			return nil
 		case toUser.Ghost, toUser.Me:
-			logger.Tracef("sending message %s to user %s", msg.Trailing, toUserID)
+			if logger.Logger.IsLevelEnabled(logrus.TraceLevel) {
+				if u.redactMessageLogs() {
+					logger.Tracef("sending message %s to user %s", config.RedactLogPayload(msg.Trailing), toUserID)
+				} else {
+					logger.Tracef("sending message %s to user %s", msg.Trailing, toUserID)
+				}
+			}
 			// no messages when we're not logged in
 			br := u.currentBridge()
 			if br == nil {
@@ -1820,8 +1828,13 @@ func parseThreadID(u *User, msg *irc.Message, channelID string) (string, string)
 
 	const expected = 3
 	if len(matches) != expected {
+		logTrailing := msg.Trailing
+		if u.redactMessageLogs() {
+			logTrailing = config.RedactLogPayload(msg.Trailing)
+		}
+
 		logger.Errorf("parseThreadID: expected %d matches for re match against %q, got %d",
-			expected, msg.Trailing, len(matches))
+			expected, logTrailing, len(matches))
 
 		return "", ""
 	}

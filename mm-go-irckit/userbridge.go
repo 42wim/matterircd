@@ -2289,8 +2289,13 @@ func (u *User) handleFileEvent(br bridge.Bridger, sessionGen uint64, event *brid
 		}
 
 		if event.MessageID != "" && u.hasDeliveredFile(seenKey, event.MessageID, f) {
-			if !fileLogExcluded {
-				logger.Debugf("Skipping duplicate file %q for message %s in %s", cmp.Or(f.Name, f.URL), event.MessageID, seenKey)
+			if debugEnabled && !fileLogExcluded {
+				fileLabel := cmp.Or(f.Name, f.URL)
+				if u.redactMessageLogs() {
+					fileLabel = config.RedactLogPayload(fileLabel)
+				}
+
+				logger.Debugf("Skipping duplicate file %q for message %s in %s", fileLabel, event.MessageID, seenKey)
 			}
 
 			continue
@@ -2668,7 +2673,14 @@ func (u *User) handleSelfStatusChangeEventFor(br bridge.Bridger, event *bridge.S
 		}
 	// Ignore `offline` status changes to prevent bouncing between being marked away and not.
 	case statusOffline:
-		logger.Tracef("doing nothing as status %s", event.Status)
+		if logger.Logger.IsLevelEnabled(logrus.TraceLevel) {
+			logStatus := event.Status
+			if u.redactMessageLogs() {
+				logStatus = redactStatusForLog(event.Status)
+			}
+
+			logger.Tracef("doing nothing as status %s", logStatus)
+		}
 	default:
 		if !u.away.Load() {
 			logger.Debug("setting myself away")
@@ -6427,6 +6439,11 @@ func (u *User) isLogExcludedResolvedChannelMsg(br bridge.Bridger, brCfg *config.
 
 func (u *User) logHiddenReaction(br bridge.Bridger, sender *bridge.UserInfo, channelType, channelID, text, reaction string) {
 	if logger.Logger.IsLevelEnabled(logrus.DebugLevel) && !u.isLogExcludedChannelSender(br, br.BridgeConfig(), sender, channelType, channelID) {
+		if u.redactMessageLogs() {
+			logger.Debug("Not showing reaction: " + text + config.RedactLogPayload(reaction))
+			return
+		}
+
 		logger.Debug("Not showing reaction: " + text + reaction)
 	}
 }
@@ -6465,6 +6482,11 @@ func (u *User) currentBridgeLockFree() bridge.Bridger {
 
 func (u *User) traceBridgeEvent(br bridge.Bridger, event *bridge.Event) {
 	if logger.Logger.IsLevelEnabled(logrus.TraceLevel) && !u.isLogExcludedBridgeEventFor(br, bridgeConfigOf(br), event) {
+		if u.redactMessageLogs() {
+			logger.Tracef("eventchan %s", formatRedactedBridgeEvent(event))
+			return
+		}
+
 		logger.Tracef("eventchan %s", spew.Sdump(event))
 	}
 }

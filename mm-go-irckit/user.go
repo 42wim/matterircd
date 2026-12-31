@@ -1621,16 +1621,21 @@ func (u *User) logOutboundMessage(msg *irc.Message, skipLog bool) {
 		return
 	}
 
+	logMsg := msg
+	if u.redactMessageLogs() {
+		logMsg = redactOutboundMsgForLog(msg)
+	}
+
 	switch msg.Command {
 	case irc.PONG, irc.TOPIC:
-		logger.Tracef("-> %q", msg.String())
+		logger.Tracef("-> %q", logMsg.String())
 	case irc.RPL_ENDOFBANLIST, irc.RPL_NAMREPLY, irc.RPL_WHOREPLY:
-		logger.Tracef("-> %q", msg.String())
+		logger.Tracef("-> %q", logMsg.String())
 	default:
 		if strings.Contains(strings.ToLower(msg.Command), "+typing=") {
-			logger.Tracef("-> %q", msg.String())
+			logger.Tracef("-> %q", logMsg.String())
 		} else {
-			logger.Debugf("-> %q", msg.String())
+			logger.Debugf("-> %q", logMsg.String())
 		}
 	}
 }
@@ -1803,18 +1808,20 @@ func (u *User) Decode() {
 			// trim last newline
 			bufferedMsg.Trailing = strings.TrimSpace(bufferedMsg.Trailing)
 
-			// Redact sensitive information for logging
-			logMsg := redactIncomingMsg(bufferedMsg)
-			if logMsg == bufferedMsg {
-				cmd, _ := unwrapIncomingCommand(bufferedMsg)
-				if cmd == irc.PRIVMSG && isSensitiveServiceTrailing(bufferedMsg.Trailing) {
-					redactedMsg := *bufferedMsg
-					redactedMsg.Trailing = "login [redacted]"
-					logMsg = &redactedMsg
+			if logger.Logger.IsLevelEnabled(logrus.TraceLevel) {
+				// Redact sensitive information for logging
+				logMsg := redactIncomingMsgForLog(bufferedMsg, u.redactMessageLogs())
+				if logMsg == bufferedMsg {
+					cmd, _ := unwrapIncomingCommand(bufferedMsg)
+					if cmd == irc.PRIVMSG && isSensitiveServiceTrailing(bufferedMsg.Trailing) {
+						redactedMsg := *bufferedMsg
+						redactedMsg.Trailing = redactedLoginTrailing
+						logMsg = &redactedMsg
+					}
 				}
-			}
 
-			logger.Tracef("flushing buffer: %#v", logMsg)
+				logger.Tracef("flushing buffer: %#v", logMsg)
+			}
 
 			msgToSend := bufferedMsg
 			// clear buffer
@@ -2018,7 +2025,12 @@ decodeLoop:
 
 			isClosed := errors.Is(err, net.ErrClosed) || strings.Contains(err.Error(), "use of closed network connection")
 			if !isEOF && !isClosed {
-				logger.Errorf("msg: %v err: %v", msg, err)
+				logMsg := msg
+				if msg != nil {
+					logMsg = redactIncomingMsgForLog(msg, u.redactMessageLogs())
+				}
+
+				logger.Errorf("msg: %v err: %v", logMsg, err)
 			}
 
 			break
@@ -2031,7 +2043,7 @@ decodeLoop:
 		// Don't spend time formatting every incoming message when nobody reads the log.
 		dmsg := ""
 		if logger.Logger.IsLevelEnabled(logrus.DebugLevel) {
-			dmsg = incomingLogLine(msg)
+			dmsg = incomingLogLineFor(msg, u.redactMessageLogs())
 		}
 
 		// PRIVMSG can be buffered. QUIT and PART go through the buffer as well, so that what is
@@ -2215,8 +2227,9 @@ func isSensitiveIncomingMsg(msg *irc.Message) bool {
 }
 
 const (
-	capServerTime = "server-time"
-	redactedParam = "<redacted>"
+	capServerTime         = "server-time"
+	redactedParam         = "<redacted>"
+	redactedLoginTrailing = "login [redacted]"
 )
 
 func redactIncomingMsg(msg *irc.Message) *irc.Message {
@@ -2248,7 +2261,7 @@ func redactIncomingMsg(msg *irc.Message) *irc.Message {
 		}
 	}
 
-	redacted.Trailing = "login [redacted]"
+	redacted.Trailing = redactedLoginTrailing
 
 	return &redacted
 }
