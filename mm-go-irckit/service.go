@@ -1943,7 +1943,12 @@ func dispatchHistoricalEvent(ctx context.Context, u *User, br bridge.Bridger, to
 		PreserveNewLines:   fc.PreserveNewLines,
 	}
 
-	target, from := u.scrollbackTargetAndFrom(br, channelName, scrollbackUser, nick)
+	firstFileIdx, lastFileIdx := nonNilFileBounds(files)
+	if strings.TrimSpace(text) == "" && firstFileIdx == -1 {
+		return
+	}
+
+	target, from, collapsed := u.scrollbackTargetAndFrom(br, channelName, scrollbackUser, nick)
 	hasContext := (brCfg.PrefixContext || brCfg.SuffixContext) && nick != systemUser
 
 	var scrollbackContext string
@@ -1967,14 +1972,26 @@ func dispatchHistoricalEvent(ctx context.Context, u *User, br bridge.Bridger, to
 	textToProcess := utils.WrapMessage(text, wrapLen, hardLineSplit)
 
 	lines := collectProcessedLines(textToProcess, opts)
+	if len(lines) == 0 && firstFileIdx == -1 {
+		return
+	}
+
+	if collapsed {
+		u.ensureMessagesChannel()
+	}
+
 	replyContextOpen := false
 
 	suffixOnly := !brCfg.PrefixContext && brCfg.SuffixContext
 	showMulti := brCfg.ShowContextMulti
-	firstFileIdx, lastFileIdx := nonNilFileBounds(files)
 
 	for i, line := range lines {
+		prevLine := line
+
 		line, replyContextOpen = keepReplyContextColor(line, replyContextOpen, brCfg.ReplyContextColor)
+		if line == "" && prevLine != "" {
+			continue
+		}
 
 		if nick == systemUser && !isAction && line != "" {
 			line = "\x1d" + line + "\x1d"
@@ -2029,7 +2046,7 @@ func dispatchHistoricalEvent(ctx context.Context, u *User, br bridge.Bridger, to
 	}
 }
 
-func (u *User) scrollbackTargetAndFrom(br bridge.Bridger, channel string, user *User, nick string) (string, string) {
+func (u *User) scrollbackTargetAndFrom(br bridge.Bridger, channel string, user *User, nick string) (string, string, bool) {
 	from := nick
 	otherNick := channel
 
@@ -2039,27 +2056,25 @@ func (u *User) scrollbackTargetAndFrom(br bridge.Bridger, channel string, user *
 
 	switch {
 	case u.sharedCfgFor(br).CollapseScrollback:
-		u.ensureMessagesChannel()
-
 		if strings.HasPrefix(channel, "#") {
 			from = nick + "/" + channel
 		} else if otherNick != "" {
 			from = nick + "/" + otherNick
 		}
 
-		return "&messages", from //nolint:goconst
+		return "&messages", from, true //nolint:goconst
 	case strings.HasPrefix(channel, "#"):
-		return channel, from
+		return channel, from, false
 	default:
 		// Direct Message routing:
 		// Outbound (we spoke): target is the other person's nick -> routes to their query window
 		// Inbound (they spoke): target is our nick -> routes to their query window
 		myNick := u.getNick()
 		if nick == myNick && otherNick != "" {
-			return otherNick, from
+			return otherNick, from, false
 		}
 
-		return myNick, from
+		return myNick, from, false
 	}
 }
 

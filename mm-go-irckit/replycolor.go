@@ -173,6 +173,10 @@ func isReplyContextOpener(s string) bool {
 	return false
 }
 
+func isReplyContextOpenerAt(text string, i, end int) bool {
+	return (i == 0 || text[i-1] == ' ') && isReplyContextOpener(text[i:end])
+}
+
 // findReplyContextSpan returns the byte range [start, end) of a trailing quoted
 // reply context "(re @user: msg)" / "(re: msg)" (including HighlightRepliedThreads
 // merged tags like "(re tag, @user: msg)"), ignoring known trailing suffixes.
@@ -189,6 +193,7 @@ func findReplyContextSpan(text string) (int, int, bool) {
 	depth := 0
 	bestStart := -1
 	bestDepth := math.MaxInt
+	hitZero := false
 
 	for i := end - 1; i >= 0; i-- {
 		switch text[i] {
@@ -197,7 +202,11 @@ func findReplyContextSpan(text string) (int, int, bool) {
 		case '(':
 			depth--
 
-			if (i == 0 || text[i-1] == ' ') && isReplyContextOpener(text[i:end]) {
+			if isReplyContextOpenerAt(text, i, end) {
+				if hitZero && depth >= 0 {
+					continue
+				}
+
 				if depth <= 0 {
 					return i, end, true
 				}
@@ -206,6 +215,8 @@ func findReplyContextSpan(text string) (int, int, bool) {
 					bestStart = i
 					bestDepth = depth
 				}
+			} else if depth == 0 {
+				hitZero = true
 			}
 		}
 	}
@@ -338,9 +349,14 @@ func wrapWireLine(text string, limit int, hardSplit bool) string {
 		return utils.WrapMessage(text, limit, hardSplit)
 	}
 
+	reserve := 6
+	if strings.IndexByte(text, '\x04') >= 0 {
+		reserve = 16
+	}
+
 	wrapLimit := limit
-	if wrapLimit > 12 {
-		wrapLimit -= 6
+	if wrapLimit > 2*reserve {
+		wrapLimit -= reserve
 	}
 
 	return utils.PropagateIRCColorAcrossLines(utils.WrapMessage(text, wrapLimit, hardSplit))

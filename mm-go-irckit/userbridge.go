@@ -1410,7 +1410,12 @@ func (u *User) handleDirectMessageEvent(br bridge.Bridger, sessionGen uint64, ev
 
 		pendingEmpty = pendingEmpty[:0]
 
+		prevLine := line
+
 		line, replyContextOpen = keepReplyContextColor(line, replyContextOpen, brCfg.ReplyContextColor)
+		if line == "" && prevLine != "" {
+			return
+		}
 
 		emitLine(line)
 
@@ -2058,7 +2063,12 @@ func (u *User) handleChannelMessageEvent(br bridge.Bridger, sessionGen uint64, e
 
 		pendingEmpty = pendingEmpty[:0]
 
+		prevLine := line
+
 		line, replyContextOpen = keepReplyContextColor(line, replyContextOpen, brCfg.ReplyContextColor)
+		if line == "" && prevLine != "" {
+			return
+		}
 
 		emitLine(line)
 
@@ -4991,7 +5001,12 @@ func (u *User) replayHistoryEvents(ctx context.Context, br bridge.Bridger, brcha
 		firstFileIdx, lastFileIdx := nonNilFileBounds(files)
 
 		for i, line := range lines {
+			prevLine := line
+
 			line, replyContextOpen = keepReplyContextColor(line, replyContextOpen, brCfg.ReplyContextColor)
+			if line == "" && prevLine != "" {
+				continue
+			}
 
 			if nick == systemUser && line != "" {
 				line = "\x1d" + line + "\x1d"

@@ -85,6 +85,7 @@ func TestColorizeReplyContext(t *testing.T) {
 		{name: "empty reply", text: "(re @alice: hello)", want: "\x0314(re @alice: hello)\x03"},
 		{name: "unknown sender", text: "ok (re: hello)", want: "ok \x0314(re: hello)\x03"},
 		{name: "parentheses in quoted message", text: "ok (re @alice: a (re: b) :))", want: "ok \x0314(re @alice: a (re: b) :))\x03"},
+		{name: "unbalanced open paren in quoted message", text: "ok (re @alice: (foo) and :()", want: "ok \x0314(re @alice: (foo) and :()\x03"},
 		{name: "nested reply context", text: "ok (re @alice: see (re @bob: deploy))", want: "ok \x0314(re @alice: see (re @bob: deploy))\x03"},
 		{name: "nested reply in unknown sender", text: "ok (re: see (re @bob: deploy))", want: "ok \x0314(re: see (re @bob: deploy))\x03"},
 		{name: "body mention of re before actual context", text: "see (re @alice: foo) please (re @bob: bar)", want: "see (re @alice: foo) please \x0314(re @bob: bar)\x03"},
@@ -107,6 +108,7 @@ func TestColorizeReplyContext(t *testing.T) {
 			want: "ok \x0314(re @alice: hello)\x03" + utils.AttachmentMarkerEnd + " (@me)",
 		},
 		{name: "highlight tag only", text: "ok (re @me)", want: "ok (re @me)"},
+		{name: "body mention followed by unrelated trailing parenthetical", text: "see (re @alice: hello) for context (FYI)", want: "see (re @alice: hello) for context (FYI)"},
 		{name: "not at the end", text: "see (re @alice: hello) please", want: "see (re @alice: hello) please"},
 		{name: "no context", text: "ok (really)", want: "ok (really)"},
 	}
@@ -128,6 +130,11 @@ func TestStripReplyContextSharedParsing(t *testing.T) {
 
 	direct, broadcast = classifyReplayMention("OK (re: heads up @here)", testBridgeUser)
 	assert.False(t, direct)
+	assert.False(t, broadcast)
+
+	// Disjoint trailing parenthetical must not cause an earlier (re @...) in the body to eat mentions.
+	direct, broadcast = classifyReplayMention("see (re @alice: hello) for context @"+testBridgeUser+" (FYI)", testBridgeUser)
+	assert.True(t, direct)
 	assert.False(t, broadcast)
 }
 
@@ -479,6 +486,56 @@ func TestReplyContextColorUnclosedCodeFenceNoSentinelLeak(t *testing.T) {
 	out := rc.take()
 	assert.Contains(t, out, "Println")
 	assert.NotContains(t, out, utils.ReplyContextEndMarker)
+}
+
+func TestReplyContextColorEmptyScrollbackDoesNotJoinMessages(t *testing.T) {
+	u, br, rc := newReplyColorTestBridge(t, replyColorTestConfig)
+
+	dispatchHistoricalEvent(u.sessionContext(), u, br, nil, &bridge.Event{
+		Type: "channel_message",
+		Data: &bridge.ChannelMessageEvent{
+			ChannelID: "C1",
+			Sender:    replyColorTestSender(),
+			MessageID: "m-empty",
+			Text:      "   ",
+			CreateAt:  1700000000000,
+		},
+	}, "", nil, false)
+
+	assert.Empty(t, rc.take())
+
+	_, hasMessages := u.Srv.HasChannel("&messages")
+	assert.False(t, hasMessages)
+}
+
+func TestWrapWireLineHexBudgetAndColoredBlockquote(t *testing.T) {
+	const limit = 60
+
+	hexLine := "\x040088ff,112233" + strings.Repeat("a", 90) + "\x04"
+	wrappedHex := wrapWireLine(hexLine, limit, true)
+	hexLines := strings.Split(wrappedHex, "\n")
+	assert.Greater(t, len(hexLines), 1)
+
+	for i, l := range hexLines {
+		assert.LessOrEqual(t, len(l), limit, "hex wire line %d exceeded limit %d: len=%d", i, limit, len(l))
+		assert.True(t, strings.HasPrefix(l, "\x040088ff,112233"), "line %d missing hex open: %q", i, l)
+		assert.True(t, strings.HasSuffix(l, "\x04"), "line %d missing hex close: %q", i, l)
+	}
+
+	bqLine := "\x0303|\x0314 " + strings.Repeat("word ", 20) + "end\x03"
+	wrappedBQ := wrapWireLine(bqLine, 45, false)
+	bqLines := strings.Split(wrappedBQ, "\n")
+	assert.Greater(t, len(bqLines), 1)
+
+	for i, l := range bqLines {
+		assert.True(t, strings.HasPrefix(l, "\x0303|\x0314 "), "blockquote line %d lost prefix colors: %q", i, l)
+		assert.True(t, strings.HasSuffix(l, "\x03"), "blockquote line %d missing close: %q", i, l)
+	}
+
+	// A lone end-marker line produced by a hard split collapses to empty and closes open state.
+	lone, open := keepReplyContextColor(utils.ReplyContextEndMarker, true, testReplyContextColor)
+	assert.Empty(t, lone)
+	assert.False(t, open)
 }
 
 func TestReplyContextColorOffByDefault(t *testing.T) {

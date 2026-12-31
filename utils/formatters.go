@@ -2517,8 +2517,10 @@ func (r *ambientColorRewriter) stepReset(i int) int {
 	writeIRCColorWithGuard(&r.b, r.color, rest)
 
 	// Avoid duplicate color after default inline code's closing backtick
-	// ("\x11\x0f`" + activeColor emitted by restoreTokens).
-	if strings.HasPrefix(rest, "`"+r.color) {
+	// ("\x11\x0f`" + activeColor emitted by restoreTokens), only when the
+	// code after '`' matches r.color exactly (not e.g. "\x0314,5").
+	if strings.HasPrefix(rest, "`"+r.color) &&
+		r.color[0] == '\x03' && skipIRCColorDigits(rest, 2) == 1+len(r.color) {
 		r.b.WriteByte('`')
 		r.written = i + 2 + len(r.color)
 
@@ -2583,6 +2585,21 @@ func parseIRCColorToken(s string, i int) (string, int) {
 	return s[i:end], end
 }
 
+func writePropagatedNewline(b *strings.Builder, s, activeColor string, written, i int) {
+	b.WriteString(s[written:i])
+
+	if i > 0 && s[i-1] != '\n' {
+		b.WriteByte(activeColor[0])
+	}
+
+	b.WriteByte('\n')
+
+	rest := s[i+1:]
+	if rest != "" && rest[0] != '\n' && !startsWithIRCColorCode(rest) {
+		writeIRCColorWithGuard(b, activeColor, rest)
+	}
+}
+
 // PropagateIRCColorAcrossLines closes any active IRC color before each '\n'
 // and reopens it on the following line (with a \x02\x02 guard before ",digit"
 // when needed). Returns s without allocating when no open color crosses a newline.
@@ -2613,15 +2630,7 @@ func PropagateIRCColorAcrossLines(s string) string {
 					changed = true
 				}
 
-				b.WriteString(s[written:i])
-				b.WriteByte(activeColor[0])
-				b.WriteByte('\n')
-
-				rest := s[i+1:]
-				if rest != "" && !startsWithIRCColorCode(rest) {
-					writeIRCColorWithGuard(&b, activeColor, rest)
-				}
-
+				writePropagatedNewline(&b, s, activeColor, written, i)
 				written = i + 1
 			}
 
@@ -6154,16 +6163,27 @@ checkBar:
 		return "", idx
 	}
 
-	end := idx + i + barLen
+	barEnd := idx + i + barLen
+	end := barEnd
 
 	for end < len(s) {
 		switch {
 		case s[end] == '\x0f' || s[end] == ' ' || s[end] == '\t':
 			end++
-		case s[end] == '\x03' && skipIRCColorDigits(s, end+1) == end+1:
-			end++
-		case s[end] == '\x04' && skipIRCHexDigits(s, end+1) == end+1:
-			end++
+		case s[end] == '\x03':
+			next := skipIRCColorDigits(s, end+1)
+			if next != end+1 && (i == 0 || end != barEnd) {
+				return s[idx:end], end
+			}
+
+			end = next
+		case s[end] == '\x04':
+			next := skipIRCHexDigits(s, end+1)
+			if next != end+1 && (i == 0 || end != barEnd) {
+				return s[idx:end], end
+			}
+
+			end = next
 		case end+1 < len(s) && s[end] == 0xc2 && s[end+1] == 0xa0:
 			end += 2
 		default:

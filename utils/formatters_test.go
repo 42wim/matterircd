@@ -2953,6 +2953,11 @@ func TestRestoreAmbientIRCColor(t *testing.T) {
 			want: "run \x0f\x0314`\x11\x02\x030,14foo\x11\x0f\x0314` now\x0f\x0314 ...",
 		},
 		{
+			name: "backtick followed by same foreground with background color not corrupted",
+			in:   "run \x0f`\x0314,5text",
+			want: "run \x0f\x0314`\x0314,5text",
+		},
+		{
 			name: "trailing bare reset not expanded into empty color",
 			in:   "\x0312link\x03",
 			want: "\x0312link\x03",
@@ -2968,6 +2973,11 @@ func TestRestoreAmbientIRCColor(t *testing.T) {
 				t.Errorf("RestoreAmbientIRCColor(%q) = %q, want %q", tc.in, got, tc.want)
 			}
 		})
+	}
+
+	// Single-digit ambient color must not corrupt a two-digit code after backtick.
+	if got := RestoreAmbientIRCColor("\x0f`\x0312hi", "\x031"); got != "\x0f\x031`\x0312hi" {
+		t.Errorf("RestoreAmbientIRCColor single-digit = %q, want %q", got, "\x0f\x031`\x0312hi")
 	}
 }
 
@@ -3020,6 +3030,11 @@ func TestPropagateIRCColorAcrossLines(t *testing.T) {
 			in:   "\x040088ffline1\nline2\x04",
 			want: "\x040088ffline1\x04\n\x040088ffline2\x04",
 		},
+		{
+			name: "blank line between colored lines does not emit empty color pair",
+			in:   "\x0314line1\n\nline3\x03",
+			want: "\x0314line1\x03\n\n\x0314line3\x03",
+		},
 	}
 
 	for _, tc := range tests {
@@ -3031,5 +3046,17 @@ func TestPropagateIRCColorAcrossLines(t *testing.T) {
 				t.Errorf("PropagateIRCColorAcrossLines(%q) = %q, want %q", tc.in, got, tc.want)
 			}
 		})
+	}
+
+	// Colored blockquote prefix followed immediately by restored ambient color keeps both on wrap,
+	// while an uncolored blockquote does not pull a content link color into the wrap prefix.
+	wrapped := PropagateIRCColorAcrossLines(WrapMessage("\x0303|\x0314 alpha beta gamma\x03", 18, false))
+	if wrapped != "\x0303|\x0314 alpha beta\x03\n\x0303|\x0314 gamma\x03" {
+		t.Errorf("colored blockquote wrap = %q", wrapped)
+	}
+
+	uncoloredBQ := WrapMessage("| \x0312link\x03 alpha beta gamma", 20, false)
+	if uncoloredBQ != "| \x0312link\x03 alpha\n| beta gamma" {
+		t.Errorf("uncolored blockquote wrap = %q", uncoloredBQ)
 	}
 }
