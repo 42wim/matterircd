@@ -1953,15 +1953,23 @@ func dispatchHistoricalEvent(ctx context.Context, u *User, br bridge.Bridger, to
 		}
 	}
 
-	textToProcess := utils.WrapMessage(text, wrapLen)
+	// Search terms are highlighted below, which could match the digits of the color codes.
+	if len(searchRegexes) == 0 {
+		text = colorizeReplyContext(text, parentID, brCfg.ReplyContextColor)
+	}
+
+	textToProcess := wrapReplyMessage(text, wrapLen, false, brCfg.ReplyContextColor)
 
 	lines := collectProcessedLines(textToProcess, opts)
+	replyContextOpen := false
 
 	suffixOnly := !brCfg.PrefixContext && brCfg.SuffixContext
 	showMulti := brCfg.ShowContextMulti
 	firstFileIdx, lastFileIdx := nonNilFileBounds(files)
 
 	for i, line := range lines {
+		line, replyContextOpen = keepReplyContextColor(line, replyContextOpen, brCfg.ReplyContextColor)
+
 		if nick == systemUser && !isAction && line != "" {
 			line = "\x1d" + line + "\x1d"
 		}

@@ -1690,7 +1690,7 @@ func findCodeBlockClose(line, trimmed, marker string) (int, int, bool) {
 	}
 
 	after := strings.TrimSpace(line[end:])
-	if after != "" && !strings.HasPrefix(after, "\x1d(") && !strings.HasPrefix(after, "(re @") {
+	if after != "" && !strings.HasPrefix(after, "\x1d(") && !strings.HasPrefix(trimLeadingIRCColor(after), "(re @") {
 		return -1, -1, false
 	}
 
@@ -2339,6 +2339,15 @@ func skipIRCColorDigits(s string, i int) int {
 	}
 
 	return i
+}
+
+// trimLeadingIRCColor strips the color code opening a colored "(re @user: message)".
+func trimLeadingIRCColor(s string) string {
+	if s == "" || s[0] != '\x03' {
+		return s
+	}
+
+	return s[skipIRCColorDigits(s, 1):]
 }
 
 func hasHexDigits6(s string, i int) bool {
@@ -4601,7 +4610,7 @@ func isTableTrailingSuffix(after string) bool {
 		return matched
 	}
 
-	return strings.HasPrefix(rest, "(re @") && strings.HasSuffix(rest, ")")
+	return strings.HasPrefix(trimLeadingIRCColor(rest), "(re @") && strings.HasSuffix(strings.TrimSuffix(rest, "\x03"), ")")
 }
 
 // splitTableRow splits a GFM pipe table row into trimmed cells, respecting

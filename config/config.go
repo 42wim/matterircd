@@ -186,6 +186,10 @@ type BridgeConfig struct {
 	ReplyPrefix        string
 	ShowContextMulti   bool
 
+	// IRC color codes (e.g. "\x0314"), empty when disabled
+	ReplyContextColor string
+	ReactionColor     string
+
 	// Quote in reply settings
 	QuoteThreaded bool
 	QuoteAuthor   string
@@ -555,6 +559,19 @@ func (c *Config) populateLogExcludes(bc *BridgeConfig, section string) {
 	bc.logExcludeChannelsBuilt = true
 }
 
+func (c *Config) populateColors(bc *BridgeConfig, section string) {
+	bc.ThreadContextColor = "off"
+	if key, ok := c.resolveInheritedKey(section, "ThreadContextColor"); ok {
+		bc.ThreadContextColor = c.v.GetString(key)
+	} else if c.v.IsSet("ThreadContextColor") {
+		bc.ThreadContextColor = c.v.GetString("ThreadContextColor")
+	}
+
+	// Invalid colors are reported once by warnConfigOptions and disabled here.
+	bc.ReplyContextColor, _ = parseIRCColor(c.v.GetString(c.key(section, "ReplyContextColor")))
+	bc.ReactionColor, _ = parseIRCColor(c.v.GetString(c.key(section, "ReactionColor")))
+}
+
 func (c *Config) buildBridgeConfig(section string, msgFilterCache map[string]parsedMessageFilters) BridgeConfig {
 	k := func(name string) string { return c.key(section, name) }
 
@@ -563,13 +580,6 @@ func (c *Config) buildBridgeConfig(section string, msgFilterCache map[string]par
 		shortenThreadID = c.getInt(key)
 	} else if c.v.IsSet(keyShortenThreadID) {
 		shortenThreadID = c.getInt(keyShortenThreadID)
-	}
-
-	threadContextColor := "off"
-	if key, ok := c.resolveInheritedKey(section, "ThreadContextColor"); ok {
-		threadContextColor = c.v.GetString(key)
-	} else if c.v.IsSet("ThreadContextColor") {
-		threadContextColor = c.v.GetString("ThreadContextColor")
 	}
 
 	hideThreadIDPrefix := false
@@ -603,7 +613,6 @@ func (c *Config) buildBridgeConfig(section string, msgFilterCache map[string]par
 		SuffixContext:      c.v.GetBool(k("SuffixContext")),
 		ShowContextMulti:   c.v.GetBool(k("ShowContextMulti")),
 		ThreadContext:      c.v.GetString(k("ThreadContext")),
-		ThreadContextColor: threadContextColor,
 		ShortenThreadID:    shortenThreadID,
 		HideThreadIDPrefix: hideThreadIDPrefix,
 		ReplyPrefix:        c.v.GetString(k("ReplyPrefix")),
@@ -613,6 +622,7 @@ func (c *Config) buildBridgeConfig(section string, msgFilterCache map[string]par
 
 		DirectoryURL: c.v.GetString(k("DirectoryURL")),
 	}
+	c.populateColors(&bc, section)
 	c.populateLogExcludes(&bc, section)
 	c.populateMessageFilters(&bc, section, msgFilterCache)
 
@@ -798,6 +808,19 @@ func (c *Config) warnConfigOptions() {
 		for _, key := range [...]string{"Restrict", "SkipTLSVerify"} {
 			if c.v.IsSet(sharedSec + "." + key) {
 				l.Warnf("%s.%s is protocol-specific and ignored under [%s]; set it per protocol section instead", sharedSec, key, sharedSec)
+			}
+		}
+	}
+
+	for _, section := range [...]string{
+		sectionBridge, sectionCommon,
+		sectionMattermost, sectionSlack, sectionMatrix, sectionMSTeams,
+		sectionGoogleChat, sectionRocketChat, sectionSignal, sectionWhatsApp, sectionMastodon,
+	} {
+		for _, name := range [...]string{"ReplyContextColor", "ReactionColor"} {
+			key := section + "." + name
+			if _, ok := parseIRCColor(c.v.GetString(key)); !ok {
+				l.Warnf("invalid color %s=%q, use \"off\" or an IRC color number from 0 to %d", key, c.v.GetString(key), maxIRCColor)
 			}
 		}
 	}
@@ -1816,6 +1839,25 @@ func unquoteString(s string) string {
 	}
 
 	return s
+}
+
+// maxIRCColor is the highest IRC color number, as 99 stands for the client's default color.
+const maxIRCColor = 98
+
+// parseIRCColor returns the color code for an IRC color number, or an empty string when it is
+// "off" or unset. The number is always two digits, so that digits following it stay text.
+func parseIRCColor(value string) (string, bool) {
+	value = strings.TrimSpace(value)
+	if value == "" || strings.EqualFold(value, "off") {
+		return "", true
+	}
+
+	color, err := strconv.Atoi(value)
+	if err != nil || color < 0 || color > maxIRCColor {
+		return "", false
+	}
+
+	return fmt.Sprintf("\x03%02d", color), true
 }
 
 func parseConfigDurationString(key, raw string) (time.Duration, error) {

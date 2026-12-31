@@ -502,6 +502,32 @@ func TestLastViewedSaveFileSubstitutionAndFallback(t *testing.T) {
 	assert.Equal(t, DefaultLastViewedSaveFile, rc.EffectiveLastViewedSaveFile("matrix", DefaultLastViewedSaveFile))
 }
 
+func TestReplyContextAndReactionColors(t *testing.T) {
+	logBuf := captureConfigLogs(t)
+	cfg, cfgPath := loadTestTOML(t, "[bridge]\nReplyContextColor = \"14\"\nReactionColor = 6\n\n[matrix]\nReplyContextColor = \"off\"\nReactionColor = \"0\"\n")
+
+	rc := cfg.Current()
+	assert.Equal(t, "\x0314", rc.Slack.Bridge.ReplyContextColor)
+	assert.Equal(t, "\x0306", rc.Slack.Bridge.ReactionColor)
+	assert.Empty(t, rc.Matrix.Bridge.ReplyContextColor)
+	assert.Equal(t, "\x0300", rc.Matrix.Bridge.ReactionColor)
+	assert.Empty(t, logBuf.String())
+
+	// Invalid colors are disabled, with a single warning even when all bridges inherit them.
+	writeTestFile(t, cfgPath, "[bridge]\nReplyContextColor = \"grey\"\n\n[slack]\nReactionColor = \"99\"\n")
+
+	err := cfg.Reload()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	rc = cfg.Current()
+	assert.Empty(t, rc.Slack.Bridge.ReplyContextColor)
+	assert.Empty(t, rc.Slack.Bridge.ReactionColor)
+	assert.Equal(t, 1, strings.Count(logBuf.String(), "invalid color bridge.ReplyContextColor"))
+	assert.Equal(t, 1, strings.Count(logBuf.String(), "invalid color slack.ReactionColor"))
+}
+
 func TestDeprecationWarningsAndClientLogLevels(t *testing.T) {
 	logBuf := captureConfigLogs(t)
 	cfg, cfgPath := loadTestTOML(t, "[bridge]\nShortenThreadID = 4\nThreadContextColor = \"auto\"\nHideThreadIDPrefix = true\n")
