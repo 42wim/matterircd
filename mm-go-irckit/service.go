@@ -1943,14 +1943,17 @@ func dispatchHistoricalEvent(ctx context.Context, u *User, br bridge.Bridger, to
 		PreserveNewLines:   fc.PreserveNewLines,
 	}
 
-	isAction := strings.HasPrefix(text, "\x01ACTION ") && strings.HasSuffix(text, "\x01")
-	wrapLen := u.maxLineLength()
+	target, from := u.scrollbackTargetAndFrom(br, channelName, scrollbackUser, nick)
+	hasContext := (brCfg.PrefixContext || brCfg.SuffixContext) && nick != systemUser
 
+	var scrollbackContext string
+	if hasContext {
+		scrollbackContext = u.prefixContextFor(br, channelID, msgID, parentID, "scrollback")
+	}
+
+	isAction := strings.HasPrefix(text, "\x01ACTION ") && strings.HasSuffix(text, "\x01")
 	if isAction {
 		text = text[8 : len(text)-1]
-		if wrapLen > len("\x01ACTION \x01") {
-			wrapLen -= len("\x01ACTION \x01")
-		}
 	}
 
 	// Search terms are highlighted below, which could match the digits of the color codes.
@@ -1958,7 +1961,10 @@ func dispatchHistoricalEvent(ctx context.Context, u *User, br bridge.Bridger, to
 		text = colorizeReplyContext(text, parentID, brCfg.ReplyContextColor)
 	}
 
-	textToProcess := wrapReplyMessage(text, wrapLen, false, brCfg.ReplyContextColor)
+	hardLineSplit := u.cfg.Current().HardLineSplit
+	wrapLen := u.scrollbackWrapLimit(target, from, scrollbackContext, tsStr, text, brCfg.ReplyContextColor, isAction, hardLineSplit, len(searchRegexes) > 0)
+
+	textToProcess := utils.WrapMessage(text, wrapLen, hardLineSplit)
 
 	lines := collectProcessedLines(textToProcess, opts)
 	replyContextOpen := false
@@ -1987,24 +1993,23 @@ func dispatchHistoricalEvent(ctx context.Context, u *User, br bridge.Bridger, to
 			}
 		}
 
-		currMsgID := msgID
-		currParentID := parentID
+		currContext := ""
 		showContext := showMulti || (!suffixOnly && i == 0) || (suffixOnly && lastFileIdx == -1 && i == len(lines)-1)
 
-		if !showContext {
-			currMsgID = ""
-			currParentID = ""
-		} else if i == 0 && !showMulti && brCfg.PrefixContext && nick != systemUser && isTableTopBorder(line) && (currMsgID != "" || currParentID != "") {
-			formatScrollbackMsg(u, br, channelID, channelName, scrollbackUser, nick, tsStr, timeTag, currMsgID, currParentID, "")
-			currMsgID = ""
-			currParentID = ""
+		if showContext {
+			currContext = scrollbackContext
+		}
+
+		if showContext && i == 0 && !showMulti && brCfg.PrefixContext && currContext != "" && isTableTopBorder(line) {
+			formatScrollbackMsg(u, br, target, from, tsStr, timeTag, currContext, "")
+			currContext = ""
 		}
 
 		if lineAction {
 			line = "\x01ACTION " + line + "\x01"
 		}
 
-		formatScrollbackMsg(u, br, channelID, channelName, scrollbackUser, nick, tsStr, timeTag, currMsgID, currParentID, line)
+		formatScrollbackMsg(u, br, target, from, tsStr, timeTag, currContext, line)
 	}
 
 	for i, f := range files {
@@ -2013,31 +2018,20 @@ func dispatchHistoricalEvent(ctx context.Context, u *User, br bridge.Bridger, to
 		}
 
 		fileMsg := formatFileDownloadMessage(f, fc)
-		currMsgID := msgID
-		currParentID := parentID
+		currContext := ""
 		showContext := showMulti || (!suffixOnly && len(lines) == 0 && i == firstFileIdx) || (suffixOnly && i == lastFileIdx)
 
-		if !showContext {
-			currMsgID = ""
-			currParentID = ""
+		if showContext {
+			currContext = scrollbackContext
 		}
 
-		formatScrollbackMsg(u, br, channelID, channelName, scrollbackUser, nick, tsStr, timeTag, currMsgID, currParentID, fileMsg)
+		formatScrollbackMsg(u, br, target, from, tsStr, timeTag, currContext, fileMsg)
 	}
 }
 
-func formatScrollbackMsg(u *User, br bridge.Bridger, channelID string, channel string, user *User, nick string, tsStr, timeTag string, msgID, parentID, msgText string) {
-	// Safely unwrap CTCP actions
-	isAction := strings.HasPrefix(msgText, "\x01ACTION ") && strings.HasSuffix(msgText, "\x01")
-	if isAction {
-		msgText = msgText[8 : len(msgText)-1]
-	}
-
-	var (
-		target    string
-		from      = nick
-		otherNick = channel
-	)
+func (u *User) scrollbackTargetAndFrom(br bridge.Bridger, channel string, user *User, nick string) (string, string) {
+	from := nick
+	otherNick := channel
 
 	if user != nil {
 		otherNick = u.sanitizeNick(user.getNick())
@@ -2047,33 +2041,81 @@ func formatScrollbackMsg(u *User, br bridge.Bridger, channelID string, channel s
 	case u.sharedCfgFor(br).CollapseScrollback:
 		u.ensureMessagesChannel()
 
-		target = "&messages" //nolint:goconst
-
 		if strings.HasPrefix(channel, "#") {
 			from = nick + "/" + channel
 		} else if otherNick != "" {
 			from = nick + "/" + otherNick
 		}
+
+		return "&messages", from //nolint:goconst
 	case strings.HasPrefix(channel, "#"):
-		target = channel
+		return channel, from
 	default:
 		// Direct Message routing:
 		// Outbound (we spoke): target is the other person's nick -> routes to their query window
 		// Inbound (they spoke): target is our nick -> routes to their query window
 		myNick := u.getNick()
 		if nick == myNick && otherNick != "" {
-			target = otherNick
-		} else {
-			target = myNick
+			return otherNick, from
 		}
+
+		return myNick, from
+	}
+}
+
+func (u *User) scrollbackWrapLimit(target, from, scrollbackContext, tsStr, text, replyColor string, isAction, hardLineSplit, isSearch bool) int {
+	wrapLen := u.maxLineLength()
+	if wrapLen <= 0 {
+		return wrapLen
+	}
+
+	if hardLineSplit {
+		wrapLen = max(min(wrapLen, wireTextBudget(u.scrollbackWirePrefix(from), irc.PRIVMSG, target, wrapLen)), 1)
+	}
+
+	if scrollbackContext != "" {
+		wrapLen = max(wrapLen-len(scrollbackContext)-1, 1)
+	}
+
+	if tsStr != "" {
+		wrapLen = max(wrapLen-len(tsStr)-3, 1)
+	}
+
+	if isAction {
+		wrapLen = max(wrapLen-len("\x01ACTION \x01"), 1)
+	}
+
+	if !isSearch && hasColoredReplyContext(text, replyColor) && wrapLen > 2*replyContextColorReserve {
+		wrapLen -= replyContextColorReserve
+	}
+
+	return wrapLen
+}
+
+func (u *User) scrollbackWirePrefix(from string) *irc.Prefix {
+	if from == u.getNick() {
+		return u.Prefix()
+	}
+
+	if usr, ok := u.Srv.HasUser(from); ok {
+		return usr.Prefix()
+	}
+
+	return &irc.Prefix{Name: from, User: from, Host: u.Srv.Name()}
+}
+
+func formatScrollbackMsg(u *User, br bridge.Bridger, target, from, tsStr, timeTag, threadMsgID, msgText string) {
+	// Safely unwrap CTCP actions
+	isAction := strings.HasPrefix(msgText, "\x01ACTION ") && strings.HasSuffix(msgText, "\x01")
+	if isAction {
+		msgText = msgText[8 : len(msgText)-1]
 	}
 
 	var msg string
 
 	switch {
-	case (br.BridgeConfig().PrefixContext || br.BridgeConfig().SuffixContext) && nick != systemUser:
-		threadMsgID := u.prefixContext(channelID, msgID, parentID, "scrollback")
-		msg = u.formatContextMessage(tsStr, threadMsgID, msgText)
+	case threadMsgID != "":
+		msg = u.formatContextMessageFor(br, tsStr, threadMsgID, msgText)
 	case tsStr != "":
 		msg = "[" + tsStr + "] " + msgText
 	default:
@@ -2095,14 +2137,7 @@ func (u *User) sendScrollback(target, from, msg, timeTag string) {
 		}
 	}
 
-	var prefix *irc.Prefix
-	if from == u.getNick() {
-		prefix = u.Prefix()
-	} else if usr, ok := u.Srv.HasUser(from); ok {
-		prefix = usr.Prefix()
-	} else {
-		prefix = &irc.Prefix{Name: from, User: from, Host: u.Srv.Name()}
-	}
+	prefix := u.scrollbackWirePrefix(from)
 
 	isAction := strings.HasPrefix(msg, "\x01ACTION ") && strings.HasSuffix(msg, "\x01")
 	hardLineSplit := u.cfg.Current().HardLineSplit
@@ -2117,7 +2152,7 @@ func (u *User) sendScrollback(target, from, msg, timeTag string) {
 		wrapLimit = max(wrapLimit-9, 1)
 	}
 
-	for line := range strings.SplitSeq(utils.WrapMessage(msg, wrapLimit, hardLineSplit), "\n") {
+	for line := range strings.SplitSeq(wrapWireLine(msg, wrapLimit, hardLineSplit), "\n") {
 		line = strings.TrimSuffix(line, "\r")
 		if isAction {
 			line = "\x01ACTION " + line + "\x01"

@@ -1292,10 +1292,22 @@ func (u *User) handleDirectMessageEvent(br bridge.Bridger, sessionGen uint64, ev
 	preserveNewLines := fc.PreserveNewLines
 	hardLineSplit := u.cfg.Current().HardLineSplit
 
+	hasColoredReply := hasColoredReplyContext(text, brCfg.ReplyContextColor)
+
 	// Context is added after wrapping, so reserve it or the line gets split again when sent.
-	if hardLineSplit && showContext {
+	if maxlen > 0 && hardLineSplit && (showContext || hasColoredReply) {
 		senderPrefix, targetNick := u.dmWirePrefixAndTarget(event.Sender, event.Receiver)
-		maxlen = max(min(maxlen, wireTextBudget(senderPrefix, irc.PRIVMSG, targetNick, u.maxLineLength())-len(prefix)-len(suffix)), 1)
+		budget := wireTextBudget(senderPrefix, irc.PRIVMSG, targetNick, u.maxLineLength())
+
+		if showContext {
+			budget -= len(prefix) + len(suffix)
+		}
+
+		if hasColoredReply {
+			budget -= replyContextColorReserve
+		}
+
+		maxlen = max(min(maxlen, budget), 1)
 	}
 
 	isAction := strings.HasPrefix(text, "\x01ACTION ") && strings.HasSuffix(text, "\x01")
@@ -1306,7 +1318,7 @@ func (u *User) handleDirectMessageEvent(br bridge.Bridger, sessionGen uint64, ev
 		}
 	}
 
-	text = wrapReplyMessage(text, maxlen, hardLineSplit, brCfg.ReplyContextColor)
+	text = utils.WrapMessage(text, maxlen, hardLineSplit)
 	addPrefix := false
 
 	// Remove message thread context prefix for formatting and remember to add it back
@@ -1932,9 +1944,21 @@ func (u *User) handleChannelMessageEvent(br bridge.Bridger, sessionGen uint64, e
 		cmd = irc.NOTICE
 	}
 
+	hasColoredReply := hasColoredReplyContext(text, brCfg.ReplyContextColor)
+
 	// Context is added after wrapping, so reserve it or the line gets split again when sent.
-	if hardLineSplit && showContext {
-		maxlen = max(min(maxlen, wireTextBudget(senderPrefix, cmd, ch.String(), u.maxLineLength())-len(prefix)-len(suffix)), 1)
+	if maxlen > 0 && hardLineSplit && (showContext || hasColoredReply) {
+		budget := wireTextBudget(senderPrefix, cmd, ch.String(), u.maxLineLength())
+
+		if showContext {
+			budget -= len(prefix) + len(suffix)
+		}
+
+		if hasColoredReply {
+			budget -= replyContextColorReserve
+		}
+
+		maxlen = max(min(maxlen, budget), 1)
 	}
 
 	// Unwrap CTCP ACTION before wrapping/markdown splitting so multi-line and
@@ -1947,7 +1971,7 @@ func (u *User) handleChannelMessageEvent(br bridge.Bridger, sessionGen uint64, e
 		}
 	}
 
-	text = wrapReplyMessage(text, maxlen, hardLineSplit, brCfg.ReplyContextColor)
+	text = utils.WrapMessage(text, maxlen, hardLineSplit)
 	addPrefix := false
 
 	// Remove message thread context prefix for formatting and remember to add it back
@@ -3693,7 +3717,7 @@ func (u *User) createSpoof(ctx context.Context, br bridge.Bridger, mmchannel *br
 
 		hardLineSplit := u.cfg.Current().HardLineSplit
 
-		for line := range strings.SplitSeq(utils.WrapMessage(msg, wrapLimit, hardLineSplit), "\n") {
+		for line := range strings.SplitSeq(wrapWireLine(msg, wrapLimit, hardLineSplit), "\n") {
 			line = strings.TrimSuffix(line, "\r")
 			if isAction {
 				line = "\x01ACTION " + line + "\x01"
@@ -4023,11 +4047,12 @@ func isMentionBoundaryEnd(text string, end int) bool {
 }
 
 func stripReplyContext(text string) string {
-	trimmed := strings.TrimSuffix(text, "\x01")
-	trimmed = strings.TrimSuffix(trimmed, utils.AttachmentMarkerEnd)
+	if start, _, ok := findReplyContextSpan(text); ok {
+		if start > 0 && text[start-1] == ' ' {
+			return text[:start-1]
+		}
 
-	if idx := strings.LastIndex(trimmed, " (re @"); idx >= 0 && strings.HasSuffix(trimmed, ")") {
-		return trimmed[:idx]
+		return text[:start]
 	}
 
 	return text
@@ -4952,7 +4977,11 @@ func (u *User) replayHistoryEvents(ctx context.Context, br bridge.Bridger, brcha
 		}
 
 		coloredText := colorizeReplyContext(text, parentID, brCfg.ReplyContextColor)
-		textToProcess := wrapReplyMessage(coloredText, wrapLimit, hardLineSplit, brCfg.ReplyContextColor)
+		if hasColoredReplyContext(coloredText, brCfg.ReplyContextColor) && wrapLimit > 2*replyContextColorReserve {
+			wrapLimit -= replyContextColorReserve
+		}
+
+		textToProcess := utils.WrapMessage(coloredText, wrapLimit, hardLineSplit)
 
 		lines := collectProcessedLines(textToProcess, opts)
 		replyContextOpen := false
@@ -5233,7 +5262,7 @@ func (u *User) msgSpoofUserTimeSkipLog(sender *User, rcvuser, text, timeTag stri
 		limit = max(limit-len("\x01ACTION \x01"), 1)
 	}
 
-	text = utils.WrapMessage(text, limit, hardLineSplit)
+	text = wrapWireLine(text, limit, hardLineSplit)
 
 	if skipLog != nil {
 		return u.encodeLinesWithSkip(msg, text, isAction, *skipLog)
@@ -6018,8 +6047,8 @@ func (u *User) formatContextMessageFor(br bridge.Bridger, ts, threadMsgID, msg s
 	return formattedMsg
 }
 
-func (u *User) prefixContext(channelID, messageID, parentID, event string) string {
-	return u.prefixContextFor(u.currentBridge(), channelID, messageID, parentID, event)
+func (u *User) prefixContext(channelID, messageID, parentID, event string) {
+	_ = u.prefixContextFor(u.currentBridge(), channelID, messageID, parentID, event)
 }
 
 func (u *User) prefixContextFor(br bridge.Bridger, channelID, messageID, parentID, event string, logExcluded ...bool) string {
