@@ -196,6 +196,13 @@ func (m *Matrix) handleRedaction(r *matrixclient.Redaction, direct bool, peer id
 		return
 	}
 
+	// Redacting the root event invalidates any tracked latest edit so
+	// fetchEventWithBody cannot resurrect deleted edited text via the edit event.
+	// Keep editEventIDs intact so later redactions of edit events stay suppressed.
+	if m.latestEditIDs != nil {
+		m.latestEditIDs.Remove(r.TargetID)
+	}
+
 	m.editMu.Unlock()
 
 	text, hasText := m.msgTextCache.Get(r.TargetID)

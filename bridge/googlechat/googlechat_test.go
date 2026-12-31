@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -2164,4 +2165,117 @@ func TestGoogleChatDMReceiverForRespectsCallerCtx(t *testing.T) {
 	assert.Equal(t, "u-peer-uncached", dmEv.Receiver.User)
 	assert.Nil(t, gc.GetUser("u-peer-uncached"))
 	assert.False(t, g.isUserResolveCoolingDown("u-peer-uncached", time.Now()))
+}
+
+func TestGoogleChatAuthExpiredBlocksDebouncedTokenSave(t *testing.T) {
+	tokenFile := filepath.Join(t.TempDir(), "gchat-tokens.json")
+	cfg := loadTestGoogleChatConfig(t, "[googlechat]\nTokenSaveFile = \""+tokenFile+"\"\n")
+
+	g := &GoogleChat{
+		cfg:               cfg,
+		ctx:               t.Context(),
+		done:              make(chan struct{}),
+		tokenSaveDebounce: 50 * time.Millisecond,
+	}
+
+	initial := googlechatclient.TokenState{
+		Cookies:   map[string]string{"SID": "old-sid", "__Secure-1PSIDCC": "cc-1"},
+		XSRFToken: "xsrf-1",
+	}
+	g.handleTokenUpdate(tokenFile, initial)
+
+	// Rolling PSIDCC update arms the debounced timer without writing immediately.
+	rolling := googlechatclient.TokenState{
+		Cookies:   map[string]string{"SID": "old-sid", "__Secure-1PSIDCC": "cc-2"},
+		XSRFToken: "xsrf-1",
+	}
+	g.handleTokenUpdate(tokenFile, rolling)
+
+	// Auth expiry closes token writes and cancels the pending debounce timer.
+	isAuth, _, _ := g.prepareWsDisconnect(googlechatclient.ErrAuthExpired)
+	assert.True(t, isAuth)
+	assert.True(t, g.authExpired.Load())
+
+	// Simulate user saving fresh cookies to TokenSaveFile externally.
+	freshContent := []byte(`{"cookies":{"SID":"fresh-user-sid"}}`)
+
+	err := os.WriteFile(tokenFile, freshContent, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Wait past the debounce interval and also attempt a direct post-expiry handleTokenUpdate.
+	time.Sleep(100 * time.Millisecond)
+
+	staleState := googlechatclient.TokenState{
+		Cookies: map[string]string{"SID": "stale-sid"},
+	}
+	staleState.XSRFToken = "xsrf-stale" //nolint:gosec // test fixture
+	g.handleTokenUpdate(tokenFile, staleState)
+
+	got, err := os.ReadFile(tokenFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	assert.Equal(t, string(freshContent), string(got))
+}
+
+func TestGoogleChatHandleMemberRemoveEmitsRemoveBeforeRename(t *testing.T) {
+	evCh := make(chan *bridge.Event, 8)
+	gc := googlechatclient.New(googlechatclient.Credentials{})
+	gc.User = &googlechatclient.User{ID: "u-me", DisplayName: "Me"}
+	gc.CacheUser(gc.User)
+	gc.CacheUser(&googlechatclient.User{ID: "u-alice", DisplayName: "Alice"})
+	gc.CacheUser(&googlechatclient.User{ID: "u-bob", DisplayName: "Bob"})
+	gc.CacheChannel(&googlechatclient.Conversation{
+		ID:              "dm/GRP",
+		IsDMGroup:       true,
+		Type:            googlechatclient.ConversationGroupDM,
+		Members:         []string{"u-me", "u-alice", "u-bob"},
+		MembershipState: 2,
+	})
+	_ = gc.Logout(t.Context())
+
+	g := &GoogleChat{
+		gc:        gc,
+		cfg:       loadTestGoogleChatConfig(t, ""),
+		ctx:       t.Context(),
+		done:      make(chan struct{}),
+		eventChan: evCh,
+		chanByID:  make(map[string]string),
+		idByChan:  make(map[string]string),
+		nickByID:  make(map[string]string),
+		idByNick:  make(map[string]string),
+		realByID:  make(map[string]string),
+	}
+	g.rebuildNames()
+
+	// Remove u-bob from the unnamed Group DM so its derived channel slug changes (alice-bob -> alice).
+	gc.CacheChannel(&googlechatclient.Conversation{
+		ID:              "dm/GRP",
+		IsDMGroup:       true,
+		Type:            googlechatclient.ConversationGroupDM,
+		Members:         []string{"u-me", "u-alice"},
+		MembershipState: 2,
+	})
+
+	g.handleMemberChange(&googlechatclient.Message{
+		Channel:   "dm/GRP",
+		UserID:    "u-me",
+		Members:   []string{"u-bob"},
+		Timestamp: time.Now(),
+	}, false)
+
+	var types []string
+	for len(evCh) > 0 {
+		types = append(types, (<-evCh).Type)
+	}
+
+	remIdx := slices.Index(types, "channel_remove")
+	updIdx := slices.Index(types, "channel_update")
+
+	assert.NotEqual(t, -1, remIdx, "expected channel_remove event, got %v", types)
+	assert.NotEqual(t, -1, updIdx, "expected channel_update event, got %v", types)
+	assert.Less(t, remIdx, updIdx, "channel_remove must precede channel_update, got %v", types)
 }

@@ -112,6 +112,7 @@ func (g *GoogleChat) handleDisconnected(err error) {
 	if errors.Is(err, googlechatclient.ErrAuthExpired) {
 		g.authExpired.Store(true)
 		g.connected.Store(false)
+		g.closeTokenWrites()
 	} else if g.gc == nil || !g.gc.WsConnected() {
 		g.connected.Store(false)
 	}
@@ -440,7 +441,10 @@ func (g *GoogleChat) handleMemberChange(msg *googlechatclient.Message, added boo
 	g.batchResolveUsers(g.ctx, msg.UserID, msg.Members)
 
 	renamed, changedUsers := g.rebuildNamesWithDiff()
-	g.emitRenamedChannels(renamed, "")
+	if added {
+		g.emitRenamedChannels(renamed, "")
+	}
+
 	g.emitUpdatedUsers(changedUsers)
 
 	actor := g.userInfoFromCache(msg.UserID)
@@ -453,9 +457,21 @@ func (g *GoogleChat) handleMemberChange(msg *googlechatclient.Message, added boo
 	}
 
 	if len(users) == 0 {
+		if !added {
+			g.emitRenamedChannels(renamed, "")
+		}
+
 		return
 	}
 
+	g.emitMemberChangeEvent(msg, added, actor, users)
+
+	if !added {
+		g.emitRenamedChannels(renamed, "")
+	}
+}
+
+func (g *GoogleChat) emitMemberChangeEvent(msg *googlechatclient.Message, added bool, actor *bridge.UserInfo, users []*bridge.UserInfo) {
 	ts := msg.Timestamp.UnixMilli()
 	if msg.Timestamp.IsZero() || ts <= 0 {
 		ts = time.Now().UnixMilli()

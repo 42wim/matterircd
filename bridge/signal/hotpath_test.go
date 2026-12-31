@@ -1478,7 +1478,8 @@ func TestSignalAuditB1AndParityFixes(t *testing.T) {
 	assert.True(t, s.IsDMChannelName("aci-bob"))
 	assert.True(t, s.IsDMChannelName("aci-me"))
 
-	// #10: Group rename rehydrates members + topic when IRC slug changes.
+	// Group rename emits only ChannelUpdateEvent (mm-go-irckit preserves ghosts/topic for joined
+	// channels; omitting ChannelAddEvent/ChannelTopicEvent avoids force-joining parted groups).
 	renamedGrp := &signalclient.Group{ID: "grp-noisy", Title: "Renamed Group", Description: "ops topic", Members: []string{"aci-me", "aci-bob"}}
 	sc.CacheGroup(renamedGrp)
 	s.handleGroupUpdate(&signalclient.Message{
@@ -1504,8 +1505,8 @@ func TestSignalAuditB1AndParityFixes(t *testing.T) {
 	}
 
 	assert.True(t, sawUpdate)
-	assert.True(t, sawAdd)
-	assert.True(t, sawTopic)
+	assert.False(t, sawAdd)
+	assert.False(t, sawTopic)
 
 	// B1: Displaced-slug rename is emitted BEFORE ChannelCreateEvent, which has leading '#'.
 	displacing := &signalclient.Group{ID: "grp-a-first", Title: "Renamed Group", Members: []string{"aci-me", "aci-bob"}}
@@ -2583,4 +2584,49 @@ func TestSignalGetUserCount(t *testing.T) {
 
 	s := &Signal{sc: sc}
 	assert.Equal(t, 2, s.GetUserCount())
+}
+
+func TestSignalGroupSlugCollidingWithUsernameNotClassifiedAsDM(t *testing.T) {
+	cfgPath := filepath.Join(t.TempDir(), "signal.toml")
+
+	err := os.WriteFile(cfgPath, []byte("[signal]\n"), 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := config.Load(cfgPath, pflag.NewFlagSet("test-signal-dm-collision", pflag.ContinueOnError))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	sc := signalclient.New(signalclient.Credentials{})
+	sc.User = &signalclient.User{ACI: "aci-me", ProfileName: "Me", Me: true}
+	sc.CacheUser(sc.User)
+	sc.CacheUser(&signalclient.User{ACI: "aci-alice", Username: "alice", ProfileName: "Alice"})
+	sc.CacheGroup(&signalclient.Group{
+		ID:      "grp-alice",
+		Title:   "Alice",
+		Members: []string{"aci-me", "aci-alice"},
+	})
+
+	s := &Signal{
+		sc:            sc,
+		cfg:           cfg,
+		chanByID:      make(map[string]string),
+		idByChan:      make(map[string]string),
+		nickByACI:     make(map[string]string),
+		aciByNick:     make(map[string]string),
+		realByACI:     make(map[string]string),
+		fallbackNicks: make(map[string]string),
+	}
+	s.rebuildNames()
+
+	// Unprefixed group slug colliding with a contact username must resolve as the group, not a DM.
+	assert.False(t, s.IsDMChannelName("alice"))
+	assert.Equal(t, "grp-alice", s.GetChannelID(t.Context(), "alice", ""))
+	assert.Equal(t, "grp-alice", s.GetChannelID(t.Context(), "#alice", ""))
+
+	// Direct ACI lookups still resolve as DMs.
+	assert.True(t, s.IsDMChannelName("aci-alice"))
+	assert.Equal(t, "aci-alice", s.GetChannelID(t.Context(), "aci-alice", ""))
 }

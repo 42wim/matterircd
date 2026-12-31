@@ -1159,11 +1159,11 @@ func (s *Signal) GetChannelID(_ context.Context, name, _ string) string {
 		return s.resolveGroupChannelID(clean)
 	}
 
-	if id := s.resolveDirectChannelID(name); id != "" {
+	if id := s.channelIDByName(name); id != "" {
 		return id
 	}
 
-	if id := s.channelIDByName(name); id != "" {
+	if id := s.resolveDirectChannelID(name); id != "" {
 		return id
 	}
 
@@ -1870,11 +1870,7 @@ func (s *Signal) GetDMOtherUserID(channelName, myUserID string) (string, bool) {
 }
 
 func (s *Signal) IsDMChannelName(channelName string) bool {
-	if s.sc == nil || channelName == "" || strings.HasPrefix(channelName, "#") {
-		return false
-	}
-
-	if s.sc.GetGroup(channelName) != nil {
+	if s.sc == nil || s.isNonDMChannelTarget(channelName) {
 		return false
 	}
 
@@ -1884,10 +1880,6 @@ func (s *Signal) IsDMChannelName(channelName string) bool {
 
 	if me := s.sc.Me(); me != nil && me.ACI != "" && channelName == me.ACI {
 		return true
-	}
-
-	if s.channelIDByName(channelName) != "" {
-		return false
 	}
 
 	return s.aciByIRCNick(channelName) != ""

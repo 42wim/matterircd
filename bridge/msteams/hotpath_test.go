@@ -3244,3 +3244,54 @@ func TestMSTeamsStage9bEmailOnlyNickChangeAndChannelRename(t *testing.T) {
 	assert.True(t, strings.HasPrefix(collidedNick, "asmith-"))
 	assert.False(t, shouldRebuildUserNick(mc.GetUser(u3MRI), collidedNick, "Alice Other", "user-"+shortHash(u3MRI), false))
 }
+
+func TestMSTeamsStartupAuthExpiredAtomicityAndStaleConnectedGuard(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	t.Cleanup(cancel)
+
+	mc := msteamsclient.New(msteamsclient.Credentials{})
+
+	m := &MSTeams{
+		mc:        mc,
+		cfg:       loadTestMSTeamsConfig(t),
+		ctx:       ctx,
+		cancel:    cancel,
+		done:      make(chan struct{}),
+		eventChan: make(chan *bridge.Event, 8),
+		chanByID:  make(map[string]string),
+		idByChan:  make(map[string]string),
+		nickByMRI: make(map[string]string),
+		mriByNick: make(map[string]string),
+		realByMRI: make(map[string]string),
+	}
+
+	// 1. Stale EventConnected while mc.WsConnected() is false must not flip m.connected true.
+	m.connected.Store(false)
+	m.handleConnected()
+	assert.False(t, m.connected.Load())
+
+	// handleDisconnected clears m.connected when Trouter WS is down.
+	m.connected.Store(true)
+	m.handleDisconnected(errors.New("trouter dropped"))
+	assert.False(t, m.connected.Load())
+
+	// 2. prepareWsDisconnect with ErrAuthExpired records authExpired before releasing startupMu,
+	// so finalizeStartup aborts startup and returns ErrAuthExpired rather than a dead bridge.
+	isAuth, shouldNotify, wrapped := m.prepareWsDisconnect(msteamsclient.ErrAuthExpired)
+	assert.True(t, isAuth)
+	assert.False(t, shouldNotify)
+
+	if !errors.Is(wrapped, bridge.ErrAuthExpired) {
+		t.Fatalf("expected bridge.ErrAuthExpired, got %v", wrapped)
+	}
+
+	assert.True(t, m.authExpired.Load())
+
+	br, client, err := m.finalizeStartup(t.Context(), ctx, cancel, mc, nil, nil)
+	assert.Nil(t, br)
+	assert.Nil(t, client)
+
+	if !errors.Is(err, bridge.ErrAuthExpired) {
+		t.Fatalf("expected bridge.ErrAuthExpired from finalizeStartup, got %v", err)
+	}
+}

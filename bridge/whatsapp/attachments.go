@@ -180,10 +180,7 @@ func (w *WhatsApp) hydrateAttachmentFromCache(msgID string) bool {
 		return false
 	}
 
-	expiresAt := computeMessageExpiry(cached.Timestamp, cached.ExpiresInSeconds)
-	if expiresAt.IsZero() {
-		expiresAt = meta.expiresAt
-	}
+	expiresAt := minExpiry(computeMessageExpiry(cached.Timestamp, cached.ExpiresInSeconds), meta.expiresAt)
 
 	files, fallback := w.registerAttachments(msgID, cached.Attachments, expiresAt)
 

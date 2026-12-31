@@ -220,6 +220,15 @@ func (m *MSTeams) finalizeStartup(
 	}
 
 	m.startupMu.Lock()
+	if m.authExpired.Load() {
+		m.startupMu.Unlock()
+		m.abortStartup(bridgeCancel)
+		m.logoutClientSync(ctx, mc)
+		m.awaitTokenSaves()
+
+		return nil, nil, m.storedAuthExpiredErr()
+	}
+
 	m.connected.Store(mc.Connected() && !m.preLoginDisconnected.Load())
 	m.initialLoginDone.Store(true)
 
@@ -440,9 +449,19 @@ func (m *MSTeams) prepareWsDisconnect(err error) (bool, bool, error) {
 	}
 	defer m.wg.Done()
 
+	isAuth := errors.Is(err, msteamsclient.ErrAuthExpired)
+
+	var wrapped error
+
 	m.startupMu.Lock()
 	m.initialConnectPending.Store(false)
 	m.hadDisconnect.Store(true)
+
+	if isAuth {
+		wrapped = m.recordAuthExpired(err)
+	} else {
+		m.connected.Store(false)
+	}
 
 	loginDone := m.initialLoginDone.Load()
 	if !loginDone {
@@ -450,13 +469,9 @@ func (m *MSTeams) prepareWsDisconnect(err error) (bool, bool, error) {
 	}
 	m.startupMu.Unlock()
 
-	if errors.Is(err, msteamsclient.ErrAuthExpired) {
-		wrapped := m.recordAuthExpired(err)
-
+	if isAuth {
 		return true, loginDone, wrapped
 	}
-
-	m.connected.Store(false)
 
 	if !loginDone || m.authExpired.Load() {
 		return false, false, nil

@@ -87,15 +87,29 @@ func (m *MSTeams) dispatchClientMessage(msg *msteamsclient.Message) {
 }
 
 func (m *MSTeams) handleConnected() {
-	m.connected.Store(m.isSessionActive())
+	if !m.isSessionActive() {
+		m.connected.Store(false)
+
+		return
+	}
+
+	if m.mc != nil && !m.mc.WsConnected() {
+		return
+	}
+
+	m.connected.Store(true)
 }
 
 func (m *MSTeams) handleDisconnected(err error) {
 	if errors.Is(err, msteamsclient.ErrAuthExpired) {
 		_ = m.recordAuthExpired(err)
+	} else if m.mc == nil || !m.mc.WsConnected() {
+		m.connected.Store(false)
 	}
 
-	logger.Debugf("Trouter disconnected: %v", err)
+	if logger != nil {
+		logger.Debugf("Trouter disconnected: %v", err)
+	}
 }
 
 func (m *MSTeams) sendEvent(ev *bridge.Event) {

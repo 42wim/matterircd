@@ -1586,7 +1586,11 @@ func (s *Slack) GetChannelID(ctx context.Context, name, teamID string) string {
 	}
 
 	if isChan {
-		if isSlackIDWithPrefix(name, 'D') {
+		if id := s.sc.GetCachedChannelID("#" + name); id != "" {
+			return id
+		}
+
+		if isSlackIDWithPrefix(name, 'D') && strings.EqualFold(s.sc.GetCachedChannelID(name), name) {
 			return ""
 		}
 
@@ -2299,6 +2303,11 @@ func (s *Slack) scheduleReconnectRefreshRetry(ctx context.Context, startGen uint
 	}
 }
 
+func (s *Slack) canRunDeferredReconnectRefresh(ctx context.Context, startGen uint64) bool {
+	return ctx.Err() == nil && !s.loggedOut.Load() && !s.authExpired.Load() &&
+		!s.wasDisconnected.Load() && s.reconnectRefreshGen.Load() == startGen
+}
+
 func (s *Slack) runDeferredReconnectRefresh(ctx context.Context, startGen uint64) {
 	delay := slackReconnectDeferredRetry
 
@@ -2316,14 +2325,15 @@ func (s *Slack) runDeferredReconnectRefresh(ctx context.Context, startGen uint64
 			return
 		}
 
-		if ctx.Err() != nil || s.loggedOut.Load() || s.authExpired.Load() || s.reconnectRefreshGen.Load() != startGen {
+		if !s.canRunDeferredReconnectRefresh(ctx, startGen) {
 			return
 		}
 
 		_, err := s.sc.RefreshConversationsContext(ctx)
 		if err == nil {
-			s.reconnectRefreshGen.Add(1)
-			s.triggerOnConnect(ctx, false)
+			if s.canRunDeferredReconnectRefresh(ctx, startGen) && s.reconnectRefreshGen.CompareAndSwap(startGen, startGen+1) {
+				s.triggerOnConnect(ctx, false)
+			}
 
 			return
 		}
@@ -2335,7 +2345,7 @@ func (s *Slack) runDeferredReconnectRefresh(ctx context.Context, startGen uint64
 		delay *= 2
 	}
 
-	if ctx.Err() == nil && !s.loggedOut.Load() && !s.authExpired.Load() && s.reconnectRefreshGen.Load() == startGen {
+	if s.canRunDeferredReconnectRefresh(ctx, startGen) {
 		s.triggerOnConnect(ctx, false)
 	}
 }
@@ -2376,6 +2386,8 @@ func (s *Slack) handleSlackDisconnected(ev *slack.DisconnectedEvent) {
 		s.sc.SetWSConnected(false)
 	}
 
+	s.reconnectRefreshGen.Add(1)
+
 	if !ev.Intentional {
 		if s.wasDisconnected.CompareAndSwap(false, true) {
 			s.disconnectedAt.Store(time.Now().Unix())
@@ -2400,6 +2412,8 @@ func (s *Slack) handleSlackConnectionError(ev *slack.ConnectionErrorEvent) {
 		s.sc.SetWSConnected(false)
 	}
 
+	s.reconnectRefreshGen.Add(1)
+
 	if s.wasDisconnected.CompareAndSwap(false, true) {
 		s.disconnectedAt.Store(time.Now().Unix())
 	}
@@ -2419,6 +2433,7 @@ func (s *Slack) handleSlackInvalidAuth() {
 	}
 
 	s.connected.Store(false)
+	s.reconnectRefreshGen.Add(1)
 
 	if s.sc != nil {
 		s.sc.MarkAuthExpired()
