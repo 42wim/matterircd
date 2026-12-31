@@ -1329,6 +1329,11 @@ func stripHexColors(msg string) string {
 const (
 	AttachmentMarkerStart = "\x00<ATTM>\x00"
 	AttachmentMarkerEnd   = "\x00</ATTM>\x00"
+	// ReplyContextEndByte is the raw byte of ReplyContextEndMarker.
+	ReplyContextEndByte = '\x1c'
+	// ReplyContextEndMarker delimits the end of a colored reply context across
+	// wrapping and ProcessMessageText formatting, and is stripped before output.
+	ReplyContextEndMarker = "\x1c"
 )
 
 // ProcessMessageText abstracts the parsing loop, multi-line code handling,
@@ -1690,7 +1695,7 @@ func findCodeBlockClose(line, trimmed, marker string) (int, int, bool) {
 	}
 
 	after := strings.TrimSpace(line[end:])
-	if after != "" && !strings.HasPrefix(after, "\x1d(") && !strings.HasPrefix(trimLeadingIRCColor(after), "(re @") {
+	if after != "" && !strings.HasPrefix(after, "\x1d(") && !hasReplyContextPrefix(after) {
 		return -1, -1, false
 	}
 
@@ -2341,13 +2346,307 @@ func skipIRCColorDigits(s string, i int) int {
 	return i
 }
 
-// trimLeadingIRCColor strips the color code opening a colored "(re @user: message)".
+// trimLeadingIRCColor strips the color code opening a colored reply context.
 func trimLeadingIRCColor(s string) string {
 	if s == "" || s[0] != '\x03' {
 		return s
 	}
 
 	return s[skipIRCColorDigits(s, 1):]
+}
+
+func hasReplyContextPrefix(s string) bool {
+	s = trimLeadingIRCColor(s)
+	if strings.HasPrefix(s, "(re @") || strings.HasPrefix(s, "(re: ") {
+		return true
+	}
+
+	if strings.HasPrefix(s, "(re ") {
+		if colon := strings.IndexByte(s[4:], ':'); colon > 0 {
+			return strings.Contains(s[4:4+colon], ", @")
+		}
+	}
+
+	return false
+}
+
+func startsWithIRCColorCode(s string) bool {
+	if s == "" {
+		return false
+	}
+
+	switch s[0] {
+	case '\x03':
+		return skipIRCColorDigits(s, 1) > 1
+	case '\x04':
+		return skipIRCHexDigits(s, 1) > 1
+	default:
+		return false
+	}
+}
+
+func writeIRCColorWithGuard(b *strings.Builder, color, next string) {
+	b.WriteString(color)
+
+	if needsColorOpenGuard(color, next) {
+		b.WriteString("\x02\x02")
+	}
+}
+
+// WriteIRCColor writes color (plus a zero-width \x02\x02 guard when next would
+// otherwise continue the color code) into b unless next already starts with an
+// IRC color code.
+func WriteIRCColor(b *strings.Builder, color, next string) {
+	if color == "" || startsWithIRCColorCode(next) {
+		return
+	}
+
+	writeIRCColorWithGuard(b, color, next)
+}
+
+// PrependIRCColor prepends color to s unless s already opens with an IRC color
+// code, inserting a zero-width \x02\x02 guard when s would otherwise continue
+// the color code (e.g. ",5" after a two-digit foreground code like "\x0314").
+func PrependIRCColor(color, s string) string {
+	if color == "" || startsWithIRCColorCode(s) {
+		return s
+	}
+
+	if needsColorOpenGuard(color, s) {
+		return color + "\x02\x02" + s
+	}
+
+	return color + s
+}
+
+func indexFirstIRCColorOrReset(s string) int {
+	for i := range len(s) {
+		switch s[i] {
+		case '\x03', '\x04', '\x0f':
+			return i
+		}
+	}
+
+	return -1
+}
+
+type ambientColorRewriter struct {
+	s       string
+	color   string
+	b       strings.Builder
+	written int
+	changed bool
+	hasBG   bool
+}
+
+func (r *ambientColorRewriter) flushUpTo(pos int) {
+	if !r.changed {
+		r.b.Grow(len(r.s) + 16)
+		r.changed = true
+	}
+
+	r.b.WriteString(r.s[r.written:pos])
+}
+
+func (r *ambientColorRewriter) stepMIRC(i int) int {
+	end := skipIRCColorDigits(r.s, i+1)
+	if end > i+1 {
+		if strings.IndexByte(r.s[i+1:end], ',') >= 0 {
+			r.hasBG = true
+		}
+
+		return end
+	}
+
+	hadBG := r.hasBG
+	r.hasBG = false
+
+	rest := r.s[end:]
+	if rest == "" || startsWithIRCColorCode(rest) {
+		return end
+	}
+
+	if hadBG {
+		r.flushUpTo(end)
+	} else {
+		r.flushUpTo(i)
+	}
+
+	if rest[0] != '\x03' {
+		writeIRCColorWithGuard(&r.b, r.color, rest)
+	}
+
+	r.written = end
+
+	return end
+}
+
+func (r *ambientColorRewriter) stepHex(i int) int {
+	end := skipIRCHexDigits(r.s, i+1)
+	if end > i+1 {
+		if strings.IndexByte(r.s[i+1:end], ',') >= 0 {
+			r.hasBG = true
+		}
+
+		return end
+	}
+
+	r.hasBG = false
+
+	rest := r.s[end:]
+	if rest == "" || startsWithIRCColorCode(rest) {
+		return end
+	}
+
+	r.flushUpTo(end)
+	writeIRCColorWithGuard(&r.b, r.color, rest)
+	r.written = end
+
+	return end
+}
+
+func (r *ambientColorRewriter) stepReset(i int) int {
+	r.hasBG = false
+
+	rest := r.s[i+1:]
+	if rest == "" || startsWithIRCColorCode(rest) {
+		return i + 1
+	}
+
+	r.flushUpTo(i + 1)
+	writeIRCColorWithGuard(&r.b, r.color, rest)
+
+	// Avoid duplicate color after default inline code's closing backtick
+	// ("\x11\x0f`" + activeColor emitted by restoreTokens), only when the
+	// code after '`' matches r.color exactly (not e.g. "\x0314,5").
+	if strings.HasPrefix(rest, "`"+r.color) &&
+		r.color[0] == '\x03' && skipIRCColorDigits(rest, 2) == 1+len(r.color) {
+		r.b.WriteByte('`')
+		r.written = i + 2 + len(r.color)
+
+		return r.written
+	}
+
+	r.written = i + 1
+
+	return i + 1
+}
+
+// RestoreAmbientIRCColor keeps color active across inner bare color resets
+// (\x03, \x04) and full resets (\x0f) in s, preserving inner color spans and
+// guarding trailing ",digit" text against being parsed as a background color.
+// Returns s without allocating when no reset codes require rewriting.
+func RestoreAmbientIRCColor(s, color string) string {
+	if color == "" || s == "" {
+		return s
+	}
+
+	first := indexFirstIRCColorOrReset(s)
+	if first < 0 {
+		return s
+	}
+
+	r := ambientColorRewriter{s: s, color: color}
+
+	for i := first; i < len(s); {
+		switch s[i] {
+		case '\x03':
+			i = r.stepMIRC(i)
+		case '\x04':
+			i = r.stepHex(i)
+		case '\x0f':
+			i = r.stepReset(i)
+		default:
+			i++
+		}
+	}
+
+	if !r.changed {
+		return s
+	}
+
+	r.b.WriteString(s[r.written:])
+
+	return r.b.String()
+}
+
+func parseIRCColorToken(s string, i int) (string, int) {
+	var end int
+	if s[i] == '\x03' {
+		end = skipIRCColorDigits(s, i+1)
+	} else {
+		end = skipIRCHexDigits(s, i+1)
+	}
+
+	if end == i+1 {
+		return "", end
+	}
+
+	return s[i:end], end
+}
+
+func writePropagatedNewline(b *strings.Builder, s, activeColor string, written, i int) {
+	b.WriteString(s[written:i])
+
+	if i > 0 && s[i-1] != '\n' {
+		b.WriteByte(activeColor[0])
+	}
+
+	b.WriteByte('\n')
+
+	rest := s[i+1:]
+	if rest != "" && rest[0] != '\n' && !startsWithIRCColorCode(rest) {
+		writeIRCColorWithGuard(b, activeColor, rest)
+	}
+}
+
+// PropagateIRCColorAcrossLines closes any active IRC color before each '\n'
+// and reopens it on the following line (with a \x02\x02 guard before ",digit"
+// when needed). Returns s without allocating when no open color crosses a newline.
+func PropagateIRCColorAcrossLines(s string) string {
+	if strings.IndexByte(s, '\n') < 0 || (strings.IndexByte(s, '\x03') < 0 && strings.IndexByte(s, '\x04') < 0) {
+		return s
+	}
+
+	var (
+		b           strings.Builder
+		activeColor string
+		written     int
+		changed     bool
+	)
+
+	for i := 0; i < len(s); {
+		switch s[i] {
+		case '\x03', '\x04':
+			activeColor, i = parseIRCColorToken(s, i)
+		case '\x0f':
+			activeColor = ""
+			i++
+		case '\n':
+			if activeColor != "" {
+				if !changed {
+					b.Grow(len(s) + 16)
+
+					changed = true
+				}
+
+				writePropagatedNewline(&b, s, activeColor, written, i)
+				written = i + 1
+			}
+
+			i++
+		default:
+			i++
+		}
+	}
+
+	if !changed {
+		return s
+	}
+
+	b.WriteString(s[written:])
+
+	return b.String()
 }
 
 func hasHexDigits6(s string, i int) bool {
@@ -4610,7 +4909,10 @@ func isTableTrailingSuffix(after string) bool {
 		return matched
 	}
 
-	return strings.HasPrefix(trimLeadingIRCColor(rest), "(re @") && strings.HasSuffix(strings.TrimSuffix(rest, "\x03"), ")")
+	trimmed := strings.TrimSuffix(rest, ReplyContextEndMarker)
+	trimmed = strings.TrimSuffix(trimmed, "\x03")
+
+	return hasReplyContextPrefix(rest) && strings.HasSuffix(trimmed, ")")
 }
 
 // splitTableRow splits a GFM pipe table row into trimmed cells, respecting
@@ -5861,12 +6163,27 @@ checkBar:
 		return "", idx
 	}
 
-	end := idx + i + barLen
+	barEnd := idx + i + barLen
+	end := barEnd
 
 	for end < len(s) {
 		switch {
 		case s[end] == '\x0f' || s[end] == ' ' || s[end] == '\t':
 			end++
+		case s[end] == '\x03':
+			next := skipIRCColorDigits(s, end+1)
+			if next != end+1 && (i == 0 || end != barEnd) {
+				return s[idx:end], end
+			}
+
+			end = next
+		case s[end] == '\x04':
+			next := skipIRCHexDigits(s, end+1)
+			if next != end+1 && (i == 0 || end != barEnd) {
+				return s[idx:end], end
+			}
+
+			end = next
 		case end+1 < len(s) && s[end] == 0xc2 && s[end+1] == 0xa0:
 			end += 2
 		default:

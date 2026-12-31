@@ -1155,7 +1155,7 @@ func (ch *channel) spoofLinesWithPrefixTime(prefix *irc.Prefix, lines []string, 
 			limit = max(min(limit, budget), 1)
 		}
 
-		text = utils.WrapMessage(text, limit, hardSplit)
+		text = wrapWireLine(text, limit, hardSplit)
 
 		for i, to := range users {
 			base := msg

@@ -59,6 +59,14 @@ func TestProcessMessageTextCodeBlockInlineClose(t *testing.T) {
 			},
 		},
 		{
+			name:  "standard closing fence with unknown-sender colored reply suffix",
+			input: "```\nhello\n``` \x0314(re: previous msg)\x03" + ReplyContextEndMarker,
+			wantLines: []string{
+				"🮇 hello",
+				"\x0314(re: previous msg)\x03" + ReplyContextEndMarker,
+			},
+		},
+		{
 			name:  "inline closing fence with edited suffix",
 			input: "```bash\nTesting\nTesting again\nTesting bash code block``` \x1d(✏️edited)\x1d",
 			wantLines: []string{
@@ -1081,6 +1089,36 @@ func TestProcessMessageTextTables(t *testing.T) {
 				"│ 1 │ 2 │",
 				"└───┴───┘",
 				"\x0314(re @user: hello)\x03 \x1d(edited)\x1d",
+			},
+		},
+		{
+			name: "table with colored unknown-sender reply suffix and end marker",
+			opts: ProcessMessageOpts{DisableEmoji: true, Unicode: true},
+			input: "| A | B |\n" +
+				"| - | - |\n" +
+				"| 1 | 2 | \x0314(re: hello)\x03" + ReplyContextEndMarker,
+			wantLines: []string{
+				"┌───┬───┐",
+				"│ \x02A\x02 │ \x02B\x02 │",
+				"├───┼───┤",
+				"│ 1 │ 2 │",
+				"└───┴───┘",
+				"\x0314(re: hello)\x03" + ReplyContextEndMarker,
+			},
+		},
+		{
+			name: "table with custom replied highlight colored suffix",
+			opts: ProcessMessageOpts{DisableEmoji: true, Unicode: true},
+			input: "| A | B |\n" +
+				"| - | - |\n" +
+				"| 1 | 2 | \x0314(re replied, @user: hello)\x03" + ReplyContextEndMarker,
+			wantLines: []string{
+				"┌───┬───┐",
+				"│ \x02A\x02 │ \x02B\x02 │",
+				"├───┼───┤",
+				"│ 1 │ 2 │",
+				"└───┴───┘",
+				"\x0314(re replied, @user: hello)\x03" + ReplyContextEndMarker,
 			},
 		},
 		{
@@ -2866,5 +2904,159 @@ func TestProcessMessageTextBlockquoteEmptyLines(t *testing.T) {
 				t.Errorf("ProcessMessageText() =\n%q\nwant:\n%q", got, tc.want)
 			}
 		})
+	}
+}
+
+func TestRestoreAmbientIRCColor(t *testing.T) {
+	t.Parallel()
+
+	const ambient = "\x0314"
+
+	tests := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{
+			name: "plain text unchanged",
+			in:   "(re @alice: hello world)",
+			want: "(re @alice: hello world)",
+		},
+		{
+			name: "inner foreground color reset restores ambient",
+			in:   "(re @alice: see \x0312link\x03 here)",
+			want: "(re @alice: see \x0312link\x0314 here)",
+		},
+		{
+			name: "inner background color keeps bare reset before restoring ambient",
+			in:   "(re @alice: \x030,14code\x03 here)",
+			want: "(re @alice: \x030,14code\x03\x0314 here)",
+		},
+		{
+			name: "adjacent link and url colors preserved",
+			in:   "\x0312docs\x03\u00a0\x0312(\x03\x0310https://example.com\x03\x0312)\x03 end",
+			want: "\x0312docs\x0314\u00a0\x0312(\x03\x0310https://example.com\x03\x0312)\x0314 end",
+		},
+		{
+			name: "hex color reset restores ambient",
+			in:   "\x040088ffdocs\x04 here",
+			want: "\x040088ffdocs\x04\x0314 here",
+		},
+		{
+			name: "comma digit guarded after mIRC, hex, and full resets",
+			in:   "\x0312a\x03,5 \x040088ffb\x04,6 \x0308c\x11\x0f,7 end",
+			want: "\x0312a\x0314\x02\x02,5 \x040088ffb\x04\x0314\x02\x02,6 \x0308c\x11\x0f\x0314\x02\x02,7 end",
+		},
+		{
+			name: "default inline code deduplicates trailing color after closing backtick",
+			in:   "run \x0f`\x11\x02\x030,14foo\x11\x0f`\x0314 now\x0f ...",
+			want: "run \x0f\x0314`\x11\x02\x030,14foo\x11\x0f\x0314` now\x0f\x0314 ...",
+		},
+		{
+			name: "backtick followed by same foreground with background color not corrupted",
+			in:   "run \x0f`\x0314,5text",
+			want: "run \x0f\x0314`\x0314,5text",
+		},
+		{
+			name: "trailing bare reset not expanded into empty color",
+			in:   "\x0312link\x03",
+			want: "\x0312link\x03",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			got := RestoreAmbientIRCColor(tc.in, ambient)
+			if got != tc.want {
+				t.Errorf("RestoreAmbientIRCColor(%q) = %q, want %q", tc.in, got, tc.want)
+			}
+		})
+	}
+
+	// Single-digit ambient color must not corrupt a two-digit code after backtick.
+	if got := RestoreAmbientIRCColor("\x0f`\x0312hi", "\x031"); got != "\x0f\x031`\x0312hi" {
+		t.Errorf("RestoreAmbientIRCColor single-digit = %q, want %q", got, "\x0f\x031`\x0312hi")
+	}
+}
+
+func TestPrependIRCColor(t *testing.T) {
+	t.Parallel()
+
+	if got := PrependIRCColor("\x0314", "hello"); got != "\x0314hello" {
+		t.Errorf("PrependIRCColor plain = %q", got)
+	}
+
+	if got := PrependIRCColor("\x0314", ",500"); got != "\x0314\x02\x02,500" {
+		t.Errorf("PrependIRCColor comma-digit = %q", got)
+	}
+
+	if got := PrependIRCColor("\x0314", "\x0303| text"); got != "\x0303| text" {
+		t.Errorf("PrependIRCColor already colored = %q", got)
+	}
+}
+
+func TestPropagateIRCColorAcrossLines(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{
+			name: "single line unchanged",
+			in:   "\x0314hello\x03",
+			want: "\x0314hello\x03",
+		},
+		{
+			name: "closed color before newline unchanged",
+			in:   "\x0303[tag]\x03 line1\nline2",
+			want: "\x0303[tag]\x03 line1\nline2",
+		},
+		{
+			name: "open mIRC color closed and reopened across lines",
+			in:   "\x0314line1\nline2\nline3\x03",
+			want: "\x0314line1\x03\n\x0314line2\x03\n\x0314line3\x03",
+		},
+		{
+			name: "open mIRC color guards comma digit on next line",
+			in:   "\x0314line1\n,500 rest\x03",
+			want: "\x0314line1\x03\n\x0314\x02\x02,500 rest\x03",
+		},
+		{
+			name: "open hex color closed and reopened across lines",
+			in:   "\x040088ffline1\nline2\x04",
+			want: "\x040088ffline1\x04\n\x040088ffline2\x04",
+		},
+		{
+			name: "blank line between colored lines does not emit empty color pair",
+			in:   "\x0314line1\n\nline3\x03",
+			want: "\x0314line1\x03\n\n\x0314line3\x03",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			got := PropagateIRCColorAcrossLines(tc.in)
+			if got != tc.want {
+				t.Errorf("PropagateIRCColorAcrossLines(%q) = %q, want %q", tc.in, got, tc.want)
+			}
+		})
+	}
+
+	// Colored blockquote prefix followed immediately by restored ambient color keeps both on wrap,
+	// while an uncolored blockquote does not pull a content link color into the wrap prefix.
+	wrapped := PropagateIRCColorAcrossLines(WrapMessage("\x0303|\x0314 alpha beta gamma\x03", 18, false))
+	if wrapped != "\x0303|\x0314 alpha beta\x03\n\x0303|\x0314 gamma\x03" {
+		t.Errorf("colored blockquote wrap = %q", wrapped)
+	}
+
+	uncoloredBQ := WrapMessage("| \x0312link\x03 alpha beta gamma", 20, false)
+	if uncoloredBQ != "| \x0312link\x03 alpha\n| beta gamma" {
+		t.Errorf("uncolored blockquote wrap = %q", uncoloredBQ)
 	}
 }

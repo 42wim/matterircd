@@ -294,8 +294,8 @@ gops = false
 # Shorten replies to approximately this length (default 0, disabled)
 #ShortenRepliesTo = 0
 # Color of the "(re @user: message)" shown with replies and reactions.
-# Valid options: "off" or an IRC color number from 0 to 98, e.g. "14" for dark grey. (default "off")
-#ReplyContextColor = "off"
+# Valid options: "" or "off" (disabled), or an IRC color number from 0 to 98, e.g. "14" for dark grey. (default "")
+#ReplyContextColor = ""
 # Enable Unicode glyphs for quotes, code blocks, replies, etc. (default false)
 #Unicode = false
 # Disable showing reactions (default false)
@@ -303,8 +303,8 @@ gops = false
 # Show own reactions (default false)
 #ShowOwnReactions = false
 # Color of the "added reaction" / "removed reaction" label.
-# Valid options: "off" or an IRC color number from 0 to 98, e.g. "6" for magenta. (default "off")
-#ReactionColor = "off"
+# Valid options: "" or "off" (disabled), or an IRC color number from 0 to 98, e.g. "6" for magenta. (default "")
+#ReactionColor = ""
 # Disable converting emoji strings/aliases to their unicode equivalent. Best with fonts-noto-color-emoji installed. (default false)
 #DisableEmoji = false
 # Custom emoji mappings, "source=destination", e.g. "my-plus-1=+1" or "my-thumbs-up=thumbsup" (default [])

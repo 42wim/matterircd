@@ -812,15 +812,11 @@ func (c *Config) warnConfigOptions() {
 		}
 	}
 
-	for _, section := range [...]string{
-		sectionBridge, sectionCommon,
-		sectionMattermost, sectionSlack, sectionMatrix, sectionMSTeams,
-		sectionGoogleChat, sectionRocketChat, sectionSignal, sectionWhatsApp, sectionMastodon,
-	} {
+	for _, section := range bridgeConfigSections {
 		for _, name := range [...]string{"ReplyContextColor", "ReactionColor"} {
 			key := section + "." + name
 			if _, ok := parseIRCColor(c.v.GetString(key)); !ok {
-				l.Warnf("invalid color %s=%q, use \"off\" or an IRC color number from 0 to %d", key, c.v.GetString(key), maxIRCColor)
+				l.Warnf("invalid color %s=%q, use \"\" / \"off\" or an IRC color number from 0 to %d", key, c.v.GetString(key), maxIRCColor)
 			}
 		}
 	}
@@ -1318,6 +1314,20 @@ func setDefaults(v *viper.Viper) {
 	v.SetDefault(sectionCommon+".QuoteAuthor", "displayname")
 	v.SetDefault(sectionCommon+".MarkdownLinkText", "\x1f")
 	v.SetDefault(sectionCommon+".PreserveNewLines", "all")
+}
+
+var bridgeConfigSections = [...]string{
+	sectionBridge,
+	sectionCommon,
+	sectionMattermost,
+	sectionSlack,
+	sectionMatrix,
+	sectionMSTeams,
+	sectionGoogleChat,
+	sectionRocketChat,
+	sectionSignal,
+	sectionWhatsApp,
+	sectionMastodon,
 }
 
 var includeConfigSections = [...]string{
@@ -1845,15 +1855,28 @@ func unquoteString(s string) string {
 const maxIRCColor = 98
 
 // parseIRCColor returns the color code for an IRC color number, or an empty string when it is
-// "off" or unset. The number is always two digits, so that digits following it stay text.
+// unset, empty, or "off". The number is always two digits, so that digits following it stay text.
 func parseIRCColor(value string) (string, bool) {
 	value = strings.TrimSpace(value)
 	if value == "" || strings.EqualFold(value, "off") {
 		return "", true
 	}
 
-	color, err := strconv.Atoi(value)
-	if err != nil || color < 0 || color > maxIRCColor {
+	if len(value) > 2 {
+		return "", false
+	}
+
+	color := 0
+
+	for i := range len(value) {
+		if value[i] < '0' || value[i] > '9' {
+			return "", false
+		}
+
+		color = color*10 + int(value[i]-'0')
+	}
+
+	if color > maxIRCColor {
 		return "", false
 	}
 
