@@ -316,13 +316,16 @@ func unregisterProfSession(u *User) {
 		return
 	}
 
-	profStats.sessionsMu.Lock()
-	delete(profStats.sessions, u)
-	profStats.sessionsMu.Unlock()
-
+	// Flush active bridge API stats before removing u from sessions so a
+	// concurrent CollectProfilingSnapshot never observes u absent from both
+	// sessions and closedAPI counters.
 	if u.UserBridge != nil {
 		u.swapActiveBridge(nil)
 	}
+
+	profStats.sessionsMu.Lock()
+	delete(profStats.sessions, u)
+	profStats.sessionsMu.Unlock()
 }
 
 func updateAtomicMax(target *atomic.Int64, val int64) {
@@ -771,7 +774,7 @@ func scrapeLiveSessions(bridges map[string]BridgeStatsSnapshot, sessions []*User
 			continue
 		}
 
-		br := u.currentBridge()
+		br := u.currentBridgeLockFree()
 		if br == nil {
 			continue
 		}
@@ -833,7 +836,7 @@ func collectBridgeAPIStats(bridges map[string]BridgeStatsSnapshot, sessions []*U
 			continue
 		}
 
-		br := u.currentBridge()
+		br := u.currentBridgeLockFree()
 		if br == nil {
 			continue
 		}
@@ -954,17 +957,20 @@ func formatProfDurationMs(ms int64) string {
 		return fmt.Sprintf("%dms", ms)
 	}
 
-	if ms < 60_000 {
-		if ms%1000 == 0 {
-			return fmt.Sprintf("%ds", ms/1000)
+	if tenths := (ms + 50) / 100; tenths < 600 {
+		if tenths%10 == 0 {
+			return fmt.Sprintf("%ds", tenths/10)
 		}
 
-		return fmt.Sprintf("%.1fs", float64(ms)/1000.0)
+		return fmt.Sprintf("%d.%ds", tenths/10, tenths%10)
 	}
 
 	return formatSessionDuration(time.Duration(ms) * time.Millisecond)
 }
 
+// formatReconnectDelta formats reconnect counts with cumulative window downtime
+// (down=) and the most recent channel sync duration (sync=) when a sync ran in
+// the window.
 func formatReconnectDelta(prevB, curB BridgeStatsSnapshot, dReconn int64) string {
 	if dReconn <= 0 {
 		return ""
@@ -988,7 +994,7 @@ func formatReconnectDelta(prevB, curB BridgeStatsSnapshot, dReconn int64) string
 
 	if curB.LastSync != nil {
 		syncRan := curB.LastSync.SyncCount > prevSyncCount ||
-			(curB.LastSync.SyncCount == 0 && prevSyncCount == 0 && curB.LastSync.SyncMs > 0)
+			(prevB.LastSync == nil && curB.LastSync.SyncCount == 0 && curB.LastSync.SyncMs > 0)
 		if syncRan {
 			details = append(details, "sync="+formatProfDurationMs(curB.LastSync.SyncMs))
 		}

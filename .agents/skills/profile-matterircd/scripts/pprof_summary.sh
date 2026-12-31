@@ -39,13 +39,20 @@ def fmt_bytes(b):
     return f"{b}B"
 
 def fmt_ms(ms):
+    if ms < 0:
+        ms = 0
     if ms < 1000:
         return f"{ms}ms"
-    if ms < 60000:
-        return f"{ms // 1000}s" if ms % 1000 == 0 else f"{ms / 1000.0:.1f}s"
-    secs = round(ms / 1000.0)
-    m, s = divmod(secs, 60)
-    return f"{m}m{s}s" if s else f"{m}m"
+    tenths = (ms + 50) // 100
+    if tenths < 600:
+        return f"{tenths // 10}s" if tenths % 10 == 0 else f"{tenths // 10}.{tenths % 10}s"
+    secs = (ms + 500) // 1000
+    if secs < 3600:
+        m, s = divmod(secs, 60)
+        return f"{m}m{s}s" if s else f"{m}m"
+    mins = (secs + 30) // 60
+    h, m = divmod(mins, 60)
+    return f"{h}h{m}m" if m else f"{h}h"
 
 def bolt_total(s):
     b = s.get("boltdb") or {}

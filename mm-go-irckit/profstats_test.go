@@ -559,7 +559,93 @@ func TestFormatProfilingSummaryReconnectContextAPIAndPprof(t *testing.T) {
 	assert.Equal(t, "0ms", formatProfDurationMs(-5))
 	assert.Equal(t, "20ms", formatProfDurationMs(20))
 	assert.Equal(t, "1s", formatProfDurationMs(1000))
-	assert.Equal(t, "1.2s", formatProfDurationMs(1250))
+	assert.Equal(t, "1.3s", formatProfDurationMs(1250))
+	assert.Equal(t, "2s", formatProfDurationMs(1990))
 	assert.Equal(t, "13s", formatProfDurationMs(13000))
+	assert.Equal(t, "1m", formatProfDurationMs(59950))
 	assert.Equal(t, "2m5s", formatProfDurationMs(125000))
+	assert.Equal(t, "1h", formatProfDurationMs(3600000))
+
+	// Legacy snapshots with SyncCount == 0 on both prev and cur must not re-display stale sync=.
+	legacyPrev := BridgeStatsSnapshot{
+		Sessions: 1,
+		LastSync: &SyncStatsSnapshot{SyncMs: 5000},
+	}
+	legacyCur := BridgeStatsSnapshot{
+		Sessions:            1,
+		Reconnects:          1,
+		ReconnectDownMs:     4000,
+		LastReconnectDownMs: 4000,
+		LastSync:            &SyncStatsSnapshot{SyncMs: 5000},
+	}
+	assert.Equal(t, " reconn=+1 (down=4s)", formatReconnectDelta(legacyPrev, legacyCur, 1))
+}
+
+func TestProfilingStatsConcurrentDetachAndCollectMonotonicAPI(t *testing.T) {
+	resetProfilingStats()
+	t.Cleanup(resetProfilingStats)
+
+	srv := ServerConfig{Name: "detach-race"}.Server()
+	done := make(chan struct{})
+
+	var wg sync.WaitGroup
+
+	// Continuously collect snapshots while sessions attach, mutate API stats,
+	// reconnect, and unregister; observed cumulative API calls must never drop.
+	wg.Go(func() {
+		var maxSeen int64
+
+		for {
+			select {
+			case <-done:
+				return
+			default:
+				snap := CollectProfilingSnapshot()
+				if api := snap.Bridges["mastodon"].API; api != nil {
+					if api.Calls < maxSeen {
+						t.Errorf("mastodon API.Calls regressed from %d to %d during concurrent detach", maxSeen, api.Calls)
+					}
+
+					if api.Calls > maxSeen {
+						maxSeen = api.Calls
+					}
+				}
+			}
+		}
+	})
+
+	for range 50 {
+		u := NewUserBridge(nopNetConn{}, srv, nil, nil)
+		br := &apiStatsTestBridge{
+			profStatsTestBridge: &profStatsTestBridge{
+				replayTestBridge: &replayTestBridge{protocol: "mastodon"},
+			},
+			stats: bridge.APIStats{Calls: 2, TotalMs: 100},
+		}
+
+		registerProfSession(u)
+
+		u.eventLoopMutex.Lock()
+		u.setBridgeLocked(br)
+		u.eventLoopMutex.Unlock()
+
+		br.setAPIStats(bridge.APIStats{Calls: 5, TotalMs: 250})
+		u.recordBridgeReconnect(time.Now(), 2*time.Second)
+		RecordProfilingScrape()
+
+		// Intentionally unregister directly without prior setBridgeLocked(nil)
+		// to exercise unregisterProfSession's swapActiveBridge ordering.
+		unregisterProfSession(u)
+	}
+
+	close(done)
+	wg.Wait()
+
+	final := CollectProfilingSnapshot()
+	if final.Bridges["mastodon"].API == nil {
+		t.Fatal("expected final mastodon API stats")
+	}
+
+	assert.Equal(t, int64(250), final.Bridges["mastodon"].API.Calls)
+	assert.Equal(t, int64(50), final.PprofScrapes)
 }
