@@ -12,68 +12,94 @@ const (
 	// at wire time so closing/reopening color codes fit within the wire budget.
 	replyContextColorReserve = 12
 
-	replyContextEndByte = utils.ReplyContextEndByte
-	unicodeBellPrefix   = " (\U0001F514 "
+	replyContextStartByte   = utils.ReplyContextStartByte
+	replyContextStartMarker = utils.ReplyContextStartMarker
+	replyContextEndByte     = utils.ReplyContextEndByte
+	unicodeBellPrefix       = " (\U0001F514 "
 )
 
-// colorizeReaction colors the label and reply context of the text built by handleReactionEvent.
-// It runs after message filtering so that MessageFilter rules keep matching the uncolored text.
-// Empty colors leave their part as is.
-func colorizeReaction(text, labelColor, contextColor string) string {
-	if labelColor == "" && contextColor == "" {
-		return text
-	}
-
+func parseReactionParts(text string) (string, string, string, bool) {
 	trimmed, ok := strings.CutPrefix(text, "\x1d")
 	if !ok {
-		return text
+		return "", "", "", false
 	}
 
 	label, rest, ok := strings.Cut(trimmed, ":")
 	if !ok {
-		return text
+		return "", "", "", false
 	}
 
 	reaction, replyContext, ok := strings.Cut(rest, "\x1d")
 	if !ok {
-		return text
+		return "", "", "", false
 	}
 
-	trimmedCtx := strings.TrimPrefix(replyContext, " ")
-	colorCtx := contextColor != "" && trimmedCtx != ""
+	return label, reaction, replyContext, true
+}
+
+func splitReactionReplyContext(replyContext string) (bool, string, string) {
+	ctxEnd := trimReplyTrailers(replyContext)
+	ctxRaw := replyContext[:ctxEnd]
+
+	return strings.HasPrefix(ctxRaw, " "), strings.TrimPrefix(ctxRaw, " "), replyContext[ctxEnd:]
+}
+
+// colorizeReaction colors the label and reply context of the text built by handleReactionEvent.
+// It runs after message filtering and ShowMentions so filter rules and mention keys match
+// uncolored text, and reports whether a colored reply context span was emitted.
+// Empty colors leave their part as is.
+func colorizeReaction(text, labelColor, contextColor string) (string, bool) {
+	if labelColor == "" && contextColor == "" {
+		return text, false
+	}
+
+	label, reaction, replyContext, ok := parseReactionParts(text)
+	if !ok {
+		return text, false
+	}
+
+	hasLeadingSpace, ctxPart, ctxTrailer := splitReactionReplyContext(replyContext)
+	colorCtx := contextColor != "" && ctxPart != ""
 
 	if labelColor == "" && !colorCtx {
-		return text
+		return text, false
 	}
 
 	var b strings.Builder
 
-	b.Grow(len(text) + len(labelColor) + len(contextColor) + 4)
+	b.Grow(len(text) + len(labelColor) + len(contextColor) + 5)
 	b.WriteByte('\x1d')
 
 	if labelColor != "" {
 		b.WriteString(labelColor)
-		b.WriteString(label)
+		b.WriteString(stripReplyContextMarkers(label))
 		b.WriteByte('\x03')
 	} else {
-		b.WriteString(label)
+		b.WriteString(stripReplyContextMarkers(label))
 	}
 
 	b.WriteByte(':')
-	b.WriteString(reaction)
+	b.WriteString(stripReplyContextMarkers(reaction))
 	b.WriteByte('\x1d')
 
-	if colorCtx {
-		b.WriteByte(' ')
-		b.WriteString(contextColor)
-		b.WriteString(trimmedCtx)
-		b.WriteByte('\x03')
-		b.WriteByte(replyContextEndByte)
-	} else {
+	if !colorCtx {
 		b.WriteString(replyContext)
+
+		return b.String(), false
 	}
 
-	return b.String()
+	if hasLeadingSpace {
+		b.WriteByte(' ')
+	}
+
+	b.WriteByte(replyContextStartByte)
+	b.WriteString(contextColor)
+	b.WriteString(stripReplyContextMarkers(ctxPart))
+	b.WriteByte('\x03')
+	b.WriteByte(replyContextEndByte)
+	b.WriteString(stripReplyContextMarkers(ctxTrailer))
+
+	return b.String(), true
 }
 
 // trimReplyTrailers returns the end offset of text before trailing suffixes that
@@ -228,62 +254,121 @@ func findReplyContextSpan(text string) (int, int, bool) {
 	return 0, 0, false
 }
 
-// colorizeReplyContext colors the trailing "(re @user: message)" which bridges append to replies.
-func colorizeReplyContext(text, parentID, color string) string {
-	if color == "" || parentID == "" || hasColoredReplyContext(text, color) {
-		return text
+// colorizeReplyContext colors the trailing "(re @user: message)" which bridges append to replies,
+// returning the updated text and whether a colored reply context span is present.
+func colorizeReplyContext(text, parentID, color string) (string, bool) {
+	if color == "" || parentID == "" {
+		return text, false
+	}
+
+	if hasColoredReplyContext(text, color) {
+		return text, true
 	}
 
 	start, end, ok := findReplyContextSpan(text)
 	if !ok {
-		return text
+		return text, false
 	}
 
 	var b strings.Builder
 
-	b.Grow(len(text) + len(color) + 2)
-	b.WriteString(text[:start])
+	b.Grow(len(text) + len(color) + 3)
+	b.WriteString(stripReplyContextMarkers(text[:start]))
+	b.WriteByte(replyContextStartByte)
 	b.WriteString(color)
-	b.WriteString(text[start:end])
+	b.WriteString(stripReplyContextMarkers(text[start:end]))
 	b.WriteByte('\x03')
 	b.WriteByte(replyContextEndByte)
-	b.WriteString(text[end:])
+	b.WriteString(stripReplyContextMarkers(text[end:]))
+
+	return b.String(), true
+}
+
+func hasColoredReplyContext(text, color string) bool {
+	return color != "" &&
+		strings.Contains(text, replyContextStartMarker+color) &&
+		strings.IndexByte(text, replyContextEndByte) >= 0
+}
+
+func stripReplyContextMarkers(s string) string {
+	hasStart := strings.Contains(s, replyContextStartMarker)
+	endIdx := strings.IndexByte(s, replyContextEndByte)
+
+	if !hasStart && endIdx < 0 {
+		return s
+	}
+
+	if !hasStart && endIdx == len(s)-1 {
+		return s[:endIdx]
+	}
+
+	var b strings.Builder
+
+	b.Grow(len(s))
+
+	for i := range len(s) {
+		if s[i] == replyContextStartByte || s[i] == replyContextEndByte {
+			continue
+		}
+
+		b.WriteByte(s[i])
+	}
 
 	return b.String()
 }
 
-func hasColoredReplyContext(text, color string) bool {
-	return color != "" && strings.Contains(text, color+"(re")
-}
-
-func stripReplyContextEndMarker(s string) string {
-	idx := strings.IndexByte(s, replyContextEndByte)
-	if idx < 0 {
-		return s
-	}
-
-	if idx == len(s)-1 {
-		return s[:idx]
-	}
-
-	return strings.ReplaceAll(s, utils.ReplyContextEndMarker, "")
-}
-
-func buildColoredReplyLine(prefix, inner, after, color string, open bool) string {
+func buildColoredReplyLine(prefix, inner, after, color string) string {
 	var b strings.Builder
 
 	b.Grow(len(prefix) + len(inner) + len(after) + len(color) + 4)
 	b.WriteString(prefix)
-
-	if open {
-		utils.WriteIRCColor(&b, color, inner)
-	}
-
+	utils.WriteIRCColor(&b, color, inner)
 	b.WriteString(inner)
 	b.WriteByte('\x03')
 	b.WriteString(after)
 
 	return b.String()
+}
+
+func findReplyContextStart(line, color string) (int, int, bool, bool) {
+	start := strings.IndexByte(line, replyContextStartByte)
+	if start < 0 {
+		return 0, 0, false, false
+	}
+
+	innerStart := start + 1
+	hasOpenColor := strings.HasPrefix(line[innerStart:], color)
+
+	if hasOpenColor {
+		innerStart += len(color)
+	}
+
+	return start, innerStart, hasOpenColor, true
+}
+
+func finishReplyContextLine(line, color string, open, hasOpenColor bool, prefixEnd, innerStart, markerPos int) string {
+	closePos := markerPos
+	hasClose := closePos > innerStart && line[closePos-1] == '\x03'
+
+	if hasClose {
+		closePos--
+	}
+
+	rawSlice := line[innerStart:closePos]
+	inner := utils.RestoreAmbientIRCColor(stripReplyContextMarkers(rawSlice), color)
+	after := line[markerPos+1:]
+
+	if prefixEnd == 0 && inner == "" && after == "" {
+		return ""
+	}
+
+	// Zero-allocation fast path when the colored reply context starts at column 0
+	// with no inner resets and nothing trailing after \x03\x1c.
+	if !open && prefixEnd == 0 && hasOpenColor && hasClose && after == "" && inner == rawSlice {
+		return line[1:markerPos]
+	}
+
+	return buildColoredReplyLine(line[:prefixEnd], inner, stripReplyContextMarkers(after), color)
 }
 
 // keepReplyContextColor keeps the color of a reply context across inner resets
@@ -295,46 +380,28 @@ func keepReplyContextColor(line string, open bool, color string) (string, bool) 
 		return line, false
 	}
 
-	innerStart := 0
+	var (
+		prefixEnd, innerStart int
+		hasOpenColor          bool
+	)
 
 	if !open {
-		start := strings.Index(line, color+"(re")
-		if start < 0 {
-			return stripReplyContextEndMarker(line), false
-		}
+		var ok bool
 
-		innerStart = start + len(color)
+		prefixEnd, innerStart, hasOpenColor, ok = findReplyContextStart(line, color)
+		if !ok {
+			return stripReplyContextMarkers(line), false
+		}
 	}
 
 	markerRel := strings.IndexByte(line[innerStart:], replyContextEndByte)
 	if markerRel < 0 {
-		inner := utils.RestoreAmbientIRCColor(line[innerStart:], color)
+		inner := utils.RestoreAmbientIRCColor(stripReplyContextMarkers(line[innerStart:]), color)
 
-		return buildColoredReplyLine(line[:innerStart], inner, "", color, open), true
+		return buildColoredReplyLine(line[:prefixEnd], inner, "", color), true
 	}
 
-	markerPos := innerStart + markerRel
-	closePos := markerPos
-	hasClose := closePos > innerStart && line[closePos-1] == '\x03'
-
-	if hasClose {
-		closePos--
-	}
-
-	innerRaw := line[innerStart:closePos]
-	inner := utils.RestoreAmbientIRCColor(innerRaw, color)
-	after := line[markerPos+1:]
-
-	if open && inner == "" && after == "" {
-		return "", false
-	}
-
-	// Zero-allocation fast path: single-line reply with no inner resets and nothing after \x03\x1c.
-	if !open && hasClose && inner == innerRaw && after == "" {
-		return line[:markerPos], false
-	}
-
-	return buildColoredReplyLine(line[:innerStart], inner, stripReplyContextEndMarker(after), color, open), false
+	return finishReplyContextLine(line, color, open, hasOpenColor, prefixEnd, innerStart, innerStart+markerRel), false
 }
 
 // wrapWireLine wraps a single formatted IRC line to limit bytes and, if a split
@@ -349,14 +416,19 @@ func wrapWireLine(text string, limit int, hardSplit bool) string {
 		return utils.WrapMessage(text, limit, hardSplit)
 	}
 
-	reserve := 6
+	// Worst-case bytes PropagateIRCColorAcrossLines adds to a continuation line:
+	// mIRC: "\x03NN,M\x02\x02" (8) + closing "\x03" (1) = 9 bytes.
+	// Hex:  "\x04RRGGBB,RRGGBB" (14) + closing "\x04" (1) = 15 bytes.
+	reserve := 9
 	if strings.IndexByte(text, '\x04') >= 0 {
-		reserve = 16
+		reserve = 15
 	}
 
 	wrapLimit := limit
-	if wrapLimit > 2*reserve {
+	if wrapLimit > reserve {
 		wrapLimit -= reserve
+	} else if hardSplit {
+		wrapLimit = 1
 	}
 
 	return utils.PropagateIRCColorAcrossLines(utils.WrapMessage(text, wrapLimit, hardSplit))

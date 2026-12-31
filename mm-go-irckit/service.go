@@ -1962,12 +1962,13 @@ func dispatchHistoricalEvent(ctx context.Context, u *User, br bridge.Bridger, to
 	}
 
 	// Search terms are highlighted below, which could match the digits of the color codes.
+	var hasColoredReply bool
 	if len(searchRegexes) == 0 {
-		text = colorizeReplyContext(text, parentID, brCfg.ReplyContextColor)
+		text, hasColoredReply = colorizeReplyContext(text, parentID, brCfg.ReplyContextColor)
 	}
 
 	hardLineSplit := u.cfg.Current().HardLineSplit
-	wrapLen := u.scrollbackWrapLimit(target, from, scrollbackContext, tsStr, text, brCfg.ReplyContextColor, isAction, hardLineSplit, len(searchRegexes) > 0)
+	wrapLen := u.scrollbackWrapLimit(target, from, scrollbackContext, tsStr, hasColoredReply, isAction, hardLineSplit)
 
 	textToProcess := utils.WrapMessage(text, wrapLen, hardLineSplit)
 
@@ -1986,11 +1987,13 @@ func dispatchHistoricalEvent(ctx context.Context, u *User, br bridge.Bridger, to
 	showMulti := brCfg.ShowContextMulti
 
 	for i, line := range lines {
-		prevLine := line
+		if hasColoredReply {
+			prevLine := line
 
-		line, replyContextOpen = keepReplyContextColor(line, replyContextOpen, brCfg.ReplyContextColor)
-		if line == "" && prevLine != "" {
-			continue
+			line, replyContextOpen = keepReplyContextColor(line, replyContextOpen, brCfg.ReplyContextColor)
+			if line == "" && prevLine != "" {
+				continue
+			}
 		}
 
 		if nick == systemUser && !isAction && line != "" {
@@ -2078,7 +2081,7 @@ func (u *User) scrollbackTargetAndFrom(br bridge.Bridger, channel string, user *
 	}
 }
 
-func (u *User) scrollbackWrapLimit(target, from, scrollbackContext, tsStr, text, replyColor string, isAction, hardLineSplit, isSearch bool) int {
+func (u *User) scrollbackWrapLimit(target, from, scrollbackContext, tsStr string, hasColoredReply, isAction, hardLineSplit bool) int {
 	wrapLen := u.maxLineLength()
 	if wrapLen <= 0 {
 		return wrapLen
@@ -2100,7 +2103,7 @@ func (u *User) scrollbackWrapLimit(target, from, scrollbackContext, tsStr, text,
 		wrapLen = max(wrapLen-len("\x01ACTION \x01"), 1)
 	}
 
-	if !isSearch && hasColoredReplyContext(text, replyColor) && wrapLen > 2*replyContextColorReserve {
+	if hasColoredReply && wrapLen > 2*replyContextColorReserve {
 		wrapLen -= replyContextColorReserve
 	}
 

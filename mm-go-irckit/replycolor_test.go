@@ -19,8 +19,8 @@ const (
 	replyColorTestConfig = "[slack]\nCollapseScrollback = true\nReactionColor = \"6\"\nReplyContextColor = \"14\"\n"
 )
 
-func applyReplyColorLine(line, color string) string {
-	out, _ := keepReplyContextColor(line, false, color)
+func applyReplyColorLine(line string) string {
+	out, _ := keepReplyContextColor(line, false, testReplyContextColor)
 
 	return out
 }
@@ -60,19 +60,39 @@ func TestColorizeReaction(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			raw := colorizeReaction(tt.text, testReactionColor, testReplyContextColor)
-			assert.Equal(t, raw, colorizeReplyContext(raw, "root", testReplyContextColor), "context must not be colored twice")
+			raw, coloredCtx := colorizeReaction(tt.text, testReactionColor, testReplyContextColor)
+			recolored, recoloredCtx := colorizeReplyContext(raw, "root", testReplyContextColor)
+			assert.Equal(t, raw, recolored, "context must not be colored twice")
+			assert.Equal(t, coloredCtx, recoloredCtx)
 
-			got := applyReplyColorLine(raw, testReplyContextColor)
+			got := applyReplyColorLine(raw)
 			assert.Equal(t, tt.want, got)
-			assert.Equal(t, tt.text, colorizeReaction(tt.text, "", ""))
+
+			unchanged, unchangedCtx := colorizeReaction(tt.text, "", "")
+			assert.Equal(t, tt.text, unchanged)
+			assert.False(t, unchangedCtx)
 		})
 	}
 
 	const text = "\x1dadded reaction: +1\x1d (re @alice: hello)"
 
-	assert.Equal(t, "\x1d\x0306added reaction\x03: +1\x1d (re @alice: hello)", colorizeReaction(text, testReactionColor, ""))
-	assert.Equal(t, "\x1dadded reaction: +1\x1d \x0314(re @alice: hello)\x03", applyReplyColorLine(colorizeReaction(text, "", testReplyContextColor), testReplyContextColor))
+	labelOnly, labelOnlyCtx := colorizeReaction(text, testReactionColor, "")
+	assert.Equal(t, "\x1d\x0306added reaction\x03: +1\x1d (re @alice: hello)", labelOnly)
+	assert.False(t, labelOnlyCtx)
+
+	ctxOnly, ctxOnlyFlag := colorizeReaction(text, "", testReplyContextColor)
+	assert.True(t, ctxOnlyFlag)
+	assert.Equal(t, "\x1dadded reaction: +1\x1d \x0314(re @alice: hello)\x03", applyReplyColorLine(ctxOnly))
+
+	// Non-(re reaction context and mention trailers are handled cleanly.
+	customRaw, customFlag := colorizeReaction("\x1dadded reaction: +1\x1d [quote \x0312link\x03 end] (@me)", testReactionColor, testReplyContextColor)
+	assert.True(t, customFlag)
+	assert.Equal(t, "\x1d\x0306added reaction\x03: +1\x1d \x0314[quote \x0312link\x0314 end]\x03 (@me)", applyReplyColorLine(customRaw))
+
+	// Mention-only trailer on a reaction with no reply context is not colored as reply context.
+	mentionOnlyRaw, mentionOnlyFlag := colorizeReaction("\x1dadded reaction: +1\x1d (@me)", testReactionColor, testReplyContextColor)
+	assert.False(t, mentionOnlyFlag)
+	assert.Equal(t, "\x1d\x0306added reaction\x03: +1\x1d (@me)", mentionOnlyRaw)
 }
 
 func TestColorizeReplyContext(t *testing.T) {
@@ -115,10 +135,16 @@ func TestColorizeReplyContext(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			raw := colorizeReplyContext(tt.text, "root", testReplyContextColor)
-			assert.Equal(t, tt.want, applyReplyColorLine(raw, testReplyContextColor))
-			assert.Equal(t, tt.text, colorizeReplyContext(tt.text, "", testReplyContextColor), "only replies have a context")
-			assert.Equal(t, tt.text, colorizeReplyContext(tt.text, "root", ""))
+			raw, _ := colorizeReplyContext(tt.text, "root", testReplyContextColor)
+			assert.Equal(t, tt.want, applyReplyColorLine(raw))
+
+			noParent, noParentFlag := colorizeReplyContext(tt.text, "", testReplyContextColor)
+			assert.Equal(t, tt.text, noParent, "only replies have a context")
+			assert.False(t, noParentFlag)
+
+			noColor, noColorFlag := colorizeReplyContext(tt.text, "root", "")
+			assert.Equal(t, tt.text, noColor)
+			assert.False(t, noColorFlag)
 		})
 	}
 }
@@ -231,6 +257,7 @@ func TestReplyContextColorOutput(t *testing.T) {
 
 			out := deliverReplyColorTest(t, u, br, rc, kind, " (re @alice: hello)")
 			assert.Contains(t, out, " \x0314(re @alice: hello)\x03\r\n")
+			assert.NotContains(t, out, utils.ReplyContextStartMarker)
 			assert.NotContains(t, out, utils.ReplyContextEndMarker)
 			assert.Equal(t, strings.Contains(kind, "reaction"), strings.Contains(out, "\x1d\x0306added reaction\x03: 👍\x1d"))
 
@@ -256,6 +283,7 @@ func TestReplyContextColorOutput(t *testing.T) {
 
 			for i, line := range lines {
 				assert.True(t, strings.HasSuffix(line, "\x03\r\n"), "context must be closed: %q", line)
+				assert.NotContains(t, line, utils.ReplyContextStartMarker)
 				assert.NotContains(t, line, utils.ReplyContextEndMarker)
 
 				if i > 0 {
@@ -485,7 +513,214 @@ func TestReplyContextColorUnclosedCodeFenceNoSentinelLeak(t *testing.T) {
 
 	out := rc.take()
 	assert.Contains(t, out, "Println")
+	assert.NotContains(t, out, utils.ReplyContextStartMarker)
 	assert.NotContains(t, out, utils.ReplyContextEndMarker)
+}
+
+func TestReplyContextColorNoFalsePositiveHijackOrSearchCorruption(t *testing.T) {
+	const cfg = "[slack]\nCollapseScrollback = true\nReplyContextColor = \"12\"\nMarkdownLinkText = '\\x0312'\nMarkdownLinkURL = '\\x0310'\n"
+
+	u, br, rc := newReplyColorTestBridge(t, cfg)
+	bob := replyColorTestSender()
+
+	// Non-reply whose link text begins with "(re" and uses the same color code as ReplyContextColor
+	// must NOT hijack subsequent lines or rewrite inner link resets.
+	assert.True(t, u.handleChannelMessageEvent(br, 0, &bridge.ChannelMessageEvent{
+		ChannelID: "C1",
+		Sender:    bob,
+		MessageID: "m-nonreply",
+		Text:      "[(re)lease notes](https://example.com)\nSecond line stays uncolored",
+	}))
+
+	out := rc.take()
+	assert.Contains(t, out, ":Second line stays uncolored\r\n")
+	assert.NotContains(t, out, "\x0312Second line")
+	assert.NotContains(t, out, utils.ReplyContextStartMarker)
+	assert.NotContains(t, out, utils.ReplyContextEndMarker)
+
+	// Search highlighting must not invoke keepReplyContextColor on matching link colors.
+	dispatchHistoricalEvent(u.sessionContext(), u, br, nil, &bridge.Event{
+		Type: "channel_message",
+		Data: &bridge.ChannelMessageEvent{
+			ChannelID: "C1",
+			Sender:    bob,
+			MessageID: "m-search",
+			ParentID:  "m1",
+			Text:      "[(re)view](https://example.com)\nport 12 (re @alice: hi)",
+			CreateAt:  1700000000000,
+		},
+	}, "", []*regexp.Regexp{regexp.MustCompile("(12)")}, false)
+
+	searchOut := rc.take()
+	assert.Contains(t, searchOut, "port \x0212\x02 (re @alice: hi)\r\n")
+	assert.NotContains(t, searchOut, "\x03\x0212\x02port")
+
+	// Real reply containing a same-color "(re" link in the body must only color the trailing reply context.
+	assert.True(t, u.handleChannelMessageEvent(br, 0, &bridge.ChannelMessageEvent{
+		ChannelID: "C1",
+		Sender:    bob,
+		MessageID: "m-reply-link",
+		ParentID:  "m1",
+		Text:      "[(re)lease](https://example.com) body text (re @alice: hi)",
+	}))
+
+	replyOut := rc.take()
+	assert.Contains(t, replyOut, ")\x03 body text \x0312(re @alice: hi)\x03\r\n")
+
+	// Body containing literal color+"(re" must not prevent coloring the real trailing reply context,
+	// and literal sentinel bytes inside the message/quote must be stripped cleanly.
+	assert.True(t, u.handleChannelMessageEvent(br, 0, &bridge.ChannelMessageEvent{
+		ChannelID: "C1",
+		Sender:    bob,
+		MessageID: "m-literal-color",
+		ParentID:  "m1",
+		Text:      "\x0312(re pasted) body\x1a (re @alice: hi\x1cthere)",
+	}))
+
+	litOut := rc.take()
+	assert.Contains(t, litOut, "body \x0312(re @alice: hithere)\x03\r\n")
+	assert.NotContains(t, litOut, utils.ReplyContextStartMarker)
+	assert.NotContains(t, litOut, utils.ReplyContextEndMarker)
+}
+
+func TestReplyContextColorHexAndBgBlockquoteWrap(t *testing.T) {
+	tests := []struct {
+		name         string
+		bqConfig     string
+		wantContains string
+	}{
+		{
+			name:         "hex blockquote bar",
+			bqConfig:     "MarkdownBlockQuoteChar = '\\x0400aa00|\\x04'\n",
+			wantContains: "\x0400aa00|\x04\x0314 quoted",
+		},
+		{
+			name:         "mIRC bg blockquote bar",
+			bqConfig:     "MarkdownBlockQuoteChar = '\\x0303,01|\\x03'\n",
+			wantContains: "\x0303,01|\x03\x0314 quoted",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			u, br, rc := newReplyColorTestBridge(t, "HardLineSplit = true\n"+replyColorTestConfig+tt.bqConfig)
+
+			assert.True(t, u.handleChannelMessageEvent(br, 0, &bridge.ChannelMessageEvent{
+				ChannelID: "C1",
+				Sender:    replyColorTestSender(),
+				MessageID: "m2",
+				ParentID:  "m1",
+				Text:      "> " + strings.Repeat("body ", 60) + "(re @alice: " + strings.Repeat("quoted ", 120) + "end)",
+			}))
+
+			out := rc.take()
+
+			var contLines []string
+
+			for line := range strings.Lines(out) {
+				if strings.Contains(line, "quoted") && !strings.Contains(line, "(re @alice:") {
+					contLines = append(contLines, line)
+				}
+			}
+
+			assert.NotEmpty(t, contLines)
+
+			for _, line := range contLines {
+				assert.Contains(t, line, tt.wantContains)
+				assert.True(t, strings.HasSuffix(line, "\x03\r\n"), "line must close color: %q", line)
+			}
+		})
+	}
+}
+
+func TestReplyContextColorReplayHardLineSplitWireBudget(t *testing.T) {
+	const cfg = "HardLineSplit = true\n" +
+		"[slack]\n" +
+		"PrefixContext = true\n" +
+		"ThreadContext = \"slack+post\"\n" +
+		"ThreadContextColor = \"dark\"\n" +
+		"ReplyContextColor = \"14\"\n"
+
+	br := &replyColorTestBridge{
+		replayTestBridge: &replayTestBridge{
+			protocol: serviceSlack,
+			channels: []*bridge.ChannelInfo{{ID: "C_LONG", Name: "engineering-platform-incidents-alerts"}},
+		},
+	}
+	u, rc := newRecordingTestUserBridge(t, cfg, br.replayTestBridge)
+	br.cfg = u.cfg
+	u.setBridgeLocked(br)
+
+	if srv, ok := u.Srv.(*server); ok {
+		srv.u = u
+	}
+
+	ch := u.Srv.ChannelWithName("C_LONG", "#engineering-platform-incidents-alerts")
+	_ = ch.Join(u)
+	_ = rc.take()
+
+	longSender := &bridge.UserInfo{
+		Nick:     "firstname.lastname",
+		Username: "firstname.lastname",
+		User:     "u-long",
+		Ident:    "firstname.lastname",
+		Host:     "matrix.company.example.com",
+	}
+
+	br.getReplayEvents = func(context.Context, string, int64) []*bridge.Event {
+		return []*bridge.Event{{
+			Type: "channel_message",
+			Data: &bridge.ChannelMessageEvent{
+				ChannelID: "C_LONG",
+				Sender:    longSender,
+				MessageID: "12345678901234567890123456",
+				ParentID:  "98765432109876543210987654",
+				Text:      "ok (re @alice: " + strings.Repeat("word ", 120) + strings.Repeat("x", 450) + " end)",
+				CreateAt:  1700000000000,
+			},
+		}}
+	}
+
+	assert.True(t, u.replayHistory(&bridge.ChannelInfo{ID: "C_LONG", Name: "engineering-platform-incidents-alerts"}, 1, "manual"))
+
+	out := rc.take()
+
+	var replayLines []string
+
+	for line := range strings.Lines(out) {
+		if strings.Contains(line, "word") || strings.Contains(line, "xxxx") {
+			replayLines = append(replayLines, line)
+		}
+	}
+
+	assert.Greater(t, len(replayLines), 2)
+
+	for i, line := range replayLines {
+		assert.LessOrEqual(t, len(line), 512, "replay wire line %d exceeded 512 bytes: len=%d", i, len(line))
+		assert.True(t, strings.HasSuffix(line, "\x03\r\n"), "replay line %d must close color: %q", i, line)
+		assert.NotContains(t, line, utils.ReplyContextStartMarker)
+		assert.NotContains(t, line, utils.ReplyContextEndMarker)
+
+		if i > 0 {
+			assert.Contains(t, line, "\x0314")
+		}
+	}
+}
+
+func TestReactionShowMentionsDoesNotMatchColorDigits(t *testing.T) {
+	const cfg = replyColorTestConfig + "ShowMentions = true\n"
+
+	u, br, rc := newReplyColorTestBridge(t, cfg)
+	u.setMentionKeys([]string{"06", "14", "team-alpha"})
+
+	// Reaction with no mention key in the uncolored text must not match digits inside \x0306 / \x0314.
+	out := deliverReplyColorTest(t, u, br, rc, "channel reaction", " (re @alice: hello)")
+	assert.Contains(t, out, "\x1d\x0306added reaction\x03: 👍\x1d \x0314(re @alice: hello)\x03\r\n")
+	assert.NotContains(t, out, "(@"+u.getNick()+")")
+
+	// A real mention key in the quoted text keeps (@me) outside the reply context color.
+	outMention := deliverReplyColorTest(t, u, br, rc, "channel reaction", " (re @alice: ping team-alpha)")
+	assert.Contains(t, outMention, "\x1d\x0306added reaction\x03: 👍\x1d \x0314(re @alice: ping team-alpha)\x03 (@"+u.getNick()+")\r\n")
 }
 
 func TestReplyContextColorEmptyScrollbackDoesNotJoinMessages(t *testing.T) {
@@ -530,6 +765,27 @@ func TestWrapWireLineHexBudgetAndColoredBlockquote(t *testing.T) {
 	for i, l := range bqLines {
 		assert.True(t, strings.HasPrefix(l, "\x0303|\x0314 "), "blockquote line %d lost prefix colors: %q", i, l)
 		assert.True(t, strings.HasSuffix(l, "\x03"), "blockquote line %d missing close: %q", i, l)
+	}
+
+	// mIRC fg+bg and 1-digit bg + digit guard stay strictly within limit.
+	for _, tc := range []struct {
+		name  string
+		input string
+		limit int
+	}{
+		{name: "mIRC fg+bg", input: "\x0300,14" + strings.Repeat("a", 90) + "\x03", limit: 60},
+		{name: "mIRC 1-digit bg + digit", input: "\x0300,5" + strings.Repeat("9", 90) + "\x03", limit: 60},
+		{name: "hex tight limit", input: "\x040088ff,112233" + strings.Repeat("a", 40) + "\x04", limit: 25},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			wrapped := wrapWireLine(tc.input, tc.limit, true)
+			lines := strings.Split(wrapped, "\n")
+			assert.Greater(t, len(lines), 1)
+
+			for i, l := range lines {
+				assert.LessOrEqual(t, len(l), tc.limit, "line %d exceeded limit %d: len=%d (%q)", i, tc.limit, len(l), l)
+			}
+		})
 	}
 
 	// A lone end-marker line produced by a hard split collapses to empty and closes open state.
@@ -607,7 +863,7 @@ func BenchmarkColorizeReplyContext(b *testing.B) {
 			b.ReportAllocs()
 
 			for b.Loop() {
-				_ = colorizeReplyContext(tc.text, "root", tc.color)
+				_, _ = colorizeReplyContext(tc.text, "root", tc.color)
 			}
 		})
 	}
@@ -620,7 +876,7 @@ func BenchmarkColorizeReaction(b *testing.B) {
 		b.ReportAllocs()
 
 		for b.Loop() {
-			_ = colorizeReaction(reactionText, "", "")
+			_, _ = colorizeReaction(reactionText, "", "")
 		}
 	})
 
@@ -628,14 +884,14 @@ func BenchmarkColorizeReaction(b *testing.B) {
 		b.ReportAllocs()
 
 		for b.Loop() {
-			_ = colorizeReaction(reactionText, testReactionColor, testReplyContextColor)
+			_, _ = colorizeReaction(reactionText, testReactionColor, testReplyContextColor)
 		}
 	})
 }
 
 func BenchmarkKeepReplyContextColor(b *testing.B) {
-	singleLine := colorizeReplyContext("ok (re @alice: hello)", "root", testReplyContextColor)
-	withReset := colorizeReplyContext("ok (re @alice: hello\x0f ...)", "root", testReplyContextColor)
+	singleLine, _ := colorizeReplyContext("ok (re @alice: hello)", "root", testReplyContextColor)
+	withReset, _ := colorizeReplyContext("ok (re @alice: hello\x0f ...)", "root", testReplyContextColor)
 	wrappedLine := "continuation words of the quoted message"
 
 	b.Run("Disabled", func(b *testing.B) {

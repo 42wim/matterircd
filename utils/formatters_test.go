@@ -60,10 +60,10 @@ func TestProcessMessageTextCodeBlockInlineClose(t *testing.T) {
 		},
 		{
 			name:  "standard closing fence with unknown-sender colored reply suffix",
-			input: "```\nhello\n``` \x0314(re: previous msg)\x03" + ReplyContextEndMarker,
+			input: "```\nhello\n``` " + ReplyContextStartMarker + "\x0314(re: previous msg)\x03" + ReplyContextEndMarker,
 			wantLines: []string{
 				"🮇 hello",
-				"\x0314(re: previous msg)\x03" + ReplyContextEndMarker,
+				ReplyContextStartMarker + "\x0314(re: previous msg)\x03" + ReplyContextEndMarker,
 			},
 		},
 		{
@@ -1096,14 +1096,14 @@ func TestProcessMessageTextTables(t *testing.T) {
 			opts: ProcessMessageOpts{DisableEmoji: true, Unicode: true},
 			input: "| A | B |\n" +
 				"| - | - |\n" +
-				"| 1 | 2 | \x0314(re: hello)\x03" + ReplyContextEndMarker,
+				"| 1 | 2 | " + ReplyContextStartMarker + "\x0314(re: hello)\x03" + ReplyContextEndMarker,
 			wantLines: []string{
 				"┌───┬───┐",
 				"│ \x02A\x02 │ \x02B\x02 │",
 				"├───┼───┤",
 				"│ 1 │ 2 │",
 				"└───┴───┘",
-				"\x0314(re: hello)\x03" + ReplyContextEndMarker,
+				ReplyContextStartMarker + "\x0314(re: hello)\x03" + ReplyContextEndMarker,
 			},
 		},
 		{
@@ -2962,6 +2962,21 @@ func TestRestoreAmbientIRCColor(t *testing.T) {
 			in:   "\x0312link\x03",
 			want: "\x0312link\x03",
 		},
+		{
+			name: "bare mIRC reset before full reset does not emit dead color",
+			in:   "\x0312link\x03\x0f ...",
+			want: "\x0312link\x03\x0f\x0314 ...",
+		},
+		{
+			name: "bare hex reset before full reset does not emit dead color",
+			in:   "\x040088fflink\x04\x0f ...",
+			want: "\x040088fflink\x04\x0f\x0314 ...",
+		},
+		{
+			name: "consecutive full resets emit ambient once",
+			in:   "a\x0f\x0fb",
+			want: "a\x0f\x0f\x0314b",
+		},
 	}
 
 	for _, tc := range tests {
@@ -2978,6 +2993,11 @@ func TestRestoreAmbientIRCColor(t *testing.T) {
 	// Single-digit ambient color must not corrupt a two-digit code after backtick.
 	if got := RestoreAmbientIRCColor("\x0f`\x0312hi", "\x031"); got != "\x0f\x031`\x0312hi" {
 		t.Errorf("RestoreAmbientIRCColor single-digit = %q, want %q", got, "\x0f\x031`\x0312hi")
+	}
+
+	// Hex ambient color keeps bare mIRC reset before restoring hex color.
+	if got := RestoreAmbientIRCColor("\x0312link\x03 here", "\x040088ff"); got != "\x0312link\x03\x040088ff here" {
+		t.Errorf("RestoreAmbientIRCColor hex ambient = %q, want %q", got, "\x0312link\x03\x040088ff here")
 	}
 }
 
@@ -3035,6 +3055,11 @@ func TestPropagateIRCColorAcrossLines(t *testing.T) {
 			in:   "\x0314line1\n\nline3\x03",
 			want: "\x0314line1\x03\n\n\x0314line3\x03",
 		},
+		{
+			name: "reset at start of next line does not emit dead color",
+			in:   "\x0314line1\n\x0fplain",
+			want: "\x0314line1\x03\n\x0fplain",
+		},
 	}
 
 	for _, tc := range tests {
@@ -3049,14 +3074,141 @@ func TestPropagateIRCColorAcrossLines(t *testing.T) {
 	}
 
 	// Colored blockquote prefix followed immediately by restored ambient color keeps both on wrap,
-	// while an uncolored blockquote does not pull a content link color into the wrap prefix.
+	// while an uncolored blockquote or content color after the space does not pull content color into the prefix.
 	wrapped := PropagateIRCColorAcrossLines(WrapMessage("\x0303|\x0314 alpha beta gamma\x03", 18, false))
 	if wrapped != "\x0303|\x0314 alpha beta\x03\n\x0303|\x0314 gamma\x03" {
 		t.Errorf("colored blockquote wrap = %q", wrapped)
 	}
 
+	wrappedHexBQ := PropagateIRCColorAcrossLines(WrapMessage("\x0400aa00|\x04\x0314 alpha beta gamma\x03", 24, false))
+	if wrappedHexBQ != "\x0400aa00|\x04\x0314 alpha beta\x03\n\x0400aa00|\x04\x0314 gamma\x03" {
+		t.Errorf("hex colored blockquote wrap = %q", wrappedHexBQ)
+	}
+
+	wrappedHexBgBQ := PropagateIRCColorAcrossLines(WrapMessage("\x0400aa00,112233|\x04\x0314 alpha beta gamma\x03", 31, false))
+	if wrappedHexBgBQ != "\x0400aa00,112233|\x04\x0314 alpha beta\x03\n\x0400aa00,112233|\x04\x0314 gamma\x03" {
+		t.Errorf("hex fg+bg blockquote wrap = %q", wrappedHexBgBQ)
+	}
+
+	wrappedBgBQ := PropagateIRCColorAcrossLines(WrapMessage("\x0303,01|\x03\x0314 alpha beta gamma\x03", 23, false))
+	if wrappedBgBQ != "\x0303,01|\x03\x0314 alpha beta\x03\n\x0303,01|\x03\x0314 gamma\x03" {
+		t.Errorf("mIRC bg blockquote wrap = %q", wrappedBgBQ)
+	}
+
+	coloredBQContentLink := WrapMessage("\x0303|\x03 \x0312link\x03 alpha beta gamma", 24, false)
+	if coloredBQContentLink != "\x0303|\x03 \x0312link\x03 alpha\n\x0303|\x03 beta gamma" {
+		t.Errorf("colored blockquote content link wrap = %q", coloredBQContentLink)
+	}
+
 	uncoloredBQ := WrapMessage("| \x0312link\x03 alpha beta gamma", 20, false)
 	if uncoloredBQ != "| \x0312link\x03 alpha\n| beta gamma" {
 		t.Errorf("uncolored blockquote wrap = %q", uncoloredBQ)
+	}
+}
+
+func TestHardSplitWrapWordPreservesIRCColors(t *testing.T) {
+	t.Parallel()
+
+	// Split boundary lands right between \x03 and "10" in a Markdown link's unbroken NBSP word.
+	linkWord := "\x0314" + strings.Repeat("a", 45) + "\x0312(\x03\x0310https://example.com/" + strings.Repeat("x", 40) + "\x03\x0312)\x03"
+	got := PropagateIRCColorAcrossLines(WrapMessage(linkWord, 54, true))
+
+	if strings.Contains(got, "\n10https://") {
+		t.Fatalf("hard split broke mIRC color code in link URL: %q", got)
+	}
+
+	if !strings.Contains(got, "\n\x0310https://example.com/") {
+		t.Fatalf("expected intact mIRC URL color on continuation line: %q", got)
+	}
+
+	// Split boundary lands inside a 6-digit hex color code.
+	hexWord := strings.Repeat("a", 42) + "\x040088ff" + strings.Repeat("b", 40) + "\x04"
+	gotHex := PropagateIRCColorAcrossLines(WrapMessage(hexWord, 44, true))
+
+	if !strings.Contains(gotHex, "\n\x040088ffbbbb") {
+		t.Fatalf("hard split broke hex color code: %q", gotHex)
+	}
+
+	// Split boundary must not detach ReplyContextStartMarker from its opening color code
+	// or leave a dangling opening color code at the end of line 1.
+	sentinelWord := strings.Repeat("a", 19) + ReplyContextStartMarker + "\x0314(re)"
+	gotSentinel := WrapMessage(sentinelWord, 20, true)
+
+	if !strings.Contains(gotSentinel, "\n"+ReplyContextStartMarker+"\x0314(re)") {
+		t.Fatalf("hard split detached start sentinel from color code: %q", gotSentinel)
+	}
+
+	gotDangling := WrapMessage("aaaa\x0314hell", 7, true)
+	if gotDangling != "aaaa\n\x0314hell" {
+		t.Fatalf("hard split left dangling opening color code: %q", gotDangling)
+	}
+
+	// Tiny budget smaller than the color code still makes forward progress without splitting the code.
+	gotTiny := WrapMessage("\x040088ff,112233ab", 3, true)
+	if gotTiny != "\x040088ff,112233a\nb" {
+		t.Fatalf("tiny budget hard split = %q, want %q", gotTiny, "\x040088ff,112233a\nb")
+	}
+}
+
+func TestReverseLinksLinearComplexityAndEdgeCases(t *testing.T) {
+	// Semantic parity with italic markers inside/around schemes and prefixes.
+	cases := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{
+			name: "italic inside scheme",
+			in:   "\x1fdocs\x1f (https:\x1d/\x1d/example.com/a\x1db)",
+			want: "[docs](https://example.com/ab)",
+		},
+		{
+			name: "italic before and inside mailto",
+			in:   "\x1fmail\x1f (\x1dmai\x1dlto:alice@example.com)",
+			want: "[mail](mailto:alice@example.com)",
+		},
+		{
+			name: "italic inside www prefix",
+			in:   "\x1fsite\x1f (w\x1dww.example.com)",
+			want: "[site](www.example.com)",
+		},
+		{
+			name: "italic-only paren not a link",
+			in:   "\x1fword\x1f (\x1d\x1d\x1d)",
+			want: "\x1fword\x1f (\x1d\x1d\x1d)",
+		},
+		{
+			name: "whitespace inside paren rejected",
+			in:   "\x1fword\x1f (https://example.com foo)",
+			want: "\x1fword\x1f (https://example.com foo)",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := reverseLinks(tc.in); got != tc.want {
+				t.Errorf("reverseLinks(%q) = %q, want %q", tc.in, got, tc.want)
+			}
+		})
+	}
+
+	// Hostile nested "\x1fa\x1f(" inputs with whitespace and without whitespace+\x1d must stay linear.
+	const n = 5000
+
+	hostileWithWS := strings.Repeat("\x1fa\x1f(", n) + "not a url \x1d" + strings.Repeat(")", n)
+	if got := reverseLinks(hostileWithWS); got != hostileWithWS {
+		t.Fatal("hostileWithWS should remain unchanged")
+	}
+
+	hostileNoWS := strings.Repeat("\x1fa\x1f(", n) + strings.Repeat("x", n) + "\x1d" + strings.Repeat(")", n)
+	if got := reverseLinks(hostileNoWS); got != hostileNoWS {
+		t.Fatal("hostileNoWS should remain unchanged")
+	}
+
+	allocs := testing.AllocsPerRun(3, func() {
+		_ = reverseLinks(hostileNoWS)
+	})
+	if allocs > 200 {
+		t.Fatalf("reverseLinks allocated too much on hostile nested input: %.0f allocs", allocs)
 	}
 }
