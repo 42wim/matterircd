@@ -2178,6 +2178,7 @@ func unwrapIncomingCommand(msg *irc.Message) (string, []string) {
 func isLoginToken(s string) bool {
 	cleaned := utils.StripIRCFormatting(s)
 	trimmed := strings.Trim(strings.TrimSpace(cleaned), `"'`)
+	trimmed = strings.ReplaceAll(trimmed, `\`, "")
 
 	return strings.EqualFold(trimmed, serviceCmdLogin)
 }

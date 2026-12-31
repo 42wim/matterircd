@@ -93,7 +93,7 @@ func (m *MSTeams) handleConnected() {
 		return
 	}
 
-	if m.mc != nil && !m.mc.WsConnected() {
+	if !m.isClientWsConnected() {
 		return
 	}
 

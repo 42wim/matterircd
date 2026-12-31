@@ -397,9 +397,14 @@ func keepReplyContextColor(line string, open bool, color string) (string, bool) 
 
 	markerRel := strings.IndexByte(line[innerStart:], replyContextEndByte)
 	if markerRel < 0 {
-		inner := utils.RestoreAmbientIRCColor(stripReplyContextMarkers(line[innerStart:]), color)
+		prefix := stripReplyContextMarkers(line[:prefixEnd])
 
-		return buildColoredReplyLine(stripReplyContextMarkers(line[:prefixEnd]), inner, "", color), true
+		inner := utils.RestoreAmbientIRCColor(stripReplyContextMarkers(line[innerStart:]), color)
+		if inner == "" {
+			return prefix, true
+		}
+
+		return buildColoredReplyLine(prefix, inner, "", color), true
 	}
 
 	return finishReplyContextLine(line, color, open, hasOpenColor, prefixEnd, innerStart, innerStart+markerRel), false

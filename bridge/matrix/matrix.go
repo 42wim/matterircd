@@ -1826,6 +1826,10 @@ func (m *Matrix) deletePost(ctx context.Context, roomID id.RoomID, targetID id.E
 		m.editMu.Unlock()
 	}
 
+	if m.cfg != nil && m.cfg.Matrix().DisableShowOwnModified && m.msgTextCache != nil {
+		m.msgTextCache.Remove(targetID)
+	}
+
 	m.attachmentStore().RevokeMessage(targetID.String())
 
 	if m.msgLastSentCache != nil {
@@ -2733,7 +2737,7 @@ func (m *Matrix) createParentReply(ctx context.Context, roomID id.RoomID, parent
 		return "", err
 	}
 
-	if body == "" && m.msgTextCache != nil {
+	if body == "" && (resp == nil || resp.Unsigned.RedactedBecause == nil) && m.msgTextCache != nil {
 		body, _ = m.msgTextCache.Get(parentID)
 	}
 
@@ -2902,7 +2906,7 @@ func (m *Matrix) GetPost(ctx context.Context, channelID, postID string) (*bridge
 		return nil, fmt.Errorf("post %s does not belong to channel %s", postID, channelID)
 	}
 
-	if body == "" && m.msgTextCache != nil {
+	if body == "" && (resp == nil || resp.Unsigned.RedactedBecause == nil) && m.msgTextCache != nil {
 		body, _ = m.msgTextCache.Get(evID)
 	}
 

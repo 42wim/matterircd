@@ -1159,6 +1159,14 @@ func (s *Signal) GetChannelID(_ context.Context, name, _ string) string {
 		return s.resolveGroupChannelID(clean)
 	}
 
+	if s.sc != nil && s.sc.GetGroup(name) != nil {
+		return name
+	}
+
+	if s.isCanonicalUserACI(name) {
+		return name
+	}
+
 	if id := s.channelIDByName(name); id != "" {
 		return id
 	}
@@ -1836,6 +1844,20 @@ func (s *Signal) GetDMUser(ctx context.Context, channelName string) *bridge.User
 	return s.GetUser(ctx, channelName)
 }
 
+func (s *Signal) isCanonicalUserACI(name string) bool {
+	if s.sc == nil || name == "" {
+		return false
+	}
+
+	if me := s.sc.Me(); me != nil && me.ACI == name {
+		return true
+	}
+
+	u := s.sc.GetUser(name)
+
+	return u != nil && u.ACI == name
+}
+
 func (s *Signal) isNonDMChannelTarget(channelName string) bool {
 	if channelName == "" || strings.HasPrefix(channelName, "#") || strings.HasPrefix(channelName, "&") {
 		return true
@@ -1843,6 +1865,10 @@ func (s *Signal) isNonDMChannelTarget(channelName string) bool {
 
 	if s.sc != nil && s.sc.GetGroup(channelName) != nil {
 		return true
+	}
+
+	if s.isCanonicalUserACI(channelName) {
+		return false
 	}
 
 	return s.channelIDByName(channelName) != ""

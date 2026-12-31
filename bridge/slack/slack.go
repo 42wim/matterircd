@@ -2211,6 +2211,23 @@ func (s *Slack) consumePendingOnConnect(ctx context.Context, refreshChannels *bo
 	return true
 }
 
+func (s *Slack) runReconnectChannelRefresh(ctx context.Context) bool {
+	startGen := s.reconnectRefreshGen.Load()
+	if s.refreshChannelsOnReconnect(ctx) {
+		if s.canRunDeferredReconnectRefresh(ctx, startGen) && s.reconnectRefreshGen.CompareAndSwap(startGen, startGen+1) {
+			s.cancelReconnectRefreshRetry()
+
+			return true
+		}
+
+		return false
+	}
+
+	s.scheduleReconnectRefreshRetry(ctx, startGen)
+
+	return false
+}
+
 func (s *Slack) runOnConnectLoop(ctx context.Context, refreshChannels bool) {
 	for {
 		if ctx.Err() != nil || s.loggedOut.Load() || s.authExpired.Load() {
@@ -2219,17 +2236,7 @@ func (s *Slack) runOnConnectLoop(ctx context.Context, refreshChannels bool) {
 			return
 		}
 
-		runConnect := true
-
-		if refreshChannels {
-			if s.refreshChannelsOnReconnect(ctx) {
-				s.reconnectRefreshGen.Add(1)
-			} else {
-				s.scheduleReconnectRefreshRetry(ctx, s.reconnectRefreshGen.Load())
-
-				runConnect = false
-			}
-		}
+		runConnect := !refreshChannels || s.runReconnectChannelRefresh(ctx)
 
 		if runConnect && ctx.Err() == nil && !s.loggedOut.Load() && !s.authExpired.Load() {
 			s.onConnect()
@@ -2313,7 +2320,8 @@ func (s *Slack) scheduleReconnectRefreshRetry(ctx context.Context, startGen uint
 	}
 
 	s.onConnectMu.Lock()
-	if s.reconnectRetryCancel != nil && s.reconnectRetryGen == startGen {
+	if !s.canRunDeferredReconnectRefresh(ctx, startGen) ||
+		(s.reconnectRetryCancel != nil && s.reconnectRetryGen == startGen) {
 		s.onConnectMu.Unlock()
 
 		return
@@ -2383,7 +2391,7 @@ func (s *Slack) runDeferredReconnectRefresh(parentCtx, retryCtx context.Context,
 		delay *= 2
 	}
 
-	if s.canRunDeferredReconnectRefresh(retryCtx, startGen) {
+	if s.canRunDeferredReconnectRefresh(retryCtx, startGen) && s.reconnectRefreshGen.CompareAndSwap(startGen, startGen+1) {
 		s.triggerOnConnect(parentCtx, false)
 	}
 }
@@ -2424,17 +2432,17 @@ func (s *Slack) handleSlackDisconnected(ev *slack.DisconnectedEvent) {
 		s.sc.SetWSConnected(false)
 	}
 
-	s.reconnectRefreshGen.Add(1)
-	s.cancelReconnectRefreshRetry()
-
 	if !ev.Intentional {
 		if s.wasDisconnected.CompareAndSwap(false, true) {
 			s.disconnectedAt.Store(time.Now().Unix())
 		}
+	}
 
-		if s.onWsError != nil {
-			s.onWsError(ev.Cause)
-		}
+	s.reconnectRefreshGen.Add(1)
+	s.cancelReconnectRefreshRetry()
+
+	if !ev.Intentional && s.onWsError != nil {
+		s.onWsError(ev.Cause)
 	}
 }
 
@@ -2451,12 +2459,12 @@ func (s *Slack) handleSlackConnectionError(ev *slack.ConnectionErrorEvent) {
 		s.sc.SetWSConnected(false)
 	}
 
-	s.reconnectRefreshGen.Add(1)
-	s.cancelReconnectRefreshRetry()
-
 	if s.wasDisconnected.CompareAndSwap(false, true) {
 		s.disconnectedAt.Store(time.Now().Unix())
 	}
+
+	s.reconnectRefreshGen.Add(1)
+	s.cancelReconnectRefreshRetry()
 
 	if s.onWsError != nil {
 		s.onWsError(ev.ErrorObj)

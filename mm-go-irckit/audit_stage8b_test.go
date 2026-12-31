@@ -49,6 +49,23 @@ func TestPrunedServiceBotIRCFormattedLoginRedacted(t *testing.T) {
 	assert.NotContains(t, logBuf.String(), "supersecretpw", "credentials must be redacted from logs")
 	assert.NotContains(t, rc.take(), "supersecretpw", "credentials must not be echoed in errors")
 
+	// Escaped leading \login with malformed quotes must still be recognized as sensitive
+	// so neither Debug logs nor handleServiceBot's format-error echo leak the password.
+	logBuf.Reset()
+
+	escapedMsg := &irc.Message{
+		Command:  irc.PRIVMSG,
+		Params:   []string{serviceSlack},
+		Trailing: `\login myserver myteam alice "escapedsecretpw`,
+	}
+	srv.runDecodedCommand(u, cmdJob{msg: escapedMsg})
+	u.waitServiceCommands()
+
+	escapedOut := rc.take()
+	assert.Contains(t, escapedOut, "login command is improperly formatted")
+	assert.NotContains(t, logBuf.String(), "escapedsecretpw", "escaped malformed login must be redacted from logs")
+	assert.NotContains(t, escapedOut, "escapedsecretpw", "escaped malformed login must not be echoed by handleServiceBot")
+
 	// Consecutive lines sent through Decode() to a pruned service bot within PasteBufferTimeout
 	// must never be merged in the paste buffer (which would hide "login" after a newline).
 	serverConn, clientConn := net.Pipe()
@@ -311,6 +328,7 @@ func TestLogExcludeChannelsOnMessagesFastPath(t *testing.T) {
 	assert.Contains(t, msgOut, "PRIVMSG &messages ")
 	assert.Contains(t, msgOut, "top-secret-body")
 	assert.NotContains(t, logBuf.String(), "top-secret-body")
+	assert.NotContains(t, logBuf.String(), "Joining now", "ghost-join trace log must respect LogExcludeChannels")
 
 	// Also verify FileEvent on an uncached unjoined channel routed to &messages.
 	br.names["ch-secret-file"] = "#secret"
@@ -448,9 +466,11 @@ type blockingStatusBridge struct {
 	entered     chan struct{}
 	release     chan struct{}
 	ctxCanceled atomic.Bool
+	calls       atomic.Int32
 }
 
 func (b *blockingStatusBridge) StatusUser(ctx context.Context, _ string) (string, error) {
+	b.calls.Add(1)
 	b.enteredOnce.Do(func() {
 		close(b.entered)
 	})
@@ -526,6 +546,7 @@ func TestSyncInitialStatusForTrackedByStopSyncWorkers(t *testing.T) {
 	}
 
 	<-syncDone
+	assert.Equal(t, int32(1), br.calls.Load(), "canceled syncInitialStatusFor must not issue a second StatusUser call")
 }
 
 // #8: loadRepliedThreadsFor must clear stale entries and bind repliedBridge even
@@ -618,8 +639,68 @@ func TestRepliedThreadsBridgeSwitchAndEmptyLoadIsolation(t *testing.T) {
 
 	assert.Equal(t, 0, removed)
 
+	// Nil currentBridge AND nil repliedBridge (post-logout/reset) must still reject replied mutations,
+	// and initBridgeDB with db == nil must still clear stale entries and bind repliedBridge.
+	u.eventLoopMutex.Lock()
+	u.setBridgeLocked(nil)
+	u.eventLoopMutex.Unlock()
+	u.clearRepliedThreadsCache()
+
+	u.addRepliedThread("ch-a", "thread-after-logout")
+	assert.False(t, u.isRepliedThread("ch-a", "thread-after-logout"), "nil bridge must not add replied threads after logout")
+
 	u.repliedClear(svc, []string{"*"})
-	assert.True(t, u.isRepliedThread("!room:example.org", "$root-b"))
+
+	u.repliedMu.Lock()
+	dirtyAfterNilClear := u.repliedDirty
+	u.repliedMu.Unlock()
+	assert.False(t, dirtyAfterNilClear, "nil bridge repliedClear must not dirty cache")
+
+	// Simulate stale entry before initBridgeDB with db == nil: initBridgeDB must still clear and bind brB.
+	u.repliedMu.Lock()
+	u.repliedThreads["ch-stale"] = []string{"stale-root"}
+	u.repliedDirty = true
+	u.repliedMu.Unlock()
+
+	err = u.initBridgeDB(brB, serviceMatrix)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	assert.False(t, u.isRepliedThread("ch-stale", "stale-root"), "initBridgeDB with db==nil must clear stale entries")
+
+	u.repliedMu.Lock()
+	boundNoDB := u.repliedBridge
+	dirtyNoDB := u.repliedDirty
+	u.repliedMu.Unlock()
+	assert.Equal(t, brB, boundNoDB)
+	assert.False(t, dirtyNoDB)
+
+	// Stale caller holding brA after brB is active must NOT mutate brB's replied threads or channel state.
+	u.eventLoopMutex.Lock()
+	u.setBridgeLocked(brB)
+	u.eventLoopMutex.Unlock()
+
+	u.addRepliedThreadFor(brB, "!room:example.org", "$root-b2")
+	u.setMsgLast("!room:example.org", "$msg-b", "")
+
+	u.addRepliedThreadFor(brA, "!room:example.org", "$stale-from-a")
+	assert.False(t, u.isRepliedThread("!room:example.org", "$stale-from-a"))
+
+	removedStale, err := u.removeRepliedThreadsFor(brA, "!room:example.org", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	assert.Equal(t, 0, removedStale)
+
+	u.clearChannelStateFor(brA, "!room:example.org")
+	assert.True(t, u.isRepliedThread("!room:example.org", "$root-b2"), "stale brA clearChannelStateFor must not remove brB replied threads")
+
+	u.msgLastMutex.RLock()
+	lastMsgB := u.msgLast["!room:example.org"]
+	u.msgLastMutex.RUnlock()
+	assert.Equal(t, "$msg-b", lastMsgB[0], "stale brA clearChannelStateFor must not clear brB msgLast")
 }
 
 // #9: applyGhostUpdate must preserve existing Username and Roles when an incoming

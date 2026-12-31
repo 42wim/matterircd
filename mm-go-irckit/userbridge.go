@@ -754,7 +754,7 @@ func (u *User) dispatchEventFor(br bridge.Bridger, event *bridge.Event) (dispatc
 			return status, failedSince
 		}
 	case *bridge.ChannelRemoveEvent:
-		if !u.handleChannelRemoveEvent(sessionGen, e) {
+		if !u.handleChannelRemoveEventFor(br, sessionGen, e) {
 			return dispatchWriteFailed, 0
 		}
 	case *bridge.ChannelInviteEvent:
@@ -1676,7 +1676,7 @@ func (u *User) handleChannelInviteEvent(br bridge.Bridger, event *bridge.Channel
 	u.MsgUser(svc, "Accept with /join "+target)
 }
 
-func (u *User) handleSelfChannelRemove(ch Channel, channelID, reason string) {
+func (u *User) handleSelfChannelRemove(br bridge.Bridger, ch Channel, channelID, reason string) {
 	if ch.HasUser(u) {
 		ch.Part(u, reason)
 	}
@@ -1684,11 +1684,15 @@ func (u *User) handleSelfChannelRemove(ch Channel, channelID, reason string) {
 	u.cancelDeferredAutoView(channelID)
 
 	if retireIfOnlyGhosts(ch) {
-		u.clearChannelState(channelID)
+		u.clearChannelStateFor(br, channelID)
 	}
 }
 
 func (u *User) handleChannelRemoveEvent(sessionGen uint64, event *bridge.ChannelRemoveEvent) bool {
+	return u.handleChannelRemoveEventFor(u.currentBridgeLockFree(), sessionGen, event)
+}
+
+func (u *User) handleChannelRemoveEventFor(br bridge.Bridger, sessionGen uint64, event *bridge.ChannelRemoveEvent) bool {
 	if event == nil {
 		return true
 	}
@@ -1704,7 +1708,7 @@ func (u *User) handleChannelRemoveEvent(sessionGen uint64, event *bridge.Channel
 		if removed.Me {
 			selfRemoved = true
 
-			u.handleSelfChannelRemove(ch, event.ChannelID, event.Text)
+			u.handleSelfChannelRemove(br, ch, event.ChannelID, event.Text)
 
 			continue
 		}
@@ -1901,7 +1905,7 @@ func (u *User) handleChannelMessageEvent(br bridge.Bridger, sessionGen uint64, e
 	event.Text = u.applyShowMentions(event.Text)
 
 	if event.Sender != nil && event.Sender.Me && event.ChannelType != "D" && event.Event != eventPostDeleted && event.Event != eventReaction {
-		u.addRepliedThread(event.ChannelID, threadOrMsgID(event.ParentID, event.MessageID))
+		u.addRepliedThreadFor(br, event.ChannelID, threadOrMsgID(event.ParentID, event.MessageID))
 	} else {
 		u.applyRepliedHighlight(event)
 	}
@@ -2431,7 +2435,7 @@ func (u *User) handleChannelDeleteEvent(br bridge.Bridger, event *bridge.Channel
 
 	ch, exists := u.Srv.HasChannel(event.ChannelID)
 	if !exists {
-		u.clearChannelState(event.ChannelID)
+		u.clearChannelStateFor(br, event.ChannelID)
 		return
 	}
 
@@ -2453,7 +2457,7 @@ func (u *User) handleChannelDeleteEvent(br bridge.Bridger, event *bridge.Channel
 	// registry so concurrent joins cannot repopulate the deleted channel.
 	retireChannel(ch, u, "")
 
-	u.clearChannelState(event.ChannelID)
+	u.clearChannelStateFor(br, event.ChannelID)
 }
 
 func (u *User) collectStaleChannelsForRename(channelID, newIRCChanStr string) ([]Channel, []*User, string) {
@@ -2711,7 +2715,7 @@ func (u *User) handleReactionEvent(br bridge.Bridger, sessionGen uint64, event a
 	}
 
 	if _, isAdd := event.(*bridge.ReactionAddEvent); isAdd && sender != nil && sender.Me && channelType != "D" {
-		u.addRepliedThread(channelID, threadOrMsgID(parentID, messageID))
+		u.addRepliedThreadFor(br, channelID, threadOrMsgID(parentID, messageID))
 	}
 
 	if u.hasSharedCfg() && u.sharedCfg().HideReactions {
@@ -4909,7 +4913,7 @@ func (u *User) replayHistoryEvents(ctx context.Context, br bridge.Bridger, brcha
 			if e.Sender != nil && e.Sender.Me {
 				nick = u.getNick()
 				if isSync && e.ChannelType != "D" && e.Event != eventPostDeleted && e.Event != eventReaction {
-					u.addRepliedThread(brchannel.ID, threadOrMsgID(e.ParentID, e.MessageID))
+					u.addRepliedThreadFor(br, brchannel.ID, threadOrMsgID(e.ParentID, e.MessageID))
 				}
 			} else if isTrackableReceivedMsg(e.Sender, e.MessageID, e.Event) {
 				u.setMsgLastRecv(brchannel.ID, e.MessageID, e.ParentID)
@@ -5873,6 +5877,8 @@ func (u *User) initBridgeIdentity(br bridge.Bridger) {
 func (u *User) initBridgeDB(br bridge.Bridger, protocol string) error {
 	db := u.getDB(protocol)
 	if db == nil {
+		u.loadRepliedThreadsFor(br, protocol)
+
 		return nil
 	}
 
@@ -6044,6 +6050,11 @@ func (u *User) syncInitialStatusFor(br bridge.Bridger) {
 	defer doneSync()
 
 	u.syncInitialSelfStatusWithCtx(syncCtx, br)
+
+	if syncCtx.Err() != nil {
+		return
+	}
+
 	u.captureInitialOwnStatusWithCtx(syncCtx, br)
 }
 
@@ -7177,7 +7188,15 @@ func (u *User) forgetMsgLast(channelID, msgID string) {
 }
 
 func (u *User) clearChannelState(channelID string) {
+	u.clearChannelStateFor(u.currentBridgeLockFree(), channelID)
+}
+
+func (u *User) clearChannelStateFor(br bridge.Bridger, channelID string) {
 	if channelID == "" {
+		return
+	}
+
+	if cur := u.currentBridge(); br != nil && cur != nil && cur != br {
 		return
 	}
 
@@ -7194,8 +7213,6 @@ func (u *User) clearChannelState(channelID string) {
 	u.dmTopicMu.Lock()
 	delete(u.dmTopicPushed, channelID)
 	u.dmTopicMu.Unlock()
-
-	br := u.currentBridgeLockFree()
 
 	u.repliedMu.Lock()
 	if u.canMutateRepliedLocked(br) {
@@ -8385,7 +8402,7 @@ func (u *User) fetchOwnStatusFor(ctx context.Context, br bridge.Bridger) (string
 		return "", "", false
 	}
 
-	if ctx == nil {
+	if ctx == nil || ctx.Err() != nil {
 		return "", "", false
 	}
 

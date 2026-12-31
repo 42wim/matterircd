@@ -209,10 +209,6 @@ func (w *WhatsApp) emitGroupMetadataUpdates(
 			},
 		})
 
-		if slices.Contains(renamed, g.ID) {
-			w.rehydrateRenamedChannel(g)
-		}
-
 		return
 	}
 
@@ -332,14 +328,12 @@ func (w *WhatsApp) emitRenamedChannels(renamed []string, skipID string) {
 			continue
 		}
 
-		var grp *whatsappclient.Group
-		if w.wc != nil {
-			grp = w.wc.GetGroup(id)
-		}
-
 		displayName := ""
-		if grp != nil {
-			displayName = grp.Title
+
+		if w.wc != nil {
+			if grp := w.wc.GetGroup(id); grp != nil {
+				displayName = grp.Title
+			}
 		}
 
 		w.sendEvent(&bridge.Event{
@@ -348,49 +342,6 @@ func (w *WhatsApp) emitRenamedChannels(renamed []string, skipID string) {
 				ChannelID:   id,
 				Name:        w.channelNameByID(id),
 				DisplayName: displayName,
-			},
-		})
-		w.rehydrateRenamedChannel(grp)
-	}
-}
-
-func (w *WhatsApp) rehydrateRenamedChannel(g *whatsappclient.Group) {
-	if g == nil || g.ID == "" {
-		return
-	}
-
-	ownJID := ""
-
-	if w.wc != nil {
-		if me := w.wc.Me(); me != nil {
-			ownJID = me.JID
-		}
-	}
-
-	otherMembers := make([]string, 0, len(g.Members))
-	for _, m := range g.Members {
-		if m != ownJID {
-			otherMembers = append(otherMembers, m)
-		}
-	}
-
-	if users := w.resolveUserInfos(otherMembers); len(users) > 0 {
-		w.sendEvent(&bridge.Event{
-			Type: "channel_add",
-			Data: &bridge.ChannelAddEvent{
-				Added:     users,
-				ChannelID: g.ID,
-				CreateAt:  time.Now().UnixMilli(),
-			},
-		})
-	}
-
-	if g.Description != "" {
-		w.sendEvent(&bridge.Event{
-			Type: "channel_topic",
-			Data: &bridge.ChannelTopicEvent{
-				Text:      g.Description,
-				ChannelID: g.ID,
 			},
 		})
 	}
@@ -585,6 +536,20 @@ func (w *WhatsApp) clampedMessageExpiry(eventType, convID, msgID string, createA
 	return expiresAt
 }
 
+func (w *WhatsApp) registerPostAttachments(
+	eventType, msgID string,
+	atts []whatsappclient.Attachment,
+	expiresAt time.Time,
+) ([]*bridge.File, []whatsappclient.Attachment, bool) {
+	if w.shouldRegisterPostAttachments(eventType, msgID, atts) {
+		files, fallback := w.registerAttachments(msgID, atts, expiresAt)
+
+		return files, fallback, false
+	}
+
+	return nil, nil, eventType == eventPostEdited && len(atts) > 0
+}
+
 func (w *WhatsApp) emitChatPost(post *whatsappclient.ChatMessage, eventType string, suppressLive bool) {
 	sender := w.GetUser(w.ctx, post.SenderJID)
 	if sender == nil {
@@ -603,18 +568,14 @@ func (w *WhatsApp) emitChatPost(post *whatsappclient.ChatMessage, eventType stri
 
 	createAt := normalizeTimestampMillis(post.Timestamp)
 	expiresAt := w.clampedMessageExpiry(eventType, post.ConvID, msgID, createAt, post.ExpiresInSeconds)
-
-	var (
-		files    []*bridge.File
-		fallback []whatsappclient.Attachment
-	)
-
-	if w.shouldRegisterPostAttachments(eventType, msgID, post.Attachments) {
-		files, fallback = w.registerAttachments(msgID, post.Attachments, expiresAt)
-	}
+	files, fallback, skippedStubAttachment := w.registerPostAttachments(eventType, msgID, post.Attachments, expiresAt)
 
 	rawText := w.composePostTextWithAttachments(post, fallback)
 	if rawText == "" && len(files) == 0 {
+		if skippedStubAttachment {
+			w.updatePostCachesForEvent(post, eventType, msgID, waID, post.SenderJID, rawText, expiresAt)
+		}
+
 		return
 	}
 

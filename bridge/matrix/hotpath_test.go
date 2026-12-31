@@ -1904,6 +1904,11 @@ func TestMatrixRedactionInvalidatesLatestEditID(t *testing.T) {
 			_, _ = w.Write([]byte(`{"type":"m.room.message","event_id":"$rootEdited","room_id":"!roomRedEdit:example.org","sender":"@bob:example.org","content":{},"unsigned":{"redacted_because":{"event_id":"$red2"}}}`))
 
 			return true
+		case strings.HasSuffix(r.URL.Path, "/event/"+string(ownID)):
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"type":"m.room.message","event_id":"$ownRootEdited","room_id":"!roomRedEdit:example.org","sender":"@alice:example.org","content":{},"unsigned":{"redacted_because":{"event_id":"$red1"}}}`))
+
+			return true
 		default:
 			return false
 		}
@@ -1979,6 +1984,23 @@ func TestMatrixRedactionInvalidatesLatestEditID(t *testing.T) {
 
 	_, ownEditStillTracked := m.editEventIDs.Get(ownEd)
 	assert.True(t, ownEditStillTracked)
+
+	// Even before the own-deletion redaction echo arrives (while msgTextCache still holds
+	// the summary for handleRedaction), GetPost and createParentReply must NOT resurrect
+	// redacted text from msgTextCache when unsigned.redacted_because is set.
+	quotedOwn, err := m.GetPost(t.Context(), roomA.String(), ownID.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	assert.Empty(t, quotedOwn.Text)
+
+	parentReply, err := m.createParentReply(t.Context(), roomA, ownID, 0, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	assert.NotContains(t, parentReply, "own edited secret")
 
 	// When the own-deletion redaction echo arrives, handleRedaction emits the summary and evicts msgTextCache.
 	m.handleRedaction(&matrixclient.Redaction{

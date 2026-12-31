@@ -44,9 +44,10 @@ type CachedPost struct {
 }
 
 type MSTeams struct {
-	mc          *msteamsclient.Client
-	credentials bridge.Credentials
-	eventChan   chan *bridge.Event
+	mc            *msteamsclient.Client
+	wsConnectedFn func() bool
+	credentials   bridge.Credentials
+	eventChan     chan *bridge.Event
 
 	connected             atomic.Bool
 	authExpired           atomic.Bool
@@ -378,6 +379,14 @@ func (m *MSTeams) handleWsConnect(onWsConnect func()) {
 	}
 }
 
+func (m *MSTeams) isClientWsConnected() bool {
+	if m.wsConnectedFn != nil {
+		return m.wsConnectedFn()
+	}
+
+	return m.mc == nil || m.mc.WsConnected()
+}
+
 func (m *MSTeams) prepareWsConnect() bool {
 	if !m.enterWorker() {
 		return false
@@ -389,6 +398,12 @@ func (m *MSTeams) prepareWsConnect() bool {
 	}
 
 	m.startupMu.Lock()
+	if !m.isSessionActive() || !m.isClientWsConnected() {
+		m.startupMu.Unlock()
+
+		return false
+	}
+
 	if !m.initialLoginDone.Load() {
 		m.preLoginDisconnected.Store(false)
 		m.initialConnectPending.Store(true)
@@ -406,6 +421,12 @@ func (m *MSTeams) prepareWsConnect() bool {
 	}
 
 	m.startupMu.Lock()
+	if !m.isSessionActive() || !m.isClientWsConnected() {
+		m.startupMu.Unlock()
+
+		return false
+	}
+
 	m.preLoginDisconnected.Store(false)
 	m.connected.Store(true)
 	skipInitial := m.initialWsConnectSeen.CompareAndSwap(false, true) && !m.hadDisconnect.Load()

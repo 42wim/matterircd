@@ -79,7 +79,7 @@ func (u *User) repliedHighlightTag() string {
 }
 
 func (u *User) canMutateRepliedLocked(br bridge.Bridger) bool {
-	if u.currentBridgeLockFree() != br {
+	if br == nil || u.currentBridgeLockFree() != br {
 		return false
 	}
 
@@ -87,11 +87,13 @@ func (u *User) canMutateRepliedLocked(br bridge.Bridger) bool {
 }
 
 func (u *User) addRepliedThread(channelID, threadID string) {
-	if channelID == "" || threadID == "" || u.repliedHighlightTag() == "" {
+	u.addRepliedThreadFor(u.currentBridgeLockFree(), channelID, threadID)
+}
+
+func (u *User) addRepliedThreadFor(br bridge.Bridger, channelID, threadID string) {
+	if br == nil || channelID == "" || threadID == "" || u.repliedHighlightTag() == "" {
 		return
 	}
-
-	br := u.currentBridgeLockFree()
 
 	u.repliedMu.Lock()
 	defer u.repliedMu.Unlock()
@@ -484,6 +486,10 @@ func (u *User) emitRepliedChannelLines(toUser *User, label string, ids []string,
 }
 
 func (u *User) resolveRepliedChannelArg(toUser *User, channelArg string) (string, bool) {
+	return u.resolveRepliedChannelArgFor(u.currentBridge(), toUser, channelArg)
+}
+
+func (u *User) resolveRepliedChannelArgFor(br bridge.Bridger, toUser *User, channelArg string) (string, bool) {
 	if ch, ok := u.Srv.HasChannel(channelArg); ok {
 		return ch.ID(), true
 	}
@@ -500,7 +506,6 @@ func (u *User) resolveRepliedChannelArg(toUser *User, channelArg string) (string
 		}
 	}
 
-	br := u.currentBridge()
 	if br == nil {
 		return "", false
 	}
@@ -526,9 +531,9 @@ func (u *User) resolveRepliedChannelArg(toUser *User, channelArg string) (string
 }
 
 func (u *User) repliedClear(toUser *User, args []string) {
-	if len(args) == 0 || (len(args) == 1 && args[0] == "*") {
-		br := u.currentBridgeLockFree()
+	br := u.currentBridge()
 
+	if len(args) == 0 || (len(args) == 1 && args[0] == "*") {
 		u.repliedMu.Lock()
 		if !u.canMutateRepliedLocked(br) {
 			u.repliedMu.Unlock()
@@ -563,7 +568,7 @@ func (u *User) repliedClear(toUser *User, args []string) {
 	if strings.HasPrefix(args[0], "#") {
 		var ok bool
 
-		targetChID, ok = u.resolveRepliedChannelArg(toUser, args[0])
+		targetChID, ok = u.resolveRepliedChannelArgFor(br, toUser, args[0])
 		if !ok {
 			return
 		}
@@ -573,7 +578,7 @@ func (u *User) repliedClear(toUser *User, args []string) {
 		rawIDs = args
 	}
 
-	removed, err := u.removeRepliedThreads(targetChID, rawIDs)
+	removed, err := u.removeRepliedThreadsFor(br, targetChID, rawIDs)
 	if err != nil {
 		u.MsgUser(toUser, err.Error())
 		return
@@ -636,7 +641,13 @@ func (u *User) removeRepliedChannel(br bridge.Bridger, targetChID string) int {
 }
 
 func (u *User) removeRepliedThreads(targetChID string, rawIDs []string) (int, error) {
-	br := u.currentBridgeLockFree()
+	return u.removeRepliedThreadsFor(u.currentBridgeLockFree(), targetChID, rawIDs)
+}
+
+func (u *User) removeRepliedThreadsFor(br bridge.Bridger, targetChID string, rawIDs []string) (int, error) {
+	if br == nil {
+		return 0, nil
+	}
 
 	if targetChID != "" && len(rawIDs) == 0 {
 		return u.removeRepliedChannel(br, targetChID), nil
