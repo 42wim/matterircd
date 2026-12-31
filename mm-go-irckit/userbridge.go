@@ -1834,7 +1834,7 @@ func (u *User) handleChannelMessageEvent(br bridge.Bridger, sessionGen uint64, e
 
 	if filtered, resolvedChan := u.isFilteredChannelMessage(br, brCfg, event, nick); filtered {
 		if debugEnabled && !chanMsgLogExcluded &&
-			(event.ChannelType == "D" || isSystemChannelMessage(event) || !brCfg.IsLogExcludedChannel(resolvedChan)) {
+			!u.isLogExcludedFilteredChannel(br, brCfg, event.ChannelType, event.ChannelID, resolvedChan, isSystemChannelMessage(event)) {
 			logger.Debugf("Filtering channel message from %s in %s", nick, event.ChannelID)
 		}
 
@@ -2228,7 +2228,7 @@ func (u *User) handleFileEvent(br bridge.Bridger, sessionGen uint64, event *brid
 		files, allFiltered, resolvedChan = u.filterFileEventFiles(br, brCfg, event, nick)
 		if allFiltered {
 			if debugEnabled && !u.isLogExcludedChannelSender(br, brCfg, event.Sender, event.ChannelType, event.ChannelID) &&
-				(event.ChannelType == "D" || isSystemSender(event.Sender) || !brCfg.IsLogExcludedChannel(resolvedChan)) {
+				!u.isLogExcludedFilteredChannel(br, brCfg, event.ChannelType, event.ChannelID, resolvedChan, isSystemSender(event.Sender)) {
 				logger.Debugf("Filtering file message from %s in %s", nick, event.ChannelID)
 			}
 
@@ -6027,6 +6027,10 @@ func (u *User) loginTo(protocol string) error {
 
 	u.syncInitialStatusFor(br)
 
+	if u.ctx.Err() != nil {
+		return errors.New("login aborted: user disconnected")
+	}
+
 	u.pruneInactiveServices(protocol)
 
 	return nil
@@ -6360,6 +6364,24 @@ func (u *User) isLogExcludedSenderFor(br bridge.Bridger, brCfg *config.BridgeCon
 
 	if resolved := u.resolveGhostForLogExclude(sender, ghost); resolved != nil {
 		return resolved.isLogExcludedGhostUser(proto, brCfg)
+	}
+
+	return false
+}
+
+func (u *User) isLogExcludedFilteredChannel(br bridge.Bridger, brCfg *config.BridgeConfig, channelType, channelID, resolvedChan string, isSystem bool) bool {
+	if channelType == "D" || isSystem || !brCfg.HasLogExcludeChannels() {
+		return false
+	}
+
+	if resolvedChan != "" {
+		return brCfg.IsLogExcludedChannel(resolvedChan)
+	}
+
+	if br != nil && channelID != "" {
+		if name := br.GetChannelName(u.sessionContext(), channelID); name != "" {
+			return brCfg.IsLogExcludedChannel(name)
+		}
 	}
 
 	return false
@@ -7173,10 +7195,14 @@ func (u *User) clearChannelState(channelID string) {
 	delete(u.dmTopicPushed, channelID)
 	u.dmTopicMu.Unlock()
 
+	br := u.currentBridgeLockFree()
+
 	u.repliedMu.Lock()
-	if _, ok := u.repliedThreads[channelID]; ok {
-		delete(u.repliedThreads, channelID)
-		u.repliedDirty = true
+	if u.canMutateRepliedLocked(br) {
+		if _, ok := u.repliedThreads[channelID]; ok {
+			delete(u.repliedThreads, channelID)
+			u.repliedDirty = true
+		}
 	}
 	u.repliedMu.Unlock()
 

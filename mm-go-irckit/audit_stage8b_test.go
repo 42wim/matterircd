@@ -1,9 +1,9 @@
 package irckit
 
 import (
+	"bufio"
 	"context"
 	"errors"
-	"io"
 	"net"
 	"strings"
 	"sync"
@@ -48,6 +48,106 @@ func TestPrunedServiceBotIRCFormattedLoginRedacted(t *testing.T) {
 	assert.NotContains(t, msg.Trailing, "**login**", "pruned service target must bypass Irc2Markdown")
 	assert.NotContains(t, logBuf.String(), "supersecretpw", "credentials must be redacted from logs")
 	assert.NotContains(t, rc.take(), "supersecretpw", "credentials must not be echoed in errors")
+
+	// Consecutive lines sent through Decode() to a pruned service bot within PasteBufferTimeout
+	// must never be merged in the paste buffer (which would hide "login" after a newline).
+	serverConn, clientConn := net.Pipe()
+	defer clientConn.Close()
+
+	cfg := loadCachedTestConfig(t, "")
+	decodeSrv := ServerConfig{Name: "matterircd", Version: "test"}.Server()
+
+	decodeSrvReal, ok := decodeSrv.(*server)
+	if !ok {
+		t.Fatal("expected *server")
+	}
+
+	decodeSrvReal.removeService(serviceMattermost)
+
+	decodeUser := NewUserBridge(serverConn, decodeSrv, cfg, nil)
+	decodeUser.setBridgeLocked(&replayTestBridge{protocol: serviceSlack})
+
+	decodeDone := make(chan struct{})
+
+	logBuf.Reset()
+
+	go func() {
+		defer close(decodeDone)
+
+		decodeUser.Decode()
+	}()
+
+	_, err := clientConn.Write([]byte("PRIVMSG mattermost :help\r\nPRIVMSG mattermost :login srv team alice pastedsecretpw\r\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var decoded []*irc.Message
+
+	deadline := time.After(2 * time.Second)
+
+	for len(decoded) < 2 {
+		select {
+		case m, ok := <-decodeUser.DecodeCh:
+			if !ok {
+				t.Fatal("DecodeCh closed early")
+			}
+
+			if m != nil {
+				decoded = append(decoded, m)
+			}
+		case <-deadline:
+			t.Fatalf("timed out waiting for decoded messages (got %d)", len(decoded))
+		}
+	}
+
+	_ = clientConn.Close()
+
+	for range decodeUser.DecodeCh {
+		// drain
+	}
+
+	<-decodeDone
+
+	assert.Equal(t, "help", decoded[0].Trailing, "first message to pruned service bot must flush immediately")
+	assert.Equal(t, "login srv team alice pastedsecretpw", decoded[1].Trailing)
+	assert.NotContains(t, logBuf.String(), "pastedsecretpw", "pasted login to pruned service bot must not leak in Decode logs")
+}
+
+func startMOTDDrain(conn net.Conn) <-chan struct{} {
+	motdDone := make(chan struct{})
+
+	go func() {
+		var once sync.Once
+
+		sc := bufio.NewScanner(conn)
+		for sc.Scan() {
+			if strings.Contains(sc.Text(), " 376 ") {
+				once.Do(func() { close(motdDone) })
+			}
+		}
+	}()
+
+	return motdDone
+}
+
+func waitForSignal(t *testing.T, ch <-chan struct{}, desc string) {
+	t.Helper()
+
+	select {
+	case <-ch:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for %s", desc)
+	}
+}
+
+func writeLineOrFatal(t *testing.T, conn net.Conn, line string) {
+	t.Helper()
+
+	_, err := conn.Write([]byte(line))
+	if err != nil {
+		t.Fatal(err)
+	}
 }
 
 // #4: Failed Connect() must run Quit, drain DecodeCh synchronously, and wait for
@@ -95,36 +195,21 @@ func TestFailedHandshakeWaitsForServiceCommandsAndDrainsDecode(t *testing.T) {
 		connectDone <- srv.Connect(u)
 	}()
 
-	// Drain server welcome frames in the background so net.Pipe writes never stall.
-	go func() {
-		_, _ = io.Copy(io.Discard, clientConn)
-	}()
+	// Drain server welcome frames and signal once RPL_ENDOFMOTD (376) arrives
+	// so XBLOCKSVC is deterministically sent during handshake's post-welcome drain window.
+	motdDone := startMOTDDrain(clientConn)
 
-	_, err := clientConn.Write([]byte("NICK alice\r\nUSER alice 0 * :Alice\r\n"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	writeLineOrFatal(t, clientConn, "NICK alice\r\nUSER alice 0 * :Alice\r\n")
+	waitForSignal(t, motdDone, "RPL_ENDOFMOTD during handshake")
 
-	// Send a command during the 500ms post-welcome drain window that spawns a tracked
-	// service goroutine, then close the client socket to force ErrHandshakeFailed.
-	time.Sleep(50 * time.Millisecond)
-
-	_, err = clientConn.Write([]byte("XBLOCKSVC\r\n"))
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	select {
-	case <-cmdEntered:
-	case <-time.After(2 * time.Second):
-		t.Fatal("post-welcome command did not start")
-	}
+	writeLineOrFatal(t, clientConn, "XBLOCKSVC\r\n")
+	waitForSignal(t, cmdEntered, "post-welcome command start")
 
 	_ = clientConn.Close()
 
 	// Neither Connect nor WaitActiveSessions may complete while the service command is still running.
 	select {
-	case err = <-connectDone:
+	case err := <-connectDone:
 		t.Fatalf("Connect returned before service command drained: %v", err)
 	case <-time.After(120 * time.Millisecond):
 	}
@@ -140,7 +225,7 @@ func TestFailedHandshakeWaitsForServiceCommandsAndDrainsDecode(t *testing.T) {
 	close(releaseCmd)
 
 	select {
-	case err = <-connectDone:
+	case err := <-connectDone:
 		if !errors.Is(err, ErrHandshakeFailed) {
 			t.Fatalf("expected ErrHandshakeFailed, got: %v", err)
 		}
@@ -163,7 +248,7 @@ func TestFailedHandshakeWaitsForServiceCommandsAndDrainsDecode(t *testing.T) {
 	waitDoneCtx, cancelDone := context.WithTimeout(t.Context(), time.Second)
 	defer cancelDone()
 
-	err = WaitActiveSessions(waitDoneCtx)
+	err := WaitActiveSessions(waitDoneCtx)
 	if err != nil {
 		t.Fatalf("WaitActiveSessions failed after drain: %v", err)
 	}
@@ -242,6 +327,43 @@ func TestLogExcludeChannelsOnMessagesFastPath(t *testing.T) {
 	assert.Contains(t, fileOut, "PRIVMSG &messages ")
 	assert.Contains(t, fileOut, "secret-plan.pdf")
 	assert.NotContains(t, logBuf.String(), "secret-plan.pdf")
+
+	// User/text-only MessageFilter on an unregistered excluded channel must also suppress
+	// "Filtering channel/file message" debug logs even when isFilteredTargetText returns resolvedChan="".
+	const filterCfg = "[mattermost]\nShowOnlyJoined = false\nJoinExclude = [\".*\"]\nLogExcludeChannels = [\"#secret\"]\n" +
+		"[[mattermost.MessageFilter]]\nChannel = \"*\"\nUser = \"alice\"\nMatch = \"secret-spam\"\n"
+
+	brFilter := &plainChannelNameBridge{
+		replayTestBridge: &replayTestBridge{protocol: serviceMattermost},
+		names:            map[string]string{"ch-secret-filt": "#secret"},
+	}
+
+	uFilter, rcFilter := newRecordingTestUserBridge(t, filterCfg, brFilter.replayTestBridge)
+	uFilter.setBridgeLocked(brFilter)
+
+	logBuf.Reset()
+
+	_ = rcFilter.take()
+
+	assert.True(t, uFilter.handleChannelMessageEvent(brFilter, 0, &bridge.ChannelMessageEvent{
+		ChannelID:   "ch-secret-filt",
+		ChannelType: "O",
+		Sender:      alice,
+		MessageID:   "m-secret-filt-1",
+		Text:        "secret-spam payload",
+	}))
+	assert.Empty(t, rcFilter.take())
+	assert.NotContains(t, logBuf.String(), "Filtering channel message")
+
+	assert.True(t, uFilter.handleFileEvent(brFilter, 0, &bridge.FileEvent{
+		ChannelID:   "ch-secret-filt",
+		ChannelType: "O",
+		Sender:      alice,
+		MessageID:   "m-secret-filt-2",
+		Files:       []*bridge.File{{Name: "secret-spam.txt", URL: "https://example.com/secret-spam.txt"}},
+	}))
+	assert.Empty(t, rcFilter.take())
+	assert.NotContains(t, logBuf.String(), "Filtering file message")
 }
 
 // #6 & A5: &messages fallback and CollapseScrollback must sanitize '!' and '@'
@@ -441,6 +563,32 @@ func TestRepliedThreadsBridgeSwitchAndEmptyLoadIsolation(t *testing.T) {
 	assert.False(t, dirty)
 	assert.False(t, u.isRepliedThread("ch-a", "thread-a"), "empty DB load must clear previous bridge threads")
 
+	// While u.br is still nil (between initBridgeDB and setBridgeLocked(brB)), concurrent
+	// mutations observing br==nil must not clear or dirty brB's preloaded replied cache.
+	u.repliedMu.Lock()
+	u.repliedThreads["!room:example.org"] = []string{"$persisted-b"}
+	u.repliedDirty = false
+	u.repliedMu.Unlock()
+
+	svc := newStage4bServiceUser()
+
+	u.addRepliedThread("!room:example.org", "$stale-nil-add")
+	u.repliedClear(svc, []string{"*"})
+	u.clearChannelState("!room:example.org")
+
+	removedNil, err := u.removeRepliedThreads("!room:example.org", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	assert.Equal(t, 0, removedNil)
+	assert.True(t, u.isRepliedThread("!room:example.org", "$persisted-b"), "nil currentBridge must not wipe preloaded brB replied threads")
+
+	u.repliedMu.Lock()
+	dirtyDuringNil := u.repliedDirty
+	u.repliedMu.Unlock()
+	assert.False(t, dirtyDuringNil, "nil currentBridge mutations must not mark brB replied cache dirty")
+
 	u.eventLoopMutex.Lock()
 	u.setBridgeLocked(brB)
 	u.eventLoopMutex.Unlock()
@@ -470,7 +618,6 @@ func TestRepliedThreadsBridgeSwitchAndEmptyLoadIsolation(t *testing.T) {
 
 	assert.Equal(t, 0, removed)
 
-	svc := newStage4bServiceUser()
 	u.repliedClear(svc, []string{"*"})
 	assert.True(t, u.isRepliedThread("!room:example.org", "$root-b"))
 }
@@ -516,4 +663,21 @@ func TestApplyGhostUpdatePreservesUsernameAndRoles(t *testing.T) {
 
 	assert.Equal(t, "alice.new", ghost.getUsername())
 	assert.Equal(t, "member", ghost.getRoles())
+
+	// Self-update setting u.Roles must not leak across bridge logout/login (resetClientIdentity/setIdentity).
+	u.setIdentity(&bridge.UserInfo{User: "u-mm-admin", Username: "admin", Host: "mm.example", Roles: "system_admin"})
+	assert.Equal(t, "system_admin", u.getRoles())
+
+	u.applyGhostUpdate(u, &bridge.UserInfo{User: "u-mm-admin", Roles: "system_admin bot"})
+	assert.Equal(t, "system_admin bot", u.getRoles())
+
+	_, restored := u.resetClientIdentity()
+	assert.True(t, restored)
+	assert.Empty(t, u.getRoles(), "resetClientIdentity must clear self Roles")
+
+	u.applyGhostUpdate(u, &bridge.UserInfo{User: "u-mm-admin", Roles: "system_admin"})
+	assert.Equal(t, "system_admin", u.getRoles())
+
+	u.setIdentity(&bridge.UserInfo{User: "u-slack", Username: "me", Host: "slack.com", Roles: ""})
+	assert.Empty(t, u.getRoles(), "setIdentity must overwrite self Roles with the new bridge's roles")
 }

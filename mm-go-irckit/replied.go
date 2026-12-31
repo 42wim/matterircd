@@ -79,10 +79,6 @@ func (u *User) repliedHighlightTag() string {
 }
 
 func (u *User) canMutateRepliedLocked(br bridge.Bridger) bool {
-	if br == nil {
-		return true
-	}
-
 	if u.currentBridgeLockFree() != br {
 		return false
 	}
