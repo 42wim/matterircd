@@ -504,6 +504,43 @@ func TestVertexSACtxCancel(t *testing.T) {
 	}
 }
 
+func TestVertexSATokenClientTimeoutEnforced(t *testing.T) {
+	// Even with an unbounded caller context (context.Background()), the token
+	// HTTP client's Timeout must still abort a hanging OAuth2 token endpoint.
+	unblock := make(chan struct{})
+
+	hangSrv := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+
+		select {
+		case <-r.Context().Done():
+		case <-unblock:
+		}
+	}))
+	defer hangSrv.Close()
+	defer close(unblock)
+
+	hangSAPath := writeTestServiceAccountFile(t, t.TempDir(), "hang-timeout-sa.json", hangSrv.URL)
+
+	cHang, err := NewGeminiClient(context.Background(), hangSAPath, "", "us-central1", "gemini-4-hydrogen")
+	if err != nil {
+		t.Fatalf("NewGeminiClient failed: %v", err)
+	}
+
+	cHang.httpClient = &http.Client{Timeout: 80 * time.Millisecond}
+
+	start := time.Now()
+
+	_, _, err = cHang.getVertexAccessToken(context.Background())
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected context.DeadlineExceeded, got %v", err)
+	}
+
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("OAuth2 token fetch ignored httpClient.Timeout, took %s", elapsed)
+	}
+}
+
 func TestVertexSASizeCapPathRedactionAndRetrieveError(t *testing.T) {
 	dir := t.TempDir()
 

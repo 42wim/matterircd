@@ -417,6 +417,7 @@ func (u *User) setIdentity(info *bridge.UserInfo) string {
 	u.DisplayName = info.DisplayName
 	u.FirstName = info.FirstName
 	u.LastName = info.LastName
+	u.Roles = info.Roles
 	u.MentionKeys = slices.Clone(info.MentionKeys)
 
 	return oldID
@@ -443,6 +444,7 @@ func (u *User) resetClientIdentity() (string, bool) {
 	u.DisplayName = ""
 	u.FirstName = ""
 	u.LastName = ""
+	u.Roles = ""
 	u.MentionKeys = nil
 
 	return oldID, true
@@ -484,6 +486,10 @@ func (u *User) updateProfileFromInfo(info *bridge.UserInfo) {
 		u.FirstName = info.FirstName
 		u.LastName = info.LastName
 	}
+
+	if info.Roles != "" {
+		u.Roles = info.Roles
+	}
 }
 
 func (u *User) setMentionKeys(mentionKeys []string) {
@@ -496,20 +502,6 @@ func (u *User) setMentionKeys(mentionKeys []string) {
 
 	if u.UserInfo != nil {
 		u.MentionKeys = slices.Clone(mentionKeys)
-	}
-}
-
-func (u *User) setUsernameAndRoles(username, roles string) {
-	if u == nil {
-		return
-	}
-
-	u.infoMu.Lock()
-	defer u.infoMu.Unlock()
-
-	if u.UserInfo != nil {
-		u.Username = username
-		u.Roles = roles
 	}
 }
 
@@ -1872,7 +1864,7 @@ func (u *User) Decode() {
 				checkTrailing := msg.Trailing
 				ambiguousRef := false
 
-				if msg.Command == irc.PRIVMSG && len(msg.Params) > 0 && hasPostIDRefPrefix(msg.Trailing) && !u.isActiveServiceBot(msg.Params[0]) {
+				if msg.Command == irc.PRIVMSG && len(msg.Params) > 0 && hasPostIDRefPrefix(msg.Trailing) && !u.isServiceBotTarget(msg.Params[0]) {
 					resolved, err := u.resolvePostIDRefs(u.postIDResolver(), u.resolveTargetChannelID(msg.Params[0]), msg.Trailing)
 					if err == nil {
 						checkTrailing = resolved
@@ -1883,7 +1875,8 @@ func (u *User) Decode() {
 
 				if msg.Command != irc.PRIVMSG ||
 					len(msg.Params) == 0 ||
-					u.isActiveServiceBot(msg.Params[0]) ||
+					u.isServiceBotTarget(msg.Params[0]) ||
+					isSensitiveIncomingMsg(msg) ||
 					strings.HasPrefix(msg.Trailing, "\x01") ||
 					ambiguousRef ||
 					u.matchesModifyMsg(checkTrailing) ||
@@ -2148,6 +2141,26 @@ func (u *User) isActiveServiceBot(nick string) bool {
 	_, _, ok := u.resolveService(nick)
 
 	return ok
+}
+
+// isServiceBotTarget reports whether target addresses either an active or pruned
+// service bot (excluding real non-service users whose nick matches a service name).
+func (u *User) isServiceBotTarget(target string) bool {
+	if u.isActiveServiceBot(target) {
+		return true
+	}
+
+	if !isServiceBot(target) {
+		return false
+	}
+
+	if u.Srv != nil {
+		if usr, ok := u.Srv.HasUser(target); ok && !isServiceUser(usr) {
+			return false
+		}
+	}
+
+	return true
 }
 
 func unwrapIncomingCommand(msg *irc.Message) (string, []string) {

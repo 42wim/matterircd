@@ -1748,6 +1748,21 @@ func (u *User) handleChannelRemoveEvent(sessionGen uint64, event *bridge.Channel
 }
 
 // getMessageChannelUser also returns the resolved sender, so callers don't need to look it up again.
+func (u *User) ensureGhostJoinedChannel(br bridge.Bridger, channelID string, ch Channel, sender *bridge.UserInfo, ghost *User) {
+	if ghost == nil || ghost.Me || ch.HasUser(ghost) || br == nil || br.Protocol() == serviceMastodon {
+		return
+	}
+
+	brCfg := br.BridgeConfig()
+	if logger.Logger.IsLevelEnabled(logrus.TraceLevel) &&
+		!u.isLogExcludedSenderFor(br, brCfg, sender, ghost.getNick(), ghost) &&
+		!u.isLogExcludedResolvedChannel(br, brCfg, "", channelID, ch, "", isSystemSender(sender)) {
+		logger.Tracef("User %s is not in channel %s. Joining now", ghost.getNick(), ch.String())
+	}
+
+	ch.Join(ghost) //nolint:errcheck
+}
+
 func (u *User) getMessageChannelUser(br bridge.Bridger, channelID string, sender *bridge.UserInfo) (Channel, *User) {
 	ch := u.Srv.Channel(channelID)
 
@@ -1757,15 +1772,7 @@ func (u *User) getMessageChannelUser(br bridge.Bridger, channelID string, sender
 	}
 
 	// if it's another user, let them join
-	if ghost != nil && !ghost.Me && !ch.HasUser(ghost) {
-		if br != nil && br.Protocol() != serviceMastodon {
-			if logger.Logger.IsLevelEnabled(logrus.TraceLevel) && !u.isLogExcludedSenderFor(br, br.BridgeConfig(), sender, ghost.getNick(), ghost) {
-				logger.Tracef("User %s is not in channel %s. Joining now", ghost.getNick(), ch.String())
-			}
-
-			ch.Join(ghost) //nolint:errcheck
-		}
-	}
+	u.ensureGhostJoinedChannel(br, channelID, ch, sender, ghost)
 
 	// if we are already in the channel, route message directly to it
 	if ch.HasUser(u) {
@@ -1827,7 +1834,7 @@ func (u *User) handleChannelMessageEvent(br bridge.Bridger, sessionGen uint64, e
 
 	if filtered, resolvedChan := u.isFilteredChannelMessage(br, brCfg, event, nick); filtered {
 		if debugEnabled && !chanMsgLogExcluded &&
-			(event.ChannelType == "D" || isSystemChannelMessage(event) || !brCfg.IsLogExcludedChannel(resolvedChan)) {
+			!u.isLogExcludedFilteredChannel(br, brCfg, event.ChannelType, event.ChannelID, resolvedChan, isSystemChannelMessage(event)) {
 			logger.Debugf("Filtering channel message from %s in %s", nick, event.ChannelID)
 		}
 
@@ -1845,8 +1852,13 @@ func (u *User) handleChannelMessageEvent(br bridge.Bridger, sessionGen uint64, e
 		return true
 	}
 
+	messagesChanName := ""
+	if event.ChannelType != "D" && ch.ID() == "&messages" {
+		messagesChanName = u.Srv.Channel(event.ChannelID).String()
+	}
+
 	if debugEnabled && !chanMsgLogExcluded {
-		chanMsgLogExcluded = u.isLogExcludedResolvedChannelMsg(br, brCfg, event, ch, nick, ghost)
+		chanMsgLogExcluded = u.isLogExcludedResolvedChannelMsg(br, brCfg, event, ch, messagesChanName, nick, ghost)
 	}
 
 	if !chanMsgLogExcluded {
@@ -1870,7 +1882,7 @@ func (u *User) handleChannelMessageEvent(br bridge.Bridger, sessionGen uint64, e
 	}
 
 	if event.ChannelType != "D" && ch.ID() == "&messages" {
-		nick += "/" + u.Srv.Channel(event.ChannelID).String()
+		nick = sanitizeIRCPrefixField(nick + "/" + messagesChanName)
 		// The decorated nick isn't a user, so it has no WHOIS identity to match.
 		senderPrefix = &irc.Prefix{Name: nick, User: nick, Host: u.Srv.Name()}
 	}
@@ -2216,7 +2228,7 @@ func (u *User) handleFileEvent(br bridge.Bridger, sessionGen uint64, event *brid
 		files, allFiltered, resolvedChan = u.filterFileEventFiles(br, brCfg, event, nick)
 		if allFiltered {
 			if debugEnabled && !u.isLogExcludedChannelSender(br, brCfg, event.Sender, event.ChannelType, event.ChannelID) &&
-				(event.ChannelType == "D" || isSystemSender(event.Sender) || !brCfg.IsLogExcludedChannel(resolvedChan)) {
+				!u.isLogExcludedFilteredChannel(br, brCfg, event.ChannelType, event.ChannelID, resolvedChan, isSystemSender(event.Sender)) {
 				logger.Debugf("Filtering file message from %s in %s", nick, event.ChannelID)
 			}
 
@@ -2257,8 +2269,13 @@ func (u *User) handleFileEvent(br bridge.Bridger, sessionGen uint64, event *brid
 		}
 	}()
 
+	messagesChanName := ""
+	if event.ChannelType != "D" && ch != nil && ch.ID() == "&messages" {
+		messagesChanName = u.Srv.Channel(event.ChannelID).String()
+	}
+
 	fileLogExcluded := debugEnabled && (u.isLogExcludedSenderFor(br, brCfg, event.Sender, "", ghost) ||
-		u.isLogExcludedResolvedChannel(br, brCfg, event.ChannelType, event.ChannelID, ch, isSystemSender(event.Sender)))
+		u.isLogExcludedResolvedChannel(br, brCfg, event.ChannelType, event.ChannelID, ch, messagesChanName, isSystemSender(event.Sender)))
 
 	fc := br.FormatterConfig()
 
@@ -2299,7 +2316,7 @@ func (u *User) handleFileEvent(br bridge.Bridger, sessionGen uint64, event *brid
 					from = u.getNick()
 				}
 
-				from += "/" + u.Srv.Channel(event.ChannelID).String()
+				from = sanitizeIRCPrefixField(from + "/" + messagesChanName)
 				prefix = &irc.Prefix{Name: from, User: from, Host: u.Srv.Name()}
 			case event.Sender.Me:
 				prefix = u.Prefix()
@@ -2970,10 +2987,6 @@ func (u *User) applyGhostUpdate(ghost *User, info *bridge.UserInfo) *User {
 				(u.isLogExcludedSenderFor(br, br.BridgeConfig(), info, newNick, ghost) || u.isLogExcludedOutbound(changeMsg))
 			_ = u.encodeSingle(changeMsg, skipLog)
 		}
-	}
-
-	if ghost.UserInfo != nil {
-		ghost.setUsernameAndRoles(info.Username, info.Roles)
 	}
 
 	ghost.updateProfileFromInfo(info)
@@ -6012,12 +6025,26 @@ func (u *User) loginTo(protocol string) error {
 
 	u.markConnectedSince(time.Now().Round(0))
 
-	u.syncInitialSelfStatus(br)
-	u.captureInitialOwnStatus(br)
+	u.syncInitialStatusFor(br)
+
+	if u.ctx.Err() != nil {
+		return errors.New("login aborted: user disconnected")
+	}
 
 	u.pruneInactiveServices(protocol)
 
 	return nil
+}
+
+func (u *User) syncInitialStatusFor(br bridge.Bridger) {
+	syncCtx, doneSync, ok := u.enterSyncTask(br)
+	if !ok {
+		return
+	}
+	defer doneSync()
+
+	u.syncInitialSelfStatusWithCtx(syncCtx, br)
+	u.captureInitialOwnStatusWithCtx(syncCtx, br)
 }
 
 func (u *User) finishLogin(toUser *User, service string) {
@@ -6342,12 +6369,34 @@ func (u *User) isLogExcludedSenderFor(br bridge.Bridger, brCfg *config.BridgeCon
 	return false
 }
 
-func (u *User) isLogExcludedResolvedChannel(br bridge.Bridger, brCfg *config.BridgeConfig, channelType, channelID string, ch Channel, isSystem bool) bool {
+func (u *User) isLogExcludedFilteredChannel(br bridge.Bridger, brCfg *config.BridgeConfig, channelType, channelID, resolvedChan string, isSystem bool) bool {
+	if channelType == "D" || isSystem || !brCfg.HasLogExcludeChannels() {
+		return false
+	}
+
+	if resolvedChan != "" {
+		return brCfg.IsLogExcludedChannel(resolvedChan)
+	}
+
+	if br != nil && channelID != "" {
+		if name := br.GetChannelName(u.sessionContext(), channelID); name != "" {
+			return brCfg.IsLogExcludedChannel(name)
+		}
+	}
+
+	return false
+}
+
+func (u *User) isLogExcludedResolvedChannel(br bridge.Bridger, brCfg *config.BridgeConfig, channelType, channelID string, ch Channel, resolvedName string, isSystem bool) bool {
 	if channelType == "D" || isSystem || !brCfg.HasLogExcludeChannels() {
 		return false
 	}
 
 	if u.isLogExcludedChannelIDFor(br, brCfg, channelID) {
+		return true
+	}
+
+	if resolvedName != "" && brCfg.IsLogExcludedChannel(resolvedName) {
 		return true
 	}
 
@@ -6358,12 +6407,12 @@ func (u *User) isLogExcludedResolvedChannel(br bridge.Bridger, brCfg *config.Bri
 	return brCfg.IsLogExcludedChannel(ch.String())
 }
 
-func (u *User) isLogExcludedResolvedChannelMsg(br bridge.Bridger, brCfg *config.BridgeConfig, event *bridge.ChannelMessageEvent, ch Channel, nick string, ghost *User) bool {
+func (u *User) isLogExcludedResolvedChannelMsg(br bridge.Bridger, brCfg *config.BridgeConfig, event *bridge.ChannelMessageEvent, ch Channel, resolvedName, nick string, ghost *User) bool {
 	if u.isLogExcludedSenderFor(br, brCfg, event.Sender, nick, ghost) {
 		return true
 	}
 
-	return u.isLogExcludedResolvedChannel(br, brCfg, event.ChannelType, event.ChannelID, ch, isSystemChannelMessage(event))
+	return u.isLogExcludedResolvedChannel(br, brCfg, event.ChannelType, event.ChannelID, ch, resolvedName, isSystemChannelMessage(event))
 }
 
 func (u *User) logHiddenReaction(br bridge.Bridger, sender *bridge.UserInfo, channelType, channelID, text, reaction string) {
@@ -7146,10 +7195,14 @@ func (u *User) clearChannelState(channelID string) {
 	delete(u.dmTopicPushed, channelID)
 	u.dmTopicMu.Unlock()
 
+	br := u.currentBridgeLockFree()
+
 	u.repliedMu.Lock()
-	if _, ok := u.repliedThreads[channelID]; ok {
-		delete(u.repliedThreads, channelID)
-		u.repliedDirty = true
+	if u.canMutateRepliedLocked(br) {
+		if _, ok := u.repliedThreads[channelID]; ok {
+			delete(u.repliedThreads, channelID)
+			u.repliedDirty = true
+		}
 	}
 	u.repliedMu.Unlock()
 
@@ -8319,7 +8372,10 @@ func (u *User) shouldSetOnlineOnConnect(br bridge.Bridger, status string) bool {
 }
 
 func (u *User) fetchOwnStatus(ctx context.Context) (string, string, bool) {
-	br := u.currentBridge()
+	return u.fetchOwnStatusFor(ctx, u.currentBridge())
+}
+
+func (u *User) fetchOwnStatusFor(ctx context.Context, br bridge.Bridger) (string, string, bool) {
 	if br == nil {
 		return "", "", false
 	}
@@ -8506,14 +8562,18 @@ func (u *User) storeInitialOwnStatus(br bridge.Bridger, status, proto string) {
 }
 
 func (u *User) captureInitialOwnStatus(br bridge.Bridger) {
-	status, proto, busy := u.fetchOwnStatus(u.sessionContext())
+	u.captureInitialOwnStatusWithCtx(u.sessionContext(), br)
+}
+
+func (u *User) captureInitialOwnStatusWithCtx(ctx context.Context, br bridge.Bridger) {
+	status, proto, busy := u.fetchOwnStatusFor(ctx, br)
 	if busy {
-		u.scheduleOwnStatusRetry(br, true, true)
+		u.scheduleOwnStatusRetry(br, true, true) //nolint:contextcheck // retry spawns a new session-tracked sync task
 
 		return
 	}
 
-	if status == "" {
+	if status == "" || u.isSessionStale(br, ctx) {
 		return
 	}
 

@@ -1016,7 +1016,7 @@ func CmdPrivMsg(s Server, u *User, msg *irc.Message) error {
 	}
 
 	toTargetUser, isUserTarget := s.HasUser(query)
-	isServiceTarget := isUserTarget && isServiceUser(toTargetUser)
+	isServiceTarget := (isUserTarget && isServiceUser(toTargetUser)) || (!isUserTarget && isServiceBot(query))
 
 	// Convert IRC formatting / emphasis to markdown for chat destinations, but
 	// preserve raw payloads for service-bot commands so passwords/tokens are not
