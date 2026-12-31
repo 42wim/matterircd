@@ -24,6 +24,7 @@ type ProfilingSnapshot struct {
 	StartedAt     time.Time                      `json:"started_at"`
 	Timestamp     time.Time                      `json:"timestamp"`
 	UptimeSeconds float64                        `json:"uptime_seconds"`
+	PprofScrapes  int64                          `json:"pprof_scrapes,omitempty"`
 	Runtime       RuntimeStatsSnapshot           `json:"runtime"`
 	Clients       int                            `json:"clients"`
 	IRC           IRCStatsSnapshot               `json:"irc"`
@@ -66,15 +67,27 @@ type BoltDBStatsSnapshot struct {
 
 // BridgeStatsSnapshot aggregates lifetime counters and live entity counts per bridge protocol.
 type BridgeStatsSnapshot struct {
-	Sessions      int                 `json:"sessions"`
-	Events        EventCountsSnapshot `json:"events"`
-	IRCLinesSent  int64               `json:"irc_lines_sent"`
-	IRCCommandsIn int64               `json:"irc_commands_in"`
-	IRCPrivmsgsIn int64               `json:"irc_privmsgs_in"`
-	Reconnects    int64               `json:"reconnects"`
-	LastReconnect *time.Time          `json:"last_reconnect,omitempty"`
-	LastSync      *SyncStatsSnapshot  `json:"last_sync,omitempty"`
-	Live          LiveStateSnapshot   `json:"live"`
+	Sessions            int                 `json:"sessions"`
+	Events              EventCountsSnapshot `json:"events"`
+	IRCLinesSent        int64               `json:"irc_lines_sent"`
+	IRCCommandsIn       int64               `json:"irc_commands_in"`
+	IRCPrivmsgsIn       int64               `json:"irc_privmsgs_in"`
+	Reconnects          int64               `json:"reconnects"`
+	ReconnectDownMs     int64               `json:"reconnect_down_ms,omitempty"`
+	LastReconnect       *time.Time          `json:"last_reconnect,omitempty"`
+	LastReconnectDownMs int64               `json:"last_reconnect_down_ms,omitempty"`
+	LastSync            *SyncStatsSnapshot  `json:"last_sync,omitempty"`
+	API                 *APIStatsSnapshot   `json:"api,omitempty"`
+	Live                LiveStateSnapshot   `json:"live"`
+}
+
+// APIStatsSnapshot captures cumulative outbound REST/RPC API call statistics
+// for a bridge, excluding long-lived streaming and long-poll endpoints.
+type APIStatsSnapshot struct {
+	Calls      int64 `json:"calls"`
+	Errors     int64 `json:"errors,omitempty"`
+	RateLimits int64 `json:"rate_limits,omitempty"`
+	TotalMs    int64 `json:"total_ms"`
 }
 
 // EventCountsSnapshot breaks down inbound bridge events and drops by category.
@@ -96,6 +109,7 @@ type EventCountsSnapshot struct {
 type SyncStatsSnapshot struct {
 	LoginMs        int64 `json:"login_ms,omitempty"`
 	SyncMs         int64 `json:"sync_ms,omitempty"`
+	SyncCount      int64 `json:"sync_count,omitempty"`
 	UsersLoadMs    int64 `json:"users_load_ms,omitempty"`
 	ChannelsTotal  int   `json:"channels_total,omitempty"`
 	ChannelsSynced int   `json:"channels_synced,omitempty"`
@@ -134,7 +148,15 @@ type protocolCounters struct {
 	ircPrivmsgsIn atomic.Int64
 
 	reconnects            atomic.Int64
+	reconnectDownMs       atomic.Int64
 	lastReconnectUnixNano atomic.Int64
+	lastReconnectDownMs   atomic.Int64
+
+	hasClosedAPI        atomic.Bool
+	closedAPICalls      atomic.Int64
+	closedAPIErrors     atomic.Int64
+	closedAPIRateLimits atomic.Int64
+	closedAPITotalMs    atomic.Int64
 
 	syncMu   sync.Mutex
 	hasSync  bool
@@ -143,6 +165,8 @@ type protocolCounters struct {
 
 type globalProfStats struct {
 	startTime time.Time
+
+	pprofScrapes atomic.Int64
 
 	ircLinesSent    atomic.Int64
 	ircCommandsIn   atomic.Int64
@@ -158,6 +182,8 @@ type globalProfStats struct {
 	boltShortIDFlushes    atomic.Int64
 	boltRepliedFlushes    atomic.Int64
 	boltErrors            atomic.Int64
+
+	apiMu sync.RWMutex
 
 	protoMu sync.RWMutex
 	protos  map[string]*protocolCounters
@@ -179,6 +205,7 @@ func newGlobalProfStats() *globalProfStats {
 var profStats = newGlobalProfStats()
 
 func resetProfilingStats() {
+	profStats.pprofScrapes.Store(0)
 	profStats.ircLinesSent.Store(0)
 	profStats.ircCommandsIn.Store(0)
 	profStats.ircPrivmsgsIn.Store(0)
@@ -239,9 +266,61 @@ func registerProfSession(u *User) {
 	profStats.sessionsMu.Unlock()
 }
 
+// RecordProfilingScrape records an HTTP scrape against /debug/pprof/*.
+func RecordProfilingScrape() {
+	profStats.pprofScrapes.Add(1)
+}
+
+func recordClosedBridgeAPIStatsLocked(br bridge.Bridger) {
+	if br == nil {
+		return
+	}
+
+	provider, ok := br.(bridge.APIStatsProvider)
+	if !ok {
+		return
+	}
+
+	ps := profStats.protocol(br.Protocol())
+	if ps == nil {
+		return
+	}
+
+	st := provider.GetAPIStats()
+
+	ps.hasClosedAPI.Store(true)
+	ps.closedAPICalls.Add(st.Calls)
+	ps.closedAPIErrors.Add(st.Errors)
+	ps.closedAPIRateLimits.Add(st.RateLimits)
+	ps.closedAPITotalMs.Add(st.TotalMs)
+}
+
+func (u *User) swapActiveBridge(br bridge.Bridger) {
+	var next *bridge.Bridger
+	if br != nil {
+		next = &br
+	}
+
+	profStats.apiMu.Lock()
+
+	prev := u.activeBridge.Swap(next)
+	if prev != nil && *prev != nil && *prev != br {
+		recordClosedBridgeAPIStatsLocked(*prev)
+	}
+
+	profStats.apiMu.Unlock()
+}
+
 func unregisterProfSession(u *User) {
 	if u == nil {
 		return
+	}
+
+	// Flush active bridge API stats before removing u from sessions so a
+	// concurrent CollectProfilingSnapshot never observes u absent from both
+	// sessions and closedAPI counters.
+	if u.UserBridge != nil {
+		u.swapActiveBridge(nil)
 	}
 
 	profStats.sessionsMu.Lock()
@@ -459,20 +538,28 @@ func (u *User) recordChannelSync(br bridge.Bridger, stats *syncStats, duration t
 	ps.syncMu.Lock()
 	ps.hasSync = true
 	ps.lastSync.SyncMs = duration.Milliseconds()
+	ps.lastSync.SyncCount++
 	ps.lastSync.ChannelsTotal = total
 	ps.lastSync.ChannelsSynced = synced
 	ps.lastSync.MsgsReplayed = replayedMsgs
 	ps.syncMu.Unlock()
 }
 
-func (u *User) recordBridgeReconnect(ts time.Time) {
+func (u *User) recordBridgeReconnect(ts time.Time, downtime time.Duration) {
 	ps := u.protoStatsFor(u.currentBridge())
 	if ps == nil {
 		return
 	}
 
+	downMs := max(downtime, 0).Milliseconds()
+
 	ps.reconnects.Add(1)
 	ps.lastReconnectUnixNano.Store(ts.UnixNano())
+	ps.lastReconnectDownMs.Store(downMs)
+
+	if downMs > 0 {
+		ps.reconnectDownMs.Add(downMs)
+	}
 }
 
 func (u *User) shortIDEntryCount() int {
@@ -642,10 +729,12 @@ func snapshotBridgeCounters() map[string]BridgeStatsSnapshot {
 				Shed:          pc.eventsShed.Load(),
 				Deduped:       pc.eventsDeduped.Load(),
 			},
-			IRCLinesSent:  pc.ircLinesSent.Load(),
-			IRCCommandsIn: pc.ircCommandsIn.Load(),
-			IRCPrivmsgsIn: pc.ircPrivmsgsIn.Load(),
-			Reconnects:    pc.reconnects.Load(),
+			IRCLinesSent:        pc.ircLinesSent.Load(),
+			IRCCommandsIn:       pc.ircCommandsIn.Load(),
+			IRCPrivmsgsIn:       pc.ircPrivmsgsIn.Load(),
+			Reconnects:          pc.reconnects.Load(),
+			ReconnectDownMs:     pc.reconnectDownMs.Load(),
+			LastReconnectDownMs: pc.lastReconnectDownMs.Load(),
 		}
 
 		if ts := pc.lastReconnectUnixNano.Load(); ts > 0 {
@@ -666,7 +755,7 @@ func snapshotBridgeCounters() map[string]BridgeStatsSnapshot {
 	return bridges
 }
 
-func scrapeLiveSessions(bridges map[string]BridgeStatsSnapshot) {
+func snapshotSessionsList() []*User {
 	profStats.sessionsMu.Lock()
 
 	sessions := make([]*User, 0, len(profStats.sessions))
@@ -676,12 +765,16 @@ func scrapeLiveSessions(bridges map[string]BridgeStatsSnapshot) {
 
 	profStats.sessionsMu.Unlock()
 
+	return sessions
+}
+
+func scrapeLiveSessions(bridges map[string]BridgeStatsSnapshot, sessions []*User) {
 	for _, u := range sessions {
 		if u == nil || u.UserBridge == nil {
 			continue
 		}
 
-		br := u.currentBridge()
+		br := u.currentBridgeLockFree()
 		if br == nil {
 			continue
 		}
@@ -715,19 +808,80 @@ func scrapeLiveSessions(bridges map[string]BridgeStatsSnapshot) {
 	}
 }
 
+func collectBridgeAPIStats(bridges map[string]BridgeStatsSnapshot, sessions []*User) {
+	profStats.apiMu.RLock()
+	defer profStats.apiMu.RUnlock()
+
+	profStats.protoMu.RLock()
+
+	for name, pc := range profStats.protos {
+		if !pc.hasClosedAPI.Load() {
+			continue
+		}
+
+		b := bridges[name]
+		b.API = &APIStatsSnapshot{
+			Calls:      pc.closedAPICalls.Load(),
+			Errors:     pc.closedAPIErrors.Load(),
+			RateLimits: pc.closedAPIRateLimits.Load(),
+			TotalMs:    pc.closedAPITotalMs.Load(),
+		}
+		bridges[name] = b
+	}
+
+	profStats.protoMu.RUnlock()
+
+	for _, u := range sessions {
+		if u == nil || u.UserBridge == nil {
+			continue
+		}
+
+		br := u.currentBridgeLockFree()
+		if br == nil {
+			continue
+		}
+
+		provider, ok := br.(bridge.APIStatsProvider)
+		if !ok {
+			continue
+		}
+
+		proto := br.Protocol()
+		if proto == "" {
+			continue
+		}
+
+		st := provider.GetAPIStats()
+		b := bridges[proto]
+
+		if b.API == nil {
+			b.API = &APIStatsSnapshot{}
+		}
+
+		b.API.Calls += st.Calls
+		b.API.Errors += st.Errors
+		b.API.RateLimits += st.RateLimits
+		b.API.TotalMs += st.TotalMs
+		bridges[proto] = b
+	}
+}
+
 // CollectProfilingSnapshot captures a consistent point-in-time snapshot of all
 // profiling counters, live session counts, and runtime/OS metrics.
 func CollectProfilingSnapshot() ProfilingSnapshot {
 	now := time.Now().UTC()
 	startedAt := profStats.startTime.UTC()
+	sessions := snapshotSessionsList()
 	bridges := snapshotBridgeCounters()
-	scrapeLiveSessions(bridges)
+	scrapeLiveSessions(bridges, sessions)
+	collectBridgeAPIStats(bridges, sessions)
 
 	return ProfilingSnapshot{
 		PID:           os.Getpid(),
 		StartedAt:     startedAt,
 		Timestamp:     now,
 		UptimeSeconds: max(now.Sub(startedAt).Seconds(), 0),
+		PprofScrapes:  profStats.pprofScrapes.Load(),
 		Runtime:       collectRuntimeStats(),
 		Clients:       int(activeClients.Load()),
 		IRC: IRCStatsSnapshot{
@@ -794,35 +948,113 @@ func deltaUint64(cur, prev uint64) uint64 {
 	return 0
 }
 
-func formatBridgeDeltaLine(proto string, prevB, curB BridgeStatsSnapshot) (string, bool) {
-	dTotal := deltaInt64(curB.Events.Total, prevB.Events.Total)
-	dReplay := deltaInt64(curB.Events.Replayed, prevB.Events.Replayed)
-	dTx := deltaInt64(curB.IRCLinesSent, prevB.IRCLinesSent)
-	dRx := deltaInt64(curB.IRCCommandsIn, prevB.IRCCommandsIn)
-	dReconn := deltaInt64(curB.Reconnects, prevB.Reconnects)
-
-	hasActivity := dTotal > 0 || dReplay > 0 || dTx > 0 || dRx > 0 || dReconn > 0
-	if !hasActivity {
-		if curB.Sessions == 0 {
-			return "", false
-		}
-
-		return fmt.Sprintf("  %s: idle (users=%d ch=%d)", proto, curB.Live.BridgeUsers, curB.Live.Channels), true
+func formatProfDurationMs(ms int64) string {
+	if ms < 0 {
+		ms = 0
 	}
 
+	if ms < 1000 {
+		return fmt.Sprintf("%dms", ms)
+	}
+
+	if tenths := (ms + 50) / 100; tenths < 600 {
+		if tenths%10 == 0 {
+			return fmt.Sprintf("%ds", tenths/10)
+		}
+
+		return fmt.Sprintf("%d.%ds", tenths/10, tenths%10)
+	}
+
+	return formatSessionDuration(time.Duration(ms) * time.Millisecond)
+}
+
+// formatReconnectDelta formats reconnect counts with cumulative window downtime
+// (down=) and the most recent channel sync duration (sync=) when a sync ran in
+// the window.
+func formatReconnectDelta(prevB, curB BridgeStatsSnapshot, dReconn int64) string {
+	if dReconn <= 0 {
+		return ""
+	}
+
+	var details []string
+
+	dDownMs := deltaInt64(curB.ReconnectDownMs, prevB.ReconnectDownMs)
+	if dDownMs == 0 && curB.ReconnectDownMs == 0 && curB.LastReconnectDownMs > 0 {
+		dDownMs = curB.LastReconnectDownMs
+	}
+
+	if dDownMs > 0 {
+		details = append(details, "down="+formatProfDurationMs(dDownMs))
+	}
+
+	var prevSyncCount int64
+	if prevB.LastSync != nil {
+		prevSyncCount = prevB.LastSync.SyncCount
+	}
+
+	if curB.LastSync != nil {
+		syncRan := curB.LastSync.SyncCount > prevSyncCount ||
+			(prevB.LastSync == nil && curB.LastSync.SyncCount == 0 && curB.LastSync.SyncMs > 0)
+		if syncRan {
+			details = append(details, "sync="+formatProfDurationMs(curB.LastSync.SyncMs))
+		}
+	}
+
+	if len(details) == 0 {
+		return fmt.Sprintf(" reconn=+%d", dReconn)
+	}
+
+	return fmt.Sprintf(" reconn=+%d (%s)", dReconn, strings.Join(details, ", "))
+}
+
+func formatAPIDelta(prevAPI, curAPI *APIStatsSnapshot) (string, bool) {
+	if curAPI == nil {
+		return "", false
+	}
+
+	var prev APIStatsSnapshot
+	if prevAPI != nil {
+		prev = *prevAPI
+	}
+
+	dCalls := deltaInt64(curAPI.Calls, prev.Calls)
+	dErrors := deltaInt64(curAPI.Errors, prev.Errors)
+	dRateLimits := deltaInt64(curAPI.RateLimits, prev.RateLimits)
+	dTotalMs := deltaInt64(curAPI.TotalMs, prev.TotalMs)
+
+	if dCalls == 0 && dErrors == 0 && dRateLimits == 0 {
+		return "", false
+	}
+
+	var b strings.Builder
+
+	fmt.Fprintf(&b, " api=+%d (%s)", dCalls, formatProfDurationMs(dTotalMs))
+
+	if dErrors > 0 {
+		fmt.Fprintf(&b, " err=+%d", dErrors)
+	}
+
+	if dRateLimits > 0 {
+		fmt.Fprintf(&b, " 429=+%d", dRateLimits)
+	}
+
+	return b.String(), true
+}
+
+func formatEventBreakdown(prevE, curE EventCountsSnapshot) string {
 	fields := [9]struct {
 		label string
 		delta int64
 	}{
-		{"msg", deltaInt64(curB.Events.Messages, prevB.Events.Messages)},
-		{"file", deltaInt64(curB.Events.Files, prevB.Events.Files)},
-		{"react", deltaInt64(curB.Events.Reactions, prevB.Events.Reactions)},
-		{"typing", deltaInt64(curB.Events.Typing, prevB.Events.Typing)},
-		{"status", deltaInt64(curB.Events.Status, prevB.Events.Status)},
-		{"user", deltaInt64(curB.Events.UserUpdates, prevB.Events.UserUpdates)},
-		{"ch_ev", deltaInt64(curB.Events.ChannelEvents, prevB.Events.ChannelEvents)},
-		{"shed", deltaInt64(curB.Events.Shed, prevB.Events.Shed)},
-		{"dedup", deltaInt64(curB.Events.Deduped, prevB.Events.Deduped)},
+		{"msg", deltaInt64(curE.Messages, prevE.Messages)},
+		{"file", deltaInt64(curE.Files, prevE.Files)},
+		{"react", deltaInt64(curE.Reactions, prevE.Reactions)},
+		{"typing", deltaInt64(curE.Typing, prevE.Typing)},
+		{"status", deltaInt64(curE.Status, prevE.Status)},
+		{"user", deltaInt64(curE.UserUpdates, prevE.UserUpdates)},
+		{"ch_ev", deltaInt64(curE.ChannelEvents, prevE.ChannelEvents)},
+		{"shed", deltaInt64(curE.Shed, prevE.Shed)},
+		{"dedup", deltaInt64(curE.Deduped, prevE.Deduped)},
 	}
 
 	var breakdown []string
@@ -833,13 +1065,34 @@ func formatBridgeDeltaLine(proto string, prevB, curB BridgeStatsSnapshot) (strin
 		}
 	}
 
+	if len(breakdown) == 0 {
+		return ""
+	}
+
+	return " (" + strings.Join(breakdown, ", ") + ")"
+}
+
+func formatBridgeDeltaLine(proto string, prevB, curB BridgeStatsSnapshot) (string, bool) {
+	dTotal := deltaInt64(curB.Events.Total, prevB.Events.Total)
+	dReplay := deltaInt64(curB.Events.Replayed, prevB.Events.Replayed)
+	dTx := deltaInt64(curB.IRCLinesSent, prevB.IRCLinesSent)
+	dRx := deltaInt64(curB.IRCCommandsIn, prevB.IRCCommandsIn)
+	dReconn := deltaInt64(curB.Reconnects, prevB.Reconnects)
+	apiStr, hasAPI := formatAPIDelta(prevB.API, curB.API)
+
+	hasActivity := dTotal > 0 || dReplay > 0 || dTx > 0 || dRx > 0 || dReconn > 0 || hasAPI
+	if !hasActivity {
+		if curB.Sessions == 0 {
+			return "", false
+		}
+
+		return fmt.Sprintf("  %s: idle (users=%d ch=%d)", proto, curB.Live.BridgeUsers, curB.Live.Channels), true
+	}
+
 	var line strings.Builder
 
 	fmt.Fprintf(&line, "  %s: events=+%d", proto, dTotal)
-
-	if len(breakdown) > 0 {
-		fmt.Fprintf(&line, " (%s)", strings.Join(breakdown, ", "))
-	}
+	line.WriteString(formatEventBreakdown(prevB.Events, curB.Events))
 
 	if dReplay > 0 {
 		fmt.Fprintf(&line, " replay=+%d", dReplay)
@@ -847,8 +1100,12 @@ func formatBridgeDeltaLine(proto string, prevB, curB BridgeStatsSnapshot) (strin
 
 	fmt.Fprintf(&line, " irc_tx=+%d irc_rx=+%d", dTx, dRx)
 
-	if dReconn > 0 {
-		fmt.Fprintf(&line, " reconn=+%d", dReconn)
+	if reconnStr := formatReconnectDelta(prevB, curB, dReconn); reconnStr != "" {
+		line.WriteString(reconnStr)
+	}
+
+	if hasAPI {
+		line.WriteString(apiStr)
 	}
 
 	fmt.Fprintf(&line, " users=%d ch=%d", curB.Live.BridgeUsers, curB.Live.Channels)
@@ -905,6 +1162,10 @@ func formatProfilingHeader(b *strings.Builder, prev, cur ProfilingSnapshot) {
 		deltaInt64(boltCur, boltPrev),
 	)
 
+	formatProfilingHeaderExtras(b, prev, cur)
+}
+
+func formatProfilingHeaderExtras(b *strings.Builder, prev, cur ProfilingSnapshot) {
 	if d := deltaInt64(cur.IRC.WriteQueueDrops, prev.IRC.WriteQueueDrops); d > 0 {
 		fmt.Fprintf(b, " tx_drops=+%d", d)
 	}
@@ -915,6 +1176,10 @@ func formatProfilingHeader(b *strings.Builder, prev, cur ProfilingSnapshot) {
 
 	if d := deltaInt64(cur.BoltDB.Errors, prev.BoltDB.Errors); d > 0 {
 		fmt.Fprintf(b, " boltdb_err=+%d", d)
+	}
+
+	if d := deltaInt64(cur.PprofScrapes, prev.PprofScrapes); d > 0 {
+		fmt.Fprintf(b, " pprof=+%d", d)
 	}
 }
 
