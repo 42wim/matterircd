@@ -1236,11 +1236,14 @@ func (u *User) handleDirectMessageEvent(br bridge.Bridger, sessionGen uint64, ev
 
 	u.restoreDeferredAutoView(event.ChannelID)
 
-	if event.Event == eventReaction {
-		event.Text = colorizeReaction(event.Text, brCfg.ReactionColor, brCfg.ReplyContextColor)
-	}
+	event.Text = u.applyShowMentions(event.Text)
 
-	event.Text = colorizeReplyContext(u.applyShowMentions(event.Text), event.ParentID, brCfg.ReplyContextColor)
+	var hasColoredReply bool
+	if event.Event == eventReaction {
+		event.Text, hasColoredReply = colorizeReaction(event.Text, brCfg.ReactionColor, brCfg.ReplyContextColor)
+	} else {
+		event.Text, hasColoredReply = colorizeReplyContext(event.Text, event.ParentID, brCfg.ReplyContextColor)
+	}
 
 	var (
 		showContext bool
@@ -1291,8 +1294,6 @@ func (u *User) handleDirectMessageEvent(br bridge.Bridger, sessionGen uint64, ev
 	codeBlockSeparator := fc.CodeBlockSeparator
 	preserveNewLines := fc.PreserveNewLines
 	hardLineSplit := u.cfg.Current().HardLineSplit
-
-	hasColoredReply := hasColoredReplyContext(text, brCfg.ReplyContextColor)
 
 	// Context is added after wrapping, so reserve it or the line gets split again when sent.
 	if maxlen > 0 && hardLineSplit && (showContext || hasColoredReply) {
@@ -1404,18 +1405,20 @@ func (u *User) handleDirectMessageEvent(br bridge.Bridger, sessionGen uint64, ev
 			return
 		}
 
+		if hasColoredReply {
+			prevLine := line
+
+			line, replyContextOpen = keepReplyContextColor(line, replyContextOpen, brCfg.ReplyContextColor)
+			if line == "" && prevLine != "" {
+				return
+			}
+		}
+
 		for _, pending := range pendingEmpty {
 			emitLine(pending)
 		}
 
 		pendingEmpty = pendingEmpty[:0]
-
-		prevLine := line
-
-		line, replyContextOpen = keepReplyContextColor(line, replyContextOpen, brCfg.ReplyContextColor)
-		if line == "" && prevLine != "" {
-			return
-		}
 
 		emitLine(line)
 
@@ -1883,10 +1886,6 @@ func (u *User) handleChannelMessageEvent(br bridge.Bridger, sessionGen uint64, e
 		return true
 	}
 
-	if event.Event == eventReaction {
-		event.Text = colorizeReaction(event.Text, brCfg.ReactionColor, brCfg.ReplyContextColor)
-	}
-
 	event.Text = u.applyShowMentions(event.Text)
 
 	if event.Sender != nil && event.Sender.Me && event.ChannelType != "D" && event.Event != eventPostDeleted && event.Event != eventReaction {
@@ -1895,7 +1894,12 @@ func (u *User) handleChannelMessageEvent(br bridge.Bridger, sessionGen uint64, e
 		u.applyRepliedHighlight(event)
 	}
 
-	event.Text = colorizeReplyContext(event.Text, event.ParentID, brCfg.ReplyContextColor)
+	var hasColoredReply bool
+	if event.Event == eventReaction {
+		event.Text, hasColoredReply = colorizeReaction(event.Text, brCfg.ReactionColor, brCfg.ReplyContextColor)
+	} else {
+		event.Text, hasColoredReply = colorizeReplyContext(event.Text, event.ParentID, brCfg.ReplyContextColor)
+	}
 
 	u.recordSeenID(event.ChannelID, event.ParentID, false)
 	u.recordSeenID(event.ChannelID, event.MessageID, false)
@@ -1948,8 +1952,6 @@ func (u *User) handleChannelMessageEvent(br bridge.Bridger, sessionGen uint64, e
 	if event.MessageType == "notice" {
 		cmd = irc.NOTICE
 	}
-
-	hasColoredReply := hasColoredReplyContext(text, brCfg.ReplyContextColor)
 
 	// Context is added after wrapping, so reserve it or the line gets split again when sent.
 	if maxlen > 0 && hardLineSplit && (showContext || hasColoredReply) {
@@ -2057,18 +2059,20 @@ func (u *User) handleChannelMessageEvent(br bridge.Bridger, sessionGen uint64, e
 			return
 		}
 
+		if hasColoredReply {
+			prevLine := line
+
+			line, replyContextOpen = keepReplyContextColor(line, replyContextOpen, brCfg.ReplyContextColor)
+			if line == "" && prevLine != "" {
+				return
+			}
+		}
+
 		for _, pending := range pendingEmpty {
 			emitLine(pending)
 		}
 
 		pendingEmpty = pendingEmpty[:0]
-
-		prevLine := line
-
-		line, replyContextOpen = keepReplyContextColor(line, replyContextOpen, brCfg.ReplyContextColor)
-		if line == "" && prevLine != "" {
-			return
-		}
 
 		emitLine(line)
 
@@ -3717,15 +3721,25 @@ func (u *User) createSpoof(ctx context.Context, br bridge.Bridger, mmchannel *br
 			prefixes[nick] = prefix
 		}
 
+		cmd := irc.PRIVMSG
+		if len(ircCmd) > 0 && ircCmd[0] != "" {
+			cmd = ircCmd[0]
+		}
+
 		isAction := strings.HasPrefix(msg, "\x01ACTION ") && strings.HasSuffix(msg, "\x01")
+		hardLineSplit := u.cfg.Current().HardLineSplit
+
 		wrapLimit := u.maxLineLength()
+		if hardLineSplit && wrapLimit > 0 {
+			wrapLimit = max(min(wrapLimit, wireTextBudget(prefix, cmd, target, wrapLimit)), 1)
+		}
 
 		if isAction {
 			msg = msg[8 : len(msg)-1]
-			wrapLimit -= 9
+			if wrapLimit > 0 {
+				wrapLimit = max(wrapLimit-len("\x01ACTION \x01"), 1)
+			}
 		}
-
-		hardLineSplit := u.cfg.Current().HardLineSplit
 
 		for line := range strings.SplitSeq(wrapWireLine(msg, wrapLimit, hardLineSplit), "\n") {
 			line = strings.TrimSuffix(line, "\r")
@@ -3733,21 +3747,17 @@ func (u *User) createSpoof(ctx context.Context, br bridge.Bridger, mmchannel *br
 				line = "\x01ACTION " + line + "\x01"
 			}
 
-			cmd := irc.PRIVMSG
-			if len(ircCmd) > 0 && ircCmd[0] != "" {
-				cmd = ircCmd[0]
-			}
-
+			lineCmd := cmd
 			msgPrefix := prefix
 
 			if timeTag != "" {
-				cmd = buildServerTimeCommand(timeTag, prefix, cmd)
+				lineCmd = buildServerTimeCommand(timeTag, prefix, lineCmd)
 				msgPrefix = nil
 			}
 
 			err := u.encodeSingle(&irc.Message{
 				Prefix:        msgPrefix,
-				Command:       cmd,
+				Command:       lineCmd,
 				Params:        []string{target},
 				Trailing:      line,
 				EmptyTrailing: true,
@@ -4686,6 +4696,35 @@ func (u *User) replaySyncHistoryWithGen(ctx context.Context, br bridge.Bridger, 
 	return u.replayHistoryEvents(ctx, br, brchannel, since, logSince, true, isReconnect, replayGen)
 }
 
+func (u *User) replayWrapLimit(nick, target, replayContext, tsStr string, isAction, hasColoredReply, hardLineSplit bool) int {
+	wrapLimit := u.maxLineLength()
+	if wrapLimit <= 0 {
+		return wrapLimit
+	}
+
+	if hardLineSplit {
+		wrapLimit = max(min(wrapLimit, wireTextBudget(u.scrollbackWirePrefix(nick), irc.PRIVMSG, target, wrapLimit)), 1)
+	}
+
+	if replayContext != "" {
+		wrapLimit = max(wrapLimit-len(replayContext)-1, 1)
+	}
+
+	if tsStr != "" {
+		wrapLimit = max(wrapLimit-len(tsStr)-3, 1)
+	}
+
+	if isAction {
+		wrapLimit = max(wrapLimit-len("\x01ACTION \x01"), 1)
+	}
+
+	if hasColoredReply && wrapLimit > 2*replyContextColorReserve {
+		wrapLimit -= replyContextColorReserve
+	}
+
+	return wrapLimit
+}
+
 // replayHistoryEvents handles the actual fetching and spoofing of historical channel messages.
 //
 // It returns replay counts and false when the history couldn't be fetched, so callers keep
@@ -4750,6 +4789,12 @@ func (u *User) replayHistoryEvents(ctx context.Context, br bridge.Bridger, brcha
 
 	brCfg := br.BridgeConfig()
 	isDMReplay := br.IsDMChannelName(brchannel.Name)
+
+	replayChannelTarget := ""
+	if !isDMReplay {
+		replayChannelTarget = u.Srv.Channel(brchannel.ID).String()
+	}
+
 	debugEnabled := logger.Logger.IsLevelEnabled(logrus.DebugLevel)
 
 	isExcludedReplayChan := debugEnabled && !isDMReplay && u.isLogExcludedChannelIDFor(br, brCfg, brchannel.ID)
@@ -4971,25 +5016,25 @@ func (u *User) replayHistoryEvents(ctx context.Context, br bridge.Bridger, brcha
 			replayContext = u.prefixContextFor(br, brchannel.ID, msgID, parentID, "replay", replayLogExcluded)
 		}
 
-		wrapLimit := u.maxLineLength()
-		if replayContext != "" {
-			wrapLimit -= len(replayContext) + 1
-		}
-
-		if tsStr != "" {
-			wrapLimit -= len(tsStr) + 3
-		}
-
 		isAction := strings.HasPrefix(text, "\x01ACTION ") && strings.HasSuffix(text, "\x01")
 		if isAction {
 			text = text[8 : len(text)-1]
-			wrapLimit = max(wrapLimit-len("\x01ACTION \x01"), 1)
 		}
 
-		coloredText := colorizeReplyContext(text, parentID, brCfg.ReplyContextColor)
-		if hasColoredReplyContext(coloredText, brCfg.ReplyContextColor) && wrapLimit > 2*replyContextColorReserve {
-			wrapLimit -= replyContextColorReserve
+		coloredText, hasColoredReply := colorizeReplyContext(text, parentID, brCfg.ReplyContextColor)
+
+		replayTarget := replayChannelTarget
+
+		if isDMReplay {
+			myNick := u.getNick()
+			if nick == myNick && dmPeer != "" {
+				replayTarget = dmPeer
+			} else {
+				replayTarget = myNick
+			}
 		}
+
+		wrapLimit := u.replayWrapLimit(nick, replayTarget, replayContext, tsStr, isAction, hasColoredReply, hardLineSplit)
 
 		textToProcess := utils.WrapMessage(coloredText, wrapLimit, hardLineSplit)
 
@@ -5001,11 +5046,13 @@ func (u *User) replayHistoryEvents(ctx context.Context, br bridge.Bridger, brcha
 		firstFileIdx, lastFileIdx := nonNilFileBounds(files)
 
 		for i, line := range lines {
-			prevLine := line
+			if hasColoredReply {
+				prevLine := line
 
-			line, replyContextOpen = keepReplyContextColor(line, replyContextOpen, brCfg.ReplyContextColor)
-			if line == "" && prevLine != "" {
-				continue
+				line, replyContextOpen = keepReplyContextColor(line, replyContextOpen, brCfg.ReplyContextColor)
+				if line == "" && prevLine != "" {
+					continue
+				}
 			}
 
 			if nick == systemUser && line != "" {

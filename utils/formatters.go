@@ -1165,6 +1165,145 @@ func isReverseLinkURL(url string) bool {
 	return strings.Contains(url, "://") || strings.HasPrefix(url, "mailto:") || strings.HasPrefix(url, "www.")
 }
 
+func findNextWhitespace(s string, from int) int {
+	for i := from; i < len(s); i++ {
+		switch s[i] {
+		case ' ', '\t', '\r', '\n':
+			return i
+		}
+	}
+
+	return len(s)
+}
+
+func findNextNonItalic(s string, from int) int {
+	for i := from; i < len(s); i++ {
+		if s[i] != '\x1d' {
+			return i
+		}
+	}
+
+	return len(s)
+}
+
+func hasPrefixIgnoringItalic(s, prefix string) bool {
+	pi := 0
+	for i := 0; i < len(s) && pi < len(prefix); i++ {
+		if s[i] == '\x1d' {
+			continue
+		}
+
+		if s[i] != prefix[pi] {
+			return false
+		}
+
+		pi++
+	}
+
+	return pi == len(prefix)
+}
+
+// findNextSchemeIgnoringItalic finds the next "://" in s starting at or after
+// from while skipping '\x1d' bytes, returning its [start, end) range or (-1, -1).
+func findNextSchemeIgnoringItalic(s string, from int) (int, int) {
+	for i := from; i < len(s); {
+		if s[i] != ':' {
+			i++
+
+			continue
+		}
+
+		j := i + 1
+		for j < len(s) && s[j] == '\x1d' {
+			j++
+		}
+
+		if j >= len(s) || s[j] != '/' {
+			i = j
+
+			continue
+		}
+
+		k := j + 1
+		for k < len(s) && s[k] == '\x1d' {
+			k++
+		}
+
+		if k >= len(s) || s[k] != '/' {
+			i = k
+
+			continue
+		}
+
+		return i, k + 1
+	}
+
+	return -1, -1
+}
+
+type reverseLinkScanner struct {
+	msg           string
+	nextWS        int
+	nextNonItalic int
+	schemeCursor  int
+	schemeStart   int
+	schemeEnd     int
+}
+
+func newReverseLinkScanner(msg string) reverseLinkScanner {
+	return reverseLinkScanner{
+		msg:           msg,
+		nextWS:        -1,
+		nextNonItalic: -1,
+		schemeStart:   -1,
+		schemeEnd:     -1,
+	}
+}
+
+// maybeReverseLinkURL checks in O(1) amortized time whether msg[urlStart:urlEnd]
+// can satisfy isReverseLinkURL after stripping '\x1d', preventing O(N^2) work
+// on nested "\x1ftext\x1f(" prefixes that fail validation.
+func (s *reverseLinkScanner) maybeReverseLinkURL(urlStart, urlEnd int) bool {
+	if urlStart >= urlEnd {
+		return false
+	}
+
+	if s.nextWS < urlStart {
+		s.nextWS = findNextWhitespace(s.msg, urlStart)
+	}
+
+	if s.nextWS < urlEnd {
+		return false
+	}
+
+	if s.nextNonItalic < urlStart {
+		s.nextNonItalic = findNextNonItalic(s.msg, urlStart)
+	}
+
+	if s.nextNonItalic >= urlEnd {
+		return false
+	}
+
+	if s.schemeStart < urlStart && s.schemeCursor < len(s.msg) {
+		s.schemeCursor = max(s.schemeCursor, urlStart)
+		s.schemeStart, s.schemeEnd = findNextSchemeIgnoringItalic(s.msg, s.schemeCursor)
+
+		if s.schemeStart < 0 {
+			s.schemeCursor = len(s.msg)
+		} else {
+			s.schemeCursor = s.schemeStart
+		}
+	}
+
+	if s.schemeStart >= urlStart && s.schemeEnd <= urlEnd {
+		return true
+	}
+
+	trimmed := s.msg[s.nextNonItalic:urlEnd]
+
+	return hasPrefixIgnoringItalic(trimmed, "mailto:") || hasPrefixIgnoringItalic(trimmed, "www.")
+}
+
 // reverseLinks converts IRC formatted links \x1ftext\x1f (url) back to [text](url)
 //
 //nolint:funlen,gocyclo
@@ -1172,6 +1311,7 @@ func reverseLinks(msg string) string {
 	var b strings.Builder
 
 	pm := newParenMatcher(msg)
+	scanner := newReverseLinkScanner(msg)
 	start := 0
 	i := 0
 
@@ -1222,14 +1362,19 @@ func reverseLinks(msg string) string {
 		absParenStart := pos
 
 		absParenEnd := pm.match(absParenStart)
-		if absParenEnd == -1 {
+		if absParenEnd == -1 || !scanner.maybeReverseLinkURL(absParenStart+1, absParenEnd) {
 			i = absCloseIdx + 1
 
 			continue
 		}
 
 		text := msg[absIdx+1 : absCloseIdx]
-		url := strings.ReplaceAll(msg[absParenStart+1:absParenEnd], "\x1d", "")
+		rawURL := msg[absParenStart+1 : absParenEnd]
+
+		url := rawURL
+		if strings.IndexByte(rawURL, '\x1d') >= 0 {
+			url = strings.ReplaceAll(rawURL, "\x1d", "")
+		}
 
 		if !isReverseLinkURL(url) {
 			i = absCloseIdx + 1
@@ -1329,6 +1474,11 @@ func stripHexColors(msg string) string {
 const (
 	AttachmentMarkerStart = "\x00<ATTM>\x00"
 	AttachmentMarkerEnd   = "\x00</ATTM>\x00"
+	// ReplyContextStartByte is the raw byte of ReplyContextStartMarker.
+	ReplyContextStartByte = '\x1a'
+	// ReplyContextStartMarker delimits the start of a colored reply context across
+	// wrapping and ProcessMessageText formatting, and is stripped before output.
+	ReplyContextStartMarker = "\x1a"
 	// ReplyContextEndByte is the raw byte of ReplyContextEndMarker.
 	ReplyContextEndByte = '\x1c'
 	// ReplyContextEndMarker delimits the end of a colored reply context across
@@ -2346,8 +2496,13 @@ func skipIRCColorDigits(s string, i int) int {
 	return i
 }
 
-// trimLeadingIRCColor strips the color code opening a colored reply context.
+// trimLeadingIRCColor strips any reply-context start marker and color code
+// opening a colored reply context.
 func trimLeadingIRCColor(s string) string {
+	if s != "" && s[0] == ReplyContextStartByte {
+		s = s[1:]
+	}
+
 	if s == "" || s[0] != '\x03' {
 		return s
 	}
@@ -2462,11 +2617,11 @@ func (r *ambientColorRewriter) stepMIRC(i int) int {
 	r.hasBG = false
 
 	rest := r.s[end:]
-	if rest == "" || startsWithIRCColorCode(rest) {
+	if rest == "" || rest[0] == '\x0f' || rest[0] == '\x04' || startsWithIRCColorCode(rest) {
 		return end
 	}
 
-	if hadBG {
+	if hadBG || r.color[0] != '\x03' {
 		r.flushUpTo(end)
 	} else {
 		r.flushUpTo(i)
@@ -2494,7 +2649,7 @@ func (r *ambientColorRewriter) stepHex(i int) int {
 	r.hasBG = false
 
 	rest := r.s[end:]
-	if rest == "" || startsWithIRCColorCode(rest) {
+	if rest == "" || rest[0] == '\x0f' || rest[0] == '\x03' || rest[0] == '\x04' {
 		return end
 	}
 
@@ -2509,7 +2664,7 @@ func (r *ambientColorRewriter) stepReset(i int) int {
 	r.hasBG = false
 
 	rest := r.s[i+1:]
-	if rest == "" || startsWithIRCColorCode(rest) {
+	if rest == "" || rest[0] == '\x0f' || rest[0] == '\x03' || rest[0] == '\x04' {
 		return i + 1
 	}
 
@@ -2595,7 +2750,7 @@ func writePropagatedNewline(b *strings.Builder, s, activeColor string, written, 
 	b.WriteByte('\n')
 
 	rest := s[i+1:]
-	if rest != "" && rest[0] != '\n' && !startsWithIRCColorCode(rest) {
+	if rest != "" && rest[0] != '\n' && rest[0] != '\x0f' && rest[0] != '\x03' && rest[0] != '\x04' {
 		writeIRCColorWithGuard(b, activeColor, rest)
 	}
 }
@@ -5955,7 +6110,7 @@ func WrapMessage(msg string, maxLen int, hardLineSplit ...bool) string {
 				linePrefix, prefixEnd = getWrapPrefix(msg[i:])
 				prefixEnd += i
 
-				if enableHardLineSplit && len(linePrefix) >= maxLen {
+				if enableHardLineSplit && (len(linePrefix) >= maxLen || (maxLen >= 32 && len(linePrefix) > maxLen/2)) {
 					linePrefix = ""
 				}
 			}
@@ -6028,6 +6183,127 @@ func WrapMessage(msg string, maxLen int, hardLineSplit ...bool) string {
 	return b.String()
 }
 
+func openingColorCovering(msg string, minSplit, splitPos int) int {
+	scanStart := max(minSplit, splitPos-14)
+	for k := splitPos - 1; k >= scanStart; k-- {
+		if msg[k] != '\x03' && msg[k] != '\x04' {
+			continue
+		}
+
+		var end int
+		if msg[k] == '\x03' {
+			end = skipIRCColorDigits(msg, k+1)
+		} else {
+			end = skipIRCHexDigits(msg, k+1)
+		}
+
+		if end > k+1 && end >= splitPos {
+			return k
+		}
+
+		return -1
+	}
+
+	return -1
+}
+
+func skipHardSplitColorToken(msg string, pos, wordEnd int) int {
+	if msg[pos] == '\x03' {
+		pos = skipIRCColorDigits(msg, pos+1)
+	} else {
+		pos = skipIRCHexDigits(msg, pos+1)
+	}
+
+	if pos+1 < wordEnd && msg[pos] == '\x02' && msg[pos+1] == '\x02' {
+		pos += 2
+	}
+
+	return pos
+}
+
+func isHardSplitControlByte(c byte) bool {
+	return c == '\x03' || c == '\x04' || c == ReplyContextStartByte
+}
+
+// advancePastHardSplitToken makes bounded forward progress when the remaining
+// budget is smaller than a single UTF-8 rune or IRC color sequence, consuming
+// at most one optional sentinel + one color sequence (+ \x02\x02 guard) and at
+// most one following non-control rune.
+func advancePastHardSplitToken(msg string, minSplit, wordEnd int) int {
+	splitPos := minSplit
+	if splitPos < wordEnd && msg[splitPos] == ReplyContextStartByte {
+		splitPos++
+	}
+
+	if splitPos >= wordEnd {
+		return splitPos
+	}
+
+	if msg[splitPos] == '\x03' || msg[splitPos] == '\x04' {
+		splitPos = skipHardSplitColorToken(msg, splitPos, wordEnd)
+
+		// Stop before another color/sentinel token so repeated control codes cannot
+		// bypass maxLen; otherwise include one following rune to avoid an empty color line.
+		if splitPos >= wordEnd || isHardSplitControlByte(msg[splitPos]) {
+			return splitPos
+		}
+	}
+
+	splitPos++
+
+	for splitPos < wordEnd && (msg[splitPos]&0xc0) == 0x80 {
+		splitPos++
+	}
+
+	return splitPos
+}
+
+func backOffHardSplitGuard(msg string, minSplit, splitPos, wordEnd int) int {
+	if splitPos < wordEnd && msg[splitPos-1] == '\x02' && msg[splitPos] == '\x02' {
+		return splitPos - 1
+	}
+
+	if splitPos-2 >= minSplit && msg[splitPos-2] == '\x02' && msg[splitPos-1] == '\x02' {
+		if back := openingColorCovering(msg, minSplit, splitPos-2); back >= 0 {
+			return back
+		}
+	}
+
+	return splitPos
+}
+
+func adjustHardSplitPos(msg string, minSplit, splitPos, wordEnd int) int {
+	for splitPos > minSplit && (msg[splitPos]&0xc0) == 0x80 {
+		splitPos--
+	}
+
+	// Avoid splitting inside or right after opening IRC color sequences (\x03... or \x04...),
+	// splitting \x02\x02 color-open guards, or detaching a reply-context start sentinel.
+	for splitPos > minSplit {
+		prev := splitPos
+		splitPos = backOffHardSplitGuard(msg, minSplit, splitPos, wordEnd)
+
+		if back := openingColorCovering(msg, minSplit, splitPos); back >= 0 {
+			splitPos = back
+		}
+
+		if splitPos > minSplit && msg[splitPos-1] == ReplyContextStartByte {
+			splitPos--
+		}
+
+		if splitPos == prev {
+			break
+		}
+	}
+
+	// Ensure at least one full token/rune advances if the budget is smaller than a rune or color code.
+	if splitPos <= minSplit {
+		return advancePastHardSplitToken(msg, minSplit, wordEnd)
+	}
+
+	return splitPos
+}
+
 func hardSplitWrapWord(b *strings.Builder, msg string, lastWrite, lineStart, wordEnd, maxLen, lineLen, wordsOnLine int, linePrefix string) (int, int, int) {
 	for lineLen > maxLen {
 		chunkLimit := maxLen
@@ -6044,21 +6320,9 @@ func hardSplitWrapWord(b *strings.Builder, msg string, lastWrite, lineStart, wor
 			break
 		}
 
-		for splitPos > minSplit && (msg[splitPos]&0xc0) == 0x80 {
-			splitPos--
-		}
-
-		// Ensure at least one full rune advances if budget is smaller than rune size
-		if splitPos <= minSplit {
-			splitPos = minSplit + 1
-
-			for splitPos < wordEnd && (msg[splitPos]&0xc0) == 0x80 {
-				splitPos++
-			}
-
-			if splitPos >= wordEnd {
-				break
-			}
+		splitPos = adjustHardSplitPos(msg, minSplit, splitPos, wordEnd)
+		if splitPos >= wordEnd {
+			break
 		}
 
 		b.WriteString(msg[lastWrite:splitPos])
@@ -6074,6 +6338,14 @@ func hardSplitWrapWord(b *strings.Builder, msg string, lastWrite, lineStart, wor
 	}
 
 	return lastWrite, lineLen, wordsOnLine
+}
+
+func startsWithWrapSpace(s string, i int) bool {
+	if i >= len(s) {
+		return false
+	}
+
+	return s[i] == ' ' || s[i] == '\t' || (i+1 < len(s) && s[i] == 0xc2 && s[i+1] == 0xa0)
 }
 
 //nolint:funlen,gocyclo,gocognit
@@ -6112,7 +6384,7 @@ func getWrapPrefix(s string) (string, int) {
 	}
 
 	rem := s[idx:]
-	limit := min(len(rem), 24)
+	limit := min(len(rem), 32)
 	sub := rem[:limit]
 
 	i := 0
@@ -6121,21 +6393,9 @@ func getWrapPrefix(s string) (string, int) {
 		case '\x02':
 			i++
 		case '\x03':
-			i++
-
-			for i < len(sub) && sub[i] >= '0' && sub[i] <= '9' {
-				i++
-			}
-
-			if i < len(sub) && sub[i] == ',' {
-				i++
-
-				for i < len(sub) && sub[i] >= '0' && sub[i] <= '9' {
-					i++
-				}
-			}
+			i = skipIRCColorDigits(sub, i+1)
 		case '\x04':
-			i += 7
+			i = skipIRCHexDigits(sub, i+1)
 		default:
 			goto checkBar
 		}
@@ -6163,28 +6423,32 @@ checkBar:
 		return "", idx
 	}
 
-	barEnd := idx + i + barLen
-	end := barEnd
+	end := idx + i + barLen
+	seenSpace := false
 
 	for end < len(s) {
 		switch {
-		case s[end] == '\x0f' || s[end] == ' ' || s[end] == '\t':
+		case s[end] == '\x0f':
+			end++
+		case s[end] == ' ' || s[end] == '\t':
+			seenSpace = true
 			end++
 		case s[end] == '\x03':
 			next := skipIRCColorDigits(s, end+1)
-			if next != end+1 && (i == 0 || end != barEnd) {
+			if next != end+1 && (i == 0 || seenSpace || !startsWithWrapSpace(s, next)) {
 				return s[idx:end], end
 			}
 
 			end = next
 		case s[end] == '\x04':
 			next := skipIRCHexDigits(s, end+1)
-			if next != end+1 && (i == 0 || end != barEnd) {
+			if next != end+1 && (i == 0 || seenSpace || !startsWithWrapSpace(s, next)) {
 				return s[idx:end], end
 			}
 
 			end = next
 		case end+1 < len(s) && s[end] == 0xc2 && s[end+1] == 0xa0:
+			seenSpace = true
 			end += 2
 		default:
 			return s[idx:end], end
