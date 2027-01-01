@@ -118,7 +118,7 @@ func (g *GoogleChat) handleDisconnected(err error) {
 	}
 
 	if logger != nil {
-		logger.Debugf("WebChannel disconnected: %v", err)
+		logger.Debugf("WebChannel disconnected: %v", g.redactErr(err))
 	}
 }
 
@@ -1386,7 +1386,7 @@ func (g *GoogleChat) batchResolveUsers(ctx context.Context, actorID string, memb
 
 	_, err := g.gc.ResolveUsers(resolveCtx, missing)
 	if err != nil && logger != nil {
-		logger.Debugf("batchResolveUsers(%d) failed: %v", len(missing), err)
+		logger.Debugf("batchResolveUsers(%d) failed: %v", len(missing), g.redactErr(err))
 	}
 }
 
@@ -1499,7 +1499,7 @@ func (g *GoogleChat) ensureConversationSynced(ctx context.Context, convID string
 		}
 
 		if logger != nil {
-			logger.Debugf("ensureConversationSynced(%s) failed: %v", convID, err)
+			logger.Debugf("ensureConversationSynced(%s) failed: %v", convID, g.redactErr(err))
 		}
 
 		return

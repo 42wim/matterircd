@@ -2457,3 +2457,32 @@ func TestGoogleChatDeletedQuotedAndForwardedPreview(t *testing.T) {
 		})
 	}
 }
+
+func TestGoogleChatRedactMessageLogs(t *testing.T) {
+	const secretErr = "googlechat stream error: confidential-space-body"
+
+	var logBuf bytes.Buffer
+
+	l := logrus.New()
+	l.SetOutput(&logBuf)
+	l.SetLevel(logrus.DebugLevel)
+
+	prevLogger := logger
+	logger = logrus.NewEntry(l)
+
+	t.Cleanup(func() { logger = prevLogger })
+
+	g := &GoogleChat{
+		cfg: loadTestGoogleChatConfig(t, "RedactMessageLogs = true\n"),
+	}
+
+	g.handleDisconnected(errors.New(secretErr))
+	assert.NotContains(t, logBuf.String(), secretErr)
+	assert.Contains(t, logBuf.String(), "WebChannel disconnected: [redacted,")
+
+	logBuf.Reset()
+
+	g.cfg = loadTestGoogleChatConfig(t, "RedactMessageLogs = false\n")
+	g.handleDisconnected(errors.New(secretErr))
+	assert.Contains(t, logBuf.String(), secretErr)
+}

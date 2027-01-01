@@ -677,6 +677,14 @@ func applyBridgeLogLevel(ourlog *logrus.Logger, rc *config.RuntimeConfig) {
 	}
 }
 
+func (m *MSTeams) redactLogs() bool {
+	return m != nil && m.cfg.RedactMessageLogsEnabled()
+}
+
+func (m *MSTeams) redactErr(err error) error {
+	return config.RedactLogError(m.redactLogs(), err)
+}
+
 func loadTokenState(path string) (*msteamsclient.TokenState, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -1755,7 +1763,7 @@ func (m *MSTeams) UpdateLastViewed(ctx context.Context, channelID string) {
 
 	err := m.mc.MarkConversationRead(ctx, channelID, time.Now().UnixMilli())
 	if err != nil {
-		logger.Debugf("UpdateLastViewed failed for %s: %v", channelID, err)
+		logger.Debugf("UpdateLastViewed failed for %s: %v", channelID, m.redactErr(err))
 	}
 }
 
@@ -2037,7 +2045,7 @@ func (m *MSTeams) GetTeamName(_ context.Context, teamID string) string {
 func (m *MSTeams) GetPostsSince(ctx context.Context, channelID string, since int64) []*bridge.Event {
 	msgs, err := m.mc.GetMessagesSince(ctx, channelID, since)
 	if err != nil {
-		logger.Debugf("GetPostsSince(%s) failed: %v", channelID, err)
+		logger.Debugf("GetPostsSince(%s) failed: %v", channelID, m.redactErr(err))
 
 		return nil
 	}
@@ -2056,7 +2064,7 @@ func (m *MSTeams) GetPosts(ctx context.Context, channelID string, limit int) []*
 
 	msgs, err := m.mc.GetMessages(ctx, channelID, limit)
 	if err != nil {
-		logger.Debugf("GetPosts(%s) failed: %v", channelID, err)
+		logger.Debugf("GetPosts(%s) failed: %v", channelID, m.redactErr(err))
 
 		return nil
 	}
@@ -2159,7 +2167,7 @@ func (m *MSTeams) GetPostThread(ctx context.Context, postID string) []*bridge.Ev
 
 	msgs, err := m.mc.GetThreadMessages(ctx, convID, rootID, defaultScrollback)
 	if err != nil {
-		logger.Debugf("GetPostThread(%s) failed: %v", postID, err)
+		logger.Debugf("GetPostThread(%s) failed: %v", postID, m.redactErr(err))
 
 		return nil
 	}
@@ -2170,7 +2178,7 @@ func (m *MSTeams) GetPostThread(ctx context.Context, postID string) []*bridge.Ev
 func (m *MSTeams) SearchPosts(ctx context.Context, search string) []*bridge.Event {
 	msgs, err := m.mc.SearchMessages(ctx, search, 50)
 	if err != nil {
-		logger.Debugf("SearchPosts failed: %v", err)
+		logger.Debugf("SearchPosts failed: %v", m.redactErr(err))
 
 		return nil
 	}

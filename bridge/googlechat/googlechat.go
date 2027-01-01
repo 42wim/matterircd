@@ -765,6 +765,14 @@ func applyBridgeLogLevel(ourlog *logrus.Logger, rc *config.RuntimeConfig) {
 	}
 }
 
+func (g *GoogleChat) redactLogs() bool {
+	return g != nil && g.cfg.RedactMessageLogsEnabled()
+}
+
+func (g *GoogleChat) redactErr(err error) error {
+	return config.RedactLogError(g.redactLogs(), err)
+}
+
 // loadTokenState reads TokenSaveFile, accepting a googlechatclient.TokenState
 // JSON snapshot, a browser DevTools JSON cookie array, a flat JSON object, or a
 // raw "Cookie:" header string.
@@ -1721,7 +1729,7 @@ func (g *GoogleChat) UpdateLastViewed(ctx context.Context, channelID string) {
 
 	err := g.gc.MarkConversationRead(ctx, channelID, time.Now())
 	if err != nil {
-		logger.Debugf("UpdateLastViewed failed for %s: %v", channelID, err)
+		logger.Debugf("UpdateLastViewed failed for %s: %v", channelID, g.redactErr(err))
 	}
 }
 
@@ -2014,7 +2022,7 @@ func (g *GoogleChat) GetTeamName(_ context.Context, _ string) string {
 func (g *GoogleChat) GetPostsSince(ctx context.Context, channelID string, since int64) []*bridge.Event {
 	msgs, err := g.gc.GetMessagesSince(ctx, channelID, time.UnixMilli(since), maxScrollback)
 	if err != nil {
-		logger.Debugf("GetPostsSince(%s) failed: %v", channelID, err)
+		logger.Debugf("GetPostsSince(%s) failed: %v", channelID, g.redactErr(err))
 
 		return nil
 	}
@@ -2033,7 +2041,7 @@ func (g *GoogleChat) GetPosts(ctx context.Context, channelID string, limit int) 
 
 	msgs, err := g.gc.GetMessages(ctx, channelID, limit)
 	if err != nil {
-		logger.Debugf("GetPosts(%s) failed: %v", channelID, err)
+		logger.Debugf("GetPosts(%s) failed: %v", channelID, g.redactErr(err))
 
 		return nil
 	}
@@ -2174,7 +2182,7 @@ func (g *GoogleChat) GetPostThread(ctx context.Context, postID string) []*bridge
 
 	msgs, err := g.gc.GetThreadMessages(ctx, rp.convID, topicID, defaultScrollback)
 	if err != nil {
-		logger.Debugf("GetPostThread(%s) failed: %v", postID, err)
+		logger.Debugf("GetPostThread(%s) failed: %v", postID, g.redactErr(err))
 
 		return nil
 	}
@@ -2185,7 +2193,7 @@ func (g *GoogleChat) GetPostThread(ctx context.Context, postID string) []*bridge
 func (g *GoogleChat) SearchPosts(ctx context.Context, search string) []*bridge.Event {
 	msgs, err := g.gc.SearchMessages(ctx, search, 50)
 	if err != nil {
-		logger.Debugf("SearchPosts failed: %v", err)
+		logger.Debugf("SearchPosts failed: %v", g.redactErr(err))
 
 		return nil
 	}
@@ -2259,7 +2267,7 @@ func (g *GoogleChat) SendTyping(ctx context.Context, channelName string) {
 
 	err := g.gc.SendTyping(ctx, convID, topicID)
 	if err != nil {
-		logger.Debugf("SendTyping(%s) failed: %v", convID, err)
+		logger.Debugf("SendTyping(%s) failed: %v", convID, g.redactErr(err))
 	}
 }
 

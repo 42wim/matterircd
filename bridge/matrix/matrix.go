@@ -1035,7 +1035,7 @@ func (m *Matrix) formatLiveMessageText(msg *matrixclient.Message, ghost *bridge.
 	if !mxCfg.HideReplies && msg.ParentID != "" {
 		message, err := m.addParentMsg(m.ctx, msg.RoomID, msg.ParentID, text, mxCfg.ShortenRepliesTo, "@", m.shouldSuppressRoomDebug(msg.Sender, ghost, direct, msg.RoomID))
 		if err != nil {
-			logger.Errorf("Unable to get parent post for %s: %s", msg.EventID, err)
+			logger.Errorf("Unable to get parent post for %s: %s", msg.EventID, m.redactErr(err))
 		}
 
 		text = message
@@ -1199,7 +1199,7 @@ func (m *Matrix) buildReactionContext(sender id.UserID, ghost *bridge.UserInfo, 
 
 		message, err := m.addParentMsg(m.ctx, roomID, targetID, text, mxCfg.ShortenRepliesTo, "@", logExcluded)
 		if err != nil {
-			logger.Errorf("Unable to get parent post for %s: %s", targetID, err)
+			logger.Errorf("Unable to get parent post for %s: %s", targetID, m.redactErr(err))
 		} else {
 			text = message
 		}
@@ -1522,12 +1522,26 @@ func (m *Matrix) sendLogoutEvent(ctx context.Context) {
 	}
 }
 
+func (m *Matrix) redactLogs() bool {
+	return m != nil && m.cfg.RedactMessageLogsEnabled()
+}
+
+func (m *Matrix) redactVal(s string) string {
+	return config.RedactLogValue(m.redactLogs(), s)
+}
+
+func (m *Matrix) redactErr(err error) error {
+	return config.RedactLogError(m.redactLogs(), err)
+}
+
 func (m *Matrix) MsgUser(ctx context.Context, userID, text string) (string, error) {
 	return m.MsgUserThread(ctx, userID, "", text)
 }
 
 func (m *Matrix) MsgUserThread(ctx context.Context, userID, parentID, text string) (string, error) {
-	logger.Debugf("sending message '%s' '%s' '%s'", userID, parentID, text)
+	if logger.Logger.IsLevelEnabled(logrus.DebugLevel) {
+		logger.Debugf("sending message '%s' '%s' '%s'", userID, parentID, m.redactVal(text))
+	}
 
 	uid, ok := m.resolveUserID(userID)
 	if !ok {
@@ -1547,7 +1561,7 @@ func (m *Matrix) MsgUserThread(ctx context.Context, userID, parentID, text strin
 		func(body string) (id.EventID, error) { return m.mc.SendDirectEmote(ctx, uid, rootID, body) },
 	)
 	if err != nil {
-		logger.Error("msguserthread sending message: error ", err)
+		logger.Error("msguserthread sending message: error ", m.redactErr(err))
 
 		return "", err
 	}
@@ -1568,7 +1582,9 @@ func (m *Matrix) MsgUserThread(ctx context.Context, userID, parentID, text strin
 }
 
 func (m *Matrix) MsgUserQuote(ctx context.Context, userID, threadID, quotedPostID string, threaded bool, text string) (string, string, error) {
-	logger.Debugf("msguserquote: sending quoted reply '%s' '%s' '%s' (threaded=%v) '%s'", userID, threadID, quotedPostID, threaded, text)
+	if logger.Logger.IsLevelEnabled(logrus.DebugLevel) {
+		logger.Debugf("msguserquote: sending quoted reply '%s' '%s' '%s' (threaded=%v) '%s'", userID, threadID, quotedPostID, threaded, m.redactVal(text))
+	}
 
 	uid, ok := m.resolveUserID(userID)
 	if !ok {
@@ -1603,7 +1619,7 @@ func (m *Matrix) MsgUserQuote(ctx context.Context, userID, threadID, quotedPostI
 		},
 	)
 	if err != nil {
-		logger.Error("msguserquote sending message: error ", err)
+		logger.Error("msguserquote sending message: error ", m.redactErr(err))
 
 		return "", "", err
 	}
@@ -1690,7 +1706,7 @@ func (m *Matrix) recordSentWithRoom(ctx context.Context, channelID string, roomI
 	if !m.cfg.Matrix().HideReplies && roomID != "" {
 		parentMsg, err := m.addParentMsg(ctx, roomID, id.EventID(parentID), summary, m.cfg.Matrix().ShortenRepliesTo, "@", false)
 		if err != nil {
-			logger.Errorf("recordSent: unable to get parent post for %s: %s", parentID, err)
+			logger.Errorf("recordSent: unable to get parent post for %s: %s", parentID, m.redactErr(err))
 		} else {
 			summary = parentMsg
 		}
@@ -1706,7 +1722,9 @@ func (m *Matrix) MsgChannel(ctx context.Context, channelID, text string) (string
 }
 
 func (m *Matrix) MsgChannelThread(ctx context.Context, channelID, parentID, text string) (string, error) {
-	logger.Debugf("msgchannelthread: sending message thread '%s' '%s' '%s'", m.roomLabel(id.RoomID(channelID)), parentID, text)
+	if logger.Logger.IsLevelEnabled(logrus.DebugLevel) {
+		logger.Debugf("msgchannelthread: sending message thread '%s' '%s' '%s'", m.roomLabel(id.RoomID(channelID)), parentID, m.redactVal(text))
+	}
 
 	roomID := id.RoomID(channelID)
 
@@ -1737,7 +1755,9 @@ func (m *Matrix) MsgChannelThread(ctx context.Context, channelID, parentID, text
 }
 
 func (m *Matrix) MsgChannelQuote(ctx context.Context, channelID, threadID, quotedPostID string, threaded bool, text string) (string, string, error) {
-	logger.Debugf("msgchannelquote: sending quoted reply '%s' '%s' '%s' (threaded=%v) '%s'", m.roomLabel(id.RoomID(channelID)), threadID, quotedPostID, threaded, text)
+	if logger.Logger.IsLevelEnabled(logrus.DebugLevel) {
+		logger.Debugf("msgchannelquote: sending quoted reply '%s' '%s' '%s' (threaded=%v) '%s'", m.roomLabel(id.RoomID(channelID)), threadID, quotedPostID, threaded, m.redactVal(text))
+	}
 
 	roomID := id.RoomID(channelID)
 
@@ -2711,8 +2731,8 @@ func (m *Matrix) addParentMsg(ctx context.Context, roomID id.RoomID, parentID id
 	// Search and use cached reply if it exists.
 	replyMessage, ok := m.msgParentCache.Get(parentID)
 	if ok {
-		if !logExcluded {
-			logger.Debugf("Found saved reply for parent post %s, using:%s", parentID, replyMessage)
+		if !logExcluded && logger.Logger.IsLevelEnabled(logrus.DebugLevel) {
+			logger.Debugf("Found saved reply for parent post %s, using:%s", parentID, m.redactVal(replyMessage))
 		}
 
 		return strings.TrimRight(msg, "\n") + replyMessage, nil
@@ -2724,8 +2744,8 @@ func (m *Matrix) addParentMsg(ctx context.Context, roomID id.RoomID, parentID id
 		return msg, err
 	}
 
-	if !logExcluded {
-		logger.Debugf("Created reply for parent post %s:%s", parentID.String(), replyMessage)
+	if !logExcluded && logger.Logger.IsLevelEnabled(logrus.DebugLevel) {
+		logger.Debugf("Created reply for parent post %s:%s", parentID.String(), m.redactVal(replyMessage))
 	}
 
 	m.msgParentCache.Add(parentID, replyMessage)
@@ -2793,7 +2813,7 @@ func (m *Matrix) GetPostsSince(ctx context.Context, channelID string, since int6
 func (m *Matrix) historySince(ctx context.Context, channelID string, since int64, eventType string) []*bridge.Event {
 	msgs, err := m.mc.GetMessagesSince(ctx, id.RoomID(channelID), since)
 	if err != nil {
-		logger.Errorf("matrix: fetching messages of %s: %s", m.roomLabel(id.RoomID(channelID)), err)
+		logger.Errorf("matrix: fetching messages of %s: %s", m.roomLabel(id.RoomID(channelID)), m.redactErr(err))
 
 		// nil, unlike an empty result, tells replay that the fetch failed.
 		return nil
@@ -2813,7 +2833,7 @@ func (m *Matrix) GetPosts(ctx context.Context, channelID string, limit int) []*b
 
 	msgs, err := m.mc.GetMessages(ctx, id.RoomID(channelID), limit)
 	if err != nil {
-		logger.Errorf("matrix: fetching messages of %s: %s", m.roomLabel(id.RoomID(channelID)), err)
+		logger.Errorf("matrix: fetching messages of %s: %s", m.roomLabel(id.RoomID(channelID)), m.redactErr(err))
 
 		return []*bridge.Event{}
 	}
@@ -2955,7 +2975,7 @@ func (m *Matrix) GetPostThread(ctx context.Context, postID string) []*bridge.Eve
 
 	msgs, err := m.mc.GetThread(ctx, roomID, evID)
 	if err != nil {
-		logger.Errorf("matrix: fetching thread %s: %s", postID, err)
+		logger.Errorf("matrix: fetching thread %s: %s", postID, m.redactErr(err))
 
 		return []*bridge.Event{}
 	}
@@ -3012,7 +3032,7 @@ func (m *Matrix) GetSyncReplayEvents(ctx context.Context, channelID string, sinc
 
 		msgs, err := m.mc.GetMessagesSince(ctx, roomID, since)
 		if err != nil {
-			logger.Errorf("matrix: fetching messages of %s: %s", m.roomLabel(roomID), err)
+			logger.Errorf("matrix: fetching messages of %s: %s", m.roomLabel(roomID), m.redactErr(err))
 
 			return nil
 		}
@@ -3035,7 +3055,7 @@ func (m *Matrix) GetSyncReplayEvents(ctx context.Context, channelID string, sinc
 
 	msgs, err := m.mc.GetMessagesSinceFrom(ctx, roomID, since, prevBatch)
 	if err != nil {
-		logger.Errorf("matrix: fetching messages of %s: %s", m.roomLabel(roomID), err)
+		logger.Errorf("matrix: fetching messages of %s: %s", m.roomLabel(roomID), m.redactErr(err))
 
 		m.reconnectMu.Lock()
 
@@ -3075,7 +3095,7 @@ func (m *Matrix) filterSyncedMessages(msgs []*matrixclient.Message) []*matrixcli
 func (m *Matrix) SearchPosts(ctx context.Context, search string) []*bridge.Event {
 	msgs, err := m.mc.SearchMessages(ctx, search)
 	if err != nil {
-		logger.Errorf("matrix: searching messages: %s", err)
+		logger.Errorf("matrix: searching messages: %s", m.redactErr(err))
 
 		return []*bridge.Event{}
 	}
@@ -3106,7 +3126,7 @@ func (m *Matrix) UpdateLastViewed(ctx context.Context, channelID string) {
 		return
 	}
 
-	sendLogErr("marking "+channelID+" as read", m.mc.UpdateLastViewed(ctx, roomID, evID))
+	m.sendLogErr("marking "+channelID+" as read", m.mc.UpdateLastViewed(ctx, roomID, evID))
 }
 
 // ReplayHidesHistory reports whether replay can't show the history of a room: encrypted
@@ -3685,7 +3705,7 @@ func (m *Matrix) SendTyping(ctx context.Context, channelName string) {
 		return
 	}
 
-	sendLogErr("sending typing to "+roomID.String(), m.mc.SendTyping(ctx, roomID))
+	m.sendLogErr("sending typing to "+roomID.String(), m.mc.SendTyping(ctx, roomID))
 }
 
 // formatSummary renders msg like the Mattermost bridge does for replies: markdown

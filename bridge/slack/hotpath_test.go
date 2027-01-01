@@ -3002,3 +3002,78 @@ func TestSlackRunOnConnectLoopCapturesGenerationBeforeRefresh(t *testing.T) {
 		})
 	}
 }
+
+func TestSlackRedactMessageLogs(t *testing.T) {
+	const (
+		secretText  = "top-secret-slack-payload"
+		secretEmoji = "secret_slack_emoji"
+		secretErr   = "upstream slack error: confidential-room"
+	)
+
+	var buf bytes.Buffer
+
+	prevOut := logger.Logger.Out
+	prevLevel := logger.Logger.GetLevel()
+	logger.Logger.SetOutput(&buf)
+	logger.Logger.SetLevel(logrus.TraceLevel)
+	t.Cleanup(func() {
+		logger.Logger.SetOutput(prevOut)
+		logger.Logger.SetLevel(prevLevel)
+	})
+
+	sc := slackclient.New(slackclient.Credentials{})
+	sc.UpdateChannel("C_RED", "general")
+
+	s, err := newTestSlackBridge(loadTestSlackConfig(t, "RedactMessageLogs = true\n[slack]\n"), sc, make(chan *bridge.Event, 8))
+	if err != nil {
+		t.Fatalf("newTestSlackBridge: %v", err)
+	}
+
+	// 1. Unmarshalling error redacts both raw JSON payload and error message.
+	raw := json.RawMessage(`{"type":"foo","text":"` + secretText + `","user":"U_OK","channel":"C_RED"}`)
+	s.logSlackUnmarshallingError(logger, &slack.UnmarshallingErrorEvent{
+		ErrorObj: slack.NewUnmappedError(secretErr, "foo", raw),
+	})
+
+	// 2. Reaction, pin (with itemMsg), receiving message, connection, and RTM errors redact sensitive payloads.
+	s.handleSlackEvent(t.Context(), slack.RTMEvent{
+		Data: &slack.ReactionAddedEvent{
+			User:     "U_OK",
+			Reaction: secretEmoji,
+			Item:     slack.ReactionItem{Channel: "C_RED", Timestamp: "1700000001.000100"},
+		},
+	})
+	s.dispatchPinEvent(t.Context(), "PinAdded", "U_OK", "C_RED",
+		&slack.PinAddedEvent{User: "U_OK", Channel: "C_RED", Item: slack.Item{Message: &slack.Message{Msg: slack.Msg{Text: secretText, Timestamp: "1700000001.000100"}}}},
+		&slack.Message{Msg: slack.Msg{Text: secretText, Timestamp: "1700000001.000100"}}, "1700000001.000100", subTypePinAdded)
+	s.debugReceivingMessage(&slack.MessageEvent{Msg: slack.Msg{Channel: "C_RED", Timestamp: "1700000001.000100", User: "U_OK", Text: secretText}})
+	s.handleSlackConnectionEvent(t.Context(), &slack.RTMError{Code: 500, Msg: secretErr})
+	s.handleSlackConnectionEvent(t.Context(), &slack.IncomingEventError{ErrorObj: errors.New(secretErr)})
+	s.handleSlackConnectionEvent(t.Context(), &slack.DisconnectedEvent{Intentional: false, Cause: errors.New(secretErr)})
+
+	out := buf.String()
+	assert.NotContains(t, out, secretText)
+	assert.NotContains(t, out, secretEmoji)
+	assert.NotContains(t, out, secretErr)
+	assert.Contains(t, out, "ReactionAdded user=U_OK channel=C_RED")
+	assert.Contains(t, out, "PinAdded user=U_OK channel=C_RED ts=1700000001.000100 [redacted]")
+	assert.Contains(t, out, "handleSlackActionPost: receiving msg channel=C_RED")
+	assert.Contains(t, out, "[redacted,")
+
+	// 3. formatRedactedSlackMsg handles both nil and populated messages.
+	assert.Equal(t, "<nil>", formatRedactedSlackMsg(nil))
+
+	msgSummary := formatRedactedSlackMsg(&slack.MessageEvent{Msg: slack.Msg{Channel: "C_RED", Timestamp: "1.0", User: "U_OK", Text: secretText}})
+	assert.NotContains(t, msgSummary, secretText)
+	assert.Contains(t, msgSummary, "channel=C_RED")
+	assert.Contains(t, msgSummary, "[redacted,")
+
+	// 4. Disabled mode preserves verbatim reaction/unmarshalling logs.
+	buf.Reset()
+
+	s.cfg = loadTestSlackConfig(t, "RedactMessageLogs = false\n[slack]\n")
+	s.logSlackUnmarshallingError(logger, &slack.UnmarshallingErrorEvent{
+		ErrorObj: slack.NewUnmappedError(secretErr, "foo", raw),
+	})
+	assert.Contains(t, buf.String(), secretText)
+}

@@ -1311,7 +1311,7 @@ func (m *Mattermost) loginToMattermost(ctx context.Context, ourlog *logrus.Logge
 		}
 
 		m.abortStartup(wsCancel, mc)
-		logger.Error("login failed: ", err)
+		logger.Error("login failed: ", m.redactErr(err))
 
 		return nil, err
 	}
@@ -1968,6 +1968,91 @@ func (m *Mattermost) isLogExcludedWsUser(
 	return false
 }
 
+func (m *Mattermost) redactLogs() bool {
+	return m != nil && m.cfg.RedactMessageLogsEnabled()
+}
+
+func (m *Mattermost) redactVal(s string) string {
+	return config.RedactLogValue(m.redactLogs(), s)
+}
+
+func (m *Mattermost) redactErr(err error) error {
+	return config.RedactLogError(m.redactLogs(), err)
+}
+
+func formatRedactedWsEvent(ev *model.WebSocketEvent) string {
+	if ev == nil {
+		return "<nil>"
+	}
+
+	b := broadcastOf(ev)
+
+	return fmt.Sprintf("event=%s channel=%s user=%s team=%s seq=%d", ev.EventType(), b.ChannelId, b.UserId, b.TeamId, ev.GetSequence())
+}
+
+func formatRedactedMattermostPost(post *model.Post) string {
+	if post == nil {
+		return "<nil>"
+	}
+
+	return fmt.Sprintf("post id=%s channel=%s user=%s root=%s type=%s", post.Id, post.ChannelId, post.UserId, post.RootId, post.Type)
+}
+
+func (m *Mattermost) logUnresolvedDM(prefix string, rmsg *model.WebSocketEvent, logger *logrus.Entry) {
+	if logger == nil {
+		return
+	}
+
+	if m.redactLogs() {
+		logger.Errorf("%s: couldn't resolve sender or receiver: %s", prefix, formatRedactedWsEvent(rmsg))
+
+		return
+	}
+
+	logger.Errorf("%s: couldn't resolve sender or receiver: %#v", prefix, rmsg)
+}
+
+func (m *Mattermost) logReactionPostLookupError(reaction model.Reaction, err error, logger *logrus.Entry) {
+	if logger == nil {
+		return
+	}
+
+	if m.redactLogs() {
+		logger.Errorf("Unable to get post info for reaction post=%s channel=%s user=%s emoji=%s: %v",
+			reaction.PostId, reaction.ChannelId, reaction.UserId, config.RedactLogPayload(reaction.EmojiName), config.RedactLogError(true, err))
+
+		return
+	}
+
+	logger.Errorf("Unable to get post info for reaction %#v: %v", reaction, err)
+}
+
+func (m *Mattermost) traceRedactedUnlessExcludedf(excluded bool, log *logrus.Entry, format, val string) {
+	if !excluded && entryLevelEnabled(log, logrus.TraceLevel) {
+		log.Tracef(format, m.redactVal(val))
+	}
+}
+
+func (m *Mattermost) traceIDRedactedUnlessExcludedf(excluded bool, log *logrus.Entry, format, id, val string) {
+	if !excluded && entryLevelEnabled(log, logrus.TraceLevel) {
+		log.Tracef(format, id, m.redactVal(val))
+	}
+}
+
+func (m *Mattermost) logParentPostLookupError(data *model.Post, err error, logger *logrus.Entry) {
+	if logger == nil {
+		return
+	}
+
+	if m.redactLogs() {
+		logger.Errorf("Unable to get parent post for %s: %v", formatRedactedMattermostPost(data), config.RedactLogError(true, err))
+
+		return
+	}
+
+	logger.Errorf("Unable to get parent post for %#v", data)
+}
+
 func entryLevelEnabled(log *logrus.Entry, level logrus.Level) bool {
 	return log != nil && log.Logger != nil && log.Logger.IsLevelEnabled(level)
 }
@@ -1990,6 +2075,17 @@ func (m *Mattermost) logWsWorkItem(ctx context.Context, message *matterclient.Me
 		userInfo = " [User: " + userSummary.Username + " (ID: " + userSummary.ID + ")]"
 	} else if userID, ok := data["user_id"].(string); ok && userID != "" {
 		userInfo = " [UserID: " + userID + "]"
+	}
+
+	if m.redactLogs() {
+		summary := formatRedactedWsEvent(message.Raw)
+		if logLevel == logrus.TraceLevel {
+			logger.Tracef("WsRecvr%s: %s [redacted]", userInfo, summary)
+		} else {
+			logger.Debugf("WsRcvr%s: %s [redacted]", userInfo, summary)
+		}
+
+		return
 	}
 
 	if logLevel == logrus.TraceLevel {
@@ -2105,7 +2201,9 @@ func (m *Mattermost) Join(ctx context.Context, channelName string) (string, stri
 	}
 
 	err := m.mc.JoinChannel(ctx, channelID)
-	logger.Debugf("Join channel %s (id: %s), err: %v", channelName, channelID, err)
+	if entryLevelEnabled(logger, logrus.DebugLevel) {
+		logger.Debugf("Join channel %s (id: %s), err: %v", channelName, channelID, m.redactErr(err))
+	}
 
 	if err != nil {
 		return "", "", fmt.Errorf("cannot join channel: %v", err)
@@ -2408,7 +2506,10 @@ func (m *Mattermost) ModifyPost(ctx context.Context, msgID, text string) error {
 }
 
 func (m *Mattermost) AddReaction(ctx context.Context, msgID, emoji string) error {
-	logger.Debugf("adding reaction %#v, %#v", msgID, emoji)
+	if entryLevelEnabled(logger, logrus.DebugLevel) {
+		logger.Debugf("adding reaction %#v, %#v", msgID, m.redactVal(emoji))
+	}
+
 	reaction := &model.Reaction{
 		UserId:    m.myUserID(),
 		PostId:    msgID,
@@ -2422,7 +2523,10 @@ func (m *Mattermost) AddReaction(ctx context.Context, msgID, emoji string) error
 }
 
 func (m *Mattermost) RemoveReaction(ctx context.Context, msgID, emoji string) error {
-	logger.Debugf("removing reaction %#v, %#v", msgID, emoji)
+	if entryLevelEnabled(logger, logrus.DebugLevel) {
+		logger.Debugf("removing reaction %#v, %#v", msgID, m.redactVal(emoji))
+	}
+
 	reaction := &model.Reaction{
 		UserId:    m.myUserID(),
 		PostId:    msgID,
@@ -2438,7 +2542,9 @@ func (m *Mattermost) Topic(ctx context.Context, channelID string) string {
 }
 
 func (m *Mattermost) SetTopic(ctx context.Context, channelID, text string) error {
-	logger.Debugf("Updating channel header/topic %#v, %#v", channelID, text)
+	if entryLevelEnabled(logger, logrus.DebugLevel) {
+		logger.Debugf("Updating channel header/topic %#v, %#v", channelID, m.redactVal(text))
+	}
 
 	patch := &model.ChannelPatch{
 		Header: &text,
@@ -3230,7 +3336,7 @@ func (m *Mattermost) wsActionPostSkip(ctx context.Context, data *model.Post, rms
 	}
 
 	if data.Type == model.PostTypeLeaveChannel || data.Type == model.PostTypeJoinChannel {
-		traceUnlessExcludedf(userLogExcluded, logger, "our own join/leave message. not relaying %#v", data.Message)
+		m.traceRedactedUnlessExcludedf(userLogExcluded, logger, "our own join/leave message. not relaying %#v", data.Message)
 		return true
 	}
 
@@ -3260,7 +3366,7 @@ func (m *Mattermost) wsActionPostSkip(ctx context.Context, data *model.Post, rms
 
 	m.recordLastSentPost(ctx, data, rc, postLogExcluded, logger)
 
-	traceUnlessExcludedf(postLogExcluded, logger, "message is sent from this matterircd instance, not relaying %#v", data.Message)
+	m.traceRedactedUnlessExcludedf(postLogExcluded, logger, "message is sent from this matterircd instance, not relaying %#v", data.Message)
 
 	return true
 }
@@ -3271,7 +3377,7 @@ func (m *Mattermost) getCachedPostInfo(ctx context.Context, postID string, newLe
 	// Search and use cached reply if it exists.
 	// None found, so we'll need to create one and save it for future uses.
 	if cp, ok := m.msgParentCache.Get(postID); ok {
-		traceUnlessExcludedf(logExcluded, logger, "Found saved reply for parent post %s, using:%s", postID, cp.ReplyMsg)
+		m.traceIDRedactedUnlessExcludedf(logExcluded, logger, "Found saved reply for parent post %s, using:%s", postID, cp.ReplyMsg)
 		return cp, nil
 	}
 
@@ -3325,7 +3431,7 @@ func (m *Mattermost) getCachedPostInfo(ctx context.Context, postID string, newLe
 		ReplyMsg: " (re @" + parentUser.Nick + ": " + parentMessage + ")",
 	}
 
-	traceUnlessExcludedf(logExcluded, logger, "Created cached post info for %s: %s", postID, cp.ReplyMsg)
+	m.traceIDRedactedUnlessExcludedf(logExcluded, logger, "Created cached post info for %s: %s", postID, cp.ReplyMsg)
 	m.msgParentCache.Add(postID, cp)
 
 	return cp, nil
@@ -3410,7 +3516,7 @@ func (m *Mattermost) commitEvents(ctx context.Context, turn *channelTurn, events
 	}
 }
 
-func decodeWsPost(rmsg *model.WebSocketEvent, predecoded *model.Post, logger *logrus.Entry) (*model.Post, bool) {
+func decodeWsPost(rmsg *model.WebSocketEvent, predecoded *model.Post, redact bool, logger *logrus.Entry) (*model.Post, bool) {
 	if predecoded != nil {
 		return predecoded, true
 	}
@@ -3428,7 +3534,7 @@ func decodeWsPost(rmsg *model.WebSocketEvent, predecoded *model.Post, logger *lo
 
 		err := json.Unmarshal([]byte(post), &data)
 		if err != nil {
-			logger.Errorf("failed to unmarshal postData: %v", err)
+			logger.Errorf("failed to unmarshal postData: %v", config.RedactLogError(redact, err))
 			return nil, false
 		}
 
@@ -3444,7 +3550,7 @@ func (m *Mattermost) handleWsActionPost(ctx context.Context, rmsg *model.WebSock
 
 	wsData := rmsg.GetData()
 
-	data, ok := decodeWsPost(rmsg, predecoded, logger)
+	data, ok := decodeWsPost(rmsg, predecoded, m.redactLogs(), logger)
 	if !ok {
 		return
 	}
@@ -3546,7 +3652,8 @@ func (m *Mattermost) handleWsActionPost(ctx context.Context, rmsg *model.WebSock
 		}
 
 		if d.Sender == nil || d.Receiver == nil {
-			logger.Errorf("dm: couldn't resolve sender or receiver: %#v", rmsg)
+			m.logUnresolvedDM("dm", rmsg, logger)
+
 			return nil
 		}
 
@@ -3571,7 +3678,7 @@ func (m *Mattermost) handleWsActionPost(ctx context.Context, rmsg *model.WebSock
 		default:
 			_, err := m.GetChannel(ctx, data.ChannelId)
 			if err != nil {
-				logger.Errorf("Failed to fetch new channel %s: %v", data.ChannelId, err)
+				logger.Errorf("Failed to fetch new channel %s: %v", data.ChannelId, m.redactErr(err))
 			} else {
 				logger.Debugf("Successfully synced single channel %s", data.ChannelId)
 			}
@@ -3718,7 +3825,8 @@ func (m *Mattermost) handleWsActionPost(ctx context.Context, rmsg *model.WebSock
 		}
 
 		if d.Sender == nil || d.Receiver == nil {
-			logger.Errorf("dm: couldn't resolve sender or receiver: %#v", rmsg)
+			m.logUnresolvedDM("dm", rmsg, logger)
+
 			return
 		}
 
@@ -3751,21 +3859,19 @@ func (m *Mattermost) handleWsActionPost(ctx context.Context, rmsg *model.WebSock
 
 	m.commitEvents(ctx, turn, msgEvent, fileEvent)
 
-	if !postLogExcluded {
+	if debugEnabled && !postLogExcluded {
 		if formattedMsg != "" {
-			logger.Debugf("user %s sent %#v", ghost.Nick, formattedMsg)
+			logger.Debugf("user %s sent %#v", ghost.Nick, m.redactVal(formattedMsg))
 		}
 
-		logger.Tracef("post id=%s channel=%s user=%s type=%s root=%s create_at=%d update_at=%d",
-			data.Id, data.ChannelId, data.UserId, data.Type, data.RootId, data.CreateAt, data.UpdateAt)
+		if entryLevelEnabled(logger, logrus.TraceLevel) {
+			logger.Tracef("post id=%s channel=%s user=%s type=%s root=%s create_at=%d update_at=%d",
+				data.Id, data.ChannelId, data.UserId, data.Type, data.RootId, data.CreateAt, data.UpdateAt)
+		}
 	}
 }
 
 func (m *Mattermost) buildFileEvent(ctx context.Context, channelType string, ghost *bridge.UserInfo, data *model.Post, rmsg *model.WebSocketEvent, logExcluded bool, logger *logrus.Entry) *bridge.Event {
-	event := &bridge.Event{
-		Type: "file_event",
-	}
-
 	fileEvent := &bridge.FileEvent{
 		Sender:      ghost,
 		Receiver:    ghost,
@@ -3775,8 +3881,6 @@ func (m *Mattermost) buildFileEvent(ctx context.Context, channelType string, gho
 		ParentID:    data.RootId,
 		CreateAt:    effectiveCreateAt(data.CreateAt),
 	}
-
-	event.Data = fileEvent
 
 	if len(data.FileIds) > 0 {
 		fileEvent.Files = m.GetFilesInfoFromPost(ctx, data)
@@ -3807,7 +3911,8 @@ func (m *Mattermost) buildFileEvent(ctx context.Context, channelType string, gho
 		}
 
 		if fileEvent.Sender == nil || fileEvent.Receiver == nil {
-			logger.Errorf("filedm: couldn't resolve sender or receiver: %#v", rmsg)
+			m.logUnresolvedDM("filedm", rmsg, logger)
+
 			return nil
 		}
 	}
@@ -3821,7 +3926,7 @@ func (m *Mattermost) buildFileEvent(ctx context.Context, channelType string, gho
 		logger.Debugf("handleFileEvent: user %s sent %d %s %#v", ghost.Nick, len(fileEvent.Files), unit, data.FileIds)
 	}
 
-	return event
+	return &bridge.Event{Type: "file_event", Data: fileEvent}
 }
 
 func (m *Mattermost) traceJoinLeaveExtraProps(extraProps map[string]any, userLogExcluded bool, logger *logrus.Entry) {
@@ -3840,6 +3945,12 @@ func (m *Mattermost) traceJoinLeaveExtraProps(extraProps map[string]any, userLog
 		excluded = brCfg.IsLogExcludedUser(added, removed, actor) ||
 			m.isLogExcludedUserIDWithCfg(brCfg, addedID) ||
 			m.isLogExcludedUserIDWithCfg(brCfg, removedID)
+	}
+
+	if m.redactLogs() {
+		traceUnlessExcludedf(excluded, logger, "buildJoinLeaveEvent: extraProps: [redacted, %d keys]", len(extraProps))
+
+		return
 	}
 
 	traceUnlessExcludedf(excluded, logger, "buildJoinLeaveEvent: extraProps: %#v", extraProps)
@@ -4008,7 +4119,7 @@ func (m *Mattermost) decodeWsUpdatedUser(raw any, logger *logrus.Entry) *model.U
 	}
 
 	if err != nil {
-		logger.Error("decode", err)
+		logger.Error("decode", m.redactErr(err))
 		return nil
 	}
 
@@ -4134,7 +4245,7 @@ func (m *Mattermost) handleStatusChangeEvent(rmsg *model.WebSocketEvent) {
 	m.sendEvent(event)
 }
 
-func decodeWsReaction(rmsg *model.WebSocketEvent, logger *logrus.Entry) (model.Reaction, bool) {
+func decodeWsReaction(rmsg *model.WebSocketEvent, redact bool, logger *logrus.Entry) (model.Reaction, bool) {
 	var reaction model.Reaction
 
 	switch raw := rmsg.GetData()["reaction"].(type) {
@@ -4147,7 +4258,7 @@ func decodeWsReaction(rmsg *model.WebSocketEvent, logger *logrus.Entry) (model.R
 	case string:
 		err := json.Unmarshal([]byte(raw), &reaction)
 		if err != nil {
-			logger.Errorf("failed to unmarshal reactionData: %v", err)
+			logger.Errorf("failed to unmarshal reactionData: %v", config.RedactLogError(redact, err))
 
 			return reaction, false
 		}
@@ -4173,7 +4284,7 @@ func (m *Mattermost) traceSkippedOwnReaction(ctx context.Context, brCfg *config.
 
 	chID := cmp.Or(broadcastOf(rmsg).ChannelId, reaction.ChannelId)
 	if !m.isLogExcludedReactionWithCfg(ctx, brCfg, reaction.UserId, "", chID) {
-		logger.Tracef("Not showing own reaction: %s: %s", rmsg.EventType(), reaction.EmojiName)
+		logger.Tracef("Not showing own reaction: %s: %s", rmsg.EventType(), m.redactVal(reaction.EmojiName))
 	}
 }
 
@@ -4181,7 +4292,7 @@ func (m *Mattermost) traceSkippedOwnReaction(ctx context.Context, brCfg *config.
 func (m *Mattermost) handleReactionEvent(ctx context.Context, rmsg *model.WebSocketEvent, turn *channelTurn, logger *logrus.Entry) {
 	defer turn.cancel()
 
-	reaction, ok := decodeWsReaction(rmsg, logger)
+	reaction, ok := decodeWsReaction(rmsg, m.redactLogs(), logger)
 	if !ok {
 		return
 	}
@@ -4249,7 +4360,7 @@ func (m *Mattermost) handleReactionEvent(ctx context.Context, rmsg *model.WebSoc
 			sbSuffix.WriteString(cachedPost.ReplyMsg)
 		}
 	} else {
-		logger.Errorf("Unable to get post info for reaction %#v: %v", reaction, err)
+		m.logReactionPostLookupError(reaction, err, logger)
 	}
 
 	switch rmsg.EventType() {
@@ -4312,7 +4423,7 @@ func (m *Mattermost) UpdateLastViewed(ctx context.Context, channelID string) {
 
 	err := m.mc.UpdateLastViewed(ctx, channelID)
 	if err != nil {
-		logger.Errorf("updateLastViewed failed: %s", err)
+		logger.Errorf("updateLastViewed failed: %s", m.redactErr(err))
 	}
 }
 
@@ -4532,7 +4643,7 @@ func (m *Mattermost) handleWsActionChannelUpdated(ctx context.Context, rmsg *mod
 
 		err := json.Unmarshal([]byte(raw), &updatedChannel)
 		if err != nil {
-			logger.Errorf("Failed to decode updated channel: %v", err)
+			logger.Errorf("Failed to decode updated channel: %v", m.redactErr(err))
 
 			return
 		}
@@ -4808,9 +4919,7 @@ func (m *Mattermost) formatMessageLogged(ctx context.Context, data *model.Post, 
 	if !rc.Mattermost.HideReplies && data.RootId != "" {
 		cachedRoot, err := m.getCachedPostInfo(ctx, data.RootId, rc.Mattermost.ShortenRepliesTo, "@", useUnicode, postLogExcluded, logger)
 		if err != nil {
-			if logger != nil {
-				logger.Errorf("Unable to get parent post for %#v", data)
-			}
+			m.logParentPostLookupError(data, err, logger)
 		} else {
 			sbSuffix.WriteString(cachedRoot.ReplyMsg)
 		}
@@ -6146,7 +6255,7 @@ func getServerVersion(ctx context.Context, cfg *config.Config, cred bridge.Crede
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, proto+"://"+cred.Server, nil)
 	if err != nil {
-		logger.Errorf("Failed to get mattermost version: %s", err)
+		logger.Errorf("Failed to get mattermost version: %s", config.RedactLogError(rc.RedactMessageLogs, err))
 		return ""
 	}
 
@@ -6173,7 +6282,7 @@ func getServerVersion(ctx context.Context, cfg *config.Config, cred bridge.Crede
 
 	resp, err := client.Do(req)
 	if err != nil {
-		logger.Errorf("Failed to get mattermost version: %s", err)
+		logger.Errorf("Failed to get mattermost version: %s", config.RedactLogError(rc.RedactMessageLogs, err))
 		return ""
 	}
 	defer resp.Body.Close()

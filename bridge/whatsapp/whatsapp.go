@@ -264,7 +264,7 @@ func newWithLogin(
 				w.goTracked(func() {
 					err := wc.SendPresence(w.ctx, enable)
 					if err != nil {
-						logger.Debugf("SendPresence(%v) on config reload failed: %v", enable, err)
+						logger.Debugf("SendPresence(%v) on config reload failed: %v", enable, w.redactErr(err))
 					}
 				})
 			}
@@ -349,6 +349,14 @@ func applyBridgeLogLevel(ourlog *logrus.Logger, rc *config.RuntimeConfig) {
 	default:
 		ourlog.SetLevel(logrus.InfoLevel)
 	}
+}
+
+func (w *WhatsApp) redactLogs() bool {
+	return w != nil && w.cfg.RedactMessageLogsEnabled()
+}
+
+func (w *WhatsApp) redactErr(err error) error {
+	return config.RedactLogError(w.redactLogs(), err)
 }
 
 func (w *WhatsApp) enterWorker() bool {
@@ -2091,7 +2099,7 @@ func (w *WhatsApp) SendTyping(ctx context.Context, target string) {
 
 	err := w.wc.SendTyping(ctx, convID, isGroup, true)
 	if err != nil {
-		logger.Debugf("SendTyping(%s) failed: %v", convID, err)
+		logger.Debugf("SendTyping(%s) failed: %v", convID, w.redactErr(err))
 	}
 }
 

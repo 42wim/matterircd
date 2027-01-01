@@ -858,7 +858,7 @@ func warnRedactClientLogLevels(rc *RuntimeConfig) {
 		return
 	}
 
-	l.Warn("RedactMessageLogs is enabled, but only IRC wire and core mm-go-irckit logs are redacted — bridge, media, and third-party client/SDK/API logs may still contain private content and are not safe to share")
+	l.Warn("RedactMessageLogs is enabled, covering IRC wire, core mm-go-irckit, bridge, and media logs — upstream matterbridge/*client, third-party SDK, and API request logs are not redacted and may still contain sensitive content")
 
 	var affected []string
 
@@ -910,6 +910,37 @@ func RedactLogPayloadBytes(n int) string {
 	}
 
 	return "[redacted, " + strconv.Itoa(n) + "B]"
+}
+
+// RedactLogValue returns s unchanged when redact is false or s is empty;
+// otherwise it returns a byte-length redaction marker.
+func RedactLogValue(redact bool, s string) string {
+	if !redact {
+		return s
+	}
+
+	return RedactLogPayload(s)
+}
+
+// RedactLogError returns err unchanged when redact is false or err is nil;
+// otherwise it returns an error carrying only a byte-length redaction marker.
+func RedactLogError(redact bool, err error) error {
+	if !redact || err == nil {
+		return err
+	}
+
+	return errors.New(RedactLogPayloadBytes(len(err.Error())))
+}
+
+// RedactMessageLogsEnabled reports whether c currently has RedactMessageLogs enabled.
+func (c *Config) RedactMessageLogsEnabled() bool {
+	if c == nil {
+		return false
+	}
+
+	rc := c.Current()
+
+	return rc != nil && rc.RedactMessageLogs
 }
 
 // BridgeDisabled reports whether the given protocol is disabled.

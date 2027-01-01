@@ -376,6 +376,14 @@ func applyBridgeLogLevel(runtimeCfg *config.RuntimeConfig) {
 	}
 }
 
+func (r *RocketChat) redactLogs() bool {
+	return r != nil && r.cfg.RedactMessageLogsEnabled()
+}
+
+func (r *RocketChat) redactErr(err error) error {
+	return config.RedactLogError(r.redactLogs(), err)
+}
+
 func makeLogLevelSetter(rc *rocketchatclient.Client) func(*config.RuntimeConfig) {
 	return func(runtimeCfg *config.RuntimeConfig) {
 		applyBridgeLogLevel(runtimeCfg)
@@ -547,7 +555,7 @@ func (r *RocketChat) runHeavyReconnect() {
 
 			err := r.rc.RefreshRoomsAndSubsIfStale(r.ctx, reconnectRoomsFreshWindow)
 			if err != nil {
-				logger.Debugf("rocketchat reconnect room refresh failed: %v", err)
+				logger.Debugf("rocketchat reconnect room refresh failed: %v", r.redactErr(err))
 			}
 
 			if r.loggedOut.Load() || r.authExpired.Load() || r.ctx.Err() != nil {
@@ -3126,7 +3134,7 @@ func (r *RocketChat) UpdateLastViewed(ctx context.Context, channelID string) {
 
 	err := r.rc.MarkRead(ctx, channelID)
 	if err != nil && !errors.Is(err, context.Canceled) {
-		logger.Errorf("rocketchat: UpdateLastViewed %s: %s", channelID, err)
+		logger.Errorf("rocketchat: UpdateLastViewed %s: %s", channelID, r.redactErr(err))
 	}
 }
 
@@ -3282,7 +3290,7 @@ func (r *RocketChat) SendTyping(ctx context.Context, channelName string) {
 
 		err := r.rc.SendTyping(typingCtx, roomID)
 		if err != nil && !errors.Is(err, context.Canceled) {
-			logger.Debugf("rocketchat: SendTyping %s: %s", roomID, err)
+			logger.Debugf("rocketchat: SendTyping %s: %s", roomID, r.redactErr(err))
 		}
 	})
 }
@@ -3339,7 +3347,7 @@ func (r *RocketChat) GetPosts(ctx context.Context, channelID string, limit int) 
 
 	msgs, err := r.rc.GetHistory(ctx, channelID, limit, time.Time{})
 	if err != nil {
-		logger.Errorf("rocketchat: GetPosts %s: %s", channelID, err)
+		logger.Errorf("rocketchat: GetPosts %s: %s", channelID, r.redactErr(err))
 
 		return []*bridge.Event{}
 	}
@@ -3412,7 +3420,7 @@ func (r *RocketChat) GetPostThread(ctx context.Context, postID string) []*bridge
 
 	msgs, err := r.rc.GetThreadMessages(ctx, postID)
 	if err != nil {
-		logger.Errorf("rocketchat: GetPostThread %s: %s", postID, err)
+		logger.Errorf("rocketchat: GetPostThread %s: %s", postID, r.redactErr(err))
 
 		return []*bridge.Event{}
 	}
@@ -3436,7 +3444,7 @@ func (r *RocketChat) historySince(ctx context.Context, channelID string, since i
 
 	msgs, err := r.rc.GetHistory(ctx, channelID, maxHistoryFetchLimit, oldest)
 	if err != nil {
-		logger.Errorf("rocketchat: fetching history for %s: %s", channelID, err)
+		logger.Errorf("rocketchat: fetching history for %s: %s", channelID, r.redactErr(err))
 
 		// nil, unlike an empty slice, tells replay that the fetch failed.
 		return nil
@@ -3496,7 +3504,7 @@ func (r *RocketChat) searchScopedChannel(ctx context.Context, query string) ([]*
 
 	msgs, err := r.rc.SearchMessages(ctx, roomID, rest, 100)
 	if err != nil {
-		logger.Errorf("rocketchat: SearchPosts %s: %s", chTok, err)
+		logger.Errorf("rocketchat: SearchPosts %s: %s", chTok, r.redactErr(err))
 
 		return []*bridge.Event{}, true
 	}
@@ -3516,7 +3524,7 @@ func (r *RocketChat) collectSearchMatches(ctx context.Context, roomIDs []string,
 				break
 			}
 
-			logger.Debugf("rocketchat: chat.search %s: %s", roomID, err)
+			logger.Debugf("rocketchat: chat.search %s: %s", roomID, r.redactErr(err))
 
 			continue
 		}

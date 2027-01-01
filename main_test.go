@@ -19,6 +19,7 @@ import (
 
 	bolt "go.etcd.io/bbolt"
 
+	"github.com/42wim/matterircd/bridge"
 	"github.com/42wim/matterircd/config"
 	irckit "github.com/42wim/matterircd/mm-go-irckit"
 	"github.com/sirupsen/logrus"
@@ -459,6 +460,13 @@ func (b *syncBuffer) String() string {
 	defer b.mu.Unlock()
 
 	return b.buf.String()
+}
+
+func (b *syncBuffer) Reset() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	b.buf.Reset()
 }
 
 func TestSetupProfilingSummaryReloadLifecycle(t *testing.T) {
@@ -1086,4 +1094,97 @@ func TestSetupLogReloadHookRedactMessageLogs(t *testing.T) {
 	defer stopTrue()
 
 	assert.Contains(t, logBuf.String(), "enabling message log redaction")
+}
+
+func TestSetupMediaReloadHookUpdatesRedactMessageLogs(t *testing.T) {
+	const (
+		sampleFile = "private-reload-attachment.pdf"
+		sampleErr  = "media reload error: confidential-doc"
+	)
+
+	prevLogger := logger
+	prevReg := bridge.DefaultMediaRegistrar()
+	logBuf := &syncBuffer{}
+	l := logrus.New()
+	l.SetOutput(logBuf)
+	logger = logrus.NewEntry(l)
+
+	t.Cleanup(func() {
+		bridge.SetDefaultMediaRegistrar(prevReg)
+
+		logger = prevLogger
+	})
+
+	cfgPath := filepath.Join(t.TempDir(), "matterircd.toml")
+	enabledTOML := func(redact bool) string {
+		if redact {
+			return "RedactMessageLogs = true\n[media]\nEnabled = true\nBind = \"127.0.0.1:0\"\n"
+		}
+
+		return "RedactMessageLogs = false\n[media]\nEnabled = true\nBind = \"127.0.0.1:0\"\n"
+	}
+
+	err := os.WriteFile(cfgPath, []byte(enabledTOML(true)), 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	testCfg, err := config.Load(cfgPath, pflag.NewFlagSet("test-media-redact", pflag.ContinueOnError))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	testCfg.Close()
+
+	stopMedia := setupMediaReloadHook(testCfg)
+	defer stopMedia()
+
+	reg := bridge.DefaultMediaRegistrar()
+
+	handler, ok := reg.(http.Handler)
+	if !ok {
+		t.Fatalf("expected DefaultMediaRegistrar to implement http.Handler, got %T", reg)
+	}
+
+	_, mediaURL, registered := reg.Register("main-redact-test", bridge.MediaEntry{
+		Filename:    sampleFile,
+		ContentType: "application/pdf",
+		Download: func(_ context.Context) ([]byte, error) {
+			return nil, errors.New(sampleErr)
+		},
+	})
+	if !registered {
+		t.Fatal("expected Register to succeed")
+	}
+
+	reqPath := strings.TrimPrefix(mediaURL, "http://"+strings.Split(strings.TrimPrefix(mediaURL, "http://"), "/")[0])
+
+	// Startup with RedactMessageLogs=true redacts media failure logs.
+	logBuf.Reset()
+
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, reqPath, http.NoBody))
+	assert.Equal(t, http.StatusBadGateway, rec.Code)
+	assert.NotContains(t, logBuf.String(), sampleFile)
+	assert.NotContains(t, logBuf.String(), sampleErr)
+	assert.Contains(t, logBuf.String(), "[redacted,")
+
+	// Live reload toggling RedactMessageLogs=false restores verbatim media failure logs.
+	err = os.WriteFile(cfgPath, []byte(enabledTOML(false)), 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	err = testCfg.Reload()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	logBuf.Reset()
+
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, reqPath, http.NoBody))
+	assert.Equal(t, http.StatusBadGateway, rec.Code)
+	assert.Contains(t, logBuf.String(), sampleFile)
+	assert.Contains(t, logBuf.String(), sampleErr)
 }

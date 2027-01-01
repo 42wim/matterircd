@@ -93,7 +93,7 @@ func (w *WhatsApp) handleDisconnected(err error) {
 	w.reconnectSyncNeeded.Store(true)
 	w.reconnectRefreshGroups.Store(true)
 
-	logger.Debugf("WhatsApp disconnected: %v", err)
+	logger.Debugf("WhatsApp disconnected: %v", w.redactErr(err))
 }
 
 func (w *WhatsApp) sendEvent(ev *bridge.Event) {

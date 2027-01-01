@@ -610,7 +610,7 @@ func (s *Slack) GetDMChannelID(ctx context.Context, userID string) string {
 
 	chID, err := s.sc.OpenDMChannel(ctx, strings.ToUpper(userID))
 	if err != nil {
-		logger.Debugf("GetDMChannelID %s: %s", userID, err)
+		logger.Debugf("GetDMChannelID %s: %s", userID, s.redactErr(err))
 		return ""
 	}
 
@@ -970,7 +970,7 @@ func (s *Slack) GetPostsSince(ctx context.Context, channelID string, since int64
 
 	msgs, err := s.sc.GetConversationHistory(ctx, channelID, oldest, 0)
 	if err != nil {
-		logger.Errorf("slack: GetPostsSince %s: %s", channelID, err)
+		logger.Errorf("slack: GetPostsSince %s: %s", channelID, s.redactErr(err))
 
 		// nil, unlike an empty slice, tells replay that the fetch failed.
 		return nil
@@ -986,7 +986,7 @@ func (s *Slack) IsDMChannelName(channelName string) bool {
 func (s *Slack) SearchPosts(ctx context.Context, search string) []*bridge.Event {
 	matches, err := s.sc.SearchMessages(ctx, search, 100)
 	if err != nil {
-		logger.Errorf("slack: SearchPosts %q: %s", search, err)
+		logger.Errorf("slack: SearchPosts %q: %s", s.redactVal(search), s.redactErr(err))
 		return []*bridge.Event{}
 	}
 
@@ -1038,7 +1038,7 @@ func (s *Slack) updateLastViewed(ctx context.Context, channelID string) error {
 func (s *Slack) UpdateLastViewed(ctx context.Context, channelID string) {
 	err := s.updateLastViewed(ctx, channelID)
 	if err != nil {
-		logger.Debugf("UpdateLastViewed %s: %s", channelID, err)
+		logger.Debugf("UpdateLastViewed %s: %s", channelID, s.redactErr(err))
 	}
 }
 
@@ -1130,7 +1130,7 @@ func (s *Slack) GetPosts(ctx context.Context, channelID string, limit int) []*br
 
 	msgs, err := s.sc.GetConversationHistory(ctx, channelID, "", limit)
 	if err != nil {
-		logger.Errorf("slack: GetPosts %s: %s", channelID, err)
+		logger.Errorf("slack: GetPosts %s: %s", channelID, s.redactErr(err))
 		return []*bridge.Event{}
 	}
 
@@ -1599,7 +1599,7 @@ func (s *Slack) GetPostThread(ctx context.Context, postID string) []*bridge.Even
 
 	msgs, err := s.sc.GetConversationReplies(ctx, channelID, rootTS)
 	if err != nil {
-		logger.Errorf("slack: fetching thread %s: %s", postID, err)
+		logger.Errorf("slack: fetching thread %s: %s", postID, s.redactErr(err))
 		return []*bridge.Event{}
 	}
 
@@ -2085,10 +2085,57 @@ func (s *Slack) isLogExcludedRTMEvent(msg slack.RTMEvent) bool {
 	}
 }
 
-func (s *Slack) debugUserChannelf(userID, channelID, format string, args ...any) {
-	if logger.Logger.IsLevelEnabled(logrus.DebugLevel) && !s.isLogExcludedUser(userID) && !s.isLogExcludedChannel(channelID) {
-		logger.Debugf(format, args...)
+func (s *Slack) redactLogs() bool {
+	return s != nil && s.cfg.RedactMessageLogsEnabled()
+}
+
+func (s *Slack) redactVal(v string) string {
+	return config.RedactLogValue(s.redactLogs(), v)
+}
+
+func (s *Slack) redactErr(err error) error {
+	return config.RedactLogError(s.redactLogs(), err)
+}
+
+func formatRedactedSlackMsg(rmsg *slack.MessageEvent) string {
+	if rmsg == nil {
+		return "<nil>"
 	}
+
+	return fmt.Sprintf("channel=%s ts=%s threadTS=%s user=%s subType=%s text=%s files=%d",
+		rmsg.Channel, rmsg.Timestamp, rmsg.ThreadTimestamp, rmsg.User, rmsg.SubType, config.RedactLogPayload(rmsg.Text), len(rmsg.Files))
+}
+
+func (s *Slack) debugReactionEvent(label, userID, channelID, itemTS, reaction string, ev any) {
+	if !s.debugUserChannelEnabled(userID, channelID) {
+		return
+	}
+
+	if s.redactLogs() {
+		logger.Debugf("%s user=%s channel=%s itemTS=%s reaction=%s", label, userID, channelID, itemTS, config.RedactLogPayload(reaction))
+
+		return
+	}
+
+	logger.Debugf("%s msg %#v", label, ev)
+}
+
+func (s *Slack) debugReceivingMessage(rmsg *slack.MessageEvent) {
+	if !logger.Logger.IsLevelEnabled(logrus.DebugLevel) || s.isLogExcludedMessageEvent(rmsg) {
+		return
+	}
+
+	if s.redactLogs() {
+		logger.Debugf("handleSlackActionPost: receiving msg %s", formatRedactedSlackMsg(rmsg))
+
+		return
+	}
+
+	logger.Debugf("handleSlackActionPost: receiving msg %#v", rmsg)
+}
+
+func (s *Slack) debugUserChannelEnabled(userID, channelID string) bool {
+	return logger.Logger.IsLevelEnabled(logrus.DebugLevel) && !s.isLogExcludedUser(userID) && !s.isLogExcludedChannel(channelID)
 }
 
 func (s *Slack) handleSlack(ctx context.Context) {
@@ -2102,7 +2149,11 @@ func (s *Slack) handleSlack(ctx context.Context) {
 			}
 
 			if logger.Logger.IsLevelEnabled(logrus.TraceLevel) && !s.isLogExcludedRTMEvent(msg) {
-				logger.Tracef("handleSlack %s", spew.Sdump(msg))
+				if s.redactLogs() {
+					logger.Tracef("handleSlack type=%s dataType=%T [redacted]", msg.Type, msg.Data)
+				} else {
+					logger.Tracef("handleSlack %s", spew.Sdump(msg))
+				}
 			}
 
 			s.handleSlackEvent(ctx, msg)
@@ -2124,10 +2175,11 @@ func (s *Slack) handleSlackEvent(ctx context.Context, msg slack.RTMEvent) {
 	case *slack.MemberJoinedChannelEvent:
 		s.handleMemberJoinedChannel(ctx, ev)
 	case *slack.ReactionAddedEvent:
-		s.debugUserChannelf(ev.User, ev.Item.Channel, "ReactionAdded msg %#v", ev)
+		s.debugReactionEvent("ReactionAdded", ev.User, ev.Item.Channel, ev.Item.Timestamp, ev.Reaction, ev)
 		s.handleSlackReaction(ctx, ev.User, ev.Item.Channel, ev.Item.Timestamp, ev.Reaction, true)
 	case *slack.ReactionRemovedEvent:
-		s.debugUserChannelf(ev.User, ev.Item.Channel, "ReactionRemoved msg %#v", ev)
+		s.debugReactionEvent("ReactionRemoved", ev.User, ev.Item.Channel, ev.Item.Timestamp, ev.Reaction, ev)
+
 		s.handleSlackReaction(ctx, ev.User, ev.Item.Channel, ev.Item.Timestamp, ev.Reaction, false)
 	case *slack.PresenceChangeEvent:
 		s.handlePresenceChange(ev.User, ev.Users, ev.Presence)
@@ -2291,7 +2343,7 @@ func (s *Slack) refreshChannelsOnReconnect(ctx context.Context) bool {
 		}
 
 		if logger != nil {
-			logger.Warnf("slack: reconnect channel refresh attempt %d/%d failed: %v", attempt, slackReconnectRefreshAttempts, err)
+			logger.Warnf("slack: reconnect channel refresh attempt %d/%d failed: %v", attempt, slackReconnectRefreshAttempts, s.redactErr(err))
 		}
 
 		if attempt == slackReconnectRefreshAttempts {
@@ -2410,7 +2462,7 @@ func (s *Slack) runDeferredReconnectRefresh(parentCtx, retryCtx context.Context,
 		}
 
 		if logger != nil {
-			logger.Warnf("slack: deferred reconnect channel refresh attempt %d/%d failed: %v", attempt, slackReconnectDeferredAttempts, err)
+			logger.Warnf("slack: deferred reconnect channel refresh attempt %d/%d failed: %v", attempt, slackReconnectDeferredAttempts, s.redactErr(err))
 		}
 
 		delay *= 2
@@ -2450,7 +2502,7 @@ func (s *Slack) handleSlackDisconnected(ev *slack.DisconnectedEvent) {
 	}
 
 	if logger != nil {
-		logger.Debugf("disconnected event received (intentional=%v, cause=%v)", ev.Intentional, ev.Cause)
+		logger.Debugf("disconnected event received (intentional=%v, cause=%v)", ev.Intentional, s.redactErr(ev.Cause))
 	}
 
 	if s.sc != nil {
@@ -2482,7 +2534,7 @@ func (s *Slack) handleSlackConnectionError(ev *slack.ConnectionErrorEvent) {
 	}
 
 	if logger != nil {
-		logger.Warnf("slack RTM connection error (attempt %d, backoff %s): %v", ev.Attempt, ev.Backoff, ev.ErrorObj)
+		logger.Warnf("slack RTM connection error (attempt %d, backoff %s): %v", ev.Attempt, ev.Backoff, s.redactErr(ev.ErrorObj))
 	}
 
 	if s.sc != nil {
@@ -2576,7 +2628,18 @@ func slackPinChannel(itemChannel, evChannel string, itemMsg *slack.Message) stri
 }
 
 func (s *Slack) dispatchPinEvent(ctx context.Context, label, userID, channelID string, ev any, itemMsg *slack.Message, fallbackTS, kind string) {
-	s.debugUserChannelf(userID, channelID, "%s msg %#v", label, ev)
+	if s.debugUserChannelEnabled(userID, channelID) {
+		if s.redactLogs() {
+			ts := fallbackTS
+			if itemMsg != nil && itemMsg.Timestamp != "" {
+				ts = itemMsg.Timestamp
+			}
+
+			logger.Debugf("%s user=%s channel=%s ts=%s [redacted]", label, userID, channelID, ts)
+		} else {
+			logger.Debugf("%s msg %#v", label, ev)
+		}
+	}
 
 	if itemMsg != nil && channelID != "" {
 		s.handleItemPin(ctx, userID, channelID, itemMsg, fallbackTS, kind)
@@ -2692,9 +2755,9 @@ func (s *Slack) handleSlackConnectionEvent(ctx context.Context, data any) {
 	case *slack.InvalidAuthEvent:
 		s.handleSlackInvalidAuth()
 	case *slack.RTMError:
-		logger.Warnf("slack RTM error (code %d): %s", ev.Code, ev.Msg)
+		logger.Warnf("slack RTM error (code %d): %s", ev.Code, s.redactVal(ev.Msg))
 	case *slack.IncomingEventError:
-		logger.Warnf("slack RTM incoming event error: %v", ev.ErrorObj)
+		logger.Warnf("slack RTM incoming event error: %v", s.redactErr(ev.ErrorObj))
 	case *slack.UnmarshallingErrorEvent:
 		s.logSlackUnmarshallingError(logger, ev)
 	case *slack.RateLimitEvent:
@@ -2793,10 +2856,14 @@ func (s *Slack) logSlackUnmarshallingError(log *logrus.Entry, ev *slack.Unmarsha
 		return
 	}
 
-	logSlackUnmarshallingError(log, ev)
+	logSlackUnmarshallingErrorWithRedact(log, ev, s.redactLogs())
 }
 
 func logSlackUnmarshallingError(log *logrus.Entry, ev *slack.UnmarshallingErrorEvent) {
+	logSlackUnmarshallingErrorWithRedact(log, ev, false)
+}
+
+func logSlackUnmarshallingErrorWithRedact(log *logrus.Entry, ev *slack.UnmarshallingErrorEvent, redact bool) {
 	if log == nil || log.Logger == nil || ev == nil || !log.Logger.IsLevelEnabled(logrus.DebugLevel) {
 		return
 	}
@@ -2804,10 +2871,19 @@ func logSlackUnmarshallingError(log *logrus.Entry, ev *slack.UnmarshallingErrorE
 	errText := "<nil>"
 	if ev.ErrorObj != nil {
 		errText = redactSlackTokensString(ev.ErrorObj.Error())
+		if redact {
+			errText = config.RedactLogPayload(errText)
+		}
 	}
 
 	raw := unmappedRawEvent(ev.ErrorObj)
 	if len(raw) > 0 {
+		if redact {
+			log.Debugf("slack RTM unmarshalling error: %s: %s", errText, config.RedactLogPayloadBytes(len(raw)))
+
+			return
+		}
+
 		raw = redactSlackTokensBytes(raw)
 		if len(raw) > slackMaxUnmappedRawLogBytes {
 			prefix := truncateUTF8Bytes(raw, slackMaxUnmappedRawLogBytes)
@@ -3683,14 +3759,23 @@ func (s *Slack) resolveSlackPostGhost(ctx context.Context, rmsg *slack.MessageEv
 			return s.createUser(suser), true
 		}
 
-		logger.Errorf("couldn't find user %s in message %#v", userID, spew.Sdump(rmsg))
+		if s.redactLogs() {
+			logger.Errorf("couldn't find user %s in message %s", userID, formatRedactedSlackMsg(rmsg))
+		} else {
+			logger.Errorf("couldn't find user %s in message %#v", userID, spew.Sdump(rmsg))
+		}
 
 		return nil, false
 	}
 
 	suser, err := s.sc.GetUserFromMessageContext(ctx, rmsg)
 	if err != nil {
-		logger.Errorf("couldn't find user in message %#v: %s", spew.Sdump(rmsg), err)
+		if s.redactLogs() {
+			logger.Errorf("couldn't find user in message %s: %s", formatRedactedSlackMsg(rmsg), config.RedactLogError(true, err))
+		} else {
+			logger.Errorf("couldn't find user in message %#v: %s", spew.Sdump(rmsg), err)
+		}
+
 		return nil, false
 	}
 
@@ -3974,9 +4059,7 @@ func effectiveSlackMsgSubType(rmsg *slack.MessageEvent) string {
 
 //nolint:funlen,gocyclo
 func (s *Slack) handleSlackActionPost(ctx context.Context, rmsg *slack.MessageEvent) {
-	if logger.Logger.IsLevelEnabled(logrus.DebugLevel) && !s.isLogExcludedMessageEvent(rmsg) {
-		logger.Debugf("handleSlackActionPost: receiving msg %#v", rmsg)
-	}
+	s.debugReceivingMessage(rmsg)
 
 	// Thread metadata updates carry no new message; the actual reply arrives in its own event.
 	// Pin/unpin notices are handled via PinAddedEvent / PinRemovedEvent with full message formatting.

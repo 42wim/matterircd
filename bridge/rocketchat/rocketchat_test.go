@@ -1,6 +1,7 @@
 package rocketchat
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -20,6 +21,7 @@ import (
 	"github.com/42wim/matterircd/utils"
 	"github.com/gorilla/websocket"
 	"github.com/matterbridge/rocketchatclient"
+	"github.com/sirupsen/logrus"
 	"github.com/spf13/pflag"
 	"github.com/stretchr/testify/assert"
 )
@@ -4010,4 +4012,36 @@ func TestRocketChatOnPinDMEdgeCasesAndGuards(t *testing.T) {
 	rc.ready.Store(false)
 	rc.OnPin(&rocketchatclient.Message{ID: "notReady123456789", RoomID: testGenRoomID, Text: "ignored", Pinned: true})
 	assert.Empty(t, evCh)
+}
+
+func TestRocketChatRedactMessageLogs(t *testing.T) {
+	const secretErr = "rocketchat-confidential-search-failure"
+
+	r, _, _ := newTestBridge(t, "RedactMessageLogs = true\n", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = w.Write([]byte(`{"success":false,"error":"` + secretErr + `"}`))
+	})
+
+	prevOut := logger.Logger.Out
+	prevLevel := logger.Logger.GetLevel()
+
+	var logBuf bytes.Buffer
+
+	logger.Logger.SetOutput(&logBuf)
+	logger.Logger.SetLevel(logrus.DebugLevel)
+	t.Cleanup(func() {
+		logger.Logger.SetOutput(prevOut)
+		logger.Logger.SetLevel(prevLevel)
+	})
+
+	_ = r.GetPosts(t.Context(), testGenRoomID, 10)
+	assert.NotContains(t, logBuf.String(), secretErr)
+	assert.Contains(t, logBuf.String(), "rocketchat: GetPosts "+testGenRoomID+": [redacted,")
+
+	logBuf.Reset()
+
+	r.cfg = loadTestConfig(t, "RedactMessageLogs = false\n")
+	_ = r.GetPosts(t.Context(), testGenRoomID, 10)
+	assert.Contains(t, logBuf.String(), secretErr)
 }

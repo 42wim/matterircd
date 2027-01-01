@@ -851,7 +851,7 @@ func (m *Mastodon) handleStreamError(err error, ctxDone, streamDone <-chan struc
 	log := getMastodonLogger()
 
 	if isMastodonAuthError(err) {
-		log.Errorf("mastodon stream authentication error: %v", err)
+		log.Errorf("mastodon stream authentication error: %v", m.redactErr(err))
 		m.authExpired.Store(true)
 		m.connected.Store(false)
 		m.notifyWsError(bridge.WrapAuthExpired(err))
@@ -880,7 +880,7 @@ func (m *Mastodon) handleStreamError(err error, ctxDone, streamDone <-chan struc
 	m.resetConnections()
 
 	wait := jitterBackoff(backoff)
-	log.Warnf("mastodon stream error (retrying in %s): %v", wait.Round(time.Millisecond), err)
+	log.Warnf("mastodon stream error (retrying in %s): %v", wait.Round(time.Millisecond), m.redactErr(err))
 
 	timer := time.NewTimer(wait)
 	defer timer.Stop()
@@ -994,10 +994,49 @@ func (m *Mastodon) sendPublicMessage(ghost *bridge.UserInfo, msg, channelID, msg
 	}
 }
 
+func (m *Mastodon) redactLogs() bool {
+	return m != nil && m.cfg.RedactMessageLogsEnabled()
+}
+
+func (m *Mastodon) redactErr(err error) error {
+	return config.RedactLogError(m.redactLogs(), err)
+}
+
+func formatRedactedMastodonEvent(event mastodon.Event) string {
+	switch ev := event.(type) {
+	case *mastodon.UpdateEvent:
+		if ev != nil && ev.Status != nil {
+			return fmt.Sprintf("type=update id=%s account=%s visibility=%s [redacted]", ev.Status.ID, ev.Status.Account.Acct, ev.Status.Visibility)
+		}
+	case *mastodon.UpdateEditEvent:
+		if ev != nil && ev.Status != nil {
+			return fmt.Sprintf("type=update_edit id=%s account=%s visibility=%s [redacted]", ev.Status.ID, ev.Status.Account.Acct, ev.Status.Visibility)
+		}
+	case *mastodon.NotificationEvent:
+		if ev != nil && ev.Notification != nil {
+			return fmt.Sprintf("type=notification kind=%s id=%s account=%s [redacted]", ev.Notification.Type, ev.Notification.ID, ev.Notification.Account.Acct)
+		}
+	case *mastodon.ConversationEvent:
+		if ev != nil && ev.Conversation != nil {
+			return fmt.Sprintf("type=conversation id=%s accounts=%d [redacted]", ev.Conversation.ID, len(ev.Conversation.Accounts))
+		}
+	case *mastodon.DeleteEvent:
+		if ev != nil {
+			return fmt.Sprintf("type=delete id=%s", ev.ID)
+		}
+	}
+
+	return fmt.Sprintf("type=%T [redacted]", event)
+}
+
 func (m *Mastodon) traceMastodonEvent(event mastodon.Event) {
 	log := getMastodonLogger()
 	if log.Logger.IsLevelEnabled(logrus.TraceLevel) && !m.isLogExcludedEvent(event) {
-		log.Tracef("handleMastodon %s", spew.Sdump(event))
+		if m.redactLogs() {
+			log.Tracef("handleMastodon %s", formatRedactedMastodonEvent(event))
+		} else {
+			log.Tracef("handleMastodon %s", spew.Sdump(event))
+		}
 	}
 }
 
@@ -1100,7 +1139,11 @@ func (m *Mastodon) handleMastodonNotification(event *mastodon.NotificationEvent)
 
 	log := getMastodonLogger()
 	if log.Logger.IsLevelEnabled(logrus.TraceLevel) && !m.isLogExcludedAccount(&event.Notification.Account) {
-		log.Tracef("handleMastodonNotification %s", spew.Sdump(event))
+		if m.redactLogs() {
+			log.Tracef("handleMastodonNotification %s", formatRedactedMastodonEvent(event))
+		} else {
+			log.Tracef("handleMastodonNotification %s", spew.Sdump(event))
+		}
 	}
 }
 
@@ -1201,15 +1244,28 @@ func (m *Mastodon) handleMastodonUpdateEdit(event *mastodon.UpdateEditEvent) {
 	m.handleMastodonStatus(event, event.Status, true)
 }
 
-func (m *Mastodon) handleMastodonStatus(event mastodon.Event, status *mastodon.Status, edited bool) {
+func (m *Mastodon) traceStatusEvent(event mastodon.Event, edited bool) {
 	log := getMastodonLogger()
-	if log.Logger.IsLevelEnabled(logrus.TraceLevel) && !m.isLogExcludedEvent(event) {
-		if edited {
-			log.Tracef("handleMastodonUpdateEdit %s", spew.Sdump(event))
-		} else {
-			log.Tracef("handleMastodonUpdate %s", spew.Sdump(event))
-		}
+	if !log.Logger.IsLevelEnabled(logrus.TraceLevel) || m.isLogExcludedEvent(event) {
+		return
 	}
+
+	label := "handleMastodonUpdate"
+	if edited {
+		label = "handleMastodonUpdateEdit"
+	}
+
+	if m.redactLogs() {
+		log.Tracef("%s %s", label, formatRedactedMastodonEvent(event))
+
+		return
+	}
+
+	log.Tracef("%s %s", label, spew.Sdump(event))
+}
+
+func (m *Mastodon) handleMastodonStatus(event mastodon.Event, status *mastodon.Status, edited bool) {
+	m.traceStatusEvent(event, edited)
 
 	useUnicode := m.cfg != nil && m.FormatterConfig().Unicode
 

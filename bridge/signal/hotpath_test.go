@@ -3,6 +3,7 @@
 package signal
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -22,6 +23,7 @@ import (
 	"github.com/42wim/matterircd/utils"
 	lru "github.com/hashicorp/golang-lru/v2"
 	"github.com/matterbridge/signalclient"
+	"github.com/sirupsen/logrus"
 	"github.com/spf13/pflag"
 	"github.com/stretchr/testify/assert"
 )
@@ -3061,4 +3063,67 @@ func TestSignalDeleteTombstoneGuardsAndSuppressedOwn(t *testing.T) {
 
 	assert.Empty(t, s.SearchPosts(t.Context(), "own remote"))
 	assert.Empty(t, s.SearchPosts(t.Context(), "own local"))
+}
+
+func TestSignalRedactMessageLogs(t *testing.T) {
+	const sampleErr = "signal cipher error: confidential-group-plaintext"
+
+	ourlog := initLogger(&config.RuntimeConfig{GlobalConfig: config.GlobalConfig{Debug: true}})
+	prevOut := ourlog.Out
+	prevLevel := ourlog.GetLevel()
+
+	var logBuf bytes.Buffer
+
+	ourlog.SetOutput(&logBuf)
+	ourlog.SetLevel(logrus.DebugLevel)
+	t.Cleanup(func() {
+		ourlog.SetOutput(prevOut)
+		ourlog.SetLevel(prevLevel)
+	})
+
+	cfgPath := filepath.Join(t.TempDir(), "matterircd.toml")
+
+	err := os.WriteFile(cfgPath, []byte("RedactMessageLogs = true\n"), 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cfgOn, err := config.Load(cfgPath, pflag.NewFlagSet("test-sig-redact-on", pflag.ContinueOnError))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Cleanup(cfgOn.Close)
+
+	s := &Signal{cfg: cfgOn}
+	s.handleDisconnected(errors.New(sampleErr))
+	s.dispatchClientMessage(&signalclient.Message{
+		Type:   signalclient.EventDecryptionError,
+		UserID: "aci-alice",
+		Err:    errors.New(sampleErr),
+	})
+
+	out := logBuf.String()
+	assert.NotContains(t, out, sampleErr)
+	assert.Contains(t, out, "Signal disconnected: [redacted,")
+	assert.Contains(t, out, "Signal decryption error from aci-alice: [redacted,")
+
+	logBuf.Reset()
+	cfgOn.Close()
+
+	err = os.WriteFile(cfgPath, []byte("RedactMessageLogs = false\n"), 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cfgOff, err := config.Load(cfgPath, pflag.NewFlagSet("test-sig-redact-off", pflag.ContinueOnError))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Cleanup(cfgOff.Close)
+
+	s.cfg = cfgOff
+	s.handleDisconnected(errors.New(sampleErr))
+	assert.Contains(t, logBuf.String(), sampleErr)
 }

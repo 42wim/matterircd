@@ -2,6 +2,7 @@ package config
 
 import (
 	"bytes"
+	"errors"
 	"flag"
 	"os"
 	"path/filepath"
@@ -911,6 +912,23 @@ func TestRedactLogPayloadHelpers(t *testing.T) {
 	assert.Equal(t, "[redacted, 0B]", RedactLogPayloadBytes(0))
 	assert.Equal(t, "[redacted, 0B]", RedactLogPayloadBytes(-5))
 	assert.Equal(t, "[redacted, 84B]", RedactLogPayloadBytes(84))
+	assert.Equal(t, "hello", RedactLogValue(false, "hello"))
+	assert.Equal(t, "[redacted, 5B]", RedactLogValue(true, "hello"))
+	assert.Empty(t, RedactLogValue(true, ""))
+
+	sampleErr := errors.New("secret backend error")
+	assert.Equal(t, sampleErr, RedactLogError(false, sampleErr))
+
+	nilRedacted := RedactLogError(true, nil)
+	if nilRedacted != nil {
+		t.Fatalf("expected nil error, got %v", nilRedacted)
+	}
+
+	assert.Equal(t, "[redacted, 20B]", RedactLogError(true, sampleErr).Error())
+	assert.Equal(t, "[redacted, 0B]", RedactLogError(true, errors.New("")).Error())
+
+	var nilCfg *Config
+	assert.False(t, nilCfg.RedactMessageLogsEnabled())
 }
 
 func TestRedactMessageLogsConfigReloadFlagEnvAndWarnings(t *testing.T) {
@@ -951,8 +969,9 @@ func TestRedactMessageLogsConfigReloadFlagEnvAndWarnings(t *testing.T) {
 	}
 
 	assert.True(t, cfg.Current().RedactMessageLogs)
+	assert.True(t, cfg.RedactMessageLogsEnabled())
 	assert.Contains(t, logBuf.String(), "level=warning")
-	assert.Contains(t, logBuf.String(), "only IRC wire and core mm-go-irckit logs are redacted")
+	assert.Contains(t, logBuf.String(), "covering IRC wire, core mm-go-irckit, bridge, and media logs")
 	assert.Contains(t, logBuf.String(), "mattermost (ClientLogLevel=debug)")
 	assert.NotContains(t, logBuf.String(), "slack")
 
@@ -967,10 +986,10 @@ func TestRedactMessageLogsConfigReloadFlagEnvAndWarnings(t *testing.T) {
 
 	assert.True(t, cfg.Current().RedactMessageLogs)
 	assert.Contains(t, logBuf.String(), "level=warning")
-	assert.Contains(t, logBuf.String(), "only IRC wire and core mm-go-irckit logs are redacted")
+	assert.Contains(t, logBuf.String(), "covering IRC wire, core mm-go-irckit, bridge, and media logs")
 	assert.NotContains(t, logBuf.String(), "verbose upstream client/API logging")
 
-	// Non-debug/non-trace still emits partial-coverage warning because bridge/media/SDK INFO+ logs are not redacted.
+	// Non-debug/non-trace still emits partial-coverage warning because upstream client/SDK/API logs are not redacted.
 	logBuf.Reset()
 	writeTestFile(t, cfgPath, "debug = false\ntrace = false\nRedactMessageLogs = true\n")
 
@@ -980,7 +999,7 @@ func TestRedactMessageLogsConfigReloadFlagEnvAndWarnings(t *testing.T) {
 	}
 
 	assert.True(t, cfg.Current().RedactMessageLogs)
-	assert.Contains(t, logBuf.String(), "only IRC wire and core mm-go-irckit logs are redacted")
+	assert.Contains(t, logBuf.String(), "covering IRC wire, core mm-go-irckit, bridge, and media logs")
 	assert.NotContains(t, logBuf.String(), "verbose upstream client/API logging")
 
 	// Explicit ClientAPILogLevel="warn" and implicit Profiling+Debug ("warn") both warn on API request logs.

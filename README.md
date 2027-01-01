@@ -41,6 +41,8 @@ Tested on FreeBSD / Linux / Windows
 
 Master branch of matterircd should always work against latest STABLE Mattermost release.
 
+TODO: Support for Telegram and Facebook Messenger.
+
 ## Features
 
 - support direct messages / private channels / edited messages / deleted messages / reactions
@@ -137,7 +139,7 @@ Usage of ./matterircd:
       --conf string            config file (default "matterircd.toml")
       --debug                  enable debug logging
       --profilingbind string   interface:port to bind the profiling server to. (default "127.0.0.1:6060")
-      --redact-logs            redact sensitive message content in IRC wire and core mm-go-irckit logs (bridge/media/SDK logs are not redacted)
+      --redact-logs            redact sensitive message content in matterircd IRC wire, core, bridge, and media logs (upstream client/SDK/API logs are not redacted)
       --tlsbind string         interface:port to bind to. (e.g 127.0.0.1:6697)
       --tlsdir string          directory to look for key.pem and cert.pem. (default ".")
       --version                show version

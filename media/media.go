@@ -15,6 +15,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/42wim/matterircd/bridge"
@@ -66,7 +67,8 @@ type ownerState struct {
 // Manager implements bridge.MediaRegistrar and serves registered attachments
 // over HTTP/HTTPS on demand with bounded LRU caching and TTL eviction.
 type Manager struct {
-	logger *logrus.Entry
+	logger     *logrus.Entry
+	redactLogs atomic.Bool
 
 	srvMu     sync.Mutex
 	srv       *http.Server
@@ -117,6 +119,16 @@ func NewManager(log *logrus.Entry) *Manager {
 		owners:        make(map[string]*ownerState),
 		dlSem:         make(chan struct{}, maxConcurrentDownloads),
 	}
+}
+
+// SetRedactMessageLogs controls whether attachment filenames and download error
+// details are redacted in media manager logs. Safe to call concurrently.
+func (m *Manager) SetRedactMessageLogs(redact bool) {
+	if m == nil {
+		return
+	}
+
+	m.redactLogs.Store(redact)
 }
 
 // Configure updates registry limits and enabled state without binding a new
@@ -737,7 +749,11 @@ func (m *Manager) runDownload(
 	defer func() {
 		if r := recover(); r != nil {
 			if m.logger != nil {
-				m.logger.Errorf("media: panic downloading attachment %q: %v", ce.safeName, r)
+				if m.redactLogs.Load() {
+					m.logger.Errorf("media: panic downloading attachment %s: %s", config.RedactLogPayload(ce.safeName), config.RedactLogPayload(fmt.Sprint(r)))
+				} else {
+					m.logger.Errorf("media: panic downloading attachment %q: %v", ce.safeName, r)
+				}
 			}
 
 			m.finishDownload(token, ce, inflight, nil, fmt.Errorf("download panic: %v", r))
@@ -769,6 +785,20 @@ func (m *Manager) runDownload(
 	m.finishDownload(token, ce, inflight, data, err)
 }
 
+func (m *Manager) logDownloadError(safeName string, err error) {
+	if m.logger == nil || errors.Is(err, context.Canceled) {
+		return
+	}
+
+	if m.redactLogs.Load() {
+		m.logger.WithError(config.RedactLogError(true, err)).Warnf("media: failed to download attachment %s", config.RedactLogPayload(safeName))
+
+		return
+	}
+
+	m.logger.WithError(err).Warnf("media: failed to download attachment %q", safeName)
+}
+
 func (m *Manager) finishDownload(token string, ce *cachedEntry, inflight *inFlightDownload, data []byte, err error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -798,9 +828,7 @@ func (m *Manager) finishDownload(token string, ce *cachedEntry, inflight *inFlig
 		}
 
 		inflight.err = err
-		if m.logger != nil && !errors.Is(err, context.Canceled) {
-			m.logger.WithError(err).Warnf("media: failed to download attachment %q", ce.safeName)
-		}
+		m.logDownloadError(ce.safeName, err)
 
 		return
 	}

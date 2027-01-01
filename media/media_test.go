@@ -25,6 +25,7 @@ import (
 
 	"github.com/42wim/matterircd/bridge"
 	"github.com/42wim/matterircd/config"
+	"github.com/sirupsen/logrus"
 	"github.com/stretchr/testify/assert"
 )
 
@@ -1378,4 +1379,105 @@ func TestManagerInFlightMaxSizeRaiseDoesNotPoisonOversizedHint(t *testing.T) {
 	assert.Equal(t, http.StatusOK, st2)
 	assert.Len(t, body, 250)
 	assert.Equal(t, int32(2), calls.Load())
+}
+
+type syncLogBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncLogBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	return b.buf.Write(p)
+}
+
+func (b *syncLogBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	return b.buf.String()
+}
+
+func (b *syncLogBuffer) Reset() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	b.buf.Reset()
+}
+
+func TestManagerRedactMessageLogs(t *testing.T) {
+	var logBuf syncLogBuffer
+
+	l := logrus.New()
+	l.SetOutput(&logBuf)
+	l.SetLevel(logrus.DebugLevel)
+
+	mgr := NewManager(logrus.NewEntry(l))
+	defer mgr.Stop()
+
+	ts := httptest.NewServer(mgr)
+	defer ts.Close()
+
+	mgr.Configure(config.MediaConfig{
+		Enabled: true,
+		BaseURL: ts.URL,
+		TTL:     time.Hour,
+		MaxSize: 1024,
+	})
+
+	_, failURL, ok := mgr.Register("test-redact-fail", bridge.MediaEntry{
+		Filename:    "secret-payroll.pdf",
+		ContentType: "application/pdf",
+		Download: func(_ context.Context) ([]byte, error) {
+			return nil, errors.New("upstream leaked body: confidential salary table")
+		},
+	})
+	if !ok {
+		t.Fatal("expected Register to succeed")
+	}
+
+	_, panicURL, ok := mgr.Register("test-redact-panic", bridge.MediaEntry{
+		Filename:    "secret-merger.docx",
+		ContentType: "application/octet-stream",
+		Download: func(_ context.Context) ([]byte, error) {
+			panic("secret panic payload: project-omega")
+		},
+	})
+	if !ok {
+		t.Fatal("expected Register to succeed")
+	}
+
+	// Enabled: filenames, error messages, and panic values are redacted.
+	mgr.SetRedactMessageLogs(true)
+
+	st, _, _ := doTestRequest(t, http.MethodGet, failURL, nil)
+	assert.Equal(t, http.StatusBadGateway, st)
+
+	failOut := logBuf.String()
+	assert.NotContains(t, failOut, "secret-payroll.pdf")
+	assert.NotContains(t, failOut, "confidential salary table")
+	assert.Contains(t, failOut, "[redacted,")
+
+	logBuf.Reset()
+
+	st, _, _ = doTestRequest(t, http.MethodGet, panicURL, nil)
+	assert.Equal(t, http.StatusBadGateway, st)
+
+	panicOut := logBuf.String()
+	assert.NotContains(t, panicOut, "secret-merger.docx")
+	assert.NotContains(t, panicOut, "project-omega")
+	assert.Contains(t, panicOut, "[redacted,")
+
+	// Live toggle back to false restores verbatim logging.
+	logBuf.Reset()
+	mgr.SetRedactMessageLogs(false)
+
+	st, _, _ = doTestRequest(t, http.MethodGet, failURL, nil)
+	assert.Equal(t, http.StatusBadGateway, st)
+
+	plainOut := logBuf.String()
+	assert.Contains(t, plainOut, "secret-payroll.pdf")
+	assert.Contains(t, plainOut, "confidential salary table")
 }

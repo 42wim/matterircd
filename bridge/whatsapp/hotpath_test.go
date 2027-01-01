@@ -1,6 +1,7 @@
 package whatsapp
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -18,6 +19,7 @@ import (
 	"github.com/42wim/matterircd/utils"
 	lru "github.com/hashicorp/golang-lru/v2"
 	"github.com/matterbridge/whatsappclient"
+	"github.com/sirupsen/logrus"
 	"github.com/spf13/pflag"
 	"github.com/stretchr/testify/assert"
 )
@@ -2925,4 +2927,59 @@ func TestWhatsAppDeleteTombstoneGuardsAndSuppressedOwn(t *testing.T) {
 
 	assert.Empty(t, w.SearchPosts(t.Context(), "own remote"))
 	assert.Empty(t, w.SearchPosts(t.Context(), "own local"))
+}
+
+func TestWhatsAppRedactMessageLogs(t *testing.T) {
+	const secretErr = "whatsapp stream error: confidential-dm-context"
+
+	ourlog := initLogger(&config.RuntimeConfig{GlobalConfig: config.GlobalConfig{Debug: true}})
+	prevOut := ourlog.Out
+	prevLevel := ourlog.GetLevel()
+
+	var logBuf bytes.Buffer
+
+	ourlog.SetOutput(&logBuf)
+	ourlog.SetLevel(logrus.DebugLevel)
+	t.Cleanup(func() {
+		ourlog.SetOutput(prevOut)
+		ourlog.SetLevel(prevLevel)
+	})
+
+	cfgPath := filepath.Join(t.TempDir(), "matterircd.toml")
+
+	err := os.WriteFile(cfgPath, []byte("RedactMessageLogs = true\n"), 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cfgOn, err := config.Load(cfgPath, pflag.NewFlagSet("test-wa-redact-on", pflag.ContinueOnError))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Cleanup(cfgOn.Close)
+
+	w := &WhatsApp{cfg: cfgOn}
+	w.handleDisconnected(errors.New(secretErr))
+	assert.NotContains(t, logBuf.String(), secretErr)
+	assert.Contains(t, logBuf.String(), "WhatsApp disconnected: [redacted,")
+
+	logBuf.Reset()
+	cfgOn.Close()
+
+	err = os.WriteFile(cfgPath, []byte("RedactMessageLogs = false\n"), 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cfgOff, err := config.Load(cfgPath, pflag.NewFlagSet("test-wa-redact-off", pflag.ContinueOnError))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Cleanup(cfgOff.Close)
+
+	w.cfg = cfgOff
+	w.handleDisconnected(errors.New(secretErr))
+	assert.Contains(t, logBuf.String(), secretErr)
 }

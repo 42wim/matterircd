@@ -1,6 +1,7 @@
 package msteams
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -20,6 +21,7 @@ import (
 	"github.com/42wim/matterircd/config"
 	lru "github.com/hashicorp/golang-lru/v2"
 	"github.com/matterbridge/msteamsclient"
+	"github.com/sirupsen/logrus"
 	"github.com/spf13/pflag"
 	"github.com/stretchr/testify/assert"
 )
@@ -3369,4 +3371,33 @@ func TestMSTeamsStartupAuthExpiredAtomicityAndStaleConnectedGuard(t *testing.T) 
 	if !errors.Is(wrappedDisc, bridge.ErrAuthExpired) {
 		t.Fatalf("expected bridge.ErrAuthExpired, got %v", wrappedDisc)
 	}
+}
+
+func TestMSTeamsRedactMessageLogs(t *testing.T) {
+	const sampleErr = "trouter frame error: confidential-teams-chat"
+
+	var logBuf bytes.Buffer
+
+	l := logrus.New()
+	l.SetOutput(&logBuf)
+	l.SetLevel(logrus.DebugLevel)
+
+	prevLogger := logger
+	logger = logrus.NewEntry(l)
+
+	t.Cleanup(func() { logger = prevLogger })
+
+	m := &MSTeams{
+		cfg: loadTestMSTeamsConfigWithTOML(t, "RedactMessageLogs = true\n"),
+	}
+
+	m.handleDisconnected(errors.New(sampleErr))
+	assert.NotContains(t, logBuf.String(), sampleErr)
+	assert.Contains(t, logBuf.String(), "Trouter disconnected: [redacted,")
+
+	logBuf.Reset()
+
+	m.cfg = loadTestMSTeamsConfigWithTOML(t, "RedactMessageLogs = false\n")
+	m.handleDisconnected(errors.New(sampleErr))
+	assert.Contains(t, logBuf.String(), sampleErr)
 }

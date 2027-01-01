@@ -73,7 +73,7 @@ func (s *Signal) dispatchClientMessage(msg *signalclient.Message) {
 			Data: &bridge.BannerChangeEvent{Text: "Signal session logged out; re-link with /msg signal link"},
 		})
 	case signalclient.EventDecryptionError:
-		logger.Warnf("Signal decryption error from %s: %v", msg.UserID, msg.Err)
+		logger.Warnf("Signal decryption error from %s: %v", msg.UserID, s.redactErr(msg.Err))
 	case signalclient.EventIdentityChange:
 		s.sendEvent(&bridge.Event{
 			Type: "banner_change",
@@ -105,7 +105,7 @@ func (s *Signal) handleDisconnected(err error) {
 	s.reconnectSyncNeeded.Store(true)
 	s.reconnectRefreshGroups.Store(true)
 
-	logger.Debugf("Signal disconnected: %v", err)
+	logger.Debugf("Signal disconnected: %v", s.redactErr(err))
 }
 
 func (s *Signal) sendEvent(ev *bridge.Event) {
