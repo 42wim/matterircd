@@ -4856,12 +4856,24 @@ func (m *Mattermost) formatMessageLogged(ctx context.Context, data *model.Post, 
 	var sbMsg strings.Builder
 	sbMsg.Grow(len(msg) + sbSuffix.Len() + 64)
 
+	actionSuffixApplied := false
+
 	switch {
 	case data.Type == "me":
 		if strings.TrimSpace(msg) != "" {
-			sbMsg.WriteString("\x01ACTION ")
-			sbMsg.WriteString(msg)
-			sbMsg.WriteString("\x01")
+			if hasPreview {
+				body := msg
+				if sbSuffix.Len() > 0 {
+					body = utils.AppendMessageSuffix(body, sbSuffix.String())
+					actionSuffixApplied = true
+				}
+
+				writePerLineCTCPAction(&sbMsg, body)
+			} else {
+				sbMsg.WriteString("\x01ACTION ")
+				sbMsg.WriteString(msg)
+				sbMsg.WriteString("\x01")
+			}
 		}
 	case data.Type == "slack_attachment":
 		if len(msg) > 0 {
@@ -4892,7 +4904,7 @@ func (m *Mattermost) formatMessageLogged(ctx context.Context, data *model.Post, 
 	// Strip them here so suffixes (like thread replies) stay on the same line.
 	finalBody := sbMsg.String()
 	trimmedBody := strings.TrimRight(finalBody, "\r\n")
-	hasSuffix := sbSuffix.Len() > 0
+	hasSuffix := sbSuffix.Len() > 0 && !actionSuffixApplied
 	hasAttachEnd := len(attachments) > 0 && data.Type != postTypeCustomMatterpoll && data.Type != "me"
 
 	if !hasSuffix && !hasAttachEnd && !hasPreview {
@@ -4932,6 +4944,21 @@ func (m *Mattermost) formatMessageLogged(ctx context.Context, data *model.Post, 
 	}
 
 	return sbMsg.String()
+}
+
+func writePerLineCTCPAction(b *strings.Builder, body string) {
+	for line := range strings.SplitSeq(body, "\n") {
+		if b.Len() > 0 {
+			b.WriteByte('\n')
+		}
+
+		line = strings.TrimSuffix(line, "\r")
+		if strings.TrimSpace(line) != "" {
+			b.WriteString("\x01ACTION ")
+			b.WriteString(line)
+			b.WriteString("\x01")
+		}
+	}
 }
 
 const (

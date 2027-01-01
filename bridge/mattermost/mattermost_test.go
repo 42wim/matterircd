@@ -1621,6 +1621,54 @@ func TestFormatMessageActionAndSuffixDelegation(t *testing.T) {
 	gotAttach := m.formatMessage(ctx, attachEdited, string(model.WebsocketEventPostEdited), logger)
 	assert.Contains(t, gotAttach, utils.AttachmentMarkerStart)
 	assert.True(t, strings.HasSuffix(gotAttach, " \x1d(edited)\x1d"+utils.AttachmentMarkerEnd), "unexpected attachment output: %q", gotAttach)
+
+	// Multiline /me with permalink preview wraps each action line individually so
+	// trailing preview lines never leave an unterminated CTCP ACTION or stray \x01.
+	previewMeta := &model.PostMetadata{
+		Embeds: []*model.PostEmbed{
+			{
+				Type: "permalink",
+				Data: map[string]any{
+					"post": map[string]any{
+						"message":    "original post",
+						"user_id":    "bob",
+						"channel_id": "#general",
+					},
+				},
+			},
+		},
+	}
+	multiActionPreview := &model.Post{
+		Id:       "a7",
+		RootId:   "root-1",
+		Type:     "me",
+		Message:  "check this out:\r\nhttps://mm.example.com/team/pl/xyz\r\n",
+		EditAt:   1000,
+		UpdateAt: 2000,
+		Metadata: previewMeta,
+	}
+	gotPreview := m.formatMessage(ctx, multiActionPreview, string(model.WebsocketEventPostEdited), logger)
+	assert.Equal(
+		t,
+		"\x01ACTION check this out:\x01\n"+
+			"\x01ACTION https://mm.example.com/team/pl/xyz (re @alice: root) \x1d(edited)\x1d\x01\n"+
+			"| \x02@bob\x02 wrote in \x1d#general\x1d:\n"+
+			"| original post",
+		gotPreview,
+	)
+
+	// Empty deleted /me with permalink preview still strips leading space on the deleted suffix.
+	emptyActionPreview := &model.Post{
+		Id:       "a8",
+		Type:     "me",
+		Message:  "",
+		Metadata: previewMeta,
+	}
+	assert.Equal(
+		t,
+		"\x1d(deleted)\x1d\n| \x02@bob\x02 wrote in \x1d#general\x1d:\n| original post",
+		m.formatMessage(ctx, emptyActionPreview, string(model.WebsocketEventPostDeleted), logger),
+	)
 }
 
 func TestHandleWsActionChannelUpdatedPreservesTeamPrefix(t *testing.T) {
