@@ -44,6 +44,40 @@ func WrapAuthExpired(err error) error {
 	return authExpiredError{err: err}
 }
 
+// ErrRoutineReconnect indicates an expected server- or TTL-initiated socket
+// recycle rather than an unexpected network or server failure.
+var ErrRoutineReconnect = errors.New("routine connection recycle")
+
+type routineReconnectError struct {
+	err error
+}
+
+func (e routineReconnectError) Error() string {
+	if e.err != nil {
+		return e.err.Error()
+	}
+
+	return ErrRoutineReconnect.Error()
+}
+
+func (e routineReconnectError) Unwrap() []error {
+	if e.err == nil {
+		return []error{ErrRoutineReconnect}
+	}
+
+	return []error{ErrRoutineReconnect, e.err}
+}
+
+// WrapRoutineReconnect tags err with ErrRoutineReconnect while preserving its
+// message and unwrap chain.
+func WrapRoutineReconnect(err error) error {
+	if errors.Is(err, ErrRoutineReconnect) {
+		return err
+	}
+
+	return routineReconnectError{err: err}
+}
+
 type Bridger interface { //nolint:interfacebloat
 	Invite(ctx context.Context, channelID, username string) error
 	Join(ctx context.Context, channelName string) (string, string, error)

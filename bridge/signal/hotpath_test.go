@@ -19,6 +19,7 @@ import (
 
 	"github.com/42wim/matterircd/bridge"
 	"github.com/42wim/matterircd/config"
+	"github.com/42wim/matterircd/utils"
 	lru "github.com/hashicorp/golang-lru/v2"
 	"github.com/matterbridge/signalclient"
 	"github.com/spf13/pflag"
@@ -1925,8 +1926,17 @@ func TestSignalDeleteForMeOfSessionSentMessageNotDropped(t *testing.T) {
 	assert.True(t, ok)
 	assert.Equal(t, eventPostDeleted, cm.Event)
 	assert.Equal(t, msgID, cm.MessageID)
-	assert.Contains(t, cm.Text, "(message deleted)")
+	assert.Equal(t, "hello \x1d(deleted)\x1d", cm.Text)
 	assert.Empty(t, s.GetLastSentMsgs())
+
+	histEvs := s.history.getRecent("grp-1", 10)
+	if assert.Len(t, histEvs, 1) {
+		histCM, ok := histEvs[0].Data.(*bridge.ChannelMessageEvent)
+		assert.True(t, ok)
+		assert.Equal(t, "\x1d(deleted)\x1d", histCM.Text)
+	}
+
+	assert.Empty(t, s.SearchPosts(t.Context(), "hello"))
 
 	_, resolved := s.resolvePostMeta("grp-1", msgID)
 	assert.False(t, resolved)
@@ -2644,4 +2654,411 @@ func TestSignalGroupSlugCollidingWithUsernameNotClassifiedAsDM(t *testing.T) {
 	_, peer, ok := s.GetDMUserIDs(bobACI)
 	assert.True(t, ok)
 	assert.Equal(t, bobACI, peer)
+}
+
+func TestSignalDeleteSummaryAndHistoryTombstone(t *testing.T) {
+	initLogger(&config.RuntimeConfig{})
+
+	for _, tc := range []struct {
+		name      string
+		unicode   bool
+		tombstone string
+		suffix    string
+	}{
+		{name: "unicode enabled", unicode: true, tombstone: "\x1d(🗑️deleted)\x1d", suffix: " \x1d(🗑️deleted)\x1d"},
+		{name: "unicode disabled", unicode: false, tombstone: "\x1d(deleted)\x1d", suffix: " \x1d(deleted)\x1d"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfgPath := filepath.Join(t.TempDir(), "matterircd.toml")
+			tomlCfg := fmt.Sprintf("[signal]\nUnicode = %t\nShortenRepliesTo = 20\nDisableDefaultMentions = true\n", tc.unicode)
+
+			err := os.WriteFile(cfgPath, []byte(tomlCfg), 0o600)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			cfg, err := config.Load(cfgPath, pflag.NewFlagSet("test-sig-del", pflag.ContinueOnError))
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			sc := signalclient.New(signalclient.Credentials{})
+			sc.User = &signalclient.User{ACI: "aci-me", ProfileName: "Me", Me: true}
+			sc.CacheUser(sc.User)
+			sc.CacheUser(&signalclient.User{ACI: "aci-alice", Username: "alice", ProfileName: "Alice"})
+			sc.CacheGroup(&signalclient.Group{ID: "grp-del", Title: "Ops", Members: []string{"aci-me", "aci-alice"}})
+
+			evCh := make(chan *bridge.Event, 16)
+			metaCache, _ := lru.New[string, msgMeta](64)
+			lastSent, _ := lru.New[string, lastSentEntry](64)
+
+			s := &Signal{
+				sc:               sc,
+				cfg:              cfg,
+				ctx:              t.Context(),
+				eventChan:        evCh,
+				history:          newHistoryStore(50),
+				msgMetaCache:     metaCache,
+				msgLastSentCache: lastSent,
+				chanByID:         make(map[string]string),
+				idByChan:         make(map[string]string),
+				nickByACI:        make(map[string]string),
+				aciByNick:        make(map[string]string),
+				realByACI:        make(map[string]string),
+				fallbackNicks:    make(map[string]string),
+			}
+			s.rebuildNames()
+
+			origTS := uint64(time.Now().Add(-10 * time.Second).UnixMilli()) //nolint:gosec // Positive Unix millisecond timestamp.
+
+			// 1. Inbound post -> edit -> delete recovers latest edited text without double suffix,
+			// while historyStore keeps only the clean tombstone and clears searchable text.
+			s.emitChatPost(&signalclient.ChatMessage{
+				Timestamp: origTS,
+				ConvID:    "grp-del",
+				IsGroup:   true,
+				SenderACI: "aci-alice",
+				Text:      "draft secret",
+			}, "posted", false)
+			s.emitChatPost(&signalclient.ChatMessage{
+				Timestamp:       origTS + 100,
+				TargetTimestamp: origTS,
+				ConvID:          "grp-del",
+				IsGroup:         true,
+				SenderACI:       "aci-alice",
+				Text:            "final @all secret",
+			}, eventPostEdited, false)
+
+			_ = drainSignalEvents(evCh)
+
+			s.handlePostDeleted(&signalclient.Message{
+				Type: signalclient.EventPostDeleted,
+				Post: &signalclient.ChatMessage{
+					Timestamp:       origTS + 200,
+					TargetTimestamp: origTS,
+					ConvID:          "grp-del",
+					IsGroup:         true,
+					SenderACI:       "aci-alice",
+				},
+			})
+
+			evs := drainSignalEvents(evCh)
+			if assert.Len(t, evs, 1) {
+				cm, ok := evs[0].Data.(*bridge.ChannelMessageEvent)
+				assert.True(t, ok)
+				assert.Equal(t, eventPostDeleted, cm.Event)
+				assert.Equal(t, "final "+utils.SanitizeDefaultMentions("@all", tc.unicode)+" secret"+tc.suffix, cm.Text)
+			}
+
+			hist := s.GetPosts(t.Context(), "grp-del", 10)
+			if assert.Len(t, hist, 1) {
+				cm, ok := hist[0].Data.(*bridge.ChannelMessageEvent)
+				assert.True(t, ok)
+				assert.Equal(t, tc.tombstone, cm.Text)
+			}
+
+			assert.Empty(t, s.SearchPosts(t.Context(), "secret"))
+			assert.Empty(t, s.SearchPosts(t.Context(), "deleted"))
+
+			// 2. Duplicate delete on already-deleted message emits clean tombstone (no double suffix).
+			s.handlePostDeleted(&signalclient.Message{
+				Type: signalclient.EventPostDeleted,
+				Post: &signalclient.ChatMessage{
+					Timestamp:       origTS + 300,
+					TargetTimestamp: origTS,
+					ConvID:          "grp-del",
+					IsGroup:         true,
+					SenderACI:       "aci-alice",
+				},
+			})
+
+			evs = drainSignalEvents(evCh)
+			if assert.Len(t, evs, 1) {
+				cm, ok := evs[0].Data.(*bridge.ChannelMessageEvent)
+				assert.True(t, ok)
+				assert.Equal(t, tc.tombstone, cm.Text)
+			}
+
+			// 3. Uncached and expired disappearing messages emit clean tombstone without leaking expired text.
+			expTS := origTS + 400
+			expID := encodeSignalID("grp-del", "aci-alice", expTS)
+			s.history.convs["grp-del"].entries = append(s.history.convs["grp-del"].entries, historyEntry{
+				event:     &bridge.Event{Type: eventChannelMessage, Data: &bridge.ChannelMessageEvent{Text: "expired secret"}},
+				msgID:     expID,
+				text:      "expired secret",
+				authorACI: "aci-alice",
+				timestamp: expTS,
+				createAt:  int64(expTS), //nolint:gosec // Positive Unix millisecond timestamp.
+				expiresAt: time.Now().Add(-time.Second),
+			})
+
+			for _, targetTS := range []uint64{origTS + 999, expTS} {
+				s.handlePostDeleted(&signalclient.Message{
+					Type: signalclient.EventPostDeleted,
+					Post: &signalclient.ChatMessage{
+						Timestamp:       origTS + 500,
+						TargetTimestamp: targetTS,
+						ConvID:          "grp-del",
+						IsGroup:         true,
+						SenderACI:       "aci-alice",
+					},
+				})
+
+				evs = drainSignalEvents(evCh)
+				if assert.Len(t, evs, 1) {
+					cm, ok := evs[0].Data.(*bridge.ChannelMessageEvent)
+					assert.True(t, ok)
+					assert.Equal(t, tc.tombstone, cm.Text)
+				}
+			}
+
+			// 4. Local delete of outbound /me CTCP ACTION unwraps cleanly for live summary and tombstones history.
+			meTS := origTS + 600
+			sentID := s.recordSentMessage("grp-del", true, meTS, "\x01ACTION waves hello\x01", "")
+			s.updateLocalHistory(msgMeta{
+				convID:    "grp-del",
+				timestamp: meTS,
+				authorACI: "aci-me",
+				isGroup:   true,
+			}, "", eventPostDeleted)
+
+			evs = drainSignalEvents(evCh)
+			if assert.Len(t, evs, 1) {
+				cm, ok := evs[0].Data.(*bridge.ChannelMessageEvent)
+				assert.True(t, ok)
+				assert.Equal(t, "waves hello"+tc.suffix, cm.Text)
+			}
+
+			entry, found := s.history.get("grp-del", sentID)
+			assert.True(t, found)
+			assert.True(t, entry.deleted)
+			assert.Empty(t, entry.text)
+
+			entryCM, ok := entry.event.Data.(*bridge.ChannelMessageEvent)
+			assert.True(t, ok)
+			assert.Equal(t, tc.tombstone, entryCM.Text)
+
+			// 5. Long message delete summary honors ShortenRepliesTo while historyStore keeps tombstone.
+			longTS := origTS + 700
+			s.emitChatPost(&signalclient.ChatMessage{
+				Timestamp: longTS,
+				ConvID:    "grp-del",
+				IsGroup:   true,
+				SenderACI: "aci-alice",
+				Text:      "this message is definitely longer than twenty characters",
+			}, "posted", false)
+
+			_ = drainSignalEvents(evCh)
+
+			s.handlePostDeleted(&signalclient.Message{
+				Type: signalclient.EventPostDeleted,
+				Post: &signalclient.ChatMessage{
+					Timestamp:       longTS + 100,
+					TargetTimestamp: longTS,
+					ConvID:          "grp-del",
+					IsGroup:         true,
+					SenderACI:       "aci-alice",
+				},
+			})
+
+			evs = drainSignalEvents(evCh)
+			if assert.Len(t, evs, 1) {
+				cm, ok := evs[0].Data.(*bridge.ChannelMessageEvent)
+				assert.True(t, ok)
+				assert.True(t, strings.HasSuffix(cm.Text, tc.suffix))
+				assert.NotContains(t, cm.Text, "characters")
+			}
+		})
+	}
+}
+
+func TestSignalDeleteTombstoneGuardsAndSuppressedOwn(t *testing.T) {
+	initLogger(&config.RuntimeConfig{})
+
+	cfgPath := filepath.Join(t.TempDir(), "matterircd.toml")
+
+	err := os.WriteFile(cfgPath, []byte("[signal]\nUnicode = true\n"), 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := config.Load(cfgPath, pflag.NewFlagSet("test-sig-del-guards", pflag.ContinueOnError))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	sc := signalclient.New(signalclient.Credentials{})
+	sc.User = &signalclient.User{ACI: "aci-me", ProfileName: "Me", Me: true}
+	sc.CacheUser(sc.User)
+	sc.CacheUser(&signalclient.User{ACI: "aci-alice", Username: "alice", ProfileName: "Alice"})
+	sc.CacheGroup(&signalclient.Group{ID: "grp-del-guards", Title: "Ops", Members: []string{"aci-me", "aci-alice"}})
+
+	evCh := make(chan *bridge.Event, 16)
+	metaCache, _ := lru.New[string, msgMeta](64)
+	lastSent, _ := lru.New[string, lastSentEntry](64)
+
+	s := &Signal{
+		sc:               sc,
+		cfg:              cfg,
+		ctx:              t.Context(),
+		eventChan:        evCh,
+		history:          newHistoryStore(50),
+		msgMetaCache:     metaCache,
+		msgLastSentCache: lastSent,
+		chanByID:         make(map[string]string),
+		idByChan:         make(map[string]string),
+		nickByACI:        make(map[string]string),
+		aciByNick:        make(map[string]string),
+		realByACI:        make(map[string]string),
+		fallbackNicks:    make(map[string]string),
+	}
+	s.rebuildNames()
+
+	const (
+		convID    = "grp-del-guards"
+		tombstone = "\x1d(🗑️deleted)\x1d"
+		suffix    = " \x1d(🗑️deleted)\x1d"
+	)
+
+	origTS := uint64(time.Now().Add(-10 * time.Second).UnixMilli()) //nolint:gosec // Positive Unix millisecond timestamp.
+
+	// 1. Out-of-order edit after delete must not overwrite the deleted tombstone in historyStore.
+	delTargetID := encodeSignalID(convID, "aci-alice", origTS)
+	s.emitChatPost(&signalclient.ChatMessage{
+		Timestamp: origTS,
+		ConvID:    convID,
+		IsGroup:   true,
+		SenderACI: "aci-alice",
+		Text:      "initial secret",
+	}, "posted", false)
+	s.handlePostDeleted(&signalclient.Message{
+		Type: signalclient.EventPostDeleted,
+		Post: &signalclient.ChatMessage{
+			Timestamp:       origTS + 100,
+			TargetTimestamp: origTS,
+			ConvID:          convID,
+			IsGroup:         true,
+			SenderACI:       "aci-alice",
+		},
+	})
+	s.emitChatPost(&signalclient.ChatMessage{
+		Timestamp:       origTS + 200,
+		TargetTimestamp: origTS,
+		ConvID:          convID,
+		IsGroup:         true,
+		SenderACI:       "aci-alice",
+		Text:            "resurrected secret",
+	}, eventPostEdited, false)
+
+	_ = drainSignalEvents(evCh)
+
+	lateEntry, found := s.history.get(convID, delTargetID)
+	assert.True(t, found)
+	assert.True(t, lateEntry.deleted)
+	assert.Empty(t, lateEntry.text)
+
+	lateCM, ok := lateEntry.event.Data.(*bridge.ChannelMessageEvent)
+	assert.True(t, ok)
+	assert.Equal(t, tombstone, lateCM.Text)
+	assert.Empty(t, s.SearchPosts(t.Context(), "resurrected"))
+
+	// 2. Attachment-only message delete shows attachment metadata live while tombstoning history.
+	attTS := origTS + 300
+	attID := encodeSignalID(convID, "aci-alice", attTS)
+	s.emitChatPost(&signalclient.ChatMessage{
+		Timestamp: attTS,
+		ConvID:    convID,
+		IsGroup:   true,
+		SenderACI: "aci-alice",
+		Attachments: []signalclient.Attachment{{
+			Filename:    "spec.pdf",
+			ContentType: "application/pdf",
+			Size:        2048,
+		}},
+	}, "posted", false)
+
+	_ = drainSignalEvents(evCh)
+
+	s.handlePostDeleted(&signalclient.Message{
+		Type: signalclient.EventPostDeleted,
+		Post: &signalclient.ChatMessage{
+			Timestamp:       attTS + 100,
+			TargetTimestamp: attTS,
+			ConvID:          convID,
+			IsGroup:         true,
+			SenderACI:       "aci-alice",
+		},
+	})
+
+	evs := drainSignalEvents(evCh)
+	if assert.Len(t, evs, 1) {
+		cm, ok := evs[0].Data.(*bridge.ChannelMessageEvent)
+		assert.True(t, ok)
+		assert.Contains(t, cm.Text, "spec.pdf")
+		assert.True(t, strings.HasSuffix(cm.Text, suffix))
+	}
+
+	attEntry, found := s.history.get(convID, attID)
+	assert.True(t, found)
+	assert.True(t, attEntry.deleted)
+	assert.Empty(t, attEntry.text)
+
+	attCM, ok := attEntry.event.Data.(*bridge.ChannelMessageEvent)
+	assert.True(t, ok)
+	assert.Equal(t, tombstone, attCM.Text)
+	assert.Empty(t, attCM.Files)
+	assert.Empty(t, s.SearchPosts(t.Context(), "spec.pdf"))
+
+	// 3. DisableShowOwnModified suppresses live own remote/local deletes while tombstoning historyStore.
+	supPath := filepath.Join(t.TempDir(), "sup.toml")
+
+	err = os.WriteFile(supPath, []byte("[signal]\nUnicode = true\nDisableShowOwnModified = true\n"), 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	supCfg, err := config.Load(supPath, pflag.NewFlagSet("test-sig-sup", pflag.ContinueOnError))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	s.cfg = supCfg
+
+	ownRemTS := origTS + 500
+	ownRemID := s.recordSentMessage(convID, true, ownRemTS, "own remote secret", "")
+	s.handlePostDeleted(&signalclient.Message{
+		Type: signalclient.EventPostDeleted,
+		Post: &signalclient.ChatMessage{
+			Timestamp:       ownRemTS + 100,
+			TargetTimestamp: ownRemTS,
+			ConvID:          convID,
+			IsGroup:         true,
+			SenderACI:       "aci-me",
+		},
+	})
+
+	ownLocTS := origTS + 700
+	ownLocID := s.recordSentMessage(convID, true, ownLocTS, "own local secret", "")
+	s.updateLocalHistory(msgMeta{
+		convID:    convID,
+		timestamp: ownLocTS,
+		authorACI: "aci-me",
+		isGroup:   true,
+	}, "", eventPostDeleted)
+
+	assert.Empty(t, drainSignalEvents(evCh))
+
+	for _, id := range []string{ownRemID, ownLocID} {
+		e, ok := s.history.get(convID, id)
+		assert.True(t, ok)
+		assert.True(t, e.deleted)
+		assert.Empty(t, e.text)
+
+		cm, ok := e.event.Data.(*bridge.ChannelMessageEvent)
+		assert.True(t, ok)
+		assert.Equal(t, tombstone, cm.Text)
+	}
+
+	assert.Empty(t, s.SearchPosts(t.Context(), "own remote"))
+	assert.Empty(t, s.SearchPosts(t.Context(), "own local"))
 }

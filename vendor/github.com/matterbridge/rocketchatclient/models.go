@@ -291,6 +291,9 @@ type Message struct {
 	UpdatedAt   Timestamp              `json:"_updatedAt"`
 	EditedAt    *Timestamp             `json:"editedAt"`
 	EditedBy    *UserRef               `json:"editedBy"`
+	Pinned      bool                   `json:"pinned"`
+	PinnedAt    *Timestamp             `json:"pinnedAt"`
+	PinnedBy    *UserRef               `json:"pinnedBy"`
 	ThreadID    string                 `json:"tmid"`
 	ThreadShow  bool                   `json:"tshow"`
 	ThreadCount int                    `json:"tcount,omitempty"`

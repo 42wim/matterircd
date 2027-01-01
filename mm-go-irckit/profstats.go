@@ -73,6 +73,7 @@ type BridgeStatsSnapshot struct {
 	IRCCommandsIn       int64               `json:"irc_commands_in"`
 	IRCPrivmsgsIn       int64               `json:"irc_privmsgs_in"`
 	Reconnects          int64               `json:"reconnects"`
+	RoutineReconnects   int64               `json:"routine_reconnects,omitempty"`
 	ReconnectDownMs     int64               `json:"reconnect_down_ms,omitempty"`
 	LastReconnect       *time.Time          `json:"last_reconnect,omitempty"`
 	LastReconnectDownMs int64               `json:"last_reconnect_down_ms,omitempty"`
@@ -148,6 +149,7 @@ type protocolCounters struct {
 	ircPrivmsgsIn atomic.Int64
 
 	reconnects            atomic.Int64
+	routineReconnects     atomic.Int64
 	reconnectDownMs       atomic.Int64
 	lastReconnectUnixNano atomic.Int64
 	lastReconnectDownMs   atomic.Int64
@@ -545,7 +547,7 @@ func (u *User) recordChannelSync(br bridge.Bridger, stats *syncStats, duration t
 	ps.syncMu.Unlock()
 }
 
-func (u *User) recordBridgeReconnect(ts time.Time, downtime time.Duration) {
+func (u *User) recordBridgeReconnect(ts time.Time, downtime time.Duration, routine bool) {
 	ps := u.protoStatsFor(u.currentBridge())
 	if ps == nil {
 		return
@@ -554,6 +556,11 @@ func (u *User) recordBridgeReconnect(ts time.Time, downtime time.Duration) {
 	downMs := max(downtime, 0).Milliseconds()
 
 	ps.reconnects.Add(1)
+
+	if routine {
+		ps.routineReconnects.Add(1)
+	}
+
 	ps.lastReconnectUnixNano.Store(ts.UnixNano())
 	ps.lastReconnectDownMs.Store(downMs)
 
@@ -733,6 +740,7 @@ func snapshotBridgeCounters() map[string]BridgeStatsSnapshot {
 			IRCCommandsIn:       pc.ircCommandsIn.Load(),
 			IRCPrivmsgsIn:       pc.ircPrivmsgsIn.Load(),
 			Reconnects:          pc.reconnects.Load(),
+			RoutineReconnects:   pc.routineReconnects.Load(),
 			ReconnectDownMs:     pc.reconnectDownMs.Load(),
 			LastReconnectDownMs: pc.lastReconnectDownMs.Load(),
 		}
@@ -977,6 +985,10 @@ func formatReconnectDelta(prevB, curB BridgeStatsSnapshot, dReconn int64) string
 	}
 
 	var details []string
+
+	if dRoutine := deltaInt64(curB.RoutineReconnects, prevB.RoutineReconnects); dRoutine > 0 {
+		details = append(details, fmt.Sprintf("routine=%d", dRoutine))
+	}
 
 	dDownMs := deltaInt64(curB.ReconnectDownMs, prevB.ReconnectDownMs)
 	if dDownMs == 0 && curB.ReconnectDownMs == 0 && curB.LastReconnectDownMs > 0 {

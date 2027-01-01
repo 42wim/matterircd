@@ -2507,6 +2507,25 @@ func TestMSTeamsStage9aLifecycleAuthExpiredConnectDedupAndLogoutPurge(t *testing
 	m2.handleWsDisconnect(errors.New("transient drop"), nil)
 	assert.False(t, m2.Connected())
 
+	// Routine Trouter recycle wraps into bridge.ErrRoutineReconnect while ordinary errors do not.
+	var routineGot, normalGot error
+
+	m2.handleWsDisconnect(fmt.Errorf("%w: trouter session TTL expired", msteamsclient.ErrRoutineReconnect), func(err error) {
+		routineGot = err
+	})
+
+	if !errors.Is(routineGot, bridge.ErrRoutineReconnect) || !errors.Is(routineGot, msteamsclient.ErrRoutineReconnect) {
+		t.Fatalf("expected bridge.ErrRoutineReconnect wrapping msteamsclient.ErrRoutineReconnect, got %v", routineGot)
+	}
+
+	m2.handleWsDisconnect(errors.New("read timeout"), func(err error) {
+		normalGot = err
+	})
+
+	if errors.Is(normalGot, bridge.ErrRoutineReconnect) {
+		t.Fatalf("expected non-routine error, got %v", normalGot)
+	}
+
 	m2.handleWsConnect(func() { wsConnectInvokes.Add(1) })
 	assert.Equal(t, int32(2), wsConnectInvokes.Load())
 	assert.True(t, m2.Connected())

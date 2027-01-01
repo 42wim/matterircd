@@ -1577,6 +1577,14 @@ func (c *Client) seedMessageUsers(msg *Message) {
 
 	c.cache.seedUserRef(msg.User)
 
+	if msg.EditedBy != nil {
+		c.cache.seedUserRef(*msg.EditedBy)
+	}
+
+	if msg.PinnedBy != nil {
+		c.cache.seedUserRef(*msg.PinnedBy)
+	}
+
 	for i := range msg.Mentions {
 		c.cache.seedUserRef(msg.Mentions[i])
 	}

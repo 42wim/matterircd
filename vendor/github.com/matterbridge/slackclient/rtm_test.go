@@ -370,8 +370,8 @@ func TestSlackRTMEventsWsPingTypingAndGoodbye(t *testing.T) {
 	}
 
 	disc := waitForRTMEvent[*slack.DisconnectedEvent](t, rtm.incomingEvents, 2*time.Second)
-	if disc.Intentional || !errors.Is(disc.Cause, slack.ErrRTMGoodbye) {
-		t.Fatalf("expected ErrRTMGoodbye, got intentional=%v cause=%v", disc.Intentional, disc.Cause)
+	if disc.Intentional || !errors.Is(disc.Cause, slack.ErrRTMGoodbye) || !errors.Is(disc.Cause, ErrRoutineReconnect) {
+		t.Fatalf("expected ErrRoutineReconnect wrapping ErrRTMGoodbye, got intentional=%v cause=%v", disc.Intentional, disc.Cause)
 	}
 
 	conn2 := waitForRTMEvent[*slack.ConnectedEvent](t, rtm.incomingEvents, 2*time.Second)
@@ -581,4 +581,94 @@ func TestSlackRTMWritePingErrorAndErrorEvents(t *testing.T) {
 
 	_ = rtm.writeOutgoing(t.Context(), conn, &slack.OutgoingMessage{Type: "typing", Channel: "C1"})
 	_ = waitForRTMEvent[*slack.OutgoingErrorEvent](t, rtm.incomingEvents, time.Second)
+}
+
+func TestSlackRTMRoutineWSCloseClassification(t *testing.T) {
+	for _, code := range []int{websocket.CloseGoingAway, websocket.CloseServiceRestart} {
+		wsURL, _ := newTestWSServer(t, func(conn *websocket.Conn, idx int) {
+			if idx == 1 {
+				_ = conn.WriteControl(
+					websocket.CloseMessage,
+					websocket.FormatCloseMessage(code, "server recycle"),
+					time.Now().Add(time.Second),
+				)
+
+				return
+			}
+
+			respondToPings(conn)
+		})
+
+		rtm := newTestRTM(wsURL, nil)
+		rtm.pingInterval = time.Hour
+		rtm.deadmanTimeout = time.Hour
+
+		go rtm.run()
+
+		t.Cleanup(func() { _ = rtm.disconnect(2 * time.Second) })
+
+		waitForRTMEvent[*slack.ConnectedEvent](t, rtm.incomingEvents, 2*time.Second)
+
+		disc := waitForRTMEvent[*slack.DisconnectedEvent](t, rtm.incomingEvents, 2*time.Second)
+		if disc.Intentional || !errors.Is(disc.Cause, ErrRoutineReconnect) {
+			t.Fatalf("close code %d: expected ErrRoutineReconnect, got intentional=%v cause=%v", code, disc.Intentional, disc.Cause)
+		}
+
+		closeErr, ok := errors.AsType[*websocket.CloseError](disc.Cause)
+		if !ok || closeErr.Code != code {
+			t.Fatalf("close code %d: expected wrapped *websocket.CloseError, got %v", code, disc.Cause)
+		}
+
+		_ = rtm.disconnect(2 * time.Second)
+	}
+}
+
+func TestSlackRTMNonRoutineDisconnectClassification(t *testing.T) {
+	// Abrupt drops, deadman timeouts, and suspend/resume forced reconnects must not be marked routine.
+	if errors.Is(wrapRoutineDisconnectCause(slack.ErrRTMDeadman), ErrRoutineReconnect) {
+		t.Fatal("ErrRTMDeadman must not be classified as ErrRoutineReconnect")
+	}
+
+	if errors.Is(wrapRoutineDisconnectCause(errSuspendResume), ErrRoutineReconnect) {
+		t.Fatal("errSuspendResume must not be classified as ErrRoutineReconnect")
+	}
+
+	abruptClose := &websocket.CloseError{Code: websocket.CloseAbnormalClosure, Text: "unexpected EOF"}
+	if errors.Is(wrapRoutineDisconnectCause(abruptClose), ErrRoutineReconnect) {
+		t.Fatal("CloseAbnormalClosure must not be classified as ErrRoutineReconnect")
+	}
+
+	if wrapRoutineDisconnectCause(nil) != nil {
+		t.Fatal("expected nil cause to remain nil")
+	}
+
+	// Forced reconnect override (e.g. suspend/resume) must not be wrapped as routine.
+	wsURL, _ := newTestWSServer(t, func(conn *websocket.Conn, idx int) {
+		if idx == 1 {
+			drainReadUntilClose(conn)
+
+			return
+		}
+
+		respondToPings(conn)
+	})
+
+	rtm := newTestRTM(wsURL, nil)
+	rtm.pingInterval = time.Hour
+	rtm.deadmanTimeout = time.Hour
+
+	go rtm.run()
+
+	t.Cleanup(func() { _ = rtm.disconnect(2 * time.Second) })
+
+	waitForRTMEvent[*slack.ConnectedEvent](t, rtm.incomingEvents, 2*time.Second)
+
+	if !rtm.forceReconnect(errSuspendResume, nil) {
+		t.Fatal("expected forceReconnect to close active connection")
+	}
+
+	disc := waitForRTMEvent[*slack.DisconnectedEvent](t, rtm.incomingEvents, 2*time.Second)
+	if disc.Intentional || !errors.Is(disc.Cause, errSuspendResume) || errors.Is(disc.Cause, ErrRoutineReconnect) {
+		t.Fatalf("expected non-routine errSuspendResume, got intentional=%v cause=%v", disc.Intentional, disc.Cause)
+	}
 }

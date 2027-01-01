@@ -679,11 +679,10 @@ func (m *Mastodon) dispatchMastodonEvent(event mastodon.Event) {
 	switch event := event.(type) {
 	case *mastodon.UpdateEvent:
 		m.handleMastodonUpdate(event)
+	case *mastodon.UpdateEditEvent:
+		m.handleMastodonUpdateEdit(event)
 	case *mastodon.NotificationEvent:
 		m.handleMastodonNotification(event)
-		/*				case *mastodon.DeleteEvent:
-						m.handleMastodonDelete(event)
-		*/
 	}
 }
 
@@ -966,7 +965,7 @@ func stripHTMLTags(s string) string {
 	return b.String()
 }
 
-func (m *Mastodon) sendPublicMessage(ghost *bridge.UserInfo, msg, channelID, msgID string, createAt int64) {
+func (m *Mastodon) sendPublicMessage(ghost *bridge.UserInfo, msg, channelID, msgID, eventKind string, createAt int64) {
 	if m.isSessionDone() || m.eventChan == nil {
 		return
 	}
@@ -978,6 +977,7 @@ func (m *Mastodon) sendPublicMessage(ghost *bridge.UserInfo, msg, channelID, msg
 			ChannelID: channelID,
 			Sender:    ghost,
 			MessageID: msgID,
+			Event:     eventKind,
 			CreateAt:  createAt,
 		},
 	}
@@ -1094,7 +1094,7 @@ func (m *Mastodon) isLogExcludedEvent(event mastodon.Event) bool {
 }
 
 func (m *Mastodon) handleMastodonNotification(event *mastodon.NotificationEvent) {
-	if event.Notification == nil {
+	if event == nil || event.Notification == nil {
 		return
 	}
 
@@ -1186,42 +1186,71 @@ func formatMastodonAttachmentLine(att *mastodon.Attachment, useUnicode bool) str
 }
 
 func (m *Mastodon) handleMastodonUpdate(event *mastodon.UpdateEvent) {
-	if event.Status == nil {
+	if event == nil || event.Status == nil {
 		return
 	}
 
+	m.handleMastodonStatus(event, event.Status, false)
+}
+
+func (m *Mastodon) handleMastodonUpdateEdit(event *mastodon.UpdateEditEvent) {
+	if event == nil || event.Status == nil {
+		return
+	}
+
+	m.handleMastodonStatus(event, event.Status, true)
+}
+
+func (m *Mastodon) handleMastodonStatus(event mastodon.Event, status *mastodon.Status, edited bool) {
 	log := getMastodonLogger()
 	if log.Logger.IsLevelEnabled(logrus.TraceLevel) && !m.isLogExcludedEvent(event) {
-		log.Tracef("handleMastodonUpdate %s", spew.Sdump(event))
+		if edited {
+			log.Tracef("handleMastodonUpdateEdit %s", spew.Sdump(event))
+		} else {
+			log.Tracef("handleMastodonUpdate %s", spew.Sdump(event))
+		}
 	}
 
 	useUnicode := m.cfg != nil && m.FormatterConfig().Unicode
 
-	lines := formatMastodonStatus(event.Status, useUnicode)
+	lines := formatMastodonStatus(status, useUnicode)
 	if len(lines) == 0 {
 		return
 	}
 
-	m.cacheAccount(&event.Status.Account)
+	m.cacheAccount(&status.Account)
 
-	if event.Status.Reblog != nil {
-		m.cacheAccount(&event.Status.Reblog.Account)
+	if status.Reblog != nil {
+		m.cacheAccount(&status.Reblog.Account)
 	}
 
-	ghost := m.createUser(&event.Status.Account)
-	if m.isSelfAccount(m.canonicalAccountKey(&event.Status.Account)) {
+	ghost := m.createUser(&status.Account)
+	if m.isSelfAccount(m.canonicalAccountKey(&status.Account)) {
 		ghost.Ghost = false
 		ghost.Me = true
 	}
 
+	text := strings.Join(lines, "\n")
+	eventKind := ""
+
 	var createAt int64
-	if !event.Status.CreatedAt.IsZero() {
-		createAt = event.Status.CreatedAt.UnixMilli()
+
+	if edited {
+		text = utils.AppendMessageSuffix(text, utils.FormatActionSuffix(utils.SuffixEdited, useUnicode))
+		eventKind = "post_edited"
+
+		if !status.EditedAt.IsZero() {
+			createAt = status.EditedAt.UnixMilli()
+		} else if !status.CreatedAt.IsZero() {
+			createAt = status.CreatedAt.UnixMilli()
+		}
+	} else if !status.CreatedAt.IsZero() {
+		createAt = status.CreatedAt.UnixMilli()
 	}
 
 	const channelID = "mastodon"
 
-	m.sendPublicMessage(ghost, strings.Join(lines, "\n"), channelID, string(event.Status.ID), createAt)
+	m.sendPublicMessage(ghost, text, channelID, string(status.ID), eventKind, createAt)
 }
 
 func (m *Mastodon) createUser(muser *mastodon.Account) *bridge.UserInfo {
