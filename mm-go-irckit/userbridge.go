@@ -5720,7 +5720,7 @@ func (u *User) openBridge(protocol string, eventChan chan *bridge.Event, onSynce
 		return br, err
 	case serviceGoogleChat:
 		onAuthPrompt := func(prompt googlechatclient.AuthPrompt) {
-			u.sendServerNotice(prompt.Message, serviceGoogleChat)
+			u.sendRedactedServerNotice(prompt.Message, serviceGoogleChat)
 		}
 
 		br, _, err := googlechat.New(u.ctx, u.cfg, cred, eventChan, onSynced, onWsError, onAuthPrompt)
@@ -8194,6 +8194,19 @@ func (u *User) isSessionStopped() bool {
 	return stopped
 }
 
+func (u *User) logDeferredDisconnectNotice(protoName, reason, noticeMsg string, uptime, grace time.Duration) {
+	if !logger.Logger.IsLevelEnabled(logrus.DebugLevel) {
+		return
+	}
+
+	logNotice := noticeMsg
+	if reason != "" && u.redactMessageLogs() {
+		logNotice = formatDisconnectNotice(protoName, config.RedactLogPayload(sanitizeIRCTrailing(reason)), uptime)
+	}
+
+	logger.Debugf("%s (deferring IRC notice for %s)", logNotice, grace)
+}
+
 func (u *User) fireDisconnectNotice(gen uint64, protocol, noticeMsg string) {
 	u.connMu.Lock()
 	if !u.disconnectPending || u.disconnectTimerGen != gen || u.connState.Load() != connStateDisconnected {
@@ -8257,7 +8270,7 @@ func (u *User) handleBridgeDisconnect(protocol, reason string) {
 			return
 		}
 
-		logger.Debugf("%s (deferring IRC notice for %s)", noticeMsg, grace)
+		u.logDeferredDisconnectNotice(protoName, reason, noticeMsg, uptime, grace)
 
 		return
 	}
@@ -8750,4 +8763,15 @@ func (u *User) sendServerNotice(text string, service ...string) {
 	}
 
 	_ = u.Encode(msg)
+}
+
+func (u *User) sendRedactedServerNotice(text string, service ...string) {
+	msg := &irc.Message{
+		Prefix:   &irc.Prefix{Name: u.protocolServerName(service...)},
+		Command:  irc.NOTICE,
+		Params:   []string{"*"},
+		Trailing: "*** " + text,
+	}
+
+	_ = u.encodeRedactedNotice(msg)
 }

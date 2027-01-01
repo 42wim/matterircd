@@ -14,6 +14,9 @@ import (
 
 const (
 	remoteStatusMarker        = "Remote status: "
+	disconnectedMarker        = "Disconnected from "
+	sessionExpiredTail        = " — please re-authenticate"
+	disconnectTail            = "), reconnecting..."
 	deliveryErrPrefix         = `msg "`
 	deliveryErrSentSuffix     = `" could not be sent: `
 	deliveryErrModifiedSuffix = `" could not be modified: `
@@ -90,6 +93,108 @@ func redactRemoteStatusNotice(trailing string) (string, bool) {
 	return prefix + remoteStatusMarker + redactStatusForLog(cleaned), true
 }
 
+func isFormattedSessionDuration(s string) bool {
+	if s == "" {
+		return false
+	}
+
+	hasDigit := false
+
+	for i := range len(s) {
+		c := s[i]
+		switch {
+		case c >= '0' && c <= '9':
+			hasDigit = true
+		case c == '.' || c == '<' || c == 'd' || c == 'h' || c == 'm' || c == 's':
+		default:
+			return false
+		}
+	}
+
+	return hasDigit
+}
+
+func redactSessionExpiredNotice(trailing string) (string, bool) {
+	before, after, ok := strings.Cut(trailing, sessionExpiredTail)
+	if !ok {
+		return trailing, false
+	}
+
+	discIdx := strings.Index(before, disconnectedMarker)
+	if discIdx < 0 || !strings.HasSuffix(before, ")") {
+		return trailing, false
+	}
+
+	protoStart := discIdx + len(disconnectedMarker)
+
+	openIdx := strings.Index(before[protoStart:], " (")
+	if openIdx < 0 {
+		return trailing, false
+	}
+
+	reasonStart := protoStart + openIdx + 2
+
+	reason := before[reasonStart : len(before)-1]
+	if reason == "" {
+		return trailing, false
+	}
+
+	return before[:reasonStart] + config.RedactLogPayload(reason) + ")" + sessionExpiredTail + after, true
+}
+
+func redactDisconnectNotice(trailing string) (string, bool) {
+	before, ok := strings.CutSuffix(trailing, disconnectTail)
+	if !ok {
+		return trailing, false
+	}
+
+	discIdx := strings.Index(before, disconnectedMarker)
+	if discIdx < 0 {
+		return trailing, false
+	}
+
+	protoStart := discIdx + len(disconnectedMarker)
+
+	openIdx := strings.Index(before[protoStart:], " (")
+	if openIdx < 0 {
+		return trailing, false
+	}
+
+	reasonStart := protoStart + openIdx + 2
+
+	inside := before[reasonStart:]
+	if inside == "" {
+		return trailing, false
+	}
+
+	if upIdx := strings.LastIndex(inside, "; up "); upIdx >= 0 {
+		reason := inside[:upIdx]
+		if reason == "" {
+			return trailing, false
+		}
+
+		return before[:reasonStart] + config.RedactLogPayload(reason) + inside[upIdx:] + disconnectTail, true
+	}
+
+	if dur, isUp := strings.CutPrefix(inside, "up "); isUp && isFormattedSessionDuration(dur) {
+		return trailing, false
+	}
+
+	return before[:reasonStart] + config.RedactLogPayload(inside) + disconnectTail, true
+}
+
+func redactTrustedNoticeTrailing(trailing string) (string, bool) {
+	if redacted, changed := redactRemoteStatusNotice(trailing); changed {
+		return redacted, true
+	}
+
+	if redacted, changed := redactSessionExpiredNotice(trailing); changed {
+		return redacted, true
+	}
+
+	return redactDisconnectNotice(trailing)
+}
+
 func redactWhoisSpecialTrailing(trailing string) (string, bool) {
 	if trailing == "" || trailing == "secure: verified" {
 		return trailing, false
@@ -153,14 +258,16 @@ func redactOtherDeliveryErrorTrailing(trailing string) (string, bool) {
 	}
 
 	if rest, ok := strings.CutPrefix(trailing, "could not reply to thread "); ok {
-		if id, cause, found := strings.Cut(rest, ": "); found {
-			return "could not reply to thread " + id + ": " + redactDeliveryErrCause(cause), true
-		}
-
+		// Check the parenthesized fallback before the colon-delimited error form
+		// because backend errors inside "(...)" can themselves contain ": ".
 		if before, ok2 := strings.CutSuffix(rest, "), sending as regular message"); ok2 {
 			if id, cause, found := strings.Cut(before, " ("); found {
 				return "could not reply to thread " + id + " (" + redactDeliveryErrCause(cause) + "), sending as regular message", true
 			}
+		}
+
+		if id, cause, found := strings.Cut(rest, ": "); found {
+			return "could not reply to thread " + id + ": " + redactDeliveryErrCause(cause), true
 		}
 	}
 
@@ -305,7 +412,7 @@ func (u *User) redactOutboundNoticeForLog(msg *irc.Message, nick, user, host str
 	// CTCP ACTION (/me) travels as PRIVMSG, and ghost/non-service CTCP NOTICE
 	// replies are redacted by origin.
 	if u.isTrustedNoticeOrigin(msg, nick, user, host) {
-		if redacted, changed := redactRemoteStatusNotice(msg.Trailing); changed {
+		if redacted, changed := redactTrustedNoticeTrailing(msg.Trailing); changed {
 			return copyWithRedactedTrailing(msg, redacted)
 		}
 

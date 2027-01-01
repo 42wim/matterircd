@@ -1106,22 +1106,24 @@ func (s *server) runDecodedCommand(u *User, job cmdJob) {
 
 	// Redact credentials before running the command so in-place payload
 	// mutations (e.g. Irc2Markdown or parameter joining) cannot defeat
-	// credential redaction. Keep a shallow pre-handler snapshot on the stack so
-	// if RedactMessageLogs is live-enabled while the command is in flight,
-	// Executed and handler-error logs still redact the original payload.
+	// credential redaction. Keep preMsg as a stack value and only take the
+	// address of a copy inside the redaction branches so preMsg does not escape
+	// to the heap when RedactMessageLogs is disabled.
 	credMsg := redactIncomingMsg(job.msg)
 	preMsg := *credMsg
 	logMsg := credMsg
 
 	if u.redactMessageLogs() && credMsg == job.msg {
-		logMsg = u.redactIncomingMsgForLog(&preMsg)
+		snap := preMsg
+		logMsg = u.redactIncomingMsgForLog(&snap)
 	}
 
 	err := s.commands.Run(s, u, job.msg)
 
 	redactLogs := u.redactMessageLogs()
 	if credMsg == job.msg && logMsg == credMsg && redactLogs {
-		logMsg = u.redactIncomingMsgForLog(&preMsg)
+		snap := preMsg
+		logMsg = u.redactIncomingMsgForLog(&snap)
 	}
 
 	logErr := err

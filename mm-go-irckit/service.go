@@ -97,7 +97,7 @@ func loginMatrix(u *User, toUser *User, args []string) {
 
 	err := u.loginTo(serviceMatrix)
 	if err != nil {
-		u.respondService(toUser, err.Error(), serviceMatrix)
+		u.respondServiceRedacted(toUser, err.Error(), serviceMatrix)
 		return
 	}
 
@@ -318,7 +318,7 @@ func linkSignal(u *User, toUser *User, args []string) {
 
 	user, password, err := signal.Link(u.ctx, u.cfg, deviceName, onLinkPrompt)
 	if err != nil {
-		u.respondService(toUser, err.Error(), serviceSignal)
+		u.respondServiceRedacted(toUser, err.Error(), serviceSignal)
 
 		return
 	}
@@ -377,7 +377,7 @@ func linkWhatsApp(u *User, toUser *User, args []string) {
 
 	phone, jid, password, err := runWhatsAppLink(u, phoneNumber, deviceName)
 	if err != nil {
-		u.respondService(toUser, err.Error(), serviceWhatsApp)
+		u.respondServiceRedacted(toUser, err.Error(), serviceWhatsApp)
 
 		return
 	}
@@ -468,7 +468,7 @@ func loginBridgeService(u *User, toUser *User, service, displayName, usage strin
 
 	err := u.loginTo(service)
 	if err != nil {
-		u.respondService(toUser, err.Error(), service)
+		u.respondServiceRedacted(toUser, err.Error(), service)
 
 		return
 	}
@@ -600,7 +600,7 @@ func loginRocketChat(u *User, toUser *User, args []string) {
 
 	err := u.loginTo(serviceRocketChat)
 	if err != nil {
-		u.respondService(toUser, err.Error(), serviceRocketChat)
+		u.respondServiceRedacted(toUser, err.Error(), serviceRocketChat)
 		return
 	}
 
@@ -725,7 +725,7 @@ func login(u *User, toUser *User, args []string, service string) {
 
 		err := u.loginTo(serviceMastodon)
 		if err != nil {
-			u.respondService(toUser, err.Error(), service)
+			u.respondServiceRedacted(toUser, err.Error(), service)
 			return
 		}
 
@@ -781,7 +781,7 @@ func login(u *User, toUser *User, args []string, service string) {
 
 		err := u.loginTo(serviceSlack)
 		if err != nil {
-			u.respondService(toUser, err.Error(), service)
+			u.respondServiceRedacted(toUser, err.Error(), service)
 			return
 		}
 
@@ -888,7 +888,7 @@ func login(u *User, toUser *User, args []string, service string) {
 
 	err := u.loginTo(serviceMattermost)
 	if err != nil {
-		u.respondService(toUser, err.Error(), service)
+		u.respondServiceRedacted(toUser, err.Error(), service)
 		return
 	}
 
@@ -2763,6 +2763,16 @@ func channelInfoCmd(ctx context.Context, u *User, br bridge.Bridger, toUser *Use
 func (u *User) respondService(toUser *User, text string, service ...string) {
 	if toUser == nil {
 		u.sendServerNotice(text, service...)
+
+		return
+	}
+
+	u.MsgUser(toUser, text)
+}
+
+func (u *User) respondServiceRedacted(toUser *User, text string, service ...string) {
+	if toUser == nil {
+		u.sendRedactedServerNotice(text, service...)
 
 		return
 	}

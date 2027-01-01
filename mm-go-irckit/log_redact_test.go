@@ -211,6 +211,66 @@ func TestRedactOutboundWireMessages(t *testing.T) {
 			logMustNotHave: []string{"[redacted"},
 		},
 		{
+			name: "SESSION EXPIRED notice preserves transition and uptime while redacting error reason",
+			msg: &irc.Message{
+				Prefix:   &irc.Prefix{Name: "Rocket.Chat"},
+				Command:  irc.NOTICE,
+				Params:   []string{"*"},
+				Trailing: "*** \x02\x0304SESSION EXPIRED\x03\x02: Disconnected from Rocket.Chat (HTTP 401 https://secret.internal/api?token=abc) — please re-authenticate (up 2h5m)",
+			},
+			wireContains:   "https://secret.internal/api?token=abc",
+			logMustContain: []string{"Disconnected from Rocket.Chat ([redacted, 46B]) — please re-authenticate (up 2h5m)"},
+			logMustNotHave: []string{"secret.internal", "token=abc"},
+		},
+		{
+			name: "SESSION EXPIRED notice without reason preserved intact",
+			msg: &irc.Message{
+				Prefix:   &irc.Prefix{Name: "Rocket.Chat"},
+				Command:  irc.NOTICE,
+				Params:   []string{"*"},
+				Trailing: "*** \x02\x0304SESSION EXPIRED\x03\x02: Disconnected from Rocket.Chat — please re-authenticate (up 2h5m)",
+			},
+			wireContains:   "Disconnected from Rocket.Chat — please re-authenticate (up 2h5m)",
+			logMustContain: []string{"Disconnected from Rocket.Chat — please re-authenticate (up 2h5m)"},
+			logMustNotHave: []string{"[redacted"},
+		},
+		{
+			name: "Disconnected notice preserves uptime while redacting backend error reason",
+			msg: &irc.Message{
+				Prefix:   &irc.Prefix{Name: "Rocket.Chat"},
+				Command:  irc.NOTICE,
+				Params:   []string{"*"},
+				Trailing: "*** Disconnected from Rocket.Chat (ws error https://secret.internal/ws; up 2h5m), reconnecting...",
+			},
+			wireContains:   "https://secret.internal/ws",
+			logMustContain: []string{"*** Disconnected from Rocket.Chat ([redacted, 35B]; up 2h5m), reconnecting..."},
+			logMustNotHave: []string{"secret.internal"},
+		},
+		{
+			name: "Disconnected notice redacts reason even when starting with up",
+			msg: &irc.Message{
+				Prefix:   &irc.Prefix{Name: "Rocket.Chat"},
+				Command:  irc.NOTICE,
+				Params:   []string{"*"},
+				Trailing: "*** Disconnected from Rocket.Chat (up stream failed https://secret), reconnecting...",
+			},
+			wireContains:   "https://secret",
+			logMustContain: []string{"*** Disconnected from Rocket.Chat ([redacted, 31B]), reconnecting..."},
+			logMustNotHave: []string{"https://secret"},
+		},
+		{
+			name: "Disconnected notice with uptime only preserved intact",
+			msg: &irc.Message{
+				Prefix:   &irc.Prefix{Name: "Rocket.Chat"},
+				Command:  irc.NOTICE,
+				Params:   []string{"*"},
+				Trailing: "*** Disconnected from Rocket.Chat (up 2h5m), reconnecting...",
+			},
+			wireContains:   "Disconnected from Rocket.Chat (up 2h5m), reconnecting...",
+			logMustContain: []string{"*** Disconnected from Rocket.Chat (up 2h5m), reconnecting..."},
+			logMustNotHave: []string{"[redacted"},
+		},
+		{
 			name: "remote user on host literally named service sending NOTICE is redacted",
 			msg: &irc.Message{
 				Prefix:   &irc.Prefix{Name: "alice", User: "alice", Host: serviceName},
@@ -533,16 +593,28 @@ func TestRedactOutboundWireMessages(t *testing.T) {
 			logMustNotHave: []string{"secret deleted body"},
 		},
 		{
-			name: "ERR_CANNOTSENDTOCHAN (404) redacts thread reply backend error",
+			name: "ERR_CANNOTSENDTOCHAN (404) redacts thread reply parenthesized fallback containing colon",
 			msg: &irc.Message{
 				Prefix:   &irc.Prefix{Name: "matterircd"},
 				Command:  irc.ERR_CANNOTSENDTOCHAN,
 				Params:   []string{"me", "#secret-proj"},
-				Trailing: `could not reply to thread @@abc (HTTP 400 echoing secret), sending as regular message`,
+				Trailing: `could not reply to thread @@abc (rocketchat REST 400 (private-code): rejected), sending as regular message`,
 			},
-			wireContains:   "HTTP 400 echoing secret",
-			logMustContain: []string{"404 me #secret-proj :could not reply to thread @@abc ([redacted, 23B]), sending as regular message"},
-			logMustNotHave: []string{"echoing secret"},
+			wireContains:   "private-code",
+			logMustContain: []string{"404 me #secret-proj :could not reply to thread @@abc ([redacted, 44B]), sending as regular message"},
+			logMustNotHave: []string{"private-code", "rocketchat REST 400", "rejected"},
+		},
+		{
+			name: "ERR_CANNOTSENDTOCHAN (404) redacts colon-delimited thread reply backend error",
+			msg: &irc.Message{
+				Prefix:   &irc.Prefix{Name: "matterircd"},
+				Command:  irc.ERR_CANNOTSENDTOCHAN,
+				Params:   []string{"me", "#secret-proj"},
+				Trailing: `could not reply to thread @@abc: HTTP 400 secret body`,
+			},
+			wireContains:   "HTTP 400 secret body",
+			logMustContain: []string{"404 me #secret-proj :could not reply to thread @@abc: [redacted, 20B]"},
+			logMustNotHave: []string{"secret body"},
 		},
 		{
 			name: "ERR_CANNOTSENDTOCHAN (404) redacts quote post backend error",
@@ -1840,4 +1912,69 @@ func TestRedactCTCPPingArgsAndGhostSpoofNotices(t *testing.T) {
 	assert.Contains(t, rcClean.take(), "\x01VERSION ")
 	assert.Contains(t, logBuf.String(), "VERSION ")
 	assert.NotContains(t, logBuf.String(), "[redacted")
+}
+
+func TestRedactErrorBearingServerNotices(t *testing.T) {
+	br := &replayTestBridge{protocol: serviceRocketChat}
+	u, rc := newRecordingTestUserBridge(t, "debug = true\ntrace = true\nRedactMessageLogs = true\n[rocketchat]\nDisconnectNoticeGrace = \"0s\"\n", br)
+	u.setBridgeLocked(br)
+	u.createLoginServices()
+	u.connState.Store(connStateConnected)
+
+	_ = rc.take()
+
+	logBuf := setupTraceLogBuffer(t)
+
+	// 1. respondServiceRedacted with nil toUser (PASS/auto-login error notice) redacts log while keeping wire reply.
+	u.respondServiceRedacted(nil, `rocketchat login failed: https://secret.internal/api/v1/login body={"err":"bad"}`, serviceRocketChat)
+
+	wire := rc.take()
+	assert.Contains(t, wire, "https://secret.internal/api/v1/login")
+
+	logged := logBuf.String()
+	assert.Contains(t, logged, ":Rocket.Chat NOTICE * :*** [redacted, 80B]")
+	assert.NotContains(t, logged, "secret.internal")
+	assert.NotContains(t, logged, `"err":"bad"`)
+
+	// 2. handleBridgeDisconnect redacts reason while keeping transition metadata (grace = 0s).
+	logBuf.Reset()
+
+	_ = rc.take()
+
+	u.handleBridgeDisconnect(serviceRocketChat, "ws dial https://secret.internal/ws failed")
+
+	wire = rc.take()
+	assert.Contains(t, wire, "https://secret.internal/ws")
+
+	logged = logBuf.String()
+	assert.Contains(t, logged, "Disconnected from Rocket.Chat ([redacted, 41B]), reconnecting...")
+	assert.NotContains(t, logged, "secret.internal")
+
+	// 3. handleBridgeAuthExpired redacts reason while keeping SESSION EXPIRED transition metadata.
+	logBuf.Reset()
+
+	_ = rc.take()
+
+	u.handleBridgeAuthExpired(serviceRocketChat, "HTTP 401 https://secret.internal/auth?key=xyz")
+
+	wire = rc.take()
+	assert.Contains(t, wire, "https://secret.internal/auth?key=xyz")
+
+	logged = logBuf.String()
+	assert.Contains(t, logged, "Disconnected from Rocket.Chat ([redacted, 45B]) — please re-authenticate")
+	assert.NotContains(t, logged, "secret.internal")
+	assert.NotContains(t, logged, "key=xyz")
+
+	// 4. Deferred disconnect debug log also redacts reason when DisconnectNoticeGrace > 0.
+	uGrace, _ := newRecordingTestUserBridge(t, "debug = true\nRedactMessageLogs = true\n[rocketchat]\nDisconnectNoticeGrace = \"30s\"\n", br)
+	uGrace.setBridgeLocked(br)
+	uGrace.connState.Store(connStateConnected)
+	t.Cleanup(uGrace.cancelDisconnectTimer)
+
+	logBuf.Reset()
+	uGrace.handleBridgeDisconnect(serviceRocketChat, "ws dial https://secret.deferred/ws failed")
+
+	logged = logBuf.String()
+	assert.Contains(t, logged, "Disconnected from Rocket.Chat ([redacted, 41B]), reconnecting... (deferring IRC notice for 30s)")
+	assert.NotContains(t, logged, "secret.deferred")
 }
