@@ -3127,3 +3127,65 @@ func TestSignalRedactMessageLogs(t *testing.T) {
 	s.handleDisconnected(errors.New(sampleErr))
 	assert.Contains(t, logBuf.String(), sampleErr)
 }
+
+func TestSignalRoutineReconnectWrapping(t *testing.T) {
+	s := &Signal{}
+	s.initialLoginDone.Store(true)
+	s.connected.Store(true)
+
+	var routineGot, normalGot error
+
+	s.handleWsDisconnect(fmt.Errorf("%w: status = StatusGoingAway", signalclient.ErrRoutineReconnect), func(err error) {
+		routineGot = err
+	})
+
+	if !errors.Is(routineGot, bridge.ErrRoutineReconnect) || !errors.Is(routineGot, signalclient.ErrRoutineReconnect) {
+		t.Fatalf("expected bridge.ErrRoutineReconnect wrapping signalclient.ErrRoutineReconnect, got %v", routineGot)
+	}
+
+	assert.False(t, s.Connected())
+	assert.True(t, s.reconnectSyncNeeded.Load())
+	assert.True(t, s.reconnectRefreshGroups.Load())
+
+	s.connected.Store(true)
+	s.reconnectSyncNeeded.Store(false)
+	s.reconnectRefreshGroups.Store(false)
+
+	s.handleWsDisconnect(errors.New("eof"), func(err error) {
+		normalGot = err
+	})
+
+	if errors.Is(normalGot, bridge.ErrRoutineReconnect) {
+		t.Fatalf("expected non-routine error, got %v", normalGot)
+	}
+
+	// Pre-login routine disconnect suppresses callback while setting reconnect flags.
+	var preLoginCalled bool
+
+	sPre := &Signal{}
+	sPre.connected.Store(true)
+	sPre.handleWsDisconnect(fmt.Errorf("%w: idle timeout", signalclient.ErrRoutineReconnect), func(error) {
+		preLoginCalled = true
+	})
+
+	assert.False(t, preLoginCalled)
+	assert.True(t, sPre.reconnectSyncNeeded.Load())
+	assert.True(t, sPre.reconnectRefreshGroups.Load())
+
+	// Auth expiry takes precedence over ErrRoutineReconnect.
+	var authGot error
+
+	sAuth := &Signal{
+		onWsDisconnect: func(err error) {
+			authGot = err
+		},
+	}
+	sAuth.initialLoginDone.Store(true)
+	sAuth.connected.Store(true)
+
+	sAuth.handleWsDisconnect(errors.Join(signalclient.ErrAuthExpired, signalclient.ErrRoutineReconnect), sAuth.onWsDisconnect)
+
+	if !errors.Is(authGot, bridge.ErrAuthExpired) || errors.Is(authGot, bridge.ErrRoutineReconnect) {
+		t.Fatalf("expected bridge.ErrAuthExpired without ErrRoutineReconnect, got %v", authGot)
+	}
+}
