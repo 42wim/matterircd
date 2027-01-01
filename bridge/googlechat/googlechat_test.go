@@ -14,6 +14,7 @@ import (
 
 	"github.com/42wim/matterircd/bridge"
 	"github.com/42wim/matterircd/config"
+	"github.com/42wim/matterircd/utils"
 	lru "github.com/hashicorp/golang-lru/v2"
 	"github.com/matterbridge/googlechatclient"
 	"github.com/sirupsen/logrus"
@@ -2305,4 +2306,154 @@ func TestGoogleChatHandleMemberRemoveEmitsRemoveBeforeRename(t *testing.T) {
 	assert.NotEqual(t, -1, remIdx, "expected channel_remove event, got %v", types)
 	assert.NotEqual(t, -1, updIdx, "expected channel_update event, got %v", types)
 	assert.Less(t, remIdx, updIdx, "channel_remove must precede channel_update, got %v", types)
+}
+
+func TestGoogleChatDeletedQuotedAndForwardedPreview(t *testing.T) {
+	gc := googlechatclient.New(googlechatclient.Credentials{})
+	gc.User = &googlechatclient.User{ID: "u-me", DisplayName: "Me"}
+	gc.CacheUser(gc.User)
+	gc.CacheUser(&googlechatclient.User{ID: "u-alice", DisplayName: "Alice"})
+	gc.CacheChannel(&googlechatclient.Conversation{
+		ID:              "space/OPS",
+		DisplayName:     "Ops",
+		Type:            googlechatclient.ConversationSpace,
+		MembershipState: 2,
+	})
+	_ = gc.Logout(t.Context())
+
+	for _, tc := range []struct {
+		name            string
+		unicode         bool
+		wantDeleted     string
+		wantFwdPrefix   string
+		wantQuotePrefix string
+	}{
+		{
+			name:            "unicode enabled",
+			unicode:         true,
+			wantDeleted:     "\x1d(🗑️deleted)\x1d",
+			wantFwdPrefix:   "🮇\u00a0",
+			wantQuotePrefix: "▕ ",
+		},
+		{
+			name:            "unicode disabled",
+			unicode:         false,
+			wantDeleted:     "\x1d(deleted)\x1d",
+			wantFwdPrefix:   "| ",
+			wantQuotePrefix: "| ",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := loadTestGoogleChatConfig(t, fmt.Sprintf("[googlechat]\nUnicode = %t\n", tc.unicode))
+			rc := cfg.Current()
+
+			g := &GoogleChat{
+				gc:       gc,
+				cfg:      cfg,
+				ctx:      t.Context(),
+				chanByID: make(map[string]string),
+				idByChan: make(map[string]string),
+				nickByID: make(map[string]string),
+				idByNick: make(map[string]string),
+				realByID: make(map[string]string),
+			}
+			g.rebuildNames()
+
+			// 1. Deleted forwarded preview uses FormatActionSuffix(SuffixDeleted, useUnicode).
+			fwdPost := &googlechatclient.ChatMessage{
+				ID:             "msg-fwd-del",
+				ConversationID: "space/OPS",
+				FromID:         "u-alice",
+				ContentText:    "fyi",
+				QuotedMessage: &googlechatclient.QuotedMessage{
+					ID:             "orig-1",
+					ConversationID: "space/OPS",
+					FromID:         "u-alice",
+					DisplayName:    "Alice",
+					Deleted:        true,
+					IsForwarded:    true,
+				},
+			}
+			fwdText := g.formatIncomingText(t.Context(), fwdPost, "", "", rc)
+			assert.Equal(t,
+				"fyi\n"+utils.AttachmentMarkerStart+"\n"+
+					tc.wantFwdPrefix+"\x02@alice\x02 wrote in \x1d#ops\x1d:\n"+
+					tc.wantFwdPrefix+tc.wantDeleted+"\n"+
+					utils.AttachmentMarkerEnd,
+				fwdText,
+			)
+
+			var renderedFwd []string
+
+			utils.ProcessMessageText(fwdText, utils.ProcessMessageOpts{
+				BlockquoteChar: tc.wantQuotePrefix,
+				Unicode:        tc.unicode,
+			}, func(line string) {
+				renderedFwd = append(renderedFwd, line)
+			})
+			assert.Equal(t, []string{
+				"fyi",
+				tc.wantFwdPrefix + "\x02@alice\x02 wrote in \x1d#ops\x1d:",
+				tc.wantFwdPrefix + tc.wantDeleted,
+			}, renderedFwd)
+
+			// 2. Deleted quoted reply prepends italicized deleted placeholder and renders cleanly via ProcessMessageText.
+			quotePost := &googlechatclient.ChatMessage{
+				ID:             "msg-quote-del",
+				ConversationID: "space/OPS",
+				FromID:         "u-alice",
+				ContentText:    "agreed",
+				QuotedMessage: &googlechatclient.QuotedMessage{
+					ID:          "orig-2",
+					FromID:      "u-alice",
+					DisplayName: "Alice",
+					Deleted:     true,
+				},
+			}
+			quoteText := g.formatIncomingText(t.Context(), quotePost, "", "", rc)
+			assert.Equal(t, "> **@alice** wrote:\n> "+tc.wantDeleted+"\nagreed", quoteText)
+
+			var renderedQuote []string
+
+			utils.ProcessMessageText(quoteText, utils.ProcessMessageOpts{
+				BlockquoteChar: tc.wantQuotePrefix,
+				Unicode:        tc.unicode,
+			}, func(line string) {
+				renderedQuote = append(renderedQuote, line)
+			})
+			assert.Equal(t, []string{
+				tc.wantQuotePrefix + "\x02@alice\x02 wrote:",
+				tc.wantQuotePrefix + tc.wantDeleted,
+				"agreed",
+			}, renderedQuote)
+
+			// 3. Non-empty text with Deleted=true preserves the text; empty text with Deleted=false emits no preview.
+			kept := g.formatIncomingText(t.Context(), &googlechatclient.ChatMessage{
+				ID:             "msg-quote-text",
+				ConversationID: "space/OPS",
+				FromID:         "u-alice",
+				ContentText:    "reply",
+				QuotedMessage: &googlechatclient.QuotedMessage{
+					FromID:      "u-alice",
+					DisplayName: "Alice",
+					Text:        "still present",
+					Deleted:     true,
+				},
+			}, "", "", rc)
+			assert.Equal(t, "> **@alice** wrote:\n> still present\nreply", kept)
+
+			empty := g.formatIncomingText(t.Context(), &googlechatclient.ChatMessage{
+				ID:             "msg-quote-empty",
+				ConversationID: "space/OPS",
+				FromID:         "u-alice",
+				ContentText:    "plain",
+				QuotedMessage: &googlechatclient.QuotedMessage{
+					FromID:      "u-alice",
+					DisplayName: "Alice",
+					Deleted:     false,
+				},
+			}, "", "", rc)
+			assert.Equal(t, "plain", empty)
+		})
+	}
 }
