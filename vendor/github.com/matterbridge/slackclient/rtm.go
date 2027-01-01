@@ -708,11 +708,15 @@ func (r *slackRTM) serveConnection(connCtx context.Context, connCancel context.C
 
 	if overrideCause != nil {
 		cause = overrideCause
-	} else if r.closeIdleHTTP != nil {
-		// Evict stale pooled HTTP sockets on unintentional drops (e.g. deadman
-		// timeout, network reset, or goodbye) before connectLoop redials;
-		// forceReconnect paths already invoked closeIdleHTTP.
-		r.closeIdleHTTP()
+	} else {
+		if r.closeIdleHTTP != nil {
+			// Evict stale pooled HTTP sockets on unintentional drops (e.g. deadman
+			// timeout, network reset, or goodbye) before connectLoop redials;
+			// forceReconnect paths already invoked closeIdleHTTP.
+			r.closeIdleHTTP()
+		}
+
+		cause = wrapRoutineDisconnectCause(cause)
 	}
 
 	//nolint:contextcheck // DisconnectedEvent is emitted on the session context after connCtx is canceled.
@@ -725,6 +729,27 @@ func (r *slackRTM) serveConnection(connCtx context.Context, connCancel context.C
 	})
 
 	return false
+}
+
+func isRoutineWSCloseError(err error) bool {
+	closeErr, ok := errors.AsType[*websocket.CloseError](err)
+	if !ok {
+		return false
+	}
+
+	return closeErr.Code == websocket.CloseGoingAway || closeErr.Code == websocket.CloseServiceRestart
+}
+
+func wrapRoutineDisconnectCause(cause error) error {
+	if cause == nil || errors.Is(cause, ErrRoutineReconnect) {
+		return cause
+	}
+
+	if errors.Is(cause, slack.ErrRTMGoodbye) || isRoutineWSCloseError(cause) {
+		return fmt.Errorf("%w: %w", ErrRoutineReconnect, cause)
+	}
+
+	return cause
 }
 
 func (r *slackRTM) readLoop(

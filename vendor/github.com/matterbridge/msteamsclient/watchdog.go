@@ -52,7 +52,12 @@ func (c *Client) claimSuspendAction(resetSeq uint64) (*websocket.Conn, bool) {
 		return nil, true
 	}
 
+	if c.activeSess != nil && c.activeSess.wsConn == conn {
+		c.activeSess.suspendDetected.Store(true)
+	}
+
 	c.wsConn = nil
+	c.activeSess = nil
 	c.wsConnected.Store(false)
 	c.wsMu.Unlock()
 

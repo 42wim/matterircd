@@ -144,6 +144,11 @@ func New(cred Credentials) *Client {
 // expired or been revoked and cannot be recovered without re-authenticating.
 var ErrAuthExpired = errors.New("slackclient: authentication failed (invalid or revoked token/cookie)")
 
+// ErrRoutineReconnect indicates an expected server-initiated socket recycle
+// (such as an RTM goodbye event or a clean Going Away / Service Restart close)
+// rather than an unexpected network or server failure.
+var ErrRoutineReconnect = errors.New("slackclient: routine connection recycle")
+
 func (c *Client) httpTimeout() time.Duration {
 	if c.Timeout > 0 {
 		return time.Duration(c.Timeout) * time.Second

@@ -130,11 +130,12 @@ type Client struct {
 	tokenState  TokenState
 	scopeTokens map[string]accessTokenEntry
 
-	// wsReconnectMu serializes Trouter reconnects; wsMu guards wsConn and endpoint metadata.
+	// wsReconnectMu serializes Trouter reconnects; wsMu guards wsConn, activeSess, and endpoint metadata.
 	wsReconnectMu sync.Mutex
 	wsMu          sync.RWMutex
 	wsWriteMu     sync.Mutex
 	wsConn        *websocket.Conn
+	activeSess    *trouterSession
 	trouterEPID   string
 	trouterSURL   string
 	wsPingSeq     atomic.Uint64

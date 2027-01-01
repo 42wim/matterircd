@@ -326,3 +326,102 @@ func BenchmarkSendStreamEventIdleGC(b *testing.B) {
 		}
 	}
 }
+
+func TestWebChannelControlStopReturnsRoutineReconnect(t *testing.T) {
+	payload := `[[1,["stop"]]]`
+	stream := fmt.Sprintf("%d\n%s", len(payload), payload)
+
+	c := newTestAuthClient(map[string]string{
+		"SID":     "sid-val",
+		"SAPISID": "sapisid-val",
+		"OSID":    "osid-val",
+	}, func(_ *http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     make(http.Header),
+			Body:       io.NopCloser(strings.NewReader(stream)),
+		}, nil
+	})
+	c.streamClient = c.httpClient
+	c.wsConnected.Store(true)
+
+	var callbackErr error
+
+	c.OnWsDisconnect = func(err error) {
+		callbackErr = err
+	}
+
+	sess := &webChannelSession{sid: "sid-stop", sessionID: "csess-stop"}
+
+	err := c.streamWebChannelLoop(t.Context(), sess, make(chan error, 1))
+	if !errors.Is(err, ErrRoutineReconnect) {
+		t.Fatalf("expected ErrRoutineReconnect on control stop, got %v", err)
+	}
+
+	c.markStreamDisconnected(t.Context(), err)
+
+	if !errors.Is(callbackErr, ErrRoutineReconnect) {
+		t.Fatalf("expected OnWsDisconnect to receive ErrRoutineReconnect, got %v", callbackErr)
+	}
+
+	select {
+	case msg := <-c.MessageChan:
+		if msg.Type != EventDisconnected || !errors.Is(msg.Err, ErrRoutineReconnect) {
+			t.Fatalf("expected EventDisconnected with ErrRoutineReconnect, got %+v", msg)
+		}
+	default:
+		t.Fatal("expected EventDisconnected message")
+	}
+}
+
+func TestWebChannelNonStopErrorsAreNotRoutineReconnect(t *testing.T) {
+	c := newTestAuthClient(map[string]string{
+		"SID":     "sid-val",
+		"SAPISID": "sapisid-val",
+		"OSID":    "osid-val",
+	}, func(_ *http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: http.StatusBadGateway,
+			Header:     make(http.Header),
+			Body:       io.NopCloser(strings.NewReader("bad gateway")),
+		}, nil
+	})
+	c.streamClient = c.httpClient
+
+	sess := &webChannelSession{sid: "sid-err", sessionID: "csess-err"}
+
+	err := c.streamWebChannelLoop(t.Context(), sess, make(chan error, 1))
+	if err == nil || errors.Is(err, ErrRoutineReconnect) {
+		t.Fatalf("expected non-routine HTTP 502 error, got %v", err)
+	}
+
+	// Keepalive/watchdog error (e.g. suspend/resume) arriving during a long-poll
+	// takes precedence over a concurrent control stop frame.
+	payload := `[[1,["stop"]]]`
+	stream := fmt.Sprintf("%d\n%s", len(payload), payload)
+	suspendErr := errors.New("WebChannel wall-clock jump detected (10m0s, system suspend/resume)")
+	keepaliveErrCh := make(chan error, 1)
+	polls := 0
+
+	c2 := newTestAuthClient(map[string]string{
+		"SID":     "sid-val",
+		"SAPISID": "sapisid-val",
+		"OSID":    "osid-val",
+	}, func(_ *http.Request) (*http.Response, error) {
+		polls++
+
+		keepaliveErrCh <- suspendErr
+
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     make(http.Header),
+			Body:       io.NopCloser(strings.NewReader(stream)),
+		}, nil
+	})
+	c2.streamClient = c2.httpClient
+
+	err = c2.streamWebChannelLoop(t.Context(), sess, keepaliveErrCh)
+	if polls != 1 || !errors.Is(err, suspendErr) || errors.Is(err, ErrRoutineReconnect) {
+		t.Fatalf("expected post-read suspend error after 1 poll, got polls=%d err=%v", polls, err)
+	}
+}
