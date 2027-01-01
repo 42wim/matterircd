@@ -639,13 +639,14 @@ var (
 )
 
 type outboundWrite struct {
-	msg       irc.Message
-	prefix    irc.Prefix
-	hasPrefix bool
-	paramsBuf [inlineParamsCap]string
-	paramsLen uint8
-	skipLog   bool
-	onFlush   func(error)
+	msg          irc.Message
+	prefix       irc.Prefix
+	hasPrefix    bool
+	paramsBuf    [inlineParamsCap]string
+	paramsLen    uint8
+	skipLog      bool
+	redactNotice bool
+	onFlush      func(error)
 }
 
 func (u *User) startWriteLoop() {
@@ -825,14 +826,14 @@ func (u *User) processOutboundWrite(item *outboundWrite, batchErr error, bf buff
 	msg := materializeOutboundMsg(item)
 
 	if bf == nil {
-		return u.writeDirectSanitized(msg, item.skipLog)
+		return u.writeDirectSanitizedOpts(msg, item.skipLog, item.redactNotice)
 	}
 
 	if !*dirty {
 		u.setWriteDeadline()
 	}
 
-	u.logOutboundMessage(msg, item.skipLog)
+	u.logOutboundMessageOpts(msg, item.skipLog, item.redactNotice)
 
 	err := bf.EncodeBuffered(msg)
 	if err != nil {
@@ -875,9 +876,9 @@ func (u *User) recordWriteErr(err error) {
 	}
 }
 
-func (u *User) writeDirectSanitized(msg *irc.Message, skipLog bool) error {
+func (u *User) writeDirectSanitizedOpts(msg *irc.Message, skipLog, redactNotice bool) error {
 	u.setWriteDeadline()
-	u.logOutboundMessage(msg, skipLog)
+	u.logOutboundMessageOpts(msg, skipLog, redactNotice)
 
 	err := u.Conn.Encode(msg)
 	u.recordWriteErr(err)
@@ -1196,7 +1197,20 @@ func (u *User) encodeSingle(msg *irc.Message, skipLog bool) error {
 
 	single := [1]*irc.Message{msg}
 
-	return u.encodeWithSkip(single[:], skipLog, nil)
+	return u.encodeWithOpts(single[:], skipLog, nil, false)
+}
+
+// encodeRedactedNotice sends a single server/service NOTICE whose payload is
+// redacted in outbound logs when RedactMessageLogs is enabled, preserving exact
+// wire ordering and error semantics through writeLoop.
+func (u *User) encodeRedactedNotice(msg *irc.Message) error {
+	if u == nil || u.Ghost || u.Conn == nil || u.userSession == nil || msg == nil {
+		return nil
+	}
+
+	single := [1]*irc.Message{msg}
+
+	return u.encodeWithOpts(single[:], false, nil, true)
 }
 
 func skipLogAt(single bool, skips []bool, idx int) bool {
@@ -1208,6 +1222,10 @@ func skipLogAt(single bool, skips []bool, idx int) bool {
 }
 
 func (u *User) encodeWithSkip(msgs []*irc.Message, skipSingle bool, skipSlice []bool) error {
+	return u.encodeWithOpts(msgs, skipSingle, skipSlice, false)
+}
+
+func (u *User) encodeWithOpts(msgs []*irc.Message, skipSingle bool, skipSlice []bool, redactNotice bool) error {
 	u.writeMu.Lock()
 	defer u.writeMu.Unlock()
 
@@ -1218,7 +1236,11 @@ func (u *User) encodeWithSkip(msgs []*irc.Message, skipSingle bool, skipSlice []
 				continue
 			}
 
-			err := u.enqueueLocked(ch, stop, ctxDone, outboundWrite{msg: *msg, skipLog: skipLogAt(skipSingle, skipSlice, i)})
+			err := u.enqueueLocked(ch, stop, ctxDone, outboundWrite{
+				msg:          *msg,
+				skipLog:      skipLogAt(skipSingle, skipSlice, i),
+				redactNotice: redactNotice,
+			})
 			if err != nil {
 				return err
 			}
@@ -1228,7 +1250,7 @@ func (u *User) encodeWithSkip(msgs []*irc.Message, skipSingle bool, skipSlice []
 	}
 
 	if bf, ok := u.Conn.(bufferedFlusher); ok {
-		return u.encodeSyncBuffered(bf, msgs, skipSingle, skipSlice)
+		return u.encodeSyncBuffered(bf, msgs, skipSingle, skipSlice, redactNotice)
 	}
 
 	for i, msg := range msgs {
@@ -1238,7 +1260,7 @@ func (u *User) encodeWithSkip(msgs []*irc.Message, skipSingle bool, skipSlice []
 
 		u.encodeMsg = *msg
 
-		err := u.encodeLocked(&u.encodeMsg, skipLogAt(skipSingle, skipSlice, i))
+		err := u.encodeLockedOpts(&u.encodeMsg, skipLogAt(skipSingle, skipSlice, i), redactNotice)
 		if err != nil {
 			return err
 		}
@@ -1247,7 +1269,7 @@ func (u *User) encodeWithSkip(msgs []*irc.Message, skipSingle bool, skipSlice []
 	return nil
 }
 
-func (u *User) encodeSyncBuffered(bf bufferedFlusher, msgs []*irc.Message, skipSingle bool, skipSlice []bool) error {
+func (u *User) encodeSyncBuffered(bf bufferedFlusher, msgs []*irc.Message, skipSingle bool, skipSlice []bool, redactNotice bool) error {
 	wrote := false
 
 	for i, msg := range msgs {
@@ -1263,7 +1285,7 @@ func (u *User) encodeSyncBuffered(bf bufferedFlusher, msgs []*irc.Message, skipS
 
 		u.encodeMsg = *msg
 		u.encodeMsg.Trailing = sanitizeIRCTrailing(strings.TrimRight(u.encodeMsg.Trailing, " \t\r\n"))
-		u.logOutboundMessage(&u.encodeMsg, skipLogAt(skipSingle, skipSlice, i))
+		u.logOutboundMessageOpts(&u.encodeMsg, skipLogAt(skipSingle, skipSlice, i), redactNotice)
 
 		err := bf.EncodeBuffered(&u.encodeMsg)
 		if err != nil {
@@ -1611,6 +1633,10 @@ func (u *User) isLogExcludedOutboundFor(br bridge.Bridger, brCfg *config.BridgeC
 }
 
 func (u *User) logOutboundMessage(msg *irc.Message, skipLog bool) {
+	u.logOutboundMessageOpts(msg, skipLog, false)
+}
+
+func (u *User) logOutboundMessageOpts(msg *irc.Message, skipLog, redactNotice bool) {
 	// msg.String() and isSensitiveServiceMsg() allocate, skip them when nobody reads the log.
 	if skipLog || !logger.Logger.IsLevelEnabled(logrus.DebugLevel) {
 		return
@@ -1622,8 +1648,13 @@ func (u *User) logOutboundMessage(msg *irc.Message, skipLog bool) {
 	}
 
 	logMsg := msg
+
 	if u.redactMessageLogs() {
-		logMsg = redactOutboundMsgForLog(msg)
+		if redactNotice {
+			logMsg = redactServerNoticeForLog(msg)
+		} else {
+			logMsg = redactOutboundMsgForLog(msg)
+		}
 	}
 
 	switch msg.Command {
@@ -1641,10 +1672,14 @@ func (u *User) logOutboundMessage(msg *irc.Message, skipLog bool) {
 }
 
 func (u *User) encodeLocked(msg *irc.Message, skipLog bool) error {
+	return u.encodeLockedOpts(msg, skipLog, false)
+}
+
+func (u *User) encodeLockedOpts(msg *irc.Message, skipLog, redactNotice bool) error {
 	msg.Trailing = sanitizeIRCTrailing(strings.TrimRight(msg.Trailing, " \t\r\n"))
 
 	u.setWriteDeadline()
-	u.logOutboundMessage(msg, skipLog)
+	u.logOutboundMessageOpts(msg, skipLog, redactNotice)
 
 	return u.Conn.Encode(msg)
 }

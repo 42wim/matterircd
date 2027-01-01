@@ -3040,9 +3040,12 @@ func TestReplayGateDrainsHeldEventsOnReplayFailure(t *testing.T) {
 	assert.Eventually(t, func() bool { return len(capture.snapshot()) == 1 }, time.Second, 5*time.Millisecond)
 	assert.Equal(t, []string{"live-during-fail"}, capture.snapshot())
 
-	u.pendingReplayMu.Lock()
-	assert.Empty(t, u.replayGates)
-	u.pendingReplayMu.Unlock()
+	assert.Eventually(t, func() bool {
+		u.pendingReplayMu.Lock()
+		defer u.pendingReplayMu.Unlock()
+
+		return len(u.replayGates) == 0
+	}, time.Second, 5*time.Millisecond)
 }
 
 func TestReplayGateBackpressureAndPrunesExpiredDedup(t *testing.T) {

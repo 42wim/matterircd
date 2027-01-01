@@ -103,29 +103,39 @@ func redactWhoisSpecialTrailing(trailing string) (string, bool) {
 	return config.RedactLogPayload(trailing), true
 }
 
+func findRightmostSuffix(s string, suffixes []string) (int, string) {
+	bestIdx := -1
+	bestSuffix := ""
+
+	for _, suffix := range suffixes {
+		if idx := strings.LastIndex(s, suffix); idx > bestIdx {
+			bestIdx = idx
+			bestSuffix = suffix
+		}
+	}
+
+	return bestIdx, bestSuffix
+}
+
 func redactDeliveryErrorTrailing(trailing string) (string, bool) {
 	if rest, ok := strings.CutPrefix(trailing, deliveryErrPrefix); ok {
-		for _, suffix := range [...]string{deliveryErrSentSuffix, deliveryErrModifiedSuffix} {
-			if idx := strings.LastIndex(rest, suffix); idx >= 0 {
-				snippet := rest[:idx]
-				verb := strings.TrimPrefix(suffix, `" `)
-				cause := rest[idx+len(suffix):]
+		if idx, suffix := findRightmostSuffix(rest, []string{deliveryErrSentSuffix, deliveryErrModifiedSuffix}); idx >= 0 {
+			snippet := rest[:idx]
+			verb := strings.TrimPrefix(suffix, `" `)
+			cause := rest[idx+len(suffix):]
 
-				return "msg " + config.RedactLogPayloadBytes(len(snippet)) + " " + verb + cause, true
-			}
+			return "msg " + config.RedactLogPayloadBytes(len(snippet)) + " " + verb + cause, true
 		}
 
 		return config.RedactLogPayload(trailing), true
 	}
 
 	if rest, ok := strings.CutPrefix(trailing, reactionErrPrefix); ok {
-		for _, suffix := range [...]string{" could not be added: ", " could not be removed: "} {
-			if idx := strings.LastIndex(rest, suffix); idx >= 0 {
-				emoji := rest[:idx]
-				cause := rest[idx+len(suffix):]
+		if idx, suffix := findRightmostSuffix(rest, []string{" could not be added: ", " could not be removed: "}); idx >= 0 {
+			emoji := rest[:idx]
+			cause := rest[idx+len(suffix):]
 
-				return reactionErrPrefix + config.RedactLogPayloadBytes(len(emoji)) + suffix + cause, true
-			}
+			return reactionErrPrefix + config.RedactLogPayloadBytes(len(emoji)) + suffix + cause, true
 		}
 
 		return config.RedactLogPayload(trailing), true
@@ -141,12 +151,29 @@ func copyWithRedactedTrailing(msg *irc.Message, trailing string) *irc.Message {
 	return &redacted
 }
 
+func redactServerNoticeForLog(msg *irc.Message) *irc.Message {
+	if msg == nil || msg.Trailing == "" || msg.Trailing == "***" {
+		return msg
+	}
+
+	if body, ok := strings.CutPrefix(msg.Trailing, "*** "); ok {
+		if body == "" {
+			return msg
+		}
+
+		return copyWithRedactedTrailing(msg, "*** "+config.RedactLogPayload(body))
+	}
+
+	return copyWithRedactedTrailing(msg, config.RedactLogPayload(msg.Trailing))
+}
+
 func redactOutboundMsgForLog(msg *irc.Message) *irc.Message {
 	if msg == nil {
 		return nil
 	}
 
-	cmd, _, user, host := outboundMessageMeta(msg)
+	cmd, nick, user, host := outboundMessageMeta(msg)
+	baseNick, _, _ := strings.Cut(nick, "/#")
 
 	switch strings.ToUpper(cmd) {
 	case irc.PRIVMSG, irc.TOPIC, irc.RPL_TOPIC, irc.RPL_LIST, irc.RPL_AWAY, irc.PART, irc.QUIT, irc.KICK:
@@ -161,7 +188,7 @@ func redactOutboundMsgForLog(msg *irc.Message) *irc.Message {
 			return msg
 		}
 
-		if (user == "" && host == "") || host == serviceName {
+		if !strings.EqualFold(baseNick, systemUser) && ((user == "" && host == "") || host == serviceName) {
 			if redacted, changed := redactRemoteStatusNotice(msg.Trailing); changed {
 				return copyWithRedactedTrailing(msg, redacted)
 			}
@@ -253,10 +280,6 @@ func redactServiceBotPayload(payload string) string {
 	return cleanVerb + " " + config.RedactLogPayload(rest)
 }
 
-func redactInboundContentMsg(msg *irc.Message) *irc.Message {
-	return redactInboundContentMsgWithServiceCheck(msg, isServiceBot)
-}
-
 func redactInboundContentMsgWithServiceCheck(msg *irc.Message, isService func(string) bool) *irc.Message {
 	if msg == nil {
 		return nil
@@ -334,31 +357,6 @@ func (u *User) incomingLogLineFor(msg *irc.Message) string {
 	}
 
 	redacted := redactInboundContentMsgWithServiceCheck(msg, u.isActiveServiceBotTarget)
-	if redacted == nil {
-		return "<- <nil>"
-	}
-
-	return "<- " + redacted.String()
-}
-
-func redactIncomingMsgForLog(msg *irc.Message, redactContent bool) *irc.Message {
-	if isSensitiveIncomingMsg(msg) {
-		return redactIncomingMsg(msg)
-	}
-
-	if !redactContent {
-		return msg
-	}
-
-	return redactInboundContentMsg(msg)
-}
-
-func incomingLogLineFor(msg *irc.Message, redactContent bool) string {
-	if !redactContent || isSensitiveIncomingMsg(msg) {
-		return incomingLogLine(msg)
-	}
-
-	redacted := redactInboundContentMsg(msg)
 	if redacted == nil {
 		return "<- <nil>"
 	}

@@ -7,6 +7,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -412,6 +413,42 @@ func TestRedactOutboundWireMessages(t *testing.T) {
 			logMustNotHave: []string{"secret-flag"},
 		},
 		{
+			name: "synthetic system service NOTICE (Slackbot/webhook) redacted",
+			msg: &irc.Message{
+				Prefix:   &irc.Prefix{Name: systemUser, User: systemUser, Host: serviceName},
+				Command:  irc.NOTICE,
+				Params:   []string{"#secret-proj"},
+				Trailing: "\x1d@channel webhook secret alert\x1d",
+			},
+			wireContains:   "webhook secret alert",
+			logMustContain: []string{"NOTICE #secret-proj :[redacted, 31B]"},
+			logMustNotHave: []string{"webhook secret alert"},
+		},
+		{
+			name: "synthetic system bare prefix NOTICE redacted",
+			msg: &irc.Message{
+				Prefix:   &irc.Prefix{Name: systemUser},
+				Command:  irc.NOTICE,
+				Params:   []string{"#secret-proj"},
+				Trailing: "\x1d@here unattributed bot secret\x1d",
+			},
+			wireContains:   "unattributed bot secret",
+			logMustContain: []string{"NOTICE #secret-proj :[redacted, 31B]"},
+			logMustNotHave: []string{"unattributed bot secret"},
+		},
+		{
+			name: "ERR_CANNOTSENDTOCHAN (404) redacts failed edit snippet containing sent-suffix",
+			msg: &irc.Message{
+				Prefix:   &irc.Prefix{Name: "matterircd"},
+				Command:  irc.ERR_CANNOTSENDTOCHAN,
+				Params:   []string{"me", "#secret-proj"},
+				Trailing: `msg "a" could not be sent: SECRET" could not be modified: permission denied`,
+			},
+			wireContains:   "SECRET",
+			logMustContain: []string{"404 me #secret-proj :msg [redacted, 28B] could not be modified: permission denied"},
+			logMustNotHave: []string{"SECRET"},
+		},
+		{
 			name: "JOIN metadata preserved untouched",
 			msg: &irc.Message{
 				Prefix:  &irc.Prefix{Name: "alice", User: "u-alice", Host: "chat.example"},
@@ -451,16 +488,24 @@ func TestRedactOutboundWireMessages(t *testing.T) {
 }
 
 func TestRedactInboundWireMessages(t *testing.T) {
+	uNoRedact, _ := newRecordingTestUserBridge(t, "debug = true\nRedactMessageLogs = false\n", &replayTestBridge{protocol: serviceMattermost})
+	uNoRedact.setBridgeLocked(nil)
+	uNoRedact.createLoginServices()
+
+	uRedact, _ := newRecordingTestUserBridge(t, "debug = true\nRedactMessageLogs = true\n", &replayTestBridge{protocol: serviceMattermost})
+	uRedact.setBridgeLocked(nil)
+	uRedact.createLoginServices()
+
 	t.Run("disabled preserves verbatim payloads while keeping credential redaction", func(t *testing.T) {
 		msg := &irc.Message{Command: irc.PRIVMSG, Params: []string{"#ops"}, Trailing: "hello world"}
-		assert.Equal(t, "<- PRIVMSG #ops :hello world", incomingLogLineFor(msg, false))
-		assert.Same(t, msg, redactIncomingMsgForLog(msg, false))
+		assert.Equal(t, "<- PRIVMSG #ops :hello world", uNoRedact.incomingLogLineFor(msg))
+		assert.Same(t, msg, uNoRedact.redactIncomingMsgForLog(msg))
 
 		passMsg := &irc.Message{Command: irc.PASS, Params: []string{"s3cr3t"}}
-		assert.Equal(t, "<- PASS [redacted]", incomingLogLineFor(passMsg, false))
+		assert.Equal(t, "<- PASS [redacted]", uNoRedact.incomingLogLineFor(passMsg))
 
 		loginMsg := &irc.Message{Command: irc.PRIVMSG, Params: []string{"mattermost"}, Trailing: "login srv team user s3cr3t"}
-		assert.Equal(t, "<- PRIVMSG mattermost :login [redacted]", incomingLogLineFor(loginMsg, false))
+		assert.Equal(t, "<- PRIVMSG mattermost :login [redacted]", uNoRedact.incomingLogLineFor(loginMsg))
 	})
 
 	cases := []struct {
@@ -617,10 +662,10 @@ func TestRedactInboundWireMessages(t *testing.T) {
 			origTrailing := tc.msg.Trailing
 			origParamsLen := len(tc.msg.Params)
 
-			line := incomingLogLineFor(tc.msg, true)
+			line := uRedact.incomingLogLineFor(tc.msg)
 			assert.Equal(t, tc.wantLine, line)
 
-			redacted := redactIncomingMsgForLog(tc.msg, true)
+			redacted := uRedact.redactIncomingMsgForLog(tc.msg)
 			assert.Equal(t, tc.wantTrailing, redacted.Trailing)
 
 			// Original message must never be mutated in place.
@@ -935,8 +980,68 @@ func TestRedactInboundDecodeRunCommandAndCoreLogs(t *testing.T) {
 	assert.False(t, NewUser(nil).redactMessageLogs())
 	assert.False(t, (&User{}).redactMessageLogs())
 	assert.Nil(t, redactOutboundMsgForLog(nil))
-	assert.Nil(t, redactInboundContentMsg(nil))
+	assert.Nil(t, redactServerNoticeForLog(nil))
+	assert.Nil(t, redactInboundContentMsgWithServiceCheck(nil, nil))
 	assert.Equal(t, "<nil>", formatRedactedBridgeEvent(nil))
+}
+
+func TestRedactSyntheticSystemChannelNotice(t *testing.T) {
+	br := &replayTestBridge{
+		protocol: serviceSlack,
+		channels: []*bridge.ChannelInfo{
+			{ID: "ch-1", Name: "secret-proj"},
+			{ID: "ch-2", Name: "unjoined-ops"},
+		},
+	}
+	u, rc := newRecordingTestUserBridge(t, "debug = true\ntrace = true\nRedactMessageLogs = true\nServerTime = true\n[slack]\nJoinExclude = [\"ch-2\"]\n", br)
+	u.setBridgeLocked(br)
+	u.createService(systemUser, "System Service")
+
+	ch := u.Srv.ChannelWithName("ch-1", "#secret-proj")
+	_ = ch.Join(u)
+
+	msgCh := u.Srv.Channel("&messages")
+	_ = msgCh.Join(u)
+
+	_ = rc.take()
+
+	logBuf := setupTraceLogBuffer(t)
+
+	// 1. Joined channel @channel notice from synthetic system sender (Slackbot/webhook).
+	u.handleChannelMessageEvent(br, 0, &bridge.ChannelMessageEvent{
+		ChannelID:   "ch-1",
+		ChannelType: "O",
+		MessageType: "notice",
+		MessageID:   "sys-notice-1",
+		Sender:      &bridge.UserInfo{Nick: systemUser},
+		Text:        "@channel Slackbot confidential payroll reminder",
+	})
+
+	wire := rc.take()
+	assert.Contains(t, wire, "Slackbot confidential payroll reminder")
+
+	logged := logBuf.String()
+	assert.Contains(t, logged, "NOTICE #secret-proj :[redacted, 49B]")
+	assert.NotContains(t, logged, "payroll reminder")
+
+	// 2. Unjoined channel routed to &messages as system/#unjoined-ops NOTICE.
+	logBuf.Reset()
+
+	u.handleChannelMessageEvent(br, 0, &bridge.ChannelMessageEvent{
+		ChannelID:   "ch-2",
+		ChannelType: "O",
+		MessageType: "notice",
+		MessageID:   "sys-notice-2",
+		Sender:      &bridge.UserInfo{Nick: systemUser},
+		Text:        "@here unjoined webhook secret",
+	})
+
+	wire = rc.take()
+	assert.Contains(t, wire, "unjoined webhook secret")
+
+	logged = logBuf.String()
+	assert.Contains(t, logged, "NOTICE &messages :[redacted, 31B]")
+	assert.NotContains(t, logged, "unjoined webhook secret")
 }
 
 func TestRedactBannerChangeEventOutboundNotice(t *testing.T) {
@@ -961,6 +1066,51 @@ func TestRedactBannerChangeEventOutboundNotice(t *testing.T) {
 			assert.NotContains(t, logged, "Confidential Q4 acquisition")
 		})
 	}
+
+	t.Run("async writeLoop preserves wire order, trims empty banner, and skips log on stopped writer", func(t *testing.T) {
+		br := &replayTestBridge{protocol: serviceMattermost}
+		u, rc := newRecordingTestUserBridge(t, "debug = true\nRedactMessageLogs = true\n", br)
+		u.setBridgeLocked(br)
+		u.startWriteLoop()
+
+		t.Cleanup(func() {
+			if done, ok := u.stopWriteLoop(); ok {
+				<-done
+			}
+		})
+
+		logBuf := setupTraceLogBuffer(t)
+
+		u.sendServerNotice("Reconnected to Mattermost")
+		u.handleBannerChangeEvent(&bridge.BannerChangeEvent{Text: "Confidential async banner"})
+		u.handleBannerChangeEvent(&bridge.BannerChangeEvent{Text: "   "})
+
+		flushed := make(chan struct{})
+
+		u.afterOutboundFlush(func(_ error) { close(flushed) })
+		<-flushed
+
+		wire := rc.take()
+		assert.Contains(t, wire, "Confidential async banner")
+
+		logged := logBuf.String()
+		reconnIdx := strings.Index(logged, "Reconnected to Mattermost")
+		bannerIdx := strings.Index(logged, "NOTICE * :*** [redacted, 25B]")
+
+		assert.GreaterOrEqual(t, reconnIdx, 0)
+		assert.Greater(t, bannerIdx, reconnIdx)
+		assert.NotContains(t, logged, "Confidential async banner")
+		assert.Contains(t, logged, "NOTICE * :***\\\"")
+
+		// Stopped writeLoop must not emit a false outbound log line.
+		if done, ok := u.stopWriteLoop(); ok {
+			<-done
+		}
+
+		logBuf.Reset()
+		u.handleBannerChangeEvent(&bridge.BannerChangeEvent{Text: "Dropped after close"})
+		assert.Empty(t, logBuf.String())
+	})
 }
 
 func TestRedactServiceBotNickCollisionWithRemoteUser(t *testing.T) {

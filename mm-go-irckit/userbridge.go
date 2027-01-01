@@ -7659,17 +7659,7 @@ func (u *User) handleBannerChangeEvent(e *bridge.BannerChangeEvent) {
 		Trailing: noticeMsg,
 	}
 
-	if u.redactMessageLogs() {
-		if !u.Ghost && u.Conn != nil && u.userSession != nil && logger.Logger.IsLevelEnabled(logrus.DebugLevel) {
-			sanitized := sanitizeIRCTrailing(strings.TrimRight(e.Text, " \t\r\n"))
-			redacted := copyWithRedactedTrailing(msg, "*** "+config.RedactLogPayload(sanitized))
-			logger.Debugf("-> %q", redacted.String())
-		}
-
-		_ = u.encodeSingle(msg, true)
-	} else {
-		_ = u.Encode(msg)
-	}
+	_ = u.encodeRedactedNotice(msg)
 
 	// Also as a message from the service bot, so it shows in its query window.
 	if br := u.currentBridge(); br != nil && br.Protocol() == serviceMatrix {
