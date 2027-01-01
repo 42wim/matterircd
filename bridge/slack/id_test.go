@@ -712,3 +712,124 @@ func TestDecodeSlackIDLegacyPrefixFallback(t *testing.T) {
 	assert.Equal(t, canonical, s.NormalizePostID(legacy))
 	assert.Equal(t, canonical, s.NormalizePostID("SL"+strings.ToUpper(canonical)))
 }
+
+func TestSlackPinnedItemSubtypesIgnored(t *testing.T) {
+	sc := slackclient.New(slackclient.Credentials{})
+	sc.UpdateUser(slack.User{ID: "U_ALICE", Name: "alice"})
+	sc.SetChannelJoined(testSlackChannelID, true)
+
+	evCh := make(chan *bridge.Event, 8)
+
+	s, err := newTestSlackBridge(loadTestSlackConfig(t, "[slack]\n"), sc, evCh)
+	if err != nil {
+		t.Fatalf("newTestSlackBridge: %v", err)
+	}
+
+	pinnedTS := "1700000030.000100"
+	unpinnedTS := "1700000030.000200"
+
+	pinnedEv := &slack.MessageEvent{
+		Msg: slack.Msg{
+			Channel:   testSlackChannelID,
+			User:      "U_ALICE",
+			SubType:   slack.MsgSubTypePinnedItem,
+			ItemType:  "C",
+			Text:      "<@U_ALICE> pinned a message to this channel.",
+			Timestamp: pinnedTS,
+		},
+	}
+	unpinnedEv := &slack.MessageEvent{
+		Msg: slack.Msg{
+			Channel:   testSlackChannelID,
+			User:      "U_ALICE",
+			SubType:   slack.MsgSubTypeUnpinnedItem,
+			Hidden:    true,
+			ItemType:  "C",
+			Text:      "<@U_ALICE> unpinned a message from this channel.",
+			Timestamp: unpinnedTS,
+		},
+	}
+
+	// Live RTM dispatch via handleSlackEvent and direct handleSlackActionPost ignore both subtypes
+	// (including delete/change wrappers) without emitting raw system text or caching them.
+	s.handleSlackEvent(t.Context(), slack.RTMEvent{Type: "message", Data: pinnedEv})
+	s.handleSlackEvent(t.Context(), slack.RTMEvent{Type: "message", Data: unpinnedEv})
+	s.handleSlackActionPost(t.Context(), pinnedEv)
+	s.handleSlackActionPost(t.Context(), unpinnedEv)
+	s.handleSlackActionPost(t.Context(), &slack.MessageEvent{
+		Msg: slack.Msg{
+			Channel:          testSlackChannelID,
+			SubType:          subTypeMessageDeleted,
+			DeletedTimestamp: pinnedTS,
+		},
+		PreviousMessage: &pinnedEv.Msg,
+	})
+	s.handleSlackActionPost(t.Context(), &slack.MessageEvent{
+		Msg: slack.Msg{
+			Channel:   testSlackChannelID,
+			SubType:   subTypeMessageChanged,
+			Timestamp: "1700000030.000250",
+		},
+		SubMessage: &pinnedEv.Msg,
+	})
+	assert.Empty(t, evCh)
+	assert.False(t, s.msgParentCache.Contains(encodeSlackID(testSlackChannelID, pinnedTS)))
+	assert.False(t, s.msgParentCache.Contains(encodeSlackID(testSlackChannelID, unpinnedTS)))
+
+	// Companion PinAddedEvent / PinRemovedEvent still emit formatted pin/unpin messages.
+	s.handleSlackEvent(t.Context(), slack.RTMEvent{
+		Type: "pin_added",
+		Data: &slack.PinAddedEvent{
+			User:    "U_ALICE",
+			Channel: testSlackChannelID,
+			Item: slack.Item{
+				Message: &slack.Message{
+					Msg: slack.Msg{Text: "important note", Timestamp: "1700000030.000050"},
+				},
+			},
+		},
+	})
+
+	if assert.Len(t, evCh, 1) {
+		ev, ok := (<-evCh).Data.(*bridge.ChannelMessageEvent)
+		assert.True(t, ok)
+		assert.Equal(t, "post_edited", ev.Event)
+		assert.Equal(t, "important note \x1d(pinned)\x1d", ev.Text)
+	}
+
+	s.handleSlackEvent(t.Context(), slack.RTMEvent{
+		Type: "pin_removed",
+		Data: &slack.PinRemovedEvent{
+			User:    "U_ALICE",
+			Channel: testSlackChannelID,
+			Item: slack.Item{
+				Message: &slack.Message{
+					Msg: slack.Msg{Text: "important note", Timestamp: "1700000030.000050"},
+				},
+			},
+		},
+	})
+
+	if assert.Len(t, evCh, 1) {
+		ev, ok := (<-evCh).Data.(*bridge.ChannelMessageEvent)
+		assert.True(t, ok)
+		assert.Equal(t, "post_edited", ev.Event)
+		assert.Equal(t, "important note \x1d(unpinned)\x1d", ev.Text)
+	}
+
+	// History / replay (msgsToEvents -> slackMsgToEvent) also filters pinned_item / unpinned_item
+	// while keeping regular messages intact.
+	hist := s.msgsToEvents(t.Context(), testSlackChannelID, []slack.Message{
+		{Msg: slack.Msg{User: "U_ALICE", Text: "before", Timestamp: "1700000030.000010"}},
+		{Msg: pinnedEv.Msg},
+		{Msg: unpinnedEv.Msg},
+		{Msg: slack.Msg{User: "U_ALICE", Text: "after", Timestamp: "1700000030.000300"}},
+	})
+	assertSlackChanMsgContains(t, hist, "before", "after")
+	assert.False(t, s.msgParentCache.Contains(encodeSlackID(testSlackChannelID, pinnedTS)))
+	assert.False(t, s.msgParentCache.Contains(encodeSlackID(testSlackChannelID, unpinnedTS)))
+
+	// Channel log exclusion still applies to pinned_item / unpinned_item (not exempted as lifecycle events).
+	assert.False(t, isSlackSystemMessageSubtype(slack.MsgSubTypePinnedItem))
+	assert.False(t, isSlackSystemMessageSubtype(slack.MsgSubTypeUnpinnedItem))
+}

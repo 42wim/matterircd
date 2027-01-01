@@ -1376,7 +1376,15 @@ func (s *Slack) resolveThreadRoot(ctx context.Context, channelID, ts string) str
 	return rootTS
 }
 
+func isSlackIgnoredPinMessageSubtype(subType string) bool {
+	return subType == slack.MsgSubTypePinnedItem || subType == slack.MsgSubTypeUnpinnedItem
+}
+
 func (s *Slack) slackMsgToEvent(ctx context.Context, channelID string, m slack.Msg) *bridge.Event {
+	if isSlackIgnoredPinMessageSubtype(m.SubType) {
+		return nil
+	}
+
 	ghost := s.msgAuthorGhost(ctx, &m)
 	shortFieldMaxLen, omitFieldTitles := s.attachmentFormattingOpts()
 	rawText, ok := formatSlackMsgOpts(&m, shortFieldMaxLen, omitFieldTitles)
@@ -2106,7 +2114,8 @@ func (s *Slack) handleSlackEvent(ctx context.Context, msg slack.RTMEvent) {
 	switch ev := msg.Data.(type) {
 	case *slack.MessageEvent:
 		switch ev.SubType {
-		case "group_join", "channel_join", "group_leave", "channel_leave":
+		case "group_join", "channel_join", "group_leave", "channel_leave",
+			slack.MsgSubTypePinnedItem, slack.MsgSubTypeUnpinnedItem:
 		default:
 			s.handleSlackActionPost(ctx, ev)
 		}
@@ -3733,6 +3742,10 @@ func deletedMsgParentTS(rmsg *slack.MessageEvent, cp slackCachedPost, hasCached 
 }
 
 func (s *Slack) handleSlackMessageDeleted(ctx context.Context, rmsg *slack.MessageEvent) {
+	if rmsg.PreviousMessage != nil && isSlackIgnoredPinMessageSubtype(rmsg.PreviousMessage.SubType) {
+		return
+	}
+
 	channelID := rmsg.Channel
 
 	msgTS := rmsg.DeletedTimestamp
@@ -3961,7 +3974,8 @@ func (s *Slack) handleSlackActionPost(ctx context.Context, rmsg *slack.MessageEv
 	}
 
 	// Thread metadata updates carry no new message; the actual reply arrives in its own event.
-	if rmsg.SubType == "message_replied" {
+	// Pin/unpin notices are handled via PinAddedEvent / PinRemovedEvent with full message formatting.
+	if rmsg.SubType == "message_replied" || isSlackIgnoredPinMessageSubtype(effectiveSlackMsgSubType(rmsg)) {
 		return
 	}
 
