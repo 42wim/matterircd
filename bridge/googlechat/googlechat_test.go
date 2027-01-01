@@ -2221,6 +2221,33 @@ func TestGoogleChatAuthExpiredBlocksDebouncedTokenSave(t *testing.T) {
 	assert.Equal(t, string(freshContent), string(got))
 }
 
+func TestGoogleChatRoutineReconnectWrapping(t *testing.T) {
+	g := &GoogleChat{}
+	g.initialLoginDone.Store(true)
+	g.connected.Store(true)
+
+	var routineGot, normalGot error
+
+	g.handleWsDisconnect(fmt.Errorf("%w: webchannel control stop received", googlechatclient.ErrRoutineReconnect), func(err error) {
+		routineGot = err
+	})
+
+	if !errors.Is(routineGot, bridge.ErrRoutineReconnect) || !errors.Is(routineGot, googlechatclient.ErrRoutineReconnect) {
+		t.Fatalf("expected bridge.ErrRoutineReconnect wrapping googlechatclient.ErrRoutineReconnect, got %v", routineGot)
+	}
+
+	assert.False(t, g.Connected())
+
+	g.connected.Store(true)
+	g.handleWsDisconnect(errors.New("http 502"), func(err error) {
+		normalGot = err
+	})
+
+	if errors.Is(normalGot, bridge.ErrRoutineReconnect) {
+		t.Fatalf("expected non-routine error, got %v", normalGot)
+	}
+}
+
 func TestGoogleChatHandleMemberRemoveEmitsRemoveBeforeRename(t *testing.T) {
 	evCh := make(chan *bridge.Event, 8)
 	gc := googlechatclient.New(googlechatclient.Credentials{})

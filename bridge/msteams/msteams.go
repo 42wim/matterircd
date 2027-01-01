@@ -498,6 +498,10 @@ func (m *MSTeams) prepareWsDisconnect(err error) (bool, bool, error) {
 		return false, false, nil
 	}
 
+	if errors.Is(err, msteamsclient.ErrRoutineReconnect) {
+		err = bridge.WrapRoutineReconnect(err)
+	}
+
 	return false, true, err
 }
 

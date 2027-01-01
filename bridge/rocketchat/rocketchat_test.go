@@ -2450,6 +2450,29 @@ func TestRocketChatDisconnectHandlerGatesStartupAndAuthExpired(t *testing.T) {
 	r.authExpiredErr = nil
 	r.connected.Store(true)
 	r.initialLoginDone.Store(true)
+	r.ready.Store(true)
+
+	// Routine WS close wraps into bridge.ErrRoutineReconnect; ordinary error does not.
+	h(errors.Join(rocketchatclient.ErrRoutineReconnect, errors.New("close 1001")))
+	h(errors.New("connection closed"))
+
+	gotMu.Lock()
+	assert.Len(t, gotErrs, 2)
+
+	if !errors.Is(gotErrs[0], bridge.ErrRoutineReconnect) || !errors.Is(gotErrs[0], rocketchatclient.ErrRoutineReconnect) {
+		gotMu.Unlock()
+		t.Fatalf("expected bridge.ErrRoutineReconnect wrapping rocketchatclient.ErrRoutineReconnect, got %v", gotErrs[0])
+	}
+
+	if errors.Is(gotErrs[1], bridge.ErrRoutineReconnect) {
+		gotMu.Unlock()
+		t.Fatalf("expected non-routine error, got %v", gotErrs[1])
+	}
+
+	gotErrs = nil
+	gotMu.Unlock()
+
+	r.ready.Store(false)
 
 	h(rocketchatclient.ErrAuthExpired)
 	h(rocketchatclient.ErrAuthExpired)
