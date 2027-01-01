@@ -168,8 +168,8 @@ type Client struct {
 // New creates a new WhatsApp client configured with cred.
 func New(cred Credentials) *Client {
 	rootLogger, rootAPILogger := newLoggers()
-	logger := rootLogger.WithFields(logrus.Fields{"prefix": "whatsappclient"})
-	apiLogger := rootAPILogger.WithFields(logrus.Fields{"prefix": "whatsappclient: API"})
+	logger := rootLogger.WithFields(logrus.Fields{"prefix": logPrefix})
+	apiLogger := rootAPILogger.WithFields(logrus.Fields{"prefix": apiLogPrefix})
 
 	sentCache, _ := lru.New[string, struct{}](sentCacheSize)
 	emittedPosted, _ := lru.New[string, struct{}](emittedPostedSize)

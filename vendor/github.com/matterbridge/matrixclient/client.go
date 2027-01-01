@@ -155,9 +155,9 @@ func New(ctx context.Context, cred Credentials, h Handler, opts ...Option) (*Cli
 		onDisconnect:    o.onDisconnect,
 
 		rootLogger:    rootLogger,
-		logger:        rootLogger.WithFields(logrus.Fields{"prefix": "matrixclient"}),
+		logger:        rootLogger.WithFields(logrus.Fields{"prefix": logPrefix}),
 		rootAPILogger: rootAPILogger,
-		apiLogger:     rootAPILogger.WithFields(logrus.Fields{"prefix": "matrixclient: API"}),
+		apiLogger:     rootAPILogger.WithFields(logrus.Fields{"prefix": apiLogPrefix}),
 
 		channels:        make(map[id.RoomID]*Channel),
 		dmChannels:      make(map[id.RoomID][]id.UserID),
@@ -315,21 +315,27 @@ func (c *Client) logInitialSyncSummary() {
 	c.logger.Infof("found %d users", userCount)
 }
 
+const (
+	logPrefix    = "matrixclient"
+	apiLogPrefix = "matrixclient: API"
+)
+
+func newPrefixedLogger(prefix string) *logrus.Logger {
+	l := logrus.New()
+	l.SetFormatter(&prefixed.TextFormatter{
+		PrefixPadding: len(prefix) + 1,
+		DisableColors: false,
+		FullTimestamp: true,
+	})
+
+	return l
+}
+
 func newLoggers() (*logrus.Logger, *logrus.Logger) {
 	// Logger for the rest of matrixclient
-	rootLogger := logrus.New()
-	rootLogger.SetFormatter(&prefixed.TextFormatter{
-		PrefixPadding: 13,
-		DisableColors: false,
-		FullTimestamp: true,
-	})
+	rootLogger := newPrefixedLogger(logPrefix)
 	// Logger for Matrix API calls
-	rootAPILogger := logrus.New()
-	rootAPILogger.SetFormatter(&prefixed.TextFormatter{
-		PrefixPadding: 18,
-		DisableColors: false,
-		FullTimestamp: true,
-	})
+	rootAPILogger := newPrefixedLogger(apiLogPrefix)
 	// Default to higher than "warn" to not log anything
 	rootAPILogger.SetLevel(logrus.ErrorLevel)
 

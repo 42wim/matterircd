@@ -173,8 +173,8 @@ type Client struct {
 // New creates a new Google Chat client configured with cred.
 func New(cred Credentials) *Client {
 	rootLogger, rootAPILogger := newLoggers()
-	logger := rootLogger.WithFields(logrus.Fields{"prefix": "googlechatclient"})
-	apiLogger := rootAPILogger.WithFields(logrus.Fields{"prefix": "googlechatclient: API"})
+	logger := rootLogger.WithFields(logrus.Fields{"prefix": logPrefix})
+	apiLogger := rootAPILogger.WithFields(logrus.Fields{"prefix": apiLogPrefix})
 
 	postCache, _ := lru.New[string, *ChatMessage](postCacheSize)
 	reactionCache, _ := lru.New[string, map[string][]ReactionUser](reactionCacheSize)
