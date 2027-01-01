@@ -482,7 +482,7 @@ func TestWhatsAppAttachmentEditPreservesAndDeleteRevokes(t *testing.T) {
 		waMsgID:   "WA_LOCAL_DEL",
 		authorJID: "me@s.whatsapp.net",
 		isGroup:   true,
-	}, "(message deleted)", eventPostDeleted)
+	}, "", eventPostDeleted)
 
 	status, _, _ = doWhatsAppMediaGet(t, localURL)
 	assert.Equal(t, http.StatusNotFound, status)

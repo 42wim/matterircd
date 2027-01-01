@@ -22,6 +22,7 @@ type historyEntry struct {
 	parentID  string
 	text      string
 	authorACI string
+	deleted   bool
 	timestamp uint64
 	createAt  int64
 	expiresAt time.Time
@@ -441,6 +442,8 @@ func updateEntry(entries []historyEntry, entry historyEntry) (bool, bool) {
 		if entry.expiresAt.IsZero() {
 			entry.expiresAt = existing.expiresAt
 		}
+
+		entry.deleted = entry.deleted || existing.deleted
 
 		if entry.parentID == "" {
 			entry.parentID = existing.parentID

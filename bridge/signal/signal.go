@@ -1608,7 +1608,7 @@ func (s *Signal) ModifyPost(ctx context.Context, msgID, text string) error {
 		}
 
 		s.attachmentStore().RevokeMessage(delID)
-		s.updateLocalHistory(meta, "(message deleted)", eventPostDeleted)
+		s.updateLocalHistory(meta, "", eventPostDeleted)
 
 		return nil
 	}
@@ -1638,7 +1638,6 @@ func (s *Signal) ModifyPost(ctx context.Context, msgID, text string) error {
 	return nil
 }
 
-//nolint:funlen
 func (s *Signal) updateLocalHistory(meta msgMeta, text, eventType string) {
 	if meta.convID == "" || meta.timestamp == 0 {
 		return
@@ -1656,12 +1655,50 @@ func (s *Signal) updateLocalHistory(meta msgMeta, text, eventType string) {
 
 	parentID := s.lookupParentID(meta, id)
 	rawText := text
-	text = s.appendActionSuffix(text, eventType)
-	now := time.Now().UnixMilli()
 
-	var ev *bridge.Event
+	var historyText, liveText, searchText string
+
+	if eventType == eventPostDeleted {
+		summary := s.formatDeleteSummary(meta.convID, id)
+		historyText = s.appendActionSuffix("", eventPostDeleted)
+		liveText = s.appendActionSuffix(summary, eventPostDeleted)
+	} else {
+		liveText = s.appendActionSuffix(rawText, eventType)
+		historyText = liveText
+		searchText = rawText
+	}
+
+	now := time.Now().UnixMilli()
+	historyEv := s.buildLocalModifiedEvent(meta, me, id, parentID, historyText, eventType, now)
+	liveEv := historyEv
+
+	if liveText != historyText {
+		liveEv = s.buildLocalModifiedEvent(meta, me, id, parentID, liveText, eventType, now)
+	}
+
+	if s.history != nil {
+		s.history.update(meta.convID, historyEntry{
+			event:     cloneBridgeEvent(historyEv),
+			msgID:     id,
+			parentID:  parentID,
+			text:      searchText,
+			authorACI: meta.authorACI,
+			deleted:   eventType == eventPostDeleted,
+			timestamp: meta.timestamp,
+			createAt:  now,
+		})
+	}
+
+	s.syncLocalModifiedCaches(id, rawText, eventType)
+
+	if !s.cfg.Signal().DisableShowOwnModified {
+		s.sendEvent(liveEv)
+	}
+}
+
+func (s *Signal) buildLocalModifiedEvent(meta msgMeta, me *bridge.UserInfo, id, parentID, text, eventType string, now int64) *bridge.Event {
 	if meta.isGroup {
-		ev = &bridge.Event{
+		return &bridge.Event{
 			Type: eventChannelMessage,
 			Data: &bridge.ChannelMessageEvent{
 				Text:        text,
@@ -1674,39 +1711,22 @@ func (s *Signal) updateLocalHistory(meta msgMeta, text, eventType string) {
 				CreateAt:    now,
 			},
 		}
-	} else {
-		receiver := s.GetUser(s.ctx, meta.convID)
-		ev = &bridge.Event{
-			Type: eventDirectMessage,
-			Data: &bridge.DirectMessageEvent{
-				Text:      text,
-				ChannelID: meta.convID,
-				Sender:    me,
-				Receiver:  receiver,
-				MessageID: id,
-				ParentID:  parentID,
-				Event:     eventType,
-				CreateAt:  now,
-			},
-		}
 	}
 
-	if s.history != nil {
-		s.history.update(meta.convID, historyEntry{
-			event:     cloneBridgeEvent(ev),
-			msgID:     id,
-			parentID:  parentID,
-			text:      text,
-			authorACI: meta.authorACI,
-			timestamp: meta.timestamp,
-			createAt:  now,
-		})
-	}
+	receiver := s.GetUser(s.ctx, meta.convID)
 
-	s.syncLocalModifiedCaches(id, rawText, eventType)
-
-	if !s.cfg.Signal().DisableShowOwnModified {
-		s.sendEvent(ev)
+	return &bridge.Event{
+		Type: eventDirectMessage,
+		Data: &bridge.DirectMessageEvent{
+			Text:      text,
+			ChannelID: meta.convID,
+			Sender:    me,
+			Receiver:  receiver,
+			MessageID: id,
+			ParentID:  parentID,
+			Event:     eventType,
+			CreateAt:  now,
+		},
 	}
 }
 
