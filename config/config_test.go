@@ -2,6 +2,7 @@ package config
 
 import (
 	"bytes"
+	"flag"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -901,4 +902,253 @@ func TestProfilingSummaryIntervalConfig(t *testing.T) {
 	}
 
 	assert.Equal(t, time.Duration(0), cfg.Current().ProfilingSummaryInterval)
+}
+
+func TestRedactLogPayloadHelpers(t *testing.T) {
+	assert.Empty(t, RedactLogPayload(""))
+	assert.Equal(t, "[redacted, 5B]", RedactLogPayload("hello"))
+	assert.Equal(t, "[redacted, 4B]", RedactLogPayload("🔒"))
+	assert.Equal(t, "[redacted, 0B]", RedactLogPayloadBytes(0))
+	assert.Equal(t, "[redacted, 0B]", RedactLogPayloadBytes(-5))
+	assert.Equal(t, "[redacted, 84B]", RedactLogPayloadBytes(84))
+}
+
+func TestRedactMessageLogsConfigReloadFlagEnvAndWarnings(t *testing.T) {
+	var logBuf bytes.Buffer
+
+	prevLogger := getLogger()
+	l := logrus.New()
+	l.SetOutput(&logBuf)
+	SetLogger(logrus.NewEntry(l))
+	t.Cleanup(func() { SetLogger(prevLogger) })
+
+	// Default is false; live reload toggles cleanly and warns on verbose client levels.
+	cfgPath := filepath.Join(t.TempDir(), "matterircd.toml")
+	writeTestFile(t, cfgPath, "debug = true\n[mattermost]\nClientLogLevel = \"debug\"\n[slack]\nDisable = true\nClientLogLevel = \"trace\"\n")
+
+	flags := pflag.NewFlagSet("test-redact", pflag.ContinueOnError)
+	flags.Bool("redact-logs", false, "")
+
+	cfg, err := Load(cfgPath, flags)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Stop the background fsnotify watcher immediately so asynchronous reloads
+	// cannot race with logBuf while this test drives Reload() synchronously.
+	cfg.Close()
+
+	assert.False(t, cfg.Current().RedactMessageLogs)
+	assert.NotContains(t, logBuf.String(), "RedactMessageLogs is enabled")
+
+	// Enable via TOML and reload: should warn for enabled mattermost, skip disabled slack.
+	logBuf.Reset()
+	writeTestFile(t, cfgPath, "debug = true\nRedactMessageLogs = true\n[mattermost]\nClientLogLevel = \"debug\"\n[slack]\nDisable = true\nClientLogLevel = \"trace\"\n")
+
+	err = cfg.Reload()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	assert.True(t, cfg.Current().RedactMessageLogs)
+	assert.Contains(t, logBuf.String(), "level=warning")
+	assert.Contains(t, logBuf.String(), "only IRC wire and core mm-go-irckit logs are redacted")
+	assert.Contains(t, logBuf.String(), "mattermost (ClientLogLevel=debug)")
+	assert.NotContains(t, logBuf.String(), "slack")
+
+	// Global debug with default client log levels still emits partial-coverage warning.
+	logBuf.Reset()
+	writeTestFile(t, cfgPath, "debug = true\nRedactMessageLogs = true\n")
+
+	err = cfg.Reload()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	assert.True(t, cfg.Current().RedactMessageLogs)
+	assert.Contains(t, logBuf.String(), "level=warning")
+	assert.Contains(t, logBuf.String(), "only IRC wire and core mm-go-irckit logs are redacted")
+	assert.NotContains(t, logBuf.String(), "verbose upstream client/API logging")
+
+	// Non-debug/non-trace still emits partial-coverage warning because bridge/media/SDK INFO+ logs are not redacted.
+	logBuf.Reset()
+	writeTestFile(t, cfgPath, "debug = false\ntrace = false\nRedactMessageLogs = true\n")
+
+	err = cfg.Reload()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	assert.True(t, cfg.Current().RedactMessageLogs)
+	assert.Contains(t, logBuf.String(), "only IRC wire and core mm-go-irckit logs are redacted")
+	assert.NotContains(t, logBuf.String(), "verbose upstream client/API logging")
+
+	// Explicit ClientAPILogLevel="warn" and implicit Profiling+Debug ("warn") both warn on API request logs.
+	logBuf.Reset()
+	writeTestFile(t, cfgPath, "debug = true\nprofiling = true\nRedactMessageLogs = true\n")
+
+	err = cfg.Reload()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	assert.True(t, cfg.Current().RedactMessageLogs)
+	assert.Contains(t, logBuf.String(), "ClientAPILogLevel=warn")
+	assert.Contains(t, logBuf.String(), "API request logs")
+
+	// Explicit ClientAPILogLevel="error" with ClientLogLevel="info" does not trigger the client/API warning.
+	logBuf.Reset()
+	writeTestFile(t, cfgPath, "debug = false\nRedactMessageLogs = true\n[mattermost]\nClientLogLevel = \"info\"\nClientAPILogLevel = \"error\"\n")
+
+	err = cfg.Reload()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	assert.NotContains(t, logBuf.String(), "verbose upstream client/API logging")
+
+	// Implicit Profiling + Trace sets ClientAPILogLevel="trace" and warns.
+	logBuf.Reset()
+	writeTestFile(t, cfgPath, "trace = true\nprofiling = true\nRedactMessageLogs = true\n")
+
+	err = cfg.Reload()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	assert.True(t, cfg.Current().RedactMessageLogs)
+	assert.Contains(t, logBuf.String(), "ClientAPILogLevel=trace")
+
+	// Disable via TOML and reload.
+	logBuf.Reset()
+	writeTestFile(t, cfgPath, "debug = true\nRedactMessageLogs = false\n")
+
+	err = cfg.Reload()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	assert.False(t, cfg.Current().RedactMessageLogs)
+	assert.NotContains(t, logBuf.String(), "RedactMessageLogs is enabled")
+}
+
+func TestRedactMessageLogsFlagsEnvRevertAndIncludeConfig(t *testing.T) {
+	cfgPath := filepath.Join(t.TempDir(), "matterircd.toml")
+	writeTestFile(t, cfgPath, "debug = true\nRedactMessageLogs = false\n")
+
+	// CLI --redact-logs overrides TOML false.
+	cliFlags := pflag.NewFlagSet("test-redact-cli", pflag.ContinueOnError)
+	cliFlags.Bool("redact-logs", false, "")
+
+	err := cliFlags.Parse([]string{"--redact-logs"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cfgCLI, err := Load(cfgPath, cliFlags)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Cleanup(cfgCLI.Close)
+	assert.True(t, cfgCLI.Current().RedactMessageLogs)
+
+	// CLI --redact-logs=false overrides TOML true.
+	writeTestFile(t, cfgPath, "RedactMessageLogs = true\n")
+
+	cliFlagsFalse := pflag.NewFlagSet("test-redact-cli-false", pflag.ContinueOnError)
+	cliFlagsFalse.Bool("redact-logs", false, "")
+
+	err = cliFlagsFalse.Parse([]string{"--redact-logs=false"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cfgCLIFalse, err := Load(cfgPath, cliFlagsFalse)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Cleanup(cfgCLIFalse.Close)
+	assert.False(t, cfgCLIFalse.Current().RedactMessageLogs)
+
+	// Environment variable MATTERIRCD_REDACT_MESSAGE_LOGS works.
+	writeTestFile(t, cfgPath, "debug = true\n")
+	t.Setenv("MATTERIRCD_REDACT_MESSAGE_LOGS", "true")
+
+	envFlags := pflag.NewFlagSet("test-redact-env", pflag.ContinueOnError)
+	envFlags.Bool("redact-logs", false, "")
+
+	cfgEnv, err := Load(cfgPath, envFlags)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Cleanup(cfgEnv.Close)
+	assert.True(t, cfgEnv.Current().RedactMessageLogs)
+
+	// Removing RedactMessageLogs from TOML on reload reverts it to false.
+	t.Setenv("MATTERIRCD_REDACT_MESSAGE_LOGS", "")
+	writeTestFile(t, cfgPath, "RedactMessageLogs = true\n")
+
+	cfgRevert, err := Load(cfgPath, pflag.NewFlagSet("test-redact-revert", pflag.ContinueOnError))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Cleanup(cfgRevert.Close)
+	assert.True(t, cfgRevert.Current().RedactMessageLogs)
+
+	writeTestFile(t, cfgPath, "debug = true\n")
+
+	err = cfgRevert.Reload()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	assert.False(t, cfgRevert.Current().RedactMessageLogs)
+
+	// IncludeConfig override enables RedactMessageLogs.
+	incPath := filepath.Join(t.TempDir(), "override.toml")
+	writeTestFile(t, incPath, "RedactMessageLogs = true\n")
+	writeTestFile(t, cfgPath, "RedactMessageLogs = false\nIncludeConfig = \""+filepath.ToSlash(incPath)+"\"\n")
+
+	cfgInc, err := Load(cfgPath, pflag.NewFlagSet("test-redact-inc", pflag.ContinueOnError))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Cleanup(cfgInc.Close)
+	assert.True(t, cfgInc.Current().RedactMessageLogs)
+
+	// MATTERIRCD_REDACTMESSAGELOGS (no underscores) and Go stdlib flag.Bool bridged via pflag.AddGoFlagSet.
+	writeTestFile(t, cfgPath, "debug = true\n")
+	t.Setenv("MATTERIRCD_REDACTMESSAGELOGS", "true")
+
+	cfgEnvCompact, err := Load(cfgPath, pflag.NewFlagSet("test-redact-env-compact", pflag.ContinueOnError))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Cleanup(cfgEnvCompact.Close)
+	assert.True(t, cfgEnvCompact.Current().RedactMessageLogs)
+
+	goFS := flag.NewFlagSet("test-main-flags", flag.ContinueOnError)
+	goFS.Bool("redact-logs", false, "")
+
+	pFS := pflag.NewFlagSet("test-main-pflags", pflag.ContinueOnError)
+	pFS.AddGoFlagSet(goFS)
+
+	err = pFS.Parse([]string{"--redact-logs=false"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cfgGoFlag, err := Load(cfgPath, pFS)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Cleanup(cfgGoFlag.Close)
+	assert.False(t, cfgGoFlag.Current().RedactMessageLogs)
 }

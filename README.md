@@ -133,12 +133,14 @@ MaxSize = "50MB"
 
 ```bash
 Usage of ./matterircd:
-      --bind string      interface:port to bind to, or a path to bind to a Unix socket. (default "127.0.0.1:6667")
-      --conf string      config file (default "matterircd.toml")
-      --debug            enable debug logging
-      --tlsbind string   interface:port to bind to. (e.g 127.0.0.1:6697)
-      --tlsdir string    directory to look for key.pem and cert.pem. (default ".")
-      --version          show version
+      --bind string            interface:port to bind to, or a path to bind to a Unix socket. (default "127.0.0.1:6667")
+      --conf string            config file (default "matterircd.toml")
+      --debug                  enable debug logging
+      --profilingbind string   interface:port to bind the profiling server to. (default "127.0.0.1:6060")
+      --redact-logs            redact sensitive message content in IRC wire and core mm-go-irckit logs (bridge/media/SDK logs are not redacted)
+      --tlsbind string         interface:port to bind to. (e.g 127.0.0.1:6697)
+      --tlsdir string          directory to look for key.pem and cert.pem. (default ".")
+      --version                show version
 ```
 
 Matterircd will listen by default on localhost port 6667.

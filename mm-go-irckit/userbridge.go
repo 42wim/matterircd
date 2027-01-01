@@ -64,9 +64,11 @@ const (
 	shedTypingPercent = 50
 	shedStatusPercent = 75
 
-	statusOnline  = "online"
-	statusAway    = "away"
-	statusOffline = "offline"
+	statusOnline    = "online"
+	statusActive    = "active"
+	statusAvailable = "available"
+	statusAway      = "away"
+	statusOffline   = "offline"
 )
 
 type ctxMutex struct {
@@ -2290,8 +2292,13 @@ func (u *User) handleFileEvent(br bridge.Bridger, sessionGen uint64, event *brid
 		}
 
 		if event.MessageID != "" && u.hasDeliveredFile(seenKey, event.MessageID, f) {
-			if !fileLogExcluded {
-				logger.Debugf("Skipping duplicate file %q for message %s in %s", cmp.Or(f.Name, f.URL), event.MessageID, seenKey)
+			if debugEnabled && !fileLogExcluded {
+				fileLabel := cmp.Or(f.Name, f.URL)
+				if u.redactMessageLogs() {
+					fileLabel = config.RedactLogPayload(fileLabel)
+				}
+
+				logger.Debugf("Skipping duplicate file %q for message %s in %s", fileLabel, event.MessageID, seenKey)
 			}
 
 			continue
@@ -2657,7 +2664,7 @@ func (u *User) handleSelfStatusChangeEventFor(br bridge.Bridger, event *bridge.S
 	}
 
 	switch status {
-	case statusOnline, "active", "available":
+	case statusOnline, statusActive, statusAvailable:
 		if u.away.Load() {
 			logger.Debug("setting myself online")
 			u.away.Store(false)
@@ -2669,7 +2676,14 @@ func (u *User) handleSelfStatusChangeEventFor(br bridge.Bridger, event *bridge.S
 		}
 	// Ignore `offline` status changes to prevent bouncing between being marked away and not.
 	case statusOffline:
-		logger.Tracef("doing nothing as status %s", event.Status)
+		if logger.Logger.IsLevelEnabled(logrus.TraceLevel) {
+			logStatus := event.Status
+			if u.redactMessageLogs() {
+				logStatus = redactStatusForLog(event.Status)
+			}
+
+			logger.Tracef("doing nothing as status %s", logStatus)
+		}
 	default:
 		if !u.away.Load() {
 			logger.Debug("setting myself away")
@@ -5707,7 +5721,7 @@ func (u *User) openBridge(protocol string, eventChan chan *bridge.Event, onSynce
 		return br, err
 	case serviceGoogleChat:
 		onAuthPrompt := func(prompt googlechatclient.AuthPrompt) {
-			u.sendServerNotice(prompt.Message, serviceGoogleChat)
+			u.sendRedactedServerNotice(prompt.Message, serviceGoogleChat)
 		}
 
 		br, _, err := googlechat.New(u.ctx, u.cfg, cred, eventChan, onSynced, onWsError, onAuthPrompt)
@@ -6428,6 +6442,11 @@ func (u *User) isLogExcludedResolvedChannelMsg(br bridge.Bridger, brCfg *config.
 
 func (u *User) logHiddenReaction(br bridge.Bridger, sender *bridge.UserInfo, channelType, channelID, text, reaction string) {
 	if logger.Logger.IsLevelEnabled(logrus.DebugLevel) && !u.isLogExcludedChannelSender(br, br.BridgeConfig(), sender, channelType, channelID) {
+		if u.redactMessageLogs() {
+			logger.Debug("Not showing reaction: " + text + config.RedactLogPayload(reaction))
+			return
+		}
+
 		logger.Debug("Not showing reaction: " + text + reaction)
 	}
 }
@@ -6466,6 +6485,11 @@ func (u *User) currentBridgeLockFree() bridge.Bridger {
 
 func (u *User) traceBridgeEvent(br bridge.Bridger, event *bridge.Event) {
 	if logger.Logger.IsLevelEnabled(logrus.TraceLevel) && !u.isLogExcludedBridgeEventFor(br, bridgeConfigOf(br), event) {
+		if u.redactMessageLogs() {
+			logger.Tracef("eventchan %s", formatRedactedBridgeEvent(event))
+			return
+		}
+
 		logger.Tracef("eventchan %s", spew.Sdump(event))
 	}
 }
@@ -7636,7 +7660,7 @@ func (u *User) handleBannerChangeEvent(e *bridge.BannerChangeEvent) {
 		Trailing: noticeMsg,
 	}
 
-	_ = u.Encode(msg)
+	_ = u.encodeRedactedNotice(msg)
 
 	// Also as a message from the service bot, so it shows in its query window.
 	if br := u.currentBridge(); br != nil && br.Protocol() == serviceMatrix {
@@ -8200,7 +8224,41 @@ func (u *User) isSessionStopped() bool {
 	return stopped
 }
 
-func (u *User) fireDisconnectNotice(gen uint64, protocol, noticeMsg string) {
+func formatDisconnectNotices(protoName, reason string, uptime time.Duration) (string, string) {
+	noticeMsg := formatDisconnectNotice(protoName, reason, uptime)
+	cleanReason := sanitizeIRCTrailing(reason)
+
+	if cleanReason == "" {
+		return noticeMsg, ""
+	}
+
+	return noticeMsg, formatDisconnectNotice(protoName, config.RedactLogPayload(cleanReason), uptime)
+}
+
+func (u *User) emitDisconnectNotice(protocol, noticeMsg, redactedNoticeMsg string) {
+	if redactedNoticeMsg != "" {
+		u.sendServerNoticeWithRedactedLog(noticeMsg, redactedNoticeMsg, protocol)
+
+		return
+	}
+
+	u.sendServerNotice(noticeMsg, protocol)
+}
+
+func (u *User) logDeferredDisconnectNotice(noticeMsg, redactedNoticeMsg string, grace time.Duration) {
+	if !logger.Logger.IsLevelEnabled(logrus.DebugLevel) {
+		return
+	}
+
+	logNotice := noticeMsg
+	if redactedNoticeMsg != "" && u.redactMessageLogs() {
+		logNotice = redactedNoticeMsg
+	}
+
+	logger.Debugf("%s (deferring IRC notice for %s)", logNotice, grace)
+}
+
+func (u *User) fireDisconnectNotice(gen uint64, protocol, noticeMsg, redactedNoticeMsg string) {
 	u.connMu.Lock()
 	if !u.disconnectPending || u.disconnectTimerGen != gen || u.connState.Load() != connStateDisconnected {
 		u.connMu.Unlock()
@@ -8216,7 +8274,7 @@ func (u *User) fireDisconnectNotice(gen uint64, protocol, noticeMsg string) {
 		return
 	}
 
-	u.sendServerNotice(noticeMsg, protocol)
+	u.emitDisconnectNotice(protocol, noticeMsg, redactedNoticeMsg)
 }
 
 func (u *User) handleBridgeDisconnect(protocol, reason string, routine bool) {
@@ -8252,13 +8310,13 @@ func (u *User) handleBridgeDisconnect(protocol, reason string, routine bool) {
 	u.reconnectEventConsumed = false
 	u.cancelDisconnectTimerLocked()
 
-	noticeMsg := formatDisconnectNotice(protoName, reason, uptime)
+	noticeMsg, redactedNoticeMsg := formatDisconnectNotices(protoName, reason, uptime)
 
 	if grace > 0 {
 		gen := u.disconnectTimerGen
 		u.disconnectPending = true
 		u.disconnectTimer = time.AfterFunc(grace, func() {
-			u.fireDisconnectNotice(gen, protocol, noticeMsg)
+			u.fireDisconnectNotice(gen, protocol, noticeMsg, redactedNoticeMsg)
 		})
 		u.connMu.Unlock()
 
@@ -8268,7 +8326,7 @@ func (u *User) handleBridgeDisconnect(protocol, reason string, routine bool) {
 			return
 		}
 
-		logger.Debugf("%s (deferring IRC notice for %s)", noticeMsg, grace)
+		u.logDeferredDisconnectNotice(noticeMsg, redactedNoticeMsg, grace)
 
 		return
 	}
@@ -8279,7 +8337,7 @@ func (u *User) handleBridgeDisconnect(protocol, reason string, routine bool) {
 		return
 	}
 
-	u.sendServerNotice(noticeMsg, protocol)
+	u.emitDisconnectNotice(protocol, noticeMsg, redactedNoticeMsg)
 }
 
 func (u *User) handleBridgeAuthExpired(protocol, reason string) {
@@ -8316,8 +8374,11 @@ func (u *User) handleBridgeAuthExpired(protocol, reason string) {
 	u.connMu.Unlock()
 
 	detail := ""
-	if reason != "" {
-		detail = " (" + sanitizeIRCTrailing(reason) + ")"
+	redactedDetail := ""
+
+	if cleanReason := sanitizeIRCTrailing(reason); cleanReason != "" {
+		detail = " (" + cleanReason + ")"
+		redactedDetail = " (" + config.RedactLogPayload(cleanReason) + ")"
 	}
 
 	upSuffix := ""
@@ -8325,7 +8386,13 @@ func (u *User) handleBridgeAuthExpired(protocol, reason string) {
 		upSuffix = " (up " + up + ")"
 	}
 
-	u.sendServerNotice(fmt.Sprintf("\x02\x0304SESSION EXPIRED\x03\x02: Disconnected from %s%s — please re-authenticate%s", protoName, detail, upSuffix), protocol)
+	wireText := fmt.Sprintf("\x02\x0304SESSION EXPIRED\x03\x02: Disconnected from %s%s — please re-authenticate%s", protoName, detail, upSuffix)
+	if redactedDetail != "" {
+		redactedText := fmt.Sprintf("\x02\x0304SESSION EXPIRED\x03\x02: Disconnected from %s%s — please re-authenticate%s", protoName, redactedDetail, upSuffix)
+		u.sendServerNoticeWithRedactedLog(wireText, redactedText, protocol)
+	} else {
+		u.sendServerNotice(wireText, protocol)
+	}
 
 	if u.Srv == nil || protocol == "" {
 		return
@@ -8728,6 +8795,28 @@ func (u *User) migrateGlobalLastEvent(tx *bolt.Tx, proto string) {
 	}
 }
 
+var protocolDisplayNames = map[string]string{
+	serviceMatrix:     "[matrix]",
+	serviceMattermost: "Mattermost",
+	serviceSlack:      "Slack",
+	serviceMastodon:   "Mastodon",
+	serviceMsTeams:    "MSTeams",
+	serviceGoogleChat: "GoogleChat",
+	serviceRocketChat: "Rocket.Chat",
+	serviceSignal:     "Signal",
+	serviceWhatsApp:   "WhatsApp",
+}
+
+func isKnownProtocolServerName(name string) bool {
+	for _, display := range protocolDisplayNames {
+		if name == display {
+			return true
+		}
+	}
+
+	return false
+}
+
 func (u *User) protocolServerName(service ...string) string {
 	proto := ""
 	if len(service) > 0 && service[0] != "" {
@@ -8736,32 +8825,15 @@ func (u *User) protocolServerName(service ...string) string {
 		proto = br.Protocol()
 	}
 
-	switch proto {
-	case serviceMatrix:
-		return "[matrix]"
-	case serviceMattermost:
-		return "Mattermost"
-	case serviceSlack:
-		return "Slack"
-	case serviceMastodon:
-		return "Mastodon"
-	case serviceMsTeams:
-		return "MSTeams"
-	case serviceGoogleChat:
-		return "GoogleChat"
-	case serviceRocketChat:
-		return "Rocket.Chat"
-	case serviceSignal:
-		return "Signal"
-	case serviceWhatsApp:
-		return "WhatsApp"
-	default:
-		if proto != "" {
-			return strings.ToUpper(proto[:1]) + proto[1:]
-		}
-
-		return u.Srv.Name()
+	if display, ok := protocolDisplayNames[proto]; ok {
+		return display
 	}
+
+	if proto != "" {
+		return strings.ToUpper(proto[:1]) + proto[1:]
+	}
+
+	return u.Srv.Name()
 }
 
 func (u *User) sendServerNotice(text string, service ...string) {
@@ -8773,4 +8845,26 @@ func (u *User) sendServerNotice(text string, service ...string) {
 	}
 
 	_ = u.Encode(msg)
+}
+
+func (u *User) sendRedactedServerNotice(text string, service ...string) {
+	msg := &irc.Message{
+		Prefix:   &irc.Prefix{Name: u.protocolServerName(service...)},
+		Command:  irc.NOTICE,
+		Params:   []string{"*"},
+		Trailing: "*** " + text,
+	}
+
+	_ = u.encodeRedactedNotice(msg)
+}
+
+func (u *User) sendServerNoticeWithRedactedLog(text, redactedText string, service ...string) {
+	msg := &irc.Message{
+		Prefix:   &irc.Prefix{Name: u.protocolServerName(service...)},
+		Command:  irc.NOTICE,
+		Params:   []string{"*"},
+		Trailing: "*** " + text,
+	}
+
+	_ = u.encodeNoticeWithRedactedTrailing(msg, "*** "+redactedText)
 }

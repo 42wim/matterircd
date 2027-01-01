@@ -15,6 +15,7 @@ import (
 	"github.com/42wim/matterircd/bridge"
 	"github.com/42wim/matterircd/bridge/signal"
 	"github.com/42wim/matterircd/bridge/whatsapp"
+	"github.com/42wim/matterircd/config"
 	"github.com/42wim/matterircd/utils"
 	"github.com/sorcix/irc"
 )
@@ -78,7 +79,7 @@ func loginMatrix(u *User, toUser *User, args []string) {
 	}
 
 	if !u.isValidServer(cred.Server, serviceMatrix) {
-		u.respondService(toUser, "not allowed to connect to "+cred.Server, serviceMatrix)
+		u.respondDisallowedServer(toUser, cred.Server, serviceMatrix)
 		return
 	}
 
@@ -97,7 +98,7 @@ func loginMatrix(u *User, toUser *User, args []string) {
 
 	err := u.loginTo(serviceMatrix)
 	if err != nil {
-		u.respondService(toUser, err.Error(), serviceMatrix)
+		u.respondServiceRedacted(toUser, err.Error(), serviceMatrix)
 		return
 	}
 
@@ -318,7 +319,7 @@ func linkSignal(u *User, toUser *User, args []string) {
 
 	user, password, err := signal.Link(u.ctx, u.cfg, deviceName, onLinkPrompt)
 	if err != nil {
-		u.respondService(toUser, err.Error(), serviceSignal)
+		u.respondServiceRedacted(toUser, err.Error(), serviceSignal)
 
 		return
 	}
@@ -377,7 +378,7 @@ func linkWhatsApp(u *User, toUser *User, args []string) {
 
 	phone, jid, password, err := runWhatsAppLink(u, phoneNumber, deviceName)
 	if err != nil {
-		u.respondService(toUser, err.Error(), serviceWhatsApp)
+		u.respondServiceRedacted(toUser, err.Error(), serviceWhatsApp)
 
 		return
 	}
@@ -446,7 +447,7 @@ func loginBridgeService(u *User, toUser *User, service, displayName, usage strin
 	}
 
 	if cred.Server != "" && !u.isValidServer(cred.Server, service) {
-		u.respondService(toUser, "not allowed to connect to "+cred.Server, service)
+		u.respondDisallowedServer(toUser, cred.Server, service)
 
 		return
 	}
@@ -468,7 +469,7 @@ func loginBridgeService(u *User, toUser *User, service, displayName, usage strin
 
 	err := u.loginTo(service)
 	if err != nil {
-		u.respondService(toUser, err.Error(), service)
+		u.respondServiceRedacted(toUser, err.Error(), service)
 
 		return
 	}
@@ -581,7 +582,7 @@ func loginRocketChat(u *User, toUser *User, args []string) {
 	}
 
 	if !u.isValidServer(cred.Server, serviceRocketChat) {
-		u.respondService(toUser, "not allowed to connect to "+cred.Server, serviceRocketChat)
+		u.respondDisallowedServer(toUser, cred.Server, serviceRocketChat)
 		return
 	}
 
@@ -600,7 +601,7 @@ func loginRocketChat(u *User, toUser *User, args []string) {
 
 	err := u.loginTo(serviceRocketChat)
 	if err != nil {
-		u.respondService(toUser, err.Error(), serviceRocketChat)
+		u.respondServiceRedacted(toUser, err.Error(), serviceRocketChat)
 		return
 	}
 
@@ -725,7 +726,7 @@ func login(u *User, toUser *User, args []string, service string) {
 
 		err := u.loginTo(serviceMastodon)
 		if err != nil {
-			u.respondService(toUser, err.Error(), service)
+			u.respondServiceRedacted(toUser, err.Error(), service)
 			return
 		}
 
@@ -781,7 +782,7 @@ func login(u *User, toUser *User, args []string, service string) {
 
 		err := u.loginTo(serviceSlack)
 		if err != nil {
-			u.respondService(toUser, err.Error(), service)
+			u.respondServiceRedacted(toUser, err.Error(), service)
 			return
 		}
 
@@ -868,7 +869,7 @@ func login(u *User, toUser *User, args []string, service string) {
 	}
 
 	if !u.isValidServer(cred.Server, service) {
-		u.respondService(toUser, "not allowed to connect to "+cred.Server, service)
+		u.respondDisallowedServer(toUser, cred.Server, service)
 		return
 	}
 
@@ -888,7 +889,7 @@ func login(u *User, toUser *User, args []string, service string) {
 
 	err := u.loginTo(serviceMattermost)
 	if err != nil {
-		u.respondService(toUser, err.Error(), service)
+		u.respondServiceRedacted(toUser, err.Error(), service)
 		return
 	}
 
@@ -2768,4 +2769,25 @@ func (u *User) respondService(toUser *User, text string, service ...string) {
 	}
 
 	u.MsgUser(toUser, text)
+}
+
+func (u *User) respondServiceRedacted(toUser *User, text string, service ...string) {
+	if toUser == nil {
+		u.sendRedactedServerNotice(text, service...)
+
+		return
+	}
+
+	u.MsgUser(toUser, text)
+}
+
+func (u *User) respondDisallowedServer(toUser *User, server, service string) {
+	wire := "not allowed to connect to " + server
+	if toUser == nil {
+		u.sendServerNoticeWithRedactedLog(wire, "not allowed to connect to "+config.RedactLogPayload(server), service)
+
+		return
+	}
+
+	u.MsgUser(toUser, wire)
 }

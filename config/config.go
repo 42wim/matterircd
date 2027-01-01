@@ -133,6 +133,7 @@ type GlobalConfig struct {
 
 	Debug                    bool
 	Trace                    bool
+	RedactMessageLogs        bool
 	Gops                     bool
 	Profiling                bool
 	ProfilingBind            string
@@ -831,6 +832,86 @@ func (c *Config) warnConfigOptions() {
 	}
 }
 
+// IsVerboseClientLogLevel reports whether level is debug or more verbose (debug/trace).
+func IsVerboseClientLogLevel(level string) bool {
+	lvl, err := logrus.ParseLevel(strings.TrimSpace(level))
+
+	return err == nil && lvl >= logrus.DebugLevel
+}
+
+// IsSensitiveClientAPILogLevel reports whether an API call log level is warn or
+// more verbose (warn/info/debug/trace), which can log sensitive request data
+// such as search queries, reaction names, and filenames in upstream clients.
+func IsSensitiveClientAPILogLevel(level string) bool {
+	lvl, err := logrus.ParseLevel(strings.TrimSpace(level))
+
+	return err == nil && lvl >= logrus.WarnLevel
+}
+
+func warnRedactClientLogLevels(rc *RuntimeConfig) {
+	if rc == nil || !rc.RedactMessageLogs {
+		return
+	}
+
+	l := getLogger()
+	if l == nil {
+		return
+	}
+
+	l.Warn("RedactMessageLogs is enabled, but only IRC wire and core mm-go-irckit logs are redacted — bridge, media, and third-party client/SDK/API logs may still contain private content and are not safe to share")
+
+	var affected []string
+
+	for _, section := range [...]string{
+		sectionMattermost, sectionSlack, sectionMatrix, sectionMSTeams,
+		sectionGoogleChat, sectionRocketChat, sectionSignal, sectionWhatsApp,
+	} {
+		bc, sc := rc.protoConfigs(section)
+		if (bc != nil && bc.Disable) || sc == nil {
+			continue
+		}
+
+		clientLevel := strings.ToLower(strings.TrimSpace(sc.ClientLogLevel))
+		apiLevel, _ := rc.ResolveClientAPILogLevel(sc.ClientAPILogLevel)
+
+		clientVerbose := IsVerboseClientLogLevel(clientLevel)
+		apiSensitive := IsSensitiveClientAPILogLevel(apiLevel)
+
+		switch {
+		case clientVerbose && apiSensitive:
+			affected = append(affected, fmt.Sprintf("%s (ClientLogLevel=%s, ClientAPILogLevel=%s)", section, clientLevel, apiLevel))
+		case clientVerbose:
+			affected = append(affected, fmt.Sprintf("%s (ClientLogLevel=%s)", section, clientLevel))
+		case apiSensitive:
+			affected = append(affected, fmt.Sprintf("%s (ClientAPILogLevel=%s)", section, apiLevel))
+		}
+	}
+
+	if len(affected) > 0 {
+		l.Warnf("RedactMessageLogs is enabled, but verbose upstream client/API logging is active for %s — third-party client/SDK and API request logs are not redacted and may contain sensitive content", strings.Join(affected, ", "))
+	}
+}
+
+// RedactLogPayload returns a diagnostic redaction marker containing the byte
+// length of s (e.g. "[redacted, 84B]"), or "" when s is empty.
+func RedactLogPayload(s string) string {
+	if s == "" {
+		return ""
+	}
+
+	return RedactLogPayloadBytes(len(s))
+}
+
+// RedactLogPayloadBytes returns a diagnostic redaction marker for a payload of
+// n bytes (e.g. "[redacted, 84B]").
+func RedactLogPayloadBytes(n int) string {
+	if n < 0 {
+		n = 0
+	}
+
+	return "[redacted, " + strconv.Itoa(n) + "B]"
+}
+
 // BridgeDisabled reports whether the given protocol is disabled.
 func (rc *RuntimeConfig) BridgeDisabled(protocol string) bool {
 	if rc == nil {
@@ -1026,6 +1107,7 @@ func (c *Config) buildRuntimeCfg() *RuntimeConfig {
 
 			Debug:                    c.v.GetBool("debug"),
 			Trace:                    c.v.GetBool("trace"),
+			RedactMessageLogs:        c.v.GetBool("RedactMessageLogs"),
 			Gops:                     c.v.GetBool("gops"),
 			Profiling:                c.v.GetBool("profiling"),
 			ProfilingBind:            c.v.GetString("profilingbind"),
@@ -1378,6 +1460,7 @@ func bindEnvAliases(v *viper.Viper) {
 	_ = v.BindEnv("ai.MaxPostLimit", "MATTERIRCD_AI_MAX_POST_LIMIT", "MATTERIRCD_AI_MAXPOSTLIMIT")
 
 	_ = v.BindEnv("IncludeConfig", "MATTERIRCD_INCLUDE_CONFIG", "MATTERIRCD_INCLUDECONFIG")
+	_ = v.BindEnv("RedactMessageLogs", "MATTERIRCD_REDACT_MESSAGE_LOGS", "MATTERIRCD_REDACTMESSAGELOGS")
 
 	for _, section := range includeConfigSections {
 		if section == "" {
@@ -1403,6 +1486,26 @@ func (c *Config) loadDefaultsOnly() (*Config, error) {
 	return c, nil
 }
 
+func bindFlags(v *viper.Viper, flags *pflag.FlagSet) error {
+	if flags == nil {
+		return nil
+	}
+
+	err := v.BindPFlags(flags)
+	if err != nil {
+		return err
+	}
+
+	if f := flags.Lookup("redact-logs"); f != nil {
+		err = v.BindPFlag("RedactMessageLogs", f)
+		if err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
 func Load(cfgfile string, flags *pflag.FlagSet) (*Config, error) {
 	v := viper.New()
 	if cfgfile != "" {
@@ -1422,18 +1525,16 @@ func Load(cfgfile string, flags *pflag.FlagSet) (*Config, error) {
 		cfgFile: cfgfile,
 	}
 
-	if flags != nil {
-		err := c.v.BindPFlags(flags)
-		if err != nil {
-			return nil, err
-		}
+	err := bindFlags(c.v, flags)
+	if err != nil {
+		return nil, err
 	}
 
 	if cfgfile == "" {
 		return c.loadDefaultsOnly()
 	}
 
-	_, err := os.Stat(cfgfile)
+	_, err = os.Stat(cfgfile)
 	if err != nil {
 		if !errors.Is(err, os.ErrNotExist) {
 			return nil, fmt.Errorf("unable to access config file %q: %w", cfgfile, err)
@@ -1499,6 +1600,8 @@ func (c *Config) publishRuntimeConfig() error {
 	if err != nil {
 		return err
 	}
+
+	warnRedactClientLogLevels(runtimeCfg)
 
 	c.current.Store(runtimeCfg)
 
