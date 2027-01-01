@@ -2083,10 +2083,7 @@ decodeLoop:
 
 		// PRIVMSG can be buffered. QUIT and PART go through the buffer as well, so that what is
 		// held in it is sent before them (and not canceled by them).
-		command := msg.Command
-		if strings.HasPrefix(command, "@") && len(msg.Params) > 0 {
-			command = strings.ToUpper(msg.Params[0])
-		}
+		command, _ := unwrapIncomingCommand(msg)
 
 		switch command {
 		case irc.PRIVMSG, irc.QUIT, irc.PART:
@@ -2215,8 +2212,14 @@ func unwrapIncomingCommand(msg *irc.Message) (string, []string) {
 		return "", nil
 	}
 
-	if strings.HasPrefix(msg.Command, "@") && len(msg.Params) > 0 {
-		return strings.ToUpper(msg.Params[0]), msg.Params[1:]
+	if strings.HasPrefix(msg.Command, "@") {
+		for i, p := range msg.Params {
+			if p != "" {
+				return strings.ToUpper(p), msg.Params[i+1:]
+			}
+		}
+
+		return "", nil
 	}
 
 	return strings.ToUpper(msg.Command), msg.Params

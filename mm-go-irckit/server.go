@@ -1095,16 +1095,24 @@ func (s *server) runDecodedCommand(u *User, job cmdJob) {
 
 	u.recordIRCCommand(job.msg.Command)
 
-	// Redact before running the command so in-place payload mutations (e.g.
-	// Irc2Markdown or parameter joining) cannot defeat credential redaction.
+	// Redact credentials before running the command so in-place payload
+	// mutations (e.g. Irc2Markdown or parameter joining) cannot defeat
+	// credential redaction. Keep a shallow pre-handler snapshot on the stack so
+	// if RedactMessageLogs is live-enabled while the command is in flight,
+	// Executed and handler-error logs still redact the original payload.
 	credMsg := redactIncomingMsg(job.msg)
+	preMsg := *credMsg
 	logMsg := credMsg
 
 	if u.redactMessageLogs() && credMsg == job.msg {
-		logMsg = u.redactIncomingMsgForLog(job.msg)
+		logMsg = u.redactIncomingMsgForLog(&preMsg)
 	}
 
 	err := s.commands.Run(s, u, job.msg)
+
+	if credMsg == job.msg && logMsg == credMsg && u.redactMessageLogs() {
+		logMsg = u.redactIncomingMsgForLog(&preMsg)
+	}
 
 	switch job.msg.Command {
 	case irc.PING, irc.MODE, cmdTagMsg:

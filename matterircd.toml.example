@@ -7,19 +7,22 @@ debug = false
 # enable trace logging (default false)
 trace = false
 
-# Redact private/confidential/sensitive content in logs so debug/trace logging can
-# be left enabled safely for profiling, reconnect troubleshooting, or sharing logs.
-# Replaces sensitive payloads with a byte-length marker (e.g. "[redacted, 84B]")
-# while preserving routing metadata (targets, nicks, commands, timestamps, server
-# operational notices). Live-reloadable; can also be enabled via --redact-logs.
+# Redact private/confidential/sensitive content in IRC wire and core mm-go-irckit
+# debug/trace logs, replacing sensitive payloads with a byte-length marker (e.g.
+# "[redacted, 84B]") while preserving routing metadata (targets, nicks, commands,
+# timestamps, server operational notices). Live-reloadable; can also be enabled
+# via --redact-logs.
 # Covers inbound/outbound IRC PRIVMSG, non-server NOTICE, TOPIC, RPL_TOPIC (332),
-# RPL_LIST (322), AWAY / RPL_AWAY (301), WHOIS custom status / PII (320), PART/QUIT/KICK
-# reasons, Remote status custom notes, failed-send snippets, and mm-go-irckit event/reaction/
+# RPL_LIST (322), AWAY / RPL_AWAY (301), WHOIS/WHO real names & PII (311/352/320),
+# USER real names, PART/QUIT/KICK reasons, Remote status custom notes, banner
+# notices, failed-send/reaction snippets, and mm-go-irckit event/reaction/
 # duplicate-file trace/debug logs. Complements LogExcludeUsers / LogExcludeChannels
 # (which suppress log lines entirely for specific targets).
-# Note: when ClientLogLevel or ClientAPILogLevel is set to "debug" or "trace",
-# upstream matterbridge/*client and third-party SDK logs are not redacted (a WARN
-# is emitted at startup and on reload). (default false)
+# WARNING: Bridge-specific debug/trace dumps (bridge/*), media/ attachment names,
+# and upstream matterbridge/*client / third-party SDK logs (including when
+# ClientLogLevel or ClientAPILogLevel is "debug"/"trace", which emits a startup/
+# reload WARN) are NOT redacted by this option yet — do not assume logs are fully
+# sanitized for external sharing. (default false)
 #RedactMessageLogs = false
 
 # enable gops agent (https://github.com/google/gops)

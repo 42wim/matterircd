@@ -175,6 +175,42 @@ func TestRedactOutboundWireMessages(t *testing.T) {
 			logMustNotHave: []string{"private notice from remote user"},
 		},
 		{
+			name: "remote user on host literally named service sending NOTICE is redacted",
+			msg: &irc.Message{
+				Prefix:   &irc.Prefix{Name: "alice", User: "alice", Host: serviceName},
+				Command:  irc.NOTICE,
+				Params:   []string{"#secret-proj"},
+				Trailing: "private notice from matrix host named service",
+			},
+			wireContains:   "private notice from matrix host named service",
+			logMustContain: []string{"NOTICE #secret-proj :[redacted, 45B]"},
+			logMustNotHave: []string{"private notice from matrix"},
+		},
+		{
+			name: "genuine service-bot NOTICE preserved intact",
+			msg: &irc.Message{
+				Prefix:   &irc.Prefix{Name: "mattermost", User: "mattermost", Host: serviceName},
+				Command:  irc.NOTICE,
+				Params:   []string{"me"},
+				Trailing: "Login OK",
+			},
+			wireContains:   "Login OK",
+			logMustContain: []string{"NOTICE me :Login OK"},
+			logMustNotHave: []string{"[redacted"},
+		},
+		{
+			name: "operational server CTCP PING NOTICE reply intentionally preserved",
+			msg: &irc.Message{
+				Prefix:   &irc.Prefix{Name: "matterircd"},
+				Command:  irc.NOTICE,
+				Params:   []string{"me"},
+				Trailing: "\x01PING 1700000000\x01",
+			},
+			wireContains:   "\x01PING 1700000000\x01",
+			logMustContain: []string{"PING 1700000000"},
+			logMustNotHave: []string{"[redacted"},
+		},
+		{
 			name: "operational server NOTICE preserved intact",
 			msg: &irc.Message{
 				Prefix:   &irc.Prefix{Name: "matterircd"},
@@ -294,6 +330,42 @@ func TestRedactOutboundWireMessages(t *testing.T) {
 			logMustNotHave: []string{"medical leave"},
 		},
 		{
+			name: "RPL_WHOISUSER (311) redacts real name",
+			msg: &irc.Message{
+				Prefix:   &irc.Prefix{Name: "matterircd"},
+				Command:  irc.RPL_WHOISUSER,
+				Params:   []string{"me", "alice", "u-alice", "chat.example", "*"},
+				Trailing: "Alice Confidential Name",
+			},
+			wireContains:   "Alice Confidential Name",
+			logMustContain: []string{"311 me alice u-alice chat.example * :[redacted, 23B]"},
+			logMustNotHave: []string{"Confidential Name"},
+		},
+		{
+			name: "RPL_WHOREPLY (352) redacts real name while preserving hop count",
+			msg: &irc.Message{
+				Prefix:   &irc.Prefix{Name: "matterircd"},
+				Command:  irc.RPL_WHOREPLY,
+				Params:   []string{"me", "#secret-proj", "u-alice", "chat.example", "matterircd", "alice", "H"},
+				Trailing: "0 Alice Private Name",
+			},
+			wireContains:   "0 Alice Private Name",
+			logMustContain: []string{"352 me #secret-proj u-alice chat.example matterircd alice H :0 [redacted, 18B]"},
+			logMustNotHave: []string{"Alice Private Name"},
+		},
+		{
+			name: "RPL_WHOREPLY (352) with empty real name untouched",
+			msg: &irc.Message{
+				Prefix:   &irc.Prefix{Name: "matterircd"},
+				Command:  irc.RPL_WHOREPLY,
+				Params:   []string{"me", "#secret-proj", "u-alice", "chat.example", "matterircd", "alice", "H"},
+				Trailing: "0 ",
+			},
+			wireContains:   ":0",
+			logMustContain: []string{"352 me #secret-proj u-alice chat.example matterircd alice H :0"},
+			logMustNotHave: []string{"[redacted"},
+		},
+		{
 			name: "RPL_WHOISSPECIAL (320) redacts PII with label and custom status, preserves secure: verified",
 			msg: &irc.Message{
 				Prefix:   &irc.Prefix{Name: "matterircd"},
@@ -389,7 +461,7 @@ func TestRedactOutboundWireMessages(t *testing.T) {
 			logMustNotHave: []string{"acquisition offer"},
 		},
 		{
-			name: "ERR_CANNOTSENDTOCHAN (404) redacts failed reaction emoji and preserves cause",
+			name: "ERR_CANNOTSENDTOCHAN (404) redacts failed reaction emoji and remote cause",
 			msg: &irc.Message{
 				Prefix:   &irc.Prefix{Name: "matterircd"},
 				Command:  irc.ERR_CANNOTSENDTOCHAN,
@@ -397,8 +469,32 @@ func TestRedactOutboundWireMessages(t *testing.T) {
 				Trailing: "reaction: project-phoenix-launch could not be added: server error",
 			},
 			wireContains:   "project-phoenix-launch",
-			logMustContain: []string{"404 me #secret-proj :reaction: [redacted, 22B] could not be added: server error"},
-			logMustNotHave: []string{"project-phoenix-launch"},
+			logMustContain: []string{"404 me #secret-proj :reaction: [redacted, 22B] could not be added: [redacted, 12B]"},
+			logMustNotHave: []string{"project-phoenix-launch", "server error"},
+		},
+		{
+			name: "ERR_CANNOTSENDTOCHAN (404) redacts msteamsclient wrapped reaction add error",
+			msg: &irc.Message{
+				Prefix:   &irc.Prefix{Name: "matterircd"},
+				Command:  irc.ERR_CANNOTSENDTOCHAN,
+				Params:   []string{"me", "#secret-proj"},
+				Trailing: `reaction: wave could not be added: msteamsclient: add reaction "secret-teams-key" on 12345: HTTP 400`,
+			},
+			wireContains:   "secret-teams-key",
+			logMustContain: []string{"404 me #secret-proj :reaction: [redacted, 4B] could not be added: [redacted, 65B]"},
+			logMustNotHave: []string{"wave", "secret-teams-key"},
+		},
+		{
+			name: "ERR_CANNOTSENDTOCHAN (404) redacts msteamsclient wrapped reaction remove error",
+			msg: &irc.Message{
+				Prefix:   &irc.Prefix{Name: "matterircd"},
+				Command:  irc.ERR_CANNOTSENDTOCHAN,
+				Params:   []string{"me", "#secret-proj"},
+				Trailing: `reaction: wave could not be removed: msteamsclient: remove reaction "secret-teams-key" on 12345: HTTP 400`,
+			},
+			wireContains:   "secret-teams-key",
+			logMustContain: []string{"404 me #secret-proj :reaction: [redacted, 4B] could not be removed: [redacted, 68B]"},
+			logMustNotHave: []string{"wave", "secret-teams-key"},
 		},
 		{
 			name: "ERR_CANNOTSENDTOCHAN (404) redacts failed reaction removal emoji and preserves cause",
@@ -640,6 +736,69 @@ func TestRedactInboundWireMessages(t *testing.T) {
 			wantLine:       "<- KICK #eng bob :[redacted, 19B]",
 			wantTrailing:   "[redacted, 19B]",
 			mustNotContain: []string{"customer PII"},
+		},
+		{
+			name:           "USER with real name redacted",
+			msg:            &irc.Message{Command: irc.USER, Params: []string{"alice", "0", "*"}, Trailing: "Alice Private Name"},
+			wantLine:       "<- USER alice 0 * :[redacted, 18B]",
+			wantTrailing:   "[redacted, 18B]",
+			mustNotContain: []string{"Alice Private Name"},
+		},
+		{
+			name:           "USER with uncolonized real name param redacted",
+			msg:            &irc.Message{Command: irc.USER, Params: []string{"alice", "0", "*", "AlicePrivate"}},
+			wantLine:       "<- USER alice 0 * :[redacted, 12B]",
+			wantTrailing:   "[redacted, 12B]",
+			mustNotContain: []string{"AlicePrivate"},
+		},
+		{
+			name:           "USER without real name untouched",
+			msg:            &irc.Message{Command: irc.USER, Params: []string{"alice", "0", "*"}},
+			wantLine:       "<- USER alice 0 *",
+			wantTrailing:   "",
+			mustNotContain: []string{"[redacted"},
+		},
+		{
+			name:           "malformed double-space IRCv3 tagged PRIVMSG redacted",
+			msg:            irc.ParseMessage("@label=x  PRIVMSG #eng :private tagged secret"),
+			wantLine:       "<- @label=x PRIVMSG #eng :[redacted, 21B]",
+			wantTrailing:   "[redacted, 21B]",
+			mustNotContain: []string{"private tagged secret"},
+		},
+		{
+			name:           "malformed double-space IRCv3 tagged PASS keeps credential redaction",
+			msg:            irc.ParseMessage("@label=x  PASS supersecret"),
+			wantLine:       "<- PASS [redacted]",
+			wantTrailing:   "",
+			mustNotContain: []string{"supersecret"},
+		},
+		{
+			name:           "malformed double-space IRCv3 tagged service-bot login keeps credential redaction",
+			msg:            irc.ParseMessage("@label=x  PRIVMSG mattermost :login srv team user supersecret"),
+			wantLine:       "<- PRIVMSG mattermost :login [redacted]",
+			wantTrailing:   "login [redacted]",
+			mustNotContain: []string{"supersecret"},
+		},
+		{
+			name:           "malformed IRCv3 tagged frame without command fails closed",
+			msg:            irc.ParseMessage("@label=x :private orphan trailing"),
+			wantLine:       "<- @label=x :[redacted, 23B]",
+			wantTrailing:   "[redacted, 23B]",
+			mustNotContain: []string{"private orphan trailing"},
+		},
+		{
+			name:           "malformed double-space IRCv3 tagged unknown command fails closed",
+			msg:            irc.ParseMessage("@label=x  UNKNOWNCMD #eng :private unknown trailing"),
+			wantLine:       "<- @label=x [redacted, 10B] [redacted, 4B] :[redacted, 24B]",
+			wantTrailing:   "[redacted, 24B]",
+			mustNotContain: []string{"UNKNOWNCMD", "private unknown trailing"},
+		},
+		{
+			name:           "post-strip empty-command malformed frame fails closed",
+			msg:            &irc.Message{Command: "", Params: []string{irc.PRIVMSG, "#eng"}, Trailing: "post-strip secret"},
+			wantLine:       "<-  [redacted, 7B] [redacted, 4B] :[redacted, 17B]",
+			wantTrailing:   "[redacted, 17B]",
+			mustNotContain: []string{"post-strip secret"},
 		},
 		{
 			name:           "PASS stays credential redacted",
@@ -1249,4 +1408,169 @@ func TestRedactOutboundRespectsLogExcludeSkipLog(t *testing.T) {
 	assert.Contains(t, rc.take(), "excluded noisy payload")
 	assert.NotContains(t, logBuf.String(), "PRIVMSG")
 	assert.NotContains(t, logBuf.String(), "excluded noisy payload")
+}
+
+func TestRedactRunDecodedCommandLiveEnableAndMalformed(t *testing.T) {
+	cfgPath := filepath.Join(t.TempDir(), "matterircd.toml")
+
+	err := os.WriteFile(cfgPath, []byte("debug = true\ntrace = true\nRedactMessageLogs = false\n"), 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	testCfg, err := config.Load(cfgPath, pflag.NewFlagSet("test-redact-inflight", pflag.ContinueOnError))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Cleanup(testCfg.Close)
+
+	enableRedaction := func(t *testing.T) {
+		t.Helper()
+
+		writeErr := os.WriteFile(cfgPath, []byte("debug = true\ntrace = true\nRedactMessageLogs = true\n"), 0o600)
+		if writeErr != nil {
+			t.Fatal(writeErr)
+		}
+
+		reloadErr := testCfg.Reload()
+		if reloadErr != nil {
+			t.Fatal(reloadErr)
+		}
+	}
+
+	disableRedaction := func(t *testing.T) {
+		t.Helper()
+
+		writeErr := os.WriteFile(cfgPath, []byte("debug = true\ntrace = true\nRedactMessageLogs = false\n"), 0o600)
+		if writeErr != nil {
+			t.Fatal(writeErr)
+		}
+
+		reloadErr := testCfg.Reload()
+		if reloadErr != nil {
+			t.Fatal(reloadErr)
+		}
+	}
+
+	logBuf := setupTraceLogBuffer(t)
+
+	t.Run("live-enabling during handler execution redacts Executed log and ignores in-place Trailing mutation", func(t *testing.T) {
+		disableRedaction(t)
+
+		srv, ok := ServerConfig{
+			Name:    "matterircd-test",
+			Version: "test",
+			Commands: commands{
+				irc.PRIVMSG: {
+					Command: irc.PRIVMSG,
+					Call: func(_ Server, _ *User, msg *irc.Message) error {
+						enableRedaction(t)
+
+						msg.Trailing = "mutated by handler"
+
+						return nil
+					},
+				},
+			},
+		}.Server().(*server)
+		if !ok {
+			t.Fatal("expected *server")
+		}
+
+		u := NewUserBridge(nil, srv, testCfg, nil)
+		u.Conn = &captureAuditConn{}
+		u.Nick = "me"
+
+		logBuf.Reset()
+		srv.runDecodedCommand(u, cmdJob{
+			msg: &irc.Message{
+				Command:  irc.PRIVMSG,
+				Params:   []string{"#secret-proj"},
+				Trailing: "in-flight secret before reload",
+			},
+		})
+
+		logged := logBuf.String()
+		assert.Contains(t, logged, "Executed")
+		assert.Contains(t, logged, "[redacted, 30B]")
+		assert.NotContains(t, logged, "in-flight secret before reload")
+		assert.NotContains(t, logged, "mutated by handler")
+	})
+
+	t.Run("live-enabling during failing handler redacts Executed and handler error logs while keeping wire error", func(t *testing.T) {
+		disableRedaction(t)
+
+		srv, ok := ServerConfig{
+			Name:    "matterircd-test",
+			Version: "test",
+			Commands: commands{
+				irc.PRIVMSG: {
+					Command: irc.PRIVMSG,
+					Call: func(_ Server, _ *User, _ *irc.Message) error {
+						enableRedaction(t)
+
+						return errors.New("synthetic reload failure")
+					},
+				},
+			},
+		}.Server().(*server)
+		if !ok {
+			t.Fatal("expected *server")
+		}
+
+		rec := &captureAuditConn{}
+		u := NewUserBridge(nil, srv, testCfg, nil)
+		u.Conn = rec
+		u.Nick = "me"
+
+		logBuf.Reset()
+		srv.runDecodedCommand(u, cmdJob{
+			msg: &irc.Message{
+				Command:  irc.PRIVMSG,
+				Params:   []string{"#secret-proj"},
+				Trailing: "failing in-flight secret",
+			},
+		})
+
+		logged := logBuf.String()
+		assert.Contains(t, logged, "Executed")
+		assert.Contains(t, logged, "handler error")
+		assert.Contains(t, logged, "[redacted, 24B]")
+		assert.NotContains(t, logged, "failing in-flight secret")
+
+		wireMsgs := rec.snapshot()
+		if len(wireMsgs) == 0 {
+			t.Fatal("expected handler error PRIVMSG on wire")
+		}
+
+		assert.Contains(t, wireMsgs[len(wireMsgs)-1].Trailing, "failing in-flight secret")
+	})
+
+	t.Run("post-strip empty-command frame in runDecodedCommand fails closed", func(t *testing.T) {
+		enableRedaction(t)
+
+		srv, ok := ServerConfig{Name: "matterircd-test", Version: "test"}.Server().(*server)
+		if !ok {
+			t.Fatal("expected *server")
+		}
+
+		u := NewUserBridge(nil, srv, testCfg, nil)
+		u.Conn = &captureAuditConn{}
+		u.Nick = "me"
+
+		logBuf.Reset()
+		srv.runDecodedCommand(u, cmdJob{
+			msg: &irc.Message{
+				Command:  "",
+				Params:   []string{irc.PRIVMSG, "#secret-proj"},
+				Trailing: "stripped double-space secret",
+			},
+		})
+
+		logged := logBuf.String()
+		assert.Contains(t, logged, "Executed")
+		assert.Contains(t, logged, "[redacted, 28B]")
+		assert.NotContains(t, logged, "stripped double-space secret")
+	})
 }
