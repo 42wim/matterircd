@@ -1124,3 +1124,116 @@ func TestMastodonWhoisBioTruncationGonePreCancelLRUEvictAndLogExclude(t *testing
 
 	assert.False(t, stillStamped)
 }
+
+func TestMastodonUpdateEditEvent(t *testing.T) {
+	createdAt := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	editedAt := createdAt.Add(3 * time.Minute)
+
+	for _, tc := range []struct {
+		name       string
+		unicode    bool
+		wantSuffix string
+	}{
+		{name: "unicode enabled", unicode: true, wantSuffix: " \x1d(✏️edited)\x1d"},
+		{name: "unicode disabled", unicode: false, wantSuffix: " \x1d(edited)\x1d"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfgPath := filepath.Join(t.TempDir(), "matterircd.toml")
+
+			err := os.WriteFile(cfgPath, fmt.Appendf(nil, "[mastodon]\nUnicode = %t\n", tc.unicode), 0o600)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			cfg, err := config.Load(cfgPath, pflag.NewFlagSet("test-edit", pflag.ContinueOnError))
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			evCh := make(chan *bridge.Event, 4)
+
+			m := &Mastodon{
+				ctx:        t.Context(),
+				cfg:        cfg,
+				eventChan:  evCh,
+				serverHost: "mastodon.example",
+				me:         &mastodon.Account{ID: "1", Username: "me", Acct: "me"},
+			}
+
+			// 1. Peer status edit emits post_edited with SuffixEdited and EditedAt timestamp.
+			m.dispatchMastodonEvent(&mastodon.UpdateEditEvent{
+				Status: &mastodon.Status{
+					ID:          "st-1",
+					SpoilerText: "update",
+					Content:     "<p>fixed typo</p>",
+					CreatedAt:   createdAt,
+					EditedAt:    editedAt,
+					Account:     mastodon.Account{ID: "2", Username: "alice", Acct: "alice"},
+				},
+			})
+
+			ev := <-evCh
+
+			chEv, ok := ev.Data.(*bridge.ChannelMessageEvent)
+			if !ok {
+				t.Fatalf("expected ChannelMessageEvent, got %T", ev.Data)
+			}
+
+			assert.Equal(t, "post_edited", chEv.Event)
+			assert.Equal(t, "st-1", chEv.MessageID)
+			assert.Equal(t, "alice", chEv.Sender.Nick)
+			assert.Equal(t, "[CW: update]\nfixed typo"+tc.wantSuffix, chEv.Text)
+			assert.Equal(t, editedAt.UnixMilli(), chEv.CreateAt)
+
+			// 2. Edit with zero EditedAt falls back to CreatedAt.
+			m.dispatchMastodonEvent(&mastodon.UpdateEditEvent{
+				Status: &mastodon.Status{
+					ID:        "st-2",
+					Content:   "<p>fallback ts</p>",
+					CreatedAt: createdAt,
+					Account:   mastodon.Account{ID: "2", Username: "alice", Acct: "alice"},
+				},
+			})
+
+			ev = <-evCh
+
+			chEv, ok = ev.Data.(*bridge.ChannelMessageEvent)
+			if !ok {
+				t.Fatalf("expected ChannelMessageEvent, got %T", ev.Data)
+			}
+
+			assert.Equal(t, "post_edited", chEv.Event)
+			assert.Equal(t, "fallback ts"+tc.wantSuffix, chEv.Text)
+			assert.Equal(t, createdAt.UnixMilli(), chEv.CreateAt)
+
+			// 3. Self status edit marks Sender.Me = true and Ghost = false.
+			m.dispatchMastodonEvent(&mastodon.UpdateEditEvent{
+				Status: &mastodon.Status{
+					ID:       "st-own",
+					Content:  "<p>my edit</p>",
+					EditedAt: editedAt,
+					Account:  mastodon.Account{ID: "1", Username: "me", Acct: "me"},
+				},
+			})
+
+			ev = <-evCh
+
+			chEv, ok = ev.Data.(*bridge.ChannelMessageEvent)
+			if !ok {
+				t.Fatalf("expected ChannelMessageEvent, got %T", ev.Data)
+			}
+
+			assert.Equal(t, "post_edited", chEv.Event)
+			assert.True(t, chEv.Sender.Me)
+			assert.False(t, chEv.Sender.Ghost)
+			assert.Equal(t, "my edit"+tc.wantSuffix, chEv.Text)
+
+			// 4. Typed-nil and empty status events are ignored safely.
+			m.dispatchMastodonEvent((*mastodon.UpdateEvent)(nil))
+			m.dispatchMastodonEvent((*mastodon.UpdateEditEvent)(nil))
+			m.dispatchMastodonEvent((*mastodon.NotificationEvent)(nil))
+			m.dispatchMastodonEvent(&mastodon.UpdateEditEvent{Status: &mastodon.Status{ID: "empty"}})
+			assert.Empty(t, evCh)
+		})
+	}
+}
