@@ -12,6 +12,7 @@ import (
 type seenMessageMeta struct {
 	text     string
 	editedAt int64
+	pinned   bool
 }
 
 type statusVerification struct {
@@ -1163,6 +1164,7 @@ func (sc *stateCache) recordSeenMessage(msg *Message) (seenMessageMeta, bool) {
 	sc.seenMsgs.Add(msg.ID, seenMessageMeta{
 		text:     msg.Text,
 		editedAt: editedAt,
+		pinned:   msg.Pinned,
 	})
 
 	return prev, seen

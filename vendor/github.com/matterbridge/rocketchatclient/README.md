@@ -49,7 +49,7 @@ Two authentication modes are supported via `Credentials`:
    - `stream-notify-logged` (`user-status`, `Users:NameChanged`)
 5. Invokes `Handler.Ready()` once hydration completes and streams are active.
 
-All `Handler` callbacks (`Ready`, `OnMessage`, `OnEdit`, `OnDelete`, `OnReaction`, `OnRoomChange`, `OnPresence`) and optional callbacks (`InviteHandler.OnInvite`, `MemberHandler.OnMember`, `ReconnectHandler.OnReconnect`) execute sequentially on a single event consumer goroutine and must never block.
+All `Handler` callbacks (`Ready`, `OnMessage`, `OnEdit`, `OnDelete`, `OnReaction`, `OnRoomChange`, `OnPresence`) and optional callbacks (`InviteHandler.OnInvite`, `MemberHandler.OnMember`, `PinHandler.OnPin`, `ReconnectHandler.OnReconnect`, `TypingHandler.OnTyping`, `RoomRemoveHandler.OnRoomRemove`, `UsersLoadedHandler.OnUsersLoaded`, `UserUpdateHandler.OnUserUpdate`) execute sequentially on a single event consumer goroutine and must never block.
 
 Heartbeats answer server `ping` frames immediately (preserving frame `id`), send periodic client `ping` frames, and enforce read deadlines so dead connections reconnect automatically with exponential backoff and jitter.
 
