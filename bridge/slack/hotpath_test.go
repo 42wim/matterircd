@@ -783,7 +783,7 @@ func TestSlackPR5aUserInfoDedupReactionMissAndUpdateLastViewed(t *testing.T) {
 	assert.False(t, ok)
 
 	s.handleSlackReaction(t.Context(), "U_MISS2", "C1", "1700000000.000001", "thumbsup", true)
-	s.handleActionMisc(t.Context(), "U_MISS3", "C1", "id1", "", "msg", "post_starred", 1000)
+	s.handleItemPin(t.Context(), "U_MISS3", "C1", &slack.Message{Msg: slack.Msg{Text: "msg", Timestamp: "1700000000.000001"}}, "", subTypePinAdded)
 
 	mu.Lock()
 	gotUserInfoCalls := userInfoCalls
@@ -1095,7 +1095,7 @@ func TestSlackPR5bNewContextClientTimeoutAndMethodCancellation(t *testing.T) {
 
 	s.handleSlackTyping(canceledCtx, &slack.UserTypingEvent{User: "U_MISSING", Channel: "C123"})
 	s.handleSlackReaction(canceledCtx, "U_MISSING", "C123", "1700000000.000001", "thumbsup", true)
-	s.handleActionMisc(canceledCtx, "U_MISSING", "C123", "id1", "", "msg", "post_starred", 1000)
+	s.handleItemPin(canceledCtx, "U_MISSING", "C123", &slack.Message{Msg: slack.Msg{Text: "msg", Timestamp: "1700000000.000001"}}, "", subTypePinAdded)
 	assert.Empty(t, evCh)
 
 	// Canceling New's parent ctx cancels wsCtx and lets handleSlack exit cleanly.
@@ -1304,11 +1304,11 @@ func TestSlackLogExcludeUsers(t *testing.T) {
 	})
 
 	// Excluded user's item event logs nothing; non-excluded user logs normally.
-	s.handleSlackItemEvent(t.Context(), &slack.StarAddedEvent{User: "U_FLUX"})
+	s.handleSlackItemEvent(t.Context(), &slack.PinAddedEvent{User: "U_FLUX"})
 	assert.Empty(t, logBuf.String())
 
-	s.handleSlackItemEvent(t.Context(), &slack.StarAddedEvent{User: "U_GOOD"})
-	assert.Contains(t, logBuf.String(), "StarAdded msg")
+	s.handleSlackItemEvent(t.Context(), &slack.PinAddedEvent{User: "U_GOOD"})
+	assert.Contains(t, logBuf.String(), "PinAdded msg")
 }
 
 func TestSlackLogExcludeChannels(t *testing.T) {
@@ -1729,17 +1729,54 @@ func TestSlackPinChannelFallbackAndMembershipCaching(t *testing.T) {
 	assert.True(t, ok)
 	assert.Equal(t, "C_PIN_REM_FALLBACK", pinRemMsg.ChannelID)
 
-	// StarAddedEvent caches channel membership when missing.
-	s.handleSlackItemEvent(t.Context(), &slack.StarAddedEvent{
+	// PinAddedEvent recovers channel from Item.Message.Channel, timestamp from Item.Timestamp,
+	// and thread reply context from msgThreadRootCache/msgParentCache when ThreadTimestamp is omitted.
+	rootTS := "1700000000.000160"
+	replyTS := "1700000000.000170"
+	alice := &bridge.UserInfo{Nick: "alice", User: "U_ALICE"}
+	s.cachePost("C_PIN_FALLBACK", rootTS, rootTS, alice, "pin root")
+	s.cachePost("C_PIN_FALLBACK", replyTS, rootTS, alice, "pin reply")
+
+	s.handleSlackItemEvent(t.Context(), &slack.PinAddedEvent{
+		User: "U_ALICE",
+		Item: slack.Item{
+			Timestamp: replyTS,
+			Message: &slack.Message{
+				Msg: slack.Msg{Channel: "C_PIN_FALLBACK", Text: "pin reply"},
+			},
+		},
+	})
+
+	evPinCached := <-evCh
+	pinCachedMsg, ok := evPinCached.Data.(*bridge.ChannelMessageEvent)
+	assert.True(t, ok)
+	assert.Equal(t, "C_PIN_FALLBACK", pinCachedMsg.ChannelID)
+	assert.Equal(t, encodeSlackID("C_PIN_FALLBACK", replyTS), pinCachedMsg.MessageID)
+	assert.Equal(t, encodeSlackID("C_PIN_FALLBACK", rootTS), pinCachedMsg.ParentID)
+	assert.Equal(t, "pin reply (re @alice: pin root) \x1d(pinned)\x1d", pinCachedMsg.Text)
+
+	// Legacy StarAddedEvent / StarRemovedEvent are ignored and emit no messages.
+	assert.False(t, s.handleSlackItemEvent(t.Context(), &slack.StarAddedEvent{
 		User: "U_ALICE",
 		Item: slack.StarredItem{
-			Channel: "C_STAR_UNCACHED",
+			Channel: "C_STAR_IGNORED",
 			Message: &slack.Message{
 				Msg: slack.Msg{Text: "starred text", Timestamp: "1700000000.000200"},
 			},
 		},
-	})
-	<-evCh
+	}))
+	assert.False(t, s.handleSlackItemEvent(t.Context(), &slack.StarRemovedEvent{
+		User: "U_ALICE",
+		Item: slack.StarredItem{
+			Channel: "C_STAR_IGNORED",
+			Message: &slack.Message{
+				Msg: slack.Msg{Text: "unstarred text", Timestamp: "1700000000.000200"},
+			},
+		},
+	}))
+	assert.True(t, s.handleSlackItemEvent(t.Context(), (*slack.PinAddedEvent)(nil)))
+	assert.True(t, s.handleSlackItemEvent(t.Context(), (*slack.PinRemovedEvent)(nil)))
+	assert.Empty(t, evCh)
 
 	// Deleted message caches channel membership when missing, unless suppressed by DisableShowOwnModified.
 	s.handleSlackMessageDeleted(t.Context(), &slack.MessageEvent{
@@ -1774,7 +1811,7 @@ func TestSlackPinChannelFallbackAndMembershipCaching(t *testing.T) {
 
 	assert.Contains(t, gotCalls, "C_PIN_FALLBACK")
 	assert.Contains(t, gotCalls, "C_PIN_REM_FALLBACK")
-	assert.Contains(t, gotCalls, "C_STAR_UNCACHED")
+	assert.NotContains(t, gotCalls, "C_STAR_IGNORED")
 	assert.Contains(t, gotCalls, "C_DEL_UNCACHED")
 	assert.NotContains(t, gotCalls, "C_DEL_OWN_SUPPRESSED")
 }

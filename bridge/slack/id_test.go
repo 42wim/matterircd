@@ -287,22 +287,36 @@ func TestFormatPinnedSlackMsg(t *testing.T) {
 	assert.Equal(
 		t,
 		codeBlock+" \x1d(📌pinned)\x1d",
-		formatPinnedSlackMsg(nil, true, itemMsg, "", subTypePinAdded),
+		formatPinnedSlackMsg(nil, true, itemMsg, "", subTypePinAdded, 0, false),
 	)
 	assert.Equal(
 		t,
 		codeBlock+" \x1d(unpinned)\x1d",
-		formatPinnedSlackMsg(nil, false, itemMsg, "", subTypePinRemoved),
+		formatPinnedSlackMsg(nil, false, itemMsg, "", subTypePinRemoved, 0, false),
 	)
 	assert.Equal(
 		t,
 		"hello (re @alice: root) \x1d(📌unpinned)\x1d",
-		formatPinnedSlackMsg(nil, true, &slack.Message{Msg: slack.Msg{Text: "hello\n"}}, " (re @alice: root)", subTypePinRemoved),
+		formatPinnedSlackMsg(nil, true, &slack.Message{Msg: slack.Msg{Text: "hello\n"}}, " (re @alice: root)", subTypePinRemoved, 0, false),
+	)
+	assert.Equal(
+		t,
+		"\x01ACTION waves (re @alice: root) \x1d(📌pinned)\x1d\x01",
+		formatPinnedSlackMsg(nil, true, &slack.Message{Msg: slack.Msg{SubType: subTypeMeMessage, Text: "waves\n"}}, " (re @alice: root)", subTypePinAdded, 0, false),
+	)
+	assert.Equal(
+		t,
+		"> prod \x1d(📌pinned)\x1d",
+		formatPinnedSlackMsg(nil, true, &slack.Message{Msg: slack.Msg{
+			Attachments: []slack.Attachment{{
+				Fields: []slack.AttachmentField{{Title: "Env", Value: "prod", Short: true}},
+			}},
+		}}, "", subTypePinAdded, 100, true),
 	)
 	assert.Equal(
 		t,
 		"\x1d(📌pinned)\x1d",
-		formatPinnedSlackMsg(nil, true, &slack.Message{}, "", subTypePinAdded),
+		formatPinnedSlackMsg(nil, true, &slack.Message{}, "", subTypePinAdded, 0, false),
 	)
 }
 
