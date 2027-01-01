@@ -1479,10 +1479,16 @@ LogExcludeChannels = ["~#flux-tilde", "#ops-renamed"]
 	// Unknown non-empty subtype still enters handleSlackActionPost, and excluded channel suppresses its initial debug line.
 	assert.NotContains(t, logBuf.String(), "handleSlackActionPost")
 
-	// PinAddedEvent / PinRemovedEvent debug logs honor top-level ev.Channel when Item.Channel is empty.
+	// PinAddedEvent / PinRemovedEvent debug logs honor top-level ev.Channel and Item.Message.Channel fallbacks.
 	logBuf.Reset()
 	assert.True(t, s.handleSlackItemEvent(t.Context(), &slack.PinAddedEvent{User: "U_NORMAL", Channel: "C_TILDE"}))
 	assert.True(t, s.handleSlackItemEvent(t.Context(), &slack.PinRemovedEvent{User: "U_NORMAL", Channel: "C_TILDE"}))
+	pinMsgFallback := &slack.PinAddedEvent{
+		User: "U_NORMAL",
+		Item: slack.Item{Message: &slack.Message{Msg: slack.Msg{Channel: "C_TILDE"}}},
+	}
+	assert.True(t, s.isLogExcludedRTMEvent(slack.RTMEvent{Data: pinMsgFallback}))
+	assert.True(t, s.handleSlackItemEvent(t.Context(), pinMsgFallback))
 	assert.Empty(t, logBuf.String())
 
 	// Deleted Slackbot message in an excluded channel stays logged, matching non-deleted Slackbot posts.
@@ -1754,6 +1760,40 @@ func TestSlackPinChannelFallbackAndMembershipCaching(t *testing.T) {
 	assert.Equal(t, encodeSlackID("C_PIN_FALLBACK", replyTS), pinCachedMsg.MessageID)
 	assert.Equal(t, encodeSlackID("C_PIN_FALLBACK", rootTS), pinCachedMsg.ParentID)
 	assert.Equal(t, "pin reply (re @alice: pin root) \x1d(pinned)\x1d", pinCachedMsg.Text)
+
+	// DM PinAddedEvent routes as direct_message with resolved peer receiver.
+	sc.SetDMChannelOpen("D12345678", "U_ALICE")
+	assert.True(t, s.handleSlackItemEvent(t.Context(), &slack.PinAddedEvent{
+		User: "U_ME",
+		Item: slack.Item{
+			Channel: "D12345678",
+			Message: &slack.Message{
+				Msg: slack.Msg{Text: "dm pinned", Timestamp: "1700000000.000180"},
+			},
+		},
+	}))
+
+	evPinDM := <-evCh
+	assert.Equal(t, "direct_message", evPinDM.Type)
+
+	pinDM, ok := evPinDM.Data.(*bridge.DirectMessageEvent)
+	assert.True(t, ok)
+	assert.Equal(t, "D12345678", pinDM.ChannelID)
+	assert.Equal(t, "post_edited", pinDM.Event)
+	assert.Equal(t, "U_ME", pinDM.Sender.User)
+	assert.Equal(t, "U_ALICE", pinDM.Receiver.User)
+	assert.Equal(t, "dm pinned \x1d(pinned)\x1d", pinDM.Text)
+
+	// PinAddedEvent with no channel on any field and nil client are ignored safely.
+	assert.True(t, s.handleSlackItemEvent(t.Context(), &slack.PinAddedEvent{
+		User: "U_ALICE",
+		Item: slack.Item{
+			Message: &slack.Message{
+				Msg: slack.Msg{Text: "orphan pin", Timestamp: "1700000000.000190"},
+			},
+		},
+	}))
+	(&Slack{}).handleItemPin(t.Context(), "U_ALICE", "C_PIN_FALLBACK", &slack.Message{Msg: slack.Msg{Text: "nil client"}}, "", subTypePinAdded)
 
 	// Legacy StarAddedEvent / StarRemovedEvent are ignored and emit no messages.
 	assert.False(t, s.handleSlackItemEvent(t.Context(), &slack.StarAddedEvent{

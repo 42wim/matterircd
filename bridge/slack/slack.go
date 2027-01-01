@@ -1931,11 +1931,11 @@ func rtmEventUserAndChannel(data any) (string, string) {
 		}
 	case *slack.PinAddedEvent:
 		if ev != nil {
-			return ev.User, slackPinChannel(ev.Channel, ev.Item.Channel, ev.Item.Message)
+			return ev.User, slackPinChannel(ev.Item.Channel, ev.Channel, ev.Item.Message)
 		}
 	case *slack.PinRemovedEvent:
 		if ev != nil {
-			return ev.User, slackPinChannel(ev.Channel, ev.Item.Channel, ev.Item.Message)
+			return ev.User, slackPinChannel(ev.Item.Channel, ev.Channel, ev.Item.Message)
 		}
 	case *slack.UserTypingEvent:
 		if ev != nil {
@@ -2549,7 +2549,7 @@ func (s *Slack) emitUserUpdate(ctx context.Context, user slack.User) {
 	})
 }
 
-func slackPinChannel(evChannel, itemChannel string, itemMsg *slack.Message) string {
+func slackPinChannel(itemChannel, evChannel string, itemMsg *slack.Message) string {
 	if ch := cmp.Or(itemChannel, evChannel); ch != "" {
 		return ch
 	}
@@ -2573,13 +2573,13 @@ func (s *Slack) handleSlackItemEvent(ctx context.Context, data any) bool {
 	switch ev := data.(type) {
 	case *slack.PinAddedEvent:
 		if ev != nil {
-			s.dispatchPinEvent(ctx, "PinAdded", ev.User, slackPinChannel(ev.Channel, ev.Item.Channel, ev.Item.Message), ev, ev.Item.Message, ev.Item.Timestamp, subTypePinAdded)
+			s.dispatchPinEvent(ctx, "PinAdded", ev.User, slackPinChannel(ev.Item.Channel, ev.Channel, ev.Item.Message), ev, ev.Item.Message, ev.Item.Timestamp, subTypePinAdded)
 		}
 
 		return true
 	case *slack.PinRemovedEvent:
 		if ev != nil {
-			s.dispatchPinEvent(ctx, "PinRemoved", ev.User, slackPinChannel(ev.Channel, ev.Item.Channel, ev.Item.Message), ev, ev.Item.Message, ev.Item.Timestamp, subTypePinRemoved)
+			s.dispatchPinEvent(ctx, "PinRemoved", ev.User, slackPinChannel(ev.Item.Channel, ev.Channel, ev.Item.Message), ev, ev.Item.Message, ev.Item.Timestamp, subTypePinRemoved)
 		}
 
 		return true
@@ -3182,6 +3182,10 @@ func formatPinnedSlackMsg(cleanup func(string) string, unicode bool, itemMsg *sl
 }
 
 func (s *Slack) handleItemPin(ctx context.Context, userID, channelID string, itemMsg *slack.Message, fallbackTS, kind string) {
+	if s.sc == nil {
+		return
+	}
+
 	suser := s.sc.GetUserContext(ctx, userID)
 	if suser == nil {
 		return
