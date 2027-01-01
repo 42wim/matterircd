@@ -1627,13 +1627,17 @@ func (w *WhatsApp) updateLocalHistory(meta msgMeta, text, eventType string) {
 
 	parentID := w.lookupParentID(meta, id)
 	rawText := text
+	suppressLive := w.cfg != nil && w.cfg.WhatsApp().DisableShowOwnModified
 
 	var historyText, liveText, searchText string
 
 	if eventType == eventPostDeleted {
-		summary := w.formatDeleteSummary(meta.convID, id)
 		historyText = w.appendActionSuffix("", eventPostDeleted)
-		liveText = w.appendActionSuffix(summary, eventPostDeleted)
+		liveText = historyText
+
+		if !suppressLive {
+			liveText = w.appendActionSuffix(w.formatDeleteSummary(meta.convID, id), eventPostDeleted)
+		}
 	} else {
 		liveText = w.appendActionSuffix(rawText, eventType)
 		historyText = liveText
@@ -1664,7 +1668,7 @@ func (w *WhatsApp) updateLocalHistory(meta msgMeta, text, eventType string) {
 
 	w.syncLocalModifiedCaches(id, rawText, eventType)
 
-	if !w.cfg.WhatsApp().DisableShowOwnModified {
+	if !suppressLive {
 		w.sendEvent(liveEv)
 	}
 }

@@ -627,7 +627,7 @@ func (w *WhatsApp) emitChatPost(post *whatsappclient.ChatMessage, eventType stri
 	expiresAt := w.clampedMessageExpiry(eventType, post.ConvID, msgID, createAt, post.ExpiresInSeconds)
 	files, fallback := w.registerPostAttachments(eventType, msgID, post.Attachments, expiresAt)
 
-	texts, ok := w.resolveChatPostTexts(post, fallback, files, msgID, eventType)
+	texts, ok := w.resolveChatPostTexts(post, fallback, files, msgID, eventType, suppressLive)
 	if !ok {
 		if eventType == eventPostEdited {
 			w.updatePostCachesForEvent(post, eventType, msgID, waID, post.SenderJID, "", expiresAt)
@@ -848,14 +848,19 @@ func (w *WhatsApp) resolveChatPostTexts(
 	fallback []whatsappclient.Attachment,
 	files []*bridge.File,
 	msgID, eventType string,
+	suppressLive bool,
 ) (resolvedPostTexts, bool) {
 	if eventType == eventPostDeleted {
-		summary := w.formatDeleteSummary(post.ConvID, msgID)
 		tombstone := w.appendActionSuffix("", eventPostDeleted)
+		live := tombstone
+
+		if !suppressLive {
+			live = w.appendActionSuffix(w.formatDeleteSummary(post.ConvID, msgID), eventPostDeleted)
+		}
 
 		return resolvedPostTexts{
 			history: tombstone,
-			live:    w.appendActionSuffix(summary, eventPostDeleted),
+			live:    live,
 		}, true
 	}
 

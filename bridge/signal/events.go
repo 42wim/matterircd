@@ -617,14 +617,19 @@ func (s *Signal) resolveChatPostTexts(
 	fallback []signalclient.Attachment,
 	files []*bridge.File,
 	msgID, eventType string,
+	suppressLive bool,
 ) (resolvedPostTexts, bool) {
 	if eventType == eventPostDeleted {
-		summary := s.formatDeleteSummary(post.ConvID, msgID)
 		tombstone := s.appendActionSuffix("", eventPostDeleted)
+		live := tombstone
+
+		if !suppressLive {
+			live = s.appendActionSuffix(s.formatDeleteSummary(post.ConvID, msgID), eventPostDeleted)
+		}
 
 		return resolvedPostTexts{
 			history: tombstone,
-			live:    s.appendActionSuffix(summary, eventPostDeleted),
+			live:    live,
 		}, true
 	}
 
@@ -718,7 +723,7 @@ func (s *Signal) emitChatPost(post *signalclient.ChatMessage, eventType string, 
 		files, fallback = s.registerAttachments(msgID, post.Attachments, expiresAt)
 	}
 
-	texts, ok := s.resolveChatPostTexts(post, fallback, files, msgID, eventType)
+	texts, ok := s.resolveChatPostTexts(post, fallback, files, msgID, eventType, suppressLive)
 	if !ok {
 		return
 	}

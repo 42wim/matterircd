@@ -324,7 +324,7 @@ func (h *historyStore) search(query string) []*bridge.Event {
 		ch.entries = pruneExpired(ch.entries, now)
 
 		for _, e := range ch.entries {
-			if strings.Contains(strings.ToLower(e.text), q) {
+			if !e.deleted && strings.Contains(strings.ToLower(e.text), q) {
 				matches = append(matches, e)
 			}
 		}
@@ -439,11 +439,17 @@ func updateEntry(entries []historyEntry, entry historyEntry) (bool, bool) {
 		}
 
 		existing := entries[i]
+		if existing.deleted {
+			if !entry.expiresAt.IsZero() && (existing.expiresAt.IsZero() || entry.expiresAt.Before(existing.expiresAt)) {
+				entries[i].expiresAt = entry.expiresAt
+			}
+
+			return true, false
+		}
+
 		if entry.expiresAt.IsZero() {
 			entry.expiresAt = existing.expiresAt
 		}
-
-		entry.deleted = entry.deleted || existing.deleted
 
 		if entry.parentID == "" {
 			entry.parentID = existing.parentID

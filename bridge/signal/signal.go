@@ -1655,13 +1655,17 @@ func (s *Signal) updateLocalHistory(meta msgMeta, text, eventType string) {
 
 	parentID := s.lookupParentID(meta, id)
 	rawText := text
+	suppressLive := s.cfg != nil && s.cfg.Signal().DisableShowOwnModified
 
 	var historyText, liveText, searchText string
 
 	if eventType == eventPostDeleted {
-		summary := s.formatDeleteSummary(meta.convID, id)
 		historyText = s.appendActionSuffix("", eventPostDeleted)
-		liveText = s.appendActionSuffix(summary, eventPostDeleted)
+		liveText = historyText
+
+		if !suppressLive {
+			liveText = s.appendActionSuffix(s.formatDeleteSummary(meta.convID, id), eventPostDeleted)
+		}
 	} else {
 		liveText = s.appendActionSuffix(rawText, eventType)
 		historyText = liveText
@@ -1691,7 +1695,7 @@ func (s *Signal) updateLocalHistory(meta msgMeta, text, eventType string) {
 
 	s.syncLocalModifiedCaches(id, rawText, eventType)
 
-	if !s.cfg.Signal().DisableShowOwnModified {
+	if !suppressLive {
 		s.sendEvent(liveEv)
 	}
 }
