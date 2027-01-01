@@ -680,6 +680,22 @@ HideBriefReconnects = false
 	assert.True(t, rc.Slack.HideBriefReconnects)
 	assert.True(t, rc.Mastodon.HideBriefReconnects)
 	assert.False(t, rc.Signal.HideBriefReconnects)
+
+	writeTestFile(t, cfgPath, `[bridge]
+HideBriefReconnects = true
+
+[mastodon]
+HideBriefReconnects = false
+`)
+
+	err = cfg.Reload()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	rc = cfg.Current()
+	assert.True(t, rc.Slack.HideBriefReconnects)
+	assert.False(t, rc.Mastodon.HideBriefReconnects)
 }
 
 func TestLogExcludeUsersConfig(t *testing.T) {
