@@ -1941,7 +1941,7 @@ func TestRedactErrorBearingServerNotices(t *testing.T) {
 
 	_ = rc.take()
 
-	u.handleBridgeDisconnect(serviceRocketChat, "ws dial https://secret.internal/ws failed")
+	u.handleBridgeDisconnect(serviceRocketChat, "ws dial https://secret.internal/ws failed", false)
 
 	wire = rc.take()
 	assert.Contains(t, wire, "https://secret.internal/ws")
@@ -1972,7 +1972,7 @@ func TestRedactErrorBearingServerNotices(t *testing.T) {
 	t.Cleanup(uGrace.cancelDisconnectTimer)
 
 	logBuf.Reset()
-	uGrace.handleBridgeDisconnect(serviceRocketChat, "ws dial https://secret.deferred/ws failed")
+	uGrace.handleBridgeDisconnect(serviceRocketChat, "ws dial https://secret.deferred/ws failed", false)
 
 	logged = logBuf.String()
 	assert.Contains(t, logged, "Disconnected from Rocket.Chat ([redacted, 41B]), reconnecting... (deferring IRC notice for 30s)")
