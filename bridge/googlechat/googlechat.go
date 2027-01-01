@@ -21,7 +21,6 @@ import (
 	"github.com/42wim/matterircd/utils"
 	lru "github.com/hashicorp/golang-lru/v2"
 	"github.com/matterbridge/googlechatclient"
-	prefixed "github.com/matterbridge/logrus-prefixed-formatter"
 	"github.com/sirupsen/logrus"
 )
 
@@ -146,13 +145,7 @@ func New(
 	rc := cfg.Current()
 
 	loggerOnce.Do(func() {
-		l := logrus.New()
-		l.SetFormatter(&prefixed.TextFormatter{
-			PrefixPadding: 13,
-			DisableColors: false,
-			FullTimestamp: true,
-		})
-		logger = l.WithFields(logrus.Fields{"prefix": "bridge/googlechat"})
+		logger = bridge.NewLogger("bridge/googlechat")
 	})
 
 	ourlog := logger.Logger
@@ -182,8 +175,10 @@ func New(
 	gc := g.buildClient(rc, cred, onWsConnect, onWsDisconnect, onAuthPrompt)
 	g.gc = gc
 
+	var logState bridge.ClientLogState
+
 	applyRuntimeConfig := func(rc *config.RuntimeConfig) {
-		applyClientRuntimeConfig(ourlog, gc, rc)
+		applyClientRuntimeConfigWithState(ourlog, gc, &logState, rc)
 	}
 
 	applyRuntimeConfig(rc)
@@ -235,12 +230,16 @@ func New(
 }
 
 func applyClientRuntimeConfig(ourlog *logrus.Logger, gc *googlechatclient.Client, rc *config.RuntimeConfig) {
+	applyClientRuntimeConfigWithState(ourlog, gc, nil, rc)
+}
+
+func applyClientRuntimeConfigWithState(ourlog *logrus.Logger, gc *googlechatclient.Client, logState *bridge.ClientLogState, rc *config.RuntimeConfig) {
 	if ourlog != nil {
 		applyBridgeLogLevel(ourlog, rc)
 	}
 
-	if logger != nil {
-		bridge.ApplyClientLogLevels(logger, "googlechatclient", gc, rc, &rc.GoogleChat.SharedConfig)
+	if logger != nil && gc != nil {
+		logState.Apply(logger, "googlechatclient", gc, rc, &rc.GoogleChat.SharedConfig)
 	}
 
 	if gc != nil {

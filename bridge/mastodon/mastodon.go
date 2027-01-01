@@ -21,7 +21,6 @@ import (
 	"github.com/42wim/matterircd/utils"
 	"github.com/davecgh/go-spew/spew"
 	"github.com/hashicorp/golang-lru/v2/simplelru"
-	prefixed "github.com/matterbridge/logrus-prefixed-formatter"
 	"github.com/mattn/go-mastodon"
 	"github.com/sirupsen/logrus"
 )
@@ -42,13 +41,7 @@ var (
 
 func getMastodonLogger() *logrus.Entry {
 	loggerOnce.Do(func() {
-		l := logrus.New()
-		l.SetFormatter(&prefixed.TextFormatter{
-			PrefixPadding: 18,
-			DisableColors: false,
-			FullTimestamp: true,
-		})
-		logger = l.WithFields(logrus.Fields{"prefix": "bridge/mastodon"})
+		logger = bridge.NewLogger("bridge/mastodon")
 	})
 
 	return logger

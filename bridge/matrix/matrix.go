@@ -23,7 +23,6 @@ import (
 	"github.com/42wim/matterircd/config"
 	"github.com/42wim/matterircd/utils"
 	lru "github.com/hashicorp/golang-lru/v2"
-	prefixed "github.com/matterbridge/logrus-prefixed-formatter"
 	"github.com/matterbridge/matrixclient"
 	"github.com/sirupsen/logrus"
 )
@@ -39,14 +38,7 @@ const maxScrollbackLimit = 1000
 var logger = newLogger()
 
 func newLogger() *logrus.Entry {
-	l := logrus.New()
-	l.SetFormatter(&prefixed.TextFormatter{
-		PrefixPadding: 13,
-		DisableColors: false,
-		FullTimestamp: true,
-	})
-
-	return l.WithFields(logrus.Fields{"prefix": "bridge/matrix"})
+	return bridge.NewLogger("bridge/matrix")
 }
 
 const (
@@ -351,7 +343,9 @@ func New(ctx context.Context, cfg *config.Config, cred bridge.Credentials, event
 		opts = append(opts, matrixclient.WithDefaultProvider(provider))
 	}
 
-	clientLevel, apiLevel := bridge.ResolveClientLogLevels(logger, "matrixclient", rc, &rc.Matrix.SharedConfig)
+	var logState bridge.ClientLogState
+
+	clientLevel, apiLevel := logState.Resolve(logger, "matrixclient", rc, &rc.Matrix.SharedConfig)
 	opts = append(opts,
 		matrixclient.WithLogLevel(clientLevel),
 		matrixclient.WithLogAPICalls(apiLevel),
@@ -397,7 +391,7 @@ func New(ctx context.Context, cfg *config.Config, cred bridge.Credentials, event
 
 	setLogLevels := func(rc *config.RuntimeConfig) {
 		setBridgeLogLevel(rc)
-		bridge.ApplyClientLogLevels(logger, "matrixclient", mc, rc, &rc.Matrix.SharedConfig)
+		logState.Apply(logger, "matrixclient", mc, rc, &rc.Matrix.SharedConfig)
 	}
 
 	// The hook keeps this client alive for as long as it is registered, so Logout

@@ -3,10 +3,13 @@ package bridge
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/42wim/matterircd/config"
+	prefixed "github.com/matterbridge/logrus-prefixed-formatter"
 	"github.com/sirupsen/logrus"
 )
 
@@ -496,53 +499,217 @@ type APIStatsProvider interface {
 	GetAPIStats() APIStats
 }
 
-// ResolveClientLogLevels resolves the effective base and API call log levels
-// for an upstream bridge client and logs when non-default levels are enabled.
-func ResolveClientLogLevels(log *logrus.Entry, clientName string, rc *config.RuntimeConfig, sc *config.SharedConfig) (string, string) {
-	clientLevel := "info"
+// NewLogger creates a formatted logrus.Entry for prefix (e.g. "bridge/signal")
+// with PrefixPadding calculated from len(prefix)+1 so logrus-prefixed-formatter
+// emits exactly one space after "<prefix>:" without triggering its
+// PrefixPadding == 0 format-string mismatch.
+func NewLogger(prefix string) *logrus.Entry {
+	l := logrus.New()
+	l.SetFormatter(&prefixed.TextFormatter{
+		PrefixPadding: len(prefix) + 1,
+		DisableColors: false,
+		FullTimestamp: true,
+	})
+
+	return l.WithFields(logrus.Fields{"prefix": prefix})
+}
+
+// ClientLogState tracks the last applied client and API log levels (and
+// RedactMessageLogs warning state) for a bridge session so live config reloads
+// only log and re-apply settings that actually changed.
+type ClientLogState struct {
+	mu             sync.Mutex
+	initialized    bool
+	clientLevel    string
+	apiLevel       string
+	lastRedactWarn string
+}
+
+type resolvedClientLogLevels struct {
+	clientLevel    string
+	clientLabel    string
+	explicitClient bool
+	apiLevel       string
+	logAPI         bool
+	redactWarn     string
+}
+
+func computeClientLogLevels(clientName string, rc *config.RuntimeConfig, sc *config.SharedConfig) resolvedClientLogLevels {
+	res := resolvedClientLogLevels{
+		clientLevel: "info",
+	}
+
 	apiExplicit := ""
 
 	if sc != nil {
 		if trimmed := strings.TrimSpace(sc.ClientLogLevel); trimmed != "" {
-			if log != nil {
-				log.Infof("enabling %s logging: level: %s", clientName, trimmed)
-			}
-
-			clientLevel = strings.ToLower(trimmed)
+			res.clientLabel = trimmed
+			res.clientLevel = strings.ToLower(trimmed)
+			res.explicitClient = true
 		}
 
 		apiExplicit = sc.ClientAPILogLevel
 	}
 
-	apiLevel, logAPI := rc.ResolveClientAPILogLevel(apiExplicit)
-	if logAPI && log != nil {
-		log.Infof("enabling %s API logging: level: %s", clientName, apiLevel)
+	res.apiLevel, res.logAPI = rc.ResolveClientAPILogLevel(apiExplicit)
+	if rc != nil && rc.RedactMessageLogs {
+		res.redactWarn = formatRedactClientLogWarning(clientName, res.clientLevel, res.apiLevel)
 	}
 
-	if rc != nil && rc.RedactMessageLogs && log != nil {
-		clientVerbose := config.IsVerboseClientLogLevel(clientLevel)
-		apiSensitive := config.IsSensitiveClientAPILogLevel(apiLevel)
-
-		switch {
-		case clientVerbose && apiSensitive:
-			log.Warnf("RedactMessageLogs is enabled, but %s ClientLogLevel=%s and ClientAPILogLevel=%s — upstream client/SDK and API request logs are not redacted and may contain sensitive content", clientName, clientLevel, apiLevel)
-		case clientVerbose:
-			log.Warnf("RedactMessageLogs is enabled, but %s ClientLogLevel=%s — upstream client/SDK debug/trace logs are not redacted and may contain sensitive content", clientName, clientLevel)
-		case apiSensitive:
-			log.Warnf("RedactMessageLogs is enabled, but %s ClientAPILogLevel=%s — upstream API request logs are not redacted and may contain sensitive content", clientName, apiLevel)
-		}
-	}
-
-	return clientLevel, apiLevel
+	return res
 }
 
-// ApplyClientLogLevels resolves and applies base and API call log levels to c.
-func ApplyClientLogLevels(log *logrus.Entry, clientName string, c LogLevelSetter, rc *config.RuntimeConfig, sc *config.SharedConfig) {
+func formatRedactClientLogWarning(clientName, clientLevel, apiLevel string) string {
+	clientVerbose := config.IsVerboseClientLogLevel(clientLevel)
+	apiSensitive := config.IsSensitiveClientAPILogLevel(apiLevel)
+
+	switch {
+	case clientVerbose && apiSensitive:
+		return fmt.Sprintf("RedactMessageLogs is enabled, but %s ClientLogLevel=%s and ClientAPILogLevel=%s — upstream client/SDK and API request logs are not redacted and may contain sensitive content", clientName, clientLevel, apiLevel)
+	case clientVerbose:
+		return fmt.Sprintf("RedactMessageLogs is enabled, but %s ClientLogLevel=%s — upstream client/SDK debug/trace logs are not redacted and may contain sensitive content", clientName, clientLevel)
+	case apiSensitive:
+		return fmt.Sprintf("RedactMessageLogs is enabled, but %s ClientAPILogLevel=%s — upstream API request logs are not redacted and may contain sensitive content", clientName, apiLevel)
+	default:
+		return ""
+	}
+}
+
+type clientLogDelta struct {
+	wasInitialized bool
+	clientChanged  bool
+	apiChanged     bool
+	redactWarn     string
+}
+
+func (d clientLogDelta) shouldLogClient(res resolvedClientLogLevels) bool {
+	if d.wasInitialized {
+		return d.clientChanged
+	}
+
+	return res.explicitClient
+}
+
+func (d clientLogDelta) shouldLogAPI(res resolvedClientLogLevels) bool {
+	if d.wasInitialized {
+		return d.apiChanged
+	}
+
+	return res.logAPI
+}
+
+func logClientLogLevels(log *logrus.Entry, clientName string, res resolvedClientLogLevels, delta clientLogDelta) {
+	if log == nil {
+		return
+	}
+
+	if delta.shouldLogClient(res) {
+		label := res.clientLevel
+		if res.explicitClient {
+			label = res.clientLabel
+		}
+
+		log.Infof("enabling %s logging: level: %s", clientName, label)
+	}
+
+	if delta.shouldLogAPI(res) {
+		log.Infof("enabling %s API logging: level: %s", clientName, res.apiLevel)
+	}
+
+	if delta.redactWarn != "" {
+		log.Warn(delta.redactWarn)
+	}
+}
+
+func (s *ClientLogState) transitionLocked(res resolvedClientLogLevels) clientLogDelta {
+	redactWarn := ""
+	if res.redactWarn != "" && res.redactWarn != s.lastRedactWarn {
+		redactWarn = res.redactWarn
+	}
+
+	delta := clientLogDelta{
+		wasInitialized: s.initialized,
+		clientChanged:  !s.initialized || s.clientLevel != res.clientLevel,
+		apiChanged:     !s.initialized || s.apiLevel != res.apiLevel,
+		redactWarn:     redactWarn,
+	}
+
+	s.initialized = true
+	s.clientLevel = res.clientLevel
+	s.apiLevel = res.apiLevel
+	s.lastRedactWarn = res.redactWarn
+
+	return delta
+}
+
+func (s *ClientLogState) applyLocked(c LogLevelSetter, res resolvedClientLogLevels) clientLogDelta {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	delta := s.transitionLocked(res)
+
+	if !delta.wasInitialized || delta.clientChanged {
+		c.SetLogLevel(res.clientLevel)
+	}
+
+	if !delta.wasInitialized || delta.apiChanged {
+		c.SetLogAPICalls(res.apiLevel)
+	}
+
+	return delta
+}
+
+// Resolve resolves the effective base and API call log levels and logs only
+// when the effective levels or RedactMessageLogs warning have changed since the
+// previous call on s. A nil receiver always logs (matching ResolveClientLogLevels).
+func (s *ClientLogState) Resolve(log *logrus.Entry, clientName string, rc *config.RuntimeConfig, sc *config.SharedConfig) (string, string) {
+	res := computeClientLogLevels(clientName, rc, sc)
+
+	if s == nil {
+		logClientLogLevels(log, clientName, res, clientLogDelta{clientChanged: true, apiChanged: true, redactWarn: res.redactWarn})
+
+		return res.clientLevel, res.apiLevel
+	}
+
+	s.mu.Lock()
+	delta := s.transitionLocked(res)
+	s.mu.Unlock()
+
+	logClientLogLevels(log, clientName, res, delta)
+
+	return res.clientLevel, res.apiLevel
+}
+
+// Apply resolves and applies base and API call log levels to c, skipping
+// duplicate logs and redundant setter calls when effective settings are
+// unchanged since the previous call on s.
+func (s *ClientLogState) Apply(log *logrus.Entry, clientName string, c LogLevelSetter, rc *config.RuntimeConfig, sc *config.SharedConfig) {
 	if c == nil {
 		return
 	}
 
-	clientLevel, apiLevel := ResolveClientLogLevels(log, clientName, rc, sc)
-	c.SetLogLevel(clientLevel)
-	c.SetLogAPICalls(apiLevel)
+	res := computeClientLogLevels(clientName, rc, sc)
+
+	if s == nil {
+		logClientLogLevels(log, clientName, res, clientLogDelta{clientChanged: true, apiChanged: true, redactWarn: res.redactWarn})
+		c.SetLogLevel(res.clientLevel)
+		c.SetLogAPICalls(res.apiLevel)
+
+		return
+	}
+
+	delta := s.applyLocked(c, res)
+
+	logClientLogLevels(log, clientName, res, delta)
+}
+
+// ResolveClientLogLevels resolves the effective base and API call log levels
+// for an upstream bridge client and logs when non-default levels are enabled.
+func ResolveClientLogLevels(log *logrus.Entry, clientName string, rc *config.RuntimeConfig, sc *config.SharedConfig) (string, string) {
+	return (*ClientLogState)(nil).Resolve(log, clientName, rc, sc)
+}
+
+// ApplyClientLogLevels resolves and applies base and API call log levels to c.
+func ApplyClientLogLevels(log *logrus.Entry, clientName string, c LogLevelSetter, rc *config.RuntimeConfig, sc *config.SharedConfig) {
+	(*ClientLogState)(nil).Apply(log, clientName, c, rc, sc)
 }
