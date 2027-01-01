@@ -114,6 +114,24 @@ func TestConnectedStatesAndLifecycleCallbacks(t *testing.T) {
 		t.Fatal("expected non-nil disconnect error")
 	}
 
+	if errors.Is(gotErr, bridge.ErrRoutineReconnect) {
+		t.Fatalf("expected non-routine error, got %v", gotErr)
+	}
+
+	// Post-login routine WS close wraps into bridge.ErrRoutineReconnect.
+	var routineErr error
+
+	m.connected.Store(true)
+	m.handleWsDisconnectCallback(func(err error) {
+		routineErr = err
+	}, errors.Join(matterclient.ErrRoutineReconnect, errors.New("close 1001")))
+
+	assert.False(t, m.Connected())
+
+	if !errors.Is(routineErr, bridge.ErrRoutineReconnect) || !errors.Is(routineErr, matterclient.ErrRoutineReconnect) {
+		t.Fatalf("expected bridge.ErrRoutineReconnect wrapping matterclient.ErrRoutineReconnect, got %v", routineErr)
+	}
+
 	// Post-login auth expiry wraps error and deduplicates duplicate notifications.
 	var authCalls atomic.Int32
 

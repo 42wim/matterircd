@@ -339,6 +339,10 @@ func (r *RocketChat) disconnectHandler(onWsDisconnect []func(error)) func(error)
 			return
 		}
 
+		if errors.Is(err, rocketchatclient.ErrRoutineReconnect) {
+			err = bridge.WrapRoutineReconnect(err)
+		}
+
 		if onDisconnect != nil {
 			onDisconnect(err)
 		}

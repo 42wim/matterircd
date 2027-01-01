@@ -398,6 +398,49 @@ func TestSlackInvalidAuthEvent(t *testing.T) {
 	}
 }
 
+func TestSlackRoutineReconnectWrapping(t *testing.T) {
+	var gotErr error
+
+	s := &Slack{
+		onWsError: func(err error) {
+			gotErr = err
+		},
+	}
+
+	routineCause := errors.Join(slackclient.ErrRoutineReconnect, slack.ErrRTMGoodbye)
+	s.handleSlackDisconnected(&slack.DisconnectedEvent{
+		Intentional: false,
+		Cause:       routineCause,
+	})
+
+	if !errors.Is(gotErr, bridge.ErrRoutineReconnect) || !errors.Is(gotErr, slack.ErrRTMGoodbye) {
+		t.Fatalf("expected bridge.ErrRoutineReconnect wrapping ErrRTMGoodbye, got %v", gotErr)
+	}
+
+	// Ordinary disconnect errors and connection errors must not be marked routine.
+	gotErr = nil
+
+	s.handleSlackDisconnected(&slack.DisconnectedEvent{
+		Intentional: false,
+		Cause:       errors.New("unexpected EOF"),
+	})
+
+	if errors.Is(gotErr, bridge.ErrRoutineReconnect) {
+		t.Fatalf("expected non-routine disconnect error, got %v", gotErr)
+	}
+
+	gotErr = nil
+
+	s.handleSlackConnectionError(&slack.ConnectionErrorEvent{
+		Attempt:  1,
+		ErrorObj: errors.New("dial failed"),
+	})
+
+	if errors.Is(gotErr, bridge.ErrRoutineReconnect) {
+		t.Fatalf("expected non-routine connection error, got %v", gotErr)
+	}
+}
+
 func TestSlackFileAttachments(t *testing.T) {
 	cfg, err := config.Load("", pflag.NewFlagSet("test", pflag.ContinueOnError))
 	if err != nil {

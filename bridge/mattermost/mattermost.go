@@ -1247,6 +1247,10 @@ func (m *Mattermost) handleWsDisconnectCallback(onWsDisconnect func(error), err 
 	}
 	m.startupMu.Unlock()
 
+	if errors.Is(err, matterclient.ErrRoutineReconnect) {
+		err = bridge.WrapRoutineReconnect(err)
+	}
+
 	if onWsDisconnect != nil {
 		onWsDisconnect(err)
 	}

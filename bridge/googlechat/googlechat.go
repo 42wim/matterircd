@@ -637,6 +637,10 @@ func (g *GoogleChat) prepareWsDisconnect(err error) (bool, bool, error) {
 
 	g.connected.Store(false)
 
+	if errors.Is(err, googlechatclient.ErrRoutineReconnect) {
+		err = bridge.WrapRoutineReconnect(err)
+	}
+
 	return false, g.initialLoginDone.Load(), err
 }
 

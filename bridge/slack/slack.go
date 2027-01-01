@@ -2467,7 +2467,12 @@ func (s *Slack) handleSlackDisconnected(ev *slack.DisconnectedEvent) {
 	s.cancelReconnectRefreshRetry()
 
 	if !ev.Intentional && s.onWsError != nil {
-		s.onWsError(ev.Cause)
+		cause := ev.Cause
+		if errors.Is(cause, slackclient.ErrRoutineReconnect) {
+			cause = bridge.WrapRoutineReconnect(cause)
+		}
+
+		s.onWsError(cause)
 	}
 }
 
