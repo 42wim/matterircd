@@ -446,6 +446,10 @@ func (s *Signal) handleWsDisconnect(err error, onWsDisconnect func(error)) {
 		return
 	}
 
+	if errors.Is(err, signalclient.ErrRoutineReconnect) {
+		err = bridge.WrapRoutineReconnect(err)
+	}
+
 	if onWsDisconnect != nil {
 		onWsDisconnect(err)
 	}
