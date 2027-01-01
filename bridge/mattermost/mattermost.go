@@ -23,7 +23,6 @@ import (
 	"github.com/davecgh/go-spew/spew"
 	"github.com/go-viper/mapstructure/v2"
 	lru "github.com/hashicorp/golang-lru/v2"
-	prefixed "github.com/matterbridge/logrus-prefixed-formatter"
 	"github.com/matterbridge/matterclient"
 	"github.com/mattermost/mattermost/server/public/model"
 	"github.com/sirupsen/logrus"
@@ -72,6 +71,7 @@ type Mattermost struct {
 
 	// unregisterReloadHook removes the hook that New registered on the config.
 	unregisterReloadHook func()
+	logState             bridge.ClientLogState
 
 	dmChannelCache   *lru.Cache[string, string]
 	msgParentCache   *lru.Cache[string, CachedPost]
@@ -900,6 +900,10 @@ func newInstanceTag() string {
 }
 
 func applyMattermostLogLevels(ourlog *logrus.Logger, mc *matterclient.Client, rc *config.RuntimeConfig) {
+	applyMattermostLogLevelsWithState(ourlog, mc, nil, rc)
+}
+
+func applyMattermostLogLevelsWithState(ourlog *logrus.Logger, mc *matterclient.Client, logState *bridge.ClientLogState, rc *config.RuntimeConfig) {
 	switch {
 	case rc.Trace:
 		ourlog.SetLevel(logrus.TraceLevel)
@@ -913,11 +917,15 @@ func applyMattermostLogLevels(ourlog *logrus.Logger, mc *matterclient.Client, rc
 		return
 	}
 
-	bridge.ApplyClientLogLevels(logger, "matterclient", mc, rc, &rc.Mattermost.SharedConfig)
+	logState.Apply(logger, "matterclient", mc, rc, &rc.Mattermost.SharedConfig)
 }
 
 func applyMattermostRuntimeConfig(ourlog *logrus.Logger, mc *matterclient.Client, rc *config.RuntimeConfig) {
-	applyMattermostLogLevels(ourlog, mc, rc)
+	applyMattermostRuntimeConfigWithState(ourlog, mc, nil, rc)
+}
+
+func applyMattermostRuntimeConfigWithState(ourlog *logrus.Logger, mc *matterclient.Client, logState *bridge.ClientLogState, rc *config.RuntimeConfig) {
+	applyMattermostLogLevelsWithState(ourlog, mc, logState, rc)
 
 	if mc == nil || rc == nil {
 		return
@@ -940,13 +948,7 @@ func New(ctx context.Context, cfg *config.Config, cred bridge.Credentials, event
 	// races with everything that is logging at that moment, and it has to exist
 	// before anything below logs, or the first failure would panic on a nil logger.
 	loggerOnce.Do(func() {
-		l := logrus.New()
-		l.SetFormatter(&prefixed.TextFormatter{
-			PrefixPadding: 18,
-			DisableColors: false,
-			FullTimestamp: true,
-		})
-		logger = l.WithFields(logrus.Fields{"prefix": "bridge/mattermost"})
+		logger = bridge.NewLogger("bridge/mattermost")
 	})
 
 	ourlog := logger.Logger
@@ -981,7 +983,7 @@ func New(ctx context.Context, cfg *config.Config, cred bridge.Credentials, event
 	// Register hook to update live on reloads. The hook keeps this client alive for as
 	// long as it is registered, so Logout has to remove it again.
 	m.unregisterReloadHook = cfg.RegisterReloadHook(func(newRC *config.RuntimeConfig) {
-		applyMattermostRuntimeConfig(ourlog, mc, newRC)
+		applyMattermostRuntimeConfigWithState(ourlog, mc, &m.logState, newRC)
 	})
 
 	return m, mc, nil
@@ -1294,7 +1296,7 @@ func (m *Mattermost) loginToMattermost(ctx context.Context, ourlog *logrus.Logge
 		mc.Timeout = 10
 	}
 
-	applyMattermostRuntimeConfig(ourlog, mc, rc)
+	applyMattermostRuntimeConfigWithState(ourlog, mc, &m.logState, rc)
 
 	mc.SkipTLSVerify = rc.Mattermost.SkipTLSVerify
 

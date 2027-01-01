@@ -20,7 +20,6 @@ import (
 	"github.com/42wim/matterircd/utils"
 	"github.com/davecgh/go-spew/spew"
 	lru "github.com/hashicorp/golang-lru/v2"
-	prefixed "github.com/matterbridge/logrus-prefixed-formatter"
 	"github.com/matterbridge/slackclient"
 	"github.com/sirupsen/logrus"
 	"github.com/slack-go/slack"
@@ -84,6 +83,7 @@ type Slack struct {
 	wasDisconnected         atomic.Bool
 	disconnectedAt          atomic.Int64
 	unregisterReloadHook    func()
+	logState                bridge.ClientLogState
 	logoutOnce              sync.Once
 	workerMu                sync.Mutex
 	wg                      sync.WaitGroup
@@ -116,14 +116,7 @@ const (
 var logger = newLogger()
 
 func newLogger() *logrus.Entry {
-	ourlog := logrus.New()
-	ourlog.SetFormatter(&prefixed.TextFormatter{
-		PrefixPadding: 13,
-		DisableColors: false,
-		FullTimestamp: true,
-	})
-
-	return ourlog.WithFields(logrus.Fields{"prefix": "bridge/slack"})
+	return bridge.NewLogger("bridge/slack")
 }
 
 func New(ctx context.Context, cfg *config.Config, cred bridge.Credentials, eventChan chan *bridge.Event, onConnect func(), onWsError ...func(error)) (bridge.Bridger, error) {
@@ -172,6 +165,10 @@ func New(ctx context.Context, cfg *config.Config, cred bridge.Credentials, event
 }
 
 func configureBridgeLogging(ourlog *logrus.Logger, sc *slackclient.Client, rc *config.RuntimeConfig) {
+	configureBridgeLoggingWithState(ourlog, sc, nil, rc)
+}
+
+func configureBridgeLoggingWithState(ourlog *logrus.Logger, sc *slackclient.Client, logState *bridge.ClientLogState, rc *config.RuntimeConfig) {
 	switch {
 	case rc.Trace:
 		ourlog.SetLevel(logrus.TraceLevel)
@@ -181,7 +178,7 @@ func configureBridgeLogging(ourlog *logrus.Logger, sc *slackclient.Client, rc *c
 		ourlog.SetLevel(logrus.InfoLevel)
 	}
 
-	bridge.ApplyClientLogLevels(logger, "slackclient", sc, rc, &rc.Slack.SharedConfig)
+	logState.Apply(logger, "slackclient", sc, rc, &rc.Slack.SharedConfig)
 }
 
 func isSlackIDWithPrefix(id string, prefixes ...byte) bool {
@@ -1692,12 +1689,12 @@ func (s *Slack) loginToSlack(ctx context.Context, ourlog *logrus.Logger) (*slack
 
 	// Configure logging before Login() and launching handleSlack so log level
 	// writes never race with concurrent client goroutines.
-	configureBridgeLogging(ourlog, sc, rc)
+	configureBridgeLoggingWithState(ourlog, sc, &s.logState, rc)
 
 	// Register reload hook before starting background goroutines so Logout
 	// always observes a valid unregister function.
 	s.unregisterReloadHook = s.cfg.RegisterReloadHook(func(newRC *config.RuntimeConfig) {
-		configureBridgeLogging(ourlog, sc, newRC)
+		configureBridgeLoggingWithState(ourlog, sc, &s.logState, newRC)
 	})
 
 	err := sc.LoginContext(ctx)

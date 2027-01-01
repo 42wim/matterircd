@@ -331,6 +331,13 @@ func (b *lockedLogBuffer) String() string {
 	return b.buf.String()
 }
 
+func (b *lockedLogBuffer) Reset() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	b.buf.Reset()
+}
+
 func captureConfigLogs(t *testing.T) *lockedLogBuffer {
 	t.Helper()
 
@@ -565,6 +572,37 @@ func TestDeprecationWarningsAndClientLogLevels(t *testing.T) {
 	} {
 		assert.Equal(t, 1, strings.Count(logBuf.String(), want), want)
 	}
+
+	// Reloading with the same deprecated keys does not re-emit duplicate warnings.
+	logBuf.Reset()
+
+	err = cfg.Reload()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	assert.NotContains(t, logBuf.String(), "level=warning")
+
+	// Clearing a deprecated key and later re-introducing it emits the warning again.
+	logBuf.Reset()
+	writeTestFile(t, cfgPath, "[bridge]\nShortenThreadID = 3\n")
+
+	err = cfg.Reload()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	assert.NotContains(t, logBuf.String(), "level=warning")
+
+	logBuf.Reset()
+	writeTestFile(t, cfgPath, "ShortenThreadID = 3\n")
+
+	err = cfg.Reload()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	assert.Equal(t, 1, strings.Count(logBuf.String(), "top-level ShortenThreadID is deprecated"))
 
 	for _, tc := range []struct {
 		rc      RuntimeConfig
@@ -975,34 +1013,51 @@ func TestRedactMessageLogsConfigReloadFlagEnvAndWarnings(t *testing.T) {
 	assert.Contains(t, logBuf.String(), "mattermost (ClientLogLevel=debug)")
 	assert.NotContains(t, logBuf.String(), "slack")
 
-	// Global debug with default client log levels still emits partial-coverage warning.
+	// Reloading with unchanged RedactMessageLogs and client levels suppresses duplicate warnings.
 	logBuf.Reset()
-	writeTestFile(t, cfgPath, "debug = true\nRedactMessageLogs = true\n")
 
 	err = cfg.Reload()
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	assert.True(t, cfg.Current().RedactMessageLogs)
+	assert.NotContains(t, logBuf.String(), "RedactMessageLogs is enabled")
+
+	// Global debug with default client log levels still emits partial-coverage warning on fresh load.
+	logBuf.Reset()
+
+	cfgDebugPath := filepath.Join(t.TempDir(), "matterircd-debug.toml")
+	writeTestFile(t, cfgDebugPath, "debug = true\nRedactMessageLogs = true\n")
+
+	cfgDebug, err := Load(cfgDebugPath, pflag.NewFlagSet("test-redact-debug", pflag.ContinueOnError))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cfgDebug.Close()
+	assert.True(t, cfgDebug.Current().RedactMessageLogs)
 	assert.Contains(t, logBuf.String(), "level=warning")
 	assert.Contains(t, logBuf.String(), "covering IRC wire, core mm-go-irckit, bridge, and media logs")
 	assert.NotContains(t, logBuf.String(), "verbose upstream client/API logging")
 
-	// Non-debug/non-trace still emits partial-coverage warning because upstream client/SDK/API logs are not redacted.
+	// Non-debug/non-trace still emits partial-coverage warning on fresh load because upstream client/SDK/API logs are not redacted.
 	logBuf.Reset()
-	writeTestFile(t, cfgPath, "debug = false\ntrace = false\nRedactMessageLogs = true\n")
 
-	err = cfg.Reload()
+	cfgQuietPath := filepath.Join(t.TempDir(), "matterircd-quiet.toml")
+	writeTestFile(t, cfgQuietPath, "debug = false\ntrace = false\nRedactMessageLogs = true\n")
+
+	cfgQuiet, err := Load(cfgQuietPath, pflag.NewFlagSet("test-redact-quiet", pflag.ContinueOnError))
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	assert.True(t, cfg.Current().RedactMessageLogs)
+	cfgQuiet.Close()
+	assert.True(t, cfgQuiet.Current().RedactMessageLogs)
 	assert.Contains(t, logBuf.String(), "covering IRC wire, core mm-go-irckit, bridge, and media logs")
 	assert.NotContains(t, logBuf.String(), "verbose upstream client/API logging")
 
 	// Explicit ClientAPILogLevel="warn" and implicit Profiling+Debug ("warn") both warn on API request logs.
+	// The base partial-coverage banner is not repeated on reload while RedactMessageLogs stays true.
 	logBuf.Reset()
 	writeTestFile(t, cfgPath, "debug = true\nprofiling = true\nRedactMessageLogs = true\n")
 
@@ -1012,6 +1067,7 @@ func TestRedactMessageLogsConfigReloadFlagEnvAndWarnings(t *testing.T) {
 	}
 
 	assert.True(t, cfg.Current().RedactMessageLogs)
+	assert.NotContains(t, logBuf.String(), "covering IRC wire, core mm-go-irckit, bridge, and media logs")
 	assert.Contains(t, logBuf.String(), "ClientAPILogLevel=warn")
 	assert.Contains(t, logBuf.String(), "API request logs")
 
@@ -1038,7 +1094,7 @@ func TestRedactMessageLogsConfigReloadFlagEnvAndWarnings(t *testing.T) {
 	assert.True(t, cfg.Current().RedactMessageLogs)
 	assert.Contains(t, logBuf.String(), "ClientAPILogLevel=trace")
 
-	// Disable via TOML and reload.
+	// Disable via TOML and reload, then re-enable: re-enabling emits the base banner again.
 	logBuf.Reset()
 	writeTestFile(t, cfgPath, "debug = true\nRedactMessageLogs = false\n")
 
@@ -1049,6 +1105,17 @@ func TestRedactMessageLogsConfigReloadFlagEnvAndWarnings(t *testing.T) {
 
 	assert.False(t, cfg.Current().RedactMessageLogs)
 	assert.NotContains(t, logBuf.String(), "RedactMessageLogs is enabled")
+
+	logBuf.Reset()
+	writeTestFile(t, cfgPath, "debug = false\nRedactMessageLogs = true\n")
+
+	err = cfg.Reload()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	assert.True(t, cfg.Current().RedactMessageLogs)
+	assert.Contains(t, logBuf.String(), "covering IRC wire, core mm-go-irckit, bridge, and media logs")
 }
 
 func TestRedactMessageLogsFlagsEnvRevertAndIncludeConfig(t *testing.T) {

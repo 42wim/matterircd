@@ -16,7 +16,6 @@ import (
 	"github.com/42wim/matterircd/config"
 	"github.com/42wim/matterircd/utils"
 	lru "github.com/hashicorp/golang-lru/v2"
-	prefixed "github.com/matterbridge/logrus-prefixed-formatter"
 	"github.com/matterbridge/rocketchatclient"
 	"github.com/sirupsen/logrus"
 )
@@ -43,14 +42,7 @@ var roomMentionRegexp = regexp.MustCompile(`@(?:room|channel|all|here)(?:\W|$)`)
 var logger = newLogger()
 
 func newLogger() *logrus.Entry {
-	l := logrus.New()
-	l.SetFormatter(&prefixed.TextFormatter{
-		PrefixPadding: 13,
-		DisableColors: false,
-		FullTimestamp: true,
-	})
-
-	return l.WithFields(logrus.Fields{"prefix": "bridge/rocketchat"})
+	return bridge.NewLogger("bridge/rocketchat")
 }
 
 // RocketChat implements bridge.Bridger and rocketchatclient.Handler.
@@ -99,6 +91,7 @@ type RocketChat struct {
 	wg                   sync.WaitGroup
 	logoutOnce           sync.Once
 	unregisterReloadHook func()
+	logState             bridge.ClientLogState
 	host                 string
 }
 
@@ -172,7 +165,7 @@ func (r *RocketChat) finalizeStartup(rc *rocketchatclient.Client, cfg *config.Co
 	r.rc = rc
 	r.host = parseServerHost(rc.BaseURL())
 
-	setLogLevels := makeLogLevelSetter(rc)
+	setLogLevels := r.makeLogLevelSetter(rc)
 	r.unregisterReloadHook = cfg.RegisterReloadHook(setLogLevels)
 
 	if r.authExpired.Load() {
@@ -242,7 +235,7 @@ func (r *RocketChat) goTracked(fn func()) bool {
 }
 
 func (r *RocketChat) buildClientOptions(runtimeCfg *config.RuntimeConfig, onWsDisconnect []func(error)) []rocketchatclient.Option {
-	clientLogLevel, apiLogLevel := bridge.ResolveClientLogLevels(logger, "rocketchatclient", runtimeCfg, &runtimeCfg.RocketChat.SharedConfig)
+	clientLogLevel, apiLogLevel := r.logState.Resolve(logger, "rocketchatclient", runtimeCfg, &runtimeCfg.RocketChat.SharedConfig)
 
 	opts := []rocketchatclient.Option{
 		rocketchatclient.WithOnDisconnect(r.disconnectHandler(onWsDisconnect)),
@@ -384,10 +377,10 @@ func (r *RocketChat) redactErr(err error) error {
 	return config.RedactLogError(r.redactLogs(), err)
 }
 
-func makeLogLevelSetter(rc *rocketchatclient.Client) func(*config.RuntimeConfig) {
+func (r *RocketChat) makeLogLevelSetter(rc *rocketchatclient.Client) func(*config.RuntimeConfig) {
 	return func(runtimeCfg *config.RuntimeConfig) {
 		applyBridgeLogLevel(runtimeCfg)
-		bridge.ApplyClientLogLevels(logger, "rocketchatclient", rc, runtimeCfg, &runtimeCfg.RocketChat.SharedConfig)
+		r.logState.Apply(logger, "rocketchatclient", rc, runtimeCfg, &runtimeCfg.RocketChat.SharedConfig)
 		rc.SetReconnectMessageSyncLimit(reconnectSyncLimit(&runtimeCfg.RocketChat))
 	}
 }

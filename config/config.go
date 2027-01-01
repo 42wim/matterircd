@@ -87,6 +87,11 @@ type Config struct {
 	reloadMu  sync.Mutex
 	reloadGen atomic.Uint64
 
+	// Protected by reloadMu (only accessed from publishRuntimeConfig).
+	lastConfigWarnings map[string]struct{}
+	lastRedactWarned   bool
+	lastRedactAffected string
+
 	hookRunMu       sync.Mutex
 	lastNotifiedGen uint64
 
@@ -789,15 +794,12 @@ func (c *Config) buildFormatterConfig(section string) FormatterConfig {
 	}
 }
 
-func (c *Config) warnConfigOptions() {
-	l := getLogger()
-	if l == nil {
-		return
-	}
+func (c *Config) collectConfigWarnings() []string {
+	var warnings []string
 
 	for _, key := range [...]string{keyShortenThreadID, "ThreadContextColor", "HideThreadIDPrefix"} {
 		if c.v.IsSet(key) {
-			l.Warnf("top-level %s is deprecated and will be removed in a future release; move it under [%s] (or [%s])", key, sectionBridge, sectionCommon)
+			warnings = append(warnings, fmt.Sprintf("top-level %s is deprecated and will be removed in a future release; move it under [%s] (or [%s])", key, sectionBridge, sectionCommon))
 		}
 	}
 
@@ -806,14 +808,14 @@ func (c *Config) warnConfigOptions() {
 		sectionGoogleChat, sectionRocketChat, sectionSignal, sectionWhatsApp,
 	} {
 		if legacyKey := legacyClientLogLevelKey(section); legacyKey != "" && c.v.IsSet(legacyKey) {
-			l.Warnf("%s is deprecated and will be removed in a future release; use %s.ClientLogLevel (or [%s]/[%s] ClientLogLevel) instead", legacyKey, section, sectionBridge, sectionCommon)
+			warnings = append(warnings, fmt.Sprintf("%s is deprecated and will be removed in a future release; use %s.ClientLogLevel (or [%s]/[%s] ClientLogLevel) instead", legacyKey, section, sectionBridge, sectionCommon))
 		}
 	}
 
 	for _, sharedSec := range [...]string{sectionBridge, sectionCommon} {
 		for _, key := range [...]string{"Restrict", "SkipTLSVerify"} {
 			if c.v.IsSet(sharedSec + "." + key) {
-				l.Warnf("%s.%s is protocol-specific and ignored under [%s]; set it per protocol section instead", sharedSec, key, sharedSec)
+				warnings = append(warnings, fmt.Sprintf("%s.%s is protocol-specific and ignored under [%s]; set it per protocol section instead", sharedSec, key, sharedSec))
 			}
 		}
 	}
@@ -822,14 +824,36 @@ func (c *Config) warnConfigOptions() {
 		for _, name := range [...]string{"ReplyContextColor", "ReactionColor"} {
 			key := section + "." + name
 			if _, ok := parseIRCColor(c.v.GetString(key)); !ok {
-				l.Warnf("invalid color %s=%q, use \"\" / \"off\" or an IRC color number from 0 to %d", key, c.v.GetString(key), maxIRCColor)
+				warnings = append(warnings, fmt.Sprintf("invalid color %s=%q, use \"\" / \"off\" or an IRC color number from 0 to %d", key, c.v.GetString(key), maxIRCColor))
 			}
 		}
 	}
 
 	if c.v.IsSet("MessageFilter") {
-		l.Warnf("top-level MessageFilter is ignored; move it under [%s] (or [%s]) or a specific protocol section", sectionBridge, sectionCommon)
+		warnings = append(warnings, fmt.Sprintf("top-level MessageFilter is ignored; move it under [%s] (or [%s]) or a specific protocol section", sectionBridge, sectionCommon))
 	}
+
+	return warnings
+}
+
+func (c *Config) warnConfigOptions() {
+	l := getLogger()
+	if l == nil {
+		return
+	}
+
+	warnings := c.collectConfigWarnings()
+	next := make(map[string]struct{}, len(warnings))
+
+	for _, msg := range warnings {
+		next[msg] = struct{}{}
+
+		if _, seen := c.lastConfigWarnings[msg]; !seen {
+			l.Warn(msg)
+		}
+	}
+
+	c.lastConfigWarnings = next
 }
 
 // IsVerboseClientLogLevel reports whether level is debug or more verbose (debug/trace).
@@ -848,8 +872,11 @@ func IsSensitiveClientAPILogLevel(level string) bool {
 	return err == nil && lvl >= logrus.WarnLevel
 }
 
-func warnRedactClientLogLevels(rc *RuntimeConfig) {
+func (c *Config) warnRedactClientLogLevels(rc *RuntimeConfig) {
 	if rc == nil || !rc.RedactMessageLogs {
+		c.lastRedactWarned = false
+		c.lastRedactAffected = ""
+
 		return
 	}
 
@@ -858,7 +885,11 @@ func warnRedactClientLogLevels(rc *RuntimeConfig) {
 		return
 	}
 
-	l.Warn("RedactMessageLogs is enabled, covering IRC wire, core mm-go-irckit, bridge, and media logs — upstream matterbridge/*client, third-party SDK, and API request logs are not redacted and may still contain sensitive content")
+	if !c.lastRedactWarned {
+		l.Warn("RedactMessageLogs is enabled, covering IRC wire, core mm-go-irckit, bridge, and media logs — upstream matterbridge/*client, third-party SDK, and API request logs are not redacted and may still contain sensitive content")
+
+		c.lastRedactWarned = true
+	}
 
 	var affected []string
 
@@ -887,9 +918,12 @@ func warnRedactClientLogLevels(rc *RuntimeConfig) {
 		}
 	}
 
-	if len(affected) > 0 {
-		l.Warnf("RedactMessageLogs is enabled, but verbose upstream client/API logging is active for %s — third-party client/SDK and API request logs are not redacted and may contain sensitive content", strings.Join(affected, ", "))
+	affectedSummary := strings.Join(affected, ", ")
+	if affectedSummary != "" && affectedSummary != c.lastRedactAffected {
+		l.Warnf("RedactMessageLogs is enabled, but verbose upstream client/API logging is active for %s — third-party client/SDK and API request logs are not redacted and may contain sensitive content", affectedSummary)
 	}
+
+	c.lastRedactAffected = affectedSummary
 }
 
 // RedactLogPayload returns a diagnostic redaction marker containing the byte
@@ -1623,8 +1657,6 @@ func (c *Config) publishRuntimeConfig() error {
 		return err
 	}
 
-	c.warnConfigOptions()
-
 	runtimeCfg := c.buildRuntimeCfg()
 
 	err = validate(runtimeCfg)
@@ -1632,7 +1664,8 @@ func (c *Config) publishRuntimeConfig() error {
 		return err
 	}
 
-	warnRedactClientLogLevels(runtimeCfg)
+	c.warnConfigOptions()
+	c.warnRedactClientLogLevels(runtimeCfg)
 
 	c.current.Store(runtimeCfg)
 

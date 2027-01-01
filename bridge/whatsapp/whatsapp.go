@@ -14,7 +14,6 @@ import (
 	"github.com/42wim/matterircd/config"
 	"github.com/42wim/matterircd/utils"
 	lru "github.com/hashicorp/golang-lru/v2"
-	prefixed "github.com/matterbridge/logrus-prefixed-formatter"
 	"github.com/matterbridge/whatsappclient"
 	"github.com/sirupsen/logrus"
 )
@@ -91,13 +90,7 @@ var (
 
 func initLogger(rc *config.RuntimeConfig) *logrus.Logger {
 	loggerOnce.Do(func() {
-		l := logrus.New()
-		l.SetFormatter(&prefixed.TextFormatter{
-			PrefixPadding: 13,
-			DisableColors: false,
-			FullTimestamp: true,
-		})
-		logger = l.WithFields(logrus.Fields{"prefix": "bridge/whatsapp"})
+		logger = bridge.NewLogger("bridge/whatsapp")
 	})
 
 	ourlog := logger.Logger
@@ -251,9 +244,11 @@ func newWithLogin(
 	var lastEnableTyping atomic.Bool
 	lastEnableTyping.Store(rc.EnableTyping)
 
+	var logState bridge.ClientLogState
+
 	setBridgeLogLevels := func(newRC *config.RuntimeConfig) {
 		applyBridgeLogLevel(ourlog, newRC)
-		bridge.ApplyClientLogLevels(logger, "whatsappclient", wc, newRC, &newRC.WhatsApp.SharedConfig)
+		logState.Apply(logger, "whatsappclient", wc, newRC, &newRC.WhatsApp.SharedConfig)
 
 		if lastEnableTyping.Swap(newRC.EnableTyping) != newRC.EnableTyping {
 			wc.SetEnablePresence(newRC.EnableTyping)

@@ -18,7 +18,6 @@ import (
 	"github.com/42wim/matterircd/config"
 	"github.com/42wim/matterircd/utils"
 	lru "github.com/hashicorp/golang-lru/v2"
-	prefixed "github.com/matterbridge/logrus-prefixed-formatter"
 	"github.com/matterbridge/msteamsclient"
 	"github.com/sirupsen/logrus"
 )
@@ -71,6 +70,7 @@ type MSTeams struct {
 	tokenSaveMu sync.Mutex
 
 	unregisterReloadHook func()
+	logState             bridge.ClientLogState
 
 	dmChannelCache   *lru.Cache[string, string]
 	msgParentCache   *lru.Cache[string, CachedPost]
@@ -123,8 +123,6 @@ var (
 
 // New logs in to Microsoft Teams and returns a bridge.Bridger plus the
 // underlying msteamsclient.Client, matching bridge/mattermost.New's conventions.
-//
-//nolint:funlen
 func New(
 	ctx context.Context,
 	cfg *config.Config,
@@ -137,13 +135,7 @@ func New(
 	rc := cfg.Current()
 
 	loggerOnce.Do(func() {
-		l := logrus.New()
-		l.SetFormatter(&prefixed.TextFormatter{
-			PrefixPadding: 13,
-			DisableColors: false,
-			FullTimestamp: true,
-		})
-		logger = l.WithFields(logrus.Fields{"prefix": "bridge/msteams"})
+		logger = bridge.NewLogger("bridge/msteams")
 	})
 
 	ourlog := logger.Logger
@@ -518,7 +510,7 @@ func (m *MSTeams) applyRuntimeConfig(ourlog *logrus.Logger, rc *config.RuntimeCo
 		return
 	}
 
-	bridge.ApplyClientLogLevels(logger, "msteamsclient", m.mc, rc, &rc.MSTeams.SharedConfig)
+	m.logState.Apply(logger, "msteamsclient", m.mc, rc, &rc.MSTeams.SharedConfig)
 	m.mc.SetForceSyncOnReconnect(rc.MSTeams.ForceSyncOnReconnect)
 	m.mc.SetCacheClearCutoff(rc.MSTeams.HeavySyncThreshold)
 	m.mc.SetPollFallback(rc.MSTeams.PollFallback)

@@ -7,17 +7,27 @@ import (
 	"testing"
 
 	"github.com/42wim/matterircd/config"
+	prefixed "github.com/matterbridge/logrus-prefixed-formatter"
 	"github.com/sirupsen/logrus"
 	"github.com/stretchr/testify/assert"
 )
 
 type stubLogLevelSetter struct {
-	level    string
-	apiLevel string
+	level      string
+	apiLevel   string
+	levelCalls int
+	apiCalls   int
 }
 
-func (s *stubLogLevelSetter) SetLogLevel(level string)    { s.level = level }
-func (s *stubLogLevelSetter) SetLogAPICalls(level string) { s.apiLevel = level }
+func (s *stubLogLevelSetter) SetLogLevel(level string) {
+	s.level = level
+	s.levelCalls++
+}
+
+func (s *stubLogLevelSetter) SetLogAPICalls(level string) {
+	s.apiLevel = level
+	s.apiCalls++
+}
 
 func TestApplyClientLogLevels(t *testing.T) {
 	var buf bytes.Buffer
@@ -164,4 +174,140 @@ func TestWrapRoutineReconnect(t *testing.T) {
 	}
 
 	assert.Equal(t, ErrRoutineReconnect.Error(), nilWrapped.Error())
+}
+
+func TestClientLogStateDeduplicatesReloads(t *testing.T) {
+	var buf bytes.Buffer
+
+	l := logrus.New()
+	l.SetOutput(&buf)
+	log := logrus.NewEntry(l)
+
+	var state ClientLogState
+
+	stub := &stubLogLevelSetter{}
+	rc := &config.RuntimeConfig{}
+	sc := &config.SharedConfig{ClientLogLevel: "debug"}
+
+	// First Apply logs explicit client level and invokes both setters.
+	state.Apply(log, "googlechatclient", stub, rc, sc)
+	assert.Equal(t, "debug", stub.level)
+	assert.Equal(t, "error", stub.apiLevel)
+	assert.Equal(t, 1, stub.levelCalls)
+	assert.Equal(t, 1, stub.apiCalls)
+	assert.Contains(t, buf.String(), "enabling googlechatclient logging: level: debug")
+	assert.NotContains(t, buf.String(), "API logging")
+
+	// Unchanged reload emits no logs and skips redundant setter calls.
+	buf.Reset()
+	state.Apply(log, "googlechatclient", stub, rc, sc)
+	assert.Empty(t, buf.String())
+	assert.Equal(t, 1, stub.levelCalls)
+	assert.Equal(t, 1, stub.apiCalls)
+
+	// Changing only ClientAPILogLevel logs only API logging and calls only SetLogAPICalls.
+	buf.Reset()
+
+	scAPI := &config.SharedConfig{ClientLogLevel: "debug", ClientAPILogLevel: "debug"}
+	state.Apply(log, "googlechatclient", stub, rc, scAPI)
+	assert.Equal(t, "debug", stub.apiLevel)
+	assert.Equal(t, 1, stub.levelCalls)
+	assert.Equal(t, 2, stub.apiCalls)
+	assert.NotContains(t, buf.String(), "enabling googlechatclient logging:")
+	assert.Contains(t, buf.String(), "enabling googlechatclient API logging: level: debug")
+
+	// Enabling RedactMessageLogs emits only the redaction warning without re-logging levels.
+	buf.Reset()
+
+	rcRedact := &config.RuntimeConfig{GlobalConfig: config.GlobalConfig{RedactMessageLogs: true}}
+	state.Apply(log, "googlechatclient", stub, rcRedact, scAPI)
+	assert.Equal(t, 1, stub.levelCalls)
+	assert.Equal(t, 2, stub.apiCalls)
+	assert.NotContains(t, buf.String(), "enabling googlechatclient")
+	assert.Contains(t, buf.String(), "RedactMessageLogs is enabled, but googlechatclient ClientLogLevel=debug and ClientAPILogLevel=debug")
+
+	// Unchanged reload with RedactMessageLogs still enabled stays silent.
+	buf.Reset()
+	state.Apply(log, "googlechatclient", stub, rcRedact, scAPI)
+	assert.Empty(t, buf.String())
+
+	// Clearing both levels back to defaults logs both transitions and updates setters.
+	buf.Reset()
+	state.Apply(log, "googlechatclient", stub, rcRedact, &config.SharedConfig{})
+	assert.Equal(t, "info", stub.level)
+	assert.Equal(t, "error", stub.apiLevel)
+	assert.Equal(t, 2, stub.levelCalls)
+	assert.Equal(t, 3, stub.apiCalls)
+	assert.Contains(t, buf.String(), "enabling googlechatclient logging: level: info")
+	assert.Contains(t, buf.String(), "enabling googlechatclient API logging: level: error")
+	assert.NotContains(t, buf.String(), "RedactMessageLogs is enabled")
+}
+
+func TestClientLogStateResolveThenApply(t *testing.T) {
+	var buf bytes.Buffer
+
+	l := logrus.New()
+	l.SetOutput(&buf)
+	log := logrus.NewEntry(l)
+
+	var state ClientLogState
+
+	rc := &config.RuntimeConfig{}
+	sc := &config.SharedConfig{ClientLogLevel: "debug", ClientAPILogLevel: "warn"}
+
+	clientLvl, apiLvl := state.Resolve(log, "matrixclient", rc, sc)
+	assert.Equal(t, "debug", clientLvl)
+	assert.Equal(t, "warn", apiLvl)
+	assert.Contains(t, buf.String(), "enabling matrixclient logging: level: debug")
+	assert.Contains(t, buf.String(), "enabling matrixclient API logging: level: warn")
+
+	// First reload with identical config after Resolve is a complete no-op.
+	buf.Reset()
+
+	stub := &stubLogLevelSetter{}
+	state.Apply(log, "matrixclient", stub, rc, sc)
+	assert.Empty(t, buf.String())
+	assert.Equal(t, 0, stub.levelCalls)
+	assert.Equal(t, 0, stub.apiCalls)
+
+	// Reload changing API level applies and logs only the change.
+	buf.Reset()
+	state.Apply(log, "matrixclient", stub, rc, &config.SharedConfig{ClientLogLevel: "debug", ClientAPILogLevel: "error"})
+	assert.Equal(t, 0, stub.levelCalls)
+	assert.Equal(t, 1, stub.apiCalls)
+	assert.Equal(t, "error", stub.apiLevel)
+	assert.Contains(t, buf.String(), "enabling matrixclient API logging: level: error")
+	assert.NotContains(t, buf.String(), "enabling matrixclient logging:")
+}
+
+func TestNewLoggerCalculatesPrefixPadding(t *testing.T) {
+	for _, prefix := range []string{
+		"bridge/im",
+		"bridge/slack",
+		"bridge/signal",
+		"bridge/matrix",
+		"bridge/msteams",
+		"bridge/mastodon",
+		"bridge/whatsapp",
+		"bridge/googlechat",
+		"bridge/mattermost",
+		"bridge/rocketchat",
+	} {
+		entry := NewLogger(prefix)
+		tf, ok := entry.Logger.Formatter.(*prefixed.TextFormatter)
+		assert.True(t, ok, "expected *prefixed.TextFormatter for %s", prefix)
+		assert.Equal(t, len(prefix)+1, tf.PrefixPadding, "PrefixPadding mismatch for %s", prefix)
+
+		var buf bytes.Buffer
+
+		tf.ForceFormatting = true
+		tf.DisableColors = true
+
+		entry.Logger.SetOutput(&buf)
+		entry.Info("hello")
+
+		out := buf.String()
+		assert.Contains(t, out, " "+prefix+": hello\n", "expected single space after %s:", prefix)
+		assert.NotContains(t, out, "%!(EXTRA")
+	}
 }

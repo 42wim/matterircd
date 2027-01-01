@@ -16,7 +16,6 @@ import (
 	"github.com/42wim/matterircd/bridge"
 	"github.com/42wim/matterircd/config"
 	lru "github.com/hashicorp/golang-lru/v2"
-	prefixed "github.com/matterbridge/logrus-prefixed-formatter"
 	"github.com/matterbridge/signalclient"
 	"github.com/sirupsen/logrus"
 )
@@ -100,13 +99,7 @@ var (
 
 func initLogger(rc *config.RuntimeConfig) *logrus.Logger {
 	loggerOnce.Do(func() {
-		l := logrus.New()
-		l.SetFormatter(&prefixed.TextFormatter{
-			PrefixPadding: 13,
-			DisableColors: false,
-			FullTimestamp: true,
-		})
-		logger = l.WithFields(logrus.Fields{"prefix": "bridge/signal"})
+		logger = bridge.NewLogger("bridge/signal")
 	})
 
 	ourlog := logger.Logger
@@ -227,9 +220,11 @@ func newWithLogin(
 		s.handleWsDisconnect(err, onWsDisconnect)
 	}
 
+	var logState bridge.ClientLogState
+
 	setBridgeLogLevels := func(rc *config.RuntimeConfig) {
 		applyBridgeLogLevel(ourlog, rc)
-		bridge.ApplyClientLogLevels(logger, "signalclient", sc, rc, &rc.Signal.SharedConfig)
+		logState.Apply(logger, "signalclient", sc, rc, &rc.Signal.SharedConfig)
 	}
 
 	setBridgeLogLevels(rc)
