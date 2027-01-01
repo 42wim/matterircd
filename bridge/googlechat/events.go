@@ -839,7 +839,7 @@ func (g *GoogleChat) formatIncomingText(
 
 	if post.QuotedMessage != nil && post.QuotedMessage.IsForwarded {
 		text = g.appendForwardedPreview(ctx, text, post.QuotedMessage, rc)
-	} else if quoted, ok := g.prependQuotedMessage(ctx, text, post.QuotedMessage); ok {
+	} else if quoted, ok := g.prependQuotedMessage(ctx, text, post.QuotedMessage, useUnicode); ok {
 		text = quoted
 	} else if !rc.GoogleChat.HideReplies {
 		text = g.appendReplyContext(text, parentID, rc.GoogleChat.DisableDefaultMentions, useUnicode)
@@ -1000,6 +1000,10 @@ func (g *GoogleChat) rewriteIncomingMentions(text string, mentions []googlechatc
 	return b.String()
 }
 
+func deletedQuotePlaceholder(useUnicode bool) string {
+	return utils.AppendMessageSuffix("", utils.FormatActionSuffix(utils.SuffixDeleted, useUnicode))
+}
+
 func (g *GoogleChat) appendForwardedPreview(
 	ctx context.Context,
 	baseText string,
@@ -1012,7 +1016,7 @@ func (g *GoogleChat) appendForwardedPreview(
 
 	body := strings.TrimRight(q.Text, " \t\r\n")
 	if body == "" && q.Deleted {
-		body = "(deleted)"
+		body = deletedQuotePlaceholder(rc.GoogleChat.Formatter.Unicode)
 	}
 
 	if body == "" {
@@ -1157,6 +1161,7 @@ func (g *GoogleChat) prependQuotedMessage(
 	ctx context.Context,
 	baseText string,
 	q *googlechatclient.QuotedMessage,
+	useUnicode bool,
 ) (string, bool) {
 	if q == nil {
 		return baseText, false
@@ -1166,7 +1171,7 @@ func (g *GoogleChat) prependQuotedMessage(
 	body = strings.Trim(body, "\r\n")
 
 	if body == "" && q.Deleted {
-		body = "(deleted)"
+		body = deletedQuotePlaceholder(useUnicode)
 	}
 
 	if body == "" {
