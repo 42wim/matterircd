@@ -119,6 +119,7 @@ type Client struct {
 	consecutiveAuthFailures atomic.Int32
 	lastWsActivity          atomic.Int64
 	disconnectedAt          atomic.Int64
+	watchdogClock           func() time.Time
 	apiReqSeq               atomic.Int64
 
 	// Lock ordering: reauthMu -> tokenNotifyMu -> authMu. Never hold authMu or Client.RWMutex across I/O.

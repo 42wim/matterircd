@@ -29,6 +29,11 @@ var ErrPasswordNotSet = errors.New("signalclient: no password set for linked dev
 // ErrAuthExpired indicates that the linked Signal session was logged out or unlinked and requires re-linking.
 var ErrAuthExpired = errors.New("signalclient: session logged out or device unlinked")
 
+// ErrRoutineReconnect indicates an expected server-initiated websocket recycle
+// (such as a clean Going Away or Service Restart close) rather than an
+// unexpected network or server failure.
+var ErrRoutineReconnect = errors.New("signalclient: routine connection recycle")
+
 // ErrAttachmentNotDownloadable is returned when an Attachment does not carry a valid Signal CDN download pointer.
 var ErrAttachmentNotDownloadable = errors.New("signalclient: attachment has no download pointer")
 

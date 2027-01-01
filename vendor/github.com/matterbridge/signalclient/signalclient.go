@@ -25,6 +25,7 @@ import (
 	"go.mau.fi/mautrix-signal/pkg/signalmeow/web"
 	"go.mau.fi/util/dbutil"
 
+	"github.com/coder/websocket"
 	"github.com/google/uuid"
 	lru "github.com/hashicorp/golang-lru/v2"
 	_ "github.com/mattn/go-sqlite3" // Register sqlite3 driver for signalmeow store.
@@ -868,6 +869,24 @@ func (c *Client) watchConnectionStatus(ctx context.Context, statusChan chan sign
 	}
 }
 
+func isRoutineWSCloseError(err error) bool {
+	code := websocket.CloseStatus(err)
+
+	return code == websocket.StatusGoingAway || code == websocket.StatusServiceRestart
+}
+
+func wrapRoutineWSCloseError(err error) error {
+	if err == nil || errors.Is(err, ErrRoutineReconnect) {
+		return err
+	}
+
+	if isRoutineWSCloseError(err) {
+		return fmt.Errorf("%w: %w", ErrRoutineReconnect, err)
+	}
+
+	return err
+}
+
 func (c *Client) handleConnectionStatus(ctx context.Context, status signalmeow.SignalConnectionStatus) {
 	switch status.Event {
 	case signalmeow.SignalConnectionEventConnected:
@@ -884,9 +903,15 @@ func (c *Client) handleConnectionStatus(ctx context.Context, status signalmeow.S
 		signalmeow.SignalConnectionEventError,
 		signalmeow.SignalConnectionEventFatalError:
 		c.connected.Store(false)
-		c.suspendResetInFlight.Store(false)
-		c.emit(&Message{Type: EventDisconnected, Err: status.Err})
-		c.enqueueDisconnectCallback(status.Err, false)
+		suspendReset := c.suspendResetInFlight.Swap(false)
+
+		discErr := status.Err
+		if status.Event == signalmeow.SignalConnectionEventDisconnected && !suspendReset {
+			discErr = wrapRoutineWSCloseError(discErr)
+		}
+
+		c.emit(&Message{Type: EventDisconnected, Err: discErr})
+		c.enqueueDisconnectCallback(discErr, false)
 	case signalmeow.SignalConnectionEventLoggedOut:
 		//nolint:contextcheck // LoggedOut teardown runs asynchronously outside the canceled session context.
 		c.handleSessionLoggedOut(status.Err)

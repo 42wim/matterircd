@@ -37,6 +37,14 @@ type DeviceVerifier interface {
 	DeviceVerified(ctx context.Context) (bool, error)
 }
 
+// ConfirmingDeviceVerifier is optionally implemented by a Crypto that accepts a
+// caller-supplied server confirmation function so Client can reuse a recent
+// server-side GetDeviceInfo check (such as applyDeviceName during login)
+// without repeating GET /_matrix/client/v3/devices/<id>.
+type ConfirmingDeviceVerifier interface {
+	DeviceVerifiedWithConfirm(ctx context.Context, confirm func(context.Context) error) (bool, error)
+}
+
 // UserVerifier is optionally implemented by a Crypto that can report whether
 // another user is cross-signing verified by us, see Client.UserVerified.
 type UserVerifier interface {

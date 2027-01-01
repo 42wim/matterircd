@@ -33,6 +33,7 @@ const (
 	maxSharedTimezones     = 1024
 	maxTZCacheEntries      = 4096
 	avatarTTL              = 5 * time.Minute
+	ownDeviceConfirmTTL    = time.Minute
 	maxAvatarCacheEntries  = 4096
 
 	lastViewedDebounce = 3 * time.Second
@@ -65,15 +66,93 @@ func (c *Client) applyDeviceName(ctx context.Context) {
 		return
 	}
 
+	gen := c.ownDeviceConfirmGeneration()
+
 	info, err := c.mc.GetDeviceInfo(ctx, c.mc.DeviceID)
-	if err == nil && info.DisplayName == c.cred.DeviceName {
-		return
+	if err == nil {
+		c.noteOwnDeviceConfirmed(c.mc.DeviceID, gen)
+
+		if info.DisplayName == c.cred.DeviceName {
+			return
+		}
 	}
+
+	gen = c.ownDeviceConfirmGeneration()
 
 	err = c.mc.SetDeviceInfo(ctx, c.mc.DeviceID, &mautrix.ReqDeviceInfo{DisplayName: c.cred.DeviceName})
 	if err != nil {
+		if errors.Is(err, mautrix.MUnknownToken) || errors.Is(err, mautrix.MNotFound) {
+			c.clearOwnDeviceConfirmed()
+		}
+
 		c.logger.Warnf("could not set device name: %s", err)
+
+		return
 	}
+
+	c.noteOwnDeviceConfirmed(c.mc.DeviceID, gen)
+}
+
+func (c *Client) ownDeviceConfirmGeneration() uint64 {
+	c.ownDeviceConfirmMu.Lock()
+	gen := c.ownDeviceConfirmGen
+	c.ownDeviceConfirmMu.Unlock()
+
+	return gen
+}
+
+func (c *Client) noteOwnDeviceConfirmed(deviceID id.DeviceID, expectedGen uint64) {
+	if deviceID == "" {
+		return
+	}
+
+	c.ownDeviceConfirmMu.Lock()
+	if c.ownDeviceConfirmGen == expectedGen && !c.sessionExpired.Load() {
+		c.ownDeviceConfirmedID = deviceID
+		c.ownDeviceConfirmedAt = c.watchdogNow().Round(0)
+	}
+	c.ownDeviceConfirmMu.Unlock()
+}
+
+func (c *Client) clearOwnDeviceConfirmed() {
+	c.ownDeviceConfirmMu.Lock()
+	c.ownDeviceConfirmGen++
+	c.ownDeviceConfirmedID = ""
+	c.ownDeviceConfirmedAt = time.Time{}
+	c.ownDeviceConfirmMu.Unlock()
+}
+
+func (c *Client) confirmOwnDevice(ctx context.Context) error {
+	deviceID := c.mc.DeviceID
+	if deviceID == "" {
+		return errors.New("get own device from server: empty device ID")
+	}
+
+	now := c.watchdogNow().Round(0)
+
+	c.ownDeviceConfirmMu.Lock()
+	gen := c.ownDeviceConfirmGen
+	elapsed := now.Sub(c.ownDeviceConfirmedAt)
+	fresh := c.ownDeviceConfirmedID == deviceID &&
+		!c.ownDeviceConfirmedAt.IsZero() &&
+		elapsed >= 0 &&
+		elapsed < ownDeviceConfirmTTL
+	c.ownDeviceConfirmMu.Unlock()
+
+	if fresh {
+		return nil
+	}
+
+	_, err := c.mc.GetDeviceInfo(ctx, deviceID)
+	if err != nil {
+		c.clearOwnDeviceConfirmed()
+
+		return fmt.Errorf("get own device %s from server: %w", deviceID, err)
+	}
+
+	c.noteOwnDeviceConfirmed(deviceID, gen)
+
+	return nil
 }
 
 func (c *Client) onSynced() (bool, time.Duration) {
@@ -223,6 +302,7 @@ func (c *Client) handleSessionExpired(err error) {
 
 	c.apiLogger.Errorf("Matrix session expired; stopping sync loop (re-authentication required): %v", err)
 	c.connected.Store(false)
+	c.clearOwnDeviceConfirmed()
 	c.cancel()
 	c.stopHoldbacks()
 
@@ -232,6 +312,8 @@ func (c *Client) handleSessionExpired(err error) {
 }
 
 func (c *Client) relogin(ctx context.Context) error {
+	c.clearOwnDeviceConfirmed()
+
 	if c.cred.Token != "" {
 		return ErrAuthExpired
 	}

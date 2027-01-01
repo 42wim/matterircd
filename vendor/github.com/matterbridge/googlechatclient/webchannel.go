@@ -229,12 +229,40 @@ func (c *Client) SubscribeConversation(ctx context.Context, convID string) {
 	c.subscribeGroup(ctx, c.protoGroupRefFor(convID))
 }
 
+func (c *Client) startWebChannelMonitors(
+	sessionCtx context.Context,
+	cancel context.CancelFunc,
+	sess *webChannelSession,
+) (<-chan error, <-chan struct{}) {
+	keepaliveErrCh := make(chan error, 1)
+	watchdogDone := make(chan struct{})
+
+	c.wg.Go(func() {
+		c.runWebChannelKeepalive(sessionCtx, cancel, sess, keepaliveErrCh)
+	})
+
+	c.wg.Go(func() {
+		defer close(watchdogDone)
+
+		c.runWebChannelWatchdog(sessionCtx, cancel, keepaliveErrCh)
+	})
+
+	return keepaliveErrCh, watchdogDone
+}
+
 func (c *Client) runWebChannelSession(ctx context.Context, reconnecting bool) error {
 	sessionCtx, cancel := context.WithCancel(ctx)
 	c.setActiveStreamCancel(cancel)
 
+	var watchdogDone <-chan struct{}
+
 	defer func() {
 		cancel()
+
+		if watchdogDone != nil {
+			<-watchdogDone
+		}
+
 		c.setActiveSession(nil)
 		c.setActiveStreamCancel(nil)
 	}()
@@ -273,17 +301,14 @@ func (c *Client) runWebChannelSession(ctx context.Context, reconnecting bool) er
 
 	c.markStreamConnected(sessionCtx, sess, reconnecting)
 
-	keepaliveErrCh := make(chan error, 1)
+	var keepaliveErrCh <-chan error
 
-	c.wg.Go(func() {
-		c.runWebChannelKeepalive(sessionCtx, cancel, sess, keepaliveErrCh)
-	})
-
-	c.wg.Go(func() {
-		c.runWebChannelWatchdog(sessionCtx, cancel, keepaliveErrCh)
-	})
-
+	keepaliveErrCh, watchdogDone = c.startWebChannelMonitors(sessionCtx, cancel, sess)
 	streamErr := c.streamWebChannelLoop(sessionCtx, sess, keepaliveErrCh)
+
+	cancel()
+	<-watchdogDone
+
 	c.markStreamDisconnected(ctx, streamErr)
 
 	return streamErr
@@ -928,11 +953,41 @@ func (c *Client) runWebChannelKeepaliveLoop(ctx context.Context, cancel context.
 	}
 }
 
+func (c *Client) backdateDisconnectedAt(nowWall time.Time, wallDelta time.Duration) {
+	if wallDelta <= 0 {
+		return
+	}
+
+	discWall := nowWall.Round(0).Add(-wallDelta).UnixNano()
+	if discWall <= 0 {
+		return
+	}
+
+	for {
+		prev := c.disconnectedAt.Load()
+		if prev > 0 && prev <= discWall {
+			return
+		}
+
+		if c.disconnectedAt.CompareAndSwap(prev, discWall) {
+			return
+		}
+	}
+}
+
+func (c *Client) watchdogNow() time.Time {
+	if c.watchdogClock != nil {
+		return c.watchdogClock()
+	}
+
+	return time.Now()
+}
+
 func (c *Client) runWebChannelWatchdog(ctx context.Context, cancel context.CancelFunc, errCh chan<- error) {
 	watchdogTicker := time.NewTicker(webChannelWatchdogIntvl)
 	defer watchdogTicker.Stop()
 
-	c.runWebChannelWatchdogLoop(ctx, cancel, watchdogTicker.C, time.Now, errCh)
+	c.runWebChannelWatchdogLoop(ctx, cancel, watchdogTicker.C, c.watchdogNow, errCh)
 }
 
 func (c *Client) runWebChannelWatchdogLoop(
@@ -951,6 +1006,15 @@ func (c *Client) runWebChannelWatchdogLoop(
 	for {
 		select {
 		case <-ctx.Done():
+			if !c.aborted.Load() && !c.sessionExpired.Load() {
+				nowWall := nowFn().Round(0)
+				wallDelta := nowWall.Sub(prevWall)
+
+				if wallDelta > suspendThreshold {
+					c.backdateDisconnectedAt(nowWall, wallDelta)
+				}
+			}
+
 			return
 		case <-tickCh:
 			nowWall := nowFn().Round(0)
@@ -958,6 +1022,9 @@ func (c *Client) runWebChannelWatchdogLoop(
 			prevWall = nowWall
 
 			if wallDelta > suspendThreshold {
+				// Backdate disconnectedAt to pre-sleep wall-clock time before aborting
+				// so flushChannelMemberCacheOnReconnect measures the full suspend gap.
+				c.backdateDisconnectedAt(nowWall, wallDelta)
 				abortWebChannelSession(cancel, errCh, fmt.Errorf("WebChannel wall-clock jump detected (%s, system suspend/resume)", wallDelta.Round(time.Second)))
 
 				return

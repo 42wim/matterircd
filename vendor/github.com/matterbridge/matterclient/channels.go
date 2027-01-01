@@ -43,7 +43,7 @@ func (m *Client) CreateChannel(ctx context.Context, teamID string, channelName s
 
 	retryCount := 0
 	for {
-		m.apiLogger.Warnf("CreateChannel: CreateChannel for %s #%d", channelName, retryCount)
+		m.apiLogger.Debugf("CreateChannel: CreateChannel for %s #%d", channelName, retryCount)
 
 		mmchannel, resp, err := m.Client.CreateChannel(ctx, channelReq)
 		if err == nil {
@@ -85,7 +85,7 @@ func (m *Client) CreateDirectChannel(ctx context.Context, userID1, userID2 strin
 	// Fallback to REST API
 	retryCount := 0
 	for {
-		m.apiLogger.Warnf("CreateDirectChannel for users %s and %s (%s) #%d", userID1, userID2, dmName, retryCount)
+		m.apiLogger.Debugf("CreateDirectChannel for users %s and %s (%s) #%d", userID1, userID2, dmName, retryCount)
 
 		mmchannel, resp, err := m.Client.CreateDirectChannel(ctx, userID1, userID2)
 		if err == nil {
@@ -257,7 +257,7 @@ func (m *Client) GetChannel(ctx context.Context, channelID string) *model.Channe
 	retryCount := 0
 
 	for {
-		m.apiLogger.Warnf("GetChannel: DoAPIGet: query %s #%d", query, retryCount)
+		m.apiLogger.Debugf("GetChannel: DoAPIGet: query %s #%d", query, retryCount)
 
 		resp, err := m.Client.DoAPIGet(ctx, query, "")
 		if err == nil {
@@ -421,7 +421,7 @@ func (m *Client) getChannelIDTeam(ctx context.Context, name string, teamID strin
 	retryCount := 0
 
 	for {
-		m.apiLogger.Warnf("getChannelIDTeam: DoAPIGet: query %s #%d", query, retryCount)
+		m.apiLogger.Debugf("getChannelIDTeam: DoAPIGet: query %s #%d", query, retryCount)
 
 		resp, err := m.Client.DoAPIGet(ctx, query, "")
 		if err == nil {
@@ -897,7 +897,7 @@ func (m *Client) GetChannelUsers(ctx context.Context, channelID string) ([]*mode
 		}
 
 		query := "/users?in_channel=" + channelID + "&page=" + strconv.Itoa(idx) + "&per_page=" + strconv.Itoa(batchSize)
-		m.apiLogger.Warnf("GetChannelUsers: DoAPIGet: %s: query %s #%d", channelName, query, retryCount)
+		m.apiLogger.Debugf("GetChannelUsers: DoAPIGet: %s: query %s #%d", channelName, query, retryCount)
 
 		resp, err := m.Client.DoAPIGet(ctx, query, "")
 		if err != nil {
@@ -1019,7 +1019,7 @@ func (m *Client) GetLastViewedAt(ctx context.Context, channelID string) int64 {
 	retryCount := 0
 
 	for {
-		m.apiLogger.Warnf("GetLastViewedAt: Channel %s (%s), User: %s (%s) #%d", channelName, channelID, userName, userID, retryCount)
+		m.apiLogger.Debugf("GetLastViewedAt: Channel %s (%s), User: %s (%s) #%d", channelName, channelID, userName, userID, retryCount)
 
 		res, resp, err := m.Client.GetChannelMember(ctx, channelID, userID, "")
 		if err == nil {
@@ -1141,7 +1141,7 @@ func (m *Client) AddChannelMember(ctx context.Context, channelID, userID string)
 	retryCount := 0
 
 	for {
-		m.apiLogger.Warnf("AddChannelMember: Channel: %s (%s), User: %s (%s) #%d", channelName, channelID, userName, userID, retryCount)
+		m.apiLogger.Debugf("AddChannelMember: Channel: %s (%s), User: %s (%s) #%d", channelName, channelID, userName, userID, retryCount)
 
 		member, resp, err := m.Client.AddChannelMember(ctx, channelID, userID)
 		if err == nil {
@@ -1179,7 +1179,7 @@ func (m *Client) RemoveUserFromChannel(ctx context.Context, channelID, userID st
 	retryCount := 0
 
 	for {
-		m.apiLogger.Warnf("RemoveUserFromChannel: Channel: %s (%s), User: %s (%s) #%d", channelName, channelID, userName, userID, retryCount)
+		m.apiLogger.Debugf("RemoveUserFromChannel: Channel: %s (%s), User: %s (%s) #%d", channelName, channelID, userName, userID, retryCount)
 
 		resp, err := m.Client.RemoveUserFromChannel(ctx, channelID, userID)
 		if err == nil {
@@ -1215,7 +1215,7 @@ func (m *Client) PatchChannel(ctx context.Context, channelID string, patch *mode
 	retryCount := 0
 
 	for {
-		m.apiLogger.Warnf("PatchChannel: Channel: %s (%s) #%d", channelName, channelID, retryCount)
+		m.apiLogger.Debugf("PatchChannel: Channel: %s (%s) #%d", channelName, channelID, retryCount)
 
 		channel, resp, err := m.Client.PatchChannel(ctx, channelID, patch)
 		if err == nil {
@@ -1265,7 +1265,7 @@ func (m *Client) UpdateChannelsTeam(ctx context.Context, teamID string) error {
 		joinedSummaries = joinedSummaries[:0]
 
 		query := "/users/" + userID + "/teams/" + teamID + "/channels"
-		m.apiLogger.Warnf("UpdateChannelsTeam: DoAPIGet: query %s #%d", query, retryCount)
+		m.apiLogger.Debugf("UpdateChannelsTeam: DoAPIGet: query %s #%d", query, retryCount)
 
 		resp, err := m.Client.DoAPIGet(ctx, query, "")
 		if err != nil {
@@ -1477,7 +1477,7 @@ func (m *Client) updatePublicChannels(ctx context.Context, teamID string) error 
 		}
 
 		query := "/teams/" + teamID + "/channels?page=" + strconv.Itoa(idx) + "&per_page=" + strconv.Itoa(batchSize)
-		m.apiLogger.Warnf("UpdateChannelsTeam: DoAPIGet: query %s #%d", query, retryCount)
+		m.apiLogger.Debugf("UpdateChannelsTeam: DoAPIGet: query %s #%d", query, retryCount)
 
 		resp, err := m.Client.DoAPIGet(ctx, query, "")
 		if err != nil {
@@ -1751,7 +1751,7 @@ func (m *Client) UpdateChannelHeader(ctx context.Context, channelID string, head
 	retryCount := 0
 
 	for {
-		m.apiLogger.Warnf("UpdateChannelHeader: Channel: %s (%s) #%d", channelName, channelID, retryCount)
+		m.apiLogger.Debugf("UpdateChannelHeader: Channel: %s (%s) #%d", channelName, channelID, retryCount)
 
 		_, resp, err := m.Client.UpdateChannel(ctx, channel)
 		if err == nil {
@@ -1823,7 +1823,7 @@ func (m *Client) UpdateLastViewed(ctx context.Context, channelID string) error {
 
 	retryCount := 0
 	for {
-		m.apiLogger.Infof("UpdateLastViewed: Channel: %s (%s), User: %s (%s) #%d", channelName, channelID, userName, userID, retryCount)
+		m.apiLogger.Debugf("UpdateLastViewed: Channel: %s (%s), User: %s (%s) #%d", channelName, channelID, userName, userID, retryCount)
 
 		_, resp, err := m.Client.ViewChannel(ctx, userID, view)
 		if err == nil {

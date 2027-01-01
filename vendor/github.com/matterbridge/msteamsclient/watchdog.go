@@ -61,7 +61,7 @@ func (c *Client) claimSuspendAction(resetSeq uint64) (*websocket.Conn, bool) {
 	c.wsConnected.Store(false)
 	c.wsMu.Unlock()
 
-	c.failWsPingWaiters(errTrouterClosed)
+	c.failWsPingWaitersFor(conn, errTrouterClosed)
 
 	return conn, true
 }
