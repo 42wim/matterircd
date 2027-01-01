@@ -1931,11 +1931,11 @@ func rtmEventUserAndChannel(data any) (string, string) {
 		}
 	case *slack.PinAddedEvent:
 		if ev != nil {
-			return ev.User, cmp.Or(ev.Item.Channel, ev.Channel)
+			return ev.User, slackPinChannel(ev.Item.Channel, ev.Channel, ev.Item.Message)
 		}
 	case *slack.PinRemovedEvent:
 		if ev != nil {
-			return ev.User, cmp.Or(ev.Item.Channel, ev.Channel)
+			return ev.User, slackPinChannel(ev.Item.Channel, ev.Channel, ev.Item.Message)
 		}
 	case *slack.UserTypingEvent:
 		if ev != nil {
@@ -2549,39 +2549,37 @@ func (s *Slack) emitUserUpdate(ctx context.Context, user slack.User) {
 	})
 }
 
+func slackPinChannel(itemChannel, evChannel string, itemMsg *slack.Message) string {
+	if ch := cmp.Or(itemChannel, evChannel); ch != "" {
+		return ch
+	}
+
+	if itemMsg != nil {
+		return itemMsg.Channel
+	}
+
+	return ""
+}
+
+func (s *Slack) dispatchPinEvent(ctx context.Context, label, userID, channelID string, ev any, itemMsg *slack.Message, fallbackTS, kind string) {
+	s.debugUserChannelf(userID, channelID, "%s msg %#v", label, ev)
+
+	if itemMsg != nil && channelID != "" {
+		s.handleItemPin(ctx, userID, channelID, itemMsg, fallbackTS, kind)
+	}
+}
+
 func (s *Slack) handleSlackItemEvent(ctx context.Context, data any) bool {
 	switch ev := data.(type) {
-	case *slack.StarAddedEvent:
-		s.debugUserChannelf(ev.User, ev.Item.Channel, "StarAdded msg %#v", ev)
-
-		if ev.Item.Message != nil {
-			s.handleItemMisc(ctx, ev.User, ev.Item.Channel, ev.Item.Message, "Message starred")
-		}
-
-		return true
-	case *slack.StarRemovedEvent:
-		s.debugUserChannelf(ev.User, ev.Item.Channel, "StarRemoved msg %#v", ev)
-
-		if ev.Item.Message != nil {
-			s.handleItemMisc(ctx, ev.User, ev.Item.Channel, ev.Item.Message, "Message unstarred")
-		}
-
-		return true
 	case *slack.PinAddedEvent:
-		channelID := cmp.Or(ev.Item.Channel, ev.Channel)
-		s.debugUserChannelf(ev.User, channelID, "PinAdded msg %#v", ev)
-
-		if ev.Item.Message != nil {
-			s.handleItemPin(ctx, ev.User, channelID, ev.Item.Message, subTypePinAdded)
+		if ev != nil {
+			s.dispatchPinEvent(ctx, "PinAdded", ev.User, slackPinChannel(ev.Item.Channel, ev.Channel, ev.Item.Message), ev, ev.Item.Message, ev.Item.Timestamp, subTypePinAdded)
 		}
 
 		return true
 	case *slack.PinRemovedEvent:
-		channelID := cmp.Or(ev.Item.Channel, ev.Channel)
-		s.debugUserChannelf(ev.User, channelID, "PinRemoved msg %#v", ev)
-
-		if ev.Item.Message != nil {
-			s.handleItemPin(ctx, ev.User, channelID, ev.Item.Message, subTypePinRemoved)
+		if ev != nil {
+			s.dispatchPinEvent(ctx, "PinRemoved", ev.User, slackPinChannel(ev.Item.Channel, ev.Channel, ev.Item.Message), ev, ev.Item.Message, ev.Item.Timestamp, subTypePinRemoved)
 		}
 
 		return true
@@ -3141,30 +3139,31 @@ func (s *Slack) handleSlackReaction(ctx context.Context, userID, channelID, ts, 
 	})
 }
 
-func (s *Slack) resolveItemParent(ctx context.Context, channelID string, itemMsg *slack.Message) (string, string) {
-	parentID := s.cachedParentID(channelID, itemMsg.Timestamp)
-	if parentID == "" && itemMsg.ThreadTimestamp != "" && itemMsg.ThreadTimestamp != itemMsg.Timestamp {
-		parentID = encodeSlackID(channelID, itemMsg.ThreadTimestamp)
+func (s *Slack) resolveItemParent(ctx context.Context, channelID string, itemMsg *slack.Message, msgTS string) (string, string) {
+	parentTS := ""
+	if itemMsg.ThreadTimestamp != "" && itemMsg.ThreadTimestamp != msgTS {
+		parentTS = itemMsg.ThreadTimestamp
+	}
+
+	parentID := s.cachedParentID(channelID, msgTS)
+	if parentID == "" && parentTS != "" {
+		parentID = encodeSlackID(channelID, parentTS)
+	} else if parentTS == "" && parentID != "" {
+		if _, cachedRootTS, ok := decodeSlackID(parentID); ok {
+			parentTS = cachedRootTS
+		}
 	}
 
 	replySuffix := ""
-	if itemMsg.ThreadTimestamp != "" && itemMsg.ThreadTimestamp != itemMsg.Timestamp {
-		replySuffix = s.formatReplySuffix(ctx, channelID, itemMsg.ThreadTimestamp)
+	if parentTS != "" {
+		replySuffix = s.formatReplySuffix(ctx, channelID, parentTS)
 	}
 
 	return parentID, replySuffix
 }
 
-func (s *Slack) handleItemMisc(ctx context.Context, userID, channelID string, itemMsg *slack.Message, action string) {
-	msgID := encodeSlackID(channelID, itemMsg.Timestamp)
-	parentID, replySuffix := s.resolveItemParent(ctx, channelID, itemMsg)
-	msg := s.cleanupMessage(ctx, action+" ("+itemMsg.Text+")") + replySuffix
-
-	s.handleActionMisc(ctx, userID, channelID, msgID, parentID, msg, "post_starred", slackTSMillis(itemMsg.Timestamp))
-}
-
-func formatPinnedSlackMsg(cleanup func(string) string, unicode bool, itemMsg *slack.Message, replySuffix, kind string) string {
-	rawText, msghandled := formatSlackMsg(&itemMsg.Msg)
+func formatPinnedSlackMsg(cleanup func(string) string, unicode bool, itemMsg *slack.Message, replySuffix, kind string, shortFieldMaxLen int, omitFieldTitles bool) string {
+	rawText, msghandled := formatSlackMsgOpts(&itemMsg.Msg, shortFieldMaxLen, omitFieldTitles)
 	if !msghandled {
 		rawText = itemMsg.Text
 	}
@@ -3173,39 +3172,53 @@ func formatPinnedSlackMsg(cleanup func(string) string, unicode bool, itemMsg *sl
 		rawText = cleanup(rawText)
 	}
 
+	if itemMsg.SubType == subTypeMeMessage {
+		rawText = wrapSlackMeMessage(rawText)
+	}
+
 	msg := utils.AppendMessageSuffix(rawText, replySuffix)
 
 	return utils.AppendMessageSuffix(msg, slackActionSuffix(unicode, kind))
 }
 
-func (s *Slack) handleItemPin(ctx context.Context, userID, channelID string, itemMsg *slack.Message, kind string) {
-	msgID := encodeSlackID(channelID, itemMsg.Timestamp)
-	parentID, replySuffix := s.resolveItemParent(ctx, channelID, itemMsg)
-	msg := formatPinnedSlackMsg(func(m string) string { return s.cleanupMessage(ctx, m) }, s.FormatterConfig().Unicode, itemMsg, replySuffix, kind)
+func (s *Slack) handleItemPin(ctx context.Context, userID, channelID string, itemMsg *slack.Message, fallbackTS, kind string) {
+	if s.sc == nil {
+		return
+	}
 
-	s.handleActionMisc(ctx, userID, channelID, msgID, parentID, msg, "post_edited", slackTSMillis(itemMsg.Timestamp))
-}
-
-func (s *Slack) handleActionMisc(ctx context.Context, userID, channelID, msgID, parentID, msg, eventType string, createAt int64) {
 	suser := s.sc.GetUserContext(ctx, userID)
 	if suser == nil {
 		return
 	}
 
-	// create new "ghost" user
 	ghost := s.createUser(suser)
+	msgTS := cmp.Or(itemMsg.Timestamp, fallbackTS)
+	msgID := encodeSlackID(channelID, msgTS)
+	parentID, replySuffix := s.resolveItemParent(ctx, channelID, itemMsg, msgTS)
+	shortFieldMaxLen, omitFieldTitles := s.attachmentFormattingOpts()
+	unicode := s.cfg != nil && s.FormatterConfig().Unicode
+	msg := formatPinnedSlackMsg(
+		func(m string) string { return s.cleanupMessage(ctx, m) },
+		unicode,
+		itemMsg,
+		replySuffix,
+		kind,
+		shortFieldMaxLen,
+		omitFieldTitles,
+	)
 
 	s.ensureChannelMembershipCached(ctx, channelID)
 
-	// direct message
+	createAt := slackTSMillis(msgTS)
+
 	if strings.HasPrefix(channelID, "D") {
 		receiver := s.resolveDMReceiver(ctx, ghost, channelID)
-		s.sendDirectMessage(ghost, receiver, msg, channelID, msgID, parentID, eventType, createAt)
+		s.sendDirectMessage(ghost, receiver, msg, channelID, msgID, parentID, "post_edited", createAt)
 
 		return
 	}
 
-	s.sendPublicMessage(ghost, msg, channelID, msgID, parentID, eventType, createAt)
+	s.sendPublicMessage(ghost, msg, channelID, msgID, parentID, "post_edited", createAt)
 }
 
 func (s *Slack) handleMemberLeftChannel(ctx context.Context, rmsg *slack.MemberLeftChannelEvent) {
