@@ -871,6 +871,20 @@ func (c *Client) enqueueChanged(ctx context.Context, conn *ddpConn, env *ddpEnve
 // credentials have expired or been revoked and cannot be refreshed.
 var ErrAuthExpired = errors.New("rocketchatclient: authentication failed (session expired or revoked)")
 
+// ErrRoutineReconnect indicates an expected server-initiated socket recycle
+// (such as a clean Going Away or Service Restart WebSocket close) rather than
+// an unexpected network or server failure.
+var ErrRoutineReconnect = errors.New("rocketchatclient: routine connection recycle")
+
+func isRoutineWSCloseError(err error) bool {
+	closeErr, ok := errors.AsType[*websocket.CloseError](err)
+	if !ok {
+		return false
+	}
+
+	return closeErr.Code == websocket.CloseGoingAway || closeErr.Code == websocket.CloseServiceRestart
+}
+
 func (c *Client) handleSessionExpired(err error) {
 	if !c.sessionExpired.CompareAndSwap(false, true) {
 		return
@@ -1004,7 +1018,7 @@ var authErrorSubstrings = []string{
 }
 
 func isAuthError(err error) bool {
-	if err == nil {
+	if err == nil || errors.Is(err, ErrRoutineReconnect) {
 		return false
 	}
 
@@ -1474,6 +1488,10 @@ func (c *Client) waitConnectionClose(ctx context.Context, conn *ddpConn) (bool, 
 		closeErr := conn.getCloseErr()
 		if errors.Is(closeErr, errKeepalivePongTimeout) {
 			return true, closeErr
+		}
+
+		if isRoutineWSCloseError(closeErr) {
+			return true, fmt.Errorf("%w: %w", ErrRoutineReconnect, closeErr)
 		}
 
 		return true, errors.New("connection closed")

@@ -2,6 +2,7 @@ package matterclient
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"io"
 	"net"
@@ -15,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gorilla/websocket"
 	"github.com/mattermost/mattermost/server/public/model"
 	"github.com/sirupsen/logrus"
 )
@@ -427,5 +429,113 @@ func TestServerAliveReportsHTTP2OnReusedTLSConn(t *testing.T) {
 
 	if !strings.Contains(logBuf.String(), "protocol: HTTP/2.0") {
 		t.Fatalf("expected serverAlive log to report HTTP/2.0 on reused TLS conn, got %q", logBuf.String())
+	}
+}
+
+func runWsReceiverCloseTest(t *testing.T, closeCode int, suspendClosed bool) (string, error) {
+	t.Helper()
+
+	c := New("alice", "pass", "team", "chat.example.com", "")
+
+	var logBuf bytes.Buffer
+
+	l := logrus.New()
+	l.SetOutput(&logBuf)
+	l.SetLevel(logrus.DebugLevel)
+	c.logger = logrus.NewEntry(l)
+
+	ws := &model.WebSocketClient{
+		EventChannel:       make(chan *model.WebSocketEvent),
+		ResponseChannel:    make(chan *model.WebSocketResponse),
+		PingTimeoutChannel: make(chan bool),
+		ListenError: model.NewAppError(
+			"NewWebSocketClient",
+			"model.websocket_client.connect_fail.app_error",
+			nil,
+			"",
+			http.StatusInternalServerError,
+		).Wrap(&websocket.CloseError{Code: closeCode, Text: "server closing"}),
+	}
+
+	c.wsMu.Lock()
+	c.WsClient = ws
+	c.WsConnected = true
+
+	if suspendClosed {
+		c.suspendClosedWs = ws
+	}
+	c.wsMu.Unlock()
+
+	ctx, cancel := context.WithCancel(t.Context())
+	discCh := make(chan error, 1)
+
+	c.OnWsDisconnect = func(err error) {
+		discCh <- err
+
+		cancel()
+	}
+
+	done := make(chan struct{})
+
+	go func() {
+		defer close(done)
+
+		c.WsReceiver(ctx)
+	}()
+
+	close(ws.EventChannel)
+
+	var discErr error
+
+	select {
+	case discErr = <-discCh:
+	case <-time.After(2 * time.Second):
+		cancel()
+		t.Fatalf("close code %d: timed out waiting for OnWsDisconnect", closeCode)
+	}
+
+	<-done
+
+	return logBuf.String(), discErr
+}
+
+func TestWsReceiverRoutineReconnectClassification(t *testing.T) {
+	for _, code := range []int{websocket.CloseGoingAway, websocket.CloseServiceRestart} {
+		logs, discErr := runWsReceiverCloseTest(t, code, false)
+		if !errors.Is(discErr, ErrRoutineReconnect) {
+			t.Fatalf("close code %d: expected ErrRoutineReconnect, got %v", code, discErr)
+		}
+
+		closeErr, ok := errors.AsType[*websocket.CloseError](discErr)
+		if !ok || closeErr.Code != code {
+			t.Fatalf("close code %d: expected wrapped *websocket.CloseError, got %v", code, discErr)
+		}
+
+		if !strings.Contains(logs, "level=debug") || strings.Contains(logs, "level=error") {
+			t.Fatalf("close code %d: expected routine close logged at debug (not error), got %q", code, logs)
+		}
+	}
+
+	// Abnormal closures and suspend-closed sockets must not be tagged routine and remain error-logged.
+	abruptLogs, abruptErr := runWsReceiverCloseTest(t, websocket.CloseAbnormalClosure, false)
+	if errors.Is(abruptErr, ErrRoutineReconnect) {
+		t.Fatalf("CloseAbnormalClosure must not be classified as ErrRoutineReconnect, got %v", abruptErr)
+	}
+
+	if !strings.Contains(abruptLogs, "level=error") {
+		t.Fatalf("expected abnormal close logged at error, got %q", abruptLogs)
+	}
+
+	suspendLogs, suspendErr := runWsReceiverCloseTest(t, websocket.CloseGoingAway, true)
+	if errors.Is(suspendErr, ErrRoutineReconnect) {
+		t.Fatalf("suspend-closed socket must not be classified as ErrRoutineReconnect, got %v", suspendErr)
+	}
+
+	if !strings.Contains(suspendLogs, "level=error") {
+		t.Fatalf("expected suspend-closed socket logged at error, got %q", suspendLogs)
+	}
+
+	if wrapRoutineWSCloseError(nil) != nil {
+		t.Fatal("expected nil error to remain nil")
 	}
 }

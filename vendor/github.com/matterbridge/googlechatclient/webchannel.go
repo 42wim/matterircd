@@ -40,6 +40,11 @@ const (
 	streamGroupSubBatchSize    = 50
 )
 
+// ErrRoutineReconnect indicates an expected server-initiated WebChannel
+// session recycle (such as a "stop" control frame) rather than an unexpected
+// network or server failure.
+var ErrRoutineReconnect = errors.New("googlechatclient: routine connection recycle")
+
 func (c *Client) startWebChannel(ctx context.Context) {
 	c.wg.Go(func() {
 		reconnecting := false
@@ -1088,7 +1093,7 @@ func (c *Client) readWebChannelLongPoll(ctx context.Context, sess *webChannelSes
 	}
 
 	if stats.stop > 0 {
-		return hadFrames, errors.New("webchannel control stop received")
+		return hadFrames, fmt.Errorf("%w: webchannel control stop received", ErrRoutineReconnect)
 	}
 
 	return hadFrames, nil

@@ -634,3 +634,179 @@ func TestRunLoopFastRetryOnTransient1002(t *testing.T) {
 		t.Fatalf("expected 4 dial attempts (3x 1002 + 1 success), got %d", attempts.Load())
 	}
 }
+
+func TestWaitConnectionCloseRoutineReconnectClassification(t *testing.T) {
+	c := newBareResilienceClient("http://example.test", "ws://example.test/websocket")
+
+	for _, code := range []int{websocket.CloseGoingAway, websocket.CloseServiceRestart} {
+		conn := newDDPConn(nil)
+		conn.recordCloseErr(&websocket.CloseError{Code: code, Text: "edge drain"})
+		conn.close()
+
+		wasConnected, err := c.waitConnectionClose(t.Context(), conn)
+		if !wasConnected || !errors.Is(err, ErrRoutineReconnect) {
+			t.Fatalf("close code %d: expected ErrRoutineReconnect, got wasConnected=%v err=%v", code, wasConnected, err)
+		}
+
+		closeErr, ok := errors.AsType[*websocket.CloseError](err)
+		if !ok || closeErr.Code != code {
+			t.Fatalf("close code %d: expected wrapped *websocket.CloseError, got %v", code, err)
+		}
+	}
+
+	// Abnormal closes, keepalive timeouts, and suspend closes must not be tagged routine.
+	for _, tc := range []struct {
+		name          string
+		suspendClosed bool
+		closeErr      error
+	}{
+		{
+			name:     "abnormal closure",
+			closeErr: &websocket.CloseError{Code: websocket.CloseAbnormalClosure, Text: "unexpected EOF"},
+		},
+		{
+			name:     "keepalive pong timeout",
+			closeErr: errKeepalivePongTimeout,
+		},
+		{
+			name:          "suspend close overrides going away",
+			suspendClosed: true,
+			closeErr:      &websocket.CloseError{Code: websocket.CloseGoingAway, Text: "going away"},
+		},
+	} {
+		conn := newDDPConn(nil)
+		if tc.suspendClosed {
+			conn.suspendClosed.Store(true)
+		}
+
+		conn.recordCloseErr(tc.closeErr)
+		conn.close()
+
+		_, err := c.waitConnectionClose(t.Context(), conn)
+		if errors.Is(err, ErrRoutineReconnect) {
+			t.Fatalf("%s: expected non-routine error, got %v", tc.name, err)
+		}
+	}
+}
+
+func newRoutineCloseDDPServer(t *testing.T, readySeen <-chan struct{}, reconnected chan<- struct{}) *httptest.Server {
+	t.Helper()
+
+	var attempts atomic.Int32
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/websocket" {
+			writeResilienceMockREST(w, r, false)
+
+			return
+		}
+
+		n := attempts.Add(1)
+		upgrader := websocket.Upgrader{}
+
+		ws, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer ws.Close()
+
+		if n == 1 {
+			go func() {
+				select {
+				case <-readySeen:
+				case <-r.Context().Done():
+					return
+				}
+
+				closeMsg := websocket.FormatCloseMessage(websocket.CloseGoingAway, "connection ttl expired")
+				_ = ws.WriteControl(websocket.CloseMessage, closeMsg, time.Now().Add(time.Second))
+			}()
+		} else {
+			select {
+			case reconnected <- struct{}{}:
+			default:
+			}
+		}
+
+		serveResilienceDDPFrames(ws, nil)
+	}))
+	t.Cleanup(srv.Close)
+
+	return srv
+}
+
+func TestRunLoopRoutineCloseWithExpiredTextReconnectsWithoutSessionExpiry(t *testing.T) {
+	readySeen := make(chan struct{})
+	discCh := make(chan error, 4)
+	reconnected := make(chan struct{}, 1)
+	srv := newRoutineCloseDDPServer(t, readySeen, reconnected)
+
+	cache, err := newStateCache(defaultSentLRUSize, defaultMsgLRUSize, defaultReactionLRUSize)
+	if err != nil {
+		t.Fatalf("newStateCache failed: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	h := &resilienceTestHandler{readyCh: make(chan struct{}, 1)}
+	c := newBareResilienceClient(srv.URL, "ws"+strings.TrimPrefix(srv.URL, "http")+"/websocket")
+
+	c.httpClient = srv.Client()
+	c.handler = h
+	c.ctx = ctx
+	c.cancel = cancel
+	c.userID = "uMe"
+	c.authToken = "secret"
+	c.tokenLogin = true
+	c.cache = cache
+	c.eventCh = make(chan ddpEvent, eventQueueSize)
+	c.roomDeleteSubs = make(map[string]string)
+	c.roomTypingSubs = make(map[string]string)
+	c.roomSubInFlight = make(map[string]struct{})
+	c.opts.onDisconnect = func(err error) {
+		discCh <- err
+	}
+	c.reconnectJitterFn = func(d time.Duration) time.Duration {
+		return d / 25
+	}
+
+	c.wg.Add(2)
+
+	go c.eventLoop(ctx)
+	go c.runLoop()
+
+	defer func() {
+		cancel()
+		c.wg.Wait()
+	}()
+
+	select {
+	case <-h.readyCh:
+		close(readySeen)
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for initial Ready")
+	}
+
+	select {
+	case discErr := <-discCh:
+		if !errors.Is(discErr, ErrRoutineReconnect) {
+			t.Fatalf("expected ErrRoutineReconnect from onDisconnect, got %v", discErr)
+		}
+
+		closeErr, ok := errors.AsType[*websocket.CloseError](discErr)
+		if !ok || closeErr.Code != websocket.CloseGoingAway {
+			t.Fatalf("expected wrapped CloseGoingAway, got %v", discErr)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for onDisconnect after 1001 Going Away close")
+	}
+
+	select {
+	case <-reconnected:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("expected DDP loop to reconnect after 1001 close with 'expired' text (sessionExpired=%v)", c.sessionExpired.Load())
+	}
+
+	if c.sessionExpired.Load() {
+		t.Fatal("routine 1001 Going Away close with 'expired' text must not trigger sessionExpired")
+	}
+}

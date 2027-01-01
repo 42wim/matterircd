@@ -313,6 +313,63 @@ func (m *Client) flushChannelUserCacheOnReconnect(offlineSinceUnix int64) bool {
 // have expired or been revoked and cannot be automatically refreshed.
 var ErrAuthExpired = errors.New("matterclient: authentication failed (session expired or revoked)")
 
+// ErrRoutineReconnect indicates an expected server-initiated socket recycle
+// (such as a clean Going Away or Service Restart WebSocket close) rather than
+// an unexpected network or server failure.
+var ErrRoutineReconnect = errors.New("matterclient: routine connection recycle")
+
+func isRoutineWSCloseError(err error) bool {
+	closeErr, ok := errors.AsType[*websocket.CloseError](err)
+	if !ok {
+		return false
+	}
+
+	return closeErr.Code == websocket.CloseGoingAway || closeErr.Code == websocket.CloseServiceRestart
+}
+
+func wrapRoutineWSCloseError(err error) error {
+	if err == nil || errors.Is(err, ErrRoutineReconnect) {
+		return err
+	}
+
+	if isRoutineWSCloseError(err) {
+		return fmt.Errorf("%w: %w", ErrRoutineReconnect, err)
+	}
+
+	return err
+}
+
+func (m *Client) isSuspendClosedWs(ws *model.WebSocketClient) bool {
+	if ws == nil {
+		return false
+	}
+
+	m.wsMu.Lock()
+	closed := m.suspendClosedWs == ws
+	m.wsMu.Unlock()
+
+	return closed
+}
+
+func (m *Client) classifyWsCloseError(ws *model.WebSocketClient) error {
+	if ws == nil || ws.ListenError == nil {
+		return errors.New("websocket closed")
+	}
+
+	discErr := error(ws.ListenError)
+	if !m.isSuspendClosedWs(ws) {
+		discErr = wrapRoutineWSCloseError(discErr)
+	}
+
+	if errors.Is(discErr, ErrRoutineReconnect) {
+		m.logger.Debugf("%#v", ws.ListenError)
+	} else {
+		m.logger.Errorf("%#v", ws.ListenError)
+	}
+
+	return discErr
+}
+
 func (m *Client) cannotAutoRelogin() bool {
 	return m.Credentials == nil || m.Token != "" || m.MFAToken != "" || m.Credentials.Login == "" || m.Pass == ""
 }
@@ -2373,11 +2430,7 @@ func (m *Client) WsReceiver(ctx context.Context) {
 			if event == nil {
 				// The reader sets ListenError before closing EventChannel, so
 				// reading ws.ListenError here is race-free.
-				discErr := errors.New("websocket closed")
-				if ws.ListenError != nil {
-					discErr = ws.ListenError
-					m.logger.Errorf("%#v", ws.ListenError)
-				}
+				discErr := m.classifyWsCloseError(ws)
 
 				if m.OnWsDisconnect != nil && m.isCurrentWs(ws) && !m.isWsQuit() && !m.loggedOut.Load() && ctx.Err() == nil {
 					m.OnWsDisconnect(discErr)
