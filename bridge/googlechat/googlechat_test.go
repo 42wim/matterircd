@@ -2322,25 +2322,25 @@ func TestGoogleChatDeletedQuotedAndForwardedPreview(t *testing.T) {
 	_ = gc.Logout(t.Context())
 
 	for _, tc := range []struct {
-		name           string
-		unicode        bool
-		wantDeleted    string
-		wantFwdPrefix  string
-		wantQuotePrefx string
+		name            string
+		unicode         bool
+		wantDeleted     string
+		wantFwdPrefix   string
+		wantQuotePrefix string
 	}{
 		{
-			name:           "unicode enabled",
-			unicode:        true,
-			wantDeleted:    "\x1d(🗑️deleted)\x1d",
-			wantFwdPrefix:  "🮇\u00a0",
-			wantQuotePrefx: "▕ ",
+			name:            "unicode enabled",
+			unicode:         true,
+			wantDeleted:     "\x1d(🗑️deleted)\x1d",
+			wantFwdPrefix:   "🮇\u00a0",
+			wantQuotePrefix: "▕ ",
 		},
 		{
-			name:           "unicode disabled",
-			unicode:        false,
-			wantDeleted:    "\x1d(deleted)\x1d",
-			wantFwdPrefix:  "| ",
-			wantQuotePrefx: "| ",
+			name:            "unicode disabled",
+			unicode:         false,
+			wantDeleted:     "\x1d(deleted)\x1d",
+			wantFwdPrefix:   "| ",
+			wantQuotePrefix: "| ",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -2386,7 +2386,7 @@ func TestGoogleChatDeletedQuotedAndForwardedPreview(t *testing.T) {
 			var renderedFwd []string
 
 			utils.ProcessMessageText(fwdText, utils.ProcessMessageOpts{
-				BlockquoteChar: tc.wantQuotePrefx,
+				BlockquoteChar: tc.wantQuotePrefix,
 				Unicode:        tc.unicode,
 			}, func(line string) {
 				renderedFwd = append(renderedFwd, line)
@@ -2416,14 +2416,14 @@ func TestGoogleChatDeletedQuotedAndForwardedPreview(t *testing.T) {
 			var renderedQuote []string
 
 			utils.ProcessMessageText(quoteText, utils.ProcessMessageOpts{
-				BlockquoteChar: tc.wantQuotePrefx,
+				BlockquoteChar: tc.wantQuotePrefix,
 				Unicode:        tc.unicode,
 			}, func(line string) {
 				renderedQuote = append(renderedQuote, line)
 			})
 			assert.Equal(t, []string{
-				tc.wantQuotePrefx + "\x02@alice\x02 wrote:",
-				tc.wantQuotePrefx + tc.wantDeleted,
+				tc.wantQuotePrefix + "\x02@alice\x02 wrote:",
+				tc.wantQuotePrefix + tc.wantDeleted,
 				"agreed",
 			}, renderedQuote)
 
