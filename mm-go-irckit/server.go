@@ -1077,6 +1077,15 @@ func (s *server) commandLockTargets(u *User, msg *irc.Message) ([]<-chan struct{
 	}
 }
 
+func logExecutedCommand(cmd string, logMsg *irc.Message, logErr error) {
+	switch cmd {
+	case irc.PING, irc.MODE, cmdTagMsg, irc.WHO, irc.WHOIS:
+		logger.Tracef("Executed %#v %#v", logMsg, logErr)
+	default:
+		logger.Debugf("Executed %#v %#v", logMsg, logErr)
+	}
+}
+
 func (s *server) runDecodedCommand(u *User, job cmdJob) {
 	if job.next != nil {
 		defer func() {
@@ -1110,23 +1119,22 @@ func (s *server) runDecodedCommand(u *User, job cmdJob) {
 
 	err := s.commands.Run(s, u, job.msg)
 
-	if credMsg == job.msg && logMsg == credMsg && u.redactMessageLogs() {
+	redactLogs := u.redactMessageLogs()
+	if credMsg == job.msg && logMsg == credMsg && redactLogs {
 		logMsg = u.redactIncomingMsgForLog(&preMsg)
 	}
 
-	switch job.msg.Command {
-	case irc.PING, irc.MODE, cmdTagMsg:
-		logger.Tracef("Executed %#v %#v", logMsg, err)
-	case irc.WHO, irc.WHOIS:
-		logger.Tracef("Executed %#v %#v", logMsg, err)
-	default:
-		logger.Debugf("Executed %#v %#v", logMsg, err)
+	logErr := err
+	if redactLogs {
+		logErr = redactHandlerErrForLog(err)
 	}
 
-	if err == ErrUnknownCommand {
+	logExecutedCommand(job.msg.Command, logMsg, logErr)
+
+	if errors.Is(err, ErrUnknownCommand) {
 		// TODO: Emit event?
 	} else if err != nil {
-		logger.Errorf("handler error for %s: %s: %#v", u.ID(), err.Error(), logMsg)
+		logger.Errorf("handler error for %s: %s: %#v", u.ID(), logErr.Error(), logMsg)
 
 		wireErrMsg := fmt.Sprintf("%s: %#v", err.Error(), credMsg)
 		s.EncodeMessage(u, irc.PRIVMSG, []string{u.getNick()}, wireErrMsg) //nolint:errcheck

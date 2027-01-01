@@ -1653,7 +1653,7 @@ func (u *User) logOutboundMessageOpts(msg *irc.Message, skipLog, redactNotice bo
 		if redactNotice {
 			logMsg = redactServerNoticeForLog(msg)
 		} else {
-			logMsg = redactOutboundMsgForLog(msg)
+			logMsg = u.redactOutboundMsgForLog(msg)
 		}
 	}
 
@@ -2251,7 +2251,59 @@ func isSensitiveServiceTrailing(trailing string) bool {
 	return len(fields) > 0 && isLoginToken(fields[0])
 }
 
+func hasEmptyCommandPayload(msg *irc.Message) bool {
+	if msg == nil {
+		return false
+	}
+
+	cmd, _ := unwrapIncomingCommand(msg)
+	if cmd != "" {
+		return false
+	}
+
+	if msg.Trailing != "" {
+		return true
+	}
+
+	for _, p := range msg.Params {
+		if p != "" {
+			return true
+		}
+	}
+
+	return false
+}
+
+func redactEmptyCommandMsg(msg *irc.Message) *irc.Message {
+	if msg == nil {
+		return nil
+	}
+
+	redacted := *msg
+
+	if len(msg.Params) > 0 {
+		newParams := make([]string, 0, len(msg.Params))
+		for _, p := range msg.Params {
+			if p != "" {
+				newParams = append(newParams, redactedParam)
+			}
+		}
+
+		redacted.Params = newParams
+	}
+
+	if msg.Trailing != "" {
+		redacted.Trailing = redactedParam
+	}
+
+	return &redacted
+}
+
 func isSensitiveIncomingMsg(msg *irc.Message) bool {
+	if hasEmptyCommandPayload(msg) {
+		return true
+	}
+
 	cmd, params := unwrapIncomingCommand(msg)
 
 	switch {
@@ -2273,6 +2325,10 @@ const (
 func redactIncomingMsg(msg *irc.Message) *irc.Message {
 	if !isSensitiveIncomingMsg(msg) {
 		return msg
+	}
+
+	if hasEmptyCommandPayload(msg) {
+		return redactEmptyCommandMsg(msg)
 	}
 
 	cmd, params := unwrapIncomingCommand(msg)
@@ -2306,6 +2362,10 @@ func redactIncomingMsg(msg *irc.Message) *irc.Message {
 
 // incomingLogLine describes a message from the client for the log, without the credentials in it.
 func incomingLogLine(msg *irc.Message) string {
+	if hasEmptyCommandPayload(msg) {
+		return "<- " + redactEmptyCommandMsg(msg).String()
+	}
+
 	cmd, params := unwrapIncomingCommand(msg)
 
 	switch {

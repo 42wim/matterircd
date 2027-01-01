@@ -893,7 +893,9 @@ func TestRedactMessageLogsConfigReloadFlagEnvAndWarnings(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	t.Cleanup(cfg.Close)
+	// Stop the background fsnotify watcher immediately so asynchronous reloads
+	// cannot race with logBuf while this test drives Reload() synchronously.
+	cfg.Close()
 
 	assert.False(t, cfg.Current().RedactMessageLogs)
 	assert.NotContains(t, logBuf.String(), "RedactMessageLogs is enabled")

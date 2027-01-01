@@ -8700,6 +8700,28 @@ func (u *User) migrateGlobalLastEvent(tx *bolt.Tx, proto string) {
 	}
 }
 
+var protocolDisplayNames = map[string]string{
+	serviceMatrix:     "[matrix]",
+	serviceMattermost: "Mattermost",
+	serviceSlack:      "Slack",
+	serviceMastodon:   "Mastodon",
+	serviceMsTeams:    "MSTeams",
+	serviceGoogleChat: "GoogleChat",
+	serviceRocketChat: "Rocket.Chat",
+	serviceSignal:     "Signal",
+	serviceWhatsApp:   "WhatsApp",
+}
+
+func isKnownProtocolServerName(name string) bool {
+	for _, display := range protocolDisplayNames {
+		if name == display {
+			return true
+		}
+	}
+
+	return false
+}
+
 func (u *User) protocolServerName(service ...string) string {
 	proto := ""
 	if len(service) > 0 && service[0] != "" {
@@ -8708,32 +8730,15 @@ func (u *User) protocolServerName(service ...string) string {
 		proto = br.Protocol()
 	}
 
-	switch proto {
-	case serviceMatrix:
-		return "[matrix]"
-	case serviceMattermost:
-		return "Mattermost"
-	case serviceSlack:
-		return "Slack"
-	case serviceMastodon:
-		return "Mastodon"
-	case serviceMsTeams:
-		return "MSTeams"
-	case serviceGoogleChat:
-		return "GoogleChat"
-	case serviceRocketChat:
-		return "Rocket.Chat"
-	case serviceSignal:
-		return "Signal"
-	case serviceWhatsApp:
-		return "WhatsApp"
-	default:
-		if proto != "" {
-			return strings.ToUpper(proto[:1]) + proto[1:]
-		}
-
-		return u.Srv.Name()
+	if display, ok := protocolDisplayNames[proto]; ok {
+		return display
 	}
+
+	if proto != "" {
+		return strings.ToUpper(proto[:1]) + proto[1:]
+	}
+
+	return u.Srv.Name()
 }
 
 func (u *User) sendServerNotice(text string, service ...string) {

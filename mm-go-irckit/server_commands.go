@@ -3040,6 +3040,47 @@ func CmdWhois(s Server, u *User, msg *irc.Message) error {
 	return s.EncodeMessage(u, irc.ERR_NOSUCHNICK, []string{nickOrStar(u), who}, "No such nick/channel")
 }
 
+func handleCTCPPing(s Server, u *User, target string, prefix *irc.Prefix, parts []string) {
+	hasClientArg := len(parts) > 1
+	payload := ""
+
+	if hasClientArg {
+		payload = " " + parts[1]
+	}
+
+	start := time.Now()
+
+	if br := u.currentBridge(); br != nil && target != s.Name() {
+		pingCtx, cancel := context.WithTimeout(u.sessionContext(), 3*time.Second)
+		err := br.Ping(pingCtx)
+
+		cancel()
+
+		if err != nil {
+			logger.Debugf("CTCP PING failed for %s: %v", br.Protocol(), err)
+
+			return
+		}
+	}
+
+	if payload == "" {
+		payload = fmt.Sprintf(" %d %d", start.Unix(), start.Nanosecond()/1000)
+	}
+
+	reply := &irc.Message{
+		Prefix:   prefix,
+		Command:  irc.NOTICE,
+		Params:   []string{u.getNick()},
+		Trailing: fmt.Sprintf("\x01PING%s\x01", payload),
+	}
+
+	if hasClientArg {
+		_ = u.encodeRedactedNotice(reply)
+	} else {
+		_ = u.encodeSingle(reply, false)
+	}
+}
+
 //nolint:funlen,gocyclo
 func parseCTCP(s Server, u *User, target string, text string) bool {
 	if !strings.HasPrefix(text, "\x01") || !strings.HasSuffix(text, "\x01") {
@@ -3072,36 +3113,7 @@ func parseCTCP(s Server, u *User, target string, text string) bool {
 
 	switch cmd {
 	case "PING":
-		payload := ""
-		if len(parts) > 1 {
-			payload = " " + parts[1]
-		}
-
-		start := time.Now()
-
-		if br := u.currentBridge(); br != nil && target != s.Name() {
-			pingCtx, cancel := context.WithTimeout(u.sessionContext(), 3*time.Second)
-			err := br.Ping(pingCtx)
-
-			cancel()
-
-			if err != nil {
-				logger.Debugf("CTCP PING failed for %s: %v", br.Protocol(), err)
-
-				return true
-			}
-		}
-
-		if payload == "" {
-			payload = fmt.Sprintf(" %d %d", start.Unix(), start.Nanosecond()/1000)
-		}
-
-		_ = u.encodeSingle(&irc.Message{
-			Prefix:   prefix,
-			Command:  irc.NOTICE,
-			Params:   []string{u.getNick()},
-			Trailing: fmt.Sprintf("\x01PING%s\x01", payload),
-		}, false)
+		handleCTCPPing(s, u, target, prefix, parts)
 
 		return true
 

@@ -2,6 +2,7 @@ package irckit
 
 import (
 	"cmp"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -112,14 +113,24 @@ func redactWhoReplyTrailing(trailing string) (string, bool) {
 	return hops + " " + config.RedactLogPayload(realName), true
 }
 
-func redactReactionErrCause(cause string) string {
+func redactDeliveryErrCause(cause string) string {
 	// Keep known-safe static local causes; redact remote/wrapped errors because
-	// clients such as msteamsclient repeat the reaction key in error strings.
-	if cause == "no previous received message found" {
+	// backends (e.g. msteamsclient, rocketchat) can echo message text, reaction
+	// keys, or HTTP response bodies in error strings.
+	switch cause {
+	case "no previous received message found", "no previous message found to modify":
 		return cause
+	default:
+		return config.RedactLogPayload(cause)
+	}
+}
+
+func redactHandlerErrForLog(err error) error {
+	if err == nil || errors.Is(err, ErrUnknownCommand) {
+		return err
 	}
 
-	return config.RedactLogPayload(cause)
+	return errors.New(config.RedactLogPayload(err.Error()))
 }
 
 func findRightmostSuffix(s string, suffixes []string) (int, string) {
@@ -136,6 +147,32 @@ func findRightmostSuffix(s string, suffixes []string) (int, string) {
 	return bestIdx, bestSuffix
 }
 
+func redactOtherDeliveryErrorTrailing(trailing string) (string, bool) {
+	if cause, ok := strings.CutPrefix(trailing, "could not delete message: "); ok {
+		return "could not delete message: " + redactDeliveryErrCause(cause), true
+	}
+
+	if rest, ok := strings.CutPrefix(trailing, "could not reply to thread "); ok {
+		if id, cause, found := strings.Cut(rest, ": "); found {
+			return "could not reply to thread " + id + ": " + redactDeliveryErrCause(cause), true
+		}
+
+		if before, ok2 := strings.CutSuffix(rest, "), sending as regular message"); ok2 {
+			if id, cause, found := strings.Cut(before, " ("); found {
+				return "could not reply to thread " + id + " (" + redactDeliveryErrCause(cause) + "), sending as regular message", true
+			}
+		}
+	}
+
+	if rest, ok := strings.CutPrefix(trailing, "could not quote post "); ok {
+		if id, cause, found := strings.Cut(rest, ": "); found {
+			return "could not quote post " + id + ": " + redactDeliveryErrCause(cause), true
+		}
+	}
+
+	return trailing, false
+}
+
 func redactDeliveryErrorTrailing(trailing string) (string, bool) {
 	if rest, ok := strings.CutPrefix(trailing, deliveryErrPrefix); ok {
 		if idx, suffix := findRightmostSuffix(rest, []string{deliveryErrSentSuffix, deliveryErrModifiedSuffix}); idx >= 0 {
@@ -143,7 +180,7 @@ func redactDeliveryErrorTrailing(trailing string) (string, bool) {
 			verb := strings.TrimPrefix(suffix, `" `)
 			cause := rest[idx+len(suffix):]
 
-			return "msg " + config.RedactLogPayloadBytes(len(snippet)) + " " + verb + cause, true
+			return "msg " + config.RedactLogPayloadBytes(len(snippet)) + " " + verb + redactDeliveryErrCause(cause), true
 		}
 
 		return config.RedactLogPayload(trailing), true
@@ -154,13 +191,13 @@ func redactDeliveryErrorTrailing(trailing string) (string, bool) {
 			emoji := rest[:idx]
 			cause := rest[idx+len(suffix):]
 
-			return reactionErrPrefix + config.RedactLogPayloadBytes(len(emoji)) + suffix + redactReactionErrCause(cause), true
+			return reactionErrPrefix + config.RedactLogPayloadBytes(len(emoji)) + suffix + redactDeliveryErrCause(cause), true
 		}
 
 		return config.RedactLogPayload(trailing), true
 	}
 
-	return trailing, false
+	return redactOtherDeliveryErrorTrailing(trailing)
 }
 
 func copyWithRedactedTrailing(msg *irc.Message, trailing string) *irc.Message {
@@ -186,27 +223,88 @@ func redactServerNoticeForLog(msg *irc.Message) *irc.Message {
 	return copyWithRedactedTrailing(msg, config.RedactLogPayload(msg.Trailing))
 }
 
-func redactOutboundNoticeForLog(msg *irc.Message, baseNick, user, host string) *irc.Message {
+func isChannelTarget(target string) bool {
+	return strings.HasPrefix(target, "#") || strings.HasPrefix(target, "&")
+}
+
+func (u *User) isTrustedServerNoticeOrigin(msg *irc.Message, nick string) bool {
+	// Remote users with incomplete sender metadata (e.g. username-only
+	// Rocket.Chat senders) can also have empty ident and host, so verify
+	// against trusted local server identities instead of assuming empty
+	// user/host means server origin.
+	isGlobalTarget := len(msg.Params) > 0 && msg.Params[0] == "*"
+
+	if u != nil && u.Srv != nil && nick == u.Srv.Name() {
+		if isGlobalTarget {
+			return true
+		}
+
+		// Local "matterircd" service user is registered with Host == serviceName;
+		// reject if a non-service remote ghost collided with the local server name.
+		if usr, exists := u.Srv.HasUser(nick); exists && usr.getHost() != serviceName {
+			return false
+		}
+
+		return true
+	}
+
+	// Protocol server notices from sendServerNotice always target "*".
+	if !isGlobalTarget {
+		return false
+	}
+
+	if isKnownProtocolServerName(nick) {
+		return true
+	}
+
+	return u != nil && nick == u.protocolServerName()
+}
+
+func (u *User) isTrustedServiceNoticeOrigin(msg *irc.Message, nick, user, host string) bool {
+	// Genuine local service-bot notices have Name == User == <service> and
+	// Host == serviceName, never target channels, and come from an active
+	// service bot (or the local server service user).
+	if host != serviceName || user != nick {
+		return false
+	}
+
+	if len(msg.Params) > 0 && isChannelTarget(msg.Params[0]) {
+		return false
+	}
+
+	if u != nil && u.Srv != nil && nick == u.Srv.Name() {
+		return true
+	}
+
+	return u.isActiveServiceBot(nick)
+}
+
+func (u *User) isTrustedNoticeOrigin(msg *irc.Message, nick, user, host string) bool {
+	if user == "" && host == "" {
+		return u.isTrustedServerNoticeOrigin(msg, nick)
+	}
+
+	return u.isTrustedServiceNoticeOrigin(msg, nick, user, host)
+}
+
+func (u *User) redactOutboundNoticeForLog(msg *irc.Message, nick, user, host string) *irc.Message {
 	if msg.Trailing == "" {
 		return msg
 	}
 
-	// Operational server notices (empty user/host, excluding synthetic system
-	// chat/webhook messages) and genuine local service-bot notices remain
-	// unredacted for troubleshooting and profiling. Requiring isServiceBot
-	// alongside host == serviceName prevents ordinary remote senders on a
-	// homeserver/server literally named "service" from bypassing redaction.
+	// Operational server notices (verified local server or protocol-server
+	// identity, excluding synthetic system chat/webhook senders and remote
+	// senders with incomplete metadata) and genuine local service-bot notices
+	// remain unredacted for troubleshooting and profiling.
 	//
-	// Non-ACTION server/service CTCP NOTICE replies (PING, VERSION, TIME,
-	// service USERINFO) are intentionally left unredacted: they carry only
-	// operational diagnostics (timestamps, version/build features, bridge name),
-	// whereas CTCP ACTION (/me) travels as PRIVMSG and ghost-targeted CTCP
-	// NOTICE replies carry non-service user/host prefixes and are already
-	// redacted.
-	isServerOrigin := user == "" && host == "" && !strings.EqualFold(baseNick, systemUser)
-	isServiceOrigin := host == serviceName && isServiceBot(baseNick)
-
-	if isServerOrigin || isServiceOrigin {
+	// Non-ACTION server/service CTCP NOTICE replies without client-supplied
+	// text (VERSION, TIME, service USERINFO, and generated-timestamp PING) are
+	// intentionally left unredacted: they carry only operational diagnostics
+	// (timestamps, version/build features, bridge name). Client-supplied CTCP
+	// PING arguments are routed through encodeRedactedNotice in parseCTCP,
+	// CTCP ACTION (/me) travels as PRIVMSG, and ghost/non-service CTCP NOTICE
+	// replies are redacted by origin.
+	if u.isTrustedNoticeOrigin(msg, nick, user, host) {
 		if redacted, changed := redactRemoteStatusNotice(msg.Trailing); changed {
 			return copyWithRedactedTrailing(msg, redacted)
 		}
@@ -217,16 +315,15 @@ func redactOutboundNoticeForLog(msg *irc.Message, baseNick, user, host string) *
 	return copyWithRedactedTrailing(msg, config.RedactLogPayload(msg.Trailing))
 }
 
-func redactOutboundMsgForLog(msg *irc.Message) *irc.Message {
+func (u *User) redactOutboundMsgForLog(msg *irc.Message) *irc.Message {
 	if msg == nil {
 		return nil
 	}
 
 	cmd, nick, user, host := outboundMessageMeta(msg)
-	baseNick, _, _ := strings.Cut(nick, "/#")
 
 	switch strings.ToUpper(cmd) {
-	case irc.PRIVMSG, irc.TOPIC, irc.RPL_TOPIC, irc.RPL_LIST, irc.RPL_AWAY, irc.RPL_WHOISUSER, irc.PART, irc.QUIT, irc.KICK:
+	case irc.PRIVMSG, irc.TOPIC, irc.RPL_TOPIC, irc.RPL_LIST, irc.RPL_AWAY, irc.RPL_WHOISUSER, irc.ERR_CHANOPRIVSNEEDED, irc.PART, irc.QUIT, irc.KICK:
 		if msg.Trailing == "" {
 			return msg
 		}
@@ -241,7 +338,7 @@ func redactOutboundMsgForLog(msg *irc.Message) *irc.Message {
 		return msg
 
 	case irc.NOTICE:
-		return redactOutboundNoticeForLog(msg, baseNick, user, host)
+		return u.redactOutboundNoticeForLog(msg, nick, user, host)
 
 	case RPL_WHOISSPECIAL:
 		if redacted, changed := redactWhoisSpecialTrailing(msg.Trailing); changed {
