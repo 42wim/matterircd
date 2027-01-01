@@ -12,6 +12,7 @@ import (
 	"github.com/42wim/matterircd/bridge"
 	"github.com/hashicorp/golang-lru/v2/simplelru"
 	"github.com/mattn/go-mastodon"
+	"github.com/sirupsen/logrus"
 )
 
 const (
@@ -355,7 +356,10 @@ func (m *Mastodon) executeAccountFetch(ctx context.Context, key, rawUserID strin
 	}
 
 	if err != nil && !m.isLogExcludedKey(key, cached) {
-		getMastodonLogger().Debugf("mastodon WHOIS lookup for %s failed: %v", key, err)
+		log := getMastodonLogger()
+		if log.Logger.IsLevelEnabled(logrus.DebugLevel) {
+			log.Debugf("mastodon WHOIS lookup for %s failed: %v", key, m.redactErr(err))
+		}
 	}
 
 	if isNegativeCacheableMastodonError(err) {

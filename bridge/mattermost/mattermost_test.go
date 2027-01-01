@@ -2685,7 +2685,25 @@ func TestMattermostRedactMessageLogs(t *testing.T) {
 	assert.NotContains(t, out, "secret-invitee")
 	assert.Contains(t, out, "[redacted,")
 
-	// 3. Nil formatters and disabled mode preserve expected output.
+	// 3. Error helpers, cached reply traces, nil logger safety, and disabled mode.
+	logBuf.Reset()
+	m.msgParentCache.Add("root-red", CachedPost{ReplyMsg: " (re @alice: " + secretMsg + ")"})
+	_ = m.formatMessageLogged(t.Context(), &model.Post{Id: "p-child", ChannelId: channelID, UserId: userID, RootId: "root-red", Message: "child"}, "posted", false, entry)
+	m.logUnresolvedDM("dm", rawEv, entry)
+	m.logReactionPostLookupError(model.Reaction{PostId: "p1", ChannelId: channelID, UserId: userID, EmojiName: secretEmo}, errors.New(secretMsg), entry)
+	m.logParentPostLookupError(post, errors.New(secretMsg), entry)
+	m.logUnresolvedDM("dm", rawEv, nil)
+	m.logReactionPostLookupError(model.Reaction{EmojiName: secretEmo}, errors.New(secretMsg), nil)
+	m.logParentPostLookupError(post, errors.New(secretMsg), nil)
+
+	helperOut := logBuf.String()
+	assert.NotContains(t, helperOut, secretMsg)
+	assert.NotContains(t, helperOut, secretEmo)
+	assert.Contains(t, helperOut, "Found saved reply for parent post root-red, using:[redacted,")
+	assert.Contains(t, helperOut, "dm: couldn't resolve sender or receiver: event=posted")
+	assert.Contains(t, helperOut, "Unable to get post info for reaction post=p1")
+	assert.Contains(t, helperOut, "Unable to get parent post for post id=p-redact-1")
+
 	assert.Equal(t, "<nil>", formatRedactedWsEvent(nil))
 	assert.Equal(t, "<nil>", formatRedactedMattermostPost(nil))
 	assert.Equal(t, "[redacted, 12B]", m.redactErr(errors.New("secret error")).Error())

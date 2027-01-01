@@ -929,7 +929,7 @@ func RedactLogError(redact bool, err error) error {
 		return err
 	}
 
-	return errors.New(RedactLogPayload(err.Error()))
+	return errors.New(RedactLogPayloadBytes(len(err.Error())))
 }
 
 // RedactMessageLogsEnabled reports whether c currently has RedactMessageLogs enabled.

@@ -1999,6 +1999,10 @@ func formatRedactedMattermostPost(post *model.Post) string {
 }
 
 func (m *Mattermost) logUnresolvedDM(prefix string, rmsg *model.WebSocketEvent, logger *logrus.Entry) {
+	if logger == nil {
+		return
+	}
+
 	if m.redactLogs() {
 		logger.Errorf("%s: couldn't resolve sender or receiver: %s", prefix, formatRedactedWsEvent(rmsg))
 
@@ -2009,6 +2013,10 @@ func (m *Mattermost) logUnresolvedDM(prefix string, rmsg *model.WebSocketEvent, 
 }
 
 func (m *Mattermost) logReactionPostLookupError(reaction model.Reaction, err error, logger *logrus.Entry) {
+	if logger == nil {
+		return
+	}
+
 	if m.redactLogs() {
 		logger.Errorf("Unable to get post info for reaction post=%s channel=%s user=%s emoji=%s: %v",
 			reaction.PostId, reaction.ChannelId, reaction.UserId, config.RedactLogPayload(reaction.EmojiName), config.RedactLogError(true, err))
@@ -2017,6 +2025,18 @@ func (m *Mattermost) logReactionPostLookupError(reaction model.Reaction, err err
 	}
 
 	logger.Errorf("Unable to get post info for reaction %#v: %v", reaction, err)
+}
+
+func (m *Mattermost) traceRedactedUnlessExcludedf(excluded bool, log *logrus.Entry, format, val string) {
+	if !excluded && entryLevelEnabled(log, logrus.TraceLevel) {
+		log.Tracef(format, m.redactVal(val))
+	}
+}
+
+func (m *Mattermost) traceIDRedactedUnlessExcludedf(excluded bool, log *logrus.Entry, format, id, val string) {
+	if !excluded && entryLevelEnabled(log, logrus.TraceLevel) {
+		log.Tracef(format, id, m.redactVal(val))
+	}
 }
 
 func (m *Mattermost) logParentPostLookupError(data *model.Post, err error, logger *logrus.Entry) {
@@ -3316,7 +3336,7 @@ func (m *Mattermost) wsActionPostSkip(ctx context.Context, data *model.Post, rms
 	}
 
 	if data.Type == model.PostTypeLeaveChannel || data.Type == model.PostTypeJoinChannel {
-		traceUnlessExcludedf(userLogExcluded, logger, "our own join/leave message. not relaying %#v", m.redactVal(data.Message))
+		m.traceRedactedUnlessExcludedf(userLogExcluded, logger, "our own join/leave message. not relaying %#v", data.Message)
 		return true
 	}
 
@@ -3346,7 +3366,7 @@ func (m *Mattermost) wsActionPostSkip(ctx context.Context, data *model.Post, rms
 
 	m.recordLastSentPost(ctx, data, rc, postLogExcluded, logger)
 
-	traceUnlessExcludedf(postLogExcluded, logger, "message is sent from this matterircd instance, not relaying %#v", m.redactVal(data.Message))
+	m.traceRedactedUnlessExcludedf(postLogExcluded, logger, "message is sent from this matterircd instance, not relaying %#v", data.Message)
 
 	return true
 }
@@ -3357,7 +3377,7 @@ func (m *Mattermost) getCachedPostInfo(ctx context.Context, postID string, newLe
 	// Search and use cached reply if it exists.
 	// None found, so we'll need to create one and save it for future uses.
 	if cp, ok := m.msgParentCache.Get(postID); ok {
-		traceUnlessExcludedf(logExcluded, logger, "Found saved reply for parent post %s, using:%s", postID, m.redactVal(cp.ReplyMsg))
+		m.traceIDRedactedUnlessExcludedf(logExcluded, logger, "Found saved reply for parent post %s, using:%s", postID, cp.ReplyMsg)
 		return cp, nil
 	}
 
@@ -3411,7 +3431,7 @@ func (m *Mattermost) getCachedPostInfo(ctx context.Context, postID string, newLe
 		ReplyMsg: " (re @" + parentUser.Nick + ": " + parentMessage + ")",
 	}
 
-	traceUnlessExcludedf(logExcluded, logger, "Created cached post info for %s: %s", postID, m.redactVal(cp.ReplyMsg))
+	m.traceIDRedactedUnlessExcludedf(logExcluded, logger, "Created cached post info for %s: %s", postID, cp.ReplyMsg)
 	m.msgParentCache.Add(postID, cp)
 
 	return cp, nil
@@ -3839,13 +3859,15 @@ func (m *Mattermost) handleWsActionPost(ctx context.Context, rmsg *model.WebSock
 
 	m.commitEvents(ctx, turn, msgEvent, fileEvent)
 
-	if !postLogExcluded {
+	if debugEnabled && !postLogExcluded {
 		if formattedMsg != "" {
 			logger.Debugf("user %s sent %#v", ghost.Nick, m.redactVal(formattedMsg))
 		}
 
-		logger.Tracef("post id=%s channel=%s user=%s type=%s root=%s create_at=%d update_at=%d",
-			data.Id, data.ChannelId, data.UserId, data.Type, data.RootId, data.CreateAt, data.UpdateAt)
+		if entryLevelEnabled(logger, logrus.TraceLevel) {
+			logger.Tracef("post id=%s channel=%s user=%s type=%s root=%s create_at=%d update_at=%d",
+				data.Id, data.ChannelId, data.UserId, data.Type, data.RootId, data.CreateAt, data.UpdateAt)
+		}
 	}
 }
 

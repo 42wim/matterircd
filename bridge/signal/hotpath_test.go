@@ -3109,6 +3109,7 @@ func TestSignalRedactMessageLogs(t *testing.T) {
 	assert.Contains(t, out, "Signal decryption error from aci-alice: [redacted,")
 
 	logBuf.Reset()
+	cfgOn.Close()
 
 	err = os.WriteFile(cfgPath, []byte("RedactMessageLogs = false\n"), 0o600)
 	if err != nil {

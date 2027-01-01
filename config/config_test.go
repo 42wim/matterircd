@@ -925,6 +925,7 @@ func TestRedactLogPayloadHelpers(t *testing.T) {
 	}
 
 	assert.Equal(t, "[redacted, 20B]", RedactLogError(true, sampleErr).Error())
+	assert.Equal(t, "[redacted, 0B]", RedactLogError(true, errors.New("")).Error())
 
 	var nilCfg *Config
 	assert.False(t, nilCfg.RedactMessageLogsEnabled())

@@ -3035,7 +3035,7 @@ func TestSlackRedactMessageLogs(t *testing.T) {
 		ErrorObj: slack.NewUnmappedError(secretErr, "foo", raw),
 	})
 
-	// 2. Reaction, pin, connection, and RTM errors redact sensitive payloads.
+	// 2. Reaction, pin (with itemMsg), receiving message, connection, and RTM errors redact sensitive payloads.
 	s.handleSlackEvent(t.Context(), slack.RTMEvent{
 		Data: &slack.ReactionAddedEvent{
 			User:     "U_OK",
@@ -3045,7 +3045,8 @@ func TestSlackRedactMessageLogs(t *testing.T) {
 	})
 	s.dispatchPinEvent(t.Context(), "PinAdded", "U_OK", "C_RED",
 		&slack.PinAddedEvent{User: "U_OK", Channel: "C_RED", Item: slack.Item{Message: &slack.Message{Msg: slack.Msg{Text: secretText, Timestamp: "1700000001.000100"}}}},
-		nil, "1700000001.000100", subTypePinAdded)
+		&slack.Message{Msg: slack.Msg{Text: secretText, Timestamp: "1700000001.000100"}}, "1700000001.000100", subTypePinAdded)
+	s.debugReceivingMessage(&slack.MessageEvent{Msg: slack.Msg{Channel: "C_RED", Timestamp: "1700000001.000100", User: "U_OK", Text: secretText}})
 	s.handleSlackConnectionEvent(t.Context(), &slack.RTMError{Code: 500, Msg: secretErr})
 	s.handleSlackConnectionEvent(t.Context(), &slack.IncomingEventError{ErrorObj: errors.New(secretErr)})
 	s.handleSlackConnectionEvent(t.Context(), &slack.DisconnectedEvent{Intentional: false, Cause: errors.New(secretErr)})
@@ -3055,7 +3056,8 @@ func TestSlackRedactMessageLogs(t *testing.T) {
 	assert.NotContains(t, out, secretEmoji)
 	assert.NotContains(t, out, secretErr)
 	assert.Contains(t, out, "ReactionAdded user=U_OK channel=C_RED")
-	assert.Contains(t, out, "PinAdded user=U_OK channel=C_RED")
+	assert.Contains(t, out, "PinAdded user=U_OK channel=C_RED ts=1700000001.000100 [redacted]")
+	assert.Contains(t, out, "handleSlackActionPost: receiving msg channel=C_RED")
 	assert.Contains(t, out, "[redacted,")
 
 	// 3. formatRedactedSlackMsg handles both nil and populated messages.

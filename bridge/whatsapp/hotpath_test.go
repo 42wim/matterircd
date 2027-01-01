@@ -2965,6 +2965,7 @@ func TestWhatsAppRedactMessageLogs(t *testing.T) {
 	assert.Contains(t, logBuf.String(), "WhatsApp disconnected: [redacted,")
 
 	logBuf.Reset()
+	cfgOn.Close()
 
 	err = os.WriteFile(cfgPath, []byte("RedactMessageLogs = false\n"), 0o600)
 	if err != nil {
