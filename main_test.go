@@ -1014,7 +1014,9 @@ func TestSetupLogReloadHookRedactMessageLogs(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	t.Cleanup(testCfg.Close)
+	// Stop the background watcher immediately so asynchronous reloads cannot
+	// race with logBuf while this test drives Reload() synchronously.
+	testCfg.Close()
 
 	stopLog := setupLogReloadHook(testCfg)
 	defer stopLog()
@@ -1078,7 +1080,7 @@ func TestSetupLogReloadHookRedactMessageLogs(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	t.Cleanup(cfgTrue.Close)
+	cfgTrue.Close()
 
 	stopTrue := setupLogReloadHook(cfgTrue)
 	defer stopTrue()

@@ -2251,9 +2251,16 @@ func isSensitiveServiceTrailing(trailing string) bool {
 	return len(fields) > 0 && isLoginToken(fields[0])
 }
 
-func hasEmptyCommandPayload(msg *irc.Message) bool {
+func hasMalformedCommandPayload(msg *irc.Message) bool {
 	if msg == nil {
 		return false
+	}
+
+	// A leading space or tab makes sorcix/irc store the entire line in Command
+	// with empty Params/Trailing; treat any whitespace-containing Command as
+	// sensitive so malformed PASS/PRIVMSG lines never leak in logs.
+	if strings.ContainsAny(msg.Command, " \t") {
+		return true
 	}
 
 	cmd, _ := unwrapIncomingCommand(msg)
@@ -2274,12 +2281,15 @@ func hasEmptyCommandPayload(msg *irc.Message) bool {
 	return false
 }
 
-func redactEmptyCommandMsg(msg *irc.Message) *irc.Message {
+func redactMalformedCommandMsg(msg *irc.Message) *irc.Message {
 	if msg == nil {
 		return nil
 	}
 
 	redacted := *msg
+	if strings.ContainsAny(msg.Command, " \t") {
+		redacted.Command = redactedParam
+	}
 
 	if len(msg.Params) > 0 {
 		newParams := make([]string, 0, len(msg.Params))
@@ -2300,7 +2310,7 @@ func redactEmptyCommandMsg(msg *irc.Message) *irc.Message {
 }
 
 func isSensitiveIncomingMsg(msg *irc.Message) bool {
-	if hasEmptyCommandPayload(msg) {
+	if hasMalformedCommandPayload(msg) {
 		return true
 	}
 
@@ -2327,8 +2337,8 @@ func redactIncomingMsg(msg *irc.Message) *irc.Message {
 		return msg
 	}
 
-	if hasEmptyCommandPayload(msg) {
-		return redactEmptyCommandMsg(msg)
+	if hasMalformedCommandPayload(msg) {
+		return redactMalformedCommandMsg(msg)
 	}
 
 	cmd, params := unwrapIncomingCommand(msg)
@@ -2362,8 +2372,8 @@ func redactIncomingMsg(msg *irc.Message) *irc.Message {
 
 // incomingLogLine describes a message from the client for the log, without the credentials in it.
 func incomingLogLine(msg *irc.Message) string {
-	if hasEmptyCommandPayload(msg) {
-		return "<- " + redactEmptyCommandMsg(msg).String()
+	if hasMalformedCommandPayload(msg) {
+		return "<- " + redactMalformedCommandMsg(msg).String()
 	}
 
 	cmd, params := unwrapIncomingCommand(msg)

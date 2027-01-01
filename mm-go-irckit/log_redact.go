@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"errors"
 	"fmt"
+	"regexp"
 	"strings"
 
 	"github.com/42wim/matterircd/bridge"
@@ -13,7 +14,7 @@ import (
 )
 
 const (
-	remoteStatusMarker        = "Remote status: "
+	remoteStatusNoticePrefix  = "*** Remote status: "
 	disconnectedMarker        = "Disconnected from "
 	sessionExpiredTail        = " — please re-authenticate"
 	disconnectTail            = "), reconnecting..."
@@ -22,6 +23,8 @@ const (
 	deliveryErrModifiedSuffix = `" could not be modified: `
 	reactionErrPrefix         = "reaction: "
 )
+
+var sessionDurationRe = regexp.MustCompile(`^(?:<1ms|\d+ms|\d+\.\d{2}s|\d+s|\d+m(?:\d+s)?|\d+h(?:\d+m)?|\d+d(?:\d+h)?(?:\d+m)?)$`)
 
 func (u *User) redactMessageLogs() bool {
 	if u == nil || u.userSession == nil || u.cfg == nil {
@@ -76,7 +79,7 @@ func redactStatusForLog(raw string) string {
 }
 
 func redactRemoteStatusNotice(trailing string) (string, bool) {
-	prefix, rest, ok := strings.Cut(trailing, remoteStatusMarker)
+	rest, ok := strings.CutPrefix(trailing, remoteStatusNoticePrefix)
 	if !ok {
 		return trailing, false
 	}
@@ -90,35 +93,21 @@ func redactRemoteStatusNotice(trailing string) (string, bool) {
 		return trailing, false
 	}
 
-	return prefix + remoteStatusMarker + redactStatusForLog(cleaned), true
+	return remoteStatusNoticePrefix + redactStatusForLog(cleaned), true
 }
 
 func isFormattedSessionDuration(s string) bool {
-	if s == "" {
-		return false
-	}
-
-	hasDigit := false
-
-	for i := range len(s) {
-		c := s[i]
-		switch {
-		case c >= '0' && c <= '9':
-			hasDigit = true
-		case c == '.' || c == '<' || c == 'd' || c == 'h' || c == 'm' || c == 's':
-		default:
-			return false
-		}
-	}
-
-	return hasDigit
+	return sessionDurationRe.MatchString(s)
 }
 
 func redactSessionExpiredNotice(trailing string) (string, bool) {
-	before, after, ok := strings.Cut(trailing, sessionExpiredTail)
-	if !ok {
+	idx := strings.LastIndex(trailing, sessionExpiredTail)
+	if idx < 0 {
 		return trailing, false
 	}
+
+	before := trailing[:idx]
+	after := trailing[idx+len(sessionExpiredTail):]
 
 	discIdx := strings.Index(before, disconnectedMarker)
 	if discIdx < 0 || !strings.HasSuffix(before, ")") {
@@ -169,11 +158,11 @@ func redactDisconnectNotice(trailing string) (string, bool) {
 
 	if upIdx := strings.LastIndex(inside, "; up "); upIdx >= 0 {
 		reason := inside[:upIdx]
-		if reason == "" {
-			return trailing, false
-		}
+		dur := inside[upIdx+len("; up "):]
 
-		return before[:reasonStart] + config.RedactLogPayload(reason) + inside[upIdx:] + disconnectTail, true
+		if reason != "" && isFormattedSessionDuration(dur) {
+			return before[:reasonStart] + config.RedactLogPayload(reason) + inside[upIdx:] + disconnectTail, true
+		}
 	}
 
 	if dur, isUp := strings.CutPrefix(inside, "up "); isUp && isFormattedSessionDuration(dur) {
@@ -468,7 +457,7 @@ func (u *User) redactOutboundMsgForLog(msg *irc.Message) *irc.Message {
 
 func inboundPayloadKeepParams(cmd string) (int, bool) {
 	switch cmd {
-	case irc.PRIVMSG, irc.NOTICE, irc.TOPIC, irc.PART:
+	case irc.PRIVMSG, irc.NOTICE, irc.TOPIC, irc.PART, irc.JOIN:
 		return 1, true
 	case irc.AWAY, irc.QUIT:
 		return 0, true
@@ -540,6 +529,7 @@ func redactMalformedInboundMsg(msg *irc.Message) *irc.Message {
 		return nil
 	}
 
+	hasWhitespaceCmd := strings.ContainsAny(msg.Command, " \t")
 	hasNonEmptyParam := false
 
 	for _, p := range msg.Params {
@@ -549,11 +539,15 @@ func redactMalformedInboundMsg(msg *irc.Message) *irc.Message {
 		}
 	}
 
-	if !hasNonEmptyParam && msg.Trailing == "" {
+	if !hasWhitespaceCmd && !hasNonEmptyParam && msg.Trailing == "" {
 		return msg
 	}
 
 	redacted := *msg
+	if hasWhitespaceCmd {
+		redacted.Command = config.RedactLogPayload(msg.Command)
+	}
+
 	if hasNonEmptyParam {
 		newParams := make([]string, 0, len(msg.Params))
 		for _, p := range msg.Params {
@@ -572,9 +566,35 @@ func redactMalformedInboundMsg(msg *irc.Message) *irc.Message {
 	return &redacted
 }
 
+func copyRedactedInboundMsg(msg *irc.Message, cmd string, params []string, keptCount, extraCount int, replacement string) *irc.Message {
+	redacted := *msg
+
+	if strings.HasPrefix(msg.Command, "@") {
+		newParams := make([]string, 0, 1+keptCount)
+		newParams = append(newParams, cmd)
+		newParams = append(newParams, params[:keptCount]...)
+		redacted.Params = newParams
+	} else {
+		switch {
+		case keptCount == 0:
+			redacted.Params = nil
+		case extraCount > 0:
+			redacted.Params = append([]string(nil), params[:keptCount]...)
+		}
+	}
+
+	redacted.Trailing = replacement
+
+	return &redacted
+}
+
 func redactInboundContentMsgWithServiceCheck(msg *irc.Message, isService func(string) bool) *irc.Message {
 	if msg == nil {
 		return nil
+	}
+
+	if strings.ContainsAny(msg.Command, " \t") {
+		return redactMalformedInboundMsg(msg)
 	}
 
 	cmd, params := unwrapIncomingCommand(msg)
@@ -591,6 +611,11 @@ func redactInboundContentMsgWithServiceCheck(msg *irc.Message, isService func(st
 		return msg
 	}
 
+	// RFC 2812 allows JOIN :#chan with the channel list in Trailing and no key.
+	if cmd == irc.JOIN && len(params) == 0 {
+		return msg
+	}
+
 	keptCount := min(keepParams, len(params))
 	extraParams := params[keptCount:]
 
@@ -604,24 +629,7 @@ func redactInboundContentMsgWithServiceCheck(msg *irc.Message, isService func(st
 		replacement = redactServiceBotPayload(payload)
 	}
 
-	redacted := *msg
-	if strings.HasPrefix(msg.Command, "@") {
-		newParams := make([]string, 0, 1+keptCount)
-		newParams = append(newParams, cmd)
-		newParams = append(newParams, params[:keptCount]...)
-		redacted.Params = newParams
-	} else {
-		switch {
-		case keptCount == 0:
-			redacted.Params = nil
-		case len(extraParams) > 0:
-			redacted.Params = append([]string(nil), params[:keptCount]...)
-		}
-	}
-
-	redacted.Trailing = replacement
-
-	return &redacted
+	return copyRedactedInboundMsg(msg, cmd, params, keptCount, len(extraParams), replacement)
 }
 
 func (u *User) isActiveServiceBotTarget(target string) bool {

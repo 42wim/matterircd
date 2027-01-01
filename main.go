@@ -64,7 +64,7 @@ func main() {
 	// bools for showing version/enabling debug
 	flagVersion := flag.Bool("version", false, "show version")
 	flag.Bool("debug", false, "enable debug logging")
-	flag.Bool("redact-logs", false, "redact private/sensitive message content in logs")
+	flag.Bool("redact-logs", false, "redact sensitive message content in IRC wire and core mm-go-irckit logs (bridge/media/SDK logs are not redacted)")
 
 	// bind related cfg
 	flag.String("bind", "127.0.0.1:6667", "interface:port to bind to, or a path to bind to a Unix socket.")

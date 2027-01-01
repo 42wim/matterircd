@@ -849,6 +849,10 @@ func warnRedactClientLogLevels(rc *RuntimeConfig) {
 		return
 	}
 
+	if rc.Debug || rc.Trace {
+		l.Warn("RedactMessageLogs is enabled with debug/trace logging, but only IRC wire and core mm-go-irckit logs are redacted — bridge, media, and third-party client/SDK logs may still contain private content and are not safe to share")
+	}
+
 	var affected []string
 
 	for _, section := range [...]string{

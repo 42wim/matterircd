@@ -137,7 +137,7 @@ Usage of ./matterircd:
       --conf string            config file (default "matterircd.toml")
       --debug                  enable debug logging
       --profilingbind string   interface:port to bind the profiling server to. (default "127.0.0.1:6060")
-      --redact-logs            redact private/sensitive message content in logs
+      --redact-logs            redact sensitive message content in IRC wire and core mm-go-irckit logs (bridge/media/SDK logs are not redacted)
       --tlsbind string         interface:port to bind to. (e.g 127.0.0.1:6697)
       --tlsdir string          directory to look for key.pem and cert.pem. (default ".")
       --version                show version

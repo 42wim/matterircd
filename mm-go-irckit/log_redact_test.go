@@ -271,6 +271,66 @@ func TestRedactOutboundWireMessages(t *testing.T) {
 			logMustNotHave: []string{"[redacted"},
 		},
 		{
+			name: "Disconnected notice embedding Remote status marker still redacts disconnect reason",
+			msg: &irc.Message{
+				Prefix:   &irc.Prefix{Name: "Rocket.Chat"},
+				Command:  irc.NOTICE,
+				Params:   []string{"*"},
+				Trailing: "*** Disconnected from Rocket.Chat (HTTP 401 token=SECRET Remote status: away), reconnecting...",
+			},
+			wireContains:   "token=SECRET",
+			logMustContain: []string{"*** Disconnected from Rocket.Chat ([redacted, 41B]), reconnecting..."},
+			logMustNotHave: []string{"token=SECRET", "Remote status: away"},
+		},
+		{
+			name: "Disconnected notice with backend '; up ' token suffix redacts entire detail",
+			msg: &irc.Message{
+				Prefix:   &irc.Prefix{Name: "Rocket.Chat"},
+				Command:  irc.NOTICE,
+				Params:   []string{"*"},
+				Trailing: "*** Disconnected from Rocket.Chat (HTTP 401; up token=SECRET), reconnecting...",
+			},
+			wireContains:   "token=SECRET",
+			logMustContain: []string{"*** Disconnected from Rocket.Chat ([redacted, 25B]), reconnecting..."},
+			logMustNotHave: []string{"token=SECRET", "HTTP 401"},
+		},
+		{
+			name: "Disconnected notice with backend bare digits after '; up ' redacts entire detail",
+			msg: &irc.Message{
+				Prefix:   &irc.Prefix{Name: "Rocket.Chat"},
+				Command:  irc.NOTICE,
+				Params:   []string{"*"},
+				Trailing: "*** Disconnected from Rocket.Chat (HTTP 401; up 123456), reconnecting...",
+			},
+			wireContains:   "123456",
+			logMustContain: []string{"*** Disconnected from Rocket.Chat ([redacted, 19B]), reconnecting..."},
+			logMustNotHave: []string{"123456", "HTTP 401"},
+		},
+		{
+			name: "Disconnected notice with bare digits after 'up ' is redacted",
+			msg: &irc.Message{
+				Prefix:   &irc.Prefix{Name: "Rocket.Chat"},
+				Command:  irc.NOTICE,
+				Params:   []string{"*"},
+				Trailing: "*** Disconnected from Rocket.Chat (up 123456), reconnecting...",
+			},
+			wireContains:   "123456",
+			logMustContain: []string{"*** Disconnected from Rocket.Chat ([redacted, 9B]), reconnecting..."},
+			logMustNotHave: []string{"123456"},
+		},
+		{
+			name: "SESSION EXPIRED notice embedding delimiter inside backend reason splits at final delimiter",
+			msg: &irc.Message{
+				Prefix:   &irc.Prefix{Name: "Rocket.Chat"},
+				Command:  irc.NOTICE,
+				Params:   []string{"*"},
+				Trailing: "*** \x02\x0304SESSION EXPIRED\x03\x02: Disconnected from Rocket.Chat (HTTP 401 — please re-authenticate token=SECRET) — please re-authenticate (up 2h5m)",
+			},
+			wireContains:   "token=SECRET",
+			logMustContain: []string{"Disconnected from Rocket.Chat ([redacted, 48B]) — please re-authenticate (up 2h5m)"},
+			logMustNotHave: []string{"token=SECRET", "HTTP 401"},
+		},
+		{
 			name: "remote user on host literally named service sending NOTICE is redacted",
 			msg: &irc.Message{
 				Prefix:   &irc.Prefix{Name: "alice", User: "alice", Host: serviceName},
@@ -778,6 +838,19 @@ func TestRedactInboundWireMessages(t *testing.T) {
 		orphanTagLogin := irc.ParseMessage("@label=x :login srv team user s3cr3t")
 		assert.Equal(t, "<- @label=x :<redacted>", uNoRedact.incomingLogLineFor(orphanTagLogin))
 		assert.NotContains(t, uNoRedact.incomingLogLineFor(orphanTagLogin), "s3cr3t")
+
+		leadingSpacePass := irc.ParseMessage(" PASS s3cr3t")
+		assert.Equal(t, "<- <redacted>", uNoRedact.incomingLogLineFor(leadingSpacePass))
+		assert.NotContains(t, uNoRedact.incomingLogLineFor(leadingSpacePass), "S3CR3T")
+		assert.Equal(t, "<redacted>", uNoRedact.redactIncomingMsgForLog(leadingSpacePass).Command)
+
+		leadingSpacePrivmsg := irc.ParseMessage(" PRIVMSG #ops :private text")
+		assert.Equal(t, "<- <redacted>", uNoRedact.incomingLogLineFor(leadingSpacePrivmsg))
+		assert.NotContains(t, uNoRedact.incomingLogLineFor(leadingSpacePrivmsg), "PRIVATE")
+
+		tabPass := irc.ParseMessage("PASS\ts3cr3t")
+		assert.Equal(t, "<- <redacted>", uNoRedact.incomingLogLineFor(tabPass))
+		assert.NotContains(t, uNoRedact.incomingLogLineFor(tabPass), "S3CR3T")
 	})
 
 	cases := []struct {
@@ -977,6 +1050,20 @@ func TestRedactInboundWireMessages(t *testing.T) {
 			mustNotContain: []string{"post-strip secret"},
 		},
 		{
+			name:           "leading-space malformed PRIVMSG fails closed",
+			msg:            irc.ParseMessage(" PRIVMSG #eng :secret leading-space body"),
+			wantLine:       "<- <redacted>",
+			wantTrailing:   "",
+			mustNotContain: []string{"SECRET", "LEADING-SPACE"},
+		},
+		{
+			name:           "leading-space malformed PASS fails closed",
+			msg:            irc.ParseMessage(" PASS supersecret"),
+			wantLine:       "<- <redacted>",
+			wantTrailing:   "",
+			mustNotContain: []string{"SUPERSECRET"},
+		},
+		{
 			name:           "PASS stays credential redacted",
 			msg:            &irc.Message{Command: irc.PASS, Params: []string{"supersecret"}},
 			wantLine:       "<- PASS [redacted]",
@@ -989,6 +1076,34 @@ func TestRedactInboundWireMessages(t *testing.T) {
 			wantLine:       "<- JOIN #eng",
 			wantTrailing:   "",
 			mustNotContain: []string{"[redacted"},
+		},
+		{
+			name:           "JOIN colon-prefixed sole channel untouched",
+			msg:            &irc.Message{Command: irc.JOIN, Trailing: "#eng"},
+			wantLine:       "<- JOIN :#eng",
+			wantTrailing:   "#eng",
+			mustNotContain: []string{"[redacted"},
+		},
+		{
+			name:           "JOIN with channel key redacted",
+			msg:            irc.ParseMessage("JOIN #eng secretkey"),
+			wantLine:       "<- JOIN #eng :[redacted, 9B]",
+			wantTrailing:   "[redacted, 9B]",
+			mustNotContain: []string{"secretkey"},
+		},
+		{
+			name:           "JOIN comma-separated channels and keys redacted",
+			msg:            irc.ParseMessage("JOIN #eng,#ops key1,key2"),
+			wantLine:       "<- JOIN #eng,#ops :[redacted, 9B]",
+			wantTrailing:   "[redacted, 9B]",
+			mustNotContain: []string{"key1", "key2"},
+		},
+		{
+			name:           "IRCv3 tagged JOIN with key redacted",
+			msg:            irc.ParseMessage("@+client-tag=1 JOIN #eng secretkey"),
+			wantLine:       "<- @+client-tag=1 JOIN #eng :[redacted, 9B]",
+			wantTrailing:   "[redacted, 9B]",
+			mustNotContain: []string{"secretkey"},
 		},
 	}
 
@@ -1775,7 +1890,52 @@ func TestRedactRunDecodedCommandLiveEnableAndMalformed(t *testing.T) {
 			assert.Contains(t, logged, "Executed")
 			assert.Contains(t, logged, "<redacted>")
 			assert.NotContains(t, logged, "supersecret")
+
+			// Leading-space frames store the whole uppercased line in Command.
+			logBuf.Reset()
+			srv.runDecodedCommand(u, cmdJob{
+				msg: irc.ParseMessage(" PASS supersecret"),
+			})
+
+			logged = logBuf.String()
+			assert.Contains(t, logged, "Executed")
+			assert.Contains(t, logged, "<redacted>")
+			assert.NotContains(t, logged, "SUPERSECRET")
+
+			logBuf.Reset()
+			srv.runDecodedCommand(u, cmdJob{
+				msg: irc.ParseMessage(" PRIVMSG #ops :private leading space"),
+			})
+
+			logged = logBuf.String()
+			assert.Contains(t, logged, "Executed")
+			assert.Contains(t, logged, "<redacted>")
+			assert.NotContains(t, logged, "PRIVATE LEADING SPACE")
 		}
+	})
+
+	t.Run("JOIN channel key redacted in runDecodedCommand Executed log", func(t *testing.T) {
+		enableRedaction(t)
+
+		srv, ok := ServerConfig{Name: "matterircd-test", Version: "test"}.Server().(*server)
+		if !ok {
+			t.Fatal("expected *server")
+		}
+
+		u := NewUserBridge(nil, srv, testCfg, nil)
+		u.Conn = &captureAuditConn{}
+		u.Nick = "me"
+
+		logBuf.Reset()
+		srv.runDecodedCommand(u, cmdJob{
+			msg: irc.ParseMessage("JOIN #secret-room super-secret-key"),
+		})
+
+		logged := logBuf.String()
+		assert.Contains(t, logged, "Executed")
+		assert.Contains(t, logged, "#secret-room")
+		assert.Contains(t, logged, "[redacted, 16B]")
+		assert.NotContains(t, logged, "super-secret-key")
 	})
 }
 
