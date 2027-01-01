@@ -14,6 +14,7 @@ import (
 
 	"github.com/42wim/matterircd/bridge"
 	"github.com/42wim/matterircd/config"
+	"github.com/sirupsen/logrus"
 	"github.com/sorcix/irc"
 	"github.com/spf13/pflag"
 	"github.com/stretchr/testify/assert"
@@ -2196,4 +2197,148 @@ func TestRedactErrorBearingServerNotices(t *testing.T) {
 	assert.NotContains(t, logBuf.String(), "secret-join-key")
 	assert.NotContains(t, logBuf.String(), "join-denied-body")
 	assert.Equal(t, []string{"#eng", "[redacted, 20B]"}, uErr.redactJoinTargetsForLog([]string{"#eng", "#eng secret-join-key"}))
+
+	// 7. Rejected PASS/auto-login server notice (toUser == nil) redacts user-supplied server/URL credentials.
+	logBuf.Reset()
+
+	_ = rc.take()
+
+	u.respondDisallowedServer(nil, "https://user:supersecret@evil.example?token=xyz", serviceRocketChat)
+
+	wire = rc.take()
+	assert.Contains(t, wire, "https://user:supersecret@evil.example?token=xyz")
+
+	logged = logBuf.String()
+	assert.Contains(t, logged, ":Rocket.Chat NOTICE * :*** not allowed to connect to [redacted, 47B]")
+	assert.NotContains(t, logged, "supersecret")
+	assert.NotContains(t, logged, "token=xyz")
+}
+
+func newBenchRedactUser(b *testing.B, toml string, cmds commands) (*server, *User) {
+	b.Helper()
+
+	cfgPath := filepath.Join(b.TempDir(), "matterircd.toml")
+
+	err := os.WriteFile(cfgPath, []byte(toml), 0o600)
+	if err != nil {
+		b.Fatal(err)
+	}
+
+	testCfg, err := config.Load(cfgPath, pflag.NewFlagSet("bench-redact", pflag.ContinueOnError))
+	if err != nil {
+		b.Fatal(err)
+	}
+
+	testCfg.Close()
+
+	srv, ok := ServerConfig{Name: "matterircd-bench", Version: "test", Commands: cmds}.Server().(*server)
+	if !ok {
+		b.Fatal("expected *server")
+	}
+
+	u := NewUserBridge(nil, srv, testCfg, nil)
+	u.Conn = &captureAuditConn{}
+	u.Nick = "me"
+
+	return srv, u
+}
+
+func BenchmarkRedactionHotPaths(b *testing.B) {
+	prevLogger := logger
+
+	b.Cleanup(func() { SetLogger(prevLogger) })
+
+	for _, redact := range []bool{false, true} {
+		toml := "RedactMessageLogs = false\n"
+		redactLabel := "redact_off"
+
+		if redact {
+			toml = "RedactMessageLogs = true\n"
+			redactLabel = "redact_on"
+		}
+
+		for _, lvl := range []struct {
+			name  string
+			level logrus.Level
+		}{
+			{name: "info", level: logrus.InfoLevel},
+			{name: "debug", level: logrus.DebugLevel},
+		} {
+			b.Run("outbound_"+lvl.name+"_"+redactLabel, func(b *testing.B) {
+				_, u := newBenchRedactUser(b, toml, nil)
+
+				l := logrus.New()
+				l.SetOutput(io.Discard)
+				l.SetLevel(lvl.level)
+				SetLogger(logrus.NewEntry(l))
+
+				msg := &irc.Message{
+					Prefix:   &irc.Prefix{Name: "alice", User: "u-alice", Host: "chat.example"},
+					Command:  irc.PRIVMSG,
+					Params:   []string{"#general"},
+					Trailing: "hello world this is a typical chat message payload for benchmarking",
+				}
+
+				b.ReportAllocs()
+				b.ResetTimer()
+
+				for range b.N {
+					u.logOutboundMessage(msg, false)
+				}
+			})
+
+			b.Run("inbound_"+lvl.name+"_"+redactLabel, func(b *testing.B) {
+				_, u := newBenchRedactUser(b, toml, nil)
+
+				l := logrus.New()
+				l.SetOutput(io.Discard)
+				l.SetLevel(lvl.level)
+				SetLogger(logrus.NewEntry(l))
+
+				msg := &irc.Message{
+					Command:  irc.PRIVMSG,
+					Params:   []string{"#general"},
+					Trailing: "hello world this is a typical chat message payload for benchmarking",
+				}
+
+				b.ReportAllocs()
+				b.ResetTimer()
+
+				for range b.N {
+					if logger.Logger.IsLevelEnabled(logrus.DebugLevel) {
+						_ = u.incomingLogLineFor(msg)
+					}
+				}
+			})
+
+			b.Run("runDecodedCommand_"+lvl.name+"_"+redactLabel, func(b *testing.B) {
+				srv, u := newBenchRedactUser(b, toml, commands{
+					irc.PRIVMSG: {
+						Command: irc.PRIVMSG,
+						Call:    func(_ Server, _ *User, _ *irc.Message) error { return nil },
+					},
+				})
+
+				l := logrus.New()
+				l.SetOutput(io.Discard)
+				l.SetLevel(lvl.level)
+				SetLogger(logrus.NewEntry(l))
+
+				job := cmdJob{
+					msg: &irc.Message{
+						Command:  irc.PRIVMSG,
+						Params:   []string{"#general"},
+						Trailing: "hello world this is a typical chat message payload for benchmarking",
+					},
+				}
+
+				b.ReportAllocs()
+				b.ResetTimer()
+
+				for range b.N {
+					srv.runDecodedCommand(u, job)
+				}
+			})
+		}
+	}
 }

@@ -341,6 +341,30 @@ func joinActiveChannel(s Server, u *User, channelID string) {
 	}
 }
 
+func notifyJoinNicklistFailure(s Server, u *User, proto, channel string) {
+	errMsg := fmt.Sprintf("Warning: Failed to fetch the user list for %s (timeout). You have joined the channel, but the nicklist may be incomplete.", channel)
+
+	if svc, ok := s.HasUser(proto); ok {
+		u.MsgUser(svc, errMsg)
+
+		return
+	}
+
+	if strings.ContainsAny(channel, " \t") {
+		redactedErrMsg := fmt.Sprintf("Warning: Failed to fetch the user list for %s (timeout). You have joined the channel, but the nicklist may be incomplete.", config.RedactLogPayload(channel))
+		_ = u.encodeNoticeWithRedactedTrailing(&irc.Message{
+			Prefix:   s.Prefix(),
+			Command:  irc.NOTICE,
+			Params:   []string{u.getNick()},
+			Trailing: errMsg,
+		}, redactedErrMsg)
+
+		return
+	}
+
+	_ = s.EncodeMessage(u, irc.NOTICE, []string{u.getNick()}, errMsg)
+}
+
 // CmdJoin is a handler for the /JOIN command.
 func CmdJoin(s Server, u *User, msg *irc.Message) error {
 	channels := strings.SplitSeq(msg.Params[0], ",")
@@ -389,15 +413,7 @@ func CmdJoin(s Server, u *User, msg *irc.Message) error {
 
 		// The error path: log, notify, and safely degrade by joining anyway
 		logger.Warnf("Failed to sync nicklist for manual join to %s: %v", logChan, u.redactErrForLog(err))
-
-		errMsg := fmt.Sprintf("Warning: Failed to fetch the user list for %s (timeout). You have joined the channel, but the nicklist may be incomplete.", channel)
-
-		if svc, ok := s.HasUser(br.Protocol()); ok {
-			u.MsgUser(svc, errMsg)
-		} else {
-			_ = s.EncodeMessage(u, "NOTICE", []string{u.getNick()}, errMsg)
-		}
-
+		notifyJoinNicklistFailure(s, u, br.Protocol(), channel)
 		joinActiveChannel(s, u, channelID)
 	}
 

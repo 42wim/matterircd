@@ -19,10 +19,10 @@ trace = false
 # duplicate-file trace/debug logs. Complements LogExcludeUsers / LogExcludeChannels
 # (which suppress log lines entirely for specific targets).
 # WARNING: Bridge-specific debug/trace dumps (bridge/*), media/ attachment names,
-# and upstream matterbridge/*client / third-party SDK logs (including when
-# ClientLogLevel or ClientAPILogLevel is "debug"/"trace", which emits a startup/
-# reload WARN) are NOT redacted by this option yet — do not assume logs are fully
-# sanitized for external sharing. (default false)
+# and upstream matterbridge/*client / third-party SDK & API request logs (including
+# when ClientLogLevel is "debug"/"trace" or ClientAPILogLevel is "warn" or higher,
+# which emit startup/reload WARNs) are NOT redacted by this option yet — do not
+# assume logs are fully sanitized for external sharing. (default false)
 #RedactMessageLogs = false
 
 # enable gops agent (https://github.com/google/gops)

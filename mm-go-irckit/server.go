@@ -13,6 +13,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/42wim/matterircd/bridge"
+	"github.com/sirupsen/logrus"
 	"github.com/sorcix/irc"
 )
 
@@ -1080,9 +1081,39 @@ func (s *server) commandLockTargets(u *User, msg *irc.Message) ([]<-chan struct{
 func logExecutedCommand(cmd string, logMsg *irc.Message, logErr error) {
 	switch cmd {
 	case irc.PING, irc.MODE, cmdTagMsg, irc.WHO, irc.WHOIS:
-		logger.Tracef("Executed %#v %#v", logMsg, logErr)
+		if logger.Logger.IsLevelEnabled(logrus.TraceLevel) {
+			logger.Tracef("Executed %#v %#v", logMsg, logErr)
+		}
 	default:
-		logger.Debugf("Executed %#v %#v", logMsg, logErr)
+		if logger.Logger.IsLevelEnabled(logrus.DebugLevel) {
+			logger.Debugf("Executed %#v %#v", logMsg, logErr)
+		}
+	}
+}
+
+func (s *server) logDecodedCommandOutcome(u *User, cmd string, origMsg, credMsg, logMsg *irc.Message, preMsg irc.Message, err error) {
+	needLog := logger.Logger.IsLevelEnabled(logrus.DebugLevel) || (err != nil && !errors.Is(err, ErrUnknownCommand))
+	redactLogs := needLog && u.redactMessageLogs()
+
+	if credMsg == origMsg && logMsg == credMsg && redactLogs {
+		snap := preMsg
+		logMsg = redactInboundContentMsgWithServiceCheck(&snap, u.isActiveServiceBotTarget)
+	}
+
+	logErr := err
+	if redactLogs {
+		logErr = redactHandlerErrForLog(err)
+	}
+
+	logExecutedCommand(cmd, logMsg, logErr)
+
+	if errors.Is(err, ErrUnknownCommand) {
+		// TODO: Emit event?
+	} else if err != nil {
+		logger.Errorf("handler error for %s: %s: %#v", u.ID(), logErr.Error(), logMsg)
+
+		wireErrMsg := fmt.Sprintf("%s: %#v", err.Error(), credMsg)
+		s.EncodeMessage(u, irc.PRIVMSG, []string{u.getNick()}, wireErrMsg) //nolint:errcheck
 	}
 }
 
@@ -1108,39 +1139,19 @@ func (s *server) runDecodedCommand(u *User, job cmdJob) {
 	// mutations (e.g. Irc2Markdown or parameter joining) cannot defeat
 	// credential redaction. Keep preMsg as a stack value and only take the
 	// address of a copy inside the redaction branches so preMsg does not escape
-	// to the heap when RedactMessageLogs is disabled.
+	// to the heap when RedactMessageLogs or debug logging is disabled.
 	credMsg := redactIncomingMsg(job.msg)
 	preMsg := *credMsg
 	logMsg := credMsg
 
-	if u.redactMessageLogs() && credMsg == job.msg {
+	if logger.Logger.IsLevelEnabled(logrus.DebugLevel) && u.redactMessageLogs() && credMsg == job.msg {
 		snap := preMsg
 		logMsg = redactInboundContentMsgWithServiceCheck(&snap, u.isActiveServiceBotTarget)
 	}
 
 	err := s.commands.Run(s, u, job.msg)
 
-	redactLogs := u.redactMessageLogs()
-	if credMsg == job.msg && logMsg == credMsg && redactLogs {
-		snap := preMsg
-		logMsg = redactInboundContentMsgWithServiceCheck(&snap, u.isActiveServiceBotTarget)
-	}
-
-	logErr := err
-	if redactLogs {
-		logErr = redactHandlerErrForLog(err)
-	}
-
-	logExecutedCommand(job.msg.Command, logMsg, logErr)
-
-	if errors.Is(err, ErrUnknownCommand) {
-		// TODO: Emit event?
-	} else if err != nil {
-		logger.Errorf("handler error for %s: %s: %#v", u.ID(), logErr.Error(), logMsg)
-
-		wireErrMsg := fmt.Sprintf("%s: %#v", err.Error(), credMsg)
-		s.EncodeMessage(u, irc.PRIVMSG, []string{u.getNick()}, wireErrMsg) //nolint:errcheck
-	}
+	s.logDecodedCommandOutcome(u, job.msg.Command, job.msg, credMsg, logMsg, preMsg, err)
 }
 
 //nolint:funlen,gocognit,gocyclo

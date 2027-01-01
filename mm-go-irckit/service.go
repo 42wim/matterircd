@@ -15,6 +15,7 @@ import (
 	"github.com/42wim/matterircd/bridge"
 	"github.com/42wim/matterircd/bridge/signal"
 	"github.com/42wim/matterircd/bridge/whatsapp"
+	"github.com/42wim/matterircd/config"
 	"github.com/42wim/matterircd/utils"
 	"github.com/sorcix/irc"
 )
@@ -78,7 +79,7 @@ func loginMatrix(u *User, toUser *User, args []string) {
 	}
 
 	if !u.isValidServer(cred.Server, serviceMatrix) {
-		u.respondService(toUser, "not allowed to connect to "+cred.Server, serviceMatrix)
+		u.respondDisallowedServer(toUser, cred.Server, serviceMatrix)
 		return
 	}
 
@@ -446,7 +447,7 @@ func loginBridgeService(u *User, toUser *User, service, displayName, usage strin
 	}
 
 	if cred.Server != "" && !u.isValidServer(cred.Server, service) {
-		u.respondService(toUser, "not allowed to connect to "+cred.Server, service)
+		u.respondDisallowedServer(toUser, cred.Server, service)
 
 		return
 	}
@@ -581,7 +582,7 @@ func loginRocketChat(u *User, toUser *User, args []string) {
 	}
 
 	if !u.isValidServer(cred.Server, serviceRocketChat) {
-		u.respondService(toUser, "not allowed to connect to "+cred.Server, serviceRocketChat)
+		u.respondDisallowedServer(toUser, cred.Server, serviceRocketChat)
 		return
 	}
 
@@ -868,7 +869,7 @@ func login(u *User, toUser *User, args []string, service string) {
 	}
 
 	if !u.isValidServer(cred.Server, service) {
-		u.respondService(toUser, "not allowed to connect to "+cred.Server, service)
+		u.respondDisallowedServer(toUser, cred.Server, service)
 		return
 	}
 
@@ -2778,4 +2779,15 @@ func (u *User) respondServiceRedacted(toUser *User, text string, service ...stri
 	}
 
 	u.MsgUser(toUser, text)
+}
+
+func (u *User) respondDisallowedServer(toUser *User, server, service string) {
+	wire := "not allowed to connect to " + server
+	if toUser == nil {
+		u.sendServerNoticeWithRedactedLog(wire, "not allowed to connect to "+config.RedactLogPayload(server), service)
+
+		return
+	}
+
+	u.MsgUser(toUser, wire)
 }
