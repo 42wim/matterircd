@@ -1170,6 +1170,9 @@ func (s *server) handle(u *User) {
 	registerProfSession(u)
 	defer unregisterProfSession(u)
 
+	sharedWakeTracker.acquire()
+	defer sharedWakeTracker.release()
+
 	// LIFO teardown order: Quit waits up to 5s for msgChanLocks while workers
 	// finish draining, then cancels u.ctx and tears down the bridge; close(workCh)
 	// lets workers exit cleanly; cmdWg.Wait ensures no new handleServiceBot
