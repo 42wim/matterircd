@@ -304,6 +304,14 @@ func applyBridgeLogLevel(ourlog *logrus.Logger, rc *config.RuntimeConfig) {
 	}
 }
 
+func (s *Signal) redactLogs() bool {
+	return s != nil && s.cfg.RedactMessageLogsEnabled()
+}
+
+func (s *Signal) redactErr(err error) error {
+	return config.RedactLogError(s.redactLogs(), err)
+}
+
 func (s *Signal) enterWorker() bool {
 	s.workerMu.Lock()
 	defer s.workerMu.Unlock()
@@ -2067,7 +2075,7 @@ func (s *Signal) SendTyping(ctx context.Context, target string) {
 
 	err := s.sc.SendTyping(ctx, convID, isGroup, true)
 	if err != nil {
-		logger.Debugf("SendTyping(%s) failed: %v", convID, err)
+		logger.Debugf("SendTyping(%s) failed: %v", convID, s.redactErr(err))
 	}
 }
 

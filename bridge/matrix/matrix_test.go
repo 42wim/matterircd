@@ -1711,3 +1711,60 @@ func TestMatrixHandleMessageCaptionBeforeFile(t *testing.T) {
 	assert.Equal(t, "file_event", ev3.Type)
 	assert.Empty(t, m.eventChan)
 }
+
+func TestMatrixRedactMessageLogs(t *testing.T) {
+	const (
+		sampleReply = " (re @alice: private matrix parent)"
+		sampleBody  = "top-private-matrix-body"
+		sampleErr   = "matrix homeserver leaked: confidential room"
+	)
+
+	m, logBuf, cleanup := newMatrixLogExcludeFixture(t, "RedactMessageLogs = true\n")
+	defer cleanup()
+
+	logger.Logger.SetLevel(logrus.DebugLevel)
+
+	// 1. addParentMsg redacts cached reply text while preserving event ID metadata.
+	m.msgParentCache.Add(id.EventID("$parent-red"), sampleReply)
+
+	out, err := m.addParentMsg(t.Context(), "!ops:example.org", "$parent-red", "hello", 0, "@", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	assert.Equal(t, "hello"+sampleReply, out)
+	assert.NotContains(t, logBuf.String(), "private matrix parent")
+	assert.Contains(t, logBuf.String(), "$parent-red")
+	assert.Contains(t, logBuf.String(), "[redacted,")
+
+	// 2. MsgUserThread, MsgUserQuote, and sendLogErr redact sensitive payloads.
+	logBuf.Reset()
+
+	_, threadErr := m.MsgUserThread(t.Context(), "unknown-user", "$root1", sampleBody)
+	if threadErr == nil {
+		t.Fatal("expected error for unknown user in MsgUserThread")
+	}
+
+	_, _, quoteErr := m.MsgUserQuote(t.Context(), "unknown-user", "$root1", "$quote1", true, sampleBody)
+	if quoteErr == nil {
+		t.Fatal("expected error for unknown user in MsgUserQuote")
+	}
+
+	m.sendLogErr("sending message", errors.New(sampleErr))
+
+	logs := logBuf.String()
+	assert.NotContains(t, logs, sampleBody)
+	assert.NotContains(t, logs, sampleErr)
+	assert.Contains(t, logs, "[redacted,")
+
+	// 3. Disabled mode keeps verbatim logs.
+	logBuf.Reset()
+
+	m.cfg = loadTestConfig(t, "RedactMessageLogs = false\n")
+	_, _ = m.MsgUserThread(t.Context(), "unknown-user", "$root1", sampleBody)
+	m.sendLogErr("sending message", errors.New(sampleErr))
+
+	plainLogs := logBuf.String()
+	assert.Contains(t, plainLogs, sampleBody)
+	assert.Contains(t, plainLogs, sampleErr)
+}

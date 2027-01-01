@@ -150,7 +150,7 @@ func (m *Matrix) encryptionOptions(ctx context.Context, cred bridge.Credentials)
 		DBPath:    dbPath,
 		PickleKey: []byte(mxCfg.EncryptionPickleKey),
 		OnDecryptError: func(ev *event.Event, err error) {
-			logger.Warnf("matrix: cannot decrypt %s in %s: %s", ev.ID, m.roomLabel(ev.RoomID), err)
+			logger.Warnf("matrix: cannot decrypt %s in %s: %s", ev.ID, m.roomLabel(ev.RoomID), m.redactErr(err))
 		},
 	})}, nil
 }

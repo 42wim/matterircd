@@ -1237,3 +1237,94 @@ func TestMastodonUpdateEditEvent(t *testing.T) {
 		})
 	}
 }
+
+func TestMastodonRedactMessageLogs(t *testing.T) {
+	const (
+		secretToot = "top-secret-mastodon-status"
+		secretCW   = "secret-content-warning"
+		secretErr  = "mastodon stream error: private-dm-body"
+	)
+
+	logBuf := captureMastodonLogs(t, logrus.TraceLevel)
+	cfgPath := filepath.Join(t.TempDir(), "matterircd.toml")
+
+	err := os.WriteFile(cfgPath, []byte("RedactMessageLogs = true\n"), 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := config.Load(cfgPath, pflag.NewFlagSet("test-masto-redact", pflag.ContinueOnError))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Cleanup(cfg.Close)
+
+	m := &Mastodon{
+		cfg:        cfg,
+		ctx:        t.Context(),
+		eventChan:  make(chan *bridge.Event, 8),
+		serverHost: "mastodon.example",
+	}
+
+	status := &mastodon.Status{
+		ID:          "st-red-1",
+		Content:     "<p>" + secretToot + "</p>",
+		SpoilerText: secretCW,
+		Visibility:  "direct",
+		Account:     mastodon.Account{ID: "2", Username: "alice", Acct: "alice"},
+	}
+
+	updateEv := &mastodon.UpdateEvent{Status: status}
+	editEv := &mastodon.UpdateEditEvent{Status: status}
+	notifEv := &mastodon.NotificationEvent{
+		Notification: &mastodon.Notification{
+			ID:      "n-red-1",
+			Type:    "mention",
+			Account: status.Account,
+			Status:  status,
+		},
+	}
+
+	m.traceMastodonEvent(updateEv)
+	m.handleMastodonUpdate(updateEv)
+	m.handleMastodonUpdateEdit(editEv)
+	m.handleMastodonNotification(notifEv)
+
+	out := logBuf.String()
+	assert.NotContains(t, out, secretToot)
+	assert.NotContains(t, out, secretCW)
+	assert.Contains(t, out, "type=update id=st-red-1 account=alice visibility=direct [redacted]")
+	assert.Contains(t, out, "type=update_edit id=st-red-1 account=alice visibility=direct [redacted]")
+	assert.Contains(t, out, "type=notification kind=mention id=n-red-1 account=alice [redacted]")
+
+	// Stream auth error redacts error text when enabled.
+	logBuf.Reset()
+
+	cancelledCtx, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	m.ctx = cancelledCtx
+	assert.Equal(t, "[redacted, "+fmt.Sprintf("%d", len(secretErr))+"B]", m.redactErr(errors.New(secretErr)).Error())
+
+	// Disabled mode emits verbatim spew.Sdump trace.
+	logBuf.Reset()
+
+	err = os.WriteFile(cfgPath, []byte("RedactMessageLogs = false\n"), 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cfg.Close()
+
+	cfgOff, err := config.Load(cfgPath, pflag.NewFlagSet("test-masto-redact-off", pflag.ContinueOnError))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Cleanup(cfgOff.Close)
+
+	m.cfg = cfgOff
+	m.traceMastodonEvent(updateEv)
+	assert.Contains(t, logBuf.String(), secretToot)
+}

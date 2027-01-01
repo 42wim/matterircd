@@ -113,7 +113,7 @@ func (m *MSTeams) handleDisconnected(err error) {
 	m.startupMu.Unlock()
 
 	if logger != nil {
-		logger.Debugf("Trouter disconnected: %v", err)
+		logger.Debugf("Trouter disconnected: %v", m.redactErr(err))
 	}
 }
 
@@ -1132,7 +1132,7 @@ func (m *MSTeams) ensureConversationSynced(ctx context.Context, convID string) {
 
 	err := m.UpdateChannels(syncCtx)
 	if err != nil && logger != nil {
-		logger.Debugf("ensureConversationSynced(%s) failed: %v", convID, err)
+		logger.Debugf("ensureConversationSynced(%s) failed: %v", convID, m.redactErr(err))
 	}
 }
 

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -2627,4 +2628,70 @@ func TestConvertFilesInfoDimensions(t *testing.T) {
 
 	assert.Equal(t, 1536, postFiles[0].Width)
 	assert.Equal(t, 2040, postFiles[0].Height)
+}
+
+func TestMattermostRedactMessageLogs(t *testing.T) {
+	const (
+		channelID = "ch000000000000000000000002"
+		userID    = "11111111111111111111111111"
+		secretMsg = "top-secret-mattermost-body"
+		secretEmo = "secret_custom_emoji"
+	)
+
+	m, logBuf, entry := newMattermostExclusionFixture(t, "RedactMessageLogs = true\n")
+	entry.Logger.SetLevel(logrus.TraceLevel)
+
+	prevLogger := logger
+	logger = entry
+
+	t.Cleanup(func() { logger = prevLogger })
+
+	post := &model.Post{
+		Id:        "p-redact-1",
+		ChannelId: channelID,
+		UserId:    userID,
+		Message:   secretMsg,
+		Props:     model.StringInterface{"addedUsername": "secret-invitee"},
+	}
+	rawEv := model.NewWebSocketEvent(model.WebsocketEventPosted, "team-other", channelID, userID, nil, "").SetSequence(42)
+	rawEv.Add("channel_type", string(model.ChannelTypeOpen))
+	rawEv.Add("post", `{"id":"p-redact-1","message":"`+secretMsg+`"}`)
+
+	// 1. logWsWorkItem at debug and trace levels must redact raw payload while preserving metadata.
+	m.logWsWorkItem(t.Context(), &matterclient.Message{Raw: rawEv}, logrus.DebugLevel, entry)
+	m.logWsWorkItem(t.Context(), &matterclient.Message{Raw: rawEv}, logrus.TraceLevel, entry)
+	assert.NotContains(t, logBuf.String(), secretMsg)
+	assert.Contains(t, logBuf.String(), "event=posted")
+	assert.Contains(t, logBuf.String(), "seq=42")
+	assert.Contains(t, logBuf.String(), "[redacted]")
+
+	// 2. handleWsActionPost, traceSkippedOwnReaction, traceJoinLeaveExtraProps, and decode errors redact content.
+	logBuf.Reset()
+	m.handleWsActionPost(t.Context(), rawEv, post, nil, entry)
+	m.traceSkippedOwnReaction(t.Context(), &m.cfg.Current().Mattermost.Bridge, rawEv, model.Reaction{EmojiName: secretEmo}, entry)
+	m.traceJoinLeaveExtraProps(post.Props, false, entry)
+
+	badPostEv := model.NewWebSocketEvent(model.WebsocketEventPosted, "", channelID, "", nil, "")
+	badPostEv.Add("post", "{not-json:"+secretMsg)
+	_, _ = decodeWsPost(badPostEv, nil, true, entry)
+
+	badReactEv := model.NewWebSocketEvent(model.WebsocketEventReactionAdded, "", channelID, "", nil, "")
+	badReactEv.Add("reaction", "{not-json:"+secretEmo)
+	_, _ = decodeWsReaction(badReactEv, true, entry)
+
+	out := logBuf.String()
+	assert.NotContains(t, out, secretMsg)
+	assert.NotContains(t, out, secretEmo)
+	assert.NotContains(t, out, "secret-invitee")
+	assert.Contains(t, out, "[redacted,")
+
+	// 3. Nil formatters and disabled mode preserve expected output.
+	assert.Equal(t, "<nil>", formatRedactedWsEvent(nil))
+	assert.Equal(t, "<nil>", formatRedactedMattermostPost(nil))
+	assert.Equal(t, "[redacted, 12B]", m.redactErr(errors.New("secret error")).Error())
+
+	mOff, offBuf, offEntry := newMattermostExclusionFixture(t, "RedactMessageLogs = false\n")
+	offEntry.Logger.SetLevel(logrus.TraceLevel)
+	mOff.logWsWorkItem(t.Context(), &matterclient.Message{Raw: rawEv}, logrus.DebugLevel, offEntry)
+	assert.Contains(t, offBuf.String(), secretMsg)
 }

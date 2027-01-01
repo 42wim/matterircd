@@ -148,7 +148,7 @@ func (m *Matrix) handleEdit(e *matrixclient.Edit, direct bool, peer id.UserID) {
 
 		message, err := m.addParentMsg(m.ctx, e.RoomID, parentID, text, mxCfg.ShortenRepliesTo, "@", logExcluded)
 		if err != nil {
-			logger.Errorf("Unable to get parent post for %s: %s", e.TargetID, err)
+			logger.Errorf("Unable to get parent post for %s: %s", e.TargetID, m.redactErr(err))
 		} else {
 			text = message
 		}
@@ -246,7 +246,7 @@ func (m *Matrix) handleRedaction(r *matrixclient.Redaction, direct bool, peer id
 
 		message, err := m.addParentMsg(m.ctx, r.RoomID, parentID, summary, mxCfg.ShortenRepliesTo, "@", logExcluded)
 		if err != nil {
-			logger.Errorf("Unable to get parent post for %s: %s", r.TargetID, err)
+			logger.Errorf("Unable to get parent post for %s: %s", r.TargetID, m.redactErr(err))
 		} else {
 			summary = message
 		}
@@ -354,7 +354,7 @@ func (m *Matrix) fetchText(roomID id.RoomID, eventID id.EventID, logExcluded boo
 	resp, body, err := m.fetchEventWithBody(ctx, roomID, eventID)
 	if err != nil {
 		if !logExcluded {
-			logger.Debugf("Unable to get post %s for pin: %s", eventID, err)
+			logger.Debugf("Unable to get post %s for pin: %s", eventID, m.redactErr(err))
 		}
 
 		return "", false
@@ -401,7 +401,7 @@ func (m *Matrix) handlePin(p *matrixclient.PinChange, direct bool, peer id.UserI
 	if !mxCfg.HideReplies && parentID != "" {
 		message, err := m.addParentMsg(m.ctx, p.RoomID, parentID, text, mxCfg.ShortenRepliesTo, "@", logExcluded)
 		if err != nil {
-			logger.Errorf("Unable to get parent post for %s: %s", p.EventID, err)
+			logger.Errorf("Unable to get parent post for %s: %s", p.EventID, m.redactErr(err))
 		} else {
 			text = message
 		}
@@ -1125,8 +1125,8 @@ func (m *Matrix) dmRoom(userID string) id.RoomID {
 }
 
 // sendLogErr logs a failed best-effort call.
-func sendLogErr(what string, err error) {
+func (m *Matrix) sendLogErr(what string, err error) {
 	if err != nil {
-		logger.Errorf("matrix: %s: %s", what, err)
+		logger.Errorf("matrix: %s: %s", what, m.redactErr(err))
 	}
 }
