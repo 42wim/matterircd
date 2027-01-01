@@ -3780,22 +3780,73 @@ func isSlackLinkUnfurl(rmsg *slack.MessageEvent) bool {
 		len(rmsg.SubMessage.Attachments) > len(rmsg.PreviousMessage.Attachments)
 }
 
-// isSlackUnchangedUpdate reports whether a message_changed event repeats the message as is. Slack
-// sends one right after a thread reply which is also sent to the channel (thread_broadcast).
-func isSlackUnchangedUpdate(rmsg *slack.MessageEvent) bool {
+type slackChangedUpdate struct {
+	text    string
+	handled bool
+	hasText bool
+	skip    bool
+}
+
+// formatSlackChangedUpdate evaluates a message_changed event against
+// PreviousMessage, reporting skip=true when the update produces the same
+// visible content without a new edit marker (e.g. metadata updates Slack emits
+// after a thread_broadcast reply or on subsequent thread/pin activity). When
+// skip=false and hasText=true, text/handled carry the formatted output so
+// callers avoid formatting the message a second time.
+func formatSlackChangedUpdate(
+	rmsg *slack.MessageEvent,
+	isUnfurl bool,
+	shortFieldMaxLen int,
+	omitFieldTitles bool,
+) slackChangedUpdate {
 	if rmsg.SubType != subTypeMessageChanged || rmsg.SubMessage == nil || rmsg.PreviousMessage == nil {
-		return false
+		return slackChangedUpdate{}
 	}
 
 	edited, prevEdited := rmsg.SubMessage.Edited, rmsg.PreviousMessage.Edited
 	if edited != nil && (prevEdited == nil || *edited != *prevEdited) {
-		return false
+		return slackChangedUpdate{}
 	}
 
-	text, _ := formatSlackMsg(rmsg.SubMessage)
-	prevText, _ := formatSlackMsg(rmsg.PreviousMessage)
+	if isUnfurl {
+		newAttachments := rmsg.SubMessage.Attachments[len(rmsg.PreviousMessage.Attachments):]
+		text, handled := formatSlackMsgOpts(&slack.Msg{Attachments: newAttachments}, shortFieldMaxLen, omitFieldTitles)
 
-	return text == prevText
+		return slackChangedUpdate{
+			text:    text,
+			handled: handled,
+			hasText: true,
+			skip:    !handled,
+		}
+	}
+
+	text, handled := formatSlackMsgOpts(rmsg.SubMessage, shortFieldMaxLen, omitFieldTitles)
+	prevText, _ := formatSlackMsgOpts(rmsg.PreviousMessage, shortFieldMaxLen, omitFieldTitles)
+
+	return slackChangedUpdate{
+		text:    text,
+		handled: handled,
+		hasText: true,
+		skip:    text == prevText,
+	}
+}
+
+func isSlackUnchangedUpdate(rmsg *slack.MessageEvent, shortFieldMaxLen int, omitFieldTitles bool) bool {
+	return formatSlackChangedUpdate(rmsg, isSlackLinkUnfurl(rmsg), shortFieldMaxLen, omitFieldTitles).skip
+}
+
+func (s *Slack) evalSlackChangedUpdate(
+	rmsg *slack.MessageEvent,
+	isUnfurl bool,
+	shortFieldMaxLen int,
+	omitFieldTitles bool,
+) slackChangedUpdate {
+	res := formatSlackChangedUpdate(rmsg, isUnfurl, shortFieldMaxLen, omitFieldTitles)
+	if res.skip && logger.Logger.IsLevelEnabled(logrus.DebugLevel) && !s.isLogExcludedMessageEvent(rmsg) {
+		logger.Debugf("handleSlackActionPost: ignoring update without changes to %s in %s", rmsg.SubMessage.Timestamp, rmsg.Channel)
+	}
+
+	return res
 }
 
 func formatSlackActionPostText(rmsg *slack.MessageEvent, isUnfurl bool, shortFieldMaxLen int, omitFieldTitles bool) (string, bool) {
@@ -3921,22 +3972,23 @@ func (s *Slack) handleSlackActionPost(ctx context.Context, rmsg *slack.MessageEv
 	msgTS := rmsg.Timestamp
 	parentTS := rmsg.ThreadTimestamp
 	isUnfurl := isSlackLinkUnfurl(rmsg)
+	shortFieldMaxLen, omitFieldTitles := s.attachmentFormattingOpts()
+
+	var changed slackChangedUpdate
 
 	if rmsg.SubType == subTypeMessageChanged {
 		if rmsg.SubMessage == nil {
 			return
 		}
 
-		if isSlackUnchangedUpdate(rmsg) {
-			logger.Debugf("handleSlackActionPost: ignoring update without changes to %s in %s", rmsg.SubMessage.Timestamp, rmsg.Channel)
-
+		changed = s.evalSlackChangedUpdate(rmsg, isUnfurl, shortFieldMaxLen, omitFieldTitles)
+		if changed.skip {
 			return
 		}
 
+		eventType = "post_edited"
 		if isUnfurl {
 			eventType = "post_unfurl"
-		} else {
-			eventType = "post_edited"
 		}
 
 		msgTS = rmsg.SubMessage.Timestamp
@@ -3948,14 +4000,17 @@ func (s *Slack) handleSlackActionPost(ctx context.Context, rmsg *slack.MessageEv
 		return
 	}
 
-	shortFieldMaxLen, omitFieldTitles := s.attachmentFormattingOpts()
 	suppressOwnModified := s.shouldSuppressOwnModified(rmsg, isUnfurl, ghost)
 
 	rawText := textOverride
 	msghandled := textOverride != ""
 
 	if !msghandled {
-		rawText, msghandled = formatSlackActionPostText(rmsg, isUnfurl, shortFieldMaxLen, omitFieldTitles)
+		if changed.hasText {
+			rawText, msghandled = changed.text, changed.handled
+		} else {
+			rawText, msghandled = formatSlackActionPostText(rmsg, isUnfurl, shortFieldMaxLen, omitFieldTitles)
+		}
 	}
 
 	files := slackFilesToBridgeFiles(rmsg.Files)

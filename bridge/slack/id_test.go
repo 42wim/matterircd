@@ -1,6 +1,7 @@
 package slack
 
 import (
+	"bytes"
 	"context"
 	"strings"
 	"testing"
@@ -9,6 +10,7 @@ import (
 	"github.com/42wim/matterircd/config"
 	lru "github.com/hashicorp/golang-lru/v2"
 	"github.com/matterbridge/slackclient"
+	"github.com/sirupsen/logrus"
 	"github.com/slack-go/slack"
 	"github.com/stretchr/testify/assert"
 )
@@ -351,23 +353,59 @@ func TestSlackUnchangedUpdate(t *testing.T) {
 	edit1 := &slack.Edited{User: "U1", Timestamp: "123.456"}
 	edit2 := &slack.Edited{User: "U1", Timestamp: "123.789"}
 
+	sectionA := slack.Blocks{BlockSet: []slack.Block{
+		&slack.SectionBlock{Text: &slack.TextBlockObject{Text: "deploy started"}},
+	}}
+	sectionB := slack.Blocks{BlockSet: []slack.Block{
+		&slack.SectionBlock{Text: &slack.TextBlockObject{Text: "deploy finished"}},
+	}}
+
+	titleOld := &slack.Msg{Attachments: []slack.Attachment{{Fields: []slack.AttachmentField{{Title: "Step 1", Value: "Running"}}}}}
+	titleNew := &slack.Msg{Attachments: []slack.Attachment{{Fields: []slack.AttachmentField{{Title: "Step 1 (retry)", Value: "Running"}}}}}
+
+	shortPacked := &slack.Msg{Attachments: []slack.Attachment{{Fields: []slack.AttachmentField{
+		{Title: "A", Value: "1234567890", Short: true},
+		{Title: "B", Value: "1234567890", Short: true},
+	}}}}
+	shortUnpacked := &slack.Msg{Attachments: []slack.Attachment{{Fields: []slack.AttachmentField{
+		{Title: "A", Value: "1234567890", Short: false},
+		{Title: "B", Value: "1234567890", Short: false},
+	}}}}
+
 	for _, tc := range []struct {
-		name      string
-		msg, prev *slack.Msg
-		want      bool
+		name             string
+		subType          string
+		msg, prev        *slack.Msg
+		shortFieldMaxLen int
+		omitFieldTitles  bool
+		want             bool
 	}{
-		{"same text", &slack.Msg{Text: "hello", SubType: "thread_broadcast"}, &slack.Msg{Text: "hello"}, true},
-		{"same text after an earlier edit", &slack.Msg{Text: "hello", Edited: edit1}, &slack.Msg{Text: "hello", Edited: &slack.Edited{User: "U1", Timestamp: "123.456"}}, true},
-		{"first edit", &slack.Msg{Text: "hello", Edited: edit1}, &slack.Msg{Text: "hello"}, false},
-		{"another edit", &slack.Msg{Text: "hello", Edited: edit2}, &slack.Msg{Text: "hello", Edited: edit1}, false},
-		{"new text", &slack.Msg{Text: "hello again"}, &slack.Msg{Text: "hello"}, false},
-		{"link unfurl", &slack.Msg{Text: "hello", Attachments: []slack.Attachment{{Text: "preview"}}}, &slack.Msg{Text: "hello"}, false},
-		{"changed attachment", &slack.Msg{Attachments: []slack.Attachment{{Text: "done"}}}, &slack.Msg{Attachments: []slack.Attachment{{Text: "running"}}}, false},
-		{"unknown previous message", &slack.Msg{Text: "hello"}, nil, false},
+		{name: "same text", msg: &slack.Msg{Text: "hello", SubType: "thread_broadcast"}, prev: &slack.Msg{Text: "hello"}, want: true},
+		{name: "same text after an earlier edit", msg: &slack.Msg{Text: "hello", Edited: edit1}, prev: &slack.Msg{Text: "hello", Edited: &slack.Edited{User: "U1", Timestamp: "123.456"}}, want: true},
+		{name: "first edit", msg: &slack.Msg{Text: "hello", Edited: edit1}, prev: &slack.Msg{Text: "hello"}, want: false},
+		{name: "another edit", msg: &slack.Msg{Text: "hello", Edited: edit2}, prev: &slack.Msg{Text: "hello", Edited: edit1}, want: false},
+		{name: "new text", msg: &slack.Msg{Text: "hello again"}, prev: &slack.Msg{Text: "hello"}, want: false},
+		{name: "link unfurl", msg: &slack.Msg{Text: "hello", Attachments: []slack.Attachment{{Text: "preview"}}}, prev: &slack.Msg{Text: "hello"}, want: false},
+		{name: "unrendered attachment metadata only", msg: &slack.Msg{Text: "hello", Attachments: []slack.Attachment{{Color: "#36a64f", Footer: "meta"}}}, prev: &slack.Msg{Text: "hello"}, want: true},
+		{name: "changed attachment", msg: &slack.Msg{Attachments: []slack.Attachment{{Text: "done"}}}, prev: &slack.Msg{Attachments: []slack.Attachment{{Text: "running"}}}, want: false},
+		{name: "unchanged block-kit message", msg: &slack.Msg{Blocks: sectionA}, prev: &slack.Msg{Blocks: sectionA}, want: true},
+		{name: "changed block-kit message", msg: &slack.Msg{Blocks: sectionB}, prev: &slack.Msg{Blocks: sectionA}, want: false},
+		{name: "field title changed with titles shown", msg: titleNew, prev: titleOld, omitFieldTitles: false, want: false},
+		{name: "field title changed with titles omitted", msg: titleNew, prev: titleOld, omitFieldTitles: true, want: true},
+		{name: "short field wrap changed at default width", msg: shortUnpacked, prev: shortPacked, shortFieldMaxLen: 0, want: false},
+		{name: "short field wrap identical at narrow width", msg: shortUnpacked, prev: shortPacked, shortFieldMaxLen: 25, want: true},
+		{name: "unknown previous message", msg: &slack.Msg{Text: "hello"}, prev: nil, want: false},
+		{name: "nil submessage", msg: nil, prev: &slack.Msg{Text: "hello"}, want: false},
+		{name: "non-message_changed subtype", subType: "thread_broadcast", msg: &slack.Msg{Text: "hello"}, prev: &slack.Msg{Text: "hello"}, want: false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ev := &slack.MessageEvent{Msg: slack.Msg{SubType: subTypeMessageChanged}, SubMessage: tc.msg, PreviousMessage: tc.prev}
-			assert.Equal(t, tc.want, isSlackUnchangedUpdate(ev))
+			subType := tc.subType
+			if subType == "" {
+				subType = subTypeMessageChanged
+			}
+
+			ev := &slack.MessageEvent{Msg: slack.Msg{SubType: subType}, SubMessage: tc.msg, PreviousMessage: tc.prev}
+			assert.Equal(t, tc.want, isSlackUnchangedUpdate(ev, tc.shortFieldMaxLen, tc.omitFieldTitles))
 		})
 	}
 }
@@ -396,10 +434,15 @@ func TestSlackThreadBroadcastIsSentOnce(t *testing.T) {
 		Channel: testSlackChannelID, User: "U_BOB", SubType: "thread_broadcast",
 		Timestamp: replyTS, ThreadTimestamp: rootTS, Text: "reply",
 	}
-	changed := slack.Msg{Channel: testSlackChannelID, SubType: subTypeMessageChanged, Timestamp: replyTS}
+	prevReply := reply
+	prevReply.SubType = ""
 
 	s.handleSlackActionPost(t.Context(), &slack.MessageEvent{Msg: reply})
-	s.handleSlackActionPost(t.Context(), &slack.MessageEvent{Msg: changed, SubMessage: &reply, PreviousMessage: &reply})
+	s.handleSlackActionPost(t.Context(), &slack.MessageEvent{
+		Msg:             slack.Msg{Channel: testSlackChannelID, SubType: subTypeMessageChanged, Timestamp: "1700000001.000200"},
+		SubMessage:      &reply,
+		PreviousMessage: &prevReply,
+	})
 
 	if assert.Len(t, evCh, 1) {
 		ev, ok := (<-evCh).Data.(*bridge.ChannelMessageEvent)
@@ -412,13 +455,211 @@ func TestSlackThreadBroadcastIsSentOnce(t *testing.T) {
 	edited.Text = "reply 2"
 	edited.Edited = &slack.Edited{User: "U_BOB", Timestamp: "1700000002.000000"}
 
-	s.handleSlackActionPost(t.Context(), &slack.MessageEvent{Msg: changed, SubMessage: &edited, PreviousMessage: &reply})
+	s.handleSlackActionPost(t.Context(), &slack.MessageEvent{
+		Msg:             slack.Msg{Channel: testSlackChannelID, SubType: subTypeMessageChanged, Timestamp: "1700000002.000100"},
+		SubMessage:      &edited,
+		PreviousMessage: &reply,
+	})
 
 	if assert.Len(t, evCh, 1) {
 		ev, ok := (<-evCh).Data.(*bridge.ChannelMessageEvent)
 		assert.True(t, ok)
 		assert.Equal(t, "post_edited", ev.Event)
 		assert.Contains(t, ev.Text, "reply 2 (re @alice: root) \x1d(")
+	}
+
+	// A subsequent metadata-only message_changed on the already-edited reply is skipped.
+	editedCopy := edited
+	editedCopy.Edited = &slack.Edited{User: "U_BOB", Timestamp: "1700000002.000000"}
+
+	s.handleSlackActionPost(t.Context(), &slack.MessageEvent{
+		Msg:             slack.Msg{Channel: testSlackChannelID, SubType: subTypeMessageChanged, Timestamp: "1700000003.000100"},
+		SubMessage:      &editedCopy,
+		PreviousMessage: &edited,
+	})
+	assert.Empty(t, evCh)
+}
+
+func TestSlackUnchangedUpdateOptionsAndLogExclude(t *testing.T) {
+	sc := slackclient.New(slackclient.Credentials{})
+	sc.UpdateUser(slack.User{ID: "U_BOT", Name: "deploy-bot"})
+	sc.UpdateUser(slack.User{ID: "U_ALICE", Name: "alice"})
+	sc.UpdateChannel(testSlackChannelID, "general")
+	sc.UpdateChannel("C_NOISY", "noisy")
+	sc.SetChannelJoined(testSlackChannelID, true)
+	sc.SetChannelJoined("C_NOISY", true)
+
+	evCh := make(chan *bridge.Event, 4)
+	cfg := loadTestSlackConfig(t, `
+[slack]
+MessageAttachmentShortFieldMaxLineLength = 25
+MessageAttachmentOmitFieldTitles = true
+LogExcludeUsers = ["deploy-bot"]
+LogExcludeChannels = ["#noisy"]
+`)
+
+	s, err := newTestSlackBridge(cfg, sc, evCh)
+	if err != nil {
+		t.Fatalf("newTestSlackBridge: %v", err)
+	}
+
+	prevLogger := logger
+
+	var logBuf bytes.Buffer
+
+	testLog := newLogger()
+	testLog.Logger.SetOutput(&logBuf)
+	testLog.Logger.SetLevel(logrus.DebugLevel)
+	logger = testLog
+
+	t.Cleanup(func() {
+		logger = prevLogger
+	})
+
+	// Excluded user with title-only attachment field change under MessageAttachmentOmitFieldTitles = true:
+	// skipped as unchanged AND produces no debug log output.
+	s.handleSlackActionPost(t.Context(), &slack.MessageEvent{
+		Msg: slack.Msg{Channel: testSlackChannelID, SubType: subTypeMessageChanged, Timestamp: "1700000010.000100"},
+		SubMessage: &slack.Msg{
+			User:        "U_BOT",
+			Timestamp:   "1700000010.000050",
+			Attachments: []slack.Attachment{{Fields: []slack.AttachmentField{{Title: "Phase 2", Value: "ok"}}}},
+		},
+		PreviousMessage: &slack.Msg{
+			User:        "U_BOT",
+			Timestamp:   "1700000010.000050",
+			Attachments: []slack.Attachment{{Fields: []slack.AttachmentField{{Title: "Phase 1", Value: "ok"}}}},
+		},
+	})
+	assert.Empty(t, evCh)
+	assert.Empty(t, logBuf.String())
+
+	// Non-default MessageAttachmentShortFieldMaxLineLength = 25 wraps both short and non-short
+	// fields onto separate lines, so toggling Short without changing visible output is skipped.
+	s.handleSlackActionPost(t.Context(), &slack.MessageEvent{
+		Msg: slack.Msg{Channel: testSlackChannelID, SubType: subTypeMessageChanged, Timestamp: "1700000010.000200"},
+		SubMessage: &slack.Msg{
+			User:      "U_ALICE",
+			Timestamp: "1700000010.000150",
+			Attachments: []slack.Attachment{{Fields: []slack.AttachmentField{
+				{Value: "12345678901234", Short: false},
+				{Value: "12345678901234", Short: false},
+			}}},
+		},
+		PreviousMessage: &slack.Msg{
+			User:      "U_ALICE",
+			Timestamp: "1700000010.000150",
+			Attachments: []slack.Attachment{{Fields: []slack.AttachmentField{
+				{Value: "12345678901234", Short: true},
+				{Value: "12345678901234", Short: true},
+			}}},
+		},
+	})
+	assert.Empty(t, evCh)
+	assert.Contains(t, logBuf.String(), "ignoring update without changes")
+
+	logBuf.Reset()
+
+	// Excluded channel with unchanged update produces no debug log output.
+	s.handleSlackActionPost(t.Context(), &slack.MessageEvent{
+		Msg:             slack.Msg{Channel: "C_NOISY", SubType: subTypeMessageChanged, Timestamp: "1700000011.000100"},
+		SubMessage:      &slack.Msg{User: "U_ALICE", Timestamp: "1700000011.000050", Text: "hello"},
+		PreviousMessage: &slack.Msg{User: "U_ALICE", Timestamp: "1700000011.000050", Text: "hello"},
+	})
+	assert.Empty(t, evCh)
+	assert.Empty(t, logBuf.String())
+
+	// Non-excluded user/channel logs the skip at debug level and suppresses the event.
+	s.handleSlackActionPost(t.Context(), &slack.MessageEvent{
+		Msg:             slack.Msg{Channel: testSlackChannelID, SubType: subTypeMessageChanged, Timestamp: "1700000012.000100"},
+		SubMessage:      &slack.Msg{User: "U_ALICE", Timestamp: "1700000012.000050", Text: "hello"},
+		PreviousMessage: &slack.Msg{User: "U_ALICE", Timestamp: "1700000012.000050", Text: "hello"},
+	})
+	assert.Empty(t, evCh)
+	assert.Contains(t, logBuf.String(), "ignoring update without changes")
+}
+
+func TestSlackMessageChangedUnfurlAndAttachmentEdit(t *testing.T) {
+	const (
+		urlTS = "1700000020.000100"
+		botTS = "1700000021.000100"
+	)
+
+	sc := slackclient.New(slackclient.Credentials{})
+	sc.UpdateUser(slack.User{ID: "U_ALICE", Name: "alice"})
+	sc.UpdateChannel(testSlackChannelID, "general")
+	sc.SetChannelJoined(testSlackChannelID, true)
+
+	evCh := make(chan *bridge.Event, 4)
+
+	s, err := newTestSlackBridge(loadTestSlackConfig(t, "[slack]\n"), sc, evCh)
+	if err != nil {
+		t.Fatalf("newTestSlackBridge: %v", err)
+	}
+
+	urlText := "<https://example.com|https://example.com>"
+	orig := slack.Msg{Channel: testSlackChannelID, User: "U_ALICE", Timestamp: urlTS, Text: urlText}
+
+	s.handleSlackActionPost(t.Context(), &slack.MessageEvent{Msg: orig})
+
+	if assert.Len(t, evCh, 1) {
+		ev, ok := (<-evCh).Data.(*bridge.ChannelMessageEvent)
+		assert.True(t, ok)
+		assert.Equal(t, "https://example.com", ev.Text)
+	}
+
+	// An unfurl carrying only unrendered metadata is suppressed.
+	unrendered := orig
+	unrendered.Attachments = []slack.Attachment{{Color: "#36a64f", Footer: "meta"}}
+
+	s.handleSlackActionPost(t.Context(), &slack.MessageEvent{
+		Msg:             slack.Msg{Channel: testSlackChannelID, SubType: subTypeMessageChanged, Timestamp: "1700000020.000200"},
+		SubMessage:      &unrendered,
+		PreviousMessage: &orig,
+	})
+	assert.Empty(t, evCh)
+
+	// A renderable link unfurl passes through as post_unfurl with only the new preview.
+	unfurled := orig
+	unfurled.Attachments = []slack.Attachment{{Title: "Example", Text: "Preview body"}}
+
+	s.handleSlackActionPost(t.Context(), &slack.MessageEvent{
+		Msg:             slack.Msg{Channel: testSlackChannelID, SubType: subTypeMessageChanged, Timestamp: "1700000020.000300"},
+		SubMessage:      &unfurled,
+		PreviousMessage: &orig,
+	})
+
+	if assert.Len(t, evCh, 1) {
+		ev, ok := (<-evCh).Data.(*bridge.ChannelMessageEvent)
+		assert.True(t, ok)
+		assert.Equal(t, "post_unfurl", ev.Event)
+		assert.Equal(t, "> Example\n> Preview body", ev.Text)
+	}
+
+	// A bot attachment update without Edited passes through as post_edited using preformatted text.
+	s.handleSlackActionPost(t.Context(), &slack.MessageEvent{
+		Msg: slack.Msg{Channel: testSlackChannelID, SubType: subTypeMessageChanged, Timestamp: "1700000021.000200"},
+		SubMessage: &slack.Msg{
+			SubType:     subTypeBotMessage,
+			BotID:       "B_CI",
+			Username:    "ci-bot",
+			Timestamp:   botTS,
+			Attachments: []slack.Attachment{{Text: "done"}},
+		},
+		PreviousMessage: &slack.Msg{
+			SubType:     subTypeBotMessage,
+			BotID:       "B_CI",
+			Username:    "ci-bot",
+			Timestamp:   botTS,
+			Attachments: []slack.Attachment{{Text: "running"}},
+		},
+	})
+
+	if assert.Len(t, evCh, 1) {
+		ev, ok := (<-evCh).Data.(*bridge.ChannelMessageEvent)
+		assert.True(t, ok)
+		assert.Equal(t, "post_edited", ev.Event)
+		assert.Contains(t, ev.Text, "> done \x1d(")
 	}
 }
 
