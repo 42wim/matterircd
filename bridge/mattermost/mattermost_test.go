@@ -17,6 +17,7 @@ import (
 
 	"github.com/42wim/matterircd/bridge"
 	"github.com/42wim/matterircd/config"
+	"github.com/42wim/matterircd/utils"
 	lru "github.com/hashicorp/golang-lru/v2"
 	"github.com/matterbridge/matterclient"
 	"github.com/mattermost/mattermost/server/public/model"
@@ -1553,6 +1554,73 @@ func TestFormatMessagePlainAndEdited(t *testing.T) {
 
 	action := &model.Post{Id: "p3", Type: "me", Message: "waves\n"}
 	assert.Equal(t, "\x01ACTION waves\x01", m.formatMessage(context.Background(), action, string(model.WebsocketEventPosted), logger))
+}
+
+func TestFormatMessageActionAndSuffixDelegation(t *testing.T) {
+	m := newTestMattermost(t)
+	m.msgParentCache, _ = lru.New[string, CachedPost](8)
+	m.msgParentCache.Add("root-1", CachedPost{ReplyMsg: " (re @alice: root)"})
+
+	ctx := context.Background()
+
+	// Single-line /me trims trailing CRLF and keeps edit/pin/delete suffixes inside CTCP ACTION.
+	crlfAction := &model.Post{Id: "a1", Type: "me", Message: "waves\r\n"}
+	assert.Equal(t, "\x01ACTION waves\x01", m.formatMessage(ctx, crlfAction, string(model.WebsocketEventPosted), logger))
+
+	editedAction := &model.Post{
+		Id:       "a2",
+		Type:     "me",
+		Message:  "waves\r\n",
+		EditAt:   1000,
+		UpdateAt: 2000,
+	}
+	assert.Equal(t, "\x01ACTION waves \x1d(edited)\x1d\x01", m.formatMessage(ctx, editedAction, string(model.WebsocketEventPostEdited), logger))
+
+	// Multiline /me preserves a single whole CTCP ACTION envelope spanning all lines
+	// (including reply context and action suffixes) so mm-go-irckit unwraps/rewraps every line cleanly.
+	multiAction := &model.Post{Id: "a3", Type: "me", Message: "line one\nline two\n"}
+	assert.Equal(t, "\x01ACTION line one\nline two\x01", m.formatMessage(ctx, multiAction, string(model.WebsocketEventPosted), logger))
+
+	multiReplyEdited := &model.Post{
+		Id:       "a4",
+		RootId:   "root-1",
+		Type:     "me",
+		Message:  "line one\nline two\r\n",
+		EditAt:   1000,
+		UpdateAt: 2000,
+	}
+	assert.Equal(
+		t,
+		"\x01ACTION line one\nline two (re @alice: root) \x1d(edited)\x1d\x01",
+		m.formatMessage(ctx, multiReplyEdited, string(model.WebsocketEventPostEdited), logger),
+	)
+
+	// Empty/whitespace-only /me omits a bogus "\x01ACTION \x01" wrapper and strips leading space on delete tombstones.
+	emptyAction := &model.Post{Id: "a5", Type: "me", Message: "  \r\n"}
+	assert.Empty(t, m.formatMessage(ctx, emptyAction, string(model.WebsocketEventPosted), logger))
+	assert.Equal(t, "\x1d(deleted)\x1d", m.formatMessage(ctx, emptyAction, string(model.WebsocketEventPostDeleted), logger))
+
+	// Empty plain deleted post strips leading space on the deleted suffix.
+	emptyDeleted := &model.Post{Id: "p-del", Message: ""}
+	assert.Equal(t, "\x1d(deleted)\x1d", m.formatMessage(ctx, emptyDeleted, string(model.WebsocketEventPostDeleted), logger))
+
+	// /me post with attachments must not append a stray AttachmentMarkerEnd after \x01.
+	actionWithAttach := &model.Post{Id: "a6", Type: "me", Message: "shares a link", EditAt: 1000, UpdateAt: 2000}
+	actionWithAttach.AddProp(model.PostPropsAttachments, []*model.MessageAttachment{{Text: "preview"}})
+	assert.Equal(t, "\x01ACTION shares a link\x01", m.formatMessage(ctx, actionWithAttach, string(model.WebsocketEventPosted), logger))
+	assert.Equal(t, "\x01ACTION shares a link \x1d(edited)\x1d\x01", m.formatMessage(ctx, actionWithAttach, string(model.WebsocketEventPostEdited), logger))
+
+	// Non-/me post with attachment still appends suffix before AttachmentMarkerEnd.
+	attachEdited := &model.Post{
+		Id:       "p-att",
+		Message:  "see below",
+		EditAt:   1000,
+		UpdateAt: 2000,
+	}
+	attachEdited.AddProp(model.PostPropsAttachments, []*model.MessageAttachment{{Text: "attachment body"}})
+	gotAttach := m.formatMessage(ctx, attachEdited, string(model.WebsocketEventPostEdited), logger)
+	assert.Contains(t, gotAttach, utils.AttachmentMarkerStart)
+	assert.True(t, strings.HasSuffix(gotAttach, " \x1d(edited)\x1d"+utils.AttachmentMarkerEnd), "unexpected attachment output: %q", gotAttach)
 }
 
 func TestHandleWsActionChannelUpdatedPreservesTeamPrefix(t *testing.T) {

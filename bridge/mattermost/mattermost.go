@@ -4840,33 +4840,27 @@ func (m *Mattermost) formatMessageLogged(ctx context.Context, data *model.Post, 
 	previewText, previewUserID, previewChannelID, replyCount, lastReplyAt, previewAttachments := extractPreviewData(data.Metadata)
 	hasPreview := previewText != "" || len(previewAttachments) > 0
 
-	// Fast path for plain text posts with no suffix, attachments, special type, or preview.
-	if sbSuffix.Len() == 0 && len(attachments) == 0 && !hasPreview &&
+	// Fast path for plain text posts with no attachments, special type, or preview.
+	if len(attachments) == 0 && !hasPreview &&
 		data.Type != "me" && data.Type != "slack_attachment" && data.Type != postTypeCustomMatterpoll {
-		return strings.TrimRight(data.Message, "\r\n")
+		trimmed := strings.TrimRight(data.Message, "\r\n")
+		if sbSuffix.Len() == 0 {
+			return trimmed
+		}
+
+		return utils.AppendMessageSuffix(trimmed, sbSuffix.String())
 	}
 
-	msg := data.Message
-	// Manually slice off trailing newlines
-	for len(msg) > 0 && msg[len(msg)-1] == '\n' {
-		msg = msg[:len(msg)-1]
-	}
+	msg := strings.TrimRight(data.Message, "\r\n")
 
 	var sbMsg strings.Builder
 	sbMsg.Grow(len(msg) + sbSuffix.Len() + 64)
 
 	switch {
 	case data.Type == "me":
-		sbMsg.WriteString("\x01ACTION ")
-
-		if idx := strings.IndexByte(msg, '\n'); idx != -1 {
-			sbMsg.WriteString(msg[:idx])
-			sbMsg.WriteString("\x01")
-			sbMsg.WriteString(msg[idx:])
-			sbMsg.WriteString(sbSuffix.String())
-		} else {
+		if strings.TrimSpace(msg) != "" {
+			sbMsg.WriteString("\x01ACTION ")
 			sbMsg.WriteString(msg)
-			sbMsg.WriteString(sbSuffix.String())
 			sbMsg.WriteString("\x01")
 		}
 	case data.Type == "slack_attachment":
@@ -4891,28 +4885,32 @@ func (m *Mattermost) formatMessageLogged(ctx context.Context, data *model.Post, 
 		// https://developers.mattermost.com/integrate/reference/message-attachments/
 		m.parseMessageAttachments(&sbMsg, attachments, useFallback, msg, "")
 	default:
-		sbMsg.WriteString(strings.TrimRight(msg, "\r\n"))
+		sbMsg.WriteString(msg)
 	}
 
 	// Attachments and raw messages often leave trailing newlines in the builder.
 	// Strip them here so suffixes (like thread replies) stay on the same line.
 	finalBody := sbMsg.String()
 	trimmedBody := strings.TrimRight(finalBody, "\r\n")
-	hasSuffix := sbSuffix.Len() > 0 && data.Type != "me"
-	hasAttachEnd := len(attachments) > 0 && data.Type != postTypeCustomMatterpoll
+	hasSuffix := sbSuffix.Len() > 0
+	hasAttachEnd := len(attachments) > 0 && data.Type != postTypeCustomMatterpoll && data.Type != "me"
 
 	if !hasSuffix && !hasAttachEnd && !hasPreview {
 		return trimmedBody
 	}
 
-	if len(trimmedBody) != len(finalBody) {
-		sbMsg.Reset()
-		sbMsg.Grow(len(trimmedBody) + sbSuffix.Len() + 32)
-		sbMsg.WriteString(trimmedBody)
+	if hasSuffix {
+		trimmedBody = utils.AppendMessageSuffix(trimmedBody, sbSuffix.String())
 	}
 
-	if hasSuffix {
-		sbMsg.WriteString(sbSuffix.String())
+	if !hasAttachEnd && !hasPreview {
+		return trimmedBody
+	}
+
+	if hasSuffix || len(trimmedBody) != len(finalBody) {
+		sbMsg.Reset()
+		sbMsg.Grow(len(trimmedBody) + 32)
+		sbMsg.WriteString(trimmedBody)
 	}
 
 	if hasAttachEnd {
