@@ -3742,6 +3742,10 @@ func deletedMsgParentTS(rmsg *slack.MessageEvent, cp slackCachedPost, hasCached 
 }
 
 func (s *Slack) handleSlackMessageDeleted(ctx context.Context, rmsg *slack.MessageEvent) {
+	if rmsg.PreviousMessage != nil && isSlackIgnoredPinMessageSubtype(rmsg.PreviousMessage.SubType) {
+		return
+	}
+
 	channelID := rmsg.Channel
 
 	msgTS := rmsg.DeletedTimestamp
@@ -3971,7 +3975,7 @@ func (s *Slack) handleSlackActionPost(ctx context.Context, rmsg *slack.MessageEv
 
 	// Thread metadata updates carry no new message; the actual reply arrives in its own event.
 	// Pin/unpin notices are handled via PinAddedEvent / PinRemovedEvent with full message formatting.
-	if rmsg.SubType == "message_replied" || isSlackIgnoredPinMessageSubtype(rmsg.SubType) {
+	if rmsg.SubType == "message_replied" || isSlackIgnoredPinMessageSubtype(effectiveSlackMsgSubType(rmsg)) {
 		return
 	}
 

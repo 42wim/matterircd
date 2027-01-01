@@ -751,11 +751,27 @@ func TestSlackPinnedItemSubtypesIgnored(t *testing.T) {
 	}
 
 	// Live RTM dispatch via handleSlackEvent and direct handleSlackActionPost ignore both subtypes
-	// without emitting raw system text or caching them.
+	// (including delete/change wrappers) without emitting raw system text or caching them.
 	s.handleSlackEvent(t.Context(), slack.RTMEvent{Type: "message", Data: pinnedEv})
 	s.handleSlackEvent(t.Context(), slack.RTMEvent{Type: "message", Data: unpinnedEv})
 	s.handleSlackActionPost(t.Context(), pinnedEv)
 	s.handleSlackActionPost(t.Context(), unpinnedEv)
+	s.handleSlackActionPost(t.Context(), &slack.MessageEvent{
+		Msg: slack.Msg{
+			Channel:          testSlackChannelID,
+			SubType:          subTypeMessageDeleted,
+			DeletedTimestamp: pinnedTS,
+		},
+		PreviousMessage: &pinnedEv.Msg,
+	})
+	s.handleSlackActionPost(t.Context(), &slack.MessageEvent{
+		Msg: slack.Msg{
+			Channel:   testSlackChannelID,
+			SubType:   subTypeMessageChanged,
+			Timestamp: "1700000030.000250",
+		},
+		SubMessage: &pinnedEv.Msg,
+	})
 	assert.Empty(t, evCh)
 	assert.False(t, s.msgParentCache.Contains(encodeSlackID(testSlackChannelID, pinnedTS)))
 	assert.False(t, s.msgParentCache.Contains(encodeSlackID(testSlackChannelID, unpinnedTS)))
@@ -779,6 +795,26 @@ func TestSlackPinnedItemSubtypesIgnored(t *testing.T) {
 		assert.True(t, ok)
 		assert.Equal(t, "post_edited", ev.Event)
 		assert.Equal(t, "important note \x1d(pinned)\x1d", ev.Text)
+	}
+
+	s.handleSlackEvent(t.Context(), slack.RTMEvent{
+		Type: "pin_removed",
+		Data: &slack.PinRemovedEvent{
+			User:    "U_ALICE",
+			Channel: testSlackChannelID,
+			Item: slack.Item{
+				Message: &slack.Message{
+					Msg: slack.Msg{Text: "important note", Timestamp: "1700000030.000050"},
+				},
+			},
+		},
+	})
+
+	if assert.Len(t, evCh, 1) {
+		ev, ok := (<-evCh).Data.(*bridge.ChannelMessageEvent)
+		assert.True(t, ok)
+		assert.Equal(t, "post_edited", ev.Event)
+		assert.Equal(t, "important note \x1d(unpinned)\x1d", ev.Text)
 	}
 
 	// History / replay (msgsToEvents -> slackMsgToEvent) also filters pinned_item / unpinned_item
