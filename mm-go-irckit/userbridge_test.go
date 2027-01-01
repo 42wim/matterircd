@@ -6957,7 +6957,7 @@ func TestDisconnectGraceWindowExpiryDisabledAuthExpiredAndTeardown(t *testing.T)
 		gen := u.disconnectTimerGen
 		u.connMu.Unlock()
 
-		u.fireDisconnectNotice(gen, serviceSignal, "Disconnected from Signal (EOF), reconnecting...")
+		u.fireDisconnectNotice(gen, serviceSignal, "Disconnected from Signal (EOF), reconnecting...", "")
 		assert.Empty(t, rc.take())
 	})
 }

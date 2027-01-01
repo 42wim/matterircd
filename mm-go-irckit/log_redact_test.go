@@ -23,6 +23,14 @@ type redactTestBridge struct {
 	replayTestBridge
 
 	lastDMText string
+	pingErr    error
+	joinErr    error
+}
+
+func (b *redactTestBridge) Ping(_ context.Context, _ ...string) error { return b.pingErr }
+
+func (b *redactTestBridge) Join(_ context.Context, _ string) (string, string, error) {
+	return "", "", b.joinErr
 }
 
 func (b *redactTestBridge) MsgUser(_ context.Context, _, text string) (string, error) {
@@ -235,7 +243,7 @@ func TestRedactOutboundWireMessages(t *testing.T) {
 			logMustNotHave: []string{"[redacted"},
 		},
 		{
-			name: "Disconnected notice preserves uptime while redacting backend error reason",
+			name: "Disconnected notice fallback conservatively redacts untrusted parenthesized detail containing '; up '",
 			msg: &irc.Message{
 				Prefix:   &irc.Prefix{Name: "Rocket.Chat"},
 				Command:  irc.NOTICE,
@@ -243,7 +251,7 @@ func TestRedactOutboundWireMessages(t *testing.T) {
 				Trailing: "*** Disconnected from Rocket.Chat (ws error https://secret.internal/ws; up 2h5m), reconnecting...",
 			},
 			wireContains:   "https://secret.internal/ws",
-			logMustContain: []string{"*** Disconnected from Rocket.Chat ([redacted, 35B]; up 2h5m), reconnecting..."},
+			logMustContain: []string{"*** Disconnected from Rocket.Chat ([redacted, 44B]), reconnecting..."},
 			logMustNotHave: []string{"secret.internal"},
 		},
 		{
@@ -1083,6 +1091,13 @@ func TestRedactInboundWireMessages(t *testing.T) {
 			wantLine:       "<- JOIN :#eng",
 			wantTrailing:   "#eng",
 			mustNotContain: []string{"[redacted"},
+		},
+		{
+			name:           "JOIN malformed trailing-only with whitespace key redacted",
+			msg:            irc.ParseMessage("JOIN :#eng secretkey"),
+			wantLine:       "<- JOIN :[redacted, 14B]",
+			wantTrailing:   "[redacted, 14B]",
+			mustNotContain: []string{"secretkey"},
 		},
 		{
 			name:           "JOIN with channel key redacted",
@@ -2096,10 +2111,14 @@ func TestRedactErrorBearingServerNotices(t *testing.T) {
 	assert.NotContains(t, logged, "secret.internal")
 	assert.NotContains(t, logged, `"err":"bad"`)
 
-	// 2. handleBridgeDisconnect redacts reason while keeping transition metadata (grace = 0s).
+	// 2. handleBridgeDisconnect redacts reason while keeping real producer-supplied uptime metadata (grace = 0s).
 	logBuf.Reset()
 
 	_ = rc.take()
+
+	u.connMu.Lock()
+	u.connectedSince = time.Now().Add(-2*time.Hour - 5*time.Minute)
+	u.connMu.Unlock()
 
 	u.handleBridgeDisconnect(serviceRocketChat, "ws dial https://secret.internal/ws failed", false)
 
@@ -2107,8 +2126,22 @@ func TestRedactErrorBearingServerNotices(t *testing.T) {
 	assert.Contains(t, wire, "https://secret.internal/ws")
 
 	logged = logBuf.String()
-	assert.Contains(t, logged, "Disconnected from Rocket.Chat ([redacted, 41B]), reconnecting...")
+	assert.Contains(t, logged, "Disconnected from Rocket.Chat ([redacted, 41B]; up 2h5m), reconnecting...")
 	assert.NotContains(t, logged, "secret.internal")
+
+	// 2b. When uptime is zero, backend reason ending in "; up 5m" is still redacted in full.
+	uZeroUp, rcZeroUp := newRecordingTestUserBridge(t, "debug = true\nRedactMessageLogs = true\n[rocketchat]\nDisconnectNoticeGrace = \"0s\"\n", br)
+	uZeroUp.setBridgeLocked(br)
+	uZeroUp.connState.Store(connStateConnected)
+
+	_ = rcZeroUp.take()
+
+	logBuf.Reset()
+	uZeroUp.handleBridgeDisconnect(serviceRocketChat, "HTTP 401; up 5m", false)
+	assert.Contains(t, rcZeroUp.take(), "HTTP 401; up 5m")
+	assert.Contains(t, logBuf.String(), "Disconnected from Rocket.Chat ([redacted, 15B]), reconnecting...")
+	assert.NotContains(t, logBuf.String(), "HTTP 401")
+	assert.NotContains(t, logBuf.String(), "; up 5m")
 
 	// 3. handleBridgeAuthExpired redacts reason while keeping SESSION EXPIRED transition metadata.
 	logBuf.Reset()
@@ -2137,4 +2170,30 @@ func TestRedactErrorBearingServerNotices(t *testing.T) {
 	logged = logBuf.String()
 	assert.Contains(t, logged, "Disconnected from Rocket.Chat ([redacted, 41B]), reconnecting... (deferring IRC notice for 30s)")
 	assert.NotContains(t, logged, "secret.deferred")
+
+	// 5. Failed CTCP PING redacts upstream error while preserving protocol name.
+	errBr := &redactTestBridge{
+		replayTestBridge: replayTestBridge{protocol: serviceMatrix},
+		pingErr:          errors.New(`mautrix HTTP 500: {"err":"secret-whoami-body"}`),
+		joinErr:          errors.New(`HTTP 403: {"secret":"join-denied-body"}`),
+	}
+	uErr, _ := newRecordingTestUserBridge(t, "debug = true\ntrace = true\nRedactMessageLogs = true\n", &errBr.replayTestBridge)
+	uErr.setBridgeLocked(errBr)
+	uErr.createLoginServices()
+
+	logBuf.Reset()
+	assert.True(t, parseCTCP(uErr.Srv, uErr, serviceMatrix, "\x01PING\x01"))
+	assert.Contains(t, logBuf.String(), "CTCP PING failed for matrix: [redacted, 46B]")
+	assert.NotContains(t, logBuf.String(), "secret-whoami-body")
+
+	// 6. Malformed JOIN target and join error are redacted in CmdJoin, outbound 473 param, and handshake target helpers.
+	logBuf.Reset()
+
+	_ = CmdJoin(uErr.Srv, uErr, &irc.Message{Command: irc.JOIN, Params: []string{"#eng secret-join-key"}})
+
+	assert.Contains(t, logBuf.String(), "Cannot join channel [redacted, 19B], id , err: [redacted, 39B]")
+	assert.Contains(t, logBuf.String(), "473 testalice [redacted, 20B] :Cannot join channel (+i)")
+	assert.NotContains(t, logBuf.String(), "secret-join-key")
+	assert.NotContains(t, logBuf.String(), "join-denied-body")
+	assert.Equal(t, []string{"#eng", "[redacted, 20B]"}, uErr.redactJoinTargetsForLog([]string{"#eng", "#eng secret-join-key"}))
 }

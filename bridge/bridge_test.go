@@ -64,13 +64,37 @@ func TestResolveClientLogLevelsRedactMessageLogsWarning(t *testing.T) {
 	l.SetOutput(&buf)
 	log := logrus.NewEntry(l)
 
-	// Safe levels (info/warn/error) with RedactMessageLogs=true emit no warning.
+	// Safe levels (ClientLogLevel=info/warn, ClientAPILogLevel=error) with RedactMessageLogs=true emit no warning.
 	rc := &config.RuntimeConfig{GlobalConfig: config.GlobalConfig{RedactMessageLogs: true}}
-	sc := &config.SharedConfig{ClientLogLevel: "info", ClientAPILogLevel: "warn"}
+	sc := &config.SharedConfig{ClientLogLevel: "warn", ClientAPILogLevel: "error"}
 	clientLvl, apiLvl := ResolveClientLogLevels(log, "testclient", rc, sc)
+	assert.Equal(t, "warn", clientLvl)
+	assert.Equal(t, "error", apiLvl)
+	assert.NotContains(t, buf.String(), "level=warning")
+
+	// ClientAPILogLevel="warn" (explicit and implicit Profiling+Debug) emits WARN about API request logs.
+	buf.Reset()
+
+	sc = &config.SharedConfig{ClientLogLevel: "info", ClientAPILogLevel: "warn"}
+	clientLvl, apiLvl = ResolveClientLogLevels(log, "matterclient", rc, sc)
 	assert.Equal(t, "info", clientLvl)
 	assert.Equal(t, "warn", apiLvl)
-	assert.NotContains(t, buf.String(), "level=warning")
+	assert.Contains(t, buf.String(), "level=warning")
+	assert.Contains(t, buf.String(), "RedactMessageLogs is enabled, but matterclient ClientAPILogLevel=warn")
+	assert.Contains(t, buf.String(), "API request logs")
+
+	buf.Reset()
+
+	rcProfDebug := &config.RuntimeConfig{GlobalConfig: config.GlobalConfig{
+		RedactMessageLogs: true,
+		Profiling:         true,
+		Debug:             true,
+	}}
+	clientLvl, apiLvl = ResolveClientLogLevels(log, "matterclient", rcProfDebug, &config.SharedConfig{})
+	assert.Equal(t, "info", clientLvl)
+	assert.Equal(t, "warn", apiLvl)
+	assert.Contains(t, buf.String(), "level=warning")
+	assert.Contains(t, buf.String(), "RedactMessageLogs is enabled, but matterclient ClientAPILogLevel=warn")
 
 	// Verbose ClientLogLevel preserves configured level (trimmed) and emits a prominent WARN.
 	buf.Reset()

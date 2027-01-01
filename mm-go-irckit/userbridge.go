@@ -8224,20 +8224,41 @@ func (u *User) isSessionStopped() bool {
 	return stopped
 }
 
-func (u *User) logDeferredDisconnectNotice(protoName, reason, noticeMsg string, uptime, grace time.Duration) {
+func formatDisconnectNotices(protoName, reason string, uptime time.Duration) (string, string) {
+	noticeMsg := formatDisconnectNotice(protoName, reason, uptime)
+	cleanReason := sanitizeIRCTrailing(reason)
+
+	if cleanReason == "" {
+		return noticeMsg, ""
+	}
+
+	return noticeMsg, formatDisconnectNotice(protoName, config.RedactLogPayload(cleanReason), uptime)
+}
+
+func (u *User) emitDisconnectNotice(protocol, noticeMsg, redactedNoticeMsg string) {
+	if redactedNoticeMsg != "" {
+		u.sendServerNoticeWithRedactedLog(noticeMsg, redactedNoticeMsg, protocol)
+
+		return
+	}
+
+	u.sendServerNotice(noticeMsg, protocol)
+}
+
+func (u *User) logDeferredDisconnectNotice(noticeMsg, redactedNoticeMsg string, grace time.Duration) {
 	if !logger.Logger.IsLevelEnabled(logrus.DebugLevel) {
 		return
 	}
 
 	logNotice := noticeMsg
-	if reason != "" && u.redactMessageLogs() {
-		logNotice = formatDisconnectNotice(protoName, config.RedactLogPayload(sanitizeIRCTrailing(reason)), uptime)
+	if redactedNoticeMsg != "" && u.redactMessageLogs() {
+		logNotice = redactedNoticeMsg
 	}
 
 	logger.Debugf("%s (deferring IRC notice for %s)", logNotice, grace)
 }
 
-func (u *User) fireDisconnectNotice(gen uint64, protocol, noticeMsg string) {
+func (u *User) fireDisconnectNotice(gen uint64, protocol, noticeMsg, redactedNoticeMsg string) {
 	u.connMu.Lock()
 	if !u.disconnectPending || u.disconnectTimerGen != gen || u.connState.Load() != connStateDisconnected {
 		u.connMu.Unlock()
@@ -8253,7 +8274,7 @@ func (u *User) fireDisconnectNotice(gen uint64, protocol, noticeMsg string) {
 		return
 	}
 
-	u.sendServerNotice(noticeMsg, protocol)
+	u.emitDisconnectNotice(protocol, noticeMsg, redactedNoticeMsg)
 }
 
 func (u *User) handleBridgeDisconnect(protocol, reason string, routine bool) {
@@ -8289,13 +8310,13 @@ func (u *User) handleBridgeDisconnect(protocol, reason string, routine bool) {
 	u.reconnectEventConsumed = false
 	u.cancelDisconnectTimerLocked()
 
-	noticeMsg := formatDisconnectNotice(protoName, reason, uptime)
+	noticeMsg, redactedNoticeMsg := formatDisconnectNotices(protoName, reason, uptime)
 
 	if grace > 0 {
 		gen := u.disconnectTimerGen
 		u.disconnectPending = true
 		u.disconnectTimer = time.AfterFunc(grace, func() {
-			u.fireDisconnectNotice(gen, protocol, noticeMsg)
+			u.fireDisconnectNotice(gen, protocol, noticeMsg, redactedNoticeMsg)
 		})
 		u.connMu.Unlock()
 
@@ -8305,7 +8326,7 @@ func (u *User) handleBridgeDisconnect(protocol, reason string, routine bool) {
 			return
 		}
 
-		u.logDeferredDisconnectNotice(protoName, reason, noticeMsg, uptime, grace)
+		u.logDeferredDisconnectNotice(noticeMsg, redactedNoticeMsg, grace)
 
 		return
 	}
@@ -8316,7 +8337,7 @@ func (u *User) handleBridgeDisconnect(protocol, reason string, routine bool) {
 		return
 	}
 
-	u.sendServerNotice(noticeMsg, protocol)
+	u.emitDisconnectNotice(protocol, noticeMsg, redactedNoticeMsg)
 }
 
 func (u *User) handleBridgeAuthExpired(protocol, reason string) {
@@ -8353,8 +8374,11 @@ func (u *User) handleBridgeAuthExpired(protocol, reason string) {
 	u.connMu.Unlock()
 
 	detail := ""
-	if reason != "" {
-		detail = " (" + sanitizeIRCTrailing(reason) + ")"
+	redactedDetail := ""
+
+	if cleanReason := sanitizeIRCTrailing(reason); cleanReason != "" {
+		detail = " (" + cleanReason + ")"
+		redactedDetail = " (" + config.RedactLogPayload(cleanReason) + ")"
 	}
 
 	upSuffix := ""
@@ -8362,7 +8386,13 @@ func (u *User) handleBridgeAuthExpired(protocol, reason string) {
 		upSuffix = " (up " + up + ")"
 	}
 
-	u.sendServerNotice(fmt.Sprintf("\x02\x0304SESSION EXPIRED\x03\x02: Disconnected from %s%s — please re-authenticate%s", protoName, detail, upSuffix), protocol)
+	wireText := fmt.Sprintf("\x02\x0304SESSION EXPIRED\x03\x02: Disconnected from %s%s — please re-authenticate%s", protoName, detail, upSuffix)
+	if redactedDetail != "" {
+		redactedText := fmt.Sprintf("\x02\x0304SESSION EXPIRED\x03\x02: Disconnected from %s%s — please re-authenticate%s", protoName, redactedDetail, upSuffix)
+		u.sendServerNoticeWithRedactedLog(wireText, redactedText, protocol)
+	} else {
+		u.sendServerNotice(wireText, protocol)
+	}
 
 	if u.Srv == nil || protocol == "" {
 		return
@@ -8826,4 +8856,15 @@ func (u *User) sendRedactedServerNotice(text string, service ...string) {
 	}
 
 	_ = u.encodeRedactedNotice(msg)
+}
+
+func (u *User) sendServerNoticeWithRedactedLog(text, redactedText string, service ...string) {
+	msg := &irc.Message{
+		Prefix:   &irc.Prefix{Name: u.protocolServerName(service...)},
+		Command:  irc.NOTICE,
+		Params:   []string{"*"},
+		Trailing: "*** " + text,
+	}
+
+	_ = u.encodeNoticeWithRedactedTrailing(msg, "*** "+redactedText)
 }

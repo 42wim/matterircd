@@ -1115,7 +1115,7 @@ func (s *server) runDecodedCommand(u *User, job cmdJob) {
 
 	if u.redactMessageLogs() && credMsg == job.msg {
 		snap := preMsg
-		logMsg = u.redactIncomingMsgForLog(&snap)
+		logMsg = redactInboundContentMsgWithServiceCheck(&snap, u.isActiveServiceBotTarget)
 	}
 
 	err := s.commands.Run(s, u, job.msg)
@@ -1123,7 +1123,7 @@ func (s *server) runDecodedCommand(u *User, job cmdJob) {
 	redactLogs := u.redactMessageLogs()
 	if credMsg == job.msg && logMsg == credMsg && redactLogs {
 		snap := preMsg
-		logMsg = u.redactIncomingMsgForLog(&snap)
+		logMsg = redactInboundContentMsgWithServiceCheck(&snap, u.isActiveServiceBotTarget)
 	}
 
 	logErr := err
@@ -1564,7 +1564,7 @@ outerloop:
 
 						channels := strings.Split(joinTarget, ",")
 						u.addRequestedChannels(channels)
-						logger.Debugf("Handshake captured autojoin channels: %v", channels)
+						logger.Debugf("Handshake captured autojoin channels: %v", u.redactJoinTargetsForLog(channels))
 
 						// Reset timer to quickly catch any subsequent split JOIN lines
 						if !drainTimer.Stop() {

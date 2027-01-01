@@ -521,15 +521,15 @@ func ResolveClientLogLevels(log *logrus.Entry, clientName string, rc *config.Run
 
 	if rc != nil && rc.RedactMessageLogs && log != nil {
 		clientVerbose := config.IsVerboseClientLogLevel(clientLevel)
-		apiVerbose := config.IsVerboseClientLogLevel(apiLevel)
+		apiSensitive := config.IsSensitiveClientAPILogLevel(apiLevel)
 
 		switch {
-		case clientVerbose && apiVerbose:
-			log.Warnf("RedactMessageLogs is enabled, but %s ClientLogLevel=%s and ClientAPILogLevel=%s — upstream client/SDK debug/trace logs are not redacted and may contain sensitive content", clientName, clientLevel, apiLevel)
+		case clientVerbose && apiSensitive:
+			log.Warnf("RedactMessageLogs is enabled, but %s ClientLogLevel=%s and ClientAPILogLevel=%s — upstream client/SDK and API request logs are not redacted and may contain sensitive content", clientName, clientLevel, apiLevel)
 		case clientVerbose:
 			log.Warnf("RedactMessageLogs is enabled, but %s ClientLogLevel=%s — upstream client/SDK debug/trace logs are not redacted and may contain sensitive content", clientName, clientLevel)
-		case apiVerbose:
-			log.Warnf("RedactMessageLogs is enabled, but %s ClientAPILogLevel=%s — upstream client/SDK debug/trace logs are not redacted and may contain sensitive content", clientName, apiLevel)
+		case apiSensitive:
+			log.Warnf("RedactMessageLogs is enabled, but %s ClientAPILogLevel=%s — upstream API request logs are not redacted and may contain sensitive content", clientName, apiLevel)
 		}
 	}
 

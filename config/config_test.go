@@ -968,9 +968,9 @@ func TestRedactMessageLogsConfigReloadFlagEnvAndWarnings(t *testing.T) {
 	assert.True(t, cfg.Current().RedactMessageLogs)
 	assert.Contains(t, logBuf.String(), "level=warning")
 	assert.Contains(t, logBuf.String(), "only IRC wire and core mm-go-irckit logs are redacted")
-	assert.NotContains(t, logBuf.String(), "verbose upstream client logging")
+	assert.NotContains(t, logBuf.String(), "verbose upstream client/API logging")
 
-	// Non-debug/non-trace with default client levels emits no partial-coverage warning.
+	// Non-debug/non-trace still emits partial-coverage warning because bridge/media/SDK INFO+ logs are not redacted.
 	logBuf.Reset()
 	writeTestFile(t, cfgPath, "debug = false\ntrace = false\nRedactMessageLogs = true\n")
 
@@ -980,7 +980,32 @@ func TestRedactMessageLogsConfigReloadFlagEnvAndWarnings(t *testing.T) {
 	}
 
 	assert.True(t, cfg.Current().RedactMessageLogs)
-	assert.NotContains(t, logBuf.String(), "only IRC wire and core mm-go-irckit logs are redacted")
+	assert.Contains(t, logBuf.String(), "only IRC wire and core mm-go-irckit logs are redacted")
+	assert.NotContains(t, logBuf.String(), "verbose upstream client/API logging")
+
+	// Explicit ClientAPILogLevel="warn" and implicit Profiling+Debug ("warn") both warn on API request logs.
+	logBuf.Reset()
+	writeTestFile(t, cfgPath, "debug = true\nprofiling = true\nRedactMessageLogs = true\n")
+
+	err = cfg.Reload()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	assert.True(t, cfg.Current().RedactMessageLogs)
+	assert.Contains(t, logBuf.String(), "ClientAPILogLevel=warn")
+	assert.Contains(t, logBuf.String(), "API request logs")
+
+	// Explicit ClientAPILogLevel="error" with ClientLogLevel="info" does not trigger the client/API warning.
+	logBuf.Reset()
+	writeTestFile(t, cfgPath, "debug = false\nRedactMessageLogs = true\n[mattermost]\nClientLogLevel = \"info\"\nClientAPILogLevel = \"error\"\n")
+
+	err = cfg.Reload()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	assert.NotContains(t, logBuf.String(), "verbose upstream client/API logging")
 
 	// Implicit Profiling + Trace sets ClientAPILogLevel="trace" and warns.
 	logBuf.Reset()

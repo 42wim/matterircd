@@ -156,15 +156,10 @@ func redactDisconnectNotice(trailing string) (string, bool) {
 		return trailing, false
 	}
 
-	if upIdx := strings.LastIndex(inside, "; up "); upIdx >= 0 {
-		reason := inside[:upIdx]
-		dur := inside[upIdx+len("; up "):]
-
-		if reason != "" && isFormattedSessionDuration(dur) {
-			return before[:reasonStart] + config.RedactLogPayload(reason) + inside[upIdx:] + disconnectTail, true
-		}
-	}
-
+	// Only treat the parenthesized detail as safe uptime when the entire detail
+	// is purely "up <duration>". Never split on "; up " inside untrusted text;
+	// genuine disconnect notices with both reason and uptime pass a pre-redacted
+	// log string via sendServerNoticeWithRedactedLog.
 	if dur, isUp := strings.CutPrefix(inside, "up "); isUp && isFormattedSessionDuration(dur) {
 		return trailing, false
 	}
@@ -225,6 +220,48 @@ func redactHandlerErrForLog(err error) error {
 	}
 
 	return errors.New(config.RedactLogPayload(err.Error()))
+}
+
+func (u *User) redactErrForLog(err error) error {
+	if err == nil || !u.redactMessageLogs() {
+		return err
+	}
+
+	return redactHandlerErrForLog(err)
+}
+
+func (u *User) redactJoinTargetForLog(target string) string {
+	if !u.redactMessageLogs() || !strings.ContainsAny(target, " \t") {
+		return target
+	}
+
+	return config.RedactLogPayload(target)
+}
+
+func (u *User) redactJoinTargetsForLog(targets []string) []string {
+	if !u.redactMessageLogs() || len(targets) == 0 {
+		return targets
+	}
+
+	var out []string
+
+	for i, target := range targets {
+		if !strings.ContainsAny(target, " \t") {
+			continue
+		}
+
+		if out == nil {
+			out = append([]string(nil), targets...)
+		}
+
+		out[i] = config.RedactLogPayload(target)
+	}
+
+	if out == nil {
+		return targets
+	}
+
+	return out
 }
 
 func findRightmostSuffix(s string, suffixes []string) (int, string) {
@@ -299,6 +336,35 @@ func redactDeliveryErrorTrailing(trailing string) (string, bool) {
 func copyWithRedactedTrailing(msg *irc.Message, trailing string) *irc.Message {
 	redacted := *msg
 	redacted.Trailing = trailing
+
+	return &redacted
+}
+
+func redactWhitespaceParamsForLog(msg *irc.Message) *irc.Message {
+	if msg == nil {
+		return nil
+	}
+
+	var newParams []string
+
+	for i, p := range msg.Params {
+		if !strings.ContainsAny(p, " \t") {
+			continue
+		}
+
+		if newParams == nil {
+			newParams = append([]string(nil), msg.Params...)
+		}
+
+		newParams[i] = config.RedactLogPayload(p)
+	}
+
+	if newParams == nil {
+		return msg
+	}
+
+	redacted := *msg
+	redacted.Params = newParams
 
 	return &redacted
 }
@@ -416,6 +482,7 @@ func (u *User) redactOutboundMsgForLog(msg *irc.Message) *irc.Message {
 		return nil
 	}
 
+	msg = redactWhitespaceParamsForLog(msg)
 	cmd, nick, user, host := outboundMessageMeta(msg)
 
 	switch strings.ToUpper(cmd) {
@@ -611,8 +678,9 @@ func redactInboundContentMsgWithServiceCheck(msg *irc.Message, isService func(st
 		return msg
 	}
 
-	// RFC 2812 allows JOIN :#chan with the channel list in Trailing and no key.
-	if cmd == irc.JOIN && len(params) == 0 {
+	// RFC 2812 allows JOIN :#chan with the channel list in Trailing and no key;
+	// whitespace in a trailing-only JOIN indicates malformed input (e.g. a key).
+	if cmd == irc.JOIN && len(params) == 0 && !strings.ContainsAny(msg.Trailing, " \t") {
 		return msg
 	}
 

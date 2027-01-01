@@ -357,20 +357,22 @@ func CmdJoin(s Server, u *User, msg *irc.Message) error {
 
 		ctx := u.sessionContext()
 
+		logChan := u.redactJoinTargetForLog(channelName)
+
 		channelID, _, err := br.Join(ctx, channelName)
 		if err != nil {
 			if u.isSessionStale(br, ctx) {
 				continue
 			}
 
-			logger.Errorf("Cannot join channel %s, id %s, err: %v", channelName, channelID, err)
+			logger.Errorf("Cannot join channel %s, id %s, err: %v", logChan, channelID, u.redactErrForLog(err))
 
 			_ = s.EncodeMessage(u, irc.ERR_INVITEONLYCHAN, []string{u.getNick(), channel}, "Cannot join channel (+i)")
 
 			continue
 		}
 
-		logger.Tracef("Join channel %s, id %s, err: %v", channelName, channelID, err)
+		logger.Tracef("Join channel %s, id %s, err: %v", logChan, channelID, err)
 
 		err = u.syncChannelFor(ctx, br, channelID, channelName)
 		if err == nil {
@@ -386,7 +388,7 @@ func CmdJoin(s Server, u *User, msg *irc.Message) error {
 		}
 
 		// The error path: log, notify, and safely degrade by joining anyway
-		logger.Warnf("Failed to sync nicklist for manual join to %s: %v", channelName, err)
+		logger.Warnf("Failed to sync nicklist for manual join to %s: %v", logChan, u.redactErrForLog(err))
 
 		errMsg := fmt.Sprintf("Warning: Failed to fetch the user list for %s (timeout). You have joined the channel, but the nicklist may be incomplete.", channel)
 
@@ -3057,7 +3059,7 @@ func handleCTCPPing(s Server, u *User, target string, prefix *irc.Prefix, parts 
 		cancel()
 
 		if err != nil {
-			logger.Debugf("CTCP PING failed for %s: %v", br.Protocol(), err)
+			logger.Debugf("CTCP PING failed for %s: %v", br.Protocol(), u.redactErrForLog(err))
 
 			return
 		}

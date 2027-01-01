@@ -839,6 +839,15 @@ func IsVerboseClientLogLevel(level string) bool {
 	return err == nil && lvl >= logrus.DebugLevel
 }
 
+// IsSensitiveClientAPILogLevel reports whether an API call log level is warn or
+// more verbose (warn/info/debug/trace), which can log sensitive request data
+// such as search queries, reaction names, and filenames in upstream clients.
+func IsSensitiveClientAPILogLevel(level string) bool {
+	lvl, err := logrus.ParseLevel(strings.TrimSpace(level))
+
+	return err == nil && lvl >= logrus.WarnLevel
+}
+
 func warnRedactClientLogLevels(rc *RuntimeConfig) {
 	if rc == nil || !rc.RedactMessageLogs {
 		return
@@ -849,9 +858,7 @@ func warnRedactClientLogLevels(rc *RuntimeConfig) {
 		return
 	}
 
-	if rc.Debug || rc.Trace {
-		l.Warn("RedactMessageLogs is enabled with debug/trace logging, but only IRC wire and core mm-go-irckit logs are redacted — bridge, media, and third-party client/SDK logs may still contain private content and are not safe to share")
-	}
+	l.Warn("RedactMessageLogs is enabled, but only IRC wire and core mm-go-irckit logs are redacted — bridge, media, and third-party client/SDK/API logs may still contain private content and are not safe to share")
 
 	var affected []string
 
@@ -868,20 +875,20 @@ func warnRedactClientLogLevels(rc *RuntimeConfig) {
 		apiLevel, _ := rc.ResolveClientAPILogLevel(sc.ClientAPILogLevel)
 
 		clientVerbose := IsVerboseClientLogLevel(clientLevel)
-		apiVerbose := IsVerboseClientLogLevel(apiLevel)
+		apiSensitive := IsSensitiveClientAPILogLevel(apiLevel)
 
 		switch {
-		case clientVerbose && apiVerbose:
+		case clientVerbose && apiSensitive:
 			affected = append(affected, fmt.Sprintf("%s (ClientLogLevel=%s, ClientAPILogLevel=%s)", section, clientLevel, apiLevel))
 		case clientVerbose:
 			affected = append(affected, fmt.Sprintf("%s (ClientLogLevel=%s)", section, clientLevel))
-		case apiVerbose:
+		case apiSensitive:
 			affected = append(affected, fmt.Sprintf("%s (ClientAPILogLevel=%s)", section, apiLevel))
 		}
 	}
 
 	if len(affected) > 0 {
-		l.Warnf("RedactMessageLogs is enabled, but verbose upstream client logging is active for %s — third-party client/SDK debug/trace logs are not redacted and may contain sensitive content", strings.Join(affected, ", "))
+		l.Warnf("RedactMessageLogs is enabled, but verbose upstream client/API logging is active for %s — third-party client/SDK and API request logs are not redacted and may contain sensitive content", strings.Join(affected, ", "))
 	}
 }
 
