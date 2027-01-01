@@ -645,6 +645,55 @@ func (r *RocketChat) OnEdit(msg *rocketchatclient.Message) {
 	r.dispatchText(msg.RoomID, msg.ID, msg.ThreadID, "post_edited", msgType, text, sender, timestampMillis(msg.Timestamp))
 }
 
+// OnPin implements rocketchatclient.PinHandler.
+func (r *RocketChat) OnPin(msg *rocketchatclient.Message) {
+	if !r.ready.Load() || msg == nil || msg.RoomID == "" {
+		return
+	}
+
+	r.cacheMessageMeta(msg)
+
+	senderRef := msg.User
+	if msg.PinnedBy != nil && (msg.PinnedBy.ID != "" || msg.PinnedBy.Username != "") {
+		senderRef = *msg.PinnedBy
+	}
+
+	sender := r.senderInfo(r.ctx, senderRef)
+	rcCfg := r.cfg.RocketChat()
+	room, ok := r.rc.Room(msg.RoomID)
+	isDM := ok && r.isOneToOneDM(room)
+	text, msgType := r.formatIncomingText(r.ctx, msg, isDM)
+
+	if text == "" && msg.File != nil {
+		text = msg.File.Name
+	}
+
+	kind := utils.SuffixUnpinned
+	if msg.Pinned {
+		kind = utils.SuffixPinned
+	}
+
+	text = utils.AppendMessageSuffix(text, utils.FormatActionSuffix(kind, rcCfg.Formatter.Unicode))
+
+	r.dispatchText(msg.RoomID, msg.ID, msg.ThreadID, "post_edited", msgType, text, sender, pinEventTimestampMillis(msg))
+}
+
+func pinEventTimestampMillis(msg *rocketchatclient.Message) int64 {
+	if msg.Pinned && msg.PinnedAt != nil && !msg.PinnedAt.Time.IsZero() {
+		return msg.PinnedAt.Time.UnixMilli()
+	}
+
+	if !msg.UpdatedAt.Time.IsZero() {
+		return msg.UpdatedAt.Time.UnixMilli()
+	}
+
+	if msg.PinnedAt != nil && !msg.PinnedAt.Time.IsZero() {
+		return msg.PinnedAt.Time.UnixMilli()
+	}
+
+	return timestampMillis(msg.Timestamp)
+}
+
 // OnDelete implements rocketchatclient.Handler.
 func (r *RocketChat) OnDelete(roomID, msgID string) {
 	if !r.ready.Load() || roomID == "" || msgID == "" {

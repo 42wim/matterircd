@@ -29,6 +29,7 @@ type recordingHandler struct {
 	ready     int
 	messages  []*Message
 	edits     []*Message
+	pins      []*Message
 	deletes   []string
 	reactions []*ReactionEvent
 	rooms     []*Room
@@ -53,6 +54,13 @@ func (h *recordingHandler) OnMessage(msg *Message) {
 func (h *recordingHandler) OnEdit(msg *Message) {
 	h.mu.Lock()
 	h.edits = append(h.edits, msg)
+	h.mu.Unlock()
+}
+
+func (h *recordingHandler) OnPin(msg *Message) {
+	h.mu.Lock()
+	cp := *msg
+	h.pins = append(h.pins, &cp)
 	h.mu.Unlock()
 }
 
@@ -1328,4 +1336,349 @@ func TestRefreshRoomsAndSubsIfStale(t *testing.T) {
 	}
 
 	assertCalls("post-failure fallback RefreshRoomsAndSubsIfStale", beforeSubs+1, beforeRooms+1)
+}
+
+func TestDecodePinnedMessageFields(t *testing.T) {
+	raw := []byte(`{
+		"_id":"pinLive1234567890",
+		"rid":"` + testRoomID + `",
+		"msg":"important notice",
+		"ts":{"$date":1718012400000},
+		"_updatedAt":{"$date":1718012405000},
+		"u":{"_id":"u1","username":"` + testUserAlice + `"},
+		"pinned":true,
+		"pinnedAt":{"$date":1718012405000},
+		"pinnedBy":{"_id":"u2","username":"` + testUserBob + `"}
+	}`)
+
+	var decoded Message
+
+	err := json.Unmarshal(raw, &decoded)
+	if err != nil {
+		t.Fatalf("unmarshal pinned message failed: %v", err)
+	}
+
+	if !decoded.Pinned || decoded.PinnedAt == nil || decoded.PinnedAt.Time.UnixMilli() != 1718012405000 {
+		t.Fatalf("unexpected decoded pin timestamp/flag: %+v", decoded)
+	}
+
+	if decoded.PinnedBy == nil || decoded.PinnedBy.ID != "u2" || decoded.PinnedBy.Username != testUserBob {
+		t.Fatalf("unexpected decoded PinnedBy: %+v", decoded.PinnedBy)
+	}
+}
+
+func TestPinAndUnpinSeenMessageLifecycle(t *testing.T) {
+	h := &recordingHandler{}
+	c := newUnitClient(t, "https://chat.example.com", h)
+	now := time.Now().UTC().Truncate(time.Second)
+
+	// 1. Initial live message arrives unpinned -> OnMessage only.
+	orig := &Message{
+		ID:        "seenPin1234567890",
+		RoomID:    testRoomID,
+		Text:      "release checklist",
+		Timestamp: Timestamp{Time: now},
+		UpdatedAt: Timestamp{Time: now},
+		User:      UserRef{ID: "u1", Username: testUserAlice},
+	}
+	c.processIncomingMessage(t.Context(), orig)
+
+	// 2. Pin transition on seen message -> OnPin(Pinned=true) and seeds PinnedBy user.
+	pinTS := Timestamp{Time: now.Add(2 * time.Second)}
+	pinned := *orig
+	pinned.Pinned = true
+	pinned.PinnedAt = &pinTS
+	pinned.PinnedBy = &UserRef{ID: "uPin", Username: "pinner", Name: "Pin User"}
+	pinned.UpdatedAt = pinTS
+	c.processIncomingMessage(t.Context(), &pinned)
+
+	if u, ok := c.User("uPin"); !ok || u.Username != "pinner" {
+		t.Fatalf("expected PinnedBy user seeded in cache, got ok=%v user=%+v", ok, u)
+	}
+
+	// 3. Companion message_pinned system message is ignored (no duplicate OnPin or OnMessage).
+	c.processIncomingMessage(t.Context(), &Message{
+		ID:        "sysPin12345678901",
+		RoomID:    testRoomID,
+		Type:      "message_pinned",
+		Text:      "",
+		Timestamp: pinTS,
+		User:      UserRef{ID: "uPin", Username: "pinner"},
+	})
+
+	// 4. Reaction on already-pinned message emits OnReaction only, not a second OnPin.
+	reacted := pinned
+	reacted.UpdatedAt = Timestamp{Time: now.Add(4 * time.Second)}
+	reacted.Reactions = map[string]ReactionSet{":+1:": {Usernames: []string{testUserBob}}}
+	c.processIncomingMessage(t.Context(), &reacted)
+
+	// 5. Unpin transition (server clears PinnedAt/PinnedBy) -> OnPin(Pinned=false).
+	unpinned := reacted
+	unpinned.Pinned = false
+	unpinned.PinnedAt = nil
+	unpinned.PinnedBy = nil
+	unpinned.UpdatedAt = Timestamp{Time: now.Add(6 * time.Second)}
+	c.processIncomingMessage(t.Context(), &unpinned)
+
+	// 6. Edit while unpinned -> OnEdit only, no OnPin.
+	editTS := Timestamp{Time: now.Add(8 * time.Second)}
+	edited := unpinned
+	edited.Text = "release checklist v2"
+	edited.EditedAt = &editTS
+	edited.UpdatedAt = editTS
+	c.processIncomingMessage(t.Context(), &edited)
+
+	// 7. Own edit echo combined with pin -> suppresses OnEdit, still emits OnPin.
+	editTS2 := Timestamp{Time: now.Add(10 * time.Second)}
+	ownEditAndPin := edited
+	ownEditAndPin.Text = "release checklist v3"
+	ownEditAndPin.EditedAt = &editTS2
+	ownEditAndPin.Pinned = true
+	ownEditAndPin.PinnedAt = &editTS2
+	ownEditAndPin.UpdatedAt = editTS2
+	c.cache.markSent("edit:" + ownEditAndPin.ID + "\x00" + ownEditAndPin.Text)
+	c.processIncomingMessage(t.Context(), &ownEditAndPin)
+
+	// 8. History-seeded already-pinned message unpinned later -> OnPin(Pinned=false).
+	histTS := Timestamp{Time: now.Add(-time.Hour)}
+	histPinned := &Message{
+		ID:        "histPin1234567890",
+		RoomID:    testRoomID,
+		Text:      "pinned before login",
+		Timestamp: histTS,
+		UpdatedAt: histTS,
+		User:      UserRef{ID: "u1", Username: testUserAlice},
+		Pinned:    true,
+		PinnedAt:  &histTS,
+	}
+	c.cache.seedSeenMessage(histPinned)
+
+	histUnpinned := *histPinned
+	histUnpinned.Pinned = false
+	histUnpinned.PinnedAt = nil
+	histUnpinned.UpdatedAt = Timestamp{Time: now.Add(12 * time.Second)}
+	c.processIncomingMessage(t.Context(), &histUnpinned)
+
+	if len(h.messages) != 1 || h.messages[0].ID != orig.ID {
+		t.Fatalf("expected 1 OnMessage for %s, got %+v", orig.ID, h.messages)
+	}
+
+	if len(h.edits) != 1 || h.edits[0].Text != "release checklist v2" {
+		t.Fatalf("expected 1 OnEdit (with own edit suppressed), got %+v", h.edits)
+	}
+
+	if len(h.reactions) != 1 || !h.reactions[0].Added {
+		t.Fatalf("expected 1 OnReaction, got %+v", h.reactions)
+	}
+
+	if len(h.pins) != 4 {
+		t.Fatalf("expected 4 OnPin events (pin, unpin, own-edit+pin, history unpin), got %d: %+v", len(h.pins), h.pins)
+	}
+
+	wantPinned := []bool{true, false, true, false}
+	for i, want := range wantPinned {
+		if h.pins[i].Pinned != want {
+			t.Fatalf("pin event %d: got Pinned=%v, want %v (msg=%+v)", i, h.pins[i].Pinned, want, h.pins[i])
+		}
+	}
+}
+
+func TestPinAndUnpinUnseenAndSyncedMessages(t *testing.T) {
+	h := &recordingHandler{}
+	c := newUnitClient(t, "https://chat.example.com", h)
+	now := time.Now().UTC().Truncate(time.Second)
+
+	// 1. Unseen old unedited message freshly pinned -> OnPin(Pinned=true), not OnMessage.
+	freshPinTS := Timestamp{Time: now}
+	c.processIncomingMessage(t.Context(), &Message{
+		ID:          "unseenPin12345678",
+		RoomID:      testRoomID,
+		Text:        "old popular post",
+		Timestamp:   Timestamp{Time: now.Add(-time.Hour)},
+		UpdatedAt:   Timestamp{Time: now.Add(200 * time.Millisecond)},
+		ThreadCount: 3,
+		Pinned:      true,
+		PinnedAt:    &freshPinTS,
+		PinnedBy:    &UserRef{ID: "u2", Username: testUserBob},
+		User:        UserRef{ID: "u1", Username: testUserAlice},
+	})
+
+	// 2. Unseen old previously-edited message freshly pinned -> OnPin only, not stale OnEdit.
+	oldEditTS := Timestamp{Time: now.Add(-20 * time.Minute)}
+	c.processIncomingMessage(t.Context(), &Message{
+		ID:        "unseenEdPin123456",
+		RoomID:    testRoomID,
+		Text:      "edited earlier then pinned",
+		Timestamp: Timestamp{Time: now.Add(-time.Hour)},
+		EditedAt:  &oldEditTS,
+		UpdatedAt: Timestamp{Time: now.Add(100 * time.Millisecond)},
+		Pinned:    true,
+		PinnedAt:  &freshPinTS,
+		User:      UserRef{ID: "u1", Username: testUserAlice},
+	})
+
+	// 3. Unseen old already-pinned message receiving reaction -> neither OnMessage nor OnPin.
+	stalePinTS := Timestamp{Time: now.Add(-30 * time.Minute)}
+	stalePinned := &Message{
+		ID:        "stalePin123456789",
+		RoomID:    testRoomID,
+		Text:      "pinned long ago",
+		Timestamp: Timestamp{Time: now.Add(-time.Hour)},
+		UpdatedAt: Timestamp{Time: now},
+		Pinned:    true,
+		PinnedAt:  &stalePinTS,
+		Reactions: map[string]ReactionSet{":+1:": {Usernames: []string{testUserBob}}},
+		User:      UserRef{ID: "u1", Username: testUserAlice},
+	}
+	c.processIncomingMessage(t.Context(), stalePinned)
+
+	// Unpinning that now-seen message emits OnPin(Pinned=false).
+	staleUnpinned := *stalePinned
+	staleUnpinned.Pinned = false
+	staleUnpinned.PinnedAt = nil
+	staleUnpinned.UpdatedAt = Timestamp{Time: now.Add(time.Second)}
+	c.processIncomingMessage(t.Context(), &staleUnpinned)
+
+	// 4. Unseen old message freshly unpinned on servers stamping PinnedAt -> OnPin(Pinned=false).
+	c.processIncomingMessage(t.Context(), &Message{
+		ID:        "unseenUnpin123456",
+		RoomID:    testRoomID,
+		Text:      "unpinned live",
+		Timestamp: Timestamp{Time: now.Add(-time.Hour)},
+		UpdatedAt: Timestamp{Time: now.Add(100 * time.Millisecond)},
+		Pinned:    false,
+		PinnedAt:  &freshPinTS,
+		User:      UserRef{ID: "u1", Username: testUserAlice},
+	})
+
+	// 5. Reconnect sync: pre-disconnect old unseen message pinned during disconnect -> OnPin.
+	since := now.Add(-2 * time.Minute)
+	syncPinTS := Timestamp{Time: since.Add(30 * time.Second)}
+	c.processSyncedMessage(t.Context(), &Message{
+		ID:        "syncOldPin1234567",
+		RoomID:    testRoomID,
+		Text:      "pinned while offline",
+		Timestamp: Timestamp{Time: since.Add(-time.Hour)},
+		UpdatedAt: Timestamp{Time: since.Add(40 * time.Second)},
+		Pinned:    true,
+		PinnedAt:  &syncPinTS,
+		User:      UserRef{ID: "u1", Username: testUserAlice},
+	}, since)
+
+	// 6. Reconnect sync: pre-disconnect old unseen message pinned BEFORE disconnect -> no OnPin.
+	preDisconnectPin := Timestamp{Time: since.Add(-10 * time.Minute)}
+	c.processSyncedMessage(t.Context(), &Message{
+		ID:        "syncStalePin12345",
+		RoomID:    testRoomID,
+		Text:      "pinned before disconnect then reacted",
+		Timestamp: Timestamp{Time: since.Add(-time.Hour)},
+		UpdatedAt: Timestamp{Time: since.Add(50 * time.Second)},
+		Pinned:    true,
+		PinnedAt:  &preDisconnectPin,
+		User:      UserRef{ID: "u1", Username: testUserAlice},
+	}, since)
+
+	// 7. Reconnect sync: own message sent during disconnect and pinned -> suppresses OnMessage, emits OnPin.
+	ownSyncID := "syncOwnPin1234567"
+	c.cache.markSent("send:" + ownSyncID)
+	c.processSyncedMessage(t.Context(), &Message{
+		ID:        ownSyncID,
+		RoomID:    testRoomID,
+		Text:      "my message pinned offline",
+		Timestamp: Timestamp{Time: since.Add(10 * time.Second)},
+		UpdatedAt: Timestamp{Time: since.Add(35 * time.Second)},
+		Pinned:    true,
+		PinnedAt:  &syncPinTS,
+		User:      UserRef{ID: "uMe", Username: "me"},
+	}, since)
+
+	if len(h.messages) != 0 {
+		t.Fatalf("expected 0 OnMessage events, got %+v", h.messages)
+	}
+
+	if len(h.edits) != 0 {
+		t.Fatalf("expected 0 OnEdit events, got %+v", h.edits)
+	}
+
+	if len(h.pins) != 6 {
+		t.Fatalf("expected 6 OnPin events, got %d: %+v", len(h.pins), h.pins)
+	}
+
+	wantIDs := []string{
+		"unseenPin12345678",
+		"unseenEdPin123456",
+		"stalePin123456789",
+		"unseenUnpin123456",
+		"syncOldPin1234567",
+		ownSyncID,
+	}
+	wantStates := []bool{true, true, false, false, true, true}
+
+	for i := range wantIDs {
+		if h.pins[i].ID != wantIDs[i] || h.pins[i].Pinned != wantStates[i] {
+			t.Fatalf("pin[%d]: got (%s, pinned=%v), want (%s, pinned=%v)",
+				i, h.pins[i].ID, h.pins[i].Pinned, wantIDs[i], wantStates[i])
+		}
+	}
+
+	// 8. Non-PinHandler callers remain safe and do not receive spurious OnMessage/OnEdit on pin updates.
+	cNoPin := newUnitClient(t, "https://chat.example.com", &noopHandler{})
+	cNoPin.processIncomingMessage(t.Context(), &Message{
+		ID:        "noopPin1234567890",
+		RoomID:    testRoomID,
+		Text:      "pinned for non-PinHandler",
+		Timestamp: Timestamp{Time: now.Add(-time.Hour)},
+		UpdatedAt: Timestamp{Time: now},
+		Pinned:    true,
+		PinnedAt:  &freshPinTS,
+		User:      UserRef{ID: "u1", Username: testUserAlice},
+	})
+}
+
+func TestPinAndUnpinSyncedPeerAndCombinedEdit(t *testing.T) {
+	h := &recordingHandler{}
+	c := newUnitClient(t, "https://chat.example.com", h)
+	since := time.Now().UTC().Truncate(time.Second).Add(-2 * time.Minute)
+
+	// 1. Peer message posted AND pinned during disconnect emits OnMessage followed by OnPin.
+	peerPinTS := Timestamp{Time: since.Add(25 * time.Second)}
+	c.processSyncedMessage(t.Context(), &Message{
+		ID:        "syncPeerPin123456",
+		RoomID:    testRoomID,
+		Text:      "peer posted and pinned offline",
+		Timestamp: Timestamp{Time: since.Add(10 * time.Second)},
+		UpdatedAt: Timestamp{Time: since.Add(30 * time.Second)},
+		Pinned:    true,
+		PinnedAt:  &peerPinTS,
+		PinnedBy:  &UserRef{ID: "u2", Username: testUserBob},
+		User:      UserRef{ID: "u1", Username: testUserAlice},
+	}, since)
+
+	// 2. Pre-disconnect old unseen message both edited AND pinned during disconnect emits OnEdit and OnPin.
+	editTS := Timestamp{Time: since.Add(40 * time.Second)}
+	pinTS := Timestamp{Time: since.Add(45 * time.Second)}
+	c.processSyncedMessage(t.Context(), &Message{
+		ID:        "syncOldEdPin12345",
+		RoomID:    testRoomID,
+		Text:      "edited and pinned offline",
+		Timestamp: Timestamp{Time: since.Add(-time.Hour)},
+		EditedAt:  &editTS,
+		Pinned:    true,
+		PinnedAt:  &pinTS,
+		UpdatedAt: Timestamp{Time: since.Add(50 * time.Second)},
+		User:      UserRef{ID: "u1", Username: testUserAlice},
+	}, since)
+
+	if len(h.messages) != 1 || h.messages[0].ID != "syncPeerPin123456" {
+		t.Fatalf("expected 1 OnMessage for syncPeerPin123456, got %+v", h.messages)
+	}
+
+	if len(h.edits) != 1 || h.edits[0].ID != "syncOldEdPin12345" {
+		t.Fatalf("expected 1 OnEdit for syncOldEdPin12345, got %+v", h.edits)
+	}
+
+	if len(h.pins) != 2 || h.pins[0].ID != "syncPeerPin123456" || !h.pins[0].Pinned ||
+		h.pins[1].ID != "syncOldEdPin12345" || !h.pins[1].Pinned {
+		t.Fatalf("expected 2 OnPin events for syncPeerPin123456 and syncOldEdPin12345, got %+v", h.pins)
+	}
 }

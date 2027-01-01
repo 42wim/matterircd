@@ -52,3 +52,10 @@ type UsersLoadedHandler interface {
 type UserUpdateHandler interface {
 	OnUserUpdate(user *User)
 }
+
+// PinHandler can optionally be implemented by a Handler to receive message pin
+// and unpin events. msg.Pinned is true when the message was pinned and false
+// when it was unpinned.
+type PinHandler interface {
+	OnPin(msg *Message)
+}

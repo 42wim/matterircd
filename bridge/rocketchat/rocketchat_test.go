@@ -3730,3 +3730,204 @@ func TestRocketChatHeavyReconnectUsesStaleRoomRefresh(t *testing.T) {
 	assert.Equal(t, afterFirstSubs, subsCalls.Load(), "expected fresh heavy reconnect to skip duplicate subscriptions.get")
 	assert.Equal(t, afterFirstRooms, roomsCalls.Load(), "expected fresh heavy reconnect to skip duplicate rooms.get")
 }
+
+var _ rocketchatclient.PinHandler = (*RocketChat)(nil)
+
+func TestRocketChatOnPinChannelAndUnicodeModes(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		toml         string
+		wantPinned   string
+		wantUnpinned string
+	}{
+		{
+			name:         "unicode enabled",
+			toml:         "[rocketchat]\nUnicode = true\nDisableShowOwnModified = true\n",
+			wantPinned:   " \x1d(📌pinned)\x1d",
+			wantUnpinned: " \x1d(📌unpinned)\x1d",
+		},
+		{
+			name:         "unicode disabled",
+			toml:         "[rocketchat]\nUnicode = false\nDisableShowOwnModified = true\n",
+			wantPinned:   " \x1d(pinned)\x1d",
+			wantUnpinned: " \x1d(unpinned)\x1d",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rootID := "pinRoot1234567890"
+			rc, evCh, _ := newTestBridge(t, tc.toml, func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/api/v1/chat.getMessage" && r.URL.Query().Get("msgId") == rootID {
+					writeJSON(t, w, map[string]any{
+						testFieldSuccess: true,
+						"message": map[string]any{
+							testFieldID:  rootID,
+							testFieldRID: testGenRoomID,
+							testFieldMsg: "root topic",
+							"ts":         testTS1,
+							"u":          map[string]any{testFieldID: testUserAliceID, testFieldUsername: testUserAlice},
+						},
+					})
+
+					return
+				}
+
+				historySearchHandler(t)(w, r)
+			})
+
+			origTS := time.Date(2026, 11, 16, 1, 0, 0, 0, time.UTC)
+			pinTS := origTS.Add(2 * time.Minute)
+			unpinTS := origTS.Add(5 * time.Minute)
+
+			// 1. Channel pin uses PinnedBy as sender, appends SuffixPinned, and stamps PinnedAt.
+			rc.OnPin(&rocketchatclient.Message{
+				ID:        "pinMsg12345678901",
+				RoomID:    testGenRoomID,
+				ThreadID:  rootID,
+				Text:      "release checklist",
+				Timestamp: rocketchatclient.Timestamp{Time: origTS},
+				UpdatedAt: rocketchatclient.Timestamp{Time: pinTS},
+				Pinned:    true,
+				PinnedAt:  &rocketchatclient.Timestamp{Time: pinTS},
+				PinnedBy:  &rocketchatclient.UserRef{ID: testUserAliceID, Username: testUserAlice},
+				User:      rocketchatclient.UserRef{ID: testUserMeID, Username: testUserMeNick},
+			})
+
+			ev := <-evCh
+
+			chEv, ok := ev.Data.(*bridge.ChannelMessageEvent)
+			if !ok {
+				t.Fatalf("expected ChannelMessageEvent, got %T", ev.Data)
+			}
+
+			assert.Equal(t, "post_edited", chEv.Event)
+			assert.Equal(t, testUserAlice, chEv.Sender.Nick)
+			assert.Equal(t, rootID, chEv.ParentID)
+			assert.Equal(t, "release checklist (re @alice: root topic)"+tc.wantPinned, chEv.Text)
+			assert.Equal(t, pinTS.UnixMilli(), chEv.CreateAt)
+
+			// 2. Unpin with nil PinnedBy falls back to msg.User (even when self with DisableShowOwnModified=true)
+			// and uses UpdatedAt as CreateAt.
+			rc.OnPin(&rocketchatclient.Message{
+				ID:        "pinMsg12345678901",
+				RoomID:    testGenRoomID,
+				Text:      "release checklist",
+				Timestamp: rocketchatclient.Timestamp{Time: origTS},
+				UpdatedAt: rocketchatclient.Timestamp{Time: unpinTS},
+				Pinned:    false,
+				User:      rocketchatclient.UserRef{ID: testUserMeID, Username: testUserMeNick},
+			})
+
+			ev = <-evCh
+
+			chEv, ok = ev.Data.(*bridge.ChannelMessageEvent)
+			if !ok {
+				t.Fatalf("expected ChannelMessageEvent, got %T", ev.Data)
+			}
+
+			assert.Equal(t, "post_edited", chEv.Event)
+			assert.Equal(t, testUserMeNick, chEv.Sender.Nick)
+			assert.Equal(t, "release checklist"+tc.wantUnpinned, chEv.Text)
+			assert.Equal(t, unpinTS.UnixMilli(), chEv.CreateAt)
+
+			// 3. /me action pin places suffix inside CTCP ACTION envelope.
+			rc.OnPin(&rocketchatclient.Message{
+				ID:        "pinAction12345678",
+				RoomID:    testGenRoomID,
+				Type:      "me",
+				Text:      "waves",
+				Timestamp: rocketchatclient.Timestamp{Time: origTS},
+				UpdatedAt: rocketchatclient.Timestamp{Time: pinTS},
+				Pinned:    true,
+				PinnedAt:  &rocketchatclient.Timestamp{Time: pinTS},
+				PinnedBy:  &rocketchatclient.UserRef{ID: testUserAliceID, Username: testUserAlice},
+				User:      rocketchatclient.UserRef{ID: testUserAliceID, Username: testUserAlice},
+			})
+
+			ev = <-evCh
+
+			chEv, ok = ev.Data.(*bridge.ChannelMessageEvent)
+			if !ok {
+				t.Fatalf("expected ChannelMessageEvent, got %T", ev.Data)
+			}
+
+			assert.Equal(t, "\x01ACTION waves"+tc.wantPinned+"\x01", chEv.Text)
+		})
+	}
+}
+
+func TestRocketChatOnPinDMEdgeCasesAndGuards(t *testing.T) {
+	rc, evCh, _ := newTestBridge(t, "[rocketchat]\nUnicode = true\n", historySearchHandler(t))
+
+	pinTS := time.Date(2026, 11, 16, 1, 5, 0, 0, time.UTC)
+
+	// 1. DM pin emits DirectMessageEvent with peer as sender and me as receiver.
+	rc.OnPin(&rocketchatclient.Message{
+		ID:        "dmPin123456789012",
+		RoomID:    testDMRoomID,
+		Text:      "meet at 3pm",
+		Pinned:    true,
+		PinnedAt:  &rocketchatclient.Timestamp{Time: pinTS},
+		PinnedBy:  &rocketchatclient.UserRef{ID: testUserAliceID, Username: testUserAlice},
+		User:      rocketchatclient.UserRef{ID: testUserMeID, Username: testUserMeNick},
+		UpdatedAt: rocketchatclient.Timestamp{Time: pinTS},
+	})
+
+	ev := <-evCh
+
+	dmEv, ok := ev.Data.(*bridge.DirectMessageEvent)
+	if !ok {
+		t.Fatalf("expected DirectMessageEvent, got %T", ev.Data)
+	}
+
+	assert.Equal(t, "post_edited", dmEv.Event)
+	assert.Equal(t, testUserAlice, dmEv.Sender.Nick)
+	assert.True(t, dmEv.Receiver.Me)
+	assert.Equal(t, "meet at 3pm \x1d(📌pinned)\x1d", dmEv.Text)
+	assert.Equal(t, pinTS.UnixMilli(), dmEv.CreateAt)
+
+	// 2. File-only pinned message falls back to file name.
+	rc.OnPin(&rocketchatclient.Message{
+		ID:        "filePin1234567890",
+		RoomID:    testGenRoomID,
+		Pinned:    true,
+		PinnedAt:  &rocketchatclient.Timestamp{Time: pinTS},
+		PinnedBy:  &rocketchatclient.UserRef{ID: testUserAliceID, Username: testUserAlice},
+		User:      rocketchatclient.UserRef{ID: testUserAliceID, Username: testUserAlice},
+		File:      &rocketchatclient.File{ID: "f1", Name: testReportPDF},
+		UpdatedAt: rocketchatclient.Timestamp{Time: pinTS},
+	})
+
+	ev = <-evCh
+
+	chEv, ok := ev.Data.(*bridge.ChannelMessageEvent)
+	if !ok {
+		t.Fatalf("expected ChannelMessageEvent, got %T", ev.Data)
+	}
+
+	assert.Equal(t, testReportPDF+" \x1d(📌pinned)\x1d", chEv.Text)
+
+	// 3. Empty message with zero timestamps emits trimmed suffix and CreateAt == 0.
+	rc.OnPin(&rocketchatclient.Message{
+		ID:     "emptyPin123456789",
+		RoomID: testGenRoomID,
+		Pinned: true,
+		User:   rocketchatclient.UserRef{ID: testUserAliceID, Username: testUserAlice},
+	})
+
+	ev = <-evCh
+
+	chEv, ok = ev.Data.(*bridge.ChannelMessageEvent)
+	if !ok {
+		t.Fatalf("expected ChannelMessageEvent, got %T", ev.Data)
+	}
+
+	assert.Equal(t, "\x1d(📌pinned)\x1d", chEv.Text)
+	assert.Zero(t, chEv.CreateAt)
+
+	// 4. Guards: nil message, empty RoomID, and not-ready bridge are ignored safely.
+	rc.OnPin(nil)
+	rc.OnPin(&rocketchatclient.Message{ID: "noRoom12345678901", Pinned: true})
+	rc.ready.Store(false)
+	rc.OnPin(&rocketchatclient.Message{ID: "notReady123456789", RoomID: testGenRoomID, Text: "ignored", Pinned: true})
+	assert.Empty(t, evCh)
+}

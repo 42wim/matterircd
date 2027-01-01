@@ -14,7 +14,7 @@ require (
 	github.com/matterbridge/matrixclient v0.0.0-20261231191712-74f956e4f66e
 	github.com/matterbridge/matterclient v0.0.0-20270101041726-31f38c662039
 	github.com/matterbridge/msteamsclient v0.0.0-20270101050130-880a66e1064c
-	github.com/matterbridge/rocketchatclient v0.0.0-20270101045652-bca08ff7aa23
+	github.com/matterbridge/rocketchatclient v0.0.0-20270101092756-8e082be64449
 	github.com/matterbridge/signalclient v0.0.0-20261231191701-3c2b1de39f4d
 	github.com/matterbridge/slackclient v0.0.0-20270101041644-c5cdd663513a
 	github.com/matterbridge/whatsappclient v0.0.0-20261231191659-015cc4d5a827

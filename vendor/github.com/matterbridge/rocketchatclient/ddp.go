@@ -1971,6 +1971,20 @@ func (c *Client) emitUserUpdate(u *User) {
 	}
 }
 
+func (c *Client) emitPin(ctx context.Context, msg *Message) {
+	if c.handler == nil || msg == nil {
+		return
+	}
+
+	ph, ok := c.handler.(PinHandler)
+	if !ok {
+		return
+	}
+
+	c.prefetchThreadParent(ctx, msg.ThreadID)
+	ph.OnPin(msg)
+}
+
 func (c *Client) emitRoomRemove(roomID string) {
 	if c.handler == nil || roomID == "" {
 		return
@@ -2618,23 +2632,29 @@ func (c *Client) deliverSyncedUnseenMessage(ctx context.Context, msg *Message, s
 	c.cache.seedReactions(msg.ID, msg.Reactions)
 
 	if !isOld {
-		if c.cache.consumeSent("send:" + msg.ID) {
-			return
+		if !c.cache.consumeSent("send:" + msg.ID) {
+			c.prefetchThreadParent(ctx, msg.ThreadID)
+			c.handler.OnMessage(msg)
 		}
 
-		c.prefetchThreadParent(ctx, msg.ThreadID)
-		c.handler.OnMessage(msg)
+		if msg.Pinned && msg.PinnedAt != nil && !msg.PinnedAt.Time.IsZero() && !msg.PinnedAt.Time.Before(since) {
+			c.emitPin(ctx, msg)
+		}
 
 		return
 	}
 
 	editedSince := msg.EditedAt != nil && !msg.EditedAt.Time.IsZero() && !msg.EditedAt.Time.Before(since)
-	if !editedSince || c.cache.consumeSent("edit:"+msg.ID+"\x00"+msg.Text) {
-		return
+	pinnedSince := msg.PinnedAt != nil && !msg.PinnedAt.Time.IsZero() && !msg.PinnedAt.Time.Before(since)
+
+	if editedSince && !c.cache.consumeSent("edit:"+msg.ID+"\x00"+msg.Text) {
+		c.prefetchThreadParent(ctx, msg.ThreadID)
+		c.handler.OnEdit(msg)
 	}
 
-	c.prefetchThreadParent(ctx, msg.ThreadID)
-	c.handler.OnEdit(msg)
+	if pinnedSince {
+		c.emitPin(ctx, msg)
+	}
 }
 
 func (c *Client) processIncomingMessage(ctx context.Context, msg *Message) {
@@ -2667,6 +2687,8 @@ func (c *Client) processIncomingMessage(ctx context.Context, msg *Message) {
 func (c *Client) handleSeenMessageUpdate(ctx context.Context, msg *Message, prevMeta seenMessageMeta) {
 	c.emitReactionEvents(c.cache.diffReactions(msg.RoomID, msg.ID, msg.Reactions))
 
+	pinChanged := msg.Pinned != prevMeta.pinned
+
 	isEdit := msg.EditedAt != nil && !msg.EditedAt.Time.IsZero()
 
 	var editTS int64
@@ -2674,16 +2696,16 @@ func (c *Client) handleSeenMessageUpdate(ctx context.Context, msg *Message, prev
 		editTS = msg.EditedAt.Time.UnixNano()
 	}
 
-	if !isEdit || (editTS == prevMeta.editedAt && msg.Text == prevMeta.text) {
-		return
+	editChanged := isEdit && (editTS != prevMeta.editedAt || msg.Text != prevMeta.text)
+
+	if editChanged && !c.cache.consumeSent("edit:"+msg.ID+"\x00"+msg.Text) {
+		c.prefetchThreadParent(ctx, msg.ThreadID)
+		c.handler.OnEdit(msg)
 	}
 
-	if c.cache.consumeSent("edit:" + msg.ID + "\x00" + msg.Text) {
-		return
+	if pinChanged {
+		c.emitPin(ctx, msg)
 	}
-
-	c.prefetchThreadParent(ctx, msg.ThreadID)
-	c.handler.OnEdit(msg)
 }
 
 func (c *Client) recordMessageActivity(msg *Message) {
@@ -2697,6 +2719,10 @@ func (c *Client) recordMessageActivity(msg *Message) {
 
 	if msg.EditedAt != nil && !msg.EditedAt.Time.IsZero() && msg.EditedBy != nil && msg.EditedBy.ID != "" {
 		c.cache.recordUserActivity(msg.EditedBy.ID, msg.EditedAt.Time.UnixMilli())
+	}
+
+	if msg.PinnedAt != nil && !msg.PinnedAt.Time.IsZero() && msg.PinnedBy != nil && msg.PinnedBy.ID != "" {
+		c.cache.recordUserActivity(msg.PinnedBy.ID, msg.PinnedAt.Time.UnixMilli())
 	}
 }
 
@@ -2762,6 +2788,10 @@ func (c *Client) handleSystemMessage(ctx context.Context, msg *Message) {
 		if room, ok := c.cache.updateRoomName(msg.RoomID, msg.Text); ok && c.handler != nil {
 			c.handler.OnRoomChange(room)
 		}
+	case "message_pinned":
+		// Pin/unpin transitions are emitted from the updated target message's
+		// pinned/pinnedAt/pinnedBy fields so both pin and unpin work even when
+		// server settings hide message_pinned system notices and without duplicates.
 	}
 }
 
@@ -2807,7 +2837,7 @@ func hasAnyReaction(reactions map[string]ReactionSet) bool {
 }
 
 func isStaleUnseenMessageUpdate(msg *Message) bool {
-	if msg.ThreadCount > 0 || hasAnyReaction(msg.Reactions) {
+	if msg.ThreadCount > 0 || msg.Pinned || hasAnyReaction(msg.Reactions) {
 		return true
 	}
 
@@ -2823,10 +2853,29 @@ func isStaleUnseenEdit(msg *Message) bool {
 		msg.UpdatedAt.Time.Sub(msg.EditedAt.Time) > unseenUpdateSkew
 }
 
+func isFreshUnseenPinChange(msg *Message) bool {
+	if msg.PinnedAt == nil || msg.PinnedAt.Time.IsZero() || msg.UpdatedAt.Time.IsZero() {
+		return false
+	}
+
+	delta := msg.UpdatedAt.Time.Sub(msg.PinnedAt.Time)
+
+	return delta >= -unseenUpdateSkew && delta <= unseenUpdateSkew
+}
+
 func (c *Client) handleUnseenStreamMessage(ctx context.Context, msg *Message, isEdit bool) {
 	c.cache.seedReactions(msg.ID, msg.Reactions)
 
+	freshPin := isFreshUnseenPinChange(msg)
+
 	if !isEdit {
+		if freshPin {
+			c.cache.consumeSent("send:" + msg.ID)
+			c.emitPin(ctx, msg)
+
+			return
+		}
+
 		if c.cache.consumeSent("send:" + msg.ID) {
 			return
 		}
@@ -2841,16 +2890,14 @@ func (c *Client) handleUnseenStreamMessage(ctx context.Context, msg *Message, is
 		return
 	}
 
-	if c.cache.consumeSent("edit:" + msg.ID + "\x00" + msg.Text) {
-		return
+	if !isStaleUnseenEdit(msg) && !c.cache.consumeSent("edit:"+msg.ID+"\x00"+msg.Text) {
+		c.prefetchThreadParent(ctx, msg.ThreadID)
+		c.handler.OnEdit(msg)
 	}
 
-	if isStaleUnseenEdit(msg) {
-		return
+	if freshPin {
+		c.emitPin(ctx, msg)
 	}
-
-	c.prefetchThreadParent(ctx, msg.ThreadID)
-	c.handler.OnEdit(msg)
 }
 
 func (c *Client) prefetchThreadParent(ctx context.Context, threadID string) {
