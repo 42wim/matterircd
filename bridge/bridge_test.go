@@ -2,6 +2,8 @@ package bridge
 
 import (
 	"bytes"
+	"errors"
+	"fmt"
 	"testing"
 
 	"github.com/42wim/matterircd/config"
@@ -53,4 +55,29 @@ func TestApplyClientLogLevels(t *testing.T) {
 	clientLvl, apiLvl := ResolveClientLogLevels(nil, "testclient", nil, nil)
 	assert.Equal(t, "info", clientLvl)
 	assert.Equal(t, "error", apiLvl)
+}
+
+func TestWrapRoutineReconnect(t *testing.T) {
+	inner := errors.New("goodbye detected")
+	wrapped := WrapRoutineReconnect(inner)
+
+	if !errors.Is(wrapped, ErrRoutineReconnect) || !errors.Is(wrapped, inner) {
+		t.Fatalf("expected wrapped error matching ErrRoutineReconnect and inner, got %v", wrapped)
+	}
+
+	assert.Equal(t, "goodbye detected", wrapped.Error())
+
+	// Wrapping an already-tagged error is idempotent.
+	assert.Equal(t, wrapped, WrapRoutineReconnect(wrapped))
+
+	alreadyWrapped := fmt.Errorf("%w: extra", ErrRoutineReconnect)
+	assert.Equal(t, alreadyWrapped, WrapRoutineReconnect(alreadyWrapped))
+
+	// Nil wraps cleanly with default ErrRoutineReconnect message.
+	nilWrapped := WrapRoutineReconnect(nil)
+	if !errors.Is(nilWrapped, ErrRoutineReconnect) {
+		t.Fatalf("expected nilWrapped to match ErrRoutineReconnect, got %v", nilWrapped)
+	}
+
+	assert.Equal(t, ErrRoutineReconnect.Error(), nilWrapped.Error())
 }

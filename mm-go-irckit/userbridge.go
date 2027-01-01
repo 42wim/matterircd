@@ -133,6 +133,7 @@ type UserBridge struct {
 	disconnectedAt         time.Time
 	prevSessionUptime      time.Duration
 	disconnectPending      bool
+	disconnectRoutine      bool
 	disconnectTimer        *time.Timer
 	disconnectTimerGen     uint64
 	graceSyncPending       bool
@@ -7994,13 +7995,14 @@ func (u *User) handleBridgeWsErrorFor(protocol string, err error) {
 		return
 	}
 
+	routine := errors.Is(err, bridge.ErrRoutineReconnect)
 	if err != nil {
-		u.handleBridgeDisconnect(protocol, err.Error())
+		u.handleBridgeDisconnect(protocol, err.Error(), routine)
 
 		return
 	}
 
-	u.handleBridgeDisconnect(protocol, "")
+	u.handleBridgeDisconnect(protocol, "", false)
 }
 
 func formatSessionDuration(d time.Duration) string {
@@ -8122,6 +8124,33 @@ func (u *User) disconnectNoticeGrace(protocol string) time.Duration {
 	return defaultDisconnectNoticeGrace
 }
 
+// hideReconnectNotice reports whether a reconnect within DisconnectNoticeGrace
+// stays silent in IRC. Client-classified routine socket recycles are hidden by
+// default; unexpected brief disconnects stay visible unless HideBriefReconnects
+// is enabled.
+func (u *User) hideReconnectNotice(withinGrace, routine bool) bool {
+	if !withinGrace {
+		return false
+	}
+
+	if routine {
+		return true
+	}
+
+	br := u.currentBridge()
+	if br == nil {
+		return false
+	}
+
+	if br.Protocol() == serviceMastodon {
+		return u.cfg != nil && u.cfg.Mastodon().HideBriefReconnects
+	}
+
+	cfg := u.sharedCfgFor(br)
+
+	return cfg != nil && cfg.HideBriefReconnects
+}
+
 func (u *User) cancelDisconnectTimerLocked() {
 	u.disconnectTimerGen++
 	u.disconnectPending = false
@@ -8145,6 +8174,7 @@ func (u *User) resetConnTracking(now time.Time) {
 	u.connectedSince = now
 	u.disconnectedAt = time.Time{}
 	u.prevSessionUptime = 0
+	u.disconnectRoutine = false
 	u.graceSyncPending = false
 	u.reconnectEventConsumed = false
 	u.connMu.Unlock()
@@ -8189,7 +8219,7 @@ func (u *User) fireDisconnectNotice(gen uint64, protocol, noticeMsg string) {
 	u.sendServerNotice(noticeMsg, protocol)
 }
 
-func (u *User) handleBridgeDisconnect(protocol, reason string) {
+func (u *User) handleBridgeDisconnect(protocol, reason string, routine bool) {
 	if u.isSessionStopped() {
 		return
 	}
@@ -8199,6 +8229,10 @@ func (u *User) handleBridgeDisconnect(protocol, reason string) {
 
 	u.connMu.Lock()
 	if !u.connState.CompareAndSwap(connStateConnected, connStateDisconnected) {
+		if !routine {
+			u.disconnectRoutine = false
+		}
+
 		u.connMu.Unlock()
 
 		return
@@ -8213,6 +8247,7 @@ func (u *User) handleBridgeDisconnect(protocol, reason string) {
 
 	u.disconnectedAt = now
 	u.prevSessionUptime = uptime
+	u.disconnectRoutine = routine
 	u.graceSyncPending = false
 	u.reconnectEventConsumed = false
 	u.cancelDisconnectTimerLocked()
@@ -8275,6 +8310,7 @@ func (u *User) handleBridgeAuthExpired(protocol, reason string) {
 	u.cancelDisconnectTimerLocked()
 	u.disconnectedAt = time.Time{}
 	u.prevSessionUptime = 0
+	u.disconnectRoutine = false
 	u.graceSyncPending = false
 	u.reconnectEventConsumed = false
 	u.connMu.Unlock()
@@ -8319,6 +8355,7 @@ func (u *User) handleBridgeReconnectEvent() {
 
 func (u *User) completeBridgeReconnect(fromSync, fromEvent bool) (bool, bool, bool) {
 	protoName := u.protocolServerName()
+	grace := u.disconnectNoticeGrace("")
 
 	u.connMu.Lock()
 
@@ -8342,15 +8379,21 @@ func (u *User) completeBridgeReconnect(fromSync, fromEvent bool) (bool, bool, bo
 	}
 
 	now := time.Now().Round(0)
-	withinGrace := u.disconnectPending
 	prevUptime := u.prevSessionUptime
+	routine := u.disconnectRoutine
 
 	var downtime time.Duration
 	if !u.disconnectedAt.IsZero() {
 		downtime = now.Sub(u.disconnectedAt)
 	}
 
+	// The grace timer uses the monotonic clock and pauses during system suspend,
+	// so also check wall-clock downtime against DisconnectNoticeGrace to keep
+	// long post-suspend outages visible across reconnect, status, and sync notices.
+	withinGrace := u.disconnectPending && grace > 0 && downtime < grace
+
 	u.cancelDisconnectTimerLocked()
+	u.disconnectRoutine = false
 	u.connectedSince = now
 	u.disconnectedAt = time.Time{}
 	u.prevSessionUptime = 0
@@ -8358,8 +8401,17 @@ func (u *User) completeBridgeReconnect(fromSync, fromEvent bool) (bool, bool, bo
 	u.reconnectEventConsumed = fromSync
 	u.connMu.Unlock()
 
-	u.recordBridgeReconnect(now, downtime)
-	u.sendServerNotice(formatReconnectNotice(protoName, prevUptime, downtime))
+	recordedRoutine := routine && (grace <= 0 || withinGrace)
+	u.recordBridgeReconnect(now, downtime, recordedRoutine)
+
+	noticeMsg := formatReconnectNotice(protoName, prevUptime, downtime)
+
+	if u.hideReconnectNotice(withinGrace, routine) {
+		logger.Debugf("%s (IRC notice hidden)", noticeMsg)
+	} else {
+		u.sendServerNotice(noticeMsg)
+	}
+
 	u.refreshOwnStatus(u.sessionContext(), !withinGrace)
 
 	return true, withinGrace, false

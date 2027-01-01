@@ -372,6 +372,8 @@ type SharedConfig struct {
 	DisconnectNoticeGrace     time.Duration
 	DefaultDMOfflineThreshold time.Duration
 
+	HideBriefReconnects bool
+
 	HideReplies      bool
 	ShortenRepliesTo int
 
@@ -513,6 +515,7 @@ type MastodonConfig struct {
 	DefaultServer         string
 	SkipTLSVerify         bool
 	DisconnectNoticeGrace time.Duration
+	HideBriefReconnects   bool
 
 	ClientID     string
 	ClientSecret string
@@ -736,6 +739,8 @@ func (c *Config) buildSharedConfig(section string) SharedConfig {
 		HeavySyncThreshold:        c.getDuration(k("HeavySyncThreshold")),
 		DisconnectNoticeGrace:     c.getDuration(k("DisconnectNoticeGrace")),
 		DefaultDMOfflineThreshold: c.getDuration(k("DefaultDMOfflineThreshold")),
+
+		HideBriefReconnects: c.v.GetBool(k("HideBriefReconnects")),
 
 		HideReplies:      c.v.GetBool(k("HideReplies")),
 		ShortenRepliesTo: c.getInt(k("ShortenRepliesTo")),
@@ -1165,6 +1170,7 @@ func (c *Config) buildRuntimeCfg() *RuntimeConfig {
 			DefaultServer:         mdDefaultServer,
 			SkipTLSVerify:         c.v.GetBool("mastodon.SkipTLSVerify"),
 			DisconnectNoticeGrace: c.getDuration(c.key(sectionMastodon, "DisconnectNoticeGrace")),
+			HideBriefReconnects:   c.v.GetBool(c.key(sectionMastodon, "HideBriefReconnects")),
 
 			ClientID:     c.v.GetString("mastodon.clientid"),
 			ClientSecret: c.v.GetString("mastodon.clientsecret"),

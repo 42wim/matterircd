@@ -118,7 +118,8 @@ func TestProfilingStatsCountersAndLiveSnapshot(t *testing.T) {
 	u.recordUsersLoadDuration(br, 2100*time.Millisecond)
 
 	reconnAt := time.Now().Truncate(time.Second)
-	u.recordBridgeReconnect(reconnAt, 13*time.Second)
+	u.recordBridgeReconnect(reconnAt, 13*time.Second, false)
+	u.recordBridgeReconnect(reconnAt, 500*time.Millisecond, true)
 	RecordProfilingScrape()
 
 	snap := CollectProfilingSnapshot()
@@ -170,9 +171,10 @@ func TestProfilingStatsCountersAndLiveSnapshot(t *testing.T) {
 	assert.Equal(t, int64(2), mm.IRCLinesSent)
 	assert.Equal(t, int64(2), mm.IRCCommandsIn)
 	assert.Equal(t, int64(1), mm.IRCPrivmsgsIn)
-	assert.Equal(t, int64(1), mm.Reconnects)
-	assert.Equal(t, int64(13000), mm.ReconnectDownMs)
-	assert.Equal(t, int64(13000), mm.LastReconnectDownMs)
+	assert.Equal(t, int64(2), mm.Reconnects)
+	assert.Equal(t, int64(1), mm.RoutineReconnects)
+	assert.Equal(t, int64(13500), mm.ReconnectDownMs)
+	assert.Equal(t, int64(500), mm.LastReconnectDownMs)
 
 	if mm.LastReconnect == nil {
 		t.Fatal("expected LastReconnect to be set")
@@ -579,6 +581,15 @@ func TestFormatProfilingSummaryReconnectContextAPIAndPprof(t *testing.T) {
 		LastSync:            &SyncStatsSnapshot{SyncMs: 5000},
 	}
 	assert.Equal(t, " reconn=+1 (down=4s)", formatReconnectDelta(legacyPrev, legacyCur, 1))
+
+	routineCur := BridgeStatsSnapshot{
+		Sessions:            1,
+		Reconnects:          2,
+		RoutineReconnects:   1,
+		ReconnectDownMs:     4500,
+		LastReconnectDownMs: 500,
+	}
+	assert.Equal(t, " reconn=+2 (routine=1, down=4.5s)", formatReconnectDelta(BridgeStatsSnapshot{Sessions: 1}, routineCur, 2))
 }
 
 func TestProfilingStatsConcurrentDetachAndCollectMonotonicAPI(t *testing.T) {
@@ -630,7 +641,7 @@ func TestProfilingStatsConcurrentDetachAndCollectMonotonicAPI(t *testing.T) {
 		u.eventLoopMutex.Unlock()
 
 		br.setAPIStats(bridge.APIStats{Calls: 5, TotalMs: 250})
-		u.recordBridgeReconnect(time.Now(), 2*time.Second)
+		u.recordBridgeReconnect(time.Now(), 2*time.Second, false)
 		RecordProfilingScrape()
 
 		// Intentionally unregister directly without prior setBridgeLocked(nil)

@@ -6558,6 +6558,268 @@ func TestDisconnectGraceWindowShortReconnectAndSyncNotices(t *testing.T) {
 	})
 }
 
+func TestHideBriefReconnects(t *testing.T) {
+	t.Parallel()
+
+	newBridge := func(protocol string) *refreshableTestBridge {
+		return &refreshableTestBridge{
+			replayTestBridge: &replayTestBridge{
+				protocol: protocol,
+				channels: []*bridge.ChannelInfo{
+					{ID: "ch1", Name: "general", LastPostAt: time.Now().UnixMilli()},
+				},
+			},
+			initialStatus: statusOnline,
+		}
+	}
+
+	t.Run("reconnect within grace is silent", func(t *testing.T) {
+		for _, protocol := range []string{serviceSlack, serviceMastodon} {
+			u, rc, gen, wg := setupGraceReconnectUser(t, "[bridge]\nDisconnectNoticeGrace = \"1m\"\nHideBriefReconnects = true\n", newBridge(protocol))
+
+			u.handleBridgeWsErrorFor(protocol, errors.New("EOF"))
+			u.addUsersToChannelsFor(gen)
+			wg.Wait()
+
+			assert.Equal(t, connStateConnected, u.connState.Load(), "protocol=%s", protocol)
+			assert.NotContains(t, rc.take(), " NOTICE ", "protocol=%s", protocol)
+		}
+
+		// ReconnectEvent path (Rocket.Chat / Matrix) is also silent within grace.
+		u, rc, _, _ := setupGraceReconnectUser(t, "[rocketchat]\nDisconnectNoticeGrace = \"1m\"\nHideBriefReconnects = true\n", newBridge(serviceRocketChat))
+
+		u.handleBridgeWsErrorFor(serviceRocketChat, errors.New("ddp read eof"))
+		u.dispatchEvent(&bridge.Event{Type: "reconnect", Data: &bridge.ReconnectEvent{}})
+
+		assert.Equal(t, connStateConnected, u.connState.Load())
+		assert.NotContains(t, rc.take(), " NOTICE ")
+	})
+
+	t.Run("replayed messages are still announced", func(t *testing.T) {
+		now := time.Now()
+		br := newBridge(serviceSlack)
+		br.getReplayEvents = func(_ context.Context, channelID string, _ int64) []*bridge.Event {
+			return []*bridge.Event{{
+				Type: "channel_message",
+				Data: &bridge.ChannelMessageEvent{
+					ChannelID: channelID,
+					Text:      "missed during blip",
+					Sender:    &bridge.UserInfo{Nick: "alice", User: "u-alice"},
+					CreateAt:  now.UnixMilli(),
+				},
+			}}
+		}
+		u, rc, gen, wg := setupGraceReconnectUser(t, "[slack]\nDisconnectNoticeGrace = \"1m\"\nHideBriefReconnects = true\n", br)
+
+		u.handleBridgeWsErrorFor(serviceSlack, errors.New("EOF"))
+		u.addUsersToChannelsFor(gen)
+		wg.Wait()
+
+		out := rc.take()
+		assert.NotContains(t, out, "Reconnected to")
+		assert.Contains(t, out, "1 msgs replayed")
+		assert.Contains(t, out, "missed during blip")
+	})
+
+	t.Run("reconnect after a shown disconnect is announced", func(t *testing.T) {
+		u, rc, _, _ := setupGraceReconnectUser(t, "[slack]\nDisconnectNoticeGrace = \"0s\"\nHideBriefReconnects = true\n", newBridge(serviceSlack))
+
+		u.handleBridgeWsErrorFor(serviceSlack, errors.New("EOF"))
+		assert.Contains(t, rc.take(), "Disconnected from")
+
+		u.handleBridgeReconnect()
+		assert.Contains(t, rc.take(), "Reconnected to")
+	})
+
+	t.Run("long downtime is announced even if suspend kept the grace timer pending", func(t *testing.T) {
+		u, rc, gen, wg := setupGraceReconnectUser(t, "[slack]\nDisconnectNoticeGrace = \"1m\"\nHideBriefReconnects = true\n", newBridge(serviceSlack))
+
+		u.handleBridgeWsErrorFor(serviceSlack, errors.New("EOF"))
+		u.connMu.Lock()
+		u.disconnectedAt = u.disconnectedAt.Add(-time.Hour)
+		u.connMu.Unlock()
+
+		u.addUsersToChannelsFor(gen)
+		wg.Wait()
+
+		out := rc.take()
+		assert.Contains(t, out, "down 1h)")
+		assert.Contains(t, out, "Remote status:")
+		assert.Contains(t, out, "starting channel synchronization")
+	})
+
+	t.Run("reloading grace to 0s with backward clock step still announces reconnect", func(t *testing.T) {
+		cfgPath := filepath.Join(t.TempDir(), "matterircd.toml")
+
+		err := os.WriteFile(cfgPath, []byte("[slack]\nDisconnectNoticeGrace = \"1m\"\nHideBriefReconnects = true\n"), 0o600)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		cfg, err := config.Load(cfgPath, pflag.NewFlagSet("test", pflag.ContinueOnError))
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		br := newBridge(serviceSlack)
+		u, rc, _, _ := setupGraceReconnectUser(t, "", br)
+		u.cfg = cfg
+		br.cfg = cfg
+
+		u.handleBridgeWsErrorFor(serviceSlack, errors.New("EOF"))
+
+		u.connMu.Lock()
+		u.disconnectedAt = time.Now().Round(0).Add(5 * time.Second)
+		u.connMu.Unlock()
+
+		err = os.WriteFile(cfgPath, []byte("[slack]\nDisconnectNoticeGrace = \"0s\"\nHideBriefReconnects = true\n"), 0o600)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		err = cfg.Reload()
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		u.handleBridgeReconnect()
+		assert.Contains(t, rc.take(), "Reconnected to Slack")
+	})
+}
+
+func TestRoutineReconnectNotices(t *testing.T) {
+	newBridge := func(protocol string) *refreshableTestBridge {
+		return &refreshableTestBridge{
+			replayTestBridge: &replayTestBridge{
+				protocol: protocol,
+				channels: []*bridge.ChannelInfo{
+					{ID: "ch1", Name: "general", LastPostAt: time.Now().UnixMilli()},
+				},
+			},
+			initialStatus: statusOnline,
+		}
+	}
+
+	t.Run("routine recycle within grace is silent by default and increments profstats", func(t *testing.T) {
+		resetProfilingStats()
+		t.Cleanup(resetProfilingStats)
+
+		u, rc, gen, wg := setupGraceReconnectUser(t, "[slack]\nDisconnectNoticeGrace = \"1m\"\n", newBridge(serviceSlack))
+		registerProfSession(u)
+		t.Cleanup(func() { unregisterProfSession(u) })
+
+		u.handleBridgeWsErrorFor(serviceSlack, bridge.WrapRoutineReconnect(errors.New("goodbye detected")))
+		u.addUsersToChannelsFor(gen)
+		wg.Wait()
+
+		assert.Equal(t, connStateConnected, u.connState.Load())
+		assert.NotContains(t, rc.take(), " NOTICE ")
+
+		snap := CollectProfilingSnapshot()
+		assert.Equal(t, int64(1), snap.Bridges[serviceSlack].Reconnects)
+		assert.Equal(t, int64(1), snap.Bridges[serviceSlack].RoutineReconnects)
+	})
+
+	t.Run("routine ReconnectEvent within grace is silent by default while unexpected error stays visible", func(t *testing.T) {
+		u, rc, _, _ := setupGraceReconnectUser(t, "[rocketchat]\nDisconnectNoticeGrace = \"1m\"\n", newBridge(serviceRocketChat))
+
+		u.handleBridgeWsErrorFor(serviceRocketChat, bridge.WrapRoutineReconnect(errors.New("close 1001")))
+		u.dispatchEvent(&bridge.Event{Type: "reconnect", Data: &bridge.ReconnectEvent{}})
+		assert.NotContains(t, rc.take(), " NOTICE ")
+
+		// Unexpected brief disconnect stays visible when HideBriefReconnects is false.
+		u.handleBridgeWsErrorFor(serviceRocketChat, errors.New("EOF"))
+		u.dispatchEvent(&bridge.Event{Type: "reconnect", Data: &bridge.ReconnectEvent{}})
+		assert.Contains(t, rc.take(), "Reconnected to Rocket.Chat")
+	})
+
+	t.Run("routine recycle with replayed messages still announces replay", func(t *testing.T) {
+		now := time.Now()
+		br := newBridge(serviceSlack)
+		br.getReplayEvents = func(_ context.Context, channelID string, _ int64) []*bridge.Event {
+			return []*bridge.Event{{
+				Type: "channel_message",
+				Data: &bridge.ChannelMessageEvent{
+					ChannelID: channelID,
+					Text:      "sent during goodbye",
+					Sender:    &bridge.UserInfo{Nick: "alice", User: "u-alice"},
+					CreateAt:  now.UnixMilli(),
+				},
+			}}
+		}
+		u, rc, gen, wg := setupGraceReconnectUser(t, "[slack]\nDisconnectNoticeGrace = \"1m\"\n", br)
+
+		u.handleBridgeWsErrorFor(serviceSlack, bridge.WrapRoutineReconnect(errors.New("goodbye detected")))
+		u.addUsersToChannelsFor(gen)
+		wg.Wait()
+
+		out := rc.take()
+		assert.NotContains(t, out, "Reconnected to")
+		assert.Contains(t, out, "1 msgs replayed")
+		assert.Contains(t, out, "sent during goodbye")
+	})
+
+	t.Run("trailing non-routine error during redial demotes routine recycle", func(t *testing.T) {
+		u, rc, gen, wg := setupGraceReconnectUser(t, "[slack]\nDisconnectNoticeGrace = \"1m\"\n", newBridge(serviceSlack))
+
+		u.handleBridgeWsErrorFor(serviceSlack, bridge.WrapRoutineReconnect(errors.New("goodbye detected")))
+		// Redial attempt fails with a real transport error before reconnect succeeds.
+		u.handleBridgeWsErrorFor(serviceSlack, errors.New("dial tcp: connection refused"))
+
+		u.addUsersToChannelsFor(gen)
+		wg.Wait()
+
+		assert.Contains(t, rc.take(), "Reconnected to Slack")
+	})
+
+	t.Run("routine recycle after grace disabled or post-suspend downtime is announced", func(t *testing.T) {
+		uZero, rcZero, _, _ := setupGraceReconnectUser(t, "[slack]\nDisconnectNoticeGrace = \"0s\"\n", newBridge(serviceSlack))
+		uZero.handleBridgeWsErrorFor(serviceSlack, bridge.WrapRoutineReconnect(errors.New("goodbye detected")))
+		assert.Contains(t, rcZero.take(), "Disconnected from Slack")
+
+		uZero.handleBridgeReconnect()
+		assert.Contains(t, rcZero.take(), "Reconnected to Slack")
+
+		uSusp, rcSusp, _, _ := setupGraceReconnectUser(t, "[slack]\nDisconnectNoticeGrace = \"1m\"\n", newBridge(serviceSlack))
+		uSusp.handleBridgeWsErrorFor(serviceSlack, bridge.WrapRoutineReconnect(errors.New("goodbye detected")))
+		uSusp.connMu.Lock()
+		uSusp.disconnectedAt = uSusp.disconnectedAt.Add(-time.Hour)
+		uSusp.connMu.Unlock()
+
+		uSusp.handleBridgeReconnect()
+
+		out := rcSusp.take()
+		assert.Contains(t, out, "down 1h)")
+		assert.Contains(t, out, "Remote status:")
+	})
+
+	t.Run("routine recycle expiring grace timer escalates notices and is not recorded as routine in profstats", func(t *testing.T) {
+		resetProfilingStats()
+		t.Cleanup(resetProfilingStats)
+
+		u, rc, gen, wg := setupGraceReconnectUser(t, "[googlechat]\nDisconnectNoticeGrace = \"25ms\"\n", newBridge(serviceGoogleChat))
+		registerProfSession(u)
+		t.Cleanup(func() { unregisterProfSession(u) })
+
+		u.handleBridgeWsErrorFor(serviceGoogleChat, bridge.WrapRoutineReconnect(errors.New("webchannel control stop received")))
+
+		assert.Eventually(t, func() bool {
+			return strings.Contains(rc.take(), "Disconnected from GoogleChat")
+		}, 2*time.Second, 5*time.Millisecond)
+
+		u.addUsersToChannelsFor(gen)
+		wg.Wait()
+
+		out := rc.take()
+		assert.Contains(t, out, "Reconnected to GoogleChat")
+		assert.Contains(t, out, "Remote status:")
+
+		snap := CollectProfilingSnapshot()
+		assert.Equal(t, int64(1), snap.Bridges[serviceGoogleChat].Reconnects)
+		assert.Equal(t, int64(0), snap.Bridges[serviceGoogleChat].RoutineReconnects)
+	})
+}
+
 func TestDisconnectGraceWindowExpiryDisabledAuthExpiredAndTeardown(t *testing.T) {
 	t.Parallel()
 

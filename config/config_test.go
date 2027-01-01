@@ -657,6 +657,47 @@ DisconnectNoticeGrace = "12s"
 	assert.Equal(t, 12*time.Second, rc.Mastodon.DisconnectNoticeGrace)
 }
 
+func TestHideBriefReconnectsConfig(t *testing.T) {
+	cfg, cfgPath := loadTestTOML(t, "")
+
+	rc := cfg.Current()
+	assert.False(t, rc.Slack.HideBriefReconnects)
+	assert.False(t, rc.Mastodon.HideBriefReconnects)
+
+	writeTestFile(t, cfgPath, `[bridge]
+HideBriefReconnects = true
+
+[signal]
+HideBriefReconnects = false
+`)
+
+	err := cfg.Reload()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	rc = cfg.Current()
+	assert.True(t, rc.Slack.HideBriefReconnects)
+	assert.True(t, rc.Mastodon.HideBriefReconnects)
+	assert.False(t, rc.Signal.HideBriefReconnects)
+
+	writeTestFile(t, cfgPath, `[bridge]
+HideBriefReconnects = true
+
+[mastodon]
+HideBriefReconnects = false
+`)
+
+	err = cfg.Reload()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	rc = cfg.Current()
+	assert.True(t, rc.Slack.HideBriefReconnects)
+	assert.False(t, rc.Mastodon.HideBriefReconnects)
+}
+
 func TestLogExcludeUsersConfig(t *testing.T) {
 	cfg, cfgPath := loadTestTOML(t, `[common]
 LogExcludeUsers = ["common-bot"]
