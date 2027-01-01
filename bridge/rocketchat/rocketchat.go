@@ -662,10 +662,20 @@ func (r *RocketChat) OnPin(msg *rocketchatclient.Message) {
 	rcCfg := r.cfg.RocketChat()
 	room, ok := r.rc.Room(msg.RoomID)
 	isDM := ok && r.isOneToOneDM(room)
-	text, msgType := r.formatIncomingText(r.ctx, msg, isDM)
 
-	if text == "" && msg.File != nil {
-		text = msg.File.Name
+	rawEmpty := r.rawIncomingText(msg) == ""
+	formatMsg := msg
+
+	if rawEmpty && msg.File != nil && msg.File.Name != "" {
+		cp := *msg
+		cp.Text = msg.File.Name
+		formatMsg = &cp
+		rawEmpty = false
+	}
+
+	text, msgType := r.formatIncomingText(r.ctx, formatMsg, isDM)
+	if rawEmpty {
+		text = strings.TrimLeft(text, " ")
 	}
 
 	kind := utils.SuffixUnpinned
