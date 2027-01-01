@@ -413,11 +413,8 @@ func (w *WhatsApp) handlePostDeleted(msg *whatsappclient.Message) {
 
 	w.attachmentStore().RevokeMessage(msgID)
 
-	cp := *post
-	cp.Text = "(message deleted)"
-
-	suppressLive := w.isOwnModifiedSuppressed(cp.SenderJID)
-	w.emitChatPost(&cp, eventPostDeleted, suppressLive)
+	suppressLive := w.isOwnModifiedSuppressed(post.SenderJID)
+	w.emitChatPost(post, eventPostDeleted, suppressLive)
 }
 
 func (w *WhatsApp) isOwnModifiedSuppressed(senderJID string) bool {
@@ -630,19 +627,14 @@ func (w *WhatsApp) emitChatPost(post *whatsappclient.ChatMessage, eventType stri
 	expiresAt := w.clampedMessageExpiry(eventType, post.ConvID, msgID, createAt, post.ExpiresInSeconds)
 	files, fallback := w.registerPostAttachments(eventType, msgID, post.Attachments, expiresAt)
 
-	rawText := w.composePostTextWithAttachments(post, fallback)
-	if rawText == "" && len(files) == 0 {
+	texts, ok := w.resolveChatPostTexts(post, fallback, files, msgID, eventType, suppressLive)
+	if !ok {
 		if eventType == eventPostEdited {
-			w.updatePostCachesForEvent(post, eventType, msgID, waID, post.SenderJID, rawText, expiresAt)
+			w.updatePostCachesForEvent(post, eventType, msgID, waID, post.SenderJID, "", expiresAt)
 			w.updateHistoryForEmptyEdit(post, sender, msgID, waID, createAt, expiresAt)
 		}
 
 		return
-	}
-
-	text := ""
-	if rawText != "" {
-		text = w.appendActionSuffix(rawText, eventType)
 	}
 
 	authorJID := post.SenderJID
@@ -650,15 +642,10 @@ func (w *WhatsApp) emitChatPost(post *whatsappclient.ChatMessage, eventType stri
 		authorJID = post.TargetAuthorJID
 	}
 
-	w.updatePostCachesForEvent(post, eventType, msgID, waID, authorJID, rawText, expiresAt)
-
-	searchText := text
-	if searchText == "" && len(files) > 0 {
-		searchText = w.formatAttachmentsText(post.Attachments)
-	}
+	w.updatePostCachesForEvent(post, eventType, msgID, waID, authorJID, texts.raw, expiresAt)
 
 	parentID := w.resolveChatPostParentID(post, eventType, msgID)
-	w.dispatchChatEvent(post, sender, text, searchText, msgID, parentID, eventType, files, createAt, expiresAt, suppressLive)
+	w.dispatchChatEvent(post, sender, texts.history, texts.live, texts.search, msgID, parentID, eventType, files, createAt, expiresAt, suppressLive)
 }
 
 func (w *WhatsApp) resolveChatPostParentID(post *whatsappclient.ChatMessage, eventType, msgID string) string {
@@ -781,7 +768,7 @@ func (w *WhatsApp) updatePostCachesForEvent(
 }
 
 func (w *WhatsApp) appendActionSuffix(text, eventType string) string {
-	useUnicode := w.cfg.WhatsApp().Formatter.Unicode
+	useUnicode := w.cfg != nil && w.cfg.WhatsApp().Formatter.Unicode
 
 	switch eventType {
 	case eventPostEdited:
@@ -791,6 +778,113 @@ func (w *WhatsApp) appendActionSuffix(text, eventType string) string {
 	default:
 		return text
 	}
+}
+
+func (w *WhatsApp) formatSummary(msg string) string {
+	if msg == "" {
+		return ""
+	}
+
+	if w.cfg == nil {
+		return utils.FormatAndShortenSummary(msg, utils.SummaryOpts{})
+	}
+
+	wc := w.cfg.WhatsApp()
+	fc := &wc.Formatter
+	unicode := fc.Unicode
+
+	blockquoteChar := "|"
+
+	switch {
+	case fc.DisableMarkdownBlockQuote || fc.DisableMarkdown:
+		blockquoteChar = utils.BlockQuoteCharDefault
+	case fc.MarkdownBlockQuoteChar != "":
+		blockquoteChar = fc.MarkdownBlockQuoteChar
+	case unicode:
+		blockquoteChar = "▕"
+	}
+
+	summary := utils.FormatAndShortenSummary(msg, utils.SummaryOpts{
+		DisableMarkdown: fc.DisableMarkdown,
+		DisableEmoji:    fc.DisableEmoji,
+		CustomEmoji:     fc.CustomEmoji,
+		BlockquoteChar:  blockquoteChar,
+		InlineCodeChar:  fc.MarkdownInlineCode,
+		LinkText:        fc.MarkdownLinkText,
+		LinkURL:         fc.MarkdownLinkURL,
+		MaxLength:       wc.ShortenRepliesTo,
+		Unicode:         unicode,
+	})
+	if wc.DisableDefaultMentions {
+		summary = utils.SanitizeDefaultMentions(summary, unicode)
+	}
+
+	return summary
+}
+
+func (w *WhatsApp) formatDeleteSummary(convID, msgID string) string {
+	entry, found := w.history.get(convID, msgID)
+	if !found || entry.deleted || entry.text == "" {
+		return ""
+	}
+
+	orig := entry.text
+	if body, ok := unwrapCTCPAction(orig); ok {
+		orig = body
+	}
+
+	return w.formatSummary(orig)
+}
+
+type resolvedPostTexts struct {
+	raw     string
+	history string
+	live    string
+	search  string
+}
+
+func (w *WhatsApp) resolveChatPostTexts(
+	post *whatsappclient.ChatMessage,
+	fallback []whatsappclient.Attachment,
+	files []*bridge.File,
+	msgID, eventType string,
+	suppressLive bool,
+) (resolvedPostTexts, bool) {
+	if eventType == eventPostDeleted {
+		tombstone := w.appendActionSuffix("", eventPostDeleted)
+		live := tombstone
+
+		if !suppressLive {
+			live = w.appendActionSuffix(w.formatDeleteSummary(post.ConvID, msgID), eventPostDeleted)
+		}
+
+		return resolvedPostTexts{
+			history: tombstone,
+			live:    live,
+		}, true
+	}
+
+	rawText := w.composePostTextWithAttachments(post, fallback)
+	if rawText == "" && len(files) == 0 {
+		return resolvedPostTexts{}, false
+	}
+
+	var formatted string
+	if rawText != "" {
+		formatted = w.appendActionSuffix(rawText, eventType)
+	}
+
+	searchText := rawText
+	if searchText == "" && len(files) > 0 {
+		searchText = w.formatAttachmentsText(post.Attachments)
+	}
+
+	return resolvedPostTexts{
+		raw:     rawText,
+		history: formatted,
+		live:    formatted,
+		search:  searchText,
+	}, true
 }
 
 func (w *WhatsApp) formatAttachmentsText(atts []whatsappclient.Attachment) string {
@@ -850,13 +944,13 @@ func computeMessageExpiry(createAt int64, expiresInSeconds uint32) time.Time {
 func (w *WhatsApp) buildChatEvents(
 	post *whatsappclient.ChatMessage,
 	sender *bridge.UserInfo,
-	text, msgID, parentID, eventType string,
+	historyText, liveText, msgID, parentID, eventType string,
 	files []*bridge.File,
 	createAt int64,
 ) (*bridge.Event, *bridge.Event, *bridge.UserInfo, string) {
 	if post.IsGroup {
 		chEv := &bridge.ChannelMessageEvent{
-			Text:        text,
+			Text:        historyText,
 			ChannelID:   post.ConvID,
 			Sender:      sender,
 			ChannelType: "G",
@@ -870,8 +964,9 @@ func (w *WhatsApp) buildChatEvents(
 
 		var liveEv *bridge.Event
 
-		if text != "" {
+		if liveText != "" {
 			liveCopy := *chEv
+			liveCopy.Text = liveText
 			liveCopy.Files = nil
 			liveEv = &bridge.Event{Type: eventChannelMessage, Data: &liveCopy}
 		}
@@ -885,7 +980,7 @@ func (w *WhatsApp) buildChatEvents(
 	}
 
 	dmEv := &bridge.DirectMessageEvent{
-		Text:      text,
+		Text:      historyText,
 		ChannelID: post.ConvID,
 		Sender:    sender,
 		Receiver:  receiver,
@@ -899,8 +994,9 @@ func (w *WhatsApp) buildChatEvents(
 
 	var liveEv *bridge.Event
 
-	if text != "" {
+	if liveText != "" {
 		liveCopy := *dmEv
+		liveCopy.Text = liveText
 		liveCopy.Files = nil
 		liveEv = &bridge.Event{Type: eventDirectMessage, Data: &liveCopy}
 	}
@@ -911,14 +1007,14 @@ func (w *WhatsApp) buildChatEvents(
 func (w *WhatsApp) dispatchChatEvent(
 	post *whatsappclient.ChatMessage,
 	sender *bridge.UserInfo,
-	text, searchText, msgID, parentID, eventType string,
+	historyText, liveText, searchText, msgID, parentID, eventType string,
 	files []*bridge.File,
 	createAt int64,
 	expiresAt time.Time,
 	suppressLive bool,
 ) {
 	createAt = normalizeTimestampMillis(createAt)
-	historyEv, liveEv, receiver, channelType := w.buildChatEvents(post, sender, text, msgID, parentID, eventType, files, createAt)
+	historyEv, liveEv, receiver, channelType := w.buildChatEvents(post, sender, historyText, liveText, msgID, parentID, eventType, files, createAt)
 
 	waID := post.ID
 	if (eventType == eventPostEdited || eventType == eventPostDeleted) && post.TargetID != "" {

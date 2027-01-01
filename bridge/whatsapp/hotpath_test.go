@@ -3,6 +3,7 @@ package whatsapp
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -14,6 +15,7 @@ import (
 
 	"github.com/42wim/matterircd/bridge"
 	"github.com/42wim/matterircd/config"
+	"github.com/42wim/matterircd/utils"
 	lru "github.com/hashicorp/golang-lru/v2"
 	"github.com/matterbridge/whatsappclient"
 	"github.com/spf13/pflag"
@@ -750,8 +752,8 @@ func TestWhatsAppEditDeleteParentIDAndCacheEviction(t *testing.T) {
 	assert.Equal(t, parentID, chEv.ParentID)
 	assert.Equal(t, []string{"[@@" + replyID + "] edited reply"}, w.GetLastSentMsgs())
 
-	// Local delete must preserve ParentID on emitted live event and evict both caches.
-	w.updateLocalHistory(meta, "(message deleted)", eventPostDeleted)
+	// Local delete must preserve ParentID on emitted live event, show cached summary, and evict both caches.
+	w.updateLocalHistory(meta, "", eventPostDeleted)
 
 	evs = drainBridgeEvents(w.eventChan)
 	if len(evs) != 1 {
@@ -764,6 +766,7 @@ func TestWhatsAppEditDeleteParentIDAndCacheEviction(t *testing.T) {
 	}
 
 	assert.Equal(t, parentID, chEv.ParentID)
+	assert.Equal(t, "edited reply \x1d(deleted)\x1d", chEv.Text)
 	assert.False(t, w.msgMetaCache.Contains(replyID))
 	assert.Empty(t, w.GetLastSentMsgs())
 
@@ -2210,7 +2213,7 @@ func TestWhatsAppResolvePostMetaGroupFallbackAndLocalDeleteTombstone(t *testing.
 	assert.True(t, w.msgMetaCache.Contains(msgID))
 
 	// Local deletion path (ModifyPost with empty text -> updateLocalHistory) must tombstone historyStore.
-	w.updateLocalHistory(meta, "(message deleted)", eventPostDeleted)
+	w.updateLocalHistory(meta, "", eventPostDeleted)
 
 	assert.False(t, w.msgMetaCache.Contains(msgID))
 
@@ -2510,4 +2513,416 @@ func TestWhatsAppEmptyCaptionEditTightensHistoryAndPreventsResurrection(t *testi
 			t.Fatalf("attempt %d: expected ErrAttachmentNotFound without resurrection, got %v", attempt+1, err)
 		}
 	}
+}
+
+func TestWhatsAppDeleteSummaryAndHistoryTombstone(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		unicode   bool
+		tombstone string
+		suffix    string
+	}{
+		{name: "unicode enabled", unicode: true, tombstone: "\x1d(🗑️deleted)\x1d", suffix: " \x1d(🗑️deleted)\x1d"},
+		{name: "unicode disabled", unicode: false, tombstone: "\x1d(deleted)\x1d", suffix: " \x1d(deleted)\x1d"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfgPath := filepath.Join(t.TempDir(), "matterircd.toml")
+			tomlCfg := fmt.Sprintf("[whatsapp]\nUnicode = %t\nShortenRepliesTo = 20\nDisableDefaultMentions = true\n", tc.unicode)
+
+			err := os.WriteFile(cfgPath, []byte(tomlCfg), 0o600)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			cfg, err := config.Load(cfgPath, pflag.NewFlagSet("test-wa-del", pflag.ContinueOnError))
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			w, wc := newTestWhatsApp(t)
+			w.cfg = cfg
+
+			const (
+				convID = "1203630099@g.us"
+				alice  = "alice@s.whatsapp.net"
+			)
+
+			wc.CacheUser(&whatsappclient.User{JID: alice, ContactName: "Alice"})
+			wc.Users.SetGroup(&whatsappclient.Group{ID: convID, Title: "Ops", Members: []string{"me@s.whatsapp.net", alice}})
+			w.rebuildNames()
+
+			// 1. Inbound post -> edit -> delete recovers latest edited text without double suffix,
+			// while historyStore retains only the clean tombstone and clears searchable text.
+			now := time.Now().UnixMilli()
+			w.dispatchClientMessage(&whatsappclient.Message{
+				Type: whatsappclient.EventPosted,
+				Post: &whatsappclient.ChatMessage{
+					ID:        "WA_EDIT_DEL",
+					ConvID:    convID,
+					IsGroup:   true,
+					SenderJID: alice,
+					Text:      "draft secret",
+					Timestamp: now,
+				},
+			})
+			w.dispatchClientMessage(&whatsappclient.Message{
+				Type: whatsappclient.EventPostEdited,
+				Post: &whatsappclient.ChatMessage{
+					ID:        "WA_EDIT_EVT",
+					TargetID:  "WA_EDIT_DEL",
+					ConvID:    convID,
+					IsGroup:   true,
+					SenderJID: alice,
+					Text:      "final @all secret",
+					Timestamp: now + 100,
+				},
+			})
+			_ = drainBridgeEvents(w.eventChan)
+
+			w.dispatchClientMessage(&whatsappclient.Message{
+				Type: whatsappclient.EventPostDeleted,
+				Post: &whatsappclient.ChatMessage{
+					ID:              "WA_DEL_1",
+					TargetID:        "WA_EDIT_DEL",
+					TargetAuthorJID: alice,
+					ConvID:          convID,
+					IsGroup:         true,
+					SenderJID:       alice,
+					Timestamp:       now + 200,
+				},
+			})
+
+			evs := drainBridgeEvents(w.eventChan)
+			if assert.Len(t, evs, 1) {
+				cm, ok := evs[0].Data.(*bridge.ChannelMessageEvent)
+				assert.True(t, ok)
+				assert.Equal(t, eventPostDeleted, cm.Event)
+				assert.Equal(t, "final "+utils.SanitizeDefaultMentions("@all", tc.unicode)+" secret"+tc.suffix, cm.Text)
+			}
+
+			hist := w.GetPosts(t.Context(), convID, 10)
+			if assert.Len(t, hist, 1) {
+				cm, ok := hist[0].Data.(*bridge.ChannelMessageEvent)
+				assert.True(t, ok)
+				assert.Equal(t, tc.tombstone, cm.Text)
+			}
+
+			assert.Empty(t, w.SearchPosts(t.Context(), "secret"))
+			assert.Empty(t, w.SearchPosts(t.Context(), "deleted"))
+
+			// 2. Duplicate delete on already-deleted message emits clean tombstone (no double suffix).
+			w.dispatchClientMessage(&whatsappclient.Message{
+				Type: whatsappclient.EventPostDeleted,
+				Post: &whatsappclient.ChatMessage{
+					ID:              "WA_DEL_DUP",
+					TargetID:        "WA_EDIT_DEL",
+					TargetAuthorJID: alice,
+					ConvID:          convID,
+					IsGroup:         true,
+					SenderJID:       alice,
+					Timestamp:       now + 300,
+				},
+			})
+
+			evs = drainBridgeEvents(w.eventChan)
+			if assert.Len(t, evs, 1) {
+				cm, ok := evs[0].Data.(*bridge.ChannelMessageEvent)
+				assert.True(t, ok)
+				assert.Equal(t, tc.tombstone, cm.Text)
+			}
+
+			// 3. Uncached and expired disappearing messages emit clean tombstone without leaking expired text.
+			expID := encodeWhatsAppID(convID, "WA_EXP_DEL")
+			w.history.convs[convID].entries = append(w.history.convs[convID].entries, historyEntry{
+				event:     &bridge.Event{Type: eventChannelMessage, Data: &bridge.ChannelMessageEvent{Text: "expired secret"}},
+				msgID:     expID,
+				waMsgID:   "WA_EXP_DEL",
+				text:      "expired secret",
+				authorJID: alice,
+				isGroup:   true,
+				createAt:  now - 5000,
+				expiresAt: time.Now().Add(-time.Second),
+			})
+
+			for _, targetID := range []string{"WA_UNCACHED", "WA_EXP_DEL"} {
+				w.dispatchClientMessage(&whatsappclient.Message{
+					Type: whatsappclient.EventPostDeleted,
+					Post: &whatsappclient.ChatMessage{
+						ID:        "WA_DEL_" + targetID,
+						TargetID:  targetID,
+						ConvID:    convID,
+						IsGroup:   true,
+						SenderJID: alice,
+						Timestamp: now + 400,
+					},
+				})
+
+				evs = drainBridgeEvents(w.eventChan)
+				if assert.Len(t, evs, 1) {
+					cm, ok := evs[0].Data.(*bridge.ChannelMessageEvent)
+					assert.True(t, ok)
+					assert.Equal(t, tc.tombstone, cm.Text)
+				}
+			}
+
+			// 4. Local delete of outbound /me CTCP ACTION unwraps cleanly for live summary and tombstones history.
+			sentID := w.recordSentMessage(&whatsappclient.ChatMessage{
+				ID:        "WA_ME_ACT",
+				ConvID:    convID,
+				IsGroup:   true,
+				SenderJID: "me@s.whatsapp.net",
+				Timestamp: now + 500,
+			}, convID, true, "\x01ACTION waves hello\x01", "")
+			w.updateLocalHistory(msgMeta{
+				convID:    convID,
+				waMsgID:   "WA_ME_ACT",
+				authorJID: "me@s.whatsapp.net",
+				isGroup:   true,
+			}, "", eventPostDeleted)
+
+			evs = drainBridgeEvents(w.eventChan)
+			if assert.Len(t, evs, 1) {
+				cm, ok := evs[0].Data.(*bridge.ChannelMessageEvent)
+				assert.True(t, ok)
+				assert.Equal(t, "waves hello"+tc.suffix, cm.Text)
+			}
+
+			entry, found := w.history.get(convID, sentID)
+			assert.True(t, found)
+			assert.True(t, entry.deleted)
+			assert.Empty(t, entry.text)
+
+			entryCM, ok := entry.event.Data.(*bridge.ChannelMessageEvent)
+			assert.True(t, ok)
+			assert.Equal(t, tc.tombstone, entryCM.Text)
+
+			// 5. Long message delete summary honors ShortenRepliesTo while historyStore keeps tombstone.
+			w.dispatchClientMessage(&whatsappclient.Message{
+				Type: whatsappclient.EventPosted,
+				Post: &whatsappclient.ChatMessage{
+					ID:        "WA_LONG_DEL",
+					ConvID:    convID,
+					IsGroup:   true,
+					SenderJID: alice,
+					Text:      "this message is definitely longer than twenty characters",
+					Timestamp: now + 600,
+				},
+			})
+			_ = drainBridgeEvents(w.eventChan)
+
+			w.dispatchClientMessage(&whatsappclient.Message{
+				Type: whatsappclient.EventPostDeleted,
+				Post: &whatsappclient.ChatMessage{
+					ID:        "WA_DEL_LONG",
+					TargetID:  "WA_LONG_DEL",
+					ConvID:    convID,
+					IsGroup:   true,
+					SenderJID: alice,
+					Timestamp: now + 700,
+				},
+			})
+
+			evs = drainBridgeEvents(w.eventChan)
+			if assert.Len(t, evs, 1) {
+				cm, ok := evs[0].Data.(*bridge.ChannelMessageEvent)
+				assert.True(t, ok)
+				assert.True(t, strings.HasSuffix(cm.Text, tc.suffix))
+				assert.NotContains(t, cm.Text, "characters")
+			}
+		})
+	}
+}
+
+func TestWhatsAppDeleteTombstoneGuardsAndSuppressedOwn(t *testing.T) {
+	cfgPath := filepath.Join(t.TempDir(), "matterircd.toml")
+
+	err := os.WriteFile(cfgPath, []byte("[whatsapp]\nUnicode = true\n"), 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := config.Load(cfgPath, pflag.NewFlagSet("test-wa-del-guards", pflag.ContinueOnError))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	w, wc := newTestWhatsApp(t)
+	w.cfg = cfg
+
+	const (
+		convID    = "1203630098@g.us"
+		alice     = "alice@s.whatsapp.net"
+		tombstone = "\x1d(🗑️deleted)\x1d"
+		suffix    = " \x1d(🗑️deleted)\x1d"
+	)
+
+	wc.CacheUser(&whatsappclient.User{JID: alice, ContactName: "Alice"})
+	wc.Users.SetGroup(&whatsappclient.Group{ID: convID, Title: "Ops", Members: []string{"me@s.whatsapp.net", alice}})
+	w.rebuildNames()
+
+	now := time.Now().UnixMilli()
+
+	// 1. Out-of-order edit after delete must not overwrite the deleted tombstone in historyStore.
+	delTargetID := encodeWhatsAppID(convID, "WA_DEL_FIRST")
+	w.dispatchClientMessage(&whatsappclient.Message{
+		Type: whatsappclient.EventPosted,
+		Post: &whatsappclient.ChatMessage{
+			ID:        "WA_DEL_FIRST",
+			ConvID:    convID,
+			IsGroup:   true,
+			SenderJID: alice,
+			Text:      "initial secret",
+			Timestamp: now,
+		},
+	})
+	w.dispatchClientMessage(&whatsappclient.Message{
+		Type: whatsappclient.EventPostDeleted,
+		Post: &whatsappclient.ChatMessage{
+			ID:        "WA_DEL_EVT_1",
+			TargetID:  "WA_DEL_FIRST",
+			ConvID:    convID,
+			IsGroup:   true,
+			SenderJID: alice,
+			Timestamp: now + 100,
+		},
+	})
+	w.dispatchClientMessage(&whatsappclient.Message{
+		Type: whatsappclient.EventPostEdited,
+		Post: &whatsappclient.ChatMessage{
+			ID:        "WA_LATE_EDIT",
+			TargetID:  "WA_DEL_FIRST",
+			ConvID:    convID,
+			IsGroup:   true,
+			SenderJID: alice,
+			Text:      "resurrected secret",
+			Timestamp: now + 200,
+		},
+	})
+
+	_ = drainBridgeEvents(w.eventChan)
+
+	lateEntry, found := w.history.get(convID, delTargetID)
+	assert.True(t, found)
+	assert.True(t, lateEntry.deleted)
+	assert.Empty(t, lateEntry.text)
+
+	lateCM, ok := lateEntry.event.Data.(*bridge.ChannelMessageEvent)
+	assert.True(t, ok)
+	assert.Equal(t, tombstone, lateCM.Text)
+	assert.Empty(t, w.SearchPosts(t.Context(), "resurrected"))
+
+	// 2. Attachment-only message delete shows attachment metadata live while tombstoning history.
+	attID := encodeWhatsAppID(convID, "WA_ATT_ONLY")
+	w.dispatchClientMessage(&whatsappclient.Message{
+		Type: whatsappclient.EventPosted,
+		Post: &whatsappclient.ChatMessage{
+			ID:        "WA_ATT_ONLY",
+			ConvID:    convID,
+			IsGroup:   true,
+			SenderJID: alice,
+			Timestamp: now + 300,
+			Attachments: []whatsappclient.Attachment{{
+				Filename:    "spec.pdf",
+				ContentType: "application/pdf",
+				Size:        2048,
+			}},
+		},
+	})
+
+	_ = drainBridgeEvents(w.eventChan)
+
+	w.dispatchClientMessage(&whatsappclient.Message{
+		Type: whatsappclient.EventPostDeleted,
+		Post: &whatsappclient.ChatMessage{
+			ID:        "WA_DEL_ATT",
+			TargetID:  "WA_ATT_ONLY",
+			ConvID:    convID,
+			IsGroup:   true,
+			SenderJID: alice,
+			Timestamp: now + 400,
+		},
+	})
+
+	evs := drainBridgeEvents(w.eventChan)
+	if assert.Len(t, evs, 1) {
+		cm, ok := evs[0].Data.(*bridge.ChannelMessageEvent)
+		assert.True(t, ok)
+		assert.Contains(t, cm.Text, "spec.pdf")
+		assert.True(t, strings.HasSuffix(cm.Text, suffix))
+	}
+
+	attEntry, found := w.history.get(convID, attID)
+	assert.True(t, found)
+	assert.True(t, attEntry.deleted)
+	assert.Empty(t, attEntry.text)
+
+	attCM, ok := attEntry.event.Data.(*bridge.ChannelMessageEvent)
+	assert.True(t, ok)
+	assert.Equal(t, tombstone, attCM.Text)
+	assert.Empty(t, attCM.Files)
+	assert.Empty(t, w.SearchPosts(t.Context(), "spec.pdf"))
+
+	// 3. DisableShowOwnModified suppresses live own remote/local deletes while tombstoning historyStore.
+	supPath := filepath.Join(t.TempDir(), "sup.toml")
+
+	err = os.WriteFile(supPath, []byte("[whatsapp]\nUnicode = true\nDisableShowOwnModified = true\n"), 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	supCfg, err := config.Load(supPath, pflag.NewFlagSet("test-wa-sup", pflag.ContinueOnError))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	w.cfg = supCfg
+
+	ownRemID := w.recordSentMessage(&whatsappclient.ChatMessage{
+		ID:        "WA_OWN_REM",
+		ConvID:    convID,
+		IsGroup:   true,
+		SenderJID: "me@s.whatsapp.net",
+		Timestamp: now + 500,
+	}, convID, true, "own remote secret", "")
+	w.dispatchClientMessage(&whatsappclient.Message{
+		Type: whatsappclient.EventPostDeleted,
+		Post: &whatsappclient.ChatMessage{
+			ID:        "WA_DEL_OWN_REM",
+			TargetID:  "WA_OWN_REM",
+			ConvID:    convID,
+			IsGroup:   true,
+			SenderJID: "me@s.whatsapp.net",
+			Timestamp: now + 600,
+		},
+	})
+
+	ownLocID := w.recordSentMessage(&whatsappclient.ChatMessage{
+		ID:        "WA_OWN_LOC",
+		ConvID:    convID,
+		IsGroup:   true,
+		SenderJID: "me@s.whatsapp.net",
+		Timestamp: now + 700,
+	}, convID, true, "own local secret", "")
+	w.updateLocalHistory(msgMeta{
+		convID:    convID,
+		waMsgID:   "WA_OWN_LOC",
+		authorJID: "me@s.whatsapp.net",
+		isGroup:   true,
+	}, "", eventPostDeleted)
+
+	assert.Empty(t, drainBridgeEvents(w.eventChan))
+
+	for _, id := range []string{ownRemID, ownLocID} {
+		e, ok := w.history.get(convID, id)
+		assert.True(t, ok)
+		assert.True(t, e.deleted)
+		assert.Empty(t, e.text)
+
+		cm, ok := e.event.Data.(*bridge.ChannelMessageEvent)
+		assert.True(t, ok)
+		assert.Equal(t, tombstone, cm.Text)
+	}
+
+	assert.Empty(t, w.SearchPosts(t.Context(), "own remote"))
+	assert.Empty(t, w.SearchPosts(t.Context(), "own local"))
 }

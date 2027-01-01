@@ -332,7 +332,7 @@ func (h *historyStore) search(query string) []*bridge.Event {
 		ch.entries = pruneExpired(ch.entries, now)
 
 		for _, e := range ch.entries {
-			if strings.Contains(strings.ToLower(e.text), q) {
+			if !e.deleted && strings.Contains(strings.ToLower(e.text), q) {
 				matches = append(matches, e)
 			}
 		}
@@ -427,6 +427,12 @@ func updateEntry(entries []historyEntry, entry historyEntry) (bool, bool) {
 		}
 
 		existing := entries[i]
+		if existing.deleted {
+			entries[i].expiresAt = minExpiry(existing.expiresAt, entry.expiresAt)
+
+			return true, false
+		}
+
 		entry.expiresAt = minExpiry(existing.expiresAt, entry.expiresAt)
 
 		if entry.waMsgID == "" {
@@ -436,8 +442,6 @@ func updateEntry(entries []historyEntry, entry historyEntry) (bool, bool) {
 		if !entry.isGroup {
 			entry.isGroup = existing.isGroup
 		}
-
-		entry.deleted = entry.deleted || existing.deleted
 
 		if entry.parentID == "" {
 			entry.parentID = existing.parentID

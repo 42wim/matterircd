@@ -1576,7 +1576,7 @@ func (w *WhatsApp) ModifyPost(ctx context.Context, msgID, text string) error {
 		}
 
 		w.attachmentStore().RevokeMessage(delID)
-		w.updateLocalHistory(meta, "(message deleted)", eventPostDeleted)
+		w.updateLocalHistory(meta, "", eventPostDeleted)
 
 		return nil
 	}
@@ -1627,17 +1627,38 @@ func (w *WhatsApp) updateLocalHistory(meta msgMeta, text, eventType string) {
 
 	parentID := w.lookupParentID(meta, id)
 	rawText := text
-	text = w.appendActionSuffix(text, eventType)
+	suppressLive := w.cfg != nil && w.cfg.WhatsApp().DisableShowOwnModified
+
+	var historyText, liveText, searchText string
+
+	if eventType == eventPostDeleted {
+		historyText = w.appendActionSuffix("", eventPostDeleted)
+		liveText = historyText
+
+		if !suppressLive {
+			liveText = w.appendActionSuffix(w.formatDeleteSummary(meta.convID, id), eventPostDeleted)
+		}
+	} else {
+		liveText = w.appendActionSuffix(rawText, eventType)
+		historyText = liveText
+		searchText = rawText
+	}
+
 	now := time.Now().UnixMilli()
-	ev := w.buildLocalModifiedEvent(meta, me, id, parentID, text, eventType, now)
+	historyEv := w.buildLocalModifiedEvent(meta, me, id, parentID, historyText, eventType, now)
+	liveEv := historyEv
+
+	if liveText != historyText {
+		liveEv = w.buildLocalModifiedEvent(meta, me, id, parentID, liveText, eventType, now)
+	}
 
 	if w.history != nil {
 		w.history.update(meta.convID, historyEntry{
-			event:     cloneBridgeEvent(ev),
+			event:     cloneBridgeEvent(historyEv),
 			msgID:     id,
 			waMsgID:   meta.waMsgID,
 			parentID:  parentID,
-			text:      text,
+			text:      searchText,
 			authorJID: meta.authorJID,
 			isGroup:   meta.isGroup,
 			deleted:   eventType == eventPostDeleted,
@@ -1647,8 +1668,8 @@ func (w *WhatsApp) updateLocalHistory(meta msgMeta, text, eventType string) {
 
 	w.syncLocalModifiedCaches(id, rawText, eventType)
 
-	if !w.cfg.WhatsApp().DisableShowOwnModified {
-		w.sendEvent(ev)
+	if !suppressLive {
+		w.sendEvent(liveEv)
 	}
 }
 

@@ -551,7 +551,7 @@ func TestSignalAttachmentEditPreservesAndDeleteRevokes(t *testing.T) {
 		timestamp: tsMine,
 		authorACI: "aci-me",
 		isGroup:   true,
-	}, "(message deleted)", eventPostDeleted)
+	}, "", eventPostDeleted)
 
 	status, _, _ = doSignalMediaGet(t, localURL)
 	assert.Equal(t, http.StatusNotFound, status)
