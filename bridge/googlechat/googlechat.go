@@ -238,7 +238,7 @@ func applyClientRuntimeConfigWithState(ourlog *logrus.Logger, gc *googlechatclie
 		applyBridgeLogLevel(ourlog, rc)
 	}
 
-	if logger != nil {
+	if logger != nil && gc != nil {
 		logState.Apply(logger, "googlechatclient", gc, rc, &rc.GoogleChat.SharedConfig)
 	}
 

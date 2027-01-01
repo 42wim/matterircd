@@ -3,6 +3,7 @@ package bridge
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"sync"
 	"time"
@@ -514,14 +515,14 @@ func NewLogger(prefix string) *logrus.Entry {
 }
 
 // ClientLogState tracks the last applied client and API log levels (and
-// RedactMessageLogs state) for a bridge session so live config reloads only
-// log and re-apply settings that actually changed.
+// RedactMessageLogs warning state) for a bridge session so live config reloads
+// only log and re-apply settings that actually changed.
 type ClientLogState struct {
-	mu          sync.Mutex
-	initialized bool
-	clientLevel string
-	apiLevel    string
-	redact      bool
+	mu             sync.Mutex
+	initialized    bool
+	clientLevel    string
+	apiLevel       string
+	lastRedactWarn string
 }
 
 type resolvedClientLogLevels struct {
@@ -530,10 +531,10 @@ type resolvedClientLogLevels struct {
 	explicitClient bool
 	apiLevel       string
 	logAPI         bool
-	redact         bool
+	redactWarn     string
 }
 
-func computeClientLogLevels(rc *config.RuntimeConfig, sc *config.SharedConfig) resolvedClientLogLevels {
+func computeClientLogLevels(clientName string, rc *config.RuntimeConfig, sc *config.SharedConfig) resolvedClientLogLevels {
 	res := resolvedClientLogLevels{
 		clientLevel: "info",
 	}
@@ -551,26 +552,26 @@ func computeClientLogLevels(rc *config.RuntimeConfig, sc *config.SharedConfig) r
 	}
 
 	res.apiLevel, res.logAPI = rc.ResolveClientAPILogLevel(apiExplicit)
-	res.redact = rc != nil && rc.RedactMessageLogs
+	if rc != nil && rc.RedactMessageLogs {
+		res.redactWarn = formatRedactClientLogWarning(clientName, res.clientLevel, res.apiLevel)
+	}
 
 	return res
 }
 
-func logRedactClientLogWarning(log *logrus.Entry, clientName, clientLevel, apiLevel string) {
-	if log == nil {
-		return
-	}
-
+func formatRedactClientLogWarning(clientName, clientLevel, apiLevel string) string {
 	clientVerbose := config.IsVerboseClientLogLevel(clientLevel)
 	apiSensitive := config.IsSensitiveClientAPILogLevel(apiLevel)
 
 	switch {
 	case clientVerbose && apiSensitive:
-		log.Warnf("RedactMessageLogs is enabled, but %s ClientLogLevel=%s and ClientAPILogLevel=%s — upstream client/SDK and API request logs are not redacted and may contain sensitive content", clientName, clientLevel, apiLevel)
+		return fmt.Sprintf("RedactMessageLogs is enabled, but %s ClientLogLevel=%s and ClientAPILogLevel=%s — upstream client/SDK and API request logs are not redacted and may contain sensitive content", clientName, clientLevel, apiLevel)
 	case clientVerbose:
-		log.Warnf("RedactMessageLogs is enabled, but %s ClientLogLevel=%s — upstream client/SDK debug/trace logs are not redacted and may contain sensitive content", clientName, clientLevel)
+		return fmt.Sprintf("RedactMessageLogs is enabled, but %s ClientLogLevel=%s — upstream client/SDK debug/trace logs are not redacted and may contain sensitive content", clientName, clientLevel)
 	case apiSensitive:
-		log.Warnf("RedactMessageLogs is enabled, but %s ClientAPILogLevel=%s — upstream API request logs are not redacted and may contain sensitive content", clientName, apiLevel)
+		return fmt.Sprintf("RedactMessageLogs is enabled, but %s ClientAPILogLevel=%s — upstream API request logs are not redacted and may contain sensitive content", clientName, apiLevel)
+	default:
+		return ""
 	}
 }
 
@@ -578,7 +579,7 @@ type clientLogDelta struct {
 	wasInitialized bool
 	clientChanged  bool
 	apiChanged     bool
-	redactChanged  bool
+	redactWarn     string
 }
 
 func (d clientLogDelta) shouldLogClient(res resolvedClientLogLevels) bool {
@@ -595,10 +596,6 @@ func (d clientLogDelta) shouldLogAPI(res resolvedClientLogLevels) bool {
 	}
 
 	return res.logAPI
-}
-
-func (d clientLogDelta) shouldWarnRedact(res resolvedClientLogLevels) bool {
-	return res.redact && (!d.wasInitialized || d.clientChanged || d.apiChanged || d.redactChanged)
 }
 
 func logClientLogLevels(log *logrus.Entry, clientName string, res resolvedClientLogLevels, delta clientLogDelta) {
@@ -619,35 +616,57 @@ func logClientLogLevels(log *logrus.Entry, clientName string, res resolvedClient
 		log.Infof("enabling %s API logging: level: %s", clientName, res.apiLevel)
 	}
 
-	if delta.shouldWarnRedact(res) {
-		logRedactClientLogWarning(log, clientName, res.clientLevel, res.apiLevel)
+	if delta.redactWarn != "" {
+		log.Warn(delta.redactWarn)
 	}
 }
 
 func (s *ClientLogState) transitionLocked(res resolvedClientLogLevels) clientLogDelta {
+	redactWarn := ""
+	if res.redactWarn != "" && res.redactWarn != s.lastRedactWarn {
+		redactWarn = res.redactWarn
+	}
+
 	delta := clientLogDelta{
 		wasInitialized: s.initialized,
 		clientChanged:  !s.initialized || s.clientLevel != res.clientLevel,
 		apiChanged:     !s.initialized || s.apiLevel != res.apiLevel,
-		redactChanged:  !s.initialized || s.redact != res.redact,
+		redactWarn:     redactWarn,
 	}
 
 	s.initialized = true
 	s.clientLevel = res.clientLevel
 	s.apiLevel = res.apiLevel
-	s.redact = res.redact
+	s.lastRedactWarn = res.redactWarn
+
+	return delta
+}
+
+func (s *ClientLogState) applyLocked(c LogLevelSetter, res resolvedClientLogLevels) clientLogDelta {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	delta := s.transitionLocked(res)
+
+	if !delta.wasInitialized || delta.clientChanged {
+		c.SetLogLevel(res.clientLevel)
+	}
+
+	if !delta.wasInitialized || delta.apiChanged {
+		c.SetLogAPICalls(res.apiLevel)
+	}
 
 	return delta
 }
 
 // Resolve resolves the effective base and API call log levels and logs only
-// when the effective levels or RedactMessageLogs state have changed since the
+// when the effective levels or RedactMessageLogs warning have changed since the
 // previous call on s. A nil receiver always logs (matching ResolveClientLogLevels).
 func (s *ClientLogState) Resolve(log *logrus.Entry, clientName string, rc *config.RuntimeConfig, sc *config.SharedConfig) (string, string) {
-	res := computeClientLogLevels(rc, sc)
+	res := computeClientLogLevels(clientName, rc, sc)
 
 	if s == nil {
-		logClientLogLevels(log, clientName, res, clientLogDelta{clientChanged: true, apiChanged: true, redactChanged: true})
+		logClientLogLevels(log, clientName, res, clientLogDelta{clientChanged: true, apiChanged: true, redactWarn: res.redactWarn})
 
 		return res.clientLevel, res.apiLevel
 	}
@@ -669,28 +688,17 @@ func (s *ClientLogState) Apply(log *logrus.Entry, clientName string, c LogLevelS
 		return
 	}
 
-	res := computeClientLogLevels(rc, sc)
+	res := computeClientLogLevels(clientName, rc, sc)
 
 	if s == nil {
-		logClientLogLevels(log, clientName, res, clientLogDelta{clientChanged: true, apiChanged: true, redactChanged: true})
+		logClientLogLevels(log, clientName, res, clientLogDelta{clientChanged: true, apiChanged: true, redactWarn: res.redactWarn})
 		c.SetLogLevel(res.clientLevel)
 		c.SetLogAPICalls(res.apiLevel)
 
 		return
 	}
 
-	s.mu.Lock()
-	delta := s.transitionLocked(res)
-
-	if !delta.wasInitialized || delta.clientChanged {
-		c.SetLogLevel(res.clientLevel)
-	}
-
-	if !delta.wasInitialized || delta.apiChanged {
-		c.SetLogAPICalls(res.apiLevel)
-	}
-
-	s.mu.Unlock()
+	delta := s.applyLocked(c, res)
 
 	logClientLogLevels(log, clientName, res, delta)
 }

@@ -604,6 +604,41 @@ func TestDeprecationWarningsAndClientLogLevels(t *testing.T) {
 
 	assert.Equal(t, 1, strings.Count(logBuf.String(), "top-level ShortenThreadID is deprecated"))
 
+	// Keeping an existing deprecated key while adding a new one emits only the new warning.
+	logBuf.Reset()
+	writeTestFile(t, cfgPath, "ShortenThreadID = 3\nHideThreadIDPrefix = true\n")
+
+	err = cfg.Reload()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	assert.NotContains(t, logBuf.String(), "top-level ShortenThreadID is deprecated")
+	assert.Equal(t, 1, strings.Count(logBuf.String(), "top-level HideThreadIDPrefix is deprecated"))
+
+	// A rejected reload must not emit warnings or advance warning deduplication state.
+	logBuf.Reset()
+	writeTestFile(t, cfgPath, "ShortenThreadID = 3\nHideThreadIDPrefix = true\nThreadContextColor = \"dark\"\n[media]\nBaseURL = \"ftp://invalid\"\n")
+
+	err = cfg.Reload()
+	if err == nil {
+		t.Fatal("expected reload with invalid media.BaseURL to fail")
+	}
+
+	assert.NotContains(t, logBuf.String(), "top-level ThreadContextColor is deprecated")
+
+	logBuf.Reset()
+	writeTestFile(t, cfgPath, "ShortenThreadID = 3\nHideThreadIDPrefix = true\nThreadContextColor = \"dark\"\n")
+
+	err = cfg.Reload()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	assert.NotContains(t, logBuf.String(), "top-level ShortenThreadID is deprecated")
+	assert.NotContains(t, logBuf.String(), "top-level HideThreadIDPrefix is deprecated")
+	assert.Equal(t, 1, strings.Count(logBuf.String(), "top-level ThreadContextColor is deprecated"))
+
 	for _, tc := range []struct {
 		rc      RuntimeConfig
 		val     string

@@ -178,7 +178,9 @@ func configureBridgeLoggingWithState(ourlog *logrus.Logger, sc *slackclient.Clie
 		ourlog.SetLevel(logrus.InfoLevel)
 	}
 
-	logState.Apply(logger, "slackclient", sc, rc, &rc.Slack.SharedConfig)
+	if sc != nil {
+		logState.Apply(logger, "slackclient", sc, rc, &rc.Slack.SharedConfig)
+	}
 }
 
 func isSlackIDWithPrefix(id string, prefixes ...byte) bool {

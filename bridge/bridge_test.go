@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"io"
+	"sync"
 	"testing"
 
 	"github.com/42wim/matterircd/config"
@@ -231,16 +233,95 @@ func TestClientLogStateDeduplicatesReloads(t *testing.T) {
 	state.Apply(log, "googlechatclient", stub, rcRedact, scAPI)
 	assert.Empty(t, buf.String())
 
+	// Changing an unrelated non-sensitive level does not repeat the identical redaction warning.
+	buf.Reset()
+	state.Apply(log, "googlechatclient", stub, rcRedact, &config.SharedConfig{ClientLogLevel: "debug", ClientAPILogLevel: "error"})
+	assert.Contains(t, buf.String(), "enabling googlechatclient API logging: level: error")
+	assert.Contains(t, buf.String(), "RedactMessageLogs is enabled, but googlechatclient ClientLogLevel=debug —")
+
+	buf.Reset()
+	state.Apply(log, "googlechatclient", stub, rcRedact, &config.SharedConfig{ClientLogLevel: "debug", ClientAPILogLevel: "fatal"})
+	assert.Contains(t, buf.String(), "enabling googlechatclient API logging: level: fatal")
+	assert.NotContains(t, buf.String(), "RedactMessageLogs is enabled")
+
 	// Clearing both levels back to defaults logs both transitions and updates setters.
 	buf.Reset()
 	state.Apply(log, "googlechatclient", stub, rcRedact, &config.SharedConfig{})
 	assert.Equal(t, "info", stub.level)
 	assert.Equal(t, "error", stub.apiLevel)
 	assert.Equal(t, 2, stub.levelCalls)
-	assert.Equal(t, 3, stub.apiCalls)
+	assert.Equal(t, 5, stub.apiCalls)
 	assert.Contains(t, buf.String(), "enabling googlechatclient logging: level: info")
 	assert.Contains(t, buf.String(), "enabling googlechatclient API logging: level: error")
 	assert.NotContains(t, buf.String(), "RedactMessageLogs is enabled")
+}
+
+func TestClientLogStateConcurrentApply(t *testing.T) {
+	l := logrus.New()
+	l.SetOutput(io.Discard)
+	log := logrus.NewEntry(l)
+
+	var (
+		state ClientLogState
+		mu    sync.Mutex
+		wg    sync.WaitGroup
+	)
+
+	stub := &stubLogLevelSetter{}
+	syncStub := &concurrentLogLevelSetter{mu: &mu, inner: stub}
+
+	configs := []struct {
+		rc *config.RuntimeConfig
+		sc *config.SharedConfig
+	}{
+		{&config.RuntimeConfig{}, &config.SharedConfig{ClientLogLevel: "debug", ClientAPILogLevel: "warn"}},
+		{&config.RuntimeConfig{GlobalConfig: config.GlobalConfig{RedactMessageLogs: true}}, &config.SharedConfig{ClientLogLevel: "info", ClientAPILogLevel: "error"}},
+		{&config.RuntimeConfig{GlobalConfig: config.GlobalConfig{RedactMessageLogs: true}}, &config.SharedConfig{ClientLogLevel: "trace", ClientAPILogLevel: "debug"}},
+	}
+
+	for g := range 8 {
+		wg.Add(1)
+
+		go func(id int) {
+			defer wg.Done()
+
+			for i := range 25 {
+				tc := configs[(id+i)%len(configs)]
+				state.Apply(log, "testclient", syncStub, tc.rc, tc.sc)
+			}
+		}(g)
+	}
+
+	wg.Wait()
+
+	finalRC := &config.RuntimeConfig{}
+	finalSC := &config.SharedConfig{ClientLogLevel: "warn", ClientAPILogLevel: "info"}
+	state.Apply(log, "testclient", syncStub, finalRC, finalSC)
+
+	mu.Lock()
+	defer mu.Unlock()
+
+	assert.Equal(t, "warn", stub.level)
+	assert.Equal(t, "info", stub.apiLevel)
+}
+
+type concurrentLogLevelSetter struct {
+	mu    *sync.Mutex
+	inner *stubLogLevelSetter
+}
+
+func (c *concurrentLogLevelSetter) SetLogLevel(level string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	c.inner.SetLogLevel(level)
+}
+
+func (c *concurrentLogLevelSetter) SetLogAPICalls(level string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	c.inner.SetLogAPICalls(level)
 }
 
 func TestClientLogStateResolveThenApply(t *testing.T) {
