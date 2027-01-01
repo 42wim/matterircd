@@ -132,7 +132,7 @@ func (m *Client) getStatus(ctx context.Context, userID string, force bool) strin
 
 		retryCount := 0
 		for {
-			m.apiLogger.Warnf("GetStatus: GetUserStatus: User: %s (%s) #%d", userName, userID, retryCount)
+			m.apiLogger.Debugf("GetStatus: GetUserStatus: User: %s (%s) #%d", userName, userID, retryCount)
 
 			res, resp, err := m.Client.GetUserStatus(fetchCtx, userID, "")
 			if err == nil {
@@ -281,9 +281,9 @@ func (m *Client) GetStatuses(ctx context.Context) map[string]string {
 
 		for {
 			if len(batch) <= 8 {
-				m.apiLogger.Warnf("GetStatuses: GetUsersStatusesByIds: Batch: %d %v #%d", len(batch), batch, retryCount)
+				m.apiLogger.Debugf("GetStatuses: GetUsersStatusesByIds: Batch: %d %v #%d", len(batch), batch, retryCount)
 			} else {
-				m.apiLogger.Warnf("GetStatuses: GetUsersStatusesByIds: Batch: %d #%d", len(batch), retryCount)
+				m.apiLogger.Debugf("GetStatuses: GetUsersStatusesByIds: Batch: %d #%d", len(batch), retryCount)
 			}
 
 			res, resp, err := m.Client.GetUsersStatusesByIds(ctx, batch)
@@ -356,7 +356,7 @@ func (m *Client) GetTeamByName(ctx context.Context, name string) (*model.Team, e
 
 	retryCount := 0
 	for {
-		m.apiLogger.Warnf("GetTeamByName: TeamName: %s #%d", name, retryCount)
+		m.apiLogger.Debugf("GetTeamByName: TeamName: %s #%d", name, retryCount)
 
 		team, resp, err := m.Client.GetTeamByName(ctx, name, "")
 		if err == nil {
@@ -427,7 +427,7 @@ func (m *Client) GetUserByUserID(ctx context.Context, userID string) *model.User
 
 	retryCount := 0
 	for {
-		m.apiLogger.Warnf("GetUser: UserID: %s #%d", userID, retryCount)
+		m.apiLogger.Debugf("GetUser: UserID: %s #%d", userID, retryCount)
 
 		res, resp, err := m.Client.GetUser(ctx, userID, "")
 		if err == nil {
@@ -478,7 +478,7 @@ func (m *Client) GetUserByUsername(ctx context.Context, username string) *model.
 	// Query API by Username (handles genuine 26-character usernames)
 	retryCount := 0
 	for {
-		m.apiLogger.Warnf("GetUserByUsername: User: %s #%d", username, retryCount)
+		m.apiLogger.Debugf("GetUserByUsername: User: %s #%d", username, retryCount)
 
 		res, resp, err := m.Client.GetUserByUsername(ctx, username, "")
 		if err == nil {
@@ -523,7 +523,7 @@ func (m *Client) GetUserChannels(ctx context.Context, userID string) ([]*model.C
 	retryCount := 0
 
 	for {
-		m.apiLogger.Warnf("GetUserChannels: GetChannelsForTeamForUser: User: %s (%s) #%d", userName, userID, retryCount)
+		m.apiLogger.Debugf("GetUserChannels: GetChannelsForTeamForUser: User: %s (%s) #%d", userName, userID, retryCount)
 
 		channels, resp, err := m.Client.GetChannelsForTeamForUser(ctx, teamID, userID, false, "")
 		if err == nil {
@@ -793,7 +793,7 @@ func (c *UsersCache) RecordUserActivity(userID string) {
 func (m *Client) SearchUsers(ctx context.Context, search *model.UserSearch) ([]*model.User, error) {
 	retryCount := 0
 	for {
-		m.apiLogger.Warnf("SearchUsers: Term: %s #%d", search.Term, retryCount)
+		m.apiLogger.Debugf("SearchUsers: term_len=%d #%d", len(search.Term), retryCount)
 
 		users, resp, err := m.Client.SearchUsers(ctx, search)
 		if err == nil {
@@ -807,7 +807,7 @@ func (m *Client) SearchUsers(ctx context.Context, search *model.UserSearch) ([]*
 			continue
 		}
 
-		m.logger.Errorf("SearchUsers failed for %s: %v", search.Term, err)
+		m.logger.Errorf("SearchUsers failed (term_len=%d): %v", len(search.Term), err)
 
 		return nil, err
 	}
@@ -877,7 +877,7 @@ func (m *Client) UpdateUsers(ctx context.Context) error {
 		}
 
 		query := "/users?page=" + strconv.Itoa(idx) + "&per_page=" + strconv.Itoa(batchSize)
-		m.apiLogger.Warnf("UpdateUsers: DoAPIGet: query %s #%d", query, retryCount)
+		m.apiLogger.Debugf("UpdateUsers: DoAPIGet: query %s #%d", query, retryCount)
 
 		resp, err := m.Client.DoAPIGet(ctx, query, "")
 		if err != nil {
@@ -992,7 +992,7 @@ func (m *Client) UpdateUserNick(ctx context.Context, nick string) error {
 
 	retryCount := 0
 	for {
-		m.apiLogger.Warnf("UpdateUserNick: nick: %s #%d", nick, retryCount)
+		m.apiLogger.Debugf("UpdateUserNick: nick: %s #%d", nick, retryCount)
 
 		updatedUser, resp, err := m.Client.UpdateUser(ctx, &userClone)
 		if err == nil {
@@ -1027,7 +1027,7 @@ func (m *Client) UsernamesInChannel(ctx context.Context, channelID string) []str
 
 	retryCount := 0
 	for {
-		m.apiLogger.Warnf("UsernamesInChannel: GetChannelMembers: Channel: %s (%s), Page: %d, PerPage: %d #%d", channelName, channelID, idx, batchSize, retryCount)
+		m.apiLogger.Debugf("UsernamesInChannel: GetChannelMembers: Channel: %s (%s), Page: %d, PerPage: %d #%d", channelName, channelID, idx, batchSize, retryCount)
 
 		res, resp, err := m.Client.GetChannelMembers(ctx, channelID, idx, batchSize, "")
 		if err != nil {
@@ -1072,7 +1072,7 @@ func (m *Client) UpdateStatus(ctx context.Context, userID string, status string)
 	retryCount := 0
 
 	for {
-		m.apiLogger.Warnf("UpdateStatus: User: %s (%s), Status: %s #%d", userName, userID, status, retryCount)
+		m.apiLogger.Debugf("UpdateStatus: User: %s (%s), Status: %s #%d", userName, userID, status, retryCount)
 
 		_, resp, err := m.Client.UpdateUserStatus(ctx, userID, &model.Status{
 			UserId: userID,

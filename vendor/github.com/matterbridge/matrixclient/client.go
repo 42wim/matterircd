@@ -88,23 +88,27 @@ type Client struct {
 
 	defaultProvider string
 
-	lastSync          atomic.Int64 // unix nanoseconds of the last processed sync response
-	syncDuration      atomic.Int64 // duration in nanoseconds of the last /sync HTTP request
-	apiStats          apiStatsCounters
-	authToken         atomic.Pointer[string]
-	forceRelogin      atomic.Bool
-	sessionExpired    atomic.Bool
-	syncCancelMu      sync.Mutex
-	syncCancel        context.CancelFunc
-	syncRestarted     bool
-	watchdogResetWall atomic.Int64
-	watchdogResetSeq  atomic.Uint64
-	watchdogClock     func() time.Time
-	wg                sync.WaitGroup
-	bgMu              sync.Mutex
-	closed            bool
-	bgWG              sync.WaitGroup
-	closeOnce         sync.Once
+	lastSync             atomic.Int64 // unix nanoseconds of the last processed sync response
+	syncDuration         atomic.Int64 // duration in nanoseconds of the last /sync HTTP request
+	apiStats             apiStatsCounters
+	authToken            atomic.Pointer[string]
+	forceRelogin         atomic.Bool
+	sessionExpired       atomic.Bool
+	syncCancelMu         sync.Mutex
+	syncCancel           context.CancelFunc
+	syncRestarted        bool
+	watchdogResetWall    atomic.Int64
+	watchdogResetSeq     atomic.Uint64
+	watchdogClock        func() time.Time
+	ownDeviceConfirmMu   sync.Mutex
+	ownDeviceConfirmGen  uint64
+	ownDeviceConfirmedID id.DeviceID
+	ownDeviceConfirmedAt time.Time
+	wg                   sync.WaitGroup
+	bgMu                 sync.Mutex
+	closed               bool
+	bgWG                 sync.WaitGroup
+	closeOnce            sync.Once
 
 	nameResolved func(roomID id.RoomID, name string) // see WithRoomNameResolved
 	onDisconnect func(err error)                     // see WithOnDisconnect
@@ -773,6 +777,7 @@ func (c *Client) spawnBackground(fn func()) bool {
 // Logout stops syncing and waits for background loops to exit before closing the E2EE store.
 func (c *Client) Logout() {
 	c.connected.Store(false)
+	c.clearOwnDeviceConfirmed()
 
 	c.bgMu.Lock()
 	c.closed = true
@@ -829,11 +834,17 @@ func (c *Client) Fingerprint() string {
 // revocation done elsewhere is only reflected once sync has stored it. It is
 // false when end-to-end encryption is disabled or the account has no
 // cross-signing.
-// When encryption is enabled, a read-only server request first confirms our
-// device still exists, so connectivity is required. A non-nil error, including
-// a network error, a missing device or an authentication failure, means the
+// When encryption is enabled, a read-only server request confirms our device
+// still exists (reusing a confirmation recorded within the last minute from
+// login or a prior check, invalidated on logout, relogin, or session expiry),
+// so connectivity is required when uncached. A non-nil error, including a
+// network error, a missing device or an authentication failure, means the
 // state could not be determined, which is not the same as unverified.
 func (c *Client) DeviceVerified(ctx context.Context) (bool, error) {
+	if p, ok := c.crypto.(ConfirmingDeviceVerifier); ok {
+		return p.DeviceVerifiedWithConfirm(ctx, c.confirmOwnDevice)
+	}
+
 	if p, ok := c.crypto.(DeviceVerifier); ok {
 		return p.DeviceVerified(ctx)
 	}

@@ -162,6 +162,7 @@ type Client struct {
 	AsyncUserPrefetch bool
 	OnUsersLoaded     func()
 	reconnectBusy     atomic.Bool
+	wsReconnecting    atomic.Int32
 	loggedOut         atomic.Bool
 	authToken         atomic.Pointer[string]
 	Timeout           int
@@ -362,10 +363,12 @@ func (m *Client) classifyWsCloseError(ws *model.WebSocketClient) error {
 	}
 
 	if errors.Is(discErr, ErrRoutineReconnect) {
-		m.logger.Debugf("%#v", ws.ListenError)
+		m.logger.Debugf("websocket closed: %v", ws.ListenError)
 	} else {
-		m.logger.Errorf("%#v", ws.ListenError)
+		m.logger.Errorf("websocket closed: %v", ws.ListenError)
 	}
+
+	m.logger.Tracef("websocket ListenError detail: %#v", ws.ListenError)
 
 	return discErr
 }
@@ -1172,7 +1175,7 @@ func (m *Client) serverAlive(ctx context.Context, b *backoff.Backoff) error {
 		}
 
 		// bogus call to get the serverversion
-		m.apiLogger.Infof("serverAlive: Logout check #%d", retryCount)
+		m.apiLogger.Debugf("serverAlive: Logout check #%d", retryCount)
 
 		resp, err := probeClient.Logout(traceCtx)
 
@@ -1226,7 +1229,7 @@ func (m *Client) initUserTeams(ctx context.Context) ([]*model.Team, error) {
 			err  error
 		)
 
-		m.apiLogger.Warnf("initUser: GetTeamsForUser: UserID %s #%d", userID, retryCount)
+		m.apiLogger.Debugf("initUser: GetTeamsForUser: UserID %s #%d", userID, retryCount)
 
 		teams, resp, err = m.Client.GetTeamsForUser(ctx, userID, "")
 		if err == nil {
@@ -1470,7 +1473,7 @@ func (m *Client) fetchTeamUsersPage(ctx context.Context, team *model.Team, idx, 
 		}
 
 		query := "/users?in_team=" + team.Id + "&page=" + strconv.Itoa(idx) + "&per_page=" + strconv.Itoa(batchSize)
-		m.apiLogger.Warnf("initUser: DoAPIGet: query %s #%d", query, pageRetryCount)
+		m.apiLogger.Debugf("initUser: DoAPIGet: query %s #%d", query, pageRetryCount)
 
 		resp, err := m.Client.DoAPIGet(ctx, query, "")
 		if err != nil {
@@ -1620,7 +1623,7 @@ func (m *Client) attemptLogin(ctx context.Context, firstConnection bool) (*model
 	case m.MFAToken != "":
 		if !firstConnection {
 			if tok := m.currentAuthToken(); tok != "" {
-				m.apiLogger.Info("doLogin: validate existing MFA session via GetMe")
+				m.apiLogger.Debug("doLogin: validate existing MFA session via GetMe")
 
 				loginClient.AuthType = model.HeaderBearer
 				loginClient.AuthToken = tok
@@ -1630,10 +1633,10 @@ func (m *Client) attemptLogin(ctx context.Context, firstConnection bool) (*model
 			}
 		}
 
-		m.apiLogger.Info("doLogin: LoginWithMFA")
+		m.apiLogger.Debug("doLogin: LoginWithMFA")
 		user, resp, err = loginClient.LoginWithMFA(ctx, m.Credentials.Login, m.Pass, m.MFAToken)
 	default:
-		m.apiLogger.Info("doLogin: Login")
+		m.apiLogger.Debug("doLogin: Login")
 		user, resp, err = loginClient.Login(ctx, m.Credentials.Login, m.Pass)
 	}
 
@@ -1721,7 +1724,7 @@ func (m *Client) doLoginTokenWithClient(ctx context.Context, client *model.Clien
 		m.logger.Debugf("%s with personal token", logmsg)
 	}
 
-	m.apiLogger.Info("doLoginToken: GetMe")
+	m.apiLogger.Debug("doLoginToken: GetMe")
 
 	user, resp, err = client.GetMe(ctx, "")
 	if err != nil {
@@ -2176,6 +2179,9 @@ func (m *Client) recoverWs(ctx context.Context, old *model.WebSocketClient) bool
 		return false
 	}
 
+	m.wsReconnecting.Add(1)
+	defer m.wsReconnecting.Add(-1)
+
 	err := m.reconnectWs(ctx, old)
 	if err == nil {
 		return true
@@ -2315,7 +2321,7 @@ func (m *Client) doCheckAlive(ctx context.Context) (err error) {
 	}
 
 	m.logger.Tracef("websocket has been quiet (last event %v ago; up %s), falling back to HTTP GetPing", timeSinceActivity.Round(time.Second), uptime)
-	m.apiLogger.Info("doCheckAlive: GetPing")
+	m.apiLogger.Debug("doCheckAlive: GetPing")
 
 	_, _, err = m.Client.GetPing(ctx)
 	if err != nil {
@@ -2328,46 +2334,87 @@ func (m *Client) doCheckAlive(ctx context.Context) (err error) {
 	return fmt.Errorf("websocket silent for %v despite pings (up %s)", timeSinceActivity.Round(time.Second), uptime)
 }
 
+func (m *Client) isReconnectInProgress() bool {
+	if m.reconnectBusy.Load() || m.wsReconnecting.Load() > 0 {
+		return true
+	}
+
+	m.wsMu.RLock()
+	inProgress := !m.WsConnected || (m.WsClient != nil && m.suspendClosedWs == m.WsClient)
+	m.wsMu.RUnlock()
+
+	return inProgress
+}
+
 func (m *Client) checkAlive(ctx context.Context, aliveChan chan<- bool) {
 	// Frequent enough to keep proxies and NATs from dropping an idle connection.
 	ticker := time.NewTicker(time.Second * 15)
 	defer ticker.Stop()
 
+	m.checkAliveLoop(ctx, ticker.C, time.Second*2, aliveChan)
+}
+
+func (m *Client) checkAliveOnce(ctx context.Context, retryDelay time.Duration) (bool, bool) {
+	var err error
+
+	for i := range 3 {
+		if m.isReconnectInProgress() {
+			m.logger.Debug("checkAlive: aborting alive check while reconnect is in progress")
+
+			return false, false
+		}
+
+		err = m.doCheckAlive(ctx)
+		if err == nil {
+			return true, true
+		}
+
+		if m.isReconnectInProgress() {
+			m.logger.Debug("checkAlive: aborting alive check while reconnect is in progress")
+
+			return false, false
+		}
+
+		if i < 2 {
+			m.logger.Warnf("alive check failed, retrying %d/3: %s", i+1, err)
+
+			select {
+			case <-ctx.Done():
+				m.logger.Debugf("checkAlive: ctx.Done() triggered during backoff")
+
+				return false, false
+			case <-time.After(retryDelay):
+			}
+		}
+	}
+
+	m.logger.Errorf("connection not alive: %s", err)
+
+	return false, true
+}
+
+func (m *Client) checkAliveLoop(ctx context.Context, tickCh <-chan time.Time, retryDelay time.Duration, aliveChan chan<- bool) {
 	for {
 		select {
 		case <-ctx.Done():
 			m.logger.Debugf("checkAlive: ctx.Done() triggered")
 
 			return
-		case <-ticker.C:
-			var err error
+		case <-tickCh:
+			if m.isReconnectInProgress() {
+				m.logger.Debug("checkAlive: skipping alive check while reconnect is in progress")
 
-			// check if session still is valid
-			for i := range 3 {
-				err = m.doCheckAlive(ctx)
-				if err == nil {
-					break
-				}
-
-				if i < 2 {
-					m.logger.Warnf("alive check failed, retrying %d/3: %s", i+1, err)
-
-					select {
-					case <-ctx.Done():
-						m.logger.Debugf("checkAlive: ctx.Done() triggered during backoff")
-						return
-					case <-time.After(time.Second * 2):
-					}
-				}
+				continue
 			}
 
-			if err != nil {
-				m.logger.Errorf("connection not alive: %s", err)
+			alive, report := m.checkAliveOnce(ctx, retryDelay)
+			if !report {
+				continue
 			}
 
 			// checkConnection stops receiving once ctx is done, don't block forever on it.
 			select {
-			case aliveChan <- err == nil:
+			case aliveChan <- alive:
 			case <-ctx.Done():
 				m.logger.Debugf("checkAlive: ctx.Done() triggered while reporting")
 
@@ -2381,27 +2428,42 @@ func (m *Client) checkConnection(ctx context.Context) {
 	aliveChan := make(chan bool)
 	go m.checkAlive(ctx, aliveChan)
 
+	m.checkConnectionLoop(ctx, aliveChan, time.Second*10)
+}
+
+func (m *Client) checkConnectionLoop(ctx context.Context, aliveChan <-chan bool, recoveryDelay time.Duration) {
 	for {
 		select {
 		case alive := <-aliveChan:
-			if !alive {
-				select {
-				case <-ctx.Done():
-					m.logger.Debug("checkConnection: ctx.Done() triggered during reconnect wait, exiting")
-					return
-				case <-time.After(time.Second * 10):
-				}
-
-				ws, _ := m.wsSnapshot()
-
-				if m.doCheckAlive(ctx) != nil {
-					if m.OnWsDisconnect != nil && m.isCurrentWs(ws) && !m.isWsQuit() && !m.loggedOut.Load() && ctx.Err() == nil {
-						m.OnWsDisconnect(errors.New("connection alive check failed"))
-					}
-
-					m.recoverWs(ctx, ws)
-				}
+			if alive {
+				continue
 			}
+
+			select {
+			case <-ctx.Done():
+				m.logger.Debug("checkConnection: ctx.Done() triggered during reconnect wait, exiting")
+
+				return
+			case <-time.After(recoveryDelay):
+			}
+
+			if m.isReconnectInProgress() {
+				m.logger.Debug("checkConnection: skipping recovery while reconnect is in progress")
+
+				continue
+			}
+
+			ws, _ := m.wsSnapshot()
+
+			if m.doCheckAlive(ctx) == nil || m.isReconnectInProgress() {
+				continue
+			}
+
+			if m.OnWsDisconnect != nil && m.isCurrentWs(ws) && !m.isWsQuit() && !m.loggedOut.Load() && ctx.Err() == nil {
+				m.OnWsDisconnect(errors.New("connection alive check failed"))
+			}
+
+			m.recoverWs(ctx, ws)
 		case <-ctx.Done():
 			m.logger.Debug("checkConnection: ctx.Done() triggered, exiting")
 
@@ -2682,7 +2744,7 @@ func (m *Client) invalidateServerSession(ctx context.Context) {
 	// actually log out via an ephemeral Client4 so m.Client.AuthToken is not mutated concurrently.
 	m.logger.Debug("running m.Client.Logout")
 
-	m.apiLogger.Info("Logout")
+	m.apiLogger.Debug("Logout")
 
 	tok := m.currentAuthToken()
 	if tok == "" {
@@ -2802,7 +2864,7 @@ func (m *Client) reauthSession(ctx context.Context) error {
 }
 
 func (m *Client) reauthAttempt(ctx context.Context) (*model.Response, error) {
-	m.apiLogger.Info("reauthSession: Login")
+	m.apiLogger.Debug("reauthSession: Login")
 
 	loginClient := m.newAPIv4Client(false)
 	defer loginClient.HTTPClient.CloseIdleConnections()
@@ -2966,12 +3028,12 @@ func (m *Client) HttpPing(ctx context.Context) (string, error) {
 
 	status, _, err := m.Client.GetPing(ctx)
 	if err != nil {
-		m.apiLogger.Warnf("HttpPing: GetPing: %#v", err)
+		m.apiLogger.Warnf("HttpPing: GetPing: %v", err)
 
 		return "", err
 	}
 
-	m.apiLogger.Infof("HttpPing: GetPing: %s", status)
+	m.apiLogger.Debugf("HttpPing: GetPing: %s", status)
 
 	return status, nil
 }
@@ -4039,7 +4101,7 @@ func (m *Client) syncSingleUser(ctx context.Context, event *model.WebSocketEvent
 	}
 
 	userName := m.GetCachedUserName(userID)
-	m.apiLogger.Warnf("syncSingleUser: GetUser: User: %s (%s)", userName, userID)
+	m.apiLogger.Debugf("syncSingleUser: GetUser: User: %s (%s)", userName, userID)
 
 	user, _, err := m.Client.GetUser(ctx, userID, "")
 	if err != nil {

@@ -28,21 +28,27 @@ import (
 )
 
 const (
-	trouterMinHeartbeatInterval  = 15 * time.Second
-	trouterMaxHeartbeatInterval  = 30 * time.Second
-	trouterKeepaliveInterval     = 45 * time.Second
-	trouterStableDuration        = 30 * time.Second
-	trouterInitialReconnectDelay = 250 * time.Millisecond
-	trouterMinBackoff            = time.Second
-	trouterMaxBackoff            = 30 * time.Second
-	trouterDialTimeout           = 20 * time.Second
-	trouterReadTimeout           = 75 * time.Second
-	trouterWriteTimeout          = 15 * time.Second
-	trouterPollInterval          = 10 * time.Second
-	trouterMaxConsecFailures     = 3
-	edgeRegistrarURL             = "https://edge.skype.com/registrar/prod/v2/registrations"
-	workRegistrarURL             = "https://teams.microsoft.com/registrar/prod/V2/registrations"
-	trouterRegistrationTTL       = 86400
+	trouterMinHeartbeatInterval    = 15 * time.Second
+	trouterMaxHeartbeatInterval    = 30 * time.Second
+	trouterKeepaliveInterval       = 45 * time.Second
+	trouterStableDuration          = 30 * time.Second
+	trouterInitialReconnectDelay   = 250 * time.Millisecond
+	trouterMinBackoff              = time.Second
+	trouterMaxBackoff              = 30 * time.Second
+	trouterDialTimeout             = 20 * time.Second
+	trouterReadTimeout             = 75 * time.Second
+	trouterWriteTimeout            = 15 * time.Second
+	trouterPollInterval            = 10 * time.Second
+	trouterMaxConsecFailures       = 3
+	trouterTTLRefreshLead          = 5 * time.Minute
+	trouterRolloverTimeout         = 30 * time.Second
+	trouterHandoffOverlap          = time.Second
+	trouterMessageLossStartupGrace = 30 * time.Second
+	trouterMessageLossDedupWindow  = 2 * time.Minute
+	trouterMessageLossCooldown     = 30 * time.Second
+	edgeRegistrarURL               = "https://edge.skype.com/registrar/prod/v2/registrations"
+	workRegistrarURL               = "https://teams.microsoft.com/registrar/prod/V2/registrations"
+	trouterRegistrationTTL         = 86400
 )
 
 var (
@@ -119,10 +125,24 @@ type trouterSession struct {
 	endpointID      string
 	wsConn          *websocket.Conn
 	heartbeatSec    int
+	connectedAt     time.Time
 	expiresAt       time.Time
 	useRegistrar    bool
 	closeCause      atomic.Pointer[error]
 	suspendDetected atomic.Bool
+	handedOff       atomic.Bool
+	handoffCh       chan *trouterHandoff
+}
+
+type trouterHandoff struct {
+	sess     *trouterSession
+	cancel   context.CancelFunc
+	readDone <-chan error
+}
+
+type wsPingWaiter struct {
+	conn *websocket.Conn
+	ch   chan error
 }
 
 // startTrouter spawns the background Trouter v4 supervisor and suspend/resume watchdog goroutines.
@@ -229,6 +249,7 @@ func (c *Client) installTrouterSession(ctx context.Context, sess *trouterSession
 	}
 
 	c.resetSuspendWatchdog()
+	sess.connectedAt = c.watchdogNow()
 	c.wsConn = sess.wsConn
 	c.activeSess = sess
 	c.trouterEPID = sess.endpointID
@@ -239,14 +260,103 @@ func (c *Client) installTrouterSession(ctx context.Context, sess *trouterSession
 	return nil
 }
 
-func (c *Client) runTrouterSession(ctx context.Context, reconnecting bool) error {
+func (c *Client) swapTrouterSession(ctx context.Context, oldSess, nextSess *trouterSession) bool {
+	c.wsMu.Lock()
+	defer c.wsMu.Unlock()
+
+	if ctx.Err() != nil || c.loggedOut.Load() || c.sessionExpired.Load() {
+		return false
+	}
+
+	if oldSess == nil || nextSess == nil || oldSess.suspendDetected.Load() {
+		return false
+	}
+
+	if c.activeSess != oldSess || c.wsConn != oldSess.wsConn || !c.wsConnected.Load() {
+		return false
+	}
+
+	nextSess.connectedAt = c.watchdogNow()
+	c.wsConn = nextSess.wsConn
+	c.activeSess = nextSess
+	c.trouterEPID = nextSess.endpointID
+	c.trouterSURL = nextSess.alloc.SURL
+	c.wsConnected.Store(true)
+	c.lastWsActivity.Store(time.Now().Unix())
+	oldSess.handedOff.Store(true)
+
+	return true
+}
+
+// finishTrouterSession atomically checks under wsMu whether sess was handed off
+// to a replacement session; if not, it detaches sess from the client so a
+// concurrent proactive rollover cannot install a replacement after read exit.
+func (c *Client) finishTrouterSession(sess *trouterSession) bool {
+	c.wsMu.Lock()
+
+	if sess.handedOff.Load() {
+		c.wsMu.Unlock()
+
+		return true
+	}
+
+	if c.wsConn == sess.wsConn {
+		c.wsConn = nil
+		c.activeSess = nil
+		c.wsConnected.Store(false)
+	}
+
+	c.wsMu.Unlock()
+
+	if sess.wsConn != nil {
+		c.failWsPingWaitersFor(sess.wsConn, errTrouterClosed)
+		_ = sess.wsConn.Close()
+	}
+
+	return false
+}
+
+func (c *Client) startTrouterSessionWorkers(
+	connCtx context.Context,
+	sessCtx context.Context,
+	sess *trouterSession,
+	resyncPending *atomic.Bool,
+) (<-chan error, <-chan struct{}, <-chan struct{}) {
+	sess.handoffCh = make(chan *trouterHandoff, 1)
+
+	doneCh := make(chan error, 1)
+	startedCh := make(chan struct{})
+	exitedCh := make(chan struct{})
+
+	c.wg.Go(func() {
+		defer close(exitedCh)
+
+		close(startedCh)
+
+		doneCh <- c.readTrouterLoop(sessCtx, sess)
+	})
+
+	c.wg.Go(func() {
+		c.trouterKeepaliveLoop(connCtx, sessCtx, sess, resyncPending)
+	})
+
+	if !sess.useRegistrar {
+		c.wg.Go(func() {
+			c.trouterActiveKeepaliveLoop(sessCtx, sess.endpointID)
+		})
+	}
+
+	return doneCh, startedCh, exitedCh
+}
+
+func (c *Client) establishAndInstallTrouter(ctx context.Context) (*trouterSession, error) {
 	c.wsReconnectMu.Lock()
 
 	sess, err := c.establishTrouter(ctx)
 	if err != nil {
 		c.wsReconnectMu.Unlock()
 
-		return err
+		return nil, err
 	}
 
 	err = c.installTrouterSession(ctx, sess)
@@ -257,41 +367,182 @@ func (c *Client) runTrouterSession(ctx context.Context, reconnecting bool) error
 			_ = sess.wsConn.Close()
 		}
 
+		return nil, err
+	}
+
+	return sess, nil
+}
+
+func (c *Client) runTrouterSession(ctx context.Context, reconnecting bool) error {
+	sess, err := c.establishAndInstallTrouter(ctx)
+	if err != nil {
 		return err
 	}
 
-	defer func() {
-		c.closeWS(sess.wsConn)
-	}()
+	connCtx, connCancel := context.WithCancel(ctx)
+	defer connCancel()
 
-	sessionCtx, sessionCancel := context.WithCancel(ctx)
-	defer sessionCancel()
-
-	c.notifyWsConnected(sessionCtx, sess.wsConn, reconnecting)
-
-	c.wg.Go(func() {
-		c.trouterKeepaliveLoop(sessionCtx, sess)
-	})
-
-	if !sess.useRegistrar {
-		c.wg.Go(func() {
-			c.trouterActiveKeepaliveLoop(sessionCtx, sess.endpointID)
-		})
+	var resyncPending atomic.Bool
+	if reconnecting {
+		resyncPending.Store(true)
 	}
 
-	readErr := c.readTrouterLoop(sessionCtx, sess)
+	c.notifyWsConnected(connCtx, sess.wsConn, reconnecting, &resyncPending)
 
-	sessionCancel()
-	c.closeWS(sess.wsConn)
-	readErr = resolveTrouterReadError(sess, readErr)
+	sessCtx, sessCancel := context.WithCancel(connCtx)
+	readDone, readStarted, _ := c.startTrouterSessionWorkers(connCtx, sessCtx, sess, &resyncPending)
+	<-readStarted
 
-	c.wsConnected.Store(false)
+	for {
+		readErr := <-readDone
 
-	if ctx.Err() == nil && c.connected.Load() && !c.sessionExpired.Load() {
-		c.notifyWsDisconnected(readErr)
+		if c.finishTrouterSession(sess) {
+			handoff := <-sess.handoffCh
+
+			sessCancel()
+
+			if sess.wsConn != nil {
+				c.failWsPingWaitersFor(sess.wsConn, errTrouterClosed)
+				_ = sess.wsConn.Close()
+			}
+
+			sess = handoff.sess
+			sessCancel = handoff.cancel
+			readDone = handoff.readDone
+
+			continue
+		}
+
+		sessCancel()
+
+		readErr = resolveTrouterReadError(sess, readErr)
+
+		c.wsConnected.Store(false)
+
+		if c.sessionExpired.Load() {
+			return c.storedSessionExpiredErr(readErr)
+		}
+
+		if ctx.Err() == nil && c.connected.Load() {
+			c.notifyWsDisconnected(readErr)
+		}
+
+		return readErr
+	}
+}
+
+func (c *Client) fallbackTrouterTTLExpiry(sess *trouterSession) {
+	c.closeSessionWS(sess, fmt.Errorf("%w: trouter session TTL expired", ErrRoutineReconnect))
+}
+
+func (c *Client) handleRolloverEstablishError(oldSessCtx context.Context, oldSess *trouterSession, err error) {
+	if c.loggedOut.Load() {
+		return
 	}
 
-	return readErr
+	if errors.Is(err, ErrAuthExpired) {
+		if oldSess != nil {
+			oldSess.closeCause.CompareAndSwap(nil, &err)
+		}
+
+		c.handleSessionExpired(err)
+
+		return
+	}
+
+	if oldSessCtx.Err() != nil || c.sessionExpired.Load() {
+		return
+	}
+
+	if oldSess != nil && oldSess.suspendDetected.Load() {
+		c.logger.Debug("Trouter session TTL expired after wall-clock jump; reconnecting")
+		c.closeWS(oldSess.wsConn)
+
+		return
+	}
+
+	c.logger.Warnf("Proactive Trouter TTL rollover failed (%v); falling back to reconnect", err)
+	c.closeSessionWS(oldSess, fmt.Errorf("msteamsclient: proactive trouter TTL rollover failed: %w", err))
+}
+
+func (c *Client) waitTrouterHandoffOverlap(oldSessCtx, nextCtx context.Context, nextExited <-chan struct{}) {
+	if c.trouterOverlapWait != nil {
+		c.trouterOverlapWait(oldSessCtx, nextCtx, nextExited)
+
+		return
+	}
+
+	timer := time.NewTimer(trouterHandoffOverlap)
+	defer timer.Stop()
+
+	select {
+	case <-oldSessCtx.Done():
+	case <-nextCtx.Done():
+	case <-nextExited:
+	case <-timer.C:
+	}
+}
+
+func (c *Client) attemptTrouterRollover(
+	connCtx context.Context,
+	oldSessCtx context.Context,
+	oldSess *trouterSession,
+	resyncPending *atomic.Bool,
+) {
+	if oldSess == nil || oldSess.handoffCh == nil || (resyncPending != nil && resyncPending.Load()) {
+		c.fallbackTrouterTTLExpiry(oldSess)
+
+		return
+	}
+
+	rolloverCtx, cancel := context.WithTimeout(oldSessCtx, trouterRolloverTimeout)
+	defer cancel()
+
+	c.wsReconnectMu.Lock()
+
+	nextSess, err := c.establishTrouter(rolloverCtx)
+	if err != nil {
+		c.wsReconnectMu.Unlock()
+		c.handleRolloverEstablishError(oldSessCtx, oldSess, err)
+
+		return
+	}
+
+	nextCtx, nextCancel := context.WithCancel(connCtx)
+
+	if !c.swapTrouterSession(connCtx, oldSess, nextSess) {
+		c.wsReconnectMu.Unlock()
+		nextCancel()
+
+		if nextSess.wsConn != nil {
+			_ = nextSess.wsConn.Close()
+		}
+
+		return
+	}
+
+	c.wsReconnectMu.Unlock()
+
+	nextReadDone, nextReadStarted, nextReadExited := c.startTrouterSessionWorkers(connCtx, nextCtx, nextSess, resyncPending)
+
+	oldSess.handoffCh <- &trouterHandoff{
+		sess:     nextSess,
+		cancel:   nextCancel,
+		readDone: nextReadDone,
+	}
+
+	<-nextReadStarted
+
+	c.logger.Debug("Proactively rolled over Trouter session before TTL expiry")
+
+	// Keep oldSess reading briefly while registrar/chatsvc propagation finishes
+	// so live events are neither dropped nor duplicated across the socket switch.
+	c.waitTrouterHandoffOverlap(oldSessCtx, nextCtx, nextReadExited)
+
+	if oldSess.wsConn != nil {
+		c.failWsPingWaitersFor(oldSess.wsConn, errTrouterClosed)
+		_ = oldSess.wsConn.Close()
+	}
 }
 
 func isRoutineWSCloseError(err error) bool {
@@ -354,13 +605,15 @@ func (c *Client) establishTrouter(ctx context.Context) (*trouterSession, error) 
 		ttl = 12 * time.Hour
 	}
 
+	lead := min(trouterTTLRefreshLead, ttl/2)
+
 	return &trouterSession{
 		alloc:        alloc,
 		epid:         epid,
 		endpointID:   endpointID,
 		wsConn:       wsConn,
 		heartbeatSec: heartbeatSec,
-		expiresAt:    time.Now().Add(ttl - 5*time.Minute).Round(0),
+		expiresAt:    c.watchdogNow().Add(ttl - lead).Round(0),
 		useRegistrar: useRegistrar,
 	}, nil
 }
@@ -686,13 +939,37 @@ func (c *Client) trouterActiveKeepaliveLoop(ctx context.Context, endpointID stri
 	}
 }
 
-func (c *Client) trouterKeepaliveLoop(ctx context.Context, sess *trouterSession) {
+func (c *Client) newTrouterKeepaliveTicker(d time.Duration) (<-chan time.Time, func()) {
+	if c.trouterTickerFn != nil {
+		return c.trouterTickerFn(d)
+	}
+
+	t := time.NewTicker(d)
+
+	return t.C, t.Stop
+}
+
+func (c *Client) trouterKeepaliveLoop(
+	connCtx context.Context,
+	sessCtx context.Context,
+	sess *trouterSession,
+	resyncPending *atomic.Bool,
+) {
 	hbInterval := trouterHeartbeatInterval(sess.heartbeatSec)
 
-	hbTicker := time.NewTicker(hbInterval)
-	defer hbTicker.Stop()
+	hbCh, stop := c.newTrouterKeepaliveTicker(hbInterval)
+	defer stop()
 
-	c.runTrouterKeepaliveLoop(ctx, sess, hbTicker.C, c.watchdogNow, hbInterval+suspendWatchdogDrift)
+	c.runTrouterKeepaliveLoopWithRollover(
+		sessCtx,
+		sess,
+		hbCh,
+		c.watchdogNow,
+		hbInterval+suspendWatchdogDrift,
+		func() {
+			c.attemptTrouterRollover(connCtx, sessCtx, sess, resyncPending)
+		},
+	)
 }
 
 func (c *Client) runTrouterKeepaliveLoop(
@@ -702,13 +979,66 @@ func (c *Client) runTrouterKeepaliveLoop(
 	nowFn func() time.Time,
 	suspendThreshold time.Duration,
 ) {
+	c.runTrouterKeepaliveLoopWithRollover(ctx, sess, hbCh, nowFn, suspendThreshold, nil)
+}
+
+func (c *Client) handleKeepaliveTTLExpiry(
+	sess *trouterSession,
+	rolloverFn func(),
+	rolloverDone chan struct{},
+) (chan struct{}, bool, bool) {
+	if sess.suspendDetected.Load() {
+		c.logger.Debug("Trouter session TTL expired after wall-clock jump; reconnecting")
+		c.closeWS(sess.wsConn)
+
+		return rolloverDone, true, true
+	}
+
+	if rolloverFn == nil {
+		c.logger.Debug("Trouter session TTL approaching expiry; reconnecting")
+		c.fallbackTrouterTTLExpiry(sess)
+
+		return rolloverDone, true, true
+	}
+
+	if rolloverDone == nil {
+		ch := make(chan struct{})
+
+		c.wg.Go(func() {
+			defer close(ch)
+
+			rolloverFn()
+		})
+
+		return ch, false, true
+	}
+
+	return rolloverDone, false, false
+}
+
+func (c *Client) runTrouterKeepaliveLoopWithRollover(
+	ctx context.Context,
+	sess *trouterSession,
+	hbCh <-chan time.Time,
+	nowFn func() time.Time,
+	suspendThreshold time.Duration,
+	rolloverFn func(),
+) {
 	prevWall := nowFn().Round(0)
+
+	var rolloverDone chan struct{}
 
 	for {
 		select {
 		case <-ctx.Done():
 			return
+		case <-rolloverDone:
+			return
 		case <-hbCh:
+			if sess.handedOff.Load() {
+				return
+			}
+
 			nowWall := nowFn().Round(0)
 			wallDelta := nowWall.Sub(prevWall)
 			prevWall = nowWall
@@ -718,15 +1048,16 @@ func (c *Client) runTrouterKeepaliveLoop(
 			}
 
 			if !sess.expiresAt.IsZero() && nowWall.After(sess.expiresAt) {
-				if sess.suspendDetected.Load() {
-					c.logger.Debug("Trouter session TTL expired after wall-clock jump; reconnecting")
-					c.closeWS(sess.wsConn)
-				} else {
-					c.logger.Debug("Trouter session TTL approaching expiry; reconnecting")
-					c.closeSessionWS(sess, fmt.Errorf("%w: trouter session TTL expired", ErrRoutineReconnect))
+				var done, skipPing bool
+
+				rolloverDone, done, skipPing = c.handleKeepaliveTTLExpiry(sess, rolloverFn, rolloverDone)
+				if done {
+					return
 				}
 
-				return
+				if skipPing {
+					continue
+				}
 			}
 
 			pingSeq := c.wsPingSeq.Add(1)
@@ -760,20 +1091,28 @@ func (c *Client) readTrouterLoop(ctx context.Context, sess *trouterSession) erro
 
 		c.lastWsActivity.Store(time.Now().Unix())
 
-		frameErr := c.handleSocketIOFrame(sess, string(data))
+		frameErr := c.handleSocketIOFrame(ctx, sess, string(data))
 		if frameErr != nil {
 			return frameErr
 		}
 	}
 }
 
-func (c *Client) handleSocketIOFrame(sess *trouterSession, frame string) error {
+func formatSocketIOAck(msgID string) string {
+	if id, hasDataAck := strings.CutSuffix(msgID, "+"); hasDataAck {
+		return "6:::" + id + "+[]"
+	}
+
+	return "6:::" + msgID
+}
+
+func (c *Client) handleSocketIOFrame(ctx context.Context, sess *trouterSession, frame string) error {
 	if frame == "2" {
 		return c.writeWSFrame(sess.wsConn, "3")
 	}
 
 	if strings.HasPrefix(frame, "42") {
-		c.handleSocketIOEvent(frame[2:])
+		c.handleSocketIOEvent(ctx, sess, frame[2:])
 
 		return nil
 	}
@@ -805,19 +1144,7 @@ func (c *Client) handleSocketIOFrame(sess *trouterSession, frame string) error {
 	case "3":
 		return c.handleTrouterMessageFrame(sess, data)
 	case "5":
-		if msgID != "" {
-			ackID := strings.TrimSuffix(msgID, "+")
-
-			ackErr := c.writeWSFrame(sess.wsConn, "6:::"+ackID)
-			if ackErr != nil {
-				return ackErr
-			}
-		}
-
-		c.logger.Debugf("Trouter event frame: %s", truncateBody([]byte(data)))
-		c.handleSocketIOEvent(data)
-
-		return nil
+		return c.handleSocketIOEventFrame(ctx, sess, msgID, data)
 	case "6":
 		c.logger.Tracef("Trouter ack frame: %s", frame)
 		c.resolveWsPing(data)
@@ -860,9 +1187,343 @@ func (c *Client) handleTrouterMessageFrame(sess *trouterSession, payload string)
 	return nil
 }
 
-func (c *Client) handleSocketIOEvent(raw string) {
-	if strings.Contains(raw, "trouter.message_loss") {
-		c.logger.Debug("Trouter signaled message_loss")
+type trouterSocketIOEvent struct {
+	Name string            `json:"name"`
+	Args []json.RawMessage `json:"args"`
+}
+
+type trouterMessageLossArg struct {
+	DroppedIndicators []struct {
+		Tag  string `json:"tag"`
+		ETag string `json:"etag"`
+	} `json:"droppedIndicators"`
+}
+
+func (c *Client) handleSocketIOEventFrame(ctx context.Context, sess *trouterSession, msgID, data string) error {
+	if msgID != "" {
+		ackErr := c.writeWSFrame(sess.wsConn, formatSocketIOAck(msgID))
+		if ackErr != nil {
+			return ackErr
+		}
+
+		c.logger.Debugf("Trouter event frame (id=%s): %s", msgID, truncateBody([]byte(data)))
+	} else {
+		c.logger.Debugf("Trouter event frame: %s", truncateBody([]byte(data)))
+	}
+
+	c.handleSocketIOEvent(ctx, sess, data)
+
+	return nil
+}
+
+func extractMessageLossArg(trimmed string) (json.RawMessage, bool) {
+	switch trimmed[0] {
+	case '{':
+		var ev trouterSocketIOEvent
+
+		err := json.Unmarshal([]byte(trimmed), &ev)
+		if err != nil {
+			return nil, true
+		}
+
+		if ev.Name != "trouter.message_loss" {
+			return nil, false
+		}
+
+		if len(ev.Args) > 0 {
+			return ev.Args[0], true
+		}
+
+		return nil, true
+	case '[':
+		var tuple []json.RawMessage
+
+		err := json.Unmarshal([]byte(trimmed), &tuple)
+		if err != nil || len(tuple) == 0 {
+			return nil, true
+		}
+
+		var name string
+
+		nameErr := json.Unmarshal(tuple[0], &name)
+		if nameErr != nil || name != "trouter.message_loss" {
+			return nil, false
+		}
+
+		if len(tuple) > 1 {
+			return tuple[1], true
+		}
+
+		return nil, true
+	default:
+		return nil, true
+	}
+}
+
+func extractMessageLossKey(raw string) (string, bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || !strings.Contains(trimmed, "trouter.message_loss") {
+		return "", false
+	}
+
+	argRaw, isLoss := extractMessageLossArg(trimmed)
+	if !isLoss {
+		return "", false
+	}
+
+	if len(argRaw) == 0 {
+		return trimmed, true
+	}
+
+	var arg trouterMessageLossArg
+
+	err := json.Unmarshal(argRaw, &arg)
+	if err != nil || len(arg.DroppedIndicators) == 0 {
+		return trimmed, true
+	}
+
+	parts := make([]string, 0, len(arg.DroppedIndicators))
+	for _, ind := range arg.DroppedIndicators {
+		parts = append(parts, ind.Tag+"="+ind.ETag)
+	}
+
+	slices.Sort(parts)
+
+	return strings.Join(parts, ";"), true
+}
+
+func (c *Client) handleSocketIOEvent(ctx context.Context, sess *trouterSession, raw string) {
+	key, isLoss := extractMessageLossKey(raw)
+	if !isLoss {
+		return
+	}
+
+	c.handleTrouterMessageLoss(ctx, sess, key)
+}
+
+func (c *Client) messageLossCooldown() time.Duration {
+	if c.msgLossCooldown > 0 {
+		return c.msgLossCooldown
+	}
+
+	return trouterMessageLossCooldown
+}
+
+func (c *Client) messageLossRetryDelay(attempt int) time.Duration {
+	base := 2 * time.Second
+	if c.msgLossRetryBase > 0 {
+		base = c.msgLossRetryBase
+	}
+
+	return time.Duration(attempt) * base
+}
+
+func (c *Client) remainingMessageLossCooldownLocked(now time.Time) time.Duration {
+	if c.lastMsgLossResync.IsZero() {
+		return 0
+	}
+
+	cooldown := c.messageLossCooldown()
+	elapsed := now.Sub(c.lastMsgLossResync)
+
+	if elapsed >= 0 && elapsed < cooldown {
+		return cooldown - elapsed
+	}
+
+	return 0
+}
+
+func (c *Client) handleTrouterMessageLoss(ctx context.Context, sess *trouterSession, key string) {
+	now := c.watchdogNow()
+
+	c.msgLossMu.Lock()
+
+	if key != "" && key == c.lastMsgLossKey {
+		dedupElapsed := now.Sub(c.lastMsgLossAt)
+		if dedupElapsed >= 0 && dedupElapsed < trouterMessageLossDedupWindow {
+			c.msgLossMu.Unlock()
+			c.logger.Trace("Trouter signaled duplicate message_loss; ignoring")
+
+			return
+		}
+	}
+
+	c.lastMsgLossKey = key
+	c.lastMsgLossAt = now
+
+	if sess != nil && !sess.connectedAt.IsZero() {
+		graceElapsed := now.Sub(sess.connectedAt)
+		if graceElapsed >= 0 && graceElapsed < trouterMessageLossStartupGrace {
+			c.msgLossMu.Unlock()
+			c.logger.Debug("Trouter signaled message_loss during post-connect grace window; skipping redundant resync")
+
+			return
+		}
+	}
+
+	if c.isMessageLossAborted(ctx) {
+		c.msgLossMu.Unlock()
+
+		return
+	}
+
+	if c.msgLossResyncing {
+		c.msgLossPending = true
+		c.msgLossPendingSess = sess
+		c.msgLossMu.Unlock()
+		c.logger.Debug("Trouter signaled mid-session message_loss while resync is active; coalescing trailing resync")
+
+		return
+	}
+
+	initialDelay := c.remainingMessageLossCooldownLocked(now)
+	c.msgLossResyncing = true
+
+	if initialDelay == 0 {
+		c.lastMsgLossResync = now
+	}
+
+	c.msgLossMu.Unlock()
+
+	if initialDelay > 0 {
+		c.logger.Debugf("Trouter signaled mid-session message_loss during resync cooldown; deferring resync by %s", initialDelay.Round(time.Millisecond))
+	} else {
+		c.logger.Warn("Trouter signaled mid-session message_loss; resyncing conversations")
+	}
+
+	c.wg.Go(func() {
+		c.runMessageLossResyncLoop(ctx, sess, initialDelay)
+	})
+}
+
+func (c *Client) runMessageLossResyncLoop(ctx context.Context, sess *trouterSession, delay time.Duration) {
+	released := false
+
+	defer func() {
+		if released {
+			return
+		}
+
+		c.msgLossMu.Lock()
+		c.msgLossResyncing = false
+		c.msgLossPending = false
+		c.msgLossPendingSess = nil
+		c.msgLossMu.Unlock()
+	}()
+
+	curSess := sess
+	deferred := delay > 0
+
+	for {
+		if delay > 0 {
+			if sleepContext(ctx, delay) != nil || c.isMessageLossAborted(ctx) {
+				return
+			}
+		}
+
+		if deferred {
+			c.msgLossMu.Lock()
+			if c.msgLossPending {
+				curSess = c.msgLossPendingSess
+				c.msgLossPending = false
+				c.msgLossPendingSess = nil
+			}
+
+			c.lastMsgLossResync = c.watchdogNow()
+			c.msgLossMu.Unlock()
+
+			c.logger.Warn("Trouter signaled mid-session message_loss; resyncing conversations")
+		}
+
+		if c.isMessageLossAborted(ctx) {
+			return
+		}
+
+		c.resyncAfterMessageLoss(ctx, curSess)
+
+		if c.isMessageLossAborted(ctx) {
+			return
+		}
+
+		var hasPending bool
+
+		curSess, delay, hasPending = c.takePendingMessageLoss()
+		if !hasPending {
+			released = true
+
+			return
+		}
+
+		deferred = true
+	}
+}
+
+func (c *Client) takePendingMessageLoss() (*trouterSession, time.Duration, bool) {
+	c.msgLossMu.Lock()
+	defer c.msgLossMu.Unlock()
+
+	if !c.msgLossPending {
+		c.msgLossResyncing = false
+		c.msgLossPendingSess = nil
+
+		return nil, 0, false
+	}
+
+	nextSess := c.msgLossPendingSess
+	c.msgLossPending = false
+	c.msgLossPendingSess = nil
+
+	delay := c.remainingMessageLossCooldownLocked(c.watchdogNow())
+
+	return nextSess, delay, true
+}
+
+func (c *Client) isMessageLossAborted(ctx context.Context) bool {
+	return ctx.Err() != nil || c.loggedOut.Load() || c.sessionExpired.Load()
+}
+
+func (c *Client) resyncAfterMessageLoss(ctx context.Context, sess *trouterSession) {
+	const maxAttempts = 3
+
+	var err error
+
+	for attempt := 1; attempt <= maxAttempts; attempt++ {
+		err = c.UpdateChannels(ctx)
+		if err == nil {
+			break
+		}
+
+		if errors.Is(err, ErrAuthExpired) {
+			c.handleSessionExpired(err)
+
+			return
+		}
+
+		if c.isMessageLossAborted(ctx) {
+			return
+		}
+
+		c.logger.Warnf("Trouter message_loss resync: updating channels failed %d/%d: %v", attempt, maxAttempts, err)
+
+		if attempt == maxAttempts {
+			break
+		}
+
+		if sleepContext(ctx, c.messageLossRetryDelay(attempt)) != nil {
+			return
+		}
+	}
+
+	if err != nil || c.isMessageLossAborted(ctx) {
+		return
+	}
+
+	if sess != nil && sess.wsConn != nil && !c.isCurrentWS(sess.wsConn) && !sess.handedOff.Load() {
+		return
+	}
+
+	if c.OnWsConnect != nil {
+		go c.OnWsConnect()
 	}
 }
 
@@ -974,6 +1635,9 @@ func decodeGzipBase64(encoded string) ([]byte, error) {
 }
 
 func (c *Client) handleTrouterEvent(ev *trouterEventMessage) {
+	c.trouterEventMu.Lock()
+	defer c.trouterEventMu.Unlock()
+
 	switch ev.ResourceType {
 	case "NewMessage", "MessageUpdate":
 		c.handleTrouterChatEvent(ev.ResourceType, ev.Resource)
@@ -1022,16 +1686,8 @@ func (c *Client) handleTrouterChatEvent(resourceType string, resource json.RawMe
 		})
 
 		return
-	case "ThreadActivity/TopicUpdate":
-		c.handleTopicActivity(convID, fromMRI, raw.Content)
-
-		return
-	case "ThreadActivity/AddMember":
-		c.handleMemberActivity(convID, fromMRI, raw.Content, true)
-
-		return
-	case "ThreadActivity/DeleteMember":
-		c.handleMemberActivity(convID, fromMRI, raw.Content, false)
+	case "ThreadActivity/TopicUpdate", "ThreadActivity/AddMember", "ThreadActivity/DeleteMember":
+		c.handleThreadActivity(convID, fromMRI, &raw)
 
 		return
 	}
@@ -1160,8 +1816,41 @@ func (c *Client) recordPostedEmitted(msg *ChatMessage) {
 	}
 }
 
+func emittedEventKey(kind, convID, id string) string {
+	baseConv, _ := splitMessageIDParam(convID)
+	if kind == "" || baseConv == "" || id == "" {
+		return ""
+	}
+
+	return kind + "\x00" + baseConv + "\x00" + id
+}
+
+func (c *Client) isEventEmitted(kind, convID, id string) bool {
+	if c.emittedEvents == nil {
+		return false
+	}
+
+	key := emittedEventKey(kind, convID, id)
+
+	return key != "" && c.emittedEvents.Contains(key)
+}
+
+func (c *Client) recordEventEmitted(kind, convID, id string) {
+	if c.emittedEvents == nil {
+		return
+	}
+
+	if key := emittedEventKey(kind, convID, id); key != "" {
+		c.emittedEvents.Add(key, struct{}{})
+	}
+}
+
 func (c *Client) emitChatEvent(evType, teamID string, msg *ChatMessage, ts time.Time) {
 	if evType == EventPosted && c.isPostedEmitted(msg) {
+		return
+	}
+
+	if evType == EventPostDeleted && c.isEventEmitted(EventPostDeleted, msg.ConversationID, msg.ID) {
 		return
 	}
 
@@ -1178,6 +1867,10 @@ func (c *Client) emitChatEvent(evType, teamID string, msg *ChatMessage, ts time.
 
 	if emitted && evType == EventPosted {
 		c.recordPostedEmitted(msg)
+	}
+
+	if emitted && evType == EventPostDeleted {
+		c.recordEventEmitted(EventPostDeleted, msg.ConversationID, msg.ID)
 	}
 }
 
@@ -1247,7 +1940,44 @@ func hasReactionUser(users []ReactionUser, mri string) bool {
 	return false
 }
 
-func (c *Client) handleTopicActivity(convID, fromMRI, content string) {
+func (c *Client) handleThreadActivity(convID, fromMRI string, raw *rawChatMessage) {
+	var (
+		evType  string
+		emitted bool
+	)
+
+	switch raw.MessageType {
+	case "ThreadActivity/TopicUpdate":
+		evType = EventChannelTopic
+		if c.isEventEmitted(evType, convID, raw.ID) {
+			return
+		}
+
+		emitted = c.handleTopicActivity(convID, fromMRI, raw.Content)
+	case "ThreadActivity/AddMember":
+		evType = EventMemberAdded
+		if c.isEventEmitted(evType, convID, raw.ID) {
+			return
+		}
+
+		emitted = c.handleMemberActivity(convID, fromMRI, raw.Content, true)
+	case "ThreadActivity/DeleteMember":
+		evType = EventMemberRemoved
+		if c.isEventEmitted(evType, convID, raw.ID) {
+			return
+		}
+
+		emitted = c.handleMemberActivity(convID, fromMRI, raw.Content, false)
+	default:
+		return
+	}
+
+	if emitted {
+		c.recordEventEmitted(evType, convID, raw.ID)
+	}
+}
+
+func (c *Client) handleTopicActivity(convID, fromMRI, content string) bool {
 	topic := stdhtml.UnescapeString(extractXMLTagValue(content, "value"))
 
 	c.Users.mu.Lock()
@@ -1259,7 +1989,7 @@ func (c *Client) handleTopicActivity(convID, fromMRI, content string) {
 	}
 	c.Users.mu.Unlock()
 
-	c.emitMessage(&Message{
+	return c.emitMessage(&Message{
 		Type:      EventChannelTopic,
 		Channel:   convID,
 		UserID:    fromMRI,
@@ -1340,7 +2070,7 @@ func (c *Client) updateConversationMembersLocked(convID string, targets []string
 	})
 }
 
-func (c *Client) handleMemberActivity(convID, fromMRI, content string, added bool) {
+func (c *Client) handleMemberActivity(convID, fromMRI, content string, added bool) bool {
 	rawTargets := extractAllXMLTagValues(content, "target")
 	targets := make([]string, 0, len(rawTargets))
 
@@ -1351,7 +2081,7 @@ func (c *Client) handleMemberActivity(convID, fromMRI, content string, added boo
 	}
 
 	if len(targets) == 0 {
-		return
+		return false
 	}
 
 	myMRI := c.selfUserMRI()
@@ -1365,7 +2095,7 @@ func (c *Client) handleMemberActivity(convID, fromMRI, content string, added boo
 		evType = EventMemberAdded
 	}
 
-	c.emitMessage(&Message{
+	return c.emitMessage(&Message{
 		Type:      evType,
 		Channel:   convID,
 		UserID:    fromMRI,
@@ -1553,7 +2283,7 @@ func (c *Client) closeSessionWS(sess *trouterSession, cause error) bool {
 	c.wsConnected.Store(false)
 	c.wsMu.Unlock()
 
-	c.failWsPingWaiters(errTrouterClosed)
+	c.failWsPingWaitersFor(conn, errTrouterClosed)
 
 	_ = conn.Close()
 
@@ -1575,7 +2305,11 @@ func (c *Client) closeWS(target *websocket.Conn) {
 	c.wsConnected.Store(false)
 	c.wsMu.Unlock()
 
-	c.failWsPingWaiters(errTrouterClosed)
+	if target == nil {
+		c.failWsPingWaitersFor(nil, errTrouterClosed)
+	} else {
+		c.failWsPingWaitersFor(conn, errTrouterClosed)
+	}
 
 	if conn != nil {
 		_ = conn.Close()
@@ -1602,10 +2336,10 @@ func (c *Client) WsPing(ctx context.Context) error {
 
 	c.wsPingMu.Lock()
 	if c.wsPingWaiters == nil {
-		c.wsPingWaiters = make(map[string]chan error)
+		c.wsPingWaiters = make(map[string]wsPingWaiter)
 	}
 
-	c.wsPingWaiters[seq] = ch
+	c.wsPingWaiters[seq] = wsPingWaiter{conn: conn, ch: ch}
 	c.wsPingMu.Unlock()
 
 	cleanup := func() {
@@ -1658,7 +2392,7 @@ func (c *Client) resolveWsPing(ackData string) {
 
 	c.wsPingMu.Lock()
 
-	ch, ok := c.wsPingWaiters[ackID]
+	w, ok := c.wsPingWaiters[ackID]
 	if ok {
 		delete(c.wsPingWaiters, ackID)
 	}
@@ -1667,19 +2401,37 @@ func (c *Client) resolveWsPing(ackData string) {
 
 	if ok {
 		select {
-		case ch <- nil:
+		case w.ch <- nil:
 		default:
 		}
 	}
 }
 
-func (c *Client) failWsPingWaiters(err error) {
+func (c *Client) failWsPingWaitersFor(conn *websocket.Conn, err error) {
 	c.wsPingMu.Lock()
-	waiters := c.wsPingWaiters
-	c.wsPingWaiters = make(map[string]chan error)
+
+	var toFail []chan error
+
+	if conn == nil {
+		toFail = make([]chan error, 0, len(c.wsPingWaiters))
+		for _, w := range c.wsPingWaiters {
+			toFail = append(toFail, w.ch)
+		}
+
+		c.wsPingWaiters = make(map[string]wsPingWaiter)
+	} else {
+		for seq, w := range c.wsPingWaiters {
+			if w.conn == conn {
+				toFail = append(toFail, w.ch)
+
+				delete(c.wsPingWaiters, seq)
+			}
+		}
+	}
+
 	c.wsPingMu.Unlock()
 
-	for _, ch := range waiters {
+	for _, ch := range toFail {
 		select {
 		case ch <- err:
 		default:
@@ -1694,7 +2446,7 @@ func (c *Client) isCurrentWS(conn *websocket.Conn) bool {
 	return c.wsConn == conn
 }
 
-func (c *Client) notifyWsConnected(sessionCtx context.Context, conn *websocket.Conn, reconnecting bool) {
+func (c *Client) notifyWsConnected(sessionCtx context.Context, conn *websocket.Conn, reconnecting bool, resyncPending *atomic.Bool) {
 	c.emitMessage(&Message{
 		Type:      EventConnected,
 		Timestamp: time.Now(),
@@ -1702,6 +2454,10 @@ func (c *Client) notifyWsConnected(sessionCtx context.Context, conn *websocket.C
 
 	if reconnecting {
 		c.wg.Go(func() {
+			if resyncPending != nil {
+				defer resyncPending.Store(false)
+			}
+
 			c.resyncAfterReconnect(sessionCtx, conn)
 		})
 

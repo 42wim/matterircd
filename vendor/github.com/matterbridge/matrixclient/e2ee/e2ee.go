@@ -153,7 +153,16 @@ func (h helper) primeOwnKeys(ctx context.Context, m *crypto.OlmMachine) {
 // DeviceVerified implements matrixclient.DeviceVerifier. It resolves trust from
 // the crypto store only: the machine's cached resolvers (ResolveTrustContext,
 // IsUserTrusted) mutate unsynchronized fields shared with the sync handling.
-func (h helper) DeviceVerified(ctx context.Context) (bool, error) { //nolint:gocyclo,funlen
+func (h helper) DeviceVerified(ctx context.Context) (bool, error) {
+	return h.deviceVerified(ctx, nil)
+}
+
+// DeviceVerifiedWithConfirm implements matrixclient.ConfirmingDeviceVerifier.
+func (h helper) DeviceVerifiedWithConfirm(ctx context.Context, confirm func(context.Context) error) (bool, error) {
+	return h.deviceVerified(ctx, confirm)
+}
+
+func (h helper) deviceVerified(ctx context.Context, confirm func(context.Context) error) (bool, error) { //nolint:gocyclo,funlen
 	m := h.Machine()
 	if m == nil {
 		return false, nil
@@ -166,9 +175,16 @@ func (h helper) DeviceVerified(ctx context.Context) (bool, error) { //nolint:goc
 
 	// The local store can retain a device (and its trust) that was deleted
 	// server-side. This read-only request does not touch the crypto store.
-	_, err = h.client.GetDeviceInfo(ctx, h.client.DeviceID)
-	if err != nil {
-		return false, fmt.Errorf("get own device %s from server: %w", h.client.DeviceID, err)
+	if confirm != nil {
+		err = confirm(ctx)
+		if err != nil {
+			return false, err
+		}
+	} else {
+		_, err = h.client.GetDeviceInfo(ctx, h.client.DeviceID)
+		if err != nil {
+			return false, fmt.Errorf("get own device %s from server: %w", h.client.DeviceID, err)
+		}
 	}
 
 	switch dev.Trust {

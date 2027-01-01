@@ -526,6 +526,14 @@ func TestWsReceiverRoutineReconnectClassification(t *testing.T) {
 		t.Fatalf("expected abnormal close logged at error, got %q", abruptLogs)
 	}
 
+	if strings.Contains(abruptLogs, "&model.AppError{") {
+		t.Fatalf("expected human-readable websocket close error without raw struct dump, got %q", abruptLogs)
+	}
+
+	if !strings.Contains(abruptLogs, "websocket closed:") {
+		t.Fatalf("expected websocket closed prefix in error log, got %q", abruptLogs)
+	}
+
 	suspendLogs, suspendErr := runWsReceiverCloseTest(t, websocket.CloseGoingAway, true)
 	if errors.Is(suspendErr, ErrRoutineReconnect) {
 		t.Fatalf("suspend-closed socket must not be classified as ErrRoutineReconnect, got %v", suspendErr)
@@ -535,7 +543,227 @@ func TestWsReceiverRoutineReconnectClassification(t *testing.T) {
 		t.Fatalf("expected suspend-closed socket logged at error, got %q", suspendLogs)
 	}
 
+	if strings.Contains(suspendLogs, "&model.AppError{") {
+		t.Fatalf("expected human-readable suspend close error without raw struct dump, got %q", suspendLogs)
+	}
+
 	if wrapRoutineWSCloseError(nil) != nil {
 		t.Fatal("expected nil error to remain nil")
 	}
+}
+
+func TestCheckAliveSkipsFallbackPingDuringReconnect(t *testing.T) {
+	var pingHits atomic.Int32
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v4/system/ping" {
+			pingHits.Add(1)
+			w.WriteHeader(http.StatusBadGateway)
+
+			return
+		}
+
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	newClient := func() (*Client, *model.WebSocketClient) {
+		c := New(testUsername, "pass", "team", strings.TrimPrefix(srv.URL, "http://"), "")
+		c.NoTLS = true
+		c.Client = model.NewAPIv4Client(srv.URL)
+		ws := &model.WebSocketClient{}
+		c.WsClient = ws
+		c.WsConnected = true
+		c.connectedAt.Store(time.Now().Add(-time.Hour).Unix())
+		c.lastWsActivity.Store(time.Now().Add(-2 * time.Minute).Unix())
+
+		return c, ws
+	}
+
+	cases := []struct {
+		name  string
+		setup func(*Client, *model.WebSocketClient)
+	}{
+		{
+			name:  "suspendClosedWs marked",
+			setup: func(c *Client, ws *model.WebSocketClient) { c.suspendClosedWs = ws },
+		},
+		{
+			name:  "wsReconnecting active",
+			setup: func(c *Client, _ *model.WebSocketClient) { c.wsReconnecting.Store(1) },
+		},
+		{
+			name:  "reconnectBusy active",
+			setup: func(c *Client, _ *model.WebSocketClient) { c.reconnectBusy.Store(true) },
+		},
+		{
+			name:  "WsConnected false",
+			setup: func(c *Client, _ *model.WebSocketClient) { c.WsConnected = false },
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			pingHits.Store(0)
+
+			c, ws := newClient()
+			tc.setup(c, ws)
+
+			ctx, cancel := context.WithCancel(t.Context())
+			tickCh := make(chan time.Time)
+			aliveCh := make(chan bool, 1)
+			done := make(chan struct{})
+
+			go func() {
+				defer close(done)
+
+				c.checkAliveLoop(ctx, tickCh, time.Millisecond, aliveCh)
+			}()
+
+			tickCh <- time.Now()
+			// Unbuffered tickCh: the second send only completes after tick 1 has been
+			// fully processed and the loop has returned to select.
+			tickCh <- time.Now()
+
+			cancel()
+			<-done
+
+			if got := pingHits.Load(); got != 0 {
+				t.Fatalf("expected 0 fallback HTTP pings while %s, got %d", tc.name, got)
+			}
+
+			select {
+			case alive := <-aliveCh:
+				t.Fatalf("expected no aliveChan report while %s, got %v", tc.name, alive)
+			default:
+			}
+		})
+	}
+
+	t.Run("connected silent socket still runs fallback HTTP ping", func(t *testing.T) {
+		pingHits.Store(0)
+
+		c, _ := newClient()
+
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+
+		tickCh := make(chan time.Time)
+		aliveCh := make(chan bool, 1)
+		done := make(chan struct{})
+
+		go func() {
+			defer close(done)
+
+			c.checkAliveLoop(ctx, tickCh, time.Millisecond, aliveCh)
+		}()
+
+		tickCh <- time.Now()
+
+		select {
+		case alive := <-aliveCh:
+			if alive {
+				t.Fatal("expected alive=false for failed fallback HTTP ping")
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for alive check report")
+		}
+
+		cancel()
+		<-done
+
+		if got := pingHits.Load(); got != 3 {
+			t.Fatalf("expected 3 fallback HTTP ping attempts for silent connected socket, got %d", got)
+		}
+	})
+}
+
+func TestCheckAliveMidRetryAndCheckConnectionSkipDuringReconnect(t *testing.T) {
+	newSilentClient := func(url string) *Client {
+		c := New(testUsername, "pass", "team", strings.TrimPrefix(url, "http://"), "")
+		c.NoTLS = true
+		c.Client = model.NewAPIv4Client(url)
+		c.WsClient = &model.WebSocketClient{}
+		c.WsConnected = true
+		c.connectedAt.Store(time.Now().Add(-2 * time.Minute).Unix())
+		c.lastWsActivity.Store(time.Now().Add(-time.Minute).Unix())
+
+		return c
+	}
+
+	t.Run("mid-retry abort stops remaining attempts when reconnect starts", func(t *testing.T) {
+		var attempts atomic.Int32
+
+		var c *Client
+
+		midRetrySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if attempts.Add(1) == 1 {
+				c.wsReconnecting.Store(1)
+			}
+
+			w.WriteHeader(http.StatusInternalServerError)
+		}))
+		defer midRetrySrv.Close()
+
+		c = newSilentClient(midRetrySrv.URL)
+
+		alive, report := c.checkAliveOnce(t.Context(), time.Millisecond)
+		if alive || report {
+			t.Fatalf("expected (false, false) when reconnect begins mid-retry, got (%v, %v)", alive, report)
+		}
+
+		if got := attempts.Load(); got != 1 {
+			t.Fatalf("expected checkAliveOnce to stop after 1 attempt, got %d", got)
+		}
+	})
+
+	t.Run("checkConnection skips recovery if reconnect starts during wait", func(t *testing.T) {
+		var pingHits atomic.Int32
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			pingHits.Add(1)
+			w.WriteHeader(http.StatusInternalServerError)
+		}))
+		defer srv.Close()
+
+		c := newSilentClient(srv.URL)
+
+		var discCalls atomic.Int32
+
+		c.OnWsDisconnect = func(error) { discCalls.Add(1) }
+
+		ctx, cancel := context.WithCancel(t.Context())
+		aliveCh := make(chan bool)
+		done := make(chan struct{})
+
+		go func() {
+			defer close(done)
+
+			c.checkConnectionLoop(ctx, aliveCh, 15*time.Millisecond)
+		}()
+
+		aliveCh <- false
+
+		c.reconnectBusy.Store(true)
+
+		// Sending true on the unbuffered channel blocks until checkConnectionLoop
+		// finishes waiting, sees isReconnectInProgress()==true, skips recovery,
+		// and re-enters the select loop.
+		select {
+		case aliveCh <- true:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for checkConnectionLoop to resume after skipped recovery")
+		}
+
+		cancel()
+		<-done
+
+		if got := pingHits.Load(); got != 0 {
+			t.Fatalf("expected 0 fallback HTTP pings when reconnect started during wait, got %d", got)
+		}
+
+		if got := discCalls.Load(); got != 0 {
+			t.Fatalf("expected 0 OnWsDisconnect callbacks when reconnect started during wait, got %d", got)
+		}
+	})
 }

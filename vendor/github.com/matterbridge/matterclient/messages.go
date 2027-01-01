@@ -37,7 +37,7 @@ func (m *Client) CreatePost(ctx context.Context, post *model.Post) (*model.Post,
 	retryCount := 0
 
 	for {
-		m.apiLogger.Warnf("CreatePost: User: %s (%s), Channel: %s (%s) #%d", userName, post.UserId, channelName, post.ChannelId, retryCount)
+		m.apiLogger.Debugf("CreatePost: User: %s (%s), Channel: %s (%s) #%d", userName, post.UserId, channelName, post.ChannelId, retryCount)
 
 		res, resp, err := m.Client.CreatePost(ctx, post)
 		if err == nil {
@@ -72,7 +72,7 @@ func (m *Client) CreatePost(ctx context.Context, post *model.Post) (*model.Post,
 func (m *Client) DeleteMessage(ctx context.Context, postID string) error {
 	retryCount := 0
 	for {
-		m.apiLogger.Warnf("DeleteMessage: PostID: %s #%d", postID, retryCount)
+		m.apiLogger.Debugf("DeleteMessage: PostID: %s #%d", postID, retryCount)
 
 		resp, err := m.Client.DeletePost(ctx, postID)
 		if err == nil {
@@ -100,7 +100,7 @@ func (m *Client) EditMessage(ctx context.Context, postID string, text string) (s
 
 	retryCount := 0
 	for {
-		m.apiLogger.Warnf("EditMessage: PostID: %s #%d", postID, retryCount)
+		m.apiLogger.Debugf("EditMessage: PostID: %s #%d", postID, retryCount)
 
 		res, resp, err := m.Client.UpdatePost(ctx, postID, post)
 		if err == nil {
@@ -128,7 +128,7 @@ func (m *Client) EditMessage(ctx context.Context, postID string, text string) (s
 func (m *Client) GetFileInfo(ctx context.Context, fileID string) (*model.FileInfo, error) {
 	retryCount := 0
 	for {
-		m.apiLogger.Warnf("GetFileInfo: FileID: %s #%d", fileID, retryCount)
+		m.apiLogger.Debugf("GetFileInfo: FileID: %s #%d", fileID, retryCount)
 
 		res, resp, err := m.Client.GetFileInfo(ctx, fileID)
 		if err == nil {
@@ -268,7 +268,7 @@ func (m *Client) GetPost(ctx context.Context, postID string) (*model.Post, error
 	// Fallback to REST API
 	retryCount := 0
 	for {
-		m.apiLogger.Warnf("GetPost: PostID: %s #%d", postID, retryCount)
+		m.apiLogger.Debugf("GetPost: PostID: %s #%d", postID, retryCount)
 
 		post, resp, err := m.Client.GetPost(ctx, postID, "")
 		if err == nil {
@@ -313,7 +313,7 @@ func (m *Client) GetPosts(ctx context.Context, channelID string, limit int) *mod
 	perPage := min(limit, batchSize)
 
 	for fetched < limit {
-		m.apiLogger.Warnf("GetPosts: Channel: %s (%s), Page: %d, PerPage: %d #%d", channelName, channelID, idx, perPage, retryCount)
+		m.apiLogger.Debugf("GetPosts: Channel: %s (%s), Page: %d, PerPage: %d #%d", channelName, channelID, idx, perPage, retryCount)
 
 		res, resp, err := m.Client.GetPostsForChannel(ctx, channelID, idx, perPage, "", false, false)
 		if err != nil {
@@ -383,7 +383,7 @@ func (m *Client) GetPostThread(ctx context.Context, postID string) *model.PostLi
 
 	retryCount := 0
 	for {
-		m.apiLogger.Warnf("GetPostThread: PostID: %s #%d", postID, retryCount)
+		m.apiLogger.Debugf("GetPostThread: PostID: %s #%d", postID, retryCount)
 
 		res, resp, err := m.Client.GetPostThreadWithOpts(ctx, postID, "", opts)
 		if err == nil {
@@ -436,7 +436,7 @@ func (m *Client) GetPostsSince(ctx context.Context, channelID string, time int64
 	retryCount := 0
 
 	for {
-		m.apiLogger.Warnf("GetPostsSince: Channel: %s (%s), Since: %d #%d", channelName, channelID, time, retryCount)
+		m.apiLogger.Debugf("GetPostsSince: Channel: %s (%s), Since: %d #%d", channelName, channelID, time, retryCount)
 
 		res, resp, err := m.Client.GetPostsSince(ctx, channelID, time, false)
 		if err == nil {
@@ -468,7 +468,7 @@ func (m *Client) GetPostsSince(ctx context.Context, channelID string, time int64
 func (m *Client) GetPublicLink(ctx context.Context, filename string) string {
 	retryCount := 0
 	for {
-		m.apiLogger.Infof("GetPublicLink: file: %s #%d", filename, retryCount)
+		m.apiLogger.Debugf("GetPublicLink: FileID: %s #%d", filename, retryCount)
 
 		res, resp, err := m.Client.GetFileLink(ctx, filename)
 		if err == nil {
@@ -504,7 +504,7 @@ func (m *Client) GetPublicLinks(ctx context.Context, filenames []string) []strin
 func (m *Client) PatchPost(ctx context.Context, postID string, patch *model.PostPatch) (*model.Post, error) {
 	retryCount := 0
 	for {
-		m.apiLogger.Warnf("PatchPost: PostID: %s #%d", postID, retryCount)
+		m.apiLogger.Debugf("PatchPost: PostID: %s #%d", postID, retryCount)
 
 		post, resp, err := m.Client.PatchPost(ctx, postID, patch)
 		if err == nil {
@@ -539,7 +539,7 @@ func (m *Client) PostMessage(ctx context.Context, channelID string, text string,
 	retryCount := 0
 
 	for {
-		m.apiLogger.Warnf("PostMessage: Channel: %s (%s), RootID: %s #%d", channelName, channelID, rootID, retryCount)
+		m.apiLogger.Debugf("PostMessage: Channel: %s (%s), RootID: %s #%d", channelName, channelID, rootID, retryCount)
 
 		res, resp, err := m.Client.CreatePost(ctx, post)
 		if err == nil {
@@ -575,7 +575,7 @@ func (m *Client) PostMessageWithFiles(ctx context.Context, channelID string, tex
 	retryCount := 0
 
 	for {
-		m.apiLogger.Warnf("PostMessageWithFiles: Channel: %s (%s), RootID %s #%d", channelName, channelID, rootID, retryCount)
+		m.apiLogger.Debugf("PostMessageWithFiles: Channel: %s (%s), RootID %s #%d", channelName, channelID, rootID, retryCount)
 
 		res, resp, err := m.Client.CreatePost(ctx, post)
 		if err == nil {
@@ -606,7 +606,7 @@ func (m *Client) SearchPosts(ctx context.Context, query string) *model.PostList 
 
 	retryCount := 0
 	for {
-		m.apiLogger.Warnf("SearchPosts: query: %s #%d", query, retryCount)
+		m.apiLogger.Debugf("SearchPosts: query_len=%d #%d", len(query), retryCount)
 
 		res, resp, err := m.Client.SearchPosts(ctx, teamID, query, false)
 		if err == nil {
@@ -639,7 +639,7 @@ func (m *Client) SendDirectMessage(ctx context.Context, toUserID string, msg str
 }
 
 func (m *Client) SendDirectMessageProps(ctx context.Context, toUserID string, msg string, rootID string, props map[string]any) error {
-	m.logger.Debugf("SendDirectMessage to %s, msg %s", toUserID, msg)
+	m.logger.Debugf("SendDirectMessage to %s (len=%d)", toUserID, len(msg))
 
 	userID := m.currentUserID()
 	if userID == "" {
@@ -667,7 +667,7 @@ func (m *Client) SendDirectMessageProps(ctx context.Context, toUserID string, ms
 	retryCount := 0
 
 	for {
-		m.apiLogger.Warnf("SendDirectMessageProps: CreatePost: User: %s (%s), Channel: %s (%s) #%d", userName, post.UserId, channelName, post.ChannelId, retryCount)
+		m.apiLogger.Debugf("SendDirectMessageProps: CreatePost: User: %s (%s), Channel: %s (%s) #%d", userName, post.UserId, channelName, post.ChannelId, retryCount)
 
 		res, resp, err := m.Client.CreatePost(ctx, post)
 		if err == nil {
@@ -693,7 +693,7 @@ func (m *Client) SendDirectMessageProps(ctx context.Context, toUserID string, ms
 func (m *Client) SaveReaction(ctx context.Context, reaction *model.Reaction) (*model.Reaction, error) {
 	retryCount := 0
 	for {
-		m.apiLogger.Warnf("SaveReaction: PostID: %s, Emoji: %s #%d", reaction.PostId, reaction.EmojiName, retryCount)
+		m.apiLogger.Debugf("SaveReaction: PostID: %s #%d", reaction.PostId, retryCount)
 
 		res, resp, err := m.Client.SaveReaction(ctx, reaction)
 		if err == nil {
@@ -707,7 +707,7 @@ func (m *Client) SaveReaction(ctx context.Context, reaction *model.Reaction) (*m
 			continue
 		}
 
-		m.logger.Errorf("SaveReaction failed for %s (emoji: %s): %v", reaction.PostId, reaction.EmojiName, err)
+		m.logger.Errorf("SaveReaction failed for %s: %v", reaction.PostId, err)
 
 		return nil, err
 	}
@@ -716,7 +716,7 @@ func (m *Client) SaveReaction(ctx context.Context, reaction *model.Reaction) (*m
 func (m *Client) DeleteReaction(ctx context.Context, reaction *model.Reaction) error {
 	retryCount := 0
 	for {
-		m.apiLogger.Warnf("DeleteReaction: PostID: %s, Emoji: %s #%d", reaction.PostId, reaction.EmojiName, retryCount)
+		m.apiLogger.Debugf("DeleteReaction: PostID: %s #%d", reaction.PostId, retryCount)
 
 		resp, err := m.Client.DeleteReaction(ctx, reaction)
 		if err == nil {
@@ -730,7 +730,7 @@ func (m *Client) DeleteReaction(ctx context.Context, reaction *model.Reaction) e
 			continue
 		}
 
-		m.logger.Errorf("DeleteReaction failed for %s (emoji: %s): %v", reaction.PostId, reaction.EmojiName, err)
+		m.logger.Errorf("DeleteReaction failed for %s: %v", reaction.PostId, err)
 
 		return err
 	}
@@ -741,7 +741,7 @@ func (m *Client) UploadFile(ctx context.Context, data []byte, channelID string, 
 	retryCount := 0
 
 	for {
-		m.apiLogger.Warnf("UploadFile: Channel: %s (%s), filename: %s #%d", channelName, channelID, filename, retryCount)
+		m.apiLogger.Debugf("UploadFile: Channel: %s (%s), size=%dB #%d", channelName, channelID, len(data), retryCount)
 
 		f, resp, err := m.Client.UploadFile(ctx, data, channelID, filename)
 		if err == nil && f != nil && len(f.FileInfos) > 0 {
@@ -759,7 +759,7 @@ func (m *Client) UploadFile(ctx context.Context, data []byte, channelID string, 
 			continue
 		}
 
-		m.logger.Errorf("UploadFile failed for %s: %v", filename, err)
+		m.logger.Errorf("UploadFile failed for channel %s (%s): %v", channelName, channelID, err)
 
 		return "", err
 	}
@@ -809,7 +809,7 @@ func (m *Client) parseActionPost(ctx context.Context, rmsg *Message) {
 	// we don't have the user, refresh the userlist
 	user := m.GetUser(ctx, data.UserId)
 	if user == nil {
-		m.logger.Infof("User '%v' is not known, ignoring message '%#v'", data.UserId, data)
+		m.logger.Infof("User '%s' is not known, ignoring post id=%s channel=%s type=%s", data.UserId, data.Id, data.ChannelId, data.Type)
 		return
 	}
 

@@ -1,13 +1,16 @@
 package googlechatclient
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 )
 
 type errReader struct {
@@ -423,5 +426,306 @@ func TestWebChannelNonStopErrorsAreNotRoutineReconnect(t *testing.T) {
 	err = c2.streamWebChannelLoop(t.Context(), sess, keepaliveErrCh)
 	if polls != 1 || !errors.Is(err, suspendErr) || errors.Is(err, ErrRoutineReconnect) {
 		t.Fatalf("expected post-read suspend error after 1 poll, got polls=%d err=%v", polls, err)
+	}
+}
+
+func TestWebChannelWatchdogBackdatesDisconnectedAtOnSuspend(t *testing.T) {
+	c := New(Credentials{})
+	c.SetCacheClearCutoff(10 * time.Minute)
+	c.SetForceSyncOnReconnect(true)
+	c.wsConnected.Store(true)
+
+	c.Users.mu.Lock()
+	c.storeConversationLocked(&Conversation{
+		ID:              "space/SUSPEND",
+		Type:            ConversationSpace,
+		DisplayName:     "Suspend Test",
+		Members:         []string{"u-1"},
+		MembershipState: protoMembershipJoined,
+	})
+	c.Users.membersSynced["space/SUSPEND"] = struct{}{}
+	c.Users.mu.Unlock()
+
+	var (
+		clockMu     sync.Mutex
+		now         = time.Now().Add(-3 * time.Hour).Round(0)
+		startedOnce sync.Once
+		started     = make(chan struct{})
+	)
+
+	nowFn := func() time.Time {
+		clockMu.Lock()
+		ts := now
+		clockMu.Unlock()
+
+		startedOnce.Do(func() { close(started) })
+
+		return ts
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	tickCh := make(chan time.Time, 1)
+	errCh := make(chan error, 1)
+	done := make(chan struct{})
+
+	go func() {
+		defer close(done)
+
+		c.runWebChannelWatchdogLoop(ctx, cancel, tickCh, nowFn, errCh)
+	}()
+
+	// Wait until prevWall is captured, then advance wall clock by 3h to simulate
+	// system suspend/resume.
+	<-started
+	clockMu.Lock()
+	preSleep := now
+	now = time.Now().Round(0)
+	clockMu.Unlock()
+
+	tickCh <- now
+
+	<-done
+
+	var suspendErr error
+
+	select {
+	case suspendErr = <-errCh:
+	default:
+		t.Fatal("expected suspend error on errCh")
+	}
+
+	if !strings.Contains(suspendErr.Error(), "wall-clock jump detected") {
+		t.Fatalf("unexpected suspend error: %v", suspendErr)
+	}
+
+	// Simulate markStreamDisconnected running post-wake: it must keep the
+	// pre-sleep disconnectedAt set by the watchdog.
+	c.markStreamDisconnected(t.Context(), suspendErr)
+
+	gotDisc := c.disconnectedAt.Load()
+	if gotDisc != preSleep.UnixNano() {
+		t.Fatalf("expected backdated disconnectedAt %d, got %d", preSleep.UnixNano(), gotDisc)
+	}
+
+	if !c.flushChannelMemberCacheOnReconnect() {
+		t.Fatal("expected Space member sync cache flush after 3h suspend when ForceSyncOnReconnect is enabled")
+	}
+
+	if _, ready := c.cachedSyncedMembers("space/SUSPEND"); ready {
+		t.Fatal("expected membersSynced to be cleared after suspend cache flush")
+	}
+}
+
+func TestWebChannelWatchdogBackdatePreservesEarlierAndCoversCancelRace(t *testing.T) {
+	t.Run("preserves earlier pre-existing disconnectedAt", func(t *testing.T) {
+		c := New(Credentials{})
+		nowWall := time.Now().Round(0)
+		earlier := nowWall.Add(-5 * time.Hour).UnixNano()
+		c.disconnectedAt.Store(earlier)
+
+		c.backdateDisconnectedAt(nowWall, 2*time.Hour)
+
+		if got := c.disconnectedAt.Load(); got != earlier {
+			t.Fatalf("expected earlier disconnectedAt %d preserved, got %d", earlier, got)
+		}
+	})
+
+	t.Run("backdates post-wake disconnectedAt if session cancels before tick", func(t *testing.T) {
+		c := New(Credentials{})
+
+		var (
+			clockMu     sync.Mutex
+			now         = time.Now().Add(-2 * time.Hour).Round(0)
+			startedOnce sync.Once
+			started     = make(chan struct{})
+		)
+
+		nowFn := func() time.Time {
+			clockMu.Lock()
+			ts := now
+			clockMu.Unlock()
+
+			startedOnce.Do(func() { close(started) })
+
+			return ts
+		}
+
+		ctx, cancel := context.WithCancel(t.Context())
+		tickCh := make(chan time.Time)
+		errCh := make(chan error, 1)
+		done := make(chan struct{})
+
+		go func() {
+			defer close(done)
+
+			c.runWebChannelWatchdogLoop(ctx, cancel, tickCh, nowFn, errCh)
+		}()
+
+		<-started
+
+		clockMu.Lock()
+		preSleep := now
+		postWake := time.Now().Round(0)
+		now = postWake
+		clockMu.Unlock()
+
+		c.disconnectedAt.Store(postWake.UnixNano())
+		cancel()
+		<-done
+
+		if got := c.disconnectedAt.Load(); got != preSleep.UnixNano() {
+			t.Fatalf("expected post-wake disconnectedAt %d backdated to %d, got %d", postWake.UnixNano(), preSleep.UnixNano(), got)
+		}
+	})
+
+	t.Run("does not backdate on normal logout abort", func(t *testing.T) {
+		c := New(Credentials{})
+		c.aborted.Store(true)
+
+		var (
+			clockMu     sync.Mutex
+			now         = time.Now().Add(-2 * time.Hour).Round(0)
+			startedOnce sync.Once
+			started     = make(chan struct{})
+		)
+
+		nowFn := func() time.Time {
+			clockMu.Lock()
+			ts := now
+			clockMu.Unlock()
+
+			startedOnce.Do(func() { close(started) })
+
+			return ts
+		}
+
+		ctx, cancel := context.WithCancel(t.Context())
+		tickCh := make(chan time.Time)
+		errCh := make(chan error, 1)
+		done := make(chan struct{})
+
+		go func() {
+			defer close(done)
+
+			c.runWebChannelWatchdogLoop(ctx, cancel, tickCh, nowFn, errCh)
+		}()
+
+		<-started
+
+		clockMu.Lock()
+		now = time.Now().Round(0)
+		clockMu.Unlock()
+
+		cancel()
+		<-done
+
+		if got := c.disconnectedAt.Load(); got != 0 {
+			t.Fatalf("expected disconnectedAt to remain 0 on aborted shutdown, got %d", got)
+		}
+	})
+}
+
+func TestRunWebChannelSessionAwaitsWatchdogBeforeReturning(t *testing.T) {
+	var (
+		clockMu        sync.Mutex
+		now            = time.Now().Add(-3 * time.Hour).Round(0)
+		preSleep       = now
+		watchdogActive = make(chan struct{})
+		watchdogOnce   sync.Once
+	)
+
+	c := newTestAuthClient(map[string]string{
+		"SID":     "sid-val",
+		"SAPISID": "sapisid-val",
+		"OSID":    "osid-val",
+	}, func(req *http.Request) (*http.Response, error) {
+		switch {
+		case strings.HasSuffix(req.URL.Path, "/webchannel/register"):
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     make(http.Header),
+				Body:       io.NopCloser(strings.NewReader("")),
+			}, nil
+		case strings.HasSuffix(req.URL.Path, "/webchannel/events_encoded") && req.URL.Query().Get("TYPE") == "init":
+			hdr := make(http.Header)
+			hdr.Set("X-Http-Initial-Response", `[[0,["c","sid-e2e","",8]]]`)
+
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     hdr,
+				Body:       io.NopCloser(strings.NewReader("")),
+			}, nil
+		case req.Method == http.MethodPost && strings.HasSuffix(req.URL.Path, "/webchannel/events_encoded"):
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     make(http.Header),
+				Body:       io.NopCloser(strings.NewReader("ok")),
+			}, nil
+		case req.Method == http.MethodGet && strings.HasSuffix(req.URL.Path, "/webchannel/events_encoded"):
+			// Long-poll: wait until the watchdog has captured preSleep, then simulate
+			// a 3h suspend/resume followed by an immediate post-wake socket error.
+			select {
+			case <-watchdogActive:
+			case <-req.Context().Done():
+				return nil, req.Context().Err()
+			}
+
+			clockMu.Lock()
+			now = time.Now().Round(0)
+			clockMu.Unlock()
+
+			return nil, errors.New("connection reset by peer")
+		default:
+			return nil, fmt.Errorf("unexpected test request: %s %s", req.Method, req.URL.String())
+		}
+	})
+	c.streamClient = c.httpClient
+	c.SetCacheClearCutoff(10 * time.Minute)
+	c.SetForceSyncOnReconnect(true)
+	c.watchdogClock = func() time.Time {
+		clockMu.Lock()
+		ts := now
+		clockMu.Unlock()
+
+		watchdogOnce.Do(func() { close(watchdogActive) })
+
+		return ts
+	}
+
+	c.Users.mu.Lock()
+	c.storeConversationLocked(&Conversation{
+		ID:              "space/E2E",
+		Type:            ConversationSpace,
+		DisplayName:     "E2E Suspend",
+		Members:         []string{"u-1"},
+		MembershipState: protoMembershipJoined,
+	})
+	c.Users.membersSynced["space/E2E"] = struct{}{}
+	c.Users.mu.Unlock()
+
+	err := c.runWebChannelSession(t.Context(), false)
+	if err == nil {
+		t.Fatal("expected socket error from runWebChannelSession")
+	}
+
+	// Watchdog must have already exited and backdated disconnectedAt before
+	// runWebChannelSession returned, without waiting for c.wg.Wait().
+	if got := c.disconnectedAt.Load(); got != preSleep.UnixNano() {
+		t.Fatalf("expected disconnectedAt backdated to %d before return, got %d", preSleep.UnixNano(), got)
+	}
+
+	if !c.flushChannelMemberCacheOnReconnect() {
+		t.Fatal("expected Space member cache flush after post-wake socket error")
+	}
+
+	// Simulating session 2 clearing disconnectedAt must not be poisoned by a
+	// lingering session 1 watchdog goroutine.
+	c.disconnectedAt.Store(0)
+	c.wg.Wait()
+
+	if got := c.disconnectedAt.Load(); got != 0 {
+		t.Fatalf("expected disconnectedAt to remain 0 after session 2 reset, got %d", got)
 	}
 }

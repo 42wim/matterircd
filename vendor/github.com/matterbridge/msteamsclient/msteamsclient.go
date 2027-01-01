@@ -38,6 +38,7 @@ const (
 	postCacheSize           = 2000
 	emotionCacheSize        = 2000
 	emittedPostedSize       = 2000
+	emittedEventsSize       = 1000
 	sentCacheSize           = 256
 	messageChanCap          = 100
 )
@@ -131,16 +132,28 @@ type Client struct {
 	scopeTokens map[string]accessTokenEntry
 
 	// wsReconnectMu serializes Trouter reconnects; wsMu guards wsConn, activeSess, and endpoint metadata.
-	wsReconnectMu sync.Mutex
-	wsMu          sync.RWMutex
-	wsWriteMu     sync.Mutex
-	wsConn        *websocket.Conn
-	activeSess    *trouterSession
-	trouterEPID   string
-	trouterSURL   string
-	wsPingSeq     atomic.Uint64
-	wsPingMu      sync.Mutex
-	wsPingWaiters map[string]chan error
+	wsReconnectMu      sync.Mutex
+	wsMu               sync.RWMutex
+	wsWriteMu          sync.Mutex
+	trouterEventMu     sync.Mutex
+	msgLossMu          sync.Mutex
+	lastMsgLossKey     string
+	lastMsgLossAt      time.Time
+	lastMsgLossResync  time.Time
+	msgLossResyncing   bool
+	msgLossPending     bool
+	msgLossPendingSess *trouterSession
+	msgLossCooldown    time.Duration
+	msgLossRetryBase   time.Duration
+	wsConn             *websocket.Conn
+	activeSess         *trouterSession
+	trouterEPID        string
+	trouterSURL        string
+	wsPingSeq          atomic.Uint64
+	wsPingMu           sync.Mutex
+	wsPingWaiters      map[string]wsPingWaiter
+	trouterTickerFn    func(time.Duration) (<-chan time.Time, func())
+	trouterOverlapWait func(oldSessCtx, nextCtx context.Context, nextExited <-chan struct{})
 
 	httpClient *http.Client
 	apiStats   apiStatsCounters
@@ -148,6 +161,7 @@ type Client struct {
 	postCache     *lru.Cache[string, *ChatMessage]
 	emotionCache  *lru.Cache[string, map[string][]ReactionUser]
 	emittedPosted *lru.Cache[string, struct{}]
+	emittedEvents *lru.Cache[string, struct{}]
 	sentCache     *lru.Cache[string, struct{}]
 
 	typingLock     sync.Mutex
@@ -168,6 +182,7 @@ func New(cred Credentials) *Client {
 	postCache, _ := lru.New[string, *ChatMessage](postCacheSize)
 	emotionCache, _ := lru.New[string, map[string][]ReactionUser](emotionCacheSize)
 	emittedPosted, _ := lru.New[string, struct{}](emittedPostedSize)
+	emittedEvents, _ := lru.New[string, struct{}](emittedEventsSize)
 	sentCache, _ := lru.New[string, struct{}](sentCacheSize)
 
 	c := &Client{
@@ -180,9 +195,10 @@ func New(cred Credentials) *Client {
 		postCache:        postCache,
 		emotionCache:     emotionCache,
 		emittedPosted:    emittedPosted,
+		emittedEvents:    emittedEvents,
 		sentCache:        sentCache,
 		lastTypingSent:   make(map[string]time.Time),
-		wsPingWaiters:    make(map[string]chan error),
+		wsPingWaiters:    make(map[string]wsPingWaiter),
 		rootLogger:       rootLogger,
 		logger:           logger,
 		rootAPILogger:    rootAPILogger,
@@ -382,9 +398,7 @@ func (c *Client) Login(ctx context.Context) error {
 	c.sessionExpiredErr.Store(nil)
 	c.disconnectedAt.Store(0)
 
-	if c.emittedPosted != nil {
-		c.emittedPosted.Purge()
-	}
+	c.resetEmittedCaches()
 
 	loginCtx, cancel := context.WithCancel(ctx)
 
@@ -501,6 +515,16 @@ func (c *Client) Logout(_ context.Context) error {
 	return nil
 }
 
+func (c *Client) resetEmittedCaches() {
+	if c.emittedPosted != nil {
+		c.emittedPosted.Purge()
+	}
+
+	if c.emittedEvents != nil {
+		c.emittedEvents.Purge()
+	}
+}
+
 func (c *Client) purgeCaches() {
 	c.typingLock.Lock()
 	clear(c.lastTypingSent)
@@ -514,9 +538,7 @@ func (c *Client) purgeCaches() {
 		c.emotionCache.Purge()
 	}
 
-	if c.emittedPosted != nil {
-		c.emittedPosted.Purge()
-	}
+	c.resetEmittedCaches()
 
 	if c.sentCache != nil {
 		c.sentCache.Purge()
