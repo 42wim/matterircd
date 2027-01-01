@@ -100,23 +100,35 @@ type Client struct {
 	rootAPILogger *logrus.Logger
 }
 
-func New(cred Credentials) *Client {
+const (
+	logPrefix    = "slackclient"
+	apiLogPrefix = "slackclient: API"
+)
+
+func newPrefixedLogger(prefix string) *logrus.Logger {
+	l := logrus.New()
+	l.SetFormatter(&prefixed.TextFormatter{
+		PrefixPadding: len(prefix) + 1,
+		DisableColors: false,
+		FullTimestamp: true,
+	})
+
+	return l
+}
+
+func newLoggers() (*logrus.Logger, *logrus.Logger) {
 	// Logger for the rest of slackclient
-	rootLogger := logrus.New()
-	rootLogger.SetFormatter(&prefixed.TextFormatter{
-		PrefixPadding: 13,
-		DisableColors: false,
-		FullTimestamp: true,
-	})
+	rootLogger := newPrefixedLogger(logPrefix)
 	// Logger for Slack API calls
-	rootAPILogger := logrus.New()
-	rootAPILogger.SetFormatter(&prefixed.TextFormatter{
-		PrefixPadding: 18,
-		DisableColors: false,
-		FullTimestamp: true,
-	})
+	rootAPILogger := newPrefixedLogger(apiLogPrefix)
 	// Default to higher than "warn" to not log anything
 	rootAPILogger.SetLevel(logrus.ErrorLevel)
+
+	return rootLogger, rootAPILogger
+}
+
+func New(cred Credentials) *Client {
+	rootLogger, rootAPILogger := newLoggers()
 
 	return &Client{
 		cred:            cred,
@@ -134,9 +146,9 @@ func New(cred Credentials) *Client {
 		sending:         make(map[string]int),
 		sentCh:          make(chan struct{}),
 		rootLogger:      rootLogger,
-		logger:          rootLogger.WithFields(logrus.Fields{"prefix": "slackclient"}),
+		logger:          rootLogger.WithFields(logrus.Fields{"prefix": logPrefix}),
 		rootAPILogger:   rootAPILogger,
-		apiLogger:       rootAPILogger.WithFields(logrus.Fields{"prefix": "slackclient: API"}),
+		apiLogger:       rootAPILogger.WithFields(logrus.Fields{"prefix": apiLogPrefix}),
 	}
 }
 

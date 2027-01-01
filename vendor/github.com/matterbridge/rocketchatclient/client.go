@@ -128,9 +128,9 @@ func New(ctx context.Context, cred Credentials, h Handler, opts ...Option) (*Cli
 		ctx:             clientCtx,
 		cancel:          cancel,
 		rootLogger:      rootLogger,
-		logger:          rootLogger.WithFields(logrus.Fields{"prefix": "rocketchatclient"}),
+		logger:          rootLogger.WithFields(logrus.Fields{"prefix": logPrefix}),
 		rootAPILogger:   rootAPILogger,
-		apiLogger:       rootAPILogger.WithFields(logrus.Fields{"prefix": "rocketchatclient: API"}),
+		apiLogger:       rootAPILogger.WithFields(logrus.Fields{"prefix": apiLogPrefix}),
 		cache:           cache,
 		eventCh:         make(chan ddpEvent, eventQueueSize),
 		roomDeleteSubs:  make(map[string]string),
@@ -170,20 +170,26 @@ func New(ctx context.Context, cred Credentials, h Handler, opts ...Option) (*Cli
 	return c, nil
 }
 
-func newLoggers() (*logrus.Logger, *logrus.Logger) {
-	rootLogger := logrus.New()
-	rootLogger.SetFormatter(&prefixed.TextFormatter{
-		PrefixPadding: 13,
+const (
+	logPrefix    = "rocketchatclient"
+	apiLogPrefix = "rocketchatclient: API"
+)
+
+func newPrefixedLogger(prefix string) *logrus.Logger {
+	l := logrus.New()
+	l.SetFormatter(&prefixed.TextFormatter{
+		PrefixPadding: len(prefix) + 1,
 		DisableColors: false,
 		FullTimestamp: true,
 	})
 
-	rootAPILogger := logrus.New()
-	rootAPILogger.SetFormatter(&prefixed.TextFormatter{
-		PrefixPadding: 18,
-		DisableColors: false,
-		FullTimestamp: true,
-	})
+	return l
+}
+
+func newLoggers() (*logrus.Logger, *logrus.Logger) {
+	rootLogger := newPrefixedLogger(logPrefix)
+
+	rootAPILogger := newPrefixedLogger(apiLogPrefix)
 	rootAPILogger.SetLevel(logrus.ErrorLevel)
 
 	return rootLogger, rootAPILogger

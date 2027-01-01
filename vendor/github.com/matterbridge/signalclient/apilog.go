@@ -16,22 +16,28 @@ import (
 	"github.com/sirupsen/logrus"
 )
 
-func newLoggers() (*logrus.Logger, *logrus.Logger) {
-	// Logger for signalclient internals (matching matterclient's PrefixPadding: 13).
-	rootLogger := logrus.New()
-	rootLogger.SetFormatter(&prefixed.TextFormatter{
-		PrefixPadding: 13,
+const (
+	logPrefix    = "signalclient"
+	apiLogPrefix = "signalclient: API"
+)
+
+func newPrefixedLogger(prefix string) *logrus.Logger {
+	l := logrus.New()
+	l.SetFormatter(&prefixed.TextFormatter{
+		PrefixPadding: len(prefix) + 1,
 		DisableColors: false,
 		FullTimestamp: true,
 	})
 
-	// Logger for signalmeow / Signal API calls (matching matterclient's PrefixPadding: 18 and default ErrorLevel).
-	rootAPILogger := logrus.New()
-	rootAPILogger.SetFormatter(&prefixed.TextFormatter{
-		PrefixPadding: 18,
-		DisableColors: false,
-		FullTimestamp: true,
-	})
+	return l
+}
+
+func newLoggers() (*logrus.Logger, *logrus.Logger) {
+	// Logger for signalclient internals.
+	rootLogger := newPrefixedLogger(logPrefix)
+
+	// Logger for signalmeow / Signal API calls (default ErrorLevel).
+	rootAPILogger := newPrefixedLogger(apiLogPrefix)
 	rootAPILogger.SetLevel(logrus.ErrorLevel)
 
 	return rootLogger, rootAPILogger

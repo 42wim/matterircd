@@ -152,8 +152,8 @@ func New(cred Credentials) *Client {
 	configureSignalNetwork()
 
 	rootLogger, rootAPILogger := newLoggers()
-	logger := rootLogger.WithFields(logrus.Fields{"prefix": "signalclient"})
-	apiLogger := rootAPILogger.WithFields(logrus.Fields{"prefix": "signalclient: API"})
+	logger := rootLogger.WithFields(logrus.Fields{"prefix": logPrefix})
+	apiLogger := rootAPILogger.WithFields(logrus.Fields{"prefix": apiLogPrefix})
 
 	sentCache, _ := lru.New[string, struct{}](sentCacheSize)
 	msgCache, _ := lru.New[string, cachedChatMessage](msgCacheSize)

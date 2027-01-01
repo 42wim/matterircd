@@ -419,23 +419,35 @@ const mattermostIDLen = 26
 // See https://github.com/mattermost/mattermost/blob/master/server/channels/web/params.go
 const mattermostPerPageMax = 200
 
-func New(login string, pass string, team string, server string, mfatoken string) *Client {
+const (
+	logPrefix    = "matterclient"
+	apiLogPrefix = "matterclient: API"
+)
+
+func newPrefixedLogger(prefix string) *logrus.Logger {
+	l := logrus.New()
+	l.SetFormatter(&prefixed.TextFormatter{
+		PrefixPadding: len(prefix) + 1,
+		DisableColors: false,
+		FullTimestamp: true,
+	})
+
+	return l
+}
+
+func newLoggers() (*logrus.Logger, *logrus.Logger) {
 	// Logger for the rest of matterclient
-	rootLogger := logrus.New()
-	rootLogger.SetFormatter(&prefixed.TextFormatter{
-		PrefixPadding: 13,
-		DisableColors: false,
-		FullTimestamp: true,
-	})
+	rootLogger := newPrefixedLogger(logPrefix)
 	// Logger for Mattermost API calls
-	rootAPILogger := logrus.New()
-	rootAPILogger.SetFormatter(&prefixed.TextFormatter{
-		PrefixPadding: 18,
-		DisableColors: false,
-		FullTimestamp: true,
-	})
+	rootAPILogger := newPrefixedLogger(apiLogPrefix)
 	// Default to higher than "warn" to not log anything
 	rootAPILogger.SetLevel(logrus.ErrorLevel)
+
+	return rootLogger, rootAPILogger
+}
+
+func New(login string, pass string, team string, server string, mfatoken string) *Client {
+	rootLogger, rootAPILogger := newLoggers()
 
 	cred := &Credentials{
 		Login:    login,
@@ -471,10 +483,10 @@ func New(login string, pass string, team string, server string, mfatoken string)
 		postCache: postCache,
 
 		rootLogger: rootLogger,
-		logger:     rootLogger.WithFields(logrus.Fields{"prefix": "matterclient"}),
+		logger:     rootLogger.WithFields(logrus.Fields{"prefix": logPrefix}),
 
 		rootAPILogger: rootAPILogger,
-		apiLogger:     rootAPILogger.WithFields(logrus.Fields{"prefix": "matterclient: API"}),
+		apiLogger:     rootAPILogger.WithFields(logrus.Fields{"prefix": apiLogPrefix}),
 
 		lastTypingSent: make(map[string]time.Time),
 

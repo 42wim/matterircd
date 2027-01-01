@@ -176,8 +176,8 @@ type Client struct {
 // New creates a new Microsoft Teams client configured with cred.
 func New(cred Credentials) *Client {
 	rootLogger, rootAPILogger := newLoggers()
-	logger := rootLogger.WithFields(logrus.Fields{"prefix": "msteamsclient"})
-	apiLogger := rootAPILogger.WithFields(logrus.Fields{"prefix": "msteamsclient: API"})
+	logger := rootLogger.WithFields(logrus.Fields{"prefix": logPrefix})
+	apiLogger := rootAPILogger.WithFields(logrus.Fields{"prefix": apiLogPrefix})
 
 	postCache, _ := lru.New[string, *ChatMessage](postCacheSize)
 	emotionCache, _ := lru.New[string, map[string][]ReactionUser](emotionCacheSize)
