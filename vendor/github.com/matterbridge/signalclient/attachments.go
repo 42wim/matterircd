@@ -266,6 +266,7 @@ func downloadSignalPointer(
 	sm *signalmeow.Client,
 	dlFn func(context.Context, *signalpb.AttachmentPointer) ([]byte, error),
 	apiLogger *logrus.Entry,
+	redactLogs *atomic.Int32,
 	ptr *signalpb.AttachmentPointer,
 ) ([]byte, error) {
 	if dlFn != nil {
@@ -279,7 +280,7 @@ func downloadSignalPointer(
 	configureSignalNetwork()
 
 	if apiLogger != nil {
-		zlog := newZerologger(apiLogger)
+		zlog := newZerologger(apiLogger, redactLogs)
 		ctx = zlog.WithContext(ctx)
 	}
 
@@ -297,7 +298,7 @@ func (c *Client) downloadSignalPointerTracked(
 	hasBackend := dlFn != nil || sm != nil
 	start := time.Now()
 
-	data, err := downloadSignalPointer(ctx, sm, dlFn, apiLogger, ptr)
+	data, err := downloadSignalPointer(ctx, sm, dlFn, apiLogger, &c.redactLogs, ptr)
 	tooLarge := (guard != nil && guard.exceeded.Load()) || errors.Is(err, ErrAttachmentTooLarge)
 
 	if tooLarge {
@@ -309,8 +310,8 @@ func (c *Client) downloadSignalPointerTracked(
 		if tooLarge {
 			c.recordAPICall(time.Since(start), nil)
 
-			if c.apiLogger != nil {
-				c.apiLogger.Debugf("DownloadAttachment #0 aborted (%s): %v", time.Since(start).Round(time.Millisecond), err)
+			if entryEnabled(c.apiLogger, logrus.DebugLevel) {
+				c.apiLogger.Debugf("DownloadAttachment #0 aborted (%s): %v", time.Since(start).Round(time.Millisecond), c.redactErr(err))
 			}
 		} else {
 			c.logAPICall("DownloadAttachment", start, err)

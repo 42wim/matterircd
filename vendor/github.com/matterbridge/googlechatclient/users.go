@@ -509,8 +509,8 @@ func (c *Client) enrichUnknownPresences(ctx context.Context, unknownIDs []string
 	}
 
 	assistive, err := c.fetchAssistivePresences(ctx, unknownIDs, singleAttempt)
-	if err != nil {
-		c.logger.Debugf("GetAssistiveFeatures presence lookup failed: %v", err)
+	if err != nil && c.debugEnabled() {
+		c.logger.Debugf("GetAssistiveFeatures presence lookup failed: %v", c.redactErr(err))
 	}
 
 	for _, uid := range unknownIDs {
@@ -841,8 +841,8 @@ func (c *Client) GetStatus(ctx context.Context, userID string) string {
 // GetStatuses batch-fetches normalized status strings for userIDs.
 func (c *Client) GetStatuses(ctx context.Context, userIDs []string) map[string]string {
 	presences, err := c.GetPresences(ctx, userIDs)
-	if err != nil {
-		c.logger.Debugf("Batch presence lookup failed: %v", err)
+	if err != nil && c.debugEnabled() {
+		c.logger.Debugf("Batch presence lookup failed: %v", c.redactErr(err))
 	}
 
 	out := make(map[string]string, len(userIDs))

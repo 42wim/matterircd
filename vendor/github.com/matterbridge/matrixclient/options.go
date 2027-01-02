@@ -65,6 +65,7 @@ type options struct {
 	onDisconnect    func(err error)
 	logLevel        string
 	apiLogLevel     string
+	redactLogs      string
 	skipTLSVerify   bool
 	timeout         time.Duration
 	userAgent       string
@@ -123,4 +124,10 @@ func WithLogLevel(level string) Option {
 // login and initial sync begin, matching SetLogAPICalls.
 func WithLogAPICalls(level string) Option {
 	return func(o *options) { o.apiLogLevel = level }
+}
+
+// WithRedactMessageLogs sets the initial sensitive log redaction level before
+// login and initial sync begin, matching SetRedactMessageLogs.
+func WithRedactMessageLogs(level string) Option {
+	return func(o *options) { o.redactLogs = level }
 }

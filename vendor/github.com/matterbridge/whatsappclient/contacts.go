@@ -399,7 +399,7 @@ func (c *Client) SyncContacts(ctx context.Context) {
 
 	contacts, err := wa.Store.Contacts.GetAllContacts(ctx)
 	if err != nil {
-		c.logger.Warnf("failed to load WhatsApp contacts from store: %v", err)
+		c.logger.Warnf("failed to load WhatsApp contacts from store: %v", c.redactErr(err))
 
 		return
 	}
@@ -458,7 +458,7 @@ func (c *Client) SyncGroups(ctx context.Context) {
 		return callErr
 	})
 	if err != nil {
-		c.logger.Warnf("failed to sync WhatsApp groups: %v", err)
+		c.logger.Warnf("failed to sync WhatsApp groups: %v", c.redactErr(err))
 
 		return
 	}

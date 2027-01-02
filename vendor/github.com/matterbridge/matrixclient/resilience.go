@@ -85,7 +85,7 @@ func (c *Client) applyDeviceName(ctx context.Context) {
 			c.clearOwnDeviceConfirmed()
 		}
 
-		c.logger.Warnf("could not set device name: %s", err)
+		c.logger.Warnf("could not set device name: %s", c.redactErr(err))
 
 		return
 	}
@@ -226,7 +226,7 @@ func (c *Client) onSyncFailed(err error, wait time.Duration) {
 
 	c.resetConnections()
 
-	c.apiLogger.Warnf("sync failed: %s, retrying in %s", err, wait.Round(time.Millisecond))
+	c.apiLogger.Warnf("sync failed: %s, retrying in %s", c.redactErr(err), wait.Round(time.Millisecond))
 
 	if wasConnected {
 		c.notifyDisconnect(err)
@@ -278,7 +278,7 @@ func (c *Client) handleSyncLoopError(err error) (error, bool) {
 		return err, false
 	}
 
-	c.apiLogger.Errorf("relogin: %s", reloginErr)
+	c.apiLogger.Errorf("relogin: %s", c.redactErr(reloginErr))
 
 	if errors.Is(reloginErr, ErrAuthExpired) {
 		c.handleSessionExpired(reloginErr)
@@ -300,7 +300,7 @@ func (c *Client) handleSessionExpired(err error) {
 		return
 	}
 
-	c.apiLogger.Errorf("Matrix session expired; stopping sync loop (re-authentication required): %v", err)
+	c.apiLogger.Errorf("Matrix session expired; stopping sync loop (re-authentication required): %v", c.redactErr(err))
 	c.connected.Store(false)
 	c.clearOwnDeviceConfirmed()
 	c.cancel()
@@ -379,7 +379,7 @@ func (c *Client) HandleRetry(ctx context.Context, name string, err error, curren
 		}
 	}
 
-	c.logger.Warnf("%s failed: %s, retrying in %s (attempt %d/%d)", name, err, wait, current+1, maxLimit)
+	c.logger.Warnf("%s failed: %s, retrying in %s (attempt %d/%d)", name, c.redactErr(err), wait, current+1, maxLimit)
 
 	select {
 	case <-ctx.Done():

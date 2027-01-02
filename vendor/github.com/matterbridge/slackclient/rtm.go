@@ -61,6 +61,7 @@ type slackRTM struct {
 	onConnect     func()
 	logger        *logrus.Entry
 	apiLogger     *logrus.Entry
+	redactLogs    *atomic.Int32
 
 	connMu       sync.Mutex
 	activeConn   *websocket.Conn
@@ -962,8 +963,8 @@ func (r *slackRTM) handleAck(connCtx context.Context, raw json.RawMessage) {
 
 	err := json.Unmarshal(raw, ack)
 	if err != nil {
-		if r.logger != nil {
-			r.logger.Debugf("RTM error unmarshalling ack event: %v", err)
+		if entryEnabled(r.logger, logrus.DebugLevel) {
+			r.logger.Debugf("RTM error unmarshalling ack event: %v", redactErrValue(redactLevelFromAtomic(r.redactLogs), err))
 		}
 
 		return
@@ -1001,8 +1002,8 @@ func (r *slackRTM) handlePong(connCtx context.Context, raw json.RawMessage, dead
 
 	err := json.Unmarshal(raw, &p)
 	if err != nil {
-		if r.logger != nil {
-			r.logger.Debugf("RTM error unmarshalling pong event: %v", err)
+		if entryEnabled(r.logger, logrus.DebugLevel) {
+			r.logger.Debugf("RTM error unmarshalling pong event: %v", redactErrValue(redactLevelFromAtomic(r.redactLogs), err))
 		}
 
 		return

@@ -296,7 +296,7 @@ func (c *Client) refreshXSRFToken(ctx context.Context) error {
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return fmt.Errorf("googlechatclient: fetch /mole/world: %w", err)
+		return fmt.Errorf("googlechatclient: fetch /mole/world: %w", sanitizeRequestError(err))
 	}
 
 	defer resp.Body.Close()
@@ -305,11 +305,7 @@ func (c *Client) refreshXSRFToken(ctx context.Context) error {
 
 	if resp.StatusCode >= http.StatusMultipleChoices && resp.StatusCode < http.StatusBadRequest {
 		loc := resp.Header.Get("Location")
-
-		u, parseErr := url.Parse(loc)
-		if parseErr == nil && u.Host != "" {
-			c.logger.Debugf("/mole/world redirected (%d) to %s%s", resp.StatusCode, u.Host, u.Path)
-		}
+		c.logMoleWorldRedirect(resp.StatusCode, loc)
 
 		if strings.Contains(loc, "accounts.google.com") {
 			return ErrAuthExpired
@@ -608,7 +604,7 @@ func (c *Client) rotateCookiesFailureHint(err error) string {
 func (c *Client) handleUnauthorizedAuthExpired(rotErr, authErr error) error {
 	if isTransientRotateError(rotErr) {
 		c.reauthMu.Unlock()
-		c.logger.Warnf("Deferring auth expiry because RotateCookies failed transiently (%v); will retry", rotErr)
+		c.logger.Warnf("Deferring auth expiry because RotateCookies failed transiently (%v); will retry", c.redactErr(rotErr))
 
 		return fmt.Errorf("googlechatclient: transient RotateCookies failure during reauth: %w", rotErr)
 	}
@@ -647,7 +643,7 @@ func (c *Client) handleUnauthorized(ctx context.Context) error {
 	if !c.recentlyRotatedCookies() {
 		rotErr = c.RotateCookies(ctx)
 		if rotErr != nil && ctx.Err() == nil {
-			c.logger.Warnf("RotateCookies during reauth failed: %v%s", rotErr, c.rotateCookiesFailureHint(rotErr))
+			c.logger.Warnf("RotateCookies during reauth failed: %v%s", c.redactErr(rotErr), c.rotateCookiesFailureHint(rotErr))
 		}
 	}
 
@@ -675,7 +671,7 @@ func (c *Client) handleSessionExpired(err error) {
 		return
 	}
 
-	c.logger.Errorf("Google Chat session expired; stopping background loops (re-authentication required): %v", err)
+	c.logger.Errorf("Google Chat session expired; stopping background loops (re-authentication required): %v", c.redactErr(err))
 	c.connected.Store(false)
 	c.wsConnected.Store(false)
 
@@ -702,7 +698,7 @@ func (c *Client) refreshXSRFWithRecovery(ctx context.Context) error {
 	// while the underlying session cookies are still valid.
 	rotErr := c.RotateCookies(ctx)
 	if rotErr != nil {
-		c.logger.Warnf("RotateCookies during auth recovery failed: %v%s", rotErr, c.rotateCookiesFailureHint(rotErr))
+		c.logger.Warnf("RotateCookies during auth recovery failed: %v%s", c.redactErr(rotErr), c.rotateCookiesFailureHint(rotErr))
 
 		return err
 	}
@@ -839,9 +835,9 @@ func (c *Client) runCookieRotation(ctx context.Context) {
 				}
 
 				if !c.cookieRotateWarned.Swap(true) {
-					c.logger.Warnf("Background RotateCookies failed: %v%s", err, c.rotateCookiesFailureHint(err))
-				} else {
-					c.logger.Debugf("Background RotateCookies failed: %v", err)
+					c.logger.Warnf("Background RotateCookies failed: %v%s", c.redactErr(err), c.rotateCookiesFailureHint(err))
+				} else if c.debugEnabled() {
+					c.logger.Debugf("Background RotateCookies failed: %v", c.redactErr(err))
 				}
 
 				continue

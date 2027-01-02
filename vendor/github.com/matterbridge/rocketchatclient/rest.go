@@ -1252,7 +1252,9 @@ func (c *Client) fetchRoomRoles(ctx context.Context, roomID, roomType string) {
 
 	err = c.doJSON(ctx, http.MethodGet, endpoint, query, nil, &resp, true)
 	if err != nil {
-		c.logger.Debugf("%s for %s: %s", endpoint, roomID, err)
+		if c.debugEnabled() {
+			c.logger.Debugf("%s for %s: %s", endpoint, roomID, c.redactErr(err))
+		}
 
 		return
 	}
@@ -1727,6 +1729,8 @@ func (c *Client) doJSONAttempt(ctx context.Context, method, endpoint, target str
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
+		err = sanitizeRequestError(err)
+
 		if attempt+1 < maxAttempts && method == http.MethodGet && ctx.Err() == nil {
 			return time.Duration(attempt+1) * time.Second, err
 		}
@@ -1977,7 +1981,7 @@ func parseAPIError(statusCode int, body []byte) error {
 	if err != nil {
 		return &APIError{
 			StatusCode: statusCode,
-			Message:    strings.TrimSpace(string(body)),
+			Message:    truncateErrorBody(body),
 		}
 	}
 

@@ -73,7 +73,7 @@ func (c *Client) handleEncryption(_ context.Context, ev *event.Event) {
 
 	if first && c.crypto == nil {
 		// c is already locked, so roomLabel would deadlock.
-		c.logger.Warnf("room %s (%s) is encrypted but end-to-end encryption is not enabled, its messages are unreadable", c.displayNameLocked(ev.RoomID, ch), ev.RoomID)
+		c.logger.Warnf("room %s (%s) is encrypted but end-to-end encryption is not enabled, its messages are unreadable", c.redactRoomDisplayNameLocked(ev.RoomID, ch), ev.RoomID)
 	}
 
 	ch.Unlock()

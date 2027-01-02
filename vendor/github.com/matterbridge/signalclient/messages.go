@@ -443,16 +443,19 @@ func (c *Client) sendGroupContent(ctx context.Context, groupID string, ts uint64
 		}
 
 		if res != nil && len(res.FailedToSendTo) > 0 {
-			failed := c.formatFailedRecipients(res.FailedToSendTo)
 			if len(res.SuccessfullySentTo) == 0 {
-				c.logger.Debugf("SendGroupMessage(%s) failed for all %d recipients: %s",
-					groupID, len(res.FailedToSendTo), failed)
+				if c.debugEnabled() {
+					c.logger.Debugf("SendGroupMessage(%s) failed for all %d recipients: %s",
+						groupID, len(res.FailedToSendTo), c.formatFailedRecipients(res.FailedToSendTo))
+				}
 
 				return res.FailureError()
 			}
 
-			c.logger.Debugf("SendGroupMessage(%s) partially failed (%d/%d recipients): %s",
-				groupID, len(res.FailedToSendTo), len(res.SuccessfullySentTo)+len(res.FailedToSendTo), failed)
+			if c.debugEnabled() {
+				c.logger.Debugf("SendGroupMessage(%s) partially failed (%d/%d recipients): %s",
+					groupID, len(res.FailedToSendTo), len(res.SuccessfullySentTo)+len(res.FailedToSendTo), c.formatFailedRecipients(res.FailedToSendTo))
+			}
 		}
 
 		return nil
@@ -460,23 +463,36 @@ func (c *Client) sendGroupContent(ctx context.Context, groupID string, ts uint64
 }
 
 func (c *Client) formatFailedRecipients(failures []signalmeow.FailedSendResult) string {
+	level := c.redactLevel()
+
 	parts := make([]string, 0, len(failures))
 	for _, f := range failures {
 		id := f.Recipient.String()
 		label := id
 
-		if c.Users != nil {
+		// ContactName, ProfileName, PhoneNumber, and Username (populated from
+		// private contact Nickname in contacts.go) all carry contact PII, so
+		// omit display-name resolution once content redaction is active.
+		if level < redactLevelContent && c.Users != nil {
 			if u := c.GetUser(f.Recipient.UUID.String()); u != nil {
-				if name := userDisplayLabel(u); name != "" {
+				if name := userDisplayLabelForLog(level, u); name != "" {
 					label = fmt.Sprintf("%s (%s)", name, id)
 				}
 			}
 		}
 
-		parts = append(parts, fmt.Sprintf("%s: %v", label, f.Error))
+		parts = append(parts, fmt.Sprintf("%s: %v", label, redactErrValue(level, f.Error)))
 	}
 
 	return strings.Join(parts, "; ")
+}
+
+func userDisplayLabelForLog(level int32, u *User) string {
+	if level >= redactLevelContent {
+		return ""
+	}
+
+	return userDisplayLabel(u)
 }
 
 func userDisplayLabel(u *User) string {

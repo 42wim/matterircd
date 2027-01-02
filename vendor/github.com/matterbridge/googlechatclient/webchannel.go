@@ -126,7 +126,7 @@ func (c *Client) webChannelLoop(ctx context.Context, reconnecting bool) {
 		reconnecting = true
 
 		wait := nextWebChannelReconnectWait(time.Since(sessionStart), b)
-		c.logger.Warnf("WebChannel session ended (%v); reconnecting in %s", err, wait)
+		c.logger.Warnf("WebChannel session ended (%v); reconnecting in %s", c.redactErr(err), wait)
 
 		sleepErr := sleepContext(ctx, wait)
 		if sleepErr != nil {
@@ -193,7 +193,7 @@ func (c *Client) subscribeGroups(ctx context.Context, sess *webChannelSession, r
 
 		subErr := c.sendStreamEvent(ctx, sess, kind, encodeStreamGroupSubscriptionRequest(chunk))
 		if subErr != nil {
-			c.logger.Warnf("WebChannel group subscription failed: %v", subErr)
+			c.logger.Warnf("WebChannel group subscription failed: %v", c.redactErr(subErr))
 
 			sess.subMu.Lock()
 
@@ -330,7 +330,7 @@ func (c *Client) rotateCookiesIfStale(ctx context.Context) {
 
 	err := c.RotateCookies(ctx)
 	if err != nil && ctx.Err() == nil {
-		c.logger.Warnf("Reconnect RotateCookies failed: %v%s", err, c.rotateCookiesFailureHint(err))
+		c.logger.Warnf("Reconnect RotateCookies failed: %v%s", c.redactErr(err), c.rotateCookiesFailureHint(err))
 	}
 }
 
@@ -391,7 +391,7 @@ func (c *Client) resyncAfterReconnect(sessionCtx context.Context, sess *webChann
 			return
 		}
 
-		c.logger.Warnf("WebChannel reconnect: updating channels failed %d/%d: %v", attempt, maxAttempts, err)
+		c.logger.Warnf("WebChannel reconnect: updating channels failed %d/%d: %v", attempt, maxAttempts, c.redactErr(err))
 
 		if attempt == maxAttempts {
 			break
@@ -1244,7 +1244,9 @@ func (c *Client) processWebChannelChunk(sess *webChannelSession, raw []byte, sta
 
 	err := json.Unmarshal(bytes.TrimSpace(raw), &frames)
 	if err != nil {
-		c.logger.Debugf("Ignoring unparseable WebChannel frame: %v", err)
+		if c.debugEnabled() {
+			c.logger.Debugf("Ignoring unparseable WebChannel frame: %v", c.redactErr(err))
+		}
 
 		return
 	}

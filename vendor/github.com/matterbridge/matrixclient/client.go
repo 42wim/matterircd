@@ -90,6 +90,7 @@ type Client struct {
 
 	lastSync             atomic.Int64 // unix nanoseconds of the last processed sync response
 	syncDuration         atomic.Int64 // duration in nanoseconds of the last /sync HTTP request
+	redactLogs           atomic.Int32
 	apiStats             apiStatsCounters
 	authToken            atomic.Pointer[string]
 	forceRelogin         atomic.Bool
@@ -191,6 +192,10 @@ func New(ctx context.Context, cred Credentials, h Handler, opts ...Option) (*Cli
 	ctx, c.cancel = context.WithCancel(ctx)
 	c.ctx = ctx
 
+	if o.redactLogs != "" {
+		c.SetRedactMessageLogs(o.redactLogs)
+	}
+
 	if o.userAgent != "" {
 		mc.UserAgent = o.userAgent
 	}
@@ -199,7 +204,7 @@ func New(ctx context.Context, cred Credentials, h Handler, opts ...Option) (*Cli
 	// so explicit SetStatus calls (e.g. away) are not immediately overwritten.
 	mc.SyncPresence = event.PresenceOffline
 
-	mc.Client.Transport = withAPIStats(newAPILogTransport(newTransport(&o), c.apiLogger, &c.syncDuration, &c.authToken), &c.apiStats)
+	mc.Client.Transport = withRedactLogs(withAPIStats(newAPILogTransport(newTransport(&o), c.apiLogger, &c.syncDuration, &c.authToken), &c.apiStats), &c.redactLogs)
 	// Start retries at 1s (doubling per attempt) for calls that opt into mautrix retries.
 	mc.DefaultHTTPBackoff = time.Second
 
@@ -254,7 +259,7 @@ func New(ctx context.Context, cred Credentials, h Handler, opts ...Option) (*Cli
 	}
 
 	c.applyDeviceName(ctx)
-	c.logger.Infof("found our homeserver %s (user: %s)", c.mc.HomeserverURL, c.mc.UserID)
+	c.logger.Infof("found our homeserver %s (user: %s)", c.mc.HomeserverURL, c.redactUser(string(c.mc.UserID)))
 
 	c.connected.Store(true)
 
@@ -514,7 +519,7 @@ func (c *Client) maybeForceRelogin() bool {
 		return false
 	}
 
-	c.apiLogger.Errorf("reconnect: %s", err)
+	c.apiLogger.Errorf("reconnect: %s", c.redactErr(err))
 
 	if errors.Is(err, ErrAuthExpired) {
 		c.handleSessionExpired(err)
@@ -558,7 +563,7 @@ func (c *Client) syncLoop() {
 
 		delayBase, backoff = nextSyncBackoff(wasConnected, backoff)
 
-		c.apiLogger.Errorf("sync: %s", err)
+		c.apiLogger.Errorf("sync: %s", c.redactErr(err))
 
 		discErr, expired := c.handleSyncLoopError(err)
 		if expired {
@@ -1051,7 +1056,10 @@ func (c *Client) Rooms() []RoomInfo {
 		ch.Unlock()
 
 		if unresolved {
-			c.logger.Debugf("room %s has no name or alias, listing it as %s", roomID, display)
+			if c.debugEnabled() {
+				c.logger.Debugf("room %s has no name or alias, listing it as %s", roomID, c.redactUser(display))
+			}
+
 			c.healRoomName(c.ctx, roomID, ch)
 		}
 
@@ -1634,7 +1642,7 @@ func (c *Client) decryptEvent(ctx context.Context, ev *event.Event) (*event.Even
 	if ev.Content.Parsed == nil {
 		err := ev.Content.ParseRaw(event.EventEncrypted)
 		if err != nil {
-			c.logger.Warnf("failed to parse encrypted event %s: %s", ev.ID, err)
+			c.logger.Warnf("failed to parse encrypted event %s: %s", ev.ID, c.redactErr(err))
 
 			return nil, err
 		}
@@ -1642,7 +1650,9 @@ func (c *Client) decryptEvent(ctx context.Context, ev *event.Event) (*event.Even
 
 	dec, err := c.crypto.Decrypt(ctx, ev)
 	if err != nil {
-		c.logger.Debugf("failed to decrypt event %s in %s (%s): %s", ev.ID, c.roomLabel(ev.RoomID), ev.RoomID, err)
+		if c.debugEnabled() {
+			c.logger.Debugf("failed to decrypt event %s in %s (%s): %s", ev.ID, c.redactRoomLabel(ev.RoomID), ev.RoomID, c.redactErr(err))
+		}
 
 		return nil, err
 	}

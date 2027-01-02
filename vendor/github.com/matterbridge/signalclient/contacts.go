@@ -292,7 +292,9 @@ func (c *Client) loadContactsFromStore(ctx context.Context, sm *signalmeow.Clien
 
 	recipients, err := sm.Store.RecipientStore.LoadAllContacts(ctx)
 	if err != nil {
-		c.logger.Debugf("LoadAllContacts failed: %v", err)
+		if c.debugEnabled() {
+			c.logger.Debugf("LoadAllContacts failed: %v", c.redactErr(err))
+		}
 
 		return
 	}

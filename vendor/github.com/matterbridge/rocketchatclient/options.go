@@ -21,6 +21,7 @@ type options struct {
 	userAgent                 string
 	logLevel                  string
 	logAPICalls               string
+	redactLogs                string
 	sentLRUSize               int
 	msgLRUSize                int
 	reactionLRUSize           int
@@ -65,6 +66,11 @@ func WithLogLevel(level string) Option {
 // WithLogAPICalls sets the initial log level for REST API call logging before authentication.
 func WithLogAPICalls(level string) Option {
 	return func(o *options) { o.logAPICalls = level }
+}
+
+// WithRedactMessageLogs sets the initial sensitive log redaction level before authentication.
+func WithRedactMessageLogs(level string) Option {
+	return func(o *options) { o.redactLogs = level }
 }
 
 // WithUserAgent sets the User-Agent header for REST and WebSocket requests.

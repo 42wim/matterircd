@@ -57,22 +57,6 @@ func (c *Client) displayNameLocked(roomID id.RoomID, ch *Channel) string {
 	return "#unnamed-" + shortRoomID(roomID)
 }
 
-// roomLabel returns the channel name of a room for logging, the room ID if it is unknown.
-func (c *Client) roomLabel(roomID id.RoomID) string {
-	c.RLock()
-	defer c.RUnlock()
-
-	ch, ok := c.channels[roomID]
-	if !ok {
-		return string(roomID)
-	}
-
-	ch.Lock()
-	defer ch.Unlock()
-
-	return c.displayNameLocked(roomID, ch)
-}
-
 // memberNameLocked names a room after its other members, preferring the heroes the
 // server picked for it. It returns "" if there are none. c and ch must be at
 // least read locked.
@@ -259,7 +243,10 @@ func (c *Client) ResolveRoomName(ctx context.Context, roomID id.RoomID) string {
 	if unresolved {
 		err := c.RefreshRoomName(ctx, roomID)
 		if err != nil {
-			c.logger.Debugf("resolving name of %s: %s", roomID, err)
+			if c.debugEnabled() {
+				c.logger.Debugf("resolving name of %s: %s", roomID, c.redactErr(err))
+			}
+
 			// The healer outlives the short deadline of the caller, so it follows the client instead.
 			c.healRoomName(c.ctx, roomID, ch) //nolint:contextcheck
 		}
