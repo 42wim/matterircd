@@ -601,11 +601,16 @@ func startProfilingSummaryLoop(interval time.Duration) (chan struct{}, chan stru
 }
 
 type profilingController struct {
+	// Lock order: opMu serializes apply/stop and always precedes mu.
+	// mu guards state fields only and must never be held across blocking
+	// shutdown or wait operations, so handleUnexpectedServeExit cannot deadlock.
+	opMu            sync.Mutex
 	mu              sync.Mutex
 	stopped         bool
 	server          *http.Server
 	ln              net.Listener
 	serveDone       chan struct{}
+	serveWG         sync.WaitGroup
 	bindAddr        string
 	actualAddr      string
 	summaryStop     chan struct{}
@@ -636,17 +641,21 @@ func (p *profilingController) startServerLocked(bindAddr string) {
 
 	serveDone := make(chan struct{})
 
+	p.mu.Lock()
 	p.server = srv
 	p.ln = ln
 	p.serveDone = serveDone
 	p.bindAddr = bindAddr
 	p.actualAddr = actualAddr
+	p.mu.Unlock()
+
+	p.serveWG.Add(1)
 
 	go func(s *http.Server, l net.Listener, done chan struct{}) {
+		defer p.serveWG.Done()
+		defer close(done)
+
 		serveErr := s.Serve(l)
-
-		close(done)
-
 		if serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
 			p.handleUnexpectedServeExit(s, serveErr)
 		}
@@ -654,14 +663,14 @@ func (p *profilingController) startServerLocked(bindAddr string) {
 }
 
 func (p *profilingController) handleUnexpectedServeExit(s *http.Server, serveErr error) {
-	logger.WithError(serveErr).Error("profiling: HTTP server exited unexpectedly")
-
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
-	if p.server != s {
+	if s == nil || p.server != s {
 		return
 	}
+
+	logger.WithError(serveErr).Error("profiling: HTTP server exited unexpectedly")
 
 	runtime.SetBlockProfileRate(0)
 	runtime.SetMutexProfileFraction(0)
@@ -673,53 +682,64 @@ func (p *profilingController) handleUnexpectedServeExit(s *http.Server, serveErr
 	p.bindAddr = ""
 	p.actualAddr = ""
 
+	_ = s.Close()
+
+	if ln != nil {
+		_ = ln.Close()
+	}
+}
+
+func (p *profilingController) stopSummaryLocked() {
+	p.mu.Lock()
+	stopCh := p.summaryStop
+	doneCh := p.summaryDone
+	p.summaryStop = nil
+	p.summaryDone = nil
+	p.summaryInterval = 0
+	p.mu.Unlock()
+
+	if stopCh == nil {
+		return
+	}
+
+	close(stopCh)
+	<-doneCh
+}
+
+func (p *profilingController) stopServerLocked() {
+	p.mu.Lock()
+	srv := p.server
+	ln := p.ln
+	serveDone := p.serveDone
+	actualAddr := p.actualAddr
+	p.server = nil
+	p.ln = nil
+	p.serveDone = nil
+	p.bindAddr = ""
+	p.actualAddr = ""
+	p.mu.Unlock()
+
+	if srv != nil {
+		logger.Infof("disabling profiling: shutting down HTTP server: %s", actualAddr)
+		runtime.SetBlockProfileRate(0)
+		runtime.SetMutexProfileFraction(0)
+		shutdownProfilingServer(srv)
+	}
+
 	if ln != nil {
 		_ = ln.Close()
 	}
 
-	_ = s.Close()
-}
-
-func (p *profilingController) stopSummaryLocked() {
-	if p.summaryStop == nil {
-		return
+	if serveDone != nil {
+		<-serveDone
 	}
 
-	close(p.summaryStop)
-	<-p.summaryDone
-
-	p.summaryStop = nil
-	p.summaryDone = nil
-	p.summaryInterval = 0
-}
-
-func (p *profilingController) stopServerLocked() {
-	if p.server != nil {
-		logger.Infof("disabling profiling: shutting down HTTP server: %s", p.actualAddr)
-		runtime.SetBlockProfileRate(0)
-		runtime.SetMutexProfileFraction(0)
-		shutdownProfilingServer(p.server)
-
-		p.server = nil
-	}
-
-	if p.ln != nil {
-		_ = p.ln.Close()
-		p.ln = nil
-	}
-
-	if p.serveDone != nil {
-		<-p.serveDone
-		p.serveDone = nil
-	}
-
-	p.bindAddr = ""
-	p.actualAddr = ""
+	p.serveWG.Wait()
 }
 
 func (p *profilingController) apply(rc *config.RuntimeConfig) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
+	p.opMu.Lock()
+	defer p.opMu.Unlock()
 
 	if p.stopped {
 		return
@@ -738,16 +758,27 @@ func (p *profilingController) apply(rc *config.RuntimeConfig) {
 		return
 	}
 
-	if p.server != nil && p.bindAddr != bindAddr {
+	p.mu.Lock()
+	hasServer := p.server != nil
+	curBindAddr := p.bindAddr
+	p.mu.Unlock()
+
+	if hasServer && curBindAddr != bindAddr {
 		logger.Infof("profiling bind address changed, restarting server...")
 		p.stopServerLocked()
+
+		hasServer = false
 	}
 
-	if p.server == nil {
+	if !hasServer {
+		p.serveWG.Wait()
 		p.startServerLocked(bindAddr)
 	}
 
-	interval := rc.ProfilingSummaryInterval
+	p.applySummaryLocked(rc.ProfilingSummaryInterval)
+}
+
+func (p *profilingController) applySummaryLocked(interval time.Duration) {
 	if interval > 0 && interval < minProfilingSummaryInterval {
 		logger.Warnf("profiling: ProfilingSummaryInterval %s is too small, clamping to %s", interval, minProfilingSummaryInterval)
 		interval = minProfilingSummaryInterval
@@ -755,17 +786,31 @@ func (p *profilingController) apply(rc *config.RuntimeConfig) {
 
 	if interval <= 0 {
 		p.stopSummaryLocked()
-	} else if p.summaryStop == nil || p.summaryInterval != interval {
+
+		return
+	}
+
+	p.mu.Lock()
+	needRestartSummary := p.summaryStop == nil || p.summaryInterval != interval
+	p.mu.Unlock()
+
+	if needRestartSummary {
 		p.stopSummaryLocked()
 		logger.Infof("profiling: periodic summary enabled (interval %s)", interval)
-		p.summaryStop, p.summaryDone = startProfilingSummaryLoop(interval)
+
+		summaryStop, summaryDone := startProfilingSummaryLoop(interval)
+
+		p.mu.Lock()
+		p.summaryStop = summaryStop
+		p.summaryDone = summaryDone
 		p.summaryInterval = interval
+		p.mu.Unlock()
 	}
 }
 
 func (p *profilingController) stop() {
-	p.mu.Lock()
-	defer p.mu.Unlock()
+	p.opMu.Lock()
+	defer p.opMu.Unlock()
 
 	p.stopped = true
 	p.stopSummaryLocked()

@@ -810,6 +810,124 @@ func TestProfilingControllerImmediateRestartAndUnexpectedExit(t *testing.T) {
 	assert.NotNil(t, restarted)
 }
 
+func TestProfilingControllerUnexpectedServeExitCompletesBeforeServeDone(t *testing.T) {
+	prevLogger := logger
+	buf := &syncBuffer{}
+	l := logrus.New()
+	l.SetOutput(buf)
+	logger = logrus.NewEntry(l)
+
+	t.Cleanup(func() { logger = prevLogger })
+
+	ctrl := &profilingController{}
+	defer ctrl.stop()
+
+	ctrl.apply(&config.RuntimeConfig{
+		GlobalConfig: config.GlobalConfig{
+			Profiling:     true,
+			ProfilingBind: "127.0.0.1:0",
+		},
+	})
+
+	ctrl.mu.Lock()
+	activeSrv := ctrl.server
+	activeLn := ctrl.ln
+	serveDone := ctrl.serveDone
+	addr := ctrl.actualAddr
+	ctrl.mu.Unlock()
+
+	if activeSrv == nil || activeLn == nil || serveDone == nil {
+		t.Fatal("expected running profiling server")
+	}
+
+	// Closing the listener directly forces s.Serve(l) to exit with a non-ErrServerClosed error.
+	_ = activeLn.Close()
+
+	<-serveDone
+
+	// serveDone must not close until handleUnexpectedServeExit finishes clearing state and logging.
+	ctrl.mu.Lock()
+	assert.Nil(t, ctrl.server)
+	assert.Nil(t, ctrl.ln)
+	ctrl.mu.Unlock()
+
+	assert.Equal(t, 1, strings.Count(buf.String(), "profiling: HTTP server exited unexpectedly"))
+
+	// Calling handleUnexpectedServeExit with a stale or nil server must not log or disrupt a restarted server.
+	ctrl.apply(&config.RuntimeConfig{
+		GlobalConfig: config.GlobalConfig{
+			Profiling:     true,
+			ProfilingBind: addr,
+		},
+	})
+
+	ctrl.mu.Lock()
+	restarted := ctrl.server
+	ctrl.mu.Unlock()
+	assert.NotNil(t, restarted)
+
+	ctrl.handleUnexpectedServeExit(activeSrv, errors.New("stale"))
+	ctrl.handleUnexpectedServeExit(nil, errors.New("nil"))
+
+	ctrl.mu.Lock()
+	assert.Same(t, restarted, ctrl.server)
+	ctrl.mu.Unlock()
+
+	assert.Equal(t, 1, strings.Count(buf.String(), "profiling: HTTP server exited unexpectedly"))
+}
+
+func TestProfilingControllerUnexpectedExitConcurrentWithStop(t *testing.T) {
+	for range 20 {
+		setTestMainLogger(t)
+
+		ctrl := &profilingController{}
+
+		ctrl.apply(&config.RuntimeConfig{
+			GlobalConfig: config.GlobalConfig{
+				Profiling:     true,
+				ProfilingBind: "127.0.0.1:0",
+			},
+		})
+
+		ctrl.mu.Lock()
+		activeLn := ctrl.ln
+		serveDone := ctrl.serveDone
+		ctrl.mu.Unlock()
+
+		if activeLn == nil || serveDone == nil {
+			t.Fatal("expected active profiling listener")
+		}
+
+		var wg sync.WaitGroup
+		wg.Add(2)
+
+		go func() {
+			defer wg.Done()
+
+			_ = activeLn.Close()
+		}()
+
+		go func() {
+			defer wg.Done()
+
+			ctrl.stop()
+		}()
+
+		wg.Wait()
+
+		select {
+		case <-serveDone:
+		default:
+			t.Fatal("expected serveDone to be closed before stop returned")
+		}
+
+		ctrl.mu.Lock()
+		assert.Nil(t, ctrl.server)
+		assert.Nil(t, ctrl.ln)
+		ctrl.mu.Unlock()
+	}
+}
+
 func TestConnTrackerCleanupAndGracefulDrain(t *testing.T) {
 	setTestMainLogger(t)
 
