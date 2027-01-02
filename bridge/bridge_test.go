@@ -5,12 +5,15 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
+	"path/filepath"
 	"sync"
 	"testing"
 
 	"github.com/42wim/matterircd/config"
 	prefixed "github.com/matterbridge/logrus-prefixed-formatter"
 	"github.com/sirupsen/logrus"
+	"github.com/spf13/pflag"
 	"github.com/stretchr/testify/assert"
 )
 
@@ -435,6 +438,98 @@ func TestClientLogStateResolveThenApply(t *testing.T) {
 	assert.Equal(t, 1, stub.redactCalls)
 	assert.Equal(t, "all", stub.redactLevel)
 	assert.NotContains(t, buf.String(), "enabling matrixclient logging:")
+
+	// Legacy 2-return Resolve leaves redaction untracked so the first Apply
+	// with identical config still propagates SetRedactMessageLogs.
+	var legacyState ClientLogState
+
+	legacyStub := &stubLogLevelSetter{}
+	legacyClientLvl, legacyAPILvl := legacyState.Resolve(log, "legacyclient", rcAll, sc)
+	assert.Equal(t, "debug", legacyClientLvl)
+	assert.Equal(t, "warn", legacyAPILvl)
+
+	legacyState.Apply(log, "legacyclient", legacyStub, rcAll, sc)
+	assert.Equal(t, 0, legacyStub.levelCalls)
+	assert.Equal(t, 0, legacyStub.apiCalls)
+	assert.Equal(t, 1, legacyStub.redactCalls)
+	assert.Equal(t, "all", legacyStub.redactLevel)
+
+	// Subsequent unchanged Apply after legacy Resolve + Apply is a complete no-op.
+	legacyState.Apply(log, "legacyclient", legacyStub, rcAll, sc)
+	assert.Equal(t, 1, legacyStub.redactCalls)
+}
+
+func TestRegisterAndReconcileReloadHookConcurrentReload(t *testing.T) {
+	// Nil-safe no-op.
+	RegisterAndReconcileReloadHook(nil, nil)()
+
+	l := logrus.New()
+	l.SetOutput(io.Discard)
+	log := logrus.NewEntry(l)
+
+	cfgPath := filepath.Join(t.TempDir(), "matterircd.toml")
+
+	for iter := range 10 {
+		err := os.WriteFile(cfgPath, []byte("RedactMessageLogs = \"off\"\n[matrix]\nClientLogLevel = \"info\"\n"), 0o600)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		cfg, err := config.Load(cfgPath, pflag.NewFlagSet("test-reconcile", pflag.ContinueOnError))
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		cfg.Close()
+
+		var (
+			state ClientLogState
+			mu    sync.Mutex
+			wg    sync.WaitGroup
+		)
+
+		stub := &stubLogLevelSetter{}
+		syncStub := &concurrentLogLevelSetter{mu: &mu, inner: stub}
+
+		startCh := make(chan struct{})
+
+		wg.Go(func() {
+			<-startCh
+
+			for _, tier := range []string{"content", "users", "all"} {
+				writeErr := os.WriteFile(cfgPath, []byte("RedactMessageLogs = \""+tier+"\"\n[matrix]\nClientLogLevel = \"debug\"\n"), 0o600)
+				if writeErr != nil {
+					t.Errorf("iter %d: WriteFile: %v", iter, writeErr)
+
+					return
+				}
+
+				reloadErr := cfg.Reload()
+				if reloadErr != nil {
+					t.Errorf("iter %d: Reload: %v", iter, reloadErr)
+
+					return
+				}
+			}
+		})
+
+		close(startCh)
+
+		unregister := RegisterAndReconcileReloadHook(cfg, func(rc *config.RuntimeConfig) {
+			state.Apply(log, "matrixclient", syncStub, rc, &rc.Matrix.SharedConfig)
+		})
+
+		wg.Wait()
+		unregister()
+
+		mu.Lock()
+		gotRedact := stub.redactLevel
+		gotLevel := stub.level
+		mu.Unlock()
+
+		assert.Equal(t, "all", gotRedact, "iter %d: stale startup snapshot must never overwrite latest reload", iter)
+		assert.Equal(t, "debug", gotLevel, "iter %d: stale startup snapshot must never overwrite latest reload", iter)
+	}
 }
 
 func TestClientLogStateApplyOrdering(t *testing.T) {

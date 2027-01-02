@@ -524,12 +524,13 @@ func NewLogger(prefix string) *logrus.Entry {
 // RedactMessageLogs level/warning state) for a bridge session so live config
 // reloads only log and re-apply settings that actually changed.
 type ClientLogState struct {
-	mu             sync.Mutex
-	initialized    bool
-	clientLevel    string
-	apiLevel       string
-	redactLevel    config.RedactLogLevel
-	lastRedactWarn string
+	mu                sync.Mutex
+	initialized       bool
+	redactInitialized bool
+	clientLevel       string
+	apiLevel          string
+	redactLevel       config.RedactLogLevel
+	lastRedactWarn    string
 }
 
 type resolvedClientLogLevels struct {
@@ -635,7 +636,7 @@ func logClientLogLevels(log *logrus.Entry, clientName string, res resolvedClient
 	}
 }
 
-func (s *ClientLogState) transitionLocked(res resolvedClientLogLevels) clientLogDelta {
+func (s *ClientLogState) transitionLocked(res resolvedClientLogLevels, trackRedact bool) clientLogDelta {
 	redactWarn := ""
 	if res.redactWarn != "" && res.redactWarn != s.lastRedactWarn {
 		redactWarn = res.redactWarn
@@ -645,15 +646,19 @@ func (s *ClientLogState) transitionLocked(res resolvedClientLogLevels) clientLog
 		wasInitialized: s.initialized,
 		clientChanged:  !s.initialized || s.clientLevel != res.clientLevel,
 		apiChanged:     !s.initialized || s.apiLevel != res.apiLevel,
-		redactChanged:  !s.initialized || s.redactLevel != res.redactLevel,
+		redactChanged:  !s.redactInitialized || s.redactLevel != res.redactLevel,
 		redactWarn:     redactWarn,
 	}
 
 	s.initialized = true
 	s.clientLevel = res.clientLevel
 	s.apiLevel = res.apiLevel
-	s.redactLevel = res.redactLevel
 	s.lastRedactWarn = res.redactWarn
+
+	if trackRedact {
+		s.redactInitialized = true
+		s.redactLevel = res.redactLevel
+	}
 
 	return delta
 }
@@ -663,14 +668,15 @@ func (s *ClientLogState) applyLocked(c LogLevelSetter, res resolvedClientLogLeve
 	defer s.mu.Unlock()
 
 	prevRedact := s.redactLevel
-	delta := s.transitionLocked(res)
+	wasRedactInit := s.redactInitialized
+	delta := s.transitionLocked(res, true)
 
 	rs, hasRedact := c.(RedactLogSetter)
-	tightening := !delta.wasInitialized || res.redactLevel > prevRedact
+	tightening := !wasRedactInit || res.redactLevel > prevRedact
 
 	// Tighten redaction before raising verbosity so active client goroutines
 	// cannot emit unredacted debug/trace frames during a combined reload.
-	if hasRedact && tightening && (!delta.wasInitialized || delta.redactChanged) {
+	if hasRedact && tightening && delta.redactChanged {
 		rs.SetRedactMessageLogs(res.redactLevel.String())
 	}
 
@@ -690,13 +696,7 @@ func (s *ClientLogState) applyLocked(c LogLevelSetter, res resolvedClientLogLeve
 	return delta
 }
 
-// ResolveWithRedact resolves the effective base, API call, and message-log
-// redaction levels and logs only when the effective levels or RedactMessageLogs
-// warning have changed since the previous call on s. Callers constructing an
-// upstream client with option constructors (e.g. WithRedactMessageLogs) should
-// pass the returned redactLevel so ClientLogState stays synchronized with the
-// client before subsequent Apply calls. A nil receiver always logs.
-func (s *ClientLogState) ResolveWithRedact(log *logrus.Entry, clientName string, rc *config.RuntimeConfig, sc *config.SharedConfig) (string, string, string) {
+func (s *ClientLogState) resolve(log *logrus.Entry, clientName string, rc *config.RuntimeConfig, sc *config.SharedConfig, trackRedact bool) (string, string, string) {
 	res := computeClientLogLevels(clientName, rc, sc)
 
 	if s == nil {
@@ -706,7 +706,7 @@ func (s *ClientLogState) ResolveWithRedact(log *logrus.Entry, clientName string,
 	}
 
 	s.mu.Lock()
-	delta := s.transitionLocked(res)
+	delta := s.transitionLocked(res, trackRedact)
 	s.mu.Unlock()
 
 	logClientLogLevels(log, clientName, res, delta)
@@ -714,14 +714,25 @@ func (s *ClientLogState) ResolveWithRedact(log *logrus.Entry, clientName string,
 	return res.clientLevel, res.apiLevel, res.redactLevel.String()
 }
 
+// ResolveWithRedact resolves the effective base, API call, and message-log
+// redaction levels and logs only when the effective levels or RedactMessageLogs
+// warning have changed since the previous call on s. Callers constructing an
+// upstream client with option constructors (e.g. WithRedactMessageLogs) should
+// pass the returned redactLevel so ClientLogState stays synchronized with the
+// client before subsequent Apply calls. A nil receiver always logs.
+func (s *ClientLogState) ResolveWithRedact(log *logrus.Entry, clientName string, rc *config.RuntimeConfig, sc *config.SharedConfig) (string, string, string) {
+	return s.resolve(log, clientName, rc, sc, true)
+}
+
 // Resolve resolves the effective base and API call log levels and logs only
 // when the effective levels or RedactMessageLogs warning have changed since the
-// previous call on s. Note that Resolve also snapshots the effective
-// RedactMessageLogs tier on s, so callers constructing a client should prefer
-// ResolveWithRedact and pass the returned redaction tier to the client
-// constructor. A nil receiver always logs (matching ResolveClientLogLevels).
+// previous call on s. Because Resolve does not return the redaction tier, it
+// leaves redaction state untracked so a subsequent Apply will still propagate
+// SetRedactMessageLogs; callers constructing a client with WithRedactMessageLogs
+// should prefer ResolveWithRedact. A nil receiver always logs (matching
+// ResolveClientLogLevels).
 func (s *ClientLogState) Resolve(log *logrus.Entry, clientName string, rc *config.RuntimeConfig, sc *config.SharedConfig) (string, string) {
-	clientLevel, apiLevel, _ := s.ResolveWithRedact(log, clientName, rc, sc)
+	clientLevel, apiLevel, _ := s.resolve(log, clientName, rc, sc, false)
 
 	return clientLevel, apiLevel
 }
@@ -769,4 +780,31 @@ func ResolveClientLogLevels(log *logrus.Entry, clientName string, rc *config.Run
 // redaction levels to c.
 func ApplyClientLogLevels(log *logrus.Entry, clientName string, c LogLevelSetter, rc *config.RuntimeConfig, sc *config.SharedConfig) {
 	(*ClientLogState)(nil).Apply(log, clientName, c, rc, sc)
+}
+
+// RegisterAndReconcileReloadHook registers fn as a live config reload hook on
+// cfg and immediately reconciles cfg.Current(). Both the hook callback and the
+// immediate reconciliation acquire a shared mutex and load cfg.Current() inside
+// the lock so an in-flight startup reconciliation can never overwrite a
+// concurrent cfg.Reload() with a stale RuntimeConfig snapshot.
+func RegisterAndReconcileReloadHook(cfg *config.Config, fn func(*config.RuntimeConfig)) func() {
+	if cfg == nil || fn == nil {
+		return func() {}
+	}
+
+	var mu sync.Mutex
+
+	reconcile := func(_ *config.RuntimeConfig) {
+		mu.Lock()
+		defer mu.Unlock()
+
+		if cur := cfg.Current(); cur != nil {
+			fn(cur)
+		}
+	}
+
+	unregister := cfg.RegisterReloadHook(reconcile)
+	reconcile(nil)
+
+	return unregister
 }

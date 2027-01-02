@@ -1245,6 +1245,19 @@ func TestRedactMessageLogsInvalidValuesAndNilLogger(t *testing.T) {
 	}
 
 	assert.Contains(t, logBuf.String(), "invalid RedactMessageLogs value")
+
+	// Failed Reload() validation preserves the active RedactMessageLogs level
+	// and warning deduplication state untouched.
+	logBuf.Reset()
+	writeTestFile(t, cfgPath, "RedactMessageLogs = \"off\"\nProfilingSummaryInterval = \"not-a-duration\"\n")
+
+	err = cfg.Reload()
+	if err == nil {
+		t.Fatal("expected Reload to fail on invalid ProfilingSummaryInterval")
+	}
+
+	assert.Equal(t, RedactLogAll, cfg.RedactMessageLogsLevel())
+	assert.NotContains(t, logBuf.String(), "RedactMessageLogs=")
 }
 
 func TestRedactMessageLogsFlagsEnvRevertAndIncludeConfig(t *testing.T) {

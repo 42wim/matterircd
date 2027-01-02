@@ -168,9 +168,9 @@ func (r *RocketChat) finalizeStartup(rc *rocketchatclient.Client, cfg *config.Co
 	r.host = parseServerHost(rc.BaseURL())
 
 	setLogLevels := r.makeLogLevelSetter(rc)
-	r.unregisterReloadHook = cfg.RegisterReloadHook(setLogLevels)
-	// Reconcile in case a live reload occurred during rocketchatclient.New.
-	setLogLevels(cfg.Current())
+	// Register and reconcile immediately under a shared lock in case a live
+	// reload occurred during rocketchatclient.New.
+	r.unregisterReloadHook = bridge.RegisterAndReconcileReloadHook(cfg, setLogLevels)
 
 	if r.authExpired.Load() {
 		r.abortStartup(rc)

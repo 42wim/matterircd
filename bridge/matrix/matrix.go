@@ -398,10 +398,9 @@ func New(ctx context.Context, cfg *config.Config, cred bridge.Credentials, event
 	}
 
 	// The hook keeps this client alive for as long as it is registered, so Logout
-	// has to remove it again. Reconcile cfg.Current() immediately in case a live
-	// reload occurred during login / initial sync.
-	m.unregisterReloadHook = cfg.RegisterReloadHook(sessionSettingsHook(requestedSep, defaultProvider, setLogLevels))
-	setLogLevels(cfg.Current())
+	// has to remove it again. Reconcile cfg.Current() immediately under a shared
+	// lock in case a live reload occurred during login / initial sync.
+	m.unregisterReloadHook = bridge.RegisterAndReconcileReloadHook(cfg, sessionSettingsHook(requestedSep, defaultProvider, setLogLevels))
 
 	if !m.authExpired.Load() && !m.loggedOut.Load() && m.ctx.Err() == nil {
 		m.connected.Store(true)

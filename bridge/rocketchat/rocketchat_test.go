@@ -4052,7 +4052,7 @@ func TestRocketChatBuildClientOptionsAndStartupReconcileRedactLogs(t *testing.T)
 	// reload that occurs during startup before RegisterReloadHook.
 	cfgPath := filepath.Join(t.TempDir(), "matterircd.toml")
 
-	err := os.WriteFile(cfgPath, []byte("RedactMessageLogs = \"off\"\n"), 0o600)
+	err := os.WriteFile(cfgPath, []byte("RedactMessageLogs = \"content\"\n[rocketchat]\nClientLogLevel = \"debug\"\n"), 0o600)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -4063,6 +4063,18 @@ func TestRocketChatBuildClientOptionsAndStartupReconcileRedactLogs(t *testing.T)
 	}
 
 	cfg.Close()
+
+	prevOut := logger.Logger.Out
+	prevLevel := logger.Logger.GetLevel()
+
+	var logBuf bytes.Buffer
+
+	logger.Logger.SetOutput(&logBuf)
+	logger.Logger.SetLevel(logrus.InfoLevel)
+	t.Cleanup(func() {
+		logger.Logger.SetOutput(prevOut)
+		logger.Logger.SetLevel(prevLevel)
+	})
 
 	bridgeCtx, cancel := context.WithCancel(t.Context())
 	defer cancel()
@@ -4075,9 +4087,11 @@ func TestRocketChatBuildClientOptionsAndStartupReconcileRedactLogs(t *testing.T)
 	}
 	close(r.initDone)
 
-	// Simulate startup building client options with RedactMessageLogs="off".
+	// Simulate startup building client options at RedactMessageLogs="content"
+	// with ClientLogLevel="debug": ResolveWithRedact logs the below-"all" WARN.
 	opts := r.buildClientOptions(cfg.Current(), nil)
 	assert.NotEmpty(t, opts)
+	assert.Contains(t, logBuf.String(), "RedactMessageLogs=content is enabled, but rocketchatclient ClientLogLevel=debug")
 
 	// Simulate live reload upgrading RedactMessageLogs="all" while startup I/O
 	// is in flight (before finalizeStartup registers the reload hook).
@@ -4097,17 +4111,7 @@ func TestRocketChatBuildClientOptionsAndStartupReconcileRedactLogs(t *testing.T)
 		w.WriteHeader(http.StatusOK)
 	})
 
-	prevOut := logger.Logger.Out
-	prevLevel := logger.Logger.GetLevel()
-
-	var logBuf bytes.Buffer
-
-	logger.Logger.SetOutput(&logBuf)
-	logger.Logger.SetLevel(logrus.InfoLevel)
-	t.Cleanup(func() {
-		logger.Logger.SetOutput(prevOut)
-		logger.Logger.SetLevel(prevLevel)
-	})
+	logBuf.Reset()
 
 	_, _, err = r.finalizeStartup(other.rc, cfg, nil)
 	if err != nil {
@@ -4120,8 +4124,25 @@ func TestRocketChatBuildClientOptionsAndStartupReconcileRedactLogs(t *testing.T)
 		}
 	})
 
-	// Reconciliation applied ClientLogLevel="debug" AND RedactMessageLogs="all"
-	// (the latter suppresses the below-"all" ClientLogLevel=debug warning).
-	assert.Contains(t, logBuf.String(), "enabling rocketchatclient logging: level: debug")
+	// Reconciliation transitioned logState from "content" -> "all" cleanly with
+	// no warning and no duplicate ClientLogLevel log.
 	assert.NotContains(t, logBuf.String(), "level=warning")
+	assert.NotContains(t, logBuf.String(), "enabling rocketchatclient logging:")
+
+	// Reloading back to "content" via the registered hook MUST re-emit the
+	// ClientLogLevel=debug warning — proving finalizeStartup actually reconciled
+	// "all" (otherwise ClientLogState would have deduplicated the warning).
+	logBuf.Reset()
+
+	err = os.WriteFile(cfgPath, []byte("RedactMessageLogs = \"content\"\n[rocketchat]\nClientLogLevel = \"debug\"\n"), 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	err = cfg.Reload()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	assert.Contains(t, logBuf.String(), "RedactMessageLogs=content is enabled, but rocketchatclient ClientLogLevel=debug")
 }
