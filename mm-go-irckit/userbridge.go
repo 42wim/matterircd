@@ -3411,7 +3411,7 @@ func (u *User) channelSyncName(ctx context.Context, br bridge.Bridger, brchannel
 
 func (u *User) isChannelSyncWhitelisted(br bridge.Bridger, brchannel *bridge.ChannelInfo, channelName string) (bool, bool) {
 	lje := u.sharedCfgFor(br).LazyJoinExclude
-	isConfigWhitelisted := len(lje) > 0 && (stringInRegexp(channelName, lje) || stringInRegexp("#"+channelName, lje))
+	isConfigWhitelisted := len(lje) > 0 && (u.stringInRegexp(channelName, lje) || u.stringInRegexp("#"+channelName, lje))
 
 	isRequested := u.isRequestedChannel(channelName)
 	if !isRequested && channelName != brchannel.Name {
@@ -3425,9 +3425,9 @@ func (u *User) isChannelSyncWhitelisted(br bridge.Bridger, brchannel *bridge.Cha
 
 	var isJoinListMatched bool
 	if len(jo) > 0 {
-		isJoinListMatched = stringInRegexp(channelName, jo) || stringInRegexp("#"+channelName, jo)
+		isJoinListMatched = u.stringInRegexp(channelName, jo) || u.stringInRegexp("#"+channelName, jo)
 	} else if len(ji) > 0 {
-		isJoinListMatched = stringInRegexp(channelName, ji) || stringInRegexp("#"+channelName, ji)
+		isJoinListMatched = u.stringInRegexp(channelName, ji) || u.stringInRegexp("#"+channelName, ji)
 	}
 
 	return isWhitelisted, isJoinListMatched
@@ -5560,16 +5560,16 @@ func (u *User) mayJoinFor(br bridge.Bridger, channelID string) bool {
 
 	switch {
 	// If we have joinonly channels specified and it matches, join
-	case len(jo) != 0 && stringInRegexp(ch.String(), jo):
+	case len(jo) != 0 && u.stringInRegexp(ch.String(), jo):
 		u.logMayJoinMatch(0, true, ch.String(), jo)
 		return true
 	// if we have joinonly channels specified we are only allowed to join those
-	case len(jo) != 0 && !stringInRegexp(ch.String(), jo):
+	case len(jo) != 0 && !u.stringInRegexp(ch.String(), jo):
 		u.logMayJoinMatch(0, false, ch.String(), jo)
 		return false
 	// we only have exclude, do not join if in exclude
 	case len(ji) == 0 && len(je) != 0:
-		mayjoin := !stringInRegexp(ch.String(), je)
+		mayjoin := !u.stringInRegexp(ch.String(), je)
 		u.logMayJoinMatch(1, mayjoin, ch.String(), je)
 
 		return mayjoin
@@ -5582,20 +5582,20 @@ func (u *User) mayJoinFor(br bridge.Bridger, channelID string) bool {
 		return true
 	// if we don't have joinexclude, then joininclude behaves as joinonly
 	case len(ji) != 0 && len(je) == 0:
-		mayjoin := stringInRegexp(ch.String(), ji)
+		mayjoin := u.stringInRegexp(ch.String(), ji)
 		u.logMayJoinMatch(3, mayjoin, ch.String(), ji)
 
 		return mayjoin
 	// joininclude overrides the joinexclude
 	case len(ji) != 0 && len(je) != 0:
 		// if explicit in ji we also may join
-		mayjoin := stringInRegexp(ch.String(), ji)
+		mayjoin := u.stringInRegexp(ch.String(), ji)
 		if mayjoin {
 			u.logMayJoinMatch(4, mayjoin, ch.String(), ji)
 			return true
 		}
 		// otherwise evaluate against joinexclude
-		mayjoin = !stringInRegexp(ch.String(), je)
+		mayjoin = !u.stringInRegexp(ch.String(), je)
 		u.logMayJoinMatch(4, mayjoin, ch.String(), je)
 
 		return mayjoin
@@ -5697,7 +5697,7 @@ func (u *User) isReplayExcludedFor(br bridge.Bridger, brchannel *bridge.ChannelI
 		}
 
 		clean := strings.TrimLeft(target, "#~")
-		if stringInRegexp(clean, re) || stringInRegexp("#"+clean, re) || stringInRegexp("~"+clean, re) {
+		if u.stringInRegexp(clean, re) || u.stringInRegexp("#"+clean, re) || u.stringInRegexp("~"+clean, re) {
 			return true
 		}
 	}
@@ -8975,14 +8975,7 @@ func isKnownProtocolServerName(name string) bool {
 	return false
 }
 
-func (u *User) protocolServerName(service ...string) string {
-	proto := ""
-	if len(service) > 0 && service[0] != "" {
-		proto = service[0]
-	} else if br := u.currentBridge(); br != nil {
-		proto = br.Protocol()
-	}
-
+func protocolDisplayName(proto string) string {
 	if display, ok := protocolDisplayNames[proto]; ok {
 		return display
 	}
@@ -8991,7 +8984,37 @@ func (u *User) protocolServerName(service ...string) string {
 		return strings.ToUpper(proto[:1]) + proto[1:]
 	}
 
-	return u.Srv.Name()
+	return ""
+}
+
+func (u *User) protocolServerName(service ...string) string {
+	proto := ""
+	if len(service) > 0 && service[0] != "" {
+		proto = service[0]
+	} else if br := u.currentBridge(); br != nil {
+		proto = br.Protocol()
+	}
+
+	if name := protocolDisplayName(proto); name != "" {
+		return name
+	}
+
+	return u.serverName()
+}
+
+func (u *User) protocolServerNameLockFree(service ...string) string {
+	proto := ""
+	if len(service) > 0 && service[0] != "" {
+		proto = service[0]
+	} else if br := u.currentBridgeLockFree(); br != nil {
+		proto = br.Protocol()
+	}
+
+	if name := protocolDisplayName(proto); name != "" {
+		return name
+	}
+
+	return u.serverName()
 }
 
 func (u *User) sendServerNotice(text string, service ...string) {

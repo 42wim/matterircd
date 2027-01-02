@@ -278,12 +278,17 @@ func TestRedactLogURLHostAndAIModel(t *testing.T) {
 	assert.NotContains(t, RedactLogAIModel(RedactLogAll, vertexModel), "my-secret-gcp-project")
 	assert.Equal(t, "gemini-2.5-pro", RedactLogAIModel(RedactLogAll, "gemini-2.5-pro"))
 
-	// Whitespace, uppercase, prefixed, and truncated projects/ model variants all redact at "all".
+	// Whitespace, uppercase, prefixed, double-slash, empty-authority URL, and truncated projects/ model variants all redact at "all".
+	emptyAuthVertex := "https:///v1/projects/my-secret-gcp-project/locations/us-central1/models/gemini"
+	assert.Contains(t, RedactLogURLHost(RedactLogAll, emptyAuthVertex), "/v1/projects/"+projTok+"/locations/us-central1/models/gemini")
+	assert.NotContains(t, RedactLogURLHost(RedactLogAll, emptyAuthVertex), "my-secret-gcp-project")
+
 	for _, variant := range []string{
 		" projects/my-secret-gcp-project/locations/us-central1/publishers/google/models/gemini-2.5-pro ",
 		"PROJECTS/my-secret-gcp-project/locations/us-central1/publishers/google/models/gemini-2.5-pro",
 		"/projects/my-secret-gcp-project/locations/us-central1/publishers/google/models/gemini-2.5-pro",
 		"vertex_ai/projects/my-secret-gcp-project/locations/us-central1/publishers/google/models/gemini-2.5-pro",
+		"projects//v1/projects/my-secret-gcp-project/locations/us-central1/models/gemini-2.5-pro",
 		"projects/my-secret-gcp-project",
 	} {
 		got := RedactLogAIModel(RedactLogAll, variant)

@@ -1020,6 +1020,9 @@ const (
 	maxQueuedCommands     = 256
 	maxConcurrentPings    = 4
 	cmdTagMsg             = "TAGMSG"
+	cmdMonitor            = "MONITOR"
+	cmdWhowas             = "WHOWAS"
+	cmdUserhost           = "USERHOST"
 )
 
 type cmdJob struct {
@@ -1143,10 +1146,10 @@ func redactDecodedMsgForLog(u *User, origMsg, credMsg *irc.Message, preMsg irc.M
 		redacted = u.redactMessagePrefixOnly(redacted, level, &owned)
 	}
 
-	return redacted
+	return redactInboundContentPII(redacted, level, &owned, trailingRedacted)
 }
 
-func (s *server) logDecodedCommandOutcome(u *User, cmd string, origMsg, credMsg, logMsg *irc.Message, preMsg irc.Message, err error) {
+func (s *server) logDecodedCommandOutcome(u *User, cmd string, origMsg, credMsg, logMsg *irc.Message, preMsg irc.Message, logLevel config.RedactLogLevel, err error) {
 	execLogEnabled := logger.Logger.IsLevelEnabled(logrus.DebugLevel)
 	if execLogEnabled && isTraceOnlyExecutedCmd(cmd) {
 		execLogEnabled = logger.Logger.IsLevelEnabled(logrus.TraceLevel)
@@ -1159,7 +1162,7 @@ func (s *server) logDecodedCommandOutcome(u *User, cmd string, origMsg, credMsg,
 		level = u.redactLogLevel()
 	}
 
-	if level.Enabled() && logMsg == credMsg {
+	if level.Enabled() && (logMsg == credMsg || level > logLevel) {
 		logMsg = redactDecodedMsgForLog(u, origMsg, credMsg, preMsg, level)
 	}
 
@@ -1222,6 +1225,7 @@ func (s *server) runDecodedCommand(u *User, job cmdJob) {
 	credMsg := redactIncomingMsg(job.msg)
 	preMsg := *credMsg
 	logMsg := credMsg
+	logLevel := config.RedactLogOff
 
 	needExecLog := logger.Logger.IsLevelEnabled(logrus.DebugLevel)
 	if needExecLog && isTraceOnlyExecutedCmd(job.msg.Command) {
@@ -1231,12 +1235,13 @@ func (s *server) runDecodedCommand(u *User, job cmdJob) {
 	if needExecLog {
 		if level := u.redactLogLevel(); level.Enabled() {
 			logMsg = redactDecodedMsgForLog(u, job.msg, credMsg, preMsg, level)
+			logLevel = level
 		}
 	}
 
 	err := s.commands.Run(s, u, job.msg)
 
-	s.logDecodedCommandOutcome(u, job.msg.Command, job.msg, credMsg, logMsg, preMsg, err)
+	s.logDecodedCommandOutcome(u, job.msg.Command, job.msg, credMsg, logMsg, preMsg, logLevel, err)
 }
 
 //nolint:funlen,gocognit,gocyclo
@@ -1665,7 +1670,10 @@ outerloop:
 
 						channels := strings.Split(joinTarget, ",")
 						u.addRequestedChannels(channels)
-						logger.Debugf("Handshake captured autojoin channels: %v", u.redactJoinTargetsForLog(channels))
+
+						if logger.Logger.IsLevelEnabled(logrus.DebugLevel) {
+							logger.Debugf("Handshake captured autojoin channels: %v", u.redactJoinTargetsForLog(channels))
+						}
 
 						// Reset timer to quickly catch any subsequent split JOIN lines
 						if !drainTimer.Stop() {

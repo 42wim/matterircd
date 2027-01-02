@@ -237,7 +237,7 @@ func (u *User) readRepliedThreadsFromDB(br bridge.Bridger, protocol string) map[
 
 	err := json.Unmarshal(raw, &loaded)
 	if err != nil {
-		logger.Debugf("replied threads load failed: %v", err)
+		u.logDebugErr("replied threads load failed", err)
 
 		return make(map[string][]string)
 	}
@@ -331,7 +331,7 @@ func (u *User) flushRepliedThreadsFor(br bridge.Bridger) {
 
 	data, err := json.Marshal(snap)
 	if err != nil {
-		logger.Debugf("replied threads marshal failed: %v", err)
+		u.logDebugErr("replied threads marshal failed", err)
 		u.restoreDirtyRepliedThreadsFor(br)
 
 		return
@@ -348,7 +348,7 @@ func (u *User) flushRepliedThreadsFor(br bridge.Bridger) {
 	recordBoltRepliedThreadsFlush(err)
 
 	if err != nil {
-		logger.Debugf("replied threads flush failed: %v", err)
+		u.logDebugErr("replied threads flush failed", err)
 		u.restoreDirtyRepliedThreadsFor(br)
 	}
 }

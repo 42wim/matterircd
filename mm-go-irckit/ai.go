@@ -758,7 +758,9 @@ func summarize(u *User, toUser *User, args []string, service string) {
 	}
 
 	if err != nil {
-		logger.Warnf("AI summarization failed for %s requested by %s: %v", logContextLabel, logNick, u.redactErrForLog(err))
+		endLevel := u.redactLogLevel()
+
+		logger.Warnf("AI summarization failed for %s requested by %s: %v", u.redactAIContextLabelForLog(endLevel, contextLabel), u.redactLogUserNick(endLevel, nick), u.redactErrForLog(err))
 		u.MsgUser(toUser, fmt.Sprintf("Summarization failed: %v", err))
 
 		return
@@ -820,20 +822,21 @@ func summarize(u *User, toUser *User, args []string, service string) {
 	stats := formatSummarizeStats(includedCount, len(transcript), model, summaryResult, duration)
 	u.MsgUser(toUser, stats)
 
+	endLevel := u.redactLogLevel()
 	logStats := stats
 
-	if redactLevel.RedactChannels() && summaryResult != nil {
+	if endLevel.RedactChannels() && summaryResult != nil {
 		resolvedModel := strings.TrimSpace(summaryResult.Model)
 		if resolvedModel != "" && !strings.EqualFold(resolvedModel, model) {
-			if redactedModel := config.RedactLogAIModel(redactLevel, resolvedModel); redactedModel != resolvedModel {
+			if redactedModel := config.RedactLogAIModel(endLevel, resolvedModel); redactedModel != resolvedModel {
 				redactedRes := *summaryResult
 				redactedRes.Model = redactedModel
-				logStats = formatSummarizeStats(includedCount, len(transcript), logModel, &redactedRes, duration)
+				logStats = formatSummarizeStats(includedCount, len(transcript), config.RedactLogAIModel(endLevel, model), &redactedRes, duration)
 			}
 		}
 	}
 
-	logger.Infof("AI summarization completed for %s requested by %s %s", logContextLabel, logNick, logStats)
+	logger.Infof("AI summarization completed for %s requested by %s %s", u.redactAIContextLabelForLog(endLevel, contextLabel), u.redactLogUserNick(endLevel, nick), logStats)
 }
 
 func (u *User) formatSummarizeLine(event *bridge.Event) (string, bool) {

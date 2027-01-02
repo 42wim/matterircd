@@ -1711,8 +1711,8 @@ func (u *User) logOutboundMessageOpts(msg *irc.Message, skipLog bool, opts outbo
 
 	if isSensitiveServiceMsg(msg) {
 		senderName := msg.Name
-		if level.RedactUsers() && !u.isSafeLogPrefixOrigin(msg.Name, msg.User, msg.Host) {
-			senderName = u.redactLogUserNick(level, msg.Name)
+		if level.Enabled() && !u.isSafeLogPrefixOrigin(msg.Name, msg.User, msg.Host) {
+			senderName = u.redactLogUserID(level, msg.Name)
 		}
 
 		logger.Debugf("-> %s %s %s", msg.Command, senderName, "[credentials redacted]")
@@ -2349,9 +2349,17 @@ func isSensitiveServiceTrailing(trailing string) bool {
 	return len(fields) > 0 && isLoginToken(fields[0])
 }
 
+func hasWhitespacePrefix(p *irc.Prefix) bool {
+	return p != nil && (strings.ContainsAny(p.Name, " \t") || strings.ContainsAny(p.User, " \t") || strings.ContainsAny(p.Host, " \t"))
+}
+
 func hasMalformedCommandPayload(msg *irc.Message) bool {
 	if msg == nil {
 		return false
+	}
+
+	if hasWhitespacePrefix(msg.Prefix) {
+		return true
 	}
 
 	// A leading space or tab makes sorcix/irc store the entire line in Command
@@ -2385,7 +2393,24 @@ func redactMalformedCommandMsg(msg *irc.Message) *irc.Message {
 	}
 
 	redacted := *msg
-	if strings.ContainsAny(msg.Command, " \t") {
+
+	if hasWhitespacePrefix(msg.Prefix) {
+		prefixCopy := *msg.Prefix
+		if strings.ContainsAny(prefixCopy.Name, " \t") {
+			prefixCopy.Name = redactedParam
+		}
+
+		if strings.ContainsAny(prefixCopy.User, " \t") {
+			prefixCopy.User = redactedParam
+		}
+
+		if strings.ContainsAny(prefixCopy.Host, " \t") {
+			prefixCopy.Host = redactedParam
+		}
+
+		redacted.Prefix = &prefixCopy
+		redacted.Command = redactedParam
+	} else if strings.ContainsAny(msg.Command, " \t") {
 		redacted.Command = redactedParam
 	}
 

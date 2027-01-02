@@ -10,6 +10,7 @@ import (
 	"github.com/42wim/matterircd/bridge"
 	"github.com/42wim/matterircd/config"
 	"github.com/42wim/matterircd/utils"
+	"github.com/sirupsen/logrus"
 	"github.com/sorcix/irc"
 )
 
@@ -224,6 +225,12 @@ func (u *User) redactErrForLog(err error) error {
 	return redactHandlerErrForLog(err)
 }
 
+func (u *User) logDebugErr(msg string, err error) {
+	if logger.Logger.IsLevelEnabled(logrus.DebugLevel) {
+		logger.Debugf("%s: %v", msg, u.redactErrForLog(err))
+	}
+}
+
 func (u *User) redactJoinTargetForLog(target string) string {
 	level := u.redactLogLevel()
 	if !level.Enabled() {
@@ -234,7 +241,7 @@ func (u *User) redactJoinTargetForLog(target string) string {
 		return config.RedactLogPayload(target)
 	}
 
-	if redactedID := redactLogID(level, target); redactedID != target {
+	if redactedID := redactHardPIITargetForLog(level, target); redactedID != target {
 		return redactedID
 	}
 
@@ -283,6 +290,73 @@ func findRightmostSuffix(s string, suffixes []string) (int, string) {
 	return bestIdx, bestSuffix
 }
 
+func redactAmbiguousMatchList(level config.RedactLogLevel, matchesStr string) (string, bool) {
+	var (
+		b       strings.Builder
+		changed bool
+	)
+
+	rem := matchesStr
+	first := true
+
+	for {
+		item, next, hasMore := strings.Cut(rem, ", ")
+		redactedItem := redactPostIDHostForLog(level, item)
+
+		if redactedItem != item {
+			changed = true
+		}
+
+		if !first {
+			b.WriteString(", ")
+		}
+
+		b.WriteString(redactedItem)
+
+		first = false
+
+		if !hasMore {
+			break
+		}
+
+		rem = next
+	}
+
+	return b.String(), changed
+}
+
+func redactAmbiguousIDErrorTrailing(level config.RedactLogLevel, trailing string) (string, bool) {
+	if !level.RedactChannels() {
+		return trailing, false
+	}
+
+	rest, ok := strings.CutPrefix(trailing, `ambiguous ID "`)
+	if !ok {
+		return trailing, false
+	}
+
+	prefix, after, ok := strings.Cut(rest, `" matches: `)
+	if !ok {
+		return trailing, false
+	}
+
+	const suffix = " (use more characters)"
+
+	matchesStr, hasSuffix := strings.CutSuffix(after, suffix)
+	if !hasSuffix || (strings.IndexByte(prefix, ':') < 0 && strings.IndexByte(matchesStr, ':') < 0) {
+		return trailing, false
+	}
+
+	redactedPrefix := redactPostIDHostForLog(level, prefix)
+	redactedMatches, matchesChanged := redactAmbiguousMatchList(level, matchesStr)
+
+	if redactedPrefix == prefix && !matchesChanged {
+		return trailing, false
+	}
+
+	return `ambiguous ID "` + redactedPrefix + `" matches: ` + redactedMatches + suffix, true
+}
+
 func redactOtherDeliveryErrorTrailing(level config.RedactLogLevel, trailing string) (string, bool) {
 	if cause, ok := strings.CutPrefix(trailing, "could not delete message: "); ok {
 		return "could not delete message: " + redactDeliveryErrCause(cause), true
@@ -308,7 +382,7 @@ func redactOtherDeliveryErrorTrailing(level config.RedactLogLevel, trailing stri
 		}
 	}
 
-	return trailing, false
+	return redactAmbiguousIDErrorTrailing(level, trailing)
 }
 
 func redactDeliveryErrorTrailing(level config.RedactLogLevel, trailing string) (string, bool) {
@@ -710,9 +784,91 @@ func redactInboundTagMsgContent(msg *irc.Message, level config.RedactLogLevel, p
 	return work, trailingRedacted
 }
 
+func isKnownNonPayloadInboundCmd(cmd string) bool {
+	switch cmd {
+	case irc.CAP, irc.ISON, irc.INVITE, irc.LIST, irc.LUSERS, irc.MODE, irc.MOTD,
+		irc.NAMES, irc.NICK, irc.PING, irc.PONG, irc.WHO, irc.WHOIS,
+		cmdWhowas, cmdUserhost, cmdMonitor, cmdTagMsg:
+		return true
+	default:
+		return false
+	}
+}
+
+func isValidIRCCommandWord(cmd string) bool {
+	if cmd == "" {
+		return false
+	}
+
+	if len(cmd) == 3 && isAllDigits(cmd) {
+		return true
+	}
+
+	for i := range len(cmd) {
+		c := cmd[i]
+		if (c < 'A' || c > 'Z') && (c < 'a' || c > 'z') {
+			return false
+		}
+	}
+
+	return true
+}
+
+func redactUnknownInboundCmd(msg *irc.Message, cmd string, offset int) (*irc.Message, bool) {
+	if !isValidIRCCommandWord(cmd) {
+		redacted := redactMalformedInboundMsg(msg)
+		if offset == 0 && redacted != nil && redacted.Command == msg.Command {
+			cp := *redacted
+			cp.Command = config.RedactLogPayload(msg.Command)
+			redacted = &cp
+		}
+
+		return redacted, redacted != nil && redacted != msg && redacted.Trailing != ""
+	}
+
+	hasNonEmptyParam := false
+
+	for i := offset; i < len(msg.Params); i++ {
+		if msg.Params[i] != "" {
+			hasNonEmptyParam = true
+
+			break
+		}
+	}
+
+	if !hasNonEmptyParam && msg.Trailing == "" {
+		return msg, false
+	}
+
+	redacted := *msg
+
+	if hasNonEmptyParam {
+		newParams := make([]string, len(msg.Params))
+		copy(newParams[:offset], msg.Params[:offset])
+
+		for i := offset; i < len(msg.Params); i++ {
+			if msg.Params[i] != "" {
+				newParams[i] = config.RedactLogPayload(msg.Params[i])
+			}
+		}
+
+		redacted.Params = newParams
+	}
+
+	if msg.Trailing != "" {
+		redacted.Trailing = config.RedactLogPayload(msg.Trailing)
+	}
+
+	return &redacted, msg.Trailing != ""
+}
+
 func redactInboundNonPayloadCmd(msg *irc.Message, level config.RedactLogLevel, cmd string, params []string, offset int) (*irc.Message, bool) {
 	if hasLeadingEmptyTaggedParam(msg) {
 		return redactMalformedWithTrailingFlag(msg)
+	}
+
+	if !isKnownNonPayloadInboundCmd(cmd) {
+		return redactUnknownInboundCmd(msg, cmd, offset)
 	}
 
 	if cmd == cmdTagMsg {
@@ -829,7 +985,7 @@ func (u *User) redactNonSensitiveIncomingForLog(msg *irc.Message, level config.R
 		redacted = u.redactMessagePrefixOnly(redacted, level, &owned)
 	}
 
-	return redacted
+	return redactInboundContentPII(redacted, level, &owned, trailingRedacted)
 }
 
 func (u *User) redactIncomingMsgForLog(msg *irc.Message) *irc.Message {

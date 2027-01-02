@@ -23,15 +23,17 @@ func setAIUserAgent(ua string) {
 }
 
 func setAIRedactMessageLogs(level config.RedactLogLevel) {
-	ai.SetRedactMessageLogs(level.Enabled())
-
-	if level.RedactChannels() {
+	if level.Enabled() {
 		ai.SetRedactModelFunc(func(model string) string {
 			return config.RedactLogAIModel(level, model)
 		})
-	} else {
-		ai.SetRedactModelFunc(nil)
+		ai.SetRedactMessageLogs(true)
+
+		return
 	}
+
+	ai.SetRedactMessageLogs(false)
+	ai.SetRedactModelFunc(nil)
 }
 
 func aiRedactMessageLogsEnabled() bool {

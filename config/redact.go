@@ -386,8 +386,9 @@ func RedactLogURLHost(level RedactLogLevel, rawURL string) string {
 	}
 
 	if authority == "" {
-		if stripped {
-			return scheme + "://" + tail
+		redactedTail := RedactLogAIModel(level, tail)
+		if stripped || redactedTail != tail {
+			return scheme + "://" + redactedTail
 		}
 
 		return rawURL
@@ -404,10 +405,10 @@ func RedactLogURLHost(level RedactLogLevel, rawURL string) string {
 	return scheme + "://" + RedactLogHost(level, authority) + RedactLogAIModel(level, tail)
 }
 
-func indexProjectsSegment(s string) int {
+func indexProjectsSegmentFrom(s string, start int) int {
 	const seg = "projects/"
 
-	for i := 0; i+len(seg) <= len(s); i++ {
+	for i := start; i+len(seg) <= len(s); i++ {
 		if (i == 0 || s[i-1] == '/') && strings.EqualFold(s[i:i+len(seg)], seg) {
 			return i
 		}
@@ -429,22 +430,30 @@ func RedactLogAIModel(level RedactLogLevel, model string) string {
 		return model
 	}
 
-	idx := indexProjectsSegment(trimmed)
-	if idx < 0 {
-		return model
+	const seg = "projects/"
+
+	searchFrom := 0
+	for {
+		idx := indexProjectsSegmentFrom(trimmed, searchFrom)
+		if idx < 0 {
+			return model
+		}
+
+		afterStart := idx + len(seg)
+		after := trimmed[afterStart:]
+		proj, rest, hasSlash := strings.Cut(after, "/")
+
+		if proj == "" {
+			searchFrom = afterStart
+
+			continue
+		}
+
+		prefix := trimmed[:afterStart]
+		if !hasSlash {
+			return prefix + RedactLogTeam(level, proj)
+		}
+
+		return prefix + RedactLogTeam(level, proj) + "/" + rest
 	}
-
-	after := trimmed[idx+len("projects/"):]
-	proj, rest, hasSlash := strings.Cut(after, "/")
-
-	if proj == "" {
-		return model
-	}
-
-	prefix := trimmed[:idx+len("projects/")]
-	if !hasSlash {
-		return prefix + RedactLogTeam(level, proj)
-	}
-
-	return prefix + RedactLogTeam(level, proj) + "/" + rest
 }

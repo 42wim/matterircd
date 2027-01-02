@@ -1128,6 +1128,9 @@ func TestSetupLogReloadHookRedactMessageLogs(t *testing.T) {
 	t.Cleanup(func() {
 		logger = prev
 
+		config.SetLogLevel(logrus.InfoLevel)
+		irckit.SetLogLevel("info")
+
 		if prevAIRedact {
 			setAIRedactMessageLogs(config.RedactLogContent)
 		} else {

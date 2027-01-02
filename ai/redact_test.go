@@ -47,6 +47,7 @@ func TestSetRedactMessageLogsRedactsTransportErrors(t *testing.T) {
 	assert.Equal(t, "projects/[redacted, 21B]/locations/us-central1/publishers/google/models/gemini-2.5-pro", redactAIModelForLog(vertexModel))
 	assert.NotContains(t, redactAIModelForLog(vertexModel), "my-secret-gcp-project")
 	assert.NotContains(t, redactAIModelForLog("PROJECTS/my-secret-gcp-project/locations/us-east5/publishers/anthropic/models/claude-3-5-sonnet"), "my-secret-gcp-project")
+	assert.NotContains(t, redactAIModelForLog("projects//v1/projects/my-secret-gcp-project/locations/us-central1/models/gemini-2.5-pro"), "my-secret-gcp-project")
 	assert.Equal(t, "gemini-2.5-pro", redactAIModelForLog("gemini-2.5-pro"))
 
 	// Optional model-redactor callback (used at RedactMessageLogs="all") overrides fallback format,
