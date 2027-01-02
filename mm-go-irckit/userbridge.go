@@ -4074,7 +4074,7 @@ func (u *User) formatDMChannelDesc(ctx context.Context, br bridge.Bridger, brcha
 		if nick != "" {
 			id := redactDMNameForLog(level, channelName, brchannel.ID)
 			if mUser.User != "" {
-				id = redactLogID(level, mUser.User)
+				id = redactDMUserIDForLog(level, mUser.User, channelName, brchannel.ID)
 			}
 
 			return fmt.Sprintf("DM with %s (%s)", u.redactLogUserNick(level, nick), id)

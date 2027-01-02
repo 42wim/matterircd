@@ -299,12 +299,12 @@ func indexAIProjectsSegment(s string) int {
 }
 
 func redactAIModelForLog(model string) string {
-	if fn := redactModelFn.Load(); fn != nil && *fn != nil {
-		return (*fn)(model)
-	}
-
 	if !redactMessageLogs.Load() || model == "" {
 		return model
+	}
+
+	if fn := redactModelFn.Load(); fn != nil && *fn != nil {
+		return (*fn)(model)
 	}
 
 	trimmed := strings.TrimSpace(model)

@@ -380,8 +380,8 @@ func RedactLogURLHost(level RedactLogLevel, rawURL string) string {
 		stripped = true
 	}
 
-	if _, hostPart, hasAt := strings.Cut(authority, "@"); hasAt {
-		authority = hostPart
+	if at := strings.LastIndexByte(authority, '@'); at >= 0 {
+		authority = authority[at+1:]
 		stripped = true
 	}
 

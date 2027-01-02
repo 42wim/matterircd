@@ -255,6 +255,16 @@ func TestRedactLogURLHostAndAIModel(t *testing.T) {
 	assert.Equal(t, "https://llm.internal.corp:8443/v1", RedactLogURLHost(RedactLogContent, unsanitized))
 	assert.Equal(t, "https://"+hostTok+"/v1", RedactLogURLHost(RedactLogAll, unsanitized))
 
+	// Authority userinfo containing '@' (email username or '@' in password) strips up to the final '@'.
+	mmHostTok := RedactLogHost(RedactLogAll, "mm.corp.example")
+	emailUserURL := "https://alice@personal.example:secret@mm.corp.example/api?k=1" //nolint:gosec // test fixture
+	assert.Equal(t, "https://mm.corp.example/api", RedactLogURLHost(RedactLogContent, emailUserURL))
+	assert.Equal(t, "https://"+mmHostTok+"/api", RedactLogURLHost(RedactLogAll, emailUserURL))
+
+	atPassURL := "https://user:p@ssword@llm.internal.corp:8443/v1" //nolint:gosec // test fixture
+	assert.Equal(t, "https://llm.internal.corp:8443/v1", RedactLogURLHost(RedactLogContent, atPassURL))
+	assert.Equal(t, "https://"+hostTok+"/v1", RedactLogURLHost(RedactLogAll, atPassURL))
+
 	projTok := RedactLogTeam(RedactLogAll, "my-secret-gcp-project")
 	vertexOpenAIURL := "https://us-central1-aiplatform.googleapis.com/v1beta1/projects/my-secret-gcp-project/locations/us-central1/endpoints/openapi"
 	redactedVertexURL := RedactLogURLHost(RedactLogAll, vertexOpenAIURL)

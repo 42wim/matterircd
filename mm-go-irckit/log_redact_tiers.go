@@ -95,9 +95,15 @@ func (u *User) redactLogUserNick(level config.RedactLogLevel, nick string) strin
 
 // redactLogUserID redacts hard PII (e.g. WhatsApp phone JIDs, emails) at
 // "content" and pseudonymizes all user IDs at "users"+ while keeping safe
-// service/server identifiers readable.
+// service/server identifiers readable. Matrix MXIDs (@local:host) and idents
+// (~local/host) delegate to redactLogID so homeservers stay visible at "users"
+// and correlate consistently at "all".
 func (u *User) redactLogUserID(level config.RedactLogLevel, id string) string {
 	if level.RedactUsers() {
+		if id != "" && (id[0] == '@' || id[0] == '~') {
+			return redactLogID(level, id)
+		}
+
 		return u.redactLogUserNick(level, id)
 	}
 
@@ -107,7 +113,8 @@ func (u *User) redactLogUserID(level config.RedactLogLevel, id string) string {
 func isParticipantNamedGMChannel(ch string) bool {
 	base := strings.TrimPrefix(ch, "#")
 
-	return strings.HasPrefix(base, "mpdm-") || strings.HasPrefix(base, "dm-")
+	return (len(base) >= 5 && strings.EqualFold(base[:5], "mpdm-")) ||
+		(len(base) >= 3 && strings.EqualFold(base[:3], "dm-"))
 }
 
 func redactLogChannel(level config.RedactLogLevel, ch string) string {
@@ -246,9 +253,10 @@ func redactLogID(level config.RedactLogLevel, id string) string {
 	}
 
 	// Fast path: every remaining human- or domain-bearing ID pattern requires
-	// '@' or ':'. Skipping strings.ToLower keeps opaque IDs across all bridges
-	// (including uppercase Slack, Google Chat, Signal base64, Rocket.Chat) zero-alloc.
-	if strings.IndexByte(id, '@') < 0 && strings.IndexByte(id, ':') < 0 {
+	// leading '~' (Matrix ~local/host ident), '@', or ':'. Skipping
+	// strings.ToLower keeps opaque IDs across all bridges (including uppercase
+	// Slack, Google Chat, Signal base64, Rocket.Chat) zero-alloc.
+	if id[0] != '~' && strings.IndexByte(id, '@') < 0 && strings.IndexByte(id, ':') < 0 {
 		return id
 	}
 
@@ -288,6 +296,26 @@ func redactMatrixMXIDForLog(level config.RedactLogLevel, id string) string {
 	return config.RedactLogUser(level, id)
 }
 
+func redactMatrixUserIdentForLog(level config.RedactLogLevel, id string) string {
+	if !level.RedactUsers() {
+		return id
+	}
+
+	// Matrix localparts may legally contain '/', so split on the last '/'.
+	if slash := strings.LastIndexByte(id, '/'); slash > 1 && slash+1 < len(id) {
+		local := id[1:slash]
+		host := id[slash+1:]
+
+		if level.RedactChannels() {
+			return "~" + config.RedactLogUser(level, local) + "/" + config.RedactLogHost(level, host)
+		}
+
+		return "~" + config.RedactLogUser(level, local) + "/" + host
+	}
+
+	return config.RedactLogUser(level, id)
+}
+
 func redactComplexLogID(level config.RedactLogLevel, id string) string {
 	lower := strings.ToLower(id)
 
@@ -307,8 +335,13 @@ func redactComplexLogID(level config.RedactLogLevel, id string) string {
 		return config.RedactLogPayload(id)
 	}
 
-	if id[0] == '@' {
+	switch id[0] {
+	case '@':
 		return redactMatrixMXIDForLog(level, id)
+	case '~':
+		return redactMatrixUserIdentForLog(level, id)
+	case '$':
+		return redactPostIDHostForLog(level, id)
 	}
 
 	if isConsumerTeamsID(lower) {
@@ -317,10 +350,6 @@ func redactComplexLogID(level config.RedactLogLevel, id string) string {
 
 	if (id[0] == '!' || id[0] == '#') && strings.Contains(id, ":") {
 		return config.RedactLogChannel(level, id)
-	}
-
-	if id[0] == '$' {
-		return redactPostIDHostForLog(level, id)
 	}
 
 	return id
@@ -388,7 +417,19 @@ func redactThreadOrReplyIDForLog(level config.RedactLogLevel, val string) string
 		return config.RedactLogPayload(val)
 	}
 
-	return redactLogID(level, val)
+	if rest, hasAtAt := strings.CutPrefix(val, "@@"); hasAtAt {
+		if r := redactLogID(level, rest); r != rest {
+			return "@@" + r
+		}
+
+		return redactPostIDHostForLog(level, val)
+	}
+
+	if r := redactLogID(level, val); r != val {
+		return r
+	}
+
+	return redactPostIDHostForLog(level, val)
 }
 
 func redactIRCv3TagValue(level config.RedactLogLevel, key, val string) string {
@@ -422,8 +463,8 @@ func isSafeValuelessIRCv3Tag(key string) bool {
 
 func redactIRCv3TagPart(level config.RedactLogLevel, part string) (string, string, bool) {
 	key, val, hasEq := strings.Cut(part, "=")
-	if !hasEq {
-		if isSafeValuelessIRCv3Tag(part) {
+	if !hasEq || val == "" {
+		if isSafeValuelessIRCv3Tag(key) {
 			return "", "", false
 		}
 
@@ -858,7 +899,7 @@ func redactChannelListPart(level config.RedactLogLevel, part string) (string, st
 }
 
 func redactChannelListSpace(level config.RedactLogLevel, list string) string {
-	if !level.RedactChannels() || list == "" {
+	if !level.RedactUsers() || list == "" {
 		return list
 	}
 

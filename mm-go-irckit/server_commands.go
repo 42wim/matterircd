@@ -2495,7 +2495,7 @@ func resolveThreadTarget(s Server, u *User, channelName, threadID string) (strin
 	if postChannelID == "" {
 		if logger.Logger.IsLevelEnabled(logrus.TraceLevel) {
 			level := u.redactLogLevel()
-			logger.Tracef("resolveThreadTarget: channel of post %s unknown (not cached?), cannot verify it belongs to channel %s (%s)", redactPostIDHostForLog(level, threadID), u.redactLogTarget(level, channelName), redactLogID(level, targetChannelID))
+			logger.Tracef("resolveThreadTarget: channel of post %s unknown (not cached?), cannot verify it belongs to channel %s (%s)", redactThreadOrReplyIDForLog(level, threadID), u.redactLogTarget(level, channelName), redactLogID(level, targetChannelID))
 		}
 
 		return "", nil
@@ -2503,7 +2503,7 @@ func resolveThreadTarget(s Server, u *User, channelName, threadID string) (strin
 
 	if logger.Logger.IsLevelEnabled(logrus.TraceLevel) {
 		level := u.redactLogLevel()
-		logger.Tracef("resolveThreadTarget: post %s is in channel %s, not channel %s (%s)", redactPostIDHostForLog(level, threadID), redactLogID(level, postChannelID), u.redactLogTarget(level, channelName), redactLogID(level, targetChannelID))
+		logger.Tracef("resolveThreadTarget: post %s is in channel %s, not channel %s (%s)", redactThreadOrReplyIDForLog(level, threadID), redactLogID(level, postChannelID), u.redactLogTarget(level, channelName), redactLogID(level, targetChannelID))
 	}
 
 	return "", nil

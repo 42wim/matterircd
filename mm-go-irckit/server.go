@@ -1119,7 +1119,7 @@ func redactDecodedMsgForLog(u *User, origMsg, credMsg *irc.Message, preMsg irc.M
 			work = redactInboundTagsForLog(work, level, &owned)
 		}
 
-		if level.RedactUsers() {
+		if work.Prefix != nil {
 			work = u.redactMessagePrefixOnly(work, level, &owned)
 		}
 

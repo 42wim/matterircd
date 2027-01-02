@@ -1117,6 +1117,7 @@ func TestDrainActiveConnectionsClosesLiveIRCSession(t *testing.T) {
 
 func TestSetupLogReloadHookRedactMessageLogs(t *testing.T) {
 	prev := logger
+	prevAIRedact := aiRedactMessageLogsEnabled()
 
 	var logBuf bytes.Buffer
 
@@ -1126,6 +1127,12 @@ func TestSetupLogReloadHookRedactMessageLogs(t *testing.T) {
 
 	t.Cleanup(func() {
 		logger = prev
+
+		if prevAIRedact {
+			setAIRedactMessageLogs(config.RedactLogContent)
+		} else {
+			setAIRedactMessageLogs(config.RedactLogOff)
+		}
 	})
 
 	cfgPath := filepath.Join(t.TempDir(), "matterircd.toml")
@@ -1192,16 +1199,6 @@ func TestSetupLogReloadHookRedactMessageLogs(t *testing.T) {
 
 		assert.Contains(t, logBuf.String(), "enabling message log redaction (level: "+tier+")")
 	}
-
-	prevAIRedact := aiRedactMessageLogsEnabled()
-
-	t.Cleanup(func() {
-		if prevAIRedact {
-			setAIRedactMessageLogs(config.RedactLogContent)
-		} else {
-			setAIRedactMessageLogs(config.RedactLogOff)
-		}
-	})
 
 	// Live reload disabling RedactMessageLogs announces disabling.
 	logBuf.Reset()

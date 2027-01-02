@@ -49,9 +49,28 @@ func TestSetRedactMessageLogsRedactsTransportErrors(t *testing.T) {
 	assert.NotContains(t, redactAIModelForLog("PROJECTS/my-secret-gcp-project/locations/us-east5/publishers/anthropic/models/claude-3-5-sonnet"), "my-secret-gcp-project")
 	assert.Equal(t, "gemini-2.5-pro", redactAIModelForLog("gemini-2.5-pro"))
 
-	// Optional model-redactor callback (used at RedactMessageLogs="all") overrides fallback format.
-	SetRedactModelFunc(func(m string) string { return "projects/t:deadbeef/..." })
+	// Optional model-redactor callback (used at RedactMessageLogs="all") overrides fallback format,
+	// and is skipped when redaction is disabled or model is empty.
+	called := false
+
+	SetRedactModelFunc(func(m string) string {
+		called = true
+
+		return "projects/t:deadbeef/..."
+	})
 	assert.Equal(t, "projects/t:deadbeef/...", redactAIModelForLog(vertexModel))
+	assert.True(t, called)
+
+	called = false
+
+	assert.Empty(t, redactAIModelForLog(""))
+	assert.False(t, called)
+
+	SetRedactMessageLogs(false)
+	assert.Equal(t, vertexModel, redactAIModelForLog(vertexModel))
+	assert.False(t, called)
+
+	SetRedactMessageLogs(true)
 	SetRedactModelFunc(nil)
 
 	_, ok, _ = computeRetryDelay(t.Context(), "openai", sampleErr, 0, 2, (*http.Response)(nil))

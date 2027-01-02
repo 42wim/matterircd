@@ -802,7 +802,7 @@ func (u *User) redactSensitiveIncomingForLog(msg *irc.Message, level config.Reda
 		redacted = redactInboundTagsForLog(redacted, level, &owned)
 	}
 
-	if level.RedactUsers() {
+	if redacted.Prefix != nil {
 		redacted = u.redactMessagePrefixOnly(redacted, level, &owned)
 	}
 
@@ -853,7 +853,7 @@ func (u *User) incomingLogLineFor(msg *irc.Message) string {
 	}
 
 	if isSensitiveIncomingMsg(msg) {
-		needsRedact := msg != nil && ((hasMalformedCommandPayload(msg) && strings.HasPrefix(msg.Command, "@")) || (level.RedactUsers() && msg.Prefix != nil))
+		needsRedact := msg != nil && ((hasMalformedCommandPayload(msg) && (strings.HasPrefix(msg.Command, "@") || msg.Prefix != nil)) || (level.RedactUsers() && msg.Prefix != nil))
 		if !needsRedact {
 			return incomingLogLine(msg)
 		}
