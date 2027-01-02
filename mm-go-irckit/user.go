@@ -1394,7 +1394,7 @@ func (u *User) encodeLinesWithSkip(base irc.Message, text string, isAction, skip
 func (u *User) setWriteDeadline() {
 	err := u.SetWriteDeadline(time.Now().Add(writeTimeout))
 	if err != nil {
-		logger.Warnf("failed to set write deadline for %s: %v", u.getNick(), err)
+		logger.Warnf("failed to set write deadline for %s: %v", u.redactLogUserNick(u.redactLogLevel(), u.getNick()), u.redactErrForLog(err))
 	}
 }
 
@@ -1654,41 +1654,96 @@ func (u *User) logOutboundMessage(msg *irc.Message, skipLog bool) {
 	u.logOutboundMessageOpts(msg, skipLog, outboundLogOpts{})
 }
 
+func hasTypingTag(rawCmd string) bool {
+	if !strings.HasPrefix(rawCmd, "@") {
+		return false
+	}
+
+	tags, _, _ := strings.Cut(rawCmd, " ")
+	if strings.HasPrefix(tags, "@+typing=") {
+		return true
+	}
+
+	rest := tags[1:]
+	for {
+		part, after, hasMore := strings.Cut(rest, ";")
+		if key, _, ok := strings.Cut(part, "="); ok && (strings.EqualFold(key, "+typing") || strings.EqualFold(key, "+draft/typing")) {
+			return true
+		}
+
+		if !hasMore {
+			return false
+		}
+
+		rest = after
+	}
+}
+
+func isTraceOnlyOutboundCmd(msg *irc.Message) bool {
+	if msg == nil {
+		return false
+	}
+
+	if hasTypingTag(msg.Command) {
+		return true
+	}
+
+	switch outboundMessageCommand(msg) {
+	case irc.PONG, irc.TOPIC, irc.RPL_ENDOFBANLIST, irc.RPL_NAMREPLY, irc.RPL_WHOREPLY:
+		return true
+	default:
+		return false
+	}
+}
+
 func (u *User) logOutboundMessageOpts(msg *irc.Message, skipLog bool, opts outboundLogOpts) {
 	// msg.String() and isSensitiveServiceMsg() allocate, skip them when nobody reads the log.
-	if skipLog || !logger.Logger.IsLevelEnabled(logrus.DebugLevel) {
+	if msg == nil || skipLog || !logger.Logger.IsLevelEnabled(logrus.DebugLevel) {
 		return
 	}
 
+	traceOnly := isTraceOnlyOutboundCmd(msg)
+	if traceOnly && !logger.Logger.IsLevelEnabled(logrus.TraceLevel) {
+		return
+	}
+
+	level := u.redactLogLevel()
+
 	if isSensitiveServiceMsg(msg) {
-		logger.Debugf("-> %s %s %s", msg.Command, msg.Name, "[credentials redacted]")
+		senderName := msg.Name
+		if level.Enabled() && !u.isSafeLogPrefixOrigin(msg.Name, msg.User, msg.Host) {
+			senderName = u.redactLogUserID(level, msg.Name)
+		}
+
+		logger.Debugf("-> %s %s %s", msg.Command, senderName, "[credentials redacted]")
+
 		return
 	}
 
 	logMsg := msg
 
-	if u.redactMessageLogs() {
+	if level.Enabled() {
 		switch {
 		case opts.redactedTrailing != "":
 			logMsg = copyWithRedactedTrailing(msg, opts.redactedTrailing)
 		case opts.redactNotice:
 			logMsg = redactServerNoticeForLog(msg)
 		default:
-			logMsg = u.redactOutboundMsgForLog(msg)
+			logMsg = u.redactOutboundMsgForLogWithLevel(msg, level)
+		}
+
+		owned := logMsg != msg
+		if level.RedactUsers() {
+			logMsg = u.redactOutboundIdentitiesOwned(logMsg, level, owned)
+		} else {
+			logMsg = u.redactOutboundContentPII(logMsg, level, owned)
 		}
 	}
 
-	switch msg.Command {
-	case irc.PONG, irc.TOPIC:
+	if traceOnly {
 		logger.Tracef("-> %q", logMsg.String())
-	case irc.RPL_ENDOFBANLIST, irc.RPL_NAMREPLY, irc.RPL_WHOREPLY:
-		logger.Tracef("-> %q", logMsg.String())
-	default:
-		if strings.Contains(strings.ToLower(msg.Command), "+typing=") {
-			logger.Tracef("-> %q", logMsg.String())
-		} else {
-			logger.Debugf("-> %q", logMsg.String())
-		}
+	} else {
+		logger.Debugf("-> %q", logMsg.String())
 	}
 }
 
@@ -1836,7 +1891,7 @@ func (u *User) Decode() {
 			case <-drainC:
 				drainTimedOut = true
 
-				logger.Warnf("timed out flushing decode buffer for %s", u.getNick())
+				logger.Warnf("timed out flushing decode buffer for %s", u.redactLogUserNick(u.redactLogLevel(), u.getNick()))
 
 				return false
 			}
@@ -1912,7 +1967,9 @@ func (u *User) Decode() {
 						bufferedMsg = nil
 					}
 
-					logger.Tracef("decode buffer goroutine exiting for %s", u.getNick())
+					if logger.Logger.IsLevelEnabled(logrus.TraceLevel) {
+						logger.Tracef("decode buffer goroutine exiting for %s", u.redactLogUserNick(u.redactLogLevel(), u.getNick()))
+					}
 
 					return
 				}
@@ -2046,7 +2103,7 @@ func (u *User) Decode() {
 		case <-ctxDone:
 			return false
 		case <-enqueueTimer.C:
-			logger.Warnf("timed out enqueueing decode buffer for %s", u.getNick())
+			logger.Warnf("timed out enqueueing decode buffer for %s", u.redactLogUserNick(u.redactLogLevel(), u.getNick()))
 
 			return false
 		}
@@ -2086,7 +2143,7 @@ decodeLoop:
 					logMsg = u.redactIncomingMsgForLog(msg)
 				}
 
-				logger.Errorf("msg: %v err: %v", logMsg, err)
+				logger.Errorf("msg: %v err: %v", logMsg, u.redactErrForLog(err))
 			}
 
 			break
@@ -2096,33 +2153,47 @@ decodeLoop:
 			continue
 		}
 
-		// Don't spend time formatting every incoming message when nobody reads the log.
-		dmsg := ""
-		if logger.Logger.IsLevelEnabled(logrus.DebugLevel) {
-			dmsg = u.incomingLogLineFor(msg)
-		}
-
 		// PRIVMSG can be buffered. QUIT and PART go through the buffer as well, so that what is
 		// held in it is sent before them (and not canceled by them).
 		command, _ := unwrapIncomingCommand(msg)
 
+		// Don't spend time formatting every incoming message when nobody reads the log.
+		dmsg := ""
+
+		switch command {
+		case irc.PING, irc.MODE:
+			if logger.Logger.IsLevelEnabled(logrus.TraceLevel) {
+				dmsg = u.incomingLogLineFor(msg)
+			}
+		default:
+			if logger.Logger.IsLevelEnabled(logrus.DebugLevel) {
+				dmsg = u.incomingLogLineFor(msg)
+			}
+		}
+
 		switch command {
 		case irc.PRIVMSG, irc.QUIT, irc.PART:
-			logger.Debugf("B: %#v", dmsg)
+			if dmsg != "" {
+				logger.Debugf("B: %#v", dmsg)
+			}
 
 			if !enqueueBuffer(msg) {
 				stopBuffer(true)
 				break decodeLoop
 			}
 		case irc.PING, irc.MODE:
-			logger.Trace(dmsg)
+			if dmsg != "" {
+				logger.Trace(dmsg)
+			}
 
 			if !sendDirect(msg) {
 				stopBuffer(true)
 				break decodeLoop
 			}
 		default:
-			logger.Debug(dmsg)
+			if dmsg != "" {
+				logger.Debug(dmsg)
+			}
 
 			if !sendDirect(msg) {
 				stopBuffer(true)
@@ -2228,22 +2299,28 @@ func (u *User) isServiceBotTarget(target string) bool {
 	return true
 }
 
-func unwrapIncomingCommand(msg *irc.Message) (string, []string) {
+func unwrapIncomingCommandOffset(msg *irc.Message) (string, []string, int) {
 	if msg == nil {
-		return "", nil
+		return "", nil, 0
 	}
 
 	if strings.HasPrefix(msg.Command, "@") {
 		for i, p := range msg.Params {
 			if p != "" {
-				return strings.ToUpper(p), msg.Params[i+1:]
+				return strings.ToUpper(p), msg.Params[i+1:], i + 1
 			}
 		}
 
-		return "", nil
+		return "", nil, 0
 	}
 
-	return strings.ToUpper(msg.Command), msg.Params
+	return strings.ToUpper(msg.Command), msg.Params, 0
+}
+
+func unwrapIncomingCommand(msg *irc.Message) (string, []string) {
+	cmd, params, _ := unwrapIncomingCommandOffset(msg)
+
+	return cmd, params
 }
 
 var loginTokenReplacer = strings.NewReplacer("\"", "", "'", "", "\\", "")
@@ -2272,9 +2349,17 @@ func isSensitiveServiceTrailing(trailing string) bool {
 	return len(fields) > 0 && isLoginToken(fields[0])
 }
 
+func hasWhitespacePrefix(p *irc.Prefix) bool {
+	return p != nil && (strings.ContainsAny(p.Name, " \t") || strings.ContainsAny(p.User, " \t") || strings.ContainsAny(p.Host, " \t"))
+}
+
 func hasMalformedCommandPayload(msg *irc.Message) bool {
 	if msg == nil {
 		return false
+	}
+
+	if hasWhitespacePrefix(msg.Prefix) {
+		return true
 	}
 
 	// A leading space or tab makes sorcix/irc store the entire line in Command
@@ -2308,7 +2393,24 @@ func redactMalformedCommandMsg(msg *irc.Message) *irc.Message {
 	}
 
 	redacted := *msg
-	if strings.ContainsAny(msg.Command, " \t") {
+
+	if hasWhitespacePrefix(msg.Prefix) {
+		prefixCopy := *msg.Prefix
+		if strings.ContainsAny(prefixCopy.Name, " \t") {
+			prefixCopy.Name = redactedParam
+		}
+
+		if strings.ContainsAny(prefixCopy.User, " \t") {
+			prefixCopy.User = redactedParam
+		}
+
+		if strings.ContainsAny(prefixCopy.Host, " \t") {
+			prefixCopy.Host = redactedParam
+		}
+
+		redacted.Prefix = &prefixCopy
+		redacted.Command = redactedParam
+	} else if strings.ContainsAny(msg.Command, " \t") {
 		redacted.Command = redactedParam
 	}
 
@@ -2338,7 +2440,7 @@ func isSensitiveIncomingMsg(msg *irc.Message) bool {
 	cmd, params := unwrapIncomingCommand(msg)
 
 	switch {
-	case cmd == irc.PASS:
+	case cmd == irc.PASS || cmd == cmdAuthenticate:
 		return true
 	case cmd == irc.PRIVMSG && len(params) > 0 && isServiceBot(params[0]):
 		return isSensitiveServiceTrailing(msg.Trailing) || (len(params) > 1 && isLoginToken(params[1]))
@@ -2349,6 +2451,7 @@ func isSensitiveIncomingMsg(msg *irc.Message) bool {
 
 const (
 	capServerTime         = "server-time"
+	cmdAuthenticate       = "AUTHENTICATE"
 	redactedParam         = "<redacted>"
 	redactedLoginTrailing = "login [redacted]"
 )
@@ -2366,9 +2469,9 @@ func redactIncomingMsg(msg *irc.Message) *irc.Message {
 	redacted := *msg
 	hasTags := strings.HasPrefix(msg.Command, "@")
 
-	if cmd == irc.PASS {
+	if cmd == irc.PASS || cmd == cmdAuthenticate {
 		if hasTags {
-			redacted.Params = []string{irc.PASS, redactedParam}
+			redacted.Params = []string{cmd, redactedParam}
 		} else {
 			redacted.Params = []string{redactedParam}
 		}
@@ -2405,6 +2508,8 @@ func incomingLogLine(msg *irc.Message) string {
 		return "<- PRIVMSG " + params[0] + " :login [redacted]"
 	case cmd == irc.PASS:
 		return "<- PASS [redacted]"
+	case cmd == cmdAuthenticate:
+		return "<- AUTHENTICATE [redacted]"
 	default:
 		return "<- " + msg.String()
 	}

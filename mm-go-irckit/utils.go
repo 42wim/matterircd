@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/42wim/matterircd/bridge"
+	"github.com/42wim/matterircd/config"
 )
 
 // sleepContext sleeps for d. It returns false as soon as ctx is done.
@@ -27,10 +28,10 @@ func sleepContext(ctx context.Context, d time.Duration) bool {
 // (pattern -> *regexp.Regexp, nil for patterns that don't compile).
 var regexpCache sync.Map
 
-// compileCached compiles pattern only once, it's used on the hot path of every
+// compileCachedFor compiles pattern only once, it's used on the hot path of every
 // incoming message. Patterns come from the configuration file and aren't
 // validated, so an invalid one is logged once and never matches.
-func compileCached(pattern string) *regexp.Regexp {
+func compileCachedFor(pattern string, redact bool) *regexp.Regexp {
 	if v, ok := regexpCache.Load(pattern); ok {
 		re, _ := v.(*regexp.Regexp)
 		return re
@@ -38,7 +39,11 @@ func compileCached(pattern string) *regexp.Regexp {
 
 	re, err := regexp.Compile(pattern)
 	if err != nil {
-		logger.Errorf("ignoring invalid regular expression %q: %v", pattern, err)
+		if redact {
+			logger.Errorf("ignoring invalid regular expression %s: %v", config.RedactLogPayload(pattern), config.RedactLogError(true, err))
+		} else {
+			logger.Errorf("ignoring invalid regular expression %q: %v", pattern, err)
+		}
 	}
 
 	regexpCache.Store(pattern, re)
@@ -46,9 +51,11 @@ func compileCached(pattern string) *regexp.Regexp {
 	return re
 }
 
-func stringInRegexp(a string, list []string) bool {
+func (u *User) stringInRegexp(a string, list []string) bool {
+	redact := u != nil && u.redactMessageLogs()
+
 	for _, entry := range list {
-		if re := compileCached(entry); re != nil && re.MatchString(a) {
+		if re := compileCachedFor(entry, redact); re != nil && re.MatchString(a) {
 			return true
 		}
 	}

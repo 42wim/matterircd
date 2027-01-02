@@ -252,13 +252,114 @@ func GetModel(provider, fallbackModel string, models map[string]string) string {
 }
 
 var (
-	logger    atomic.Pointer[logrus.Entry]
-	userAgent atomic.Pointer[string]
+	logger            atomic.Pointer[logrus.Entry]
+	userAgent         atomic.Pointer[string]
+	redactMessageLogs atomic.Bool
+	redactModelFn     atomic.Pointer[func(string) string]
 )
 
 // SetLogger sets the logger for the ai package.
 func SetLogger(l *logrus.Entry) {
 	logger.Store(l)
+}
+
+// SetRedactMessageLogs enables or disables error payload redaction in ai logs.
+func SetRedactMessageLogs(enabled bool) {
+	redactMessageLogs.Store(enabled)
+}
+
+// SetRedactModelFunc configures an optional model-path redactor (e.g., to
+// pseudonymize Vertex AI "projects/<project>/..." paths with session-correlated
+// team tokens at RedactMessageLogs="all"). Pass nil to clear.
+func SetRedactModelFunc(fn func(string) string) {
+	if fn == nil {
+		redactModelFn.Store(nil)
+
+		return
+	}
+
+	redactModelFn.Store(&fn)
+}
+
+// RedactMessageLogsEnabled reports whether sensitive log redaction is active in ai logs.
+func RedactMessageLogsEnabled() bool {
+	return redactMessageLogs.Load()
+}
+
+func indexAIProjectsSegmentFrom(s string, start int) int {
+	const seg = "projects/"
+
+	for i := start; i+len(seg) <= len(s); i++ {
+		if (i == 0 || s[i-1] == '/') && strings.EqualFold(s[i:i+len(seg)], seg) {
+			return i
+		}
+	}
+
+	return -1
+}
+
+func redactAIModelForLog(model string) string {
+	if !redactMessageLogs.Load() || model == "" {
+		return model
+	}
+
+	if fn := redactModelFn.Load(); fn != nil && *fn != nil {
+		return (*fn)(model)
+	}
+
+	trimmed := strings.TrimSpace(model)
+	if len(trimmed) < len("projects/a") {
+		return model
+	}
+
+	const seg = "projects/"
+
+	searchFrom := 0
+	for {
+		idx := indexAIProjectsSegmentFrom(trimmed, searchFrom)
+		if idx < 0 {
+			return model
+		}
+
+		afterStart := idx + len(seg)
+		after := trimmed[afterStart:]
+		proj, rest, hasSlash := strings.Cut(after, "/")
+
+		if proj == "" {
+			searchFrom = afterStart
+
+			continue
+		}
+
+		prefix := trimmed[:afterStart]
+		if !hasSlash {
+			return prefix + redactedAIBytesError(len(proj)).Error()
+		}
+
+		return prefix + redactedAIBytesError(len(proj)).Error() + "/" + rest
+	}
+}
+
+type redactedAIBytesError int
+
+func (e redactedAIBytesError) Error() string {
+	n := max(int(e), 0)
+
+	var buf [32]byte
+
+	b := append(buf[:0], "[redacted, "...)
+	b = strconv.AppendInt(b, int64(n), 10)
+	b = append(b, "B]"...)
+
+	return string(b)
+}
+
+func redactAILogError(err error) error {
+	if err == nil || !redactMessageLogs.Load() {
+		return err
+	}
+
+	return redactedAIBytesError(len(err.Error()))
 }
 
 // SetUserAgent sets the User-Agent header sent on outbound AI HTTP requests.
@@ -577,7 +678,7 @@ func computeRetryDelay(ctx context.Context, name string, err error, current, max
 		}
 
 		logWarnf("Network error on %s (resp is nil, err: %v), backing off: %s (attempt %d/%d)",
-			name, sanitizeTransportError(err), sleepDuration, current+1, maxLimit)
+			name, redactAILogError(sanitizeTransportError(err)), sleepDuration, current+1, maxLimit)
 
 		return sleepDuration, true, nil
 	}

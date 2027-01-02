@@ -161,7 +161,8 @@ func main() {
 
 	LastViewedSaveDBs = protoDBs
 
-	initAI(logger, cfg.Current().AI)
+	curRC := cfg.Current()
+	initAI(logger, curRC.AI, curRC.EffectiveRedactMessageLogs())
 
 	stopCh := make(chan struct{})
 	tracker := newConnTracker()
@@ -438,6 +439,17 @@ func setupDBReloadHook(cfg *config.Config, openedFiles map[string]string) func()
 	})
 }
 
+func resolveMainLogLevel(rc *config.RuntimeConfig) (logrus.Level, string, string) {
+	switch {
+	case rc.Trace:
+		return logrus.TraceLevel, "trace", "enabling trace"
+	case rc.Debug:
+		return logrus.DebugLevel, "debug", "enabling debug"
+	default:
+		return logrus.InfoLevel, "info", ""
+	}
+}
+
 func setupLogReloadHook(cfg *config.Config) func() {
 	var (
 		mu          sync.Mutex
@@ -450,21 +462,7 @@ func setupLogReloadHook(cfg *config.Config) func() {
 		mu.Lock()
 		defer mu.Unlock()
 
-		level := logrus.InfoLevel
-		ircLevel := "info"
-		announce := ""
-
-		switch {
-		case rc.Trace:
-			level = logrus.TraceLevel
-			ircLevel = "trace"
-			announce = "enabling trace"
-		case rc.Debug:
-			level = logrus.DebugLevel
-			ircLevel = "debug"
-			announce = "enabling debug"
-		}
-
+		level, ircLevel, announce := resolveMainLogLevel(rc)
 		redact := rc.EffectiveRedactMessageLogs()
 		levelChanged := !initialized || lastLevel != level
 		redactChanged := !initialized || lastRedact != redact
@@ -488,6 +486,8 @@ func setupLogReloadHook(cfg *config.Config) func() {
 		}
 
 		if redactChanged {
+			setAIRedactMessageLogs(redact)
+
 			if redact.Enabled() {
 				logger.Infof("enabling message log redaction (level: %s)", redact)
 			} else if wasInitialized {
@@ -1187,16 +1187,34 @@ func nextAcceptBackoff(prev time.Duration) time.Duration {
 	return min(prev*2, time.Second)
 }
 
+func redactRemoteAddrForLog(level config.RedactLogLevel, addr net.Addr) string {
+	if addr == nil {
+		return "<nil>"
+	}
+
+	raw := addr.String()
+	if !level.RedactChannels() || raw == "" {
+		return raw
+	}
+
+	host, port, err := net.SplitHostPort(raw)
+	if err == nil && host != "" {
+		return net.JoinHostPort(config.RedactLogHost(level, host), port)
+	}
+
+	return config.RedactLogHost(level, raw)
+}
+
 func serveIRCConn(c net.Conn, fullVersion, features string) {
 	newsrv := irckit.ServerConfig{Name: project, Version: fullVersion, Features: features}.Server()
 
-	logger.Infof("New connection: %s", c.RemoteAddr())
+	logger.Infof("New connection: %s", redactRemoteAddrForLog(cfg.RedactMessageLogsLevel(), c.RemoteAddr()))
 
 	user := irckit.NewUserBridge(c, newsrv, cfg, LastViewedSaveDBs)
 
 	err := newsrv.Connect(user)
 	if err != nil {
-		logger.Errorf("Failed to join: %v", err)
+		logger.Errorf("Failed to join: %v", config.RedactLogError(cfg.RedactMessageLogsEnabled(), err))
 	}
 }
 

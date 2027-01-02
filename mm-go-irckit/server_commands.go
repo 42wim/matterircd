@@ -265,7 +265,11 @@ func CmdInvite(s Server, u *User, msg *irc.Message) error {
 
 	ctx := u.sessionContext()
 	otherUser := other.getUser()
-	logger.Tracef("inviting %s to %s", otherUser, ch.ID())
+
+	if logger.Logger.IsLevelEnabled(logrus.TraceLevel) {
+		level := u.redactLogLevel()
+		logger.Tracef("inviting %s to %s", redactLogID(level, otherUser), redactLogID(level, ch.ID()))
+	}
 
 	err := br.Invite(ctx, ch.ID(), otherUser)
 	if u.isSessionStale(br, ctx) {
@@ -350,16 +354,18 @@ func notifyJoinNicklistFailure(s Server, u *User, proto, channel string) {
 		return
 	}
 
-	if strings.ContainsAny(channel, " \t") {
-		redactedErrMsg := fmt.Sprintf("Warning: Failed to fetch the user list for %s (timeout). You have joined the channel, but the nicklist may be incomplete.", config.RedactLogPayload(channel))
-		_ = u.encodeNoticeWithRedactedTrailing(&irc.Message{
-			Prefix:   s.Prefix(),
-			Command:  irc.NOTICE,
-			Params:   []string{u.getNick()},
-			Trailing: errMsg,
-		}, redactedErrMsg)
+	if level := u.redactLogLevel(); level.Enabled() {
+		if redactedChan := u.redactJoinTargetForLog(channel); redactedChan != channel {
+			redactedErrMsg := fmt.Sprintf("Warning: Failed to fetch the user list for %s (timeout). You have joined the channel, but the nicklist may be incomplete.", redactedChan)
+			_ = u.encodeNoticeWithRedactedTrailing(&irc.Message{
+				Prefix:   s.Prefix(),
+				Command:  irc.NOTICE,
+				Params:   []string{u.getNick()},
+				Trailing: errMsg,
+			}, redactedErrMsg)
 
-		return
+			return
+		}
 	}
 
 	_ = s.EncodeMessage(u, irc.NOTICE, []string{u.getNick()}, errMsg)
@@ -381,22 +387,22 @@ func CmdJoin(s Server, u *User, msg *irc.Message) error {
 
 		ctx := u.sessionContext()
 
-		logChan := u.redactJoinTargetForLog(channelName)
-
 		channelID, _, err := br.Join(ctx, channelName)
 		if err != nil {
 			if u.isSessionStale(br, ctx) {
 				continue
 			}
 
-			logger.Errorf("Cannot join channel %s, id %s, err: %v", logChan, channelID, u.redactErrForLog(err))
+			logger.Errorf("Cannot join channel %s, id %s, err: %v", u.redactJoinTargetForLog(channelName), redactLogID(u.redactLogLevel(), channelID), u.redactErrForLog(err))
 
 			_ = s.EncodeMessage(u, irc.ERR_INVITEONLYCHAN, []string{u.getNick(), channel}, "Cannot join channel (+i)")
 
 			continue
 		}
 
-		logger.Tracef("Join channel %s, id %s, err: %v", logChan, channelID, err)
+		if logger.Logger.IsLevelEnabled(logrus.TraceLevel) {
+			logger.Tracef("Join channel %s, id %s, err: %v", u.redactJoinTargetForLog(channelName), redactLogID(u.redactLogLevel(), channelID), err)
+		}
 
 		err = u.syncChannelFor(ctx, br, channelID, channelName)
 		if err == nil {
@@ -412,7 +418,7 @@ func CmdJoin(s Server, u *User, msg *irc.Message) error {
 		}
 
 		// The error path: log, notify, and safely degrade by joining anyway
-		logger.Warnf("Failed to sync nicklist for manual join to %s: %v", logChan, u.redactErrForLog(err))
+		logger.Warnf("Failed to sync nicklist for manual join to %s: %v", u.redactJoinTargetForLog(channelName), u.redactErrForLog(err))
 		notifyJoinNicklistFailure(s, u, br.Protocol(), channel)
 		joinActiveChannel(s, u, channelID)
 	}
@@ -1063,7 +1069,10 @@ func CmdPrivMsg(s Server, u *User, msg *irc.Message) error {
 	if isBareThreadID(msg.Trailing) || isBareQuoteRef(msg.Trailing) {
 		trimmed := strings.TrimSpace(msg.Trailing)
 
-		logger.Debugf("Dropping bare thread ID without message text from %s: %s", u.getNick(), trimmed)
+		if logger.Logger.IsLevelEnabled(logrus.DebugLevel) {
+			level := u.redactLogLevel()
+			logger.Debugf("Dropping bare thread ID without message text from %s: %s", u.redactLogUserNick(level, u.getNick()), config.RedactLogValue(level.Enabled(), trimmed))
+		}
 
 		fromUser := u
 
@@ -1158,8 +1167,9 @@ func CmdPrivMsg(s Server, u *User, msg *irc.Message) error {
 			return nil
 		case toUser.Ghost, toUser.Me:
 			if logger.Logger.IsLevelEnabled(logrus.TraceLevel) {
-				if u.redactMessageLogs() {
-					logger.Tracef("sending message %s to user %s", config.RedactLogPayload(msg.Trailing), toUserID)
+				level := u.redactLogLevel()
+				if level.Enabled() {
+					logger.Tracef("sending message %s to user %s", config.RedactLogPayload(msg.Trailing), redactLogID(level, toUserID))
 				} else {
 					logger.Tracef("sending message %s to user %s", msg.Trailing, toUserID)
 				}
@@ -1873,7 +1883,7 @@ func parseThreadID(u *User, msg *irc.Message, channelID string) (string, string)
 	case len(matches[1]) >= 34 && len(matches[1]) <= 80:
 		return matches[1], matches[2]
 	default:
-		logger.Errorf("parseThreadID: could not parse reply ID %q", matches[1])
+		logger.Errorf("parseThreadID: could not parse reply ID %q", config.RedactLogValue(u.redactMessageLogs(), matches[1]))
 		return "", ""
 	}
 }
@@ -2483,12 +2493,18 @@ func resolveThreadTarget(s Server, u *User, channelName, threadID string) (strin
 	}
 
 	if postChannelID == "" {
-		logger.Tracef("resolveThreadTarget: channel of post %s unknown (not cached?), cannot verify it belongs to channel %s (%s)", threadID, channelName, targetChannelID)
+		if logger.Logger.IsLevelEnabled(logrus.TraceLevel) {
+			level := u.redactLogLevel()
+			logger.Tracef("resolveThreadTarget: channel of post %s unknown (not cached?), cannot verify it belongs to channel %s (%s)", redactThreadOrReplyIDForLog(level, threadID), u.redactLogTarget(level, channelName), redactLogID(level, targetChannelID))
+		}
 
 		return "", nil
 	}
 
-	logger.Tracef("resolveThreadTarget: post %s is in channel %s, not channel %s (%s)", threadID, postChannelID, channelName, targetChannelID)
+	if logger.Logger.IsLevelEnabled(logrus.TraceLevel) {
+		level := u.redactLogLevel()
+		logger.Tracef("resolveThreadTarget: post %s is in channel %s, not channel %s (%s)", redactThreadOrReplyIDForLog(level, threadID), redactLogID(level, postChannelID), u.redactLogTarget(level, channelName), redactLogID(level, targetChannelID))
+	}
 
 	return "", nil
 }
@@ -3075,7 +3091,9 @@ func handleCTCPPing(s Server, u *User, target string, prefix *irc.Prefix, parts 
 		cancel()
 
 		if err != nil {
-			logger.Debugf("CTCP PING failed for %s: %v", br.Protocol(), u.redactErrForLog(err))
+			if logger.Logger.IsLevelEnabled(logrus.DebugLevel) {
+				logger.Debugf("CTCP PING failed for %s: %v", br.Protocol(), u.redactErrForLog(err))
+			}
 
 			return
 		}

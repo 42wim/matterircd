@@ -226,6 +226,78 @@ func TestRedactHelpersAllocations(t *testing.T) {
 		_ = p.Host(RedactLogAll, "chat.example.com")
 	})
 	assert.LessOrEqual(t, allocs, 1.0, "p.Host(all)")
+
+	// URL host and AI model helpers allocate 0 times when disabled or unchanged.
+	allocs = testing.AllocsPerRun(100, func() {
+		_ = RedactLogURLHost(RedactLogUsers, "https://llm.internal.corp:8443/v1/chat")
+		_ = RedactLogURLHost(RedactLogAll, "<invalid-url>")
+		_ = RedactLogAIModel(RedactLogAll, "gemini-2.5-pro")
+		_ = RedactLogAIModel(RedactLogUsers, "projects/my-secret-gcp-project/locations/us-central1/publishers/google/models/gemini-2.5-pro")
+	})
+	assert.Zero(t, allocs, "unchanged URL host and AI model helpers")
+}
+
+func TestRedactLogURLHostAndAIModel(t *testing.T) {
+	hostTok := RedactLogHost(RedactLogAll, "llm.internal.corp:8443")
+	assert.Equal(t, "https://"+hostTok+"/v1/chat", RedactLogURLHost(RedactLogAll, "https://llm.internal.corp:8443/v1/chat"))
+	assert.Equal(t, "https://llm.internal.corp:8443/v1/chat", RedactLogURLHost(RedactLogUsers, "https://llm.internal.corp:8443/v1/chat"))
+	assert.Equal(t, "<invalid-url>", RedactLogURLHost(RedactLogAll, "<invalid-url>"))
+	assert.Empty(t, RedactLogURLHost(RedactLogAll, ""))
+	assert.Equal(t, "https://", RedactLogURLHost(RedactLogAll, "https://"))
+	assert.Equal(t, "https:///path", RedactLogURLHost(RedactLogAll, "https:///path"))
+	assert.Equal(t, RedactLogHost(RedactLogAll, "bare-host.corp"), RedactLogURLHost(RedactLogAll, "bare-host.corp"))
+
+	// IPv6 host literal, defensive stripping of accidental userinfo/query/fragment, and Vertex OpenAI URL paths.
+	ipv6Tok := RedactLogHost(RedactLogAll, "[2001:db8::1]:8443")
+	assert.Equal(t, "https://"+ipv6Tok+"/v1", RedactLogURLHost(RedactLogAll, "https://[2001:db8::1]:8443/v1"))
+
+	unsanitized := "https://user:secret@llm.internal.corp:8443/v1?api_key=sk-123#frag" //nolint:gosec // test fixture
+	assert.Equal(t, "https://llm.internal.corp:8443/v1", RedactLogURLHost(RedactLogContent, unsanitized))
+	assert.Equal(t, "https://"+hostTok+"/v1", RedactLogURLHost(RedactLogAll, unsanitized))
+
+	// Authority userinfo containing '@' (email username or '@' in password) strips up to the final '@'.
+	mmHostTok := RedactLogHost(RedactLogAll, "mm.corp.example")
+	emailUserURL := "https://alice@personal.example:secret@mm.corp.example/api?k=1" //nolint:gosec // test fixture
+	assert.Equal(t, "https://mm.corp.example/api", RedactLogURLHost(RedactLogContent, emailUserURL))
+	assert.Equal(t, "https://"+mmHostTok+"/api", RedactLogURLHost(RedactLogAll, emailUserURL))
+
+	atPassURL := "https://user:p@ssword@llm.internal.corp:8443/v1" //nolint:gosec // test fixture
+	assert.Equal(t, "https://llm.internal.corp:8443/v1", RedactLogURLHost(RedactLogContent, atPassURL))
+	assert.Equal(t, "https://"+hostTok+"/v1", RedactLogURLHost(RedactLogAll, atPassURL))
+
+	projTok := RedactLogTeam(RedactLogAll, "my-secret-gcp-project")
+	vertexOpenAIURL := "https://us-central1-aiplatform.googleapis.com/v1beta1/projects/my-secret-gcp-project/locations/us-central1/endpoints/openapi"
+	redactedVertexURL := RedactLogURLHost(RedactLogAll, vertexOpenAIURL)
+	assert.Contains(t, redactedVertexURL, "/v1beta1/projects/"+projTok+"/locations/us-central1/endpoints/openapi")
+	assert.NotContains(t, redactedVertexURL, "my-secret-gcp-project")
+
+	vertexModel := "projects/my-secret-gcp-project/locations/us-central1/publishers/google/models/gemini-2.5-pro"
+
+	assert.Equal(t, vertexModel, RedactLogAIModel(RedactLogUsers, vertexModel))
+	assert.Equal(t, "projects/"+projTok+"/locations/us-central1/publishers/google/models/gemini-2.5-pro", RedactLogAIModel(RedactLogAll, vertexModel))
+	assert.NotContains(t, RedactLogAIModel(RedactLogAll, vertexModel), "my-secret-gcp-project")
+	assert.Equal(t, "gemini-2.5-pro", RedactLogAIModel(RedactLogAll, "gemini-2.5-pro"))
+
+	// Whitespace, uppercase, prefixed, double-slash, empty-authority URL, and truncated projects/ model variants all redact at "all".
+	emptyAuthVertex := "https:///v1/projects/my-secret-gcp-project/locations/us-central1/models/gemini"
+	assert.Contains(t, RedactLogURLHost(RedactLogAll, emptyAuthVertex), "/v1/projects/"+projTok+"/locations/us-central1/models/gemini")
+	assert.NotContains(t, RedactLogURLHost(RedactLogAll, emptyAuthVertex), "my-secret-gcp-project")
+
+	for _, variant := range []string{
+		" projects/my-secret-gcp-project/locations/us-central1/publishers/google/models/gemini-2.5-pro ",
+		"PROJECTS/my-secret-gcp-project/locations/us-central1/publishers/google/models/gemini-2.5-pro",
+		"/projects/my-secret-gcp-project/locations/us-central1/publishers/google/models/gemini-2.5-pro",
+		"vertex_ai/projects/my-secret-gcp-project/locations/us-central1/publishers/google/models/gemini-2.5-pro",
+		"projects//v1/projects/my-secret-gcp-project/locations/us-central1/models/gemini-2.5-pro",
+		"projects/my-secret-gcp-project",
+	} {
+		got := RedactLogAIModel(RedactLogAll, variant)
+		assert.Contains(t, got, projTok, "variant=%q", variant)
+		assert.NotContains(t, got, "my-secret-gcp-project", "variant=%q", variant)
+	}
+
+	// Non-segment "myprojects/..." is untouched.
+	assert.Equal(t, "myprojects/demo/model", RedactLogAIModel(RedactLogAll, "myprojects/demo/model"))
 }
 
 func TestLogPseudonymizerConcurrentColdStart(t *testing.T) {

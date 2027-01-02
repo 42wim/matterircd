@@ -14,6 +14,7 @@ import (
 
 	"github.com/42wim/matterircd/ai"
 	"github.com/42wim/matterircd/bridge"
+	"github.com/42wim/matterircd/config"
 	"github.com/42wim/matterircd/utils"
 	"github.com/sorcix/irc"
 )
@@ -713,23 +714,27 @@ func summarize(u *User, toUser *User, args []string, service string) {
 	}
 
 	nick := u.getNick()
+	redactLevel := u.redactLogLevel()
+	logContextLabel := u.redactAIContextLabelForLog(redactLevel, contextLabel)
+	logNick := u.redactLogUserNick(redactLevel, nick)
+	logModel := config.RedactLogAIModel(redactLevel, model)
 
 	switch strings.ToLower(provider) {
 	case ai.AIClaudeProvider, ai.AIAnthropicProvider:
-		baseURL := ai.SanitizeURL(cfg.GetBaseURL(provider))
+		baseURL := config.RedactLogURLHost(redactLevel, ai.SanitizeURL(cfg.GetBaseURL(provider)))
 
-		logger.Infof("AI summarization for %s requested by %s (provider: %s, model: %s, thinking: %s, url: %s)", contextLabel, nick, provider, model, thinking, baseURL)
+		logger.Infof("AI summarization for %s requested by %s (provider: %s, model: %s, thinking: %s, url: %s)", logContextLabel, logNick, provider, logModel, thinking, baseURL)
 	case ai.AICopilotProvider, ai.AIGitHubProvider:
-		logger.Infof("AI summarization for %s requested by %s (provider: %s, model: %s, thinking: %s)", contextLabel, nick, provider, model, thinking)
+		logger.Infof("AI summarization for %s requested by %s (provider: %s, model: %s, thinking: %s)", logContextLabel, logNick, provider, logModel, thinking)
 	case ai.AIOpenAIProvider, ai.AIOpenRouterProvider, ai.AIDeepSeekProvider, ai.AIXAIProvider, ai.AIGrokProvider, ai.AIMuseProvider, ai.AIMetaProvider, ai.AIHetznerProvider, ai.AIOllamaProvider, ai.AILocalProvider, ai.AIvLLMProvider:
-		baseURL := ai.SanitizeURL(cfg.GetBaseURL(provider))
+		baseURL := config.RedactLogURLHost(redactLevel, ai.SanitizeURL(cfg.GetBaseURL(provider)))
 
-		logger.Infof("AI summarization for %s requested by %s (provider: %s, model: %s, thinking: %s, url: %s)", contextLabel, nick, provider, model, thinking, baseURL)
+		logger.Infof("AI summarization for %s requested by %s (provider: %s, model: %s, thinking: %s, url: %s)", logContextLabel, logNick, provider, logModel, thinking, baseURL)
 	case ai.AIGeminiProvider, ai.AIGoogleProvider:
 		if cfg.ServiceAccountFile == "" {
-			baseURL := ai.SanitizeURL(cfg.GetBaseURL(provider))
+			baseURL := config.RedactLogURLHost(redactLevel, ai.SanitizeURL(cfg.GetBaseURL(provider)))
 
-			logger.Infof("AI summarization for %s requested by %s (provider: %s, model: %s, thinking: %s, url: %s)", contextLabel, nick, provider, model, thinking, baseURL)
+			logger.Infof("AI summarization for %s requested by %s (provider: %s, model: %s, thinking: %s, url: %s)", logContextLabel, logNick, provider, logModel, thinking, baseURL)
 
 			break
 		}
@@ -741,7 +746,7 @@ func summarize(u *User, toUser *User, args []string, service string) {
 
 		logger.Infof(
 			"AI summarization for %s requested by %s (provider: %s, model: %s, thinking: %s, project: %s, region: %s)",
-			contextLabel, nick, provider, model, thinking, project, region,
+			logContextLabel, logNick, provider, logModel, thinking, config.RedactLogTeam(redactLevel, project), region,
 		)
 	}
 
@@ -753,7 +758,9 @@ func summarize(u *User, toUser *User, args []string, service string) {
 	}
 
 	if err != nil {
-		logger.Warnf("AI summarization failed for %s requested by %s: %v", contextLabel, nick, err)
+		endLevel := u.redactLogLevel()
+
+		logger.Warnf("AI summarization failed for %s requested by %s: %v", u.redactAIContextLabelForLog(endLevel, contextLabel), u.redactLogUserNick(endLevel, nick), u.redactErrForLog(err))
 		u.MsgUser(toUser, fmt.Sprintf("Summarization failed: %v", err))
 
 		return
@@ -814,7 +821,22 @@ func summarize(u *User, toUser *User, args []string, service string) {
 
 	stats := formatSummarizeStats(includedCount, len(transcript), model, summaryResult, duration)
 	u.MsgUser(toUser, stats)
-	logger.Infof("AI summarization completed for %s requested by %s %s", contextLabel, nick, stats)
+
+	endLevel := u.redactLogLevel()
+	logStats := stats
+
+	if endLevel.RedactChannels() && summaryResult != nil {
+		resolvedModel := strings.TrimSpace(summaryResult.Model)
+		if resolvedModel != "" && !strings.EqualFold(resolvedModel, model) {
+			if redactedModel := config.RedactLogAIModel(endLevel, resolvedModel); redactedModel != resolvedModel {
+				redactedRes := *summaryResult
+				redactedRes.Model = redactedModel
+				logStats = formatSummarizeStats(includedCount, len(transcript), config.RedactLogAIModel(endLevel, model), &redactedRes, duration)
+			}
+		}
+	}
+
+	logger.Infof("AI summarization completed for %s requested by %s %s", u.redactAIContextLabelForLog(endLevel, contextLabel), u.redactLogUserNick(endLevel, nick), logStats)
 }
 
 func (u *User) formatSummarizeLine(event *bridge.Event) (string, bool) {

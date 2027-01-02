@@ -13,7 +13,11 @@ func setAILogger(*logrus.Entry) {}
 
 func setAIUserAgent(string) {}
 
-func initAI(l *logrus.Entry, aiCfg config.AIConfig) {
+func setAIRedactMessageLogs(config.RedactLogLevel) {}
+
+func aiRedactMessageLogsEnabled() bool { return false }
+
+func initAI(l *logrus.Entry, aiCfg config.AIConfig, _ config.RedactLogLevel) {
 	if l == nil {
 		return
 	}

@@ -1057,7 +1057,7 @@ func (c *GeminiClient) getAvailableModels(ctx context.Context, forceRefresh bool
 	if err != nil {
 		if ctx.Err() == nil {
 			geminiModelsCache.markRefreshAttempt(cacheKey)
-			logWarnf("Unable to list Gemini models: %v", err)
+			logWarnf("Unable to list Gemini models: %v", redactAILogError(err))
 		}
 
 		return cached, false
@@ -1254,7 +1254,7 @@ func (c *GeminiClient) Summarize(ctx context.Context, prompt string, thinking st
 		}
 	} else if trimmed := strings.TrimSpace(thinking); trimmed != "" && !strings.EqualFold(trimmed, "auto") {
 		if major := geminiModelMajorVersion(model); major > 0 && major < 3 {
-			logWarnf("Ignoring thinking mode %q for Gemini model %s: thinkingLevel requires Gemini 3+", trimmed, model)
+			logWarnf("Ignoring thinking mode %q for Gemini model %s: thinkingLevel requires Gemini 3+", trimmed, redactAIModelForLog(model))
 		}
 	}
 

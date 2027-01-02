@@ -342,3 +342,118 @@ func RedactLogTeam(level RedactLogLevel, team string) string {
 func RedactLogHost(level RedactLogLevel, host string) string {
 	return defaultLogPseudonymizer.Host(level, host)
 }
+
+// RedactLogURLHost pseudonymizes the authority (host[:port]) segment of a URL
+// at RedactLogAll (and redacts embedded Vertex "/projects/<project>/" path
+// segments), while defensively stripping any accidental userinfo, query, or
+// fragment whenever redaction is enabled and leaving "<invalid-url>" readable.
+func RedactLogURLHost(level RedactLogLevel, rawURL string) string {
+	if !level.Enabled() || rawURL == "" || rawURL == "<invalid-url>" {
+		return rawURL
+	}
+
+	scheme, rest, ok := strings.Cut(rawURL, "://")
+	if !ok {
+		if level.RedactChannels() {
+			return RedactLogHost(level, rawURL)
+		}
+
+		return rawURL
+	}
+
+	if rest == "" {
+		return rawURL
+	}
+
+	authority := rest
+	tail := ""
+
+	if idx := strings.IndexAny(rest, "/?#"); idx >= 0 {
+		authority = rest[:idx]
+		tail = rest[idx:]
+	}
+
+	stripped := false
+
+	if q := strings.IndexAny(tail, "?#"); q >= 0 {
+		tail = tail[:q]
+		stripped = true
+	}
+
+	if at := strings.LastIndexByte(authority, '@'); at >= 0 {
+		authority = authority[at+1:]
+		stripped = true
+	}
+
+	if authority == "" {
+		redactedTail := RedactLogAIModel(level, tail)
+		if stripped || redactedTail != tail {
+			return scheme + "://" + redactedTail
+		}
+
+		return rawURL
+	}
+
+	if !level.RedactChannels() {
+		if stripped {
+			return scheme + "://" + authority + tail
+		}
+
+		return rawURL
+	}
+
+	return scheme + "://" + RedactLogHost(level, authority) + RedactLogAIModel(level, tail)
+}
+
+func indexProjectsSegmentFrom(s string, start int) int {
+	const seg = "projects/"
+
+	for i := start; i+len(seg) <= len(s); i++ {
+		if (i == 0 || s[i-1] == '/') && strings.EqualFold(s[i:i+len(seg)], seg) {
+			return i
+		}
+	}
+
+	return -1
+}
+
+// RedactLogAIModel pseudonymizes the GCP project segment inside Vertex AI
+// resource paths ("projects/<project>/..." or ".../projects/<project>/...")
+// at RedactLogAll while leaving standard model names untouched (zero-alloc).
+func RedactLogAIModel(level RedactLogLevel, model string) string {
+	if !level.RedactChannels() || model == "" {
+		return model
+	}
+
+	trimmed := strings.TrimSpace(model)
+	if len(trimmed) < len("projects/a") {
+		return model
+	}
+
+	const seg = "projects/"
+
+	searchFrom := 0
+	for {
+		idx := indexProjectsSegmentFrom(trimmed, searchFrom)
+		if idx < 0 {
+			return model
+		}
+
+		afterStart := idx + len(seg)
+		after := trimmed[afterStart:]
+		proj, rest, hasSlash := strings.Cut(after, "/")
+
+		if proj == "" {
+			searchFrom = afterStart
+
+			continue
+		}
+
+		prefix := trimmed[:afterStart]
+		if !hasSlash {
+			return prefix + RedactLogTeam(level, proj)
+		}
+
+		return prefix + RedactLogTeam(level, proj) + "/" + rest
+	}
+}
