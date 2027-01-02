@@ -140,6 +140,7 @@ type UserBridge struct {
 	disconnectTimerGen     uint64
 	graceSyncPending       bool
 	reconnectEventConsumed bool
+	wakeTracker            *suspendWakeTracker
 
 	statusRetryPending atomic.Bool
 
@@ -8277,6 +8278,43 @@ func (u *User) fireDisconnectNotice(gen uint64, protocol, noticeMsg, redactedNot
 	u.emitDisconnectNotice(protocol, noticeMsg, redactedNoticeMsg)
 }
 
+func (u *User) activeWakeTracker() *suspendWakeTracker {
+	if u != nil && u.wakeTracker != nil {
+		return u.wakeTracker
+	}
+
+	return sharedWakeTracker
+}
+
+func (u *User) nowWall() time.Time {
+	if u != nil && u.wakeTracker != nil {
+		return u.wakeTracker.now()
+	}
+
+	return time.Now().Round(0)
+}
+
+// resolveDisconnectTiming computes the effective disconnect timestamp and
+// pre-disconnect session uptime, backdating disconnectedAt to pre-sleep time
+// when a disconnect arrives shortly after system suspend/resume for a session
+// that was already connected before sleep.
+func resolveDisconnectTiming(now, connectedSince, wakeAt time.Time, sleepDelta time.Duration) (time.Time, time.Duration) {
+	disconnectedAt := now
+
+	if sleepDelta > 0 && !connectedSince.IsZero() {
+		sleepStart := wakeAt.Add(-sleepDelta)
+		if connectedSince.Before(sleepStart) {
+			disconnectedAt = sleepStart
+		}
+	}
+
+	if connectedSince.IsZero() {
+		return disconnectedAt, 0
+	}
+
+	return disconnectedAt, disconnectedAt.Sub(connectedSince)
+}
+
 func (u *User) handleBridgeDisconnect(protocol, reason string, routine bool) {
 	if u.isSessionStopped() {
 		return
@@ -8284,6 +8322,7 @@ func (u *User) handleBridgeDisconnect(protocol, reason string, routine bool) {
 
 	protoName := u.protocolServerName(protocol)
 	grace := u.disconnectNoticeGrace(protocol)
+	now, wakeAt, sleepDelta := u.activeWakeTracker().sampleAndRecentWake()
 
 	u.connMu.Lock()
 	if !u.connState.CompareAndSwap(connStateConnected, connStateDisconnected) {
@@ -8296,14 +8335,9 @@ func (u *User) handleBridgeDisconnect(protocol, reason string, routine bool) {
 		return
 	}
 
-	now := time.Now().Round(0)
+	disconnectedAt, uptime := resolveDisconnectTiming(now, u.connectedSince, wakeAt, sleepDelta)
 
-	var uptime time.Duration
-	if !u.connectedSince.IsZero() {
-		uptime = now.Sub(u.connectedSince)
-	}
-
-	u.disconnectedAt = now
+	u.disconnectedAt = disconnectedAt
 	u.prevSessionUptime = uptime
 	u.disconnectRoutine = routine
 	u.graceSyncPending = false
@@ -8311,11 +8345,12 @@ func (u *User) handleBridgeDisconnect(protocol, reason string, routine bool) {
 	u.cancelDisconnectTimerLocked()
 
 	noticeMsg, redactedNoticeMsg := formatDisconnectNotices(protoName, reason, uptime)
+	remainingGrace := grace - now.Sub(disconnectedAt)
 
-	if grace > 0 {
+	if grace > 0 && remainingGrace > 0 {
 		gen := u.disconnectTimerGen
 		u.disconnectPending = true
-		u.disconnectTimer = time.AfterFunc(grace, func() {
+		u.disconnectTimer = time.AfterFunc(remainingGrace, func() {
 			u.fireDisconnectNotice(gen, protocol, noticeMsg, redactedNoticeMsg)
 		})
 		u.connMu.Unlock()
@@ -8326,7 +8361,7 @@ func (u *User) handleBridgeDisconnect(protocol, reason string, routine bool) {
 			return
 		}
 
-		u.logDeferredDisconnectNotice(noticeMsg, redactedNoticeMsg, grace)
+		u.logDeferredDisconnectNotice(noticeMsg, redactedNoticeMsg, remainingGrace)
 
 		return
 	}
@@ -8338,6 +8373,29 @@ func (u *User) handleBridgeDisconnect(protocol, reason string, routine bool) {
 	}
 
 	u.emitDisconnectNotice(protocol, noticeMsg, redactedNoticeMsg)
+}
+
+func (u *User) markAuthExpired(now, wakeAt time.Time, sleepDelta time.Duration) (time.Duration, bool) {
+	u.connMu.Lock()
+	defer u.connMu.Unlock()
+
+	if u.connState.Swap(connStateAuthExpired) == connStateAuthExpired {
+		return 0, false
+	}
+
+	uptime := u.prevSessionUptime
+	if uptime <= 0 && u.disconnectedAt.IsZero() && !u.connectedSince.IsZero() {
+		_, uptime = resolveDisconnectTiming(now, u.connectedSince, wakeAt, sleepDelta)
+	}
+
+	u.cancelDisconnectTimerLocked()
+	u.disconnectedAt = time.Time{}
+	u.prevSessionUptime = 0
+	u.disconnectRoutine = false
+	u.graceSyncPending = false
+	u.reconnectEventConsumed = false
+
+	return uptime, true
 }
 
 func (u *User) handleBridgeAuthExpired(protocol, reason string) {
@@ -8352,26 +8410,12 @@ func (u *User) handleBridgeAuthExpired(protocol, reason string) {
 	}
 
 	protoName := u.protocolServerName(protocol)
+	now, wakeAt, sleepDelta := u.activeWakeTracker().sampleAndRecentWake()
 
-	u.connMu.Lock()
-	if u.connState.Swap(connStateAuthExpired) == connStateAuthExpired {
-		u.connMu.Unlock()
-
+	uptime, ok := u.markAuthExpired(now, wakeAt, sleepDelta)
+	if !ok {
 		return
 	}
-
-	uptime := u.prevSessionUptime
-	if uptime <= 0 && u.disconnectedAt.IsZero() && !u.connectedSince.IsZero() {
-		uptime = time.Now().Round(0).Sub(u.connectedSince)
-	}
-
-	u.cancelDisconnectTimerLocked()
-	u.disconnectedAt = time.Time{}
-	u.prevSessionUptime = 0
-	u.disconnectRoutine = false
-	u.graceSyncPending = false
-	u.reconnectEventConsumed = false
-	u.connMu.Unlock()
 
 	detail := ""
 	redactedDetail := ""
@@ -8445,7 +8489,7 @@ func (u *User) completeBridgeReconnect(fromSync, fromEvent bool) (bool, bool, bo
 		return false, withinGrace, false
 	}
 
-	now := time.Now().Round(0)
+	now := u.nowWall()
 	prevUptime := u.prevSessionUptime
 	routine := u.disconnectRoutine
 

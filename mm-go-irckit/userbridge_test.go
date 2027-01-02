@@ -6823,6 +6823,203 @@ func TestRoutineReconnectNotices(t *testing.T) {
 	})
 }
 
+func TestPostSuspendWakeReconnectGrace(t *testing.T) {
+	newBridge := func(protocol string) *refreshableTestBridge {
+		return &refreshableTestBridge{
+			replayTestBridge: &replayTestBridge{
+				protocol: protocol,
+				channels: []*bridge.ChannelInfo{
+					{ID: "ch1", Name: "general", LastPostAt: time.Now().UnixMilli()},
+				},
+			},
+			initialStatus: statusOnline,
+		}
+	}
+
+	t.Run("post-suspend disconnect bypasses grace and subsequent post-wake blip stays within grace", func(t *testing.T) {
+		wakeBase := time.Now().Round(0)
+		loginTime := wakeBase.Add(-5 * time.Hour)
+		preSleepTick := wakeBase.Add(-3 * time.Hour)
+
+		clk := newFakeWakeClock(preSleepTick)
+		wt := newSuspendWakeTracker(10*time.Second, clk.sample)
+		wt.seed()
+
+		u, rc, gen, wg := setupGraceReconnectUser(t, "[slack]\nDisconnectNoticeGrace = \"1m\"\nHideBriefReconnects = true\n", newBridge(serviceSlack))
+		u.wakeTracker = wt
+		u.resetConnTracking(loginTime)
+		rc.take()
+
+		// Simulate 3h laptop sleep; disconnect arrives immediately after wake before any ticker tick.
+		clk.sleep(3*time.Hour, 2*time.Second)
+
+		u.handleBridgeWsErrorFor(serviceSlack, errors.New("EOF"))
+
+		discOut := rc.take()
+		assert.Contains(t, discOut, "Disconnected from Slack (EOF; up 2h), reconnecting...")
+
+		u.connMu.Lock()
+		pending := u.disconnectPending
+		u.connMu.Unlock()
+		assert.False(t, pending)
+
+		// Reconnect 5s later must bypass withinGrace even with HideBriefReconnects = true.
+		clk.advanceAwake(5 * time.Second)
+		u.addUsersToChannelsFor(gen)
+		wg.Wait()
+
+		reconnOut := rc.take()
+		assert.Contains(t, reconnOut, "Reconnected to Slack (was up 2h, down 3h)")
+		assert.Contains(t, reconnOut, "starting channel synchronization")
+		assert.Contains(t, reconnOut, "channel synchronization completed:")
+		assert.Contains(t, reconnOut, "Remote status:")
+
+		// A second brief disconnect 5s later (still inside wakeWindow) belongs to the
+		// post-wake session and must remain within grace.
+		clk.advanceAwake(5 * time.Second)
+		u.handleBridgeWsErrorFor(serviceSlack, errors.New("brief blip"))
+		assert.Empty(t, rc.take())
+
+		clk.advanceAwake(2 * time.Second)
+		u.addUsersToChannelsFor(gen)
+		wg.Wait()
+		assert.NotContains(t, rc.take(), " NOTICE ")
+	})
+
+	t.Run("post-suspend routine recycle is announced and not counted as routine in profstats", func(t *testing.T) {
+		resetProfilingStats()
+		t.Cleanup(resetProfilingStats)
+
+		wakeBase := time.Now().Round(0)
+		loginTime := wakeBase.Add(-5 * time.Hour)
+		preSleepTick := wakeBase.Add(-3 * time.Hour)
+
+		clk := newFakeWakeClock(preSleepTick)
+		wt := newSuspendWakeTracker(10*time.Second, clk.sample)
+		wt.seed()
+
+		u, rc, gen, wg := setupGraceReconnectUser(t, "[signal]\nDisconnectNoticeGrace = \"1m\"\n", newBridge(serviceSignal))
+		u.wakeTracker = wt
+		u.resetConnTracking(loginTime)
+		registerProfSession(u)
+		t.Cleanup(func() { unregisterProfSession(u) })
+		rc.take()
+
+		clk.sleep(3*time.Hour, 3*time.Second)
+		u.handleBridgeWsErrorFor(serviceSignal, bridge.WrapRoutineReconnect(errors.New("close 1001")))
+		assert.Contains(t, rc.take(), "Disconnected from Signal (close 1001; up 2h), reconnecting...")
+
+		clk.advanceAwake(3 * time.Second)
+		u.addUsersToChannelsFor(gen)
+		wg.Wait()
+
+		out := rc.take()
+		assert.Contains(t, out, "Reconnected to Signal (was up 2h, down 3h)")
+		assert.Contains(t, out, "Remote status:")
+
+		snap := CollectProfilingSnapshot()
+		assert.Equal(t, int64(1), snap.Bridges[serviceSignal].Reconnects)
+		assert.Equal(t, int64(0), snap.Bridges[serviceSignal].RoutineReconnects)
+	})
+
+	t.Run("brand-new session connected after wake is not backdated on brief disconnect", func(t *testing.T) {
+		wakeBase := time.Now().Round(0)
+		clk := newFakeWakeClock(wakeBase.Add(-3 * time.Hour))
+		wt := newSuspendWakeTracker(10*time.Second, clk.sample)
+		wt.seed()
+
+		clk.sleep(3*time.Hour, 1*time.Second)
+		wt.observeTick()
+
+		u, rc, _, _ := setupGraceReconnectUser(t, "[slack]\nDisconnectNoticeGrace = \"1m\"\nHideBriefReconnects = true\n", newBridge(serviceSlack))
+		u.wakeTracker = wt
+
+		clk.advanceAwake(3 * time.Second)
+		u.resetConnTracking(wt.now())
+		rc.take()
+
+		clk.advanceAwake(2 * time.Second)
+		u.handleBridgeWsErrorFor(serviceSlack, errors.New("EOF"))
+		assert.Empty(t, rc.take())
+
+		clk.advanceAwake(2 * time.Second)
+		u.handleBridgeReconnect()
+		assert.NotContains(t, rc.take(), " NOTICE ")
+	})
+
+	t.Run("short sleep below DisconnectNoticeGrace defers for remaining grace", func(t *testing.T) {
+		wakeBase := time.Now().Round(0)
+		loginTime := wakeBase.Add(-10 * time.Minute)
+		preSleepTick := wakeBase.Add(-2 * time.Minute)
+
+		clk := newFakeWakeClock(preSleepTick)
+		wt := newSuspendWakeTracker(10*time.Second, clk.sample)
+		wt.seed()
+
+		u, rc, _, _ := setupGraceReconnectUser(t, "[slack]\nDisconnectNoticeGrace = \"5m\"\nHideBriefReconnects = true\n", newBridge(serviceSlack))
+		u.wakeTracker = wt
+		u.resetConnTracking(loginTime)
+		rc.take()
+
+		clk.sleep(2*time.Minute, 2*time.Second)
+		u.handleBridgeWsErrorFor(serviceSlack, errors.New("EOF"))
+		assert.Empty(t, rc.take())
+
+		u.connMu.Lock()
+		pending := u.disconnectPending
+		u.connMu.Unlock()
+		assert.True(t, pending)
+
+		clk.advanceAwake(5 * time.Second)
+		u.handleBridgeReconnect()
+		assert.NotContains(t, rc.take(), " NOTICE ")
+	})
+
+	t.Run("short sleep below DisconnectNoticeGrace fires disconnect notice after remainingGrace", func(t *testing.T) {
+		wakeBase := time.Now().Round(0)
+		loginTime := wakeBase.Add(-10 * time.Minute)
+		preSleepTick := wakeBase.Add(-40 * time.Second)
+
+		clk := newFakeWakeClock(preSleepTick)
+		wt := newSuspendWakeTracker(10*time.Second, clk.sample)
+		wt.seed()
+
+		// 40s sleep leaves only 30ms of remaining grace out of 40.03s.
+		u, rc, _, _ := setupGraceReconnectUser(t, "[slack]\nDisconnectNoticeGrace = \"40030ms\"\n", newBridge(serviceSlack))
+		u.wakeTracker = wt
+		u.resetConnTracking(loginTime)
+		rc.take()
+
+		clk.sleep(40*time.Second, time.Second)
+		u.handleBridgeWsErrorFor(serviceSlack, errors.New("EOF"))
+		assert.Empty(t, rc.take())
+
+		assert.Eventually(t, func() bool {
+			return strings.Contains(rc.take(), "Disconnected from Slack (EOF; up 9m21s), reconnecting...")
+		}, time.Second, 5*time.Millisecond)
+	})
+
+	t.Run("direct post-suspend auth expiry reports pre-sleep uptime", func(t *testing.T) {
+		wakeBase := time.Now().Round(0)
+		loginTime := wakeBase.Add(-5 * time.Hour)
+		preSleepTick := wakeBase.Add(-3 * time.Hour)
+
+		clk := newFakeWakeClock(preSleepTick)
+		wt := newSuspendWakeTracker(10*time.Second, clk.sample)
+		wt.seed()
+
+		u, rc, _, _ := setupGraceReconnectUser(t, "[slack]\nDisconnectNoticeGrace = \"1m\"\n", newBridge(serviceSlack))
+		u.wakeTracker = wt
+		u.resetConnTracking(loginTime)
+		rc.take()
+
+		clk.sleep(3*time.Hour, 2*time.Second)
+		u.handleBridgeAuthExpired(serviceSlack, "token revoked")
+
+		assert.Contains(t, rc.take(), "SESSION EXPIRED\x03\x02: Disconnected from Slack (token revoked) — please re-authenticate (up 2h)")
+	})
+}
+
 func TestDisconnectGraceWindowExpiryDisabledAuthExpiredAndTeardown(t *testing.T) {
 	t.Parallel()
 
