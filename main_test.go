@@ -891,9 +891,10 @@ func TestProfilingControllerUnexpectedExitConcurrentWithStop(t *testing.T) {
 
 		ctrl.mu.Lock()
 		activeLn := ctrl.ln
+		serveDone := ctrl.serveDone
 		ctrl.mu.Unlock()
 
-		if activeLn == nil {
+		if activeLn == nil || serveDone == nil {
 			t.Fatal("expected active profiling listener")
 		}
 
@@ -913,6 +914,17 @@ func TestProfilingControllerUnexpectedExitConcurrentWithStop(t *testing.T) {
 		}()
 
 		wg.Wait()
+
+		select {
+		case <-serveDone:
+		default:
+			t.Fatal("expected serveDone to be closed before stop returned")
+		}
+
+		ctrl.mu.Lock()
+		assert.Nil(t, ctrl.server)
+		assert.Nil(t, ctrl.ln)
+		ctrl.mu.Unlock()
 	}
 }
 

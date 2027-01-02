@@ -601,6 +601,9 @@ func startProfilingSummaryLoop(interval time.Duration) (chan struct{}, chan stru
 }
 
 type profilingController struct {
+	// Lock order: opMu serializes apply/stop and always precedes mu.
+	// mu guards state fields only and must never be held across blocking
+	// shutdown or wait operations, so handleUnexpectedServeExit cannot deadlock.
 	opMu            sync.Mutex
 	mu              sync.Mutex
 	stopped         bool
@@ -649,8 +652,8 @@ func (p *profilingController) startServerLocked(bindAddr string) {
 	p.serveWG.Add(1)
 
 	go func(s *http.Server, l net.Listener, done chan struct{}) {
-		defer close(done)
 		defer p.serveWG.Done()
+		defer close(done)
 
 		serveErr := s.Serve(l)
 		if serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
