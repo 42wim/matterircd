@@ -349,6 +349,7 @@ func New(ctx context.Context, cfg *config.Config, cred bridge.Credentials, event
 	opts = append(opts,
 		matrixclient.WithLogLevel(clientLevel),
 		matrixclient.WithLogAPICalls(apiLevel),
+		matrixclient.WithRedactMessageLogs(rc.EffectiveRedactMessageLogs().String()),
 	)
 
 	if m.cfg.Matrix().SkipTLSVerify {

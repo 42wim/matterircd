@@ -6257,7 +6257,7 @@ func getServerVersion(ctx context.Context, cfg *config.Config, cred bridge.Crede
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, proto+"://"+cred.Server, nil)
 	if err != nil {
-		logger.Errorf("Failed to get mattermost version: %s", config.RedactLogError(rc.RedactMessageLogs, err))
+		logger.Errorf("Failed to get mattermost version: %s", config.RedactLogError(rc.EffectiveRedactMessageLogs().Enabled(), err))
 		return ""
 	}
 
@@ -6284,7 +6284,7 @@ func getServerVersion(ctx context.Context, cfg *config.Config, cred bridge.Crede
 
 	resp, err := client.Do(req)
 	if err != nil {
-		logger.Errorf("Failed to get mattermost version: %s", config.RedactLogError(rc.RedactMessageLogs, err))
+		logger.Errorf("Failed to get mattermost version: %s", config.RedactLogError(rc.EffectiveRedactMessageLogs().Enabled(), err))
 		return ""
 	}
 	defer resp.Body.Close()

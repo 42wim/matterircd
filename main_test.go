@@ -1164,9 +1164,9 @@ func TestSetupLogReloadHookRedactMessageLogs(t *testing.T) {
 	}
 
 	assert.Contains(t, logBuf.String(), "enabling debug")
-	assert.Contains(t, logBuf.String(), "enabling message log redaction")
+	assert.Contains(t, logBuf.String(), "enabling message log redaction (level: content)")
 
-	// Unrelated reload with RedactMessageLogs still true does not re-announce.
+	// Unrelated reload with RedactMessageLogs still content does not re-announce.
 	logBuf.Reset()
 
 	err = testCfg.Reload()
@@ -1175,6 +1175,23 @@ func TestSetupLogReloadHookRedactMessageLogs(t *testing.T) {
 	}
 
 	assert.NotContains(t, logBuf.String(), "message log redaction")
+
+	// Live reload upgrading tier from content -> users -> all announces each tier change.
+	for _, tier := range []string{"users", "all"} {
+		logBuf.Reset()
+
+		err = os.WriteFile(cfgPath, []byte("debug = true\nRedactMessageLogs = \""+tier+"\"\n"), 0o600)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		err = testCfg.Reload()
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		assert.Contains(t, logBuf.String(), "enabling message log redaction (level: "+tier+")")
+	}
 
 	// Live reload disabling RedactMessageLogs announces disabling.
 	logBuf.Reset()
@@ -1191,12 +1208,12 @@ func TestSetupLogReloadHookRedactMessageLogs(t *testing.T) {
 
 	assert.Contains(t, logBuf.String(), "disabling message log redaction")
 
-	// Initial startup with RedactMessageLogs=true announces enabling immediately.
+	// Initial startup with RedactMessageLogs="users" announces enabling immediately with level.
 	logBuf.Reset()
 
 	startTruePath := filepath.Join(t.TempDir(), "start-true.toml")
 
-	err = os.WriteFile(startTruePath, []byte("debug = true\nRedactMessageLogs = true\n"), 0o600)
+	err = os.WriteFile(startTruePath, []byte("debug = true\nRedactMessageLogs = \"users\"\n"), 0o600)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1211,7 +1228,7 @@ func TestSetupLogReloadHookRedactMessageLogs(t *testing.T) {
 	stopTrue := setupLogReloadHook(cfgTrue)
 	defer stopTrue()
 
-	assert.Contains(t, logBuf.String(), "enabling message log redaction")
+	assert.Contains(t, logBuf.String(), "enabling message log redaction (level: users)")
 }
 
 func TestSetupMediaReloadHookUpdatesRedactMessageLogs(t *testing.T) {

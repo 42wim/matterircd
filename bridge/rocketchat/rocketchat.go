@@ -242,6 +242,7 @@ func (r *RocketChat) buildClientOptions(runtimeCfg *config.RuntimeConfig, onWsDi
 		rocketchatclient.WithReconnectMessageSyncLimit(reconnectSyncLimit(&runtimeCfg.RocketChat)),
 		rocketchatclient.WithLogLevel(clientLogLevel),
 		rocketchatclient.WithLogAPICalls(apiLogLevel),
+		rocketchatclient.WithRedactMessageLogs(runtimeCfg.EffectiveRedactMessageLogs().String()),
 	}
 	if runtimeCfg.ClientTimeout > 0 {
 		opts = append(opts, rocketchatclient.WithTimeout(time.Duration(runtimeCfg.ClientTimeout)*time.Second))

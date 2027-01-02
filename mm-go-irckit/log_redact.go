@@ -33,7 +33,7 @@ func (u *User) redactMessageLogs() bool {
 
 	rc := u.cfg.Current()
 
-	return rc != nil && rc.RedactMessageLogs
+	return rc.EffectiveRedactMessageLogs().Enabled()
 }
 
 func isKnownBaseStatus(base string) bool {
