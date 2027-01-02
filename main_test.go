@@ -1130,7 +1130,7 @@ func TestSetupLogReloadHookRedactMessageLogs(t *testing.T) {
 
 	cfgPath := filepath.Join(t.TempDir(), "matterircd.toml")
 
-	err := os.WriteFile(cfgPath, []byte("debug = false\nRedactMessageLogs = false\n"), 0o600)
+	err := os.WriteFile(cfgPath, []byte("debug = false\nRedactMessageLogs = \"off\"\n"), 0o600)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1147,13 +1147,13 @@ func TestSetupLogReloadHookRedactMessageLogs(t *testing.T) {
 	stopLog := setupLogReloadHook(testCfg)
 	defer stopLog()
 
-	// Initial startup with RedactMessageLogs=false must not announce disabling.
+	// Initial startup with RedactMessageLogs="off" must not announce disabling.
 	assert.NotContains(t, logBuf.String(), "message log redaction")
 
 	// Live reload enabling RedactMessageLogs announces enabling.
 	logBuf.Reset()
 
-	err = os.WriteFile(cfgPath, []byte("debug = true\nRedactMessageLogs = true\n"), 0o600)
+	err = os.WriteFile(cfgPath, []byte("debug = true\nRedactMessageLogs = \"content\"\n"), 0o600)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1196,7 +1196,7 @@ func TestSetupLogReloadHookRedactMessageLogs(t *testing.T) {
 	// Live reload disabling RedactMessageLogs announces disabling.
 	logBuf.Reset()
 
-	err = os.WriteFile(cfgPath, []byte("debug = true\nRedactMessageLogs = false\n"), 0o600)
+	err = os.WriteFile(cfgPath, []byte("debug = true\nRedactMessageLogs = \"off\"\n"), 0o600)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1253,10 +1253,10 @@ func TestSetupMediaReloadHookUpdatesRedactMessageLogs(t *testing.T) {
 	cfgPath := filepath.Join(t.TempDir(), "matterircd.toml")
 	enabledTOML := func(redact bool) string {
 		if redact {
-			return "RedactMessageLogs = true\n[media]\nEnabled = true\nBind = \"127.0.0.1:0\"\n"
+			return "RedactMessageLogs = \"content\"\n[media]\nEnabled = true\nBind = \"127.0.0.1:0\"\n"
 		}
 
-		return "RedactMessageLogs = false\n[media]\nEnabled = true\nBind = \"127.0.0.1:0\"\n"
+		return "RedactMessageLogs = \"off\"\n[media]\nEnabled = true\nBind = \"127.0.0.1:0\"\n"
 	}
 
 	err := os.WriteFile(cfgPath, []byte(enabledTOML(true)), 0o600)
@@ -1294,7 +1294,7 @@ func TestSetupMediaReloadHookUpdatesRedactMessageLogs(t *testing.T) {
 
 	reqPath := strings.TrimPrefix(mediaURL, "http://"+strings.Split(strings.TrimPrefix(mediaURL, "http://"), "/")[0])
 
-	// Startup with RedactMessageLogs=true redacts media failure logs.
+	// Startup with RedactMessageLogs="content" redacts media failure logs.
 	logBuf.Reset()
 
 	rec := httptest.NewRecorder()
@@ -1304,7 +1304,7 @@ func TestSetupMediaReloadHookUpdatesRedactMessageLogs(t *testing.T) {
 	assert.NotContains(t, logBuf.String(), sampleErr)
 	assert.Contains(t, logBuf.String(), "[redacted,")
 
-	// Live reload toggling RedactMessageLogs=false restores verbatim media failure logs.
+	// Live reload toggling RedactMessageLogs="off" restores verbatim media failure logs.
 	err = os.WriteFile(cfgPath, []byte(enabledTOML(false)), 0o600)
 	if err != nil {
 		t.Fatal(err)

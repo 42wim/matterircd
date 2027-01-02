@@ -1719,7 +1719,7 @@ func TestMatrixRedactMessageLogs(t *testing.T) {
 		sampleErr   = "matrix homeserver leaked: confidential room"
 	)
 
-	m, logBuf, cleanup := newMatrixLogExcludeFixture(t, "RedactMessageLogs = true\n")
+	m, logBuf, cleanup := newMatrixLogExcludeFixture(t, "RedactMessageLogs = \"content\"\n")
 	defer cleanup()
 
 	logger.Logger.SetLevel(logrus.DebugLevel)
@@ -1760,7 +1760,7 @@ func TestMatrixRedactMessageLogs(t *testing.T) {
 	// 3. Disabled mode keeps verbatim logs.
 	logBuf.Reset()
 
-	m.cfg = loadTestConfig(t, "RedactMessageLogs = false\n")
+	m.cfg = loadTestConfig(t, "RedactMessageLogs = \"off\"\n")
 	_, _ = m.MsgUserThread(t.Context(), "unknown-user", "$root1", sampleBody)
 	m.sendLogErr("sending message", errors.New(sampleErr))
 

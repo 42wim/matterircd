@@ -139,8 +139,7 @@ type GlobalConfig struct {
 
 	Debug                    bool
 	Trace                    bool
-	RedactMessageLogs        bool
-	RedactMessageLogsLevel   RedactLogLevel
+	RedactMessageLogs        RedactLogLevel
 	Gops                     bool
 	Profiling                bool
 	ProfilingBind            string
@@ -887,12 +886,6 @@ func (c *Config) parseRedactMessageLogs() (RedactLogLevel, string, bool) {
 		lvl, ok := ParseRedactLogLevel(v)
 
 		return lvl, v, ok
-	case bool:
-		if v {
-			return RedactLogContent, "true", true
-		}
-
-		return RedactLogOff, "false", true
 	default:
 		return RedactLogAll, fmt.Sprint(v), false
 	}
@@ -929,16 +922,14 @@ func collectVerboseRedactBridges(rc *RuntimeConfig) string {
 	return strings.Join(affected, ", ")
 }
 
-func (c *Config) warnRedactClientLogLevels(rc *RuntimeConfig) {
+func (c *Config) warnRedactClientLogLevels(rc *RuntimeConfig, rawRedact string, valid bool) {
 	l := getLogger()
 
-	_, rawRedact, valid := c.parseRedactMessageLogs()
 	if !valid {
 		if l != nil && rawRedact != c.lastRedactInvalid {
 			l.Warnf("invalid RedactMessageLogs value %q: defaulting to %q", rawRedact, RedactLogAll)
+			c.lastRedactInvalid = rawRedact
 		}
-
-		c.lastRedactInvalid = rawRedact
 	} else {
 		c.lastRedactInvalid = ""
 	}
@@ -958,7 +949,9 @@ func (c *Config) warnRedactClientLogLevels(rc *RuntimeConfig) {
 	prevLevel := c.lastRedactLevel
 	if level != prevLevel {
 		if level < RedactLogAll {
-			l.Warnf("RedactMessageLogs=%s is enabled, covering IRC wire, core mm-go-irckit, bridge, media, and upstream matterbridge/*client logs at %q — third-party SDK adapters (slack-go, signalmeow, whatsmeow) require RedactMessageLogs=all", level, level)
+			l.Warnf("RedactMessageLogs=%s is enabled (IRC wire, core mm-go-irckit, bridge, and media logs redact content; upstream matterbridge/*client logs apply %q; third-party SDK adapters require RedactMessageLogs=all)", level, level)
+		} else {
+			l.Warnf("RedactMessageLogs=all is enabled (upstream matterbridge/*client and third-party SDK adapters redact content, users, and channels; IRC wire, core mm-go-irckit, bridge, and media logs currently redact content only)")
 		}
 
 		c.lastRedactLevel = level
@@ -972,29 +965,20 @@ func (c *Config) warnRedactClientLogLevels(rc *RuntimeConfig) {
 
 	affectedSummary := collectVerboseRedactBridges(rc)
 	if affectedSummary != "" && (affectedSummary != c.lastRedactAffected || level != prevLevel) {
-		l.Warnf("RedactMessageLogs=%s is enabled, but verbose upstream client/API logging is active for %s — verbose upstream API metadata and third-party SDK debug/trace logs (slack-go, signalmeow, whatsmeow) are only fully redacted at RedactMessageLogs=all", level, affectedSummary)
+		l.Warnf("RedactMessageLogs=%s is enabled, but verbose upstream client/API logging is active for %s — verbose client/SDK debug/trace logs and upstream API metadata are only fully redacted at RedactMessageLogs=all", level, affectedSummary)
 	}
 
 	c.lastRedactAffected = affectedSummary
 }
 
-// EffectiveRedactMessageLogs returns the effective log redaction tier for rc,
-// supporting both the tiered RedactMessageLogsLevel field and legacy
-// RedactMessageLogs=true struct literals.
+// EffectiveRedactMessageLogs returns the configured log redaction tier for rc
+// (or RedactLogOff when rc is nil).
 func (rc *RuntimeConfig) EffectiveRedactMessageLogs() RedactLogLevel {
 	if rc == nil {
 		return RedactLogOff
 	}
 
-	if rc.RedactMessageLogsLevel != RedactLogOff {
-		return rc.RedactMessageLogsLevel
-	}
-
-	if rc.RedactMessageLogs {
-		return RedactLogContent
-	}
-
-	return RedactLogOff
+	return rc.RedactMessageLogs
 }
 
 // RedactMessageLogsEnabled reports whether c currently has RedactMessageLogs enabled.
@@ -1123,7 +1107,7 @@ func (c *Config) getFirstInt(keys ...string) int {
 }
 
 //nolint:funlen
-func (c *Config) buildRuntimeCfg() *RuntimeConfig {
+func (c *Config) buildRuntimeCfg() (*RuntimeConfig, string, bool) {
 	aiURL := c.getFirstString("ai.URL", "ai.BaseURL", "ai.base_url")
 	claudeToken := c.getFirstString("ai.ClaudeToken", "ai.claude_token", "ai.AnthropicToken", "ai.anthropic_token")
 	copilotToken := c.getFirstString("ai.CopilotToken", "ai.copilot_token")
@@ -1200,7 +1184,7 @@ func (c *Config) buildRuntimeCfg() *RuntimeConfig {
 		globalThreadContextColor = c.v.GetString("ThreadContextColor")
 	}
 
-	redactLevel, _, _ := c.parseRedactMessageLogs()
+	redactLevel, rawRedact, redactValid := c.parseRedactMessageLogs()
 
 	return &RuntimeConfig{
 		GlobalConfig: GlobalConfig{
@@ -1208,8 +1192,7 @@ func (c *Config) buildRuntimeCfg() *RuntimeConfig {
 
 			Debug:                    c.v.GetBool("debug"),
 			Trace:                    c.v.GetBool("trace"),
-			RedactMessageLogs:        redactLevel.Enabled(),
-			RedactMessageLogsLevel:   redactLevel,
+			RedactMessageLogs:        redactLevel,
 			Gops:                     c.v.GetBool("gops"),
 			Profiling:                c.v.GetBool("profiling"),
 			ProfilingBind:            c.v.GetString("profilingbind"),
@@ -1360,7 +1343,7 @@ func (c *Config) buildRuntimeCfg() *RuntimeConfig {
 			ClientSecret: c.v.GetString("mastodon.clientsecret"),
 			AccessToken:  c.v.GetString("mastodon.accesstoken"),
 		},
-	}
+	}, rawRedact, redactValid
 }
 
 func (c *Config) AI() *AIConfig {
@@ -1694,7 +1677,7 @@ func (c *Config) publishRuntimeConfig() error {
 		return err
 	}
 
-	runtimeCfg := c.buildRuntimeCfg()
+	runtimeCfg, rawRedact, redactValid := c.buildRuntimeCfg()
 
 	err = validate(runtimeCfg)
 	if err != nil {
@@ -1702,7 +1685,7 @@ func (c *Config) publishRuntimeConfig() error {
 	}
 
 	c.warnConfigOptions()
-	c.warnRedactClientLogLevels(runtimeCfg)
+	c.warnRedactClientLogLevels(runtimeCfg, rawRedact, redactValid)
 
 	c.current.Store(runtimeCfg)
 

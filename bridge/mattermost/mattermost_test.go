@@ -2638,7 +2638,7 @@ func TestMattermostRedactMessageLogs(t *testing.T) {
 		secretEmo = "secret_custom_emoji"
 	)
 
-	m, logBuf, entry := newMattermostExclusionFixture(t, "RedactMessageLogs = true\n")
+	m, logBuf, entry := newMattermostExclusionFixture(t, "RedactMessageLogs = \"content\"\n")
 	entry.Logger.SetLevel(logrus.TraceLevel)
 
 	prevLogger := logger
@@ -2708,7 +2708,7 @@ func TestMattermostRedactMessageLogs(t *testing.T) {
 	assert.Equal(t, "<nil>", formatRedactedMattermostPost(nil))
 	assert.Equal(t, "[redacted, 12B]", m.redactErr(errors.New("secret error")).Error())
 
-	mOff, offBuf, offEntry := newMattermostExclusionFixture(t, "RedactMessageLogs = false\n")
+	mOff, offBuf, offEntry := newMattermostExclusionFixture(t, "RedactMessageLogs = \"off\"\n")
 	offEntry.Logger.SetLevel(logrus.TraceLevel)
 	mOff.logWsWorkItem(t.Context(), &matterclient.Message{Raw: rawEv}, logrus.DebugLevel, offEntry)
 	assert.Contains(t, offBuf.String(), secretMsg)

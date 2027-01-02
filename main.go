@@ -75,11 +75,8 @@ func main() {
 	// profiling related cfg
 	flag.String("profilingbind", "127.0.0.1:6060", "interface:port to bind the profiling server to.")
 
-	pflag.CommandLine.String("redact-logs", "off", "redact sensitive content in logs: off, content, users, or all (bare --redact-logs defaults to content)")
-
-	if f := pflag.CommandLine.Lookup("redact-logs"); f != nil {
-		f.NoOptDefVal = "content"
-	}
+	// log redaction
+	flag.String("redact-logs", "off", "redact sensitive content in logs: off, content, users, or all")
 
 	pflag.CommandLine.AddGoFlagSet(flag.CommandLine)
 	pflag.Parse()

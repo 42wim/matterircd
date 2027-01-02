@@ -3083,7 +3083,7 @@ func TestSignalRedactMessageLogs(t *testing.T) {
 
 	cfgPath := filepath.Join(t.TempDir(), "matterircd.toml")
 
-	err := os.WriteFile(cfgPath, []byte("RedactMessageLogs = true\n"), 0o600)
+	err := os.WriteFile(cfgPath, []byte("RedactMessageLogs = \"content\"\n"), 0o600)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -3111,7 +3111,7 @@ func TestSignalRedactMessageLogs(t *testing.T) {
 	logBuf.Reset()
 	cfgOn.Close()
 
-	err = os.WriteFile(cfgPath, []byte("RedactMessageLogs = false\n"), 0o600)
+	err = os.WriteFile(cfgPath, []byte("RedactMessageLogs = \"off\"\n"), 0o600)
 	if err != nil {
 		t.Fatal(err)
 	}

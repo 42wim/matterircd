@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"math"
 	"strings"
 	"sync"
 	"testing"
@@ -24,11 +25,12 @@ func TestParseRedactLogLevelAndPredicates(t *testing.T) {
 	}{
 		{"", RedactLogOff, true, "off", false, false, false},
 		{"off", RedactLogOff, true, "off", false, false, false},
-		{"FALSE", RedactLogOff, true, "off", false, false, false},
+		{"OFF", RedactLogOff, true, "off", false, false, false},
 		{" content ", RedactLogContent, true, "content", true, false, false},
-		{"true", RedactLogContent, true, "content", true, false, false},
 		{"Users", RedactLogUsers, true, "users", true, true, false},
 		{"ALL", RedactLogAll, true, "all", true, true, true},
+		{"true", RedactLogAll, false, "all", true, true, true},
+		{"false", RedactLogAll, false, "all", true, true, true},
 		{"invalid-tier", RedactLogAll, false, "all", true, true, true},
 	}
 
@@ -47,12 +49,20 @@ func TestParseRedactLogLevelAndPredicates(t *testing.T) {
 	// Out-of-range enum fails safe to "all".
 	assert.Equal(t, "all", RedactLogLevel(99).String())
 
-	// EffectiveRedactMessageLogs handles nil, legacy bool, and explicit tiered field.
+	// Payload/error boundary values.
+	assert.Equal(t, "[redacted, 0B]", RedactLogPayloadBytes(-1))
+	assert.Equal(t, "[redacted, 9223372036854775807B]", RedactLogPayloadBytes(math.MaxInt64))
+
+	longErr := errors.New(strings.Repeat("x", 300))
+	assert.Equal(t, "[redacted, 300B]", RedactLogError(true, longErr).Error())
+
+	// EffectiveRedactMessageLogs handles nil and configured tiers.
 	var nilRC *RuntimeConfig
 	assert.Equal(t, RedactLogOff, nilRC.EffectiveRedactMessageLogs())
-	assert.Equal(t, RedactLogContent, (&RuntimeConfig{GlobalConfig: GlobalConfig{RedactMessageLogs: true}}).EffectiveRedactMessageLogs())
-	assert.Equal(t, RedactLogUsers, (&RuntimeConfig{GlobalConfig: GlobalConfig{RedactMessageLogsLevel: RedactLogUsers}}).EffectiveRedactMessageLogs())
-	assert.Equal(t, RedactLogAll, (&RuntimeConfig{GlobalConfig: GlobalConfig{RedactMessageLogs: true, RedactMessageLogsLevel: RedactLogAll}}).EffectiveRedactMessageLogs())
+	assert.Equal(t, RedactLogOff, (&RuntimeConfig{}).EffectiveRedactMessageLogs())
+	assert.Equal(t, RedactLogContent, (&RuntimeConfig{GlobalConfig: GlobalConfig{RedactMessageLogs: RedactLogContent}}).EffectiveRedactMessageLogs())
+	assert.Equal(t, RedactLogUsers, (&RuntimeConfig{GlobalConfig: GlobalConfig{RedactMessageLogs: RedactLogUsers}}).EffectiveRedactMessageLogs())
+	assert.Equal(t, RedactLogAll, (&RuntimeConfig{GlobalConfig: GlobalConfig{RedactMessageLogs: RedactLogAll}}).EffectiveRedactMessageLogs())
 }
 
 func expectedHMACToken(key []byte, prefix, domain, sigil byte, raw string) string {
@@ -74,16 +84,26 @@ func expectedHMACToken(key []byte, prefix, domain, sigil byte, raw string) strin
 }
 
 func TestLogPseudonymizerRFC2104DomainsAndLevels(t *testing.T) {
-	shortKey := []byte("0123456789abcdef0123456789abcdef")
-	longKey := []byte(strings.Repeat("k", 96)) // > sha256.BlockSize (64B)
+	keys := [][]byte{
+		nil, // 0B
+		[]byte("0123456789abcdef0123456789abcdef"), // 32B
+		[]byte(strings.Repeat("b", 64)),            // exact sha256.BlockSize
+		[]byte(strings.Repeat("c", 65)),            // sha256.BlockSize + 1
+		[]byte(strings.Repeat("k", 96)),            // > sha256.BlockSize
+	}
 
-	for _, key := range [][]byte{shortKey, longKey} {
+	for _, key := range keys {
 		p := NewLogPseudonymizerWithKey(key)
 
-		// Short input (stack path) and >190B input (streaming fallback path) both match stdlib crypto/hmac.
+		// Short input, exact stack boundary (190B), streaming boundary (191B),
+		// and long input (300B) all match stdlib crypto/hmac.
+		exactStackName := strings.Repeat("s", 190)
+		minStreamName := strings.Repeat("m", 191)
 		longName := strings.Repeat("secret-channel-", 20) // 300B
 
 		assert.Equal(t, expectedHMACToken(key, 'u', 'u', 0, "alice"), p.User(RedactLogUsers, "alice"))
+		assert.Equal(t, expectedHMACToken(key, 'u', 'u', 0, exactStackName), p.User(RedactLogUsers, exactStackName))
+		assert.Equal(t, expectedHMACToken(key, 'u', 'u', 0, minStreamName), p.User(RedactLogUsers, minStreamName))
 		assert.Equal(t, expectedHMACToken(key, 'u', 'u', 0, longName), p.User(RedactLogUsers, longName))
 		assert.Equal(t, expectedHMACToken(key, 'c', 'c', '#', "general"), p.Channel(RedactLogAll, "#general"))
 		assert.Equal(t, expectedHMACToken(key, 'c', 'c', '&', "messages"), p.Channel(RedactLogAll, "&messages"))
@@ -135,6 +155,7 @@ func TestLogPseudonymizerRFC2104DomainsAndLevels(t *testing.T) {
 	assert.Equal(t, RedactLogUser(RedactLogUsers, "alice"), nilP.User(RedactLogUsers, "alice"))
 	assert.Equal(t, RedactLogChannel(RedactLogAll, "#secret"), nilP.Channel(RedactLogAll, "#secret"))
 	assert.Equal(t, RedactLogTeam(RedactLogAll, "acme"), nilP.Team(RedactLogAll, "acme"))
+	assert.Equal(t, RedactLogHost(RedactLogAll, "chat.example.com"), nilP.Host(RedactLogAll, "chat.example.com"))
 }
 
 func TestRedactHelpersAllocations(t *testing.T) {
@@ -144,6 +165,7 @@ func TestRedactHelpersAllocations(t *testing.T) {
 
 	p := NewLogPseudonymizerWithKey([]byte("0123456789abcdef0123456789abcdef"))
 	sampleErr := errors.New("confidential-error-payload")
+	longErr := errors.New(strings.Repeat("e", 300))
 
 	allocs := testing.AllocsPerRun(100, func() {
 		_ = RedactLogPayloadBytes(123456)
@@ -163,13 +185,24 @@ func TestRedactHelpersAllocations(t *testing.T) {
 	allocs = testing.AllocsPerRun(100, func() {
 		_ = RedactLogError(true, sampleErr).Error()
 	})
-	assert.LessOrEqual(t, allocs, 1.0, "RedactLogError(true).Error()")
+	assert.LessOrEqual(t, allocs, 1.0, "RedactLogError(true, short).Error()")
+
+	allocs = testing.AllocsPerRun(100, func() {
+		_ = RedactLogError(true, longErr)
+	})
+	assert.LessOrEqual(t, allocs, 1.0, "RedactLogError(true, long)")
+
+	allocs = testing.AllocsPerRun(100, func() {
+		_ = RedactLogError(true, longErr).Error()
+	})
+	assert.LessOrEqual(t, allocs, 2.0, "RedactLogError(true, long).Error()")
 
 	// Disabled tiers allocate 0 times.
 	allocs = testing.AllocsPerRun(100, func() {
 		_ = p.User(RedactLogContent, "alice")
 		_ = p.Channel(RedactLogUsers, "#general")
 		_ = p.Team(RedactLogUsers, "acme")
+		_ = p.Host(RedactLogUsers, "chat.example.com")
 	})
 	assert.Zero(t, allocs, "disabled pseudonymizers")
 
@@ -188,6 +221,11 @@ func TestRedactHelpersAllocations(t *testing.T) {
 		_ = p.Team(RedactLogAll, "acme")
 	})
 	assert.LessOrEqual(t, allocs, 1.0, "p.Team(all)")
+
+	allocs = testing.AllocsPerRun(100, func() {
+		_ = p.Host(RedactLogAll, "chat.example.com")
+	})
+	assert.LessOrEqual(t, allocs, 1.0, "p.Host(all)")
 }
 
 func TestLogPseudonymizerConcurrentColdStart(t *testing.T) {

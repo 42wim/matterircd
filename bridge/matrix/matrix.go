@@ -33,6 +33,8 @@ const defaultScrollbackLimit = 60
 // maxScrollbackLimit is the most messages one scrollback request fetches.
 const maxScrollbackLimit = 1000
 
+var _ bridge.RedactLogSetter = (*matrixclient.Client)(nil)
+
 // logger is shared by all users, so creating it once avoids racing on a
 // per-login replacement. It matches the format of the matterclient logging.
 var logger = newLogger()
@@ -345,11 +347,11 @@ func New(ctx context.Context, cfg *config.Config, cred bridge.Credentials, event
 
 	var logState bridge.ClientLogState
 
-	clientLevel, apiLevel := logState.Resolve(logger, "matrixclient", rc, &rc.Matrix.SharedConfig)
+	clientLevel, apiLevel, redactLevel := logState.ResolveWithRedact(logger, "matrixclient", rc, &rc.Matrix.SharedConfig)
 	opts = append(opts,
 		matrixclient.WithLogLevel(clientLevel),
 		matrixclient.WithLogAPICalls(apiLevel),
-		matrixclient.WithRedactMessageLogs(rc.EffectiveRedactMessageLogs().String()),
+		matrixclient.WithRedactMessageLogs(redactLevel),
 	)
 
 	if m.cfg.Matrix().SkipTLSVerify {
@@ -396,8 +398,11 @@ func New(ctx context.Context, cfg *config.Config, cred bridge.Credentials, event
 	}
 
 	// The hook keeps this client alive for as long as it is registered, so Logout
-	// has to remove it again.
+	// has to remove it again. Reconcile cfg.Current() immediately in case a live
+	// reload occurred during login / initial sync.
 	m.unregisterReloadHook = cfg.RegisterReloadHook(sessionSettingsHook(requestedSep, defaultProvider, setLogLevels))
+	setLogLevels(cfg.Current())
+
 	if !m.authExpired.Load() && !m.loggedOut.Load() && m.ctx.Err() == nil {
 		m.connected.Store(true)
 	}

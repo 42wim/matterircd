@@ -77,14 +77,14 @@ func (l RedactLogLevel) RedactSDK() bool {
 }
 
 // ParseRedactLogLevel parses a RedactMessageLogs value ("off", "content",
-// "users", "all"; boolean aliases "false"/"true" and empty string are accepted).
-// Unrecognized non-empty values return (RedactLogAll, false) so typos fail safe
-// to the strictest tier rather than silently leaking content.
+// "users", "all"; empty string maps to "off"). Unrecognized non-empty values
+// return (RedactLogAll, false) so typos fail safe to the strictest tier rather
+// than silently leaking content.
 func ParseRedactLogLevel(raw string) (RedactLogLevel, bool) {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
-	case "", redactLogStrOff, "false":
+	case "", redactLogStrOff:
 		return RedactLogOff, true
-	case redactLogStrContent, "true":
+	case redactLogStrContent:
 		return RedactLogContent, true
 	case redactLogStrUsers:
 		return RedactLogUsers, true
@@ -154,6 +154,9 @@ func RedactLogError(redact bool, err error) error {
 // The zero value is ready for concurrent use and initializes its random key
 // lazily on first pseudonymization call, incurring zero syscalls and zero
 // allocations when user/channel redaction is disabled.
+//
+// A LogPseudonymizer must not be copied by value (copying before first use
+// causes independent keys to be generated, breaking pseudonym correlation).
 type LogPseudonymizer struct {
 	once sync.Once
 	ipad [sha256.BlockSize]byte
@@ -332,4 +335,10 @@ func RedactLogChannel(level RedactLogLevel, ch string) string {
 // LogPseudonymizer when level.RedactChannels() is true.
 func RedactLogTeam(level RedactLogLevel, team string) string {
 	return defaultLogPseudonymizer.Team(level, team)
+}
+
+// RedactLogHost returns host pseudonymized via the process-default
+// LogPseudonymizer when level.RedactChannels() is true.
+func RedactLogHost(level RedactLogLevel, host string) string {
+	return defaultLogPseudonymizer.Host(level, host)
 }

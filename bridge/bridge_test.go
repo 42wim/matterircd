@@ -21,21 +21,25 @@ type stubLogLevelSetter struct {
 	levelCalls  int
 	apiCalls    int
 	redactCalls int
+	order       []string
 }
 
 func (s *stubLogLevelSetter) SetLogLevel(level string) {
 	s.level = level
 	s.levelCalls++
+	s.order = append(s.order, "level:"+level)
 }
 
 func (s *stubLogLevelSetter) SetLogAPICalls(level string) {
 	s.apiLevel = level
 	s.apiCalls++
+	s.order = append(s.order, "api:"+level)
 }
 
 func (s *stubLogLevelSetter) SetRedactMessageLogs(level string) {
 	s.redactLevel = level
 	s.redactCalls++
+	s.order = append(s.order, "redact:"+level)
 }
 
 type minimalLogLevelSetter struct {
@@ -63,7 +67,7 @@ func TestApplyClientLogLevels(t *testing.T) {
 
 	// Backward compatibility: LogLevelSetter without RedactLogSetter works cleanly.
 	minimal := &minimalLogLevelSetter{}
-	ApplyClientLogLevels(log, "testclient", minimal, &config.RuntimeConfig{GlobalConfig: config.GlobalConfig{RedactMessageLogsLevel: config.RedactLogAll}}, &config.SharedConfig{})
+	ApplyClientLogLevels(log, "testclient", minimal, &config.RuntimeConfig{GlobalConfig: config.GlobalConfig{RedactMessageLogs: config.RedactLogAll}}, &config.SharedConfig{})
 	assert.Equal(t, "info", minimal.level)
 	assert.Equal(t, "error", minimal.apiLevel)
 
@@ -98,8 +102,8 @@ func TestResolveClientLogLevelsRedactMessageLogsWarning(t *testing.T) {
 	l.SetOutput(&buf)
 	log := logrus.NewEntry(l)
 
-	// Safe levels (ClientLogLevel=info/warn, ClientAPILogLevel=error) with RedactMessageLogs=true emit no warning.
-	rc := &config.RuntimeConfig{GlobalConfig: config.GlobalConfig{RedactMessageLogs: true}}
+	// Safe levels (ClientLogLevel=info/warn, ClientAPILogLevel=error) with RedactMessageLogs="content" emit no warning.
+	rc := &config.RuntimeConfig{GlobalConfig: config.GlobalConfig{RedactMessageLogs: config.RedactLogContent}}
 	sc := &config.SharedConfig{ClientLogLevel: "warn", ClientAPILogLevel: "error"}
 	clientLvl, apiLvl := ResolveClientLogLevels(log, "testclient", rc, sc)
 	assert.Equal(t, "warn", clientLvl)
@@ -120,7 +124,7 @@ func TestResolveClientLogLevelsRedactMessageLogsWarning(t *testing.T) {
 	buf.Reset()
 
 	rcProfDebug := &config.RuntimeConfig{GlobalConfig: config.GlobalConfig{
-		RedactMessageLogs: true,
+		RedactMessageLogs: config.RedactLogContent,
 		Profiling:         true,
 		Debug:             true,
 	}}
@@ -145,7 +149,7 @@ func TestResolveClientLogLevelsRedactMessageLogsWarning(t *testing.T) {
 	buf.Reset()
 
 	rcProfTrace := &config.RuntimeConfig{GlobalConfig: config.GlobalConfig{
-		RedactMessageLogs: true,
+		RedactMessageLogs: config.RedactLogContent,
 		Profiling:         true,
 		Trace:             true,
 	}}
@@ -168,7 +172,7 @@ func TestResolveClientLogLevelsRedactMessageLogsWarning(t *testing.T) {
 	// RedactMessageLogs="all" suppresses the SDK warning since SDK adapters redact at "all".
 	buf.Reset()
 
-	rcAll := &config.RuntimeConfig{GlobalConfig: config.GlobalConfig{RedactMessageLogs: true, RedactMessageLogsLevel: config.RedactLogAll}}
+	rcAll := &config.RuntimeConfig{GlobalConfig: config.GlobalConfig{RedactMessageLogs: config.RedactLogAll}}
 	clientLvl, apiLvl = ResolveClientLogLevels(log, "slackclient", rcAll, sc)
 	assert.Equal(t, "trace", clientLvl)
 	assert.Equal(t, "debug", apiLvl)
@@ -177,7 +181,7 @@ func TestResolveClientLogLevelsRedactMessageLogsWarning(t *testing.T) {
 	// No warning when RedactMessageLogs is off.
 	buf.Reset()
 
-	rcNoRedact := &config.RuntimeConfig{GlobalConfig: config.GlobalConfig{RedactMessageLogs: false}}
+	rcNoRedact := &config.RuntimeConfig{GlobalConfig: config.GlobalConfig{RedactMessageLogs: config.RedactLogOff}}
 	clientLvl, apiLvl = ResolveClientLogLevels(log, "slackclient", rcNoRedact, sc)
 	assert.Equal(t, "trace", clientLvl)
 	assert.Equal(t, "debug", apiLvl)
@@ -256,7 +260,7 @@ func TestClientLogStateDeduplicatesReloads(t *testing.T) {
 	// Enabling RedactMessageLogs propagates level to SetRedactMessageLogs and warns without re-logging levels.
 	buf.Reset()
 
-	rcRedact := &config.RuntimeConfig{GlobalConfig: config.GlobalConfig{RedactMessageLogs: true}}
+	rcRedact := &config.RuntimeConfig{GlobalConfig: config.GlobalConfig{RedactMessageLogs: config.RedactLogContent}}
 	state.Apply(log, "googlechatclient", stub, rcRedact, scAPI)
 	assert.Equal(t, 1, stub.levelCalls)
 	assert.Equal(t, 2, stub.apiCalls)
@@ -274,7 +278,7 @@ func TestClientLogStateDeduplicatesReloads(t *testing.T) {
 	// Upgrading RedactMessageLogs to "all" updates SetRedactMessageLogs without emitting a warning.
 	buf.Reset()
 
-	rcAll := &config.RuntimeConfig{GlobalConfig: config.GlobalConfig{RedactMessageLogs: true, RedactMessageLogsLevel: config.RedactLogAll}}
+	rcAll := &config.RuntimeConfig{GlobalConfig: config.GlobalConfig{RedactMessageLogs: config.RedactLogAll}}
 	state.Apply(log, "googlechatclient", stub, rcAll, scAPI)
 	assert.Equal(t, 3, stub.redactCalls)
 	assert.Equal(t, "all", stub.redactLevel)
@@ -326,8 +330,8 @@ func TestClientLogStateConcurrentApply(t *testing.T) {
 		sc *config.SharedConfig
 	}{
 		{&config.RuntimeConfig{}, &config.SharedConfig{ClientLogLevel: "debug", ClientAPILogLevel: "warn"}},
-		{&config.RuntimeConfig{GlobalConfig: config.GlobalConfig{RedactMessageLogs: true, RedactMessageLogsLevel: config.RedactLogUsers}}, &config.SharedConfig{ClientLogLevel: "info", ClientAPILogLevel: "error"}},
-		{&config.RuntimeConfig{GlobalConfig: config.GlobalConfig{RedactMessageLogs: true, RedactMessageLogsLevel: config.RedactLogAll}}, &config.SharedConfig{ClientLogLevel: "trace", ClientAPILogLevel: "debug"}},
+		{&config.RuntimeConfig{GlobalConfig: config.GlobalConfig{RedactMessageLogs: config.RedactLogUsers}}, &config.SharedConfig{ClientLogLevel: "info", ClientAPILogLevel: "error"}},
+		{&config.RuntimeConfig{GlobalConfig: config.GlobalConfig{RedactMessageLogs: config.RedactLogAll}}, &config.SharedConfig{ClientLogLevel: "trace", ClientAPILogLevel: "debug"}},
 	}
 
 	for g := range 8 {
@@ -345,7 +349,7 @@ func TestClientLogStateConcurrentApply(t *testing.T) {
 
 	wg.Wait()
 
-	finalRC := &config.RuntimeConfig{GlobalConfig: config.GlobalConfig{RedactMessageLogs: true, RedactMessageLogsLevel: config.RedactLogUsers}}
+	finalRC := &config.RuntimeConfig{GlobalConfig: config.GlobalConfig{RedactMessageLogs: config.RedactLogUsers}}
 	finalSC := &config.SharedConfig{ClientLogLevel: "warn", ClientAPILogLevel: "info"}
 	state.Apply(log, "testclient", syncStub, finalRC, finalSC)
 
@@ -392,16 +396,17 @@ func TestClientLogStateResolveThenApply(t *testing.T) {
 
 	var state ClientLogState
 
-	rc := &config.RuntimeConfig{GlobalConfig: config.GlobalConfig{RedactMessageLogs: true, RedactMessageLogsLevel: config.RedactLogContent}}
+	rc := &config.RuntimeConfig{GlobalConfig: config.GlobalConfig{RedactMessageLogs: config.RedactLogContent}}
 	sc := &config.SharedConfig{ClientLogLevel: "debug", ClientAPILogLevel: "warn"}
 
-	clientLvl, apiLvl := state.Resolve(log, "matrixclient", rc, sc)
+	clientLvl, apiLvl, redactLvl := state.ResolveWithRedact(log, "matrixclient", rc, sc)
 	assert.Equal(t, "debug", clientLvl)
 	assert.Equal(t, "warn", apiLvl)
+	assert.Equal(t, "content", redactLvl)
 	assert.Contains(t, buf.String(), "enabling matrixclient logging: level: debug")
 	assert.Contains(t, buf.String(), "enabling matrixclient API logging: level: warn")
 
-	// First reload with identical config after Resolve is a complete no-op.
+	// First reload with identical config after ResolveWithRedact is a complete no-op.
 	buf.Reset()
 
 	stub := &stubLogLevelSetter{}
@@ -423,13 +428,64 @@ func TestClientLogStateResolveThenApply(t *testing.T) {
 	// Reload changing RedactMessageLogs applies only SetRedactMessageLogs.
 	buf.Reset()
 
-	rcAll := &config.RuntimeConfig{GlobalConfig: config.GlobalConfig{RedactMessageLogs: true, RedactMessageLogsLevel: config.RedactLogAll}}
+	rcAll := &config.RuntimeConfig{GlobalConfig: config.GlobalConfig{RedactMessageLogs: config.RedactLogAll}}
 	state.Apply(log, "matrixclient", stub, rcAll, &config.SharedConfig{ClientLogLevel: "debug", ClientAPILogLevel: "error"})
 	assert.Equal(t, 0, stub.levelCalls)
 	assert.Equal(t, 1, stub.apiCalls)
 	assert.Equal(t, 1, stub.redactCalls)
 	assert.Equal(t, "all", stub.redactLevel)
 	assert.NotContains(t, buf.String(), "enabling matrixclient logging:")
+}
+
+func TestClientLogStateApplyOrdering(t *testing.T) {
+	l := logrus.New()
+	l.SetOutput(io.Discard)
+	log := logrus.NewEntry(l)
+
+	var state ClientLogState
+
+	stub := &stubLogLevelSetter{}
+
+	// Initial Apply configures redaction before client/API log levels.
+	state.Apply(log, "testclient", stub,
+		&config.RuntimeConfig{GlobalConfig: config.GlobalConfig{RedactMessageLogs: config.RedactLogOff}},
+		&config.SharedConfig{ClientLogLevel: "info", ClientAPILogLevel: "error"},
+	)
+	assert.Equal(t, []string{"redact:off", "level:info", "api:error"}, stub.order)
+
+	// Combined reload tightening redaction and raising verbosity applies
+	// SetRedactMessageLogs BEFORE SetLogLevel and SetLogAPICalls.
+	stub.order = nil
+	state.Apply(log, "testclient", stub,
+		&config.RuntimeConfig{GlobalConfig: config.GlobalConfig{RedactMessageLogs: config.RedactLogAll}},
+		&config.SharedConfig{ClientLogLevel: "trace", ClientAPILogLevel: "trace"},
+	)
+	assert.Equal(t, []string{"redact:all", "level:trace", "api:trace"}, stub.order)
+
+	// Combined reload lowering verbosity and loosening redaction lowers
+	// SetLogLevel and SetLogAPICalls BEFORE SetRedactMessageLogs.
+	stub.order = nil
+	state.Apply(log, "testclient", stub,
+		&config.RuntimeConfig{GlobalConfig: config.GlobalConfig{RedactMessageLogs: config.RedactLogOff}},
+		&config.SharedConfig{ClientLogLevel: "info", ClientAPILogLevel: "error"},
+	)
+	assert.Equal(t, []string{"level:info", "api:error", "redact:off"}, stub.order)
+
+	// Stateless ApplyClientLogLevels (nil state) applies redaction first when
+	// enabled, and last when disabled.
+	stub.order = nil
+	ApplyClientLogLevels(log, "testclient", stub,
+		&config.RuntimeConfig{GlobalConfig: config.GlobalConfig{RedactMessageLogs: config.RedactLogUsers}},
+		&config.SharedConfig{ClientLogLevel: "debug", ClientAPILogLevel: "warn"},
+	)
+	assert.Equal(t, []string{"redact:users", "level:debug", "api:warn"}, stub.order)
+
+	stub.order = nil
+	ApplyClientLogLevels(log, "testclient", stub,
+		&config.RuntimeConfig{GlobalConfig: config.GlobalConfig{RedactMessageLogs: config.RedactLogOff}},
+		&config.SharedConfig{ClientLogLevel: "info", ClientAPILogLevel: "error"},
+	)
+	assert.Equal(t, []string{"level:info", "api:error", "redact:off"}, stub.order)
 }
 
 func TestNewLoggerCalculatesPrefixPadding(t *testing.T) {

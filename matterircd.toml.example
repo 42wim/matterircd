@@ -9,10 +9,10 @@ trace = false
 
 # Redact private/confidential/sensitive content across IRC wire, core
 # mm-go-irckit, bridge/*, media/, and upstream matterbridge/*client logs.
-# Live-reloadable; can also be set via --redact-logs[=off|content|users|all]
-# (bare --redact-logs defaults to "content") or MATTERIRCD_REDACT_MESSAGE_LOGS.
-# Supported tiers (boolean aliases false/true map to "off"/"content"; unknown
-# non-empty values fail safe to "all" with a warning):
+# Live-reloadable; can also be set via --redact-logs <off|content|users|all>
+# or MATTERIRCD_REDACT_MESSAGE_LOGS.
+# Supported tiers (unrecognized non-empty values fail safe to "all" with a
+# warning):
 #   "off"     - no message log redaction (default; URL query/userinfo params in
 #               upstream HTTP *url.Error logs are still stripped)
 #   "content" - redact message bodies, topics, statuses, filenames, search
