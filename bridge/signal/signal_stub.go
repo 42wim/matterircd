@@ -11,6 +11,8 @@ import (
 	"github.com/matterbridge/signalclient"
 )
 
+var _ bridge.RedactLogSetter = (*signalclient.Client)(nil)
+
 // ErrNotCompiled is returned when matterircd was built without -tags signal.
 var ErrNotCompiled = errors.New("signal support is not enabled in this build: rebuild with make libsignal && make build-signal")
 

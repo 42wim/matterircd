@@ -2473,7 +2473,7 @@ func TestGoogleChatRedactMessageLogs(t *testing.T) {
 	t.Cleanup(func() { logger = prevLogger })
 
 	g := &GoogleChat{
-		cfg: loadTestGoogleChatConfig(t, "RedactMessageLogs = true\n"),
+		cfg: loadTestGoogleChatConfig(t, "RedactMessageLogs = \"content\"\n"),
 	}
 
 	g.handleDisconnected(errors.New(secretErr))
@@ -2482,7 +2482,7 @@ func TestGoogleChatRedactMessageLogs(t *testing.T) {
 
 	logBuf.Reset()
 
-	g.cfg = loadTestGoogleChatConfig(t, "RedactMessageLogs = false\n")
+	g.cfg = loadTestGoogleChatConfig(t, "RedactMessageLogs = \"off\"\n")
 	g.handleDisconnected(errors.New(secretErr))
 	assert.Contains(t, logBuf.String(), secretErr)
 }

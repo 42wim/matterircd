@@ -89,7 +89,8 @@ type Config struct {
 
 	// Protected by reloadMu (only accessed from publishRuntimeConfig).
 	lastConfigWarnings map[string]struct{}
-	lastRedactWarned   bool
+	lastRedactLevel    RedactLogLevel
+	lastRedactInvalid  string
 	lastRedactAffected string
 
 	hookRunMu       sync.Mutex
@@ -138,7 +139,7 @@ type GlobalConfig struct {
 
 	Debug                    bool
 	Trace                    bool
-	RedactMessageLogs        bool
+	RedactMessageLogs        RedactLogLevel
 	Gops                     bool
 	Profiling                bool
 	ProfilingBind            string
@@ -872,25 +873,25 @@ func IsSensitiveClientAPILogLevel(level string) bool {
 	return err == nil && lvl >= logrus.WarnLevel
 }
 
-func (c *Config) warnRedactClientLogLevels(rc *RuntimeConfig) {
-	if rc == nil || !rc.RedactMessageLogs {
-		c.lastRedactWarned = false
-		c.lastRedactAffected = ""
-
-		return
+func (c *Config) parseRedactMessageLogs() (RedactLogLevel, string, bool) {
+	if !c.v.IsSet("RedactMessageLogs") {
+		return RedactLogOff, "", true
 	}
 
-	l := getLogger()
-	if l == nil {
-		return
+	raw := c.v.Get("RedactMessageLogs")
+	switch v := raw.(type) {
+	case nil:
+		return RedactLogOff, "", true
+	case string:
+		lvl, ok := ParseRedactLogLevel(v)
+
+		return lvl, v, ok
+	default:
+		return RedactLogAll, fmt.Sprint(v), false
 	}
+}
 
-	if !c.lastRedactWarned {
-		l.Warn("RedactMessageLogs is enabled, covering IRC wire, core mm-go-irckit, bridge, and media logs — upstream matterbridge/*client, third-party SDK, and API request logs are not redacted and may still contain sensitive content")
-
-		c.lastRedactWarned = true
-	}
-
+func collectVerboseRedactBridges(rc *RuntimeConfig) string {
 	var affected []string
 
 	for _, section := range [...]string{
@@ -918,63 +919,80 @@ func (c *Config) warnRedactClientLogLevels(rc *RuntimeConfig) {
 		}
 	}
 
-	affectedSummary := strings.Join(affected, ", ")
-	if affectedSummary != "" && affectedSummary != c.lastRedactAffected {
-		l.Warnf("RedactMessageLogs is enabled, but verbose upstream client/API logging is active for %s — third-party client/SDK and API request logs are not redacted and may contain sensitive content", affectedSummary)
+	return strings.Join(affected, ", ")
+}
+
+func (c *Config) warnRedactClientLogLevels(rc *RuntimeConfig, rawRedact string, valid bool) {
+	l := getLogger()
+
+	if !valid {
+		if l != nil && rawRedact != c.lastRedactInvalid {
+			l.Warnf("invalid RedactMessageLogs value %q: defaulting to %q", rawRedact, RedactLogAll)
+			c.lastRedactInvalid = rawRedact
+		}
+	} else {
+		c.lastRedactInvalid = ""
+	}
+
+	level := rc.EffectiveRedactMessageLogs()
+	if !level.Enabled() {
+		c.lastRedactLevel = RedactLogOff
+		c.lastRedactAffected = ""
+
+		return
+	}
+
+	if l == nil {
+		return
+	}
+
+	prevLevel := c.lastRedactLevel
+	if level != prevLevel {
+		if level < RedactLogAll {
+			l.Warnf("RedactMessageLogs=%s is enabled (IRC wire, core mm-go-irckit, bridge, and media logs redact content; upstream matterbridge/*client logs apply %q; third-party SDK adapters require RedactMessageLogs=all)", level, level)
+		} else {
+			l.Warnf("RedactMessageLogs=all is enabled (upstream matterbridge/*client and third-party SDK adapters redact content, users, and channels; IRC wire, core mm-go-irckit, bridge, and media logs currently redact content only)")
+		}
+
+		c.lastRedactLevel = level
+	}
+
+	if level >= RedactLogAll {
+		c.lastRedactAffected = ""
+
+		return
+	}
+
+	affectedSummary := collectVerboseRedactBridges(rc)
+	if affectedSummary != "" && (affectedSummary != c.lastRedactAffected || level != prevLevel) {
+		l.Warnf("RedactMessageLogs=%s is enabled, but verbose upstream client/API logging is active for %s — verbose client/SDK debug/trace logs and upstream API metadata are only fully redacted at RedactMessageLogs=all", level, affectedSummary)
 	}
 
 	c.lastRedactAffected = affectedSummary
 }
 
-// RedactLogPayload returns a diagnostic redaction marker containing the byte
-// length of s (e.g. "[redacted, 84B]"), or "" when s is empty.
-func RedactLogPayload(s string) string {
-	if s == "" {
-		return ""
+// EffectiveRedactMessageLogs returns the configured log redaction tier for rc
+// (or RedactLogOff when rc is nil).
+func (rc *RuntimeConfig) EffectiveRedactMessageLogs() RedactLogLevel {
+	if rc == nil {
+		return RedactLogOff
 	}
 
-	return RedactLogPayloadBytes(len(s))
-}
-
-// RedactLogPayloadBytes returns a diagnostic redaction marker for a payload of
-// n bytes (e.g. "[redacted, 84B]").
-func RedactLogPayloadBytes(n int) string {
-	if n < 0 {
-		n = 0
-	}
-
-	return "[redacted, " + strconv.Itoa(n) + "B]"
-}
-
-// RedactLogValue returns s unchanged when redact is false or s is empty;
-// otherwise it returns a byte-length redaction marker.
-func RedactLogValue(redact bool, s string) string {
-	if !redact {
-		return s
-	}
-
-	return RedactLogPayload(s)
-}
-
-// RedactLogError returns err unchanged when redact is false or err is nil;
-// otherwise it returns an error carrying only a byte-length redaction marker.
-func RedactLogError(redact bool, err error) error {
-	if !redact || err == nil {
-		return err
-	}
-
-	return errors.New(RedactLogPayloadBytes(len(err.Error())))
+	return rc.RedactMessageLogs
 }
 
 // RedactMessageLogsEnabled reports whether c currently has RedactMessageLogs enabled.
 func (c *Config) RedactMessageLogsEnabled() bool {
+	return c.RedactMessageLogsLevel().Enabled()
+}
+
+// RedactMessageLogsLevel returns the current RedactLogLevel for c.
+func (c *Config) RedactMessageLogsLevel() RedactLogLevel {
 	if c == nil {
-		return false
+		return RedactLogOff
 	}
 
-	rc := c.Current()
-
-	return rc != nil && rc.RedactMessageLogs
+	return c.Current().EffectiveRedactMessageLogs()
 }
 
 // BridgeDisabled reports whether the given protocol is disabled.
@@ -1089,7 +1107,7 @@ func (c *Config) getFirstInt(keys ...string) int {
 }
 
 //nolint:funlen
-func (c *Config) buildRuntimeCfg() *RuntimeConfig {
+func (c *Config) buildRuntimeCfg() (*RuntimeConfig, string, bool) {
 	aiURL := c.getFirstString("ai.URL", "ai.BaseURL", "ai.base_url")
 	claudeToken := c.getFirstString("ai.ClaudeToken", "ai.claude_token", "ai.AnthropicToken", "ai.anthropic_token")
 	copilotToken := c.getFirstString("ai.CopilotToken", "ai.copilot_token")
@@ -1166,13 +1184,15 @@ func (c *Config) buildRuntimeCfg() *RuntimeConfig {
 		globalThreadContextColor = c.v.GetString("ThreadContextColor")
 	}
 
+	redactLevel, rawRedact, redactValid := c.parseRedactMessageLogs()
+
 	return &RuntimeConfig{
 		GlobalConfig: GlobalConfig{
 			Bind: c.v.GetString("bind"),
 
 			Debug:                    c.v.GetBool("debug"),
 			Trace:                    c.v.GetBool("trace"),
-			RedactMessageLogs:        c.v.GetBool("RedactMessageLogs"),
+			RedactMessageLogs:        redactLevel,
 			Gops:                     c.v.GetBool("gops"),
 			Profiling:                c.v.GetBool("profiling"),
 			ProfilingBind:            c.v.GetString("profilingbind"),
@@ -1323,7 +1343,7 @@ func (c *Config) buildRuntimeCfg() *RuntimeConfig {
 			ClientSecret: c.v.GetString("mastodon.clientsecret"),
 			AccessToken:  c.v.GetString("mastodon.accesstoken"),
 		},
-	}
+	}, rawRedact, redactValid
 }
 
 func (c *Config) AI() *AIConfig {
@@ -1657,7 +1677,7 @@ func (c *Config) publishRuntimeConfig() error {
 		return err
 	}
 
-	runtimeCfg := c.buildRuntimeCfg()
+	runtimeCfg, rawRedact, redactValid := c.buildRuntimeCfg()
 
 	err = validate(runtimeCfg)
 	if err != nil {
@@ -1665,7 +1685,7 @@ func (c *Config) publishRuntimeConfig() error {
 	}
 
 	c.warnConfigOptions()
-	c.warnRedactClientLogLevels(runtimeCfg)
+	c.warnRedactClientLogLevels(runtimeCfg, rawRedact, redactValid)
 
 	c.current.Store(runtimeCfg)
 

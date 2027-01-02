@@ -33,7 +33,10 @@ const (
 	lastSentSummaryLen   = 90
 )
 
-var errPostNotInChannel = errors.New("post does not belong to channel")
+var (
+	_                   bridge.RedactLogSetter = (*msteamsclient.Client)(nil)
+	errPostNotInChannel                        = errors.New("post does not belong to channel")
+)
 
 // CachedPost stores parent summary context matching bridge/mattermost.CachedPost.
 type CachedPost struct {

@@ -26,6 +26,8 @@ const (
 	msgMetaCacheSize     = 4096
 )
 
+var _ bridge.RedactLogSetter = (*whatsappclient.Client)(nil)
+
 type WhatsApp struct {
 	wc                       *whatsappclient.Client
 	credentials              bridge.Credentials

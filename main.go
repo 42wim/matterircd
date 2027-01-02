@@ -64,7 +64,6 @@ func main() {
 	// bools for showing version/enabling debug
 	flagVersion := flag.Bool("version", false, "show version")
 	flag.Bool("debug", false, "enable debug logging")
-	flag.Bool("redact-logs", false, "redact sensitive message content in matterircd IRC wire, core, bridge, and media logs (upstream client/SDK/API logs are not redacted)")
 
 	// bind related cfg
 	flag.String("bind", "127.0.0.1:6667", "interface:port to bind to, or a path to bind to a Unix socket.")
@@ -75,6 +74,9 @@ func main() {
 
 	// profiling related cfg
 	flag.String("profilingbind", "127.0.0.1:6060", "interface:port to bind the profiling server to.")
+
+	// log redaction
+	flag.String("redact-logs", "off", "redact sensitive content in logs: off, content, users, or all")
 
 	pflag.CommandLine.AddGoFlagSet(flag.CommandLine)
 	pflag.Parse()
@@ -441,7 +443,7 @@ func setupLogReloadHook(cfg *config.Config) func() {
 		mu          sync.Mutex
 		initialized bool
 		lastLevel   logrus.Level
-		lastRedact  bool
+		lastRedact  config.RedactLogLevel
 	)
 
 	setLogLevels := func(rc *config.RuntimeConfig) {
@@ -463,7 +465,7 @@ func setupLogReloadHook(cfg *config.Config) func() {
 			announce = "enabling debug"
 		}
 
-		redact := rc.RedactMessageLogs
+		redact := rc.EffectiveRedactMessageLogs()
 		levelChanged := !initialized || lastLevel != level
 		redactChanged := !initialized || lastRedact != redact
 
@@ -486,8 +488,8 @@ func setupLogReloadHook(cfg *config.Config) func() {
 		}
 
 		if redactChanged {
-			if redact {
-				logger.Info("enabling message log redaction")
+			if redact.Enabled() {
+				logger.Infof("enabling message log redaction (level: %s)", redact)
 			} else if wasInitialized {
 				logger.Info("disabling message log redaction")
 			}
@@ -854,7 +856,7 @@ func setupMediaReloadHook(cfg *config.Config) func() {
 			return
 		}
 
-		mgr.SetRedactMessageLogs(rc.RedactMessageLogs)
+		mgr.SetRedactMessageLogs(rc.EffectiveRedactMessageLogs().Enabled())
 
 		fallback := media.TLSFallback{
 			Dir:        rc.TLSDir,

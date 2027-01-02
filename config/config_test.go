@@ -1002,6 +1002,7 @@ func TestRedactLogPayloadHelpers(t *testing.T) {
 
 	var nilCfg *Config
 	assert.False(t, nilCfg.RedactMessageLogsEnabled())
+	assert.Equal(t, RedactLogOff, nilCfg.RedactMessageLogsLevel())
 }
 
 func TestRedactMessageLogsConfigReloadFlagEnvAndWarnings(t *testing.T) {
@@ -1013,12 +1014,12 @@ func TestRedactMessageLogsConfigReloadFlagEnvAndWarnings(t *testing.T) {
 	SetLogger(logrus.NewEntry(l))
 	t.Cleanup(func() { SetLogger(prevLogger) })
 
-	// Default is false; live reload toggles cleanly and warns on verbose client levels.
+	// Default is off; live reload toggles cleanly and warns on verbose client levels below "all".
 	cfgPath := filepath.Join(t.TempDir(), "matterircd.toml")
 	writeTestFile(t, cfgPath, "debug = true\n[mattermost]\nClientLogLevel = \"debug\"\n[slack]\nDisable = true\nClientLogLevel = \"trace\"\n")
 
 	flags := pflag.NewFlagSet("test-redact", pflag.ContinueOnError)
-	flags.Bool("redact-logs", false, "")
+	flags.String("redact-logs", "off", "")
 
 	cfg, err := Load(cfgPath, flags)
 	if err != nil {
@@ -1029,24 +1030,27 @@ func TestRedactMessageLogsConfigReloadFlagEnvAndWarnings(t *testing.T) {
 	// cannot race with logBuf while this test drives Reload() synchronously.
 	cfg.Close()
 
-	assert.False(t, cfg.Current().RedactMessageLogs)
-	assert.NotContains(t, logBuf.String(), "RedactMessageLogs is enabled")
+	assert.Equal(t, RedactLogOff, cfg.Current().RedactMessageLogs)
+	assert.False(t, cfg.RedactMessageLogsEnabled())
+	assert.Equal(t, RedactLogOff, cfg.RedactMessageLogsLevel())
+	assert.NotContains(t, logBuf.String(), "RedactMessageLogs=")
 
-	// Enable via TOML and reload: should warn for enabled mattermost, skip disabled slack.
+	// Enable "content" and reload: should warn for enabled mattermost, skip disabled slack.
 	logBuf.Reset()
-	writeTestFile(t, cfgPath, "debug = true\nRedactMessageLogs = true\n[mattermost]\nClientLogLevel = \"debug\"\n[slack]\nDisable = true\nClientLogLevel = \"trace\"\n")
+	writeTestFile(t, cfgPath, "debug = true\nRedactMessageLogs = \"content\"\n[mattermost]\nClientLogLevel = \"debug\"\n[slack]\nDisable = true\nClientLogLevel = \"trace\"\n")
 
 	err = cfg.Reload()
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	assert.True(t, cfg.Current().RedactMessageLogs)
+	assert.Equal(t, RedactLogContent, cfg.Current().RedactMessageLogs)
 	assert.True(t, cfg.RedactMessageLogsEnabled())
+	assert.Equal(t, RedactLogContent, cfg.RedactMessageLogsLevel())
 	assert.Contains(t, logBuf.String(), "level=warning")
-	assert.Contains(t, logBuf.String(), "covering IRC wire, core mm-go-irckit, bridge, and media logs")
+	assert.Contains(t, logBuf.String(), "RedactMessageLogs=content is enabled")
 	assert.Contains(t, logBuf.String(), "mattermost (ClientLogLevel=debug)")
-	assert.NotContains(t, logBuf.String(), "slack")
+	assert.NotContains(t, logBuf.String(), "slack (")
 
 	// Reloading with unchanged RedactMessageLogs and client levels suppresses duplicate warnings.
 	logBuf.Reset()
@@ -1056,59 +1060,61 @@ func TestRedactMessageLogsConfigReloadFlagEnvAndWarnings(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	assert.NotContains(t, logBuf.String(), "RedactMessageLogs is enabled")
+	assert.NotContains(t, logBuf.String(), "RedactMessageLogs=")
 
-	// Global debug with default client log levels still emits partial-coverage warning on fresh load.
+	// Upgrading to "users" updates level and announces new tier once.
 	logBuf.Reset()
-
-	cfgDebugPath := filepath.Join(t.TempDir(), "matterircd-debug.toml")
-	writeTestFile(t, cfgDebugPath, "debug = true\nRedactMessageLogs = true\n")
-
-	cfgDebug, err := Load(cfgDebugPath, pflag.NewFlagSet("test-redact-debug", pflag.ContinueOnError))
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	cfgDebug.Close()
-	assert.True(t, cfgDebug.Current().RedactMessageLogs)
-	assert.Contains(t, logBuf.String(), "level=warning")
-	assert.Contains(t, logBuf.String(), "covering IRC wire, core mm-go-irckit, bridge, and media logs")
-	assert.NotContains(t, logBuf.String(), "verbose upstream client/API logging")
-
-	// Non-debug/non-trace still emits partial-coverage warning on fresh load because upstream client/SDK/API logs are not redacted.
-	logBuf.Reset()
-
-	cfgQuietPath := filepath.Join(t.TempDir(), "matterircd-quiet.toml")
-	writeTestFile(t, cfgQuietPath, "debug = false\ntrace = false\nRedactMessageLogs = true\n")
-
-	cfgQuiet, err := Load(cfgQuietPath, pflag.NewFlagSet("test-redact-quiet", pflag.ContinueOnError))
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	cfgQuiet.Close()
-	assert.True(t, cfgQuiet.Current().RedactMessageLogs)
-	assert.Contains(t, logBuf.String(), "covering IRC wire, core mm-go-irckit, bridge, and media logs")
-	assert.NotContains(t, logBuf.String(), "verbose upstream client/API logging")
-
-	// Explicit ClientAPILogLevel="warn" and implicit Profiling+Debug ("warn") both warn on API request logs.
-	// The base partial-coverage banner is not repeated on reload while RedactMessageLogs stays true.
-	logBuf.Reset()
-	writeTestFile(t, cfgPath, "debug = true\nprofiling = true\nRedactMessageLogs = true\n")
+	writeTestFile(t, cfgPath, "debug = true\nRedactMessageLogs = \"users\"\n[mattermost]\nClientLogLevel = \"debug\"\n")
 
 	err = cfg.Reload()
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	assert.True(t, cfg.Current().RedactMessageLogs)
-	assert.NotContains(t, logBuf.String(), "covering IRC wire, core mm-go-irckit, bridge, and media logs")
+	assert.Equal(t, RedactLogUsers, cfg.Current().RedactMessageLogs)
+	assert.Equal(t, RedactLogUsers, cfg.RedactMessageLogsLevel())
+	assert.Contains(t, logBuf.String(), "RedactMessageLogs=users is enabled")
+
+	// Upgrading to "all" suppresses the verbose client/SDK warning while noting current daemon coverage once.
+	logBuf.Reset()
+	writeTestFile(t, cfgPath, "debug = true\nRedactMessageLogs = \"all\"\n[mattermost]\nClientLogLevel = \"debug\"\nClientAPILogLevel = \"trace\"\n")
+
+	err = cfg.Reload()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	assert.Equal(t, RedactLogAll, cfg.Current().RedactMessageLogs)
+	assert.Equal(t, RedactLogAll, cfg.RedactMessageLogsLevel())
+	assert.Contains(t, logBuf.String(), "RedactMessageLogs=all is enabled")
+	assert.NotContains(t, logBuf.String(), "verbose upstream client/API logging")
+
+	// Unchanged reload at "all" emits no RedactMessageLogs warnings.
+	logBuf.Reset()
+
+	err = cfg.Reload()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	assert.NotContains(t, logBuf.String(), "level=warning")
+	assert.NotContains(t, logBuf.String(), "RedactMessageLogs=")
+
+	// Explicit ClientAPILogLevel="warn" and implicit Profiling+Debug ("warn") warn at "content".
+	logBuf.Reset()
+	writeTestFile(t, cfgPath, "debug = true\nprofiling = true\nRedactMessageLogs = \"content\"\n")
+
+	err = cfg.Reload()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	assert.Equal(t, RedactLogContent, cfg.RedactMessageLogsLevel())
 	assert.Contains(t, logBuf.String(), "ClientAPILogLevel=warn")
-	assert.Contains(t, logBuf.String(), "API request logs")
 
-	// Explicit ClientAPILogLevel="error" with ClientLogLevel="info" does not trigger the client/API warning.
+	// Explicit ClientAPILogLevel="error" with ClientLogLevel="info" does not trigger the verbose client/API warning.
 	logBuf.Reset()
-	writeTestFile(t, cfgPath, "debug = false\nRedactMessageLogs = true\n[mattermost]\nClientLogLevel = \"info\"\nClientAPILogLevel = \"error\"\n")
+	writeTestFile(t, cfgPath, "debug = false\nRedactMessageLogs = \"content\"\n[mattermost]\nClientLogLevel = \"info\"\nClientAPILogLevel = \"error\"\n")
 
 	err = cfg.Reload()
 	if err != nil {
@@ -1117,108 +1123,222 @@ func TestRedactMessageLogsConfigReloadFlagEnvAndWarnings(t *testing.T) {
 
 	assert.NotContains(t, logBuf.String(), "verbose upstream client/API logging")
 
-	// Implicit Profiling + Trace sets ClientAPILogLevel="trace" and warns.
+	// Disable via TOML and reload, then re-enable: re-enabling emits the tier notice again.
 	logBuf.Reset()
-	writeTestFile(t, cfgPath, "trace = true\nprofiling = true\nRedactMessageLogs = true\n")
+	writeTestFile(t, cfgPath, "debug = true\nRedactMessageLogs = \"off\"\n")
 
 	err = cfg.Reload()
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	assert.True(t, cfg.Current().RedactMessageLogs)
-	assert.Contains(t, logBuf.String(), "ClientAPILogLevel=trace")
+	assert.Equal(t, RedactLogOff, cfg.Current().RedactMessageLogs)
+	assert.Equal(t, RedactLogOff, cfg.RedactMessageLogsLevel())
+	assert.NotContains(t, logBuf.String(), "RedactMessageLogs=")
 
-	// Disable via TOML and reload, then re-enable: re-enabling emits the base banner again.
 	logBuf.Reset()
-	writeTestFile(t, cfgPath, "debug = true\nRedactMessageLogs = false\n")
+	writeTestFile(t, cfgPath, "debug = false\nRedactMessageLogs = \"content\"\n")
 
 	err = cfg.Reload()
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	assert.False(t, cfg.Current().RedactMessageLogs)
-	assert.NotContains(t, logBuf.String(), "RedactMessageLogs is enabled")
+	assert.Equal(t, RedactLogContent, cfg.RedactMessageLogsLevel())
+	assert.Contains(t, logBuf.String(), "RedactMessageLogs=content is enabled")
+}
 
-	logBuf.Reset()
-	writeTestFile(t, cfgPath, "debug = false\nRedactMessageLogs = true\n")
+func TestRedactMessageLogsInvalidValuesAndNilLogger(t *testing.T) {
+	var logBuf bytes.Buffer
+
+	prevLogger := getLogger()
+	l := logrus.New()
+	l.SetOutput(&logBuf)
+	SetLogger(logrus.NewEntry(l))
+	t.Cleanup(func() { SetLogger(prevLogger) })
+
+	cfgPath := filepath.Join(t.TempDir(), "matterircd.toml")
+	writeTestFile(t, cfgPath, "debug = false\n")
+
+	cfg, err := Load(cfgPath, pflag.NewFlagSet("test-redact-invalid", pflag.ContinueOnError))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cfg.Close()
+
+	// Invalid non-empty values (typo, TOML bool, int, array) warn and fail safe to "all".
+	for _, tc := range []struct {
+		name string
+		toml string
+	}{
+		{"typo", "debug = true\nRedactMessageLogs = \"typo-tier\"\n"},
+		{"bool-true", "debug = true\nRedactMessageLogs = true\n"},
+		{"bool-false", "debug = true\nRedactMessageLogs = false\n"},
+		{"int-1", "debug = true\nRedactMessageLogs = 1\n"},
+		{"array", "debug = true\nRedactMessageLogs = [\"users\"]\n"},
+	} {
+		logBuf.Reset()
+		writeTestFile(t, cfgPath, tc.toml)
+
+		err = cfg.Reload()
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		assert.Equal(t, RedactLogAll, cfg.RedactMessageLogsLevel(), tc.name)
+		assert.Contains(t, logBuf.String(), "invalid RedactMessageLogs value", tc.name)
+
+		// Unchanged invalid value on reload does not spam duplicate warnings.
+		logBuf.Reset()
+
+		err = cfg.Reload()
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		assert.NotContains(t, logBuf.String(), "invalid RedactMessageLogs value", tc.name)
+	}
+
+	// Resetting to valid ("") then returning to the same invalid value re-emits the warning.
+	writeTestFile(t, cfgPath, "debug = false\nRedactMessageLogs = \"\"\n")
 
 	err = cfg.Reload()
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	assert.True(t, cfg.Current().RedactMessageLogs)
-	assert.Contains(t, logBuf.String(), "covering IRC wire, core mm-go-irckit, bridge, and media logs")
+	assert.Equal(t, RedactLogOff, cfg.RedactMessageLogsLevel())
+
+	logBuf.Reset()
+	writeTestFile(t, cfgPath, "debug = true\nRedactMessageLogs = \"typo-tier\"\n")
+
+	err = cfg.Reload()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	assert.Equal(t, RedactLogAll, cfg.RedactMessageLogsLevel())
+	assert.Contains(t, logBuf.String(), "invalid RedactMessageLogs value")
+
+	// Loading an invalid value with nil logger must not poison lastRedactInvalid
+	// once a logger is attached and Reload runs.
+	nilLogPath := filepath.Join(t.TempDir(), "nil-logger.toml")
+	writeTestFile(t, nilLogPath, "RedactMessageLogs = \"bad-boot\"\n")
+
+	SetLogger(nil)
+
+	cfgNilLog, err := Load(nilLogPath, pflag.NewFlagSet("test-nil-log", pflag.ContinueOnError))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cfgNilLog.Close()
+	assert.Equal(t, RedactLogAll, cfgNilLog.RedactMessageLogsLevel())
+
+	logBuf.Reset()
+	SetLogger(logrus.NewEntry(l))
+
+	err = cfgNilLog.Reload()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	assert.Contains(t, logBuf.String(), "invalid RedactMessageLogs value")
+
+	// Failed Reload() validation preserves the active RedactMessageLogs level
+	// and warning deduplication state untouched.
+	logBuf.Reset()
+	writeTestFile(t, cfgPath, "RedactMessageLogs = \"off\"\nProfilingSummaryInterval = \"not-a-duration\"\n")
+
+	err = cfg.Reload()
+	if err == nil {
+		t.Fatal("expected Reload to fail on invalid ProfilingSummaryInterval")
+	}
+
+	assert.Equal(t, RedactLogAll, cfg.RedactMessageLogsLevel())
+	assert.NotContains(t, logBuf.String(), "RedactMessageLogs=")
 }
 
 func TestRedactMessageLogsFlagsEnvRevertAndIncludeConfig(t *testing.T) {
+	newRedactFlagSet := func(name string) *pflag.FlagSet {
+		goFS := flag.NewFlagSet(name+"-go", flag.ContinueOnError)
+		goFS.String("redact-logs", "off", "")
+
+		fs := pflag.NewFlagSet(name, pflag.ContinueOnError)
+		fs.AddGoFlagSet(goFS)
+
+		return fs
+	}
+
 	cfgPath := filepath.Join(t.TempDir(), "matterircd.toml")
-	writeTestFile(t, cfgPath, "debug = true\nRedactMessageLogs = false\n")
+	writeTestFile(t, cfgPath, "debug = true\nRedactMessageLogs = \"off\"\n")
 
-	// CLI --redact-logs overrides TOML false.
-	cliFlags := pflag.NewFlagSet("test-redact-cli", pflag.ContinueOnError)
-	cliFlags.Bool("redact-logs", false, "")
-
-	err := cliFlags.Parse([]string{"--redact-logs"})
-	if err != nil {
-		t.Fatal(err)
+	// Both space-separated ("--redact-logs all") and "="-separated ("--redact-logs=users")
+	// work identically and override TOML.
+	cliCases := []struct {
+		name     string
+		toml     string
+		args     []string
+		want     RedactLogLevel
+		wantArgs int
+	}{
+		{"space-all", "RedactMessageLogs = \"off\"\n", []string{"--redact-logs", "all"}, RedactLogAll, 0},
+		{"space-users", "RedactMessageLogs = \"off\"\n", []string{"--redact-logs", "users"}, RedactLogUsers, 0},
+		{"space-content", "RedactMessageLogs = \"off\"\n", []string{"--redact-logs", "content"}, RedactLogContent, 0},
+		{"space-off", "RedactMessageLogs = \"all\"\n", []string{"--redact-logs", "off"}, RedactLogOff, 0},
+		{"eq-users", "RedactMessageLogs = \"off\"\n", []string{"--redact-logs=users"}, RedactLogUsers, 0},
+		{"eq-off", "RedactMessageLogs = \"all\"\n", []string{"--redact-logs=off"}, RedactLogOff, 0},
+		{"eq-empty", "RedactMessageLogs = \"all\"\n", []string{"--redact-logs="}, RedactLogOff, 0},
+		{"eq-typo-fails-safe", "RedactMessageLogs = \"off\"\n", []string{"--redact-logs=typo"}, RedactLogAll, 0},
 	}
 
-	cfgCLI, err := Load(cfgPath, cliFlags)
-	if err != nil {
-		t.Fatal(err)
+	for _, tc := range cliCases {
+		writeTestFile(t, cfgPath, tc.toml)
+
+		fs := newRedactFlagSet("test-redact-" + tc.name)
+
+		err := fs.Parse(tc.args)
+		if err != nil {
+			t.Fatalf("%s: Parse(%v): %v", tc.name, tc.args, err)
+		}
+
+		assert.Equal(t, tc.wantArgs, fs.NArg(), tc.name)
+
+		cfgCLI, loadErr := Load(cfgPath, fs)
+		if loadErr != nil {
+			t.Fatalf("%s: Load: %v", tc.name, loadErr)
+		}
+
+		cfgCLI.Close()
+		assert.Equal(t, tc.want, cfgCLI.Current().RedactMessageLogs, tc.name)
+		assert.Equal(t, tc.want, cfgCLI.RedactMessageLogsLevel(), tc.name)
 	}
 
-	t.Cleanup(cfgCLI.Close)
-	assert.True(t, cfgCLI.Current().RedactMessageLogs)
-
-	// CLI --redact-logs=false overrides TOML true.
-	writeTestFile(t, cfgPath, "RedactMessageLogs = true\n")
-
-	cliFlagsFalse := pflag.NewFlagSet("test-redact-cli-false", pflag.ContinueOnError)
-	cliFlagsFalse.Bool("redact-logs", false, "")
-
-	err = cliFlagsFalse.Parse([]string{"--redact-logs=false"})
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	cfgCLIFalse, err := Load(cfgPath, cliFlagsFalse)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	t.Cleanup(cfgCLIFalse.Close)
-	assert.False(t, cfgCLIFalse.Current().RedactMessageLogs)
-
-	// Environment variable MATTERIRCD_REDACT_MESSAGE_LOGS works.
+	// Environment variable MATTERIRCD_REDACT_MESSAGE_LOGS accepts tiered strings.
 	writeTestFile(t, cfgPath, "debug = true\n")
-	t.Setenv("MATTERIRCD_REDACT_MESSAGE_LOGS", "true")
+	t.Setenv("MATTERIRCD_REDACT_MESSAGE_LOGS", "users")
 
-	envFlags := pflag.NewFlagSet("test-redact-env", pflag.ContinueOnError)
-	envFlags.Bool("redact-logs", false, "")
-
-	cfgEnv, err := Load(cfgPath, envFlags)
+	cfgEnv, err := Load(cfgPath, newRedactFlagSet("test-redact-env"))
 	if err != nil {
 		t.Fatal(err)
 	}
 
 	t.Cleanup(cfgEnv.Close)
-	assert.True(t, cfgEnv.Current().RedactMessageLogs)
+	assert.Equal(t, RedactLogUsers, cfgEnv.Current().RedactMessageLogs)
+	assert.Equal(t, RedactLogUsers, cfgEnv.RedactMessageLogsLevel())
 
-	// Removing RedactMessageLogs from TOML on reload reverts it to false.
+	// Removing RedactMessageLogs from TOML on reload reverts it to off.
 	t.Setenv("MATTERIRCD_REDACT_MESSAGE_LOGS", "")
-	writeTestFile(t, cfgPath, "RedactMessageLogs = true\n")
+	writeTestFile(t, cfgPath, "RedactMessageLogs = \"all\"\n")
 
-	cfgRevert, err := Load(cfgPath, pflag.NewFlagSet("test-redact-revert", pflag.ContinueOnError))
+	cfgRevert, err := Load(cfgPath, newRedactFlagSet("test-redact-revert"))
 	if err != nil {
 		t.Fatal(err)
 	}
 
 	t.Cleanup(cfgRevert.Close)
-	assert.True(t, cfgRevert.Current().RedactMessageLogs)
+	assert.Equal(t, RedactLogAll, cfgRevert.RedactMessageLogsLevel())
 
 	writeTestFile(t, cfgPath, "debug = true\n")
 
@@ -1227,12 +1347,13 @@ func TestRedactMessageLogsFlagsEnvRevertAndIncludeConfig(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	assert.False(t, cfgRevert.Current().RedactMessageLogs)
+	assert.Equal(t, RedactLogOff, cfgRevert.Current().RedactMessageLogs)
+	assert.Equal(t, RedactLogOff, cfgRevert.RedactMessageLogsLevel())
 
-	// IncludeConfig override enables RedactMessageLogs.
+	// IncludeConfig override upgrades RedactMessageLogs.
 	incPath := filepath.Join(t.TempDir(), "override.toml")
-	writeTestFile(t, incPath, "RedactMessageLogs = true\n")
-	writeTestFile(t, cfgPath, "RedactMessageLogs = false\nIncludeConfig = \""+filepath.ToSlash(incPath)+"\"\n")
+	writeTestFile(t, incPath, "RedactMessageLogs = \"all\"\n")
+	writeTestFile(t, cfgPath, "RedactMessageLogs = \"off\"\nIncludeConfig = \""+filepath.ToSlash(incPath)+"\"\n")
 
 	cfgInc, err := Load(cfgPath, pflag.NewFlagSet("test-redact-inc", pflag.ContinueOnError))
 	if err != nil {
@@ -1240,11 +1361,11 @@ func TestRedactMessageLogsFlagsEnvRevertAndIncludeConfig(t *testing.T) {
 	}
 
 	t.Cleanup(cfgInc.Close)
-	assert.True(t, cfgInc.Current().RedactMessageLogs)
+	assert.Equal(t, RedactLogAll, cfgInc.RedactMessageLogsLevel())
 
-	// MATTERIRCD_REDACTMESSAGELOGS (no underscores) and Go stdlib flag.Bool bridged via pflag.AddGoFlagSet.
+	// MATTERIRCD_REDACTMESSAGELOGS (no underscores) also binds cleanly.
 	writeTestFile(t, cfgPath, "debug = true\n")
-	t.Setenv("MATTERIRCD_REDACTMESSAGELOGS", "true")
+	t.Setenv("MATTERIRCD_REDACTMESSAGELOGS", "all")
 
 	cfgEnvCompact, err := Load(cfgPath, pflag.NewFlagSet("test-redact-env-compact", pflag.ContinueOnError))
 	if err != nil {
@@ -1252,24 +1373,5 @@ func TestRedactMessageLogsFlagsEnvRevertAndIncludeConfig(t *testing.T) {
 	}
 
 	t.Cleanup(cfgEnvCompact.Close)
-	assert.True(t, cfgEnvCompact.Current().RedactMessageLogs)
-
-	goFS := flag.NewFlagSet("test-main-flags", flag.ContinueOnError)
-	goFS.Bool("redact-logs", false, "")
-
-	pFS := pflag.NewFlagSet("test-main-pflags", pflag.ContinueOnError)
-	pFS.AddGoFlagSet(goFS)
-
-	err = pFS.Parse([]string{"--redact-logs=false"})
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	cfgGoFlag, err := Load(cfgPath, pFS)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	t.Cleanup(cfgGoFlag.Close)
-	assert.False(t, cfgGoFlag.Current().RedactMessageLogs)
+	assert.Equal(t, RedactLogAll, cfgEnvCompact.RedactMessageLogsLevel())
 }

@@ -4017,7 +4017,7 @@ func TestRocketChatOnPinDMEdgeCasesAndGuards(t *testing.T) {
 func TestRocketChatRedactMessageLogs(t *testing.T) {
 	const secretErr = "rocketchat-confidential-search-failure"
 
-	r, _, _ := newTestBridge(t, "RedactMessageLogs = true\n", func(w http.ResponseWriter, _ *http.Request) {
+	r, _, _ := newTestBridge(t, "RedactMessageLogs = \"content\"\n", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusInternalServerError)
 		_, _ = w.Write([]byte(`{"success":false,"error":"` + secretErr + `"}`))
@@ -4041,7 +4041,108 @@ func TestRocketChatRedactMessageLogs(t *testing.T) {
 
 	logBuf.Reset()
 
-	r.cfg = loadTestConfig(t, "RedactMessageLogs = false\n")
+	r.cfg = loadTestConfig(t, "RedactMessageLogs = \"off\"\n")
 	_ = r.GetPosts(t.Context(), testGenRoomID, 10)
 	assert.Contains(t, logBuf.String(), secretErr)
+}
+
+func TestRocketChatBuildClientOptionsAndStartupReconcileRedactLogs(t *testing.T) {
+	// Verify buildClientOptions resolves RedactMessageLogs into logState and
+	// passes WithRedactMessageLogs, and finalizeStartup reconciles a config
+	// reload that occurs during startup before RegisterReloadHook.
+	cfgPath := filepath.Join(t.TempDir(), "matterircd.toml")
+
+	err := os.WriteFile(cfgPath, []byte("RedactMessageLogs = \"content\"\n[rocketchat]\nClientLogLevel = \"debug\"\n"), 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := config.Load(cfgPath, pflag.NewFlagSet("rc-redact-startup", pflag.ContinueOnError))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cfg.Close()
+
+	prevOut := logger.Logger.Out
+	prevLevel := logger.Logger.GetLevel()
+
+	var logBuf bytes.Buffer
+
+	logger.Logger.SetOutput(&logBuf)
+	logger.Logger.SetLevel(logrus.InfoLevel)
+	t.Cleanup(func() {
+		logger.Logger.SetOutput(prevOut)
+		logger.Logger.SetLevel(prevLevel)
+	})
+
+	bridgeCtx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	r := &RocketChat{
+		cfg:      cfg,
+		ctx:      bridgeCtx,
+		cancel:   cancel,
+		initDone: make(chan struct{}),
+	}
+	close(r.initDone)
+
+	// Simulate startup building client options at RedactMessageLogs="content"
+	// with ClientLogLevel="debug": ResolveWithRedact logs the below-"all" WARN.
+	opts := r.buildClientOptions(cfg.Current(), nil)
+	assert.NotEmpty(t, opts)
+	assert.Contains(t, logBuf.String(), "RedactMessageLogs=content is enabled, but rocketchatclient ClientLogLevel=debug")
+
+	// Simulate live reload upgrading RedactMessageLogs="all" while startup I/O
+	// is in flight (before finalizeStartup registers the reload hook).
+	err = os.WriteFile(cfgPath, []byte("RedactMessageLogs = \"all\"\n[rocketchat]\nClientLogLevel = \"debug\"\n"), 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	err = cfg.Reload()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Provide a minimal rocketchatclient.Client so finalizeStartup reconciles
+	// cfg.Current() immediately without missing the in-flight reload.
+	other, _, _ := newTestBridge(t, "RedactMessageLogs = \"off\"\n", func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+
+	logBuf.Reset()
+
+	_, _, err = r.finalizeStartup(other.rc, cfg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Cleanup(func() {
+		if r.unregisterReloadHook != nil {
+			r.unregisterReloadHook()
+		}
+	})
+
+	// Reconciliation transitioned logState from "content" -> "all" cleanly with
+	// no warning and no duplicate ClientLogLevel log.
+	assert.NotContains(t, logBuf.String(), "level=warning")
+	assert.NotContains(t, logBuf.String(), "enabling rocketchatclient logging:")
+
+	// Reloading back to "content" via the registered hook MUST re-emit the
+	// ClientLogLevel=debug warning — proving finalizeStartup actually reconciled
+	// "all" (otherwise ClientLogState would have deduplicated the warning).
+	logBuf.Reset()
+
+	err = os.WriteFile(cfgPath, []byte("RedactMessageLogs = \"content\"\n[rocketchat]\nClientLogLevel = \"debug\"\n"), 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	err = cfg.Reload()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	assert.Contains(t, logBuf.String(), "RedactMessageLogs=content is enabled, but rocketchatclient ClientLogLevel=debug")
 }

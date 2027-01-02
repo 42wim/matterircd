@@ -50,6 +50,8 @@ const (
 	eventUserUpdated      = "user_updated"
 )
 
+var _ bridge.RedactLogSetter = (*slackclient.Client)(nil)
+
 type slackCachedPost struct {
 	rootTS  string
 	sender  *bridge.UserInfo

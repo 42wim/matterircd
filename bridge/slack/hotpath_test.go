@@ -3024,7 +3024,7 @@ func TestSlackRedactMessageLogs(t *testing.T) {
 	sc := slackclient.New(slackclient.Credentials{})
 	sc.UpdateChannel("C_RED", "general")
 
-	s, err := newTestSlackBridge(loadTestSlackConfig(t, "RedactMessageLogs = true\n[slack]\n"), sc, make(chan *bridge.Event, 8))
+	s, err := newTestSlackBridge(loadTestSlackConfig(t, "RedactMessageLogs = \"content\"\n[slack]\n"), sc, make(chan *bridge.Event, 8))
 	if err != nil {
 		t.Fatalf("newTestSlackBridge: %v", err)
 	}
@@ -3071,7 +3071,7 @@ func TestSlackRedactMessageLogs(t *testing.T) {
 	// 4. Disabled mode preserves verbatim reaction/unmarshalling logs.
 	buf.Reset()
 
-	s.cfg = loadTestSlackConfig(t, "RedactMessageLogs = false\n[slack]\n")
+	s.cfg = loadTestSlackConfig(t, "RedactMessageLogs = \"off\"\n[slack]\n")
 	s.logSlackUnmarshallingError(logger, &slack.UnmarshallingErrorEvent{
 		ErrorObj: slack.NewUnmappedError(secretErr, "foo", raw),
 	})

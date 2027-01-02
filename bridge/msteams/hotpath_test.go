@@ -3388,7 +3388,7 @@ func TestMSTeamsRedactMessageLogs(t *testing.T) {
 	t.Cleanup(func() { logger = prevLogger })
 
 	m := &MSTeams{
-		cfg: loadTestMSTeamsConfigWithTOML(t, "RedactMessageLogs = true\n"),
+		cfg: loadTestMSTeamsConfigWithTOML(t, "RedactMessageLogs = \"content\"\n"),
 	}
 
 	m.handleDisconnected(errors.New(sampleErr))
@@ -3397,7 +3397,7 @@ func TestMSTeamsRedactMessageLogs(t *testing.T) {
 
 	logBuf.Reset()
 
-	m.cfg = loadTestMSTeamsConfigWithTOML(t, "RedactMessageLogs = false\n")
+	m.cfg = loadTestMSTeamsConfigWithTOML(t, "RedactMessageLogs = \"off\"\n")
 	m.handleDisconnected(errors.New(sampleErr))
 	assert.Contains(t, logBuf.String(), sampleErr)
 }

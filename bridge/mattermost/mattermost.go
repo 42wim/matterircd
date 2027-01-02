@@ -33,6 +33,8 @@ const (
 	postTypeCustomMatterpoll = "custom_matterpoll"
 )
 
+var _ bridge.RedactLogSetter = (*matterclient.Client)(nil)
+
 type lastSentEntry struct {
 	postID  string
 	summary string
@@ -981,8 +983,9 @@ func New(ctx context.Context, cfg *config.Config, cred bridge.Credentials, event
 	}
 
 	// Register hook to update live on reloads. The hook keeps this client alive for as
-	// long as it is registered, so Logout has to remove it again.
-	m.unregisterReloadHook = cfg.RegisterReloadHook(func(newRC *config.RuntimeConfig) {
+	// long as it is registered, so Logout has to remove it again. Reconcile cfg.Current()
+	// immediately under a shared lock in case a live reload occurred during loginToMattermost.
+	m.unregisterReloadHook = bridge.RegisterAndReconcileReloadHook(cfg, func(newRC *config.RuntimeConfig) {
 		applyMattermostRuntimeConfigWithState(ourlog, mc, &m.logState, newRC)
 	})
 
@@ -6257,7 +6260,7 @@ func getServerVersion(ctx context.Context, cfg *config.Config, cred bridge.Crede
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, proto+"://"+cred.Server, nil)
 	if err != nil {
-		logger.Errorf("Failed to get mattermost version: %s", config.RedactLogError(rc.RedactMessageLogs, err))
+		logger.Errorf("Failed to get mattermost version: %s", config.RedactLogError(rc.EffectiveRedactMessageLogs().Enabled(), err))
 		return ""
 	}
 
@@ -6284,7 +6287,7 @@ func getServerVersion(ctx context.Context, cfg *config.Config, cred bridge.Crede
 
 	resp, err := client.Do(req)
 	if err != nil {
-		logger.Errorf("Failed to get mattermost version: %s", config.RedactLogError(rc.RedactMessageLogs, err))
+		logger.Errorf("Failed to get mattermost version: %s", config.RedactLogError(rc.EffectiveRedactMessageLogs().Enabled(), err))
 		return ""
 	}
 	defer resp.Body.Close()

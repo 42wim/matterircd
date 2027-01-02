@@ -100,7 +100,7 @@ func TestRedactOutboundWireMessages(t *testing.T) {
 		protocol: serviceMattermost,
 		channels: []*bridge.ChannelInfo{{ID: "ch-1", Name: "secret-proj"}},
 	}
-	u, rc := newRecordingTestUserBridge(t, "debug = true\ntrace = true\nRedactMessageLogs = true\nServerTime = true\n", br)
+	u, rc := newRecordingTestUserBridge(t, "debug = true\ntrace = true\nRedactMessageLogs = \"content\"\nServerTime = true\n", br)
 	u.setBridgeLocked(br)
 
 	logBuf := setupTraceLogBuffer(t)
@@ -821,11 +821,11 @@ func TestRedactOutboundWireMessages(t *testing.T) {
 }
 
 func TestRedactInboundWireMessages(t *testing.T) {
-	uNoRedact, _ := newRecordingTestUserBridge(t, "debug = true\nRedactMessageLogs = false\n", &replayTestBridge{protocol: serviceMattermost})
+	uNoRedact, _ := newRecordingTestUserBridge(t, "debug = true\nRedactMessageLogs = \"off\"\n", &replayTestBridge{protocol: serviceMattermost})
 	uNoRedact.setBridgeLocked(nil)
 	uNoRedact.createLoginServices()
 
-	uRedact, _ := newRecordingTestUserBridge(t, "debug = true\nRedactMessageLogs = true\n", &replayTestBridge{protocol: serviceMattermost})
+	uRedact, _ := newRecordingTestUserBridge(t, "debug = true\nRedactMessageLogs = \"content\"\n", &replayTestBridge{protocol: serviceMattermost})
 	uRedact.setBridgeLocked(nil)
 	uRedact.createLoginServices()
 
@@ -1156,7 +1156,7 @@ func TestRedactInboundDecodeRunCommandAndCoreLogs(t *testing.T) {
 
 	cfgPath := filepath.Join(t.TempDir(), "matterircd.toml")
 
-	err := os.WriteFile(cfgPath, []byte("debug = true\ntrace = true\nRedactMessageLogs = true\n[mattermost]\nHideReactions = true\n"), 0o600)
+	err := os.WriteFile(cfgPath, []byte("debug = true\ntrace = true\nRedactMessageLogs = \"content\"\n[mattermost]\nHideReactions = true\n"), 0o600)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1419,7 +1419,7 @@ func TestRedactInboundDecodeRunCommandAndCoreLogs(t *testing.T) {
 	}
 
 	// 7. Live reload toggling RedactMessageLogs off restores verbatim debug logging immediately.
-	err = os.WriteFile(cfgPath, []byte("debug = true\ntrace = true\nRedactMessageLogs = false\n"), 0o600)
+	err = os.WriteFile(cfgPath, []byte("debug = true\ntrace = true\nRedactMessageLogs = \"off\"\n"), 0o600)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1463,7 +1463,7 @@ func TestRedactSyntheticSystemChannelNotice(t *testing.T) {
 			{ID: "ch-2", Name: "unjoined-ops"},
 		},
 	}
-	u, rc := newRecordingTestUserBridge(t, "debug = true\ntrace = true\nRedactMessageLogs = true\nServerTime = true\n[slack]\nJoinExclude = [\"ch-2\"]\n", br)
+	u, rc := newRecordingTestUserBridge(t, "debug = true\ntrace = true\nRedactMessageLogs = \"content\"\nServerTime = true\n[slack]\nJoinExclude = [\"ch-2\"]\n", br)
 	u.setBridgeLocked(br)
 	u.createService(systemUser, "System Service")
 
@@ -1518,7 +1518,7 @@ func TestRedactBannerChangeEventOutboundNotice(t *testing.T) {
 	for _, proto := range []string{serviceMattermost, serviceMatrix} {
 		t.Run(proto, func(t *testing.T) {
 			br := &replayTestBridge{protocol: proto}
-			u, rc := newRecordingTestUserBridge(t, "debug = true\ntrace = true\nRedactMessageLogs = true\n", br)
+			u, rc := newRecordingTestUserBridge(t, "debug = true\ntrace = true\nRedactMessageLogs = \"content\"\n", br)
 			u.setBridgeLocked(br)
 			u.createLoginServices()
 
@@ -1539,7 +1539,7 @@ func TestRedactBannerChangeEventOutboundNotice(t *testing.T) {
 
 	t.Run("async writeLoop preserves wire order, trims empty banner, and skips log on stopped writer", func(t *testing.T) {
 		br := &replayTestBridge{protocol: serviceMattermost}
-		u, rc := newRecordingTestUserBridge(t, "debug = true\nRedactMessageLogs = true\n", br)
+		u, rc := newRecordingTestUserBridge(t, "debug = true\nRedactMessageLogs = \"content\"\n", br)
 		u.setBridgeLocked(br)
 		u.startWriteLoop()
 
@@ -1585,7 +1585,7 @@ func TestRedactBannerChangeEventOutboundNotice(t *testing.T) {
 
 func TestRedactServiceBotNickCollisionWithRemoteUser(t *testing.T) {
 	br := &replayTestBridge{protocol: serviceSlack}
-	u, _ := newRecordingTestUserBridge(t, "debug = true\nRedactMessageLogs = true\n", br)
+	u, _ := newRecordingTestUserBridge(t, "debug = true\nRedactMessageLogs = \"content\"\n", br)
 	u.setBridgeLocked(br)
 	u.createLoginServices()
 	u.pruneInactiveServices(serviceSlack)
@@ -1629,7 +1629,7 @@ func TestRedactServiceBotNickCollisionWithRemoteUser(t *testing.T) {
 func TestRedactConcurrentReloadAndEncodeDecode(t *testing.T) {
 	cfgPath := filepath.Join(t.TempDir(), "matterircd.toml")
 
-	err := os.WriteFile(cfgPath, []byte("debug = true\nRedactMessageLogs = true\n"), 0o600)
+	err := os.WriteFile(cfgPath, []byte("debug = true\nRedactMessageLogs = \"content\"\n"), 0o600)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1656,9 +1656,9 @@ func TestRedactConcurrentReloadAndEncodeDecode(t *testing.T) {
 		defer wg.Done()
 
 		for i := range 20 {
-			content := "debug = true\nRedactMessageLogs = true\n"
+			content := "debug = true\nRedactMessageLogs = \"content\"\n"
 			if i%2 == 1 {
-				content = "debug = true\nRedactMessageLogs = false\n"
+				content = "debug = true\nRedactMessageLogs = \"off\"\n"
 			}
 
 			_ = os.WriteFile(cfgPath, []byte(content), 0o600)
@@ -1699,7 +1699,7 @@ func TestRedactOutboundRespectsLogExcludeSkipLog(t *testing.T) {
 		protocol: serviceMattermost,
 		channels: []*bridge.ChannelInfo{{ID: "ch-bot", Name: "noisy-bot"}},
 	}
-	u, rc := newRecordingTestUserBridge(t, "debug = true\nRedactMessageLogs = true\n[mattermost]\nLogExcludeChannels = [\"#noisy-bot\"]\n", br)
+	u, rc := newRecordingTestUserBridge(t, "debug = true\nRedactMessageLogs = \"content\"\n[mattermost]\nLogExcludeChannels = [\"#noisy-bot\"]\n", br)
 	u.setBridgeLocked(br)
 
 	ch := u.Srv.ChannelWithName("ch-bot", "#noisy-bot")
@@ -1708,7 +1708,7 @@ func TestRedactOutboundRespectsLogExcludeSkipLog(t *testing.T) {
 
 	logBuf := setupTraceLogBuffer(t)
 
-	// Excluded channel suppresses log lines completely (even with RedactMessageLogs=true).
+	// Excluded channel suppresses log lines completely (even with RedactMessageLogs="content").
 	u.handleChannelMessageEvent(br, 0, &bridge.ChannelMessageEvent{
 		ChannelID:   "ch-bot",
 		ChannelType: "O",
@@ -1724,7 +1724,7 @@ func TestRedactOutboundRespectsLogExcludeSkipLog(t *testing.T) {
 func TestRedactRunDecodedCommandLiveEnableAndMalformed(t *testing.T) {
 	cfgPath := filepath.Join(t.TempDir(), "matterircd.toml")
 
-	err := os.WriteFile(cfgPath, []byte("debug = true\ntrace = true\nRedactMessageLogs = false\n"), 0o600)
+	err := os.WriteFile(cfgPath, []byte("debug = true\ntrace = true\nRedactMessageLogs = \"off\"\n"), 0o600)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1739,7 +1739,7 @@ func TestRedactRunDecodedCommandLiveEnableAndMalformed(t *testing.T) {
 	enableRedaction := func(t *testing.T) {
 		t.Helper()
 
-		writeErr := os.WriteFile(cfgPath, []byte("debug = true\ntrace = true\nRedactMessageLogs = true\n"), 0o600)
+		writeErr := os.WriteFile(cfgPath, []byte("debug = true\ntrace = true\nRedactMessageLogs = \"content\"\n"), 0o600)
 		if writeErr != nil {
 			t.Fatal(writeErr)
 		}
@@ -1753,7 +1753,7 @@ func TestRedactRunDecodedCommandLiveEnableAndMalformed(t *testing.T) {
 	disableRedaction := func(t *testing.T) {
 		t.Helper()
 
-		writeErr := os.WriteFile(cfgPath, []byte("debug = true\ntrace = true\nRedactMessageLogs = false\n"), 0o600)
+		writeErr := os.WriteFile(cfgPath, []byte("debug = true\ntrace = true\nRedactMessageLogs = \"off\"\n"), 0o600)
 		if writeErr != nil {
 			t.Fatal(writeErr)
 		}
@@ -1960,7 +1960,7 @@ func TestRedactCTCPPingArgsAndGhostSpoofNotices(t *testing.T) {
 		protocol: serviceSlack,
 		channels: []*bridge.ChannelInfo{{ID: "ch-1", Name: "secret-proj"}},
 	}
-	u, rc := newRecordingTestUserBridge(t, "debug = true\ntrace = true\nRedactMessageLogs = true\n", br)
+	u, rc := newRecordingTestUserBridge(t, "debug = true\ntrace = true\nRedactMessageLogs = \"content\"\n", br)
 	u.setBridgeLocked(br)
 	u.createLoginServices()
 	u.pruneInactiveServices(serviceSlack)
@@ -2064,7 +2064,7 @@ func TestRedactCTCPPingArgsAndGhostSpoofNotices(t *testing.T) {
 	assert.NotContains(t, logBuf.String(), "[redacted")
 
 	// 3. parseCTCP: client-supplied CTCP PING argument is redacted in logs while wire reply stays intact.
-	uClean, rcClean := newRecordingTestUserBridge(t, "debug = true\ntrace = true\nRedactMessageLogs = true\n", br)
+	uClean, rcClean := newRecordingTestUserBridge(t, "debug = true\ntrace = true\nRedactMessageLogs = \"content\"\n", br)
 	uClean.setBridgeLocked(br)
 	uClean.createLoginServices()
 
@@ -2092,7 +2092,7 @@ func TestRedactCTCPPingArgsAndGhostSpoofNotices(t *testing.T) {
 
 func TestRedactErrorBearingServerNotices(t *testing.T) {
 	br := &replayTestBridge{protocol: serviceRocketChat}
-	u, rc := newRecordingTestUserBridge(t, "debug = true\ntrace = true\nRedactMessageLogs = true\n[rocketchat]\nDisconnectNoticeGrace = \"0s\"\n", br)
+	u, rc := newRecordingTestUserBridge(t, "debug = true\ntrace = true\nRedactMessageLogs = \"content\"\n[rocketchat]\nDisconnectNoticeGrace = \"0s\"\n", br)
 	u.setBridgeLocked(br)
 	u.createLoginServices()
 	u.connState.Store(connStateConnected)
@@ -2131,7 +2131,7 @@ func TestRedactErrorBearingServerNotices(t *testing.T) {
 	assert.NotContains(t, logged, "secret.internal")
 
 	// 2b. When uptime is zero, backend reason ending in "; up 5m" is still redacted in full.
-	uZeroUp, rcZeroUp := newRecordingTestUserBridge(t, "debug = true\nRedactMessageLogs = true\n[rocketchat]\nDisconnectNoticeGrace = \"0s\"\n", br)
+	uZeroUp, rcZeroUp := newRecordingTestUserBridge(t, "debug = true\nRedactMessageLogs = \"content\"\n[rocketchat]\nDisconnectNoticeGrace = \"0s\"\n", br)
 	uZeroUp.setBridgeLocked(br)
 	uZeroUp.connState.Store(connStateConnected)
 
@@ -2160,7 +2160,7 @@ func TestRedactErrorBearingServerNotices(t *testing.T) {
 	assert.NotContains(t, logged, "key=xyz")
 
 	// 4. Deferred disconnect debug log also redacts reason when DisconnectNoticeGrace > 0.
-	uGrace, _ := newRecordingTestUserBridge(t, "debug = true\nRedactMessageLogs = true\n[rocketchat]\nDisconnectNoticeGrace = \"30s\"\n", br)
+	uGrace, _ := newRecordingTestUserBridge(t, "debug = true\nRedactMessageLogs = \"content\"\n[rocketchat]\nDisconnectNoticeGrace = \"30s\"\n", br)
 	uGrace.setBridgeLocked(br)
 	uGrace.connState.Store(connStateConnected)
 	t.Cleanup(uGrace.cancelDisconnectTimer)
@@ -2178,7 +2178,7 @@ func TestRedactErrorBearingServerNotices(t *testing.T) {
 		pingErr:          errors.New(`mautrix HTTP 500: {"err":"secret-whoami-body"}`),
 		joinErr:          errors.New(`HTTP 403: {"secret":"join-denied-body"}`),
 	}
-	uErr, _ := newRecordingTestUserBridge(t, "debug = true\ntrace = true\nRedactMessageLogs = true\n", &errBr.replayTestBridge)
+	uErr, _ := newRecordingTestUserBridge(t, "debug = true\ntrace = true\nRedactMessageLogs = \"content\"\n", &errBr.replayTestBridge)
 	uErr.setBridgeLocked(errBr)
 	uErr.createLoginServices()
 
@@ -2249,11 +2249,11 @@ func BenchmarkRedactionHotPaths(b *testing.B) {
 	b.Cleanup(func() { SetLogger(prevLogger) })
 
 	for _, redact := range []bool{false, true} {
-		toml := "RedactMessageLogs = false\n"
+		toml := "RedactMessageLogs = \"off\"\n"
 		redactLabel := "redact_off"
 
 		if redact {
-			toml = "RedactMessageLogs = true\n"
+			toml = "RedactMessageLogs = \"content\"\n"
 			redactLabel = "redact_on"
 		}
 

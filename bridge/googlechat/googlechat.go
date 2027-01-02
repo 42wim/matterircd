@@ -40,7 +40,10 @@ const (
 	eventUserUpdated          = "user_updated"
 )
 
-var errPostNotInChannel = errors.New("post does not belong to channel")
+var (
+	_                   bridge.RedactLogSetter = (*googlechatclient.Client)(nil)
+	errPostNotInChannel                        = errors.New("post does not belong to channel")
+)
 
 // CachedPost stores parent summary context matching bridge/mattermost.CachedPost.
 type CachedPost struct {

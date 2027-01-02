@@ -28,6 +28,8 @@ const (
 	msgMetaCacheSize     = 4096
 )
 
+var _ bridge.RedactLogSetter = (*signalclient.Client)(nil)
+
 // ErrNotCompiled is exported for build parity with signal_stub.go.
 var ErrNotCompiled = signalclient.ErrNotCompiled
 
