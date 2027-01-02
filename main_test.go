@@ -1323,3 +1323,24 @@ func TestSetupMediaReloadHookUpdatesRedactMessageLogs(t *testing.T) {
 	assert.Contains(t, logBuf.String(), sampleFile)
 	assert.Contains(t, logBuf.String(), sampleErr)
 }
+
+func TestRedactRemoteAddrForLog(t *testing.T) {
+	v4 := &net.TCPAddr{IP: net.ParseIP("203.0.113.10"), Port: 41234}
+	v6 := &net.TCPAddr{IP: net.ParseIP("2001:db8::1"), Port: 54321}
+	unixAddr := &net.UnixAddr{Name: "/run/matterircd.sock", Net: "unix"}
+
+	assert.Equal(t, "<nil>", redactRemoteAddrForLog(config.RedactLogAll, nil))
+	assert.Equal(t, "203.0.113.10:41234", redactRemoteAddrForLog(config.RedactLogOff, v4))
+	assert.Equal(t, "203.0.113.10:41234", redactRemoteAddrForLog(config.RedactLogUsers, v4))
+
+	v4Redacted := redactRemoteAddrForLog(config.RedactLogAll, v4)
+	assert.Equal(t, "["+config.RedactLogHost(config.RedactLogAll, "203.0.113.10")+"]:41234", v4Redacted)
+	assert.NotContains(t, v4Redacted, "203.0.113.10")
+
+	v6Redacted := redactRemoteAddrForLog(config.RedactLogAll, v6)
+	assert.Equal(t, "["+config.RedactLogHost(config.RedactLogAll, "2001:db8::1")+"]:54321", v6Redacted)
+	assert.NotContains(t, v6Redacted, "2001:db8")
+
+	unixRedacted := redactRemoteAddrForLog(config.RedactLogAll, unixAddr)
+	assert.Equal(t, config.RedactLogHost(config.RedactLogAll, "/run/matterircd.sock"), unixRedacted)
+}

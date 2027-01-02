@@ -117,4 +117,44 @@ func TestInitAIVertexLogsResolvedDefaultLocation(t *testing.T) {
 	logs := buf.String()
 	assert.Contains(t, logs, "project: demo-project-123")
 	assert.Contains(t, logs, "region: global")
+
+	// With RedactMessageLogs="all", initAI pseudonymizes custom URL hosts and Vertex project IDs.
+	prevCfg := cfg
+
+	t.Cleanup(func() { cfg = prevCfg })
+
+	cfgPath := filepath.Join(t.TempDir(), "matterircd.toml")
+
+	err = os.WriteFile(cfgPath, []byte("RedactMessageLogs = \"all\"\n"), 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	testCfg, err := config.Load(cfgPath, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	testCfg.Close()
+
+	cfg = testCfg
+
+	buf.Reset()
+	initAI(logrus.NewEntry(l), config.AIConfig{
+		Enabled:            true,
+		Provider:           "gemini",
+		ServiceAccountFile: saPath,
+	})
+	assert.Contains(t, buf.String(), "project: "+config.RedactLogTeam(config.RedactLogAll, "demo-project-123"))
+	assert.NotContains(t, buf.String(), "demo-project-123")
+
+	buf.Reset()
+	initAI(logrus.NewEntry(l), config.AIConfig{
+		Enabled:  true,
+		Provider: "openai",
+		Token:    "tok",
+		URL:      "https://private-llm.corp.example/v1",
+	})
+	assert.Contains(t, buf.String(), "url: https://"+config.RedactLogHost(config.RedactLogAll, "private-llm.corp.example")+"/v1")
+	assert.NotContains(t, buf.String(), "private-llm.corp.example")
 }

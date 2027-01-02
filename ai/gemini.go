@@ -1057,7 +1057,7 @@ func (c *GeminiClient) getAvailableModels(ctx context.Context, forceRefresh bool
 	if err != nil {
 		if ctx.Err() == nil {
 			geminiModelsCache.markRefreshAttempt(cacheKey)
-			logWarnf("Unable to list Gemini models: %v", err)
+			logWarnf("Unable to list Gemini models: %v", redactAILogError(err))
 		}
 
 		return cached, false

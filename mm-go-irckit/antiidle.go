@@ -204,7 +204,7 @@ func (u *User) antiIdleStep(ctx context.Context, br bridge.Bridger, interval tim
 
 	if err != nil {
 		if ctx.Err() == nil {
-			logger.Debugf("anti-idle refresh failed: %v", err)
+			logger.Debugf("anti-idle refresh failed: %v", u.redactErrForLog(err))
 		}
 
 		return interval

@@ -1394,7 +1394,7 @@ func (u *User) encodeLinesWithSkip(base irc.Message, text string, isAction, skip
 func (u *User) setWriteDeadline() {
 	err := u.SetWriteDeadline(time.Now().Add(writeTimeout))
 	if err != nil {
-		logger.Warnf("failed to set write deadline for %s: %v", u.getNick(), err)
+		logger.Warnf("failed to set write deadline for %s: %v", u.redactLogUserNick(u.redactLogLevel(), u.getNick()), u.redactErrForLog(err))
 	}
 }
 
@@ -1654,20 +1654,42 @@ func (u *User) logOutboundMessage(msg *irc.Message, skipLog bool) {
 	u.logOutboundMessageOpts(msg, skipLog, outboundLogOpts{})
 }
 
+func isTraceOnlyOutboundCmd(cmd string) bool {
+	switch cmd {
+	case irc.PONG, irc.TOPIC, irc.RPL_ENDOFBANLIST, irc.RPL_NAMREPLY, irc.RPL_WHOREPLY:
+		return true
+	default:
+		return strings.Contains(strings.ToLower(cmd), "+typing=")
+	}
+}
+
 func (u *User) logOutboundMessageOpts(msg *irc.Message, skipLog bool, opts outboundLogOpts) {
 	// msg.String() and isSensitiveServiceMsg() allocate, skip them when nobody reads the log.
 	if skipLog || !logger.Logger.IsLevelEnabled(logrus.DebugLevel) {
 		return
 	}
 
+	traceOnly := isTraceOnlyOutboundCmd(msg.Command)
+	if traceOnly && !logger.Logger.IsLevelEnabled(logrus.TraceLevel) {
+		return
+	}
+
+	level := u.redactLogLevel()
+
 	if isSensitiveServiceMsg(msg) {
-		logger.Debugf("-> %s %s %s", msg.Command, msg.Name, "[credentials redacted]")
+		senderName := msg.Name
+		if level.RedactUsers() && !u.isSafeLogPrefixOrigin(msg.Name, msg.User, msg.Host) {
+			senderName = u.redactLogUserNick(level, msg.Name)
+		}
+
+		logger.Debugf("-> %s %s %s", msg.Command, senderName, "[credentials redacted]")
+
 		return
 	}
 
 	logMsg := msg
 
-	if u.redactMessageLogs() {
+	if level.Enabled() {
 		switch {
 		case opts.redactedTrailing != "":
 			logMsg = copyWithRedactedTrailing(msg, opts.redactedTrailing)
@@ -1676,19 +1698,16 @@ func (u *User) logOutboundMessageOpts(msg *irc.Message, skipLog bool, opts outbo
 		default:
 			logMsg = u.redactOutboundMsgForLog(msg)
 		}
+
+		if level.RedactUsers() {
+			logMsg = u.redactOutboundIdentitiesForLog(logMsg, level)
+		}
 	}
 
-	switch msg.Command {
-	case irc.PONG, irc.TOPIC:
+	if traceOnly {
 		logger.Tracef("-> %q", logMsg.String())
-	case irc.RPL_ENDOFBANLIST, irc.RPL_NAMREPLY, irc.RPL_WHOREPLY:
-		logger.Tracef("-> %q", logMsg.String())
-	default:
-		if strings.Contains(strings.ToLower(msg.Command), "+typing=") {
-			logger.Tracef("-> %q", logMsg.String())
-		} else {
-			logger.Debugf("-> %q", logMsg.String())
-		}
+	} else {
+		logger.Debugf("-> %q", logMsg.String())
 	}
 }
 
@@ -1836,7 +1855,7 @@ func (u *User) Decode() {
 			case <-drainC:
 				drainTimedOut = true
 
-				logger.Warnf("timed out flushing decode buffer for %s", u.getNick())
+				logger.Warnf("timed out flushing decode buffer for %s", u.redactLogUserNick(u.redactLogLevel(), u.getNick()))
 
 				return false
 			}
@@ -1912,7 +1931,7 @@ func (u *User) Decode() {
 						bufferedMsg = nil
 					}
 
-					logger.Tracef("decode buffer goroutine exiting for %s", u.getNick())
+					logger.Tracef("decode buffer goroutine exiting for %s", u.redactLogUserNick(u.redactLogLevel(), u.getNick()))
 
 					return
 				}
@@ -2046,7 +2065,7 @@ func (u *User) Decode() {
 		case <-ctxDone:
 			return false
 		case <-enqueueTimer.C:
-			logger.Warnf("timed out enqueueing decode buffer for %s", u.getNick())
+			logger.Warnf("timed out enqueueing decode buffer for %s", u.redactLogUserNick(u.redactLogLevel(), u.getNick()))
 
 			return false
 		}
@@ -2086,7 +2105,7 @@ decodeLoop:
 					logMsg = u.redactIncomingMsgForLog(msg)
 				}
 
-				logger.Errorf("msg: %v err: %v", logMsg, err)
+				logger.Errorf("msg: %v err: %v", logMsg, u.redactErrForLog(err))
 			}
 
 			break
@@ -2096,15 +2115,23 @@ decodeLoop:
 			continue
 		}
 
-		// Don't spend time formatting every incoming message when nobody reads the log.
-		dmsg := ""
-		if logger.Logger.IsLevelEnabled(logrus.DebugLevel) {
-			dmsg = u.incomingLogLineFor(msg)
-		}
-
 		// PRIVMSG can be buffered. QUIT and PART go through the buffer as well, so that what is
 		// held in it is sent before them (and not canceled by them).
 		command, _ := unwrapIncomingCommand(msg)
+
+		// Don't spend time formatting every incoming message when nobody reads the log.
+		dmsg := ""
+
+		switch command {
+		case irc.PING, irc.MODE:
+			if logger.Logger.IsLevelEnabled(logrus.TraceLevel) {
+				dmsg = u.incomingLogLineFor(msg)
+			}
+		default:
+			if logger.Logger.IsLevelEnabled(logrus.DebugLevel) {
+				dmsg = u.incomingLogLineFor(msg)
+			}
+		}
 
 		switch command {
 		case irc.PRIVMSG, irc.QUIT, irc.PART:

@@ -252,13 +252,41 @@ func GetModel(provider, fallbackModel string, models map[string]string) string {
 }
 
 var (
-	logger    atomic.Pointer[logrus.Entry]
-	userAgent atomic.Pointer[string]
+	logger            atomic.Pointer[logrus.Entry]
+	userAgent         atomic.Pointer[string]
+	redactMessageLogs atomic.Bool
 )
 
 // SetLogger sets the logger for the ai package.
 func SetLogger(l *logrus.Entry) {
 	logger.Store(l)
+}
+
+// SetRedactMessageLogs enables or disables error payload redaction in ai logs.
+func SetRedactMessageLogs(enabled bool) {
+	redactMessageLogs.Store(enabled)
+}
+
+type redactedAIBytesError int
+
+func (e redactedAIBytesError) Error() string {
+	n := max(int(e), 0)
+
+	var buf [32]byte
+
+	b := append(buf[:0], "[redacted, "...)
+	b = strconv.AppendInt(b, int64(n), 10)
+	b = append(b, "B]"...)
+
+	return string(b)
+}
+
+func redactAILogError(err error) error {
+	if err == nil || !redactMessageLogs.Load() {
+		return err
+	}
+
+	return redactedAIBytesError(len(err.Error()))
 }
 
 // SetUserAgent sets the User-Agent header sent on outbound AI HTTP requests.
@@ -577,7 +605,7 @@ func computeRetryDelay(ctx context.Context, name string, err error, current, max
 		}
 
 		logWarnf("Network error on %s (resp is nil, err: %v), backing off: %s (attempt %d/%d)",
-			name, sanitizeTransportError(err), sleepDuration, current+1, maxLimit)
+			name, redactAILogError(sanitizeTransportError(err)), sleepDuration, current+1, maxLimit)
 
 		return sleepDuration, true, nil
 	}

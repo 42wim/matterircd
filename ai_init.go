@@ -22,6 +22,36 @@ func setAIUserAgent(ua string) {
 	ai.SetUserAgent(ua)
 }
 
+func setAIRedactMessageLogs(enabled bool) {
+	ai.SetRedactMessageLogs(enabled)
+}
+
+func redactAIInitURL(level config.RedactLogLevel, rawURL string) string {
+	sanitized := ai.SanitizeURL(rawURL)
+	if !level.RedactChannels() || sanitized == "" {
+		return sanitized
+	}
+
+	scheme, rest, ok := strings.Cut(sanitized, "://")
+	if !ok || rest == "" {
+		return config.RedactLogHost(level, sanitized)
+	}
+
+	authority := rest
+	tail := ""
+
+	if idx := strings.IndexAny(rest, "/?#"); idx >= 0 {
+		authority = rest[:idx]
+		tail = rest[idx:]
+	}
+
+	if authority == "" {
+		return sanitized
+	}
+
+	return scheme + "://" + config.RedactLogHost(level, authority) + tail
+}
+
 func initAI(l *logrus.Entry, aiCfg config.AIConfig) {
 	if l == nil {
 		return
@@ -66,12 +96,12 @@ func initClaudeAI(l *logrus.Entry, aiCfg config.AIConfig, provider, model, token
 
 	client, err := ai.NewClaudeClient(token, aiCfg.GetBaseURL(provider), model)
 	if err != nil {
-		l.Errorf("AI summarization setup error: %v", err)
+		l.Errorf("AI summarization setup error: %v", config.RedactLogError(cfg.RedactMessageLogsEnabled(), err))
 
 		return
 	}
 
-	l.Infof("AI summarization enabled (default provider: %s, model: %s, url: %s)", provider, model, ai.SanitizeURL(client.BaseURL()))
+	l.Infof("AI summarization enabled (default provider: %s, model: %s, url: %s)", provider, model, redactAIInitURL(cfg.RedactMessageLogsLevel(), client.BaseURL()))
 }
 
 func initCopilotAI(l *logrus.Entry, provider, model, token string) {
@@ -83,7 +113,7 @@ func initCopilotAI(l *logrus.Entry, provider, model, token string) {
 
 	_, err := ai.NewCopilotClient(token, model)
 	if err != nil {
-		l.Errorf("AI summarization setup error: %v", err)
+		l.Errorf("AI summarization setup error: %v", config.RedactLogError(cfg.RedactMessageLogsEnabled(), err))
 
 		return
 	}
@@ -100,12 +130,12 @@ func initOpenRouterAI(l *logrus.Entry, aiCfg config.AIConfig, provider, model, t
 
 	client, err := ai.NewOpenRouterClient(token, aiCfg.GetBaseURL(provider), model)
 	if err != nil {
-		l.Errorf("AI summarization setup error: %v", err)
+		l.Errorf("AI summarization setup error: %v", config.RedactLogError(cfg.RedactMessageLogsEnabled(), err))
 
 		return
 	}
 
-	l.Infof("AI summarization enabled (default provider: %s, model: %s, url: %s)", provider, model, ai.SanitizeURL(client.BaseURL()))
+	l.Infof("AI summarization enabled (default provider: %s, model: %s, url: %s)", provider, model, redactAIInitURL(cfg.RedactMessageLogsLevel(), client.BaseURL()))
 }
 
 func initOpenAIAI(l *logrus.Entry, aiCfg config.AIConfig, provider, model, token string) {
@@ -124,12 +154,12 @@ func initOpenAIAI(l *logrus.Entry, aiCfg config.AIConfig, provider, model, token
 
 	client, err := ai.NewOpenAIClient(token, baseURL, model)
 	if err != nil {
-		l.Errorf("AI summarization setup error: %v", err)
+		l.Errorf("AI summarization setup error: %v", config.RedactLogError(cfg.RedactMessageLogsEnabled(), err))
 
 		return
 	}
 
-	l.Infof("AI summarization enabled (default provider: %s, model: %s, url: %s)", provider, model, ai.SanitizeURL(client.BaseURL()))
+	l.Infof("AI summarization enabled (default provider: %s, model: %s, url: %s)", provider, model, redactAIInitURL(cfg.RedactMessageLogsLevel(), client.BaseURL()))
 }
 
 func initGeminiAI(l *logrus.Entry, aiCfg config.AIConfig, provider, model, token string) {
@@ -145,14 +175,14 @@ func initGeminiAI(l *logrus.Entry, aiCfg config.AIConfig, provider, model, token
 
 		client, err := ai.NewGeminiClient(ctx, aiCfg.ServiceAccountFile, aiCfg.Project, aiCfg.Location, model)
 		if err != nil {
-			l.Errorf("AI summarization setup error: %v", err)
+			l.Errorf("AI summarization setup error: %v", config.RedactLogError(cfg.RedactMessageLogsEnabled(), err))
 
 			return
 		}
 
 		l.Infof(
 			"AI summarization enabled (default provider: %s, model: %s, project: %s, region: %s)",
-			provider, model, client.Project(), client.Location(),
+			provider, model, config.RedactLogTeam(cfg.RedactMessageLogsLevel(), client.Project()), client.Location(),
 		)
 
 		return
@@ -160,13 +190,13 @@ func initGeminiAI(l *logrus.Entry, aiCfg config.AIConfig, provider, model, token
 
 	client, err := ai.NewGeminiAPIKeyClient(token, aiCfg.GetBaseURL(provider), model)
 	if err != nil {
-		l.Errorf("AI summarization setup error: %v", err)
+		l.Errorf("AI summarization setup error: %v", config.RedactLogError(cfg.RedactMessageLogsEnabled(), err))
 
 		return
 	}
 
 	l.Infof(
 		"AI summarization enabled (default provider: %s, model: %s, url: %s)",
-		provider, model, ai.SanitizeURL(client.BaseURL()),
+		provider, model, redactAIInitURL(cfg.RedactMessageLogsLevel(), client.BaseURL()),
 	)
 }

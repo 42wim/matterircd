@@ -17,6 +17,7 @@ import (
 	"github.com/42wim/matterircd/bridge/whatsapp"
 	"github.com/42wim/matterircd/config"
 	"github.com/42wim/matterircd/utils"
+	"github.com/sirupsen/logrus"
 	"github.com/sorcix/irc"
 )
 
@@ -147,7 +148,7 @@ func reportMatrixEncryptionState(ctx context.Context, u *User, toUser *User, br 
 
 		switch {
 		case err != nil:
-			logger.Warnf("could not determine the verification state of this session: %v", err)
+			logger.Warnf("could not determine the verification state of this session: %v", u.redactErrForLog(err))
 
 			state = "could not determine if this session is verified"
 		case verified:
@@ -829,9 +830,13 @@ func login(u *User, toUser *User, args []string, service string) {
 		cred.Server = teamOrServer
 	}
 
-	logger.Tracef("args_len: %d", len(args))
-	logger.Tracef("team: %s", cred.Team)
-	logger.Tracef("server: %s", cred.Server)
+	if logger.Logger.IsLevelEnabled(logrus.TraceLevel) {
+		logger.Tracef("args_len: %d", len(args))
+
+		level := u.redactLogLevel()
+		logger.Tracef("team: %s", config.RedactLogTeam(level, cred.Team))
+		logger.Tracef("server: %s", u.redactLogHost(level, cred.Server))
+	}
 
 	if cred.MFAToken != "" {
 		logger.Debug("found MFAToken")

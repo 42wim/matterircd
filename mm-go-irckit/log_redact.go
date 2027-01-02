@@ -27,13 +27,7 @@ const (
 var sessionDurationRe = regexp.MustCompile(`^(?:<1ms|\d+ms|\d+\.\d{2}s|\d+s|\d+m(?:\d+s)?|\d+h(?:\d+m)?|\d+d(?:\d+h)?(?:\d+m)?)$`)
 
 func (u *User) redactMessageLogs() bool {
-	if u == nil || u.userSession == nil || u.cfg == nil {
-		return false
-	}
-
-	rc := u.cfg.Current()
-
-	return rc.EffectiveRedactMessageLogs().Enabled()
+	return u.redactLogLevel().Enabled()
 }
 
 func isKnownBaseStatus(base string) bool {
@@ -231,22 +225,35 @@ func (u *User) redactErrForLog(err error) error {
 }
 
 func (u *User) redactJoinTargetForLog(target string) string {
-	if !u.redactMessageLogs() || !strings.ContainsAny(target, " \t") {
+	level := u.redactLogLevel()
+	if !level.Enabled() {
 		return target
 	}
 
-	return config.RedactLogPayload(target)
+	if strings.ContainsAny(target, " \t") {
+		return config.RedactLogPayload(target)
+	}
+
+	return redactLogChannel(level, target)
 }
 
 func (u *User) redactJoinTargetsForLog(targets []string) []string {
-	if !u.redactMessageLogs() || len(targets) == 0 {
+	level := u.redactLogLevel()
+	if !level.Enabled() || len(targets) == 0 {
 		return targets
 	}
 
 	var out []string
 
 	for i, target := range targets {
-		if !strings.ContainsAny(target, " \t") {
+		var redacted string
+		if strings.ContainsAny(target, " \t") {
+			redacted = config.RedactLogPayload(target)
+		} else {
+			redacted = redactLogChannel(level, target)
+		}
+
+		if redacted == target {
 			continue
 		}
 
@@ -254,7 +261,7 @@ func (u *User) redactJoinTargetsForLog(targets []string) []string {
 			out = append([]string(nil), targets...)
 		}
 
-		out[i] = config.RedactLogPayload(target)
+		out[i] = redacted
 	}
 
 	if out == nil {
@@ -393,7 +400,13 @@ func (u *User) isTrustedServerNoticeOrigin(msg *irc.Message, nick string) bool {
 	// Remote users with incomplete sender metadata (e.g. username-only
 	// Rocket.Chat senders) can also have empty ident and host, so verify
 	// against trusted local server identities instead of assuming empty
-	// user/host means server origin.
+	// user/host means server origin. Channel-targeted notices (such as
+	// channel rename banners) carry channel names/display names and are
+	// never trusted verbatim.
+	if len(msg.Params) > 0 && isChannelTarget(msg.Params[0]) {
+		return false
+	}
+
 	isGlobalTarget := len(msg.Params) > 0 && msg.Params[0] == "*"
 
 	if u != nil && u.Srv != nil && nick == u.Srv.Name() {
@@ -715,23 +728,53 @@ func (u *User) isActiveServiceBotTarget(target string) bool {
 }
 
 func (u *User) redactIncomingMsgForLog(msg *irc.Message) *irc.Message {
+	level := u.redactLogLevel()
+
 	if isSensitiveIncomingMsg(msg) {
-		return redactIncomingMsg(msg)
+		redacted := redactIncomingMsg(msg)
+		if level.RedactUsers() {
+			return u.redactOutboundPrefix(redacted, level)
+		}
+
+		return redacted
 	}
 
-	if !u.redactMessageLogs() {
+	if !level.Enabled() {
 		return msg
 	}
 
-	return redactInboundContentMsgWithServiceCheck(msg, u.isActiveServiceBotTarget)
+	redacted := redactInboundContentMsgWithServiceCheck(msg, u.isActiveServiceBotTarget)
+	if level.RedactUsers() {
+		return u.redactInboundIdentitiesForLog(redacted, level)
+	}
+
+	return redacted
 }
 
 func (u *User) incomingLogLineFor(msg *irc.Message) string {
-	if !u.redactMessageLogs() || isSensitiveIncomingMsg(msg) {
+	level := u.redactLogLevel()
+	if !level.Enabled() {
 		return incomingLogLine(msg)
 	}
 
+	if isSensitiveIncomingMsg(msg) {
+		if !level.RedactUsers() || msg == nil || msg.Prefix == nil {
+			return incomingLogLine(msg)
+		}
+
+		redacted := u.redactOutboundPrefix(redactIncomingMsg(msg), level)
+		if redacted == nil {
+			return "<- <nil>"
+		}
+
+		return "<- " + redacted.String()
+	}
+
 	redacted := redactInboundContentMsgWithServiceCheck(msg, u.isActiveServiceBotTarget)
+	if level.RedactUsers() {
+		redacted = u.redactInboundIdentitiesForLog(redacted, level)
+	}
+
 	if redacted == nil {
 		return "<- <nil>"
 	}
@@ -747,7 +790,20 @@ func senderLogLabel(u *bridge.UserInfo) string {
 	return cmp.Or(u.Nick, u.Username, u.User)
 }
 
-func formatRedactedChannelOrDMEvent(eventType string, data any) (string, bool) {
+func senderLogLabelForLevel(level config.RedactLogLevel, u *bridge.UserInfo) string {
+	label := senderLogLabel(u)
+	if !level.Enabled() || label == "" {
+		return label
+	}
+
+	if level.RedactUsers() {
+		return redactLogUser(level, label)
+	}
+
+	return redactLogID(level, label)
+}
+
+func formatRedactedChannelOrDMEvent(level config.RedactLogLevel, eventType string, data any) (string, bool) {
 	switch e := data.(type) {
 	case *bridge.ChannelMessageEvent:
 		if e == nil {
@@ -755,7 +811,7 @@ func formatRedactedChannelOrDMEvent(eventType string, data any) (string, bool) {
 		}
 
 		return fmt.Sprintf("type=%s channel=%s channelType=%s msgID=%s parentID=%s sender=%s event=%s text=%s files=%d",
-			eventType, e.ChannelID, e.ChannelType, e.MessageID, e.ParentID, senderLogLabel(e.Sender), e.Event, config.RedactLogPayload(e.Text), len(e.Files)), true
+			eventType, redactLogID(level, e.ChannelID), e.ChannelType, e.MessageID, e.ParentID, senderLogLabelForLevel(level, e.Sender), e.Event, config.RedactLogPayload(e.Text), len(e.Files)), true
 
 	case *bridge.DirectMessageEvent:
 		if e == nil {
@@ -763,7 +819,7 @@ func formatRedactedChannelOrDMEvent(eventType string, data any) (string, bool) {
 		}
 
 		return fmt.Sprintf("type=%s channel=%s msgID=%s parentID=%s sender=%s receiver=%s event=%s text=%s files=%d",
-			eventType, e.ChannelID, e.MessageID, e.ParentID, senderLogLabel(e.Sender), senderLogLabel(e.Receiver), e.Event, config.RedactLogPayload(e.Text), len(e.Files)), true
+			eventType, redactLogID(level, e.ChannelID), e.MessageID, e.ParentID, senderLogLabelForLevel(level, e.Sender), senderLogLabelForLevel(level, e.Receiver), e.Event, config.RedactLogPayload(e.Text), len(e.Files)), true
 
 	case *bridge.FileEvent:
 		if e == nil {
@@ -771,7 +827,7 @@ func formatRedactedChannelOrDMEvent(eventType string, data any) (string, bool) {
 		}
 
 		return fmt.Sprintf("type=%s channel=%s channelType=%s msgID=%s parentID=%s sender=%s files=%d",
-			eventType, e.ChannelID, e.ChannelType, e.MessageID, e.ParentID, senderLogLabel(e.Sender), len(e.Files)), true
+			eventType, redactLogID(level, e.ChannelID), e.ChannelType, e.MessageID, e.ParentID, senderLogLabelForLevel(level, e.Sender), len(e.Files)), true
 
 	case *bridge.ReactionAddEvent:
 		if e == nil {
@@ -779,7 +835,7 @@ func formatRedactedChannelOrDMEvent(eventType string, data any) (string, bool) {
 		}
 
 		return fmt.Sprintf("type=%s channel=%s channelType=%s msgID=%s parentID=%s sender=%s reaction=%s message=%s",
-			eventType, e.ChannelID, e.ChannelType, e.MessageID, e.ParentID, senderLogLabel(e.Sender), config.RedactLogPayload(e.Reaction), config.RedactLogPayload(e.Message)), true
+			eventType, redactLogID(level, e.ChannelID), e.ChannelType, e.MessageID, e.ParentID, senderLogLabelForLevel(level, e.Sender), config.RedactLogPayload(e.Reaction), config.RedactLogPayload(e.Message)), true
 
 	case *bridge.ReactionRemoveEvent:
 		if e == nil {
@@ -787,14 +843,22 @@ func formatRedactedChannelOrDMEvent(eventType string, data any) (string, bool) {
 		}
 
 		return fmt.Sprintf("type=%s channel=%s channelType=%s msgID=%s parentID=%s sender=%s reaction=%s message=%s",
-			eventType, e.ChannelID, e.ChannelType, e.MessageID, e.ParentID, senderLogLabel(e.Sender), config.RedactLogPayload(e.Reaction), config.RedactLogPayload(e.Message)), true
+			eventType, redactLogID(level, e.ChannelID), e.ChannelType, e.MessageID, e.ParentID, senderLogLabelForLevel(level, e.Sender), config.RedactLogPayload(e.Reaction), config.RedactLogPayload(e.Message)), true
 
 	default:
 		return "", false
 	}
 }
 
-func formatRedactedChannelStateEvent(eventType string, data any) (string, bool) {
+func inviteNameForLog(level config.RedactLogLevel, name string, direct bool) string {
+	if direct {
+		return redactLogUser(level, name)
+	}
+
+	return redactLogChannel(level, name)
+}
+
+func formatRedactedChannelStateEvent(level config.RedactLogLevel, eventType string, data any) (string, bool) {
 	switch e := data.(type) {
 	case *bridge.ChannelTopicEvent:
 		if e == nil {
@@ -802,7 +866,7 @@ func formatRedactedChannelStateEvent(eventType string, data any) (string, bool) 
 		}
 
 		return fmt.Sprintf("type=%s channel=%s userID=%s text=%s",
-			eventType, e.ChannelID, e.UserID, config.RedactLogPayload(e.Text)), true
+			eventType, redactLogID(level, e.ChannelID), redactLogID(level, e.UserID), config.RedactLogPayload(e.Text)), true
 
 	case *bridge.ChannelAddEvent:
 		if e == nil {
@@ -810,7 +874,7 @@ func formatRedactedChannelStateEvent(eventType string, data any) (string, bool) 
 		}
 
 		return fmt.Sprintf("type=%s channel=%s adder=%s added=%d text=%s",
-			eventType, e.ChannelID, senderLogLabel(e.Adder), len(e.Added), config.RedactLogPayload(e.Text)), true
+			eventType, redactLogID(level, e.ChannelID), senderLogLabelForLevel(level, e.Adder), len(e.Added), config.RedactLogPayload(e.Text)), true
 
 	case *bridge.ChannelRemoveEvent:
 		if e == nil {
@@ -818,7 +882,7 @@ func formatRedactedChannelStateEvent(eventType string, data any) (string, bool) 
 		}
 
 		return fmt.Sprintf("type=%s channel=%s remover=%s removed=%d text=%s",
-			eventType, e.ChannelID, senderLogLabel(e.Remover), len(e.Removed), config.RedactLogPayload(e.Text)), true
+			eventType, redactLogID(level, e.ChannelID), senderLogLabelForLevel(level, e.Remover), len(e.Removed), config.RedactLogPayload(e.Text)), true
 
 	case *bridge.ChannelInviteEvent:
 		if e == nil {
@@ -826,28 +890,28 @@ func formatRedactedChannelStateEvent(eventType string, data any) (string, bool) 
 		}
 
 		return fmt.Sprintf("type=%s channel=%s name=%s direct=%t inviter=%s reason=%s",
-			eventType, e.ChannelID, e.Name, e.Direct, senderLogLabel(e.Inviter), config.RedactLogPayload(e.Reason)), true
+			eventType, redactLogID(level, e.ChannelID), inviteNameForLog(level, e.Name, e.Direct), e.Direct, senderLogLabelForLevel(level, e.Inviter), config.RedactLogPayload(e.Reason)), true
 
 	case *bridge.ChannelCreateEvent:
 		if e == nil {
 			return fmt.Sprintf("type=%s data=<nil>", eventType), true
 		}
 
-		return fmt.Sprintf("type=%s channel=%s name=%s", eventType, e.ChannelID, e.Name), true
+		return fmt.Sprintf("type=%s channel=%s name=%s", eventType, redactLogID(level, e.ChannelID), redactLogChannel(level, e.Name)), true
 
 	case *bridge.ChannelDeleteEvent:
 		if e == nil {
 			return fmt.Sprintf("type=%s data=<nil>", eventType), true
 		}
 
-		return fmt.Sprintf("type=%s channel=%s", eventType, e.ChannelID), true
+		return fmt.Sprintf("type=%s channel=%s", eventType, redactLogID(level, e.ChannelID)), true
 
 	case *bridge.ChannelUpdateEvent:
 		if e == nil {
 			return fmt.Sprintf("type=%s data=<nil>", eventType), true
 		}
 
-		return fmt.Sprintf("type=%s channel=%s name=%s", eventType, e.ChannelID, e.Name), true
+		return fmt.Sprintf("type=%s channel=%s name=%s", eventType, redactLogID(level, e.ChannelID), redactLogChannel(level, e.Name)), true
 
 	default:
 		return "", false
@@ -855,15 +919,19 @@ func formatRedactedChannelStateEvent(eventType string, data any) (string, bool) 
 }
 
 func formatRedactedBridgeEvent(event *bridge.Event) string {
+	return formatRedactedBridgeEventWithLevel(config.RedactLogContent, event)
+}
+
+func formatRedactedBridgeEventWithLevel(level config.RedactLogLevel, event *bridge.Event) string {
 	if event == nil {
 		return "<nil>"
 	}
 
-	if summary, ok := formatRedactedChannelOrDMEvent(event.Type, event.Data); ok {
+	if summary, ok := formatRedactedChannelOrDMEvent(level, event.Type, event.Data); ok {
 		return summary
 	}
 
-	if summary, ok := formatRedactedChannelStateEvent(event.Type, event.Data); ok {
+	if summary, ok := formatRedactedChannelStateEvent(level, event.Type, event.Data); ok {
 		return summary
 	}
 
@@ -873,21 +941,21 @@ func formatRedactedBridgeEvent(event *bridge.Event) string {
 			return fmt.Sprintf("type=%s data=<nil>", event.Type)
 		}
 
-		return fmt.Sprintf("type=%s userID=%s status=%s", event.Type, e.UserID, redactStatusForLog(e.Status))
+		return fmt.Sprintf("type=%s userID=%s status=%s", event.Type, redactLogID(level, e.UserID), redactStatusForLog(e.Status))
 
 	case *bridge.TypingEvent:
 		if e == nil {
 			return fmt.Sprintf("type=%s data=<nil>", event.Type)
 		}
 
-		return fmt.Sprintf("type=%s channel=%s channelType=%s sender=%s", event.Type, e.ChannelID, e.ChannelType, senderLogLabel(e.Sender))
+		return fmt.Sprintf("type=%s channel=%s channelType=%s sender=%s", event.Type, redactLogID(level, e.ChannelID), e.ChannelType, senderLogLabelForLevel(level, e.Sender))
 
 	case *bridge.UserUpdateEvent:
 		if e == nil {
 			return fmt.Sprintf("type=%s data=<nil>", event.Type)
 		}
 
-		return fmt.Sprintf("type=%s user=%s", event.Type, senderLogLabel(e.User))
+		return fmt.Sprintf("type=%s user=%s", event.Type, senderLogLabelForLevel(level, e.User))
 
 	case *bridge.BannerChangeEvent:
 		if e == nil {
