@@ -55,8 +55,12 @@ func (u *User) isSafeLogUserNick(nick string) bool {
 }
 
 func (u *User) isSafeLogPrefixOrigin(nick, user, host string) bool {
-	if nick == "" {
+	if nick == "" && user == "" && host == "" {
 		return true
+	}
+
+	if nick == "" {
+		return false
 	}
 
 	srvName := u.serverName()
@@ -100,12 +104,30 @@ func (u *User) redactLogUserID(level config.RedactLogLevel, id string) string {
 	return redactLogID(level, id)
 }
 
+func isParticipantNamedGMChannel(ch string) bool {
+	base := strings.TrimPrefix(ch, "#")
+
+	return strings.HasPrefix(base, "mpdm-") || strings.HasPrefix(base, "dm-")
+}
+
 func redactLogChannel(level config.RedactLogLevel, ch string) string {
-	if !level.RedactChannels() || ch == "" || ch == "*" || ch == "0" || isSafeLogPseudoChannel(ch) {
+	if ch == "" || ch == "*" || ch == "0" || isSafeLogPseudoChannel(ch) {
 		return ch
 	}
 
-	return config.RedactLogChannel(level, ch)
+	if level.RedactChannels() {
+		return config.RedactLogChannel(level, ch)
+	}
+
+	if level.RedactUsers() && isParticipantNamedGMChannel(ch) {
+		if base, hasHash := strings.CutPrefix(ch, "#"); hasHash {
+			return "#" + config.RedactLogUser(level, base)
+		}
+
+		return config.RedactLogUser(level, ch)
+	}
+
+	return ch
 }
 
 func (u *User) redactLogHost(level config.RedactLogLevel, host string) string {
@@ -241,10 +263,35 @@ func redactLogID(level config.RedactLogLevel, id string) string {
 	return redactComplexLogID(level, id)
 }
 
+func isTeamsPhoneConversationID(lower string) bool {
+	return strings.HasPrefix(lower, "19:") &&
+		(strings.Contains(lower, "_4:+") || strings.Contains(lower, ":4:+"))
+}
+
+func isHardPIIUserID(id, lower string) bool {
+	return isWhatsAppPhoneJID(lower) || isEmailLikeID(id, lower) || isTeamsPhoneConversationID(lower)
+}
+
+func redactMatrixMXIDForLog(level config.RedactLogLevel, id string) string {
+	if !level.RedactUsers() {
+		return id
+	}
+
+	if local, host, ok := strings.Cut(id[1:], ":"); ok && local != "" && host != "" {
+		if level.RedactChannels() {
+			return "@" + config.RedactLogUser(level, local) + ":" + config.RedactLogHost(level, host)
+		}
+
+		return "@" + config.RedactLogUser(level, local) + ":" + host
+	}
+
+	return config.RedactLogUser(level, id)
+}
+
 func redactComplexLogID(level config.RedactLogLevel, id string) string {
 	lower := strings.ToLower(id)
 
-	if isWhatsAppPhoneJID(lower) || isEmailLikeID(id, lower) {
+	if isHardPIIUserID(id, lower) {
 		if level.RedactUsers() {
 			return config.RedactLogUser(level, id)
 		}
@@ -260,7 +307,11 @@ func redactComplexLogID(level config.RedactLogLevel, id string) string {
 		return config.RedactLogPayload(id)
 	}
 
-	if id[0] == '@' || isConsumerTeamsID(lower) {
+	if id[0] == '@' {
+		return redactMatrixMXIDForLog(level, id)
+	}
+
+	if isConsumerTeamsID(lower) {
 		return config.RedactLogUser(level, id)
 	}
 
@@ -269,29 +320,54 @@ func redactComplexLogID(level config.RedactLogLevel, id string) string {
 	}
 
 	if id[0] == '$' {
-		if local, host, ok := strings.Cut(id, ":"); ok && host != "" {
-			if !level.RedactChannels() {
-				return id
-			}
-
-			return local + ":" + config.RedactLogHost(level, host)
-		}
+		return redactPostIDHostForLog(level, id)
 	}
 
 	return id
 }
 
+// redactPostIDHostForLog preserves opaque post/thread IDs (0 allocs) and keeps
+// Matrix v1/v2 homeserver domains visible at "content"/"users", pseudonymizing
+// the homeserver host only at "all" (handling optional "@@" / "$" prefixes).
+func redactPostIDHostForLog(level config.RedactLogLevel, postID string) string {
+	if !level.RedactChannels() || postID == "" || strings.IndexByte(postID, ':') < 0 {
+		return postID
+	}
+
+	local, host, ok := strings.Cut(postID, ":")
+	if !ok || host == "" {
+		return postID
+	}
+
+	return local + ":" + config.RedactLogHost(level, host)
+}
+
+func hasISO8601Delimiters(val string) bool {
+	return val[4] == '-' && val[7] == '-' && (val[10] == 'T' || val[10] == 't') && val[13] == ':' && val[16] == ':'
+}
+
+func isSafeIRCv3TimeTailByte(c byte) bool {
+	switch c {
+	case '.', 'Z', 'z', '+', '-', ':':
+		return true
+	default:
+		return c >= '0' && c <= '9'
+	}
+}
+
 func isSafeIRCv3TimeTag(val string) bool {
-	if val == "" || len(val) > 32 {
+	if len(val) < 20 || len(val) > 32 || !hasISO8601Delimiters(val) {
 		return false
 	}
 
-	for i := range len(val) {
-		c := val[i]
-		isDigit := c >= '0' && c <= '9'
-		isSep := c == '-' || c == ':' || c == '.' || c == 'T' || c == 'Z' || c == '+'
+	for _, idx := range [...]int{0, 1, 2, 3, 5, 6, 8, 9, 11, 12, 14, 15, 17, 18} {
+		if val[idx] < '0' || val[idx] > '9' {
+			return false
+		}
+	}
 
-		if !isDigit && !isSep {
+	for i := 19; i < len(val); i++ {
+		if !isSafeIRCv3TimeTailByte(val[i]) {
 			return false
 		}
 	}
@@ -301,6 +377,18 @@ func isSafeIRCv3TimeTag(val string) bool {
 
 func isSafeTypingTagValue(val string) bool {
 	return strings.EqualFold(val, "active") || strings.EqualFold(val, "paused") || strings.EqualFold(val, "done")
+}
+
+func redactThreadOrReplyIDForLog(level config.RedactLogLevel, val string) string {
+	if val == "" {
+		return val
+	}
+
+	if strings.Contains(val, `\s`) || strings.ContainsAny(val, " \t") {
+		return config.RedactLogPayload(val)
+	}
+
+	return redactLogID(level, val)
 }
 
 func redactIRCv3TagValue(level config.RedactLogLevel, key, val string) string {
@@ -322,20 +410,24 @@ func redactIRCv3TagValue(level config.RedactLogLevel, key, val string) string {
 
 		return config.RedactLogPayload(val)
 	case strings.EqualFold(key, "+draft/reply"), strings.EqualFold(key, "+draft/thread"), strings.EqualFold(key, "+thread"):
-		if strings.Contains(val, `\s`) {
-			return config.RedactLogPayload(val)
-		}
-
-		return redactLogID(level, val)
+		return redactThreadOrReplyIDForLog(level, val)
 	default:
 		return config.RedactLogPayload(val)
 	}
 }
 
+func isSafeValuelessIRCv3Tag(key string) bool {
+	return key == "" || strings.EqualFold(key, "bot") || strings.EqualFold(key, "+bot")
+}
+
 func redactIRCv3TagPart(level config.RedactLogLevel, part string) (string, string, bool) {
 	key, val, hasEq := strings.Cut(part, "=")
 	if !hasEq {
-		return "", "", false
+		if isSafeValuelessIRCv3Tag(part) {
+			return "", "", false
+		}
+
+		return "", config.RedactLogPayload(part), true
 	}
 
 	redactedVal := redactIRCv3TagValue(level, key, val)
@@ -372,8 +464,11 @@ func redactIRCv3TagsForLog(level config.RedactLogLevel, rawTags string) string {
 				b.WriteString(rawTags[:pos])
 			}
 
-			b.WriteString(key)
-			b.WriteByte('=')
+			if key != "" {
+				b.WriteString(key)
+				b.WriteByte('=')
+			}
+
 			b.WriteString(redactedVal)
 		} else if changed {
 			b.WriteString(part)
@@ -475,8 +570,15 @@ func (u *User) redactCompositeSenderLabel(level config.RedactLogLevel, raw, targ
 }
 
 func (u *User) redactPrefixFields(level config.RedactLogLevel, nick, user, host, target string) (string, string, string, bool) {
-	if !level.RedactUsers() || u.isSafeLogPrefixOrigin(nick, user, host) {
+	if !level.Enabled() || u.isSafeLogPrefixOrigin(nick, user, host) {
 		return nick, user, host, false
+	}
+
+	if !level.RedactUsers() {
+		newNick := redactLogID(level, nick)
+		newUser := redactLogID(level, user)
+
+		return newNick, newUser, host, newNick != nick || newUser != user
 	}
 
 	var newNick, newUser string
@@ -539,7 +641,7 @@ func splitRawPrefix(raw string) (string, string, string) {
 }
 
 func (u *User) redactMessagePrefixOnly(msg *irc.Message, level config.RedactLogLevel, owned *bool) *irc.Message {
-	if msg == nil || msg.Prefix == nil || !level.RedactUsers() {
+	if msg == nil || msg.Prefix == nil || !level.Enabled() {
 		return msg
 	}
 
@@ -604,7 +706,7 @@ func buildRedactedTaggedCommand(tags, nick, user, host, afterPrefix string, hasA
 }
 
 func (u *User) redactOutboundPrefixOwned(msg *irc.Message, level config.RedactLogLevel, owned *bool) *irc.Message {
-	if msg == nil || !level.RedactUsers() {
+	if msg == nil || !level.Enabled() {
 		return msg
 	}
 
@@ -1045,14 +1147,51 @@ func (u *User) redactOutboundIdentitiesForLog(msg *irc.Message, level config.Red
 	return u.redactOutboundIdentitiesOwned(msg, level, false)
 }
 
+// redactOutboundContentPII handles "content"-tier redaction of IRCv3 @tags and
+// hard PII (e.g. WhatsApp phone numbers in Ident) on outbound prefixes, 311,
+// and 352 without allocating on non-PII messages.
+func (u *User) redactOutboundContentPII(msg *irc.Message, level config.RedactLogLevel, owned bool) *irc.Message {
+	if msg == nil || !level.Enabled() {
+		return msg
+	}
+
+	cmd := outboundMessageCommand(msg)
+	work := u.redactOutboundPrefixOwned(msg, level, &owned)
+	clonedParams := false
+
+	switch cmd {
+	case irc.RPL_WHOISUSER:
+		params := work.Params
+		if len(params) > 1 {
+			setRedactedParam(&work, &owned, &clonedParams, 1, redactLogID(level, params[1]))
+		}
+
+		if len(params) > 2 {
+			setRedactedParam(&work, &owned, &clonedParams, 2, redactLogID(level, params[2]))
+		}
+
+	case irc.RPL_WHOREPLY:
+		params := work.Params
+		if len(params) > 2 {
+			setRedactedParam(&work, &owned, &clonedParams, 2, redactLogID(level, params[2]))
+		}
+
+		if len(params) > 5 {
+			setRedactedParam(&work, &owned, &clonedParams, 5, redactLogID(level, params[5]))
+		}
+	}
+
+	return work
+}
+
 func (u *User) redactOutboundIdentitiesOwned(msg *irc.Message, level config.RedactLogLevel, owned bool) *irc.Message {
 	if msg == nil || !level.RedactUsers() {
 		return msg
 	}
 
+	cmd := strings.ToUpper(outboundMessageCommand(msg))
 	work := u.redactOutboundPrefixOwned(msg, level, &owned)
 	clonedParams := false
-	cmd := strings.ToUpper(outboundMessageCommand(work))
 
 	if isNumericCommand(cmd) {
 		u.redactOutboundNumericIdentities(&work, &owned, &clonedParams, cmd, level)
@@ -1112,10 +1251,10 @@ func (u *User) redactInboundListOrSingle(work **irc.Message, owned, clonedParams
 }
 
 func (u *User) redactInboundIdentitiesForLog(msg *irc.Message, level config.RedactLogLevel) *irc.Message {
-	return u.redactInboundIdentitiesWithState(msg, level, false, false)
+	return u.redactInboundIdentitiesWithState(msg, level, false, false, false)
 }
 
-func (u *User) redactInboundIdentitiesWithState(msg *irc.Message, level config.RedactLogLevel, owned, trailingRedacted bool) *irc.Message {
+func (u *User) redactInboundIdentitiesWithState(msg *irc.Message, level config.RedactLogLevel, owned, trailingRedacted, fromContentPass bool) *irc.Message {
 	if msg == nil || !level.RedactUsers() {
 		return msg
 	}
@@ -1133,12 +1272,12 @@ func (u *User) redactInboundIdentitiesWithState(msg *irc.Message, level config.R
 		return work
 	}
 
-	u.redactInboundCommandIdentities(&work, &owned, &clonedParams, cmd, params, offset, level, trailingRedacted)
+	u.redactInboundCommandIdentities(&work, &owned, &clonedParams, cmd, params, offset, level, trailingRedacted, fromContentPass)
 
 	return work
 }
 
-func (u *User) redactInboundCommandIdentities(work **irc.Message, owned, clonedParams *bool, cmd string, params []string, offset int, level config.RedactLogLevel, trailingRedacted bool) {
+func (u *User) redactInboundCommandIdentities(work **irc.Message, owned, clonedParams *bool, cmd string, params []string, offset int, level config.RedactLogLevel, trailingRedacted, fromContentPass bool) {
 	redactTarget := func(t string) string { return u.redactLogTarget(level, t) }
 	redactChan := func(ch string) string { return redactLogChannel(level, ch) }
 	redactNick := func(n string) string { return u.redactLogUserNick(level, n) }
@@ -1148,10 +1287,13 @@ func (u *User) redactInboundCommandIdentities(work **irc.Message, owned, clonedP
 		setRedactedParam(work, owned, clonedParams, offset, redactCommaList(paramAt(params, 0), redactTarget))
 
 	case cmdTagMsg:
-		u.redactInboundTagMsg(work, owned, clonedParams, offset, params, level, trailingRedacted)
+		u.redactInboundTagMsg(work, owned, clonedParams, offset, params, level, trailingRedacted, fromContentPass)
 
-	case irc.JOIN, irc.PART, irc.NAMES, irc.LIST:
+	case irc.JOIN, irc.PART:
 		u.redactInboundListOrSingle(work, owned, clonedParams, offset, params, redactChan, trailingRedacted)
+
+	case irc.NAMES, irc.LIST:
+		u.redactInboundNamesOrList(work, owned, clonedParams, offset, params, redactChan, level, trailingRedacted)
 
 	case irc.TOPIC:
 		setRedactedParam(work, owned, clonedParams, offset, u.redactLogTarget(level, paramAt(params, 0)))
@@ -1168,17 +1310,58 @@ func (u *User) redactInboundCommandIdentities(work **irc.Message, owned, clonedP
 	case irc.USER:
 		u.redactInboundUserCommand(work, owned, clonedParams, offset, params, level)
 
-	case irc.WHOIS:
-		u.redactInboundWhois(work, owned, clonedParams, offset, params, level)
-
 	case irc.INVITE:
 		u.redactInboundInvite(work, owned, clonedParams, offset, params, level)
 
 	case irc.KICK:
 		u.redactInboundKick(work, owned, clonedParams, offset, params, level, trailingRedacted)
 
+	default:
+		u.redactInboundQueryCommandIdentities(work, owned, clonedParams, cmd, params, offset, level, redactNick)
+	}
+}
+
+func (u *User) redactInboundQueryCommandIdentities(work **irc.Message, owned, clonedParams *bool, cmd string, params []string, offset int, level config.RedactLogLevel, redactNick func(string) string) {
+	switch cmd {
+	case irc.WHOIS:
+		u.redactInboundWhois(work, owned, clonedParams, offset, params, level)
+
+	case "WHOWAS", "USERHOST":
+		u.redactInboundNickListCmd(work, owned, clonedParams, offset, params, redactNick, level)
+
+	case "MONITOR":
+		u.redactInboundMonitor(work, owned, clonedParams, offset, params, redactNick)
+
 	case irc.ISON:
 		u.redactInboundIson(work, owned, clonedParams, offset, params, level)
+	}
+}
+
+func (u *User) redactInboundNamesOrList(work **irc.Message, owned, clonedParams *bool, offset int, params []string, redactChan func(string) string, level config.RedactLogLevel, trailingRedacted bool) {
+	u.redactInboundListOrSingle(work, owned, clonedParams, offset, params, redactChan, trailingRedacted)
+
+	for i := 1; i < len(params); i++ {
+		setRedactedParam(work, owned, clonedParams, offset+i, u.redactLogHost(level, params[i]))
+	}
+}
+
+func (u *User) redactInboundNickListCmd(work **irc.Message, owned, clonedParams *bool, offset int, params []string, redactNick func(string) string, level config.RedactLogLevel) {
+	for i, p := range params {
+		setRedactedParam(work, owned, clonedParams, offset+i, redactCommaList(p, redactNick))
+	}
+
+	if (*work).Trailing != "" {
+		setRedactedTrailing(work, owned, u.redactNickListSpace(level, (*work).Trailing, false))
+	}
+}
+
+func (u *User) redactInboundMonitor(work **irc.Message, owned, clonedParams *bool, offset int, params []string, redactNick func(string) string) {
+	for i := 1; i < len(params); i++ {
+		setRedactedParam(work, owned, clonedParams, offset+i, redactCommaList(params[i], redactNick))
+	}
+
+	if (*work).Trailing != "" {
+		setRedactedTrailing(work, owned, redactCommaList((*work).Trailing, redactNick))
 	}
 }
 
@@ -1190,7 +1373,7 @@ func (u *User) redactInboundNick(work **irc.Message, owned, clonedParams *bool, 
 	}
 }
 
-func (u *User) redactInboundTagMsg(work **irc.Message, owned, clonedParams *bool, offset int, params []string, level config.RedactLogLevel, trailingRedacted bool) {
+func (u *User) redactInboundTagMsg(work **irc.Message, owned, clonedParams *bool, offset int, params []string, level config.RedactLogLevel, trailingRedacted, fromContentPass bool) {
 	redactTarget := func(t string) string { return u.redactLogTarget(level, t) }
 
 	if len(params) == 0 {
@@ -1203,8 +1386,12 @@ func (u *User) redactInboundTagMsg(work **irc.Message, owned, clonedParams *bool
 
 	setRedactedParam(work, owned, clonedParams, offset, redactCommaList(params[0], redactTarget))
 
+	if fromContentPass {
+		return
+	}
+
 	if len(params) > 1 {
-		setRedactedParam(work, owned, clonedParams, offset+1, redactLogID(level, params[1]))
+		setRedactedParam(work, owned, clonedParams, offset+1, redactThreadOrReplyIDForLog(level, params[1]))
 	}
 
 	for i := 2; i < len(params); i++ {
@@ -1503,11 +1690,7 @@ func (u *User) redactTypingCmdForLog(level config.RedactLogLevel, rawCmd string)
 	}
 
 	rawPrefix, afterPrefix, hasAfter := strings.Cut(rest[1:], " ")
-
-	redactedPrefix := rawPrefix
-	if level.RedactUsers() {
-		redactedPrefix = u.redactRawPrefixString(level, rawPrefix)
-	}
+	redactedPrefix := u.redactRawPrefixString(level, rawPrefix)
 
 	if !tagsChanged && redactedPrefix == rawPrefix {
 		return rawCmd
@@ -1533,19 +1716,33 @@ func (u *User) redactTypingCmdForLog(level config.RedactLogLevel, rawCmd string)
 	return b.String()
 }
 
+func (u *User) redactLoginFieldForLog(level config.RedactLogLevel, raw string, isHost bool) string {
+	if !level.Enabled() || raw == "" {
+		return raw
+	}
+
+	if strings.Contains(raw, "://") {
+		return config.RedactLogURLHost(level, raw)
+	}
+
+	if isHost {
+		if level.RedactChannels() {
+			return u.redactLogHost(level, raw)
+		}
+	} else if level.RedactChannels() {
+		return config.RedactLogTeam(level, raw)
+	}
+
+	return redactLogID(level, raw)
+}
+
 func (u *User) redactAIContextLabelForLog(level config.RedactLogLevel, label string) string {
 	if !level.Enabled() || label == "" {
 		return label
 	}
 
 	if threadID, ok := strings.CutPrefix(label, "thread "); ok {
-		if level.RedactChannels() {
-			if local, host, hasColon := strings.Cut(threadID, ":"); hasColon && host != "" {
-				return "thread " + local + ":" + config.RedactLogHost(level, host)
-			}
-		}
-
-		return label
+		return "thread " + redactPostIDHostForLog(level, threadID)
 	}
 
 	if user, ok := strings.CutPrefix(label, "@"); ok {

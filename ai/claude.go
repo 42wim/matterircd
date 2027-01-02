@@ -221,7 +221,7 @@ func (c *ClaudeClient) Summarize(ctx context.Context, prompt string, thinking st
 		}
 	} else if trimmed := strings.TrimSpace(thinking); trimmed != "" && !strings.EqualFold(trimmed, "auto") {
 		if !claudeSupportsAdaptiveThinking(c.model) {
-			logWarnf("Ignoring thinking mode %q for Claude model %s: adaptive thinking requires Claude 4.6+", trimmed, c.model)
+			logWarnf("Ignoring thinking mode %q for Claude model %s: adaptive thinking requires Claude 4.6+", trimmed, redactAIModelForLog(c.model))
 		}
 	}
 

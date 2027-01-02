@@ -22,8 +22,16 @@ func setAIUserAgent(ua string) {
 	ai.SetUserAgent(ua)
 }
 
-func setAIRedactMessageLogs(enabled bool) {
-	ai.SetRedactMessageLogs(enabled)
+func setAIRedactMessageLogs(level config.RedactLogLevel) {
+	ai.SetRedactMessageLogs(level.Enabled())
+
+	if level.RedactChannels() {
+		ai.SetRedactModelFunc(func(model string) string {
+			return config.RedactLogAIModel(level, model)
+		})
+	} else {
+		ai.SetRedactModelFunc(nil)
+	}
 }
 
 func aiRedactMessageLogsEnabled() bool {
@@ -79,7 +87,7 @@ func initClaudeAI(l *logrus.Entry, aiCfg config.AIConfig, provider, model, token
 		return
 	}
 
-	l.Infof("AI summarization enabled (default provider: %s, model: %s, url: %s)", provider, model, config.RedactLogURLHost(redactLevel, ai.SanitizeURL(client.BaseURL())))
+	l.Infof("AI summarization enabled (default provider: %s, model: %s, url: %s)", provider, config.RedactLogAIModel(redactLevel, model), config.RedactLogURLHost(redactLevel, ai.SanitizeURL(client.BaseURL())))
 }
 
 func initCopilotAI(l *logrus.Entry, provider, model, token string, redactLevel config.RedactLogLevel) {
@@ -96,7 +104,7 @@ func initCopilotAI(l *logrus.Entry, provider, model, token string, redactLevel c
 		return
 	}
 
-	l.Infof("AI summarization enabled (default provider: %s, model: %s)", provider, model)
+	l.Infof("AI summarization enabled (default provider: %s, model: %s)", provider, config.RedactLogAIModel(redactLevel, model))
 }
 
 func initOpenRouterAI(l *logrus.Entry, aiCfg config.AIConfig, provider, model, token string, redactLevel config.RedactLogLevel) {
@@ -113,7 +121,7 @@ func initOpenRouterAI(l *logrus.Entry, aiCfg config.AIConfig, provider, model, t
 		return
 	}
 
-	l.Infof("AI summarization enabled (default provider: %s, model: %s, url: %s)", provider, model, config.RedactLogURLHost(redactLevel, ai.SanitizeURL(client.BaseURL())))
+	l.Infof("AI summarization enabled (default provider: %s, model: %s, url: %s)", provider, config.RedactLogAIModel(redactLevel, model), config.RedactLogURLHost(redactLevel, ai.SanitizeURL(client.BaseURL())))
 }
 
 func initOpenAIAI(l *logrus.Entry, aiCfg config.AIConfig, provider, model, token string, redactLevel config.RedactLogLevel) {
@@ -137,7 +145,7 @@ func initOpenAIAI(l *logrus.Entry, aiCfg config.AIConfig, provider, model, token
 		return
 	}
 
-	l.Infof("AI summarization enabled (default provider: %s, model: %s, url: %s)", provider, model, config.RedactLogURLHost(redactLevel, ai.SanitizeURL(client.BaseURL())))
+	l.Infof("AI summarization enabled (default provider: %s, model: %s, url: %s)", provider, config.RedactLogAIModel(redactLevel, model), config.RedactLogURLHost(redactLevel, ai.SanitizeURL(client.BaseURL())))
 }
 
 func initGeminiAI(l *logrus.Entry, aiCfg config.AIConfig, provider, model, token string, redactLevel config.RedactLogLevel) {

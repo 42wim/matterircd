@@ -137,8 +137,21 @@ func TestInitAIVertexLogsResolvedDefaultLocation(t *testing.T) {
 		Enabled:  true,
 		Provider: "openai",
 		Token:    "tok",
-		URL:      "https://private-llm.corp.example/v1",
+		URL:      "https://private-llm.corp.example/v1beta1/projects/demo-project-123/locations/us-central1/endpoints/openapi",
+		Model:    "projects/demo-project-123/locations/us-central1/publishers/google/models/gemini-2.5-pro",
 	}, config.RedactLogAll)
-	assert.Contains(t, buf.String(), "url: https://"+config.RedactLogHost(config.RedactLogAll, "private-llm.corp.example")+"/v1")
+	assert.Contains(t, buf.String(), "url: https://"+config.RedactLogHost(config.RedactLogAll, "private-llm.corp.example")+"/v1beta1/projects/"+projTok+"/locations/us-central1/endpoints/openapi")
+	assert.Contains(t, buf.String(), "model: projects/"+projTok+"/locations/us-central1/publishers/google/models/gemini-2.5-pro")
 	assert.NotContains(t, buf.String(), "private-llm.corp.example")
+	assert.NotContains(t, buf.String(), "demo-project-123")
+
+	buf.Reset()
+	initAI(logrus.NewEntry(l), config.AIConfig{
+		Enabled:  true,
+		Provider: "claude",
+		Token:    "tok",
+		Model:    "projects/demo-project-123/locations/us-east5/publishers/anthropic/models/claude-3-5-sonnet",
+	}, config.RedactLogAll)
+	assert.Contains(t, buf.String(), "model: projects/"+projTok+"/locations/us-east5/publishers/anthropic/models/claude-3-5-sonnet")
+	assert.NotContains(t, buf.String(), "demo-project-123")
 }

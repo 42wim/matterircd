@@ -13,7 +13,7 @@ func setAILogger(*logrus.Entry) {}
 
 func setAIUserAgent(string) {}
 
-func setAIRedactMessageLogs(bool) {}
+func setAIRedactMessageLogs(config.RedactLogLevel) {}
 
 func aiRedactMessageLogsEnabled() bool { return false }
 

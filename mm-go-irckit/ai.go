@@ -822,10 +822,15 @@ func summarize(u *User, toUser *User, args []string, service string) {
 
 	logStats := stats
 
-	if redactLevel.RedactChannels() && summaryResult != nil && strings.HasPrefix(strings.TrimSpace(summaryResult.Model), "projects/") {
-		redactedRes := *summaryResult
-		redactedRes.Model = config.RedactLogAIModel(redactLevel, strings.TrimSpace(summaryResult.Model))
-		logStats = formatSummarizeStats(includedCount, len(transcript), logModel, &redactedRes, duration)
+	if redactLevel.RedactChannels() && summaryResult != nil {
+		resolvedModel := strings.TrimSpace(summaryResult.Model)
+		if resolvedModel != "" && !strings.EqualFold(resolvedModel, model) {
+			if redactedModel := config.RedactLogAIModel(redactLevel, resolvedModel); redactedModel != resolvedModel {
+				redactedRes := *summaryResult
+				redactedRes.Model = redactedModel
+				logStats = formatSummarizeStats(includedCount, len(transcript), logModel, &redactedRes, duration)
+			}
+		}
 	}
 
 	logger.Infof("AI summarization completed for %s requested by %s %s", logContextLabel, logNick, logStats)

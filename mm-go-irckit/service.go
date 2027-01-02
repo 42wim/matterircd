@@ -834,8 +834,8 @@ func login(u *User, toUser *User, args []string, service string) {
 		logger.Tracef("args_len: %d", len(args))
 
 		level := u.redactLogLevel()
-		logger.Tracef("team: %s", config.RedactLogTeam(level, cred.Team))
-		logger.Tracef("server: %s", u.redactLogHost(level, cred.Server))
+		logger.Tracef("team: %s", u.redactLoginFieldForLog(level, cred.Team, false))
+		logger.Tracef("server: %s", u.redactLoginFieldForLog(level, cred.Server, true))
 	}
 
 	if cred.MFAToken != "" {

@@ -234,6 +234,10 @@ func (u *User) redactJoinTargetForLog(target string) string {
 		return config.RedactLogPayload(target)
 	}
 
+	if redactedID := redactLogID(level, target); redactedID != target {
+		return redactedID
+	}
+
 	return redactLogChannel(level, target)
 }
 
@@ -246,13 +250,7 @@ func (u *User) redactJoinTargetsForLog(targets []string) []string {
 	var out []string
 
 	for i, target := range targets {
-		var redacted string
-		if strings.ContainsAny(target, " \t") {
-			redacted = config.RedactLogPayload(target)
-		} else {
-			redacted = redactLogChannel(level, target)
-		}
-
+		redacted := u.redactJoinTargetForLog(target)
 		if redacted == target {
 			continue
 		}
@@ -285,7 +283,7 @@ func findRightmostSuffix(s string, suffixes []string) (int, string) {
 	return bestIdx, bestSuffix
 }
 
-func redactOtherDeliveryErrorTrailing(trailing string) (string, bool) {
+func redactOtherDeliveryErrorTrailing(level config.RedactLogLevel, trailing string) (string, bool) {
 	if cause, ok := strings.CutPrefix(trailing, "could not delete message: "); ok {
 		return "could not delete message: " + redactDeliveryErrCause(cause), true
 	}
@@ -295,25 +293,25 @@ func redactOtherDeliveryErrorTrailing(trailing string) (string, bool) {
 		// because backend errors inside "(...)" can themselves contain ": ".
 		if before, ok2 := strings.CutSuffix(rest, "), sending as regular message"); ok2 {
 			if id, cause, found := strings.Cut(before, " ("); found {
-				return "could not reply to thread " + id + " (" + redactDeliveryErrCause(cause) + "), sending as regular message", true
+				return "could not reply to thread " + redactPostIDHostForLog(level, id) + " (" + redactDeliveryErrCause(cause) + "), sending as regular message", true
 			}
 		}
 
 		if id, cause, found := strings.Cut(rest, ": "); found {
-			return "could not reply to thread " + id + ": " + redactDeliveryErrCause(cause), true
+			return "could not reply to thread " + redactPostIDHostForLog(level, id) + ": " + redactDeliveryErrCause(cause), true
 		}
 	}
 
 	if rest, ok := strings.CutPrefix(trailing, "could not quote post "); ok {
 		if id, cause, found := strings.Cut(rest, ": "); found {
-			return "could not quote post " + id + ": " + redactDeliveryErrCause(cause), true
+			return "could not quote post " + redactPostIDHostForLog(level, id) + ": " + redactDeliveryErrCause(cause), true
 		}
 	}
 
 	return trailing, false
 }
 
-func redactDeliveryErrorTrailing(trailing string) (string, bool) {
+func redactDeliveryErrorTrailing(level config.RedactLogLevel, trailing string) (string, bool) {
 	if rest, ok := strings.CutPrefix(trailing, deliveryErrPrefix); ok {
 		if idx, suffix := findRightmostSuffix(rest, []string{deliveryErrSentSuffix, deliveryErrModifiedSuffix}); idx >= 0 {
 			snippet := rest[:idx]
@@ -337,7 +335,7 @@ func redactDeliveryErrorTrailing(trailing string) (string, bool) {
 		return config.RedactLogPayload(trailing), true
 	}
 
-	return redactOtherDeliveryErrorTrailing(trailing)
+	return redactOtherDeliveryErrorTrailing(level, trailing)
 }
 
 func copyWithRedactedTrailing(msg *irc.Message, trailing string) *irc.Message {
@@ -491,6 +489,10 @@ func (u *User) redactOutboundNoticeForLog(msg *irc.Message, nick, user, host str
 }
 
 func (u *User) redactOutboundMsgForLog(msg *irc.Message) *irc.Message {
+	return u.redactOutboundMsgForLogWithLevel(msg, u.redactLogLevel())
+}
+
+func (u *User) redactOutboundMsgForLogWithLevel(msg *irc.Message, level config.RedactLogLevel) *irc.Message {
 	if msg == nil {
 		return nil
 	}
@@ -524,7 +526,7 @@ func (u *User) redactOutboundMsgForLog(msg *irc.Message) *irc.Message {
 		return msg
 
 	case irc.ERR_CANNOTSENDTOCHAN:
-		if redacted, changed := redactDeliveryErrorTrailing(msg.Trailing); changed {
+		if redacted, changed := redactDeliveryErrorTrailing(level, msg.Trailing); changed {
 			return copyWithRedactedTrailing(msg, redacted)
 		}
 
@@ -679,45 +681,80 @@ func isTrailingOnlyChannelList(cmd string, params []string, trailing string) boo
 	return (cmd == irc.JOIN || cmd == irc.PART) && len(params) == 0 && !strings.ContainsAny(trailing, " \t")
 }
 
-func redactInboundNonPayloadCmd(msg *irc.Message, cmd string, params []string) *irc.Message {
+func redactMalformedWithTrailingFlag(msg *irc.Message) (*irc.Message, bool) {
+	redacted := redactMalformedInboundMsg(msg)
+
+	return redacted, redacted != msg && redacted.Trailing != ""
+}
+
+func redactInboundTagMsgContent(msg *irc.Message, level config.RedactLogLevel, params []string, offset int) (*irc.Message, bool) {
+	work := msg
+	owned := false
+	clonedParams := false
+	trailingRedacted := false
+
+	if len(params) > 1 {
+		setRedactedParam(&work, &owned, &clonedParams, offset+1, redactThreadOrReplyIDForLog(level, params[1]))
+	}
+
+	for i := 2; i < len(params); i++ {
+		setRedactedParam(&work, &owned, &clonedParams, offset+i, config.RedactLogPayload(params[i]))
+	}
+
+	if work.Trailing != "" && (len(params) > 0 || strings.ContainsAny(work.Trailing, " \t")) {
+		setRedactedTrailing(&work, &owned, config.RedactLogPayload(work.Trailing))
+
+		trailingRedacted = true
+	}
+
+	return work, trailingRedacted
+}
+
+func redactInboundNonPayloadCmd(msg *irc.Message, level config.RedactLogLevel, cmd string, params []string, offset int) (*irc.Message, bool) {
 	if hasLeadingEmptyTaggedParam(msg) {
-		return redactMalformedInboundMsg(msg)
+		return redactMalformedWithTrailingFlag(msg)
 	}
 
-	if cmd == cmdTagMsg && msg.Trailing != "" && (len(params) > 0 || strings.ContainsAny(msg.Trailing, " \t")) {
-		return copyWithRedactedTrailing(msg, config.RedactLogPayload(msg.Trailing))
+	if cmd == cmdTagMsg {
+		return redactInboundTagMsgContent(msg, level, params, offset)
 	}
 
-	return msg
+	return msg, false
 }
 
 func redactInboundContentMsgWithServiceCheck(msg *irc.Message, isService func(string) bool) *irc.Message {
+	redacted, _ := redactInboundContentMsgForLevel(msg, config.RedactLogContent, isService)
+
+	return redacted
+}
+
+func redactInboundContentMsgForLevel(msg *irc.Message, level config.RedactLogLevel, isService func(string) bool) (*irc.Message, bool) {
 	if msg == nil {
-		return nil
+		return nil, false
 	}
 
 	if strings.ContainsAny(msg.Command, " \t") {
-		return redactMalformedInboundMsg(msg)
+		return redactMalformedWithTrailingFlag(msg)
 	}
 
-	cmd, params := unwrapIncomingCommand(msg)
+	cmd, params, offset := unwrapIncomingCommandOffset(msg)
 	if cmd == "" {
-		return redactMalformedInboundMsg(msg)
+		return redactMalformedWithTrailingFlag(msg)
 	}
 
 	keepParams, ok := inboundPayloadKeepParams(cmd)
 	if !ok {
-		return redactInboundNonPayloadCmd(msg, cmd, params)
+		return redactInboundNonPayloadCmd(msg, level, cmd, params, offset)
 	}
 
 	// RFC 2812 allows JOIN :#chan and PART :#chan with the channel list in Trailing
 	// and no key/reason; whitespace in a trailing-only JOIN/PART indicates extra payload.
 	if isTrailingOnlyChannelList(cmd, params, msg.Trailing) {
 		if hasLeadingEmptyTaggedParam(msg) {
-			return redactMalformedInboundMsg(msg)
+			return redactMalformedWithTrailingFlag(msg)
 		}
 
-		return msg
+		return msg, false
 	}
 
 	keptCount := min(keepParams, len(params))
@@ -726,10 +763,10 @@ func redactInboundContentMsgWithServiceCheck(msg *irc.Message, isService func(st
 	payload := joinInboundPayload(extraParams, msg.Trailing)
 	if payload == "" {
 		if hasLeadingEmptyTaggedParam(msg) {
-			return redactMalformedInboundMsg(msg)
+			return redactMalformedWithTrailingFlag(msg)
 		}
 
-		return msg
+		return msg, false
 	}
 
 	replacement := config.RedactLogPayload(payload)
@@ -737,7 +774,7 @@ func redactInboundContentMsgWithServiceCheck(msg *irc.Message, isService func(st
 		replacement = redactServiceBotPayload(payload)
 	}
 
-	return copyRedactedInboundMsg(msg, cmd, params, keptCount, len(extraParams), replacement)
+	return copyRedactedInboundMsg(msg, cmd, params, keptCount, len(extraParams), replacement), true
 }
 
 func (u *User) isActiveServiceBotTarget(target string) bool {
@@ -773,20 +810,23 @@ func (u *User) redactSensitiveIncomingForLog(msg *irc.Message, level config.Reda
 }
 
 func (u *User) redactNonSensitiveIncomingForLog(msg *irc.Message, level config.RedactLogLevel) *irc.Message {
-	redacted := redactInboundContentMsgWithServiceCheck(msg, u.isActiveServiceBotTarget)
+	redacted, trailingRedacted := redactInboundContentMsgForLevel(msg, level, u.isActiveServiceBotTarget)
 	if redacted == nil {
 		return nil
 	}
 
 	owned := redacted != msg
-	trailingRedacted := owned && msg != nil && redacted.Trailing != msg.Trailing
 
 	if level.RedactUsers() {
-		return u.redactInboundIdentitiesWithState(redacted, level, owned, trailingRedacted)
+		return u.redactInboundIdentitiesWithState(redacted, level, owned, trailingRedacted, true)
 	}
 
 	if strings.HasPrefix(redacted.Command, "@") {
-		return redactInboundTagsForLog(redacted, level, &owned)
+		redacted = redactInboundTagsForLog(redacted, level, &owned)
+	}
+
+	if redacted.Prefix != nil {
+		redacted = u.redactMessagePrefixOnly(redacted, level, &owned)
 	}
 
 	return redacted
@@ -863,7 +903,7 @@ func formatRedactedChannelOrDMEvent(level config.RedactLogLevel, eventType strin
 		}
 
 		return fmt.Sprintf("type=%s channel=%s channelType=%s msgID=%s parentID=%s sender=%s event=%s text=%s files=%d",
-			eventType, redactLogID(level, e.ChannelID), e.ChannelType, e.MessageID, e.ParentID, senderLogLabelForLevel(level, e.Sender), e.Event, config.RedactLogPayload(e.Text), len(e.Files)), true
+			eventType, redactLogID(level, e.ChannelID), e.ChannelType, redactLogID(level, e.MessageID), redactLogID(level, e.ParentID), senderLogLabelForLevel(level, e.Sender), e.Event, config.RedactLogPayload(e.Text), len(e.Files)), true
 
 	case *bridge.DirectMessageEvent:
 		if e == nil {
@@ -871,7 +911,7 @@ func formatRedactedChannelOrDMEvent(level config.RedactLogLevel, eventType strin
 		}
 
 		return fmt.Sprintf("type=%s channel=%s msgID=%s parentID=%s sender=%s receiver=%s event=%s text=%s files=%d",
-			eventType, redactLogID(level, e.ChannelID), e.MessageID, e.ParentID, senderLogLabelForLevel(level, e.Sender), senderLogLabelForLevel(level, e.Receiver), e.Event, config.RedactLogPayload(e.Text), len(e.Files)), true
+			eventType, redactLogID(level, e.ChannelID), redactLogID(level, e.MessageID), redactLogID(level, e.ParentID), senderLogLabelForLevel(level, e.Sender), senderLogLabelForLevel(level, e.Receiver), e.Event, config.RedactLogPayload(e.Text), len(e.Files)), true
 
 	case *bridge.FileEvent:
 		if e == nil {
@@ -879,7 +919,7 @@ func formatRedactedChannelOrDMEvent(level config.RedactLogLevel, eventType strin
 		}
 
 		return fmt.Sprintf("type=%s channel=%s channelType=%s msgID=%s parentID=%s sender=%s files=%d",
-			eventType, redactLogID(level, e.ChannelID), e.ChannelType, e.MessageID, e.ParentID, senderLogLabelForLevel(level, e.Sender), len(e.Files)), true
+			eventType, redactLogID(level, e.ChannelID), e.ChannelType, redactLogID(level, e.MessageID), redactLogID(level, e.ParentID), senderLogLabelForLevel(level, e.Sender), len(e.Files)), true
 
 	case *bridge.ReactionAddEvent:
 		if e == nil {
@@ -887,7 +927,7 @@ func formatRedactedChannelOrDMEvent(level config.RedactLogLevel, eventType strin
 		}
 
 		return fmt.Sprintf("type=%s channel=%s channelType=%s msgID=%s parentID=%s sender=%s reaction=%s message=%s",
-			eventType, redactLogID(level, e.ChannelID), e.ChannelType, e.MessageID, e.ParentID, senderLogLabelForLevel(level, e.Sender), config.RedactLogPayload(e.Reaction), config.RedactLogPayload(e.Message)), true
+			eventType, redactLogID(level, e.ChannelID), e.ChannelType, redactLogID(level, e.MessageID), redactLogID(level, e.ParentID), senderLogLabelForLevel(level, e.Sender), config.RedactLogPayload(e.Reaction), config.RedactLogPayload(e.Message)), true
 
 	case *bridge.ReactionRemoveEvent:
 		if e == nil {
@@ -895,7 +935,7 @@ func formatRedactedChannelOrDMEvent(level config.RedactLogLevel, eventType strin
 		}
 
 		return fmt.Sprintf("type=%s channel=%s channelType=%s msgID=%s parentID=%s sender=%s reaction=%s message=%s",
-			eventType, redactLogID(level, e.ChannelID), e.ChannelType, e.MessageID, e.ParentID, senderLogLabelForLevel(level, e.Sender), config.RedactLogPayload(e.Reaction), config.RedactLogPayload(e.Message)), true
+			eventType, redactLogID(level, e.ChannelID), e.ChannelType, redactLogID(level, e.MessageID), redactLogID(level, e.ParentID), senderLogLabelForLevel(level, e.Sender), config.RedactLogPayload(e.Reaction), config.RedactLogPayload(e.Message)), true
 
 	default:
 		return "", false
@@ -904,7 +944,7 @@ func formatRedactedChannelOrDMEvent(level config.RedactLogLevel, eventType strin
 
 func inviteNameForLog(level config.RedactLogLevel, name string, direct bool) string {
 	if direct {
-		return redactLogUser(level, name)
+		return redactDMNameForLog(level, name, "")
 	}
 
 	return redactLogChannel(level, name)

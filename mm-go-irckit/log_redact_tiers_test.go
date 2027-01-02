@@ -61,8 +61,14 @@ func TestRedactLogIDPreservesOpaqueAndRedactsHumanBearing(t *testing.T) {
 	assert.True(t, strings.HasPrefix(redactLogID(config.RedactLogUsers, legacyGroup), "[redacted, "))
 	assert.Equal(t, config.RedactLogChannel(config.RedactLogAll, legacyGroup), redactLogID(config.RedactLogAll, legacyGroup))
 
-	// Matrix MXID and consumer Teams MRIs redact at "users"+.
-	for _, id := range []string{"@alice:matrix.corp.example", "8:live:alice.handle", "19:8:live:alice_8:live:bob@unq.gbl.spaces"} {
+	// Matrix MXID preserves homeserver domain at "users" and redacts both localpart and homeserver at "all".
+	mxid := "@alice:matrix.corp.example"
+	assert.Equal(t, mxid, redactLogID(config.RedactLogContent, mxid))
+	assert.Equal(t, "@"+config.RedactLogUser(config.RedactLogUsers, "alice")+":matrix.corp.example", redactLogID(config.RedactLogUsers, mxid))
+	assert.Equal(t, "@"+config.RedactLogUser(config.RedactLogAll, "alice")+":"+config.RedactLogHost(config.RedactLogAll, "matrix.corp.example"), redactLogID(config.RedactLogAll, mxid))
+
+	// Consumer Teams MRIs redact at "users"+.
+	for _, id := range []string{"8:live:alice.handle", "19:8:live:alice_8:live:bob@unq.gbl.spaces"} {
 		assert.Equal(t, id, redactLogID(config.RedactLogContent, id))
 		assert.Equal(t, config.RedactLogUser(config.RedactLogUsers, id), redactLogID(config.RedactLogUsers, id))
 	}
@@ -796,6 +802,252 @@ func TestTieredReviewRegressions(t *testing.T) {
 	assert.Equal(t, "kick reason", origIn.Trailing)
 }
 
+type nickDMTestBridge struct {
+	replayTestBridge
+}
+
+func (b *nickDMTestBridge) IsDMChannelName(name string) bool {
+	return name == "alice" || name == "Alice Smith"
+}
+
+func (b *nickDMTestBridge) GetDMOtherUserID(channelName, _ string) (string, bool) {
+	if channelName == "alice" {
+		return "alice", true
+	}
+
+	return "", false
+}
+
+func TestTieredReviewRegressionsRound2(t *testing.T) {
+	prevLogger := logger
+
+	t.Cleanup(func() { SetLogger(prevLogger) })
+
+	var logBuf bytes.Buffer
+
+	l := logrus.New()
+	l.SetOutput(&logBuf)
+	l.SetLevel(logrus.TraceLevel)
+	SetLogger(logrus.NewEntry(l))
+
+	br := &replayTestBridge{protocol: serviceMattermost}
+	uOff, _ := newRecordingTestUserBridge(t, "debug = true\ntrace = true\nRedactMessageLogs = \"off\"\n", br)
+	uContent, _ := newRecordingTestUserBridge(t, "debug = true\ntrace = true\nRedactMessageLogs = \"content\"\n", br)
+	uUsers, _ := newRecordingTestUserBridge(t, "debug = true\ntrace = true\nRedactMessageLogs = \"users\"\n", br)
+	uAll, rcAll := newRecordingTestUserBridge(t, "debug = true\ntrace = true\nRedactMessageLogs = \"all\"\n", br)
+
+	aliceTok := config.RedactLogUser(config.RedactLogAll, "alice")
+	bobTok := config.RedactLogUser(config.RedactLogAll, "bob")
+	chanTok := config.RedactLogChannel(config.RedactLogAll, "#secret-room")
+
+	// 1. Blocker #1: redactDecodedMsgForLog never mutates credMsg on wire or double-hashes/double-redacts at Debug.
+	srvAll, ok := uAll.Srv.(*server)
+	if !ok {
+		t.Fatal("expected *server")
+	}
+
+	srvAll.commands = commands{
+		irc.PASS: {
+			Command: irc.PASS,
+			Call:    func(_ Server, _ *User, _ *irc.Message) error { return errors.New("pass failed") },
+		},
+		"@+secret=tok": {
+			Command: "@+secret=tok",
+			Call:    func(_ Server, _ *User, _ *irc.Message) error { return nil },
+		},
+	}
+
+	_ = rcAll.take()
+
+	logBuf.Reset()
+
+	passWithPrefix := &irc.Message{
+		Prefix:  &irc.Prefix{Name: "alice", User: "u-alice", Host: "chat.corp.example"},
+		Command: irc.PASS,
+		Params:  []string{"supersecret"},
+	}
+	credPass := redactIncomingMsg(passWithPrefix)
+	logPass := redactDecodedMsgForLog(uAll, passWithPrefix, credPass, *credPass, config.RedactLogAll)
+	assert.NotSame(t, credPass, logPass, "redactDecodedMsgForLog must not alias credMsg when redacting")
+	assert.Equal(t, "alice", credPass.Name, "credMsg Prefix must remain unmutated for wireErrMsg")
+	assert.Equal(t, aliceTok, logPass.Name, "logMsg Prefix must be single-hashed")
+	assert.NotEqual(t, config.RedactLogUser(config.RedactLogAll, aliceTok), logPass.Name, "must not double-hash pseudonym")
+
+	srvAll.runDecodedCommand(uAll, cmdJob{msg: passWithPrefix})
+
+	wire := rcAll.take()
+	assert.NotContains(t, wire, aliceTok, "wireErrMsg must not leak log pseudonyms")
+	assert.NotContains(t, wire, "supersecret")
+
+	// Orphan tag-only malformed frame at Debug must not mutate credMsg or double-redact [redacted, 3B] -> [redacted, 14B].
+	orphanTag := irc.ParseMessage("@+secret=tok :orphan")
+	credOrphan := redactIncomingMsg(orphanTag)
+	logOrphan := redactDecodedMsgForLog(uAll, orphanTag, credOrphan, *credOrphan, config.RedactLogAll)
+	assert.NotSame(t, credOrphan, logOrphan)
+	assert.Equal(t, "@+secret=tok", credOrphan.Command)
+	assert.Equal(t, "@+secret=[redacted, 3B]", logOrphan.Command)
+
+	logBuf.Reset()
+	srvAll.runDecodedCommand(uAll, cmdJob{msg: orphanTag})
+	assert.Contains(t, logBuf.String(), "@+secret=[redacted, 3B]")
+	assert.NotContains(t, logBuf.String(), "[redacted, 14B]")
+
+	// 2. Blocker #2: Outbound IRCv3-tagged message with redacted tag value still redacts Params[0].
+	logBuf.Reset()
+	uAll.logOutboundMessage(&irc.Message{
+		Command:  "@+client-tag=secret :alice!u-alice@chat.corp.example PRIVMSG",
+		Params:   []string{"#secret-room"},
+		Trailing: "hello",
+	}, false)
+
+	logged := logBuf.String()
+	assert.Contains(t, logged, "@+client-tag=[redacted, 6B]")
+	assert.Contains(t, logged, "PRIVMSG "+chanTok)
+	assert.NotContains(t, logged, "secret-room")
+	assert.NotContains(t, logged, "alice")
+
+	logBuf.Reset()
+	uUsers.logOutboundMessage(&irc.Message{
+		Command: "@+typing=active;+draft/thread=61412345678-1700000000@g.us :alice!u-alice@chat.corp.example TAGMSG",
+		Params:  []string{"bob"},
+	}, false)
+
+	logged = logBuf.String()
+	assert.Contains(t, logged, "TAGMSG "+bobTok)
+	assert.NotContains(t, logged, "bob")
+	assert.NotContains(t, logged, "61412345678")
+
+	// 3. Major #3: Post-strip TAGMSG Params[1] redacts \s and phone/email across content, users, and all without double-redaction.
+	tagMsgEscSpace := &irc.Message{Command: cmdTagMsg, Params: []string{"#secret-room", `secret\s1`, "extra"}}
+	assert.Equal(t, "[redacted, 9B]", redactDecodedMsgForLog(uContent, tagMsgEscSpace, tagMsgEscSpace, *tagMsgEscSpace, config.RedactLogContent).Params[1])
+	assert.Equal(t, "[redacted, 5B]", redactDecodedMsgForLog(uContent, tagMsgEscSpace, tagMsgEscSpace, *tagMsgEscSpace, config.RedactLogContent).Params[2])
+	assert.Equal(t, "[redacted, 9B]", redactDecodedMsgForLog(uAll, tagMsgEscSpace, tagMsgEscSpace, *tagMsgEscSpace, config.RedactLogAll).Params[1])
+
+	tagMsgPhone := &irc.Message{Command: cmdTagMsg, Params: []string{"#secret-room", "+61412345678"}}
+	assert.Equal(t, "[redacted, 12B]", redactDecodedMsgForLog(uContent, tagMsgPhone, tagMsgPhone, *tagMsgPhone, config.RedactLogContent).Params[1])
+	assert.Equal(t, config.RedactLogUser(config.RedactLogAll, "+61412345678"), redactDecodedMsgForLog(uAll, tagMsgPhone, tagMsgPhone, *tagMsgPhone, config.RedactLogAll).Params[1])
+
+	// 4. Major #5: WhatsApp phone number in Ident is redacted at "content" on outbound wire, handleTyping, 311, and 352.
+	logBuf.Reset()
+	uContent.logOutboundMessage(&irc.Message{
+		Prefix:   &irc.Prefix{Name: "alice", User: "+61412345678", Host: "whatsapp"},
+		Command:  irc.PRIVMSG,
+		Params:   []string{"#general"},
+		Trailing: "hi",
+	}, false)
+	assert.NotContains(t, logBuf.String(), "61412345678")
+	assert.Contains(t, logBuf.String(), ":alice![redacted, 12B]@whatsapp")
+
+	assert.NotContains(t, uContent.redactTypingCmdForLog(config.RedactLogContent, "@+typing=active :alice!+61412345678@whatsapp TAGMSG"), "61412345678")
+
+	logBuf.Reset()
+	uContent.logOutboundMessage(&irc.Message{
+		Prefix:   uContent.Srv.Prefix(),
+		Command:  irc.RPL_WHOISUSER,
+		Params:   []string{"me", "alice", "+61412345678", "whatsapp", "*"},
+		Trailing: "Alice Real",
+	}, false)
+	assert.NotContains(t, logBuf.String(), "61412345678")
+
+	logBuf.Reset()
+	uContent.logOutboundMessage(&irc.Message{
+		Prefix:   uContent.Srv.Prefix(),
+		Command:  irc.RPL_WHOREPLY,
+		Params:   []string{"me", "#general", "+61412345678", "whatsapp", "matterircd", "alice", "H"},
+		Trailing: "0 Alice Real",
+	}, false)
+	assert.NotContains(t, logBuf.String(), "61412345678")
+
+	// 5. Major #6: MSTeams PSTN DM conversation ID (19:..._4:+<phone>@unq.gbl.spaces) redacts at all enabled tiers.
+	teamsPSTNDM := "19:8:orgid:11111111-2222-3333-4444-555555555555_4:+61412345678@unq.gbl.spaces"
+	assert.NotContains(t, redactLogID(config.RedactLogContent, teamsPSTNDM), "61412345678")
+	assert.True(t, strings.HasPrefix(redactLogID(config.RedactLogContent, teamsPSTNDM), "[redacted, "))
+	assert.Equal(t, config.RedactLogUser(config.RedactLogUsers, teamsPSTNDM), redactLogID(config.RedactLogUsers, teamsPSTNDM))
+
+	// 6. Major #8: Signal/WhatsApp nick DM fallback, direct ChannelInviteEvent at "content", and mpdm-/dm- GM channels at "users".
+	nickBr := &nickDMTestBridge{replayTestBridge: replayTestBridge{protocol: serviceSignal}}
+	nickDM := &bridge.ChannelInfo{ID: "8708ef7a-defd-42fa-982c-b9e7c3de28f3", Name: "alice", DM: true}
+	assert.NotContains(t, uUsers.formatChannelDesc(t.Context(), nickBr, nickDM), "alice")
+	assert.NotContains(t, uUsers.formatCachedChannelDesc(nickBr, nickDM), "alice")
+
+	rcFallbackDM := &bridge.ChannelInfo{ID: "rc-dm-id", Name: "Alice Smith", DM: true}
+	assert.NotContains(t, uContent.formatCachedChannelDesc(nickBr, rcFallbackDM), "Alice Smith")
+
+	directInvite := &bridge.Event{
+		Type: "channel_invite",
+		Data: &bridge.ChannelInviteEvent{ChannelID: "dm-1", Name: "Alice Smith", Direct: true},
+	}
+	assert.NotContains(t, formatRedactedBridgeEventWithLevel(config.RedactLogContent, directInvite), "Alice Smith")
+
+	assert.Equal(t, "#"+config.RedactLogUser(config.RedactLogUsers, "mpdm-alice--bob-1"), redactLogChannel(config.RedactLogUsers, "#mpdm-alice--bob-1"))
+	assert.Equal(t, "#"+config.RedactLogUser(config.RedactLogUsers, "dm-alice-bob"), redactLogChannel(config.RedactLogUsers, "#dm-alice-bob"))
+	assert.Equal(t, "#general", redactLogChannel(config.RedactLogUsers, "#general"))
+
+	// 7. Minors #9-#12 & nits: time-tag validation, valueless tags, 15B fixed-point, NAMES target, AUTHENTICATE, WHOWAS/USERHOST/MONITOR, join/login PII, hasTypingTag, empty-nick prefix, nil outbound.
+	assert.False(t, isSafeIRCv3TimeTag("+61412345678"))
+	assert.False(t, isSafeIRCv3TimeTag("4111-1111-1111-1111"))
+	assert.True(t, isSafeIRCv3TimeTag("2026-01-02T03:04:05.000Z"))
+	assert.NotContains(t, redactIRCv3TagsForLog(config.RedactLogContent, "@+secret-payload"), "secret-payload")
+	assert.Equal(t, "@bot", redactIRCv3TagsForLog(config.RedactLogAll, "@bot"))
+
+	assert.Equal(t, "<- JOIN :[redacted, 15B]", uAll.incomingLogLineFor(irc.ParseMessage("JOIN :[redacted, 15B]")))
+	assert.NotContains(t, uAll.incomingLogLineFor(irc.ParseMessage("NAMES #secret-room secret.corp.server")), "secret.corp.server")
+
+	assert.Equal(t, "<- AUTHENTICATE [redacted]", uOff.incomingLogLineFor(irc.ParseMessage("AUTHENTICATE dXNlcjpwYXNz")))
+	assert.NotContains(t, uUsers.incomingLogLineFor(irc.ParseMessage("WHOWAS alice")), "alice")
+	assert.NotContains(t, uUsers.incomingLogLineFor(irc.ParseMessage("USERHOST alice bob")), "alice")
+	assert.NotContains(t, uUsers.incomingLogLineFor(irc.ParseMessage("MONITOR + alice,bob")), "bob")
+
+	assert.True(t, strings.HasPrefix(uContent.redactJoinTargetForLog("+61412345678"), "[redacted, "))
+	assert.NotContains(t, uContent.redactLoginFieldForLog(config.RedactLogContent, "https://user:secret@mm.corp.example/api?k=1", true), "secret")
+	assert.NotContains(t, uContent.redactLoginFieldForLog(config.RedactLogContent, "alice@corp.example", false), "corp.example")
+
+	assert.False(t, hasTypingTag("@foo+typing=1 :alice!u@h PRIVMSG"))
+	assert.False(t, uAll.isSafeLogPrefixOrigin("", "alice", "chat.corp.example"))
+	uAll.logOutboundMessageOpts(nil, false, outboundLogOpts{})
+
+	// 8. Matrix v1/v2 homeserver domains in event/thread IDs: preserved at "users", redacted at "all".
+	matrixHostTok := config.RedactLogHost(config.RedactLogAll, "matrix.corp.example")
+	matrixMsgEv := &bridge.Event{
+		Type: "channel_message",
+		Data: &bridge.ChannelMessageEvent{
+			ChannelID: "!room1:matrix.corp.example",
+			MessageID: "$evt123:matrix.corp.example",
+			ParentID:  "$root99:matrix.corp.example",
+			Sender:    &bridge.UserInfo{Nick: "alice"},
+			Text:      "hello",
+		},
+	}
+
+	evUsers := formatRedactedBridgeEventWithLevel(config.RedactLogUsers, matrixMsgEv)
+	assert.Contains(t, evUsers, "msgID=$evt123:matrix.corp.example")
+	assert.Contains(t, evUsers, "parentID=$root99:matrix.corp.example")
+	assert.NotContains(t, evUsers, "alice")
+
+	evAll := formatRedactedBridgeEventWithLevel(config.RedactLogAll, matrixMsgEv)
+	assert.Contains(t, evAll, "msgID=$evt123:"+matrixHostTok)
+	assert.Contains(t, evAll, "parentID=$root99:"+matrixHostTok)
+	assert.NotContains(t, evAll, "matrix.corp.example")
+
+	assert.Equal(t, "@@$evt123:matrix.corp.example", redactPostIDHostForLog(config.RedactLogUsers, "@@$evt123:matrix.corp.example"))
+	assert.Equal(t, "@@$evt123:"+matrixHostTok, redactPostIDHostForLog(config.RedactLogAll, "@@$evt123:matrix.corp.example"))
+
+	replyErrUsers, changedUsers := redactDeliveryErrorTrailing(config.RedactLogUsers, "could not reply to thread evt123:matrix.corp.example: upstream boom")
+	assert.True(t, changedUsers)
+	assert.Contains(t, replyErrUsers, "evt123:matrix.corp.example")
+	assert.NotContains(t, replyErrUsers, "upstream boom")
+
+	replyErrAll, changedAll := redactDeliveryErrorTrailing(config.RedactLogAll, "could not reply to thread evt123:matrix.corp.example: upstream boom")
+	assert.True(t, changedAll)
+	assert.Contains(t, replyErrAll, "evt123:"+matrixHostTok)
+	assert.NotContains(t, replyErrAll, "matrix.corp.example")
+
+	quoteErrAll, changedQuote := redactDeliveryErrorTrailing(config.RedactLogAll, "could not quote post evt123:matrix.corp.example: upstream boom")
+	assert.True(t, changedQuote)
+	assert.Contains(t, quoteErrAll, "evt123:"+matrixHostTok)
+	assert.NotContains(t, quoteErrAll, "matrix.corp.example")
+}
+
 func TestTieredRedactionZeroAllocWhenDisabled(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping allocation assertions in short mode")
@@ -846,6 +1098,25 @@ func TestTieredRedactionZeroAllocWhenDisabled(t *testing.T) {
 		uAll.logOutboundMessage(namesMsg, false)
 	})
 	assert.Zero(t, allocs, "trace-only 353 at DebugLevel")
+
+	// Trace-only inbound PING in runDecodedCommand allocates 0 times at DebugLevel even with RedactMessageLogs="all".
+	srvAll, ok := uAll.Srv.(*server)
+	if !ok {
+		t.Fatal("expected *server")
+	}
+
+	srvAll.commands = commands{
+		irc.PING: {
+			Command: irc.PING,
+			Call:    func(_ Server, _ *User, _ *irc.Message) error { return nil },
+		},
+	}
+
+	pingJob := cmdJob{msg: &irc.Message{Command: irc.PING, Params: []string{"matterircd"}}}
+	allocs = testing.AllocsPerRun(100, func() {
+		srvAll.runDecodedCommand(uAll, pingJob)
+	})
+	assert.Zero(t, allocs, "trace-only PING in runDecodedCommand at DebugLevel")
 
 	// isTraceOnlyOutboundCmd allocates 0 times for standard and @time-tagged non-trace messages.
 	taggedOut := &irc.Message{Command: "@time=2026-01-02T03:04:05.000Z :alice!u@h PRIVMSG"}

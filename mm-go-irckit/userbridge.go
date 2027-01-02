@@ -1221,7 +1221,8 @@ func (u *User) handleDirectMessageEvent(br bridge.Bridger, sessionGen uint64, ev
 
 	if isNewPost && event.MessageID != "" && u.hasDeliveredID(dmKey, event.MessageID) {
 		if !dmLogExcluded && debugEnabled {
-			logger.Debugf("Skipping duplicate direct message %s in %s", event.MessageID, redactLogID(u.redactLogLevel(), dmKey))
+			level := u.redactLogLevel()
+			logger.Debugf("Skipping duplicate direct message %s in %s", redactLogID(level, event.MessageID), redactLogID(level, dmKey))
 		}
 
 		return true
@@ -1827,7 +1828,8 @@ func (u *User) handleChannelMessageEvent(br bridge.Bridger, sessionGen uint64, e
 	isNewPost := isNewPostEvent(event.Event)
 	if isNewPost && event.MessageID != "" && u.hasDeliveredID(event.ChannelID, event.MessageID) {
 		if debugEnabled && !chanMsgLogExcluded {
-			logger.Debugf("Skipping duplicate channel message %s in %s", event.MessageID, redactLogID(u.redactLogLevel(), event.ChannelID))
+			level := u.redactLogLevel()
+			logger.Debugf("Skipping duplicate channel message %s in %s", redactLogID(level, event.MessageID), redactLogID(level, event.ChannelID))
 		}
 
 		return true
@@ -2304,7 +2306,7 @@ func (u *User) handleFileEvent(br bridge.Bridger, sessionGen uint64, event *brid
 					fileLabel = config.RedactLogPayload(fileLabel)
 				}
 
-				logger.Debugf("Skipping duplicate file %q for message %s in %s", fileLabel, event.MessageID, redactLogID(level, seenKey))
+				logger.Debugf("Skipping duplicate file %q for message %s in %s", fileLabel, redactLogID(level, event.MessageID), redactLogID(level, seenKey))
 			}
 
 			continue
@@ -3994,7 +3996,7 @@ func (u *User) formatChannelDesc(ctx context.Context, br bridge.Bridger, brchann
 	}
 
 	if br != nil && br.IsDMChannelName(brchannel.Name) {
-		return u.formatDMChannelDesc(ctx, br, brchannel.Name)
+		return u.formatDMChannelDesc(ctx, br, brchannel)
 	}
 
 	if u.isAnyDMChannel(br, brchannel) {
@@ -4017,7 +4019,7 @@ func (u *User) formatCachedChannelDesc(br bridge.Bridger, brchannel *bridge.Chan
 	}
 
 	if br != nil && br.IsDMChannelName(brchannel.Name) {
-		return u.formatCachedDMChannelDesc(br, brchannel.Name)
+		return u.formatCachedDMChannelDesc(br, brchannel)
 	}
 
 	if u.isAnyDMChannel(br, brchannel) {
@@ -4031,27 +4033,37 @@ func (u *User) formatCachedChannelDesc(br bridge.Bridger, brchannel *bridge.Chan
 	return redactLogChannel(u.redactLogLevel(), brchannel.Name)
 }
 
-func (u *User) formatCachedDMChannelDesc(br bridge.Bridger, channelName string) string {
+func redactDMUserIDForLog(level config.RedactLogLevel, userID, channelName, channelID string) string {
+	if userID == channelName {
+		return redactDMNameForLog(level, channelName, channelID)
+	}
+
+	return redactLogID(level, userID)
+}
+
+func (u *User) formatCachedDMChannelDesc(br bridge.Bridger, brchannel *bridge.ChannelInfo) string {
 	level := u.redactLogLevel()
+	channelName := brchannel.Name
 
 	otherUserID, ok := br.GetDMOtherUserID(channelName, u.getUser())
 	if !ok {
-		return fmt.Sprintf("DM (%s)", redactLogID(level, channelName))
+		return fmt.Sprintf("DM (%s)", redactDMNameForLog(level, channelName, brchannel.ID))
 	}
 
 	if u.Srv != nil {
 		if cached, exists := u.Srv.HasUserID(otherUserID); exists {
 			if nick := u.sanitizeNick(cached.getNick()); nick != "" {
-				return fmt.Sprintf("DM with %s (%s)", u.redactLogUserNick(level, nick), redactLogID(level, otherUserID))
+				return fmt.Sprintf("DM with %s (%s)", u.redactLogUserNick(level, nick), redactDMUserIDForLog(level, otherUserID, channelName, brchannel.ID))
 			}
 		}
 	}
 
-	return fmt.Sprintf("DM (%s)", redactLogID(level, otherUserID))
+	return fmt.Sprintf("DM (%s)", redactDMUserIDForLog(level, otherUserID, channelName, brchannel.ID))
 }
 
-func (u *User) formatDMChannelDesc(ctx context.Context, br bridge.Bridger, channelName string) string {
+func (u *User) formatDMChannelDesc(ctx context.Context, br bridge.Bridger, brchannel *bridge.ChannelInfo) string {
 	level := u.redactLogLevel()
+	channelName := brchannel.Name
 
 	if mUser := br.GetDMUser(ctx, channelName); mUser != nil {
 		nick := u.sanitizeNick(mUser.Nick)
@@ -4060,17 +4072,20 @@ func (u *User) formatDMChannelDesc(ctx context.Context, br bridge.Bridger, chann
 		}
 
 		if nick != "" {
-			id := cmp.Or(mUser.User, channelName)
+			id := redactDMNameForLog(level, channelName, brchannel.ID)
+			if mUser.User != "" {
+				id = redactLogID(level, mUser.User)
+			}
 
-			return fmt.Sprintf("DM with %s (%s)", u.redactLogUserNick(level, nick), redactLogID(level, id))
+			return fmt.Sprintf("DM with %s (%s)", u.redactLogUserNick(level, nick), id)
 		}
 	}
 
 	if otherUserID, ok := br.GetDMOtherUserID(channelName, u.getUser()); ok {
-		return fmt.Sprintf("DM with UNKNOWN (%s)", redactLogID(level, otherUserID))
+		return fmt.Sprintf("DM with UNKNOWN (%s)", redactDMUserIDForLog(level, otherUserID, channelName, brchannel.ID))
 	}
 
-	return fmt.Sprintf("DM (%s)", redactLogID(level, channelName))
+	return fmt.Sprintf("DM (%s)", redactDMNameForLog(level, channelName, brchannel.ID))
 }
 
 type replayResult struct {
@@ -6261,7 +6276,8 @@ func (u *User) prefixContext(channelID, messageID, parentID, event string) {
 
 func (u *User) prefixContextFor(br bridge.Bridger, channelID, messageID, parentID, event string, logExcluded ...bool) string {
 	if (len(logExcluded) == 0 || !logExcluded[0]) && logger.Logger.IsLevelEnabled(logrus.TraceLevel) {
-		logger.Tracef("prefixContext ch %s msg %s parent %s event %s", redactLogID(u.redactLogLevel(), channelID), messageID, parentID, event)
+		level := u.redactLogLevel()
+		logger.Tracef("prefixContext ch %s msg %s parent %s event %s", redactLogID(level, channelID), redactLogID(level, messageID), redactLogID(level, parentID), event)
 	}
 
 	// If the MessageID was deliberately blanked out (e.g., for system messages),
@@ -7493,7 +7509,7 @@ func (u *User) flushLastViewedAt() {
 		recordBoltLastViewedFlush(err)
 
 		if err != nil {
-			logger.Errorf("Failed to flush last viewed times: %v", err)
+			logger.Errorf("Failed to flush last viewed times: %v", u.redactErrForLog(err))
 			u.requeuePendingLastViewed(target, batch)
 		}
 	}
@@ -7646,7 +7662,9 @@ func (u *User) saveGlobalLastEventTimeFor(br bridge.Bridger, timestamp int64) {
 	recordBoltLastEventFlush(err)
 
 	if err != nil {
-		logger.Debugf("global last event time flush failed: %v", err)
+		if logger.Logger.IsLevelEnabled(logrus.DebugLevel) {
+			logger.Debugf("global last event time flush failed: %v", u.redactErrForLog(err))
+		}
 
 		return
 	}

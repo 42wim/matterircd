@@ -255,6 +255,7 @@ var (
 	logger            atomic.Pointer[logrus.Entry]
 	userAgent         atomic.Pointer[string]
 	redactMessageLogs atomic.Bool
+	redactModelFn     atomic.Pointer[func(string) string]
 )
 
 // SetLogger sets the logger for the ai package.
@@ -267,9 +268,68 @@ func SetRedactMessageLogs(enabled bool) {
 	redactMessageLogs.Store(enabled)
 }
 
+// SetRedactModelFunc configures an optional model-path redactor (e.g., to
+// pseudonymize Vertex AI "projects/<project>/..." paths with session-correlated
+// team tokens at RedactMessageLogs="all"). Pass nil to clear.
+func SetRedactModelFunc(fn func(string) string) {
+	if fn == nil {
+		redactModelFn.Store(nil)
+
+		return
+	}
+
+	redactModelFn.Store(&fn)
+}
+
 // RedactMessageLogsEnabled reports whether sensitive log redaction is active in ai logs.
 func RedactMessageLogsEnabled() bool {
 	return redactMessageLogs.Load()
+}
+
+func indexAIProjectsSegment(s string) int {
+	const seg = "projects/"
+
+	for i := 0; i+len(seg) <= len(s); i++ {
+		if (i == 0 || s[i-1] == '/') && strings.EqualFold(s[i:i+len(seg)], seg) {
+			return i
+		}
+	}
+
+	return -1
+}
+
+func redactAIModelForLog(model string) string {
+	if fn := redactModelFn.Load(); fn != nil && *fn != nil {
+		return (*fn)(model)
+	}
+
+	if !redactMessageLogs.Load() || model == "" {
+		return model
+	}
+
+	trimmed := strings.TrimSpace(model)
+	if len(trimmed) < len("projects/a") {
+		return model
+	}
+
+	idx := indexAIProjectsSegment(trimmed)
+	if idx < 0 {
+		return model
+	}
+
+	after := trimmed[idx+len("projects/"):]
+	proj, rest, hasSlash := strings.Cut(after, "/")
+
+	if proj == "" {
+		return model
+	}
+
+	prefix := trimmed[:idx+len("projects/")]
+	if !hasSlash {
+		return prefix + redactedAIBytesError(len(proj)).Error()
+	}
+
+	return prefix + redactedAIBytesError(len(proj)).Error() + "/" + rest
 }
 
 type redactedAIBytesError int

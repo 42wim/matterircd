@@ -354,22 +354,18 @@ func notifyJoinNicklistFailure(s Server, u *User, proto, channel string) {
 		return
 	}
 
-	level := u.redactLogLevel()
-	if strings.ContainsAny(channel, " \t") || level.RedactChannels() {
-		redactedChan := redactLogChannel(level, channel)
-		if strings.ContainsAny(channel, " \t") {
-			redactedChan = config.RedactLogPayload(channel)
+	if level := u.redactLogLevel(); level.Enabled() {
+		if redactedChan := u.redactJoinTargetForLog(channel); redactedChan != channel {
+			redactedErrMsg := fmt.Sprintf("Warning: Failed to fetch the user list for %s (timeout). You have joined the channel, but the nicklist may be incomplete.", redactedChan)
+			_ = u.encodeNoticeWithRedactedTrailing(&irc.Message{
+				Prefix:   s.Prefix(),
+				Command:  irc.NOTICE,
+				Params:   []string{u.getNick()},
+				Trailing: errMsg,
+			}, redactedErrMsg)
+
+			return
 		}
-
-		redactedErrMsg := fmt.Sprintf("Warning: Failed to fetch the user list for %s (timeout). You have joined the channel, but the nicklist may be incomplete.", redactedChan)
-		_ = u.encodeNoticeWithRedactedTrailing(&irc.Message{
-			Prefix:   s.Prefix(),
-			Command:  irc.NOTICE,
-			Params:   []string{u.getNick()},
-			Trailing: errMsg,
-		}, redactedErrMsg)
-
-		return
 	}
 
 	_ = s.EncodeMessage(u, irc.NOTICE, []string{u.getNick()}, errMsg)
@@ -2499,7 +2495,7 @@ func resolveThreadTarget(s Server, u *User, channelName, threadID string) (strin
 	if postChannelID == "" {
 		if logger.Logger.IsLevelEnabled(logrus.TraceLevel) {
 			level := u.redactLogLevel()
-			logger.Tracef("resolveThreadTarget: channel of post %s unknown (not cached?), cannot verify it belongs to channel %s (%s)", threadID, u.redactLogTarget(level, channelName), redactLogID(level, targetChannelID))
+			logger.Tracef("resolveThreadTarget: channel of post %s unknown (not cached?), cannot verify it belongs to channel %s (%s)", redactPostIDHostForLog(level, threadID), u.redactLogTarget(level, channelName), redactLogID(level, targetChannelID))
 		}
 
 		return "", nil
@@ -2507,7 +2503,7 @@ func resolveThreadTarget(s Server, u *User, channelName, threadID string) (strin
 
 	if logger.Logger.IsLevelEnabled(logrus.TraceLevel) {
 		level := u.redactLogLevel()
-		logger.Tracef("resolveThreadTarget: post %s is in channel %s, not channel %s (%s)", threadID, redactLogID(level, postChannelID), u.redactLogTarget(level, channelName), redactLogID(level, targetChannelID))
+		logger.Tracef("resolveThreadTarget: post %s is in channel %s, not channel %s (%s)", redactPostIDHostForLog(level, threadID), redactLogID(level, postChannelID), u.redactLogTarget(level, channelName), redactLogID(level, targetChannelID))
 	}
 
 	return "", nil

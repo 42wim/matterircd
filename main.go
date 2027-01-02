@@ -486,7 +486,7 @@ func setupLogReloadHook(cfg *config.Config) func() {
 		}
 
 		if redactChanged {
-			setAIRedactMessageLogs(redact.Enabled())
+			setAIRedactMessageLogs(redact)
 
 			if redact.Enabled() {
 				logger.Infof("enabling message log redaction (level: %s)", redact)

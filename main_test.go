@@ -1195,7 +1195,13 @@ func TestSetupLogReloadHookRedactMessageLogs(t *testing.T) {
 
 	prevAIRedact := aiRedactMessageLogsEnabled()
 
-	t.Cleanup(func() { setAIRedactMessageLogs(prevAIRedact) })
+	t.Cleanup(func() {
+		if prevAIRedact {
+			setAIRedactMessageLogs(config.RedactLogContent)
+		} else {
+			setAIRedactMessageLogs(config.RedactLogOff)
+		}
+	})
 
 	// Live reload disabling RedactMessageLogs announces disabling.
 	logBuf.Reset()

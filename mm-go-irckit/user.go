@@ -1660,7 +1660,7 @@ func hasTypingTag(rawCmd string) bool {
 	}
 
 	tags, _, _ := strings.Cut(rawCmd, " ")
-	if strings.Contains(tags, "+typing=") {
+	if strings.HasPrefix(tags, "@+typing=") {
 		return true
 	}
 
@@ -1698,7 +1698,7 @@ func isTraceOnlyOutboundCmd(msg *irc.Message) bool {
 
 func (u *User) logOutboundMessageOpts(msg *irc.Message, skipLog bool, opts outboundLogOpts) {
 	// msg.String() and isSensitiveServiceMsg() allocate, skip them when nobody reads the log.
-	if skipLog || !logger.Logger.IsLevelEnabled(logrus.DebugLevel) {
+	if msg == nil || skipLog || !logger.Logger.IsLevelEnabled(logrus.DebugLevel) {
 		return
 	}
 
@@ -1729,14 +1729,14 @@ func (u *User) logOutboundMessageOpts(msg *irc.Message, skipLog bool, opts outbo
 		case opts.redactNotice:
 			logMsg = redactServerNoticeForLog(msg)
 		default:
-			logMsg = u.redactOutboundMsgForLog(msg)
+			logMsg = u.redactOutboundMsgForLogWithLevel(msg, level)
 		}
 
 		owned := logMsg != msg
 		if level.RedactUsers() {
 			logMsg = u.redactOutboundIdentitiesOwned(logMsg, level, owned)
-		} else if strings.HasPrefix(logMsg.Command, "@") {
-			logMsg = redactOutboundTagsForLog(logMsg, level, &owned)
+		} else {
+			logMsg = u.redactOutboundContentPII(logMsg, level, owned)
 		}
 	}
 
@@ -1967,7 +1967,9 @@ func (u *User) Decode() {
 						bufferedMsg = nil
 					}
 
-					logger.Tracef("decode buffer goroutine exiting for %s", u.redactLogUserNick(u.redactLogLevel(), u.getNick()))
+					if logger.Logger.IsLevelEnabled(logrus.TraceLevel) {
+						logger.Tracef("decode buffer goroutine exiting for %s", u.redactLogUserNick(u.redactLogLevel(), u.getNick()))
+					}
 
 					return
 				}
@@ -2413,7 +2415,7 @@ func isSensitiveIncomingMsg(msg *irc.Message) bool {
 	cmd, params := unwrapIncomingCommand(msg)
 
 	switch {
-	case cmd == irc.PASS:
+	case cmd == irc.PASS || cmd == cmdAuthenticate:
 		return true
 	case cmd == irc.PRIVMSG && len(params) > 0 && isServiceBot(params[0]):
 		return isSensitiveServiceTrailing(msg.Trailing) || (len(params) > 1 && isLoginToken(params[1]))
@@ -2424,6 +2426,7 @@ func isSensitiveIncomingMsg(msg *irc.Message) bool {
 
 const (
 	capServerTime         = "server-time"
+	cmdAuthenticate       = "AUTHENTICATE"
 	redactedParam         = "<redacted>"
 	redactedLoginTrailing = "login [redacted]"
 )
@@ -2441,9 +2444,9 @@ func redactIncomingMsg(msg *irc.Message) *irc.Message {
 	redacted := *msg
 	hasTags := strings.HasPrefix(msg.Command, "@")
 
-	if cmd == irc.PASS {
+	if cmd == irc.PASS || cmd == cmdAuthenticate {
 		if hasTags {
-			redacted.Params = []string{irc.PASS, redactedParam}
+			redacted.Params = []string{cmd, redactedParam}
 		} else {
 			redacted.Params = []string{redactedParam}
 		}
@@ -2480,6 +2483,8 @@ func incomingLogLine(msg *irc.Message) string {
 		return "<- PRIVMSG " + params[0] + " :login [redacted]"
 	case cmd == irc.PASS:
 		return "<- PASS [redacted]"
+	case cmd == cmdAuthenticate:
+		return "<- AUTHENTICATE [redacted]"
 	default:
 		return "<- " + msg.String()
 	}

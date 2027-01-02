@@ -1112,7 +1112,7 @@ func redactDecodedMsgForLog(u *User, origMsg, credMsg *irc.Message, preMsg irc.M
 	}
 
 	if credMsg != origMsg {
-		owned := true
+		owned := false
 		work := credMsg
 
 		if strings.HasPrefix(work.Command, "@") {
@@ -1128,16 +1128,19 @@ func redactDecodedMsgForLog(u *User, origMsg, credMsg *irc.Message, preMsg irc.M
 
 	snap := preMsg
 
-	redacted := redactInboundContentMsgWithServiceCheck(&snap, u.isActiveServiceBotTarget)
-	trailingRedacted := redacted != &snap && redacted.Trailing != snap.Trailing
+	redacted, trailingRedacted := redactInboundContentMsgForLevel(&snap, level, u.isActiveServiceBotTarget)
 	owned := true
 
 	if level.RedactUsers() {
-		return u.redactInboundIdentitiesWithState(redacted, level, owned, trailingRedacted)
+		return u.redactInboundIdentitiesWithState(redacted, level, owned, trailingRedacted, true)
 	}
 
 	if strings.HasPrefix(redacted.Command, "@") {
-		return redactInboundTagsForLog(redacted, level, &owned)
+		redacted = redactInboundTagsForLog(redacted, level, &owned)
+	}
+
+	if redacted.Prefix != nil {
+		redacted = u.redactMessagePrefixOnly(redacted, level, &owned)
 	}
 
 	return redacted
