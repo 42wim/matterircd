@@ -4,6 +4,7 @@ import (
 	"crypto/tls"
 	"net"
 	"net/http"
+	"sync/atomic"
 	"time"
 
 	"github.com/sirupsen/logrus"
@@ -44,12 +45,13 @@ func newTransport(o *options) *http.Transport {
 }
 
 type apiLogTransport struct {
-	next   http.RoundTripper
-	logger *logrus.Entry
-	stats  *apiStatsCounters
+	next       http.RoundTripper
+	logger     *logrus.Entry
+	stats      *apiStatsCounters
+	redactLogs *atomic.Int32
 }
 
-func newAPILogTransport(next http.RoundTripper, logger *logrus.Entry, stats ...*apiStatsCounters) http.RoundTripper {
+func newAPILogTransport(next http.RoundTripper, logger *logrus.Entry, stats ...*apiStatsCounters) *apiLogTransport {
 	if next == nil {
 		next = http.DefaultTransport
 	}
@@ -83,15 +85,28 @@ func (t *apiLogTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	rawDuration := time.Since(start)
 	t.stats.recordHTTP(rawDuration, resp, err)
 
-	duration := rawDuration.Round(time.Millisecond)
 	if err != nil {
-		t.logger.Warnf("%s %s: %s (%s)", req.Method, req.URL.Path, err, duration)
+		if entryEnabled(t.logger, logrus.WarnLevel) {
+			var path string
+			if req != nil && req.URL != nil {
+				path = req.URL.Path
+			}
+
+			t.logger.Warnf("%s %s: %s (%s)", req.Method, path, redactErrValue(redactLevelFromAtomic(t.redactLogs), err), rawDuration.Round(time.Millisecond))
+		}
 
 		return resp, err
 	}
 
 	// Only log the path, never query parameters which may carry identifiers or tokens.
-	t.logger.Warnf("%s %s: %d (%s)", req.Method, req.URL.Path, resp.StatusCode, duration)
+	if entryEnabled(t.logger, logrus.WarnLevel) {
+		var path string
+		if req != nil && req.URL != nil {
+			path = req.URL.Path
+		}
+
+		t.logger.Warnf("%s %s: %d (%s)", req.Method, path, resp.StatusCode, rawDuration.Round(time.Millisecond))
+	}
 
 	return resp, nil
 }

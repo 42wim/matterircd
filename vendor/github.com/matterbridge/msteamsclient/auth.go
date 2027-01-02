@@ -132,7 +132,7 @@ func (c *Client) Authenticate(ctx context.Context) error {
 			return nil
 		}
 
-		c.logger.Warnf("Refresh token login failed, falling back if interactive: %v", err)
+		c.logger.Warnf("Refresh token login failed, falling back if interactive: %v", c.redactErr(err))
 
 		if c.OnAuthPrompt == nil {
 			return err
@@ -212,7 +212,7 @@ func (c *Client) handleSessionExpired(err error) {
 
 	c.sessionExpiredErr.Store(&err)
 
-	c.logger.Errorf("Microsoft Teams session expired; stopping background loops (re-authentication required): %v", err)
+	c.logger.Errorf("Microsoft Teams session expired; stopping background loops (re-authentication required): %v", c.redactErr(err))
 	wasConnected := c.connected.Swap(false)
 	c.wsConnected.Store(false)
 
@@ -735,7 +735,9 @@ func (c *Client) exchangeSkypeToken(ctx context.Context, spacesToken string) err
 			return nil
 		}
 
-		c.logger.Debugf("Work authsvc failed under auto account detection (%v); trying consumer authz", err)
+		if c.debugEnabled() {
+			c.logger.Debugf("Work authsvc failed under auto account detection (%v); trying consumer authz", c.redactErr(err))
+		}
 
 		consumerErr := c.exchangeConsumerSkypeToken(ctx, spacesToken)
 		if consumerErr != nil {
@@ -780,7 +782,7 @@ func (c *Client) postAuthsvc(ctx context.Context, endpoint, bearerToken string) 
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("msteamsclient: authsvc request failed: %w", err)
+		return nil, fmt.Errorf("msteamsclient: authsvc request failed: %w", sanitizeRequestError(err))
 	}
 
 	defer resp.Body.Close()
@@ -991,7 +993,7 @@ func (c *Client) postForm(ctx context.Context, endpoint string, form url.Values)
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return nil, 0, err
+		return nil, 0, sanitizeRequestError(err)
 	}
 
 	defer resp.Body.Close()

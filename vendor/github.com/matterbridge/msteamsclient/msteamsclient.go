@@ -156,6 +156,7 @@ type Client struct {
 	trouterOverlapWait func(oldSessCtx, nextCtx context.Context, nextExited <-chan struct{})
 
 	httpClient *http.Client
+	redactLogs atomic.Int32
 	apiStats   apiStatsCounters
 
 	postCache     *lru.Cache[string, *ChatMessage]
@@ -247,9 +248,12 @@ func (c *Client) initHTTPClient() {
 		timeout = time.Duration(c.Timeout) * time.Second
 	}
 
+	tr := newAPILogTransport(c.newHTTPTransport(), c.apiLogger, &c.apiStats)
+	tr.redactLogs = &c.redactLogs
+
 	c.httpClient = &http.Client{
 		Timeout:   timeout,
-		Transport: newAPILogTransport(c.newHTTPTransport(), c.apiLogger, &c.apiStats),
+		Transport: tr,
 		CheckRedirect: func(*http.Request, []*http.Request) error {
 			return http.ErrUseLastResponse
 		},
@@ -425,7 +429,7 @@ func (c *Client) Login(ctx context.Context) error {
 			return c.storedSessionExpiredErr(err)
 		}
 
-		c.logger.Warnf("Initial channel sync failed: %v", err)
+		c.logger.Warnf("Initial channel sync failed: %v", c.redactErr(err))
 	}
 
 	if c.sessionExpired.Load() {
@@ -458,9 +462,9 @@ func (c *Client) logAuthenticatedIdentity() {
 	c.CacheUser(me)
 
 	if me.TenantID != "" {
-		c.logger.Infof("found our tenant %s (user: %s)", me.TenantID, me.MRI)
+		c.logger.Infof("found our tenant %s (user: %s)", c.redactChannel(me.TenantID), c.redactUser(me.MRI))
 	} else {
-		c.logger.Infof("found our account %s (id: %s)", c.effectiveAccountType(), me.MRI)
+		c.logger.Infof("found our account %s (id: %s)", c.effectiveAccountType(), c.redactUser(me.MRI))
 	}
 }
 
@@ -644,14 +648,18 @@ func (c *Client) shouldRetryHTTP(ctx context.Context, method, rawURL string, kin
 	case status == http.StatusUnauthorized && attempt == 0:
 		return c.handleHTTPUnauthorized(ctx, kind, scope)
 	case status == http.StatusTooManyRequests && attempt < maxRetries:
-		c.logger.Warnf("Rate limited (429) on %s %s, waiting %s (attempt %d/%d)",
-			method, sanitizeURLForErr(rawURL), retryAfter, attempt+1, maxRetries)
+		if c.warnEnabled() {
+			c.logger.Warnf("Rate limited (429) on %s %s, waiting %s (attempt %d/%d)",
+				method, c.redactURLForLog(rawURL), retryAfter, attempt+1, maxRetries)
+		}
 
 		return true, sleepContext(ctx, retryAfter)
 	case status >= http.StatusInternalServerError && attempt < maxRetries:
 		backoff := time.Duration(attempt+1) * time.Second
-		c.logger.Warnf("Transient error %d on %s %s, backing off: %s (attempt %d/%d)",
-			status, method, sanitizeURLForErr(rawURL), backoff, attempt+1, maxRetries)
+		if c.warnEnabled() {
+			c.logger.Warnf("Transient error %d on %s %s, backing off: %s (attempt %d/%d)",
+				status, method, c.redactURLForLog(rawURL), backoff, attempt+1, maxRetries)
+		}
 
 		return true, sleepContext(ctx, backoff)
 	default:
@@ -669,8 +677,10 @@ func (c *Client) handleRequestError(ctx context.Context, method, rawURL string, 
 	}
 
 	backoff := time.Duration(attempt+1) * time.Second
-	c.logger.Warnf("Network error on %s %s (%v), backing off: %s (attempt %d/%d)",
-		method, sanitizeURLForErr(rawURL), reqErr, backoff, attempt+1, maxRetries)
+	if c.warnEnabled() {
+		c.logger.Warnf("Network error on %s %s (%v), backing off: %s (attempt %d/%d)",
+			method, c.redactURLForLog(rawURL), c.redactErr(reqErr), backoff, attempt+1, maxRetries)
+	}
 
 	return true, sleepContext(ctx, backoff)
 }
@@ -728,7 +738,7 @@ func (c *Client) doRawOnce(ctx context.Context, method, rawURL string, kind auth
 
 		resp, err := c.httpClient.Do(req)
 		if err != nil {
-			return nil, 0, 0, err
+			return nil, 0, 0, sanitizeRequestError(err)
 		}
 
 		if isRedirectStatus(resp.StatusCode) && redirect < maxRedirects {
@@ -913,10 +923,5 @@ func sleepContext(ctx context.Context, d time.Duration) error {
 }
 
 func sanitizeURLForErr(rawURL string) string {
-	before, _, found := strings.Cut(rawURL, "?")
-	if found {
-		return before
-	}
-
-	return rawURL
+	return sanitizeURLString(rawURL)
 }

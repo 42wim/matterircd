@@ -120,6 +120,7 @@ type Client struct {
 	watchdogResetWall    atomic.Int64
 	watchdogResetSeq     atomic.Uint64
 	watchdogClock        func() time.Time
+	redactLogs           atomic.Int32
 	apiStats             apiStatsCounters
 
 	sm        *signalmeow.Client
@@ -175,7 +176,10 @@ func New(cred Credentials) *Client {
 	}
 }
 
-// SetLogLevel sets the log level for signalclient internal logging.
+// SetLogLevel sets the log level for signalclient internal logging and
+// signalmeow WebSocket lifecycle logs. Lowering verbosity and benign
+// WebSocket disconnect downgrades take effect immediately; raising verbosity
+// for already-running signalmeow receive loops takes effect on the next Login.
 func (c *Client) SetLogLevel(level string) {
 	l, err := logrus.ParseLevel(level)
 	if err != nil {
@@ -185,9 +189,9 @@ func (c *Client) SetLogLevel(level string) {
 	}
 }
 
-// SetLogAPICalls sets the log level for signalmeow / Signal API call logging.
-// Per-call API logs update immediately; already-running signalmeow WebSocket
-// receive loops pick up level changes on reconnect.
+// SetLogAPICalls sets the log level for signalmeow RPC/HTTP and Signal API
+// call logging. Per-call API logs update immediately; already-running
+// signalmeow receive loops pick up verbosity increases on the next Login.
 func (c *Client) SetLogAPICalls(level string) {
 	l, err := logrus.ParseLevel(level)
 	if err != nil {
@@ -273,7 +277,7 @@ func (c *Client) Login(ctx context.Context) error {
 	}
 
 	loginCtx, cancel := context.WithCancel(ctx)
-	zlog := newZerologger(c.apiLogger)
+	zlog := newSessionZerologger(c.logger, c.apiLogger, &c.closing, &c.redactLogs)
 	loginCtx = zlog.WithContext(loginCtx)
 	sm := signalmeow.NewClient(device, zlog, c.handleSignalEvent)
 

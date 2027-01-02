@@ -313,7 +313,9 @@ func (c *Client) resolveUsers(ctx context.Context, mris []string, singleAttempt 
 				return result, normErr
 			}
 
-			c.logger.Debugf("fetchShortProfile failed for %d users: %v", len(chunk), err)
+			if c.debugEnabled() {
+				c.logger.Debugf("fetchShortProfile failed for %d users: %v", len(chunk), c.redactErr(err))
+			}
 
 			if firstErr == nil {
 				firstErr = err
@@ -404,7 +406,9 @@ func (c *Client) searchUsersMiddleTier(ctx context.Context, query string, limit 
 
 	err := c.doJSON(ctx, http.MethodPost, searchURL, authSkypeAndBearer, c.middleTierScope(), query, &resp)
 	if err != nil {
-		c.logger.Debugf("Middle-Tier user search failed (%v); falling back to cached directory", err)
+		if c.debugEnabled() {
+			c.logger.Debugf("Middle-Tier user search failed (%v); falling back to cached directory", c.redactErr(err))
+		}
 
 		return nil
 	}
@@ -681,7 +685,9 @@ func (c *Client) fetchPresenceBatch(ctx context.Context, presenceURL string, chu
 	}
 
 	if err != nil {
-		c.logger.Debugf("Presence batch fetch failed for %d users: %v", len(chunk), err)
+		if c.debugEnabled() {
+			c.logger.Debugf("Presence batch fetch failed for %d users: %v", len(chunk), c.redactErr(err))
+		}
 
 		return err
 	}

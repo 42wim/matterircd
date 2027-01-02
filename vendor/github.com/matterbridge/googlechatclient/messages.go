@@ -599,7 +599,9 @@ func (c *Client) SearchMessages(ctx context.Context, query string, limit int) ([
 		return nil, ctx.Err()
 	}
 
-	c.logger.Debugf("Server-side search failed, falling back to local scan: %v", err)
+	if c.debugEnabled() {
+		c.logger.Debugf("Server-side search failed, falling back to local scan: %v", c.redactErr(err))
+	}
 
 	return c.searchMessagesLocal(ctx, strings.ToLower(trimmed), limit)
 }

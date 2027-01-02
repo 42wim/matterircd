@@ -137,6 +137,7 @@ type Client struct {
 	watchdogResetWall      atomic.Int64
 	watchdogResetSeq       atomic.Uint64
 	watchdogClock          func() time.Time
+	redactLogs             atomic.Int32
 	apiStats               apiStatsCounters
 
 	wa                     *whatsmeow.Client
@@ -278,7 +279,7 @@ func (c *Client) Login(ctx context.Context) error {
 	}
 
 	loginCtx, cancel := context.WithCancel(ctx)
-	wa := whatsmeow.NewClient(device, newWALogger(c.apiLogger, "whatsmeow"))
+	wa := whatsmeow.NewClient(device, newWALogger(c.apiLogger, "whatsmeow", &c.redactLogs))
 	wa.SetMediaHTTPClient(newMediaHTTPClient())
 	wa.BackgroundEventCtx = loginCtx
 	wa.AutoReconnectHook = func(err error) bool {
@@ -758,7 +759,7 @@ func (c *Client) handleAutoReconnectError(ctx context.Context, wa *whatsmeow.Cli
 		}
 
 		nextDelay := time.Duration(wa.AutoReconnectErrors) * 2 * time.Second
-		c.logger.Warnf("WhatsApp auto-reconnect failed (next retry in %s): %v", nextDelay, err)
+		c.logger.Warnf("WhatsApp auto-reconnect failed (next retry in %s): %v", nextDelay, c.redactErr(err))
 	}
 
 	return true
@@ -869,7 +870,7 @@ func (c *Client) openStore(ctx context.Context, statePath string) (*sql.DB, *sql
 
 	rawDB.SetMaxOpenConns(1)
 
-	container := sqlstore.NewWithDB(rawDB, "sqlite3", newWALogger(c.apiLogger, "sqlstore"))
+	container := sqlstore.NewWithDB(rawDB, "sqlite3", newWALogger(c.apiLogger, "sqlstore", &c.redactLogs))
 
 	err = container.Upgrade(ctx)
 	if err != nil {

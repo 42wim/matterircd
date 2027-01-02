@@ -1237,17 +1237,21 @@ func (c *Client) traceMessageAttachments(msgID, rawFiles string, htmlAtts []Atta
 	}
 
 	if rawFiles != "" {
-		logged := rawFiles
-		if len(logged) > maxTraceAttachmentLogLen {
-			logged = logged[:maxTraceAttachmentLogLen] + "..."
-		}
+		if c.redactLevel() >= redactLevelContent {
+			c.logger.Tracef("Message %s properties.files: %s", msgID, redactPayloadBytes(len(rawFiles)))
+		} else {
+			logged := rawFiles
+			if len(logged) > maxTraceAttachmentLogLen {
+				logged = logged[:maxTraceAttachmentLogLen] + "..."
+			}
 
-		c.logger.Tracef("Message %s properties.files: %s", msgID, logged)
+			c.logger.Tracef("Message %s properties.files: %s", msgID, logged)
+		}
 	}
 
 	for _, att := range htmlAtts {
 		c.logger.Tracef("Message %s inline HTML image: id=%q name=%q mime=%q %dx%d url=%s",
-			msgID, att.ID, att.Name, att.ContentType, att.Width, att.Height, att.URL)
+			msgID, att.ID, c.redactContent(att.Name), att.ContentType, att.Width, att.Height, c.redactContent(att.URL))
 	}
 }
 

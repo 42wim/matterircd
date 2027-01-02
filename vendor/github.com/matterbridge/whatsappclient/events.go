@@ -205,7 +205,7 @@ func (c *Client) announcePresenceAsync() {
 		c.presencePending.Store(false)
 
 		if err != nil {
-			c.logger.Warnf("failed to announce WhatsApp presence: %v", err)
+			c.logger.Warnf("failed to announce WhatsApp presence: %v", c.redactErr(err))
 		}
 	}()
 }
@@ -498,7 +498,9 @@ func (c *Client) handleIncomingEncReaction(
 
 	react, err := wa.DecryptReaction(ctx, evt)
 	if err != nil {
-		c.logger.Debugf("failed to decrypt WhatsApp reaction in %s: %v", chatJID.String(), err)
+		if c.debugEnabled() {
+			c.logger.Debugf("failed to decrypt WhatsApp reaction in %s: %v", c.redactJID(chatJID), c.redactErr(err))
+		}
 
 		return
 	}
@@ -527,7 +529,9 @@ func (c *Client) handleIncomingSecretEdit(
 
 	decrypted, err := wa.DecryptSecretEncryptedMessage(ctx, evt)
 	if err != nil {
-		c.logger.Debugf("failed to decrypt WhatsApp secret edit in %s: %v", chatJID.String(), err)
+		if c.debugEnabled() {
+			c.logger.Debugf("failed to decrypt WhatsApp secret edit in %s: %v", c.redactJID(chatJID), c.redactErr(err))
+		}
 
 		return
 	}
@@ -606,7 +610,9 @@ func (c *Client) handleIncomingEdit(
 
 	cacheKey := chatJID.String() + ":" + targetID
 	if (!evt.Info.IsFromMe || !protoMsg.GetKey().GetFromMe()) && !c.matchesCachedAuthor(ctx, cacheKey, senderJID) {
-		c.logger.Debugf("ignoring WhatsApp edit for %s from unverified/non-author %s", targetID, senderJID.String())
+		if c.debugEnabled() {
+			c.logger.Debugf("ignoring WhatsApp edit for %s from unverified/non-author %s", targetID, c.redactJID(senderJID))
+		}
 
 		return
 	}
@@ -730,7 +736,9 @@ func (c *Client) isAuthorizedRevoke(ctx context.Context, chatJID, senderJID type
 		}
 
 		if !c.matchesCachedAuthor(ctx, cacheKey, senderJID) {
-			c.logger.Debugf("ignoring WhatsApp own-message revoke for %s from unverified/non-author %s", cacheKey, senderJID.String())
+			if c.debugEnabled() {
+				c.logger.Debugf("ignoring WhatsApp own-message revoke for %s from unverified/non-author %s", c.redactCacheKey(chatJID, cacheKey), c.redactJID(senderJID))
+			}
 
 			return false
 		}
@@ -746,7 +754,9 @@ func (c *Client) isAuthorizedRevoke(ctx context.Context, chatJID, senderJID type
 	// or the sender is not a current group administrator.
 	fresh := c.refreshGroupInfo(ctx, chatJID)
 	if fresh == nil || !slices.Contains(fresh.Admins, senderJID.String()) {
-		c.logger.Debugf("ignoring WhatsApp admin revoke for %s from unverified/non-admin %s", cacheKey, senderJID.String())
+		if c.debugEnabled() {
+			c.logger.Debugf("ignoring WhatsApp admin revoke for %s from unverified/non-admin %s", c.redactCacheKey(chatJID, cacheKey), c.redactJID(senderJID))
+		}
 
 		return false
 	}
@@ -783,12 +793,12 @@ func (c *Client) refreshGroupInfo(ctx context.Context, groupJID types.JID) *Grou
 	dur := time.Since(start)
 	c.recordAPICall(dur, err)
 
-	if c.apiLogger != nil {
-		if err != nil {
-			c.apiLogger.Debugf("GetGroupInfo #0 failed (%s): %v", dur.Round(time.Millisecond), err)
-		} else {
-			c.apiLogger.Warnf("GetGroupInfo #0 (%s)", dur.Round(time.Millisecond))
+	if err != nil {
+		if c.apiDebugEnabled() {
+			c.apiLogger.Debugf("GetGroupInfo #0 failed (%s): %v", dur.Round(time.Millisecond), c.redactErr(err))
 		}
+	} else if c.apiWarnEnabled() {
+		c.apiLogger.Warnf("GetGroupInfo #0 (%s)", dur.Round(time.Millisecond))
 	}
 
 	if err != nil || gi == nil || gi.IsParent {

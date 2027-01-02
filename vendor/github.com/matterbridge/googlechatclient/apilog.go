@@ -43,10 +43,11 @@ type apiLogTransport struct {
 	next                http.RoundTripper
 	logger              *logrus.Entry
 	stats               *apiStatsCounters
+	redactLogs          *atomic.Int32
 	rotateCookiesFailed atomic.Bool
 }
 
-func newAPILogTransport(next http.RoundTripper, logger *logrus.Entry, stats ...*apiStatsCounters) http.RoundTripper {
+func newAPILogTransport(next http.RoundTripper, logger *logrus.Entry, stats ...*apiStatsCounters) *apiLogTransport {
 	if next == nil {
 		next = http.DefaultTransport
 	}
@@ -96,54 +97,89 @@ func (t *apiLogTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 		t.stats.recordHTTP(rawDuration, resp, err)
 	}
 
-	duration := rawDuration.Round(time.Millisecond)
-
-	// Log only host + path; query strings can contain SID, csessionid, or attachment tokens.
-	target := req.URL.Host + req.URL.Path
-	isRotateCookies := req.URL.Path == "/RotateCookies"
+	isRotateCookies := req != nil && req.URL != nil && req.URL.Path == "/RotateCookies"
 
 	if err != nil {
 		if isRotateCookies {
 			t.rotateCookiesFailed.Store(true)
 		}
 
-		t.logger.Warnf("%s %s: %s (%s)", req.Method, target, err, duration)
+		if entryEnabled(t.logger, logrus.WarnLevel) {
+			level := redactLevelFromAtomic(t.redactLogs)
+			t.logger.Warnf("%s %s: %s (%s)", req.Method, gchatLogTarget(req), redactErrValue(level, err), rawDuration.Round(time.Millisecond))
+		}
 
 		return resp, err
 	}
 
 	if isRotateCookies {
-		if resp.StatusCode != http.StatusOK {
-			t.rotateCookiesFailed.Store(true)
-			t.logger.Warnf("%s %s: %d (%s)", req.Method, target, resp.StatusCode, duration)
-
-			return resp, nil
-		}
-
-		if t.rotateCookiesFailed.Swap(false) {
-			t.logger.Warnf("%s %s: %d (%s) (recovered)", req.Method, target, resp.StatusCode, duration)
-		} else {
-			t.logger.Debugf("%s %s: %d (%s)", req.Method, target, resp.StatusCode, duration)
-		}
+		t.logRotateCookies(req, resp, rawDuration)
 
 		return resp, nil
 	}
 
 	if resp.StatusCode >= http.StatusBadRequest {
-		t.logger.Warnf("%s %s: %d (%s)", req.Method, target, resp.StatusCode, duration)
+		if entryEnabled(t.logger, logrus.WarnLevel) {
+			t.logger.Warnf("%s %s: %d (%s)", req.Method, gchatLogTarget(req), resp.StatusCode, rawDuration.Round(time.Millisecond))
+		}
 
 		return resp, nil
 	}
 
 	// Periodic heartbeats and WebChannel event/keepalive frames would flood warn level.
-	if strings.HasSuffix(req.URL.Path, "/api/heartbeat") || strings.Contains(req.URL.Path, "/webchannel/events_encoded") {
-		t.logger.Tracef("%s %s: %d (%s)", req.Method, target, resp.StatusCode, duration)
+	if isQuietStatusPath(req) {
+		if entryEnabled(t.logger, logrus.TraceLevel) {
+			t.logger.Tracef("%s %s: %d (%s)", req.Method, gchatLogTarget(req), resp.StatusCode, rawDuration.Round(time.Millisecond))
+		}
 
 		return resp, nil
 	}
 
 	// Like matterclient, matrixclient, and msteamsclient, "warn" shows API calls.
-	t.logger.Warnf("%s %s: %d (%s)", req.Method, target, resp.StatusCode, duration)
+	if entryEnabled(t.logger, logrus.WarnLevel) {
+		t.logger.Warnf("%s %s: %d (%s)", req.Method, gchatLogTarget(req), resp.StatusCode, rawDuration.Round(time.Millisecond))
+	}
 
 	return resp, nil
+}
+
+func (t *apiLogTransport) logRotateCookies(req *http.Request, resp *http.Response, rawDuration time.Duration) {
+	if resp.StatusCode != http.StatusOK {
+		t.rotateCookiesFailed.Store(true)
+
+		if entryEnabled(t.logger, logrus.WarnLevel) {
+			t.logger.Warnf("%s %s: %d (%s)", req.Method, gchatLogTarget(req), resp.StatusCode, rawDuration.Round(time.Millisecond))
+		}
+
+		return
+	}
+
+	if t.rotateCookiesFailed.Swap(false) {
+		if entryEnabled(t.logger, logrus.WarnLevel) {
+			t.logger.Warnf("%s %s: %d (%s) (recovered)", req.Method, gchatLogTarget(req), resp.StatusCode, rawDuration.Round(time.Millisecond))
+		}
+
+		return
+	}
+
+	if entryEnabled(t.logger, logrus.DebugLevel) {
+		t.logger.Debugf("%s %s: %d (%s)", req.Method, gchatLogTarget(req), resp.StatusCode, rawDuration.Round(time.Millisecond))
+	}
+}
+
+func isQuietStatusPath(req *http.Request) bool {
+	if req == nil || req.URL == nil {
+		return false
+	}
+
+	return strings.HasSuffix(req.URL.Path, "/api/heartbeat") || strings.Contains(req.URL.Path, "/webchannel/events_encoded")
+}
+
+func gchatLogTarget(req *http.Request) string {
+	if req == nil || req.URL == nil {
+		return ""
+	}
+
+	// Log only host + path; query strings can contain SID, csessionid, or attachment tokens.
+	return req.URL.Host + req.URL.Path
 }

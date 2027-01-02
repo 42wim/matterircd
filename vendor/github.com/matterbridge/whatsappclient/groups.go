@@ -226,7 +226,7 @@ func (c *Client) RefreshGroups(ctx context.Context) {
 		return callErr
 	})
 	if err != nil {
-		c.logger.Warnf("failed to refresh WhatsApp groups: %v", err)
+		c.logger.Warnf("failed to refresh WhatsApp groups: %v", c.redactErr(err))
 
 		return
 	}

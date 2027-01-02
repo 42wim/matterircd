@@ -31,11 +31,12 @@ func New(_ Credentials) *Client {
 	}
 }
 
-func (c *Client) SetLogLevel(_ string)    {}
-func (c *Client) SetLogAPICalls(_ string) {}
-func (c *Client) Connected() bool         { return false }
-func (c *Client) Me() *User               { return nil }
-func (c *Client) APIStats() APIStats      { return APIStats{} }
+func (c *Client) SetLogLevel(_ string)          {}
+func (c *Client) SetLogAPICalls(_ string)       {}
+func (c *Client) SetRedactMessageLogs(_ string) {}
+func (c *Client) Connected() bool               { return false }
+func (c *Client) Me() *User                     { return nil }
+func (c *Client) APIStats() APIStats            { return APIStats{} }
 
 func (c *Client) Login(_ context.Context) error {
 	return ErrNotCompiled

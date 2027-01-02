@@ -636,8 +636,8 @@ func (c *Client) buildUploadAttachment(ann protoAnnotation) Attachment {
 }
 
 func (c *Client) traceUploadMetadata(name string, raw []byte) {
-	if c.rootLogger != nil && c.rootLogger.IsLevelEnabled(logrus.TraceLevel) && len(raw) > 0 {
-		c.logger.Tracef("UploadMetadata fields for %q: %s", name, describeProtoFields(raw))
+	if entryEnabled(c.logger, logrus.TraceLevel) && len(raw) > 0 {
+		c.logger.Tracef("UploadMetadata fields for %q: %s", c.redactContent(name), describeProtoFields(raw))
 	}
 }
 

@@ -216,7 +216,7 @@ func (c *Client) trouterSupervisor(ctx context.Context) {
 		}
 
 		c.disconnectedAt.CompareAndSwap(0, time.Now().UnixNano())
-		c.logger.Warnf("Trouter session ended: %v", err)
+		c.logger.Warnf("Trouter session ended: %v", c.redactErr(err))
 
 		if c.pollFallbackEnabled() && consecFailures >= trouterMaxConsecFailures {
 			c.runPollWindow(ctx, wait)
@@ -461,7 +461,7 @@ func (c *Client) handleRolloverEstablishError(oldSessCtx context.Context, oldSes
 		return
 	}
 
-	c.logger.Warnf("Proactive Trouter TTL rollover failed (%v); falling back to reconnect", err)
+	c.logger.Warnf("Proactive Trouter TTL rollover failed (%v); falling back to reconnect", c.redactErr(err))
 	c.closeSessionWS(oldSess, fmt.Errorf("msteamsclient: proactive trouter TTL rollover failed: %w", err))
 }
 
@@ -642,7 +642,7 @@ func (c *Client) allocateTrouter(ctx context.Context, epid string) (*trouterAllo
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("msteamsclient: trouter /v4/a request failed: %w", err)
+		return nil, fmt.Errorf("msteamsclient: trouter /v4/a request failed: %w", sanitizeRequestError(err))
 	}
 
 	defer resp.Body.Close()
@@ -737,11 +737,12 @@ func (c *Client) dialTrouterWS(ctx context.Context, alloc *trouterAllocResponse,
 	}
 
 	if err != nil {
+		cleanErr := sanitizeRequestError(err)
 		if statusCode != 0 {
-			return nil, 0, fmt.Errorf("msteamsclient: trouter websocket dial failed (status=%d): %w", statusCode, err)
+			return nil, 0, fmt.Errorf("msteamsclient: trouter websocket dial failed (status=%d): %w", statusCode, cleanErr)
 		}
 
-		return nil, 0, fmt.Errorf("msteamsclient: trouter websocket dial failed: %w", err)
+		return nil, 0, fmt.Errorf("msteamsclient: trouter websocket dial failed: %w", cleanErr)
 	}
 
 	return conn, heartbeatSec, nil
@@ -773,7 +774,7 @@ func (c *Client) negotiateSocketIO(ctx context.Context, handshakeURL, token stri
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return "", 0, fmt.Errorf("msteamsclient: socket.io handshake failed: %w", err)
+		return "", 0, fmt.Errorf("msteamsclient: socket.io handshake failed: %w", sanitizeRequestError(err))
 	}
 
 	defer resp.Body.Close()
@@ -791,7 +792,7 @@ func (c *Client) negotiateSocketIO(ctx context.Context, handshakeURL, token stri
 	parts := strings.Split(raw, ":")
 
 	if len(parts) < 2 || parts[0] == "" {
-		return "", 0, fmt.Errorf("msteamsclient: unexpected socket.io handshake response %q", raw)
+		return "", 0, fmt.Errorf("msteamsclient: unexpected socket.io handshake response %q", truncateBody(body))
 	}
 
 	heartbeatSec := 30
@@ -932,8 +933,8 @@ func (c *Client) trouterActiveKeepaliveLoop(ctx context.Context, endpointID stri
 			return
 		case <-activeTicker.C:
 			err := c.sendEndpointActive(ctx, endpointID)
-			if err != nil {
-				c.logger.Debugf("Endpoint /active keepalive failed: %v", err)
+			if err != nil && c.debugEnabled() {
+				c.logger.Debugf("Endpoint /active keepalive failed: %v", c.redactErr(err))
 			}
 		}
 	}
@@ -1065,7 +1066,10 @@ func (c *Client) runTrouterKeepaliveLoopWithRollover(
 
 			err := c.writeWSFrame(sess.wsConn, pingFrame)
 			if err != nil {
-				c.logger.Debugf("Trouter heartbeat write failed: %v", err)
+				if c.debugEnabled() {
+					c.logger.Debugf("Trouter heartbeat write failed: %v", c.redactErr(err))
+				}
+
 				c.closeWS(sess.wsConn)
 
 				return
@@ -1117,26 +1121,29 @@ func (c *Client) handleSocketIOFrame(ctx context.Context, sess *trouterSession, 
 		return nil
 	}
 
-	parts := strings.SplitN(frame, ":", 4)
-	if len(parts) < 2 {
-		c.logger.Debugf("Trouter unhandled frame: %s", truncateBody([]byte(frame)))
+	packetType, rest, ok := strings.Cut(frame, ":")
+	if !ok {
+		if c.debugEnabled() {
+			c.logger.Debugf("Trouter unhandled frame: %s", c.redactFrame(frame))
+		}
 
 		return nil
 	}
 
-	packetType := parts[0]
-	msgID := parts[1]
-	data := ""
+	msgID, rest, ok := strings.Cut(rest, ":")
 
-	if len(parts) == 4 {
-		data = parts[3]
+	data := ""
+	if ok {
+		_, data, _ = strings.Cut(rest, ":")
 	}
 
 	switch packetType {
 	case "0":
 		return errTrouterServerDisconnect
 	case "1":
-		c.logger.Debugf("Trouter Socket.IO connected (heartbeat=%ds)", sess.heartbeatSec)
+		if c.debugEnabled() {
+			c.logger.Debugf("Trouter Socket.IO connected (heartbeat=%ds)", sess.heartbeatSec)
+		}
 
 		return nil
 	case "2":
@@ -1146,12 +1153,17 @@ func (c *Client) handleSocketIOFrame(ctx context.Context, sess *trouterSession, 
 	case "5":
 		return c.handleSocketIOEventFrame(ctx, sess, msgID, data)
 	case "6":
-		c.logger.Tracef("Trouter ack frame: %s", frame)
+		if c.traceEnabled() {
+			c.logger.Tracef("Trouter ack frame: %s", c.redactContent(frame))
+		}
+
 		c.resolveWsPing(data)
 
 		return nil
 	default:
-		c.logger.Debugf("Trouter unhandled frame: %s", truncateBody([]byte(frame)))
+		if c.debugEnabled() {
+			c.logger.Debugf("Trouter unhandled frame: %s", c.redactFrame(frame))
+		}
 
 		return nil
 	}
@@ -1162,12 +1174,16 @@ func (c *Client) handleTrouterMessageFrame(sess *trouterSession, payload string)
 
 	err := json.Unmarshal([]byte(payload), &env)
 	if err != nil {
-		c.logger.Tracef("Ignoring non-JSON trouter frame: %v", err)
+		if c.traceEnabled() {
+			c.logger.Tracef("Ignoring non-JSON trouter frame: %v", c.redactErr(err))
+		}
 
 		return nil
 	}
 
-	c.logger.Debugf("Trouter message frame: id=%d method=%s url=%s body_len=%d", env.ID, env.Method, env.URL, len(env.Body))
+	if c.debugEnabled() {
+		c.logger.Debugf("Trouter message frame: id=%d method=%s url=%s body_len=%d", env.ID, env.Method, c.redactTrouterURL(env.URL), len(env.Body))
+	}
 
 	if env.ID != 0 {
 		ack := fmt.Sprintf(`3:::{"id":%d,"status":200,"headers":{},"body":""}`, env.ID)
@@ -1206,9 +1222,11 @@ func (c *Client) handleSocketIOEventFrame(ctx context.Context, sess *trouterSess
 			return ackErr
 		}
 
-		c.logger.Debugf("Trouter event frame (id=%s): %s", msgID, truncateBody([]byte(data)))
-	} else {
-		c.logger.Debugf("Trouter event frame: %s", truncateBody([]byte(data)))
+		if c.debugEnabled() {
+			c.logger.Debugf("Trouter event frame (id=%s): %s", msgID, c.redactFrame(data))
+		}
+	} else if c.debugEnabled() {
+		c.logger.Debugf("Trouter event frame: %s", c.redactFrame(data))
 	}
 
 	c.handleSocketIOEvent(ctx, sess, data)
@@ -1503,7 +1521,7 @@ func (c *Client) resyncAfterMessageLoss(ctx context.Context, sess *trouterSessio
 			return
 		}
 
-		c.logger.Warnf("Trouter message_loss resync: updating channels failed %d/%d: %v", attempt, maxAttempts, err)
+		c.logger.Warnf("Trouter message_loss resync: updating channels failed %d/%d: %v", attempt, maxAttempts, c.redactErr(err))
 
 		if attempt == maxAttempts {
 			break
@@ -1537,7 +1555,9 @@ func (c *Client) dispatchTrouterBody(headers map[string]any, rawBody json.RawMes
 
 	err := json.Unmarshal(bodyBytes, &payload)
 	if err != nil {
-		c.logger.Debugf("Failed to decode trouter body JSON: %v", err)
+		if c.debugEnabled() {
+			c.logger.Debugf("Failed to decode trouter body JSON: %v", c.redactErr(err))
+		}
 
 		return
 	}
@@ -2225,7 +2245,9 @@ func (c *Client) pollConversationsDelta(ctx context.Context) {
 
 	err := c.UpdateChannels(ctx)
 	if err != nil {
-		c.logger.Debugf("Poll fallback UpdateChannels failed: %v", err)
+		if c.debugEnabled() {
+			c.logger.Debugf("Poll fallback UpdateChannels failed: %v", c.redactErr(err))
+		}
 
 		return
 	}
@@ -2522,7 +2544,7 @@ func (c *Client) resyncAfterReconnect(sessionCtx context.Context, conn *websocke
 			return
 		}
 
-		c.logger.Warnf("Trouter reconnect: updating channels failed %d/%d: %v", attempt, maxAttempts, err)
+		c.logger.Warnf("Trouter reconnect: updating channels failed %d/%d: %v", attempt, maxAttempts, c.redactErr(err))
 
 		if attempt == maxAttempts {
 			break
@@ -2587,8 +2609,8 @@ func (c *Client) emitMessage(msg *Message) bool {
 	case c.MessageChan <- msg:
 		return true
 	default:
-		if msg.Type != EventTyping && msg.Type != EventClearTyping {
-			c.logger.Warnf("MessageChan full, dropping %s event for %s", msg.Type, msg.Channel)
+		if msg.Type != EventTyping && msg.Type != EventClearTyping && c.warnEnabled() {
+			c.logger.Warnf("MessageChan full, dropping %s event for %s", msg.Type, c.redactChannelID(msg.Channel))
 		}
 
 		return false

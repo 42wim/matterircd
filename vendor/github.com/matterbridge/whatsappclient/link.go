@@ -97,7 +97,7 @@ func (c *Client) linkInternal(ctx context.Context, phoneNumber, deviceName strin
 	store.DeviceProps.Os = new(deviceName)
 
 	device := container.NewDevice()
-	wa := whatsmeow.NewClient(device, newWALogger(c.apiLogger, "whatsmeow"))
+	wa := whatsmeow.NewClient(device, newWALogger(c.apiLogger, "whatsmeow", &c.redactLogs))
 	wa.BackgroundEventCtx = linkCtx
 	wa.EnableAutoReconnect = false
 	wa.PrePairCallback = func(jid types.JID, _, _ string) bool {

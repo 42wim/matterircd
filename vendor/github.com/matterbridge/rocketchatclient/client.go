@@ -45,6 +45,7 @@ type Client struct {
 	lastDisconnect            atomic.Int64
 	lastReconnectRoomsSync    atomic.Int64
 	reconnectMessageSyncLimit atomic.Int64
+	redactLogs                atomic.Int32
 	apiStats                  apiStatsCounters
 
 	logger        *logrus.Entry
@@ -139,6 +140,10 @@ func New(ctx context.Context, cred Credentials, h Handler, opts ...Option) (*Cli
 	}
 	c.reconnectMessageSyncLimit.Store(int64(o.reconnectMessageSyncLimit))
 
+	if o.redactLogs != "" {
+		c.SetRedactMessageLogs(o.redactLogs)
+	}
+
 	httpTimeout := defaultHTTPClientTimeout
 	if o.httpTimeout > 0 {
 		httpTimeout = o.httpTimeout
@@ -146,9 +151,12 @@ func New(ctx context.Context, cred Credentials, h Handler, opts ...Option) (*Cli
 
 	jar, jarErr := cookiejar.New(nil)
 
+	tr := newAPILogTransport(newTransport(&o), c.apiLogger, &c.apiStats)
+	tr.redactLogs = &c.redactLogs
+
 	c.httpClient = &http.Client{
 		Timeout:   httpTimeout,
-		Transport: newAPILogTransport(newTransport(&o), c.apiLogger, &c.apiStats),
+		Transport: tr,
 	}
 	if jarErr == nil {
 		c.httpClient.Jar = jar

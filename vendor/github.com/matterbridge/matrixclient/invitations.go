@@ -179,7 +179,7 @@ func (c *Client) recordDirect(ctx context.Context, userID id.UserID, roomID id.R
 	err := c.mc.GetAccountData(ctx, event.AccountDataDirectChats.Type, &direct)
 	if err != nil {
 		if !errors.Is(err, mautrix.MNotFound) {
-			c.logger.Errorf("failed to fetch m.direct before persisting %s, it is retried later: %s", roomID, err)
+			c.logger.Errorf("failed to fetch m.direct before persisting %s, it is retried later: %s", roomID, c.redactErr(err))
 
 			return
 		}
@@ -198,7 +198,7 @@ func (c *Client) recordDirect(ctx context.Context, userID id.UserID, roomID id.R
 
 	err = c.mc.SetAccountData(ctx, event.AccountDataDirectChats.Type, direct)
 	if err != nil {
-		c.logger.Errorf("failed to persist m.direct for %s, it is retried later: %s", roomID, err)
+		c.logger.Errorf("failed to persist m.direct for %s, it is retried later: %s", roomID, c.redactErr(err))
 
 		return
 	}
@@ -275,7 +275,7 @@ func (c *Client) parseInvitation(roomID id.RoomID, events []*event.Event) Invita
 
 		err := ev.Content.ParseRaw(ev.Type)
 		if err != nil && !errors.Is(err, event.ErrContentAlreadyParsed) {
-			c.logger.Warnf("failed to parse %s in invitation for %s: %s", ev.Type, roomID, err)
+			c.logger.Warnf("failed to parse %s in invitation for %s: %s", ev.Type, roomID, c.redactErr(err))
 
 			continue
 		}

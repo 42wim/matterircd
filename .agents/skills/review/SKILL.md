@@ -3,9 +3,10 @@ name: review
 description: >-
   Review existing GitHub pull requests (single PRs, URLs, PR ranges, or upstream
   matterbridge/* client PRs) for bugs, races, deadlocks, regressions, protocol
-  issues, and test gaps. Use this skill when the user invokes /review (for
-  example, "/review #1234" or "/review #1259..#1277") or asks to review one or
-  more GitHub PRs in matterircd or its vendored matterbridge/* dependencies.
+  issues, memory allocations, and test gaps. Use this skill when the user
+  invokes /review (for example, "/review #1234" or "/review #1259..#1277") or
+  asks to review one or more GitHub PRs in matterircd or its vendored
+  matterbridge/* dependencies.
 ---
 
 # Reviewing GitHub Pull Requests
@@ -62,6 +63,19 @@ tone, check, naming (`mm-go-irckit`), and access rules in `AGENTS.md`.
      rather than guessing.
    - Watch for build-tagged packages (e.g., `bridge/signal` uses
      `//go:build signal`, so `go test ./...` reports `[no test files]`).
+   - **Check zero-allocation / single-allocation discipline:** Audit hot paths
+     (networking and HTTP transports, WebSocket/stream event handlers, line
+     parsers, slice/string transformations, formatters, and disabled
+     debug/trace/redaction paths) against `AGENTS.md`'s zero-allocation (or
+     single-allocation) target. Specifically look for:
+     - Eager argument evaluation, lock acquisition, or `...any` varargs boxing on
+       unguarded `Debugf`/`Tracef`/`Warnf` calls before `IsLevelEnabled`
+     - Unnecessary `string`/`[]byte` round-trip copies, `strings.SplitN` where
+       `strings.Cut` suffices, or `url.Parse` / `fmt.Sprintf` / multi-step string
+       concatenation where slicing, a stack `[N]byte` buffer, or a pre-sized
+       `strings.Builder` achieves 0–1 allocations
+     - Unnecessary full-struct JSON unmarshaling or repeated map/slice
+       allocations inside loops or per-message/per-request paths
 
 4. **Run read-only verification checks (when applicable):**
    - For checked-out `matterircd` PRs/ranges:
@@ -70,6 +84,10 @@ tone, check, naming (`mm-go-irckit`), and access rules in `AGENTS.md`.
      golangci-lint run
      go vet -tags signal ./bridge/signal
      ```
+   - For hot-path or allocation-sensitive changes, also verify escape behavior
+     or allocations read-only with `go build -gcflags="-m" ./<pkg>` (and
+     `go test -run='^$' -bench=<Pattern> -benchmem ./<pkg>` when benchmarks
+     exist).
    - Skip checks that are inapplicable (e.g., external `matterbridge/*` PRs not
      checked out locally) or known to fail due to missing native libraries/sandbox
      limits, and note why in the report.
@@ -78,6 +96,10 @@ tone, check, naming (`mm-go-irckit`), and access rules in `AGENTS.md`.
    Follow `AGENTS.md` (`## When Reviewing Pull Requests`,
    `## Review Tone & Feedback Style`, and `## What to Always Check`):
    - Summarize checks run (and any skipped/build-tagged packages).
+   - Include a concise **Memory Allocations & Usage** check verifying whether
+     changed hot paths and disabled paths maintain zero (or single) allocation
+     behavior, and noting missing `testing.AllocsPerRun` or `-benchmem` coverage
+     under **Notable Test Coverage Gaps** when applicable.
    - Order findings strictly by severity: **Blocker**, **Major**, **Minor**,
      **Suggestions / Nits**.
    - For each finding, include:

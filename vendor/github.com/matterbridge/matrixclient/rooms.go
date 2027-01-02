@@ -80,7 +80,10 @@ func (c *Client) Room(roomID id.RoomID) (RoomInfo, bool) {
 	ch.Unlock()
 
 	if unresolved {
-		c.logger.Debugf("room %s has no name or alias, listing it as %s", roomID, display)
+		if c.debugEnabled() {
+			c.logger.Debugf("room %s has no name or alias, listing it as %s", roomID, c.redactUser(display))
+		}
+
 		c.healRoomName(c.ctx, roomID, ch)
 	}
 
@@ -232,7 +235,7 @@ func (c *Client) RoomUsers(ctx context.Context, roomID id.RoomID) ([]id.UserID, 
 func (c *Client) UsernamesInRoom(ctx context.Context, roomID id.RoomID) []string {
 	ids, err := c.RoomUsers(ctx, roomID)
 	if err != nil {
-		c.logger.Errorf("failed to get users of %s (%s): %s", c.roomLabel(roomID), roomID, err)
+		c.logger.Errorf("failed to get users of %s (%s): %s", c.redactRoomLabel(roomID), roomID, c.redactErr(err))
 
 		return nil
 	}

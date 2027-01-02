@@ -564,7 +564,7 @@ func (c *Client) writeLoopFrame(conn *ddpConn, label string, data []byte) bool {
 	err := c.writeDDPFrame(conn, data)
 	if err != nil {
 		conn.recordCloseErr(err)
-		c.logger.Warnf("ddp %s: %s", label, err)
+		c.logger.Warnf("ddp %s: %s", label, c.redactErr(err))
 
 		return false
 	}
@@ -692,7 +692,7 @@ func (c *Client) readLoop(ctx context.Context, conn *ddpConn) {
 			conn.recordCloseErr(err)
 
 			if ctx.Err() == nil {
-				c.logger.Warnf("ddp read: %s", err)
+				c.logger.Warnf("ddp read: %s", c.redactErr(err))
 			}
 
 			return
@@ -704,7 +704,9 @@ func (c *Client) readLoop(ctx context.Context, conn *ddpConn) {
 
 		err = json.Unmarshal(data, &env)
 		if err != nil {
-			c.logger.Debugf("ddp unmarshal: %s", err)
+			if c.debugEnabled() {
+				c.logger.Debugf("ddp unmarshal: %s", c.redactErr(err))
+			}
 
 			continue
 		}
@@ -890,7 +892,7 @@ func (c *Client) handleSessionExpired(err error) {
 		return
 	}
 
-	c.logger.Errorf("Rocket.Chat session expired; stopping DDP loop (re-authentication required): %v", err)
+	c.logger.Errorf("Rocket.Chat session expired; stopping DDP loop (re-authentication required): %v", c.redactErr(err))
 	c.connected.Store(false)
 	c.cancel()
 
@@ -973,7 +975,7 @@ func (c *Client) runLoop() {
 
 			authErr := c.reauthenticatePassword(c.ctx, "")
 			if authErr != nil {
-				c.logger.Warnf("re-authentication failed: %s", authErr)
+				c.logger.Warnf("re-authentication failed: %s", c.redactErr(authErr))
 
 				if isTerminalReauthError(authErr) {
 					c.handleSessionExpired(fmt.Errorf("%w: %w", ErrAuthExpired, authErr))
@@ -982,7 +984,7 @@ func (c *Client) runLoop() {
 				}
 			}
 		} else if err != nil {
-			c.logger.Warnf("ddp session ended: %s; reconnecting in %s", err, wait.Round(time.Millisecond))
+			c.logger.Warnf("ddp session ended: %s; reconnecting in %s", c.redactErr(err), wait.Round(time.Millisecond))
 
 			if wasConnected && c.opts.onDisconnect != nil {
 				c.opts.onDisconnect(err)
@@ -1315,14 +1317,14 @@ func (c *Client) syncAfterReconnect(ctx context.Context, conn *ddpConn, prevSync
 	if subsErr == nil {
 		c.applyReconnectSubscriptions(syncCtx, conn, subsResp)
 	} else {
-		c.logger.Warnf("reconnect subscriptions.get: %s", subsErr)
+		c.logger.Warnf("reconnect subscriptions.get: %s", c.redactErr(subsErr))
 	}
 
 	roomsResp, roomsErr := c.GetRooms(syncCtx, &since)
 	if roomsErr == nil {
 		c.applyReconnectRooms(syncCtx, conn, roomsResp)
 	} else {
-		c.logger.Warnf("reconnect rooms.get: %s", roomsErr)
+		c.logger.Warnf("reconnect rooms.get: %s", c.redactErr(roomsErr))
 	}
 
 	if subsErr == nil && roomsErr == nil {
@@ -1424,7 +1426,9 @@ func (c *Client) syncOpenRoomsMessages(ctx context.Context, conn *ddpConn, since
 
 		syncResp, err := c.SyncMessages(ctx, sub.RoomID, since)
 		if err != nil {
-			c.logger.Debugf("reconnect chat.syncMessages %s: %s", sub.RoomID, err)
+			if c.debugEnabled() {
+				c.logger.Debugf("reconnect chat.syncMessages %s: %s", sub.RoomID, c.redactErr(err))
+			}
 
 			continue
 		}
@@ -1679,7 +1683,7 @@ func (c *Client) prefetchUsers(ctx context.Context) {
 		c.usersPartial.Store(true)
 
 		if ctx.Err() == nil {
-			c.logger.Warnf("users.list stopped after 0 user(s) (%s); continuing with lazy user lookups", err)
+			c.logger.Warnf("users.list stopped after 0 user(s) (%s); continuing with lazy user lookups", c.redactErr(err))
 		}
 
 		return
@@ -1717,7 +1721,7 @@ func (c *Client) prefetchUsers(ctx context.Context) {
 		c.usersPartial.Store(true)
 
 		if ctx.Err() == nil {
-			c.logger.Warnf("users.list stopped after %d user(s) (%s); continuing with lazy user lookups", loaded, err)
+			c.logger.Warnf("users.list stopped after %d user(s) (%s); continuing with lazy user lookups", loaded, c.redactErr(err))
 		}
 
 		return
@@ -2100,8 +2104,8 @@ func (c *Client) subscribeInitialRooms(ctx context.Context) {
 				}
 
 				err := c.SubscribeRoom(ctx, roomID)
-				if err != nil {
-					c.logger.Debugf("subscribe deleteMessage for room %s: %s", roomID, err)
+				if err != nil && c.debugEnabled() {
+					c.logger.Debugf("subscribe deleteMessage for room %s: %s", roomID, c.redactErr(err))
 				}
 			}
 		})
@@ -2913,8 +2917,8 @@ func (c *Client) prefetchThreadParent(ctx context.Context, threadID string) {
 	defer cancel()
 
 	_, err := c.GetMessage(fetchCtx, threadID)
-	if err != nil {
-		c.logger.Debugf("prefetch thread parent %s: %s", threadID, err)
+	if err != nil && c.debugEnabled() {
+		c.logger.Debugf("prefetch thread parent %s: %s", threadID, c.redactErr(err))
 	}
 }
 
