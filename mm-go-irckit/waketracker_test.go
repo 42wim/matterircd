@@ -124,17 +124,30 @@ func TestSuspendWakeTrackerTickFallbackAndBackwardClock(t *testing.T) {
 	assert.Equal(t, expectedWake, wakeAt)
 	assert.Equal(t, 3*time.Hour, sleepDelta)
 
-	// Backward wall-clock step resets baseline and clears recent wake window.
-	clk.stepWall(-2 * time.Hour)
+	// A tiny backward NTP step that stays >= lastWakeAt preserves the active wake window.
+	clk.advanceAwake(5 * time.Second)
+	wt.observeTick()
+	clk.stepWall(-50 * time.Millisecond)
+
+	_, wakeAt, sleepDelta = wt.sampleAndRecentWake()
+	assert.Equal(t, expectedWake, wakeAt)
+	assert.Equal(t, 3*time.Hour, sleepDelta)
+
+	// A larger backward wall-clock step moving before lastWakeAt clears the wake
+	// window so it cannot resurrect when wall time later catches back up.
+	clk.stepWall(-5 * time.Minute)
 	wt.observeTick()
 
 	_, wakeAt, sleepDelta = wt.sampleAndRecentWake()
 	assert.True(t, wakeAt.IsZero())
 	assert.Zero(t, sleepDelta)
 
-	// Subsequent normal tick remains clean.
-	clk.advanceAwake(10 * time.Second)
-	wt.observeTick()
+	// Advancing awake in normal 10s ticks back across expectedWake must not
+	// resurrect the cleared wake.
+	for range 30 {
+		clk.advanceAwake(10 * time.Second)
+		wt.observeTick()
+	}
 
 	_, wakeAt, sleepDelta = wt.sampleAndRecentWake()
 	assert.True(t, wakeAt.IsZero())
@@ -177,4 +190,37 @@ func TestSuspendWakeTrackerAcquireReleaseLifecycle(t *testing.T) {
 	wt.release()
 	wt.acquire()
 	wt.release()
+}
+
+func TestSuspendWakeTrackerConcurrentAcquireRelease(t *testing.T) {
+	t.Parallel()
+
+	t0 := time.Date(2027, 1, 2, 8, 0, 0, 0, time.UTC)
+	clk := newFakeWakeClock(t0)
+	wt := newSuspendWakeTracker(2*time.Millisecond, clk.sample)
+
+	var wg sync.WaitGroup
+
+	for range 8 {
+		wg.Go(func() {
+			for range 20 {
+				wt.acquire()
+				clk.advanceAwake(time.Millisecond)
+				wt.sampleAndRecentWake()
+				wt.release()
+			}
+		})
+	}
+
+	wg.Wait()
+
+	wt.mu.Lock()
+	refs := wt.refs
+	stopCh := wt.stopCh
+	hasSample := wt.hasSample
+	wt.mu.Unlock()
+
+	assert.Equal(t, 0, refs)
+	assert.Nil(t, stopCh)
+	assert.False(t, hasSample)
 }

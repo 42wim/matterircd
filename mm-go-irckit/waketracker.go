@@ -274,11 +274,17 @@ func (w *suspendWakeTracker) observeLocked(nowWall time.Time, nowMono time.Durat
 	monoDelta := nowMono - w.lastSampleMono
 
 	// Guard against backward wall-clock steps (e.g. NTP adjustment): reset
-	// baselines without recording a wake event.
+	// baselines without recording a wake event, and invalidate any pending wake
+	// timestamp that is now in the future so it cannot resurrect later.
 	if wallDelta < 0 {
 		w.lastSampleWall = nowWall
 		w.lastSampleMono = nowMono
 		w.lastTickWall = nowWall
+
+		if !w.lastWakeAt.IsZero() && nowWall.Before(w.lastWakeAt) {
+			w.lastWakeAt = time.Time{}
+			w.lastSleepDelta = 0
+		}
 
 		return
 	}
