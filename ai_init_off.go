@@ -15,7 +15,9 @@ func setAIUserAgent(string) {}
 
 func setAIRedactMessageLogs(bool) {}
 
-func initAI(l *logrus.Entry, aiCfg config.AIConfig) {
+func aiRedactMessageLogsEnabled() bool { return false }
+
+func initAI(l *logrus.Entry, aiCfg config.AIConfig, _ config.RedactLogLevel) {
 	if l == nil {
 		return
 	}

@@ -1654,12 +1654,45 @@ func (u *User) logOutboundMessage(msg *irc.Message, skipLog bool) {
 	u.logOutboundMessageOpts(msg, skipLog, outboundLogOpts{})
 }
 
-func isTraceOnlyOutboundCmd(cmd string) bool {
-	switch cmd {
+func hasTypingTag(rawCmd string) bool {
+	if !strings.HasPrefix(rawCmd, "@") {
+		return false
+	}
+
+	tags, _, _ := strings.Cut(rawCmd, " ")
+	if strings.Contains(tags, "+typing=") {
+		return true
+	}
+
+	rest := tags[1:]
+	for {
+		part, after, hasMore := strings.Cut(rest, ";")
+		if key, _, ok := strings.Cut(part, "="); ok && (strings.EqualFold(key, "+typing") || strings.EqualFold(key, "+draft/typing")) {
+			return true
+		}
+
+		if !hasMore {
+			return false
+		}
+
+		rest = after
+	}
+}
+
+func isTraceOnlyOutboundCmd(msg *irc.Message) bool {
+	if msg == nil {
+		return false
+	}
+
+	if hasTypingTag(msg.Command) {
+		return true
+	}
+
+	switch outboundMessageCommand(msg) {
 	case irc.PONG, irc.TOPIC, irc.RPL_ENDOFBANLIST, irc.RPL_NAMREPLY, irc.RPL_WHOREPLY:
 		return true
 	default:
-		return strings.Contains(strings.ToLower(cmd), "+typing=")
+		return false
 	}
 }
 
@@ -1669,7 +1702,7 @@ func (u *User) logOutboundMessageOpts(msg *irc.Message, skipLog bool, opts outbo
 		return
 	}
 
-	traceOnly := isTraceOnlyOutboundCmd(msg.Command)
+	traceOnly := isTraceOnlyOutboundCmd(msg)
 	if traceOnly && !logger.Logger.IsLevelEnabled(logrus.TraceLevel) {
 		return
 	}
@@ -1699,8 +1732,11 @@ func (u *User) logOutboundMessageOpts(msg *irc.Message, skipLog bool, opts outbo
 			logMsg = u.redactOutboundMsgForLog(msg)
 		}
 
+		owned := logMsg != msg
 		if level.RedactUsers() {
-			logMsg = u.redactOutboundIdentitiesForLog(logMsg, level)
+			logMsg = u.redactOutboundIdentitiesOwned(logMsg, level, owned)
+		} else if strings.HasPrefix(logMsg.Command, "@") {
+			logMsg = redactOutboundTagsForLog(logMsg, level, &owned)
 		}
 	}
 
@@ -2135,21 +2171,27 @@ decodeLoop:
 
 		switch command {
 		case irc.PRIVMSG, irc.QUIT, irc.PART:
-			logger.Debugf("B: %#v", dmsg)
+			if dmsg != "" {
+				logger.Debugf("B: %#v", dmsg)
+			}
 
 			if !enqueueBuffer(msg) {
 				stopBuffer(true)
 				break decodeLoop
 			}
 		case irc.PING, irc.MODE:
-			logger.Trace(dmsg)
+			if dmsg != "" {
+				logger.Trace(dmsg)
+			}
 
 			if !sendDirect(msg) {
 				stopBuffer(true)
 				break decodeLoop
 			}
 		default:
-			logger.Debug(dmsg)
+			if dmsg != "" {
+				logger.Debug(dmsg)
+			}
 
 			if !sendDirect(msg) {
 				stopBuffer(true)
@@ -2255,22 +2297,28 @@ func (u *User) isServiceBotTarget(target string) bool {
 	return true
 }
 
-func unwrapIncomingCommand(msg *irc.Message) (string, []string) {
+func unwrapIncomingCommandOffset(msg *irc.Message) (string, []string, int) {
 	if msg == nil {
-		return "", nil
+		return "", nil, 0
 	}
 
 	if strings.HasPrefix(msg.Command, "@") {
 		for i, p := range msg.Params {
 			if p != "" {
-				return strings.ToUpper(p), msg.Params[i+1:]
+				return strings.ToUpper(p), msg.Params[i+1:], i + 1
 			}
 		}
 
-		return "", nil
+		return "", nil, 0
 	}
 
-	return strings.ToUpper(msg.Command), msg.Params
+	return strings.ToUpper(msg.Command), msg.Params, 0
+}
+
+func unwrapIncomingCommand(msg *irc.Message) (string, []string) {
+	cmd, params, _ := unwrapIncomingCommandOffset(msg)
+
+	return cmd, params
 }
 
 var loginTokenReplacer = strings.NewReplacer("\"", "", "'", "", "\\", "")

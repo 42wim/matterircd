@@ -267,6 +267,11 @@ func SetRedactMessageLogs(enabled bool) {
 	redactMessageLogs.Store(enabled)
 }
 
+// RedactMessageLogsEnabled reports whether sensitive log redaction is active in ai logs.
+func RedactMessageLogsEnabled() bool {
+	return redactMessageLogs.Load()
+}
+
 type redactedAIBytesError int
 
 func (e redactedAIBytesError) Error() string {

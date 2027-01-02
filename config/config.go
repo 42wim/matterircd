@@ -951,7 +951,7 @@ func (c *Config) warnRedactClientLogLevels(rc *RuntimeConfig, rawRedact string, 
 		if level < RedactLogAll {
 			l.Warnf("RedactMessageLogs=%s is enabled (IRC wire, core mm-go-irckit, main, ai, and upstream matterbridge/*client logs apply %q; bridge/* and media logs redact content; third-party SDK adapters require RedactMessageLogs=all)", level, level)
 		} else {
-			l.Warnf("RedactMessageLogs=all is enabled (IRC wire, core mm-go-irckit, main, ai, upstream matterbridge/*client, and third-party SDK adapters redact content, users, and channels; bridge/* logs currently redact content only)")
+			l.Warnf("RedactMessageLogs=all is enabled (IRC wire, core mm-go-irckit, main, ai, media, upstream matterbridge/*client, and third-party SDK adapters redact content, users, and channels; bridge/* logs currently redact content only)")
 		}
 
 		c.lastRedactLevel = level

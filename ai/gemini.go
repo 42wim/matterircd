@@ -1233,6 +1233,24 @@ func (c *GeminiClient) postGenerateWithRefresh(ctx context.Context, model string
 	return resp, nil
 }
 
+func redactGeminiModelForLog(model string) string {
+	if !redactMessageLogs.Load() {
+		return model
+	}
+
+	after, ok := strings.CutPrefix(model, "projects/")
+	if !ok {
+		return model
+	}
+
+	proj, rest, hasSlash := strings.Cut(after, "/")
+	if !hasSlash || proj == "" {
+		return model
+	}
+
+	return "projects/" + redactedAIBytesError(len(proj)).Error() + "/" + rest
+}
+
 //nolint:funlen,gocyclo
 func (c *GeminiClient) Summarize(ctx context.Context, prompt string, thinking string) (*SummaryResult, error) {
 	model := c.getModel()
@@ -1254,7 +1272,7 @@ func (c *GeminiClient) Summarize(ctx context.Context, prompt string, thinking st
 		}
 	} else if trimmed := strings.TrimSpace(thinking); trimmed != "" && !strings.EqualFold(trimmed, "auto") {
 		if major := geminiModelMajorVersion(model); major > 0 && major < 3 {
-			logWarnf("Ignoring thinking mode %q for Gemini model %s: thinkingLevel requires Gemini 3+", trimmed, model)
+			logWarnf("Ignoring thinking mode %q for Gemini model %s: thinkingLevel requires Gemini 3+", trimmed, redactGeminiModelForLog(model))
 		}
 	}
 

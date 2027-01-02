@@ -7,6 +7,7 @@ import (
 
 	"github.com/42wim/matterircd/bridge"
 	"github.com/42wim/matterircd/config"
+	"github.com/sirupsen/logrus"
 	"github.com/sorcix/irc"
 )
 
@@ -203,7 +204,7 @@ func (u *User) antiIdleStep(ctx context.Context, br bridge.Bridger, interval tim
 	}
 
 	if err != nil {
-		if ctx.Err() == nil {
+		if ctx.Err() == nil && logger.Logger.IsLevelEnabled(logrus.DebugLevel) {
 			logger.Debugf("anti-idle refresh failed: %v", u.redactErrForLog(err))
 		}
 

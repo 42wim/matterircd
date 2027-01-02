@@ -1193,6 +1193,10 @@ func TestSetupLogReloadHookRedactMessageLogs(t *testing.T) {
 		assert.Contains(t, logBuf.String(), "enabling message log redaction (level: "+tier+")")
 	}
 
+	prevAIRedact := aiRedactMessageLogsEnabled()
+
+	t.Cleanup(func() { setAIRedactMessageLogs(prevAIRedact) })
+
 	// Live reload disabling RedactMessageLogs announces disabling.
 	logBuf.Reset()
 
@@ -1207,6 +1211,7 @@ func TestSetupLogReloadHookRedactMessageLogs(t *testing.T) {
 	}
 
 	assert.Contains(t, logBuf.String(), "disabling message log redaction")
+	assert.False(t, aiRedactMessageLogsEnabled())
 
 	// Initial startup with RedactMessageLogs="users" announces enabling immediately with level.
 	logBuf.Reset()
@@ -1229,6 +1234,10 @@ func TestSetupLogReloadHookRedactMessageLogs(t *testing.T) {
 	defer stopTrue()
 
 	assert.Contains(t, logBuf.String(), "enabling message log redaction (level: users)")
+
+	if aiEnabled {
+		assert.True(t, aiRedactMessageLogsEnabled())
+	}
 }
 
 func TestSetupMediaReloadHookUpdatesRedactMessageLogs(t *testing.T) {

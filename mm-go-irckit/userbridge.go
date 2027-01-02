@@ -1220,7 +1220,7 @@ func (u *User) handleDirectMessageEvent(br bridge.Bridger, sessionGen uint64, ev
 	dmLogExcluded := wantExclude && u.isLogExcludedSenderFor(br, brCfg, event.Sender, nick, nil)
 
 	if isNewPost && event.MessageID != "" && u.hasDeliveredID(dmKey, event.MessageID) {
-		if !dmLogExcluded && logger.Logger.IsLevelEnabled(logrus.DebugLevel) {
+		if !dmLogExcluded && debugEnabled {
 			logger.Debugf("Skipping duplicate direct message %s in %s", event.MessageID, redactLogID(u.redactLogLevel(), dmKey))
 		}
 
@@ -1228,7 +1228,7 @@ func (u *User) handleDirectMessageEvent(br bridge.Bridger, sessionGen uint64, ev
 	}
 
 	if event.Event != eventDMTopic && u.matchesMessageFilter(br, brCfg, true, nil, event.Sender, nick, event.Text) {
-		if !dmLogExcluded && logger.Logger.IsLevelEnabled(logrus.DebugLevel) {
+		if !dmLogExcluded && debugEnabled {
 			logger.Debugf("Filtering direct message from %s", u.redactLogUserNick(u.redactLogLevel(), nick))
 		}
 
@@ -2403,6 +2403,12 @@ func (u *User) recordReceivedFile(event *bridge.FileEvent) {
 	u.setMsgLastRecv(targetID, event.MessageID, event.ParentID)
 }
 
+func (u *User) logSkippedDMChannelCreate(channelID string) {
+	if logger.Logger.IsLevelEnabled(logrus.DebugLevel) {
+		logger.Debugf("ACTION_CHANNEL_CREATED skipping %s, it is a DM", redactLogID(u.redactLogLevel(), channelID))
+	}
+}
+
 func (u *User) handleChannelCreateEvent(br bridge.Bridger, event *bridge.ChannelCreateEvent) {
 	if br == nil || event == nil {
 		return
@@ -2419,7 +2425,7 @@ func (u *User) handleChannelCreateEvent(br bridge.Bridger, event *bridge.Channel
 		}
 
 		if err == nil && info != nil && info.DM {
-			logger.Debugf("ACTION_CHANNEL_CREATED skipping %s, it is a DM", redactLogID(u.redactLogLevel(), event.ChannelID))
+			u.logSkippedDMChannelCreate(event.ChannelID)
 
 			return
 		}
@@ -3979,7 +3985,7 @@ func (u *User) formatGMChannelDesc(brchannel *bridge.ChannelInfo) string {
 		display = config.RedactLogPayload(display)
 	}
 
-	return fmt.Sprintf("GM with %s (%s)", display, redactLogID(level, brchannel.Name))
+	return fmt.Sprintf("GM with %s (%s)", display, redactDMNameForLog(level, brchannel.Name, brchannel.ID))
 }
 
 func (u *User) formatChannelDesc(ctx context.Context, br bridge.Bridger, brchannel *bridge.ChannelInfo) string {
@@ -3991,8 +3997,12 @@ func (u *User) formatChannelDesc(ctx context.Context, br bridge.Bridger, brchann
 		return u.formatDMChannelDesc(ctx, br, brchannel.Name)
 	}
 
-	if u.isAnyDMChannel(br, brchannel) && brchannel.DisplayName != "" {
-		return u.formatGMChannelDesc(brchannel)
+	if u.isAnyDMChannel(br, brchannel) {
+		if brchannel.DisplayName != "" {
+			return u.formatGMChannelDesc(brchannel)
+		}
+
+		return redactDMNameForLog(u.redactLogLevel(), brchannel.Name, brchannel.ID)
 	}
 
 	return redactLogChannel(u.redactLogLevel(), brchannel.Name)
@@ -4010,8 +4020,12 @@ func (u *User) formatCachedChannelDesc(br bridge.Bridger, brchannel *bridge.Chan
 		return u.formatCachedDMChannelDesc(br, brchannel.Name)
 	}
 
-	if u.isAnyDMChannel(br, brchannel) && brchannel.DisplayName != "" {
-		return u.formatGMChannelDesc(brchannel)
+	if u.isAnyDMChannel(br, brchannel) {
+		if brchannel.DisplayName != "" {
+			return u.formatGMChannelDesc(brchannel)
+		}
+
+		return redactDMNameForLog(u.redactLogLevel(), brchannel.Name, brchannel.ID)
 	}
 
 	return redactLogChannel(u.redactLogLevel(), brchannel.Name)
@@ -4387,9 +4401,11 @@ func (u *User) addUserToChannelWorkerWithMode(ctx context.Context, br bridge.Bri
 
 			if lazyJoin && isWhitelisted {
 				if logger.Logger.IsLevelEnabled(logrus.DebugLevel) {
-					logChan := redactLogChannel(u.redactLogLevel(), channelName)
+					var logChan string
 					if isDM || isGM {
 						logChan = u.formatChannelDesc(ctx, br, brchannel)
+					} else {
+						logChan = redactLogChannel(u.redactLogLevel(), channelName)
 					}
 
 					logger.Debugf("Whitelisted channel from LazyJoin: %s", logChan)
@@ -5500,22 +5516,13 @@ func (u *User) syncChannelFor(ctx context.Context, br bridge.Bridger, id string,
 	return nil
 }
 
-func (u *User) logMayJoin(fmtStr string, allowed bool, chName string, list1, list2 []string) {
+func (u *User) logMayJoinMatch(rule int, allowed bool, chName string, match []string) {
 	if !logger.Logger.IsLevelEnabled(logrus.TraceLevel) {
 		return
 	}
 
 	level := u.redactLogLevel()
-	redactedCh := redactLogChannel(level, chName)
-
-	switch {
-	case list1 == nil && list2 == nil:
-		logger.Tracef(fmtStr, allowed, redactedCh)
-	case list2 == nil:
-		logger.Tracef(fmtStr, allowed, redactedCh, redactStringSliceForLog(level, list1, redactLogChannel))
-	default:
-		logger.Tracef(fmtStr, allowed, redactedCh, redactStringSliceForLog(level, list1, redactLogChannel), redactStringSliceForLog(level, list2, redactLogChannel))
-	}
+	logger.Tracef("mayjoin %d %t ch: %s, match: %s", rule, allowed, redactLogChannel(level, chName), redactStringSliceForLog(level, match, redactLogChannel))
 }
 
 //nolint:gocyclo
@@ -5539,26 +5546,29 @@ func (u *User) mayJoinFor(br bridge.Bridger, channelID string) bool {
 	switch {
 	// If we have joinonly channels specified and it matches, join
 	case len(jo) != 0 && stringInRegexp(ch.String(), jo):
-		u.logMayJoin("mayjoin 0 %t ch: %s, match: %s", true, ch.String(), jo, nil)
+		u.logMayJoinMatch(0, true, ch.String(), jo)
 		return true
 	// if we have joinonly channels specified we are only allowed to join those
 	case len(jo) != 0 && !stringInRegexp(ch.String(), jo):
-		u.logMayJoin("mayjoin 0 %t ch: %s, match: %s", false, ch.String(), jo, nil)
+		u.logMayJoinMatch(0, false, ch.String(), jo)
 		return false
 	// we only have exclude, do not join if in exclude
 	case len(ji) == 0 && len(je) != 0:
 		mayjoin := !stringInRegexp(ch.String(), je)
-		u.logMayJoin("mayjoin 1 %t ch: %s, match: %s", mayjoin, ch.String(), je, nil)
+		u.logMayJoinMatch(1, mayjoin, ch.String(), je)
 
 		return mayjoin
 	// nothing specified, everything may join
 	case len(ji) == 0 && len(je) == 0:
-		u.logMayJoin("mayjoin 2 %t ch: %s, both empty", true, ch.String(), nil, nil)
+		if logger.Logger.IsLevelEnabled(logrus.TraceLevel) {
+			logger.Tracef("mayjoin 2 true ch: %s, both empty", redactLogChannel(u.redactLogLevel(), ch.String()))
+		}
+
 		return true
 	// if we don't have joinexclude, then joininclude behaves as joinonly
 	case len(ji) != 0 && len(je) == 0:
 		mayjoin := stringInRegexp(ch.String(), ji)
-		u.logMayJoin("mayjoin 3 %t ch: %s, match: %s", mayjoin, ch.String(), ji, nil)
+		u.logMayJoinMatch(3, mayjoin, ch.String(), ji)
 
 		return mayjoin
 	// joininclude overrides the joinexclude
@@ -5566,17 +5576,23 @@ func (u *User) mayJoinFor(br bridge.Bridger, channelID string) bool {
 		// if explicit in ji we also may join
 		mayjoin := stringInRegexp(ch.String(), ji)
 		if mayjoin {
-			u.logMayJoin("mayjoin 4 %t ch: %s, match: %s", mayjoin, ch.String(), ji, nil)
+			u.logMayJoinMatch(4, mayjoin, ch.String(), ji)
 			return true
 		}
 		// otherwise evaluate against joinexclude
 		mayjoin = !stringInRegexp(ch.String(), je)
-		u.logMayJoin("mayjoin 4 %t ch: %s, match: %s", mayjoin, ch.String(), je, nil)
+		u.logMayJoinMatch(4, mayjoin, ch.String(), je)
 
 		return mayjoin
 	}
 
-	u.logMayJoin("mayjoin default %t ch: %s, ji: %s, je: %s", false, ch.String(), ji, je)
+	if logger.Logger.IsLevelEnabled(logrus.TraceLevel) {
+		level := u.redactLogLevel()
+		logger.Tracef("mayjoin default false ch: %s, ji: %s, je: %s",
+			redactLogChannel(level, ch.String()),
+			redactStringSliceForLog(level, ji, redactLogChannel),
+			redactStringSliceForLog(level, je, redactLogChannel))
+	}
 
 	return false
 }
@@ -8675,7 +8691,7 @@ func (u *User) setOnlineLocked(ctx context.Context, br bridge.Bridger, status st
 
 	err := br.SetStatus(ctx, statusOnline)
 	if err != nil {
-		if ctx.Err() == nil {
+		if ctx.Err() == nil && logger.Logger.IsLevelEnabled(logrus.DebugLevel) {
 			logger.Debugf("failed to set online status on connect: %v", u.redactErrForLog(err))
 		}
 

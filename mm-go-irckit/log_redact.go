@@ -530,6 +530,13 @@ func (u *User) redactOutboundMsgForLog(msg *irc.Message) *irc.Message {
 
 		return msg
 
+	case irc.ERR_ERRONEUSNICKNAME:
+		if msg.Trailing == "" || msg.Trailing == "Erroneous nickname" {
+			return msg
+		}
+
+		return copyWithRedactedTrailing(msg, config.RedactLogPayload(msg.Trailing))
+
 	default:
 		return msg
 	}
@@ -668,6 +675,22 @@ func copyRedactedInboundMsg(msg *irc.Message, cmd string, params []string, keptC
 	return &redacted
 }
 
+func isTrailingOnlyChannelList(cmd string, params []string, trailing string) bool {
+	return (cmd == irc.JOIN || cmd == irc.PART) && len(params) == 0 && !strings.ContainsAny(trailing, " \t")
+}
+
+func redactInboundNonPayloadCmd(msg *irc.Message, cmd string, params []string) *irc.Message {
+	if hasLeadingEmptyTaggedParam(msg) {
+		return redactMalformedInboundMsg(msg)
+	}
+
+	if cmd == cmdTagMsg && msg.Trailing != "" && (len(params) > 0 || strings.ContainsAny(msg.Trailing, " \t")) {
+		return copyWithRedactedTrailing(msg, config.RedactLogPayload(msg.Trailing))
+	}
+
+	return msg
+}
+
 func redactInboundContentMsgWithServiceCheck(msg *irc.Message, isService func(string) bool) *irc.Message {
 	if msg == nil {
 		return nil
@@ -684,16 +707,16 @@ func redactInboundContentMsgWithServiceCheck(msg *irc.Message, isService func(st
 
 	keepParams, ok := inboundPayloadKeepParams(cmd)
 	if !ok {
+		return redactInboundNonPayloadCmd(msg, cmd, params)
+	}
+
+	// RFC 2812 allows JOIN :#chan and PART :#chan with the channel list in Trailing
+	// and no key/reason; whitespace in a trailing-only JOIN/PART indicates extra payload.
+	if isTrailingOnlyChannelList(cmd, params, msg.Trailing) {
 		if hasLeadingEmptyTaggedParam(msg) {
 			return redactMalformedInboundMsg(msg)
 		}
 
-		return msg
-	}
-
-	// RFC 2812 allows JOIN :#chan with the channel list in Trailing and no key;
-	// whitespace in a trailing-only JOIN indicates malformed input (e.g. a key).
-	if cmd == irc.JOIN && len(params) == 0 && !strings.ContainsAny(msg.Trailing, " \t") {
 		return msg
 	}
 
@@ -702,6 +725,10 @@ func redactInboundContentMsgWithServiceCheck(msg *irc.Message, isService func(st
 
 	payload := joinInboundPayload(extraParams, msg.Trailing)
 	if payload == "" {
+		if hasLeadingEmptyTaggedParam(msg) {
+			return redactMalformedInboundMsg(msg)
+		}
+
 		return msg
 	}
 
@@ -727,28 +754,56 @@ func (u *User) isActiveServiceBotTarget(target string) bool {
 	return true
 }
 
+func (u *User) redactSensitiveIncomingForLog(msg *irc.Message, level config.RedactLogLevel) *irc.Message {
+	redacted := redactIncomingMsg(msg)
+	if !level.Enabled() || redacted == nil {
+		return redacted
+	}
+
+	owned := redacted != msg
+	if strings.HasPrefix(redacted.Command, "@") {
+		redacted = redactInboundTagsForLog(redacted, level, &owned)
+	}
+
+	if level.RedactUsers() {
+		redacted = u.redactMessagePrefixOnly(redacted, level, &owned)
+	}
+
+	return redacted
+}
+
+func (u *User) redactNonSensitiveIncomingForLog(msg *irc.Message, level config.RedactLogLevel) *irc.Message {
+	redacted := redactInboundContentMsgWithServiceCheck(msg, u.isActiveServiceBotTarget)
+	if redacted == nil {
+		return nil
+	}
+
+	owned := redacted != msg
+	trailingRedacted := owned && msg != nil && redacted.Trailing != msg.Trailing
+
+	if level.RedactUsers() {
+		return u.redactInboundIdentitiesWithState(redacted, level, owned, trailingRedacted)
+	}
+
+	if strings.HasPrefix(redacted.Command, "@") {
+		return redactInboundTagsForLog(redacted, level, &owned)
+	}
+
+	return redacted
+}
+
 func (u *User) redactIncomingMsgForLog(msg *irc.Message) *irc.Message {
 	level := u.redactLogLevel()
 
 	if isSensitiveIncomingMsg(msg) {
-		redacted := redactIncomingMsg(msg)
-		if level.RedactUsers() {
-			return u.redactOutboundPrefix(redacted, level)
-		}
-
-		return redacted
+		return u.redactSensitiveIncomingForLog(msg, level)
 	}
 
 	if !level.Enabled() {
 		return msg
 	}
 
-	redacted := redactInboundContentMsgWithServiceCheck(msg, u.isActiveServiceBotTarget)
-	if level.RedactUsers() {
-		return u.redactInboundIdentitiesForLog(redacted, level)
-	}
-
-	return redacted
+	return u.redactNonSensitiveIncomingForLog(msg, level)
 }
 
 func (u *User) incomingLogLineFor(msg *irc.Message) string {
@@ -758,11 +813,12 @@ func (u *User) incomingLogLineFor(msg *irc.Message) string {
 	}
 
 	if isSensitiveIncomingMsg(msg) {
-		if !level.RedactUsers() || msg == nil || msg.Prefix == nil {
+		needsRedact := msg != nil && ((hasMalformedCommandPayload(msg) && strings.HasPrefix(msg.Command, "@")) || (level.RedactUsers() && msg.Prefix != nil))
+		if !needsRedact {
 			return incomingLogLine(msg)
 		}
 
-		redacted := u.redactOutboundPrefix(redactIncomingMsg(msg), level)
+		redacted := u.redactSensitiveIncomingForLog(msg, level)
 		if redacted == nil {
 			return "<- <nil>"
 		}
@@ -770,11 +826,7 @@ func (u *User) incomingLogLineFor(msg *irc.Message) string {
 		return "<- " + redacted.String()
 	}
 
-	redacted := redactInboundContentMsgWithServiceCheck(msg, u.isActiveServiceBotTarget)
-	if level.RedactUsers() {
-		redacted = u.redactInboundIdentitiesForLog(redacted, level)
-	}
-
+	redacted := u.redactNonSensitiveIncomingForLog(msg, level)
 	if redacted == nil {
 		return "<- <nil>"
 	}

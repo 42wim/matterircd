@@ -226,6 +226,32 @@ func TestRedactHelpersAllocations(t *testing.T) {
 		_ = p.Host(RedactLogAll, "chat.example.com")
 	})
 	assert.LessOrEqual(t, allocs, 1.0, "p.Host(all)")
+
+	// URL host and AI model helpers allocate 0 times when disabled or unchanged.
+	allocs = testing.AllocsPerRun(100, func() {
+		_ = RedactLogURLHost(RedactLogUsers, "https://llm.internal.corp:8443/v1/chat")
+		_ = RedactLogURLHost(RedactLogAll, "<invalid-url>")
+		_ = RedactLogAIModel(RedactLogAll, "gemini-2.5-pro")
+		_ = RedactLogAIModel(RedactLogUsers, "projects/my-secret-gcp-project/locations/us-central1/publishers/google/models/gemini-2.5-pro")
+	})
+	assert.Zero(t, allocs, "unchanged URL host and AI model helpers")
+}
+
+func TestRedactLogURLHostAndAIModel(t *testing.T) {
+	hostTok := RedactLogHost(RedactLogAll, "llm.internal.corp:8443")
+	assert.Equal(t, "https://"+hostTok+"/v1/chat", RedactLogURLHost(RedactLogAll, "https://llm.internal.corp:8443/v1/chat"))
+	assert.Equal(t, "https://llm.internal.corp:8443/v1/chat", RedactLogURLHost(RedactLogUsers, "https://llm.internal.corp:8443/v1/chat"))
+	assert.Equal(t, "<invalid-url>", RedactLogURLHost(RedactLogAll, "<invalid-url>"))
+	assert.Empty(t, RedactLogURLHost(RedactLogAll, ""))
+	assert.Equal(t, RedactLogHost(RedactLogAll, "bare-host.corp"), RedactLogURLHost(RedactLogAll, "bare-host.corp"))
+
+	vertexModel := "projects/my-secret-gcp-project/locations/us-central1/publishers/google/models/gemini-2.5-pro"
+	projTok := RedactLogTeam(RedactLogAll, "my-secret-gcp-project")
+
+	assert.Equal(t, vertexModel, RedactLogAIModel(RedactLogUsers, vertexModel))
+	assert.Equal(t, "projects/"+projTok+"/locations/us-central1/publishers/google/models/gemini-2.5-pro", RedactLogAIModel(RedactLogAll, vertexModel))
+	assert.NotContains(t, RedactLogAIModel(RedactLogAll, vertexModel), "my-secret-gcp-project")
+	assert.Equal(t, "gemini-2.5-pro", RedactLogAIModel(RedactLogAll, "gemini-2.5-pro"))
 }
 
 func TestLogPseudonymizerConcurrentColdStart(t *testing.T) {

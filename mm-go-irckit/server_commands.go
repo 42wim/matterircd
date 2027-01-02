@@ -391,15 +391,13 @@ func CmdJoin(s Server, u *User, msg *irc.Message) error {
 
 		ctx := u.sessionContext()
 
-		logChan := u.redactJoinTargetForLog(channelName)
-
 		channelID, _, err := br.Join(ctx, channelName)
 		if err != nil {
 			if u.isSessionStale(br, ctx) {
 				continue
 			}
 
-			logger.Errorf("Cannot join channel %s, id %s, err: %v", logChan, redactLogID(u.redactLogLevel(), channelID), u.redactErrForLog(err))
+			logger.Errorf("Cannot join channel %s, id %s, err: %v", u.redactJoinTargetForLog(channelName), redactLogID(u.redactLogLevel(), channelID), u.redactErrForLog(err))
 
 			_ = s.EncodeMessage(u, irc.ERR_INVITEONLYCHAN, []string{u.getNick(), channel}, "Cannot join channel (+i)")
 
@@ -407,7 +405,7 @@ func CmdJoin(s Server, u *User, msg *irc.Message) error {
 		}
 
 		if logger.Logger.IsLevelEnabled(logrus.TraceLevel) {
-			logger.Tracef("Join channel %s, id %s, err: %v", logChan, redactLogID(u.redactLogLevel(), channelID), err)
+			logger.Tracef("Join channel %s, id %s, err: %v", u.redactJoinTargetForLog(channelName), redactLogID(u.redactLogLevel(), channelID), err)
 		}
 
 		err = u.syncChannelFor(ctx, br, channelID, channelName)
@@ -424,7 +422,7 @@ func CmdJoin(s Server, u *User, msg *irc.Message) error {
 		}
 
 		// The error path: log, notify, and safely degrade by joining anyway
-		logger.Warnf("Failed to sync nicklist for manual join to %s: %v", logChan, u.redactErrForLog(err))
+		logger.Warnf("Failed to sync nicklist for manual join to %s: %v", u.redactJoinTargetForLog(channelName), u.redactErrForLog(err))
 		notifyJoinNicklistFailure(s, u, br.Protocol(), channel)
 		joinActiveChannel(s, u, channelID)
 	}
@@ -1076,7 +1074,8 @@ func CmdPrivMsg(s Server, u *User, msg *irc.Message) error {
 		trimmed := strings.TrimSpace(msg.Trailing)
 
 		if logger.Logger.IsLevelEnabled(logrus.DebugLevel) {
-			logger.Debugf("Dropping bare thread ID without message text from %s: %s", u.redactLogUserNick(u.redactLogLevel(), u.getNick()), trimmed)
+			level := u.redactLogLevel()
+			logger.Debugf("Dropping bare thread ID without message text from %s: %s", u.redactLogUserNick(level, u.getNick()), config.RedactLogValue(level.Enabled(), trimmed))
 		}
 
 		fromUser := u
@@ -3096,7 +3095,9 @@ func handleCTCPPing(s Server, u *User, target string, prefix *irc.Prefix, parts 
 		cancel()
 
 		if err != nil {
-			logger.Debugf("CTCP PING failed for %s: %v", br.Protocol(), u.redactErrForLog(err))
+			if logger.Logger.IsLevelEnabled(logrus.DebugLevel) {
+				logger.Debugf("CTCP PING failed for %s: %v", br.Protocol(), u.redactErrForLog(err))
+			}
 
 			return
 		}

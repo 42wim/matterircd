@@ -1083,16 +1083,26 @@ func (s *server) commandLockTargets(u *User, msg *irc.Message) ([]<-chan struct{
 	}
 }
 
-func logExecutedCommand(cmd string, logMsg *irc.Message, logErr error) {
+func isTraceOnlyExecutedCmd(cmd string) bool {
 	switch cmd {
 	case irc.PING, irc.MODE, cmdTagMsg, irc.WHO, irc.WHOIS:
+		return true
+	default:
+		return false
+	}
+}
+
+func logExecutedCommand(cmd string, logMsg *irc.Message, logErr error) {
+	if isTraceOnlyExecutedCmd(cmd) {
 		if logger.Logger.IsLevelEnabled(logrus.TraceLevel) {
 			logger.Tracef("Executed %#v %#v", logMsg, logErr)
 		}
-	default:
-		if logger.Logger.IsLevelEnabled(logrus.DebugLevel) {
-			logger.Debugf("Executed %#v %#v", logMsg, logErr)
-		}
+
+		return
+	}
+
+	if logger.Logger.IsLevelEnabled(logrus.DebugLevel) {
+		logger.Debugf("Executed %#v %#v", logMsg, logErr)
 	}
 }
 
@@ -1102,25 +1112,44 @@ func redactDecodedMsgForLog(u *User, origMsg, credMsg *irc.Message, preMsg irc.M
 	}
 
 	if credMsg != origMsg {
-		if level.RedactUsers() {
-			return u.redactOutboundPrefix(credMsg, level)
+		owned := true
+		work := credMsg
+
+		if strings.HasPrefix(work.Command, "@") {
+			work = redactInboundTagsForLog(work, level, &owned)
 		}
 
-		return credMsg
+		if level.RedactUsers() {
+			work = u.redactMessagePrefixOnly(work, level, &owned)
+		}
+
+		return work
 	}
 
 	snap := preMsg
 
 	redacted := redactInboundContentMsgWithServiceCheck(&snap, u.isActiveServiceBotTarget)
+	trailingRedacted := redacted != &snap && redacted.Trailing != snap.Trailing
+	owned := true
+
 	if level.RedactUsers() {
-		return u.redactInboundIdentitiesForLog(redacted, level)
+		return u.redactInboundIdentitiesWithState(redacted, level, owned, trailingRedacted)
+	}
+
+	if strings.HasPrefix(redacted.Command, "@") {
+		return redactInboundTagsForLog(redacted, level, &owned)
 	}
 
 	return redacted
 }
 
 func (s *server) logDecodedCommandOutcome(u *User, cmd string, origMsg, credMsg, logMsg *irc.Message, preMsg irc.Message, err error) {
-	needLog := logger.Logger.IsLevelEnabled(logrus.DebugLevel) || (err != nil && !errors.Is(err, ErrUnknownCommand))
+	execLogEnabled := logger.Logger.IsLevelEnabled(logrus.DebugLevel)
+	if execLogEnabled && isTraceOnlyExecutedCmd(cmd) {
+		execLogEnabled = logger.Logger.IsLevelEnabled(logrus.TraceLevel)
+	}
+
+	needLog := execLogEnabled || (err != nil && !errors.Is(err, ErrUnknownCommand))
 
 	level := config.RedactLogOff
 	if needLog {
@@ -1141,11 +1170,27 @@ func (s *server) logDecodedCommandOutcome(u *User, cmd string, origMsg, credMsg,
 	if errors.Is(err, ErrUnknownCommand) {
 		// TODO: Emit event?
 	} else if err != nil {
-		logger.Errorf("handler error for %s: %s: %#v", u.redactLogUserNick(level, u.ID()), logErr.Error(), logMsg)
+		logger.Errorf("handler error for %s: %s: %#v", u.redactLogUserID(level, u.ID()), logErr.Error(), logMsg)
 
 		wireErrMsg := fmt.Sprintf("%s: %#v", err.Error(), credMsg)
 		s.EncodeMessage(u, irc.PRIVMSG, []string{u.getNick()}, wireErrMsg) //nolint:errcheck
 	}
+}
+
+func redactDroppedCommandForLog(msg *irc.Message, level config.RedactLogLevel) string {
+	if msg == nil {
+		return ""
+	}
+
+	if hasMalformedCommandPayload(msg) || strings.HasPrefix(msg.Command, "@") {
+		if level.Enabled() {
+			return config.RedactLogPayload(msg.Command)
+		}
+
+		return redactedParam
+	}
+
+	return msg.Command
 }
 
 func (s *server) runDecodedCommand(u *User, job cmdJob) {
@@ -1175,7 +1220,12 @@ func (s *server) runDecodedCommand(u *User, job cmdJob) {
 	preMsg := *credMsg
 	logMsg := credMsg
 
-	if logger.Logger.IsLevelEnabled(logrus.DebugLevel) {
+	needExecLog := logger.Logger.IsLevelEnabled(logrus.DebugLevel)
+	if needExecLog && isTraceOnlyExecutedCmd(job.msg.Command) {
+		needExecLog = logger.Logger.IsLevelEnabled(logrus.TraceLevel)
+	}
+
+	if needExecLog {
 		if level := u.redactLogLevel(); level.Enabled() {
 			logMsg = redactDecodedMsgForLog(u, job.msg, credMsg, preMsg, level)
 		}
@@ -1279,7 +1329,9 @@ func (s *server) handle(u *User) {
 		case queueSem <- struct{}{}:
 		default:
 			recordCmdQueueDrop()
-			logger.Warnf("command queue full for %s, dropping %s", u.redactLogUserNick(u.redactLogLevel(), u.ID()), msg.Command)
+
+			level := u.redactLogLevel()
+			logger.Warnf("command queue full for %s, dropping %s", u.redactLogUserID(level, u.ID()), redactDroppedCommandForLog(msg, level))
 			_ = s.EncodeMessage(u, irc.NOTICE, []string{nickOrStar(u)}, "too many commands in flight, please wait")
 
 			continue

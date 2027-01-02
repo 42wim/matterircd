@@ -20,7 +20,7 @@ import (
 
 func TestInitAIUnknownProviderAndSanitizedURL(t *testing.T) {
 	// Nil logger must not panic.
-	initAI(nil, config.AIConfig{Enabled: true, Provider: "openai"})
+	initAI(nil, config.AIConfig{Enabled: true, Provider: "openai"}, config.RedactLogOff)
 
 	var buf bytes.Buffer
 
@@ -33,7 +33,7 @@ func TestInitAIUnknownProviderAndSanitizedURL(t *testing.T) {
 		Enabled:  true,
 		Provider: "typo-provider",
 		Token:    "tok",
-	})
+	}, config.RedactLogOff)
 
 	assert.Contains(t, buf.String(), `provider "typo-provider" is unknown`)
 
@@ -46,7 +46,7 @@ func TestInitAIUnknownProviderAndSanitizedURL(t *testing.T) {
 		Provider: "openai",
 		Token:    "tok",
 		URL:      fixtureURL,
-	})
+	}, config.RedactLogOff)
 
 	logs := buf.String()
 	assert.Contains(t, logs, "url: https://proxy.example.com/v1")
@@ -60,7 +60,7 @@ func TestInitAIUnknownProviderAndSanitizedURL(t *testing.T) {
 		Enabled:  true,
 		Provider: "openai",
 		URL:      "https://API.OPENAI.COM/v1",
-	})
+	}, config.RedactLogOff)
 	assert.Contains(t, buf.String(), "token is missing")
 
 	buf.Reset()
@@ -69,7 +69,7 @@ func TestInitAIUnknownProviderAndSanitizedURL(t *testing.T) {
 		Enabled:  true,
 		Provider: "openai",
 		URL:      "http://localhost:8080/api.openai.com/v1",
-	})
+	}, config.RedactLogOff)
 	assert.Contains(t, buf.String(), "AI summarization enabled")
 }
 
@@ -112,40 +112,24 @@ func TestInitAIVertexLogsResolvedDefaultLocation(t *testing.T) {
 		Enabled:            true,
 		Provider:           "gemini",
 		ServiceAccountFile: saPath,
-	})
+	}, config.RedactLogOff)
 
 	logs := buf.String()
 	assert.Contains(t, logs, "project: demo-project-123")
 	assert.Contains(t, logs, "region: global")
 
-	// With RedactMessageLogs="all", initAI pseudonymizes custom URL hosts and Vertex project IDs.
-	prevCfg := cfg
-
-	t.Cleanup(func() { cfg = prevCfg })
-
-	cfgPath := filepath.Join(t.TempDir(), "matterircd.toml")
-
-	err = os.WriteFile(cfgPath, []byte("RedactMessageLogs = \"all\"\n"), 0o600)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	testCfg, err := config.Load(cfgPath, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	testCfg.Close()
-
-	cfg = testCfg
+	// With RedactMessageLogs="all", initAI pseudonymizes custom URL hosts, Vertex project IDs, and 8-part Vertex model paths.
+	projTok := config.RedactLogTeam(config.RedactLogAll, "demo-project-123")
 
 	buf.Reset()
 	initAI(logrus.NewEntry(l), config.AIConfig{
 		Enabled:            true,
 		Provider:           "gemini",
 		ServiceAccountFile: saPath,
-	})
-	assert.Contains(t, buf.String(), "project: "+config.RedactLogTeam(config.RedactLogAll, "demo-project-123"))
+		Model:              "projects/demo-project-123/locations/us-central1/publishers/google/models/gemini-2.5-pro",
+	}, config.RedactLogAll)
+	assert.Contains(t, buf.String(), "project: "+projTok)
+	assert.Contains(t, buf.String(), "model: projects/"+projTok+"/locations/us-central1/publishers/google/models/gemini-2.5-pro")
 	assert.NotContains(t, buf.String(), "demo-project-123")
 
 	buf.Reset()
@@ -154,7 +138,7 @@ func TestInitAIVertexLogsResolvedDefaultLocation(t *testing.T) {
 		Provider: "openai",
 		Token:    "tok",
 		URL:      "https://private-llm.corp.example/v1",
-	})
+	}, config.RedactLogAll)
 	assert.Contains(t, buf.String(), "url: https://"+config.RedactLogHost(config.RedactLogAll, "private-llm.corp.example")+"/v1")
 	assert.NotContains(t, buf.String(), "private-llm.corp.example")
 }

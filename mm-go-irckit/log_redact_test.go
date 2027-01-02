@@ -884,11 +884,11 @@ func TestRedactInboundWireMessages(t *testing.T) {
 			mustNotContain: []string{"secret", "words"},
 		},
 		{
-			name:           "IRCv3 tagged PRIVMSG preserves tags",
+			name:           "IRCv3 tagged PRIVMSG redacts unknown client tag values",
 			msg:            &irc.Message{Command: "@+client-tag=abc", Params: []string{irc.PRIVMSG, "#eng"}, Trailing: "confidential note"},
-			wantLine:       "<- @+client-tag=abc PRIVMSG #eng :[redacted, 17B]",
+			wantLine:       "<- @+client-tag=[redacted, 3B] PRIVMSG #eng :[redacted, 17B]",
 			wantTrailing:   "[redacted, 17B]",
-			mustNotContain: []string{"confidential"},
+			mustNotContain: []string{"abc", "confidential"},
 		},
 		{
 			name:           "service-bot login keeps strict credential redaction",
@@ -1019,7 +1019,7 @@ func TestRedactInboundWireMessages(t *testing.T) {
 		{
 			name:           "malformed double-space IRCv3 tagged PRIVMSG redacted",
 			msg:            irc.ParseMessage("@label=x  PRIVMSG #eng :private tagged secret"),
-			wantLine:       "<- @label=x PRIVMSG #eng :[redacted, 21B]",
+			wantLine:       "<- @label=[redacted, 1B] PRIVMSG #eng :[redacted, 21B]",
 			wantTrailing:   "[redacted, 21B]",
 			mustNotContain: []string{"private tagged secret"},
 		},
@@ -1040,14 +1040,14 @@ func TestRedactInboundWireMessages(t *testing.T) {
 		{
 			name:           "malformed IRCv3 tagged frame without command fails closed",
 			msg:            irc.ParseMessage("@label=x :private orphan trailing"),
-			wantLine:       "<- @label=x :<redacted>",
+			wantLine:       "<- @label=[redacted, 1B] :<redacted>",
 			wantTrailing:   "<redacted>",
 			mustNotContain: []string{"private orphan trailing"},
 		},
 		{
 			name:           "malformed double-space IRCv3 tagged unknown command fails closed",
 			msg:            irc.ParseMessage("@label=x  UNKNOWNCMD #eng :private unknown trailing"),
-			wantLine:       "<- @label=x [redacted, 10B] [redacted, 4B] :[redacted, 24B]",
+			wantLine:       "<- @label=[redacted, 1B] [redacted, 10B] [redacted, 4B] :[redacted, 24B]",
 			wantTrailing:   "[redacted, 24B]",
 			mustNotContain: []string{"UNKNOWNCMD", "private unknown trailing"},
 		},
@@ -1117,7 +1117,7 @@ func TestRedactInboundWireMessages(t *testing.T) {
 		{
 			name:           "IRCv3 tagged JOIN with key redacted",
 			msg:            irc.ParseMessage("@+client-tag=1 JOIN #eng secretkey"),
-			wantLine:       "<- @+client-tag=1 JOIN #eng :[redacted, 9B]",
+			wantLine:       "<- @+client-tag=[redacted, 1B] JOIN #eng :[redacted, 9B]",
 			wantTrailing:   "[redacted, 9B]",
 			mustNotContain: []string{"secretkey"},
 		},
@@ -2248,15 +2248,18 @@ func BenchmarkRedactionHotPaths(b *testing.B) {
 
 	b.Cleanup(func() { SetLogger(prevLogger) })
 
-	for _, redact := range []bool{false, true} {
-		toml := "RedactMessageLogs = \"off\"\n"
-		redactLabel := "redact_off"
+	tiers := []struct {
+		name  string
+		level config.RedactLogLevel
+		toml  string
+	}{
+		{name: "off", level: config.RedactLogOff, toml: "RedactMessageLogs = \"off\"\n"},
+		{name: "content", level: config.RedactLogContent, toml: "RedactMessageLogs = \"content\"\n"},
+		{name: "users", level: config.RedactLogUsers, toml: "RedactMessageLogs = \"users\"\n"},
+		{name: "all", level: config.RedactLogAll, toml: "RedactMessageLogs = \"all\"\n"},
+	}
 
-		if redact {
-			toml = "RedactMessageLogs = \"content\"\n"
-			redactLabel = "redact_on"
-		}
-
+	for _, tier := range tiers {
 		for _, lvl := range []struct {
 			name  string
 			level logrus.Level
@@ -2264,8 +2267,8 @@ func BenchmarkRedactionHotPaths(b *testing.B) {
 			{name: "info", level: logrus.InfoLevel},
 			{name: "debug", level: logrus.DebugLevel},
 		} {
-			b.Run("outbound_"+lvl.name+"_"+redactLabel, func(b *testing.B) {
-				_, u := newBenchRedactUser(b, toml, nil)
+			b.Run("outbound_"+lvl.name+"_"+tier.name, func(b *testing.B) {
+				_, u := newBenchRedactUser(b, tier.toml, nil)
 
 				l := logrus.New()
 				l.SetOutput(io.Discard)
@@ -2287,8 +2290,8 @@ func BenchmarkRedactionHotPaths(b *testing.B) {
 				}
 			})
 
-			b.Run("inbound_"+lvl.name+"_"+redactLabel, func(b *testing.B) {
-				_, u := newBenchRedactUser(b, toml, nil)
+			b.Run("inbound_"+lvl.name+"_"+tier.name, func(b *testing.B) {
+				_, u := newBenchRedactUser(b, tier.toml, nil)
 
 				l := logrus.New()
 				l.SetOutput(io.Discard)
@@ -2311,8 +2314,8 @@ func BenchmarkRedactionHotPaths(b *testing.B) {
 				}
 			})
 
-			b.Run("runDecodedCommand_"+lvl.name+"_"+redactLabel, func(b *testing.B) {
-				srv, u := newBenchRedactUser(b, toml, commands{
+			b.Run("runDecodedCommand_"+lvl.name+"_"+tier.name, func(b *testing.B) {
+				srv, u := newBenchRedactUser(b, tier.toml, commands{
 					irc.PRIVMSG: {
 						Command: irc.PRIVMSG,
 						Call:    func(_ Server, _ *User, _ *irc.Message) error { return nil },
@@ -2340,5 +2343,65 @@ func BenchmarkRedactionHotPaths(b *testing.B) {
 				}
 			})
 		}
+
+		b.Run("outbound_trace_only_353_debug_"+tier.name, func(b *testing.B) {
+			_, u := newBenchRedactUser(b, tier.toml, nil)
+
+			l := logrus.New()
+			l.SetOutput(io.Discard)
+			l.SetLevel(logrus.DebugLevel)
+			SetLogger(logrus.NewEntry(l))
+
+			msg := &irc.Message{
+				Prefix:   u.Srv.Prefix(),
+				Command:  irc.RPL_NAMREPLY,
+				Params:   []string{"me", "=", "#general"},
+				Trailing: "@alice +bob charlie",
+			}
+
+			b.ReportAllocs()
+			b.ResetTimer()
+
+			for range b.N {
+				u.logOutboundMessage(msg, false)
+			}
+		})
+
+		b.Run("runDecodedCommand_trace_only_ping_debug_"+tier.name, func(b *testing.B) {
+			srv, u := newBenchRedactUser(b, tier.toml, commands{
+				irc.PING: {
+					Command: irc.PING,
+					Call:    func(_ Server, _ *User, _ *irc.Message) error { return nil },
+				},
+			})
+
+			l := logrus.New()
+			l.SetOutput(io.Discard)
+			l.SetLevel(logrus.DebugLevel)
+			SetLogger(logrus.NewEntry(l))
+
+			job := cmdJob{
+				msg: &irc.Message{
+					Command: irc.PING,
+					Params:  []string{"matterircd"},
+				},
+			}
+
+			b.ReportAllocs()
+			b.ResetTimer()
+
+			for range b.N {
+				srv.runDecodedCommand(u, job)
+			}
+		})
+
+		b.Run("redactLogID_uppercase_opaque_"+tier.name, func(b *testing.B) {
+			b.ReportAllocs()
+			b.ResetTimer()
+
+			for range b.N {
+				_ = redactLogID(tier.level, "U0123ABCDE")
+			}
+		})
 	}
 }

@@ -342,3 +342,52 @@ func RedactLogTeam(level RedactLogLevel, team string) string {
 func RedactLogHost(level RedactLogLevel, host string) string {
 	return defaultLogPseudonymizer.Host(level, host)
 }
+
+// RedactLogURLHost pseudonymizes the authority (host[:port]) segment of an
+// already-sanitized URL at RedactLogAll while leaving scheme, path, and the
+// "<invalid-url>" sentinel readable.
+func RedactLogURLHost(level RedactLogLevel, sanitizedURL string) string {
+	if !level.RedactChannels() || sanitizedURL == "" || sanitizedURL == "<invalid-url>" {
+		return sanitizedURL
+	}
+
+	scheme, rest, ok := strings.Cut(sanitizedURL, "://")
+	if !ok || rest == "" {
+		return RedactLogHost(level, sanitizedURL)
+	}
+
+	authority := rest
+	tail := ""
+
+	if idx := strings.IndexAny(rest, "/?#"); idx >= 0 {
+		authority = rest[:idx]
+		tail = rest[idx:]
+	}
+
+	if authority == "" {
+		return sanitizedURL
+	}
+
+	return scheme + "://" + RedactLogHost(level, authority) + tail
+}
+
+// RedactLogAIModel pseudonymizes the GCP project segment inside full Vertex AI
+// model resource paths ("projects/<project>/locations/...") at RedactLogAll
+// while leaving standard model names untouched.
+func RedactLogAIModel(level RedactLogLevel, model string) string {
+	if !level.RedactChannels() || model == "" {
+		return model
+	}
+
+	after, ok := strings.CutPrefix(model, "projects/")
+	if !ok {
+		return model
+	}
+
+	proj, rest, hasSlash := strings.Cut(after, "/")
+	if !hasSlash || proj == "" {
+		return model
+	}
+
+	return "projects/" + RedactLogTeam(level, proj) + "/" + rest
+}

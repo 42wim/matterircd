@@ -161,7 +161,8 @@ func main() {
 
 	LastViewedSaveDBs = protoDBs
 
-	initAI(logger, cfg.Current().AI)
+	curRC := cfg.Current()
+	initAI(logger, curRC.AI, curRC.EffectiveRedactMessageLogs())
 
 	stopCh := make(chan struct{})
 	tracker := newConnTracker()
